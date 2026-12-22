@@ -9,6 +9,10 @@ the byte offset column is the offset times 4. A driver that maps the GMU block (
 register at `offset * 4 - (gmu_base - gpu_base)` inside that mapping. The RSCC table uses offsets from the RSCC base,
 the PDC tables offsets from the `gmu_pdc` and `gmu_pdc_seq` resources, the CX_MISC table offsets from `cx_mem`.
 
+The tables repeat the database as it is. Where Qualcomm's KGSL driver disagrees (CM3_FAULT at GMU2HOST_INTR_INFO bit 15 rather
+than 23; the AHB_FENCE_RANGE_0 and AHB_FENCE_STATUS fields; RGMU-only registers the database does not list), the main
+document gives both, in sections 5, 14 and 15.12.
+
 ## 1. Bit layouts shared by several registers
 
 | Bitset | Field | Bits |

@@ -123,8 +123,30 @@ Mesa (commit 3a97c266, 27.0.0-devel):
 | `src/intel/common/intel_guardband.h` | Clip guard band computation |
 | `src/gallium/drivers/crocus/crocus_defines.h`, `crocus_pipe_control.c` | Timestamp width, flush emission |
 
-The reference comments cite the public Intel programmer's reference manuals (965/G35 PRM, G45 PRM, Ironlake PRM); those were not read
-for this document.
+Intel programmer's reference manuals (PRMs), public, from x.org/docs/intel. Facts taken from them are marked "(PRM)" or name the
+volume beside them. They describe the hardware as designed and sometimes disagree with mainline; where they do, both are given.
+
+| Document | Sections used | Used for |
+|---|---|---|
+| "965/G35 Express Chipset Family PRM, Volume 1: Graphics Core" (`965_VOL_1_graphics_core.pdf`) | 6.19 context data, 7.2.11 GTTMMADR, 8.10.2 CACHE_MODE_0, 8.12.5 ECOSKPD | BAR 0 size, context layout, register fields |
+| "G45: Volume 1a Graphics Core" (`G45_Vol_1a_G45_core_updated.pdf`) | 6.19 logical context data (tables 6-25 to 6-27, [DevCTG-B]/[DevEL] layout), 7.2.11 GTTMMADR, 7.2.12 GMADR, 7.2.29 MSAC, 8.5 RING_BUFFER_CONTROL, 8.6 IPEIR/INSTPS, 8.9.2 PWRCTXA, 8.12.1 INSTPM, 8.12.2 CACHE_MODE_0, 8.12.6 BB_STATE, 8.13.2-3 CXT_SIZE, 8.14.2 MI_ARB_STATE, 8.14.4 MI_MODE, 8.14.5 ECOSKPD, 8.16.10-11 TIMESTAMP, register map (0x2084 reserved) | Register fields, BARs, aperture sizes, context and power context ([Gen4Gen5.Context.md](Gen4Gen5.Context.md)) |
+| "G45: Volume 1b Graphics Core" | 5.3.7.2 wait commands | `MI_WAIT_FOR_EVENT` cancel (10.6) |
+| "G45: Volume 2 3D/Media" | 5.4.2 GS thread payload, 6.7.2 CLIP thread payload, 6.8.1 retained handles, 7.5.2 SF thread payload | Fixed-function kernel payloads (11.7 to 11.9) |
+| "Intel HD Graphics (Ironlake) PRM", Vol. 1 Part 2 (5.8 contexts, 7.7 GTT), Vol. 1 Part 3 (1.1.8.4 CXT_SIZE), Vol. 1 Part 4 (ring buffer registers) | as listed | Ring CTL bits, context rules |
+| Same, Vol. 2 Part 1 (2.7.4 `PIPE_CONTROL`, 8.4.4 hierarchical depth, 8.4.5 separate stencil, 8.4.6 depth/stencil/HiZ/clear-params commands, vertex buffer and element state) | as listed | `PIPE_CONTROL` on ILK, HiZ and separate stencil (11.14), vertex fetch limits |
+| Same, Vol. 2 Part 2 (chapter 1 media pipeline, chapter 2 AVC BSD) | all | [Gen4Gen5.Media.md](Gen4Gen5.Media.md) |
+
+Other trees under the reference directory (each fact names its file where it is used):
+
+| Repository | Files | Used for |
+|---|---|---|
+| mesa-amber (classic i965 driver) | `src/mesa/drivers/dri/i965/brw_urb.c`, `brw_queryobj.c`, `brw_screen.c`, `brw_batch.h`, `brw_context.h`, `brw_defines.h` | `URB_FENCE` padding in dwords (11.3), timestamp width and probing (11.16) |
+| igt-gpu-tools | `lib/instdone.c`, `lib/intel_reg.h` | INSTDONE/INSTDONE1 bit meanings (5.1.1), extra register offsets |
+| intel-vaapi-driver | `src/i965_media*.c`, `i965_avc_*.c`, `i965_defines.h`, `i965_device_info.c` | Media pipeline and decode ([Gen4Gen5.Media.md](Gen4Gen5.Media.md)) |
+| xf86-video-intel | `src/legacy/i810/i810_reg.h` | PWRCTXA annotation |
+
+Mainline Linux files used beyond the table above: `gt/intel_gt_clock_utils.c` (timestamp frequency per chip, 11.16),
+`gt/intel_gt_pm_debugfs.c` (RSTDBYCTL decoding, 15.2), `drivers/char/agp/intel-gtt.c` `i9xx_setup` (GTT offset in BAR 0).
 
 ## 3. Hardware overview
 
@@ -147,8 +169,9 @@ Blocks:
 
 - **Command streamer (render, "RCS")** at MMIO 0x2000: parses the ring and batches, executes MI commands itself and passes the rest to
   the 3D pipeline or the BLT engine.
-- **Video command streamer ("BSD"/VCS)** at MMIO 0x4000, G4X and ILK only. Its ring works like the render ring; its command set (MPEG-2
-  and, on ILK, AVC/VC-1 through the media pipeline) is not covered here.
+- **Video command streamer ("BSD"/VCS)** at MMIO 0x4000, G4X and ILK only. Its ring works like the render ring; its command set (H.264
+  entropy decode by the BSD unit, finished by kernels on the media pipeline of the render ring) is in
+  [Gen4Gen5.Media.md](Gen4Gen5.Media.md).
 - **Execution units (EUs)**: a pool of small SIMD processors. Every programmable stage dispatches threads onto them. Their instruction
   set is described in [ExecutionUnitIsa.md](ExecutionUnitIsa.md).
 - **URB (unified return buffer)**: on-chip memory in which stages hand data to the next stage (vertices from VS to GS/CLIP, setup
@@ -182,11 +205,22 @@ Layout inside BAR 0:
 
 | Chips | Register range | GTT entries start at | BAR 0 size |
 |---|---|---|---|
-| 965G, 965GM | first 512 KiB | BAR 0 + 512 KiB | 1 MiB (unverified; read the BAR) |
-| G4X, ILK | first 2 MiB | BAR 0 + 2 MiB | 4 MiB (unverified; read the BAR) |
+| 965G, 965GM | first 512 KiB | BAR 0 + 512 KiB | 1 MiB |
+| G4X, ILK | first 2 MiB | BAR 0 + 2 MiB | 4 MiB (inferred; see below) |
 
-The size of the aperture (BAR 2) is the size the firmware configured; read it from the BAR. The GGTT can be larger than the aperture:
-addresses above the aperture are usable by the GPU but not through the CPU window.
+965: the PRM (965 Vol. 1 and G45 Vol. 1a, 7.2.11 GTTMMADR) gives a 1 MiB allocation split evenly, registers in the lower 512 KiB and
+the GTT entries (512 KiB = 128 Ki entries = 512 MiB of graphics address space) in the upper; BAR bits 19:4 are hardwired to 0 and bit
+20 is writable, so the BAR decodes 1 MiB. The G45 PRM copies the same table ("All: 1 MB") for the 4-series, but G4X and Ironlake have
+GTTs of up to 2 MiB (7.2) and mainline Linux (`intel-gtt.c`, `i9xx_setup`) finds their GTT at BAR 0 + 2 MiB, which needs a 4 MiB BAR;
+mainline follows the 2 MiB offset. Size the BAR by the usual PCI probe (write all ones, read back) and trust that; the expected result
+on G4X/ILK is 4 MiB (hardware test, section 19).
+
+The size of the aperture (BAR 2, GMADR) is the size the firmware configured; read it from the BAR. G45 PRM 7.2.12 and 7.2.29: GMADR
+bits 26:4 are hardwired (at least 128 MiB), bits 28:27 are address or mask depending on MSAC (device 2 config offset 0x62, bits 2:1:
+0 = 128 MiB, 1 = 256 MiB (default), 3 = 512 MiB, 2 illegal; written by firmware only, locked in a trusted environment); the aperture
+is prefetchable. The GGTT can be larger than the aperture: addresses above the aperture are usable by the GPU but not through the CPU
+window. The GTT size is 128, 256 or 512 KiB on 965 (PGTBL_CTL, 5.1) mapping 128, 256 or 512 MiB, and 1, 1.5 or 2 MiB on G4X/ILK
+(GMCH_CTRL below) mapping 1, 1.5 or 2 GiB; the per-process GTT, unused here, can also be 64 KiB.
 
 MMIO 0x10000 to 0x13FFF mirrors the host bridge's MCHBAR registers (memory controller, Ironlake power registers); this document uses the
 mirror, so the MCHBAR itself need not be mapped.
@@ -245,20 +279,20 @@ Each command streamer has the same block at its base: render 0x2000, video 0x400
 | base+0x30 | TAIL | Bits 20:3: byte offset of the next free qword in the ring. Written by the driver to submit |
 | base+0x34 | HEAD | Bits 20:2: byte offset the streamer has reached; bits 31:21: wrap counter |
 | base+0x38 | START | Bits 31:12: GGTT address of the ring buffer (page aligned) |
-| base+0x3C | CTL | Bits 20:12: ring length in pages minus 1 (that is, `bytes - 4096`); bit 11: RING_WAIT (streamer is waiting in `MI_WAIT_FOR_EVENT`; write 1 to break the wait); bits 2:1: automatic head report (0 off); bit 0: ring valid |
+| base+0x3C | CTL | Bits 20:12: ring length in pages minus 1 (that is, `bytes - 4096`; 4 KiB to 2 MiB); bit 11: RING_WAIT (set while the streamer waits in `MI_WAIT_FOR_EVENT`; writing 1 clears it, ends the wait and returns the ring to arbitration; writing 0 has no effect); bit 8: disable register access (the ring may not write MMIO); bits 2:1: automatic head report to the status page: 0 off, 1 every 64 KiB, 2 every 4 KiB, 3 every 128 KiB (the ILK PRM lists all four; the G45 PRM, 8.5, marks 2 reserved except in per-process mode, so use 0, 1 or 3); bit 0: ring valid. Bits 10 and 9 exist only in saved images (arbitration off, in time slice; G45 Vol. 1a 6.19). The ILK PRM's video-ring copy of this register also names bit 10 "semaphore wait", which mainline defines only from Gen6. (PRM: ILK Vol. 1 Part 4 1.1.5 ring buffer registers; G45 Vol. 1a 8.5 RING_BUFFER_CONTROL) |
 | base+0x64 | IPEIR | Instruction parser error identity (see the `_I965` variants below for the render ring) |
 | base+0x68 | IPEHR | Header of the command in error |
-| base+0x6C | INSTDONE | One bit per pipeline unit that is idle; all ones (except reserved) when idle |
-| base+0x70 | INSTPS | Instruction parser state |
+| base+0x6C | INSTDONE | One bit per pipeline unit that is idle; all ones (except reserved) when idle. For the render ring use INSTDONE_I965 (0x206C), bits in 5.1.1 |
+| base+0x70 | INSTPS | Instruction parser state, read only, reset value undefined. The encoding is implementation specific (PRM: it identifies the active ring or batch and the batch type); record it in hang dumps, do not decode it |
 | base+0x74 | ACTHD | Active head: GGTT address of the command being executed, inside the ring or the batch |
 | base+0x78 | DMA_FADD | Address of the last DMA fetch |
 | base+0x80 | HWS_PGA | Hardware status page address, bits 31:12. On 965G/965GM a **physical** address, with physical bits 35:32 in bits 7:4. On G4X/ILK a GGTT address |
 | base+0x94 | NOPID | Identifier of the last `MI_NOOP` with the identification bit |
 | base+0x98 | HWSTAM | Hardware status mask: a set bit stops that interrupt source from also writing the status page. Only the render ring's is written |
-| base+0x9C | MI_MODE | Masked. Bit 9 MODE_IDLE (read only: ring is idle); bit 8 STOP_RING; bit 6 VS_TIMER_DISPATCH |
+| base+0x9C | MI_MODE | Masked. Bit 9 MODE_IDLE (read only: ring is idle); bit 8 STOP_RING; bit 6 VS_TIMER_DISPATCH. All bits in 5.1.1 |
 | base+0xA8 | IMR | Per-ring interrupt mask; on these chips this is the device-wide IMR (5.3) for the render ring |
-| base+0xC0 | INSTPM | Masked instruction parser mode |
-| base+0x110 | BBSTATE | Batch buffer state |
+| base+0xC0 | INSTPM | Masked instruction parser mode, saved with the context; bits in 5.1.1 |
+| base+0x110 | BBSTATE | Batch buffer state, saved with the context. Bit 5: the current batch is non-secure (runs through the per-process GTT, no privileged commands); other bits reserved. Software must not write it; `MI_BATCH_BUFFER_START` sets it (PRM G45 Vol. 1a 8.12.6) |
 | base+0x140 | BBADDR | Address of the batch command being executed |
 | base+0x180 | CCID | Current context ID: GGTT address of the active logical context image plus flag bits |
 | base+0x1D0 | ECOSKPD | Masked. Bit 4: disable save/restore of the constant buffer with the context |
@@ -271,17 +305,20 @@ Render-ring registers at fixed addresses:
 | 0x2024 | PGTBL_ER | Page table error bits; write 0 to clear after an error |
 | 0x2064 | IPEIR_I965 | Error identity on 965 and later |
 | 0x2068 | IPEHR_I965 | Error command header on 965 and later |
-| 0x206C | INSTDONE_I965 | Idle bits, first word |
-| 0x207C | INSTDONE1 | Idle bits, second word |
-| 0x2084 | _3D_CHICKEN | Masked chicken bits |
-| 0x2088 | PWRCTXA | Bit 0: power context enable; bits 31:12: address of the power context (render standby) |
-| 0x208C | _3D_CHICKEN2 | Masked. Bit 14: WM read pipelined |
-| 0x2090 | _3D_CHICKEN3 | Masked chicken bits |
+| 0x206C | INSTDONE_I965 | Idle bits, first word (5.1.1) |
+| 0x207C | INSTDONE1 | Idle bits, second word (5.1.1) |
+| 0x2084 | _3D_CHICKEN | Reserved on these chips: the register maps of the 965 PRM (Vol. 1) and G45 PRM (Vol. 1a) list 0x2084 as reserved, and mainline's only named bit (10) is a Sandy Bridge HiZ fix. Never written; a driver does not need it |
+| 0x2088 | PWRCTXA | Bit 0: power context enable; bits 4:1: size in pages (read only, 0 = 4 KiB); bits 31:12: GGTT address of the power context. 965GM only per the PRMs ([Gen4Gen5.Context.md](Gen4Gen5.Context.md) section 4); leave 0 |
+| 0x208C | _3D_CHICKEN2 | Masked. Bit 14: WM read pipelined, i.e. disables pipelining of read flushes past the SF-to-windower interface (7.5) |
+| 0x2090 | _3D_CHICKEN3 | Masked. Bits named by mainline (`intel_gt_regs.h`), none written for Gen4/5: 12 SF provoking-vertex fix, 10 SF disable object-end cull, 5 AA line quality fix / SF disable fast-clip cull; bit 1 is Gen6. The G45 PRM register map shows 0x208D-0x2093 as reserved, so these names may apply only to later chips. Leave at reset value |
 | 0x20C4 | PGTBL_CTL2 | Bit 0: per-process GTT enable; must be 0 |
-| 0x20E4 | MI_ARB_STATE | Masked. Bit 2: display trickle feed disable (other bits tune display/render arbitration and are left at reset values) |
-| 0x2120 | CACHE_MODE_0 | Masked. Bit 8: pipelined render flush disable; bit 6: IZ optimisation disable; bit 5: ZR optimisation disable; bit 4: depth-cache eviction disable; bit 3: colour-cache eviction disable; bit 1: depth write disable; bit 0: render-cache operational flush enable |
+| 0x20E4 | MI_ARB_STATE | Masked, reset value 0x40. Bit 2: display trickle feed disable; other fields in 5.1.1, left at reset values |
+| 0x2120 | CACHE_MODE_0 | Masked. Bit 8: pipelined render flush disable; bit 6: IZ optimisation disable; bit 5: ZR optimisation disable; bit 4: depth-cache eviction disable; bit 3: colour-cache eviction disable; bit 1: depth write disable; bit 0: render-cache operational flush enable (mainline names). The PRMs disagree, see 5.1.1 |
+| 0x2124 | CACHE_MODE_1 | Masked. Saved with the context. Bit 12 toggles the vertex cache in the 965 media-switch erratum ([Gen4Gen5.Media.md](Gen4Gen5.Media.md) 2.2) |
 | 0x2170 | GFX_FLSH_CNTL | Write 0 to flush the GTT TLBs after changing PGTBL_CTL |
-| 0x21A0 | CXT_SIZE | Size of the logical context image in 64-byte units minus 1: bytes = `(value + 1) * 64`, rounded up to 4 KiB |
+| 0x21A0 | CXT_SIZE | Size of the logical context image including extended state in 64-byte units minus 1 (bits 4:0; reset value 0x13 = 1280 bytes): bytes = `(value + 1) * 64`, rounded up to 4 KiB |
+| 0x21A4 | CXT_SIZE_NOEXT | Same without the extended state (reset value 0xF = 1024 bytes) |
+| 0x2358 | TIMESTAMP | 64-bit free-running counter, low dword at 0x2358, high at 0x235C (11.16) |
 
 Pipeline statistics counters (64-bit, low dword at the offset, high dword at +4, read-only; they count only while the matching
 statistics-enable bit of the stage's unit state is set):
@@ -295,6 +332,154 @@ statistics-enable bit of the stage's unit state is set):
 | 0x2330 | GS primitives | | |
 
 The reference driver does not read these on Gen4/5 with `MI_STORE_REGISTER_MEM`; occlusion queries use `PIPE_CONTROL` (section 11).
+GM45 adds the stream-output counters SO_PRIM_STORAGE_NEEDED (0x2280) and SO_NUM_PRIMS_WRITTEN (0x2288), 64 bits each, saved with the
+context (G45 PRM 8.16.13-14).
+
+### 5.1.1 Status and mode register fields
+
+**INSTDONE_I965 (0x206C)**, a set bit means the unit is idle (igt-gpu-tools `lib/instdone.c`):
+
+| Bits | 965G, 965GM, G4X | Ironlake |
+|---|---|---|
+| 31:28 | Row 0 EU 0..3 (bit 31 = EU 0, bit 28 = EU 3) | Row 0 EU 0..3 (same order) |
+| 27:24 | Row 1 EU 0..3 | Row 1 EU 0..3 |
+| 23:20 | 23 SF, 22 SE, 21 WM, 20 reserved | Row 2 EU 0..3 |
+| 19 | - | VCP |
+| 18:16 | 18 dispatcher, 17 projection and LOD, 16 DG | Row 0..2 math unit (18 row 0) |
+| 15 | Quad cache | VC1 |
+| 14:12 | 14 texture fetch, 13 texture decompress, 12 sampler cache | Row 0..2 message arbiter (14 row 0) |
+| 11:9 | 11 filter, 10 bypass FIFO, 9 PS | Row 0..2 instruction cache (11 row 0) |
+| 8 | CC | VFE |
+| 7 | Map filter | TD |
+| 6 | Map L2 idle | SVTS |
+| 5 | Message arbiter row 0 | TS |
+| 4 | Message arbiter row 1 | GW |
+| 3 | Instruction cache row 0 | AI |
+| 2 | Instruction cache row 1 | AC |
+| 1 | CP | AM |
+| 0 | Ring 0 enable | - |
+
+**INSTDONE1 (0x207C)**, idle bits (igt-gpu-tools `lib/instdone.c`):
+
+| Bit | 965G, 965GM | G4X, Ironlake |
+|---|---|---|
+| 31 | - | BCS (blitter) |
+| 30 | - | CS |
+| 29 | - | MASF |
+| 28 | - | SVDW |
+| 27 | - | SVDR |
+| 26 | - | SVRW |
+| 25 | - | SVRR |
+| 24 | - | ISC |
+| 23 | - | MT |
+| 22 | - | RC |
+| 21 | - | DAP |
+| 20 | - | MAWB |
+| 19 | GW CS CR | MT idle |
+| 18 | SVSM | GBLT busy (inverted sense; igt skips it) |
+| 17 | SVDW | SVSM |
+| 16 | SVDR | MASM |
+| 15 | SVRW | QC |
+| 14 | SVRR | FL |
+| 13 | SVTW | SC |
+| 12 | MASM | DM |
+| 11 | MASF | FT |
+| 10 | MAW | DG |
+| 9 | EM1 | SI |
+| 8 | EM0 (CR) | SO |
+| 7 | UC1 | PL |
+| 6 | UC0 | WIZ |
+| 5 | URB | URB |
+| 4 | ISC | SF |
+| 3 | CL | CL |
+| 2 | GS | GS |
+| 1 | VS0 | VS0 |
+| 0 | VF | VF |
+
+A hang report lists the units whose bits are 0; the first busy unit in pipeline order (VF, VS, GS, CL, SF, WM, PS, CC, sampler,
+data port) is usually the one that stopped.
+
+**INSTPM (base + 0xC0)**, masked (bits 31:16 are write enables for 15:0, read as 0), saved with the context (G45 PRM 8.12.1):
+
+| Bit | Meaning |
+|---|---|
+| 10 | Forward progress disable (GM45+, per-process mode only): allow preemption without forward progress |
+| 8 | Memory sync enable (Sandy Bridge; reserved here) |
+| 7 | `CONSTANT_BUFFER` address is an offset from the surface state base, with bounds checking |
+| 6 | `CONSTANT_BUFFER` address offset disable: 0 = offset from the general state base (checked), 1 = graphics address (unchecked) |
+| 5 | Sync flush enable: request a sync flush; cleared by hardware when done. Stop the rings first (MI_MODE bit 8, wait for bit 9), set this bit, wait for it to clear, then clear STOP_RING. Must not be used while a media scoreboard kernel runs (erratum) |
+| 4 | Global debug enable (the debug counters count) |
+| 3 | BLT instruction disable: parse and check BLT commands but do not execute them |
+| 2 | 3D rendering instruction disable (must be set whenever bit 1 is) |
+| 1 | 3D state instruction disable |
+| 0 | Texture palette load disable |
+
+Reset value 0; the drivers of this document leave it there (constant buffer address as a general-state offset, as 11.4 assumes).
+
+**MI_MODE (base + 0x9C)**, masked (G45 PRM 8.14.4; mainline names in parentheses):
+
+| Bit | Meaning |
+|---|---|
+| 15 | Suspend flush: 0 delay flushes for sync flush or VT-d, 1 do not delay (GM45); also set by `MI_SUSPEND_FLUSH` on later parts |
+| 14 | Async flip performance mode: 0 the flip stall is in the windower, 1 in the command streamer (GM45) (`ASYNC_FLIP_PERF_DISABLE`) |
+| 13 | Flush performance mode (965GM, GM45): 1 = slow legacy restore with a non-pipelined state flush |
+| 11 | Invalidate UHPTR enable: clear the valid bit of UHPTR (0x2134 bit 0) when the head reaches it |
+| 10 | Power-of-two fences enable (a performance hint that all fence pitches are powers of two) |
+| 9 | Rings idle (read only) |
+| 8 | Stop rings: parser and ring arbitration off; wait for bit 9 before relying on it; clear to resume |
+| 7 | Vertex shader cache mode: 0 normal (reference counted), 1 LRA (validation only) |
+| 6 | VS timer dispatch enable: dispatch a single vertex after a timeout instead of waiting for a pair. Must be set for normal operation to avoid a hardware deadlock (PRM) |
+| 5 | FBC2 modification enable: frame buffer compression watches writes to the front buffer |
+| 3 | Physical batch buffers over 4 KiB allowed (test mode) |
+| 2 | GM45 B-step: depth of `PIPE_CONTROL` queue, 0 = 8, 1 = 4 |
+| 1 | Dummy read disable: skip the dummy memory read that completes a flush |
+| 0 | Mask-IIR disable: show interrupts while an interrupt acknowledge is pending |
+
+Mainline also names bit 12 `MI_FLUSH_ENABLE`, a Sandy Bridge bit; it is reserved here.
+
+**MI_ARB_STATE (0x20E4)**, masked, reset value 0x40, saved with the context (dwords 06-07 of the image, [Gen4Gen5.Context.md](Gen4Gen5.Context.md)).
+The G45 PRM (Vol. 1a 8.14.2) and mainline (`i915_reg.h`) disagree on bits 14:9: mainline names them, but its names come from the
+915/945 generation; the G45 PRM marks 14:9 reserved (read/write, software must keep their value). Mainline never writes them on these
+chips; leave them as read.
+
+| Bits | G45 PRM 8.14.2 | Mainline name (pre-965 meaning) |
+|---|---|---|
+| 15 | TLB request priority: 0 TLB fetches above their data requests (normal), 1 TLBs lowest (above FBC), sampler TLB above render TLB | Render TLB low priority |
+| 14 | Reserved | Isochronous requests wait for GTT fetch (test mode) |
+| 13:12 | Reserved | Block grant count for display planes: 0 = 8, 1 = 4, 2 = 2, 3 = 0 (do not use) |
+| 11 | Reserved | Render writes may complete in C2/C3/C4 (blocked there otherwise) |
+| 10 | Reserved | Acknowledge async flips immediately |
+| 9 | Reserved | Dual data-phase disable |
+| 8 | Cacheable writes from the render command streamer are not snooped on the FSB (1) or are snooped (0); erratum: undefined on 965G A-step | Cache snoop disable |
+| 7:5 | Page-hit grace period before a low-priority stream is switched away, in 64-byte requests: 0..7 = 1 (no grace period), 2, 4, 6, 8, 10, 14, 16; reset value 2 (4 requests). Not applied to isochronous streams | Time slice, same encoding |
+| 4 | Grace-period page size: 0 = 4 KiB (default), 1 = 8 KiB | Same |
+| 3 | Reserved | - |
+| 2 | Display A/B trickle feed disable. The PRM requires it set on 965G and 965GM | Same |
+| 1 | Reserved | - |
+| 0 | High-priority stream order: 0 display A first, 1 display B first (set for whichever plane is primary) | Same |
+
+**IPEIR_I965 (0x2064)**: bit 3 the faulting command came from a batch buffer (0 = from the ring); bits 2:0 ring ID (0 render). The
+faulting command's first dword is in IPEHR_I965 (0x2068).
+
+**ECOSKPD (0x21D0)**, masked, reset value 0x307 although the PRM marks bits 2:0 reserved (965 PRM 8.12.5, G45 PRM Vol. 1a 8.14.5):
+bit 14 VS enhanced dual-dispatch fix disable (965G E-step; 1 = dispatch single vertices when the tracking FIFO fills), 13 clipper
+performance fix disable (965G E-step), 12 clipper DX10 software-workaround mode (965G E-step, combined with bit 9: 0/0 no workaround,
+1/0 (bit 12 set, bit 9 clear) DX10 workaround, 1/1 no ECO, DX9 workaround needed; bit 9 set alone is invalid), 11 PL unit fix
+disable, 10 RCC unit fix disable, 9 clipper "bad vertex" definition (965GM, 965G E-step: 0 such a vertex is trivially rejected, 1 it
+is clipped), 8 RCC clock-gating cell (965GM: 1 = gating enabled), 7 MAWB clock gating (965GM: 1 = enabled), 5 VFE flush-between-
+commands fix (GM45), 4 constant buffer save/restore disable (965G C1 and later; 7.5), 3 WIZ scratch-space fix (965G C-step and later:
+when set the largest per-thread scratch size code means 256 KiB and a 256 KiB scratch base must be 8 MiB aligned; when clear the
+largest is 12 KiB). Only bit 4 is written by the reference drivers.
+
+**CACHE_MODE_0 (0x2120)**: the PRMs and mainline disagree. 965 PRM 8.10.2 and G45 PRM 8.12.2: bit 15 sampler L2 disable; 14:13 sampler
+L2 page-gathering FIFO mode (0 none, 1 by page size, 2 interleaved by tile type and address, 3 both); 12:10 page gather limit; 9 sampler
+L2 TLB prefetch enable; 7:6 sampler L2 request arbitration (0 round robin, 1 fetches first, 2 constants first); 5 (965G/965GM, per
+G45 PRM) "MT constant read bug-fix disable", a chicken bit that resets to 1: while set the fix is off and constant reads must go
+through the render cache, clearing it lets constant reads use the texture cache (the 965 PRM instead calls bit 5 reserved and says it
+must be 0 although it resets to 1); 1 pixel-backend clock gating disable (GM45); 0 render-cache operational flush enable (1 needed
+only when rendering to the front buffer; must stay 0 on 965G A/B steps); bits 8, 4:2 reserved; reset value 0x6820. The Ironlake PRM (Vol. 2 Part 1 8.4.4.1) names bit 2 "depth buffer fast clear
+optimisation enable". Mainline instead names bits 1 to 8 as in the table above and sets bit 8 on G4X/ILK (7.5), which the PRMs list as
+reserved; mainline's write is what the shipping drivers do, so follow it. Nobody clears bit 5 on the 965; leave it as found.
 
 ### 5.2 Fence registers
 
@@ -526,8 +711,8 @@ Applied to the render ring after every reset and ring bring-up:
 |---|---|---|
 | all (965G, 965GM, G4X, ILK) | CACHE_MODE_0: masked clear of bit 0 | Render-cache operational flush must be off; the driver flushes explicitly |
 | G4X, ILK | CACHE_MODE_0: masked set of bit 8 | Disable pipelined render-cache flush (rendering corruption otherwise) |
-| ILK | _3D_CHICKEN2: masked set of bit 14 | WM read pipelined (the reference states no further reason) |
-| all | MI_MODE: masked set of bit 6 | VS timer dispatch (timed single-vertex dispatch). The bit does not read back as set on 965G; do not verify it there |
+| ILK | _3D_CHICKEN2: masked set of bit 14 | Disables pipelining of read flushes past the SF-to-windower interface. Mainline's comment says the B-Spec requires it on every Ironlake stepping and does not name the failure; no PRM lists the register |
+| all | MI_MODE: masked set of bit 6 | VS timer dispatch: without it the VS waits for a second vertex before dispatching, and the G45 PRM (8.14.4) requires the bit for normal operation to avoid a hardware deadlock. The bit does not read back as set on 965G; do not verify it there |
 | 965G, 965GM, G45, GM45 (not ILK) | ECOSKPD (0x21D0): masked set of bit 4 | Stop the context restore from reloading `CONSTANT_BUFFER`: when it is restored it is also executed, and the stored address may no longer be valid, which hangs the GPU. Every batch must therefore emit its own `CONSTANT_BUFFER`. The bit does not stick on 965G; the reference never reads it back on any of these chips |
 
 ### 7.6 Suspend and resume
@@ -692,13 +877,26 @@ its header:
 | 15:14 | Post-sync operation: 0 none, 1 write the 64-bit immediate, 2 write PS depth count, 3 write the timestamp | all |
 | 13 | Depth stall | all |
 | 12 | Write (render target) cache flush | all |
-| 11 | Instruction state cache invalidate (the kernel header notes it must be 0 on ILK) | all |
+| 11 | Instruction/state cache invalidate (after the flush). Must be 0 on ILK: the Ironlake PRM (Vol. 2 Part 1, 2.7.4) says so in the field itself, agreeing with the kernel header; the Gen5 XML still lists the field. Invalidate the state cache on ILK with `MI_FLUSH` bit 1 instead | 965G, 965GM, G4X |
 | 10 | Texture cache flush/invalidate | G4X, ILK |
 | 9 | Indirect state pointers disable | G4X, ILK |
 | 8 | Notify interrupt | all |
 
 Dword 1 holds the address in bits 31:3 and bit 2 = address is in the global GTT, which must be set for every post-sync write. On ILK
-dword 1 also has bit 1 = stall at pixel scoreboard and bit 0 = depth cache flush inhibit. A depth stall may not be combined with a
+dword 1 also has bit 1 = stall at pixel scoreboard (keep 0 for read fences, depth-count and timestamp writes) and bit 0 = depth cache
+flush inhibit (do not flush the HiZ, stencil and depth caches with the write flush); an Ironlake erratum says bit 0 must stay 0 (PRM).
+
+What a `PIPE_CONTROL` flushes (Ironlake PRM Vol. 2 Part 1, table 2-5):
+
+- Before G4X: the sampler and constant read caches are invalidated unless depth stall is set; the render cache is flushed only with
+  bit 12 and without depth stall; the instruction/state cache with bit 11; both vertex caches are invalidated by every `PIPE_CONTROL`.
+- G4X: with bits 10, 11 and 12 all 0 nothing is flushed or invalidated. Any one of them invalidates the sampler/constant caches and
+  both vertex caches; bit 11 also invalidates the instruction/state cache; bit 12 also writes back the render and depth caches. With
+  depth stall set only the vertex caches are invalidated and later primitives stall at the depth test.
+- ILK: as G4X. In addition, with no flush bit set and dword 1 bit 1 set the command only holds later primitives at thread dispatch;
+  with bit 12 and dword 1 bit 0 set the render cache is written back but the depth caches are not.
+- The command streamer accepts only a limited number of outstanding `PIPE_CONTROL`s (4 before GM45; GM45 B-step 8 or 4 by MI_MODE
+  bit 2); further ones stall parsing. A depth stall may not be combined with a
 render-target or depth-cache flush; a post-sync depth-count or timestamp write may not be combined with a render-target flush.
 
 ### 10.3 Ring rules
@@ -747,7 +945,10 @@ A batch ends with `MI_BATCH_BUFFER_END`; pad the batch with `MI_NOOP` to a multi
 
 The hardware can save and restore the render state (all pipelined state pointers, URB allocation, base addresses, the binding table
 pointers, drawing rectangle and so on) in a context image. Its size is `(CXT_SIZE + 1) * 64` bytes, rounded up to a page; the image is
-an ordinary GGTT-bound object with no driver-visible layout. If the size reads as zero, or the driver chooses not to use contexts, every
+an ordinary GGTT-bound object. The driver never reads or writes inside it, but the PRM documents its layout for the 965 and 4-series:
+it is a command stream (`MI_LOAD_REGISTER_IMM` of the mode registers and statistics counters, then the non-pipelined and pipelined
+state commands, all 17 vertex buffers and 18 vertex elements) that the hardware executes on restore. The full layout, the values for a
+new context and the power context are in [Gen4Gen5.Context.md](Gen4Gen5.Context.md); no layout is published for Ironlake. If the size reads as zero, or the driver chooses not to use contexts, every
 batch must emit all state it depends on.
 
 Switch sequence:
@@ -776,8 +977,12 @@ all state as lost at each new batch unless the kernel reports context support.
 
 A ring is hung when ACTHD stops changing while requests are outstanding. Before reset, capture IPEIR_I965, IPEHR_I965, INSTDONE_I965,
 INSTDONE1, INSTPS, ACTHD, BBADDR, EIR, PGTBL_ER and the ring's HEAD/TAIL/CTL for diagnosis. If CTL bit 11 (RING_WAIT) is set the ring
-is stuck in `MI_WAIT_FOR_EVENT` for an event that will not come; writing CTL with bit 11 set kicks it without a reset (unverified:
-the current reference only reports the bit). Otherwise reset
+is stuck in `MI_WAIT_FOR_EVENT` for an event that will not come; write CTL back with bit 11 set: the PRM defines a write of 1 as
+clearing the bit, ending the wait and returning the ring to arbitration, so the ring continues without a reset (Ironlake PRM Vol. 1
+Part 4 1.1.5; G45 PRM Vol. 1a 8.5 RING_BUFFER_CONTROL says the same). The G45 PRM Vol. 1b 5.3.7.2 and the 965 PRM describe the same
+cancel as clearing the bit while also setting an RB-wait write-enable bit, which no register table defines; writing
+the CTL value read back (bit 11 = 1, all other fields unchanged) satisfies the register tables' rule. The current mainline only reports the bit, so this
+recovery is documented but not exercised by any reference driver (hardware test, section 19). Otherwise reset
 (section 15), then run 7.3 and 7.5 again, set HEAD past the guilty request, and mark the guilty context's image invalid (10.5).
 
 ## 11. Rendering and compute state
@@ -867,15 +1072,19 @@ Algorithm:
    `cs_start = sf_start + nr_sf * sfsize`. The layout fits if `cs_start + nr_cs * csize <= urb_size`.
 2. If it does not fit, use the table's preferred counts; if that does not fit either, the minimum counts. If even that fails the state
    cannot be drawn.
-3. Emit `URB_FENCE` (3 dwords) with all five reallocate bits set and: VS fence = `gs_start`, GS fence = `clip_start`, CLIP fence =
+3. Emit `URB_FENCE` (3 dwords) with all six reallocate bits set (VS, GS, CLIP, SF, VFE, CS; both crocus and mesa-amber set the
+   VFE one too, leaving the VFE fence 0) and: VS fence = `gs_start`, GS fence = `clip_start`, CLIP fence =
    `sf_start`, SF fence = `cs_start`, CS fence = `urb_size`. Each fence is the end (exclusive) of its section.
 4. Emit `CS_URB_STATE`: number of entries = `nr_cs`, entry allocation size = `csize - 1`.
 5. Re-emit `CONSTANT_BUFFER`.
 
 **Erratum:** the three dwords of `URB_FENCE` must not cross a 64-byte boundary of the batch. With `d` = the command's dword offset in
 the batch modulo 16: if `d > 13` the command would cross, so pad with `MI_NOOP` to the next multiple of 16 dwords first. The original
-Mesa driver padded for `d > 12`. Note that the current reference code applies that test to the batch's *byte* count
-(`src/gallium/drivers/crocus/crocus_state.c`), where it can never be true; implement the rule in dwords.
+Mesa driver (mesa-amber `src/mesa/drivers/dri/i965/brw_urb.c`) pads for `d > 12`, one dword early, and its count is in dwords: its
+`USED_BATCH` (`brw_batch.h`) is the difference of two `uint32_t` pointers (declared in `brw_context.h`). The current reference code applies the same test to
+the batch's *byte* count (`src/gallium/drivers/crocus/crocus_state.c`, `crocus_batch_bytes_used`), where it can only fire at a few
+byte offsets and does not implement the rule; implement it in dwords, with the older driver's `> 12` for margin. No PRM text for the
+erratum was found in the 965, G45 or Ironlake volumes; the hardware test is in section 19.
 
 The URB allocation depends on the pipelined pointers: emit `3DSTATE_PIPELINED_POINTERS` first, then `URB_FENCE`, `CS_URB_STATE`,
 `CONSTANT_BUFFER`. Every unit state repeats its own entry count and entry size, and these must agree with the fences.
@@ -907,7 +1116,10 @@ next state change that needs it); otherwise the GPU can hang.
 
 `3DSTATE_VERTEX_BUFFERS`: header then 4 dwords per buffer (`VERTEX_BUFFER_STATE`): buffer index, access type (0 per vertex, 1 per
 instance), pitch in bytes; start address; end address = address of the **last valid byte** (the hardware bounds-checks against it);
-instance step rate. The reference uses at most 16 application buffers plus two internal ones; the hardware limit was not confirmed.
+instance step rate. The hardware has 17 vertex buffers (index 0..16) and 18 vertex elements: the Ironlake PRM (Vol. 2 Part 1, vertex
+fetch) gives the index range [0,16] and "up to 18 vertex elements", and the G45 PRM context layout saves exactly 17 buffers and 18
+elements ([Gen4Gen5.Context.md](Gen4Gen5.Context.md)). The reference uses at most 16 application buffers plus two internal ones. On
+Ironlake an index outside [0, max index] and an element that reaches past the buffer's end address read as 0 (PRM).
 
 `3DSTATE_VERTEX_ELEMENTS`: header then 2 dwords per element (`VERTEX_ELEMENT_STATE`): buffer index, valid bit, source format (codes in
 [Gen4Gen5.Formats.md](Gen4Gen5.Formats.md), column VB), source offset; then four component controls and the destination offset in the
@@ -961,9 +1173,30 @@ single program flow, dispatch GRF start 1, vertex URB read length = VUE slots / 
 `nr_gs >= 8` else 1 (field holds the count minus 1), alternate floating point mode, rendering enabled, maximum viewport index 0. The
 enable is bit 0 of the GS pointer in `3DSTATE_PIPELINED_POINTERS`.
 
-The kernel receives the primitive's vertices as URB handles plus data, allocates output VUEs with URB write messages that carry
-"allocate", and marks primitive start/end and the output topology in the message header (dword 2 of R0). On ILK the kernel must first
-obtain its output handle with an FF_SYNC message. Kernel details: `src/intel/compiler/elk/elk_compile_ff_gs.c`.
+GS thread payload (G45 PRM Vol. 2 5.4.2; the same R0 layout serves the clip kernel, 11.8):
+
+| Register | Bits | Content |
+|---|---|---|
+| R0.0 | 22:16 | Handle ID (links the thread to its FF-unit entry; pass back unchanged) |
+| R0.0 | 8:0 | URB return handle: the first output VUE handle pre-allocated for the thread |
+| R0.2 | 9 | Edge indicator 1: for POLYGON objects, edge V2 to V0 is an outside edge (last or only triangle of the polygon) |
+| R0.2 | 8 | Edge indicator 0: for POLYGON objects, edge V0 to V1 is an outside edge (first or only triangle) |
+| R0.2 | 4:0 | Primitive topology of the object; the GS unit may report TRISTRIP_REV for odd triangles of a strip |
+| R0.3 | 31:5 | Sampler state pointer (general-state offset) |
+| R0.3 | 3:0 | Per-thread scratch size code (informational) |
+| R0.4 | 31:5 | Binding table pointer (surface-state offset) |
+| R0.5 | 31:10 | Scratch space pointer (general-state offset, 1 KiB aligned) |
+| R0.5 | 0 | FFTID (mainline Mesa reads bits 7:0 of R0.5 for it, `elk_compile_ff_gs.c`) |
+| R0.6 | 23:0 | Thread ID (debug) |
+| R0.7 | 31 | Snapshot flag (debug) |
+| R1.. | | Constants, if the GS state asks for any (constant read length) |
+| then | | Vertex data of up to 6 vertices, each `vertex URB read length` registers, back to back from vertex 0 |
+
+The kernel allocates further output VUEs with URB write messages that carry "allocate", and marks primitive start/end and the output
+topology in the URB write header dword 2 (encoding in [ExecutionUnitIsa.md](ExecutionUnitIsa.md) 11.11.4). A GS or clip thread may
+hold at most `min(16, nr_entries)` un-completed handles in single-thread mode, `nr_entries / 2` in dual-thread mode (G45 PRM 6.8.1).
+On ILK the kernel must first obtain its output handle with an FF_SYNC message (also in ExecutionUnitIsa.md 11.11.4). Kernel details:
+`src/intel/compiler/elk/elk_compile_ff_gs.c`.
 
 ### 11.8 Clip stage
 
@@ -1002,8 +1235,23 @@ scale `m00`, `m11` and translation `m30`, `m31` and the framebuffer rectangle (0
 If `m00` or `m11` is 0 (degenerate viewport), all four guard-band values are 0. 8192 is half the 16384-pixel limit that applies to all
 generations up to Gen6.
 
-The clip kernel's payload: R0 header (primitive type and vertex count in dword 2), then the CURBE planes, then one URB handle and the
-VUE data per vertex. It clips against the planes whose flags are set, interpolates all varyings (perspective-correct or not as each
+The clip kernel's payload (G45 PRM Vol. 2 6.7.2): R0 as for the GS (11.7: handle ID and return handle in R0.0, binding table, scratch,
+FFTID, thread ID; R0.3 has only the scratch size, no sampler pointer), except R0.2, which carries the object's outcodes, each the OR
+over its vertices:
+
+| R0.2 bit | Meaning |
+|---|---|
+| 31, 30, 29, 28, 27, 26 | Viewport X min, X max, Y min, Y max, Z min, Z max |
+| 25, 24, 23, 22 | Guard band X min, X max, Y min, Y max |
+| 21 to 14 | User clip planes 7 down to 0 (bit 14 = plane 0). Erratum (965G before E0, 965GM B): bit 21 is instead the OR of the negative-W outcodes |
+| 13 | BAD (a vertex is invalid; the viewport and guard-band outcodes are then undefined) |
+| 12 | Negative W (GM45 and later; reserved before) |
+| 9, 8 | Edge indicators as in the GS payload |
+| 4:0 | Primitive topology, adjacency removed; TRISTRIP may be reported as TRISTRIP_REV |
+
+Erratum (965G before E0, 965GM A): all viewport and guard-band outcodes are undefined when any vertex has a negative 1/W. Then come
+the constants (the CURBE clip planes, if the state reads any), then the VUE data of up to 3 vertices, `vertex URB read length`
+registers each, back to back. It clips against the planes whose flags are set, interpolates all varyings (perspective-correct or not as each
 requires), re-computes NDC position, and emits the result as a fan or line with URB writes. It also performs the flat-shading colour
 copy, two-sided polygon mode decomposition (unfilled triangles into lines or points, with edge flags) and polygon offset selection for
 unfilled modes. Source: `elk_compile_clip.c`, `elk_clip_tri.c`, `elk_clip_line.c`, `elk_clip_point.c`, `elk_clip_unfilled.c`.
@@ -1039,9 +1287,11 @@ deltas. A **setup kernel** must turn the per-vertex varyings into plane equation
 `SF_VIEWPORT`: the viewport matrix elements m00 (x scale), m11 (y scale), m22 (z scale), m30 (x translate), m31 (y translate), m32
 (z translate), followed by the scissor rectangle (inclusive min and max x and y, 16 bits each; layout `SCISSOR_RECT` in the companion).
 
-Setup kernel payload: R0 header; R1 dword 1 the provoking-vertex/primitive information, R1 dwords 2 to 6 the determinant and the edge
-deltas dx0, dx2, dy0, dy2 computed by the fixed function; R2 z and 1/w of the three vertices (z0, 1/w0, z1, 1/w1, z2, 1/w2); from R3
-the vertex data, `read_length` registers per vertex. For each pair of varying slots the kernel computes, per component, with
+Setup kernel payload (cross-checked between the compiler, `elk_compile_sf.c`, and the G45 PRM Vol. 2 section 7.5.2): R0 header; R1.0
+bit 17 back-facing, bit 16 sprite-point enable (copied from `SF_STATE`), bits 15:0 the topology's primitive type; R1.1 the provoking
+vertex (0..2, after reordering); R1.2 the determinant; R1.3 dX0 = X1 - X0; R1.4 dX2 = X2 - X0; R1.5 dY0 = Y1 - Y0; R1.6 dY2 = Y2 - Y0;
+R1.7 reserved; R2.0 to R2.5: z0, 1/w0, z1, 1/w1, z2, 1/w2; from R3 the CURBE constants if the SF state asks for any, then the vertex
+data, `read_length` registers per vertex (V1 absent for points, V2 only for triangles and rectangles). For each pair of varying slots the kernel computes, per component, with
 `inv_det = 1 / det`, `a10 = a1 - a0`, `a20 = a2 - a0`:
 
 - for perspective-correct varyings, first multiply each vertex's value by its 1/w;
@@ -1204,10 +1454,39 @@ Stencil is part of the depth buffer (D24_UNORM_S8_UINT or D32_FLOAT_S8X24_UINT):
 chips. When the depth mip level being rendered is not expressible (same limits as for colour), the reference renders to an aligned
 temporary and copies.
 
-Ironlake hardware has `3DSTATE_HIER_DEPTH_BUFFER`, `3DSTATE_STENCIL_BUFFER` and `3DSTATE_CLEAR_PARAMS` (layouts in the companion), but
-the reference driver never enables hierarchical depth or separate stencil before Gen6, so their use is not documented here.
-
 There is no fast depth clear in use: the reference clears depth and stencil by drawing a rectangle.
+
+**Ironlake hierarchical depth (HiZ), separate stencil and fast depth clear.** The reference driver never enables them before Gen6; a
+driver may leave both enable bits 0 and skip this. What the Ironlake PRM (Vol. 2 Part 1, 8.4.4 to 8.4.6) specifies, in short:
+
+1. Buffers. The HiZ buffer and the separate stencil buffer must be Y-tiled, uncached main memory, base address tile aligned, pitch a
+   multiple of 128 bytes in [128 B, 128 KiB]. Both inherit surface type, size, array range and coordinate offsets from
+   `3DSTATE_DEPTH_BUFFER`. HiZ size (with the depth buffer's width, height and depth fields each plus one): width in bytes
+   `ceil(W / 16) * 16`; height in rows `2 * D` for 1D, `ceil(H / 8) * 4 * D` for 2D and 3D, `ceil(H / 8) * 24 * D` for cube; the
+   content is private to the hardware. The separate stencil buffer is S8_UINT, has no LOD field (one buffer per mip level, re-sent with
+   each depth buffer change of LOD), is stored with two rows interleaved so its pitch field is twice the width-based pitch, and a 2D
+   array needs twice the normal per-slice height (erratum).
+2. Enable. `3DSTATE_DEPTH_BUFFER` dword 1 bit 22 (HiZ) and bit 21 (separate stencil), then `3DSTATE_HIER_DEPTH_BUFFER` (dword 1 pitch -
+   1 in bits 16:0, dword 2 address) and `3DSTATE_STENCIL_BUFFER` (same layout). The reference's rule "set both or neither" matches
+   the fast-clear restrictions below. HiZ must be off with D16_UNORM, and off for software tiled rendering.
+3. Clear value. When HiZ is enabled, `3DSTATE_CLEAR_PARAMS` (dword 0 bit 15 "valid", dword 1 the clear depth: IEEE float for the
+   float formats, 24-bit UNORM in bits 23:0 for D24 formats, 16-bit UNORM in 15:0 for D16) must follow every `3DSTATE_DEPTH_BUFFER`,
+   and a valid clear value must exist before any context switch (send the command with valid = 1, or do a depth clear first);
+   otherwise the context save stores an undefined clear value and the restore loads it.
+4. Fast depth clear: `WM_STATE` dword 5 bit 7 (Depth Buffer Clear). Before it, if anything was rendered, a `PIPE_CONTROL` with write
+   cache flush and depth-cache flush inhibit 0. Then draw one rectangle over the area with depth test off, depth write on, pixel
+   shader dispatch, alpha test, kill-pixel and computed depth off. Stencil can be cleared in the same pass (stencil write on, stencil
+   test off, pass-op REPLACE). The fast-clear optimisation (CACHE_MODE_0 bit 2) must be off for D32_FLOAT_S8X24_UINT,
+   D24_UNORM_S8_UINT and D16_UNORM, when separate stencil is off, and when separate stencil is cleared to 0. A partial clear with a new
+   value needs a depth resolve first. After the clear rectangle, flush before the next draw.
+5. Depth resolve (`WM_STATE` dword 5 bit 8), before the depth buffer is sampled, read by the CPU or used as a blit source: draw a
+   rectangle of the same size as the last clear, without changing depth state since that clear, with depth test on and function
+   NEVER, depth write on, stencil test and write off, and the shader-related enables off as in step 4.
+6. HiZ resolve (`WM_STATE` dword 5 bit 9), after the depth buffer was written other than by 3D rendering: one full render-target
+   rectangle with depth test off, depth write on, stencil off, shader enables off. Bits 7, 8 and 9 are mutually exclusive.
+7. Errata: with alpha test or kill-pixel and a GREATER/GEQUAL/LESS/LEQUAL depth function, HiZ must be disabled for that rendering and
+   a HiZ resolve done before it is enabled again; separate stencil must be disabled whenever the application uses alpha test or
+   kill-pixel.
 
 ### 11.15 Flushes and cache coherency
 
@@ -1223,10 +1502,24 @@ There is no fast depth clear in use: the reference clears depth and stencil by d
 
 - **Occlusion**: set the WM statistics enable (11.10), then at the start and end of the query emit `PIPE_CONTROL` with post-sync "write
   PS depth count" and depth stall, address = a 64-bit slot in a GGTT buffer (bit 2 of the address dword set). Result = end - start.
-- **Timestamp / elapsed time** (the reference exposes elapsed time on ILK only): `PIPE_CONTROL` with post-sync "write timestamp". The
-  counter ticks at 12.5 MHz (80 ns). The reference user-mode driver treats the value as 36 bits wide on every generation it supports,
-these included: mask the result to 36 bits and add 2^36 to a difference whose end is below its start. Whether the hardware itself
-keeps more bits is unverified.
+- **Timestamp / elapsed time** (the reference exposes elapsed time on ILK only): `PIPE_CONTROL` with post-sync "write timestamp"
+  writes the 64-bit TIMESTAMP register (0x2358). It is not reset by a graphics reset or restored with a context; writing 0 resets it
+  (on GM45 a write of any value to either dword resets it), and software must not write other values. The sources disagree on its
+  rate and width:
+
+  | Chip | PRM (G45 Vol. 1a 8.16.10-11) | Mainline Linux (`gt/intel_gt_clock_utils.c`) | Reference user-mode driver |
+  |---|---|---|---|
+  | 965G, 965GM | 64-bit count, increments every 16 hclk (hclk = FSB clock, from the MCHBAR CLKCFG register) | Counts at FSB frequency / 4 (its comment reports that a hardware test found no division by 16) | 12.5 MHz, 36 bits |
+  | G4X | GM45 section: bits 63:32 count 1.024 us units, bits 31:20 count 1/4 ns, bits 19:0 are 0 | Bits 63:32 tick every 1024 ns | 12.5 MHz, 36 bits |
+  | ILK | (no Ironlake text) | Bits 63:32 tick every 1000 ns; bits 31:0 read 0 | 12.5 MHz, 36 bits |
+
+  The reference user-mode driver (crocus, `TIMESTAMP_BITS` = 36; mesa-amber `brw_queryobj.c` assumes the same width and calls it a best guess) masks
+  the value to 36 bits and adds 2^36 to a difference whose end is below its start, with 80 ns per tick. mesa-amber
+  `brw_screen.c` also probes how the kernel's register read returns the counter: if reading `TIMESTAMP | 1` works it gets the full
+  value; otherwise, if the upper dword of a plain read changes between a few reads, the low 32 bits of the counter are in the upper
+  dword (the kernel shifted it); if only the lower dword changes it is unshifted; if nothing changes there is no timestamp. For a new
+  driver: take the rate from mainline (it is what `CS_TIMESTAMP` frequency reports to user space), use the upper dword on G4X and
+  ILK, and treat the width as unknown above 36 bits until the hardware test of section 19 is run.
 - Availability is known when the batch containing the end snapshot has completed.
 
 ### 11.17 BLT commands
@@ -1280,11 +1573,13 @@ See [DisplayLegacy.md](DisplayLegacy.md). Render-side dependencies only:
 
 G4X and Ironlake have a second ring at 0x4000 for video bitstream decoding. It is brought up and fed exactly like the render ring
 (7.3, 10.3, 10.4 with the two-command flush), has its own user interrupt bit (section 14), no logical contexts, and no HWSTAM write.
-On G4X a media reset needs the VCP clock-gating workaround of section 15. The decode command set is outside this document.
+On G4X a media reset needs the VCP clock-gating workaround of section 15. Its command set (the AVC BSD commands, error registers
+0x4400/0x4404) is in [Gen4Gen5.Media.md](Gen4Gen5.Media.md) section 4.
 
-On all chips the render ring can also run the media pipeline (`PIPELINE_SELECT` = 1, media state and object commands) on the EUs; it is
-not covered here. Always return to the 3D pipeline with `PIPELINE_SELECT` before 3D commands, and re-emit the pipelined pointers after
-switching.
+On all chips the render ring can also run the media pipeline (`PIPELINE_SELECT` = 1, media state and object commands) on the EUs:
+generic kernels, MPEG-2 in VLD mode (965GM, G4X, ILK) or IS mode, and on G4X/ILK the AVC-IT/AVC-MC/VC1-IT modes that the H.264 path
+uses together with the video ring. All of it is in [Gen4Gen5.Media.md](Gen4Gen5.Media.md). Always return to the 3D pipeline with
+`MI_FLUSH` and `PIPELINE_SELECT` before 3D commands, and re-emit the URB fences and pipelined pointers after switching.
 
 ## 14. Interrupts
 
@@ -1376,11 +1671,25 @@ acknowledge the master-error interrupt.
 
 ### 15.2 Render standby
 
-Ironlake (and, judging by the register set, the mobile 965 and GM45; unverified) supports a render standby state (RC6) that needs a
-"power context" image (PWRCTXA, 0x2088). The reference
-driver does not enable it on any chip of this document, and neither should a new driver without the vendor documentation: leave PWRCTXA
-bit 0 as found (0). On Ironlake firmware may still enter render standby, which is why every MMIO access is preceded by the wake write
-of section 6.
+Which chips have render standby:
+
+- **965GM**: the 965 and G45 PRMs define PWRCTXA ([DevCL] only) and a power-context image so that the render voltage can be removed
+  when idle; the register and the image layout are in [Gen4Gen5.Context.md](Gen4Gen5.Context.md) section 4. The sequence that
+  enters and leaves the state is in a non-public document (the PRM refers to the chipset EDS).
+- **GM45, G45**: the G45 PRM lists PWRCTXA as 965GM only and documents no other render-standby control; mainline's annotation of
+  PWRCTXA ("965GM+") is the only hint that later chips have it.
+- **Ironlake**: render standby is controlled from the MCHBAR mirror register RSTDBYCTL (0x111B8), which mainline decodes for its
+  debug output (`gt/intel_gt_pm_debugfs.c`, field names in `gt/intel_gt_regs.h`): bit 31 RS1 enable, 30 RS2 enable, 29 RS3 enable,
+  28 display D3 implies RS3, 27 ignore RSx promotion timers, 26 reset-warn from the PCH wakes, 25 fast voltage ramp, 24 trunk-gating
+  hysteresis, 23 software exit (leave RSx and prevent re-entry; render standby is "enabled" while this is 0), 22:20 current state
+  (0 on, 1 RC1, 2 RC1E, 3 RS1, 4 RS2 = RC6, 6 RS3; RS3 and deep RC6 are not supported on Ironlake), 19 wake-counter limit prevents
+  RSx, 18 RS requests control on RS1/RS2, 17 RSx coupled to CPU C-states, 16 RS2 allowed in CPU C0, 15:14 RS1 context save (0 none,
+  2 save, 3 save and restore), 13:12 normal sleep-exit latency selection. CRSTANDVID (0x11100, 16 bit): bits 5:0 RS1 VID, bits 13:8
+  RS2 VID. The Ironlake PRM volumes read do not describe it, and Ironlake has no PWRCTXA in its PRM.
+
+No reference driver enables render standby on any chip of this document, and the enabling sequence is not in any source found:
+leave PWRCTXA bit 0 at 0 and RSTDBYCTL as firmware left it. On Ironlake firmware may still enter render standby, which is why every
+MMIO access is preceded by the wake write of section 6; read RSTDBYCTL bits 22:20 to see the current state.
 
 ### 15.3 Ironlake dynamic render frequency (DRPS), mobile only
 
@@ -1485,7 +1794,8 @@ Estimates (all integer arithmetic; `dt` in milliseconds):
 
 - **Chipset power (mW)**: if less than or equal to 10 ms passed since the last sample, return the previous value. Otherwise
   `total = DMIEC + DDREC + CSIEC`, `delta = total - previous total`, power = `((m * delta / dt) + c) / 10`. Counter wrap is not
-  handled by the reference.
+  handled by the reference, and the counters' width is unknown (section 19): until it is measured, discard a sample whose total is
+  below the previous one.
 - **Graphics dynamic power (mW)**: sampled at most every 10 ms: `GFXEC delta * 1181 / (dt * 10)`.
 - **MCH temperature (degrees C)**: `slope * TR1 / 127 - intercept`, with TR1 read as 8 bits and slope and intercept from TSFS.
 - **Graphics static power**: take the VID of the current frequency point (PXVFREQ bits 30:24) and convert it to a voltage code `vd`:
@@ -1542,11 +1852,16 @@ There is no thermal throttling interface for the render engine on these chips be
 | 37 | all | BLT | Coordinates below 32768; tiled pitch in dwords; no Y tiling (11.17) |
 | 38 | all | Quads, quad strips, polygons, line loops | Need a GS kernel or CPU conversion (11.5, 11.7) |
 | 39 | all | `PIPE_CONTROL` post-sync writes | Address needs the global-GTT bit (10.2) |
-| 40 | ILK | `PIPE_CONTROL` | Instruction-cache invalidate bit should be 0 (10.2, open gap) |
+| 40 | ILK | `PIPE_CONTROL` | Instruction-cache invalidate bit must be 0 (10.2; Ironlake PRM) |
 | 41 | 965G, 965GM | Vertices with negative W | VS sets VUE header bit 6 and zeroes NDC; clip state enables flag 6 (11.3, 11.8) |
 | 42 | ILK | Tiled surfaces | Set the DISP_ARB_CTL swizzle bit at init, after reset and on resume (9.4) |
 | 43 | G45, GM45 | Stolen memory | Exclude the reserved hole at the top (7.2) |
 | 44 | 965G, 965GM | Stolen memory | The GTT page table may lie inside it; exclude it (7.2) |
+| 45 | ILK | `PIPE_CONTROL` | Dword 1 bit 0 (depth cache flush inhibit) must be 0 (10.2; Ironlake PRM erratum) |
+| 46 | ILK | HiZ enabled | Send a valid `3DSTATE_CLEAR_PARAMS` after every depth buffer change and before any context switch (11.14; Ironlake PRM) |
+| 47 | ILK | HiZ / separate stencil with alpha test or kill-pixel | Disable separate stencil; disable HiZ for ordered depth functions and resolve before re-enabling (11.14) |
+| 48 | 965G B/C, 965GM | 3D to media switch | Vertex-cache toggle through CACHE_MODE_1, empty 3D URB fences (Media companion 2.2) |
+| 49 | 965G | VLD mode | Not available (erratum); use IS mode or CPU decode (Media companion 1) |
 
 ## 17. Kernel-to-user interface
 
@@ -1563,7 +1878,7 @@ offer the same capabilities):
 | Synchronisation | Sync objects / fence arrays on execbuffer | Software-only: built from request completion |
 | Logical contexts | Context create/destroy | Backed by `MI_SET_CONTEXT` (10.5). Without them the driver must assume all state is lost between batches; the reference re-emits everything at batch start regardless and treats a context only as isolation from other clients |
 | Reset notification | Reset-statistics query per context | So that a guilty or innocent context learns that its state was lost |
-| Timestamp frequency | Parameter | 12.5 MHz |
+| Timestamp frequency | Parameter | Mainline reports FSB/4 on 965, 976.5625 kHz (one tick per 1024 ns) on G4X, 1 MHz on ILK; the reference user-mode driver ignores it and assumes 12.5 MHz (11.16) |
 
 Sizes used by the reference: command buffer 20 KiB, grown up to 256 KiB by chaining with `MI_BATCH_BUFFER_START`; 16 bytes kept in
 reserve at the end for `MI_BATCH_BUFFER_END` and padding; state buffer 16 KiB up to 64 KiB (all offsets relative to surface state base
@@ -1597,39 +1912,79 @@ it, and must emit the invalidating flush of 10.4 between clients.
 19. Vertex buffers, elements, index buffer, `3DPRIMITIVE` (11.5).
 20. Flush rules (11.15), queries (11.16), BLT paths (11.17).
 21. Test each workaround of section 16 that applies to the chip at hand.
+22. Optional: video decode. Media pipeline and MPEG-2 VLD on the render ring, then the video ring with the AVC BSD and the H.264
+    render pass on ILK ([Gen4Gen5.Media.md](Gen4Gen5.Media.md)).
 
 ## 19. Open gaps
 
-Not confirmed from the sources read, or deliberately left out:
+Searched for every entry: mainline Linux and Mesa, mesa-amber, igt-gpu-tools, intel-vaapi-driver, xf86-video-intel, libdrm, and the
+public PRMs listed in section 2 (965 Vol. 1, 2, 4; G45 Vol. 1a, 1b, 2, 3, 4; Ironlake Vol. 1 Parts 1-5, Vol. 2 Parts 1-2, Vol. 4
+Parts 1-2). The 965 Vol. 3 and Ironlake Vol. 3 (display registers) were not read.
 
-- Bit meanings of INSTPM, BBSTATE, INSTPS, INSTDONE/INSTDONE1 (per-unit idle bits), _3D_CHICKEN and _3D_CHICKEN3, and the remaining
-  fields of MI_ARB_STATE are not listed; only the bits the reference drivers write are documented.
-- `PIPE_CONTROL`: the kernel header lists the instruction-cache invalidate bit as "must be zero on Ironlake" while the Gen5 XML still
-  defines it; which is right was not checked on hardware.
-- The maximum number of vertex buffers and elements is unverified.
-- The size of BAR 0 per chip is inferred from the register and GTT ranges, not read from a source.
-- Whether writing RING_WAIT to the ring control register still releases a ring stuck in `MI_WAIT_FOR_EVENT` is unverified, as is render
-  standby support on the mobile 965 and GM45.
-- The timestamp counter's real width on these chips (the reference masks to 36 bits) is unverified.
-- The meaning of the "address 1" field of the G4X stolen-reserved registers, and whether Ironlake uses ELK_STOLEN_RESERVED, are not
-  known (the reference only warns if Ironlake reports it enabled).
-- The Ironlake DRPS start point `fmax + fmin - fstart` is the reference's behaviour; whether fstart was meant literally is not known.
-- The ILK `_3D_CHICKEN2` write and the MI_MODE VS-timer write are documented with their reference names only; no source gives the
-  failure they prevent.
-- Energy-counter wrap in the Ironlake power estimate is not handled by the reference and was not worked out here.
-- The reference's `URB_FENCE` padding test operates on bytes and never fires; the dword rule in 11.3 follows the erratum's intent and
-  the older Mesa driver, and is not hardware tested.
-- The fixed-point formats of some state fields (line width, point width, LOD bias, line stipple inverse repeat count) are given in the
-  Commands companion from the XML; the prose values in 11.9, 11.10 and 11.13 are summaries and the companion is authoritative.
-- The thread payload layouts of the VS, GS and pixel kernels, and the message formats of the sampler, data port and URB shared
-  functions, belong to [ExecutionUnitIsa.md](ExecutionUnitIsa.md); only the SF and clip kernel payloads are summarised here, and the
-  GS/FF_SYNC description is a summary, not a specification.
-- Ironlake hierarchical depth, separate stencil and `3DSTATE_CLEAR_PARAMS` exist in hardware but are unused by the reference driver;
-  their programming rules are not documented here.
-- Render standby (RC6) and the power context on 965GM/GM45/Ironlake: no reference implementation; not documented.
-- The video (BSD) ring's decode commands and the media pipeline on the render ring are not covered.
-- The layout of the logical context image is opaque; only its size is known. Which state exactly is saved is not listed in the sources.
-- The SF kernel payload (R1, R2 layout) and the clip kernel payload come from one compiler implementation and were not cross-checked.
-- Aperture and GGTT size combinations per chipset were not tabulated; read the BAR and the GTT size at run time.
-- Nothing in this document was tested on hardware.
+### No public source answers these
 
+- **G4X/ILK stolen-reserved "address 1"** (CTG_STOLEN_RESERVED 0x10034, ELK_STOLEN_RESERVED 0x10048, bits 31:16): only mainline
+  defines the registers; no PRM volume read lists them (they are MCHBAR registers, documented in the non-public chipset EDS), and a web
+  search found only the mainline patches. Unknown: what "address 1" bounds, and whether Ironlake ever sets ELK_STOLEN_RESERVED bit 0.
+  The driver needs only the hole's base ("address 2", 5.6). Experiment: on a GM45 and a G45 whose BIOS reserves stolen memory for a
+  feature (for example a large DVMT setting), read both registers and BSM; if bits 31:16 << 16 equal BSM + stolen size - reserved
+  size the field is the hole's base; on an Ironlake machine log 0x10048 and confirm bit 0 is 0.
+- **Ironlake DRPS start point** (15.3): the first point mainline programs is `fmax + fmin - fstart`, not fstart. No PRM covers the
+  MCHBAR DRPS registers. Mainline's formula is documented and works; the experiment settles the meaning: on an Ironlake mobile part,
+  enable DRPS, write MEMSWCTL with point = fstart instead, read MEMSTAT bits 7:3 and PXVFREQ(fstart) and compare the current VID
+  (MEMSTAT 14:8) with the VID in PXVFREQ(fstart) bits 30:24 and with VIDSTART.
+- **Ironlake energy-counter width** (15.4): mainline adds DMIEC, DDREC and CSIEC (each read as 32 bits) into one 64-bit sum and notes
+  that per-counter overflow is not handled; no source gives the counters' width. Experiment: sample each counter every 100 ms under
+  load for several hours and record the largest value before it drops; a drop from near 2^32 means 32-bit counters, so compute deltas
+  per counter modulo 2^32 before adding.
+- **Render standby enabling** (15.2): the 965GM power-context entry sequence (the PRM points to the chipset EDS) and the Ironlake
+  RSTDBYCTL enabling sequence are in no source read. Only the register fields are documented. Render standby is a power saving, not a
+  function: leave both off (PWRCTXA bit 0 = 0, RSTDBYCTL as firmware left it), which is what every reference driver does.
+- **Ironlake logical context layout**: the Ironlake PRM declares it device dependent and publishes none (5.8.1); only the 965/G4X
+  layout is known ([Gen4Gen5.Context.md](Gen4Gen5.Context.md)). A driver never reads or writes inside the image (10.5), so this only
+  limits hang-dump decoding on Ironlake.
+
+### Not needed by a driver
+
+- **INSTPS encoding**: the PRM calls the register implementation specific and no source decodes it. A driver only records it in hang
+  dumps (5.1).
+- **_3D_CHICKEN (0x2084)**: the 965 and G45 PRM register maps list the offset as reserved and nothing writes it on these chips (5.1).
+- **GM45 per-process context layout, dwords 300-314**: the PRM table exists ([Gen4Gen5.Context.md](Gen4Gen5.Context.md) section 3)
+  but was not transcribed; that mode (per-process GTT with run lists) is never used by a driver of this document.
+- **VC-1 decode** (VC1-IT mode) and the per-macroblock inline/indirect data of the AVC-IT, AVC-MC and VC1-IT modes and their thread
+  payloads: specified in the Ironlake PRM Vol. 2 Part 2 sections 1.7.3.1 to 1.7.3.6 and 1.8.1.4 to 1.8.1.7 but not transcribed into
+  [Gen4Gen5.Media.md](Gen4Gen5.Media.md). Video decode is optional; the MPEG-2 and H.264 paths in the companion are complete for a
+  driver that ships existing kernels, and these layouts matter only to someone writing new decode kernels. No open driver implements
+  VC-1 on these chips, and the BSD's VC-1 counterpart is not described in the volumes read.
+- **GRF block field of the media interface descriptor** contradicts itself in the PRM ([Gen4Gen5.Media.md](Gen4Gen5.Media.md) 2.6);
+  15 (all registers) is the value the working driver uses and is always valid.
+
+### Covered by a sibling document
+
+- **VS and pixel-kernel thread payloads, the URB write header, FF_SYNC and the shared-function messages** (sampler, render target
+  write, data port): [ExecutionUnitIsa.md](ExecutionUnitIsa.md) 11.11 (messages, including the Gen4/5 sampler payload rules, the
+  Gen4/5 render target write and the fixed-function URB write header and FF_SYNC in 11.11.4) and 11.12.8-11.12.9 (Gen4/5 vertex and
+  pixel payloads). The GS, clip and SF payloads, which that document leaves open, are now in 11.7 to 11.9 here.
+
+### Needs a hardware test
+
+Documented behaviour is given in the section named; the test settles what the sources do not.
+
+- **BAR 0 size on G4X/ILK** (section 4): expected 4 MiB (GTT at +2 MiB, mainline); the G45 PRM table says 1 MiB. Test: PCI BAR
+  sizing probe of BAR 0 on a GM45, a G45 and an Ironlake; 4 MiB confirms mainline.
+- **RING_WAIT release** (10.6): the PRM says writing 1 to CTL bit 11 ends `MI_WAIT_FOR_EVENT`. Test: on any chip, submit
+  `MI_WAIT_FOR_EVENT` for vblank of a disabled pipe, confirm CTL bit 11 reads 1 and ACTHD is stuck, write CTL with bit 11 set, and
+  check that ACTHD advances and a following `MI_STORE_DWORD_INDEX` lands without a reset.
+- **Timestamp width and rate** (11.16): sources disagree (PRM: every 16 hclk on 965, 1.024 us in bits 63:32 on GM45; mainline: FSB/4
+  on 965, 1024 ns on G4X, 1000 ns on ILK; user-mode driver: 12.5 MHz, 36 bits). Test: read TIMESTAMP (0x2358 low, 0x235C high) twice,
+  one second apart by the CPU clock, on each chip: the delta gives the rate and which dword counts. Then leave the machine running more
+  than 92 minutes (2^36 ticks at 12.5 MHz) and check whether any bit above the 36th becomes set; if it does, the counter is wider than
+  the reference assumes.
+- **`URB_FENCE` cache-line erratum** (11.3): no PRM text found. Test: on a 965G, emit `URB_FENCE` at each dword offset 0..15 within a
+  64-byte line in a loop of draws with changing fences; a hang or corrupt output only at offsets 14 and 15 confirms the rule.
+- **PWRCTXA on GM45 and Ironlake** (15.2): PRMs say 965GM only, mainline says "965GM+". Test: write 0xFFFFF000 to 0x2088 with bit 0
+  clear on a GM45 and an Ironlake and read back; a register that keeps the bits exists. Restore 0 afterwards.
+- **CACHE_MODE_0** (5.1.1): mainline's bit 8 write on G4X/ILK hits a bit the PRMs call reserved, and the 965 PRM requires bit 5 = 0
+  where it resets to 1. Test: read the register after reset on each chip; then run the reference workaround set with and without
+  clearing bit 5 on a 965G and compare rendering of a texture-heavy test.
+- **Everything else**: nothing in this document or its companions has been tested on hardware.

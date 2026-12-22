@@ -25,8 +25,9 @@ model and the tiling and Z-compression regions), [NV50Tesla.md](NV50Tesla.md), [
 format), [ShaderIsa.md](ShaderIsa.md) (shader instructions; not used here).
 
 Register offsets are BAR0 (MMIO) byte offsets unless noted. "ms" timeouts are the ones nouveau uses; the hardware does not
-specify them. Values not confirmed by more than one source, or whose meaning is inferred, are marked (unverified) and listed in
-section 19.
+specify them. A fact taken from a source other than nouveau or Mesa names that source in brackets beside it ([envytools],
+[hwref TU104], [nvgpu], [open-rm]; the exact files are in section 2). What no source settles is listed in section 19, together
+with the hardware test that would settle it.
 
 ## 1. Scope and identification
 
@@ -64,7 +65,8 @@ page tables, writes GPFIFO entries, USERD GP_PUT and rings the doorbell.
 
 - NV1A (nForce IGP) and NV1F (nForce2 IGP) take "VRAM" from system memory, sized from the host bridge (section 9.1).
 - C51/MCP6x (NV4x IGPs) are handled as NV44-class chips; their VRAM is stolen memory whose size is reported through 0x10020c
-  like discrete NV4x (unverified for every board). nouveau reports the memory type of NV4E (C51) as unknown.
+  like discrete NV4x. No source gives a per-IGP sizing rule different from that one; the boards were not checked (section 19,
+  hardware tests). nouveau reports the memory type of NV4E (C51) as unknown.
 - MCP77/MCP79 (0xaa, 0xac) and MCP89 (0xaf) use NV50-format page tables with no compression; VRAM is a stolen system-memory
   range given by 0x100e10/0x100e14 (section 9.1). Every "VRAM" PTE on these chips uses aperture 3 (system non-coherent) with
   the stolen base added to the address (9.5.1).
@@ -92,8 +94,36 @@ Everything here was taken from the following, read as reference only:
   `ampere/ga100/dev_runlist.h` (per-runlist block and channel RAM fields), `hopper/gh100/dev_mmu.h` (VER3). Where this document
   gives a field from these headers it says "hwref"; nouveau does not necessarily use every such field.
 
+Sources used to close the gaps of the first version (all read only; each fact taken from them carries the tag in brackets):
+
+- [hwref TU104], [hwref GA100], [hwref GV100]: NVIDIA's published register manuals, `nvidia-open-gpu-doc/manuals/`
+  `turing/tu104/` (`dev_ram.ref.txt` RAMFC, RAMIN, USERD, runlist entries, pushbuffer and GPFIFO formats; `dev_pbdma.ref.txt`
+  PBDMA registers, interrupts, TIMEOUT, INTR_STALL, CONFIG, SET_CHANNEL_INFO, SEM_EXECUTE, ACQUIRE; `dev_fifo.ref.txt`
+  PFIFO interrupts, runlist 0x2b00 registers, CTXSW timeout info, timeouts, PCCSR channel RAM; `dev_vm.ref.txt` fault buffers,
+  invalidate, fault status; `dev_mmu_fault.ref.txt` fault-buffer entry; `dev_bus.ref.txt` BAR0 window and BAR bindings;
+  `dev_ctrl.ref.txt` VIRTUAL_CHANNEL_CFG; `dev_usermode.ref.txt` doorbell handle; `dev_nv_xve3g_fn0.ref.txt` PCI BARs;
+  `pri_mmu_both.ref.txt`, `pri_mmu_hub.ref.txt`, `pri_mmu_hshub.ref.txt` MMU control, invalidate, debug buffers, HSMMU),
+  `ampere/ga100/` (`dev_runlist.ref.txt`, `dev_ram.ref.txt`, `dev_pbdma.ref.txt` INTR_NOTIFY, `dev_nv_xve3g_fn0.ref.txt`) and
+  `volta/gv100/` (`dev_mmu.ref.txt` kinds, `pri_mmu_hshub.ref.txt`); the published host class header
+  `classes/host/clc76f.h`.
+- [open-rm]: NVIDIA's open kernel modules 620.85.02 (`nvidia-open-gpu-kernel-modules`): published reference headers
+  `src/common/inc/swref/published/` (`maxwell/gm107/dev_fb.h`, `dev_mmu.h`; `pascal/gp100/dev_fb.h`; `disp/v02_04` and
+  `disp/v03_00/dev_disp.h`) and the driver sources `src/nvidia/src/kernel/gpu/mem_sys/arch/maxwell/kern_mem_sys_gm107.c`
+  (system-memory flush buffer) and `src/nvidia/src/kernel/gpu/disp/inst_mem/arch/v03/disp_inst_mem_0300.c` (display DMA
+  objects).
+- [nvgpu]: NVIDIA's Tegra GPU driver (`nvgpu/drivers/gpu/nvgpu`): generated register headers `include/nvgpu/hw/gk20a`,
+  `gm20b`, `gp10b`, `gv11b` (`hw_pbdma_*.h`, `hw_fifo_*.h`, `hw_ram_*.h`, `hw_gmmu_*.h`, `hw_fb_*.h`) and
+  `gk20a/fifo_gk20a.c`, `gk20a/mm_gk20a.c`.
+- [envytools]: the envytools reverse-engineering database and documentation: `rnndb/bus/pmc.xml`, `rnndb/bus/pbus.xml`,
+  `rnndb/fifo/nv4_pfifo.xml`, `g80_pfifo.xml`, `gf100_pfifo.xml`, `rnndb/memory/g80_pfb.xml`, `nv10_pfb.xml`;
+  `docs/hw/memory/g80-vm.rst` (channel structure, DMA objects, NV50 page tables), `docs/hw/bus/pbus.rst`,
+  `docs/hw/memory/g80-remap.rst`, `docs/hw/fifo/intro.rst`, `dma-pusher.rst`, `puller.rst`. envytools is
+  reverse-engineered; where it and nouveau disagree, the text gives both and says which one mainline follows.
+
 Generated material: the two companion files were produced by a script that parses the C tables and header definitions listed
-above; regenerate them rather than editing by hand.
+above; regenerate them rather than editing by hand. Two prose lines were corrected in place after generation (the kind
+markers in Tables section 1 and the AMPERE_CHANNEL_GPFIFO_B heading in HostClasses); carry those corrections into the
+generator.
 
 ## 3. Hardware overview
 
@@ -164,9 +194,13 @@ the engine bound to the subchannel.
 
 | BAR | NV04-NV3x | NV40 family | NV50-G9x | GF100 and later |
 |---|---|---|---|---|
-| BAR0 | 16 MiB MMIO | 16 MiB MMIO | 16 MiB MMIO | 16 MiB MMIO (32 MiB on some later parts, unverified) |
+| BAR0 | 16 MiB MMIO | 16 MiB MMIO | 16 MiB MMIO | 16 MiB MMIO, not prefetchable. TU104: 32-bit only, base field [31:24] of config offset 0x10, so exactly 16 MiB; GA100: the same 16 MiB, but ADDRESS_TYPE and PREFETCHABLE are strap-set there, so the BAR may read back as 64-bit (ADDRESS_TYPE 2) and prefetchable [hwref TU104/GA100 dev_nv_xve3g_fn0]. No published manual for GH100 or later gives a BAR0 size; read it from the BAR as for any PCI device |
 | BAR1 | VRAM aperture (linear, physical) | VRAM aperture | VM aperture through the BAR1 page tables (section 9.6) | VM aperture through the BAR1 VMM; also holds USERD on GF100-GP10x |
 | BAR2/3 | none | PRAMIN (instance memory) window: PCI resource 2, or 3 when BAR0/BAR1 are 64-bit | BAR3 in PCI numbering ("BAR2" in nouveau): VM aperture for instance memory | "BAR2": VM aperture for instance memory, page tables and runlists (absent on GK20A/GM20B) |
+
+On TU104 the PCI header fixes the rest [hwref TU104 dev_nv_xve3g_fn0]: BAR1 is 64-bit and prefetchable with a minimum size of
+64 MiB (base field [31:26]) at config 0x14/0x18; the instance-memory BAR is 64-bit and prefetchable with a minimum of 16 MiB
+(base [31:24]) at config 0x1c/0x20 (PCI resource 3); config 0x24 (PCI resource 5) is an I/O BAR (bit 0 reads 1).
 
 nouveau calls the PCI resource that maps instance memory "BAR2" whatever its PCI index; this document follows that. On a
 64-bit BAR layout the index is computed after the 64-bit BARs (BAR0 at resource 0, BAR1 at 1-2, the instance BAR at 3).
@@ -187,7 +221,7 @@ nouveau calls the PCI resource that maps instance memory "BAR2" whatever its PCI
 | 0xc00000-0xcfffff | USERD (NV40: 0x1000 per channel; NV50: 0x2000 per channel) | NV40, NV50 |
 | 0x810000 (+0x10000) | USERMODE (doorbell, PTIMER copy) | GV100 |
 | 0xb80000 + 0x30000 | USERMODE | TU102, GA100+ (non-GSP) |
-| 0xb65000 | Doorbell enable | TU102 |
+| 0xb65000 + 4i | NV_CTRL_VIRTUAL_CHANNEL_CFG(i), i = 0..63: [11:0] MASK (reset 0xfff), [27:16] SET, bit 31 PENDING_ENABLE [hwref TU104 dev_ctrl]; the same register GA100 moved into the runlist block (+0x300). nouveau's "doorbell enable" sets bit 31 of entry 0 | TU102 |
 | 0xb80f40-0xb80f50 | BAR1/BAR2 binding and status | TU102+ |
 | 0xb83000-0xb830ff | MMU fault buffers, invalidate | TU102+ |
 
@@ -195,8 +229,34 @@ nouveau calls the PCI resource that maps instance memory "BAR2" whatever its PCI
 
 PFIFO, the MMU (fault buffers), PFB and the BARs signal through the PMC interrupt tree (PMC_INTR 0x000100 bits; on TU102 and
 later the vector-based tree in [TuringAndLater.md](TuringAndLater.md)). The PFIFO bit is 0x00000100 in PMC_INTR from NV04
-to TU10x; the NV50-family PFB (VM trap) bit is 0x00001000 (unverified: nouveau dispatches by subdevice table, see the chip
-documents); the GF100 PFFB bit is 0x08000000 and PBFB 0x00002000 (from the GF100 FB interrupt handler).
+to TU10x. PMC_INTR (0x000100) bits that matter here [envytools rnndb/bus/pmc.xml, bitset nv_pmc_intr], which agree with
+nouveau's per-chip interrupt tables (`nvkm/subdev/mc/nv50.c`, `g84.c`, `gf100.c`):
+
+| Bit | NV04-G80 | G84-GT21x | GF100+ |
+|---|---|---|---|
+| 0 (0x1) | PVPE (NV17+; nouveau's MPEG on NV50) | PVPE (to G98, and GT200) or PPPP (G98+, MCP77+) | PPPP (to GM107) |
+| 5 / 6 / 7 | | | PCOPY0 / PCOPY1 / PCOPY2 (GK104+) |
+| 8 (0x100) | PFIFO | PFIFO | PFIFO |
+| 12 (0x1000) | PGRAPH | PGRAPH | PGRAPH |
+| 13 (0x2000) | | UNK13 (GT215) | PBFB (one bit per FB partition in 0x000180) |
+| 14, 15, 17 | | PCIPHER/PSEC, PBSP/PVLD, PVP2/PPDEC | 15 PVLD and 17 PPDEC to GM107; 15 PSEC2 and 17 PVDEC from GM107 |
+| 20 (0x100000) | PTIMER | PTIMER | PTIMER |
+| 21 (0x200000) | PNVIO (GPIO, I2C; G80+) | PNVIO | PNVIO |
+| 24 (0x1000000) | PCRTC (to G80) | | PDAEMON |
+| 25 (0x2000000) | PCRTC2 (to G80) | | PMFB (one bit per partition in 0x00017c; nouveau: LTC) |
+| 26 (0x4000000) | PDISPLAY (G80+) | PDISPLAY | PDISPLAY |
+| 27 (0x8000000) | | UNK27 (GT215) | PFFB |
+| 28 (0x10000000) | PBUS (BAR faults, PRAMIN errors) | PBUS | PBUS |
+| 29 (0x20000000) | | PPCI | PPCI |
+| 30 (0x40000000) | | | PIBUS (priv ring) |
+| 31 | SOFTWARE (write 1 to raise) | SOFTWARE | SOFTWARE |
+
+The NV50-family PFB VM trap has no PMC bit of its own: nouveau polls it (0x100c90) whenever any of PMPEG (bit 0), PFIFO (8) or
+PGRAPH (12) interrupts on NV50 (FB mask 0x00001101), and additionally on the G84 engine bits 14, 15 and 17 (mask 0x0002d101),
+because a VM trap is always reported together with the faulting engine's own interrupt. On GF100+ the FB unit owns bit 13
+(PBFB) and bit 27 (PFFB), together 0x08002000. GT215 and later have a second, non-stall tree at 0x000104 with enable 0x000144
+(bit 8 PFIFO only on GT215:GF100; the full layout on GF100+) and a tree routed to PDAEMON at 0x000108/0x000148; the enables
+0x000140/0x000144/0x000148 have only bit 0 (hardware) and bit 1 (software) [envytools pmc.xml].
 
 ### 4.4 Clocks and reset
 
@@ -220,7 +280,7 @@ PFIFO, PFB and the MMU are on the host clock domain and are reset through PMC_EN
 | 0x100248 + 16i | TILE[i].PITCH | Pitch of region i |
 | 0x100300 + 4i | ZCOMP[i] | Z-compression tag range of region i (NV20-NV4x; formats in [NV30NV40.md](NV30NV40.md)) |
 | 0x100320 | ZCOMP tags | Number of compression tags - 1 (0 = none); also used on NV50/G84/GT215 |
-| 0x10033c | NV40 | Bit 15 cleared at NV40 FB init (unverified meaning) |
+| 0x10033c | NV40 | Bit 15 cleared at NV40 FB init; not named by envytools (`rnndb/memory/nv10_pfb.xml`) or any other source (section 19) |
 | 0x100474 | NV41/NV44 RAM type | Bit 2 GDDR3, bit 1 DDR2, bit 0 DDR1 |
 | 0x100800 | GART PT (NV41) / GART base (NV44) | NV41: 2 \| page-table address; NV44: address \| 0x10. NV44 FB init writes 1 |
 | 0x100804 | NV44 GART size | (pages / 4) * 4096 |
@@ -230,8 +290,8 @@ PFIFO, PFB and the MMU are on the host clock domain and are reset through PMC_EN
 | 0x100818 | NV44 dummy page | Address of the 16 KiB page unused slots point at |
 | 0x10081c | (unused here) | |
 | 0x100820 | GART enable/state | Written 0 at NV41/NV44 init |
-| 0x10082c | NV44 | Written 1 at init (unverified meaning) |
-| 0x100850 | NV44 | 0x80000000 then 0x00008000 at GART init; 0x80000000 at FB init (unverified meaning) |
+| 0x10082c | NV44 | Written 1 at init; unnamed in every source (envytools `nv44-pfb.rst` and `nv44-host-mem.rst` are empty stubs; section 19) |
+| 0x100850 | NV44 | 0x80000000 then 0x00008000 at GART init; 0x80000000 at FB init; unnamed in every source (section 19). Write the values in that order |
 | 0x10008c | PBUS PCIe | Bit 8 enables the NV41 GART, bit 9 the NV44 GART |
 | 0x100914 | NV49 RAM type | [1:0] 0 DDR1, 1 DDR2, 2 GDDR3 |
 | 0x001218 | NV20/NV40 RAM type | [9:8] 0 SDRAM, 1 DDR1, 2 GDDR3, 3 GDDR2 (NV20) or DDR2 (NV40) |
@@ -245,16 +305,16 @@ PFIFO, PFB and the MMU are on the host clock domain and are reset through PMC_EN
 | 0x100c08 | Sysmem flush page | Address >> 8 (40-bit address) | NV50-GT21x |
 | 0x100c10 | Sysmem flush page | Address >> 8 (40-bit address) | GF100-AD10x |
 | 0x100c14 | Address remapper | Bit 18 cleared to disable the remapper | GP100+ |
-| 0x100c80 | MMU control | GF100: bit 0 = big page 64 KiB (else 128 KiB). GM200+: bits 12:11 and 0: 0x1001 64 KiB, 0x0000 128 KiB, 0x1800 "per instance" (big page chosen per instance block). Also busy/flush status (below) | GF100+ |
+| 0x100c80 | MMU control | GF100: bit 0 = big page 64 KiB (else 128 KiB). GM200+: bits 12:11 and 0: 0x1001 64 KiB, 0x0000 128 KiB, 0x1800 "per instance" (big page chosen per instance block). Also busy/flush status (below). TU104 field list [hwref TU104 pri_mmu_both]: bit 2 COMP_FAULT; [4:3] MISS_GRAN (0 full, 1 half, 2 quarter, 3 no PTE compression); [6:5] CACHE_MODE and [8:7] PDE_CACHE_MODE (0 on, 1 evict small-page partials, 2 evict all partials, 3 off); bit 9 L2_SEND_MODE (0 whole cache line, 1 one PTE); bit 10 WORK_CREATION_DISABLE; bit 11 USE_PDB_BIG_PAGE_SIZE (the "per instance" big page); bit 12 USE_FULL_COMP_TAG_LINE; bit 13 PRI_FIFO_ERROR_CLEAR (write); bit 14 PRI_FIFO_ERROR; bit 15 PRI_FIFO_EMPTY; [23:16] PRI_FIFO_SPACE (reset 32); [25:24] ATOMIC_CAPABILITY_MODE (0 L2, 1 atomic, 2 RMW, 3 power); bit 26 STRONG_BIT_OVERRIDE_ATOMIC_DISABLE; bit 27 ATOMIC_CAPABILITY_SYS_NCOH_MODE (reset 1: follow coherent) | GF100+ |
 | 0x100c80 | VM flush (NV50) | Write (engine << 16) \| 1; bit 0 clears when done | NV50-GT21x |
 | 0x100c90 | VM trap index/status | NV50: bit 31 trap pending; [23:0] trap index. Write index \| (i << 24) to select word i of 6; write index \| 0x80000000 to acknowledge. FB init writes a chip constant (NV50 0x000707ff, G84 0x001d07ff, GT215 0x000d0fff, MCP77 0x001d07ff, MCP89 0x089d1fff) | NV50-GT21x |
 | 0x100c94 | VM trap data | Selected trap word | NV50-GT21x |
-| 0x100cb8 | TLB invalidate PDB | Aperture [1:0] (0 VRAM, 2 sys coherent, 3 sys non-coherent) \| (PD address >> 12) << 4 | GF100-GV100 |
+| 0x100cb8 | TLB invalidate PDB | nouveau: aperture [1:0] (0 VRAM, 2 sys coherent, 3 sys non-coherent) \| (PD address >> 12) << 4. The hwref field is only bit 1 APERTURE (0 VRAM, 1 system memory) with ADDR [31:4] = PD address >> 12 [hwref TU104 pri_mmu_hub; GM107/GP100 dev_fb.h in open-rm]; bit 0 is not a field, so nouveau's 2 and 3 both select system memory | GF100-GV100 |
 | 0x100cbc | TLB invalidate trigger | 0x80000000 \| type (section 6.4) | GF100-GV100 |
-| 0x100cec | TLB invalidate PDB high | Upper 32 bits of the 64-bit value (((PD address >> 12) << 4) \| aperture), i.e. PD address >> 40 | GP100-GV100 |
-| 0x100cc4 | MMU debug control | [18:17] = min(debug buffer size >> 16, 2) | GM200+ |
-| 0x100cc8 | MMU debug write buffer | Address >> 8 of a buffer written by faulting writes | GM200+ |
-| 0x100ccc | MMU debug read buffer | Address >> 8 of a buffer read by faulting reads | GM200+ |
+| 0x100cec | TLB invalidate PDB high | Upper 32 bits of the 64-bit value (((PD address >> 12) << 4) \| aperture), i.e. PD address >> 40; hwref field [19:0] | GP100-GV100 |
+| 0x100cc4 | MMU debug control | [18:17] = min(debug buffer size >> 16, 2). TU104 [hwref pri_mmu_hub]: [7:0] WR_KIND, [15:8] RD_KIND, bit 16 DEBUG enable, [18:17] PAGE_SIZE (0 4 KiB, 1 64 KiB) | GM200+ |
+| 0x100cc8 | MMU debug write buffer | Address >> 8 of a buffer written by faulting writes. TU104 [hwref pri_mmu_hub]: [1:0] aperture (0 VRAM, 1 peer, 2 sys coherent, 3 sys non-coherent), bit 2 volatile, [31:4] address >> 12 (so the register value is address >> 8 with the aperture in the low bits) | GM200+ |
+| 0x100ccc | MMU debug read buffer | Address >> 8 of a buffer read by faulting reads; same fields as 0x100cc8 | GM200+ |
 | 0x100cd0 | VPR status | Write 2, then bit 4 = VPR scrub required | GP102-GV100 |
 | 0x100ce0 | Local memory range | [9:4] magnitude, [3:0] scale: size = mag << (scale + 20); bit 30 set means 15/16 of it is usable | GP102-TU10x, GA100 |
 | 0x100a20 / 0x100a2c / 0x100a34 | MMU interrupt status / enable set / enable clear | Bit 31 info fault, bit 29 buffer 0 (non-replayable), bit 27 buffer 1 (replayable) | GV100 |
@@ -273,7 +333,7 @@ PFIFO, PFB and the MMU are on the host clock domain and are reset through PMC_EN
 | 0x100c18 / 0x100c1c / 0x100c24 | NISO poller offsets | DNISO / HOSTNB / FLUSH: ((size - (poller base + 0x00 / 0x20 / 0x40)) >> 5) - 1, i.e. the distance of each 32-byte poller slot from the end of stolen memory in 32-byte units, minus 1 | MCP77-MCP89 |
 | 0x1183a4 | Local memory size | Size in MiB | GA102+ |
 | 0x1fa80c | VPR status | Bit 4 = VPR scrub required | TU102+ |
-| 0x1fac80 / 0x1facc4-0x1faccc | Copies of 0x100c80 / 0x100cc4-0x100ccc | Written with the same values after FB init (unverified purpose: a second MMU instance) | GP100+ |
+| 0x1fac80 / 0x1facc4-0x1faccc | HSMMU copies of MMU_CTRL / MMU_DEBUG_CTRL / MMU_DEBUG_WR / MMU_DEBUG_RD | The MMU of the high-speed hub (NVLink and peer traffic), a second MMU instance. Its debug registers have the 0x100cc4-0x100ccc layout; its MMU_CTRL has only a subset of the 0x100c80 fields at the same positions (bit 1 VOL_FAULT, which the hub copy lacks, 2 COMP_FAULT, [4:3] MISS_GRAN, [6:5] CACHE_MODE, 9 L2_SEND_MODE, 12 USE_FULL_COMP_TAG_LINE, 26 STRONG_BIT_OVERRIDE_ATOMIC_DISABLE). nouveau copies the four hub values into it unchanged at FB init [hwref GV100/TU104 pri_mmu_hshub] | GP100+ (nouveau), GV100/TU104 (hwref) |
 | 0x100a34 / 0x100a38 | Sysmem flush page low/high | (address >> 8), split; high [19:0] | GH100 |
 | 0x870e50 / 0x870e54 | HSHUB0 sysmem flush page low/high | Full address (low 8 bits zero) | GB100 |
 | 0x8706c0 / 0x8706c4 | HSHUB0 EG sysmem flush page low/high | Full address | GB100 |
@@ -284,26 +344,26 @@ TU102 and later (non-GSP) moved the MMU invalidate and fault registers:
 
 | Offset | Name | Fields and use |
 |---|---|---|
-| 0xb830a0 | Invalidate PDB | nouveau writes the raw PD address >> 8 (or, on GSP-RM systems, the BAR2 PDB >> 8 that GSP-RM reports), with no aperture bits; how the hardware takes the aperture is (unverified) |
-| 0xb830a4 | Invalidate PDB high | nouveau writes 0 |
-| 0xb830b0 | Invalidate trigger | 0x80000000 \| type; bit 31 clears when done |
-| 0xb83000 + 0x20b | Fault buffer b | +0x00 LO, +0x04 HI, +0x08 GET, +0x0c PUT, +0x10 SIZE (fields as GV100 0x100e24-0x100e34; unverified that every hwref field carried over) |
+| 0xb830a0 | Invalidate PDB | Bit 1 APERTURE (0 VRAM, 1 system memory), [31:4] PD address >> 12 [hwref TU104 dev_vm, NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_PDB at VF offset 0x30a0]. nouveau writes the raw PD address >> 8 (or, on GSP-RM systems, the BAR2 PDB >> 8 that GSP-RM reports): since the address is 4 KiB aligned, bits 3:0 of that value are 0, which selects the VRAM aperture. A page directory in system memory needs bit 1 set |
+| 0xb830a4 | Invalidate PDB high | [19:0] PD address bits 59:40 [hwref]; nouveau writes 0 |
+| 0xb830b0 | Invalidate trigger | 0x80000000 \| type; bit 31 clears when done. Fields as 0x100cbc (section 6.4 lists them) [hwref TU104 dev_vm] |
+| 0xb83000 + 0x20b | Fault buffer b | +0x00 LO, +0x04 HI, +0x08 GET, +0x0c PUT, +0x10 SIZE, with exactly the GV100 0x100e24-0x100e34 fields (the TU104 hwref, dev_vm VF offsets 0x3000 + 32b, lists the same fields and values). b = 0 non-replayable, 1 replayable |
 | 0xb83080 / 0xb83084 / 0xb83088 / 0xb8308c / 0xb83090 | Info fault | Address low, address high, info0, instance high, info1 (as GV100 0x100e4c-0x100e5c) |
-| 0xb83094 | Info fault clear | Write 0x80000000 |
+| 0xb83094 | MMU fault status | [hwref TU104 dev_vm] bits 0-7 dropped faults (0 BAR1 physical, 1 BAR1 virtual, 2 BAR2 physical, 3 BAR2 virtual, 4 IFB physical, 5 IFB virtual, 6 other physical, 7 other virtual); 8 REPLAYABLE pending; 9 NON_REPLAYABLE pending; 10 / 11 replayable / non-replayable error; 12 / 13 replayable / non-replayable overflow; 14 / 15 replayable / non-replayable GETPTR corrupted; [29:28] BUSY_TYPE; bit 30 BUSY; bit 31 VALID (info fault valid). Bits 8-15 and 28-30 are read-only. Write 0x80000000 to clear the info fault (VALID); the dropped bits 0-7 also clear by writing 1 |
 | 0x100ee0 / 0x100ee4 + 4i | Fault interrupt vectors | 0x100ee0 [15:0]: vector of the info fault; 0x100ee4 + 4i [31:16]: vector of fault buffer i (TU102 interrupt tree) |
 
 ### 5.3 BAR and instance-memory control (NV50 and later)
 
 | Offset | Name | Fields and use | Chips |
 |---|---|---|---|
-| 0x001700 | PRAMIN window | Base >> 16 of the 1 MiB BAR0 window at 0x700000 | NV50-AD10x |
-| 0x001704 | Instance block (NV50) / BAR1 binding (GF100+) | NV50: instance memory base >> 12, then 0x40000000 \| base >> 12. GF100+: 0x80000000 \| BAR1 instance block >> 12 | NV50+ |
-| 0x001708 | BAR1 DMA object | 0x80000000 \| (DMA object offset in instance memory >> 4) | NV50-GT21x |
-| 0x00170c | BAR3 ("BAR2") DMA object | 0x80000000 \| (DMA object offset >> 4) | NV50-GT21x |
-| 0x001710 | BAR bind status | Bits 1:0 BAR1 pending, bits 3:2 BAR2 pending; poll until 0 | GM107+ |
-| 0x001714 | BAR2 binding | 0x80000000 \| instance block >> 12; \| 0x40000000 when the BAR2 VM is halved ("NvBar2Halve") | GF100-GV100 |
-| 0x001718 | BAR fault | Touched by the IFB fault recovery (unverified) | GF100 |
-| 0x001900 + 4i | NV50 BAR | i = 0..7, written 0 at BAR init (unverified meaning) | NV50-GT21x |
+| 0x001700 | PRAMIN window | Base >> 16 of the 1 MiB BAR0 window at 0x700000. Fields: [23:0] base >> 16 (so the base is 64 KiB granular, 40-bit address), [25:24] target (0 VRAM, 2 system coherent, 3 system non-coherent; the window can point at system memory) [envytools rnndb/bus/pbus.xml HOST_MEM.PMEM; hwref TU104 dev_bus NV_PBUS_BAR0_WINDOW] | NV50-AD10x |
+| 0x001704 | Instance block (NV50) / BAR1 binding (GF100+) | NV50: [29:0] channel descriptor of the BAR channel (instance memory base >> 12 with target [29:28]), bit 30 WHICH: 0 binds it for the peephole (PRAMIN), 1 for the BARs; nouveau writes base >> 12, then 0x40000000 \| base >> 12, binding both [envytools pbus.xml]. GF100+: [27:0] PTR = instance block >> 12, [29:28] TARGET (0 VRAM, 2 coherent, 3 non-coherent), bit 31 MODE (1 virtual); nouveau writes 0x80000000 \| BAR1 instance block >> 12 [hwref TU104/GM107 dev_bus NV_PBUS_BAR1_BLOCK] | NV50+ |
+| 0x001708 | BAR1 DMA object | 0x80000000 \| (DMA object offset in instance memory >> 4): [15:0] object offset >> 4, bit 31 MODE (0 = BAR1 maps VRAM directly, 1 = through the DMA object) [envytools pbus.xml] | NV50-GT21x |
+| 0x00170c | BAR3 ("BAR2") DMA object | 0x80000000 \| (DMA object offset >> 4), same fields as 0x001708. 0x001710 on NV50-GT21x is the same for the peephole [envytools pbus.xml] | NV50-GT21x |
+| 0x001710 | BAR bind status | Bits 1:0 BAR1 pending, bits 3:2 BAR2 pending; poll until 0. hwref names: bit 0 BAR1_PENDING, bit 1 BAR1_OUTSTANDING, bit 2 BAR2_PENDING, bit 3 BAR2_OUTSTANDING, bit 4 IFB_PENDING, bit 5 IFB_OUTSTANDING [hwref TU104 dev_bus] | GM107+ |
+| 0x001714 | BAR2 binding | 0x80000000 \| instance block >> 12. Fields as 0x001704 plus bit 30 DEBUG_CYA, whose reset value is 1 ("off") and 0 is "on" [open-rm swref gm107/tu102 dev_bus.h; the TU104 manual in nvidia-open-gpu-doc calls the same bit RESERVED with default 1, and open-rm never writes it]. nouveau's normal value therefore turns the CYA on; with "NvBar2Halve" it ORs 0x40000000, leaving the CYA at its reset value. What the CYA switches is not documented beyond its name | GF100-GV100 |
+| 0x001718 | Peephole (IFB) binding | [29:0] channel descriptor, bit 30 unknown, bit 31 MODE (1 VM) [envytools pbus.xml HOST_MEM.PEEPHOLE, GF100+]; the binding of the indirect frame-buffer (peephole) path, rewritten unchanged by nouveau's IFB fault recovery to restart it | GF100 |
+| 0x001900 + 4i | BAR1 remap | Part of the BAR1 REMAP block 0x001900-0x00197f (G80:GF100) [envytools docs/hw/bus/pbus.rst, docs/hw/memory/g80-remap.rst]; nouveau clears 0x001900-0x00191c at BAR init, which leaves remapping off. The field layout is not documented (section 19) | NV50-GT21x |
 | 0x00330c | NV50 BAR flush | Write 1, poll bit 1 until clear | NV50 |
 | 0x070000 | BAR flush | Write 1, poll bit 1 until clear | G84-AD10x |
 | 0xb80f40 | BAR1 binding | As 0x001704 | TU102+ |
@@ -354,11 +414,11 @@ sequences use are:
 
 | Offset | Name | Fields and use |
 |---|---|---|
-| 0x002100 / 0x002140 | INTR / INTR_EN | NV04 bits plus 0x40000000 non-stall (G84+), 0x00000010 (unverified); enable written 0xbfffffff |
+| 0x002100 / 0x002140 | INTR / INTR_EN | Bits [envytools rnndb/fifo/g80_pfifo.xml]: 0 CACHE_ERROR, 4 (0x10) BAR_FAULT, 6 PEEPHOLE_FAULT, 8 PIO_ERROR, 9 and 10 unknown (GT215+), 11 MTHD_UNK2C (MCP89), 12 DMA_PUSHER, 20 SEMAPHORE, 30 NOTIFY (the G84+ non-stall interrupt); bits 16, 18, 19 and 21-29 exist but are unnamed (UNKn). nouveau names 0x40000000 non-stall and handles 0x10 as the BAR fault. Enable written 0xbfffffff (everything except the non-stall bit, which is enabled on demand). GT215+: 0x002104/0x002144 (INTR_NRHOST / INTR_EN_NRHOST) hold only bit 30 NOTIFY, routed to the non-stall PMC tree [envytools g80_pfifo.xml] |
 | 0x002044 | Timeslice | 0x01003fff at init |
-| 0x00250c | | 0x6f3cfc34 at init (unverified meaning) |
+| 0x00250c | CHSW_DEBUG_1 | 0x6f3cfc34 at init; envytools names the register (channel-switch debug 1) and records the same value, but no source gives its bits (section 19) [envytools g80_pfifo.xml] |
 | 0x002520 | Engine context unload (G84+) | BIT(engine - 1) selects the engine whose context to unload |
-| 0x002600 + 4c | Channel table entry c | Bit 31 enable; [27:0] (NV50) or [23:0] (G84+) RAMFC address >> 12 (NV50) or >> 8 (G84) |
+| 0x002600 + 4c | Channel table entry c | Bit 31 enable; [27:0] (NV50) or [23:0] (G84+) RAMFC address >> 12 (NV50) or >> 8 (G84). envytools: NV50 [29:0] channel descriptor ([27:0] address >> 12, [29:28] target), G84+ [23:0] RAMFC address >> 8 and [25:24] target; bit 30 PENDING (work pending), bit 31 ENABLE [envytools g80_pfifo.xml CHAN_TABLE] |
 | 0x0032ec | Runlist count | Number of entries; bit 8 (0x100) = update pending |
 | 0x0032f4 | Runlist address | Runlist base >> 12 |
 | 0x0032fc | Context unload | Write instance >> 12; reads 0xffffffff while busy |
@@ -374,7 +434,7 @@ sequences use are:
 | 0x000204 | PMC PBDMA enable | One bit per PBDMA; write all-ones and read back to count PBDMAs, then write the mask of PBDMAs in use |
 | 0x002100 / 0x002140 | INTR / INTR_EN | Bit 0 BIND_ERROR (status 0x00252c), 8 SCHED_ERROR (0x00254c), 16 CHSW_ERROR (0x00256c), 24 FB_FLUSH (0x00258c), 28 MMU_FAULT (units in 0x00259c), 29 PBDMA (mask 0x0025a0), 30 RUNLIST (0x002a00), 31 ENGINE (0x0025a4) |
 | 0x002200 | PFIFO enable | Bit 0 set at init |
-| 0x002204 | PBDMA mask | Written with the same mask as 0x000204 at init (meaning unverified) |
+| 0x002204 | SUBFIFO_ENABLE | One enable bit per PBDMA ("subfifo"); written with the same mask as 0x000204 at init so that exactly the powered PBDMAs take work [envytools rnndb/fifo/gf100_pfifo.xml]. 0x002208 + 4e is the per-engine ENG_SUBFIFO_MASK: bit x set means PBDMA x cannot serve engine e, which is why nouveau writes inverted one-hot values |
 | 0x002208 + 4e | Engine e PBDMA selection | One register per engine, not per PBDMA: e = 0 GR, 1 PVP (MSPDEC), 2 PMSPP, 3 PMSVLD, 4 PCE0, 5 PCE1. nouveau writes the inverted one-hot of the serving PBDMA when PBDMAs 0-2 all exist: ~1 (GR on PBDMA 0), ~2 (PVP, PMSPP, PMSVLD, PCE1 on PBDMA 1), ~4 (PCE0 on PBDMA 2) |
 | 0x002254 | USERD BAR1 base | 0x10000000 \| BAR1 offset >> 12 of the USERD array |
 | 0x002270 | Runlist base | Target [29:28] (0 VRAM, 3 NCOH) \| address >> 12 |
@@ -384,13 +444,13 @@ sequences use are:
 | 0x00262c | Runlist fault clear | |
 | 0x002630 | Runlist block | Bit per runlist (GF100: one) |
 | 0x002634 | Preempt | Channel id; bit 20 pending |
-| 0x002640 + 4e | Engine status e | Bit 28 busy, bit 20 (0x100000) saving, bits 14 and 12 (unverified), [6:0] channel id |
+| 0x002640 + 4e | Engine status e | nouveau: bit 28 busy, bit 20 (0x100000) saving, bits 14 and 12 tested during recovery without a name, [6:0] channel id. envytools (ENG_STATE, GF100) names only bit 24 FAULTED, which nouveau does not use; the two sources do not overlap, and mainline follows its own bits. Bits 14 and 12 remain unnamed (section 19) |
 | 0x002800 + 0x10u | MMU fault unit u | +0 instance >> 12, +4 VA low, +8 VA high, +0xc type: [28:24] GPC, [12:8] client, bit 7 write, bit 6 hub client, [3:0] reason |
 | 0x002a00 | Runlist interrupt | GF100: bit 28 is the runlist-update event (write it back to acknowledge); any other set bit is reported as an error and also written back. GK104+: one bit per runlist |
-| 0x002a04 | | Bits set to 0xbfffffff at init (unverified meaning) |
+| 0x002a04 | FB_TIMEOUT | [29:0] period, bit 31 detection enable; reset value 0x8001ffff, writable mask 0xbfffffff (bit 30 is read-only); so nouveau's write sets the maximum period with detection on [envytools gf100_pfifo.xml; nvgpu hw_fifo_gk20a.h: period [29:0], max 0x3fffffff; GV11B init 0x3c00]. Neighbours: 0x002a08 PB_TIMEOUT (bit 31 detection), 0x002a0c ENG_TIMEOUT / ENG_CTXSW_TIMEOUT ([30:0] period, bit 31 detection; TU104 reset 0x003fffff, enabled) [hwref TU104 dev_fifo], 0x002a18 CHSW_TIMEOUT, 0x002a20 PRI_TIMEOUT |
 | 0x002a30 + 4e | MMU fault trigger | 0x100 \| fault id forces an MMU fault on engine e (used for recovery); bit 8 reads back as triggered |
-| 0x003000 + 8c | Channel table | 0xc0000000 \| instance >> 12 |
-| 0x003004 + 8c | Channel control | 0x001f0001 starts (bit 0 = enabled), clear bit 0 to stop |
+| 0x003000 + 8c | Channel table | 0xc0000000 \| instance >> 12: [29:0] channel descriptor, bit 30 POLL_ENABLE, bit 31 VALID [envytools gf100_pfifo.xml CHAN_TABLE] |
+| 0x003004 + 8c | Channel control | 0x001f0001 starts (bit 0 = enabled), clear bit 0 to stop. envytools: bit 0 RUNNABLE, bit 4 ACQUIRE_PENDING, bit 8 unknown, bit 12 LOADED, [20:16] ENGINE (0x1f = none), bit 28 PENDING; so 0x001f0001 = runnable with no engine selected yet. 0x00252c CHAN_TABLE_ERROR codes: 1 channel in use, 2 no poll, 3 channel active, 4 channel pending, 5 no engine, 6 invalid target, 0xb channel runnable |
 | 0x040000 + 0x2000p | PBDMA p | Section 5.8 |
 
 ### 5.7 PFIFO, GK104 to TU10x
@@ -399,26 +459,26 @@ sequences use are:
 |---|---|---|
 | 0x002004 | PBDMA count | [7:0] (GM200+) |
 | 0x002008 | Channel count | GM200+ |
-| 0x002100 / 0x002140 | INTR / INTR_EN | GF100 bits plus 4 PIO_ERROR, 16 CHSW_ERROR, 23 FB_FLUSH_TIMEOUT, 24 LB_ERROR, 27 DROPPED_MMU_FAULT, 31 non-stall; TU102: bit 1 CTXSW_TIMEOUT |
+| 0x002100 / 0x002140 | INTR / INTR_EN | GF100 bits plus 4 PIO_ERROR, 16 CHSW_ERROR, 23 FB_FLUSH_TIMEOUT, 24 LB_ERROR, 27 DROPPED_MMU_FAULT, 31 non-stall (nvgpu GK20A: CHANNEL_INTR) [nvgpu hw_fifo_gk20a.h]; TU102 [hwref TU104 dev_fifo]: 0 BIND_ERROR, 1 CTXSW_TIMEOUT, 4 RUNLIST_IDLE, 5 RUNLIST_AND_ENG_IDLE, 6 RUNLIST_ACQUIRE, 7 RUNLIST_ACQUIRE_AND_ENG_IDLE, 8 SCHED_ERROR, 16 CHSW_ERROR, 23 MEMOP_TIMEOUT, 24 LB_ERROR, 28 TSG_PREEMPT_COMPLETE, 29 PBDMA_INTR, 30 RUNLIST_EVENT, 31 CHANNEL_INTR; bits 0, 8, 16, 23, 24, 28 and 31 clear by writing 1, the others clear at their source |
 | 0x002254 | USERD BAR1 base | 0x10000000 \| BAR1 offset >> 12 (GK104-GP10x) |
 | 0x002270 | Runlist base | Target [29:28] \| address >> 12 |
 | 0x002274 | Runlist submit | Runlist id << 20 \| entry count |
 | 0x002284 + 8r | Runlist r status | Bit 20 pending |
 | 0x002390 + 4p | PBDMA p runlist | Mask of runlists PBDMA p serves |
-| 0x002630 | Runlist block | Bit per runlist |
+| 0x002630 | Runlist block | Bit per runlist (TU104 hwref NV_PFIFO_SCHED_DISABLE: [10:0]) |
 | 0x002634 | Preempt | Channel id, or 0x01000000 \| TSG id; bit 20 pending |
 | 0x002638 | Runlist preempt | Bit per runlist (GV100+) |
 | 0x00262c | Fault clear | Bit per runlist |
 | 0x002640 + 8e | Engine status e | 31 busy, 30 faulted, 28 next is TSG, [27:16] next id, 15 channel switch, 14 save, 13 load, 12 previous is TSG, [11:0] previous id |
-| 0x002a30 | CTXSW timeout engines | Mask of engines that timed out (TU102) |
-| 0x002b00 + 0x10r | Runlist r base low | TU102: nouveau writes the low 32 bits of the (4 KiB aligned, VRAM) address with no target bits; the GA100 hwref layout of the equivalent +0x080 (target [1:0], 0 = VRAM; address [31:12]) probably applies (unverified) |
-| 0x002b04 + 0x10r | Runlist r base high | TU102 |
-| 0x002b08 + 0x10r | Runlist r submit | TU102 (count) |
-| 0x002b0c + 0x10r | Runlist r status | Bit 15 (0x8000) pending |
+| 0x002a30 | CTXSW timeout engines | Mask of engines that timed out, one bit per engine, write 1 to clear (TU102) [hwref TU104 NV_PFIFO_INTR_CTXSW_TIMEOUT] |
+| 0x002b00 + 0x10r | Runlist r base low | TU102: [1:0] TARGET (0 VRAM, 2 system coherent, 3 system non-coherent), [31:12] address bits 31:12; r = 0..10 [hwref TU104 dev_fifo NV_PFIFO_RUNLIST_BASE_LO]. nouveau writes the low 32 bits of the 4 KiB aligned VRAM address, which leaves TARGET at 0 = VRAM |
+| 0x002b04 + 0x10r | Runlist r base high | TU102: [7:0] address bits 39:32 [hwref] |
+| 0x002b08 + 0x10r | Runlist r submit | TU102: [15:0] LENGTH (entry count), [31:16] OFFSET; writing it submits the runlist [hwref] |
+| 0x002b0c + 0x10r | Runlist r status | Bit 15 (0x8000) PENDING; [11:0] PREEMPTED_TSGID with bit 14 PREEMPTED_TSGID_VALID, [31:16] PREEMPTED_OFFSET (where a preempted runlist stopped) [hwref TU104 NV_PFIFO_RUNLIST_SUBMIT_INFO] |
 | 0x003080 + 4p | PBDMA p status | Idle when (value & 0xe000) == 0 |
-| 0x003200 + 4e | CTXSW timeout info e | TU102: [13:0] previous TSG id; [15:14] context state: 1 LOAD (the next TSG is the one involved), 2 SAVE, 3 SWITCH (previous TSG); [29:16] next TSG id; [31:30] status: 0 awaiting acknowledgement, 1 engine was reset, 2 acknowledgement received, 3 timeout dropped (layout of the GA100 +0x224 register in the hwref; unverified that TU102 is identical) |
-| 0x800000 + 8c | Channel RAM c | Instance >> 12 \| bit 31 bind |
-| 0x800004 + 8c | Channel control c | [19:16] runlist; bit 10 (0x400) enable; bit 11 (0x800) disable (clear); write-to-set bits |
+| 0x003200 + 4e | CTXSW timeout info e | TU102: [13:0] previous TSG id; [15:14] context state: 1 LOAD (the next TSG is the one involved), 2 SAVE, 3 SWITCH (previous TSG); [29:16] next TSG id; [31:30] status: 0 awaiting acknowledgement, 1 engine was reset, 2 acknowledgement received, 3 timeout dropped (the TU104 hwref gives exactly this layout for NV_PFIFO_INTR_CTXSW_TIMEOUT_INFO, 13 entries; it equals the GA100 +0x224 register) |
+| 0x800000 + 8c | Channel RAM c | Instance >> 12 \| bit 31 bind. TU104 [hwref dev_fifo NV_PCCSR_CHANNEL_INST]: [27:0] PTR, [29:28] TARGET (0 VRAM, 2 coherent, 3 non-coherent), bit 31 BIND |
+| 0x800004 + 8c | Channel control c | nouveau (GK104+): [19:16] runlist; bit 10 (0x400) enable; bit 11 (0x800) disable (clear); write-to-set bits. TU104 [hwref dev_fifo NV_PCCSR_CHANNEL]: bit 0 ENABLE (read), 1 NEXT, 8 FORCE_CTX_RELOAD, 10 ENABLE_SET, 11 ENABLE_CLR, 20 / 21 FORCE_PBDMA_FAULTED / FORCE_ENG_FAULTED, 22 / 23 PBDMA_FAULTED / ENG_FAULTED, [27:24] STATUS (0 idle, 1 pending, 2 pending with context reload, 3 pending acquire, 4 pending acquire with reload, 5 on PBDMA, 6 on PBDMA and engine, 7 on engine, 8 on engine pending acquire, 9 on engine pending, 0xa-0xe the same states with context reload), bit 28 BUSY; the TU104 manual has no runlist field here (nouveau's write of [19:16] is kept on every chip through TU10x) |
 | 0x022700 + 4i | PTOP device info (GK104-TU10x) | Section 5.10 |
 
 ### 5.8 PBDMA (GF100 and later)
@@ -428,13 +488,13 @@ runlist PBDMA configuration).
 
 | Offset | Name | Fields and use |
 |---|---|---|
-| 0x0400c0 | METHOD0 | Faulting method: [18:16] subchannel, [13:2] method >> 2; write 0x80600008 to replace it with a NOP-like method (unverified exact meaning) before acknowledging |
+| 0x0400c0 | METHOD0 | Faulting method: bit 0 INCR, [13:2] method >> 2, [18:16] subchannel, bit 22 FIRST, bit 31 VALID [hwref TU104 dev_pbdma]. nouveau writes 0x80600008 before acknowledging: VALID \| FIRST \| bit 21 \| method 0x008, and 0x008 is the host NOP method (NV_UDMA_NOP), so the stuck method is replaced by a NOP that the PBDMA executes harmlessly when it resumes. nvgpu does the same with VALID \| FIRST \| (0x008 >> 2) << 2, i.e. 0x80400008, without bit 21 [nvgpu gk20a/fifo_gk20a.c]; bit 21 is not a named field in the hwref, so 0x80400008 is the documented form |
 | 0x0400c4 | DATA0 | Data of the faulting method |
 | 0x040108 | INTR_0 | Interrupt status; names in the Tables companion (gf100/gk104_runq_intr_0_names). Device-fatal mask: GF100-TU10x 0xc67fe000 (any of these errors the channel), GA100+ 0xc6afe000 |
 | 0x04010c | INTR_0_EN | Written 0xfffffeff at init (GF100) |
 | 0x040120 | CHANNEL | Channel id currently on the PBDMA |
-| 0x04012c | | 0x000f4240 at init (GK208+, unverified meaning; 1000000 decimal suggests a timeout) |
-| 0x04013c | | Bits 0x10000100 cleared at init (GF100) |
+| 0x04012c | TIMEOUT | [31:0] PERIOD in microseconds, used for the PBDMA's memory-request (GPFIFO fetch, method fetch) and LB-connection timeouts; not context switched. Reset 0x00010000 (65.5 ms) on TU104, maximum 0xffffffff [hwref TU104 dev_pbdma; nvgpu hw_pbdma_gk20a.h/gv11b.h]. nouveau writes 0x000f4240 = 1,000,000 us = 1 s (GK208+) |
+| 0x04013c | INTR_STALL | Per-interrupt choice whether an INTR_0 condition also stalls the PBDMA (1 = stall, the reset value for every bit); the hwref intends it for verification and says to leave it at reset [hwref TU104 dev_pbdma]. The bits follow INTR_0. Bit 8 is LBREQ [nvgpu hw_pbdma_gk20a.h]; TU104 defines no bit 8, 28 or 29 in INTR_STALL; bit 28 is unnamed in GK20A and TU104 (in both INTR_0 and INTR_STALL). nouveau clears 0x10000100 on GF100, so LBREQ and bit 28 report without stalling. 0x040140 is INTR_STALL_1, the same control for INTR_1: bits 0 HCE_RE_ILLEGAL_OP, 1 HCE_RE_ALIGNB, 2 HCE_PRIV, 3 HCE_ILLEGAL_MTHD, 4 HCE_ILLEGAL_CLASS, 31 CTXNOTVALID, all reset to stall [hwref TU104 dev_pbdma] |
 | 0x040148 / 0x04014c | INTR_1 / INTR_1_EN | HCE interrupts (GK104+); bit 31 CTXNOTVALID on GV100+ |
 | 0x040150 / 0x040154 | HCE info | GK104+ |
 | 0x04015c | Idle | GA100+ |
@@ -449,12 +509,12 @@ the others are from nouveau's use.
 
 | Offset | Name | Fields and use |
 |---|---|---|
-| +0x000 | CONFIG | Bit 0 semaphore acquire strength (0 weak, 1 strong), bit 4 semaphore release strength, [9:8] L2 evict policy, bit 10 SUBCH4 (hwref; nouveau leaves it) |
+| +0x000 | CONFIG | Bit 0 semaphore acquire strength (0 weak, 1 strong), bit 4 semaphore release strength, [9:8] L2_EVICT (0 first, 1 normal, 2 last: the L2 class of the runlist's own memory requests), bit 10 SUBCH4 (0 inactive, 1 active) (hwref; nouveau leaves it). SUBCH4 says whether subchannel 4 (the copy engine on the GR runlist) is served: while it is inactive, a RAMFC CE_CTX_VALID bit is not loaded and cannot be written, and any engine method on subchannel 4 raises PBDMA INTR_1 CTXNOTVALID; while it is active, software sets CE_CTX_VALID once the TSG's copy-engine method buffer (instance block 0x220, 9.4) exists [hwref GA100 dev_pbdma, TARGET CE_CTX_VALID]. No manual gives prose for the two strength bits |
 | +0x004 | CHANNEL_CONFIG | [3:0] log2(number of channels); [31:4] BAR0 offset of the channel RAM >> 4 (so channel RAM = value & 0xfffffff0) |
 | +0x008 | DOORBELL_CONFIG | [31:16] doorbell id of this runlist |
 | +0x00c | FB_CONFIG | [7:0] FB thread id, [15:8] ESC id (hwref) |
 | +0x010 / +0x014 | PBDMA_CONFIG(0/1) | [7:0] PBDMA id; [25:10] BAR0 offset of the PBDMA registers >> 10; bit 31 valid (see 5.8) |
-| +0x020 / +0x024 / +0x028 / +0x02c | ACQ_PRETEST / IDLE_FILTER / USERD_WRITEBACK / ESCHED_CONFIG | hwref names only; ESCHED_CONFIG [15:0] is the engine scheduler class id (0xc56f for GA100). nouveau does not program them |
+| +0x020 / +0x024 / +0x028 / +0x02c | ACQ_PRETEST / IDLE_FILTER / USERD_WRITEBACK / ESCHED_CONFIG | ACQ_PRETEST: [7:0] TIMEOUT (reset 8), [15:12] TIMESCALE (reset 0; 10 also defined); it throttles the runlist search when channels have switched out on a failed semaphore acquire with ACQUIRE_SWITCH_TSG, lengthening the delay before such a TSG is retried (Host does not apply it between channels of one TSG) [hwref TU104/GA100 dev_pbdma, acquire section, where it is called NV_PFIFO_ACQ_PRETEST]. IDLE_FILTER: [7:0] PERIOD (reset 0x50, production value 0x64; 8 and 0x20 defined) [hwref GA100 dev_runlist]. USERD_WRITEBACK: [7:0] TIMER (0 disabled, 3 short, reset 0x64 = 100 us), [15:12] TIMESCALE (reset 0): how often a channel whose RAMFC CONFIG has USERD_WRITEBACK enabled writes USERD back to memory while it runs [hwref TU104 dev_fifo 0x00225c and dev_pbdma CONFIG]. ESCHED_CONFIG [15:0] is the read-only host class id of the runlist's engine scheduler (0xc56f on GA100): the class the PBDMAs implement, which software can read at run time and which a RAMFC SIGNATURE other than 0xface must equal (10.5) [hwref GA100 dev_runlist, dev_pbdma SIGNATURE]. The TU102 equivalents are PFIFO 0x002250 (ACQ_PRETEST), 0x00225c (USERD_WRITEBACK) and 0x002200 (CONFIG). IDLE_FILTER and the strength bits have fields and reset values but no prose in any manual; nouveau leaves all of these registers at reset |
 | +0x080 | SUBMIT_BASE_LO | [1:0] target (0 VRAM, 2 system coherent, 3 system non-coherent); [31:12] address bits 31:12 (hwref). nouveau writes the low address word of a VRAM runlist |
 | +0x084 | SUBMIT_BASE_HI | [7:0] address bits 39:32 |
 | +0x088 | SUBMIT | [15:0] length (entries); [31:16] offset (hwref; nouveau writes count only). Writing it submits |
@@ -471,7 +531,7 @@ the others are from nouveau's use.
 | +0x180 + 4t | INTR_RETRIGGER(t) | Write 1 after handling to re-raise any still-pending interrupt |
 | +0x200 + 0x40e | ENGINE_STATUS0(e) | [10:0] current TSG id; [15:13] context status: 0 invalid, 1 valid, 5 saving, 6 loading, 7 switching; [26:16] next TSG id; bit 29 engine reload; bit 30 faulted; bit 31 busy (hwref; e = 0..2) |
 | +0x204 + 0x40e | ENGINE_STATUS1(e) | [5:0] GFID, [13:8] next GFID, [20:16] interrupt id, bit 30 / 31 GFID / next GFID valid (hwref) |
-| +0x220 + 0x40e | ENGINE_CTXSW_TIMEOUT_CONFIG(e) | [30:0] timeout period (hwref; nouveau leaves the reset value) |
+| +0x220 + 0x40e | ENGINE_CTXSW_TIMEOUT_CONFIG(e) | [30:0] timeout period (maximum 0x7fffffff), bit 31 DETECTION (reset: enabled) (hwref; nouveau leaves the reset value). TU102 has one global copy at 0x002a0c ENG_CTXSW_TIMEOUT, reset period 0x003fffff [hwref TU104 dev_fifo] |
 | +0x224 + 0x40e | ENGINE_CTXSW_TIMEOUT_INFO(e) | As 5.7 0x003200 (hwref field layout) |
 | +0x300 + 4i | VIRTUAL_CHANNEL_CFG(i) | [10:0] MASK_HW, [26:16] SET_HW, bit 31 PENDING_ENABLE (hwref, i = 0..63). nouveau sets bit 31 of entry 0 at init and calls it "enable doorbell" |
 
@@ -523,8 +583,9 @@ To read or write instance memory without a BAR mapping:
 
 1. NV04-NV4x: PRAMIN at BAR0 0x700000 maps instance memory (the top of VRAM) directly; offset 0 is the start of instance memory.
 2. NV50-AD10x: write the VRAM address >> 16 to 0x001700; BAR0 0x700000-0x7fffff then shows that 1 MiB. Address A is reached at
-   0x700000 + (A & 0xfffff) after writing (A >> 16) & ~0xf (keep the window 1 MiB aligned, unverified whether the hardware
-   requires it).
+   0x700000 + (A & 0xfffff) after writing (A >> 16) & ~0xf. nouveau keeps the window 1 MiB aligned; the hardware field is
+   [23:0] = base >> 16, so any 64 KiB aligned base is accepted and A is then at 0x700000 + (A - base) for A - base < 1 MiB.
+   [25:24] selects the target (0 VRAM, 2 system coherent, 3 system non-coherent) [envytools pbus.xml; hwref TU104 dev_bus].
 3. GH100+: the same through 0x10fd40 ([21:0] = A >> 16).
 
 Save and restore the window register around use if anything else may use it. nouveau uses the window only before BAR2 is up
@@ -563,14 +624,40 @@ GF100-GV100:
 3. Write 0x100cbc = 0x80000000 | type.
 4. Poll until 0x100c80 & 0x00008000 is set (invalidate done), 2000 ms.
 
-Type values: 1 PAGE_ALL (all pages of this PDB), 2 ALL_PDB (every PDB), 4 HUB_ONLY (only the hub TLB: used for the BAR address
-spaces), 0x0b REPLAY_GLOBAL (GP100+: replay all faulted accesses), 0x1b CANCEL_TARGETED combined with hub << 20, GPC << 15,
-client << 9 (cancel the faulted accesses of one client).
+Step 1 waits for PRI_FIFO_SPACE ([23:16] of MMU_CTRL, reset 32) and step 4 for PRI_FIFO_EMPTY (bit 15) [hwref TU104
+pri_mmu_both]. The trigger register's fields [hwref TU104 pri_mmu_hub NV_PFB_PRI_MMU_INVALIDATE and dev_vm; open-rm GM107/GP100
+dev_fb.h, where GM107 has only bits 0, 1, 2 and 31]:
+
+| Bits | Field | Values |
+|---|---|---|
+| 0 | ALL_VA | 1 = every VA of the selected PDB(s) |
+| 1 | ALL_PDB | 1 = every PDB (ignore 0x100cb8) |
+| 2 | HUBTLB_ONLY | 1 = only the hub TLB (the BARs, host and CE) |
+| 5:3 | REPLAY | 0 none, 1 START, 2 START_ACK_ALL, 3 CANCEL_TARGETED, 4 CANCEL_GLOBAL, 5 CANCEL_VA_GLOBAL (GP100+) |
+| 6 | SYS_MEMBAR | 1 = also order system-memory writes |
+| 8:7 | ACK | 0 none, 1 globally, 2 intranode |
+| 14:9 | CANCEL_CLIENT_ID | Client of a targeted cancel |
+| 19:15 | CANCEL_GPC_ID | GPC of a targeted cancel |
+| 20 | CANCEL_CLIENT_TYPE | 0 GPC, 1 hub |
+| 21 / 22 / 23 | USE_PASID / USE_SIZE / PROP_FLUSH | TU104 hwref fields; nouveau leaves them 0 |
+| 26:24 | CACHE_LEVEL (invalidate) or CANCEL_ACCESS_TYPE (cancel) | Levels: 0 all, 1 PTE only, 2-7 up to PDE0-PDE5. Access types: 0 read, 1 write, 2 atomic strong, 3 reserved, 4 atomic weak, 5 atomic all, 6 write and atomic, 7 all |
+| 31 | TRIGGER | Write 1 to start (nouveau polls it clear on TU102+) |
+
+A targeted invalidate (ALL_VA = 0) takes its virtual address from 0x100cb4 INVALIDATE_VADDR ([31:4] = VA >> 12) and
+0x100ce8 INVALIDATE_UPPER_VADDR ([19:0] = VA bits 59:40); with USE_PASID the PASID from 0x100e64 [19:0], and with USE_SIZE
+the range size from 0x100e68 [5:0] (GFID in [31:26]) [hwref TU104 pri_mmu_hub]. nouveau never issues a targeted invalidate.
+
+nouveau's type values decode as: 1 = ALL_VA (all pages of this PDB); 5 = ALL_VA \| HUBTLB_ONLY (BAR address spaces); 7 = ALL_VA
+\| ALL_PDB \| HUBTLB_ONLY; 0x0b = ALL_VA \| ALL_PDB \| REPLAY START (GP100+: replay all faulted accesses); 0x1b = ALL_VA \|
+ALL_PDB \| REPLAY CANCEL_TARGETED, combined with client type << 20, GPC << 15 and client << 9 (cancel the faulted accesses of
+one client).
 
 TU102+ (non-GSP):
 
-1. Write 0xb830a0 = PD address >> 8 (no aperture bits; on GSP-RM systems the BAR2 PDB that GSP-RM reports), 0xb830a4 = 0.
-2. Write 0xb830b0 = 0x80000000 | type (1 PAGE_ALL, or 1 | 6 = 7 for a BAR address space).
+1. Write 0xb830a0 = PD address >> 8, which is ADDR [31:4] = PD address >> 12 with APERTURE (bit 1) 0 = VRAM; for a page
+   directory in system memory also set bit 1 [hwref TU104 dev_vm]. On GSP-RM systems use the BAR2 PDB that GSP-RM reports.
+   0xb830a4 = PD address bits 59:40 ([19:0]; nouveau writes 0).
+2. Write 0xb830b0 = 0x80000000 | type (1 ALL_VA, or 1 | 6 = 7 for a BAR address space; same fields as the table above).
 3. Poll until bit 31 clears, 2000 ms.
 
 From GV100 the invalidate can also be pushed by any channel with the host MEM_OP_A..D methods (section 10.8).
@@ -582,7 +669,11 @@ From GV100 the invalidate can also be pushed by any channel with the host MEM_OP
   USERD back (or flush the BAR, 6.2) so the BAR1 writes reach memory before the doorbell.
 - GET pointers in USERD are written by the GPU and may be stale by any amount; treat them as lower bounds.
 - NV04-NV4x PIO channels also expose method submission through USERD (the "PIO" path at 0x800000 + chid * 0x10000 + method
-  offset); nouveau does not use PIO submission (unverified behaviour in detail).
+  offset). nouveau does not use PIO submission. envytools gives the user-area layout (NV04-NV3x: 0x800000 + chid × 0x10000 +
+  subchannel × 0x2000, with FREE at +0x10, DMA_PUT +0x40, DMA_GET +0x44 and REF +0x48 from NV10; NV40: 0xc00000 + chid × 0x1000
+  with DMA_CGET at +0x54) and which channels support PIO (all on NV1:NV40, the first 32 on NV40:G80, only channel 0 on G80:GF100)
+  [envytools rnndb/fifo/nv4_pfifo.xml, docs/hw/fifo/intro.rst], but its PIO chapter (`pio.rst`) is empty, so the PIO method
+  protocol stays undocumented (section 19). Use DMA mode.
 
 ### 6.6 Ordering between the CPU and the GPU
 
@@ -590,8 +681,13 @@ From GV100 the invalidate can also be pushed by any channel with the host MEM_OP
   needs a CPU cache flush before PUT is written.
 - When the GPU writes a fence or semaphore to system memory, it is visible to the CPU only after the write has been flushed out
   of the GPU's caches. nouveau requests the system-memory flush by giving the hardware the address of a "flush page"
-  (0x100c08, 0x100c10, or the GH100/GB registers in 5.2): a dummy page the hardware reads to order the write path (unverified
-  mechanism). A semaphore release with RELEASE_WFI (wait for idle) and, from Volta, a SYS_MEMBAR (section 10.8) make the
+  (0x100c08, 0x100c10, or the GH100/GB registers in 5.2). NVIDIA's driver describes the mechanism: a system-memory membar
+  (flush) makes the GPU issue a zero-byte read of that page if any system-memory write happened since the last flush, and since
+  the read pushes the earlier writes ahead of it, completion of the read means they are visible. The page must stay allocated and
+  valid at all times, because some chips (GF108 was observed) issue a real read. It allocates one 4 KiB uncached page below
+  2^40 (preferring below 4 GiB), aligned to 256 bytes, and writes its address >> 8 to the ADR_39_08 field of
+  NV_PFB_NISO_FLUSH_SYSMEM_ADDR [open-rm src/nvidia/src/kernel/gpu/mem_sys/arch/maxwell/kern_mem_sys_gm107.c; nvgpu
+  fb_niso_flush_sysmem_addr_r = 0x100c10]. A semaphore release with RELEASE_WFI (wait for idle) and, from Volta, a SYS_MEMBAR (section 10.8) make the
   release ordered after prior work.
 
 ## 7. Initialization
@@ -634,8 +730,10 @@ PFIFO initialization:
 7. 0x002100 = 0xffffffff; 0x002140 = 0xffffffff.
 8. 0x003200 = 1; 0x003250 = 1; 0x002500 = 1.
 
-The last channel id is reserved as the invalid marker; usable channels are 0 to count - 2 (nouveau also keeps channel 0 for
-itself on some generations, unverified).
+The last channel id is reserved as the invalid marker; usable channels are 0 to count - 2. On NV50-GT21x the last id (127) is
+the invalid marker and channel 0 is also excluded, because on G80:GF100 channel 0 is the only channel that supports PIO mode
+and has special channel control [envytools docs/hw/fifo/intro.rst and dma-pusher.rst]: usable channels are 1 to 126. From GF100
+every channel id is usable.
 
 ### 7.3 NV40 instance memory and PFIFO
 
@@ -656,8 +754,10 @@ PFIFO initialization differs from NV04 in:
    - chipsets 0x47, 0x49, 0x4b: 0x002230 = 1, then 0x002220 = 0x00030002;
    - chipsets 0x40-0x45 and 0x48: 0x002220 = 0x00030002;
    - all others (NV44 class): 0x002230 = 0, 0x002220 = ((VRAM size - 512 KiB + RAMFC offset) >> 16) | 0x00030000.
-   The "2" in 0x00030002 is RAMFC offset 0x20000 >> 16 (unverified for the 0x47/0x49/0x4b case, where 0x2230 = 1 changes how
-   the value is interpreted).
+   The "2" in 0x00030002 is RAMFC offset 0x20000 >> 16. envytools lists 0x002220 only as an unknown NV40 register with fields
+   [7:0] (NV40) or [12:0] (NV44 class) and [23:16], and 0x002230 as an unknown NV44 register with field [1:0]
+   [envytools rnndb/fifo/nv4_pfifo.xml]; neither source says what 0x002230 = 1 selects on chipsets 0x47/0x49/0x4b, so write
+   the values exactly as listed (section 19).
 
 ### 7.4 NV50 / G84 PFIFO
 
@@ -689,7 +789,9 @@ The BAR instance area is a 0x20000-byte block of VRAM. It holds an instance bloc
 ### 7.6 GF100 and later BARs (non-GSP)
 
 1. For each BAR, allocate a 4 KiB instance block and an address space starting at 0 with the size of the PCI BAR (BAR2 halved
-   when "NvBar2Halve" is set: the upper half is then not mapped, and 0x40000000 is ORed into the binding, unverified purpose).
+   when "NvBar2Halve" is set: the upper half is then not mapped, and 0x40000000 is ORed into the binding). Bit 30 of the BAR2
+   binding is DEBUG_CYA with reset value 1 ("off") [open-rm swref gm107/tu102 dev_bus.h; RESERVED, default 1, in the TU104 manual], so the option leaves that CYA at its reset
+   value while the normal path clears it; no source says what the CYA changes.
 2. Join the instance block to its address space (write the PDB, 9.4).
 3. Bind: BAR1 0x001704 (TU102+: 0xb80f40) = 0x80000000 | instance >> 12; BAR2 0x001714 (TU102+: 0xb80f48) = 0x80000000 |
    instance >> 12 (| 0x40000000 if halved).
@@ -717,7 +819,8 @@ GK20A and GM20B have no BAR2: their instance memory is ordinary system memory th
 
 1. GK104-GV100: 0x000204 = PBDMA mask (count by the 0x000204 probe of 7.7 up to GM10x; GM200+ from 0x002004 [7:0]).
    TU102 writes neither 0x000204 nor 0x002a04: its only PBDMA-stage write is setting 0xb65000 bit 31 (which nouveau notes is
-   needed for doorbells to work).
+   needed for doorbells to work). 0xb65000 is NV_CTRL_VIRTUAL_CHANNEL_CFG(0) and bit 31 its PENDING_ENABLE [hwref TU104
+   dev_ctrl], the TU102 location of GA100's runlist +0x300 register.
 2. GK104-GV100: set 0x002a04 bits 0xbfffffff.
 3. Per PBDMA (stride 0x2000): clear the 0x04013c bits and INTR_0 as on GF100 (7.7 step 4), then clear INTR_1 (0x040148) and
    enable it (0x04014c) with all-ones; GK208+ also write 0x04012c = 0x000f4240.
@@ -782,7 +885,8 @@ Nothing in the memory and FIFO blocks needs firmware up to TU10x when the host d
 - NV41/NV42/NV43/NV44 class: 0x100474 bit 2 GDDR3, bit 1 DDR2, bit 0 DDR1.
 - NV49/NV4B: 0x100914 [1:0] → 0 DDR1, 1 DDR2, 2 GDDR3.
 - NV4E (C51): size from 0x10020c as above; nouveau sets the type to unknown (the memory is stolen system memory). Other NV4x
-  IGPs (C61/C67/C68/C73) take the NV44-class path above (unverified for each IGP).
+  IGPs (C61/C67/C68/C73) take the NV44-class path above. No source gives an IGP-specific rule (envytools' NV44 memory chapters
+  are empty); the individual IGPs were not checked (section 19, hardware tests).
 - Partitions (for tiling and compression arithmetic) = (0x100200 & 3) + 1.
 
 **NV1A/NV1F IGPs**: read the stolen size from the host bridge function 0:0.1 PCI configuration space: NV1A register 0x7c,
@@ -806,8 +910,10 @@ of stolen memory). Program them at FB init:
 2. 0x100c1c = ((size - (poller base + 0x20)) >> 5) - 1; set 0x100c14 bit 1 (HOSTNB).
 3. 0x100c24 = ((size - (poller base + 0x40)) >> 5) - 1; set 0x100c14 bit 16 (FLUSH).
 
-What each poller does is not described in the sources (unverified: the names suggest display isochronous traffic, the host
-north bridge and the flush path).
+envytools names the registers (0x100c14 POLLER_CFG with DNISO_ENABLE bit 0, HOSTNB_ENABLE bit 1, FLUSH_ENABLE bit 16; 0x100c18
+POLLER_DNISO_BASE_ADDR; 0x100c1c POLLER_HOSTNB_BASE_ADDR; 0x100c24 FLUSH_CARVEOUT_ADDR, all MCP77/MCP79) [envytools
+rnndb/memory/g80_pfb.xml], but neither it nor any other source says what the pollers do; the names point at display
+non-isochronous traffic (DNISO), the host north bridge and the flush carve-out (section 19).
 
 **GF100-GP100** (per frame-buffer partition, FBP):
 
@@ -885,19 +991,25 @@ boards always use the NV04 scheme):
 ### 9.4 Instance block and page-directory binding (NV50 and later)
 
 **NV50/G84 channel instance block** (64 KiB, 4 KiB aligned, allocated per channel). nouveau sub-allocates the pieces from the
-start of the block in this order; the offsets follow from that order, the sizes and the alignments (the derived offsets are
-not stated in the sources, but the page directory must land at the MMU's fixed offset, which pins the layout):
+start of the block in this order. envytools gives the hardware's fixed part of the "channel structure" [envytools
+docs/hw/memory/g80-vm.rst]: on G80, 0x000-0x200 RAMFC, 0x200-0x400 engine context DMA objects, 0x400-0x1400 the PFIFO CACHE
+save area, 0x1400-0x5400 the page directory; on G84 and later, 0x000-0x200 engine context DMA objects and 0x200-0x4200 the page
+directory. Everything after the page directory (G84 cache area, RAMFC, RAMHT; NV50 RAMHT) is placed by software and only
+referenced through pointers (the channel-table entry for RAMFC, the RAMFC's RAMHT word), so the offsets below are nouveau's
+choice there and fixed by hardware before it. Objects inside the channel structure are addressed by a 16-bit selector × 16,
+so the maximum object offset is 0xffff0:
 
 | NV50 piece | Size, alignment | Offset | G84-family piece | Size, alignment | Offset |
 |---|---|---|---|---|---|
 | RAMFC | 0x200, 4 KiB | 0x0000 | Engine context pointers | 0x200 | 0x0000 |
-| Engine context pointers | 0x1200 | 0x0200 | Page directory | 0x4000 | 0x0200 |
+| Engine context pointers and CACHE area | 0x1200 | 0x0200 | Page directory | 0x4000 | 0x0200 |
 | Page directory | 0x4000 | 0x1400 | Cache area | 0x1000, 0x400 | 0x4400 |
 | RAMHT | 0x8000, 16 B | 0x5400 | RAMFC | 0x100, 0x100 | 0x5400 |
 | | | | RAMHT | 0x8000, 16 B | 0x5500 |
 
 Engine context pointer records inside the engine area: NV50 GR at +0x00, MPEG at +0x60; G84 family GR +0x20, VP/MSPDEC +0x40,
-MPEG/MSPPP +0x60, BSP/MSVLD +0x80, CIPHER/SEC +0xa0, CE +0xc0.
+MPEG/MSPPP +0x60, BSP/MSVLD +0x80, CIPHER/SEC +0xa0, CE +0xc0. envytools agrees and adds the NV50 slots PVP1 +0x20 and PME +0x40
+(absolute 0x200, 0x220, 0x240, 0x260 on G80) [envytools g80-vm.rst].
 
 The NV50 MMU reads the page directory at a fixed offset of the instance block: 0x1400 on NV50 and 0x0200 on G84 and later.
 When the address space changes a PDE, nouveau writes it into every instance block joined to that address space, at
@@ -906,9 +1018,14 @@ pd_offset + 8 × PDE index (the "page directory" area is a per-instance copy, no
 The engine-context pointer is a 24-byte record:
 
 - Bind: word 0 = 0x00190000; word 1 = lower 32 bits of the context limit (start + size - 1); word 2 = lower 32 bits of the
-  start; word 3 = (upper bits of the limit << 24) | lower 32 bits of the start (as nouveau writes it; a DMA object, 9.7, has the
-  upper bits of the start there, so this may be a nouveau quirk, unverified); words 4 and 5 = 0. The meaning of 0x00190000 is
-  not stated (unverified; in the 9.7 encoding it would be target VRAM with read-write access and privilege 1).
+  start; word 3 = (upper bits of the limit << 24) | lower 32 bits of the start (as nouveau writes it); words 4 and 5 = 0. The
+  record is a G80 DMA object [envytools g80-vm.rst, which lists these "engine context DMA objects"]: 0x00190000 is class 0,
+  target [17:16] = 1 (VRAM), access [19:18] = 2 (read-write), privilege [21:20] = 1 (user and supervisor), storage type 0,
+  no compression. In the DMA-object layout word 3 holds base bits 39:32 in [7:0] and limit bits 39:32 in [31:24] (9.7).
+  nouveau's OR of the start's low 32 bits differs: it is correct in [7:0] only for a start below 4 GiB (bits 7:0 of a 4 KiB
+  aligned start are 0), and it also writes start bits 23:8 into [23:8], which the envytools layout leaves undefined. The two sources disagree; mainline writes its form and works on hardware, which suggests
+  [23:8] are ignored. A new driver should write the envytools form, (limit >> 32) << 24 | (start >> 32), which equals mainline's
+  for every context below 4 GiB except in the undefined bits (section 19, hardware tests).
 - Unbind: first make the engines save the context: NV50: set 0x00b860 bit 0 (nouveau's workaround so that every connected
   engine answers the switch request); G84: 0x002520 = (0x002520 & ~0x3f) | BIT(engine - 1). Write the instance block address
   >> 12 to 0x0032fc and poll until 0x0032fc no longer reads 0xffffffff (2000 ms; nouveau continues silently on timeout);
@@ -923,13 +1040,16 @@ address spaces' PDEs are written into the one page directory), and their 24-byte
 | Offset | Content |
 |---|---|
 | 0x000-0x1ff | RAMFC (section 10.5) |
-| 0x200 | PDB low: page directory address \| aperture (0 VRAM, 2 system coherent \| VOL bit 2, 3 system non-coherent); GM200+: bit 11 = 64 KiB big pages; GP100+: bit 10 = VER2 format; with replayable faults bit 4 (FAULT_REPLAY_TEX) and bit 5 (FAULT_REPLAY_GCC) |
+| 0x200 | PDB low: page directory address \| aperture (0 VRAM, 2 system coherent \| VOL bit 2, 3 system non-coherent); GM200+: bit 11 = 64 KiB big pages; GP100+: bit 10 = VER2 format; with replayable faults bit 4 (FAULT_REPLAY_TEX) and bit 5 (FAULT_REPLAY_GCC). hwref: [1:0] TARGET (0 VRAM, 1 invalid, 2 coherent, 3 non-coherent), bit 2 VOL, bit 4, bit 5, bit 10 USE_VER2_PT_FORMAT, bit 11 BIG_PAGE_SIZE (1 = 64 KiB, 0 = 128 KiB), [31:12] address bits 31:12 [hwref TU104 dev_ram] |
 | 0x204 | PDB high |
 | 0x208 / 0x20c | Address-space limit - 1 (low / high) |
 | 0x210-0x2ff | Engine context pointers (10.5) |
-| 0x21c | GV100+: written 0 when setting up subcontexts (unverified meaning) |
-| 0x298 / 0x29c | GV100+: subcontext valid mask (64 bits) |
-| 0x2a0 + 0x10i | GV100+: subcontext i PDB low / high (+0x2a4), +0x2a8 = 0; set to the address-space PDB for valid subcontexts, 1/1 otherwise |
+| 0x210 / 0x214 | Engine WFI pointer (GV100+ hwref name ENGINE_WFI): 0x210 [1:0] WFI_TARGET (0 VRAM, 2 system coherent, 3 system non-coherent), bit 2 WFI_MODE (0 physical, 1 virtual), bit 3 WFI_CS (0 WFI, 1 FG; deprecated, must be 0), [31:12] context address bits 31:12; 0x214 the high bits [hwref TU104 dev_ram; nvgpu hw_ram_gk20a.h has the same word 132/133 layout] |
+| 0x218 | GV100+: [5:0] ENGINE_WFI_VEID, the subcontext (VEID) whose state the WFI context pointer refers to [hwref TU104 dev_ram] |
+| 0x21c | GV100+: bit 31 ENABLE_ATS, [19:0] PASID [hwref TU104/GA100 dev_ram]; nouveau writes 0 (ATS off, PASID 0) |
+| 0x220 / 0x224 | GV100+: ENG_METHOD_BUFFER_ADDR low / high (GA100: high holds address bits 48:32) [hwref TU104/GA100 dev_ram]. nouveau writes the BAR2 virtual address of the copy engine's context buffer here (and sets RAMFC 0xac bit 17, CE_CTX_VALID): the CE "context" of GV100+ is this method buffer |
+| 0x298 / 0x29c | GV100+: subcontext valid mask (64 bits; hwref SC_PDB_VALID(i), bit i of word 166 onward) |
+| 0x2a0 + 0x10i | GV100+: subcontext i PDB low / high (+0x2a4), +0x2a8 = 0; set to the address-space PDB for valid subcontexts, 1/1 otherwise. Same fields as 0x200/0x204 (so "1" is TARGET 1 = invalid); +0x2a8 holds that subcontext's ENABLE_ATS (bit 31) and PASID [19:0] [hwref TU104 dev_ram] |
 
 nouveau enables only subcontext 0 (mask = 1). Unbinding clears 0x200 and 0x208.
 
@@ -949,7 +1069,7 @@ PDE (64 bits):
 | 0 | Present |
 | 1 | Small (4 KiB) pages; with bit 0: value 0x3; 64 KiB pages: 0x1 |
 | 3:2 | Target: 0 VRAM, 2 (value 0x8) system coherent, 3 (0xc) system non-coherent |
-| 6:5 | Page-table size for 4 KiB tables: 0 full 1 MiB table (0x00), 1 (0x20) 256 KiB, 2 (0x40) 128 KiB, 3 (0x60) 64 KiB |
+| 6:5 | Page-table size for 4 KiB tables: 0 full 1 MiB table (0x00), 1 (0x20) 256 KiB, 2 (0x40) 128 KiB, 3 (0x60) 64 KiB. envytools: 0x20000, 0x8000, 0x4000, 0x2000 entries; [1:0] page size 0 absent, 1 64 KiB, 2 16 KiB (GT215+), 3 4 KiB [envytools g80-vm.rst] |
 | 39:12 | Page-table address (the PDE value is address \| flags) |
 
 An unused PDE in nouveau is 0xdeadcafe00000000 (not present).
@@ -966,7 +1086,7 @@ PTE (64 bits):
 | 39:12 | Address |
 | 46:40 | Kind (storage type; Tables companion) |
 | 48:47 | Compression mode |
-| 63:49 | Compression tag (first tag; one tag per 64 KiB × compression mode) |
+| 63:49 | Compression tag (first tag; one tag per 64 KiB × compression mode). envytools splits this: [60:49] tag, bit 61 partition cycle (0 short, 1 long), bit 62 encryption (G84+); tag cells are 0x200 bits, one cell per 64 KiB in single mode and two in double mode [envytools g80-vm.rst]. Tag numbers below 4096 fit the 12-bit envytools field, where the two layouts agree |
 
 Page sizes per chip (nouveau's page-type flags: V = may map VRAM, H = may map host memory, C = may be compressed):
 
@@ -1023,8 +1143,15 @@ PTE (64 bits):
 GM20x with 64 KiB pages: tags are allocated per 128 KiB of VRAM (first tag t = tag-block base + (offset >> 17)). nouveau
 numbers the 64 KiB pages of a mapping with a counter c that starts at 2t + 1: for each page it writes c >> 1 into COMPTAGLINE
 (bit 44 up), sets bit 60 (the top bit of the COMPTAGLINE field) when c is even, and increments c. The pages therefore get
-(t, -), (t + 1, bit 60), (t + 1, -), (t + 2, bit 60), ... Copy this rule exactly; how the hardware interprets bit 60 in
-this mode is (unverified).
+(t, -), (t + 1, bit 60), (t + 1, -), (t + 2, bit 60), ... Meaning of bit 60: when MMU_CTRL (0x100c80) bit 12
+USE_FULL_COMP_TAG_LINE is set [hwref TU104 pri_mmu_both; nouveau's GM200+ value 0x1001 for 64 KiB big pages sets it], the top
+bit of COMPTAGLINE selects which 64 KiB half of the 128 KiB compression unit named by the remaining bits the page is. NVIDIA's
+Tegra driver sets it exactly when physical address bit 16 is set and gives the other bits the tag line of the 128 KiB unit
+[nvgpu gk20a/mm_gk20a.c, `use_full_comp_tag_line`; field COMPTAGLINE = 17 bits at PTE bit 44 in hw_gmmu_gm20b.h and the GM107
+hwref]. The two drivers assign the bit differently: nvgpu from the physical address (bit 16 of the page's VRAM address),
+nouveau from the page's position in the mapping (the counter above), and the two numberings do not give the same tag line
+and half for every page. Mainline follows its counter; the hwref field definition and nvgpu support the physical-address
+rule, which a new driver should use (section 19, hardware tests, to confirm on a GM20x board).
 
 Tegra page sizes: GK20A 128 or 64 KiB big pages and 4 KiB pages may map host memory (types xxHC and xxHx); GM20B adds sparse
 entries (SxHC, SxHx); GP10B uses the VER2 format with every page size host-capable and no compression (SxHx).
@@ -1127,7 +1254,8 @@ section 1. Rules:
 - GF100+: each BAR has its own instance block and address space starting at 0. Invalidate BAR address spaces with type
   1 | 4 = 5 (PAGE_ALL | HUB_ONLY, GF100-GV100) or 1 | 6 = 7 (TU102+).
 - Mappings into BAR1 are what the CPU uses to write VRAM buffers (and on GF100-GP10x, USERD). Map with the buffer's kind so
-  the CPU sees the linear (de-swizzled) view of block-linear surfaces (unverified for every kind).
+  the CPU sees the linear (de-swizzled) view of block-linear surfaces. This is nouveau's practice; no source lists, kind by
+  kind, which kinds the BAR path de-swizzles (section 19, hardware tests).
 - GV100+: the copy engine's context is a BAR2 address in the instance block (10.5).
 
 ### 9.7 DMA objects (context DMAs)
@@ -1152,22 +1280,30 @@ page frame from GART entry (start >> 12) (word 2 + (start >> 12) of the list) in
 | 0 | NV50: (comp << 29) \| (kind << 22) \| (priv << 20) \| class \| target \| access. GF100: (kind << 22) \| (priv << 20) \| class \| target \| access (no comp field). Target: 0 VM, 0x10000 VRAM, 0x20000 PCI, 0x30000 PCI non-snooped. Access: 0 VM (as the page tables say), 0x40000 read-only, 0x80000 read-write (also used for write-only) |
 | 1 | Limit low 32 bits |
 | 2 | Start low 32 bits |
-| 3 | (limit high << 24) \| start high |
-| 4 | 0 |
-| 5 | NV50: part << 16; GF100: an unnamed field << 16 (nouveau's default 2 for physical targets, 0 for VM, meaning unverified) |
+| 3 | (limit high << 24) \| start high: [7:0] start bits 39:32, [31:24] limit bits 39:32 |
+| 4 | 0. NV50: [11:0] base compression tag, [27:16] limit compression tag [envytools g80-vm.rst] |
+| 5 | NV50: [15:0] compression base address bits 31:16; [17:16] partition cycle (0 from the page tables, 1 short, 2 long); [19:18] encryption on G84+ (0 no, 1 yes, 2 from the page tables) [envytools g80-vm.rst]. nouveau writes part << 16. GF100: an unnamed field << 16 (nouveau's default 2 for physical targets, 0 for VM); if GF100 kept the G80 layout this is "long partition cycle", but no source describes GF100 DMA objects (section 19) |
 
 Field values (NV50 / GF100): priv 0 "VM" (take it from the PTE), 1 user, 2 supervisor-only; part (NV50) 0 VM, 1 256-byte, 2
 1 KiB partition stride; comp (NV50) 0 none, 1, 2, 3 VM; kind 0 pitch, 0x7f (NV50) or 0xff (GF100) "VM" (take it from the
 PTE). nouveau's defaults: physical targets get priv 1, part 1 (256), comp 0, kind 0; VM targets get every field "VM".
 
 **GF119 (display DMA objects)**: word 0 = (kind << 20) | (page << 6), plus 9 for VRAM; for the VM and system targets
-nouveau adds no target bits (it only uses such objects to name pushbuffers to classes that handle the target themselves, and
-the real encoding is not known to the sources, unverified). page: 0 big pages, 1 small pages (default 1 for physical targets,
+nouveau adds no target bits (it only uses such objects to name pushbuffers to classes that handle the target themselves).
+No source documents the target encoding of these objects: the published v02_04 display header [open-rm
+src/common/inc/swref/published/disp/v02_04/dev_disp.h] has no DMA-object fields, and v03_00 (GV100) is the first that does
+(section 19). page: 0 big pages, 1 small pages (default 1 for physical targets,
 0 for VM). kind: 0 pitch, 0xff VM. Word 1 = start >> 8; word 2 = limit >> 8; words 3-5 = 0.
 
 **GV100 (display DMA objects)**: word 0 = 0x00100000 if a kind was requested | 0x40 if the small-page flag is set (default) |
 4 (read-write) | target (1 VRAM, 2 system coherent, 3 system non-coherent); words 1-2 = start >> 8 low/high; words 3-4 = limit
->> 8 low/high.
+>> 8 low/high. The published v03 display header [open-rm src/common/inc/swref/published/disp/v03_00/dev_disp.h] names word 0
+[1:0] TARGET_NODE (1 physical NVM = VRAM, 2 physical PCI, 3 physical PCI coherent), bit 2 ACCESS (1 read-write), bit 20 KIND
+(1 block-linear); word 1 [31:0] and word 2 [6:0] the start >> 8; words 3/4 the limit >> 8; 20 bytes in all. It does not name
+bit 6. NVIDIA's driver writes 3 for snooped (coherent) and 2 for non-snooped system memory [open-rm
+src/nvidia/src/kernel/gpu/disp/inst_mem/arch/v03/disp_inst_mem_0300.c]; nouveau does the opposite (2 coherent, 3 non-coherent).
+Mainline nouveau follows its own encoding; the published header and NVIDIA's driver agree on 3 = coherent, so a new driver
+should use that.
 
 ### 9.8 RAMHT (NV04-G9x)
 
@@ -1191,8 +1327,17 @@ Context word:
 
 "Instance" is the object's address in instance memory (NV04-NV4x) or its offset in the channel's instance block (NV50-G9x).
 Engines: 0 software, 1 PGRAPH, 2 MPEG (NV04-NV4x); NV50 numbering in 3.5. An object with no instance of its own (a software
-class handled by the driver) gets the placeholder instance 0x40 (nouveau only needs a non-zero value there; what the
-hardware does with it is unverified).
+class handled by the driver) gets the placeholder instance 0x40. The puller forwards the instance address only to
+hardware engines: SET_OBJECT (method 0) on an object of engine 0 (software) itself raises CACHE_ERROR (EMPTY_SUBCHANNEL)
+for the driver, and so does every later method on a subchannel whose engine (CACHE1_ENGINE) is software; the instance
+is never handed to an engine [envytools docs/hw/fifo/puller.rst]. Any value works; nouveau's non-zero value keeps the context word from being all zero, but no
+source says that a zero context word marks an empty slot (lookup ends on a handle match or after the search depth), so do not
+rely on it either way.
+
+RAMHT configuration register 0x002210 [envytools rnndb/fifo/nv4_pfifo.xml, g80_pfifo.xml]: NV04-NV4x: [8:4] base address >> 12
+(within PRAMIN), [17:16] size (0 4 KiB, 1 8 KiB, 2 16 KiB, 3 32 KiB), [25:24] search depth (0 16, 1 32, 2 64, 3 128 bytes),
+bit 26 SEARCH_FULL (NV34+). G80: [15:0] instance, [25:24] search, bit 26 SEARCH_FULL, [28:27] size; the per-channel value lives
+in RAMFC 0x80.
 
 RAMRO (NV04-NV4x) is the runout area where PFIFO stores methods it could not deliver; nouveau allocates 0x200 bytes and does
 not read it.
@@ -1291,7 +1436,10 @@ carry method >> 2.
 - ONE_INC (5): 0xa0000000 | ...; the first data word goes to method, all following ones to method + 4.
 - IMMD_DATA_METHOD (4): 0x80000000 | (data << 16) | (subchannel << 13) | (method >> 2); a single method with a 13-bit value
   (0-0x1fff) and no data words.
-- END_PB_SEGMENT (7): 0xe0000000; ends the current GPFIFO segment early (unverified whether later fields are used).
+- END_PB_SEGMENT (7): 0xe0000000; ends the current GPFIFO segment early. Only the type field [31:29] matters; Host decodes no
+  further entries of that segment, although it may already have fetched them (the pushbuffer CRC of the segment then becomes
+  indeterminate). It is meant for engines or software that write pushbuffer segments of unknown final length [hwref TU104
+  dev_ram, NV_FIFO_DMA_ENDSEG].
 - Old format (SEC_OP 0 or 2 with tertiary 0): fields as on NV04 (count [28:18], method [12:2]); still accepted.
 - Subdevice-mask operations: SET (0x00010000 | mask << 4), STORE (0x00020000 | mask << 4), USE (0x00030000).
 - NOP: 0x00000000.
@@ -1307,17 +1455,19 @@ Each entry is 8 bytes (two little-endian words):
 
 | Word | Bits | NV50-GT21x (0x506f-0x866f) | GF100+ (0x906f-0xca6f) |
 |---|---|---|---|
-| 0 | 0 | DISABLE (1 = skip this entry) | FETCH: 0 unconditional, 1 conditional (unverified behaviour) |
+| 0 | 0 | DISABLE (1 = skip this entry) | FETCH: 0 unconditional; 1 conditional: the segment is fetched only if the PBDMA's SUBDEVICE_STATUS (RAMFC 0x94 bit 28) is active, otherwise the entry acts as a NOP. After re-enabling a subdevice, set SYNC on the next entry so a conditional fetch does not race ahead [hwref TU104 dev_pbdma GP_ENTRY0_FETCH and PB_FETCH_CONDITIONAL] |
 | 0 | 1 | NO_CONTEXT_SWITCH | NO_CONTEXT_SWITCH (0x906f only; not in later headers) |
 | 0 | 31:2 | Segment address bits 31:2 | Segment address bits 31:2 |
 | 1 | 7:0 | Address bits 39:32 | Address bits 39:32; for control entries the opcode |
 | 1 | 8 | PRIV (kernel) | PRIV (0x906f-0xc36f; not in later headers) |
 | 1 | 9 | LEVEL: 0 main, 1 subroutine | LEVEL |
 | 1 | 30:10 | LENGTH in 32-bit words (31:10 on NV50) | LENGTH in words |
-| 1 | 31 | (part of LENGTH) | SYNC: 1 wait for the previous segments to finish fetching before this one (nouveau's "no prefetch") |
+| 1 | 31 | (part of LENGTH) | SYNC: 1 = do not fetch this segment until Host has finished processing the preceding segment (processed by Host, not necessarily completed by the engine) [hwref TU104 dev_pbdma GP_ENTRY1_SYNC]; nouveau's "no prefetch" |
 
 An entry with LENGTH = 0 is a control entry; word 1 [7:0] is its opcode: 0 NOP, 1 ILLEGAL, 2 GP_CRC, 3 PB_CRC,
-4 SET_PB_SEGMENT_EXTENDED_BASE (word 0 [24:8] = upper address bits for following entries, Volta+). Maximum segment length
+4 SET_PB_SEGMENT_EXTENDED_BASE (word 0 [24:8] = upper address bits for following entries, Volta+). An invalid entry, or a
+segment that would cross the top of the 40-bit address space, raises PBDMA INTR_0 GPENTRY; a GPFIFO base that would cross it
+raises GPFIFO [hwref TU104 dev_pbdma]. Maximum segment length
 nouveau accepts: 0x7fffff bytes (NV50_DMA_PUSH_MAX_LENGTH).
 
 nouveau writes: word 0 = address low (4-byte aligned), word 1 = address high | (subroutine ? 0x200 : 0) | (bytes / 4) << 10
@@ -1368,21 +1518,28 @@ ACQUIRE_TIMEOUT (0x003260), 0x2c SEMAPHORE (0x00326c), 0x30 DMA_SUBROUTINE (0x00
 
 New channel: 0x00 = 0x04 = start offset; 0x0c = DMA object >> 4; 0x18 = 0x30000000 | fetch value; 0x3c = 0x0001ffff.
 
-**NV50 / G84** (in the instance block; values written for a new channel):
+**NV50 / G84** (in the instance block; values written for a new channel; names from [envytools rnndb/fifo/g80_pfifo.xml,
+RAMFC]):
 
-| Offset | Value |
-|---|---|
-| 0x3c | 0x403f6078 |
-| 0x44 | 0x01003fff |
-| 0x48 | Pushbuffer DMA object offset >> 4 |
-| 0x50 | GPFIFO address low |
-| 0x54 | GPFIFO address high \| log2(entries) << 16 |
-| 0x60 | 0x7fffffff |
-| 0x78 | 0 |
-| 0x7c | 0x30000000 \| 0xfff (subdevice mask) |
-| 0x80 | (log2(RAMHT entries) - 9) << 27 \| 4 << 24 (search full) \| RAMHT offset in the instance block >> 4 |
-| 0x88 | G84: cache area >> 10 |
-| 0x98 | G84: instance block address >> 12 |
+| Offset | Name | Value |
+|---|---|---|
+| 0x3c | DMA_FETCH | 0x403f6078: [7:3] TRIG = 15, [15:13] SIZE = 3, [22:16] MAX_REQS = 0x3f, bit 30 IB_ENABLE (GPFIFO mode) |
+| 0x44 | DMA_TIMESLICE | 0x01003fff |
+| 0x48 | DMA_INSTANCE | Pushbuffer DMA object offset >> 4 |
+| 0x50 | IB_ADDRESS_LOW | GPFIFO address low |
+| 0x54 | IB_CONFIG | GPFIFO address high [7:0] \| ORDER = log2(entries) << 16 |
+| 0x60 | ACQUIRE_TIMEOUT | 0x7fffffff |
+| 0x78 | UNK88 (a copy of PFIFO debug 2) | 0 |
+| 0x7c | SLI | 0x30000000 \| 0xfff: [11:0] subdevice mask, bit 28 ACTIVE, bit 29 ENABLE |
+| 0x80 | RAMHT | (log2(RAMHT entries) - 9) << 27 \| 4 << 24 (search full) \| RAMHT offset in the instance block >> 4 |
+| 0x88 | CACHE_INST | G84: cache area >> 10 |
+| 0x98 | CHAN_INST | G84: instance block address >> 12 |
+
+The other G80 RAMFC words (saved by hardware, not initialized by nouveau) are [envytools g80_pfifo.xml]: 0x00 IB_PUT, 0x04
+IB_GET, 0x08/0x0c DMA_PUT/high, 0x10/0x14 DMA_GET/high, 0x18/0x1c DMA_MGET/high, 0x20-0x2c shadows, 0x30 DMA_STATE, 0x34
+METHOD_COUNT, 0x38 DCOUNT shadow, 0x40 SUBROUTINE, 0x4c DMA_LIMIT, 0x58 ENGINE, 0x5c PULL1, 0x64 ACQUIRE_TIMESTAMP, 0x68
+ACQUIRE_VALUE, 0x6c SEMAPHORE, 0x70 unknown, 0x74 REF, 0x84 CACHE_CNT, 0x8c/0x90 SEMAPHORE_ADDRESS high/low, 0x94
+SEMAPHORE_SEQUENCE, 0x9c/0xa0 MCP89 only.
 
 Bind: 0x002600 + 4 × chid = RAMFC address >> 12 (NV50) or >> 8 (G84), with bit 31 set to enable.
 
@@ -1409,15 +1566,42 @@ Bind: 0x002600 + 4 × chid = RAMFC address >> 12 (NV50) or >> 8 (G84), with bit 
 
 **GV100-TU10x**: 0x08/0x0c USERD, 0x10 0xface, 0x30 0x7ffff902, 0x48/0x4c GPFIFO, 0x84 0x20400000, 0x94 0x30000000 | 0xfff,
 0xe4 privileged ? 0x20 : 0, 0xe8 channel id, 0xf4 0x00001000 | (privileged ? 0x100 : 0), 0xf8 0x10003080, and 0x218
-(masked with 0, i.e. read-modify-write that keeps it, unverified purpose).
+(masked with 0, i.e. a read-modify-write that keeps it). 0x218 is outside RAMFC: it is the instance block's ENGINE_WFI_VEID
+[5:0] (9.4), so nouveau leaves the WFI subcontext at the zero the block was cleared to, i.e. VEID 0.
 
 **GA100+**: as GV100 without 0x08/0x0c (USERD comes from the runlist entry) and with 0xf8 = 0x80000000 | the runlist's
-non-stall interrupt vector.
+non-stall interrupt vector. 0xf8 is INTR_NOTIFY on GA100: [11:0] VECTOR used when the channel executes NON_STALL_INTERRUPT,
+bit 30 CTRL_GSP (deliver to GSP), bit 31 CTRL_CPU (deliver to the CPU) [hwref GA100 dev_pbdma].
 
-The meaning of most constants (0x30 timeout and acquire configuration, 0x84, 0x94 subdevice mask, 0xf8) is not documented in
-the sources; write them exactly (unverified field meanings).
+Field meanings of the RAMFC words written above. RAMFC word n mirrors PBDMA register 0x040000 + 4n; the names are the TU104
+hwref ones [hwref TU104 dev_ram, dev_pbdma]; GF100 names from envytools [rnndb/fifo/gf100_pfifo.xml, PSUBFIFO]; GK20A
+from nvgpu [hw_pbdma_gk20a.h, hw_ram_gk20a.h]:
 
-Engine context pointers (GF100+ instance block), each value = context VA | 4 (4 = valid, unverified) as low/high words:
+| Offset | Name | Value written and meaning |
+|---|---|---|
+| 0x00 | GP_PUT | |
+| 0x08 / 0x0c | USERD / USERD_HI | USERD address \| target in [1:0] |
+| 0x10 | SIGNATURE | [15:0] 0xface = HW_VALID (accepted whatever the host class); any other value must equal the host class id (NV_PFIFO_CFG2 0x00200c [15:0]) or the restore raises INTR_0 SIGNATURE and Host freezes; [31:16] free for software |
+| 0x30 | ACQUIRE | [6:0] RETRY_MAN, [10:7] RETRY_EXP: wait MAN × 2^EXP host clocks between failed acquire attempts; [14:11] TIMEOUT_EXP, [30:15] TIMEOUT_MAN: raise INTR_0 ACQUIRE after 1024 × MAN × 2^EXP ns of failed attempts (at most 0x7fff8000); bit 31 TIMEOUT_EN. 0x7ffff902 = retry 2 × 2^2, longest timeout, disabled; GF100's 0xfffff902 is the same with the timeout enabled. envytools' GF100 names: [10:0] unknown (2), [14:11] TIMEOUT_SHIFT, [30:15] TIMEOUT, bit 31 TIMEOUT_ENABLE |
+| 0x48 / 0x4c | GP_BASE / GP_BASE_HI | GPFIFO address [31:3]; HI [7:0] address bits 39:32 and [20:16] LIMIT2 = log2(entries) |
+| 0x54 | PB_FETCH (TU104) / IB_ENTRY_LOW (envytools GF100) | GF100 only: nouveau writes 2. No source names a field with that value (section 19) |
+| 0x84 | PB_HEADER | 0x20400000 = TYPE (bits 31:29) 1 INC \| FIRST (bit 22): the decoder starts in the "expect an increasing header" state. Fields: [13:2] method, [18:16] subchannel, bit 20 LEVEL, bit 22 FIRST, bit 23 CONDITIONAL, bit 24 FINAL, [31:29] type (0 SSDM, 1 INC, 2 STORE_SDM, 3 NON_INC, 4 IMMD, 5 INC_ONCE, 6 USE_SDM, 7 END_SEG). envytools: DMA_STATE_0 with MODE [31:29] |
+| 0x94 | SUBDEVICE | 0x30000fff: [11:0] ID mask = 0xfff, bit 28 STATUS = active, bit 29 CHANNEL_DMA = enabled; [27:16] STORED_MASK. envytools: SLI MASK/ACTIVE/ENABLE |
+| 0x9c | FORMATS (GK20A) / FEATURE_ENABLE (envytools) | GF100: 0x100 = command formats [9:8] = 1, the new (Fermi) header formats only [nvgpu pbdma_formats_pb_fermi1_f = 0x100; envytools CMD_TYPES 1 NEW] |
+| 0xa4 / 0xa8 | ENGINE (GF100) | 0x1f1f1f1f twice: one 5-bit engine field per subchannel (8 subchannels), 0x1f = none/software, so no subchannel is bound [envytools ENGINE[2]]. Reserved from GK104 (GK20A: SYNCPOINTA/B) |
+| 0xac | TARGET | [4:0] ENGINE (0x1f = software / none), bit 16 ENG_CTX_VALID, bit 17 CE_CTX_VALID (GV100+, 9.4 / 10.5), [25:24] HOST_TSG_EVENT_REASON. envytools GF100: CUR_ENGINE |
+| 0xb8 | (GF100 UNKB8) | 0xf8000000 is the register's reset value (writable mask 0xf800007f); meaning unknown [envytools] |
+| 0xe4 | HCE_CTRL | bit 5 HCE_PRIV_MODE (0x20): the channel may run privileged host copy-engine operations; bit 0 SP_AWAITS_HCEH, bit 2 HCE_RENDER_DISABLED, bit 4 HCE_SUBCHSW |
+| 0xe8 | CHID (GK104-GP10x) | [11:0] channel id |
+| 0xf4 | CONFIG (GP10x+) | bit 0 L2_EVICT (0 first, 1 normal), bit 4 CE_SPLIT (0 enable), bit 5 CE_THROTTLE_MODE (0 throttle, 1 no throttle), bit 8 AUTH_LEVEL (1 privileged: may execute privileged host methods, else they raise INTR_0 METHOD), bit 12 USERD_WRITEBACK (1: also write USERD back when the PBDMA idles or the USERD_WRITEBACK timer fires; it is always written back on channel switch, and GP_PUT is never written back) |
+| 0xf8 | RUNLIST_TIMESLICE (GF100-GV100) | 0x10003080 = TIMEOUT [7:0] 128, TIMESCALE [15:12] 3, ENABLE bit 28 [nvgpu pbdma_runlist_timeslice / fifo_runlist_timeslice]. The PFIFO registers 0x002310 + 4e hold the same default per engine [envytools ENG_RAMFC_UNKF8]. TU104: reserved; GA100: INTR_NOTIFY (above) |
+| 0xfc | PB_TIMESLICE (GF100-GP10x) / SET_CHANNEL_INFO (GV100+) | GF100: 0x10000010 = TIMEOUT 16, TIMESCALE 0, ENABLE [nvgpu fifo_pb_timeslice; PFIFO default 0x002350 + 4e]. GV100+: bit 0 SCG type, [13:8] VEID, [27:16] channel id (filled in by Host); the low 16 bits are sent to the engine as SET_CHANNEL_INFO after each switch |
+
+Engine context pointers (GF100+ instance block), each value = context VA | 4 as low/high words. The low word's fields
+[nvgpu hw_ram_gk20a.h ram_in_engine_wfi_*; hwref TU104 dev_ram]: [1:0] target (0 VRAM, 2 system coherent, 3 system
+non-coherent; ignored in virtual mode), bit 2 mode (1 = virtual: the pointer is a VA in the channel's address space, 0 =
+physical), bit 3 must be 0 (WFI context switch; FG is deprecated), [31:12] address bits 31:12; the high word holds the upper
+address bits. So nouveau's 4 means "virtual address", not "valid":
 
 | Offset | GF100 | GK104-TU10x |
 |---|---|---|
@@ -1446,8 +1630,13 @@ address space with 4 KiB pages; video falcon contexts must be mapped non-privile
 | GV100+ | 16 B | 0: USERD low \| runqueue << 1; 4: USERD high; 8: instance low \| channel id; 12: instance high | 0: (128 << 24) \| (3 << 16) \| 1; 4: channels in group; 8: TSG id; 12: 0 |
 
 In the GK110 TSG word, 0x2000 marks the entry as a TSG, 128 << 18 and 3 << 14 are the timeslice timeout and scale (128 × 2^3
-units, unverified units), and the channels of the group follow the TSG entry. GV100's TSG word 0 carries the same timeslice
-values at different positions and bit 0 = TSG.
+units), and the channels of the group follow the TSG entry. The timeslice is (TIMEOUT << SCALE) × 1024 ns, so 128 << 3
+gives 1,048,576 ns (about 1.05 ms); a zero period is treated as a period of one (the manual names TIMEOUT 0 "1US") and
+should not be used [hwref TU104 dev_ram NV_RAMRL_ENTRY_TSG_TIMESLICE; the formula is from the TU104 manual, and nouveau writes
+the same 128/3 pair on every generation]. GV100's TSG word 0 carries the same timeslice values at different positions and bit 0
+= TSG; TU104 fields: word 0 [11:4] GFID, [19:16] TIMESLICE_SCALE, [31:24] TIMESLICE_TIMEOUT; word 1 [7:0] LENGTH (1-128
+channel entries follow); word 2 [11:0] TSGID. A TSG of length 0, or a runlist that ends or reaches another TSG header before
+LENGTH channel entries, raises SCHED_ERROR with code BAD_TSG [hwref TU104 dev_ram].
 
 ### 10.7 Channel life cycle
 
@@ -1498,7 +1687,7 @@ Methods 0x0000-0x00fc of the channel class, usable on any subchannel (offsets pe
 | 0x0060-0x006c SET_CONTEXT_DMA_SEMAPHORE, SEMAPHORE_OFFSET, SEMAPHORE_ACQUIRE, SEMAPHORE_RELEASE | 0x176e-0x826f | DMA-object semaphores |
 | 0x0078 WFI | 0xc36f+ | Wait for idle; bit 0 scope (0 current subcontext, 1 all) |
 | 0x0080 YIELD | 0x506f+ | Yield the timeslice ([1:0] 0 NOP, 3 TSG on later classes) |
-| 0x0084 CLEAR_FAULTED | 0xc36f+ | [30:0] handle, bit 31 type (0 PBDMA faulted, 1 engine faulted): clear the faulted state of a channel after a replayable fault (unverified handle meaning) |
+| 0x0084 CLEAR_FAULTED | 0xc36f+ | [30:0] handle, bit 31 type (0 PBDMA faulted, 1 engine faulted): clear the PBDMA_FAULTED (bit 22) or ENG_FAULTED (bit 23) state bit of the channel's NV_PCCSR_CHANNEL / channel RAM word after a replayable fault. The handle has the same fields as the doorbell token on TU102: [11:0] channel id, [22:16] runlist id [hwref TU104 dev_usermode NOTIFY_CHANNEL_PENDING, which says its fields match CLEAR_FAULTED's, but warns that the formats may diverge on later chips]. If the channel has not faulted yet, Host retries about every microsecond until NV_PFIFO_CLEAR_FAULTED_TIMEOUT (0x002a14: [29:0] period, reset 0x3ff; bit 31 detection) expires, then raises INTR_0 CLEAR_FAULTED_ERROR (bit 20); SEM_EXECUTE bit 19 ACQUIRE_FAIL records a failed attempt [hwref TU104 dev_pbdma, dev_fifo] |
 
 **SEMAPHORED (0x906f-0xc86f):** [3:0] (Volta+ [4:0]) operation: 1 ACQUIRE (wait until the word equals the payload),
 2 RELEASE (write the payload), 4 ACQ_GEQ (wait until word >= payload), 8 ACQ_AND (wait until word & payload != 0), 0x10
@@ -1513,7 +1702,13 @@ bit 31 reduction format (0 signed, 1 unsigned). Address: SEM_ADDR_LO [31:2], SEM
 SEM_PAYLOAD_LO/HI. Blackwell (0xc96f/0xca6f) keep only ACQUIRE/RELEASE, RELEASE_WFI and PAYLOAD_SIZE in the headers.
 
 **DMA-object semaphores (0x176e, also 0x506f/0x826f):** 0x60 = DMA object handle covering the semaphore memory; 0x64 = byte
-offset in it; 0x68 ACQUIRE = value (wait until the word equals it, unverified compare); 0x6c RELEASE = value (write it).
+offset in it; 0x68 ACQUIRE = value (wait until the 32-bit word equals it); 0x6c RELEASE = value (write it). The compare is an
+equality test [envytools docs/hw/fifo/puller.rst]; the offset is 12 bits on NV1A:G80 and 16 bits on G80:GF100, and before G80
+the DMA_SEMAPHORE method accepts only a DMA object of class 0x0002 whose access rights are write-only and whose page table is
+present (a hardware bug: envytools says a driver must build such an object specially, or bind it from the error handler);
+G80:GF100 does not check the object. Errors raise the puller's SEMAPHORE
+interrupt with subcodes (NV1A-G80: 1 invalid operand, 2 invalid state; G80:GF100: 1 unaligned, 2 invalid state, 3 too large,
+4 memory fault) [envytools puller.rst].
 
 ### 10.9 Fences
 
@@ -1530,8 +1725,9 @@ A fence is a sequence number per channel, written by the GPU when it reaches a p
 
 G84 and later use one buffer of 16 bytes × total channels (in VRAM, or in uncached coherent system memory when there is no
 VRAM), mapped into every channel's address space; channel c's slot is at 16 × (runlist channel base + c). The release writes
-the 32-bit sequence at offset 0 of the slot (GF100: a 16-byte release, so the slot also receives a timestamp, unverified
-layout). The non-stall interrupt wakes the CPU waiter.
+the 32-bit sequence at offset 0 of the slot. A 16-byte ("long") release, used by nouveau on GF100-GP10x, writes the payload
+at +0x00, zero at +0x04 and the 64-bit PTIMER time at +0x08 [envytools puller.rst, G84 and later]; the slot is 16 bytes so
+this fits. The non-stall interrupt wakes the CPU waiter.
 
 GPFIFO progress tracking (GF100+, nouveau's kernel channels): after each submission the kernel appends a semaphore release
 (no WFI) of the value (GPFIFO index of the next entry << 15) | (pushbuffer word index after this submission) to a per-channel
@@ -1658,18 +1854,31 @@ The MMU writes faults into ring buffers in memory instead of the PFIFO fault uni
 - Processing: read GET and PUT; for each entry from GET to PUT, read it, advance GET (wrapping at entries) and write GET back;
   clear the entry's valid bit if the buffer is reused before the hardware rewrites it.
 
-Fault buffer entry (32 bytes):
+Fault buffer entry (32 bytes; the same format in both buffers) [hwref TU104 dev_mmu_fault, NV_MMU_FAULT_BUF_ENTRY]:
 
-| Offset | Content |
-|---|---|
-| 0x00 | Instance block address low: bits 31:12 address; nouveau's GP100 cancel path reads the instance aperture from bits 9:8 (unverified for the other low bits) |
-| 0x04 | Instance block address high |
-| 0x08 | Fault address low |
-| 0x0c | Fault address high |
-| 0x10 | Timestamp low |
-| 0x14 | Timestamp high |
-| 0x18 | info0: [7:0] MMU engine id |
-| 0x1c | info1: bit 31 valid, [28:24] GPC, bit 20 hub client, [19:16] access, [14:8] client, [4:0] reason |
+| Offset | Bits | Field |
+|---|---|---|
+| 0x00 | 9:8 | INST_APERTURE: aperture of the faulting context's instance block (0 VRAM, 2 system coherent, 3 system non-coherent) |
+| 0x00 | 31:12 | INST_LO: instance block address bits 31:12 (bits 7:0 and 11:10 are not defined) |
+| 0x04 | 31:0 | INST_HI: instance block address bits 63:32 |
+| 0x08 | 1:0 | ADDR_PHYS_APERTURE: aperture of the faulting address when the access was physical |
+| 0x08 | 31:12 | ADDR_LO: faulting address bits 31:12 (virtual or physical, by ACCESS_TYPE) |
+| 0x0c | 31:0 | ADDR_HI: faulting address bits 63:32 |
+| 0x10 / 0x14 | 31:0 | TIMESTAMP low / high |
+| 0x18 | 8:0 | ENGINE_ID (MMU engine id; nouveau reads [7:0]) |
+| 0x1c | 4:0 | FAULT_TYPE (values below) |
+| 0x1c | 7 | REPLAYABLE_FAULT: 1 replayable; 0 for non-replayable faults and for replayable faults that were cancelled |
+| 0x1c | 14:8 | CLIENT (interpreted per MMU_CLIENT_TYPE) |
+| 0x1c | 19:16 | ACCESS_TYPE: virtual 0 read, 1 write, 2 atomic (strong), 3 prefetch, 4 atomic weak; physical 8 read, 9 write, 0xa atomic, 0xb prefetch [hwref TU104 dev_vm] |
+| 0x1c | 20 | MMU_CLIENT_TYPE: 0 GPC client (GPC_ID valid), 1 hub client |
+| 0x1c | 28:24 | GPC_ID (ignore for hub clients) |
+| 0x1c | 30 | REPLAYABLE_FAULT_EN: replayable faults are enabled for some client in this instance block (not whether this fault is replayable) |
+| 0x1c | 31 | VALID |
+
+When a buffer is full it overflows: the MMU sets the overflow status and drops new entries (replayable faults are kept in the MMU's replay
+buffer and fault again on the next replay; non-replayable faults are lost) until software clears the overflow status, normally
+after consuming entries. Writing SIZE bit 30 SET_DEFAULT makes the MMU compute a size suited to the chip [hwref TU104
+dev_mmu_fault].
 
 Replayable faults: after the faulting pages have been made valid, invalidate with type REPLAY_GLOBAL (0x0b) so the GPU retries
 the accesses; for a fault that cannot be resolved, invalidate with CANCEL_TARGETED (0x1b | hub << 20 | GPC << 15 | client << 9)
@@ -1722,8 +1931,8 @@ it looks up a wrong TSG id; shift by 16.) GA100+ read the same record at runlist
 
 ## 16. Quirks
 
-- **Reserved channel ids**: the last channel id is the "none" marker on NV04-NV4x and NV50 (NV50 also cannot use channel 0;
-  nouveau never allocates it).
+- **Reserved channel ids**: the last channel id is the "none" marker on NV04-NV4x and NV50 (NV50-GT21x also cannot use channel
+  0, the only channel with PIO mode there [envytools]; nouveau never allocates it).
 - **NV04 jump race**: never jump to the current PUT; use the skip area (10.10).
 - **NV40 RAMFC location** differs per chip (7.3).
 - **NV44 GART** needs a 512 KiB aligned table and a dummy page for empty slots.
@@ -1735,7 +1944,9 @@ it looks up a wrong TSG id; shift by 16.) GA100+ read the same record at runlist
 - **TU102 doorbells** only work after 0xb65000 bit 31 is set (7.8).
 - **GH100 BAR0 flush status** bit 31 is busy, not idle (6.2).
 - **GK104 LPT invalid marker**: an LPT entry of 0x2 (privileged, not valid) is required where the small-page table is used,
-  otherwise the MMU may use stale big-page translations (unverified consequence; nouveau always writes it).
+  otherwise the MMU may use stale big-page translations. nouveau always writes it; no hardware reference describes the
+  marker or what happens without it (the published dev_mmu manuals list fields only), so treat the consequence as unknown and
+  always write it (section 19, hardware tests).
 - **GK20A/GM20B/GP10B**: no BAR2, no VRAM; all GPU mappings non-coherent, with aperture value 3 on GK20A but 0 on GM20B and
   GP10B (9.5.2).
 - **MCP7x/MCP89 stolen memory**: "VRAM" PTEs use aperture 3 plus the stolen base, and the NISO pollers must be programmed (9.1).
@@ -1922,31 +2133,88 @@ GSP-RM or the GR firmware ([TuringAndLater.md](TuringAndLater.md)).
 
 ## 19. Open gaps
 
-- PMC interrupt bit for the NV50-family PFB VM trap and the exact PMC bits per generation are left to the chip documents.
-- Meaning of several constants written at init or into RAMFC (NV50 0x00250c, GF100 0x002204 and 0x002a04, RAMFC
-  0x30/0x84/0x94/0xf8, NV44 0x100850/0x10082c, NV40 0x10033c, PBDMA 0x04012c/0x04013c, TU102 0xb65000) is not documented in
-  the sources.
-- NV40 RAMFC register value on chipsets 0x47/0x49/0x4b (0x002230 = 1) is copied, not understood.
-- What the hardware does with the placeholder instance 0x40 in RAMHT entries of software objects.
-- GF100 DMA-object word 5 field (nouveau's default 2 for physical targets); the GF119 display DMA object for non-VRAM targets
-  (nouveau writes no target bits).
-- NV50 engine-context pointer: the meaning of 0x00190000 and whether word 3 should carry the start's upper bits (nouveau puts
-  the lower 32 bits of the start there).
-- NV50/G84 instance-block offsets in 9.4 are derived from nouveau's allocation order, not stated in the sources.
-- MCP77-MCP89 NISO pollers: what each one does.
-- GM20x 64 KiB-page compression: the hardware meaning of PTE bit 60 (nouveau's numbering rule is given exactly).
-- TU102 invalidate PDB register: how the aperture of the page directory is conveyed (nouveau writes none); TU102 runlist
-  0x002b00 and CTXSW timeout info 0x003200 layouts are assumed equal to the GA100 hwref ones; TU102 fault-buffer registers are
-  assumed to have the GV100 hwref fields.
-- Fault-buffer entry (32 bytes): only the fields nouveau decodes are known; the instance-address low bits other than the
-  aperture at 9:8.
-- GPFIFO FETCH_CONDITIONAL and END_PB_SEGMENT behaviour.
-- SEMAPHORED ACQUIRE compare for the DMA-object semaphores (equality is inferred from nouveau's protocol).
-- GF100 16-byte semaphore release layout (timestamp position).
-- The 0x1fac80 mirror registers on GP100+.
-- GA100 runlist hwref registers nouveau never programs (CONFIG, ACQ_PRETEST, IDLE_FILTER, USERD_WRITEBACK,
-  VIRTUAL_CHANNEL_CFG other than entry 0, CTXSW timeout period): their effect is known only by name.
-- GH100 and later: everything GSP-RM does in place of the host (channel allocation, runlists, invalidates) is only reachable
-  through GSP-RM RPCs; see [GspRm.md](GspRm.md).
-- NV1A/NV1F stolen-memory and NV4x IGP sizing were not checked on hardware.
-- Nothing in this document was verified on hardware by the author; all values come from the nouveau and Mesa sources.
+Searched for every entry: the nouveau and Mesa trees, NVIDIA's published manuals (nvidia-open-gpu-doc: TU104, GA100, GV100),
+NVIDIA's open kernel modules (published swref headers and RM sources), nvgpu, envytools (rnndb and docs), mesa-amber,
+xf86-video-nouveau, xf86-video-nv, libdrm and igt-gpu-tools. "Not found" below means none of these has it. Each gap is in one
+of four groups; nothing in this document is marked (unverified).
+
+### Not needed by a driver (hardware internals)
+
+A driver works without knowing these: it writes the listed values, or leaves the register at reset, exactly as stated.
+
+- **NV50 0x00250c (CHSW_DEBUG_1).** envytools names the register and records nouveau's value 0x6f3cfc34; no source gives a
+  bit. Write 0x6f3cfc34 at PFIFO init (7.4). Experiment if wanted: toggle single bits during a channel-switch stress test
+  (two channels ping-ponging semaphores) on an NV50/G84 and watch PFIFO INTR and CHSW errors.
+- **NV40 0x10033c bit 15, NV44 0x10082c and 0x100850.** Not found (envytools' NV44 memory chapters are empty stubs). Write
+  the values of 5.1 in the order given.
+- **NV40 0x002220 / 0x002230 on chipsets 0x47, 0x49, 0x4b.** envytools lists both as unknown (0x2220 [7:0]/[12:0] and
+  [23:16]; 0x2230 [1:0]). Write the per-chip values of 7.3.
+- **GF100 RAMFC 0x54 = 2 and 0xb8 = 0xf8000000.** envytools names 0x54 IB_ENTRY_LOW and gives only 0xb8's reset value and
+  writable mask; 0xb8 = 0xf8000000 is that reset value. Write both as 10.5 lists.
+- **GF100 DMA-object word 5** (nouveau's 2 for physical targets). envytools documents the word only for G80:GF100 (there
+  [17:16] is the partition cycle, 2 = long). Write nouveau's values (9.7).
+- **NV50 BAR1 remapper (0x001900-0x00197f).** envytools names the block, but its chapter is empty. Clearing 0x001900-0x00191c
+  (7.5) leaves remapping off, which is all a driver needs.
+- **BAR2 binding bit 30.** open-rm's published gm107/tu102 dev_bus.h names it DEBUG_CYA (reset 1, "off"), the TU104 manual
+  calls it RESERVED (default 1), and no driver source writes it except nouveau's NvBar2Halve option. Bind BAR2 with
+  0x80000000 | instance >> 12 (7.6).
+- **PIO method submission** (NV04-NV4x, and channel 0 on G80:GF100). envytools gives the user-area layout and which channels
+  support PIO (6.5), but its PIO chapter is empty; no driver uses PIO. Use DMA mode.
+- **MCP77-MCP89 NISO pollers.** envytools names the registers (DNISO, HOSTNB, flush carve-out); no source says what the
+  pollers do. Program them exactly as 9.1 says.
+- **GA100 runlist IDLE_FILTER and the CONFIG strength bits.** Fields and reset values are known (5.9) but no manual has prose
+  for them (CONFIG L2_EVICT and SUBCH4, ACQ_PRETEST, USERD_WRITEBACK and ESCHED_CONFIG are described in 5.9). Leave them at
+  reset, as nouveau does.
+- **PBDMA INTR_STALL bit 28** (cleared by nouveau on GF100). Unnamed in GK20A and TU104, and TU104 defines no bit 28 at all.
+  Clear 0x10000100 as 7.7 says.
+- **RAMHT empty-slot rule.** No source says whether an all-zero context word ends a lookup. Keep unused slots zero and give
+  every object a non-zero context word (9.8); a driver never depends on the rule.
+
+### No public source
+
+Nothing public answers these; the document records what the drivers do.
+
+- **GF100 engine status 0x002640 bits 14 and 12.** nouveau tests them unnamed during recovery; envytools names only bit 24
+  (FAULTED); nvgpu and the published manuals start at GK20A/GV100, whose layout (bit 12 previous-is-TSG, bits 13/14 load/save)
+  does not necessarily apply. Use them as nouveau does (14.6). Experiment: sample the register during forced context loads and
+  saves on a GF100.
+- **GF119-GP10x display DMA-object target encoding for system memory.** The published display headers have DMA-object fields
+  only from v03 (GV100), open-rm has instance-memory code only for v03, and nouveau writes no target bits for non-VRAM
+  objects. Experiment: scan out a system-memory buffer with candidate values in word 0 [1:0] (the v03 encoding) and check the
+  picture.
+- **AMPERE_CHANNEL_GPFIFO_B (0xc76f).** NVIDIA publishes the class header, but no source says which chips accept it; nouveau
+  and its GSP-RM paths use 0xc56f on every Ampere and Ada chip. Experiment: allocate 0xc76f through GSP-RM on a GA10x and an
+  AD10x and see which one accepts it.
+
+### Covered by another document
+
+- **GH100 and later host programming.** GSP-RM allocates channels and runlists and issues invalidates on these chips; the host
+  reaches them only through RM objects and RPCs, which [GspRm.md](GspRm.md) describes (section 10.6 "Channels through RM",
+  the VA-space and memory-descriptor objects). This document covers what the host still writes itself: page tables, GPFIFO
+  entries, USERD GP_PUT and the doorbell.
+
+### Needs a hardware test
+
+Each of these has an expected behaviour from a source, but only hardware can confirm it:
+
+1. **NV50 engine-context word 3.** envytools: [7:0] start bits 39:32, [31:24] limit bits 39:32, so write
+   (limit >> 32) << 24 | (start >> 32); nouveau ORs the start's low 32 bits there. Test: bind a GR context whose start has
+   bits 23:8 non-zero with both forms on an NV50/G84 and run a 3D clear.
+2. **GM20x 64 KiB compression, PTE bit 60.** Expected (nvgpu, GM107 hwref): with MMU_CTRL bit 12 set, bit 60 selects the
+   upper 64 KiB half of a 128 KiB compression unit, chosen by physical address bit 16. nouveau numbers by mapping position.
+   Test: render a compressed surface on a GM204 with each numbering and read it back uncompressed through a pitch mapping.
+3. **GK104+ LPT "use the small-page table" marker (0x2).** Expected (nouveau): without it the MMU may use stale big-page
+   translations. Test: map a range with small pages, leave the LPT entries 0, unmap and remap with different pages, and look
+   for reads of the old pages.
+4. **BAR1 de-swizzling per kind.** Expected (nouveau): mapping a block-linear buffer into BAR1 with its kind makes the CPU see
+   a linear view. Test: for each kind in the Tables companion, write a pattern through BAR1 and compare with a copy-engine
+   pitch copy.
+5. **METHOD0 recovery value.** nouveau writes 0x80600008 (bit 21 set), nvgpu 0x80400008; bit 21 is unnamed in the hwref.
+   Test: trigger a PBDMA METHOD interrupt and resume with each value.
+6. **GV100+ display DMA-object target.** The v03 header and NVIDIA's driver use 3 = coherent, 2 = non-coherent; nouveau the
+   reverse. Test: scan out from snooped and non-snooped system memory with each value on a cache-dirty buffer.
+7. **NV1A/NV1F stolen memory and NV4x IGP (C51-C73) VRAM sizing.** Expected: the host-bridge registers in 9.1 and 0x10020c.
+   Test: compare with the BIOS-reported UMA size on each IGP.
+8. **Everything else.** Nothing in this document was run on hardware by its author. The values come from nouveau and Mesa and,
+   where tagged, from NVIDIA's manuals and drivers and from envytools. The first bring-up on each generation should run the
+   tests of step 14 in section 18.

@@ -16,6 +16,12 @@ Companion files:
   (31 words) and the NN v8 coefficient header, generated from the Mesa bit-field layouts.
 - [VipNpu.Chips.md](VipNpu.Chips.md): every NPU entry of the Vivante feature database Mesa carries (21 chip/revision/customer
   combinations), with NN and TP core counts, SRAM sizes, buffer depths, descriptor bit-width limits and the NN/TP feature bits.
+- [VipNpu.VendorReference.md](VipNpu.VendorReference.md): the complete NN and TP jobs (command streams, descriptors, coefficient
+  and kernel buffers) that the vendor kernel driver `galcore` runs on the i.MX 8M Plus NPU, decoded field by field, and the
+  vendor's own descriptor generator. Use them as reference vectors.
+
+Facts marked "(galcore)" come from the VeriSilicon kernel driver `galcore` 6.4.11.p4 in the NXP kernel tree, not from Mesa or
+mainline Linux (section 2 lists the files). Where it disagrees with Mesa or Linux both are given.
 
 Shared Vivante material lives in [GCSeries.md](GCSeries.md): chip identification, the full host-interface, power and MMU
 register sets, the command-stream opcodes, the ring-buffer protocol and the page-table format. This document repeats what an NPU
@@ -30,8 +36,20 @@ driver needs from them and adds everything NPU-specific. For comparison with oth
 |---|---|---|---|---|---|---|
 | VIPNano-QI.7120 | 0x8000 / 0x7120 | 0x88 | Amlogic A311D (G12B); the S905D3 (SM1) uses the same node | `npu@ff100000` in `meson-g12-common.dtsi` | 7 | tested (Khadas VIM3, Libre Computer Alta) |
 | VIPNano-SI+.8002 | 0x8000 / 0x8002 | 0x9f (and 0xa0) | NXP i.MX 8M Plus | `npu@38500000` in `imx8mp.dtsi` | 8 | tested (Toradex Verdin) |
-| (name not given) | not stated in the device tree | not stated | Allwinner A523 | `npu@7122000` in `sun55i-a523.dtsi` | from hwdb (one of the Allwinner 0x9000 entries, unverified) | not listed as tested |
+| vip9000nano-si+ (database comment) | 0x9000 / 0x9003 (reported by etnaviv, see below) | 0x10000016 in the matching database entry | Allwinner A523 / A527 / T527 | `npu@7122000` in `sun55i-a523.dtsi` | 8 (entry C19 of [VipNpu.Chips.md](VipNpu.Chips.md)) | not listed as tested |
 | GCNANOULTRA31_VIP2 | 0x8000 / 0x6205 | 0x15 | STMicroelectronics (SoC not named in the sources; a GPU with 2 NN cores) | none in the Linux tree read | 7 | in the kernel hwdb; flop-reset quirk |
+
+Allwinner A523: the commit message of the device-tree patch that added the node (Chen-Yu Tsai, "arm64: dts: allwinner: a523:
+Add NPU device node", v2, linux-arm-kernel, September 2025) reports that etnaviv identifies the core on a T527 board as a GC9000
+revision 9003 (only probe and identification were tried).
+The only database entry with model 0x9000 and revision 0x9003 is C19 (Allwinner, customer 0x10000016, "vip9000nano-si+": 6 NN
+cores, 2 TP cores, 512 KiB VIP SRAM). The patch gives no product, customer or ECO ID, so the match on those three values is
+inferred from the database having a single 0x9003 entry. That entry has `NN_TENSOR_ADD_FIELD_MOVE_TO_EXT_CMD` = 1, so its NN
+descriptor is the 192-byte form (galcore; see 11.11 and Open gaps). The patch also says it is unclear whether the NPU of the
+other SKUs of the family is fused out in hardware or only disabled by the vendor's software; it does not say what the identity
+registers read on such a part. A driver should treat a model of 0 (which Linux already rejects, 7.1) or a five-tuple with no
+database entry as "no NPU". The node's 4 KiB register window covers
+every MMIO register this document uses (the highest is `FE_AUTO_FLUSH` at 0x670).
 
 [VipNpu.Chips.md](VipNpu.Chips.md) lists the 21 NPU entries of the vendor database (Amlogic, NXP, ST, Allwinner, eYs3D, and
 others); any of them can be driven the way this document describes, but only the first two rows above are reported as tested.
@@ -123,6 +141,23 @@ Linux (`21eda3ea`):
 - `arch/arm64/boot/dts/amlogic/meson-g12-common.dtsi`, `arch/arm64/boot/dts/freescale/imx8mp.dtsi`,
   `arch/arm64/boot/dts/allwinner/sun55i-a523.dtsi`, `Documentation/devicetree/bindings/gpu/vivante,gc.yaml`: bus resources.
 
+VeriSilicon `galcore` 6.4.11.p4 (build 1190909), the vendor kernel driver in the NXP kernel tree (`nxp-linux-imx`, commit
+`95410b04`, `drivers/mxc/gpu-viv/`), marked "(galcore)" in the text:
+
+- `hal/kernel/arch/gc_hal_kernel_hardware_func_flop_reset_config.h`, `gc_hal_kernel_hardware_func_flop_reset.c`: the stored NN
+  and TP jobs for the i.MX 8M Plus, data-type codes, instruction-address formats ([VipNpu.VendorReference.md](VipNpu.VendorReference.md)).
+- `hal/kernel/arch/gc_hal_kernel_hardware_func_usc.h`: the (compiled-out) NN descriptor and command generator for v6, v7 and v8.
+- `hal/kernel/arch/gc_hal_kernel_hardware_func.c`: which cores get the NN, TP and PPU flop resets.
+- `hal/kernel/arch/gc_hal_kernel_hardware.c`: clock-gating quirks, idle test, MMU exception decoding, NN cluster power control,
+  `HI_COMPRESSION_FLAGS` reorder bit, timeouts.
+- `hal/kernel/gc_hal_kernel_mmu.c`, `gc_hal_kernel_mmu.h`: the virtual-address window reserved for the VIP SRAM.
+- `hal/kernel/arch/gc_hal_kernel_context.c`: `LOAD_STATE` with 1024 states.
+- `hal/kernel/gc_hal_kernel.c`, `hal/kernel/inc/gc_hal_options.h`: the hang monitor and its timeout.
+- `hal/kernel/inc/shared/gc_hal_profiler_shared.h`: names of the NN and TP profiling counters.
+
+Other: Chen-Yu Tsai, "[PATCH v2 7/7] arm64: dts: allwinner: a523: Add NPU device node", linux-arm-kernel mailing list,
+September 2025 (A523 identity).
+
 ## 3. Hardware overview
 
 ```
@@ -152,7 +187,11 @@ Linux (`21eda3ea`):
   address into `PS_NN_INST_ADDR` (0x10A0) or `PS_TP_INST_ADDR` (0x10B8) through a `LOAD_STATE` command starts the job on the NN
   cores or on one TP core. Jobs in one command stream run in stream order; Mesa relies on this and on the flush bits in each
   descriptor (`nn_layer_flush`, and `no_flush` = 0 on the last TP job of an operation) to make one job's output visible to the
-  next. How the FE waits for a job (whether the `LOAD_STATE` blocks) is not stated in the sources (unverified).
+  next. Whether the `LOAD_STATE` of the instruction address holds the FE until the job ends is not stated by any source. The
+  vendor kernel does not rely on the FE either: after running its own NN and TP jobs it follows them with `END` and then
+  polls `HI_IDLE_STATE` until every unit, NN (bit 17) and TP (bit 18) included, reports idle (galcore,
+  `gckHARDWARE_ExecuteFunctions`). A driver should do the same: completion is the `GL_EVENT` after a flush (10.2), and a
+  CPU-side wait must test the NN and TP idle bits. The FE behaviour is listed under "Needs a hardware test" in Open gaps.
 - **NN cores** compute a 2-D convolution of an 8-bit input image with 8-bit kernels, add a 32-bit bias, requantise to 8 bits
   with a multiplier and shift, add the output zero point, optionally clamp below at the zero point (ReLU) and optionally keep only
   the first pixel of each 2x2 block ("first-pixel pooling", used to implement stride 2). The output channels of a job are split
@@ -162,10 +201,16 @@ Linux (`21eda3ea`):
   strided convolutions, padding, and per-element functions through a 1024-entry piecewise-linear lookup table (ReLU, absolute
   value, logistic). An operation may be split across several TP cores, one descriptor per core.
 - **VIP SRAM.** The NN descriptor places the coefficient cache and the image cache in the VIP SRAM by byte offset (0 is the start
-  of the SRAM). The first 0x800 bytes are never used for kernels by Mesa; the meaning of that region is unknown (unverified).
+  of the SRAM). The first 0x800 bytes are never used for kernels: Mesa starts the kernel cache at 0x800, and so do all the
+  vendor's own descriptors (galcore: kernel cache start 0x800, image cache end 0x800 with image caching off). Neither source
+  says what the hardware keeps there; treat 0x000 to 0x7FF as reserved.
+- **SRAM window.** galcore reserves a range of GPU virtual addresses for each core's VIP SRAM, starting at 4 MiB
+  (`gcdRESERVE_START`) and as large as `VIP_SRAM_SIZE`, without mapping memory behind it when no physical SRAM address is
+  configured, and writes the start of that range (0x00400000) into `GL_SRAM_REMAP_ADDRESS` (0x3938) before every NN and TP
+  job (5.5, [VipNpu.VendorReference.md](VipNpu.VendorReference.md)). Mesa never writes the register.
 - **Data formats.** Mesa only uses unsigned 8-bit asymmetric quantised data. Signed tensors are shifted to unsigned by adding
   128 to every byte on upload and subtracting 128 on readback, and their zero points are shifted by +128. The descriptor data
-  type fields also have encodings for signed 8-bit and wider types (sections 5.5 and 19).
+  type fields are 4 bits wide and also encode signed 8-bit, 16-bit, FP16 and BF16 data (11.11).
 - **Images** are planar: each channel (Z) is a plane of X x Y bytes, X contiguous, rows `x_stride` bytes apart, planes
   `x_stride * y_stride` bytes apart. Mesa never uses strides larger than the image. X corresponds to the TensorFlow Lite W axis
   and Y to the H axis.
@@ -225,6 +270,7 @@ are shared with every Vivante core are listed only with the fields an NPU driver
 | 0x084 | `HI_CHIP_MINOR_FEATURE_2` | RO | minor feature word 2 |
 | 0x088 | `HI_CHIP_MINOR_FEATURE_3` | RO | minor feature word 3 |
 | 0x08C | `HI_CHIP_SPECS_3` | RO | bits 2:0 GPU core count; 8:4 varyings |
+| 0x090 | `HI_COMPRESSION_FLAGS` (Linux name) | RW | galcore uses it as a host-interface control: bits 1:0 = 2 select an AXI "split to 64" mode on one GPU (GC2500 0x5422); **bit 6** is cleared by galcore at start-up and then set on NN cores whose database entry has `HI_DEFAULT_ENABLE_REORDER_FIX` and that either lack `HI_REORDER_FIX` or have no AXI SRAM (7.3); meaning not stated |
 | 0x094 | `HI_CHIP_MINOR_FEATURE_4` | RO | minor feature word 4 |
 | 0x09C | `HI_CHIP_SPECS_4` | RO | bits 16:12 stream count |
 | 0x0A0 | `HI_CHIP_MINOR_FEATURE_5` | RO | minor feature word 5 |
@@ -239,7 +285,7 @@ an NPU the database supplies all of them, so a driver does not need to read them
 | Offset | Name | Access | Fields |
 |---|---|---|---|
 | 0x100 | `PM_POWER_CONTROLS` | RW | bit 0 `ENABLE_MODULE_CLOCK_GATING`; bit 1 `DISABLE_STALL_MODULE_CLOCK_GATING`; bit 2 `DISABLE_STARVE_MODULE_CLOCK_GATING`; bits 7:4 `TURN_ON_COUNTER`; bits 31:16 `TURN_OFF_COUNTER` |
-| 0x104 | `PM_MODULE_CONTROLS` | RW | 1 = disable clock gating of a module: bit 0 FE, 1 DE, 2 PE, 3 SH, 4 PA, 5 SE, 6 RA, 7 TX, 10 SH_EU, 15 unknown (set on revisions < 0x5422), 16 RA_EZ, 17 RA_HZ, **22 NN** |
+| 0x104 | `PM_MODULE_CONTROLS` | RW | 1 = disable clock gating of a module: bit 0 FE, 1 DE, 2 PE, 3 SH, 4 PA, 5 SE, 6 RA, 7 TX, 10 SH_EU, 15 unknown (set on revisions < 0x5422), 16 RA_EZ, 17 RA_HZ, **22 NN** (Linux register database name; galcore calls the same bit "GPIPE" and sets it on cores with `NEW_GPIPE` but without `GPIPE_CLOCK_GATE_FIX`; galcore reports `GPIPE_CLOCK_GATE_FIX` as absent on every chip and every NPU entry of the database has `NEW_GPIPE`, so galcore keeps bit 22 set on all of them, while Linux never sets it; see 16.1) |
 | 0x108 | `PM_MODULE_STATUS` | RO | per-module clock-gating status |
 | 0x10C | `PM_PULSE_EATER` | RW | bit 0 disable; bits 15:8 DVFS period; bit 16, bit 17 unknown; bit 18 `INTERNAL_DFS` (set = disable internal DFS); bits 19, 20, 22, 23 unknown. Base value 0x01590880 when it cannot be read back. |
 
@@ -258,7 +304,7 @@ except the first pulse-eater write in the reset loop.
 | 0x1AC | `MMUv2_PTA_CONFIG` | RW, normally stream | bits 15:0 page-table-array index (secure mode); bit 16 unknown (written 0) |
 | 0x1C0 + 4n | `MMUv2_AXI_POLICY[n]` (n = 0..7) | RW | not used by the drivers |
 | 0x380 | `MMUv2_SEC_EXCEPTION_ADDR` | RO | secure mode: faulting address |
-| 0x384 | `MMUv2_SEC_STATUS` | RO | secure mode: exception code per unit. The register database gives 2-bit fields at bits 1:0, 5:4, 9:8, 13:12; the kernel decodes 4-bit fields at bits 3:0, 7:4, 11:8, 15:12 as for `MMUv2_STATUS` (which width is right is unverified; codes 4 to 6 need more than 2 bits) |
+| 0x384 | `MMUv2_SEC_STATUS` | RO | secure mode: exception code per unit, 4-bit fields at bits 3:0, 7:4, 11:8, 15:12 with the codes of section 14. Linux and galcore both decode it this way (galcore `gckHARDWARE_DumpMMUException` and `gckHARDWARE_HandleFault` use the same 4-bit loop for 0x188 and 0x384), and codes 4 to 6 need more than 2 bits. The register database's 2-bit fields at bits 1:0, 5:4, 9:8, 13:12 are taken to be wrong. |
 | 0x388 | `MMUv2_SEC_CONTROL` | RW | bit 0 `ENABLE` (secure mode) |
 | 0x38C | `MMUv2_PTA_ADDRESS_LOW` | RW | page-table array physical address bits 31:0 |
 | 0x390 | `MMUv2_PTA_ADDRESS_HIGH` | RW | page-table array physical address bits 39:32 |
@@ -268,6 +314,13 @@ except the first pulse-eater write in the reset loop.
 | 0x3A0 | `MMUv2_SAFE_ADDRESS_CONFIG` | RW | bits 7:0 non-secure safe address bits 39:32; bits 23:16 secure safe address bits 39:32; bits 15 and 31 unknown (written 0) |
 | 0x3A4 | `MMUv2_SEC_COMMAND_CONTROL` | RW | bits 15:0 `PREFETCH`; bit 16 `ENABLE` (secure-mode FE start) |
 | 0x3A8 | `MMUv2_AHB_CONTROL` | RW | bit 0 `RESET`; bit 1 `NONSEC_ACCESS` |
+| 0x3B8 + 4n | `MMUv2_EXCEPTION_ADDR_HIGH[n]` (galcore) | RO | bits 39:32 of the faulting address of unit n on cores with 40-bit virtual addresses (galcore reads it only when built for 40-bit VAs; the NPUs here use 32-bit VAs) |
+
+Fault resume (galcore, `gckHARDWARE_HandleFault`, used only for its on-demand paging): for the first unit whose status field is
+non-zero (galcore does not check which code it is) the vendor driver looks up the buffer that owns the faulting address, writes
+a PTE for it into the page table, and then writes the PTE value into that unit's exception-address register (0x190 + 4n; the
+same expression 0x380 + 4n in secure mode), which galcore names as resuming execution. Linux never does this; it
+treats every MMU exception as fatal for the job (14, 15.3).
 
 "Secure mode" (`ETNA_SEC_KERNEL` in the kernel) applies to cores whose minor-feature word 7 has bit 21 (`BIT_SECURITY`, 0x00200000)
 set **and** whose word 10 has bit 14 (`SECURITY_AHB`, 0x4000) set. All three NPU entries of the kernel table have both bits set
@@ -294,18 +347,19 @@ known meaning.
 
 | Offset | Name | Fields and values |
 |---|---|---|
-| 0x10A0 | `PS_NN_INST_ADDR` | GPU virtual address of an NN descriptor plus a small value in the low bits (section 10.4). Writing it starts an NN job. |
-| 0x10A4 | `PS_UNK10A4` | unknown; written after every job with the same small value that was added to the instruction address (0 in Mesa's default mode) |
+| 0x10A0 | `PS_NN_INST_ADDR` | bits 31:6 = NN descriptor GPU virtual address bits 31:6 (the descriptor is 64-byte aligned); bits 4:0 = a small value (galcore always 0; Mesa 0, or an index in its experimental mode, 10.4); bit 5 not written by either. Writing it starts an NN job. Customer 0x85 cores (multi-cluster, galcore only) use another layout: bits 25:0 = address >> 6. |
+| 0x10A4 | `PS_UNK10A4` | unknown; written after every job with the same small value that was added to the instruction address (0 in Mesa's default mode and in every galcore stream) |
 | 0x10A8 | `PS_MULTI_CLUSTER_UNK10A8` | unknown (multi-cluster cores); not written by Mesa |
-| 0x10B8 | `PS_TP_INST_ADDR` | GPU virtual address of a TP descriptor plus a small value in the low bits (section 10.4). Writing it starts a TP job. |
-| 0x3930 | `GL_NN_CONFIG` | bits 1:0 unknown; bit 2 `DISABLE_ZDPN`; bit 3 `DISABLE_SWTILING`; bit 4 `SMALL_BATCH`; bits 6:5 `DDR_BURST_SIZE`; bit 7 unknown; bits 11:8 `NN_CORE_COUNT` (0 = no per-core power control, all cores enabled); bit 12 unknown. Mesa writes 0x10 (`SMALL_BATCH`) before every NN job, or 0 in parallel mode. |
-| 0x3938 | `GL_SRAM_REMAP_ADDRESS` | remap address of the AXI SRAM; not written by Mesa |
+| 0x10B8 | `PS_TP_INST_ADDR` | bits 31:6 = TP descriptor address bits 31:6 (64-byte aligned); bit 0 = 1 when more TP descriptors of the same operation follow on other TP cores, 0 on the last (galcore: address masked with 0xFFFFFFC0, ORed with 1 on every core but the last). Writing it starts a TP job. Customer 0x85: bits 25:0 = address >> 6. |
+| 0x3930 | `GL_NN_CONFIG` | bits 1:0 unknown; bit 2 `DISABLE_ZDPN`; bit 3 `DISABLE_SWTILING`; bit 4 `SMALL_BATCH`; bits 6:5 `DDR_BURST_SIZE` (0 = 64-byte, 2 = 256-byte kernel bursts, galcore); bit 7 unknown; bits 11:8 `NN_CORE_COUNT`, a cluster power control used by galcore only on customer 0x85 cores: 0 = all clusters on, 2 = all NN clusters off, n + 2 = n clusters on (n = 1..7); bit 12 written 0 by galcore. Mesa writes 0x10 (`SMALL_BATCH`) before every NN job, or 0 in parallel mode; galcore derives the value from the database (10.4). |
+| 0x3938 | `GL_SRAM_REMAP_ADDRESS` | GPU virtual address of the window through which the VIP SRAM is addressed (galcore writes 0x00400000, the start of the range it reserves for the SRAM, before every NN and TP job; its generator points it at a buffer as large as the VIP plus AXI SRAM). Not written by Mesa (see Open gaps). |
 | 0x393C | `GL_OCB_REMAP_START` | on-chip-buffer remap window start; Mesa writes 0 before every job |
 | 0x3940 | `GL_OCB_REMAP_END` | on-chip-buffer remap window end; Mesa writes 0 before every job |
 | 0x394C | `GL_TP_CONFIG` | unknown fields; Mesa writes 0 before every TP job |
-| 0x3950 | `GL_UNK03950` | unknown; Mesa writes 0x8 before each TP job of a multi-core pad, ReLU or absolute-value operation except the last core, 0 otherwise |
+| 0x3950 | `GL_UNK03950` | unknown meaning; galcore's generator names fields at bits 0 and 1 (written 0 before NN jobs). Bit 3 (0x8) is written before each TP job of a multi-core operation except the last core: by Mesa for pad, ReLU and absolute value, by galcore for its 3-core TP fully-connected job; 0 otherwise. It accompanies bit 0 of `PS_TP_INST_ADDR`. |
+| 0x389C | `GL_SHADER_INDEX` | galcore writes 0 before every NN and TP job; Mesa does not write it |
 | 0x384C | `GL_API_MODE` | 0 OpenGL, 1 OpenVG, 2 OpenCL. Mesa writes 2 once at start-up. |
-| 0x0A28 | `PA_SYSTEM_MODE` | bit 0 `PROVOKING_VERTEX_LAST`; bit 4 `HALF_PIXEL_CENTER`. Mesa writes 0x11 once at start-up (copied from the vendor stack). |
+| 0x0A28 | `PA_SYSTEM_MODE` | bit 0 `PROVOKING_VERTEX_LAST`; bit 4 `HALF_PIXEL_CENTER`. Mesa writes 0x11 once at start-up (copied from the vendor user-space stack); the vendor kernel's own NN and TP jobs run without it (7.5). |
 
 ### 5.6 Shared stream registers
 
@@ -390,6 +444,24 @@ reload the MMU.
    instead and set bit 18 (disable internal DFS). Sync-write the result.
 5. `HI_INTR_ENBL` = 0xFFFFFFFF.
 
+galcore's initialisation differs for the NPUs in these points (galcore `gckHARDWARE_InitializeHardware`); Linux does none of them:
+
+- `PM_MODULE_CONTROLS` bit 22 is set as well (5.2).
+- Pulse eater (step 4, same condition: revision > 0x5420 with a 3D pipe): galcore reads the register, clears bit 16, sets bit 17,
+  and sets bit 18 only when built with dynamic frequency scaling (`gcdDVFS`, 0 by default in `gc_hal_options.h`), then writes
+  it without a read-back. Linux sets bit 18 and leaves 16 and 17 as read.
+- Register 0x090 bit 6: cleared once when the driver starts (`gckHARDWARE_Construct`; set instead on DEC300-compression
+  builds with AHB access, not an NPU case), then set at every initialisation on NN
+  cores whose database entry has `HI_DEFAULT_ENABLE_REORDER_FIX` = 1 and either `HI_REORDER_FIX` = 0 or no AXI SRAM configured by
+  the platform (galcore tests the AXI SRAM size the platform code passes in, not the database value). Every NPU entry of
+  [VipNpu.Chips.md](VipNpu.Chips.md) has `HI_DEFAULT_ENABLE_REORDER_FIX` = 1, and only C6 has `HI_REORDER_FIX` = 0, so the bit is
+  set on all of them unless the platform declares AXI SRAM (and always on C6). The meaning of the bit is not stated.
+- On model 0x8000 revision 0x8002 (and 0x7000 revisions 0x6203, 0x6204, 0x6214) when the platform asks for a shader clock
+  divider other than 64: read `PM_PULSE_EATER` (0x10C), set bits 7:1 = that divider, bit 16 = 0, bit 17 = 1, and write it twice,
+  first with bit 0 = 1, then with bit 0 = 0. (galcore's names: bits 7:1 shader clock scale, bit 0 load strobe.)
+- After the interrupt enable, galcore runs its "flop reset" jobs on the cores that need them (16.3), waiting for idle after
+  each.
+
 The FE wait time used in the idle loop is `fe_waitcycles` = clamp(core clock rate in Hz >> (15 - freq_scale), 200, 0xFFFF),
 which gives about 30 microseconds of polling latency; 200 when the clock rate is unknown.
 
@@ -408,8 +480,13 @@ The FE now loops on the `WAIT`/`LINK` pair until the ring is extended.
 ### 7.5 First NPU submission
 
 Before the first job, Mesa submits a short stream once: eight zero words, `PA_SYSTEM_MODE` = 0x11, `GL_API_MODE` = 2 (OpenCL),
-two zero words. A zero word is a `NOP` opcode 0 with no effect, kept only to match the vendor driver's streams; the meaning of
-`PA_SYSTEM_MODE` on an NPU is unknown and the write is copied from the vendor stack (unverified as necessary).
+two zero words. A zero word is an opcode-0 command, kept only to match the vendor driver's streams (10.1).
+
+The same pair of writes (`PA_SYSTEM_MODE` = 0x11, `GL_API_MODE` = 2) opens galcore's PPU initialisation stream, which launches a
+shader program (galcore `_InitializePPU`); its PPU flop-reset stream writes `GL_API_MODE` = 2 alone. The NN and TP jobs galcore
+runs on the i.MX 8M Plus write neither register ([VipNpu.VendorReference.md](VipNpu.VendorReference.md)), so the two writes are
+needed for shader (OpenCL-style) work and not for NN and TP descriptors. Keeping them is harmless; a driver that only issues NN
+and TP jobs may leave them out.
 
 ## 8. Firmware
 
@@ -427,9 +504,10 @@ GPU virtual address. Alignment requirements:
 | Object | Alignment |
 |---|---|
 | NN coefficient buffer | 64 bytes (the descriptor stores the address >> 6) |
-| NN and TP descriptors | at least 32 bytes in effect, because the low bits of the instruction-address registers are flags; Mesa uses page-aligned buffers |
+| NN and TP descriptors | 64 bytes: the instruction-address registers hold address bits 31:6 (galcore, 5.5); Mesa uses page-aligned buffers, galcore 64-byte aligned ones with the TP descriptors of one operation 128 bytes apart |
 | Input and output images | none required by the descriptor fields (byte addresses); Mesa uses offsets inside a page-aligned buffer, for example after a concatenation |
-| TP lookup table | none stated; Mesa uses a page-aligned buffer |
+| TP lookup table / TP kernel | none stated; Mesa uses a page-aligned buffer, galcore places per-core TP kernels 0x140 bytes apart in a 64-byte-aligned buffer, so 64 bytes is enough |
+| VIP SRAM window | galcore reserves [4 MiB, 4 MiB + `VIP_SRAM_SIZE`) of the GPU address space for it and keeps buffers out of that range (3, 5.5). Mesa and Linux never program the window, and nothing in them keeps buffers out of that range. |
 | Circular-buffer fields | 64 bytes (stored >> 6) |
 
 ### 9.2 MMUv2 page tables
@@ -469,8 +547,10 @@ Non-secure mode (cores without both security bits):
 3. Start the FE on its physical address, wait until idle (100 ms), then write `MMUv2_CONTROL` = 1.
 
 In both modes the kernel relies on the "already set" test of step 1 to decide whether a reset, a runtime suspend (reset line
-asserted or power domain off, 15.2) or a hang recovery lost the MMU state; that a soft reset clears the control bit is assumed
-by the kernel, not stated (unverified).
+asserted or power domain off, 15.2) or a hang recovery lost the MMU state. No source states that a soft reset clears the control
+bit; galcore sidesteps the question by programming the MMU again in every hardware initialisation (`gckHARDWARE_SetMMU` called from
+`gckHARDWARE_InitializeHardware`). A driver that cannot test the bit should do the same: reload after every reset.
+The bit's behaviour is in Open gaps, "Needs a hardware test".
 
 TLB flush and address-space switch, from the command stream: in secure mode, when the address space changes, first
 `LOAD_STATE MMUv2_PTA_CONFIG` = new index; then `LOAD_STATE MMUv2_CONFIGURATION` = `MODE_MASK` | `FLUSH` (0x18), ORed in non-secure
@@ -500,7 +580,7 @@ one padding word. Opcode in bits 31:27.
 
 | Opcode | Command | Header word | Following words |
 |---|---|---|---|
-| 0x01 | `LOAD_STATE` | 0x08000000 \| bit 26 `FIXP` \| bits 25:16 `COUNT` (1..1023 used; the meaning of 0 is not stated in the sources, unverified) \| bits 15:0 register offset >> 2 | `COUNT` values for consecutive registers, then padding to 64 bits |
+| 0x01 | `LOAD_STATE` | 0x08000000 \| bit 26 `FIXP` \| bits 25:16 `COUNT` (1..1023, and 0 = 1024: galcore's context builder writes runs of 1024 states with the 10-bit field wrapped to 0 and places the next command after 1024 data words) \| bits 15:0 register offset >> 2 | `COUNT` values for consecutive registers, then padding to 64 bits |
 | 0x02 | `END` | 0x10000000 \| bit 8 event enable \| bits 4:0 event ID | one padding word |
 | 0x03 | `NOP` | 0x18000000 | one padding word |
 | 0x07 | `WAIT` | 0x38000000 \| bits 15:0 delay in cycles | one padding word |
@@ -512,9 +592,10 @@ one padding word. Opcode in bits 31:27.
 | 0x0F | `WAIT_FENCE` | 0x78000000 | see [GCSeries.md](GCSeries.md) |
 | 0x13 | `SNAP_PAGES` | 0x98000000 | see [GCSeries.md](GCSeries.md) |
 
-Drawing opcodes (0x04, 0x05, 0x06, 0x0C, 0x10) are not used on an NPU. An all-zero word decodes as opcode 0; the vendor stack
-and Mesa emit runs of zero words as filler (sections 7.5 and 10.3), so opcode 0 must be harmless (unverified beyond the fact
-that both stacks rely on it).
+Drawing opcodes (0x04, 0x05, 0x06, 0x0C, 0x10) are not used on an NPU. An all-zero word decodes as opcode 0. Mesa emits runs
+of zero words as filler (sections 7.5 and 10.3), copied from captures of the vendor user-space stack, and runs on the tested
+chips with them; galcore itself fills unused space with `NOP` (0x18000000) instead. No source defines opcode 0, so a new driver
+should pad with `NOP` and can drop Mesa's zero words.
 
 A "semaphore and stall FE to PE" is the pair `LOAD_STATE GL_SEMAPHORE_TOKEN` = `FROM(1) | TO(7)` (0x0701) followed by
 `STALL` with token 0x0701. It makes the FE wait until the pixel engine has finished everything before it.
@@ -543,7 +624,10 @@ The kernel owns one 4 KiB ring per core and links user command buffers into it:
 4. Sync points (used for performance-counter sampling): a block `LOAD_STATE GL_EVENT` = ID | `FROM_PE`, `END`, `WAIT`, `LINK`
    to that `WAIT`, linked in the same way. The FE stops at the `END`; after the event interrupt the kernel reads
    `FE_DMA_ADDRESS`, samples the counters, frees the event and restarts the FE (7.4 step 3) at that address + 2 with prefetch
-   2. (The "+ 2" is copied from the kernel; why it lands on the following `WAIT` is not explained, unverified.)
+   2. After the FE has executed an `END`, `FE_DMA_ADDRESS` reads the address of the `END` + 8, which is the following
+   `WAIT` (galcore's idle test compares the register with "last `END` + 8", `gckHARDWARE_GetIdle`). Restart the FE at exactly
+   that address. Linux adds 2 more bytes; commands are 64-bit aligned, so the two only agree if the FE ignores address bits
+   2:0, which no source states. Use the aligned address.
 5. Stopping: replace the final `WAIT` with `END`, or, when a pipe has been used, with a `LINK` to a flush block. For the 3D pipe
    (which the NPU uses) the block is: semaphore and stall FE to PE; on BLT cores `BLT_ENABLE` = 1, semaphore and stall FE to
    BLT, `BLT_ENABLE` = 0; `GL_FLUSH_CACHE` = DEPTH | COLOR | TEXTURE | TEXTUREVS | SHADER_L2 (0x57); `TS_FLUSH_CACHE` = 1 (and the
@@ -590,9 +674,29 @@ After the last TP descriptor of the operation: `PS_UNK10A4` = 0.
 
 Notes:
 
-- The value added to the instruction address marks whether more TP jobs of the same operation follow (1) or not (0). Mesa
-  compares j with the chip's TP core count, not with `n`; when an operation uses more than one but fewer than all TP cores, every
-  one of its descriptors gets +1. Whether that is what the hardware expects is unverified.
+- The value added to the TP instruction address is a flag in bit 0: 1 when more TP jobs of the same operation follow, 0 on the
+  last (galcore sets it on every descriptor but the last of its 3-core job, together with `GL_UNK03950` = 8). Mesa compares j
+  with the chip's TP core count, not with `n`, so when an operation uses more than one but fewer than all TP cores, its last
+  descriptor also gets +1 and `GL_UNK03950` = 8. By the vendor's pattern (flag on all but the last descriptor) that marks the last one wrongly; use j < n - 1. The vendor
+  stream only shows the case n = TP core count, where both rules agree.
+- galcore's own NN and TP job streams (i.MX 8M Plus, [VipNpu.VendorReference.md](VipNpu.VendorReference.md)) also write
+  `GL_SRAM_REMAP_ADDRESS` = SRAM window base (twice in a row before the NN job and before the first TP descriptor, once before
+  each later TP descriptor), `GL_UNK03950` = 0 before the NN job, and `GL_SHADER_INDEX` = 0, and use `GL_NN_CONFIG` = 0x40 (the
+  TP stream does not write `GL_NN_CONFIG`). The vendor's rule for `GL_NN_CONFIG` (galcore descriptor generator,
+  `_InitializeUSC_NNCmdBuffer`): `DISABLE_ZDPN` unless `NN_ZDP3` or `NN_ZDP6`; `DISABLE_SWTILING` unless `NN_STRIDE_SUPPORT`;
+  `SMALL_BATCH` unless both `NN_SMALLBATCH_PHASE1` and `NN_COMMAND_KERNEL_REQUEST_CONFICT_FIX` are set (and never on model
+  0x8000 revision 0x7120 with customer 0x80 or 0x92); `DDR_BURST_SIZE` = 2 for a 256-byte `DDR_KERNEL_BURST_SIZE`, 0 for 64. It
+  gives:
+
+  | Chip | `DISABLE_ZDPN` | `DISABLE_SWTILING` | `SMALL_BATCH` | `DDR_BURST_SIZE` | Value | Mesa |
+  |---|---|---|---|---|---|---|
+  | 0x8000/0x7120/0x88 (A311D): ZDP3, stride support, `NN_SMALLBATCH_PHASE1` = 0, 64-byte bursts | 0 | 0 | 1 | 0 | 0x10 | 0x10 |
+  | 0x8000/0x8002/0x9F (i.MX 8M Plus): ZDP3, stride support, `NN_SMALLBATCH_PHASE1` = 0, 256-byte bursts | 0 | 0 | 1 | 2 | 0x50 | 0x10 |
+  | 0x9000/0x9003 (A523, C19): ZDP3, stride support, `NN_SMALLBATCH_PHASE1` = 1 and `NN_COMMAND_KERNEL_REQUEST_CONFICT_FIX` = 1, 256-byte bursts | 0 | 0 | 0 | 2 | 0x40 | 0x10 |
+
+  The stored i.MX 8M Plus job writes 0x40, not the 0x50 the generator's rule gives, so the vendor itself treats `SMALL_BATCH` as a
+  tuning choice on that chip; Mesa's 0x10 also works there. `DDR_BURST_SIZE` is the value with a visible bus effect: use the
+  database's `DDR_KERNEL_BURST_SIZE`.
 - Mesa's experimental "parallel" mode (a debug option it marks as not safe) writes `GL_NN_CONFIG` = 0, adds (operation index + 1)
   to the instruction addresses (0x1F instead of 1 for a TP job that is not the last), writes the same index + 1 to `PS_UNK10A4`,
   and leaves `UNK11` and `SHADER_L1` out of the final flush. The operation index is a counter that keeps growing across
@@ -668,13 +772,17 @@ to `in_image_x_size`, both after lowering (11.4); the stride is the convolution'
 lowering the kernel has shrunk to ceil(K / 2), so the stride-2 row normally only matches convolutions that use first-pixel
 pooling.
 
-On NN v8 the same cases also set descriptor word 18 bits 29 and 30 (which Mesa names `unused7_2` and `unused7_3`): probably bit 4
-of the X and Y offsets on cores with 5-bit offsets (`NN_INIMAGE_OFFSET_BITS` = 5), which would make the offset a 5-bit signed
-value (unverified).
+On NN v8 the same cases also set descriptor word 18 bits 29 and 30 (which Mesa names `unused7_2` and `unused7_3`). They are
+bit 4 of the X and Y input offsets (galcore's descriptor generator writes "offset >> 4" into exactly these bits), so on cores
+with `NN_INIMAGE_OFFSET_BITS` = 5 (the i.MX 8M Plus and all later entries) the offset is a 5-bit two's-complement value: bits 2:0
+in word 2, bit 3 in word 4, bit 4 in word 18. -1 is 0x1F and -2 is 0x1E, which is why Mesa sets bits 3 and 4 together. On cores
+with 4-bit offsets (the A311D) bit 4 is not written. Word 18 bit 31 is not part of the offset: it is bit 3 of the kernel data
+type (11.11).
 
 ### 11.3 Requantisation
 
-A model of what the NN core computes for every output element (inferred from the parameters, unverified in detail): acc = bias
+A model of what the NN core computes for every output element, inferred from the parameters (no source documents the
+datapath; the vendor's reference job in [VipNpu.VendorReference.md](VipNpu.VendorReference.md) section 2 is a test case for it): acc = bias
 + Σ (w - coef_zp) x in' over the kernel window, with in' = in on v7 and in' = in - 128 on v8, where the bias the hardware
 receives already contains the input zero-point correction (11.5 and 11.6; the two corrections differ exactly by that 128);
 then out = clamp(round(acc x M x 2^-S) + out_zp, 0, 255), with the rounding selected by
@@ -710,7 +818,8 @@ equivalent method works):
 4. **Depthwise, v8**: keep it depthwise (descriptor `depthwise` = 1, `kernel_z_size` counts the input channels) and reorder the
    weights from [KH x KW][C] to [C][KH x KW] (only when there is more than one output channel). Quirk: when the model's
    weights are quantised per channel, Mesa sets the input channel count, and so `kernel_z_size`, to 1 for a v8 depthwise
-   convolution; with per-tensor weights it stays C. Which value the hardware expects is unverified.
+   convolution; with per-tensor weights it stays C. No other source shows a depthwise descriptor, so which value the hardware
+   expects is open (Open gaps, "Needs a hardware test"); C is the value consistent with the field's meaning.
 5. **Stride 2**: either
    - first-pixel pooling: run the convolution at stride 1 over the whole image, set `pooling` = 3 (first pixel) and
      `pooling_xy_size` = 0, and double the output X and Y sizes in the descriptor; the core keeps one pixel of each 2x2 block.
@@ -719,8 +828,8 @@ equivalent method works):
      v7: Mesa inserts the TP reshuffle in front of a strided depthwise convolution whose dimension 1 is 3 to 5, and its NN
      lowering turns first-pixel pooling off (and lowers to space-to-depth weights) for a depthwise convolution with more than one
      output channel or stride > 1 whose dimension 1 is 3 to 7. For 6 and 7 the two rules disagree (no reshuffle, but
-     space-to-depth weights); a driver should use the reshuffle for the whole 3 to 7 range or neither (unverified which is
-     right); or
+     space-to-depth weights). Space-to-depth weights only compute the right result on a reshuffled input, so the consistent
+     choice is to use the reshuffle for the whole 3 to 7 range (Open gaps); or
    - space-to-depth (see "Take it in your stride", arXiv 1712.02502): a TP reshuffle (11.7) turns the input of size W x H x C
      into ceil(W/2) x ceil(H/2) x 4C (plus KW/2 and KH/2 extra rows and columns with "same" padding), and the weights become
      ceil(KW/2) x ceil(KH/2) x 4C: for every input channel z, the four new channels 4z+0..4z+3 hold the weights at kernel
@@ -754,7 +863,7 @@ equivalent method works):
    ws = (hi - min(lo, 0)) / 255 and wzp = round(-lo / ws) taken modulo 256; first weight = round(1 / ws) + wzp, second weight
    = round(m / ws) (Mesa adds no zero point to it). Bias of every output channel = (z1 - z2) x round(s2 / (s1 x ws)) (with
    s2 / (s1 x ws) negated for subtraction). Only the third case is easy to see as correct; the first two follow Mesa exactly
-   and are what the tested models exercise (their meaning is unverified).
+   and are what the tested models exercise; no source explains them (Open gaps).
 
 ### 11.5 NN v7 coefficient format
 
@@ -794,8 +903,8 @@ the number of kernels in superblock s. The weights of each kernel are written in
    which equals K2 for the square kernels it handles). After the very first weight of the kernel (z = a = b = 0) write the bias
    (32 bits); after the last input channel write the output offset (32 bits). In the last superblock only, Mesa also flushes
    pending zero points (as a record, see above) after each input channel z has been written for all kernels; elsewhere a zero
-   run may continue across kernel and channel boundaries. Both forms decode to the same bytes; whether the hardware needs the
-   flush is unverified.
+   run may continue across kernel and channel boundaries. Both forms decode to the same bytes under the run-length rule above,
+   so a decoder that follows that rule needs no flush; the flush is harmless either way.
 3. Otherwise ("sequential"): for each kernel, the same a-pair order over the single input channel, splitting b at 3 only for
    depthwise convolutions or inputs wider than 64, with the bias after the first weight and the output offset (or, for an
    addition, `addition_offset`) at the end of the kernel.
@@ -884,6 +993,15 @@ the difference is listed under Open gaps.
 ZRL mode (header byte 1 and the run-length table non-zero, negative values decremented before inversion, 8-bit raw values for the
 symbol of length 7) is not used by Mesa and its run-length encoding is unknown; leave `run_length_size` and the table at 0.
 
+The vendor's own v8 coefficient buffers do use it (galcore; tables in [VipNpu.VendorReference.md](VipNpu.VendorReference.md)
+sections 3 and 7.2): every one has `run_length_size` = 4 and four table bytes (8-bit unsigned data 0, 0, 0, 0 in the generator
+but 3, 1, 0, 1 in the stored i.MX 8M Plus job; signed 8-bit 7, 1, 0, 0; 16-bit 3, 1, 0, 1; FP16 and BF16 1, 1, 0, 1), and a
+symbol map that contains a bit length of 8 and omits one length below 8 (for 8-bit data the lengths 1, 8, 7, 0, 4, 5, 6, 2 for
+symbols 0 to 7, so no symbol for length 3). So in ZRL mode the map is not a permutation of 0..7, and a symbol of length 8
+exists. The stored job's stream (53 bits for one 2 x 2 x 1 kernel) is the one known input/output pair for a
+decoder model; the table semantics are not described (Open gaps). A driver can stay with Mesa's non-ZRL coding, which the
+hardware accepts.
+
 ### 11.7 TP operations
 
 Every TP descriptor starts from these defaults ([VipNpu.Descriptors.md](VipNpu.Descriptors.md) section 2 has every field):
@@ -896,7 +1014,8 @@ The TP core reads the input window [`in_window_x_start`, `in_window_x_end`] x [`
 of the `in_image_z_size` planes (samples outside the image are padding), in tiles of `in_tile_x_size` x `in_tile_y_size`
 stepped by `in_tile_x_inc` / `in_tile_y_inc`, and writes each element to out_base + Σ loop_index_i x `out_loop_i_inc`, where
 loop i runs `out_loop_i_count` times (loop 6 has no count and steps once per input plane). This model matches every
-configuration below but the exact nesting order of the loops is inferred (unverified). Zero points: `in_zp` and `out_zp`.
+configuration below and galcore's TP fully-connected job (loop 4 counts the output units of a core with increment 1), but no
+source states the nesting order of the loops (Open gaps). Zero points: `in_zp` and `out_zp`.
 
 In the tables, Mesa's operation width "W" is TensorFlow Lite dimension 1 (H) and "H" is dimension 2 (W); the tables use the
 TensorFlow Lite names: input [1, H, W, C].
@@ -931,7 +1050,7 @@ TensorFlow Lite names: input [1, H, W, C].
 
 This is the inverse of the transpose above, with the values exactly as Mesa writes them. Mesa (and the tested models) only
 exercise square images, where H = W; for non-square images the roles of H and W in the detranspose and in the reshuffle below
-may need to be exchanged (unverified).
+may need to be exchanged (Open gaps).
 
 **Reshuffle (space-to-depth for stride 2)**, split over `n` TP cores: n = TP core count when the input is wider than 8 or has more
 than one channel, but 1 for 224- or 320-wide inputs with 3 channels, and 1 for narrow single-channel inputs. In TP coordinates
@@ -962,7 +1081,7 @@ elements (minus its padding, for X or Y; for C the same count); the last core ta
 addresses: for every earlier core i, add to the input base (split X) its input X extent, (split Y) X x its input Y extent,
 (split C) X x Y x its plane count; add to the output base (split X) its output X extent, (split Y) Y' x its output Y extent,
 (split C) its plane count x (this core's `in_tile_x_size` x `in_tile_y_size`). These are Mesa's formulas; the Y case uses Y'
-where X' would be expected, which only agrees for square outputs (unverified).
+where X' would be expected, which only agrees for square outputs (Open gaps).
 
 **Pad**, split over the Z dimension across all TP cores (1 core when the input is 1 wide), each core taking ceil(remaining /
 (n - j)) planes. The axes are arranged so that X is the padded axis that is contiguous in memory: for a planar tensor X = W,
@@ -988,8 +1107,9 @@ Y = H, Z = C; for an NHWC tensor X = C, Y = W, Z = H. Per core:
 Core j < n - 1 takes ceil(remaining / (n - j)) input planes and ceil(remaining output / (n - j)) output planes; the last core
 takes the remaining input planes.
 
-Padding samples take the value of `in_image_border_const` (Mesa leaves it 0; with `in_zp` and `out_zp` set, the padded value
-comes out as the output zero point, unverified).
+Padding samples take the value of `in_image_border_const` (Mesa leaves it 0 and sets `in_zp` and `out_zp`; TensorFlow Lite expects the padded value to be the
+output zero point, and Mesa relies on this setting producing it. Whether the border constant is
+applied before or after the zero-point subtraction is not stated: Open gaps, "Needs a hardware test").
 
 **Lookup-table operations** (ReLU, absolute value, logistic), split over the Z dimension across all TP cores (1 core when the
 input is narrower than 6, for ReLU and logistic). Axes: X = C, Y = W, Z = H. Per core:
@@ -1078,7 +1198,7 @@ NN v8:
    64) x stride)); then g = min(g, floor(6 x A / 9), k, 127); k2, n and S as for v7.
 
 These are the vendor compiler's heuristics as reimplemented by Mesa; other tilings that respect the buffer depths are
-presumably valid but untested (unverified).
+presumably valid but untested. galcore's stored job uses a 2 x 1 tile for a 2 x 1 output, which is what these formulas give.
 
 ### 11.10 VIP SRAM caching
 
@@ -1109,7 +1229,69 @@ Let `sram` = `VIP_SRAM_SIZE`, `coef` = the coefficient cache size from 11.5 or 1
 5. On NN v8 a partial kernel cache is not used: Mesa sets both caching modes to 0 instead (the pattern fields keep their values).
 
 The pattern appears to select which kernels stay resident (a bit mask of up to 64 positions, `kernel_pattern_msb` being the top
-position used); its exact meaning is unknown (unverified). `partial_cache_data_unit` is always 0.
+position used); no source documents it (Open gaps). `partial_cache_data_unit` is always 0.
+
+galcore's stored job (i.MX 8M Plus, a 0xC0-byte coefficient buffer whose header and stream take 0x80 bytes and whose bias
+follows at 0x80) uses full kernel caching with the cache at 0x800 to 0x880, image caching off (start 0, end 0x800). So the
+vendor sizes the kernel cache to the header and streams only, not the biases, and does not apply Mesa's 0xA00 minimum. Both
+work; Mesa's choice reserves more SRAM than needed.
+
+### 11.11 Data types, descriptor sizes, NN v6 and TP fully connected (galcore)
+
+**Data types.** Each of the three data-type fields of the NN descriptor (kernel, input, output) is 4 bits: bits 1:0 in word 1,
+bit 2 in word 15 (bits 19, 20, 21), bit 3 in word 18 bit 31 (kernel), word 19 bit 31 (input) and word 20 bit 26 (output).
+The TP descriptor has 3-bit `in_image_data_type` and `out_image_data_type` fields in word 12. galcore uses these codes and
+element sizes:
+
+| Code | Type (galcore's table order) | Bytes | galcore use |
+|---|---|---|---|
+| 0x0 | unsigned 8-bit | 1 | NN jobs on 8-bit cores (stored jobs; `_GetVIPCoreInfo`) |
+| 0x1 | FP16 | 2 | cores whose first non-zero count is `NNCoreCount_FLOAT16`, and customers 0x23 and 0x83 |
+| 0x2 | signed 8-bit | 1 | customer 0x96; the older generator uses 0x2 for every 8-bit core |
+| 0x3 | unsigned 16-bit | 2 | (v7 coefficient streams get 16 more zero bits after the bias for 0x3 and 0x4) |
+| 0x4 | signed 16-bit | 2 | cores with `NNCoreCount_INT8` = 0 and `NNCoreCount_INT16` > 0 |
+| 0x5 | unsigned 4-bit | - | listed only |
+| 0x6 | signed 4-bit | - | listed only |
+| 0x7 | BF16 | 2 | cores whose only non-zero count is `NNCoreCount_BFLOAT` |
+
+The order (0 uint8, 1 fp16, 2 int8, 3 uint16, 4 int16, 5 uint4, 6 int4, 7 bf16) is stated three times in galcore, as the
+index order of its per-type input-value, run-length and golden tables. Mesa's source comment says the opposite for the first and
+third (0 = INT8, 2 = UINT8) but Mesa writes 0 and feeds unsigned data, which is exactly the galcore reading; this document
+follows galcore. The galcore function that picks a code for 8-bit cores contradicts itself (it labels 0 as the int8 core
+count), but every stored job and golden result treats 0 as unsigned. FP16, BF16 and 16-bit jobs are only used by galcore in
+the flop-reset jobs of other chips; their descriptor scaling fields are not described by any source.
+
+**Descriptor sizes.**
+
+| Engine, core | Descriptor size (what galcore builds and allocates) | Source |
+|---|---|---|
+| NN v6 | 64 (words 0 to 15) | galcore generator |
+| NN v7, v8 | 128 (words 0 to 31) | galcore generator and stored job (`NN_INSTRUCTION_LEN`) |
+| NN on cores with `NN_TENSOR_ADD_FIELD_MOVE_TO_EXT_CMD` (A523 and the other entries marked so in the database) | 192 (`NN_INSTRUCTION_LEN_EXT`) | galcore; the extra 64 bytes are not described |
+| TP | 128 (32 words) | galcore stored job (`TP_INSTRUCTION_LEN`) |
+
+Mesa writes 136 bytes (34 words) of NN descriptor and 124 bytes of TP descriptor into zero-filled page-sized buffers, so the
+hardware reads zeros for the words Mesa does not write. galcore writes words 23 to 31 as 0 where Mesa writes 0x03FFFFFF,
++infinity and -infinity into words 28 to 30; both work on the i.MX 8M Plus, so those three words are optional there. galcore's
+v8 descriptor also has `no_flush` (word 3 bit 3) = 0 where Mesa writes 1, and word 18 bit 28 (Mesa `unused7_1`) = 1, an unnamed
+bit.
+
+**NN v6.** From galcore's generator: the descriptor is words 0 to 15 of the v7 layout (no strides, no circular buffers, no
+zero points or v8 multiplier bits; the input and output row pitch equal the X sizes); the coefficient buffer has the v7 format
+(11.5); and the job is preceded by `LOAD_STATE` 0x01AC = 0 and `GL_FLUSH_CACHE` = 0x40. v6 strided, pooled or compressed
+convolutions are not shown by any source.
+
+**TP fully connected.** galcore's TP job ([VipNpu.VendorReference.md](VipNpu.VendorReference.md) sections 4 to 6) is a
+fully-connected layer run on the TP cores, a mode Mesa does not use: `in_tile_sequence` = 3, the input image is the input vector
+(X = Y = 1, Z = inputs), `alu_horz_proc_count` = output units of the core - 1, `out_loop_4_count` = output units of the core with
+`out_loop_4_inc` = 1, word 11 (Mesa's `alu_load_pwl_lut_address`) = address of the core's weight block, `alu_load_pwl_lut_global_mem`
+= 1, `alu_output_post_multiplier` and `alu_output_postshift` set as for the lookup-table operations, rounding modes 1. The 64
+output units are split 22 / 21 / 21 over three cores, each core's output address advanced by the units of the cores before it.
+The weight block format is not described beyond the reference data.
+
+## 12. Display
+
+None. The VIP NPU has no display engine; on the SoCs listed the display controller is a separate block with its own driver.
 
 ## 13. Video and other engines
 
@@ -1127,8 +1309,7 @@ Handler order:
 1. Read `HI_INTR_ACKNOWLEDGE` (0x010) once; the read clears the bits. If it is 0, the interrupt was not ours.
 2. Bit 31 `AXI_BUS_ERROR`: report it (the kernel only logs it; `HI_AXI_STATUS` gives the IDs and direction) and clear it from
    the local copy.
-3. Bit 30 `MMU_EXCEPTION`: read `MMUv2_STATUS` (non-secure) or `MMUv2_SEC_STATUS` (secure; see 5.3 for the uncertain field
-   width). For each of the four 4-bit fields (bits 4n+3:4n, n = 0..3) that is non-zero, the code gives the reason and
+3. Bit 30 `MMU_EXCEPTION`: read `MMUv2_STATUS` (non-secure) or `MMUv2_SEC_STATUS` (secure; same 4-bit layout, 5.3). For each of the four 4-bit fields (bits 4n+3:4n, n = 0..3) that is non-zero, the code gives the reason and
    `MMUv2_EXCEPTION_ADDR[n]` (non-secure) or the single `MMUv2_SEC_EXCEPTION_ADDR` (secure, the same register for every unit)
    the faulting virtual address. Mark the core as faulted and let the scheduler recover it (section 15.3).
 
@@ -1191,18 +1372,27 @@ The scheduler gives each job 500 ms. When it expires:
 An MMU exception (section 14) marks the core as faulted and asks the scheduler to run the timeout handler at once; since the
 core is no longer in the running state, step 2 does not apply and the recovery of step 3 follows immediately.
 
+The vendor driver uses a much longer limit (galcore, `gc_hal_kernel.c` and `gc_hal_options.h`): a monitor declares a hang
+after 30 seconds by default (`gcdGPU_TIMEOUT`, module parameter `gpuTimeout`), counting time only while the last committed
+stamp, the FE wait/link position of the ring and the set of pending events are all unchanged; it does not look at the FE
+address inside a job. Waits for idle after its own NN and TP jobs poll `HI_IDLE_STATE` every 10 microseconds up to the same
+timeout. A driver that keeps Linux's 500 ms should at least extend it while `HI_IDLE_STATE` shows NN (bit 17) or TP (bit 18)
+busy, since no source shows that any FE-visible counter moves during a long NN layer.
+
 ## 16. Quirks and workarounds
 
 ### 16.1 Per-chip conditions
 
 | Condition | Workaround |
 |---|---|
-| Model 0x8000 revision 0x7200, model 0x8000 revision 0x8002, model 0x9200 revision 0x6304 | disable SH_EU module clock gating (`PM_MODULE_CONTROLS` bit 10). The kernel names revision 0x7200, while the tested A311D NPU reports 0x7120; whether 0x7120 needs it too is unverified. |
+| Model 0x8000 revision 0x7200, model 0x8000 revision 0x8002, model 0x9200 revision 0x6304 | disable SH_EU module clock gating (`PM_MODULE_CONTROLS` bit 10). galcore has the same three exact matches (`_IsHardwareMatch` compares model and revision exactly), so the A311D (revision 0x7120) does not get it from either driver and runs without it under Mesa and Linux; no source names a reason it would need it (Open gaps, "Needs a hardware test"). |
+| Every NPU entry (`NEW_GPIPE` without `GPIPE_CLOCK_GATE_FIX`, galcore) | galcore also disables clock gating with `PM_MODULE_CONTROLS` bit 22; Linux does not (5.2) |
+| NN, TP and PPU "flop reset" (galcore) | run the vendor's small NN and TP jobs after power-up on chips that need it (16.3) |
 | Model 0x8000 revision 0x6205 (ST GCNANOULTRA31_VIP2), or forced by the module parameter `force_flop_reset` on any core with a 3D pipe | run the PPU flop reset (16.2) at the start of the ring every time the FE is started |
 | Revision < 0x5422 | set `PM_MODULE_CONTROLS` bit 15 (unknown meaning); does not apply to the NPUs listed |
 | Revision > 0x5420 with a 3D pipe | pulse eater bit 18 (7.3) |
 | Secure-mode cores (5.3) | reset through `MMUv2_AHB_CONTROL`, set `NONSEC_ACCESS`, PTA-based MMU setup, also start `MMUv2_SEC_COMMAND_CONTROL` |
-| NN v8 | partial kernel caching not used (11.10); `no_z_offset` = 1, `no_flush` = 1, `depthwise` native, word 18 bits 29-30 with padding (11.2) |
+| NN v8 | partial kernel caching not used (11.10); `no_z_offset` = 1 (galcore's generator sets it on every v8 core; the database feature `NN_NO_Z_LOCATION_OFFSET` is set on exactly the 13 v8 entries, so the name matches, but no source tests the feature itself), `no_flush` = 1 (galcore's stored v8 job writes 0; 11.11), `depthwise` native, word 18 bits 29-30 with padding (11.2) |
 | `NN_FLOAT_POST_MULT` | different requantisation shift (11.3) |
 | `TP_BFLOAT16` | logistic table block swap and trailer (11.8) |
 | Customer ID 0x99 | different weight coding in Mesa's v8 encoder (11.6); unused because that chip is v7 |
@@ -1265,6 +1455,29 @@ Commands placed at the very start of the ring, before the first `WAIT`/`LINK`:
 
 The values are copied from the vendor driver; their individual meaning (for example the workgroup values and the uniform
 descriptors) is not documented in the sources.
+
+### 16.3 NN and TP flop reset (galcore)
+
+The vendor driver extends the flop reset to the NN and TP engines (galcore `gc_hal_kernel_hardware_func.c`,
+`gc_hal_kernel_hardware_func_flop_reset.c`). Linux and Mesa do not do this, and the A311D and i.MX 8M Plus work under them
+without it; it is a vendor robustness measure, needed where a chip's flip-flops power up in an undefined state.
+
+1. **When.** The PPU, NN and TP resets are selected on VIP cores that lack any of `EVIS2_FLOP_RESET_FIX`,
+   `USC_EVICT_CTRL_FIFO_FLOP_RESET_FIX` or `USC_ASYNC_CP_RTN_FLOP_RESET_FIX`, and always on customer 0x15. In the database
+   ([VipNpu.Chips.md](VipNpu.Chips.md)) that is every model 0x7000 and 0x8000 entry (C1 to C11); the model 0x9000 entries (C12
+   to C21) have all three fixes and need no flop reset. The NN and TP resets additionally need a customer on galcore's list (0x09, 0x15, 0x23, 0x7D, 0x7F,
+   0x80, 0x82, 0x83, 0x84, 0x85, 0x86, 0x88, 0x92, 0x96, 0x97, 0x98, 0x99, 0x9F, 0xA0, 0xA1, 0xA3, 0xA5, 0xA9, 0xB3, 0xB5) and a
+   stored job for the exact chip; this release stores one only for model 0x8000 revision 0x8002 (i.MX 8M Plus, customers 0x9F
+   and 0xA0). Chips without a stored job skip the NN and TP reset.
+2. **What.** One NN convolution (3 x 2 input, 2 x 2 kernel, 2 x 1 output) and one TP fully-connected layer over all three TP
+   cores, each followed by `END` and a wait for `HI_IDLE_STATE` = 0x7FFFFFFF (bit 14 is ignored on customer 0x15, on cores with a
+   VIP scaler, and on model 0x7000 revision 0x6205 product 0x70007 customer 0x12). All buffers, words and expected outputs are in
+   [VipNpu.VendorReference.md](VipNpu.VendorReference.md).
+3. **When run.** At the end of every hardware initialisation (power-up and recovery), after `HI_INTR_ENBL` is written and
+   before the first user job, each followed by a cache-flush stream (galcore `gckHARDWARE_InitializeHardware`).
+
+These jobs are also the best available test vectors for a new driver: building them from the parameters in the reference file
+must reproduce the stored words exactly.
 
 ## 17. Kernel-to-user interface
 
@@ -1334,7 +1547,11 @@ Minor feature words 0..9: 0x6205: 0xC1799EFF, 0xFEFBFAD9, 0xEB9D4FBF, 0xEDFFFCED
 3. **MMU and FE.** Page tables (9.2), MMU load in the right security mode (5.3, 9.3), ring with `WAIT`/`LINK`, FE start (7.4).
    Test: `FE_DMA_ADDRESS` cycles inside the `WAIT`/`LINK` pair; no MMU exception.
 4. **Events.** Submit a stream that is only the return block (10.2). Test: the event interrupt arrives and the fence signals.
-5. **Flop reset** for model 0x8000 revision 0x6205 (16.2). Test: the output region of the buffer changes after the first start.
+5. **Flop reset** for model 0x8000 revision 0x6205 (16.2); optionally the vendor's NN and TP flop reset (16.3). Test: the output
+   region of the buffer changes after the first start. Then build the NN and TP jobs of
+   [VipNpu.VendorReference.md](VipNpu.VendorReference.md) with the driver's own descriptor and coefficient code and compare them
+   word by word with the stored ones; on an i.MX 8M Plus also run them and compare the outputs with the expected bytes (all 0x33).
+   This checks the descriptor packing before any network runs.
 6. **TP transpose.** Upload a known NHWC tensor, run one transpose (11.7), read back. Test: exact planar output. This exercises
    descriptor fetch, `PS_TP_INST_ADDR` and the flushes without any coefficient coding.
 7. **TP lookup table.** ReLU with a known table (11.8). Test: negative inputs clamp to the output zero point, the rest scale.
@@ -1351,53 +1568,116 @@ Minor feature words 0..9: 0x6205: 0xC1799EFF, 0xFEFBFAD9, 0xEB9D4FBF, 0xEDFFFCED
 
 ## 19. Open gaps
 
-- Nothing in this document has been checked on hardware by this project. The Mesa and kernel paths it is drawn from are
-  reported working only on the A311D (0x8000/0x7120) and the i.MX 8M Plus (0x8000/0x8002).
-- NN version 6 cores (neither `VIP_V7` nor `NN_XYDP0`) are not supported by Mesa; their descriptor and coefficient formats are
-  not documented.
-- Many descriptor fields are unused by Mesa and their meaning is inferred from their names: brick mode, PReLU, max and average
-  pooling, `partial_cache_data_unit`, `kernel_direct_stream_from_VIP_sram`, circular buffers, per-channel post-multiplication,
-  border modes other than 0, all TP ALU features other than the lookup table (horizontal/vertical processing, NMS, square,
-  multiply, reorder, Z filter), tile lists and the TP loop-nesting order (11.7).
-- Data types other than unsigned 8-bit (signed 8-bit, 16-bit, FP16, BF16): the encodings of the 3-bit data-type fields beyond
-  0 = INT8 and 2 = UINT8 are not known, and Mesa writes 0 (INT8) while feeding unsigned data; why that works is not explained.
-- Word 18 bits 29 and 30 of the NN descriptor (set by Mesa on v8 with padding) are presumed to be bit 4 of the input offsets
-  (unverified). The meaning of NN descriptor words 23 to 33 (Mesa writes 0, 0, 0, 0, 0, 0x3FFFFFF, +infinity, -infinity, 0, 0,
-  0) is unknown.
-- Unknown registers: `PS_UNK10A4`, `PS_MULTI_CLUSTER_UNK10A8`, `GL_TP_CONFIG`, `GL_UNK03950`, the unknown bits of
-  `GL_NN_CONFIG`, the AXI SRAM remap (`GL_SRAM_REMAP_ADDRESS`) and the on-chip-buffer remap window (Mesa writes 0). Multi-cluster
-  registers (`GL_MULTI_CLUSTER_UNK3908`, `UNK3910`, cluster-alive mask) are not used.
-- The meaning of the small values added to the instruction-address registers (0, 1, 0x1F, index + 1) and of Mesa's experimental
-  parallel mode, which Mesa itself marks as unsafe. Mesa's TP multi-core marking compares with the TP core count rather than the
-  number of descriptors (10.4).
-- Whether `LOAD_STATE` of an instruction address blocks the FE until the job finishes, and therefore how the kernel's hang check
-  should treat long NN jobs (15.3).
-- The purpose of the first 0x800 bytes of VIP SRAM, and the exact semantics of the partial kernel-cache pattern (11.10);
-  partial caching on NN v8 is not supported by Mesa.
-- NN v8 ZRL mode: the run-length table in the coefficient header and the zero-run coding are unknown; Mesa never enables it. The
-  customer-0x99 variant of the v8 coder is unexplained.
-- The meaning of the 16-word trailer (first word 0x05000000) of `TP_BFLOAT16` lookup tables, and whether the ReLU and absolute
-  value tables also need the block swap on those cores.
-- Mesa's TP transpose, detranspose and reshuffle configurations, and its weight ordering, have only been exercised with square
-  images and kernels; for non-square shapes some H/W roles may be exchanged (11.7).
-- The rounding and clamping of the NN requantiser and the TP output stage (11.3, 11.8) are modelled, not documented.
-- Allwinner A523: which database entry it matches, and whether the node's 4 KiB register window is enough, are not stated.
-  The ST VIP SoC and its device-tree node are not in the Linux tree read.
-- The kernel's SH_EU clock-gating quirk names revision 0x7200, not 0x7120 (16.1).
-- The values in the flop-reset sequence (16.2) are copied from the vendor driver without explanation.
-- Performance counters (`PM_QUERY_*`) for the NN and TP engines are not described in the sources.
-- The meaning of `LOAD_STATE` with `COUNT` = 0 (10.1) is not stated in the sources; never emit it.
-- `MMUv2_SEC_STATUS` field width: the register database says 2 bits per unit, the kernel decodes 4 (5.3, 14).
-- NN v8 coefficient header: the per-core stream-size array starts at byte 0x1C, so only 9 entries fit before the streams at
-  byte 0x40, and Mesa sizes the header as 64 bytes whatever the core count. The chips with 12 NN cores (C16, C18 and C20 of
-  [VipNpu.Chips.md](VipNpu.Chips.md)) would overwrite their first stream; how the header is laid out for them is unknown
-  ([VipNpu.Descriptors.md](VipNpu.Descriptors.md) section 3).
-- v8 depthwise with per-channel quantised weights: Mesa writes `kernel_z_size` = 1 instead of C (11.4); which is right is
-  unverified.
-- v7 strided depthwise convolutions whose TensorFlow Lite dimension 1 is 6 or 7 get space-to-depth weights but no TP reshuffle
-  in Mesa (11.4); one of the two rules is wrong for that range.
-- The TP reshuffle Y-split output offset uses the output height where the output width would be expected (11.7); it only
-  agrees for square outputs.
-- The v8 addition reshape cases with input width 4 or 3 (11.4 step 8) follow Mesa without an explanation of why the weight
-  placement is correct for them.
-- The kernel has no system-sleep callbacks for the core (15.2).
+What follows is not answered by Mesa, Linux (both read in full for the NPU paths), the VeriSilicon `galcore` 6.4.11.p4 driver
+in the NXP kernel tree (hardware layer, MMU, context, function and flop-reset files read), the Mesa and galcore feature
+databases, or the A523 device-tree patch thread. Each entry says what is missing and the experiment that would settle it, and
+carries its classification in brackets: needs a hardware test, no public source, or not needed by a driver.
+
+- **Hardware status.** *[needs a hardware test]* Nothing in this document has been checked on hardware by this project. Mesa and Linux report working
+  only on the A311D (0x8000/0x7120) and the i.MX 8M Plus (0x8000/0x8002); galcore's stored jobs are for the i.MX 8M Plus.
+- **NN v6.** *[no public source]* Only what galcore's compiled-out generator shows is known (11.11): the 64-byte descriptor and the v7-style
+  coefficient stream for a plain convolution. Strides, pooling, compression and SRAM caching on v6 are not described anywhere.
+  No v6 chip is in the database, so this only matters for chips outside it.
+- **Unused descriptor features.** *[no public source]* Brick mode, PReLU, max and average pooling, `partial_cache_data_unit`,
+  `kernel_direct_stream_from_VIP_sram`, circular buffers, per-channel post-multiplication, border modes other than 0, the TP ALU
+  features other than the lookup table and the fully-connected mode (horizontal/vertical processing, NMS, square, multiply,
+  reorder, Z filter) and tile lists: neither Mesa nor galcore programs them, and their meaning is inferred from the field
+  names only. Each needs a hardware experiment against a CPU reference.
+- **Wider data types.** *[no public source]* The 4-bit data-type codes are known (11.11), but no source shows how the scaling fields
+  (`post_multiplier`, `post_shift`, the TP ALU fields) are set for 16-bit, FP16 or BF16 data beyond galcore's identity-scale
+  values; 4-bit types (codes 5, 6) are listed only.
+- **NN descriptor words 23 to 33 and the 192-byte form.** *[no public source; experiment given]* Words 23 to 25 are written 0 by galcore (words 24 and 25 have
+  unnamed 4-bit and address fields); Mesa's 0x3FFFFFF, +infinity and -infinity in words 28 to 30 and galcore's zeros both work
+  on the i.MX 8M Plus. On cores with `NN_TENSOR_ADD_FIELD_MOVE_TO_EXT_CMD` (A523 and six other entries: C4, C15, C17, C18, C20, C21) the descriptor is 192
+  bytes and the contents of bytes 128 to 191, and which fields moved there, are not described. Experiment on an A523: run a
+  convolution with a 128-byte descriptor followed by 64 zero bytes; if the output is right, the extension is optional for
+  plain convolutions; if not, the moved fields must be found by toggling bits.
+- **Unknown registers.** *[not needed by a driver: writing 0 or leaving them alone works for both drivers]* `PS_UNK10A4`, `PS_MULTI_CLUSTER_UNK10A8`, `GL_TP_CONFIG` (galcore and Mesa only write 0),
+  `GL_UNK03950` beyond bit 3, `GL_NN_CONFIG` bits 1:0, 7 and 12, and the on-chip-buffer remap window (`GL_OCB_REMAP_START` /
+  `END`, written 0 by both). The multi-cluster registers (`GL_MULTI_CLUSTER_UNK3908`, `UNK3910`, cluster-alive mask) are used
+  by neither. Register 0x090 bit 6 (16.1, 7.3) is set by galcore without an explanation.
+- **Instruction-address low bits other than 0 and TP bit 0.** *[not needed by a driver: galcore always writes 0]* Mesa's experimental parallel mode writes 0x1F or index + 1 into
+  bits 4:0 of `PS_NN_INST_ADDR` and the same into `PS_UNK10A4`; galcore never does. Their meaning is unknown, and Mesa marks the
+  mode unsafe.
+- **VIP SRAM window and Mesa's address layout.** *[needs a hardware test]* galcore always programs `GL_SRAM_REMAP_ADDRESS` = 0x00400000 and keeps that
+  range free; Mesa and Linux never write the register and may place buffers there. The register's reset value, and whether an
+  access to that range by a descriptor hits SRAM or memory, are not stated. See "Needs a hardware test".
+- **Partial kernel cache pattern.** *[not needed by a driver: Mesa's table can be used as given, or full caching only as galcore does]* `kernel_pattern_msb`, `_low` and `_high` (11.10) are copied from Mesa's table without an
+  explanation; galcore's jobs use full caching only. Partial caching on v8 is not used by Mesa.
+- **NN v8 ZRL mode.** *[not needed by a driver: the non-ZRL v8 code of 11.6 works; the ZRL semantics have no public source]* The vendor's run-length tables and symbol maps are known (11.6, [VipNpu.VendorReference.md](VipNpu.VendorReference.md)),
+  but how the four table bytes and the length-8 symbol steer the decoder is not described. Settle it by decoding the stored
+  53-bit stream (0xEC024938 for a 2 x 2 x 1 kernel with weights giving 0x33 output) and then by running hand-made streams with
+  varied tables on an i.MX 8M Plus. The customer-0x99 variant of Mesa's coder is unexplained (and unused: that chip is v7).
+- **NN v8 header with 12 NN cores.** *[needs a hardware test]* The per-core stream-size array starts at byte 0x1C, so only 9 entries fit before byte
+  0x40. Mesa and galcore (6 cores) both use a 64-byte header; for the 12-core chips (C16, C18, C20 of
+  [VipNpu.Chips.md](VipNpu.Chips.md)) the layout is unknown ([VipNpu.Descriptors.md](VipNpu.Descriptors.md) section 3).
+  Experiment on such a chip: code a layer for 9 cores or fewer; then for 12 with a 128-byte header and see which layout
+  produces the right output.
+- **TP kernel header.** *[not needed by a driver: Mesa does not use TP fully-connected; no public source]* The header of galcore's TP fully-connected weights (11.11; VendorReference section 6) resembles the
+  NN v8 header but its byte 2 and the word at 0x1C do not fit that layout; the format is not described.
+- **`TP_BFLOAT16` lookup tables.** *[no public source]* The meaning of the 16-word trailer (first word 0x05000000) and whether the ReLU and
+  absolute-value tables also need the block swap on those cores (11.8).
+- **TP loop nesting.** *[not needed by a driver: Mesa's per-operation configurations can be used as given; no public source]* The nesting order of the six TP output loops is inferred from Mesa's configurations and galcore's
+  fully-connected job; no source states it (11.7).
+- **Non-square TP shapes.** *[needs a hardware test]* Mesa's transpose, detranspose and reshuffle configurations, and its weight ordering, have only
+  been exercised with square images and kernels; for non-square shapes some H/W roles may be exchanged (11.7), and the reshuffle
+  Y-split output offset uses the output height where the width would be expected. Experiment: a 6 x 4 x 3 tensor through each
+  operation, compared with a CPU reference; if the output is transposed, swap the roles.
+- **v8 addition reshape cases** *[needs a hardware test]* for input width 4 or 3 (11.4 step 8) follow Mesa without a rationale. Experiment: run additions
+  of those widths against a CPU reference.
+- **v7 strided depthwise, TensorFlow Lite dimension 1 = 6 or 7.** *[needs a hardware test]* Mesa gives space-to-depth weights but no TP reshuffle
+  (11.4); 11.4 recommends the reshuffle for the whole 3 to 7 range. Experiment on an A311D: a 7 x 7 x 8, stride-2 depthwise
+  convolution both ways; the variant that matches the CPU reference is right.
+- **Requantiser and TP output rounding.** *[needs a hardware test]* The arithmetic model of 11.3 and 11.8 is inferred; `rounding_mode` values other than
+  1 are not described. Experiment: sweep scales and inputs through a 1 x 1 convolution and compare with round-half-even and
+  round-half-away; the matching rule is the hardware's.
+- **Performance counters.** *[no public source]* galcore's profiler names NN and TP counters (busy cycles, DDR and SRAM read/write cycles, per-layer
+  IDs) but reads them in user space through registers that are not in any source read; `PM_QUERY_*` selections for NN and TP are
+  unknown.
+- **ST VIP SoC.** *[no public source]* The SoC and device-tree node for the ST entries (C1 to C4) are not in the Linux tree read.
+- **System sleep.** *[not needed by a driver: a driver design choice, not hardware behaviour]* The kernel has no system-sleep callbacks for the core (15.2); the recommended pairing is not from a source.
+
+### Needs a hardware test
+
+Every entry below is classified *[needs a hardware test]*.
+
+Each of these has a documented or source-implied expected behaviour, recorded in the section named; only a run on the chip
+can confirm it.
+
+- **FE during a job** (5.1, 15.3). Expected: the FE does not wait for the job; completion is the `GL_EVENT` after the flush,
+  and galcore waits for NN/TP idle in `HI_IDLE_STATE`. Test on an i.MX 8M Plus: submit a large convolution, sample
+  `FE_DMA_ADDRESS` and `HI_IDLE_STATE` every 10 microseconds. If the FE address passes the instruction-address write while bit
+  17 shows busy, the FE does not block, and a hang check must use the idle bits; if it stays on the write until bit 17 goes
+  idle, the FE blocks and Linux's FE-progress test would misjudge long layers.
+- **VIP SRAM bytes 0 to 0x7FF** (5.5, 11.10). Expected: reserved, never used for kernels or images by either driver. Test: put a
+  pattern there through a TP copy into SRAM addresses and read it back before and after an NN job; if the job changes it, the
+  hardware uses the area internally.
+- **`GL_SRAM_REMAP_ADDRESS`** (5.5, 9.1). Expected from galcore: the SRAM appears at the programmed GPU address. Test: read the
+  register after reset (galcore never reads it); then run a job whose input is a buffer mapped at 4 MiB with and without the
+  register set to 0x00400000. If the output differs, the window overrides memory, and a driver must keep that range free.
+- **Soft reset and `MMUv2_CONTROL`** (9.3). Expected: reset clears the enable, and galcore reprograms the MMU after every
+  initialisation anyway. Test: enable the MMU, soft-reset (7.2), read `MMUv2_CONTROL` / `MMUv2_SEC_CONTROL`. 0 confirms Linux's
+  assumption; 1 means a reload after reset is a no-op unless forced.
+- **FE restart address after `END`** (10.2). Expected: `FE_DMA_ADDRESS` = `END` + 8 when idle (galcore's idle test); Linux
+  restarts at that + 2. Test: read the register after an `END` and restart at the aligned and the +2 address; if both work the FE
+  ignores bits 2:0.
+- **TP bit 0 with fewer cores than the chip has** (10.4). Expected: bit 0 = 1 on all but the last descriptor (galcore's
+  pattern). Test on an i.MX 8M Plus: a 2-core TP job with bit 0 cleared on the last descriptor (vendor rule) and set (Mesa).
+  If only the vendor rule completes or produces correct output, Mesa's marking is wrong.
+- **`GL_NN_CONFIG` `SMALL_BATCH`** (10.4). Expected: either value works; the vendor generator gives 0x50 for the i.MX 8M Plus
+  and its stored job uses 0x40. Test: run the same network with 0x10, 0x40 and 0x50 and compare results and time.
+- **v8 `no_flush`** (11.11, 16.1). galcore writes 0, Mesa 1, both on the i.MX 8M Plus. Test: a two-layer network with each value;
+  identical outputs mean the bit only affects timing.
+- **Kernel cache end** (11.10). galcore ends the cache at 0x880 for a 0x80-byte header and stream; Mesa's minimum is 0xA00.
+  Test: the vendor job with each value; equal outputs show the minimum is not required.
+- **v8 depthwise `kernel_z_size`** (11.4). Expected from the field's meaning: C. Test: a depthwise layer with per-channel
+  quantised weights with `kernel_z_size` = 1 (Mesa) and = C; the one matching the CPU reference is right.
+- **Padding value** (11.7). Expected: `in_image_border_const` = 0 with the zero points set yields the output zero point. Test: pad
+  a tensor with zero points 0 and 37 and read the border.
+- **SH_EU clock gating on revision 0x7120** (16.1). Expected: not needed (neither driver sets it, and Mesa runs). Test: long NN
+  runs on an A311D with and without `PM_MODULE_CONTROLS` bit 10; a difference in results or hangs means it is needed.
+- **`PM_MODULE_CONTROLS` bit 22** (5.2). galcore sets it on every NPU, Linux never. Test: long NN runs with and without; a
+  difference means the vendor's "GPIPE clock gating" erratum applies.
+- **C1 VIP SRAM size** ([VipNpu.Chips.md](VipNpu.Chips.md)): the database says 0x200 bytes (512 B), which is smaller than the
+  0x800-byte reserved area of 11.10; galcore's own database (NXP tree) has no entry for customer 0x13. Test on the ST chip: read
+  `HI_CHIP_SPECS` words and run a layer with caching enabled; a 512-byte SRAM would make every cached layer fail.

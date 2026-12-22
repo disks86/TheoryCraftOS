@@ -19,8 +19,11 @@ Columns:
   D scanout.
 - Min hw: `-` for formats valid on every chip of this family. `maxwella` and `maxwellb` mark formats introduced by
   MAXWELL_A or MAXWELL_B, which Turing and later all have. `tk1` marks the ETC2, EAC and ASTC formats: NVK exposes them
-  only on Tegra SoCs (KEPLER_C and later), never on discrete GPUs; whether the texture units of discrete Turing and
-  later GPUs decode them is (unverified).
+  only on Tegra SoCs (KEPLER_C and later), never on discrete GPUs (`nvk_has_astc` in `nvk_physical_device.c`: "ASTC only
+  exists on Tegra TK1 and later"; NVK reports textureCompressionETC2 = false on every device). The texture header
+  COMPONENTS lists of the discrete classes (`clc597tex.h` and later) still name the ETC2, EAC and ASTC encodings, so the
+  header can express them; no source says whether a discrete GPU's texture units decode them, and a driver for discrete
+  chips should not expose them (hardware test listed in [TuringAndLater.md](TuringAndLater.md) 19).
 
 228 formats.
 

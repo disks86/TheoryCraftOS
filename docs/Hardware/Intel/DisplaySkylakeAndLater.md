@@ -21,6 +21,7 @@ Companion files:
 | [DisplaySkylakeAndLater.DscTables.md](DisplaySkylakeAndLater.DscTables.md) | DSC rate-control parameter tables (range thresholds, offsets, quantisation parameters) per bpc and bpp |
 | [DisplaySkylakeAndLater.DsiRegisters.md](DisplaySkylakeAndLater.DsiRegisters.md) | MIPI DSI transcoder, D-PHY timing and Broxton DSI register tables |
 | [DisplaySkylakeAndLater.Vbt.md](DisplaySkylakeAndLater.Vbt.md) | VBT (Video BIOS Table) constants, enumerations and the byte layout of every block structure |
+| [DisplaySkylakeAndLater.Dg2SnpsPhy.md](DisplaySkylakeAndLater.Dg2SnpsPhy.md) | DG2 Synopsys PHY MPLLB and TX equalisation tables from Intel's Alchemist PRM (38.4 MHz reference, SSC variants, UHBR compliance presets) |
 
 Conventions: registers are 32 bits, little endian, in BAR 0. Bit ranges are written `[high:low]`. Frequencies are in kHz unless a
 unit is given; "link rate" or `port_clock` is the DisplayPort link symbol clock in kHz as the Linux driver uses it (162000 for RBR,
@@ -216,6 +217,21 @@ Linux (commit `21eda3ea`), directory `linux/drivers/gpu/drm/i915/display/` unles
 
 Mesa does not program the display engine. The only display-related facts it holds are the framebuffer modifiers and auxiliary
 (CCS) surface layouts shared with the display (`mesa/src/intel/isl/isl_drm.c`, `mesa/src/intel/isl/isl.c`), which section 9 refers to.
+
+Sources other than Linux and Mesa (each fact taken from them names its source where it is stated):
+
+- Intel's public Programmer's Reference Manuals (PRMs), "Volume 12: Display" / "Display Engine", from Intel's graphics-for-Linux
+  developer reference pages: Skylake (IHD-OS-SKL-Vol 12-05.16), Ice Lake (IHD-OS-ICLLP-Vol 12), Tiger Lake (IHD-OS-TGL-Vol 12-12.21)
+  and Alchemist/DG2 (IHD-OS-ACM-Vol 12-3.23). Cited below as "SKL PRM", "ICL PRM", "TGL PRM", "ACM PRM" with the section name. The
+  register volumes ("Volume 2c: Command Reference: Registers") of Skylake (IHD-OS-SKL-Vol 2c-05.16, parts 1 and 2) and Ice Lake
+  (IHD-OS-ICLLP-Vol 2c-1.20, parts 1 and 2) were read too, cited as "SKL PRM vol 2c" and "ICL PRM vol 2c" (12.6.1, 12.13.2, 12.15.1,
+  12.16.1, 15.2); the Tiger Lake and DG2 register volumes could not be obtained (see 19). No PRM is public for Alder Lake, Meteor
+  Lake or later display versions.
+- `linux-firmware` (`i915/*_dmc*.bin`, `WHENCE`): the DMC image headers were read with a script (8.2, 8.3).
+- Two Linux mailing-list patches that are no longer in the tree but record register encodings: "drm/i915/icl: Enable Plane Input CSC
+  for YUV to RGB Conversion" (intel-gfx, October 2018) and "drm/i915: Prevent double YUV range correction on HDR planes"
+  (intel-gfx, February 2021) (12.13.2).
+- `linux/drivers/gpu/drm/xe/xe_pci.c` for the tile count of each device (12, multi-tile parts).
 
 ## 3. Hardware overview
 
@@ -576,8 +592,10 @@ The order below is for version 11 and later; the differences for 9/10 follow.
 10. Version 12+ integrated parts and DG1 (not other discrete parts): program the BW buddy page masks (12.9.5).
 11. DG2: wait for Synopsys PHY calibration (12.6.4).
 12. Battlemage (14.01), before any plane or cursor is enabled: program `BMG_DARB_HALF_BLK_END_BURST` (bit 27) of `CHICKEN_MISC_2`
-    (0x42084). The reference performs a read-modify-write that clears bit 27 and sets bit 0, which looks like a swapped argument;
-    whether the hardware wants bit 27 set (as the name and the intent suggest) is unverified.
+    (0x42084). The reference performs a read-modify-write that clears bit 27 and sets bit 0, which looks like a swapped argument:
+    the patch that added it was titled "Add missing chicken bit register programming" (v2) and "Configure CHICKEN_MISC_2 before
+    enabling planes" (v3, April 2024), which reads as setting the named bit. No public specification covers Battlemage, so which
+    value the hardware wants is an open gap (19).
 13. On resume, reload the DMC firmware (8.4) if its program memory was lost.
 14. Wa_14011508470 (display versions 12.00 to 13.00: Tiger Lake, Rocket Lake, DG1, ADL-S, ADL-P, DG2): set the `DCPR_CLEAR_MEMSTAT_DIS`,
     `DCPR_SEND_RESP_IMM`, `DCPR_MASK_LPMODE` and `DCPR_MASK_MAXLATENCY_MEMUP_CLR` bits of `GEN11_CHICKEN_DCPR_2` (0x46434).
@@ -639,8 +657,9 @@ DC5/DC6 and runtime power saving are then not available. Firmware files come fro
 | Skylake | `i915/skl_dmc_ver1_27.bin` | 0x3000 |
 | Broxton | `i915/bxt_dmc_ver1_07.bin` | 0x3000 |
 
-(Jasper/Elkhart Lake share the Ice Lake file in this Linux version; unverified whether a separate file exists for them.) The file is
-not loaded if the DMC is fused off (1.4).
+Jasper Lake and Elkhart Lake use the Ice Lake file: the driver picks `icl_dmc_ver1_09.bin` for every display version 11 part, and
+`linux-firmware` ships no DMC image of their own (its `i915/` directory and `WHENCE` list only GuC and HuC images for Elkhart Lake,
+`ehl_guc_*`/`ehl_huc_*`). The file is not loaded if the DMC is fused off (1.4).
 
 ### 8.3 File format
 
@@ -666,8 +685,10 @@ more DMC images.
 | 0x5C | 32 | reserved (8 dwords) |
 | 0x7C | 4 | kernel header info (not used) |
 
-Only the header length and the version are used by the loader; the CSS signature is not checked by the driver (the hardware does
-not authenticate the DMC on these parts as far as the Linux driver shows; unverified).
+Only the header length and the version are used by the loader. The images carry no signature: the TGL PRM ("DMC Firmware Package",
+CSS header) marks the key size, modulus size and exponent size fields "not used", and in every DMC image in `linux-firmware`
+(`i915/skl_*` through `xe3p_lpd_dmc.bin`, read with a script) all three fields are 0 and the file holds no key or signature block
+after the CSS header. The driver copies the payload into the program storage and the DMC runs it without authentication.
 
 **Package header** (immediately after the CSS header):
 
@@ -692,6 +713,14 @@ The package length must equal `header length * 4`, which must equal 16 + 12 * (2
 
 Entry selection, per DMC id, first match wins in table order: (a) stepping and substepping equal the device's (from 1.3), (b)
 stepping equal and substepping `*`, (c) both `*`. An entry with an unknown DMC id or one for a pipe that does not exist is ignored.
+The TGL PRM ("DMC Firmware Package") adds two rules: the table lists the stepping-specific exceptions before the wildcard defaults,
+and an offset of 0xFFFFFFFF means that no firmware exists for that stepping (a loader should then load nothing for that DMC and
+leave DC states off). The Skylake packages use it: `skl_dmc_ver1_23/26/27.bin` hold three entries, stepping `A*` and `B*` with
+offset 0xFFFFFFFF and `**` with offset 0, so Skylake A and B steppings get no DMC (read from the files with a script). Linux defines
+the value but does not test for it explicitly (the offset arithmetic then points outside the images and the header checks reject
+it); a new loader should test for it before using the offset. It names files
+`<project>_dmc_ver<major>_<minor>.bin` and raises the major version whenever the header layout changes, so a loader should refuse a
+major version it does not know.
 
 **DMC header** (at the selected offset). Common start:
 
@@ -1211,7 +1240,19 @@ DPT + (surface offset within the DPT address space) / 512, i.e. the GGTT address
 never use DPT. Enable or disable DPT use: version 13 `CHICKEN_MISC_2` bit `CHICKEN_MISC_DISABLE_DPT`; version 14 per plane
 `PLANE_CHICKEN` bit 19 `PLANE_CHICKEN_DISABLE_DPT` (clear to use DPT). On Alder Lake-P and version 14+ with DPT, the driver remaps
 the framebuffer so that each row of tiles starts at a power-of-two stride in the DPT address space (the "POT stride remap");
-`PLANE_STRIDE` is then the remapped stride (unverified whether the hardware requires this or it is a Linux convenience).
+`PLANE_STRIDE` is then the remapped stride. The remapped stride in tiles is the source stride (CCS framebuffers, whose AUX stride the
+hardware derives from the main stride) or the visible width in tiles (others), raised to at least 8 tiles and rounded up to a power
+of two; each colour plane's remapped view starts on a 2 MB boundary of the DPT address space (512 PTEs). The Linux driver states
+this as an Alder Lake-P hardware need ("the only platform needing a POT stride has a minimum of 8 main surface tiles") and applies
+the same rule to every version 14+ part; no public specification for Alder Lake-P or later says so (19).
+
+The ACM PRM (DG2, "Display Page Tables") adds: on DG2 tiled framebuffers must be mapped through a DPT (linear ones through the
+GGTT); a DPT need only cover its framebuffer plus padding, its pages may be physically discontiguous, and padding entries need not
+be valid; each surface starts at offset 0 of its own DPT, and the Y and UV surfaces of a planar YUV framebuffer and an integrated
+part's compression control surface each have their own DPT; display scan-out is the only engine that walks a DPT, so a framebuffer
+that other engines access through the GTT needs a GGTT mapping as well; and a DPT holds physical addresses, so it must never be
+mapped into a CPU or GPU address space an untrusted client can reach. (Linux maps all colour planes of one framebuffer into one
+DPT, each plane at its own offset; the PRM rule of one DPT per surface is the documented form.)
 
 DPT contents are lost across suspend if they are in stolen memory; rewrite them on resume.
 
@@ -1462,6 +1503,28 @@ plane's `PLANE_CTL`. For HDR UV planes `PLANE_CUS_CTL` names the Y plane: bit 30
 
 **Reading back what firmware programmed:** `PLANE_CTL` format/tiling, `PLANE_SURF` (GGTT address), `PLANE_STRIDE`, `PLANE_SIZE` and
 `PLANE_OFFSET` give enough to wrap the firmware framebuffer and take it over.
+
+**90 and 270 degree rotation** (TGL PRM and ACM PRM, "Plane Rotation Programming"; Linux allows it on versions 9-12 with Y or Yf
+tiling only, and not at all from version 13): 180 degrees needs nothing but the rotation field, because the hardware walks pages and
+cache lines in reverse. For 90 and 270 degrees the hardware cannot walk the pages of a tiled surface sideways, so it is a hardware
+requirement (not a driver convenience) that the driver gives it a remapped GTT view: a second set of GTT entries for the same pages,
+ordered so that the hardware reads them sequentially as if the image were not rotated. For 90 degrees the view takes each column of
+tiles from the bottom tile row up (in the PRM's example, a surface 6 tiles wide and 4 tile rows high, the remapped view starts with
+pages 18, 12, 6, 0). Then program, for 90 degrees:
+
+- `PLANE_SURF` = GGTT address of the remapped view;
+- `PLANE_STRIDE` = surface height in tiles (the stride of the remapped view, not of the original surface);
+- `PLANE_SIZE` width and height swapped (plane width = original plane height, height = original width);
+- `PLANE_OFFSET` x = surface height in tiles x tile height - plane y offset - plane height (always >= 0), y = original plane x offset;
+- use a scaler if the rotated image must be fitted to the pipe.
+
+270 degrees uses the same remapped view with the rotation field set to 270; the left/right split regions of a joined plane swap
+positions for 180 and 270 degrees. For planar YUV each of the Y and UV surfaces is remapped separately (pages holding both are mapped
+twice) and the UV start is x = UV surface height in tiles x tile height - UV y start - UV height, y = UV x start (non-rotated
+values). Decompression (render-compressed surfaces) and 16-bit RGB formats are not supported with 90/270 rotation. Worked example
+from the PRM: a 1920x1200, 4 bytes/pixel Y-tiled plane panned to (100, 150) in a surface 50 tiles high has, unrotated, stride 60,
+size 1920x1200, offset (100, 150); rotated 90 degrees it has stride 50, size 1200x1920, offset (250, 100), where 250 = 50 x 32 - 150 -
+1200.
 
 #### 12.2.3 Cursor
 
@@ -1731,6 +1794,22 @@ Enable: write the seven registers; set `PLL_ENABLE` in the enable register (PHY 
 `PLL_LOCK` (5 ms). Disable: clear `PLL_ENABLE`, clear `FORCE_EN`, wait for `PLL_LOCK` clear (5 ms). DG2 needs no separate clock
 routing: each PHY has its own PLL.
 
+The ACM PRM ("Port Clock Programming") gives the same order with the hardware's part and the voltage steps in it. Enable: (1) set
+up genlock's reference clock first if genlock is being switched; (2) the hardware puts the lanes in the right P-state; (3) write the
+seven MPLLB registers; (4) if the new rate needs a higher voltage level, run the pre-change DVFS step (12.8.5); (5) set
+`PLL_ENABLE`; (6-8) the hardware raises a transmitter-settings request to the PHY and waits for its acknowledgement; (9) set
+`FORCE_EN`, which keeps the PLL running during lane programming and across a Type-C DP cable disconnect (never before step 5: the
+PLL would start before sampling the dividers); (10) poll `PLL_LOCK`, which mirrors the PHY's MPLLB state; (11) post-change DVFS step.
+Disable: pre-change DVFS step; clear `PLL_ENABLE`; clear `FORCE_EN`; poll `PLL_LOCK` for the PHY's acknowledgement; post-change DVFS
+step. Never change the frequency of an enabled PLL: disable, then enable with the new values. After reset the MPLLB runs at 13.5
+GHz until display software programs it. The PLL power request and the DDI IO power request exist on DG2 for compatibility only:
+their state bits acknowledge at once.
+
+Reference clocks (ACM PRM, "Link Rates Supported"): ports A-D always use the 100 MHz reference; TC1 uses 100 MHz or, in DP-alt mode,
+38.4 MHz. Linux carries only the 100 MHz tables; the 38.4 MHz tables, and the spread-spectrum variant of each 8b/10b rate, are in
+[DisplaySkylakeAndLater.Dg2SnpsPhy.md](DisplaySkylakeAndLater.Dg2SnpsPhy.md). eDP rates R216, R243, R324 and R432 exist on ports
+A-D only. UHBR10 and UHBR13.5 need SSC.
+
 #### 12.4.6 C10/C20 (versions 14-30) and LT (35) PHY PLLs
 
 The PLL lives in the PHY and is programmed over the message bus; the full sequence is 12.6.5 (C10/C20) and 12.6.6 (LT), the tables are
@@ -1959,8 +2038,11 @@ Initialisation of PHY `p` (done at display core init, 7.1, and on resume from DC
    | 1.05 V, dot-0 | 0x00000000 | 0x98FA82DD | 0x89E46DC1 |
    | 1.05 V, dot-1 | 0x00440000 | 0x9A00AB25 | 0x8AE38FF1 |
 
-   Other combinations (including dot-4) have no table entry; the reference driver falls back to the 0.85 V dot-0 row (whether
-   that is right for such parts is unverified).
+   The ICL PRM and the TGL PRM ("Combo PHY Initialization Sequence", "Procmon Reference Values") give exactly these five rows, with
+   the same values, and mark 0.85 V dot-1 "N/A": that combination does not occur on those parts, and neither PRM lists dot-4 (the
+   `PROCESS_INFO` encoding 2) at all. The reference driver falls back to the 0.85 V dot-0 row for any combination without a row. No
+   public table exists for the combo PHYs of Rocket Lake, DG1, Alder Lake or Jasper/Elkhart Lake (where other process corners may be
+   reported); see 19 for the check to make on such a part.
 4. Master PHYs (PHY A always; ADL-S also PHY D; DG1 and Rocket Lake also PHY C): set `COMP_DW8.IREFGEN` (bit 24). The master supplies
    the reference current for its slaves, so it must be initialised first and uninitialised last.
 5. Set `COMP_DW0.COMP_INIT`.
@@ -2034,6 +2116,27 @@ to clear for every PHY that is present: this is the end of the PHY's own calibra
 Per port: the MPLLB (12.4.5), signal levels through `SNPS_PHY_TX_EQ` (12.5.3), and for PSR the lane power state in
 `SNPS_PHY_TX_REQ(lane, phy).LN_DIS_PWR_STATE_PSR` (2 when PSR may power down the lanes, 3 otherwise). Signal-level tables differ for
 eDP, DP and HDMI (BufferTranslations companion).
+
+PHY rules from the ACM PRM ("Synopsys PHY", "Sequences for DisplayPort", "Initialize Sequence"):
+
+- The calibration poll of the display initialisation is the last step of display init (after CD clock, the first DBUF slice and
+  MBUS); it may be skipped for PHYs that will not be used; time-out 25 ms.
+- The PHY drives DP and, as low-voltage AC-coupled signalling, HDMI; the MPLLB is used for both. P0 is the mission-mode power state
+  and P3 the lowest. All TX lanes must be disabled for a PHY mode change, and they pass through P3 at every mode transition. Voltage
+  swing and pre-emphasis may only be changed in P0. Changing the lane count changes which lane is the de-skew primary, so the lanes'
+  reset must be asserted when the lane count changes. The PHY ignores the display engine's reset on TX lanes display does not own.
+- DP enable, step "enable port PLL": for 128b/132b (DP 2.0 UHBR) set `dp2_mode` (PHY shim forwarded-clock mux in DP 2.0 mode) and
+  `dp_shim_div32_clk_sel` (div32 clock) in `SNPS_PHY_MPLLB_DIV`; for every other mode clear both (the Linux UHBR13.5 state sets only
+  `dp2_mode`, see the companion). Then the DDI IO power request (20 µs time-out), transcoder clock select, `TRANS_DP2_CTL` for 128b/132b,
+  `TRANS_DDI_FUNC_CTL`, `DP_TP_CTL` with training pattern 1, then voltage swing (`SNPS_PHY_TX_EQ` per lane) and training as in 12.5.2.
+- TX equalisation tables, including the UHBR presets P0-P15 with the compliance-test variants Linux does not carry, are in
+  [DisplaySkylakeAndLater.Dg2SnpsPhy.md](DisplaySkylakeAndLater.Dg2SnpsPhy.md); the 8b/10b and UHBR V1 values there are identical to
+  the Linux `dg2_snps_trans` and `dg2_snps_trans_uhbr` tables.
+
+`SNPS_PHY_REF_CONTROL` (`REF_RANGE` [31:27]) belongs to the firmware: both the PRM and Linux only read it back. The fields of
+`SNPS_PHY_MPLLB_STATUS`, `SNPS_PHY_AUX_CNFG`, `SNPS_PHY_I2C_CNFG`, `SNPS_PHY_TX_COMMON` and `SNPS_PHY_TYPEC_STATUS` (listed by the
+ACM PRM, used in none of its display sequences, and not defined in the Linux headers) are in the DG2 register volume only, which
+was not obtained; a driver does not need them (19).
 
 #### 12.6.5 C10 and C20 PHYs (versions 14 to 30)
 
@@ -3270,8 +3373,20 @@ CSC enable) on version 10, `PLANE_CTL` bits 30 and 23 on version 9 (12.2). From 
 Each coefficient is 16 bits: bit 15 sign, [14:12] exponent, [11:3] mantissa (bits [2:0] zero). The exponent gives the scale: with
 F = 12, 11, 10, 9, 8, 7 for exponents 3, 2, 1, 0, 7, 6, the magnitude is [11:0] / 2^(F+3), so the ranges are |c| < 0.125, < 0.25,
 < 0.5, < 1.0, < 2.0 and < 4.0. To convert c (|c| < 4): pick the smallest range that holds |c|, compute floor(|c| x 2^(F+3)) + 4
-(rounding), clamp to 0xFFF and clear bits [2:0]. 1.0 is 0x7800. The offsets are written in units of 1/4096 of full scale (16/255 of
-range is 0x100, half scale 0x800); their exact width and sign encoding are not stated in the reference (unverified).
+(rounding), clamp to 0xFFF and clear bits [2:0]. 1.0 is 0x7800.
+
+The pre- and post-offsets (`*_CSC_PREOFF_HI/ME/LO`, `*_CSC_POSTOFF_HI/ME/LO`, the output CSC and plane input CSC copies) are 13-bit
+two's complement values in bits [12:0], in units of 1/4096 of full scale, so the range is -1.0 (0x1000) to +4095/4096 (0x0FFF):
++1/16 (16/255 of range, the limited-range black level) is 0x0100, +1/2 is 0x0800, -1/2 is 0x1800 and -1/16 is 0x1F00. The register
+volumes confirm the layout: each offset dword has [31:13] reserved (must be zero) and [12:0] a two's complement fraction between -1
+and +1 (SKL PRM vol 2c part 1, `CSC_PREOFF`/`CSC_POSTOFF`; ICL PRM vol 2c part 2, `PLANE_INPUT_CSC_PREOFF`/`_POSTOFF` and
+`OUTPUT_CSC_PREOFF`/`_POSTOFF`). The pipe CSC offsets are double-buffered and armed by a write to `CSC_MODE`, the plane input CSC
+offsets by a write to `PLANE_SURF`, both taking effect at the next start of vertical blank. Further sources: the
+Linux plane input CSC writes 0x1800 for the -1/2 chroma pre-offset; the Intel-authored 2018 patch that introduced it ("Enable Plane
+Input CSC for YUV to RGB Conversion") wrote 0x1F00 for the -1/16 luma pre-offset (later replaced by 0 for full-range input, February
+2021), which only a 13-bit two's complement field reads as -1/16 (sign-magnitude would be 0x1100); and an earlier Linux version
+masked the offsets with 0x1FFF. The TGL PRM ("Color Space Conversion") gives the offsets in the same units: post-offsets +1/2, +1/16,
++1/2 for RGB to YUV (high, medium, low channel) and pre-offsets -1/2, -1/16, -1/2 for YUV to RGB.
 
 Constant matrices (coefficients in register order RY, GY, BY, RU, GU, BU, RV, GV, BV):
 
@@ -3437,7 +3552,8 @@ Global registers:
 
 - Repeater present: version 12+ bits 31/30/29/28 for transcoders A/B/C/D; before 12 bits 29/30/28/27/25/26 for DDI A/B/C/D/E/F.
 - M0 select [22:20]: version 12+ 1-4 for transcoders A-D; before 12 2/1/3/4/6/5 for DDI A/B/C/D/E/F. The reference notes that the
-  value for DDI E may be wrong ("Bspec says 5"), so that one is unverified.
+  value for DDI E may be wrong ("Bspec says 5", which would also be F's value); the public register volumes (SKL and ICL vol 2c) leave out the HDCP
+  registers, so DDI E's value is an open gap (19). The repeater-present bits follow the same pattern (E bit 25, F bit 26).
 - Bit 19 V match, 18 SHA-1 complete, 17 SHA-1 ready, 16 SHA-1 busy.
 - [3:1] text mode: 1 = 32 bits of text, 2 = complete hash, 4 = 24 bits of text and 8 of M0, 5 = 16 and 16, 6 = 8 and 24, 7 = 32 bits
   of M0.
@@ -3673,7 +3789,44 @@ Command packets (`DSI_CMD_TXHDR` 0x6B100 + 0x800 x transcoder, `DSI_CMD_TXPYLD` 
   - virtual channel [7:6];
   - data type [5:0].
 - Credit waits poll every 10 µs for 100 µs.
-- Reads (payload receive through `DSI_CMD_RXCTL`) are not implemented by the reference driver (unverified).
+
+Reads from the panel (the reference driver does not implement them; the sequence is from the ICL PRM and TGL PRM, "Data Receipt
+Sequence" and "Performing LP Transactions in Video Mode"):
+
+1. Before the first read, send a Set Maximum Return Packet Size packet (data type 0x37) so the panel never returns more than the
+   host expects. Program the turn-around timeout `DSI_TA_TO`, the peripheral bus-ownership timeout `DSI_LPRX_HOST_TO` and the
+   peripheral response timeout `DSI_PWAIT_TO`, and give the panel's own equivalent timers shorter values than the host's (in video
+   mode the time the panel may own the link must be shorter than the time between sync events). If the panel has no ECC, mask the
+   single- and multi-bit ECC error bits in `DSI_INTR_MASK_REG`; if it has no checksum, mask the checksum error bit.
+2. Queue the read request with the normal command injection above (`DSI_CMD_TXHDR`, read data type, no payload). In video mode it is
+   sent in the next vertical blanking line; setting the vertical blank fence bit (`VBLANK_FENCE`, `DSI_CMD_TXHDR` bit 29) holds it to
+   the start of the next vertical blank. To fetch only an error status, skip this step.
+3. Queue a bus turn-around (BTA) through `DSI_LP_MSG`; this takes a header credit like a command. Commands from `DSI_CMD_TXHDR` and
+   `DSI_LP_MSG` go out in the order written, and in video mode the BTA goes in the vertical blanking line after the read, never the
+   same one. While an LP message runs `DSI_LP_MSG.LPTX_IN_PROGRESS` (bit 17) is set and the register shows the link direction; when it
+   is done the hardware clears the request bit and `LPTX_IN_PROGRESS`.
+4. Wait for `DSI_INTR_IDENT_REG` bit 30 (`DSI_RX_DATA_OR_BTA_TERMINATED`: a response arrived or the BTA ended) or bit 27
+   (`DSI_NON_TE_TRIGGER_RECEIVED`: the panel only acknowledged, it had no data and no error), unmasking them in `DSI_INTR_MASK_REG` to
+   get an interrupt. An Acknowledge and Error Report from the panel lands in the low 16 bits of the identity register (the
+   peripheral error bits [15:0]); after a severe error the panel may send no read response.
+5. Read the response header from `DSI_CMD_RXHDR` and, for a long response, the payload from `DSI_CMD_RXPYLD`, one dword per read.
+   `DSI_CMD_RXCTL` [7:0] gives the number of payload dwords queued; with `READ_UNLOADS_DW` (bit 16) set each read of `RXPYLD` removes the
+   dword from the queue. `RXCTL` bits 15-12 report received unassigned, acknowledge, tear-effect and reset triggers, and bits 11/10
+   report a lost payload or CRC.
+
+Receive and LP-message registers not defined in the Linux headers (ICL PRM vol 2c part 1, "DSI_CMD_RXHDR", "DSI_CMD_RXPYLD",
+"DSI_CMD_RXCTL", "DSI_LP_MSG"; all in power well 1, reset on soft reset):
+
+| Register | DSI transcoder 0 | DSI transcoder 1 | Fields |
+|---|---|---|---|
+| `DSI_CMD_RXHDR` (RO) | 0x6B0E0 | 0x6B8E0 | [31:0] header of the last read response packet; reading it never consumes anything (bit 16 of `RXCTL` does not apply) |
+| `DSI_CMD_RXPYLD` (RO) | 0x6B0E4 | 0x6B8E4 | [31:0] next dword (payload bytes, then the packet CRC) from the head of the 8-dword receive queue; reads as 0 when the queue is empty; the queue is flushed at the start of every BTA |
+| `DSI_LP_MSG` | 0x6B0D8 | 0x6B8D8 | 18 link direction (RO, 1 = reverse: the panel owns the link); 17 LP transmission in progress (RO); 16 in ULPS (RO); 10:9 trigger type (0 reset trigger 01100010b; 1, 2, 3 the codes 01011101b, 00100001b, 10100000b; written lsb first); 8 ULPS type (0 LP-00, 1 LP-11); 2 send trigger message (set, cleared by hardware when sent); **1 bus turn-around request** (set, cleared by hardware); 0 enter ULPS (set) |
+
+The register volume words bit 16 of `DSI_CMD_RXCTL` two ways (its own description: 1 = each payload read unloads a dword; the
+`RXPYLD` description: with the bit set, reads repeat the head dword). Linux never sets it; use the `RXCTL` reading (1 = unload) and
+confirm with the count in `RXCTL` [7:0] dropping after a read. In video mode the hardware sends a requested BTA by itself in the next
+vertical blank line, so `DSI_TA_TO` and `DSI_LPRX_HOST_TO` must let the whole BTA and response fit in one blank line (same source).
 
 Command mode frames: a frame update is started with `DSI_CMD_FRMCTL` (0x6B034 / 0x6B834) bit 31. Bit 29 enables periodic updates.
 TE events arrive in `DSI_INTR_IDENT_REG` bit 31 and as `GEN8_DE_PORT` DSI0/DSI1 TE bits (14).
@@ -3757,7 +3910,7 @@ The VBT can remap a port's AUX channel (8.6).
 | 30 | DONE (write 1 to clear) |
 | 29 | interrupt on done enable |
 | 28 | time-out error (write 1 to clear) |
-| 27:26 | time-out: 0 400 µs, 1 600 µs, 2 800 µs, 3 maximum (the reference uses 3 on version 9+; its length is platform dependent, unverified) |
+| 27:26 | time-out: 0 400 µs, 1 600 µs, 2 800 µs, 3 maximum: 1600 µs on Skylake class (SKL PRM), 4000 µs on Ice Lake, Tiger Lake and DG2 (ICL, TGL, ACM PRMs, "AUX programming sequence"; the SKL and ICL register volumes, `DDI_AUX_CTL`, agree, mark 0 "do not use" on Skylake, drop it from the list on Ice Lake and give 1 as the Ice Lake reset value); the PRMs require at least 600 µs and, from Ice Lake, the maximum so that LTTPR (link-training-tunable PHY repeater) delays fit. The reference uses 3 on version 9+. Later versions: no public value (19) |
 | 25 | receive error (write 1 to clear) |
 | 24:20 | message size: bytes to send; after completion, bytes received |
 | 19 | (14+) AUX power request; 18 power status |
@@ -3792,6 +3945,20 @@ The VBT can remap a port's AUX channel (8.6).
      retries) is in the DisplayPort specification.
 
 Version 9+ eDP PSR uses the AUX registers too (12.11). HDCP 1.4 over DP writes Aksv by sending with AKSV select (12.14).
+
+The PRMs add ("AUX programming sequence"): disable DC5 and DC6 before a transaction on DDI A's AUX channel (version 12+: on any
+channel), because power wells may switch off by themselves while they are allowed. PSR1, PSR2 and GTC use the AUX channel on their
+own. Skylake class (SKL PRM) arbitrates with a hardware mutex while any of them is enabled: write `DDI_AUX_MUTEX` bit 31 (enable)
+without disturbing it if already set, read bit 30 (status), and while it reads 1 wait 500 µs and poll until it reads 0; then run
+the transaction. Afterwards release the mutex by writing bits [31:30] = 11b (keep the mutex function enabled) or 01b (disable it);
+bit 30 is cleared by writing 1. `DDI_AUX_MUTEX` (SKL PRM vol 2c part 1) is at 0x6402C for DDI A (power well 1), 0x6412C, 0x6422C and
+0x6432C for DDI B, C and D (power well 2), that is `DP_AUX_CH_CTL` + 0x1C; reset value 0. Bit 31 enables the mutex; bit 30 is a
+sticky status that a read sets to 1 while the mutex is enabled (so a read returning 0 means this agent now holds it, and 1 that it
+was already held); bits [29:0] are reserved. Linux defines no such register and never takes the mutex. From Ice Lake (ICL and TGL PRMs) there is no mutex step: disable PSR1, PSR2 and GTC on that DDI before a
+transaction. Completion is the AUX-done interrupt or `DDI_AUX_CTL` [31:30] = 01b; on a receive error (bit 25) write 1 to clear it
+and do not read the data registers. The AUX IO power well needs
+600 µs after its request before the first transaction (ACM PRM, "AUX IO Power Enabling"; on DG2 the request has no acknowledgement
+and reads as done at once).
 
 **GMBUS registers.** GMBUS is the hardware I2C master used for DDC (EDID, SCDC, HDCP over HDMI, DP dual-mode adaptors). Its
 registers are in the south display block: base 0xC0000 on PCH platforms and on Broxton/Gemini Lake, which have no PCH. Discrete GPUs
@@ -4341,7 +4508,10 @@ Top-level handler, version 11+ integrated:
 
 Discrete parts (DG1 and later): write `DG1_MSTR_TILE_INTR` = 0, read it; if 0, re-enable and return; write the value back to ack;
 only tile 0 is handled: read `GEN11_GFX_MSTR_IRQ` and write the value back to ack it, then proceed as steps 2-4; finally write
-`DG1_MSTR_TILE_INTR` = bit 31. Version 9-10: write `GEN8_MASTER_IRQ` = 0, read it, service GT and then the display sources indicated
+`DG1_MSTR_TILE_INTR` = bit 31. Handling tile 0 alone is complete for the display: the display engine, its MMIO, its pcode mailbox
+and its buffers (DSB, framebuffers in local memory) belong to the root tile, and no part that has a display has more than one tile
+(in `xe_pci.c` the only device with a remote tile, Ponte Vecchio, has no display; ATS-M has none either). Version 9-10: write
+`GEN8_MASTER_IRQ` = 0, read it, service GT and then the display sources indicated
 by bits [23:16], write bit 31 back.
 
 Display service order (all versions): DE_MISC, DE_HPD (11+), DE_PORT, each pipe whose bit is set, then DE_PCH. For each, read IIR,
@@ -4639,8 +4809,42 @@ Allowed mask and maximum per platform:
 
 Levels: 1 = DC5, 2 = DC6, 3 = DC3CO + DC5, 4 = DC3CO + DC6. DC9 is always allowed where it exists. The Linux driver uses DC3CO only on
 version 35 (the CMTG of 12.12 keeps eDP timing while in DC3CO): its DC3CO support check requires display version 35 or later. On
-12-13 the level-4 default puts DC3CO in the allowed mask, but the driver never selects it as the target. Whether those parts enter
-DC3CO correctly is not documented in the sources (unverified).
+12-13 the level-4 default puts DC3CO in the allowed mask, but the driver never selects it as the target.
+
+The TGL PRM ("eDP Sequences for Display C3 Clock Off") documents DC3CO on version 12 (Tiger Lake) as a supported state:
+
+- In DC3CO the hardware turns off the CD clock PLL, DBUF power and panel fitter power while PSR2 is idle between frame updates, and
+  runs the CD clock from a slower SoC clock so that registers stay reachable. It enters when software allows it and PSR2 is idle,
+  and leaves when software disallows it or PSR2 must send an update. It is driven by the DMC program, which must be loaded first
+  and is lost on DC9, cold boot, warm reset, function level reset and suspend/hibernate.
+- Requirements: eDP only, on pipe A with DDI A (pipe A with DDI B does not work); audio codec idle and disabled; every external
+  output and the WD transcoders disabled; backlight not driven from the display utility pin (the south display PWM is fine); PSR2 with
+  deep sleep disabled (`PSR2_CTL` idle frames = 0); DC5 and DC6 not allowed at the same time. Software chooses between DC3CO and
+  DC5/DC6 from the flip rate: DC5/DC6 save more but need several idle frames in a row (typically 4) for PSR2 deep sleep, which video
+  playback does not give.
+- Allow: (1) load the DMC (8.4) if it is not loaded; (2) set `DC_STATE_EN` [1:0] = 0 (DC states off), disable PSR2, set its idle
+  frames to 0, re-enable PSR2; (3) program `TRANS_EXITLINE` (0x60018 + transcoder offset): `EXITLINE_ENABLE` bit 31 and in [12:0] the
+  early-exit line = ceil(200 µs / line time) + 1, where 200 µs covers polling, firmware run time, DBUF power-up, PLL lock and margin;
+  (4) set the "Display Clock Off Enable" bit of `DC_STATE_EN`.
+- Disallow: (1) write 0 to the DC3CO status bit (`DC_STATE_EN` bit 29); (2) clear "Display Clock Off Enable"; (3) wait the exit time
+  (200 µs) before touching PLLs or DBUF; (4) disable PSR2, restore its idle frames, and re-enable it if it is still wanted.
+- Disallow DC3CO before any mode set, AUX transaction, PLL or DBUF programming, and allow it again afterwards.
+
+The PRM names the DC3CO enable as a bit of its own ("Display Clock Off Enable"), separate from the "Dynamic DC State Enable" field
+[1:0], and its position is in the Tiger Lake register volume only. The ICL register volume (vol 2c part 1, `DC_STATE_EN`) lists
+[1:0] with values 0-2 only, bit 3 DC9 allow, bit 31 "mode set in progress" (gates DMC start requests while software sets a mode) and
+bits 4, 8, 9 as hardware-owned; mainline Linux encodes DC3CO as value 3 in [1:0] and uses it on version 35 only. Which encoding a
+version 12-13 part expects is (unverified); whether a given part and DMC firmware reach DC3CO with this sequence can only be seen on
+hardware; the check is in 19.
+
+What the TGL PRM ("Sequences for Display C5 and C6") states about DC5 and DC6 beyond the above: in DC5 the hardware switches off
+power wells and PLLs and saves their registers; it is entered when allowed, only the permitted wells are on (PG3 and above must be
+off, the DMC refuses entry otherwise) and all pipes are off or the remaining low-power pipe is in PSR. DC6 additionally removes power
+and needs the power controller's agreement; it is required for S0ix. The pipe 3D LUT contents are lost in DC5 and DC6. Port A's
+combo PHY programming survives DC6; the other combo PHYs may lose theirs, so after leaving DC6 re-run their initialisation (12.6.1)
+and re-enable their AUX IO power before using them. Never switch directly between "up to DC5" and "up to DC6": go through "disabled"
+and reload the DMC program in between. MMIO accesses are slower while DC5/DC6 are allowed, so disallow them around a batch of
+register writes. DC5 and DC6 are not supported while a MIPI DSI output is enabled.
 
 Choosing the target: the deepest allowed of DC6, DC5, DC3CO, none (in that order). DC3CO instead of DC6 when: exactly one pipe is active,
 it drives eDP, the pipe/port pair is A/A or B/B (version 35) or both are A or B (other versions), it is not part of a joiner, PSR2 deep
@@ -4697,6 +4901,15 @@ Hot-plug while runtime suspended: hot-plug interrupts are not reliable once the 
 system with PME, the reference driver switches every hot-plug-capable connector to polling (every 10 s) at runtime suspend and back
 to interrupts at runtime resume. On runtime suspend it also tells the OpRegion firmware that the adapter is in state "D1" (which
 current firmware reads as "runtime suspended", 8.6).
+
+The TGL PRM ("Hot Plug Detection", "Resets and Power States", "Type-C" connect and disconnect flows) states: hot-plug interrupts can be
+missed across cold boot, warm reset, S3/S4, DC9, function level reset and the hand-over from the GOP/VBIOS; after any of them enable
+`HOTPLUG_CTL` and the interrupt registers first, then read the live state of every port (for Type-C ports `PORT_TX_DFLEXDPPMS`,
+`PORT_TX_DFLEXDPCSSS` and `PORT_TX_DFLEXDPSP`) and process any connect or disconnect that was missed, unless a real interrupt arrives
+for that port meanwhile. Before entering DC9, D3, S3, S4 or S5 (or unloading), software must abort a Type-C connect in progress and
+give an "early disconnect" for every connected Type-C port, because it cannot answer the Type-C subsystem during those states; the
+connect flow is run again after the state is left. No PRM says whether a south-display (PCH) hot-plug event raises PME from D3, so
+polling (or the live-state check on runtime resume) is the documented safe behaviour; see 19 for the hardware check.
 
 ### 15.4 PM demand (version 14 and later)
 
@@ -5003,38 +5216,86 @@ this is tested on hardware (HIL machine) or against register traces.
 
 ## 19. Open gaps
 
-Not covered by this document:
+Not covered by this document (scope):
 
 - Pre-Skylake display engines: see [DisplayLegacy.md](DisplayLegacy.md).
 - Display versions after 35 and any parts not in the 1.2 tables.
-- The DMC firmware's internal behaviour (what it saves and restores, its event handler programs); only the driver-visible protocol is
-  described (8, 15.2).
-- Multi-tile discrete parts: the interrupt path handles tile 0 only; other tiles are not described.
-- DG2's and Battlemage's Synopsys/LT PHY vendor programming beyond the tables in the companions.
-- Intel's Bspec (the hardware specification) was not available; every fact comes from the Mesa and Linux sources named in section 2.
-  Register fields that the reference driver does not use are not described.
-- The CMTG is described only to the extent the reference driver uses it (version 35 eDP).
+- The CMTG beyond what the reference driver uses (version 35 eDP): no public specification covers version 35.
 
-Marked unverified in the text:
+Not needed by a driver (hardware internal):
 
-- Whether Jasper/Elkhart Lake have a DMC firmware file of their own (8.2).
-- Whether the DMC payload is authenticated on the parts named in 8.3.
-- Whether the remapped stride with 90/270 rotation is a hardware requirement (9.3).
-- Combo PHY process-monitor values for voltage/process combinations that have no table row (dot-4 and others); the reference falls
-  back to the 0.85 V dot-0 row (12.6.1).
-- Exact width and sign encoding of the CSC offset fields (12.13.2).
-- The `HDCP_REP_CTL` M0 select value for DDI E before version 12, which the reference says may differ from the specification
-  (12.14.1).
-- MIPI DSI reads through `DSI_CMD_RXCTL` (12.15.1): the reference driver does not implement them.
-- The length of the "maximum" AUX time-out setting on each platform (12.16.1).
-- Battlemage `CHICKEN_MISC_2` programming at display initialisation: bit 27 set, or bit 27 cleared and bit 0 set as the reference
-  literally does (7.1 step 12).
-- Whether display versions 12-13 enter DC3CO correctly: the bit is in their allowed mask, but the reference driver never selects it
-  (its DC3CO support check needs version 35) (15.2).
-- LSPCON chips other than the MCA and Parade parts, and LSPCON infoframe read-back of the frame contents (12.5.7): the reference
-  rejects other vendors and does not read the AVI frame back.
-- Whether hot-plug wakes every PCH from runtime D3 (15.3).
-- Scan-line offset values on Battlemage-class discrete parts other than the version rule given in 12.1.3 come from the reference
-  driver's platform check, not from a specification.
+- The DMC firmware's internal programs. What the DMC does is described from the driver's side and from the TGL PRM (which states
+  that DC5/DC6 power off wells and PLLs and save and restore their registers, that the 3D LUT is lost and which PHY state survives,
+  15.2). Which registers its save lists contain and what its event handlers execute is inside the firmware images; a driver only
+  loads the image (8.4) and follows the rules of 15.2, so it does not need them.
+- The fields of `SNPS_PHY_MPLLB_STATUS`, `SNPS_PHY_AUX_CNFG`, `SNPS_PHY_I2C_CNFG`, `SNPS_PHY_TX_COMMON` and `SNPS_PHY_TYPEC_STATUS`
+  (DG2, 12.6.4): the ACM PRM lists the registers but uses them in none of its display sequences and Linux never touches them; PLL lock
+  is read from `PLL_LOCK` in the port PLL enable register. They are defined only in the DG2 register volume, which could not be
+  obtained.
+
+Sources used and their limits: Intel's public PRM display volumes for Skylake, Ice Lake, Tiger Lake and DG2, and the Skylake and Ice
+Lake register volumes, were used (section 2). They settled the `DDI_AUX_MUTEX` layout (12.16.1), the MIPI DSI receive registers and
+BTA bit (12.15.1), the CSC offset width (12.13.2) and the Ice Lake AUX time-out encoding. The Tiger Lake register volume (Intel's
+forum copy now returns 404) and the DG1 and DG2 register volumes (the `xorg.freedesktop.org` mirror refuses automated fetches) were
+not obtained. No public PRM exists for Alder Lake, Meteor Lake, Lunar Lake, Battlemage or later; facts for those come from Linux
+only.
+
+Open, no public source (each with the hardware check that would settle it):
+
+- `HDCP_REP_CTL` M0 select value for DDI E before version 12 (12.14.1): Linux uses 6 with a note that the specification says 5.
+  The public register volumes (SKL and ICL vol 2c) omit every HDCP register, so no public document settles it. On hardware:
+  authenticate a repeater on DDI E of a Skylake-class part with the value 6, then 5; with the wrong M0 select the SHA-1 V'
+  comparison (`HDCP_REP_CTL` bit 19, V match) fails.
+- DC3CO enable bit on display version 12 (15.2): the TGL PRM sequence sets a "Display Clock Off Enable" bit of `DC_STATE_EN` whose
+  position is in the Tiger Lake register volume only (the ICL volume predates DC3CO); mainline Linux encodes DC3CO as 3 in [1:0].
+  On a Tiger Lake laptop: follow the 15.2 allow sequence with value 3 in [1:0] and read `DC_STATE_EN` back after the rewrite loop
+  of 15.2; a value the hardware does not keep, or DC3CO status (bit 29) never set with PSR2 idle, rules that encoding out.
+- AUX time-out "maximum" (setting 3) on display versions 13 (Alder Lake) and 14 and later (12.16.1): 1600 µs on Skylake class and
+  4000 µs on Ice Lake, Tiger Lake and DG2 are documented; for later versions no public value exists. On hardware: issue an AUX read
+  to a port with nothing connected and time from `SEND_BUSY` to the time-out error bit with the free-running timestamp counter
+  (`IVB_TIMESTAMP_CTR`, 12.1.3).
+- Battlemage `CHICKEN_MISC_2` at display initialisation (7.1 step 12): Linux clears bit 27 and sets bit 0, which contradicts the
+  bit's name and the patch title. On a Battlemage card: read 0x42084 after the GOP has run (the firmware's choice is a hint), then
+  run a three-plane plus cursor scan-out at the highest DBUF load with each setting (bit 27 set; bit 27 clear) and count FIFO
+  underruns (15.6); keep the setting that gives none.
+- POT stride remap for DPT framebuffers (9.3): Linux states it as an Alder Lake-P hardware need (minimum 8 tiles) and applies it to
+  every version 14+ part; no specification says so for any of them (the ACM PRM's DPT rules do not mention it). On an Alder Lake-P
+  and a Meteor Lake part: scan out a Tile 4 framebuffer through a DPT with a non-power-of-two stride (for example 30 tiles) and
+  compare the CRC with the remapped layout; corruption or underruns on the non-power-of-two layout confirm the requirement.
+- Combo PHY process-monitor values for process corners without a table row (12.6.1): the ICL and TGL PRMs list five rows and mark
+  0.85 V dot-1 as not applicable; the ICL register volume (`PORT_COMP_DW3`) defines dot-4 (process 2) but no PRM gives values for it,
+  and no public table exists for Rocket Lake, DG1, Alder Lake or Jasper/Elkhart Lake. On each such part, read `PORT_COMP_DW3`
+  [28:24] for every combo PHY and record the voltage and process found; if any part reports dot-4 or 0.85 V dot-1, the fallback to
+  the 0.85 V dot-0 row is in use there and its HBR3/HBR2 eye margin should be checked against a part with a table row.
+- LSPCON chips other than the MegaChips MCA and Parade parts (12.5.7): Linux refuses other vendors, and no other open driver
+  supports one. On a board with another LSPCON: read the DPCD branch device OUI (0x500-0x502) to identify it and test whether the
+  vendor-neutral DP dual-mode LSPCON mode register (I2C address 0x40, offset 0x40/0x41) switches it to PCON mode.
+- LSPCON AVI infoframe read-back (12.5.7): the reference driver writes the frame but never reads it back; no source documents a
+  read-back path. A driver does not need it to drive the output.
+- Scan-line counter offset on discrete Battlemage-class parts (12.1.3): the offset of 1 comes from the Linux platform check; the PRMs
+  list `PIPE_SCANLINE` without the offset rule. On a Battlemage card: enable the scan-line compare interrupt (`PIPE_SCANLINECOMP`) for
+  line vblank_start - 1 and read `PIPEDSL` in the handler; the difference from the expected value gives the offset, for HDMI and DP
+  outputs separately.
+
+Needs a hardware test (a source documents the expected behaviour):
+
+- DC3CO on display versions 12-13 (15.2): the TGL PRM documents the requirements and the allow/disallow sequence; Linux does not use
+  it below version 35. On a Tiger Lake laptop with a PSR2 eDP panel and the DMC loaded: follow the 15.2 sequence with a slowly
+  blinking cursor as the only update, and check `DC_STATE_EN` bit 29 (DC3CO status) and the PSR2 status; then repeat with pipe A on
+  DDI B to see the documented failure.
+- Hot-plug while the device is in D3 (15.3): the TGL PRM says interrupts can be missed across cold boot, warm reset, S3/S4, DC9,
+  function level reset and the firmware hand-over, gives the live-state recovery sequence, and requires an early disconnect of
+  Type-C ports before D3; it does not say whether a south-display hot-plug raises PME. On one part of each south display generation
+  in 1.5: runtime-suspend with interrupts enabled and PME armed, plug an HDMI monitor into a legacy port, and see whether the device
+  wakes; in either case the live-state check after runtime resume must find the connection.
+- `DSI_CMD_RXCTL` bit 16 ("read unloads dword", 12.15.1): the ICL register volume describes it two opposite ways; issue a long DCS
+  read and compare `RXCTL` [7:0] before and after one `DSI_CMD_RXPYLD` read with the bit set.
+- DG2 PLL tables Linux does not carry (12.4.5, the Dg2SnpsPhy companion): the 38.4 MHz reference tables for TC1 in DP-alt mode and the
+  spread-spectrum variants of the 8b/10b rates are from the ACM PRM only. Lock and link-train TC1 in DP-alt mode with them on an Arc
+  A-series card whose TC1 is wired to USB-C.
+- DG2 UHBR13.5 `dp_shim_div32_clk_sel` (Dg2SnpsPhy companion): the PRM requires it for every 128b/132b rate, Linux leaves it clear
+  for UHBR13.5. Train a UHBR13.5 link with each setting and compare link status and symbol errors.
+- DG2 PHY naming: Linux calls the TC1 port's PHY "E" in some places and "F" in others (12.6.4); the ACM PRM names the port TC1 and
+  gives no PHY letter. This affects only names, not offsets.
 
 Nothing in this document has been tested on hardware by the TheoryCraftOS project yet.

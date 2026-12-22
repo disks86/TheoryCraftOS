@@ -93,7 +93,24 @@ All facts come from reading these files; nothing was measured on hardware.
   - `hdmi/`: `hdmi.c`, `hdmi_bridge.c`, `hdmi_hpd.c`, `hdmi_i2c.c`, `hdmi_audio.c`, `hdmi_hdcp.c`, `hdmi_phy*.c`, `hdmi_pll_8960.c`.
   - `dp/`: `dp_ctrl.c`, `dp_link.c`, `dp_aux.c`, `dp_panel.c`, `dp_display.c`, `dp_audio.c`, `dp_utils.c`, `dp_reg.h`.
   - `registers/display/*.xml` (mdss, mdp4, mdp5, dsi, dsi_phy_*, hdmi, edp, sfpb), used for the register companions.
-  - `include/drm/display/drm_dp.h` for the DPCD constants used during link training.
+  - `include/drm/display/drm_dp.h` for the DPCD constants used during link training; `drivers/gpu/drm/i915/display/
+    intel_dp_link_training.c` and `drivers/gpu/drm/nouveau/nvkm/engine/disp/dp.c` for the LTTPR training order (12.7.3).
+  - `drivers/clk/qcom/mmcc-msm8960.c` (MDP4 core clock table).
+  - `drivers/phy/qualcomm/`: `phy-qcom-qmp-combo.c`, `phy-qcom-edp.c`, `phy-qcom-qmp-common.h`, `phy-qcom-qmp-*.h` (DP and eDP PHY,
+    tables in the DpPhy companion); `drivers/clk/clk-divider.c` (generic divider rate selection, Algorithms companion 2.1).
+- Downstream Qualcomm display driver ("SDE"), two trees cloned from CodeLinaro
+  `clo/la/platform/vendor/opensource/display-drivers` (marked "downstream" or "SRC1"/"SRC2" in the text):
+  - SRC1: commit cfc9b7fd (2020, SM8250 era): `msm/sde/sde_plane.c` (pixel extension, QoS), `msm/sde/sde_hw_sspp.c`,
+    `msm/sde/sde_hwio.h`, `msm/sde/sde_hw_color_processing_v1_7.c` (PCC), `msm/sde/sde_hw_catalog.c`, `pll/dsi_pll_20nm.c`,
+    `pll/dsi_20nm_pll_util.c` (20 nm DSI PLL), `pll/hdmi_pll_28hpm.c` (MSM8974 HDMI PLL), `msm/dp/dp_catalog.c`,
+    `msm/sde_hdcp_1x.c`, `msm/sde_hdcp_2x.c`.
+  - SRC2: branch `display-kernel.lnx.12.5.r27-rel`, commit 7bb6d566: `msm/sde/sde_hw_sspp.c/.h` (scaler version, UBWC, QoS
+    fields), `msm/sde/sde_vbif.c`, `msm/sde/sde_formats.c`, `msm/dsi/dsi_ctrl.c`, `dsi_ctrl_hw_cmn.c`, `dsi_phy_hw_v4_0.c`,
+    `dsi_phy_hw_v5_0.c`, `dsi_phy_hw_v7_2.c`, `dsi_phy_timing_v4_0.c`, `dsi_phy_timing_calc.c`, `msm/dp/dp_ctrl.c`,
+    `dp_catalog.c`, `dp_panel.c`, `dp_display.c`, `dp_reg.h` (MST, DSC over DP, LTTPR mode), `msm/sde_hdcp_1x.c`.
+- Android kernel `kernel/msm`, branch `android-msm-mako-3.4-kitkat-mr1` (android.googlesource.com), `arch/arm/mach-msm/`:
+  `board-8960-display.c`, `board-8064-display.c`, `board-8930-display.c`, `clock-8960.c`, `clock-8x60.c` (MDP4 core clock limits);
+  cross-checked against the same files, plus `board-msm8x60.c`, in a LineageOS msm 3.4 tree (branch `cm-14.1`, commit 1eec0b48).
 - Mesa, commit 3a97c266: Mesa has no display driver for these blocks. `src/freedreno/fdl/fd6_layout.c` defines the UBWC surface layout
   that the SSPP fetches; it is described in [AdrenoA6xx.md](AdrenoA6xx.md) section 9.4.
 
@@ -178,7 +195,7 @@ the wrapper's interrupt domain, see section 14). See section 14 for the register
 | MDSS wrapper | `iface` (AHB), `bus` (AXI), `vsync`; on newer SoCs only `iface`, `bus`, `core` |
 | DPU | `bus`, `iface`, `core` (MDP core clock, scaled by OPP), `lut`, `vsync`, `rot`; set per SoC in the device tree |
 | MDP5 | `bus`, `iface`, `core`, `vsync` (all required); `lut`, `tbu`, `tbu_rt` optional |
-| MDP4 | `core_clk` (266.667 MHz on APQ8064, 200 MHz on others per a Linux comment), `iface_clk`, `bus_clk`, `lut_clk` (rev >= 2), `lcdc_clk` (from the LVDS PLL) |
+| MDP4 | `core_clk`, `iface_clk`, `bus_clk`, `lut_clk` (rev >= 2), `lcdc_clk` (from the LVDS PLL). Maximum core clock (Android `kernel/msm` 3.4, `arch/arm/mach-msm`; two limits, the display board file's `mdp_max_clk` and the clock driver's `fmax` per voltage level LOW / NOMINAL / HIGH): APQ8064 board 266.667 MHz, clock LOW 128 / NOMINAL 266.667; MSM8960 board 200 MHz, clock LOW 96 / NOMINAL 200; MSM8960AB board 200 MHz (`board-8960-display.c` has one value for both), although its clock driver raises `fmax` to LOW 128 / NOMINAL 266.667 with its own rate table; MSM8930 board 200 MHz, clock as MSM8960; MSM8x60 board 200 MHz (`board-msm8x60.c`), clock LOW 85.33 / NOMINAL 200 / HIGH 228.571. A driver should use the board value. Linux's MSM8960 MMCC table (`mmcc-msm8960.c`) offers rates up to 266.667 MHz for every SoC, so the per-SoC cap must come from this list |
 | DSI v2 | `core_mmss`, `iface`, `bus`, plus `byte`, `pixel`, `esc`, `src` |
 | DSI 6G v1.x | `mdp_core`, `iface`, `bus`, `core_mmss` (subset per SoC), plus `byte`, `pixel`, `core` (escape), and `byte_intf` from v2.0 |
 | DSI 6G >= 2.9 | as v2, plus `byte_src` and `pixel_src`, re-parented at runtime to the PHY PLL outputs |
@@ -416,7 +433,15 @@ UBWC_STATIC_CTRL (written for non-linear formats; `hbb = highest_bank_bit - 13`,
 | 3.0 | `BIT(30) \| swizzle \| hbb << 4` |
 | 4.0, 4.3 | RGB: `BIT(30)`; YUV: 0 |
 | 5.0, 6.0 | RGB: `BIT(30)`, plus `BIT(31)` when not a 10-bit (DX) format; YUV: 0 |
-| > 6.0 | not supported by Linux (unverified) |
+| > 6.0 | Linux has no case and leaves the register unwritten; the downstream driver uses its 5.0 rule (below) for every encoder version with major >= 5 |
+
+The downstream driver (SRC2 `sde_hw_sspp.c`, `sde_hw_sspp_setup_ubwc`) agrees with Linux up to UBWC 4.0 and differs from 4.3 on:
+for 4.3 and every version with major >= 5 it writes `BIT(30)` for RGB (0 for YUV) plus a lossy-compression field [17:16]: 3 for
+the 2:1 lossy UBWC formats, 1 for the 8:5 lossy formats, 0 for lossless. It never sets `BIT(31)` on 5.x/6.x, where Linux sets it for
+8-bit formats. Mainline Linux follows its own rule above (it has no lossy UBWC formats). On SSPPs with UBWC statistics, rectangle 1
+has its own UBWC_STATIC_CTRL at SSPP + 0x1c0 and UBWC_ERROR_STATUS at + 0x1c8 (downstream; rectangle 0 keeps 0x44 / 0x138).
+Downstream also always sets FETCH_CONFIG bit 10 (automatic software-interface mode; a compile-time constant in SRC2, so on
+every target), and on UBWC 3.0 sets `BIT(30)` only when constant colour is enabled, where Linux sets it unconditionally.
 
 After writing the format, clear UBWC_ERROR_STATUS by writing `BIT(31)`.
 
@@ -425,8 +450,19 @@ After writing the format, clear UBWC_ERROR_STATUS by writing `BIT(31)`.
 A DMA or VIG pipe with SmartDMA can fetch two rectangles. MULTIRECT_OPMODE: bit 0 rectangle 0 in use, bit 1 rectangle 1 in use
 (each is ORed in when that rectangle is programmed; write 0 for a single-rectangle pipe), bit 2 time-multiplexed (otherwise
 parallel). Rectangle 0 uses SRC0/SRC2 addresses and the low 16 bits of the strides,
-rectangle 1 uses SRC1/SRC3 and the high 16 bits. Parallel fetch requires the two rectangles not to overlap horizontally;
-time-multiplexed fetch requires them not to overlap vertically (exact constraints of the resource manager unverified).
+rectangle 1 uses SRC1/SRC3 and the high 16 bits.
+
+Constraints Linux applies before sharing one SSPP between two rectangles (`dpu_plane.c`, `dpu_plane_is_multirect_capable`,
+`dpu_plane_try_multirect_parallel`, `dpu_plane_try_multirect_shared`):
+
+1. Both rectangles: no scaling (source size equals destination size), no 90° rotation, RGB format (no YUV), and the SSPP has the
+   SmartDMA v1 or v2 feature. The scaler, when present, belongs to rectangle 0 only.
+2. Parallel mode additionally needs, for UBWC formats, a source width of at most half the SSPP's maximum line width, and the two
+   destination rectangles must not overlap horizontally (`x1` of one >= `x2` of the other).
+3. Otherwise time-multiplexed mode is used when the destination rectangles are separated vertically by at least twice the
+   tallest UBWC tile height of the two formats (1 line for linear formats): `y1` of one >= `y2` of the other + 2 * tile height.
+4. If neither holds, the planes need separate SSPPs. A plane wider than the maximum line width is split over the two rectangles of
+   one SSPP in parallel mode (rectangle 0 left half, rectangle 1 right half) under rule 1 and 2.
 
 #### 5.6.2 DPU 13 SSPP layout
 
@@ -459,7 +495,33 @@ For each of the three register groups (C0 = plane 0 at 0x100, C1C2 = chroma plan
 
 Linux never extends: it writes LR = 0 and TB = 0 for every group, and REQ_PIXELS = `h << 16 | w` where `w`/`h` are the source
 rectangle size, divided by the horizontal/vertical chroma subsampling factor for the C1C2 group. (Linux writes the C3 `_TB`
-register with the C3 `_LR` value; with the all-zero values used this makes no difference.)
+register with the C3 `_LR` value; with the all-zero values used this makes no difference.) The downstream driver (SRC1
+`sde_plane.c`, `_sde_plane_setup_scaler3`) does the same for QSEED3/3LITE/4 pipes: zero extension, REQ_PIXELS = plane source size.
+
+Non-zero extension, QSEED2 pipes (MDP5 and DPU 1.x VIG). The downstream default algorithm (SRC1 `sde_plane.c`,
+`_sde_plane_setup_pixel_ext`) computes, per plane and per direction, with 21-bit phase steps (`PHASE_STEP_SHIFT` 21,
+`PHASE_RESIDUAL` 15):
+
+1. `dsrc` is the decimated luma source size, `ceil(src / 2^decimation)`. The luma (and alpha) phase step is
+   `(dsrc << 21) / dst`; the chroma step is that step divided by the chroma subsampling factor (the subsampling is taken as 1 in
+   a direction that is decimated). After the steps are computed, a horizontal `dsrc` of a YUV format is rounded down to even.
+   Per plane, `psrc` is `dsrc` divided by the plane's subsampling factor (chroma planes only).
+2. `caf` = `1 << 21` for the luma plane of a YUV format whose luma filter is the CA filter, else 0 (never for the other planes).
+3. Scale class: horizontally it compares the undecimated source width with `dst`; vertically it compares the plane's `psrc` with
+   `dst`. Edges as signed values: unity (`src == dst`) on an RGB format: both 0. Upscale (`dst >= src`, which includes equal
+   sizes on a YUV format): left/top `edge1 = (1 << 15) - caf`; right/bottom
+   `edge2 = -((1 << 15) + (dst - 1) * step - (psrc - 1) * 2^21 + caf)`. Downscale: `edge1 = 0`;
+   `edge2 = -((dst - 1) * step - (psrc - 1) * 2^21 + step)`.
+4. Convert each edge to pixels: `edge >= 0` gives `-(edge >> 21)`; `edge < 0` gives `ceil(-edge / 2^21)`.
+5. A result >= 0 goes into the repeat field, a negative result into the fetch field (as a signed byte); the other field is 0.
+6. REQ_PIXELS = `(roi_h + top + bottom) << 16 | (roi_w + left + right)` with the signed counts, where `roi_w`/`roi_h` are the
+   plane's `psrc` in each direction. The C3 (alpha) group uses plane 3's values; downstream, like Linux, writes C3 `_TB` with the
+   C3 `_LR` value (SRC1 `sde_hw_sspp.c`, `sde_hw_sspp_setup_pe_config`).
+
+QSEED2 filter choice in the same code: YUV sources use the CA filter for luma and bilinear (upscale) or PCMN (downscale) for
+chroma; RGB sources use bilinear/PCMN for component 0 and nearest-neighbour for components 1 and 2 (filter codes NEAREST 0,
+BIL 1, PCMN 2, CA 3; SCALE_CONFIG horizontal filters at bits 8/12/16 with enable bit 0, vertical at 10/14/18 with enable bit 1).
+The algorithm has not been exercised against hardware (see the hardware-test list in section 19).
 
 ### 5.7 QSEED3 / QSEED3LITE / QSEED4 scaler (offsets from the scaler base)
 
@@ -490,9 +552,37 @@ pixel extension: no repeat or extra fetch (LR = TB = 0); REQ_PIXELS = plane heig
 The catalog stores the scaler version as `major << 16 | minor` (1.2 = 0x10002 on MSM8998/SDM845-class, 1.3, 1.4, 2.4, 3.0 to 3.4,
 and 3.5 on DPU 13) while the comparisons above use the hardware register encoding. As a result Linux in practice: never takes the
 QSEED3 1.2 path (6-bit PHASE_INIT at 0x00c), always writes the four 21-bit phase-init registers at 0x090..0x09c (all zero by
-default), always uses the QSEED4 vertical preload of 2, and puts the alpha filter in [30:29]. Which behaviour the 1.2 hardware
-actually needs is (unverified), see section 19. When the scaler is not enabled, OP_MODE is still written with bit 14 (8-bit
-source) and the alpha bits.
+default), always uses the QSEED4 vertical preload of 2, and puts the alpha filter in [30:29]. When the scaler is not enabled,
+OP_MODE is still written with bit 14 (8-bit source) and the alpha bits.
+
+The downstream driver settles which encoding the checks need. SRC1 (`sde_hw_sspp.c`, `_sde_hw_sspp_get_scaler3_ver`, and
+`sde_hw_util.c`, `sde_hw_get_scaler3_ver`) reads HW_VERSION (scaler + 0x000) once when the pipe is initialised and compares that
+register value, not a catalog value. SRC2 (`sde_hw_sspp.c` pipe init, `sde_hw_catalog.c`) no longer reads the register: it takes
+the value from the device-tree property `qcom,sde-qseed-scalar-version`, written in the same register encoding (its catalog
+names 0x3005 as QSEED 3.5). Both use the same thresholds (`sde_hw_util.c`: 0x2004 QSEED3LITE, 0x3000 QSEED4). So the register
+holds 0x1002 on QSEED3 1.2 hardware, and the rules are: register value 0x1002 uses the 6-bit
+PHASE_INIT at 0x00c and the alpha filter in bit 30; any other value uses the 21-bit phase-init registers at 0x090..0x09c and the
+alpha filter in [30:29]; values below 0x2004 use the QSEED3 LUT layout below; values below 0x3000 preload vertical 3 / horizontal
+4, QSEED4 (0x3000 and up) vertical 2 / horizontal 4. OP_MODE bit 13 disables dynamic expansion, bit 5 enables corner detection and bit 6 the 45-degree direction filter (both only
+with bit 4); downstream sets all three only when the user-space scaler configuration asks, so they are 0 by default. A driver
+should therefore read HW_VERSION rather than trust the catalog encoding; Linux's catalog comparison reaches the right answer
+only for QSEED4.
+
+Coefficient LUTs (downstream, `sde_hwio.h` and `sde_hw_util.c`; Linux never loads them and relies on the reset contents):
+
+- QSEED3 (version < 0x2004): LUT base scaler + 0x100. Five filter groups of four regions, each region `{count, offset}`, each count
+  unit four 32-bit words: directional {18, 0x000}, {12, 0x120}, {12, 0x1e0}, {8, 0x2a0}; Y circular {6, 0x320}, {3, 0x3e0},
+  {3, 0x440}, {3, 0x4a0}; UV circular {6, 0x500}, {3, 0x5c0}, {3, 0x620}, {3, 0x680}; Y separable {6, 0x380}, {3, 0x410},
+  {3, 0x470}, {3, 0x4d0}; UV separable {6, 0x560}, {3, 0x5f0}, {3, 0x650}, {3, 0x6b0}. A directional LUT is 200 words, circular and
+  separable LUTs 60 words each, 9 circular and 10 separable LUT sets selectable.
+- QSEED3LITE: two separable filters at LUT base 0x100 + 0x000 (Y) and 0x100 + 0x200 (UV), 33 words each, 10 sets;
+  DIR_FILTER_WEIGHT at scaler + 0x060 (low 8 bits).
+- After writing, toggle the LUT swap bit (scaler + 0x04c bit 0) so the new bank is used at the next frame.
+
+Detail-enhancer packing (downstream): SHARPEN level 1 [8:0], level 2 [24:16]; SHARPEN_CTL limit [12:9], precision shift [15:13],
+clip [18:16], blend [23:20]; SHAPE_CTL quiet threshold [7:0], die-out [25:16]; THRESHOLD low [9:0], high [25:16]; ADJUST_DATA_0/1/2
+three 10-bit values at bits 0, 10, 20. The coefficient and detail-enhancer values themselves are produced by Qualcomm's closed
+user-space colour library and are not in any source (section 19).
 
 QSEED2 (MDP5 and DPU 1.x VIG): phase steps are 21-bit fractions (unity `1 << 21`, maximum downscale 31, the register is 26 bits);
 SCALE_CONFIG enables X and Y scaling with filters per component (bilinear when upscaling or equal, PCMN when downscaling; YUV
@@ -691,7 +781,46 @@ count [13:12], bpp-1 [10:9]); DST_PACK_PATTERN holds the element order; YSTRIDE0
 
 CDM (chroma down-sampler, used for YUV output on DP and WB): a CSC with the RGB-to-YUV matrix from 5.8 followed by a horizontal
 and vertical down-sampler (CDWN2 at CDM + 0x100) and, for HDMI/DP packing, HDMI_PACK at + 0x200. The DPU binds it to an INTF or WB
-through its MUX and flushes it with CTL bit 26 plus CTL_CDM_FLUSH. Down-sampler method values are not covered here (unverified).
+through its MUX and flushes it with CTL bit 26 plus CTL_CDM_FLUSH.
+
+CDM registers (offsets from the CDM base; Linux `dpu_hw_cdm.c`, same layout in SRC2 `sde_hw_cdm.c`):
+
+| Offset | Register | Fields |
+|---|---|---|
+| 0x000 | CSC_10_OPMODE | enable bit 0, source is YUV bit 1, destination is YUV bit 2 (Linux: enable and destination YUV, source RGB) |
+| 0x004 .. | CSC_10 matrix, clamps and biases | 10-bit CSC layout of 5.8 (RGB -> YUV BT.601 limited table) |
+| 0x100 | CDWN2_OP_MODE | enable bit 0, horizontal enable bit 1, vertical enable bit 2, horizontal method [4:3], vertical method [6:5], 8-bit output bit 7 (clear for 10-bit output) |
+| 0x104 | CDWN2_CLAMP_OUT | `high << 16 \| low`; Linux writes 0x3ff << 16 \| 0 |
+| 0x108 / 0x10c | CDWN2_PARAMS_3D_0 / _1 | not written by Linux |
+| 0x110 .. 0x118 | CDWN2_COEFF_COSITE_H_0..2 | horizontal co-sited filter: 0x00000016, 0x000001cc, 0x0100009e |
+| 0x11c .. 0x124 | CDWN2_COEFF_OFFSITE_H_0..2 | horizontal off-site filter: 0x000b0005, 0x01db01eb, 0x00e40046 |
+| 0x128 | CDWN2_COEFF_COSITE_V | 0x00080004 |
+| 0x12c | CDWN2_COEFF_OFFSITE_V | 0x00060002 |
+| 0x130 | CDWN2_OUT_SIZE | `height << 16 \| width` (16 bits each) |
+| 0x200 | HDMI_PACK_OP_MODE | enable bit 0, chroma sampling code (5.6 SRC_FORMAT encoding) in [2:1] |
+| 0x224 | CDM_MUX (DPU >= 5) | [3:0]: PINGPONG index `pp & 7`, 0xd for a CWB pingpong, 0xf for none |
+
+Down-sampler method codes (both directions): 0 pixel drop, 1 average, 2 co-sited filter, 3 off-site filter. The coefficient
+registers are written only for the method that uses them. Linux selects the methods from the output chroma sampling: 4:4:4 no
+down-sampling; 4:2:2 (H2V1) horizontal co-sited only; 4:2:0 horizontal co-sited and vertical off-site; H1V2 is rejected. HDMI
+packing (output type HDMI, also used for DP) sets HDMI_PACK_OP_MODE = `1 | chroma_sample << 1`; writeback leaves it 0. The output
+size is the mode's active size; the output is 10-bit only for DX (10-bit) formats.
+
+WB registers beyond the format (Linux `dpu_hw_wb.c`): DST_OP_MODE (0x004) written 0; DST_WRITE_CONFIG (0x048) 0;
+DST_ADDR_SW_STATUS (0x2b0) 0; QoS LUTs DANGER 0x084, SAFE 0x088, QOS_CTRL 0x090, CREQ_LUT_0/1 0x098/0x09c (DPU 13 uses the common
+v13 QoS block instead); UBWC_STATIC_CTRL 0x144; CROP_CTRL / CROP_OFFSET 0x154 / 0x158 (not used by Linux); CLK_CTRL 0x178 bit 0
+forces the clock on (DPU >= 9); CDP_CNTL 0x2b4 (5.6 CDP layout); with the XY-ROI feature OUT_IMAGE_SIZE (0x2c0) =
+`dest_h << 16 | dest_w`, OUT_XY (0x2c4) = 0 and OUT_SIZE = the ROI size.
+
+The downstream writeback code (SRC2 `sde_hw_wb.c`) adds what Linux leaves out: DST_FORMAT bit 21 for 10-bit (DX) formats, bit 11
+for 90° rotation, bit 31 for tiled and UBWC formats; for UBWC also DST_OP_MODE bit 0 and DST_WRITE_CONFIG = `hbb << 8` plus 0x8
+for RGB565, and on UBWC 1.0/2.0 UBWC_STATIC_CTRL = `swizzle | hbb << 4` (plus bit 8 on 1.0); OUT_XY (0x2c4) = `roi_y << 16 |
+roi_x` for a non-zero ROI origin; CROP_CTRL (0x154) = 1 to enable cropping with CROP_OFFSET (0x158) = `y << 16 | x`, 0 to
+disable; DST_ADDR_SW_STATUS bit 0 for a secure (protected) buffer. Registers listed by both drivers but written by neither:
+DITHER_BITDEPTH 0x024, MATRIX_ROW0..3 0x030..0x03c, ROTATION_DNSCALER 0x050, ROTATOR_PIPE_DOWNSCALER 0x054,
+N16_INIT_PHASE_X/Y_C03/C12 0x060..0x06c, CSC base 0x260. Writeback works without them (both drivers leave them at reset); their
+field layouts are in no public source (section 19). Downstream dithers concurrent-writeback output in the PINGPONG dither block
+instead of WB DITHER_BITDEPTH.
 
 ### 5.14 VBIF
 
@@ -716,8 +845,10 @@ Outstanding-transaction (OT) limit update for one client `xin` (done when a pipe
    on VBIFs with the dynamic OT feature, pick the first entry of the dynamic table whose pixel rate `fps * w * h` is not exceeded.
 3. If the current IN_*_LIM_CONF field already holds the value, stop.
 4. Write the new 8-bit value, set XIN_HALT_CTRL0 bit `xin`, poll XIN_HALT_CTRL1 bit `xin` every 0.5 to 1 ms up to the catalog
-   `xin_halt_timeout` (0x4000 µs on most SoCs), then clear the halt request (Linux only clears it on timeout; the next frame
-   un-halts the client implicitly; unverified).
+   `xin_halt_timeout` (0x4000 µs on most SoCs), then clear the halt request (XIN_HALT_CTRL0 bit `xin` = 0). The clear is
+   unconditional: both Linux (`dpu_vbif.c`, `dpu_vbif_set_ot_limit`) and the downstream driver (SRC2 `sde_vbif.c`) write it after
+   the wait whether or not the acknowledge arrived; a time-out is only logged. Downstream forces the client clock on
+   (CLK_FORCE_CTRL) around the halt and releases it afterwards.
 
 QoS remap: for every priority level `i` of the catalog's RT or NRT table write the level value into both remap registers for the
 client. Memory types: at init write `memtype[j]` for every client `j` listed in the catalog.
@@ -725,8 +856,18 @@ client. Memory types: at init write `memtype[j]` for every client `j` listed in 
 ### 5.15 DSPP
 
 PCC (polynomial colour correction) at the PCC sub-block: three rows of coefficients (R, G, B outputs) with constant, R, G, B terms;
-each coefficient is written as a 17-bit signed value with 15 fractional bits after taking the CTM's S31.32 sign-magnitude value
-(Linux drops the sign bit when converting, see section 19). PCC enable bit 0 at the sub-block base. GC (gamma) LUT at the GC
+each coefficient is written into an 18-bit field with 15 fractional bits after taking the CTM's S31.32 sign-magnitude value
+(Linux drops the sign bit when converting; hardware-test list in section 19). PCC enable bit 0 at the sub-block base.
+
+PCC register layout from the downstream driver (SRC1 `sde_hw_color_processing_v1_7.c`), offsets from the PCC sub-block, each term
+three registers `+ 4 * output` (output 0 = R/Y, 1 = G/Cb, 2 = B/Cr): constant 0x004 (16-bit field, mask 0xffff), R 0x010, G
+0x01c, B 0x028, RG 0x034, RB 0x040, GB 0x04c, RGB 0x058, and on PCC v4 also RR 0x064, GG 0x070, BB 0x07c (second-order terms;
+SRC1 `sde_hw_color_proc_common_v4.h` and `sde_hw_color_proc_v4.c`, which writes the 11 terms per output without masking).
+In the v1.7 code coefficient registers take 18 bits (mask 0x3ffff). Linux (`dpu_hw_dspp.c`, `dpu_crtc.c`) writes only the nine
+R, G, B terms (the constant registers keep their reset value), each as `((value & ~BIT63) >> 17) & 0x3ffff` from the S31.32 CTM
+entry, i.e. 3 integer bits and 15 fraction bits of the magnitude, sign dropped; it then writes 1 to the enable register. The
+downstream driver writes whatever user space supplies masked to 18 bits, so the 18-bit field is presumably two's complement
+S2.15; no source states it (hardware-test list in section 19). GC (gamma) LUT at the GC
 sub-block. On DPU >= 7 flush via CTL_DSPP_n_FLUSH bit 4 (PCC) or bit 5 (GC) and CTL_FLUSH bit 29; earlier DPUs flush DSPP0..3 with
 CTL_FLUSH bits 13, 14, 15, 21.
 
@@ -750,8 +891,11 @@ that differ from DPU:
   set the pipe's bit-3 field in LAYER_EXT_REG. BORDER_COLOR is set in LAYER_REG when no base plane is present. When the SoC has no
   cursor flush bit, a cursor flush becomes a mixer flush. The pending flush mask is ANDed with the per-SoC `flush_hw_mask`; the CTL
   flush bit 17 is added whenever a blend-trigger is pending. A commit is complete when CTL_FLUSH reads back as 0 for the flushed bits.
-- **Scaler (QSEED2-like).** `phase_step = (src << 21) / dst` (26-bit field, downscale limit 32 per Linux; max scale register 31,
-  unverified edge); chroma planes divide `src` by the subsampling. Filters: bilinear when upscaling or equal, PCMN when downscaling.
+- **Scaler (QSEED2-like).** `phase_step = (src << 21) / dst` (26-bit field); chroma planes divide `src` by the subsampling. The
+  field holds a step below `2^26`, i.e. a ratio strictly below 32 (`31 + 2097151 / 2^21`); Linux rejects only `src > 32 * dst`,
+  so an exact 32:1 request passes its check and overflows the field (the step `32 << 21` needs 27 bits): limit downscaling to
+  `src < 32 * dst`. The downstream catalog (SRC1 `sde_hw_catalog.c`, written for the DPU-era SDE targets) is stricter still: VIG and
+  RGB pipes upscale at most 20x and downscale at most 4x without decimation. Filters: bilinear when upscaling or equal, PCMN when downscaling.
   Pixel extension for scaling: left/top extension 0, right/bottom 1.
 - **Layer mixer.** Per-stage FG_ALPHA = `alpha >> 8`, BG_ALPHA = `0xff - fg` for constant-alpha planes; the opaque / premultiplied /
   coverage policies of 12.3 apply. The right mixer of a split pair sets `BLEND_COLOR_OUT.SPLIT_LEFT_RIGHT`. LM_OUT_SIZE is half the
@@ -885,8 +1029,7 @@ that differ from DPU:
 
 The PHY driver programs, in this order: regulators (`vdds`, or the 28 nm `vddio`), the PLL (Algorithms companion section 2), the
 timing registers from the D-PHY/C-PHY generator (Algorithms section 1) and the lane settings. The 7 nm family sequence is given in
-full in 15.4; the 10 nm sequence in 15.5. The 14 nm, 20 nm, 28 nm and 28 nm-8960 enable sequences are summarised in 15.6 and only
-partly covered (section 19).
+full in 15.4; the 10 nm sequence in 15.5; the 14 nm, 20 nm, 28 nm and 28 nm-8960 sequences in 15.6.
 
 ### 7.8 HDMI
 
@@ -963,7 +1106,8 @@ DisplayPort controllers (io_start of each controller; the first match gives the 
 The display blocks have no firmware. Everything is programmed by MMIO. The only firmware involvement is:
 
 - The bootloader may leave a splash screen running; see 7.2 step 3.
-- The HDMI HDCP keys live in QFPROM (`qfprom_physical` region) on the 8x74 family; HDCP is not covered here (section 19).
+- The HDMI HDCP 1.x key selection vector lives in QFPROM (`qfprom_physical` region) on the 8x74 family; the device keys are fused
+  and never visible. HDCP 1.x authentication is in 12.5.1; HDCP 2.2 runs in a TrustZone application (section 19).
 - The interconnect and clock controllers (RPMh/RPM) are managed by other firmware through their own drivers.
 
 ## 9. Memory management
@@ -975,8 +1119,12 @@ The VBIF translates client requests to AXI; there is no page table in the displa
 
 ### 9.2 Surface requirements
 
-- SSPP source addresses: plane addresses SRC0..SRC3 and strides (5.6). Linear surfaces need no special alignment beyond what the
-  format needs (Linux does not enforce more; unverified). UBWC surfaces use the layout shared with the GPU: metadata plane followed by
+- SSPP source addresses: plane addresses SRC0..SRC3 and strides (5.6). Linear surfaces: neither Linux nor the downstream driver
+  (SRC2 `sde_formats.c`, linear plane-size and address code) imposes an address or pitch alignment. Both require only that the
+  pitch is at least `width * bytes per pixel` for each plane (chroma planes: the subsampled width, doubled for the interleaved
+  CbCr plane), and both reject linear YUV surfaces whose width or height is not a multiple of the chroma subsampling.
+  Whether the fetch hardware has an undocumented address alignment requirement is on the hardware-test list (section 19). UBWC
+  surfaces use the layout shared with the GPU: metadata plane followed by
   the pixel plane, macrotile alignment and the highest-bank-bit swizzle of [AdrenoA6xx.md](AdrenoA6xx.md) section 9.4.
 - For UBWC, SRC0 is the Y/RGB pixel plane, SRC2 its metadata; SRC1 and SRC3 are the UV pixel and metadata planes (Formats
   companion).
@@ -1062,6 +1210,12 @@ Program the WB block (5.13), set WB flush bits, CTL_FLUSH, then CTL_START = 1; w
 MDP5: same flush/start model with the MDP5 CTL (5.16). MDP4: write the pipe and overlay registers, then OVERLAY_FLUSH with the
 affected bits; DMA_P/DMA_S/DMA_E register changes take effect at vsync of their interface; completion via the per-interface
 vsync/DMA done interrupts.
+
+## 11. Rendering and compute state
+
+Not applicable: the display controller has no rendering or compute engine. Rendering is done by the Adreno GPU, described in the
+Adreno documents of this folder (for example [AdrenoA6xx.md](AdrenoA6xx.md) and [AdrenoA7xx.md](AdrenoA7xx.md)); the display side
+only scans out the buffers it produces (formats in section 9 and the Formats companion).
 
 ## 12. Display
 
@@ -1163,7 +1317,17 @@ Host enable (6G):
    and EOF-BLLP power stop always, traffic mode (0 non-burst sync pulse, 1 non-burst sync event, 2 burst), destination format (RGB565 0,
    packed RGB666 1, loosely packed RGB666 2, RGB888 3, RGB101010 4; command mode uses its own codes RGB565 6, RGB666 7, RGB888 8,
    RGB101010 9 per the DsiRegisters companion), virtual channel,
-   DATABUS_WIDEN when DSC is on and the host >= 2.5.0. VID_CFG1 is written 0 (Linux computes an RGB swap but writes 0; section 19).
+   DATABUS_WIDEN when DSC is on and the host >= 2.5.0. VID_CFG1 holds the colour order: R_SEL bit 0, G_SEL bit 4, B_SEL bit 8
+   (each reverses the bit order of that component), RGB_SWAP [14:12] (0 RGB, 1 RBG, 2 BGR, 3 BRG, 4 GRB, 5 GBR). Linux computes the
+   swap code from the panel's colour order (always RGB, code 0) and writes 0, which is the same value; the downstream driver
+   (SRC2 `dsi_ctrl_hw_cmn.c`) writes `swap << 12` plus the bit-reverse flags taken from the device-tree colour order, default RGB.
+   So for RGB panels 0 is correct; a panel wired in another order needs the swap code here. For command mode CMD_CFG0 has the
+   bit-reverse flags at bits 4/8/12 and RGB_SWAP at [18:16] (Linux register XML; Linux writes code 0 there); the downstream
+   command-engine setup writes only the bit-reverse flags, the format and INTERLEAVE_MAX [23:20], never a swap code. Downstream additionally writes TIMING_DB_MODE
+   (6G + 0x1e8) = 0 and sets MDP_CTRL2 (0x1b8) bit 16 when it does not use MDP idle control.
+   VIDEO_MODE_CTRL bit map (downstream, same register): last-line interleave bit 31, pulse mode HSA/HE bit 28, HFP LP11 bit 24, HBP
+   LP11 bit 20, HSA LP11 bit 16, EOF BLLP power stop bit 15, BLLP power stop bit 12, traffic mode [9:8], destination format [6:4],
+   virtual channel [1:0].
 2. Command mode: CMD_CFG0 = RGB swap | destination format; CMD_CFG1 = WR_MEM_START 0x2c | WR_MEM_CONTINUE 0x3c << 8 | INSERT_DCS
    command; MDP_CTRL2 = BURST_MODE (host >= 1.3) | DATABUS_WIDEN when widebus.
 3. CMD_DMA_CTRL = FROM_FRAME_BUFFER | LOW_POWER (DCS commands in LP mode by default).
@@ -1193,8 +1357,63 @@ interlaced: VSYNC_TOTAL_F2 = vtotal (field 2 total), ACTIVE_V_F2 = start + 1 / e
 FRAME_CTRL: HSYNC_LOW / VSYNC_LOW for negative syncs, INTERLACED_EN for interlaced modes
 ```
 
-Power on: HDMI_CTRL = ENABLE | HDMI (HDMI mode; DVI sinks: ENABLE only). A DVI quirk writes HDMI first and clears it afterwards on
-some revisions (unverified which). Power off: leave only the HDMI bit and wait 20 ms before cutting the PHY.
+Power on: HDMI_CTRL = ENABLE | HDMI (HDMI mode; DVI sinks: ENABLE only). For a DVI sink Linux (`hdmi.c`, `msm_hdmi_set_mode`)
+first writes ENABLE | HDMI and then, in the next write, ENABLE alone; it does this on every HDMI TX revision it supports (8x60,
+8960, 8x74, 8996, 8998 configurations), not only on some, so the sequence is part of DVI enable everywhere. Power off: leave only
+the HDMI bit and wait 20 ms before cutting the PHY.
+
+#### 12.5.1 HDCP 1.x (HDMI TX)
+
+Linux `hdmi_hdcp.c` implements HDCP 1.x authentication on the "8974"-configuration HDMI TX; registers are in the HdmiEdp companion
+(HDCP_CTRL, HDCP_INT_CTRL 0x118, HDCP_LINK0_STATUS 0x11c, HDCP_RCVPORT_DATA0..12, HDCP_SHA_CTRL/STATUS/DATA 0x23c..0x244,
+HDCP_DDC_CTRL_0/1, HDCP_DDC_STATUS, HDCP_ENTROPY_CTRL0/1, HDCP_SW_LOWER/UPPER_AKSV, HDCP_DEBUG_CTRL, HDCP_RESET). It is enabled
+only when the device tree gives the `qfprom_physical` region, which holds the transmitter's public key selection vector (AKSV);
+the device private keys are fused and never visible to software. On SoCs whose secure world offers the HDCP service, register
+writes marked (TZ) below go through a secure-monitor call that takes a list of `{physical address, value}` pairs instead of a
+plain write. The receiver's I2C address on DDC is 0x74 (8-bit form; 0x3a as a 7-bit address). DDC reads retry 5 times, writes 10
+times, and a write carries at most 31 data bytes.
+
+1. Prepare. Read AKSV from QFPROM offsets 0x60d8 (low 32 bits) and 0x60dc (high 8 bits); it must contain exactly 20 one-bits,
+   otherwise HDCP is unavailable. Clear HDMI_CTRL.ENCRYPTED; switch the DDC to software control (clear
+   DDC_ARBITRATION.HW_ARBITRATION); write SW_LOWER_AKSV / SW_UPPER_AKSV; write ENTROPY_CTRL0 = 0xb1ffb0ff and ENTROPY_CTRL1 =
+   0xf00dface (fixed seed values of the driver); clear HDCP_DEBUG_CTRL.RNG_CIPHER; HDCP_CTRL = ENABLE. Then clear stale DDC
+   failures: if HDCP_DDC_STATUS.FAILED, write HDCP_DDC_CTRL_0 = DISABLE, set HDCP_DDC_CTRL_1.FAILED_ACK, write HDCP_DDC_CTRL_0 = 0;
+   if HDCP_DDC_STATUS.NACK0, pulse DDC_CTRL.SW_STATUS_RESET (20 ms) and DDC_CTRL.SOFT_RESET (20 ms).
+2. Wait for keys: poll HDCP_LINK0_STATUS.KEY_STATE (bits [30:28]) until 3 (VALID; other codes 0 no keys, 1 not checked, 2
+   checking, 4 AKSV invalid, 5 checksum mismatch, 6 production AKSV), then until AN_0_READY (bit 8) and AN_1_READY (bit 9);
+   each poll up to 100 times at 20 ms.
+3. Read the receiver's Bcaps (DDC offset 0x40, 1 byte); bit 6 set means the receiver is a repeater. Write Bcaps to
+   RCVPORT_DATA12 (TZ).
+4. Write 0 to RCVPORT_DATA4. Read An from RCVPORT_DATA5/6 and the transmitter AKSV from RCVPORT_DATA3/4; send An (8 bytes) to DDC
+   offset 0x18, then AKSV (5 bytes, least significant first) to offset 0x10.
+5. Read Bksv (offset 0x00, 5 bytes); it must contain 20 one-bits. Write its low 32 bits to RCVPORT_DATA0 and the fifth byte to
+   RCVPORT_DATA1 (TZ).
+6. Write HDCP_INT_CTRL = AUTH_SUCCESS_ACK | AUTH_SUCCESS_MASK | AUTH_FAIL_ACK | AUTH_FAIL_MASK | AUTH_FAIL_INFO_ACK.
+7. Wait at least 125 ms, read R0' (offset 0x08, 2 bytes) and write `byte1 << 8 | byte0` to RCVPORT_DATA2_0.
+8. Wait for the AUTH_SUCCESS or AUTH_FAIL interrupt (up to 10 s), then require HDCP_LINK0_STATUS.RI_MATCHES (bit 12). Write
+   HDCP_CTRL = ENABLE | ENCRYPTION_ENABLE.
+9. Receiver (not a repeater): done. Repeater: poll Bcaps bit 5 (KSV FIFO ready) up to 100 times at 20 ms; read Bstatus (offset
+   0x41, 2 bytes): device count [6:0], MAX_DEVS_EXCEEDED bit 7, depth [10:8], MAX_CASCADE_EXCEEDED bit 11; fail on count 0 or
+   either exceeded bit. Write `Bcaps | Bstatus << 8` to RCVPORT_DATA12 (TZ).
+10. Read the KSV list (offset 0x43, 5 bytes per device; retried up to 100 times at 25 ms) and V' (offsets 0x20, 0x24, 0x28, 0x2c,
+    0x30, four bytes each) into RCVPORT_DATA7..11 (TZ). Reset the SHA engine: SHA_CTRL = 1, then 0 (TZ).
+11. Feed the KSV list to SHA_DATA one byte per write as `byte << 16`, setting bit 0 (DONE) on the last byte, in blocks of at most
+    64 bytes; before each next block wait for SHA_STATUS.BLOCK_DONE (bit 0), and after the last for COMP_DONE (bit 4) (poll 20 ms,
+    100 tries).
+12. Poll HDCP_LINK0_STATUS.V_MATCHES (bit 20), 100 tries at 20 ms.
+13. Success: restore DDC_ARBITRATION.HW_ARBITRATION (the hardware then runs the periodic Ri link checks) and set
+    HDMI_CTRL.ENCRYPTED.
+
+Interrupt handling: HDCP_INT_CTRL status bits are AUTH_SUCCESS_INT bit 0 and AUTH_FAIL_INT bit 4; acknowledge by writing the
+status bits shifted left by one (plus AUTH_FAIL_INFO_ACK on failure). An AUTH_FAIL while authenticated starts re-authentication:
+clear HPD_CTRL.ENABLE, HDCP_INT_CTRL = 0, HDCP_RESET = LINK0_DEAUTHENTICATE, wait until the DDC hardware engine is idle
+(HDCP_DDC_STATUS XFER_DONE set and XFER_REQ clear and DDC_HW_STATUS DONE, polled at 20 ms up to 100 times), HDCP_CTRL = 0, set
+HPD_CTRL.ENABLE again, and restart from step 1; Linux gives up after 30 re-authentications. Any failure during authentication
+clears HDMI_CTRL.ENCRYPTED and takes the same path. HDCP off: clear HPD_CTRL.ENABLE, HDCP_INT_CTRL = 0, HDCP_RESET =
+LINK0_DEAUTHENTICATE, HDCP_CTRL = 0, clear HDMI_CTRL.ENCRYPTED, set HPD_CTRL.ENABLE.
+
+HDCP 2.2 is not driven by these registers: the downstream driver (SRC1 and SRC2 `sde_hdcp_2x.c`) hands the whole protocol to
+a TrustZone application and only moves messages over DDC/AUX, so no register-level description exists (section 19).
 
 AVI infoframe: pack the standard AVI infoframe; bytes from offset 3 (the checksum and data bytes) go into AVI_INFO(0..3) four bytes per
 word, with the infoframe version in bits [31:24] of AVI_INFO(3); INFOFRAME_CTRL0 gets AVI_SEND | AVI_CONT; INFOFRAME_CTRL1 sets
@@ -1256,7 +1475,19 @@ support EDP_CONFIGURATION_SET (0x10a) = ASSR enable.
 With LTTPRs (repeaters) in non-transparent mode, each repeater is trained in turn and then the DPRX. Linux walks the repeaters from the
 highest index down to index 1 (PHY_REPEATER n uses the DPCD range starting at 0xf0010 + 0x50 * (n - 1)), running CR and EQ on
 each and setting that repeater's TRAINING_PATTERN_SET back to 0 after it, then trains the sink; the first failure stops the
-sequence. The order is as read and is not checked against the DP specification text (unverified).
+sequence. The DisplayPort specification text is not public, but two independent Linux drivers implement the same order: i915
+(`drivers/gpu/drm/i915/display/intel_dp_link_training.c`, `intel_dp_link_train_all_phys`: repeaters from index `count - 1` down to
+0 in its zero-based numbering, each followed by disabling that repeater's training pattern, then the DPRX) and nouveau
+(`drivers/gpu/drm/nouveau/nvkm/engine/disp/dp.c`, training loop from the highest repeater down to the sink). i915 also treats the
+highest-numbered repeater as the one adjacent to the source (its voltage and pre-emphasis limits are the source's). So the
+sequence is: the repeater nearest the source first, then outward, the sink last.
+
+The downstream driver takes a different route (SRC2 `dp_display.c` and `dp_panel.c`): when the LTTPR capability block reports at
+least one repeater it writes PHY_REPEATER_MODE (DPCD 0xf0003) = 0x55 (transparent) and trains only the sink, giving as the reason
+that some cables with repeaters misbehave unless the mode is set explicitly. Mainline Linux (`dp_display.c` through the DRM helper
+`drm_dp_lttpr_init`) writes transparent and then non-transparent mode and trains each repeater as above. Both are allowed by the
+capability registers; neither source measures which works better, so the choice is on the hardware-test list (section 19). A
+driver can follow mainline and fall back to transparent mode when per-repeater training fails.
 
 Wait times between programming the levels and reading the lane status (8b/10b):
 
@@ -1309,7 +1540,8 @@ send video again.
 #### 12.7.4 Main link and clocks
 
 1. PHY: configure lanes, link rate (in units of 10 kHz: `rate_kHz / 100`) and spread spectrum (on when the sink supports
-   down-spread), then power it on. The PHY is the QMP USB/DP combo PHY or eDP PHY, outside this document (section 19).
+   down-spread), then power it on. The PHY is the QMP USB/DP combo PHY or the eDP PHY; programming in 15.8, tables in the DpPhy
+   companion.
 2. Link clock: set `ctrl_link` to `link_rate_kHz * 1000` (through the OPP table for voltage), enable `ctrl_link` and
    `ctrl_link_iface`.
 3. Controller PHY reset: AHB PHY_CTRL = SW_RESET | SW_RESET_PLL, wait 1 ms, PHY_CTRL = 0.
@@ -1344,7 +1576,65 @@ send video again.
 
 Stream off: PUSH_IDLE, disable the DPU INTF, MAINLINK_CTRL = 0, clocks off, PHY off.
 
-#### 12.7.6 DP audio
+#### 12.7.6 Multi-stream (MST)
+
+Mainline Linux maps the extra stream blocks (stream 1 in the main link block at 0x400.., streams 2 and 3 in separate `mst2link` /
+`mst3link` regions, DpRegisters companion) and routes per-stream register writes to them, but does not yet program MST itself.
+The hardware procedure below is from the downstream driver (SRC2 `dp_catalog.c`, `dp_ctrl.c`); downstream drives streams 0 and 1.
+
+1. MST mode: MAINLINK_CTRL |= 0x04000100 (bit 8 MST enable, bit 26 also set); clear the same bits to leave MST.
+2. Time-slot allocation per stream: the link has 63 slots, numbered 1..63. For stream 0 write DP0_TIMESLOT_1_32 (0x404) with bit
+   `s - 1` for slots `s` = 1..32 and DP0_TIMESLOT_33_63 (0x408) with bit `s - 33` for slots 33..63; stream 1 uses 0x40c / 0x410
+   (streams 2 and 3: TIMESLOT registers at 0x38 / 0x3c of their block). A stream owns `start .. start + count - 1`. All streams'
+   registers are rewritten whenever any allocation changes. (Downstream's de-allocation helper uses 33 instead of 32 as the
+   register split, an inconsistency in that code; allocation uses 32.)
+3. Rate governor per stream: DP0_RG (0x4f8) / DP1_RG (0x4fc) = `x_int << 16 | y_frac_enum`, computed in fixed point:
+   - `min_slots = pclk * bpp * 64 / (lclk * lanes * 8)` with the pixel clock `pclk` and the link symbol rate `lclk` both in kHz
+     (`lclk` = 162000, 270000, 540000 or 810000), and `bpp` the compressed bits per pixel when DSC is on;
+   - `max_slots = pbn * 54 * 1000 / (lclk * lanes)` with `pbn` the stream's PBN before DSC/FEC overhead;
+   - `target = (min_slots + max_slots) / 2`, multiplied by the DSC overhead factor and the FEC overhead factor when they apply;
+   - `ts_int = floor(target)`; `ts_frac = (target - ts_int) * 256 * lanes` (truncated) when target is not an integer, else
+     `256 * lanes`; `strm_sym = (ts_int + ts_frac / (256 * lanes)) * lanes`;
+   - `x_int = floor(strm_sym)`; `y_frac_enum = ceil((strm_sym - x_int) * 256)`.
+4. Allocation change trigger (ACT): write DP_MST_ACT (0x500) = 1, wait one frame (20 ms), read it back: 0 means the ACT sequence
+   was sent. Before a stream is turned off, rewrite the slot registers without it and send ACT again.
+5. The sink side (payload table, ALLOCATE_PAYLOAD sideband messages, DPCD 0x1c0..0x1c2 payload table update) follows the generic
+   DisplayPort MST topology manager; downstream uses the Linux DRM MST helpers for it.
+
+#### 12.7.7 DSC over DisplayPort
+
+Mainline Linux's DP code has a DSC branch in the TU calculation but never enables DSC on DP. Downstream (SRC2 `dp_panel.c`,
+`dp_catalog.c`, `dp_ctrl.c`) programs it as follows; the DSC encoder blocks themselves are the DPU DSC blocks of 5.12.
+
+1. FEC first: MAINLINK_CTRL |= bit 12 (FEC enable) | bit 22 (FEC sequence mode) | bits 23, 24 (SDE flush) | bit 25 (frame
+   boundary select); to disable clear bits 12, 23, 24. The sink's FEC_CONFIGURATION (DPCD 0x120) is set through AUX; then
+   DSC_ENABLE (DPCD 0x160) = 1 when the stream is compressed (with MST, written once when any stream uses DSC).
+2. Picture parameter set: build the 88-byte DSC 1.1 parameter set; pack it into 22 little-endian words (`pps[4i] |
+   pps[4i+1] << 8 | ...`), compute a parity byte for each word with the SDP header parity function (the same function used for
+   SDP header bytes), and pack the parity bytes four per word (`22 / 4 + 1` = 6 words).
+3. Per stream (stream 1 registers at + 0x3e0 from stream 0's): PPS_HB_0_3 (0x184) = 0x007f1000 (SDP header), PPS_PB_0_3
+   (0x188) = 0x00a22300 (header parity), PPS_PB_4_7 (0x18c) onwards = the 6 parity words, PPS_PPS_0_3 .. PPS_PPS_84_87
+   (0x1a8..0x1fc) = the 22 PPS words.
+4. COMPRESSION_MODE_CTRL (0x180; stream 1 0x560): enable bit 0, end-of-line byte count `eol_byte_num << 3`, slices per packet
+   minus 1 `<< 5`, "BE in lane" `<< 10`, bytes per packet per slice `<< 16`. Values:
+   - `dsc_byte_count = ceil(h_active * bpc * 3 / ((src_bpp / tgt_bpp) * slices_per_pkt * 8))`; `slices_per_intf =
+     ceil(h_active / slice_width)`; `eol_byte_num` = the padding that makes `dsc_byte_count * slices_per_intf` a multiple of 3;
+   - `bytes_per_pkt` field = `bytes_per_pkt / slices_per_pkt`;
+   - BE in lane: 10 in SST; in MST from `bytes_per_pkt * pkt_per_line mod 12`: 0 -> 8, 1..3 -> 1, 4..6 -> 2, 7..9 -> 4, 10..11 -> 8.
+5. Pixel-clock DTO (stream pixel block): DSC_DTO_COUNT (0x84) = `pclk_per_line - 1` with `pclk_per_line =
+   ceil(dsc_byte_count * slices_per_intf / 6)` (before the subtraction); DSC_DTO (0x7c) |= enable bit 0 | bit 3 | `n << 8` |
+   `d << 16`, where `n/d` comes from the (compressed bpp, source bpp) pair in the downstream table: (12, 24) 1/2, (15, 30) 5/8,
+   (8, 24) 1/3, (8, 30) 1/3, (10, 30) 5/12; `n` is doubled when the pixel clock factor is 4 (rejected if then `n > d`); pairs not
+   in the table give no DTO. Bit 1 of DSC_DTO acknowledges a DTO update.
+6. Extra pixel clocks per line: with `line_width = pic_width / 2`, count the DTO cycles needed for the acknowledges left after the
+   last complete DTO set; if more are needed than `line_width mod d`, the difference is added to the horizontal timing as
+   `extra_width`.
+7. Bandwidth overhead used by the TU and MST calculations: `eoc = dsc_byte_count mod lanes`; `dwidth = dsc_byte_count *
+   slices + lanes * slices + (eoc ? (lanes - eoc) * slices : 0)`; overhead factor = `dwidth / (dsc_byte_count * slices)`.
+8. Flush: MMSS_DP_FLUSH (0x2f8; stream 1 0x2fc) bit 0 = PPS update, bit 1 = dynamic HDR metadata update; with continuous PPS
+   transmission downstream clears bit 2 before setting bit 0.
+
+#### 12.7.8 DP audio
 
 1. SDP configuration: SDP_CFG |= bits 1, 2, 5, 6 and 20 (audio stream, timestamp, infoframe, copy management, ISRC packets and the
    generic SDP size bit as read); SDP_CFG2 clear bits 0 and 1.
@@ -1388,6 +1678,14 @@ Packet construction in memory (one buffer per packet, 4-byte aligned):
   and data type), `hdr1/hdr2` the two header data bytes (word count for long packets), and the flags byte has bit 7 set (last packet
   of the batch; Linux always sets it), bit 6 for a long packet and bit 5 when a response is expected.
 - Long packets: the payload follows the header and is padded to a multiple of 4 bytes with 0xff.
+- Bit 7 is a host-controller flag, not part of the MIPI packet (the MIPI header is only the three bytes `hdr0..hdr2` plus the ECC
+  the host generates). The downstream driver (SRC2 `dsi_ctrl.c`, `dsi_message_tx` and `dsi_ctrl_copy_and_pad_cmd`) shows its
+  purpose: it can queue several packets back to back in the command buffer and sets bit 7 only on the final packet of the batch,
+  then programs DMA_LEN with the total length of the batch and triggers once; the controller sends the packets in sequence and
+  ends the burst at the packet marked last. Linux sends one packet per DMA and therefore always sets it. Downstream marks bit 5
+  (BTA after the packet) exactly for DCS read and generic read requests with 0, 1 or 2 parameters, and for broadcast (both
+  links) batches forces the last-packet flag once the batch would exceed 240 bytes, citing a hardware limit on broadcast
+  command length (its comment names 512 bytes; the code enforces 240, the safer value).
 
 Transfer:
 
@@ -1398,9 +1696,19 @@ Transfer:
 3. DMA_BASE = buffer address (6G: IOVA; v2: physical), DMA_LEN = length; TRIG_DMA = 1.
 4. Wait for CMD_DMA_DONE (200 ms). Bonded DSI: when the command goes to both links, trigger DSI0 then DSI1.
 5. Reads: first send "set maximum return packet size", then the read request; on hosts >= 1.1 clear RDBK_DATA_CTRL; read the
-   RDBK_DATA0..3 registers in reverse order, each byte-swapped, the first chunk giving up to 10 bytes (the response header plus
-   data) and later chunks 6 more bytes each per maximum-return-size step; byte 0 of the reassembled response is the response data
-   type (acknowledge-and-error report, short read 1/2 bytes, long read).
+   RDBK_DATA0..3 registers in reverse order, each byte-swapped; byte 0 of the reassembled response is the response data type
+   (acknowledge-and-error report, short read 1/2 bytes, long read).
+6. Long-read chunking (Linux `dsi_host.c`, identical in SRC2 `dsi_ctrl.c` `dsi_message_rx`): the four RDBK registers hold only the
+   last 16 bytes received. Reads of 1 or 2 bytes are one short read (4 bytes expected). Longer reads loop: first set the maximum
+   return size to `min(rx_len, 10)` and expect `10 + 6` bytes (4-byte header, 10 data, 2 CRC); keep the data bytes (drop the 2
+   CRC bytes and any bytes beyond `rx_len`); for each further pass raise the maximum return size by `min(remaining, 14)` and
+   re-issue the whole read, since the panel always returns from the first byte. Bytes that scrolled out of the 16-byte window
+   were read in earlier passes; the bytes still in the window that were already stored (`repeated = previous_offset -
+   (expected_total - 16)`) are skipped. When the requested length is below 10 the data starts `10 - rx_len` bytes into the
+   buffer. The downstream version (`dsi_ctrl_hw_cmn.c`, `get_cmd_read_data`) reads the received byte count from RDBK_DATA_CTRL [31:16]
+instead of assuming it, and detects an
+   appended acknowledge-and-error report (4 extra bytes: count equals 8 for a short read, or `max_return + 6 + 4` for a long read)
+   and drops it.
 
 ### 13.2 DSI interrupts and errors
 
@@ -1414,7 +1722,12 @@ requires a host software reset), STATUS0 (interleave contention), DLN0_PHY_ERR.
 DDC engine (registers in the HdmiEdp companion):
 
 1. Initialise: DDC_CTRL soft reset (SW_STATUS_RESET, then SOFT_RESET pulse); DDC_SPEED threshold 2, prescale 10; DDC_SETUP timeout
-   0xff; DDC_REF enable with reference count 27 (for a 19.2 MHz source: 100 kHz SCL; unverified derivation).
+   0xff; DDC_REF = REFTIMER_ENABLE | REFTIMER(27). The reference-timer count is the number of reference-clock cycles per
+   microsecond: the HDMI hot-plug timer uses the same encoding (`USEC_REFTIMER` = 0x0001001b, enable bit 16, count 27, for the 27 MHz
+   reference of MSM8960/APQ8064), and the downstream HDCP code writes the DP controller's HPD_REFTIMER as 0x10013, count 19,
+   for its 19.2 MHz reference (SRC1 and SRC2 `sde_hdcp_1x.c`). Linux writes 27 on every HDMI generation, including the 19.2 MHz-reference 8974 family, where
+   the microsecond tick is then about 1.4 µs. How DDC_SPEED threshold 2 and prescale 10 turn that tick into the SCL frequency is not
+   documented in any source read (hardware-test list in section 19).
 2. Clear pending DDC interrupts in a loop (DDC_INT_CTRL SW_DONE_ACK) until clean.
 3. A transfer of up to 4 I2C transactions: write DDC_DATA with INDEX_WRITE and index 0, then the bytes (address byte first, then data
    for writes); program I2C_TRANSACTION(i) with the byte count, RW bit, START on the first and STOP on the last transaction.
@@ -1530,6 +1843,18 @@ maximum over all displays (not above the catalog maximum); the bandwidth vote is
 - DANGER_LUT / SAFE_LUT: fixed catalog values per usage. QOS_CTRL bit 0 (danger/safe enable) for real-time pipes except cursors;
   bit 16 VBLANK_EN (unused by Linux).
 - CREQ LUT is 64-bit on DPU >= 4 (CREQ_LUT_0 low, CREQ_LUT_1 high), 32-bit before.
+- Downstream fill level (SRC1 `sde_plane.c`, `_sde_plane_calc_fill_level`) refines the Linux rule: `w` is the widest source
+  width over all rectangles sharing the pipe in multirect; `flip = (w + 32) * bpp` for horizontally flipped linear formats, else
+  0; `unused = 23 * 128` bytes for pseudo-planar formats and `6 * 128` for the others; `d = (w + 32) * bpp`. Then: pseudo-planar
+  4:2:0 `(ram / 2 - flip - unused) / d`; other pseudo-planar `(ram / 2 - flip - unused) * 2 / d`; interleaved in parallel
+  multirect `(ram / 2 - flip - unused) * 2 / d`; other interleaved `(ram - flip - unused) * 2 / d` (Linux is the same with
+  `flip = unused = 0`). Pipes with the "no fill-level calculation" feature use 0. Its usage classes add a "macrotile with
+  QSEED" class. Table match: the first entry whose `fl` is >= the computed level; an entry with `fl = 0` is the default.
+- QOS_CTRL fields (SRC2 `sde_hw_sspp.h`): DANGER_SAFE_EN bit 0, DANGER_VBLANK [5:4], VBLANK_EN bit 16, CREQ_VBLANK [21:20].
+- What each CREQ LUT entry means: both drivers describe the LUT only as mapping the pipe's buffer fill level to a request
+  ("creq") priority level; the catalog values are opaque per-SoC tuning. Neither driver documents how the fill level indexes the
+  entries or what each level value does. A driver does not need it: it writes the catalog value the fill level selects, exactly
+  as both drivers do. The meaning is hardware-internal and is not needed by the driver (section 19).
 - CDP_CNTL: PRELOAD_AHEAD_64 always, ENABLE when the pipe is real time and CDP is supported, UBWC_META_ENABLE for UBWC, and
   TILE_AMORTIZE_ENABLE for UBWC and tiled formats (bit positions in the DpuRegisters companion).
 
@@ -1560,14 +1885,19 @@ select); INTF TEAR_MDP_VSYNC_SEL = 15.
 
    | Generation | D-PHY overrides | C-PHY overrides |
    |---|---|---|
-   | V7_2 (3 nm) | VREG_0 0x56, VREG_1 0x19, RESCODE top `lt ? 0x3c : 0x03`, bottom `lt ? 0x38 : 0x3c` | VREG_0 0x57, VREG_1 0x41, top 0x3d, bottom 0x38 (Linux notes the second PHY may differ; unverified) |
+   | V7_2 (3 nm) | VREG_0 0x56, VREG_1 0x19, RESCODE top `lt ? 0x3c : 0x03`, bottom `lt ? 0x38 : 0x3c` | first PHY (index 0): VREG_0 0x57, VREG_1 0x41; second PHY (index 1): VREG_0 0x44, VREG_1 0x42 (downstream SRC2 `dsi_phy_hw_v7_2.c`; Linux uses the index-0 pair for both); top 0x3d, bottom 0x38 |
    | V5_2 (4 nm) | VREG_0 0x44, VREG_1 0x19, top `lt ? 0x3c : 0x03`, bottom `lt ? 0x38 : 0x3c` | VREG_0 0x45, VREG_1 0x41, top 0x00, bottom 0x00 |
    | V4_3 (SM8450) | top `lt ? 0x3d : 0x01`, bottom `lt ? 0x38 : 0x39` | top `lt ? 0x3d : 0x01`, bottom `lt ? 0x38 : 0x3b` |
    | V4_2 (SM8350, SA8775P) | top `lt ? 0x3c : 0x00`, bottom `lt ? 0x38 : 0x39` | top `lt ? 0x3d : 0x01`, bottom `lt ? 0x38 : 0x3b` |
    | V4_1 (7 nm, SC7280, SM6375) | top `lt ? 0x3d : 0x00`, bottom `lt ? 0x39 : 0x3c` | HSTX 0x88, top 0x00, bottom 0x3c |
    | V4_0 (SM8150) | VREG_0 `lt ? 0x5b : 0x59`, STR_SWI `lt ? 0x03 : 0x00`, HSTX `lt ? 0x66 : 0x88`, top 0x03, bottom 0x3c | STR_SWI 0x03, HSTX 0x66, top 0x03, bottom 0x3c |
 
-   (Linux's C-PHY support is marked incomplete in the source; the C-PHY values are as written there, unverified on hardware.)
+   Linux marks its C-PHY path incomplete, but every C-PHY value in the table matches the downstream driver's C-PHY enable functions
+   (SRC2 `dsi_phy_hw_v4_0.c` for V4_0/V4_1/V4_2 and later, with VREG 0x45/0x41 for its "4.3.2" = V5_2; `dsi_phy_hw_v5_0.c` V5_2:
+   rescode 0/0; `dsi_phy_hw_v7_2.c` as in the table), including the write order of step 5 and PEMPH_CTRL_1 = 1, LPTX 0x55,
+   CMN_CTRL_0 = 0x7f then LANE_CTRL0 = 0x17. Downstream refuses C-PHY together with split link. The C-PHY timing parameters of the
+   Algorithms companion section 1.5 are the same percentages as downstream (`dsi_phy_timing_v4_0.c`: clk_prepare 50, clk_pre 20,
+   clk_post 80, hs_rqst 1, hs_exit 10). Not yet run on C-PHY hardware (section 19).
 3. CMN_CTRL_0 = DIGTOP_PWRDN_B | PLL_SHUTDOWNB; CMN_PLL_CNTRL = 0 (PLL core reset); CMN_RBUF_CTRL = 0 (resync FIFO off);
    CMN_CTRL_4 = 0x04 on V5_2/V7_2 and whenever `CMN_REVISION_ID0 & 0xf0 == 0x20`.
 4. CMN_LANE_CFG0 = 0x21, CMN_LANE_CFG1 = 0x84 (fixed lane mapping); C-PHY: CMN_GLBL_CTRL = BIT(6).
@@ -1611,17 +1941,249 @@ Disable: lane 0 LN_LPRX_CTRL = 0; CMN_CTRL_0 &= ~0x1f; CMN_LANE_CTRL0 = 0; CMN_C
 
 ### 15.6 Other DSI PHYs
 
-- 14 nm: lanes 0..3 and the clock lane each get LPTX/HSTX strength, TX_DCTRL and the version-2 timings (TIMING_CTRL_4..11 per lane);
-  PLL in the Algorithms companion section 2.3. Detailed lane values not transcribed (section 19).
-- 28 nm / 28 nm-8960 / 20 nm: global regulator setup (LDO or DCDC mode), timing registers TIMING_CTRL_0..11 from the version-1
-  generator, lane CFG registers; PLL in Algorithms section 2.4. Detailed sequences not transcribed.
+Register names are those of the DsiRegisters companion (blocks DSI_14nm_PHY_*, DSI_20nm_PHY_*, DSI_28nm_PHY_*,
+DSI_28nm_8960_PHY_*). Timing values come from the generator of the Algorithms companion section 1 (version 2 for 14 nm, version 1
+for the others). PLLs: Algorithms 2.3 (14 nm), 2.4 (28 nm, 28 nm-8960), 2.5 (20 nm).
+
+**14 nm (MSM8996, SDM660, MSM8953, QCM2290/SM6125, SM6150).**
+
+1. Timing per lane (lanes 0..3, lane 4 = clock lane): LN_TIMING_CTRL_4 = hs_exit, _5 = zero, _6 = prepare, _7 = trail, _8 = rqst,
+   LN_CFG0 = prepare delay, LN_CFG1 = HALFBYTECLK_EN when half-byte mode is on, LN_TIMING_CTRL_9 = `ta_go | ta_sure << 4` (TA_GO [2:0], TA_SURE [6:4]), _10 =
+   ta_get, _11 = 0xa0 (TRIG3 command). Data lanes use hs_zero, hs_prepare, hs_trail, hs_rqst, hs_prep_dly and hs_halfbyte_en; the
+   clock lane uses clk_zero, clk_prepare, clk_trail and the clock-lane variants of rqst, prep_dly and halfbyte_en.
+2. CMN_LDO_CNTRL = 0x1c, plus VREG_CTRL (value 32 in its field) when the PHY is not standalone; CMN_GLBL_TEST_CTRL = 1.
+3. For each lane 0..4: LN_VREG_CNTRL = 0x1d, LN_STRENGTH_CTRL_0 = 0xff, LN_STRENGTH_CTRL_1 = 0x06 (clock lane 0x00), LN_CFG3 = 0x0f
+   (clock lane 0x8f), LN_CFG2 = 0x10, LN_TEST_DATAPATH = 0, LN_TEST_STR = 0x88, then the lane's timing (step 1).
+4. CMN_PLL_CNTRL = 0; CMN_CTRL_1 = 0x80, wait 100 µs, CMN_CTRL_1 = 0 (reset of the digital block). CMN_GLBL_TEST_CTRL.BITCLK_HS_SEL
+   is set only on DSI1 when it is the slave of a bonded pair.
+5. Use case: PLL_CLKBUFLR_EN = 1 standalone, 3 bonded master, 0 bonded slave (the slave also writes PLL_BANDGAP = 3).
+6. CMN_CTRL_0 = 0xff (all blocks on).
+7. Disable: CMN_GLBL_TEST_CTRL = 0, CMN_CTRL_0 = 0.
+
+Supplies: `vcca` 17 mA (14 nm, MSM8953), 73.4 mA (SDM660), none on QCM2290; SM6150 `vdda` 36 mA.
+
+**20 nm (MSM8994).**
+
+1. Regulator: LDO mode (device-tree flag) writes LDO_CNTRL = 0x1d; DCDC mode writes REGULATOR_CTRL_1 = 3, _2 = 3, _3 = 0,
+   _4 = 0x20, CAL_PWR_CFG = 1, LDO_CNTRL = 0, REGULATOR_CTRL_0 = 3.
+2. STRENGTH_0 = 0xff. GLBL_TEST_CTRL.BITCLK_HS_SEL set on DSI1 when standalone, cleared otherwise.
+3. Data lanes `i` = 0..3: LN_CFG_3 = `(i >> 1) * 0x40`, LN_TEST_STR_0 = 1, LN_TEST_STR_1 = 0x46, LN_CFG_0 = 2, LN_CFG_1 = 0xa0,
+   LN_CFG_4 = 0x20, 0x40, 0x20, 0x00 for lanes 0..3.
+4. Clock lane: LNCK_CFG_3 = 0x80, LNCK_TEST_STR0 = 1, LNCK_TEST_STR1 = 0x46, LNCK_CFG_0 = 0, LNCK_CFG_1 = 0xa0, LNCK_CFG_2 = 0,
+   LNCK_CFG_4 = 0.
+5. TIMING_CTRL_0..11 (version-1 layout as in the 28 nm list below); CTRL_1 = 0; STRENGTH_1 = 6; write barrier; CTRL_0 = 0x7f.
+6. Disable: CTRL_0 = 0, REGULATOR_CAL_PWR_CFG = 0. Supplies `vddio` 100 mA, `vcca` 10 mA.
+
+**28 nm (HPM, HPM family B, LP, 8226, 8937).**
+
+1. STRENGTH_0 = 0xff.
+2. Regulator, DCDC mode: REGULATOR_CTRL_0 = 0, CAL_PWR_CFG = 1, CTRL_5 = 0, CTRL_3 = 0, CTRL_2 = 3, CTRL_1 = 9, CTRL_0 = 7, CTRL_4 =
+   0x20, LDO_CNTRL = 0. LDO mode (device-tree flag): CTRL_0 = 0, CAL_PWR_CFG = 0, CTRL_5 = 7, CTRL_3 = 0, CTRL_2 = 1, CTRL_1 = 1,
+   CTRL_4 = 0x20, LDO_CNTRL = 0x05 on the LP variant, 0x0d otherwise.
+3. TIMING_CTRL_0 = clk_zero (low 8 bits), _1 = clk_trail, _2 = clk_prepare, _3 = CLK_ZERO_8 when bit 8 of clk_zero is set, _4 =
+   hs_exit, _5 = hs_zero, _6 = hs_prepare, _7 = hs_trail, _8 = hs_rqst, _9 = `ta_go | ta_sure << 4` (TA_GO [2:0], TA_SURE [6:4]), _10 = ta_get, _11 = 0 (TRIG3).
+4. CTRL_1 = 0; CTRL_0 = 0x5f; STRENGTH_1 = 6.
+5. Data lanes 0..3: LN_CFG_0..4 = 0, LN_TEST_DATAPATH = 0, LN_DEBUG_SEL = 0, LN_TEST_STR_0 = 1, LN_TEST_STR_1 = 0x97.
+6. Clock lane: LNCK_CFG_4 = 0, LNCK_CFG_1 = 0xc0, LNCK_TEST_STR0 = 1, LNCK_TEST_STR1 = 0xbb.
+7. CTRL_0 = 0x5f; GLBL_TEST_CTRL.BITCLK_HS_SEL cleared on DSI1 when it is a bonded slave, set otherwise.
+8. Disable: CTRL_0 = 0, REGULATOR_CAL_PWR_CFG = 0. Supply `vddio` 100 mA on every variant.
+
+PHY and PLL register regions per variant (physical addresses of the DSI0/DSI1 PHY instances used to identify the instance):
+HPM 0xfd922b00 / 0xfd923100; HPM family B 0x1a94400 / 0x1a96400; LP 0x1a98500; 8226 0xfd922b00; 8937 0x1a94400 / 0x1a96400.
+LP and 8937 use the LP PLL lock sequence (Algorithms 2.4).
+
+**28 nm-8960 (APQ8064, MSM8960).**
+
+1. Regulator: MISC_REGULATOR_CTRL_0..4 = 3, 1, 1, 0, 0x100; then LDO_CTRL = 4.
+2. STRENGTH_0/1/2 = 0xff, 0x00, 0x06; CTRL_0..3 = 0x5f, 0x00, 0x00, 0x10.
+3. Regulator CTRL_0..4 = 3, 0xa, 4, 0, 0x20.
+4. Calibration: REGULATOR_CAL_PWR_CFG = 3, CAL_SW_CFG_2 = 0, CAL_HW_CFG_1 = 0x5a, CAL_HW_CFG_3 = 0x10, CAL_HW_CFG_4 = 1,
+   CAL_HW_CFG_0 = 1; CAL_HW_TRIGGER = 1, wait 5 ms, CAL_HW_TRIGGER = 0; poll CAL_STATUS.CAL_BUSY clear every 1 µs up to 5000 times.
+5. Data lanes 0..3: LN_CFG_0 = 0x80, LN_CFG_1 = 0x45, LN_CFG_2 = 0, LN_TEST_DATAPATH = 0, LN_TEST_STR_0 = 1, LN_TEST_STR_1 = 0x66.
+6. Clock lane: LNCK_CFG_0 = 0x40, LNCK_CFG_1 = 0x67, LNCK_CFG_2 = 0, LNCK_TEST_DATAPATH = 0, LNCK_TEST_STR0 = 1, LNCK_TEST_STR1 =
+   0x88.
+7. BIST_CTRL_4 = 0x0f, BIST_CTRL_1 = 3, BIST_CTRL_0 = 3, BIST_CTRL_4 = 0.
+8. Timing TIMING_CTRL_0..11 as for 28 nm (TIMING_CTRL_3 written 0).
+9. Disable: CTRL_0 = 0. Supply `vddio` 100 mA. PHY instances at 0x4700300 (DSI0) and 0x5800300 (DSI1).
+
+The 20 nm PHY instances are at 0xfd998500 and 0xfd9a0500.
 
 ### 15.7 HDMI PHYs
 
 The 8996 PLL divider search, loop values, per-lane driver values and the programming, lock and power-down sequences are in
-Algorithms section 3. The 8x60, 8960, 8x74 and 8998 PHY/PLL sequences are not covered (section 19).
+Algorithms section 3. PLL tables for the 8960 PLL and the MSM8974 28 nm PLL are in the HdmiPll companion.
 
-### 15.8 Resets
+**8x60 PHY (MSM8x60).** Power up: REG0 = DESER_DEL_CTRL(3); REG1 = DTEST_MUX_SEL(5) | OUTVOL_SWING_CTRL(3 when the pixel clock is
+27 MHz, else 4); REG2 = all power-down bits (PD_PWRGEN, PD_PLL, PD_DRIVE_1..4, PD_DESER); REG2 without PD_PWRGEN; then without PD_PLL;
+REG3 = PLL_ENABLE; REG9 = 0; REG12 = RETIMING_EN | PLL_LOCK_DETECT_EN; REG2 = PD_DESER; REG2 = RCV_SENSE_EN | PD_DESER;
+REG4..REG11 = 0; REG12 |= FORCE_LOCK. Power down: PHY_CTRL SW_RESET pulse (10 µs); REG2 = PD_DRIVE_1..4 | PD_DESER; wait 10 µs;
+REG3 = 0; REG2 = RCV_SENSE_EN | all power-down bits. Supply `core-vdda`; clock `slave_iface`. The PLL is the SoC's HDMI clock, not
+part of this PHY.
+
+**8960 PHY and PLL (MSM8960, APQ8064).** PHY power up: REG2 = 0, REG0 = 0x1b, REG1 = 0xf2, REG4..REG11 = 0, REG3 = 0x20; power down
+REG2 = 0x7f. PLL (27 MHz PXO parent): choose the table entry (HdmiPll companion section 1) and write its list, then enable:
+
+1. PLL LOCKDET_CFG2 = 0x8d, LOCKDET_CFG0 = 0x10, LOCKDET_CFG1 = 0x1a, wait 10 µs, LOCKDET_CFG2 = 0x0d.
+2. PHY REG12 SW_RESET pulse (10 µs); REG2 = 0x3f; REG12 |= PWRDN_B; wait 10 µs.
+3. PLL_PWRDN_B: set PLL_PWRDN_B, clear PD_PLL; PHY REG2 = 0x80.
+4. Poll PLL STATUS0.PLL_LOCK every 1 µs up to 1000 times; on time-out pulse LOCKDET_CFG2 (0x8d, 10 µs, 0x0d), wait 350 µs and
+   retry, up to 10 times. (Linux's loop exits after about 9 reads and reports success regardless; a new driver should implement the
+   loop as described and fail on time-out.)
+5. Disable: PHY REG12 &= ~PWRDN_B (bit 7). Linux then read-modify-writes the PLL PWRDN_B register (PLL + 0x18) with the REG12
+   field masks: it sets bit 5 and clears bit 7. In the register database that register's fields are PD_PLL bit 1 and PLL_PWRDN_B
+   bit 3, so Linux's write does not touch either and the PLL stays powered until the PHY's own power-down. The evident intent,
+   and the inverse of step 3, is PD_PLL = 1 and PLL_PWRDN_B = 0; which of the two the hardware needs is on the hardware-test list
+   (section 19).
+
+**8x74 PHY and PLL (MSM8974, APQ8084, MSM8994 "28 nm HPM" HDMI).** Linux PHY: ANA_CFG0 = 0x1b, ANA_CFG1 = 0xf2, BIST_CFG0 = 0,
+BIST_PATN0..3 = 0, PD_CTRL1 = 0x20; power down PD_CTRL0 = 0x7f; supplies `core-vdda`, `vddio`; clocks `iface`, `alt_iface`.
+Linux has no driver for this PLL; the downstream driver (SRC1 `pll/hdmi_pll_28hpm.c`) programs it:
+
+1. Clock tree: VCO 600..1800 MHz (19.2 MHz reference) -> divider selected by UNI_PLL POSTDIV1_CFG [1:0] (0 = /1, 1 = /2, 2 = /4,
+   3 = /6) -> fixed /5 -> HDMI pixel clock (`extp_clk_src`). Example: 25.2 MHz = 756 MHz / 6 / 5.
+2. Set rate: if the PLL is running, disable it first (UNI_PLL GLB_CFG = 0, 5 µs, PHY GLB_CFG = 0). For the VCO rates 756, 810,
+   810.9, 650, 742.5, 1080, 1342.5 and 1485 MHz write the fixed list of the HdmiPll companion section 2. Any other rate: PHY
+   GLB_CFG = 0x81, then the calculator below, then the common tail (PD_CTRL0 = 0x1f, 50 µs, UNI_PLL GLB_CFG = 0x0f, PD_CTRL1 = 0,
+   ANA_CFG2 = 0x10, ANA_CFG0 = 0xdb, ANA_CFG1 = 0x43, then ANA_CFG2/ANA_CFG3 = 0x01/0x00 below 825 MHz, 0x05/0x03 from 825 MHz to
+   below 1342.5 MHz, 0x06/0x03 from 1342.5 MHz; UNI_PLL VREG_CFG = 0x04; DCC_CFG0 = 0xd0, DCC_CFG1 = 0x1a, TXCAL_CFG0 = 0, TXCAL_CFG1 = 0,
+   TXCAL_CFG2 = 0x01 below 825 MHz else 0x00, TXCAL_CFG3 = 0x05, BIST_PATN0..3 = 0x62, 0x03, 0x69, 0x02, wait 200 µs, BIST_CFG1 =
+   0, BIST_CFG0 = 0). Re-enable if it was running.
+3. Calculator (reference 19.2 MHz, SDM mode, reference doubler on: `fref = 38.4 MHz`, no spread spectrum; integer arithmetic):
+   `dc_offset = (vco / fref - 1)`; `fb = vco * 10^7 / fref`; `seed = ((fb - dc_offset * 10^7 - 10^7) * 2^16 * 10 + 5) / 10^8`.
+   REFCLK_CFG = 1; CHFPUMP_CFG = 0x02; VCOLPF_CFG = 0x19; VREG_CFG = 0x04; PWRGEN_CFG = 0; POSTDIV2_CFG = POSTDIV3_CFG = 0;
+   LPFR_CFG = 0x0e; LPFC1_CFG = 0x20; LPFC2_CFG = 0x0d; SDM_CFG0 = 0; SDM_CFG1 = 64 + dc_offset; SDM_CFG2/3/4 = seed bytes 0/1/2;
+   SSC_CFG0 = 128 + (fref / 2 - 10^6) / 10^6 (= 146); SSC_CFG1 = SSC_CFG2 = 0; SSC_CFG3 = 32; LKDET_CFG0/1/2 = 0x10, 0x1a, 0x05;
+   CAL_CFG0..5 = 0x0a, 0x04, 0x01, 0, 0, 0; CAL_CFG6 = `(270 * 95 * 10000 / 6 + 500000) / 10^6` low byte; CAL_CFG7 = byte 1 of
+   `(270 * 95 * 10000 / 6 - 10^6) / 10^6`; CAL_CFG8 = 96 (19.2 * 5); CAL_CFG9 = 0; CAL_CFG10/11 = `vco / 10^6` low / high byte.
+   (In the source the SSC step and fraction terms are computed from a zero spread and evaluate to 0.)
+4. Enable: PHY GLB_CFG = 0x81; PHY PD_CTRL0 = 0; wait 350 µs; UNI_PLL GLB_CFG = 0x01, 5 µs, 0x03, 350 µs, 0x0f, 350 µs; poll
+   UNI_PLL STATUS bit 0 every 100 µs up to 2 ms; wait 350 µs; poll PHY STATUS bit 0 the same way; on either time-out disable.
+5. Rate read-back: CAL_CFG11 << 8 | CAL_CFG10 holds the VCO in MHz (742 -> 742.5 MHz; 810 -> 810 MHz if SDM_CFG3 = 0x18 else
+   810.9 MHz; 1342 -> 1342.5 MHz).
+
+**8998 PHY and PLL (MSM8998; Linux `hdmi_phy_8998.c`).** Reference 19.2 MHz, VCO 8..12 GHz, core clock divider 5, lock compare
+count 1024. TMDS rate is clamped to the HDMI 2.0 range. Thresholds on the bit clock `bclk` (10 * TMDS character rate): high 3.4 GHz,
+digital 1.5 GHz, mid 750 MHz.
+
+1. Divider search: ratios {1, 2, 3, 4, 5, 6, 9, 10, 12, 15, 25} times band {0, 1, 2, 3}: `f = (bclk >> half_rate) * ratio *
+   2^band`. For each candidate `core = f / (ratio * 2 * 5)`; `th1 = round(19.2e6 * 16 * 10^6 / (1024 * core))`, `th2` the same with 8
+   instead of 16. Valid when 8 GHz <= f <= 12 GHz and `th1` or `th2` lies in [500, 1000]. Pick the smallest valid `f` (on a tie the
+   later candidate). If none, set `half_rate` and search again.
+2. `hsclk_divsel` from the ratio: 1 -> 15, 2 -> 0, 3 -> 4, 4 -> 8, 5 -> 12, 6 -> 1, 9 -> 5, 10 -> 2, 12 -> 9, 15 -> 13, 25 -> 14;
+   HSCLK_SEL = 0x20 | divsel; TX_BAND = the band.
+3. `dec = vco / (4 * 19.2 MHz)`; `frac = round(vco * 2^20 / (4 * 19.2 MHz)) - dec * 2^20`; DEC_START_MODE0 = dec;
+   DIV_FRAC_START1/2/3 = frac bits [7:0], [15:8], [19:16].
+4. Loop: fractional (frac != 0): CP_CTRL 0x08, PLL_RCTRL 0x16, PLL_CCTRL 0x34, integral-loop gain 0x3f; integer: 0x30, 0x18,
+   0x02, 0xc4; the gain is shifted left by 1 when `bclk <= 1.5 GHz` (digital clock divider 2). INTEGLOOP_GAIN0/1 = gain [7:0] /
+   [11:8].
+5. `pll_cmp = round(1024 * (vco / ratio) / (19.2 MHz * 10)) - 1`; LOCK_CMP1/2/3 = bits [7:0], [15:8], [17:16]; LOCK_CMP_EN = 0.
+6. SVS_MODE_CLK_SEL = 1 if `bclk > 1.5 GHz` else 2; CORE_CLK_EN = 0x2c; CORECLK_DIV_MODE0 = 5; PHY MODE = 5 if `bclk > 3.4 GHz`
+   else 4.
+7. TX lane values (lanes 0..3):
+
+   | bclk | DRV_LVL | EMP_POST1_LVL | PRE_DRIVER_1 | PRE_DRIVER_2 | DRV_LVL_RES_CODE_OFFSET |
+   |---|---|---|---|---|---|
+   | > 3.4 GHz | 0x0f all | 0x03, 0x02, 0x03, 0x00 | 0 | 0x1c, 0x1c, 0x1c, 0x00 | 0x03, 0x00, 0x00, 0x03 |
+   | > 1.5 GHz | 0x0f all | 0x03, 0x03, 0x03, 0x00 | 0 | 0x16, 0x16, 0x16, 0x18 | 0x03, 0x00, 0x00, 0x00 |
+   | > 750 MHz | 0x0f all | 0x05, 0x05, 0x05, 0x00 | 0 | 0x0e all | 0 |
+   | otherwise | 0x01, 0x01, 0x01, 0x00 | 0 | 0 | 0x16, 0x16, 0x16, 0x18 | 0 |
+
+8. Programming order: PHY PD_CTL = 0, wait 500 µs; PD_CTL = 1; COM RESETSM_CNTRL = 0x20; PHY CMN_CTRL = 0x06; per lane
+   INTERFACE_SELECT_TX_BAND = band, CLKBUF_TERM_ENABLE = 1, LANE_MODE = 0x20; COM SYSCLK_BUF_ENABLE = 0x02, BIAS_EN_CLKBUFLR_EN
+   = 0x0b, SYSCLK_EN_SEL = 0x37, SYS_CLK_CTRL = 0x02, CLK_ENABLE1 = 0x0e, SVS_MODE_CLK_SEL, PLL_IVCO = 0x07, VCO_TUNE_CTRL = 0
+   (VCO calibration bypassed), CLK_SEL = 0x30, HSCLK_SEL, LOCK_CMP_EN, PLL_CCTRL, PLL_RCTRL, CP_CTRL, DEC_START, DIV_FRAC_START1..3,
+   INTEGLOOP_GAIN0/1, LOCK_CMP1..3, VCO_TUNE_MAP = 0, CORE_CLK_EN, CORECLK_DIV_MODE0; per lane DRV_LVL, EMP_POST1_LVL,
+   PRE_DRIVER_1/2, DRV_LVL_RES_CODE_OFFSET; PHY MODE; per lane LANE_CONFIG = 0x10; write barrier.
+9. Prepare: PHY CFG = 1, 100 µs; CFG = 0x59, 100 µs; poll COM C_READY_STATUS bit 0 (100 tries, 150 µs apart); per lane
+   LANE_CONFIG = 0x1f; poll PHY STATUS bit 0 the same way; restart the retiming buffer: CFG = 0x58, 1 µs, 0x59.
+10. Unprepare: PHY PD_CTL = 0, wait 100 µs. Supplies `vddio`, `vcca`; clocks `iface`, `ref`, `xo`.
+
+### 15.8 DP and eDP PHYs
+
+Tables (per-SoC configuration, init tables with resolved offsets, swing and pre-emphasis) are in the DpPhy companion; sources are
+Linux `phy-qcom-qmp-combo.c` and `phy-qcom-edp.c`. The sub-block offsets inside the combo PHY, the DP_PHY, DP_COM and eDP
+register offsets, and the shared USB/DP common-block init that must run before any DP step are in DpPhy section 6.
+
+**QMP USB/DP combo PHY, DP part.** Bit names: DP_PHY PD_CTL PWRDN bit 0, PSR_PWRDN bit 1, AUX_PWRDN bit 2, LANE_0_1_PWRDN bit 3,
+LANE_2_3_PWRDN bit 4, PLL_PWRDN bit 5, DP_CLAMP_EN bit 6 (the "PWRDN" bits are active-low power enables: set means powered).
+TX_DRV_LVL and TX_EMP_POST1_LVL: level [4:0], MUX_EN bit 5 (use the register value instead of the hardware default).
+
+1. AUX init (at PHY init). V3: PD_CTL = PWRDN | AUX_PWRDN | PLL_PWRDN | DP_CLAMP_EN; COM BIAS_EN_CLKBUFLR_EN = BIAS_EN | BIAS_EN_MUX
+   | CLKBUF_L_EN | EN_SYSCLK_TX_SEL (bits 0, 1, 3, 4); PD_CTL = PSR_PWRDN; PD_CTL = PWRDN | AUX_PWRDN | LANE_0_1_PWRDN |
+   LANE_2_3_PWRDN | PLL_PWRDN | DP_CLAMP_EN; BIAS_EN_CLKBUFLR_EN = bits 0, 1, 2, 3, 4, 5; AUX_CFG0..9 = 0x00, 0x13, 0x24, 0x00,
+   0x0a, 0x26, 0x0a, 0x03, 0xbb, 0x03; AUX_INTERRUPT_MASK = 0x1f. V4 and later (V4, V5, V6): PD_CTL = PWRDN | PSR_PWRDN |
+   AUX_PWRDN | PLL_PWRDN | DP_CLAMP_EN; BIAS_EN_CLKBUFLR_EN = 0x17; AUX_CFG0..9 = 0x00, 0x13, 0xa4, 0x00, 0x0a, 0x26, 0x0a, 0x03,
+   0xb7, 0x03; interrupt mask 0x1f. V8: as V4 with BIAS_EN_CLKBUFLR_EN = 0x1c and AUX_CFG2 = 0x06.
+2. Power on: write the common DP serdes table, then the table for the link rate (RBR 1.62, HBR 2.7, HBR2 5.4, HBR3 8.1 Gb/s;
+   other rates are refused); write the DP TX table to both TX blocks (lane masks 1 and 2).
+3. TX tuning. V3: swing (below); `lanes == 1`: bias 0x3e, driver 0x13, else bias 0x3f, driver 0x10, into TX_HIGHZ_DRVR_EN and
+   TX_TRANSCEIVER_BIAS_EN of both TX blocks. V4 and later: TX_DRV_LVL = 0x27 and TX_EMP_POST1_LVL = 0x20 on both, then swing.
+4. Swing: take the maximum requested voltage-swing level and pre-emphasis level over the active lanes; look both up in the RBR/HBR
+   table (rate <= 2.7 Gb/s) or the HBR2/HBR3 table; both 0xff means unsupported (fail); OR MUX_EN (bit 5) into each and write
+   TX_DRV_LVL and TX_EMP_POST1_LVL of both TX blocks.
+5. Mode: PD_CTL = PWRDN | AUX_PWRDN | PLL_PWRDN | DP_CLAMP_EN, plus LANE_0_1_PWRDN when 4 lanes or the Type-C orientation is
+   reversed, plus LANE_2_3_PWRDN when 4 lanes or not reversed; DP_PHY MODE = 0x4c reversed, 0x5c normal.
+6. V3 PHY configure: mode (5); TX0_TX1_LANE_CTL = TX2_TX3_LANE_CTL = 0x05; clocks (7); AUX_CFG2 = 0x04; CFG = 0x01, 0x05, 0x01, 0x09;
+   COM RESETSM_CNTRL = 0x20; poll COM C_READY_STATUS bit 0 (500 µs steps, 10 ms); CFG = 0x19; poll DP_PHY STATUS bit 1; CFG =
+   0x18, wait 2 ms, CFG = 0x19; poll STATUS bit 1.
+7. Clocks (V3 helper, used by V3 to V6): VCO_DIV = 1 for RBR and HBR, 2 for HBR2, 0 for HBR3; link clock = rate * 100000 (the
+   link symbol clock, rate/10); pixel source clock = link rate / 2 (RBR, HBR), / 4 (HBR2), / 6 (HBR3). V8: VCO_DIV = 4, 2, 4, 3
+   for RBR, HBR, HBR2, HBR3; then CFG = 0x09, AUXLESS_SETUP_CYC = 0x04, AUXLESS_SILENCE_CYC = 0x08, LFPS_CYC = 0x08, LFPS_PERIOD =
+   0x11, TSYNC_OVRD = 0x3e, TX2_TX3_LANE_CTL = TX0_TX1_LANE_CTL = 0x05, AUXLESS_CFG1 = 0x01, LFPS_PERIOD = 0x11, LN0_DRV_LVL =
+   LN1_DRV_LVL = 0x1f.
+8. V4/V5/V6 PHY configure: CFG_1 = 0x0f; mode (5); AUX_CFG1 = 0x13, AUX_CFG2 = 0xa4; lane controls 0x05; clocks; CFG = 0x01,
+   0x05, 0x01, 0x09; RESETSM_CNTRL = 0x20; poll C_READY_STATUS bit 0, then COM CMN_STATUS bit 0 and bit 1; CFG = 0x19; poll
+   DP_PHY STATUS bit 0 and bit 1. Then per orientation and lane count: 1 lane: bias0 `rev ? 0x3e : 0x15`, bias1 `rev ? 0x15 :
+   0x3e`, drvr0 `rev ? 0x13 : 0x10`, drvr1 `rev ? 0x10 : 0x13`; 2 lanes: bias0 `rev ? 0x3f : 0x15`, bias1 `rev ? 0x15 : 0x3f`,
+   drivers 0x10; 4 lanes: biases 0x3f, drivers 0x10 (V8: 0x34). Write them, CFG = 0x18, 2 ms, CFG = 0x19, poll STATUS bit 1;
+   TX_POL_INV = 0x0a on both; TX_DRV_LVL = 0x27, TX_EMP_POST1_LVL = 0x20 on both. V8 instead: after the bias writes CFG = 0x08,
+   100 µs, CFG = 0x09, 500 µs, poll STATUS bit 1, then TX_DRV_LVL = 0x00, TX_EMP_POST1_LVL = 0x2b.
+9. Calibration (V3 only, called after AUX errors): cycle AUX_CFG1 through 0x13, 0x23, 0x1d (next value each call).
+10. Power off: PD_CTL = PSR_PWRDN.
+
+**eDP/DP PHY (`phy-qcom-edp.c`: SC7280, SC8180X, SC8280XP, SA8775P, X1E80100, Glymur).**
+
+1. Init: supplies and clocks on; V8 only: COM CLK_FWD_CONFIG_1 = 0x3f; PD_CTL = PWRDN | AUX_PWRDN | PLL_PWRDN | DP_CLAMP_EN; COM
+   BIAS_EN_CLKBUFLR_EN = 0x17 (V3/V4) or 0x1f (V6, V8); PD_CTL = PSR_PWRDN; wait 20 ms; PD_CTL = PWRDN | AUX_PWRDN | LANE_0_1_PWRDN |
+   LANE_2_3_PWRDN | PLL_PWRDN | DP_CLAMP_EN; DP_PHY MODE = 0xfc; AUX_CFG0..12 from the configuration's array (AUX_CFG8 = 0xb7 when
+   the PHY runs in DP rather than eDP mode); AUX_INTERRUPT_MASK = 0x1f; wait 20 ms.
+2. Power on: PD_CTL as the last value of step 1, MODE = 0xfc, poll COM CMN_STATUS bit 7 (5 µs steps, 200 µs). LDO (TX LDO_CONFIG on
+   TX0, and on TX1 only for more than 2 lanes, else 0): DP mode 0; eDP V3: 0x81 up to HBR, 0x41 above; V4: 0xc1 / 0x81; V6 and V8:
+   0x51 / 0x91. TX0/TX1 LANE_MODE_1 = 0. Spread spectrum when requested (step 3). PLL (step 4).
+3. SSC: SSC_EN_CENTER = 1, SSC_ADJ_PER1 = 0, SSC_PER1 = 0x36, SSC_PER2 = 0x01 (V8: 0x6b, 0x02), STEP_SIZE1/2_MODE0: V4 0x45/0x06
+   (RBR, HBR, HBR3) or 0x5c/0x08 (HBR2); V6 0x92/0x01 or 0x18/0x02; V8 0x5b/0x02 for all rates.
+4. PLL per link rate (DEC_START, DIV_FRAC_START2, DIV_FRAC_START3, LOCK_CMP1, LOCK_CMP2, HSCLK_SEL; V6/V8 also
+   BIN_VCOCAL_CMP_CODE1/2):
+
+   | Version | RBR | HBR | HBR2 | HBR3 |
+   |---|---|---|---|---|
+   | V3/V4 | 0x69, 0x80, 0x07, 0x6f, 0x08, 5 | 0x69, 0x80, 0x07, 0x0f, 0x0e, 3 | 0x8c, 0x00, 0x0a, 0x1f, 0x1c, 1 | 0x69, 0x80, 0x07, 0x2f, 0x2a, 0 |
+   | V6 | 0x34, 0xc0, 0x0b, 0x37, 0x04, 5; 0x71, 0x0c | 0x34, 0xc0, 0x0b, 0x07, 0x07, 3; 0x71, 0x0c | 0x46, 0x00, 0x05, 0x0f, 0x0e, 1; 0x97, 0x10 | 0x34, 0xc0, 0x0b, 0x17, 0x15, 0; 0x71, 0x0c |
+   | V8 | 0x34, 0xc0, 0x0b, 0x37, 0x04, 5; 0x71, 0x0c | 0x34, 0xc0, 0x0b, 0x07, 0x07, 3; 0x71, 0x0c | 0x4f, 0xa0, 0x01, 0x18, 0x15, 2; 0x14, 0x25 | same as HBR2 |
+
+   Fixed writes, V3/V4: SVS_MODE_CLK_SEL 0x01, SYSCLK_EN_SEL 0x0b, SYS_CLK_CTRL 0x02, CLK_ENABLE1 0x0c, SYSCLK_BUF_ENABLE 0x06,
+   CLK_SELECT 0x30, HSCLK_SEL, PLL_IVCO 0x0f, LOCK_CMP_EN 0x08, PLL_CCTRL_MODE0 0x36, PLL_RCTRL_MODE0 0x16, CP_CTRL_MODE0 0x06,
+   DEC_START, DIV_FRAC_START1 0x00, START2, START3, CMN_CONFIG 0x02, INTEGLOOP_GAIN0 0x3f, GAIN1 0x00, VCO_TUNE_MAP 0x00,
+   LOCK_CMP1, LOCK_CMP2, BG_TIMER 0x0a, CORECLK_DIV_MODE0 0x14, VCO_TUNE_CTRL 0x00, BIAS_EN_CLKBUFLR_EN 0x17, CORE_CLK_EN 0x0f,
+   VCO_TUNE1_MODE0 0xa0, VCO_TUNE2_MODE0 0x03. V6: the same order with PLL_IVCO 0x07, HSCLK_SEL_1, CMN_CONFIG_1 0x12,
+   PLL_CORE_CLK_DIV_MODE0 0x14, PLL_BIAS_EN_CLK_BUFLR_EN 0x1f, then BIN_VCOCAL_CMP_CODE1/2. V8: SYSCLK_EN_SEL 0x3b, PLL_IVCO
+   0x07, LOCK_CMP_EN 0x00, CMN_CONFIG_1 0x96, CORECLK_DIV_MODE0 0x0a, BIAS_EN_CLKBUFLR_EN 0x1f, CORE_CLK_EN 0x00, VCO_TUNE2_MODE0
+   0x01, then the two VCO-calibration codes. Offsets for each version are in the QMP COM headers (V4, V6 and DP V8 COM layouts).
+5. TX0_TX1_LANE_CTL = TX2_TX3_LANE_CTL = 0x05. Each TX block: TRANSCEIVER_BIAS_EN 0x03, CLKBUF_ENABLE 0x0f, RESET_TSYNC_EN 0x03,
+   TRAN_DRVR_EMP_EN 0x01, TX_BAND 0x04.
+6. VCO_DIV from the configuration's array (V4 set: 1, 1, 2, 0 for RBR, HBR, HBR2, HBR3; V8 set: 0, 0, 2, 1); pixel source = link
+   rate / 2, / 2, / 4, / 6.
+7. CFG = 0x01, 0x05, 0x01, 0x09; COM RESETSM_CNTRL = 0x20, poll C_READY_STATUS bit 0 (500 µs steps, 10 ms); CFG = 0x19.
+8. Each TX block: HIGHZ_DRVR_EN 0x1f then 0x04, TX_POL_INV 0, TX_DRV_LVL_OFFSET 0x10, RES_CODE_LANE_OFFSET_TX0 and _TX1 0x11,
+   TX_EMP_POST1_LVL 0x10, TX_DRV_LVL 0x1f.
+9. Lane count: 1 lane: bias0 0x01, bias1 0x00, drvr0 0x06, drvr1 0x07, CFG_1 = 0x1; 2 lanes: 0x03, 0x00, 0x04, 0x07, 0x3; 4 lanes:
+   0x03, 0x03, 0x04, 0x04, 0xf. Write HIGHZ_DRVR_EN / TRANSCEIVER_BIAS_EN, DP_PHY CFG_1; CFG = 0x18, wait 100..1000 µs, CFG = 0x19;
+   poll DP_PHY STATUS bit 1 (500 µs steps, 10 ms). Set the link clock (rate * 100000) and pixel clock.
+10. Voltage levels (at every training adjustment): LDO as in step 2, then TX_DRV_LVL and TX_EMP_POST1_LVL of both TX blocks from
+    the eDP or DP tables of the configuration (no MUX_EN bit on this PHY); 0xff in either table fails.
+11. Power off: PD_CTL = PSR_PWRDN.
+
+### 15.9 Resets
 
 - CTL_SW_RESET: write 1, poll bit 0 clear for up to 2 ms; used to recover from errors before reusing a CTL.
 - DSI host: software reset as in 7.6 step 6, also after an MDP FIFO underflow error.
@@ -1630,7 +2192,7 @@ Algorithms section 3. The 8x60, 8960, 8x74 and 8998 PHY/PLL sequences are not co
 - HDMI: PHY_CTRL SW_RESET and SW_RESET_PLL with polarity bits, 100 ms.
 - VBIF: per-client halt (5.14) before changing limits.
 
-### 15.9 Thermal
+### 15.10 Thermal
 
 The display has no thermal sensors of its own. Clock and bandwidth reduction under thermal pressure goes through the OPP tables and
 interconnect votes.
@@ -1638,7 +2200,8 @@ interconnect votes.
 ## 16. Quirks and workarounds
 
 - DSI 6G register offsets are shifted by 4 bytes compared with v2; only the version register is at 0.
-- DSI VID_CFG1 is written 0 although Linux computes an RGB swap value for it (section 19).
+- DSI VID_CFG1 is written 0 by Linux; this equals the RGB colour order (swap code 0), so it is only wrong for panels wired in
+  another order, which downstream supports through the device tree (12.4).
 - DSI hosts >= 1.2 need BLOCK_DMA_WITHIN_FRAME so that command DMA does not collide with frame transfers.
 - DSI MDP FIFO underflow leaves the host stuck until a software reset.
 - DSI 7 nm V4_0 (SM8150) uses fixed clock inverter 0x28, IFILT 0x22 and different lane TX_DCTRL values; no PERF_OPTIMIZE.
@@ -1651,7 +2214,12 @@ interconnect votes.
 - MDP4 needs the LUT clock from revision 2, and fetch configuration depends on the core clock below 90 MHz.
 - MDP5 cursor flush on SoCs without a cursor flush bit becomes an LM flush.
 - Bootloader splash: timing engines must be stopped before the IOMMU is attached.
-- QSEED3 version detection compares the catalog version encoding against register encodings (section 19).
+- QSEED3 version detection in Linux compares the catalog version encoding against register encodings; read the scaler
+  HW_VERSION register instead, as downstream does (5.7).
+- MDP4 maximum core clock differs per SoC (266.667 MHz on APQ8064, 200 MHz on MSM8960, MSM8960AB, MSM8930 and MSM8x60 by the
+  Android board files; 4.3 clock table).
+- HDMI 8960 PLL: Linux's lock poll gives up after about nine reads and reports success; its disable writes bits that are not
+  the PLL power fields (15.7).
 
 ## 17. Kernel-to-user interface
 
@@ -1682,8 +2250,10 @@ for another OS needs to mirror:
 10. Performance: core clock and bandwidth votes.
 11. DSI host: version detection, clocks, timing, video and command modes, command DMA, reads, error recovery.
 12. DSI PHY + PLL for the target SoC (7 nm family covers SM8150 and later).
-13. DP: AUX, HPD, link training with fallback, TU and M/N, stream enable, audio (optional); a separate QMP PHY driver.
-14. HDMI (older SoCs): HPD, DDC, timing, infoframes, PHY/PLL.
+13. DP: AUX, HPD, link training with fallback, TU and M/N, stream enable, audio (optional); the QMP combo or eDP PHY (15.8, DpPhy
+    companion); MST (12.7.6) and DSC over DP (12.7.7) when wanted.
+14. HDMI (older SoCs): HPD, DDC, timing, infoframes, PHY/PLL for the SoC (15.7, HdmiPll companion, Algorithms 3), HDCP 1.x
+    (12.5.1, optional).
 15. MDP5 or MDP4 only if pre-DPU SoCs are targeted.
 16. Verification: compare register dumps against Linux on the same panel, CRC (MISR) checks, underrun counters.
     MISR (frame CRC) on an LM (MISR_CTRL 0x310, input select 0) or an INTF (MISR_CTRL 0x180, input select 1): write MISR_CTRL =
@@ -1693,28 +2263,65 @@ for another OS needs to mirror:
 
 ## 19. Open gaps
 
-- No hardware verification: every sequence and value comes from reading Linux 21eda3ea; nothing was run.
-- QSEED3 version checks compare register-encoded versions (0x1002, 0x2004, 0x3000) while the catalog stores `major << 16 | minor`;
-  which encoding the hardware register uses for each SoC is unverified.
-- PCC coefficient conversion in Linux drops the sign of negative CTM entries (sign-magnitude to two's complement not handled);
-  correct encoding of negative coefficients is unverified.
-- Non-zero SSPP pixel extension (repeat/fetch counts for scaler edge pixels) was never exercised by Linux; the field layout is
-  known (5.6.3) but the values a sharpening scaler needs are unverified.
-- CREQ LUT semantics (what each 4-bit entry means) are not documented in the source; only the selection rule is known.
-- MDP4 maximum core clock on SoCs other than APQ8064 (a source comment says 200 MHz) is unverified.
-- DSI VID_CFG1 is written 0 although a swap value is computed; whether the hardware needs the swap is unverified.
-- DSI PHY divider selection (out divider and bit divider) is left to the Linux clock framework; the exact tie-break is unverified.
-- DSI 10 nm rescode offsets and LDO level are board-specific (device tree); only the defaults (0, 400 mV) are known.
-- DSI 7 nm family C-PHY analog values are transcribed from a code path Linux marks as incomplete; untested.
-- DSI 14 nm, 20 nm, 28 nm and 28 nm-8960 PHY enable sequences are only partly covered; the 28 nm LP/8226 PLL lock variants and the
-  8960 PLL were not read.
-- HDMI PHYs and PLLs other than the 8996 (8x60, 8960, 8x74, 8998) are not covered; HDCP is not covered.
-- DP PHY (QMP USB/DP combo PHY and eDP PHY, in `drivers/phy/qualcomm`) is not covered: voltage swing / pre-emphasis tables, PLL,
-  calibration.
-- The LTTPR training order and the training delays come from generic Linux DRM helpers and are not checked against the DP
-  specification text.
-- DSC over DP: the TU calculation has a DSC branch that Linux never enables; DP DSC is not covered.
-- MST (multi-stream DP) is not covered (P1..P3 stream blocks exist).
-- CDM down-sampler and HDMI packer values, and WB register details beyond the format and address registers, are not covered.
-- Exact blend-op modifier bits for premultiplied and coverage blending are summarised, not transcribed (12.3).
-- The DSI flags byte bit 7 ("last command") and the DSI read chunking are as read, not cross-checked with the MIPI DSI specification.
+Each remaining gap is classified below. Searched for each: mainline Linux 21eda3ea (`drivers/gpu/drm/msm`,
+`drivers/phy/qualcomm`, `drivers/clk`, the DRM DP helpers, i915 and nouveau for generic DP behaviour), the downstream display
+drivers (SRC1, SRC2), the msm 3.4 board and clock files (LineageOS cm-14.1 tree), and the other trees under the reference directory.
+
+### No public source
+
+- QSEED3/3LITE coefficient LUT contents and detail-enhancer values. The LUT layout and loading procedure are known (5.7), but the
+  values come from Qualcomm's closed user-space colour library; no open source carries them. Linux never loads LUTs and relies on
+  the reset contents, which is a working fallback. To settle: read back the LUT region (scaler + 0x100 onwards) after reset on an
+  SDM845 or SM8250 and compare it with a bilinear kernel, or capture the table from a running Android system (register dump
+  through the downstream debugfs).
+- HDCP 2.2. Both downstream drivers hand the protocol to a TrustZone application (12.5.1); there is no register-level
+  description. It can only be implemented through the vendor secure application.
+- WB registers that neither driver writes (DITHER_BITDEPTH, MATRIX_ROW0..3, the two downscaler registers, N16_INIT_PHASE, the WB
+  CSC; 5.13): their field layouts are in no source read. Writeback works without them. To settle: read their reset values on
+  SM8250 and compare with a later downstream release if one documents them.
+- DP on `qcom,hawi-qmp-usb3-dp-phy` (DpPhy section 1): Linux 21eda3ea has only the USB tables for this PHY, and no source read
+  has its DP serdes, TX, swing or AUX values. The sub-block offsets are known (DpPhy 6.1).
+
+### Hardware-internal, not needed by the driver
+
+- CREQ LUT meaning (15.2). Both drivers only write the catalog value selected by fill level; how the hardware indexes the 4-bit
+  entries is internal to the fetch arbiter. A driver that writes the catalog values as described needs nothing more.
+
+### Needs a hardware test
+
+The sources document an expected behaviour for these, but only a run on the hardware can confirm it.
+
+- General: no sequence or value in this document has been run; all come from reading Linux 21eda3ea and the downstream drivers.
+  First check: compare register dumps against Linux on the same panel, and use the MISR checks of section 18 item 16.
+- PCC negative coefficients (5.15). Downstream masks v1.7 coefficients to 18 bits and Linux drops the sign; two's-complement S2.15
+  in the 18-bit field is presumed. Test: on an SDM845 with DSPP, program a CTM with -0.5 in one off-diagonal entry, read the frame
+  CRC (MISR) and compare with a reference image; a match for two's complement confirms it, a match for sign-magnitude means bit 17
+  is a sign bit.
+- QSEED2 non-zero pixel extension (5.6.3). The downstream algorithm is transcribed; Linux always writes zero extension. Test on
+  MDP5 (MSM8916 or MSM8996): upscale a YUV plane 2x with the downstream values and compare edge columns against zero extension;
+  correct values remove the edge artefacts.
+- Linear surface alignment (9.2). Neither driver enforces an address or pitch alignment. Test on SDM845: scan out a linear
+  ARGB8888 surface with a pitch of `width * 4 + 4` and a base address offset by 4, 16 and 32 bytes; corruption or a fetch error
+  interrupt at an offset means the hardware needs that alignment.
+- DSI 7 nm family C-PHY (15.4, Algorithms 1.5). Linux and downstream agree on every value, but Linux marks the path incomplete.
+  Test on an SM8250 or SM8450 board with a C-PHY panel: check that CMN_PHY_STATUS reaches ready and the panel shows an image.
+- DSI v4 timing rounding of the clk_post and clk_pre minimums (Algorithms 1.4). Linux rounds these up and downstream truncates;
+  the other parameters agree. Test at a rate where they differ (compute both) on SM8150 or later; both should work, and a failure
+  of one shows which bound the hardware needs.
+- HDMI DDC SCL rate (13.3). The reference count is cycles per microsecond, but how DDC_SPEED threshold 2 and prescale 10 give
+  the SCL frequency is undocumented. Test: measure SCL with a scope on an MSM8974 or MSM8996 HDMI port during an EDID read; about
+  100 kHz is expected. Repeat with REFTIMER 19 to see whether Linux's value of 27 is wrong on 19.2 MHz SoCs.
+- HDMI 8960 PLL power-down (15.7). Linux's disable writes bits 5 and 7 of the PLL PWRDN_B register, which are not its PD_PLL (bit
+  1) and PLL_PWRDN_B (bit 3) fields. Test on APQ8064: after disable read PLL STATUS0.PLL_LOCK; if it stays set, write PD_PLL = 1
+  and PLL_PWRDN_B = 0 and confirm the lock drops and the PHY current falls.
+- DSI 10 nm rescode offsets and LDO level (15.5). These are board-specific device-tree inputs; defaults are offset 0 and 400 mV.
+  Test per board: take the values from that board's device tree (Linux properties `qcom,phy-rescode-offset-top`,
+  `qcom,phy-rescode-offset-bot`, `qcom,phy-drive-ldo-level`) and check the eye or the panel's error counters.
+- DP LTTPR transparent versus non-transparent mode (12.7.3). Mainline trains repeaters in non-transparent mode, downstream sets
+  transparent mode; both follow the DP rules and nothing says which the Qualcomm PHY handles better with real repeaters. Test on
+  SC7180 or SM8250 with a repeater cable in both modes.
+- DP MST and DSC over DP (12.7.6, 12.7.7) are transcribed from the downstream driver only; mainline Linux has no MST or DP DSC
+  path to compare with. Test on SM8250 or later with an MST hub and a DSC-capable monitor: ACT completes (DP_MST_ACT reads 0) and
+  the monitor reports no DSC decode errors.
+- HDCP 1.x (12.5.1) is from Linux only; test on an MSM8974/APQ8084 board with an HDCP sink: HDCP_LINK0_STATUS shows RI_MATCHES and
+  the sink reports encryption.

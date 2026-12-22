@@ -8,20 +8,42 @@ This document covers the RDNA 4 discrete GPUs and the newer graphics IP generati
 |---|---|---|---|---|
 | Navi 44 | 12.0.0 | `CHIP_GFX1200`, level `GFX12` | Radeon RX 9060 series | Full |
 | Navi 48 | 12.0.1 | `CHIP_GFX1201`, level `GFX12` | Radeon RX 9070 series | Full |
-| (unnamed) | 12.1.0 | `CHIP_GFX1210`, level `GFX12_1` | multi-die compute accelerator (SoC v1.0), no graphics engine | Summary of differences (section 16.6) |
+| (unnamed) | 12.1.0 | `CHIP_GFX1210`, level `GFX12_1` | multi-die compute accelerator (SoC v1.0), no graphics engine | Section 16.6 and [Navi4x.Gc121.md](Navi4x.Gc121.md) |
 | (unnamed) | 13.x | `CHIP_GFX1310`, level `GFX13` | none in the kernel tree | Register differences only |
 
 How to recognise the hardware:
 
 - **PCI.** Vendor 0x1002, class display. The kernel does not match these chips by a device-id table entry; it matches any AMD display
-  device and identifies the chip from the IP discovery table (see [AmdgpuCore.md](AmdgpuCore.md)). The only device id recorded in the
-  trees are 0x7550 (Navi 48, PCI revision 0xC0, in a captured device description in Mesa) and 0x7551 (revision 0xC8, a Navi 48 board
-  listed in the kernel's "kicker firmware" table, section 8.1). The Navi 44 device ids are not in either tree (unverified).
+  device and identifies the chip from the IP discovery table (see [AmdgpuCore.md](AmdgpuCore.md)). The device ids appear only in
+  name tables, listed below.
 - **IP discovery.** The graphics core reports version 12.0.0 (Navi 44) or 12.0.1 (Navi 48). The driver family id is
   `AMDGPU_FAMILY_GC_12_0_0`.
 - **Revision.** The silicon revision is the field `STRAP_ATI_REV_ID_DEV0_F0` of `RCC_STRAP0_RCC_DEV0_EPF0_STRAP0` (NBIF). The
   "external revision" reported to user space is `revision + 0x40` for GC 12.0.0 and `revision + 0x50` for GC 12.0.1. User space
   identifies Navi 44 by external revision 0x40..0x4F and Navi 48 by 0x50..0xFE.
+- **Device ids and marketing names.** From the libdrm marketing-name table `data/amdgpu.ids` (libdrm commit 92e145ce), which maps
+  device id and PCI revision to a product name; the chip column follows from the external-revision ranges above and from the PCI ID
+  database (`pci.ids`, version 2025.06.09, which names 0x7550 "Navi 48" and 0x7590 "Navi 44" and lists the HDMI/DP audio function of
+  Navi 48 as device 0xAB40; it does not list 0x7551). Mesa's captured device description agrees for 0x7550 revision 0xC0, and the
+  kernel kicker table (section 8.1) for 0x7551 revision 0xC8.
+
+  | Device id | Revision | Product | Chip |
+  |---|---|---|---|
+  | 0x7550 | 0xC0 | Radeon RX 9070 XT | Navi 48 |
+  | 0x7550 | 0xC2 | Radeon RX 9070 GRE | Navi 48 |
+  | 0x7550 | 0xC3 | Radeon RX 9070 | Navi 48 |
+  | 0x7551 | 0xC0 | Radeon AI PRO R9700 | Navi 48 |
+  | 0x7551 | 0xC1 | Radeon AI PRO R9700S | Navi 48 |
+  | 0x7551 | 0xC8 | Radeon AI PRO R9600D | Navi 48 |
+  | 0x7590 | 0xC0 | Radeon RX 9060 XT | Navi 44 |
+  | 0x7590 | 0xC1 | Radeon RX 9060 XT LP | Navi 44 |
+  | 0x7590 | 0xC7 | Radeon RX 9060 | Navi 44 |
+  | 0x7590 | 0xCF | Radeon RX 9050 | Navi 44 |
+  | 0x7590 | 0xDF | Radeon RX 9050 4GB | Navi 44 |
+
+  libdrm spells the professional cards "AI Pro". When the table has no entry Mesa reports the name "AMD Unknown"
+  (`ac_gpu_info.c`); the "Radeon 9060" and "Radeon 9070" beside `CHIP_GFX1200` and `CHIP_GFX1201` in `amd_family.h` are only
+  comments. The driver never needs these ids: identification is by IP discovery.
 - **Topology of the captured Navi 48.** 4 shader engines, 2 shader arrays per engine, 64 compute units, 16 render backends, 8 hardware
   graphics contexts, `GB_ADDR_CONFIG` = 0x08200545, PCIe generation 4, GPU counter frequency 100 MHz.
 
@@ -43,7 +65,7 @@ The complete set of IP blocks on GC 12.0.0 and 12.0.1, in initialisation order:
 | HDP | 7.0.0 | host data path | section 6.5 |
 | LSDMA | 7.0.0 / 7.0.1 | small DMA engine for memory clears | section 13.2 |
 | SMUIO | 14.0.2 | ROM access, GPU clock counter | section 6.6 |
-| UMC | 8.14 | memory controller error reporting | not covered (section 19) |
+| UMC | 8.14 | memory controller error reporting | section 15.8 |
 
 Companion files:
 
@@ -53,6 +75,19 @@ Companion files:
   firmware ids.
 - [Navi4x.Swizzle.md](Navi4x.Swizzle.md): surface swizzle equations.
 - [Navi4x.Gfx13Registers.md](Navi4x.Gfx13Registers.md): how the GFX13 register set differs from GFX12.
+- [Navi4x.Commands.md](Navi4x.Commands.md): every GFX12 PM4 packet with its word layout, and how the GFX12 packet set differs from
+  GFX11 and GFX13.
+- [Navi4x.SmuInterface.md](Navi4x.SmuInterface.md): the SMU 14.0.2/14.0.3 driver interface tables (PPTable, metrics, overdrive,
+  ECC) with offsets and sizes.
+- [Navi4x.PerfCounters.md](Navi4x.PerfCounters.md): every performance counter block with its registers, counts and streaming
+  monitor block numbers.
+- [Navi4x.Formats.md](Navi4x.Formats.md): the section 11.8 rules applied to every Vulkan and Mesa format (features and hardware
+  encodings).
+- [Navi4x.Gc121.md](Navi4x.Gc121.md): GC 12.1.0 beyond the graphics core: die topology, partitions, NPS, memory hubs, interrupt
+  handler, NBIO, SDMA/LSDMA 7.1, PSP/SMU 15.0.8, RAS, UALink, reset.
+- [Navi4x.Gc121Registers.md](Navi4x.Gc121Registers.md): the GC 12.1.0 registers the Linux driver uses (`gc_12_1_0`, `gc_12_1_1`,
+  MMHUB 4.2.0, OSSSYS 7.1.0/8.0.1, NBIO 6.3.2, HDP 8.0.1, LSDMA 7.1.0, SMUIO and MP 15.0.8).
+- [Navi4x.Gc121Packets.md](Navi4x.Gc121Packets.md): the GC 12.1 PM4 packet subset and the SDMA 7.1 packet changes.
 
 Shared documents: [AmdgpuCore.md](AmdgpuCore.md) (driver core, IP discovery, BARs, memory manager, command submission interface),
 [FirmwarePspSmu.md](FirmwarePspSmu.md), [AtomBios.md](AtomBios.md), [DisplayCore.md](DisplayCore.md),
@@ -79,7 +114,22 @@ Linux (`drivers/gpu/drm/amd/`, commit 21eda3ea):
 - `include/uapi/drm/amdgpu_drm.h` (Linux tree root): user interface constants.
 - GC 12.1.0 (section 16.6): `amdgpu/soc_v1_0.c`, `amdgpu/soc_v1_0.h`, `amdgpu/gfx_v12_1.c`, `amdgpu/gfx_v12_1_pkt.h`,
   `amdgpu/gmc_v12_1.c`, `amdgpu/gfxhub_v12_1.c`, `amdgpu/mes_v12_1.c`, `amdgpu/imu_v12_1.c`, `amdgpu/sdma_v7_1.c`,
-  `amdgpu/sdma_v7_1_0_pkt_open.h`, `include/soc_v1_0_enum.h`, the GC 12.1 cases of `amdgpu/amdgpu_discovery.c` and `amdgpu/gmc_v12_0.c`.
+  `amdgpu/sdma_v7_1_0_pkt_open.h`, `include/soc_v1_0_enum.h`, the GC 12.1 cases of `amdgpu/amdgpu_discovery.c` and `amdgpu/gmc_v12_0.c`,
+  `amdgpu/psp_v15_0_8.c`, `amdkfd/kfd_svm.c` and `amdgpu/amdgpu_ualink.c` (atomics PTE bit). The companions
+  [Navi4x.Gc121.md](Navi4x.Gc121.md), [Navi4x.Gc121Registers.md](Navi4x.Gc121Registers.md) and
+  [Navi4x.Gc121Packets.md](Navi4x.Gc121Packets.md) also use `amdgpu/mmhub_v4_2_0.c`, `amdgpu/nbio_v6_3_2.c`, `amdgpu/ih_v8_0.c`,
+  `amdgpu/hdp_v8_0.c`, `amdgpu/lsdma_v7_1.c`, `amdgpu/smuio_v15_0_8.c`, `amdgpu/amdgpu_gmc.c` (NPS), `amdgpu/ualink_v1_0.c`,
+  `amdgpu/psp_gfx_if.h`, `pm/swsmu/smu15/smu_v15_0_8_ppt.c`, the `ras/` directory and the register headers `gc_12_1_0_*.h`,
+  `gc_12_1_1_*.h`, `mmhub_4_2_0_*.h`, `osssys_7_1_0_*.h`, `osssys_8_0_1_*.h`, `nbio_6_3_2_*.h`, `hdp_8_0_1_*.h`,
+  `lsdma_7_1_0_*.h`, `smuio_15_0_8_*.h`, `mp_15_0_8_*.h`.
+- Cleaner shader and isolation (section 10.2): `amdgpu/amdgpu_gfx.c`, `amdgpu/amdgpu_mes.c`, `amdgpu/amdgpu_ib.c`,
+  `amdgpu/amdgpu_job.c`, and `Documentation/gpu/amdgpu/process-isolation.rst` (Linux tree root).
+- SMU (section 15.7): `pm/swsmu/smu14/smu_v14_0_2_ppt.c`, `pm/swsmu/smu14/smu_v14_0.c`, `pm/swsmu/inc/pmfw_if/smu14_driver_if_v14_0.h`,
+  `pm/swsmu/inc/smu_v14_0_2_pptable.h`, `pm/swsmu/smu_cmn.c`.
+- RAS and UMC (section 15.8): `amdgpu/umc_v8_14.c`, `amdgpu/umc_v8_14.h`, `amdgpu/amdgpu_ras.c`, `amdgpu/amdgpu_umc.c`,
+  `include/asic_reg/umc/umc_8_14_0_*.h`.
+- SR-IOV (section 15.9): `amdgpu/mxgpu_nv.c`, `amdgpu/amdgpu_virt.c` and the `amdgpu_sriov_vf()` branches of the files above.
+- DF: `amdgpu/amdgpu_discovery.c` (the list of data-fabric versions with driver support).
 
 Mesa (`src/amd/`, commit 3a97c266):
 
@@ -91,6 +141,21 @@ Mesa (`src/amd/`, commit 3a97c266):
   `addrlib/src/core/addrlib3.*`, `addrlib/inc/addrtypes.h`: surface layout.
 - `vulkan/radv_cmd_buffer.c`, `vulkan/radv_image.c`, `vulkan/radv_physical_device.c`: register emission order and workarounds as
   applied by a real driver.
+- `packets/cp_pm4_table_data_gfx12.json`, `packets/pm4_it_opcodes_gfx12.h` (and the GFX11/GFX13 counterparts for comparison): the
+  PM4 packet database used for [Navi4x.Commands.md](Navi4x.Commands.md).
+- `common/ac_formats.c`, `vulkan/radv_formats.c`, `common/ac_surface.c` (DCC rules): format capabilities (section 11.8).
+- `common/gfx10_format_table.py`, `registers/gfx11-rsrc.json`, `vulkan/radv_image_view.c`, and outside `src/amd/` the files
+  `src/util/format/u_format.yaml`, `src/vulkan/util/vk_format.c` and `include/vulkan/vulkan_core.h`: the per-format table of
+  [Navi4x.Formats.md](Navi4x.Formats.md).
+- `common/ac_perfcounter.c`, `common/ac_perfcounter_gfx12.c`, `common/ac_spm.c`, `common/ac_spm.h`, `common/ac_sqtt.c`,
+  `vulkan/radv_perfcounter.c`, `vulkan/radv_sqtt.c`: performance counters, streaming monitor and thread trace (section 11.9).
+
+Other sources (each fact taken from them names them where it is used):
+
+- libdrm `data/amdgpu.ids` (commit 92e145ce): device id and revision to product name.
+- The PCI ID database `pci.ids` (version 2025.06.09): device names.
+- linux-firmware `amdgpu/` (file list and container headers only): which firmware files exist per IP version.
+- igt-gpu-tools `lib/amdgpu/amd_spm.c` (commit fdd72b2): a report of a streaming-monitor capture on a Navi 48 board (section 11.9).
 
 ## 3. Hardware overview
 
@@ -621,8 +686,18 @@ All files are in the `amdgpu/` firmware directory. `<gc>` is `gc_12_0_0` (Navi 4
 **Kicker images.** A board takes the `_kicker` variant of the RLC, IMU, PSP SOS, PSP TA and SMU images exactly when its PCI device id
 and PCI revision match an entry of a fixed list (`amdgpu/amdgpu_ucode.c`): device 0x7551 revision 0xC8 (a Navi 48 board, since the
 graphics images it selects are `gc_12_0_1_*`), and device 0x744B revision 0x00 (a Navi 31 board, see [Navi3x.md](Navi3x.md)). The
-SR-IOV virtual function never loads an RLC image. Because the only kicker files listed for MP0/MP1 are the 14.0.3 ones, the 0x7551
-board pairs GC 12.0.1 with MP0/MP1 14.0.3; that Navi 44 always pairs with 14.0.2 is not stated anywhere in the trees (unverified).
+SR-IOV virtual function never loads an RLC image.
+
+**Which MP0/MP1 version goes with which chip.** The driver never pairs them: it takes the MP0 and MP1 versions from the IP discovery
+table and handles 14.0.2 and 14.0.3 in the same code paths, so neither the kernel, Mesa, libdrm nor the firmware images (whose
+strings name no chip) state the pairing. The one piece of evidence is the kicker list: the 0x7551 revision 0xC8 board selects
+`gc_12_0_1_*` kicker images for the graphics core and `psp_14_0_3_*` and `smu_14_0_3` kicker images, and linux-firmware ships kicker
+images only for those versions; so Navi 48 (GC 12.0.1) has MP0/MP1 14.0.3. That Navi 44 (GC 12.0.0) has 14.0.2 is the remaining
+combination, not a stated fact; it needs the hardware check listed in section 19. The two versions differ in the driver in these
+places: RAS is supported only on MP0 14.0.3 (section 15.8); the firmware-reservation query (the PSP commands that report the
+firmware-reserved video memory ranges) needs PSP SOS version 0x3B0E0D or later on 14.0.2 and 0x3A0E14 or later on 14.0.3
+(`amdgpu_psp.c`); the SMU message that enables the graphics power features is sent only on MP1 14.0.2 (`smu_v14_0_2_ppt.c`); and
+the metrics energy accumulator is reported only on MP1 14.0.3 with SMU firmware 0x00685000 or later.
 
 Header layouts (all fields 32-bit little-endian unless noted). Every file starts with the common header:
 
@@ -851,7 +926,7 @@ Messages are 64-dword frames written to the MES ring of a pipe (section 10.4).
 | 55:54 | MTYPE | memory type: 0 normal cached (default), 3 uncached; the full hardware enumeration is 0 C_RW_US, 2 C_RO_S, 3 UC, 4 C_RW_S, 6 C_RO_US in a wider field of which the kernel uses two bits |
 | 56 | PRT | partially-resident texture page: accesses to an invalid page with this bit do not fault |
 | 58 | DCC | GFX12: the page holds a compressed surface (the memory controller keeps compression metadata for it) |
-| 59 | BUS_ATOMICS | (unverified use) |
+| 59 | BUS_ATOMICS | GC 12.1 only: the page may be the target of atomic operations carried over the bus. GC 12.0.x leaves it clear (no code path of `gmc_v12_0.c` sets it). On GC 12.1 `gmc_v12_1.c` sets it on every mapping whose memory is local video memory, or when the PCIe link supports atomics; it is set on NPA pages (section 16.6), by `kfd_svm.c` for shared-virtual-memory ranges on GC 12.1.0 when the link supports atomics, and by `amdgpu_ualink.c` for UALink peer mappings |
 | 62:58 | BFS (directory entries) | block fragment size in a directory entry |
 | 63 | IS_PTE / PDE-as-PTE | on a directory entry: this entry is a leaf (huge page) |
 
@@ -1002,14 +1077,39 @@ is published, the ring is padded with NOPs so that the write pointer is a multip
 (alignment mask 0xFF), 16 dwords on SDMA rings (mask 0xF) and 2 dwords on MES rings (mask 1). Indirect buffers are padded the same
 way at their end.
 
-RUN_CLEANER_SHADER (0xD2) is emitted between jobs of different processes when the firmware versions of section 8.1 are met; the GFX12
-kernel code provides no cleaner shader binary of its own (unverified which code the firmware runs). SET_Q_PREEMPTION_MODE (0xF0) is
-defined for GFX11 and later but not emitted by the GFX12 kernel code. Its layout as the GFX11 kernel emits it (`gfx_v11_0.c`,
-`nvd.h`) is 8 body dwords: shadow area address low, high; GDS backup address low, high; context save area address low, high; a
-dword holding the indirect buffer VMID from bit 0 up (`IB_VMID`; the header gives no width; written only with a shadow area); a dword
-whose bit 0
-(`INIT_SHADOW_MEM`) asks the firmware to initialise the shadow area. Whether the GFX12 firmware accepts the packet with the same
-layout is not shown by the sources (unverified).
+**Cleaner shader.** Purpose (`Documentation/gpu/amdgpu/process-isolation.rst`): a short shader run between jobs of different
+processes that clears the local data share and the general-purpose registers, so that one process cannot read data left behind by
+another. On GC 12.0.0 and 12.0.1 the kernel turns the feature on only when the firmware is new enough: ME version 2480 or later, PFP
+2530 or later, MEC 2680 or later and MES 100 or later. Unlike GFX9.4 and GFX11, the GFX12 kernel carries no cleaner shader binary and
+never uploads one: the shader is part of the command-processor and MES firmware, and the kernel only tells MES where to write the
+fence it uses, in the SET_HW_RSRC_1 message (`cleaner_shader_fence_mc_addr` = the GPU address of that pipe's own resource-1 area)
+together with `mes_kiq_unmap_timeout` = 0xA (the unit is 100 ms, so one second). SET_HW_RSRC_1 goes to the KIQ pipe right after its SET_HW_RSRC when unified MES is
+enabled, and to the scheduler pipe when the MES scheduler version (low bits) is 0x4B or later. If isolation is already enforced
+for partition 0 at bring-up, SET_HW_RSRC itself carries `limit_single_process` = 1. (GFX11, by contrast, passes the address of a kernel-supplied shader, shifted right by 8, in dwords 4
+and 5 of the KIQ SET_RESOURCES packet.) The shader is started in two ways:
+
+- In a job: when isolation is enforced for a partition and the job is the first of a new process on that partition (the "isolation
+  spearhead"), the ring emits RUN_CLEANER_SHADER (0xD2, one reserved body dword, accepted by PFP and MEC per
+  [Navi4x.Commands.md](Navi4x.Commands.md)) before the job's indirect buffers: inside the VM flush part of the frame, after the
+  COND_EXEC and the pipeline sync and before the TLB flush (`amdgpu_vm.c`). Only isolation mode 1 of the sysfs `enforce_isolation`
+  control sets the per-job flag; mode 2 (legacy isolation) and mode 3 (isolation without the cleaner) never run it
+  (`amdgpu_cs.c`). The sysfs control `run_cleaner_shader` runs it on
+  demand by submitting a 16-dword NOP indirect buffer with that flag on a compute ring of the chosen partition.
+- Through MES: the MISC message has an operation `LAUNCH_CLEANER_SHADER` (10) in `mes_v12_api_def.h`; the kernel does not send it.
+  When the isolation setting changes, the kernel sends MISC `CHANGE_CONFIG` with the option "limit to a single process"
+  (`limit_single_process`) set or cleared for each partition (`amdgpu_mes_update_enforce_isolation`), so that MES itself runs only
+  one process at a time and cleans between them.
+
+The instructions of the firmware-resident shader are not in any source (section 19).
+
+**SET_Q_PREEMPTION_MODE (0xF0) is not a GFX12 packet.** `nvd.h` still defines the opcode and the GFX11 kernel emits it, but Mesa's
+GFX12 packet database (`cp_pm4_table_data_gfx12.json`) and opcode list do not contain it, nor do those of GFX13, while the GFX11
+database does; the GFX12 kernel never emits it. On GFX12 preemption is configured through MES and the queue descriptor's shadow,
+GDS backup and context save areas (section 10.3). The other packets that GFX12 dropped or added relative to GFX11 are listed in
+[Navi4x.Commands.md](Navi4x.Commands.md) ("Differences from the GFX11 and GFX13 packet tables"). For comparison, the GFX11 form
+(`gfx_v11_0.c`, `nvd.h`) is 8 body dwords: shadow area address low, high; GDS backup address low, high; context save area address
+low, high; a dword holding the indirect buffer VMID from bit 0 up (`IB_VMID`, written only with a shadow area); a dword whose bit 0
+(`INIT_SHADOW_MEM`) asks the firmware to initialise the shadow area.
 
 On GFX12 the kernel does not use the CE (constant engine) and has no register shadowing for kernel queues; user space saves and
 restores nothing across preemption either: the firmware uses the shadow and work areas given in the queue descriptor (section 10.3).
@@ -1513,6 +1613,162 @@ changed:
 - Uncached (bypass GL2) reads and writes of the same address can be reordered on GFX12; shaders that need ordering must wait
   explicitly.
 
+### 11.8 Format capabilities
+
+There is no per-format capability table in the hardware or in the sources; Mesa decides each capability from the format's channel
+layout with the rules below (`ac_formats.c`, shared by RadeonSI and RADV, and `radv_formats.c`). The register encodings of the
+formats (`COLOR_*`, `Z_*`, the image `FORMAT` enumeration) are in [Navi4x.Registers.md](Navi4x.Registers.md); GFX12 uses the GFX11
+image-format table. [Navi4x.Formats.md](Navi4x.Formats.md) applies these rules to every format: for each Vulkan format the RADV
+feature set (optimal, linear, buffer) with its image `FORMAT`, colour-target and depth encodings, and for each of the 495 Mesa formats
+the image, sampling, colour-target, blending, depth and buffer-fetch encodings. It is generated by a script from Mesa's format and
+register databases.
+
+**Render target (colour).** A format can be a colour target when both its colour-buffer format and its component swap are defined:
+
+- Only plain (non-compressed, non-subsampled) formats, plus two packed float formats: R11G11B10_FLOAT (`COLOR_10_11_11`) and
+  R9G9B9E5_FLOAT (`COLOR_5_9_9_9`, GFX10.3 and later).
+- Mixed formats (channels of different types) are refused, except depth/stencil layouts. USCALED/SSCALED formats are refused.
+- Channel sizes map to: one channel 8/16/32 (`COLOR_8`, `_16`, `_32`; a 64-bit channel uses `COLOR_32_32`); two equal channels
+  8/16/32 (`COLOR_8_8`, `_16_16`, `_32_32`), 8+24 (`COLOR_24_8`) and 24+8 (`COLOR_8_24`); three channels only 5-6-5 (`COLOR_5_6_5`)
+  and 32-8-24 (`COLOR_X24_8_32_FLOAT`); four equal channels 4/8/16/32; 5-5-5-1 (`COLOR_1_5_5_5`), 1-5-5-5 (`COLOR_5_5_5_1`),
+  10-10-10-2 (`COLOR_2_10_10_10`), 2-10-10-10 (`COLOR_10_10_10_2`). Three-channel 8, 16 and 32-bit formats are not renderable,
+  and RADV does not offer 64-bit channel formats as colour targets.
+- Component swap from the swizzle: one channel X = STD, in W = ALT_REV; two channels XY = STD, YX = STD_REV, X__Y = ALT, Y__X =
+  ALT_REV; three channels starting with X = STD, ZYX = STD_REV; four channels XYZW = STD, WZYX = STD_REV, ZYXW = ALT, YZWX =
+  ALT_REV (the first and last channel may be absent). Any other order is not renderable.
+- On GFX12 the SX export of R9G9B9E5 with 16-bit exports uses the `9_9_9_E5` down-conversion directly; GFX10.3 to GFX11 needed a
+  colour-mask workaround for an RB+ bug that GFX12 does not have.
+
+**Blending.** Not available for pure integer formats (UINT/SINT) and for the `COLOR_8_24`, `COLOR_24_8` and `COLOR_X24_8_32_FLOAT`
+layouts.
+
+**Depth and stencil.** `Z_16` (Z16, also with S8), `Z_32_FLOAT` (Z32F, also with S8X24); stencil-only S8. `Z_24` exists in the
+enumeration but is not present on GFX12 (`ac_translate_dbformat`); RADV never offers D24 formats.
+
+**Sampling.** Every format that has an image data format, except R64_UINT/R64_SINT (RADV) and USCALED/SSCALED number formats;
+linear filtering for UNORM, SNORM, FLOAT and SRGB number formats. Min/max reduction filtering is allowed for every format on GFX9
+and later (`ac_is_reduction_mode_supported`). ETC2 and ASTC are not native on GFX12 (`has_etc_support` is set only for a few older
+chips): RADV can emulate them by decompressing in a shader, which it enables when the application configuration asks for it. Block-compressed formats can be used with indirect image copies on GFX12 (GFX9 to GFX11.5 could
+not, because of a mip-level problem).
+
+**Storage images** (RADV; depth/stencil formats excluded). Number formats UNORM, SNORM, UINT, SINT and FLOAT; data formats 8,
+16, 32, 8_8, 16_16, 32_32, 8_8_8_8, 16_16_16_16, 32_32_32_32, 10_11_11, 11_11_10, 10_10_10_2, 2_10_10_10, 5_6_5, 1_5_5_5,
+5_5_5_1, 4_4_4_4, and 5_9_9_9 on GFX10.3 and later. Image atomics on R32_UINT, R32_SINT, R32_SFLOAT, R64_UINT and R64_SINT.
+
+**Tiled images.** A format whose texel size is not a power of two (the three-channel formats) cannot be used with a tiled (swizzled)
+layout, only linear (`radv_formats.c`).
+
+**Compression (DCC).** On GFX12 compression is transparent: there is no separate metadata plane, and every format pair is
+compatible for compressed reinterpretation (GFX11 and later). A surface is compressed when its modifier says so, or, without a
+modifier, when compression is not disabled for it and it is a depth/stencil surface, a multisampled surface, or not linear
+(scanout surfaces may be compressed on GFX12). The largest compressed block is 256 bytes, except 128 bytes for scanout surfaces when
+the kernel's DRM minor version is below 63. Multi-planar formats may use DCC on GFX12 (not on earlier levels). The per-buffer
+compression metadata the kernel keeps is described in section 11.3.
+
+### 11.9 Performance counters, streaming counters and thread trace
+
+All blocks, their counter counts, select and counter registers and streaming-monitor block numbers are in
+[Navi4x.PerfCounters.md](Navi4x.PerfCounters.md). The programming below is that of Mesa (`ac_perfcounter.c`, `ac_spm.c`,
+`ac_sqtt.c`, `radv_perfcounter.c`); all registers are user-configuration registers written with SET_UCONFIG_REG, except where noted.
+
+**Selecting instances.** `GRBM_GFX_INDEX` (0x30800): `INSTANCE_INDEX` [6:0], `SA_INDEX` [9:8], `SE_INDEX` [19:16],
+`SA_BROADCAST_WRITES` [29], `INSTANCE_BROADCAST_WRITES` [30], `SE_BROADCAST_WRITES` [31]. On GFX11 and later the instances of
+blocks inside a WGP are addressed per WGP: TA, TD and TCP instance `i` is `((i / 2) << 2) | (i % 2)` (bits 4:2 the WGP, bits 1:0
+the CU), SQ_WGP instance `i` is `i << 2`. Mesa measured this on GFX11.5 and notes that GFX12, with the same WGP layout, is
+untested. Instance counts that depend on the chip: CB and DB = render backends per shader array; GL2C, GCEA and GCEA_SE = number of
+GL2 channels; TA, TD and TCP = largest number of enabled CUs in a shader array; SQ_WGP = half of that; DMA = smaller of 2 and the
+SDMA engine count; RMI = 2 x render backends per shader array. Restore broadcast (all three broadcast bits) when done.
+
+**Sampled counters (per command buffer).**
+
+1. Reset: `CP_PERFMON_CNTL` (0x36020; the GFX12 register database names it `CP_CP_PERFMON_CNTL`): `PERFMON_STATE` [3:0] = 0 (disable and reset). Fields: `PERFMON_STATE` [3:0] and
+   `SPM_PERFMON_STATE` [7:4] (0 disable and reset, 1 start, 2 stop, 4 disable and reset "phantom", 5 count and dump "phantom"),
+   `PERFMON_ENABLE_MODE` [9:8], `PERFMON_SAMPLE_ENABLE` [10].
+2. Enable the SQ events: `SPI_SQG_EVENT_CTL` (0x31120) `ENABLE_SQG_TOP_EVENTS` [0] and `ENABLE_SQG_BOP_EVENTS` [1]. No clock-gating
+   override is needed on GFX11 and later. For SQ counters set `SQ_PERFCOUNTER_CTRL` (0x36780) and `SQG_PERFCOUNTER_CTRL` (0x36760)
+   to 0x7F (stage enables: `PS_EN` [0], `GS_EN` [2], `HS_EN` [4], `CS_EN` [6]; the `DISABLE_ME*PIPE*_PERF` bits [19:14] exclude
+   queues).
+3. For each block and instance: select it in `GRBM_GFX_INDEX`, then write the select registers with SET_UCONFIG_REG with the
+   "reset filter CAM" header bit set. Generic select layout (for example `CB_PERFCOUNTER0_SELECT`): `PERF_SEL` [9:0], `PERF_SEL1`
+   [19:10], `CNTR_MODE` [23:20], `PERF_MODE1` [27:24], `PERF_MODE` [31:28]; `SELECT1`: `PERF_SEL2` [9:0], `PERF_SEL3` [19:10],
+   `PERF_MODE3` [27:24], `PERF_MODE2` [31:28]. The command-processor blocks (CPF, CPC, CPG) differ: [23:20] is `SPM_MODE`, [27:24]
+   `CNTR_MODE1` and [31:28] `CNTR_MODE0`. SQ/SQG selects: `PERF_SEL` [8:0], `SPM_MODE` [23:20], `PERF_MODE` [31:28]; Mesa also ORs
+   0xF000 into SQ selects, a GFX10 bank-mask field that the GFX12 register database no longer defines. For sampled counting Mesa
+   writes only `PERF_SEL` and leaves `SELECT1` 0.
+4. Start: `CP_PERFMON_CNTL.PERFMON_STATE` = 1; on a graphics queue EVENT_WRITE `PERFCOUNTER_START` (event 23); and
+   `COMPUTE_PERFCOUNT_ENABLE` (0xB82C, a persistent shader register) = 1 so that compute work is counted ("windowed" counters).
+5. Sample: EVENT_WRITE `PERFCOUNTER_SAMPLE` (27), wait for idle, then `CP_PERFMON_CNTL` = stop (2) with `PERFMON_SAMPLE_ENABLE`.
+   GFX12 workaround (GFX12 only, `radv_perfcounter.c`): the CP's writes and reads of SQG registers may complete out of order, so
+   after each sample, for each shader engine, write `SQG_PERFCOUNTER_CTRL` = 0x7F with `DISABLE_ME1PIPE3_PERF` set after the begin
+   sample and clear after the end sample, then wait with WAIT_REG_MEM (register space, function equal, mask 0xFFFFFFFF, poll
+   interval 4) until the register reads back that value, before the counters are read.
+6. Read every counter with COPY_DATA: source select 4 (performance counter), destination 2 (memory through L2), count select (64
+   bits), write confirm; source = the counter's LO register address. The PC block is an exception: the register database calls its
+   first counter address 0x34630 `PC_PERFCOUNTER0_HI` and 0x34634 `..._LO`, and Mesa reads from 0x34630 as the low half, noting that
+   the names seem inverted. The MCVML2 counters have their two LO registers before the two HI registers.
+7. Stop: EVENT_WRITE `PERFCOUNTER_STOP` (24) and `COMPUTE_PERFCOUNT_ENABLE` = 0.
+
+Event numbers RADV uses on GFX12 for its built-in counters: GRBM `GUI_ACTIVE` 2; CPF `STAT_BUSY` 0x18; SQ `WAVES` 0x13; SQ_WGP
+`INSTS_LDS` 0x2D, `INSTS_SALU` 0x2E, `INSTS_SMEM` 0x2F, `INSTS_VALU` 0x32, `INSTS_TEX_LOAD` 0x36, `INSTS_TEX_STORE` 0x37,
+`INST_CYCLES_VALU` 0x63; GL2C `REQ` 0x3, `MISS` 0x2A, `EA_WRREQ` 32/64/128/256 bytes 0x71..0x74, `EA_RDREQ` 32/64/128/256 bytes
+0x92..0x95; TCP `REQ` 0x9, `REQ_MISS` 0x11.
+
+**Streaming performance monitor (SPM).** The RLC samples selected counters at a fixed interval into a ring in memory.
+
+1. `RLC_SPM_PERFMON_CNTL` (0x37200): `PERFMON_RING_MODE` [13:12] = 0 (no stall, no interrupt on overflow), `PERFMON_SAMPLE_INTERVAL`
+   [31:16] in shader clocks, at least 32 (Mesa default 4096). `RLC_SPM_PERFMON_RING_BASE_LO` (0x37204) / `_HI` (0x37208, bits 15:0)
+   and `RLC_SPM_PERFMON_RING_SIZE` (0x3720C); base and size aligned to 32 bytes.
+2. `RLC_SPM_ACCUM_MODE` (0x3726C) = 0. `RLC_SPM_PERFMON_SEGMENT_SIZE` (0x3721C): `TOTAL_NUM_SEGMENT` [15:0] = all muxsel lines,
+   `GLOBAL_NUM_SEGMENT` [23:16] = global lines, `SE_NUM_SEGMENT` [31:24] = the largest per-SE line count. `RLC_SPM_RING_WRPTR`
+   (0x37210, pointer in bits 31:5) = 0.
+3. Muxsel RAM: a line is 16 entries of 16 bits (8 dwords). Global lines go through `RLC_SPM_GLOBAL_MUXSEL_ADDR` (0x37220, [9:0]) and
+   `_DATA` (0x37224); per-SE lines (select the SE in `GRBM_GFX_INDEX`) through `RLC_SPM_SE_MUXSEL_ADDR` (0x37228) and `_DATA`
+   (0x3722C), written with WRITE_DATA to the register without address increment. Entry layout on GFX11 and later: counter [4:0]
+   (2 x wire + 1 for the odd half), instance [9:5], shader array [10], block [15:11] (block numbers in the companion). The global
+   segment starts with four timestamp entries 0xF840..0xF843. Counters alternate between even and odd lines. SQ_WGP muxsel
+   instances count two per WGP; GL2C channel instances are interleaved (first half of the channels at even, second half at odd
+   instances). Both were measured on GFX11.5; Mesa assumes GFX12 matches.
+4. Counter selects for SPM: generic blocks use up to four 16-bit counters per module (`PERF_SEL`/`PERF_SEL1` in SELECT,
+   `PERF_SEL2`/`PERF_SEL3` in SELECT1), with the 16-bit clamp mode 1 in [23:20]. SQG counters are 32-bit only (`SPM_MODE` = 3).
+   SQ_WGP counters use `SPM_MODE` = 1 and must be written four times, once for each value of the low two instance bits (each
+   addresses a quarter of the WGP; measured on GFX11.5, assumed for GFX12).
+5. Start: `CP_PERFMON_CNTL` = `PERFMON_STATE` 0 | `SPM_PERFMON_STATE` 1, then the windowed start (step 4 of the sampled counters).
+   Stop: the windowed stop, then `SPM_PERFMON_STATE` 2 (GFX10 and GFX10.3 leave SPM running). Reset: both states 0.
+6. Reading: the first 32 bytes of the ring are a header; its first dword is the amount of data written, in bytes on GFX12 (in
+   32-byte units on GFX11 to GFX11.7). A sample is `lines x 32` bytes and starts with the 64-bit timestamp.
+
+Independent report (igt-gpu-tools `lib/amdgpu/amd_spm.c`, commit fdd72b2): a capture on a Navi 48 board faulted in the RLC until the
+test reserved a VMID for the capture and used the windowed start/stop sequence, and until it skipped the 32-byte ring header; after
+that, samples and timestamps were correct. The CPF busy counter still read zero there; that test writes its 16-bit mode into bits
+31:28 of `CPF_PERFCOUNTER0_SELECT` (`CNTR_MODE0`), whereas Mesa's generic path writes 1 into bits 23:20, which on the CP blocks is
+`SPM_MODE`. Which field the RLC needs for the CP blocks is not settled by either source (section 19).
+
+**Thread trace (SQTT).** Per shader engine, with `GRBM_GFX_INDEX` = that SE, shader array 0, instance broadcast:
+
+1. `SQ_THREAD_TRACE_BUF0_SIZE` (0x36798, `SIZE` [21:0]) = size >> 12; `SQ_THREAD_TRACE_BUF0_BASE_LO` (0x3679C) = address >> 12;
+   `SQ_THREAD_TRACE_BUF0_BASE_HI` (0x367A0, [12:0]) = address >> 44; `SQ_THREAD_TRACE_WPTR` (0x367BC) = 0.
+2. `SQ_THREAD_TRACE_MASK` (0x367B4): `SIMD_SEL` [1:0] = 0, `WGP_SEL` [7:4] = 0 (the first CU; GFX12 counts CUs here), `SA_SEL` [9]
+   = 0, `WTYPE_INCLUDE` [16:10] = 0x7F without the bits 0x02, 0x08 and 0x20.
+3. `SQ_THREAD_TRACE_TOKEN_MASK` (0x367B8): `REG_INCLUDE` [23:16] = SQDEC 0x01 | SHDEC 0x02 | GFXUDEC 0x04 | COMP 0x08 | CONTEXT 0x10
+   | CONFIG 0x20 (OTHER 0x40 and READS 0x80 excluded); `TOKEN_EXCLUDE` [11:0] = VMEMEXEC 0x1 | ALUEXEC 0x2, plus VALUINST 0x4,
+   IMMEDIATE 0x20 and INST 0x100 when instruction timing is not wanted (the others: WAVERDY 0x8, IMMED1 0x10, REG 0x40, EVENT 0x80,
+   UTILCTR 0x200, WAVEALLOC 0x400, PERF 0x800); `BOP_EVENTS_TOKEN_INCLUDE` [13] = 1; `EXCLUDE_BARRIER_WAIT` [14] = 1;
+   `REG_EXCLUDE` [28:26] = 2.
+4. `SQ_THREAD_TRACE_CTRL` (0x367B0) last: `MODE` [1:0] = 1, `HIWATER` [8:6] = 5, `REG_AT_HWM` [10:9] = 2, `SPI_STALL_EN` [11],
+   `SQ_STALL_EN` [12], `UTIL_TIMER` [14] = 1, `LOWATER_OFFSET` [22:20] = 4, `DRAW_EVENT_EN` [31]. (Other fields: `GL1_PERF_EN` [3],
+   `INTERRUPT_EN` [4], `DOUBLE_BUFFER` [5], `STALL_ALL_SIMDS` [13], `WAVESTART_MODE` [16:15], `SYNC_COUNT_MARKERS` [18],
+   `SYNC_COUNT_DRAWS` [19], `GL1X_PREFETCH_PAGE` [26:23], `AUTO_FLUSH_PADDING_DIS` [28], `AUTO_FLUSH_MODE` [29],
+   `NCP_REG_TOKEN_EN` [30].)
+5. Restore broadcast; start with EVENT_WRITE `THREAD_TRACE_START` (51), or on a compute queue `COMPUTE_THREAD_TRACE_ENABLE`
+   (0xB878) = 1. Stop with `THREAD_TRACE_STOP` (52) then `THREAD_TRACE_FINISH` (55).
+6. Per SE: wait until `SQ_THREAD_TRACE_STATUS` (0x367D0) `FINISH_DONE` [23:12] is non-zero, write `CTRL` with `MODE` 0, wait until
+   `BUSY` [25] is 0 (other fields: `FINISH_PENDING` [11:0], `WRITE_ERROR` [24], `OWNER_VMID` [31:28]), then copy `WPTR` (`OFFSET`
+   [28:0] in 32-byte units, `BUFFER_ID` [31]), `STATUS` and `SQ_THREAD_TRACE_DROPPED_CNTR` (0x367E8) to memory.
+
+Buffer layout: one 12-byte record per SE (write offset, status, dropped count), then, from the next 4 KiB boundary, one data area of
+the per-SE size for each SE (Mesa default 32 MiB per SE). The trace is complete unless the write offset x 32 equals the per-SE size
+minus 32, in which case the buffer overflowed and must be enlarged; the dropped counter is not reliable for that.
+
 ## 12. Display
 
 Navi 4x uses DCN 4.0.1. Everything about the display controller (pipes, planes, link training, DMUB firmware, DSC, HDMI and
@@ -1627,8 +1883,8 @@ Client ids: 0x00 IH, 0x02 ATHUB, 0x03 BIF, 0x04 DCN, 0x05 ISP, 0x06 MP3, 0x07 RL
 | GFX | 70 | SDMA fence of a user queue | source data 0 >> the `OFFSET` field shift is the doorbell offset |
 | GFX | 0 | UTCL2 (GFXHUB) page fault | section 9.5 |
 | VMC (0x12) | 0 | MMHUB page fault (VM fault source of the VMC client) | section 9.5 |
-| DF (0x17) | 0 | memory ECC | not covered |
-| BIF (0x03) | (ATHUB error event) | RAS error event from ATHUB; status and clear bits in `BIF_BX0_BIF_DOORBELL_INT_CNTL` | not covered |
+| DF (0x17) | 0 | memory ECC | section 15.8 |
+| BIF (0x03) | 0x61 (ATHUB error event) | RAS fatal-error event from ATHUB (the data fabric froze); status and clear bits in `BIF_BX0_BIF_DOORBELL_INT_CNTL` | section 15.8 |
 | IH (0x00) | 0 | ring 1 has entries | process ring 1 |
 
 Other source ids of the GFX and GRBM_CP clients: 1 UTCL2 data poisoning, 10 memory access monitor, 48 SDMA atomic return done, 50
@@ -1765,6 +2021,92 @@ The kernel allows unprivileged reads of: `GRBM_STATUS`, `GRBM_STATUS2`, `GRBM_ST
 `CP_STAT`, `CP_STALLED_STAT1..3`, `CP_CPF_BUSY_STAT`, `CP_CPF_STALLED_STAT1`, `CP_CPF_STATUS`, `CP_CPC_BUSY_STAT`,
 `CP_CPC_STALLED_STAT1`, `CP_CPC_STATUS`, `GB_ADDR_CONFIG`.
 
+### 15.7 SMU driver interface tables
+
+The SMU firmware (MP1 14.0.2 and 14.0.3) and the driver exchange tables in video memory through the table-transfer messages of
+[FirmwarePspSmu.md](FirmwarePspSmu.md) section 6.8. Every structure, enumeration and constant of the interface, with offsets and
+sizes, is in [Navi4x.SmuInterface.md](Navi4x.SmuInterface.md), which also lays out the packed combined power-play table; the same
+header is covered in [FirmwarePspSmu.TablesSmu14Smu15.md](FirmwarePspSmu.TablesSmu14Smu15.md), and the sizes of all 37 structures
+agree between the two. The message numbers and the driver's maps are in
+[FirmwarePspSmu.SmuMessages.md](FirmwarePspSmu.SmuMessages.md) and [FirmwarePspSmu.SwsmuMaps.md](FirmwarePspSmu.SwsmuMaps.md).
+
+- **Interface version.** The driver's header is driver-interface version 0x2E (`smu_v14_0_2_ppt.c`). At start it reads the
+  firmware's interface version with the GetDriverIfVersion message and only logs both values (`smu_cmn_check_fw_version`); it does
+  not compare them and carries on with the layouts of its own header.
+- **Tables** (`smu_v14_0_2_tables_init`), each a separate buffer in video memory, aligned to a page: PPTABLE (`PPTable_t`, 4468
+  bytes), WATERMARKS (`Watermarks_t`), SMU_METRICS (`SmuMetricsExternal_t`, 412 bytes), I2C_COMMANDS (`SwI2cRequest_t`), OVERDRIVE
+  (`OverDriveTable_t`, 156 bytes), PMSTATUSLOG (tool buffer of 0x19000 bytes), ACTIVITY_MONITOR_COEFF
+  (`DpmActivityMonitorCoeffIntExternal_t`), COMBO_PPTABLE (0x4000 bytes) and ECCINFO (`EccInfoTable_t`, 576 bytes). The firmware
+  table ids are in the companion (for example `TABLE_PPTABLE` 0, `TABLE_COMBO_PPTABLE` 1, 13 tables in all).
+- **Power-play table.** The table is not taken from the video BIOS: the driver asks the SMU for table `TABLE_COMBO_PPTABLE` (1) and
+  receives the packed `smu_14_0_2_powerplay_table` (5812 bytes) defined in `smu_v14_0_2_pptable.h`. It copies the embedded
+  firmware table (`smc_pptable`, at offset 0x540) into its `PPTable_t`, then reads the header: `platform_caps` bit HARDWAREDC
+  means AC/DC switching is signalled by a GPIO; BACO means the board supports bus-active-chip-off; MACO (only with BACO) means
+  memory can be kept in self refresh during BACO, so the BACO sequence becomes BAMACO. Overdrive is turned off when the
+  `FeatureCtrlMask` of either the basic minimum or maximum overdrive limits (`SkuTable.OverDriveLimitsBasicMin/Max`) is 0. The
+  board has no fan control when the fan-control feature bit is clear in `PFE_Settings.FeaturesToRun[0]`. A virtual function skips
+  all of this.
+- **Metrics.** The driver reads SMU_METRICS and reports it as GPU metrics version 1.3. The graphics and memory clock it reports is
+  the frequency after deep sleep when the activity is at or below a busy threshold, otherwise the one before deep sleep. The energy
+  accumulator is reported only on MP1 14.0.3 with firmware 0x00685000 or later (section 8.1).
+
+Units and meanings of the individual table fields are given only by their names in the header; see section 19.
+
+### 15.8 Memory error reporting (UMC 8.14) and RAS
+
+- **When RAS is active.** On bare metal the driver supports RAS on these chips only when MP0 is 14.0.3 (`amdgpu_ras_asic_supported`),
+  that is on Navi 48 (section 8.1); a virtual function never has RAS on MP0 14.x. Which blocks are covered then comes from the PSP
+  or from the video BIOS memory-ECC and SRAM-ECC flags (see [AmdgpuCore.md](AmdgpuCore.md)).
+- **Topology.** Each UMC instance has 2 channels; the number of instances is the number of UMC entries in the IP discovery table.
+  Register addresses (`umc_8_14_0_offset.h`, segment 0 of the UMC block): channel `c` of instance `u` is at the channel-0 address +
+  `0x400 x c + 0x40000 x u` dwords. The driver reaches them through the PCIe indirect index/data registers with the byte address
+  (dword address x 4), not through the MMIO BAR.
+- **Registers.** `UMCCH0_GeccErrCntSel` (0x328): `GeccErrInt` [13:12] (1 = report through an APIC interrupt), `GeccErrCntEn` [15],
+  `PoisonCntEn` [17:16]. `UMCCH0_GeccErrCnt` (0x329): `GeccErrCnt` [15:0] correctable errors, `GeccUnCorrErrCnt` [31:16]
+  uncorrectable errors.
+- **Init** (per channel): read `GeccErrCntSel`, set `GeccErrInt` = 1, write it back; write `GeccErrCnt` = the initial value 0 (the
+  counter maximum 0xFFFF minus the interrupt threshold 0xFFFF).
+- **Query** (per channel): read `GeccErrCnt`; correctable count += `GeccErrCnt` - initial value, uncorrectable count +=
+  `GeccUnCorrErrCnt` - initial value; after all channels, write the initial value back to every channel.
+- **Interrupt.** The memory ECC interrupt arrives as IH client DF (0x17), source id 0 (the kernel registers it under the SOC21 client
+  name for GC 12.0.0 and the SoC v1.0 name otherwise; both are 0x17). It is not registered on a virtual function. Its enable hook
+  does nothing; the handler passes the entry to the RAS core, which then runs the query above. The UMC 8.14 code provides only the
+  count query and the counter init: no error-address decoding, no bad-page retirement and no poison handling of its own.
+- **Data fabric.** The DF version also comes from the discovery table. The kernel has data-fabric code only for DF 1.7, 3.6, 4.3,
+  4.6.2, 4.15 and 5.0.2; it adds no DF functions for these chips, so nothing in the driver programs or reads the Navi 4x DF. Its
+  version is unknown (section 19).
+- **Fatal-error event.** NBIF 6.3.1 reports only fatal errors: the ATHUB error event tells software that the data fabric has frozen
+  after a system fatal error. The driver installs it only when RAS covers the DF block, on bare metal. It is registered as BIF client
+  source 0x61; enabling it clears `RAS_ATHUB_ERR_EVENT_INTERRUPT_DISABLE` in `BIF_BX0_BIF_DOORBELL_INT_CNTL`. Since the BIF ring is
+  not used, the interrupt handler itself does nothing. Instead, after every pass over the IH ring the driver checks
+  `RAS_ATHUB_ERR_EVENT_INTERRUPT_STATUS`; if it is set, it writes `RAS_ATHUB_ERR_EVENT_INTERRUPT_CLEAR` = 1, marks the device as
+  having had a fatal error and requests a mode-1 reset (once; later events are ignored until the reset).
+
+### 15.9 SR-IOV virtual function
+
+The register access path (RLCG indirect writes) and the host mailbox are shared with GC 12.0 in general and described in
+[AmdgpuCore.md](AmdgpuCore.md) section 6.7. What a GC 12.0 virtual function does differently, block by block:
+
+- **SoC.** soc24 uses the `xgpu_nv` mailbox (`mxgpu_nv.c`) and its interrupt; the ATHUB RAS interrupt is not used. Clock and power
+  gating calls return without doing anything.
+- **Memory.** The GMC, GFXHUB and MMHUB L2, fault-handling and system-aperture registers are left to the host. The GFXHUB of a VF
+  programs its frame-buffer location, and the video-memory base offset used in page tables is 0. GMC hardware teardown touches no
+  register. The UMC ECC interrupt is not registered.
+- **IH.** When the host asks for indirect IH programming, `IH_RB_CNTL_RING1` is written through the PSP register-programming command
+  instead of directly.
+- **PSP.** The VF talks to the PSP through other mailbox registers: `C2PMSG_101` (command and response flag bit 31), `C2PMSG_102`
+  (ring address low, and the write pointer) and `C2PMSG_103` (ring address high), with commands INIT_GPCOM_RING 0x00020000,
+  CONSUME_CMD 0x00090000 (after each write-pointer update) and DESTROY_GPCOM_RING 0x000C0000. Bare metal uses `C2PMSG_64`/`_67`
+  ([FirmwarePspSmu.md](FirmwarePspSmu.md) section 6.3).
+- **SDMA.** Ring control sets `WPTR_POLL_ENABLE` = 1 and the write pointer is never written to the registers (the engine polls the
+  write-pointer copy in memory); the engine is not halted or released through `SDMA0_MCU_CNTL`; context switching and the engine are
+  enabled after the rings are set up.
+- **MES.** The time-out for a MES message is 15 x 600 ms (the worst case where every other VF times out first).
+- **GFX.** No RLC image is loaded; the RLC save/restore machine (SRM) is not enabled; the GUI idle interrupt and `GRBM_CNTL`
+  read time-out are not touched; on teardown the KIQ position in `RLC_CP_SCHEDULERS` (bits 7:0) is cleared. In "one VF" mode the
+  streaming-monitor VMID field of `RLC_SPM_MC_CNTL` is written directly rather than through the KIQ.
+- **SMU.** The power-play table is not read (section 15.7); RAS is off (section 15.8).
+
 ## 16. Quirks and workarounds
 
 ### 16.1 HiZ/HiS hang
@@ -1825,10 +2167,13 @@ culling 1400 KiB is the best compromise, which is the value used.
 
 **GC 12.1.0 (Mesa level GFX12_1).** A compute-only, multi-die part with its own kernel implementation: SoC "v1.0"
 (`soc_v1_0.c`), `gfx_v12_1.c`, `gmc_v12_1.c` (with shared parts in `gmc_v12_0.c`), `gfxhub_v12_1.c`, `mmhub_v4_2_0.c`,
-`mes_v12_1.c`, `imu_v12_1.c`, `sdma_v7_1.c` (SDMA 7.1.0), `lsdma_v7_1.c`, MP0 and MP1 15.0.8 (the IH version it pairs with was
-not confirmed), register headers `gc_12_1_0_*.h`. It reports the same family id `AMDGPU_FAMILY_GC_12_0_0`; user space tells it apart
-by the GC IP minor version 1. It is summarised here because it shares the GC 12 register set and packets; a full description would
-be a separate document.
+`mes_v12_1.c`, `imu_v12_1.c`, `sdma_v7_1.c` (SDMA 7.1.0), `lsdma_v7_1.c`, MP0 and MP1 15.0.8, register headers `gc_12_1_0_*.h`.
+The interrupt handler is chosen from the OSSSYS version in the discovery table, not from the GC version: OSSSYS 7.0.0 and 7.1.0 use
+`ih_v7_0.c`, OSSSYS 8.0.1 uses `ih_v8_0.c` (registers `osssys_8_0_1_*.h`), and HDP 8.0.1 uses `hdp_v8_0.c`; the 8.x blocks have no
+other user in the tree, which points to GC 12.1.0, but no source states which OSSSYS version the part reports. It reports the same family id `AMDGPU_FAMILY_GC_12_0_0`; user space tells it apart
+by the GC IP minor version 1. It is summarised here because it shares the GC 12 register set and packets; the rest of the device
+(topology, partitions, memory hubs, NBIO, SDMA/LSDMA 7.1, PSP/SMU 15.0.8, RAS, UALink, reset) is in [Navi4x.Gc121.md](Navi4x.Gc121.md),
+its registers in [Navi4x.Gc121Registers.md](Navi4x.Gc121Registers.md) and its packets in [Navi4x.Gc121Packets.md](Navi4x.Gc121Packets.md).
 
 Structure and identification:
 
@@ -1848,8 +2193,10 @@ Structure and identification:
   [5:2], `VIRTUAL_XCC_ID` [11:9] (index of the XCC inside its partition), `PHYSICAL_XCC_MASK` [23:16] (the physical XCCs of the
   partition). `GFX_IMU_MCM_ADDR_LUT_PF` (index 0x5F8D) holds, per partition, one 4-bit code per member XCC (bits 4j+3..4j): `((physical
   XCC / 4) + 1) << 2 | (physical XCC % 4)`, written to every XCC of the partition. SDMA and VCN instances are split evenly between
-  partitions (rounded up). Valid memory (NPS) modes per partition mode: SPX with NPS1; DPX with NPS1 or NPS2; TPX with NPS1 or
-  NPS4; QPX and CPX as listed in `soc_v1_0.c` (unverified beyond the first three).
+  partitions (rounded up). Valid memory (NPS) modes per partition mode (`soc_v1_0.c`): SPX with NPS1; DPX with NPS1 or NPS2; TPX,
+  QPX and CPX each with NPS1 or NPS4. The driver intersects that set with the NPS modes the memory controller reports as supported
+  (`gmc.supported_nps_modes`) before offering or accepting a mode. Shared per-partition resources (SDMA, VCN, JPEG) are divided as
+  `instances / partitions`, at least 1.
 - An interrupt's IH node id maps to a physical XCC as `(node & 7) - 2 + (node >> 3) * 4`.
 - Doorbells (64-bit units): KIQ 0x000, kernel compute rings 0x003..0x00A, MES 0x00B and 0x00C, user queues 0x00D..0x01F, repeated per
   XCC at a stride of 0x020; SDMA engines from 0x100 with 7 doorbells per engine (range 14 in 32-bit slots), up to 0x19F; IH 0x1A0;
@@ -1864,7 +2211,7 @@ Differences in the graphics core (per XCC):
 | Item | GC 12.0.x | GC 12.1.0 |
 |---|---|---|
 | Engines | graphics ME/PFP + MEC (2 pipes x 4 queues) | no graphics engine; MEC with 4 pipes x 8 queues |
-| Firmware | PFP, ME, MEC, RLC, IMU, MES, (TOC) | `gc_12_1_0_mec.bin`, `gc_12_1_0_rlc.bin` (`_mec_1.bin` and `_rlc_1.bin` on die revision 0), `gc_12_1_0_imu.bin` (direct load only), `gc_12_1_0_uni_mes.bin` (unified MES always), `sdma_7_1_0.bin`; PSP `psp_15_0_8_toc.bin` (and a `_toc_1.bin` variant; selection rule not read), `psp_15_0_8_rl.bin`, `psp_15_0_8_ta.bin` |
+| Firmware | PFP, ME, MEC, RLC, IMU, MES, (TOC) | `gc_12_1_0_mec.bin`, `gc_12_1_0_rlc.bin` (`_mec_1.bin` and `_rlc_1.bin` when the combined die revision word is 0), `gc_12_1_0_imu.bin` (direct load only), `gc_12_1_0_uni_mes.bin` (unified MES always), `sdma_7_1_0.bin`; PSP `psp_15_0_8_toc.bin`, or `psp_15_0_8_toc_1.bin` when MP0 is 15.0.8, the combined die revision word (MID, AID and XCD revisions, see above) is 0, that is MID A0, AID A0 and XCD A0, and the driver is not in emulation mode (`psp_init_toc_microcode`), `psp_15_0_8_rl.bin`, `psp_15_0_8_ta.bin` |
 | Kernel queues | kernel queues on by default | kernel queues and user queues both off by default (module option); MES runs one scheduler per XCC |
 | MES multi-XCC | - | "cooperative mode" in SPX, DPX and QPX: each partition has a master XCC (SPX: XCC 0; DPX: `(xcc / per_partition) * (num_xcc / 2)`; QPX: `(xcc / per_partition) * (num_xcc / 4)`), whose MES handles suspend/resume of gangs and TLB invalidation for the whole partition; SET_HW_RSRC_1 carries `mes_coop_mode` = 1 and the address of a shared command buffer of the master. CPX: no cooperative mode |
 | Virtual address space | 48 bits, 4 levels (`PAGE_TABLE_DEPTH` 3) | 57 bits (128 PiB), 5 levels; "translate further" mode: the hardware depth is one less and the PDB1 entries carry a block fragment size of 9 |
@@ -1961,29 +2308,78 @@ The device uses the common amdgpu interface ([AmdgpuCore.md](AmdgpuCore.md)). GF
 
 ## 19. Open gaps
 
-Not confirmed in the sources that were read, or not covered:
+Sources searched: the Linux, Mesa, libdrm, linux-firmware and igt-gpu-tools trees under the reference directory, the PCI ID
+database and the kernel documentation. Each remaining gap is listed under its class.
 
-- The Navi 44 PCI device ids, and the full list of Navi 4x device ids and board variants. Only 0x7550 (Mesa) and 0x7551 revision 0xC8
-  (the kernel's kicker-firmware table, section 8.1) appear. That Navi 44 pairs with MP0/MP1 14.0.2 and Navi 48 with 14.0.3 is
-  inferred, not stated (unverified).
-- The segment bases of the IP blocks other than the first two GC segments (they must be read from the discovery table; no static
-  table exists in the tree for this generation).
-- The mip-tail and mip-offset rules of section 11.3 were transcribed from the address library and have not been checked against
-  images rendered by real hardware.
-- The cleaner shader: RUN_CLEANER_SHADER (0xD2) is emitted, but the GFX12 kernel code carries no shader binary, so what the firmware
-  runs is unknown. SET_Q_PREEMPTION_MODE is documented only in the GFX11 form (section 10.2, unverified for GFX12).
-- UMC 8.14 (memory error reporting), RAS, SR-IOV (virtual function) paths, the DF block.
-- The purpose of PTE bit 59 (`BUS_ATOMICS`): the kernel header defines it, but no use on GC 12.0.x was found (unverified).
-- SMU 14.0.2/14.0.3 power tables and messages, DCN 4.0.1 and VCN 5.0.0 internals: see the shared documents; nothing device-specific
-  beyond what is listed here was read for them.
-- GC 12.1.0 is covered only as the summary of section 16.6: its PSP 15.0.8 and SMU 15.0.8 interfaces, the MMHUB 4.2.0 and
-  multi-die memory (NPS) partitioning, RAS, UALink and XGMI, SDMA 7.1 and LSDMA 7.1 programming, and its register offsets
-  (`gc_12_1_0_*.h`, and the `gc_12_1_1_*.h` headers also present) were not transcribed; the NPS modes allowed with QPX and CPX
-  partitioning were not read. The whole GFX13 kernel side is absent (no driver in the tree).
-- Performance counters (`ac_perfcounter_gfx12.c`), thread trace and SPM setup for GFX12.
-- Format support tables (which formats are renderable, filterable, compressible); the enumerations are in the Registers companion,
-  the per-format capability rules were not read.
-- The four generated companions (Registers, KernelRegisters, Structures, Gfx13Registers) were checked by script against the sources
-  (every Registers and KernelRegisters row, all GFX13 new/removed registers, the three MQD layouts); the PM4, SDMA packet and MES
-  message tables of the Structures companion were only spot-checked.
-- Nothing in this document was tested on hardware.
+### No public source
+
+- **Cleaner shader contents.** What the firmware-resident cleaner shader of GC 12.0 executes (section 10.2). The kernel and Mesa
+  carry no GFX12 cleaner binary, and the CP and MES firmware images in linux-firmware were inspected only as containers (their
+  code is not to be disassembled or run). The documented purpose is that LDS and VGPRs/SGPRs are cleared. A driver does not need
+  the contents: it only enables the feature, gives MES the fence address and emits RUN_CLEANER_SHADER. A hardware experiment would
+  show the effect: fill LDS and registers with a pattern in one process, run a job of another process with isolation enforced
+  (sysfs `enforce_isolation` = 1, then `run_cleaner_shader`), and read LDS and registers back.
+- **SMU table field meanings.** [Navi4x.SmuInterface.md](Navi4x.SmuInterface.md) gives every field's offset, size and type (all
+  696 members checked against the header compiled with GCC), but the header documents units only through name suffixes (MHz, mV,
+  W, temperature, fixed-point formats as named in [FirmwarePspSmu.TablesSmu14Smu15.md](FirmwarePspSmu.TablesSmu14Smu15.md));
+  fields without such a suffix (for example most of `BoardTable_t` and the AVFS and droop coefficients) have no documented meaning
+  or unit in any source. The driver reads only the fields section 15.7 names and passes the rest through unchanged; the others
+  are interpreted by the SMU firmware alone.
+- **OSSSYS (IH) version of GC 12.1.0.** No source states it; OSSSYS 8.0.1 (`ih_v8_0.c`) is the only candidate without another user
+  (section 16.6). The driver needs no table: it picks the IH code from the version in the discovery table.
+  [Navi4x.Gc121.md](Navi4x.Gc121.md) section 9 weighs the opposite evidence: the PSP and UALink software rings that only GC 12.1.0 feeds
+  exist only in `ih_v7_0.c` (for OSSSYS 7.0.0 and 7.1.0 alike), and its die-name decoder is restricted to OSSSYS 7.1.0.
+- **Other GC 12.1.0 IP versions.** No source names the UMC, XGMI or HDP version GC 12.1.0 reports, so it is not known which UMC
+  address functions of the RAS layer (12.0, 13.1 or 15.0), which XGMI code (6.1.0, 6.4.0, 6.4.1) and whether HDP 7.0 or 8.0.1
+  code applies ([Navi4x.Gc121.md](Navi4x.Gc121.md) sections 6.2, 9 and 15.1). Searched: the discovery code, the GC 12.1 driver
+  files and the `ras/` directory. Settled by dumping the IP discovery table of a GC 12.1.0 board
+  (`/sys/class/drm/cardN/device/ip_discovery/die/*/`).
+- **Segment base of the `gc_12_1_1` registers.** The header lists 47 AID-side graphics registers
+  ([Navi4x.Gc121Registers.md](Navi4x.Gc121Registers.md)), but no driver file includes it, so the discovery block whose base they
+  use is not known. Settled by the discovery dump above (the GC entries of the AID dies) and a read of `GRBMA_GFX_INDEX`.
+- **GC 12.1.0 RAS for GFX and NBIO.** The RAS layer marks both as to be done (GFX 12.1.0 and NBIO 6.3.2 cases empty); the error-bank
+  decode of ACA 5.0 is complete ([Navi4x.Gc121.md](Navi4x.Gc121.md) section 15). No other source describes the missing
+  functions.
+- **GC 12.1.0 memory width and the UALink firmware.** The driver sets HBM4 with a 384 x 64-bit width as a constant instead of reading
+  the discovery table; what the MPNHT firmware does with the ring metadata, and the meaning of the SDMA 7.1 COPY_LINEAR `npd` bit,
+  are not described in any source ([Navi4x.Gc121.md](Navi4x.Gc121.md) sections 1, 16.4; [Navi4x.Gc121Packets.md](Navi4x.Gc121Packets.md)).
+- **GFX13 kernel side.** The trees have no kernel driver for GFX13, only Mesa's register database
+  ([Navi4x.Gfx13Registers.md](Navi4x.Gfx13Registers.md)) and packet table ([Navi4x.Commands.md](Navi4x.Commands.md)).
+
+### Covered by other documents
+
+- **DCN 4.0.1** register set and sequences: [DisplayCore.RegistersDcn4x.md](DisplayCore.RegistersDcn4x.md) and
+  [DisplayCore.Sequences.md](DisplayCore.Sequences.md) (3D LUT fast load, FAMS2, dynamic metadata).
+- **VCN 5.0.0 and JPEG 5.0.0**: [VideoCodecs.Sequences.md](VideoCodecs.Sequences.md) (VCN 5.0.0 against 4.0.5, JPEG 5.0.0) and
+  [VideoCodecs.SharedMemory.md](VideoCodecs.SharedMemory.md) (`amdgpu_vcn5_fw_shared`). Nothing Navi 4x specific beyond sections 12
+  and 13 is added here.
+
+### Needs a hardware test
+
+The sources document the expected behaviour (written into the sections named); only hardware can confirm it.
+
+- **MP0/MP1 version of Navi 44.** Expected 14.0.2 (Navi 48 is 14.0.3 by the kicker-firmware evidence, section 8.1). Read the MP0 and
+  MP1 entries of the IP discovery table on a 0x7590 board (on Linux: `/sys/class/drm/cardN/device/ip_discovery/die/0/`).
+- **Segment bases and the DF version.** No static table exists for this generation; the driver takes every IP block's segment bases
+  and the DF version from the discovery table. Dump the discovery table on a Navi 44 and a Navi 48 board. The DF version decides
+  whether any of the kernel's DF code (1.7, 3.6, 4.3, 4.6.2, 4.15, 5.0.2) would apply (section 15.8).
+- **Mip tail and mip offsets** (section 11.3), transcribed from the GFX12 address library: render a mip chain of each swizzle mode
+  and compare the bytes with the computed layout.
+- **GFX12 performance-counter and SPM addressing** (section 11.9): the SQ_WGP and TA/TD/TCP instance encoding, the SQ_WGP muxsel
+  instance doubling, the per-quarter SQ_WGP select writes and the GL2C muxsel interleave were measured by Mesa on GFX11.5 and are
+  assumed for GFX12. Program one counter per instance and compare with the sampled counter values.
+- **PC counter halves** (section 11.9): Mesa reads 0x34630 (named `PC_PERFCOUNTER0_HI`) as the low half. Read both registers after
+  a known amount of primitive work.
+- **SPM select mode of the command-processor blocks** (section 11.9): an igt-gpu-tools capture on Navi 48 read zero from the CPF
+  busy counter when it set `CNTR_MODE0` [31:28]; Mesa sets bits [23:20] (`SPM_MODE` on these blocks). Repeat the capture with
+  `SPM_MODE` = 1.
+- **RAS on Navi 48** (section 15.8): expected active only with MP0 14.0.3 and when the PSP or video BIOS reports ECC. Check the RAS
+  capability and the UMC counters on a board with ECC memory enabled, and that Navi 44 reports none.
+- **GC 12.1.0 sequences** ([Navi4x.Gc121.md](Navi4x.Gc121.md)): partition switching, NPS changes across a driver reload, MMHUB
+  instance 1 through extended access, the NBIO doorbell routing, LSDMA error-bit clearing, mode-2 reset and the UALink metadata
+  load were not run. Each needs a GC 12.1.0 board; the NPS change is checked by reading `PARTITION_MEM_STATUS` before and after the
+  reload, the rest by the ring and buffer tests the driver runs after each step.
+- **Per-format features** ([Navi4x.Formats.md](Navi4x.Formats.md)): generated from Mesa's rules; compare with
+  `vkGetPhysicalDeviceFormatProperties` on a Navi 44 and a Navi 48 board running RADV.
+- **Everything else.** Apart from the igt-gpu-tools SPM capture cited in section 11.9, nothing in this document was run on Navi 4x
+  hardware; every sequence is as the Linux and Mesa sources perform it.

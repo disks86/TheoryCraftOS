@@ -52,6 +52,20 @@ amdgpu treats every chip from VEGA10 upward as an atomfirmware image (`is_atom_f
 found); all earlier chips use the legacy layout. The two formats share the ROM header location, the master-table mechanism, the
 command-table format and the interpreter; they differ in the content and revision of the tables (sections 8.9 and 12, 15).
 
+The first row is decided by the image, not by a family list. What the drivers show about it:
+
+- Both Linux radeon and xf86-video-ati 6.14.6 test every chip's ROM for the ATOM signature, whatever its family, and set the
+  "ATOM BIOS" flag from that test alone.
+- Both drivers contain fixes that only make sense for ATOM images on R4xx chips. radeon corrects the GPIO_I2C_Info clock and data mask
+  shifts on R420, R423 and RV410 (section 16). xf86-video-ati refuses to run EnableASIC_StaticPwrMgt with "disable" on R420 and RV410,
+  because it hangs some of those chips (`src/radeon_atombios.c`, `atombios_static_pwrmgt_setup`). So ATOM images did ship on some
+  R420, R423 and RV410 boards.
+- The rest of R3xx/R4xx ships with COMBIOS images.
+- On pre-AVIVO chips with an ATOM image (families before RS600), radeon by default reads the ATOM data tables for connectors and
+  clocks but programs CRTCs, PLLs and encoders through its legacy register code. It reads the TMDS PLL settings from TMDS_Info and
+  the DAC adjustments from CompassionateData (section 12.14). Only with the module option `r4xx_atom=1` does it run the ATOM CRTC and
+  encoder command tables on those chips.
+
 ### 1.2 Identifying an image
 
 | Item | Where | Meaning |
@@ -87,6 +101,30 @@ Linux 7.4-rc7 (`drivers/gpu/drm`):
 - `radeon/atom.c`, `atom.h`, `radeon_bios.c`, `radeon_atombios.c`, `radeon_device.c`, `radeon_reg.h`, `r500_reg.h`, `r600_reg.h`:
   the radeon copy of the interpreter and its register callbacks, ROM fetching and the PowerPlay walk.
 - `include/uapi/drm/amdgpu_drm.h`: the VBIOS info query.
+
+Also from Linux 7.4-rc7, read to close the earlier gaps:
+
+- `radeon/radeon_display.c` (connector discovery order), `radeon_asic.c` (PLL and MC accessors by family), `atombios_crtc.c`
+  (SetCRTC_Timing, PPLL spread spectrum), `atombios_encoders.c` (TV encoder, DIG encoder 1.1), `radeon_encoders.c` (encoder ids
+  from SupportedDevicesInfo), `radeon_legacy_encoders.c`, `r100.c`, `rv515.c`.
+- `amd/display/dc/bios/bios_parser2.c`, `command_table2.c`, `command_table_helper2.c`, `dce112/command_table_helper2_dce112.c`,
+  `dc/link/link_dpms.c`: DC's use of the atomfirmware tables and command tables (sections 12.16, 12.17).
+- `amd/pm/powerplay/hwmgr/ppatomctrl.c`, `ppatomfwctrl.c`, `amd/pm/swsmu/smu11/smu_v11_0.c`: ASIC profiling, efuse and SMU clock
+  queries (sections 15.7, 15.8).
+- `amd/amdgpu/gfx_v8_0.c`: the Polaris10 board quirk.
+
+Other sources. These may disagree with mainline; where they do, both versions are given:
+
+- **xf86-video-ati 6.14.6** (`gitlab.freedesktop.org/xorg/driver/xf86-video-ati`, tag `xf86-video-ati-6.14.6`, shallow clone in
+  `reference/xf86-video-ati-6.14.6`). It contains AMD's own AtomBIOS command-table parser, released by AMD in 2006-2007 under the MIT
+  licence (parser revision 5.0). The files used:
+  - `src/AtomBios/CD_Operations.c`, `Decoder.c`, `hwserv_drv.c` and `includes/CD_Structs.h`, `CD_Opcodes.h`, `Decoder.h`: the vendor
+    parser. It is cited below as "the AMD parser".
+  - `src/radeon_atombios.c` (the "CAIL" callbacks the parser calls, SupportedDevicesInfo walk), `radeon_atombios.h` (the extra
+    `ATOM_SUPPORTED_DEVICES_INFO_HD` layout), `radeon_driver.c` (PLL and MC accessors, option names), `radeon_bios.c`,
+    `atombios_output.c` (AUX channel offsets, delay and retry), `src/AtomBios/includes/atombios.h` (AMD's 2007 header).
+- The amd-gfx mailing-list patch "drm/amdgpu: fix power distribution issue for Polaris10 XT" (July 2016). Only its title and the
+  search-engine summary of its content could be read; the list archive refused the fetch.
 
 Mesa does not parse the video BIOS; no Mesa file was used.
 
@@ -226,15 +264,44 @@ callbacks implement four spaces:
 |---|---|---|---|
 | MMIO (io mode MM) | REG operand, index = u16 + reg_block | `WREG32/RREG32(index)`; an index beyond the MMIO BAR is routed to the indirect PCIE register space | byte offset = index x 4 through the MMIO BAR |
 | Indirect I/O (io mode IIO n) | REG operand while an IIO program is selected | runs IIO program n (section 8.6), whose READ/WRITE ops use the MMIO callback | same, but IIO READ/WRITE go through the I/O BAR when one exists (byte offset index x 4), falling back to MMIO; on RV515 a dummy read of the I/O register precedes each write |
-| PLL | PLL operand, u8 index | read returns 0, write does nothing | chip PLL indirect space (`pll_rreg`/`pll_wreg`) |
-| MC | MC operand, u8 index | read returns 0, write does nothing | chip MC indirect space (`mc_rreg`/`mc_wreg`) |
+| PLL | PLL operand, u8 index | read returns 0, write does nothing | up to R580: CLOCK_CNTL_INDEX (byte 0x08, index in bits 5:0, bit 7 write enable) / CLOCK_CNTL_DATA (byte 0x0C), with the R100-era PLL errata delays. R600 and later: no accessor; the callback logs an error and takes `BUG_ON` |
+| MC | MC operand, u8 index | read returns 0, write does nothing | R420: MC_IND_INDEX/DATA at 0x1F8/0x1FC. RV515 and every later family, R600+ discrete included: MC_IND_INDEX = 0x7F0000 \| index (byte 0x70), data at 0x74, index cleared afterwards. RS400/RS480, RS600, RS690/RS740, RS780/RS880: their own northbridge MC index/data pairs |
+
+The PLL and MC rows for the AMD-era drivers (xf86-video-ati 6.14.6, `radeon_driver.c`, `RADEONINPLL`/`RADEONINMC`):
+
+- The PLL space uses the same CLOCK_CNTL_INDEX/DATA pair (6-bit index) on every family the driver supports, R600+ included.
+- The MC space uses R300_MC_IND_INDEX before AVIVO, and AVIVO_MC_INDEX (index | 0x7F0000 to read, | 0xFF0000 to write) on RV515-R580.
+  RS600, RS690/RS740 and RS780/RS880 use their own pairs.
+- On **every other R600-or-later chip, MC reads return 0 and writes are dropped**, as on amdgpu.
+
+What this means for images:
+
+- radeon takes `BUG_ON` on any PLL operand from R600 on (Evergreen, NI, SI and CIK included). In the many years radeon has driven
+  those chips no such crash has been reported, which strongly suggests that their command tables do not use the PLL operand space.
+- For the MC space the drivers disagree: radeon forwards to MC_IND_INDEX, while xf86-video-ati and amdgpu answer 0. A native driver
+  should follow amdgpu for SI and later and radeon for R6xx-NI, and log any access it sees. Section 19 gives the image scan that would
+  settle this.
 
 A write to MMIO dword index 0 (the MM_INDEX register on the chips that have it) is performed with the value shifted left by 2: the
-bytecode stores a dword index there, and the hardware wants a byte address.
+bytecode stores a dword index there, and the hardware wants a byte address. The AMD parser does the same (`PutDataRegister`). Its
+CLEAR of MMIO index 0 clears the whole register, whatever the alignment. Like amdgpu, the AMD parser's register callback sends a
+dword index beyond the MMIO BAR through MM_INDEX/MM_DATA (`CailReadATIRegister`).
 
-The PCI-configuration and system-I/O port spaces (SET_PCI_PORT, SET_SYSIO_PORT) are not implemented by either Linux interpreter: a
-register access in those modes is skipped (reads return 0). Images that rely on them will misbehave (unverified whether any shipped
-image does).
+**PCI-configuration and system-I/O spaces** (SET_PCI_PORT, SET_SYSIO_PORT). Neither Linux interpreter implements them: an access in
+those modes is skipped and reads return 0. The AMD parser defines them as follows (`CD_Operations.c`, `hwserv_drv.c`,
+`radeon_atombios.c` of xf86-video-ati 6.14.6):
+
+| Item | PCI port | System I/O port |
+|---|---|---|
+| Opcode length | 1 byte: the opcode only. Linux skips one more byte after it (section 8.5.6) | same |
+| Address | (u16 operand + reg_block) is a dword index. The callback reads or writes the GPU's own PCI configuration space at byte offset index x 4 | the parser passes the same index to its system-I/O service routine; whether that routine treats it as a port number or as index x 4 is not shown by any source |
+| Width | from the instruction's source alignment: [31:0] is 32 bits, any word alignment 16 bits, any byte alignment 8 bits | same |
+| Data | reads return the bytes at that offset, zero-extended, and then go through the normal alignment merge. Writes send the low bytes of the merged 32-bit destination value, with no shift for the alignment | same |
+| Implementation in the AMD driver build | performed through the host's config-space calls. In 6.14.6 these calls receive a width in bytes but read it as bits, so every PCI-port access logs "Unsupported size" (legacy path) or transfers 0 bytes (libpciaccess path) | stubbed in `hwserv_drv.c`: reads return 0, writes are dropped, and the intended call is left commented out. No public source contains a working system-I/O implementation; the BIOS-side (option ROM) build of the parser is not public |
+
+No open-source host driver has ever performed a PCI-port or system-I/O access for a command table. A native driver should implement
+the PCI-port semantics above for the GPU's own function, refuse system I/O (log it and return 0), and record any image that uses
+either. The open question of whether any shipped table depends on them is in section 19.
 
 ### 6.2 Locking and reentrancy
 
@@ -784,8 +851,8 @@ and compare PS indices against the PS size in dwords.
 | 43-48 | ADD | attr, dst, src | dst = dst + src (mod 2^32 before the alignment merge) |
 | 49-54 | SUB | attr, dst, src | dst = dst - src |
 | 55 | SET_ATI_PORT | u16 port | port 0: io_mode = MM; otherwise io_mode = IIO \| port (0x80 \| port) |
-| 56 | SET_PCI_PORT | u8 | io_mode = PCI (accesses then skipped) |
-| 57 | SET_SYSIO_PORT | u8 | io_mode = SYSIO (accesses then skipped) |
+| 56 | SET_PCI_PORT | Linux: u8 (skipped); AMD parser: none | io_mode = PCI. Linux then skips REG accesses; the AMD parser reaches PCI configuration space (section 6.1) |
+| 57 | SET_SYSIO_PORT | Linux: u8 (skipped); AMD parser: none | io_mode = SYSIO; REG accesses skipped (Linux) or sent to the AMD parser's system-I/O service routines, which are stubs in every public build (section 6.1) |
 | 58 | SET_REG_BLOCK | u16 | reg_block = value |
 | 59 | SET_FB_BASE | attr, src | fb_base = src (bytes) |
 | 60-65 | COMPARE | attr, dst, src | cs_equal = (dst == src); cs_above = (dst > src), unsigned |
@@ -801,15 +868,15 @@ and compare PS indices against the PS size in dwords.
 | 80 | DELAY_MILLISEC | u8 count | wait count ms |
 | 81 | DELAY_MICROSEC | u8 count | wait count us |
 | 82 | CALL_TABLE | u8 index | if command table `index` exists, execute it with PS = caller's PS starting at dword ps_shift (the caller's PS size / 4) and size reduced accordingly; if it fails, the caller aborts too |
-| 83 | REPEAT | (none consumed) | not implemented by Linux (logged, no operand consumed) |
+| 83 | REPEAT | (none defined) | Linux logs it and continues with no operand consumed. The AMD parser stops the table with status "not implemented" (an error) |
 | 84-89 | CLEAR | attr, dst | dst = 0 in the destination alignment; same attribute rule as SHIFT_LEFT |
 | 90 | NOP | | |
 | 91 | EOT | | end of table |
 | 92-97 | MASK | attr, dst, mask immediate, src | dst = (dst & mask) \| src. The mask is an immediate sized by the source alignment (4, 2 or 1 bytes), not masked or shifted |
 | 98 | POST_CARD | u8 | POST code output; no effect |
-| 99 | BEEP | | no effect (logged) |
-| 100 | SAVE_REG | (none consumed) | not implemented by Linux |
-| 101 | RESTORE_REG | (none consumed) | not implemented by Linux |
+| 99 | BEEP | | Linux logs it and continues. The AMD parser stops the table with "not implemented" |
+| 100 | SAVE_REG | (none defined) | as REPEAT: Linux continues, the AMD parser fails the table |
+| 101 | RESTORE_REG | (none defined) | as REPEAT |
 | 102 | SET_DATA_BLOCK | u8 index | 0: data_block = 0; 255: data_block = start of the current command table; otherwise data_block = master data table entry `index` |
 | 103-108 | XOR | attr, dst, src | dst = dst ^ src |
 | 109-114 | SHL | attr, dst, src | full saved destination value << src, then reduced to the destination alignment and merged |
@@ -820,7 +887,7 @@ and compare PS indices against the PS size in dwords.
 | 124 | MUL32 (dst WS) | attr, dst, src | same, WS destination operand (amdgpu only) |
 | 125 | DIV32 (dst PS) | attr, dst, src | dividend = divmul[1] << 32 \| dst; divmul[0] = low 32 bits of the quotient, divmul[1] = high 32 bits; both 0 when src = 0 (amdgpu only) |
 | 126 | DIV32 (dst WS) | attr, dst, src | same, WS destination operand (amdgpu only) |
-| 127-255 | | | end execution |
+| 127-255 | | | end execution. 0x80 (128) is reserved in the AMD parser's opcode list as an "extension" prefix (the next byte would be a second opcode byte), but its parser accepts only 1-122 and fails the table on anything else |
 
 Default destination alignment for SHIFT_LEFT, SHIFT_RIGHT and CLEAR: the attribute byte is rewritten to `(attr & 0x38) |
 def[(attr >> 3) & 7] << 6` with `def = {0, 0, 1, 2, 0, 1, 2, 3}`, so the destination slot equals the source-alignment slot (a word
@@ -845,6 +912,32 @@ A table "succeeds" when it reaches EOT or an end opcode without aborting. There 
 PS (overwriting the input structure, for example SetPixelClock returning nothing, AdjustDisplayPll returning the adjusted clock,
 ComputeMemoryEnginePLL returning dividers, ProcessAuxChannelTransaction returning a reply status), in the BIOS scratch registers (DAC
 load detection, init complete) or in the FB scratch (AUX and I2C read data).
+
+#### 8.5.6 The AMD reference parser compared with Linux
+
+AMD's own driver-side parser (revision 5.0, xf86-video-ati 6.14.6 `src/AtomBios`) is the vendor's reference for the bytecode. It
+agrees with section 8.5 on operand encoding, the alignment tables, the WS special indices (0x40-0x48), the FB window, the data-block
+rule of SET_DATA_BLOCK, CALL_TABLE's PS window, CTB_DS and the IIO walk. It differs in these points; where they differ, follow the
+"native driver" column:
+
+| Point | AMD parser | Linux (amdgpu and radeon) | Native driver |
+|---|---|---|---|
+| Valid opcodes | 1-122 (MUL32/DIV32, 123-126, do not exist in it). 0 and 123-255 stop the table with "invalid opcode", an error | 0 and anything at or above the opcode count end the table successfully | treat 0 and unknown opcodes as an error. Implement 123-126 for all chips |
+| REPEAT, BEEP, SAVE_REG, RESTORE_REG | stop the table with "not implemented", an error | logged; execution continues, no operand consumed | fail the table. No source defines what these opcodes should do, and the vendor's own host parser rejects them, so a table that needs them cannot be run correctly by any host driver |
+| SET_PCI_PORT, SET_SYSIO_PORT length | 1 byte (opcode only) | 2 bytes (Linux skips a byte after the opcode) | follow the AMD parser; log the opcode, because the two disagree on where the next instruction starts |
+| PCI/system-I/O REG access | performed (section 6.1) | skipped | section 6.1 |
+| TEST | sets the single comparison state to "equal" or "not equal", so a JUMP_ABOVE or JUMP_BELOW after TEST is never taken | changes only cs_equal; cs_above keeps the value from the last COMPARE | keep one comparison state with four values, as the AMD parser does: Below, Equal, Above (from COMPARE) and NotEqual (from TEST). JUMP takes its branch when the state equals the condition; JUMP_BELOW_OR_EQUAL when the state is Equal or Below; JUMP_ABOVE_OR_EQUAL when it is Equal or Above; JUMP_NOT_EQUAL when it is not Equal. After TEST this differs from Linux only for the ordered jumps, which well-formed tables do not use after TEST |
+| DIV by 0 | divides by zero on the host (undefined) | quotient and remainder 0 | 0, 0 |
+| SWITCH with a byte that is neither 0x63 nor the start of 0x5A5A | loops for ever on that byte | ends the instruction | fail the table |
+| Workspace allocation | WS size byte = bytes, allocated as bytes; WS[i] is the dword at byte i x 4; no bound check | allocates WS size **dwords** (4x too much) and bound-checks against that | allocate the declared size in bytes (rounded up to a dword) and fail on `i x 4 + 4 > size` |
+| PS window | PS pointer moves by caller PS size / 4 dwords on CALL_TABLE and back on return; no bound check | same move; byte-count bound (section 16) | same move; bound-check in dwords |
+| FB access | callback reads/writes `fb_window + index x 4` in the scratch, or in real VRAM when the driver has mapped one; no bound check | scratch only; loose bound | scratch only; strict bound (section 8.5.3) |
+| Nesting / watchdog | neither | amdgpu: depth 32; both: loop timeout | both |
+| Table not present (CALL_TABLE of a zero master entry) | instruction skipped, execution continues | same | same |
+
+AMD's parser also contains an "EASF" table format (a different command master table found through `usAsicSetupTable_Offset`, with
+the table index taken from bits 7:2 and two attribute bits). It is compiled in only when the build enables it. No ATOM image read by
+Linux uses it, and it is not described further here.
 
 ### 8.6 Indirect I/O (IIO) programs
 
@@ -876,9 +969,17 @@ The width mask is `0xFFFFFFFF >> (32 - width)` (width 1 to 32; width 0 is undefi
 INDEX register with MOVE_INDEX + WRITE, then READs the DATA register (for a read) or MOVE_DATA + WRITE (for a write). Execution stops
 with result 0 if an unknown op is met or the program runs off the image.
 
-The interpreter selects program `io_mode & 0x7F` for reads but `io_mode & 0xFF` for writes (both Linux copies); since io_mode is
-always 0x80 | port, a write looks up entry 0x80 + port of the 256-entry index instead of entry `port` (section 16). A native
-interpreter should use `port & 0x7F` for both (unverified whether shipping images depend on either behaviour).
+**Read and write programs are separate entries.** The IIO table holds one program per (port, direction). The START byte's id is
+`port` (`INDIRECT_READ` = 0x00) for the read program and `0x80 | port` (`INDIRECT_WRITE` = 0x80) for the write program. For example,
+`INDIRECT_IO_PLL_READ` = 0x01 and `INDIRECT_IO_PLL_WRITE` = 0x81; ports 0 MM, 1 PLL, 2 MC, 3 PCIE, 4 PCIEP, 5 NBMISC.
+
+- The AMD parser walks the table for a START whose id equals `CurrentPortID + 0x00` on a read and `CurrentPortID + 0x80` on a write
+  (`IndirectInputOutput`, `GetParametersRegister`, `PutDataRegister` in `CD_Operations.c`).
+- Both Linux copies keep `io_mode = 0x80 | port` and select `iio[io_mode & 0x7F]` (= port) for reads and `iio[io_mode & 0xFF]`
+  (= 0x80 | port) for writes. That is exactly the vendor behaviour, not a defect.
+- A native interpreter must do the same: read program at id `port`, write program at id `0x80 | port`, and a 256-entry index.
+- If an image has no write program for a port, a write in that mode is dropped and logged. Linux does that, and the AMD parser's walk
+  finds no match and returns 0 without any access.
 
 ### 8.7 Calling convention summary
 
@@ -1038,8 +1139,83 @@ and layouts: [AtomBios.Constants.md](AtomBios.Constants.md) and [AtomBios.DataTa
 
 Encoders whose objects have enum id 2 drive link B of their PHY (`linkb`).
 
-Older images without a usable object table (crev < 2) describe outputs through SupportedDevicesInfo; radeon handles that with its own
-per-device-bit table (unverified detail, not covered here).
+**Which table the drivers use first.**
+
+- amdgpu reads only the Object_Header.
+- radeon (Linux 7.4, `radeon_setup_enc_conn`) tries **SupportedDevicesInfo first** and uses the object table only when the
+  SupportedDevicesInfo master entry is 0. Its object-table walk also refuses Object_Header crev < 2.
+- xf86-video-ati 6.14.6 (`radeon_bios.c`) uses the opposite order: the object table first, then SupportedDevicesInfo.
+
+A native driver should prefer the object table (crev >= 2), which describes routers, encoders and HPD records that SupportedDevicesInfo
+cannot express, and fall back to SupportedDevicesInfo. Section 19 lists which images carry both tables.
+
+### 12.2.1 SupportedDevicesInfo (master data 9)
+
+Layouts (all byte-packed, after the 4-byte common header):
+
+| frev | Structure | Content |
+|---|---|---|
+| 1 | `ATOM_SUPPORTED_DEVICES_INFO` | `usDeviceSupport` (u16), then 10 two-byte `ATOM_CONNECTOR_INFO_I2C` entries, one per device index 0-9 |
+| 2 (older content revision) | `ATOM_SUPPORTED_DEVICES_INFO_2` | as frev 1, then 10 `ucIntSrcBitmap` bytes |
+| 2 (radeon assumes this for every frev > 1) | `ATOM_SUPPORTED_DEVICES_INFO_2d1` | `usDeviceSupport`, 16 `ATOM_CONNECTOR_INFO_I2C`, then 16 `ucIntSrcBitmap` bytes |
+
+The header names the `_2` and `_2d1` layouts but does not say which content revision each carries. radeon reads every frev 2 table as
+`_2d1` and uses the interrupt bitmaps only when crev > 1, which implies `_2` is crev 1 and `_2d1` is crev 2 or later. With a crev 1
+`_2` table, radeon's 16-entry walk would read the bitmaps as connector entries 10-14, but only where the `usDeviceSupport` bits 10-15
+are set. A native driver should take the entry count from the table size: (size - 6) / 2 for frev 1, (size - 6) / 3 for frev 2.
+
+xf86-video-ati 6.14.6 adds two data points (`src/radeon_atombios.h`, `src/radeon_atombios.c`,
+`src/AtomBios/includes/atombios.h`):
+
+- Its private header declares a fourth layout, `ATOM_SUPPORTED_DEVICES_INFO_HD`, with the same shape as `_2d1` (16 connector entries,
+  then 16 interrupt-source bytes). It does not say which revision carries it.
+- Its walk reads all 16 device indices through the frev 1 structure for every revision (so on a 10-entry frev 1 table it reads past the
+  array, and on a frev 2 table it never looks at the interrupt bytes), skips CV, and skips TV1 unless the `ATOMTVOut` option is set.
+  Linux radeon's walk (below) is the one to follow.
+- AMD's header marks the SupportedDevicesInfo master entry "obsolete from R600": R6xx and later images are expected to describe their
+  outputs only in the object table.
+
+Device indices (bit n of `usDeviceSupport`): 0 CRT1, 1 LCD1, 2 TV1, 3 DFP1, 4 CRT2, 5 LCD2, 6 DFP6, 7 DFP2, 8 CV, 9 DFP3, 10 DFP4,
+11 DFP5, 12-15 reserved. Index 6 was TV2 before it became DFP6: radeon's `atombios.h` still defines `ATOM_DEVICE_TV2_INDEX` = 6
+(with `ATOM_S3_TV2_ACTIVE` aliased to the DFP6 bit), and radeon's SupportedDevicesInfo walk treats index 6 as TV2 (steps 3 and 7). Each `ATOM_CONNECTOR_INFO_I2C` entry has two bytes:
+
+- byte 0, bits 3:0: associated DAC (0 none, 1 DAC A, 2 DAC B, 3 external DAC).
+- byte 0, bits 7:4: connector type. 0 none, 1 VGA, 2 DVI-I, 3 DVI-D, 4 DVI-A, 5 S-video, 6 composite, 7 LVDS, 8 digital link,
+  9 SCART, 10 HDMI-A, 11 HDMI-B, 14 "case 1" (radeon treats it as a 9-pin DIN TV connector), 15 DisplayPort.
+- byte 1: the I2C line id (`sucI2cId`, section 12.3).
+
+radeon's walk, for each device index i below the entry count (10 for frev 1, 16 otherwise):
+
+1. Skip it if bit i of `usDeviceSupport` is clear, or if i is CV (8).
+2. Map the connector type nibble through: 0 unknown, 1 VGA, 2 DVI-I, 3 DVI-D, 4 DVI-A, 5 S-video, 6 composite, 7 LVDS, 8 unknown,
+   9 unknown, 10 HDMI-A, 11 HDMI-B, 12 unknown, 13 unknown, 14 9-pin DIN, 15 DisplayPort. Skip unknown types.
+3. DDC: TV1 (index 2) and TV2 (index 6) get no DDC and the pseudo line ids 50 and 51 (CV would get 52, but step 1 has already
+   skipped it). Every other device's line id is looked up in GPIO_I2C_Info.
+4. HPD: with frev > 1 and crev > 1, the `ucIntSrcBitmap` byte of the device selects the pin: 0x04 is HPD1, 0x0A is HPD2, anything else
+   none (0xFF is "no interrupt source mapped"). Otherwise DFP1 gets HPD1, DFP2 gets HPD2, and the rest none.
+5. CRT1 and CRT2 are always typed VGA, whatever the table says (a shared DVI-I is recovered in step 8).
+6. Apply the board quirks of section 12.15; a quirk may drop the device.
+7. Create one encoder per device from the device and its DAC nibble (`radeon_get_encoder_enum`):
+
+   | Device | Pre-AVIVO | AVIVO | Exceptions |
+   |---|---|---|---|
+   | CRT1, CRT2, TV1, TV2 (index 6), CV with DAC 1 | internal DAC1 | KLDSCP DAC1 | RS300/RS400/RS480: internal DAC2 |
+   | same, DAC 2 | internal DAC2 | KLDSCP DAC2 | |
+   | same, DAC 3 | internal DVO1 | KLDSCP DVO1 | |
+   | LCD1 | internal LVDS | LVTM1 | |
+   | DFP1 | internal TMDS1 | KLDSCP TMDS1 | RS300/RS400/RS480: DVO1 |
+   | LCD2, DFP2 | internal DVO1 | KLDSCP DVO1 | RS600/RS690/RS740: DDI |
+   | DFP3 | LVTM1 | LVTM1 | |
+   | DFP4, DFP5 | no encoder | no encoder | |
+8. Merge devices that share a line id. If one of the two is an LCD, the LCD gets the pseudo line id 53 and no DDC, and the two are
+   not merged. A DFP and a CRT on the same line become one DVI-I connector, which takes the DFP's HPD.
+9. Give each remaining connector an object id from a fixed table indexed by the DRM connector type. The one exception: on a discrete
+   (non-IGP) board, a DVI-I or DVI-D connector whose devices include DFP2 is dual- or single-link according to the XTMDS_Info table's
+   `ucSupportedLink` dual-link bit, when that table exists.
+
+Because index 6 is handled as TV2, a table that sets bit 6 for a real DFP6 would get a DAC encoder and no DDC from radeon. No source
+says which images (if any) use bit 6 of SupportedDevicesInfo for DFP6 rather than TV2 (section 19); a native driver should follow
+radeon and log any bit-6 entry whose connector type nibble is digital.
 
 ### 12.3 DDC and I2C lines (GPIO_I2C_Info)
 
@@ -1107,14 +1283,21 @@ Command 78, parameters `PROCESS_AUX_CHANNEL_TRANSACTION_PARAMETERS_V2` (layout i
    transmit size in bits 7:4 (header 4 + payload for writes, 4 for reads; for an address-only transaction, 3). For writes, the payload
    (at most 16 bytes) follows. The request bytes are written even for reads, since the table takes the length from byte 3.
 3. PS: `lpAuxRequest` = 4, `lpDataOut` = 20 (16 + 4), `ucDataOutLen` = 0, `ucChannelID` = the line id of the connector's DDC line,
-   `ucDelay` = delay / 10 (unit unverified), `ucHPD_ID` = the 0-based HPD pin number (0 = HPD1 ... 5 = HPD6, as the header
-   documents; not the "+1" encoding of section 12.4). radeon fills `ucHPD_ID` only on DCE4 and later and uses the V1 layout (no
-   `ucHPD_ID`, byte 7 reserved) on older chips. What a table does with an HPD value it does not expect is unverified.
+   `ucDelay` = delay in microseconds / 10, so the field counts 10 us steps (xf86-video-ati 6.14.6 `atombios_output.c` labels the
+   division "10 usec"; Linux has the same division without a label). xf86-video-ati passes 100 us (10) for the link-status read
+   during training and 0 elsewhere; Linux passes 0 always. The two offsets are chosen by the driver, not fixed by the table: Linux
+   writes the request 4 bytes into the scratch and passes 4 and 20; xf86-video-ati 6.14.6 writes it at the start of the scratch (or
+   of its FB window) and passes 0 and 16. Either works as long as the request and reply areas do not overlap. `ucHPD_ID` = the 0-based HPD pin number (0 = HPD1 ... 5 = HPD6, as the
+   header documents; not the "+1" encoding of section 12.4). radeon and xf86-video-ati fill `ucHPD_ID` only on DCE4 and later and use
+   the V1 layout (no `ucHPD_ID`, byte 7 reserved) on older chips. Pass only 0-5; what a table does with any other value is not known
+   (section 19).
 4. Execute. `ucReplyStatus`: 1 = timeout, 2 = "flags not zero" (error), 3 = error; otherwise its bits 7:4 are the AUX reply code
    (ACK/NACK/DEFER for native and I2C-over-AUX). `ucDataOutLen` (same offset in the V1 layout) is the number of reply bytes, which are
    at FB scratch byte offset 20.
 
-amdgpu always passes a delay of 0. Requests longer than 16 bytes are not allowed.
+amdgpu always passes a delay of 0. Requests longer than 16 bytes are not allowed. xf86-video-ati 6.14.6 retries the transaction up
+to 10 times when the reply status is 0x20 and no data came back, and treats any other non-zero status with no data as a failure
+(`RADEONProcessAuxCH`); Linux handles DEFER through the reply code in bits 7:4 instead.
 
 ### 12.7 Hardware I2C through ProcessI2cChannelTransaction
 
@@ -1122,7 +1305,7 @@ Command 54, `PROCESS_I2C_CHANNEL_TRANSACTION_PS_ALLOCATION`:
 
 | Field | Value |
 |---|---|
-| ucI2CSpeed | 50 (presumably kHz; unit unverified) |
+| ucI2CSpeed | bus speed in kHz; both Linux drivers pass 50. No header comment gives the unit. It is taken as kHz because radeon's register-level I2C engine code computes its prescaler for the same constant 50 in kHz (`radeon_i2c.c`, `r100_hw_i2c_xfer`: prescale from sclk in kHz / (4 x 127 x 50)) and the table replaces that code. See "Needs a hardware test" in section 19 |
 | ucRegIndex | write: first data byte (or 0 for a probe); read: 0 |
 | lpI2CDataOut | write: up to 2 further data bytes, little-endian u16; read: 0 |
 | ucFlag | `HW_I2C_WRITE` (1) or `HW_I2C_READ` (0) |
@@ -1176,7 +1359,7 @@ Using the AUX channel above and DIGxEncoderControl/UNIPHYTransmitterControl (sec
 | BlankCRTC (34) | CRTC, blanking | |
 | EnableDispPowerGating (13) | display pipe, enable; `ATOM_INIT` with no pipe once at init | power-gate a display pipe |
 | SetCRTC_UsingDTDTiming (49) | detailed timing | H size = hdisplay - 2 x hborder; H blanking = hblank_end - hdisplay + 2 x hborder; V likewise; H sync offset = hsync_start - hdisplay + hborder; H sync width = hsync_end - hsync_start; V likewise; borders; misc: `ATOM_VSYNC_POLARITY` (negative vsync), `ATOM_HSYNC_POLARITY` (negative hsync), `ATOM_COMPOSITESYNC`, `ATOM_INTERLACE`, `ATOM_DOUBLE_CLOCK_MODE` (double scan) |
-| SetCRTC_Timing (39) | full timing | older path, not used by amdgpu (unverified for radeon) |
+| SetCRTC_Timing (39) | `SET_CRTC_TIMING_PARAMETERS`: H total, H display, H sync start, H sync width, V total, V display, V sync start, V sync width, `susModeMiscInfo`, CRTC, overscan right/left/bottom/top (= the mode's borders), `ucReserved` | not used by amdgpu. radeon (`atombios_crtc_set_timing`) uses it in two cases. (1) Pre-AVIVO chips running the ATOM CRTC path (`r4xx_atom=1`): every CRTC gets SetCRTC_Timing, CRTC 0 then also gets SetCRTC_UsingDTDTiming, and radeon afterwards rewrites some CRTC registers itself (`radeon_legacy_atom_fixup`). (2) AVIVO chips before DCE4: for a TV or component output, instead of the DTD table. Fields are the totals and positions of the adjusted mode, not offsets. misc: `ATOM_VSYNC_POLARITY` / `ATOM_HSYNC_POLARITY` for negative syncs, `ATOM_COMPOSITESYNC`, `ATOM_INTERLACE`, `ATOM_DOUBLE_CLOCK_MODE`, and `ATOM_H_REPLICATIONBY2` + `ATOM_V_REPLICATIONBY2` for double scan |
 
 ### 12.10 Encoders and transmitters
 
@@ -1310,11 +1493,213 @@ When the firmware capability `ATOM_BIOS_INFO_BL_CONTROLLED_BY_GPU` is set, the d
 BIOS_SCRATCH_2 bits 15:8 and applied with transmitter actions BL_BRIGHTNESS_CONTROL then LCD_BLON (level 0: LCD_BLOFF). Otherwise the
 platform (ACPI) controls it.
 
+### 12.14 TV, DAC and TMDS tables (pre-DCE4 radeon)
+
+These tables matter only for R4xx-R7xx boards. Linux radeon is their only reader.
+
+**AnalogTV_Info (master data).** Read by radeon for the TV standard and the TV timing:
+
+| crev | Layout (after the 4-byte header) | Timings |
+|---|---|---|
+| 1 | `ucTV_SupportedStandard`, `ucTV_BootUpDefaultStandard`, `ucExt_TV_ASIC_ID`, `ucExt_TV_ASIC_SlaveAddr`, then 2 `ATOM_MODE_TIMING` (32 bytes each: H total, H display, H sync start, H sync width, V total, V display, V sync start, V sync width, pixel clock in 10 kHz, misc, four overscan values, reserved, internal mode number, refresh rate) | index 0 for NTSC, NTSC-J and PAL-M; index 1 for every other standard |
+| 2 | the same four bytes, then 3 `ATOM_DTD_FORMAT` (28 bytes each) | same indices |
+
+The radeon and AMD (xf86-video-ati) headers declare crev 1 with `ATOM_MODE_TIMING`; the amdgpu header declares DTD entries there
+(see the note in [AtomBios.DataTables.md](AtomBios.DataTables.md)). radeon follows its own header.
+
+1. Standard codes (`ucTV_BootUpDefaultStandard`, and `ucTvStandard` of TVEncoderControl): 1 NTSC, 2 NTSC-J, 3 PAL, 4 PAL-M, 5 PAL-CN,
+   6 PAL-N, 7 PAL-60, 8 SECAM; 16 (`ATOM_TV_CV`) selects component video in TVEncoderControl. An unknown boot default is treated as
+   NTSC.
+2. Timing (crev 1): the CRTC fields are taken as they are; sync end = sync start + sync width; flags from misc (`ATOM_VSYNC_POLARITY`
+   and `ATOM_HSYNC_POLARITY` mean negative, `ATOM_COMPOSITESYNC`, `ATOM_INTERLACE`, `ATOM_DOUBLE_CLOCK_MODE` = double scan); pixel clock
+   = value x 10 kHz. For index 1 (PAL) radeon subtracts 1 from both totals, because the PAL entries on shipped images hold totals one
+   too large.
+3. Timing (crev 2): DTD conversion as for LCD panels: total = active + blanking, sync start = active + sync offset.
+4. TVEncoderControl (TV1 or CV device): action (enable/disable), standard as above (CV always `ATOM_TV_CV`), pixel clock / 10.
+
+**CompassionateData (DAC adjustments).** radeon reads it on pre-AVIVO ATOM boards, where its legacy DAC code programs the DACs:
+
+- Primary DAC: `DAC_MACRO_CNTL` adjustment = (`ucDAC1_BG_Adjustment` << 8) | `ucDAC1_DAC_Adjustment`.
+- TV DAC (`TV_DAC_CNTL`): for VGA on DAC2 (bg << 16) | (dac << 20) from `ucDAC2_CRT2_*`; for TV in NTSC, NTSC-J, PAL-M or PAL-60 the
+  same packing from `ucDAC2_NTSC_*`; for the other TV standards from `ucDAC2_PAL_*`.
+
+The `*_FORCE_Data` and `*_MUX_Register*` fields are not read by any driver.
+
+**TMDS_Info.** Internal TMDS transmitter PLL settings for pre-AVIVO chips:
+
+1. Read `usMaxFrequency` and four `ATOM_MISC_CONTROL_INFO` entries (`usFrequency` in 10 kHz, `ucPLL_ChargePump`, `ucPLL_DutyCycle`,
+   `ucPLL_VCO_Gain`, `ucPLL_VoltageSwing`).
+2. Each entry's `TMDS_PLL_CNTL` value = (charge pump & 0x3F) | (VCO gain & 0x3F) << 6 | (duty cycle & 0xF) << 12 | (voltage swing &
+   0xF) << 16.
+3. Stop at the entry whose frequency equals `usMaxFrequency`; that entry's limit becomes "no limit".
+4. When setting a mode, use the first entry whose frequency is above the pixel clock (10 kHz units). On R300-class chips and RV280 the
+   value replaces the whole register when its bits 31:20 are non-zero, otherwise only bits 19:0; bit 22 reads back inverted.
+
+**XTMDS_Info.** Only `ucSupportedLink` bit 0 (dual link) is read, by the connector walk of section 12.2.1.
+
+### 12.15 Board quirks applied to connector tables (radeon)
+
+radeon corrects known-bad tables after reading them. The quirks apply to both connector paths (object table and SupportedDevicesInfo)
+and match on PCI device id and subsystem ids. A native driver for these chips should carry the same list.
+
+GPIO_I2C_Info fix-ups (applied to every entry as it is read):
+
+| Chip | Condition | Fix |
+|---|---|---|
+| R420, R423, RV410 | `usClkMaskRegisterIndex` is 0x18, 0x19 or 0x1A | clock mask shift = 0x19, data mask shift = 0x18 (the hardware ignores the R4xx mask register, so the legacy bits are patched in) |
+| DCE4 | entry index 7, clock mask register 0x1936, line id 0 | line id = 0x97, and the data mask, enable, Y and A shifts = 8 |
+| DCE3 | entry index 4, clock mask register 0x1FDA, line id 0x94 | line id = 0x14 (not hardware-capable) |
+
+Connector fix-ups:
+
+| Device | Subsystem | Condition | Fix |
+|---|---|---|---|
+| 0x791E | 1043:826D | HDMI-A on DFP3 | make it DVI-D |
+| 0x7941 | 1849:7941 | HDMI-A on DFP3 | make it DVI-D |
+| 0x796E | 1462:7302 | DFP2 or DFP3 | drop the device |
+| 0x7941 | 147B:2412 | DVI-I | drop the connector |
+| 0x5653 | 1462:0291 | LVDS | no DDC, line id 53 |
+| 0x7146 | 17AF:2058 | DFP1 | drop |
+| 0x7142 | 1458:2134 | DFP1 | drop |
+| 0x71C5 | 106B:0080 (Apple) | CRT1 or DFP2 | drop |
+| 0x71C5 | 106B:0080 | CRT2 | line id 0x90 |
+| any | any | TV1 typed DVI-I | make it 9-pin DIN, line id 0x310F (7-pin DIN connector object, enum 1) |
+| 0x9598 | 1043:01DA, 1043:01E4 | HDMI-A | make it DVI-I |
+| 0x95C5 | 1043:01E2 | HDMI-A | make it DVI-I |
+| any | any | HDMI-A whose device set includes a CRT | make it VGA, line id 0 |
+| 0x95C4, 0x9591 | 1025:013C | DVI-I on DFP1 (a docking-station port sharing the laptop's encoder) | drop |
+| 0x9498 | 1682:2452 | no DDC and not TV/CV | use the I2C line with id 0x93 |
+| 0x9802, 0x9805, 0x9806 | 1734:11BD | VGA | make it DVI-I, line id 0x3103 |
+| same | same | DVI-D | make it DVI-I |
+
+The amdgpu-era board quirk (Polaris10 I2C device) is in section 16.
+
+### 12.16 atomfirmware display tables in detail (DC)
+
+What DC's `bios_parser2.c` reads beyond section 12.5. Field layouts are in [AtomBios.FirmwareTables.md](AtomBios.FirmwareTables.md).
+
+**Reference clocks (by firmware_info revision).**
+
+| firmware_info | Crystal (display reference) | DP PHY reference | I2C engine reference | Other |
+|---|---|---|---|---|
+| 3.1 | dce_info `dce_refclk_10khz` (27 MHz if 0) | dce_info `dpphy_refclk_10khz` | dce_info `i2c_engine_refclk_10khz` | SMU PLL VCO through getsmuclockinfo (section 15.8) on SYSPLL0 |
+| 3.2, 3.3 | same | same | same | VCO from SYSPLL3_0 on Vega20; Vega20 smu_info 3.3 gives a 100 MHz crystal |
+| 3.4 | dce_info 4.4 or 4.5 | same | same | `dispclk_pll_vco_freq` from dce_info 4.4; default engine clock from smu_info 3.5 `bootup_dcefclk` |
+| 3.5 | dce_info 4.5 only | | | |
+
+`board_i2c_feature_id` = 2 marks an OEM I2C bus on GPIO `board_i2c_feature_gpio_id`.
+
+**Spread spectrum for DP, HDMI and DVI.**
+
+- dce_info 4.1: `dvi_ss_percentage`, `hdmi_ss_percentage`, `dp_ss_percentage`, with rates in 10 Hz and a mode byte each; percentage
+  divider 1000. XGMI spread comes from smu_info 3.3 `waflclk_ss_percentage`.
+- dce_info 4.2-4.4: DP from smu_info 3.1 `gpuclk_ss_percentage` and its mode.
+- dce_info 4.5: DP from integrated_info `gpuclk_ss_percentage` when that table exists.
+
+**Latencies (dce_info 4.4, 4.5).** `max_mclk_chg_lat`, `max_sr_enter_exit_lat`, `max_sr_exit_lat`, in 100 ns units, feed DC's bandwidth
+calculation.
+
+**Display caps (`display_caps` of dce_info).** 0x02 force display device connected, 0x04 disable DP HBR2 on DFP, 0x08 interlaced timings
+allowed, 0x20 LTTPR (link-training repeater) support, 0x40 VBIOS puts LTTPRs in transparent mode.
+
+**Golden display settings.** dce_info 4.4 `dc_golden_table_offset` (relative to dce_info) points to a table whose version must be 1.
+It holds `aux_dphy_rx_control0/1`, `aux_dphy_tx_control` and `dc_gpio_aux_ctrl_0`..`5`, the values DC writes to the AUX PHY and GPIO
+AUX control registers. In dce_info 4.5 the same fields are in dce_info itself.
+
+**lcd_info 2.1** (frev 2, crev >= 1): the panel timing as a DTD (active, blanking, sync offset and width, borders). The misc word: a set
+polarity bit means **negative** sync; H/V replication by 2, composite sync and interlace bits as in the legacy table. `dplvdsrxid` = 2
+(`eDP_TO_LVDS_REALTEK_ID`) marks a Realtek eDP-to-LVDS bridge. DC sets no double-clock flag and no spread id from this table.
+
+**Path records.**
+
+| Record (type) | Table versions | Content DC uses |
+|---|---|---|
+| connector caps (23, `DISP_CONNECTOR_CAPS`) | 1.4 | 0x1 internal display, 0x2 internal display with backlight (eDP), 0x10 DP++ type 2 only |
+| connector caps (3, `CONNECTOR_CAP`) | 1.5 | same bits; DC takes bit 0x10 to mean "no DDC pin" (all AUX traffic goes through the AUX instance) |
+| connector speed (4, `CONNECTOR_SPEED_UPTO`) | 1.5 | maximum rate in Mbps: >= 5400 HBR2, >= 8100 HBR3, >= 5940 HDMI 6G, >= 10000, 13500, 20000 UHBR10/13.5/20, and FRL rates 8-24 Gb/s |
+| encoder caps (20, `ENCODER_CAP`) | 1.4 only | 0x1 HBR2 (MST), 0x2 HBR2 enabled, 0x4 HDMI 6G, 0x8 HBR3, 0x10 DP 2.0, 0x20 UHBR10, 0x40 UHBR13.5, 0x80 UHBR20, 0x100 USB-C; DC also reads 0x200-0x1000 as FRL rate bits |
+| bracket layout | 1.4: record with length, width, connector count and per-connector type, position and object id, on generic objects `BRACKET_LAYOUT_ENUM_ID1/2`; 1.5: v2 record with a mini-connector type, at most one slot | used to report slot positions |
+
+Record walks stop at type 0xFF, a size of 0, or after the maximum record count.
+
+**VRAM.** umc_info 4.0 first; otherwise vram_info 2.3, 2.4 or 2.5 (module 0), or 3.0. Channel count = `channel_num`; channel width in
+bytes = (1 << `channel_width`) / 8.
+
+**integrated_info (APUs).** Revisions 1.11/1.12 (v11 layout), 2.1, and 2.2/2.3. DC reads:
+
+- `gpucapinfo`, `cpucapinfo`, `memorytype`, `umachannelnumber`, and `system_config`: bit 0 PCIe power gating, bit 1 DDR-PLL shutdown,
+  bit 2 DDR-PLL power down.
+- The v11 LVDS, HDMI and DVI spread values and `lvds_misc`; `dp_ss_control`.
+- `extdispconninfo`: GUID, up to the path count of entries (connector object id, external encoder object id, device tag, ACPI device
+  enum, AUX/DDC LUT index, HPD LUT index, channel mapping, caps), a checksum and, in 2.2, `fixdpvoltageswing`.
+- `dp0_retimer_set`..`dp3_retimer_set`: HDMI retimer settings per DIG A-D (below).
+- 2.x: `edp1_info`/`edp2_info`: backlight PWM frequency (Hz), spread percentage and rate, power on/off delay, power-on delay from
+  VARY_BL to BLON, power-down delay from BLOFF to VARY_BL, panel bpc, boot backlight level.
+- 2.2+: `gpuclk_ss_percentage` and type.
+
+**HDMI retimer and redriver programming (`link_dpms.c`).** On every HDMI stream enable whose path names the TI SN65DP159 retimer as its
+external chip (ext chip code 0x8):
+
+1. If `gpucapinfo` bit 0x20 is set, take the retimer set of the stream's DIG (A-D map to `dp0`-`dp3`): `HdmiSlvAddr` (8-bit; the
+   7-bit address is >> 1), `HdmiRegNum` with `HdmiRegSetting[]` ({index, value}), and `Hdmi6GRegNum` with its settings. The set is
+   unusable when the address is 0, a count exceeds its array, or any index is above 0x20.
+2. With a usable set, write each {index, value} pair as a two-byte I2C write. After writing index 0x0A, 0x0B or 0x0C, write register
+   0x0A again with bit 0x04 (apply RX/TX change) set. For 0x0A the value just written is used; for 0x0B and 0x0C register 0x0A is read
+   back first.
+3. When the TMDS clock is above 340 MHz, then write the 6G pairs the same way.
+4. Without a usable set (bit clear or bad set), write the default sequence to slave 0xBA (8-bit): 0A:13, 0A:17, 0B:DA (above 340 MHz)
+   or D8, 0A:17, 0C:1D (above 340 MHz) or 91, 0A:17.
+5. In both cases, for a 640 x 480 timing also write FF:01, 00:23, FF:00.
+
+For the Pericom PI3EQX1204 redriver (code 0x4) DC writes one 16-byte buffer to slave 0xF0 (8-bit), with bytes 3-5 = 0x4E and byte 6
+= 0x4E or 0x4A. Ext chip codes (`ext_disp_conn_info` caps bits 6:1): 0x2 DP fixed VS, 0x4 HDMI 2.0 PI3EQX1204, 0x6 DP early 8b/10b
+TPS2, 0x8 HDMI 2.0 SN65DP159RSBT, 0xC HDMI 2.0 Parade PS175. These are the `AMD_EXT_DISPLAY_PATH_CAPS__*` values that DC compares
+against. `atomfirmware.h` also keeps an older, conflicting set without the `AMD_` prefix (DP fixed VS 0xE, PI3EQX1204 0x10,
+SN65DP159RSBT 0x12) under the same mask 0x7E; DC ignores those, so an image using them gets no retimer or redriver programming.
+
+### 12.17 DC command-table protocols (atomfirmware)
+
+DC's `command_table2.c` calls these tables. When DC has a DMCUB microcontroller and its `dmub_command_table` debug option is set, the
+calls marked "DMCUB" are not run by the host interpreter: they are sent to DMCUB as `DMUB_CMD__VBIOS` sub-commands with the same
+parameter block, and DMCUB runs the table.
+
+| Table (revision) | Parameters | Notes |
+|---|---|---|
+| digxencodercontrol (5) | `digid` = DIG engine, `action` (ENABLE, DISABLE, STREAM_SETUP, INIT), for STREAM_SETUP: `pclk_10khz`, `digmode`, `lanenum`, `bitpercolor` | DMCUB. For HDMI the clock is multiplied by 30/24, 36/24 or 48/24 for 10, 12 and 16 bpc |
+| dig1transmittercontrol (6, 7) | `phyid`, `action`, `dplaneset` (or `digmode` for enable), `lanenum`, `hpdsel` (HPD1-6 select, 0 none), `digfe_sel` (DC always 0), `connobj_id`, `symclk_10khz`. 1.7 adds `HPO_instance` and the symbol clock in Hz for HDMI FRL | DMCUB. Encoder modes include DP, DVI, HDMI, FRL (4) and DP MST. DC brackets DMCUB PHY transitions with an ACPI interlock |
+| setpixelclock (7) | `crtc_id`, `pll_id`, `encoderobjid`, `encoder_mode`, `pixclk_100hz`, `deep_color_ratio`, `miscinfo`: force PPLL programming, program PHY PLL, YUV 4:2:0, reference divider from XTALIN, GENLK, DVI dual link | DMCUB |
+| setcrtc_usingdtdtiming (3) | DTD timing; DC includes the borders in the blanking, adds 1 to the V sync offset for interlaced modes, and sets misc 0x100 for horizontal count by two | |
+| enablecrtc (1) | CRTC, enable | |
+| externalencodercontrol (3) | | **DC never calls the table**: its handler returns success without running anything. External encoders are not driven through ATOM on DC |
+| enabledisppowergating (1) | pipe, action ENABLE, DISABLE or INIT | DMCUB |
+| setdceclock (2.1) | `dceclksrc`, `dceclktype` (DISPCLK or DPREFCLK), clock in 10 kHz, flags (for DPREFCLK the reference source: GENLK, PCIe, XTALIN, GENERICA) | the actual clock is returned in the same field |
+| getsmuclockinfo (3.1) | command `GET_PLLVCO_FREQ`, `syspll_id` | returns `syspllvcofreq_10khz`; section 15.8 |
+| lvtmacontrol | panel power and backlight actions | DMCUB only; no host path |
+
+ID mappings used to fill these: CRTC/controller D0-D5 are `ATOM_CRTC1`-`6`; PLL ids are COMBOPHY_PLL0-5, PPLL0, GCK_DFS and DP_DTO.
+
+Memory training on atomfirmware chips is not a command table: amdgpu asks the PSP to run it (`psp_v11_0`/`v13`/`v14` memory training).
+Efuse reads use ReadEfuseValue (section 15.8).
+
 ## 13. Video and other engines
 
 The legacy images carry MultimediaCapabilityInfo/MultimediaConfigInfo (master data 1 and 2) and TV tables; atomfirmware images carry
-multimedia_info 2.1 (UVD/VCE harvesting hints, unverified) and camera tables for some APUs. None of these are used by the Linux
-drivers beyond what is described elsewhere here; their layouts are in the companion files.
+multimedia_info 2.1 and camera tables for some APUs. None of these are used by the Linux drivers beyond what is described elsewhere
+here; their layouts are in the companion files.
+
+`atom_multimedia_info_v2_1` (atomfirmware.h field names and comments) is a capability description of the video engines, not a
+harvesting map:
+
+| Fields | Meaning |
+|---|---|
+| `uvdip_min_ver`, `uvdip_max_ver` | range of UVD IP versions the image supports |
+| `vceip_min_ver`, `vceip_max_ver` | range of VCE IP versions |
+| `uvd_enc_max_input_width_pixels`, `uvd_enc_max_input_height_pixels` | largest UVD encoder input |
+| `vce_enc_max_input_width_pixels`, `vce_enc_max_input_height_pixels` | largest VCE encoder input |
+| `uvd_enc_max_bandwidth`, `vce_enc_max_bandwidth` | encoder throughput in 16 x 16 macroblocks per second |
+
+No driver reads it: amdgpu takes engine presence from IP discovery or the harvest fuses, and codec limits from its own per-chip
+tables. A native driver should do the same and treat the table at most as a cross-check.
 
 ## 15. Power, clocks, thermal, reset
 
@@ -1355,8 +1740,52 @@ ASIC_InternalSS_Info (master data 26) entries are matched by clock id and `clock
 
 Engine and memory spread spectrum are only looked up when FirmwareInfo has the matching `ATOM_BIOS_INFO_ENGINE_CLOCK_SS_SUPPORT` /
 `..._MEMORY_CLOCK_SS_SUPPORT` capability. On APUs, IntegratedSystemInfo crev 6-9 override the percentage and rate for TMDS, HDMI and
-LVDS (`usDVISSPercentage`/`usDVISSpreadRateIn10Hz`, `usHDMISS...`, `usLvdsSS...`; non-zero values replace the table values). PPLL_SS_Info
-(master data 18) holds older per-id PPLL spread-spectrum entries (used by older radeon display code; unverified, not covered).
+LVDS (`usDVISSPercentage`/`usDVISSpreadRateIn10Hz`, `usHDMISS...`, `usLvdsSS...`; non-zero values replace the table values).
+
+**PPLL_SS_Info (master data 18)** is the pre-DCE4 spread-spectrum list for the display PLLs (radeon `radeon_atombios_get_ppll_ss_info`,
+`atombios_crtc.c`):
+
+1. Entry count = (table size - 4) / 8. Each `ATOM_SPREAD_SPECTRUM_ASSIGNMENT` entry is 8 bytes:
+
+   | Off | Size | Field | Meaning |
+   |---|---|---|---|
+   | 0 | 2 | usSpreadSpectrumPercentage | spread amount, passed to the table unchanged. The header gives no unit for this table; ASIC_InternalSS_Info uses 0.01 % |
+   | 2 | 1 | ucSpreadSpectrumType | bit 0: 1 centre spread, 0 down spread; bit 1: external SS chip; bit 2: PCIe reference clock SS. The header comment names bit 1 for both centre spread and external; the `ATOM_PPLL_SS_TYPE_*` constants (centre 0x01, external 0x02) and radeon's use put centre spread in bit 0 |
+   | 3 | 1 | ucSS_Step | step size code |
+   | 4 | 1 | ucSS_Delay | delay code |
+   | 5 | 1 | ucSS_Id | id the caller matches |
+   | 6 | 1 | ucRecommendedRef_Div | reference divider to use with this spread |
+   | 7 | 1 | ucSS_Range | range code |
+
+2. The caller looks for the entry whose `ucSS_Id` equals the wanted id (first match; no match means no spread):
+   - LVDS: the panel's `ucSS_Id` from LVDS_Info.
+   - DP before DCE4: id 0xF1 for a 2.70 Gb/s link and 0xF2 for 1.62 Gb/s, falling back to 0xF1 when 0xF2 is absent. radeon then
+     turns spread spectrum off for DP on DCE3 anyway, so only LVDS uses it there.
+3. When `ucRecommendedRef_Div` is non-zero and the spread is enabled, the PLL code uses it as the reference divider (radeon sets
+   `PLL_USE_REF_DIV`).
+4. The entry is applied with EnableSpreadSpectrumOnPPLL (command 21; EnableLVDS_SS is the same index). The parameter layout depends on
+   the display generation:
+
+   | Generation | Parameter structure | Fields filled |
+   |---|---|---|
+   | pre-AVIVO (ATOM CRTC path) | `ENABLE_LVDS_SS_PARAMETERS` | percentage, type, `ucSpreadSpectrumStepSize_Delay` = (step & 3) << 2 \| (delay & 7) << 4, enable |
+   | AVIVO (R5xx, R6xx except DCE3) | `ENABLE_LVDS_SS_PARAMETERS_V2` | percentage, type, step, delay, range, enable |
+   | DCE3 | `ENABLE_SPREAD_SPECTRUM_ON_PPLL` (v1) | percentage, type, step, delay, range, PPLL (`ucPpll`), enable |
+   | DCE4 | `..._V2` | from ASIC_InternalSS_Info instead (above) |
+   | DCE5 and later | `..._V3` | from ASIC_InternalSS_Info |
+
+5. Enabling is skipped when the percentage is 0 or the type has the external-SS bit (0x02). Disabling is skipped when another enabled
+   CRTC uses the same PLL. How the spread is turned off depends on the generation (`atombios_crtc_program_ss`):
+   - DCE3 and later: the table is called with the enable byte 0; no register is touched.
+   - AVIVO before DCE3: the table is **not** called. radeon clears bit 0 of `AVIVO_P1PLL_INT_SS_CNTL` (0x458) or
+     `AVIVO_P2PLL_INT_SS_CNTL` (0x45C) directly. The same register path is taken when an enable request has percentage 0 or an
+     external spread.
+   - pre-AVIVO: the table is not called and no register is written (radeon's register helper does nothing for these chips).
+
+   radeon's register helper also has a DCE4 branch (`EVERGREEN_P1PLL_SS_CNTL` 0x414 / `P2PLL_SS_CNTL` 0x454, bit 12), but no DCE4 path
+   reaches it.
+
+The meaning of the step, delay and range codes is not documented anywhere; the table passes them through to the PLL unchanged.
 
 ### 15.4 PowerPlay table walk (legacy images)
 
@@ -1382,8 +1811,11 @@ PowerPlayInfo (master data 15), structures in [AtomBios.PowerPlay.md](AtomBios.P
 - If no state results from any format, radeon builds one default state from the FirmwareInfo default engine and memory clocks
   (section 7.6), with no voltage control and 16 PCIe lanes.
 
-Pre-PPLib walk (frev 1, 2, 3; radeon selects the entry layout by **format** revision, although the header comments describe V2 as
-frev 2 crev 1 and V3 as frev 2 crev 2; unverified which images use which numbering). All structures are byte-packed:
+Pre-PPLib walk (frev 1, 2, 3). radeon selects the entry layout by **format** revision, while the header comments describe V2 as
+frev 2 crev 1 and V3 as frev 2 crev 2. Which numbering shipped images use is not known (section 19). A native driver can tell V3
+apart without trusting either: `ucSizeOfPowerModeEntry` is 22 for V3 and 21 for V1 and V2. V1 and V2 have the same size and can only
+be told apart by revision. Follow radeon's format-revision rule for them, and reject an entry size that matches neither. All
+structures are byte-packed:
 
 | Off | Size | Field | Meaning |
 |---|---|---|---|
@@ -1471,30 +1903,96 @@ For dynamic memory reclocking on SI/CIK/VI the BIOS provides per-memory-module r
 - BIOS_SCRATCH_3 `ATOM_S3_ASIC_GUI_ENGINE_HUNG` is set while a hang is being recovered and cleared after the reset; the GPU must be
   re-posted (section 7.6) after a full ASIC reset that loses the memory controller state. amdgpu runs ASIC_Init on every device of
   the reset group after a full reset without testing the post state, and on resume only when the test of section 7.4 says so.
-- ASIC_ProfilingInfo / asic_profiling_info 4.1/4.2: per-part voltage/leakage characterisation data for the chip DPM code (meaning
-  of the fields unverified; not covered).
+- ASIC_ProfilingInfo / asic_profiling_info: per-part voltage characterisation for the DPM code (section 15.8).
+
+### 15.8 Per-part voltage data: ASIC_ProfilingInfo, efuses and EVV
+
+These tables let the DPM code turn the "virtual" voltages of the PowerPlay tables into the voltage this particular die needs. Layouts
+are in [AtomBios.DataTables.md](AtomBios.DataTables.md) (`ATOM_ASIC_PROFILING_INFO*`) and
+[AtomBios.FirmwareTables.md](AtomBios.FirmwareTables.md) (`atom_asic_profiling_info_v4_*`).
+
+**Virtual voltage ids.** A PowerPlay voltage value of 0xFF01-0xFF08 (`ATOM_VIRTUAL_VOLTAGE_ID0`-`7`) is not a voltage but a reference to
+be resolved by one of the two methods below. Values below 0xFF01 are millivolts.
+
+**Leakage bins (ASIC_ProfilingInfo 2.1; radeon CI/SI-era DPM, amdgpu powerplay smu7).**
+
+1. Get the die's leakage id. radeon runs SetVoltage (crev 3 or 4) with `ucVoltageType` 0, `ucVoltageMode` = `ATOM_GET_LEAKAGE_ID`
+   (8) and `usVoltageLevel` 0; the id is returned in `usVoltageLevel`. smu7 reads it from the efuses instead (below).
+2. Read the 2.1 table (frev 2, crev 1; frev 1 has no bins). Header fields: `ucLeakageBinNum`, `usLeakageBinArrayOffset`, `ucElbVDDC_Num`,
+   `usElbVDDC_IdArrayOffset`, `usElbVDDC_LevelArrayOffset`, `ucElbVDDCI_Num`, `usElbVDDCI_IdArrayOffset`, `usElbVDDCI_LevelArrayOffset`.
+   Offsets are relative to the start of the table and point to arrays of u16.
+3. For a virtual id V: find column i with `VDDC_Id[i] == V` (i < ucElbVDDC_Num). Then find the first bin j (j < ucLeakageBinNum) with
+   leakage id <= `LeakageBin[j]`. The voltage is `VDDC_Level[j x ucElbVDDC_Num + i]` in mV. VDDCI works the same way with its own arrays.
+4. No match leaves the voltage 0, and the caller keeps the virtual id unresolved (smu7 then discards that entry).
+
+**EVV (electronic variable voltage; CI and later).** Run GetVoltageInfo (command index `GetVoltageInfo`) with input
+`GET_VOLTAGE_INFO_INPUT_PARAMETER_V1_2`: `ucVoltageType` VDDC, `ucVoltageMode` = `ATOM_GET_VOLTAGE_EVV_VOLTAGE` (9),
+`usVoltageLevel` = the virtual id, `ulSCLKFreq` = the engine clock (10 kHz) of the dependency-table entry that carries that id. The
+output overlays the input as `GET_EVV_VOLTAGE_INFO_OUTPUT_PARAMETER_V1_2`: `usVoltageLevel` (mV), `usVoltageId` (VID for the
+regulator), `usTDP_Current` (0.01 A), `usTDP_Power` (0.1 W). radeon uses only the voltage.
+
+**Efuse reads (ReadEfuseValue command).**
+
+| Format | Input | Output |
+|---|---|---|
+| legacy (`READ_EFUSE_VALUE_PARAMETER`) | `usEfuseIndex` = byte offset of the dword holding the first bit = (start bit / 32) x 4; `ucBitShift` = start bit mod 32; `ucBitLength` = end - start + 1 | `ulEfuseValue` overlays the input; the caller masks it to the bit length (all 32 bits when the length is 32) |
+| atomfirmware 3.1 (`read_efuse_value_parameters_v3_1`) | `efuse_start_index` (u16), reserved u8, `bitslen` (u8) | `efusevalue` (u32) overlays the input |
+
+A table failure means "value 0". smu7 bit ranges it reads include the leakage id, the EVV strap revision, ASIC revision bits 568-579,
+bit 547 (powertune), the AVFS enable bits (Fiji) and the ring-oscillator strap (Polaris, VegaM); the exact bit numbers are chip
+constants of the powerplay code (`smu7_hwmgr.c`, `polaris10_smumgr.c`, `fiji_smumgr.c`, `vegam_smumgr.c` and their headers).
+
+**AVFS and voltage range.**
+
+- `ATOM_ASIC_PROFILING_INFO_V3_3` (Tonga, Fiji): `ulMaxVddc` and `ulMinVddc` in 0.25 mV units.
+- `_V3_6` (Polaris10/11/12, VegaM): `ulMaxVddc` and `ulMinVddc` in 0.01 mV units. It also carries the AVFS coefficients the SMU
+  firmware takes unchanged: mean-n-sigma A0-A2, DC tolerance sigma, platform mean and sigma, GB VDROOP CKS-on/off a0-a2, GB fuse
+  CKS-on/off m1, m2, b, the enable bytes, `usMaxVoltage_0_25mv`, `usPSM_Age_ComFactor` and `ucEnableApplyAVFS_CKS_OFF_Voltage`.
+- `atom_asic_profiling_info_v4_1` (Vega10) and `_v4_2`: the same AVFS coefficient set, plus the display-to-GFX clock fits
+  (dispclk/dcefclk/pixclk/phyclk to gfxclk m1, m2, b). 4.2 adds `maxvddc`/`minvddc` and the ACG coefficients. The driver copies them
+  into the SMU's AVFS parameter block; their meaning is defined by the SMU firmware, not by the driver.
+
+**SMU clock queries (getsmuclockinfo 3.1, atomfirmware).** Input `atom_get_smu_clock_info_parameters_v3_1`: `syspll_id`, `clk_id`,
+`command`, `dfsdid` (0 = use the divider currently in the register). Commands: 0 `GET_CLOCK_FREQ` (needs `clk_id`), 1
+`GET_PLLVCO_FREQ`, 2 `GET_PLLREFCLK_FREQ`. The output overlays the input; the frequency is in Hz (`smu_clock_freq_hz`; Vega10 powerplay
+and smu11 divide by 10000 to get 10 kHz units), and DC reads `syspllvcofreq_10khz` for the VCO query. Clock ids: SMU9 SYSPLL0: 0
+SMNCLK, 1 SOCCLK, 2 MP0CLK, 3 MP1CLK, 4 LCLK, 5 DCLK, 6 VCLK, 7 ECLK, 8 DCEFCLK, 10 DPREFCLK, 11 DISPCLK. SMU11 PLL ids: 0 SYSPLL0, 1-3
+SYSPLL1_0-1_2, 4 SYSPLL2, 5 SYSPLL3_0, 6 SYSPLL3_1; SYSPLL0 clocks: 0 ECLK, 1 SOCCLK, 2 MP0CLK, 3 DCLK, 4 VCLK, 5 DCEFCLK; SYSPLL1_0: 0
+UCLK_A; SYSPLL1_1: 0 UCLK_B; SYSPLL1_2: 0 FCLK; SYSPLL2: 0 GFXCLK; SYSPLL3_0: 0 WAFCLK, 1 DISPCLK, 2 DPREFCLK; SYSPLL3_1: 0 MP1CLK,
+1 SMNCLK, 2 LCLK. SMU12 (APU) PLL ids: 0 SYSPLL0, 1 SYSPLL1, 2 SYSPLL2, 3 SYSPLL3_0, 4 SYSPLL3_1; SYSPLL0 clocks: 0 SMNCLK, 1 SOCCLK,
+2 MP0CLK, 3 MP1CLK, 4 MP2CLK, 5 VCLK, 6 LCLK, 7 DCLK, 8 ACLK, 9 ISPCLK, 10 SHUBCLK; SYSPLL1: 0 DISPCLK, 1 DPPCLK, 2 DPREFCLK, 3 DCFCLK;
+SYSPLL2: 0 pre-GFXCLK; SYSPLL3_0: 0 FCLK; SYSPLL3_1: 0 UMCCLK. The output dword is one union: `smu_clock_freq_hz`,
+`syspllvcofreq_10khz` or `sysspllrefclk_10khz` by command.
+
+**Engine and memory clock tables (atomfirmware).** setengineclock and setmemoryclock 2.1 take one dword: frequency (10 kHz) in bits
+23:0 and a flag byte in bits 31:24. DynamicMemorySettings 2.1 (atomfirmware) is a union of two forms. The
+memory form is a dword with mclk (10 kHz) in bits 23:0 and a command byte in bits 31:24, then a reserved dword. The engine form
+(command `COMPUTE_ENGINE_PLL_PARAM` = 2; the other commands are 1 `COMPUTE_MEMORY_PLL_PARAM` and 3 `ADJUST_MC_SETTING_PARAM`) is a dword with sclk in bits 23:0 and the command byte, then mclk (10 kHz) and a reserved dword.
+The legacy `DYNAMICE_MEMORY_SETTINGS_PARAMETER_V2_1` used by smu7 (`atomctrl_set_ac_timing_ai`) holds the clock with the flag
+`ADJUST_MC_SETTING_PARAM` and the memory DPM level (`ucMclkDPMState`). The table then programs the MC timing registers for that
+memory clock.
 
 ## 16. Quirks and workarounds
 
 | Condition | Quirk |
 |---|---|
-| IIO writes | Both Linux interpreters look up the IIO program with `io_mode & 0xFF` for register writes but `io_mode & 0x7F` for reads. io_mode is 0x80 \| port, so writes use index entry 0x80 + port. A native interpreter should mask with 0x7F for both (unverified which behaviour images need; IIO writes may effectively be dropped on Linux) |
+| IIO writes | Both Linux interpreters look up the IIO program with `io_mode & 0xFF` (= 0x80 \| port) for register writes and `io_mode & 0x7F` (= port) for reads. This is correct: images carry a separate write program with START id 0x80 \| port, and AMD's parser looks it up the same way (section 8.6). Do not "fix" it by masking writes with 0x7F; that would run the read program for a write |
 | PS bound check | The interpreter's PS index is a dword index but the bound passed in is the buffer size in bytes, so out-of-range PS indices up to 4x the structure size are not caught. CALL_TABLE subtracts ps_shift (dwords) from that byte count. Allocate PS buffers as the full `_PS_ALLOCATION` and bound-check in dwords |
 | Workspace size | The header names the WS size in bytes, but the interpreters allocate that many dwords |
 | Loop timeout | amdgpu aborts a table that keeps jumping to the same target for more than 20 s; radeon for more than 5 s |
-| radeon interpreter | Same PS/WS/FB bound checks as amdgpu, but no nesting limit, no opcodes 122-126, and no check that the WS allocation succeeded; opcode 121 (DEBUG) does not consume its operand byte; its opcode table declares 123 entries but fills 122, so opcode 122 would call an empty entry (unverified whether any image uses 122 on radeon-era chips) |
+| radeon interpreter | Same PS/WS/FB bound checks as amdgpu, but no nesting limit, no opcodes 122-126, and no check that the WS allocation succeeded; opcode 121 (DEBUG) does not consume its operand byte; its opcode table declares 123 entries but fills 122, so opcode 122 (CTB_DS) would call an empty entry and crash. AMD's own 2007 parser already defines 122 as CTB_DS, so images of the radeon era may contain it; no report of such a crash exists, but no image scan has been done (section 19). A native interpreter implements 122 for every chip |
 | FB bound check | Both interpreters accept an FB index whose dword starts exactly at the end of the scratch area (`>` instead of `>=`), so one dword past the scratch buffer is reachable. Check `fb_base + idx*4 + 4 <= size` |
-| Scratch area and AUX/I2C | The DP AUX and HW I2C helpers copy data into the FB scratch, run the table and copy the reply out. radeon holds one context-wide scratch lock across the whole sequence (and calls the table through a variant that does not take that lock again). amdgpu holds only the lock of the I2C/AUX channel plus the interpreter lock during the table call, so transactions on two different channels could interleave their scratch contents (unverified whether this is reachable in practice). A native driver should take one lock around copy-in, execute and copy-out |
+| Scratch area and AUX/I2C | The DP AUX and HW I2C helpers copy data into the FB scratch, run the table and copy the reply out. radeon holds one context-wide scratch lock across the whole sequence (and calls the table through a variant that does not take that lock again). amdgpu holds only the lock of the I2C/AUX channel plus the interpreter lock during the table call, so transactions on two different channels can interleave their scratch contents: channel A copies its request in, channel B copies its own request over it before A takes the interpreter lock, and A's table then sends B's request. Both channels' locks are different, so nothing in amdgpu stops this when two connectors do AUX or I2C at once (for example two DP monitors probed from different threads). Whether DRM's own serialisation makes it rare in practice was not studied; it is a race by construction. A native driver should take one lock around copy-in, execute and copy-out |
 | RV730 ROM read | The SPLL bypass poll in the disabled-ROM sequence (section 7.1.3) has no timeout in Linux |
 | AUX `ucHPD_ID` | 0-based (HPD1 = 0), unlike the "HPD index + 1" encodings of DIG encoder control 1.4 and transmitter control 1.5. Mixing them up selects the wrong pin |
-| amdgpu PLL/MC callbacks | PLL and MC operands read 0 and ignore writes on amdgpu (the SI+ images reach those spaces through IIO or MMIO instead, unverified) |
-| PCI/SYSIO port modes | Not implemented; accesses skipped |
-| REPEAT, SAVE_REG, RESTORE_REG | Not implemented; they consume no operand bytes |
-| DIGxEncoderControl 1.1 | The DP 2.70 Gb/s config bit is set and then the config byte is overwritten with the transmitter select, so it never reaches the table (Linux behaviour; DCE3.0 era chips, unverified impact) |
+| PLL/MC callbacks | amdgpu: PLL and MC operands read 0 and ignore writes. radeon: PLL works up to R580 and is a `BUG_ON` from R600 on; MC is forwarded to MC_IND_INDEX/DATA on RV515 and every later family. xf86-video-ati: MC reads 0 on R600+ discrete. Details and advice in section 6.1 |
+| PCI/SYSIO port modes | Not implemented by Linux; accesses skipped, and Linux consumes one operand byte that the AMD parser does not define. AMD's parser performs PCI-configuration accesses on the GPU's own function. Section 6.1 |
+| REPEAT, SAVE_REG, RESTORE_REG, BEEP | Linux logs them and continues; they consume no operand bytes. AMD's parser fails the table with "not implemented" (section 8.5.6) |
+| DIGxEncoderControl 1.1 | amdgpu sets the DP 2.70 Gb/s config bit and then overwrites the config byte with the transmitter select, so the bit never reaches the table. radeon, which drives the DCE3 chips that use DIG1/DIG2EncoderControl 1.1, sets the transmitter and link select first and the rate bit last, so the bit does reach the table there. amdgpu's 1.1 branch is reached only if an SI-or-later image carried a 1.1 DIGxEncoderControl. If one did, the table would be told 1.62 Gb/s (rate bit clear) for a 2.70 Gb/s link; what the encoder then does is not known. A native driver sets the rate bit after the transmitter select, as radeon does |
 | SetPixelClock 1.5 HDMI deep colour | The 10 bpc case must use the `PIXEL_CLOCK_V5_MISC_HDMI_32BPP` flag and the 12 bpc case `..._HDMI_30BPP`: the definitions in the header are swapped relative to their meaning |
 | Fiji passthrough | Post the GPU when the SMC firmware version (dword 69 of `fiji_smc.bin`) is below 0x00160E00, or when that file cannot be read |
 | NBIO 6.3.2 | ROM_OFFSET + 1 before the << 17 shift |
-| Polaris10 boards | On device 0x67DF revision 0xC7 with subsystem 1002:0B37, 1043:04A8 or 1680:9480, amdgpu's golden-register setup writes two registers of an on-board I2C device through the HW I2C table (section 12.7): slave 0x10 (8-bit form), line id 0x96, register 0x1E = 0xDD, then register 0x1F = 0xD0. What the device is, is not stated in the source (unverified) |
+| Polaris10 boards | On device 0x67DF revision 0xC7 with subsystem 1002:0B37, 1043:04A8 or 1680:9480, amdgpu's golden-register setup writes two registers of an on-board I2C device through the HW I2C table (section 12.7): slave 0x10 (8-bit form), line id 0x96, register 0x1E = 0xDD, then register 0x1F = 0xD0. The source code does not name the device. The amd-gfx patch that added this was titled "fix power distribution issue for Polaris10 XT" (July 2016), which suggests that the device is part of the board's power delivery (a voltage regulator controller); its part number and the meaning of the two registers are not public (section 19) |
 | vram_info module walk | amdgpu resets the module id to 0 only when it is greater than `vram_module_num`; an id equal to the count walks one module past the array (guard against it) |
 | VFCT bus number | Compare with the bus number the firmware assigned (upstream bridge's secondary bus), not the OS-renumbered one |
 | ATRM | Only for non-removable GPUs; 4 KB chunks; stops at the first short chunk |
@@ -1538,28 +2036,69 @@ interface.
 
 ## 19. Open gaps
 
-- PCI-configuration and system-I/O port modes (SET_PCI_PORT, SET_SYSIO_PORT) and the REPEAT, SAVE_REG and RESTORE_REG opcodes are not
-  implemented in the reference interpreters; their semantics are unknown.
-- The IIO write-index quirk (section 16): which behaviour shipping images rely on is unverified.
-- Whether any image uses opcodes 122-126 on chips handled by radeon is unverified.
-- What amdgpu-era images expect from the PLL and MC operand spaces (amdgpu answers 0) is unverified.
-- The internal behaviour of each command table (which registers it programs) is not documented: the tables are opaque firmware.
-- SupportedDevicesInfo-based output discovery, TV/component tables, multimedia tables and the radeon-specific connector quirks and
-  TV/LCD parsing of `radeon_atombios.c` are not covered.
-- Pre-PPLib PowerPlay: whether images number the V2/V3 mode layouts by format revision (as radeon reads them) or by content revision
-  (as the header comments say) is unverified.
-- Only the object-path, I2C and HPD parts of DC's atomfirmware display walk (section 12.5) were read; DC's use of `dce_info`,
-  `lcd_info`, connector capability records and the integrated-system PHY tuning tables is not covered here (see
-  [DisplayCore.md](DisplayCore.md)).
-- `ucHPD_ID` of the AUX table: the 0-based encoding is taken from the header and the drivers; what a table does with a wrong value is
-  unverified. The `ucDelay` unit and the HW I2C speed unit are unverified.
-- firmware_info 3.5 marks the dwords at 0x08/0x0C reserved, but amdgpu still passes them to ASIC_Init; whether 3.5 images fill them is
-  unverified.
-- amdgpu does not serialise the FB scratch across AUX/I2C channels (section 16); whether that can corrupt a transaction is unverified.
-- The device written by the Polaris10 board I2C quirk is not identified.
-- The atomfirmware command tables used only by DC (dig_encoder 1.5 stream setup details, external encoder 2.4, memory training,
-  efuse reads) are listed with their layouts but their call protocols are not described.
-- NV, SOC15 and SOC21 chips have no disabled-ROM read sequence in Linux; APUs cannot use the SMUIO ROM port.
-- The marketing-name and first-chip boundaries in section 1.1 (which R4xx/R5xx boards carry ATOM images) are unverified.
-- The meaning of the multimedia_info table on atomfirmware images is unverified.
+Each entry says what is unknown, what was searched, and the experiment that would settle it. "Image scan" means a script that walks
+every command table of a set of images with the decoder of section 8.5 (bytecode is data, so this needs no hardware). The script only
+decodes and counts opcodes; it never executes them. Sources for images: `linux-firmware` has none for discrete GPUs; images can be
+read from cards (sysfs `rom`) or VFCT, or taken from a public ROM collection.
+
+Each entry carries its class in brackets: *no public source* (no public document or driver answers it; an image scan or trace would),
+*hardware internal, not needed by a driver* (the document already gives everything a driver does with it), or *needs hardware test*
+(a source documents the behaviour, but only a run on hardware can confirm it).
+
+- **Opcodes with no defined behaviour.** *[no public source]* REPEAT (83), SAVE_REG (100) and RESTORE_REG (101) are rejected by AMD's own parser and skipped
+  by Linux (section 8.5.6). No source defines their operands or meaning. Searched: Linux, xf86-video-ati 6.14.6 (AMD parser),
+  atombios.h comments. Settles it: an image scan for these opcodes. If none occurs, the question is moot; if one does, the BIOS-side
+  (x86 option ROM) interpreter's behaviour would have to be traced under an x86 emulator executing the option ROM's own interpreter.
+- **PCI-port and system-I/O modes in shipped images.** *[no public source]* Section 6.1 gives AMD's definition, but no host driver ever executed them, and
+  Linux and the AMD parser disagree on the opcode length (section 8.5.6). Unknown: whether any shipped table uses SET_PCI_PORT /
+  SET_SYSIO_PORT. Settles it: an image scan; for any hit, run the table on the card under Linux with ATOM debugging and compare.
+- **PLL and MC operand spaces on R600 and later.** *[no public source]* radeon would crash on a PLL operand from R600 on, and radeon and amdgpu disagree on
+  MC (section 6.1). Unknown: whether R6xx-NI images use the MC operand space, and whether SI-and-later images use either. Settles it:
+  an image scan by chip family, counting source and destination operands whose operand-space code is 6 (PLL) or 7 (MC) (section 8.5).
+- **Opcode 122 (CTB_DS) on radeon-era chips.** *[no public source]* radeon's table has no handler for 122 (section 16). AMD's 2007 parser already defines
+  it, so pre-SI images may contain it. Settles it: an image scan of R6xx-CIK images.
+- **Inside the command tables.** *[hardware internal, not needed by a driver: a driver runs the tables through the interpreter and never needs to know what they program]* Which registers each table programs is not documented anywhere: the tables are opaque vendor bytecode.
+  This document describes their parameters and the interpreter. Settles it: an interpreter trace (every REG, PLL, MC and IIO access)
+  per table and chip family, which a native driver's interpreter can log.
+- **SupportedDevicesInfo versus object table order.** *[no public source]* radeon prefers SupportedDevicesInfo, xf86-video-ati prefers the object table
+  (section 12.2). Unknown: which images carry both tables, and whether they describe the same outputs. Settles it: parse both tables
+  from a set of R5xx-R7xx images and compare the connector lists.
+- **SupportedDevicesInfo frev 2 crev 1 entry count** *[no public source; a driver avoids the question by taking the count from the table size]* (section 12.2.1). Whether crev 1 tables have 10 or 16 entries is inferred from
+  radeon's code, not stated. Settles it: the table sizes of real images.
+- **Pre-PPLib PowerPlay V1/V2 numbering** *[no public source]* (section 15.4). Whether images number the mode layouts by format revision (radeon) or by
+  content revision (header comment). Searched: Linux radeon, the amdgpu and radeon headers, xf86-video-ati 6.14.6, which has no
+  PowerPlay parser. Settles it: the headers and `ucSizeOfPowerModeEntry` of R5xx/R6xx images; V1 and V2 differ in the engine-clock
+  field width (u16 at 0x0C versus u32 at 0x08), so the decoded clocks show which layout is right.
+- **AUX `ucHPD_ID` out of range** *[hardware internal, not needed by a driver: every driver passes only 0-5]* (section 12.6). What the table does with a value above 5, or with a pin that is not wired, is not
+  stated anywhere. Settles it: run ProcessAuxChannelTransaction on a DCE4+ card with values 0-7 and a fixed AUX channel and compare
+  the reply status and the HPD registers.
+- **firmware_info 3.5 bytes 0x08 and 0x0C.** *[no public source]* Named `bootup_clk_reserved[2]`; DC reads no boot clocks from 3.5; amdgpu still passes
+  them to ASIC_Init 2.1 (section 7.6). Unknown: whether 3.5 images fill them and whether the table reads them. Searched: atomfirmware.h,
+  amdgpu, DC. Settles it: dump the dwords from 3.5 images (they are data, no execution needed), and an interpreter trace of ASIC_Init
+  showing whether PS[0]/PS[1] are read.
+- **SupportedDevicesInfo device index 6: TV2 or DFP6** *[no public source]* (section 12.2.1). The current header names bit 6 DFP6,
+  the older names (still in radeon's header) TV2, and radeon's walk handles it as TV2. Which meaning any image uses is not stated.
+  Searched: Linux radeon, xf86-video-ati 6.14.6 (which treats index 6 like any other device). Settles it: decode SupportedDevicesInfo
+  of R4xx-R7xx images and look at the connector-type nibble of any entry with bit 6 set.
+- **The Polaris10 board I2C device** *[hardware internal, not needed by a driver: the two writes are fully specified in section 16; only the chip's identity is unknown]* (section 16). Only the patch title ("fix power distribution issue for Polaris10 XT") is known.
+  Its part number and register meanings are not public. Searched: Linux, the amd-gfx archive (fetch refused, twice), web mirrors of the
+  commit (unreachable); the search summaries add only that a later revision named the helper after "power distribution" registers. Settles it:
+  board inspection of a matching card (the chip at 7-bit address 0x08 on the bus with line id 0x96), or the patch's mail text.
+- **NV, SOC15 and SOC21 disabled-ROM reads.** *[no public source]* Linux has no sequence for reading a disabled ROM on these chips, and APUs cannot use the
+  SMUIO ROM port; no other source was found. Settles it: none from software; the platform must supply the image (VFCT or ACPI). A hardware experiment would be to read the ROM through the PCI ROM BAR with the
+  display engine disabled and see whether the bridge returns the image.
+
+### Needs a hardware test *[needs hardware test]*
+
+These are documented by a source, but the source is a comment, an inference or code that never ran:
+
+- `ucDelay` of ProcessAuxChannelTransaction is in 10 us steps (xf86-video-ati comment, section 12.6). Test: a long AUX defer from a
+  sink, measured with delay 0 and 10.
+- `ucI2CSpeed` is in kHz (inferred from radeon's I2C engine code, section 12.7). Test: scope the DDC clock with values 50 and 100.
+- The PCI-port semantics of section 6.1 (dword index, width from the alignment) come from AMD's parser, whose host build could not
+  run them. Test: only possible if an image scan finds a table that uses them.
+- The amdgpu FB scratch race (section 16) follows from the locking; it was not reproduced. Test: AUX reads on two DP connectors in
+  parallel threads, checking each reply against the DPCD.
+- The DIGxEncoderControl 1.1 rate-bit loss in amdgpu (section 16) matters only if an SI-or-later image carries revision 1.1. Test: an
+  image scan of DIGxEncoderControl revisions.
 - Nothing in this document has been checked against real hardware.

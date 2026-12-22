@@ -751,7 +751,8 @@ Segment base: seg 0 = 0x16A00.
 
 ## MP0/MP1 9.0 (PSP and SMU mailboxes, Vega 10/12)
 
-Segment base: seg 0 = 0x16000 (MP0); MP1 is 0x16200 on Vega 10/12/Raven, 0x16000 on Vega 20. The protocol is in
+Segment base: seg 0 = 0x16000 (MP0); MP1 is also 0x16000 on every chip here (the base structure the driver uses and the discovery
+images agree; only a stale per-segment constant in `vega10_ip_offset.h` says 0x16200, see Vega.md 4.2). The protocol is in
 [FirmwarePspSmu.md](FirmwarePspSmu.md).
 
 | Seg:idx | MMIO | Register | Fields |

@@ -20,11 +20,12 @@ them, the Linux uAPI, and what the Mesa driver sends on top of it.
 | Companion | Contents |
 |---|---|
 | [CloudAi100.Nnc.md](CloudAi100.Nnc.md) | Generated: every NNC enumeration (transaction types, command types, status codes, device flags), constant and the byte layout of every NNC command structure from the runtime headers Mesa ships |
+| [CloudAi100.Metadata.md](CloudAi100.Metadata.md) | Generated: the compiled-network container (QPC), the network ELF's metadata (raw and FlatBuffers forms), the port tables and the execution context the NSP firmware passes to network threads, from Qualcomm's open user-mode runtime |
 
 Conventions: all multi-byte fields on the wire and in host-memory structures are little-endian. Offsets are byte offsets. "Host to
 device" (H2D) and "device to host" (D2H) name directions; MHI calls them uplink (UL, even channel numbers) and downlink (DL, odd
-numbers). Nothing here was checked on hardware; facts come from the two source trees listed in section 2. Statements that the sources
-imply but do not show directly are marked **(unverified)**.
+numbers). Nothing here was checked on hardware. Facts come from Mesa and Linux unless a statement names another source (section 2
+lists them all); where another source disagrees with mainline, both are given and the text says which one Linux follows.
 
 There is no other Qualcomm document in this folder that covers MHI or QAIC. The Adreno GPU documents ([AdrenoA6xx.md](AdrenoA6xx.md),
 [AdrenoGmu.md](AdrenoGmu.md) and the rest) describe unrelated hardware; the only shared idea is a Qualcomm firmware image naming style.
@@ -99,6 +100,28 @@ Mesa (27.0.0-devel, commit 3a97c266):
 - `src/gallium/winsys/earthqaic/earthqaic_winsys.c`, `src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c`,
   `src/loader/pci_id_driver_map.h`, `include/pci_ids/qaic_pci_ids.h`, `include/drm-uapi/qaic_accel.h`.
 
+Other sources (each fact taken from them names its source where it is used):
+
+- **Qualcomm's open user-mode runtime** ("QAic runtime", `github.com/quic/software-kit-for-qualcomm-cloud-ai-100`, commit c9479bed,
+  September 2026; cloned read-only next to the other reference trees). It is the vendor's own user of the same kernel interface and
+  was written against Qualcomm's downstream kernel driver:
+  `lib/runtime-platform/inc/dev/aic100/qaic_accel.h` (the downstream uAPI), `lib/network-driver/inc/QDmaElement.h` (DBC request and
+  response encoding), `QDmaBridgeQueue.h` (queue arithmetic), `src/QKmdDevice.cpp` (NNC command use: load, activate, state
+  commands, deactivate, resource groups, partitions), `src/QImageParser.cpp` (metadata to DBC requests, card address composition),
+  `lib/runtime-platform/inc/QNncProtocol.h`, `src/QRuntimePlatformKmdDevice.cpp` (status strings),
+  `lib/metadata/metadata-common/inc/*.h` and `lib/metadata/metadata-flatbuffer/src/AicMetadataFlat.fbs` (network metadata and the
+  NSP execution context), `lib/networkdesc/qpc/` (program container), `utils/qaic-device-partition/README`.
+- **linux-firmware** (`qcom/aic100/*`, `WHENCE`): which images are published, their ELF and hash-segment headers (inspected with a
+  header-parsing script only).
+- **Linux 6.1** `drivers/bus/mhi/host/internal.h` (kernel.org): the SOC_HW_VERSION field layout, removed from later MHI code.
+- `linux/include/linux/soc/qcom/mdt_loader.h` (7.4): the Qualcomm program-header segment-type field.
+- Linux 7.4 `drivers/bus/mhi/host/boot.c`, `init.c`, `pm.c` RDDM paths and `Documentation/ABI/stable/sysfs-bus-mhi` (not read by the
+  earlier pass).
+- LLVM `llvm/include/llvm/BinaryFormat/ELF.h` (`EF_HEXAGON_ISA_V60` = 0x60 ... `EF_HEXAGON_ISA_V68` = 0x68) and Qualcomm's "Hexagon
+  Application Binary Interface User Guide" (object files: processor version flags), for the Hexagon `e_flags` values.
+- Mesa `qaic/control.rs` `NncDmaOptionType` for the `dma_type` values (the C headers name the enum but do not define it).
+- kernel.org documentation of the qaic driver for Linux 6.8 (`accel/qaic/qaic.html`, the PART_DEV ioctl that was documented there).
+
 ## 3. Hardware overview
 
 ```
@@ -129,15 +152,29 @@ Mesa (27.0.0-devel, commit 3a97c266):
   at once; scheduling is the host's job. The host never addresses NSPs directly; it loads images through NNC messages and starts
   work by writing doorbells and semaphores through DBC requests.
 - **DMA Bridge.** 16 channels. A channel is assigned to one workload (one activation, owned by one host process) by an NNC
-  activate and is not shared. Requests name hardware semaphores by a 5-bit index (0 to 31) with 12-bit values, which they can
-  initialise, change and wait on, before ("presync") or after ("postsync") the DMA; whether the 32 semaphores are private to a
-  channel is not stated (unverified). Each request is processed as: presync semaphore condition, DMA, postsync semaphore
-  operations, doorbell write, completion response. This lets the host queue many inputs while the bridge copies each one only when
-  the workload signals it is ready.
+  activate and is not shared. Requests name semaphores by a 5-bit index (0 to 31) with 12-bit values, which they can
+  initialise, change and wait on, before ("presync") or after ("postsync") the DMA. The index is a *virtual* semaphore number of
+  the activation: the card's global semaphore module (GSM) translates virtual numbers to physical semaphores, and the QSM assigns
+  physical semaphores to the activation (or to a virtual-channel reservation) out of a device-wide pool whose size it reports as
+  `semTotal` (QAic runtime: `AICMetadata.h` comment on `numSemaphores`; Mesa/runtime `hostNncResourceReservationMessages.h`:
+  a resource reservation's semaphores are handed out when its virtual channel is programmed; `HostApiInfo.h` `semTotal`/`semFree`). Two activations that both use virtual
+  semaphore 0 therefore do not collide. Each request is processed as: fences, presync semaphore condition, DMA, postsync semaphore
+  operations, doorbell write, completion response (10.4). This lets the host queue many inputs while the bridge copies each one only
+  when the workload signals it is ready.
+- **Virtual and physical channels.** The 16 DBCs the host sees are virtual channels (VCs). The QSM maps them onto the bridge's
+  physical DMA channels as requested in `dma_type`: 0 shared (the default, used by Mesa and by the QAic runtime), 1 dedicated if
+  possible, 2 dedicated (values from Mesa `control.rs`). The response's `dma_type` says what the QSM actually did, which may differ
+  from the request; when it is dedicated, `pc_mask` is the mask of the physical channels reserved for that VC. The counts are reported as `vcTotal`/`vcFree` and `pcTotal`/`pcReserved`
+  (`HostApiInfo.h`, `nnc_cmd_activate_response_t`). The host programs only the virtual channel's queue registers (5.5) in both cases.
 - **MHI.** A generic Qualcomm PCIe transport: an MMIO register block, a set of channel, event and command rings in host memory, and
   doorbell registers. On top of it run several independent protocols, one per pair of channels (section 8.1).
 - **Card DDR.** Not visible to the host. Device addresses that appear in DBC requests (`dev_addr`, doorbell addresses) are card
-  addresses, normally inside regions that an activate response reports (static DDR base, dynamic DDR base, MCID base).
+  addresses, normally inside regions that an activate response reports (static DDR base, dynamic DDR base, MCID base); 9.5 gives
+  how they are composed.
+- **Multicast IDs (MCIDs).** A host-side write into the MCID window reaches the L2TCM or VTCM of every NSP in a mask: each MCID
+  names a set of receiving NSPs (by virtual NSP number) and a region size, and each receiving NSP maps it at an offset of its own
+  L2TCM or VTCM (QAic runtime `AICMetadata.h`, host and NSP multicast tables; [CloudAi100.Metadata.md](CloudAi100.Metadata.md)).
+  This is how input DMAs and doorbells reach the tightly coupled memories of several NSPs at once.
 
 ## 4. Bus resources
 
@@ -193,7 +230,7 @@ The block is 4 KiB long on these parts. Fields not listed are reserved.
 | Offset | Name | Access | Fields and meaning |
 |---|---|---|---|
 | 0x000 | MHIREGLEN | R | Length of the MHI register space |
-| 0x008 | MHIVER | R | MHI version |
+| 0x008 | MHIVER | R | MHI specification version the device implements. The only encoded value in any source is 0x01000000 for version 1.0 (the Linux MHI endpoint stack, `drivers/pci/endpoint/functions/pci-epf-mhi.c`, `drivers/bus/mhi/ep/main.c`), which suggests the major version in the top byte; no source defines the field split. The AIC100 value is not given by any source; the host does not need it |
 | 0x010 | MHICFG | RW | 31:24 NHWER (number of hardware event rings), 23:16 NER (number of event rings), 15:8 NHWCH (hardware channels), 7:0 NCH (channels). The host writes NER and NHWER during bring-up |
 | 0x018 | CHDBOFF | R | Offset of the channel doorbell array from the start of the BAR |
 | 0x020 | ERDBOFF | R | Offset of the event-ring doorbell array |
@@ -211,7 +248,7 @@ The block is 4 KiB long on these parts. Fields not listed are reserved.
 | 0x098 / 0x09c | MHIDATABASE_LOWER / HIGHER | RW | Start of the host address window for data buffers |
 | 0x0a0 / 0x0a4 | MHIDATALIMIT_LOWER / HIGHER | RW | End of that window |
 | 0x0b0 | SOC_RESET_REQ | W | Write 1 to bit 0 to reset the whole card SoC (6.3) |
-| 0x224 | SOC_HW_VERSION | R | SoC hardware version. Unreliable on AIC100 (16.1); the value to use is 0x60110200 |
+| 0x224 | SOC_HW_VERSION | R | SoC hardware version: 31:28 family number, 27:16 device number, 15:8 major version, 7:0 minor version (field layout from Linux 6.1 `drivers/bus/mhi/host/internal.h`). Unreliable on AIC100 (16.1); the value to use is 0x60110200, which decodes as family 6, device 0x011, major 2, minor 0 |
 | 0xa28 | QTIMER_LOW | R | Low 32 bits of the card's 64-bit QTimer |
 | 0xa2c | QTIMER_HIGH | R | High 32 bits of the QTimer |
 | CHDBOFF + 8*n | CHDB(n) | W | 64-bit doorbell of channel n, n = 0..127 (6.2) |
@@ -250,9 +287,12 @@ BHI (Boot Host Interface) loads one image into the device while it runs its prim
 | 0x40 | BHI_SERIALNU | R | Device serial number |
 | 0x44 | BHI_SBLANTIROLLVER | R | SBL anti-rollback version |
 | 0x48 | BHI_NUMSEG | R | Number of segments |
-| 0x4c + 4*n | BHI_MSMHWID(n) | R | Hardware ID words; six fit before 0x64 (count unverified) |
-| 0x64 + 4*n | BHI_OEMPKHASH(n) | R | OEM public key hash words; 24 fit before 0xc4 (count unverified) |
+| 0x4c + 4*n | BHI_MSMHWID(n) | R | Hardware ID words, n = 0..5 (the space up to 0x64). No source reads them or states how many are valid (19) |
+| 0x64 + 4*n | BHI_OEMPKHASH(n) | R | OEM public-key hash words. The Linux MHI stack reads n = 0..15 (64 bytes, `MHI_MAX_OEM_PK_HASH_SEGMENTS`) and exposes them as the `oem_pk_hash` sysfs file; the space up to 0xc4 would hold 24 |
 | 0xc4 | BHI_RSVD5 | R | Reserved |
+
+Offsets 0x14, 0x1c and 0x24 are reserved (BHI_RSVD1 to 3). BHI_SERIALNU and the OEM key hash are valid only after the device has
+been powered up at least once (Linux `Documentation/ABI/stable/sysfs-bus-mhi`: before that the files read as zeros).
 
 ### 5.3 BHIe registers (at MHI BAR + BHIEOFF)
 
@@ -587,6 +627,48 @@ The host does not parse or validate any of these images; the device authenticate
 file does not exist the host answers with a Sahara RESET and the device decides whether it can continue. Do not report a missing
 image as an error by itself.
 
+#### 8.3.1 What linux-firmware ships, and the image container
+
+linux-firmware publishes only part of the AIC100 table: `sbl.bin` (version string `SBL.AIC.1.20.2.1` in `WHENCE`) and `fw1.bin`,
+`fw2.bin`, `fw5.bin`, `fw9.bin`, `fw10.bin` (`WHENCE` gives a version, `NSP.AIC.1.20.2.0`, only for the two NSP images `fw2.bin` and
+`fw9.bin`; the others carry none). `fw4.bin`, `fw6.bin` and `fw8.bin` are in the kernel's table but
+not published, so with the public files the SBL's requests for images 4, 6 and 8 (if it makes them) are answered with RESET (8.4).
+Whether a card reaches mission mode with only the public set is not stated anywhere (19, hardware test list). No AIC200 images are
+published.
+
+Every image is a Qualcomm signed ELF ("MBN"), inspected here only by its headers:
+
+| File | Size (bytes) | ELF class / machine | `e_flags` | Program headers | Entry | Notes |
+|---|---|---|---|---|---|---|
+| `sbl.bin` | 1048576 | 64-bit, AArch64 (183) | 0 | 14 | 0x18e68000 | Loaded by the host over BHI as one blob; load segments from 0x18e4_0000 to 0x18f7_71e7, hash segment at 0x18f7_8000 |
+| `fw1.bin` | 2180920 | 64-bit, AArch64 | 0 | 14 | 0x18e12940 | Largest A53 image; segments at 0x18e1_xxxx and, by physical address, 0x8_0000_0000 upward |
+| `fw2.bin` | 812184 | 32-bit, Hexagon (164) | 0x68 | 12 | 0x18f78000 | NSP image, Hexagon V68 |
+| `fw5.bin` | 24576 | 64-bit, AArch64 | 0 | 3 | 0x18e50000 | One 12 KiB read/write data segment |
+| `fw9.bin` | 787280 | 32-bit, Hexagon | 0x68 | 10 | 0x18f78000 | NSP image, Hexagon V68, same entry and same segment base addresses as `fw2.bin` (smaller segments, one fewer) |
+| `fw10.bin` | 249439 | 64-bit, AArch64 | 0 | 3 | 0x800000000 | One read/write data segment at card address 0x8_0000_0000 |
+
+`e_flags` 0x68 is the Hexagon processor-version flag for V68 (LLVM `BinaryFormat/ELF.h` `EF_HEXAGON_ISA_V68`; the Hexagon ABI numbers
+the flags 0x60 for V60 and so on), matching the V68 note in the runtime's metadata header. Machine numbers are `EM_AARCH64` and
+`EM_HEXAGON` (Linux `include/uapi/linux/elf-em.h`).
+
+Container rules (Linux `include/linux/soc/qcom/mdt_loader.h` defines the field the host-side Qualcomm loaders use):
+
+- Bits 26:24 of a program header's `p_flags` give its Qualcomm segment type. Type 7 (`p_flags` 0x07000000) is the first,
+  zero-address `PT_NULL` header that covers the ELF and program headers. Type 2 (`QCOM_MDT_TYPE_HASH`, here `p_flags` 0x02200000) is
+  the hash segment holding per-segment hashes, signature and certificate chain. Bit 27 marks a relocatable image (not set in these
+  files). Other values seen: 0x01000007 and 0x05000005 on some `sbl.bin`/`fw1.bin` load segments; no source names those types.
+- The hash segment begins with a header of 32-bit words. In all six files word 1 is 6 (the header version), word 4 is the size of
+  the hash table plus signature and certificate data, and word 5 is the size of the hash table, which equals 48 bytes (one SHA-384
+  digest) per program header; word 7 is 0x68 and word 9 is 0x1800, and word 4 equals word 5 + word 7 + word 9 in every file, so
+words 7 and 9 are most likely the sizes of the signature and of the certificate chain (an inference from the arithmetic); words 6
+and 8 are 0xffffffff, word 11 is 0x78 in every file, and word 19 is 2 in `sbl.bin` and 0x102 in the others. Word 20 holds 0x6011,
+  the upper half of the SOC_HW_VERSION value 0x60110200 (5.1), and word 14 differs per image (0 `sbl.bin`, 0xe `fw1.bin`, 2 `fw2.bin`
+  and `fw9.bin`, 0xf `fw5.bin`, 0x31 `fw10.bin`), consistent with a software image ID. The names of these words are not given by any
+  source in reach; the host never needs them, since the card's boot ROM and SBL verify the images.
+
+Neither the host driver nor the card protocol needs any of this: the host sends bytes at the offsets the device asks for. It is
+recorded so that a driver can sanity-check a file (ELF magic, class and machine) before offering it, and to identify images.
+
 ### 8.4 Sahara protocol (channels 2/3)
 
 Sahara is a request/response protocol driven by the device. Every packet starts with `cmd` (u32) and `length` (u32, the whole packet
@@ -663,6 +745,35 @@ After a crash the device can enter Sahara in MEMORY_DEBUG mode and offer a dump:
 The Linux dump file layout (a host convention, not a device format): a header `magic` u64 = 0x1234567890abcdef, `version` u64 = 1,
 `dump_size` u64, `table_size` u64; then the table entries; then the data of every entry in table order.
 
+### 8.6 MHI RAM dump (RDDM) through the BHIe receive vector
+
+qaic gives the MHI stack no RAM-dump buffer, so on these cards the device's crash state is collected only through Sahara (8.5) and
+SSR (15.4). The generic MHI mechanism, which the same register block supports, works as follows (Linux 7.4 MHI host `init.c`,
+`boot.c`, `pm.c`, `main.c`; the earlier pass did not read these paths). A driver that wants it must size the buffer itself; no
+source gives a dump size for these cards.
+
+1. At register-mapping time (before power-up), read BHIEOFF and range-check it against the register space. Clear BHIE_RXVECADDR_LOW
+   through BHIE_RXVECSTATUS (0x60 to 0x7b of the BHIe block) to zero, because their reset values are undefined.
+2. Allocate the dump as a vector of segments plus one buffer for the vector table (16-byte entries `{u64 bus address, u64 size}`,
+   one per data segment, as for BHIe transmit, 5.3).
+3. Program the receive vector: BHIE_RXVECADDR_HIGH, BHIE_RXVECADDR_LOW (table address), BHIE_RXVECSIZE (table length), then write a
+   random nonzero 30-bit sequence number into BHIE_RXVECDB bits 29:0.
+4. When the device fails it enters execution environment RDDM (3) and reports SYS_ERR (14.2). To force a dump, the host writes
+   MHICTRL.MHISTATE = SYS_ERR (0xff) and polls BHI_EXECENV every 2 ms for up to 200 ms until it reads RDDM; if it never does, the
+   in-panic path requests a SoC reset (6.3) to push the device there. (Outside a panic the host only waits for the device's own
+   transition.)
+5. Poll BHIE_RXVECSTATUS bits 31:30 (2 ms interval, up to the MHI timeout; outside a panic, wait on state events for the same
+   time): 2 means the device has written the whole dump into the
+   segments, 3 an error. The device then expects to be reset.
+
+### 8.7 Emergency download (EDL)
+
+The MHI host stack can switch a device into EDL (execution environment 6) to reflash it, but only for controllers that declare an
+EDL trigger and an EDL image; qaic declares neither, so a card found in EDL fails power-up (7.4). For devices that support it the
+trigger defined by MHI 1.2 is a 64-bit write of 0xEDEDEDED to channel doorbell 91 (0 to CHDBOFF + 0x2dc, then 0xEDEDEDED to
+CHDBOFF + 0x2d8) with the device awake, followed by a SoC reset (Linux
+`drivers/bus/mhi/host/pci_generic.c`, `Documentation/ABI/stable/sysfs-bus-mhi`); whether the AIC100 PBL honours it is not stated.
+
 ## 9. Memory management
 
 ### 9.1 Address spaces
@@ -672,7 +783,8 @@ The Linux dump file layout (a host convention, not a device format): a header `m
   address range (4.3), so with an IOMMU every buffer must be mapped and the bus addresses passed instead of physical ones.
 - **Card addresses.** `dev_addr` and `db_addr` in DBC requests are addresses on the card. The host learns usable ranges from the NNC
   activate response: `static_ddr_base`, `dynamic_ddr_base`, `mcid_base`, `mcid_base_dma_cmd` and `cmd_doorbell_addr`
-  ([CloudAi100.Nnc.md](CloudAi100.Nnc.md)). The card's own memory map is not documented in either source.
+  ([CloudAi100.Nnc.md](CloudAi100.Nnc.md)). How a request's card address is built from those bases is in 9.5; the absolute
+  physical memory map of the card is not documented by any source (19).
 - The host cannot map card DDR; BAR4 is not a memory aperture that any driver uses (19).
 
 ### 9.2 Buffer objects
@@ -709,6 +821,31 @@ of a queue is at queue base + k * element size (64 for requests, 4 for responses
 - Sahara: one 0xffff-byte receive buffer; nine 0xffff-byte transmit buffers on AIC100 (enough for 0x80000 bytes), one on AIC200.
 - Boot log: 16 receive buffers of 512 bytes. RAS: one 104-byte receive buffer. SSR: one 32-byte receive buffer and a 64 KiB buffer
   for memory-read responses. Timesync: small fixed messages.
+
+### 9.5 Card addresses used by the data path
+
+Source: the QAic runtime, which builds every DBC request of a compiled network from its metadata (`QImageParser.cpp`,
+`QDmaElement.h` `updateElement`, `QKmdDevice.cpp` activate). Metadata offsets are relative; the bases come from the NNC activate
+response (`nnc_cmd_activate_response_t`, [CloudAi100.Nnc.md](CloudAi100.Nnc.md)):
+
+| Target | Card address |
+|---|---|
+| DMA into or out of an MCID region (metadata address space 0, "multicast"; ends in NSP L2TCM or VTCM) | `mcid_base` + `mcId` * 0x800000 + `devOffset` |
+| DMA into or out of DDR (address space 1) | `static_ddr_base` (the runtime header calls the same field `ddr_base`) + `devOffset` |
+| Doorbell write | `mcid_base` + `mcId` * 0x800000 + doorbell `offset` |
+
+So each MCID owns an 8 MiB window of the MCID space, and a doorbell is a write into an NSP's tightly coupled memory through the same
+window. The runtime always adds the base to a DMA card address, and adds `mcid_base` to a doorbell address only when that base is
+nonzero. Mesa's QShim
+addresses (11.3) follow the same rule: its request buffers at `mcid_base` + 0x800000 + ... are MCID 1, and its doorbells at
+`mcid_base` + 0x2000 + ... are MCID 0. `dynamic_ddr_base` is the base of the network's dynamically mapped shared DDR region and
+`mcid_base_dma_cmd` the MCID base for command-object buffers (header comments); the runtime does not use either for I/O.
+
+Sizes and alignments the metadata imposes on these regions (`AICMetadata.h`): the shared DDR region (static + dynamic) is uncached,
+writable by all NSPs and aligned to 2048 bytes; the constant region is uncached, read-only and aligned to 256 bytes; NSP multicast
+entries are 4 KiB aligned offsets from the L2TCM or VTCM base; an L2TCM allocation is 4 KiB aligned. Writes into the first 64 KiB
+of an NSP's L2TCM wake the NSP from its pause state (as the NSP root image programs it), so a doorbell aimed there also wakes a
+paused NSP.
 
 ## 10. Command submission
 
@@ -842,7 +979,7 @@ How the host turns user transactions into wire transactions:
   The `tag` lets a following passthrough command refer to this data (Mesa uses tag 100 for network images and 300 for constants).
 - **Activate.** The user transaction is {type 7, len, `queue_size` u32, `eventfd` u32 (unused), `options` u32, pad u32 (must be 0)}.
   The host allocates the queue buffer (9.3) and sends ACTIVATE_TO_DEV. `options` is passed through; the kernel notes that bit 16 has a
-  meaning to the device but neither source says what it is (19).
+  meaning to the device but no source (Linux, Mesa, the QAic runtime) says what it is (19).
 - **Activate response.** Returned to the user as {type 8, len, `status`, `dbc_id`, `options` u64}. If `dbc_id` >= 16 the request fails
   with "no device"; if `status` is nonzero it fails with "cancelled". Otherwise the host installs the queue buffer on that DBC: it
   waits until the DBC's previous owner has released it, records the queue addresses and size, assigns the DBC to the process and
@@ -908,6 +1045,61 @@ The complete list of command types, every command structure with offsets, and th
 A command that takes long can be answered first with WORK_IN_PROGRESS (63, carrying a `transaction_id`); the host then sends
 PROGRESS_CHECK (64) with that ID until the real response arrives. The Mesa driver does not implement this (11.5).
 
+#### 10.3.1 Long-running commands
+
+The flow, as the runtime header Mesa ships describes it (Mesa `hostNncTransactionMessages.h`; the QAic runtime's `QNncProtocol.h`
+does not define types 62 to 64 at all):
+
+1. The host sends a passthrough command that the firmware expects to take long.
+2. The firmware answers at once with WORK_IN_PROGRESS_RESP (63): `type`, `transaction_id` u32 (a random number the firmware picks),
+   8 reserved bytes (meant for a progress percentage).
+3. The host starts a timer; on each expiry it sends PROGRESS_CHECK_REQ (64) carrying that `transaction_id`. The firmware answers
+   each check with another WORK_IN_PROGRESS_RESP while it is still busy.
+4. When the work is done the firmware sends the real response to the original command.
+
+The purpose is to keep each request/response exchange inside the kernel's 60 s control timeout (6.5). The timer interval is the
+host's choice; no source gives one. DELAYED_STATUS_REQ (62, `delay_time_sec` u16) is a test command that makes the firmware run this
+flow for a STATUS response after the given delay; use it to test a host implementation. Neither the kernel nor the QAic runtime
+nor Mesa implements the host side. Read literally, the header's sequence diagram has each PROGRESS_CHECK sent as a control message
+of its own (so with a new sequence number) and the final response arriving in answer to one of them; that matching rule is not
+stated in words (19).
+
+#### 10.3.2 Commands the QAic runtime uses, and what they do
+
+From `QKmdDevice.cpp` and the header comments (type numbers and layouts in [CloudAi100.Nnc.md](CloudAi100.Nnc.md)):
+
+| Command | Use |
+|---|---|
+| LOAD_ELF (3/4) | Load `network.elf` from a QPC; carries the process ID, the network name and `metadata_crc` (the QPC's `metadata.crc` record, 11.6); DMA tag 100 |
+| LOAD_CONSTANTS (1/2), LOAD_CONSTANTS_EX (15/2), LOAD_CONSTANTS_PAYLOAD (16/2) | Register a constants blob (plain, or with its descriptor inline) and send its data in pieces at given offsets; DMA tag 300 (tag 200 is reserved for metadata) |
+| ACTIVATE (9/10) | As in 11.2; the response's `pc_mask`, `dma_type`, `nspMask` (physical NSPs used) and the NSP polling/doorbell fields describe the placement |
+| ACTIVATE_STATE_CMD (36/37) | Move up to 8 activations (`NNC_ACTIVATION_CMD_TYPE_MAX_COMMANDS`) between STANDBY (0), READY (1) and DEACTIVATE (2) in one message, each entry {`acid`, `cmd`} (15.1) |
+| DEACTIVATE (11/12) | Stop an activation; with `opt_vc_teardown` 1 followed by the DBC teardown transaction. Deactivating frees nothing else: the ELF and the constants must be unloaded with their own commands |
+| UNLOAD_ELF (7/8), UNLOAD_CONSTANTS (5/6) | Free the loaded images |
+| RESOURCE_INFO (32/33) | Query a resource group (`res_grp_id` -1 = the whole device): DDR total/free in KiB, fragmentation, NSPs, MCIDs, semaphores, VCs, physical channels |
+| PERFORMANCE_INFO (34/35) | Clock frequencies (NSP, DDR, memory, system, compute), peak compute, DRAM bandwidth |
+| CREATE_RESOURCE_GROUP (28/29), RELEASE_RESOURCE_GROUP (30/31) | Reserve a set of NSPs, MCIDs, semaphores, VCs, shared DDR, DDR and L2 for a number of networks, carved from a source group (default: the device); returns `res_grp_id`. Released explicitly or when the owning process goes away (its handle is terminated, 10.2.9) |
+
+Status codes the runtime treats specially: `NNC_STATUS_SS_UNDER_SSR_ERROR` (-36) on ACTIVATE or DEACTIVATE means "retry later".
+The other codes and the runtime's descriptions of them (for example semaphore, VC, NSP and MCID allocation failures, and failures to allocate an
+"IATU" or "OATU", the inbound and outbound address-translation units) are listed in
+[CloudAi100.Nnc.md](CloudAi100.Nnc.md).
+
+#### 10.3.3 Partitions (resource groups)
+
+A partition ID in the message header (10.2.1) is a resource-group ID from CREATE_RESOURCE_GROUP. The wire transactions 19/20 that
+Linux names VALIDATE_PARTITION are named VALIDATE_RESOURCE_GROUP in the runtime headers, and the kernel documentation describes them
+as asking the QSM whether a partition ID is valid. Qualcomm's downstream kernel exposes partitions as extra "shadow" accel devices:
+ioctl `DRM_COMMAND_BASE + 0x08` (`PART_DEV`, read/write) takes {`partition_id` u32, `remove` u16 (0 create, 1 remove), `pad` u16}
+and creates or removes a device node whose clients' messages carry that partition ID, limiting them to the group's resources
+(QAic runtime `qaic_accel.h`, `QKmdDevice.cpp`, `utils/qaic-device-partition/README`; Linux 6.8 qaic documentation). The derived
+device lives until the group is released or the card is reset. Mainline Linux does not have this ioctl (its 0x08 is DETACH_SLICE_BO,
+17), keeps a per-device `partition_id` field that is always -1, and refuses to create a device for any other partition. A driver that
+wants partitions must: create the group with CREATE_RESOURCE_GROUP, validate the ID with transaction 20 (a 16-byte transaction
+carrying `part_id`; the reply, type 19, carries `status`; no source states its values, but every other NNC transaction uses 0 for
+success, so treat nonzero as invalid), then tag every message of that client with the ID. In the runtime headers 19 is the QSM's
+answer to a validation and 20 the host's validation request.
+
 ### 10.4 DBC request queue element (64 bytes)
 
 | Offset | Size | Field | Meaning |
@@ -935,29 +1127,44 @@ Semaphore command word:
 | Bits | Field | Meaning |
 |---|---|---|
 | 31 | enable | Execute this command |
-| 30 | inbound fence | Block this request until all host-to-card ("to device") DMA transfers are complete (whether this covers only this channel's transfers is not stated; unverified) |
-| 29 | outbound fence | Block this request until all card-to-host ("from device") DMA transfers are complete (same scope caveat) |
+| 30 | inbound fence | Block this request until all earlier host-to-card ("to device") DMA transfers are complete |
+| 29 | outbound fence | Block this request until all earlier card-to-host ("from device") DMA transfers are complete |
 | 28:27 | reserved | |
 | 26:24 | command | 0 NOP, 1 INIT (set to value), 2 INC, 3 DEC, 4 WAIT_EQUAL (wait until equal to value), 5 WAIT_GT_EQ (wait until greater than or equal), 6 WAIT_GT_0 (wait until greater than 0, then decrement), 7 reserved |
 | 23 | reserved | |
 | 22 | sync | 1 presync: executed before the DMA, which waits for it; 0 postsync: executed after the DMA |
 | 21 | reserved | |
-| 20:16 | index | Semaphore number 0 to 31 (whether the numbering is private to the DBC is unverified, see 3) |
+| 20:16 | index | Virtual semaphore number 0 to 31 of the activation; the GSM translates it to a physical semaphore (3) |
 | 15:12 | reserved | |
-| 11:0 | value | Operand |
+| 11:0 | value | Operand (0 to 4095) |
 
-At most one of the four commands of a request may be presync. The device processes one request as: the presync command (waiting if
-it is a wait), the DMA, the postsync commands, the doorbell write, then the response if bit 4 of `cmd` is set.
+At most one of the four commands of a request may be presync. The device processes one request as: the fences of its semaphore
+commands, the presync command (waiting if it is a wait), the DMA, the postsync commands, the doorbell write, then the response if bit
+4 of `cmd` is set. Requests that use different semaphores and carry no fence may be processed in any order relative to each other;
+ordering between requests is expressed only through semaphores and fences (QAic runtime `AICMetadata.h`, comment on the DMA request
+record, which lists the same five steps in that order). "Earlier" in the
+fence descriptions therefore means requests queued before this one on the bridge; the sources do not say whether a fence also waits
+for other channels' transfers (19). The runtime's own semaphore checks match the kernel's: index below 32,
+command 0 to 6, value at most 4095 (`QDmaElement.h`).
 
 The Linux driver sets the enable bit exactly when the command field is nonzero, and encodes the fence flags in bits 30:29 even when
-the command is NOP; the device's handling of a fence on a disabled command is not stated (19).
+the command is NOP; the QAic runtime does the same when it decodes and encodes request words (it always sets enable for every
+semaphore operation present in the metadata, and leaves unused slots all zero). The device's handling of a fence on a disabled
+command is not stated (16.8).
+
+Fence flag values in the uAPI. Linux defines `QAIC_SEM_INSYNCFENCE` = 2 and `QAIC_SEM_OUTSYNCFENCE` = 1 and places the `flags`
+value directly in bits 30:29, so 2 sets bit 30 (inbound fence) and 1 sets bit 29 (outbound fence), as 10.6 and 17 state. Qualcomm's
+downstream uAPI header in the QAic runtime defines the opposite (`SEM_INSYNCFENCE` = 1, `SEM_OUTSYNCFENCE` = 2), and the runtime's
+own request encoder puts the inbound fence in bit 30 and the outbound fence in bit 29, agreeing with the hardware description. A
+runtime built with the downstream header and run on the mainline kernel therefore gets its fences swapped. Follow the Linux values
+for the uAPI and the bit positions above for the hardware.
 
 ### 10.5 DBC response queue element (4 bytes)
 
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
 | 0 | 2 | `req_id` | Request ID of the completed request |
-| 2 | 2 | `status` | 0 success; any other value is a failure (codes not documented) |
+| 2 | 2 | `status` | 0 success; any other value is a failure. The QAic runtime calls this field the completion code and also does not interpret it; no source lists the nonzero codes (19) |
 
 The device writes a response only for requests with "generate completion" set, and raises the DBC's MSI when the response queue goes
 from empty to non-empty (or for every response with "force MSI").
@@ -1031,7 +1238,7 @@ the waiter still sees success (16.3).
 
 The card has no fixed-function pipeline state the host programs. What runs on the NSPs is a compiled network ELF (produced by
 Qualcomm's AI compiler) or, in Mesa, a small resident "QShim" program plus operator ELFs that Mesa compiles itself. The NSP instruction
-set is Hexagon (with HVX and HMX), which neither source documents. This section records what the Mesa earthqaic driver does on top
+set is Hexagon (with HVX and HMX); see 11.6 for where it is documented. This section records what the Mesa earthqaic driver does on top
 of the kernel interface, as an example of a complete user of the hardware.
 
 ### 11.1 Device open in earthqaic
@@ -1084,7 +1291,15 @@ Each step is one QAIC_MANAGE ioctl whose message holds the listed transactions (
    UNLOAD_ELF; then UNLOAD_CONSTANTS.
 
 Mesa places the activate transaction in the slot of the uAPI's `eventfd` field with a real eventfd number; the kernel ignores it.
-Its DMA transfer transactions put a pair count (1) in the uAPI's `pad` field, which the kernel also ignores.
+Its DMA transfer transactions put a pair count (1) in the uAPI's `pad` field, which the kernel also ignores. Both follow Qualcomm's
+downstream uAPI, where that DMA field is named `count` and the eventfd is created by the runtime for each activation (QAic runtime
+`qaic_accel.h`, `QKmdDevice.cpp`, which does the same and closes the eventfd again after the activate).
+
+The QAic runtime's activate differs from Mesa's in the details a new user should know: it requests a queue of 512 elements (2^9)
+rather than 0x4000, sets `resource_res_id` and `vc_res_id` to -1 (no reservation), passes the process ID, and accepts initial
+states STANDBY, READY or DEACTIVATE (15.1). It rejects a response whose `virtual_channel_id` is above 15, and when the status is
+`NNC_STATUS_SS_UNDER_SSR_ERROR` (an NSP of the device is in subsystem restart, 15.4) it reports "try again" instead of failing; it
+treats deactivate the same way.
 
 `md_struct.bin` layout (Mesa's own format, little-endian, natural alignment): an 88-byte header (`network_name` char[64], `nsp_count`
 u32, `semaphore_count` u32, `l2tcm_size` u32, `vtcm_size` u32, `dma_req_count` u32, `static_constants_exist` bool), then DMA
@@ -1130,6 +1345,37 @@ entries of {`phys_addr` u64, `size` u64, `buf_id` u32, padding}).
 
 It accepts only firmware whose variant names `aic100`; uses one activation and one DBC per screen; ignores long-running-command
 progress messages; and does not yet register as an accelerator-class pipe-loader device.
+
+### 11.6 Compiled networks: container, metadata and the NSP interface
+
+Source: the QAic runtime (section 2); every layout is in [CloudAi100.Metadata.md](CloudAi100.Metadata.md).
+
+- **Container.** Qualcomm's compiler emits a QPC file (`programqpc.bin`, magic 0x00A1CD7C) holding named segments:
+  `network.elf`, `networkdesc.bin`, `constantsdesc.bin`, `constants.bin` and CRC records. The host sends `network.elf` with
+  LOAD_ELF, the constants descriptor with LOAD_CONSTANTS_EX and `constants.bin` with LOAD_CONSTANTS_PAYLOAD (11.2); it never
+  interprets `network.elf` beyond reading its metadata section.
+- **Network ELF.** A Hexagon (V68 on AIC100) ELF whose `metadata` section (raw `AICMetadata` record) or `metadata_fb` section
+  (FlatBuffers) describes what the firmware and the host must set up: number of NSPs, virtual semaphores and their initial values,
+  L2TCM initial contents and size, VTCM size, shared DDR and constant region sizes, the host and per-NSP multicast tables, thread
+  entry points (HMX/HVX), the exit doorbell, and the list of DMA requests that make up one inference.
+- **Building DBC requests from metadata.** For each metadata DMA request the runtime makes one request "stencil": direction from
+  `inOut` (0 into the card, 1 out), bulk mode, card address per 9.5, length `size`, host buffer `num` at `hostOffset`, a doorbell from
+  the single doorbell operation if present (width code from the metadata size: 8-bit 2, 16-bit 1, 32-bit 0), and up to four
+  semaphore commands, each enabled, with the opcode, sync, fences, virtual semaphore number and value copied from the metadata. Only
+  the last request of the list asks for a completion response, and only if it is an outbound transfer with data (the runtime assumes
+  the compiler puts the last outbound request last); requests without data still carry their semaphores and
+  doorbell. Mesa's `md_struct.bin` (11.2) carries a subset of the same information in a layout of its own.
+- **Threads and the execution context.** The firmware starts each thread descriptor's entry point on the NSPs with a pointer to an
+  `AICExecContext` (version 4.0): base addresses of L2TCM, VTCM, the constant region, shared DDR and a 4 KiB L2-cached DDR area, the
+  GSM semaphore command address, the per-MCID virtual addresses, the network heap, and function pointers for logging, exit, fatal
+  errors, hang notification, PMU access, UDMA register reads, memory mapping, MCID reprogramming, DMA-bridge set-up for chained
+  networks and a dynamic loader. Mesa's operator ELFs do not see this record; they call entry points of the QShim (11.1).
+- **Exit.** A network stops when the byte at `exitDoorbellOffset` in its L2TCM is set to 1; its threads leave at their next
+  synchronisation point through the context's exit function.
+- **Instruction set.** The NSPs run Hexagon V68 code with HVX vector and HMX matrix extensions. Its encoding and the calling
+  convention are in Qualcomm's public Hexagon V68 Programmer's Reference Manual, the HVX Programmer's Reference Manual and the
+  Hexagon Application Binary Interface User Guide, and in LLVM's Hexagon back end, which Mesa uses (11.4); HMX is not publicly
+  documented (19).
 
 ## 13. Video and other engines
 
@@ -1252,8 +1498,14 @@ stays enabled for MHI and the DBC handler returns at once.
 ### 15.1 Clocks and thermal
 
 The host has no control over card clocks or power rails. The firmware reports frequencies and peak compute in the NNC status
-response, and temperature threshold crossings as RAS reports (13.2). DCVS (frequency scaling) follows the activation state set through
-NNC (STANDBY, READY, DEACTIVATE) (unverified: the meaning comes from enum comments in the Mesa headers only).
+response, and temperature threshold crossings as RAS reports (13.2). DCVS (the firmware's frequency scaling) follows the activation
+state the host sets through NNC: STANDBY (0) and READY (1) scale the clocks up, DEACTIVATE (2) moves the activation to low power and
+scales them down. The same enum and comments appear in Mesa's `hostNncActivateDeactivateMessages.h` and the QAic runtime's
+`QNncProtocol.h`; the runtime is the user that drives it: it activates with an initial state of STANDBY (also used for its "init"
+state), READY or DEACTIVATE, and later moves up to 8 activations per message with ACTIVATE_STATE_CMD (10.3.2), its program objects
+defaulting to READY. The two headers disagree only on the enum's terminator (`NNC_ACTIVATION_STATE_CMD_TYPE_MAX` = 4 in Mesa, 3 in the
+runtime; value 3 is `NNC_ACTIVATION_STATE_INVAL` in both). What frequencies each state selects is decided by the firmware and not
+described; PERFORMANCE_INFO (10.3.2) reports the resulting clocks.
 
 ### 15.2 MHI power states
 
@@ -1372,16 +1624,19 @@ single-vector mode.
 
 ### 16.5 Partial execute of a no-data slice
 
-For a slice sent with zero bytes, the element written takes its `cmd` from the slice's first request with the direction cleared. For a
-slice with several requests that first request has no "generate completion" bit, so the zero-byte element would not produce a
-response and the BO would never complete (unverified; this follows from the algorithm in 10.7, not from a documented device
-behaviour). A new driver should take `cmd` from the slice's last request instead.
+For a slice sent with zero bytes, the element written takes its `cmd` from the slice's first request with the direction cleared
+(Linux `qaic_data.c`: the replacement `cmd` is request `n`'s, and `n` is 0 when nothing is sent). For a slice with several requests
+that first request has no "generate completion" bit (only the last has it, 10.6 step 5), and the bridge writes a response only for
+requests with that bit (kernel documentation of `cmd` bit 4). Together these mean the zero-byte element produces no response and
+the BO never completes; its WAIT times out. This is a consequence of two documented facts, not an observed failure (hardware test
+list in 19). A new driver should take `cmd` from the slice's last request with bits 1:0 cleared, which keeps "generate completion".
 
 ### 16.6 Sahara transfer size
 
 The older AIC100 SBL expects each READ_DATA answer as a single MHI transfer and limits requests to 0x80000 bytes; the newer AIC200 XBL
-expects a stream of complete transfers of at most 0xffff bytes each. Using the wrong mode stalls the boot (unverified: the sources
-state the two expectations, not the failure).
+expects a stream of complete transfers of at most 0xffff bytes each (Linux `sahara.c` selects the mode per family; it is the only
+source). What a boot loader does with a reply in the other mode is documented nowhere; treat the mode as fixed by the family and
+never mix them (the experiment that would settle it is in the hardware test list in 19).
 
 ### 16.7 Control receive buffer loss
 
@@ -1391,7 +1646,12 @@ this and does not post another for the next request, so responses stay matched t
 ### 16.8 Fence bits on a disabled semaphore command
 
 The kernel may add the fence flag to semaphore 0 even when the user left semaphore 0 as NOP (enable bit 0). Whether the device
-honours a fence on a disabled command is not stated (19).
+honours a fence on a disabled command is not stated by any source (19). The QAic runtime's own request encoder sets the enable bit
+on every semaphore command that comes from metadata and leaves unused slots all zero, so it never produces a fence on a disabled
+command (on the mainline kernel its commands are re-encoded by the kernel, 10.6). A new driver that needs a fence without a semaphore
+operation can avoid the question: use an enabled command with opcode NOP (enable 1, command 0) and the fence bit,
+which the hardware description allows (bit 31 enables the command, command value 0 is a NOP; `aic100.rst`); note that Linux cannot encode
+that combination, because it derives the enable bit from a nonzero command.
 
 ## 17. Kernel-to-user interface
 
@@ -1454,6 +1714,17 @@ Rules and errors:
 - MMAP of an imported BO is refused. BOs can be exported and imported through PRIME.
 - Closing the file sends TERMINATE (10.2.9).
 
+Qualcomm's downstream uAPI (the header shipped in the QAic runtime) differs from mainline in these points, which matter when
+running the vendor runtime:
+
+| Item | Mainline Linux | Downstream (QAic runtime `qaic_accel.h`) |
+|---|---|---|
+| ioctl 0x08 | DETACH_SLICE_BO | PART_DEV (`qaic_part_dev`, 10.3.3); there is no detach ioctl |
+| Fence flags in `qaic_sem.flags` | INSYNCFENCE 2, OUTSYNCFENCE 1 | INSYNCFENCE 1, OUTSYNCFENCE 2 (10.4) |
+| DMA transfer transaction, word after `tag` | `pad` | `count` (number of address/size pairs) |
+| `qaic_attach_slice_hdr.size` | deprecated, ignored | total BO length; must equal the created size, or not exceed the size of an imported dma-buf |
+| Semaphore and transaction constants | `#define`s | enums of the same values (except the fence flags) |
+
 Other user-visible items in Linux: uevents ONLINE and OFFLINE on the accel device, and CHANGE with `DBC_ID=<n>` and `DBC_STATE=<s>`
 on every DBC state change; per-DBC state files `dbc<N>_state`; RAS counters `ce_count`, `ue_count`, `ue_nonfatal_count`; debugfs
 `bootlog` and per-DBC `fifo_size` (queue size) and `queued` (current queue level). Module options: `datapath_polling`,
@@ -1485,36 +1756,83 @@ on every DBC state change; per-DBC state files `dbc<N>_state`; RAS counters `ce_
 11. **Services.** RAS reports, periodic timesync, SSR events and crash dumps, Sahara memory dumps. Test: RAS counters, an SSR on one
     DBC leaves the others running.
 12. **Power.** Suspend refusal while busy; suspend and resume with a full re-boot.
+13. **Vendor networks.** Parse a QPC and the network ELF's metadata (11.6, [CloudAi100.Metadata.md](CloudAi100.Metadata.md)), build
+    DBC requests from the metadata DMA list with card addresses per 9.5, activate in STANDBY and switch to READY with
+    ACTIVATE_STATE_CMD. Test: a network compiled by Qualcomm's compiler gives the same outputs as under the QAic runtime on the same
+    card.
+14. **Optional protocols.** Long-running commands (10.3.1, test with DELAYED_STATUS), resource groups and partitions (10.3.3), RDDM
+    (8.6). Test: DELAYED_STATUS with a delay above the control timeout completes; a resource group's partition ID validates and a
+    client tagged with it sees only the group's resources in RESOURCE_INFO.
 
 ## 19. Open gaps
 
-- Nothing in this document was checked on hardware.
-- BAR4 (64 KiB by default, size depends on the card's configuration) is present but unused by both drivers; the kernel
-  documentation says it currently has no purpose, and its contents are unknown.
-- Whether the 32 DBC semaphores and the DMA fences (10.4) are scoped to one channel is not stated.
-- The Linux SSR and Sahara code reaches the device only through the protocols above; the A53 boot images' own error behaviour
-  (for example to a Sahara reply in the wrong transfer mode) is not described.
-- The meaning of activate `options` bit 16 is not given in either source.
-- SOC_HW_VERSION: the substituted value 0x60110200 is given without a field decode.
-- The MHI DEBUGOFF block, MHIREGLEN/MHIVER values, and the exact count of BHI_MSMHWID and BHI_OEMPKHASH words are not documented.
-- The linked-list transfer mode (request `cmd` bit 3 = 0) has no described descriptor format; only bulk mode is used.
-- Force MSI (`cmd` bit 7) is described but never used by Linux or Mesa; how the QSM enables the bridge to honour it is not
-  documented (its effect in single-MSI mode is covered in 16.4).
-- DBC response `status` codes other than 0 are undocumented.
-- Whether a fence flag on a disabled semaphore command (enable bit 0) has an effect is not stated (16.8).
-- The partial-execute no-data case for multi-segment slices (16.5) is inferred, not confirmed.
-- The protocols on LOOPBACK, DIAG, QDSS, TELEMETRY and DEBUG channels are not described anywhere in the sources; IPCR carries QRTR,
-  whose services on this card are not documented.
-- The VALIDATE_PARTITION transactions (19/20) and partition IDs other than -1 are defined but unused by Linux; the partition model is
-  undocumented.
-- The NNC command set is documented only as structure layouts (companion); semantics of most commands (reservations, resource groups,
-  attestation, decryption, MQ activation, device configuration) are unknown. The WORK_IN_PROGRESS / PROGRESS_CHECK protocol is
-  described only by a comment.
-- Card address map (DDR, MCID space, NSP TCMs, doorbell targets) is not documented; the QShim offsets in 11.3 are a software
-  convention of Mesa's shim.
-- The firmware images' contents and formats (sbl.bin, fwN.bin, AIC200 images) are opaque; the host does not parse them.
-- The NSP instruction set (Hexagon, HVX, HMX) and the network ELF format are out of scope and not documented in either tree.
-- DCVS behaviour behind the NNC activation states is described only by header comments (15.1).
-- AIC200 specifics beyond BARs, channel sets, BHIe, streaming Sahara and the image table are not covered; AIC080 is assumed identical
-  to AIC100 apart from NSP count and clocks, as the kernel documentation states.
-- MHI RAM dump (RDDM) and the BHIe receive vectors are not used by qaic and are described only by register offsets.
+Searched for every entry below: Mesa and Linux (including the MHI endpoint stack, the generic MHI PCI driver and the qaic
+documentation of older kernels), Qualcomm's open user-mode runtime (all of `lib/`, `utils/`, `inc/`), the linux-firmware images'
+headers, the kernel.org qaic documentation of every release, and the other reference trees (none of the GPU trees, KGSL, Adreno or
+vendor display drivers touch this device). The entries fall into three groups.
+
+### No public source
+
+- **DBC response status codes** other than 0: neither Linux, Mesa nor the runtime decodes them. A driver must treat every nonzero
+  value as a failure (16.3). To learn them: provoke failures (a `dev_addr` outside every reported region, a length that runs past an
+  MCID window, a doorbell address of the wrong alignment) and record the 16-bit status of each response.
+- **Fence scope across channels.** Fences wait for earlier transfers in the queue (10.4); whether they also wait for another DBC's
+  transfers is not stated. Experiment: with two activations on two DBCs, start a large inbound transfer on DBC A, then submit on DBC
+  B a request whose semaphore command carries the inbound fence; if B's completion waits for A's, the fence is bridge-wide.
+- **Long-running command matching** (10.3.1): whether the final response carries the original request's sequence number or the
+  last PROGRESS_CHECK's. Experiment: send DELAYED_STATUS_REQ with a delay of, say, 70 s, answer with PROGRESS_CHECK every 10 s, and
+  record the sequence numbers of every reply.
+- **LOOPBACK, DIAG, QDSS, TELEMETRY and DEBUG channels.** No source describes their messages beyond their purpose (13.1); IPCR carries
+  QRTR, and the QRTR services this card offers are not listed anywhere. To list them: bring the IPCR channel up with the Linux QRTR
+  transport and do a QRTR name-service lookup.
+- **NNC commands the QAic runtime does not use**: VC reservations, device configuration, attestation, decryption (LOAD_ELF with
+  decryption parameters), multi-queue (MQ, MQTH) activation and the rest. Their layouts are in the companion; their semantics are
+  only what the field comments say.
+- **AIC200** beyond BARs, channel sets, BHIe, streaming Sahara and the image table; no AIC200 firmware is published. **AIC080** is
+  taken to be AIC100 with fewer NSPs and lower clocks, as the kernel documentation states.
+- **HMX** (the Hexagon matrix extension): no public instruction documentation; the Hexagon and HVX manuals do not cover it. A host
+  driver does not need it (networks arrive compiled), but a compiler that targets HMX would.
+
+### Not needed by a driver
+
+Hardware or firmware internals that no driver in any source uses; a host driver is complete without them.
+
+- **BAR4.** 64 KiB by default, size varies with the card's configuration; the kernel documentation says it has no purpose. No driver
+  maps it; the QAic runtime only records its bus address (with BAR2's) in its PCI information (`QOsal.cpp`, `QAicRuntimeTypes.h`).
+- **Activate `options` bit 16.** Linux says only that the device gives the bit a meaning; Mesa and the QAic runtime always pass 0,
+  and a driver should too.
+- **Linked-list transfers** (request `cmd` bit 3 = 0): the request's source address then points at a list whose entry format no
+  source gives. The QAic runtime names the mode and never uses it; every driver uses bulk transfers.
+- **Force MSI** (`cmd` bit 7): honoured only if the QSM configures the bridge to look at it, and no source says whether it does.
+  Drivers do not set it (16.4).
+- **Fence on a disabled semaphore command** (16.8): a driver avoids the question by putting the fence on an enabled NOP command.
+- **MHIREGLEN, MHIVER and DEBUGOFF values, the debug block, and how many BHI_MSMHWID words are valid**: the Linux MHI stack uses a
+  fixed 4 KiB register length and never reads the others on these parts.
+- **Hash-segment header word names** (8.3.1): the card's boot ROM and SBL verify the images; the names are in Qualcomm's
+  secure-boot documentation, which is not public.
+- **Absolute card memory map.** Only base-relative addresses are known (9.5); the bases the activate response returns are all a host
+  driver uses.
+- **DCVS frequencies** per activation state (15.1) are firmware policy; PERFORMANCE_INFO reports the result.
+
+### Needs a hardware test
+
+The behaviour below is documented (or follows from documented facts); only a run on a card confirms it. Nothing in this document
+was checked on hardware; the bring-up checklist (18) is the general test plan.
+
+- **Partial execute of a no-data slice** in a multi-request slice (16.5): documented consequence is no response and a WAIT timeout
+  under Linux's algorithm. Test: slice a BO into one slice of three or more segments, PARTIAL_EXECUTE with `resize` 0, WAIT with a
+  short timeout; then repeat with the fixed algorithm and expect completion.
+- **Sahara transfer mode** (16.6): documented expectations are one chained transfer per READ_DATA on AIC100 and a stream of
+  complete transfers on AIC200. Test: on an AIC100 answer one READ_DATA in streaming form and watch whether the SBL retries, sends
+  RESET, or stops (boot log, 13.4).
+- **Booting with only the published images** (8.3.1): linux-firmware lacks `fw4.bin`, `fw6.bin`, `fw8.bin`. Test: boot with the
+  published set and log which image IDs the SBL asks for and whether the EE event to AMSS arrives.
+- **Semaphore virtualisation** (3, 10.4): documented as virtual numbers translated by the GSM. Test: activate two networks that
+  both use virtual semaphore 0 on two DBCs; an INIT of semaphore 0 to 5 on one followed by a WAIT_EQUAL 5 presync on the other must
+  not complete.
+- **Fence flag values** (10.4): Linux and the downstream header disagree on the uAPI values; the bit positions agree. Test: with the
+  mainline uAPI, a request with `flags` = 2 must wait for an earlier large inbound transfer, and with `flags` = 1 must not.
+- **SOC_HW_VERSION** (5.1, 16.1): the documented layout decodes 0x60110200 as family 6, device 0x011, version 2.0. Test: read
+  0x224 repeatedly on a card in AMSS (accepting 0xffffffff as possible) and compare with the hash-segment word 0x6011 of the images.
+- **RDDM** (8.6): documented for MHI devices in general; qaic never enables it. Test: program a receive vector before power-up,
+  force SYS_ERR in AMSS, and see whether the execution environment becomes RDDM and BHIE_RXVECSTATUS reports completion.

@@ -32,15 +32,15 @@ These come before the class-specific methods. They are handled by PFIFO or by PG
 | 0x0010 | SEMAPHORE_ADDRESS_HIGH | G84+ channel semaphore: bits 7:0 of the 40-bit semaphore virtual address. |
 | 0x0014 | SEMAPHORE_ADDRESS_LOW | G84+ channel semaphore: bits 31:0 of the address. |
 | 0x0018 | SEMAPHORE_SEQUENCE | Payload value to compare against or to write. |
-| 0x001c | SEMAPHORE_TRIGGER | 1 = acquire, wait until the memory word equals the payload; 2 = release, write the payload (Mesa names it WRITE_LONG; the exact memory format written is unverified); 4 = acquire, wait until the memory word is greater than or equal to the payload. |
+| 0x001c | SEMAPHORE_TRIGGER | Bits 2:0 = operation. 1 ACQUIRE_EQUAL: wait until the 32-bit memory word equals the payload. 2 WRITE_LONG (release): write 16 bytes at the address: +0x0 the payload (32 bits), +0x4 zero, +0x8 the 64-bit PTIMER time in ns. 4 ACQUIRE_GEQUAL: wait until (int32)(word - payload) >= 0, a compare that tolerates wrap-around. Any other value starts an acquire that never ends (the channel hangs). On this family the address is relative to the DMA object bound with DMA_SEMAPHORE (0x0060); errors (address bits above 39, low address not 4-byte aligned, a VM fault) raise the PFIFO SEMAPHORE interrupt with the reason in CACHE1_PULL0. (envytools `fifo/puller.rst`) |
 | 0x0020 | NOTIFY_INTR | Raise the non-stall interrupt (PFIFO interrupt bit 30). |
 | 0x0024 | WRCACHE_FLUSH | Flush the write cache before a following semaphore release. |
-| 0x0050 | REF_CNT | Write the channel reference counter (NV10-era method; its use on NV50 is unverified). |
+| 0x0050 | REF_CNT | Wait until the engine that last ran a method of this channel is idle (or has switched to another channel), then set the channel's reference counter to the data word. The counter is readable by the CPU at USERD +0x48 (and saved in RAMFC). Present on every chip from NV10 on; nvkm and Mesa do not use it on this family. (envytools `fifo/puller.rst`) |
 | 0x0060 | DMA_SEMAPHORE | Ctxdma handle for the older semaphore methods 0x64..0x6c. |
 | 0x0064 | SEMAPHORE_OFFSET | Offset of the semaphore inside that ctxdma. |
 | 0x0068 | SEMAPHORE_ACQUIRE | Wait until the semaphore equals the data word. |
 | 0x006c | SEMAPHORE_RELEASE | Write the data word to the semaphore. |
-| 0x0080 | YIELD | Hint to the PFIFO scheduler to switch away from the channel (NV40-era method; behaviour on NV50 unverified). |
+| 0x0080 | YIELD | If any other channel has work, switch to it at once instead of waiting for the timeslice to run out; otherwise no effect. Present from NV40 on, so it applies to this family (envytools `fifo/puller.rst`). |
 | 0x0100 | NOP | No operation (PGRAPH). |
 | 0x0104 | NOTIFY | Request a notification on the next method: 0 = write the notifier, 1 = write and raise the NOTIFY interrupt. |
 | 0x0110 | SERIALIZE | Wait until all earlier work of the object has finished before the next method. |

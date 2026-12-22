@@ -10,8 +10,10 @@ Columns:
 - **Unit**: the half of the tuple the instruction occupies.
 - **Message type**: the value the clause header's `message_type` field must hold for the clause containing the
   instruction (numbers in the main document, section "Clause header"). A clause holds at most one message
-  instruction. `job_management` (DOORBELL, EUREKA) has no numbered value in Mesa's header; its encoding is
-  (unverified), probably the `job` value 14.
+  instruction. `job_management` (DOORBELL, EUREKA) has no numbered value in any source: Mesa's description marks both
+  instructions unused and never emits them, and Arm's description carries no message types. The value is an open gap
+  (main document, section 19, with the experiment that settles it); these job-chaining instructions are not needed by a
+  graphics or compute driver.
 - **Staging register use**: how the instruction uses the clause's staging register range (header fields
   `staging_register` and `staging_barrier`). "count from the sr_count modifier" means the instruction's `sr_count`
   modifier gives the number of 32-bit registers; "count from the register format/vecsize" means the count follows

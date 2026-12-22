@@ -6,14 +6,19 @@ weight bitstream, the U85 fast-weight format, lookup tables, and the formulas us
 multiplier/shift pairs the hardware consumes. Written from Mesa (commit 3a97c266): `ethosu_coefs.c`, `ethosu_encode.cpp`,
 `ethosu_encode_support.h`, `mlw_codec/source/mlw_decode.cpp`, `mlw_encode.cpp`, `mlw_encode_fwd.cpp`, `ml_bit_buffer.hpp`,
 `ml_encoder_internal.hpp`, `ethosu_ml.c`, `ethosu_cmd.c`, `ethosu_lower.c`. The weight codec is Arm's own (Apache-2.0) code shared
-with the Vela compiler. Nothing here was checked on hardware.
+with the Vela compiler. Additions from Arm's sources name them beside the fact: Vela (`ethos-u-vela` commit bf3f0ace,
+`regor/compiler/constant_propagation.cpp`, `regor/compiler/graphir_optimiser.cpp`,
+`regor/architecture/ethosu85/ethos_u85_weight_encoder.cpp`, `ethos_u85_register_cs_generator.cpp`, `ethosu/vela/lut.py`), Arm's
+register definitions (ethos-u-core-driver commit fe89c4ae) and the Ethos-U85 Technical Overview (102684 issues 02 and 03). Nothing here was
+checked on hardware. The Ethos-U55 (no Mesa support) uses the U65 formats throughout; where it differs, the text names its source
+(Vela `regor/architecture/ethosu55/ethos_u55_weight_encoder.cpp`, the Ethos-U55 TRM 102420 issue 02).
 
 ## 1. Bias/scale records
 
 `SCALE_BASE`/`SCALE_LENGTH` point at an array of 10-byte records, one per output channel, in channel order. Bytes are
 little-endian.
 
-U65:
+U65 and U55 (Vela's U55 encoder writes the same record):
 
 | Bytes | Field |
 |-------|-------|
@@ -36,7 +41,8 @@ Table length: `align(channels, 16) * 10` bytes, zero padded (the U85 reads scale
 
 Per-channel scale: `conv_scale = ifm_scale * weight_scale[c] / ofm_scale` (Mesa multiplies in single precision for unsigned
 inputs or float weight scales, in double precision for signed int8), quantised with the algorithm of section 5.1 (not reduced).
-The output is `((acc + bias) * multiplier) >> shift` with the rounding selected by the operation (unverified beyond this outline).
+The output is `((acc + bias) * multiplier) >> shift`, rounded as selected by the operation (section 5.4), plus the OFM zero point
+and clamped to the activation range.
 
 ## 2. Weight ordering
 
@@ -49,7 +55,12 @@ tensor produce 0.
 
 Traversals: **depth-first** (`KERNEL_STRIDE` bit 2 = 0), **part-kernel-first** (bit 2 = 1), **depthwise** (`NPU_OP_DEPTHWISE`).
 
-### 2.1 U65 order
+### 2.1 U65 and U55 order
+
+The Ethos-U55 uses the same order (Vela's U65 back end reuses the U55 weight encoder) with one difference: `ofm_ublock_depth` is
+the configuration's OFM micro-block depth, 4 on the U55-32 and 8 on the other U55 configurations; in the loop below, the step of
+`ofm_ub` and the range of `oz` are then 4. The U55 TRM (4.7.5) describes the same orders with a micro-block depth of 4 or 8 and a
+kernel split size of 4 or 8 (the `kernel_decomposition` enumeration); Vela always splits at 8, divided by the dilation.
 
 Parameters: `ofm_block_depth` (the `OFM_BLK_DEPTH` of the operation), `ofm_ublock_depth` = 8, `ifm_ublock_depth` = 8,
 `ifm_block_depth` = 16 for part-kernel or 16-bit IFMs, else 32. Sub-kernels are at most `8/dilation_x` wide and `8/dilation_y`
@@ -123,8 +134,12 @@ for ofm_block_z in 0, ofm_block_depth, ... < OFM depth:
 
 **2:4 sparsity** (U85, `WEIGHT_FORMAT.sparsity` = 1): only allowed when, for every kernel position, the IFM depth is a multiple of
 4, every weight is within -127..127, and every group of 4 consecutive input channels has at least two zeros. Mesa pads the input
-depth of the weights to a multiple of 4 to test this. How the sparse weights are packed differs from the dense order only by the
-inner IFM step of 16 shown above; further sparse-format details are not in the sources (unverified).
+depth of the weights to a multiple of 4 to test this. Sparse weights are stored in the dense order with the zeros still present;
+the only differences in the ordering are the inner IFM step of 16 shown above, a sub-kernel rounding of 10 (as for 16-bit IFMs) and
+an IFM micro-block depth equal to the IFM block depth (Vela `ethos_u85_weight_encoder.cpp`, which Mesa's order matches). The
+compression is the normal one; Vela only switches off the palette lookup table when a fast-weight stream is also sparse
+(`MLW_ENCODE_NO_PALETTE_LUT`). The MAC array skips the two zero weights of each group of four, which doubles the IFM depth it
+processes per cycle (U85 overview 2.5). Sparse weights are not allowed with depthwise convolution (Vela asserts this).
 
 ## 3. Compressed weight stream (MLW, "standard" format)
 
@@ -212,8 +227,14 @@ After the last slice the encoder writes ZDIV = 7, pads to a byte boundary with 1
 
 ## 4. Fast weight format (FWD, U85)
 
-The codec also implements a "fast weight decoder" syntax, which Mesa does not use (`WEIGHT_FORMAT.format` is always 0; that
-`format` = 1 selects FWD is unverified). Layout of one FWD stream:
+The codec also implements a "fast weight decoder" syntax, which Mesa does not use (`WEIGHT_FORMAT.format` is always 0). It is
+selected by `WEIGHT_FORMAT.format` = 1 (Arm's enumeration `weight_format`: 0 = SWD, the standard decoder; 1 = FWD; Vela writes 1
+for fast-format weights). The U85 overview (2.4) describes the trade-off: the standard format compresses better, FWD decodes
+faster. Issue 03 of the overview (2.4) adds: one standard decoder reads up to 64 bits of weights per cycle (larger configurations
+have several, `CONFIG.num_wd`), the FWD up to 256 bits per cycle; the FWD handles convolutions but not depthwise convolutions;
+its modes are raw 8-bit weights and table modes of 4 or 2 bits per weight indexing a table of 16 or 4 weights (the LUT and
+small-LUT modes below). A fast-weight stream always uses the `WEIGHT` stream alone, even on configurations with several weight decoders (Vela).
+Layout of one FWD stream:
 
 | Bits | Field |
 |------|-------|
@@ -283,6 +304,27 @@ MIN/MAX: OFM multiplier 1 (U85 also OPA = OPB = 1). CLZ/SHR/SHL: OFM multiplier 
 
 On U85 every `OFM_SCALE` carries `round_mode` = 1 when the operation asks for natural rounding.
 
+### 5.4 Rounding modes
+
+How a scaled value is rounded (Vela's software model of the hardware, `regor/compiler/constant_propagation.cpp`, which Vela uses to
+precompute constant operations bit-exactly). Let `v = x * multiplier` (64-bit), `s` = shift and `r` = 2^(s-1). If s = 0 the value
+is not rounded. Otherwise the result is `(v + a) >> s` (arithmetic shift), where the added amount `a` is:
+
+| Mode | U85 `round_mode_ofm` | U65 `round_mode` | a |
+|------|----------------------|------------------|---|
+| natural (round half up) | 1 | 2 | r |
+| symmetric (round half away from zero) | 3 | - | r, minus 1 if v < 0 |
+| truncate towards zero | 4 | 1 | 0 if v >= 0, else 2^s - 1 |
+| truncate towards minus infinity | 5 | - | 0 |
+| double symmetric (TFLite's double rounding) | 0 | 0 | r + D if v >= 0, r - D if v < 0 |
+| double asymmetric | 2 | - | r + D |
+
+`D` = 2^(30 - dbl_rnd) when s > 31 - dbl_rnd, otherwise 0, where `dbl_rnd` is the `OFM_SCALE` field (bits 10:6; the U65 has no such
+field, and Vela's model then uses 0). With `dbl_rnd` = 0 and s > 31 this reproduces TFLite's two-step rounding: a first rounding of the 64-bit
+product to 31 bits, then a rounding shift by s - 31. The OFM zero point is added after the shift, then the value is clamped to the
+activation range. The U85 IFM/IFM2 input scaling offers modes 0 and 1 only (`round_mode_ifm`). Mesa uses double symmetric (0)
+everywhere except where an operation asks for natural rounding (1).
+
 ## 6. Lookup tables
 
 An 8-bit LUT is 256 bytes. Entry `i` holds the output for input value `q_min + i`, where `q_min` = -128 for signed and 0 for
@@ -291,3 +333,31 @@ unsigned inputs (so for signed int8 the entry for -128 comes first). Mesa comput
 fixed-point routines for hard-swish, leaky ReLU and rsqrt (ported from TFLite Micro). Softmax uses a 256-entry table of 32-bit
 values (1 KiB). Tables are stored in region 0 at 16-byte aligned offsets and copied into internal memory with a DMA (EthosU.md
 sections 10.5 and 11.5).
+
+### 6.1 16-bit tables (piecewise linear)
+
+A 16-bit to 16-bit LUT is 2048 bytes: 512 entries of 32 bits. Each entry holds a 16-bit base in bits 15:0 and a 16-bit slope in
+bits 31:16, both two's complement. The hardware selects the entry with the top 9 bits of the 16-bit input and interpolates between
+base and base + slope with the low 7 bits (U85 overview 2.6.2; the exact rounding of the interpolation is not documented). Vela
+builds such tables in `ethosu/vela/lut.py` (`create_lut_int16_op`): entry i covers the input range from
+-32768 + 128 i (entry 0 is the most negative input); its base is the function value at the start of the range, scaled to the output
+type and corrected by half the interpolation error at the midpoint, and its slope is the next entry's base minus this base,
+clamped to -32768..32767. A 16-bit table fills the whole LUT (table 0 on U85, the whole 2 KiB LUT area of the U65 SHRAM). The
+Python Vela builds these tables for U55/U65; Vela's U85 back end uses 2048-byte tables for `LUT_S16_S16` and for the tanh and
+sigmoid functions (EthosU.md section 11.5). Mesa does not build 16-bit tables.
+
+What the interpolation computes, as Vela's C++ back end models it (`regor/compiler/graphir_optimiser.cpp`, `RewriteTable`, and
+`regor/architecture/ethosu85/ethos_u85_register_cs_generator.cpp`); none of this is stated by an Arm hardware document:
+
+- A TOSA int16 `TABLE` (513 entries t[0..512]) becomes 512 table entries with base = t[i] and slope = t[i+1] - t[i]. The entry
+  index is the input plus 32768, shifted right by 7 (the top 9 bits of the biased input, so entry 0 covers -32768..-32641), and
+  the fraction f is the low 7 bits (the TOSA specification's definition of int16 `TABLE`, which Vela implements).
+- With an int32 OFM the U85 uses `LUT_S16_S32` (9) on such a table, unscaled, so Vela relies on the output being exactly
+  `base * 128 + slope * f`, the TOSA int16 TABLE result.
+- With an int16 OFM it uses `LUT_S16_S16` (8) and requires an output scale of multiplier 1, shift 7 with natural rounding, which
+  is that same 32-bit value divided by 128 and rounded half up.
+- On devices where Vela cannot use the table natively, it rebuilds the same result from three 16-bit lookups (base, slope and a
+  table that returns f) and an elementwise multiply and add; that construction assumes a 16-bit lookup returns
+  `base + slope * f / 128`, consistent with the formula above.
+
+Whether the hardware's s16 -> s16 mode rounds `slope * f / 128` in this way is not documented (EthosU.md section 19).

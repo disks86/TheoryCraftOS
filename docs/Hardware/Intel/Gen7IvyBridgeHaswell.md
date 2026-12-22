@@ -22,7 +22,11 @@ Companion files of this document (generated tables):
 - [Gen7IvyBridgeHaswell.GoldenState.md](Gen7IvyBridgeHaswell.GoldenState.md): the golden render state batch and the residual-clear
   kernels.
 - [Gen7IvyBridgeHaswell.Formats.md](Gen7IvyBridgeHaswell.Formats.md): surface format values and what each of the three chips can do
-  with each format.
+  with each format, including chroma key, colour processing and each format's channel layout.
+- [Gen7IvyBridgeHaswell.Video.md](Gen7IvyBridgeHaswell.Video.md): decode and encode sequences, scratch buffers and values for the
+  video engine, and the Haswell VEBOX commands and state tables (partly generated).
+- [Gen7IvyBridgeHaswell.PerfCounters.md](Gen7IvyBridgeHaswell.PerfCounters.md): the Haswell OA metric sets (register lists and
+  counter equations).
 
 ### PCI identification
 
@@ -107,6 +111,25 @@ Mesa, commit 3a97c266 (27.0.0-devel):
 | `src/intel/isl/isl_format.c`, `isl_format_layout.csv`, `isl_surface_state.c` | format support table, auxiliary-surface and clear-colour fields |
 | `src/intel/blorp/blorp_genX_exec_elk.h`, `blorp_clear.c`, `blorp.c` | HiZ operations, fast colour clear and resolve draws |
 | `src/gallium/drivers/crocus/crocus_clear.c`, `crocus_resource.c`, `crocus_blt.c` | fast-clear conditions, auxiliary surface selection, blitter use |
+| `src/intel/perf/oa-hsw.xml`, `gen_perf.py`, `intel_perf.c`, `intel_perf_setup.h` | Haswell OA metric sets, equation language, report accumulation |
+| `src/intel/blorp/blorp_nir_builder.h`, `blorp_blit.c` | MCS clear and "all samples in slice 0" values |
+
+Linux files read in addition to the table above: `i915_gpu_error.c` (error capture), `gt/intel_engine_heartbeat.c` (hang detection),
+`i915_pmu.c` and `include/uapi/drm/i915_drm.h` (software counters, execbuffer flags), `i915_getparam.c` (resource streamer
+parameter).
+
+Other trees (each fact taken from them names its file where it is used):
+
+| Tree and files | Used for |
+|---|---|
+| mesa-amber (Mesa's classic-driver branch): `src/intel/genxml/gen7.xml`, `gen75.xml`; `src/mesa/drivers/dri/i965/brw_blit.c`, `brw_defines.h` | the fault register layout; blitter command use on Gen6/7 |
+| igt-gpu-tools: `tools/intel_l3_parity.c`, `tools/intel_gtt.c`, `lib/intel/genxml/` | L3 remap table format and Haswell parity injection; Haswell PTE address decoding; fault register layout |
+| xf86-video-intel: `src/sna/sna_blt.c`, `kgem.c`, `sna_reg.h`, `sna_accel.c` | blitter opcodes, lengths, BCS_SWCTRL handling, the same-object copy quirk |
+| libva: `va/va.h` | scan order of the AVC scaling lists (Video companion section 3) |
+| intel-vaapi-driver: `src/gen7_mfd.c`, `gen75_mfd.c`, `i965_decoder_utils.c`, `gen7_mfc.c`, `gen75_mfc.c`, `gen6_mfc_common.c`, `gen7_vme.c`, `gen75_vpp_vebox.c`, `i965_defines.h`, `i965_device_info.c`, `intel_batchbuffer.c`, `i965_drv_video.c` | everything in [Gen7IvyBridgeHaswell.Video.md](Gen7IvyBridgeHaswell.Video.md) |
+
+intel-media-driver supports Broadwell and later only and has nothing for these chips. The Intel PRMs for Ivy Bridge and Haswell
+are published but could not be fetched from this environment.
 
 Nothing here was verified against hardware.
 
@@ -242,12 +265,27 @@ them.
 Hardware status page address registers are not at a base-relative offset on Gen7: render 0x4080, video 0x4180, blitter 0x4280,
 video enhancement 0x4380. Each holds the GGTT address of a 4 KiB page.
 
-Per-engine page-fault registers (valid bit 0; fault type bits 2:1; source id bits 10:3; bit 11 set when the fault was in the GGTT;
-page address bits 31:12): the named constants in `gt/intel_gt_regs.h` are render 0x4094, video 0x4194, blitter 0x4294 and video
-enhancement 0x4394, the same order as the status-page registers. Beware that the kernel's accessor does not use the named constants:
-it computes 0x4094 + 0x100 x engine class (render 0, video 1, video enhancement 2, blitter 3) and so reads 0x4294 for the video
-enhancement engine and 0x4394 for the blitter. A driver that reports faults should read all four and report by address. Clear a fault
-by writing the register back with bit 0 cleared, then read it.
+Per-engine page-fault registers: render RCS_FAULT_REG 0x4094, video VCS_FAULT_REG 0x4194, blitter BCS_FAULT_REG 0x4294, video
+enhancement VECS_FAULT_REG 0x4394 (Haswell only), the same order as the status-page registers. mesa-amber's `gen7.xml` and
+`gen75.xml` give all four addresses with this layout; mainline Mesa's `gen75.xml` and IGT's copy (`lib/intel/genxml/gen75.xml`)
+define only VECS_FAULT_REG, at 0x4394, with the same layout; neither tree's `gen70.xml` defines any of them:
+
+| Bits | Field |
+|---|---|
+| 31:12 | virtual page address of the fault |
+| 11 | GTT select: 0 the fault was in the PPGTT, 1 in the GGTT |
+| 10:3 | source ID (the requesting unit) |
+| 2:1 | fault type: 0 page fault (PTE not valid), 1 invalid page-directory entry, 2 page directory not loaded, 3 invalid and not loaded |
+| 0 | valid |
+
+The kernel's constants in `gt/intel_gt_regs.h` agree, but its accessor (`RING_FAULT_REG`, used by error capture through
+`GEN6_RING_FAULT_REG_READ` in `gt/intel_engine.h` and by the clear in `gt/intel_gt.c`) computes 0x4094 + 0x100 x engine class
+(render 0, video 1, video enhancement 2, blitter 3) and so reads 0x4294 for the video enhancement engine and 0x4394 for the blitter.
+mesa-amber's description files and the kernel's own named constants put the blitter at 0x4294 and the VEBOX at 0x4394 (mainline
+Mesa and IGT agree on the VEBOX address, the only one they define); the mainline kernel's accessor has the two swapped, and this document
+follows the description files. A driver should read and clear all four registers and report each by its address, which is correct
+whichever is right (confirming the blitter address on hardware is in the hardware-test list of section 19). Clear a fault by writing
+the register back with bit 0 cleared, then read it.
 
 ### Render engine and pipeline registers
 
@@ -575,9 +613,18 @@ mapping one 4 KiB page. Address split: bits 30:22 directory index, bits 21:12 ta
   anything else) starting at a slot index that is a multiple of 16 (64 KiB of address space alignment).
 - **PDE format.** `pde = (pt_phys & 0xfffff000) | ((pt_phys >> 28) & 0xff0) | 1`: the 40-bit address encoding with only the valid
   bit, on all three chips (Haswell too uses the 0xff0 form here, not its 0x7f0 GGTT form).
-- **PTE format.** The GGTT entry format of the chip for the control bits; the address part uses the same 0xff0 form as the PDE on
-  all three chips. On Haswell bit 11 is then shared by address bit 39 and cache-control bit 3, so keep PPGTT-mapped pages below 512
-  GiB of physical address (the kernel does not guard this; unverified whether the hardware decodes it as address or cache bit).
+- **PTE format.** The GGTT entry format of the chip for the control bits. For the address part the sources disagree on Haswell:
+  - The kernel (`gt/gen6_ppgtt.c`) builds every Gen6/7 PTE as the chip's control bits ORed with the 0xff0 address form, on Haswell
+    too, so bit 11 receives both address bit 39 and cache-control bit 3.
+  - IGT's GTT dump tool (`tools/intel_gtt.c`) decodes Haswell entries with the 0x7f0 form (a 39-bit address, bit 11 a control bit) and
+    Ivy Bridge and Bay Trail entries with 0xff0.
+  - The kernel's PCI table (`i915_pci.c`) gives Ivy Bridge, Bay Trail and Haswell a 40-bit DMA mask, so it can hand the GPU a page
+    above 512 GiB, for which the two readings differ.
+
+  The collision only matters for a page at or above 512 GiB (bit 39 set) or a cache value of 8 or more. Encode Haswell PTEs with the
+  0x7f0 form (as the GGTT), limit the GPU's DMA addresses to 39 bits on Haswell, and use cache values below 8 in PPGTT entries
+  unless the hardware test in section 19 shows otherwise. That avoids both readings' failure cases. The mainline kernel follows the
+  0xff0 form.
 - **Scratch.** Every PDE that has no page table points at one shared scratch page table whose 1024 entries all map the scratch page
   (read-only on Bay Trail, uncached).
 - **Directory register value.** `pp_dir = first_slot x 4 << 10`, that is the byte offset of the first PDE inside the GGTT entry array,
@@ -778,7 +825,7 @@ after the initial invalidate; that is the safe default.)
 Only the render engine has a hardware context image. Size: Haswell 17 pages (68 KiB; the hardware-reported size is not used). Ivy
 Bridge and Bay Trail: read GEN7_CXT_SIZE (0x21a8) once; size = `(bits 15:9 + bits 5:0) x 64` bytes, rounded up to a page. The image
 is an ordinary object bound in the GGTT (cache level 3 on Ivy Bridge). The driver does not need to know the internal layout; a new
-image is a copy of the default image from section 7 step 11. The internal layout is not documented here (see Open gaps).
+image is a copy of the default image from section 7 step 11. The internal layout is not in any source read (section 19).
 
 Sequence:
 
@@ -861,19 +908,56 @@ invalidate; address and data dwords are 0):
 
 On Gen7 a batch run from the aliasing PPGTT with the non-secure bit cannot be confined by hardware to harmless commands on all
 engines, and user-space drivers need a few privileged registers. The kernel therefore copies each user batch to a shadow buffer,
-checks every command, and if the scan accepts it runs the shadow copy as a privileged batch from the GGTT. Rules:
+checks every command, and if the scan accepts it runs the shadow copy as a privileged batch from the GGTT. The parser runs on every
+Gen7 engine (`i915_cmd_parser.c`, `gem/i915_gem_execbuffer.c`). Scanning rules:
 
-- Scan from the start until MI_BATCH_BUFFER_END; a batch without one inside its length is rejected.
+- Scan from the start until MI_BATCH_BUFFER_END. A batch without one inside its length fails.
 - Look the command up in the engine's tables (Part 2 of the Registers companion) by masking DW0. A command found there has a fixed
   length or a length field mask (total length = masked field + 2) and follows its "Action".
 - A command not in the tables is passed over using a default length mask chosen from DW0 bits 31:29 (the client: 0 MI, 2 blitter, 3
   render/media) and, for client 3, bits 28:27 (the sub-client; 2 = media): render engine: MI 0x3f, media sub-client 0xffff, other
   render commands 0xff; video engine: MI 0x3f, media sub-client 0xfff (0xffff when bits 26:24 are 6), other 0xff; blitter engine: MI
-  0x3f, blitter client 0xff. A client outside these has no default and the batch is rejected.
-- A command whose length runs past the end of the batch is rejected.
-- MI_BATCH_BUFFER_START inside a batch (chaining) is rejected on Gen7.
+  0x3f, blitter client 0xff. A client outside these has no default and the batch fails.
+- A command whose length runs past the end of the batch fails the batch.
+- MI_BATCH_BUFFER_START inside a batch (chaining) is a violation on Gen7 (there is no jump whitelist).
 - MI_LOAD_REGISTER_IMM, MI_LOAD_REGISTER_MEM, MI_STORE_REGISTER_MEM (and MI_LOAD_REGISTER_REG on Haswell) may name only whitelisted
-  registers, and memory operands must not use the GGTT bit.
+  registers, and memory operands must not use the GGTT bit. A register with a required value (the "masked" entries of the whitelist)
+  must receive exactly that value through MI_LOAD_REGISTER_IMM, and may not be the target of MI_LOAD_REGISTER_MEM or
+  MI_LOAD_REGISTER_REG. Commands with a bit-mask check (the "B" action) must match it.
+
+There are two kinds of failure, with different outcomes:
+
+1. **Structural errors** (no MI_BATCH_BUFFER_END, a command running past the end, an unknown client, a bad length): the parser
+   returns -EINVAL and the execbuffer call fails; nothing runs.
+2. **Policy violations** (a command marked "rejected", a register outside the whitelist or with the wrong value, a failed bit-mask
+   check, a chained MI_BATCH_BUFFER_START): the parser returns -EACCES internally and the batch still runs, but unprivileged from its
+   original location, so the hardware's own non-secure restrictions apply to it.
+
+How the shadow buffer and the "trampoline" implement both outcomes (`gem/i915_gem_execbuffer.c`, `i915_cmd_parser.c`):
+
+1. The kernel allocates the shadow buffer from a pool, write-back cached, with room for the batch plus 8 bytes, and copies the batch
+   into it (starting at the batch start offset; both the start offset and the length must be multiples of 8).
+2. It binds the shadow twice: read-only in the context's PPGTT (the trampoline mapping) and in the GGTT (Gen7 uses the GGTT for the
+   privileged copy; the dispatch is then flagged secure).
+3. It scans the copy. On success it writes MI_BATCH_BUFFER_END at the batch's end in the shadow. On a policy violation it instead
+   writes MI_BATCH_BUFFER_END at shadow offset 0 and, at the batch's end, an MI_BATCH_BUFFER_START that jumps to the user's
+   original batch with the non-secure bit: bit 8 on Ivy Bridge and Bay Trail, bit 13 alone on Haswell (`i915_cmd_parser.c`; the
+   kernel's own Haswell non-secure batch start from the ring sets bits 13 and 8, but this chained start sets only bit 13).
+4. Submission emits two batch starts: first the GGTT shadow at offset 0, privileged; then a non-secure start of the trampoline
+   mapping at offset batch length. After a clean scan the first runs the commands with privilege and the second lands on an
+   MI_BATCH_BUFFER_END; after a violation the first ends at once and the second jumps to the original batch, which runs unprivileged.
+
+Other execbuffer rules that are specific to Gen7 (the generic interface is in [MemoryAndSubmission.md](MemoryAndSubmission.md)):
+
+- I915_EXEC_SECURE (a privileged batch submitted by a privileged client) needs DRM master and CAP_SYS_ADMIN (-EPERM otherwise). The
+  batch object is then pinned in the GGTT, because on Ivy Bridge and Bay Trail one bit selects both the PPGTT and the non-secure
+  mode, so a privileged batch must be a GGTT batch.
+- I915_EXEC_GEN7_SOL_RESET is accepted only on the render engine of Gen7 (-EINVAL elsewhere): before the batch the kernel emits
+  MI_LOAD_REGISTER_IMM of the four GEN7_SO_WRITE_OFFSET registers with 0, then MI_NOOP.
+- A batch that has relocations is placed at or above 256 KiB of the address space (hangs were seen on Gen7 when a relocation's
+  negative delta pointed below the batch's own address). Relocations are 32-bit on Gen7, must be 4-byte aligned and inside the
+  object, may name only one write domain, and are skipped when the presumed offset is already right. Objects without the 48-bit flag
+  stay below 4 GiB.
 
 Register whitelist, render engine (64-bit registers allow both halves): GPGPU threads dispatched 0x2290; the pipeline statistics
 0x2300 to 0x2357; RING_TIMESTAMP of the render (0x2358), video (0x12358) and blitter (0x22358) engines (read only in practice);
@@ -1194,6 +1278,18 @@ colour, blending off, all colour channels written, clamps to the render target f
   its MCS bound) produces the single-sampled result.
 - Multisampled render targets with a signed-integer channel must not use MCS (or multisampling at all) unless all channels are
   written; Mesa does not multisample such formats on Gen7.
+- MCS values of a multisampled surface that software must know (`blorp/blorp_nir_builder.h`, `blorp/blorp_blit.c`,
+  `gallium/drivers/crocus/crocus_resource.c`):
+  - **All ones means "fast-cleared"**: the pixel has the clear colour of the surface state. For 4x the byte is 0xFF, for 8x the
+    dword is 0xFFFFFFFF (for 2x, which Gen7 does not use for colour, the low two bits are 0b11). A newly allocated MCS must
+    therefore be filled with 0xFF bytes, which marks the whole surface cleared; crocus does this on allocation and then performs a
+    fast clear (or writes the clear colour) before first use, so that the stale colour data is never seen.
+  - **Zero means every sample of the pixel is stored in sample slice 0.** A resolve or a multisample fetch may then read slice 0
+    alone (the `ld2dss` sampler message) instead of all samples; Mesa's resolve shader skips the other fetches in that case and
+    also when the value is all ones.
+  - Other values say which slice holds each sample. How the bits are assigned to samples (2 bits per sample for 4x fits the byte; 8x
+    needs 3 bits per sample in the dword) is not stated in any source read; software never needs it, since the sampler decodes
+    the MCS itself (`ld_mcs` then `ld2dms` messages), but it is listed in section 19.
 
 ### Surface layout rules
 
@@ -1236,6 +1332,36 @@ hardware twice the pitch); display surfaces linear or X-tiled; multisampled surf
 from the field widths of RENDER_SURFACE_STATE and 3DSTATE_DEPTH_BUFFER in the Commands companion (width and height fields of 14 bits,
 value minus 1); the Vulkan driver advertises 8192 as the largest 2D dimension on Gen7.
 
+### Resource streamer, hardware binding tables and gather constants (Haswell)
+
+Haswell's render engine has a resource streamer: a second command reader that runs alongside the command streamer and builds binding
+tables and push constants in hardware. Mainline Mesa's `gen75.xml` defines its commands and structures (they are in the Commands
+companion); this is what they do:
+
+| Command or structure | Layout | Purpose |
+|---|---|---|
+| BINDING_TABLE_EDIT_ENTRY (structure, one dword) | bits 15:0 surface state pointer (an offset; the description file gives no unit or base, see section 19), bits 23:16 binding table index | one edit of a hardware-built binding table |
+| 3DSTATE_BINDING_TABLE_EDIT_VS/HS/DS/GS/PS (opcode 0, sub-opcodes 0x43 to 0x47) | DW1 bits 1:0 edit target (1 core 0, 2 core 1, 3 all cores), bits 31:16 binding table block clear mask; then one edit entry per dword | edits the stage's binding table in place instead of uploading a new one |
+| 3DSTATE_BINDING_TABLE_POOL_ALLOC (opcode 1, sub-opcode 0x19, 3 dwords) | DW1 bits 31:12 pool base address, bit 11 pool enable, bits 10:7 MOCS; DW2 bits 31:12 pool upper bound | memory where the hardware keeps the binding tables it builds; with the pool enabled, binding table pointers are offsets in the pool |
+| GATHER_CONSTANT_ENTRY (structure, 16 bits) | bits 15:8 constant buffer offset, bits 7:4 channel mask, bits 3:0 binding table index offset | one 16-byte constant gathered from a buffer |
+| 3DSTATE_GATHER_CONSTANT_VS/HS/DS/GS/PS (VS: opcode 0, sub-opcode 0x34) | DW1 bits 31:16 constant buffer valid mask, bits 15:12 constant buffer binding table block; DW2 bits 22:6 gather buffer offset, bit 4 DX9 constant enable; then two entries per dword | builds a stage's push constants from buffers |
+| 3DSTATE_GATHER_POOL_ALLOC (opcode 1, sub-opcode 0x1A, 3 dwords) | DW1 base address, bit 11 enable, bits 5:4 must be one, bits 3:0 MOCS; DW2 upper bound | memory for gathered constants |
+| MI_RS_CONTROL (MI opcode 0x06) | bit 0: 1 start, 0 stop | runs or stops the resource streamer |
+| MI_RS_CONTEXT (MI opcode 0x0F) | bit 0: 1 save, 0 restore | saves or restores the streamer's state |
+| MI_RS_STORE_DATA_IMM (MI opcode 0x2B, 4 dwords) | address and data | a store done by the resource streamer |
+| MI_BATCH_BUFFER_START bit 10 | resource streamer enable for the batch | |
+| MI_SET_CONTEXT DW1 bits 3 and 2 | resource streamer state save enable, restore enable | |
+
+The resource streamer cannot be used under Linux: I915_PARAM_HAS_RESOURCE_STREAMER (36) reports 0, I915_EXEC_RESOURCE_STREAMER
+(bit 15 of the execbuffer flags) is in the invalid-flags mask and fails with -EINVAL (`i915_getparam.c`,
+`gem/i915_gem_execbuffer.c`). The command parser's Haswell render table lets MI_RS_CONTROL, MI_RS_CONTEXT and MI_RS_STORE_DATA_IMM
+through without further checks (action "S", `i915_cmd_parser.c`), but since only the kernel writes the batch-start command that
+would enable the streamer (a chained MI_BATCH_BUFFER_START is a violation, section 10), a user batch cannot run with it enabled. The
+classic i965 driver once used it for hardware binding tables; that code is gone from mesa-amber, and no current driver uses it.
+A driver should leave the pools disabled and program binding tables and push constants the ordinary way (section 11). The rules for
+enabling it (ordering against the command streamer, pool sizing, what the context image holds) are not in any source read (section
+19).
+
 ## 12. Display
 
 The display engine is documented in [DisplayLegacy.md](DisplayLegacy.md) (Ivy Bridge: three pipes on the CPU with FDI links to the
@@ -1249,33 +1375,91 @@ power wells and the Lynx Point PCH). GT-side items that touch the display:
   hardware block.
 - Bit-6 swizzling (section 7 step 7) is decided from the memory controller state that the display document describes.
 - RING_MI_MODE bit 14 (asynchronous-flip performance mode disable) is set as a render engine workaround (section 16).
+- Where the display-side power and memory features of these chips are specified in DisplayLegacy.md: frame buffer compression in
+  section 12.20, the panel power sequencer in 12.16, display power wells (Haswell's power well and the Bay Trail Punit islands) in
+  7.7 and 15.1, Haswell intermediate pixel storage in 15.4, LCPLL off and package C8 in 15.5; panel self refresh is listed among
+  Haswell's eDP features there.
 
 ## 13. Video and other engines
 
 - **Video engine (BSD).** One ring at base 0x12000 with the bring-up, flush and breadcrumb sequences of section 10 (MI_FLUSH_DW with
   bit 7 when invalidating). It has no logical context. It executes the MFX commands listed in
   [Gen7IvyBridgeHaswell.MediaCommands.md](Gen7IvyBridgeHaswell.MediaCommands.md): pipe mode select, surface state, pipe and indirect
-  buffer addresses, picture states and slice/bitstream objects for AVC, VC-1, MPEG-2 and JPEG decode and AVC/MPEG-2 encode. The order in
-  which a decoder or encoder emits them, the row-store and deblocking scratch buffer sizes, and the encoder's use of the render
-  engine's media pipeline for motion estimation are not in the sources read (Open gaps).
+  buffer addresses, picture states and slice/bitstream objects for AVC, VC-1, MPEG-2 and JPEG decode and AVC/MPEG-2 encode. The
+  order in which a decoder or encoder emits them, the values it writes, the scratch buffer sizes, the Ivy Bridge JPEG workaround and
+  the encoder's motion estimation on the render engine's media pipeline are in
+  [Gen7IvyBridgeHaswell.Video.md](Gen7IvyBridgeHaswell.Video.md) (from the VA-API driver, intel-vaapi-driver).
 - **Video enhancement engine (VEBOX, Haswell).** One ring at base 0x1a000; its user interrupt and error interrupt are delivered
-  through the PM interrupt registers (section 14), not through GTIIR. Command layouts are not in the description files read.
+  through the PM interrupt registers (section 14), not through GTIIR. Its three commands (VEB_STATE, VEB_SURFACE_STATE,
+  VEB_DNDI_IECP_STATE) and the denoise/deinterlace and image-enhancement state tables are in
+  [Gen7IvyBridgeHaswell.Video.md](Gen7IvyBridgeHaswell.Video.md) sections 8 and 9; the Mesa description files do not contain them.
 - **Blitter engine.** One ring at base 0x22000 with the non-render flush and breadcrumb sequences. Its commands are the XY blits of
-  the earlier generations (client 2 in DW0 bits 31:29): XY_COLOR_BLT, XY_SRC_COPY_BLT, XY_SETUP_BLT and the others whose layouts are in
-  [Gen4Gen5.Commands.md](Gen4Gen5.Commands.md); the Gen7 description files do not redefine them and Mesa does not use the blitter on
-  Gen7 (its blit path is compiled for generation 5 and earlier only), so their Gen7 behaviour is taken as unchanged (unverified).
-  The kernel header still carries the encodings, which match: XY_COLOR_BLT DW0 = `(2 << 29) | (0x50 << 22) | 4` (6 dwords: DW1 =
-  colour depth in bits 25:24 (0 = 8 bit, 1 = 565, 2 = 1555, 3 = 32 bit), raster operation in bits 23:16 (0xf0 = pattern copy), pitch
-  in bits 15:0; DW2 = `(y1 << 16) | x1`; DW3 = `(y2 << 16) | x2`; DW4 = destination address; DW5 = colour); XY_SRC_COPY_BLT DW0 =
-  `(2 << 29) | (0x53 << 22) | 6` (8 dwords: DW1 as before with raster operation 0xcc = source copy and the destination pitch; DW2,
-  DW3 destination rectangle; DW4 destination address; DW5 = `(src_y1 << 16) | src_x1`; DW6 = source pitch; DW7 = source address).
-  DW0 bits 21:20 are the write enables for 32-bit pixels (bit 20 colour channels, bit 21 alpha), bit 15 says the source is tiled and
-  bit 11 that the destination is tiled. For a tiled surface the pitch field is given in dwords instead of
-  bytes, the pitch must be a multiple of 4 bytes, and the pitch field is a signed 16-bit value (so at most 32767 bytes linear,
-  131068 bytes tiled). The tiling-enable bits of the blit commands select X tiling; to blit Y-tiled surfaces set BCS_SWCTRL
-  (0x22200, masked: bit 0 source is Y-tiled, bit 1 destination is Y-tiled) with MI_LOAD_REGISTER_IMM before the blit and clear it
-  after, which is why that register is in the blitter whitelist.
+  the earlier generations (client 2 in DW0 bits 31:29, opcode in bits 28:22, length minus 2 in the low bits), whose full layouts are
+  in [Gen4Gen5.Commands.md](Gen4Gen5.Commands.md). The Gen7 description files of Mesa do not redefine them and mainline Mesa does not
+  use the blitter on Gen7, but two drivers that did use it on Gen6 and Gen7 confirm the encodings and add the Gen7 rules: the
+  classic i965 driver (mesa-amber `src/mesa/drivers/dri/i965/brw_blit.c`, `brw_defines.h`) and the X.org driver's SNA back end
+  (xf86-video-intel `src/sna/sna_blt.c`, `kgem.c`, `sna_reg.h`). See "Blitter commands on Gen7" below.
 - **Media/GPGPU pipeline on the render engine**: section 11 ("Compute") and the residual clear of section 10 are complete examples.
+
+### Blitter commands on Gen7
+
+Opcodes (DW0 = `2 << 29 | opcode << 22 | flags | (length - 2)`):
+
+| Opcode | Command | Length on Gen6/7 | Notes |
+|---|---|---|---|
+| 0x01 | XY_SETUP_BLT | 8 | sets BR13, clip rectangle, colours and pattern base for the following XY_PIXEL, XY_SCANLINE and XY_TEXT commands |
+| 0x03 | XY_SETUP_CLIP_BLT | 3 | clip rectangle only |
+| 0x11 | XY_SETUP_MONO_PATTERN_SL_BLT | 9 | setup with a mono pattern (SNA's solid fills) |
+| 0x24 | XY_PIXEL_BLT | 2 | |
+| 0x25 | XY_SCANLINES_BLT | 3 | |
+| 0x31 | XY_TEXT_IMMEDIATE_BLT | 3 + data | bit 16 byte-packed glyph data; the mono data follows inline |
+| 0x40 | COLOR_BLT | 5 | non-XY form |
+| 0x43 | SRC_COPY_BLT | 6 | non-XY form |
+| 0x50 | XY_COLOR_BLT | 6 | solid fill |
+| 0x51 | XY_PAT_BLT | 6 | |
+| 0x52 | XY_MONO_PAT_BLT | 9 | |
+| 0x53 | XY_SRC_COPY_BLT | 8 | copy |
+| 0x54 | XY_MONO_SRC_COPY_BLT | 8 | |
+| 0x57 | XY_FULL_MONO_PATTERN_BLT | not used by the sources | |
+| 0x58 | XY_FULL_MONO_PATTERN_MONO_SRC_BLT | 12 | |
+| 0x71 | XY_MONO_SRC_COPY_IMM_BLT | 7 + data dwords | |
+| 0x72 | XY_PAT_BLT_IMMEDIATE | not used by the sources | |
+
+The lengths are those SNA and i965 emit for generations before Broadwell; on Broadwell and later every address takes two dwords and
+the lengths grow.
+
+DW0 flags: bit 21 write alpha and bit 20 write colour (both set for 32-bit pixels, otherwise neither); bit 15 source tiled; bit 11
+destination tiled.
+
+BR13 (DW1 of the XY commands): bits 15:0 the destination pitch; bits 23:16 the raster operation (the 4-bit logic op replicated into
+both nibbles: 0xCC source copy, 0xF0 pattern (solid) fill, 0x00 clear, 0xFF set); bits 25:24 colour depth: 0 8 bit, 1 RGB565, 2
+ARGB1555, 3 32 bit. i965 treats the field as bits 26:24 and also defines 4 (16:16:16:16) and 5 (32:32:32:32), but never emits them
+on Gen6/7: it copies wider pixels as two or four times as many 32-bit (or narrower) pixels. In XY_SETUP_BLT i965 also sets BR13 bit 29
+for its text blits (the field's name is not in the source).
+
+Coordinates are packed `(y << 16) | x`, 16 bits each, with the right and bottom edges exclusive. XY_COLOR_BLT: DW2 top-left, DW3
+bottom-right, DW4 destination address, DW5 colour. XY_SRC_COPY_BLT: DW2, DW3 destination rectangle, DW4 destination address, DW5
+source top-left, DW6 source pitch, DW7 source address. XY_SETUP_BLT: DW2 clip top-left, DW3 clip bottom-right, DW4 destination
+address, DW5 background colour, DW6 foreground colour, DW7 pattern base address. XY_TEXT_IMMEDIATE_BLT: DW1 top-left, DW2
+bottom-right, then the glyph bits.
+
+Rules:
+
+1. Pitch is a signed 16-bit value: bytes for a linear surface, dwords for a tiled one, so a linear pitch must be below 32 KiB and a
+   tiled pitch below 128 KiB. Pitches must be dword aligned, and a tiled pitch must be a multiple of the tile width (512 bytes X,
+   128 bytes Y).
+2. Offsets and addresses must be aligned to the pixel size. A tiled surface's base address must be 4 KiB aligned.
+3. Coordinates are 16-bit: i965 splits larger copies into pieces of at most 16384 pixels in each direction.
+4. The tiled bits select X tiling. For Y tiling set BCS_SWCTRL (0x22200, masked; bit 0 source Y-tiled, bit 1 destination Y-tiled)
+   with MI_LOAD_REGISTER_IMM. The register is saved with the engine's power context, not with any logical context (mesa-amber
+   `brw_blit.c`, `set_blitter_tiling`), so a batch must
+   set it before its Y-tiled blits and reset it before it ends. Before changing it, idle the blitter with MI_FLUSH_DW (4 dwords on
+   Gen7); SNA emits the flush whenever the batch already holds blits. SNA probes whether the kernel lets it load the register (the
+   command parser's whitelist) and falls back to the render engine for Y-tiled surfaces if not.
+5. SNA follows an XY_SRC_COPY_BLT whose source and destination are the same object with a dummy XY_SETUP_CLIP_BLT (three dwords,
+   all zero after DW0) on Gen6 and later; the source gives no reason, and a driver should do the same for overlapping copies.
+6. i965 ends a batch of blits with a flush so that the results are visible to the render engine. SNA sizes its blitter batches at 16
+   KiB on Gen7.
 
 ## 14. Interrupts
 
@@ -1354,8 +1538,34 @@ On a parity interrupt (deferred work, forcewake held):
 5. Unmask the parity bits in GTIMR.
 
 Remapping: the administrator (or a driver policy) supplies a 128-byte table per slice; the driver writes it to GEN7_L3LOG(slice, 0..31)
-with MI_LOAD_REGISTER_IMM on the next context switch of every context (section 10) and again after each reset. The meaning of the
-table entries (which bits remap which row) is not in the sources read (Open gaps).
+with MI_LOAD_REGISTER_IMM on the next context switch of every context (section 10) and again after each reset. Linux exposes the
+tables as the sysfs files `l3_parity` (slice 0) and `l3_parity_slice_1`; IGT's `tools/intel_l3_parity.c`, the tool that writes them,
+defines the table format:
+
+- 32 dwords per slice, one per (bank, sub-bank) pair: dword index = bank x 8 + sub-bank, with banks 0 to 3 and sub-banks 0 to 7.
+- Each dword can disable (remap to spare) up to two rows of its bank and sub-bank:
+
+  | Bits | Field |
+  |---|---|
+  | 31:21 | second row number (11 bits, 0 to 2047) |
+  | 20:17 | reserved, 0 |
+  | 16 | second row valid |
+  | 15:5 | first row number |
+  | 4:1 | reserved, 0 |
+  | 0 | first row valid |
+
+- The same row must not be entered twice; a third row of the same bank and sub-bank cannot be remapped. A row number comes straight
+  from the parity report (GEN7_L3CDERRST1 bits 24:14), so the usual policy is: on a parity error, add the reported row to the
+  dword of the reported bank and sub-bank, and write the table.
+- IGT treats the part as having 8 banks on GT2 and 4 on GT1 (2 otherwise), 8 sub-banks per bank and 128 KiB per bank, while its
+  table (and the 32-register GEN7_L3LOG array) has room for banks 0 to 3 only. It accepts row numbers below 4096 although the row
+  fields hold 11 bits, and notes that the row size is fixed on Ivy Bridge and variable on Haswell. Rows above 2047 and banks above 3
+  therefore cannot be expressed in the table; a parity report naming one cannot be remapped. IGT refuses Gen6 and Bay Trail.
+
+Haswell only, for testing: HSW_SCRATCH1 (0xb038) can inject a parity error. Write bit 0 (inject enable) with bit 1 the slice, bits
+3:2 the bank, bits 6:4 the sub-bank and bits 17:7 the row; bit 28 makes the injected error hang the GPU instead of only reporting
+it. Bank 3 cannot be injected. Ivy Bridge has no injection. (The command parser lets a user batch write only bit 27 of this
+register, section 10, so injection is a kernel or debugfs-level operation.)
 
 ### Bay Trail
 
@@ -1377,6 +1587,17 @@ the fault register and, for the render engine, the slice-common (0x7100), sample
 ERROR_GEN6 (0x40a0) and DONE_REG (0x40b0). Clear PGTBL_ER (0x2024) by writing it back, clear RING_IPEIR, clear EIR (0x20b0) by writing
 it back (bits that stay set must be masked in EMR 0x20b4 to stop an interrupt storm), and clear the fault registers.
 
+The full set the kernel captures on Gen7 for a hang report (`i915_gpu_error.c`), which is the useful list for a driver's own
+crash dump:
+
+| Scope | Registers |
+|---|---|
+| Per engine (offset from the engine base unless an address is given) | RING_PSMI_CTL (0x50), the engine's fault register (section 5), RING_ESR (0xb8), RING_DMA_FADD (0x78), RING_IPEIR (0x64), RING_IPEHR (0x68), RING_INSTPS (0x70), RING_BBADDR (0x140), RING_BBSTATE (0x110), RING_INSTDONE and, for render, the slice-common/sampler/row INSTDONE set, RING_INSTPM (0xc0), RING_ACTHD (0x74), RING_START/HEAD/TAIL/CTL, RING_MI_MODE (0x9c), the status-page address register (0x4080/0x4180/0x4280/0x4380), RING_MODE_GEN7 (0x29c), RING_PP_DIR_BASE (0x228), CCID (0x180: bit 0 valid, bit 2 extended state restore enable, bit 3 extended state save enable; meaningful on the render engine, which alone has a context image) |
+| Global | GTIER, EIR (0x20b0), PGTBL_ER (0x2024), FORCEWAKE_MT, ERROR_GEN6 (0x40a0), DONE_REG (0x40b0), GAM_ECOCHK (0x4090), GAC_ECO_BITS (0x14090), every fence register as a 64-bit value (FENCE_REG_GEN6, 0x100000 + 8n). On Bay Trail the kernel reads FORCEWAKE_VLV first and then overwrites the value with FORCEWAKE_MT, because the Gen7 rule runs after the Bay Trail one; a driver should record FORCEWAKE_VLV there |
+
+The context-size registers (GEN7_CXT_SIZE 0x21a8, CXT_SIZE 0x21a0) are not part of the kernel's capture; it reads them once at
+engine set-up (`gt/intel_engine_cs.c`, section 10). The kernel also copies the guilty batch, the ring contents and the context image into the report.
+
 ## 15. Power, clocks, thermal, reset
 
 ### Reset
@@ -1394,8 +1615,27 @@ Registers: GEN6_GDRST (0x941c). Bits: 0 full GT, 1 render, 2 media (video engine
    after it).
 5. Single-engine reset resets only that engine's registers; re-run the ring bring-up and the engine workarounds.
 
-Hang detection is left to the driver: a request not completed within a timeout, with RING_ACTHD not advancing, is the usual test.
-An engine stuck with RING_CTL bit 11 (RING_WAIT) set can be kicked by writing RING_CTL back with that bit set.
+Hang detection is left to the driver: the hardware raises no "hang" interrupt. An engine stuck with RING_CTL bit 11 (RING_WAIT) set
+can be kicked by writing RING_CTL back with that bit set. The policy Linux uses on Gen7 (`gt/intel_engine_heartbeat.c`,
+`gt/intel_reset.c`, `gt/intel_ring_submission.c`, `i915_gpu_error.c`), a reasonable model to copy:
+
+1. **Heartbeat.** Every engine has a heartbeat interval, 2500 ms by default (`heartbeat_interval_ms` in the engine's sysfs
+   directory; 0 turns hang detection off). When the engine is busy, the kernel submits a minimum-priority request from its own
+   kernel context every interval. Ring submission has no scheduler, so that request simply queues behind the work.
+2. **Declaring a hang.** If the previous heartbeat request has still not completed when the next interval expires, the engine is
+   declared hung and an engine reset with error capture follows. If the kernel cannot even take the lock of its own timeline twice
+   in a row, it reports "no heartbeat" and resets the same way.
+3. **Reset.** Try a single-engine reset (GEN6_GDRST engine bit); fall back to a full GT reset if that fails. Stopping a ring before
+   reset waits up to 100 ms ("stop timeout").
+4. **Blame.** On the hung engine the first request that has not completed is guilty. Its fence completes with -EIO, the commands of
+   its payload in the ring are overwritten with MI_NOOP (the breadcrumb at its end is kept, so the request still signals), and
+   RING_HEAD restarts at the beginning of that request. Every later request on the engine is innocent: it gets -EAGAIN internally and
+   is replayed unchanged.
+5. **Banning.** A guilty context's hang count goes up. The context is banned (all its future submissions fail) if it is marked
+   non-recoverable, or if this hang is its third within 120 seconds (the kernel keeps the times of the two previous hangs and bans
+   when the older of them is less than 120 s ago). A context created as not bannable is exempt. Repeated bans also
+   count against the client (file descriptor).
+6. **Capture.** The error state above is recorded once per reset and kept until user space reads and clears it.
 
 ### RC6 (render standby), Ivy Bridge and Haswell
 
@@ -1505,6 +1745,13 @@ Registers saved and restored (restore in this order; plain 32-bit writes except 
 | 0x182064 | VLV_GUNIT_CLOCK_GATE2 | |
 
 The meaning of most of these registers is not given in the sources; they are saved and restored as opaque values.
+
+Punit power gates for the GT: the Punit's power-gate registers (PUNIT_REG_PWRGT_CTRL 0x60 and PUNIT_REG_PWRGT_STATUS 0x61, two bits
+per island: 0 power on, 1 clock gated, 2 reset, 3 power gated) number the render island 0 and the media island 1
+(`include/drm/intel/vlv_iosf_sb_regs.h`). i915 never writes those two islands: the GT wells go down and up on their own with RC6 and
+forcewake, and the driver only observes them through VLV_GTLC_PW_STATUS bits 7 (render) and 5 (media) as in the suspend sequence
+above. A driver should do the same and leave islands 0 and 1 alone. The display islands of the same registers (3 display, 5 and up
+the DPIO PHY lanes) and their sequence are in [DisplayLegacy.md](DisplayLegacy.md) section 7.7.
 
 ### Bay Trail clocks
 
@@ -1625,8 +1872,10 @@ Sequence:
    disable bit, bit 7, of GEN6_UCGCTL1 (0x9400).
 3. Write the counter configuration: a list of (register, value) pairs chosen by the tool that wants the counters, restricted to
    the "mux" ranges 0x9800-0x9888, 0x91b8-0x91cc, 0xe180, 0x9e80-0x9ea4, 0x9ec0 and 0x25100-0x2ff90 and to the trigger and
-   event-counter ranges of the table. The kernel emits it as MI_LOAD_REGISTER_IMM commands on the render engine. The configurations
-   themselves (which values select which counters) are not in the sources read.
+   event-counter ranges of the table. The kernel emits it as MI_LOAD_REGISTER_IMM commands on the render engine. The six Haswell
+   metric sets of Mesa (`src/intel/perf/oa-hsw.xml`: RenderBasic, ComputeBasic, ComputeExtended, MemoryReads, MemoryWrites,
+   SamplerBalance), each a NOA list and an OA list of register writes plus the equations that turn the A45_B8_C8 report (format 5)
+   into named counters, are in [Gen7IvyBridgeHaswell.PerfCounters.md](Gen7IvyBridgeHaswell.PerfCounters.md).
 4. Buffer pointers: GEN7_OASTATUS2 = buffer address | bit 0 (head); GEN7_OABUFFER = buffer address; GEN7_OASTATUS1 = buffer
    address | (7 << 3) (tail and size).
 5. GEN7_OACONTROL = context address (per-context mode only) | (exponent << 6) | bit 5 (if periodic) | (format << 2) | bit 1 (per-context
@@ -1638,6 +1887,24 @@ Sequence:
    Bit 0 (report lost) stays set once raised, so remember that it was seen and ignore it until the next re-enable.
 8. Disable: GEN7_OACONTROL = 0, wait until bit 0 reads 0 (timeout 50 ms); restore the clock gates of step 2 and clear
    GDT_CHICKEN_BITS bit 7.
+
+### Software counters (the i915 PMU), all three chips
+
+Besides the OA unit, Linux exports counters that it computes by sampling registers (`i915_pmu.c`); a driver that wants the same
+"engine busy" and "frequency" figures can copy the method:
+
+1. A timer samples every 5 ms (200 Hz) while any counter is open and the GT is awake.
+2. Per engine: RING_CTL reads 0 when the engine is idle (no ring); otherwise RING_CTL bit 11 (RING_WAIT) counts the period as
+   "wait" and bit 10 (waiting on a semaphore) as "sema"; the period counts as "busy" when the engine is waiting or RING_MI_MODE bit 9
+   (MODE_IDLE) is clear. The three counters accumulate sample periods in nanoseconds.
+3. Gen7 quirk: two CPUs reading registers in the same 64-byte cache line of the register BAR at the same time can hang the machine,
+   so the sampler takes the same lock as all other register access (the uncore lock) around its reads.
+4. Other counters: actual frequency (the CAGF field of the RPS status register, read without taking forcewake; when the GT is
+   asleep the last requested frequency is reported instead), requested frequency, the number of GPU interrupts, RC6 residency (the
+   sum of the RC6, RC6p and RC6pp residency counters, section 15, made monotonic across the counters' wrap and across suspend), and
+   the time the GT has been awake.
+5. Counter identifiers (perf `config`): an engine counter is `class << 12 | instance << 4 | sample` (sample 0 busy, 1 wait, 2 sema);
+   the other counters are numbered after the engine range; bits 63:60 carry the GT number (0 on these chips).
 
 ### Thermal
 
@@ -1696,6 +1963,14 @@ Command-stream and driver-behaviour quirks (all detailed where they apply):
 | Bay Trail | GGTT not coherent: flush register write after entry updates; snooped PTE bit for CPU-shared pages | 6, 9 |
 | Bay Trail | Punit sideband needs CPU C-states limited during a transaction | 6 |
 | Ivy Bridge | device 0x016a with subsystem 0x152d:0x8990 has no display | 1 |
+| all Gen7 | concurrent register reads by several CPUs within one 64-byte line of the register BAR can hang the machine: serialize register access | 15 (software counters) |
+| all Gen7 | Linux's fault-register accessor swaps the blitter and VEBOX addresses; read all four by address | 5 |
+| all Gen7 | BCS_SWCTRL (Y-tiled blits) is not context-saved: set and reset inside one batch, idle the blitter with MI_FLUSH_DW first | 13 |
+| all Gen7 | blitter copy with the same source and destination object is followed by a dummy XY_SETUP_CLIP_BLT | 13 |
+| Ivy Bridge | every JPEG decode must be preceded by a one-macroblock AVC decode in the same batch | 13, [Video](Gen7IvyBridgeHaswell.Video.md) section 6 |
+| all Gen7 | an AVC picture whose first slice does not start at macroblock 0 needs a phantom slice; never bind an AVC slice's references when no reference surface exists | [Video](Gen7IvyBridgeHaswell.Video.md) sections 1 and 3 |
+| Haswell | MFX commands change length at stepping B0 (PCI revision 2) | [Video](Gen7IvyBridgeHaswell.Video.md) section 1 |
+| all Gen7 | relocated batches are placed at or above 256 KiB of the address space | 10 |
 
 ## 17. Kernel-to-user interface
 
@@ -1706,7 +1981,8 @@ The interface is the generic one of [MemoryAndSubmission.md](MemoryAndSubmission
   device.
 - **Engine selection.** Render, video (BSD), blitter and, on Haswell, video enhancement, chosen per submission.
 - **Privileged batches.** A "secure" submission flag, restricted to the display server or root, starts the batch without the
-  non-secure bit.
+  non-secure bit. Every other batch goes through the command parser's shadow copy and trampoline (section 10): a batch the parser
+  rejects for policy reasons still runs, unprivileged.
 - **Command parser version.** A parameter query returns the parser version (0 when batches are not scanned). Mesa's Vulkan driver
   refuses to start on Gen7 when the query fails; it needs version 4 to program L3 atomics on Haswell and version 5 for indirect
   compute dispatch. The whitelist of section 10 is therefore part of the interface contract.
@@ -1715,7 +1991,13 @@ The interface is the generic one of [MemoryAndSubmission.md](MemoryAndSubmission
 - **Context creation.** Each context owns a render context image (section 10) and may own a PPGTT; a "no error capture / bannable"
   policy and reset statistics apply as on other generations.
 - **L3 parity.** An event to user space on a parity error (slice, row, bank, sub-bank) and a per-slice 128-byte remap table that an
-  administrator can read and write (the kernel exposes it as a binary sysfs file).
+  administrator can read and write (the kernel exposes it as the binary sysfs files `l3_parity` and `l3_parity_slice_1`; the table
+  format is in section 14).
+- **Resource streamer.** Not offered: the parameter reports 0 and the execbuffer flag is refused (section 11).
+- **Hang reporting.** Per-engine heartbeat interval and stop timeout in sysfs, a per-context "bannable" and "recoverable" policy, the
+  error state as a readable file (section 15).
+- **Software counters.** The i915 PMU (perf events for engine busy/wait/semaphore time, frequencies, interrupts and RC6 residency,
+  section 15) and, on Haswell, the OA stream with the metric sets of the PerfCounters companion.
 - **Parameters user space reads:** device ID and revision, whether the LLC is shared (Ivy Bridge, Haswell: yes; Bay Trail: no),
   aliasing-PPGTT presence, the number of fences, sub-slice and EU totals, the timestamp frequency (12.5 MHz), and the GT frequency
   limits (as sysfs values in MHz).
@@ -1751,40 +2033,94 @@ The interface is the generic one of [MemoryAndSubmission.md](MemoryAndSubmission
     per-stage state from the Commands companion. Test: the golden-state batch draws its rectangle into a bound render target; then a
     textured triangle. Then depth with HiZ (clear, draw, resolve, sample), then fast colour clear and resolve, then multisampling
     with MCS.
-19. Blitter fills and copies; compute dispatch; stream output; queries.
+19. Blitter fills and copies (section 13 rules, BCS_SWCTRL for Y tiling); compute dispatch; stream output; queries. Test: fill and
+    copy rectangles in linear, X- and Y-tiled surfaces and compare with a CPU copy.
+    - Video decode on the BSD engine ([Video](Gen7IvyBridgeHaswell.Video.md) sections 1 to 6): MPEG-2 first (simplest), then AVC with
+      the phantom slice and direct-MV buffers, VC-1 with the bitplane buffer, JPEG with the Ivy Bridge workaround. Test: decode
+      conformance streams and compare the output planes with a software decoder: bit for bit for AVC (its decoding process is
+      exactly specified), within the standards' inverse-transform tolerance for MPEG-2, VC-1 and JPEG.
+    - Video encode ([Video](Gen7IvyBridgeHaswell.Video.md) section 7): VME kernels on the render engine, PAK on the BSD engine, coded
+      size by end marker. Test: the coded stream decodes with a software decoder.
+    - VEBOX on Haswell ([Video](Gen7IvyBridgeHaswell.Video.md) sections 8 and 9): first a CSC-only format conversion, then denoise and
+      deinterlace with the STMM pair. Test: NV12 to RGBA conversion matches the BT.601 formula within rounding.
+    - Hang detection and recovery: heartbeat timer, engine reset, guilty-request blanking and replay, context banning (section 15).
+      Test: a batch that waits forever on a semaphore is reset within two heartbeat intervals and later requests still complete.
 20. Suspend/resume: save nothing on the GT side except by switching the render engine to the default context; on resume repeat
     initialization and rewrite the fence registers. Bay Trail: the wake-control handshake and the register save list of section 15.
-21. Optional: fences for CPU access to tiled buffers through the aperture; the Haswell observation unit.
+21. Optional: fences for CPU access to tiled buffers through the aperture; the Haswell observation unit with the metric sets of
+    [Gen7IvyBridgeHaswell.PerfCounters.md](Gen7IvyBridgeHaswell.PerfCounters.md) (test: RenderBasic's GpuTime over a 1-second
+    window reads about 10^9 ns and GpuCoreClocks / GpuTime matches the requested frequency); the software engine-busy counters.
 
 ## 19. Open gaps
 
-- Nothing in this document was verified on hardware.
-- The internal layout of the render logical context image is not documented (the driver only needs its size, but error decoding
-  and state inspection would need the layout).
-- The meaning of the L3 remap table entries (GEN7_L3LOG) is not in the sources read.
-- Fault register addresses per engine: the kernel's named constants (blitter 0x4294, video enhancement 0x4394) and its
-  class-indexed accessor (the reverse) disagree; section 5 follows the named constants. Which one the hardware implements was not
-  checked.
-- Bay Trail: the registers saved across S0ix are listed with their offsets but most of their contents are undocumented in the
-  sources. Bay Trail power-gate control through the Punit (display and media wells) is left to the display document.
-- Video: only the MFX command layouts are given. Decode and encode sequencing, scratch buffer sizing, VEBOX command layouts and VEBOX
-  state are not covered; the reference trees read contain no codec driver.
-- Haswell observation unit: the register protocol is in section 15, but the counter configurations (the register/value lists
-  that select which signals each A, B and C counter counts, and the equations that turn raw counters into metrics) are generated
-  from data files that were not read (`src/intel/perf/` in Mesa). The kernel's software PMU is not covered.
-- Hang detection policy, error-state capture format and the heartbeat mechanism are described only as a register list.
-- The generic aperture and fence policy (when to take or steal a fence) is deferred to MemoryAndSubmission.md (the Gen7 fence
-  register format is in section 9); display, FBC, PSR, panel power, Haswell power wells and PC8 are deferred to DisplayLegacy.md.
-- Haswell PPGTT entries share bit 11 between physical address bit 39 and cache-control bit 3 (section 9); which one the hardware
-  honours for a page above 512 GiB was not established (unverified).
-- HiZ and MCS: the operations and their rectangles are described in section 11, but the bit-level contents of the HiZ buffer and
-  of the multisample MCS (which values mean "clear" or "unresolved") are not in the sources read; a driver only ever lets the hardware
-  write them. The chroma-key column of the format table and the formats' channel layouts are not in the Formats companion.
-- Haswell resource streamer (hardware binding tables, gather constants) is listed in the Commands companion but its programming model
-  is not described.
-- In the Registers companion, the script that groups fields under registers can attach a field to a neighbouring register; the main
-  document's field lists take precedence.
-- Blitter commands are not in the Gen7 description files; section 13 refers to the Gen4/Gen5 layouts and marks their validity on
-  Gen7 as unverified.
-- The kernel's execbuffer-time handling specific to Gen7 (relocation processing with the parser's shadow batch, the secure-batch GGTT
-  binding) is summarized, not specified.
+Gaps that no source read answers. Each says what is unknown, what was searched, and the experiment that would settle it. They are
+grouped by what closing them would take.
+
+### Not needed by a driver (hardware internals)
+
+A driver works without these; they are listed so that nobody searches again.
+
+- **Render context image layout.** Only the size is known (section 10); the driver allocates the image and lets the hardware save
+  and restore it as an opaque block. Searched: Linux (`gt/`, `gvt/`, which supports Broadwell and later only), IGT
+  (`gem_ctx_isolation` lists which registers are context-saved, with Gen8+ masks, not where), Mesa, mesa-amber, intel-vaapi-driver.
+  Experiment: create two contexts, load distinct known values into each context-saved register with MI_LOAD_REGISTER_IMM, switch
+  away so the image is saved, dump both images from the GGTT and locate each value; repeat with 3DSTATE packets to map the state
+  section.
+- **HiZ buffer contents.** How the 16 bytes per 8 x 4 block encode depth ranges is not in any source (Mesa, mesa-amber, IGT only
+  allocate it and run the hardware operations). Experiment: fast-clear a depth buffer with known values, draw known planes, dump the
+  HiZ buffer and correlate.
+- **MCS bit assignment per sample.** The meanings of 0 and all-ones, which are what software needs, are known (section 11); which
+  bits hold which sample's slice is not, and the sampler decodes it itself. Searched: Mesa `blorp`, `isl` (including `docs/isl`),
+  the compiler's MCS lowering, mesa-amber, IGT. Experiment: render a 4x or 8x surface where each sample gets a distinct colour via
+  the sample mask, dump the MCS and the slices.
+- **Bay Trail S0ix registers.** The list and the save/restore order are known (section 15); the meaning of most of the saved
+  registers is not, and the driver saves and restores them as opaque values. Searched: Linux (`vlv_suspend.c`, `i915_reg.h`), IGT,
+  intel-vaapi-driver; the Bay Trail datasheets were not reachable.
+- **Haswell resource streamer programming model.** The commands are known (section 11); the order of operations against the
+  command streamer, pool sizing, the unit and base of BINDING_TABLE_EDIT_ENTRY's surface state pointer, and what the context image
+  holds are not. A driver does not need it: Linux refuses the feature (I915_PARAM_HAS_RESOURCE_STREAMER reports 0) and binding
+  tables and push constants work the ordinary way. Searched: mainline Mesa (only the description file), mesa-amber and the
+  mesa-19.3 tree (the i965 hardware binding-table code was removed before both), Linux. The i965 patches that used it (mesa-dev
+  list, 2013 to 2015) exist but could not be fetched from this environment. Experiment: run the streamer with a privileged batch and
+  check the binding tables it writes into the pool.
+- **VEBOX tables beyond the driver's defaults.** Field meanings and units of the DN/DI, STD/STE, ACE and TCC parameters, the gamut
+  and vertex tables, and the statistics output layout ([Video](Gen7IvyBridgeHaswell.Video.md) section 10). A driver can run the
+  engine with the VA driver's defaults (denoise, deinterlace, colour conversion and ProcAmp, whose fields are documented, all work
+  with them). Searched: intel-vaapi-driver (defaults only), intel-media-driver (no Haswell support). Experiment: vary one field at a
+  time on a test image and measure the output.
+- **Cause of the Ivy Bridge JPEG workaround.** The required sequence is fully given ([Video](Gen7IvyBridgeHaswell.Video.md) section
+  6); only the reason is unknown.
+- **L3 rows above 2047 and banks above 3.** The remap table cannot express them (section 14); whether the hardware has such rows on
+  GT2 parts is not in IGT or Linux. A driver can only report such a parity error, which is what Linux does. Experiment: inject
+  parity errors at increasing rows on a Haswell GT2 and read the reported row width.
+
+### No public source
+
+- **Bay Trail video engine differences.** The VA driver gives Bay Trail the Ivy Bridge code paths and never tests its Bay Trail
+  flag; whether a difference exists is not in any source read ([Video](Gen7IvyBridgeHaswell.Video.md) section 10). A driver
+  that uses the Ivy Bridge sequences on Bay Trail matches the only public driver.
+
+### Documentation tooling
+
+- **Registers companion grouping.** The script that produced [Gen7IvyBridgeHaswell.Registers.md](Gen7IvyBridgeHaswell.Registers.md)
+  can list a field under a neighbouring register (the companion's header names the known cases); the main document's field lists
+  take precedence. Fixing it needs the generator to group by the headers' indentation rather than by position. This is a defect of
+  the companion, not a hardware unknown.
+
+### Needs a hardware test
+
+Documented behaviour that only hardware can confirm:
+
+- Everything in this document and its companions: nothing has been run on an Ivy Bridge, Bay Trail or Haswell machine.
+- Fault register addresses: mesa-amber's description files give the blitter at 0x4294 and the VEBOX at 0x4394, Linux's accessor
+  the reverse (section 5). Test: cause a blitter page fault (a blit to an unmapped PPGTT address) and see which register latches it.
+- Haswell PPGTT bit 11: address bit 39 (the kernel's encoding) or cache-control bit 3 (IGT's decoding) (section 9). Test: map a page
+  with cache value 8 and a physical address below 512 GiB through the PPGTT, access it, and check whether the access lands at the
+  page or 512 GiB above it (or faults); or, on a machine with memory above 512 GiB, map such a page with the 0x7f0 encoding.
+- The resource streamer's unavailability under the command parser (section 11): whether MI_RS_CONTROL in an unprivileged batch is
+  ignored or faults.
+- The VEBOX field widths inferred from the driver's shifts ([Video](Gen7IvyBridgeHaswell.Video.md) section 9), including the width
+  of VEB_STATE's state surface control field.
+- The JPEG_HUFF_TABLE_STATE length: 53 dwords (the VA driver, and the field placement of Mesa's description file) against the
+  description file's stated 831 ([Video](Gen7IvyBridgeHaswell.Video.md) section 6).
+- The Gen7 concurrent-MMIO hang (section 15): which access patterns trigger it.

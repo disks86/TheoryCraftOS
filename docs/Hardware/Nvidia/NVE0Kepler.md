@@ -26,6 +26,8 @@ Companion files:
 | [NVE0Kepler.Methods3D.md](NVE0Kepler.Methods3D.md) | KEPLER_A (0xa097) methods, KEPLER_B (0xa197) differences |
 | [NVE0Kepler.MethodsOther.md](NVE0Kepler.MethodsOther.md) | GPFIFO host methods (0xa06f/0xa16f), compute (0xa0c0/0xa1c0), inline-to-memory (0xa040/0xa140), copy (0xa0b5), QMD layout |
 | [NVE0Kepler.PciIds.md](NVE0Kepler.PciIds.md) | PCI device IDs and product names |
+| [NVE0Kepler.Video.md](NVE0Kepler.Video.md) | Video engines (MSVLD, MSPDEC, MSPPP, MSENC) and the VP5 decode protocol: firmware interface, picture-parameter structures, submission order |
+| [NVE0Kepler.MemoryReclock.md](NVE0Kepler.MemoryReclock.md) | GDDR5 and DDR3 memory reclock: VBIOS inputs, PLL calculation, mode registers, the full MEMX script in order |
 
 ## 1. Scope and identification
 
@@ -36,7 +38,7 @@ Companion files:
 | GK104 | 0x0e4 | NVE4 | KEPLER_A 0xa097 | KEPLER_COMPUTE_A 0xa0c0 | 0xa06f | 4096 channels, no TSG in runlist |
 | GK106 | 0x0e6 | NVE6 | KEPLER_A 0xa097 | KEPLER_COMPUTE_A 0xa0c0 | 0xa06f | as GK104 |
 | GK107 | 0x0e7 | NVE7 | KEPLER_A 0xa097 | KEPLER_COMPUTE_A 0xa0c0 | 0xa06f | as GK104 |
-| GK20A | 0x0ea | NVEA | KEPLER_C 0xa297 (unverified) | | | Tegra K1, see [Tegra.md](Tegra.md); not covered here |
+| GK20A | 0x0ea | NVEA | KEPLER_C 0xa297 (envytools `docs/hw/graph/intro.rst`: GK20A only) | KEPLER_COMPUTE_A 0xa0c0 (envytools) | | Tegra K1, see [Tegra.md](Tegra.md); not covered here |
 | GK110 | 0x0f0 | NVF0 | KEPLER_B 0xa197 | KEPLER_COMPUTE_B 0xa1c0 | 0xa16f | TSG runlist entries, 2 PPCs per GPC |
 | GK110B | 0x0f1 | NVF1 | KEPLER_B 0xa197 | KEPLER_COMPUTE_B 0xa1c0 | 0xa16f | own GR init list and token limit |
 | GK208B | 0x106 | NV106 | KEPLER_B 0xa197 | KEPLER_COMPUTE_B 0xa1c0 | 0xa06f | as GK208 |
@@ -119,6 +121,27 @@ Mesa (commit 3a97c266):
 - `src/nouveau/vulkan/nvk_physical_device.c`, `nvk_device.c`, `nvk_shader.c`, `nvk_cmd_draw.c`, `nvk_image.c`
 - `src/nouveau/nil/tiling.rs`
 
+Other sources (each fact from them names its source where it is used):
+
+- envytools (`envytools/rnndb` and `envytools/docs/hw`): `rnndb/fifo/gf100_pfifo.xml` (PBDMA, semaphore state), `rnndb/bus/ptimer.xml`
+  and `docs/hw/bus/ptimer.rst` (PTIMER clock source), `docs/hw/bus/pmc.rst` (0x000260), `rnndb/bus/pci.xml` (config 0x41c,
+  0x08c040, 0x08c1c0), `rnndb/display/g80_pdisplay.xml` (HDMI block at 0x690000), `rnndb/pm/ptherm.xml` (thermal interrupts
+  and slowdown), `rnndb/memory/gf100_pbfb.xml` and `nv_pfb.xml` (PBFB register names), `docs/hw/fifo/puller.rst` (semaphore
+  acquire conditions), `docs/hw/graph/intro.rst` (class lists per chip), `docs/hw/vdec/pvenc.rst` and
+  `docs/nvrm/rnndb/nvrm_object.xml` (MSENC), `docs/hw/pciid.rst` (PCI ID ranges). envytools is reverse-engineered like nouveau;
+  where it and an NVIDIA header disagree, the NVIDIA header is followed.
+- NVIDIA nvgpu (the Tegra GPU driver, `drivers/gpu/nvgpu`): register headers `include/nvgpu/hw/gk20a/hw_pbdma_gk20a.h`,
+  `hw_ram_gk20a.h`, `hw_gmmu_gk20a.h`, `hw_ctxsw_prog_gk20a.h`, `hw_gr_gk20a.h`, `hw_bus_gk20a.h`, and
+  `include/nvgpu/hw/gp106/hw_xp_gp106.h`, `hw_xve_gp106.h`; code `gk20a/fifo_gk20a.c`, `gk20a/gr_gk20a.c`, `gk20a/gk20a.c`,
+  `common/fifo/channel.c`, `common/xve/xve_gp106.c`, `os/linux/module.c`. GK20A is the Tegra K1 Kepler GPU, so its headers
+  describe the same PFIFO, MMU, RAMIN and context-switch formats as the discrete Kepler chips.
+- NVIDIA open-gpu-doc (`nvidia-open-gpu-doc`): `manuals/volta/gv100/dev_ram.ref.txt`, `dev_pbdma.ref.txt`, `dev_nv_xve3g_fn0.ref.txt`, `manuals/turing/tu104/dev_ram.ref.txt`
+  (later-generation definitions of the same fields, used where the Kepler headers give only positions), and the VBIOS
+  specifications "Memory Clock Table" and "Memory Tweak Table".
+- NVIDIA open-gpu-kernel-modules: `src/common/inc/swref/published/kepler/gk104/dev_timer.h`,
+  `src/common/inc/swref/published/turing/tu102/dev_nv_xve.h`, and `src/common/unix/nvidia-3d/src/nvidia-3d-kepler.c`,
+  `nvidia-3d-init.c` (version 535.113.01; SET_SPA_VERSION).
+
 ## 3. Hardware overview
 
 ```
@@ -191,7 +214,7 @@ are write-one-to-clear, "RO" read-only. Fields not listed are reserved or unknow
 | 0x000640 + leaf*4 | INTR_MASK(leaf) | RW | per-source enable of a leaf (same bit layout as INTR) |
 | 0x000200 | ENABLE | RW | engine enable/reset bits, section 15.6. Write 0xffffffff at init |
 | 0x000204 | PBDMA_ENABLE | RW | one bit per PBDMA; write 0xffffffff then read back to count PBDMAs |
-| 0x000260 | UNK260 | RW | write 0 before uploading falcon code into PGRAPH or PMU, 1 afterwards (exact function unverified) |
+| 0x000260 | UNK260 | RW | write 0 before uploading falcon code into PGRAPH or PMU, 1 afterwards. envytools (`docs/hw/bus/pmc.rst`) lists 0x260 as the first of six single-bit registers (0x260-0x274, Fermi and later) that it associates with the PFIFO engines, with no further meaning; the function is still unknown (section 19) |
 
 Table 5.1a, PMC interrupt bits (gk104; GK208 uses the same bit positions through gk20a MC, see section 14.1):
 
@@ -220,12 +243,25 @@ Table 5.1a, PMC interrupt bits (gk104; GK208 uses the same bit positions through
 | 0x001714 | BAR2_INST | RW | section 4 |
 | 0x009100 | PTIMER_INTR_0 | W1C | bit 0 alarm |
 | 0x009140 | PTIMER_INTR_EN_0 | RW | bit 0 alarm |
-| 0x009200 | PTIMER_NUMERATOR | RW | timer rate numerator |
-| 0x009210 | PTIMER_DENOMINATOR | RW | timer rate denominator |
-| 0x009220 | PTIMER input multiplier | RW | written as (multiplier - 1) by the nv41 timer setup, 7.4 step 1 (meaning unverified beyond that) |
-| 0x009400 | PTIMER_TIME_0 | RW | nanoseconds, low 32 bits |
-| 0x009410 | PTIMER_TIME_1 | RW | nanoseconds, high 32 bits. Read HI, LO, HI again and retry if HI changed |
-| 0x009420 | PTIMER_ALARM_0 | RW | alarm time (low 32 bits) |
+| 0x009200 | PTIMER_NUMERATOR | RW | bits 15:0; envytools calls it CLOCK_DIV |
+| 0x009210 | PTIMER_DENOMINATOR | RW | bits 15:0; envytools calls it CLOCK_MUL. The counter advances by 32 every tick, and ticks come at source * DENOMINATOR / NUMERATOR; DENOMINATOR must not exceed NUMERATOR, 0 stops the timer |
+| 0x009220 | PTIMER_CLOCK_SOURCE | RW | table 5.2a |
+| 0x009400 | PTIMER_TIME_0 | RW | bits 31:5 nanoseconds bits 31:5 (bits 4:0 read 0) |
+| 0x009410 | PTIMER_TIME_1 | RW | bits 28:0 nanoseconds bits 60:32. Read HI, LO, HI again and retry if HI changed |
+| 0x009420 | PTIMER_ALARM_0 | RW | alarm time, bits 31:5 (low 32 bits of the time) |
+
+Table 5.2a, PTIMER_CLOCK_SOURCE (0x009220), from envytools (`rnndb/bus/ptimer.xml`, `docs/hw/bus/ptimer.rst`):
+
+| Bits | Field | Meaning |
+|---|---|---|
+| 7:0 | INTERNAL_MUL | the internal source is the crystal times (INTERNAL_MUL + 1) / (INTERNAL_DIV + 1); a counter, not a PLL, so it cannot run faster than the PTIMER logic clock |
+| 12:8 | INTERNAL_DIV | ptimer.rst gives bits 11:8, the XML 12:8; the nv41 setup writes 0 here |
+| 16 | SELECT | 0 internal source (above), 1 external TCLK input |
+
+The nv41 setup (section 7.4) writes m - 1 into INTERNAL_MUL with DIV = 0 and SELECT = 0, so the source is crystal * m. Field
+widths of TIME_0/TIME_1/ALARM_0 and the 0x009100/0x009140 alarm bit are confirmed by NVIDIA's published Kepler header
+`src/common/inc/swref/published/kepler/gk104/dev_timer.h` (nvidia-open-gpu-kernel-modules); the time is a 56-bit counter in
+bits 60:5.
 
 ### 5.3 PTOP (device information)
 
@@ -314,13 +350,41 @@ PBDMA registers (base 0x040000 + pbdma*0x2000):
 |---|---|---|
 | +0x0c0 | METHOD0 | faulting method: bits 18:16 subchannel, bits 13:2 method address (mask 0x3ffc). Write 0x80600008 after handling an interrupt (resets the method slot to a NOP) |
 | +0x0c4 | DATA0 | data of the faulting method |
-| +0x108 | INTR_0 | W1C, table 14.3b |
+| +0x108 | INTR_0 | W1C, bit names in section 14.3 (PBDMA) |
 | +0x10c | INTR_EN_0 | 0xfffffeff at init |
 | +0x120 | CHANNEL | bits 11:0 channel ID being processed |
-| +0x12c | (timeout) | GK208 writes 0x000f4240 (1000000) at init; meaning unverified (a timeout in clock cycles is likely) |
-| +0x13c | (control) | clear bits 0x10000100 at init (meaning unverified) |
-| +0x148 | INTR_1 (HCE) | W1C, 0xffffffff at init; table 14.3c |
+| +0x12c | TIMEOUT | bits 31:0 PERIOD. GK208 (Linux) writes 0x000f4240 (1000000) at init; nvgpu's GK20A init writes the maximum 0xffffffff. NVIDIA's Volta `dev_pbdma.ref.txt` (nvidia-open-gpu-doc), same offset and field: the period is in microseconds (reset value 0x10000 there), not context-switched, and bounds the PBDMA's memory request/acknowledge/read-data waits (GPFIFO fetch, method fetch) and its connection to the LB; it does not time semaphore acquires (those use ACQUIRE). So the Linux GK208 value is 1 s. Kepler use of the same unit: section 19, hardware tests |
+| +0x13c | INTR_STALL | same bit layout as INTR_0: a set bit makes that INTR_0 source halt (stall) the PBDMA until the interrupt is cleared; a clear bit lets the PBDMA keep running while the interrupt is pending (NVIDIA's Volta `dev_pbdma.ref.txt`, same offset; envytools names it INTR_HALT_MASK). The Volta manual says all bits are set by default. Linux clears bits 0x10000100 (LBREQ, bit 8, and bit 28) at init; nvgpu clears LBREQ and also uses the result as INTR_EN_0 |
+| +0x140 | INTR_STALL_1 | same for INTR_1; bit 0 HCE_ILLEGAL_OP. nvgpu writes INTR_STALL_1 without HCE_ILLEGAL_OP into INTR_EN_1 |
+| +0x148 | INTR_1 (HCE) | W1C, 0xffffffff at init; bits in section 14.3 (PBDMA step 5) |
 | +0x14c | INTR_EN_1 | 0xffffffff at init |
+
+Further PBDMA registers named by NVIDIA's `hw_pbdma_gk20a.h` (nvgpu); they hold the state of the channel being processed and are
+loaded from and saved to RAMFC (section 10.2) on a channel switch, so a driver normally only reads them for debugging:
+
+| Offset | Name | Fields |
+|---|---|---|
+| +0x000 | GP_PUT | GPFIFO put index |
+| +0x008 / +0x00c | USERD / USERD_HI | USERD address of the channel |
+| +0x010 | SIGNATURE | RAMFC signature |
+| +0x014 | GP_GET | GPFIFO get index |
+| +0x018 / +0x01c | GET / GET_HI | push-buffer get address |
+| +0x030 | ACQUIRE | semaphore acquire retry and timeout: bits 6:0 retry mantissa, bits 10:7 retry exponent (nvgpu GK20A writes 2 and 2 at these positions; the widths are from NVIDIA's Volta `dev_pbdma.ref.txt`), bits 14:11 timeout exponent, bits 30:15 timeout mantissa, bit 31 timeout enable. Volta manual: retry wait = MAN * 2^EXP host-clock cycles; acquire timeout = 1024 ns * MAN * 2^EXP, raising the PBDMA ACQUIRE interrupt (INTR_0 bit 26) |
+| +0x048 / +0x04c | GP_BASE / GP_BASE_HI | GPFIFO base; HI bits 7:0 address bits 39:32, bits 20:16 = log2 of the entry count |
+| +0x050 | GP_FETCH | GPFIFO fetch index |
+| +0x054 / +0x058 | PB_FETCH / PB_FETCH_HI | push-buffer fetch address |
+| +0x05c / +0x060 | PUT / PUT_HI | push-buffer put address |
+| +0x084 | PB_HEADER | current method header |
+| +0x094 | SUBDEVICE | subdevice mask state |
+| +0x09c | FORMATS | |
+| +0x0a4 / +0x0a8 | SYNCPOINTA / B | Tegra syncpoint operations (unused on discrete chips) |
+| +0x0ac | TARGET | target engine |
+| +0x0e4 | HCE_CTRL | bit 5 = privileged channel (needed for some host methods) |
+| +0x100 | STATUS | |
+| +0x110 / +0x114 / +0x118 | GP_SHADOW_0 / GP_SHADOW_1 / HDR_SHADOW | copies of the current GPFIFO entry and method header |
+| +0x120 | CHANNEL | channel ID (bits 11:0) |
+
+envytools (`rnndb/fifo/gf100_pfifo.xml`) calls +0x12c UNK12C and +0x13c INTR_HALT_MASK; nvgpu's names are used above.
 
 ### 5.5 PGRAPH
 
@@ -485,8 +549,8 @@ routing word (B+0x01c); the exact meaning of each bit follows the falcon interru
 | 0x122318, 0x12231c, 0x122310, 0x122348, 0x1223b0, 0x122358 | PRIV ring timing values at init (section 7.3) |
 | 0x122634 | fuse access control for the speedo read (section 15.2) |
 | 0x088000-0x088fff | PCI configuration space mirror (0x088000 + config offset) |
-| 0x08c040 | PCIe link speed change: bits 19:18 target speed (0 = 8.0 GT/s, 1 = 5.0, 2 = 2.5); then set bit 0 to start the change |
-| 0x08c1c0 | PCIe speed capability: bit 2 set when the gen-2/3 speed controls exist; bits 17:16 advertised cap speed (1 = 2.5, 2 = 5.0, 3 = 8.0 GT/s); bits 21:20 maximum supported speed (0 = 8.0, 1 = 5.0, 2 = 2.5 GT/s) |
+| 0x08c040 | PCIe link control (envytools PPCI_2 CONFIG_LINK, GK104 and later; NVIDIA's GP106 `hw_xp_gp106.h` in nvgpu calls it XP_PL_LINK_CONFIG): bits 3:0 LTSSM_DIRECTIVE (0 normal operation, 1 change speed), bit 4 LTSSM_STATUS (0 idle, 1 active), bits 19:18 target speed (0 = 8.0 GT/s, 1 = 5.0, 2 = 2.5), bits 22:20 target width (nvgpu GP106: 0 x16, 4 x8, 5 x4, 6 x2, 7 x1). Section 15.1a |
+| 0x08c1c0 | PCIe speed capability (envytools UNK1C0: PCIE_V2_SUPPORTED, LNK_CAP_SPEED, SYSTEM_MAX_SPEED): bit 2 set when the gen-2/3 speed controls exist; bits 17:16 advertised cap speed (1 = 2.5, 2 = 5.0, 3 = 8.0 GT/s); bits 21:20 maximum supported speed (0 = 8.0, 1 = 5.0, 2 = 2.5 GT/s) |
 | 0x02240c | bit 1 set by the VBIOS init scripts; reads 0 on a card that still needs posting (section 7.2) |
 | 0x02241c | bit 0: PCIe version (0 = 1.x, 1 = 2.0 or later), writable; bit 7: full-speed capability advertised (set for 5.0/8.0, clear for 2.5) |
 | 0x088068 | PCI config 0x68 (MSI): write 0xff to re-arm MSI after each interrupt |
@@ -589,8 +653,18 @@ The order below is the order in which the Linux driver brings up the units. Each
    0x08c040 (section 15.1).
 3. PCI init (g84 flavour, through the config mirror at 0x088000): config 0x7c is the PCIe Device Capabilities register and bit 5
    is Extended Tag Field Supported; config 0x80 is Device Control and bit 8 is Extended Tag Field Enable. If 0x7c bit 5 is set,
-   set 0x80 bit 8; otherwise clear config 0x41c bits 6:5. The reference driver's reading of 0x41c is that clearing those bits
-   limits the GPU to 32 outstanding tags (unverified: 0x41c is not a standard register and no source defines it).
+   set 0x80 bit 8; otherwise clear config 0x41c bits 6:5. The Linux driver's reading is that clearing those bits limits the GPU
+   to 32 outstanding tags (5 tag bits). Config 0x41c is NVIDIA's private XVE register: envytools (`rnndb/bus/pci.xml`, register
+   CONFIG, G84 and later) names bit 8 AER_EN, bit 10 UNK600_CAP_EN, bits 12:11 GEN2_DIS (3 disables gen 2), bit 17 MSG_CAP_EN,
+   bit 18 CLKPM, bits 21:19 L1_LAT and bit 23 INTR_ROUTE (0 PMC, 1 PDAEMON); NVIDIA's Turing `src/common/inc/swref/published/turing/tu102/dev_nv_xve.h` (nvidia-open-gpu-kernel-modules) calls it
+   NV_XVE_PRIV_MISC_1. NVIDIA's Volta and Ampere manuals (`manuals/volta/gv100/dev_nv_xve3g_fn0.ref.txt`, nvidia-open-gpu-doc)
+   define the whole register: bits 7:0 NUM_NPT_VC1 (by its name a non-posted transaction count for virtual channel 1; reset value 0), bit 8 CYA_AER,
+   bit 10 vendor-specific enhanced capability, bits 11/12 gen-2 protocol override enable/value (envytools reads the pair as
+   GEN2_DIS), bits 13/14 gen-2 speed override enable/value (1 = 2.5 GT/s), bits 15/16 gen-3 protocol override enable/value,
+   bit 17 message box, bit 18 link-capability clock PM, bits 21:19 device-capability L1 acceptable latency, bit 23 route
+   message-box interrupts to the PMU (envytools' INTR_ROUTE), bit 24 read completion boundary (0 = 64 bytes, 1 = 128 bytes).
+   So on Volta bits 6:5 are part of the NUM_NPT_VC1 count; whether the Kepler register has the same field there, and how that
+   count relates to the "32 tags" of the Linux driver's comment, is not stated (section 19).
 4. MC: write PMC_ENABLE (0x000200) = 0xffffffff. Clear the per-source enables 0x000640 and 0x000644, then set in them the bits of
    the sources the driver has handlers for (table 5.1a and the PTOP engine bits; section 14.1). Then arm both leaves:
    0x000140 = 1, 0x000144 = 1.
@@ -620,9 +694,11 @@ The order below is the order in which the Linux driver brings up the units. Each
 3. FB init, every time (in this order):
    1. RAM init (gk104):
       1. Find the VBIOS rammap table; it needs a header of at least 0x15 bytes. The byte at header + 0x14 is taken as a script
-         count and the 32-bit value at header + 0x10 as a pointer to an array of script pointers (the reference itself calls both
-         offsets guesses; unverified).
-      2. Save 0x10f65c bits 7:4. For every index i below the count other than the saved one: set 0x10f65c bits 7:4 = i and run
+         count and the 32-bit value at header + 0x10 as a pointer to an array of script pointers. The Linux driver calls both
+         offsets guesses, and NVIDIA's published "Memory Clock Table" specification (nvidia-open-gpu-doc, version 0x11 header,
+         26 bytes) lists only bytes 0-5 (version, header size, base entry size, strap entry size, strap entry count, entry
+         count) and marks bytes 6-25 reserved, so it neither confirms nor contradicts them (still open, section 19).
+      2. Save 0x10f65c bits 7:4 (envytools: FBIO_DELAY, field PRIV). For every index i below the count other than the saved one: set 0x10f65c bits 7:4 = i and run
          VBIOS init script i. Then restore bits 7:4.
       3. Clear 0x10f584 bits 0x11000000; write 0x10ecc0 = 0xffffffff; set 0x10f160 bit 4.
       4. Read the link-training tables (VBIOS M0205/M0209 entries of types 0x00 to 0xff for the current RAM configuration). For
@@ -910,7 +986,8 @@ Interrupts: status = B+0x008 & B+0x01c & ~(B+0x01c >> 16); the current channel i
 engine-defined interrupt, bit 4 "ucode halted"; acknowledge through B+0x004.
 
 The video engines' context is a 256-byte object in the channel instance (pointer at instance offsets 0x250/0x260/0x270, section
-10.3). The method interfaces and the firmware protocol of the NVIDIA video firmware are not described in the sources (Open gaps).
+10.3). The decode method interface and firmware protocol (as Mesa drives NVIDIA's video firmware) are in
+[NVE0Kepler.Video.md](NVE0Kepler.Video.md); the encoder's are not described by any source (section 19).
 
 ## 9. Memory management
 
@@ -952,7 +1029,13 @@ PTE (8 bytes, both page sizes):
 | 32 | VOLATILE (bypass L2 for sysmem) |
 | 34:33 | aperture: 0 VRAM, 2 coherent sysmem, 3 non-coherent sysmem |
 | 43:36 | kind (memory layout/compression, table 9.6) |
-| 60:44 | compression tag line; it advances by one per PTE, that is per big page (64 KiB or 128 KiB). Width of the field above bit 60 (unverified) |
+| 60:44 | compression tag line (17 bits: word 1 bits 28:12); it advances by one per PTE, that is per big page (64 KiB or 128 KiB) |
+| 62 | READ_DISABLE (word 1 bit 30) |
+| 63 | WRITE_DISABLE (word 1 bit 31) |
+
+The field widths come from NVIDIA's `hw_gmmu_gk20a.h` (nvgpu): the comptag line is word 1 bits 28:12, bit 29 is unused, and bits
+30 and 31 of word 1 disable reads and writes. Address bits 31:4 of word 0 are 28 bits for a system-memory page; for a VRAM page
+nvgpu writes only bits 28:4 (25 bits), which covers the 40-bit range of section 9.3. Kind 0xff is "invalid", kind 0 is pitch.
 
 A big-page PTE with VALID = 0 and PRIVILEGED = 1 (low word 0x00000002) tells the MMU to ignore the small-page entries under it
 (the range faults instead of falling through). A big-page PTE of 0 lets the MMU use the small-page table for that range.
@@ -1040,23 +1123,28 @@ Destroying: disable (0x800004 bit 11 = 1), preempt (10.5), remove from the runli
 
 RAMFC is the first 0x200 bytes of the instance block. Values written at channel creation:
 
-| Offset | Value |
-|---|---|
-| 0x08 | USERD address, low 32 bits (GPU address of this channel's 0x200-byte USERD) |
-| 0x0c | USERD address, high 32 bits |
-| 0x10 | 0x0000face (signature) |
-| 0x30 | 0xfffff902 |
-| 0x48 | GPFIFO ring address, low 32 bits |
-| 0x4c | GPFIFO ring address bits 39:32 \| (log2(number of entries) << 16) |
-| 0x84 | 0x20400000 |
-| 0x94 | 0x30000000 \| subdevice mask (0xfff) |
-| 0x9c | 0x00000100 |
-| 0xac | 0x0000001f |
-| 0xb8 | 0xf8000000 |
-| 0xe4 | 0x00000020 for a privileged (kernel) channel, else 0 |
-| 0xe8 | channel ID |
-| 0xf8 | 0x10003080 (mirror of PFIFO 0x002310) |
-| 0xfc | 0x10000010 (mirror of PFIFO 0x002350) |
+| Offset | Name (nvgpu `hw_ram_gk20a.h`) | Value |
+|---|---|---|
+| 0x08 | USERD | USERD address, low 32 bits (GPU address of this channel's 0x200-byte USERD) |
+| 0x0c | USERD_HI | USERD address, high 32 bits |
+| 0x10 | SIGNATURE | 0x0000face |
+| 0x30 | ACQUIRE | 0xfffff902 = timeout enable (bit 31), timeout mantissa 0xffff and exponent 0xf (the maximum), retry exponent 2 and mantissa 2 (nvgpu writes the same value from its named fields) |
+| 0x48 | GP_BASE | GPFIFO ring address, low 32 bits |
+| 0x4c | GP_BASE_HI | GPFIFO ring address bits 39:32 \| (log2(number of entries) << 16) |
+| 0x84 | PB_HEADER | 0x20400000 = method header type "increasing" (0x20000000) and FIRST (0x00400000) |
+| 0x94 | SUBDEVICE | 0x30000000 \| subdevice mask 0xfff: bit 28 STATUS_ACTIVE, bit 29 CHANNEL_DMA_ENABLE, bits 11:0 ID |
+| 0x9c | FORMATS | 0x00000100 = push buffer format FERMI1 |
+| 0xac | TARGET | 0x0000001f = engine "software" |
+| 0xb8 | (word 46, not named) | 0xf8000000 |
+| 0xe4 | HCE_CTRL | 0x00000020 (HCE_PRIV_MODE) for a privileged (kernel) channel, else 0 |
+| 0xe8 | CHID | channel ID |
+| 0xf8 | RUNLIST_TIMESLICE | 0x10003080 (mirror of PFIFO 0x002310) |
+| 0xfc | PB_TIMESLICE | 0x10000010 (mirror of PFIFO 0x002350) |
+
+nvgpu's names for the other RAMFC words (word index = offset / 4): 0 GP_PUT, 5 GP_GET, 6/7 PB_GET/HI, 8/9 PB_TOP_LEVEL_GET/HI,
+14-17 SEMAPHOREA-D, 20 GP_FETCH, 21/22 PB_FETCH/HI, 23/24 PB_PUT/HI, 34 PB_COUNT, 41/42 SYNCPOINTA/B. Most RAMFC words sit at
+the same offset as the PBDMA register of the same name (section 5.4: GP_GET +0x14, ACQUIRE +0x30, GP_BASE +0x48, PB_HEADER +0x84,
+HCE_CTRL +0xe4, ...); CHID is an exception (PBDMA CHANNEL is at +0x120).
 
 The GPFIFO ring must have a power-of-two number of 8-byte entries. Before starting the channel, clear these USERD words: 0x40, 0x44,
 0x48, 0x4c, 0x50, 0x58, 0x5c, 0x60, 0x88, 0x8c.
@@ -1069,6 +1157,7 @@ USERD (0x200 bytes per channel, readable and writable by the user through BAR1):
 | 0x44 | Get (read only) |
 | 0x48 | Reference count (SET_REFERENCE method result) |
 | 0x4c | Put high bits |
+| 0x50 | Reference-count threshold (nvgpu `hw_ram_gk20a.h` REF_THRESHOLD) |
 | 0x58 / 0x5c | top-level Get / Get high |
 | 0x60 | Get high |
 | 0x88 | GP_GET: index of the next GPFIFO entry the host will fetch (read only) |
@@ -1087,10 +1176,22 @@ upper address bits in the next word:
 | 0x260 | MSPPP |
 | 0x270 | MSVLD |
 | 0x280 | VIC (not present) |
-| 0x290 | MSENC (the reference driver does not drive the Kepler video encoder; whether each chip has one is unverified) |
+| 0x290 | MSENC (the Linux driver does not drive the Kepler video encoder; envytools (`docs/hw/vdec/pvenc.rst`) lists PVENC as present from GK104 up to GM107, that is on every Kepler chip; see [NVE0Kepler.Video.md](NVE0Kepler.Video.md)) |
 
 The address is the context buffer's GPU virtual address in the channel's own address space (not a VRAM physical address), ORed
-with 4; what bit 2 means to the hardware is not stated in the sources (unverified). The video falcons' context must be mapped
+with 4. The low bits of the pointer word are flags. NVIDIA's `hw_ram_gk20a.h` in nvgpu names the fields of the GR word
+(instance word 132) and the WFI_MODE and CS values; it gives WFI_TARGET a position but no values, so the target values below are
+from NVIDIA's Volta/Turing `dev_ram.ref.txt` (nvidia-open-gpu-doc), whose word 132 has the same layout:
+
+| Bits | Field | Values |
+|---|---|---|
+| 1:0 | WFI_TARGET (aperture of a physical pointer) | 0 VRAM, 2 coherent sysmem, 3 non-coherent sysmem (Volta/Turing manual) |
+| 2 | WFI_MODE | 0 physical address, 1 virtual address (in the channel's VM) |
+| 3 | CS (context-switch type) | 0 WFI, 1 FG (nvgpu GK20A); the Volta/Turing manual calls the CS field deprecated. Linux and nvgpu write 0 |
+| 31:12 | address bits 31:12 | |
+| next word, 7:0 | address bits 39:32 | |
+
+So the `| 4` selects the virtual-address mode, which is why the context must be mapped in the channel VM. The video falcons' context must be mapped
 non-privileged in the channel VM, because a privileged mapping makes them fault with PRIV_VIOLATION. Copy engines have no context
 pointer. Removing an engine context writes 0 to both words. Every other engine context (GR included) is mapped privileged, 4 KiB
 aligned.
@@ -1106,8 +1207,23 @@ Entry formats:
 | Channel | channel ID (bits 11:0) | 0 |
 | TSG header (GK110+) | (number of channels << 26) \| (128 << 18) \| (3 << 14) \| 0x2000 \| TSG ID | 0 |
 
-A TSG header is followed by its channel entries. The 128 << 18 and 3 << 14 fields are the timeslice timeout and scale (meaning of
-the exact encoding: unverified beyond the value), and 0x2000 marks the entry as a TSG header.
+A TSG header is followed by its channel entries. Word 0 fields of a TSG header (nvgpu `hw_ram_gk20a.h` names them; the Linux
+driver writes only the default values):
+
+| Bits | Field | Linux/nvgpu default |
+|---|---|---|
+| 11:0 | TSG ID | |
+| 13 | TYPE: 0 channel, 1 TSG header (0x2000) | 1 |
+| 17:14 | TIMESLICE_SCALE | 3 |
+| 25:18 | TIMESLICE_TIMEOUT | 128 |
+| 31:26 | TSG_LENGTH: number of channel entries that follow | |
+
+The timeslice is TIMEOUT << SCALE units of 1024 ns (NVIDIA's Volta `dev_ram.ref.txt` in nvidia-open-gpu-doc gives this formula
+for the same named fields, which sit at other bit positions there: SCALE 19:16, TIMEOUT 31:24; the Kepler positions above are
+nvgpu's GK20A ones): the default 128 << 3 = 1024 units is about 1.05 ms.
+nvgpu (`common/fifo/channel.c`, `gk20a/fifo_gk20a.c`) treats the unit as one microsecond of a 31.25 MHz PTIMER source (it scales
+by the PTIMER source frequency over 31.25 MHz), converts a requested timeslice by shifting it right and raising SCALE until it
+fits the 8-bit TIMEOUT, and when TIMEOUT << SCALE would reach 2^19 it clamps to TIMEOUT 255, SCALE 10.
 
 Commit:
 
@@ -1169,7 +1285,14 @@ The full list is in [NVE0Kepler.MethodsOther.md](NVE0Kepler.MethodsOther.md). Th
   (0x1c): bits 3:0 operation (1 ACQUIRE: wait until the value equals the payload; 2 RELEASE: write the payload; 4 ACQ_GEQ: wait
   until the value is >= the payload; 8 ACQ_AND), bit 12 ACQUIRE_SWITCH (1 = the scheduler may switch channels while waiting),
   bit 20 RELEASE_WFI (0 = wait for idle before releasing, 1 = do not), bit 24 RELEASE_SIZE (0 = 16-byte report with a timestamp,
-  1 = 4-byte payload only). Whether ACQ_GEQ compares with wrap-around and the exact ACQ_AND condition are (unverified).
+  1 = 4-byte payload only). Acquire conditions (envytools `docs/hw/fifo/puller.rst` and `rnndb/fifo/gf100_pfifo.xml`; NVIDIA's
+  Volta `dev_pbdma.ref.txt` in nvidia-open-gpu-doc defines its ACQ_CIRC_GEQ and ACQ_AND the same way):
+  - ACQ_GEQ is a wrapping ("circular") compare: it succeeds when the signed 32-bit difference (value - payload) is >= 0, so a
+    payload that has wrapped past 0xffffffff still compares correctly as long as the two are less than 2^31 apart.
+  - ACQ_AND succeeds when (value AND payload) is non-zero.
+  - A failed acquire is retried: the PBDMA re-reads the semaphore, and with ACQUIRE_SWITCH set it may switch to another channel in
+    between. The PBDMA ACQUIRE register (+0x030, section 5.4) sets the retry interval and timeout.
+  - The 16-byte release writes the payload (word 0), 0 (word 1) and the 64-bit PTIMER time (words 2-3).
 - NON_STALL_INTERRUPT (0x20): raise the FIFO non-stall interrupt (PMC leaf 1) when reached; the Linux driver uses it to wake fence
   waiters.
 - FB_FLUSH (0x24).
@@ -1229,8 +1352,21 @@ it for the attribute CB only from GP100 on):
 
 Bundle limits: state_limit = min(bundle_min_gpm_fifo_depth, size / 0x20) with the depth 0x180 (GK208: 0xc2); token_limit 0x600
 (GK104), 0x7c0 (GK110), 0x600 (GK110B), 0x200 (GK208). Attribute constants on every Kepler part: attrib_nr_max 0x324,
-attrib_nr 0x218, alpha_nr_max 0x7ff, alpha_nr 0x648. These sizes are the values the reference driver uses; how they follow from
-the hardware is (unverified).
+attrib_nr 0x218, alpha_nr_max 0x7ff, alpha_nr 0x648. These are the values the Linux driver uses.
+
+How the sizes follow from the register fields (NVIDIA's `hw_gr_gk20a.h`, nvgpu, for the same registers on GK20A):
+
+| Register | Field | Unit and limit |
+|---|---|---|
+| 0x408010 SCC_PAGEPOOL | bits 7:0 TOTAL_PAGES, bits 15:8 MAX_VALID_PAGES, bit 31 VALID | pages of 256 bytes; TOTAL_PAGES = 0 means the hardware maximum of 0x80 pages, that is 0x8000 bytes. This is why the page pool is 0x8000 bytes and the register is written 0x80000000 |
+| 0x4064cc PD_PAGEPOOL | bits 7:0 TOTAL_PAGES, bit 31 VALID | as above |
+| 0x408008 SCC_BUNDLE_CB_SIZE | bits 10:0 size in 256-byte units, bit 31 VALID | 0x3000 bytes = 0x30 units. nvgpu's GK20A production value is 0x18 units (0x1800 bytes) |
+| 0x4064c8 PD_AB_DIST_CFG2 | bits 11:0 TOKEN_LIMIT, bits 27:16 STATE_LIMIT | STATE_LIMIT counts 32-byte bundle granules (hence size / 0x20); GK20A uses a minimum GPM FIFO depth of 0x62 and an initial token limit of 0x100 |
+| 0x405830 DS_TGA_CONSTRAINTLOGIC | bits 11:0 ALPHA_CBSIZE, bits 27:16 BETA_CBSIZE | |
+| PPC +0x0c0 CBM_CFG / +0x0e4 CBM_CFG2 | bits 15:0 start offset, bits 27:16 size, bit 28 (CFG only) timeslice mode | nvgpu gives both size fields a granularity of 0x20, the 0x20 factor in the attribute CB size; GK20A defaults 0x240 (CFG, beta) and 0x648 (CFG2, alpha) |
+
+The discrete-chip values (bundle CB 0x3000, attrib_nr 0x218, attrib_nr_max 0x324, alpha_nr_max 0x7ff, the token limits) are not in
+any NVIDIA header for those chips; they come from the Linux driver only (section 19).
 
 ### 11.3 Attribute and alpha buffer distribution
 
@@ -1300,7 +1436,32 @@ words are overwritten:
 | nouveau's | 0x00 = number of (register, value) pairs in the mmio list; 0x04 = mmio list VA >> 8 |
 | NVIDIA's | 0xf4 = 0; 0xf8 = 0; 0x10 = number of pairs; 0x14 = mmio list VA bits 31:0; 0x18 = VA bits 63:32; 0x1c = 1; 0x20 = 0; 0x28 = 0; 0x2c = 0 |
 
-What the NVIDIA firmware does with words 0x1c to 0x2c and 0xf4/0xf8 is not described in the sources (unverified).
+The NVIDIA firmware's context header (the first 0x100 bytes of the FECS part of the image) is named in NVIDIA's
+`hw_ctxsw_prog_gk20a.h` (nvgpu), which also explains the values above:
+
+| Byte offset | Field | Encoding |
+|---|---|---|
+| 0x08 | NUM_GPCS | GPC count in the image |
+| 0x10 | PATCH_COUNT | number of (register, value) pairs in the patch ("mmio") list |
+| 0x14 / 0x18 | PATCH_ADR_LO / PATCH_ADR_HI | patch list GPU virtual address |
+| 0x1c | ZCULL mode | 1 = NO_CTXSW (zcull state not saved; what the Linux driver writes), 2 = SEPARATE_BUFFER (saved to the buffer at 0x20) |
+| 0x20 | ZCULL_PTR | zcull save buffer VA >> 8 (0 when not used) |
+| 0x28 | PM | bits 2:0 PM mode (0 no context switch of the performance monitors, 1 context-switched); bits 5:3 SMPC mode. 0 = monitors not saved |
+| 0x2c | PM_PTR | PM save buffer VA >> 8 (0 when not used) |
+| 0x3c | MISC_OPTIONS | bit 3 verification features (0 = disabled) |
+| 0xa0 | PRIV_ACCESS_MAP_CONFIG | bits 1:0: 0 allow all register accesses from the channel, 2 use the access map |
+| 0xa4 / 0xa8 | PRIV_ACCESS_MAP_ADDR_LO / HI | access map address |
+| 0xac | TIMESTAMP_BUFFER_CONTROL | bits 15:0 number of records |
+| 0xb0 / 0xb4 | TIMESTAMP_BUFFER_PTR_HI / PTR | HI: bits 27:0 address high bits, bits 29:28 target (0 VRAM, 2 coherent, 3 non-coherent sysmem) |
+| 0xec | EXTENDED_BUFFER_CONTROL | bits 15:0 offset, bits 23:16 size |
+| 0xf0 | CONTEXT_ID | |
+| 0xf4 | NUM_SAVE_OPS | number of context saves (by its name); the Linux driver writes 0 |
+| 0xf8 | NUM_RESTORE_OPS | number of context restores; the Linux driver writes 0 |
+| 0xfc | MAGIC | 0x600dc0de |
+
+The GPCCS (local) part of the image has its own 0x100-byte header: 0x0c private register control offset, 0xf4 PPC information
+(bits 15:0 PPC count, bits 31:16 PPC mask), 0xf8 TPC count, 0xfc magic 0xad0becab. A FECS timestamp record is 128 bytes and its
+high magic word is 0x600dbeef.
 
 ### 11.6 Floorsweeping, screen tiles, zcull and SM IDs
 
@@ -1356,10 +1517,24 @@ Compute work is launched from a 256-byte queue meta-data structure (QMD version 
    A = size bits 39:32, B = size bits 31:0, C = MAX_SM_COUNT (bits 8:0). Mesa uses size = scratch total / SM count with the low
    word rounded down to 0x8000 bytes, and MAX_SM_COUNT = 0xff. SET_SHADER_LOCAL_MEMORY_WINDOW (LOCAL_BASE) = 0xff << 24 and
    SET_SHADER_SHARED_MEMORY_WINDOW (SHARED_BASE) = 0xfe << 24; CODE_ADDRESS = the shader heap base. Mesa also writes
-   SET_SPA_VERSION (0x0310; MINOR bits 7:0, MAJOR bits 15:8) = 0x400 on GK110+ and 0x300 on GK104, that is SPA version 4.0 and 3.0
-   (the relation of these numbers to the SM 3.5/3.0 shader models is unverified), and, on GK110+ only, SET_CWD_REF_COUNTER
-   (0x0248; SELECT bits 5:0, VALUE bits 23:8) for every counter i = 63 down to 0 with VALUE 0x380 (data 0x38000 | i), followed by
-   SERIALIZE. What the CWD reference counters count is not described in the sources (unverified).
+   SET_SPA_VERSION (0x0310; MINOR bits 7:0, MAJOR bits 15:8) = 0x400 on GK110+ and 0x300 on GK104, that is SPA version 4.0 and 3.0,
+   and, on GK110+ only, SET_CWD_REF_COUNTER (0x0248; SELECT bits 5:0, VALUE bits 23:8) for every counter i = 63 down to 0 with
+   VALUE 0x380 (data 0x38000 | i), followed by SERIALIZE.
+   - SPA version: NVIDIA's own 3D client (`src/common/unix/nvidia-3d/src/nvidia-3d-kepler.c` and `nvidia-3d-init.c` in
+     nvidia-open-gpu-kernel-modules 535.113.01) explains that SET_SPA_VERSION only tells NVIDIA's simulators (AModel, fmodel)
+     which shader ISA version to model and has no effect on real hardware. NVIDIA's statement is about the 3D-class method
+     (KEPLER_A 0xa097, also at 0x0310 with the same fields); the compute-class method of the same name and layout is assumed to
+     behave alike. The SPA version is the ISA version and need not equal
+     the SM version (NVIDIA's table maps SM 6.0 and 6.1 to SPA 5.5 and SM 6.2 to SPA 5.6; it has no Kepler rows), so Mesa's 3.0
+     and 4.0 for SM 3.0 and SM 3.5 parts are labels, not a rule. A driver for real hardware may skip the method.
+   - CWD reference counters: there are 64 (SELECT is 6 bits), each loaded with a 16-bit VALUE. They are tied to QMD launches
+     only through the QMD 01_06 and 01_07 fields (same positions in both; 01_06 is defined in KEPLER_COMPUTE_A's header only)
+     CWD_REFERENCE_COUNT_ID (bits 357:352), CWD_REFERENCE_COUNT_DELTA_MINUS_ONE (365:358),
+     CWD_REFERENCE_COUNT_INCR_ENABLE (367) and CWD_REFERENCE_COUNT_DECR_ENABLE (371) ([NVE0Kepler.MethodsOther.md](NVE0Kepler.MethodsOther.md)),
+     whose names say that a launch can increment or decrement the selected counter by DELTA_MINUS_ONE + 1 (when exactly is
+     not stated). The 00_06 QMD that Mesa and NVK build has no such
+     fields, so with 00_06 the counters only need their initial value. What the work distributor does when a counter reaches a
+     limit is not documented (section 19).
 2. Fill the QMD: invalidate texture header/sampler/constant caches as needed; RELEASE_MEMBAR_TYPE = FE_SYSMEMBAR,
    CWD_MEMBAR_TYPE = L1_SYSMEMBAR; API_VISIBLE_CALL_LIMIT = NO_CHECK; SASS_VERSION = 0x30; PROGRAM_OFFSET (from CODE_ADDRESS);
    grid (CTA_RASTER_WIDTH/HEIGHT/DEPTH) and block (CTA_THREAD_DIMENSION0..2); SHARED_MEMORY_SIZE aligned to 0x100;
@@ -1420,12 +1595,32 @@ to 0x690000:
 | Register | Use |
 |---|---|
 | 0x616798 + head*0x800 | HDMI control: bit 30 enable, bits 20:16 max audio packets, bits 6:0 rekey (mask 0x401f007f) |
-| 0x690000 + head*0x400 | AVI infoframe control: bit 0 enable |
-| 0x690008-0x690018 + head*0x400 | AVI infoframe header, subpack 0 low/high, subpack 1 low/high |
-| 0x690080 + head*0x400 | written 0x82000000 when HDMI is enabled (unverified meaning) |
-| 0x6900c0 + head*0x400 | packet control, bit 0 enable; 0x6900cc = 0x10 is its payload (likely the general control packet; unverified) |
-| 0x690100 + head*0x400 | vendor-specific infoframe control: bit 0 enable (bit 16 also cleared when disabling) |
-| 0x690108-0x690110 + head*0x400 | vendor-specific infoframe header and subpack 0 low/high |
+| 0x690000 + head*0x400 | AVI infoframe CTRL: bit 0 ENABLE, bit 4 OTHER, bit 8 SINGLE, bit 9 CHECKSUM_HW |
+| 0x690004 + head*0x400 | AVI infoframe STATUS |
+| 0x690008-0x690018 + head*0x400 | AVI infoframe HEADER, then SUBPACK words 0-3 (subpack 0 low/high, subpack 1 low/high) |
+| 0x690080 + head*0x400 | ACR_CTRL (audio clock regeneration packet), table 12a |
+| 0x6900c0 + head*0x400 | GCP (general control packet) CTRL: bit 0 ENABLE, bit 4 OTHER, bit 8 SINGLE |
+| 0x6900c4 + head*0x400 | GCP STATUS |
+| 0x6900cc + head*0x400 | GCP SUBPACK: bits 7:0 SB0 (0x01 SET_AVMUTE, 0x10 CLR_AVMUTE), bits 15:8 SB1, bits 23:16 SB2 |
+| 0x690100 + head*0x400 | generic (vendor-specific) infoframe CTRL: bit 0 ENABLE, bit 4 OTHER, bit 8 SINGLE, bit 12 HBLANK, bit 16 AUDIO |
+| 0x690104 + head*0x400 | generic infoframe STATUS |
+| 0x690108-0x690128 + head*0x400 | generic infoframe HEADER (0x108) and SUBPACK words 0-7 (0x10c-0x128) (the Linux driver writes only header and subpack 0) |
+
+The field names of the 0x690000 block come from envytools (`rnndb/display/g80_pdisplay.xml`, array PHDMI, GK104 to GV100; four
+instances at stride 0x400).
+
+Table 12a, ACR_CTRL (0x690080 + head*0x400):
+
+| Bits | Field | Values |
+|---|---|---|
+| 0 | PACKET_ENABLE | |
+| 16 | FREQS_ENABLE | |
+| 20 | PRIORITY | |
+| 27:24 | FREQS | 0x3 32 kHz, 0x0 44.1 kHz, 0x2 48 kHz, 0x8 88.2 kHz, 0xa 96 kHz, 0xc 176.4 kHz, 0xe 192 kHz |
+| 31 | CTS_SOURCE | 0 software, 1 hardware-measured CTS |
+
+So the Linux value 0x82000000 selects hardware CTS with the 48 kHz code and leaves the packet and frequency enables at 0; the
+0x6900cc = 0x10 write is a GCP that clears AV mute.
 
 Enabling HDMI: disable 0x6900c0 bit 0, write 0x6900cc = 0x10, set 0x6900c0 bit 0; write 0x690080 = 0x82000000; then write the
 control register. Writing an infoframe: clear its enable bit, write header and subpacks (packed as in the HDMI specification), set
@@ -1462,13 +1657,16 @@ mode. Clock gating offsets in 0x020200: CE0 0x10, CE1 0x14, CE2 0x1c.
 | MSVLD | 0x084000 | 0x95b1 GK104_MSVLD | bitstream (variable-length) decode |
 | MSPDEC | 0x085000 | 0x95b2 GK104_MSPDEC | picture decode |
 | MSPPP | 0x086000 | 0x90b3 GF100_MSPPP | post-processing |
-| MSENC | (unverified) | (unverified) | H.264 encode; present in PTOP and in the clock-gating list, not supported by the open drivers |
+| MSENC | 0x1c2000 | 0x90b7 (envytools name VENC_GK104) | H.264 encode; present in PTOP and in the clock-gating list, not supported by the open drivers. Base, class, falcon version 4 (code 0x4000, data 0x1800 bytes), PMC interrupt bit 16, PMC enable bit 18, MMU fault engine 0x19 and hub client 0x1b are from envytools (`docs/hw/vdec/pvenc.rst`, `docs/nvrm/rnndb/nvrm_object.xml`) |
 
 Each is a falcon ([Falcon.md](Falcon.md)) loaded by the host as in section 8.4, with init writes +0x010 = 0xfff2 and
 +0x01c = 0xfff2. The engines are reached through FIFO channels on their own runlists; context pointers in the instance block are
 MSVLD 0x270, MSPDEC 0x250, MSPPP 0x260, MSENC 0x290. The decode command protocol is defined by NVIDIA's video firmware, which the
 open drivers load from files taken from the proprietary driver (`nouveau/nvXX_fuc084`, `nvXX_fuc085`, `nvXX_fuc086` and their
-data files). The command and picture-parameter formats are not described in the reference sources (Open gaps).
+data files). The decode protocol (the VP5 firmware's method interface, picture-parameter structures for MPEG-1/2,
+VC-1 and H.264, the bitstream and slice buffers, and the order of the MSVLD/MSPDEC/MSPPP submissions) is in
+[NVE0Kepler.Video.md](NVE0Kepler.Video.md), from Mesa's `nvc0_video*.c` and `nouveau_vp3_video*.c`. The MSENC method interface is
+not described by any source (section 19).
 
 ### 13.3 Other units
 
@@ -1561,7 +1759,9 @@ Fault recovery (per faulting unit, after decoding):
 1. If the engine is one whose fault was raised on purpose by the context-switch-timeout recovery (15.7), recover that engine and
    stop here.
 2. Engine 0x04 (BAR1): rewrite 0x001704 (section 7.4 step 5) and flush twice. Engine 0x05 (BAR2): rewrite 0x001714 and flush
-   twice. Engine 0x03 (IFB): read and rewrite 0x001718 unchanged (what that touch does is unverified).
+   twice. Engine 0x03 (IFB): read and rewrite 0x001718 unchanged. By its position next to BAR1_BLOCK (0x001704) and BAR2_BLOCK
+   (0x001714), whose rewrite re-binds those BARs, 0x001718 is probably the IFB's block (instance) register, but no source names
+   it (section 19).
 3. Look up the channel by the instance address; if there is one, recover its whole channel group (15.7). A fault with no channel
    is only reported.
 
@@ -1637,7 +1837,8 @@ FECS interrupt (status 0x409c18, acknowledge by writing bits to 0x409c20):
 ### 14.5 PMU, thermal, GPIO, display
 
 - PMU (bit 0x01000000): section 8.3.
-- PTHERM (bit 0x00040000): the reference driver does not use thermal interrupts on Kepler; it polls the temperature (section 15.2).
+- PTHERM (bit 0x00040000): the Linux driver does not use thermal interrupts on Kepler; it polls the temperature. The threshold
+  interrupt registers that exist from G84 on are listed in section 15.2.
 - GPIO (bit 0x00200000): 0x00dc00 & 0x00dc08 and 0x00dc80 & 0x00dc88 (layout in section 5.8); write the handled bits back to the
   status registers. AUX: 0x00dc60 & 0x00dc68.
 - PDISP (bit 0x04000000): as GF119 ([DisplayEvo.md](DisplayEvo.md)).
@@ -1677,7 +1878,7 @@ B bit 0 (enable) is clear outputs 0.
 |---|---|---|
 | 0x00e800, 0x00e820 | crystal | P forced to 1 |
 | 0x132020 (memory reference PLL) | divider read at 0x137320/0x137330 | fN = 0x132030 bits 31:16 |
-| 0x132000 (memory PLL) | output of 0x132020 | P = 2 if C bit 28 set, else 1 (unverified beyond that bit) |
+| 0x132000 (memory PLL) | output of 0x132020 | P = 2 if C bit 28 set, else 1: the P field is the single bit 28 (the reclock writes (P - 1) << 28 \| N << 8 \| M under mask 0x103fffff, [NVE0Kepler.MemoryReclock.md](NVE0Kepler.MemoryReclock.md) section 3) |
 | 0x137000 + idx*0x20 (idx 0, 1, 2, 7) | divider read at 0x137120 + idx*4 / 0x137140 + idx*4 | per-domain PLLs |
 
 Divider read, for a source register S and a divider register D (domain dividers: S = 0x137160 + idx*4, D = 0x1371d0 + idx*4;
@@ -1732,6 +1933,31 @@ alone. A domain whose computed frequency is 0 (not part of the new level) is ski
 Performance levels come from the VBIOS performance table and the boost/cstep tables ([VideoBios.md](VideoBios.md)). A level change
 is: raise voltage if needed, memory reclock (15.3), domain clocks, lower voltage if possible.
 
+### 15.1a PCIe link speed
+
+The Linux driver (gk104) changes the link speed in one step: it limits the requested speed to the capability (0x08c1c0 bits 17:16)
+and to the link-control target (config 0xa8 bits 1:0), writes 0x08c040 bits 19:18 and sets bit 0 (LTSSM_DIRECTIVE = change speed).
+It does not wait for completion.
+
+NVIDIA's nvgpu (`common/xve/xve_gp106.c`, for GP106; the register names in `hw_xp_gp106.h` and `hw_xve_gp106.h`) gives the full
+sequence that the hardware expects for the same 0x08c040 register, with link status read from config 0x88 (bits 19:16 speed:
+1 = 2.5, 2 = 5.0, 3 = 8.0 GT/s; bits 25:20 width):
+
+1. Save the XVE ASPM control (XVE 0x150, PRIV_XV) and disable L0s and L1 (bits 7 and 8).
+2. Set XP_DL_MGR (0x08b8c0) bit 2 SAFE_TIMING.
+3. Wait (up to 500 ms) until 0x08c040 shows LTSSM_STATUS idle and LTSSM_DIRECTIVE normal.
+4. Write the target speed (bits 19:18) and a target width equal to the current width (bits 22:20); repeat the write until it
+   reads back.
+5. Set LTSSM_DIRECTIVE = change speed. Poll (up to 500 ms) until the status is idle and the directive has returned to normal; a
+   read of 0xffffffff means the device fell off the bus.
+6. Read the link status; if the speed is not the target, retry from step 3, up to 10 times. If it still fails, write the current
+   speed back as the target and report an error.
+7. Restore XP_DL_MGR and the ASPM control.
+
+Which of steps 1, 2 and 4 Kepler needs is not stated anywhere: the XP_DL_MGR and PRIV_XV registers are documented only for GP106
+(section 19, hardware tests). envytools places this CONFIG_LINK register (PPCI_2 at 0x08c000) on GK104 and later and gives the same speed encoding up to
+TU102, so the register itself is the same on Kepler and GP106; only the extra steps are unconfirmed.
+
 ### 15.2 Voltage, speedo, thermal, fans
 
 Voltage:
@@ -1749,8 +1975,35 @@ Voltage:
 Fuses: read through 0x021100 + offset while 0x022400 bit 11 and 0x021000 bit 0 are set (save and restore both around the read).
 
 Temperature: valid only if fuse 0x1a8 reads 1. Setup: mask 0x020008 bits 0x80008000 to 0x80000000, mask 0x02000c bits 0x80000003
-to 0, wait 20 ms. The temperature in degrees Celsius is 0x020400. The reference driver polls it (no alarm interrupts on Kepler) and
-compares it with the VBIOS thermal thresholds (fan boost, down-clock, critical, shutdown).
+to 0, wait 20 ms. The temperature in degrees Celsius is 0x020400. The Linux driver polls it on Kepler (the gk104 thermal code has
+no interrupt handler and uses the polling alarm path) and compares it with the VBIOS thermal thresholds (fan boost, down-clock,
+critical, shutdown).
+
+The hardware also has threshold interrupts and an automatic slowdown. The Linux driver uses the interrupts only on G84 to GF1xx
+parts (`therm/g84.c`), and envytools (`rnndb/pm/ptherm.xml`) lists the registers for G84 and later without an upper limit, so
+they are expected on Kepler too but untested there (section 19, hardware tests):
+
+| Register | Fields | Source |
+|---|---|---|
+| 0x020000 CTRL_0 | 2-bit direction per source: bits 1:0 threshold CRIT, 3:2 threshold 1, 5:4 threshold 2, 7:6 threshold 3, 9:8 threshold 4, 11:10 / 13:12 / 15:14 inputs 0-2, 17:16 power budget (a guess in envytools); direction 0 disabled, 1 rising, 2 falling, 3 both. Bits 24:20 read-only "above/below" state of thresholds CRIT, 1, 2, 3, 4 (the sense alternates: CRIT, 2 and 4 read 1 when above, 1 and 3 read 1 when below); bits 27:25 input states | envytools |
+| 0x020100 INTR | bit 0 threshold 3, 1 threshold 4, 2 CRIT, 3 threshold 1, 4 threshold 2, 5-7 inputs 0-2, 8 power budget (a guess in envytools), 9-14 thresholds 5-10 (G94+); thresholds 5-10 take their directions from 0x020108 | envytools |
+| 0x0200fc INTR_DISPATCH | per INTR bit: 0 deliver to PMC, 1 to the PMU falcon (interrupt 12). envytools' text says PMC line 19; the Linux gf100/gk104 interrupt tables put PTHERM at PMC bit 18 (0x00040000), which is what a Kepler driver should use | envytools (GT215+) |
+| 0x020134 INTR_EN | per INTR bit enable | envytools (GT215+) |
+| 0x020480 / 0x020484 | threshold CRIT (Linux: shutdown) / its hysteresis | Linux g84.c (state bit 20 of 0x020000) |
+| 0x0204c4 | threshold 1 (Linux: fan boost) | Linux g84.c |
+| 0x0204c0 | threshold 2 (Linux: critical) | Linux g84.c |
+| 0x020414 | threshold 4 (Linux: down-clock) | Linux g84.c |
+| 0x020110 THERMAL_PROTECT_FSRM_CFG_0 | per-threshold slowdown settings: bits 7:0 CRIT, 15:8 threshold 4, 23:16 threshold 2 | envytools (G94+) |
+| 0x020074 FSRM_CFG_5 | clock divider applied on a threshold: bits 2:0 CRIT, 6:4 threshold 2, 10:8 threshold 4; bits 26:24 current divider (read-only); bit 31 force the alternative divider | envytools (GF100+) |
+| 0x020138 | divider offsets per threshold (CRIT 2:0, threshold 2 6:4, threshold 4 10:8; offset = 8 * value) | envytools (GF100+) |
+| 0x020160 / 0x020180 (4 each) | FSRM_2 / FSRM_3: bits 5:0 divider, 15:8 FSRM | envytools (GF100+) |
+| 0x0201e0 (4) | FSRM_STATUS: bits 5:0 current divider, 15:8 current FSRM, bit 17 FSRM_3 active, bit 18 FSRM_4 active, bit 19 thermal protection active | envytools (GF100+) |
+
+The G84-style interrupt use (Linux g84.c): write 0x020000 = 0x3ff (both directions for thresholds CRIT, 1, 2, 3, 4), program the
+thresholds, and on an interrupt read 0x020100 & 0x3ff. The hardware has no hysteresis, so the driver emulates it: when a threshold
+fires and its register holds the threshold, it is reprogrammed to (threshold - hysteresis) and the state becomes "above";
+otherwise it is set back to the threshold and the state becomes "below", corrected by the current temperature. Acknowledge with
+0x020100 = 0xffffffff and PBUS 0x001100 = 0x00010000.
 
 Fans:
 
@@ -1790,8 +2043,10 @@ software while it runs. Outline of the GDDR5 sequence as the Linux driver perfor
    0x10f34c; DDR3 MR0 0x10f300, MR1 0x10f304, MR2 0x10f320.
 9. Final training (0x10f910/0x10f914 with 0xbc0f0000), 0x10f318, 0x10f978, unblock (MEMX LEAVE).
 
-The many conditional steps (each controlled by a ramcfg or timing field) are not reproduced here: see Open gaps. DDR3 boards follow
-a shorter sequence of the same shape.
+The complete sequence, with every condition controlled by a rammap, ramcfg or timing field, the transition configuration, the PLL
+calculation, the mode-register values and the shorter DDR3 sequence, is in
+[NVE0Kepler.MemoryReclock.md](NVE0Kepler.MemoryReclock.md). That file also maps the VBIOS fields to NVIDIA's published Memory Clock
+and Memory Tweak Table specifications. Most of the 0x10f4xx-0x10f9xx controls it writes still have no name in any source.
 
 ### 15.4 Power gating of GPCs (PGOB)
 
@@ -1876,13 +2131,27 @@ again and the suspend is abandoned):
 5. After every unit: ELCG back to RUN (0x54, section 15.5) if clock gating was enabled, then disarm both MC interrupt leaves
    (0x000140 = 0, 0x000144 = 0, read 0x000140 back).
 
-Resume: run the init sequence of section 7 again from 7.2. The VBIOS scripts run because of step 5 (and 0x02240c bit 1 reads 0
+Resume: run the init sequence of section 7 again from 7.2. The VBIOS scripts run because of step 4 (and 0x02240c bit 1 reads 0
 after a real power loss). Instance memory restores the early objects through PRAMIN, re-enables BAR2 (0x001714), then copies the
 other saved objects back. FB init redoes the RAM init of 7.4 step 3.1, PGRAPH init runs in full (7.5) and the FECS/GPCCS firmware
-is loaded again. Each channel's instance block and context buffer were saved with the instance objects; whether a channel that
-was busy at suspend continues exactly where it stopped is not stated in the sources (unverified).
-Whether the global buffers of 11.2 need any re-initialisation beyond the context mmio lists (which are in saved memory) is not
-stated in the sources (unverified).
+is loaded again. Each channel's instance block and context buffer were saved with the instance objects.
+
+NVIDIA's nvgpu (GK20A; `os/linux/module.c`, `gk20a/gk20a.c`, `common/fifo/channel.c`, `gk20a/gr_gk20a.c`) states the channel
+side explicitly, and a Kepler driver can follow it so that work in flight continues after resume:
+
+1. Wait until every engine is idle; if they do not become idle, abandon the suspend.
+2. For every channel that has not been marked as timed out: disable it (or its TSG), preempt it (so that FECS saves its context
+   into the context buffer), and cancel its pending completion-notifier work, waiting for any that is running. Then remove all those channels from their runlists (one runlist
+   update per affected runlist) and unbind each channel (CHAN_INST = 0).
+3. PGRAPH: wait for it to be empty, disable PGRAPH's GPFIFO access, clear and disable the PGRAPH interrupts and exceptions, flush
+   the channel TLBs.
+4. Power off the rest (MM, FIFO, copy engines, interrupts masked).
+5. On resume, after the normal init (which on nvgpu keeps the software state, the golden image and the global buffers allocated),
+   bind every such channel again and resubmit the runlists with them.
+
+A channel preempted this way restarts from its saved context. The Linux nouveau driver does not preempt channels at suspend; it
+only stops the runlists. The global buffers of 11.2: nouveau allocates them as "contents may be lost" and does not rebuild them;
+nvgpu keeps the same buffers; whether their contents must survive a context restore is not stated anywhere (section 19).
 
 ## 16. Quirks and workarounds
 
@@ -1898,7 +2167,7 @@ stated in the sources (unverified).
 | GK110 and later | FECS exception config depends on the firmware | 0x409c24 = 0x000e0001 (nouveau) or 0x000e0000 (NVIDIA) |
 | GK208, GK208B | no MC_UNK260 | skip it |
 | GK208, GK208B | 1024 channels | channel ID mask 0x3ff |
-| GK208, GK208B | PBDMA +0x12c | 0x000f4240 at init (meaning unverified) |
+| GK208, GK208B | PBDMA +0x12c TIMEOUT | 0x000f4240 at init, 1 s if the unit is the microsecond of NVIDIA's Volta manual (section 5.4); the Linux driver writes nothing there on GK104-GK110B |
 | all | PBDMA method slot after an interrupt | write +0x0c0 = 0x80600008 before acknowledging |
 | GK110 and later | channel groups | runlist entries for TSGs (section 10.4) |
 | all | 64 KiB vs 128 KiB big pages | follow 0x100c80 bit 0, and use the same choice for the GPC MMU (0x418880) |
@@ -1966,43 +2235,100 @@ sections 10.8 and 10.9.
 13. Interrupt handling for FIFO, PBDMA, PGRAPH traps, CE, LTC (14), and recovery (15.7).
 14. Display: GF119 EVO bring-up, modeset, HDMI infoframes (12).
 15. Thermal polling, fan control, voltage (15.2). Optional: memory and core reclock (15.1, 15.3), clock gating (15.5).
-16. Video engines only if the decode firmware and protocol are available (13.2).
+16. Video engines only if the decode firmware is available (13.2); the decode protocol is in [NVE0Kepler.Video.md](NVE0Kepler.Video.md).
 
 ## 19. Open gaps
 
-- Mapping of PCI device IDs to chips: the PCI ID list ([NVE0Kepler.PciIds.md](NVE0Kepler.PciIds.md)) gives product names only; the
-  chip column there is inferred from the ID ranges and is (unverified). Read PMC_BOOT_0 instead.
-- GK20A (Tegra K1) is not covered here; see [Tegra.md](Tegra.md). Whether any later 3D class revision (KEPLER_C) is accepted by the
-  discrete chips here is (unverified); the reference drivers use only KEPLER_A and KEPLER_B.
-- GDDR5/DDR3 reclock: only the outline (15.3) is given. The full conditional sequence depends on dozens of VBIOS ramcfg and timing
-  fields and is not reproduced; meaning of most 0x10f2xx-0x10f8xx fields is not documented in the sources.
-- Video decode/encode command formats (MSVLD, MSPDEC, MSPPP, MSENC) and their firmware interface: not in the sources. MSENC base and
-  class are (unverified).
-- FECS/GPCCS internal context layout and nouveau's own falcon firmware behaviour: only the host-visible protocol is documented.
-- MC_UNK260 (0x000260) purpose: unknown; it is toggled around falcon uploads.
-- PCI config 0x41c bits 6:5 (cleared when the device does not advertise extended tags): the reference reads them as a limit to
-  32 outstanding tags; no source defines the register (unverified).
-- PBDMA +0x12c (GK208 0x000f4240) and +0x13c (bits 0x10000100 cleared) meanings: (unverified).
-- PTIMER 0x009220 (written with m - 1, where m is the input multiplier found by the nv41 timer setup, 7.4 step 1): the hardware
-  meaning beyond that is (unverified).
-- TSG runlist entry fields beyond the TSG bit and length (timeslice encoding): (unverified).
-- PCIe link speed change: register fields are from the reference driver; the hardware's behaviour during the change and any
-  required retraining waits are (unverified).
-- Compute SET_CWD_REF_COUNTER (0x0248) and SET_SPA_VERSION (0x0310): the field layout is known, but what the counters count and
-  how the SPA version relates to the SM model are (unverified).
-- HDMI registers 0x690080 and 0x6900c0/0x6900cc payload meaning: (unverified).
-- Semaphore ACQ_GEQ wrap-around and ACQ_AND exact condition: (unverified).
-- PTE compression tag field width (the upper limit at bit 60): (unverified).
-- gk104 RAM init: the rammap-table script count (byte at +0x14) and pointer array (u32 at +0x10) are the reference's own guesses,
-  and the meaning of 0x10f65c bits 7:4, 0x10f584, 0x10ecc0, 0x10f160 and the 0x10f9xx link-training upload is not described
-  (unverified).
-- Engine context pointer bit 2 (instance 0x210 etc. written as VA | 4): hardware meaning (unverified).
-- NVIDIA FECS firmware context header words 0x1c-0x2c and 0xf4/0xf8: meaning (unverified).
-- MMU fault recovery for the IFB engine (a read-modify-write of 0x001718 that changes nothing): what it triggers (unverified).
-- Suspend and resume: whether busy channels resume exactly and whether the PGRAPH global buffers need more than the per-channel
-  mmio lists after resume (unverified).
-- Page pool, bundle and attribute buffer sizes and limits: values from the reference driver; how they are derived from the hardware
-  is (unverified).
-- Thermal interrupts and hardware thermal slowdown (the reference polls instead): not documented.
+Every gap below says what is unknown, what was searched, and how it could be settled. Searched for every item: Linux nouveau
+(commit 21eda3ea), Mesa (commit 3a97c266), envytools (rnndb and docs), NVIDIA's nvgpu (GK20A and later headers), NVIDIA's
+open-gpu-doc (published manuals, VBIOS table specifications, class headers) and NVIDIA's open-gpu-kernel-modules (published
+register headers, which start at Kepler only for a few units such as `kepler/gk104/dev_timer.h`).
+
+The gaps fall into three groups. Nothing in them is a value this document had to invent; each says what is recorded and why
+the rest stays open.
+
+### No public source
+
+Nothing public answers these; a driver either works without them (as said in each item) or must supply its own design.
+
+- gk104 RAM init: the rammap-table script count (header byte 0x14) and script pointer array (header u32 at 0x10) are the Linux
+  driver's guesses; NVIDIA's Memory Clock Table specification marks those header bytes reserved. What FBIO_DELAY (0x10f65c,
+  envytools name) selects, and the meaning of 0x10f584 bits 0x11000000, 0x10ecc0, 0x10f160 bit 4 and the 0x10f900-0x10f968
+  training upload, are not described anywhere. The M0205/M0209 training tables have no published specification. Experiment:
+  dump the VBIOS of several boards and compare header bytes 0x10-0x14 with the number and position of init scripts that NVIDIA's
+  driver runs (traced with an MMIO tracer).
+- Memory reclock: the sequence in [NVE0Kepler.MemoryReclock.md](NVE0Kepler.MemoryReclock.md) is complete as the Linux driver
+  performs it, but most 0x10f4xx-0x10f9xx, 0x100710-0x100778, 0x1373ec-0x1373f4, 0x132028/0x132040 and 0x62c000 controls have
+  no names, several VBIOS fields the Linux driver uses are "reserved" in NVIDIA's specification, and how NVIDIA chooses the
+  reference frequency for the memory PLL is unknown. Settle by MMIO traces of NVIDIA's driver. A driver can perform the
+  reclock exactly as recorded there without the names; what is missing is NVIDIA's own choice of reference frequency.
+- Video encode (MSENC, class 0x90b7): base, class, interrupt, reset and fault IDs are known from envytools; its method interface
+  and firmware protocol are not described by any source. The decode protocol is complete in
+  [NVE0Kepler.Video.md](NVE0Kepler.Video.md); the decode firmware itself must still come from NVIDIA's driver.
 - PMU firmware: nouveau's PMU firmware (queues, MEMX process) is its own design; NVIDIA's Kepler PMU firmware interface is not
-  documented in the sources, and a new driver must supply its own PMU program (or do without MEMX, which rules out memory reclock).
+  documented, and a new driver must supply its own PMU program (or do without MEMX, which rules out memory reclock).
+- QMD version 01_07 ([NVE0Kepler.MethodsOther.md](NVE0Kepler.MethodsOther.md)): both Kepler compute class headers define it
+  (KEPLER_COMPUTE_A's header also defines a 01_06 layout), but no source says which chips accept a 01_07 QMD; Mesa and NVK build
+  only 00_06, and neither uses SET_QMD_VERSION (0x0288) or CHECK_QMD_VERSION (0x0290), so how a version is encoded in their
+  CURRENT field is not known either. Experiment: launch a QMD with QMD_MAJOR_VERSION 1 and QMD_VERSION 7 on each chip and check
+  for a PGRAPH error, then try CHECK_QMD_VERSION with candidate encodings.
+  A driver that builds 00_06 QMDs, as Mesa and NVK do, does not need it.
+
+### Hardware-internal, not needed by a driver
+
+The reference drivers work without knowing these; a driver repeats the documented writes.
+
+- MC_UNK260 (0x000260): toggled to 0 around falcon code uploads and back to 1 (GK104-GK110B). envytools
+  (`docs/hw/bus/pmc.rst`) lists six single-bit registers at 0x260-0x274 as FIFO_ENG_UNK260, "related to PFIFO engines", and
+  nothing more; no NVIDIA header names it. Experiment: upload falcon code with 0x000260 left at 1 and compare the falcon's IMEM
+  read-back and start-up.
+  A driver only has to repeat the Linux toggle around each upload; the meaning is hardware-internal.
+- PCI config 0x41c bits 6:5: the Linux driver clears them when the device does not advertise extended tags and reads this as
+  "32 tags". NVIDIA's Volta/Ampere manuals put them inside PRIV_MISC_1 bits 7:0 NUM_NPT_VC1 (section 7.3); no source describes
+  the Kepler register's low byte or the link to the tag count. The Linux behaviour (clear them when extended tags are not
+  supported) is all a driver needs; checking it takes a PCIe analyser: with extended tags off, count the outstanding read tags
+  with the bits set and cleared.
+- 0x001718 (rewritten unchanged by the MMU fault recovery for the IFB engine): no source names it; by position it is likely the
+  IFB block register next to BAR1_BLOCK and BAR2_BLOCK (nvgpu `hw_bus_gk20a.h` names 0x001700-0x001714 only). Experiment: read
+  0x001718 on a running board and check whether its value is an instance-block pointer in the BAR1/BAR2 format.
+  A driver only has to repeat the Linux read-and-rewrite; the meaning is hardware-internal.
+- PBDMA INTR_0 bit 28: the Linux driver removes it (with LBREQ) from INTR_STALL at init. No source names it: not nvgpu's GK20A to
+  GV100 headers, not NVIDIA's Volta `dev_pbdma.ref.txt` (which defines no INTR_0 bits 28 or 29), not envytools. A driver
+  needs nothing more than to clear it from INTR_STALL as the Linux driver does and to acknowledge it like any other INTR_0 bit;
+  its meaning is hardware-internal.
+- FECS/GPCCS internal context layout beyond the 0x100-byte headers (section 11.5, from nvgpu), and NVIDIA's FECS firmware method
+  set beyond what nouveau and nvgpu use: not documented. nouveau's own falcon firmware is its own design.
+  A driver loads the firmware and treats the image as opaque apart from the documented header, so it does not need the rest.
+- CWD reference counters: the counter count, value width and the QMD 01_06/01_07 fields that use them are known (section 11.7); what
+  the work distributor does when a counter reaches a limit is not documented.
+  The 00_06 QMD a Kepler driver builds does not use the counters, so a driver does not need this.
+- PTIMER INTERNAL_DIV width (table 5.2a): envytools' text says bits 11:8, its XML 12:8, and no NVIDIA header defines 0x009220.
+  A driver writes 0 there (Linux nv41 setup), so the width does not matter to it. Check if wanted: write 0x1f << 8 and read back.
+
+### Needs a hardware test
+
+Documented behaviour exists for these items, but only for another chip or without a Kepler statement, so a run on real Kepler
+hardware has to confirm it.
+
+- PBDMA +0x12c TIMEOUT (section 5.4): nvgpu names the register and its 32-bit PERIOD field (GK20A, written 0xffffffff); the
+  Linux driver writes 1000000 on GK208. NVIDIA's Volta manual gives the unit (microseconds) and the waits it bounds (memory and
+  LB request/acknowledge timeouts, not semaphore acquires). Test on Kepler: read the reset value (Volta: 0x10000) and, with a
+  small period, provoke a slow system-memory GPFIFO fetch and time the MEMACK/MEMDAT_TIMEOUT interrupt against PTIMER.
+- KEPLER_C (0xa297) on discrete chips: envytools lists it for GK20A only, and the Linux and Mesa drivers bind only KEPLER_A/B on
+  the discrete chips. Test: bind 0xa297 on GK104 and GK110 and expect an ILLEGAL_CLASS error.
+- PCIe link speed change (section 15.1a): the full sequence (ASPM off, XP_DL_MGR safe timing, idle waits, retries) is NVIDIA's
+  for GP106; on Kepler the Linux driver only writes the target and the change bit. Test: change speed on a GK104 with and without
+  the GP106 steps and read the link status; check that 0x08b8c0 and XVE 0x150 hold the GP106 fields on Kepler.
+- Thermal threshold interrupts and hardware slowdown (section 15.2): the registers are documented from G84 on (envytools, Linux
+  g84.c) and the Linux driver uses them up to GF1xx, but never on Kepler. Test: program threshold 4 a few degrees above the
+  current temperature with 0x020000 = 0x3ff and 0x020134 enabled, warm the GPU, and check the PTHERM bit of PMC_INTR and
+  FSRM_STATUS (0x0201e0).
+- TSG timeslice unit (section 10.4): the formula (TIMEOUT << SCALE) * 1024 ns is NVIDIA's for Volta, and nvgpu's GK20A code
+  treats the unit as one microsecond; the Kepler header defines only the field positions. Test: two TSGs with busy loops and
+  different timeslices, measure the switch interval with PTIMER timestamps.
+- Suspend with busy channels (section 15.8): nvgpu's preempt-and-unbind sequence is for GK20A; on a discrete Kepler, check that a
+  compute job preempted at suspend completes correctly after a real power cycle.
+- PGRAPH global buffer sizes on the discrete chips (section 11.2): the register units are known (from nvgpu's GK20A header), but
+  the discrete-chip values (bundle CB 0x3000, attrib_nr 0x218, attrib_nr_max 0x324, alpha_nr_max 0x7ff, token limits 0x600/0x7c0/
+  0x200, GPM FIFO depth 0x180/0xc2) exist only in the Linux driver, and whether the buffers' contents must survive a suspend is
+  not stated. Experiment: read the reset values of the PD/SCC/CBM registers on each chip.

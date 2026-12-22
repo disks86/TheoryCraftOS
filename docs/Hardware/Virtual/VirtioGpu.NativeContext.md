@@ -20,6 +20,10 @@ Sources:
 - `mesa/src/intel/dev/virtio/i915_proto.h`
 - `mesa/src/asahi/lib/asahi_proto.h`
 - `mesa/src/panfrost/lib/kmod/virtio/panfrost_proto.h`
+- `libdrm/amdgpu/amdgpu.h` (libdrm 92e145ce): amdgpu_buffer_size_alignments, amdgpu_heap_info, amdgpu_gpu_info
+- `virglrenderer/src/drm_hw.h` (virglrenderer 3103c75c, 2026-12-18; the host side): the ASAHI and PANTHOR context-type numbers
+- Other structures embedded by the protocols (drm_amdgpu_info, drm_asahi_get_params, drm_asahi_gem_bind_object, the msm and
+  i915 submit structures) are the Linux DRM uAPI structures of `linux/include/uapi/drm/` and are documented with those drivers.
 
 Layout tables give the byte offset and size of every member. Nested members are written with their path (`u.msm.va_start`).
 For an array of structures the first element is described and its stride is given. A bitfield row gives the offset of the
@@ -28,9 +32,21 @@ variable-length array.
 
 ## Common DRM native-context structures (capset 6)
 
-The amdgpu part of the capset embeds two libdrm structures (amdgpu_buffer_size_alignments and amdgpu_gpu_info) that are not defined in
-either source tree; their layout here follows the libdrm definitions mirrored in mesa/src/amd/common/ac_linux_drm.h for amdgpu_gpu_info,
-and is **(unverified)** for amdgpu_buffer_size_alignments (taken as two 64-bit sizes) and amdgpu_heap_info (three 64-bit values).
+The amdgpu part of the capset embeds two libdrm structures (amdgpu_buffer_size_alignments and amdgpu_gpu_info), and the
+amdgpu shared page embeds three amdgpu_heap_info. On Linux, Mesa's amdgpu code includes libdrm's own `amdgpu.h` (the
+definitions in `mesa/src/amd/common/ac_linux_drm.h` are a reduced stand-in used only for Windows builds and are 72 bytes
+shorter), and the host side (virglrenderer `src/drm_hw.h`, built with ENABLE_DRM_AMDGPU) includes the same libdrm header, so
+the wire layout is libdrm's. The three libdrm structures are tabulated under "amdgpu native context" below, generated from
+`libdrm/amdgpu/amdgpu.h` (libdrm commit 92e145ce, 2026-11-03) by compiling it for x86-64.
+
+ABI check: every structure in this file was also compiled for i386, 32-bit Arm (EABI hard-float), AArch64, 32-bit big-endian
+PowerPC and RISC-V 64 and compared member by member with the x86-64 layout. They are identical on all of them except
+msm_ccmd_gem_set_iova_req, which is 28 bytes on i386 (the 64-bit `iova` is 4-byte aligned there, so the tail padding
+disappears) and 32 bytes elsewhere. The three libdrm tables were measured on x86-64 only; every 64-bit member in them
+falls on an 8-byte offset and their sizes are multiples of 8, so only their alignment (4 instead of 8 on i386) can differ.
+The amdgpu, i915 and panfrost protocol headers assert at compile time that each request is a multiple of 8 bytes and at most
+8-byte aligned, which rules out such differences for them. The native-context protocols carry no byte-order conversion:
+every field is written and read in native byte order, so guest and host must have the same byte order.
 
 #### VIRTGPU_CAP_BOOL_*
 
@@ -47,11 +63,14 @@ and is **(unverified)** for amdgpu_buffer_size_alignments (taken as two 64-bit s
 | VIRTGPU_DRM_CONTEXT_MSM | 1 |
 | VIRTGPU_DRM_CONTEXT_AMDGPU | 2 |
 | VIRTGPU_DRM_CONTEXT_I915 | 3 |
+| VIRTGPU_DRM_CONTEXT_ASAHI | 4 (defined in virglrenderer `src/drm_hw.h`; Mesa's copy of the header omits it, the asahi driver uses the value directly) |
 | VIRTGPU_DRM_CONTEXT_PANFROST | 5 |
+| VIRTGPU_DRM_CONTEXT_PANTHOR | 6 (virglrenderer `src/drm_hw.h` only; host support for the Arm panthor kernel driver, no guest driver in Mesa 27.0.0-devel) |
 
 #### struct virgl_renderer_capset_drm
 
-Size 520 (0x208) bytes, alignment 8.
+Size 592 (0x250) bytes, alignment 8. (The u.amdgpu member and the union are 568 bytes; the sizes below use libdrm's
+amdgpu_gpu_info, see the note at the top of this file.)
 
 | Offset | Size | Member | Type |
 |---|---|---|---|
@@ -61,7 +80,7 @@ Size 520 (0x208) bytes, alignment 8.
 | 0x00c | 4 | version_patchlevel | uint32_t |
 | 0x010 | 4 | context_type | uint32_t |
 | 0x014 | 4 | pad | uint32_t |
-| 0x018 | 496 | u | union {...} |
+| 0x018 | 568 | u | union {...} |
 | 0x018 | 88 | u.msm | struct {...} |
 | 0x018 | 4 | u.msm.has_cached_coherent | uint32_t |
 | 0x01c | 4 | u.msm.priorities | uint32_t |
@@ -78,13 +97,13 @@ Size 520 (0x208) bytes, alignment 8.
 | 0x060 | 4 | u.msm.has_raytracing | uint32_t |
 | 0x064 | 4 | u.msm.has_preemption | uint32_t |
 | 0x068 | 8 | u.msm.uche_trap_base | uint64_t |
-| 0x018 | 496 | u.amdgpu | struct {...} |
+| 0x018 | 568 | u.amdgpu | struct {...} |
 | 0x018 | 4 | u.amdgpu.address32_hi | uint32_t |
 | 0x01c | bits 0:0 | u.amdgpu.has_vm_always_valid | uint32_t : 1 |
 | 0x01c | bits 31:1 | u.amdgpu.__pad | uint32_t : 31 |
-| 0x020 | 16 | u.amdgpu.alignments | struct amdgpu_buffer_size_alignments |
-| 0x030 | 344 | u.amdgpu.gpu_info | struct amdgpu_gpu_info |
-| 0x188 | 128 | u.amdgpu.marketing_name[128] | char [128] |
+| 0x020 | 16 | u.amdgpu.alignments | struct amdgpu_buffer_size_alignments (libdrm) |
+| 0x030 | 416 | u.amdgpu.gpu_info | struct amdgpu_gpu_info (libdrm) |
+| 0x1d0 | 128 | u.amdgpu.marketing_name[128] | char [128] |
 | 0x018 | 24 | u.intel | struct {...} |
 | 0x018 | 4 | u.intel.pci_bus | uint32_t |
 | 0x01c | 4 | u.intel.pci_dev | uint32_t |
@@ -192,7 +211,7 @@ Size 40 (0x28) bytes, alignment 8.
 
 #### struct msm_ccmd_gem_set_iova_req
 
-Size 32 (0x20) bytes, alignment 8.
+Size 32 (0x20) bytes, alignment 8 (28 bytes, alignment 4, on i386; see the ABI note at the top).
 
 | Offset | Size | Member | Type |
 |---|---|---|---|
@@ -358,6 +377,64 @@ Size 8 (0x8) bytes, alignment 4.
 |---|---|---|---|
 | 0x000 | 4 | base | struct vdrm_ccmd_rsp |
 | 0x004 | 4 | ret | int32_t |
+
+#### struct amdgpu_buffer_size_alignments (libdrm)
+
+Size 16 (0x10) bytes, alignment 8.
+
+| Offset | Size | Member | Type |
+|---|---|---|---|
+| 0x000 | 8 | size_local | uint64_t |
+| 0x008 | 8 | size_remote | uint64_t |
+
+#### struct amdgpu_heap_info (libdrm)
+
+Size 24 (0x18) bytes, alignment 8.
+
+| Offset | Size | Member | Type |
+|---|---|---|---|
+| 0x000 | 8 | heap_size | uint64_t |
+| 0x008 | 8 | heap_usage | uint64_t |
+| 0x010 | 8 | max_allocation | uint64_t |
+
+#### struct amdgpu_gpu_info (libdrm)
+
+Size 416 (0x1a0) bytes, alignment 8.
+
+| Offset | Size | Member | Type |
+|---|---|---|---|
+| 0x000 | 4 | asic_id | uint32_t |
+| 0x004 | 4 | chip_rev | uint32_t |
+| 0x008 | 4 | chip_external_rev | uint32_t |
+| 0x00c | 4 | family_id | uint32_t |
+| 0x010 | 8 | ids_flags | uint64_t |
+| 0x018 | 8 | max_engine_clk | uint64_t |
+| 0x020 | 8 | max_memory_clk | uint64_t |
+| 0x028 | 4 | num_shader_engines | uint32_t |
+| 0x02c | 4 | num_shader_arrays_per_engine | uint32_t |
+| 0x030 | 4 | avail_quad_shader_pipes | uint32_t |
+| 0x034 | 4 | max_quad_shader_pipes | uint32_t |
+| 0x038 | 4 | cache_entries_per_quad_pipe | uint32_t |
+| 0x03c | 4 | num_hw_gfx_contexts | uint32_t |
+| 0x040 | 4 | rb_pipes | uint32_t |
+| 0x044 | 4 | enabled_rb_pipes_mask | uint32_t |
+| 0x048 | 4 | gpu_counter_freq | uint32_t |
+| 0x04c | 16 | backend_disable[4] | uint32_t [4] |
+| 0x05c | 4 | mc_arb_ramcfg | uint32_t |
+| 0x060 | 4 | gb_addr_cfg | uint32_t |
+| 0x064 | 128 | gb_tile_mode[32] | uint32_t [32] |
+| 0x0e4 | 64 | gb_macro_tile_mode[16] | uint32_t [16] |
+| 0x124 | 16 | pa_sc_raster_cfg[4] | uint32_t [4] |
+| 0x134 | 16 | pa_sc_raster_cfg1[4] | uint32_t [4] |
+| 0x144 | 4 | cu_active_number | uint32_t |
+| 0x148 | 4 | cu_ao_mask | uint32_t |
+| 0x14c | 64 | cu_bitmap[4][4] | uint32_t [4][4] |
+| 0x18c | 4 | vram_type | uint32_t |
+| 0x190 | 4 | vram_bit_width | uint32_t |
+| 0x194 | 4 | ce_ram_size | uint32_t |
+| 0x198 | 4 | vce_harvest_config | uint32_t |
+| 0x19c | 4 | pci_rev_id | uint32_t |
+
 
 #### struct amdvgpu_shmem
 

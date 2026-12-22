@@ -4,7 +4,9 @@ Companion to [XeHPG.md](XeHPG.md) (sections 7.2, 7.3, 10.2, 10.5 and 16). Genera
 (`drivers/gpu/drm/xe/xe_wa.c`, `xe_tuning.c`, `xe_reg_whitelist.c`, `xe_wa_oob.rules`, `xe_lrc.c`) and from Mesa's workaround
 database (`src/intel/dev/mesa_defs.json`), restricted to DG2, ATS-M, Meteor Lake and Arrow Lake (graphics versions 12.55, 12.70, 12.71,
 12.74; media versions 12.55 and 13.00); the i915 table of section 2 was compiled by hand from
-`drivers/gpu/drm/i915/gt/intel_workarounds.c` and `intel_lrc.c`. Numbers are Intel's workaround identifiers ("Wa_<number>").
+`drivers/gpu/drm/i915/gt/intel_workarounds.c` and `intel_lrc.c` and then re-checked entry by entry by a script that finds each
+workaround number in that file and prints the condition it sits under (every stepping boundary and platform in section 2 matched).
+Numbers are Intel's workaround identifiers ("Wa_<number>").
 
 Register names are those of [XeHPG.Registers.md](XeHPG.Registers.md), which gives offsets and bit positions.
 
@@ -193,6 +195,9 @@ register (steered); "masked" = upper 16 bits are write enables.
 | 22014600077 | early MTL, render | `CACHE_MODE_SS`: set bit 10 (masked) |
 | 1509727124 | DG2, early MTL, render | `SAMPLER_MODE`: set bit 9 (masked) |
 | 22012856258 | DG2, 12.70 A0 to before B0, render | `ROW_CHICKEN2`: set bit 15 (masked) |
+| 22010960976, 14013347512 | DG2, render | `XEHP_HDC_CHICKEN0`: clear the L1 flush control field for 3D data-port flush events (masked), as xe in 1.2 |
+| 14015150844 | DG2, 12.70-12.71, render | `XEHP_HDC_CHICKEN0`: set "disable atomic chaining of typed writes" (masked, no read-back), as xe in 1.2 |
+| 18019627453 | DG2, render | `CS_DEBUG_MODE1`: set "FF DOP clock gate disable" (masked), as xe in 1.2 |
 | 16018031267, 16018063123 | 12.55 to 12.71, copy engine | `ECOSKPD(base)` (`base + 0x1d0`, masked): bits 12:11 = 1, plus the per-context batch of 10.5 |
 | 14019159160, 16019325821 | DG2 | `RCU_MODE` (`0x14800`, masked): set bit 1 (fixed slice mode) with bit 0; `CCS_MODE` = all compute slices to CCS0 (main document 10.6) |
 
@@ -269,8 +274,11 @@ The four `3DSTATE_SO_BUFFER` headers are separate commands on this family: 3D co
 ## 4. User-space workarounds (Mesa)
 
 From Mesa's workaround database, for the platform identifiers DG2_G10, DG2_G11, DG2_G12, ATSM_G10, ATSM_G11, MTL_U, MTL_H, ARL_U and
-ARL_H. A stepping range in brackets is as the database gives it (the database lists "ARL_U[a0..b0]" for many entries that otherwise
-apply to DG2 only; reproduced as found). "Used in" lists the Mesa files (under `src/`) that test for the workaround; an empty cell
+ARL_H. A stepping range in brackets is as the database gives it. The "ARL_U[a0..b0]" entries carry a different Intel identifier
+for Arrow Lake U in the database (for example 14012437816 appears as 14014479981 for ARL_U) and are limited to steppings A0 to before
+B0. Mesa never applies them: its run-time stepping lookup (`intel_device_info.c`, `intel_device_info_wa_stepping`) returns the
+"release" stepping for every platform except a few later ones and Tiger Lake, so on Arrow Lake U only the unbracketed entries take
+effect. They are kept here as the database lists them; ARL_U is PCI IDs `0x7d41`, `0x7d67`, `0xb640` and ARL_H `0x7d51`, `0x7dd1`. "Used in" lists the Mesa files (under `src/`) that test for the workaround; an empty cell
 means the database knows the workaround but no code in this tree refers to it (handled by the kernel, by the compiler defaults, or not
 needed by Mesa). Descriptions are given where the use site was read; "see file" otherwise.
 
@@ -283,10 +291,10 @@ needed by Mesa). Descriptions are given where the use site was read; "see file" 
 | 14010656390 | DG2_G10 ATSM_G10 |  |  |
 | 14010755945 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 |  |  |
 | 14011273609 | DG2_G10 ATSM_G10 |  |  |
-| 14012437816 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | see file | `intel/compiler/brw/brw_lower_logical_sends.cpp` |
-| 14012688258 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 | see file | `intel/compiler/brw/brw_from_nir.cpp`, `intel/compiler/elk/elk_fs_nir.cpp`, `intel/compiler/jay/jay_from_nir.c` |
-| 14013672992 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 | see file | `intel/compiler/brw/brw_to_binary.cpp` |
-| 14014063774 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 MTL_U MTL_H ARL_U ARL_H | see file | `intel/compiler/brw/brw_from_nir.cpp` |
+| 14012437816 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | LSC fence with a scope wider than the thread group and flush type "none": use flush type "none_6" instead, because the hardware otherwise downgrades the scope to local. | `intel/compiler/brw/brw_lower_logical_sends.cpp` |
+| 14012688258 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 | Cube and cube-array sample messages: do not drop trailing zero U, V, R parameters from the message payload. | `intel/compiler/brw/brw_from_nir.cpp`, `intel/compiler/elk/elk_fs_nir.cpp`, `intel/compiler/jay/jay_from_nir.c` |
+| 14013672992 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 | The end-of-thread send must carry a single-instruction (@1) software scoreboard dependency: emit a SYNC.NOP that carries the source dependency right before it. | `intel/compiler/brw/brw_to_binary.cpp` |
+| 14014063774 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 MTL_U MTL_H ARL_U ARL_H | SYNC.ALLWR before a shared-local-memory fence. | `intel/compiler/brw/brw_from_nir.cpp` |
 | 14014097488 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | After a change of depth/stencil buffer state: PIPE_CONTROL with a post-sync immediate write (as 14016712196). | `gallium/drivers/iris/iris_state.c`, `intel/blorp/blorp_genX_exec_brw.h`, `intel/vulkan/genX_cmd_buffer.c` |
 | 14014176256 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 MTL_U MTL_H ARL_U ARL_H |  |  |
 | 14014414195 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | 3D textures: use a second sampler state with anisotropic filtering turned off. | `gallium/drivers/iris/iris_state.c` |
@@ -294,7 +302,7 @@ needed by Mesa). Descriptions are given where the use site was read; "see file" 
 | 14014851047 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | 3DSTATE_VFG: set Granularity Threshold Disable. | `gallium/drivers/iris/iris_state.c`, `intel/vulkan/genX_gfx_state.c` |
 | 14014949591 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] |  |  |
 | 14015055625 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | Tessellation: set TE distribution off (and geometry distribution off) when the primitive ID is used downstream. | `gallium/drivers/iris/iris_state.c`, `intel/vulkan/genX_gfx_state.c` |
-| 14015360517 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 MTL_U MTL_H ARL_U | see file | `intel/compiler/brw/brw_workaround.cpp` |
+| 14015360517 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 MTL_U MTL_H ARL_U | The first instruction of a shader must run with a non-zero execution mask: insert a dummy MOV at the start unless the first instruction is write-mask-all or covers the full dispatch width. | `intel/compiler/brw/brw_workaround.cpp` |
 | 14015420481 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] |  |  |
 | 14015782607 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | Compute engine: PIPE_CONTROL with CS stall, untyped data-port cache flush and HDC pipeline flush where a flush is needed (and at queue initialization). | `gallium/drivers/iris/iris_state.c`, `intel/vulkan/genX_init_state.c` |
 | 14015868140 | DG2_G10 DG2_G11 ATSM_G10 ATSM_G11 MTL_U MTL_H ARL_U |  |  |
@@ -326,26 +334,30 @@ needed by Mesa). Descriptions are given where the use site was read; "see file" 
 | 16018063123 | DG2_G10 DG2_G11 ATSM_G10 ATSM_G11 MTL_U MTL_H ARL_U | Copy engine: a dummy XY_FAST_COLOR_BLT before MI_FLUSH_DW (the kernel does the equivalent at context restore). | `gallium/drivers/iris/iris_state.c`, `intel/vulkan/genX_cmd_buffer.c`, `intel/vulkan/genX_query.c` |
 | 16021867713 | MTL_U MTL_H ARL_U | Video decode/encode: workaround in the MFX pipe mode programming (the kernel disables MFX pipe clock gating). | `intel/vulkan/genX_cmd_video.c`, `intel/vulkan/genX_cmd_video_enc.c` |
 | 18012201914 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 |  |  |
-| 18012660806 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | Device information fix-up (see file). | `intel/dev/intel_device_info.c` |
+| 18012660806 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | Limit the geometry-shader URB entries to 1536. | `intel/dev/intel_device_info.c` |
 | 18013179988 | DG2_G10 DG2_G12 ATSM_G10 MTL_U MTL_H ARL_U ARL_H |  |  |
 | 18019110168 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | Mesh shading: per-primitive attribute remapping table handled in software. | `intel/compiler/brw/brw_nir.h`, `intel/vulkan/anv_device.c`, `intel/vulkan/anv_dgc_set.c`, `intel/vulkan/anv_physical_device.c`, `intel/vulkan/genX_gfx_state.c` |
 | 18019816803 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | PIPE_CONTROL (PSS stall sync) whenever the depth/stencil write enable state changes between draws. | `gallium/drivers/iris/iris_blorp.c`, `gallium/drivers/iris/iris_state.c`, `intel/vulkan/anv_device.c`, `intel/vulkan/genX_blorp_exec.c`, `intel/vulkan/genX_gfx_state.c` |
 | 18020335297 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | Changing the CC viewport: needs a CS stall (mesh) or a dummy draw so the new viewport is latched. | `gallium/drivers/iris/iris_state.c`, `intel/vulkan/genX_gfx_state.c` |
-| 18022330953 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 MTL_U MTL_H ARL_U | Device-generated commands: restriction on the generated draw sequence (see file). | `intel/vulkan/genX_cmd_dgc.c` |
+| 18022330953 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 MTL_U MTL_H ARL_U | The Meteor Lake number of 22011440098: in 3D mode, right after a push-constant allocation command emit a zero-length 3DSTATE_CONSTANT_ALL with Shader Update Enable = `0x1f` (all five stages), with no commit in between; the device-generated command shaders and the simple-shader path do the same. | `intel/vulkan/genX_cmd_dgc.c` |
 | 18022508906 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 MTL_U MTL_H ARL_U ARL_H | Stream output: rule for the SOL "Rendering Disable"/render stream select when no stream is rasterized. | `gallium/drivers/iris/iris_state.c`, `intel/vulkan/genX_gfx_state.c` |
 | 18023881693 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 MTL_U MTL_H ARL_U ARL_H |  |  |
-| 18040209780 | MTL_U MTL_H ARL_U ARL_H | Ignore the GS thread count reported by hwconfig (336); use the built-in value. | `intel/dev/intel_device_info.c`, `intel/dev/intel_hwconfig.c` |
-| 22011440098 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 | Device-generated commands: workaround in the generation shader (see file). | `intel/vulkan/genX_cmd_dgc.c` |
+| 18040209780 | MTL_U MTL_H ARL_U ARL_H | Maximum geometry-shader threads = 312; a hwconfig value of 336 for the total GS threads is ignored. | `intel/dev/intel_device_info.c`, `intel/dev/intel_hwconfig.c` |
+| 22011440098 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 | In 3D mode, right after a push-constant allocation command emit a zero-length 3DSTATE_CONSTANT_ALL with Shader Update Enable = `0x1f`, with no commit in between (also in generated and internal-shader command streams). | `intel/vulkan/genX_cmd_dgc.c` |
 | 22012699309 | DG2_G10 DG2_G12 ATSM_G10 | Tessellation: TE distribution mode RR_STRICT instead of RR_FREE. | `gallium/drivers/iris/iris_state.c`, `intel/vulkan/genX_gfx_state.c` |
 | 22012766191 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] |  |  |
 | 22013045878 | DG2_G10 DG2_G12 ATSM_G10 |  |  |
 | 22013073587 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 |  |  |
-| 22013689345 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | see file | `intel/compiler/brw/brw_workaround.cpp` |
+| 22013689345 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | A shader that performs any untyped global-memory (UGM) write or atomic must end with a UGM fence before its end-of-thread. | `intel/compiler/brw/brw_workaround.cpp` |
 | 22014344549 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 |  |  |
 | 22014412737 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 ARL_U[a0..b0] | After a point or line draw with one or two vertices: PIPE_CONTROL with post-sync immediate write. | `gallium/drivers/iris/iris_state.c`, `intel/vulkan/genX_cmd_draw.c` |
 | 22015614752 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 MTL_U MTL_H ARL_U ARL_H | Images used by more than one engine are aligned to 64 KiB. | `intel/isl/isl.c`, `intel/vulkan/anv_allocator.c` |
-| 22018402687 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 MTL_U MTL_H ARL_U ARL_H | Indirect/device-generated draws: workaround in the generated command layout (see file). | `gallium/drivers/iris/iris_state.c`, `intel/vulkan/anv_dgc_layout.c`, `intel/vulkan/anv_dgc_set.c`, `intel/vulkan/anv_internal_kernels.c`, `intel/vulkan/genX_cmd_dgc.c`, `intel/vulkan/genX_cmd_draw.c`, `intel/vulkan/genX_cmd_draw_generated_indirect.h`, `intel/vulkan/genX_gfx_state.c` |
+| 22018402687 | DG2_G10 DG2_G11 DG2_G12 ATSM_G10 ATSM_G11 MTL_U MTL_H ARL_U ARL_H | Just before every draw with tessellation enabled, re-send the last 3DSTATE_DS so the domain-shader state is marked dirty (also in device-generated draws). | `gallium/drivers/iris/iris_state.c`, `intel/vulkan/anv_dgc_layout.c`, `intel/vulkan/anv_dgc_set.c`, `intel/vulkan/anv_internal_kernels.c`, `intel/vulkan/genX_cmd_dgc.c`, `intel/vulkan/genX_cmd_draw.c`, `intel/vulkan/genX_cmd_draw_generated_indirect.h`, `intel/vulkan/genX_gfx_state.c` |
 | 22019225126 | MTL_U MTL_H ARL_U ARL_H | Compressed depth/stencil/HiZ copies are done on the render engine, not the copy engine. | `intel/vulkan/anv_blorp.c` |
 
 Workarounds whose use sites are in the shader compiler (`intel/compiler/brw/*`: 14012437816, 14012688258, 14013672992, 14014063774,
-14015360517, 22013689345) change generated EU code; see [ExecutionUnitIsa.md](ExecutionUnitIsa.md).
+14015360517, 22013689345) change generated EU code; the instructions they use are in [ExecutionUnitIsa.md](ExecutionUnitIsa.md).
+Their descriptions come from the use sites in `brw_lower_logical_sends.cpp`, `brw_from_nir.cpp`, `brw_to_binary.cpp` and
+`brw_workaround.cpp`; the device-information entries from `intel_device_info.c` and `intel_hwconfig.c`; 22011440098/18022330953
+from `gallium/drivers/iris/iris_state.c` and `intel/vulkan/genX_simple_shader.c`; 22018402687 from `intel/vulkan/genX_cmd_draw.c`.
+Entries with an empty description cell are not referenced by any code in the Mesa tree.

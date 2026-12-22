@@ -6,16 +6,25 @@ Companion to [MaliBifrost.md](MaliBifrost.md). Generated from the counter databa
 layout.
 
 Each block in the dump buffer is 64 counters of 32 bits (256 bytes). The index is the counter number inside its block, so its
-byte offset inside the block is 4 * index. Indices not listed hold no documented counter. Block order in the buffer written by
-a PERFCNT_SAMPLE command (as Linux sizes it and Mesa reads it): the GPU front-end (job manager) block, the tiler block, one
+byte offset inside the block is 4 * index. Indices not listed hold no documented counter. Indices 0 to 3 of every block are a
+header, not counters: index 2 holds the PRFCNT_EN mask the block was sampled with (kbase `hwcnt/mali_kbase_hwcnt_gpu.h`: four
+header values and 60 counters per block), which is why no counter is listed below index 4.
+
+Block order in the buffer written by a PERFCNT_SAMPLE command: the GPU front-end (job manager) block, the tiler block, one
 memory-system block per L2 slice (MEM_FEATURES[11:8] + 1), then one shader-core block per bit position 0 to
-fls(SHADER_PRESENT) - 1. Linux sizes the buffer with fls(SHADER_PRESENT) shader-core blocks (a block for every bit position,
-present or not), while Mesa reads popcount(SHADER_PRESENT) blocks; the two agree only when SHADER_PRESENT has no holes, and how
-the hardware lays out blocks for a sparse core mask is not stated by the sources **(unverified)**. The enable registers
-PRFCNT_JM_EN, PRFCNT_TILER_EN, PRFCNT_MMU_L2_EN and PRFCNT_SHADER_EN select which counters of each block are collected; Linux
-writes all ones. PERFCNT_CFG bits [9:8] select counter set 0 or 1 (SETSEL); Mesa always samples set 0 (the counterset field of
-its enable request is left 0), so the tables below are read with set 0. What set 1 (or SHADER_CONFIG bit 3, ALT_COUNTERS)
-collects is not documented by the sources.
+fls(SHADER_PRESENT) - 1. A bit position whose core is absent still takes a block. Linux sizes the buffer this
+way, and kbase lays the buffer out the same way (its shader block count is fls64 of the core mask, not the popcount; kbase
+`hwcnt/mali_kbase_hwcnt_gpu.c`). Mesa reads popcount(SHADER_PRESENT) shader blocks, so for a core mask with holes Mesa's reading
+is wrong past the first hole; index shader blocks by core number.
+
+Enable registers: PRFCNT_JM_EN, PRFCNT_TILER_EN, PRFCNT_MMU_L2_EN and PRFCNT_SHADER_EN select which counters of each block are
+collected. Bit n of a mask enables the four values 4n to 4n + 3 of that block type (kbase), so with 64 values per block only
+bits 0 to 15 select existing values. Linux writes all ones. What an absent core's block contains is not stated by any source.
+
+Counter sets: PERFCNT_CFG bits [9:8] (SETSEL) choose set 0 (primary), 1 (secondary) or 2 (tertiary) in kbase's terms. On JM
+parts kbase defines the secondary set only for the shader-core and memory-system blocks; for the front-end and tiler blocks the
+secondary set is undefined (kbase does not expose it). No source names the counters of set 1 or 2, so the tables below are set 0
+(Mesa always samples set 0). What SHADER_CONFIG bit 3 (ALT_COUNTERS) selects is not documented either.
 
 ## Contents
 

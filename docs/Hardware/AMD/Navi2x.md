@@ -21,7 +21,7 @@ chips are in their own documents:
 - [Navi1x.md](Navi1x.md) (GFX10, the predecessor), [Navi3x.md](Navi3x.md) (GFX11, the successor) and [Vega.md](Vega.md) (GFX9) for
   comparison.
 
-Long lists are in five companion files generated from the reference headers:
+Long lists are in six companion files generated from the reference headers and data tables:
 
 - [Navi2x.Registers.md](Navi2x.Registers.md): the GFX10.3 pipeline registers that user-mode drivers know (config, SH, context and
   user-config ranges, plus the system registers listed in the database), every bit field and enumerated value.
@@ -32,6 +32,7 @@ Long lists are in five companion files generated from the reference headers:
 - [Navi2x.ClearState.md](Navi2x.ClearState.md): the clear-state context register defaults and the machine code of the cleaner shader.
 - [Navi2x.Packets.md](Navi2x.Packets.md): the PM4 type-3 opcodes, every SDMA 5.x packet word by word, and the queue descriptors (MQD)
   and preemption metadata.
+- [Navi2x.ProductNames.md](Navi2x.ProductNames.md): product names per PCI device and revision ID (from libdrm's `amdgpu.ids`).
 
 ## 1. Scope and identification
 
@@ -45,14 +46,30 @@ All devices have PCI vendor ID `0x1002`.
 | Navi 22 (Navy Flounder) | `0x73C0`, `0x73C1`, `0x73C3`, `0x73DA`, `0x73DB`, `0x73DC`, `0x73DD`, `0x73DE`, `0x73DF` | Radeon RX 6700/6750, mobile 6800M | discrete | 10.3.2 |
 | Navi 23 (Dimgrey Cavefish) | `0x73E0`, `0x73E1`, `0x73E2`, `0x73E3`, `0x73E8`, `0x73E9`, `0x73EA`, `0x73EB`, `0x73EC`, `0x73ED`, `0x73EF`, `0x73FF` | Radeon RX 6600/6650, Pro W6600 | discrete | 10.3.4 |
 | Navi 24 (Beige Goby) | `0x7420`, `0x7421`, `0x7422`, `0x7423`, `0x7424`, `0x743F` | Radeon RX 6400/6500, Pro W6400 | discrete | 10.3.5 |
-| Van Gogh | matched through the display class and the IP discovery table (no fixed list) | Steam Deck APU | APU | 10.3.1 |
+| Van Gogh | matched through the display class and the IP discovery table (no fixed list); `0x163F` seen in practice | Steam Deck APU | APU | 10.3.1 |
 | Rembrandt (Yellow Carp) | `0x164D`, `0x1681` | Ryzen 6000 mobile (Radeon 660M/680M) | APU | 10.3.3 |
-| Raphael graphics | matched through discovery | Ryzen 7000 desktop integrated graphics | APU | 10.3.6 |
-| Mendocino | matched through discovery | Ryzen 7020 mobile | APU | 10.3.7 |
+| Raphael graphics | matched through discovery; `0x164E` seen in practice | Ryzen 7000 desktop integrated graphics (Radeon 610M) | APU | 10.3.6 |
+| Mendocino | matched through discovery; `0x1506` (AMD PAL `amdgpu_asic.h`; libdrm names it Radeon 610M) | Ryzen 7020 mobile (Radeon 610M) | APU | 10.3.7 |
 
-The product column is for orientation only (unverified per device ID). A driver identifies the generation from the GC version in the
-IP discovery table ([AmdgpuCore.md](AmdgpuCore.md)); the PCI ID list matters only to decide whether to bind at all. The Linux driver
-binds any AMD device of the display class whose discovery table it can read, which is how the APUs without a fixed list are found.
+The product column summarises the per-revision names that libdrm's `amdgpu.ids` table gives, with the product families of the
+kernel's hardware list (`Documentation/gpu/amdgpu/apu-asic-info-table.csv`: Steam Deck, Ryzen 6000, Ryzen 7000, Ryzen 7x20); the full (device, revision, product)
+list is in [Navi2x.ProductNames.md](Navi2x.ProductNames.md). Names are for display only. A driver identifies the generation from the
+GC version in the IP discovery table ([AmdgpuCore.md](AmdgpuCore.md)); the PCI ID list matters only to decide whether to bind at all.
+The Linux driver binds any AMD device of the display class whose discovery table it can read, which is how the APUs without a fixed
+list are found.
+
+Values read from real chips (Mesa `src/amd/common/amdgpu_devices.c`, device-information captures used by Mesa's offline tools):
+
+| Chip | Device / PCI rev | `chip_rev` / external rev | `GB_ADDR_CONFIG` | SE × SA, CUs per SA | RBs (mask) | TCCs | MALL |
+|---|---|---|---|---|---|---|---|
+| Navi 21 (RX 6800) | `0x73BF` / `0xC3` | `0x01` / `0x29` | `0x00000444` | 4 × 2, 10 (60 CUs active: one SE fully harvested) | 16 (`0xFF0F`) | 16 | 128 MiB |
+| Van Gogh | `0x163F` / `0xAE` | `0x00` / `0x01` | `0x00000142` | 1 × 1, 8 | 2 (`0x3`) | 4 | none |
+| Rembrandt | `0x1681` / `0xC3` | `0x02` / `0x20` | `0x00000242` | 1 × 2, 6 | 4 (`0xF`) | 4 | none |
+| Raphael (GC 10.3.6) | `0x164E` / `0xC1` | `0x01` / `0x02` | `0x00000042` | 1 × 1, 2 | 1 (`0x1`) | 2 | none |
+
+The Navi 21 capture shows a whole SE harvested (SE 1 has no active CU), the case that the binner workaround of section 7.8 covers.
+The external revisions agree with section 1.2 (`0x01 + 0x28 = 0x29`; Rembrandt `0x1681` reports `0x20`). All four report 8 hardware
+contexts, a 100 MHz GPU counter (`gpu_counter_freq` 100000 kHz) and the kernel value `num_shader_visible_vgprs` = 1024.
 
 The kernel family numbers reported to user mode are: `NV` (143, `0x8F`) for the four discrete chips, `VGH` (144) for Van Gogh, `YC`
 (146) for Rembrandt, `GC_10_3_6` (149) and `GC_10_3_7` (151). The APU flag is set for GC 10.3.1, 10.3.3, 10.3.6 and 10.3.7.
@@ -82,25 +99,47 @@ wrong: treat VCN instance 1 as harvested (absent).
 |---|---|---|---|---|---|---|---|---|
 | GC | 10.3.0 | 10.3.2 | 10.3.4 | 10.3.5 | 10.3.1 | 10.3.3 | 10.3.6 | 10.3.7 |
 | SDMA | 5.2.0 | 5.2.2 | 5.2.4 | 5.2.5 | 5.2.1 | 5.2.3 | 5.2.6 | 5.2.7 |
-| SDMA instances | 4 | 2 (unverified) | 2 (unverified) | 1 (unverified) | 1 | 1 | 1 | 1 |
-| MMHUB | 2.1.0 | 2.1.1 (unverified) | 2.1.1 (unverified) | 2.1.2 | 2.3.0 | 2.3.0 or 2.4.x | 2.4.x | 2.4.x |
+| SDMA instances | 4 | 2 | 2 | 1 | 1 | 1 | 1 | 1 |
+| MMHUB | 2.1.0 | 2.1.0 or 2.1.1 | 2.1.0 or 2.1.1 | 2.1.2 | 2.3.0 | 2.3.0 or 2.4.x | 2.4.x | 2.4.x |
 | MP0 (PSP) / MP1 (SMU) | 11.0.7 | 11.0.11 | 11.0.12 | 11.0.13 | 11.5.0 | 13.0.1 or 13.0.3 | 13.0.5 | 13.0.8 |
 | OSSSYS (IH) | 5.2.x | 5.2.x | 5.2.x | 5.2.x | 5.2.x | 5.2.x | 5.2.x | 5.2.x |
 | HDP | 5.2.x | 5.2.x | 5.2.x | 5.2.x | 5.2.x | 5.2.x | 5.2.x | 5.2.x |
-| NBIO | 3.3.x | 3.3.x | 3.3.x | 3.3.x | 7.2.x | 7.2.x / 7.3.0 | 7.5.x | 7.x |
-| SMUIO | 11.0.x | 11.0.x | 11.0.x | 11.0.x | 11.5.0 | 13.0.1 | 13.0.3 (unverified) | 13.0.x |
+| NBIO | 3.3.x | 3.3.x | 3.3.x | 3.3.x | 7.2.0 | 7.2.1 or 7.3.0 | 7.5.0 or 7.5.1 | 7.5.0 or 7.5.1 |
+| SMUIO | 11.0.x | 11.0.x | 11.0.x | 11.0.x | 11.5.0 | 13.0.1 | 13.0.3 or 13.0.x | 13.0.x |
 | UMC | 8.7.0 | 8.7.x | 8.7.x | 8.7.x | 8.x | 8.x | none | none |
-| VCN | 3.0.0 (+3.0.x) | 3.0.0 (+3.0.1) | 3.0.16 | 3.0.33 (no JPEG) | 3.0.2 | 3.1.1 | 3.1.2 | 3.1.2 |
+| VCN | 3.0.0 (+3.0.x) | 3.0.0 (+3.0.1) | 3.0.16 | 3.0.33 (no JPEG) | 3.0.2 | 3.1.1 | 3.1.2 | 3.1.2 or 3.1.1 (unverified) |
 | DCN | 3.0.0 | 3.0.0 | 3.0.2 | 3.0.3 | 3.0.1 | 3.1.2 or 3.1.3 | 3.1.5 | 3.1.6 |
 
-Entries with "x", "or" or "(unverified)" were not read out of a discovery dump; the code paths that consume them accept every listed
+The SDMA instance counts are those the Linux driver hard-coded before it read them from the discovery table (Linux v5.15,
+`drivers/gpu/drm/amd/amdgpu/sdma_v5_2.c`, `sdma_v5_2_early_init`: Sienna Cichlid 4; Navy Flounder and Dimgrey Cavefish 2; Van Gogh,
+Beige Goby and Yellow Carp 1). The per-chip base headers are no evidence either way (`sienna_cichlid_ip_offset.h` defines SDMA0
+and SDMA1 bases, `beige_goby_ip_offset.h` and `yellow_carp_offset.h` SDMA0 only, `dimgrey_cavefish_ip_offset.h` and
+`vangogh_ip_offset.h` none), so the counts rest on the v5.15 driver; the current driver reads them from the discovery table. In the same v5.15 driver the MMHUB fault decoder used one client table for Sienna Cichlid,
+Navy Flounder and Dimgrey Cavefish and another for Beige Goby; in v5.16 these became the cases 2.1.0/2.1.1 and 2.1.2, so Navi 22 and
+23 report 2.1.0 or 2.1.1 (which one each reports is not recorded in any source used here). The NBIO column follows the v5.15
+`nbio_v7_2.c`, whose only chip-specific branches select the alternative registers for Yellow Carp (now the 7.2.1 and 7.3.0 cases),
+so Van Gogh takes the plain 7.2.0 path; 7.5.0 and 7.5.1 are the two later APUs, in an order no source here states.
+
+Entries with "x" or "or" were not read out of a discovery dump; the code paths that consume them accept every listed
 variant with the same behaviour (IH 5.2.0 and 5.2.1 are both handled as OSSSYS 5.x; HDP 5.2.0 uses the HDP 5.0 sequences and 5.2.1 the
 HDP 5.2 ones; NBIO 2.3.x and 3.3.0-3.3.3 use the NBIO 2.3 sequences, NBIO 7.2.0, 7.2.1, 7.3.0, 7.5.0 and 7.5.1 the NBIO 7.2 sequences;
 SMUIO 11.0.6, 11.5.0 and 13.0.1 the SMUIO 11.0.6 set and 13.0.3 its own; MMHUB 2.3.0, 2.4.0 and 2.4.1 the MMHUB 2.3 sequences and
 everything else the MMHUB 2.0/2.1 sequences). The DCN column is confirmed by the display firmware selection (section 8): DCN 3.0.0
 with GC 10.3.0 is Navi 21 and with any other GC is Navi 22; 3.0.1 is Van Gogh, 3.0.2 Navi 23, 3.0.3 Navi 24, 3.1.2/3.1.3 Yellow Carp,
-3.1.5 and 3.1.6 the two later APUs (which of the two is GC 10.3.6 is inferred from firmware naming, unverified). Navi 24 has no JPEG
-engine. GC 10.3.6 and 10.3.7 have no separate UMC block in the driver (unverified that none exists in hardware).
+3.1.5 the GC 10.3.6 APU and 3.1.6 the GC 10.3.7 APU: the display clock manager of DCN 3.1.5 talks to the SMU through the MP 13.0.5
+register header and that of DCN 3.1.6 through the MP 13.0.8 header (`display/dc/clk_mgr/dcn315/dcn315_smu.c`,
+`dcn316/dcn316_smu.c`), and MP 13.0.5 / 13.0.8 are the GC 10.3.6 / 10.3.7 PSP and SMU versions. The kernel's own hardware list
+(Linux `Documentation/gpu/amdgpu/apu-asic-info-table.csv` and `dgpu-asic-info-table.csv`) states the pairings directly: Raphael (also
+Granite Ridge and Dragon Range) = DCN 3.1.5, GC 10.3.6, SDMA 5.2.6, MP0/MP1 13.0.5; Mendocino = DCN 3.1.6, GC 10.3.7, SDMA 5.2.7,
+MP0/MP1 13.0.8; Rembrandt = DCN 3.1.2, GC 10.3.3, SDMA 5.2.3, MP 13.0.3; Van Gogh = DCN 3.0.1, GC 10.3.1, SDMA 5.2.1, MP 11.5.0; and
+for the four discrete chips the DCN, GC, VCN, SDMA and MP versions of the table above. That list disagrees with the table above on
+two VCN versions: it gives VCN 3.1.0 for Van Gogh and VCN 3.1.1 for Mendocino. The driver code supports 3.0.2 for Van Gogh (the Steam
+Deck firmware quirk of section 13 is keyed on VCN 3.0.2, and the driver has no VCN 3.1.0 case at all), so the list is wrong there;
+for Mendocino the driver accepts both 3.1.1 (firmware `yellow_carp_vcn.bin`) and 3.1.2 (`vcn_3_1_2.bin`) with the same code, and
+which one Mendocino reports is not settled by any source (the 3.1.2 in the table is unverified; section 19). Navi 24 has no JPEG
+engine. GC 10.3.6
+and 10.3.7 have no UMC block in the driver: the memory controller is not programmed or queried by it (no ECC reporting), so a driver
+needs none.
 
 ## 2. Sources
 
@@ -120,7 +159,43 @@ Linux kernel, `drivers/gpu/drm/amd/` (commit 21eda3ea):
 - Register headers `include/asic_reg/gc/gc_10_3_0_{offset,sh_mask}.h`, `mmhub/mmhub_2_0_0_*`, `mmhub/mmhub_2_3_0_*`,
   `oss/osssys_5_0_0_*`, `nbio/nbio_2_3_*`, `athub/athub_2_1_0_*`, `hdp/hdp_5_0_0_*`, `smuio/smuio_11_0_6_*`, and the per-chip
   `include/sienna_cichlid_ip_offset.h`, `dimgrey_cavefish_ip_offset.h`, `beige_goby_ip_offset.h`, `vangogh_ip_offset.h`,
-  `yellow_carp_offset.h` (segment bases).
+  `yellow_carp_offset.h` (segment bases); `include/asic_reg/nbio/nbio_7_2_0_{offset,sh_mask}.h` (NBIO 7.x, section 7.2.1);
+  `include/asic_reg/umc/umc_8_7_0_{offset,sh_mask}.h` and `amdgpu/umc_v8_7.h` (section 9.7).
+- `amdgpu/amdgpu_device.c`, `amdgpu/amdgpu_drv.c`, `amdgpu/amdgpu_fence.c`, `amdgpu/amdgpu_gfx.c`, `pm/swsmu/amdgpu_smu.c`,
+  `pm/swsmu/smu11/vangogh_ppt.c`, `pm/swsmu/smu11/sienna_cichlid_ppt.c` (S0ix, section 15.7; the SMU ECC table, section 9.7).
+- `display/dc/clk_mgr/dcn315/dcn315_smu.c`, `display/dc/clk_mgr/dcn316/dcn316_smu.c` (DCN-to-MP pairing, section 1.3).
+- `amdgpu/amdgpu_reg_access.c` (register reads beyond the BAR go through the SMN index/data pair).
+
+Linux kernel v5.15 (tag `v5.15`, fetched from the public kernel repository; older than the commit above, used where the current
+driver reads a value from the discovery table that the older one hard-coded per chip): `amdgpu/sdma_v5_2.c` (SDMA instance count per
+chip), `amdgpu/nv.c` (Navy Flounder using the Sienna Cichlid base table, external revisions, reset method per chip),
+`amdgpu/mmhub_v2_0.c` (client table per chip), `amdgpu/nbio_v7_2.c` (the Yellow Carp-only register paths). Mainline agrees with every
+value taken from it; mainline only moved the selection to the IP version.
+
+libdrm, `data/amdgpu.ids` (product names; [Navi2x.ProductNames.md](Navi2x.ProductNames.md)). Mainline Linux and Mesa carry no
+product names.
+
+AMD, "RDNA 2" Instruction Set Architecture Reference Guide (30 November 2020 edition, from GPUOpen): section 8.2.10 "Ray Tracing"
+(Tables 48 VGPR contents, 49 resource contents, 50 return modes; instruction restrictions), section 12.16 (MIMG opcodes 230 and 231),
+section 8.2 image resource table (`LLC_NOALLOC` values, `BIG_PAGE`). Mesa agrees with every field it uses; it does not use the A16
+forms, return mode 0, box growing or `big_page`, which come from the guide only.
+
+LLVM AMDGPU backend, assembler test `llvm/test/MC/AMDGPU/gfx1030_new.s` (`image_bvh_intersect_ray` and
+`image_bvh64_intersect_ray` with and without `a16`: 11/12 address VGPRs, 8/9 with A16, opcodes 230/231 in the encodings; agrees with
+the ISA guide).
+
+AMD Platform Abstraction Library (PAL, AMD's own user-mode driver core, read-only tree `pal/src`):
+`core/hw/amdgpu_asic.h` (family numbers and external-revision ranges, device `0x1506` = Mendocino),
+`core/hw/gfxip/gfx9/gfx9SettingsLoader.cpp` (per-chip workarounds), `gfx9PerfExperiment.cpp` (counter start/stop, thread-trace
+stop), `gfx9UniversalCmdBuffer.cpp` (VRS rate encoding and `PA_CL_VRS_CNTL`), `gfx9MaskRam.cpp`, `rpm/gfx9/gfx9RsrcProcMgr.cpp` and
+`settings_gfx9.json` (VRS HTILE encodings), `gfx9Device.cpp` (BVH and buffer descriptors, `CalcLlcNoalloc`, BIG_PAGE rules),
+`chip/gfx10_sq_ko_reg.h` (BVH descriptor layout). Where PAL and Mesa differ, both are given; Mesa is the driver this document
+otherwise follows.
+
+Linux `Documentation/gpu/amdgpu/apu-asic-info-table.csv` and `dgpu-asic-info-table.csv` (the kernel's per-product IP version list,
+section 1.3).
+
+Chips and Cheese, "AMD's RDNA 2: Shooting For the Top" (intersection-test rate per clock in the texture path; section 3 only).
 
 Mesa, `src/amd/` (commit 3a97c266):
 
@@ -134,7 +209,16 @@ Mesa, `src/amd/` (commit 3a97c266):
   `compiler/instruction_selection/aco_select_nir_intrinsics.cpp` (intersection instruction operands); the software emulation of the
   instruction in `radv_nir_rt_common.c` was used as a reference for the result format.
 - Variable-rate shading: `vulkan/radv_cmd_buffer.c`, `vulkan/radv_pipeline_graphics.c`, `vulkan/radv_shader.c`, `vulkan/radv_device.c`
-  and the NIR passes that export and import the rate (`common/nir/ac_nir_lower_*`, `vulkan/nir/radv_nir_lower_*`).
+  and the NIR passes that export and import the rate (`common/nir/ac_nir_lower_*`, `vulkan/nir/radv_nir_lower_*`); the multiply
+  combiner from `vulkan/radv_physical_device.c` (strict multiply property) and the combiner-mode enum of `registers/gfx103.json`.
+- `common/amdgpu_devices.c` (device information captured from real Navi 21, Van Gogh, Rembrandt and Raphael systems, section 1.1).
+- RB+: `common/ac_formats.c` (`ac_set_sx_downconvert_state_for_mrt`), `src/gallium/drivers/radeonsi/si_state.c` (blend optimisation,
+  `DISABLE_DUAL_QUAD`).
+- L2 coherency: `common/ac_gpu_info.c` (`tcc_rb_non_coherent`), `common/ac_surface.c` (pipe misalignment),
+  `src/gallium/drivers/radeonsi/si_barrier.c`, `si_pipe.h`, `vulkan/radv_cmd_buffer.c`.
+- Thread trace and counters: `common/ac_sqtt.c`, `common/ac_gpu_info.c` (`has_sqtt_rb_harvest_bug`, `never_stop_sq_perf_counters`),
+  `src/gallium/drivers/radeonsi/si_perfcounter.c`.
+- `common/ac_cmdbuf_sdma.c` (SDMA constant-fill limit), `vulkan/radv_physical_device.c` (NGG use on GFX10.3).
 
 ## 3. Hardware overview
 
@@ -142,7 +226,11 @@ A Navi2x chip contains the same blocks as a Navi1x chip ([Navi1x.md](Navi1x.md) 
 
 - **Graphics core (GC 10.3).** Shader engines (SE) are divided into shader arrays (SA); whole SAs can be fused off (new on GFX10.3),
   as well as individual WGPs and render backends. The texture path executes the new BVH intersection instructions (section
-  11.10; the commonly quoted "one ray accelerator per compute unit" is not stated in the sources, unverified). The rasteriser
+  11.10): one instruction tests a ray against the four children of a box node or against one triangle (AMD "RDNA 2" ISA reference
+  guide, section 8.2.10). The intersection hardware sits in each compute unit's texture path and tests four ray/box pairs or one
+  ray/triangle pair per clock (Chips and Cheese, "AMD's RDNA 2: Shooting For the Top"; the article does not count units per CU, and
+  AMD's marketing name for the unit, "ray accelerator", one per CU, is not stated by any source used here; a throughput figure only,
+  not needed to program the hardware). The rasteriser
   supports variable-rate shading (section 11.11). The GE has two graphics pipes, each
   with two queues; the kernel drives one ring on each pipe.
 - **MALL / Infinity Cache.** The discrete chips have a memory-attached last-level cache behind the data fabric: 128 MiB on Navi 21,
@@ -225,11 +313,18 @@ The bases come from the IP discovery table; these are the values in the referenc
 | VCN | 0: `0x7800`, 1: `0x7E00` | same | same | same | same |
 | ATHUB | 0: `0x0C00` | same | same | 0: `0x0C00`, 1: `0x13300` | 0: `0x0C00`, 1: `0x13300` |
 | MMHUB | 0: `0x1A000` | same | same | 0: `0x13200`, 1: `0x1A000` | 0: `0x13200`, 1: `0x1A000` |
-| MP2 | none | none | none | 0: `0x16400` | 0: `0x16000` (unverified which segment) |
+| MP2 | none | none | none | 0: `0x16400` | 0: `0x16000` (the same segment-0 base as MP0 and MP1 on this chip) |
 | ISP | none | none | none | 0: `0x18000` | (not listed) |
 
-Navi 22, GC 10.3.6 and GC 10.3.7 have no per-chip base header in the reference; take the bases from the discovery table (they are
-expected to follow Navi 21 and Rembrandt respectively, unverified). Only Navi 21 has SDMA instances 2 and 3 in the third GC segment.
+The headers list further segments beyond those in the table, with dword indices past the register BAR (for example GC segment 3 at
+`0x02402C00` on Navi 21, reached through the SMN index/data pair); a driver that uses only the register offsets of the companions
+needs only the segments above. Rembrandt's MP0, MP1 and MP2 share all five
+bases (`0x16000`, `0x0243FC00`, `0x00DC0000`, `0x00E00000`, `0x00E40000`).
+
+**Navi 22** has no base header of its own because it uses the Navi 21 bases: the Linux driver's fallback for a board without a
+readable discovery table called the Sienna Cichlid base-table initialiser for Navy Flounder (Linux v5.15, `amdgpu/nv.c`,
+`nv_reg_base_init`). **GC 10.3.6 and GC 10.3.7** have no base header anywhere in the reference trees; take their bases from the
+discovery table (section 19 says how to confirm them). Only Navi 21 has SDMA instances 2 and 3 in the third GC segment.
 Where a companion table gives "Byte offset" it was computed with the bases above.
 
 ## 5. Register reference
@@ -371,9 +466,12 @@ Same mechanism as GFX10 ([Navi1x.md](Navi1x.md) section 6.7), with the GFX10.3 r
 The "is it already programmed" probe (write `0xDEADBEEF` through the ESGS alias and read the real register) is done only on the discrete
 chips (GC 10.3.0, 10.3.2, 10.3.4, 10.3.5); on the APUs the reference treats the CAM as already programmed by firmware and skips the
 check entirely: the check reports "already programmed", so the reference never writes the pairs on Van Gogh, Rembrandt, GC 10.3.6
-or GC 10.3.7. On the discrete chips the pairs are written only when the probe shows the CAM is not yet set. Whether writing the CAM on
-an APU is harmless is unverified (firmware may own it there); follow the reference and leave it alone. A virtual function does not touch the
-CAM.
+or GC 10.3.7. On the discrete chips the pairs are written only when the probe shows the CAM is not yet set. The probe itself, step
+by step: save `VGT_ESGS_RING_SIZE` (real, `0x08884`); write 0 to it; write `0xDEADBEEF` to the alias `VGT_ESGS_RING_SIZE_UMD`
+(`0x30900`); read the real register: if it reads `0xDEADBEEF` the CAM is programmed, so write the saved value back through the alias
+and stop; otherwise write the saved value back to the real register and program the pairs. Follow the reference on the APUs and leave
+the CAM alone (whether the probe or a rewrite is harmless there is listed under "Needs a hardware test" in section 19). A virtual
+function does not touch the CAM.
 
 ## 7. Initialization
 
@@ -392,9 +490,9 @@ CAM.
 As Navi1x ([Navi1x.md](Navi1x.md) section 7.2) except that the two PCIe workarounds (8 GT/s symbol-per-clock mode and L1 link-width
 reconfiguration) apply only to Navi 10, 12 and 14 and are skipped on every GFX10.3 chip:
 
-1. Program ASPM if it is to be used (NBIO 2.3: [Navi1x.md](Navi1x.md) section 15.5; the APUs' NBIO 7.2 has its own sequence,
-   unverified here).
-2. NBIO init registers (NBIO 2.3: `PCIE_CONFIG_CNTL` max-read-request bits as on Navi1x).
+1. Program ASPM if it is to be used (NBIO 2.3: [Navi1x.md](Navi1x.md) section 15.5). The APUs' NBIO 7.2 sequences have no ASPM
+   programming at all: the link belongs to the SoC and is set up by system firmware (section 7.2.1).
+2. NBIO init registers (NBIO 2.3: `PCIE_CONFIG_CNTL` max-read-request bits as on Navi1x; NBIO 7.x: section 7.2.1).
 3. Remap the HDP flush registers to MMIO `0x7F000` (memory flush) and `0x7F004` (register flush), except on a virtual function.
 4. Enable the doorbell aperture (`RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN.BIF_DOORBELL_APER_EN`).
 5. Late: the doorbell self-ring aperture.
@@ -402,6 +500,65 @@ reconfiguration) apply only to Navi 10, 12 and 14 and are skipped on every GFX10
 On NBIO 3.3.0 (a pass-through configuration), after leaving BACO the doorbell-interrupt status is cleared if the BIF ring is
 disabled: when `BIF_RB_CNTL.RB_ENABLE` is 0 and `BIF_DOORBELL_INT_CNTL.DOORBELL_INTERRUPT_STATUS` is set, write
 `DOORBELL_INTERRUPT_CLEAR` = 1.
+
+### 7.2.1 NBIO 7.2 / 7.3 / 7.5 (APUs)
+
+NBIO 7.2.0 (Van Gogh), 7.2.1 and 7.3.0 (Rembrandt), 7.5.0 and 7.5.1 (the two later APUs) share one set of sequences
+(`amdgpu/nbio_v7_2.c`, `include/asic_reg/nbio/nbio_7_2_0_{offset,sh_mask}.h`; dword index = NBIO segment base + offset, segment bases
+as in section 4.2: 0 `0x0000`, 1 `0x0014`, 2 `0x0D20`, 3 `0x10400`, 5 `0x4040000`). Two kinds of register:
+
+- **Direct** registers, reached by MMIO at dword index × 4.
+- **Port** registers (segments 3 and 5, the PCIe core), reached indirectly: write the byte address (dword index × 4) to
+  `BIF_BX_PF0_RSMU_INDEX` (MMIO `0x00050`), read it back to post the write, then read or write `BIF_BX_PF0_RSMU_DATA` (MMIO
+  `0x00054`; after a write, read it back). Hold one lock around the pair. (`PCIE_INDEX2`/`PCIE_DATA2` at `0x00038`/`0x0003C` remain the
+  SMN index/data pair, as on NBIO 2.3.)
+
+| Register | Segment, offset | Access, address | Fields used |
+|---|---|---|---|
+| `RCC_STRAP0_RCC_DEV0_EPF0_STRAP0` | 2, `0x0011` | MMIO `0x034C4` | `STRAP_ATI_REV_ID_DEV0_F0` [27:24] (NBIO 7.2.0, 7.5.1) |
+| `RCC_STRAP0_RCC_DEV0_EPF0_STRAP0` ("YC" location) | 2, `0x0015` | MMIO `0x034D4` | same field (NBIO 7.2.1, 7.3.0, 7.5.0) |
+| `BIF_BX0_BIF_FB_EN` | 2, `0x00FF` | MMIO `0x0387C` | `FB_READ_EN` [0], `FB_WRITE_EN` [1] (7.2.0, 7.5.1) |
+| `BIF_BX0_BIF_FB_EN` ("YC" location) | 2, `0x0100` | MMIO `0x03880` | same (7.2.1, 7.3.0, 7.5.0) |
+| `RCC_DEV0_EPF0_0_RCC_DOORBELL_APER_EN` | 2, `0x00C0` | MMIO `0x03780` | `BIF_DOORBELL_APER_EN` [0] |
+| `RCC_DEV0_EPF0_0_RCC_CONFIG_MEMSIZE` | 2, `0x00C3` | MMIO `0x0378C` | carve-out size in MiB |
+| `BIF_BX0_INTERRUPT_CNTL` | 2, `0x00F1` | MMIO `0x03844` | `IH_DUMMY_RD_OVERRIDE` [0], `IH_REQ_NONSNOOP_EN` [3] |
+| `BIF_BX0_INTERRUPT_CNTL2` | 2, `0x00F2` | MMIO `0x03848` | dummy-read address >> 8 |
+| `BIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_BASE_HIGH` / `_LOW` / `_CNTL` | 2, `0x00F3` / `0x00F4` / `0x00F5` | MMIO `0x0384C` / `0x03850` / `0x03854` | CNTL: `EN` [0], `MODE` [1], `SIZE` [19:8] |
+| `BIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_CNTL` | 2, `0x00F7` | MMIO `0x0385C` | HDP flush target when the remap page is not used |
+| `BIF_BX_PF0_GPU_HDP_FLUSH_REQ` / `_DONE` | 2, `0x0106` / `0x0107` | MMIO `0x03898` / `0x0389C` | `CP0`-`CP9` [9:0], `SDMA0` [10], `SDMA1` [11] |
+| `BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL` / `_REG_FLUSH_CNTL` | 2, `0x012D` / `0x012E` | MMIO `0x03934` / `0x03938` | remap targets |
+| `GDC0_BIF_SDMA0_DOORBELL_RANGE` | 3, `0x4F0AF0` | port, `0x01403BC0` | `OFFSET` [11:2], `SIZE` [20:16] |
+| `GDC0_BIF_IH_DOORBELL_RANGE` | 3, `0x4F0AF2` | port, `0x01403BC8` | `OFFSET` [11:2], `SIZE` [20:16] |
+| `GDC0_BIF_VCN0_DOORBELL_RANGE` | 3, `0x4F0AF3` | port, `0x01403BCC` | `OFFSET` [11:2], `SIZE` [20:16] |
+| `PCIE_CONFIG_CNTL` | 5, `0x420011` | port, `0x11180044` | `CI_SWUS_MAX_READ_REQUEST_SIZE_MODE` [27], `_PRIV` [29:28] (7.2.0, 7.5.1) |
+| `PCIE_CNTL2` | 5, `0x42001C` | port, `0x11180070` | `SLV_MEM_LS_EN` [16] (plus `MST_MEM_LS_EN`, `REPLAY_MEM_LS_EN` on 7.2.0/7.5.1) |
+| `CPM_CONTROL` | 5, `0x420118` | port, `0x11180460` | gate enables: `LCLK_DYN` [0], `TXCLK_DYN` [1], `TXCLK_LCNT` [5], `TXCLK_REGS` [6], `TXCLK_PRBS` [7], `REFCLK_REGS` [8] |
+| `BIF1_PCIE_TX_POWER_CTRL_1` | 5, `0x460187` | port, `0x1128061C` | `MST_MEM_LS_EN` [0], `REPLAY_MEM_LS_EN` [3] (7.2.1, 7.3.0, 7.5.0) |
+| `BIF1_PCIE_MST_CTRL_3` | 5, `0x4601C6` | port, `0x11280718` | `CI_SWUS_MAX_READ_REQUEST_SIZE_MODE` [27], `_PRIV` [29:28] (7.2.1, 7.3.0, 7.5.0) |
+| `RCC_DEV2_EPF0_STRAP2` | 5, `0xD802` | SMN `0x10136008` (beyond the register BAR, so through `PCIE_INDEX2`/`PCIE_DATA2`) | `STRAP_NO_SOFT_RESET_DEV2_F0` [7] (7.3.0, 7.5.1) |
+
+Sequences:
+
+1. **Revision:** read the strap register at the location for the NBIO version, field [27:24] (section 1.2).
+2. **Init registers:** on 7.2.1, 7.3.0 and 7.5.0 set `CI_SWUS_MAX_READ_REQUEST_SIZE_MODE` = 1 and `_PRIV` = 1 in `BIF1_PCIE_MST_CTRL_3`;
+   on the others the same two fields in `PCIE_CONFIG_CNTL` (port writes, only if the value changes). Then on 7.3.0 and 7.5.1 clear
+   `STRAP_NO_SOFT_RESET_DEV2_F0` in `RCC_DEV2_EPF0_STRAP2` (read, clear bit 7, write).
+3. **HDP remap:** write the remap page offsets (MMIO `0x7F000` memory flush, `0x7F004` register flush, i.e. the last 4 KiB page below
+   `0x80000`) into `BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL` and `_REG_FLUSH_CNTL`. A virtual function, or a host whose page size is above
+   4 KiB, flushes through `BIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_CNTL` instead.
+4. **Frame-buffer access:** `BIF_FB_EN` = `FB_READ_EN | FB_WRITE_EN` (3) to enable, 0 to disable, at the location for the version.
+5. **Doorbells:** `RCC_DOORBELL_APER_EN.BIF_DOORBELL_APER_EN` = 1. Doorbell ranges are port registers with `OFFSET` [11:2] = the
+   doorbell slot index and `SIZE` [20:16] = number of slots (SDMA: the instance's range size; IH: 2; VCN: 8); `SIZE` = 0 disables
+   the range. Only one SDMA range register exists (the APUs have one SDMA instance). Self-ring aperture (late init): write the
+   doorbell BAR physical address to `SELFRING_GPA_APER_BASE_LOW`/`_HIGH`, then `_CNTL` = `EN | MODE` with `SIZE` 0; write `_CNTL` = 0
+   to disable.
+6. **Interrupt control:** `BIF_BX0_INTERRUPT_CNTL2` = dummy page address >> 8; in `BIF_BX0_INTERRUPT_CNTL` clear `IH_DUMMY_RD_OVERRIDE`
+   (dummy read off with MSI, on without) and `IH_REQ_NONSNOOP_EN` (ring in snooped memory).
+7. **Clock gating (late):** medium grain: set the six `CPM_CONTROL` gate enables when BIF MGCG is enabled, clear them otherwise. Light
+   sleep: on 7.2.1, 7.3.0 and 7.5.0 set `PCIE_CNTL2.SLV_MEM_LS_EN` and the two enables of `BIF1_PCIE_TX_POWER_CTRL_1`; on the others
+   set `SLV_MEM_LS_EN`, `MST_MEM_LS_EN` and `REPLAY_MEM_LS_EN` of `PCIE_CNTL2`. Clear the same bits to disable.
+
+There is no ASPM, link-speed or link-width programming and no BACO handling on these NBIO versions in the reference.
 
 ### 7.3 Graphics core bring-up
 
@@ -438,8 +595,9 @@ initialisation and not on a virtual function. The tables, in [Navi2x.GoldenRegis
 | GC 10.3.6 | `gc_10_3_6` |
 | GC 10.3.7 | `gc_10_3_7` |
 
-There is no SDMA golden table on SDMA 5.2 and no SPM sample-delay table for GFX10.3 in the reference (unverified that the hardware
-needs none). The table rows were written against the GFX10.1 header, so some carry GFX10.1 names; the companion gives the GFX10.3 name of
+There is no SDMA golden table on SDMA 5.2 and no SPM sample-delay table for GFX10.3 in the reference; GFX10.1 has a per-chip
+sample-delay table, GFX10.3 does not, and no other source used here has one (section 19 lists how to check whether the reset values
+suffice). The table rows were written against the GFX10.1 header, so some carry GFX10.1 names; the companion gives the GFX10.3 name of
 each offset.
 
 ### 7.5 Constants
@@ -453,7 +611,8 @@ each offset.
 4. **Render-backend map.** For every SE and SA: on GC 10.3.0, 10.3.3 and 10.3.6 skip an SA that the SA mask marks as disabled; select
    the SA with `GRBM_GFX_INDEX`; read `CC_RB_BACKEND_DISABLE | GC_USER_RB_BACKEND_DISABLE`, field `BACKEND_DISABLE` [23:16]; invert it
    within (backends per SE / arrays per SE) bits and gather the active backends into one bitmap. Restore broadcast. (The other
-   GFX10.3 chips do not skip disabled SAs in the reference; reading a fused-off SA returns all backends disabled, unverified.)
+   GFX10.3 chips do not skip disabled SAs in the reference; what a read of a fused-off SA returns there is listed under "Needs a
+   hardware test" in section 19.)
 5. **WGP / CU map.** For every active SE and SA (skipping disabled SAs on GC 10.3.0, 10.3.3, 10.3.6 and 10.3.7), read
    `~(CC_GC_SHADER_ARRAY_CONFIG | GC_USER_SHADER_ARRAY_CONFIG)`, `INACTIVE_WGPS` [31:16]; each active WGP contributes two compute units.
 6. **L2 channels.** Disabled TCCs: `(CGTS_TCC_DISABLE | CGTS_USER_TCC_DISABLE)`, fields `TCC_DISABLE` [31:16] and `HI_TCC_DISABLE`
@@ -527,8 +686,10 @@ On every GC 10.3 chip (not on a virtual function), after the command processor i
    `RELEASE_STEP_INTERVAL` [22:13] = 5.
 4. Write `DIDT_IND_INDEX` (`0x0CA00`) = `0x1A` (`DIDT_SQ_THROTTLE_CTRL`), then `DIDT_IND_DATA` (`0x0CA04`) = 4 (`PWRBRK_STALL_EN`).
 
-To disable, write `GC_THROTTLE_CTRL` with `PWRBRK_STALL_EN` = 0 and `DIDT_IND_DATA` = 0 at the same index (unverified: the reference
-only enables).
+The reference only enables the power brake (on every GC 10.3 chip, after the command processor starts, and again on resume); it has
+no disable path, and no other source used here describes one. A driver should not turn it off. The obvious inverse (write
+`GC_THROTTLE_CTRL.PWRBRK_STALL_EN` = 0 and `DIDT_SQ_THROTTLE_CTRL.PWRBRK_STALL_EN` = 0) is listed under "Needs a hardware test" in
+section 19.
 
 ### 7.10 Cleaner shader
 
@@ -556,8 +717,11 @@ under `amdgpu/`. The prefix per chip:
 | Navi 24 | `beige_goby` | `beige_goby_sdma.bin` | `beige_goby_sos.bin`, `_ta.bin` | `beige_goby_smc.bin` | `beige_goby_vcn.bin` | `beige_goby_dmcub.bin` |
 | Van Gogh | `vangogh` | `vangogh_sdma.bin` | `vangogh_asd.bin`, `vangogh_toc.bin` | (in the TOC) | `vangogh_vcn.bin` | `vangogh_dmcub.bin` |
 | Rembrandt | `yellow_carp` | `yellow_carp_sdma.bin` | `yellow_carp_toc.bin`, `_ta.bin` | (in the TOC) | `yellow_carp_vcn.bin` | `yellow_carp_dmcub.bin` |
-| GC 10.3.6 | `gc_10_3_6` | `sdma_5_2_6.bin` | `psp_13_0_5_toc.bin`, `_ta.bin` | (in the TOC) | `vcn_3_1_2.bin` | `dcn_3_1_5_dmcub.bin` (unverified pairing) |
-| GC 10.3.7 | `gc_10_3_7` | `sdma_5_2_7.bin` | `psp_13_0_8_toc.bin`, `_ta.bin` | (in the TOC) | `vcn_3_1_2.bin` | `dcn_3_1_6_dmcub.bin` (unverified pairing) |
+| GC 10.3.6 | `gc_10_3_6` | `sdma_5_2_6.bin` | `psp_13_0_5_toc.bin`, `_ta.bin` | (in the TOC) | `vcn_3_1_2.bin` | `dcn_3_1_5_dmcub.bin` |
+| GC 10.3.7 | `gc_10_3_7` | `sdma_5_2_7.bin` | `psp_13_0_8_toc.bin`, `_ta.bin` | (in the TOC) | `vcn_3_1_2.bin` if VCN 3.1.2, `yellow_carp_vcn.bin` if 3.1.1 (section 1.3) | `dcn_3_1_6_dmcub.bin` |
+
+The display firmware of the last two rows follows from the DCN-to-MP pairing of section 1.3 (DCN 3.1.5 with MP 13.0.5, DCN 3.1.6
+with MP 13.0.8).
 
 Graphics images per prefix: `<prefix>_pfp.bin`, `_me.bin`, `_ce.bin`, `_mec.bin`, `_mec2.bin`, `_rlc.bin`. The second MEC image is
 the same engine type as the first; the PSP loads both. Display firmware is selected by DCN version: DCN 3.0.0 uses the Navi 21 image
@@ -621,8 +785,8 @@ Differences:
   `(CC_GC_SA_UNIT_DISABLE | GC_USER_SA_UNIT_DISABLE).SA_DISABLE`, limited to the number of SAs; for every disabled SA *i* set bits
   `2i` and `2i+1` in a mask; write the mask to `GCUTCL2_HARVEST_BYPASS_GROUPS`. The reference defines its own location for Yellow Carp
   (GC segment 0 index `0x16F8`, MMIO `0x0A560`) and uses it on Van Gogh too; the GC 10.3 header puts a register of that name at index
-  `0x16FA` (MMIO `0x0A568`). Which one Van Gogh decodes is unverified; the reference writes `0x0A560` on both. The step is skipped when
-  resuming from S0ix.
+  `0x16FA` (MMIO `0x0A568`). The reference writes `0x0A560` on both chips; do the same. Whether Van Gogh decodes the register at
+  that location is listed under "Needs a hardware test" in section 19. The step is skipped when resuming from S0ix.
 - No SDMA invalidation workaround: unlike GFX10.1, a TLB flush issued from SDMA does not have to be repeated on a graphics ring.
 - **Halt** (before a mode-2 reset or shutdown): disable the fault defaults; for contexts 1-15 set `PAGE_TABLE_START_ADDR_LO32/HI32` =
   `0xFFFFFFFF` and `PAGE_TABLE_END_ADDR_LO32/HI32` = 0 (an empty range); then poll `GRBM_STATUS2` until `EA_BUSY` and `EA_LINK_BUSY` are
@@ -639,7 +803,8 @@ has no ATC L2 control on 2.1: medium-grain gating is done only through `DAGB0_CN
 `DISABLE_RDREQ_CG`, `DISABLE_RDRET_CG`, `DISABLE_TLBWR_CG` and `DISABLE_TLBRD_CG` bits to gate, set them to un-gate. There is no
 MMHUB light sleep on 2.1.
 
-**MMHUB 2.3** (APUs) is programmed with the same sequence (AGP and system aperture, `ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY`, L1 TLB,
+**MMHUB 2.3 and 2.4** (APUs; the reference drives 2.3.0, 2.4.0 and 2.4.1 with one implementation, `mmhub_v2_3.c`, which has no
+version-dependent branch, so 2.4 is programmed exactly as 2.3) are programmed with the same sequence (AGP and system aperture, `ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY`, L1 TLB,
 the L2 control registers with the GFX10 values, contexts) at the APU bases (segment 0 `0x13200`, segment 1 `0x1A000`). Clock gating:
 
 - Medium grain: clear `MM_ATC_L2_CGTT_CLK_CTRL.SOFT_OVERRIDE` [31:24] (`0x69B3C`) and the six `DISABLE_*_CG` bits of
@@ -661,19 +826,21 @@ MMHUB clients that the fault status `CID` field identifies:
 | MMHUB 2.1.0 and 2.1.1, reads | 3 DCEDMC, 4 DCEVGA, 5 MP0, 6 MP1, 8 VMC, 9 VCNU0, 10 JPEG, 12 VCNU1, 13 VCN1, 14 HDP, 15 OSS, 43 VCN0 | |
 | MMHUB 2.1.0 and 2.1.1, writes | 0 DBGU0, 1 DBGU1, 2 DCEDWB, 3 DCEDMC, 4 DCEVGA, 5 MP0, 6 MP1, 7 XDP, 9 VCNU0, 10 JPEG, 11 VCN0, 12 VCNU1, 13 VCN1, 14 HDP, 15 OSS | |
 | MMHUB 2.1.2 (Navi 24), reads | 3 DCEDMC, 4 DCEVGA, 5 MP0, 6 MP1, 8 VMC, 9 VCNU0, 11 VCN0, 14 HDP, 15 OSS | |
-| MMHUB 2.3 (Van Gogh), reads | 0 MP0, 1 MP1, 2 DCEDMC, 3 DCEVGA, 13 UTCL2, 26 OSS, 27 HDP, 28 VCN, 29 VCNU, 30 JPEG | |
-| MMHUB 2.3 (Van Gogh), writes | as reads, plus 4 DCEDWB, 5 XDP | |
+| MMHUB 2.1.2 (Navi 24), writes | 0 DBGU0, 1 DBGU1, 2 DCEDWB, 3 DCEDMC, 4 DCEVGA, 5 MP0, 6 MP1, 7 XDP, 9 VCNU0, 11 VCN0, 14 HDP, 15 OSS | |
+| MMHUB 2.3, 2.4.0, 2.4.1 (all APUs), reads | 0 MP0, 1 MP1, 2 DCEDMC, 3 DCEVGA, 13 UTCL2, 26 OSS, 27 HDP, 28 VCN, 29 VCNU, 30 JPEG | |
+| MMHUB 2.3, 2.4.0, 2.4.1 (all APUs), writes | as reads without 13 UTCL2, plus 4 DCEDWB, 5 XDP | |
 
-Which list applies is chosen by the MMHUB version. The Navi 24 write list and the lists of the MMHUB 2.4 APUs were not traced
-(unverified).
+Which list applies is chosen by the MMHUB version (`mmhub_v2_0.c` for 2.1.x, `mmhub_v2_3.c` for the APUs, which registers its one table
+for every version it drives). A CID with no entry is reported as unknown.
 
 ### 9.4 HDP
 
 As GFX10 ([Navi1x.md](Navi1x.md) section 9.4): flush by writing any value to the remapped register at MMIO `0x7F000` or by the
 request/done handshake from a ring; invalidate the read cache with `HDP_READ_CACHE_INVALIDATE` = 1 and a read back.
 
-A chip whose discovery table reports HDP 5.2.1 uses the HDP 5.2 sequences instead (which of the chips in section 1 report 5.2.1 rather
-than 5.2.0 is unverified). Registers (HDP segment 0, base `0x0F20`):
+A chip whose discovery table reports HDP 5.2.1 uses the HDP 5.2 sequences instead; HDP 5.2.0 uses the HDP 5.0 ones. Choose by the
+reported version, never by chip: no source used here says which of the chips of section 1 report 5.2.1 (section 19). Registers (HDP
+segment 0, base `0x0F20`):
 
 | Register | Index | MMIO | Fields |
 |---|---|---|---|
@@ -704,8 +871,45 @@ As GFX10 ([Navi1x.md](Navi1x.md) section 9.6): address = `src_data[0] << 12 | (s
 [8], `CID` [17:9], `RW` [18], `ATOMIC` [19], `VMID` [23:20], `VF` [24], `VFID` [29:25]; acknowledge by setting bit 0 of
 `GCVM_L2_PROTECTION_FAULT_CNTL`.
 
-ECC (Navi 21, UMC 8.7): memory errors arrive as interrupt source 0 of the data-fabric client (`0x17`); the UMC registers that log them
-are not covered here.
+### 9.7 Memory ECC (UMC 8.7, Navi 21)
+
+Memory errors arrive as interrupt source 0 of the data-fabric client (`0x17`). The reference programs UMC 8.7 only when the discovery
+table reports UMC 8.7.0 (Navi 21 boards with ECC memory; `amdgpu/umc_v8_7.c`, `include/asic_reg/umc/umc_8_7_0_{offset,sh_mask}.h`).
+
+**Topology.** 8 UMC instances × 2 channels = 16 channels. The registers of instance *u*, channel *c* are at dword index
+`0x14000 + offset + u × 0x40000 + c × 0x400` (UMC segment 0 base `0x14000`). Those indices are beyond the register BAR, so every UMC
+access goes through the SMN pair `PCIE_INDEX2`/`PCIE_DATA2` with byte address = index × 4; the 64-bit registers are read and written
+as two dwords (low, then high).
+
+| Register | Offset | Width | Fields |
+|---|---|---|---|
+| `UMCCH0_0_GeccErrCntSel` | `0x0328` | 32 | `GeccErrCntCsSel` [3:0]: which chip select (rank) the counter shows, 0 = lower, 1 = higher; `GeccErrInt` [13:12]: correctable-error interrupt type, 1 = APIC-based |
+| `UMCCH0_0_GeccErrCnt` | `0x0329` | 32 | `GeccErrCnt` [15:0]: correctable error count of the selected chip select; `GeccUnCorrErrCnt` [31:16] |
+| `MCA_UMC_UMC0_MCUMC_STATUST0` | `0x03C2` | 64 | `ErrorCode` [15:0], `ErrorCodeExt` [21:16], `Deferred` [44], `UECC` [45], `CECC` [46], `SyndV` [53], `TCC` [55], `PCC` [57], `AddrV` [58], `MiscV` [59], `En` [60], `UC` [61], `Overflow` [62], `Val` [63] |
+| `MCA_UMC_UMC0_MCUMC_ADDRT0` | `0x03C4` | 64 | `ErrorAddr` [55:0] (channel address), `LSB` [61:56] (number of low address bits that are not valid) |
+
+The channel index of (instance, channel), used to turn a channel address into a system address: instance 0: 2, 11; 1: 4, 13; 2: 1, 8;
+3: 7, 14; 4: 10, 3; 5: 12, 5; 6: 9, 0; 7: 15, 6.
+
+Sequences, per channel:
+
+1. **Init:** select chip select 0 in `GeccErrCntSel` with `GeccErrInt` = 1, write `GeccErrCnt` = 0 (the counter starts at
+   `0xFFFF - 0xFFFF`, i.e. the interrupt threshold is the full 16-bit range); select chip select 1 and write `GeccErrCnt` = 0 again.
+2. **Count correctable errors:** for each chip select, select it, read `GeccErrCnt.GeccErrCnt` and subtract the initial value (0);
+   then read `MCUMC_STATUST0`: if `ErrorCodeExt` = 6, `Val` = 1 and `CECC` = 1, count one more correctable error (an SRAM error).
+3. **Count uncorrectable errors:** `MCUMC_STATUST0` with `Val` = 1 and any of `Deferred`, `UECC`, `PCC`, `UC`, `TCC` set counts one.
+4. **Error address:** if `MCUMC_STATUST0` is non-zero with `Val` = 1 and `UECC` = 1, read `MCUMC_ADDRT0`, take `ErrorAddr`, clear its
+   low `LSB` bits; the system address of the 4 KiB page to retire is `((addr & ~0xFF) << 4) | (channel index << 8) | (addr & 0xFF)`.
+   Then write 0 to `MCUMC_STATUST0` (64-bit) to clear the status; clear it also when it is non-zero but not reported.
+5. **Reset the counters** after reading: repeat step 1 without changing `GeccErrInt`.
+
+When the SMU firmware supports it, the reference reads the same per-channel data (both counters, `MCUMC_STATUST0` and
+`MCUMC_ADDRT0`) from the SMU's ECC information table instead of the registers (`pm/swsmu/smu11/sienna_cichlid_ppt.c`,
+`sienna_cichlid_get_ecc_info`; the table is fetched with the SMU table-transfer protocol of [FirmwarePspSmu.md](FirmwarePspSmu.md)).
+That path decodes only the status copy, with simpler rules than the register path: a correctable error is counted when `Val` = 1
+and `CECC` = 1 (no `ErrorCodeExt` test, no `GeccErrCnt` counter); uncorrectable errors as in step 3; for the error address,
+`ErrorAddr` of the address copy is used without clearing the `LSB` low bits, then converted as in step 4; no status is cleared
+(the SMU owns the registers). The register path is the fallback when the SMU reports the table unsupported.
 
 ## 10. Command submission
 
@@ -738,8 +942,10 @@ Soft reset of the graphics core on GFX10.3: plan `SOFT_RESET_CP | SOFT_RESET_GFX
 SPI or `GE_BUSY_NO_DMA` busy bits of `GRBM_STATUS` are set; plan only `SOFT_RESET_CP` if `CP_BUSY` or `CP_COHERENCY_BUSY` is set;
 plan `SOFT_RESET_RLC` as well if
 `GRBM_STATUS2.RLC_BUSY` (bit 26 on GFX10.3) is set. Then stop the RLC, halt the engines, pulse the planned bits (set, read back,
-50 µs, clear, read back, 50 µs). (On GC 10.3.7 the reference tests the RLC-busy bit at the GFX10.1 position; whether that is an
-oversight or a real difference is unverified.)
+50 µs, clear, read back, 50 µs). On GC 10.3.7 the reference falls into its GFX10.1 branch and tests bit 24. In the GC 10.3 register
+layout, which the reference uses for every other GC 10.3.7 register access, bit 24 of `GRBM_STATUS2` is `SDMA2_RQ_PENDING` (bits 22-25
+are the four SDMA request-pending bits, 26 `RLC_BUSY`); GC 10.3.7 has a single SDMA instance, so that bit stays 0 and the reference
+never plans an RLC reset there. Use bit 26 on every GC 10.3 chip; the hardware check is listed in section 19.
 
 ### 10.3 SDMA 5.2
 
@@ -794,9 +1000,10 @@ User-mode drivers use read policy `NOA | LLC_NOALLOC` (6) and write policy `BYPA
 kernel". SDMA DCC parameters have their own MALL bit (`LLC_NOALLOC`, bit 14 of the DCC dword).
 
 Size limits on SDMA 5.2: a linear copy moves up to `0x3FFFFF00` bytes per packet (byte count - 1 in dword 1; the field is wider than
-on SDMA 5.0, whose limit is `0x3FFF00`). The kernel advertises up to 1 GiB per fill packet as well; user mode limits constant fills to
-`0x3FFFFC` bytes (22-bit count, byte count - 1, fill size code 2 = dword fill in header bits [31:30]), the safe value (unverified that
-larger fills work). User-mode copies with dword-aligned source and destination should round the size down to whole dwords and copy the
+on SDMA 5.0, whose limit is `0x3FFF00`). Constant fill: the hardware supports up to 1 GiB per packet, which the kernel uses; Mesa
+(and, according to the kernel's own note beside its limit, AMD's PAL driver) limits a fill to the 22-bit count of earlier SDMA
+versions, `0x3FFFFC` bytes (byte count - 1, fill size code 2 = dword fill in header bits [31:30]). Either limit is valid on SDMA 5.2.
+User-mode copies with dword-aligned source and destination should round the size down to whole dwords and copy the
 remainder separately; the firmware then uses a faster dword path.
 
 Kernel-side usage:
@@ -831,8 +1038,10 @@ listed. State is written with `SET_CONTEXT_REG`, `SET_SH_REG` and `SET_UCONFIG_R
 The geometry pipeline configurations (VS-PS, tessellation, geometry shader, NGG with or without culling, streamout) are those of GFX10
 ([Navi1x.md](Navi1x.md) section 11.1). On GFX10.3:
 
-- NGG is the normal path for every configuration; the legacy (non-NGG) pipeline still exists (unverified whether every legacy mode
-  is complete in hardware; the user-mode drivers use NGG). On Navi 21, a transition between NGG and legacy needs a `VGT_FLUSH` event.
+- NGG is the normal path for every configuration. The legacy (non-NGG) pipeline still exists and is programmed as on GFX10
+  ([Navi1x.md](Navi1x.md) section 11.1): RADV uses NGG on every GFX10.3 chip but falls back to the legacy pipeline when NGG is
+  disabled by its debug option, and Mesa keeps a GFX10.3 hardware-bug flag for NGG-to-legacy transitions, so both paths are driven
+  in practice. On Navi 21 (and all of GFX10), a transition between NGG and legacy needs a `VGT_FLUSH` event.
 - **Passthrough without message.** On Navi 23, Navi 24, Rembrandt, Raphael and Mendocino an NGG passthrough shader that sets
   `PRIMGEN_PASSTHRU_NO_MSG` does not need to send the "allocate GS space" message. Navi 21, Navi 22 and Van Gogh still need it.
 - **Mesh and task shaders.** The command processor supports task/mesh dispatch packets (`DISPATCH_TASKMESH_*`), used by Vulkan mesh
@@ -892,12 +1101,72 @@ The preamble of GFX10 ([Navi1x.md](Navi1x.md) section 11.6) with these GFX10.3 v
 The colour (`CB_COLORn_*`), depth (`DB_Z_INFO`, `DB_STENCIL_INFO`, `DB_DEPTH_VIEW`, `DB_HTILE_*`) and DCC setup are those of GFX10
 ([Navi1x.md](Navi1x.md) section 11.7) with:
 
-- **RB+** is allowed on every GFX10.3 chip (GFX10 had it disabled): `SX_PS_DOWNCONVERT`, `SX_BLEND_OPT_EPSILON` and
-  `SX_BLEND_OPT_CONTROL` are programmed per colour target from its format (the per-format rules are not covered here, unverified).
+- **RB+** is allowed on every GFX10.3 chip (GFX10 had it disabled): `SX_PS_DOWNCONVERT`, `SX_BLEND_OPT_EPSILON`,
+  `SX_BLEND_OPT_CONTROL` and `SX_MRTn_BLEND_OPT` are programmed per colour target from its format and blend state (section 11.4.1).
 - `DB_HTILE_SURFACE` gains `VRS_HTILE_ENCODING` [20:19] (section 11.11).
 - The GFX10 bugs `htile_stencil_mipmap`, `zero_index_buffer` and `two_planes_iterate256` are fixed on GFX10.3 (no workaround).
 - Displayable DCC with a retiling blit is used only when the chip has more than 4 CUs (Raphael and Mendocino draw more power with
   it).
+
+#### 11.4.1 RB+ (export down-conversion and SX blend optimisation)
+
+RB+ lets the SX pack 32-bit-or-smaller colour exports so that pixel throughput is that of a 32 bpp target; without it the throughput
+is that of 64 bpp. Written from Mesa `common/ac_formats.c` (`ac_set_sx_downconvert_state_for_mrt`) and
+`src/gallium/drivers/radeonsi/si_state.c` (blend state). Each register has one 4-bit field per target *n* at bits [4n+3:4n].
+
+`SX_PS_DOWNCONVERT_CONTROL` (`0x28750`) stays `0xFF` (section 11.3). `SX_PS_DOWNCONVERT` (`0x28754`) gets per target the
+`SX_DOWNCONVERT_FORMAT`: 0 no conversion, 1 `32_R`, 2 `32_A`, 3 `10_11_11`, 4 `2_10_10_10`, 5 `8_8_8_8`, 6 `5_6_5`, 7 `1_5_5_5`,
+8 `4_4_4_4`, 9 `16_16_GR`, 10 `16_16_AR`, 11 `9_9_9_E5`. `SX_BLEND_OPT_EPSILON` (`0x28758`) gets per target: 0 exact, 2 10-bit 0.5,
+3 10-bit 0.75, 6 8-bit 0.5, 7 8-bit 0.75, 10 6-bit 0.5, 11 6-bit 0.75, 12 5-bit 0.5, 13 5-bit 0.75, 14 4-bit 0.5, 15 4-bit 0.75.
+`SX_BLEND_OPT_CONTROL` (`0x2875C`): `MRTn_COLOR_OPT_DISABLE` [4n], `MRTn_ALPHA_OPT_DISABLE` [4n+1], `PIXEN_ZERO_OPT_DISABLE` [31].
+
+Per bound colour target, from the CB format (`CB_COLORn_INFO.FORMAT`), component swap, number type, `FORCE_DST_ALPHA_1`, the
+target's write mask and the pixel shader's export format for it (`SPI_SHADER_COL_FORMAT` nibble):
+
+1. **Channels present.** Alpha is present unless `FORCE_DST_ALPHA_1` is set. RGB is present, except for one-channel formats
+   (`COLOR_8`, `COLOR_16`, `COLOR_32`), which count as RGB only when they have no alpha. Remove RGB if the write mask has no R, G or
+   B bit, remove alpha if it has no A bit, and remove both if the export format is `ZERO`. Set `MRTn_COLOR_OPT_DISABLE` when RGB is
+   absent and `MRTn_ALPHA_OPT_DISABLE` when alpha is absent (with both set the SX treats the target as blend-bypass; with the write
+   mask also 0, it discards).
+2. **Down-conversion** (leave 0 when no rule matches):
+
+   | CB format | Condition on the export format | `SX_PS_DOWNCONVERT` | `SX_BLEND_OPT_EPSILON` |
+   |---|---|---|---|
+   | `8`, `8_8`, `8_8_8_8` | FP16 or (U/S)INT16 | `8_8_8_8` | 8-bit 0.5, unless the number type is sRGB (then exact) |
+   | `16`, `16_16` | FP16, (U/S)INT16 or (U/S)NORM16 | `16_16_GR` when the swap is standard or standard-reversed, else `16_16_AR` | exact |
+   | `32` | `32_R` with standard swap | `32_R` | exact |
+   | `32` | `32_AR` with alternate-reversed swap | `32_A` | exact |
+   | `5_6_5` | FP16 | `5_6_5` | 6-bit 0.5 |
+   | `1_5_5_5`, `5_5_5_1` | FP16 | `1_5_5_5` | 5-bit 0.5 |
+   | `4_4_4_4` | FP16 | `4_4_4_4` | 4-bit 0.5 |
+   | `10_11_11`, `11_11_10` | FP16 | `10_11_11` | exact |
+   | `2_10_10_10`, `10_10_10_2` | FP16 or (U/S)INT16 | `2_10_10_10` | 10-bit 0.5 |
+   | `5_9_9_9` | FP16, and the write mask is all four channels or none | `9_9_9_E5` | exact |
+
+   Hardware bug (GFX10.3 and GFX11): RB+ with `5_9_9_9` (R9G9B9E5) is broken when the write mask is neither full nor empty. Mesa
+   widens a mask of exactly RGB to RGBA, narrows a mask of exactly A to none, and does not enable down-conversion for any other
+   partial mask.
+3. A target slot without a surface (a hole) gets `32_R`, because the driver exports `32_R` there. If no target got any conversion,
+   set target 0 to `32_R` (the first colour export is always enabled).
+
+`SX_MRTn_BLEND_OPT` (`0x28760` + 4n): with blending off for the target, `COLOR_COMB_FCN` = `ALPHA_COMB_FCN` = 6 (blend disabled) and
+the rest 0. With blending on:
+
+1. Rewrite `src × DST, dst × 0` as `src × 0, dst × SRC` (for colour with `DST_COLOR`→`SRC_COLOR`, for alpha with both `DST_COLOR` and
+   `DST_ALPHA`), swapping subtract and reverse-subtract.
+2. Factor to `SX_BLEND_OPT` (separately for colour and alpha): `ZERO` → 0 (preserve none, ignore all); `ONE` → 1 (preserve all,
+   ignore none); `SRC_COLOR` → 2 for colour (preserve C1, ignore C0), 4 for alpha; `ONE_MINUS_SRC_COLOR` → 3 for colour, 5 for alpha;
+   `SRC_ALPHA` → 4 (preserve A1, ignore A0); `ONE_MINUS_SRC_ALPHA` → 5 (preserve A0, ignore A1); `SRC_ALPHA_SATURATE` → 6 for colour
+   (preserve none, ignore A0), 1 for alpha; every other factor → 7 (preserve none, ignore none).
+3. If the source factor reads the destination, the destination's code is 7. If the colour source factor is `SRC_ALPHA_SATURATE` and
+   the colour destination factor is `ZERO`, `SRC_ALPHA` or `SRC_ALPHA_SATURATE`, the colour destination's code is 6.
+4. Equation to `SX_OPT_COMB_FCN`: add 1, subtract 2, min 3, max 4, reverse-subtract 5, anything else 6 (blend disabled); 0 = none,
+   7 = safe add.
+5. Fields: `COLOR_SRC_OPT` [2:0], `COLOR_DST_OPT` [6:4], `COLOR_COMB_FCN` [10:8], `ALPHA_SRC_OPT` [18:16], `ALPHA_DST_OPT` [22:20],
+   `ALPHA_COMB_FCN` [26:24].
+
+With dual-source blending, set every `SX_MRTn_BLEND_OPT` to `COLOR_COMB_FCN` = `ALPHA_COMB_FCN` = 0 (none). RB+ does not work with
+dual-source blending, logic operations or the resolve mode: in those cases set `CB_COLOR_CONTROL.DISABLE_DUAL_QUAD`.
 
 ### 11.5 MALL and cache-policy bits
 
@@ -907,14 +1176,23 @@ Every memory client can ask not to allocate in the MALL:
 |---|---|
 | Page-table mappings | PTE `NOALLOC` bit 58 |
 | Buffer descriptors | `LLC_NOALLOC` [27:26] of dword 3 (GFX10.3 layout) |
-| Image descriptors | `LLC_NOALLOC` [9:8] of dword 6: bit 0 = writes and atomics do not allocate, bit 1 = reads do not allocate; 3 = non-temporal |
+| Image descriptors | `LLC_NOALLOC` [9:8] of dword 6 (resource bits 201:200). The RDNA 2 ISA guide (section 8.2, image resource table) defines the values in terms of the PTE bit: 0 = use the page's `NOALLOC`; 1 = reads use the page's bit, writes do not allocate; 2 = reads do not allocate, writes allocate; 3 = reads do not allocate (the guide's entry ends there). AMD PAL (`gfx9Device.cpp`, `CalcLlcNoalloc`, used for buffer, image and BVH descriptors) completes it: the value is (bypass on read << 1) \| (bypass on write), so 3 = bypass the MALL for reads, writes and atomics; writes and atomics that bypass invalidate a matching MALL line. Mesa uses 3 for non-temporal access |
 | Colour block | `CB_RMI_GL2_CACHE_CONTROL` (`0x28410`): `CMASK_L3_BYPASS` [24], `FMASK_L3_BYPASS` [25], `DCC_L3_BYPASS` [26], `COLOR_L3_BYPASS` [27]; big-page bits `FMASK_BIG_PAGE` [30], `COLOR_BIG_PAGE` [31] |
 | Depth block | `DB_RMI_L2_CACHE_CONTROL` (`0x2807C`): `Z_NOALLOC` [26], `S_NOALLOC` [27], `HTILE_NOALLOC` [28], `ZPCPSD_NOALLOC` [29]; `Z_BIG_PAGE` [24], `S_BIG_PAGE` [25] |
 | SDMA | CPV/CP fields (section 10.3), `SDMA0_UTCL1_PAGE.LLC_NOALLOC` |
 
-**BIG_PAGE.** GFX10.3 adds a "big page" hint to image descriptors (`BIG_PAGE`, dword 5 bit 31) and to the CB/DB cache controls. It
-may be set only for surfaces placed in video memory with at least 64 KiB pages (the user-mode drivers set it only when the
-allocation is guaranteed to be in VRAM; the exact page-size requirement is unverified).
+**BIG_PAGE.** GFX10.3 adds a "big page" hint to image descriptors (`BIG_PAGE`, dword 5 bit 31), to the BVH descriptor (bit 123,
+section 11.10) and to the CB/DB cache controls. The RDNA 2 ISA guide (BVH resource table, section 8.2.10) defines it: 0 = no page-size
+override; 1 = the whole resource uses only pages of 64 KiB or larger. So set it only when every page backing the resource is at least
+64 KiB. In page-table terms that is a mapping whose PTE `FRAG` field is at least 4 (2^4 × 4 KiB); this translation to the PTE format
+of section 9.2 is this document's reading, not a statement of a source. Mesa notes that BIG_PAGE requires VRAM and enables it only on chips with dedicated VRAM for allocations that are
+guaranteed to stay there; on GFX10.3 it sets it nowhere (CB/DB cache controls and image descriptors leave it 0; the only user is
+the GFX11 attribute ring), so leaving it 0 is always correct. AMD's PAL driver (`pal/src/core/hw/gfxip/gfx9/gfx9Device.cpp`,
+`IsBufferBigPageCompatible`; `gfx9ColorTargetView.cpp`, `gfx9DepthStencilView.cpp`) does set it on GFX10.3, in image descriptors and
+in the CB and DB cache controls, but only for allocations that live in VRAM only and whose size, alignment and bound range are
+multiples of a big-page alignment reported by the kernel driver; when the kernel driver reports none, PAL leaves it 0 too (the PAL tree
+used here has no operating-system back end, so which value the amdgpu kernel driver supplies is not shown; the upstream amdgpu
+interface reports no such alignment).
 
 ### 11.6 Resource descriptors (GFX10.3 layout)
 
@@ -1025,16 +1303,85 @@ in `SET_PREDICATION` requires ME feature version 32 or newer.
 ### 11.8 Barriers and cache flushes (GCR)
 
 As GFX10 ([Navi1x.md](Navi1x.md) section 11.10): `ACQUIRE_MEM` and `RELEASE_MEM` carry the GCR control word (`GLI_INV`, `GL1_INV`,
-`GLV_INV`, `GLK_INV`, `GLM_INV`/`WB`, `GL2_INV`/`WB`, sequence). `GCR_GENERAL_CNTL` moved to MMIO `0x09F80`. When the number of L2
-channels is not a power of two (harvested TCCs) the render backends are not coherent with the texture path through L2; flush CB and DB
-metadata to memory before sampling such surfaces (the reference flag is "TCC/RB non-coherent", unverified exact rule).
+`GLV_INV`, `GLK_INV`, `GLM_INV`/`WB`, `GL2_INV`/`WB`, sequence). `GCR_GENERAL_CNTL` moved to MMIO `0x09F80`.
+
+**Non-power-of-two L2 channel count.** When the number of enabled TCCs (L2 channels; `num_tcc_blocks`, i.e. the channels left after
+section 7.5 step 6) is not a power of two, the render backends and the shader/texture path reach a given address through different
+L2 channels, so L2 is not coherent between them. Mesa (`common/ac_gpu_info.c`, `tcc_rb_non_coherent`; barriers in
+`src/gallium/drivers/radeonsi/si_barrier.c` and `si_pipe.h`, `vulkan/radv_cmd_buffer.c`) then applies these rules on GFX10 to GFX11:
+
+| Transition | Coherent chip (power-of-two TCCs) | Non-coherent chip |
+|---|---|---|
+| CB writes, then shader reads (colour or its metadata) | flush and invalidate CB; invalidate L2 metadata only if the shader reads metadata | flush and invalidate CB; **invalidate the whole L2** (`GL2_INV`) |
+| DB writes, then shader reads | flush and invalidate DB; invalidate L2 metadata if shaders read metadata, the whole L2 if the metadata is pipe-misaligned | flush and invalidate DB; **invalidate the whole L2** |
+| Shader image stores into a DCC surface, then CB/DB use it | nothing extra | **write back L2** (`GL2_WB`) |
+| Compute clear of CMASK or DCC, then CB or image stores use it | nothing extra | **write back L2** |
+| Buffer writes by one engine, reads by another | L2 flushes can be skipped | L2 flushes cannot be skipped |
+
+All metadata surfaces are treated as pipe-misaligned on such a chip (`ac_surface_is_meta_pipe_misaligned` returns true). On a
+coherent chip the GFX10.3 rule for depth metadata is: with `n` = log2(bytes per element) + log2(samples) and `p` = `GB_ADDR_CONFIG.NUM_PIPES`,
+the metadata is misaligned when `n + p > 8`; for colour, with `overlap = max(0, n + p - 8)`, it is misaligned when
+`min(log2 samples, overlap) > max(0, log2 samples - MAX_COMPRESSED_FRAGS)`.
 
 ### 11.9 Status and performance counters
 
-As GFX10 ([Navi1x.md](Navi1x.md) section 11.11). Notes for profilers: the user-mode drivers never stop the SQ performance
-counters on GFX10 and GFX10.3 (they are left running; the reason is not stated in the sources); the SQ thread trace
-`AUTO_FLUSH_MODE` bit has inverted polarity on GFX10.3; on Navi 23, Navi 24, Van Gogh and Rembrandt with harvested render backends
-the thread trace must not be enabled on the RBs that are disabled (unverified exact programming).
+As GFX10 ([Navi1x.md](Navi1x.md) section 11.11). Note for profilers: when radeonsi stops sampling on GFX10 and GFX10.3 it writes
+`CP_PERFMON_CNTL.PERFMON_STATE` = start-counting instead of stop-counting (`never_stop_sq_perf_counters`), so the SQ counters keep
+running. AMD's PAL driver (`pal/src/core/hw/gfxip/gfx9/gfx9SettingsLoader.cpp`, workaround `waNeverStopSqCounters`, set for every
+GFX10 and GFX10.3 chip; used in `gfx9PerfExperiment.cpp`) gives the reason: writing stop-counting while SQ counters are selected can
+leave the SQ counters stuck off until the machine is rebooted. PAL therefore writes start-counting for both `PERFMON_STATE` and
+`SPM_PERFMON_STATE` whenever SQ counters are in use (pausing is impossible then) and only uses disable-and-reset when tearing down.
+A driver that follows this loses nothing (counters are read as differences).
+
+**SQ thread trace (SQTT) on GFX10.3** (Mesa `common/ac_sqtt.c`, register fields from `registers/gfx103.json`). The trace buffer is
+split per shader engine; each SE writes its own buffer and an info record of three dwords. Registers (per SE, selected with
+`GRBM_GFX_INDEX` = SE *n*, SA 0, instance broadcast):
+
+| Register | MMIO | Fields |
+|---|---|---|
+| `SQ_THREAD_TRACE_BUF0_BASE` | `0x08D00` | buffer address >> 12, low 32 bits |
+| `SQ_THREAD_TRACE_BUF0_SIZE` | `0x08D04` | `BASE_HI` [3:0] (address >> 44), `SIZE` [29:8] (bytes >> 12) |
+| `SQ_THREAD_TRACE_WPTR` | `0x08D10` | `OFFSET` [28:0] (32-byte units), `BUFFER_ID` [31] |
+| `SQ_THREAD_TRACE_MASK` | `0x08D14` | `SIMD_SEL` [1:0], `WGP_SEL` [7:4], `SA_SEL` [9], `WTYPE_INCLUDE` [16:10] (shader stages, `0x7F` = all) |
+| `SQ_THREAD_TRACE_TOKEN_MASK` | `0x08D18` | `TOKEN_EXCLUDE` [10:0] (1 VMEMEXEC, 2 ALUEXEC, 4 VALUINST, 8 WAVERDY, 16 IMMED1, 32 IMMEDIATE, 64 REG, 128 EVENT, 256 INST, 512 UTILCTR, 1024 WAVEALLOC; the enumeration also names PERF = 2048, which lies outside the 11-bit field on GFX10.3), `BOP_EVENTS_TOKEN_INCLUDE` [12], `REG_INCLUDE` [23:16] (1 SQDEC, 2 SHDEC, 4 GFXUDEC, 8 COMP, 16 CONTEXT, 32 CONFIG, 64 OTHER, 128 READS), `INST_EXCLUDE` [25:24], `REG_EXCLUDE` [28:26], `REG_DETAIL_ALL` [31] |
+| `SQ_THREAD_TRACE_CTRL` | `0x08D1C` | `MODE` [1:0], `ALL_VMID` [2], `CH_PERF_EN` [3], `INTERRUPT_EN` [4], `DOUBLE_BUFFER` [5], `HIWATER` [8:6], `REG_STALL_EN` [9], `SPI_STALL_EN` [10], `SQ_STALL_EN` [11], `REG_DROP_ON_STALL` [12], `UTIL_TIMER` [13], `WAVESTART_MODE` [15:14], `RT_FREQ` [17:16], `SYNC_COUNT_MARKERS` [18], `SYNC_COUNT_DRAWS` [19], `LOWATER_OFFSET` [22:20], `AUTO_FLUSH_PADDING_DIS` [28], `AUTO_FLUSH_MODE` [29], `CAPTURE_ALL` [30], `DRAW_EVENT_EN` [31] |
+| `SQ_THREAD_TRACE_STATUS` | `0x08D20` | `FINISH_PENDING` [11:0], `FINISH_DONE` [23:12], `UTC_ERR` [24], `BUSY` [25], `EVENT_CNTR_OVERFLOW` [26], `EVENT_CNTR_STALL` [27], `OWNER_VMID` [31:28] |
+| `SQ_THREAD_TRACE_DROPPED_CNTR` | `0x08D24` | dropped-token count |
+
+Start, for each SE that has at least one active CU (skip fully harvested SEs):
+
+1. Select the SE. Write `BUF0_SIZE` (size and `BASE_HI`), then `BUF0_BASE`; the buffer must be 4 KiB aligned.
+2. `SQ_THREAD_TRACE_MASK` = `WTYPE_INCLUDE` `0x7F`, `SA_SEL` 0, `WGP_SEL` = (first active CU of the SE) / 2, `SIMD_SEL` 0.
+3. `SQ_THREAD_TRACE_TOKEN_MASK` = `REG_INCLUDE` SQDEC | SHDEC | GFXUDEC | COMP | CONTEXT | CONFIG, `TOKEN_EXCLUDE` = VMEMEXEC |
+   ALUEXEC (plus VALUINST | IMMEDIATE | INST when instruction timing is not wanted), and on GFX10.3 `BOP_EVENTS_TOKEN_INCLUDE` = 1.
+   Mesa also ORs in PERF (2048), but its field macro masks the value to the 11 field bits, so that bit is never written; leave it
+   out.
+4. Last (it starts the trace): `SQ_THREAD_TRACE_CTRL` = `MODE` 1, `HIWATER` 5, `UTIL_TIMER` 1, `RT_FREQ` 2 (4096 clocks),
+   `DRAW_EVENT_EN` 1, `REG_STALL_EN` 1, `SPI_STALL_EN` 1, `SQ_STALL_EN` 1, `REG_DROP_ON_STALL` 0, and on GFX10.3 `LOWATER_OFFSET` 4
+   and **`AUTO_FLUSH_MODE` 1** (the bit's polarity is inverted on GFX10.3: 1 here gives the behaviour that 0 gives on GFX10).
+
+Stop, for each such SE:
+
+1. Select the SE. Unless the chip has the RB-harvest bug (below), wait with `WAIT_REG_MEM` until `SQ_THREAD_TRACE_STATUS.FINISH_DONE`
+   is non-zero (poll interval 4).
+2. Write `SQ_THREAD_TRACE_CTRL` with the same value but `MODE` 0.
+3. Wait with `WAIT_REG_MEM` until `SQ_THREAD_TRACE_STATUS.BUSY` = 0.
+4. Copy `WPTR`, `STATUS` and `DROPPED_CNTR` to the SE's info record with three `COPY_DATA` (source: performance register, destination:
+   memory through L2, write confirm).
+
+Restore `GRBM_GFX_INDEX` broadcast at the end. **RB-harvest bug:** `SQ_THREAD_TRACE_STATUS.FINISH_DONE` does not report correctly
+on chips with harvested parts, so waiting for it can hang or return early. The two reference user-mode drivers apply the workaround
+to different sets of chips:
+
+- Mesa (`has_sqtt_rb_harvest_bug`): Navi 23, Navi 24, Van Gogh and Rembrandt, and only when the number of enabled render backends is
+  smaller than the maximum; it simply skips step 1 of the stop sequence.
+- AMD PAL (`gfx9SettingsLoader.cpp`, `waBadSqttFinishResults`; `gfx9PerfExperiment.cpp`): Navi 23, Navi 24 and Rembrandt
+  unconditionally, not Van Gogh; it states that the field is broken by harvesting and replaces the wait with a full pipeline idle
+  wait before stopping.
+
+A driver that wants to be safe on every chip combines them: on Navi 23, Navi 24, Rembrandt and (with harvested RBs) Van Gogh, do a
+full idle wait instead of the `FINISH_DONE` poll. The trace is otherwise programmed normally: there is no per-RB thread-trace
+programming.
 
 ### 11.10 Ray tracing hardware
 
@@ -1049,23 +1396,47 @@ instruction set level is called "RT 1.1" in the user-mode drivers.
 | `IMAGE_BVH_INTERSECT_RAY` | `0xE6` | 32-bit node index (1 VGPR) |
 | `IMAGE_BVH64_INTERSECT_RAY` | `0xE7` | 64-bit node pointer (2 VGPRs) |
 
-Encoding fields: `DMASK` = `0xF`, `UNRM` = 1, `R128` = 1, `DIM` = 1D, a 4-dword resource (the "BVH descriptor", below), no sampler.
-The address operands, in order: node pointer (1 or 2 dwords), ray extent `t_max` (1), ray origin x, y, z (3), ray direction x, y, z
-(3), inverse direction x, y, z (3), for 11 or 12 VGPRs. GFX10.3 accepts them in the NSA (non-sequential address) form; GFX10.1 (Cyan
-Skillfish) needs one contiguous VGPR range. A16 forms that pack direction and inverse direction into 16-bit halves exist (layout
-unverified; not used by the reference). The instruction returns 4 dwords and is counted by `VM_CNT`.
+The opcodes are decimal 230 and 231 in the MIMG opcode table of the AMD "RDNA 2" ISA reference guide (section 12.16). Required
+encoding fields (ISA guide section 8.2.10): `DMASK` = `0xF` (all four result dwords), `D16` = 0, `R128` = 1 (128-bit resource; a
+256-bit one is not supported), `UNRM` = 1, `DIM` = 0 (1D), `LWE` = 0, `TFE` = 0, `SSAMP` = 0 (no sampler is read). The return-order
+setting is ignored: results come back through the in-order return queue. The address operands (32-bit forms), in order: node pointer
+(1 or 2 dwords), ray extent `t_max` (1), ray origin x, y, z (3), ray direction x, y, z (3), inverse direction x, y, z (3), for 11 or 12
+VGPRs. GFX10.3 accepts them in the NSA (non-sequential address) form; GFX10.1 (Cyan Skillfish) needs one contiguous VGPR range. The
+instruction returns 4 dwords and is counted by `VM_CNT`.
 
-**BVH descriptor** (4 dwords, as built by the Vulkan driver):
+With `A16` = 1 the direction and inverse direction become 16-bit floats packed two per VGPR, and the origin, extent and node pointer
+stay 32-bit (ISA guide Table 48; the LLVM AMDGPU backend's `llvm.amdgcn.intersect_ray` tests agree). The reference drivers do not use
+this form.
 
-| Bits | Meaning |
-|---|---|
-| 39:0 | Base address (dword 0 and dword 1 bits 7:0; assumed to be address >> 8 like image descriptors, unverified). The reference uses 0 with 64-bit node pointers, so one descriptor covers all memory |
-| 63 (dword 1 bit 31) | `BOX_SORT_ENABLE`: return the children of a box node sorted by entry distance |
-| 105:64 (dword 2, dword 3 bits 9:0) | Size: the highest valid node index (the reference uses 2^42 - 1) |
-| 120 (dword 3 bit 24) | Triangle return mode: 1 = return barycentrics (the I/J form below) |
-| 127 (dword 3 bit 31) | Set to 1 by the reference (type field, unverified name) |
+| VGPR | `IMAGE_BVH_INTERSECT_RAY`, A16 | `IMAGE_BVH64_INTERSECT_RAY`, A16 |
+|---|---|---|
+| 0 | node pointer | node pointer [31:0] |
+| 1 | ray extent | node pointer [63:32] |
+| 2 | origin x | ray extent |
+| 3 | origin y | origin x |
+| 4 | origin z | origin y |
+| 5 | [15:0] dir x, [31:16] dir y | origin z |
+| 6 | [15:0] dir z, [31:16] inv dir x | [15:0] dir x, [31:16] dir y |
+| 7 | [15:0] inv dir y, [31:16] inv dir z | [15:0] dir z, [31:16] inv dir x |
+| 8 | (none: 8 VGPRs) | [15:0] inv dir y, [31:16] inv dir z (9 VGPRs) |
 
-Bits 52-54 (sort heuristics) and 115-119 (compressed nodes, pointer flags) are GFX11/GFX12 additions and must be 0 on GFX10.3.
+**BVH descriptor** (4 dwords; field definitions from the RDNA 2 ISA guide, Table 49 "Ray Tracing Resource Contents"; the values
+the Vulkan driver uses from Mesa `vulkan/nir/radv_nir_rt_common.c`; every bit position below agrees with AMD PAL's `sq_bvh_rsrc_t` in
+`pal/src/core/hw/gfxip/gfx9/chip/gfx10_sq_ko_reg.h`, which also names bits 122:121 and states the type value 8 and the two triangle
+return modes):
+
+| Bits | Field | Meaning |
+|---|---|---|
+| 39:0 (dword 0, dword 1 bits 7:0) | Base address | Base of the BVH, 256-byte aligned, stored as address >> 8 (AMD PAL, `gfx9Device.cpp`, BVH descriptor creation, which asserts the low 8 bits are zero and shifts by 8; the ISA guide gives only the width). Mesa sets it to 0 and uses 64-bit node pointers, so one descriptor covers all memory; PAL does the same in its "raw VA" mode, where the node pointer operand is a full tagged address |
+| 54:40 | Reserved | 0 on GFX10.3 (GFX11 and GFX12 put sort heuristics in bits 52-54) |
+| 62:55 (dword 1 bits 30:23) | Box growing amount | Unsigned number of ULPs by which the hardware enlarges each box in the ray/box test (conservative hit testing); the reference uses 0 |
+| 63 (dword 1 bit 31) | Box sorting enable | Return the children of a box node sorted by intersection distance |
+| 105:64 (dword 2, dword 3 bits 9:0) | Size | Number of nodes - 1; node indices beyond it fail the bounds check. Mesa uses 2^42 - 1; PAL writes the node count of the BVH - 1 |
+| 119:106 | Reserved | 0 on GFX10.3 (bits 115-119 are GFX11/GFX12 node-format and pointer-flag enables) |
+| 120 (dword 3 bit 24) | Triangle return mode | 0: triangle results are `{t_num, t_denom, triangle_id, hit_status}`; 1: `{t_num, t_denom, i_num, j_num}` (barycentrics). The reference uses 1 |
+| 122:121 (dword 3 bits 26:25) | `LLC_NOALLOC` | MALL policy for BVH fetches, same encoding as in image descriptors (section 11.5). Named by AMD PAL (`pal/src/core/hw/gfxip/gfx9/chip/gfx10_sq_ko_reg.h`, `sq_bvh_rsrc_t`); PAL sets it from its read/write bypass flags on chips with a MALL, Mesa leaves it 0 |
+| 123 (dword 3 bit 27) | `big_page` | 1 = every page of the BVH is at least 64 KiB (section 11.5); the reference uses 0 |
+| 127:124 (dword 3 bits 31:28) | Type | Must be 8 (binary `1000`), which is why the reference's descriptor has only bit 127 set in that nibble |
 
 **Node pointer.** A node is addressed in 8-byte units: node pointer = (node byte address >> 3) with the node type in the low 3 bits
 (nodes are 64-byte aligned, so those bits are free). Types the hardware understands:
@@ -1075,8 +1446,12 @@ Bits 52-54 (sort heuristics) and 115-119 (compressed nodes, pointer flags) are G
 | 0 | Triangle (64 bytes) |
 | 4 | Box with 16-bit float bounds (64 bytes) |
 | 5 | Box with 32-bit float bounds (128 bytes) |
-| 6 | Instance (128 bytes; handled by the shader on GFX10.3, the hardware is not used to traverse into it) |
-| 7 | Procedural / AABB leaf (64 bytes; handled by the shader) |
+| 6 | Instance (128 bytes; a driver convention: the shader recognises the type and never passes such a node to the instruction) |
+| 7 | Procedural / AABB leaf (64 bytes; likewise a driver convention handled by the shader) |
+
+The ISA guide describes only box nodes (four ray/box tests, children sorted by distance) and triangle nodes (one ray/triangle test);
+it gives no hardware meaning for types 6 and 7, and the reference never executes the instruction on them. A driver must not do so
+either (section 19).
 
 `0xFFFFFFFF` is the invalid (empty child) pointer. To turn a 64-bit pointer back into an address, clear the type bits, shift left by
 3 and sign-extend (the reference ORs `0xFFFF` into bits 63:48 for upper-half addresses).
@@ -1093,8 +1468,9 @@ Bits 52-54 (sort heuristics) and 115-119 (compressed nodes, pointer flags) are G
 | Triangle | 0 | 3 vertices × x, y, z (9 floats) |
 | Triangle | 36 | 3 dwords reserved, then triangle id (48), geometry id and flags (52; flags in bits 31:28), reserved (56), id (60) |
 
-An unused child slot holds `0xFFFFFFFF`; a box with `NaN` as the minimum x of a child is treated as inactive by the reference's
-software emulation of the instruction (hardware behaviour assumed identical, unverified).
+An unused child slot holds `0xFFFFFFFF`. The reference's software emulation of the instruction also treats a child whose minimum x is
+`NaN` as inactive; the BVH builder of the reference never relies on that (it writes `0xFFFFFFFF` into unused slots), so a driver
+should mark unused children by the invalid pointer only. Whether the hardware skips a `NaN` box is in section 19.
 
 **Results:**
 
@@ -1103,9 +1479,11 @@ software emulation of the instruction (hardware behaviour assumed identical, unv
   `b0 = (min - origin) × inv_dir`, `b1 = (max - origin) × inv_dir`, `t_min` = largest per-axis minimum of (b0, b1), `t_max_box` =
   smallest per-axis maximum; the child is hit when its min x is not NaN, `t_max_box >= max(0, t_min)` and `t_min < t_max`, and its
   sort key is `t_min`.
-- **Triangle node:** four dwords `{t_num, t_denom, i_num, j_num}` (floats): hit distance t = `t_num / t_denom`, barycentrics
-  (`i_num / t_denom`, `j_num / t_denom`); the triangle is front facing when `t_denom` > 0. The shader decides whether it is a hit
-  (`0 < t < t_max`, culling, opacity).
+- **Triangle node, return mode 1:** four dwords `{t_num, t_denom, i_num, j_num}` (floats): hit distance t = `t_num / t_denom`,
+  barycentrics (`i_num / t_denom`, `j_num / t_denom`); the triangle is front facing when `t_denom` > 0. The shader decides whether it
+  is a hit (`0 < t < t_max`, culling, opacity).
+- **Triangle node, return mode 0:** `{t_num (float), t_denom (float), triangle_id (uint32), hit_status (uint32, boolean)}`, the
+  triangle id being read from the node (ISA guide Table 50).
 
 **Traversal as done by the reference** (driver convention, not hardware): the acceleration structure has a header (BVH offset, root
 flags, bounds, sizes, geometry and instance counts) followed by nodes; the root is the box32 node at the header's `bvh_offset` with
@@ -1116,8 +1494,12 @@ and the object-to-world 3×4 matrix. Ray flags (opaque, culling, terminate on fi
 
 ### 11.11 Variable-rate shading
 
-GFX10.3 can shade one pixel-shader invocation for a 1×1, 1×2, 2×1 or 2×2 block of pixels ("coarse pixels"). The rate is 1 bit per axis
-(0 = 1 pixel, 1 = 2 pixels); larger Vulkan rates are clamped to 2. Five rate inputs are combined in order (the per-draw rate, then
+GFX10.3 can shade one pixel-shader invocation for a 1×1, 1×2, 2×1 or 2×2 block of pixels ("coarse pixels"). Mesa uses the rate as
+1 bit per axis (0 = 1 pixel, 1 = 2 pixels) and clamps larger Vulkan rates to 2. AMD's PAL driver
+(`pal/src/core/hw/gfxip/gfx9/gfx9UniversalCmdBuffer.cpp`, `GetHwShadingRate`) documents the 2-bit `GE_VRS_RATE` fields as a signed
+(two's complement) log2 value per axis: 0 = 1 pixel, 1 = 2 pixels; X = -2 (binary `10`) selects supersampling, with Y choosing the
+factor: (X, Y) = (-2, -2) 16×, (-2, -1) 8×, (-2, 0) 4×, (-2, 1) 2× SSAA. Mesa never writes the negative values; a driver that
+does not offer supersampled shading needs only 0 and 1. Five rate inputs are combined in order (the per-draw rate, then
 four combiner stages), each combiner taking the previous result and the next source:
 
 | Stage | Source | Combiner field |
@@ -1129,8 +1511,12 @@ four combiner stages), each combiner taking the previous result and the next sou
 | 5 | Sample iteration (sample shading) | `SAMPLE_ITER_COMBINER_MODE` [11:9] |
 
 `PA_CL_VRS_CNTL` is at `0x28848`; combiner modes: 0 passthrough (keep the previous), 1 override (take the new source), 2 min, 3 max,
-4 saturate. Further bits: `EXPOSE_VRS_PIXELS_MASK` [13] (apply the coarse-pixel footprint to the sample-coverage input of the pixel
-shader), `CMASK_RATE_HINT_FORCE_ZERO` [14]. The reference sets the vertex combiner from the pipeline's first Vulkan combiner (or the
+4 saturate. Saturate is the multiply combiner (PAL calls the same mode "sum", which is the same thing on log2 rates): the Vulkan driver writes the Vulkan combiner operation value straight into the field
+(keep 0, replace 1, min 2, max 3, mul 4) and reports the strict multiply property, so mode 4 multiplies the two rates per axis and
+clamps the product to the largest rate, 2 pixels (1×2 combined with 2×1 gives 2×2; 2 × 2 gives 2). Further bits: `EXPOSE_VRS_PIXELS_MASK` [13] (apply the coarse-pixel footprint to the sample-coverage input of the pixel
+shader), `CMASK_RATE_HINT_FORCE_ZERO` [14] (PAL describes it only as related to exporting the VRS rate into the CMASK buffer as an
+output, a feature no client uses; both PAL and Mesa write 0, and so should a driver).
+The reference sets the vertex combiner from the pipeline's first Vulkan combiner (or the
 primitive combiner when a mesh shader is bound, with the vertex combiner passthrough), the HTILE combiner from the second, sets
 `SAMPLE_ITER_COMBINER_MODE` = override when sample shading is on (forcing 1×1), and sets `EXPOSE_VRS_PIXELS_MASK` except on chips with
 the depth-export bug below.
@@ -1146,9 +1532,14 @@ Enable it with `PA_CL_VS_OUT_CNTL` (`0x2881C`): `USE_VTX_VRS_RATE` [28] and `VS_
 shifted by 26).
 
 **Image rate (HTILE).** The rate image is not a separate surface: it is stored in the HTILE metadata of the depth buffer, one rate per
-8×8-pixel HTILE element. Enable it with `DB_HTILE_SURFACE.VRS_HTILE_ENCODING` [20:19] (0 off, 1 2-bit encoding, 2 4-bit encoding; the
-reference uses 4-bit). In the 32-bit HTILE word the X rate is in bits [7:6] and the Y rate in bits [11:10] (mask `0xFFFFF33F` clears
-them); write them with a compute pass that reads the API's rate image (Vulkan texel: X = min(value >> 2, 1), Y = min(value & 3, 1)) and
+8×8-pixel HTILE element. Enable it with `DB_HTILE_SURFACE.VRS_HTILE_ENCODING` [20:19] (0 off, 1 2-bit encoding, 2 4-bit encoding).
+Mesa uses only the 4-bit encoding. AMD's PAL driver supports both and defaults to the 2-bit one (`settings_gfx9.json`
+`VrsHtileEncoding`, `gfx9MaskRam.cpp`, `gfx9RsrcProcMgr.cpp`). PAL gives the HTILE word of a depth buffer with stencil as Z range
+[31:12], unused [11:10], SMem [9:8], SR1 [7:6], SR0 [5:4], Z mask [3:0]: the 4-bit encoding takes over SR1 (bits 7:6) and the unused
+bits 11:10, so its HTILE initial and clear values must leave SR1 at 0; the 2-bit encoding uses only the previously unused bits
+(11:10). How the two rates are packed into those two bits is not given by any source (PAL writes them with a precompiled shader),
+so use the 4-bit encoding. In the 4-bit encoding the X rate is in bits [7:6] and the Y rate in bits [11:10] (mask `0xFFFFF33F`
+clears them); write them with a compute pass that reads the API's rate image (Vulkan texel: X = min(value >> 2, 1), Y = min(value & 3, 1)) and
 read-modify-writes the HTILE words (or writes `0xFFFFF33F | rates` when the HTILE content is not needed). When the depth buffer has no
 usable HTILE (no depth buffer, or a mip level without HTILE), point the DB at a driver-owned HTILE buffer: `DB_Z_INFO.TILE_SURFACE_ENABLE`
 = 1, `DB_HTILE_DATA_BASE` = buffer address >> 8, `DB_HTILE_SURFACE` = `FULL_CACHE` [1] | `PIPE_ALIGNED` [18] | 4-bit encoding. If HTILE
@@ -1168,7 +1559,11 @@ Y in bits [5:4]. Interpolated values are evaluated at the coarse pixel's centre.
   of a coarse pixel with X rate 2 is wrong. Workaround in the shader: when ancillary bits [3:2] = 1, use `z + ddx_fine(z) × 0.0625`.
 - Navi 21, Navi 22, Van Gogh: a pixel shader that exports depth or stencil (or reads/writes the sample mask) must run at 1×1; the
   hardware does not apply VRS to the sample-coverage input there, so `EXPOSE_VRS_PIXELS_MASK` must stay 0 and such shaders must force
-  1×1 (section 16).
+  1×1 (section 16). This is Mesa's chip list; AMD PAL (`waDisableVrsWithDsExports`) applies it to Navi 21 and Navi 22 only. Applying
+  it to Van Gogh as well is the safe choice.
+- All GFX10.3 chips (PAL `waVrsStencilUav`): shader (UAV) writes to a stencil surface whose HTILE carries VRS data corrupt that VRS
+  data. APIs do not allow such writes; a driver's own internal copies into such a stencil surface must use the graphics path, not a
+  compute shader.
 
 ## 12. Display
 
@@ -1289,8 +1684,8 @@ if the two upper values differ, read lower again and use the second upper value.
 | Chips | Upper / lower |
 |---|---|
 | Navi 21, 22, 23, 24 | SMUIO segment 1 offsets: MMIO `0x5AC08` / `0x5AC0C` (as GFX10) |
-| Van Gogh, Rembrandt, GC 10.3.7 | SMUIO segment 1 offset `0x0025` / `0x0026`: MMIO `0x5A894` / `0x5A898` |
-| GC 10.3.6 | SMUIO segment 1 offset `0x002D` / `0x002E` (MMIO `0x5A8B4` / `0x5A8B8` if its SMUIO base is `0x16A00`, unverified) |
+| Van Gogh, Rembrandt, GC 10.3.7 | SMUIO segment 1 offset `0x0025` / `0x0026`: MMIO `0x5A894` / `0x5A898` on Van Gogh and Rembrandt (segment-1 base `0x16A00`); on GC 10.3.7, whose bases have no header, dword index = SMUIO segment-1 base from discovery + offset (section 19) |
+| GC 10.3.6 | SMUIO segment 1 offset `0x002D` / `0x002E`: dword index = (SMUIO segment-1 base from the discovery table) + offset. Every chip whose base header exists has SMUIO segment 1 at `0x16A00`, which would give MMIO `0x5A8B4` / `0x5A8B8`, but GC 10.3.6 has no base header, so take the base from discovery (section 19) |
 
 The user-mode clock-counter query and the `RELEASE_MEM` timestamp use the same clock.
 
@@ -1331,7 +1726,7 @@ Clock gating (MGCG, MGLS, CGCG, CGLS, 3D CGCG/CGLS, CP and RLC light sleep) uses
 
 Discrete chips use NBIO 2.3: the ASPM programming, link speed and width controls and the bus-interface clock gating of
 [Navi1x.md](Navi1x.md) section 15.5 apply, without the Navi 10-only link workarounds. The APUs use NBIO 7.2 (no external PCIe link of
-their own; sequences not covered here). While a profiling "stable power state" is requested, the reference also turns ASPM off (and disables
+their own); their NBIO sequences are in section 7.2.1 and include no ASPM, link-speed or link-width programming. While a profiling "stable power state" is requested, the reference also turns ASPM off (and disables
 performance-monitor clock gating), restoring both afterwards.
 
 ### 15.6 SMU and thermal
@@ -1352,7 +1747,25 @@ APUs can also enter S0ix (modern standby), where the graphics hub keeps its stat
 - When the data fabric (DF) is newer than 3.0.2, the MMHUB and ATHUB clock gating is left enabled across S0ix: the reference returns
   before touching either, because with gating turned off the MMHUB fails to disconnect from DF 3.0.3 and later.
 
-The graphics-core, SDMA and firmware sides of S0ix were not traced (unverified).
+The graphics core, SDMA and firmware in S0ix (Linux `amdgpu/amdgpu_device.c` suspend phases 1 and 2 and resume, `amdgpu_drv.c`,
+`amdgpu_fence.c`, `amdgpu_gfx.c`, `pm/swsmu/amdgpu_smu.c`, `pm/swsmu/smu11/vangogh_ppt.c`). The graphics core and SDMA 5.x belong to
+the GFX power domain, which the SMU powers down by GFXOFF in S0ix, so their state is kept by the hardware and not rebuilt:
+
+1. Before suspend, the reference allows GFXOFF immediately (no delayed-work hysteresis) and cancels the GFXOFF idle work (GC 10 and
+   later).
+2. Suspend phase 1 (display first): clock and power gating are not changed for the GFX and SDMA blocks (they stay gated).
+3. Suspend phase 2: the GFX, PSP and MES blocks are not suspended at all, and SDMA (version 5.0 and later) is not suspended either; every
+   other block (IH, VCN, JPEG, display, SMU, GMC as in the list above) is suspended normally. Fences of rings in the GFX power domain
+   are not force-completed (the work survives in the rings).
+4. SMU (MP1) side. Van Gogh (MP1 11.5.0 and 11.5.2): the driver does not disable SMU features on S0ix entry, and on resume it skips the
+   post-initialisation steps (power limits, the GFXOFF enable message and the rest of the late SMU setup). Rembrandt and Mendocino (MP1 13.0.1, 13.0.3
+   and 13.0.8, all driven by the Yellow Carp SMU code) and Raphael (13.0.5): the driver does not send `PrepareMp1ForUnload` when it
+   turns the SMU features off for S0ix entry (it does on every other suspend). The platform firmware, not the driver, drives the SoC into and
+   out of S0ix.
+5. The GFX D3-entry/D0-entry notification to the SMU is implemented only for Renoir in the reference, so nothing is sent on these
+   chips.
+6. Resume: the reverse, with the same blocks skipped; the hub-side steps of the list above apply, and the GFX rings resume from where
+   they stopped.
 
 ## 16. Quirks and workarounds
 
@@ -1363,19 +1776,25 @@ The graphics-core, SDMA and firmware sides of S0ix were not traced (unverified).
 | Navi 21 | NGG to legacy pipeline transition | `VGT_FLUSH` event between them |
 | All GFX10 and GFX10.3 | Primitive-restart update between draws with no context-register write in between is lost | Emit `EVENT_WRITE` `SQ_NON_EVENT` (a no-op event that adds a small delay) between such draws |
 | Navi 21, 22, Van Gogh | VRS fragment depth wrong for 2-wide coarse pixels | Shader adjustment (section 11.11) |
-| Navi 21, 22, Van Gogh | Depth/stencil export and sample-mask from multi-pixel fragments | Force 1×1, leave `EXPOSE_VRS_PIXELS_MASK` off |
+| Navi 21, 22, Van Gogh (PAL: Navi 21, 22 only) | Depth/stencil export and sample-mask from multi-pixel fragments | Force 1×1, leave `EXPOSE_VRS_PIXELS_MASK` off |
 | Navi 23, Van Gogh, Rembrandt | Image reads of DCC surfaces with write compression | `WRITE_COMPRESS_ENABLE` = 0 in read descriptors |
-| Navi 23, 24, Van Gogh, Rembrandt with harvested RBs | Thread trace on disabled RBs | Restrict thread trace to enabled RBs |
-| All GFX10.3 | `AUTO_FLUSH_MODE` of thread trace inverted | Program the opposite value |
-| All GFX10 / GFX10.3 | SQ performance counters must not be stopped (reason not stated) | Never stop them |
+| Navi 23, 24, Rembrandt (PAL: always; Mesa: with harvested RBs), Van Gogh (Mesa only, with harvested RBs) | Thread-trace `FINISH_DONE` broken by harvesting | Replace that wait by a full idle wait when stopping the trace (section 11.9) |
+| All GFX10.3 | `AUTO_FLUSH_MODE` of thread trace inverted | Set it to 1 (section 11.9) |
+| GFX10.3 (and GFX11) | RB+ with R9G9B9E5 and a partial write mask | Widen RGB to RGBA, drop an alpha-only mask, else no down-conversion (section 11.4.1) |
+| GC 10.3.7 | Reference tests the GFX10.1 RLC-busy bit | Test bit 26 (section 10.2) |
 | Van Gogh (SDMA 5.2.1) | Doorbells lost while power gated | Write `SDMA0_GFX_RB_WPTR` directly as well; keep GFXOFF off while busy |
 | Van Gogh | Disabling queues while power gated hangs | Un-gate power gating first at shutdown |
 | Van Gogh (Steam Deck BIOS F7A0113, F7A0114) | VCN indirect SRAM mode fails | Turn indirect SRAM off |
 | SDMA 5.2.1 firmware < 70, 5.2.3 < 47, 5.2.7 < 9 | SDMA clock gating unsafe | Leave SDMA MGCG (and on 5.2.1 LS) off |
 | All GFX10.3 dGPU and APU except Raphael/Mendocino: MEC < 100; Raphael/Mendocino: MEC < 18 | Indirect task/mesh dispatch with count 0 hangs | Avoid zero-count indirect task/mesh dispatches |
 | Raphael, Mendocino (4 CUs) | Displayable DCC with retiling costs power | Do not use it |
-| Non-power-of-two TCC count | RB and texture paths not coherent in L2 | Flush CB/DB metadata before texture reads |
+| Non-power-of-two TCC count | RB and texture paths not coherent in L2 | Invalidate or write back the whole L2 at the transitions of section 11.8 |
 | NBIO 3.3.0 in pass-through | Stale doorbell interrupt after BACO exit | Clear `BIF_DOORBELL_INT_CNTL` status (section 7.2) |
+| All GFX10 / GFX10.3 (AMD PAL `waNeverStopSqCounters`) | Stop-counting with SQ counters selected can leave them stuck off until reboot | Never write stop-counting while SQ counters are in use (section 11.9) |
+| All GFX10.3 (PAL `waVrsStencilUav`) | Shader writes to a stencil surface corrupt VRS rates stored in its HTILE | Copy into such surfaces with the graphics path (section 11.11) |
+| All GFX10.3 (PAL `waDisableInstancePacking`) | With a query active, instanced (more than one instance) or indirect draws of adjacency primitive types give wrong GE pipeline statistics when instance packing is on | Disable instance packing for those draws |
+| All GFX10.3 (PAL `waLegacyGsCutModeFlush`) | Switching between legacy-GS pipelines with different `VGT_GS_MODE.CUT_MODE` | `VGT_FLUSH` event before the new pipeline |
+| All GFX10 / GFX10.3, CP microcode < 28 (PAL `waCmaskImageSyncs`) | A ranged GCR cache sync over an image with CMASK can page-fault (old microcode converts the `ACQUIRE_MEM` size wrongly) | Pad the image allocation up to a whole multiple of the page-table fragment size, so the synced range stays mapped |
 
 ## 17. Kernel-to-user interface
 
@@ -1393,7 +1812,7 @@ The interface is the amdgpu one ([AmdgpuCore.md](AmdgpuCore.md)). Values specifi
 ## 18. Implementation checklist
 
 1. Recognise the chip from the discovery table (GC 10.3.x) and set the segment bases (section 4.2), SDMA instance count and family.
-2. Common init: ASPM, NBIO registers, HDP flush remap, doorbell aperture (section 7.2).
+2. Common init: ASPM, NBIO registers, HDP flush remap, doorbell aperture (section 7.2; NBIO 7.x on the APUs, section 7.2.1).
 3. GMC: UTCL2 harvest on Van Gogh/Rembrandt, GFXHUB 2.1 and MMHUB 2.1/2.3 with the GFX10.3 offsets, GART (512 MiB or 1 GiB), fault
    defaults, VMID 0 flush (section 9).
 4. IH ring with doorbell and self-interrupt update (section 14.2).
@@ -1405,32 +1824,64 @@ The interface is the amdgpu one ([AmdgpuCore.md](AmdgpuCore.md)). Values specifi
 8. Ring and IB tests on every ring.
 9. Clock and power gating per the feature table (section 15.3), with APU power-gating hysteresis.
 10. Display (DCN 3.x) and video (VCN 3.x) per their documents.
-11. User mode: expose the device information of section 17; implement the GFX10.3 preamble, descriptors with `LLC_NOALLOC`/`BIG_PAGE`,
-    ray intersection (section 11.10) and VRS (section 11.11) with the workarounds of section 16.
+11. User mode: expose the device information of section 17; implement the GFX10.3 preamble, RB+ (section 11.4.1), descriptors with
+    `LLC_NOALLOC`/`BIG_PAGE`, the non-power-of-two TCC barrier rules (section 11.8), ray intersection (section 11.10) and VRS (section
+    11.11) with the workarounds of section 16.
 12. Reset: mode 1 on the discrete chips, mode 2 with hub save/restore on the APUs (section 15.1).
+13. ECC on Navi 21 boards that have it (section 9.7); S0ix on the APUs (section 15.7).
 
 ## 19. Open gaps
 
-- Per-chip minor IP versions marked "x" or "(unverified)" in section 1.3 (MMHUB of Navi 22/23, NBIO, HDP, IH, UMC, SMUIO of the later
-  APUs), and the SDMA instance count of Navi 22, 23 and 24 were not read from a discovery dump.
-- Segment bases of Navi 22, GC 10.3.6 and GC 10.3.7 (no per-chip header); the MP2 segment of Rembrandt.
-- The exact `GOLDEN_TSC` MMIO address on GC 10.3.6 depends on its SMUIO base.
-- Which chips report HDP 5.2.1 (and so use the HDP 5.2 sequences of section 9.4), and which `GCUTCL2_HARVEST_BYPASS_GROUPS` location
-  (`0x0A560` or `0x0A568`) Van Gogh decodes.
-- The graphics-core, SDMA and firmware sides of S0ix suspend and resume (section 15.7).
-- NBIO 7.2/7.3/7.5 (APUs) init, ASPM and doorbell sequences; MMHUB 2.4 differences from 2.3.
-- MMHUB client-id lists for Navi 24 writes and the MMHUB 2.4 APUs.
-- Whether the CAM probe can be done on the APUs, whose firmware is assumed to program the CAM.
-- RLC-busy bit position used by soft reset on GC 10.3.7.
-- Power-brake disable sequence (the reference only enables it).
-- SPM sample-delay tables for GFX10.3 (none in the reference).
-- Ray tracing: the A16 operand layout, the name of descriptor bit 127, hardware behaviour for instance and AABB node types, NaN-box
-  handling, and watertightness and precision rules are not stated in the sources; only the driver-visible formats are described.
-- VRS: the 2-bit HTILE encoding, the exact behaviour of `CMASK_RATE_HINT_FORCE_ZERO`, and the saturate combiner semantics.
-- `BIG_PAGE` page-size requirement; RB+ register programming details for GFX10.3; the exact rule for the non-power-of-two TCC
-  coherency flush.
-- Thread-trace programming for harvested RBs.
-- SMU 11/13 message maps, power-play tables, fan and thermal control (see [FirmwarePspSmu.md](FirmwarePspSmu.md)); UMC 8.7 ECC
-  registers; DCN 3.x and VCN 3.x register-level programming; KFD (compute queues for user processes, CWSR), SR-IOV and the RLC-guarded
-  register path; the cleaner shader's LDS/register clearing semantics beyond the machine code.
-- Product names per PCI device ID.
+Searched for every entry: the Linux tree (current and v5.15) and its `Documentation/gpu/amdgpu` hardware list, Mesa, libdrm, AMD's
+PAL user-mode driver, the LLVM AMDGPU tests, the RDNA 2 ISA reference guide, and the per-chip register headers. Each entry says why a
+driver can be written without it, or what run on hardware settles it.
+
+**Not needed by a driver** (the driver reads the value from the chip, or never uses the feature):
+
+- **Minor IP versions.** Which of Navi 22 and Navi 23 reports MMHUB 2.1.0 and which 2.1.1; NBIO 7.5.0 versus 7.5.1, SMUIO, HDP and
+  OSSSYS minor versions of the later APUs; which chips report HDP 5.2.1. A driver reads them from the discovery table and selects the
+  sequence by version (section 1.3), so it never needs the per-chip answer. To record them anyway: dump the discovery table
+  (`ip_discovery` in sysfs on Linux) on each chip.
+- **PCI ID `0x1435`** ("AMD Custom GPU 0932" in libdrm only). A driver binds by the discovery table's GC version, never by this ID.
+- **SPM sample-delay tables.** GFX10.1 has per-chip tables in Linux; for GFX10.3 neither Linux, Mesa nor PAL programs any, so the
+  reset values are what every reference driver uses. Only a profiler's cross-block sample alignment could depend on them.
+- **Ray tracing details:** watertightness and exact precision of the ray/triangle test, the exact effect of the box-growing amount,
+  the hardware result for instance (6) and AABB (7) node types, and whether a box with a `NaN` bound is skipped. A driver cannot
+  change the first; the reference drivers leave growing at 0, never pass types 6 and 7, and mark unused children with `0xFFFFFFFF`
+  (section 11.10), which makes the rest irrelevant.
+- **VRS:** how the two rates are packed into HTILE bits 11:10 by the 2-bit encoding (section 11.11; PAL writes them with a
+  precompiled shader), and what `PA_CL_VRS_CNTL.CMASK_RATE_HINT_FORCE_ZERO` does beyond PAL's description. Use the 4-bit encoding
+  and leave the bit 0, as both reference drivers do.
+- **Cleaner shader semantics** beyond its machine code (section 7.10): the driver only places and runs the binary.
+
+**Covered by other documents** (checked): SMU 11/13 message maps, power-play tables, fan and thermal control
+([FirmwarePspSmu.md](FirmwarePspSmu.md) and its `SmuMessages`, `SwsmuMaps`, `TablesSmu9to12`, `TablesSmu13` companions); DCN 3.0/3.1
+register programming ([DisplayCore.md](DisplayCore.md), `RegistersDcn30`, `RegistersDcn31`, `Sequences`); VCN 3.x programming
+([VideoCodecs.md](VideoCodecs.md)); KFD compute queues and CWSR, SR-IOV and the RLC-guarded register path
+([AmdgpuCore.md](AmdgpuCore.md), [AmdgpuCore.Kfd.md](AmdgpuCore.Kfd.md)).
+
+### Needs a hardware test
+
+- **Segment bases of GC 10.3.6 and GC 10.3.7.** Documented behaviour: no base header exists; the driver takes every base from the
+  discovery table (section 4.2), which also fixes the GC 10.3.6 and GC 10.3.7 `GOLDEN_TSC` MMIO address (section 15.2). To record
+  them: read the table on a Raphael (`0x164E`) and a Mendocino (`0x1506`) system.
+- **Mendocino VCN version (3.1.1 or 3.1.2).** The kernel's hardware list says 3.1.1; the driver handles both with the same code and
+  picks the firmware file by the reported version (section 1.3). Read the discovery table on a Mendocino.
+- **GC 10.3.7 RLC-busy bit.** Reference behaviour: soft reset tests bit 24 of `GRBM_STATUS2` (the GFX10.1 position); in the GC 10.3
+  layout that is `SDMA2_RQ_PENDING`, so the reference never resets the RLC there. Documented GC 10.3 layout: `RLC_BUSY` is bit 26.
+  Test on a Mendocino: keep the RLC busy (for example during its firmware load) and read `GRBM_STATUS2` (MMIO `0x08008`): bit 26 set
+  confirms the GC 10.3 layout (use bit 26, as section 10.2 says); bit 24 set would mean the chip really uses the GFX10.1 position.
+- **Van Gogh `GCUTCL2_HARVEST_BYPASS_GROUPS` location.** Reference behaviour: writes MMIO `0x0A560` (the GC 10.3.3 position) on Van
+  Gogh too. Test: write a non-zero pattern to `0x0A560` and to `0x0A568` on a Van Gogh with the GFXHUB idle and read both back; the
+  one that holds the value (and the other reading 0 or unrelated data) is the decoded location.
+- **CAM on the APUs.** Reference behaviour: the CAM probe and the pair writes are skipped on GC 10.3.1, 10.3.3, 10.3.6 and 10.3.7
+  because firmware programs the CAM. Test: run the probe of section 6.1 (it restores the original value) on an APU; reading
+  `0xDEADBEEF` back confirms that firmware programmed it and the reference's assumption holds.
+- **Reading the RB mask of a fused-off SA** on GC 10.3.1, 10.3.2, 10.3.4, 10.3.5 and 10.3.7. Reference behaviour: those chips do not
+  skip disabled SAs when building the RB map (section 7.5 step 4). Test on such a chip with a harvested SA (the SA mask of step 3
+  shows one): select the disabled SE/SA with `GRBM_GFX_INDEX` and read `CC_RB_BACKEND_DISABLE` and `GC_USER_RB_BACKEND_DISABLE`:
+  all backends reported disabled means the reference result is correct; anything else means disabled SAs must be skipped there as on
+  GC 10.3.0, 10.3.3 and 10.3.6.
+- **Power-brake disable.** Reference behaviour: enable only (section 7.9). Test: clear `PWRBRK_STALL_EN` in both indirect registers on
+  Navi 21, run a heavy shader load and compare the power-brake stall counters (or board power) with the enabled state; a change shows
+  the inverse sequence works.

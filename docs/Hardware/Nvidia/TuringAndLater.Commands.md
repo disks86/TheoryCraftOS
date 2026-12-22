@@ -13,10 +13,15 @@ same headers. NVK often writes several consecutive methods with one incrementing
 first; the siblings reached that way (`*_B` after `*_A`, `*_LOWER` after `*_UPPER` and so on) are included.
 
 "Classes" lists the classes, by their low 16 bits, that define the method; "all" means every class of the family
-in the header row of that section. The class headers in Mesa for the Blackwell host classes (0xc96f, 0xca6f) are
-reduced extracts; a Blackwell class missing from a host row means only that its header does not define the method, not
-that the hardware lacks it (unverified). For each method the field list is taken from the header with the most
-complete definition.
+in the header row of that section. The class headers for the Blackwell host classes (0xc96f, 0xca6f) are reduced
+extracts, both in Mesa and in NVIDIA's RM SDK (`src/common/sdk/nvidia/inc/class/clc96f.h`, `clca6f.h` in
+open-gpu-kernel-modules): the RM copy of `clc96f.h` defines only SET_OBJECT (0x000), MEM_OP_A..D (0x028 to 0x034),
+SEM_ADDR_LO/HI, SEM_PAYLOAD_LO/HI and SEM_EXECUTE (0x05c to 0x06c), plus the GPFIFO entry fields (including the
+SET_PB_SEGMENT_EXTENDED_BASE control entry), and omits the legacy SEMAPHOREA..D group among others; the RM copy of `clca6f.h` defines only SET_OBJECT and the
+SEM_ADDR_LO..SEM_EXECUTE group (no MEM_OP). NVIDIA's UVM driver uses only SEM_ADDR/SEM_EXECUTE and MEM_OP on these classes. A
+Blackwell class missing from a host row therefore means that no published header defines the method; whether the
+hardware still decodes it is open ([TuringAndLater.md](TuringAndLater.md) 19), so a driver should use only the methods
+listed for its class. For each method the field list is taken from the header with the most complete definition.
 
 ## Host (channel GPFIFO class, any subchannel)
 

@@ -3,8 +3,14 @@
 Companion to [Gen8Broadwell.md](Gen8Broadwell.md). Generated from Mesa `src/intel/genxml/gen80.xml` with its import chain resolved (see
 [Gen8Broadwell.Commands.md](Gen8Broadwell.Commands.md) for how to read the tables). These are the MFX (multi-format codec) commands of
 the video command streamer (VCS) that Mesa's genxml describes: pipeline setup, buffer addresses, and the AVC, MPEG-2, VC-1, JPEG and
-VP8 decode and encode (PAK) state. Mesa lists them for batch decoding only: no code in the two reference trees builds these
-commands, so their sequencing is not documented here (see the Open gaps of the main document).
+VP8 decode and encode (PAK) state. Mesa lists them for batch decoding only and builds none of them.
+
+Some of these genxml entries are wrong for Gen8: MFX_QM_STATE, MFX_AVC_IMG_STATE, MFX_AVC_SLICE_STATE, MFD_AVC_DPB_STATE (default
+length field), MFX_MPEG2_PIC_STATE, MFX_VP8_PIC_STATE and MFX_JPEG_HUFF_TABLE_STATE. The working Broadwell video drivers
+(intel-vaapi-driver, Intel Media Driver) use other lengths and fields. [Gen8Broadwell.VideoCommands.md](Gen8Broadwell.VideoCommands.md)
+has the fields from the Intel Media Driver, a length comparison, and the reason for each difference. Use that companion to build
+commands, and this one to decode Mesa's batch dumps. Section 13 of the main document gives the command order, the buffer sizes and
+the per-codec field values.
 
 ## Commands
 

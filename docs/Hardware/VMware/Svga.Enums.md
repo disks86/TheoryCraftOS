@@ -1054,13 +1054,43 @@ Enumerations are 32-bit unless a structure field narrows them. Values that are b
 Note (checked against both header copies): the masks `SVGA3D_SURFACE_HB_DISALLOWED_MASK`, `2D_DISALLOWED_MASK`,
 `SCREENTARGET_DISALLOWED_MASK`, `ANY_STAGING_MASK`, `ANY_NONHINT_STAGING_MASK`, `BIND_MASK`, `STAGING_DISALLOWED_MASK` and
 `STAGING_COPY_DISALLOWED_MASK` are left out of the table because they name three flags, `SVGA3D_SURFACE_RESTRICT_UPDATE`,
-`SVGA3D_SURFACE_BIND_TENSOR` and `SVGA3D_SURFACE_LO_STAGING`, that neither Mesa's nor Linux's header defines. Their bit positions are
-unknown (presumably bits 41..43, between `STAGING_COPY` (bit 40) and `FLAG_MAX` (bit 44)) (unverified). A driver should not set any
-bit from 41 up. No driver in the sources uses these masks. By its member list, a surface with `SVGA3D_SURFACE_SCREENTARGET` must not
-also carry `CUBEMAP`, `AUTOGENMIPMAPS`, `VOLUME`, `1D`, a vertex/index/constant-buffer, depth-stencil or stream-output binding,
-`INACTIVE`, `STAGING_UPLOAD/DOWNLOAD/COPY`, `HINT_INDIRECT_UPDATE`, `TRANSFER_FROM/TO_BUFFER`, `MULTISAMPLE`, `BIND_RAW_VIEWS`,
-`BUFFER_STRUCTURED`, `DRAWINDIRECT_ARGS` or `RESOURCE_CLAMP` (that the host rejects such a definition is inferred from the mask's
-name (unverified)).
+`SVGA3D_SURFACE_BIND_TENSOR` and `SVGA3D_SURFACE_LO_STAGING`, that neither Mesa's nor Linux's header defines. The VMware 2021 header
+(VirtualBox copy, `svga3d_types.h`) does not define them either: there `SVGA3D_SURFACE_FLAG_MAX` is bit 40 and `STAGING_COPY` does
+not exist, while Mesa has `STAGING_COPY` at bit 40 and `FLAG_MAX` at bit 44. Their positions are therefore unknown (bits 41..43 are
+the free positions below Mesa's `FLAG_MAX`, but no header assigns them; open gap, [Svga.md](Svga.md) section 19). A driver should
+not set any bit from 41 up. No driver in the sources uses these masks, and VirtualBox does not check them.
+
+The 2021 header's own `SVGA3D_SURFACE_SCREENTARGET_DISALLOWED_MASK` is complete (it names only defined flags): a surface with
+`SVGA3D_SURFACE_SCREENTARGET` must not also carry `CUBEMAP`, `AUTOGENMIPMAPS`, `VOLUME`, `1D`, a vertex/index/constant-buffer,
+depth-stencil or stream-output binding, `INACTIVE`, `STAGING_UPLOAD/DOWNLOAD`, `HINT_INDIRECT_UPDATE`, `TRANSFER_FROM/TO_BUFFER`,
+`RESERVED1`, `MULTISAMPLE`, `BIND_UAVIEW`, `BIND_RAW_VIEWS`, `BUFFER_STRUCTURED`, `DRAWINDIRECT_ARGS` or `RESOURCE_CLAMP`. Mesa's
+version of the mask differs: it drops `RESERVED1` and `BIND_UAVIEW` and adds `STAGING_COPY`, `BIND_TENSOR` and `LO_STAGING`; the
+mainline drivers do not use either version. The header defines the mask as the set of disallowed flags; it does not state what the device does
+with a surface that carries one, and VirtualBox does not check it, so a driver simply never combines them.
+
+Surface flag rules from the comments of the VMware 2021 header (`svga3d_types.h`):
+
+| Bit | Flag | Rule |
+|---|---|---|
+| 1..8, 14 | `HINT_*` | usage hints for performance; the device does not enforce them |
+| 9, 11 | `DEAD2`, `DEAD1` | retired |
+| 12 | `MOB_PITCH` | guests leave it clear; the device sets it itself when a MOB with an explicit pitch backs the surface (`BIND_GB_SURFACE_WITH_PITCH`) |
+| 16 | `SCREENTARGET` | required to bind the surface to a screen target |
+| 17 | `ALIGN16` | images in the backing MOB are aligned to 16 bytes |
+| 20..26 | `BIND_*` | enforced for every surface defined with `DEFINE_GB_SURFACE_V2` or later |
+| 27, 28 | `STAGING_UPLOAD`, `STAGING_DOWNLOAD` | the surface is never bound to the pipeline, only used as a copy source or target; no bind flag may be set |
+| 29 | `HINT_INDIRECT_UPDATE` | the surface is filled by copies from staging surfaces, not directly |
+| 30 | `TRANSFER_FROM_BUFFER` | the buffer may be the source of `DX_TRANSFER_FROM_BUFFER`; buffers only; no bind flag except `TRANSFER_TO_BUFFER` |
+| 31 | `RESERVED1` | reserved for video operations |
+| 32 | `MULTISAMPLE` | multisampled: the backing MOB holds all samples |
+| 33 | `BIND_UAVIEW` | may be bound to an unordered-access view |
+| 34 | `TRANSFER_TO_BUFFER` | the buffer may be the target of `DX_TRANSFER_TO_BUFFER`; buffers only; no bind flag except `TRANSFER_FROM_BUFFER` |
+| 36, 37 | `BIND_RAW_VIEWS`, `BUFFER_STRUCTURED` | optional flags for use with `BIND_UAVIEW` |
+
+The `svga3d_types.h` constants continue:
+
+| Name | Value |
+|---|---|
 | SVGA3D_BUFFER_STRUCTURED_STRIDE_MAX | 0x800 |
 | SVGA3D_FORMAT_POSITIVE | 14417375 (0xDBFDDF) |
 | SVGA3D_FORMAT_NEGATIVE | 19136512 (0x1240000) |

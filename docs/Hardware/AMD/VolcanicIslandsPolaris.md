@@ -16,6 +16,19 @@ Companion files (generated from the sources, do not edit by hand):
   tile-mode and macro-tile-mode tables per chip, and the clear-state defaults.
 - [VolcanicIslandsPolaris.Commands.md](VolcanicIslandsPolaris.Commands.md): PM4 type-3 opcodes and body fields, and every SDMA packet
   layout.
+- [VolcanicIslandsPolaris.Baco.md](VolcanicIslandsPolaris.Baco.md): the BACO entry and exit register tables of Topaz, Tonga, Fiji,
+  Polaris and VegaM.
+- [VolcanicIslandsPolaris.PerfCounters.md](VolcanicIslandsPolaris.PerfCounters.md): the performance-counter event selectors of
+  every block (names and numbers from the Linux GFX 8.0 and 8.1 enumeration headers), with the GFX 8.1 differences.
+
+Companion files written by hand:
+
+- [VolcanicIslandsPolaris.Kfd.md](VolcanicIslandsPolaris.Kfd.md): the compute scheduler (user-mode compute and SDMA queues): HIQ
+  packets, MQD settings, apertures, direct queue load and removal, context save area sizing.
+- [VolcanicIslandsPolaris.Descriptors.md](VolcanicIslandsPolaris.Descriptors.md): image, FMASK, sampler and buffer descriptors,
+  format translation, DCC/CMASK/HTILE programming, and the barrier and cache-flush rules.
+- [VolcanicIslandsPolaris.Debug.md](VolcanicIslandsPolaris.Debug.md): wave state dumps through the SQ indirect registers, the
+  performance counters and the SQ thread trace.
 
 Related documents: [AmdgpuCore.md](AmdgpuCore.md) (driver core, GEM/VM management, scheduler, ioctls),
 [FirmwarePspSmu.md](FirmwarePspSmu.md) (SMU firmware and message protocol), [AtomBios.md](AtomBios.md) (video BIOS tables and command
@@ -31,7 +44,7 @@ which share the PM4 command set and the legacy tiling scheme) and [Vega.md](Vega
 |---|---|---|---|---|---|---|---|---|---|---|
 | Topaz (Iceland) | discrete, no display/video | R7 M260/M265, R5 M3xx | 8.0 | 7.4 | Iceland | 2.4 | none | none | none | SMU7 |
 | Tonga | discrete | R9 285, R9 380 | 8.0 | 8.0 | Tonga | 3.0 | DCE 10.0 | 5.0 | 3.0 | SMU7 |
-| Fiji | discrete (HBM) | R9 Fury, R9 Nano | 8.0 | 8.5 | Tonga | 3.0 | DCE 10.1 | 6.0 | 3.0 | SMU7 |
+| Fiji | discrete (HBM) | R9 Fury, R9 Nano | 8.0 | 8.5 | Tonga | 3.0 | DCE 10.0 (10.1 in the non-DC driver) | 6.0 | 3.0 | SMU7 |
 | Carrizo (incl. Bristol Ridge) | APU | A10/A12/FX-8800P | 8.0 | 8.0 | CZ | 3.0 | DCE 11.0 | 6.0 | 3.1 | SMU8 |
 | Stoney Ridge | APU | A9-9410, A6-9220 | 8.1 | 8.0 | CZ | 3.0 (one engine) | DCE 11.0 | 6.2 | 3.4 | SMU8 |
 | Polaris 10 (Ellesmere) | discrete | RX 470/480/570/580/590 | 8.0 | 8.1 | Tonga | 3.1 | DCE 11.2 | 6.3 | 3.4 | SMU7 |
@@ -39,11 +52,22 @@ which share the PM4 command set and the legacy tiling scheme) and [Vega.md](Vega
 | Polaris 12 (Lexa) | discrete | RX 540/550 | 8.0 | 8.1 | Tonga | 3.1 | DCE 11.2 | 6.3 | 3.4 | SMU7 |
 | VegaM | discrete, on Intel "Kaby Lake G" package | RX Vega M GH/GL | 8.0 | 8.1 | Tonga | 3.1 | DCE 11.2 | 6.3 | 3.4 | SMU7 |
 
-The block version numbers are the ones the Linux driver registers for the chip (`vi.c`). The display engine version for Carrizo,
-Stoney and Polaris is the one the display core uses; the kernel no longer carries a non-DC DCE 11 driver (DCE versions for those
-chips are from the header names used, see [DisplayCore.md](DisplayCore.md)). Topaz is covered here only where it shares code with
-the rest (GFX 8.0 core, SMC access); its GMC 7.4, SDMA 2.4 and Iceland IH are the Sea Islands designs
-(see [SouthernSeaIslands.md](SouthernSeaIslands.md)).
+The block version numbers are the ones the Linux driver registers for the chip (`vi.c`, `vi_set_ip_blocks`). Display versions:
+the display core picks DCE 10.0 for Tonga and Fiji, 11.0 for the Carrizo family (Carrizo and Stoney), 11.2 for Polaris 10/11/12
+and 11.22 for VegaM (`dc_resource.c`, `resource_parse_asic_id`). The kernel's older non-DC display driver, which is used only when
+the display core is not built in, exists only for Tonga (`dce_v10_0` block) and Fiji (registered as block version 10.1, the
+`dce_v10_1` block, which runs the same code as 10.0); Carrizo, Stoney, Polaris and VegaM have no non-DC display driver at all.
+The two numberings disagree for Fiji (10.1 for the old driver, 10.0 for the display core); the display core, the default, uses
+10.0. Topaz has no display, UVD or VCE block. Its GMC 7.4, SDMA 2.4 and Iceland IH are described in section 7.8.
+
+The product names in the table are examples from the PCI ID database (`pci.ids` version 2025.06.09, as installed under
+`/usr/share/misc`) and libdrm's `data/amdgpu.ids`; neither Linux nor Mesa names products. Examples per chip from `pci.ids`:
+Topaz 6900 "Radeon R7 M260/M265 / M340/M360 / M440/M445 / 530/535 / 620/625 Mobile", 6901 "Radeon R5 M255"; Tonga 6939
+"Radeon R9 285/380", 6938 "R9 380X / R9 M295X", 6929 "FirePro S7150"; Fiji 7300 "Radeon R9 FURY / NANO Series"; Carrizo 9874
+"Radeon R5/R6/R7 Graphics"; Stoney 98E4 "Radeon R2/R3/R4/R5 Graphics"; Polaris 10 67DF "Radeon RX 470/480/570/570X/580/580X/590";
+Polaris 11 67EF "Radeon RX 460/560D / Pro 450/455/460/555/555X/560/560X", 67FF "Radeon RX 550 640SP / RX 560/560X"; Polaris 12
+699F "Radeon 540/540X/550/550X / RX 540X/550/550X"; VegaM 694C "Radeon RX Vega M GH", 694E "Radeon RX Vega M GL". The exact
+marketing name of a board depends on the PCI revision as well (libdrm's table is keyed by device and revision).
 
 The user-space family order (Mesa `amd_family.h`) is Tonga < Iceland < Carrizo < Fiji < Stoney < Polaris10 < Polaris11 < Polaris12 <
 VegaM; all report graphics level GFX8. "GFX8.1" (Stoney) is a register-set variant, not a different level.
@@ -138,14 +162,39 @@ Linux (`drivers/gpu/drm/amd/`):
   `bif/bif_5_0_*.h`, `bif_5_1_*.h`, `smu/smu_7_1_*_*.h`, `smu_8_0_*.h`: register definitions.
 - `include/ivsrcid/ivsrcid_vislands30.h`: interrupt source IDs. `include/kgd_pp_interface.h`: clock-gating message encoding.
 - `pm/powerplay/smumgr/smu7_smumgr.c`, `pm/powerplay/inc/smu_ucode_xfer_vi.h`, `smu7_ppsmc.h`: firmware loading through the SMU.
+  `pm/powerplay/hwmgr/smu7_clockpowergating.c`, `amd_powerplay.c`: the per-CU power-gating message (section 15.2).
+- `amdgpu/gmc_v7_0.c`, `sdma_v2_4.c`, `iceland_ih.c`: the Topaz blocks (section 7.8).
+- `amdgpu/amdgpu_amdkfd_gfx_v8.c` and `amdkfd/` (`kfd_device.c`, `kfd_device_queue_manager_vi.c`, `kfd_packet_manager_vi.c`,
+  `kfd_pm4_headers_vi.h`, `kfd_mqd_manager_vi.c`, `kfd_flat_memory.c`, `kfd_queue.c`): the compute scheduler
+  ([VolcanicIslandsPolaris.Kfd.md](VolcanicIslandsPolaris.Kfd.md)).
+- `amdgpu/amdgpu_virt.c`, `mxgpu_vi.c`: SR-IOV detection and the guest mailbox (section 13.5).
+- `amdgpu/amdgpu_device.c` (`amdgpu_device_resize_fb_bar`), `amdgpu_doorbell_mgr.c`, `gmc_v8_0.c`: BAR use (section 4).
+- `display/dc/core/dc_resource.c`: display version per chip (section 1.1).
+- `drivers/gpu/drm/radeon/cik.c`: the GFX7 busy-bit-to-reset mapping, used for comparison in section 15.6.
+- `amdgpu/amdkfd/cwsr_trap_handler_gfx8.asm`: the context-save trap handler (save-area layout in the Kfd companion, section 7).
+- `include/asic_reg/gca/gfx_8_0_enum.h`, `gfx_8_1_enum.h`: performance-counter event selectors
+  ([VolcanicIslandsPolaris.PerfCounters.md](VolcanicIslandsPolaris.PerfCounters.md)).
+- `amdgpu/amdgpu_acp.c`, `acp/acp_hw.c`, and outside the DRM tree `sound/soc/amd/acp-pcm-dma.c`, `acp.h`, `include/acp_2_2_*.h`:
+  the audio co-processor (section 13.4).
+- `pm/powerplay/hwmgr/smu7_baco.c`, `tonga_baco.c`, `fiji_baco.c`, `polaris_baco.c`, `common_baco.c`, `process_pptables_v1_0.c`,
+  `pptable_v1_0.h`, `pm/amdgpu_dpm.c`: BACO support test and sequences (section 15.6,
+  [VolcanicIslandsPolaris.Baco.md](VolcanicIslandsPolaris.Baco.md)).
 
 Mesa (`src/amd/`):
 
 - `registers/gfx8.json`, `gfx81.json`, `pkt3.json`: register and packet database.
 - `common/sid.h`, `ac_cmdbuf.c`, `ac_cmdbuf_cp.c`, `ac_gpu_info.c`, `ac_surface.c`, `ac_descriptors.c`, `ac_formats.c`,
   `ac_barrier.c`, `amd_family.h`: packet encodings, the per-context preamble, chip quirks, surface layout glue.
-- `addrlib/src/r800/ciaddrlib.cpp`, `egbaddrlib.cpp`: legacy (GFX6 to GFX8) surface addressing.
+- `addrlib/src/r800/ciaddrlib.cpp`, `egbaddrlib.cpp`: legacy (GFX6 to GFX8) surface addressing; the GFX8 additions in section 9.7.
 - `gallium/drivers/radeonsi`, `vulkan` (RADV): users of the above; consulted for GFX8-conditional behaviour.
+- `common/ac_perfcounter.c`, `ac_sqtt.c`, `gallium/drivers/radeonsi/si_perfcounter.c`, `gfx/si_sqtt.c`: performance counters and
+  thread trace ([VolcanicIslandsPolaris.Debug.md](VolcanicIslandsPolaris.Debug.md)).
+
+AMD PAL 18.40 (not mainline; `src/core/hw/gfxip/gfx6/chip/si_ci_vi_merged_pm4defs.h`, `gfx6CmdUtil.cpp`): the meaning of bit 31 of
+the `SURFACE_SYNC`/`ACQUIRE_MEM` coherence word (Descriptors companion, section 7), where it disagrees with the register database.
+
+Other sources: the PCI ID database `pci.ids` 2025.06.09 and libdrm `data/amdgpu.ids` (product names, section 1.1); hwdata and
+libdrm are cited only for names.
 
 ## 3. Hardware overview
 
@@ -179,10 +228,20 @@ Mesa (`src/amd/`):
 
 | BAR | Content |
 |---|---|
-| 0 (64-bit, prefetchable) | Frame-buffer aperture: CPU window onto VRAM through HDP. May be smaller than VRAM (resizable BAR is used on discrete parts when available). On APUs the aperture base is instead `MC_VM_FB_OFFSET << 22` and its size the VRAM size. |
+| 0 (64-bit, prefetchable) | Frame-buffer aperture: CPU window onto VRAM through HDP. May be smaller than VRAM (resizable BAR, below). On APUs (x86-64, not in pass-through) the driver uses instead the carve-out's physical address `MC_VM_FB_OFFSET << 22` with the VRAM size as the aperture. |
 | 2 (64-bit, prefetchable) | Doorbell aperture. Each doorbell is a 32-bit slot; slot index N is at byte offset 4*N. |
 | 5 (32-bit, non-prefetchable) | Register MMIO. All `mm` registers: byte offset = dword index * 4. |
 
+- BAR indices (`amdgpu_device.c`, `amdgpu_doorbell_mgr.c`, `gmc_v8_0.c`): registers are BAR 5 on every part from Bonaire
+  (GFX7) on, so on all GFX8 parts (BAR 2 holds the registers only on the older GFX6 parts); doorbells BAR 2; VRAM aperture BAR 0.
+- Resizable BAR (discrete parts only; never in a virtual function or on APUs; module parameter `rebar`: -1 automatic (the default, treated as on), 0 off, 1 on): after reading
+  the VRAM size from `CONFIG_MEMSIZE` (MiB; if the upper 16 bits are non-zero the board is assumed to report garbage there and only
+  the low 16 bits are used, unless the low 16 bits are all zero, in which case the whole value is kept), the driver resizes BAR 0 to the VRAM size rounded up to a supported size, limited by the largest size
+  the device's resizable-BAR capability offers. It skips the resize when BAR 0 already covers VRAM, when the root bus has no
+  64-bit memory window above 4 GiB, and on Dell boards with device 0x731F (a later family) using runtime power management.
+  Sequence: disable memory decoding in the PCI command register; release the doorbell mapping; resize BAR 0 while keeping BAR 5
+  (the registers) assigned; re-create the doorbell mapping; fail the device if the doorbell or BAR 0 is then unassigned; restore
+  the command register. "Not enough space" is reported but not fatal (the old size stays).
 - One interrupt: MSI if available, else INTx. All sources are delivered through the IH ring (section 14).
 - DMA addressing: 40 bits. The device must be made bus master before the IH ring or any ring is enabled.
 - Doorbell slots are assigned as in KernelRegisters ("Doorbell assignment"): KIQ 0x000, compute rings 0x010 to 0x017, graphics ring
@@ -243,7 +302,7 @@ Each indirect space is an (index, data) register pair; the pair must be used und
 | UVD context | `UVD_CTX_INDEX` | `UVD_CTX_DATA` | Index masked to 9 bits. |
 | DIDT | `DIDT_IND_INDEX` | `DIDT_IND_DATA` | di/dt throttling controller. |
 | GC CAC | `GC_CAC_IND_INDEX` | `GC_CAC_IND_DATA` | Capacitance/leakage accumulators. |
-| SQ (wave state) | `SQ_IND_INDEX` | `SQ_IND_DATA` | Index = register index (bits 31:16) with wave ID, SIMD ID, thread ID fields and `FORCE_READ`; `AUTO_INCR` for block reads. Used to dump wave status, PC, exec mask, GPR allocation, trap state; SGPRs start at index 0x200 (`SQIND_WAVE_SGPRS_OFFSET`, unverified value: defined outside the files read). Select the SE/SH with `GRBM_GFX_INDEX` first. |
+| SQ (wave state) | `SQ_IND_INDEX` (mm 0x2378) | `SQ_IND_DATA` (mm 0x2379) | Index = register index (bits 31:16) with wave ID (3:0), SIMD ID (5:4), thread ID (11:6), `AUTO_INCR` (12), `FORCE_READ` (13). Used to dump wave status, PC, exec mask, GPR allocation, trap state; SGPRs start at index 0x200 (`SQIND_WAVE_SGPRS_OFFSET`, defined in `gfx_8_0_enum.h`, also in `gfx_8_1_enum.h` and `gfx_7_2_enum.h`). Select the SE, SH and CU with `GRBM_GFX_INDEX` first. Index map, register numbers and the dump procedure: [VolcanicIslandsPolaris.Debug.md](VolcanicIslandsPolaris.Debug.md) section 1. |
 | MC IO debug | `MC_SEQ_IO_DEBUG_INDEX` | `MC_SEQ_IO_DEBUG_DATA` | Memory PHY pad registers; written from the MC firmware's register list. |
 | RLC scratch / SRM ARAM | `RLC_GPM_SCRATCH_ADDR` / `RLC_SRM_ARAM_ADDR` | `RLC_GPM_SCRATCH_DATA` / `RLC_SRM_ARAM_DATA` | Auto-incrementing; used to upload the save/restore lists (section 8.5). |
 | Video BIOS ROM (discrete) | SMC `ROM_INDEX` | SMC `ROM_DATA` | Write SMC index = `ROM_INDEX`, data 0; then SMC index = `ROM_DATA` and read the data register repeatedly: each read returns the next 32 bits of the ROM. |
@@ -528,6 +587,71 @@ GMC: disable fault interrupts, then `VM_CONTEXT0_CNTL` = 0, `VM_CONTEXT1_CNTL` =
 `ENABLE_L1_FRAGMENT_PROCESSING`, `ENABLE_ADVANCED_DRIVER_MODEL` in `MC_VM_MX_L1_TLB_CNTL`, clear `VM_L2_CNTL.ENABLE_L2_CACHE`,
 `VM_L2_CNTL2` = 0. Common: disable the doorbell aperture. Resume is the same as first initialisation.
 
+### 7.8 Topaz (Iceland) blocks
+
+Topaz pairs the GFX 8.0 core with GFX7-generation system blocks (`vi.c` registers, in order: common, GMC 7.4, Iceland IH,
+GFX 8.0, SDMA 2.4, power play; no display, UVD or VCE; a virtual display only when requested). Its register offsets come from the
+`gmc_7_1`, `oss_2_4` and `oss_2_0`-era headers that `gmc_v7_0.c`, `iceland_ih.c` and `sdma_v2_4.c` include.
+
+**GMC 7.4** (`gmc_v7_0.c`, block version 7.4):
+
+1. Golden registers: `MC_MEM_POWER_LS` mask 0xFFFFFFFF = 0x00000104 (`iceland_mgcg_cgcg_init`), then
+   `VM_PRT_APERTURE0..3_LOW_ADDR` mask 0x0FFFFFFF = 0x0FFFFFFF (`golden_settings_iceland_a11`). These are the complete tables;
+   the GoldenRegisters companion does not list them (it covers `gmc_v8_0.c`, not `gmc_v7_0.c`).
+2. Address map (`mc_program`): zero the 32 HDP surface descriptors (dwords 0xB05 + 6 n to 0xB09 + 6 n, n = 0..31) and
+   `HDP_REG_COHERENCY_FLUSH_CNTL`; wait for MC idle; release VGA (`VGA_HDP_CONTROL.VGA_MEMORY_DISABLE` = 1,
+   `VGA_RENDER_CONTROL.VGA_VSTATUS_CNTL` = 0) only when display controllers exist (never on Topaz);
+   `MC_VM_SYSTEM_APERTURE_LOW/HIGH_ADDR` = VRAM start / end >> 12, `MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR` = scratch page >> 12,
+   `MC_VM_AGP_BASE` = 0, `MC_VM_AGP_TOP`/`BOT` = AGP end / start >> 22; wait for idle; `BIF_FB_EN` = read and write enable;
+   `HDP_MISC_CNTL.FLUSH_INVALIDATE_CACHE` = 0; rewrite `HDP_HOST_PATH_CNTL` with its own value.
+3. MC firmware (`topaz_mc.bin`, the `mc_firmware_header_v1_0` format of section 8.2), only if `MC_SEQ_SUP_CNTL.RUN` is 0:
+   `MC_SEQ_SUP_CNTL` = 0x8 then 0x10 (reset, make writable); for each (index, data) pair of the I/O debug array write
+   `MC_SEQ_IO_DEBUG_INDEX` and `MC_SEQ_IO_DEBUG_DATA`; write every microcode dword to `MC_SEQ_SUP_PGM`; `MC_SEQ_SUP_CNTL` = 0x8,
+   0x4, 0x1; wait (up to `usec_timeout`) for `MC_SEQ_TRAIN_WAKEUP_CNTL.TRAIN_DONE_D0`, then `TRAIN_DONE_D1`. A time-out is not
+   treated as an error.
+4. GART and VM (`gart_enable`): `MC_VM_MX_L1_TLB_CNTL`: `ENABLE_L1_TLB`, `ENABLE_L1_FRAGMENT_PROCESSING`, `SYSTEM_ACCESS_MODE` = 3,
+   `ENABLE_ADVANCED_DRIVER_MODEL`, `SYSTEM_APERTURE_UNMAPPED_ACCESS` = 0. `VM_L2_CNTL`: `ENABLE_L2_CACHE`,
+   `ENABLE_L2_FRAGMENT_PROCESSING`, `ENABLE_L2_PTE_CACHE_LRU_UPDATE_BY_WRITE`, `ENABLE_L2_PDE0_CACHE_LRU_UPDATE_BY_WRITE`,
+   `EFFECTIVE_L2_QUEUE_SIZE` = 7, `CONTEXT1_IDENTITY_ACCESS_MODE` = 1, `ENABLE_DEFAULT_PAGE_OUT_TO_SYSTEM_MEMORY`. `VM_L2_CNTL2` =
+   `INVALIDATE_ALL_L1_TLBS` | `INVALIDATE_L2_CACHE`. `VM_L2_CNTL3`: `L2_CACHE_BIGK_ASSOCIATIVITY` = 1, `BANK_SELECT` and
+   `L2_CACHE_BIGK_FRAGMENT_SIZE` = the VM fragment size. Context 0: page-table start/end = GART start/end >> 12, base = table
+   address >> 12, fault default address = dummy page >> 12, `VM_CONTEXT0_CNTL2` = 0, `VM_CONTEXT0_CNTL`: `ENABLE_CONTEXT`,
+   `PAGE_TABLE_DEPTH` = 0, `RANGE_PROTECTION_FAULT_ENABLE_DEFAULT`. `VM_L2_CONTEXT1_IDENTITY_APERTURE_LOW_ADDR`,
+   `_HIGH_ADDR` and `VM_L2_CONTEXT_IDENTITY_PHYSICAL_OFFSET` (dwords 0x575 to 0x577) = 0. Contexts 1 to 15: start 0, end = VM size
+   in pages - 1, base addresses initially the GART table; `VM_CONTEXT1_PROTECTION_FAULT_DEFAULT_ADDR` = dummy page,
+   `VM_CONTEXT1_CNTL2` = 4, `VM_CONTEXT1_CNTL`: `ENABLE_CONTEXT`, `PAGE_TABLE_DEPTH` = 1, `PAGE_TABLE_BLOCK_SIZE` = block size - 9,
+   plus the six `*_PROTECTION_FAULT_ENABLE_DEFAULT` bits (range, dummy page, PDE0, valid, read, write) unless faults are set to
+   stop always. Then flush the TLB of VMID 0.
+5. Sizes: GART 256 MiB (Topaz has no codec engines needing a larger VMID-0 window); 40-bit MC addresses and DMA mask; VM
+   address space set up by the common code with a 64 GiB minimum, default fragment size 9 (2 MiB), at most one page-directory
+   level and 40 address bits.
+
+The VM PTE/PDE format, TLB flush and fault handling are the GFX7 ones and match sections 9.3 to 9.6 (the GMC 8 code was derived
+from them).
+
+**Iceland IH** (`iceland_ih.c`): a whole-file comparison with `cz_ih.c` shows the same code (enable, disable, init, write-pointer
+and overflow handling, entry decode, read-pointer update, soft reset), differing only in the register headers (`oss_2_4` against
+`oss_3_0_1`, whose IH, `INTERRUPT_CNTL` and `SRBM_SOFT_RESET` offsets are identical except `IH_VERSION`, 0xE42 against 0xE48),
+so it behaves as Carrizo's (section 14.1): `IH_CNTL` holds `ENABLE_INTR`, `MC_VMID` and `RPTR_REARM`;
+`IH_RB_CNTL` adds `WPTR_OVERFLOW_ENABLE`; no IH doorbell (the read pointer is written to `IH_RB_RPTR`); ring in GTT.
+
+**SDMA 2.4** (`sdma_v2_4.c`), two engines, register offsets SDMA0 / SDMA1 = SDMA0 index + 0x200 as on SDMA 3:
+
+- Firmware `topaz_sdma.bin` and `topaz_sdma1.bin` (loaded through the SMC like the others, section 8.3); burst NOP when the feature
+  version is >= 20.
+- Golden registers: `SDMA0/1_CHICKEN_BITS` mask 0xFC910007 = 0x00810007, `SDMA0/1_CLK_CTRL` mask 0xFF000FFF = 0
+  (`golden_settings_iceland_a11`) and the clock-gating table `SDMA0/1_CLK_CTRL` mask 0xFF000FF0 = 0x100 (`iceland_mgcg_cgcg_init`,
+  GoldenRegisters section 5).
+- Ring bring-up as section 13.2 steps 2.1 to 2.7 and 2.10, except: no doorbell (the write pointer is published by writing
+  `SDMA0_GFX_RB_WPTR` = byte offset), no write-pointer polling, no `SDMA0_CNTL` context-switch or phase-quantum programming, and
+  the engine is un-halted (`SDMA0_F32_CNTL.HALT` = 0) after both rings are programmed.
+- Packets as SDMA 3 (Commands companion), with no NOP in front of FENCE or POLL_REGMEM (section 13.1). IB padding is to 8 dwords,
+  ring padding to 16 (alignment mask 0xF), like SDMA 3.
+- The read pointer comes from the write-back slot (byte offset >> 2); the write pointer is read back from `SDMA0_GFX_RB_WPTR`.
+
+**Graphics on Topaz**: one MEC, no graphics-ring doorbell (section 16.1), no clock or power gating (section 15.1), no
+texture-compatible HTILE and the SGPR-initialisation workaround (section 16.3).
+
 ## 8. Firmware
 
 All images use the common AMD firmware container: a little-endian header followed by the payload. Files live under `amdgpu/`.
@@ -773,11 +897,42 @@ user space reads them back and computes layouts with the same parameters (Mesa d
 - The pipe configuration (`PIPE_CONFIG`) of the chip's modes is P2 (Topaz, Carrizo, Stoney), P4_16x16 (Polaris 11/12), P8_32x32_16x16
   (Tonga, Polaris 10) or P16_32x32_16x16 (Fiji, VegaM); see the tile tables.
 
-The full pixel-to-address computation (pipe and bank equations, tile swizzle) is the same as on GFX7 and is described in
-[SouthernSeaIslands.md](SouthernSeaIslands.md); it was not re-derived for this document (Open gaps).
+The full pixel-to-address computation (pipe and bank equations for every pipe configuration including the P2, P4_16x16,
+P8_32x32_16x16 and P16_32x32_16x16 used here, micro-tile element order, macro-tile layout, bank and pipe swizzle, HTILE, CMASK and
+FMASK sizes) is given in [SouthernSeaIslands.md](SouthernSeaIslands.md) sections 9.8 to 9.10. It applies unchanged to GFX8:
+addrlib serves GFX7 and GFX8 with the same class (`CiLib`, derived from the GFX6 `SiLib`), and the GFX8 differences are only the
+following (`ciaddrlib.cpp`, all enabled by its "Volcanic Islands" setting):
+
+- Fallback pipe count before the tile tables are read (addrlib then takes the real value from the tile-mode table): Topaz 2,
+  Tonga and Polaris 10 8, Fiji 16, Polaris 11/12 4, VegaM 16, Carrizo and Stoney 2.
+- DCC sizing (`HwlComputeDccInfo`), macro-tiled surfaces only: 1 DCC byte per 256 bytes of surface; DCC base alignment = banks ×
+  pipes × pipe-interleave bytes; if the size is not a multiple of that, it is rounded up to pipes × interleave, and the levels are
+  not separately compressible. For MSAA surfaces whose samples are split over several tile splits (samples per split =
+  `TILE_SPLIT` bytes / (bpp × 64 / 8) < samples), the fast-clearable part is the first split's share, set to 0 (no DCC fast clear)
+  when that share is not a multiple of pipes × interleave.
+- MSAA DCC padding (`HwlPadDimensions`): for a DCC-compatible macro-tiled MSAA base level with more than one tile split, the pitch is
+  increased until the bytes of one split (pitch × height × bpp × samples per split / 8) are a multiple of pipes × interleave × 256.
+- Fiji only (`dccPipeWorkaround`): a base level that falls back to `PRT_TILED_THIN1` and was marked DCC-unsupported gets its pitch
+  alignment raised to 256 and DCC re-allowed (DCC does not work when the pipe configuration switches to P4).
+- Metadata base alignment (`HwlComputeMaxMetaBaseAlignments`): the GFX6/7 value multiplied by the largest bank count of the
+  macro-tiled modes.
+- Texture-compatible HTILE and CMASK addressing: the TC reads metadata at an address computed from the data address
+  (`HwlComputeMetadataNibbleAddress`), in nibbles. With I = log2(pipe-interleave bytes), P = log2(pipes), B = log2(banks),
+  M = metadata bits per block (32 for HTILE, 4 for CMASK), block = 64 × bpp / 8 bytes, and both bases with their low I+P+B bits
+  cleared:
+  1. offset = data address - data base + metadata base × block × 8 / M;
+  2. bank bits = offset bits [I+P+B-1 : I+P]; pipe bits = offset bits [I+P-1 : I];
+  3. remove bits [I+P+B-1 : I] from the offset and divide by the block size: the block index within its bank and pipe;
+  4. insert the bank bits into that index at bit position log2(blocks per tile) (blocks per tile = 64 × bpp / 8 × samples per
+     split / block; position 0 if that is 0);
+  5. metadata address in the pipe = index × 2 × M / 8 (a nibble address);
+  6. insert the pipe bits at bit position I + 1; the result is the nibble address (byte = nibble >> 1; for CMASK the odd nibble is
+     bits 7:4).
+  ciaddrlib only answers this query for GFX8 surfaces flagged texture-compatible.
 
 GFX8 additions on top of GFX7 surfaces: DCC (delta colour compression) metadata for colour targets (`CB_COLOR0_DCC_BASE`,
-`CB_COLOR0_DCC_CONTROL`, `CB_DCC_CONTROL`), and texture-compatible HTILE for depth (not on Tonga/Topaz, section 16).
+`CB_COLOR0_DCC_CONTROL`, `CB_DCC_CONTROL`), and texture-compatible HTILE for depth (not on Tonga/Topaz, section 16). Register
+programming for both: [VolcanicIslandsPolaris.Descriptors.md](VolcanicIslandsPolaris.Descriptors.md) section 6.
 
 ## 10. Command submission
 
@@ -811,8 +966,12 @@ Header word:
 | 3 | 3 | bits 15:8 opcode, bits 29:16 body word count - 1, bit 0 predicate, bit 1 "compute shader" (set for packets that address the compute state on the graphics ring or any compute ring) |
 
 Padding on the graphics and compute rings is the type-3 NOP with the maximum count field (header 0xFFFF1000), which the CP treats as
-a one-word NOP. The reference driver pads every submission so that the write pointer is a multiple of 256 dwords (alignment mask
-0xFF).
+a one-word NOP. The reference driver pads every submission on the graphics, compute and KIQ rings so that the write pointer is a
+multiple of 256 dwords (alignment mask 0xFF, `gfx_v8_0.c`; `gfx_v7_0.c` uses the same value for GFX7). No source states that the
+hardware requires it, and the other evidence points to a driver convention: the older `radeon` driver runs the same command
+processor generation (GFX7, `cik.c`) with 16-dword alignment, Mesa pads GFX and compute IBs only to 8 dwords, and the kernel
+reports a 32-byte IB start and size alignment for these rings to user space. A driver that pads to 256 dwords is safe; whether a
+smaller ring alignment (16 dwords, as `radeon` uses on GFX7) also works on GFX8 needs a hardware test (section 19).
 
 Opcodes and body fields are in [VolcanicIslandsPolaris.Commands.md](VolcanicIslandsPolaris.Commands.md). The state-setting packets
 take a register offset relative to the start of their range:
@@ -824,8 +983,15 @@ take a register offset relative to the start of their range:
 | `SET_SH_REG` | 0x76 | 0xB000 to 0xBFFF | 0x2C00 |
 | `SET_UCONFIG_REG` | 0x79 | 0x30000 to 0x3FFFF | 0xC000 |
 
-Body: first word = (register dword index - base) (for `SET_UCONFIG_REG_INDEX`, 0x7A, bits 31:28 carry an index selector for the
-registers that need one: `VGT_PRIMITIVE_TYPE`, `VGT_INDEX_TYPE`, `VGT_NUM_INSTANCES`), followed by one value per consecutive register.
+Body: first word = (register dword index - base), followed by one value per consecutive register.
+
+`SET_UCONFIG_REG_INDEX` (0x7A) is not a GFX8 packet: Mesa uses it only on GFX9 and later (and there only with ME firmware 26 or
+newer; `sid.h`, `ac_cmdbuf.h`). On GFX8 user-config registers are written with plain `SET_UCONFIG_REG`. Mesa (radeonsi and RADV)
+nevertheless puts an index value in bits 31:28 of the offset word of the GFX7 and GFX8 `SET_UCONFIG_REG` that writes
+`VGT_PRIMITIVE_TYPE` (index 1); its other index uses (2 for `VGT_INDEX_TYPE`, 4 for `IA_MULTI_VGT_PARAM`) are GFX9 only. On GFX8
+the index type is set with the `INDEX_TYPE` packet (0x2A) and the instance count with `NUM_INSTANCES` (0x2F), not by register.
+Whether the GFX8 CP reads or ignores bits 31:28 of `SET_UCONFIG_REG` is not stated anywhere; the register offset only needs bits
+15:0, so writing 0 there is the conservative choice (hardware test in section 19).
 Context registers are per hardware context (8 contexts; the CP rolls to a new one when context state changes between draws);
 SH and UCONFIG registers are not.
 
@@ -862,9 +1028,9 @@ timestamp); the second writes the real sequence number and may raise the interru
 
 | Word | Content |
 |---|---|
-| 1 | event type `CACHE_FLUSH_AND_INV_TS_EVENT` (0x14) | event index 5 << 8 | `EOP_TCL1_ACTION_EN` | `EOP_TC_ACTION_EN` | `EOP_TC_WB_ACTION_EN` [| `EOP_EXEC` for the trailing-fence form] |
+| 1 | event type `CACHE_FLUSH_AND_INV_TS_EVENT` (0x14) \| event index 5 << 8 \| `EOP_TCL1_ACTION_EN` \| `EOP_TC_ACTION_EN` \| `EOP_TC_WB_ACTION_EN` [\| `EOP_EXEC` for the trailing-fence form] |
 | 2 | destination address low (bits 31:2) |
-| 3 | address high (16 bits) | `DATA_SEL` << 29 (1 = 32-bit value, 2 = 64-bit value) | `INT_SEL` << 24 (0 = none, 2 = interrupt after the write is confirmed) |
+| 3 | address high (16 bits) \| `DATA_SEL` << 29 (1 = 32-bit value, 2 = 64-bit value) \| `INT_SEL` << 24 (0 = none, 2 = interrupt after the write is confirmed) |
 | 4, 5 | sequence value low, high |
 
 Bit positions in word 1: `EOP_TC_WB_ACTION_EN` bit 15, `EOP_TCL1_ACTION_EN` bit 16, `EOP_TC_ACTION_EN` bit 17, `EOP_EXEC` bit 28;
@@ -874,8 +1040,15 @@ Event types used by the kernel: `CS_PARTIAL_FLUSH` 7, `VS_PARTIAL_FLUSH` 0xF, `C
 **Fence (compute rings)**: `RELEASE_MEM` (0x49, 6 body words): the same event word; then `DATA_SEL` << 29 | `INT_SEL` << 24;
 address low; address high; value low; value high.
 
-**Fence (KIQ)**: `WRITE_DATA` of the sequence to memory (destination 5, write-confirm), optionally followed by a `WRITE_DATA` of
-0x20000000 to register `CPC_INT_STATUS` to raise the generic-2 interrupt (source 178).
+**Fence (KIQ)**: `WRITE_DATA` of the sequence to memory (destination 5, write-confirm). When the caller asks for an interrupt, a
+second `WRITE_DATA` writes 0x20000000 (`GENERIC2_INT_STATUS`, bit 29) to register `CPC_INT_STATUS` (mm 0x30B5); the driver's
+comment calls this "source 178". The current GFX8 driver does not use that interrupt: it registers no handler for source 178 and
+enables no generic-2 interrupt, and every KIQ fence it emits is polled in memory (section 14.2). A driver should poll KIQ fences
+the same way.
+
+`CPC_INT_STATUS` bits (`gfx_8_0_sh_mask.h`): 12 `CMP_QUERY_STATUS`, 13 `DEQUEUE_REQUEST`, 14 `CP_ECC_ERROR`, 15 `SUA_VIOLATION`,
+17 `WRM_POLL_TIMEOUT`, 23 `PRIV_REG`, 24 `OPCODE_ERROR`, 26 `TIME_STAMP`, 27 `RESERVED_BIT_ERROR`, 29 `GENERIC2`, 30 `GENERIC1`,
+31 `GENERIC0`.
 
 **`WRITE_DATA`** (0x37): word 1 = control: `DST_SEL` bits 11:8 (0 = register, 5 = memory, 8 = a special metadata target used with
 SR-IOV), `ADDR_INCR` bit 16 (1 = do not increment), `WR_CONFIRM` bit 20, `ENGINE_SEL` bits 31:30 (0 = ME, 1 = PFP, 2 = CE);
@@ -957,9 +1130,11 @@ with the queue selected:
 5. Write `CP_MQD_BASE_ADDR` through `CP_HQD_ACTIVE` last, so that the queue becomes active only when everything else is in place.
 
 Deactivating a queue directly: with it selected, if `CP_HQD_ACTIVE` bit 0 is set write the request to `CP_HQD_DEQUEUE_REQUEST`
-(the reference driver only ever writes 2, before a soft reset; the meaning of 1, presumably an ordinary drain, is
-unverified) and poll `CP_HQD_ACTIVE` bit 0 until clear (`usec_timeout`); then write 0 to `CP_HQD_DEQUEUE_REQUEST`,
-`CP_HQD_PQ_RPTR`, `CP_HQD_PQ_WPTR`.
+and poll `CP_HQD_ACTIVE` bit 0 until clear (`usec_timeout`); then write 0 to `CP_HQD_DEQUEUE_REQUEST`, `CP_HQD_PQ_RPTR`,
+`CP_HQD_PQ_WPTR`. Request values (`amdgpu_amdkfd_gfx_v8.c`, the compute scheduler's names): 0 no action, 1 drain the pipe (let
+the dispatched work finish, then stop the queue), 2 reset the waves (kill them). The graphics driver writes 2 before a soft reset;
+the compute scheduler uses 1 or 2 and, before either, waits for the queue's instruction queue to be idle (the MEC race workaround
+of [VolcanicIslandsPolaris.Kfd.md](VolcanicIslandsPolaris.Kfd.md) section 6).
 
 ### 10.6 Kernel interface queue (KIQ)
 
@@ -978,19 +1153,28 @@ Bring-up:
 
 Packets (opcodes 0xA0 to 0xA3):
 
-- `SET_RESOURCES` (0xA0, 7 body words): word 1 = VMID mask (bits 15:0) | unmap latency << 16 | queue type << 29 (0 = KIQ; the
-  whole word is 0 here); words 2, 3 = 64-bit mask of the queues the kernel owns, bit = (me - 1) * 32 + pipe * 8 + queue; words 4,
+- `SET_RESOURCES` (0xA0, 7 body words): word 1 = VMID mask (bits 15:0) | unmap latency in 100 ms units << 16 | queue type << 29
+  (0 KIQ, 1 HIQ, 4 debug interface queue; the whole word is 0 here); words 2, 3 = 64-bit mask of the queues the kernel owns, bit = (me - 1) * 32 + pipe * 8 + queue; words 4,
   5 = GWS mask; word 6 = OAC mask (16 bits); word 7 = GDS heap base (bits 5:0) and size (bits 16:11). All 0 except the queue mask.
-- `MAP_QUEUES` (0xA2, 6 body words): word 1 = queue select (bits 5:4), VMID (bits 11:8), queue type (bits 23:21), allocation format
-  (bits 25:24), engine select (bits 28:26), number of queues (bits 31:29): the kernel sends only number of queues = 1. Word 2 =
+- `MAP_QUEUES` (0xA2, 6 body words): word 1 = queue select (bits 5:4; 0 the slot given in word 2, 1 the firmware chooses), VMID
+  (bits 11:8), queue type (bits 23:21; 0 normal compute, 1 debug interface, 2 normal-latency static, 3 low-latency static),
+  allocation format (bits 25:24) (VMID and allocation format are defined only in `vid.h`; `kfd_pm4_headers_vi.h` marks those
+  bits reserved, and both drivers leave them 0), engine select (bits 28:26; 0 compute, 2 SDMA0, 3 SDMA1), number of queues (bits 31:29): the
+  kernel sends queue select 0, queue type 0, engine 0 and number of queues = 1. Word 2 =
   doorbell offset << 2 | queue << 26 | pipe << 29 | ME << 31 where the ME bit is 0 for MEC1 and 1 for MEC2. Words 3, 4 = MQD
   address low, high. Words 5, 6 = write-pointer shadow address low, high.
-- `UNMAP_QUEUES` (0xA3, 5 body words): word 1 = action (bits 1:0; 1 = reset the queues, the only value the kernel uses) | queue
-  select (bits 5:4; 0 = the queues named by doorbell offsets) | engine select (bits 28:26) | number of queues (bits 31:29); word 2
-  = first doorbell offset << 2; words 3 to 5 = further doorbell offsets (0 here). With other queue-select values word 2 carries a
-  PASID instead.
-- `QUERY_STATUS` (0xA4, 6 body words: control with context ID, interrupt select and command; PASID or doorbell offset and engine
-  select; address low, high; data low, high): defined but not used by the GFX8 kernel code.
+- `UNMAP_QUEUES` (0xA3, 5 body words): word 1 = action (bits 1:0; 0 preempt with state saved, 1 reset, 2 disable the process's
+  queues; 3 is "reserved" in the compute scheduler's `kfd_pm4_headers_vi.h` but "preempt without unmapping" in the graphics
+  driver's `vid.h`, and neither driver sends it; the graphics driver uses only 1) | queue select (bits 5:4; 0 the queues named by doorbell offsets, 1 all
+  queues of a PASID, 2 all queues, 3 all non-static queues) | engine select (bits 28:26) | number of queues (bits 31:29); word 2 =
+  first doorbell offset << 2 (or the PASID in bits 15:0 for queue select 1); words 3 to 5 = further doorbell offsets (0 here).
+- `QUERY_STATUS` (0xA4, 6 body words): control (context ID bits 27:0, interrupt select bits 29:28, command bits 31:30); word 2 = PASID (bits
+  15:0) or doorbell offset << 2 with engine select in bits 27:25; fence address low, high; fence data low, high. Not used by the graphics driver; the compute
+  scheduler uses it as its run-list fence.
+
+The values of these fields and the scheduler-only packets (`MAP_PROCESS` 0xA1, `RUN_LIST` 0xA5) are from the compute scheduler's
+GFX8 packet definitions (`kfd_pm4_headers_vi.h`); full layouts in [VolcanicIslandsPolaris.Kfd.md](VolcanicIslandsPolaris.Kfd.md)
+section 2.
 
 Mapping all compute queues: one `SET_RESOURCES` followed by one `MAP_QUEUES` per ring, then publish the KIQ write pointer and wait
 for the KIQ ring test to pass. Unmapping: one `UNMAP_QUEUES` per ring.
@@ -1080,15 +1264,29 @@ All draw packets are type-3 on the graphics ring or in a graphics IB:
 |---|---|---|
 | Index type | `INDEX_TYPE` (0x2A) | 0 = 16-bit, 1 = 32-bit (`VGT_INDEX_TYPE_MODE` enumeration; 8-bit indices are not listed for GFX8) |
 | Instance count | `NUM_INSTANCES` (0x2F) | count |
-| Primitive type | `SET_UCONFIG_REG` (or `SET_UCONFIG_REG_INDEX` with selector 1) on `VGT_PRIMITIVE_TYPE` | `VGT_DI_PRIM_TYPE` enumeration |
+| Primitive type | `SET_UCONFIG_REG` on `VGT_PRIMITIVE_TYPE` (Mesa sets index 1 in bits 31:28 of the offset word, section 10.2) | `VGT_DI_PRIM_TYPE` enumeration |
 | Index buffer | `INDEX_BASE` (0x26): address low, high; `INDEX_BUFFER_SIZE` (0x13): index count | used by indirect draws |
 | Indexed draw | `DRAW_INDEX_2` (0x27) | max index count; index address low; high; index count; draw initiator |
 | Non-indexed draw | `DRAW_INDEX_AUTO` (0x2D) | vertex count; draw initiator (`DI_SRC_SEL_AUTO_INDEX` = 2) |
 | Indirect | `SET_BASE` (0x11) with base index 1 then `DRAW_INDIRECT` (0x24) / `DRAW_INDEX_INDIRECT` (0x25) / `..._MULTI` (0x2C, 0x38) | data offset; register offsets of the base-vertex and start-instance user-data registers; (multi: draw-id register, count, count buffer address, stride); initiator |
-| Events | `EVENT_WRITE` (0x46) | event type | event index << 8; index 0 general, 1 ZPASS, 2 sample pipeline stats, 3 sample stream-out stats, 4 partial flushes; some events take an address |
+| Events | `EVENT_WRITE` (0x46) | event type \| event index << 8; index 0 general, 1 ZPASS, 2 sample pipeline stats, 3 sample stream-out stats, 4 partial flushes; some events take an address |
 
 The base vertex and start instance of direct draws are ordinary user-data registers of the vertex-stage shader that the driver
 writes with `SET_SH_REG`.
+
+Indirect draw packets (Mesa `sid.h`, `si_state_draw`, RADV `radv_cmd_buffer.c`); "register offset" means an SH register's dword
+index minus 0x2C00:
+
+| Packet | Body words |
+|---|---|
+| `DRAW_INDIRECT` (0x24) | 1 data offset (bytes from the `SET_BASE` index-1 base to the arguments); 2 base-vertex register offset; 3 start-instance register offset; 4 draw initiator (`SOURCE_SELECT` = 2, auto index) |
+| `DRAW_INDEX_INDIRECT` (0x25) | the same four words, initiator `SOURCE_SELECT` = 0 (DMA); the index buffer is given before with `INDEX_BASE` and `INDEX_BUFFER_SIZE` |
+| `DRAW_INDIRECT_MULTI` (0x2C), `DRAW_INDEX_INDIRECT_MULTI` (0x38) | 1 data offset; 2 base-vertex register offset; 3 start-instance register offset; 4 draw-ID register offset (bits 15:0) \| `COUNT_INDIRECT_ENABLE` (bit 30: read the draw count from memory) \| `DRAW_INDEX_ENABLE` (bit 31: write the draw index into the draw-ID register); 5 maximum draw count; 6, 7 count buffer address low, high (used with `COUNT_INDIRECT_ENABLE`); 8 stride between argument records in bytes; 9 draw initiator |
+
+Argument records in memory are those of the graphics APIs: non-indexed vertex count, instance count, first vertex, first
+instance; indexed index count, instance count, first index, vertex offset, first instance. The multi-draw packets need recent
+firmware on GFX8: Mesa uses them on Polaris 10 and later always, and on the other GFX8 parts only with PFP firmware version >= 121
+and ME firmware >= 87 (`has_draw_indirect_multi`); otherwise it loops over single indirect draws.
 
 State a draw depends on, by block (all in Registers): viewport and scissor (`PA_CL_VPORT_*`, `PA_SC_VPORT_SCISSOR_*`,
 `PA_SC_SCREEN_SCISSOR_*`), rasteriser (`PA_SU_SC_MODE_CNTL`, `PA_SU_POINT_SIZE`, `PA_SU_LINE_CNTL`, `PA_SC_MODE_CNTL_0/1`,
@@ -1110,30 +1308,50 @@ State a draw depends on, by block (all in Registers): viewport and scissor (`PA_
 Addresses of colour, depth, HTILE, CMASK, FMASK and DCC surfaces are written as GPU virtual address >> 8, with the tile-swizzle
 bits OR'ed into the low bits of the base for 2D-tiled surfaces as on GFX7. Texture and buffer descriptors (`SQ_IMG_RSRC_WORD0..7`,
 `SQ_BUF_RSRC_WORD0..3`, `SQ_IMG_SAMP_WORD0..3` field layouts at 0x8F00 to 0x8F3C in Registers) live in memory tables the shaders load
-from; on GFX8 the image descriptor's word 7 holds the DCC (or texture-compatible HTILE) metadata address >> 8 and word 6 its enable
-bit (`COMPRESSION_EN`), and word 5/6 hold the alpha-is-on-MSB and per-level DCC control fields.
+from; on GFX8 the image descriptor's word 7 holds the DCC (or texture-compatible HTILE) metadata address >> 8, and word 6 the
+enable bit `COMPRESSION_EN` (bit 21) and `ALPHA_IS_ON_MSB` (bit 22). Word 5 holds only the array range. How to fill every word,
+the format tables, the DCC/CMASK/HTILE register settings and the barrier rules are in
+[VolcanicIslandsPolaris.Descriptors.md](VolcanicIslandsPolaris.Descriptors.md).
 
 ### 11.4 Compute
 
-Shader state: `COMPUTE_PGM_LO/HI` (address >> 8), `COMPUTE_PGM_RSRC1` (VGPR and SGPR counts in units, float mode, privilege, DX10
-clamp, debug), `COMPUTE_PGM_RSRC2` (scratch enable, user SGPR count, thread-group ID and count enables, LDS size in 512-byte units,
-exception enables), `COMPUTE_NUM_THREAD_X/Y/Z` (threads per group, with partial-group fields), `COMPUTE_START_X/Y/Z`,
-`COMPUTE_RESOURCE_LIMITS` (waves per SH, thread groups per CU, lock threshold, SIMD destination control),
-`COMPUTE_STATIC_THREAD_MGMT_SE0..3` (CU enable masks; SE2 and SE3 exist on GFX8 for the 4-SE chips), `COMPUTE_TMPRING_SIZE` (scratch:
-`WAVES` and
-`WAVESIZE` fields), `COMPUTE_USER_DATA_0..15`.
+Shader state (field positions from Mesa's `gfx8.json`; units from radeonsi and RADV):
 
-Dispatch: `DISPATCH_DIRECT` (0x15): group counts X, Y, Z, then the dispatch initiator (`COMPUTE_SHADER_EN` bit 0, `PARTIAL_TG_EN`,
-`FORCE_START_AT_000`, `ORDERED_APPEND_ENBL`, `ORDER_MODE`); `DISPATCH_INDIRECT` (0x16): on a compute ring the body is the argument
-buffer address low, high and the initiator; on the graphics ring it is a data offset (relative to `SET_BASE` index 1) and the
-initiator. All compute packets in a graphics-ring IB must have header bit 1 set.
+| Register | Fields |
+|---|---|
+| `COMPUTE_PGM_LO/HI` | shader address >> 8 |
+| `COMPUTE_PGM_RSRC1` | `VGPRS` 5:0 = (VGPRs - 1) / 4; `SGPRS` 9:6 = (SGPRs - 1) / 8; `PRIORITY` 11:10; `FLOAT_MODE` 19:12; `PRIV` 20; `DX10_CLAMP` 21; `DEBUG_MODE` 22; `IEEE_MODE` 23; `BULKY` 24; `CDBG_USER` 25 |
+| `COMPUTE_PGM_RSRC2` | `SCRATCH_EN` 0; `USER_SGPR` 5:1 (count of user-data SGPRs loaded); `TRAP_PRESENT` 6; `TGID_X/Y/Z_EN` 7..9; `TG_SIZE_EN` 10; `TIDIG_COMP_CNT` 12:11 (how many thread-ID components are loaded into VGPRs: 0 X, 1 XY, 2 XYZ); `EXCP_EN_MSB` 14:13; `LDS_SIZE` 23:15 in 512-byte units (128 dwords); `EXCP_EN` 30:24 |
+| `COMPUTE_NUM_THREAD_X/Y/Z` | `NUM_THREAD_FULL` 15:0 (threads per group in that dimension), `NUM_THREAD_PARTIAL` 31:16 (size of a partial last group, used with `PARTIAL_TG_EN`) |
+| `COMPUTE_START_X/Y/Z` | first group ID |
+| `COMPUTE_RESOURCE_LIMITS` | `WAVES_PER_SH` 9:0 (0 = no limit), `TG_PER_CU` 15:12, `LOCK_THRESHOLD` 21:16, `SIMD_DEST_CNTL` 22, `FORCE_SIMD_DIST` 23, `CU_GROUP_COUNT` 26:24 |
+| `COMPUTE_STATIC_THREAD_MGMT_SE0..3` | CU enable masks per SE (SE2 and SE3 used by the 4-SE chips) |
+| `COMPUTE_TMPRING_SIZE` | `WAVES` 11:0 (scratch waves), `WAVESIZE` 24:12 (scratch bytes per wave in 1024-byte units) |
+| `COMPUTE_USER_DATA_0..15` | loaded into s0..s15 |
+
+Dispatch: `DISPATCH_DIRECT` (0x15): group counts X, Y, Z, then the dispatch initiator `COMPUTE_DISPATCH_INITIATOR`:
+`COMPUTE_SHADER_EN` 0, `PARTIAL_TG_EN` 1, `FORCE_START_AT_000` 2, `ORDERED_APPEND_ENBL` 3, `ORDERED_APPEND_MODE` 4,
+`USE_THREAD_DIMENSIONS` 5 (the counts are threads, not groups; see section 16.3), `ORDER_MODE` 6, `DISPATCH_CACHE_CNTL` 9:7,
+`SCALAR_L1_INV_VOL` 10, `VECTOR_L1_INV_VOL` 11, `DATA_ATC` 12, `RESTORE` 14. `DISPATCH_INDIRECT` (0x16): on a compute ring the body
+is the argument buffer address low, high and the initiator; on the graphics ring it is a data offset (relative to `SET_BASE`
+index 1) and the initiator. All compute packets in a graphics-ring IB must have header bit 1 set.
 
 ### 11.5 Clears, copies and resolves the hardware helps with
 
-- `DMA_DATA` (0x50, 6 body words; preferred on GFX8) and the older `CP_DMA` (0x41): CP memory copy/fill: control (engine, source
-  select: address / immediate data / GDS, destination select, sync and write-confirm bits), source address or data, destination
-  address, byte count with flags (`RAW_WAIT`, `DISABLE_WR_CONFIRM`, source/destination address-space bits). Used for small buffer
-  copies and clears, shader prefetch (copy with destination "none"), and as a cache-flush synchronisation point.
+- `DMA_DATA` (0x50, 6 body words): CP memory copy/fill, the form Mesa uses from GFX7 on (`CP_DMA`, 0x41, is still in the GFX8
+  packet database but Mesa uses it only on GFX6). Words (`pkt3.json` `DMA_DATA_WORD0_cik`, `CP_DMA_COMMAND`):
+  1. control: `ENGINE` bit 0 (0 ME, 1 PFP), `SRC_CACHE_POLICY` 14:13, `DST_SEL` 21:20 (0 address, 1 GDS, 3 address through L2),
+     `DST_CACHE_POLICY` 26:25, `SRC_SEL` 30:29 (0 address, 1 GDS, 2 immediate data, 3 address through L2), `CP_SYNC` 31 (wait for
+     the copy before continuing);
+  2. source address low, or the 32-bit fill value;
+  3. source address high;
+  4. destination address low;
+  5. destination address high;
+  6. command: `BYTE_COUNT` 20:0, `DISABLE_WR_CONFIRM` 21, `SRC_SWAP` 23:22, `DST_SWAP` 25:24, `SAS` 26 and `DAS` 27 (source and
+     destination address space: 0 memory, 1 register/GDS), `SAIC` 28 and `DAIC` 29 (do not increment the source / destination
+     address), `RAW_WAIT` 30 (wait for earlier writes before reading).
+  Used for small buffer copies and clears and as a synchronisation point. For the GFX8 restrictions (no prefetch use, alignment,
+  unbacked sparse pages) see section 16.3.
 - Fast colour clear through CMASK/DCC with the clear colour in `CB_COLORn_CLEAR_WORD0/1`; eliminate-fast-clear, FMASK decompress and
   DCC decompress passes selected with `CB_COLOR_CONTROL.MODE`; depth/stencil decompress and resummarise through
   `DB_RENDER_CONTROL` bits; HTILE clears through `DB_RENDER_CONTROL.DEPTH_CLEAR_ENABLE`/`STENCIL_CLEAR_ENABLE` and
@@ -1191,7 +1409,7 @@ Operations as the kernel issues them:
 | NOP padding | NOP header; if the firmware supports "burst NOP" (SDMA feature version >= 20), one NOP whose header count field (bits 29:16) = n - 1 skips n - 1 following dwords; otherwise n single NOPs |
 | Run an IB | NOPs so that the 6-dword packet ends on an 8-dword boundary: (2 - wptr) & 7 of them; then INDIRECT with VMID in header bits 19:16; IB address low (bits 31:5; IBs are 32-byte aligned); address high; length in dwords; 0; 0. IBs are themselves padded to a multiple of 8 dwords |
 | Fence | one NOP (hang workaround); FENCE; address low; address high; sequence low. For a 64-bit sequence another NOP and a second FENCE at address + 4 with the high half. Then TRAP with interrupt context 0 |
-| Wait for earlier fences | one NOP; POLL_REGMEM with function 3 (equal) and the memory-poll bit; address low (bits 31:2); high; reference = sequence; mask 0xFFFFFFFF; retry count 0xFFF << 16 | interval 4 |
+| Wait for earlier fences | one NOP; POLL_REGMEM with function 3 (equal) and the memory-poll bit; address low (bits 31:2); high; reference = sequence; mask 0xFFFFFFFF; retry count 0xFFF << 16 \| interval 4 |
 | HDP flush | one NOP; POLL_REGMEM with the HDP-flush bit and function 3; `GPU_HDP_FLUSH_DONE` byte offset; `GPU_HDP_FLUSH_REQ` byte offset; reference = mask = the engine's bit (`SDMA0` or `SDMA1`); retry 0xFFF, interval 10 |
 | Register write | SRBM_WRITE with byte-enable 0xF (header bits 31:28); register dword index; value |
 | VM flush | the two register writes of section 9.4, then one NOP and POLL_REGMEM function 0 on `VM_INVALIDATE_REQUEST` byte offset, 0, 0, 0, retry 0xFFF, interval 10 |
@@ -1201,8 +1419,11 @@ Operations as the kernel issues them:
 | Write PTEs (explicit) | WRITE with sub-opcode LINEAR (0); destination low; high; number of dwords (2 per PTE); then the 64-bit values |
 | Generate PTEs | GEN_PTEPDE; destination low; high; flag mask low; high; first value low; high; increment low; 0; count. Each entry = first value + n * increment, OR flags |
 
-The kernel puts a single NOP header in front of every FENCE and every POLL_REGMEM it emits; the driver calls this a hang
-workaround without saying which hang (the condition it avoids is unverified).
+The kernel puts a single NOP header in front of every FENCE and every POLL_REGMEM it emits on SDMA 3.0/3.1 (`sdma_v3_0.c`: fence,
+pipeline sync, HDP flush, VM flush); the driver calls this a hang workaround without saying which hang. The same packets are
+emitted without the NOP on Topaz's SDMA 2.4 (`sdma_v2_4.c`) and on the GFX7 SDMA (`cik_sdma.c`, and `radeon`'s `cik_sdma.c`). The
+reference trees are shallow copies without history, and a web search for the change that introduced the NOP found nothing, so the
+condition is unknown. Emit the NOP on SDMA 3.x; it costs one dword (hardware test in section 19).
 
 The SDMA firmware has a 128-dword MQD of its own (`vi_sdma_mqd`), used only for user-mode queues by the compute scheduler.
 
@@ -1236,7 +1457,7 @@ Stop: clear `RB_ENABLE` and `IB_ENABLE` on each engine; halt with `SDMA0_F32_CNT
 Trap interrupt enable: `SDMA0_CNTL.TRAP_ENABLE` per engine. Soft reset: `SRBM_SOFT_RESET.SOFT_RESET_SDMA` / `SOFT_RESET_SDMA1`: halt
 the engine, set, read back, wait 50 us, clear, read back, wait 50 us. Busy: `SRBM_STATUS2.SDMA_BUSY` / `SDMA1_BUSY`.
 
-Topaz (SDMA 2.4) was not examined in detail (Open gaps).
+Topaz (SDMA 2.4): see section 7.8.
 
 ### 13.3 UVD and VCE
 
@@ -1266,25 +1487,141 @@ Codec clocks are set by the common block. Dividers come from the BIOS clock-divi
 
 ### 13.4 ACP
 
-Carrizo and Stoney contain the audio co-processor; the kernel treats it as a separate audio device hanging off the GPU's MMIO
-(interrupt source 162). Not covered here.
+Carrizo and Stoney contain the audio co-processor (ACP 2.2: `amdgpu_acp.c` registers it as IP block version 2.2.0, and `vi.c`
+adds it on these two chips only). Sources: `amdgpu/amdgpu_acp.c`, `acp/acp_hw.c`, `sound/soc/amd/acp-pcm-dma.c`, `sound/soc/amd/acp.h` and the register headers `sound/soc/amd/include/acp_2_2_*.h`.
+The ACP registers sit in the GPU's own register BAR: the dword index of an `mmACP_*` register times 4 is its byte offset from the
+start of BAR 5 (for example `ACP_DMA_CNTL_0` at index 0x5000 is byte 0x14000). The GPU driver only powers the block, resets it and
+creates child devices; the audio driver programs the DMA engine and the I2S controllers.
+
+**Audio path selection.** Read `ACP_AZALIA_I2S_SELECT` (index 0x51D4). 0 means the board routes audio through the ACP's I2S ports;
+any other value means it uses the ordinary HD-audio (Azalia) controller. In the second case the GPU driver does not create the audio
+devices and asks the SMU to power the ACP off (`PPSMC_MSG_ACPPowerOFF`, 0xB on SMU8; the same request is made at start-up when the
+kernel is built without ACP support). The GPU driver also refuses to set the block up if the register BAR is smaller than 0x5289.
+
+**Registers used by the GPU side** (dword indices):
+
+| Register | Index | Use |
+|---|---|---|
+| `ACP_CONTROL` | 0x5131 | bit 0 `ClkEn`: ACP clock enable |
+| `ACP_STATUS` | 0x5133 | bit 0: the clock is running |
+| `ACP_SOFT_RESET` | 0x5134 | bit 8 `SoftResetAud` (request), bit 24 `SoftResetAudDone` (acknowledge) |
+| `ACP_PGFSM_RETAIN_REG`, `ACP_PGFSM_CONFIG_REG`, `ACP_PGFSM_READ_REG_0` | 0x51C9, 0x51CA, 0x51CC | power-tile state machine; defined in `amdgpu_acp.c` but not used by the current driver |
+| `ACP_MEM_SHUT_DOWN_REQ_LO`/`_HI`, `_STS_LO`/`_HI` | 0x51F8, 0x51F9, 0x51FA, 0x51FB | SRAM bank power (below) |
+
+**Bring-up** (both the GPU driver's `hw_init` and the audio driver's `acp_init`): set `SoftResetAud`; poll `ACP_SOFT_RESET` every
+100 µs, at most 255 times, until `SoftResetAudDone` is set; set `ClkEn`; poll `ACP_STATUS` bit 0 every 100 µs, at most 255 times,
+until it is 1; clear `SoftResetAud`. **Shut-down** (`hw_fini` and `acp_deinit`): set `SoftResetAud` and wait for the acknowledge
+as above, clear `ClkEn`, then wait (same limits) for `ACP_STATUS` bit 0. The audio driver waits for the bit to become 0; the GPU
+driver's `hw_fini` waits for it to be 1, which looks like a copy of the bring-up test, so do not rely on that variant.
+
+Power is switched through the SMU, not through the PGFSM registers: a generic power domain named `ACP_AUDIO` turns the ACP on and
+off with `PPSMC_MSG_ACPPowerON`/`ACPPowerOFF` (0xC/0xB on SMU8; the SMU7 numbers 0x138/0x137 exist but the ACP is APU-only).
+When audio goes through HD-audio, the GPU driver powers the ACP on before system suspend and off again after resume.
+
+**Child devices.** The GPU driver creates an `acp_audio_dma` platform device (register window from the BAR start to byte
+0x146C0, plus interrupt source 162, see section 14) and Synopsys DesignWare I2S devices: speaker playback at bytes 0x14840 to
+0x148B4, capture at 0x148B8 to 0x1496C and Bluetooth at 0x14970 to 0x14A24. The DesignWare component-parameter registers sit at
+non-standard offsets in these windows (`COMP1`/`COMP2` at 0x6C/0x68 for playback and 0xAC/0xA8 for capture and Bluetooth). Stoney's
+I2S needs the 16-bit-resolution index override quirk. On one Stoney board family (DMI product name "Jadeite") only the DMA device
+and one combined playback/capture I2S device are created. Supported rates are 8 to 96 kHz for playback and 8 to 48 kHz for capture.
+
+**Audio DMA engine** (from `acp-pcm-dma.c`; indices relative to the BAR start):
+
+| Register | Index | Fields used |
+|---|---|---|
+| `ACP_DMA_CNTL_0` + n | 0x5000 + n | bit 0 `DMAChRst`, 1 `DMAChRun`, 2 `DMAChIOCEn` (interrupt on completion), 3 `Circular_DMA_En`, 4 `DMAChGracefulRstEn` |
+| `ACP_DMA_DSCR_STRT_IDX_0` + n | 0x5010 + n | first descriptor index, bits 9:0 |
+| `ACP_DMA_DSCR_CNT_0` + n | 0x5020 + n | descriptor count, bits 9:0 |
+| `ACP_DMA_PRIO_0` + n | 0x5030 + n | bit 0: high priority |
+| `ACP_DMA_CUR_DSCR_0` + n | 0x5040 + n | descriptor in progress |
+| `ACP_DMA_DESC_BASE_ADDR`, `ACP_DMA_DESC_MAX_NUM_DSCR` | 0x5070, 0x5071 | descriptor table base (ACP address 0x4000000) and limit (4 written) |
+| `ACP_DMA_CH_STS` | 0x5072 | bits 15:0: channel active |
+| `ACP_AXI2DAGB_ONION_CNTL`, `ACP_AXI2DAGB_GARLIC_CNTL` | 0x50E7, 0x50F3 | written 0xFB4 each |
+| `ACP_DAGB_PAGE_SIZE_GRP_1`, `ACP_DAGB_BASE_ADDR_GRP_1` | 0x50FF, 0x5100 | page size 2 (4 KiB); base bits 27:0, bit 29 snoop, 30 target memory, 31 group enable |
+| `ACP_DAGB_ATU_CTRL` | 0x510F | written 1 before each channel start |
+| `ACP_EXTERNAL_INTR_ENB`, `_CNTL`, `_STAT` | 0x5157, 0x5158, 0x515E | enable bit 0; `DMAIOCMask` bits 31:16; status bits 31:16 per channel, written back to acknowledge |
+| `ACP_SRBM_Targ_Idx_Addr`, `_Data` | 0x519F, 0x51A0 | index/data window into ACP SRAM (descriptors and page table) |
+| `ACP_BT_UART_PAD_SEL` | 0x51D7 | bit 0 set when the Bluetooth UART pads are not wanted |
+| `ACP_I2S_16BIT_RESOLUTION_EN` | 0x5209 | Stoney: bit 0 microphone, 1 speaker, 2 Bluetooth |
+| Byte counters | 0x51B1/0x51B2 speaker out, 0x51F4/0x51F5 capture, 0x51B3/0x51B4 BT out, 0x51B5/0x51B6 BT in, 0x51F6/0x51F7 second speaker out | high and low halves of a 64-bit running byte count |
+
+Set-up after reset: write the two AXI-to-DAGB controls, point page-table group 1 at ACP address 0x4001000 with the snoop, target and
+enable bits, select 4 KiB pages, set the descriptor base and limit, write the IOC mask to `ACP_EXTERNAL_INTR_CNTL`, and on Carrizo
+power down SRAM banks 1 to 47 (Stoney keeps them on). A bank is switched by setting (off) or clearing (on) its bit in
+`MEM_SHUT_DOWN_REQ_LO` (banks 0 to 31) or `_HI` (32 to 47) and waiting until the matching status register reads all ones (0xFFFFFFFF
+for LO, 0xFFFF for HI). Before streaming, bank 0 and the stream's banks (1 to 4 for playback, 5 to 8 for capture, Carrizo only) are
+powered on.
+
+The ACP reaches system memory through its own page table in SRAM, starting at SRAM offset 0x1000: one 8-byte entry per 4 KiB page,
+low address word then high word with bit 31 set as the valid flag. A descriptor is four dwords (source, destination, transfer
+word, reserved) written into SRAM through the index/data pair at index × 16. The transfer word carries the byte count in its low
+bits and an attribute in bits 19:16: system memory to ACP SRAM uses 8 (through the "onion", coherent path) on Carrizo and 9
+("garlic") on Stoney; SRAM to system memory uses 0 and 1 respectively; SRAM to or from an I2S port sets bit 22 and puts the port
+code (2 speaker, 4 second speaker, 3 Bluetooth out, 0xA microphone, 0xB Bluetooth in) in bits 19:16. System memory is addressed
+through aperture window 0 at ACP address 0 plus the stream's page-table offset × 4 KiB; the SRAM banks are at 0x4002000,
+0x4004000, ... in steps of 0x2000.
+
+Each stream uses two channels, each with two descriptors (one per half of a double buffer): speaker playback channels 12 (memory
+to SRAM) and 13 (SRAM to I2S), capture 14 (I2S to SRAM) and 15 (SRAM to memory), Bluetooth 8, 9, 10, 11, second speaker 4 and 5. A
+channel is configured by clearing `DMAChRun`, writing the start index, count and priority; started by writing 1 to
+`ACP_DAGB_ATU_CTRL` and setting `DMAChRun`, with `DMAChIOCEn` on the I2S-side channels only and `Circular_DMA_En` for streaming;
+stopped by clearing `DMAChRun` and `DMAChIOCEn`, setting `DMAChRst` if the channel is still active in `ACP_DMA_CH_STS`, and
+polling (100 µs, up to 10000 times) until it is idle, then clearing `DMAChRst`. On capture, each completion interrupt of the
+I2S-to-SRAM channel starts a single, non-circular SRAM-to-memory transfer of the half that was just filled. The playback position is
+the 64-bit byte counter minus its value at start, modulo the buffer size. Buffers are two periods of 1 to 16 KiB (Carrizo) or 1
+to 4 KiB (Stoney).
 
 ### 13.5 SR-IOV guest mailbox (Tonga, Fiji)
 
-A virtual function talks to the host through `MAILBOX_CONTROL` (fields `TRN_MSG_VALID`, `TRN_MSG_ACK`, `RCV_MSG_VALID`,
-`RCV_MSG_ACK`), `MAILBOX_MSGBUF_TRN_DW0` / `MAILBOX_MSGBUF_RCV_DW0` (message buffers; the request code is in the `MSGBUF_DATA`
-field of dword 0) and `MAILBOX_INT_CNTL` (`ACK_INT_EN`, `VALID_INT_EN`), accessed directly (never through the KIQ).
+**Detection** (`amdgpu_virt.c`): on Tonga and Fiji read `BIF_IOV_FUNC_IDENTIFIER` (mm 0x1503). Bit 0 (`FUNC_IDENTIFIER`) set:
+this is a virtual function (VF). Bit 31 (`IOV_ENABLE`) set: SR-IOV is enabled on the device. A value of 0 inside a virtual machine
+means PCI pass-through (whole device) instead. No other GFX8 chip supports SR-IOV in the driver; they read as 0.
 
-- Requests (guest to host): 1 request init access, 2 release init access, 3 request fini access, 4 release fini access, 5 request
-  reset access, 200 log error. Events (host to guest): 0 clear buffer, 1 ready to access GPU, 2 function-level-reset notification,
-  3 reset complete, 255 text message.
-- Send: set the request in the transmit buffer, set `TRN_MSG_VALID`, poll `TRN_MSG_ACK` (5 ms steps, 12 s limit), clear
-  `TRN_MSG_VALID`. For the access requests then wait for event 1 on the receive side: poll `RCV_MSG_VALID`, read
-  `MAILBOX_MSGBUF_RCV_DW0`, acknowledge by setting `RCV_MSG_ACK`.
-- A guest uses its own golden tables (GoldenRegisters section 6), skips MC firmware, clock gating and power gating, and polls SDMA
-  write pointers from memory.
+**Registers** (`bif_5_0`), accessed directly with MMIO (never through the KIQ):
 
-Only the outline was read; see Open gaps.
+| Register | mm | Fields |
+|---|---|---|
+| `MAILBOX_MSGBUF_TRN_DW0..3` | 0x14C8..0x14CB | message to the host; the driver uses dword 0 (`MSGBUF_DATA`, all 32 bits) |
+| `MAILBOX_MSGBUF_RCV_DW0..3` | 0x14CC..0x14CF | message from the host; dword 0 holds the event code |
+| `MAILBOX_CONTROL` | 0x14D0 | `TRN_MSG_VALID` bit 0, `TRN_MSG_ACK` bit 1, `RCV_MSG_VALID` bit 8, `RCV_MSG_ACK` bit 9 |
+| `MAILBOX_INT_CNTL` | 0x14D1 | `VALID_INT_EN` bit 0 (interrupt when the host posts a message), `ACK_INT_EN` bit 1 (interrupt when the host acknowledges) |
+
+Codes: requests (guest to host) 1 request init access, 2 release init access, 3 request fini access, 4 release fini access,
+5 request reset access, 200 log a VF error (not sent by the GFX8 code); events (host to guest) 0 clear buffer, 1 ready to access
+the GPU, 2 function-level-reset (FLR) notification, 3 FLR complete, 255 text message.
+
+**Sending a request**:
+
+1. Write the request code to `MAILBOX_MSGBUF_TRN_DW0`; set `TRN_MSG_VALID`.
+2. Poll `TRN_MSG_ACK` every 5 ms; fail after 12 s.
+3. Clear `TRN_MSG_VALID`.
+4. For requests 1, 3 and 5 only, wait for event 1 ("ready to access") with the receive procedure, polled every 5 ms for up to
+   12 s. Release requests (2, 4) need no answer.
+
+**Receiving event E**: unless E is 3 (the host does not set `RCV_MSG_VALID` for "FLR complete", so it is not checked for that
+event), `RCV_MSG_VALID` must be set; `MAILBOX_MSGBUF_RCV_DW0` must equal E (otherwise "nothing yet"). Acknowledge: set
+`RCV_MSG_ACK`, then poll every 1 ms (up to 12 s) until the host clears `RCV_MSG_VALID`.
+
+**State machine of a guest**:
+
+1. Driver load: request init access (1) and wait for "ready"; the guest now has exclusive access to initialise. Run the
+   initialisation (with the guest golden tables below); release init access (2).
+2. Driver unload, suspend: request fini access (3), wait for "ready", tear down, release fini access (4).
+3. Guest-initiated reset (a hang the guest detected): request reset access (5), wait for "ready"; the host resets the function;
+   then wait for event 3 ("FLR complete") and re-initialise as after load.
+4. Host-initiated reset: the mailbox "valid" interrupt (IH source 135, enabled by `VALID_INT_EN`) arrives; if the received code is
+   event 2 (FLR notification) the guest schedules its recovery work, which performs a GPU recovery flagged as a host FLR (no reset
+   of its own), waiting for event 3 before re-initialising. The driver only handles this interrupt when its own hang recovery
+   (`gpu_recovery`) is disabled; otherwise its time-out handling requests the reset itself. The "ack" interrupt (IH source 138,
+   `ACK_INT_EN`) is enabled but does nothing.
+
+**Guest differences**: the guest golden tables `xgpu_fiji_mgcg_cgcg_init`, `xgpu_fiji_golden_settings_a10`,
+`xgpu_fiji_golden_common_all` (Fiji) and `xgpu_tonga_mgcg_cgcg_init`, `xgpu_tonga_golden_settings_a11`,
+`xgpu_tonga_golden_common_all` (Tonga) replace the native ones, applied in that order
+([VolcanicIslandsPolaris.GoldenRegisters.md](VolcanicIslandsPolaris.GoldenRegisters.md) section 6); MC firmware, clock gating and
+power gating are skipped; UVD and VCE are not registered; the resizable-BAR step is skipped; SDMA write pointers are polled from
+memory (section 13.2); CE/DE metadata is written for preemption (section 10.9). The host side (the GPU-IOV manager that answers
+these messages and switches between functions) is not part of Linux and is not described here.
 
 ## 14. Interrupts
 
@@ -1349,7 +1686,8 @@ The full list is in KernelRegisters section 13. Those of the blocks in this docu
 | 146 (0x92), 147 (0x93) | GPU VM fault: page invalid, protection | section 9.6 |
 | 162 (0xA2) | ACP | |
 | 167 (0xA7) | VCE trap | data 0 general purpose, 1 low latency, 2 real time |
-| 178 (0xB2) | CP IB2 interrupt; also what a write of 0x20000000 to `CPC_INT_STATUS` raises (KIQ fence) | |
+| 135 (0x87), 138 (0x8A) | SR-IOV mailbox: message valid, acknowledge (virtual functions only, section 13.5) | |
+| 178 (0xB2) | named "CP IB2 interrupt" in `ivsrcid_vislands30.h`. The GFX8 driver's KIQ fence comment says a write of 0x20000000 (generic 2) to `CPC_INT_STATUS` raises this source, but the current driver registers no handler for it and never enables generic-2 interrupts (KIQ fences are polled); not used | |
 | 181 (0xB5) | CP end of pipe (fence) | ring ID: bits 1:0 pipe, bits 3:2 ME (0 graphics, 1 MEC1, 2 MEC2), bits 6:4 queue |
 | 183 (0xB7) | CP bad opcode | |
 | 184 (0xB8) | CP privileged register access | same ring ID layout |
@@ -1367,7 +1705,8 @@ The full list is in KernelRegisters section 13. Those of the blocks in this docu
 |---|---|
 | Graphics ring end-of-pipe | `CP_INT_CNTL_RING0.TIME_STAMP_INT_ENABLE` |
 | Compute end-of-pipe | `CP_ME1_PIPE0..3_INT_CNTL.TIME_STAMP_INT_ENABLE` for MEC1 pipe 0..3 (the kernel's rings are all on MEC1); `CP_ME2_PIPEn_INT_CNTL` for MEC2 |
-| KIQ generic-2 | `CPC_INT_CNTL.GENERIC2_INT_ENABLE` and the same bit in the KIQ's `CP_MEn_PIPEm_INT_CNTL` |
+| KIQ generic-2 (not used by the reference driver, see section 14.2) | the field exists as `CPC_INT_CNTL.GENERIC2_INT_ENABLE` and in each `CP_MEn_PIPEm_INT_CNTL`; the GFX8 driver never sets it |
+| Compute-scheduler queues | `CPC_INT_CNTL` `TIME_STAMP_INT_ENABLE` and `OPCODE_ERROR_INT_ENABLE`, per pipe ([VolcanicIslandsPolaris.Kfd.md](VolcanicIslandsPolaris.Kfd.md) section 4) |
 | Privileged register / instruction | `CP_INT_CNTL_RING0.PRIV_REG_INT_ENABLE`, `PRIV_INSTR_INT_ENABLE` |
 | CP ECC error | `CP_ECC_ERROR_INT_ENABLE` in `CP_INT_CNTL`, `CP_INT_CNTL_RING0..2`, `CPC_INT_CNTL`, and all eight `CP_ME1/ME2_PIPE0..3_INT_CNTL` |
 | SQ messages | `SQ_INTERRUPT_MSG_CTRL.STALL` = 0 enables, 1 disables |
@@ -1409,23 +1748,58 @@ Clock gating features enabled per chip (reference driver defaults):
 | Carrizo | MGCG, MGLS, RLC LS, CP LS, CGTS, CGTS LS, CGCG, CGLS | BIF LS, HDP MGCG+LS, SDMA MGCG+LS, UVD MGCG, VCE MGCG |
 | Stoney | as Carrizo without CGCG | as Carrizo |
 
-Power gating: none on discrete parts by default except the per-CU gating set-up below on Polaris 11/12/VegaM. Carrizo: graphics SMU
-handshake ("SMG"), pipeline gating, CP gating, UVD, VCE, but only when rev_id is not 0 or the part is Bristol Ridge. Stoney: full
+Power gating: none on discrete parts by default except the per-CU gating set-up below on Polaris 11/12/VegaM. Carrizo: graphics
+static per-CU gating ("SMG"), pipeline gating, CP gating, UVD, VCE, but only when rev_id is not 0 or the part is Bristol Ridge. Stoney: full
 graphics power gating, SMG, pipeline gating, CP, UVD, VCE.
 
 (MGCG = medium-grain clock gating, CGCG = coarse-grain, LS = memory light sleep, CGTS = tree-shade gating.)
 
 ### 15.2 Graphics power gating
 
-Inside RLC safe mode. `RLC_PG_CNTL` bits:
+`RLC_PG_CNTL` bits (`gfx_8_0_sh_mask.h`):
 
-- Carrizo / Stoney: if SMG is supported set `SMU_CLK_SLOWDOWN_ON_PU_ENABLE` and `SMU_CLK_SLOWDOWN_ON_PD_ENABLE`; CP gating: clear
-  `CP_PG_DISABLE` (set it to disable); coarse graphics gating: `GFX_POWER_GATING_ENABLE`; pipeline gating:
-  `GFX_PIPELINE_PG_ENABLE` (after clearing it, read `DB_RENDER_CONTROL` once to wake the pipeline); static per-CU gating
-  `STATIC_PER_CU_PG_ENABLE`; dynamic per-CU gating `DYN_PER_CU_PG_ENABLE`. If the SMU-controlled graphics power gating applies, the
-  on/off request itself is an SMU message.
-- Polaris 11 / 12 / VegaM: `STATIC_PER_CU_PG_ENABLE`, `DYN_PER_CU_PG_ENABLE`, and `QUICK_PG_ENABLE`, plus an SMU "enable graphics CG/PG"
-  message where supported.
+| Bit | Field |
+|---|---|
+| 0 | `GFX_POWER_GATING_ENABLE` (coarse: the whole graphics block) |
+| 1 | `GFX_POWER_GATING_SRC` |
+| 2 | `DYN_PER_CU_PG_ENABLE` (dynamic per-CU, "DMG") |
+| 3 | `STATIC_PER_CU_PG_ENABLE` (static per-CU, "SMG") |
+| 4 | `GFX_PIPELINE_PG_ENABLE` |
+| 13:5 | reserved |
+| 14 | `PG_OVERRIDE` |
+| 15 | `CP_PG_DISABLE` |
+| 16 | `CHUB_HANDSHAKE_ENABLE` |
+| 17 | `SMU_CLK_SLOWDOWN_ON_PU_ENABLE` |
+| 18 | `SMU_CLK_SLOWDOWN_ON_PD_ENABLE` |
+| 19 | `SMU_HANDSHAKE_ENABLE` |
+| 20 | `QUICK_PG_ENABLE` |
+| 23:21 | reserved |
+
+Set-up (once, `gfx_v8_0_init_pg`, during RLC start): Carrizo and Stoney: clear-state buffer, save/restore list, enable the
+save/restore machine, `RLC_JUMP_TABLE_RESTORE` = CP jump table address >> 8, the power-gating delays of section 7.4.5, and
+`RLC_PG_ALWAYS_ON_CU_MASK` = the always-on CU mask. Polaris 11/12 and VegaM: the same without the jump table and always-on mask.
+
+Gating and ungating (`gfx_v8_0_set_powergating_state`; nothing at all in a virtual function). The sequence runs inside RLC safe
+mode when any of the static per-CU (SMG), RLC-SMU handshake, CP or dynamic per-CU (DMG) features is enabled. Feature flags are
+the `AMD_PG_SUPPORT_*` set of section 15.1.
+
+- Carrizo, Stoney, in this order:
+  1. RLC-SMU handshake feature: set bits 17 and 18 (clock slow-down on power-up and power-down), else clear them.
+  2. CP feature: clear bit 15 (allow CP gating), else set it. This does not depend on gating or ungating.
+  3. Gating with the GFX power-gating feature: set bit 0, and bit 4 too with the pipeline feature. Otherwise (ungating, or the
+     feature is off) clear bits 0 and 4 and read `DB_RENDER_CONTROL` once to wake the block.
+  4. Bit 3 set when gating with the SMG feature, else clear.
+  5. Bit 2 set when gating with the DMG feature, else clear.
+- Polaris 11, Polaris 12, VegaM:
+  1. Static per-CU: first send the SMU message, then set (or clear) bit 3. The message (`smu7_clockpowergating.c`, which the
+     driver comments as Polaris 11 only, the SMU handling only static per-CU gating and the RLC the dynamic one): gating sends
+     `PPSMC_MSG_GFX_CU_PG_ENABLE` (0x280) with the number of active CUs as argument; ungating sends `PPSMC_MSG_GFX_CU_PG_DISABLE`
+     (0x281) without argument. The message goes through the SMC mailbox ([FirmwarePspSmu.md](FirmwarePspSmu.md)).
+  2. Bit 2 for DMG.
+  3. Bit 20 when gating with the quick per-CU feature, else clear.
+- With the default feature set of these three chips (empty, section 15.1) the driver therefore clears bits 2, 3 and 20 and sends
+  `PPSMC_MSG_GFX_CU_PG_DISABLE` whenever the gating state is set.
+- No GFX power-gating message is sent on Carrizo and Stoney (the SMU8 power-play code has no graphics power-gating hook).
 
 The save/restore lists and delays of section 7.4.5 must have been programmed first.
 
@@ -1511,7 +1885,11 @@ Phase 1 (always, when ASPM is to be configured):
    - SMC `THM_CLK_CNTL`: `CMON_CLK_SEL` = 1, `TMON_CLK_SEL` = 1.
    - SMC `MISC_CLK_CTRL`: `DEEP_SLEEP_CLK_SEL` = 1, `ZCLK_SEL` = 1, `DFT_SMS_PG_CLK_SEL` = 0x20 (field values as programmed).
    - SMC `CG_CLKPIN_CNTL`: set `XTALIN_DIVIDE`. Then the reference driver reads SMC `CG_CLKPIN_CNTL_2`, sets `ENABLE_XCLK` in that
-     value and writes the result to `CG_CLKPIN_CNTL` (not to `CG_CLKPIN_CNTL_2`); whether that is intended is not known.
+     value and writes the result to `CG_CLKPIN_CNTL` (not to `CG_CLKPIN_CNTL_2`), and only if the value changed. The same step on
+     GFX6/GFX7 (`radeon/cik.c`, `amdgpu/cik.c`, `amdgpu/si.c`) instead clears `FORCE_BIF_REFCLK_EN` in `CG_CLKPIN_CNTL_2` and
+     writes it back to `CG_CLKPIN_CNTL_2`, and the GFX8 BACO tables also clear `FORCE_BIF_REFCLK_EN` there (section 15.6). The
+     GFX8 write therefore looks like a slip, but mainline does it this way and no source says which is meant: settled only by a
+     hardware test (section 19).
    - SMC `MPLL_BYPASSCLK_SEL`: `MPLL_CLKOUT_SEL` = 4.
    - PCIE index 0x1400118 (`CPM_CONTROL`): set `REFCLK_XSTCLK_ENABLE` and bit 24 (ungate TX clock on CLKREQ#).
    - `PCIE_CONFIG_CNTL`: `DYN_CLK_LATENCY` = 0xE. `BIF_CLK_CTRL` (direct MMIO): set `BIF_XSTCLK_READY`.
@@ -1530,7 +1908,13 @@ Phase 2 (enable):
 **Graphics idle test**: the block is idle when `GRBM_STATUS.GUI_ACTIVE` is clear and `GRBM_STATUS2` reads exactly 0x8; the RLC
 alone is idle when `GRBM_STATUS2` reads 0x8. Waits poll every 1 us up to `usec_timeout`.
 
-**Graphics soft reset** (the current reference driver no longer inspects the busy bits first: it always resets the same set):
+**Graphics soft reset** (the current reference driver no longer inspects the busy bits first: `gfx_v8_0.c` has no
+`check_soft_reset` step, and `gfx_v8_0_soft_reset` always sets the same reset bits). For comparison only, the `radeon` driver's
+GFX7 code (`cik_gpu_check_soft_reset`) maps busy bits to blocks like this: any of `GRBM_STATUS` `PA_BUSY`, `SC_BUSY`, `BCI_BUSY`,
+`SX_BUSY`, `TA_BUSY`, `VGT_BUSY`, `DB_BUSY`, `CB_BUSY`, `GDS_BUSY`, `SPI_BUSY`, `IA_BUSY`, `IA_BUSY_NO_DMA` → graphics;
+`CP_BUSY` or `CP_COHERENCY_BUSY` → CP; `GRBM_STATUS2.RLC_BUSY` → RLC; SDMA not idle (`SDMAn_STATUS_REG.IDLE` clear or
+`SRBM_STATUS2.SDMA_BUSY`/`SDMA1_BUSY`) → that SDMA engine; `SRBM_STATUS` `IH_BUSY` → IH, `SEM_BUSY` → semaphore, `GRBM_RQ_PENDING`
+→ GRBM, `VMC_BUSY` → VM hub, MC busy bits → MC (then dropped, "most likely just busy"). The GFX8 sequence:
 1. For every kernel compute queue, with it selected through `SRBM_GFX_CNTL`: deactivate it with dequeue request 2 (section 10.5);
    deselect; wait 50 us.
 2. Ungate clocks and power (section 15.2, 15.3).
@@ -1553,9 +1937,33 @@ the VM hub is busy; MC only on discrete parts), set, read, 50 us, clear, read, 5
 **Whole-device reset**:
 - APUs (Carrizo, Stoney): there is no whole-device reset; the request returns success without doing anything, so only the
   per-block soft resets are available.
-- Topaz, Tonga, Fiji, Polaris 10/11/12, when the power-management code reports BACO support: BACO (bus active, chip off) entry
-  and exit through the SMC: [FirmwarePspSmu.md](FirmwarePspSmu.md). The `reset_method` module parameter can force BACO or the
-  legacy method.
+- Topaz, Tonga, Fiji, Polaris 10/11/12, when BACO is supported: a BACO (bus active, chip off) cycle, entry followed at once by
+  exit. The `reset_method` module parameter can force BACO or the legacy method; any other value falls back to automatic.
+  BACO is supported when the PowerPlay table's platform caps have the BACO bit (0x20000, `ATOM_TONGA_PP_PLATFORM_CAP_BACO` in
+  the v1 table of these chips; `ATOM_PP_PLATFORM_CAP_BACO` in the older table) and `CC_BIF_BX_FUSESTRAP0` (0x14D7) bit 1
+  (`STRAP_BIF_PX_CAPABLE`) is set. The state is `BACO_CNTL` (0x14E5) bit 6 (`BACO_MODE`): 1 = in BACO. The sequences are host
+  register writes, not SMC messages (`tonga_baco.c` serves Topaz and Tonga, `fiji_baco.c` Fiji, `polaris_baco.c` Polaris and
+  VegaM; every table, with resolved offsets, is in [VolcanicIslandsPolaris.Baco.md](VolcanicIslandsPolaris.Baco.md)):
+  1. If `BACO_MODE` already shows the wanted state, do nothing.
+  2. Entry: the GPIO table (pads to inputs: `GPIOPAD_EN`/`PD_EN`/`PU_EN` = 0, `GPIOPAD_MASK` = 0xFF77FFFF; Tonga, Fiji and
+     Polaris also the DC GPIO DVO, generic and sync-A pads; Topaz only the first four writes), then reject frame-buffer requests
+     (SMC address 0xC0300024 bit 0 = 1, `BIF_FB_EN` = 0), switch clocks to the bus clock (SPLL bypass, then per chip the SPLL and
+     MPLL bypass steps), turn off the PLLs and put memory into self-refresh/reset (chip-specific table), on Fiji and Polaris the
+     `clk_req_b` table (reference-clock and thermal-monitor clock selects), and finally the BACO entry table on `BACO_CNTL`:
+     set `BACO_EN` (bit 0); set `BACO_BIF_SCLK_SWITCH` (bit 18) and wait for it; set `BACO_BCLK_OFF` (bit 1) and wait; clear
+     `BACO_ISO_DIS` (bit 2) and wait; clear `BACO_ANA_ISO_DIS` (bit 7) and wait; set `BACO_POWER_OFF` (bit 3) and wait; wait for
+     `BACO_MODE` (bit 6) = 1. VegaM uses its own bus-clock and PLL tables.
+  3. Exit: wait at least 20 ms after entry (regulator off-to-on time). Set `BACO_RESET_EN` (bit 4); clear `BACO_BCLK_OFF` and
+     `BACO_POWER_OFF`; (Topaz: wait 20 ms more); wait for `PWRGOOD_BF` (bit 9); set `BACO_ISO_DIS`; wait for `PWRGOOD_GPIO`,
+     `PWRGOOD_MEM` and `PWRGOOD_DVO` (bits 10 to 12 = 0x1C00); set `BACO_ANA_ISO_DIS`; clear `BACO_BIF_SCLK_SWITCH`; clear
+     `BACO_RESET_EN`; wait for `RCU_BIF_CONFIG_DONE` (bit 8); clear `BACO_EN`; wait for `BACO_MODE` = 0.
+  4. Clear BIOS scratch registers so the next post starts clean: `BIOS_SCRATCH_6` and `_7` (Tonga, Polaris), only `_7` (Topaz),
+     all of `BIOS_SCRATCH_0` to `_15` (Fiji).
+  5. Every wait polls each 1 ms, at most 5000 times. Only the result of the final entry table, and of the exit and scratch tables,
+     is checked: a failed wait there makes the reset fail; failures in the GPIO, clock and PLL tables are ignored. The blocks are
+     then re-initialised as after any whole-device reset.
+
+  VegaM has BACO tables but the VI reset selection does not list it, so it always takes the configuration reset.
 - Otherwise (always on VegaM) PCI configuration reset:
   1. Set `ATOM_S3_ASIC_GUI_ENGINE_HUNG` (0x20000000) in BIOS scratch register 3 (`BIOS_SCRATCH_0` + 3) so the BIOS knows the
      engine was hung.
@@ -1635,15 +2043,15 @@ with a busy error. During a GPU reset the ring's preemption condition is set fir
 |---|---|---|
 | Tonga, Topaz | SGPR initialisation bug | always allocate 96 SGPRs per wave |
 | Tonga, Topaz | texture-compatible HTILE unsupported | decompress depth before sampling |
-| All GFX8 | a fast depth clear of texture-compatible HTILE can later be sampled with the wrong value (with or without stencil) | do not rely on the fast clear for depth surfaces that will be sampled through TC-compatible HTILE (exact avoidance rule unverified) |
-| Tonga, Fiji | the VGT can hang in connection with stream-out | flush the VGT (`VGT_FLUSH` event) around stream-out state changes (exact trigger unverified) |
+| All GFX8 (`has_htile_tc_z_clear_bug_without_stencil` and `_with_stencil`) | in a fast-cleared HTILE tile whose samples are all discarded by a draw (fragment discard, alpha-to-coverage), the tile stays "cleared" but the depth test still widens its Z range, which can flip the top bit of the encoded maximum Z (depth-only encoding) or base Z (depth+stencil encoding); a texture read through TC-compatible HTILE then returns the inverted clear value (1.0 instead of 0.0) | use the depth+stencil HTILE encoding (`DB_STENCIL_INFO.TILE_STENCIL_DISABLE` = 0) even for depth-only surfaces, where Z is stored as base and delta, and set `DB_Z_INFO.ZRANGE_PRECISION` (bit 31) = 0 (base is the minimum) after a fast clear to 0.0 and 1 (base is the maximum) after a clear to 1.0, so that only the delta widens and the base, which carries the clear value, stays. RADV keeps the last clear value per mip level in a 4-byte metadata word; its default `DB_Z_INFO` has `ZRANGE_PRECISION` = 1, and when the value is unknown at record time it emits a `COND_EXEC` on that word guarding a 3-dword `SET_CONTEXT_REG` that writes `DB_Z_INFO` with the bit cleared (radeonsi decides on the CPU). Mesa cites AMD's PAL (`DepthStencilView::UpdateZRangePrecision`) for the rule (`ac_gpu_info.c`) |
+| Hawaii (GFX7), Tonga, Fiji (`has_streamout_vgt_hang_bug`) | the VGT can hang when draws run with stream-out enabled | after every draw while stream-out is enabled, emit `EVENT_WRITE` `VGT_STREAMOUT_SYNC` (event 8, index 0); not needed on Polaris, Carrizo, Stoney, Topaz |
 | Polaris 10/11/12 | the small-primitive filter misbehaves with programmed sample locations | disable the filter (`PA_SU_SMALL_PRIM_FILTER_CNTL`) when sample locations are non-default |
 | Up to Polaris 12 | small-primitive filter and lines | set `LINE_FILTER_DISABLE` |
-| Tonga, Topaz | asynchronous compute thread-group bug (Mesa flag `has_async_compute_threadgroup_bug`) | keep compute dispatches off the asynchronous path Mesa guards with this flag (details unverified) |
+| Tonga, Topaz (`has_async_compute_threadgroup_bug`) | on a compute queue (not the graphics ring), dispatches with large thread groups misbehave (Mesa's comment in `ac_gpu_info.c` names thread groups above 4096 threads) | on compute queues, issue the dispatch in thread units: multiply each group count by the group size in that dimension and set `COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS` (bit 5), with `PARTIAL_TG_EN` for partial groups |
 | Fiji | rendering to a sparse target faults on unmapped pages | sparse render targets not offered |
 | Carrizo, Stoney | Vulkan conformance tests hang on Stoney in Mesa's CI (the hardware itself has PRT, section 9.5) | sparse resources not offered on these APUs (Mesa `has_sparse`) |
 | All but Stoney | vertex attribute alpha of 2_10_10_10 signed formats is not adjusted by hardware | fix up in the vertex shader |
-| All but Stoney | 16-bit depth uses the "unpacked" representation (Mesa flag `has_unpacked_d16`) | follow Mesa's surface set-up for D16 (details unverified) |
+| All but Stoney (`has_unpacked_d16`) | the shader's 16-bit-data buffer and image memory instructions (`*_FORMAT_D16_*`, "d16" loads and stores) use one 32-bit VGPR per 16-bit component, data in the low half ("unpacked"); Stoney (GFX8.1) and GFX9 pack two components per VGPR. This concerns shader memory operations, not depth surfaces | the shader compiler must emit unpacked d16 operands on these chips |
 | Tonga, Topaz, Carrizo, Stoney (not Fiji, Polaris, VegaM) | CP DMA copies with unaligned addresses or sizes are very slow | align: copy the unaligned head and tail separately |
 | All GFX8 | a CP DMA "prefetch" (copy with no real destination) writes memory | do not use CP DMA to prefetch shader or buffer data into the caches |
 | All GFX8 | CP DMA on unmapped sparse pages neither reads zero nor discards writes, and can hang | never run `CP_DMA`/`DMA_DATA` over unbacked PRT ranges |
@@ -1705,48 +2113,59 @@ rather than being filtered by parsing.
 17. **Reset paths**: soft reset after a deliberately hung IB (infinite loop shader; kill with `SQ_CMD`, then soft reset), then whole
     device reset, then suspend/resume.
 18. **Display, UVD, VCE**: per their documents.
+19. **Whole-device reset**: BACO cycle where supported, else configuration reset (section 15.6). Test: `BACO_CNTL.BACO_MODE`
+    goes to 1 and back to 0, `CONFIG_MEMSIZE` reads valid afterwards, and the ring tests pass again.
+20. **User compute queues**: HIQ, `SET_RESOURCES`, `MAP_PROCESS`, `MAP_QUEUES`, CWSR
+    ([VolcanicIslandsPolaris.Kfd.md](VolcanicIslandsPolaris.Kfd.md)). Test: a user queue runs a dispatch through its doorbell, is
+    preempted with `UNMAP_QUEUES` and resumes with the same result.
+21. **Debug and profiling**: wave dumps and performance counters
+    ([VolcanicIslandsPolaris.Debug.md](VolcanicIslandsPolaris.Debug.md)). Test: a hung shader's PC and SGPRs read back match the
+    shader; `SQ_PERFCOUNTER` for waves counts the dispatched wave count.
 
 ## 19. Open gaps
 
-Nothing in this document has been checked against real hardware.
+Nothing in this document has been checked against real hardware. Areas that earlier versions listed as missing are now written:
+surface addressing (section 9.7), Topaz blocks (7.8), the audio co-processor (13.4), SR-IOV guest (13.5), BACO (15.6 and the Baco
+companion), descriptors and barriers including bit 31 of the coherence word (Descriptors companion), the compute scheduler and the
+context-save area layout (Kfd companion), wave dumps, performance counters and the thread-trace set-up (Debug companion), and the
+performance-counter event names (PerfCounters companion). The SMU7 and SMU8 firmware interfaces, PowerPlay tables, DPM and thermal
+control are in [FirmwarePspSmu.md](FirmwarePspSmu.md) and [FirmwarePspSmu.TablesSmu7.md](FirmwarePspSmu.TablesSmu7.md), and the
+UVD, VCE and DCE programming sequences in [VideoCodecs.md](VideoCodecs.md) and [DisplayCore.md](DisplayCore.md); they are not
+repeated here.
 
-Not covered:
+No public source (searched; nothing found):
 
-- **SMU internals**: SMU8 (Carrizo/Stoney) firmware loading structures and messages, the SMU7 start sequence, power-play tables,
-  DPM states, fan and thermal control, BACO sequences: see [FirmwarePspSmu.md](FirmwarePspSmu.md). The `pm/powerplay/hwmgr` files
-  were not read for this document.
-- **Surface addressing equations**: the pipe/bank address computation and tile swizzle of the legacy addrlib were not re-derived;
-  only the macro-tile index rule and the tile-table contents are given (section 9.7).
-- **UVD, VCE, DCE, ACP**: only capabilities, clocks and interrupt IDs; see the linked documents.
-- **Topaz specifics**: GMC 7.4, SDMA 2.4 and the Iceland IH were only compared in outline; the statement that the Iceland IH matches
-  the Carrizo one is from a diff of the init sequence only.
-- **SR-IOV**: the mailbox is outlined (section 13.5); the host side, the full request/acknowledge state machine and the guest
-  golden-table selection were not examined.
-- **Descriptor encodings** (`SQ_IMG_RSRC_*`, `SQ_BUF_RSRC_*`, sampler words): fields are in the Registers companion, but the rules
-  for filling them (format/number-type tables, swizzle, level and array handling) are left to
-  [SouthernSeaIslands.md](SouthernSeaIslands.md) and Mesa's `ac_descriptors.c` / `ac_formats.c`, which were not transcribed.
-- **Barrier / cache-flush rules** (which `CP_COHER_CNTL` bits and events each transition needs; Mesa `ac_barrier.c`).
-- **Compute scheduler (KFD) queues**: user-mode queues, the SDMA MQD use, the process/quantum management packets.
-- **Thread trace, performance counters (SPM), debug wave dumps**: registers are listed in the companions without procedures.
+- **SR-IOV host side**: the physical-function driver (VF creation and scheduling, the host end of the mailbox) is not in mainline
+  Linux. A search of the reference trees for the mailbox message codes and registers found only the guest driver and the register
+  headers. Only the guest side is described (section 13.5). AMD once published a separate host driver for the FirePro S7150
+  (Tonga), which was not available here.
+- **SPM (streaming performance monitor) on GFX8**: the registers exist (Debug companion 2.3), but neither Mesa driver enables SPM
+  below GFX10 and no other source read programs it on GFX8, so no tested sequence is known.
 
-Unverified statements (marked in the text or noted here):
+Hardware internals a driver does not need:
 
-- Section 10.2: whether the hardware needs submissions padded to 256 dwords or this is only the reference driver's convention.
-- Section 10.5: the meaning of dequeue request value 1 (the driver only writes 2).
-- Section 10.6: `UNMAP_QUEUES` action values other than 1.
-- Section 11.3: the index selectors of `SET_UCONFIG_REG_INDEX`, the layout of the multi-draw indirect packets, and the
-  image-descriptor word assignments for DCC; section 11.4 and 11.5 field summaries are from the register database names, not from
-  a reading of every use.
-- Section 13.1: which hang the single NOP before every SDMA FENCE and POLL_REGMEM avoids (the driver only names it a hang
-  workaround).
-- Section 14.2: that source 178 is what the KIQ fence write raises (the kernel registers its KIQ handler on that ID).
-- Section 15.2: which `RLC_PG_CNTL` bits belong to which feature flag was taken from field names; the SMU messages involved are
-  not given. Section 15.6 step 1: the mapping from busy bits to reset bits is summarised, not transcribed.
-- Section 16.3: the conditions are Mesa's per-chip flags (`ac_gpu_info.c`); the workaround column is a summary written without
-  reading every use of each flag.
-- Section 6.1: `SQIND_WAVE_SGPRS_OFFSET` = 0x200 is taken from a later family's header.
-- Section 4: resizable-BAR remark; BAR indices are from the shared device code (BAR 5 registers, BAR 2 doorbells, BAR 0 aperture).
-- Section 1.1: product names; DCE version numbers (from the display core's version selection, which maps Tonga and Fiji to 10.0).
+- **What each performance-counter event counts**: the names and numbers are in the PerfCounters companion; one-line descriptions
+  are not in Linux, Mesa or PAL 18.40. Tools that need them use AMD's GPUPerfAPI tables.
+- **The SQ thread-trace token format**: the buffer is written by hardware and decoded by external tools (Radeon GPU Profiler); the
+  driver only sets the trace up, starts, stops and copies it (Debug companion 2.4).
+- **The CWSR control-stack entry format**: the control stack is written and read only by the CP; the driver sizes it and points the
+  MQD at it (Kfd companion, section 7).
+
+Needs a hardware test (behaviour documented, but only hardware can settle it):
+
+1. Ring and IB padding (section 10.2): whether 16-dword alignment (the `radeon` GFX7 value) suffices instead of the 256-dword
+   convention. Test: submit graphics and compute IBs padded to 8, 16 and 256 dwords under load and compare hangs.
+2. `SET_UCONFIG_REG` bits 31:28 on GFX8 (section 11.3): whether the CP reads or ignores the index Mesa writes for
+   `VGT_PRIMITIVE_TYPE`. Test: draw with index 0 and index 1 and compare the primitive type the VGT uses.
+3. Source 178 and `GENERIC2` (sections 10.4, 14.2): whether a KIQ write of 0x20000000 to `CPC_INT_STATUS` with
+   `CPC_INT_CNTL.GENERIC2_INT_ENABLE` set raises IH source 178. Test: enable the bit, issue the write, watch the IH ring.
+4. The SDMA NOP before FENCE and POLL_REGMEM (section 13.1): which SDMA 3.x condition it avoids. Test: run SDMA 3 fences and
+   register polls without the NOP under stress on Tonga, Fiji and Polaris and watch for hangs.
+5. `CG_CLKPIN_CNTL` versus `CG_CLKPIN_CNTL_2` in the ASPM clock-request step (section 15.5): read both SMC registers before and
+   after the step, with and without the GFX7-style write, and check link power states and the reference clock.
+6. VGPR read-back on GFX8 (Debug companion 1): no GFX8 header defines a VGPR window in the SQ indirect space and the GFX8 driver
+   reads none. Test: on a halted wave, write `SQ_IND_INDEX` with the GFX9 VGPR offset layout and see whether `SQ_IND_DATA`
+   returns VGPR contents that a test shader wrote.
 
 Known limits of the companions: the kernel-register companion is generated by matching register names used in the driver sources
 against the headers, so a register the drivers never name is absent; the Mesa register companion lists a register as "8, 8.1" only

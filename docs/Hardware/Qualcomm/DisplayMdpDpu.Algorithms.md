@@ -98,7 +98,22 @@ clk_pre:  tmin = ceil_div(52c + (clk_prepare + clk_zero + 1) * ui8 + 54c, 16ui) 
 byte_intf_clk_div_2 = true
 ```
 
-The Linux source flags these formulas as not yet compared with the vendor driver (unverified).
+The Linux source flags these formulas as not yet compared with the vendor driver. The comparison with the downstream driver
+(SRC2 `dsi_phy_timing_calc.c` and `dsi_phy_timing_v4_0.c`, the generic calculator with its v4 hooks) gives:
+
+- Same percentages (clk_prepare 50, clk_zero 2, clk_trail 30, hs_prepare 50, hs_zero 10, hs_trail 30, hs_rqst 0, hs_exit 10,
+  clk_pre 1.25 %, clk_post 5 %) and the same expressions for clk_post and clk_pre minimum and maximum.
+- For clk_post and clk_pre, downstream (`calc_clk_post`, `calc_clk_pre`) computes the times in integer nanoseconds and rounds
+  the minimum down (truncating division) where Linux rounds it up (`ceil_div`). A Linux value can therefore be one count higher
+  than the vendor value for the same rate; both lie inside the D-PHY limits, since each is interpolated between the minimum and
+  maximum of that parameter. The other parameters are not uniformly different: downstream's clk_prepare minimum, for example,
+  is rounded up as in Linux.
+- Register order written by downstream for v4 D-PHY: TIMING_CTRL_0 = 0, then clk_zero, clk_prepare, clk_trail, hs_exit, hs_zero,
+  hs_prepare, hs_trail, hs_rqst, 0x02, 0x04, 0x00, clk_pre, clk_post, the same as Linux (main document 15.4 step 8). C-PHY
+  order: 0, 0, 0, 0, hs_exit, clk_pre, clk_prepare, clk_post, hs_rqst, 0x02, 0x04, 0x00, also the same.
+
+Which rounding the hardware prefers cannot be settled from the sources; it is on the hardware-test list of the main document
+(section 19).
 
 ### 1.5 C-PHY (7 nm family)
 
@@ -111,6 +126,11 @@ The Linux source flags these formulas as not yet compared with the vendor driver
 | hs_exit | interp(255, ceil_div(100c, ui7) - 1, 10) |
 | clk_post | interp(32, 1, 80) |
 | clk_pre | interp(64, min(64, sdiv_up(262c, ui7) - 1), 20) |
+
+The downstream C-PHY calculator (SRC2 `dsi_phy_timing_v4_0.c`) uses the same percentages (clk_prepare 50, clk_pre 20, clk_post
+80, hs_rqst 1, hs_exit 10). Its clk_pre limits are written in UI rather than in the units above: minimum `min(300 ns - 38 ns -
+7 ui, 448 ui)`, maximum `448 ui`; clk_post minimum `7 ui`, maximum `224 ui`; results are counted in units of `7 ui`. Divided by
+`7 ui`, these give the same maxima as the table (64 and 32).
 
 ## 2. DSI PHY PLLs
 
@@ -134,8 +154,21 @@ dsiclk mux --(CMN_CLK_CFG0[7:4], 1..15)--> pixel clock (provided to the DSI host
 
 Choose the dividers so that the VCO stays inside its range: the byte clock fixes `pll_bit = byteclk * 8`, and the driver tries
 the out divider and bit divider combinations and keeps one whose VCO rate lies in range. Linux leaves this choice to its generic
-clock framework (each divider stage picks the divider whose resulting parent rate is closest to the request); the exact tie-break
-is (unverified).
+clock framework (`drivers/clk/clk-divider.c`). How that resolves, stage by stage from the output back to the VCO:
+
+1. Pixel divider (CMN_CLK_CFG0 [7:4], one-based 1..15) does not propagate to its parent: it takes the current parent rate and
+   uses `div = ceil(parent / rate)` clamped to 1..15.
+2. Bit divider (CMN_CLK_CFG0 [3:0], one-based 1..15) and out divider (PLL_OUTDIV_RATE [1:0], power of two 1, 2, 4, 8) both
+   propagate to their parent. For each, the framework tries the dividers in ascending order. For divider `i`: if `rate * i`
+   equals the parent's current rate, it takes `i` at once; otherwise it asks the parent to round `rate * i`, computes the
+   resulting output `ceil(parent_rounded / i)`, and keeps `i` if that output is not above the request and strictly closer to it
+   than the best so far. Ties therefore go to the smallest divider.
+3. The VCO's round-rate clamps to the PHY's VCO range, so a request below the minimum is pushed up through a larger divider and a
+   request inside the range is met with divider 1 at the stage nearest the VCO.
+
+In practice, for a D-PHY byte clock `b`: the bit clock `8b` is produced with bit divider 1 and the smallest out divider for which
+`8b * outdiv` is inside the VCO range; the pixel divider then follows from the VCO rate. The 10 nm PLL (2.2) has the same tree
+and the same rules.
 
 Decimal and fractional start values:
 
@@ -237,6 +270,11 @@ Commit sequence: `CMN_LDO_CNTRL = 0x3c`; common block (`SYSCLK_EN_RESET = 0`, `T
 
 Lock: poll `RESET_SM_READY_STATUS` bit 5 (locked) and then bit 0 (ready), each up to `n` tries with a fixed delay.
 
+Divider tree: VCO -> N1 post-divider (CMN_CLK_CFG0 [3:0], one-based 1..15, propagates to the VCO) -> /8 = byte clock; N1 output
+-> fixed /2 (Linux forces CMN_CLK_CFG1 DSICLK_SEL = 1 instead of modelling the mux) -> N2 post-divider (CMN_CLK_CFG0 [7:4],
+one-based 1..15, does not propagate) = pixel clock. The dividers are chosen by the rules of 2.1. In bonded mode the master copies
+its CMN_CLK_CFG0 value to the slave PHY.
+
 ### 2.4 28 nm PLL (MSM8974, APQ8084, MSM8916, MSM8226, MSM8937, MSM8x26 family)
 
 Reference 19.2 MHz, VCO 350 to 750 MHz. Loop-filter resistance by VCO rate (first row whose limit is >= the rate):
@@ -277,10 +315,85 @@ Write order: `POSTDIV2_CFG = 3`; `LPFR_CFG`; `LPFC1_CFG = 0x70`; `LPFC2_CFG = 0x
 Lock (HPM variant), up to two attempts: software reset; `GLB_CFG = PWRDN_B`, wait 1 µs; add `PWRGEN_PWRDN_B`, wait 200 µs; add
 `LDO_PWRDN_B`, wait 500 µs; add `ENABLE`, wait 600 µs; then `LKDET_CFG2 = 0x0c`, wait 100 µs, `LKDET_CFG2 = 0x0d` and poll for
 lock (5 reads, 100 µs apart). The retry powers up again with an extra LDO toggle (LDO on, 250 µs, LDO off, 200 µs, LDO on, 500 µs)
-before ENABLE. The LP and 8226 variants use a different power-up order (unverified: not read in detail).
+before ENABLE.
 
-The 28 nm-8960 PLL (APQ8064) uses a 27 MHz reference, VCO 600 to 1200 MHz and a pre-divider ratio of 27; its sequence was not read
-in detail (unverified).
+Software reset (all variants): TEST_CFG = PLL_SW_RESET (bit 0), wait 1 µs, TEST_CFG = 0, wait 1 µs. GLB_CFG bits: PLL_PWRDN_B 0,
+PLL_LDO_PWRDN_B 1, PLL_PWRGEN_PWRDN_B 2, PLL_ENABLE 3. Lock status: PLL STATUS bit 0 (PLL_RDY). Unprepare: GLB_CFG = 0.
+
+8226 variant (MSM8226), up to seven attempts: software reset; CAL_CFG1 = 0x34; GLB_CFG = PWRDN_B, wait 200 µs; add PWRGEN_PWRDN_B,
+wait 200 µs; add LDO_PWRDN_B and ENABLE together, wait 600 µs. Each attempt: LKDET_CFG2 = 0x0d, then 0x0c, wait 100 µs, 0x0d;
+poll PLL_RDY 5 times 100 µs apart. On failure: software reset, PWRGEN_CFG = 0, wait 50 µs, GLB_CFG = PWRDN_B | PWRGEN_PWRDN_B,
+wait 100 µs, add LDO_PWRDN_B | ENABLE, wait 600 µs, and try again.
+
+LP variant (MSM8916 class "28 nm LP", MSM8937), one attempt: software reset; CAL_CFG1 = 0x34, wait 500 ns; GLB_CFG = PWRDN_B,
+500 ns; add PWRGEN_PWRDN_B, 500 ns; add LDO_PWRDN_B | ENABLE, 500 ns; LKDET_CFG2 = 0x04, 500 ns, 0x05, wait 512 µs; poll
+PLL_RDY 10 times 50 µs apart. (The LP variant also waits 1 ms instead of 1 µs in the write order above.)
+
+Divider tree (28 nm): VCO -> analog post-divider POSTDIV1_CFG [3:0] (value + 1, 1..16, propagates) -> fixed /2 =
+`indirect_path_div2`; byte mux VREG_CFG bit 1 selects the VCO (0) or `indirect_path_div2` (1), then a fixed /4 gives the byte
+clock (so byte = VCO / 4 directly, or VCO / (2 * postdiv1) / 4); pixel clock = VCO / (POSTDIV3_CFG [7:0] + 1), not propagating.
+Divider choice follows the rules of 2.1.
+
+#### 2.4.1 28 nm-8960 PLL (APQ8064, MSM8960)
+
+Reference 27 MHz (PXO), VCO 600 to 1200 MHz, fixed reference pre-divider 27 (so the comparison frequency is 1 MHz).
+
+1. Set rate: `fb = (vco / 10) * 27 / (27 MHz / 10) / 2 - 1`; PLL_CTRL_1 = `fb & 0xff`; PLL_CTRL_2 |= `(fb >> 8) & 0x07`;
+   PLL_CTRL_3 |= `27 - 1` (6-bit reference divider); PLL_CTRL_6 = 0x0f; PLL_CTRL_8 |= `0x7 << 4`. (Linux ORs into CTRL_2, CTRL_3
+   and CTRL_8 without clearing the field first.) Read back: `vco = 27 MHz / (CTRL_3[5:0] + 1) * ((CTRL_2[2:0] << 8 | CTRL_1) + 1)
+   * 2` when PLL_CTRL_0.ENABLE is set.
+2. Byte divider PLL_CTRL_9 [7:0] (value + 1) chosen from the byte rate: with bit rate `8 * byte` below 125 Mb/s the VCO factor is
+   64, below 250 Mb/s 32, below 600 Mb/s 16, otherwise 8; VCO = byte * factor, CTRL_9 |= `factor - 1`.
+3. Prepare: bit divider = (CTRL_9 + 1) / 8; PLL_CTRL_8 [3:0] = `bit_div - 1`; PLL_CTRL_0 = ENABLE; poll PLL_RDY register bit 0 up
+   to 1000 times, 100 µs apart.
+4. Pixel (DSI) clock: VCO / (PLL_CTRL_10 [7:0] + 1).
+5. Unprepare: PLL_CTRL_0 = 0. Power-collapse state: save CTRL_8, CTRL_9, CTRL_10 and the VCO rate; restore by set rate then
+   writing them back.
+
+### 2.5 20 nm PLL (MSM8994; downstream SRC1 `pll/dsi_pll_20nm.c`, `pll/dsi_20nm_pll_util.c`)
+
+Linux has a 20 nm DSI PHY but no driver for its PLL; the values below are from the downstream driver. Reference 19.2 MHz, VCO
+300 MHz to 1.5 GHz. Register offsets (PLL block): SYS_CLK_CTRL 0x000, PLL_VCOTAIL_EN 0x004, CMN_MODE 0x008, IE_TRIM 0x00c, IP_TRIM
+0x010, PLL_CNTRL 0x014, PLL_PHSEL_CONTROL 0x018, IPTAT_TRIM_VCCA_TX_SEL 0x01c, PLL_IP_SETI 0x024, PLL_BKG_KVCO_CAL_EN 0x02c,
+BIAS_EN_CLKBUFLR_EN 0x030, PLL_CP_SETI 0x034, PLL_IP_SETP 0x038, PLL_CP_SETP 0x03c, SYSCLK_EN_SEL_TXBAND 0x048, RESETSM_CNTRL
+0x04c, RESETSM_CNTRL2 0x050, RESETSM_CNTRL3 0x054, DIV_REF1/2 0x060/0x064, KVCO_COUNT1 0x068, KVCO_CAL_CNTRL 0x070, KVCO_CODE
+0x074, VREF_CFG3 0x080, PLLLOCK_CMP1/2/3 0x090/0x094/0x098, PLLLOCK_CMP_EN 0x09c, PLL_VCO_TUNE 0x0a8, DEC_START1 0x0ac,
+SSC_EN_CENTER 0x0b4, FAUX_EN 0x0fc, DIV_FRAC_START1/2/3 0x100/0x104/0x108, DEC_START2 0x10c, PLL_RXTXEPCLK_EN 0x110, PLL_CRCTRL
+0x114, LOW_POWER_RO_CONTROL 0x13c, POST_DIVIDER_CONTROL 0x140, HR_OCLK2_DIVIDER 0x144, HR_OCLK3_DIVIDER 0x148, RESET_SM 0x150,
+CORE_VCO_TUNE 0x160, CORE_KVCO_CODE 0x168.
+
+Divider tree: VCO -> mux (POST_DIVIDER_CONTROL bit 5: 0 direct, 1 indirect; bit 7 is set with every mux write) whose indirect
+input is VCO / N (POST_DIVIDER_CONTROL [3:0], 1..15) / 2 -> HR_OCLK2 divider fixed at 4 (register = 3) -> /2 = byte clock. Pixel:
+VCO -> HR_OCLK3 divider (register = div - 1, 1..255) -> /2 = pixel clock.
+
+Rate values (integer arithmetic, `m = 2^20`):
+
+```
+x          = vco * m / (2 * 19.2 MHz)
+dec        = x / m;                frac = x mod m
+DEC_START1 = (dec & 0x7f) | 0x80;  DEC_START2 = ((dec >> 7) & 1) | 0x02
+DIV_FRAC_START1 = (frac & 0x7f) | 0x80;  START2 = ((frac >> 7) & 0x7f) | 0x80;  START3 = ((frac >> 14) & 0x3f) | 0x40
+cmp        = x * 2 * 1024 / (10 * m) - 1     -> PLLLOCK_CMP1/2/3 = bytes 0, 1, 2;  PLLLOCK_CMP_EN = 0x01
+read back: vco = 2 * 19.2 MHz * dec + 2 * 19.2 MHz * frac / m
+```
+
+Enable sequence (bonded mode also programs the second PLL's common block 1 first, and powers it down again after locking):
+
+1. Common block 1: PLL_VCOTAIL_EN = 0x82, BIAS_EN_CLKBUFLR_EN = 0x2a then 0x2b, RESETSM_CNTRL3 = 0x02.
+2. Common block 2: SYS_CLK_CTRL 0x40, IE_TRIM 0x0f, IP_TRIM 0x0f, PLL_PHSEL_CONTROL 0x08, IPTAT_TRIM_VCCA_TX_SEL 0x0e,
+   PLL_BKG_KVCO_CAL_EN 0x08, SYSCLK_EN_SEL_TXBAND 0x4a, DIV_REF1 0x00, DIV_REF2 0x01, PLL_CNTRL 0x07, KVCO_CAL_CNTRL 0x1f,
+   KVCO_COUNT1 0x8a, VREF_CFG3 0x10, SSC_EN_CENTER 0x00, FAUX_EN 0x0c, PLL_RXTXEPCLK_EN 0x0a, LOW_POWER_RO_CONTROL 0x0f, CMN_MODE
+   0x00.
+3. Loop bandwidth: PLL_IP_SETI 0x03, PLL_CP_SETI 0x3f, PLL_IP_SETP 0x03, PLL_CP_SETP 0x1f, PLL_CRCTRL 0x77.
+4. Rate registers as above.
+5. First lock at this rate: RESETSM_CNTRL = 0x24, RESETSM_CNTRL2 = 0x07; start the VCO (PLL_VCOTAIL_EN = 0x03, RESETSM_CNTRL3 =
+   0x02, wait 10 µs, RESETSM_CNTRL3 = 0x03); poll RESET_SM bit 5, then bit 6, each every 1 ms for up to 15 ms. On success save
+   the calibration results CORE_KVCO_CODE and CORE_VCO_TUNE.
+6. Re-lock at a rate that already locked once: write KVCO_CODE = `(saved_kvco & 0x3f) | 0x20` and PLL_VCO_TUNE = `(saved_tune &
+   0x7f) | 0x80` (override with the saved codes), bypass calibration (RESETSM_CNTRL = 0xac, PLL_BKG_KVCO_CAL_EN = 0x28), start the
+   VCO and poll as in step 5.
+7. Disable: PLL_VCOTAIL_EN = 0x02, RESETSM_CNTRL3 = 0x06; then power down: SYS_CLK_CTRL = 0x00, CMN_MODE = 0x01,
+   PLL_VCOTAIL_EN = 0x82, BIAS_EN_CLKBUFLR_EN = 0x02.
 
 ## 3. HDMI 8996-family PLL (MSM8996, also used as the model for 8998)
 

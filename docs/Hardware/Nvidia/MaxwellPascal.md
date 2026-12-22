@@ -53,7 +53,12 @@ on the SoC (see [Tegra.md](Tegra.md)).
 | 0x138 | GP108 | Pascal | 6.1 | GeForce GT 1030, MX150 |
 | 0x13b | GP10B | Pascal (Tegra X2) | 6.2 | Tegra X2 (Parker) SoC GPU |
 
-The product column is informational; the product-to-chip mapping is not stated in the sources (unverified).
+The product column is informational. The product-to-chip mapping follows the PCI ID database (`/usr/share/misc/pci.ids`, version
+2025.06.09, whose device entries name the chip, e.g. "GP106 [GeForce GTX 1060 6GB]") and the device-ID ranges per chip in envytools
+`docs/hw/pciid.rst`; they agree wherever both cover an ID listed in [MaxwellPascal.PciIds.md](MaxwellPascal.PciIds.md) (11 IDs,
+mostly GM200, are covered only by pci.ids). One product name can span
+two chips: the GTX 1060 exists as GP104 (0x1b83/0x1b84) and as GP106 (0x1c02/0x1c03); pci.ids also lists a Kepler GTX 750 Ti (GK106
+0x11c7), a Kepler GTX 860M (GK104M 0x119a) and a GM206 "GTX 750 v2" (0x1407). The chip is always taken from PMC_BOOT_0.
 
 ### 1.2 Identification registers
 
@@ -160,8 +165,35 @@ Mesa:
 - NVK: `src/nouveau/vulkan/nvk_physical_device.c`, `nvk_cmd_dispatch.c`, `nvk_cmd_draw.c`, `nvk_mme.c`, `nvk_image_view.c`,
   `nvk_sampler.c`.
 
-Firmware file names are from the `MODULE_FIRMWARE` lists of the files above; the files themselves (linux-firmware `nvidia/`) were
-not available and their content beyond the documented headers was not inspected.
+Firmware file names are from the `MODULE_FIRMWARE` lists of the files above. The linux-firmware tree (`nvidia/gm200` ..
+`nvidia/gp10b`) was inspected only as data: file sizes, signature sizes and the address/value records of the `gr/sw_*.bin` lists
+were read with a parsing script; no image was executed or loaded.
+
+Other reference trees (all read only; where they disagree with nouveau both are given and the text says which one mainline
+follows):
+
+- nvgpu, NVIDIA's own driver for Tegra GPUs which also contains the GP106 discrete GPU (`drivers/gpu/nvgpu/`): register headers
+  `include/nvgpu/hw/{gm20b,gp10b,gp106,gv100}/hw_*.h`; `gk20a/fifo_gk20a.c` (RAMFC), `gk20a/gr_gk20a.c` (SM numbering, sw_ctx
+  loading), `gp10b/gr_gp10b.c` (preemption), `common/priv_ring/priv_ring_gm20b.c` and `priv_ring_gp10b.c`, `common/mc/mc_gm20b.c`,
+  `common/fb/fb_gm20b.c`, `fb_gp106.c`, `common/ltc/ltc_gm20b.c`, `ltc_gp10b.c`, `common/therm/therm_gm20b.c`, `therm_gp10b.c`,
+  `common/vbios/bios.c`, `gp106/bios_gp106.c`, `gp106/mclk_gp106.c`, `gp106/acr_gp106.c`, `gp106/clk_gp106.c`,
+  `include/nvgpu/bios.h`, `include/nvgpu/falcon.h`, `include/nvgpu/acr/acr_lsfm.h`, `acr_flcnbl.h`, `common/mm/gmmu` users in
+  `gk20a/mm_gk20a.c` and `gp10b/mm_gp10b.c`.
+- NVIDIA open-gpu-kernel-modules 570.144: UVM hardware references `kernel-open/nvidia-uvm/hwref/maxwell/gm107/dev_mmu.h`,
+  `hwref/pascal/gp100/dev_mmu.h`, `dev_fault.h`, `dev_fb.h`, `clb069.h`; published `src/common/inc/swref/published/pascal/gp100/`
+  `dev_ram.h` and `dev_ctxsw_prog.h`. The published `pascal/gp100/dev_pmc.h` is not in the 570.144 tree; it is in the current
+  open-gpu-kernel-modules checkout (`nvidia-open-gpu-kernel-modules/src/common/inc/swref/published/pascal/gp100/dev_pmc.h`), as are
+  the NVSwitch LR10 priv-ring headers `published/nvswitch/lr10/dev_pri_ringmaster.h` used for the ring master (5.4). There is no
+  published Maxwell `dev_pmc.h`.
+- nvgpu `include/nvgpu/hw/gk20a/hw_pri_ringstation_fbp_gk20a.h` (FBP station MASTER_CONFIG), `hw_ram_gk20a.h` and `hw_fifo_gk20a.h`
+  (RAMFC word 63, PFIFO timeslice copies), and `common/clock_gating/gm20b_gating_reglist.c`, `gp10b_gating_reglist.c` (priv-ring
+  SLCG).
+- open-gpu-doc `manuals/volta/gv100/dev_pbdma.ref.txt` (PBDMA ACQUIRE and TIMEOUT fields and units, METHOD0 fields), used by
+  analogy where the Maxwell/Pascal headers give no unit.
+- NVIDIA open-gpu-doc: `pascal/gp100-fbpa.txt`, `pascal/gp100-msi-intr.txt`, `classes/3d/README.txt` (class per chip),
+  `classes/3d/cl*tex.h`, `classes/compute/cl*qmd.h`, `manuals/volta/gv100/dev_top.ref.txt`.
+- envytools `docs/hw/pciid.rst` (device-ID ranges per chip).
+- The PCI ID database `/usr/share/misc/pci.ids` (version 2025.06.09) on the documentation host.
 
 ## 3. Hardware overview
 
@@ -247,7 +279,16 @@ names them.
 | 0x000200 | PMC_ENABLE | RW | Unit enable (reset release) bits. Write 0xffffffff at init. Change one unit with read-modify-write, then read the register back |
 | 0x000204 | PMC_PBDMA_ENABLE | RW | One bit per PBDMA |
 | 0x00020c | PMC_ELPG_ENABLE (GP10B) | RW | GP10B writes 0xffffffff at init to take every unit out of ELPG |
-| 0x000640 + 4*leaf | PMC_INTR_MASK(leaf) | RW | GM107..GM206, GM20B: per-bit allow mask (set bit = allowed) |
+| 0x000640 + 4*leaf | PMC_INTR_MASK(leaf) | RW | GM107..GM206, GM20B: per-bit allow mask (set bit = allowed). NVIDIA calls it INTR_IMSK and lists it as removed on Pascal |
+| 0x000120 + 4*leaf | PMC_INTR_MODE(leaf) | RO | Pascal: per bit, 0 = level-triggered, 1 = edge-triggered |
+| 0x0001a0 + 4*leaf | PMC_INTR_SW(leaf) | RW | Pascal: software-triggered interrupts (bit 31 of the leaf is SW) |
+| 0x00017c / 0x0001c0 | PMC_INTR_LTC | RO | One bit per LTC with a pending interrupt: 0x17c before Pascal, 0x1c0 on Pascal |
+| 0x000180 / 0x0001d0 | PMC_INTR_FBPA | RO | One bit per FBPA with a pending interrupt: 0x180 before Pascal (where Pascal puts INTR_EN_CLEAR), 0x1d0 on Pascal |
+
+The Pascal changes are documented by NVIDIA in `open-gpu-doc/pascal/gp100-msi-intr.txt` (and the published `pascal/gp100/dev_pmc.h`
+of open-gpu-kernel-modules): PMC_INTR becomes read-only, PMC_INTR_EN becomes a read-only view of the enables (writes go to
+EN_SET/EN_CLEAR), PMC_INTR(2) at 0x108 is gone, and INTR_READ (0x160), INTR_IMSK (0x640), INTR_LTC (0x17c) and INTR_FBPA (0x180)
+no longer exist; the move to EN_SET/EN_CLEAR is for MSI-X.
 
 Interrupt bits of PMC_INTR. Every source below is taken on leaf 0 (the stall tree, 0x000100); nouveau also arms leaf 1
 (0x000104, the non-stall tree, same bit numbering) on all these chips, where engines raise their non-stall (semaphore/notify)
@@ -266,7 +307,7 @@ interrupts. The "Source" column gives the unit that owns the bit:
 | 0x01000000 | PMU |
 | 0x02000000 | LTC |
 | 0x04000000 | DISP |
-| 0x08002000 | PFB (two bits) |
+| 0x08002000 | PFB (two bits). NVIDIA's Pascal table names bit 13 (0x2000) PFB, and nvgpu `hw_mc_gp10b.h` names 0x2000 PFB as well; bit 27 (0x08000000) is not named by any source (19) |
 | 0x10000000 | PBUS |
 | 0x40000000 | PRIVRING |
 
@@ -275,7 +316,11 @@ back after the hold-off write); per-source enables are read-modify-write sets/cl
 writing 0xffffffff to 0x000180 + 4*leaf, and re-arm by writing the leaf's full allowed mask to 0x000160 + 4*leaf.
 
 For engines that PTOP lists (GR, CE, NVDEC, NVENC, SEC2), the interrupt bit and the reset bit are taken from PTOP (5.3); the masks
-above are the union that nouveau enables. PMC_ENABLE bits for fixed units: 0x00000100 PFIFO, 0x00002000 PMU, 0x00001000 GR (on
+above are the union that nouveau enables. NVIDIA's `gp100-msi-intr.txt` gives the fixed Pascal assignment, which PTOP should
+match: 1 NVENC1, 2 CE5, 4 NVENC2, 5 CE0, 6 CE1, 7 CE2 (GR copy), 8 PFIFO, 9 replayable fault, 10 CE3, 11 CE4, 12 PGRAPH, 13 PFB,
+15 SEC (SEC2), 16 NVENC0, 17 NVDEC, 18 THERMAL, 20 PTIMER, 24 PMU, 25 LTC, 31 SW. So the second dedicated bit in nouveau's Pascal
+mask (bit 15) is SEC2. The other bits nouveau enables (21 GPIO/I2C, 26 DISP, 28 PBUS, 30 PRIVRING; the last two also in nvgpu
+`hw_mc_gm20b.h`) keep their pre-Pascal places, as the document says legacy units do. PMC_ENABLE bits for fixed units: 0x00000100 PFIFO, 0x00002000 PMU, 0x00001000 GR (on
 GP107/GP108, used by the reset work-around in 16).
 
 ### 5.2 PBUS and BAR binding
@@ -310,30 +355,42 @@ Engine types seen on these chips:
 | 0x01, 0x02, 0x03 | CE0, CE1, CE2 (Maxwell numbering) |
 | 0x0d | SEC2 (GP102..GP108) |
 | 0x0e | NVENC (instance from the DATA word) |
-| 0x0f | NVENC instance 1 (fixed instance; nouveau decodes it, the chips that report it are unverified) |
+| 0x0f | NVENC instance 1 (fixed instance; NVIDIA's GV100 manual `dev_top.ref.txt` names type 14 NVENC0 and 15 NVENC1. Which of these chips report 15 rather than 14 with an instance number is not stated, see the hardware-test list in 19) |
 | 0x10 | NVDEC (instance from the DATA word) |
 | 0x13 | CE with instance from the DATA word (Pascal) |
 
 Other types that nouveau's decoder knows but that belong to other generations or are not expected here: 0x08 MSPDEC, 0x09 MSPPP,
-0x0a MSVLD, 0x0b MSENC, 0x0c VIC, 0x12 IOCTRL (NVLink, GP100 only, unverified), 0x14 GSP, 0x15 NVJPG. Any other type is ignored.
+0x0a MSVLD, 0x0b MSENC, 0x0c VIC, 0x12 IOCTRL (the NVLink controller; the type number is confirmed by NVIDIA's GV100
+`dev_top.ref.txt` and nvgpu `hw_top_gv100.h`, but no source lists GP100's PTOP content, so whether GP100 reports it is a hardware
+test), 0x14 GSP, 0x15 NVJPG. Any other type is ignored.
 
-The falcon base for SEC2 and NVDEC on these chips is the DATA word's address field. Fixed addresses are not used by nouveau for
-these chips; the commonly quoted SEC2 base of 0x087000 on GP10x is listed by [Falcon.md](Falcon.md) as coming from PTOP.
+The falcon base for SEC2 and NVDEC on these chips is the DATA word's address field. nouveau uses no fixed addresses for these
+chips. NVIDIA's nvgpu driver does: `include/nvgpu/falcon.h` fixes the falcon bases at PMU 0x10a000, SEC2 0x087000, NVDEC 0x084000,
+FECS 0x409000 and GPCCS 0x41a000 (the macros carry the 'PWR' and 'SEC' names), and `hw_psec_gp106.h` lists the GP106 SEC2 falcon
+registers from 0x087000 (IRQSSET) with CPUCTL at 0x087100 and the CPUCTL alias at 0x087130, i.e. the generic falcon layout of
+[Falcon.md](Falcon.md) at base 0x087000. A driver should still take the PTOP value and treat these as the expected result.
 
 ### 5.4 Privring (PRI ring)
 
 | Offset | Description |
 |---|---|
-| 0x120058, 0x12005c | Interrupt status (master); bits 2:0 of 0x120058 non-zero on GK20A/GM20B means the ring is down |
-| 0x12004c | Ring command. Write 2 to acknowledge interrupts (bits 5:0 must read back 0 within 2 s); write 4 to enumerate the ring (start-up) |
-| 0x12006c | Number of active FBPs (GM200+: also used as the LTC count and ROP count) |
-| 0x120070, 0x120074, 0x120078 | Counts of HUB, FBP (GM107 ROP count), GPC stations |
-| 0x1200a8 | GP10B: write 0 at init |
+| 0x120048 | Ring command data (nvgpu `hw_pri_ringmaster_gm20b.h`) |
+| 0x12004c | Ring command, bits 5:0 (reads 0 = no command pending). nvgpu names 1 start ring, 2 acknowledge interrupt, 3 enumerate stations. Write 2 to acknowledge interrupts (bits 5:0 must read back 0; nouveau waits up to 2 s, nvgpu polls 100 times 20 us); nouveau and nvgpu both write 4 at start-up. NVIDIA's published ring-master header for the NVSwitch LR10 (`swref/published/nvswitch/lr10/dev_pri_ringmaster.h`, the same ring master at the same offsets) names 4 ENUMERATE_AND_START_RING and 5 NO_TAG_ENUMERATE_AND_START_RING, gives bits 9:6 as the broadcast group of an enumerate (0 all, 1 GPC, 2 FBP, 3 SYS, 4 ROP/L2) and the start-ring seed in bits 7:0 of 0x120048 (reset 0x53). No GPU header names value 4; the LR10 meaning is applied by analogy |
+| 0x120050 | Start results: bit 0 = connectivity passed (nvgpu) |
+| 0x120058, 0x12005c | Interrupt status 0 and 1 (master). Status 0: bit 0 ring start connectivity fault, bit 1 disconnect fault, bit 2 overflow fault, bit 8 global write error on the SYS station; status 1 has one bit per GPC station (nvgpu). Bits 2:0 of 0x120058 non-zero on GK20A/GM20B means the ring is down |
+| 0x120060 | Global control: bit 0 ring reset asserted (nvgpu) |
+| 0x12006c | Number of active FBPs (GM200+: also used as the LTC count and ROP count); nvgpu names it ENUM_LTC, count in bits 4:0 |
+| 0x120070, 0x120074, 0x120078 | Counts of HUB, FBP (GM107 ROP count), GPC stations (nvgpu: ENUM_FBP 0x120074 and ENUM_GPC 0x120078, count in bits 4:0) |
+| 0x1200a8 | Ring master CG1 (clock gating; name and field from NVIDIA's LR10 `dev_pri_ringmaster.h`): bit 0 SLCG, 0 = second-level clock gating enabled (the production value), 1 = disabled (the reset value). nvgpu writes 0 there on GM20B, GP10B and GP106 as its whole "priv ring SLCG" list (`common/clock_gating/gm20b_gating_reglist.c`, `gp10b_gating_reglist.c`, `gp106_gating_reglist.c`) just before it starts the ring; nouveau's GP10B write of 0 is the same setting |
 | 0x122120 + 0x800*i | HUB station i: error address (+0), data (+4), status (+8) |
 | 0x124120 + 0x800*i | ROP/FBP station i: same three words |
 | 0x128120 + 0x800*i | GPC station i: same three words |
-| 0x122204 | Write 2 during ring start-up (read back) |
-| 0x137250 | GK20A/GM20B: bits 5:0 = 0 at ring start-up |
+| 0x122204 | SYS station DECODE_CONFIG (nvgpu). Field RING in bits 2:0; nvgpu names only its value 1, "drop on ring not started" (requests are dropped until the ring has started). Both drivers write 2 during start-up and read it back; the name of value 2 is not given |
+| 0x122300 + 4*i | SYS station MASTER_CONFIG(i) (nvgpu); 0x122354 is i = 0x15 |
+| 0x124300 + 4*i | FBP station MASTER_CONFIG(i), 64 entries (nvgpu `hw_pri_ringstation_fbp_gk20a.h`, the only FBP-station header in nvgpu): bits 17:0 timeout (reset 0x64), bits 22:20 setup clocks, bits 26:24 wait clocks, bits 29:27 hold clocks, bit 30 floorswept action (0 error, 1 soldier on), bit 31 reset action (0 error, 1 soldier on). 0x124320 is i = 8. The header is GK20A's; GM20B's SYS and GPC stations keep the same offsets, so the FBP layout is taken to be unchanged |
+| 0x128300 + 4*i | GPC station MASTER_CONFIG(i) (nvgpu); 0x128328 is i = 0x0a |
+| 0x137250 | GK20A/GM20B: TRIM_SYS_GPC2CLK_OUT (nvgpu `hw_trim_gm20b.h`): bits 5:0 bypass divider, bits 13:8 VCO divider, bit 31 SDIV14. Ring start-up clears bits 5:0 (bypass divider) |
+| 0x009080 | PTIMER PRI_TIMEOUT (nvgpu `hw_timer_gp10b.h`): bits 23:0 period, bit 31 enable. 0x009084/0x009088 save the address/data of a timed-out access (save 0: bit 1 write, bits 23:2 address >> 2, bit 31 FECS target), 0x00908c FECS error code |
 
 GM107 (GK104 scheme) start-up writes (each a masked write with mask 0x0003ffff, i.e. bits 17:0 replaced): 0x122318 = 0x1000,
 0x12231c = 0x200, 0x122310 = 0x800, 0x122348 = 0x100, 0x1223b0 = 0xfff, 0x122348 = 0x200, 0x122358 = 0x2880. GM200..GP108 do no
@@ -347,20 +404,22 @@ start-up writes (the ring is set up by the VBIOS devinit). GM20B and GP10B: see 
 | 0x100804 | LTC config (GM200+) | RO | Copied into GR 0x41833c |
 | 0x100c10 | SYSMEM_FLUSH_PAGE | RW | Address >> 8 of a 4 KiB system page used by the flush logic |
 | 0x100c14 | bit 18: address remapper enable (GP100+; nouveau clears it) | RW | |
-| 0x100c80 | MMU_CTRL | RW | bit 0: big page size select on GF100/GM107 (1 = 64 KiB, 0 = 128 KiB); GM200+: bits 12:11 and bit 0 (see 9.1); bits 23:16 free invalidate slots; bit 15 invalidate queue not full; bit 12 (GM107): compression tag width (1 = 16-bit) |
+| 0x100c80 | MMU_CTRL | RW | bit 0: big page size select on GF100/GM107 (1 = 64 KiB, 0 = 128 KiB); GM200+: bits 12:11 and bit 0 (see 9.1); bits 23:16 free invalidate slots; bit 15 invalidate queue not full; bit 12 (GM107): compression tag width (1 = 16-bit). nvgpu `hw_fb_gm20b.h` names bit 11 USE_PDB_BIG_PAGE_SIZE and bit 12 USE_FULL_COMP_TAG_LINE (one comptag line covers a full 128 KiB and the top tag bit selects its 64 KiB half, see 9.2), bit 15 PRI FIFO empty, bits 23:16 PRI FIFO space |
 | 0x100cb8 | MMU_INVALIDATE_PDB | W | Page directory to invalidate: bits 1:0 aperture (0 VRAM, 2 coherent sysmem, 3 non-coherent sysmem), bits 31:4 = PDB address >> 12 |
-| 0x100cbc | MMU_INVALIDATE | W | bit 31 trigger; bit 0 PAGE_ALL; bit 1 ALL_PDB; bit 2 HUB_ONLY |
-| 0x100cc4 | MMU debug control | RW | GM200+: bits 18:17 = min(debug buffer size >> 16, 2) |
-| 0x100cc8 | MMU_DEBUG_WR | RW | Debug write buffer address >> 8 |
-| 0x100ccc | MMU_DEBUG_RD | RW | Debug read buffer address >> 8 |
-| 0x100cd0 | VPR control (GP102+) | RW | Write 2, then bit 4 set = VPR locked (needs the scrubber, 7.6) |
-| 0x100cd4 | WPR info select/data | RW | Write 2 then read: WPR start = (value & 0xffffff00) << 8. Write 3 then read: WPR end = ((value & 0xffffff00) << 8) + 0x20000 |
+| 0x100cbc | MMU_INVALIDATE | W | bit 31 trigger; bit 0 PAGE_ALL; bit 1 ALL_PDB; bit 2 HUB_ONLY. Pascal adds (nvgpu `hw_fb_gp106.h`, UVM `hwref/pascal/gp100/dev_fb.h`): bits 5:3 replay (0 none, 1 start, 2 start and acknowledge all, 3 cancel targeted, 4 cancel global), bit 6 system membar, bits 8:7 acknowledge (0 none, 1 globally, 2 intranode), bits 14:9 cancel client ID, bits 19:15 cancel GPC ID, bit 20 cancel client type (0 GPC, 1 hub), bits 26:24 cache level (0 all, 1 PTE only, 2..7 up to PDE0..PDE5) |
+| 0x100cc4 | MMU debug control | RW | GM200+: bits 18:17 = min(debug buffer size >> 16, 2); bit 16 debug mode enabled (nvgpu) |
+| 0x100cc8 | MMU_DEBUG_WR | RW | Debug write buffer address >> 8. nvgpu field names: bits 1:0 aperture, bit 2 volatile, bits 31:4 address >> 12 |
+| 0x100ccc | MMU_DEBUG_RD | RW | Debug read buffer address >> 8; same fields as MMU_DEBUG_WR |
+| 0x100cd0 | VPR control (GP102+) | RW | Write 2, then bit 4 set = VPR locked (needs the scrubber, 7.6). On GM20B nvgpu names this register VPR_INFO: bits 1:0 index (0 address low, 1 address high, 2 CYA low, 3 CYA high), bit 2 fetch |
+| 0x100cd4 | WPR info select/data | RW | Write 2 then read: WPR start = (value & 0xffffff00) << 8. Write 3 then read: WPR end = ((value & 0xffffff00) << 8) + 0x20000. nvgpu (`hw_fb_gm20b.h`) names the index values 0 allow-read mask, 1 allow-write mask, 2 WPR1 low, 3 WPR1 high, 4 WPR2 low, 5 WPR2 high, so nouveau's 2/3 read WPR1 |
 | 0x100ce0 | VRAM size (GP102+) | RO | bits 9:4 lmag, bits 3:0 lsca: size = lmag << (lsca + 20) bytes; if bit 30 is set, size = size * 15 / 16 |
 | 0x100ce4 | GM20B secure bypass | RW | Write 0xffffffff when secure boot is not used (7.3) |
 | 0x100cec | MMU_INVALIDATE_PDB_HI (GP100+) | W | Upper 32 bits of the PDB invalidate word |
-| 0x1fac80, 0x1facc4, 0x1facc8, 0x1faccc | GP100 only | RW | Copies of 0x100c80/0x100cc4/0x100cc8/0x100ccc written at init; meaning unknown (unverified) |
-| 0x10ecc0 | GP100 RAM init | W | Written 0xffffffff after the RAM scripts; meaning unknown (unverified) |
-| 0x9a065c, 0x9a0584, 0x9a0160 | GP100 FBPA | RW | Used by the GP100 RAM init (7.4); meaning unknown (unverified) |
+| 0x1fac80, 0x1facc4, 0x1facc8, 0x1faccc | GP100 only | RW | NVLink high-speed hub MMU copies of 0x100c80/0x100cc4/0x100cc8/0x100ccc (nvgpu `hw_fb_gv100.h` HSMMU_PRI_MMU_CTRL, HSMMU_PRI_MMU_DEBUG_CTRL; 7.4 step 8) |
+| 0x10ecc0 | GP100 RAM init | W | Written 0xffffffff after the RAM scripts; no source names it (19) |
+| 0x9a065c | GP100 FBPA broadcast FBIO_DELAY | RW | bits 3:0 active shadow register set, bits 7:4 shadow set that register writes go to (nvgpu `hw_fb_gp106.h`; 7.4) |
+| 0x9a08e0 | FBIO_CMD_DELAY (GP106 in nvgpu) | RW | Same layout as FBIO_DELAY, for the memory command scripts |
+| 0x9a0584, 0x9a0160 | GP100 FBPA broadcast | RW | Written at the end of the GP100 RAM init (7.4); no source names them (19) |
 
 VRAM partitions:
 
@@ -389,11 +448,13 @@ LTC c, slice s registers are at 0x140000 + 0x2000*c + 0x200*s; broadcast registe
 | 0x17e000 | GP10B: number of LTCs |
 | 0x17e204 | GP102+: ZBC stencil value for the index selected in 0x17e338 |
 | 0x17e264 | bit 1: 128 KiB big pages (GM107; set when 0x100c80 bit 0 is 0) |
-| 0x17e26c | CBC control: bit 2 = clear the range given by 0x17e270/0x17e274 |
-| 0x17e270, 0x17e274 | First and last compression tag line for the clear |
-| 0x17e278 | Compression tag base (tag RAM address / (LTC count * 0x800), see 9.3) |
+| 0x17e26c | CBC control (CTRL1): bit 0 clean, bit 1 invalidate, bit 2 clear the range given by 0x17e270/0x17e274. Each bit stays set while the operation runs; poll the per-slice copy at 0x14046c + 0x2000*c + 0x200*s (nvgpu `hw_ltc_gp10b.h`) |
+| 0x17e270, 0x17e274 | First and last compression tag line for the clear (CTRL2/CTRL3, 18-bit fields; the largest line is 0x3ffff) |
+| 0x17e278 | Compression tag base (tag RAM address / (LTC count * 0x800), rounded up, see 9.3) |
 | 0x17e27c | Number of LTCs (GM107, GP10B) |
-| 0x17e280 | bits 31:28 = slices per LTC |
+| 0x17e280 | CBC_PARAM: bits 15:0 comptags per cache line, bits 27:24 cache line size (512 << value bytes), bits 31:28 slices per LTC |
+| 0x17e3f4 | CBC_PARAM2 (Pascal, nvgpu): bits 15:0 GOBs per comptag line per slice |
+| 0x14058c | TSTG_INFO_1 of LTC 0 slice 0 (nvgpu): bits 15:0 slice size in KiB, bits 20:16 slices per LTC |
 | 0x17e338 | ZBC table index (bits 3:0) |
 | 0x17e33c..0x17e348 | ZBC colour value words 0..3 for the selected index |
 | 0x17e34c | ZBC depth value for the selected index |
@@ -413,9 +474,30 @@ Slice interrupt causes: 0x1 IDLE_ERROR_IQ, 0x2 IDLE_ERROR_CBC, 0x4 IDLE_ERROR_TS
 | 0x002a7c | GET index (written by software) |
 | 0x002a80 | PUT index (written by hardware) |
 
-The address is a BAR2 virtual address on GP100-family dGPUs and a physical (IOMMU) address on GP10B. Entries are 32 bytes; their
-layout on Pascal is not given by the sources (nouveau decodes the Volta layout only; see Open gaps). The interrupt is PMC bit
-0x200. nouveau exposes the buffer to user space as class MAXWELL_FAULT_BUFFER_A (0xB069) with arguments {entries, get, put}.
+The address is a BAR2 virtual address on GP100-family dGPUs and a physical (IOMMU) address on GP10B. The interrupt is PMC bit
+0x200 (REPLAYABLE_FAULT). nouveau exposes the buffer to user space as class MAXWELL_FAULT_BUFFER_A (0xB069) with arguments
+{entries, get, put}, and does not decode the Pascal entries itself (it decodes only the Volta layout).
+
+Entry layout (32 bytes, 8 dwords), from the class header `clb069.h` of NVIDIA's UVM driver (open-gpu-kernel-modules 570.144,
+`kernel-open/nvidia-uvm/`), with the field values from `hwref/pascal/gp100/dev_fault.h`:
+
+| Dword | Bits | Field |
+|---|---|---|
+| 0 | 9:8 | Instance block aperture: 0 VRAM, 2 coherent system memory, 3 non-coherent system memory |
+| 0 | 31:12 | Instance block address bits 31:12 |
+| 1 | 31:0 | Instance block address bits 63:32 |
+| 2, 3 | 31:0 | Faulting virtual address, low and high dword |
+| 4, 5 | 31:0 | Timestamp, low and high dword |
+| 6 | 31:0 | Reserved |
+| 7 | 4:0 | Fault type: 0 PDE, 1 PDE size, 2 PTE, 3 VA limit violation, 4 unbound instance block, 5 privilege violation, 6 read-only violation, 8 pitch mask violation, 9 work creation, 0xa unsupported aperture, 0xb compression failure, 0xc unsupported kind, 0xd region violation, 0xe poisoned, 0xf atomic violation (7 is not defined) |
+| 7 | 14:8 | Client ID (the GPC or hub client list of 14.3, chosen by bit 20) |
+| 7 | 18:16 | Access type: 0 read, 1 write, 2 atomic, 3 prefetch |
+| 7 | 20 | MMU client type: 0 GPC, 1 hub |
+| 7 | 28:24 | GPC ID |
+| 7 | 31 | Valid. Hardware sets it when it writes the entry; software clears it after consuming the entry |
+
+A replayable fault is resolved by fixing the page tables, then writing MMU_INVALIDATE (0x100cbc, 5.5) with a replay field of 1
+(start) to make the faulting units retry, or 3/4 (cancel targeted/global) to drop the faulting accesses.
 
 ### 5.8 PFIFO
 
@@ -460,7 +542,7 @@ PBDMA n registers (base 0x040000 + 0x2000*n):
 |---|---|
 | +0x108 | INTR_0 status (W1C), bits in 14.4 |
 | +0x10c | INTR_0 enable; init 0xfffffeff |
-| +0x12c | GK208+ (all chips here): write 0x000f4240 at init (timeout, unverified meaning) |
+| +0x12c | PBDMA_TIMEOUT (nvgpu `hw_pbdma_gk20a.h`, used by its shared GK20A/GM20B/GP10B FIFO code `gk20a/fifo_gk20a.c`): bits 31:0 period. nouveau writes 0x000f4240 (1,000,000) at init on GK208+; nvgpu sets the period to the maximum 0xffffffff. NVIDIA's GV100 manual (`open-gpu-doc/manuals/volta/gv100/dev_pbdma.ref.txt`, same offset and field) gives the unit as microseconds and lists what it bounds (PBDMA memory request/acknowledge/read-data timeouts and the PBDMA-to-latency-buffer connection); with that unit nouveau's value is 1 s. That the unit is the same on Maxwell/Pascal is an inference from the unchanged register |
 | +0x120 | bits 11:0 channel ID of the current channel |
 | +0x13c | mask 0x10000100 cleared at init |
 | +0x148 | INTR_1 (HCE) status; init write 0xffffffff |
@@ -574,10 +656,20 @@ GM200 and later (devinit on the PMU). The init scripts of these chips are only r
 1. Find BIT table 'I' (version 1, length at least 0x1c); without it the GPU cannot be posted. Find BIT table 'p' (version 2): the
    dword at its offset +0x00 points to a table with header {version u8, header size u8, entry size u8, entry count u8}; each entry
    has a type byte at +0 and a 32-bit image offset at +2. Find the entry of type 0x04 (DEVINIT application).
+   nvgpu (`common/vbios/bios.c`) reads the same table as the falcon ucode table, version 1: header {version, header size, entry
+   size, entry count, descriptor version, descriptor size}; entry {application id u8, target falcon id u8, descriptor pointer u32}.
+   Target 1 is the PMU; application 4 is DEVINIT and 1 is PRE_OS. On boards whose image has an expansion-ROM header in front of the
+   PCI image, nvgpu adds the expansion-ROM offset to the descriptor pointer.
 2. From that application record (image offset `d`) compute: `init_addr_pmu = rd32(d+0x08)`, `args_addr_pmu = rd32(d+0x0c)`;
    boot code at image offset `d+0x30`, loaded at PMU IMEM address `boot_pmu = rd32(d+0x10) + rd32(d+0x18)`, size `boot_size =
    rd32(d+0x1c) - rd32(d+0x18)`; main code at image offset `d+0x30+boot_size`, loaded at IMEM `boot_pmu + boot_size`, size
    `rd32(d+0x20)`; data at image offset `d+0x30+rd32(d+0x24)`, loaded at DMEM `rd32(d+0x28)`, size `rd32(d+0x2c)`.
+   nvgpu names the descriptor words (version 1, 0x30 bytes, `include/nvgpu/bios.h`): +0x00 stored size, +0x04 uncompressed size
+   (must equal the stored size), +0x08 virtual entry, +0x0c interface offset, +0x10 IMEM physical base, +0x14 IMEM load size, +0x18
+   IMEM virtual base, +0x1c IMEM secure base, +0x20 IMEM secure size, +0x24 DMEM offset, +0x28 DMEM physical base, +0x2c DMEM load
+   size. So nouveau's `args_addr_pmu` is the interface offset, its boot code is the non-secure part of the IMEM image and its main
+   code the secure part. When bit 0 of the first word is set the descriptor is version 2 instead (version in bits 15:8, size in bits
+   31:16), which adds alternate IMEM/DMEM load sizes; nvgpu handles both.
 3. Reset the PMU as in 8.7 step 1 (GM200..GM206 and GP100: PMC_ENABLE bit 0x2000 off then on; GP102..GP108: pulse falcon 0x3c0
    bit 0 instead) and wait for its memory scrub (0x10a10c bits 2:1 clear, 10 ms).
 4. Load the boot code non-secure and the main code secure. For a code block at IMEM address `a`: write 0x10a180 = 0x01000000 \|
@@ -588,8 +680,22 @@ GM200 and later (devinit on the PMU). The init scripts of these chips are only r
    P + k; read 0x10a1c4 = a DMEM address. Copy the BIT 'I' "init tables" (image offset = rd16('I'+0x14), length = rd16('I'+0x16))
    to the DMEM address of slot 0x08, and the "boot scripts" (rd16('I'+0x18), length rd16('I'+0x1a)) to the DMEM address of slot
    0x10 (both through 0x10a1c0 = 0x01000000 \| address, data to 0x10a1c4).
+   nvgpu (`common/vbios/bios.c`, `gp106/bios_gp106.c`) explains this indirection. At DMEM offset `dmem_offset + interface_offset`
+   lies an application interface table: header {version 1, header size, entry size, entry count}, entries {u32 id, u32 DMEM
+   offset}; the entry with id 1 points to the devinit engine interface. nouveau's "+0x08" reads the DMEM offset of the first entry,
+   which is the devinit entry in practice. nvgpu looks the id up instead, which is safer. The devinit engine interface has: +0x00
+   version (u16, must be 1), +0x02 size, +0x04 application version, +0x06 features, +0x08 tables physical base, +0x0c tables virtual
+   base, +0x10 script physical base, +0x14 script virtual base, +0x18 script virtual entry, +0x1c script size (u16), +0x1e memory
+   strap count (u8), then a reserved byte and the virtual bases of the memory information table, the empty script, the condition
+   tables, the I/O condition tables, the data arrays and the GPIO assignment table. So slot 0x08 is the DMEM address for the init
+   tables and slot 0x10 the DMEM address for the boot scripts. The BIT 'I' fields used are the devinit tables pointer (+0x14) and
+   size (+0x16) and the boot scripts pointer (+0x18) and size (+0x1a); the table also points to a PCIe settings script and the
+   NVLink configuration data.
 6. Run: 0x10a040 = 0x00005000, 0x10a104 = init_addr_pmu, 0x10a10c = 0, 0x10a100 = 2. Poll 0x10a040 until bit 0x2000 is set
-   (2 s).
+   (2 s). nvgpu (GP106) uses a different completion test: it waits until the falcon has halted (CPUCTL 0x10a100 bit 4) and
+   0x02240c bit 1 (devinit completed, the same bit as the posted check above) is set, polling every 100 us for up to 2 s, then
+   clears the halt interrupt. It runs the devinit on GP106 unconditionally, without a posted check. Both tests are compatible;
+   a driver can wait for either.
 7. Then (only when the GPU was posted in this boot) load the PRE_OS application (type 0x01) the same way (steps 2..4) and start it at its
    init_addr_pmu at once (0x10a104, 0x10a10c = 0, 0x10a100 = 2), without arguments and without waiting; it keeps the fans under control
    until a driver loads its own PMU firmware.
@@ -601,11 +707,20 @@ The detailed version of this sequence with the generic falcon steps is [Falcon.m
 GM20B ring start-up:
 
 1. Masked write 0x137250 bits 5:0 = 0.
-2. PMC_ENABLE bit 5 off, wait 20 us, on, wait 20 us (unverified that both waits are needed).
-3. 0x12004c = 4; 0x122204 = 2; read 0x122204.
-4. 0x122354 = 0x800; 0x128328 = 0x800; 0x124320 = 0x800 (meaning of these three unknown, unverified).
+2. PMC_ENABLE bit 5 (PRIV_RING) off, wait 20 us, on, wait 20 us. Both waits are what nvgpu's generic unit reset does on GM20B
+   (`common/mc/mc_gm20b.c`: disable, 20 us, enable, read back, 20 us; copy engines get 500 us after the disable instead of 20).
+3. 0x12004c = 4; 0x122204 = 2; read 0x122204 (nvgpu `gm20b_priv_ring_enable` does the same three accesses, preceded by loading
+   the privring SLCG settings, i.e. 0x1200a8 = 0, 5.4). Command 4 is ENUMERATE_AND_START_RING in NVIDIA's NVSwitch ring-master
+   header (5.4).
+4. 0x122354 = 0x800; 0x128328 = 0x800; 0x124320 = 0x800. nvgpu names the first two MASTER_CONFIG(0x15) of the SYS station and
+   MASTER_CONFIG(0x0a) of the GPC station (5.4) and writes them in `gm20b_priv_set_timeout_settings`: they raise a ring clock timeout
+   from its default 0x400 to 0x800 because accesses failed at high GPC clock rates. nvgpu does not write the FBP station's
+   0x124320; nouveau's third write is MASTER_CONFIG(8) of the FBP station, whose field layout (timeout in bits 17:0) nvgpu gives
+   only in its GK20A header (5.4). In each case 0x800 sets the timeout field and leaves the action and clock fields 0.
 
-GP10B: 0x1200a8 = 0; 0x12004c = 4; 0x122204 = 2 (read back); 0x009080 = 0x800186a0 (timer setting, unverified meaning).
+GP10B: 0x1200a8 = 0; 0x12004c = 4; 0x122204 = 2 (read back); 0x009080 = 0x800186a0. The last is PTIMER PRI_TIMEOUT (5.4): timeout
+detection enabled (bit 31) with a period of 100000 (0x186a0) timer units. The first write enables second-level clock gating of
+the ring master (CG1, 5.4), as nvgpu's GP10B SLCG list does.
 
 GM20B without ACR (no firmware): write 0xffffffff to 0x100ce4 before PGRAPH init, so that the non-secure falcons may access the
 memory protected by the (absent) WPR. With ACR this write must not be done.
@@ -615,20 +730,45 @@ memory protected by the (absent) WPR. With ACR this write must not be done.
 1. RAM size. GM107..GP108 except GP102+: for each FBP f in 0..rd32(0x022438)-1 add the amounts of its non-disabled FBPAs (5.5);
    GM107: FBPAs per FBP = rd32(0x02243c) / rd32(0x022438), disabled mask 0x021c14; GM200/GP100: FBPAs per FBP = rd32(0x022458),
    the FBP is disabled if 0x021d38 bit f is set, its LTC count is popcount(~rd32(0x021d70 + 4*f) & ((1 << rd32(0x022450)) - 1)).
-   GP102..GP108: use 0x100ce0 (5.5).
+   GP102..GP108: use 0x100ce0 (5.5). nvgpu names 0x100ce0 MMU_LOCAL_MEMORY_RANGE: bits 3:0 scale, bits 9:4 magnitude, bit 30 ECC
+   mode, so the 15/16 reduction is the space taken by ECC check bits.
+   Before using VRAM on GP106, nvgpu (`common/fb/fb_gp106.c`) waits for the hardware memory scrubber: poll 0x100b20 (NISO scrub
+   status) until bit 0 is set, every 100 us for up to 2 s. It then clears the write-violation bit of the MMU priv-level mask.
+   nouveau does not wait, because the VBIOS devinit has run the scrub by the time it loads. A driver that loads earlier, or after a
+   reset, should wait.
+   The FB partition windows grew on Pascal (NVIDIA `open-gpu-doc/pascal/gp100-fbpa.txt`): each FBPA has 0x4000 bytes at 0x900000 +
+   0x4000 * i (up to 16), the broadcast window is 0x9a0000 and the three multicast windows are at 0x980000 + 0x4000 * i (before
+   Pascal: 0x110000 + 0x1000 * i, 0x10f000 and 0x11d000 + 0x1000 * i). Offsets inside a window are unchanged, so RAMAMOUNT stays at
+   +0x20c. GP100 groups two HBM FBPAs into one logical FBP, given by 0x022458.
 2. Mixed-density layout: `lcomm` = smallest (FBP size / LTCs in it); lower region = lcomm * total LTCs starting at 0; any rest is
-   mapped at lcomm + 0x1000000000 (64 GiB) as an upper region.
+   mapped at lcomm + 0x1000000000 (64 GiB) as an upper region. NVIDIA's `gp100-fbpa.txt` states the same rule for Maxwell and later
+   (a difference in LTC coverage between partitions means mixed memory; the upper section starts at 0x10_0000_0000 plus the common
+   partition size), and adds two things nouveau does not do: set bit 4 (MIXED_MEM_DENSITY) of 0x100800 on such boards, and keep
+   displayable and compressed surfaces out of the upper section.
 3. GP100 only: run the RAM scripts. Find the rammap table in the VBIOS ([VideoBios.md](VideoBios.md)); it must have a header of at
-   least 0x15 bytes. Script count = byte at header +0x14, script table = dword at +0x10 (both unverified field meanings). Save
+   least 0x15 bytes. Script count = byte at header +0x14, script table = dword at +0x10. Save
    `old = 0x9a065c & 0xf0`; for each script i except i == old >> 4: masked write 0x9a065c bits 7:4 = i and run script i. Restore
    bits 7:4 = old. Then masked write 0x9a0584 bits 28 and 24 = 0, write 0x10ecc0 = 0xffffffff, set 0x9a0160 bit 4.
+   nvgpu (`include/nvgpu/bios.h`, `gp106/mclk_gp106.c`) identifies the table: nouveau's "rammap" pointer (BIT 'P' version 2, +4) is
+   the VBIOS Memory Clock Table, version 0x11. Its header is {version, header size, base entry size, strap entry size, strap entry
+   count, entry count, flags, FBVDD settle time, u32 power-down config value, u16 FBVDDQ high, u16 FBVDDQ low, u32 script list
+   pointer (+0x10), u8 script list count (+0x14), u32 command script list pointer (+0x15), u8 command script count (+0x19)};
+   header sizes 16, 21 and 26 bytes exist, so the 0x15 test checks that the script list is present. Each base entry (20 bytes in
+   version 0x11) names its script by bits 3:2 of its flags1 byte, and its command script by bits 1:0 of flags2. 0x9a065c is the
+   broadcast FBPA FBIO_DELAY register (nvgpu `hw_fb_gp106.h`): bits 3:0 select the shadow register set in use, bits 7:4 the shadow
+   set that register writes go to (at most 2). nouveau therefore runs every script into its own shadow set, leaving the active one
+   alone; nvgpu does the same for GP106 when it switches memory clocks, and also uses FBIO_CMD_DELAY (0x9a08e0, same layout, at most
+   1) for the command scripts. The three final writes (0x9a0584, 0x10ecc0, 0x9a0160) are not named by any source (19).
 4. Write the system memory flush page: 0x100c10 = page address >> 8.
 5. Allocate two MMU debug buffers (size = big page size, at least 4 KiB, 4 KiB aligned) and write them: GM107 to GPC broadcast
    0x4188b4 (write) and 0x4188b8 (read) as address >> 8 (done in PGRAPH init); GM200+: 0x100cc8 (write), 0x100ccc (read), and
    masked write 0x100cc4 bits 18:17 = min(size >> 16, 2).
 6. GP100+: clear the address remapper: 0x100c14 bit 18 = 0.
 7. Big page size: see 9.1.
-8. GP100 only: copy 0x100c80, 0x100cc4, 0x100cc8, 0x100ccc to 0x1fac80, 0x1facc4, 0x1facc8, 0x1faccc.
+8. GP100 only: copy 0x100c80, 0x100cc4, 0x100cc8, 0x100ccc to 0x1fac80, 0x1facc4, 0x1facc8, 0x1faccc. nvgpu's GV100 headers
+   (`hw_fb_gv100.h`) name 0x1fac80 and 0x1facc4 HSMMU_PRI_MMU_CTRL and HSMMU_PRI_MMU_DEBUG_CTRL: the MMU of the NVLink high-speed
+   hub, which needs the same settings as the hub MMU. The GV100 copy also sets the atomic capability mode in bits 25:24. GP100 is
+   the first chip with NVLink, so the copies keep the two MMUs in step.
 9. GDDR5 reclocking on GM107 and GM20x uses the Kepler RAM code; see [NVE0Kepler.md](NVE0Kepler.md). nouveau has no clock
    control for GM200+ dGPUs, so the boot clocks are used.
 
@@ -638,8 +778,16 @@ memory protected by the (absent) WPR. With ACR this write must not be done.
    rd32(0x12006c). Slices per LTC = rd32(0x17e280) >> 28.
 2. Allocate compression tag RAM (GM107..GM206, GM20B; 9.3).
 3. GM107: 0x17e27c = LTC count; 0x17e278 = tag base; masked write 0x17e264 bit 1 = 1 if 0x100c80 bit 0 is 0 (128 KiB big pages),
-   else 0. GM200/GM20B: 0x17e278 = tag base. GP100..GP108: nothing (tag RAM for these chips is set up by PMU firmware that is not
-   available, so compression cannot be used). GP10B: 0x17e27c = 0x17e000 = 0x100800 = LTC count; 0x160000 = SMMU stream ID << 2.
+   else 0. GM200/GM20B: 0x17e278 = tag base. GP100..GP108: nouveau does nothing (it leaves compression off on these chips).
+   GP10B: 0x17e27c = 0x17e000 = 0x100800 = LTC count; 0x160000 = SMMU stream ID << 2.
+   Pascal compression set-up as NVIDIA's nvgpu does it on GP10B (`common/ltc/ltc_gp10b.c`, `ltc_gm20b.c`): the Maxwell registers are
+   used unchanged. One comptag line covers 64 KiB (`gp10b_fb_compression_page_size`); lines = (memory to cover in MiB) * 16, capped
+   at 0x3ffff. Backing size = roundup(lines * GOBs per line per slice (0x17e3f4), L2 cache line size) * slices per LTC * LTC count,
+   rounded up to the 4 KiB compressible page, plus LTC count * 2 KiB for the base alignment, rounded up to 64 KiB. Program 0x17e278
+   with ceil(backing address / (LTC count * 0x800)); clear the tag lines with 0x17e270/0x17e274/0x17e26c bit 2 in chunks of at most
+   16384 lines, polling each slice for up to 2 s; invalidate the CBC (0x17e26c bit 1) after setting the base. For the GP106 dGPU nvgpu
+   uses the same sizing and clear code but its HAL leaves the base write out (`init_cbc = NULL` in `gp106/hal_gp106.c`); how the base
+   reaches the hardware on the dGPUs is not shown by any source (19).
 4. Reload the ZBC tables (11.5) on resume.
 
 Cache maintenance: invalidate = 0x070004 = 1 then poll bits 1:0 == 0; flush = 0x070010 = 1 then poll bits 1:0 == 0.
@@ -675,8 +823,11 @@ Read once:
    1.3): `ppc_tpc_mask[g][p] = rd32(0x500c30 + 0x8000g + 4p)`; a PPC with mask 0 is absent; `ppc_tpc_nr` = popcount; track the
    smallest (`ppc_tpc_min`) and largest (`ppc_tpc_max`) over present PPCs.
 3. SM list. Number SMs in TPC-major order: for tpc in 0..tpc_max-1, for gpc in 0..gpc_nr-1, if tpc < tpc_nr[gpc], append
-   (gpc, tpc). The SM index is the position in this list. (nouveau uses the same order on GM200+, noting that NVIDIA uses a different
-   order there; see Open gaps.)
+   (gpc, tpc). The SM index is the position in this list. nouveau uses the same order on GM200+, with a note that NVIDIA's order
+   differs there. NVIDIA's own nvgpu driver uses exactly this TPC-major order (`gr_gk20a_init_sm_id_table` in `gk20a/gr_gk20a.c`)
+   on GM20B, GP10B and GP106; only from GV100 does it switch to a different algorithm. The difference nouveau notes therefore
+   concerns NVIDIA's desktop driver, and the TPC-major order is a valid order on these chips. GP100, with two SMs per TPC, is not
+   covered by nvgpu (see the hardware-test list in 19).
 4. Screen tile map (`tile[0..tpc_total-1]`, the GPC each screen tile goes to) and `screen_tile_row_offset`:
    - GM200 and later with (gpc_nr, tpc_total) = (2, 8): tiles 0,1,1,0,0,1,1,0, row offset 1; (4, 16): tiles
      0,1,2,3,2,3,0,1,3,0,1,2,1,2,3,0, row offset 4; (6, 24): tiles 0,1,2,3,4,5,3,4,5,0,1,2,0,1,2,3,4,5,3,4,5,0,1,2, row offset 5.
@@ -709,8 +860,10 @@ Program (inside golden-context generation, 7.10, step "floorsweep"):
    (the TPCs to skip); OR `m` into byte g of an 8-word (32-byte) array. Write the eight words to 0x4064d0 + 4i.
 6. 0x406500: GM107 writes 1, GM200+ write 0.
 7. 0x405b00 = (tpc_total << 8) \| gpc_nr.
-8. GM107 (and GM20x via the firmware lists, unverified): masked write 0x419f78 bit 3 = 0 (allows loads in fragment-shader helper
-   invocations).
+8. GM107: masked write 0x419f78 bit 3 = 0 (allows loads in fragment-shader helper invocations). The GM20x and Pascal firmware
+   lists do not clear it: the `sw_ctx` lists in linux-firmware write 0x419f78 = 0x00010beb (gm200, gm20b), 0x000107eb (gp100, gp102,
+   gp107, gp108) and 0x000117eb (gp10b), all with bit 3 set. On those chips the bit is cleared from user space through the FECS
+   SET_PRIV_REG path (11.6), as Mesa does.
 9. GM200+: TPC mask 0x4041c4 = OR over g of ((1 << tpc_nr[g]) - 1) << (g * tpc_per_gpc), where tpc_per_gpc = 4 (GM200), 5 (GP100,
    GP102, GP104), 3 (GP107), 2 (GP10B), 4 (GM20B).
 10. GM200+: SM ID config. For each SM s = (g, t): `dist[s/4] |= ((g << 4) | t) << ((s % 4) * 8)`; GM200/GM20B: `gpcs[g] |= s << (t * 8)`;
@@ -779,8 +932,12 @@ Start (firmware from NVIDIA, all chips except GM107/GM108 by default):
    data at DMEM 0).
 2. 0x409800 = 0; 0x41a10c = 0; 0x40910c = 0.
 3. Start GPCCS then FECS (falcon bases 0x41a000 and 0x409000): read the falcon's CPUCTL (+0x100); if its bit 6 is set (CPUCTL
-   alias enabled; presumably set when secure boot loaded the falcon, unverified) write 2 to the alias register +0x130,
-   otherwise write 2 to +0x100.
+   alias enabled) write 2 to the alias register +0x130, otherwise write 2 to +0x100. nvgpu names bit 6 CPUCTL_ALIAS_EN
+   (`hw_falcon_gp106.h`) and states that once a falcon runs in light-secure mode only the alias register can start it
+   (`common/pmu/pmu.c`). It therefore starts ACR-loaded FECS, GPCCS and PMU through +0x130 without testing the bit
+   (`gm20b/gr_gm20b.c`, `gm20b/pmu_gm20b.c`). No host code in either driver sets the bit, so it is set while the HS ACR puts
+   the falcon into LS mode (an inference from nvgpu's comment, not stated outright). nouveau's test of the bit and nvgpu's
+   unconditional use of the alias give the same result after an ACR load.
 4. Poll 0x409800 bit 0 set (2 s).
 5. FECS method 0x21 with data 0x7fffffff (watchdog timeout), see 11.3.
 6. FECS method 0x10: context image size; 0x16: ZCULL image size; 0x25: PM image size.
@@ -868,7 +1025,7 @@ Register-list file formats (all little-endian, no header; the entry count is fil
 | File | Entry | Meaning |
 |---|---|---|
 | sw_nonctx, sw_bundle_init | {u32 addr, u32 data} | Write `data` to register `addr` (sw_nonctx) or send bundle `addr` with `data` (sw_bundle_init) |
-| sw_ctx | {u32 addr, u32 index, u32 data} | Write `data` to register `addr`; `index` is not used by nouveau (unverified meaning) |
+| sw_ctx | {u32 addr, u32 index, u32 data} | Write `data` to register `addr`. Neither nouveau nor NVIDIA's nvgpu (`struct aiv_gk20a` {addr, index, value}, applied in `gk20a/gr_gk20a.c`) uses `index`, and it is 0 in every record of the linux-firmware `sw_ctx.bin` files for gm200, gm20b, gp100, gp102, gp107, gp108 and gp10b (checked with a parsing script). Its meaning is not named; a loader may ignore it |
 | sw_method_init | {u32 addr, u32 data} | bits 15:0 of addr = class, bits 31:16 = method index (byte offset = bits 31:16 << 2); send as a method default (11.1). Consecutive entries of the same class form one group; nouveau supports up to 16 classes |
 
 ### 8.2 Light-secure (LS) images
@@ -948,8 +1105,10 @@ Descriptor patch before the load (flcn_acr_desc for GM200/GP100/Tegra, flcn_acr_
 | region_props[0].shadow_mem_start_addr (v1 only) | shadow copy start >> 8 |
 | ucode_blob_base, ucode_blob_size (Tegra only) | address and size of the non-WPR blob (8.5) |
 
-Expected mailbox 0 at completion: 0 for every load image; 0x1d for the GP102 family "unload" image (unverified meaning, it is what
-the image returns on success), 0 for the GM200/GP100 unload.
+Expected mailbox 0 at completion: 0 for every load image; 0x1d for the GP102 family "unload" image (nouveau `acr/gp102.c` and
+`gp108.c` expect it), 0 for the GM200/GP100 unload. nvgpu (`gp106/acr_gp106.c`) treats mailbox 0 as an error code with 0 meaning
+success and reads the ACR capabilities from mailbox 1 after a load; it never runs the unload image, so no second source confirms
+or names 0x1d (19).
 
 ### 8.4 WPR image construction
 
@@ -957,7 +1116,16 @@ The WPR is built as one image, then copied into the protected region (dGPU) or i
 
 1. Start with room for 11 wpr_header entries: wpr_header (20 bytes) on GM200..GM206, GP100, GM20B, GP10B; wpr_header_v1 (24
    bytes) on GP102..GP108. GP102..GP108: align to 256 and reserve another 0x100 bytes for the shared sub-WPR headers (left zero).
-2. For each LS falcon (PMU on Tegra, FECS, GPCCS where ACR-managed, SEC2 on GP102+; the order of the entries is free, unverified):
+   The 0x100 equals nvgpu's maximum shared sub-WPR header size (`include/nvgpu/acr/acr_lsfm.h`, LSF_SUB_WPR_HEADERS_TOTAL_SIZE_MAX
+   = align(2 use cases * 12 bytes, 256)); nvgpu's own builder (`gp106/acr_gp106.c`) places only (count + 1) such headers there. A sub-WPR header is {u32 use case ID, u32 start address, u32 size in 4 KiB units}; use case 1
+   is the VBIOS tables for FRTS (0x100 * 4 KiB = 1 MiB), use case 2 PlayReady shared data (1 * 4 KiB); the array ends with use case
+   0xffffffff, and the regions themselves follow later at 4 KiB alignment. The WPR header area before it is sized for the maximum
+   of 11 falcons (align(11 * 24, 256)). nvgpu only builds sub-WPRs when its MULTIPLE_WPR feature is on, which it leaves off for
+   GP106, and then reserves neither area. Both layouts boot, so the space may stay zero when no sub-WPR is used.
+2. For each LS falcon (PMU on Tegra, FECS, GPCCS where ACR-managed, SEC2 on GP102+). The order of the entries is not fixed:
+   nouveau adds them in the order the engines register their firmware, while nvgpu on GP106 discovers PMU, FECS, GPCCS, SEC2 and
+   inserts each at the head of its list, so it writes them in the reverse order. Both boot, and the ACR walks the header array
+   until the 0xffffffff terminator:
    align to 256 and place its LSB header (lsb_header, 124 bytes; lsb_header_v1, 240 bytes with an lsf_signature_v1, on
    GP102..GP108); align to 4096 and place the image (ucode_size + data_size bytes); align to 256 and reserve align(size of its
    boot-loader descriptor, 256) bytes for that descriptor.
@@ -986,12 +1154,21 @@ Boot-loader descriptors written into the WPR (falcon id: PMU 0, FECS 2, GPCCS 3,
 | SEC2, GP102..GP107 version 0 | loader_config_v1 | dma_idx = 6, code_dma_base = image + app_start, code_size_total = app_size, code_size_to_load = app_resident_code_size, code_entry_point = app_imem_entry, data_dma_base = image + app_start + app_resident_data_offset, data_size = app_resident_data_size, overlay_dma_base = code_dma_base, argc = 1, argv = 0x01000000 (EMEM) |
 | SEC2, GP102..GP107 version 1, GP108 | flcn_bl_dmem_desc_v2 | ctx_dma = 6, code_dma_base = image + app_start, non_sec_code_off = app_resident_code_offset, non_sec_code_size = app_resident_code_size, code_entry_point = app_imem_entry, data_dma_base = image + app_start + app_resident_data_offset, data_size = app_resident_data_size, argc = 1, argv = 0x01000000 (EMEM) |
 
+The 84-byte descriptor that nouveau calls flcn_bl_dmem_desc_v2 is the one nvgpu calls flcn_bl_dmem_desc_v1
+(`include/nvgpu/acr/acr_flcnbl.h`): four reserved words, four signature words, ctx_dma, 64-bit code DMA base, non-secure code
+offset and size, secure code offset and size, code entry point, 64-bit data DMA base, data size, argc, argv. So the v2 layout always
+has argc/argv. nvgpu fills them for the GP106 PMU (argc = 1, argv = top of DMEM minus the size of the PMU command-line arguments)
+and leaves them 0 for the other LS falcons, which run NVIDIA's own firmware there; nouveau passes argc = 1, argv = EMEM for the SEC2
+images of linux-firmware. The values a falcon needs depend on its firmware, not on the descriptor.
+
 ### 8.5 WPR placement and check
 
 dGPU (GM200/GP100): reserve VRAM of size align(WPR image size, 0x40000) with alignment 0x40000; WPR start = its address, end = start
 + size; write the image there. GP102..GP108: reserve twice that size (same alignment); the lower half (`shadow_start`) receives the
 image, the upper half is the WPR (start = shadow_start + half, end = start + half). The HS ACR is told both (8.3) and installs the
-image into the WPR (unverified that it copies rather than verifies in place).
+image into the WPR. nvgpu does the same on GP106 (`gp106/acr_gp106.c`): the blob is built in a non-WPR area of VRAM, the WPR lies
+0x400000 above it, `flcn_acr_desc_v1` gets the non-WPR blob start and size and the shadow start (non-WPR base >> 8), and only the
+HS ACR writes the WPR. So the ACR copies the shadow into the WPR; the host never writes the protected range.
 
 In all cases the DMA bases in the boot-loader descriptors are first written relative to the image start and then increased by the
 WPR start address, so they point into the WPR (not into the shadow copy or the Tegra blob).
@@ -1099,7 +1276,7 @@ Instance block page-directory words (+0x200 low/high 32 bits as one 64-bit value
 |---|---|
 | 1:0 | Aperture of the PDB: 0 VRAM, 2 coherent system memory, 3 non-coherent |
 | 2 | Volatile (set for coherent system memory) |
-| 4, 5 | Pascal: FAULT_REPLAY_TEX, FAULT_REPLAY_GCC (enable replayable faults) |
+| 4, 5 | Pascal: FAULT_REPLAY_TEX, FAULT_REPLAY_GCC (enable replayable faults; nvgpu `hw_ram_gp10b.h`) |
 | 10 | Pascal: page-table format version 2 |
 | 11 | GM200+: big page size 64 KiB for this address space (Pascal always sets it) |
 | 63:12 | PDB address (4 KiB aligned) |
@@ -1118,6 +1295,7 @@ PDE (8 bytes), describing the big-page table in the low half and the small-page 
 | Bits | Field |
 |---|---|
 | 1:0 | Big-page table aperture: 0 none, 1 VRAM, 2 coherent system memory, 3 non-coherent |
+| 3:2 | SIZE of the page tables this PDE points to: 0 full, 1 half, 2 quarter, 3 eighth (UVM `hwref/maxwell/gm107/dev_mmu.h`; nouveau and nvgpu always write 0, full) |
 | 31:4 | Big-page table address >> 12 (the entry holds `address >> 8`) |
 | 33:32 | Small-page table aperture, same encoding |
 | 34 | Small-page table volatile (set for coherent system memory) |
@@ -1131,16 +1309,26 @@ PTE v1 (8 bytes):
 | 0 | Valid |
 | 1 | Privileged |
 | 2 | Read-only |
-| 31:4 | Physical address >> 12 (the entry holds `address >> 8`; addresses up to 40 bits) |
+| 3 | Encrypted (UVM `dev_mmu.h`; not used by nouveau or nvgpu) |
+| 31:4 | Physical address >> 12 (the entry holds `address >> 8`; addresses up to 40 bits). For VRAM and peer memory only bits 28:4 are address; bits 31:29 then hold the peer ID for aperture 1 |
 | 32 | Volatile (uncached). GM200+: valid = 0 with bit 32 set marks a sparse page |
-| 34:33 | Aperture: 0 VRAM, 2 coherent system memory, 3 non-coherent system memory |
+| 34:33 | Aperture: 0 VRAM, 1 peer memory (another GPU, UVM `dev_mmu.h`), 2 coherent system memory, 3 non-coherent system memory |
+| 35 | LOCK on Maxwell; the Pascal reference names the same bit of the version 1 format ATOMIC_DISABLE |
 | 43:36 | Kind (see 9.3) |
 | 60:44 | Compression tag line (17 bits, 16 when 0x100c80 bit 12 is set); on GM20x with 64 KiB pages bit 60 is a separate half-line flag (below) |
+| 62 | Read disable |
+| 63 | Write disable |
 
 Compression applies to big pages only, and one tag line covers 128 KiB of the buffer: the first tag of a mapping is `T = tag
 allocation start + (offset in the buffer >> 17)`. With 128 KiB big pages (and on GM107 with either size) the tag field of page n is
 `T + n`. On GM20x with 64 KiB big pages nouveau runs a counter `c` that starts at `2T + 1`; for each PTE the tag field is `c >> 1`,
-bit 60 is set when `c` is even, then `c` is incremented. Bit 60 appears to select the half of the 128 KiB tag line (unverified).
+bit 60 is set when `c` is even, then `c` is incremented.
+NVIDIA's nvgpu explains the bit (`gk20a/mm_gk20a.c`, `hw_fb_gm20b.h`): 0x100c80 bit 12 is USE_FULL_COMP_TAG_LINE. In that mode one
+comptag line covers a full 128 KiB, the tag number goes in bits 59:44 and the top bit of the field (bit 60) selects which 64 KiB half
+of the line the page uses. nvgpu sets bit 60 when bit 16 of the page's physical address is set (the page is the upper 64 KiB of
+a 128 KiB block), while nouveau derives it from its per-page counter. The rules can differ for a given
+placement; a driver should follow NVIDIA's physical-address rule, which matches the hardware meaning of the bit. On GM20B the
+compression granularity is 128 KiB and the compressible page 64 KiB.
 
 Big-page "invalid but ignore small" entries (GM107 big table): valid = 0 with bit 1 (privileged) set means the small-page table
 decides for that range.
@@ -1175,11 +1363,13 @@ PTE v2 (8 bytes):
 | 5 | Privileged. An invalid big-page PTE with bit 5 set means "use the small-page table for this range" |
 | 6 | Read-only |
 | 7 | Atomic disable: set to forbid atomics on the page (the sources set it on pages mapped through the HMM/PFN path when atomics are not allowed) |
-| 8 and up | Physical address >> 12 (the entry holds `address >> 4`; VRAM addresses use bits 35:8) |
-| 36 and up | Compression tag line. The sources fill it only on Turing under GSP-RM (one tag per 64 KiB of VRAM, tag for VRAM address A = 1 + (A >> 16)); on Pascal without PMU firmware it stays 0. Field width unverified |
+| 8 and up | Physical address >> 12 (the entry holds `address >> 4`). System memory: bits 53:8. VRAM and peer memory: bits 32:8, with the peer ID in bits 35:33 for aperture 1 (peer) (UVM `hwref/pascal/gp100/dev_mmu.h`) |
+| 53:36 | Compression tag line, 18 bits (UVM `dev_mmu.h`; nvgpu `hw_gmmu_gp10b.h`). nouveau fills it only on Turing under GSP-RM (one tag per 64 KiB of VRAM, tag for VRAM address A = 1 + (A >> 16)). nvgpu fills it on GP10B with ctag / 64 KiB (one comptag line per 64 KiB, `gp10b_fb_compression_page_size`) |
 | 63:56 | Kind |
 
-Bit 4 is not used by the sources (unverified meaning).
+Bit 4 is ENCRYPTED (UVM `dev_mmu.h`); the drivers leave it 0. The aperture value 1 means peer memory (another GPU over NVLink or
+PCIe). In a dual PD0 entry the reference places the big-page table address at bits 53:4 (address >> 8) and the small-page table
+fields at bits 66:65 (aperture), 67 (volatile) and 117:72 (address >> 12), which is nouveau's layout above.
 
 A 2 MiB page is mapped by writing a PTE v2 into the low 8 bytes of a PD0 entry (upper 8 bytes zero).
 
@@ -1199,9 +1389,11 @@ Compression tags (GM107..GM206, GM20B):
    then for every LTC c and slice s poll 0x14046c + 0x2000c + 0x200s bit 2 clear.
 4. In the PTE: see the tag-field rules under PTE v1 in 9.2 (one tag line per 128 KiB; bit 60 on GM20x 64 KiB pages).
 
-Pascal: the tag RAM is programmed by the PMU on NVIDIA's driver; without that firmware the tags are not set up, so compressed kinds
-must be mapped with their fallback kind. (nouveau only uses compressed kinds on Pascal when GSP-RM manages the GPU, which these chips
-do not support.)
+Pascal: nouveau maps compressed kinds with their fallback kind (it only uses compressed kinds when GSP-RM manages the GPU, which
+these chips do not support). NVIDIA's nvgpu shows that on GP10B the host can set up compression with the Maxwell registers (7.5):
+one comptag line per 64 KiB, an 18-bit tag field in PTE v2 bits 53:36 holding ctag / 64 KiB, the CBC base in 0x17e278 and the
+clears through 0x17e26c..0x17e274. For the GP100..GP108 dGPUs nvgpu (GP106) sizes and clears the tag store the same way but does not
+write the base, so how the base is set on the dGPUs is still open (19).
 
 ### 9.4 BARs and TLB invalidate
 
@@ -1237,25 +1429,30 @@ The channel model is that of Kepler ([NVE0Kepler.md](NVE0Kepler.md)), and the GP
 
 1. Allocate a 4 KiB instance block (VRAM) and the GPFIFO ring (a power of two of 8-byte entries).
 2. Point the instance block's page directory at the channel's address space (9.1).
-3. RAMFC (in the instance block, offsets from its start):
+3. RAMFC (in the instance block, offsets from its start). RAMFC is the saved state of a PBDMA: word n is the copy of PBDMA register
+   0x040000 + 4n that the hardware loads when the channel is scheduled and stores when it is switched out. The field names below
+   are from NVIDIA's nvgpu (`hw_ram_gp10b.h`, `hw_pbdma_gm20b.h`, `hw_fifo_gm20b.h`, and `hw_ram_gk20a.h`/`hw_fifo_gk20a.h` for word 63
+   and the PFIFO RUNLIST_TIMESLICE copy; set-up in `gp10b/fifo_gp10b.c` and
+   `gk20a/fifo_gk20a.c`), which writes the same values:
 
-| Offset | Value |
-|---|---|
-| 0x08 | USERD address, low 32 bits |
-| 0x0c | USERD address, high 32 bits |
-| 0x10 | 0x0000face |
-| 0x30 | 0xfffff902 |
-| 0x48 | GPFIFO address, low 32 bits |
-| 0x4c | GPFIFO address bits 39:32 \| log2(entries) << 16 |
-| 0x84 | 0x20400000 |
-| 0x94 | 0x30000000 \| engine mask (nouveau: 0xfff) |
-| 0x9c | 0x00000100 |
-| 0xac | 0x0000001f |
-| 0xb8 | 0xf8000000 |
-| 0xe4 | 0x20 for a privileged (kernel) channel, else 0 |
-| 0xe8 | channel ID |
-| 0xf8 | 0x10003080 (PBDMA register 0x002310 value, per nouveau's note; unverified meaning) |
-| 0xfc | 0x10000010 (PBDMA register 0x002350 value; unverified meaning) |
+| Offset | Value | Field (PBDMA register) |
+|---|---|---|
+| 0x08 | USERD address, low 32 bits | USERD |
+| 0x0c | USERD address, high 32 bits | USERD_HI |
+| 0x10 | 0x0000face | SIGNATURE (0x040010): the value the hardware expects in a valid RAMFC |
+| 0x30 | 0xfffff902 | ACQUIRE (0x040030): bit 31 semaphore-acquire timeout enabled, bits 30:15 timeout mantissa 0xffff (maximum), bits 14:11 timeout exponent 0xf (maximum), bits 10:7 retry exponent 2 (0x100), bits 6:0 retry mantissa 2. nvgpu names the retry values RETRY_EXP_2 and RETRY_MAN_2 (`hw_pbdma_gm20b.h`); the field widths and units are from NVIDIA's GV100 manual (`dev_pbdma.ref.txt`, same layout): the retry wait is MAN * 2^EXP host clocks (here 8) and the acquire timeout 1024 * MAN * 2^EXP ns (the manual caps the period at 0x7fff8000). nvgpu computes the mantissa and exponent from a configured timeout instead of using the maxima |
+| 0x48 | GPFIFO address, low 32 bits | GP_BASE (0x040048) |
+| 0x4c | GPFIFO address bits 39:32 \| log2(entries) << 16 | GP_BASE_HI (0x04004c): bits 20:16 LIMIT2 = log2 of the entry count |
+| 0x84 | 0x20400000 | PB_HEADER (0x040084): bits 31:29 type 1 = incrementing method (3 = non-incrementing), bit 22 FIRST; level main, subchannel 0, method 0 |
+| 0x94 | 0x30000000 \| subdevice ID (nouveau: 0xfff; nvgpu: 1) | SUBDEVICE (0x040094): bits 11:0 subdevice ID, bit 28 status active, bit 29 channel DMA enable |
+| 0x9c | 0x00000100 | FORMATS (0x04009c): pushbuffer format FERMI1 (bit 8); GP and MP formats FERMI0 |
+| 0xac | 0x0000001f | TARGET (0x0400ac): engine SW (0x1f) until the channel is bound to an engine |
+| 0xb8 | 0xf8000000 | nouveau only; no nvgpu header names RAMFC word 46 or PBDMA register 0x0400b8, and nvgpu leaves it 0 (19) |
+| 0xe4 | 0x20 for a privileged (kernel) channel, else 0 | HCE_CTRL (0x0400e4): bit 5 HCE privileged mode |
+| 0xe8 | channel ID | CHID (word 58): bits 11:0 |
+| 0xf4 | Pascal (nvgpu, privileged channels only): 0x100 | CONFIG (word 61, PBDMA 0x0400f4): authentication level privileged |
+| 0xf8 | 0x10003080 | RUNLIST_TIMESLICE (word 62, PBDMA 0x0400f8; the PFIFO copy of the same register is 0x002310 + 4n): bits 7:0 timeout 128, bits 15:12 timescale 3, bit 28 enable |
+| 0xfc | 0x10000010 | PB_TIMESLICE (word 63, `hw_ram_gk20a.h`; nvgpu's PFIFO register of the same fields is 0x002350 + 4n, `hw_fifo_gk20a.h`): timeout 16, timescale 0, enable (bit 28). nvgpu writes it in its GK20A/GM20B RAMFC set-up (`gk20a_fifo_setup_ramfc`); its GP10B/GP106 set-up leaves word 63 0 |
 
 4. Clear the channel's USERD (0x200 bytes): words at 0x40, 0x44, 0x48, 0x4c, 0x50, 0x58, 0x5c, 0x60, 0x88, 0x8c = 0.
 5. Bind: 0x800000 + 8*chid = 0x80000000 \| (inst >> 12).
@@ -1365,13 +1562,50 @@ The MMIO patch list is a 4 KiB buffer of {address, value} pairs, mapped in the c
 image: with NVIDIA firmware write word 0x10 = number of pairs, 0x14/0x18 = buffer VA low/high, 0x1c = 1, 0x20 = 0, 0x28 = 0, 0x2c =
 0, 0xf4 = 0, 0xf8 = 0; with nouveau's firmware word 0x00 = number of pairs and 0x04 = VA >> 8. The context image of a new channel
 is a copy of the golden image with these words patched; the instance block gets the context pointer at +0x210/+0x214 (VA \| 4 in
-the low word; bit 2 meaning unverified).
+the low word). nvgpu names the fields of instance word 132 (+0x210, `hw_ram_gp10b.h`): bit 2 WFI_MODE (1 = the pointer is a virtual
+address in the channel's address space, 0 = physical), bit 3 engine context-switch mode (0 = wait for idle, 1 = foreground), bits
+31:12 pointer bits 31:12; word 133 (+0x214) bits 7:0 pointer bits 39:32. nvgpu writes the same "WFI, virtual" combination
+(`gk20a/gr_gk20a.c`).
+
+Context image header (the first 256 bytes of the main context image; NVIDIA's names from nvgpu `hw_ctxsw_prog_gp10b.h`, also in
+the published `pascal/gp100/dev_ctxsw_prog.h` of open-gpu-kernel-modules):
+
+| Offset | Field |
+|---|---|
+| 0x08 | Number of GPCs |
+| 0x0c | (local per-GPC image) priv register control |
+| 0x10 | Patch list count (pairs) |
+| 0x14, 0x18 | Patch list address low, high |
+| 0x1c | ZCULL mode (1 = no ctxsw, the value written above) |
+| 0x20 | ZCULL buffer pointer (address >> 8) |
+| 0x28 | PM mode |
+| 0x2c | PM buffer pointer |
+| 0x3c | Misc options |
+| 0x68 | Full preemption buffer pointer (address >> 8, Pascal GfxP/CILP) |
+| 0x70 | PMU options |
+| 0x80 | Graphics preemption options: bits 1:0, 1 = GfxP |
+| 0x84 | Compute preemption options: bits 1:0, 1 = CTA, 2 = CILP |
+| 0xa0, 0xa4, 0xa8 | Priv access map configuration, address low, high |
+| 0xac, 0xb0, 0xb4 | Context timestamp buffer control, pointer high, pointer |
+| 0xd0..0xdc | Number of WFI, CTA, GfxP and CILP save operations (statistics written by FECS) |
+| 0xec | Extended buffer control |
+| 0xf0 | Context ID (read back by the driver to identify a context) |
+| 0xf4 | Number of save operations (in the local per-GPC image: PPC info, PPC count bits 15:0, PPC mask bits 31:16) |
+| 0xf8 | Number of restore operations (local image: number of TPCs) |
+| 0xfc | Magic value: 0x600dc0de in the main image, 0xad0becab in a local (per-GPC) image |
+
+So the NVIDIA-firmware words patched above are the patch list (0x10..0x18), ZCULL (0x1c, 0x20), PM (0x28, 0x2c) and the save/restore
+counters (0xf4, 0xf8).
 
 ### 11.3 FECS methods
 
 FECS takes commands through 0x409500 (data) and 0x409504 (method); results arrive in the mailbox 0x409800 (and 0x409804). These
-methods are used with NVIDIA's firmware (nouveau's firmware implements 0x03, 0x09, 0x10, 0x16, 0x21, 0x25, 0x38, 0x39 too, unverified
-for the others):
+methods are used with NVIDIA's firmware; nvgpu `hw_gr_gp10b.h` gives the same numbers and adds 0x1a (preemption image size), 0x3a
+(configure the interrupt-completion option, data = context ID, used to arm CILP preemption) and 0x3d (write a timestamp record).
+nouveau's own firmware (GM107/GM108, `engine/gr/fuc/hub.fuc`) implements none of them: it accepts only command 1 (load the channel
+whose instance is in the data word) and command 2 (save the current context), answers every other command with error code 1
+(bad command) in its scratch register, and reports every firmware method from the pushbuffer with error 3 (bad firmware method).
+With that firmware the driver reads the context size from 0x409804 at boot and generates the golden context with command 1 (7.10).
 
 | Method | Data | Before | Completion |
 |---|---|---|---|
@@ -1425,17 +1659,34 @@ The method lists are in the companions: [MaxwellPascal.Methods3D.md](MaxwellPasc
 
 - **Texture header format.** MAXWELL_A and later understand two TIC layouts. Set SET_SELECT_MAXWELL_TEXTURE_HEADERS (3D method 0x0f10,
   compute method 0x0218) to TRUE to use the Maxwell layout (Mesa does this only on MAXWELL_A and MAXWELL_COMPUTE_A and relies on the
-  Maxwell layout without the write on later classes; unverified as a reset default); the layout is given by HEADER_VERSION (bits 87:85 of
+  Maxwell layout without the write on later classes); the layout is given by HEADER_VERSION (bits 87:85 of
   the 256-bit header): 0 one-dimensional buffer, 1 pitch with colour key, 2 pitch, 3 block-linear, 4 block-linear with colour key.
-  Layouts: [MaxwellPascal.Descriptors.md](MaxwellPascal.Descriptors.md). Image size limits used by Mesa: 1D and 2D images up to 0x4000
-  texels before PASCAL_B and 0x8000 from PASCAL_B, 3D 0x4000, cube 0x8000. Mesa states that the 0x4000 limit before PASCAL_B comes
-  from the copy engine, not from the texture or render units (which it says handle larger sizes); the exact hardware limits are
-  unverified.
+  Layouts: [MaxwellPascal.Descriptors.md](MaxwellPascal.Descriptors.md). NVIDIA's open-gpu-doc class headers keep the method in
+  MAXWELL_B, PASCAL_A and PASCAL_B (3D 0x0f10, compute 0x0218, values FALSE/TRUE). They also show that the Kepler header layouts
+  (TEXHEADV2/TEXHEAD2) are still defined in `clb097tex.h` and `clb197tex.h` but are gone from `clc097tex.h`/`clc197tex.h`, so a
+  Pascal header has only the Maxwell form. NVIDIA's method-default lists (`gr/sw_method_init.bin` of gm200, gp100, gp102, gp108,
+  gp10b in linux-firmware) do not set the method. Its reset value on MAXWELL_B is therefore not documented; a driver should write
+  TRUE on every class that has the method, which costs nothing (see the hardware-test list in 19).
+  Image size limits used by Mesa: 1D and 2D images up to 0x4000 texels before PASCAL_B and 0x8000 from PASCAL_B, 3D 0x4000, cube
+  0x8000. Mesa states that the 0x4000 limit before PASCAL_B comes from the copy engine, not from the texture or render units. The
+  header fields bound what the texture unit can be told (open-gpu-doc `cl*tex.h`, block-linear layout): Maxwell has a 16-bit
+  WIDTH_MINUS_ONE, a 16-bit HEIGHT_MINUS_ONE and a 14-bit DEPTH_MINUS_ONE (at most 65536 x 65536 x 16384); Pascal adds one bit to each
+  (WIDTH_MINUS_ONE bits 144:128, HEIGHT_MINUS_ONE_BIT16 at 146, DEPTH_MINUS_ONE_BIT14 at 145: at most 131072 x 131072 x 32768). A 1D
+  buffer header holds a 32-bit WIDTH_MINUS_ONE. The render-target and copy-engine limits are not stated by any source.
 - **Compute launch.** A dispatch is described by a 256-byte, 256-byte-aligned Queue Meta Data (QMD): version 1.7 on Maxwell (Mesa's
-  NVK) or 0.6 (Mesa's gallium driver, Kepler layout), version 2.1 on Pascal. Launch: SEND_PCAS_A (compute method 0x02b4) = QMD address
+  NVK) or 0.6 (Mesa's gallium driver, Kepler layout), version 2.1 on Pascal. NVIDIA's `clb0c0qmd.h` and `clb1c0qmd.h` define both
+  0.6 and 1.7 for the Maxwell compute classes, and `clc0c0qmd.h`/`clc1c0qmd.h` define 1.7, 2.0 and 2.1 for Pascal. Every layout has
+  QMD_VERSION in bits 579:576 and QMD_MAJOR_VERSION in bits 583:580. 1.7 keeps every 0.6 field in place and only gives meaning to bits
+  that 0.6 marks reserved (the queue and dependent-QMD fields, CWD reference counts, FP32 NaN behaviour, SM disable masks). A 0.6 QMD
+  with its reserved bits zero is therefore also a valid 1.7 QMD, consistent with both Mesa drivers working. Whether the hardware reads the
+  version fields at all is not stated (19). Launch: SEND_PCAS_A (compute method 0x02b4) = QMD address
   >> 8, then SEND_SIGNALING_PCAS_B (0x02bc) = 3 (invalidate and schedule). MAXWELL_COMPUTE_B adds INVALIDATE_SKED_CACHES (0x0298).
   Indirect dispatch: the grid size words are at QMD byte offset 48: on Pascal three 32-bit words (12 bytes); on Maxwell 8 bytes at
-  +48 and 4 bytes at +54 (unverified that the last overlaps bits used for other fields).
+  +48 and 4 bytes at +54. In the Maxwell layouts (0.6 and 1.7) CTA_RASTER_WIDTH is bits 415:384 (bytes 48..51), HEIGHT bits 431:416
+  (bytes 52..53), DEPTH bits 447:432 (bytes 54..55) and CTA_RASTER_WIDTH_RESUME bits 479:448 (bytes 56..59), so the 4-byte write at +54
+  also overwrites the low 16 bits of WIDTH_RESUME. In the Pascal layouts (2.x) WIDTH is bits 415:384, HEIGHT bits 431:416, bits 447:432
+  are reserved and DEPTH is bits 463:448, so the third word must go to +56 and the resume fields live elsewhere (bits 255:192
+  in 2.1, bits 1727:1664 in 2.0; `clc0c0qmd.h`, `clc1c0qmd.h`).
 - **Shared memory.** Per SM: 64 KiB on SM 5.0 (GM107/GM108), 5.3 (GM20B), 6.0 (GP100) and 6.2 (GP10B); 96 KiB on SM 5.2
   (GM200..GM206) and 6.1 (GP102..GP108). Mesa takes these from NVIDIA's tuning guides; the hardware does not report them.
   SMs per TPC: 2 on GP100, 1 on every other chip here.
@@ -1446,8 +1697,9 @@ The method lists are in the companions: [MaxwellPascal.Methods3D.md](MaxwellPasc
   gallium) that makes FECS write a register: wait for idle; SET_MME_SHADOW_SCRATCH(0) (method 0x3400) = 0, scratch(1) = value,
   scratch(2) = mask; SET_FALCON04 (method 0x2310) = register address; loop until scratch(0) reads 1. Uses: clear 0x419f78 bit 3 (allow
   loads in helper invocations), clear 0x419e44 bit 14 (warp error report mask), 0x418800 bits 24:23 (conservative rasterization,
-  MAXWELL_B and later). The FECS firmware feature behind SET_FALCON04 is NVIDIA's; nouveau's firmware (GM107) does not implement it
-  (unverified).
+  MAXWELL_B and later). The FECS firmware feature behind SET_FALCON04 is NVIDIA's. nouveau's firmware (GM107) does not implement
+  it: `hub.fuc` treats every firmware method as an error (11.3), so on GM107 with that firmware these writes fail and the kernel
+  must make them itself (7.8 step 8 does it for 0x419f78).
 - **Conservative rasterization** exists from MAXWELL_B.
 - **SM versions** for the shader compiler: 5.0, 5.2, 5.3, 6.0, 6.1, 6.2 (1.1). The instruction encoding is in
   [ShaderIsa.md](ShaderIsa.md).
@@ -1495,8 +1747,14 @@ GP102 channel start-up (DMA channel `ctrl`, push buffer `push`):
 4. 0x610490 + 0x10*ctrl = 0x00000013 (core channel, ctrl 0: 0x01000013).
 5. Poll bit 31 of 0x610490 + 0x10*ctrl clear (2 s).
 
-GP102 channel error: 0x6111f0 + 12*chid (bits 11:2 method), 0x6111f4 + 12*chid (data), 0x6111f8 + 12*chid (extra word, meaning
-unverified); acknowledge with 0x61009c = 1 << chid and 0x6111f0 + 12*chid = 0x90000000.
+GP102 channel error: 0x6111f0 + 12*chid (bits 11:2 method), 0x6111f4 + 12*chid (data), 0x6111f8 + 12*chid (a third word nouveau
+only logs); acknowledge with 0x61009c = 1 << chid and 0x6111f0 + 12*chid = 0x90000000.
+No source documents these registers for GP102. NVIDIA's GV100 display manual (`open-gpu-doc/manuals/volta/gv100/
+dev_display_withoffset.ref.txt`) has the same three-word, 12-byte-stride group at 0x611020 + 12*i: EXCEPT (bits 11:0 method offset,
+bits 14:12 reason: 1 pushbuffer error, 2 trap, 3 reserved method, 4 invalid argument, 5 invalid state, 7 unresolvable handle; bits
+29:28 restart mode: 0 resume, 1 skip, 2 replay; bit 31 restart trigger), EXCEPTARG (the method's data) and EXCEPTERR (bits 23:0
+error code). Read with that layout, nouveau's acknowledge value 0x90000000 means "restart, skipping the failed method", and the third
+word is the error code. Applying the GV100 layout to GP102 is an inference; the hardware-test list in 19 has the check.
 
 ## 13. Video and other engines
 
@@ -1539,7 +1797,7 @@ PMC (5.1) tells which unit interrupted. Per unit:
 | PGRAPH | 0x400100 | 14.2 |
 | CE | 13.1 | log, clear |
 | LTC | 0x00017c (Maxwell) / 0x0001c0 (Pascal), then per slice 0x14040c.. | log causes (5.6), write the slice status back |
-| FB | 0x000100 bits 0x08000000 and 0x00002000 | MMU/FB error reporting (unverified decoding) |
+| FB | 0x000100 bits 0x08000000 and 0x00002000 | MMU/FB error reporting. Bit 13 (0x2000) is PFB (NVIDIA `gp100-msi-intr.txt`, nvgpu); the cause registers behind it are not decoded by nouveau, and bit 27 (0x08000000) is unnamed (19) |
 | Fault buffer | 0x002a7c/0x002a80 | consume entries between GET and PUT, then write GET |
 | PRIVRING | 0x120058, 0x12005c | log station error registers (5.4), ack with 0x12004c = 2; GM20B: reset the ring (7.3) if 0x120058 bits 2:0 are set |
 | SEC2 / PMU falcon | falcon 0x008 & 0x01c | 8.8 |
@@ -1624,8 +1882,14 @@ GPPTR, 0x8000 GPENTRY, 0x10000 GPCRC, 0x20000 PBPTR, 0x40000 PBENTRY, 0x80000 PB
 METHODCRC, 0x800000 DEVICE (a method for a software object: run it in software), 0x2000000 SEMAPHORE, 0x4000000 ACQUIRE, 0x8000000
 PRI, 0x20000000 NO_CTXSW_SEG, 0x40000000 PBSEG, 0x80000000 SIGNATURE.
 
-After handling: write 0x0400c0 + 0x2000n = 0x80600008 (replaces the faulting method so the PBDMA can continue; unverified exact
-meaning), then write the status back to 0x040108 + 0x2000n, then 0x0025a0 = BIT(n).
+After handling: write 0x0400c0 + 0x2000n = 0x80600008 (replaces the faulting method so the PBDMA can continue), then write the
+status back to 0x040108 + 0x2000n, then 0x0025a0 = BIT(n).
+NVIDIA's nvgpu (`gk20a/fifo_gk20a.c`, `hw_pbdma_gm20b.h`) names the METHOD0 fields: bit 31 VALID, bit 22 FIRST, bits 18:16 subchannel,
+bits 13:2 method address (dword index). It resets a faulting method to VALID | FIRST | address of the NOP method (byte 0x8), i.e.
+0x80400008, so the PBDMA executes a harmless NOP in its place. nouveau's 0x80600008 also sets bit 21, which no nvgpu header names
+(19); both values replace the method with a NOP. nvgpu does this for METHOD, PBENTRY (also resetting PB_HEADER 0x040084 to FIRST
+\| non-incrementing type, 0x60400000) and DEVICE interrupts. For DEVICE (software method) interrupts it walks the four method slots
+METHOD0..3 (0x0400c0 + 8i) and resets only those whose subchannel is 5, 6 or 7: those subchannels carry software methods.
 
 INTR_1 (0x040148 + 0x2000n, enable 0x04014c + 0x2000n): 0x1 HCE_RE_ILLEGAL_OP, 0x2 HCE_RE_ALIGNB, 0x4 HCE_PRIV, 0x8
 HCE_ILLEGAL_MTHD, 0x10 HCE_ILLEGAL_CLASS; extra information in 0x040150/0x040154 + 0x2000n; write the status back.
@@ -1637,7 +1901,7 @@ Temperature:
 | Chips | Register | Decoding |
 |---|---|---|
 | GM107..GM206 | 0x020400 | Degrees C. Valid only when fuse word 0x1a8 (BAR0 0x021100 + 0x1a8 = 0x0212a8) reads 1; otherwise the chip has no usable sensor |
-| Pascal dGPU | 0x020460 | bit 29 = valid (no reading when clear), bit 30 = value comes from the shadow sensor; temperature in degrees C = (value & 0x1fff8) >> 8 |
+| Pascal dGPU | 0x020460 | bit 29 = valid (no reading when clear), bit 30 = value comes from the shadow sensor; temperature in degrees C = (value & 0x1fff8) >> 8. nvgpu (`hw_therm_gp106.h`) names the register TSENSE: bits 16:3 a signed fixed-point value with 5 fraction bits (range -40 to 135 degrees C), bits 30:29 state (1 valid, 2 shadow) |
 
 Sensor set-up (GM107..GM206, at therm init and resume): if fuse 0x1a8 reads 1, masked write 0x020008 bits 31 and 15 = 1 and 0,
 masked write 0x02000c bits 31, 1 and 0 = 0, then wait 20 ms for the reading to settle. GM107 also starts the fan tachometer:
@@ -1647,8 +1911,24 @@ thermal interrupts), 0x020100 = 0xffffffff (acknowledge them), 0x001100 = 0x0001
 
 Thermal thresholds: the hardware has the g84 alarm registers ([NV50Tesla.md](NV50Tesla.md): 0x020000 interrupt enables,
 0x020480/0x020484 shutdown temperature/hysteresis, 0x0204c4 fan boost, 0x0204c0 critical, status 0x020100), but nouveau programs
-none of them on these chips: it polls the temperature in software and reacts itself. Pascal: no thresholds are programmed
-(unverified hardware support).
+none of them on these chips: it polls the temperature in software and reacts itself. Pascal: no thresholds are programmed by
+nouveau, and NVIDIA's nvgpu programs none on GP106 either (temperature limits on the dGPUs belong to NVIDIA's PMU firmware).
+Whether the g84 alarm registers still work on GM200..GP108 is a hardware test (19).
+
+Thermal slowdown on the Tegra parts (nvgpu `common/therm/therm_gm20b.c`; `therm_gp10b.c` is the same). The SoC's thermal sensors
+raise three external events, and the GPU slows its clock on them:
+
+1. 0x020798 (USE_A) = 0x7: enable external events 0..2.
+2. 0x020700, 0x020704, 0x020708 (EVT_EXT_THERM_0/1/2): slowdown factor in bits 13:8 = 0x2, 0x6, 0xe.
+3. Gradual slowdown table: 0x0202c8 (table 0) holds five 6-bit factors 0x1, 0x2, 0x6, 0xe, 0xe, and 0x0202cc (table 1) five times
+   0xe. Factor codes: 1 = divide by 1.5, 2 = by 2, 6 = by 4, 0xe = by 8.
+4. 0x0203c0 (CLK_TIMING(0)): enable gradual slowdown. 0x020130 (CONFIG2): bit 31 gradual-slowdown enable, bit 24 extended slowdown
+   factor. 0x0202c4 (GRAD_STEPPING1): bits 16:0 step duration = 32. 0x0202c0 (GRAD_STEPPING0): bit 0 feature enable.
+
+The idle slowdown factor of each clock is at 0x020160 + 4*i (bits 21:16). For engine-level clock gating nvgpu sets the idle filter
+in each engine's gate control 0x020200 + 4*engine (the PFIFO engine ID): exponent 9, mantissa 2 (2 << 9 = 1024 clocks idle before
+gating) on GM20B and GP10B, exponent 2, mantissa 1 on GP106; it clears the FECS and hub MMU idle filters at 0x020288/0x02028c
+(`therm_gm20b.c`, `therm_gp10b.c`, `therm_gp106.c`).
 
 Fan (GM107 only, PWM output): divider 0x10eb20 bits 12:0, duty 0x10eb24 bits 12:0 (read). Set: masked write 0x10eb10 bits 12:0 =
 divider, 0x10eb14 = duty \| 0x80000000. PWM input clock = crystal frequency. Fan tachometer: GT215 scheme. GM200 and Pascal: no fan
@@ -1676,11 +1956,11 @@ and resubmit the runlists.
 | 0x000260 | all here | Do not write it; the Fermi/Kepler "unk260" toggles around firmware loads do not apply |
 | Compression on Pascal | GP100..GP108 | Use the uncompressed fallback kinds (9.3) |
 | Screen tile mapping | GM200+ with 2/8, 4/16, 6/24 GPC/TPC counts | Use the fixed tables of 7.8; the general algorithm produces mappings that fail there |
-| SM ID order | GM200+ | nouveau uses the GM107 order; NVIDIA uses a different, unknown order (unverified effect) |
+| SM ID order | GM200+ | nouveau uses the GM107 (TPC-major) order, which NVIDIA's nvgpu also uses on GM20B, GP10B and GP106 (7.8); NVIDIA's desktop driver is said by nouveau to differ |
 | VPR locked at boot | GP102..GP108 | Run the NVDEC scrubber (7.6) before using VRAM |
 | ACR without RTOS | GM200..GM206, GP100 | Restarting FECS/GPCCS needs a full unload + load of the HS ACR |
 | Address remapper | GP100+ | Clear 0x100c14 bit 18 |
-| GP100 FB | GP100 | Copy 0x100c80/0x100cc4/0x100cc8/0x100ccc to 0x1fac80.. (purpose unknown) |
+| GP100 FB | GP100 | Copy 0x100c80/0x100cc4/0x100cc8/0x100ccc to 0x1fac80.. (the NVLink high-speed hub MMU's copies, 7.4 step 8) |
 | Helper invocation loads | GM107, and GM200+ through user-space SET_PRIV_REG | Clear 0x419f78 bit 3 |
 
 ## 17. Kernel-to-user interface
@@ -1731,34 +2011,79 @@ fields of 14.3.
 
 ## 19. Open gaps
 
-- PCI device IDs: nouveau's name table stops at Maxwell; the Pascal IDs in [MaxwellPascal.PciIds.md](MaxwellPascal.PciIds.md) come
-  from NVIDIA's released-name table in Mesa, which gives names but not chips. The ID-to-chip mapping in that file is unverified;
-  the chip must be identified from PMC_BOOT_0.
-- Product names in 1.1 are unverified.
-- Firmware for NVDEC/NVENC video decoding and encoding, and PMU firmware for dGPU clocks, power management and Pascal compression
-  tag RAM, are not available; those features cannot be implemented from these sources.
-- Pascal compression: the tag RAM set-up is done by NVIDIA's PMU firmware; its registers are unknown.
-- Pascal replayable fault buffer entry layout (32 bytes) is not decoded by the sources.
-- GM200..GP108 clock and voltage control are not covered by the sources. Thermal alarm thresholds are not programmed by nouveau on
-  any of these chips (it polls); whether the g84 alarm registers behave as on Tesla is unverified, and Pascal has no documented
-  equivalent.
-- Meaning of: register 0x000260 (only known not to be used here); GP100 registers 0x1fac80.., 0x10ecc0, 0x9a065c, 0x9a0584,
-  0x9a0160; the PBDMA reset value 0x80600008; RAMFC words 0xf8/0xfc; PBDMA +0x12c value 0x000f4240; the GK20A/GM20B ring writes
-  0x122354/0x128328/0x124320; GP10B 0x009080 = 0x800186a0; the context pointer bit 2; the hardware meaning of PTE v1 bit 60
-  (9.2 gives how nouveau fills it); PTE v2 bit 4 and the tag field width.
-- The 0x100 bytes reserved after the WPR headers on GP102+, the purpose of the extra words in SEC2 v1 messages, and the success
-  value 0x1d of the GP102 unload image are taken from the driver without explanation.
-- Whether flcn_bl_dmem_desc_v2 boot-loader descriptors for SEC2 v1 carry argc/argv.
-- The GM200 VBIOS devinit argument area: the meaning of the slots at +0x08 and +0x10 beyond "DMEM address of tables / scripts".
-- NVIDIA's SM numbering on GM200+ (nouveau notes that it differs; effects unknown).
-- QMD 0.6 versus 1.7 acceptance on Maxwell: Mesa uses both; whether the hardware distinguishes them by a version field is not
-  stated.
-- The largest 2D texture size (0x4000 before PASCAL_B, 0x8000 from PASCAL_B) is Mesa's limit, attributed by Mesa to the copy
-  engine; the hardware limits of the texture, render and copy units are not stated.
-- The SET_PRIV_REG mechanism through FECS (SET_FALCON04) is a feature of NVIDIA's FECS firmware; its exact protocol beyond what Mesa
-  does is not documented.
-- SEC2 and NVDEC falcon base addresses come from PTOP; fixed values are not given by the sources for these chips.
-- Falcon CPUCTL bit 6 (use the 0x130 alias to start the falcon): when the hardware sets it is not stated.
-- Which chips report PTOP engine type 0x0f (NVENC instance 1), and whether GP100 lists IOCTRL (type 0x12).
-- The posted check: the VGA CRTC 0x00/0x1a fallback follows nouveau; whether NVIDIA's driver uses the same test is not stated.
-- No hardware was available: nothing in this document was tested on a real GPU.
+Each entry says what is unknown, where it was looked for, and what would settle it. "Searched" always includes nouveau (Linux
+`drivers/gpu/drm/nouveau`), Mesa, NVIDIA's nvgpu, the open-gpu-kernel-modules 570.144 headers (UVM hwref and swref/published),
+open-gpu-doc (Pascal notes, class headers, the Volta/Turing manuals), envytools and the linux-firmware containers.
+
+Every remaining gap is in one of three groups: no public source (this list), only a hardware run can confirm (next list), or a
+hardware detail a driver does not need (last list).
+
+### No public source
+
+- Firmware for NVDEC/NVENC video decoding and encoding, and PMU firmware for dGPU clocks, voltage and power management, are not in
+  linux-firmware (only `gp10b/pmu` and the ACR/GR/SEC2 images exist). nvgpu drives GP106 clocks through NVIDIA's PMU firmware
+  (`gp106/clk_gp106.c` only measures frequencies with clock counters, from a 108 MHz crystal reference); the PMU interface itself is
+  not documented. These features cannot be implemented from the sources; a driver runs the dGPUs at their boot clocks.
+- PMC interrupt bit 27 (0x08000000), which nouveau routes to its PFB handler together with bit 13: no Maxwell/Pascal source names it
+  and NVIDIA's GV100 `dev_master.ref.txt` leaves bit 27 undefined. A driver handles it as nouveau does (14.1).
+- SEC2 version 1 messages: the two extra words of the version 1 bootstrap command (Firmware companion) are written 0 by nouveau;
+  nvgpu's SEC2 interface (`include/nvgpu/sec2if/sec2_if_acr.h`, for NVIDIA's own SEC2 firmware) has no such words, only flags
+  (0 = reset the falcon, 1 = do not) and the falcon ID. Writing 0 works with the linux-firmware SEC2 images.
+- SET_FALCON04 / SET_PRIV_REG: the FECS side of the mechanism (which registers the firmware accepts, its error reporting) is a
+  feature of NVIDIA's FECS firmware; only the protocol Mesa uses (11.6) is known.
+
+Facts applied by analogy from another chip, each marked where it is used: the display exception register layout for GP102 (12,
+from GV100); the PBDMA TIMEOUT unit and the ACQUIRE field widths (5.8, 10.1, from GV100); the ring command value 4 and the ring
+master CG1 register (5.4, from NVIDIA's NVSwitch LR10 ring master); the FBP station MASTER_CONFIG layout (5.4, from GK20A).
+
+### Needs a hardware test
+
+No Maxwell or Pascal GPU was available: nothing in this document was tested on real hardware. These items have an expected
+behaviour from a source but need a machine to confirm:
+
+- HS ACR unload on GP102..GP108 completes with mailbox 0 = 0x1d (nouveau). nvgpu never runs the unload image. Test: run the
+  unload, read both mailboxes, then check that the WPR registers (0x100cd4 index 2/3) read back cleared.
+- PTOP engine types: which chips report type 0x0f (NVENC1) instead of 0x0e with an instance number, and whether GP100 lists IOCTRL
+  (0x12) for its NVLink controller (numbers from NVIDIA's GV100 `dev_top.ref.txt`; GP100 has three NVENCs, PMC bits 1/4/16). Test:
+  dump the 64 PTOP words on GM204/GM206 and GP100.
+- SM numbering on GP100 (two SMs per TPC): nvgpu covers only one-SM-per-TPC chips with its TPC-major order. Test: run a compute
+  kernel that records SM IDs and compare with the order of 7.8.
+- Reset value of SET_SELECT_MAXWELL_TEXTURE_HEADERS on MAXWELL_B/PASCAL: expected TRUE-equivalent behaviour on Pascal (its headers
+  only have the Maxwell layout). Test: sample a texture through a Maxwell-layout header without writing the method.
+- Whether the hardware reads the QMD version fields (bits 583:576) on Maxwell: both 0.6 and 1.7 QMDs work with Mesa; a QMD with
+  deliberately wrong version numbers would show whether launches are rejected.
+- The texture size encodable in the headers (Maxwell 65536 x 65536 x 16384, Pascal 131072 x 131072 x 32768) against what the
+  texture, render-target and copy units accept (Mesa limits 2D to 0x4000 before PASCAL_B, citing the copy engine). Test: create,
+  render to and copy surfaces at each limit.
+- The g84 thermal alarm registers on GM200..GP108 (0x020480/0x020484, 0x0204c0, 0x0204c4, interrupt enables 0x020000): expected
+  to behave as on Tesla, but no driver programs them on these chips. Test: set a threshold below the current temperature and
+  watch 0x020100 and the THERM PMC bit (18).
+- GP102 display channel error words (12): expected to follow the GV100 EXCEPT/EXCEPTARG/EXCEPTERR layout. Test: send an invalid
+  method on a display channel and decode the three words.
+- CPUCTL_ALIAS_EN (falcon CPUCTL bit 6): expected to be set by the HS ACR when it loads a falcon in LS mode (inferred from nvgpu).
+  Test: read CPUCTL of FECS/GPCCS before and after the ACR bootstrap.
+- Order of LSF entries in the WPR: nouveau and nvgpu use different orders and both boot; an image with a third order would confirm
+  that the ACR does not depend on it.
+- The posted check (7.2): nvgpu does not test whether a GP106 is posted and always runs the devinit, waiting for the falcon halt and
+  0x02240c bit 1; nouveau's VGA CRTC fallback for boards whose scripts leave the bit clear has no second source. Test: read
+  0x02240c and the CRTC registers on cold boot with and without the x86 option ROM having run.
+- Compression tag store base on the Pascal dGPUs (GP100..GP108): nvgpu sizes and clears it on GP106 with the GP10B code (7.5) but
+  never writes 0x17e278 there (`init_cbc = NULL`), and nouveau does not use compression on Pascal. Unknown: who programs the base
+  (VBIOS devinit, PMU or ACR firmware) and whether the host may write it. Test: read 0x17e278, 0x17e280 and 0x17e3f4 after boot;
+  then write a base for a cleared tag store, map a compressed kind and check that rendering through it matches an uncompressed
+  reference. Until then a driver maps compressed kinds with their uncompressed fallback, as nouveau does.
+- The PBDMA TIMEOUT unit (microseconds on GV100, 5.8) and the ring command value 4 (ENUMERATE_AND_START_RING on NVSwitch LR10, 5.4)
+  on these chips: both drivers write the same values, so only the names are unconfirmed.
+
+### Not needed by a driver
+
+These values are written exactly as recorded; the reference drivers that write them (nouveau, and nvgpu where it covers the chip)
+work without knowing their meaning:
+
+- 0x000260: not used on these chips (the Fermi/Kepler toggles around firmware loads are not done; the open-gpu-doc 0x260 entries are
+  PCI configuration space, not BAR0). envytools lists it only as an unknown PFIFO-engine register from GF100.
+- GP100 0x10ecc0 = 0xffffffff, 0x9a0584 bits 28/24 and 0x9a0160 bit 4 at the end of the RAM scripts (7.4): written as recorded, as nouveau does (nvgpu has no GP100 support).
+- RAMFC word 46 (0xb8) = 0xf8000000: nouveau writes it, nvgpu leaves it 0; both run channels.
+- Bit 21 of nouveau's PBDMA method reset value 0x80600008: nvgpu's 0x80400008 lacks it (GV100's METHOD0 has no field there either);
+  both replace the faulting method with a NOP.
+- DECODE_CONFIG (0x122204) value 2: both drivers write it at ring start-up; only value 1 is named.

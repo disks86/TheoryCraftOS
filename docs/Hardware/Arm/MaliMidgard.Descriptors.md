@@ -17,7 +17,7 @@ document); where v4 and v5 differ, both layouts are listed.
 - `padded` (8 bits): a value of the form (2*odd + 1) << shift, stored as shift in bits [4:0] and odd in bits [7:5].
 - `ulod`/`slod`: unsigned/signed fixed point with 8 fractional bits (stored = round(value * 256)).
 - `Pixel Format` (22 bits): bits [11:0] are four 3-bit channel selectors (R, G, B, A order; values from the Channel
-  enum), bits [19:12] are the Format enum, bit 20 selects sRGB, bit 21 is not described (unverified; write 0).
+  enum), bits [19:12] are the Format enum, bit 20 selects sRGB, bit 21 is not described by any source (write 0; MaliMidgard.md section 19).
 - Modifiers: "stored = value - 1" means program N-1 to get N; "stored = value >> n" means the low n bits of the value
   must be zero and are dropped; "stored = log2(value)" requires a power of two.
 - A field whose type names another structure embeds that structure at the given position.

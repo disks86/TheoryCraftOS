@@ -7,9 +7,10 @@ This document covers the render side of the Intel integrated graphics that prece
 
 - For Gen3 it describes everything needed to render: bus resources, the global GTT, fence registers and tiling, the single command
   ring, the MI and BLT commands, the complete 3D state and primitive packets and the fragment program instruction encoding.
-- For Gen2 it describes the kernel side only (GTT, ring, interrupts, quirks). The Gen2 3D pipeline is a fixed-function texture blend
-  pipeline with different state packets; neither reference tree contains a driver for it, so it is not documented here (see
-  section 19).
+- For Gen2 it describes the kernel side here (GTT, ring, interrupts, quirks). The Gen2 3D pipeline, a fixed-function texture
+  blend pipeline with its own state packets, is in the companion [Gen3.Gen2Render.md](Gen3.Gen2Render.md), with its constant
+  tables in [Gen3.Gen2Commands.md](Gen3.Gen2Commands.md).
+- The MPEG-2 motion compensation engine of the 945 class (the `3DMPEG` packets) is in [Gen3.MpegMC.md](Gen3.MpegMC.md).
 - The display engine (pipes, planes, PLLs, LVDS/SDVO/CRT/TV outputs, overlay, hotplug) is in [DisplayLegacy.md](DisplayLegacy.md).
 - The generic GEM object model, execbuffer and relocation rules shared with later generations are in
   [MemoryAndSubmission.md](MemoryAndSubmission.md). The next generation is in [Gen4Gen5.md](Gen4Gen5.md).
@@ -86,6 +87,35 @@ Linux (commit 21eda3ea, 7.4-rc7):
 - `intel_clock_gating.c`, `i915_gmch.c`, `include/drm/intel/pci_config.h`, `include/drm/intel/mchbar_regs.h`: clock gating, MCHBAR.
 - `i915_pci.c`, `include/drm/intel/pciids.h`: device table and feature flags.
 - `i915_getparam.c`, `include/uapi/drm/i915_drm.h`, `gem/i915_gem_execbuffer.c`: kernel-to-user interface.
+- `i915_driver.c` (MSI policy), `i915_gpu_error.c` (error capture), `display/intel_fb.c` (tile sizes), `i915_overlay.c`
+  (`MI_OVERLAY_FLIP` use), `display/i9xx_wm.c` (INSTPM self-refresh bit).
+
+Linux v3.10 and v2.6.32 (fetched from the public kernel tree by tag, not in the reference trees): `intel_display.c` of v3.10
+(`intel_gen2_queue_flip`, `intel_gen3_queue_flip`: the Gen2/Gen3 `MI_DISPLAY_FLIP` operands), `i915_reg.h` and `intel_pm.c` of
+v3.10 (`INSTPM` bits 11 and 12), `i915_dma.c` of v2.6.32 (the 830/845 `MI_BATCH_BUFFER` path). Mainline removed these paths
+later; where they are cited the fact is marked with the version.
+
+Other open-source drivers in the reference area (all read only for hardware facts):
+
+- mesa-amber 21.3.9 (commit 027ccc8), `src/mesa/drivers/dri/i915/`: the classic DRI driver for both Gen2 (`i830_*`) and Gen3
+  (`i915_*`): Gen2 3D state, texture and blend programming, mip layouts.
+- xf86-video-intel (commit 4a64400): `src/uxa/i830_reg.h`, `i830_3d.c`, `i830_render.c`, `i915_3d.c`, `i915_reg.h`,
+  `intel_uxa_video.c`, `intel_hwmc.c`, `intel_batchbuffer.c` (UXA's Gen2/Gen3 `MI_FLUSH` bits); `src/intel_module.c` (chip
+  generation table); `src/sna/gen2_render.{c,h}`, `gen3_render.{c,h}`, `kgem.c`, `kgem_debug_gen2.c`,
+  `sna_display.c`, `sna_video_hwmc.c`; `xvmc/i915_structs.h`, `xvmc/i915_xvmc.c` (the Intel-written MPEG-2 motion compensation
+  client); `src/legacy/i810/i810_reg.h` (register names and bits taken from the i810/i830 programmer's manuals, with page numbers;
+  also its own Gen2 PGTBL_ER decoding, section 5.2).
+- libdrm (commit 92e145c): `intel/intel_bufmgr_gem.c` (tiled allocation rules), `intel/intel_decode.c` (command decoder for
+  Gen2/Gen3 packets).
+- igt-gpu-tools 2.7 (commit fdd72b2): `tools/intel_error_decode.c` (PGTBL_ER decode), `lib/instdone.c` (INSTDONE bits),
+  `lib/rendercopy_i830.c`, `lib/rendercopy_i915.c`, `lib/igt_dummyload.c`, `tests/intel/gem_exec_nop.c` (batch chaining).
+
+Published documents consulted: the Intel graphics documentation index at `https://xorg.freedesktop.org/docs/intel/` (programmer's
+reference manuals from the 965 on; none for Gen2 or Gen3), and Intel's May 2002 white paper on zone rendering in the 845G
+(document 298587), which describes the binner concept without registers.
+
+Where these sources disagree with each other, both readings are given and the one the Linux mainline (or, for 3D packets, Mesa)
+follows is named.
 
 ## 3. Hardware overview
 
@@ -131,8 +161,9 @@ status page and raises the user interrupt. The finished colour buffer is shown b
 - The aperture size is the size of GMADR on Gen3. On Gen2 it comes from bit 0 of the bridge register `GMCH_CTRL` (section 4.2 note
   under the table: set means 64 MiB, clear means 128 MiB).
 - The GTT BAR should be mapped write-combined on Gen3. The aperture is mapped write-combined for CPU access to buffers.
-- Interrupt: legacy INTx, level triggered. No MSI is used on these chips (unverified for G33/Pineview, which the reference handles
-  with the same code path).
+- Interrupt: legacy INTx, level triggered. Linux enables MSI only from Gen5 on and leaves every Gen2 and Gen3 chip on INTx
+  (`i915_driver.c`): the 945G/GM advertise an MSI capability that does not work, and the same policy covers G33 and Pineview. A
+  driver should not enable MSI on any chip of this document.
 
 ### 4.2 Host bridge configuration registers (0:0.0)
 
@@ -182,7 +213,8 @@ early boot code reserves nothing in that case. 0 in the field (any chip) means n
 
 The memory controller registers needed for swizzle detection (section 9.5) are read through a mirror of the MCHBAR window inside
 the graphics MMIO BAR: MCHBAR offset X is MMIO offset 0x10000 + X. The reference driver still makes sure the MCHBAR window itself
-is enabled before it reads the mirror (whether the mirror works with the window disabled is unverified):
+is enabled before it reads the mirror (whether the mirror works with the window disabled is not documented by any source; see
+the hardware test list in section 19):
 
 1. On 915G/GM read DEVEN (bridge 0x54); the window is on when bit 28 is set. On every other chip read the 32-bit bridge register
    0x44; the window is on when bit 0 is set. If it is on, stop.
@@ -240,9 +272,76 @@ Writing 0 disables a fence. Follow every write with a read of the same register.
 | Offset | Name | Access | Fields |
 |---|---|---|---|
 | 0x2020 | PGTBL_CTL | RW | Bit 0 enable (Gen2, 915, 945; the reference never sets it on G33/Pineview). Bits 31:12 physical address of the GTT (Gen2, 915, 945). G33/Pineview: bits 3:1 GTT size (0 = 512 KiB, 1 = 256 KiB, 2 = 128 KiB; the encodings 3 = 1 MiB, 4 = 2 MiB, 5 = 1.5 MiB belong to later chips and do not occur on G33) |
-| 0x2024 | PGTBL_ER | RW | Page table error flags, one per client. Individual bits cannot be masked. Write 0 to clear (Gen3; not present on Gen2) |
+| 0x2024 | PGTBL_ER | RW | Page table error report. Gen3: one flag per client (table below); individual bits cannot be masked; write 0 to clear. Gen2: a client code and an error code (table below). Linux clears it only on Gen3 |
 | 0x2170 | GFX_FLSH_CNTL | W | Write 0 to flush the GTT write path (Gen3) |
 | 0x0070 | HIC (i830 class) | RW | Gen2: setting bit 31 starts a chipset write flush; the bit clears when done |
+
+PGTBL_ER on Gen3 (igt `tools/intel_error_decode.c`; the same names in xf86-video-intel `legacy/i810/i810_reg.h`; "PTE" means the
+client fetched an invalid GTT entry, "tiling" means an invalid tiling parameter):
+
+| Bit | Error |
+|---|---|
+| 29 | Cursor A invalid GTT PTE |
+| 28 | Cursor B invalid GTT PTE |
+| 27 | Mapping (texture) engine invalid tiling |
+| 26 | Mapping engine invalid GTT PTE |
+| 25 | Render cache (LC) invalid tiling |
+| 24 | Render cache invalid GTT PTE |
+| 23 | Binner vertex data invalid GTT PTE |
+| 22 | Binner instruction invalid GTT PTE |
+| 21 | Command streamer vertex data invalid GTT PTE |
+| 20 | Command streamer instruction invalid GTT PTE |
+| 19 | Command streamer invalid GTT (address outside the table) |
+| 18 | Overlay invalid tiling |
+| 16 | Overlay invalid GTT PTE |
+| 14 | Display C invalid tiling |
+| 12 | Display C invalid GTT PTE |
+| 10 | Display B invalid tiling |
+| 8 | Display B invalid GTT PTE |
+| 6 | Display A invalid tiling |
+| 4 | Display A invalid GTT PTE |
+| 1 | Host (CPU through the aperture) invalid PTE data |
+| 0 | Host invalid GTT PTE |
+
+PGTBL_ER on Gen2 (igt `tools/intel_error_decode.c`): bits 6:3 name the client and bits 2:0 the error.
+
+| Bits 6:3 | Client | Bits 2:0 | Error |
+|---|---|---|---|
+| 1 | Overlay TLB | 0 | Invalid GTT |
+| 2 | Display A TLB | 1 | Invalid GTT PTE |
+| 3 | Host TLB | 2 | Invalid memory |
+| 4 | Render TLB | 3 | Invalid TLB miss |
+| 5 | Display C TLB | 4 | Invalid PTE data |
+| 6 | Mapping TLB | 5 | Local memory not present |
+| 7 | Command stream TLB | 6 | Invalid tiling |
+| 8 | Vertex buffer TLB | 7 | Host to CAM |
+| 9 | Display B TLB | | |
+| 0xa | Reserved system memory | | |
+| 0xb | Compressor TLB | | |
+| 0xc | Binner TLB | | |
+
+xf86-video-intel `legacy/i810/i810_reg.h` gives a different Gen2 layout for the same offset (named PGE_ERR there, "for i845"):
+bits 31:12 hold the faulting page address, bits 5:3 (a 3-bit field) the client and bits 2:0 the error.
+
+| Bits 5:3 | Client | Bits 2:0 | Error |
+|---|---|---|---|
+| 0 | Capture | 0 | Invalid table |
+| 1 | Overlay | 1 | Invalid PTE |
+| 2 | Display | 2 | Mixed types |
+| 3 | Host | 3 | Page miss |
+| 4 | Render | 4 | Illegal transaction |
+| 5 | Blitter | 5 | Local memory |
+| 6 | Mapping | 6 | Tiled |
+| 7 | Command parser | | |
+
+The two decoders agree on clients 1, 3, 4, 6 and 7 and on error codes 0 to 6 in substance; they disagree on the width of the
+client field (igt 4 bits, 6:3; i810 3 bits, 5:3), on client 2 and 5 and on whether bits 31:12 hold an address. Mainline Linux
+prints the raw value only and follows neither. A Gen2 driver should log the raw value and decode both ways.
+
+The register is therefore present on Gen2 as well; how the Gen2 flags are cleared is not documented in any source (Linux does not
+clear it there). The individual PGTBL_ER bits cannot be masked, so on chips with frame buffer compression Linux masks the whole
+page-table error in EMR (section 14.1). xf86-video-intel's Gen3 list has no cursor bits (29, 28); those come
+from igt only.
 
 ### 5.3 Ring registers (render ring base 0x2000)
 
@@ -253,17 +352,17 @@ Writing 0 disables a fence. Follow every write with a read of the same register.
 | 0x2038 | RING_START | GTT address of the ring buffer, page aligned |
 | 0x203c | RING_CTL | Bits 20:12: ring length in bytes minus 4096. Bits 2:1 automatic head report (1 = every 64 KiB, 2 = every 128 KiB). Bit 0 valid (ring enabled). Gen3: bit 11 = streamer is in a wait |
 | 0x2080 | HWS_PGA | Bits 31:12: address of the status page: physical on Gen2, 915, 945; GGTT offset on G33 and Pineview |
-| 0x2088 | IPEIR | Error identity of the faulting instruction. Write 0 to clear |
+| 0x2088 | IPEIR | Error identity of the faulting instruction. Write 0 to clear. Its fields are not defined in any source (section 19) |
 | 0x208c | IPEHR | Header dword of the faulting or last executed instruction |
-| 0x2090 | INSTDONE | One "done" bit per pipeline unit; used only for hang diagnosis |
+| 0x2090 | INSTDONE | One "done" bit per pipeline unit (table below); used only for hang diagnosis |
 | 0x2094 | NOPID | Identifier from the last `MI_NOOP` that carried one |
 | 0x2098 | HWSTAM | Status page write mask: a 1 stops the corresponding interrupt status bit from being written to the status page. 32 bits on Gen3, 16 bits on Gen2 |
 | 0x209c | MI_MODE (Gen3) | Masked. Bit 8 stop ring; bit 9 (read) ring is idle |
 | 0x209c | SCPD0 | Masked; same offset as MI_MODE. Bit 6 FBC ignores 3D activity, bit 5 disable render clock gating in C states. The header marks it "915 and later", but the reference writes bit 6 on 85x and 865G (section 15.1) |
-| 0x20c0 | INSTPM | Masked. Bit 11 AGPBUSY interrupt enable (Gen3), bit 12 "self enable" (915GM only, meaning unverified), bit 9 TLB invalidate, bit 5 sync flush |
+| 0x20c0 | INSTPM | Masked on Gen3. Bit 12 memory self-refresh enable (915GM only; the display watermark code turns it off before changing the FIFO watermarks and back on afterwards; Linux v3.10 `intel_pm.c`, mainline `display/i9xx_wm.c`). Bit 11 AGPBUSY interrupt enable (Gen3): with it clear, the chip holds interrupts back while the CPU is in C3 (no AGPBUSY# assertion) until the CPU wakes for another reason; Linux sets it on every Gen3 chip in its clock-gating setup so that interrupts wake the CPU from C3 (`intel_clock_gating.c`; v3.10 named the bit "AGPBUSY_DIS", mainline "AGPBUSY_INT_EN" with the same meaning of a set bit). Bit 9 TLB invalidate, bit 5 sync flush. The i810/i830 manual bits (xf86-video-intel `legacy/i810/i810_reg.h`, "p281"): bit 5 AGP sync packet flush enable (reserved), bit 4 sync packet flush enable, bit 3 disable 2D instructions, bit 2 disable 3D instructions, bit 1 disable state variable updates, bit 0 disable palette and stipple loads |
 | 0x20c8 | ACTHD | Address of the instruction being executed (inside a batch: the batch address) |
-| 0x20d0 | DMA_FADD | i830 class: DMA fetch address |
-| 0x2140 | BBADDR | Address of the next batch-buffer dword (Gen3; unverified on Gen2) |
+| 0x20d0 | DMA_FADD | i830 class: DMA fetch address. Linux error capture records this register (`DMA_FADD_I8XX`), IPEIR and IPEHR on Gen2/Gen3 instead of BBADDR |
+| 0x2140 | BBADDR | Address of the next batch-buffer dword. Linux reads it in its engine dump on every generation, but its error capture reads it only from Gen4 on; whether it holds a valid value on Gen2 is not documented (section 19) |
 | 0x21d0 | ECOSKPD | Masked. Bit 0 flip-done semantics for the flip-pending interrupt bits, bit 3 clock gating only in C states (Pineview) |
 
 The other, unused rings have the same four registers at these bases (TAIL = base + 0x30 and so on):
@@ -290,7 +389,10 @@ The other, unused rings have the same four registers at these bases (TAIL = base
 | 0x20b4 | EMR | RW | Error mask: a 1 stops the error from raising the master error interrupt |
 | 0x20b8 | ESR | RO | Live error status |
 
-IIR/IMR/IER/ISR bits on Gen2 and Gen3 (only the low 16 bits exist on Gen2, unverified):
+IIR/IMR/IER/ISR bits on Gen2 and Gen3. Every defined bit is in the low 16 bits. On Gen2 the registers were accessed as 16-bit
+registers by Linux up to the removal of its separate Gen2 handler (`i8xx_irq_handler` in v3.10 reads and writes IIR, IMR and IER
+with 16-bit accesses); mainline now uses the Gen3 handler with 32-bit accesses on Gen2 as well. Both work, so a driver may use
+32-bit accesses and treat bits 31:16 as reserved on Gen2. The i810 register header lists the same registers as 16-bit wide.
 
 | Bit | Meaning |
 |---|---|
@@ -313,9 +415,47 @@ EIR/EMR/ESR bits:
 
 | Bit | Meaning |
 |---|---|
+| 5 | Vertex count exceeded the maximum (945 class; i810 register header "lpt/cst") |
 | 4 | Page table error (details in PGTBL_ER) |
+| 3 | Display overlay underrun (i810 register header) |
 | 1 | Memory refresh timer error |
 | 0 | Instruction error (invalid command; IPEIR/IPEHR hold the details) |
+
+INSTDONE (0x2090) unit bits (igt `lib/instdone.c`, matching xf86-video-intel `legacy/i810/i810_reg.h`). A set bit means the unit
+is idle; a hang shows the units whose bits stay clear.
+
+| Bit | Gen3 unit | Gen2 unit |
+|---|---|---|
+| 30 | IDCT (MPEG inverse transform) | - |
+| 29 | IQ (inverse quantisation) | - |
+| 28 | PR | - |
+| 27 | VLD (variable-length decode) | - |
+| 26 | Instruction parser | GMBUS |
+| 25 | Frame buffer compression | Frame buffer compression |
+| 24 | Binner | Binner |
+| 23 | Strips and fans (SF) | MPEG |
+| 22 | Setup engine (SE) | MECO |
+| 21 | Windowizer (WM) | MCD |
+| 20 | Intermediate Z (IZ) | MCSTP |
+| 19 | Perspective interpolation | Colour calculator (CC) |
+| 18 | Dispatcher | DG |
+| 17 | Projection and LOD | DCMP |
+| 16 | Dependent address calculation | Texture fetch (FTCH) |
+| 15 | Quad cache (defined; igt does not list it for Gen3) | IT |
+| 14 | Texture fetch | MG |
+| 13 | Texture decompression | MEC |
+| 12 | Sampler cache | PC |
+| 11 | Filter | QCC |
+| 10 | Bypass FIFO | TB |
+| 9 | Pixel shader | Windowizer (WM) |
+| 8 | Colour calculator | EF |
+| 7 | Map filter | Blitter |
+| 6 | Map L2 cache idle | Map L2 cache |
+| 5:3 | - | Secondary rings 3 to 1 |
+| 2 | Ring 2 enabled | Secondary ring 0 |
+| 1:0 | Rings 1, 0 enabled | Primary rings 1, 0 |
+
+The Gen2 unit abbreviations are those of the sources; their expansions are not given there.
 
 ### 5.5 Memory arbiter, power and clock gating
 
@@ -493,14 +633,33 @@ G33 and Pineview the fence alone is enough.
 
 ### 9.3 Tiling
 
-A tiled surface stores pixels in 4 KiB tiles so that vertically adjacent pixels share a page.
+A tiled surface stores pixels in tiles (4 KiB on Gen3, 2 KiB on Gen2) so that vertically adjacent pixels share a page.
 
-| Tiling | Tile width | Tile height | Chips |
-|---|---|---|---|
-| X | 512 bytes | 8 rows | Gen3 |
-| X | 128 bytes | 32 rows (unverified) | Gen2 |
-| Y | 128 bytes | 32 rows | all except 915G/GM |
-| Y | 512 bytes | 8 rows (unverified) | 915G/GM |
+| Tiling | Tile width | Tile height | Tile size | Chips |
+|---|---|---|---|---|
+| X | 512 bytes | 8 rows | 4 KiB | Gen3 |
+| Y | 128 bytes | 32 rows | 4 KiB | 945G/GM/GME, G33, Q33, Q35, Pineview |
+| Y | 512 bytes | 8 rows | 4 KiB | 915G, 915GM, E7221 (Y tiles laid out like X tiles) |
+| X | 128 bytes | 16 rows | 2 KiB | Gen2 |
+| Y | 128 bytes | 16 rows | 2 KiB | Gen2 |
+
+Sources: Linux `display/intel_fb.c` (tile size 2048 bytes on display version 2, X tile width 128 bytes there and 512 bytes
+otherwise; Y tile width 128 bytes where the chip has "128-byte Y tiling", which is every chip except 915G and 915GM, and 512 bytes
+on those two); xf86-video-intel `sna/kgem.c` (`kgem_get_tile_size`: Gen2 128 x 16 for both tilings, 915-class Y 512 x 8); libdrm
+`intel_bufmgr_gem.c` (height alignment 16 rows for any Gen2 tiled surface, 8 rows for X and for 915 Y, 32 rows for other Y).
+Gen2 X and Y tiles have the same dimensions; the byte order inside a Gen2 Y tile is not described by any source (section 19).
+
+Pitch and size chosen by the libdrm allocator for a tiled buffer (the rule Mesa and the X driver rely on):
+
+1. An untiled pitch is aligned to 64 bytes.
+2. For a tiled buffer, the tile width is 512 bytes for X (and for Y on 915G/GM), else 128 bytes. If the pitch would exceed 8192
+   bytes, the buffer is made untiled instead.
+3. The pitch is the smallest power of two that is at least the requested pitch and at least the tile width (always on Gen2/Gen3,
+   independent of relaxed fencing; `drm_intel_gem_bo_tile_pitch`).
+4. The height is rounded to the tile height of the table (16 rows for any Gen2 tiling, 2 rows for untiled buffers).
+5. Without relaxed fencing the object size is rounded up to a power of two of at least 1 MiB on Gen3 (512 KiB on Gen2); a buffer
+   that would need more than 128 MiB on Gen3 (64 MiB on Gen2) is made untiled. With relaxed fencing (kernels that bind the fence
+   region larger than the object) the size is only rounded to a page.
 
 Constraints for a tiled buffer on these chips:
 
@@ -584,18 +743,18 @@ MI commands valid on these chips:
 |---|---|---|---|
 | MI_NOOP | 0x00000000 | 1 | |
 | MI_USER_INTERRUPT | 0x01000000 | 1 | Raises IIR bit 1 |
-| MI_WAIT_FOR_EVENT | 0x01800000 | 1 | Bit 16 overlay flip, bit 6 plane B flip, bit 2 plane A flip, bit 1 plane A scan-line window |
-| MI_FLUSH | 0x02000000 | 1 | Bit 0 invalidate the texture (read/map) cache, bit 1 "exe" flush, bit 2 do not flush the render cache, bit 3 scene count, bit 4 end scene, bit 5 invalidate indirect state pointers |
+| MI_WAIT_FOR_EVENT | 0x01800000 | 1 | Bit 16 overlay flip done, bit 7 pipe B vertical blank, bit 6 plane B flip done, bit 5 pipe B scan-line window, bit 3 pipe A vertical blank, bit 2 plane A flip done, bit 1 pipe A scan-line window. Bits 18 and 17 (pipe B, A "start of vertical blank") exist only from the i965 on. Sources: Linux `intel_gpu_commands.h`, v3.10 `i915_reg.h`, xf86-video-intel `uxa/i830_reg.h` |
+| MI_FLUSH | 0x02000000 | 1 | Bit 0 invalidate the texture (read/map) cache, bit 1 "exe" (state instruction cache) flush, bit 2 do not flush the render cache, bit 3 scene count, bit 4 end scene, bit 5 invalidate indirect state pointers. Source disagreement: Linux names bit 3 "increment scene count" and bit 4 "flush the binner and increment the scene count"; xf86-video-intel (`uxa/i830_reg.h`, `legacy/i810/i810_reg.h`) names bit 3 "end scene" or "global snapshot count reset" and bit 4 "write dirty state". Linux mainline uses the Linux names and never sets bits 3 or 4. xf86-video-intel's UXA path does: its batch flush on Gen2/Gen3 is `MI_FLUSH` with bits 4 and 0 ("write dirty state" plus map cache invalidate, `uxa/intel_batchbuffer.c` `intel_batch_emit_flush`), and its SNA path and Mesa use bit 0 only. A driver needs neither bit; plain `MI_FLUSH` flushes the render cache |
 | MI_REPORT_HEAD | 0x03800000 | 1 | Writes the head pointer to the status page |
 | MI_ARB_ON_OFF | 0x04000000 | 1 | Bit 0: 1 enable, 0 disable arbitration |
 | MI_BATCH_BUFFER_END | 0x05000000 | 1 | Ends a batch; execution returns to the ring |
-| MI_OVERLAY_FLIP | 0x08800000 | 2 | Bits 22:21: 0 continue, 1 on, 2 off; dword 1 = overlay register block address (display side) |
-| MI_LOAD_SCAN_LINES_INCL | 0x09000000 | 2 | Scan-line window for a later wait (display side) |
-| MI_DISPLAY_FLIP | 0x0a000001 (Gen3) | 3 | Plane in bits 21:20; then base address, pitch (display side). Gen2 uses length 2 |
+| MI_OVERLAY_FLIP | 0x08800000 | 2 | Bits 22:21: 0 continue (load a new register image while on), 1 switch the overlay on, 2 switch it off. Dword 1 = address of the 4 KiB overlay register image (physical address on Gen2, 915 and 945, GGTT offset on G33 and Pineview; Linux `display/intel_display_device.c` `overlay_needs_physical`), OR bit 0 = 1 to make the overlay also reload its filter coefficient tables. Linux follows "on" and "off" with `MI_WAIT_FOR_EVENT` bit 16, and before "off" first issues a "continue" with bit 0 set and waits for it (`i915_overlay.c`) |
+| MI_LOAD_SCAN_LINES_INCL | 0x09000000 | 2 | Bit 20 selects pipe B (0 = pipe A). Dword 1 = (first scan line << 16) or last scan line (inclusive) of the window used by the scan-line-window wait event. The X drivers always send the command twice in a row, citing Intel's documentation as requiring it in pairs (xf86-video-intel `sna_display.c`, `intel_uxa_video.c`), then `MI_WAIT_FOR_EVENT` with the pipe's scan-line-window bit. On interlaced modes the lines count field lines (halve them). These chips have no start-of-vblank event, so for a full-height window the drivers end the window 2 lines early |
+| MI_DISPLAY_FLIP | Gen2 0x0a000002, Gen3 0x0a000001 | Gen2 4, Gen3 3 | Bits 21:20 plane (0 A, 1 B). Dword 1 = plane stride in bytes, dword 2 = new surface base (GGTT offset plus the x/y offset of the visible origin). Gen2 has a dword 3 = auxiliary display base address, which Linux writes as 0. The flip happens at the plane's next vertical blank; completion raises the plane's flip-pending interrupt (section 5.4, ECOSKPD bit 0). Only one flip may be outstanding per plane: Linux (v3.10 `intel_gen2_queue_flip`, `intel_gen3_queue_flip`) emits `MI_WAIT_FOR_EVENT` with the plane's flip-done bit and an `MI_NOOP` before each flip, and pads the Gen3 form with an `MI_NOOP` |
 | MI_STORE_DWORD_IMM | 0x10000001 | 3 | Dword 1 = address, dword 2 = value. Bit 22 = the address is a GGTT address (945, G33, Pineview; the reference's Gen3 tests always set it). The 4-dword form with a leading 0 dword is the i965 variant |
 | MI_STORE_DWORD_INDEX | 0x10800001 | 3 | Dword 1 = byte offset inside the status page, dword 2 = value |
 | MI_LOAD_REGISTER_IMM | 0x11000000 + (2n - 1) | 2n + 1 | n pairs of register offset and value |
-| MI_BATCH_BUFFER | 0x18000001 | 3 | Start address, end address (i830 class "bounded" batch) |
+| MI_BATCH_BUFFER | 0x18000001 | 3 | Start address (OR bit 0 for a non-privileged batch), address of the last dword of the batch (i830 class "bounded" batch). Linux v2.6.32 used it instead of `MI_BATCH_BUFFER_START` on i830 and 845G, followed by a 0 dword to keep the ring even |
 | MI_BATCH_BUFFER_START | 0x18800000 | 2 | Bits 7:6 = 2 selects GTT addressing; dword 1 = batch address, with bit 0 set for a non-privileged batch |
 
 `MI_SET_CONTEXT` (0x0c000000) exists in the encoding but there is no usable logical context on these chips; do not emit it.
@@ -663,8 +822,14 @@ with wrap-safe signed difference). The user interrupt tells the driver to look. 
 in reserve so that the breadcrumb of a started request can always be written.
 
 A batch buffer is a GGTT-bound buffer of commands ending in `MI_BATCH_BUFFER_END`, padded with one `MI_NOOP` if needed so that its
-length is an even number of dwords. The reference user-mode driver uses 4096-byte batches. Batches cannot chain to other batches
-on these chips in the reference drivers (unverified whether the hardware allows it).
+length is an even number of dwords. The reference user-mode driver uses 4096-byte batches.
+
+Chaining: a batch may end with `MI_BATCH_BUFFER_START | (2 << 6)` and the GGTT address of another batch (OR bit 0 for a
+non-privileged one) instead of `MI_BATCH_BUFFER_END`; execution continues in the new batch and returns to the ring at its
+`MI_BATCH_BUFFER_END`. igt-gpu-tools uses this on Gen2 and Gen3 to build endless and self-chaining batches (`lib/igt_dummyload.c`,
+`tests/intel/gem_exec_nop.c`: header `MI_BATCH_BUFFER_START | 2 << 6`, address with bit 0 set when the generation is below 4).
+There is no second-level batch on these chips: a chained batch does not return to the batch that started it. Whether the
+865G single-page batch limit of section 16 also applies to the chained target is not documented.
 
 ### 10.4 Blitter commands
 
@@ -715,15 +880,19 @@ Multi-dword packets (opcode 0x1d, sub-opcode in bits 23:16, low 16 bits = total 
 | 0x04 | 0x7d040000 | Load state immediate 1 (S0 to S7) | 1 + number of words |
 | 0x05 | 0x7d050000 | Pixel shader program | 1 + 3 per instruction |
 | 0x06 | 0x7d060000 | Pixel shader constants | 2 + 4 per constant |
-| 0x07 | 0x7d070000 | Load indirect state | 1 + 2 per block (1 for the dynamic block) |
+| 0x07 | 0x7d070000 | Load indirect state | 1 + 2 per block (1 for the dynamic block); at least 2 (section 11.3) |
 | 0x80 | 0x7d800003 | Drawing rectangle | 5 |
 | 0x81 | 0x7d810001 | Scissor rectangle | 3 |
 | 0x83 | 0x7d830000 | Stipple pattern | 2 |
 | 0x85 | 0x7d850000 | Destination buffer variables | 2 |
+| 0x86 | 0x7d860002 | Chroma key | 4 (libdrm decoder; field layout not in any source) |
+| 0x87 | 0x7d870001 | Destination buffer variables for MPEG | 3 ([Gen3.MpegMC.md](Gen3.MpegMC.md)) |
 | 0x88 | 0x7d880000 | Constant blend colour | 2 |
 | 0x89 | 0x7d890002 | Fog mode | 4 |
 | 0x8e | 0x7d8e0001 | Buffer info (colour or depth buffer) | 3 |
-| 0x8f | 0x7d8f0000 | Map palette load (32-bit entries) | 2 + entries (unverified) |
+| 0x8f | 0x7d8f0000 + n | Map palette load (32-bit entries) | 2 to 16 (libdrm decoder accepts 2 to 16; entry format not in any source) |
+| 0x9d | 0x7d9d003f | Filter coefficients 4x4 | 65 (libdrm decoder; coefficient layout not in any source) |
+| 0x9e | 0x7d9e0002 | Mono filter (6x5) | 4 (libdrm decoder; layout not in any source) |
 | 0x97 | 0x7d970000 | Depth offset scale | 2 |
 | 0x98 | 0x7d980000 | Default Z | 2 |
 | 0x99 | 0x7d990000 | Default diffuse | 2 |
@@ -774,10 +943,33 @@ enable, bit 9 texkill tests 4 components (0 = 3), bit 8 line strip provoking ver
 triangle fan provoking vertex modify enable with value in bits 4:3. The reference sends: point rule enable with the OpenGL rule,
 line strip provoking vertex 1, triangle fan provoking vertex 2, texkill 4D.
 
-Load indirect, when used: header bits 13:8 select the blocks present, in this order: static 0x01, dynamic 0x02, sampler 0x04, map
-0x08, program 0x10, constants 0x20 (so header bit = block bit << 8). Each block except dynamic is two dwords: address (low two bits:
-bit 1 force load, bit 0 valid) and length in dwords minus 1 in bits 7:0 (unverified minus-one). The dynamic block is one dword:
-address, bit 1 reset, bit 0 valid. The reference never uses indirect state.
+Load indirect, when used (Mesa `i915_reg.h` for the names; the layout as the Intel MPEG client `xvmc/i915_xvmc.c` and
+`xvmc/i915_structs.h` of xf86-video-intel uses it):
+
+| Header bits | Field |
+|---|---|
+| 7:0 | Total dwords of the packet minus 2, like every 0x1d packet. With no blocks the packet is the header plus one 0 dword (Mesa, mesa-amber, igt `rendercopy_i915.c`, and the X driver all send it that way) |
+| 13:8 | Blocks present: static 0x01, dynamic 0x02, sampler 0x04, map 0x08, program 0x10, constants 0x20 (header bit = block bit << 8). The block dwords follow in this order |
+| 14 | Memory select: 1 = block addresses are GGTT offsets, 0 = physical addresses. The MPEG client sets it |
+
+| Block dword | Bits | Field |
+|---|---|---|
+| 0 | 31:2 | Address of the block (dword aligned) |
+| 0 | 1 | Force load (for the dynamic block: reset) |
+| 0 | 0 | Valid |
+| 1 (all but dynamic) | 8:0 | Length of the block in dwords minus 1 (the MPEG client's structure gives 9 bits; Mesa's mask gives 8) |
+
+The dynamic block has no length dword. The blocks hold the same packets (header included) that would otherwise be sent inline.
+Examples from the MPEG client: length 7 for its 8-dword sampler block, 66 for the 67-dword program block holding four programs,
+5 for a 6-dword constant block, 16 for a 17-dword static block (four buffer info packets, destination variables, MPEG
+destination variables) and 23 for a 24-dword map block (three map state packets). It selects the dynamic block in the mask but
+sends its dword as 0 (not valid: no dynamic state), and sets Valid and Force together on every other block. Its packet with the
+dynamic, sampler, program and constant blocks is 8 dwords (header length 6); the one with the static and map blocks is 5 dwords
+(header length 3).
+
+Source disagreement: libdrm's command decoder (`intel_decode.c`) and the X driver's batch dumper treat the header length as total
+dwords minus 1. Every driver that emits the packet follows total minus 2 (and the hardware executes those streams), so this
+document follows the emitting drivers. Mesa (the reference) never uses indirect state.
 
 ### 11.4 Buffers
 
@@ -785,13 +977,13 @@ address, bit 1 reset, bit 0 valid. The reference never uses indirect state.
 
 | Dword | Bits | Field |
 |---|---|---|
-| 1 | 28 | Auxiliary buffer id |
-| 1 | 27:24 | Buffer id: 3 = back (colour) buffer, 7 = depth buffer |
+| 1 | 28 | Auxiliary buffer id: with buffer id 4 selects the U (0) or V (1) plane (MPEG client) |
+| 1 | 27:24 | Buffer id: 3 = back (colour) buffer, 4 = auxiliary colour buffer (MPEG chroma planes), 5 = MPEG intra-correction data, 7 = depth buffer (ids 4 and 5 from `xvmc/i915_structs.h`) |
 | 1 | 23 | Use fence register for tiling information |
 | 1 | 22 | Tiled surface |
 | 1 | 21 | Tile walk: 0 = X, 1 = Y |
 | 1 | 13:2 | Pitch in dwords (so bits 13:0 are the pitch in bytes, a multiple of 4) |
-| 2 | 31:2 | GGTT address of the buffer origin (relocation, written by the render engine) |
+| 2 | 31:2 | GGTT address of the buffer origin (relocation, written by the render engine). The MPEG client's structure gives the address 27 bits (28:2), with bits 31:29 unused; Mesa uses the whole of 31:2 |
 
 **Destination buffer variables** (2 dwords), dword 1:
 
@@ -801,16 +993,20 @@ address, bit 1 reset, bit 0 valid. The reference never uses indirect state.
 | 30 | Texture default colour convention: 0 = OpenGL, 1 = Direct3D |
 | 29 | Zone-renderer early depth test |
 | 28 | LOD pre-clamp: 1 = OpenGL behaviour |
-| 27:26 | Dither pattern select |
+| 27:26 | Dither pattern select: 0 full dither always, 1 full dither only when blending with the frame buffer, 2 clamped dither always (xf86-video-intel `uxa/i915_reg.h`) |
 | 25 | Blend in linear gamma space |
 | 24 | Disable enhanced dithering (debug) |
 | 23:20 | Destination origin horizontal bias, in 1/16 pixel (8 = 0.5) |
 | 19:16 | Destination origin vertical bias, in 1/16 pixel (8 = 0.5) |
-| 14:12 | Channel write select for 4:2:2 targets |
+| 14:12 | Channel write select for 4:2:2 targets: 0 all channels, 1 Y only, 2 Cr only, 3 Cb only, 4 Cr and Cb (xf86-video-intel `uxa/i915_reg.h`) |
 | 11:8 | Colour buffer format |
-| 3:2 | Depth buffer format: 0 = 16-bit fixed, 1 = 16-bit float, 2 = 24-bit fixed with 8 bits of stencil (or unused) |
+| 6 | Depth buffer holds W instead of Z (xf86-video-intel `sna/gen3_render.h` only; not in uxa `i915_reg.h` or Mesa) |
+| 3:2 | Depth buffer format: 0 = 16-bit fixed, 1 = 16-bit float, 2 = 24-bit fixed with 8 bits of stencil (or unused), 3 = 24-bit float with 8 other bits (value 3 from `sna/gen3_render.h` only; uxa `i915_reg.h` and Mesa define 0 to 2) |
 | 1 | Vertical line stride (render every other line) |
-| 0 | Vertical line stride offset |
+| 0 | Vertical line stride offset (render the odd lines when bit 1 is set) |
+
+Vertical line stride is how the MPEG client renders a field picture into a frame buffer: top field bit 1 set, bit 0 clear;
+bottom field both set (`xvmc/i915_xvmc.c`).
 
 Colour buffer formats: 0 = 8-bit, 1 = RGB555, 2 = RGB565, 3 = ARGB8888, 4 = YCrCb swap Y, 5 = YCrCb normal, 6 = YCrCb swap UV,
 7 = YCrCb swap UV and Y, 8 = ARGB4444, 9 = ARGB1555, 10 = ARGB2101010.
@@ -861,8 +1057,18 @@ vertex index (0 in the reference). Width and pitch are normally equal.
 **S2** texture coordinate formats, 4 bits per coordinate set n at bit 4n: 0 = 2 floats, 1 = 3 floats, 2 = 4 floats, 3 = 1 float,
 4 = 2 half-floats (16-bit), 5 = 4 half-floats, 0xf = not present.
 
-**S3**: per coordinate set, perspective-disable and wrap-shortest flags (4 bits per set, set 0 in bits 31:28; unverified layout).
-The reference sends 0.
+**S3**: four flags per texture coordinate set n, in bits 4n+3 to 4n (set 0 in bits 3:0, set 7 in bits 31:28). Sources:
+xf86-video-intel `sna/gen3_render.h`, `uxa/i915_reg.h` and `xvmc/i915_structs.h` all give this layout; the old reading "set 0 in
+bits 31:28" has no source.
+
+| Bit | Flag |
+|---|---|
+| 4n + 3 | Wrap-shortest for the X (S) coordinate |
+| 4n + 2 | Wrap-shortest for the Y (T) coordinate |
+| 4n + 1 | Wrap-shortest for the Z (R) coordinate |
+| 4n + 0 | Perspective-correction disable (interpolate the set linearly in screen space) |
+
+Mesa and the X 2D driver send 0; the MPEG client sets the perspective-disable bit of all eight sets.
 
 **S4**:
 
@@ -1003,8 +1209,10 @@ Vertices are arrays of dwords. Components appear in this fixed order, each prese
 
 The vertex size in dwords goes to both fields of S1. Position XYZW is required whenever texture coordinates must be interpolated
 with perspective correction. All transformation, lighting, clipping to the view volume and the viewport transform happen in
-software before vertices reach the hardware; the hardware clips only to the drawing rectangle and scissor (guard-band behaviour
-beyond the 2048 range is unverified).
+software before vertices reach the hardware; the hardware clips only to the drawing rectangle and scissor. No source gives a guard
+band: every driver clips geometry to the render target in software and keeps window coordinates inside 0 to 2047 (mesa-amber falls
+back to software rendering when the drawing rectangle origin plus the buffer size passes 2048, `i915_vtbl.c`), so vertices outside
+that range must not be sent (section 19).
 
 ### 11.8 Map (texture) state
 
@@ -1013,9 +1221,10 @@ dwords per loaded map in ascending slot order.
 
 | Dword | Bits | Field |
 |---|---|---|
-| MS2 | 31:2 | GGTT address of the texture image origin (relocation, read by the sampler; dword aligned) |
-| MS2 | 31 | The header also names bit 31 "untrusted surface", overlapping the address; the reference never sets it (meaning unverified) |
-| MS2 | 1 | Vertical line stride (sample every other line); the header gives the vertical line stride offset the same bit 1, so where the offset bit lives is unverified. The reference writes 0 to bits 1:0 |
+| MS2 | 28:2 | GGTT address of the texture image origin (relocation, read by the sampler; dword aligned). The MPEG client's structure gives the address 27 bits (28:2) with bits 30:29 unused |
+| MS2 | 31 | "Untrusted surface" (Mesa header and the MPEG client's structure agree on the position). No driver sets it, and no source says what the sampler does differently |
+| MS2 | 1 | Vertical line stride: sample every other line of the image (`xvmc/i915_structs.h`) |
+| MS2 | 0 | Vertical line stride offset: with bit 1, start at the second line (`xvmc/i915_structs.h`). Mesa's header puts both names on bit 1, which is an error in that header; Mesa writes 0 to both bits |
 | MS3 | 31:21 | Height - 1 |
 | MS3 | 20:10 | Width - 1 |
 | MS3 | 9:7 | Surface format class |
@@ -1026,11 +1235,13 @@ dwords per loaded map in ascending slot order.
 | MS4 | 31:21 | Pitch in dwords - 1 |
 | MS4 | 20:15 | Cube face enables: bit 20 -X, 19 +X, 18 -Y, 17 +Y, 16 -Z, 15 +Z |
 | MS4 | 14:9 | Maximum LOD, unsigned 4.2 fixed point (quarter levels) |
-| MS4 | 8 | Mip layout select. The header names 0 "legacy" and "below, left of pitch" and 1 "right, left of pitch". The reference writes 0 on every chip, for both the 915 and the 945 layouts of section 11.13 (the chip decides which of the two it reads); what 1 selects is unverified |
+| MS4 | 8 | Mip layout select (meaningful on the 945 class, "LPT" in the header): 0 = "below" layout, the 945 layout of section 11.13, 1 = "right" layout. On the 915 the header calls 0 the "legacy" layout, which is the 915 layout of section 11.13. Mesa writes 0 on every chip and gets the layout of the chip. Source disagreement: libdrm's decoder prints a set bit as "legacy" and a clear bit as "right"; Mesa, the X driver and the MPEG client follow the header. The geometry of the "right" layout on Gen3 is not described in any source (section 19) |
 | MS4 | 7:0 | Volume depth - 1 |
 
-Bit 9 of MS3 doubles as the palette select for indexed formats (it overlaps the top bit of the format class as the header defines
-it; unverified which reading the hardware uses for non-indexed formats).
+Bit 9 of MS3 is the top bit of the format class, as the class table below needs (classes 5 to 7). The headers also define a
+"palette select" at bit 9: that is the Gen2 layout (Gen2 has the format class in bits 8:6 and the palette select in bit 9,
+[Gen3.Gen2Render.md](Gen3.Gen2Render.md)) carried into the Gen3 header. The MPEG client's structure for MS3 has no palette bit
+and a 3-bit class in bits 9:7. How a Gen3 map chooses a palette is not described in any source (section 19).
 
 Format classes and texel formats:
 
@@ -1149,7 +1360,7 @@ code. A program with no instructions is rejected by the hardware.
 | 0x0e | MIN | min(src0, src1) |
 | 0x0f | MAX | max(src0, src1) |
 | 0x10 | FLR | floor(src0) |
-| 0x11 | MOD | The header describes it as src0 fmod 1.0 (one source); the reference never emits it, so the exact behaviour (sign handling, use of src1) is unverified. Use FRC for the fractional part |
+| 0x11 | MOD | Every header (Mesa, mesa-amber, the X driver, the MPEG client) describes it as src0 fmod 1.0 with one source; no driver emits it, so its sign handling is not documented (section 19). Use FRC for the fractional part |
 | 0x12 | TRC | truncate toward zero |
 | 0x13 | SGE | src0 >= src1 ? 1.0 : 0.0 |
 | 0x14 | SLT | src0 < src1 ? 1.0 : 0.0 |
@@ -1256,8 +1467,10 @@ The fog coordinate is the W channel of T10 (declared W). Face orientation is pas
 **Outputs.** Colour is written to OC. To output depth, compute it into OD and end with a MOV that copies the Z value into OD's W
 channel, which is where the hardware reads depth. For RGBA-ordered or 8-bit render targets append one extra instruction
 `MOV OC, OC` with a swizzle: Z, Y, X, W for RGBA and RGBX targets; X, X, X, W for luminance and intensity; W, W, W, W for alpha.
-The reference encodes the source of that MOV as type OC with register number 8 (whether the hardware looks at the number is
-unverified; using 8 is safe).
+The register-number rules in the Intel-derived headers (`sna/gen3_render.h`, `uxa/i915_reg.h`, the operand comments of the
+arithmetic instruction words) allow only register number 0 for OC and OD, as destination and as source. Mesa encodes the source
+of that MOV as OC with register number 8 (it reuses the constant for the diffuse input register), and this path is in production
+use for RGBA targets; a new driver should encode number 0, the documented value.
 
 **Minimal program** (constant colour): header `0x7d050002`; then MOV to OC with all channels written from any register using
 channel selects 5, 4, 4, 5 gives opaque red; third dword 0.
@@ -1393,8 +1606,12 @@ There is no separate video engine or ring. Motion compensation and the overlay a
 
 - The video overlay (one YUV plane with scaling) is driven by a register block in memory and the `MI_OVERLAY_FLIP` command; it is
   described with the display in [DisplayLegacy.md](DisplayLegacy.md).
-- MPEG-2 motion compensation packets exist in the 3D client on these chips, but neither reference tree contains code that uses
-  them, so they are not documented (section 19).
+- MPEG-2 motion compensation on the 945 class (945G/GM/GME, G33, Q33, Q35, Pineview) is done by the 3D pipeline with the
+  `3DMPEG` packets of 3D client opcode 0x1e: macroblock commands that fetch prediction blocks from reference pictures, average
+  them, add correction data and write the result. The complete packet set, the state blocks it needs and a full decode sequence
+  are in [Gen3.MpegMC.md](Gen3.MpegMC.md) (source: the Intel-written XvMC client in xf86-video-intel). The 915G/GM and Gen2 are not
+  used for it by any driver. The INSTDONE bits 30 to 27 (IDCT, IQ, PR, VLD) and the "VLD/IDCT" decode mode show that the 945 class
+  also has a slice-level decoder, which no source drives (section 19).
 - The sampler can convert packed 4:2:2 YUV textures to RGB (section 11.9), which is enough to implement video playback as textured
   rectangles.
 
@@ -1442,7 +1659,8 @@ PGTBL_ER says which client.
 
 There is no watchdog in the hardware. A hang is detected in software: a request has not completed within a timeout while ACTHD
 and RING_HEAD have stopped moving. Useful state to record before recovery: RING_HEAD, RING_TAIL, RING_START, RING_CTL, ACTHD,
-IPEIR, IPEHR, INSTDONE (0x2090), INSTPM, EIR, PGTBL_ER, BBADDR, the fence registers and the status page.
+IPEIR, IPEHR, INSTDONE (0x2090), INSTPM, EIR, PGTBL_ER, BBADDR (Gen3), DMA_FADD (Gen2), the fence registers and the status
+page. Decode INSTDONE with the unit table of section 5.4 and PGTBL_ER with the tables of section 5.2.
 
 ## 15. Power, clocks, thermal and reset
 
@@ -1494,9 +1712,20 @@ G33 and Pineview:
 2. Write 0x01 to GDRST.
 3. Poll until bit 0 reads 0 (the bit clears itself), for up to 50 ms.
 
-After any reset: clear error registers (section 7 step 11), rewrite all fence registers, re-apply section 15.1, restore the
-display, restart the ring with HEAD = TAIL at the request after the guilty one, and re-enable interrupts. GTT entries and
-PGTBL_CTL survive the reset (unverified; the reference re-enables the GTT only on resume).
+After any reset: re-enable the GTT, clear error registers (section 7 step 11), rewrite all fence registers, re-apply section 15.1,
+restore the display, restart the ring with HEAD = TAIL at the request after the guilty one, and re-enable interrupts.
+
+Re-enabling the GTT is the first thing Linux does after the reset pulse on every chip before Gen6 (`gt/intel_reset.c` `gt_reset`
+calls `i915_ggtt_enable_hw`, which runs `intel_gmch_enable_gtt` in `drivers/char/agp/intel-gtt.c`):
+
+1. Gen2: set the GTT enable bit in the bridge's `GMCH_CTRL` and read it back; fail if it stays clear.
+2. Gen3: write 0 to GFX_FLSH_CNTL.
+3. Write the saved PGTBL_CTL value back and, on chips with the enable bit, check that it reads back enabled.
+4. Gen3: write 0 to GFX_FLSH_CNTL again.
+
+The GTT entries themselves are not rewritten after a reset (they live in memory, which the reset does not touch), only after
+resume. The fence registers are rewritten (`intel_ggtt_restore_fences`). So a driver must assume PGTBL_CTL and the fences are
+lost and the entries kept.
 
 ### 15.3 Clocks
 
@@ -1540,6 +1769,13 @@ rewriting every GTT entry in use (the table may live in memory that lost its con
 | Gen3 | Diffuse and specular declarations with partial channel masks misbehave | Declare XYZW and XYZ (section 11.10) |
 | Gen3 | An empty fragment program is rejected | Send the minimal program |
 | 915G/GM | No early depth test, legacy mip layout only, 512-byte Y tiles, 8 fences | Select by chip class |
+| 865G | The streamer cannot execute a batch buffer that crosses a page boundary | Keep every batch within one 4 KiB page (xf86-video-intel `sna/kgem.c`) |
+| i830, 845G | Batches must be executable from the pinned scratch area of the TLB workaround above | When the kernel cannot pin batches, the X driver limits a batch to 4096 dwords (16 KiB), the size it can pin (`sna/kgem.c`) |
+| 85x class (PCI IDs 0x3582 = 852GM/855GM and 0x358e = 854) | Cannot render to Y-tiled surfaces | Render to X-tiled or linear surfaces only (`sna/kgem.c` `can_render_y`) |
+| i830 | The 3D buffer info packet must not straddle a 32-byte line of the batch | Pad with `MI_NOOP` so that it starts at an 8-dword aligned batch offset (`sna/gen2_render.c`; [Gen3.Gen2Render.md](Gen3.Gen2Render.md)) |
+| 830, 845 | Cannot sample XRGB8888 or XBGR8888 textures | Sample them as ARGB/ABGR and force alpha to 1 in the blend stages ([Gen3.Gen2Render.md](Gen3.Gen2Render.md)) |
+| i830 | The overlay needs its unit clock gating and the L2 cache clock gating disabled while it is on | Before `MI_OVERLAY_FLIP` "on" Linux writes DSPCLK_GATE_D (MMIO 0x6200) = bit 3 (overlay unit clock gate disable) and sets bit 2 (L2 cache clock gate disable) of the byte I830_CLOCK_GATE at configuration offset 0xc8 of the host bridge 0:0.0; when the overlay is off it writes DSPCLK_GATE_D = 0 and clears that bit (`i915_overlay.c`, `include/drm/intel/pci_config.h`) |
+| 915G/GM, Gen2 | The MPEG motion compensation engine is not used | The MPEG clients refuse these chips (uxa `intel_hwmc.c`; sna `sna_video_hwmc.c` requires the 945 class); see [Gen3.MpegMC.md](Gen3.MpegMC.md) |
 
 The values 0x50300003 and 0x50f00004 above are the kernel's base headers (0x50000003 and 0x50c00000) with the write-alpha and
 write-RGB bits (0x00300000) and, for the copy, the length 4.
@@ -1608,37 +1844,95 @@ Each step can be tested on its own, in this order.
 17. Depth, stencil (two-sided), blending, logic op, scissor, stipple, polygon offset, point and line state.
 18. Render-to-texture with drawing rectangle offsets and the required flushes.
 19. Suspend and resume.
+20. Gen2 3D, if Gen2 is supported: invariant state, buffer packets (with the i830 alignment rule), immediate-2 texture maps,
+    blend stages, rectangle-list copy, then the remaining fixed-function state ([Gen3.Gen2Render.md](Gen3.Gen2Render.md) section
+    "Implementation order"). Test: a textured copy matching the blitter result.
+21. Page flips through the ring (`MI_DISPLAY_FLIP` with the flip-done wait) and scan-line waits for tear-free blits (section 10.1).
+22. MPEG-2 motion compensation on the 945 class ([Gen3.MpegMC.md](Gen3.MpegMC.md)). Test: decode an I picture, then P and B
+    pictures, and compare with a software decoder.
 
 ## 19. Open gaps
 
-- The Gen2 (i830 to i865) 3D pipeline state and commands are not covered: neither reference tree has a driver for it. Only the
-  kernel side of Gen2 is described.
-- Register bit layouts not present in the sources and therefore not given: PGTBL_ER bit assignments, INSTDONE unit bits for
-  Gen2/Gen3, IPEIR fields, the pipe status registers (display document), the Gen2 X-tile and 915G/GM Y-tile row counts, whether
-  the upper 16 IIR bits exist on Gen2, the meaning of INSTPM bit 12 on 915GM.
-- S3 of load state immediate 1 (per-coordinate-set perspective and wrap-shortest flags) is not defined in the Mesa header; the
-  layout given is unverified and the reference always sends 0. S7 is defined but never sent by the reference.
-- Load indirect state block lengths, the map palette load packet, hardware fog (fog mode packet fixed-point details), chroma key,
-  the 4x4 and 6x5 filters, vertical line stride, 4:2:2 render targets, bump-map formats, the DIB and zone-init primitives and
-  `MI_FLUSH` scene bits are defined as constants only; their exact behaviour is unverified.
-- The exact definition of the MOD opcode (the header says src0 fmod 1.0; never emitted by the reference) and the precision and
-  rounding of EXP, LOG, RCP and RSQ are unverified.
-- Map state: the Mesa header gives both the MS2 vertical line stride and the vertical line stride offset as bit 1, so the position
-  of the offset bit is unverified; the meaning of MS2 bit 31 ("untrusted surface") and of MS4 bit 8 = 1 (the reference always
-  writes 0) is unverified, as is whether MS3 bit 9 acts as palette select or as part of the format class for non-indexed formats.
-- The output swizzle fix-up MOV encodes its OC source with register number 8; whether the hardware uses that number is unverified.
-- Whether the MCHBAR mirror at MMIO 0x10000 works while the MCHBAR window itself is disabled is unverified (the reference enables
-  the window first).
-- Operand layouts of `MI_OVERLAY_FLIP`, `MI_LOAD_SCAN_LINES_INCL` and `MI_DISPLAY_FLIP` on Gen2/Gen3 are taken from header lengths
-  only (unverified); the display document is authoritative for them.
-- The pitch that the user-mode buffer allocator (libdrm, not in the reference trees) picks for tiled textures is not derived here;
-  section 11.13 gives the minimum pitch and the kernel's acceptance rules are in section 9.3.
-- Whether batch buffers may chain or nest on Gen2/Gen3, and BBADDR on Gen2, are unverified.
-- Whether GTT contents and PGTBL_CTL survive a GDRST reset is unverified.
-- MSI support on G33 and Pineview is unverified; the reference code path is shared with chips that use legacy interrupts.
-- Guard-band and clipping behaviour for vertices outside the 2048 coordinate range is unverified.
-- MPEG-2 motion compensation packets and the Gen3 binner/zone-renderer ("scene") commands are not in the sources.
-- CACHE_MODE_0, DEBUG_RESET (i830) and the i830 D_STATE reset bit are listed from register definitions; no sequence in the
-  sources uses them on these chips.
-- Nothing in this document has been run on hardware; all facts are derived from the two reference trees at the commits named in
-  section 2.
+Each entry says what is unknown, what was searched and the hardware experiment that would settle it. "Searched" always includes
+the trees of section 2 (Mesa, Linux, mesa-amber, xf86-video-intel including its legacy i810 driver and XvMC clients, libdrm,
+igt-gpu-tools), the Linux history at v2.6.32 and v3.10, and the published Intel documentation index on x.org, which has no
+programmer's reference manual for Gen2 or Gen3 (the oldest volumes there are for the 965). The entries are grouped by kind: what
+no public source answers, what a driver does not need, and what is documented but has not been seen on hardware.
+
+### No public source
+
+A driver can work without these (every open-source driver does), but they limit what it can offer or diagnose.
+
+- **IPEIR fields.** No source defines the bits of IPEIR (0x2088) on Gen2/Gen3; drivers only print the raw value. A driver logs the
+  raw value with IPEHR and ACTHD. Experiment: submit a batch with an invalid 3D opcode, a bad MI opcode and a bad length on a 915
+  and a 945, and record IPEIR, IPEHR and ACTHD for each.
+- **MOD, EXP, LOG, RCP, RSQ.** Every header describes MOD as "src0 fmod 1.0" and no driver emits it; the sign handling of MOD and
+  the precision and rounding of the transcendental instructions are not documented. Experiment: render a gradient of inputs
+  (including negatives, 0 and denormals) through each instruction into a float-readable target (or as 8-bit after scaling) and
+  compare with IEEE results.
+- **Fog constants.** The scale of C1 (1.0 = 1 << 13 in bits 19:4), C2 and the density (1.0 = 1 << 16) is in the headers (section
+  11.6), but whether they are signed and how out-of-range values behave is not; Mesa computes fog in the fragment program and never
+  uses hardware fog. Experiment: enable per-pixel linear fog with known constants, including negative ones, and read back the
+  fogged colour along a depth ramp.
+- **Chroma key, 4x4 and 6x5 filters, palette load.** Only the packet lengths are known (libdrm: chroma key 4 dwords, 4x4 filter
+  coefficients 65, mono filter 4, map palette 2 to 16); the field layouts of the chroma key range, the 64 coefficients and the
+  palette entries are not in any source, nor how a Gen3 map selects a palette (MS3 bit 9 is part of the format class, section
+  11.8). A driver must not expose indexed formats, chroma keying or the 4x4 and 6x5 filters other than the documented shadow use
+  of the 4x4 flat filter. Experiment: load a palette of distinct colours and sample a 4-bit indexed map, varying the palette packet
+  layout.
+- **Bump-map formats, DIB and zone-init primitives, 4:2:2 render targets.** The constants exist; how bump-map texels are consumed
+  by the fragment program, what the DIB primitive does, and how a 4:2:2 colour buffer is written with the channel select field of
+  section 11.4 are not described. Experiment: render to a YCrCb buffer once with each channel select value and inspect the bytes.
+- **Map state MS2 bit 31 and the MS4 "right" mip layout.** The "untrusted surface" bit and the geometry of the layout selected by
+  MS4 bit 8 = 1 are named only (section 11.8); a driver writes 0 to both. Experiment: on a 945, sample a mip-mapped texture laid
+  out with level 1 to the right of level 0 with bit 8 set, and check which texels are read.
+- **Guard band.** No source gives a guard band; drivers keep every coordinate inside 0 to 2047 and clip in software (section
+  11.7). Experiment: draw a triangle whose vertices lie beyond 2048 and beyond -2048 with the scissor set to the target, and check
+  for wrap-around or rejection.
+- **Gen2 PGTBL_ER clearing.** The register reports errors on Gen2 (section 5.2), but no source clears it there. Experiment:
+  provoke a render TLB error on an 855GM, then write 0 and the read value back and see which clears it.
+- **Gen2 PGTBL_ER layout.** igt and the i810 register header decode it differently (section 5.2). Experiment: provoke a render
+  and an overlay TLB error on an 855GM and see which decoding names the right client.
+- **865G chained batches.** Whether the single-page batch limit applies to a batch reached by chaining (section 10.3) is not
+  documented; a driver that keeps every 865G batch in one page and does not chain avoids the question. Experiment: chain from a
+  one-page batch into a batch that crosses a page and check for a hang.
+- **Gen3 MPEG engine details** (macroblock advance after SET_ORIGIN, skipped macroblocks, program selection and retain semantics,
+  slice-level decoding, abort/mismatch/subsample fields, the 5-vector form): see [Gen3.MpegMC.md](Gen3.MpegMC.md) section 7.
+- **Gen2 3D details** (argument-3/0 and counter-stage select positions, the named-only blend operations, the 830/845G LOD field
+  overlap, palettes, map info and map filter packets, the Gen2 fog scale, the depth-offset vertex dword, the widths of the S2
+  coordinate count and TMnS2 base level fields): see [Gen3.Gen2Render.md](Gen3.Gen2Render.md) section 10.
+
+### Not needed by a driver
+
+- **INSTPM bits on Gen3 other than 5, 9, 11, 12**, and the CACHE_MODE_0 (0x2120), DEBUG_RESET (i830, 0x6070) and the i830 D_STATE
+  reset bit: listed from register definitions; no source uses them on these chips (Linux sets the CACHE_MODE_0 pipelined render
+  flush disable only on the G4x). A driver leaves them at their reset values and resets through GDRST (section 15.2).
+- **The binner (zone renderer).** INSTDONE (bit 24), PGTBL_ER (binner vertex and instruction errors, Gen2 client 0xc) and
+  `MI_FLUSH` (scene bits, whose names differ between Linux and xf86-video-intel, section 10.1) show a binner on Gen2 and Gen3, but no
+  source defines its registers or programs it; every open-source driver renders in immediate mode without it. Intel's 2002 845G
+  zone-rendering white paper describes the concept only.
+
+### Needs a hardware test
+
+Behaviour a source documents but that has not been observed on hardware for this document:
+
+- **MCHBAR mirror with the window disabled.** Linux always enables the MCHBAR window (section 4.4) before reading the mirror at
+  MMIO 0x10000; whether the mirror answers with the window disabled is not stated anywhere. Test: on a 945, read DCC through the
+  mirror before and after enabling the window.
+- **MSI on G33 and Pineview.** Linux leaves every pre-Gen5 chip on INTx because the 945G/GM MSI capability does not work
+  (`i915_driver.c`); whether G33 and Pineview MSI works was never tested by the driver. Test: enable MSI on a G33, raise user
+  interrupts and check delivery; keep INTx in production.
+- **BBADDR on Gen2.** Linux's engine dump reads BBADDR (0x2140) on all generations but its error capture reads it only from Gen4 on
+  (section 5.3). Test: hang a batch on an 855GM and compare BBADDR with ACTHD and DMA_FADD.
+- **GTT after GDRST.** Linux re-enables the GTT (PGTBL_CTL rewrite, GMCH_CTRL on Gen2) and rewrites the fences after a reset, and
+  relies on the GTT entries surviving (section 15.2). Test: after a reset on a 945, read GTT entries back through GTTADR and compare.
+- **Load indirect length.** The emitting drivers use "total dwords minus 2" and libdrm's decoder "minus 1" (section 11.3). Test:
+  emit a load indirect with two blocks followed by a known packet on a 945 and check that the packet after it executes.
+- **Output-swizzle MOV register number.** The headers allow only register 0 for OC; Mesa encodes 8 (section 11.10). The MPEG
+  client's programs also write OC register 0. Test: run the fix-up program with each encoding and compare the output.
+- **MI_FLUSH scene bits.** The two naming schemes of bits 3 and 4 (section 10.1); UXA has shipped with bit 4 set on Gen2/Gen3, so
+  setting it is at least harmless in immediate mode. Test: none needed unless the binner is used.
+- **Tiling of Gen2 Y tiles and 915 Y tiles.** The dimensions in section 9.3 are what the display, the allocator and the X driver
+  use; the row order inside a Gen2 Y tile has not been checked. Test: write a pattern through a Y-tiled fence on an 855GM and read
+  it back through an untiled alias of the same pages.
+- **Everything else.** Nothing in this document has been run on hardware; all facts are derived from the sources of section 2.

@@ -13,6 +13,10 @@ Companion files (generated tables):
 - [Gen9Skylake.Structures.md](Gen9Skylake.Structures.md): indirect state structures (46) and enumerations (12).
 - [Gen9Skylake.Registers.md](Gen9Skylake.Registers.md): GT registers with fields.
 - [Gen9Skylake.Formats.md](Gen9Skylake.Formats.md): surface formats with their Gen9 capabilities.
+- [Gen9Skylake.Blitter.md](Gen9Skylake.Blitter.md): the 25 blitter `XY_*` commands (not in the genxml) with their rules.
+- [Gen9Skylake.Media.md](Gen9Skylake.Media.md): codec capabilities, decode/encode sequences, HuC workloads, VEBOX and SFC.
+- [Gen9Skylake.OaConfigs.md](Gen9Skylake.OaConfigs.md): OA metric set register programming per Gen9 part.
+- [Gen9Skylake.OaCounters.md](Gen9Skylake.OaCounters.md): OA counter formulas per metric set.
 
 ## 1. Scope and identification
 
@@ -134,11 +138,26 @@ to; its suffix gives the GT size used by sections 3 and 11.
 
 Differences between the two reference trees (re-check when adding IDs; Linux `include/drm/intel/pciids.h`):
 
-- Linux has no entries for 0x9BA0, 0x9BAB, 0x9BC0 and 0x9BCB; Mesa does.
+- Linux has no entries for 0x9BA0, 0x9BAB, 0x9BC0 and 0x9BCB; Mesa does. The Intel media driver (`media_sysinfo_g9.cpp`, Comet Lake
+  GT1 for 0x9BA0/0x9BAB and GT2 for 0x9BC0/0x9BCB) and the older Mesa classic driver (mesa-amber) also list them, so they are real
+  Comet Lake IDs that the Linux i915 match table does not bind (i915 probes only listed IDs); treat them as Comet Lake GT1/GT2 as
+  Mesa does.
+  xf86-video-intel does not know them either.
 - Linux classes 0x1913, 0x1915 and 0x1917 as Skylake GT1.5 and 0x192A as GT3; Mesa maps the first three to its GT2 description and
-  0x192A to GT4. The actual slice, subslice and EU counts must in any case be read from the fuses (section 3.2), so the difference
-  only matters for the static limits in section 11.
-- Linux treats the Kaby Lake GT4 ID 0x593B with its GT3 description (two video decode engines).
+  0x192A to GT4. The Intel media driver agrees with Linux on the first three (GT1.5: 1 slice, 3 subslices, 6 EUs per subslice,
+  18 EUs, 4 L3 banks) and with Mesa on 0x192A (GT4). The Skylake PRM Vol 4 "Configurations" (IHD-OS-SKL-Vol 4-05.16) defines a
+  GT1.5 configuration (1 x 3 x 6) next to GT1 (1 x 2 x 6), GT2 (1 x 3 x 8), GT3 (2 x 3 x 8) and GT4 (3 x 3 x 8), but its device ID
+  table does not list 0x1913/0x1915/0x1917/0x192A. Resolution: 0x1913, 0x1915, 0x1917 are GT1.5 parts (Linux and the media driver
+  follow the PRM configuration; Mesa's GT2 description over-states the EU count, which only matters for static limits since the
+  fuses give the real count); 0x192A is a 3-slice GT4 server part (Mesa, mesa-amber, the media driver; xf86-video-intel calls it
+  "SRV GT4"). GT3 and GT4 have the same media slice count, so the two classes give the same engine list. The actual slice,
+  subslice and EU counts must in any case be
+  read from the fuses (section 3.2), so the difference only matters for the static limits in section 11 and for engine discovery,
+  which also comes from fuses (section 3.3).
+- Linux treats the Kaby Lake GT4 ID 0x593B with its GT3 description (two video decode engines). The media driver does the same
+  (0x593B maps to its Kaby Lake GT3 information with two VDBoxes), and the Kaby Lake PRM Vol 4 (IHD-OS-KBL-Vol 4-11.17) lists no GT4
+  configuration at all (GT3 is the largest). Every source therefore agrees on two video engines for 0x593B; Mesa's "GT4" label
+  affects only its static thread limits.
 - Whiskey Lake and the Coffee Lake based Amber Lake ID 0x87CA are handled as Coffee Lake; the Kaby Lake based Amber Lake IDs 0x591C and
   0x87C0 as Kaby Lake. Comet Lake has its own platform name but behaves as Coffee Lake everywhere in this document unless stated.
 
@@ -162,10 +181,10 @@ Source: Linux `drivers/gpu/drm/i915/intel_step.c`.
 
 | Feature | Big core | Gen9 LP |
 |---|---|---|
-| Engines | RCS0, BCS0, VCS0, VECS0; GT3 and GT4 add VCS1 | RCS0, BCS0, VCS0, VECS0 |
-| Submission | Execlists (logical ring contexts); GuC submission possible but not default | same |
+| Engines | RCS0, BCS0, VCS0, VECS0; GT3 and GT4 add VCS1 (and a second VEBox, which is a second slice behind the same VECS0 ring, not an engine; see below the table) | RCS0, BCS0, VCS0, VECS0 |
+| Submission | Execlists (logical ring contexts) only; GuC is loaded, if at all, only to authenticate HuC (section 15.9) | same |
 | Address spaces | 48-bit per-process GTT (4-level), global GTT up to 4 GiB | same |
-| Page sizes in PPGTT | 4 KiB and 64 KiB (the reference enables only these two on Gen9); 2 MiB entries exist in the format but are not used by the reference on Gen9 (unverified) | same |
+| Page sizes in PPGTT | 4 KiB and 64 KiB (the reference enables only these two on Gen9); 2 MiB and 1 GiB entries are documented by the PRM but require the GTT cache to be off (section 9.2) | same |
 | DMA address width | 39 bits | 39 bits |
 | LLC shared with CPU | yes | no (CPU cache snooping available) |
 | Coherent GGTT (CPU writes through the aperture) | yes | no: after aperture writes, a write barrier and a posting read of an MMIO register (section 9.1) |
@@ -174,6 +193,18 @@ Source: Linux `drivers/gpu/drm/i915/intel_step.c`.
 | GuC / HuC firmware | optional | optional |
 | CS timestamp frequency | 12 MHz (24 MHz crystal divided by 2) | 19.2 MHz |
 | Compressed textures | BC1-7, ETC1/2, EAC, ASTC LDR | same plus ASTC HDR |
+
+Second VEBox on GT3/GT4: the Skylake PRM Vol 4 (attribute table and the GT3/GT4 configuration text) gives GT3 and GT4 a second
+media slice with one more VDBox and one more VEBox, and the Intel media driver (`media_sysinfo_g9.cpp`) marks VEBox 1 present on
+GT3/GT4. The second VEBox is not a separate engine with its own ring: the Skylake PRM Vol 2a (`VEBOX_STATE` dword 1 bits 15:14,
+"single slice VEBOX enable") describes products with two VEBoxes that split each frame between them automatically, driven by one
+`VEB_DI_IECP` on VECS0, and the field selects both slices (0), slice 0 only (1) or slice 1 only (2), 3 reserved; one slice runs the
+frame at half speed and writes one set of per-command statistics. The fuse register (FUSE2, 0x9120, bits 19:18) reports which VDBox/
+VEBox pairs are fused on (0 both, 1 only the second pair, 2 only the first pair). This agrees with Linux, whose Skylake, Kaby Lake
+and Coffee Lake GT3/GT4 engine masks contain VCS1 but no VECS1. Rules from the media driver (`media_sku_wa_g9.cpp`,
+`vphal_render_vebox_g9_base.cpp`): on parts with a single VEBox (GT1, GT2, Broxton, Gemini Lake) the field must be 0; on GT3/GT4 it
+is 0 except when the VEBOX output goes to the SFC, which is wired to VEBox 0 only, where it must be 1 (slice 0 only). The per-command
+statistics have one block per slice ([Gen9Skylake.Media.md](Gen9Skylake.Media.md) section 6.2).
 
 ## 2. Sources
 
@@ -216,7 +247,22 @@ Mesa, version 27.0.0-devel (commit 3a97c266).
 | `src/gallium/drivers/iris/iris_state.c`, `iris_pipe_control.c`, `iris_draw.c`, `iris_resolve.c`, `iris_bufmgr.h` | state emission rules and workarounds |
 | `src/intel/vulkan/genX_init_state.c`, `genX_cmd_buffer.c`, `genX_gfx_state.c`, `anv_image.c`, `anv_private.h` | the same from the Vulkan driver |
 
-Where the two trees disagree, the difference is stated at the place it matters.
+Other trees under `reference/` and published specifications, used to close gaps the two main trees leave open (each fact taken
+from them names its source where it is used):
+
+| Source | Used for |
+|---|---|
+| intel-vaapi-driver ("i965-va": `i965_device_info.c`, `gen8_mfd.c`, `gen9_mfd.c`, `gen9_vdenc.c`, `gen9_vdenc.h`, `gen75_vpp_vebox.c`, `vp9_probs.h`) | media capabilities, decode and encode sequences, scratch buffer sizes, HuC BRC parameter blocks, VP9 probability layout |
+| intel-media-driver ("iHD": `media_sysinfo_g9.cpp`, `media_sku_wa_g9.cpp`, `mhw_mmio_g9.h`, `mhw_vdbox_huc_interface.h`, `codechal_*`, `mhw_vebox_hwcmd_g9_X.h`, `mhw_sfc_hwcmd_g9_X.h`, `mhw_sfc.h`, `mhw_sfc_generic.h`, `codechal_decode_sfc.cpp`, `vphal_render_vebox_g9_base.cpp`) | device classification, media registers, HuC kernel descriptors, VEBOX/SFC command layouts and limits, VEBox slice selection |
+| mesa-amber (classic i965 driver: `brw_blit.c`, `brw_queryobj.c`, `genX_pipe_control.c`) | blitter chunking, GT4 query workaround |
+| igt-gpu-tools (`lib/intel_batchbuffer.c`) | blitter fast-copy usage |
+| xf86-video-intel | device ID naming |
+| Linux `i915_perf.c`, `i915_perf_oa_regs.h`, `i915_pvinfo.h`, `i915_vgpu.c`, `gvt/*`, `gt/uc/intel_uc.c`, `gt/uc/intel_guc_submission.c` | OA unit, GVT-g interface, GuC policy (same Linux tree as above) |
+| Mesa `src/intel/perf/*`, `src/intel/blorp/blorp_clear.c`, `src/intel/isl/isl.h` | OA metric sets, MCS and CCS encodings (same Mesa tree as above) |
+| Intel Skylake PRM, July 2016 release (https://www.x.org/docs/intel/SKL/rev01/): Vol 2a (IHD-OS-SKL-Vol 2a-05.16, commands, including `VEBOX_STATE` and `VEB_DI_IECP`), Vol 2c (registers, including FUSE2), Vol 4 (configurations), Vol 5 (memory views), Vol 7 (3D/media/GPGPU), Vol 9 (VEBOX), Vol 11 (blitter), Vol 15 (SFC), Vol 16 (workarounds) | page formats and GTT cache, Yf/Ys and MCS layouts, Ys/Yf mip tails and alignments, GT configurations, blitter commands, VEBOX statistics, SFC, GT4 workaround, register evidence column of the register companion |
+| Intel Kaby Lake PRM Vol 4 (IHD-OS-KBL-Vol 4-11.17, same site under KBL) | Kaby Lake configurations |
+
+Where the sources disagree, the difference is stated at the place it matters, with the one the mainline driver follows.
 
 ## 3. Hardware overview
 
@@ -696,9 +742,13 @@ command and an `MI_BATCH_BUFFER_END`:
 - 0, 0, 0.
 
 The reference always writes `0x00777000`, the value for the full 3x6 configuration. When a subslice is fused off, the hardware drops
-to a smaller pool by itself. The reference's notes give these effective values: `0x00777000` (9+9 EUs) with subslice 0 off,
-`0x00770000` (6+6) with subslice 1 off, and `0x00007000` (9+3) with subslice 2 off. The meaning of the individual fields is not given
-(unverified). The second batch is started with its own `MI_BATCH_BUFFER_START` right after the first, and its length is rounded up
+to a smaller pool by itself. The reference's notes give these effective values: `0x00777000` (9+9 EUs) with all three subslices,
+`0x00777000` (3+9) with subslice 0 off, `0x00770000` (6+6) with subslice 1 off, and `0x00007000` (9+3) with subslice 2 off. No available source gives the layout of the
+fields of this dword: the Skylake PRM Vol 7 only says that `MEDIA_POOL_STATE` sets the sizes of the virtual EU pools and is
+advisable during GPGPU setup, the Broxton workaround list asks for the command in the context-restore workaround batch, Linux GVT-g
+only adds its opcode to the parser, and the Broxton/Gemini Lake PRM volumes that would describe it are not published on the Intel
+open-source site. The field layout is therefore listed as an open gap with the experiment that would settle it (section 19). The
+second batch is started with its own `MI_BATCH_BUFFER_START` right after the first, and its length is rounded up
 to 8 bytes.
 
 The exact values are not important as long as every command above is present with legal content; a driver can equally build the
@@ -803,10 +853,24 @@ at the start of the next request.
 |---|---|
 | All levels | bit 0 present, bit 1 writable, bits 38:12 address of the next level or of the page |
 | PTE cache selection | bit 3 (PWT), bit 4 (PCD), bit 7 (PAT) form a 3-bit index into the private PAT: index = PAT * 4 + PCD * 2 + PWT |
-| PD entry mapping 2 MiB | bit 7 set; address aligned to 2 MiB. The reference does not enable 2 MiB pages on Gen9 (its default page sizes there are 4 KiB and 64 KiB), so their use on Gen9 is (unverified) |
+| PD entry mapping 2 MiB | bit 7 (page size) set; bits 38:21 the 2 MiB-aligned address; the cache index is formed from bit 3 (PWT), bit 4 (PCD) and bit 12 (PAT, which moves from bit 7 because bit 7 now means "page size"). Documented in the Skylake PRM Vol 5 "Memory Views" (IHD-OS-SKL-Vol 5-05.16), "Gen9 Per Process GTT", "PDE for 2MB Page" (IA32e-style layout; bits 20:13 reserved, must be 0). The same volume's "Legacy mode with 48b VA" table for the 2 MiB PDE disagrees: it shows no page-size bit, PAT at bit 7 and a Null bit at 9. Linux's encoding (`GEN8_PDE_PS_2M` = bit 7, used on Gen11+) follows the first table; Linux does not enable 2 MiB on Gen9 (its Gen9 page sizes are 4 KiB and 64 KiB), see the GTT cache rule below |
+| PDP entry mapping 1 GiB | bit 7 set at the PDP level; bits 38:30 the address; bits 29:13 reserved; PAT at bit 12, PCD 4, PWT 3 (PRM Vol 5, "Gen9 Per Process GTT", "PDP entry for 1 GB Page"; the legacy-48b table again shows PAT at bit 7 and no page-size bit). Not used by any reference driver |
 | PD entry with 64 KiB hint | bit 11 set on an entry that points to a page table: the hardware then reads only every 16th PTE of that table (indexes 0, 16, 32, ...), each mapping 64 KiB aligned to 64 KiB. The whole 2 MiB range of that table must then be mapped with 64 KiB pages; point the unused 15 of every 16 entries at the scratch page |
 
-1 GiB pages at the PDP level exist in the format (bit 7) but are not used by the reference. Unused entries at every level point to a
+Page-walker setup that goes with the page sizes (Linux `gt/intel_gtt.c`, `gtt_write_workarounds`, and the Skylake PRM Vol 5 "GTT
+Cache" section), done once after each GT reset:
+
+1. 64 KiB pages: set bits 3:0 of GAMW_ECO_DEV_RW_IA (0x4080) to 0xF so the walker honours the bit-11 hint (all Gen8-Gen10 parts
+   that use 64 KiB pages).
+2. GTT cache: HSW_GTT_CACHE_EN (0x4024) is 0xF0007FFF on Gen9 (the "GTT caching off by default" workaround enables it). The walker's
+   GTT cache keeps the unused entries of each fetched cache line of leaf entries; it does not understand 2 MiB or 1 GiB leaf entries,
+   so software that enables either size must write 0 to 0x4024 first. Linux writes 0 when (and only when) its page-size mask contains
+   2 MiB, which it never does on Gen9.
+3. TLB entries: GEN8_L3_LRA_1_GPGPU (0x4DD4) = 0x67F1427F on the big cores and 0x5FF101FF on Broxton and Gemini Lake (the
+   "increase default TLB entries" workaround).
+
+The behaviour of 2 MiB and 1 GiB entries on Gen9 is documented but no driver has exercised it; it is on the hardware test list in
+section 19. Unused entries at every level point to a
 scratch table or scratch page of the next level, never left non-present, so that a stray access by the hardware reads harmless data
 instead of faulting. Read-only pages (bit 1 clear) are honoured by Gen9 for PPGTT mappings.
 
@@ -1111,6 +1175,68 @@ tiles) whose shape depends on the bits per pixel and sample count ("tiled resour
 with the tile mode field set to Y). The reference user-mode drivers do not use Yf/Ys for anything on Gen9; the display engine can
 scan out Yf.
 
+Yf and Ys tile layouts (Skylake PRM Vol 5 "Memory Views", sections "Tiled Resource Tiling Modes", "Tile-Yf Format", "Tile-Ys
+Format" and "Tiling for CMS and UMS Surfaces", IHD-OS-SKL-Vol 5-05.16). A Ys tile is 64 KiB, made of 4 x 4 blocks of 4 KiB; each
+4 KiB block has exactly the Yf layout, so a Yf tile is the low 12 bits of the Ys table below. Inside a tile, the byte offset is
+formed by interleaving the bits of the byte column `x` (the x coordinate in elements times the bytes per element) and the row `y`,
+and, for multisampled Ys surfaces, the sample index `s`. Bits 3:0 are always x3:x0 (16-byte spans):
+
+| Samples | Bytes per element | Offset bits 15 down to 4 |
+|---|---|---|
+| 1 | 8, 16 | x9 y5 x8 y4 x7 y3 x6 y2 x5 x4 y1 y0 |
+| 1 | 2, 4 | x8 y6 x7 y5 x6 y4 x5 y3 x4 y2 y1 y0 |
+| 1 | 1 | x7 y7 x6 y6 x5 y5 x4 y4 y3 y2 y1 y0 |
+| 2 | 8, 16 | s0 y5 x8 y4 x7 y3 x6 y2 x5 x4 y1 y0 |
+| 2 | 2, 4 | s0 y6 x7 y5 x6 y4 x5 y3 x4 y2 y1 y0 |
+| 2 | 1 | s0 y7 x6 y6 x5 y5 x4 y4 y3 y2 y1 y0 |
+| 4 | 8, 16 | s1 s0 x8 y4 x7 y3 x6 y2 x5 x4 y1 y0 |
+| 4 | 2, 4 | s1 s0 x7 y5 x6 y4 x5 y3 x4 y2 y1 y0 |
+| 4 | 1 | s1 s0 x6 y6 x5 y5 x4 y4 y3 y2 y1 y0 |
+| 8 | 8, 16 | s2 s1 s0 y4 x7 y3 x6 y2 x5 x4 y1 y0 |
+| 8 | 2, 4 | s2 s1 s0 y5 x6 y4 x5 y3 x4 y2 y1 y0 |
+| 8 | 1 | s2 s1 s0 y6 x5 y5 x4 y4 y3 y2 y1 y0 |
+| 16 | 8, 16 | s3 s2 s1 s0 x7 y3 x6 y2 x5 x4 y1 y0 |
+| 16 | 2, 4 | s3 s2 s1 s0 x6 y4 x5 y3 x4 y2 y1 y0 |
+| 16 | 1 | s3 s2 s1 s0 x5 y5 x4 y4 y3 y2 y1 y0 |
+
+Resulting tile shapes for single-sampled surfaces, in elements (width x height): Ys 256 x 256 at 1 byte, 256 x 128 at 2, 128 x 128
+at 4, 128 x 64 at 8, 64 x 64 at 16; Yf 64 x 64 at 1 byte, 64 x 32 at 2, 32 x 32 at 4, 32 x 16 at 8, 16 x 16 at 16. Each sample bit
+halves the tile area left for pixels, which is why the Ys mip tail holds one level fewer for each doubling of the sample count. Only
+Ys puts the sample index into the tile; multisampled Yf, X, Y, W and linear surfaces store sample s of array layer r as layer
+r * samples + s. Tiles are
+placed row-major across the surface pitch as for Y tiling, and Yf/Ys surfaces must start on a 4 KiB/64 KiB boundary. Both modes
+also change mip-level placement ("standard tiling"; Skylake PRM Vol 5, "Tiling and Mip Tails for 2D Surfaces" and "2D/CUBE
+Alignment Requirement"; the reference drivers do not implement it for Gen9):
+
+- The surface-state alignment fields are ignored; each level is aligned to the tile shape above (Ys: 64 x 64 elements at 16 bytes,
+  128 x 64 at 8, 128 x 128 at 4, 256 x 128 at 2, 256 x 256 at 1; Yf: 16 x 16, 32 x 16, 32 x 32, 64 x 32, 64 x 64). For
+  multisampled Ys surfaces divide the horizontal and vertical alignment by 2 and 1 (2x), 2 and 2 (4x), 4 and 2 (8x), 4 and 4 (16x).
+- Levels from the "mip tail start LOD" s of `RENDER_SURFACE_STATE` onward share one tile (the mip tail) placed where level s would
+  start in the normal 2D arrangement. Inside it level s + k (for Ys with more samples, and for Yf, see the slot column) sits at the
+  element offset (MU, MV) below, added to the tail's position; u and v are then formed as for any other level.
+
+| Slot | Ys LOD at 1x / 2x / 4x / 8x / 16x | Yf LOD | 16 bytes | 8 bytes | 4 bytes | 2 bytes | 1 byte |
+|---|---|---|---|---|---|---|---|
+| 0 | s / - / - / - / - | - | (32, 0) | (64, 0) | (64, 0) | (128, 0) | (128, 0) |
+| 1 | s+1 / s / - / - / - | - | (0, 32) | (0, 32) | (0, 64) | (0, 64) | (0, 128) |
+| 2 | s+2 / s+1 / s / - / - | - | (16, 0) | (32, 0) | (32, 0) | (64, 0) | (64, 0) |
+| 3 | s+3 / s+2 / s+1 / s / - | - | (0, 16) | (0, 16) | (0, 32) | (0, 32) | (0, 64) |
+| 4 | s+4 / s+3 / s+2 / s+1 / s | s | (8, 0) | (16, 0) | (16, 0) | (32, 0) | (32, 0) |
+| 5 | s+5 / s+4 / s+3 / s+2 / s+1 | s+1 | (4, 8) | (8, 8) | (8, 16) | (16, 16) | (16, 32) |
+| 6 | s+6 / s+5 / s+4 / s+3 / s+2 | s+2 | (0, 12) | (0, 12) | (0, 24) | (0, 24) | (0, 48) |
+| 7 | s+7 / s+6 / s+5 / s+4 / s+3 | s+3 | (0, 8) | (0, 8) | (0, 16) | (0, 16) | (0, 32) |
+| 8 | s+8 / s+7 / s+6 / s+5 / s+4 | s+4 | (4, 4) | (8, 4) | (8, 8) | (16, 8) | (16, 16) |
+| 9 | s+9 / s+8 / s+7 / s+6 / s+5 | s+5 | (4, 0) | (8, 0) | (8, 0) | (16, 0) | (16, 0) |
+| 10 | s+10 / s+9 / s+8 / s+7 / s+6 | s+6 | (0, 4) | (0, 4) | (0, 8) | (0, 8) | (0, 16) |
+| 11 | s+11 / s+10 / s+9 / s+8 / s+7 | s+7 | (3, 0) | (6, 0) | (4, 4) | (8, 4) | (0, 12) |
+| 12 | s+12 / s+11 / s+10 / s+9 / s+8 | s+8 | (2, 0) | (4, 0) | (4, 0) | (8, 0) | (0, 8) |
+| 13 | s+13 / s+12 / s+11 / s+10 / s+9 | s+9 | (1, 0) | (2, 0) | (0, 4) | (0, 4) | (0, 4) |
+| 14 | s+14 / s+13 / s+12 / s+11 / s+10 | s+10 | (0, 0) | (0, 0) | (0, 0) | (0, 0) | (0, 0) |
+
+- Slots 4 to 14 form one 4 KiB block of the Ys tail; a Yf tail is that block alone (its slots renumbered from 0). Slots 12 to 14 are
+  not 256-byte aligned and are not supported for standard tiling (the PRM says no more; a driver that keeps the tail within slot 11 avoids the question). Lossless colour
+  compression must not be used on a surface whose mip tail uses a slot above 11.
+
 Alignment of each mip level inside a surface, in elements (pixels, or compression blocks for compressed formats), which is also
 what goes into the horizontal and vertical alignment fields of `RENDER_SURFACE_STATE` (encodings 1 = 4, 2 = 8, 3 = 16):
 
@@ -1153,6 +1279,25 @@ Layout of mip levels:
 | MCS | multisampled colour | per pixel: 8 bits (2x, 4x), 32 bits (8x), 64 bits (16x) | Levels aligned to 16x4. Y tiled. Auxiliary surface mode 1 in the surface state |
 | CCS_D | single-sampled colour, fast clear only | 2 bits per block; the block is 8x4 pixels for 32 bpp formats, 4x4 for 64 bpp, 2x4 for 128 bpp | Auxiliary mode 1. Y tiled. Each level aligned to 128x64 main-surface pixels; QPitch aligned to 256 pixel rows |
 | CCS_E | single-sampled colour, lossless compression | the same CCS surface | Auxiliary mode 5. Only for formats marked CCS_E in the format table. The main surface must be Y tiled |
+
+Encodings that software reads or writes (Skylake PRM Vol 5 "Compressed Multisampled Surfaces" for MCS; Mesa `isl.h` for CCS):
+
+- **MCS element.** For each sample `i` a field of log2(samples) bits at bit `i * log2(samples)` holds the sample slice (array plane
+  of the multisampled surface) that stores that sample's colour. 2x: bits 1:0 used, 7:2 reserved; 4x: four 2-bit fields in 8 bits;
+  8x: eight 3-bit fields in bits 23:0, bits 31:24 must be zero; 16x: sixteen 4-bit fields in 64 bits. Value 0 means every sample is
+  in slice 0 (fully compressed, one colour). The clear value is all ones: 0x3 (2x), 0xFF (4x), 0xFFFFFFFF (8x, the whole dword
+  including the otherwise-zero top byte), 0xFFFFFFFF_FFFFFFFF (16x); it means the pixel holds the clear colour. If at least two planes are clear but not all,
+  the encoding changes: when sample 0's field is non-zero, fields that are all ones are clear and every other field names plane
+  (value - 1). The identity value (sample i in slice i, for example 0xE4 at 4x) is the "uncompressed" state Mesa writes when it
+  must make the MCS describe plain data ("ambiguate"). The PRM's fast-clear rectangle for MCS is width/8 x height/2 for 2x and 4x,
+  width/2 x height/2 for 8x and width x height/2 for 16x, matching the scaling given below.
+- **CCS value** (2 bits per pair of cache lines of the main surface on Gen9): 0 the lines hold ordinary data (resolved), 1 the lines
+  hold losslessly compressed data (CCS_E only), 3 the lines are to be read as the clear colour; value 2 is invalid: the Vulkan driver
+  notes that on Skylake it produces rendering corruption (no hang), which is why fresh CCS memory must be initialised (`genX_cmd_buffer.c`). Writing 0 everywhere ("ambiguate") makes the main surface authoritative, which is only correct after a full resolve. The
+  PRM also gates CCS_E with `CACHE_MODE_1` (0x7004): bit 5 set disables MCS and CCS altogether; with auxiliary mode CCS_E, bit 15
+  set turns single-sampled compression off while leaving MSAA compression on (Vol 7 "MCS Buffer for Render Target(s)").
+- **Compressed data and HiZ.** The format of a losslessly compressed cache-line pair and of a HiZ block is not published in any
+  source; drivers only create, clear and resolve them through the hardware (section 19).
 
 Rules specific to Gen9:
 
@@ -1282,8 +1427,20 @@ hold the per-slice IZ hashing fix-up of section 16.2 and must be preserved
 - **LRI flush / flush-LLC**: must be combined with a post-sync write-immediate.
 - **Depth stall** may not be combined with stall-at-scoreboard or render target flush semantics as a fence; depth cache flush and
   depth stall are normally emitted together.
-- **Query writes on GT4** (`PIPE_CONTROL` write depth count or timestamp, and `MI_STORE_REGISTER_MEM` of statistics): add CS stall;
-  without it the values are occasionally wrong.
+- **Query writes on Skylake GT4** (workaround "force CS stall on timestamp query or depth count", Skylake PRM Vol 16
+  "Workarounds", IHD-OS-SKL-Vol 16-05.16, all Skylake GT4 SKUs). A `PIPE_CONTROL` whose post-sync operation is "write timestamp" or
+  "write PS depth count" can, in a rare coincidence of events on one clock, have its address, data and control fields latched wrongly, which corrupts
+  fence writes, occlusion (depth count) and timestamp reports and can hang the driver waiting on them. The PRM offers two
+  fixes, either of which is sufficient:
+  1. Set "CS stall" on every such `PIPE_CONTROL`.
+  2. Set "Pipe Control Flush Enable" on the `PIPE_CONTROL` that follows each such one. A kernel can guarantee this for every batch by
+     putting a `PIPE_CONTROL` with flush enable as the first command after each `MI_BATCH_BUFFER_START` in the ring and another just
+     before it; a user-mode driver can do it by making the first and last `PIPE_CONTROL` of each batch carry flush enable.
+
+  Mesa (iris `iris_query.c`, anv `genX_query.c`, and the classic driver's `brw_queryobj.c`) uses fix 1 for the timestamp and
+  depth-count `PIPE_CONTROL` writes of its queries (statistics snapshots taken with `MI_STORE_REGISTER_MEM` are preceded by a
+  CS-stall flush on every part, not only GT4); no reference kernel implements fix 2 (iris and the classic driver's `PIPE_CONTROL`
+  emitters carry a note that it is not done). Without either fix such reports are occasionally corrupted.
 - **Stencil PMA fix.** `CACHE_MODE_0` (0x7000, masked) bit 5 "STC PMA optimization enable" should be set while all of the following
   hold and cleared otherwise: HiZ is enabled for the bound depth buffer; a pixel shader is bound and does not force early tests;
   stencil writes are effectively enabled, or the stencil test is on and the shader computes stencil; and the shader may kill pixels
@@ -1338,14 +1495,19 @@ pipeline), 9 `VDENC_*` (low-power fixed-function encode), 8 `HUC_*` (firmware-as
 |---|---|---|---|---|
 | AVC, MPEG-2, VC-1, JPEG, VP8 decode | yes | yes | yes | yes |
 | HEVC 8-bit decode | yes | yes | yes | yes |
-| HEVC 10-bit decode, VP9 8-bit decode | no | yes | yes | yes |
-| VP9 10-bit decode | no | no | yes | yes |
-| AVC encode (VDEnc low power) | yes | yes | yes | yes |
-| HEVC 8-bit encode (PAK with EU-based ENC) | yes | yes | yes | yes |
-| HEVC 10-bit encode, VP9 encode | no | no | yes (VP9 8-bit) | yes |
+| HEVC 10-bit decode, VP9 profile 0 decode | no | yes | yes | yes |
+| VP9 profile 2 (10-bit) decode | no | no | yes | yes |
+| AVC encode (VME kernels + MFX PAK, or VDEnc low power) | yes | yes | yes | yes |
+| MPEG-2 encode | yes | no | yes | no |
+| JPEG and VP8 encode | yes | yes | yes | yes |
+| HEVC 8-bit encode (EU-based ENC + HCP PAK) | yes | yes | yes | yes |
+| HEVC 10-bit encode, VP9 profile 0 encode | no | no | yes | yes |
 
-The capability table is from general knowledge of these platforms and is not derivable from the two reference trees (unverified);
-the media user-mode driver is outside them. What the trees do establish:
+The table is taken from the two Intel VA-API drivers (intel-vaapi-driver `i965_device_info.c`, intel-media-driver
+`media_sku_wa_g9.cpp`), which agree; the companion [Gen9Skylake.Media.md](Gen9Skylake.Media.md) has the full list with limits,
+the per-codec command sequences, scratch-buffer sizes, the HuC workloads and their parameter blocks, the VP9 probability buffer,
+the encoder status registers, and the VEBOX and SFC procedures and state layouts. Neither Mesa nor Linux drives these blocks beyond
+giving them a ring. What the two main trees establish:
 
 - Two video decode engines exist only on GT3/GT4 big-core parts. On Gen9 only instance 0 (VCS0) has the HEVC/VP9 pipeline and the
   scaler/format converter (SFC); work that needs `HCP_*` or `SFC_*` commands must go to VCS0 (Linux `gt/intel_engine_cs.c`).
@@ -1356,9 +1518,11 @@ the media user-mode driver is outside them. What the trees do establish:
   encode path has Gen9-specific command variants (`src/intel/vulkan/genX_cmd_video.c`, `genX_cmd_video_enc.c`); those files are the
   place to check the exact command order of a decode or encode frame.
 
-The blitter engine executes the classic 2D commands (`XY_SRC_COPY_BLT`, `XY_COLOR_BLT`, and friends; client 2) which are unchanged
-since Gen6 apart from 48-bit addresses; see [Gen8Broadwell.md](Gen8Broadwell.md). `BCS_SWCTRL` (0x22200, masked): bit 0 marks the
-source and bit 1 the destination of following blits as Y tiled.
+The blitter engine executes the classic 2D commands (`XY_SRC_COPY_BLT`, `XY_COLOR_BLT`, `XY_FAST_COPY_BLT` and the rest; client
+2). They are not in the Gen9 genxml; [Gen9Skylake.Blitter.md](Gen9Skylake.Blitter.md) lists all 25 Gen9 `XY_*` commands bit by bit
+from the Skylake PRM Vol 2a and Vol 11 (IHD-OS-SKL-Vol 2a/11-05.16), with the rules that apply to them (pitch units, 48-bit
+addresses, Y-tiling selection through `BCS_SWCTRL`, fast-copy alignment, chunking). `BCS_SWCTRL` (0x22200, masked): bit 0 marks the
+source and bit 1 the destination of following legacy blits as Y tiled; change it only after an `MI_FLUSH_DW`.
 
 ## 14. Interrupts
 
@@ -1596,6 +1760,105 @@ Hang detection in the reference: a low-priority "heartbeat" request per engine e
 beat; when the highest-priority beat does not complete, the engine is reset. Forced preemption that is not honoured within 640 ms
 also triggers an engine reset.
 
+### 15.7 Performance counters (OA unit)
+
+The observation architecture ("OA") unit samples the GT's counters into a ring buffer in GGTT memory, either periodically or on
+request from a batch. Sources: Linux `i915_perf.c` and `i915_perf_oa_regs.h`, Mesa `src/intel/perf/intel_perf.c` and the metric set
+files `src/intel/perf/oa-*.xml`. The metric set register programming and the counter formulas for every Gen9 part are generated into
+[Gen9Skylake.OaConfigs.md](Gen9Skylake.OaConfigs.md) and [Gen9Skylake.OaCounters.md](Gen9Skylake.OaCounters.md) (Mesa ships no
+metric sets for the Skylake, Kaby Lake and Coffee Lake GT1 parts).
+
+| Register | Offset | Fields |
+|---|---|---|
+| OACONTROL | 0x2B00 | bits 4:2 report format (0 A12, 64 bytes; 2 A12_B8_C8, 128 bytes; 5 A32u40_A4u32_B8_C8, 256 bytes; 7 C4_B8, 64 bytes); bit 1 filter by the context in OACTXID; bit 0 counter enable |
+| OA_DEBUG | 0x2B04 | masked; bit 1 disable context-switch reports, bit 2 disable reports when the "go" bit drops, bit 5 disable clock-ratio reports, bit 6 include the clock ratio in reports. Linux sets bits 5 and 6 |
+| OASTATUS | 0x2B08 | bit 0 report lost, bit 1 buffer overflow, bit 2 counter overflow, bit 3 overrun, bit 16 head wrapped, bit 17 tail wrapped; write 0 to clear |
+| OAHEADPTR | 0x2B0C | GGTT address of the next report software will read; bits 31:6 |
+| OATAILPTR | 0x2B10 | GGTT address after the last report written; bits 31:6 |
+| OABUFFER | 0x2B14 | bits 31:6 buffer address, bits 5:3 size (0 = 128 KiB, doubling to 7 = 16 MiB), bit 0 address is in the GGTT (must be 1) |
+| OABUFFER_UDW | 0x23B4 | upper address bits; Linux writes 0 |
+| OACTXCONTROL | 0x2360 | bits 7:2 timer exponent, bit 1 timer enable, bit 0 counter resume; periodic reports every 2^(exponent + 1) timestamp ticks |
+| OACTXID | 0x2364 | context ID whose reports pass the filter of OACONTROL bit 1 |
+| GDT_CHICKEN_BITS | 0x9840 | 0x80 enables the NOA (counter mux) network; written while OA is on, cleared after |
+| EU_PERF_CNTL0-6 | 0xE458, 0xE558, 0xE658, 0xE758, 0xE45C, 0xE55C, 0xE65C | flexible EU event counter selects |
+
+Enabling a stream (Linux order):
+
+1. Disable RC6 for the duration (the counters do not survive it) and hold forcewake for render.
+2. Write the per-context registers into every context image and the kernel context: OACTXCONTROL at dword index 0x128 + 1 of the
+   register state, the seven flexible EU counter selects at dword 0x3DE + 2n + 1, and `R_PWR_CLK_STATE` (section 15.4) so all
+   slices stay powered; then let the contexts reload.
+3. Run the metric set's register list as `MI_LOAD_REGISTER_IMM` batches in this order: the NOA multiplexer registers, the
+   B-counter (OA) registers, the flexible EU registers, then wait about 500 microseconds (Linux's "NOA programming delay") so the
+   multiplexers settle.
+4. Buffer: OASTATUS = 0, OAHEADPTR = base, OABUFFER_UDW = 0, OABUFFER = base | size code << 3 | 1, OATAILPTR = base; clear the
+   buffer memory.
+5. OACONTROL = format << 2 | 1 (plus bit 1 and OACTXID for a single context).
+6. To stop: OACONTROL = 0 and wait up to 50 ms for bit 0 to read back 0; restore GDT_CHICKEN_BITS and RC6.
+
+Report layout (format 5, 256 bytes; the 64- and 128-byte formats keep the first four dwords and the listed counter groups):
+
+| Dword | Contents |
+|---|---|
+| 0 | report ID and reason: reason bits 24:19 (bit 19 timer, bit 22 context switch, bit 24 clock ratio change); bit 16 "context ID valid" |
+| 1 | GPU timestamp (low 32 bits) |
+| 2 | context ID (21 bits on Gen9) |
+| 3 | GPU clock ticks |
+| 4-35 | A0-A31, low 32 bits of the 40-bit aggregate counters |
+| 36-39 | A32-A35 (32-bit) |
+| 40-47 | bits 39:32 of A0-A31, one byte each |
+| 48-55 | B0-B7 |
+| 56-63 | C0-C7 |
+
+A batch takes a snapshot with `MI_REPORT_PERF_COUNT` (opcode 0x28 in bits 28:23, 4 dwords): dword 1 bit 0 use the GGTT, bits 63:6
+of dwords 1-2 the 64-byte-aligned destination, dword 3 a report ID copied into the report. Mesa's performance queries write one
+report at the start and one at the end of the measured work and subtract them, adding the periodic reports from the OA buffer
+that fall between the two to extend counters that wrapped (`intel_perf_query.c`).
+
+### 15.8 GVT-g paravirtual interface
+
+When i915 runs as a guest on a GVT-g mediated device, the host emulates a 4 KiB page at MMIO offset 0x78000 (BAR0), the "PVINFO"
+page. A native driver must at least detect it so that it does not mistake a vGPU for real hardware. Sources: Linux `i915_pvinfo.h`,
+`i915_vgpu.c`, `gvt/vgpu.c`, `gvt/handlers.c`.
+
+| Offset in page | Size | Field |
+|---|---|---|
+| 0x000 | 8 | magic 0x4776544776544776 ("vGTvGTvG" in little-endian bytes) |
+| 0x008 | 2 | major version (1) |
+| 0x00A | 2 | minor version (0) |
+| 0x00C | 4 | vGPU instance ID |
+| 0x010 | 4 | capabilities: bit 2 full PPGTT, bit 3 status-page (CSB) emulation, bit 4 huge pages in the GTT |
+| 0x040 | 4 + 4 | aperture (mappable GGTT) range given to this vGPU: base, size |
+| 0x048 | 4 + 4 | non-mappable GGTT range: base, size |
+| 0x050 | 4 | number of fence registers this vGPU may use |
+| 0x804 | 4 | display ready: the guest writes 1 when it owns its display |
+| 0x818 | 4 | guest-to-host notification (write one of the codes below) |
+| 0x830, 0x834 | 4 each | cursor hot spot x, y (host initialises them to 0xFFFFFFFF) |
+| 0x838-0x857 | 4 x 8 | PDP0-PDP3 (low, high) for the notification |
+| 0x858, 0x85C | 4 each | execlist context descriptor low, high |
+
+Notification codes: 2 create a 3-level PPGTT, 3 destroy it, 4 create a 4-level PPGTT, 5 destroy it, 6 execlist context create, 7
+execlist context destroy. The guest writes the root pointers into the PDP fields and then the code into 0x818; the host shadows the
+page tables at that moment. (Code 1 is accepted and ignored.)
+
+Guest rules that follow (Linux):
+
+1. Read the magic at 0x78000; if it matches and the major version is at least 1, the device is a vGPU.
+2. Refuse to run without capability bits 2 and 3 (full PPGTT, CSB emulation). Without bit 4 use only 4 KiB pages.
+3. "Balloon" the GGTT: reserve everything outside the two ranges given at 0x40-0x4C so the guest never places objects there; the
+   ranges must lie inside the aperture and the non-mappable part respectively.
+4. Use only the fence registers given at 0x50.
+5. Access MMIO without forcewake (the host handles it), do not enable RC6 or semaphores, preemption or time slicing.
+
+### 15.9 GuC on Gen9
+
+Linux never uses GuC submission before Gen11 (its "submission supported" test requires graphics version 11), and does not load GuC
+or HuC on Gen9 by default. With the `enable_guc=2` option it loads GuC only to authenticate HuC for the media driver; the GuC load
+on Gen9 is retried up to three times (workarounds for a header-valid and a boot-hash flag that may not be set on the first try).
+The load procedure and the GuC/HuC register block are in [GuCHuC.md](GuCHuC.md); section 8 of this document gives only the Gen9
+preparation and WOPCM values. A driver for Gen9 can therefore ignore GuC entirely unless it wants HuC-assisted media encode
+([Gen9Skylake.Media.md](Gen9Skylake.Media.md) section 4).
+
 ## 16. Quirks and workarounds
 
 Names in parentheses are the identifiers used in the reference sources so that entries can be re-checked in Linux
@@ -1615,6 +1878,9 @@ Applied by MMIO under forcewake at start, after every GT reset and on resume.
 | UCGCTL4 0x940C | set bit 14 (EU GA unit clock gate disable) | Skylake, Kaby Lake, Coffee Lake, Comet Lake |
 | GAMT_ECO_REG_RW_IA 0x4AB0 | set bit 18 (in-place decompression) | Skylake steppings before H0; Kaby Lake; Coffee Lake; Comet Lake |
 | GAMT_CHKN_BIT_REG 0x4AB8 | set bit 28 (disable dynamic credit sharing) | Kaby Lake steppings before C0 |
+| GEN8_L3_LRA_1_GPGPU 0x4DD4 | write 0x67F1427F (big core) or 0x5FF101FF (Broxton, Gemini Lake): more TLB entries | all Gen9; written by the GTT code (section 9.2), not the workaround list |
+| GAMW_ECO_DEV_RW_IA 0x4080 | set bits 3:0 (enable the 64 KiB page hint) | all Gen9 that use 64 KiB pages; GTT code (section 9.2) |
+| HSW_GTT_CACHE_EN 0x4024 | write 0xF0007FFF; write 0 instead if 2 MiB or 1 GiB pages are used | all Gen9; GTT code (section 9.2) |
 
 ### 16.2 Context workarounds (render engine)
 
@@ -1755,7 +2021,8 @@ every new context, and timestamps readable with `MI_STORE_REGISTER_MEM` from 0x2
 6. Full GT reset; private PAT; clock-gating writes; GT workarounds with read-back verification.
 7. MOCS control tables for all engines and the L3 table.
 8. Per engine: status page, execlist enable, error masks, status pointer reset, engine workarounds, whitelist.
-9. PPGTT: 4-level tables with scratch at every level; 4 KiB mappings first, 64 KiB later (2 MiB pages are (unverified) on Gen9).
+9. PPGTT: 4-level tables with scratch at every level; 4 KiB mappings first, 64 KiB later with the 0x4080 enable (section 9.2);
+   2 MiB pages only with the GTT cache off, after a hardware test (section 19).
 10. Context images: allocate (22 or 2 pages), fill the register state (section 7.3), build the indirect-context batch page.
 11. Submission: ELSP writes, status buffer processing, request breadcrumbs through the status page, user interrupt.
 12. Interrupts: master, GT banks, per-engine IMR; handler order of section 14.
@@ -1769,32 +2036,57 @@ every new context, and timestamps readable with `MI_STORE_REGISTER_MEM` from 0x2
 19. Auxiliary surfaces: HiZ, then MCS, then CCS_D fast clears, then CCS_E, each with its resolves.
 20. Compute path: pipeline select rules, VFE/CURBE/IDD, walker; SLM configurations.
 21. Blitter and video engines: bring-up, flushes, command validation for the blitter if exposed.
-22. Optional: GuC and HuC load for media, pooled EU on Broxton, preemption and time slicing.
+22. Optional: GuC and HuC load for media (section 15.9), pooled EU on Broxton, preemption and time slicing.
+23. Optional: OA performance counters (section 15.7); GVT-g guest detection (section 15.8).
 
 ## 19. Open gaps
 
-- **Device ID discrepancies** between the two reference trees (GT classification of 0x1913, 0x1915, 0x1917, 0x192A; four Comet Lake
-  IDs known only to Mesa; Kaby Lake GT4 engine count) are unresolved; fuses decide at run time.
-- **Pooled EU configuration word** `0x00777000` of `MEDIA_POOL_STATE`: the meaning of its fields is unknown. Only the effective
-  values for the four fusing cases are known (section 7.4).
-- **2 MiB PPGTT pages on Gen9:** the entry format has them, but the reference enables only 4 KiB and 64 KiB pages on Gen9, so
-  whether 2 MiB mappings work on these parts is (unverified).
-- **GuC registers:** only the Gen9 preparation and WOPCM registers are given here (section 8); the rest of the GuC block is in
-  [GuCHuC.md](GuCHuC.md).
-- **Skylake GT4 post-sync workaround:** the reference GL driver marks a Skylake GT4-specific `PIPE_CONTROL` post-sync workaround as
-  not implemented. Both reference user-mode drivers only add a CS stall to the query snapshot writes
-  on GT4 (section 11.6). The
-  full workaround is (unverified).
-- **Media capability table** (section 13) is not derived from the reference trees. The per-frame command sequences of the codecs,
-  VEBOX/SFC state, the HuC workloads, and the media kernels are not described; only the packet layouts are in the companion.
-- **Performance counters (OA unit, `MI_REPORT_PERF_COUNT`, OA register configurations for Skylake, Broxton, Kaby Lake, Gemini Lake,
-  Coffee Lake)** are not covered.
-- **GuC submission mode on Gen9** is not covered (execlists is the described and default path).
-- **GVT-g virtualisation registers** (the PVINFO page at 0x78000) are not covered.
-- **Yf/Ys tile internal layouts** (the address swizzle tables per bits-per-pixel and sample count) are not reproduced; they are in
-  Mesa `src/intel/isl/isl.c` (tile info tables) and are unused by the reference drivers on Gen9.
-- **HiZ and CCS/MCS bit-level encodings** are opaque hardware formats and are not documented by the sources.
-- **Blitter 2D command packets** are not in the Gen9 genxml and therefore not in the Commands companion; see the older generation
-  documents.
-- **Part A of the Registers companion** is filtered by name prefix only; it still contains some registers that are inert on Gen9.
-- **Real hardware:** nothing in this document was tested on a machine; it is derived from the two source trees only.
+Each remaining gap is classified: **no public source** (nothing published answers it), **not needed by a driver** (a hardware
+internal that a driver works without), or **needs a hardware test** (the documented behaviour is recorded here, only a run on a
+machine can confirm it). Each names what was searched and the experiment that would settle it.
+
+### No public source
+
+- **Media EU kernels** (Gen9Skylake.Media.md sections 3.2 and 3.3): the VME, scaling, HEVC/VP9 encode and BRC kernels are binary EU
+  programs in the two media drivers, without source. A driver either ships those binaries or writes new kernels; their interfaces
+  (binding tables and CURBE layouts) are only implied by the drivers' C structures. Decode, VDEnc AVC encode, JPEG encode, VEBOX and
+  SFC need no EU kernels and are fully described.
+
+### Not needed by a driver
+
+- **Pooled EU configuration word** `0x00777000` of `MEDIA_POOL_STATE` (section 7.4): the layout of its fields is unknown; a driver
+  always writes this one value and the hardware derives the fused configurations itself (the three effective values are listed),
+  so the layout is not needed. Searched: Linux (`gen9_renderstate.c`, GVT-g parser), Mesa and mesa-amber, both media drivers,
+  compute-runtime and the graphics compiler, the Skylake PRM Vols 2a, 2d and 7, the Kaby Lake Vol 2a and the Lakefield Vol 2a;
+  the Broxton and Gemini Lake PRMs that would define it are not published. Experiment, should it matter: on a Broxton or Gemini
+  Lake 3x6 part, issue `MEDIA_POOL_STATE` with one nibble of dword 2 changed at a time, run a compute walker that records the EU
+  and thread ID of every thread (the `sr0` register), and see which EUs receive work for each value.
+- **HiZ block and lossless-compression formats** (section 11.3): the contents of a HiZ block and of a compressed cache-line pair are
+  not described by Linux, Mesa, the media drivers or the published PRM volumes; drivers only create, clear and resolve them through
+  the hardware, which section 11.3 describes completely. Experiment, should it matter: fill depth/colour surfaces with known
+  patterns, compress them on hardware, and compare the HiZ, CCS and main-surface bytes read back through the CPU.
+- **HuC firmware kernels**: which kernel descriptors a given HuC image contains, and the meaning of the BRC tuning tables passed to
+  them, are defined by the firmware build, not by the hardware. The descriptor numbers the drivers use and the DMEM layouts are in
+  Gen9Skylake.Media.md section 4.
+- **Part A of the Registers companion**: 148 rows have "none" in the "Gen9 evidence" column: the PRM register volume, GVT-g's
+  Gen9 MMIO lists and this document do not place them on Gen9. They are registers of later or earlier platforms (Gen11+ forcewake,
+  MTL/GSC, Ironlake power-measurement registers), debug breakpoints (`MICRO_BP*`) and chicken/INSTDONE registers that no Gen9 code
+  path of the reference drivers touches. Every register a Gen9 code path writes or reads is in this document and tagged in the
+  companion; treat the "none" rows as absent.
+
+### Needs a hardware test
+
+Documented behaviour that no reference driver exercises on Gen9, so it has never been confirmed on a running machine:
+
+- **2 MiB and 1 GiB PPGTT pages** (section 9.2): documented by the Skylake PRM Vol 5 with the rule that the GTT cache (0x4024) must be
+  off; Linux enables only 4 KiB and 64 KiB pages on Gen9. Test: write 0 to 0x4024, map a 2 MiB page with bit 7 set and the PAT index
+  in bits 12/4/3, run `MI_STORE_DWORD_IMM` to addresses across the page and read them back; repeat with the GTT cache left on to
+  see the failure the PRM warns about. The same test settles which of the PRM's two 2 MiB/1 GiB entry tables is right (bit 7 as
+  page size with PAT at bit 12, or the legacy-mode table with PAT at bit 7 and no page-size bit; section 9.2).
+- **Skylake GT4 query workaround, fix 2** (section 11.6): the PRM's alternative (flush-enable on the following `PIPE_CONTROL`) is
+  not used by any reference driver; the reference uses the CS-stall fix.
+- **Yf/Ys surfaces** (section 11.2): the layout is from the PRM; no reference driver creates them on Gen9 except the display path.
+- **MSAA Yf surfaces and Ys mip tails**: as above.
+- **Media sequences** in [Gen9Skylake.Media.md](Gen9Skylake.Media.md) are taken from two production drivers and are expected to be
+  correct, but this document's own descriptions of them have not been run.
+- **Real hardware in general:** nothing in this document was tested on a machine; it is derived from the sources listed in section 2.

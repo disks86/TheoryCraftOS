@@ -96,6 +96,9 @@ anything else to make sure the register space is little endian.
 
 The PCI device ID only selects a marketing name. Mesa carries NVIDIA's name table (`g_nv_name_released.h`, device ID and
 subsystem ID to name) but no device-ID-to-chip mapping is needed or used; a device-ID table is therefore not reproduced here.
+For Turing, envytools (`docs/hw/pciid.rst`) records the device ID blocks NVIDIA assigned per chip: TU102 0x1e00 to 0x1e7f,
+TU104 0x1e80 to 0x1eff, TU106 0x1f00 to 0x1f7f, TU117 0x1f80 to 0x1fff, TU116 0x2180 to 0x21ff. No source in the reference
+set gives the blocks of Ampere and later chips; a driver should match the device ID only to bind and then use BOOT_42.
 
 ### 1.3 Engines per chip
 
@@ -116,8 +119,10 @@ of the unit when GSP-RM drives it:
 | GB20x | from GSP-RM | | | | yes | runs only under GSP-RM; FSP |
 
 On GA10x and later the engine set is read from the device information table (section 4.4) and from GSP-RM; nouveau does
-not hard-code masks for Ada and Blackwell. Blank cells mean the source does not state the count; read the device
-information table.
+not hard-code masks for Ada and Blackwell. Blank cells mean that no source states the populated count of that chip; read
+the device information table. The upper limits per architecture (the engine slots in NVIDIA's MMU fault engine ID
+tables, and the number of engine objects RM creates per chip) are in 13.1: for example GH100 up to 10 copy engines and 8
+graphics engines (MIG), GB100 up to 20 copy engines, 8 NVDEC, 8 NVJPG and 4 NVENC.
 
 ### 1.4 Driver model: GSP-RM
 
@@ -151,6 +156,21 @@ because they describe the hardware the firmware programs.
 | Mesa `src/nouveau/vulkan` | same | NVK state initialisation, draws, dispatch, copies, queries, barriers |
 | Mesa `src/nouveau/compiler/nak` | same | QMD filling, shader program header |
 | Mesa `src/nouveau/winsys` | same | class selection, channel creation |
+| Mesa `src/nouveau/vulkan/rust/video` (`decode/h264.rs`) | same | NVDEC H.264 decode sequence and buffer sizes (13.3) |
+| NVIDIA open-gpu-doc `manuals/turing/tu104/*.ref.txt` (dev_fifo, dev_pbdma, dev_ram, dev_ctrl, dev_usermode, dev_vm, dev_mmu_fault, pri_mmu_hub, pri_mmu_hshub, dev_top) and `manuals/ampere/ga100/*.ref.txt` (dev_runlist, dev_pbdma, dev_ram) | git checkout in the reference set | register, RAMIN, RAMFC, RAMRL, fault-entry and interrupt field definitions with NVIDIA's prose: channel teardown, CTXNOTVALID recovery, subchannel mapping, key legend ([TuringAndLater.HostRegisters.md](TuringAndLater.HostRegisters.md)) |
+| NVIDIA open-gpu-doc `classes/video` (clc5b0, clc6b0, clc7b0, clc9b0, clc5b7, clc7b7, clc9b7, clc9d1, cle7d0, nvdec_drv.h, nvenc_drv.h, nvjpg_drv.h) | same | video method sets and picture structures ([TuringAndLater.VideoMethods.md](TuringAndLater.VideoMethods.md), [TuringAndLater.VideoStructures.md](TuringAndLater.VideoStructures.md)) |
+| NVIDIA open-gpu-doc `classes/compute`, `classes/display/clca7e.h`, `classes/dma-copy/clc5b5.h` | same | QMD 2.3 for TURING_COMPUTE_A, Blackwell window storage, copy-engine remap fields |
+| NVIDIA open-gpu-doc `MME-MacroMethodExpander/tu104`, `Shader-Program-Header` | same | MME64 instruction fields and codes; SPH Version field |
+| NVIDIA open-gpu-kernel-modules (RM) `src/common/inc/swref/published/<arch>/<chip>/` (dev_fault.h, dev_vm.h, dev_bus.h, dev_fb.h) | as checked out | MMU engine IDs per architecture, BAR2 DEBUG_CYA, LOCAL_MEMORY_RANGE |
+| RM `src/nvidia/src/kernel/gpu/bus/arch/turing/kern_bus_tu102.c`, `fifo/arch/turing/kernel_fifo_tu102.c`, `mem_mgr/arch/turing/mem_mgr_tu102.c`, `mem_sys/arch/ampere/kern_mem_sys_ga102.c`, `gpu/arch/*/kern_gpu_*.c`; `src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080internal.h`, `class/clc96f.h`, `clca6f.h` | same | BAR2 binding, fault engine decoding, PLC kind selection and the GA102 PLC rule, engine object counts per chip, Blackwell host header contents |
+| RM `kernel-open/nvidia-uvm` (`uvm_gpu_replayable_faults.c`, `uvm_turing_fault_buffer.c`, `uvm_hopper_host.c`, `hwref/turing/tu102/dev_fault.h`, `hwref/hopper/gh100/dev_fault.h`) | same | fault-entry VALID handling, PROTECTED_MODE bit, GH100 engine IDs (SEC, IFB, HOST0, video engines), Hopper pushbuffer extended base, Blackwell host method use |
+| nvgpu (`hw_gr_gv11b.h`, `hw_ram_gv11b.h`, `hw_pbdma_gv11b.h`, `fifo_gv11b.c`, `fb_gv11b.c`; `hw_gr_gm20b.h`, `hw_gr_gp10b.h` for comparison) | as checked out | GV11B register names used for the 7.3 table, RAMFC CHID and timeslice words, fault-entry handling |
+| NVIDIA open-gpu-doc `manuals/volta/gv100/dev_graphics.ref.txt` | as checked out | searched for the unnamed graphics registers of 7.3 (none defined) |
+| envytools `docs/hw/memory/g80-surface.rst`, `docs/hw/pciid.rst` | as checked out | GOB order inside a block; Turing PCI device ID blocks |
+| Linux `drivers/gpu/drm/nouveau/dispnv50/wndw.c`, `wndwca7e.c` | 7.4-rc7 | Blackwell scanout modifiers |
+
+Where these sources disagree with nouveau the text gives both and says which one the mainline driver follows (TU102
+fault engine IDs 8 and 9, the BAR2 DEBUG_CYA default, the PBDMA INTR_0 bit names).
 
 The class headers (`cl*.h`) and the hardware reference headers (`hwref/*/dev_*.h`) were published by NVIDIA under the MIT
 licence and are the authoritative field definitions. Behaviour stated without a header behind it comes from what the
@@ -304,9 +324,11 @@ The region is called "VFN" in nouveau. Offsets relative to 0xb80000:
 
 | Offset | Name | Access | Fields and use |
 |---|---|---|---|
-| +0x0f40 | BAR1_BLOCK | RW | bit 31 enable; low bits instance block address (encoding (unverified)); BAR1 instance bind |
-| +0x0f48 | BAR2_BLOCK | RW | as BAR1_BLOCK for BAR2: `0x80000000 | instance address`; clearing bit 31 disables |
-| +0x0f50 | BIND_STATUS | R | bits 1:0 BAR1 bind pending, bits 3:2 BAR2 bind pending; poll until zero after a write |
+| +0x0f00 | L2_SYSMEM_INVALIDATE | RW | bit 0 PENDING, bit 1 OUTSTANDING |
+| +0x0f04 | L2_PEERMEM_INVALIDATE | RW | same fields |
+| +0x0f40 | BAR1_BLOCK | RW | bits 27:0 PTR (instance block address >> 12), bits 29:28 TARGET (0 VRAM, 2 coherent, 3 non-coherent system memory), bit 31 MODE (1 virtual = bound, 0 physical = unbound) |
+| +0x0f48 | BAR2_BLOCK | RW | as BAR1_BLOCK for BAR2 (nouveau writes `0x80000000 | (instance address >> 12)` with target 0); bit 30 is DEBUG_CYA (see 9.6) |
+| +0x0f50 | BIND_STATUS | R | bit 0 BAR1_PENDING, bit 1 BAR1_OUTSTANDING, bit 2 BAR2_PENDING, bit 3 BAR2_OUTSTANDING; after a write poll until the pending and outstanding bits of that BAR are both 0 |
 | +0x1000 + 4 * leaf | INTR_LEAF(leaf) | R/W1C | pending bits of interrupt leaf (8 leaves) |
 | +0x1200 + 4 * leaf | INTR_LEAF_EN_SET(leaf) | W | enable |
 | +0x1400 + 4 * leaf | INTR_LEAF_EN_CLR(leaf) | W | disable |
@@ -320,13 +342,16 @@ The region is called "VFN" in nouveau. Offsets relative to 0xb80000:
 | +0x3010 + 0x20 * i | FAULT_BUF_SIZE(i) | RW | bits 19:0 entry count; bit 29 overflow interrupt enable; bit 30 SET_DEFAULT (write 1 to make the hardware load its default entry count into bits 19:0); bit 31 enable |
 | +0x3080 | FAULT_ADDR_LO | R | non-buffered fault: bits 1:0 physical aperture (for physical faults), bits 31:12 address bits 31:12 |
 | +0x3084 | FAULT_ADDR_HI | R | address bits 63:32 |
-| +0x3088 | FAULT_INST_LO | R | bits 31:12 instance block address bits 31:12; bits 11:10 instance aperture (0 VRAM, 2 coherent, 3 non-coherent); bits 8:0 MMU engine ID (nouveau uses bits 7:0) |
+| +0x3088 | FAULT_INST_LO | R | bits 31:12 instance block address bits 31:12; bits 11:10 instance aperture (0 VRAM, 2 coherent, 3 non-coherent); bits 8:0 MMU engine ID (all nine bits; nouveau uses bits 7:0) |
 | +0x308c | FAULT_INST_HI | R | instance address bits 63:32 |
-| +0x3090 | FAULT_INFO1 | R | same layout as fault entry info1 (section 9.7) |
-| +0x3094 | FAULT_ACK | W | write 0x80000000 to release the fault registers |
-| +0x30a0 | TLB_FLUSH_PDB_LO | RW | page directory base bits 39:8 (`pdb >> 8`) |
-| +0x30a4 | TLB_FLUSH_PDB_HI | RW | bits 7:0 = page directory base bits 47:40 |
+| +0x3090 | FAULT_INFO | R | same layout as fault entry word 7 (section 9.7) |
+| +0x3094 | FAULT_STATUS | R/W1C | see below; nouveau writes 0x80000000 (VALID) to release the non-buffered fault registers |
+| +0x3070 | PAGE_FAULT_CTRL | RW | bits 1:0 PRF_FILTER: 0 report prefetch faults, 3 drop them (reset value) |
+| +0x30a0 | TLB_FLUSH_PDB_LO | RW | bit 1 APERTURE (0 VRAM, 1 system memory), bits 31:4 page directory base bits 39:12 (so the register value is `pdb >> 8` with the aperture in bit 1) |
+| +0x30a4 | TLB_FLUSH_PDB_HI | RW | bits 19:0 = page directory base bits 59:40 |
 | +0x30b0 | TLB_FLUSH_CTRL | RW | see below |
+| +0x3100 to +0x3118 | ACCESS_CNTR_* | RW | access counter notification buffer (used by NVIDIA's UVM; not needed by a graphics driver) |
+| +0x2100, +0x2200, +0x2300 | MAILBOX_SCRATCH, DOORBELL, TIMER | | VF mailbox, doorbell and timer copies (SR-IOV) |
 | +0x30000 + 0x080 | USERMODE_TIME_LO | R | PTIMER nanoseconds bits 31:0 |
 | +0x30000 + 0x084 | USERMODE_TIME_HI | R | PTIMER bits 63:32 |
 | +0x30000 + 0x090 | USERMODE_DOORBELL | W | write the channel's work submit token |
@@ -338,8 +363,29 @@ The region is called "VFN" in nouveau. Offsets relative to 0xb80000:
 | 0 | ALL_VA (PAGE_ALL) | invalidate every virtual address of the selected page directory |
 | 1 | ALL_PDB | invalidate for every page directory, ignoring PDB_LO/HI |
 | 2 | HUBTLB_ONLY | only the HUB TLB, not the GPC TLBs (for BAR1/BAR2 mappings) |
+| 5:3 | REPLAY | 0 none, 1 START (replay faulted accesses), 2 START_ACK_ALL, 3 CANCEL_TARGETED, 4 CANCEL_GLOBAL, 5 CANCEL_VA_GLOBAL |
+| 6 | SYS_MEMBAR | perform a system memory barrier with the invalidate |
 | 8:7 | ACK | 0 none, 1 global (wait for all TLBs, including peers over NVLink), 2 intranode |
+| 14:9 | CANCEL_CLIENT_ID | client to cancel (targeted cancel) |
+| 19:15 | CANCEL_GPC_ID | GPC of that client |
+| 20 | CANCEL_CLIENT_TYPE | 0 GPC client, 1 HUB client |
+| 21 | USE_PASID | restrict to the PASID in the PASID register |
+| 22 | USE_SIZE | restrict to the range in the SIZE register |
+| 23 | PROP_FLUSH | propagate the flush |
+| 26:24 | CACHE_LEVEL | 0 all levels, 1 PTEs only, 2 to 7 up to PDE0 to PDE5; for a cancel the same field selects the access type to cancel (0 read ... 7 all) |
 | 31 | TRIGGER | write 1 to start; reads 1 until the flush has completed |
+
+Source for the fields beyond ALL_VA, ALL_PDB, HUBTLB_ONLY, ACK and TRIGGER: TU104 `dev_vm.ref.txt` and
+`pri_mmu_hub.ref.txt` (NVIDIA open-gpu-doc manuals); the full tables are in
+[TuringAndLater.HostRegisters.md](TuringAndLater.HostRegisters.md).
+
+**FAULT_STATUS** (0xb83094, same layout at 0x100e60 in the HUB MMU): bits 0 to 7 dropped BAR1 physical, BAR1 virtual,
+BAR2 physical, BAR2 virtual, IFB physical, IFB virtual, other physical, other virtual faults; bit 8 REPLAYABLE and bit 9
+NON_REPLAYABLE (a fault of that kind is pending); bits 10 and 11 REPLAYABLE_ERROR and NON_REPLAYABLE_ERROR; bits 12 and 13
+REPLAYABLE_OVERFLOW and NON_REPLAYABLE_OVERFLOW; bits 14 and 15 GETPTR_CORRUPTED for the replayable and non-replayable
+buffers; bits 29:28 BUSY_TYPE, bit 30 BUSY, bit 31 VALID (non-buffered fault registers hold a fault). The dropped bits
+(0 to 7) and VALID are writable (write 1 to clear); bits 8 to 15 and BUSY are read-only status that follows the fault
+buffers' own state (TU104 `dev_vm.ref.txt`).
 
 The usermode region is exposed to user space as the TURING_USERMODE_A (0xc461) object (AMPERE_USERMODE_A 0xc561,
 HOPPER_USERMODE_A 0xc661, BLACKWELL_USERMODE_A 0xc761); a user process may map it to ring doorbells itself. The time
@@ -349,8 +395,8 @@ registers must be read high, low, high and retried until both high reads agree.
 
 | Offset | Name | Access | Fields and use |
 |---|---|---|---|
-| 0x002004 | PBDMA_CONFIG | R | bits 7:0 number of PBDMA units |
-| 0x002008 | CHANNEL_CONFIG | R | number of channels |
+| 0x002004 | CFG0 | R | bits 7:0 number of PBDMA units |
+| 0x002008 | CFG1 | R | number of channels |
 | 0x002100 | INTR_0 | R/W1C | FIFO interrupt status (section 14.2) |
 | 0x002140 | INTR_EN_0 | RW | FIFO interrupt enable |
 | 0x00252c | INTR_BIND_ERROR | R | bits 7:0 bind error code |
@@ -358,36 +404,54 @@ registers must be read high, low, high and retried until both high reads agree.
 | 0x00256c | INTR_CHSW_ERROR | R/W1C | channel switch error; write the read value back |
 | 0x0025a0 | INTR_PBDMA_ID | R/W1C | bit i: PBDMA i has an interrupt; write the bit back after handling that PBDMA |
 | 0x002390 + 4 * i | PBDMA_MAP(i) | R | runlists served by PBDMA i |
-| 0x002630 | RUNLIST_BLOCK | RW | bit r: runlist r is blocked from scheduling |
+| 0x002630 | SCHED_DISABLE | RW | bit r: runlist r is not scheduled (1 disabled) |
 | 0x002634 | PREEMPT | RW | write 0x01000000 | TSG ID to preempt a TSG; bit 20 (0x100000) reads 1 while pending |
 | 0x002638 | RUNLIST_PREEMPT | W | bit r: preempt runlist r |
 | 0x002640 + 8 * e | ENGINE_STATUS(e) | R | see below |
 | 0x002a00 | INTR_RUNLIST | R/W1C | runlist update completion bits |
 | 0x002a04 | INTR_RUNLIST_EN | RW | runlist interrupt enable; set to 0xbfffffff (masked) at init on Kepler to Volta; nouveau does not write it on Turing |
 | 0x002a30 | INTR_CTXSW_TIMEOUT | R/W1C | bit e: engine e hit a context switch timeout |
-| 0x002b00 + 0x10 * r | RUNLIST_BASE_LO(r) | RW | runlist address bits 31:0; nouveau writes the plain VRAM address and no aperture bits (target encoding (unverified)) |
-| 0x002b04 + 0x10 * r | RUNLIST_BASE_HI(r) | RW | address bits 63:32 |
-| 0x002b08 + 0x10 * r | RUNLIST_SUBMIT(r) | W | number of entries; writing starts the update |
-| 0x002b0c + 0x10 * r | RUNLIST_SUBMIT_INFO(r) | R | bit 15 (0x8000) update pending |
+| 0x002b00 + 0x10 * r | RUNLIST_BASE_LO(r) | RW | bits 1:0 TARGET (0 VRAM, 2 coherent, 3 non-coherent system memory), bits 31:12 address bits 31:12 (4 KiB aligned); nouveau's plain VRAM address has target 0 |
+| 0x002b04 + 0x10 * r | RUNLIST_BASE_HI(r) | RW | bits 7:0 address bits 39:32 |
+| 0x002b08 + 0x10 * r | RUNLIST_SUBMIT(r) | W | bits 15:0 LENGTH (number of entries), bits 31:16 OFFSET (entry to start at); writing starts the update |
+| 0x002b0c + 0x10 * r | RUNLIST_SUBMIT_INFO(r) | R | bits 11:0 PREEMPTED_TSGID, bit 14 that ID is VALID, bit 15 (0x8000) update PENDING, bits 31:16 PREEMPTED_OFFSET |
 | 0x003080 + 4 * i | PBDMA_STATUS(i) | R | bits 15:13 (mask 0xe000) non-zero while PBDMA i is busy |
 | 0x003200 + 4 * e | CTXSW_TIMEOUT_INFO(e) | R | see section 14.2 |
-| 0xb65000 | (doorbell enable) | RW | bit 31 must be set for usermode doorbells to work (Turing); the register's name is (unverified) |
-| 0x800000 + 8 * chid | CHANNEL_INST(chid) | RW | bit 31 bound; low bits instance block address >> 12; write 0 to unbind |
-| 0x800004 + 8 * chid | CHANNEL_CTRL(chid) | RW | write bit 10 (0x400) to enable, bit 11 (0x800) to disable; status bits (unverified) |
+| 0xb65000 + 4 * i | NV_CTRL_VIRTUAL_CHANNEL_CFG(i) | RW | 64 entries (index = GFID; 0 for the physical function): bits 11:0 MASK (reset 0xfff), bits 27:16 SET (reset 0), bit 31 PENDING_ENABLE (reset 0); doorbells written to the usermode region only reach the scheduler when bit 31 of entry 0 is set (Turing) |
+| 0x800000 + 8 * chid | PCCSR_CHANNEL_INST(chid) | RW | bits 27:0 PTR (instance block address >> 12), bits 29:28 TARGET (0 VRAM, 2 coherent, 3 non-coherent), bit 31 BIND; write 0 to unbind |
+| 0x800004 + 8 * chid | PCCSR_CHANNEL(chid) | RW | see below |
+
+**PCCSR_CHANNEL(chid)** (0x800004 + 8 * chid; 4096 channels): bit 0 ENABLE (read only: channel in use), bit 1 NEXT
+(scheduled next), bit 8 FORCE_CTX_RELOAD (write 1), bit 10 ENABLE_SET (write 1 to enable), bit 11 ENABLE_CLR (write 1
+to disable), bit 20 FORCE_PBDMA_FAULTED and bit 21 FORCE_ENG_FAULTED (write 1 to set the faulted state), bit 22
+PBDMA_FAULTED and bit 23 ENG_FAULTED (read; write 1 to clear), bits 27:24 STATUS, bit 28 BUSY. STATUS values: 0 IDLE, 1
+PENDING, 2 PENDING_CTX_RELOAD, 3 PENDING_ACQUIRE, 4 PENDING_ACQ_CTX_RELOAD, 5 ON_PBDMA, 6 ON_PBDMA_AND_ENG, 7 ON_ENG,
+8 ON_ENG_PENDING_ACQUIRE, 9 ON_ENG_PENDING, 0xa ON_PBDMA_CTX_RELOAD, 0xb ON_PBDMA_AND_ENG_CTX_RELOAD, 0xc
+ON_ENG_CTX_RELOAD, 0xd ON_ENG_PENDING_CTX_RELOAD, 0xe ON_ENG_PENDING_ACQ_CTX_RELOAD. A channel whose ENG_FAULTED or
+PBDMA_FAULTED bit is set is not scheduled until software clears the bit (on Turing the host method CLEAR_FAULTED or a
+write of 1 to the bit).
+
+Sources for the names and fields of this section: TU104 `dev_fifo.ref.txt` and `dev_ctrl.ref.txt` (NVIDIA open-gpu-doc
+manuals); every register and error code of the unit, including the BIND_ERROR, SCHED_ERROR and CHSW_ERROR codes, is in
+[TuringAndLater.HostRegisters.md](TuringAndLater.HostRegisters.md). The SR-IOV meaning of MASK and SET in
+VIRTUAL_CHANNEL_CFG is not described by the manual; nouveau leaves them at their reset values.
 
 **ENGINE_STATUS(e)** (0x002640 + 8 * e):
 
 | Bits | Field |
 |---|---|
-| 31 | busy |
-| 30 | faulted |
-| 28 | next ID is a TSG |
-| 27:16 | next channel or TSG ID |
-| 15 | channel switch in progress |
-| 14 | context save in progress |
-| 13 | context load in progress |
-| 12 | previous ID is a TSG |
-| 11:0 | previous (current) channel or TSG ID |
+| 31 | ENGINE: 1 busy |
+| 30 | FAULTED |
+| 29 | ENG_RELOAD |
+| 28 | NEXT_ID_TYPE: 1 the next ID is a TSG, 0 a channel |
+| 27:16 | NEXT_ID: incoming channel or TSG |
+| 15:13 | CTX_STATUS: 0 INVALID (no context), 1 VALID, 5 CTXSW_LOAD, 6 CTXSW_SAVE, 7 CTXSW_SWITCH; bit 15 alone reads as "context switch in progress" |
+| 12 | ID_TYPE: 1 the ID is a TSG |
+| 11:0 | ID: current (outgoing) channel or TSG |
+
+13 engine entries. ENGINE_STATUS_DEBUG(e) at 0x002644 + 8 * e, ENGINE_STATUS_INST(e) at 0x003100 + 4 * e and
+ENGINE_STATUS_NEXT_INST(e) at 0x003000 + 4 * e (PTR 27:0, TARGET 29:28, VALID 31) give the instance blocks of the current
+and incoming contexts (TU104 `dev_fifo.ref.txt`).
 
 ### 5.4 PBDMA
 
@@ -395,14 +459,15 @@ Turing PBDMA i is at 0x040000 + 0x2000 * i; Ampere and later at 0x040000 + 0x800
 
 | Offset | Name | Use |
 |---|---|---|
-| +0x0ac | (name (unverified)) | bits 17:16 are set when handling a CTXNOTVALID interrupt |
+| +0x0ac | TARGET | the PBDMA's copy of RAMFC word 43: bits 4:0 ENGINE (target engine of the current methods; 31 = software), bit 16 ENG_CTX_VALID and bit 17 CE_CTX_VALID (the engine's and the copy engine's context is loaded and valid), bits 25:24 HOST_TSG_EVENT_REASON, bit 29 SHOULD_SEND_HOST_TSG_EVENT, bit 31 NEEDS_HOST_TSG_EVENT |
 | +0x0c0 | METHOD0 | faulting method: bits 18:16 subchannel, bits 13:2 method address; write 0x80600008 to replace it by a NOP when acknowledging |
 | +0x0c4 | DATA0 | faulting method data |
 | +0x108 | INTR_0 | interrupt status (W1C) |
 | +0x10c | INTR_EN_0 (Turing) | interrupt enable; written 0xfffffeff at init (everything except bit 8) |
 | +0x120 | CHANNEL | bits 11:0 channel being processed |
 | +0x12c | TIMEOUT | written 0x000f4240 (1 000 000) at init |
-| +0x13c | INTR_MASK_HIGH (unverified name) | bits 0x10000100 cleared at init |
+| +0x13c | INTR_STALL | one bit per INTR_0 source (same positions): 1 the interrupt also stalls the PBDMA (reset value: all stall); nouveau clears bits 8 and 28 (0x10000100), which TU104 does not define |
+| +0x140 | INTR_STALL_1 | the same for INTR_1 |
 | +0x148 | INTR_1 | high-priority interrupt status (W1C) |
 | +0x14c | INTR_EN_1 (Turing) | written 0xffffffff at init |
 | +0x15c | STATUS (Ampere) | bits 15:13 non-zero while busy |
@@ -411,11 +476,15 @@ Turing PBDMA i is at 0x040000 + 0x2000 * i; Ampere and later at 0x040000 + 0x800
 | +0x190 | INTR_EN_0_CLR (Ampere) | |
 | +0x1a0 | INTR_EN_1_CLR (Ampere) | |
 
-PBDMA INTR_0 bits: 0 MEMREQ, 1 MEMACK_TIMEOUT, 2 MEMACK_EXTRA, 3 MEMDAT_TIMEOUT, 4 MEMDAT_EXTRA, 5 MEMFLUSH, 6 MEMOP,
-7 LBCONNECT, 8 LBREQ, 9 LBACK_TIMEOUT, 10 LBACK_EXTRA, 11 LBDAT_TIMEOUT, 12 LBDAT_EXTRA, 13 GPFIFO, 14 GPPTR, 15 GPENTRY,
-16 GPCRC, 17 PBPTR, 18 PBENTRY, 19 PBCRC, 20 XBARCONNECT, 21 METHOD, 22 METHODCRC, 23 DEVICE, 25 SEMAPHORE, 26 ACQUIRE,
-27 PRI, 29 NO_CTXSW_SEG, 30 PBSEG, 31 SIGNATURE. PBDMA INTR_1 bits: 0 HCE_RE_ILLEGAL_OP, 1 HCE_RE_ALIGNB, 2 HCE_PRIV,
-3 HCE_ILLEGAL_MTHD, 4 HCE_ILLEGAL_CLASS, 31 CTXNOTVALID.
+PBDMA INTR_0 bits (TU104 `dev_pbdma.ref.txt`): 0 MEMREQ, 1 MEMACK_TIMEOUT, 2 MEMACK_EXTRA, 3 MEMDAT_TIMEOUT, 4
+MEMDAT_EXTRA, 5 MEMFLUSH, 6 MEMOP, 7 LBCONNECT, 9 LBACK_TIMEOUT, 10 LBACK_EXTRA, 11 LBDAT_TIMEOUT, 12 LBDAT_EXTRA, 13
+GPFIFO, 14 GPPTR, 15 GPENTRY, 16 GPCRC, 17 PBPTR, 18 PBENTRY, 19 PBCRC, 20 CLEAR_FAULTED_ERROR, 21 METHOD, 22 METHODCRC,
+23 DEVICE (software method), 24 ENG_RESET, 25 SEMAPHORE, 26 ACQUIRE, 27 PRI, 30 PBSEG, 31 SIGNATURE; bits 8, 28 and 29
+are not defined on Turing (nouveau's shared table still names them LBREQ, unnamed and NO_CTXSW_SEG from earlier
+generations, and names bit 20 XBARCONNECT). PBDMA INTR_1 bits: 0 HCE_RE_ILLEGAL_OP, 1 HCE_RE_ALIGNB, 2 HCE_PRIV, 3
+HCE_ILLEGAL_MTHD, 4 HCE_ILLEGAL_CLASS, 31 CTXNOTVALID (a method was sent to an engine whose context is not valid, i.e.
+TARGET ENG_CTX_VALID or CE_CTX_VALID was 0). Every PBDMA register, with its fields, is in
+[TuringAndLater.HostRegisters.md](TuringAndLater.HostRegisters.md).
 
 PBDMA init on Turing: 0x13c &= ~0x10000100; INTR_0 (+0x108) = 0xffffffff; INTR_EN_0 (+0x10c) = 0xfffffeff; INTR_1
 (+0x148) = 0xffffffff; INTR_EN_1 (+0x14c) = 0xffffffff; TIMEOUT (+0x12c) = 0x000f4240. On Ampere and later: INTR_0
@@ -424,7 +493,8 @@ PBDMA init on Turing: 0x13c &= ~0x10000100; INTR_0 (+0x108) = 0xffffffff; INTR_E
 Handling a PBDMA INTR_0 interrupt: read status & enable, METHOD0, DATA0 and CHANNEL (+0x120, masked to the channel-ID
 width); if a status bit in 0xc67fe000 (Turing) or 0xc6afe000 (Ampere: bit 23 DEVICE added, bits 20 XBARCONNECT and 22 METHODCRC dropped)
 is set, mark the channel as faulted and recover its TSG (section 10.9); write 0x80600008 to METHOD0, then write the status
-back to INTR_0. INTR_1 bit 31 (CTXNOTVALID): read the channel from +0x120, fault it, and on Ampere set bits 17:16 of +0x0ac;
+back to INTR_0. INTR_1 bit 31 (CTXNOTVALID): read the channel from +0x120, fault it, and on Ampere set ENG_CTX_VALID and CE_CTX_VALID
+(bits 17:16) in TARGET (+0x0ac), which NVIDIA's GA100 manual requires before the interrupt can be cleared (14.2);
 then write the status back to INTR_1. Ampere writes any unhandled bits to the enable-clear registers (+0x190, +0x1a0) so they
 do not fire again. On Turing, bit 23 (DEVICE) is a software-method trap that nouveau tries to handle before reporting.
 
@@ -432,17 +502,17 @@ do not fire again. On Turing, bit 23 (DEVICE) is a software-method trap that nou
 
 | Offset | Name | Use |
 |---|---|---|
-| 0x100ce0 | VRAM size (name (unverified)) | bits 9:4 magnitude, bits 3:0 scale: `size = magnitude << (scale + 20)` bytes; if bit 30 is set (ECC), usable size is `size / 16 * 15` |
+| 0x100ce0 | NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE | bits 3:0 LOWER_SCALE, bits 9:4 LOWER_MAG, bit 30 ECC_MODE: `size = magnitude << (scale + 20)` bytes; if ECC_MODE is set, usable size is `size / 16 * 15` (name and fields: RM `pascal/gp102/dev_fb.h`) |
 | 0x100ee0 | FAULT_INTR_VECTOR | bits 15:0 interrupt vector of the non-buffered fault |
 | 0x100ee4 + 4 * i | FAULT_BUF_INTR_VECTOR(i) | bits 31:16 interrupt vector of fault buffer i |
 | 0x001718 | (IFB flush) | read to recover from an IFB fault |
 | 0x1fa80c | VPR status | bit 4: VPR (video protected region) is locked and must be scrubbed (Turing, GA10x) |
 | 0x100c10 | sysmem flush page | system memory "flush page" address >> 8 (address must fit in 40 bits); written at preinit and init |
-| 0x100c80 | MMU control | bits 12:11 and 0 select the big page size: 64 KiB = mask 0x1801 value 0x1001 (Maxwell layout); Volta and later only accept 64 KiB and nouveau does not write it |
-| 0x100cc4 | MMU debug control | bits 18:17 = min(debug buffer size >> 16, 2) |
-| 0x100cc8 | MMU debug write buffer | address >> 8 of a 4 KiB-aligned buffer the MMU writes debug data to |
-| 0x100ccc | MMU debug read buffer | address >> 8 of the read buffer (same size) |
-| 0x1fac80, 0x1facc4, 0x1facc8, 0x1faccc | copies | after the writes above, copy 0x100c80, 0x100cc4, 0x100cc8 and 0x100ccc into these registers (Pascal and later; meaning (unverified)) |
+| 0x100c80 | NV_PFB_PRI_MMU_CTRL | bit 2 COMP_FAULT, bits 4:3 MISS_GRAN, bits 6:5 CACHE_MODE, bits 8:7 PDE_CACHE_MODE, bit 9 L2_SEND_MODE, bit 10 WORK_CREATION_DISABLE, bit 11 USE_PDB_BIG_PAGE_SIZE, bit 12 USE_FULL_COMP_TAG_LINE, bit 13 PRI_FIFO_ERROR_CLEAR, bit 14 PRI_FIFO_ERROR, bit 15 PRI_FIFO_EMPTY, bits 23:16 PRI_FIFO_SPACE (reset 32), bits 25:24 ATOMIC_CAPABILITY_MODE, bit 26 STRONG_BIT_OVERRIDE_ATOMIC_DISABLE, bit 27 ATOMIC_CAPABILITY_SYS_NCOH_MODE (TU104 `pri_mmu_both.ref.txt`). Up to Pascal nouveau selected the big page size here (mask 0x1801, 64 KiB = 0x1001); Volta and later take it from the instance block (9.2) and nouveau does not write it |
+| 0x100cc4 | NV_PFB_PRI_MMU_DEBUG_CTRL | bits 7:0 WR_KIND, bits 15:8 RD_KIND, bit 16 DEBUG (enable), bits 18:17 PAGE_SIZE (0 4 KiB, 1 64 KiB; nouveau writes min(debug buffer size >> 16, 2)) |
+| 0x100cc8 | NV_PFB_PRI_MMU_DEBUG_WR | bits 1:0 APERTURE, bit 2 VOL, bits 31:4 address bits 39:12 (so the value is `address >> 8` of a 4 KiB-aligned buffer); the manual gives no prose for the debug buffers, nouveau only allocates them |
+| 0x100ccc | NV_PFB_PRI_MMU_DEBUG_RD | the same for reads |
+| 0x1fac80, 0x1facc4, 0x1facc8, 0x1faccc | NV_PFB_HSMMU_PRI_MMU_CTRL, _DEBUG_CTRL, _DEBUG_WR, _DEBUG_RD | the high-speed hub (HSHUB, NVLink and peer traffic) has its own MMU with the same four registers and fields (its CTRL also has VOL_FAULT in bit 1); after the writes above copy 0x100c80, 0x100cc4, 0x100cc8 and 0x100ccc into them (Pascal and later) so both MMUs behave alike (TU104 `pri_mmu_hshub.ref.txt`) |
 | 0x1183a4 | NV_USABLE_FB_SIZE_IN_MB | usable VRAM in MiB (GA102 and later: `size = value << 20`) |
 | 0x17e338 | ZBC table index (LTC) | bits 3:0 (Turing) or bits 4:0 (GA102 and later) select the zero-bandwidth-clear table entry |
 | 0x17e33c, ... | ZBC colour value words | written after selecting the index (non-GSP only) |
@@ -545,6 +615,39 @@ The PGRAPH init sequence is the Pascal one in [MaxwellPascal.md](MaxwellPascal.m
 | interrupt vector | PMC bit | `rd32(0x400154) & 0xfff` (stall) and `rd32(0x400160) & 0xfff` (non-stall) are the GR vectors in the interrupt tree (section 14.1) |
 | maximum GPC / TPC / PPC per chip | 6 / 6 / 3 | 7 / 6 / 3 |
 | classes | FERMI_TWOD_A, KEPLER_INLINE_TO_MEMORY_B, TURING_A, TURING_COMPUTE_A | FERMI_TWOD_A, KEPLER_INLINE_TO_MEMORY_B, AMPERE_B, AMPERE_COMPUTE_B |
+
+Register names and fields for the table above, from NVIDIA's Volta-generation register headers in nvgpu
+(`include/nvgpu/hw/gv11b/hw_gr_gv11b.h`, GV11B; the addresses are the same on Turing and GA10x) and RM
+(`swref/published`, for 0x400154/0x400160):
+
+| Address | Name | Fields relevant here |
+|---|---|---|
+| 0x418880 | GPCS_PRI_MMU_CTRL | broadcast copy of the HUB MMU_CTRL for the GPC MMUs: bit 0 VM_PG_SIZE, bit 1 VOL_FAULT, bit 2 COMP_FAULT, bits 4:3 MISS_GRAN, bits 6:5 CACHE_MODE, bit 11 USE_PDB_BIG_PAGE_SIZE, bits 25:24 ATOMIC_CAPABILITY_MODE, bit 27 ATOMIC_CAPABILITY_SYS_NCOH_MODE, bits 29:28 MMU_APERTURE, bit 30 MMU_VOL, bit 31 MMU_DISABLE (hence the mask 0xf8001fff on the copied value) |
+| 0x418890, 0x418894 | GPCS_PRI_MMU_PM_UNIT_MASK, GPCS_PRI_MMU_PM_REQ_MASK | performance-monitor filters, cleared |
+| 0x4188b0, 0x4188b4, 0x4188b8 | GPCS_PRI_MMU_DEBUG_CTRL, _DEBUG_WR, _DEBUG_RD | GPC copies of 0x100cc4/0x100cc8/0x100ccc (5.5) |
+| 0x408850, 0x408958 | BES_ZROP_SETTINGS, BES_CROP_SETTINGS | bits 3:0 NUM_ACTIVE_LTCS |
+| 0x12006c | PRI_RINGMASTER_ENUM_LTC | number of LTCs (FBPs) on the PRI ring |
+| 0x409c24 | FECS_HOST_INT_ENABLE | bit 1 CTXSW_INTR1, bit 16 FAULT_DURING_CTXSW, bit 17 UMIMP_FIRMWARE_METHOD, bit 18 UMIMP_ILLEGAL_METHOD, bit 19 WATCHDOG, bit 20 FLUSH_WHEN_BUSY, bit 21 ECC_CORRECTED, bit 22 ECC_UNCORRECTED; 0x006e0003 enables bits 0, 1, 17, 18, 19, 21 and 22 (bit 0 is not named in the header) |
+| 0x409614 | FECS_CTXSW_RESET_CTL | bit 4, 5, 6 SYS, GPC, BE ENGINE_RESET disabled; bits 8, 9, 10 SYS, GPC, BE CONTEXT_RESET disabled (the HALT fields are disabled when 0). Turing's 0x70 then 0x770 pulses the context resets of all three while engine reset is held off; GA102's 0x10 then 0x110 does it for SYS only, with 0x41a614 (the GPCCS counterpart, unnamed) doing the GPC part |
+| 0x41ac94, 0x502c94 | GPCS_GPCCS_GPC_EXCEPTION_EN (broadcast), GPC0 GPCCS_GPC_EXCEPTION_EN | per-GPC exception enables |
+| 0x40011c, 0x400134 | EXCEPTION2, EXCEPTION2_EN | second PGRAPH exception register and its enable |
+| TPC + 0x430 | MPC_HWW_ESR | bit 30 RESET_TRIGGER; bits 21:16 (0x003f0000) are enable bits the header does not name |
+| TPC + 0x610 | (unnamed for Volta and later) | nouveau writes 1 (twice, once per SM pass, to the same address). The Maxwell and Pascal headers in nvgpu (`hw_gr_gm20b.h`, `hw_gr_gp10b.h`) name 0x504610 SM_DBGR_CONTROL0, but GV11B's header moves the per-SM DBGR_CONTROL0 to TPC + 0x704 + 0x80 * s and defines nothing at TPC + 0x610 (its neighbours are SM_CFG at 0x608 and SM_TPC_ESR_SM_SEL at 0x60c), so the old name does not carry over (unverified, 19) |
+| TPC + 0x72c + 0x80 * s | SM(s) HWW_GLOBAL_ESR_REPORT_MASK | bit 2 MULTIPLE_WARP_ERRORS (the value 4); other bits: 4 BPT_INT, 5 BPT_PAUSE, 6 SINGLE_STEP_COMPLETE, 8 ERROR_IN_TRAP |
+| 0x419bd8 | GPCS_TPCS_SM_TEXIO_CONTROL | bits 10:8 OOR_ADDR_CHECK_MODE: nouveau writes 0 for golden context generation; NVIDIA's nvgpu writes 1 (ARM_63_48_MATCH) |
+| 0x405b00 | CWD_FS | bits 7:0 NUM_GPCS, bits 15:8 NUM_TPCS |
+| 0x405b60 + 4i, 0x405ba0 + 4i | CWD_GPC_TPC_ID(i), CWD_SM_ID(i) | SM ID tables of `init_fs` step 1 |
+| GPC + 0x0c10 + 4t | GPM_PD_SM_ID(t) | step 3 |
+| 0x4064d0 + 4i | PD_DIST_SKIP_TABLE(i) | step 4 |
+| 0x406028 + 4i, 0x405870 + 4i | PD_NUM_TPC_PER_GPC(i), DS_NUM_TPC_PER_GPC(i) | step 5 |
+| 0x419ba4 | GPCS_TPCS_SM_DISP_CTRL | bits 12:11 RE_SUPPRESS (the helper-invocation quirk, 16) |
+| 0x419ea8 | GPCS_TPCS_SMS_HWW_WARP_ESR_REPORT_MASK | warp error report mask (16) |
+| 0x400154, 0x400160 | NV_PGRAPH_INTR_CTRL, NV_PGRAPH_INTR_NOTIFY_CTRL | bits 11:0 interrupt vector (stall, non-stall) |
+
+No source searched (RM `swref/published`, nvgpu GK20A to GV11B headers, NVIDIA open-gpu-doc manuals including GV100
+`dev_graphics.ref.txt`, envytools) names 0x4188a4, 0x40a790, 0x41bcbc, 0x41bc38, 0x41a610, 0x41a614, 0x4181d0, 0x41bcb4,
+0x41bcec or (for Volta and later) TPC + 0x610; their writes above are
+nouveau's and stay unexplained (19).
 
 Floorsweeping (`init_fs`), done after the SWDX PES mask:
 
@@ -686,14 +789,20 @@ kind << 56 | (pa >> 4)`. For consecutive pages of size `s` the address field gro
 |---|---|
 | 0x200 (64 bits) | PDB address, with bits: 1:0 target (0 video memory, 2 system coherent, 3 system non-coherent), bit 2 VOL for system memory, bit 4 fault replay TEX, bit 5 fault replay GCC, bit 10 VER2 page table format, bit 11 big page size is 64 KiB |
 | 0x208 (64 bits) | address space limit - 1 |
-| 0x21c | 0 (subcontext setup) |
-| 0x298, 0x29c | valid subcontext mask (64 bits) |
-| 0x2a0 + 0x10 * i | subcontext i PDB low word (same encoding as 0x200), or 1 if subcontext i is not used |
-| 0x2a4 + 0x10 * i | subcontext i PDB high word, or 1 if unused |
-| 0x2a8 + 0x10 * i | 0 |
+| 0x210 (word 132) | ENGINE_WFI: bits 1:0 TARGET, bit 2 MODE (1 virtual: the engine context pointer is a virtual address, which is the `| 4` nouveau writes), bit 3 CS (must be 0, WFI), bits 31:12 PTR_LO; word 133 bits 7:0 PTR_HI |
+| 0x218 (word 134) | ENGINE_WFI_VEID: bits 5:0 subcontext (VEID) used for the engine's own accesses |
+| 0x21c (word 135) | bit 31 ENABLE_ATS, bits 19:0 PASID (0 = no shared virtual memory) |
+| 0x220, 0x224 (words 136, 137) | ENG_METHOD_BUFFER_ADDR lo/hi: virtual address (in the BAR2 address space) of the buffer where a faulted engine saves its pending methods; this is what nouveau calls the copy-engine context |
+| 0x298, 0x29c | SC_PDB_VALID: valid subcontext mask (64 bits) |
+| 0x2a0 + 0x10 * i | SC_PAGE_DIR_BASE(i) low word (same fields as 0x200), or 1 if subcontext i is not used |
+| 0x2a4 + 0x10 * i | SC_PAGE_DIR_BASE(i) high word, or 1 if unused |
+| 0x2a8 + 0x10 * i | bit 31 SC_ENABLE_ATS(i), bits 19:0 SC_PASID(i); 0 |
 
 nouveau uses one subcontext (mask bit 0) and points all 64 subcontext slots at the same page directory when they are in
-the mask. The exact meaning of the value 1 for unused slots is (unverified); nouveau writes it.
+the mask. The value 1 written to an unused slot sets TARGET (bits 1:0) to 1 = INVALID: per NVIDIA's manual a subcontext
+whose page directory target is INVALID is unbound, and the replay, page-table-format and big-page fields of the last
+subcontext bound with a valid target apply to all subcontexts (TU104 `dev_ram.ref.txt`, NV_RAMIN_SC_PAGE_DIR_BASE). All
+RAMIN fields are tabulated in [TuringAndLater.HostRegisters.md](TuringAndLater.HostRegisters.md).
 
 ### 9.3 Version 3 entries (Hopper, Blackwell)
 
@@ -745,7 +854,21 @@ The PTE KIND field tells the L2 how the data in the page is organised. Turing re
 
 The nouveau kind table for TU102 maps each kind 0x0 to 0xf to the kind used when compression is not available:
 0x0 to 0x7 map to themselves; 0x8 and 0x9 to 0x6; 0xa to 0x2; 0xb to 0x1; 0xc to 0x3; 0xd to 0x4; 0xe to 0x5; 0xf to
-0x7 (invalid). "PLC" is a further compression mode the kinds can switch off; what it compresses is (unverified).
+0x7 (invalid). "PLC" stands for post-L2 compression (RM names the switch `bDisablePostL2Compression`). NVIDIA's RM picks the `_DISABLE_PLC` kinds when post-L2 compression is disabled for
+the GPU (static configuration `bDisablePostL2Compression`, reported to clients as the FB capability DISABLE_PLC_GLOBALLY)
+or when the allocation asks for it (RM `mem_mgr_tu102.c`, `mem_mgr_ctrl.c`). On GA102-class memory systems RM also
+avoids PLC for some pages, depending on the total number of L2 slices (LTCs times slices per LTC):
+
+| L2 slices | Period (64 KiB units) | 64 KiB pages without PLC at the start of each period |
+|---|---|---|
+| 48 | 384 | 6 |
+| 40 | 320 | 5 |
+| 32 (8 LTCs of 4 slices) | 256 | 4 |
+| 24 (8 LTCs of 3 slices) | 192 | 3 |
+
+A 64 KiB page is excluded when its physical address modulo the period is below the excluded count times 64 KiB; a 2 MiB
+page is excluded when any 64 KiB page inside it is. Other slice counts have no exclusion (`kmemsysIsPagePLCable_GA102`, hardware bug 3046774); in those cases it maps the
+page with the `_DISABLE_PLC` kind. NVK always uses the `_DISABLE_PLC` kinds for depth and stencil, as the table shows.
 
 NVK's choice of kind on Turing to Ada (uncompressed / compressed):
 
@@ -772,8 +895,9 @@ PTE has no tag line; the kind alone selects compression.
 
 After changing page tables:
 
-1. Write `pdb >> 8` (bits 39:8 of the PDB address) to 0xb830a0 and `pdb >> 40` (bits 47:40) to 0xb830a4 (nouveau writes
-   0 there because its page directories are below 2^40; nova-core writes the high bits).
+1. Write `(pdb >> 8) | aperture << 1` to 0xb830a0 (bits 31:4 hold PDB bits 39:12; bit 1 is 0 for VRAM, 1 for system
+   memory) and `pdb >> 40` to 0xb830a4 (nouveau writes 0 there because its page directories are below 2^40; nova-core
+   writes the high bits).
 2. Write 0xb830b0 = 0x80000000 | flags: bit 0 to invalidate all addresses of this PDB (nouveau always sets it), bit 1 to
    ignore the PDB and invalidate every address space, bit 2 to restrict to the HUB TLB (nouveau uses bits 1 and 2 together
    for the address spaces of BAR1 and BAR2, value 0x7). Bits 8:7 select acknowledgement (0 none, 1 global, 2 intranode); global is needed
@@ -782,9 +906,12 @@ After changing page tables:
 3. Poll 0xb830b0 until bit 31 reads 0, for at most 2 s.
 
 From a channel, the same operation is available as host methods MEM_OP_A to MEM_OP_D with OPERATION =
-MMU_TLB_INVALIDATE (0x9); the older register interface at 0x100cb8 (PDB), 0x100cbc (trigger) and 0x100cec, with status in
-0x100c80, is still used for fault replay and cancel: replay global uses type 0xb, targeted cancel uses
-`0x1b | hub << 20 | gpc << 15 | client << 9` (encoding (unverified) beyond what nouveau writes).
+MMU_TLB_INVALIDATE (0x9); the older register interface at 0x100cb8 (INVALIDATE_PDB), 0x100cbc (INVALIDATE, the trigger) and 0x100cec
+(INVALIDATE_UPPER_PDB), with 0x100cb4/0x100ce8 (VADDR, UPPER_VADDR), 0x100e64 (PASID) and 0x100e68 (SIZE: bits 5:0 VAL,
+bits 31:26 GFID) for targeted invalidates and status in 0x100c80, is still used for fault replay and cancel. 0x100cbc has
+the TLB_FLUSH_CTRL layout of 5.2 (TU104 `pri_mmu_hub.ref.txt`): nouveau's replay value 0xb is ALL_VA | ALL_PDB | REPLAY
+START, and its targeted cancel `0x1b | hub << 20 | gpc << 15 | client << 9` is ALL_VA | ALL_PDB | REPLAY CANCEL_TARGETED
+with CANCEL_CLIENT_TYPE (bit 20), CANCEL_GPC_ID (19:15) and CANCEL_CLIENT_ID (14:9) taken from the fault entry.
 
 ### 9.6 BAR1 and BAR2
 
@@ -792,19 +919,31 @@ BAR1 and BAR2 are CPU windows into GPU virtual address spaces. Each has an insta
 that the driver binds:
 
 1. Build the address space and its instance block in VRAM.
-2. Write 0xb80f48 (BAR2) or 0xb80f40 (BAR1) = `0x80000000 | (instance block VRAM address >> 12)`. For BAR2, nouveau also
-   sets bit 30 when it builds the BAR2 address space over only half of the BAR2 aperture; this is a debug option
-   ("NvBar2Halve", off by default), and the precise meaning of bit 30 is (unverified).
-3. Poll 0xb80f50 until bits 3:2 (BAR2) or bits 1:0 (BAR1) read zero, for at most 2 s.
+2. Write 0xb80f48 (BAR2) or 0xb80f40 (BAR1) = `0x80000000 | (instance block VRAM address >> 12)` (bit 31 MODE virtual,
+   bits 29:28 TARGET 0 = VRAM, bits 27:0 PTR).
+3. Poll 0xb80f50 until both the PENDING and OUTSTANDING bits of that BAR read 0 (bits 2 and 3 for BAR2, bits 0 and 1
+   for BAR1), for at most 2 s.
 4. To unbind, clear bit 31 of the same register.
+
+Bit 30 of BAR2_BLOCK is DEBUG_CYA (RM `swref/published/turing/tu102/dev_vm.h` and `dev_bus.h`): 1 (OFF) is the reset
+value; according to a comment in RM, with OFF the window used for the VBIOS stays physically addressed even when BAR2 is
+bound in virtual mode. RM
+always writes OFF (`kern_bus_tu102.c`). Which part of BAR2 counts as the VBIOS aperture, and what ON changes exactly, is
+not described (19). The published TU104 manual (open-gpu-doc `dev_vm.ref.txt`) names the same bit only RESERVED with
+default 1. nouveau writes 0 by default and
+sets the bit only when `bar2_halve` is set (its "NvBar2Halve" debug option, and always on its GSP-RM path), which builds the BAR2 address space over half of the aperture;
+the two drivers therefore differ in the default, and the mainline driver (nouveau) uses 0.
 
 ### 9.7 Faults
 
 A memory access the MMU cannot translate is reported in a fault buffer or in the FAULT_* registers at 0xb83080 to
 0xb83094 (the latter for faults that cannot be buffered). There are two buffers: nouveau's kernel consumes buffer 0 itself
 (the non-replayable faults, which kill a channel) and hands buffer 1 to user space as the VOLTA_FAULT_BUFFER_A (0xc369)
-object for replayable faults (shared virtual memory); nouveau only enables buffer 0. The mapping of index 0 to
-non-replayable and 1 to replayable follows that use and is otherwise (unverified).
+object for replayable faults (shared virtual memory); nouveau only enables buffer 0. NVIDIA's manual fixes the indices:
+NV_PFB_PRI_MMU_FAULT_BUFFER index 0 is NON_REPLAY_FAULT_BUFFER and index 1 is REPLAY_FAULT_BUFFER (TU104
+`pri_mmu_hub.ref.txt`; the HUB copies of the buffer registers are at 0x100e24 + 20 * i). When a buffer overflows the GPU
+drops new entries until software clears the OVERFLOW bit; dropped replayable faults are reissued after a replay, dropped
+non-replayable faults are lost (TU104 `dev_mmu_fault.ref.txt`).
 
 **Fault buffer setup (non-GSP):**
 
@@ -826,14 +965,25 @@ non-replayable and 1 to replayable follows that use and is otherwise (unverified
 | 0x0c | faulting virtual address bits 63:32 |
 | 0x10 | timestamp bits 31:0 |
 | 0x14 | timestamp bits 63:32 |
-| 0x18 | info0: bits 7:0 MMU engine ID (nouveau reads only these; by analogy with FAULT_INST_LO the engine ID may extend to bit 8, the rest is (unverified)) |
-| 0x1c | info1: bit 31 VALID, bits 28:24 GPC ID, bit 20 client type (1 = HUB, 0 = GPC), bits 19:16 access type, bits 14:8 client ID, bits 4:0 fault type |
+| 0x18 | word 6: bits 8:0 MMU engine ID (all nine bits are defined; nouveau reads bits 7:0); bits 31:9 reserved |
+| 0x1c | word 7: bit 31 VALID, bit 30 REPLAYABLE_FAULT_EN, bit 29 PROTECTED_MODE, bits 28:24 GPC ID, bit 20 client type (1 = HUB, 0 = GPC), bits 19:16 access type, bits 14:8 client ID, bit 7 REPLAYABLE_FAULT, bits 4:0 fault type |
+
+Word 0 also carries the instance block aperture in bits 9:8 (0 VRAM, 2 coherent, 3 non-coherent) and word 2 the physical
+aperture of the faulting address in bits 1:0 (for physical accesses). VALID is in the last byte of the entry so that it is
+written last (TU104 `dev_mmu_fault.ref.txt`). Access type values: 0 virtual read, 1 virtual write, 2 virtual atomic
+(strong), 3 virtual prefetch, 4 virtual atomic (weak), 8 physical read, 9 physical write, 0xa physical atomic, 0xb
+physical prefetch.
 
 The consumer reads GET (0xb83008 + 0x20 * i) and PUT (0xb8300c + 0x20 * i); while they differ it takes the entry at GET,
-advances GET modulo the entry count and writes the new GET back before decoding the entry. (nouveau does not test or clear
-the entry's VALID bit; whether clearing it is needed is (unverified).) The buffer's interrupt vector fires when entries
-arrive. The bit layout of info1 matches the NV_PFAULT_* field definitions in the hardware reference header
-(fault type 4:0, client 14:8, access type 19:16, client type 20, GPC 28:24, protected mode 29, replayable 30, valid 31).
+advances GET modulo the entry count and writes the new GET back before decoding the entry. nouveau does not test or clear
+the entry's VALID bit. NVIDIA's drivers do: the GPU may write entries out of order, so UVM waits for VALID on each entry
+between GET and PUT, copies it and then clears VALID (`kernel-open/nvidia-uvm/uvm_gpu_replayable_faults.c`,
+`uvm_turing_fault_buffer.c`), and nvgpu clears VALID after copying (`common/fb/fb_gv11b.c`). A driver should do the same,
+since a stale VALID bit from the previous pass round the ring would otherwise make an unwritten entry look ready. The
+buffer's interrupt vector fires when entries arrive. The bit layout of word 7 matches the NV_PFAULT_* field definitions in UVM's
+`kernel-open/nvidia-uvm/hwref/turing/tu102/dev_fault.h` (fault type 4:0, client 14:8, access type 19:16, client type 20,
+GPC 28:24, protected mode 29, replayable 30, valid 31); PROTECTED_MODE (bit 29) is named only there, the TU104
+`dev_mmu_fault.ref.txt` leaves bit 29 undefined.
 
 Fault types: 0 PDE, 1 PDE_SIZE, 2 PTE, 3 VA_LIMIT_VIOLATION, 4 UNBOUND_INST_BLOCK, 5 PRIV_VIOLATION, 6 RO_VIOLATION,
 7 WO_VIOLATION, 8 PITCH_MASK_VIOLATION, 9 WORK_CREATION, 0xa UNSUPPORTED_APERTURE, 0xb COMPRESSION_FAILURE,
@@ -841,10 +991,12 @@ Fault types: 0 PDE, 1 PDE_SIZE, 2 PTE, 3 VA_LIMIT_VIOLATION, 4 UNBOUND_INST_BLOC
 IDs per chip are in [TuringAndLater.Registers.md](TuringAndLater.Registers.md) (TU102 engine IDs, for example: 1 display,
 3 PTP, 6 PMU, 8 perf, 9 IFB, 0x1f physical, 0x20 to 0x2e HOST0 to HOST14, 0x40 graphics, 0x80 BAR1, 0xc0 BAR2, as
 NVIDIA's `dev_fault.h` gives them). nouveau's own TU102 engine table swaps perf and IFB (8 IFB, 9 perf) and keys its IFB
-recovery on 8; which of the two is right is (unverified), so a driver should treat both 8 and 9 as candidates and decode the
-fault from the header values. GA100 keeps these numbers but moves NVDEC0 from 10 to 25 (10 becomes OFA0) and adds 4 FLA;
+recovery on 8. NVIDIA's RM headers for TU102, GA100 and AD102 all give 8 PERF and 9 IFB, and RM's production fault
+decoding uses those values (`kernel_fifo_tu102.c`); the mainline driver (nouveau) follows the opposite assignment.
+Follow NVIDIA's values; the conflict is listed for a hardware check in 19. GA100 keeps these numbers but moves NVDEC0 from 10 to 25 (10 becomes OFA0) and adds 4 FLA;
 GH100 renumbers the whole table (for example 6 SEC, 10 perf, 55 IFB, 56 physical, HOST0 at 64, graphics at 384, BAR1 at
-256, BAR2 at 320), which needs all 9 bits of the engine ID field. Always decode from the chip's own table.
+256, BAR2 at 320; RM `swref/published/hopper/gh100/dev_fault.h` and, for SEC, IFB and HOST0, UVM
+`hwref/hopper/gh100/dev_fault.h`), which needs all 9 bits of the engine ID field. Always decode from the chip's own table.
 
 **Recovery:** a fault from BAR1 or BAR2 is fixed by rebinding that BAR; an IFB fault by reading 0x001718; any other
 fault by finding the channel whose instance block matches and recovering its TSG (section 10.9).
@@ -870,7 +1022,8 @@ Byte offset of byte (x, y) inside a GOB, `0 <= x < 64`, `0 <= y < 8`:
 - TuringColor2D: `(x / 32) * 256 + ((y / 4) % 2) * 128 + ((x / 16) % 2) * 64 + (y % 4) * 16 + x % 16`.
 - Blackwell16Bit: `(x / 32) * 256 + ((x / 16) % 2) * 128 + ((y / 4) % 2) * 64 + (y % 4) * 16 + x % 16`.
 - Blackwell8Bit: `(x / 8) * 64 + y * 8 + x % 8`.
-- FermiZS and BlackwellZ24: NVK never accesses these from the CPU and the arrangement is (unverified).
+- FermiZS and BlackwellZ24: no source gives the byte arrangement. NVK never accesses these images from the CPU and copies
+  them only with the copy engine, which knows the layout (19).
 
 In each layout a row of the GOB is split into contiguous runs of 16 bytes (8 bytes for Blackwell8Bit) and the formula is
 the complete mapping. The L2 works in 32-byte sectors (`offset / 32`); for TuringColor2D a sector therefore holds rows
@@ -894,8 +1047,11 @@ offset = block * block_bytes + gob * 512 + gob_offset(x % 64, y % 8)
 ```
 
 The z part agrees with NIL's z-slice offset function: slice `z` of a level starts at
-`(z >> z_log2) * blocks_per_slice * block_bytes + (z % bd) * bw * bh`. The x ordering of GOBs inside a block with
-x_log2 > 0 is (unverified).
+`(z >> z_log2) * blocks_per_slice * block_bytes + (z % bd) * bw * bh`. The GOB order inside a block (x fastest, then y,
+then z, so GOB index `gx + gy * gobs_x + gz * gobs_x * gobs_y`) is the one envytools documents for block linear
+surfaces from G80 on (`docs/hw/memory/g80-surface.rst`, "Blocklinear surfaces"); it covers `x_log2` > 0, which NVK never
+produces except for sparse images. That document describes G80 and Fermi; that Turing and later keep the order for
+`x_log2` > 0 is listed for a hardware check in 19.
 
 #### Choosing the block size
 
@@ -937,8 +1093,8 @@ Sparse images use fixed block shapes so that one sparse page (64 KiB) is one blo
    NVK uses the Direct3D-compatible layouts for 2 and 8 samples. Sample s of a pixel sits at: 2x2 (4 samples)
    `(s & 1, s >> 1)`; plain 2x1 `(s, 0)` and plain 4x2 `(s & 3, s >> 2)` (not used by NVK); the Direct3D 2x1 layout is
    mirrored (sample s at x = 1 - s);
-   the 4x2 Direct3D layout places samples 0 to 7 at (2,0), (1,1), (3,1), (1,0), (0,1), (0,0), (2,1), (3,0). The 4x4
-   arrangement is (unverified).
+   the 4x2 Direct3D layout places samples 0 to 7 at (2,0), (1,1), (3,1), (1,0), (0,1), (0,0), (2,1), (3,0). No source
+   gives the 4x4 arrangement (NIL leaves it unimplemented; 19).
 5. The kernel's "tile mode" for a buffer object is `(y_log2 << 4) | (z_log2 << 8)` of level 0.
 
 Linear images (one level, one layer, one sample, 2D) have a row pitch that is the width in bytes rounded up to 128 bytes
@@ -985,25 +1141,28 @@ layout):
 
 | Offset | Value |
 |---|---|
-| 0x008 | USERD address bits 31:0 (plain VRAM address, no target bits; not written on GA100 and later, where the runlist entry carries USERD) |
+| 0x008 | USERD address bits 31:0 (plain VRAM address, no target bits; not written on GA100 and later, where the runlist entry carries USERD). Fields (RAMFC word 2 = PBDMA USERD): bits 1:0 TARGET (0 VRAM, 1 VRAM over coherent NVLink, 2 coherent, 3 non-coherent), bits 31:9 address bits 31:9; USERD is 512 bytes, 512-byte aligned |
 | 0x00c | USERD address bits 63:32 |
 | 0x010 | 0x0000face (signature checked by the PBDMA; INTR_0 SIGNATURE on mismatch) |
-| 0x030 | 0x7ffff902 |
-| 0x048 | GPFIFO base address bits 31:0 |
-| 0x04c | GPFIFO base address bits 63:32, OR `log2(entries) << 16` (nouveau computes ilog2 of the entry count) |
-| 0x084 | 0x20400000 |
-| 0x094 | `0x30000000 | devm`, where devm is the channel's engine mask passed by the caller (the kernel's own channels use 0xfff, user channels bit 0) (field meaning (unverified)) |
-| 0x0e4 | 0x20 for a privileged channel, else 0 |
-| 0x0e8 | channel ID |
-| 0x0f4 | 0x1000, plus 0x100 for a privileged channel |
-| 0x0f8 | Turing: 0x10003080; GA100 and later: 0x80000000 | non-stall interrupt vector of the engine |
-| 0x210, 0x214 | graphics context: virtual address of the context buffer bits 31:0 | 4, and bits 63:32 |
-| 0x0ac | bit 16 (0x10000) set when a graphics context is bound; bit 17 (0x20000) set when a copy engine context is bound |
-| 0x220, 0x224 | copy engine context address (BAR2 virtual address of the context buffer), bits 31:0 and 63:32 |
-| 0x218 | 0 (written with a zero mask, i.e. left unchanged) |
+| 0x030 | 0x7ffff902: ACQUIRE (word 12), the semaphore-acquire retry and timeout control. Bits 6:0 RETRY_MAN = 2, bits 10:7 RETRY_EXP = 2, bits 14:11 TIMEOUT_EXP = 0xf (maximum), bits 30:15 TIMEOUT_MAN = 0xffff (maximum), bit 31 TIMEOUT_EN = 0 (an acquire never times out) |
+| 0x048 | GPFIFO base address bits 31:0 (GP_BASE: bits 31:3 address) |
+| 0x04c | GP_BASE_HI: bits 7:0 address bits 39:32, bits 20:16 LIMIT2 = `log2(entries)` (nouveau computes ilog2 of the entry count) |
+| 0x084 | 0x20400000: PB_HEADER (word 33), the initial push buffer method header state. Bits 13:2 METHOD, 18:16 SUBCHANNEL, 20 LEVEL (main or subroutine), 22 FIRST, 23 CONDITIONAL, 24 FINAL, 31:29 TYPE; the value is TYPE = 1 (incrementing) with FIRST set |
+| 0x094 | `0x30000000 | devm`: SUBDEVICE (word 37). Bits 11:0 ID (the subdevice mask the channel's SET_SUBDEVICE_MASK methods are compared with; 0xfff enables all), bits 27:16 STORED_MASK, bit 28 STATUS (1 active), bit 29 CHANNEL_DMA (1 enable). devm is the caller's mask (the kernel's own channels use 0xfff, user channels bit 0) |
+| 0x0ac | TARGET (word 43): bits 4:0 ENGINE, bit 16 ENG_CTX_VALID (nouveau sets 0x10000 when a graphics context is bound), bit 17 CE_CTX_VALID (0x20000 when a copy-engine method buffer is bound), bits 25:24 HOST_TSG_EVENT_REASON, bit 29 SHOULD_SEND_HOST_TSG_EVENT, bit 31 NEEDS_HOST_TSG_EVENT. A method for an engine whose bit is 0 raises CTXNOTVALID (14.2) |
+| 0x0e4 | HCE_CTRL (word 57): 0x20 = bit 5 HCE_PRIV_MODE for a privileged channel, else 0 |
+| 0x0e8 | CHID (word 58): bits 11:0 channel ID (word name and field from nvgpu `hw_ram_gv11b.h`, `ram_fc_chid_w`; the TU104 and GA100 manuals do not list word 58) |
+| 0x0f4 | CONFIG (word 61): bit 12 USERD_WRITEBACK (0x1000; the PBDMA writes GP_GET and GET back to USERD), bit 8 AUTH_LEVEL (0x100 = privileged), bit 0 L2_EVICT, bit 4 CE_SPLIT, bit 5 CE_THROTTLE |
+| 0x0f8 | Turing: 0x10003080 = RUNLIST_TIMESLICE (word 62): bits 7:0 TIMEOUT = 128, bits 15:12 TIMESCALE = 3, bit 28 ENABLE (from NVIDIA's GV11B driver nvgpu, `fifo_gv11b.c`/`hw_ram_gv11b.h`/`hw_pbdma_gv11b.h`, which writes the same value; the TU104 manual lists word 62 only as RESERVED62, so the Turing meaning is taken from GV11B). GA100 and later: INTR_NOTIFY: bits 11:0 VECTOR (the interrupt vector raised by the NON_STALL_INTERRUPT host method), bit 30 CTRL_GSP, bit 31 CTRL_CPU (deliver to the CPU); nouveau writes 0x80000000 | non-stall vector |
+| 0x0fc | SET_CHANNEL_INFO (word 63): bit 0 SCG_TYPE (0 graphics/compute0, 1 compute1), bits 13:8 VEID, bits 27:16 CHID; nouveau leaves it 0 |
+| 0x210, 0x214 | ENGINE_WFI (9.2): graphics context virtual address bits 31:0 | 4 (MODE virtual), and bits 63:32 |
+| 0x220, 0x224 | ENG_METHOD_BUFFER_ADDR (9.2): copy-engine method buffer (BAR2 virtual address), bits 31:0 and 63:32 |
+| 0x218 | ENGINE_WFI_VEID: 0 (written with a zero mask, i.e. left unchanged) |
 
-GPFIFO size: `entries = 2^(bits 20:16 of 0x04c)`, entry count is the ring size in bytes divided by 8. The magic constants
-0x030, 0x084, 0x094, 0x0f4 and 0x0f8 come from NVIDIA's driver; their individual fields are (unverified).
+GPFIFO size: `entries = 2^LIMIT2`, the ring size in bytes divided by 8. Field sources: TU104 and GA100 `dev_ram.ref.txt`
+and `dev_pbdma.ref.txt` (NVIDIA open-gpu-doc manuals); every RAMFC word is tabulated in
+[TuringAndLater.HostRegisters.md](TuringAndLater.HostRegisters.md). The RAMFC is 0x200 bytes; the PBDMA loads it on a
+channel switch and saves it back.
 
 ### 10.3 USERD
 
@@ -1076,8 +1235,18 @@ bits 15:0 class, bits 20:16 engine ID); NVK binds:
 | 3 | 2D (FERMI_TWOD_A 0x902d) |
 | 4 | copy (TURING_DMA_COPY_A 0xc5b5 ... BLACKWELL_DMA_COPY_B 0xcab5), or NVDEC (0xc4b0 and later) on a video channel |
 
-The 2D, copy and video objects are created through the kernel (object allocation ioctl) rather than with a SET_OBJECT in
-NVK's push buffers; how the kernel binds them to subchannels 3 and 4 is (unverified). NVK asks the kernel for the classes a
+Binding needs no kernel action. The subchannel-to-engine mapping is fixed by the runlist the channel is on (TU104
+`dev_ram.ref.txt`, FIFO_DMA): on the graphics runlist subchannels 0 to 3 go to the front end, and a SET_OBJECT there
+records which class (3D, compute, inline-to-memory, 2D) each of them serves; subchannel 4 goes to the graphics copy
+engines (GRCOPY0/1). On any other runlist the subchannel number is ignored and every engine method goes to that runlist's
+engine; NVIDIA recommends using subchannel 4 there too. Subchannels 5 to 7 are software subchannels: every method on them,
+SET_OBJECT included, raises the PBDMA DEVICE interrupt for the driver to emulate. When the method stream switches between
+subchannel 4 and the front-end subchannels on the graphics runlist, the host waits for the first engine to finish and go
+idle, then performs a system-memory barrier before sending methods to the other; switching from copy to graphics also
+invalidates the front end's caches. NVK sends SET_OBJECT for 3D, compute and, on video channels, the decoder class
+(subchannel 4); it sends none for the copy class on subchannel 4, which the fixed mapping makes unnecessary, and it does
+not use the 2D class. The kernel-side object allocation (GROBJ or NVIF) serves to create the engine's context buffers
+under GSP-RM or nouveau. NVK asks the kernel for the classes a
 channel supports and, per role, picks the numerically highest class whose low byte is 0xb5 (copy), 0x2d (2D), 0x97 (3D),
 0x40 or else 0x39 (memory to memory), 0xc0 (compute) or 0xb0 (video decode).
 
@@ -1092,8 +1261,31 @@ channels.
 | channel | USERD address bits 31:0 (512-byte aligned) OR `runqueue << 1` | USERD address bits 63:32 | instance block address bits 31:0 (4 KiB aligned) OR channel ID | instance block address bits 63:32 |
 
 The runqueue selects which of the runlist's two PBDMAs (0 or 1) serves the channel. Bit 0 of word 0 is 0 in a channel
-entry. The meaning of 128 and 3 in the TSG word as timeslice timeout and scale
-follows NVIDIA's encoding (timeslice = 128 << 3 units) and is (unverified).
+entry.
+
+Field definitions (TU104 `dev_ram.ref.txt`, NV_RAMRL_ENTRY; the runlist must be 4 KiB aligned):
+
+| Entry | Word | Bits | Field |
+|---|---|---|---|
+| both | 0 | 0 | TYPE: 0 channel, 1 TSG |
+| channel | 0 | 1 | RUNQUEUE_SELECTOR: PBDMA 0 or 1 of the runlist. On the graphics runlist 1 selects the second front-end pipe, usable only for compute; an out-of-range value is treated as 0 |
+| channel | 0 | 5:4 | INST_TARGET (0 VRAM, 2 coherent, 3 non-coherent system memory) |
+| channel | 0 | 7:6 | USERD_TARGET (0 VRAM, 1 VRAM over coherent NVLink, 2 coherent, 3 non-coherent system memory) |
+| channel | 0 | 31:8 | USERD_PTR_LO (USERD address bits 31:8; USERD is 512-byte aligned) |
+| channel | 1 | 7:0 | USERD_PTR_HI |
+| channel | 2 | 11:0 | CHID |
+| channel | 2 | 31:12 | INST_PTR_LO |
+| channel | 3 | 31:0 | INST_PTR_HI |
+| TSG | 0 | 11:4 | GFID (SR-IOV function; 0) |
+| TSG | 0 | 19:16 | TIMESLICE_SCALE (initial 3) |
+| TSG | 0 | 31:24 | TIMESLICE_TIMEOUT (initial 128) |
+| TSG | 1 | 7:0 | TSG_LENGTH: channels in the TSG, 1 to 128 |
+| TSG | 2 | 11:0 | TSGID |
+
+The timeslice of a TSG is `(TIMESLICE_TIMEOUT << TIMESLICE_SCALE) * 1024 ns`, so nouveau's `(128 << 24) | (3 << 16)` gives
+about 1.05 ms; a timeout of 0 counts as 1. A malformed TSG entry raises SCHED_ERROR with code BAD_TSG (0x20). On Turing the hardware takes the channel's instance and USERD addresses from PCCSR and RAMFC, not from
+the runlist entry; the fields are still filled in. A runlist in VRAM must be flushed to memory (write then read back
+through the BAR) before it is submitted.
 
 Updating a runlist (nouveau keeps two buffers, aligned to 4 KiB, and alternates):
 
@@ -1110,20 +1302,25 @@ Updating a runlist (nouveau keeps two buffers, aligned to 4 KiB, and alternates)
 | +0x004 | CHANNEL_CONFIG | bits 3:0 log2 of the channel count; bits 31:4 BAR0 offset of the channel RAM (`value & 0xfffffff0`) |
 | +0x008 | DOORBELL_CONFIG | bits 31:16 runlist ID used in doorbell tokens |
 | +0x010, +0x014 | PBDMA_CONFIG(0..1) | bit 31 valid; PBDMA ID = `((value & 0x03fffc00) - 0x040000) / 0x800` |
-| +0x080, +0x084 | SUBMIT_BASE_LO/HI | runlist address |
-| +0x088 | SUBMIT | entry count; writing starts the update |
-| +0x08c | SUBMIT_INFO | bit 15 pending |
+| +0x000 | CONFIG | bit 10 SUBCH4: subchannel 4 (the GR copy engines) active on this runlist (14.2) |
+| +0x080, +0x084 | SUBMIT_BASE_LO/HI | runlist address: LO bits 1:0 TARGET (0 VRAM, 2 coherent, 3 non-coherent), bits 31:12 address |
+| +0x088 | SUBMIT | bits 15:0 LENGTH (entry count), bits 31:16 OFFSET; writing starts the update |
+| +0x08c | SUBMIT_INFO | as Turing's RUNLIST_SUBMIT_INFO; bit 15 pending |
 | +0x090 | INTERNAL_DOORBELL | `(gfid << 16) | channel ID` |
-| +0x094 | BLOCK (unverified name) | bit 0 blocks the runlist |
-| +0x098 | PREEMPT | 0 preempts the whole runlist; `0x01000000 | TSG ID` preempts a TSG; bit 20 pending |
+| +0x094 | SCHED_DISABLE | bit 0 RUNLIST: 1 the runlist is not scheduled |
+| +0x098 | PREEMPT | bits 11:0 ID, bits 25:24 TYPE (0 runlist, 1 TSG): 0 preempts the whole runlist, `0x01000000 | TSG ID` a TSG; bit 20 TSG_PREEMPT_PENDING, bit 21 RUNLIST_PREEMPT_PENDING |
 | +0x100 | INTR_0 | interrupt status |
 | +0x120, +0x128 | INTR_0_EN_SET_TREE(0), (1) | |
 | +0x140, +0x148 | INTR_0_EN_CLEAR_TREE(0), (1) | |
 | +0x160 | INTR_VECTORID(0) | bits 11:0 interrupt vector of the runlist |
 | +0x180 | INTR_RETRIGGER(0) | write 1 to re-arm |
-| +0x200 + 0x40 * e | ENGINE_STATUS0(e) | bits 15:13: 0 invalid, 1 valid, 5 save (ID in 11:0), 6 load (ID in 27:16), 7 switch |
-| +0x224 + 0x40 * e | ENGINE_STATUS_DEBUG / context switch timeout info (e) | |
-| +0x300 | DOORBELL enable (unverified name) | bit 31 enables doorbells |
+| +0x200 + 0x40 * e | ENGINE_STATUS0(e) | bits 15:13: 0 invalid, 1 valid, 5 save (ID in 11:0), 6 load (ID in 27:16), 7 switch (note: Turing's PFIFO numbering has 5 load and 6 save) |
+| +0x210 to +0x21c + 0x40 * e | ENGINE_STATUS_INST / _INST_HI / _NEXT_INST / _NEXT_INST_HI(e) | instance blocks of the current and incoming contexts |
+| +0x224 + 0x40 * e | ENGINE_CTXSW_TIMEOUT_INFO(e) | context switch timeout information (14.3) |
+| +0x228 + 0x40 * e | ENGINE_STATUS_DEBUG(e) | |
+| +0x300 + 4 * i | VIRTUAL_CHANNEL_CFG(i) | 64 entries indexed by GFID: bits 10:0 MASK (reset 2047), bits 26:16 SET, bit 31 PENDING_ENABLE; entry 0 bit 31 must be set for doorbells to reach the runlist (as 0xb65000 on Turing) |
+
+Names and fields: GA100 `dev_runlist.ref.txt` (NVIDIA open-gpu-doc manuals).
 
 The channel RAM of a runlist has one 32-bit word per channel at `chram_base + 4 * chid`; writing 2 enables the channel,
 3 disables it, 0xffffffff clears it (unbinds). Runlist initialisation: write 0 to +0x088, preempt the runlist, set
@@ -1156,7 +1353,7 @@ bit 20 clear), remove it from the runlist and commit, write 0 to 0x800000 + 8 * 
 
 ### 10.9 Recovery
 
-When a channel faults or hangs:
+When a channel faults or hangs (nouveau's sequence):
 
 1. Block the runlist (0x002630 bit r) and preempt it (0x002638).
 2. Disable all channels of the TSG and remove them from the runlist.
@@ -1164,6 +1361,26 @@ When a channel faults or hangs:
 4. For each engine whose status (0x002640 + 8 * e) shows the TSG as current or next, reset the engine.
 5. Commit the updated runlist and clear the PBDMA/engine fault state.
 6. Unblock the runlist and wait for the update to finish.
+
+NVIDIA's manual (TU104 `dev_fifo.ref.txt`, "Channel Teardown Sequence") gives the same procedure with the decisions
+spelled out:
+
+1. After a fault the PBDMA is not guaranteed to have saved its state when the fault is reported: find the faulting
+   context from the fault buffer (9.7). A PBDMA fault or a copy-engine fault makes the PBDMA save out by itself, and the
+   TSG is not scheduled again until the fault is handled (PCCSR faulted bits, 5.3). For other hangs the TSG must be
+   preempted explicitly.
+2. Set the runlist's bit in SCHED_DISABLE, so the engine status can settle.
+3. Disable every channel of the TSG, or submit a runlist without it.
+4. Write the runlist's bit to RUNLIST_PREEMPT, without polling it.
+5. While waiting, service any stalling interrupt of that runlist (a pending PBDMA interrupt can stop the PBDMA from
+   saving). For each PBDMA serving the runlist poll PBDMA_STATUS until its channel status is INVALID. For each engine of
+   the runlist read ENGINE_STATUS: CTX_STATUS SWITCH means keep polling; INVALID means the context is off the engine;
+   VALID or CTXSW_SAVE with ID equal to the TSG means the engine still holds it (reset it or keep waiting), with another
+   ID the engine needs no reset; CTXSW_LOAD with NEXT_ID equal to the TSG means it is being loaded (reset now or after a
+   delay), otherwise no reset.
+6. If a reset is needed: stop the engine's memory interface (engine-specific), reset it through the PMC enable bit,
+   release the reset and initialise the engine again.
+7. Clear the runlist's SCHED_DISABLE bit. The channels' resources can then be freed.
 
 The kernel then reports the channel as killed; nouveau returns ENODEV from a later submission on that channel.
 
@@ -1287,10 +1504,16 @@ NVK initialises a 3D channel once with this sequence (3D subchannel; values in t
 10. SET_POINT_CENTER_MODE OGL, SET_EDGE_FLAG true, SET_SAMPLER_BINDING INDEPENDENTLY, SET_PRIMITIVE_TOPOLOGY_CONTROL
     use separate topology state, SET_VERTEX_STREAM_SUBSTITUTE_A/B = address of a zero-filled page.
 11. Volta and later: SET_PS_WARP_WATERMARKS {low 8, high = max warps per SM * SMs per TPC (2)} and
-    SET_PS_REGISTER_WATERMARKS {low 0x80, high 0x1000} (values the NVIDIA driver uses; their exact effect is (unverified)).
+    SET_PS_REGISTER_WATERMARKS {low 0x80, high 0x1000} (values NVK copies from NVIDIA's driver; the class headers give
+    only the LOW 15:0 and HIGH 31:16 fields of these and of SET_VTG_WARP/REGISTER_WATERMARKS, and no source says what
+    the thresholds govern, 19).
     Disable all 32 vertex streams (SET_VERTEX_STREAM_A_FORMAT(b).enable = 0). Hopper and later:
-    SET_TEXTURE_HEADER_VERSION MAJOR = 1 (NVK then writes version 2 texture headers; how the value maps to the layout
-    is (unverified)). Constant buffer 0: store its address in two scratch registers,
+    SET_TEXTURE_HEADER_VERSION (0x07ac) MAJOR (bits 7:0) = 1. NVK sets it on every class from HOPPER_A on and then writes
+    all image and buffer descriptors in the version 2 texture header layouts of `clcb97tex.h` (TEXHEAD_V2_*, kind selected
+    by bits 127:124, 57-bit addresses; tabulated in [TuringAndLater.Descriptors.md](TuringAndLater.Descriptors.md));
+    before Hopper it leaves the method alone and uses the version 1 layouts (kind in bits 87:85). NVK's practice therefore
+    pairs MAJOR = 1 with the version 2 layouts and the reset value with the version 1 layouts (an inference from the one
+    open driver; no header text states the mapping); what other MAJOR values select is not published (19). Constant buffer 0: store its address in two scratch registers,
     select it (SET_CONSTANT_BUFFER_SELECTOR_A..C), bind it as slot 0 of all five binding groups and fill it with zeros
     through LOAD_CONSTANT_BUFFER.
 12. Texture header pool: SET_TEX_HEADER_POOL_A/B = address, C = number of headers - 1; INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI.
@@ -1413,8 +1636,14 @@ COMPLETION_TYPE FLUSH_DISABLE or RELEASE_SEMAPHORE, SYSMEMBAR_DISABLE} and the d
    - Z24S8 depth: 1-byte components, DST_X = SRC_X, DST_Y = SRC_Y, DST_Z = SRC_Z, DST_W = NO_WRITE.
    - Z24S8 stencil: 1-byte components, DST_W = SRC_X, others NO_WRITE.
    - Z32F_S8X24 depth: 4-byte components, DST_X = SRC_X, others NO_WRITE.
-   - Z32F_S8X24 stencil: two copies; the first with 1-byte components and DST_X = SRC_X, the second with 2-byte
-     components and DST_Z = SRC_X (others NO_WRITE). Why two passes are needed is (unverified).
+   - Z32F_S8X24 stencil: two copies through a temporary buffer of 2-byte elements; from a buffer into the image, the
+     first copy uses 1-byte components with DST_X = SRC_X (widening each stencil byte to a 2-byte element), the second
+     2-byte components with DST_Z = SRC_X (others NO_WRITE); from the image into a buffer the same two steps run in
+     reverse (2-byte components DST_X = SRC_Z, then 1-byte DST_X = SRC_X). The reason follows from SET_REMAP_COMPONENTS
+     (bits 17:16 COMPONENT_SIZE, one size for source and destination; at most four components X to W per element): the
+     stencil byte sits at byte 4 of the 8-byte element, which 1-byte components (bytes 0 to 3) cannot reach, so it has to
+     be addressed as component Z of 2-byte components, and the 1-byte buffer side cannot be read or written with that
+     size in the same copy.
 4. LAUNCH_DMA: DATA_TRANSFER_TYPE (NONE, PIPELINED, NON_PIPELINED), FLUSH_ENABLE, SEMAPHORE_TYPE, INTERRUPT_TYPE,
    SRC_MEMORY_LAYOUT and DST_MEMORY_LAYOUT (PITCH or BLOCKLINEAR), MULTI_LINE_ENABLE, REMAP_ENABLE, SRC_TYPE/DST_TYPE
    (virtual or physical).
@@ -1512,6 +1741,14 @@ unconditional, "T" execute if PRED is non-zero, "F" execute if PRED is zero. Cod
 
 Two STATE operations may not be issued in the same instruction.
 
+NVIDIA's published MME64 description (open-gpu-doc `MME-MacroMethodExpander/tu104`: `MME64Group_init.cpp`, `op.h`,
+`reg.h`, `out.h`, `pred.h`) confirms this encoding: the instruction bit positions above, the 32 operation codes in the
+order of the table (EXTENDED is 7, DREAD 30, DWRITE 31), the register operand codes (R0 to R23, then ZERO, IMMED, IMMEDPAIR,
+IMMED32, LOAD0, LOAD1) and the output source codes (NONE, ALU0, ALU1, LOAD0, LOAD1, IMMED0, IMMED1, reserved, IMMEDHIGH0,
+IMMEDHIGH1, IMMED32_0). Its notes add that the macro start address is counted in 32-bit words, that each group of three
+words is sent high word first, and that using only ALU0 and output 0 avoids pairing conflicts between the two slots.
+It does not describe the EXTENDED sub-operations or the JAL immediate (19).
+
 **Outputs.** Each of the two output slots has a method source and an emit source (3 and 4 bits): 0 none, 1 ALU0 result,
 2 ALU1 result, 3 LOAD0, 4 LOAD1, 5 IMM0, 6 IMM1, 7 reserved, 8 IMM0 >> 12, 9 IMM1 >> 12, 10 IMM32 (emit only, since the
 method field is 3 bits). A method source sets the current method: bits 11:0 of the value are the method address >> 2 and
@@ -1579,21 +1816,133 @@ link training are in [DisplayEvo.md](DisplayEvo.md); under GSP-RM, mode setting 
 
 Scanout surfaces are pitch or block linear; a block linear surface shared with user space is described by its DRM
 modifier (9.8), whose block height and GOB layout the window channel's surface methods must be given (see
-[DisplayEvo.md](DisplayEvo.md)). Which Blackwell 8-bit and 16-bit GOB layouts scanout accepts is (unverified).
+[DisplayEvo.md](DisplayEvo.md)). The window channel itself has no GOB-type field: SET_STORAGE (+0x228) holds only
+BLOCK_HEIGHT (bits 3:0, log2 GOBs, 0 to 5) and SET_SURFACE_ADDRESS_LO_ISO bit 1 KIND selects pitch or block linear, on
+GB202 (0xca7e) exactly as on GA102 (0xc67e) (NVIDIA open-gpu-doc `classes/display/clca7e.h`, `clc67e.h`). The GOB layout
+follows from the pixel size: nouveau's Blackwell plane code (`dispnv50/wndw.c`, `nv50_plane_format_mod_supported`,
+chipset 0x1b2 and later) accepts a block linear modifier only if its sector layout matches every plane's bytes per pixel:
+layout 1 (TuringColor2D) for 4 bytes or more, 2 (Blackwell8Bit) for 1 byte and 3 (Blackwell16Bit) for 2 bytes. 3-byte
+formats use yet another layout that nouveau does not implement: it only warns for them rather than rejecting the
+modifier, so a driver should not offer block linear 3-byte scanout. The modifiers it advertises (`wndwca7e_modifiers`) are these three sector layouts with GOB
+kind version 2, PTE kind 0x06 (GENERIC_MEMORY) and block heights 0 to 5, plus linear.
 
 ## 13. Video and other engines
 
-- **NVDEC.** One or more NVDEC engines (counts in 1.3) on their own runlists. A video channel binds the NVDEC class on
-  subchannel 4 and drives it with the methods in [TuringAndLater.Commands.md](TuringAndLater.Commands.md):
-  SET_APPLICATION_ID (codec), SET_CONTROL_PARAMS, SET_DRV_PIC_SETUP_OFFSET (picture parameters), SET_IN_BUF_BASE_OFFSET
-  and SET_SLICE_OFFSETS_BUF_OFFSET (bitstream), SET_PICTURE_LUMA_OFFSET0..16 and SET_PICTURE_CHROMA_OFFSET0..16
-  (reference and output surfaces), SET_NVDEC_STATUS_OFFSET, then EXECUTE, followed by SEMAPHORE_A..D for completion. The codec-specific
-  picture structures live in memory and follow NVIDIA's open `nvdec_drv.h` layouts, which are outside this document.
-  Output surfaces are NV12/P010 in block linear layout with `y_log2` = 1 (9.8).
-- **NVENC, NVJPG, OFA.** Classes listed in 11.1; NVK and nouveau use none of them, and their method sets are not covered.
-- **Copy engines.** Up to 10 (GA100) or 5 logical copy engines; some are tied to the graphics runlist (GRCE), the others
-  have their own runlists. NVK's transfer queue uses a channel on a copy-engine runlist (kernel engine flag CE).
+### 13.1 Engines and classes
+
+- **NVDEC** (video decoder), **NVENC** (encoder), **NVJPG** (JPEG decoder and encoder) and **OFA** (optical flow) are
+  Falcon or RISC-V microcontroller engines running NVIDIA-signed firmware, each on its own runlist with its own channels.
+  Their classes are listed in 11.1. Under GSP-RM the firmware is loaded by RM. Without GSP-RM nouveau creates the NVDEC
+  and NVENC falcons on Turing and GA10x with no firmware entry (`nvdec/tu102.c`, `ga102.c`, `nvenc/tu102.c`; the only
+  video-engine ucode it runs is the VPR scrubber, 16), so video channels work only under GSP-RM.
+- **Copy engines.** Up to 9 (Turing), 10 (GA100, GH100), 5 (GA102, AD102) or 20 (Blackwell) copy engine instances (table
+  below); some are tied to the graphics runlist (GRCE, reached
+  through subchannel 4 of a graphics channel, 10.5), the others have their own runlists. NVK's transfer queue uses a
+  channel on a copy-engine runlist (kernel engine flag CE).
 - **SEC2, GSP, PMU, FECS, GPCCS.** Firmware-driven falcons and RISC-V cores, see [Falcon.md](Falcon.md).
+
+Instance limits per architecture (the MMU fault engine IDs NVIDIA defines in RM `swref/published/<arch>/<chip>/dev_fault.h`;
+a chip may populate fewer, so read the device information table, 4.4, or ask GSP-RM):
+
+| Header | NVDEC | NVENC | NVJPG | OFA | Copy engines |
+|---|---|---|---|---|---|
+| TU102 | 3 | 3 | 1 | 0 | 9 |
+| GA100 | 5 | 3 | 1 | 1 | 10 |
+| AD102 | 5 | 3 | 4 | 1 | 6 |
+| GH100 | 8 | 3 | 8 | 1 | 10 |
+| GB100, GB202 | 8 | 4 | 8 | 1 | 20 |
+
+The GH100 video counts come from NVIDIA UVM's copy of the header (`kernel-open/nvidia-uvm/hwref/hopper/gh100/dev_fault.h`,
+engine IDs NVDEC0 to 7 = 19 to 26, NVJPG0 to 7 = 27 to 34, NVENC0 to 2 = 35 to 37, OFA0 = 53); RM's `swref` copy lists only
+the copy engines.
+
+RM's own per-chip object tables (`src/nvidia/src/kernel/gpu/arch/*/kern_gpu_*.c`, GPU_CHILD_PRESENT) create up to 9 copy
+engine objects on TU102 to TU106, 10 on GA100, 5 on GA102 and AD102, 10 on GH100, 20 on GB100, 10 on GB102 and GB202, and
+up to 8 graphics engine objects on GA100, GH100 and GB100 (one per MIG partition), 4 on GB102 and GB202, 1 elsewhere.
+
+### 13.2 Video channels and methods
+
+A video channel is created on the engine's runlist (nouveau CHANNEL_ALLOC with engine 0x300 for NVDEC, 17); NVK binds the
+decoder class on subchannel 4 with SET_OBJECT {class, engine SW} (on another runlist the subchannel number is ignored,
+10.5). NVK uses the TURING NVDEC method header (0xc5b0) on every chip: later NVDEC classes keep those methods at the same
+offsets. Every method of the NVDEC classes 0xc5b0, 0xc6b0, 0xc7b0 and 0xc9b0, the NVENC classes 0xc5b7, 0xc7b7 and 0xc9b7
+and the NVJPG classes 0xc9d1 and 0xe7d0, with fields, values and the error codes the engines report, is in
+[TuringAndLater.VideoMethods.md](TuringAndLater.VideoMethods.md). Methods common to all video engines:
+
+| Offset | Method | Use |
+|---|---|---|
+| 0x100 | NOP | |
+| 0x200 | SET_APPLICATION_ID | selects the firmware application. NVDEC: 1 MPEG-1/2, 2 VC-1, 3 H.264, 4 MPEG-4, 5 VP8, 6 CTR64, 7 HEVC, 8 NEW_H264, 9 VP9, 0xa PASS1, 0xc HEVC parser, 0xd UCODE_TEST, 0xe to 0x10 and 0x13 protected-content (HWDRM) operations, 0x11 VP9 with parser, 0x12 AVD, 0x20 DHKE (0xc9b0 header; earlier classes define a subset). NVENC: 1 H.264, 2 VP8, 3 H.265, 4 VP9, 5 RC, 6 OFS, 7 AV1 (0xc9b7). NVJPG: 1 decoder, 2 encoder |
+| 0x204 | SET_WATCHDOG_TIMER | engine watchdog |
+| 0x240, 0x244, 0x248, 0x304 | SEMAPHORE_A (bits 7:0 = address bits 39:32), SEMAPHORE_B (address bits 31:0), SEMAPHORE_C (payload), SEMAPHORE_D (bit 0 STRUCTURE_SIZE: 0 one word, 1 four words with timestamp; bit 8 AWAKEN_ENABLE; bits 17:16 OPERATION 0 RELEASE, 3 TRAP; bit 21 FLUSH_DISABLE) on 0xc5b0 | completion semaphore, written after the work started by the preceding EXECUTE (writing SEMAPHORE_D performs it) |
+| 0x24c, 0x250 | CTX_SAVE_AREA, CTX_SWITCH (bits 1:0 OP: update, save, restore, force restore; bit 2 CTXID_VALID; bits 23:8 CTX_ID) | engine context handling; not used by NVK |
+| 0x300 | EXECUTE | starts the operation set up by the preceding methods; bit 0 NOTIFY, bit 1 NOTIFY_ON (0 end, 1 begin), bit 8 AWAKEN (raise the non-stall interrupt) |
+
+For NVDEC the offsets set by the 0x4xx methods are GPU virtual addresses shifted right by 8 (256-byte aligned buffers).
+
+### 13.3 NVDEC decode sequence (H.264, as NVK does it)
+
+Per picture (NVK `src/nouveau/vulkan/rust/video/decode/h264.rs`; structure layouts in
+[TuringAndLater.VideoStructures.md](TuringAndLater.VideoStructures.md)):
+
+1. Fill an `nvdec_h264_pic_s` (764 bytes) in GPU-visible memory: the 16-byte `eos` field with an end-of-sequence marker
+   (two copies of the bytes 00 00 01 0b followed by four zero bytes) and `explicitEOSPresentFlag` = 1, stream length =
+   bitstream range + 16 (the marker counts), slice count, `gptimer_timeout_value` = 81000000 (NVK copies the value from NVIDIA's
+   driver; without a non-zero timeout a hung decode never times out), the SPS and PPS fields, `PicWidthInMbs`,
+   `FrameHeightInMbs` (doubled for field coding), pitches of the luma and chroma planes, `luma_bot_offset` = width in
+   macroblocks * 16, `chroma_bot_offset` = chroma pitch / 2, `HistBufferSize` (in 256-byte units), `mbhist_buffer_size`,
+   `tileFormat` = 1 (block linear) and `gob_height` = `y_log2 - 1` of the output image (9.8: video surfaces use
+   `y_log2` = 1), the 4x4 and 8x8 weight-scale matrices (flat 16 when the stream has none), the current picture's field
+   order counts and its picture index (`CurrPicIdx`, `CurrColIdx`).
+2. For each reference picture fill one `nvdec_dpb_entry_s` (16 bytes) in the `dpb` array: `index` and `col_idx` = its
+   picture slot (0 to 16), `state` = 1 top field, 2 bottom field, 3 frame, `top_field_marking` and
+   `bottom_field_marking` = 1 short-term or 2 long-term for the fields present (0 otherwise), `is_long_term`,
+   `not_existing`, `is_field`, the two field order counts and `FrameIdx` (frame_num or long-term index).
+3. Write the slice offset table: one 32-bit byte offset per slice plus a final entry holding the end of the last slice
+   (slice count + 1 entries).
+4. Session buffers, allocated once per stream: co-located motion vectors
+   `align(align(height_in_map_units, 2) * width_in_mbs * 64 - 63, 256) * (max_num_ref_frames + 1)` bytes, macroblock
+   history `align(width_in_mbs * 104, 256)` bytes, history `align(width_in_mbs * 0x300, 512)` bytes. The coloc size is not
+   passed to the engine. A 4 KiB status buffer receives `nvdec_status_s`.
+5. Push on subchannel 4: SET_APPLICATION_ID = 3 (H264); SET_CONTROL_PARAMS (0x400) {CODEC_TYPE 3, GPTIMER_ON 1,
+   ERR_CONCEAL_ON 1, MBTIMER_ON 1, ERROR_FRM_IDX = frame counter modulo max_num_ref_frames}; SET_DRV_PIC_SETUP_OFFSET
+   (0x404) = picture structure; SET_IN_BUF_BASE_OFFSET = bitstream; SET_PICTURE_INDEX = running frame counter;
+   SET_SLICE_OFFSETS_BUF_OFFSET; SET_COLOC_DATA_OFFSET; SET_HISTORY_OFFSET; SET_NVDEC_STATUS_OFFSET;
+   SET_PICTURE_LUMA_OFFSET0..16 and SET_PICTURE_CHROMA_OFFSET0..16 = plane addresses (>> 8) of the 17 picture slots (for
+   an array image, base plus layer * array stride); H264_SET_MBHIST_BUF_OFFSET; EXECUTE {NOTIFY 0, NOTIFY_ON END, AWAKEN 0};
+   then a semaphore release for completion.
+
+Output and reference surfaces are NV12 (or P010) in block linear layout, luma and chroma as separate planes.
+
+Buffer sizes for the other codecs come from `nvdec_drv.h`, in its macros (256-byte alignment = `align(x, 256)`):
+HEVC deblocking top buffer `align((align(width, 16) / 16 + 2) * 640, 256)` (640 = align(632, 128)), deblocking left buffer
+`align((align(height, 16) / 16 + 2) * 512, 256)`, SAO left buffer `align((align(height, 16) / 16 + 2) * 768, 256)`; VP9
+deblocking top `align((align(width, 64) / 64 + 2) * 2048, 256)`, deblocking left `align((align(height, 64) / 64 + 2) *
+1664, 256)`, hint dump `align(2048 * ceil(width / 64) * ceil(height / 64), 256)`; the VP9 segment map uses 32 bytes per
+CTB. The picture structures for HEVC (`nvdec_hevc_pic_s`, 276 bytes), VP9 (`nvdec_vp9_pic_s`, 256 bytes, with the entropy
+probability and count tables), AV1 (`nvdec_av1_pic_s`, 572 bytes, plus film grain and tile tables), VP8, VC-1, MPEG-2 and
+MPEG-4 are tabulated in the structures companion. Two size comments in `nvdec_drv.h` and `nvenc_drv.h` disagree with
+the C layout of their structures (`nvdec_pass2_otf_s` is 52 bytes, not 0x10; `nvenc_vp8_picture_data_s` is 28 bytes,
+not 32); the companion gives the computed layout, which a compiler produces from the header.
+
+### 13.4 NVENC and NVJPG
+
+NVENC is driven the same way: SET_APPLICATION_ID selects H.264, HEVC or AV1 (values in the methods companion),
+the 0x4xx and later methods point at the input surfaces, the reference and reconstructed pictures, the output bitstream
+and statistics buffers, and at the per-picture control structure (`nvenc_h264_drv_pic_setup_s` 512 bytes,
+`nvenc_h265_drv_pic_setup_s` 1024 bytes, `nvenc_av1_drv_pic_setup_s` 768 bytes); EXECUTE starts the encode. Each setup
+structure starts with a magic word whose upper 24 bits identify the interface version the firmware expects (it rejects a
+mismatch with ENC_ERROR_H264_BAD_MAGIC): 0xc5b70006 for NVENC 7.0, 0xc4b70006 for 7.2, 0xc7b70006 for 7.3, 0xc8b70006 for
+8.0, 0xc9b70006 for 8.2 (`nvenc_drv.h`, which selects one by interface version, not by class). NVJPG takes one `nvjpg_drv_pic_param_s` (4672 bytes) per picture and reports through
+`nvjpg_dec_status` or `nvjpg_enc_status` (32 bytes each). Neither engine is used by nouveau or NVK, so no driver sequence
+from the mainline drivers stands behind these descriptions; the method and structure tables are NVIDIA's published
+interface.
+
+### 13.5 OFA
+
+NVIDIA publishes only the OFA class numbers (0xb8fa, 0xc6fa, 0xc7fa, 0xc9fa, 0xcdfa, 0xcefa, 0xcffa, 0xd1fa, 0xd2fa in the RM
+SDK class headers `src/common/sdk/nvidia/inc/class/cl*fa.h`, which define nothing but the class ID; RM's engine
+descriptor table is `src/nvidia/src/kernel/gpu/ofa/kernel_ofa_engdesc.c`), not their methods or memory structures (19).
 
 ## 14. Interrupts
 
@@ -1642,9 +1991,23 @@ bits 15:14 give the context switch state: 1 LOAD (the incoming TSG ID is in bits
 outgoing TSG ID is in bits 13:0).
 
 PBDMA interrupts: a METHOD-class error (bits listed in 5.4) is acknowledged by replacing the faulting method with a NOP:
-write 0x80600008 to METHOD0 (+0x0c0) and clear the bits. CTXNOTVALID (INTR_1 bit 31): set bits 17:16 of +0x0ac and clear the interrupt (the
-meaning of those bits is
-(unverified)).
+write 0x80600008 to METHOD0 (+0x0c0) and clear the bits. CTXNOTVALID (INTR_1 bit 31) fires when a method (or SetObject)
+targets an engine whose context-valid bit in TARGET (+0x0ac) is 0, when an Ampere runlist gets a subchannel 4 method while
+its CONFIG SUBCH4 bit (NV_RUNLIST +0x000 bit 10) is INACTIVE, or when a channel starts with CTX_RELOAD set but no valid
+engine context. The PBDMA stalls with the channel loaded until the interrupt is cleared. NVIDIA's recovery (GA100
+`dev_pbdma.ref.txt`, INTR_1 CTXNOTVALID):
+
+1. Find the channel and TSG; read METHOD0, the channel RAM entry and TARGET.
+2. Disable every channel of the TSG (channel RAM update, 10.6) and start a preempt of the TSG (NV_RUNLIST_PREEMPT, +0x098).
+   The preempt must be started before the interrupt is cleared, or it fires again.
+3. If METHOD0 holds a subchannel 4 method and SUBCH4 is inactive, clear METHOD0's VALID bit (and methods 1 to 3 when the
+   channel is being destroyed). Otherwise set ENG_CTX_VALID and CE_CTX_VALID (TARGET bits 16 and 17) through the
+   register, even though no context exists: the interrupt cannot be cleared otherwise.
+4. Write 1 to INTR_1 bit 31.
+5. Wait for TSG_PREEMPT_COMPLETE or RUNLIST_PREEMPT_COMPLETE (14.3), then either create the missing context ("lazy"
+   creation, if METHOD0 was valid) or destroy the TSG.
+
+nouveau does steps 3 and 4 only on Ampere and treats the channel as killed.
 Errors in the error mask (0xc67fe000 on Turing, 0xc6afe000 from Ampere) kill the channel (10.9).
 
 ### 14.3 Ampere runlist interrupts
@@ -1654,13 +2017,21 @@ Per runlist, the handler reads INTR_0 (+0x100) and its enable (+0x120) and handl
 | Bits | Source | Handling |
 |---|---|---|
 | 2:0 | context switch timeout of engine e (bit e) | read +0x224 + 0x40 * e and decode it as CTXSW_TIMEOUT_INFO (14.2); recover the TSG; write the bit to +0x100 |
-| 9:8 | other runlist errors (meaning (unverified)) | write the bits to +0x100 |
-| 16 | PBDMA 0 of the runlist (PBDMA_CONFIG(0)) | handle its INTR_0 and INTR_1 (5.4) |
-| 17 | PBDMA 1 of the runlist | as bit 16 |
+| 4 | RUNLIST_IDLE: the runlist has no work | informational; write 1 to clear |
+| 5 | RUNLIST_AND_ENG_IDLE: no work and its engines idle | as bit 4 |
+| 6 | RUNLIST_ACQUIRE: a channel is blocked in a semaphore acquire | as bit 4 |
+| 7 | RUNLIST_ACQUIRE_AND_ENG_IDLE | as bit 4 |
+| 8 | TSG_PREEMPT_COMPLETE: a TSG preempt requested through +0x098 has finished | write 1 to clear; nouveau polls +0x098 bit 20 instead and only acknowledges it |
+| 9 | RUNLIST_PREEMPT_COMPLETE: a whole-runlist preempt has finished | as bit 8 (+0x098 bit 21) |
+| 12 | BAD_TSG: the scheduler found a malformed TSG entry; +0x174 (INTR_BAD_TSG) bits 3:0 hold the code: 1 zero-length TSG, 2 maximum length exceeded, 3 runlist ended inside a TSG, 4 a channel entry was expected | recover the runlist (10.9); write 1 to clear |
+| 16 | PBDMA 0 of the runlist (PBDMA_CONFIG(0)), interrupt tree 0 | handle its INTR_0 and INTR_1 (5.4) |
+| 17 | PBDMA 1 of the runlist, tree 0 | as bit 16 |
+| 18, 19 | PBDMA 0 and 1, interrupt tree 1 | the same PBDMA interrupts when routed to tree 1 (5.4, INTR_*_EN_SET_TREE) |
 
-Bits left unhandled are written to the enable-clear register +0x140 so they stop firing. Enable tree 0 is set to
-0x000f1307 at initialisation (bits 0 to 2, 8, 9, 12 and 16 to 19; bit 12 and bits 18 and 19 are not handled by nouveau and
-their meaning is (unverified)); tree 1 is unused. After handling, write 1 to INTR_RETRIGGER (+0x180). The runlist's own
+Bits 1 and 2 are the context switch timeouts of the graphics copy engines GRCE0 and GRCE1 on the graphics runlist. Names
+and bits from GA100 `dev_runlist.ref.txt` (NV_RUNLIST_INTR_0). Bits left unhandled are written to the enable-clear
+register +0x140 so they stop firing. Enable tree 0 is set to 0x000f1307 at initialisation (bits 0 to 2, 8, 9, 12 and 16
+to 19); nouveau acts on bits 0 to 2, 16 and 17, and only clears the others; tree 1 is unused. After handling, write 1 to INTR_RETRIGGER (+0x180). The runlist's own
 vector is `rd32(base + 0x160) & 0xfff`. Teardown: clear bit 31 of +0x300 (doorbells off).
 
 ## 15. Power, clocks, thermal, reset
@@ -1697,16 +2068,16 @@ vector is `rd32(base + 0x160) & 0xfff`. Teardown: clear bit 31 of +0x300 (doorbe
 
 | Item | Behaviour and workaround |
 |---|---|
-| Doorbell enable (Turing) | Doorbells do nothing until bit 31 of 0xb65000 is set. |
+| Doorbell enable | Doorbells do nothing until PENDING_ENABLE (bit 31) of VIRTUAL_CHANNEL_CFG(0) is set: 0xb65000 on Turing (NV_CTRL), runlist +0x300 on Ampere and later (10.6). |
 | GPPut write ordering | Write GPPut to USERD, issue a write barrier, read USERD back, then ring the doorbell; otherwise the PBDMA can read a stale GPPut. |
 | VPR scrub (TU10x, GA10x, non-GSP) | If 0x1fa80c bit 4 is set at boot, run the `nvdec/scrubber.bin` ucode on NVDEC0 and check the bit again (7.2 step 2). |
 | Compression without GSP | Compression tags are not initialised; use the uncompressed kind (9.4). |
 | Turing PTE comptagline | Compressible kinds need COMPTAGLINE in the PTE on Turing; Ampere and later do not. |
 | Helper invocation loads | Clear bit 3 of the SM dispatch control register (11.10); otherwise memory loads from helper invocations can return wrong data. |
 | Out-of-range output writes | Clear bit 14 of the warp error report mask (11.10); otherwise writes to outputs not consumed by the next stage raise an exception and kill the context. |
-| Unused subcontext slots | Instance block 0x2a0 + 0x10 * i set to 1 for unused subcontexts. |
+| Unused subcontext slots | Instance block 0x2a0 and 0x2a4 + 0x10 * i set to 1 (TARGET INVALID) for unused subcontexts, which unbinds them (9.2). |
 | Two STATE ops in one MME instruction | Not allowed; split them. |
-| MME JAL | Bit 15 of the immediate must be set. |
+| MME JAL | Bit 15 of the immediate must be set (as Mesa's encoder does; its function is not described, 19). |
 | Shared memory window (Hopper and later) | Must be 4 GiB aligned (0x100000000). |
 | Shader local memory sizes | Per-warp size aligned to 0x200, per-TPC to 0x8000, total to 0x20000. |
 | Code alignment | Shader code 128-byte aligned, the 128-byte SPH directly in front of it; SET_PIPELINE_PROGRAM_PREFETCH is capped at 127 units of 256 bytes. |
@@ -1779,47 +2150,94 @@ handle, u64 timeline_value}. The kernel writes one GPFIFO entry per push (10.4),
 11. User-space side: image layout (9.8), format tables ([TuringAndLater.Formats.md](TuringAndLater.Formats.md)), texture
     headers and samplers, 3D initialisation (11.2), shader binding (11.3), constant buffers (11.4), compute dispatch with
     QMDs (11.6), draws (11.7), copies (11.8), macros (11.9), barriers (11.11), queries (11.12).
-12. Display through [DisplayEvo.md](DisplayEvo.md).
-13. Verify: run simple fills and copies, compare block linear results against the GOB formulas (9.8), then a 3D clear and a
-    compute dispatch writing a buffer.
+12. Display through [DisplayEvo.md](DisplayEvo.md); on Blackwell advertise only the scanout modifiers of 12.
+13. Video engines under GSP-RM: channel on the NVDEC/NVENC/NVJPG runlist, SET_OBJECT on subchannel 4, picture structures
+    and session buffers sized by the formulas of 13.3, completion through the engine semaphore methods (13.2,
+    [TuringAndLater.VideoMethods.md](TuringAndLater.VideoMethods.md),
+    [TuringAndLater.VideoStructures.md](TuringAndLater.VideoStructures.md)).
+14. Verify: run simple fills and copies, compare block linear results against the GOB formulas (9.8), then a 3D clear and a
+    compute dispatch writing a buffer; run the hardware tests listed at the end of 19 on each new chip family.
 
 ## 19. Open gaps
 
-- GSP-RM protocol, display programming, clocks, power and thermal control are deferred to [GspRm.md](GspRm.md),
-  [DisplayEvo.md](DisplayEvo.md) and [VideoBios.md](VideoBios.md); this document does not repeat them.
-- Hopper (GH100) and GB10x are described only as far as nouveau and NVK handle them; their engine counts are not stated by
-  the sources.
-- The PCI device ID to chip mapping is not provided (identification uses BOOT_0/BOOT_42).
-- Meanings of the RAMFC constants (0x030, 0x084, 0x094, 0x0f4, 0x0f8), of the TSG entry word `(128 << 24) | (3 << 16)`,
-  and of the value 1 in unused subcontext slots are (unverified).
-- The name and full meaning of 0xb65000 (doorbell enable on Turing) and of Ampere runlist offsets +0x094 and +0x300 are
-  (unverified).
-- BAR2 bind bit 30 ("halve") and the runlist base target encoding are (unverified).
-- The remaining bits of fault buffer entry info0 (including whether the engine ID extends to bit 8), whether software
-  must clear an entry's VALID bit, and the mapping of fault buffer 0 to non-replayable and 1 to replayable faults are
-  (unverified).
-- TU102 MMU engine IDs 8 and 9: NVIDIA's `dev_fault.h` gives 8 perf and 9 IFB, nouveau's table the reverse (9.7).
-- The meaning of the 0x1fac80/0x1facc4/0x1facc8/0x1faccc copies of the FB configuration registers (5.5) is (unverified).
-- The non-GSP graphics bring-up of 7.3 follows nouveau; the names and full meaning of the individual GPC, TPC and ROP
-  writes (for example 0x419bd8, 0x4188a4, 0x40a790, the per-TPC 0x430/0x610/0x72c values) are (unverified).
-- Clock, voltage and power management on Turing without GSP-RM is done by the PMU firmware that nouveau does not load;
-  nouveau does not reclock these chips, so no reclocking sequence is documented.
-- Non-GSP suspend on Turing relies on nouveau's generic object-tree fini/init; whether any Turing-specific register must
-  be saved beyond instance memory is (unverified).
-- The exact effect of SET_PS_WARP_WATERMARKS and SET_PS_REGISTER_WATERMARKS values (11.2) is (unverified).
-- The GOB byte arrangement of FermiZS and BlackwellZ24, and GOB order inside a block with `x_log2` > 0, are (unverified).
-- The 16-sample (4x4) sample layout is unknown.
-- The meaning of "PLC" in the compressible kinds is (unverified).
-- ETC2, EAC and ASTC formats are exposed only on Tegra; whether discrete chips decode them is (unverified).
-- The Blackwell host class headers in Mesa are reduced extracts; methods missing from them (for example the legacy
-  SEMAPHOREA..D) may still exist on the hardware (unverified).
-- Whether TURING_COMPUTE_A accepts QMD version 2.3 is (unverified).
-- MME: the EXTENDED operation other than the DMA FIFO barrier, and bit 15 of the JAL immediate, are unknown.
-- CHECK_SPH_VERSION is programmed with 3 while the SPH layout is version 4; the relation is (unverified).
-- Access codes in the generated tables (`RWXVF` and similar) are copied from the hardware reference headers; their exact
-  semantics are inferred.
-- NVENC, NVJPG and OFA method sets are not covered; NVDEC picture structures are not covered.
-- Which Blackwell GOB layouts display scanout accepts is (unverified).
-- Why NVK copies the stencil aspect of Z32F_S8X24 in two passes is (unverified).
-- The meaning of PBDMA +0x0ac bits 17:16 and of Ampere runlist INTR_0 bits 8 and 9 is (unverified).
-- How the kernel binds the 2D and copy objects to subchannels 3 and 4 is (unverified).
+Deferred to other documents (not gaps of this one):
+
+- GSP-RM protocol, display programming, clocks, power and thermal control are in [GspRm.md](GspRm.md),
+  [DisplayEvo.md](DisplayEvo.md) and [VideoBios.md](VideoBios.md).
+- Clock, voltage and power management on Turing without GSP-RM is done by PMU firmware that nouveau does not load;
+  nouveau does not reclock these chips, so no non-GSP reclocking sequence exists in any open driver.
+
+No public source (nothing published answers them; a driver that needs the feature cannot be completed from public
+information):
+
+- **OFA (optical flow) methods and structures** (13.5): NVIDIA publishes only class numbers. No open driver uses the
+  engine. Nothing short of NVIDIA documentation settles it.
+- **NVENC and NVJPG driver sequences**: methods and structures are published (13.4) but no open driver uses them, so the
+  order of methods and the buffer sizes for encode are not shown by any driver. Settle by encoding a short sequence on
+  hardware, starting from the method order of NVDEC (13.3).
+- **Colour-key texture headers**: the effect of COLOR_KEY_OP and COLOR_KEY_VALUE
+  ([TuringAndLater.Descriptors.md](TuringAndLater.Descriptors.md)); layouts are known, behaviour is not. Settle by
+  sampling a texture through a BLCK header with a known key value.
+- **FermiZS and BlackwellZ24 GOB byte arrangement**, and the **4x4 (16-sample) sample layout** (9.8). Searched: NIL (no
+  CPU path for these, 4x4 left unimplemented), envytools (G80/Fermi colour layouts only), open-gpu-doc. Settle by
+  clearing or rendering known patterns into such images, copying them with a generic-kind (pitch) mapping and reading
+  the bytes back.
+
+Not needed by a driver (hardware detail a working driver does without; recorded for completeness):
+
+- **Populated engine counts of Hopper, Ada and Blackwell chips.** The architectural limits are in 13.1; the per-chip
+  population is not stated by nouveau, NVK or RM's static tables (RM reads it from the device information table at run
+  time). Searched: nouveau chip tables, RM `kern_gpu_*.c` and `dev_fault.h`, open-gpu-doc manuals. Settle by reading the
+  device information table (4.4) on each chip.
+  A driver does not need it: it reads the populated engines from the device information table or GSP-RM.
+- **PCI device ID blocks of Ampere and later.** Searched: envytools `pciid.rst` (Turing only), Mesa `g_nv_name_released.h`
+  (device ID to marketing name, no chip), RM. Identification uses BOOT_42 and needs no table; settle, if wanted, by
+  reading BOOT_42 on boards with known IDs.
+  A driver does not need it: it binds on the vendor ID and identifies the chip by BOOT_42 (1.2).
+- **Unnamed non-GSP graphics registers** of 7.3 (0x4188a4, 0x40a790, 0x41bcbc, 0x41bc38, 0x41a610, 0x41a614, 0x4181d0,
+  0x41bcb4, 0x41bcec, TPC + 0x610, and the unnamed enable bits 21:16 of TPC + 0x430 and bit 0 of 0x409c24). Searched: RM
+  `swref/published`, nvgpu GK20A to GV11B headers, open-gpu-doc manuals (only GV100 `dev_graphics.ref.txt` is published
+  for the graphics unit, and it defines none of these addresses), envytools. Settle
+  by bisecting nouveau's writes on a Turing board: drop one write at a time and compare golden context generation and a
+  3D and compute test run.
+  A driver does not need the names: the values to write are recorded in 7.3 and work on hardware under nouveau.
+- **SET_PS_WARP_WATERMARKS, SET_PS_REGISTER_WATERMARKS, SET_VTG_WARP/REGISTER_WATERMARKS** (11.2): the headers define
+  only LOW and HIGH; no prose anywhere. Settle by sweeping the values while measuring pixel-shader occupancy with the
+  performance counters.
+  A driver does not need the meaning: NVK's values (11.2) work.
+- **SET_TEXTURE_HEADER_VERSION values other than 1** and **CHECK_SPH_VERSION** semantics (11.2,
+  [TuringAndLater.Descriptors.md](TuringAndLater.Descriptors.md)). Searched: class headers, open-gpu-doc SPH page, NVK,
+  NAK, gallium nvc0. Settle by programming other values and observing whether texture fetches or shader launches fault.
+  A driver does not need them: it uses the reset value (version 1 layouts) before Hopper and 1 (version 2 layouts)
+  from Hopper on, as NVK does.
+- **MME EXTENDED sub-operations** other than the DMA FIFO barrier, and **bit 15 of the JAL immediate** (11.9). Searched:
+  Mesa MME encoder and simulator, open-gpu-doc MME tu104 (lists EXTENDED without semantics). Settle by running macros
+  with other EXTENDED operands and with JAL bit 15 clear while watching the emitted method stream.
+  A driver does not need them: macros can be written with the documented operations, as NVK's are.
+- **Blackwell host methods missing from the published headers** (SEMAPHOREA..D and others,
+  [TuringAndLater.Commands.md](TuringAndLater.Commands.md)): Mesa and RM both ship reduced headers. Settle by sending
+  the legacy methods on a Blackwell channel and checking for a PBDMA METHOD interrupt.
+  A driver does not need them: the SEM_* and MEM_OP methods of the published headers cover fences and TLB work.
+- **BAR2 DEBUG_CYA**: which part of BAR2 the "VBIOS aperture" is and what DEBUG_CYA = ON changes (9.6). Searched: RM
+  (comment only), nouveau, open-gpu-doc dev_vm/dev_bus. Settle by binding BAR2 with each value and reading the low part
+  of BAR2 against VRAM through PRAMIN.
+  A driver does not need it: either value works in practice (RM writes 1, nouveau without GSP-RM 0).
+
+Needs a hardware test (behaviour documented, confirmation only on hardware):
+
+- Non-GSP suspend on Turing: whether state outside instance memory and the object tree's own init must be saved.
+  Searched: nouveau (generic fini/init only), nvgpu (Tegra, different power model). Settle by suspend/resume cycles with
+  a running workload under the non-GSP path, comparing register dumps of FIFO, MMU and GR before and after.
+- TU102 MMU engine IDs 8 and 9: NVIDIA's headers and RM say 8 PERF and 9 IFB, nouveau the reverse (9.7). Trigger an IFB
+  fault (a bad inline-to-memory address in a push buffer) and read the engine ID of the fault entry.
+- GOB order within a block for `x_log2` > 0 on Turing and later (9.8): envytools documents it for G80/Fermi. Write a
+  sparse (wide-block) image with the copy engine and read it back through a pitch mapping.
+- ETC2, EAC and ASTC decode on discrete GPUs ([TuringAndLater.Formats.md](TuringAndLater.Formats.md)): the texture
+  header can encode them; whether discrete texture units decode them is untested. Sample a known ETC2 texture.
+- QMD version 2.3 on TURING_COMPUTE_A ([TuringAndLater.Qmd.md](TuringAndLater.Qmd.md)): NVIDIA's header for the class
+  defines it, but the mainline driver uses 2.2. Launch a grid with a 2.3 QMD.
+- The GA102 post-L2 compression page rule (9.4, RM bug 3046774): RM avoids PLC on some pages of 24- to 48-slice parts; nouveau
+  and NVK do not apply the rule (NVK uses `_DISABLE_PLC` kinds only for depth). Compare data written through PLC kinds at
+  the affected addresses on a GA102.
+- Fault buffer entries arriving out of order (9.7): UVM and nvgpu clear VALID and wait for it; confirm with a stream of
+  faults that VALID polling is needed and that the clearing is sufficient.

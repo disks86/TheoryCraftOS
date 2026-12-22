@@ -7,8 +7,9 @@ are "states" written from the command stream with LOAD_STATE, whose OFFSET field
 
 Notation: `NAME[hi:lo]` is a field, `NAME[n]` a single-bit flag, `{A=0, B=1}` the values a field takes (already shifted
 down to the field), `NAME=0xV` a multi-bit constant to OR into the register. For arrays, `i`, `j` are indices with their
-element counts. Names drop the `VIVS_` prefix. Fields named `UNKnn` are known to exist but their meaning is not known
-(unverified); write them only with the values given in GCSeries.md.
+element counts. Names drop the `VIVS_` prefix. Fields named `UNKnn` are known to exist but no source names them or
+states their meaning; write them only with the values given in GCSeries.md. The 2D engine states are in
+[GCSeries.Registers2D.md](GCSeries.Registers2D.md).
 
 Sources: `src/etnaviv/hw/*.xml.h` in Mesa, `drivers/gpu/drm/etnaviv/state_hi.xml.h` and the other `*.xml.h` in Linux.
 

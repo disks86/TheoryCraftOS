@@ -12,6 +12,12 @@ Companion files:
   instructions, generated).
 - [GcnShaderIsa.ShaderRegisters.md](GcnShaderIsa.ShaderRegisters.md): the SPI_SHADER_*, COMPUTE_*, SPI_PS_* and SQ_WAVE_*
   registers with their fields per generation (generated).
+- [GcnShaderIsa.LlvmOpcodes.md](GcnShaderIsa.LlvmOpcodes.md): opcodes that the LLVM AMDGPU assembler encodes but ACO does not
+  know, per generation, and the one opcode where the two disagree (generated from LLVM's MC tests).
+- [GcnShaderIsa.CdnaMatrix.md](GcnShaderIsa.CdnaMatrix.md): the CDNA matrix (MFMA, SMFMAC, AccVGPR) opcodes of MI100 to MI350
+  (generated from LLVM; see section 5.8).
+- [GcnShaderIsa.Gfx125Gfx13.md](GcnShaderIsa.Gfx125Gfx13.md): the opcodes of GFX12.5 (gfx1250, with the gfx1251 additions) and
+  GFX13 (gfx1310) beside GFX12, and LLVM's feature matrix for the three (generated from LLVM; see section 5.9).
 
 Buffer, image and sampler descriptor layouts (the 128/256-bit resource words that shaders load into SGPRs) are not repeated here.
 They are in the device documents and their register companions: [SouthernSeaIslands.md](SouthernSeaIslands.md) and
@@ -37,10 +43,33 @@ IP discovery table (GFX9 and later) or from the chip family (earlier chips); see
 | GFX10.3 | RDNA 2 | Navi 21-24, Van Gogh, Rembrandt, Raphael, Mendocino | [Navi2x.md](Navi2x.md) |
 | GFX11 | RDNA 3 | Navi 31/32/33, Phoenix | [Navi3x.md](Navi3x.md) |
 | GFX11.5 | RDNA 3.5 | Strix Point, Strix Halo, Krackan | [Navi3x.md](Navi3x.md) |
-| GFX11.7 | RDNA 3.x | a later RDNA 3 variant that ACO gives its own opcode column (unverified which products) | [Navi3x.md](Navi3x.md) |
+| GFX11.7 | RDNA 3.x ("RDNA 4m" in LLVM) | APUs with GC IP 11.7.0 and 11.7.1 (Mesa `CHIP_GFX1170`/`CHIP_GFX1171`, LLVM targets gfx1170, gfx1171, gfx1172); no product names published in any source | [Navi3x.md](Navi3x.md) |
 | GFX12 | RDNA 4 | Navi 44/48 | [Navi4x.md](Navi4x.md) |
+| GFX12.5 | GC IP 12.1.0 (Mesa `GFX12_1`, `CHIP_GFX1210`; amdkfd target 120500; LLVM gfx1250) | Linux drives it as a multi-die compute accelerator (SoC v1.0, several XCCs, no graphics engine); LLVM's processor table calls gfx1250 an APU; no product name published | [Navi4x.md](Navi4x.md) section 16.6; encodings in section 5.9 |
+| GFX13 | "RDNA 5" in LLVM (Mesa `GFX13`, `CHIP_GFX1310`; LLVM gfx1310) | dGPU in LLVM's table; no product name published | [Navi4x.Gfx13Registers.md](Navi4x.Gfx13Registers.md); encodings in section 5.9 |
 
-The Mesa tree also knows a GFX13 level and the compute-only GFX9.4 (CDNA, `gfx940.json`). Both are out of scope.
+GFX11.7 is an RDNA 3 core that takes some RDNA 4 features, hence its own opcode column. Mesa (`common/amd_family.c`,
+`common/ac_gpu_info.c`) maps GC IP 11.7 to GFX11_7 and family `FAMILY_GFX1170`, both chips being APUs; Linux
+(`amdgpu/amdgpu_discovery.c`) handles GC 11.7.0 and 11.7.1 and loads `gc_11_7_0_*` firmware. LLVM (`docs/AMDGPUUsage.md`,
+processor table) lists gfx1170 to gfx1172 as "GCN GFX11.7 (RDNA 4m)" APUs that accept the cumode and wavefrontsize64 target features, with architected flat
+scratch and packed work-item IDs. The marketing names are "TBA" in all three trees.
+
+GFX12.5 and GFX13 are the two levels after GFX12. Mesa (`common/ac_gpu_info.c`, `common/amd_family.c`) maps GC IP 12.1 to
+`GFX12_1` (`CHIP_GFX1210`, family `FAMILY_NV4` with a different minor) and GC IP 13 to `GFX13` (`CHIP_GFX1310`). Linux handles GC
+12.1.0 (`gfx_v12_1.c`, `gmc_v12_0.c`), and amdkfd reports it as `gfx_target_version` 120500 (`amdkfd/kfd_device.c`), the same
+number as LLVM's gfx1250. LLVM's processor table (`docs/AMDGPUUsage.md`) lists gfx1250 (triple `amdgpu12.50`, ELF machine 0x049)
+as a wave32-only APU with xnack, architected flat scratch, packed work-item IDs, "Globally Accessible Scratch" and workgroup
+clusters, and gfx1310 (`amdgpu13.10`, 0x050) as a "GCN GFX13 (RDNA 5)" dGPU that accepts cumode and wavefrontsize64 (LLVM).
+LLVM also defines gfx1251 (`amdgpu12.51`, 0x05a, APU with xnack), gfx1260 (`amdgpu12.60`, 0x060, an APU that LLVM lists without
+xnack and whose comment says it has no XNACK replay), gfx1250-strict (`amdgpu12.50s`, 0x0eb, listed as a dGPU, the gfx1250
+feature set plus a few hazard features and the cube, lerp, SAD and normalising-conversion instructions), the gfx12-5-generic
+target (`amdgpu12.5`, 0x05b, covering gfx1250, gfx1251 and gfx1260, "functionally equivalent to gfx1250") and gfx13-generic
+(`amdgpu13`, 0x063); all product names are "TBA" (LLVM `docs/AMDGPUUsage.md` processor, generic-processor and
+`EF_AMDGPU_MACH` tables, `GCNFeatures.td`). Mesa's ACO compiler does not yet generate code for either level (its GFX12_1 ELF writer is unfinished), so their
+encodings in section 5.9 and in [GcnShaderIsa.Gfx125Gfx13.md](GcnShaderIsa.Gfx125Gfx13.md) are taken from LLVM. The compute-only CDNA
+cores (GFX9.0.8 MI100, GFX9.0.a MI200, GFX9.4.2 MI300, GFX9.5.0 MI350; Mesa `gfx940.json`) share the GFX9 encoding; their only
+additions, the matrix instructions and the accumulation registers, are in section 5.8, taken from LLVM because Mesa has no
+compiler for them.
 
 The encoding changes in large steps. ACO uses one opcode table per group:
 
@@ -52,6 +81,7 @@ The encoding changes in large steps. ACO uses one opcode table per group:
 | gfx11 | GFX11 and GFX11.5 |
 | gfx11_7 | GFX11.7 |
 | gfx12 | GFX12 |
+| GFX12.5, GFX13 columns of GcnShaderIsa.Gfx125Gfx13.md | GFX12.5 and GFX13 (from LLVM; ACO has no table for them) |
 
 The older radeon-era cores (R300 to Northern Islands, VLIW ISA) are covered in [R300.md](R300.md), [R600R700.md](R600R700.md) and
 [EvergreenNorthernIslands.md](EvergreenNorthernIslands.md); their instruction set is unrelated.
@@ -99,7 +129,53 @@ Linux (21eda3ea, 7.4-rc7), under `drivers/gpu/drm/amd/`:
 Mesa additionally: `vulkan/tools/radv_debug_hang.c` (TTMP0/1 decoding after a trap) and `../gallium/drivers/radeonsi/si_descriptors.c`
 (the merged-stage s0/s1 pointer).
 
-No AMD ISA manual was used. Where Mesa encodes a value without explaining it, this document says so.
+LLVM AMDGPU back end (llvm-project f872d7e2, `reference/llvm-amdgpu`, a sparse checkout of `llvm/lib/Target/AMDGPU`,
+`llvm/docs` and `llvm/test/MC/AMDGPU`). Facts taken from it are marked "(LLVM)" beside them:
+
+- `SIDefines.h`, `Utils/AMDGPUAsmUtils.cpp`, `Utils/AMDGPUBaseInfo.{h,cpp}`: message, hardware-register and swizzle encodings,
+  cache-policy bits, packed inline constants, VOPD bank rules, MFMA source formats.
+- `SIInstrFormats.td`, `SMInstructions.td`, `BUFInstructions.td`, `FLATInstructions.td`, `MIMGInstructions.td`,
+  `VOPInstructions.td`, `VOP3Instructions.td`, `VOP3PInstructions.td`, `VINTERPInstructions.td`, `DSInstructions.td`: bit layouts
+  (GFX12 SMEM and VBUFFER, GFX10 MUBUF, VOP3P, VOP3P-MAI) and the CDNA opcode list (source of GcnShaderIsa.CdnaMatrix.md).
+- `GCNVOPDUtils.cpp`, `GCNHazardRecognizer.cpp`, `SIFrameLowering.cpp`, `AsmParser/AMDGPUAsmParser.cpp`: VOPD pairing, MFMA
+  hazards, scratch setup, which generations accept an operand.
+- `docs/AMDGPUUsage.md`, `docs/AMDGPUOperandSyntax.md`: processor table, initial kernel register state, flat scratch, LDS_DIRECT,
+  ACCUM_OFFSET.
+- `test/MC/AMDGPU/*.s`: assembler tests with expected encodings per generation (source of GcnShaderIsa.LlvmOpcodes.md).
+
+AMD "AMD matrix cores" lab notes (GPUOpen, `gpuopen.com/learn/amd-lab-notes/amd-lab-notes-matrix-cores-readme`, also on the
+ROCm blog): the meaning of the MFMA cbsz/abid/blgp modifiers (5.8).
+
+AMD PAL (c5e80007, 2025-04-29, `reference/pal`): `src/core/hw/gfxip/gfx9/gfx9QueueContexts.cpp`,
+`gfx9PipelineChunkVsPs.cpp`, `gfx12/gfx12QueueContexts.cpp` (section 10.1, marked "(PAL)").
+
+Linux additionally: `amdkfd/kfd_int_process_v10.c`, `amdkfd/kfd_int_process_v12_1.c` (section 14), `amdgpu/amdgpu_discovery.c`,
+`amdgpu/amdgpu_amdkfd_gfx_v10.c`, `_v11.c`, `_v12.c`, `include/navi10_enum.h`, `include/soc21_enum.h` (SQ_CMD).
+Mesa additionally: `compiler/aco_scheduler_ilp.cpp` (VOPD), `compiler/aco_optimizer.cpp` (packed constants),
+`common/amd_family.c`.
+
+For GFX12.5 and GFX13 (section 5.9 and the GFX12.1 column of section 9):
+
+- Linux: `amdgpu/gmc_v12_0.c` (apertures, 57-bit VM size), `amdgpu/gfx_v12_1.c` (SH_MEM_CONFIG/SH_MEM_BASES programming),
+  `amdkfd/kfd_flat_memory.c` (`kfd_init_apertures_v12`), `amdkfd/kfd_device.c` (target version), `amdgpu/amdgpu_gmc.h` (VA hole),
+  `include/asic_reg/gc/gc_12_1_0_offset.h`, `gc_12_1_0_sh_mask.h`, `include/soc_v1_0_enum.h`,
+  `amdkfd/kfd_device_queue_manager_v12_1.c`, and `amdkfd/cwsr_trap_handler_gfx12.asm` (its GC 12.1 build, `CHIP_GC_12_0_3`:
+  the s_set_vgpr_msb fix-up, VGPR MSB save, VOP3PX2 PC rewind; 5.9.2, 5.9.5).
+- Mesa: `common/ac_gpu_info.c`, `common/amd_family.c`, `compiler/aco_elf.cpp`,
+  `compiler/instruction_selection/aco_select_nir_intrinsics.cpp` and `aco_select_vs_prolog.cpp` (the GFX13 five-dword buffer
+  descriptor), `registers/gfx13-rsrc.json` (GFX13 buffer descriptor words, 5.9.1).
+- LLVM: `SMInstructions.td`, `FLATInstructions.td`, `BUFInstructions.td`, `MIMGInstructions.td`, `DSInstructions.td`,
+  `DSDIRInstructions.td`, `VINTERPInstructions.td`, `VOPDInstructions.td`, `VOP3PInstructions.td` (VOP3PX2), `SOPInstructions.td`,
+  `SIInstrFormats.td`, `SIInstrInfo.td`, `SIRegisterInfo.td`, `GCNFeatures.td`, `AMDGPU.td`, `SIDefines.h`, `SIISelLowering.cpp`
+  (globally addressable scratch), `AMDGPULowerVGPREncoding.cpp`, `Utils/AMDGPUAsmUtils.cpp`, `Utils/AMDGPUBaseInfo.cpp`,
+  `MCTargetDesc/AMDGPUMCCodeEmitter.cpp` (64-bit literals), `AsmParser/AMDGPUAsmParser.cpp`, `docs/AMDGPUUsage.md` (processor
+  table, kernel descriptor, "Memory Model GFX12.5"), and the `gfx12*`, `gfx1250*`, `gfx1251*` and `gfx13*` tests under
+  `test/MC/AMDGPU` (source of GcnShaderIsa.Gfx125Gfx13.md).
+
+AMD "Vega" Instruction Set Architecture reference guide (GFX9), read in the HTML rendering of AMD's ROCm documentation
+(`cgmb-rocm-docs.readthedocs.io`, GCN_ISA_Manuals): only the "LDS Direct Reads" section (M0 layout of LDS_DIRECT, 5.1), marked
+"(Vega ISA)". Its DS_SWIZZLE_B32 entry gives no decoding of the FFT and rotate modes. The other ISA manuals (PDFs) could not be
+fetched from this environment. Where no source explains a value, this document says so.
 
 ## 3. Hardware overview
 
@@ -187,9 +263,25 @@ Scalar operand fields are 7 bits (destinations) or 8 bits (sources); vector sour
 | 251 | VCCZ | |
 | 252 | EXECZ | |
 | 253 | SCC | |
-| 254 | LDS_DIRECT | GFX7 to GFX9 per the Linux enum headers (ACO does not use it; GFX11+ has the LDSDIR format instead; GFX10 not confirmed) |
+| 254 | LDS_DIRECT: reads one 32-bit value from LDS at an address taken from M0 | GFX6 to GFX10.3 except GFX90A (LLVM); src0 only, not with SDWA or the reversed-operand opcodes; ACO does not use it; GFX11+ has the LDSDIR format instead |
 | 255 | literal constant: a 32-bit dword follows the instruction | |
 | 256-511 | v0-v255 | |
+
+LDS_DIRECT (LLVM `docs/AMDGPUOperandSyntax.md`, `AsmParser/AMDGPUAsmParser.cpp`; the GFX10 encoding 0xFE is in the MC test
+`gfx11_asm_operands.s`): the assembler accepts it on GFX6 to GFX10.3, rejects it on GFX90A and GFX11+, and only in the src0 slot
+of a VOP1/VOP2/VOPC/VOP3 instruction without SDWA and without a "rev" opcode (v_subrev, v_lshlrev and similar). The read takes
+its address and type from M0 (AMD "Vega" Shader ISA, chapter "Data Share Operations", section "LDS Direct Reads"; not in Mesa,
+Linux or LLVM):
+
+| M0 bits | Field |
+|---|---|
+| 15:0 | LDS byte address |
+| 18:16 | data type: 0 unsigned byte, 1 unsigned short, 2 dword, 3 unused, 4 signed byte, 5 signed short (6, 7 not listed) |
+| 31:19 | zero |
+
+The byte and short types are zero- or sign-extended to the 32-bit operand. On GFX9 an SALU write of M0 needs one wait state
+before an instruction that reads LDS_DIRECT (LLVM `GCNHazardRecognizer.cpp`, `hasReadM0LdsDirectHazard`). The manual read was the
+GFX9 one; that GFX6-8 and GFX10 use the same M0 layout is assumed from the shared operand number (unverified).
 
 A literal is one extra dword after the instruction (after the DPP/SDWA dword when present). Before GFX10 VOP3 and VOP3P could not
 take a literal; GFX10 and later allow one literal per instruction in every VALU format. ACO uses only a single literal per
@@ -227,10 +319,13 @@ Fields are given as bit positions in the dword; "w0" is the first dword, "w1" th
 | GFX6, GFX7 (SMRD, one dword) | [31:27]=0b11000, op [26:22], sdst [21:15], sbase/2 [14:9], imm [8], offset [7:0]. With imm=1, offset is in dwords (8 bits); with imm=0 it is an SGPR number, or 255 with a literal byte offset divided by 4 following (GFX7 only, used for offsets of 1024 bytes and more). |
 | GFX8, GFX9 | w0: [31:26]=0b110000, op [25:18], imm [17], glc [16], soe [14] (GFX9: both an SGPR and an immediate offset), sdata [12:6], sbase/2 [5:0]. w1: offset [19:0] (byte offset if imm=1, else an SGPR number), soffset [31:25] when soe=1. |
 | GFX10, GFX11 | w0: [31:26]=0b111101, op [25:18], glc [16] (GFX11: [14]), dlc [14] (GFX11: [13]), sdata [12:6], sbase/2 [5:0]. w1: offset [20:0] signed byte offset, soffset [31:25] (NULL for none). |
-| GFX12 | w0: [31:26]=0b111101, cpol [25:21], op [20:13], sdata [12:6], sbase/2 [5:0]. w1: offset [23:0] signed, soffset [31:25]. |
+| GFX12 | w0: [31:26]=0b111101, th [24:23], scope [22:21], nv [20], op [18:13] (6 bits), sdata [12:6], sbase/2 [5:0]. w1: soffset [31:25], scale_offset [24] (GFX12.5 and GFX13), offset [23:0] signed. GFX13 renumbers the opcodes (5.9.2). |
 
-Note on GFX12 SMEM: ACO places the cache policy (scope | th << 2, 5 bits) at bit 21 and the opcode at bit 13; the field widths
-follow from those positions (unverified against an ISA manual).
+GFX12 SMEM fields (LLVM `SMInstructions.td`, `SMEM_Real_gfx12` and `SMEM_Real_Load_gfx12`): the opcode is 6 bits at [18:13]; the
+cache policy is scope at [22:21] and only the two low th bits at [24:23] (bit 25 and bits 19 are not assigned). ACO writes
+`scope | th << 2` at bit 21 and the opcode at bit 13, which lands on the same bits because every SMEM opcode is below 64 and SMEM
+never uses th bit 2. Bit 20 (nv, non-volatile) and w1 bit 24 (scaled offset) are set only by LLVM, for GFX12.5 and GFX13 (section 5.9). The s_prefetch_*
+instructions (GFX12) use only 5 bits of sdata, at [10:6], to hold a prefetch length.
 
 Maximum immediate offsets that ACO accepts: GFX6 0x3ff dwords, GFX7 any 32-bit value (through the literal), GFX8 to GFX11 0xfffff
 bytes, GFX12 0x7fffff bytes. sbase must be an even SGPR pair holding a 64-bit address or a 128-bit buffer descriptor
@@ -247,7 +342,7 @@ bytes, GFX12 0x7fffff bytes. sbase must be an even SGPR pair holding a 64-bit ad
 | VOP3 (GFX8, GFX9) | w0: [31:26]=0b110100, op [25:16], clamp [15], opsel [14:11] (GFX9), abs [10:8], vdst [7:0]. w1 as above. |
 | VOP3 (GFX10+) | w0: [31:26]=0b110101, op [25:16], clamp [15], opsel [14:11], abs [10:8], vdst [7:0]. w1 as above. Unused sources are encoded as inline 0 (128). |
 | VOP3P (GFX9) | w0: [31:23]=0b110100111, op [22:16], clamp [15], opsel_hi[2] [14], opsel [13:11], neg_hi [10:8], vdst [7:0]. w1: neg_lo [31:29], opsel_hi[1:0] [28:27], src2, src1, src0. |
-| VOP3P (GFX10+) | w0: [31:26]=0b110011, op from bit 16 (7 bits in ACO's tables, so [22:16]; bits 25:23 left 0), rest as GFX9. |
+| VOP3P (GFX10+) | w0: [31:24]=0b11001100, op [23:16] (8 bits), rest as GFX9 (LLVM `VOP3Pe_gfx10`). ACO writes 0b110011 at [31:26] and a 7-bit opcode at bit 16, which gives the same bits since its opcodes are below 128 (the VINTERP sub-encoding 0b11001101 uses bit 24). |
 | VOPD (GFX11+) | w0: [31:26]=0b110010, opX [25:22], opY [21:17], vsrcX1 [16:9], srcX0 [8:0]. w1: vdstX [31:24], vdstY>>1 [23:17], vsrcY1 [16:9], srcY0 [8:0]. |
 
 VOP3 with a scalar second result (v_add_co_u32, v_div_scale, v_cmp in VOP3 form) puts the SGPR destination in w0 [14:8] instead of
@@ -261,15 +356,38 @@ other than VCC, or a VGPR above 127 in true16 mode), the VOP3 opcode is:
 | VOPC | op + 0 | op + 0 | op + 0 |
 | VOP2 | op + 0x100 | op + 0x100 | op + 0x100 |
 | VOP1 | op + 0x180 | op + 0x140 | op + 0x180 |
-| VINTRP (32-bit v_interp_p1/p2/mov, GFX8 to GFX10.3) | - | op + 0x270 | op + 0x270 (ACO; GFX10 value unverified) |
+| VINTRP (32-bit v_interp_p1/p2/mov, GFX8 to GFX10.3) | - | op + 0x270 | op + 0x200 (LLVM); ACO uses op + 0x270 |
 
 The 16-bit interpolation instructions (v_interp_p1ll_f16, v_interp_p1lv_f16, v_interp_p2_f16, v_interp_p2_legacy_f16) have no
 VINTRP form: they are VOP3-only with their own opcodes (for example 0x274 on GFX8/9 and 0x342 on GFX10 for v_interp_p1ll_f16; see
 GcnShaderIsa.Opcodes.md). The GFX9 value of the offset is confirmed by SQ_V_INTRP_OFFSET (0x270) in Linux vega10_enum.h.
 
-VOPD dual issue (GFX11+, wave32 only) combines two independent VALU operations into one instruction. The Y half's destination must
-have the opposite parity of the X half's (the field stores vdstY >> 1 and the hardware supplies the low bit); the two halves must
-not use the same VGPR bank for their sources (unverified rule details; ACO's scheduler enforces them).
+The GFX10 VOP3 forms of the three 32-bit VINTRP instructions disagree between the two compilers. LLVM (`VOP3Instructions.td`,
+`VOP3Interp_Real_gfx10`; MC test `gfx10_asm_vop3.s`) gives v_interp_p1_f32, v_interp_p2_f32 and v_interp_mov_f32 the VOP3
+opcodes 0x200, 0x201 and 0x202. ACO's assembler (`emit_vop3_instruction`) adds 0x270, the GFX8/9 offset, on every generation.
+The VOP3 form is only emitted when a modifier the VINTRP format lacks is needed. This document follows LLVM, whose encodings are
+checked by its MC tests; which value the hardware accepts is in the "Needs a hardware test" list (section 19).
+
+VOPD dual issue (GFX11+, wave32 only) combines two independent VALU operations into one instruction (opX from the 16 VOPD X
+opcodes, opY from the 32 Y opcodes; some operations exist only as Y). Mesa's scheduler (`compiler/aco_scheduler_ilp.cpp`) and LLVM
+(`GCNVOPDUtils.cpp`, `Utils/AMDGPUBaseInfo.cpp` `getVOPDInstInfo`/`hasInvalidOperand`) apply the same rules, with "bank" meaning
+the VGPR number modulo 4:
+
+1. vdstX and vdstY must have opposite parity (one even, one odd): the field stores vdstY >> 1 and the hardware supplies the low
+   bit as the inverse of vdstX's. The halves must not write the same register.
+2. src0 of X and src0 of Y must be in different banks; likewise vsrc1 of X and vsrc1 of Y. The third source (the accumulator of
+   v_fmac_f32 and v_dot2acc_f32_f16) must have opposite parity in the two halves. For a 64-bit operand both of its registers
+   are checked.
+3. GFX11.0 and GFX11.5 only (LLVM feature `VOPDInterlockHazard`, set for gfx1100 to gfx1153 and not for gfx1170): the two src0
+   operands, and the two vsrc1 operands, must also have opposite parity, not only different banks; LLVM's feature description
+   gives the reason: with distinct VGPRs of equal parity the forwarding from the VOPD destination buffer loses its interlock. Mesa applies the same rule up to GFX11.5.
+4. GFX11.7 and GFX12: when both halves are v_mov_b32, the Y source is read through the src2 port and the source checks are
+   skipped. GFX12 only: the same VGPR may feed the same port of both halves (it is read once) if both read it at the same size;
+   Mesa does not allow this for v_dot2acc.
+5. At most one literal for the pair, shared by both halves (both must use the same value); each half may read at most one SGPR or
+   one literal, not both, and the pair may read at most two different scalar values (VCC read by v_cndmask counts).
+6. No DPP, SDWA, opsel, clamp, omod, abs or neg (GFX12.5 and GFX13 add a three-dword VOPD3 with neg, section 5.9.4).
+7. A commutable X or Y operation may swap its sources to satisfy rule 2; both compilers try that.
 
 #### 5.2.4 DPP, SDWA and DPP8 extension dwords
 
@@ -308,9 +426,19 @@ bound_ctrl = 1 makes reads from invalid or disabled lanes return 0. row_mask/ban
 4-lane banks.
 
 ds_swizzle_b32 (DS format, exchanges data between lanes without touching LDS) takes its pattern in offset0/offset1 as one 16-bit
-value. ACO builds two kinds: bit mode `and_mask | or_mask << 5 | xor_mask << 10` (bit 15 clear) over each 32-lane group, and
-rotate mode `mask | delta << 5 | 0xC000` (ACO uses it on GFX10+). Mesa's README-ISA.md notes that the rotate and FFT modes
-first documented for GFX9 already work on GFX8; the FFT mode's encoding is not in the sources (unverified).
+value. The modes, as LLVM encodes them (`SIDefines.h` namespace Swizzle, `AsmParser/AMDGPUAsmParser.cpp`; ACO builds the first
+two):
+
+| offset[15:12] | Mode | Remaining fields |
+|---|---|---|
+| 0xxx (bit 15 clear) | bit mode over each 32-lane group: lane reads lane ((own & and_mask) \| or_mask) ^ xor_mask | and_mask [4:0], or_mask [9:5], xor_mask [14:10] |
+| 1000 (0x8000 \| ...) | quad permute (GFX6+): lane i of each quad reads lane perm[2i+1:2i] | perm [7:0] |
+| 1100 (0xC000 \| ...) | rotate within groups (GFX9+ in LLVM; ACO uses it on GFX10+): direction [10] (0 left, 1 right), rotate amount [9:5] | ACO names the low bits `mask` [4:0] and LLVM leaves them 0 |
+| 1110 (0xE000 \| ...) | FFT (GFX9+): swizzle value [4:0], any of 0 to 31 | |
+
+LLVM's broadcast, swap and reverse spellings are bit-mode patterns. Mesa's README-ISA.md notes that the rotate and FFT modes first
+documented for GFX9 already work on GFX8 (LLVM's assembler rejects them there). Which lanes each FFT value pairs is defined only by
+pseudo-code in AMD's GFX9 ISA manual, which was not available (section 19).
 
 #### 5.2.5 Interpolation and LDS-direct formats
 
@@ -344,7 +472,7 @@ MUBUF (GFX6 to GFX11), two dwords:
 | Field | GFX6/7 | GFX8/9 | GFX10/10.3 | GFX11 |
 |---|---|---|---|---|
 | prefix | w0 [31:26]=0b111000 | same | same | same |
-| op | w0 [24:18] | w0 [24:18] | w0 [25:18] (bit 25 used by GFX10 opcodes, unverified) | w0 [25:18] |
+| op | w0 [24:18] | w0 [24:18] | w0 [24:18] and opcode bit 7 at w0 [25] (LLVM `MUBUF_Real_gfx10`) | w0 [25:18] |
 | slc | w1 [22] | w0 [17] | w1 [22] | w0 [12] |
 | lds | w0 [16] | w0 [16] | w0 [16] | w0 [16] |
 | addr64 | w0 [15] | - | - | - |
@@ -377,11 +505,14 @@ offset, soffset, srsrc, vdata and vaddr are at the MUBUF positions.
 
 GFX12 VBUFFER (three dwords, both untyped and typed):
 
-- w0: [31:26]=0b110001, tfe [22], op from bit 14 (untyped opcodes up to 8 bits, [21:14]), soffset [6:0] (NULL = none). Typed
-  (MTBUF) opcodes are 4 bits at [17:14] and ACO also sets bit 21, so the typed opcodes occupy their own range of the opcode field.
-- w1: idxen [31], offen [30], format [29:23] (typed; untyped forms are encoded with format = 1, ACO sets bit 23), cpol [22:18],
-  rsrc [17:9] (the SGPR number itself, not divided by 4; width inferred from the cpol position), vdata [7:0].
+- w0: [31:26]=0b110001, tfe [22], op [21:14] (8 bits), nv [7] (GFX12.5, GFX13), cache fill size [9:8] (GFX13), soffset [6:0] (NULL = none). Typed (MTBUF) opcodes are
+  4 bits encoded as 0b1000xxxx, that is op | 0x80, which is why ACO sets bit 21.
+- w1: idxen [31], offen [30], format [29:23] (typed; untyped forms are encoded with format = 1, ACO sets bit 23), th [22:20],
+  scope [19:18], rsrc [17:9] (9 bits, the SGPR number itself, not divided by 4), vdata [7:0]. Atomics that return a value always
+  have th bit 0 set.
 - w2: offset [31:8] (24-bit unsigned), vaddr [7:0].
+
+(LLVM `BUFInstructions.td`, `VBUFFER_Real` and `VBUFFER_MTBUF_Real`; ACO's 5-bit cpol at w1 [22:18] is the same scope and th.)
 
 #### 5.2.8 Image formats (MIMG, VIMAGE, VSAMPLE)
 
@@ -469,8 +600,16 @@ row_en [13] (GFX11+), target [9:4], en [3:0] (channel mask). w1: vsrc3 [31:24], 
 ### 5.3 Inline constants and modifiers
 
 - Integer inline constants (5.1) are sign- or zero-extended to the operand size. Float inline constants are in the operand's
-  float format; for 16-bit operands the 16-bit encodings are used (0x3800 for 0.5 and so on), and for packed 16-bit math (VOP3P)
-  GFX9 and GFX10 apply the same constant to both halves (unverified for GFX11+).
+  float format; for 16-bit operands the 16-bit encodings are used (0x3800 for 0.5 and so on).
+- Packed 16-bit math (VOP3P, GFX9+): an inline constant supplies one 32-bit value, and opsel/opsel_hi then pick the half that
+  each lane half reads. Integer constants are sign-extended to 32 bits (so -1 is 0xFFFFFFFF and both halves see -1, while 5 is
+  0x00000005 and the high half sees 0 unless opsel_hi selects the low half). Float constants of f16 instructions are the f16
+  value in [15:0] with 0 in [31:16]; 16-bit integer instructions given a float constant see its f32 bit pattern; bf16
+  instructions use the bf16 values (0.5 = 0x3F00, 1/(2*pi) = 0x3E22). To apply a constant to both halves, the instruction must
+  set opsel_hi so that the high half also reads bits [15:0]. The exception is the VOP2 v_pk_fmac_f16 on GFX11 and later, which
+  has no opsel and receives the f16 constant in both halves. (LLVM `Utils/AMDGPUBaseInfo.cpp` `getInlineEncodingV216` and
+  `isInlinableLiteralV2*`; Mesa `aco_ir.h` and `aco_optimizer.cpp` build packed constants the same way. An earlier version of
+  this document said GFX9/10 duplicate the constant into both halves; neither compiler does that.)
 - 1/(2*pi) is only an inline constant from GFX8 on.
 - abs and neg act on float operands only. omod multiplies the result by 2 (1), 4 (2) or 0.5 (3); omod and clamp are ignored by
   integer operations except where an instruction defines clamp as saturation.
@@ -494,7 +633,8 @@ normally NULL, plus an immediate count up to 63) and the separate SOPK forms s_w
 GFX12 replaces s_waitcnt with one SOPP instruction per counter (s_wait_loadcnt, s_wait_storecnt, s_wait_samplecnt,
 s_wait_bvhcnt, s_wait_expcnt, s_wait_dscnt, s_wait_kmcnt) and the combined s_wait_loadcnt_dscnt and s_wait_storecnt_dscnt, whose
 immediate is `(first << 8) | dscnt` with 0x3F meaning "no wait". Maximums: loadcnt/storecnt/samplecnt/dscnt 63, bvhcnt 7, expcnt 7,
-kmcnt 31.
+kmcnt 31. GFX12.5 and GFX13 change the set of counters (xcnt, asynccnt, tensorcnt; no expcnt, samplecnt or bvhcnt on
+GFX12.5): section 5.9.8.
 
 s_waitcnt_depctr (GFX10+, SOPP) waits for internal dependency counters that are not tied to memory. ACO's immediate layout:
 
@@ -531,21 +671,29 @@ The low bits of the s_sendmsg immediate select the message; M0 carries data for 
 | 2 | GS (legacy geometry shader: emit/cut); HS_TESSFACTOR on GFX11+ | GS: GFX6 to GFX10.3 |
 | 3 | GS_DONE; DEALLOC_VGPRS on GFX11+ | |
 | 4 | SAVE_WAVE | GFX8 to GFX10.3 |
-| 5 | STALL_WAVE_GEN | GFX9+ |
-| 6 | HALT_WAVES | GFX9+ |
-| 7 | ORDERED_PS_DONE | GFX9+ |
-| 8 | EARLY_PRIM_DEALLOC | GFX9, GFX10 |
+| 5 | STALL_WAVE_GEN | GFX9 to GFX11.x (LLVM; removed on GFX12) |
+| 6 | HALT_WAVES | GFX9 to GFX11.x (LLVM; removed on GFX12) |
+| 7 | ORDERED_PS_DONE | GFX9 to GFX10.3 (LLVM) |
+| 8 | EARLY_PRIM_DEALLOC | GFX9 to GFX10.3 |
 | 9 | GS_ALLOC_REQ (NGG: reserve output space) | GFX9+ |
 | 10 | GET_DOORBELL | GFX9 to GFX10.3 |
 | 11 | GET_DDID | GFX10, GFX10.3 |
-| 15 | SYSMSG (system messages; Linux vega10_enum.h SQ_MSG_SYSMSG, not used by ACO) | GFX9 |
+| 15 | SYSMSG (system messages; Linux vega10_enum.h SQ_MSG_SYSMSG, not used by ACO) | all (LLVM) |
+
+The message ID field is bits [3:0] before GFX11 and [7:0] from GFX11 on (LLVM `SIDefines.h` SendMsg). SYSMSG carries an
+operation in bits [6:4] (LLVM): 1 ECC_ERR_INTERRUPT, 2 REG_RD, 3 HOST_TRAP_ACK (GFX6 to GFX8 only), 4 TTRACE_PC.
 
 For GS messages the operation is in bits [5:4] (0 nop, 1 cut, 2 emit, 3 emit-cut) and the vertex stream in bits [9:8]; M0 holds the
 GS wave ID. GS_ALLOC_REQ takes M0 = vertex count [10:0] | primitive count << 12 ([22:12]). DEALLOC_VGPRS releases the wave's VGPRs
 early when it only has to wait for outstanding stores.
 
-s_sendmsg_rtn_b32/b64 (GFX11+, SOP1) returns a value into an SGPR: 0 doorbell, 1 DDID, 2 TMA, 3 REALTIME (a 64-bit constant-rate
-clock), 4 SAVE_WAVE, 5 TBA.
+s_sendmsg_rtn_b32/b64 (GFX11+, SOP1) returns a value into an SGPR. ACO numbers the messages 0 doorbell, 1 DDID, 2 TMA, 3 REALTIME
+(a 64-bit constant-rate clock), 4 SAVE_WAVE, 5 TBA; in the instruction's immediate they are 128 plus that number (LLVM
+`ID_RTN_*`: 128 to 133), and LLVM adds 134 TBA_TO_PC (GFX11+), 135 SE_AID_ID (GFX12+), 136 GET_CLUSTER_BARRIER_STATE and 152 SAVE_WAVE_HAS_TDM
+(GFX12.5+).
+
+s_wait_event (GFX11+, SOPP): bit 0 DONT_WAIT_EXPORT_READY on GFX11, bit 1 EXPORT_READY on GFX12 (LLVM `SIDefines.h` WaitEvent;
+the two generations have opposite senses, which is why ACO sets a different bit per generation).
 
 ### 5.6 Hardware registers (s_getreg_b32 / s_setreg_b32)
 
@@ -556,19 +704,36 @@ The SOPK immediate is `(size - 1) << 11 | offset << 6 | id`, so one instruction 
 | 1 | MODE | rounding, denormals, IEEE/DX10 clamp, exception enables |
 | 2 | STATUS | SCC, EXEC/VCC zero flags, priority, trap/halt state; GFX12 moves most fields to STATE_PRIV |
 | 3 | TRAPSTS | exception status (GFX6 to GFX11.5) |
-| 4 | HW_ID (wave, SIMD, CU, SH, SE, queue IDs); STATE_PRIV on GFX12 | ACO uses id 4 for HW_ID up to GFX11.x |
+| 4 | HW_ID (wave, SIMD, CU, SH, SE, queue IDs) on GFX6 to GFX9; HW_ID_LEGACY on GFX10.1 and GFX10.3; nothing defined on GFX11; STATE_PRIV on GFX12 | see below |
 | 5 | GPR_ALLOC | VGPR base/size, SGPR base/size |
 | 6 | LDS_ALLOC | LDS base and size |
 | 7 | IB_STS | outstanding counters |
 | 8-14 | PC_LO, PC_HI, INST_DW0, INST_DW1, IB_DBG0, IB_DBG1, FLUSH_IB | GFX9 (Linux vega10_enum.h; debugger use, not ACO) |
-| 15 | SH_MEM_BASES (read the flat aperture bases) | GFX9 (vega10_enum.h) |
-| 16, 17 | TBA_LO, TBA_HI | GFX9 (vega10_enum.h); 17 is EXCP_FLAG_PRIV on GFX12 |
-| 18, 19 | TMA_LO, TMA_HI (GFX9, GFX10; ACO reads 18 as "TMA") | 18 is EXCP_FLAG_USER and 19 TRAP_CTRL on GFX12 |
-| 20, 21 | FLAT_SCRATCH_LO/HI | GFX10+ (the scratch base for flat/scratch instructions) |
-| 23 | HW_ID | GFX12 |
-| 25 | POPS_PACKER: bit 0 POPS enabled, bits 2:1 packer ID | ACO writes it on GFX10/10.3; GFX9 has the packer in MODE bits 24/25 instead |
+| 10, 11, 12 | PERF_SNAPSHOT_DATA, PERF_SNAPSHOT_PC_LO, PERF_SNAPSHOT_PC_HI | GFX12 (LLVM) |
+| 15 | SH_MEM_BASES (read the flat aperture bases) | GFX9 to GFX11.x (vega10_enum.h; LLVM); PERF_SNAPSHOT_DATA1 on GFX12 |
+| 16, 17 | TBA_LO, TBA_HI | GFX9, GFX10 (vega10_enum.h; LLVM); 16 is PERF_SNAPSHOT_DATA2 and 17 EXCP_FLAG_PRIV on GFX12 |
+| 18, 19 | TMA_LO, TMA_HI (GFX9, GFX10; ACO reads 18 as "TMA") | PERF_SNAPSHOT_PC_LO/HI on GFX11 (LLVM); 18 is EXCP_FLAG_USER and 19 TRAP_CTRL on GFX12 |
+| 20, 21 | FLAT_SCRATCH_LO/HI | GFX10, GFX11 (the scratch base for flat/scratch instructions); named SCRATCH_BASE_LO/HI on GFX12 (LLVM). On GFX9.4 (MI300) 20 is XCC_ID and 21-24 SQ_PERF_SNAPSHOT_DATA, DATA1, PC_LO, PC_HI (LLVM) |
+| 22 | XNACK_MASK | GFX10.1 only (LLVM) |
+| 23 | HW_ID1: wave [4:0], SIMD [9:8], WGP [13:10], SA [16], SE [19:18] (Linux gc_10_1_0_sh_mask.h) | GFX10+ |
+| 24 | HW_ID2: queue, pipe, ME (ME_ID at offset 8 per LLVM), state, workgroup and VM IDs | GFX10+ |
+| 25 | POPS_PACKER: bit 0 POPS enabled, bits 2:1 packer ID | ACO writes it on GFX10/10.3 (the GFX11 headers still define it); GFX9 has the packer in MODE bits 24/25 instead |
+| 26 | SCHED_MODE | GFX12 (LLVM); the GFX11 headers also define it (index 0x11a) |
+| 28 | IB_STS2 | GFX11 headers (index 0x11c); LLVM accepts it from GFX12.5 on |
+| 27 | PERF_SNAPSHOT_DATA | GFX11 (LLVM) |
 | 29 | SHADER_CYCLES (ACO reads 20 bits on GFX10.3/GFX11, all 32 bits as the low word on GFX12) | GFX10.3+ |
 | 30 | SHADER_CYCLES_HI (high word of the 64-bit cycle counter) | ACO uses it on GFX12: reads HI, LO, HI and uses LO = 0 when the two HI reads differ |
+| 31, 32 | DVGPR_ALLOC_LO/HI (dynamic VGPR allocation) | GFX12 (LLVM) |
+| 33, 34 | XNACK_STATE_PRIV, XNACK_MASK | GFX12.5+ (LLVM; section 5.9.7) |
+
+On GFX12.5 MODE also holds the VGPR MSBs [19:12], REPLAY_MODE [25] and FLAT_SCRATCH_IS_NV [26] (section 5.9.5).
+
+Register 4 on GFX10 and GFX11: ACO's trap handler reads id 4 as "HW_ID" on every generation before GFX12, and LLVM's assembler
+names id 4 HW_ID only before GFX10 (on GFX10 its name HW_REG_HW_ID means 23). The Linux register headers define index 4 as
+SQ_WAVE_HW_ID_LEGACY (the GFX9 field layout: wave [3:0] with its fifth bit at [15], SIMD [5:4], pipe [7:6], CU [11:8], SH [12], SE [14:13],
+TG [19:16], VM [23:20], queue [26:24], state [29:27], ME [31:30]) on GFX10.1 and GFX10.3 (`gc_10_1_0` and `gc_10_3_0` headers,
+index 0x104); the GFX11 headers define no register at index 4, and GFX12 puts STATE_PRIV there. What a read of id 4 returns on
+GFX11 is in the "Needs a hardware test" list.
 
 MODE fields (GFX6 to GFX11.x layout):
 
@@ -580,9 +745,14 @@ MODE fields (GFX6 to GFX11.x layout):
 | 7:6 | denormal mode for f16/f64 | same |
 | 8 | DX10_CLAMP | NaN clamps to 0 |
 | 9 | IEEE | IEEE-754 NaN handling for min/max |
+| 10 | LOD_CLAMP | (LLVM) |
+| 11 | DEBUG | debug mode (LLVM) |
+| 12-18 | EXCP_EN | trap on: 12 invalid, 13 input denormal, 14 divide by zero, 15 overflow, 16 underflow, 17 inexact, 18 integer divide by zero (LLVM) |
 | 23 | FP16_OVFL | f16 overflow clamps to max finite instead of infinity (GFX9+) |
 | 24, 25 | POPS packer (GFX9) | |
+| 27 | GPR_IDX_EN | s_set_gpr_idx mode active (GFX8/9; LLVM) |
 | 28 | VSKIP | skip vector instructions (debugging aid) |
+| 31:29 | CSP | call-stack pointer of s_cbranch_fork/join (LLVM) |
 
 The same 8-bit round/denorm value is the FLOAT_MODE field of SPI_SHADER_PGM_RSRC1_* (bits 19:12), which sets MODE at wave launch.
 From GFX10 on the shader changes it with s_round_mode (immediate = the 4 rounding bits) and s_denorm_mode (the 4 denormal bits)
@@ -611,8 +781,322 @@ GFX12).
 GFX12 replaces them with one cpol field: scope [1:0] (0 CU, 1 shader engine, 2 device, 3 system) and temporal hint th [4:2]. For
 loads th is 0 regular, 1 non-temporal, 2 high-temporal, 3 last-use, 4-6 combinations of those for the near and far caches; for
 stores 0 regular, 1 non-temporal, 2 high-temporal, 3 high-temporal and keep the line dirty, 4-7 combinations; for atomics bit 0
-means "return the old value", bit 1 non-temporal and bit 2 deferred scope (unverified meaning of bit 2).
+means "return the old value", bit 1 non-temporal and bit 2 "cascade".
+
+The full th table (LLVM `SIDefines.h` CPol; for the combined values the first policy applies to the CU and shader-engine caches,
+the second to the MALL):
+
+| th | Loads | Stores | Atomics (bit field) |
+|---|---|---|---|
+| 0 | RT: regular | RT: regular | bit 0: return the old value |
+| 1 | NT: non-temporal | NT: non-temporal | bit 1: non-temporal |
+| 2 | HT: high-temporal | HT: high-temporal | bit 2: cascade (LLVM gives only the name, contrasted with a regular atomic) |
+| 3 | LU: last use | WB: regular in CU/SE, high-temporal with write-back in the MALL | |
+| 4 | NT_RT: non-temporal CU/SE, regular MALL | NT_RT | |
+| 5 | RT_NT: regular CU/SE, non-temporal MALL | RT_NT | |
+| 6 | NT_HT: non-temporal CU/SE, high-temporal MALL | NT_HT | |
+| 7 | reserved for loads | NT_WB: non-temporal CU/SE, high-temporal with write-back in the MALL | |
+
+th = 3 together with scope 3 (system) means bypass (LLVM `TH_BYPASS`). The cpol operand in LLVM also has nv (non-volatile, bit
+5 of its internal value; GFX12.5 and GFX13) and a cache fill size (bits 7-8; GFX13 only); neither exists on GFX12.0. See section
+5.9.2 for both and for the GFX12.5 prefetch th values.
 On GFX6, 8- and 16-bit stores need glc set (a hardware quirk Mesa works around).
+
+### 5.8 CDNA matrix instructions and accumulation registers (MI100 to MI350)
+
+Mesa has no compiler for the compute-only CDNA cores, so this section comes from LLVM (`VOPInstructions.td` `VOP3Pe_MAI` and
+`VOP3PXe`, `VOP3PInstructions.td`, `GCNHazardRecognizer.cpp`, `docs/AMDGPUUsage.md`, `docs/AMDGPUModifierSyntax.md`). The
+cores keep the GFX9 encodings of section 5.2 and add:
+
+- **Accumulation VGPRs (AGPRs, a0-a255)**, written by matrix instructions and moved with v_accvgpr_read_b32 (AGPR to VGPR) and
+  v_accvgpr_write_b32 (VGPR or inline constant to AGPR). On gfx908 (MI100) they are a separate file of 256 per lane besides the
+  256 VGPRs, and only those two instructions and the matrix instructions reach them. From gfx90a (MI200) on VGPRs and AGPRs share
+  one unified file of 512 per lane: COMPUTE_PGM_RSRC3 ACCUM_OFFSET [5:0] gives the first AGPR in units of 4 (value + 1) * 4, the
+  VGPR count in RSRC1 covers both (granule 8: `align(arch_vgprs, 4) + acc_vgprs`), and memory instructions can load and store
+  AGPRs directly through an acc bit: MUBUF/MTBUF/FLAT/GLOBAL/SCRATCH w1 [23] (MUBUF tfe and FLAT nv on the other GFX9 chips), DS
+  w0 [25].
+- **The VOP3P-MAI encoding**, two dwords: w0 [31:23] = 0b110100111 (the VOP3P prefix), op [22:16] (7 bits), acc_cd [15] (the
+  destination and src2 are AGPRs), abid [14:11], cbsz [10:8], vdst [7:0]; w1 blgp [31:29], acc(src1) [28], acc(src0) [27], src2
+  [26:18], src1 [17:9], src0 [8:0]. cbsz (0-7) is the A broadcast size, abid (0-15) the A broadcast source and blgp (0-7) the B lane
+  group pattern (ranges from LLVM). Their effect, from AMD's "AMD matrix cores" lab notes (GPUOpen / ROCm blog; not in
+  LLVM, Mesa or Linux): for instructions whose A operand holds several blocks, the blocks form groups of 2^cbsz and every
+  block of a group receives the A values of the group's block number abid (cbsz = 2, abid = 1: block 1 feeds blocks 0-3,
+  block 5 feeds 4-7, ...); cbsz = 0 means no broadcast. blgp moves the B operand between lanes of the wave64 before the
+  multiply: 0 none; 1 lanes 32-63 take the data of lanes 0-31; 2 lanes 0-31 take the data of lanes 32-63; 3 every lane L
+  takes the data of lane (L + 16) mod 64; 4, 5, 6, 7 all four 16-lane groups take the data of group 0, 1, 2 or 3
+  respectively. For the gfx950 f8f6f4 instructions cbsz and blgp instead select the A and B number
+  formats (GcnShaderIsa.CdnaMatrix.md).
+- **SMFMAC** (sparse matrix multiply, gfx942+): the same encoding, with src2 holding the VGPR of the sparsity index and the
+  accumulator being the destination itself.
+- **gfx950 scaled MFMA** (VOP3PX, four dwords): a v_mfma_ld_scale_b32 dword pair (VOP3P opcode 0x2c, w0 [31:16] = 0xD3AC, scale
+  sources at w1 [8:0] and [17:9], their opsel at w0 [12:11] and opsel_hi at w1 [28:27]) followed by the MFMA pair with abid = 1.
+- **Packed f32 VALU** (gfx90a+, VOP3P): v_pk_fma_f32 0x30, v_pk_mul_f32 0x31, v_pk_add_f32 0x32, v_pk_mov_b32 0x33.
+
+The opcode list with the targets of each instruction and the scheduling variant LLVM assigns it is in
+[GcnShaderIsa.CdnaMatrix.md](GcnShaderIsa.CdnaMatrix.md) (87 rows). A matrix instruction that writes registers another
+instruction reads needs independent instructions or s_nop in between; the hardware does not interlock. Wait states LLVM inserts
+(`GCNHazardRecognizer.cpp`; "N" is the pass count from the companion's variant column):
+
+| Writer | Reader | gfx908 | gfx90a | gfx942 / gfx950 |
+|---|---|---|---|---|
+| VALU writes EXEC | MFMA or v_accvgpr_write | 4 | 4 | 4 |
+| VALU writes a VGPR | MFMA reads it | 2 | 2 | 2 |
+| MFMA (4x4 / 16x16 / 32x32) | v_accvgpr_read of its result | 4 / 10 / 18 | - | - |
+| MFMA (4x4 / 16x16 / 32x32) | v_accvgpr_write overwriting its result | 1 / 7 / 15 | - | - |
+| v_accvgpr_write | MFMA srcC / srcA,B / v_accvgpr_read | 1 / 3 / 3 | - | - |
+| MFMA reads srcC (4x4 / 16x16 / 32x32) | v_accvgpr_write to that srcC | 0 / 5 / 13 | - | - |
+| non-DGEMM MFMA (4x4 / 16x16 / 32x32) | MFMA or SMFMAC srcC overlapping its result | - | 2 / 8 / 16 | XDL writer: N + 1 (gfx950: N + 2); non-XDL writer: N |
+| same | DGEMM srcC overlapping its result | - | 3 / 9 / 17 | XDL writer: N + 1 (gfx950: N + 2 unless N = 2) |
+| same | srcA or srcB overlapping its result | - | 5 / 11 / 19 | XDL writer: N + 3 (gfx950: N + 4 unless N = 2); non-XDL writer: N + 2 |
+| same | VALU, VMEM, LDS or export reading its result | - | 5 / 11 / 19 | XDL writer: N + 3 (gfx950: N + 4 unless N = 2); non-XDL writer: N + 2 |
+| DGEMM 16x16x4 f64 | MFMA srcC / srcA,B | - | 9 / 11 | gfx942 9 / 11, gfx950 17 / 19 |
+| DGEMM 4x4x4 f64 | MFMA srcC / srcA,B | - | 4 / 6 | 4 / 6 |
+| DGEMM 4x4 / 16x16 | VMEM, LDS or export reading its result | - | 9 / 18 | 9 / 18 |
+| DGEMM 4x4 / 16x16 | VALU reading its result | - | 6 / 11 | 6 / 11 (gfx950 16x16: 19) |
+| any DGEMM | v_fma_f64 / v_fmac_f64 | - | 2 | 2 |
+| non-DGEMM MFMA (4x4 / 16x16 / 32x32) | VALU or memory instruction writing a VGPR the MFMA writes (WAW) | - | 5 / 11 / 19 | XDL writer: N + 3 (gfx950: N + 4 unless N = 2); non-XDL writer: N + 2 |
+| DGEMM 4x4 / 16x16 | VALU or memory instruction writing a VGPR it writes (WAW) | - | 6 / 11 | 6 / 11 |
+| non-DGEMM MFMA reading srcC (4x4 / 16x16 / 32x32) | VALU or memory instruction overwriting that srcC (WAR) | - | 1 / 7 / 15 | XDL reader only: 2 passes 1, 4 passes 3, 8 passes 7, 16 passes 15 |
+
+"XDL" and "non-XDL" follow LLVM's split of the matrix instructions (the companion's variant column); LLVM's own name for the
+non-XDL single-precision ones is SMFMA, not to be confused with SMFMAC.
+
+gfx90a also has a hardware bug: with a DGEMM between a VALU write and a VMEM read of the same VGPR, the SQ does not insert the two
+wait states it should, so LLVM adds them (`DMFMABetweenVALUWriteVMEMRead`).
+
+### 5.9 GFX12.5 (gfx1250) and GFX13 (gfx1310) encodings
+
+Everything in this section is from LLVM (the files listed in section 2), checked against its assembler tests, because Mesa's ACO
+does not yet emit code for either level. The opcode of every instruction is in
+[GcnShaderIsa.Gfx125Gfx13.md](GcnShaderIsa.Gfx125Gfx13.md), beside GFX12, with LLVM's feature matrix for the three. Both levels
+start from the GFX12 encoding of section 5.2: the same format prefixes, the same operand numbers of section 5.1 and the same
+GFX12 cpol (scope and th) of section 5.7. In LLVM, GFX13 includes the GFX12.5 instruction feature (`FeatureGFX1250Insts`), so
+an instruction gated on "GFX12.5 or later" is also on GFX13 unless a narrower feature removes it.
+
+#### 5.9.1 What each level has and lacks
+
+| Area | GFX12 | GFX12.5 (gfx1250) | GFX13 (gfx1310) |
+|---|---|---|---|
+| Wave size | 32 or 64 | 32 only | 32 or 64 |
+| WGP mode / CU mode | both | CU mode only: LLVM gives it no `SupportsWGP` and sets `CuMode`, although LLVM's memory model still calls the unit a WGP with one WGP cache | both |
+| Architectural VGPRs per wave (LLVM) | 256 | 1024 in wave32 (512 in wave64 by the same rule), reached through the VGPR MSBs (5.9.5) | 256 |
+| VGPR granule in wave32, allocation / RSRC1 encoding (LLVM) | 24 / 8 (1536-VGPR file) | 16 / 16 | 16 / 8 |
+| LDS per workgroup (LLVM) | 64 KiB | 320 KiB, 64 banks | 192 KiB, 32 banks |
+| LDS size unit in the kernel descriptor | 128 dwords (512 bytes) | 512 dwords (2 KiB) | 256 dwords (1 KiB) |
+| Graphics: exports, image and sampler instructions, typed buffers (MTBUF), formatted buffer loads, NSA image addresses | yes | none of them (compute only) | yes |
+| Ray tracing (image_bvh*, dual and BVH8 intersect) | yes | no | no |
+| LDS parameter loads (ds_param_load, ds_direct_load) and VINTERP | yes | no | yes |
+| WMMA / SWMMAC | GFX12 set | a new set (larger shapes, f4/f6/f8, scaled WMMA in a four-dword VOP3PX2 form) | none: the assembler rejects every WMMA tested |
+| 64-bit literals (5.9.6) | no | yes | yes |
+| VOPD3 (5.9.4) | no | yes | yes |
+| Indexed resources (5.9.3) | no | no | yes |
+| Cache fill size (5.9.2) | no | no | yes |
+| scale_offset, nv in SMEM/VMEM | no | yes | yes |
+| XNACK (retry on page fault) | no | yes | no |
+| Buffer descriptor | 48-bit base, 32-bit NumRecords | 57-bit base, 45-bit NumRecords (4 dwords) | 45-bit NumRecords; a fifth dword holds the format (5.9.3) |
+| Workgroup clusters | no | yes | yes |
+| Tensor data mover (TDM), async LDS loads and stores | no | TDM, async loads and stores | async loads to LDS only (`AsyncLoadToLDSInsts`); the assembler still encodes s_wait_asynccnt and s_wait_tensorcnt |
+
+Sources for the rows: `GCNFeatures.td` (the feature matrix in the companion), `Utils/AMDGPUBaseInfo.cpp` (VGPR counts and granules),
+`docs/AMDGPUUsage.md` (LDS unit, buffer resource sizes, processor table), all LLVM; Mesa `aco_select_nir_intrinsics.cpp` and
+`aco_select_vs_prolog.cpp` for the five-dword GFX13 buffer descriptor.
+
+Buffer descriptor layout with the 45-bit NumRecords, as a 128-bit value (bit 0 = dword 0 bit 0):
+
+| Bits | GFX12.5 (LLVM `SIISelLowering.cpp`, buffer resource construction) | GFX13 (Mesa `registers/gfx13-rsrc.json`) |
+|---|---|---|
+| [47:0] | base address | base address (BASE_ADDRESS, BASE_ADDRESS_HI) |
+| [56:48] | base address bits 56:48 (57-bit base) | not named by Mesa |
+| [63:57] | NumRecords [6:0] | NUM_RECORDS_1 |
+| [95:64] | NumRecords [38:7] | NUM_RECORDS_2 |
+| [101:96] | NumRecords [44:39] | NUM_RECORDS_3 |
+| [107:102] | zero | WRITE_COMPRESS_ENABLE [102], COMPRESSION_EN [103], COMPRESSION_ACCESS_MODE [105:104] |
+| [123:108] | the 16-bit stride field (stride and its scale) | STRIDE [121:108], STRIDE_SCALE [123:122] |
+| [127:124] | the low four bits of the flags word passed to `llvm.amdgcn.make.buffer.rsrc` | SWIZZLE_ENABLE [124], OOB_SELECT [125], TYPE [127:126] (must be 0) |
+| dword 4 | - | format word (5.9.3) |
+
+LLVM does not name the four GFX12.5 flag bits; that they are the same SWIZZLE_ENABLE, OOB_SELECT and TYPE as on GFX13 is an
+inference from the matching positions (unverified).
+
+#### 5.9.2 Format layout changes
+
+Bit positions are given as dword w0, w1, w2 [high:low]. Only the differences from the GFX12 layouts of section 5.2 are listed.
+
+| Format | GFX12.5 | GFX13 |
+|---|---|---|
+| SMEM | as GFX12, with nv at w0 [20] and scale_offset at w1 [24] in use | as GFX12.5, but most opcodes are renumbered (s_load_b32 to s_load_b512 keep 0x00-0x04, s_load_b96 moves to 0x0e; s_buffer_load_b32 0x08 to b512 0x0c and b96 0x0d; the signed and unsigned 8/16-bit loads 0x30-0x37; s_dcache_inv 0x20; prefetches 0x22, 0x23, 0x2c-0x2e; s_atc_probe 0x26, s_atc_probe_buffer 0x27) |
+| VFLAT (flat, global, scratch) | as GFX12 (w0: 0b111011 in [31:26], seg [25:24], op [21:14], saddr [6:0]; w1: data [30:23], th [22:20], scope [19:18], sve [17], vdst [7:0]; w2: offset [31:8] signed, addr [7:0]), plus nv at w0 [7] and scale_offset at w1 [16] | as GFX12.5, plus cache fill size at w0 [9:8] |
+| VBUFFER | as GFX12; nv at w0 [7]; typed forms are absent | adds cache fill size at w0 [9:8]; the resource field may be an index (5.9.3) |
+| VIMAGE / VSAMPLE | absent | as GFX12, plus cache fill size at w0 [9:8]; the rsrc field (w1 [17:9]) may be an index (5.9.3) |
+| DS | as GFX12 (offset0 [7:0], offset1 [15:8], gds [17], op [25:18], prefix 0b110110 (0x36) in [31:26]) | same |
+| LDSDIR | absent | as GFX12 (prefix 0xce in [31:24], waitvsrc [23], op [21:20], waitvdst [19:16], attr [15:10], chan [9:8], vdst [7:0]) |
+| VINTERP | absent | as GFX12 (5-bit op at [20:16]) |
+| EXP | absent | as GFX12 |
+| VOP1/VOP2/VOPC/VOP3, SOP* | as GFX12; promotion VOP1 + 0x180, VOP2 + 0x100, VOPC + 0 | same rules; many opcodes renumbered |
+| VOPD | two-dword VOPD as GFX12; adds VOPD3 | same |
+| VOP3P | as GFX12 (8-bit op [23:16] under the 0xcc prefix); the new WMMA opcodes use the upper half, 0x80-0x88; adds the four-dword VOP3PX2 (below) | as GFX12, without WMMA |
+
+VOP3PX2 (GFX12.5 only, LLVM `VOP3PInstructions.td` `VOP3PX2e`) is a scaled WMMA written as one four-dword instruction: dwords
+0-1 are a VOP3P `v_wmma_ld_scale_paired_b32` (op 0x35) or `v_wmma_ld_scale16_paired_b64` (op 0x3a) that loads the scales, dwords
+2-3 the WMMA itself (op 0x33 for the 16x16x128 f8f6f4 shape, 0x88 for 32x16x128 f4). In dwords 0-1: prefix 0xcc [31:24], op
+[23:16], matrix A scale selector [11], A reuse [13], B reuse [14], matrix B scale format [9:8], scale_src0 [40:32], scale_src1
+[49:41], matrix B scale selector [59], matrix A scale format [62:61]. In dwords 2-3: vdst [71:64], neg_hi [74:72], matrix A
+format [77:75], matrix B format in bits [78], [124] and [123] (a three-bit value spread over those bits, 7 when the shape has
+no format field), clamp [79], op [87:80], prefix 0xcc [95:88], src0 [104:96], src1 [113:105], src2 [122:114], neg_lo [127:125].
+The CWSR trap handler of GC 12.1 (Linux `amdkfd/cwsr_trap_handler_gfx12.asm`) recognises a PC 8 bytes into such an instruction
+(dword 2 starting 0xcc33 or 0xcc88) and rewinds the PC to its start before resuming.
+
+Cache fill size (GFX13 only, cpol bits 7-8 inside LLVM, encoded at w0 [9:8]): how much is fetched into the cache on a miss, 0 =
+256 bytes (the default), 1 = 128 bytes, 2 = 64 bytes, 3 = 32 bytes. GFX13 has no 32-byte fetch and treats 3 as 64 bytes, and it
+honours the field only for loads and atomics (LLVM `docs/AMDGPUUsage.md`, `amdgpu.cfs` metadata). The scale_offset bit (LLVM
+cpol bit 9) tells the hardware to multiply the register offset by the access size; nv (cpol bit 5) marks the access
+non-volatile. For flat instructions on GFX12.5 the kernel descriptor's FLAT_SCRATCH_IS_NV bit (RSRC1 [27]) forces nv = 1 for the
+lanes whose flat address falls in scratch, so global and scratch accesses of one instruction can differ (LLVM).
+
+GFX12.5 also adds the TH values for prefetches (LLVM `SIDefines.h`): 0 RT speculative, 1 RT non-speculative, 2 HT speculative,
+3 HT non-speculative, 4 NT_RT speculative, 5 RT_NT speculative, 6 NT_HT speculative.
+
+#### 5.9.3 GFX13 indexed resources and the five-dword buffer descriptor
+
+On GFX13 (LLVM feature `IndexedResources`) the 9-bit resource field of VBUFFER (w1 [17:9]) and of VIMAGE/VSAMPLE (the rsrc field,
+w1 [17:9]) has a second meaning, written `rsrcidx(reg)` in LLVM's assembler:
+
+| Field value | Meaning |
+|---|---|
+| bit 8 = 0, bit 7 = 0, bits [6:0] = n | the descriptor is in SGPRs starting at s[n] (as on GFX12) |
+| bit 8 = 0, bit 7 = 1, bits [6:0] = n | the descriptor is selected by the 32-bit index in SGPR s[n] (uniform index) |
+| bit 8 = 1, bits [7:0] = n | the descriptor is selected by a per-lane index in VGPR v[n] (v0-v255) |
+
+Examples from the tests: `buffer_load_b32 v5, off, rsrcidx(s8)` puts 0x88 in the field and `rsrcidx(v8)` puts 0x108. The index
+register must be a single 32-bit scalar register (by its operand number, so `rsrcidx(vcc_lo)` is accepted too) or a VGPR. The
+non-indexed form keeps bits 8:7 zero. Typed buffer (tbuffer) instructions take the same indexed forms. The sampler field of VSAMPLE has no indexed form in LLVM. Which table the index
+selects from, and in what units, is not in LLVM, Mesa or Linux (see section 19).
+
+Mesa (`aco_select_nir_intrinsics.cpp`, `aco_select_vs_prolog.cpp`) shows that on GFX13 a buffer descriptor used for formatted
+access is five dwords: dwords 0-3 as before, dword 4 the format (SQ_BUF_RSRC_WORD4: DST_SEL_X..W and FORMAT [18:12], listed with
+the other GFX13 descriptor words in [Navi4x.Gfx13Registers.md](Navi4x.Gfx13Registers.md)). buffer_load_format and
+buffer_store_format take the four-dword descriptor in srsrc and the format dword in the soffset operand. Image-buffer descriptors are eight dwords with the format at
+dword 4; atomics use a plain four-dword descriptor. RADV's vertex-input prolog stores the format dwords of four vertex buffers
+together, then their four descriptors (80 bytes per group of four).
+
+#### 5.9.4 VOPD3
+
+A three-dword dual-issue form, GFX12.5 and GFX13 (LLVM `VOPDInstructions.td` `VOPD3e`):
+
+- w0: prefix 0xcf [31:24], opX [23:18] (6 bits), opY [17:12] (6 bits), src0X [8:0].
+- w1: vsrc2X [31:24], vsrc1X [23:16], negate modifiers [14:9] for src0X, vsrc1X, vsrc2X, src0Y, vsrc1Y, vsrc2Y in that order (bit 9
+  = src0X), src0Y [8:0]. Unused source fields are don't-care.
+- w2: vdstY [31:24], vsrc2Y [23:16] (or the bitop3 immediate for v_bitop2/bitop3 in the Y half), vsrc1Y [15:8], vdstX [7:0].
+
+Unlike the two-dword VOPD, vdstY is a full 8-bit register number and the destinations need no odd/even pairing; they must still
+not overlap. The X and Y opcode lists are separate tables in the companion. On GFX12.5 and GFX13 the two-dword VOPD loses
+v_dual_dot2acc_f32_f16 and v_dual_dot2acc_f32_bf16 and gains max_i32, min_i32, sub_nc_u32, lshrrev_b32 and ashrrev_i32 as Y
+operations; VOPD3 adds three-source operations
+(v_fma_f32 and others) and, on GFX12.5, 64-bit ones (v_fma_f64, v_add_f64, v_mul_f64, v_max_num_f64, v_min_num_f64). On GFX12.5,
+when VGPR MSBs are in use, the X and Y operand in the same position must have the same MSBs (LLVM `AMDGPUBaseInfo.cpp`).
+
+#### 5.9.5 GFX12.5 VGPR MSBs
+
+gfx1250 addresses 1024 VGPRs per wave32 lane, but operand fields stay 8 bits (v0-v255). The two high bits of each VGPR operand come
+from the MODE register (LLVM `SIDefines.h` `Hwreg`):
+
+| MODE bits | Field | Applies to |
+|---|---|---|
+| 13:12 | DST_VGPR_MSB | the destination (vdst, vdata of loads, DS vdst) |
+| 15:14 | SRC0_VGPR_MSB | src0 / DS addr / flat vaddr / buffer vaddr / image vaddr0 |
+| 17:16 | SRC1_VGPR_MSB | src1 / DS data0 / flat vdata / image vaddr1 |
+| 19:18 | SRC2_VGPR_MSB | src2 / DS data1 / image vaddr2 |
+| 25 | REPLAY_MODE | |
+| 26 | FLAT_SCRATCH_IS_NV | |
+
+The register number used is `MSB << 8 | field`, so the field value 0 with SRC0_VGPR_MSB = 1 names v256. Which operand of each
+format a slot covers is LLVM's `getVGPRLoweringOperandTables` (the table above; for buffer instructions the destination slot is
+vdata, for images it is vdata, and v_wmma_ld_scale* ignore the MSBs).
+
+s_set_vgpr_msb (SOPP 0x06, GFX12.5 only) sets the four fields from its immediate: bits [7:0] are the new value packed as src0
+[1:0], src1 [3:2], src2 [5:4], dst [7:6], and bits [15:8] carry the MSBs in force before the instruction, in the same packing.
+The compiler fills the upper byte (`AMDGPULowerVGPREncoding.cpp`), and the GC 12.1 trap handler reads it (Linux
+`amdkfd/cwsr_trap_handler_gfx12.asm`, `fixup_instruction`, built for GC 12.1 only): before returning from a trap and before
+saving the wave's context, it decodes the length of the VALU instruction at the saved PC (VOP1/VOP2/VOPC, VOP3/VOP3SD, VOP3P, VOPD, VOPD3, with 32- or 64-bit literals and DPP), and if
+the next dword is an s_set_vgpr_msb (upper half 0xbf86) it writes that instruction's bits [15:8] back into MODE [19:12] (dst
+from [15:14] to MODE [13:12], src0-src2 from [13:8] to MODE [19:14]), so the instruction being returned to runs with the MSBs it
+was compiled for (the hardware has evidently already applied the following s_set_vgpr_msb when the trap is taken; Linux states
+the fix-up, not the reason). A trap handler for GFX12.5 must do the same. When saving the context, the same handler moves MODE
+[17:12] (dst, src0, src1) into bits [30:25] of the saved PC high word and clears them so it can address v0-v255, and puts them
+back into the MODE value it writes to the save area, from which the restore path reloads MODE.
+
+Written through s_setreg on MODE, the same eight bits are rotated left by two (dst first): MODE [13:12] dst, [15:14] src0,
+[17:16] src1, [19:18] src2. s_set_vgpr_msb also waits for xcnt = 0: LLVM treats it as an implicit s_wait_xcnt 0 and deletes
+s_wait_xcnt instructions that follow it before the next memory instruction (`AMDGPULowerVGPREncoding.cpp`, `XCntIsZero`).
+
+LLVM's code generator keeps every MSB zero at function entry, before calls and branches, and at the start of every block that
+is not reached by falling through (its ABI expects zero MSBs on entry), and inserts an s_nop before s_set_vgpr_msb when it would directly follow an s_setreg of MODE, because gfx1250 drops it
+otherwise (`AMDGPULowerVGPREncoding.cpp`; the feature `SetregVGPRMSBFixup` also says such an s_setreg may clobber MODE [19:12]).
+
+#### 5.9.6 64-bit literals
+
+GFX12.5 and GFX13 (`Feature64BitLiterals`) accept a 64-bit literal operand in encodings that are not VOP3-like (SOP1, SOP2, SOPC,
+VOP1, VOP2, VOPC): source operand 254 means "a 64-bit literal follows the instruction" (two dwords, low first), while 255 keeps
+its meaning of a 32-bit literal. For a 64-bit floating-point operand the assembler uses 255 when the low 32 bits are zero (the
+32-bit literal supplies the high half, as on older chips) and 254 otherwise; for a 64-bit integer operand it uses 254 when the
+value is not representable as a sign- or zero-extended 32-bit value. Example: `s_mov_b64 s[2:3], 0x10abcdef12345678` is
+0xbe8201fe followed by 0x12345678 and 0x10abcdef (LLVM `AMDGPUMCCodeEmitter.cpp`, `gfx1250_asm_salu_lit64.s`). VOP3-like
+encodings still take only 32-bit literals.
+
+#### 5.9.7 Operands, registers and messages
+
+| Item | Value | Level |
+|---|---|---|
+| src_flat_scratch_base_lo / _hi | operands 230 / 231; read as a 64-bit operand, 230 gives the whole scratch base | GFX12.5, GFX13 ("globally addressable scratch") |
+| src_private_base / src_private_limit (237, 238) | not available | GFX12.5, GFX13 |
+| hwreg 28 IB_STS2 | readable | GFX12.5+ |
+| hwreg 33 XNACK_STATE_PRIV, 34 XNACK_MASK | readable and writable | GFX12.5+ (LLVM also names them on GFX13, which has no XNACK) |
+| hwreg 26 SCHED_MODE, 31/32 DVGPR_ALLOC_LO/HI | as GFX12 | GFX12.5 |
+| hwreg 29 SHADER_CYCLES | a single register (`ShaderCyclesRegister`); GFX12/12.5 have the HI/LO pair | GFX13 |
+| s_sendmsg_rtn 135 GET_SE_AID_ID | as GFX12 | GFX12+ |
+| s_sendmsg_rtn 136 GET_CLUSTER_BARRIER_STATE | new | GFX12.5+ |
+| s_sendmsg_rtn 152 SAVE_WAVE_HAS_TDM | new | GFX12.5+ |
+| s_wait_event | bit 1 EXPORT_READY, as GFX12 (SOPP 0x2f) | GFX13 |
+| M0 of s_barrier_init / s_barrier_signal with a named barrier | barrier ID in [5:0], member count from bit 16: 8 bits ([23:16]) on GFX13, 6 bits ([21:16]) on GFX12 and GFX12.5 (LLVM `SIISelLowering.cpp`) | GFX13 |
+
+Private (scratch) addresses on these levels are global: a generic pointer to lane L's scratch is (L << (57 - wave-size log2)) +
+the 64-bit flat scratch base + the private offset, that is L at bits [56:52] in wave32 and [56:51] in wave64, and a generic to
+private conversion subtracts the low word of the scratch base (LLVM `SIISelLowering.cpp`). There is therefore no private
+aperture for the compiler; the aperture registers of section 9 still exist for the kernel driver.
+
+#### 5.9.8 Wait counters and SOPP
+
+The GFX12 per-counter waits stay (5.4), with these differences (opcodes in the companion's SOPP table):
+
+- GFX12.5 has no expcnt, samplecnt or bvhcnt waits (no exports, images or BVH). It adds s_wait_xcnt (0x45), s_wait_asynccnt
+  (0x4a) and s_wait_tensorcnt (0x4b), each with a 6-bit count.
+- xcnt counts memory instructions issued but not yet past address translation. Waiting for any memory counter to reach N also
+  waits for xcnt to reach N. A wave must wait for xcnt = 0 before a flat or global atomic store or read-modify-write, so that the
+  atomic is not split when an XNACK replay repeats the instruction (LLVM "Memory Model GFX12.5").
+- asynccnt counts asynchronous LDS loads and stores, tensorcnt the tensor data mover. LLVM never inserts these two waits by itself.
+- GFX13 renumbers most SOPP control instructions (s_endpgm 0x01, s_sendmsg 0x10, s_delay_alu 0x2e, s_barrier_wait 0x2b and
+  others) and the PC instructions (s_get_pc_i64 0x1f, s_set_pc_i64 0x20, s_swap_pc_i64 0x21, s_rfe_i64 0x22, s_call_i64 0x16);
+  it keeps the counter waits at their GFX12 numbers (including s_wait_expcnt 0x44, since GFX13 has exports). s_wait_alu (the
+  s_waitcnt_depctr of 5.4, already named s_wait_alu on GFX12 at 0x08) moves to 0x23, GFX10's s_waitcnt_depctr number, with the
+  same field layout.
+- s_wait_xcnt is GFX12.5 only (LLVM `SOPInstructions.td` defines it for gfx1250 and not for GFX13, which has no XNACK);
+  s_wait_asynccnt and s_wait_tensorcnt keep 0x4a and 0x4b on GFX13.
+- GFX13 has no s_movrel*, v_movrel*/v_swaprel or s_set_vgpr_msb, and no WMMA in LLVM yet.
+
+#### 5.9.9 Kernel descriptor differences (GFX12.5)
+
+From LLVM `docs/AMDGPUUsage.md`:
+
+| Field | GFX12.5 |
+|---|---|
+| RSRC1 [27] FLAT_SCRATCH_IS_NV | 1: flat accesses that land in scratch use nv = 1 whatever the instruction's nv |
+| RSRC2 [6:1] USER_SGPR_COUNT | 6 bits (5 bits on GFX12) |
+| RSRC3 [16:14] NAMED_BAR_CNT | named barriers per workgroup in units of 4 (0-4: 0, 4, 8, 12, 16) |
+| RSRC3 [17] ENABLE_DYNAMIC_VGPR | dynamic VGPR mode; on GFX12.0 this is RSRC2 [6], which GFX12.5 gives to USER_SGPR_COUNT |
+| RSRC3 [20:18] TCP_SPLIT | LDS / vector-cache split of the 448 KiB WGP cache: 0 no preference, 1 LDS 0 and cache 448 KiB, then +64 KiB LDS and -64 KiB cache per step up to 7 = LDS 384 KiB, cache 64 KiB |
+| RSRC3 [21] ENABLE_DIDT_THROTTLE | di/dt throttling for all ACE pipes |
+| RSRC3 [31] IMAGE_OP | as GFX12 |
+| GROUP_SEGMENT size unit | roundup(LDS bytes / 2048); GFX13 roundup(LDS bytes / 1024) |
 
 ## 6. Access patterns
 
@@ -672,7 +1156,17 @@ GFX11+ (parameters loaded into VGPRs, interpolated in registers):
   it is written with s_setreg_b32 (all 32 bits) to hardware registers 20 and 21. ACO adds the wave offset to the descriptor's low
   word, then forms the high word with one add-with-carry of 0x7FFF0000 to the descriptor's high word. That word holds address bits
   47:32 in [15:0] and only SWIZZLE_ENABLE (bit 31) above, so the result is address bits 47:32 plus the carry in [15:0] and 0xFFFF in
-  [31:16]. Why the hardware wants (or ignores) all ones in the upper half is not stated in the sources (unverified).
+  [31:16]. LLVM (`SIFrameLowering.cpp`, the PAL path) does the opposite: it masks the high word with 0xFFFF, leaving 0 in
+  [31:16]. Since both compilers produce working code, the hardware evidently ignores FLAT_SCRATCH_HI [31:16] (address bits
+  63:48); no source says so directly, so it is in the "Needs a hardware test" list.
+- How FLAT_SCRATCH is set up per generation (LLVM `docs/AMDGPUUsage.md`, "Flat Scratch"):
+
+  | Generation | Kind | Who sets it |
+  |---|---|---|
+  | GFX6 | no flat instructions | - |
+  | GFX7, GFX8 | offset flat scratch: FLAT_SCRATCH_HI = wave offset from the aperture base in 256-byte units (offset >> 8), FLAT_SCRATCH_LO = the per-lane scratch size in bytes | the kernel prologue, from the flat-scratch-init SGPR pair; it sits in SGPRs n-4/n-3 of the allocation on GFX7 and n-6/n-5 on GFX8 |
+  | GFX9 (including gfx908/gfx90a), GFX10, GFX10.3 | absolute flat scratch: FLAT_SCRATCH = 64-bit base address of this wave's slice (base + wave offset) | the prologue (SGPR pair 102/103 on GFX9, s_setreg of hardware registers 20/21 on GFX10) |
+  | GFX11 to GFX12, and the CDNA cores gfx942/gfx950 | architected flat scratch: the hardware sets FLAT_SCRATCH itself at launch | nobody; there is no flat-scratch-init or scratch-offset SGPR |
 - Scratch sizing (ac_gpu_info.c, ac_shader_util.c): the WAVESIZE granule is 1024 bytes before GFX11 and 256 bytes from GFX11 on.
   A non-zero size per wave is ORed with one granule so the number of granules is odd, which spreads waves over the memory
   channels. The scratch ring is sized for `max(32 * CUs per SA * SAs per SE * SEs, 32)` waves; on GFX11+ WAVES is divided by the
@@ -698,8 +1192,18 @@ When the SPI launches a wave it:
   and the stage-specific values in 11.2).
 - Loads the stage's system VGPRs from v0 up (11.2). The number of VGPRs it writes is set by VGPR_COMP_CNT (vertex/geometry stages)
   or TIDIG_COMP_CNT (compute) and by SPI_PS_INPUT_ENA (pixel shaders).
-- Sets EXEC to the live lanes and MODE from FLOAT_MODE/DX10_CLAMP/IEEE in RSRC1. The sources do not say what M0 holds at launch
-  (unverified); Mesa always writes M0 before an instruction that reads it.
+- Sets EXEC to the live lanes and MODE from FLOAT_MODE/DX10_CLAMP/IEEE in RSRC1.
+- M0 is not part of the launch state. LLVM's description of the initial kernel state (`docs/AMDGPUUsage.md`, "Initial Kernel
+  Execution State") lists every SGPR and VGPR the hardware initialises and M0 is not among them; both compilers write M0 before
+  any instruction reads it. On GFX6 to GFX8 the kernel prologue must set M0 to at least the LDS size before an LDS access,
+  because the hardware checks LDS addresses against M0; the largest LDS size of the target is enough (0x7FFF on GFX6, 0xFFFF on
+  GFX7/GFX8 per LLVM; ACO writes 0xFFFFFFFF). From GFX9 on M0 is not used for that check. Registers that are not listed (M0, SGPRs
+  and VGPRs above the enabled inputs) must be treated as undefined; the value they actually hold is in the "Needs a hardware
+  test" list.
+- Packs the compute work-item IDs into v0 when the target has packed work-item IDs (gfx90a, gfx942, gfx950, GFX11, GFX11.5,
+  GFX11.7 and GFX12 per LLVM's processor table): X [9:0], Y [19:10],
+  Z [29:20], bits [31:30] 0, and a component that is not enabled reads as 0 (LLVM `docs/AMDGPUUsage.md`). Otherwise X, Y and Z
+  come in v0, v1, v2.
 - Allocates LDS (RSRC2.LDS_SIZE plus whatever the stage needs) and scratch (when SCRATCH_EN is set).
 
 GFX9 and later merge LS+HS (the HS stage) and ES+GS (the GS stage) into one hardware stage. The merged program starts with 8 system
@@ -786,7 +1290,7 @@ Address spaces a shader sees:
 
 | Space | Access | Notes |
 |---|---|---|
-| Global (GPU virtual address) | SMEM, MUBUF/MTBUF (through descriptors), GLOBAL, FLAT | 48-bit (GFX9+) or 40-bit (GFX6 to GFX8) VA |
+| Global (GPU virtual address) | SMEM, MUBUF/MTBUF (through descriptors), GLOBAL, FLAT | 48-bit (GFX9 to GFX12.0), 40-bit (GFX6 to GFX8) or 57-bit (GFX12.1, five-level page tables) VA |
 | Constant 32-bit | SMEM with a 32-bit pointer | the high 32 bits are the driver's fixed address32_hi |
 | LDS | DS, FLAT (through the shared aperture), LDSDIR | per workgroup, allocated at launch |
 | GDS / GWS | DS with gds=1 | GFX6 to GFX11 |
@@ -794,12 +1298,39 @@ Address spaces a shader sees:
 
 FLAT addresses are routed by aperture: an address inside the shared (LDS) aperture goes to LDS, one inside the private (scratch)
 aperture goes to scratch, everything else to memory. Linux programs the aperture bases in SH_MEM_BASES per VMID (fields
-PRIVATE_BASE and SHARED_BASE, each the top 16 bits of the 64-bit address, that is address >> 48):
+PRIVATE_BASE and SHARED_BASE, each the top 16 bits of the 64-bit address, that is address >> 48; on GFX12.1 PRIVATE_BASE is
+address bits [63:58] instead, see below):
 
 | Who / VMIDs | GFX7, GFX8 | GFX9 to GFX12.0 | GFX12.1+ |
 |---|---|---|---|
-| amdgpu, graphics VMIDs | shared 0x2000_0000_0000_0000, private 0x2000_0001_0000_0000 | private 0x1000_0000_0000_0000, shared 0x2000_0000_0000_0000 | not checked |
-| amdkfd, compute processes | LDS 0x2000_0000_0000_0000 (1 << 61), scratch 0x2000_0001_0000_0000 | LDS 0x0001_0000_0000_0000 (1 << 48), scratch 0x0002_0000_0000_0000 | apertures from the memory controller (gmc) code |
+| amdgpu, graphics VMIDs | shared 0x2000_0000_0000_0000, private 0x2000_0001_0000_0000 | private 0x1000_0000_0000_0000, shared 0x2000_0000_0000_0000 | private 0x1000_0000_0000_0000 (2^57 bytes), shared 0x2000_0000_0000_0000 (4 GiB); VMIDs 1-15, VMID 0 gets no bases |
+| amdkfd, compute processes | LDS 0x2000_0000_0000_0000 (1 << 61), scratch 0x2000_0001_0000_0000 | LDS 0x0001_0000_0000_0000 (1 << 48), scratch 0x0002_0000_0000_0000 | the memory controller's values, the same as for graphics: LDS 0x2000_0000_0000_0000 to 0x2000_0000_ffff_ffff, scratch 0x1000_0000_0000_0000 to 0x11ff_ffff_ffff_ffff |
+
+GFX12.1 (GC IP 12.1.0, GFX12.5 in this document; Linux `gmc_v12_0.c`, `gfx_v12_1.c`, `amdkfd/kfd_flat_memory.c`
+`kfd_init_apertures_v12`, `amdkfd/kfd_device_queue_manager_v12_1.c`, `gc_12_1_0_sh_mask.h`, `soc_v1_0_enum.h`):
+
+1. The memory controller code fixes the apertures for every GC 12 chip: shared (LDS) from 0x2000_0000_0000_0000, 4 GiB; private
+   (scratch) from 0x1000_0000_0000_0000, 2^57 bytes (128 PiB, up to 0x11ff_ffff_ffff_ffff) on GC 12.1 and 4 GiB on GC 12.0. The
+   GPU VM is 57 bits with four page-table levels below the root (5-level paging, 52-bit physical addresses); its hole is
+   0x0100_0000_0000_0000 to 0xfeff_ffff_ffff_ffff (`amdgpu_gmc.h`), so canonical addresses sign-extend from bit 56.
+2. For GC 12.1 and later amdkfd takes the LDS and scratch apertures of every process from those memory controller values instead of
+   choosing its own, as it does on GFX9 to GFX12.0. Its GPUVM aperture runs from the reserved bottom of the VA space to the VM size
+   - 1, and the trap handler (TBA/TMA) area is placed at the reserved trap address on the other side of the VA hole.
+3. SH_MEM_BASES (GC register offset 0x09e3, base index 1) on GFX12.1: PRIVATE_BASE [15:10] (6 bits) = private aperture start >> 58,
+   SHARED_BASE [31:16] = shared aperture start >> 48. With the values above PRIVATE_BASE is 4 and SHARED_BASE 0x2000, so the
+   register reads 0x2000_1000. GFX12.0 keeps a 16-bit PRIVATE_BASE at [15:0]. amdgpu writes this to graphics VMIDs 1-15 and the
+   VMIDs reserved for amdkfd at init, once per XCC; amdkfd writes the same per process.
+4. SH_MEM_CONFIG (offset 0x09e4, base index 1) on GFX12.1: ADDRESS_MODE [0] (0 = 64-bit), ALIGNMENT_MODE [2] (one bit: 0 dword,
+   1 unaligned; GFX12.0 has two bits [3:2] where unaligned is 3), F8_MODE [8], INITIAL_INST_PREFETCH [15:14], ICACHE_USE_GL1
+   [18], RETRY_DISABLE [19], RETRY_DEBUG [20], XCNT_DEBUG [21]. amdgpu writes 64-bit mode, unaligned (1), instruction prefetch 3
+   and RETRY_DISABLE = 1 (XNACK cannot be enabled on GFX12.1, so page faults are not retried); amdkfd writes the same plus
+   F8_MODE = 1 and also clears RETRY_PERMISSION_OR_INVALID_PAGE_FAULT in the VM context control. For the amdkfd VMIDs amdgpu
+   also sets SPI_GDBG_PER_VMID_CNTL.TRAP_EN and SQ_DEBUG.DISABLE_VGPR_DEALLOC, and it writes TCP_PERFCOUNTER_FILTER
+   COMPRESSION_ENABLE = 0, which Linux uses as the chicken bit that turns XNACK off in each XCC.
+5. Shaders do not use the private aperture through src_private_base on these chips: LLVM rejects operands 237/238 and converts
+   scratch pointers with the 64-bit flat scratch base (operand 230) and the lane number at bits [56:52] (wave32), section 5.9.7.
+   32 lanes of 2^52 bytes fill exactly the 2^57-byte private aperture. How the hardware derives the end of an aperture from the
+   6-bit base is not in any source read (section 19).
 
 Each aperture is 4 GiB. On GFX7/GFX8 amdkfd also puts the GPU number into bits 63:61 of its GPUVM aperture, not of the LDS or
 scratch apertures (kfd_flat_memory.c). At init amdgpu sets the VMIDs reserved for amdkfd to SH_MEM_BASES = 0x6000 | 0x6000 << 16
@@ -823,7 +1354,12 @@ for PM4):
   47:40 (address >> 40). RADV and radeonsi keep all shaders in one 4 GiB window whose upper address bits are the device's
   "address32_hi". RADV writes PGM_HI with the shader's own address for the legacy VS and ES stages, and otherwise programs it once
   at init (ES PGM_HI on GFX6 to GFX8 and VS PGM_HI before GFX11, from address32_hi >> 8); for the other stages it writes only
-  PGM_LO (unverified whether the hardware takes the missing high bits from PGM_HI's reset value or ignores them).
+  PGM_LO. PGM_HI is ordinary persistent SH state: the value last written stays until it is written again, which is what makes
+  writing it once work. AMD's PAL driver (`gfx9QueueContexts.cpp`) does the same: it writes SPI_SHADER_PGM_HI_ES and _LS as 0
+  once at queue initialisation, writes 0 to COMPUTE_PGM_HI there too, and for the VS and PS stages computes MEM_BASE from the
+  address and asserts that it is 0, because PAL places all shader code below 1 TiB (address bit 40). On GFX12 PAL lists
+  PGM_HI_LS/ES/PS among the shadowed persistent registers it sets once (`gfx12QueueContexts.cpp`). So a driver must either keep
+  every shader in the window that PGM_HI already points at, or write PGM_HI with each PGM_LO.
 - RSRC1 and RSRC2 (and RSRC3/RSRC4 where present) describe the register counts, scratch, LDS, user SGPR count and enables
   (11.3).
 - User data registers carry the user SGPR values.
@@ -1164,8 +1700,10 @@ larger scratch buffer instead of shrinking.
   triangle (vertex indices 0, 0, 0) with a NaN position from lane 0.
 - PRIM export (one VGPR per lane): GFX10/11 vertex indices at bits [8:0], [18:10], [28:20], edge flags at bits 9, 19, 29, bit 31 =
   null (culled) primitive. GFX12: vertex indices 8 bits each with a 9-bit stride, at [7:0], [16:9], [25:18], edge flags at bits 8,
-  17 and 26, bit 31 null primitive. (The GS input VGPRs of GFX12, 11.2, use the same 9-bit stride with the invocation ID in
-  [31:27]; whether a second export dword exists for vertices 3-5 is not shown by the sources, unverified.)
+  17 and 26, bit 31 null primitive. The export is always this one dword: an NGG primitive has at most three vertices, and Mesa's
+  packing (`ac_nir_pack_ngg_prim_exp_arg` in `common/nir/ac_nir_prerast_utils.c`) builds exactly one 32-bit value on every
+  generation. The GS input VGPRs of GFX12 (11.2) use the same 9-bit stride with the invocation ID in [31:27]; their vertices 3-5
+  are the adjacency inputs of triangles and lines with adjacency, which a shader reads but never exports.
 - GE_CNTL / VGT_GS_ONCHIP_CNTL carry the maximum vertices and primitives per subgroup; GFX11 limits PRIM_GRP_SIZE to 252 for
   performance (256 on GFX12).
 - Attributes on GFX11+ are written by the NGG shader to the attribute ring with buffer stores; the pixel shader reads them through
@@ -1197,12 +1735,28 @@ GFX9 (kfd_int_process_v9.c):
 | 24-bit data | ctx0 [11:0], then ctx0 [31:28] as data [15:12], then ctx1 [7:0] as data [23:16] |
 | error type (encoding 2) | data [23:20]: 0 EDC_FUE, 1 ILLEGAL_INST, 2 MEMVIOL, 3 EDC_FED |
 
-GFX11 to GFX12.0 (kfd_int_process_v11.c; GFX12.1 has its own decoder, not covered): encoding in ctx1 [7:6] (same values); data ctx0
-[23:0]; SH_ID ctx0 [25], PRIV ctx0 [26], WAVE_ID ctx0 [31:27], SIMD_ID ctx1 [1:0], WGP_ID ctx1 [5:2]; for errors the type is ctx0
-[24:21] and the detail ctx0 [20:0].
+GFX10 and GFX10.3 (kfd_int_process_v10.c, used by amdkfd for GC 10.1.x and 10.3.x):
+
+| Field | Position |
+|---|---|
+| encoding | ctx1 [7:6] (same values) |
+| auto (encoding 0) | ctx0 bit 0 thread trace, 1 WLT, 2 thread-trace buffer 0 full, 3 buffer 1 full, 7 thread-trace UTC error; SE_ID ctx1 [5:4] |
+| wave / error (encoding 1, 2) | data ctx0 [22:0] (23 bits), SA_ID ctx0 [23], PRIV ctx0 [24], WAVE_ID ctx0 [29:25], SIMD_ID ctx0 [31:30], WGP_ID ctx1 [3:0], SE_ID ctx1 [5:4] |
+| error type (encoding 2) | ctx0 [22:19] (same type values as GFX9) |
+| PRIV set | doorbell ID ctx0 [9:0], trap code ctx0 [18:10]; a CP bad-opcode report carries its error code in ctx0 [25:10] |
+
+GFX11 to GFX12.0 (kfd_int_process_v11.c): encoding in ctx1 [7:6] (same values); data ctx0 [23:0]; SH_ID ctx0 [25], PRIV ctx0
+[26], WAVE_ID ctx0 [31:27], SIMD_ID ctx1 [1:0], WGP_ID ctx1 [5:2]; for errors the type is ctx0 [24:21] and the detail ctx0 [20:0].
+
+GFX12.1 (kfd_int_process_v12_1.c): the same layout as GFX11 for the wave fields (data ctx0 [23:0], SA_ID [25], PRIV [26], WAVE_ID
+[31:27], SIMD_ID ctx1 [1:0], WGP_ID ctx1 [5:2], encoding ctx1 [7:6]); errors split the detail into detail ctx0 [18:0] and a
+memory-violation kind ctx0 [20:19], type ctx0 [24:21]; the auto word moves the thread-trace UTC error to bit 8. With PRIV set the
+trap code is ctx0 [23:10] (14 bits) and the doorbell ID [9:0]. GFX9.4.3 and later CDNA parts use a separate class
+(event_interrupt_class_v9_4_3) not covered here.
 
 When PRIV is set (the message came from a trap handler, such as the CWSR handler on behalf of the KFD debugger), the data holds a
-doorbell ID in [9:0] and a trap code in [18:10], which amdkfd uses to find the queue and signal the debugger event.
+doorbell ID in [9:0] and a trap code from bit 10 (to bit 18 on GFX9 to GFX12.0), which amdkfd uses to find the queue and signal the
+debugger event.
 
 Handling order in amdkfd: filter the IH entry by source and client ID, read the encoding, then decode the auto, wave or error
 fields. For illegal-instruction and memory-violation errors, and for wave messages, it signals the process's event with the
@@ -1219,6 +1773,13 @@ Only the parts that concern shaders are given here; GPU reset itself is in [Amdg
   fatal halt), MODE [6:4] (0 single wave, 1 broadcast, 2 to 4 broadcast to a queue, pipe or ME), CHECK_VMID [7], DATA [11:8],
   WAVE_ID [19:16], SIMD_ID [21:20], QUEUE_ID [26:24], VM_ID [31:28]. Single-wave commands are targeted with GRBM_GFX_INDEX first
   (amdkfd's wave_control_execute does the same for the debugger).
+- SQ_CMD on GFX10 to GFX12 (Linux `gc_10_1_0`, `gc_11_0_0`, `gc_12_0_0` offset and sh_mask headers): register 0x111B (base
+  index 0) on all three. CMD is 4 bits [3:0], MODE [6:4], CHECK_VMID [7], DATA [11:8], WAVE_ID [20:16] (5 bits), QUEUE_ID
+  [26:24], VM_ID [31:28]; there is no SIMD_ID field (the wave is chosen by WAVE_ID within the GRBM_GFX_INDEX target). CMD values
+  (`navi10_enum.h`, `soc21_enum.h`): 0 null, 1 set halt, 2 save context, 3 kill, 4 debug (GFX10; "trap after instruction" on
+  GFX11+), 5 trap, 6 set SPI priority, 7 set fatal halt, 8 single step. MODE values as on GFX9. On these generations amdgpu has no
+  soft recovery through SQ_CMD; only amdkfd writes it, through wave_control_execute (`amdgpu_amdkfd_gfx_v10.c`, `_v10_3.c`,
+  `_v11.c`, `_v12.c`).
 - amdkfd preempts compute queues through CWSR (8.4). When the scheduler firmware does not finish a preemption within
   queue_preemption_timeout_ms, amdkfd treats the scheduler as hung (kfd_hws_hang) and resets the GPU.
 - For post-mortem debugging RADV's hang report (vulkan/tools/radv_debug_hang.c) runs umr to dump the waves (umr reads them through
@@ -1326,13 +1887,17 @@ GFX10+ has separate A16 and G16; GFX7+ workgroups can use 64 KiB of LDS (GFX6 32
 For a shader compiler/assembler and a driver binding shaders on these GPUs:
 
 1. Pick the opcode column from the GFX level (section 1) and encode each format with the per-generation layouts of 5.2. Use
-   GcnShaderIsa.Opcodes.md for opcode numbers; treat "-" as "not available".
+   GcnShaderIsa.Opcodes.md for opcode numbers; treat "-" as "not available". Instructions ACO never emits are in
+   GcnShaderIsa.LlvmOpcodes.md, and the CDNA matrix instructions in GcnShaderIsa.CdnaMatrix.md (5.8). For GFX12.5 and GFX13 use
+   GcnShaderIsa.Gfx125Gfx13.md and the layout changes of 5.9 (VOPD3, 64-bit literals, cache fill size, indexed resources, and
+   on GFX12.5 the VGPR MSBs in MODE, which must be zero at every function entry and branch target).
 2. Map registers to operand numbers (5.1), swapping M0 and NULL for GFX10 and earlier, and using TTMP base 108 on GFX9+ and 112
    before.
 3. Prefer inline constants, then one literal; check that the format can take a literal on the generation.
-4. Track counters per 3.3 and emit s_waitcnt (GFX6-GFX11) or s_wait_* (GFX12) before every use of a memory result; use the
-   packing of 5.4.
-5. Run a hazard pass with the tables of section 16 for the target generation.
+4. Track counters per 3.3 and emit s_waitcnt (GFX6-GFX11) or s_wait_* (GFX12 and later) before every use of a memory result;
+   use the packing of 5.4. On GFX12.5 also wait for xcnt = 0 before flat and global atomics (5.9.8).
+5. Run a hazard pass with the tables of section 16 for the target generation (and of 5.8 on CDNA), and pair VOPD halves only
+   under the rules of 5.2.3.
 6. Lay out the binary (10.2): code, s_code_end padding, constant data; record relocations; pad the upload for prefetch and align
    to 256 bytes.
 7. Compute RSRC1/RSRC2/RSRC3/RSRC4 (11.3) from the register counts, scratch, LDS and enabled inputs, and the VGPR_COMP_CNT and
@@ -1348,26 +1913,65 @@ For a shader compiler/assembler and a driver binding shaders on these GPUs:
 
 ## 19. Open gaps
 
-Sources and scope:
+AMD's published ISA manuals (Southern Islands to RDNA 4, CDNA 1 to 4) could not be fetched from this environment as PDFs; only
+the HTML rendering of the Vega manual was read, and only for LDS_DIRECT. The document otherwise rests on Mesa, Linux, LLVM, PAL
+and AMD's matrix-core lab notes. The remaining gaps, by kind:
 
-- No AMD ISA manual was consulted; everything comes from Mesa and Linux. Opcodes ACO does not know (instructions it never emits)
-  are missing from GcnShaderIsa.Opcodes.md.
-- GFX13, CDNA (GFX9.4, MI100/MI200/MI300 matrix instructions, which [Vega.md](Vega.md) points here for), GFX12.1 (amdkfd has a
-  separate interrupt decoder and aperture code for it) and the GFX11.7 product mapping are not covered.
-- The SQ interrupt layout (section 14) is given for GFX9 and GFX11 only; GFX10 was not checked. The SQ_CMD layout (section 15) is
-  from GFX9.
-- Nothing here has been checked on hardware or by TheoryCraftOS code; no encoder exists in the project yet.
+No public source:
 
-Values marked "(unverified)" in the text:
+- What the GFX13 indexed-resource operand selects (5.9.3): LLVM encodes `rsrcidx(sN)` and `rsrcidx(vN)` but says nothing of the
+  table the index points into, its base register, its stride or bounds checking. Searched: LLVM (`AMDGPUMCCodeEmitter.cpp`,
+  `AMDGPUAsmParser.cpp`, `SIRegisterInfo.td`, `docs/AMDGPUUsage.md`, the gfx13 MC tests), Mesa (ACO and RADV GFX13 paths, which
+  do not emit it; `registers/gfx13.json` as summarised in Navi4x.Gfx13Registers.md), Linux (no GFX13 driver in the tree).
+  Experiment: on a GFX13 chip, place distinct descriptors at candidate strides after a candidate heap base (a new SPI/COMPUTE
+  user register or a descriptor-heap register, if the register database names one) and see which one an indexed load uses.
+- GFX13 flat apertures and SH_MEM_* programming: there is no GFX13 kernel driver in the Linux tree, and Mesa does not program
+  them. LLVM says only that GFX13 has globally addressable scratch (no src_private_base). Read SH_MEM_BASES and
+  SH_MEM_CONFIG on a GFX13 chip once a driver exists.
+- The names of the four flag bits [127:124] of the GFX12.5 buffer descriptor (5.9.1): LLVM sets them from the flags argument
+  of `llvm.amdgcn.make.buffer.rsrc` without naming them, Mesa has no GFX12.1 descriptor code and Linux builds no buffer
+  descriptors. Reading them as SWIZZLE_ENABLE, OOB_SELECT and TYPE, as on GFX13, is marked unverified. Searched: LLVM
+  `SIISelLowering.cpp`, `docs/AMDGPUUsage.md`; Mesa `registers/` (no gfx12.1 file), `common/ac_descriptors.c`.
 
-- Field widths inferred only from ACO's shift amounts: GFX12 SMEM cpol/opcode, GFX12 VBUFFER rsrc width and the typed-opcode bit
-  21, MUBUF opcode bit 25 on GFX10, VOP3P opcode width on GFX10+.
-- The GFX10 VOP3 offset of the 32-bit VINTRP instructions (0x270 in ACO; confirmed only for GFX9).
-- Operand 254 (LDS_DIRECT) on GFX10 (the Linux enum headers confirm it for GFX7 to GFX9).
-- The ds_swizzle FFT mode encoding; GFX12 atomic temporal-hint bit 2 meaning.
-- VOPD operand bank and parity rules beyond the vdstY encoding.
-- Inline constants for packed 16-bit math on GFX11+.
-- Why ACO sets FLAT_SCRATCH_HI [31:16] to all ones.
-- Wave launch state of M0 and of registers beyond the declared inputs.
-- Whether hardware still uses PGM_HI for stages where RADV no longer writes it.
-- Whether GFX12 NGG has a second primitive-export dword for vertices 3-5.
+Not needed by a driver or compiler (no compiler emits them; leaving them unused is safe):
+
+- The marketing names of GFX12.5 (gfx1250, gfx1251, gfx1250-strict), gfx1260 and GFX13 (gfx1310), and of the GFX11.7 chips
+  (gfx1170 to gfx1172): LLVM gives "TBA", Mesa and Linux none. Searched: Mesa `amd_family.c`/`ac_gpu_info.c`, Linux
+  `amdgpu_discovery.c`, `kfd_device.c`, LLVM `AMDGPUUsage.md`. A driver identifies the chip by its GC IP version (section 1), so
+  it does not need the names.
+
+- The lane pattern of each ds_swizzle FFT value (5.2.4): the encoding is known (LLVM); the meaning is in the pseudo-code of the
+  ISA manuals' DS_SWIZZLE_B32 entry, which could not be read (the Vega manual's HTML text describes the instruction in one line).
+  Searched: Mesa, LLVM (`SIDefines.h`, the asm parser and MC tests), the LLVM review of the FFT/rotate patch, the Vega manual's
+  HTML text. Neither ACO nor LLVM's code generator uses FFT mode. Experiment if wanted: run ds_swizzle with each FFT value 0-31 on
+  lane IDs and record the source lane.
+- What GFX12 atomic th bit 2 ("cascade") does (5.7): LLVM names it only; neither ACO nor LLVM's code generator sets it.
+- The behaviour of `v_cmps*`/`v_cmpsx*` (GFX6/7), `s_cbranch_cdbg*` and `s_setkill` (GcnShaderIsa.LlvmOpcodes.md): known only
+  by name and encoding; they are debugger and signalling variants that no compiler emits.
+
+Needs a hardware test (documented behaviour recorded, not confirmed on a chip):
+
+- The LDS_DIRECT M0 layout (5.1) comes from the GFX9 manual; that GFX6-8 and GFX10 use the same layout, and what data types 6
+  and 7 do, is unverified. Set M0 to known LDS offsets and types and read through LDS_DIRECT on each generation. (ACO does not use
+  LDS_DIRECT.)
+- The GFX10 VOP3 opcodes of v_interp_p1_f32/p2_f32/mov_f32: LLVM 0x200-0x202, ACO 0x270-0x272 (5.2.3). Run both encodings on a
+  GFX10 chip and see which one interpolates.
+- FLAT_SCRATCH_HI [31:16] (6.5): ACO writes 0xFFFF and LLVM writes 0 there; both work, so the bits are evidently ignored.
+  Confirm by a scratch access with each value.
+- Wave launch state of M0 and of registers beyond the declared inputs (7): documented as undefined (LLVM's initial-state tables
+  omit them). Read them at shader entry on each generation if a value is ever relied on.
+- s_getreg of hardware register 4 on GFX11 (5.6): ACO's trap handler reads it as HW_ID, but the GFX11 register headers define no
+  register at index 4 (GFX10.1 and GFX10.3 define HW_ID_LEGACY there) and LLVM no longer accepts it from GFX10. Read it on a GFX11
+  chip.
+- The rotate and FFT ds_swizzle modes on GFX8 (Mesa's README-ISA.md says they work; LLVM's assembler rejects them).
+- The MFMA cbsz/abid/blgp effects (5.8) come from AMD's lab notes rather than the CDNA ISA manuals; check them with AMD's matrix
+  instruction calculator or a run on an MI-series chip.
+- GFX12.5 and GFX13 encodings (5.9, GcnShaderIsa.Gfx125Gfx13.md) come only from LLVM's assembler and code generator; no chip
+  of either level was available. In particular: the end of the GFX12.1 private aperture (section 9: Linux records 2^57 bytes
+  from 0x1000_0000_0000_0000 while SH_MEM_BASES.PRIVATE_BASE holds only address bits [63:58]; issue flat loads at
+  0x1200_0000_0000_0000 and 0x13ff_ffff_ffff_fff0 and see whether they reach scratch or fault as global addresses), that the
+  hardware has already applied an s_set_vgpr_msb that follows the trapping VALU instruction (inferred from the Linux trap
+  handler's fix-up, 5.9.5), that s_set_vgpr_msb waits for xcnt = 0 (LLVM's assumption), that gfx1250 drops an s_set_vgpr_msb
+  placed directly after an s_setreg of MODE (LLVM inserts s_nop), that GFX13 treats cache fill size 3 as 64 bytes and ignores the field on stores, and that s_wait_xcnt 0
+  before a flat or global atomic keeps it atomic across an XNACK replay. Each needs a run on the chip.
+- Nothing in this document has been checked on hardware or by TheoryCraftOS code; no encoder exists in the project yet.

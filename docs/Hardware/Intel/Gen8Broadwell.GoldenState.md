@@ -56,7 +56,7 @@ Column "Non-zero payload" lists every payload dword that is not zero; all others
 | 0x1b0 | 0x78330000 | 3DSTATE_URB_GS | 2 | DW1=0x1e000000 |
 | 0x1b8 | 0x79190002 | 3DSTATE_BINDING_TABLE_POOL_ALLOC | 4 | all zero |
 | 0x1c8 | 0x791a0002 | 3DSTATE_GATHER_POOL_ALLOC | 4 | all zero |
-| 0x1d8 | 0x791b0002 | not in genxml: command type 3, sub-type 3, opcode 1, sub-opcode 0x1b, length field 2 | 4 | all zero |
+| 0x1d8 | 0x791b0002 | 3DSTATE_DX9_CONSTANT_BUFFER_POOL_ALLOC (not in genxml; name from xf86-video-intel `src/sna/gen8_render.h`): command type 3, sub-type 3, opcode 1, sub-opcode 0x1b, length field 2 | 4 | all zero |
 | 0x1e8 | 0x79120000 | 3DSTATE_PUSH_CONSTANT_ALLOC_VS | 2 | all zero |
 | 0x1f0 | 0x79130000 | 3DSTATE_PUSH_CONSTANT_ALLOC_HS | 2 | all zero |
 | 0x1f8 | 0x79140000 | 3DSTATE_PUSH_CONSTANT_ALLOC_DS | 2 | all zero |
@@ -134,6 +134,7 @@ Decoded values worth knowing:
   DW1 = 0x02000000 (valid) and component controls 0x22220000 (store 0 in all four components).
 - 3DSTATE_CHROMA_KEY is sent four times, once per key table index (DW1 bits 31:30).
 - 3DSTATE_PS_EXTRA DW1 = 0x80000100 and 3DSTATE_PS_BLEND DW1 = 0x40000000.
-- The command at 0x1d8 has no definition in genxml. In Intel's published Broadwell command reference the opcode 0x791b is the DX9
-  constant buffer pool allocation command, following the binding table pool and gather pool commands (0x7919, 0x791a) **(unverified:
-  the name is not in either source tree)**. Its four dwords are zero apart from the header.
+- The command at 0x1d8 has no definition in genxml. xf86-video-intel's Gen8 header (`src/sna/gen8_render.h`) names opcode 0x791b
+  3DSTATE_DX9_CONSTANT_BUFFER_POOL_ALLOC. It comes after 3DSTATE_BINDING_TABLE_POOL_ALLOC (0x7919) and
+  3DSTATE_GATHER_POOL_ALLOC (0x791a), the other two pool-allocation commands, which genxml does define. Its four dwords are
+  zero apart from the header.

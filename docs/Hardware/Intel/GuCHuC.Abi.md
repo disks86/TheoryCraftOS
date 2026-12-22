@@ -239,9 +239,11 @@ A KLV is one header dword (key in bits 31:16, value length in dwords in bits 15:
 | `0x8A0E` | variable | `VF_CFG_ENGINE_GROUP_EXEC_QUANTUM` |
 | `0x8A0F` | variable | `VF_CFG_ENGINE_GROUP_PREEMPT_TIMEOUT` |
 | `0x8D00` | 1 | `VGT_POLICY_RESET_AFTER_VF_SWITCH` |
+| `0x9001` | see main document | `WORKAROUND_KLV_SERIALIZED_RA_MODE` (i915 header only) |
 | `0x9002` | see main document | `WORKAROUND_KLV_BLOCK_INTERRUPTS_WHEN_MGSR_BLOCKED` |
 | `0x9004` | see main document | `WORKAROUND_KLV_DISABLE_PSMI_INTERRUPTS_AT_C6_ENTRY_RESTORE_AT_EXIT` |
 | `0x9005` | see main document | `WORKAROUND_KLV_ID_GAM_PFQ_SHADOW_TAIL_POLLING` |
+| `0x9006` | see main document | `WORKAROUND_KLV_AVOID_GFX_CLEAR_WHILE_ACTIVE` (i915 header only) |
 | `0x9007` | see main document | `WORKAROUND_KLV_ID_DISABLE_MTP_DURING_ASYNC_COMPUTE` |
 | `0x9008` | see main document | `WA_KLV_NP_RD_WRITE_TO_CLEAR_RCSM_AT_CGP_LATE_RESTORE` |
 | `0x9009` | see main document | `WORKAROUND_KLV_ID_BACK_TO_BACK_RCS_ENGINE_RESET` |

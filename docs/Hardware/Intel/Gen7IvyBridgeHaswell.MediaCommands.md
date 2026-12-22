@@ -4,7 +4,8 @@ Companion to [Gen7IvyBridgeHaswell.md](Gen7IvyBridgeHaswell.md), section 13. Gen
 files `src/intel/genxml/gen70.xml` and `src/intel/genxml/gen75.xml` (Mesa commit 3a97c266). These are the commands of the video
 (BSD) engine's multi-format codec (MFX: MFD decode, MFC encode) that the description files define. The notation is the one explained at
 the top of [Gen7IvyBridgeHaswell.Commands.md](Gen7IvyBridgeHaswell.Commands.md). The video-enhancement (VEBOX) commands of Haswell are
-not in these files and are not listed.
+not in these files and are not listed; they, and the order and values in which a driver emits the commands below, are in
+[Gen7IvyBridgeHaswell.Video.md](Gen7IvyBridgeHaswell.Video.md).
 
 ## Structures
 

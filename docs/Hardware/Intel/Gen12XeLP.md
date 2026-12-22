@@ -12,12 +12,14 @@ documents of this folder and only summarised here:
 - [ExecutionUnitIsa.md](ExecutionUnitIsa.md): the EU instruction set shaders are compiled to.
 - [Gen11IceLake.md](Gen11IceLake.md) (the predecessor), [XeHPG.md](XeHPG.md) (the successor, 12.5x), [Xe2Xe3.md](Xe2Xe3.md).
 
-Companion files, generated from the machine-readable sources:
+Companion files, generated from the machine-readable sources and the Tiger Lake PRM:
 
 - [Gen12XeLP.Commands.md](Gen12XeLP.Commands.md): every render, blitter and MI command packet, field by field.
 - [Gen12XeLP.MediaCommands.md](Gen12XeLP.MediaCommands.md): the video engine command packets.
 - [Gen12XeLP.Structures.md](Gen12XeLP.Structures.md): state structures (RENDER_SURFACE_STATE and so on) and enumerations.
 - [Gen12XeLP.Registers.md](Gen12XeLP.Registers.md): registers with field layouts, and the GT and per-engine register lists.
+- [Gen12XeLP.ContextImage.md](Gen12XeLP.ContextImage.md): the full logical context image of every engine, from the PRM.
+- [Gen12XeLP.Privilege.md](Gen12XeLP.Privilege.md): registers reachable from unprivileged batches, and privileged commands.
 
 ## 1. Scope and identification
 
@@ -40,7 +42,9 @@ the stepping.
 | Raptor Lake P (RPL-P) | GT2 | A720 A7A0 A7A8 A7AA A7AB |
 
 The GT column is Mesa's classification (`src/intel/dev/intel_device_info.c`, `include/pci_ids/iris_pci_ids.h`). The Rocket Lake ID
-4C80 is in the kernel's ID list (`include/drm/intel/pciids.h`) but absent from Mesa's, so no source gives its GT size (unverified).
+4C80 is in the kernel's ID list (`include/drm/intel/pciids.h`) and igt's (`lib/pciids.h`) but absent from Mesa's. Intel's media
+driver gives it the GT1 description, the same as 4C8A and 4C8B (4 L3 banks; 4C8C gets the GT0.5 one) (intel-media-driver
+`media_driver/linux/gen12/ddi/media_sysinfo_g12.cpp`), so it is GT1.
 The Tiger Lake GT2 IDs are the low-power "UY" package, which has its own stepping table. Raptor Lake S is driven exactly like Alder
 Lake S, and Raptor Lake U/P and Alder Lake N like Alder Lake P, except where a workaround names them.
 
@@ -76,8 +80,10 @@ implied by the device ID: 12.0, or 12.10 for DG1.
 | URB size | 512 KiB | 512 KiB | 768 KiB | 512 KiB | 512 KiB |
 
 Common to all: DMA mask 39 bits; page sizes 4 KiB, 64 KiB and 2 MiB; four PAT entries used by software (section 9.2); execlist
-submission through the submit queue (ELSQ); GuC/HuC available; protected content (PXP) capable; the GGTT is not coherent without an
-explicit flush. The engine list is the set that can exist; fuses remove engines (section 7.2).
+submission through the submit queue (ELSQ); GuC/HuC available; the GGTT is not coherent without an explicit flush. Protected content
+(PXP, section 13.3) exists on the integrated parts only: the kernel's discrete feature set clears it for DG1 and gives DG1 a graphics
+security controller interface instead (section 13.4) (`i915/i915_pci.c`). The engine list is the set that can exist; fuses remove
+engines (section 7.2).
 
 Geometry, from Mesa's device table: one slice; up to 6 dual-subslices (DSS) of 16 EUs each (GT2), 2 DSS (GT1, and Raptor Lake S), or
 1 DSS (GT0.5); L3 banks 8 (GT2) or 4 (GT1, GT0.5). Thread limits: VS 546, HS 336, DS 546, GS 336, PS 64 per pixel-shader dispatch
@@ -120,7 +126,28 @@ Mesa (`src/`):
 - `intel/common/intel_pixel_hash.h`: pixel-pipe hash tables. `intel/vulkan/genX_init_state.c`: per-queue aux-table base loading.
 
 Also used from Linux: `i915/gt/intel_gt_pm.c`, `i915/gt/intel_gt.c` (suspend, resume and hardware re-initialisation order) and
-`i915/gem/i915_gem_pm.c` (DG1 local-memory backup over suspend).
+`i915/gem/i915_gem_pm.c` (DG1 local-memory backup over suspend); `i915/gt/intel_llc.c` and `include/drm/intel/mchbar_regs.h` (RPS
+limits, ring frequency table); `i915/i915_perf.c`, `i915/i915_perf_oa_regs.h` (observation unit); `i915/pxp/` (protected content);
+`i915/gt/intel_gsc.c`, `drivers/misc/mei/hw-me-regs.h`, `drivers/misc/mei/hw-me.c`, `drivers/misc/mei/gsc-me.c` (DG1 security
+controller); `xe/regs/xe_engine_regs.h` (watchdog counter names), `xe/regs/xe_regs.h` and `xe/regs/xe_gtt_defs.h` (SR-IOV);
+`i915/intel_gvt.c` (GVT-g platforms).
+
+Intel documents (each fact taken from these names the document where it is used):
+
+- *Intel Iris Xe and UHD Graphics Open Source Programmer's Reference Manual for the 2020-2021 11th Generation Intel Core
+  processors based on the "Tiger Lake" platform*, December 2021, revision 1.0 (document set IHD-OS-TGL-*-12.21), volumes 5 "Memory
+  Data Formats", 8 "Command Stream Programming", 9 "Render Engine" and 14 "Workarounds". Cited as "TGL PRM Vol n". Volume 2 (the
+  command and register reference) was not available in this work: its parts exceed the size the retrieval tool accepts.
+- intel-media-driver (`github.com/intel/media-driver`), the Gen12 parts: `media_driver/agnostic/gen12/hw/mhw_mmio_g12.h`
+  (per-engine register offsets), `mhw_mi_g12_X.h`, `mhw_mi_g12_X.cpp` and `mhw_mi_hwcmd_g12_X.h` (MMIO remap rules, watchdog),
+  `media_driver/agnostic/gen12/codec/hal/codechal_mmc_g12.cpp` and `mhw_vebox_g12_X.cpp` (aux-table base loading),
+  `codechal_decode_avc_g12.cpp`, `codechal_decode_hevc_g12.cpp` (power-well requests),
+  `media_common/agnostic/common/hw/mhw_mi.h` (watchdog thresholds),
+  `media_driver/linux/gen12/ddi/media_sysinfo_g12.cpp` (device descriptions).
+- igt-gpu-tools `lib/pciids.h` (device IDs).
+
+Also used from Mesa: `intel/vulkan/anv_image.c` (atomics and compression), `intel/perf/` (OA report layout),
+`intel/compiler/brw/brw_workaround.cpp` (Wa_1407528679).
 
 ## 3. Hardware overview
 
@@ -146,7 +173,7 @@ Also used from Linux: `i915/gt/intel_gt_pm.c`, `i915/gt/intel_gt.c` (suspend, re
   base (section 4.2). Contexts are scheduled through execlists (two ports) or by the GuC.
 - All engines address memory through per-context PPGTTs (4-level, 48 bits) or the global GTT. Memory accesses go through the GAM,
   which also owns the **aux table**: a 3-level translation from the address of a compressed main surface to the address of its CCS.
-  Each engine has its own aux-table base pointer and aux-TLB invalidation register.
+  Each engine has its own aux-TLB invalidation register and, except the blitter, its own aux-table base pointer (section 5.1).
 - A dual-subslice is two Gen11-style subslices sharing a sampler; fuses and software treat the DSS as the unit.
 - Compression: the render engine compresses colour (CCS_E, optionally with MCS for multisampling), depth (HiZ together with CCS; CCS without
   HiZ is not available on 12.0) and stencil (CCS); the media engines compress with a different CCS encoding ("media compression"). The
@@ -207,20 +234,52 @@ this document use. All are 32-bit unless stated. "Masked" means bits 31:16 are w
 |---|---|---|
 | `0x4200` (64-bit: `0x4200` low, `0x4204` high) | GFX_AUX_TABLE_BASE_ADDR | Render engine: graphics virtual address of the level-3 aux table. Must be 32 KiB aligned. Saved and restored with the context. |
 | `0x4208` | GFX_CCS_AUX_INV | Render: write bit 0 = 1 to invalidate the aux TLB; hardware clears it when done. |
-| `0x4210`, `0x4218` | VD0 base, VD0 invalidate | Video decode box 0. |
-| `0x4230`, `0x4238` | VE0 base (base offset by the pattern; unverified), VE0 invalidate | Video enhancement box 0. |
-| `0x4240`, `0x4248` | BCS base (unverified for 12.0; `0x4240` is the 12.5 genxml value), BCS invalidate | Blitter. |
-| `0x4290`, `0x4298` | VD2 base (unverified), VD2 invalidate | Video decode box 2. |
-| `0x42c0`, `0x42c8` | COMPCS0 base, invalidate | Compute engine; not present on Xe-LP. |
+| `0x4210`/`0x4214`, `0x4218` | VD0 base (low/high), VD0 invalidate | Video decode box 0. |
+| `0x4220`/`0x4224`, `0x4228` | VD1 base, VD1 invalidate | Video decode box 1 (not exposed on Xe-LP). |
+| `0x4230`/`0x4234`, `0x4238` | VE0 base, VE0 invalidate | Video enhancement box 0. |
+| `0x4248` | BCS invalidate | Blitter. There is no blitter aux-table base on 12.0 (below). |
+| `0x4290`/`0x4294`, `0x4298` | VD2 base, VD2 invalidate | Video decode box 2. |
+| `0x42a0`/`0x42a4`, `0x42a8` | VD3 base, VD3 invalidate | Video decode box 3 (not exposed on Xe-LP). |
+| `0x42b0`/`0x42b4`, `0x42b8` | VE1 base, VE1 invalidate | Video enhancement box 1 (not exposed on Xe-LP). |
+| `0x42c0`/`0x42c4`, `0x42c8` | COMPCS0 base, invalidate | Compute engine; listed by the PRM but no Xe-LP part has one. |
 | `0x43f4` | AUX_ERR_DBG | Aux-table error debug (read to diagnose a bad table). |
 
-The invalidate offsets for VD0, VE0, BCS and VD2 are from the kernel header and the base offsets for GFX, VD0 and COMPCS0 from
-`gen120.xml`; the three base offsets marked unverified follow the same "invalidate minus 8" pattern. Only the blitter one appears in a
-source, and that is the Xe-HPG (12.5) description (`gen125.xml`, `BCS_AUX_TABLE_BASE_ADDR = 0x4240`); Mesa programs a blitter aux
-base only on 12.5. On 12.0 Mesa's Vulkan driver loads `0x4210` (the VD0 register) from both its video and its copy queues, iris
-loads nothing on the blitter. For render work both load `0x4200`; for compute work iris loads `0x42c0` (COMPCS0) only when the
-kernel exposes a compute engine (never on 12.0, so it falls back to `0x4200`), while the Vulkan driver's compute-queue setup loads
-`0x42c0` on every Gen12 part.
+Sources: the invalidate offsets for render, VD0, VE0, BCS, VD2 and COMPCS0 are in the kernel header (`intel_gt_regs.h`); every base
+and invalidate offset of the video and compute engines is in Intel's media driver (`mhw_mmio_g12.h`) and in TGL PRM Vol 8 (the
+per-engine "user mode non-privileged registers" tables, which list each engine's own base/invalidate triple as writable from user
+batches). The bases therefore follow the "invalidate minus 8" pattern for every engine that has one.
+
+**The blitter has no aux-table base on 12.0.** TGL PRM Vol 8 lists no aux register among the blitter's non-privileged registers,
+and the blitter's context image has MI_NOOPs where the video engines save their aux base (see
+[Gen12XeLP.ContextImage.md](Gen12XeLP.ContextImage.md), section 2). `0x4240`/`0x4244` as a blitter base appears only in the Xe-HPG
+description (`gen125.xml`) and in the media driver's files for later media IP (`mhw_mmio_xe2_lpm_base.h`). The kernel still writes the
+blitter invalidate register `0x4248` and sets the CCS-flush bit of MI_FLUSH_DW on the copy engine (`gen8_engine_cs.c`), so the
+blitter does use the aux TLB: which table it walks is not documented (section 19). Mesa: on 12.0 its Vulkan driver loads `0x4210`
+(the VD0 register) from both its video and its copy queues; from the copy queue the PRM's allow list makes that load a no-op in an
+unprivileged batch (section 16.4), so it only takes effect if the kernel runs the batch privileged. iris loads nothing on the
+blitter. For render work both load `0x4200`; for compute work iris loads `0x42c0` (COMPCS0) only when the kernel exposes a compute
+engine (never on 12.0, so it falls back to `0x4200`), while the Vulkan driver's compute-queue setup loads `0x42c0` on every Gen12 part.
+
+What the media driver loads (`codechal_mmc_g12.cpp`, `mhw_vebox_g12_X.cpp`): on a render context the render and COMPCS0 bases; on
+a video-enhancement context the VE0 base; on a video-decode context both the VD0 and the VD2 bases with absolute offsets, so the
+context works whichever box the kernel places it on.
+
+Tiled-resource translation (TR-TT) registers, one block of six per engine (each block: `+0x0` TRTT_CR control, `+0x4` VA range,
+`+0x8`/`+0xc` level-3 table base low/high, `+0x10` null-tile value, `+0x14` invalidate), all writable from user batches on their own
+engine (TGL PRM Vol 8, the per-engine non-privileged register tables; the media driver's `mhw_mmio_g12.h` confirms only the
+render block, as its remap range `0x4400`-`0x441f`):
+
+| Engine | Block |
+|---|---|
+| Render | `0x4400`-`0x4414` |
+| VD0 | `0x4420`-`0x4434` |
+| VD1 | `0x4440`-`0x4454` |
+| VE0 | `0x4460`-`0x4474` |
+| Blitter | `0x4480`-`0x4494` |
+| VD2 | `0x4520`-`0x4534` |
+| VD3 | `0x4540`-`0x4554` |
+| VE1 | `0x4560`-`0x4574` |
+| COMPCS0 | `0x4580`-`0x4594` |
 
 ### 5.2 Per-engine registers (offset from the engine base)
 
@@ -423,10 +482,30 @@ with a 180 s limit; if that also fails, defer the probe.
 ### 6.5 Engine command-streamer register access from batches
 
 MI_LOAD_REGISTER_IMM, MI_LOAD_REGISTER_MEM, MI_STORE_REGISTER_MEM and MI_LOAD_REGISTER_REG take absolute MMIO offsets. Two header
-bits change that: bit 19 ("CS MMIO", Gen11+) makes offsets relative to the executing engine's base, and bit 17 ("MMIO remap", used
-by the kernel for the aux invalidation write) asks the hardware to remap the offset to the executing engine's copy of the register
-(exact remapping rules are not in the sources). Bit 12 of an LRI header forces
-a posted write. From an unprivileged batch only whitelisted registers can be written (section 16.4); others are silently dropped.
+bits change that (intel-media-driver `mhw_mi_hwcmd_g12_X.h`, which carries the hardware description of these commands):
+
+- **Bit 19, add CS MMIO start offset** (Gen11+). The register address is an offset from the executing engine's MMIO base: bits 22:2
+  of the address are a dword offset added to the base. While the hardware restores a context image only bits 11:2 are used, so
+  offsets in an image must be below `0x1000`. Example: address `0x2000` with bit 19 set, executed on the render engine (base
+  `0x2000`), writes `0x4000`.
+- **Bit 17, MMIO remap enable.** The address is looked up, before any other use, in a remap table of the executing engine's
+  class, which maps the instance-0 address of a per-instance register to the copy belonging to the instance that runs the command.
+  There is one table for render and compute together (so a render-engine address also reaches the compute engine's copy), one for
+  video decode and one for video enhancement; the description names no table for the blitter, which has a single instance. Software can therefore write instance-0 addresses
+  (VD0's `0x4210` aux base, for example) into a batch or context without knowing which instance will run it. The kernel sets it on
+  the aux-invalidation write (`gen8_engine_cs.c`, section 10.5); the context image's aux section uses it on every engine
+  (header `0x1102100F`, [Gen12XeLP.ContextImage.md](Gen12XeLP.ContextImage.md)).
+- MI_LOAD_REGISTER_REG has separate bits for its two addresses: bit 16 remap and bit 18 add-offset for the source, bit 17 remap
+  and bit 19 add-offset for the destination.
+
+The table contents themselves are not published. The media driver sets the remap bit only on a render or compute context, and
+only for addresses in these ranges, which shows what the render/compute table covers: `0x2000`-`0x27ff` (render command streamer),
+`0x4200`-`0x420f` (render aux table), `0x4400`-`0x441f` (render TR-TT), and the compute front ends `0x1a000`-`0x1a7ff`,
+`0x1c000`-`0x1c7ff`, `0x1e000`-`0x1e7ff`, `0x26000`-`0x267ff` (`mhw_mi_g12_X.h`, `mhw_mmio_g12.h`). On video engines it uses
+absolute addresses of each instance (both VD0 and VD2 aux bases), not remapping.
+
+Bit 12 of an LRI header forces a posted write. From an unprivileged batch only the registers the hardware allows (section 16.4)
+can be written; a load to any other register is turned into a no-op.
 
 ## 7. Initialization
 
@@ -853,7 +932,7 @@ relative to the engine base).
 | 0x14 / 0x15 | register offset / value | base + 0x1c4 RING_INDIRECT_CTX |
 | 0x16 / 0x17 | register offset / value | base + 0x1c8 RING_INDIRECT_CTX_OFFSET |
 | 0x18 / 0x19 | register offset / value | base + 0x180 RING_CCID |
-| 0x1a / 0x1b | register offset / value | base + 0x2b4 (not named in sources) |
+| 0x1a / 0x1b | register offset / value | base + 0x2b4 SEMAPHORE_TOKEN |
 | 0x1c-0x20 | MI_NOOP | padding |
 | 0x21 | MI_LOAD_REGISTER_IMM header | 0x11081011 (9 registers, force posted) |
 | 0x22 / 0x23 | register offset / value | base + 0x3a8 RING_CTX_TIMESTAMP |
@@ -885,7 +964,7 @@ relative to the engine base).
 | 0x14 / 0x15 | register offset / value | base + 0x1c4 RING_INDIRECT_CTX |
 | 0x16 / 0x17 | register offset / value | base + 0x1c8 RING_INDIRECT_CTX_OFFSET |
 | 0x18 / 0x19 | register offset / value | base + 0x180 RING_CCID |
-| 0x1a / 0x1b | register offset / value | base + 0x2b4 (not named in sources) |
+| 0x1a / 0x1b | register offset / value | base + 0x2b4 SEMAPHORE_TOKEN |
 | 0x1c-0x20 | MI_NOOP | padding |
 | 0x21 | MI_LOAD_REGISTER_IMM header | 0x11081011 (9 registers, force posted) |
 | 0x22 / 0x23 | register offset / value | base + 0x3a8 RING_CTX_TIMESTAMP |
@@ -898,29 +977,29 @@ relative to the engine base).
 | 0x30 / 0x31 | register offset / value | base + 0x274 PDP0 UDW |
 | 0x32 / 0x33 | register offset / value | base + 0x270 PDP0 LDW |
 | 0x34 | MI_LOAD_REGISTER_IMM header | 0x11081005 (3 registers, force posted) |
-| 0x35 / 0x36 | register offset / value | base + 0x1b0 (not named in sources) |
-| 0x37 / 0x38 | register offset / value | base + 0x5a8 (not named in sources) |
-| 0x39 / 0x3a | register offset / value | base + 0x5ac (not named in sources) |
+| 0x35 / 0x36 | register offset / value | base + 0x1b0 POSH_LRCA |
+| 0x37 / 0x38 | register offset / value | base + 0x5a8 CONTEXT_SCHEDULING_ATTRIBUTES |
+| 0x39 / 0x3a | register offset / value | base + 0x5ac PREEMPTION_STATUS (read-only) |
 | 0x3b-0x40 | MI_NOOP | padding |
 | 0x41 | MI_LOAD_REGISTER_IMM header | 0x11080001 (1 registers) |
 | 0x42 / 0x43 | register offset / value | base + 0x0c8 RING_R_PWR_CLK_STATE |
 | 0x44-0x50 | MI_NOOP | padding |
 | 0x51 | MI_LOAD_REGISTER_IMM header | 0x11081065 (51 registers, force posted) |
-| 0x52 / 0x53 | register offset / value | base + 0x588 (not named in sources) |
-| 0x54 / 0x55 | register offset / value | base + 0x588 (not named in sources) |
-| 0x56 / 0x57 | register offset / value | base + 0x588 (not named in sources) |
-| 0x58 / 0x59 | register offset / value | base + 0x588 (not named in sources) |
-| 0x5a / 0x5b | register offset / value | base + 0x588 (not named in sources) |
-| 0x5c / 0x5d | register offset / value | base + 0x588 (not named in sources) |
+| 0x52 / 0x53 | register offset / value | base + 0x588 BB_STACK_WRITE_PORT |
+| 0x54 / 0x55 | register offset / value | base + 0x588 BB_STACK_WRITE_PORT |
+| 0x56 / 0x57 | register offset / value | base + 0x588 BB_STACK_WRITE_PORT |
+| 0x58 / 0x59 | register offset / value | base + 0x588 BB_STACK_WRITE_PORT |
+| 0x5a / 0x5b | register offset / value | base + 0x588 BB_STACK_WRITE_PORT |
+| 0x5c / 0x5d | register offset / value | base + 0x588 BB_STACK_WRITE_PORT |
 | 0x5e / 0x5f | register offset / value | base + 0x028 RING_EXCC |
 | 0x60 / 0x61 | register offset / value | base + 0x09c RING_MI_MODE |
 | 0x62 / 0x63 | register offset / value | base + 0x0c0 RING_INSTPM |
-| 0x64 / 0x65 | register offset / value | base + 0x178 (not named in sources) |
-| 0x66 / 0x67 | register offset / value | base + 0x17c (not named in sources) |
+| 0x64 / 0x65 | register offset / value | base + 0x178 PR_CTR_CTL (watchdog control, section 13.2) |
+| 0x66 / 0x67 | register offset / value | base + 0x17c PR_CTR_THRSH (watchdog threshold) |
 | 0x68 / 0x69 | register offset / value | base + 0x358 RING_TIMESTAMP |
-| 0x6a / 0x6b | register offset / value | base + 0x170 (not named in sources) |
-| 0x6c / 0x6d | register offset / value | base + 0x150 (not named in sources) |
-| 0x6e / 0x6f | register offset / value | base + 0x154 (not named in sources) |
+| 0x6a / 0x6b | register offset / value | base + 0x170 BB_START_ADDR_UDW |
+| 0x6c / 0x6d | register offset / value | base + 0x150 BB_START_ADDR |
+| 0x6e / 0x6f | register offset / value | base + 0x154 BB_ADD_DIFF |
 | 0x70 / 0x71 | register offset / value | base + 0x158 RING_BB_OFFSET |
 | 0x72 / 0x73 | register offset / value | base + 0x41c MI_PREDICATE_RESULT_1 |
 | 0x74 / 0x75 | register offset / value | base + 0x600 CS_GPR0 low |
@@ -960,9 +1039,14 @@ relative to the engine base).
 | 0xb8 | MI_NOOP | padding |
 | 0xb9 | MI_BATCH_BUFFER_END | 0x05000001 in the default image |
 
-Registers marked "(not named in sources)" are slots the hardware saves whose offsets the kernel lists without a name; a driver
-only needs to write the offsets so the image is valid. The dwords between the end of this list and the end of the image are engine
-state the hardware owns.
+The names of the slots the kernel lists only by offset come from TGL PRM Vol 8 ("CSFE Execlist Context") and Vol 9 ("Register
+State Context"); the xe driver uses the same names for `0x178`/`0x17c` (`xe/regs/xe_engine_regs.h`). A driver only needs to write
+the offsets so the image is valid. The dwords between the end of this list and the end of the image are state the hardware owns;
+their full layout, as the PRM gives it, is in [Gen12XeLP.ContextImage.md](Gen12XeLP.ContextImage.md): the render image to its
+end (dword `0x812`, MI_BATCH_BUFFER_END, followed by 127 MI_NOOPs), and the other engines' image to dword `0xcf`, including the
+blitter's two extra registers and each engine's aux-table and tiled-resource section. Where the PRM and the kernel disagree
+(a missing CONTEXT_CONTROL row, the bit-19 setting of some LRI headers, LRI headers that announce more registers than the table
+names) the companion notes it.
 
 Initial values a driver writes (everything else starts as zero or as the recorded default image):
 
@@ -1216,6 +1300,43 @@ Compression modes and how they are selected:
 
 The data port (image load/store, untyped access) honours compression on Gen12, unlike earlier generations.
 
+**CCS encoding** (TGL PRM Vol 5, "CCS Surface Encodings"). Each 4-bit CCS code describes 128 bytes of render (3D) data, that is
+two 64-byte cache lines CL1 (upper) and CL0 (lower). The media engines compress 256-byte blocks (four lines CL3…CL0) and store the
+same 4-bit code twice, once for each 128-byte half. Per line the table gives the two 32-byte halves: un uncompressed, cp compressed
+data, clr at the clear value (nothing stored; the reader substitutes the clear colour), x unused. "Not used" means the PRM lists
+the code but says the encoder does not produce it.
+
+| Code | 3D name | 3D CL1 / CL0 | 3D meaning | Media name | Media CL3 / CL2 / CL1 / CL0 |
+|---|---|---|---|---|---|
+| 0 | 3D_1to1 | un un / un un | uncompressed | Media_1to1 | all un |
+| 1 | 3D_4to1_Mono | x x / x cp | 128 B in 32 B | Media_4to1_Mono | - / - / x x / x cp |
+| 2 | 3D_4to3_UCU | un un / x cp | upper uncompressed, lower compressed | Media_4to3_UCU (not used) | - / - / un un / x cp |
+| 3 | 3D_2to1_CCL | un un / clr clr | upper uncompressed, lower clear | Media_8to6_UCU (not used) | un un / un un / x x / cp cp |
+| 4 | 3D_FDV0 | x x / x x | whole 128 B reads as zero | Media_8to1_Mono | x x / x x / x x / x cp (256 B in 32 B) |
+| 5 | 3D_Null_Tile | x x / x x | tile is null | Media_8to2_Mono | x x / x x / x x / cp cp (256 B in 64 B) |
+| 6 | 3D_4to2_Mono | x x / cp cp | 128 B in 64 B | Media_4to2_Mono | - / - / x x / cp cp |
+| 7 | (not used) | x x / x x | - | Media_8to6_UCL (not used) | x x / cp cp / un un / un un |
+| 8 | 3D_4to3_UCL | x cp / un un | lower uncompressed, upper compressed | Media_4to3_UCL (not used) | - / - / x cp / un un |
+| 9 | 3D_4to3_Mono (not used) | x cp / cp cp | 128 B in 96 B | Media_4to3_Mono (not used) | - / - / x cp / cp cp |
+| A | 3D_4to2_Individual | x cp / x cp | each 64 B compressed to 32 B on its own | Media_4to2_Individual (not used) | - / - / x cp / x cp |
+| B | 3D_4to1_CCL | x cp / clr clr | upper compressed, lower clear | Media_8to3_Mono | x x / x x / x cp / cp cp (256 B in 96 B) |
+| C | 3D_2to1_CCU | clr clr / un un | upper clear, lower uncompressed | Media_8to4_Mono | x x / x x / cp cp / cp cp (256 B in 128 B) |
+| D | 3D_ML | x x / cp cp | machine-learning specific | Media_8to5_Mono | x x / x cp / cp cp / cp cp (256 B in 160 B) |
+| E | 3D_4to1_CCU | clr clr / x cp | upper clear, lower compressed | Media_8to6_Mono | x x / cp cp / cp cp / cp cp (256 B in 192 B) |
+| F | 3D_ClearClear | clr clr / clr clr | both lines at the clear value | Media_8to7_Mono (not used) | x cp / cp cp / cp cp / cp cp (256 B in 224 B) |
+
+**Media-compressed surface allocation** (TGL PRM Vol 5, "Media Memory Compression"): a surface the media engines may compress
+is allocated one tile wider than its normal pitch ("pitch + 1"; for example 17 tiles instead of 16 for a 1920-wide NV12 surface),
+because the extra tile at the right edge holds compression control information. The surface width itself is unchanged. With
+4 KiB pages the widest compressible surface is 4K pixels for 8-bit RGBA (2×2K for stereo); with 64 KiB pages, 16K (2×8K).
+Whether this still applies to Gen12's aux-table media compression is **(unverified)**: the page sits next to the CCS table that
+the PRM says covers parts before unified compression, and the Gen12 media-compression framebuffer modifier in the kernel
+(`drm_fourcc.h`) and Mesa's isl describe no such padding (section 19).
+
+Code 0 means uncompressed, so a CCS filled with zeros describes a surface whose main data is valid as it stands. The layout of the
+compressed bytes inside a block (the compression algorithm) is not published, and the table does not say how the FCV variant of
+CCS_E (Wa_1607794140) differs at the code level (section 19).
+
 Fast clear and resolve are draw operations with special pixel-shader state, as on Gen9: `3DSTATE_PS` "render target fast clear
 enable" for a clear, and "render target resolve type" = full or partial for resolves; depth and HiZ operations use
 `3DSTATE_WM_HZ_OP`. Gen12 specifics:
@@ -1267,17 +1388,181 @@ separate plane parameters and does not use the aux table. Scan-out buffers use M
 
 ## 13. Video and other engines
 
+### 13.1 Engines
+
 - **Blitter (BCS0):** accepts the legacy XY blit packets and, new in Gen12, `XY_BLOCK_COPY_BLT` (header `0x5040000a`, 12 dwords)
   and `XY_FAST_COLOR_BLT`. On 12.0 the block copy takes linear and Y-tiled surfaces only. MOCS for blits comes from `BLIT_CCTL`
-  unless the packet has its own fields. The blitter has its own aux-table base and invalidation register.
+  (`0x22204`) unless the packet has its own fields. The blitter has an aux-TLB invalidation register (`0x4248`) but no aux-table
+  base register of its own (section 5.1).
 - **Video decode boxes (VCS0, VCS2):** MFX (AVC, MPEG-2, VC-1, JPEG, VP8), HCP (HEVC, VP9), AVP (AV1 decode; a dummy AV1 tile decode
   is needed before real tiles on TGL/RKL/DG1/ADL, Wa_1508208842), VDENC (low-power encode) and HUC pipes. Packets are in
   [Gen12XeLP.MediaCommands.md](Gen12XeLP.MediaCommands.md). Rocket Lake has a single box.
 - **Video enhancement box (VECS0):** VEBOX (deinterlace, denoise, colour processing) packets, also in the media companion.
 - **SFC (scaler and format converter):** shared hardware attached to a decode-box pair and an enhancement box; it is locked
   implicitly by whichever engine uses it, which matters for resets (section 15.4).
-- Video-box power: each box has separate HCP and MFX power gates (section 15.2); `MI_FORCE_WAKEUP` in a batch requests them.
-- Media surfaces written with compression use the media CCS encoding and aux-table entries with the planar/YUV format codes.
+- Video-box power: each box has separate HCP and MFX power gates (section 15.2); `MI_FORCE_WAKEUP` in a batch requests them, and
+  the last request is saved in the context image (dword `0xb6`, [Gen12XeLP.ContextImage.md](Gen12XeLP.ContextImage.md)). Intel's
+  media driver issues it at the start of every decode batch: MFX well on for AVC, MPEG-2, VC-1, JPEG and VP8, HEVC well on for
+  HEVC and VP9 (`codechal_decode_avc_g12.cpp`, `codechal_decode_hevc_g12.cpp`).
+- Media surfaces written with compression use the media CCS encoding (section 9.4) and aux-table entries with the planar/YUV
+  format codes.
+
+### 13.2 Per-context watchdog counter
+
+Every engine has a counter pair saved in its context image (render dwords `0x64`-`0x67`, the same dwords on the other engines):
+`PR_CTR_CTL` at engine base + `0x178` and `PR_CTR_THRSH` at base + `0x17c` (names from TGL PRM Vol 8 and `xe/regs/xe_engine_regs.h`;
+both are in the PRM's list of registers a user batch may write, section 16.4). Intel's media driver uses them as a hang watchdog
+(`mhw_mi_g12_X.cpp`, `media_common/agnostic/common/hw/mhw_mi.h`):
+
+1. At the start of a batch write `PR_CTR_CTL` = 1 (stop), so a counter left running by a batch that hung is reset.
+2. Write `PR_CTR_THRSH` = threshold in timestamp counts. The driver assumes 19 200 counts per millisecond (a 19.2 MHz timestamp).
+   Its Gen12 code picks the threshold from the frame size: decode 10 ms below 3840×2160 pixels, 20 ms from 3840×2160, 60 ms from
+   7680×4320; encode 50 ms below 1920×1080, 100 ms from 1920×1080, 500 ms from 3840×2160, 2000 ms from 7680×4320. (The shared
+   header also defines an 80 ms AV1 value and larger "plus" values; the Gen12 code does not use them.)
+3. Write `PR_CTR_CTL` = 0 (start).
+4. At the end of the batch write `PR_CTR_CTL` = 1.
+
+Register addresses the media driver uses (`mhw_mmio_g12.h`): render `0x2178`/`0x217c`, VCS0 `0x1c0178`/`0x1c017c`, VECS
+`0x1c8178`/`0x1c817c`, and for its contexts on the second decode box `0x1c4178`/`0x1c417c`. That last pair is engine base
+`0x1c4000` (VCS1), which no Xe-LP part has: the second box on Tiger Lake, DG1 and Alder Lake is VCS2 at base `0x1d0000`, so its
+pair is `0x1d0178`/`0x1d017c` (engine base + `0x178`/`0x17c`, as the PRM and `xe_engine_regs.h` define them). A driver should use
+the running engine's own base; the media driver's VCS1 constant points at an engine these parts do not have. In `PR_CTR_CTL` bit 31 selects what is counted and bits 30:0 hold the
+operation (0 start, 1 stop) (`xe_engine_regs.h`). What the hardware does when the count passes the threshold (which interrupt, and
+whether the engine is reset) is not in any source read (section 19); neither i915 nor xe enables the watchdog.
+
+### 13.3 Protected content (PXP), integrated parts only
+
+Source: `i915/pxp/`. PXP lets the video engines decode into encrypted (protected) memory that only the display can read. The key
+control unit (KCR) registers are at base `0x32000`:
+
+| Offset | Name | Use |
+|---|---|---|
+| `0x320f0` | KCR_INIT | Masked. Bit 14: allow the display and the ME to write protected memory. Set when PXP is started. |
+| `0x320f8` | KCR_GLOBAL_TERMINATE | Write 1 to terminate all sessions (after the per-session termination below). |
+| `0x32260` | KCR_SIP | Session-in-play bitmask: bit n set when session n is live. |
+
+Sessions are created by the CSME firmware through the MEI "PXP" component (the kernel talks to it over the MEI bus as a TEE).
+Message header (all 32-bit): API version (`major << 16 | minor`, 4.2 here), command id, status (reply) or stream id (request:
+bit 0 session valid, bit 1 application type, bits 17:2 session id), payload length. Commands: `0x1e` initialise session (payload:
+protection mode, 2 = heavy, and the session id), `0x7` invalidate stream key (3 reserved dwords; reply 1). Status codes: 0 success,
+`0x1002` API version not supported, `0x100e` firmware not ready, `0x101a`/`0x101f` platform configuration (KF1) not verified or
+bad, `0x4013` operation not permitted.
+
+Start: set KCR_INIT bit 14; ask the firmware to create the arbitration session (id `0xf`, the default session user space uses);
+wait up to 250 ms for bit 15 of KCR_SIP.
+
+Termination of a session (a batch on a video-decode context of the kernel's own):
+
+| Step | Command | Encoding |
+|---|---|---|
+| 1 | MFX_WAIT with PXP and MFX sync | `0x68000300` |
+| 2 | MI_FLUSH_DW (protected mode off), address 0, data 0 | `0x13000001`, 0, 0 |
+| 3 | MI_SET_APPID with the session id in the low bits | `0x07000000 \| id` |
+| 4 | MFX_WAIT | as step 1 |
+| 5 | MI_FLUSH_DW with protected-memory enable (bit 22), store-index (bit 21) and store-dword post-sync; address = hardware status page dword `0x60` with the GGTT bit (bit 2) | `0x13604001`, `0x184`, 0 |
+| 6 | MFX_WAIT | as step 1 |
+| 7 | CRYPTO_KEY_EXCHANGE, then a zero dword (terminate the selected session inline) | `0x76090000`, 0 |
+| 8 | MFX_WAIT, then a zero dword | as step 1, 0 |
+
+Then wait up to 250 ms for the session's KCR_SIP bit to clear, write 1 to KCR_GLOBAL_TERMINATE, and send "invalidate stream key"
+for the session to the firmware.
+
+Interrupts: enable register `0x190040` and mask `0x1900f0` ("crypto" bank), events in bits 31:16: bit 1 PXP state terminated
+(the hardware lost the keys, for example across a power transition), bit 2 application terminated at the firmware's request,
+bit 3 state-reset complete. They arrive as class "other", instance 4 (KCR). On the first two the kernel marks PXP inactive at
+once, invalidates every object and context that used protected content, and runs the termination sequence; bit 3 completes it.
+
+### 13.4 DG1 graphics security controller (GSC)
+
+DG1 has no PXP; instead its security controller exposes host-embedded controller interfaces (HECI, the MEI protocol) inside BAR 0
+(sources: `i915/gt/intel_gsc.c`, `i915/i915_reg.h`, `drivers/misc/mei/hw-me-regs.h`, `drivers/misc/mei/gsc-me.c`):
+
+| Interface | Base in BAR 0 | Use |
+|---|---|---|
+| HECI1 | `0x258000` | Defined by the kernel, not driven on DG1 ("not yet implemented"). |
+| HECI2 | `0x259000`, length `0xffc` | Firmware interface ("mei-gscfi"); the kernel creates an auxiliary device for the MEI driver. |
+
+Registers inside an interface (offsets from its base), the standard MEI host interface:
+
+| Offset | Name | Use |
+|---|---|---|
+| `0x000` | H_CB_WW | Host circular-buffer write window: the host writes message dwords here. |
+| `0x004` | H_CSR | Host control/status: bit 0 interrupt enable, bit 1 interrupt status (write 1 to clear), bit 2 interrupt generate (tell the firmware), bit 3 ready, bit 4 reset; bits 15:8 read pointer, 23:16 write pointer, 31:24 buffer depth in dwords. Bit 5/6: D0i3 interrupt enable/status. |
+| `0x008` | ME_CB_RW | Firmware circular-buffer read window. |
+| `0x00c` | ME_CSR_HA | Firmware control/status, host read-only: same layout as H_CSR (bit 3 firmware ready). |
+| `0x010` | H_HPG_CSR | Host power gating. |
+| `0x030` | ME_TRC | Firmware trace status. |
+| `0x800` | H_D0I3C | D0i3 control. |
+| `0xc40`, `0xc48`, `0xc60`, `0xc64`, `0xc68`, `0xc6c` | FWSTS1-6 | Firmware status words (the PCI-config status registers of a normal MEI device, at `0xc00` + their config offset). |
+
+Interrupts: enable `0x190044`, mask `0x1900f4` ("GUnit/CSME" bank); interface n reports in bit 15 - n (HECI1 bit 15, HECI2
+bit 14); class "other", instance 6. The message protocol above the circular buffer (bus messages, client enumeration) is the
+generic MEI host bus protocol, which the kernel's separate MEI driver speaks over the auxiliary device; the graphics driver
+itself only creates that device and forwards the interrupt, so it needs no more than this section. The firmware services carried
+over a GSC HECI are in [GuCHuC.GscServices.md](GuCHuC.GscServices.md).
+
+### 13.5 Observation architecture (OA performance counters)
+
+Sources: `i915/i915_perf.c`, `i915/i915_perf_oa_regs.h`, `gt/intel_gt_regs.h`; Mesa `src/intel/perf/`. Gen12 splits the unit into
+a global part (OAG), which samples all contexts into a buffer, and a per-render-context part (OAR), whose counters live in the
+render context image (192 dwords at dword `0x518`).
+
+| Offset | Name | Fields |
+|---|---|---|
+| `0xdaf4` | OAG_OACONTROL | bit 0 enable; bits from 2: report format (5 = A32u40_A4u32_B8_C8, 256-byte reports). |
+| `0xdaf8` | OAG_OA_DEBUG | Masked. bit 1 no context-switch reports, bit 2 no "GO 1→0" reports, bit 5 no clock-ratio reports, bit 6 include the clock ratio in reports. |
+| `0xdafc` | OAG_OASTATUS | bit 0 report lost, bit 1 buffer overflow, bit 2 counter overflow. Write 0 to clear. |
+| `0xdb00` | OAG_OAHEADPTR | Read position (GGTT address; bits 31:6). |
+| `0xdb04` | OAG_OATAILPTR | Write position (bits 31:6, mask `0xffffffc0`). |
+| `0xdb08` | OAG_OABUFFER | bit 0 = 1 GGTT (0 PPGTT); bits 5:3 size: 0 = 128 KiB … 7 = 16 MiB; bits 31:6 base address. |
+| `0x2b28` | OAG_OAGLBCTXCTRL | bit 0 counter resume, bit 1 timer enable, bits from 2: timer period exponent. |
+| `0x2960` | OAR_OACONTROL | bit 0 enable, bits from 1: format. Context-saved (dword `0x5b0`). |
+| `0x2968` | OAR_OASTATUS | OAR status. |
+| `0x2360` | OACTXCONTROL (engine base + `0x360`) | Context-saved (render dword `0x140`). |
+| `0xceec` | OA_TLB_INV_CR | Write 1 to invalidate the OA TLB; hardware clears it. |
+| `0x8718` | SQCNT1 | bit 30: performance-monitor enable. |
+| `0xd04` | RPM_CONFIG1 | bit 9: NOA (signal routing) enable. |
+
+The timer period is 2^(exponent + 1) timestamp ticks. CONTEXT_CONTROL bit 8 (masked) enables the OAR counters of a context.
+
+Enable sequence (global sampling):
+
+1. Allocate a 16 MiB buffer, map it in the GGTT at a 16 MiB-aligned address, and clear it.
+2. Write OAG_OASTATUS = 0, OAG_OAHEADPTR = base, then OAG_OABUFFER = base | size 7 | GGTT, then OAG_OATAILPTR = base. The buffer
+   register must be written after the head and before the tail.
+3. OAG_OA_DEBUG: masked-set bits 5 and 6; masked-clear bit 1 when reports are wanted in the buffer, masked-set it otherwise.
+4. OAG_OAGLBCTXCTRL = counter resume | timer enable | period exponent << 2, or 0 for no periodic reports.
+5. Set SQCNT1 bit 30. For a single-context stream set OAR_OACONTROL (format << 1 | 1) and CONTEXT_CONTROL bit 8 in that
+   context's image.
+6. Load the metric set's configuration registers (below; they include RPM_CONFIG1 and so the NOA enable) with
+   MI_LOAD_REGISTER_IMM from a batch on the render engine, followed by a short wait for the NOA network to settle.
+7. Program the buffer as in step 2 and write OAG_OACONTROL = format << 2 | 1.
+
+Disable: OAG_OACONTROL = 0, wait up to 50 ms for bit 0 to read 0, write 1 to OA_TLB_INV_CR and wait up to 50 ms for it to clear;
+when the stream closes, clear the context's OAR enable, RPM_CONFIG1 bit 9 and SQCNT1 bit 30.
+
+Registers a metric set may program (the kernel accepts nothing else from user space): multiplexer `0xd00`-`0xd04`, NOA configuration
+`0xd0c`-`0xd2c`, `0x9840` (GDT chicken bits), NOA write `0x9884`-`0x9888`, `0x20cc`; boolean counters `0x2b2c`, start triggers
+`0xd900`-`0xd91c`, report triggers `0xd920`-`0xd93c`, counter event controls `0xd940`-`0xd97c`, `0xdc00`-`0xdc3c`, `0xdc40`,
+`0xdc44`; flexible EU counter configuration `0xe458`, `0xe558`, `0xe658`, `0xe758`, `0xe45c`, `0xe55c`, `0xe65c`. The metric sets
+themselves (which values select which signals) are Intel's per-platform tables in Mesa (`src/intel/perf/oa-tgl.xml` and siblings).
+
+Report layout, format 5 (64 dwords): dword 0 report id (bits 25:19 reason: 1 timer, 8 context switch, 0x20 clock-ratio change;
+bit 16 context id valid), dword 1 timestamp, dword 2 context id, dword 3 GPU clock ticks, dwords 4-35 the low 32 bits of the
+40-bit A counters 0-31 (the high bytes are packed in dwords 40-47), dwords 36-39 A counters 32-35, dwords 48-55 B counters,
+dwords 56-63 C counters. The registers that hold the same counters can be read by user batches (section 16.4: `0x2700`, `0x2b00`,
+`0xd900` blocks and the OAR block at `0x2800`).
+
+### 13.6 Virtualisation
+
+- GVT-g (mediated pass-through in i915) supports Broadwell through Comet Lake only (`i915/intel_gvt.c`); no Gen12 part.
+- SR-IOV: the xe driver marks Tiger Lake and Alder Lake S, P and N as SR-IOV capable (not Rocket Lake or DG1) (`xe/xe_pci.c`). It
+  requires GuC submission. A virtual function sees `VF_CAP_REG (0x1901f8)` bit 0 = 1. GGTT entries carry the owning function's id
+  in bits 11:2 (`xe/regs/xe_gtt_defs.h`), so the physical function's driver can give each function its own GGTT range. The
+  provisioning protocol between the physical function and the GuC (VF bootstrap, relay, provisioning KLVs, and on 12.0 the
+  `VIRTUAL_CTRL_REG` guest-GTT-update bit and the registers a VF may read) is in [GuCHuC.SrIov.md](GuCHuC.SrIov.md). That file's
+  platform list includes Rocket Lake; `xe/xe_pci.c` in the Linux tree used here does not set `has_sriov` for Rocket Lake, so
+  this document follows `xe_pci.c`.
 
 ## 14. Interrupts
 
@@ -1360,16 +1645,62 @@ To disable: write 0 to `PG_ENABLE` and `RC_CONTROL`.
 
 ### 15.3 Frequency (RPS)
 
-Frequencies are expressed as ratios in units of 50/3 MHz (16.67 MHz). Request a frequency by writing `ratio << 23` to
-`RPNSWREQ (0xa008)`; read the current one from `RPSTAT1 (0x1381b4)` bits 19:11. For hardware-assisted autonomous up/down
-interrupts: idle hysteresis `0xa070` = 10; program the up and down evaluation intervals `0xa068`, `0xa06c` and thresholds
-`0xa02c`, `0xa030` (in timestamp units; the kernel uses up intervals of 16, 13 or 10 ms and a down interval of 32 ms, with
-thresholds as a percentage of the interval); then
-`RP_CONTROL (0xa024)` = enable (bit 7) + hardware normal media mode (`2 << 9`) + media-is-graphics (bit 8) + up busy-average
-(`2 << 3`) + down idle-average (2). Up/down threshold events arrive as GT power-management interrupts (class "other", instance 1)
-once unmasked in `0x1900ec`/`0x19003c` and in `PMINTRMSK (0xa168)`. With the GuC, SLPC replaces all of this
-([GuCHuC.md](GuCHuC.md)). Minimum, efficient and maximum ratios come from the RP-state capability register and PCODE (not
-transcribed; see Open gaps).
+Frequencies are expressed as ratios in units of 50/3 MHz (16.67 MHz): MHz = ratio × 50 / 3. Request a frequency by writing
+`ratio << 23` to `RPNSWREQ (0xa008)`; read the current one from `RPSTAT1 (0x1381b4)` bits 19:11. With the GuC, SLPC replaces
+everything below ([GuCHuC.md](GuCHuC.md)). Source for this section: `gt/intel_rps.c`, `gt/intel_llc.c`, `gt/intel_gt_clock_utils.c`,
+`include/drm/intel/mchbar_regs.h`, `include/drm/intel/intel_pcode_regs.h`.
+
+**Limits.** The MCHBAR registers are mirrored into GT MMIO at `0x140000`:
+
+| Offset | Name | Use |
+|---|---|---|
+| `0x145998` | RP_STATE_CAP | bits 7:0 RP0 (maximum), bits 15:8 RP1 (not used on Gen10+), bits 23:16 RPn (minimum). Units of 50 MHz. |
+| `0x145994` | RP_STATE_LIMITS | Current hardware limits (read for diagnostics). |
+| `0x145ef0` | FREQ_INFO_REC | bits 15:8 RPe/RP1, the efficient frequency, in 50 MHz units. |
+| `0x145948` | GT_PERF_STATUS | Current frequency (diagnostics). |
+| `0x145e04` | DCLK | bits 3:0 memory clock in units of 266.67 MHz (used for the ring table). |
+
+Multiply each 50 MHz value by 3 to get a ratio in 16.67 MHz units. The kernel then sets: hardware minimum = RPn, hardware
+maximum = RP0, RP1 = FREQ_INFO_REC's value. The efficient frequency starts as RP1 and is replaced, if the PCODE read succeeds, by
+PCODE command `0x1a` (dynamic duty-cycle control, a read): DATA0 bits 15:8 × 3, clamped to [minimum, maximum]. The software
+limits start at the hardware limits, the boost frequency at the maximum, the idle frequency at the minimum.
+
+**Ring (LLC) frequency table**, integrated parts only (not DG1, which has no shared LLC): for each GPU ratio g in 50 MHz units from
+the maximum down to the minimum, PCODE command `0x8` (write minimum-frequency table) with DATA0 = `g | ring << 16 | ia << 8`, where
+on Gen9 and later ring = g and ia = 0 (the CPU frequency is left to the CPU's own governor). Command `0x9` reads the table back.
+
+**Autonomous up/down events.** Program once (Gen9+): idle hysteresis `0xa070` = 10, then set the minimum frequency. On each change
+of power mode the kernel writes:
+
+| Register | Value |
+|---|---|
+| `0xa068` RP_UP_EI | up interval |
+| `0xa02c` RP_UP_THRESHOLD | up interval × up threshold (95 %) |
+| `0xa06c` RP_DOWN_EI | down interval |
+| `0xa030` RP_DOWN_THRESHOLD | down interval × down threshold (85 %) |
+| `0xa024` RP_CONTROL | enable (bit 7) + hardware normal media mode (`2 << 9`) + media-is-graphics (bit 8) + up busy-average (`2 << 3`) + down idle-average (2); no media turbo bit on Gen10+ |
+
+The interval and threshold registers count in units of 16 timestamp ticks: value = ceil(time_ns × timestamp_Hz / 10^9 / 16)
+(timestamp frequency, section 15.1). The kernel's intervals are 16000/32000 (low power), 13000/32000 (between) and 10000/32000
+(high power) up/down, converted as microseconds (time_ns = value × 1000; the kernel notes that the hardware's own unit is
+1.28 µs), and the threshold time is interval × percentage × 10 ns.
+
+Power-mode transitions on each new ratio v: low → between when v > efficient + 1 and rising; between → low when v ≤ efficient and
+falling; between → high when v ≥ RP0 and rising; high → between when v < (RP1 + RP0) / 2 and falling. At the minimum software limit
+the mode is low, at the maximum it is high; an interactive client forces high.
+
+After each frequency change:
+
+1. `RP_INTERRUPT_LIMITS (0xa014)` = maximum software limit `<< 23`, plus minimum software limit `<< 14` only when v is at or below
+   the minimum (setting the lower limit earlier loses a down event right after RC6 exit).
+2. `PMINTRMSK (0xa168)`: unmask up-interval-expired (bit 2) and up-threshold (bit 5) only below the maximum, and up-interval-expired,
+   down-threshold (bit 4) and down-timeout (bit 6) only above the minimum; keep bit 9 (ARAT expired) unmasked when the GuC submits.
+   Bit 1 is down-interval-expired.
+
+Interrupt handling (events arrive as GT power-management interrupts, class "other", instance 1, unmasked in `0x1900ec`/`0x19003c`):
+on up-threshold the step doubles (starting at +1) unless already at the maximum; on down-timeout go to the efficient frequency, or
+to the minimum if already at or below it; on down-threshold the step doubles downwards (starting at -1) unless at the minimum. Add
+the step, clamp to the software limits, and request the result. A client boost request jumps straight to the boost frequency.
 
 ### 15.4 Reset
 
@@ -1507,9 +1838,21 @@ register offset, combined with: bits 29:28 access (0 read/write, 1 read-only, 2 
 | Render | `0x7304` COMMON_SLICE_CHICKEN3 | read/write |
 | Other engines | `base + 0x3a8` CTX_TIMESTAMP | read-only |
 
-Mesa also writes `L3ALLOC`, `FF_MODE2`, `CS_CHICKEN1`, `CS_DEBUG_MODE2`, `GT_MODE`, the aux-table base and invalidation registers
-and the CS GPRs from unprivileged batches without a kernel whitelist entry; the hardware's built-in allow list that permits this is
-not in the sources.
+On top of these slots the hardware has a fixed allow list per engine (TGL PRM Vol 8), generated into
+[Gen12XeLP.Privilege.md](Gen12XeLP.Privilege.md) with the read-only list and the behaviour of privileged commands in an
+unprivileged batch. In short: every engine may write its own GPRs, `NOPID`, `INSTPM`, predicate results, the watchdog pair
+`PR_CTR_CTL`/`PR_CTR_THRSH` and its own aux-table and TR-TT registers; the render engine additionally the pipeline-statistics and
+stream-output counters, the 3DPRIM and dispatch-dimension registers, `MI_PREDICATE_*`, `BB_OFFSET`, the OAR context registers,
+`CACHE_MODE_0/1`, `GT_MODE`, `PSS_MODE`, `Z_DISCARD_EN`, `COMMON_SLICE_CHICKEN2`, `CMD_BUFF_CTL`, `VSR_PUSH_CONSTANT_BASE` and the L3
+registers `LSQCREG1/4/5/6`, `L3ALLOCREG`, `L3TCCNTLREG`; the blitter `BCS_SWCTRL` and `BLIT_CCTL`; the video engines the MFX block
+(512 dwords at base + `0x800`), the HEVC block and the VDENC block. All engines may read the OA counters, OA status and pointers,
+the RC6 residency counters and the RPS status registers.
+
+Checked against what Mesa writes from unprivileged batches: `L3ALLOC` (`0xb134`), `GT_MODE` (`0x7008`), the render and compute
+aux-table bases and the CS GPRs are in the hardware list. `FF_MODE2` (`0x6604`), `CS_CHICKEN1` (`0x2580`) and `CS_DEBUG_MODE2`
+(`0x20d8`) are in neither the hardware list nor the kernel's FORCE_TO_NONPRIV slots, so by the PRM those loads become no-ops; the
+VD0 aux base `0x4210` that Mesa's Vulkan driver loads from its copy queue is not in the blitter's list either (section 5.1).
+Whether these writes really are dropped is a hardware test (section 19).
 
 ### 16.5 Other platform quirks
 
@@ -1524,8 +1867,15 @@ not in the sources.
 - **DG1:** PCODE must report initialisation complete before the GT is touched; first 1 MiB of LMEM reserved; no video-box power
   gating bits in `PG_ENABLE`; no LLC; display MOCS is the ordinary L3 entry.
 - **Alder Lake N** must load the Alder Lake S GuC image.
+- **Wa_1407528679** (all Xe-LP): EU fusion can run a thread pair's block with every channel off, so NoMask instructions with side
+  effects need an "any channel live" predicate and NoMask dependencies need their own NoMask SYNC. A compiler rule, described in
+  [ExecutionUnitIsa.md](ExecutionUnitIsa.md) (its workaround table).
+- **Atomics on compressed surfaces** (12.0): memory atomics on CCS-compressed data are not supported and give undefined results;
+  the surface must be resolved first. Mesa's Vulkan driver therefore disables compression on storage images that may be viewed as
+  R32 integer (`intel/vulkan/anv_image.c`, quoting Intel's specification page 44930). The related ID 1406337848 ("atomics are slow
+  on compressed surfaces") is applied by Mesa only on 12.5.
 - Applicability by stepping and the remaining Mesa-side IDs (those with no code path of their own on these platforms) are listed in
-  `src/intel/dev/mesa_defs.json`.
+  `src/intel/dev/mesa_defs.json`; three of them have no code anywhere (section 19).
 
 ## 17. Kernel-to-user interface
 
@@ -1565,25 +1915,71 @@ fences) is common to all generations and described in [MemoryAndSubmission.md](M
 13. Aux table: build, load the base, invalidate; CCS_E render targets, then fast clear and resolve, then HiZ+CCS, stencil CCS, MCS.
     *Test:* render compressed, sample compressed, resolve and compare with an uncompressed render.
 14. Display of a CCS-modifier framebuffer; media engines; GuC/HuC if wanted.
+15. Privilege: run user batches from PPGTT (unprivileged) and keep kernel batches in the GGTT. *Test:* a user batch's LRI to a
+    register in [Gen12XeLP.Privilege.md](Gen12XeLP.Privilege.md) section 2 reads back; one to a register outside it (for example
+    `FF_MODE2`) leaves the old value and sets the privilege-violation bit in the engine's error identity register.
+16. RPS limits and the ring table from section 15.3. *Test:* RP0, RP1 and RPn read from `0x145998`/`0x145ef0` are ordered
+    RP0 ≥ RP1 ≥ RPn; requesting RP0 under load shows RP0 in RPSTAT1.
+17. Observation counters (section 13.5). *Test:* a periodic stream at exponent e produces reports whose timestamps differ by
+    2^(e+1) ticks; the GPU-clock field advances.
+18. Protected content (integrated only, section 13.3) and, on DG1, the HECI2 interface (section 13.4). *Test:* KCR_SIP bit 15 sets
+    after session creation and clears after the termination batch; on DG1 HECI2's ME_CSR_HA reports ready after a host reset.
 
 ## 19. Open gaps
 
 - Display engine, GuC/HuC protocols, EU instruction set and the generic memory/submission model are in the shared documents, not
-  here.
-- The aux-table base register offsets for the blitter, video enhancement box and second video decode box (`0x4240`, `0x4230`,
-  `0x4290`) are inferred from the invalidation offsets (unverified for 12.0; only `0x4240` appears in a source, the Xe-HPG genxml).
-  Neither Mesa nor the kernel programs them on 12.0: the kernel never loads an aux base, and Mesa loads only the render, VD0 and
-  compute ones (its Vulkan copy queue writes the VD0 register; whether the blitter honours that is not stated in either source).
-- Several register slots in the context image are known only by offset ("not named in sources").
-- The GT size of Rocket Lake device ID 4C80 (kernel ID list only, not in Mesa's) is unverified.
-- RPS limits (RP-state capability register, PCODE frequency queries) are not transcribed.
-- The hardware's built-in command-parser allow list for unprivileged register writes is not in the sources; section 16.4 lists
-  only what the kernel adds and what Mesa relies on.
-- `Gen12XeLP.Registers.md` parts 2 and 3 are filtered by name only and still contain some registers and fields of other
-  generations; field semantics there are names from the kernel header, not descriptions.
-- The CCS data encoding itself (what the 2-bit/4-bit codes per block mean, the FCV distinction at the bit level) and the media CCS
-  encoding are not described in either source tree.
-- Performance counters (OA), PXP/protected-content session set-up, GVT/SR-IOV, and the HECI/GSC interface on DG1 are not covered.
-- Mesa workaround IDs listed for these platforms in `mesa_defs.json` without a code path (for example 14010755945, 1406337848,
-  1407528679, 1409392000, 14018126777) are not described because the sources do not say what they require.
-- Nothing here has been checked on real hardware.
+  here ([DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md), [GuCHuC.md](GuCHuC.md), [ExecutionUnitIsa.md](ExecutionUnitIsa.md),
+  [MemoryAndSubmission.md](MemoryAndSubmission.md)). SR-IOV provisioning is in [GuCHuC.SrIov.md](GuCHuC.SrIov.md) (section 13.6).
+
+### Needs a hardware test
+
+Facts a source documents (or leaves open) that only a run on a real Xe-LP machine can settle. Nothing in this document has been
+checked on hardware.
+
+- **Which aux table the blitter walks.** On 12.0 the blitter has an aux-TLB invalidation register (`0x4248`) but no aux-table base
+  in the PRM's register lists or its context image (section 5.1). Searched: Linux, Mesa, intel-media-driver, igt, compute-runtime,
+  TGL PRM Vol 8. Test: with the render aux base pointing at a valid table and nothing else loaded, blit a CCS-compressed surface
+  with XY_BLOCK_COPY_BLT and compare with a resolved copy.
+- **Watchdog expiry.** What happens when `PR_CTR_THRSH` is reached (interrupt bit, engine reset or both) is not in Linux, Mesa,
+  intel-media-driver or TGL PRM Vol 8 (section 13.2); no driver enables the watchdog, so a driver can leave it off. Test: a
+  looping batch with a 1 ms threshold, watching GT_INTR_DW0/DW1 and the engine's error identity register.
+- **PRM inconsistencies in the non-render context image**: the blitter-only registers are written as `0x02200`/`0x02204`, the aux
+  section's position is given two ways, and whether the saved MI_FORCE_WAKEUP is re-issued on restore is not stated
+  ([Gen12XeLP.ContextImage.md](Gen12XeLP.ContextImage.md), section 2 notes 2, 3 and 5). The kernel writes none of these dwords.
+  Test: read a saved blitter and video context image.
+- **"Pitch + 1" for media compression** (section 11.4): whether Gen12's aux-table media compression still needs the extra tile.
+  Test: decode into a media-compressed surface without the padding and check the output and the neighbouring memory.
+- Mesa's unprivileged writes to `FF_MODE2` (`0x6604`), `CS_CHICKEN1` (`0x2580`) and `CS_DEBUG_MODE2` (`0x20d8`) are dropped,
+  since they are in neither the PRM's allow list nor the kernel's FORCE_TO_NONPRIV slots (section 16.4). Test: write each from a
+  PPGTT batch and read it back with MI_STORE_REGISTER_MEM from a privileged batch.
+- Mesa's Vulkan copy queue's load of `0x4210` is a no-op on the blitter (section 5.1). Same method.
+- The context image layouts of [Gen12XeLP.ContextImage.md](Gen12XeLP.ContextImage.md) beyond the dwords the kernel writes.
+  Test: dump a saved image and walk its LRI headers.
+- The MMIO remap behaviour (section 6.5): an LRI with bit 17 set to `0x4210` from a context running on VCS2 writes `0x4290`.
+- The RPS register values and the ring-table PCODE command (section 15.3), the OA enable sequence and report layout (section
+  13.5), the PXP termination batch (section 13.3) and the DG1 HECI2 interface (section 13.4) are taken from the kernel and Intel's
+  media driver, and have not been run here.
+
+### Not needed by a driver
+
+- **Unnamed render context slots.** Four MI_LOAD_REGISTER_IMM groups of the render image announce more registers than the PRM's
+  table names (dwords `0x0d1`, `0x43a`, `0x78d`, `0x7b9`; [Gen12XeLP.ContextImage.md](Gen12XeLP.ContextImage.md), note 3). They are
+  saved and restored by the hardware; a driver writes only the slots the kernel lists (section 10.2).
+- **CCS codes for the FCV variant and the compressed-data format.** TGL PRM Vol 5 gives the 4-bit CCS codes (section 11.4) but not
+  how the "fast-clear values written through" variant of CCS_E (Wa_1607794140) differs at the code level, nor the compression
+  algorithm. Searched: Mesa (isl, blorp, iris, anv), Linux, TGL PRM Vol 5 and 14. A driver selects the mode and lets the hardware
+  write and read the CCS; it never interprets the codes beyond "all zero = uncompressed".
+- **DG1 HECI message protocol.** Section 13.4 gives the interface registers. The MEI bus protocol above them is spoken by the
+  separate MEI driver, not by the graphics driver; the GSC services are in [GuCHuC.GscServices.md](GuCHuC.GscServices.md).
+
+### No public source
+
+- **`Gen12XeLP.Registers.md` parts 2 and 3** are filtered by name only and still contain some registers and fields of other
+  generations; field semantics there are names from the kernel header, not descriptions. The authoritative list is TGL PRM Volume 2c
+  (register reference). It is published, but no copy could be retrieved in this work (the TGL parts exceed the retrieval size
+  limit and the DG1 copy on x.org/freedesktop.org answered 403), so in practice no readable source was available. The same volume
+  gives the bit position of GFX_MODE's "Privilege Check Disable" ([Gen12XeLP.Privilege.md](Gen12XeLP.Privilege.md), section 3); a
+  driver keeps the checks enabled and does not need that bit.
+- **Workaround IDs without any code.** `mesa_defs.json` lists 14010755945, 1409392000 and 14018126777 for these platforms, but no
+  code path for them (or for their per-platform sibling IDs) exists in Mesa, Linux, intel-media-driver or igt, and TGL PRM Vol 14
+  does not list them. What they require is unknown; only Intel's internal database describes them.

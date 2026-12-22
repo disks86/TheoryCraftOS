@@ -2,7 +2,9 @@
 
 Companion to [Svga.md](Svga.md). Generated from the SVGA device headers in Mesa `src/gallium/drivers/svga/include/` (commit 3a97c266) and
 Linux `drivers/gpu/drm/vmwgfx/` (commit 21eda3ea). Offsets and sizes were computed by compiling the headers (the command bodies and most
-table structures are declared byte-packed), constants by evaluating them.
+table structures are declared byte-packed), constants by evaluating them. Register and FIFO-register descriptions that cite another
+source (the commented VMware headers, the SVGA SDK, VirtualBox, QEMU) were added by hand from the sources listed in
+[Svga.md](Svga.md) section 2.
 
 ## 1. Index registers
 
@@ -25,7 +27,7 @@ reading or writing BAR0 + 1 (value port). On SVGA3 (15AD:0406) register *n* is t
 | 11 | 0x02C | SVGA_REG_BLUE_MASK | Read-only. Blue channel mask. |
 | 12 | 0x030 | SVGA_REG_BYTES_PER_LINE | Read-only. Legacy framebuffer pitch in bytes. |
 | 13 | 0x034 | SVGA_REG_FB_START | Read-only. Guest-physical address of the framebuffer (legacy; use the BAR). |
-| 14 | 0x038 | SVGA_REG_FB_OFFSET | Read-only. Offset of the visible image from the start of VRAM. |
+| 14 | 0x038 | SVGA_REG_FB_OFFSET | Read-only. Offset of the visible image from the start of VRAM, chosen by the device; re-read after every mode change (`svga_interface.txt`). QEMU and VirtualBox return 0. |
 | 15 | 0x03C | SVGA_REG_VRAM_SIZE | Read-only. Exact VRAM size in bytes (the BAR may be larger). |
 | 16 | 0x040 | SVGA_REG_FB_SIZE | Read-only. Size of the visible framebuffer in bytes. |
 | 17 | 0x044 | SVGA_REG_CAPABILITIES | Read-only. SVGA_CAP_* bits. Valid from SVGA_ID_1. |
@@ -34,8 +36,8 @@ reading or writing BAR0 + 1 (value port). On SVGA3 (15AD:0406) register *n* is t
 | 20 | 0x050 | SVGA_REG_CONFIG_DONE | Write 1 after the FIFO registers are initialised; the device then starts reading the FIFO. Write 0 to stop. |
 | 21 | 0x054 | SVGA_REG_SYNC | Write a reason (1 = generic, 2 = FIFO full) to make the device process the FIFO now. |
 | 22 | 0x058 | SVGA_REG_BUSY | Read-only. Non-zero while the device is still processing after a SYNC write. |
-| 23 | 0x05C | SVGA_REG_GUEST_ID | Guest OS identifier (legacy, informational). |
-| 24 | 0x060 | SVGA_REG_DEAD | Unused, formerly cursor ID. |
+| 23 | 0x05C | SVGA_REG_GUEST_ID | Guest OS identifier (legacy, informational; deprecated, VMware `svga_reg.h` (2021)). |
+| 24 | 0x060 | SVGA_REG_DEAD | Unused, formerly cursor ID; drivers must never write it (VMware `svga_reg.h` (2021)). |
 | 25 | 0x064 | SVGA_REG_CURSOR_X | Legacy cursor-bypass position X. |
 | 26 | 0x068 | SVGA_REG_CURSOR_Y | Legacy cursor-bypass position Y. |
 | 27 | 0x06C | SVGA_REG_CURSOR_ON | Legacy cursor-bypass visibility (SVGA_CURSOR_ON_*). |
@@ -53,7 +55,7 @@ reading or writing BAR0 + 1 (value port). On SVGA3 (15AD:0406) register *n* is t
 | 39 | 0x09C | SVGA_REG_DISPLAY_WIDTH | Display topology: width. |
 | 40 | 0x0A0 | SVGA_REG_DISPLAY_HEIGHT | Display topology: height. |
 | 41 | 0x0A4 | SVGA_REG_GMR_ID | GMR (version 1) definition: selects the GMR id (superseded by SVGA_CMD_DEFINE_GMR2). |
-| 42 | 0x0A8 | SVGA_REG_GMR_DESCRIPTOR | GMR (version 1): PPN of the first SVGAGuestMemDescriptor page (unverified usage; not used by Linux). |
+| 42 | 0x0A8 | SVGA_REG_GMR_DESCRIPTOR | Write-only. GMR (version 1): PPN of the first SVGAGuestMemDescriptor page; the device reads the chain synchronously during the write; 0 deletes the GMR selected by GMR_ID (VMware `svga_reg.h` (2021); procedure in Svga.md 5.2). Not used by Linux. |
 | 43 | 0x0AC | SVGA_REG_GMR_MAX_IDS | Read-only. Number of GMR ids (with SVGA_CAP_GMR or GMR2). |
 | 44 | 0x0B0 | SVGA_REG_GMR_MAX_DESCRIPTOR_LENGTH | Read-only. Maximum descriptors in one GMR version-1 descriptor list. |
 | 45 | 0x0B4 | SVGA_REG_TRACES | 1 = device traces guest writes to the framebuffer (no explicit updates needed); 0 = guest sends updates. |
@@ -61,17 +63,17 @@ reading or writing BAR0 + 1 (value port). On SVGA3 (15AD:0406) register *n* is t
 | 47 | 0x0BC | SVGA_REG_MEMORY_SIZE | Read-only. Total guest memory the device may use for GMRs plus VRAM, in bytes. |
 | 48 | 0x0C0 | SVGA_REG_COMMAND_LOW | Command buffers: low 32 bits of the SVGACBHeader physical address OR'd with the context number (bits 5..0). The write submits. |
 | 49 | 0x0C4 | SVGA_REG_COMMAND_HIGH | Command buffers: high 32 bits of the SVGACBHeader physical address. Write before COMMAND_LOW. |
-| 50 | 0x0C8 | SVGA_REG_MAX_PRIMARY_MEM | Read-only. Largest primary (scanout) bounding-box memory in bytes; replaces VRAM size as the limit. |
-| 51 | 0x0CC | SVGA_REG_SUGGESTED_GBOBJECT_MEM_SIZE_KB | Read-only. Suggested guest-backed object memory in KiB (without SVGA_CAP2_GB_MEMSIZE_2). |
+| 50 | 0x0C8 | SVGA_REG_MAX_PRIMARY_MEM | Read-only. Largest primary (scanout) bounding-box memory in bytes; replaces VRAM size as the limit. The 2021 header names it `SVGA_REG_MAX_PRIMARY_BOUNDING_BOX_MEM`, with this name as an alias. |
+| 51 | 0x0CC | SVGA_REG_SUGGESTED_GBOBJECT_MEM_SIZE_KB | Read-only. Suggested guest-backed object memory in KiB; the legacy form of register 76 for drivers that cannot convert it to 64-bit bytes (VMware `svga_reg.h` (2021)). |
 | 52 | 0x0D0 | SVGA_REG_DEV_CAP | 3D device capabilities: write an SVGA3D_DEVCAP_* index, then read the 32-bit value from the same register. |
-| 53 | 0x0D4 | SVGA_REG_CMD_PREPEND_LOW | Low half of an address the device prepends to command buffers (unverified; not used by Linux). |
-| 54 | 0x0D8 | SVGA_REG_CMD_PREPEND_HIGH | High half of the prepend address (unverified; not used by Linux). |
+| 53 | 0x0D4 | SVGA_REG_CMD_PREPEND_LOW | Prepend command-buffer submission register, low half (SVGA_CAP_CMD_BUFFERS_2, VMware `svga_reg.h` (2021)); its protocol is not described (open gap, Svga.md section 19). Not used by Linux; VirtualBox reads 0. |
+| 54 | 0x0D8 | SVGA_REG_CMD_PREPEND_HIGH | Prepend submission register, high half (as register 53; open gap). |
 | 55 | 0x0DC | SVGA_REG_SCREENTARGET_MAX_WIDTH | Read-only. Maximum screen-target width. |
 | 56 | 0x0E0 | SVGA_REG_SCREENTARGET_MAX_HEIGHT | Read-only. Maximum screen-target height. |
 | 57 | 0x0E4 | SVGA_REG_MOB_MAX_SIZE | Read-only. Largest single MOB in bytes. |
-| 58 | 0x0E8 | SVGA_REG_BLANK_SCREEN_TARGETS | Blank screen targets (unverified semantics; not used by Linux). |
+| 58 | 0x0E8 | SVGA_REG_BLANK_SCREEN_TARGETS | Named only; no header describes it (open gap, Svga.md section 19). Not used by Linux; VirtualBox reads 0. |
 | 59 | 0x0EC | SVGA_REG_CAP2 | Read-only. SVGA_CAP2_* bits; present when SVGA_CAP_CAP2_REGISTER is set. |
-| 60 | 0x0F0 | SVGA_REG_DEVEL_CAP | Read-only. Development capabilities (not used by drivers). |
+| 60 | 0x0F0 | SVGA_REG_DEVEL_CAP | Read-only. Development capabilities (not used by drivers; VirtualBox reads 0). |
 | 61 | 0x0F4 | SVGA_REG_GUEST_DRIVER_ID | Driver identification (SVGA_CAP2_DX2): write the driver id, the three version words, then SVGA_REG_GUEST_DRIVER_ID_SUBMIT. |
 | 62 | 0x0F8 | SVGA_REG_GUEST_DRIVER_VERSION1 | Driver identification: first version word. |
 | 63 | 0x0FC | SVGA_REG_GUEST_DRIVER_VERSION2 | Driver identification: second version word. |
@@ -79,23 +81,23 @@ reading or writing BAR0 + 1 (value port). On SVGA3 (15AD:0406) register *n* is t
 | 65 | 0x104 | SVGA_REG_CURSOR_MOBID | Cursor MOB (SVGA_CAP2_CURSOR_MOB): write the id of a MOB holding SVGAGBCursorHeader + image to define the cursor. |
 | 66 | 0x108 | SVGA_REG_CURSOR_MAX_BYTE_SIZE | Read-only. Largest cursor MOB in bytes. |
 | 67 | 0x10C | SVGA_REG_CURSOR_MAX_DIMENSION | Read-only. Largest cursor width/height. |
-| 68 | 0x110 | SVGA_REG_FIFO_CAPS | Read-only. FIFO capabilities as a register (SVGA3 has no FIFO memory) (unverified usage). |
+| 68 | 0x110 | SVGA_REG_FIFO_CAPS | Read-only. FIFO capability bits as a register (SVGA3 has no FIFO memory). VirtualBox returns FENCE, PITCHLOCK, CURSOR_BYPASS_3, RESERVE, GMR2, SCREEN_OBJECT_2 on SVGA3 and 0 on SVGA II; what a VMware host returns is an open gap. Linux does not read it. |
 | 69 | 0x114 | SVGA_REG_FENCE | Read-only. Last fence value the device passed (replaces SVGA_FIFO_FENCE on SVGA3). |
-| 70 | 0x118 | SVGA_REG_CURSOR4_ON | Cursor (SVGA_CAP2_EXTRA_REGS): visibility, SVGA_CURSOR_ON_*. |
+| 70 | 0x118 | SVGA_REG_CURSOR4_ON | Cursor (SVGA_CAP2_EXTRA_REGS): visibility, SVGA_CURSOR_ON_*. Registers 70..74 are `SVGA_REG_RESERVED1..5` in VMware `svga_reg.h` (2021), which predates EXTRA_REGS; VirtualBox reads them as 0. |
 | 71 | 0x11C | SVGA_REG_CURSOR4_X | Cursor: X of the hotspot in the global coordinate space. |
 | 72 | 0x120 | SVGA_REG_CURSOR4_Y | Cursor: Y of the hotspot. |
 | 73 | 0x124 | SVGA_REG_CURSOR4_SCREEN_ID | Cursor: screen id the position is relative to, or SVGA3D_INVALID_ID for global coordinates. |
 | 74 | 0x128 | SVGA_REG_CURSOR4_SUBMIT | Cursor: write 1 to apply the four CURSOR4 values atomically. |
-| 75 | 0x12C | SVGA_REG_SCREENDMA | Screen DMA support state (SVGA_CAP2_SCREENDMA_REG): SVGA_SCREENDMA_REG_* (unverified semantics). |
-| 76 | 0x130 | SVGA_REG_GBOBJECT_MEM_SIZE_KB | Read-only. Guest-backed object memory limit in KiB (with SVGA_CAP2_GB_MEMSIZE_2). |
-| 77 | 0x134 | SVGA_REG_REGS_START_HIGH32 | Read-only. High half of the register BAR physical address (unverified usage). |
-| 78 | 0x138 | SVGA_REG_REGS_START_LOW32 | Read-only. Low half of the register BAR physical address (unverified usage). |
-| 79 | 0x13C | SVGA_REG_FB_START_HIGH32 | Read-only. High half of the framebuffer physical address (unverified usage). |
-| 80 | 0x140 | SVGA_REG_FB_START_LOW32 | Read-only. Low half of the framebuffer physical address (unverified usage). |
-| 81 | 0x144 | SVGA_REG_MSHINT | Multisample hint (SVGA_CAP2_MSHINT): SVGA_REG_MSHINT_* (unverified semantics). |
+| 75 | 0x12C | SVGA_REG_SCREENDMA | Whether the screen DMA commands are available (SVGA_CAP2_SCREENDMA_REG): UNDEFINED 0, NOT_PRESENT 1, PRESENT 2 (VMware `svga_reg.h` (2021)). VirtualBox reads 0. |
+| 76 | 0x130 | SVGA_REG_GBOBJECT_MEM_SIZE_KB | Read-only. Most guest-backed object memory the device can keep resident at a time, in KiB (SVGA_CAP2_GB_MEMSIZE_2); keep the working set below it for best performance; convert to bytes in 64-bit arithmetic (VMware `svga_reg.h` (2021)). |
+| 77 | 0x134 | SVGA_REG_REGS_START_HIGH32 | Read-only. High half of the SVGA3 register BAR physical address (VMware `svga_reg.h` (2021)); repeats PCI configuration space. |
+| 78 | 0x138 | SVGA_REG_REGS_START_LOW32 | Read-only. Low half of the SVGA3 register BAR physical address. |
+| 79 | 0x13C | SVGA_REG_FB_START_HIGH32 | Read-only. High half of the SVGA3 VRAM BAR physical address (VMware `svga_reg.h` (2021)). |
+| 80 | 0x140 | SVGA_REG_FB_START_LOW32 | Read-only. Low half of the SVGA3 VRAM BAR physical address. |
+| 81 | 0x144 | SVGA_REG_MSHINT | Hint from the host (SVGA_CAP2_MSHINT) of the multisample quality the host prefers: DISABLED 0 (use only SVGA3D_MS_QUALITY_FULL), FULL 1, RESOLVED 2. May change at run time; guests may ignore it (VMware `svga_reg.h` (2021)). |
 | 82 | 0x148 | SVGA_REG_IRQ_STATUS | SVGA3 interrupt status: read pending SVGA_IRQFLAG_* bits, write the bits back to acknowledge. |
-| 83 | 0x14C | SVGA_REG_DIRTY_TRACKING | Dirty tracking granularity (SVGA_CAP2_DIRTY_TRACKING_REG): SVGA_REG_DIRTY_TRACKING_* (unverified semantics). |
-| 84 | 0x150 | SVGA_REG_FENCE_GOAL | Fence goal: the device raises SVGA_IRQFLAG_REG_FENCE_GOAL when SVGA_REG_FENCE reaches this value (unverified; not programmed by Linux 7.4). |
+| 83 | 0x14C | SVGA_REG_DIRTY_TRACKING | Dirty tracking granularity: PER_IMAGE 0, PER_SURFACE 1 (VMware `svga_reg.h` (2021); Mesa's CAP2 bit DIRTY_TRACKING_REG). Direction and effect are not described (open gap). |
+| 84 | 0x150 | SVGA_REG_FENCE_GOAL | Fence goal for SVGA_IRQFLAG_REG_FENCE_GOAL (mainline headers only; absent from the 2021 header and VirtualBox). Expected to work like FIFO FENCE_GOAL (equality); the comparison is an open gap. Not programmed by Linux 7.4. |
 | 85 | 0x154 | SVGA_REG_TOP | Number of defined index registers (not a register). |
 | 1024 | 0x1000 | SVGA_PALETTE_BASE | Start of the 256-entry palette: register BASE + 3*i + {0,1,2} = red, green, blue of entry i (8 bits each). |
 | 1792 | 0x1C00 | SVGA_SCRATCH_BASE | Start of the scratch registers (SVGA_REG_SCRATCH_SIZE of them). |
@@ -309,21 +311,21 @@ words are registers; with SVGA_CAP_EXTENDED_FIFO at least SVGA_FIFO_EXTENDED_MAN
 | 4 | 0x0010 | SVGA_FIFO_CAPABILITIES | Read-only. SVGA_FIFO_CAP_* bits (valid with SVGA_CAP_EXTENDED_FIFO). |
 | 5 | 0x0014 | SVGA_FIFO_FLAGS | SVGA_FIFO_FLAG_* bits written by the device (ACCELFRONT). |
 | 6 | 0x0018 | SVGA_FIFO_FENCE | Last fence value the device has passed (SVGA_FIFO_CAP_FENCE). |
-| 7 | 0x001C | SVGA_FIFO_3D_HWVERSION | Guest writes the 3D hardware version it supports / device reports (legacy). |
+| 7 | 0x001C | SVGA_FIFO_3D_HWVERSION | The host's 3D hardware version, written by the host when the FIFO is enabled if it accepts GUEST_3D_HWVERSION; 0 = no 3D (SVGA SDK `svga3d.c`). |
 | 8 | 0x0020 | SVGA_FIFO_PITCHLOCK | Fixed framebuffer pitch (SVGA_FIFO_CAP_PITCHLOCK). |
 | 9 | 0x0024 | SVGA_FIFO_CURSOR_ON | Cursor bypass 3: visibility. |
 | 10 | 0x0028 | SVGA_FIFO_CURSOR_X | Cursor bypass 3: X. |
 | 11 | 0x002C | SVGA_FIFO_CURSOR_Y | Cursor bypass 3: Y. |
 | 12 | 0x0030 | SVGA_FIFO_CURSOR_COUNT | Cursor bypass 3: incremented by the guest after each position update. |
-| 13 | 0x0034 | SVGA_FIFO_CURSOR_LAST_UPDATED | Cursor bypass 3: device copy of CURSOR_COUNT it last applied. |
+| 13 | 0x0034 | SVGA_FIFO_CURSOR_LAST_UPDATED | Cursor bypass 3: written by the host with the last time it updated the cursor (VMware `svga_reg.h` (2021); unit not given). |
 | 14 | 0x0038 | SVGA_FIFO_RESERVED | Bytes the guest has reserved in place at NEXT_CMD (SVGA_FIFO_CAP_RESERVE); 0 when not reserving. |
 | 15 | 0x003C | SVGA_FIFO_CURSOR_SCREEN_ID | Cursor bypass 3: screen id (SVGA_FIFO_CAP_SCREEN_OBJECT). |
-| 16 | 0x0040 | SVGA_FIFO_DEAD | Device writes non-zero if it can no longer process the FIFO (SVGA_FIFO_CAP_DEAD) (unverified usage). |
+| 16 | 0x0040 | SVGA_FIFO_DEAD | An arbitrary value written by the host (SVGA_FIFO_CAP_DEAD); drivers must not use it (VMware `svga_reg.h` (2021)). |
 | 17 | 0x0044 | SVGA_FIFO_3D_HWVERSION_REVISED | 3D hardware version (use instead of 3D_HWVERSION when SVGA_FIFO_CAP_3D_HWVERSION_REVISED). |
 | 32 | 0x0080 | SVGA_FIFO_3D_CAPS | First of 256 words of 3D capability records (SVGA3dFifoCapsRecordHeader + pairs). |
 | 287 | 0x047C | SVGA_FIFO_3D_CAPS_LAST | Last 3D caps word. |
-| 288 | 0x0480 | SVGA_FIFO_GUEST_3D_HWVERSION | 3D hardware version the guest driver supports (unverified usage). |
-| 289 | 0x0484 | SVGA_FIFO_FENCE_GOAL | Fence goal for SVGA_IRQFLAG_FENCE_GOAL (unverified usage). |
+| 288 | 0x0480 | SVGA_FIFO_GUEST_3D_HWVERSION | 3D protocol version of the guest driver; a 3D driver writes SVGA3D_HWVERSION_CURRENT here before CONFIG_DONE (SVGA SDK `svga.c`, `svga3d.c`). Linux does not write it. |
+| 289 | 0x0484 | SVGA_FIFO_FENCE_GOAL | Fence goal: the device raises SVGA_IRQFLAG_FENCE_GOAL when it passes a fence equal to this value (VMware `svga_reg.h` (2021); SVGA SDK `svga.c`). |
 | 290 | 0x0488 | SVGA_FIFO_BUSY | Guest sets to 1 together with an SVGA_REG_SYNC write; device clears it when idle. |
 | 291 | 0x048C | SVGA_FIFO_NUM_REGS | Number of FIFO registers (not a register). |
 
@@ -757,23 +759,18 @@ formats); `DXFMT_*` entries hold SVGA3D_DXFMT_* bits. SVGA3D_DEVCAP_MAX = 262.
 
 ### 3D hardware versions
 
-| Name | Value (major << 16 | minor) |
-|---|---|
-| SVGA3D_HWVERSION_WS5_RC1 | 0x00001 |
-| 1 | 0x00001 |
-| SVGA3D_HWVERSION_WS5_RC2 | 0x00002 |
-| 2 | 0x00002 |
-| SVGA3D_HWVERSION_WS51_RC1 | 0x00003 |
-| 3 | 0x00003 |
-| SVGA3D_HWVERSION_WS6_B1 | 0x10001 |
-| 1 | 0x00001 |
-| SVGA3D_HWVERSION_FUSION_11 | 0x10004 |
-| 4 | 0x00004 |
-| SVGA3D_HWVERSION_WS65_B1 | 0x20000 |
-| 0 | 0x00000 |
-| SVGA3D_HWVERSION_WS8_B1 | 0x20001 |
-| 1 | 0x00001 |
-| SVGA3D_HWVERSION_CURRENT | 0x20001 |
+Each value is major << 16 + minor (`SVGA3D_MAKE_HWVERSION`).
+
+| Name | Major | Minor | Value |
+|---|---|---|---|
+| SVGA3D_HWVERSION_WS5_RC1 | 0 | 1 | 0x00001 |
+| SVGA3D_HWVERSION_WS5_RC2 | 0 | 2 | 0x00002 |
+| SVGA3D_HWVERSION_WS51_RC1 | 0 | 3 | 0x00003 |
+| SVGA3D_HWVERSION_WS6_B1 | 1 | 1 | 0x10001 |
+| SVGA3D_HWVERSION_FUSION_11 | 1 | 4 | 0x10004 |
+| SVGA3D_HWVERSION_WS65_B1 | 2 | 0 | 0x20000 |
+| SVGA3D_HWVERSION_WS8_B1 | 2 | 1 | 0x20001 |
+| SVGA3D_HWVERSION_CURRENT | 2 | 1 | 0x20001 |
 
 ## 7. Limits (svga3d_limits.h)
 

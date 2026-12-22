@@ -220,7 +220,7 @@ rows below a register belong to it. "Value" rows are named constants for the fie
 | Field | `SCALER_OLEDCOEF2_R_TO_G` | `[19:10]` |
 | Field | `SCALER_OLEDCOEF2_R_TO_B` | `[9:0]` |
 | Reg/const | **`SCALER_DISPSLAVE0`** | `0x000000c0` |
-| Reg/const | **`SCALER_DISPSLAVE1`** | `0x000000c9` |
+| Reg/const | **`SCALER_DISPSLAVE1`** | `0x000000c9` (Linux header typo; the register is at 0x0c8, see [Vc4Display.md](Vc4Display.md) section 5) |
 | Reg/const | **`SCALER_DISPSLAVE2`** | `0x000000d0` |
 | Bit | `SCALER_DISPSLAVE_ISSUE_VSTART` | `[31]` |
 | Bit | `SCALER_DISPSLAVE_ISSUE_HSTART` | `[30]` |

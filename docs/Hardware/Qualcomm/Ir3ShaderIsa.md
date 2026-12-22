@@ -97,8 +97,8 @@ occupancy, and `wave_granularity`, waves the budget is shared over), from the de
 | A6xx gen4 (643, 644, 660, 663, 690, 7c+/8c Gen 3) | 64 | 2 | 128 × 2 × 16 or 128 × 4 × 16 per part | 127 |
 | 702 | 64 | 1 | 128 × 16 | 64 |
 | A7xx | 96 | 2 | 128 × 2 × 16 | 127 |
-| A8xx gen1 | 96 | 2 | 64 × 2 × 32 | 127 (inherited, unverified for A8xx) |
-| A8xx gen2 | 128 | 2 | 64 × 2 × 32 | 127 (inherited, unverified for A8xx) |
+| A8xx gen1 | 96 | 2 | 64 × 2 × 32 | 127 in the device table, inherited from A7xx; the vendor crash dump suggests a larger store (section 9.4) |
+| A8xx gen2 | 128 | 2 | 64 × 2 × 32 | as A8xx gen1 |
 
 `fibers_per_sp` is the per-SP private-memory multiplier (section 9.2). On A3xx and A4xx it is the per-SP size the vendor driver
 programs, in per-fiber units (A4xx: four-quad mode; a compute shader in two-quad mode alone gets 128); on A5xx it is the lowest value
@@ -124,8 +124,11 @@ Feature flags by generation group (A6xx+), which decide whether an instruction i
 ## 2. Sources
 
 All information comes from the following files; paths are relative to the Mesa tree (commit 3a97c266, 27.0.0-devel) unless
-marked "Linux" (tree at commit 21eda3ea, 7.4-rc7). Nothing was taken from vendor documentation; most of the encoding knowledge in
-these files was obtained by reverse engineering, so field names and the meaning of some bits are the reverse engineers'.
+marked "Linux" (tree at commit 21eda3ea, 7.4-rc7) or named after another tree (the rows after the Mesa and Linux ones). Qualcomm
+publishes no ISA documentation; most of the encoding knowledge in these files was obtained by reverse engineering, so field
+names and the meaning of some bits are the reverse engineers'. The only vendor material used is the Qualcomm KGSL kernel driver,
+which contains no ISA description but does contain register setups, GPU crash-dump block sizes and a few vendor-compiled shader
+binaries (decoded for this document, see sections 9.1 and 11.3.5).
 
 | Path | Used for |
 |---|---|
@@ -143,12 +146,19 @@ these files was obtained by reverse engineering, so field names and the meaning 
 | `src/freedreno/ir3/ir3_legalize_relative.c`, `ir3_alias.c`, `ir3_cp.c`, `ir3_lower_subgroups.c`, `ir3_nir_imul.py` | `(ul)`, alias tables, immediate forms, multiply sequences |
 | `src/compiler/nir/nir_opcodes.py` | exact arithmetic of the ir3-specific operations (`umul_16x16`, `imadsh_mix16_ir3`, 24-bit multiplies) |
 | `src/freedreno/common/freedreno_dev_info.py` | per-generation defaults (fibers per SP, wave granularity, compute local buffer) |
-| `src/freedreno/ir3/ir3_const.h`, `ir3_nir_analyze_ubo_ranges.c` | constant-file allocation and driver parameter layout |
+| `src/gallium/drivers/freedreno/ir3/ir3_const.h`, `src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c` | constant-file allocation and driver parameter layout |
 | `src/freedreno/common/freedreno_devices.py`, `freedreno_dev_info.h` | chips, register budgets, feature flags and quirks |
 | `src/freedreno/registers/adreno/a6xx.xml`, `a6xx_descriptors.xml`, `adreno_pm4.xml` | stage registers, UBO descriptor, `CP_LOAD_STATE6` |
 | `src/freedreno/vulkan/tu_shader.cc`, `tu_pipeline.cc`, `tu_cmd_buffer.cc` | A6xx-A8xx program state, shader upload, constant and shared-constant upload |
 | `src/gallium/drivers/freedreno/a3xx/fd3_program.c`, `a4xx/fd4_program.c`, `a5xx/fd5_program.c`, `ir3/ir3_const.h` | A3xx-A5xx upload and constants |
 | Linux `drivers/gpu/drm/msm/adreno/a6xx_gpu_state.c`, `a6xx_gpu_state.h` | SP shader-block names in the GPU crash dump |
+| `src/freedreno/ir3/ir3_compiler_nir.c` (sparse loads, `fsat`, `*add_sat`/`*sub_sat`, `convert_alu_types`, `load_sample_pos_from_id`, `load_workgroup_id`), `ir3_a6xx.c` (image loads), `ir3_nir.c` (sparse residency lowering), `ir3_nir_lower_load_sample_pos.c`, `instr-a3xx.h` (`sat_is_fsat`), `ir3/tests/disasm.c` | `.rck` residency check, `(sat)` on cat1 and integer cat2, `rgetpos`, A4xx compute system values |
+| `src/gallium/drivers/freedreno/a4xx/fd4_compute.c`, `src/gallium/drivers/freedreno/ir3/ir3_const.h` (`ir3_emit_cs_driver_params`), `src/freedreno/registers/adreno/a3xx.xml`, `a4xx.xml` | A3xx/A4xx compute constant injection |
+| `src/gallium/drivers/freedreno/a6xx/fd6_texture.cc`, `src/freedreno/vulkan/tu_cmd_buffer.cc`, `tu_clear_blit.cc`, `tu_descriptor_set.cc`/`.h`, `tu_device.cc` | `SP_xS_TSIZE`/`USIZE` contents, descriptor-set alignment the drivers use |
+| `src/freedreno/common/freedreno_devices.py` (`a8xx_gen2`, 810/812 entries), `freedreno_dev_info.h` (`has_dual_wave_dispatch`), `vulkan/tu_shader.cc` (compute `THREADSIZE` comment) | A8xx texture prefetch, compute wave-size programming |
+| Qualcomm KGSL (`reference/kgsl-msm8994/drivers/gpu/msm/adreno_a3xx.c` and `adreno_a4xx.c`: `_a3xx_pwron_fixup_fs_instructions`, `_a4xx_pwron_fixup_fs_instructions` and the command sequences around them; `reference/qcom-graphics-kernel/adreno_a5xx_packets.h`: `_a5xx_critical_pkts`, `_a5xx_critical_pkts_mem01`/`mem02` and the fixup table, placed by `adreno_a5xx.c` `a5xx_critical_packet_construct`; `reference/msm-3.4-kgsl/drivers/gpu/msm/adreno_a3xx.c`, an older A3xx setup) | vendor-compiled A3xx, A4xx and A5xx shader binaries and the A4xx compute setup that runs them (padding after `end`, `(ul)`, `a0.x` delay, `HLSQ_CL_*` values) |
+| Qualcomm KGSL (`reference/qcom-graphics-kernel/adreno_a6xx_snapshot.c`, `reference/kgsl-gen8/adreno_gen7_*_snapshot.h`, `adreno_gen8_*_snapshot.h`) | sizes of the SP instruction RAM and instruction tag blocks per generation (section 9.4) |
+| freedreno wiki, "A3xx shader instruction set architecture" (github.com/freedreno/freedreno/wiki) | the reverse engineers' early notes; agrees with the rest on `(ul)` marking the last relative-addressing instruction and on `sel` taking its condition from the middle source |
 
 ## 3. Hardware overview
 
@@ -202,7 +212,7 @@ regid = (num << 2) | comp        comp: 0 = x, 1 = y, 2 = z, 3 = w
 |---|---|---|
 | 0x00-0xbf | `r0.x`-`r47.w` (`hr0.x`-`hr47.w` when the operand is half) | GPRs |
 | 0xc0-0xdf | `r48.x`-`r55.w` | shared registers (A5xx+) |
-| 0xe0-0xf3 | `r56`-`r60` | not GPRs; avoid (unverified meaning) |
+| 0xe0-0xf3 | `r56`-`r60` | not GPRs. No source gives them a meaning: no compiler emits them, the disassembler prints them as plain register names, and the register allocator models nothing between the shared file and `a0.x`. Never emit them (section 19) |
 | 0xf4 | `a0.x` | address register 0 (regid(61, 0)) |
 | 0xf5 | `a1.x` | address register 1 (regid(61, 1)), A5xx+ |
 | 0xf8-0xfb | `p0.x`-`p0.w` | predicate registers (regid(62, c)) |
@@ -278,9 +288,11 @@ Ranges reserved by the hardware or firmware:
   `SP_UPDATE_CNTL` (0xbb08) with the `GFX_SHARED_CONST` bit, then set `HLSQ_SHARED_CONSTS.ENABLE` (0xbb11) and
   `SP_MODE_CNTL.SHARED_CONSTS_ENABLE` (0xab00 bit 3), then load the data with `CP_LOAD_STATE6` (opcode 0x36, graphics, state type
   constants) or `CP_LOAD_STATE6_FRAG` (compute, state type UBO), state block `SB6_UAV`, source direct, where `DST_OFF` and
-  `NUM_UNIT` count dwords instead of vec4 and `DST_OFF` must be a multiple of 16 dwords. Mesa keeps this order because, as it
-  presumes (unverified), `SP_UPDATE_CNTL` only clears a pending shared-constant load of an earlier pipeline while shared constants
-  are still enabled; otherwise stale values can land in the next draw's constants.
+  `NUM_UNIT` count dwords instead of vec4 and `DST_OFF` must be a multiple of 16 dwords. Keep this order. Mesa's reason
+  (`tu_pipeline.cc`, `tu6_emit_program_config`) is that the shared-constant bit of `SP_UPDATE_CNTL` only takes effect while
+  `HLSQ_SHARED_CONSTS` is enabled, so written after shared constants are disabled it would leave a pending shared-constant load
+  of the previous pipeline in place and stale values could land in a later draw's constants. Mesa states the first half as
+  a plain fact and marks the consequence as presumed; section 19 lists the experiment that would settle it.
 - A7xx and later have no hardware shared constants. Instead the command stream writes the values into the registers
   `SP_SHARED_CONSTANT_GFX[n]` (A7xx: 64 dwords at 0xab40; A8xx: 128 dwords at 0xab30) with a plain register write, and the
   shader's preamble copies them into its own constant file with `stsc c[DST], SRC, SIZE`, which reads `SIZE` dwords starting at
@@ -303,7 +315,7 @@ have their own layouts after the first registers); the generated table is author
 
 | Offset in block | Register | Contents |
 |---|---|---|
-| +0x00 | `SP_xS_CNTL_0` | `THREADMODE`[0], `HALFREGFOOTPRINT`[6:1], `FULLREGFOOTPRINT`[12:7], `BRANCHSTACK`[19:13], `MERGEDREGS`[20] (VS only; the VS bit applies to every geometry stage, the FS has its own), `EARLYPREAMBLE`[21]; A8xx: `FULLREGFOOTPRINT_LSB`[27], `HALFREGFOOTPRINT_LSB`[30] |
+| +0x00 | `SP_xS_CNTL_0` | `THREADMODE`[0], `HALFREGFOOTPRINT`[6:1], `FULLREGFOOTPRINT`[12:7], `BRANCHSTACK`[19:13], `MERGEDREGS`[20] (VS only; the VS bit applies to every geometry stage, the FS has its own), `EARLYPREAMBLE`[21]; A8xx: `FULLREGFOOTPRINT_LSB`[27], `HALFREGFOOTPRINT_LSB`[30]. HS, DS and GS have no `MERGEDREGS` and put `EARLYPREAMBLE` at bit 20; PS and CS have their own upper bits (`THREADSIZE`[20], CS `EARLYPREAMBLE`[23], PS `EARLYPREAMBLE`[28], `MERGEDREGS`[31]) |
 | +0x01 | `SP_xS_BOOLEAN_CF_MASK` | bit N supplies the condition tested by `brac.N` (section 11.2.1); Mesa never uses `brac` and writes 0 |
 | +0x02 (VS/DS) | `SP_xS_OUTPUT_CNTL` | number of output registers |
 | +0x03 (VS/DS/GS) | `SP_xS_OUTPUT[16]` | two outputs per register: `A_REGID`[7:0], `A_COMPMASK`[11:8], `B_REGID`[23:16], `B_COMPMASK`[27:24] |
@@ -313,7 +325,7 @@ have their own layouts after the first registers); the generated table is author
 | +0x1e | `SP_xS_PVT_MEM_PARAM` | `MEMSIZEPERITEM`[7:0] (bytes >> 9), `HWSTACKSIZEPERTHREAD`[31:24] (call-stack depth in units of 4 nested calls) |
 | +0x1f | `SP_xS_PVT_MEM_BASE` (64-bit) | private memory address, 32-byte aligned |
 | +0x21 | `SP_xS_PVT_MEM_SIZE` | `TOTALPVTMEMSIZE`[17:0] (bytes >> 12), `PERWAVEMEMLAYOUT`[31] |
-| +0x22 | `SP_xS_TSIZE` | texture descriptor count (unverified meaning) |
+| +0x22 | `SP_xS_TSIZE` | [7:0] number of non-bindless texture descriptors (16 dwords each) in the table at `SP_xS_TEXMEMOBJ_BASE`; both Mesa drivers write it together with that base and `SP_xS_SAMPLER_BASE` whenever the table changes (Gallium: the stage's texture count; Turnip: 2 per input attachment, 1 for a blit, 0 for compute without textures). The compute and graphics UAV tables have the matching `SP_CS_USIZE` (0xaa00, [6:0]) and `SP_GFX_USIZE` (0xab20 on A6xx/A7xx, 0xab09 on A8xx) |
 | +0x23 | `SP_xS_CONFIG` | `BINDLESS_TEX`[0], `BINDLESS_SAMP`[1], `BINDLESS_UAV`[2], `BINDLESS_UBO`[3], `ENABLED`[8], `NTEX`[16:9], `NSAMP`[21:17], `NUAV`[28:22] |
 | +0x24 | `SP_xS_INSTR_SIZE` | code size in units of 16 instructions (`instrlen`) |
 | +0x25 | `SP_xS_PVT_MEM_STACK_OFFSET` | offset of the hardware stack in each SP's private area (bytes >> 11); Mesa writes the per-SP private size, so the stack follows the spill area |
@@ -325,6 +337,36 @@ The values written are derived from the compiled shader as follows:
 - `MERGEDREGS` = 1 when the shader uses the merged half/full register model (always on A6xx+).
 - `THREADMODE`: 0 multi (normal), 1 single.
 - `INSTR_SIZE` = `instrlen` (section 9.1); `CONFIG.NTEX`/`NSAMP`/`NUAV` = highest index used + 1 for non-bindless resources.
+
+Offsets of the program registers in every stage (A6xx, A7xx and A8xx alike: the register database gives no per-generation
+variant for any of them; "-" means the stage has no such register):
+
+| Register | VS | HS | DS | GS | PS | CS |
+|---|---|---|---|---|---|---|
+| `CNTL_0` | 0xa800 | 0xa830 | 0xa840 | 0xa870 | 0xa980 | 0xa9b0 |
+| `CNTL_1` | - | 0xa831 ([7:0]) | - | 0xa871 ([7:0]) | 0xa9ae (A7xx+) | 0xa9b1 |
+| `BOOLEAN_CF_MASK` | 0xa801 | 0xa832 | 0xa841 | 0xa872 | 0xa981 | 0xa9b2 |
+| `OUTPUT_CNTL` | 0xa802 | - | 0xa842 | 0xa873 | 0xa98c (`SP_PS_OUTPUT_CNTL`, own layout) | - |
+| `OUTPUT[n]` | 0xa803 (16) | - | 0xa843 (16) | 0xa874 (16) | 0xa98e (8, `SP_PS_OUTPUT_REG`) | - |
+| `VPC_DEST[n]` | 0xa813 (8) | - | 0xa853 (8) | 0xa884 (8) | - | - |
+| `PROGRAM_COUNTER_OFFSET` | 0xa81b | 0xa833 | 0xa85b | 0xa88c | 0xa982 | 0xa9b3 |
+| `BASE` (64-bit) | 0xa81c | 0xa834 | 0xa85c | 0xa88d | 0xa983 | 0xa9b4 |
+| `PVT_MEM_PARAM` | 0xa81e | 0xa836 | 0xa85e | 0xa88f | 0xa985 | 0xa9b6 |
+| `PVT_MEM_BASE` (64-bit) | 0xa81f | 0xa837 | 0xa85f | 0xa890 | 0xa986 | 0xa9b7 |
+| `PVT_MEM_SIZE` | 0xa821 | 0xa839 | 0xa861 | 0xa892 | 0xa988 | 0xa9b9 |
+| `TSIZE` | 0xa822 | 0xa83a | 0xa862 | 0xa893 | 0xa9a7 | 0xa9ba |
+| `CONFIG` | 0xa823 | 0xa83b | 0xa863 | 0xa894 | 0xab04 | 0xa9bb |
+| `INSTR_SIZE` | 0xa824 | 0xa83c | 0xa864 | 0xa895 | 0xab05 | 0xa9bc |
+| `PVT_MEM_STACK_OFFSET` | 0xa825 | 0xa83d | 0xa865 | 0xa896 | 0xa9a9 | 0xa9bd |
+| `SAMPLER_BASE` (64-bit, 16-byte aligned) | 0xa8a0 | 0xa8a2 | 0xa8a4 | 0xa8a6 | 0xa9e0 | 0xa9e2 |
+| `TEXMEMOBJ_BASE` (64-bit, 64-byte aligned) | 0xa8a8 | 0xa8aa | 0xa8ac | 0xa8ae | 0xa9e4 | 0xa9e6 |
+
+`SP_HS_CNTL_1` and `SP_GS_CNTL_1` describe the local-memory input of the stage, as the Gallium driver computes them
+(`fd6_program.cc`): HS: the local memory one wave's patches take, in 256-byte units, `ceil(patches_per_wave * cp * vs_out * 4 / 256)`
+with `vs_out` the VS output size in dwords, `cp` the input control points, `patches_per_wave = min(16384 / (cp * vs_out * 4),
+64 / max(cp, output vertices))` (on chips with `tess_use_shared` the divisor is the output vertex count alone); GS: the previous
+stage's output size in dwords, written as 63 when it is exactly 64 and as 64 when it is larger. The field layouts of all of them are
+in [Ir3ShaderIsa.StageRegisters.md](Ir3ShaderIsa.StageRegisters.md).
 
 ## 6. Access patterns
 
@@ -450,10 +492,21 @@ total_size   = align(const_offset + const_data_size, instr_align * 8)
 
 - Every instruction is two little-endian dwords; the low dword holds bits 0-31.
 - Mesa starts the code at a 128-byte (one 16-instruction unit) aligned GPU address on A6xx+; the A6xx register database only
-  declares 32-byte alignment for `SP_xS_BASE`, so 128 bytes is the safe choice (the true minimum is unverified).
+  declares 32-byte alignment for `SP_xS_BASE`, so 128 bytes is the safe choice. No source states the hardware minimum; section 19 gives
+  the experiment. The vendor samples below say nothing about it: four are loaded inline with a direct-source load-state packet,
+  and the A5xx compute sample (`_a5xx_critical_pkts_mem01`) is loaded with an indirect `CP_LOAD_STATE4` (state block
+  `SB4_CS_SHADER`, `NUM_UNIT` 2) from 0x160 bytes into a page-aligned buffer, i.e. a source address that is 32-byte but not
+  128-byte aligned, without any write to the A5xx compute code-address register. That shows only that the A5xx load-state
+  source needs no more than 32-byte alignment (Qualcomm KGSL `qcom-graphics-kernel/adreno_a5xx.c`, `a5xx_critical_packet_construct`,
+  and the fixup table in `adreno_a5xx_packets.h`).
 - Mesa pads with at least 4 `nop` instructions after the last one so that a disassembler that does not stop at `end` does not
-  decode the following data as code; the sources give no hardware read-ahead requirement (unverified whether the hardware needs
-  any padding at all).
+  decode the following data as code. The vendor's own shaders need less: the vendor-compiled binaries in the Qualcomm kernel
+  driver (A3xx and A4xx power-on workaround shaders, `adreno_a3xx.c`/`adreno_a4xx.c` in `reference/kgsl-msm8994`; the A5xx
+  "critical packets" in `reference/qcom-graphics-kernel/adreno_a5xx_packets.h`) end with `end` (or `chsh`) followed only by the
+  all-zero `nop`s that fill the last instruction unit: A3xx 51 instructions plus 1 `nop` (13 units of 4), A4xx 102 plus 10 (7 units
+  of 16), A5xx 22 plus 10 and a lone `end` plus 15 (both loaded inline, units of 16), and a 30-instruction A5xx shader plus 2 `nop`s
+  that is fetched from memory (`_a5xx_critical_pkts_mem01`, starting at byte 0x160 of that buffer). Padding to the end of the `instrlen` unit is therefore enough on
+  A3xx-A5xx; none of the samples has `end` as the very last word of a unit, and none is for A6xx or later (section 19).
 - The constant data (immediates and inline constants that did not fit as instruction immediates) is either uploaded to the
   constant file by the driver (`CP_LOAD_STATE*`, state type constants) or, on A7xx gen3+, loaded by the preamble.
 - A3xx: the program buffer is padded to its 4-instruction unit plus at least 4 instructions (see [AdrenoA3xx.md](AdrenoA3xx.md)).
@@ -506,6 +559,25 @@ cache line is treated as 16 instructions: on A7xx+ an `alias` ... texture sequen
 the GPU, so the compiler pads with `nop`s (or splits an `(rptN)nop`/`(nopN)`) to keep each sequence within one line. A3xx-A5xx
 have a shared instruction buffer whose partitioning between stages is part of the program state (see the A3xx and A4xx/A5xx
 documents).
+
+Sizes of the SP's instruction memories as the Qualcomm kernel driver dumps them after a hang (KGSL snapshot tables; sizes in
+dwords of one copy, which A7xx/A8xx dump once per SP and uSPTP; an instruction is 2 dwords). Mainline Linux dumps the same A6xx and A7xx blocks.
+
+| Generation (KGSL list) | `SP_INST_DATA` blocks | Total instructions | `SP_INST_TAG` entries | `SP_L0_INST_BUF` |
+|---|---|---|---|---|
+| A6xx (one list for every A6xx, `adreno_a6xx_snapshot.c`) | 1 × 0x800 | 1024 | 0x80 | not dumped |
+| A730 (gen7_0_0) | 0x800 + 0x800 + 0x200 | 2304 | 0x90 | 0x50 |
+| A710 (gen7_3_0), gen7_14_0 | 2 × 0x800 | 2048 | 0x90 | 0x50 |
+| A740 (gen7_2_0), A750 (gen7_9_0), gen7_11_0 | 3 × 0x800 | 3072 | 0xc0 | 0x50 |
+| A8xx (gen8_0_0, gen8_3_0, gen8_6_0) | 4 × 0x800 | 4096 | 0x100 | 0x80 |
+| A8xx (gen8_2_0) | one `SP_INST_DATA_RAM` block of 0x800, read 4 times by context index (`num_ctx` = 4) | 4096 | 0x100 | 0x80 |
+
+The A6xx figure, 1024 instructions, is exactly 64 units of 16, the cache size Mesa gives A6xx gen1/gen2; but the same single block
+is dumped for A650 and A660, for which Mesa uses 127, so the dump does not prove the A6xx gen3+ value. The A7xx and A8xx dumps are
+larger than 127 units, and A8xx has twice the A710 store and a 0x100-entry tag RAM against 0x90-0xc0 on A7xx, which suggests that
+the A8xx cache is larger than the 127 units Mesa inherits from A7xx. Neither the dump sizes nor Mesa say how many of these
+instructions the preload or the cache may hold (a part may be the separate L0 buffer, reserved, or per pipe); keep to the device
+table's value, which is known to work, until the experiment in section 19 is done.
 
 ### 9.5 Wave occupancy, branch stack and the compute local buffer
 
@@ -597,10 +669,10 @@ Every instruction is 64 bits. Bits [63:61] select the category. Common flags:
 | 60 | `SY` | all | wait for `(sy)`-tracked results before issuing |
 | 59 | `JP` | all | reconvergence point |
 | 44 | `SS` | 0, 1, 2, 3, 4, 7 | wait for `(ss)`-tracked results |
-| 45 | `UL` | 1, 2, 3, 4 | `(ul)`: the compiler sets it on the last instruction that addresses relative to `a0.x` before `a0.x` is written again or the block ends (also when the block ends inside a loop); the hardware effect is not described (unverified; "unlock") |
+| 45 | `UL` | 1, 2, 3, 4 | `(ul)`: the compiler sets it on the last instruction that addresses relative to `a0.x` before `a0.x` is written again or the block ends (also when the block ends inside a loop). The vendor compiler does the same: in the vendor-compiled A5xx vertex shader of the Qualcomm kernel driver (`adreno_a5xx_packets.h`) a `mova a0.x` is followed by `(rpt5)nop` and four `c<a0.x + n>` moves, of which only the last carries `(ul)`. What the hardware does with the bit is not described anywhere (section 19); always set it as above |
 | 42:40 | `REPEAT` | 0 | repeat count (3 bits) |
 | 41:40 | `REPEAT` | 1, 2, 3, 4 | `(rptN)`: execute N+1 times, advancing each register operand marked `(r)` |
-| 42 | `SAT` | 2, 3, 4 | saturate result to [0, 1] (floats) |
+| 42 | `SAT` | 2, 3, 4 | float operations: clamp the result to [0, 1]; `add.u`/`sub.u`/`add.s`/`sub.s`: saturating integer arithmetic (clamp to the type's range instead of wrapping; Mesa emits them for NIR `uadd_sat`, `usub_sat`, `iadd_sat`, `isub_sat`). Mesa treats `(sat)` as the float clamp only on the cat2 float opcodes, `mad.f16`/`mad.f32` and `sel.f16`/`sel.f32`; it does not work on cat4 on A6xx, and on `dp4acc` it works for the signed forms but not the unsigned one, where Mesa adds the accumulator with a separate `(sat)add.u` |
 | 48 | `EQ` | 0 | end of helper-invocation use |
 
 `(rptN)` semantics: the instruction is issued N+1 times; on iteration k the destination register is regid + k and every source
@@ -624,9 +696,9 @@ Shared enumerations:
 
 | Bits 13:11 | Form | Low bits |
 |---|---|---|
-| 000 | GPR | [7:0] regid, [9:8] = 0, [10] `LAST` (A7xx+: `(last)`, set by the compiler on a source whose register is not read again before it is overwritten; with two identical sources only the first carries it; hardware effect not described, unverified) |
+| 000 | GPR | [7:0] regid, [9:8] = 0, [10] `LAST` (A7xx+: `(last)`, set by the compiler on a source whose register is not read again before it is overwritten; with two identical sources only the first carries it, as the vendor compiler does. Mesa sets it only on A7xx+ and only on GPR sources (not constants, immediates or shared registers). Its hardware effect is not described, and no source says whether code without it is slower or wrong on A7xx+ (section 19)) |
 | x10 | constant | [10:0] constant regid |
-| 100 | immediate | [10:0] signed 11-bit integer (sign-extended); used by the compiler only for integer and bitwise operations (what a float operation does with it is unverified) |
+| 100 | immediate | [10:0] signed 11-bit integer (sign-extended); used by the compiler only for integer and bitwise operations and for the non-float cat2 opcodes. A float operation is never given one: the compiler converts the value to a float-lookup index or moves it to the constant file. What a float operation does with this form is unknown (section 19) |
 | 101 | float lookup | [9:0] table index, [10] 1 = half |
 | 001 | relative | [9:0] signed offset from `a0.x`; [10] 0 = GPR, 1 = constant |
 
@@ -684,8 +756,8 @@ Layout: `IMMED`[31:0] (branch offset in instructions, signed; 16 bits on A3xx, 2
 | 0 | 1000 | `cut` | geometry: end primitive |
 | 0 | 1001 | `chmask` | change execution mask (end of VS/DS part before chaining) |
 | 0 | 1010 | `chsh` | chain to the next shader stage |
-| 0 | 1011 | `flow_rev` | (unverified) |
-| 1 | 0000 | `bkt` | (unverified; "break target") |
+| 0 | 1011 | `flow_rev` | unknown: no compiler emits it and no source describes it (section 19) |
+| 1 | 0000 | `bkt` | unknown: no compiler emits it and no source describes it (section 19); the name suggests "break target" |
 | 1 | 0100 | `getlast.w<n>` | A6xx+: jump for every fiber of the first cluster that has active fibers, except the last fiber of that cluster; `W`[54:52] encodes the cluster size `2 << W`, but the hardware behaves as if it were always 8 |
 | 1 | 0101 | `getone` | jump for all active fibers but one, so that the following code runs on a single fiber (used to write shared registers; semantics as the compiler uses it) |
 | 1 | 0111 | `shps` | start of the preamble's body that runs once ("shader preamble start") |
@@ -695,13 +767,15 @@ Layout: `IMMED`[31:0] (branch offset in instructions, signed; 16 bits on A3xx, 2
 | 1 | 1111 | `prede` | end predication |
 
 `BRTYPE` for the `br` family: 000 `br` (on `p0.c1`), 001 `brao` (`p0.c1` or `p0.c2`), 010 `braa` (`p0.c1` and `p0.c2`), 011 `brac`
-(branch when bit `INDEX` of the stage's `SP_xS_BOOLEAN_CF_MASK` register is set; whether that test is uniform is unverified),
-100 `bany` (if any active fiber's condition is true, uniform branch), 101 `ball` (if all are true), 110 `brax` (unverified). For each
+(branch when bit `INDEX` of the stage's `SP_xS_BOOLEAN_CF_MASK` register is set; the bit is the same for every fiber, so the
+branch cannot diverge, but no source says whether the hardware treats it as uniform, for example by not pushing the branch stack),
+100 `bany` (if any active fiber's condition is true, uniform branch), 101 `ball` (if all are true), 110 `brax` (unknown: the
+disassembler knows the encoding, no compiler emits it, and the older Mesa branch-type list in mesa-amber's `instr-a3xx.h` marks it with question marks). For each
 condition, `INVn` inverts it and `COMPn` selects the `p0` component.
 
 #### 11.2.2 Category 1: moves and conversions
 
-Layout: `SRC`[31:0] (form depends on bits 54:53), `DST`[39:32], `REPEAT`[41:40], `DM`[42] (printed `(sat)`, unverified),
+Layout: `SRC`[31:0] (form depends on bits 54:53), `DST`[39:32], `REPEAT`[41:40], `DM`[42] (printed `(sat)`, see below),
 `SRC_R`[43], `SS`[44], `UL`[45], `DST_TYPE`[48:46], `DST_REL`[49] (destination relative to `a0.x`, 8-bit unsigned offset in
 `DST`), `SRC_TYPE`[52:50], source kind [54:53] (00 GPR or relative, 01 constant, 10 immediate), `ROUND`[56:55], `OPC`[58:57].
 
@@ -710,13 +784,20 @@ Layout: `SRC`[31:0] (form depends on bits 54:53), `DST`[39:32], `REPEAT`[41:40],
 | 00 | `mov.<src><dst>` / `cov.<src><dst>` | move with conversion from `SRC_TYPE` to `DST_TYPE` (named `mov` when the types match, `cov` otherwise), rounding by `ROUND` |
 | 00 | `mova a0.x, src` | `DST` = 0xf4, both types s16 |
 | 00 | `mova1 a1.x, src` | `DST` = 0xf5, both types u16 |
-| 00 | `mova.r` (A8xx) | `DST` 0xf4 with `DST_REL` = 1; `R0`[22:14] and `R1`[31:23] give two register ranges (unverified semantics) |
+| 00 | `mova.r` (A8xx) | `DST` 0xf4 with `DST_REL` = 1 and both types s16; `R0`[22:14] and `R1`[31:23] are two 9-bit values printed after the source (`mova.r.u (sat)a0.x, hr48.x, 0, 1` in Mesa's disassembler test). Mesa's compiler never sets them; their meaning (the names suggest two relative-addressing ranges) is unknown (section 19) |
 | 00 | `movs` (A6xx gen4+) | bit 31 = 1: read the source from another fiber; bit 30 = 0: fiber index in [29:23], 1: from `a0.x` |
 | 10 | `swz`, `gat`, `sct` (A5xx+) | sub-opcode [41:40]: 00 `swz` (swap two pairs), 01 `gat` (gather 4 registers into a vec4), 10 `sct` (scatter a vec4); register numbers packed at bits 0, 8, 16, 24 and 32 |
 | 11 | `movmsk` | write the active-fiber mask: `(REPEAT + 1) * 32` bits into consecutive registers; types u32 |
 
 Source forms: GPR (bits [7:0], [9:8] = 0, [10] `LAST`, [31:11] = 0); relative (bit 11 = 1, [9:0] offset, bit 10 0 = GPR,
 1 = constant); constant ([10:0]); immediate (16 bits for f16/u16/s16, 32 bits otherwise).
+
+`DM` (bit 42, printed `(sat)`): Mesa sets it on the `cov` it emits for a conversion that NIR marks as saturating (OpenCL
+`convert_<type>_sat`), and its disassembler tests contain it on `cov` and on the A8xx `mova.r` (`cov.s32s16 (sat)hr48.x, r48.x`,
+`mova.r.u (sat)a0.x, hr48.x, 0, 1`). The `fsat` folding that puts `(sat)` on cat2/cat3 float instructions never targets cat1. The compiler treats it as "clamp to the range of the destination type": it refuses to swap the
+signedness of a conversion that carries it, because signed and unsigned saturation give different results. This is the
+compiler's model; no source states what the hardware does for a float-to-float `cov` with the bit set (section 19). The A8xx
+uniform-register narrowing quirk (section 16) is a case where the hardware saturates without the bit.
 
 #### 11.2.3 Category 2: one and two source ALU
 
@@ -743,8 +824,9 @@ Layout: `SRC1`[15:0] multisrc, `SRC2`[31:16] multisrc, `DST`[39:32], `REPEAT`[41
 
 Semantics worth stating precisely:
 
-- `cmps.*` write 1 or 0 (boolean in the generation's boolean width) for `src1 COND src2`; `cmpv.*` write the value of src1
-  when true (unverified exact result). A compare can write a predicate register (`p0.c`) directly.
+- `cmps.*` write 1 or 0 (boolean in the generation's boolean width) for `src1 COND src2`. `cmpv.f`/`cmpv.u`/`cmpv.s` take the
+  same operands and conditions and accept the same source modifiers as the matching `cmps` (float abs/neg on `cmpv.f`, none on
+  the integer forms); what they write is unknown, since no compiler emits them (section 19). A compare can write a predicate register (`p0.c`) directly.
 - `mul.u24`/`mul.s24`: multiply the low 24 bits of each source, zero- or sign-extended, giving the low 32 bits of the product.
 - `mull.u`: multiply the low 16 bits of each source as unsigned values, giving a 32-bit result (as the compiler uses it).
 - `madsh.m16` (cat3): `((low16(src1) * high16(src2)) << 16) + src3`, low 32 bits. A full 32x32 → 32-bit multiply is
@@ -754,7 +836,10 @@ Semantics worth stating precisely:
   16 or 32 by operand size.
 - `bary.f dst, inloc, ij`: interpolate varying component at location `inloc` (immediate or register) using the i/j pair in the GPR
   given as src2; `flat.b` (bit 50 = 1, A6xx+): fetch the flat (provoking vertex) value.
-- `setrm` sets the rounding mode (unverified operand meaning).
+- `setrm` (opcode 60) is a one-source cat2 instruction (the freedreno wiki lists it among the cat2 instructions that use only
+  the first source, and Mesa's `ir3-cat2.xml` encodes it with the generic one-source cat2 layout); the name suggests "set rounding
+  mode". What its source value means and what it changes are unknown; no compiler emits it, and
+  rounding is chosen per instruction instead (cat1 `ROUND`) (section 19).
 - A destination encoded as `a0.c` on a cat2 instruction from the scalar ALU means a write to `p0.c` (`up0`, A7xx).
 
 #### 11.2.4 Category 3: three source ALU
@@ -782,9 +867,12 @@ Layout: `SRC1`[12:0], `AL`[13] (selects the alternate opcode table), `SRC1_NEG`[
 | 14 | `sad.s16` | `wmm` (bit 42 = 0) / `wmm.accu` (bit 42 = 1), A6xx+; `FULL` = bit 31, destination full = bit 46 |
 | 15 | `sad.s32` | |
 
-- `mad.*`: `s1 * s2 + s3`. `madsh.m16`: `((low16(s1) * high16(s2)) << 16) + s3` (section 11.2.3). `madsh.u16`: unverified.
+- `mad.*`: `s1 * s2 + s3`. `madsh.m16`: `((low16(s1) * high16(s2)) << 16) + s3` (section 11.2.3). `madsh.u16` (cat3 opcode 1): accepts no source modifiers and has the late-read third source of the `mad` family; its arithmetic is
+  unknown, since no compiler emits it (section 19).
 - `sel.b16`/`sel.b32`: `s2 != 0 ? s1 : s3`; the condition `s2` must have the same size (half or full) as the other sources. This
-  is how the compiler uses them; the condition test of `sel.s*`/`sel.f*` (sign or float comparison) is unverified.
+  is how the compiler uses them, and the freedreno wiki gives `sel.f32` the same operand order (condition in the middle source).
+  `sel.f16`/`sel.f32` accept a float negate on their sources and `(sat)`; `sel.s16`/`sel.s32` accept no modifiers. Mesa only ever
+  emits `sel.b*`; what condition `sel.s*` and `sel.f*` test (sign, float non-zero) is unknown (section 19).
 - In the alternate (AL = 1) bitwise forms, `FULL` is bit 42 and there is no `SAT`.
 - Source 3 of `mad`/`madsh` is read later than the others (delay rule in section 6.1).
 
@@ -810,8 +898,8 @@ Layout: `SRC`[15:0] multisrc, `DST`[39:32], `REPEAT`[41:40], `SAT`[42], `SRC_R`[
 
 #### 11.2.6 Category 5: texture and quad operations
 
-Layout: `FULL`[0] (coordinate sources full), `SRC1`[8:1], `SRC2`[16:9], bit 17 unknown, `CLP`/`1D`[18], `SAMP`[24:21], `TEX`[31:25],
-`DST`[39:32], `WRMASK`[43:40], `TYPE`[46:44] (result type; 7 = `.rck`, unverified meaning), bit 47 `BASE_LO`, `3D`[48], `A`[49]
+Layout: `FULL`[0] (coordinate sources full), `SRC1`[8:1], `SRC2`[16:9], bit 17 (unknown: seen set in vendor traces of `samgp0`-`samgp3`, never set by Mesa, section 19), `CLP`/`1D`[18], `SAMP`[24:21], `TEX`[31:25],
+`DST`[39:32], `WRMASK`[43:40], `TYPE`[46:44] (result type; 7 = `.rck`, the residency check described below), bit 47 `BASE_LO`, `3D`[48], `A`[49]
 (array), `SV`[50] (`.s`: sample/`.v`), `S2EN_BINDLESS`[51], `O`[52] (offset), `P`[53] (projected / immediate offset for `isam`),
 `OPC`[58:54].
 
@@ -848,8 +936,8 @@ descriptor set, used when it differs from the texture's set in `BASE`.
 | 5 | `saml` | sample with explicit LOD |
 | 6 | `samgq` | sample with explicit gradients |
 | 7 | `getlod` | query LOD |
-| 8 | `conv` | (unverified) |
-| 9 | `convm` | (unverified) |
+| 8 | `conv` | two coordinate sources, a sampler and a texture, a result type; its operation is unknown (no compiler emits it; section 19) |
+| 9 | `convm` | same operand shape as `conv`; operation unknown (section 19) |
 | 10 | `getsize` | texture size at a LOD |
 | 11 | `getbuf` | buffer size |
 | 12 | `getpos` | sample position |
@@ -858,8 +946,17 @@ descriptor set, used when it differs from the texture's set in `BASE`.
 | 16-19 | `gather4r`/`g`/`b`/`a` | gather one channel |
 | 20-23 | `samgp0`-`samgp3` | per-component pieces of `samgq` |
 | 24, 25 | `dsxpp.1`, `dsypp.1` | coarse derivatives |
-| 26, 27 | `rgetpos`, `rgetinfo` | (unverified) |
+| 26 | `rgetpos` | position of a sample within the pixel, for the sample index in its one source, relative to the pixel centre (0.0, 0.0 is the centre; add 0.5 for the usual 0-to-1 convention). A5xx: the result is f16 and the instruction writes all four components (write mask xyzw, `(f16)` type); Mesa reads x and y and ignores z and w, whose contents no source gives. A6xx+: f32, x and y (write mask xy). No sampler or texture |
+| 27 | `rgetinfo` | no sources, no sampler or texture, a result type and write mask (Mesa's disassembler test: `rgetinfo (u16)(xyzw)hr0.x`); what it returns is unknown (section 19) |
 | 28 | `tcinv` | texture cache invalidate |
+
+Residency check (`.rck`, sparse textures and images, A6xx+ where Mesa exposes sparse residency): a texture instruction with
+`TYPE` = 7 is printed with `.rck` and returns, instead of texels, one 32-bit residency code in the x component of its destination
+(write mask x). To implement a sparse fetch, issue the normal instruction and then the same instruction (same opcode, coordinates,
+sampler, texture, bindless and non-uniform modes) with `TYPE` 7 and write mask x. A code of 0 means every texel the fetch touched
+was resident; codes of several fetches combine with bitwise OR. The `ldib.b` image load has the same check as its own bit 40
+(`RCK`, printed `.rck` after the type): issue it with a one-component u32 result. Mesa puts no barrier on the `.rck` form, since
+residency cannot change during a shader. The meaning of individual non-zero code bits is not given.
 
 Quad and subgroup operations share cat5 with 6-bit opcodes in [58:53]: 111110 `brcst.active` (broadcast within clusters of
 `2 << W` fibers, `W`[20:19]) and 111111 `quad_shuffle` (sub-op [20:19]: 00 broadcast, 01 horizontal, 10 vertical, 11 diagonal).
@@ -942,7 +1039,7 @@ non-uniform.
 | 4 | `dccln` | data cache clean; bit 51: 0 `.shr` (shared), 1 `.all` |
 | 5 | `dcinv` | data cache invalidate (bit 51 as above); `ccinv` (A7xx) is opcode 0101 with bits [54:51] = 1010 |
 | 6 | `dcflu` | data cache flush (bit 51 as above) |
-| 7 | `lock` / `unlock` | A7xx+; bits [54:45] = 1000010000 (`lock`) / 1001010000 (`unlock`). Seen at the end of compute shaders as `(sy)(jp)lock; unlock; end`; Mesa emits this on A7xx gen1 (quirk QCTDD08407086, with `(ss)(sy)(jp)` on `lock`); what they lock is unverified |
+| 7 | `lock` / `unlock` | A7xx+; bits [54:45] = 1000010000 (`lock`) / 1001010000 (`unlock`). Seen at the end of compute shaders as `(sy)(jp)lock; unlock; end`; Mesa emits this on A7xx gen1 (quirk QCTDD08407086, with `(ss)(sy)(jp)` on `lock`) and keeps both from dead-code removal; they have no operands, and what they lock is not described anywhere (section 19) |
 | 8 | `alias` | A7xx; see below |
 
 `alias.<scope>.<type><size>.<n> dst, src` (A7xx) declares that, for the following instructions, the register `dst` reads as `src`
@@ -1059,7 +1156,7 @@ the third coordinate is computed `1 - u - v` for triangles).
 Geometry: each fiber runs the whole shader and writes the outputs of the vertex whose index equals its local thread id; `emit`/`cut`
 mark vertices and primitive ends. A per-vertex "vertex flags" output carries, in its low bits, the stream number, and bit 2 (value
 4) marks the first vertex of a new primitive: it is set at the start and after each `EndPrimitive`, and cleared after each emitted
-vertex (other bits unverified). Streams cannot be interleaved; a shader using several streams must be split so that each copy
+vertex. No source uses or describes the other bits; write them as 0 (section 19). Streams cannot be interleaved; a shader using several streams must be split so that each copy
 emits one stream.
 
 #### 11.3.4 Chaining sequence for VS feeding HS or GS
@@ -1084,12 +1181,33 @@ Inputs (A6xx+ registers in [Ir3ShaderIsa.StageRegisters.md](Ir3ShaderIsa.StageRe
 - Wave size programming as Mesa does it: on chips without double wave size (605/608/610/612/613 and all A8xx) the compute
   `THREADSIZE` fields (`SP_CS_CNTL_0`, `SP_CS_WGE_CNTL`, `SP_CS_WIE_CNTL_1`) are written as `THREAD128`, and on A6xx the wave size
   actually used is then taken from the fragment setting `SP_PS_WAVE_CNTL.THREADSIZE`; on A7xx+ the compute configuration also
-  writes `SP_PS_WAVE_CNTL` with `THREAD64`. The reason is not given in the sources (unverified as a hardware rule).
+  writes `SP_PS_WAVE_CNTL` with `THREAD64`. Turnip states the behaviour as a hardware fact (`tu_shader.cc`): on chips without
+  double wave size the compute wave size is taken from `SP_PS_WAVE_CNTL.THREADSIZE`, not from `SP_CS_WGE_CNTL.THREADSIZE`, which is
+  then always written as `THREAD128`. Why the compute fields must hold `THREAD128` there is not given; section 19 has the test.
+  On A8xx, dual-wave dispatch replaces double wave size, and a pair of waves can diverge even where one wave cannot (Mesa marks
+  `(jp)` accordingly, `freedreno_dev_info.h`).
 - `SHARED_SIZE` encoding in `SP_CS_CNTL_1`: 0 means all 32 KiB, otherwise `n` enables `n + 1` KiB (section 9.3).
 - `CONSTANTRAMMODE` value 3 (512 vec4) is valid on A7xx only (marked so in the register database); A6xx compute is limited to
   256 vec4 anyway (section 1.2). On A6xx gen4 `HLSQ_CS_CTRL_REG1` (0xb9d0) repeats `SHARED_SIZE` and `CONSTANTRAMMODE`.
-- Number of work groups, work dimension, base group and local size come from driver constants (section 11.6). On A3xx/A4xx some
-  compute values are supplied by the hardware (unverified which).
+- Number of work groups, work dimension, base group and local size come from driver constants (section 11.6), which the driver
+  uploads on A5xx and later.
+- A4xx: the hardware writes the compute values itself, and the driver uploads no compute driver parameters at all
+  (`ir3_emit_cs_driver_params` returns early for A3xx/A4xx). The local invocation id goes to the GPR named by
+  `HLSQ_CL_CONTROL_0.LOCALIDREGID` ([31:24], a regid); the other values are written into the constant file at the 12-bit constant
+  component ids (`(vec4 << 2) | component`) in `HLSQ_CL_CONTROL_0` (0x23d4): `WGIDCONSTID`[11:0] work-group id (x, y, z),
+  `KERNELDIMCONSTID`[23:12] work dimension; `HLSQ_CL_CONTROL_1` (0x23d5): `WORKGROUPSIZECONSTID`[23:12] local size (x, y, z),
+  `UNK0CONSTID`[11:0]; `HLSQ_CL_KERNEL_CONST` (0x23d6): `NUMWGCONSTID`[23:12] number of work groups, `UNK0CONSTID`[11:0];
+  `HLSQ_CL_WG_OFFSET` (0x23da): `UNK0CONSTID`[11:0]. Mesa points the three unknown fields at the base-group slot of its
+  driver-parameter area and believes one of them is the work-group offset (`fd4_compute.c`); the register database's comments
+  guess global size (`HLSQ_CL_CONTROL_1`), global offset (`HLSQ_CL_KERNEL_CONST`) and work-group offset (`HLSQ_CL_WG_OFFSET`). The vendor's A4xx compute setup in the Qualcomm kernel driver (`adreno_a4xx.c`, power-on
+  workaround) writes `HLSQ_CL_CONTROL_0` = 0x0001201f, `HLSQ_CL_CONTROL_1` = 0x0000f003, `HLSQ_CL_KERNEL_CONST` = 0x0001800b and
+  `HLSQ_CL_WG_OFFSET` = 0x00000022 for a shader that reads none of them, so it only confirms the field positions (local id in
+  `r0.x`, the rest at arbitrary constants).
+- A3xx: Mesa has no compute support and the register database gives the A3xx `HLSQ_CL_CONTROL_0_REG` (0x2211),
+  `HLSQ_CL_CONTROL_1_REG` (0x2212), `HLSQ_CL_KERNEL_CONST_REG` (0x2214) and `HLSQ_CL_WG_OFFSET_REG` (0x221a) without fields. The
+  vendor's A3xx power-on workaround (`adreno_a3xx.c` in `reference/kgsl-msm8994`) runs a compute job through the fragment-shader
+  state (state block 6, the `SP_FS_*` registers, `CP_EXEC_CL`) with all four registers written as 0 and a shader that reads no
+  system value, so which A3xx values the hardware supplies, and where, stays open (section 19).
 
 ### 11.4 Varying linkage
 
@@ -1173,7 +1291,9 @@ descriptors: the base registers `SP_CS_BINDLESS_BASE[n]` (0xa9e8) and `SP_GFX_BI
 5 sets on A6xx and 8 on A7xx+, two registers per set, mirrored on A6xx by `HLSQ_CS_BINDLESS_BASE` (0xb9c0) and
 `HLSQ_BINDLESS_BASE` (0xbb20), which Mesa writes as well, are 64-bit: `ADDR` in bits 63:2 and
 `DESC_SIZE` in bits 1:0, the descriptor stride being `2 << DESC_SIZE` dwords (Mesa uses 1 = 16 bytes and 3 = 64 bytes). The
-required alignment of a set address beyond the 4 bytes implied by the field is unverified. Texture/image descriptors are 16 dwords,
+field allows any 4-byte-aligned set address; both Mesa drivers place descriptor sets at 64-byte (one texture descriptor)
+alignment, and Turnip reports a descriptor-buffer offset alignment of 64 bytes (`tu_descriptor_set.h`, `tu_device.cc`). Use 64
+bytes; whether the hardware accepts less is not known (section 19). Texture/image descriptors are 16 dwords,
 sampler descriptors 4 dwords.
 
 ### 11.7 Assembly syntax
@@ -1242,7 +1362,7 @@ recorded in Mesa; the effects below are what the sources state.
 | `reading_shading_rate_requires_smask_quirk` | A7xx gen1, gen2 | reading the shading-rate system value also needs the sample-mask system value enabled |
 | missing FS input in VS output map | A3xx-A5xx | map every FS-read location, pointing unwritten ones at `r0.x`; A3xx also needs a position output (use `r0.x` if the VS has none) |
 | bit-field mask (`mgen.b`/`bfm`) | all A3xx (observed on 307) | gives wrong results; build the mask with shifts (see [AdrenoA3xx.md](AdrenoA3xx.md)) |
-| no texture prefetch | 810, 812 | Mesa disables fragment texture prefetch (possibly all A8xx, unconfirmed) |
+| no texture prefetch | 810, 812 and every A8xx gen2 part (829, 840, X2-45, X2-85, X2-90) | Mesa disables fragment texture prefetch (`has_fs_tex_prefetch` off in the 810/812 entry and in `a8xx_gen2`); 825, 830 and 831 keep it. The 810/812 entry says it may be needed on all A8xx, which would add 825/830/831 |
 
 ## 17. Kernel-to-user interface
 
@@ -1258,7 +1378,9 @@ this ISA. The capture mechanism is described in the device documents.
    cache, feature flags, quirks).
 2. Encoder/decoder: implement the categories from [Ir3ShaderIsa.Encodings.md](Ir3ShaderIsa.Encodings.md), selecting encodings by
    generation; check round-tripping against the instruction/disassembly pairs in Mesa's `src/freedreno/ir3/tests/disasm.c` (and the
-   delay rules against `ir3/tests/delay.c`).
+   delay rules against `ir3/tests/delay.c`). The vendor-compiled A3xx, A4xx and A5xx binaries in the Qualcomm kernel driver
+   (section 9.1) are a second, independent decode test: every word must decode, and the `(rptN)nop` gaps in them match the delay
+   rules of section 6.1 (for example 6 slots between `mova a0.x` and its first relative use on A5xx).
 3. Register allocation honouring half/full rules (separate files before A6xx, merged on A6xx+), shared registers written only
    from one fiber or the scalar ALU, and the fixed registers of section 11.3.
 4. Scheduler and legaliser: delay slots, `(ss)`/`(sy)` including write-after-read, `(nopN)` packing on A6xx+, `(ei)`, `(jp)`, `(eq)`,
@@ -1272,27 +1394,96 @@ this ISA. The capture mechanism is described in the device documents.
 
 ## 19. Open gaps
 
-- Fields and instructions whose hardware meaning the sources leave open: cat1 `DM` (printed as `(sat)`), the hardware effect of
-  `(ul)` and `(last)` (only the compiler's rules for setting them are known, sections 11.1 and 11.1.1), cat5 bit 17, cat5 type 7
-  `.rck`, `flow_rev`, `bkt`, `brax`, whether `brac` is a uniform branch, `conv`/`convm`, `rgetpos`/`rgetinfo`, `setrm` operands,
-  `madsh.u16`, `cmpv` results, the condition test of `sel.s*`/`sel.f*`, `mova.r` ranges, what `lock`/`unlock` lock, and what a float
-  operation does with an integer immediate source.
-- Instructions that exist in the disassembler's opcode list but were not described here because their encodings are not in the
-  isaspec files: texture prefetch as an instruction, `resfmt`, `pipr`, `pipc`, `emit2`, `endls`, `stks`, `stkr`, `xset`, `xclr`,
-  `dbg`.
-- The A3xx `(nopN)` encoding is not confirmed (only A6xx+ is used by the compiler).
-- The DS, GS and CS block offsets in section 5.4 are given as a pattern; the generated register table is authoritative.
-- A8xx: only the differences visible in the compiler and device table are covered; register-level A8xx changes beyond the
-  generated table are not described, and the A8xx instruction-cache size (127 units) is inherited from A7xx in the device table,
-  not confirmed. Whether every A8xx part lacks working texture prefetch (only 810/812 are marked) is open.
-- `reg_size_vec4` for A3xx (96) and A4xx (48) is marked unconfirmed or unmeasured in the source, and the A4xx wave size (32 fibers)
-  is unconfirmed; the A3xx-A5xx `fibers_per_sp` values are empirical.
-- The vendor quirks of section 16 are described by their observed effect only; their root causes (for QCTDD08517960 explicitly
-  "unknown") are not given. The reason for writing compute `THREADSIZE` as `THREAD128` on chips without double wave size, and
-  for the `samgq` split, is not given.
-- Geometry vertex-flags bits other than the stream number and bit 2 (first vertex of a primitive) are unknown.
-- Which compute system values the A3xx/A4xx hardware supplies itself is unverified.
-- The minimum alignment of `SP_xS_BASE` (register database: 32 bytes; Mesa: 128 bytes) and of bindless descriptor-set addresses
-  is unverified; whether the hardware needs any padding after `end` is unverified.
-- Nothing here was checked on hardware; all values come from the Mesa sources at the commit listed in section 2. The Linux kernel
-  tree contains no ISA description; it was used only for the crash-dump shader-block list.
+Searched for every entry below: the Mesa tree (instruction description files, the ir3 compiler and its tests, the Gallium and Turnip
+drivers, `docs/drivers/freedreno`), mesa-amber's older ir3, the Linux msm driver, the Qualcomm KGSL trees under `reference/`
+(`qcom-graphics-kernel`, `qcom-graphics-kernel-lnx16`, `kgsl-gen8`, `kgsl-msm8994`, `kgsl-apq8084`, `msm-3.4-kgsl`; register headers, snapshot
+tables and the vendor shader binaries named in section 2) and the freedreno wiki's A3xx ISA page. Qualcomm publishes no ISA
+specification. Most of the remaining entries can only be settled on a real GPU; the common method is a small compute shader that
+executes the instruction under test on known inputs and stores its destination registers to a buffer with `stg`, run on the chip
+named, compared with the expected outcomes listed.
+
+Closed in this revision: `.rck` (section 11.2.6), `rgetpos` (11.2.6), `SP_xS_TSIZE` (5.4), the per-stage register offsets (5.4),
+which compute values A4xx injects (11.3.5), cat1 `DM` as the compiler uses it and integer `(sat)` (11.1, 11.2.2), the A8xx gen2
+texture-prefetch state (16), padding after `end` on A3xx-A5xx (9.1), and the A5xx load-state source alignment (9.1).
+
+The entries below are grouped by what would settle them.
+
+### Needs a hardware test (sources document the expected behaviour)
+
+- **Instruction-cache size on A6xx gen3+, A7xx and A8xx** (section 9.4): Mesa uses 127 units of 16 instructions (inherited for A8xx);
+  the vendor dump sizes suggest more on A8xx. Test on an 830 or 840: preload a shader of `n` units with `CP_LOAD_STATE6` and
+  `NUM_UNIT = n`, place the program in memory that is then overwritten (or unmapped) before the draw, and find the largest `n` that
+  still runs correctly; repeat on an A740 to confirm 127.
+- **Minimum `SP_xS_BASE` alignment** (section 9.1): register database 32 bytes, Mesa 128. Test on an A6xx/A7xx: run the same shader
+  at base addresses 32, 64 and 96 bytes past a 128-byte boundary; wrong results or a fault mean 128 is required.
+- **Padding after `end` on A6xx+** (section 9.1): the vendor binaries for A3xx-A5xx pad only to the unit. Test on an A6xx/A7xx:
+  place a shader whose `end` is the last instruction of its last unit at the end of a mapped page with an unmapped page after it; a
+  page fault means the SP reads ahead.
+- **Descriptor-set alignment** (section 11.6): the field allows 4 bytes, the drivers use 64. Test on an A6xx: place a bindless set
+  at 16 and at 32 bytes past a 64-byte boundary and sample from it.
+- **`SP_UPDATE_CNTL` and A6xx shared constants** (section 5.3): Mesa states that the shared-constant bit only acts while
+  `HLSQ_SHARED_CONSTS` is enabled. Test on an A630: load shared constants for draw 1, disable shared constants, write
+  `SP_UPDATE_CNTL`, then enable them again for draw 2 without loading; seeing draw 1's values in draw 2 confirms the rule.
+- **Compute `THREADSIZE` on chips without double wave size** (section 11.3.5): Turnip states that the wave size comes from
+  `SP_PS_WAVE_CNTL`. Test on an A610 or A612 (A618 has double wave size and does not qualify): dispatch with
+  `SP_CS_CNTL_0.THREADSIZE` = 64 and `SP_PS_WAVE_CNTL` = 128 and the reverse, recording the subgroup size each fiber sees.
+- **`(sat)` on a float-to-float `cov`** (section 11.2.2): Mesa uses `DM` as clamp-to-type on conversions. Test `cov.f32f16 (sat)`
+  with 2.0 and 1e6 on an A6xx: 1.0 for both means [0, 1] clamping, 2.0 and 65504 mean clamping to the f16 range, 2.0 and
+  infinity mean the bit has no effect on float conversions.
+- **A8xx texture prefetch on 825, 830 and 831** (section 16): Mesa keeps it on; the 810/812 entry suspects every A8xx. Test a
+  fragment shader using prefetch against the same shader with normal `sam`s on an 830.
+- **A3xx/A4xx occupancy parameters** (section 1.2): `reg_size_vec4` for A3xx (96, "to confirm" in the source) and A4xx (48, not
+  measured), the A4xx wave size (32 fibers, unconfirmed) and the empirical A3xx-A5xx `fibers_per_sp` values. The values to use are
+  recorded; they are tuning and sizing inputs, not correctness ones, except `fibers_per_sp`, which must not be smaller than the real
+  count (use the recorded value). Measure by occupancy: on an A330 and an A420 run a compute shader with a rising register
+  footprint in which each wave increments a global counter with an atomic on entry and decrements it before `end` while recording
+  the maximum it saw, and find the footprints at which that maximum (the resident wave count) halves. The A4xx wave size shows in
+  the same test with one counter increment per fiber instead of per wave: the ratio of the two maxima.
+- Nothing in this document has been checked on hardware. All values come from the sources in section 2: Mesa, the Linux kernel's
+  crash-dump block list, and the Qualcomm KGSL driver's register setups, dump tables and vendor shader binaries.
+
+### No public source
+
+- **A3xx compute system values**: the A3xx `HLSQ_CL_CONTROL_0_REG`/`_1_REG`/`KERNEL_CONST_REG`/`WG_OFFSET_REG` have no known fields
+  in any tree (Mesa's and mesa-amber's register databases, `kgsl-msm8994` and `msm-3.4-kgsl`, whose A3xx setups write all four as 0,
+  section 11.3.5). Mesa has no A3xx compute support, so a driver that also leaves compute out on A3xx does not need them. Test on
+  an A320/A330 with the A4xx field layout: point `LOCALIDREGID` ([31:24]) at `r1.x` and `WGIDCONSTID` ([11:0]) at a constant,
+  dispatch 2 × 2 work groups of 4 fibers through `CP_EXEC_CL`, and store `r1.x`/the constant; per-fiber ids confirm the A4xx layout.
+
+### Not needed by a driver (hardware internals; the compiler rules that work are documented)
+
+- **Never-emitted opcodes**: `flow_rev`, `bkt`, `brax` (cat0); `cmpv.*` results, `setrm` (cat2); `madsh.u16`, the condition of
+  `sel.s*`/`sel.f*` (cat3); `conv`, `convm`, `rgetinfo` (cat5); the `mova.r` (A8xx) `R0`/`R1` values. The encodings are known (the
+  companion table); the operations are not. Mesa's compiler implements every API without them. Test per opcode on an A6xx or A7xx
+  (A8xx for `mova.r`): for `cmpv`, run `cmpv.f.lt r2.x, r0.x, r1.x` with true and false inputs and check whether the result is
+  src1, 1 or ~0, and what a false compare leaves; for `sel.s32 r2.x, r0.x, r1.x, r0.y` set `r1.x` to -1, 0, 1 (and for `sel.f32` to
+  -0.0, +0.0, NaN) and see which source is chosen; for `madsh.u16` use inputs whose high halves differ from their low halves and
+  compare with the `madsh.m16` formula and its variants; for `setrm`, follow it with `add.f` of two values whose sum rounds
+  differently in each mode.
+- **Opcodes without an encoding in the description files** (named only in Mesa's opcode list): cat0 `stks` (0/17), `stkr`
+  (0/18), `xset` (0/19), `xclr` (0/20), `dbg` (0/22); cat6 `resfmt` (opcode 14, shared with `ray_intersection` from A7xx), `pipr`,
+  `pipc`, `emit2`, `endls` (Mesa's internal numbers 32-35, marked with question marks; their hardware opcodes are unknown); the
+  texture prefetch exists only as fragment-shader state (section 11.3.2), not as an instruction.
+- **Bits whose effect is unknown**: `(ul)` (bit 45), `(last)` (bit 10 of a GPR source, A7xx+), cat5 bit 17 (seen in vendor
+  traces of `samgpN`), geometry vertex-flags bits other than the stream and bit 2, and what `lock`/`unlock` lock. Set them as
+  the compiler (and, for `(ul)`, the vendor compiler) does (sections 11.1, 11.1.1, 11.3.3, 11.2.8). Whether a missing `(ul)` or
+  `(last)` costs speed or correctness can be tested on an A7xx by running the same relative-addressing loop with and without them
+  and comparing results and the SP's busy cycles.
+- **Integer immediate on a float cat2 operation**: never emitted (section 11.1.1). Run `add.f r1.x, r0.x, <immediate form 100,
+  value 1>` with `r0.x` = 0.0 on an A6xx; a result of 1.0 means the hardware converts, 1.4e-45 (0x00000001) means it reinterprets
+  the bits, 0.5 means it reads the value as a float-table index.
+- **`brac` uniformity**: Mesa never uses `brac`. Whether it skips the branch stack can be seen by nesting `brac` deeper than the
+  `BRANCHSTACK` value programmed for the shader on an A6xx: no hang means it does not push.
+- **Root causes** of the vendor quirks of section 16 (for QCTDD08517960 Mesa says the cause is unknown) and the reason for the
+  `samgq` split; their effects and workarounds, which are what a compiler needs, are documented.
+- **Registers `r56`-`r60`** (regids 0xe0-0xf3): never emitted. Read and write them on an A6xx from a compute shader; a fault, a
+  constant value or plain storage each tells what they are.
+- **The A3xx `(nopN)` encoding**: the vendor A3xx/A4xx binaries use `(rptN)nop` only, and so must a compiler for A3xx. Encode
+  `(nop3)` on a cat2 instruction feeding a dependent ALU instruction with no other gap on an A320 and check the result; a wrong
+  value means A3xx has no `(nopN)`.
+
+### Covered by another document
+
+- **A8xx register-level changes** beyond the generated stage-register table: described in [AdrenoA8xx.md](AdrenoA8xx.md) (the
+  differences from A7xx a user-mode driver must follow) and its register companion
+  [AdrenoA8xx.StateRegisters.md](AdrenoA8xx.StateRegisters.md).

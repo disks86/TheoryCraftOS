@@ -15,7 +15,20 @@ Which layout a compute class consumes (as NVK selects it):
 | BLACKWELL_COMPUTE_A (0xcdc0), BLACKWELL_COMPUTE_B (0xcec0) | GB10x, GB20x | QMDV05_00 | 384 bytes | 5 / 0, plus QMD_TYPE = 2 and QMD_GROUP_ID = 0x1f |
 
 The headers also define QMDV02_03 (clc5c0qmd.h), QMDV02_04 (clc6c0qmd.h) and QMDV04_01/QMDV05_01 (clcdc0qmd.h). NVK does not use
-them, and whether TURING_COMPUTE_A accepts QMDV02_03 as well is (unverified); only the layouts below are known to work.
+them. QMDV02_03 is the only layout in NVIDIA's QMD header for TURING_COMPUTE_A itself (`clc5c0qmd.h`, in Mesa and in
+open-gpu-doc `classes/compute`; the Volta headers `clc3c0qmd.h` and `clc4c0qmd.h` carry QMDV02_02), so it is the layout NVIDIA
+documents for the class, written with QMD_MAJOR_VERSION 2 and QMD_VERSION 3. It differs from QMDV02_02 in three places, all
+other fields being at the same bits:
+
+| Bits | QMDV02_02 | QMDV02_03 |
+|---|---|---|
+| 287:256 | PROGRAM_OFFSET | PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED |
+| 518:512 / 534:530 | QUEUE_ENTRIES_PER_CTA_MINUS_ONE (518:512) | QUEUE_ENTRIES_PER_CTA_LOG2 (534:530) |
+| 1015:992 | SHADER_LOCAL_MEMORY_CRS_SIZE | PROGRAM_PREFETCH_ADDR_UPPER_SHIFTED (1000:992), PROGRAM_PREFETCH_SIZE (1009:1001), QMD_RESERVED_A (1015:1010) |
+
+NVK and the gallium nvc0 driver write QMDV02_02 (version 2.2) on TURING_COMPUTE_A, which therefore works in practice;
+whether the hardware takes a 2.3 QMD as well is listed for a hardware test in [TuringAndLater.md](TuringAndLater.md) 19.
+The tables below cover the layouts the mainline driver uses.
 
 Address of the QMD itself: SEND_PCAS_A takes `qmd_address >> 8`, so a QMD must be 256-byte aligned.
 

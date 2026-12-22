@@ -16,7 +16,10 @@ Companion files (generated tables):
   version.
 - [AmdgpuCore.Mes.md](AmdgpuCore.Mes.md): MES scheduler command structures and enumerations (API v11 and v12).
 - [AmdgpuCore.Uapi.md](AmdgpuCore.Uapi.md): ioctl numbers, flags and structure layouts of the kernel-to-user interface.
-- [AmdgpuCore.IrqSources.md](AmdgpuCore.IrqSources.md): interrupt source IDs per IP block and version (display excluded).
+- [AmdgpuCore.IrqSources.md](AmdgpuCore.IrqSources.md): interrupt source IDs per IP block and version (display excluded; display
+  sources are in [DisplayCore.Tables.md](DisplayCore.Tables.md) section 3).
+- [AmdgpuCore.Kfd.md](AmdgpuCore.Kfd.md): the compute (KFD) interface: ioctl request codes, structure layouts, flags, enumerations
+  and topology property bits.
 
 ## 1. Scope and identification
 
@@ -130,6 +133,21 @@ Linux kernel, commit `21eda3ea` (7.4-rc7), all under `drivers/gpu/drm/amd/` unle
 | `amdgpu/amdgpu_reset.c`, `amdgpu_reset.h`, `soc21.c`, `soc24.c` | reset levels, reset method choice for GC 11 and 12 |
 | `include/ivsrcid/**` | interrupt source IDs (through the generated companion) |
 | `include/asic_reg/**` | register offsets and fields (through the generated companion) |
+| `amdgpu/amdgpu_ucode.c`, `psp_v15_0.c`, `amdgpu_psp.c` | firmware-variant file-name suffixes (8.1) |
+| `amdgpu/amdgpu_gmc.c` (`amdgpu_gmc_handle_retry_fault`, `amdgpu_gmc_filter_faults*`), `amdgpu_irq.c`, `amdgpu_vm.c` (`amdgpu_vm_handle_fault`) | retry-fault path (9.12) |
+| `amdkfd/kfd_chardev.c`, `kfd_priv.h`, `kfd_queue.c`, `kfd_events.c`, `kfd_flat_memory.c`, `kfd_topology.c`, `kfd_device.c`, `kfd_doorbell.c`, `kfd_svm.c`, `kfd_debug.c`, `kfd_int_process_v9.c`, `amdgpu/amdgpu_amdkfd.c`, `amdgpu_amdkfd_gpuvm.c`, `include/uapi/linux/kfd_ioctl.h`, `include/uapi/linux/kfd_sysfs.h` | compute (KFD) interface (17.2), demand paging (9.12) |
+| `amdgpu/mes_v11_0.c`, `mes_v12_0.c`, `mes_v12_1.c`, `amdgpu_virt.c` | `SET_HW_RESOURCES_1` fields (10.9) |
+
+Sources other than the two trees (they can disagree with mainline; each fact taken from them is marked where it is used):
+
+| Source | Used for |
+|--------|----------|
+| Mesa `src/amd/common/ac_gpu_info.c` (sparse and null-PRT notes), `src/amd/vulkan/radv_physical_device.c` (`sparseResidencyNonResidentStrict`), `src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c` | observed behaviour of PRT pages (9.5) |
+| libdrm `amdgpu/amdgpu_vamgr.c`, `amdgpu/amdgpu_device.c` | the PRT work-around address bit user mode reserves (9.5) |
+| amd-gfx mailing list, April 2017, thread "[PATCH] drm/amdgpu: PRT support for gfx9" (v1 and v2) | GFX 9 PRT is the hardware TILED bit, bit 51, and works with VALID clear (9.4, 9.5) |
+| Linux commit 24bf9fd19740 "drm/amdgpu: Set correct DMA mask for aldebaran" (commit message) | Aldebaran has 48-bit physical addressing (9.2) |
+| Linux commit 403475be6d8b "drm/amdgpu/gmc6: fix DMA mask from 44 to 40 bits" (commit message) | SI DMA addressing is 40 bits (9.2) |
+| linux-firmware `amdgpu/gc_11_7_*_mes*.bin` (common header read with a parsing script, not executed) | the firmware-variant files exist and share the common header (8.1) |
 
 Mesa, commit `3a97c266` (27.0.0-devel):
 
@@ -196,7 +214,13 @@ One MSI or MSI-X vector (legacy INTx as a fallback). The vector is level-like: i
   (they have an internal atomic path) and GC 12.1 parts attached to the CPU over XGMI are treated as supporting atomics without the
   request. A VF does not request them. The result feeds the GC 12.1 BUS_ATOMICS PTE bit (9.4) and is reported to the compute stack.
 - DMA mask: 40 bits on GMC 6 to 8, 44 bits on GC 9 before 9.4.2, GC 10, 11 and 12.0, 48 bits on GC 9.4.2 to 9.5.0, 52 bits on GC
-  12.1 (9.2).
+  12.1 (9.2, which also gives what each value is based on).
+- PCIe atomics are reported to user mode only through the compute interface's topology (17.2.2): the GPU's own I/O link gets the
+  NO_ATOMICS_32_BIT and NO_ATOMICS_64_BIT flags when the request failed (always on Hawaii), and the CPU's link to the GPU gets them
+  when the GPU's DEVCAP2 lacks both AtomicOp completer bits; XGMI links always report atomics. A compute device whose firmware needs
+  PCIe atomics (the CIK and VI compute devices except Hawaii and except on a VF, and GC 10.1.1 and later; not GC 9 or 10.1.0) is not offered to compute at all when the request fails, unless its
+  MEC firmware is at least the version that works without them: GC 10.1.1+ 145, GC 10.3.0+ 92, GC 10.3.6 14, GC 10.3.7 3, GC 11 with
+  RS64 firmware 509 (F32 firmware never), GC 12 2090; later major versions have no such threshold (atomics always required).
 
 ### 4.4 Doorbell BAR layout
 
@@ -264,7 +288,7 @@ These are needed before the discovery table is available, so their word offsets 
 | 0x0011 | fallback PCIE index-high | RW | bits 7:0 = address bits 39:32 of an extended PCIE access (byte offset 0x44) |
 | 0x0094, 0x0095, 0x0096 | DRIVER_SCRATCH_0, _1, _2 | RO | set by firmware: discovery binary offset low, offset high, size (section 7.2) |
 | 0x0DE3 | RCC_CONFIG_MEMSIZE | RO | VRAM size in MiB; 0xFFFFFFFF while the device is not ready (also the "has the device been posted / come back from reset" probe) |
-| 0x10C01 | RCC_HW_DEBUG | RO | on a virtual function whose RCC_CONFIG_MEMSIZE reads 0: the whole 32-bit value is taken as the VRAM size in MiB (the driver applies no field mask; the register's other uses are not described in the sources) |
+| 0x10C01 | RCC_HW_DEBUG | RO | on a virtual function whose RCC_CONFIG_MEMSIZE reads 0: the whole 32-bit value is taken as the VRAM size in MiB, with no field mask. On NBIF 7.10 the same fallback reads `RCC_DEV0_EPF0_RCC_HW_DEBUG`, NBIO segment 3, word 0x0801. No register header in the tree gives this register any fields (19) |
 | 0x16061 | MP0_SMN_C2PMSG_33 | RO | bit 31 = PSP boot firmware has finished; discovery data is valid |
 | 0x16A00 | IP_DISCOVERY_VERSION | RO | value 4 means a failed discovery can be explained by reading the RAS boot status |
 
@@ -667,7 +691,7 @@ Firmware naming, container headers, the PSP load protocol and the SMU message in
 |-------|-----------|-------|
 | IP discovery override | `amdgpu/ip_discovery.bin`, `amdgpu/<chip>_ip_discovery.bin` | 7.2 |
 | GPU info (Vega 10/12, Raven family, Arcturus, Navi 12 class) | `amdgpu/<chip>_gpu_info.bin` | gives the GC configuration (the fields of `gc_info`) for chips without a GC table |
-| MES scheduler pipe | GC 11: `amdgpu/gc_11_<min>_<rev>_mes_2.bin`, falling back to `..._mes.bin`; GC 12 without the unified MES: `amdgpu/gc_12_<min>_<rev>_mes.bin` | GC 11.0.0 to 11.0.4 ship both names, GC 11.5.x and 11.7.x only `_mes_2` (11.7.0/11.7.1 also list `_mes_2_l` and `_mes_2_p` variants that this driver version does not request) |
+| MES scheduler pipe | GC 11: `amdgpu/gc_11_<min>_<rev>_mes_2.bin`, falling back to `..._mes.bin`; GC 12 without the unified MES: `amdgpu/gc_12_<min>_<rev>_mes.bin` | GC 11.0.0 to 11.0.4 ship both names, GC 11.5.x and 11.7.x only `_mes_2`; on GC 11.7.0/11.7.1 the name may carry a signing-variant suffix (8.1) |
 | MES KIQ pipe | `amdgpu/gc_<maj>_<min>_<rev>_mes1.bin` | not used with the unified MES |
 | Unified MES (one image for both pipes) | `amdgpu/gc_12_0_0_uni_mes.bin`, `gc_12_0_1_uni_mes.bin`, `gc_12_1_0_uni_mes.bin` | GC 12 with the unified MES enabled (always on GC 12.1) |
 
@@ -681,6 +705,26 @@ reports it in `CP_MES_GP3_LO`: after the MES pipe has started, select ME 3, pipe
 24 of the payload that follows the common firmware header (low 12 bits). The MES firmware header gives the 64-bit micro-code and
 data start addresses (`mes_uc_start_addr_lo/hi`, `mes_data_start_addr_lo/hi`). Feature thresholds used by the
 driver are given in section 10.9.
+
+### 8.1 Signing variants of the firmware files
+
+Some parts run firmware signed with a different key, so every firmware file name of such a device gets a variant suffix before
+`.bin`: `_l` for the "alternative" signing and `_p` for a pre-production part (for example `gc_11_7_0_mes_2.bin`,
+`gc_11_7_0_mes_2_l.bin`, `gc_11_7_0_mes_2_p.bin`; the same three names exist in linux-firmware for the PFP, ME, MEC, RLC and MES KIQ
+images of GC 11.7.0 and 11.7.1). The IMU image is the exception: the driver declares all three names, but linux-firmware ships only
+`gc_11_7_0_imu_p.bin` and `gc_11_7_1_imu_p.bin`. On these APUs the IMU file is optional when the PSP loads firmware (the PSP then
+loads the IMU micro-code from the system firmware image, IFWI), so a missing `_imu.bin` or `_imu_l.bin` is not an error. The variant is decided once, before any firmware is requested, after the register bases are known, only when the PSP
+loads firmware and never on a VF:
+
+1. Only for MP0 (PSP) versions 15.0.0 and 15.0.9. Other PSP versions always use the plain name.
+2. Read `MPASP_SMN_C2PMSG_63` (MP0 segment 0, word 0x007F). 0xFFFFFFFF means the register is not reachable: keep the plain names.
+3. Bit 6 = alternative signing, bit 28 = pre-production part. Bit 28 set: suffix `_p`. Otherwise bit 6 set: suffix `_l`. Neither:
+   no suffix. Both set: the combination is not known; the reference driver then refuses every firmware request (the plain image
+   may not work either).
+
+The suffix applies to every image requested through the common request path, so a device in the `_l` or `_p` state needs the whole
+set of variant files. In linux-firmware the variant images of GC 11.7.0 have the same common header (header 72 bytes, version 1.0,
+IP version field 11.4) as the plain ones and differ in payload size (for MES: 266976 bytes plain and `_p`, 268396 bytes `_l`).
 
 
 ## 9. Memory management
@@ -743,6 +787,17 @@ DMA addressing limits: the MC itself decodes 48 bits (57 on GC 12.1). The DMA ma
 GC 9 before 9.4.2, GC 10, GC 11 and GC 12.0; 48 bits on GC 9.4.2, 9.4.3, 9.4.4 and 9.5.0; 52 bits on GC 12.1. The PTE address mask is
 bits 47:12 except on GC 12.1 (bits 51:12).
 
+What the DMA mask is based on:
+
+- SI (GMC 6): the hardware DMA width is 40 bits. Source: Linux commit 403475be6d8b, whose message states that the SI mask is 40 bits
+  and that an earlier 44 was a copy error.
+- Aldebaran (GC 9.4.2) and later accelerators: 48-bit physical addressing. Source: Linux commit 24bf9fd19740, whose message states
+  that Aldebaran supports 48-bit physical addresses; the 9.4.3, 9.4.4 and 9.5.0 parts inherit the value through the same
+  `>= 9.4.2` test.
+- GC 9 before 9.4.2, GC 10, 11 and 12.0: the 44-bit mask was carried over unchanged from the first GMC 9 code; no commit message,
+  register header or other source states the width of the bus addresses these hubs emit, although their PTE address field (bits
+  47:12) and the 48-bit MC space could hold more. Keep 44 bits; whether more works is a hardware test (19).
+
 ### 9.3 Page-table levels
 
 On GC 9 and later every context except 0 has a multi-level table. Level names from the leaf up: PTB (page table block), PDB0, PDB1,
@@ -777,29 +832,42 @@ Bits common to GC 9, 10 and 11 (64-bit entries):
 | 5 | READABLE | |
 | 6 | WRITEABLE | |
 | 11:7 | FRAGMENT | |
-| 47:12 | page address >> 12 (4 KiB aligned) | address of the next-level table (4 KiB aligned) |
+| 47:12 | page address >> 12 (4 KiB aligned) | 47:6: address of the next-level table (the field allows 64-byte alignment; the driver's tables are 4 KiB aligned) |
 | 50:48 | MTYPE (GC 10 and 11) | |
-| 51 | PRT: partially-resident texture page (accesses return 0 / are discarded, no fault) | |
-| 54 | | PDE_PTE: this PDB0 entry is a large-page PTE (2 MiB or larger), not a pointer |
-| 55 | LOG: log the access | |
-| 56 | TF: translate further (9.5) | |
+| 51 | PRT, the hardware "T" (tiled) bit: partially-resident texture page (9.5) | |
+| 53:52 | free for software ("SW") | |
+| 54 | | PDE_PTE ("P"): this PDB0 entry is a large-page PTE (2 MiB or larger), not a pointer |
+| 55 | LOG ("L"): log the access | |
+| 56 | TF ("F"): translate further (9.5) | |
 | 58:57 | MTYPE (GC 9) | |
-| 58 | NOALLOC: do not allocate in the last-level cache (GC 10 and 11) | |
+| 58 | NOALLOC: do not allocate in the last-level cache (MALL); GC 10.3 (Sienna Cichlid) and later GC 10 and 11 parts | |
 | 63:59 | | BFS: block fragment size of the table the PDE points at |
+
+The PRT bit of GC 9: the GC 9 format comment in the driver lists the "T" bit as bit 52 (and 53 alone as SW, 51 not listed), while the code and the GC 10
+and 11 format comments use bit 51. AMD's engineer stated, when GC 9 PRT support was added, that the TILED bit (bit 51) is the real
+PRT control on GFX 9 and that it is meant to be used with VALID clear (amd-gfx list, April 2017, "PRT support for gfx9" v2 thread); the bit-52
+comment is stale. Use bit 51. Bit 3 ("Z" in the format comments) is the TMZ bit. Before GFX 9 there is no PRT bit in the PTE: the
+driver's PRT flag is a reserved bit used as a marker, and GMC 6 to 8 implement PRT through `VM_PRT_CNTL` and the PRT aperture (9.5).
 
 GC 12 (12.0 and 12.1) keeps bits 11:0 and the address field, and changes the upper bits:
 
 | Bits | Meaning in a PTE | Meaning in a PDE |
 |------|------------------|------------------|
 | 47:12 (51:12 on GC 12.1) | page address >> 12 | 47:6: address of the next-level table (64-byte aligned) |
-| 53:52 | free for software | |
-| 55:54 | MTYPE (2 bits) | MTYPE |
-| 56 | PRT ("T") | |
-| 57 | "G" (not set by the driver; meaning not stated in the sources) | |
-| 58 | DCC: the page holds compressed data (see [Navi4x.md](Navi4x.md)); the driver's NOALLOC flag also uses bit 58 on GC 12.0 | |
-| 59 | BUS_ATOMICS (GC 12.1): atomics to this page may be sent over the bus | |
+| 53:52 | free for software ("SW") | |
+| 55:54 | MTYPE ("M", 2 bits) | MTYPE ("M") |
+| 56 | PRT ("T") | "A" (not set by the driver; meaning not stated in any source) |
+| 57 | "G" (not set by the driver; meaning not stated in any source, 19) | reserved |
+| 58 | "D": DCC, the page holds compressed data (see [Navi4x.md](Navi4x.md)) | (BFS, bits 62:58) |
+| 59 | BUS_ATOMICS (GC 12.1): atomics to this page may be sent over the bus (both format comments, the GC 12.1 one a copy of GC 12.0's, still list 62:59 as reserved; the GC 12.1 code sets it) | |
 | 62:58 | | BFS |
-| 63 | IS_PTE: set in every leaf PTE and in a large-page PDB0 entry | PDE_PTE: this PDB0 entry is a large-page PTE |
+| 63 | IS_PTE ("P"): set in every leaf PTE and in a large-page PDB0 entry | PDE_PTE ("P"): this PDB0 entry is a large-page PTE |
+
+Bit 58 on GC 12: the GC 12.0 and 12.1 PTE format comments name bit 58 "D" and the GC 12 format has no MALL no-allocate bit. The
+reference driver nevertheless still writes its generic NOALLOC flag (bit 58) when a mapping request asks for NOALLOC on GC 12.0, so
+on that hardware such a request marks the page as DCC-compressed. Mesa never sends the NOALLOC request on any generation. A new
+driver should not set bit 58 for NOALLOC on GC 12 (reject or ignore the request) and set it only for buffers created with the GFX 12
+DCC flag. PDE bit 2 is named "C" in the GC 9 to 12 PDE format comments; the driver writes SNOOPED (bit 2) there.
 
 On GC 12.1 every PDE is written with SNOOPED, and a PDE address outside the 52-bit PTE address mask is refused (entry left invalid).
 
@@ -847,7 +915,26 @@ the per-generation documents give the rest.
     and block_size - 9 = 0);
   - `VM_L2_CNTL3` gets BANK_SELECT 12 and L2_CACHE_BIGK_FRAGMENT_SIZE 9 (without TF: 9 and 6).
 - **PRT mapping**: PRT | SNOOPED | LOG | SYSTEM with VALID clear (GC 12: PRT bit 56 | SNOOPED | SYSTEM | IS_PTE, no LOG).
-  Accesses to such pages return zeros and do not fault (documented intent, unverified on hardware).
+  Behaviour of such a page (a "null PRT" page), as Mesa relies on it (`ac_gpu_info.c`, RADV, libdrm; Mesa sources, not mainline
+  Linux):
+  - Vector-memory loads (buffer, image, flat/global) return zero and stores are discarded, without a fault. RADV advertises Vulkan
+    `sparseResidencyNonResidentStrict` on every generation on this basis. AMD's own user-mode driver PAL agrees for GFX 9 to 12
+    (reference tree `pal`: `src/core/hw/gfxip/gfx9/gfx9Chip.h` and `gfx12/gfx12Chip.h` list the "strict null" PRT feature, zeros for
+    unmapped tiles; `gfx9Device.cpp` and `gfx12Device.cpp` mark the universal, compute and SDMA engines as able to access unmapped
+    PRT pages). PAL states nothing about SMEM or CP DMA on such pages, so the two items below rest on Mesa alone.
+  - Scalar-memory (SMEM) loads: GFX 6 to 8 return garbage instead of zero; GFX 10, 11 and 12 raise a VM fault and hang the GPU; only
+    GFX 9 returns zero. Exception named by Mesa: the GFX 11.5.6 part ("GFX1156") behaves correctly.
+  - CP DMA on GFX 8 and 9 neither reads zero nor discards writes and hangs; GFX 10 and later handle PRT pages.
+  - Fiji: rendering (colour-buffer writes) to unmapped parts of a sparse image raises VM faults.
+  - Before GFX 9 there is no PRT PTE bit: GMC 6 to 8 get the same behaviour by setting, in `VM_PRT_CNTL`, CB and TC
+    DISABLE_READ/WRITE_FAULT_ON_UNMAPPED_ACCESS, L2_CACHE_STORE_INVALID_ENTRIES, L1_TLB_STORE_INVALID_ENTRIES and MASK_PDE0_FAULT, and
+    programming the PRT aperture to the user VA range (`gmc_v8_0.c`); the driver warns that VM faults are then disabled.
+  Mesa's work-around on the affected generations: user mode splits its VA range in two halves selected by one address bit (the
+  highest bit that differs between the start and end of the range, reported by libdrm as `address_prt_wa_control_bit`). Ordinary
+  buffers live in the "low" half (bit clear). A sparse buffer that SMEM may read is placed in the "high" half and given a mirror in
+  the low half at the same address with the bit cleared; the mirror carries the same bindings, except that every unbound page is
+  mapped to a zero-filled 8 MiB VRAM buffer (read-only, or a writable one for Fiji colour buffers) instead of being left PRT. Shader
+  SMEM loads and uniform-buffer descriptors (and Fiji colour-buffer addresses) clear the control bit so that they read the mirror.
 - **No-retry entry** for addresses the driver wants to fail fast while retry faults are on (a leaf PTE with address 0): VALID |
   SYSTEM | PRT on GC 9 and GC 11 (also GMC 7/8); SYSTEM | SNOOPED on GC 12; on GC 10 the entry carries no flag bits at all (the
   driver's generic marker EXECUTABLE | PDE_PTE | TF is replaced by the per-generation combination when a PTB entry is written,
@@ -965,9 +1052,9 @@ A translation fault raises an interrupt from client VMC (MMHUB) or UTCL2 (GFXHUB
 | Field | Content |
 |-------|---------|
 | src_data0 | fault address bits 43:12 |
-| src_data1 bits 3:0 | fault address bits 47:44 |
-| src_data1 | 0x80 retry fault, 0x40 read, 0x20 write, 0x10 execute (GC 12.1: 0x400000, 0x200000, 0x100000 for read, write, execute) |
-| src_data2 bits 9:0 | retry-CAM index (when the IH has a retry CAM) |
+| src_data1 bits 3:0 | fault address bits 47:44 (GC 12.1: bits 12:0 give address bits 56:44) |
+| src_data1 | 0x80 retry fault, 0x40 read, 0x20 write, 0x10 execute (GC 12.1: 0x400000, 0x200000, 0x100000 for read, write, execute; a retry fault there arrives as its own source ID 1, `UTCL2_RETRY`, instead of the 0x80 flag) |
+| src_data2 bits 9:0 | retry-CAM index (when the IH has a retry CAM; GC 12.1: src_data3 bits 9:0) |
 | vmid, vmid_src, pasid | from the IV header (14.2) |
 
 Handling a non-retry fault: read `VM_L2_PROTECTION_FAULT_STATUS` (on GFXHUB issue a dummy read first so that the status register has
@@ -979,7 +1066,8 @@ MAPPING_ERROR, CID (client ID), RW, ATOMIC, VMID, VF, VFID, PRT. GFXHUB 3.0 clie
 Retry faults (used for demand paging of compute memory): the engine replays the access until the page is valid. They are routed to
 IH ring 1 (or a software ring) so that ring 0 is not flooded (14.3). A fault filter (256 entries, hashed by address and PASID,
 entries expire after 5000 IH timestamp ticks) drops duplicates. With a retry CAM, after the page has been handled the CAM index is
-written to the retry-CAM doorbell (14.3) so that the hardware can raise the next fault for that address.
+written to the retry-CAM doorbell (14.3) so that the hardware can raise the next fault for that address. The full handling order,
+including the SVM page restore of a compute process, is in 9.12.
 
 ### 9.10 Retry faults, TMZ and reserved virtual addresses
 
@@ -998,6 +1086,59 @@ written to the retry-CAM doorbell (14.3) so that the hardware can raise the next
 On parts whose VRAM is CPU-addressable over XGMI (GC 9.4.x accelerator class), context 0 uses a PDB0 level as well: the first `n`
 PDB0 entries are large-page PTEs covering all of the hive's VRAM (each covers `2^block << 21` bytes) with UC | VALID | READ | WRITE |
 SNOOPED | FRAGMENT(block + 9) | PDE_PTE; the next entry points to the GART PTB with VALID | SNOOPED and BFS 0.
+
+### 9.12 Demand paging: the retry-fault path end to end
+
+With retry faults enabled for a context (9.10, `CONTEXTn_CNTL.RETRY_PERMISSION_OR_INVALID_PAGE_FAULT` = 1), an access to an invalid
+PTE does not fail: the UTCL2 raises a fault interrupt with the retry bit (src_data1 bit 7, 9.9) and keeps replaying the access. The
+driver must then either make the page valid or turn the fault into a non-retry fault. Order of handling for every VMC/UTCL2 fault
+interrupt (GC 9 to 12):
+
+1. Decode address (src_data0 << 12 | (src_data1 & 0xF) << 44; GC 12.1: (src_data1 & 0x1FFF) << 44), hub (client VMC = MMHUB0,
+   VMC1 = MMHUB1, UTCL2 = GFXHUB of the XCC given by the IV node ID; GC 12.1: MMHUB instance node ID / 8), write flag, retry flag
+   (src_data1 bit 7; GC 12.1: source ID 1) and, with a retry CAM, the CAM index (src_data2 bits 9:0; GC 12.1: src_data3 bits 9:0,
+   both in the GMC handler and in the KFD fast path).
+2. **Retry fault, retry CAM present** (14.3): if the entry came from IH ring 0, copy the 8-dword IV into the software IH ring and
+   process it later from a worker (the fault handler sleeps; ring 0 must not wait). Otherwise resolve it (step 4), then write the CAM
+   index to the retry-CAM doorbell, whatever the result, so the hardware can raise the next fault for that address.
+3. **Retry fault, no CAM**: unless the entry came from the software ring, run the fault filter: drop the fault if its IH timestamp is
+   older than the last processed timestamp of that ring, or if the 256-entry filter (key = `address << 4 | PASID`, hashed into 256
+   buckets) already holds the key with a timestamp within the last 5000 ticks and the entry has not been expired; the fault is also
+   dropped when the 256-entry fault ring is full, i.e. the entry about to be overwritten is itself younger than 5000 ticks. Then, if it came
+   from ring 0, delegate it to the software ring as above; otherwise resolve it.
+4. **Resolve** (`handle_fault`): find the VM by PASID. For a compute VM, ask the SVM layer to restore the page (below); on success
+   the fault is consumed. If that fails, or for a graphics VM, write the single 4 KiB PTE of 9.5 ("retry-fault resolution": the
+   no-retry entry for compute, the dummy page or the silent-retry entry for graphics) through the normal page-table update (9.5),
+   so the replayed access completes or fails as a non-retry fault.
+5. If the fault was not consumed (and for every non-retry fault), on GC 9 and GC 12.1 a fast path runs for entries from the software
+   ring or IH ring 1: the first fault of a KFD process sets a "has faulted" flag and goes on to be reported; later ones of the same
+   process are dropped (with a CAM, the CAM index is written so the hardware stops replaying), unless a debugger has enabled traps
+   on the process. GC 10, 11 and 12.0 report every such fault. The fault status register of 9.9 is then read and cleared and the
+   IV is passed to the compute side, which for a compute process evicts all its queues on that GPU and sets every memory-exception
+   event of the process with the fault data (17.2.5), or raises `EC_DEVICE_MEMORY_VIOLATION` to an attached debugger. On GC 9.4.2,
+   9.4.3, 9.4.4 and 9.5.0 the process's queues are first cleaned (GPR cleaner). The reported data: VA = the IV's page number
+   (dwords 4 and 5 bits 3:0) << 12; NotPresent = ring-ID field bit 3 (0x08) set; ReadOnly = ring-ID bit 5 (0x20, write) set;
+   NoExecute never set. The module option `no_queue_eviction_on_vm_fault` = 1 keeps VMC/UTCL2 faults away from the compute side.
+
+SVM restore of one faulting page (`svm_range_restore_pages`), for a compute process with XNACK enabled (17.2.6):
+
+1. Drop the fault (as handled) if the process is draining faults, or if the fault's IH timestamp is not after the per-GPU
+   "checkpoint" timestamp taken when ranges were last unmapped (stale fault); if no process owns the PASID, drop it too.
+2. Find the SVM range containing the address. If none exists, create an "unregistered" range covering the CPU mapping (VMA) around
+   the address, with default attributes, under the process's mmap write lock.
+3. If the range is marked to skip recovery (being unmapped or migrated), expire the filter entry (below) and return. If the range was
+   validated less than 2 ms ago, treat the fault as a duplicate.
+4. The CPU VMA must still exist (else the fault is stale and dropped) and must allow the access: read permission, plus write
+   permission for a write fault; otherwise the fault fails with "permission".
+5. Choose where the page should live: system memory on APUs that prefer GTT; else the preferred location if it is this GPU, system
+   memory or a GPU in the same XGMI hive; else this GPU if the range has ACCESS for it; else, if it has ACCESS_IN_PLACE, its current
+   location (system memory if it is there or on a GPU outside the hive); otherwise the access is refused.
+6. Migrate the aligned block around the address (2^granularity pages, default granularity 9 = 2 MiB, clipped to the range) to that
+   location: to VRAM through SDMA copies (falling back to system memory if VRAM migration fails), or back to system memory. Then
+   validate and map the block into the GPU page tables, with the TLB flush of 9.7.
+7. Emit the SMI page-fault start/end and migration events (17.2.7). A fault that must be retried later (`-EAGAIN`) expires its
+   filter entry: the entry gets an expiry timestamp equal to the IH ring's last written timestamp, so the next fault for the
+   address after that point passes the filter.
 
 ## 10. Command submission
 
@@ -1184,6 +1325,41 @@ of 64-dword command frames, each answered by writing a fence value to memory.
 - Per queue the kernel allocates a 4 KiB gang context, per process a 4 KiB process context (firmware that keeps them internally
   takes array indices instead: up to 128 processes, 512 gangs). MQD buffers are sized `(mqd_size + 32)` rounded up to a page.
 
+`SET_HW_RESOURCES_1` (opcode 19), every field (layouts in [AmdgpuCore.Mes.md](AmdgpuCore.Mes.md); header, `api_status` and
+`timestamp` as in every frame):
+
+MES 11 (GC 11, scheduler firmware >= 0x52; packed layout, `api_status` at 0x04):
+
+| Offset | Field | Value written |
+|-------:|-------|---------------|
+| 0x1C bit 0 | `enable_mes_info_ctx` | 1 |
+| 0x20, 64 bits | `mes_info_ctx_mc_addr` | under SR-IOV with the host's "MES info" feature (bit 8 of the host feature flags): resource page + 4 KiB; else 0 |
+| 0x28, 32 bits | `mes_info_ctx_size` | in that case 128 pages (512 KiB); else 0 |
+| 0x2C, 64 bits | `reserved1` | 0 |
+| 0x34, 64 bits | `cleaner_shader_fence_mc_addr` | GPU address of the resource page |
+
+MES 12 (GC 12.0 and 12.1; `api_status` at 0x08):
+
+| Offset | Field | GC 12.0 | GC 12.1 |
+|-------:|-------|---------|---------|
+| 0x20 bit 0 | `enable_mes_debug_ctx` | 0 (never set) | 0 |
+| 0x20 bit 1 | `mes_coop_mode` | 0 | 1 in cooperative mode (below) |
+| 0x28, 64 bits | `mes_debug_ctx_mc_addr` | 0 | 0 |
+| 0x30, 32 bits | `mes_debug_ctx_size` | 0 | 0 |
+| 0x34, 32 bits | `mes_kiq_unmap_timeout`, in 100 ms units | 10 (1 s) | 100 (10 s) |
+| 0x38, 64 bits | `coop_sch_shared_mc_addr` | 0 | in cooperative mode the GPU address of the master XCC's shared command buffer (one 4 KiB VRAM page per pipe and XCC, allocated when there is more than one XCC) |
+| 0x40, 64 bits | `cleaner_shader_fence_mc_addr` | GPU address of the pipe's resource page | 0 (not set) |
+
+- The resource page is one 4 KiB VRAM page per MES pipe (MES 11: scheduler pipe only, enlarged by the 128-page info area under
+  SR-IOV); the MES writes the cleaner-shader fence there, the kernel never reads it. Under SR-IOV the guest reports the info area's
+  address and size to the host in its VF-to-PF message (`mes_info_addr`, `mes_info_size`); its contents are read by the host only.
+- When sent: MES 11 on the scheduler pipe right after `SET_HW_RESOURCES`; MES 12 on the scheduler pipe when its version is at least
+  0x4B, and on the KIQ pipe with unified MES; GC 12.1 on the KIQ pipe and on the scheduler pipe of every XCC. The cooperative
+  fields are sent on the scheduler pipe always and on the KIQ pipe only when its firmware is at least 0x74.
+- Cooperative mode (GC 12.1 with more than one XCC, in SPX, DPX and QPX partition modes; not CPX): each partition has a master XCC
+  (SPX: XCC 0; DPX: `(xcc / xccs_per_partition) * (num_xcc / 2)`; QPX: the same with `num_xcc / 4`) whose MES receives the
+  ADD_QUEUE, REMOVE_QUEUE and TLB-invalidation commands for the whole partition.
+
 ### 10.10 Ring and IB tests
 
 Run once after hardware init and after every reset; a failing ring is marked not ready.
@@ -1261,7 +1437,8 @@ MQDs and mapped through the KIQ or the MES.
 ## 12. Display
 
 The display engine (DCE before Vega, DCN from Raven on) is a separate IP block with its own interrupt sources and firmware (DMCU,
-DMCUB). See [DisplayCore.md](DisplayCore.md). Its interrupt source IDs are left out of
+DMCUB). See [DisplayCore.md](DisplayCore.md). Its interrupt source IDs (DCE and DCN, with the context IDs that tell sources
+sharing one ID apart) are in [DisplayCore.Tables.md](DisplayCore.Tables.md) section 3, not in
 [AmdgpuCore.IrqSources.md](AmdgpuCore.IrqSources.md).
 
 ## 13. Video and other engines
@@ -1391,7 +1568,10 @@ A hang is handled with the least disruptive method that works, in this order:
 2. **Per-queue reset**: stop the queue's scheduler, reset only that hardware queue (through the MES on GC 11/12: `RESET`, or the
    KIQ `UNMAP_QUEUES` with action reset), re-initialise it, run the ring test, set an error on the guilty context's fences and re-emit
    the others.
-3. **IP soft reset**: reset the one IP block (GRBM/SRBM soft-reset bits, per generation).
+3. **IP soft reset**: reset the one IP block (GRBM/SRBM soft-reset bits and the busy-bit rules that choose them, per generation:
+   [SouthernSeaIslands.md](SouthernSeaIslands.md) 5 and 15.6, [VolcanicIslandsPolaris.md](VolcanicIslandsPolaris.md) 15.6,
+   [Vega.md](Vega.md) 15.6, [Navi1x.md](Navi1x.md) 10.7 and 15.1, [Navi2x.md](Navi2x.md) 15.1, [Navi3x.md](Navi3x.md) 15.4,
+   [Navi4x.md](Navi4x.md) 15.4).
 4. **Full adapter reset** with the method of 15.3, followed by re-initialization (15.4).
 
 A job timeout (10.6) walks this list. Other triggers (a fatal RAS error, a user request, a hung user queue) go to a full reset.
@@ -1400,7 +1580,7 @@ A job timeout (10.6) walks this list. Other triggers (a fatal RAS error, a user 
 
 | Method | What it does | VRAM |
 |--------|--------------|------|
-| LEGACY | SI, CIK, VI register-based reset (per-generation documents) | lost |
+| LEGACY | SI, CIK, VI register-based reset: [SouthernSeaIslands.md](SouthernSeaIslands.md) section 15.6, [VolcanicIslandsPolaris.md](VolcanicIslandsPolaris.md) section 15.6 (PCI configuration reset, BACO, APUs without a whole-device reset) | lost |
 | MODE1 | all IP blocks reset by firmware: the SMU if it supports the message, otherwise the PSP | lost |
 | MODE2 | a smaller set of blocks (per ASIC); keeps the memory controller and, on APUs, blocks shared with the CPU | kept |
 | BACO | "bus alive, chip off": power the chip off and on with the PCIe link kept; dGPU only | lost |
@@ -1467,6 +1647,12 @@ size register until it no longer reads 0xFFFFFFFF (up to the usec timeout); clea
 
 ## 17. Kernel-to-user interface
 
+Linux exposes two interfaces: the amdgpu DRM render node (graphics, video, user queues; 17.1) and the compute interface `/dev/kfd`
+(ROCm/HSA; 17.2). A compute process uses both: it allocates and maps memory through `/dev/kfd` inside the VM of a render node it has
+opened.
+
+### 17.1 The render-node interface
+
 The kernel exposes the device as a DRM render node with the ioctls below (numbers, flags and structure layouts:
 [AmdgpuCore.Uapi.md](AmdgpuCore.Uapi.md)). The interface version reported is 3.65.
 
@@ -1497,8 +1683,172 @@ Behaviour that a reimplementation must match:
 - **INFO `READ_MMR_REG`**: up to 128 consecutive registers, from an allow list per SoC, optionally selecting a shader engine and
   array (instance field; all bits set = broadcast).
 - **Device info flags**: fusion (APU), preemption, TMZ, conformant coordinate truncation, gang submit, and the virtualization mode
-  (PF, VF, passthrough). PCIe atomics support (4.3) is not reported through this interface; it is reported to the compute stack.
+  (PF, VF, passthrough). PCIe atomics support (4.3) is not reported through this interface; it is reported through the compute
+  topology (17.2.2).
 - **Context reset query**: reset counter, VRAM-lost counter (15.4) and the guilty flag.
+
+### 17.2 The compute interface (`/dev/kfd`)
+
+Request codes, every structure layout and every flag value are in [AmdgpuCore.Kfd.md](AmdgpuCore.Kfd.md). Interface version 1.23
+(`GET_VERSION` returns major 1, minor 23); user mode checks the minor version before using a newer ioctl or structure field.
+
+#### 17.2.1 Device node and process model
+
+- One character device `/dev/kfd` (class and device name "kfd", minor 0; any other minor is refused with ENODEV) serves every GPU.
+- `open` creates (or finds) the KFD process for the calling thread group; 32-bit (compat) callers are refused with EPERM. One
+  process per thread group; `mmap` from another thread group is refused (EBADF). `CREATE_PROCESS` (no argument) makes an additional
+  ("secondary") KFD process context for the same thread group on this file descriptor; a secondary context may not allocate
+  userptr memory (EOPNOTSUPP).
+- Each GPU is named by its 16-bit `gpu_id` (17.2.2). A process binds to a GPU lazily, on its first queue, allocation or VM acquire.
+- Before allocating memory on a GPU the process must call `ACQUIRE_VM` with a file descriptor of that GPU's amdgpu render node: the
+  render node's per-file VM becomes the process's compute VM on that GPU (VMIDs from the compute range of 9.8; PASID shared with the
+  render node, so graphics and compute use one address space).
+- Process apertures (`GET_PROCESS_APERTURES_NEW`, one `kfd_process_device_apertures` per GPU; the old fixed-array version allows 7
+  GPUs). The LDS and scratch apertures are windows in the non-canonical address hole that FLAT instructions decode; GPUVM is the
+  ordinary virtual range:
+
+| GPU | LDS base / limit | Scratch base / limit | GPUVM base / limit |
+|-----|------------------|----------------------|--------------------|
+| CIK, VI (Kaveri to VegaM) | 0x2000000000000000 / 0x20000000FFFFFFFF | 0x2000000100000000 / 0x20000001FFFFFFFF | max(16 KiB, 64 KiB reserved bottom) = 64 KiB / VM size - 1 |
+| GC 9 to 12.0 | 0x0001000000000000 / 0x00010000FFFFFFFF | 0x0002000000000000 / 0x00020000FFFFFFFF | 64 KiB (reserved bottom, 9.10) / min(VM size, start of the VA hole) - 1 |
+| GC 12.1 | the GMC "shared" aperture | the GMC "private" aperture | as GC 9 |
+
+  On CIK/VI the kernel reserves the bottom of the SVM range for the trap handler (two GPU pages of TBA/TMA) and one page for a kernel
+  IB; on GC 9 and later the trap-handler area is the reserved range at the top of the lower half (9.10), "on the other side of the
+  hole" so that stray accesses do not trigger demand paging there.
+
+#### 17.2.2 Topology (sysfs)
+
+Before using the ioctls, user mode reads the topology under `/sys/devices/virtual/kfd/kfd/topology/`:
+
+- `generation_id` (changes when a GPU is added or removed; read it before and after the walk and retry if it changed) and
+  `system_properties` (platform OEM ID, platform ID, platform revision).
+- `nodes/<n>/`, CPU nodes first (from the ACPI CRAT table, or one per NUMA node), then one per GPU (or per compute partition):
+  `gpu_id` (0 for a CPU), `name`, `properties` (one `name value` pair per line), and the sub-directories `mem_banks/<m>/properties`
+  (heap type, size in bytes, flags, width, max memory clock), `caches/<c>/properties` (level, size, line size, lines per tag,
+  associativity, latency, type, processor ID), `io_links/<l>/properties` and `p2p_links/<l>/properties` (type, version, node from/to,
+  weight, latency and bandwidth ranges, recommended transfer size, recommended SDMA engine mask, flags), and `perf`.
+- GPU node properties: cpu_cores_count, simd_count, mem_banks_count, caches_count, io_links_count, p2p_links_count,
+  cpu_core_id_base, simd_id_base, max_waves_per_simd, lds_size_in_kb, gds_size_in_kb, num_gws, wave_front_size, array_count,
+  simd_arrays_per_engine, cu_per_simd_array, simd_per_cu, max_slots_scratch_cu, gfx_target_version (major * 10000 + minor * 100 +
+  stepping, for example 110000 for GC 11.0.0), vendor_id, device_id, location_id (PCI bus/device/function), domain,
+  drm_render_minor, hive_id, num_sdma_engines, num_sdma_xgmi_engines, num_sdma_queues_per_engine, num_cp_queues, cwsr_size,
+  ctl_stack_size, max_engine_clk_fcompute, local_mem_size (always 0; sizes come from mem_banks), fw_version, capability,
+  capability2, debug_prop, sdma_fw_version, unique_id, num_xcc, max_engine_clk_ccompute.
+- `capability`, `capability2` and `debug_prop` bits, heap types, cache types and I/O-link types and flags: tables in
+  [AmdgpuCore.Kfd.md](AmdgpuCore.Kfd.md). PCIe atomics appear as the NO_ATOMICS_32_BIT / NO_ATOMICS_64_BIT I/O-link flags (4.3).
+- `gpu_id`: CRC-16 over eight 32-bit words (PCI devfn; subsystem vendor | subsystem device << 16; PCI domain; device ID; bus
+  number; local memory size low and high words; first XCC index | XCC count << 16; the kernel's `crc16`: reflected polynomial 0xA001,
+  initial value 0, over the 32 bytes in little-endian order), masked to 16 bits; 0 or a value already in use is
+  replaced by the next free non-zero value.
+
+#### 17.2.3 Memory
+
+- `ALLOC_MEMORY_OF_GPU` (gpu_id, VA, size, flags): exactly one memory type flag:
+  - VRAM: cleared on allocation and wiped on release; with PUBLIC it must be CPU-visible (refused with EINVAL on a small-BAR
+    device); CONTIGUOUS asks for physically contiguous VRAM. On APUs that prefer GTT it is placed in GTT instead.
+  - GTT: system memory mapped through the GPU.
+  - USERPTR: wraps existing process memory; `mmap_offset` carries the CPU address on input.
+  - DOORBELL: maps the process's doorbell page range into the GPU VM; the size must equal the process doorbell slice (17.2.4).
+  - MMIO_REMAP: maps the HDP flush page (the remapped register page of 6.9: `HDP_MEM_FLUSH_CNTL` at byte 0, `HDP_REG_FLUSH_CNTL` at
+    byte 4) so that user mode can flush HDP; size must be one page and the CPU page size must be 4 KiB.
+  Attribute flags: WRITABLE, EXECUTABLE (PTE bits), COHERENT / EXT_COHERENT / UNCACHED (choose the MTYPE as in 9.4), AQL_QUEUE_MEM
+  (the buffer is mapped twice back to back, so a queue ring appears at double size; only half is allocated), NO_SUBSTITUTE (no effect
+  in the reference driver beyond being accepted).
+  The VA must not overlap an SVM range (EADDRINUSE). Returns a 64-bit handle (`gpu_id << 32 | object index`) and an `mmap_offset`
+  for CPU mapping through the render node (for MMIO_REMAP: a `/dev/kfd` offset, below).
+- `MAP_MEMORY_TO_GPU` / `UNMAP_MEMORY_FROM_GPU`: map the allocation at its VA on a list of GPUs (array of 32-bit gpu_ids).
+  `n_success` returns how many devices from the start of the list succeeded; pass it back to resume after an error.
+- `FREE_MEMORY_OF_GPU`, `GET_DMABUF_INFO`, `IMPORT_DMABUF` (map a dma-buf at a VA), `EXPORT_DMABUF`, `AVAILABLE_MEMORY` (VRAM still
+  allocatable by this process on that GPU).
+- `SET_MEMORY_POLICY`: default and alternate cache policy (coherent 0, non-coherent 1; anything else EINVAL) and an alternate
+  aperture (APE1), used only on CIK and VI; GC 9 and later ignore them. `misc_process_flag` bit 0 asks for high-precision MFMA
+  (sets `SH_MEM_CONFIG.PRECISION_MODE`, GC 9.5.0 only).
+- `SET_SCRATCH_BACKING_VA`, `GET_TILE_CONFIG` (the GFX 7/8 tile-mode and macro-tile-mode tables,
+  `GB_ADDR_CONFIG`, bank and rank counts), `SET_TRAP_HANDLER` (TBA and TMA of the
+  second-level trap handler), `GET_CLOCK_COUNTERS` (GPU counter, CPU raw monotonic, system boot time, frequency 1 GHz).
+- `/dev/kfd` mmap offsets: bits 63:62 type (3 doorbell, 2 events (no longer supported), 1 reserved memory (no longer supported), 0
+  MMIO), bits 61:46 gpu_id, low bits the offset within the object. The doorbell mapping must be exactly the process doorbell slice
+  long.
+
+#### 17.2.4 Queues
+
+`CREATE_QUEUE` arguments and rules:
+
+- `queue_type`: COMPUTE (PM4), COMPUTE_AQL, SDMA, SDMA_XGMI, SDMA_BY_ENG_ID (`sdma_engine_id` must be below the number of PCIe plus
+  XGMI SDMA engines). Anything else: ENOTSUPP.
+- `queue_percentage` bits 7:0 at most 100 (a queue with percentage 0, size 0 or address 0 is kept unmapped, "inactive"); bits 15:8 select the target XCC for PM4 queues on multi-XCC
+  parts. `queue_priority` 0 to 15.
+- `ring_size` a power of two or 0, raised to at least 1024 bytes; `metadata_ring_size` (AQL only) a power of two or 0.
+- Every user address must be an exact mapping in the process VM: the write and read pointers each one GPU page; the ring
+  `page_align(ring_size + metadata_ring_size)` (on GFX 7/8 AQL queues `ring_size / 2`, because the ring is double-mapped); for compute
+  queues the EOP buffer at least the node's EOP size (4096 bytes; 0x8000 on Tonga), `ctl_stack_size` equal to the node's
+  `ctl_stack_size`, and a context save area (CWSR) of at least `cwsr_size`, whose mapping must cover `(ctx_save_restore_size +
+  debug_memory_size) * number of XCCs`, page aligned. A mismatch gives EINVAL.
+- Node sizes (from the topology code, keyed by the node's `gfx_target_version` `v`; CUs per XCC): waves = min(CUs * 40,
+  arrays / arrays-per-engine * 512) for v < 100100, CUs * 32 for v < 120500, CUs * 64 for v 120500 and 120501; control stack =
+  page_align(40-byte header + waves * (8 bytes for v < 100100, else 12) + 8), at most 0x7000 for v 100000 to 109999; per-CU
+  work-group data = VGPR (256 KiB; 512 KiB for v 90008, 90010, 90402, 90500, 120500, 120501; 384 KiB for v 110000, 110001, 110501,
+  120000, 120001) + SGPR (16 KiB; 32 KiB for v 120500, 120501) + LDS (64 KiB; the node's LDS size for v 90500, 120500, 120501) +
+  hardware registers (4 KiB; 32 KiB for v 120500, 120501); `cwsr_size` = page_align(control stack + page_align(CUs * work-group
+  data)); debugger area = align(waves * 32, 64). No CWSR sizes before v 80001 (Carrizo).
+- Returns `queue_id` and `doorbell_offset` = the `/dev/kfd` mmap offset of the doorbell page (type 3, gpu_id); on GC 9 and later it
+  also includes the byte offset of this queue's doorbell inside the process doorbell slice (two pages). The slice is the doorbell
+  size (8 bytes on GC 9 and later, 4 before) times 1024 queues, page aligned; with the MES it is the MES process slice.
+- `UPDATE_QUEUE` (ring, size, percentage, priority), `DESTROY_QUEUE`, `SET_CU_MASK` (array of 32-bit CU masks, one bit per CU),
+  `GET_QUEUE_WAVE_STATE` (copies the CWSR control stack of a suspended queue), `ALLOC_QUEUE_GWS` (global wave sync slots).
+- The kernel builds the MQD and maps the queue through the HWS (KIQ/HIQ on GC 9/10, MES on GC 11 and later), so the queue itself works
+  as described in 10.7 and 10.9. The AQL packet format is the HSA one and is consumed by the CP firmware.
+
+#### 17.2.5 Events and signals
+
+- Event types: SIGNAL 0, NODECHANGE 1, DEVICESTATECHANGE 2, HW_EXCEPTION 3, SYSTEM_EVENT 4, DEBUG_EVENT 5, PROFILE_EVENT 6,
+  QUEUE_EVENT 7, MEMORY 8.
+- The signal page: user mode allocates a buffer of at least 4096 * 8 bytes (one 64-bit slot per signal event) and passes its
+  allocation handle in `event_page_offset` of the first `CREATE_EVENT`; the kernel maps it and sets every slot to
+  0xFFFFFFFFFFFFFFFF ("not signalled"). Signal and debug events get IDs 0 to 4095 (limited by the page size); their `event_id`,
+  `event_trigger_data` and `event_slot_index` are equal. Other events get IDs from 0x40000000 up.
+- Signalling from the GPU: the producer writes a value other than all-ones to the event's slot and raises an interrupt that carries
+  the event ID or its low bits: CP end-of-pipe (`RELEASE_MEM` with interrupt; context ID = full 32-bit event ID), an SQ message
+  (`s_sendmsg`, 24 bits of data), or an SDMA trap (28 bits). The kernel finds the events whose low bits match and whose slot is
+  not all-ones (all signalled slots when the bits do not match), marks them signalled and wakes waiters.
+- `WAIT_EVENTS`: an array of `kfd_event_data` (event ID plus, for signal events, the last seen event age), wait for any or all,
+  timeout in milliseconds (0 = poll, 0xFFFFFFFF = infinite); result COMPLETE 0, TIMEOUT 1, FAIL 2. Memory and hardware-exception
+  events return their exception data (fault address, not-present / read-only / no-execute flags, RAS error type; reset type and
+  cause). `SET_EVENT`, `RESET_EVENT`, `DESTROY_EVENT`.
+- After a GPU reset every HW_EXCEPTION event of each affected process is set (reset type whole GPU, cause hang 0 or ECC 1,
+  memory_lost 1); when the cause was an SRAM ECC error the MEMORY events are set too (error type SRAM ECC, imprecise). After a VM
+  fault every MEMORY event is set and the process's queues on that GPU are evicted (9.12).
+
+#### 17.2.6 Shared virtual memory and XNACK
+
+- `SET_XNACK_MODE`: 1 enables recoverable faults (9.12) for the whole process, 0 disables, a negative value only queries. It can be
+  changed only while the process has no queues, and every GPU of the process must support the mode (GFX 8 and older are not
+  considered). Shaders must be compiled for the mode.
+- `SVM` with op SET_ATTR or GET_ATTR over `[start_addr, start_addr + size)` of the CPU address space, with an array of
+  (type, value) attributes: PREFERRED_LOC and PREFETCH_LOC (a gpu_id, 0 = system memory, 0xFFFFFFFF = undefined; setting PREFETCH_LOC
+  migrates at once), ACCESS / ACCESS_IN_PLACE / NO_ACCESS for a gpu_id, SET_FLAGS / CLR_FLAGS (HOST_ACCESS, COHERENT, HIVE_LOCAL,
+  GPU_RO, GPU_EXEC, GPU_READ_MOSTLY, GPU_ALWAYS_MAPPED, EXT_COHERENT), GRANULARITY (log2 pages, default 9). SET splits existing ranges
+  as needed; GET returns the intersection (locations that differ give 0xFFFFFFFF; SET_FLAGS is the AND and CLR_FLAGS the NOR over
+  all pages; the smallest granularity); an unknown attribute gives EINVAL. Without XNACK, the ranges a GPU may access are mapped up
+  front; with XNACK, they are mapped on first fault (9.12).
+
+#### 17.2.7 Debugging, profiling, checkpointing, monitoring
+
+- `RUNTIME_ENABLE` (by the runtime in the target process) and `DBG_TRAP` (by a debugger, on a ptrace-attached process): enable or
+  disable debugging, subscribe to exception codes (per queue 1 to 31, per device 32 to 36, per process 48 and 49; mask bit
+  `code - 1`), set wave-launch overrides and modes, suspend and resume queues (with a grace period in units of 1024 GPU clocks; the
+  context save area header is filled for each suspended queue), address watch points, precise memory/ALU flags, query events and
+  exception data, and snapshot queues and devices (entry sizes negotiated through `entry_size`). Operations and exception codes are
+  listed in the companion.
+- `PROFILER`: lock a GPU for performance counters and force counters on for its queues, enable or disable PTL, query the profiler
+  interface version (1).
+- `CRIU_OP`: checkpoint (PROCESS_INFO, which evicts all queues; CHECKPOINT; UNPAUSE) and restore (RESTORE, RESUME) of a process's
+  devices, buffers, queues, events and SVM ranges.
+- `SMI_EVENTS`: returns an anonymous file descriptor; writing a 64-bit mask (bit `event - 1`) selects events (VM fault, thermal
+  throttle, GPU pre/post reset, migration start/end, page-fault start/end, queue eviction/restore, unmap from GPU, process start/end;
+  bit 63 = all processes, needs CAP_SYS_ADMIN). Each read returns text lines: the event number in hexadecimal, a space, then the
+  event's fields.
 
 ## 18. Implementation checklist
 
@@ -1514,27 +1864,53 @@ Behaviour that a reimplementation must match:
 10. Fence handling with interrupt and fallback timer, job timeouts (10.6).
 11. Per-process VMs: page tables (9.3, 9.4), VMID assignment (9.8), ring VM flush (9.7), fault reporting (9.9).
 12. Reset path: soft recovery, queue reset, full reset with VRAM-lost check (15).
-13. User interface (17) if Linux programs must run unchanged; user queues (10.11) on GC 11 and later.
+13. User interface (17.1) if Linux programs must run unchanged; user queues (10.11) on GC 11 and later.
+14. Compute interface (17.2) for ROCm/HSA programs: `/dev/kfd`, the sysfs topology with `gpu_id`, CWSR and control-stack sizes and the
+    PCIe-atomics link flags, process apertures, memory and queue ioctls on top of the HWS (10.7) or MES (10.9), the event page and
+    the interrupt-to-event path, and, with XNACK, retry faults and SVM restore (9.12).
 
 ## 19. Open gaps
 
-- DMA mask per generation (4.3, 9.2) is the value the driver sets; whether each generation's hub really decodes every bit is not
-  stated in the sources (unverified).
-- `RCC_HW_DEBUG` on a VF (5.2, 7.2): the driver uses the whole register as the VRAM size in MiB; its field layout is not in the
-  sources (unverified that no other bits are ever set).
-- `SET_HW_RESOURCES_1` fields other than the ones listed in [Navi3x.md](Navi3x.md) are not filled by the reference driver and their
-  meaning is unknown.
-- GFX 9 PTE: one reference comment places a "T" (tiled/PRT) bit at 52, the code uses bit 51 for PRT; this document follows the code
-  (unverified).
-- GC 12 PTE bit 57 ("G") is not used by the driver and its meaning is not stated (9.4). On GC 12.0 the driver's NOALLOC flag and the
-  DCC flag are both bit 58; which meaning the hardware gives bit 58 on GC 12.0 is not stated beyond the DCC use (unverified).
-- The behaviour of PRT pages (reads return zero, writes dropped) is the documented intent, not tested.
-- Retry-fault (demand paging) handling is described only as far as 9.5 and 9.9 go; the compute (KFD) ioctl interface is not covered,
-  and PCIe-atomics support is reported to user mode only through it.
-- Per-generation MQD layouts, golden settings, clock/power gating, the LEGACY (SI/CIK/VI) reset and the per-IP soft-reset bits are left
-  to the per-generation documents.
-- Display interrupt sources (DCN) are left out of [AmdgpuCore.IrqSources.md](AmdgpuCore.IrqSources.md); see
-  [DisplayCore.md](DisplayCore.md).
-- The firmware names `gc_11_7_*_mes_2_l.bin` / `_mes_2_p.bin` are declared by the driver but not requested by this version; when they
-  are used is not stated (unverified).
-- None of this has been tested on hardware by this project.
+Every gap below is classified. None stops a driver: each one either has documented behaviour that a hardware run must confirm, or
+covers something the reference driver works without.
+
+### No public source
+
+- `RCC_HW_DEBUG` on a VF (5.2, 7.2): the reference driver takes the whole 32-bit register as the VRAM size in MiB. No register header
+  in linux, mesa, PAL or any other reference tree defines fields for it (the only header entry is the NBIF 7.10 offset; the other
+  users define the 0x10C01 offset locally), and no published AMD document found describes it. Unknown: whether any bit of it is not
+  part of the size. A driver can do what the reference driver does (whole register = MiB). Experiment: on an SR-IOV VF
+  (host-assigned VRAM sizes of several values, including one above 64 GiB) whose `RCC_CONFIG_MEMSIZE` reads 0, read `RCC_HW_DEBUG`
+  and compare it with the size the host assigned; equal values for every size show the register is the size alone.
+
+### Hardware internals a driver does not need
+
+- GC 12 PTE bit 57 ("G") and PDE bit 56 ("A") (9.4): named only by one letter in the GC 12.0 and 12.1 format comments, never set by
+  the reference driver, absent from Mesa, libdrm, PAL and every other reference tree. A driver leaves both 0, as the reference
+  driver does. If their meaning is ever wanted: on a GC 12.0 part map one buffer through two virtual pages, one with G set and one
+  without (and, separately, a PDB with and without A), invalidate the TLB per VMID with a legacy invalidation (9.7) after changing
+  the backing page, and read through both aliases from a shader; a stale read only through the G page would show G marks a global
+  (VMID-independent) TLB entry.
+- MES contexts (10.9): the layout and contents of the MES "info" context (512 KiB under SR-IOV, written by the firmware and read by
+  the host only) and of the debug context (`enable_mes_debug_ctx`, `mes_debug_ctx_mc_addr`, `mes_debug_ctx_size`, never enabled by
+  the reference driver) are not defined in any reference tree (the MES API headers define only the fields that point at them) and
+  the MES firmware is not documented. A guest driver only allocates the info area and reports its address and size; it never reads
+  it, and it leaves the debug context disabled. If wanted: enable the debug context with a zeroed buffer of a few pages on GC 12.0
+  and dump it after scheduling a queue; under SR-IOV dump the info context after queue creation.
+
+### Needs a hardware test
+
+The sources document the expected behaviour of these; only a run on hardware can confirm it.
+
+- DMA addressing width of GC 9 before 9.4.2, GC 10, 11 and 12.0 (9.2): the reference driver limits bus addresses to 44 bits; the
+  stated widths are 40 bits for SI (commit 403475be6d8b) and 48 bits for Aldebaran (commit 24bf9fd19740). The PTE address field and
+  the MC address space hold 48 bits, but no source says the hub emits them. Use 44 bits. Experiment: on a GC 10 or 11 part with an
+  IOMMU, map a system page at an IOVA between 2^44 and 2^48, put it into a GART PTE, write it with SDMA `WRITE_LINEAR`, and check the
+  page from the CPU (and the IOMMU fault log): the write landing shows 48-bit decode; an IOMMU fault at the address modulo 2^44
+  shows truncation.
+- PRT ("null") page behaviour per generation (9.5): Mesa documents vector loads returning zero and stores being dropped on every
+  generation (PAL agrees for GFX 9 to 12); SMEM loads returning garbage on GFX 6 to 8 and faulting/hanging on GFX 10 to 12 (only
+  GFX 9 and GFX 11.5.6 correct); CP DMA hanging on GFX 8 and 9; Fiji faulting on colour writes to unbound sparse pages. Test with
+  one PRT-mapped page per generation: a compute shader doing a buffer load, an `s_load`, and a store followed by a load, plus a CP
+  DMA copy from the page; compare with the list and check for VM faults.
+- None of this document has been tested on hardware by this project; every sequence and value comes from the reference sources.

@@ -30,6 +30,10 @@ Long tables are in generated companion files:
 | [VideoCodecs.DecodeMessages.md](VideoCodecs.DecodeMessages.md) | UVD and VCN decode constants, the decode message structures byte by byte (UVD `ruvd_msg`, VCN `rvcn_dec_message_*` for every codec), feedback, unified-queue packets |
 | [VideoCodecs.EncodeCommands.md](VideoCodecs.EncodeCommands.md) | VCE, UVD-ENC and VCN encoder command ids, firmware-written structures, the dword layout of every encoder IB packet and the packet order per task |
 | [VideoCodecs.SharedMemory.md](VideoCodecs.SharedMemory.md) | Kernel ring command codes, the VCPU shared-memory ("fw_shared") structures of every VCN generation, firmware log layout, JPEG limits |
+| [VideoCodecs.Sequences.md](VideoCodecs.Sequences.md) | Full MMSCH (SR-IOV) tables of every version, UVD 7 delays, VCN 4.0.3/4.0.5/5.x and JPEG 2.5-5.3 start/stop/power sequences, `UVD_IPX_DLDO` island power, VCN 4.0.3/5.0.1 ring reset, the JPEG 1.0 patch ring, `radeon` UVD 1.0/2.2 |
+| [VideoCodecs.Vcn26Registers.md](VideoCodecs.Vcn26Registers.md) | Generated comparison of the VCN 2.5 and VCN 2.6 register headers: shared registers, field differences, registers only in one of them |
+| [VideoCodecs.Legacy.md](VideoCodecs.Legacy.md) | The `radeon` kernel driver's VCE 1.0/2.0 path (Aruba included), its UVD command-stream checker, kernel messages and UVD/VCE PLL programming for R600 to CIK, and Mesa r600's UVD decode and VCE encode |
+| [VideoCodecs.Vpe.md](VideoCodecs.Vpe.md) | The VPE video processing engine: versions, registers, firmware, PSP and direct load, ring and commands, descriptor formats, DPM, power, user interface |
 
 Sections follow the hardware template of [../README.md](../README.md); section 12 (Display) does not apply and is left out.
 Throughout, "dword" is 32 bits, little-endian. Register offsets are dword offsets unless a byte address is stated.
@@ -45,7 +49,8 @@ under the UVD hardware IP (`UVD_HWIP`), and JPEG under `JPEG_HWIP` (on old table
 
 | Engine version | Chips | Family | Notes |
 |---|---|---|---|
-| UVD 3.1 + VCE 1.0 | Tahiti, Pitcairn, Verde, Oland (Hainan has no UVD/VCE) | SI | UVD firmware is validated by a key (section 8.2); 40-bit addresses, 256 MB windows |
+| UVD 3.1 + VCE 1.0 | Tahiti, Pitcairn, Verde; Oland has UVD 3.1 only (no VCE); Hainan has neither | SI | UVD firmware is validated by a key (section 8.2); 40-bit addresses, 256 MB windows |
+| UVD (Northern Islands) + VCE 1.0 | Aruba (Trinity and Richland APUs) | NI | `radeon` only (`amdgpu` does not drive Aruba): UVD brought up like UVD 2.2, VCE 1.0 with signature chip id 0x01000017; see [VideoCodecs.Legacy.md](VideoCodecs.Legacy.md) |
 | UVD 4.2 + VCE 2.0 | Bonaire, Hawaii, Kaveri, Kabini, Mullins | CIK | VCE 2.0 has two pipes |
 | UVD 5.0 + VCE 3.0 | Tonga | VI | first UVD with 64-bit addressing |
 | UVD 6.0 + VCE 3.0 | Fiji | VI | |
@@ -61,16 +66,23 @@ under the UVD hardware IP (`UVD_HWIP`), and JPEG under `JPEG_HWIP` (on old table
 | VCN 2.5.0, JPEG 2.5 | Arcturus (MI100) | SOC15 | 2 instances, can be harvested |
 | VCN 2.6.0, JPEG 2.6 | Aldebaran (MI200) | SOC15 | 2 instances, RAS poison interrupts |
 | VCN 3.0.0, 3.0.2, 3.0.16, 3.0.33, 3.1.1, 3.1.2, JPEG 3.0 | Sienna Cichlid, Navy Flounder, Dimgrey Cavefish, Beige Goby, Van Gogh, Yellow Carp (Rembrandt), Mendocino (3.1.2) | NV | 3.0.33 has no JPEG block and no encode rings |
-| VCN 4.0.0, 4.0.2, 4.0.4, JPEG 4.0 | Navi 31, Navi 32, Navi 33, Phoenix (which minor version is which chip is not in the sources) | SOC21 | unified queue (one ring for decode and encode) |
+| VCN 4.0.0, 4.0.2, 4.0.4, JPEG 4.0 | 4.0.0: Navi 31, Navi 32 (RX 7900, RX 7800); 4.0.2: Phoenix, Hawk Point (Ryzen 7x40, 8x40); 4.0.4: Navi 33 (RX 7600M/7700S) | SOC21 | unified queue (one ring for decode and encode) |
 | VCN 4.0.3, JPEG 4.0.3 | Aqua Vanjaram (MI300) | SOC15 (GC 9.4.3) | many instances across AIDs, 8 JPEG rings per instance, RRMT |
-| VCN 4.0.5 / 4.0.6, JPEG 4.0.5 | Phoenix 2 / Hawk Point / Strix Point, Strix Halo, Krackan (4.0.5, 4.0.6) | SOC21 | APU variant of 4.0 |
+| VCN 4.0.5 / 4.0.6, JPEG 4.0.5 | 4.0.5: Strix Point, Krackan Point, Gorgon Point (Ryzen AI 300/330/350, Ryzen AI 400-series); 4.0.6: Strix Halo (Ryzen AI Max 300) | SOC21 | APU variant of 4.0 |
 | VCN 5.0.0, JPEG 5.0.0 | GFX12 GPUs (Navi 4x, see [Navi4x.md](Navi4x.md)) | SOC24 | like 4.0 with a larger fw_shared |
 | VCN 5.0.1, JPEG 5.0.1 | MI350 | SOC15 (GC 9.5.0) | like 4.0.3, 10 JPEG rings per instance |
 | VCN 5.0.2, JPEG 5.0.2 | a GC 9.x part (no product name in the sources) | SOC15 | like 5.0.1 |
 | VCN 5.3.0, JPEG 5.3.0 | APU (no product name in the sources) | SOC21 | VCN 5.0.0 programming, JPEG 5.3 |
 
-The chip names for VCN 4.0.5/4.0.6 and 5.0.2/5.3.0 come from the firmware file names and the IP version only (unverified): the
-sources name only the firmware, not a product.
+The VCN 4.0.x and 4.0.5/4.0.6 product names come from the kernel's ASIC tables (`Documentation/gpu/amdgpu/dgpu-asic-info-table.csv`
+and `apu-asic-info-table.csv`), which list the VCN and GC version per product (the APU table also gives the code names). The
+discrete RX 7000 rows have no code name; Navi 31, Navi 32 and Navi 33 are assigned from their GC versions 11.0.0, 11.0.3 and 11.0.2
+(see [Navi3x.md](Navi3x.md)); the same tables give VCN 5.0.0 for the RX 9070 and RX 9060
+XT. No source names a product for VCN 5.0.2 or 5.3.0: the driver and the firmware tree (`vcn_5_3_0.bin`, `vcn_5_3_0_l.bin`,
+`vcn_5_3_0_p.bin`) know them only by IP version (Open gaps).
+
+The VPE (video processing engine) of the same APUs is a separate block with its own discovery entry (versions 6.1.x, 2.0, 2.2,
+3.0); it is covered in [VideoCodecs.Vpe.md](VideoCodecs.Vpe.md).
 
 ### 1.2 Identification registers
 
@@ -144,8 +156,26 @@ Linux, amdgpu kernel driver (`drivers/gpu/drm/amd/amdgpu/`):
 - User interface: `include/uapi/drm/amdgpu_drm.h`.
 
 Linux, radeon kernel driver (`drivers/gpu/drm/radeon/`): `radeon_uvd.c`, `uvd_v1_0.c`, `uvd_v2_2.c`, `uvd_v3_1.c`, `uvd_v4_2.c`,
-`radeon_vce.c`, `vce_v1_0.c`, `vce_v2_0.c`, `vce.h`. These drive the same UVD 3.1/4.2 and VCE 1.0/2.0 hardware (and UVD 1.0/2.2 on
-R600 to Northern Islands); they were not read in detail and are not described separately (Open gaps).
+`radeon_vce.c`, `vce_v1_0.c`, `vce_v2_0.c`, `vce.h`, `radeon_asic.c`, `radeon.h`, `r600.c`, `rv770.c`, `evergreen.c`, `ni.c`,
+`si.c`, `cik.c`, `kv_dpm.c`, `ppsmc.h`, `r600d.h`, `rv770d.h`, `evergreend.h`, `nid.h`, `sid.h`, `cikd.h`. These drive the same UVD
+3.1/4.2 and VCE 1.0/2.0 hardware, VCE 1.0 on Aruba, and UVD 1.0/2.2 on R600 to Northern Islands. The UVD bring-up of `uvd_v1_0.c`
+and `uvd_v2_2.c` is in [VideoCodecs.Sequences.md](VideoCodecs.Sequences.md) section 8; the VCE path, the UVD command-stream checker
+and the PLLs are in [VideoCodecs.Legacy.md](VideoCodecs.Legacy.md).
+
+Linux, VPE: `amdgpu_vpe.c`, `amdgpu_vpe.h`, `vpe_v6_1.c`, `vpe_v2_0.c`, `vpe_v3_0.c`, `vpe_6_1_fw_if.h`, `asic_reg/vpe/`,
+`ivsrcid/vpe/irqsrcs_vpe_6_1.h`, `nbio_v7_11.c`, the SMU 14/15 message headers; Mesa `src/amd/vpelib/` and
+`src/gallium/drivers/radeonsi/mm/si_vpe.c`. Full list in [VideoCodecs.Vpe.md](VideoCodecs.Vpe.md) section 2.
+
+linux-firmware (`radeon/TAHITI_vce.bin`, `radeon/BONAIRE_vce.bin`, `amdgpu/vpe_*.bin`): container headers and signature tables read
+by a parsing script; no image was loaded or run.
+
+Linux, other: `Documentation/gpu/amdgpu/dgpu-asic-info-table.csv` and `apu-asic-info-table.csv` (VCN version per product);
+`drivers/gpu/drm/amd/include/ivsrcid/ivsrcid_vislands30.h` (VI interrupt source ids); `drivers/gpu/drm/amd/pm/swsmu/` (the
+`ResetVCN` SMU message ids and capability checks); `drivers/gpu/drm/amd/amdgpu/mmsch_v1_0.h` to `mmsch_v5_0.h` (MMSCH headers).
+
+igt-gpu-tools (`lib/amdgpu/amd_vcn_shared.c`, `lib/amdgpu/amd_jpeg_shared.h`, `tests/amdgpu/amd_vce_enc.c`,
+`tests/amdgpu/amd_uvd_enc.c`): the only source that builds the unified-queue signature packet and computes its checksum (10.7),
+and the VCE/UVD-ENC test surface alignments (9.3).
 
 Mesa (`src/amd/common/`): `ac_uvd_dec.h`, `ac_uvd_dec.c`, `ac_vcn_dec.h`, `ac_vcn_dec.c`, `ac_vcn.h`, `ac_vcn.c`, `ac_vcn_enc.h`,
 `ac_vcn_enc.c`, `ac_vcn_av1_default.h`, `ac_vcn_vp9_default.h`, `ac_vcn_enc_av1_default_cdf.h`, `ac_video.c`, `ac_video.h`,
@@ -155,8 +185,11 @@ Mesa radeonsi (`src/gallium/drivers/radeonsi/mm/`): `radeon_vce.c`, `radeon_vce.
 `radeon_vcn_enc.c`, `radeon_vcn_enc.h`, `radeon_vcn_enc_1_2.c`, `radeon_vcn_enc_2_0.c`, `radeon_vcn_enc_3_0.c`, `radeon_vcn_enc_4_0.c`,
 `radeon_vcn_enc_5_0.c`, `radeon_vcn.c`, `radeon_vcn.h`, `radeon_bitstream.c`, `radeon_bitstream.h`, `si_video.c`, `si_video_dec.c`.
 
-Mesa IB dumper: `src/amd/common/ac_parse_ib.c` (its VCN section names the unified-queue packets). Mesa radv
-(`src/amd/vulkan/`): `radv_video.c`, `radv_video_enc.c` build the same `ac_*` messages for Vulkan video; not read in detail.
+Mesa IB dumper: `src/amd/common/ac_parse_ib.c` (its VCN section names the unified-queue packets). Mesa `src/amd/common/ac_gpu_info.c`
+(maps the discovery version to `VCN_*` enums). Mesa radv
+(`src/amd/vulkan/`): `radv_video.c`, `radv_video_enc.c`, `radv_video.h` build the same `ac_*` messages for Vulkan video (section
+11.1). Mesa r600 (`src/gallium/drivers/r600/`): `r600_uvd.c`, `radeon_uvd.c`, `radeon_uvd.h`, `radeon_video.c`, `radeon_vce.c`
+([VideoCodecs.Legacy.md](VideoCodecs.Legacy.md) part 3).
 
 ## 3. Hardware overview
 
@@ -265,7 +298,10 @@ the chip's doorbell layout (`vcn_ring0_1`, see [AmdgpuCore.md](AmdgpuCore.md)). 
 
 The NBIO block must be told the doorbell range of each VCN instance (the `vcn_doorbell_range` hook of NBIO, see
 [AmdgpuCore.md](AmdgpuCore.md)) before the doorbells work. VCN 4 and later also program `VCN_RB1_DB_CTRL` (offset and enable bit)
-per instance, and JPEG 5.0 programs `VCN_JPEG_DB_CTRL`.
+per instance, and JPEG 4.0.3, 4.0.5 and 5.x program `VCN_JPEG_DB_CTRL` (offset and enable bit) per JPEG ring or instance.
+
+Under SR-IOV, JPEG 2.5/2.6, 4.0.5, 5.0.0 and 5.3 use the bare-metal JPEG indices above (their drivers have no SR-IOV branch);
+JPEG 2.0 and 3.0 are not created on a virtual function at all (`amdgpu_discovery.c`).
 
 ### 4.3 Interrupts
 
@@ -274,7 +310,7 @@ All engines signal through the GPU interrupt handler (IH ring). Client ids and s
 | Engine | IH client | Source id | Meaning |
 |---|---|---|---|
 | UVD 3.1 to 6.x | legacy | 124 | UVD system message (decode fence) |
-| UVD 6.x encode (Polaris) | legacy | 119 + i | encode ring i (119 general purpose, 120 low latency) |
+| UVD 6.x encode (Polaris, VegaM) | legacy | 119 + i | encode ring i: 119 is `VISLANDS30_IV_SRCID_UVD_ENC_GEN_PURP` in `ivsrcid_vislands30.h`; 120 (low latency) is not named in the VI header but is the value the UVD 7 header names `UVD_ENC_LOW_LATENCY` |
 | VCE 1.0 to 3.x | legacy | 167 | VCE trap; `src_data[0]` = 0 general purpose ring, 1 low latency ring, 2 real time ring |
 | UVD 7.x | `SOC15_IH_CLIENTID_UVD` (`UVD1` for the second instance) | 124 decode; 119 + i encode ring i | |
 | VCE 4.x | `SOC15_IH_CLIENTID_VCE0` | 167; context id 0/1/2 selects the ring | |
@@ -316,14 +352,21 @@ Important bit fields used below (values from the shift/mask headers; per generat
 companion file for the version in use):
 
 - `UVD_STATUS` (VCN 2.0 layout): bit 0 `RBC_BUSY`, bits 7:1 `VCPU_REPORT`. Values the drivers use: 2 = idle / firmware running
-  (`status & 2` after boot), 4 = `UVD_BUSY` (set by the driver during start), 5 = busy. On stop the driver waits for `UVD_STATUS` == 2.
+  (`status & 2` after boot), 4 = `UVD_BUSY` (set by the driver during start), 5 = busy, 1 = `RBC_BUSY` (enum
+  `engine_status_constants` in `amdgpu_vcn.h`). On stop every VCN version (1.0, 2.0, 2.5, 3.0, 4.0, 4.0.3, 4.0.5, 5.0.0, 5.0.1,
+  5.0.2) waits for `UVD_STATUS` == 2 under mask 0x7; `wait_for_idle` waits for value 2 under mask 2.
 - `UVD_RBC_RB_CNTL`: `RB_BUFSZ` = log2(ring size in bytes), `RB_BLKSZ` = 1, `RB_NO_FETCH`, `RB_WPTR_POLL_EN`, `RB_NO_UPDATE`,
   `RB_RPTR_WR_EN`.
 - `UVD_LMI_CTRL`: `WRITE_CLEAN_TIMER` (value 0x40 on UVD, 8 on VCN DPG), `WRITE_CLEAN_TIMER_EN`, `REQ_MODE`, `DATA_COHERENCY_EN`,
   `VCPU_DATA_COHERENCY_EN`, `MASK_MC_URGENT`, `DISABLE_ON_FWV_FAIL`, `CRC_RESET`.
 - `UVD_SOFT_RESET`: `LMI`, `VCPU`, `LBSI`, `RBC`, `CSM`, `CXW`, `TAP`, `LMI_UMC` soft-reset bits.
-- `UVD_POWER_STATUS` (VCN 2.0): bits 1:0 `UVD_POWER_STATUS` (1 = tiles off; the DPG code waits for 1 before pausing and 2 after
-  power-up, meaning of 2 and 3 unverified), bit 2 `UVD_PG_MODE` (DPG), bit 8 `UVD_PG_EN`, bit 31 `STALL_DPG_POWER_UP`.
+- `UVD_POWER_STATUS` (VCN 2.0): bits 1:0 `UVD_POWER_STATUS`, bit 2 `UVD_PG_MODE` (DPG), bit 8 `UVD_PG_EN`, bit 31
+  `STALL_DPG_POWER_UP`. State values as the drivers use them (`amdgpu_vcn.h`): 1 = `UVD_POWER_STATUS_TILES_OFF` (written before
+  gating; the DPG code waits for 1 before pausing); 2 = `UVD_PGFSM_CONFIG__UVDM_UVDU_PWR_ON`, the value written after the tiles are
+  powered up and waited for after a DPG pause; 0 = written by the VCN 2.5 non-DPG start, and 1 by the VCN 4.0/4.0.3/5.x DPG start,
+  both to turn off the "register anti-hang mechanism" (the driver's name for it) before programming; 3 = written by the VCN 2.5/2.6
+  non-DPG stop (the whole 2-bit field set) to turn the anti-hang mechanism on, and never tested by any driver. What the hardware
+  does in state 3, beyond the driver's description, is a hardware question (Needs a hardware test). `UVD_JPEG_POWER_STATUS` bit 0 is the JPEG equivalent: 1 = anti-hang on (set at stop), 0 = off.
 - `UVD_DPG_PAUSE`: `NJ_PAUSE_DPG_REQ`, `NJ_PAUSE_DPG_ACK`.
 - `VCE_STATUS`: `JOB_BUSY` (bit 0); firmware loaded = bit 1 (mask 0x02) on every VCE version.
 
@@ -457,7 +500,10 @@ Stop (UVD 5.0/6.x): `UVD_RBC_RB_CNTL` = 0x11010101 (forces the RBC idle; the sam
 UVD 7 uses the same sequence with SOC15 register addressing and these differences: firmware windows use the PSP TMR address when
 PSP loads the firmware; the stack/context windows are sized `AMDGPU_UVD_STACK_SIZE + SESSION_SIZE * handles` and heap; two encode
 rings per instance; two instances on Vega 20 (each started separately, skipping harvested ones); `UVD_GFX9_ADDR_CONFIG` replaces the
-three UDEC config registers; and SR-IOV uses the MMSCH v1 table (section 7.10). (Unverified detail: the per-step delays.)
+three UDEC config registers; and SR-IOV uses the MMSCH v1 table (section 7.10). Delays: 1 ms after stalling the UMC, 5 ms after
+the full soft reset, 5 ms after releasing all but the VCPU, 10 ms after releasing the VCPU, then up to 10 boot attempts of 100 polls
+10 ms apart with a 10 ms + 10 ms VCPU reset pulse between attempts; stop waits 1 ms after the stall and 5 ms after the VCPU reset. The
+full step table is in [VideoCodecs.Sequences.md](VideoCodecs.Sequences.md) section 3.
 
 ### 7.5 VCE 1.0 to 4.x
 
@@ -520,6 +566,10 @@ VCE 1.0 (SI) has one pipe. Data size = `7808 * 17` aligned up to 32 KiB. Start:
 VCE 1.0 stop is the VCE 2.0 stop except that only `CLK_EN` is cleared and the reset is ECPU | FME.
 
 VCE 4.0 (Vega) uses SOC15 addresses, firmware size 384 KiB, PSP load or the BO at offset 256, and the MMSCH table under SR-IOV.
+
+The `radeon` driver's VCE 1.0/2.0 sequences differ in a few places (it always validates the VCE 1.0 signature, masks the window
+offsets with 0x7FFFFFFF, sizes the data window differently, pulses FME on VCE 2.0 too, and has semaphores and an `END` after each
+fence); they are in [VideoCodecs.Legacy.md](VideoCodecs.Legacy.md) part 1.
 
 ### 7.6 VCN 2.0 start without DPG
 
@@ -589,12 +639,18 @@ In DPG mode the driver writes the decode write pointer twice: `UVD_SCRATCH2` = w
 power cycle), then `UVD_RBC_RB_WPTR` = wptr.
 
 DPG SRAM record format (what the PSP replays): each entry is two dwords, `offset` (the register's internal dword offset, or with
-the instance's AID normalization on 4.0.3) then `value`. The driver adds entries in order and passes the total byte count.
-(Unverified: whether the firmware tolerates duplicates; the driver never produces them.)
+the instance's AID normalization on 4.0.3) then `value`. The driver adds entries in order and passes the total byte count. On
+4.0.3/5.0.1/5.0.2 the first record is the pseudo-offset 0xDEADBEEF with the AID id (5.0.2: the physical instance) as value, which
+tells the PSP where the following records belong. JPEG 4.0.5 adds a dummy `UVD_NO_OP` record so the image meets the PSP's minimum
+size. The driver never records the same register twice; whether the PSP accepts duplicates is not documented (Needs a hardware
+test).
 
 ### 7.8 VCN 2.5, 3.0, 4.0, 5.0 differences
 
-- VCN 2.5/2.6/3.0: the same sequence per instance, skipping harvested instances, with instance-indexed registers. 2.5.0 (Arcturus)
+- VCN 2.5/2.6/3.0: the same sequence per instance, skipping harvested instances, with instance-indexed registers. Every register
+  in both the VCN 2.5 and 2.6 headers has the same offset and segment; 2.6 adds 245 registers (the full MMSCH block, JPEG memory
+  check and RAS, more LMI BARs) and drops 12, and `UVD_MASTINT_EN.INT_OVERRUN` widens to bits 23:4
+  ([VideoCodecs.Vcn26Registers.md](VideoCodecs.Vcn26Registers.md)). 2.5.0 (Arcturus)
   uses MMHUB1 for instance 1's VM hub. VCN 2.5 replaces the low byte of `UVD_LMI_CTRL` with 0x8 (instead of OR-ing the enable bits
   in) and has no PGFSM writes: it writes `UVD_POWER_STATUS` state 0 and leaves tile power to the SMU. VCN 3.0 programs
   `fw_shared.present_flag_0` with SW_RING (unused), MULTI_QUEUE, RB
@@ -613,13 +669,17 @@ the instance's AID normalization on 4.0.3) then `value`. The driver adds entries
 - VCN 4.0.3 / 5.0.1 / 5.0.2: per XCC partition; `VCN_RB_ENABLE.RB_EN`; registers normalized (section 4.1); doorbell
   `9 * instance` (4.0.3) or `11 * instance` (5.0.1/5.0.2; section 4.2); per-AID MMHUB; HDP flush is not done through VCN; PSP loads
   the firmware only for instance 0 (the image is shared).
-- VCN 4.0 and 5.0.1/5.0.2 under SR-IOV: ring setup goes through `fw_shared.rb_setup` instead of registers (section 7.10).
+- VCN 4.0, 4.0.3 and 5.0.1/5.0.2 under SR-IOV: ring setup goes through `fw_shared.rb_setup` instead of registers (section 7.10).
+- The complete DPG start of 4.0.3/5.0.1/5.0.2, the differences of 4.0.5, 5.0.0 and 5.3 from 4.0, and the boot poll delays (10 ms on
+  4.0.3, 100 ms on 5.0.1, 1000 ms on 5.0.2) are in [VideoCodecs.Sequences.md](VideoCodecs.Sequences.md) sections 4 and 5.
 
 ### 7.9 JPEG start (JPEG 2.0; 2.5 to 5.x are the same apart from the notes)
 
-1. Power: `UVD_PGFSM_CONFIG.UVDJ_PWR_CONFIG` = 1 (on), wait for `UVD_PGFSM_STATUS.UVDJ_PWR_STATUS` = 0 (VCN 2 register; JPEG 3+ use
-   `UVD_JPEG_POWER_STATUS` / SMU only); `UVD_JPEG_POWER_STATUS` bit 0 (`JPEG_POWER_STATUS`) = 0 (ungated; JPEG 2.0 clears bit 0,
-   keeps the others).
+1. Power: `UVD_PGFSM_CONFIG.UVDJ_PWR_CONFIG` = 1 (on), wait for `UVD_PGFSM_STATUS.UVDJ_PWR_STATUS` = 0. JPEG 2.0, 3.0, 4.0 and
+   4.0.3 do this (3.0 and 4.0 after the SMU `enable_jpeg`, and only with power gating supported); JPEG 2.5/2.6 and 5.0.1/5.0.2 write
+   no power register; JPEG 4.0.5, 5.0.0 and 5.3 power island ONO1 through `UVD_IPX_DLDO_CONFIG`
+   ([VideoCodecs.Sequences.md](VideoCodecs.Sequences.md) section 4.1). Then `UVD_JPEG_POWER_STATUS` bit 0 (`JPEG_POWER_STATUS`) = 0
+   (anti-hang off; JPEG 2.0 clears bit 0, keeps the others).
 2. Clock gating off: `JPEG_CGC_CTRL` (dynamic mode per flags, gate delay, off delay), `JPEG_CGC_GATE` = 0 for each JPEG sub-block.
 3. `JPEG_DEC_GFX10_ADDR_CONFIG` = `GB_ADDR_CONFIG`.
 4. `UVD_JMI_CNTL.SOFT_RESET` = 0.
@@ -631,7 +691,8 @@ JPEG 5.0 adds `VCN_JPEG_DB_CTRL` = (doorbell << OFFSET) | EN before the ring set
 every JRBC ring of the instance, with ring k's registers at `regUVD_JRBC0_*` + delta(k): delta(0) = 0; on 4.0.3 (8 rings)
 delta(k) = `0x40 * k - 0xc80` for k >= 1; on 5.0.1/5.0.2 (10 rings) the same for 1 <= k <= 8 and `0x40 * k - 0x440` for k = 9
 (rings 8 and 9 also have their own named registers `regUVD_JRBC8_*`/`regUVD_JRBC9_*` in the driver's `jpeg_v5_0_1.h`).
-JPEG 1.0 (Raven) is started from the VCN 1.0 start and uses a "patch ring" (section 10.8.4).
+JPEG 1.0 (Raven) is started from the VCN 1.0 start and uses a "patch ring" (section 10.8.4). The per-version start, stop and DPG
+sequences of JPEG 2.5 to 5.3 are in [VideoCodecs.Sequences.md](VideoCodecs.Sequences.md) section 6.
 
 JPEG 2.0 stop: `UVD_JMI_CNTL.SOFT_RESET` = 1, clock gating on, then power gating: `UVD_JPEG_POWER_STATUS` state = 1,
 `UVD_PGFSM_CONFIG.UVDJ_PWR_CONFIG` = 2, wait for `UVD_PGFSM_STATUS.UVDJ_PWR_STATUS` = 2. Ring reset on JPEG 2.0 to 5.x is stop then
@@ -653,7 +714,7 @@ Command header dword: bits 27:0 `reg_offset` (the register's dword offset, absol
 |---|---|---|
 | 0 | `DIRECT_REG_WRITE` | header, value |
 | 2 | `DIRECT_REG_POLLING` | header, mask, wait value |
-| 3 | `DIRECT_REG_READ_MODIFY_WRITE` | header, write data, mask (bits outside the mask are kept) |
+| 3 | `DIRECT_REG_READ_MODIFY_WRITE` | header, write data, mask: read from the UVD 7 and VCN tables as new = (old & mask) \| data (bits set in the mask kept); no source states it, and two VCE 4 entries use the opposite argument order (VideoCodecs.Sequences.md section 1.1; Needs a hardware test) |
 | 8 | `INDIRECT_REG_WRITE` | header with `reg_offset` in bits 19:0 and `reg_idx_space` in bits 27:20, then value |
 | 0xf | `END` | header only; closes one engine's or instance's list |
 
@@ -662,8 +723,8 @@ Header layouts (dword order):
 | Version | Used by | Layout |
 |---|---|---|
 | v1.0 | UVD 7, VCE 4 | version (1), header_size, vce_init_status, uvd_init_status, vce_table_offset, vce_table_size, uvd_table_offset, uvd_table_size |
-| v1.1 | defined in the header, not used by the driver | version, total_size, then eng[2] of {init_status, table_offset, table_size} |
-| v2 | VCN 2.0, 2.5 | version (2 << 16), header_size, vcn_init_status, vcn_table_offset, vcn_table_size |
+| v1.1 | VCN 2.5, 2.6 | version (1), total_size, then eng[2] of {init_status, table_offset, table_size} |
+| v2 | VCN 2.0 | version (2 << 16), header_size, vcn_init_status, vcn_table_offset, vcn_table_size |
 | v3 | VCN 3.0 | version (3 << 16), total_size, inst[2] of {init_status, table_offset, table_size} |
 | v4 | VCN 4.0 | version (4 << 16), total_size, inst[2] of {init_status, table_offset, table_size}, jpegdec {same three} |
 | v4.0.3 | VCN 4.0.3 | version, total_size, vcn0 {three}, mjpegdec0[4] {three}, mjpegdec1[4] {three} |
@@ -681,7 +742,7 @@ Offsets and sizes are in dwords from the start of the table. Hand-off, the same 
    - v3: until `resp == 0x10000002`, 1000 us budget, 10 us steps.
    - v4/v4.0.3/v5: until `resp != 0`, 1000 us budget. Values: 1 OK, 2 INCOMPLETE, 3 FAILED, 4 FAILED_SMALL_CTX_SIZE, 5 UNKNOWN_CMD.
      The driver accepts OK, INCOMPLETE, or any value if the instance's `init_status` in the header reads back as 1 (PASS); otherwise it
-     reports the failure.
+     only logs the failure and carries on (only the timeout fails the start).
 
 MMSCH VF register offsets (dword, plus the IP base of the named segment):
 
@@ -693,11 +754,11 @@ MMSCH VF register offsets (dword, plus the IP base of the named segment):
 | `MMSCH_VF_MAILBOX_HOST` | 0x10D2 | 0x0012 | 0x0552 |
 | `MMSCH_VF_MAILBOX_RESP` | 0x10D3 | 0x0013 | 0x0553 |
 
-UVD 7 hands its table off through the VCE block's `VCE_MMSCH_*` registers (one MMSCH serves both). VCN 2.0 uses the offsets of the
-same offsets as 2.5 (0x000B to 0x0013, segment 0), defined in the driver header `mmsch_v2_0.h` rather than the generated register
-header. The segment numbers are the headers' `_BASE_IDX` values.
+UVD 7 hands its table off through the VCE block's `VCE_MMSCH_*` registers (one MMSCH serves both). VCN 2.0 uses the same offsets as
+2.5 (0x000B to 0x0013, segment 0), defined in the driver header `mmsch_v2_0.h` rather than the generated register header. The segment numbers are the headers' `_BASE_IDX` values.
 
-Table content for VCN 4.0, per instance (the other versions follow the same pattern with their own registers):
+Table content for VCN 4.0, per instance (the tables of UVD 7, VCE 4, VCN 2.0, 2.5, 3.0, 4.0.3 and 5.0.1/5.0.2 and the JPEG
+entries are listed in full in [VideoCodecs.Sequences.md](VideoCodecs.Sequences.md) section 2):
 
 1. Read-modify-write `UVD_STATUS` |= `UVD_BUSY`.
 2. Firmware window: with PSP load, `UVD_LMI_VCPU_CACHE_64BIT_BAR_LOW/HIGH` = the PSP TMR address of the image and
@@ -707,8 +768,10 @@ Table content for VCN 4.0, per instance (the other versions follow the same patt
 5. `END`.
 
 The ring itself is not set up by table entries: the VF writes it into fw_shared `rb_setup` (`rb_addr_lo/hi`, `rb_size` in dwords),
-sets `is_rb_enabled_flags |= RB_ENABLED` (1) and `present_flag_0 |= VF_RB_SETUP` (1 << 14). In decouple mode (VCN 5.0.1/5.0.2) it
-uses `rb_info[0]` for instance 0 and `rb_info[2]` for instance 1, sets `decouple.is_enabled` = 1 and flag 1 << 15. Under SR-IOV a
+sets `is_rb_enabled_flags |= RB_ENABLED` (1) and `present_flag_0 |= VF_RB_SETUP` (1 << 14). In ring-decouple mode (VCN 4.0 only, when the
+host reports `vcn_rb_decouple` in the SR-IOV message area) it instead fills `rb_info[0]` for instance 0 and `rb_info[2]` for
+instance 1 (each skipped if harvested), sets `decouple.is_enabled` = 1 and `present_flag_0` bit 15 (`VF_RB_DECOUPLE`), and the
+interrupt handler then takes the instance from the IH entry's `ring_id` instead of the client id. Under SR-IOV a
 VCN 4 instance whose encode the host disabled is treated as harvested.
 
 ## 8. Firmware
@@ -765,7 +828,9 @@ VCE 1.0 (SI) validation by signature. The image in `vce_1_0_0.bin` starts (at `u
 `{chip_id, keyselect, nonce[4], sigval[4]}` (40 bytes each), 332 bytes in all whatever `number` is; the firmware proper follows at
 byte 332 of the image. The driver copies `ucode_size_bytes - 8` bytes of it (it subtracts the size of a pointer where the size of
 the table was probably meant; the copy therefore runs past the firmware into whatever follows, harmless because the buffer is
-large). Chip ids: Tahiti 0x01000014, Verde 0x01000015, Pitcairn 0x01000016 (Oland has no VCE). Loading:
+large; `radeon` copies exactly the bytes after the table, see [VideoCodecs.Legacy.md](VideoCodecs.Legacy.md) 1.2). Chip ids:
+Tahiti 0x01000014, Verde 0x01000015, Pitcairn 0x01000016, and for `radeon` only Aruba 0x01000017 (Oland has no VCE; the
+linux-firmware `radeon/TAHITI_vce.bin` table also has an entry 0x01000018 that no driver uses). Loading:
 
 1. Find the entry with this chip's id; fail if absent. The firmware must fit in 256 KiB - 256.
 2. Clear the whole VCPU buffer.
@@ -804,8 +869,8 @@ and absolute window offsets (BO address + 256) instead of BO-relative ones.
 Mesa reads the encoder interface version from the firmware version the kernel reports (VCN format: `enc_major` bits 23:20,
 `enc_minor` bits 19:12) and writes `session_info.interface_version` = (1 << 16) | min(firmware `enc_minor`, its own minor), the
 own minor being 9 for the VCN 1 emitter, 20 for VCN 2, 30 for VCN 3, 15 for VCN 4 and 10 for VCN 5 (section 10.6). A driver must
-therefore never claim a newer minor than the firmware reports. What the firmware does with an unknown version is not documented
-(unverified).
+therefore never claim a newer minor than the firmware reports. What the firmware does with a version it does not know is not
+documented by any source (Needs a hardware test).
 
 ### 8.4 Firmware log (VCN)
 
@@ -872,14 +937,49 @@ VCN also writes `UVD_GFX10_ADDR_CONFIG` (VCN 2+) or `UVD_GFX8_ADDR_CONFIG` (VCN 
 - Context sizes Mesa allocates (per stream, bytes; `wmb`, `hmb` = width, height in 16-pixel macroblocks; refs = DPB size):
   - AVC: refs x align(wmb x hmb x 192, 256).
   - HEVC 8-bit: ((w + 255)/16) x ((h + 255)/16) x 16 x refs + 52 KiB (the kernel checks the same for UVD, section 10.4).
-  - HEVC 10-bit: derived from the CTB count (formula in `ac_vcn_dec.c`, not reproduced: gap).
-  - VP9: 2304 x 5 bytes of probability context plus collocated motion vectors.
-  - AV1: see the AV1 context formula (gap).
+  - HEVC 10-bit (64x64 CTBs assumed): with w, h aligned to 16, wctb = ceil(w / 64), hctb = ceil(h / 64), row = align(wctb x 16 x
+    16, 256) (16 blocks of 16x16 per CTB, 16 bytes each), m = ceil(h x 8 / 2048); size = refs x row x hctb + 4096 / 16 x (32 + 64) +
+    2 x (m x 2 x 2048 + 1024).
+  - VP9: 2304 x 5 bytes of probability context, plus on VCN 2.0 and later 32 x 2 x 128 x 68 (SRE collocated) + 9 x 64 x 2 x 128 x 68
+    (SMP collocated) + 8 x 2 x 2 x 8192 (SDB left tile); before VCN 2.0 32 x 2 x 64 x 64 + 9 x 64 x 2 x 64 x 64 + 8 x 2 x 4096; plus
+    8 x 2 x 4096 for 10-bit.
+  - AV1: fixed, independent of the stream. With F = the frame-context size (sizeof the AV1 frame context rounded up to 2048: 22528
+    bytes for AV1 version 0, used on VCN 3.x; 20480 bytes for versions 1 and 2), the base is 13 x F + 9 x 64 x 34 x 512 + 9 x 64 x 34
+    x 256 x 5. The super-block buffers use pitch p64 = align(32 x 68, 256) x 2 = 4608 and p128 = align(32 x 34, 256) x 2 = 2560 and
+    a loop-filter part LF = max(p64 x 27, p128 x 47). Version 2 (VCN 5.x) adds (LF + 68 x align(80 x 3 x 32, 256)) x 2 + 68 x 512;
+    versions 0 and 1 add (LF + max(p64 x 51, p128 x 97) + max(p64 x 21, p128 x 37) + max(p64 x 6, p128 x 10)) x 2 + 68 x 512. Results:
+    36 416 512 bytes (version 0), 36 389 888 (version 1, VCN 4.x), 36 688 896 (version 2, VCN 5.x). Mesa picks version 1 for VCN 4.0.x
+    and 4.0.3, version 2 for 5.0.0, 5.0.1, 5.0.2 and 5.3.0.
+  - Every session buffer adds 128 KiB of session context (`RDECODE_SESSION_CONTEXT_SIZE`) to the codec context.
 - JPEG targets: Y and UV planes with pitch in units of 16 bytes (JPEG 1-2) or bytes (JPEG 3 format conversion), tiling given by
   `JPEG_DEC_Y_GFX10_TILING_SURFACE` / `UV` `SWIZZLE_MODE` and `JPEG_DEC_ADDR_MODE`.
-- Encoder input (VCE, VCN): NV12 or P010 (VCN 2+), pitch and height aligned as the create packet says; reconstructed pictures in
-  the DPB buffer with engine-chosen alignment (VCN: 16 pixels height alignment for H.264, 64 for HEVC/AV1 CTB; values in
-  `ac_vcn_enc.c`, unverified per generation).
+- Encoder input (VCE, VCN): NV12 or P010 (VCN 2+). Session width and height are aligned to Mesa's per-codec capabilities
+  (`ac_video.c`):
+
+  | Engine / codec | Width alignment | Height alignment |
+  |---|---|---|
+  | VCE (H.264) | 16 | 16 |
+  | UVD-ENC (HEVC) | 64 | 16 |
+  | VCN H.264 (all) | 16 | 16 |
+  | VCN HEVC (all) | 64 | 16 |
+  | VCN AV1, VCN 4.x | 64 | 16 |
+  | VCN AV1, VCN 5.0.x | 8 | 2 |
+  | VCN AV1, VCN 5.3 | 1 | 1 |
+
+  For AV1 with a height alignment of 16, a height that is a multiple of 8 but not of 16 is aligned to 16 after adding 2.
+  igt-gpu-tools' VCE and UVD-ENC tests align the input pitch to 256 bytes on Vega (`AMDGPU_FAMILY_AI`) and later and to 16 before,
+  with height aligned to 16.
+- Encoder reconstructed pictures (Mesa `radeon_vcn_enc.c`): the alignment unit is 16 for H.264 and 64 for HEVC/AV1; pitch =
+  align(aligned width, 256); luma size = align(pitch x max(256, aligned height), 256), chroma = luma / 2 (aligned), both doubled for
+  10-bit; H.264 colocated buffer = (align(width / 16, 64) / 2) x (height / 16) bytes when B frames are used. Pre-encode copies at
+  1/scale: pitch = align(w / scale, 256), height = max(align(h / scale), 256), input pitch = the full pitch when the firmware needs
+  the "preenc pitch" workaround. Buffer order before VCN 5: colocated, two-pass search-centre map, three pre-encode RGB planes, AV1
+  super-block context (947 200 bytes), then each reconstructed picture and its pre-encode copy (AV1 adds a 22 528-byte CDF table and
+  a 1536-byte CDEF context per picture). VCN 5: the DPB holds the AV1 context, pre-encode planes and pictures (chroma pitch = pitch /
+  2); a separate metadata buffer holds the search map and, per picture, 1024 bytes of metadata, the H.264 colocated buffer and the
+  AV1 CDF and CDEF contexts. Search-centre map: (pre x 4 + full) x 4 bytes for H.264 without B frames and (pre x 52 + full) x 4
+  otherwise before VCN 5, full x 8 or full x 24 after 5.0.0, where full and pre count search units of the full and quarter-size
+  picture.
 
 ## 10. Command submission
 
@@ -1061,7 +1161,17 @@ All IBs on VCN 4 and later start with:
 | 3 | size in bytes of the whole IB from the start of this packet (filled in after the IB is built) |
 
 A signature packet `{0x10, 0x30000002 (RADEON_VCN_SIGNATURE), checksum, number of dwords}` is also defined; Mesa's drivers do not
-emit it (only its IB dumper decodes it), and the checksum algorithm is not in the sources. Engine type 1 (`COMMON`) is used for IBs
+emit it (only its IB dumper decodes it). The Linux kernel's own unified-ring test IBs (`amdgpu_vcn.c`,
+`amdgpu_vcn_unified_ring_ib_header`/`_ib_checksum`) and igt-gpu-tools (`lib/amdgpu/amd_vcn_shared.c`) both emit it first, before
+the engine-info packet, with the same checksum; igt fills it after the IB is built:
+
+1. n = number of dwords after the signature packet's own size field up to the end of the IB (that is, from the signature's dword 4,
+   the engine-info packet, to the last dword).
+2. Signature dword 3 = n; engine-info dword 3 = n x 4 (bytes).
+3. Signature dword 2 = the 32-bit wrapping sum of those n dwords.
+
+The kernel computes the same sum over its precomputed packet length (dword 3 = that length, engine-info dword 3 = length x 4). No
+AMD source says whether the firmware requires or checks the signature; Mesa's unified-queue IBs run without it. Engine type 1 (`COMMON`) is used for IBs
 that carry only common operations.
 
 Decode on the unified queue: after the engine-info packet, a decode buffer package `{size = 8 + 132, RDECODE_IB_PARAM_DECODE_BUFFER
@@ -1097,8 +1207,12 @@ HIGH` 0x40ec/0x40ed, `COND_RD_TIMER` 0x4085, `REF_DATA` 0x4084, `JRBC_STATUS` 0x
 
 - Fence: `DATA0 = seq`, `DATA1 = seq`, `MEM_WR_BAR_LOW = addr lo`, `MEM_WR_BAR_HIGH = addr hi`, `GPCOM_CMD = 8`, then
   `PACKETJ(GPCOM_CMD, 0, 0, TYPE4), 0` (perform the memory write), `PACKETJ(EXTERNAL_REG, 0, 0, TYPE0), 0x3fbc`, `PACKETJ(0x18000, 0,
-  0, TYPE0), 1` (raise the interrupt: writes 1 to the JPEG system interrupt status at byte 0x3fbc << 2, unverified meaning),
-  `PACKETJ(0, 0, 0, TYPE7), 0` (trap).
+  0, TYPE0), 1` (writes 1 to the register whose dword offset is 0x3fbc, i.e. byte 0x3fbc << 2), `PACKETJ(0, 0, 0, TYPE7), 0`
+  (trap). No register header in Linux or Mesa names dword 0x3fbc and no source says what the write does; the JPEG 1.0 fence writes
+  the same register the same way. This form (`jpeg_v2_0_dec_ring_emit_fence`) is used by JPEG 2.0, 2.5, 2.6, 3.0, 4.0 and 4.0.5.
+  JPEG 4.0.3, 5.0.0, 5.0.1, 5.0.2 and 5.3 use `jpeg_v4_0_3_dec_ring_emit_fence` instead: the same `DATA0`, `DATA1`, `MEM_WR_BAR`,
+  `GPCOM_CMD` = 8 and TYPE4 packet, then two NOPs (`PACKETJ(0, 0, 0, TYPE6), 0` twice) in place of the 0x3fbc write, then the
+  trap. Keep the write on the versions whose driver emits it; whether it matters there is open (Needs a hardware test).
 - IB: `IH_CTRL = vmid << IH_VMID`; `IB_VMID` = `vmid | vmid << 4 | vmid << 8`, or 0 when the ring has a CS checker (every
   JPEG 1.0 to 5.x ring: the kernel copies the user IB into a kernel buffer, checks it, and the IB fetch then runs in VMID 0);
   `JPEG_VMID` = `vmid | vmid << 4 | vmid << 8` always (the decoder's own buffer accesses stay in the user VM); `IB_BAR_LOW/HIGH`;
@@ -1143,7 +1257,9 @@ except the atomic range 0x4120-0x412a.
 JPEG 1.0 internal registers are at 0x8000-0x803f plus special registers from 0x8238; the "external register" rule uses byte ranges
 0x1f800-0x21fff and 0x1e000-0x1e1ff for direct writes; the NOP is `PACKET0(0x81ff)`; and the ring has a patch area appended after the
 ring proper that the ring re-executes on wrap: `MEM_RD_BAR = ring`, three memory reads, `RB_CNTL = 0x13`, `REF_DATA = 1`, a
-conditional read, NOPs, `RB_RPTR = 0`, `RB_CNTL = 0x12`. (Details of the patch ring's exact dword count: gap.)
+conditional read, NOPs, `RB_RPTR = 0`, `RB_CNTL = 0x12`. The patch is exactly 64 dwords (the ring is allocated with 256 extra bytes
+for it) and starts at dword wptr + `max_dw` x `amdgpu_sched_hw_submission`; the dword-by-dword layout is in
+[VideoCodecs.Sequences.md](VideoCodecs.Sequences.md) section 7.
 
 JPEG 1.0 user IB check: every PACKETJ needs res 0 and cond 0. Registers 0x8000-0x803f are always allowed (for any type the checker
 accepts). Outside that range: type 0 only for 0x8238/0x8239 (`LMI_JPEG_WRITE_64BIT_BAR` high/low), 0x825a/0x825b
@@ -1215,6 +1331,36 @@ bit depth, packing), output format, encode params (picture type, input picture a
 picture indices), context buffer (reconstructed picture slots with luma/chroma offsets, pre-encode buffers), bitstream buffer
 (mode linear or ring, address, size), feedback (address, type, size, data size), statistics (VCN 4+), metadata (VCN 5).
 
+### 11.1 Vulkan video (radv)
+
+radv implements Vulkan video decode (H.264, H.265, VP9, AV1) and encode (H.264, H.265, AV1) on top of the same Mesa common code
+(`ac_video_dec`, `ac_vcn_enc`) that radeonsi uses, so the messages and packets are those of sections 10.4 to 10.7 and the
+companions. What radv does differently:
+
+- Enabling: decode and encode are offered only when the queue can write memory from a command buffer (needed for
+  `vkCmdSetEvent` on a video queue), as reported by Mesa's `ac_video.c`: VCN 5 and later through PCIe atomics; VCN 4 with encoder
+  firmware minor >= 22, VCN 3 with >= 33, VCN 2 with >= 24; VCN 1 and UVD never. An experimental instance flag overrides this,
+  which is the only way radv decodes on UVD (H.264 and H.265 through the same message code, with a single-buffer DPB sized by the
+  common code). Encode checks the VCN encode queue only, so VCE and UVD-ENC are never used.
+- Encoder interface version: radv writes a fixed `session_info.interface_version` per generation: VCN 1 1.15, VCN 2 1.20, VCN 3
+  1.27, VCN 4 1.11, VCN 5 1.10 (major.minor, packed as in 8.3). radeonsi instead takes the smaller of its own minor (9, 20, 30, 15,
+  10 for the same generations) and the firmware's `enc_minor`. A firmware older than radv's minor thus receives a newer interface
+  version than it reports (the "Needs a hardware test" item on newer interface versions applies).
+- `session_info` dword 5: the engine type (encode) before VCN 3, 0 from VCN 3 on (radeonsi does the same).
+- `session_init`: radv fills only standard, aligned size and padding; every later field is 0 except, on VCN 4 only, the
+  workaround word, which radv sets to 1 for AV1 encode on VCN 4.0.2, 4.0.5 and 4.0.6.
+- Decode DPB tier: radv uses tier 2 when the decoder supports it, else tier 1, else tier 0; it never uses tier 3 (radeonsi does on
+  VCN 5). With tier 2 every reference slot and the setup slot become reference surfaces; for AV1 the unused of the 8 reference
+  slots are filled with the destination picture so the firmware always sees 8.
+- Intra-only sessions (`maxDpbSlots` 0, and for AV1 only with film grain): radv creates a hidden DPB image of the maximum coded size
+  and binds it as a separate session memory (bind index 2) and uses it as the current reference.
+- Session memory bind indices: 0 session context (decode; alignment unconstrained, host-visible VRAM preferred when the driver must
+  initialise it), 1 AV1 CDF store (encode), 2 intra-only DPB, 3 QP map (encode), 4 encode context.
+- Video image alignment: width and height of decode images are aligned to at least 64 on VCN 2 and later when the profile list
+  contains H.265 Main 10 (or no profile list is given), else to at least 32, on top of the alignment the Vulkan profile requires.
+- Unified queue (VCN 4+): radv writes the engine-info package (size, `RADEON_VCN_ENGINE_INFO`, engine type, then the total size
+  patched at the end) as in 10.7 and does not emit the signature package.
+
 ## 12. Display
 
 Not applicable: the video engines have no display output. Decoded pictures are scanned out by the display engine, see
@@ -1224,8 +1370,10 @@ Not applicable: the video engines have no display output. Decoded pictures are s
 
 This whole document covers the video engines. Decoded pictures are shown by the display engine, which this document does not
 cover (see [DisplayCore.md](DisplayCore.md)); the surface layouts in section 9.3 are the ones it and the 3D engine share.
-Out of scope here: the VPE (video processing engine: scaling and colour conversion, on VCN 4 era APUs), which has its own block
-and firmware, and the AMD NPUs.
+The VPE (video processing engine) on the same APUs scales, converts colour and blends decoded frames DRAM to DRAM; it has its own
+discovery entry (VPE 6.1.x, 2.0, 2.2, 3.0), firmware (two F32 threads, PSP or direct load), ring (SDMA-like, doorbell, opcodes
+NOP, VPE_DESC, PLANE_CFG, VPEP_CFG, INDIRECT, FENCE, TRAP, ...), interrupts (IH client 0x18) and SMU power messages. It is covered
+in [VideoCodecs.Vpe.md](VideoCodecs.Vpe.md). The AMD NPUs are out of scope.
 
 ## 14. Interrupts
 
@@ -1278,9 +1426,11 @@ Without power-gating support every listed field is written 1 and the wait is for
 Gate (power the tiles down): `UVD_POWER_STATUS` state = 1 (`UVD_POWER_STATUS_TILES_OFF`), every listed `UVD_PGFSM_CONFIG` field = 2,
 wait for every listed `UVD_PGFSM_STATUS` field == 2.
 
-VCN 2.5, 2.6, 4.0.3, 4.0.5, 5.x write no PGFSM registers: tile power is the SMU's (`PowerDownVcn`/`PowerUpVcn`, see
+VCN 2.5, 2.6, 4.0.3, 5.0.1 and 5.0.2 write no tile-power registers: tile power is the SMU's (`PowerDownVcn`/`PowerUpVcn`, see
 [FirmwarePspSmu.md](FirmwarePspSmu.md)) and the driver only writes `UVD_POWER_STATUS`. VCN 4.0 does both (the SMU message and the
-PGFSM writes above).
+PGFSM writes above). VCN 4.0.5, 5.0.0 and 5.3 replace the PGFSM with `UVD_IPX_DLDO_CONFIG`/`UVD_IPX_DLDO_STATUS` (2-bit fields
+per "ONO" island: ONO2-ONO5 are the VCN, ONO1 the JPEG; same 1 = on / 2 = off encoding, status bit 1 = off); the order and waits are
+in [VideoCodecs.Sequences.md](VideoCodecs.Sequences.md) section 4.1.
 
 ### 15.3 DPG pause (VCN 1-3)
 
@@ -1303,7 +1453,7 @@ power status.
 
 VCN without DPG:
 
-1. Wait `UVD_STATUS` == IDLE (2) under mask 7 (checked on VCN 2.0; unverified for the other versions).
+1. Wait `UVD_STATUS` == IDLE (2) under mask 7 (the same on every VCN version, 1.0 to 5.0.2).
 2. Wait `UVD_LMI_STATUS` for the clean bits (`VCPU_LMI_WRITE_CLEAN`, `READ_CLEAN`, `WRITE_CLEAN`, `UMC_READ_CLEAN_RAW`,
    `UMC_WRITE_CLEAN_RAW`).
 3. `UVD_LMI_CTRL2.STALL_ARB_UMC` = 1; wait for `UVD_LMI_STATUS` UMC clean bits.
@@ -1332,7 +1482,10 @@ first. With DPG: unpause, wait `UVD_POWER_STATUS` == 1, wait for every ring's re
   - VCN 2.0, 2.5, 3.0 (separate decode/encode rings): stop the schedulers of all rings of the instance, stop and start the instance,
     then restart every ring; one engine reset affects all its rings. Under one per-instance lock.
   - VCN 4.0, 4.0.5, 5.0.0 (unified ring): stop and start that instance.
-  - VCN 4.0.3, 5.0.1: per-instance reset through the version's own reset hook (unverified details).
+  - VCN 4.0.3, 5.0.1: the SMU resets the instance (`ResetVCN` with 1 << physical instance), then the driver re-initialises it and
+    re-runs DPG start; the instance's JPEG rings are stopped first and restarted after. Offered only with the SMU capability, a
+    minimum PSP SOS version and not on a VF; 5.0.2 has no per-queue reset. Steps, firmware thresholds and message ids:
+    [VideoCodecs.Sequences.md](VideoCodecs.Sequences.md) section 5.3.
   - JPEG 2.0 to 5.x: stop and start the JPEG block; JPEG 4.0.3 and 5.0.1/5.0.2 reset the single core (7.9), holding the VCN
     instance's reset lock.
   - UVD, VCE and VCN 1.0 have no ring reset and need a full GPU reset (see [AmdgpuCore.md](AmdgpuCore.md)).
@@ -1348,8 +1501,9 @@ No thermal controls on the engines themselves; clocks are limited by the SMU's D
    windows breaks it until a full reset).
 2. UVD before 5.0: 256 MB segment rule for every buffer, and message/feedback in the VCPU buffer's segment (section 9.1).
 3. UVD: session count depends on firmware (10 before 1.80, 40 from 1.80).
-4. UVD on Polaris10/11: the encode rings exist only with firmware >= 1.130.16; Polaris SKUs without encode harvesting (unverified)
-   still expose the rings.
+4. UVD on Polaris 10/11/12 and VegaM: the encode rings exist only with firmware >= 1.130.16 (a firmware version of 0, before the
+   image is parsed, counts as supported). The driver reads no separate encode fuse: on these dGPUs, when `CC_HARVEST_FUSES.UVD_DISABLE` (SMC
+   space) is clear the encode rings exist on every SKU, and when it is set the whole UVD block (decode and encode) is skipped.
 5. UVD H.264: use stream type H264_PERF (7) from Tonga on; the context buffer exists only with the firmware versions of 8.3.
 6. VCE: two pipes share one set of ring registers; when pipe 0 is harvested program the rings through pipe 1.
 7. VCE: the hw-config packet (0x0500000c) is only accepted on Kaveri, Mullins and Carrizo.
@@ -1369,7 +1523,8 @@ No thermal controls on the engines themselves; clocks are limited by the SMU's D
     power cycle.
 19. VCE 1.0: the firmware copy length is `ucode_size_bytes - 8` (pointer size subtracted instead of the signature table size, 8.2).
 20. VCE firmware older than 53.45 limits the whole GPU VM to 40 bits (8.3).
-21. UVD 3.1/4.2 stop: register 0x3D49 bit 2 is cleared, a register absent from the headers; keep the write.
+21. UVD 3.1/4.2 stop: register 0x3D49 bit 2 is cleared, a register absent from every header (Open gaps); keep the write. The
+    `radeon` driver's stop does not write it.
 22. VCN 2.0 under SR-IOV has one encode ring (two otherwise).
 23. UVD 3.1/4.2: the VCPU, ring and windows use absolute 40-bit addresses through `UVD_LMI_EXT40_ADDR` index 7 (ring) and 9
     (VCPU), not the 64-bit BARs.
@@ -1383,6 +1538,10 @@ From `include/uapi/drm/amdgpu_drm.h`:
 - `AMDGPU_INFO_HW_IP_INFO` / `AMDGPU_INFO_HW_IP_COUNT` per type: number of rings and instances, version, and IB alignment: start
   256 bytes for every video type; size alignment 64 bytes (UVD, VCN_DEC, VCN_JPEG) or 4 bytes (VCE, UVD_ENC, VCN_ENC).
 - Firmware versions: `AMDGPU_INFO_FW_VERSION` with `AMDGPU_INFO_FW_UVD` (2), `AMDGPU_INFO_FW_VCE` (1), `AMDGPU_INFO_FW_VCN` (0x0e).
+- VPE: `AMDGPU_HW_IP_VPE` (9), IB start alignment 256 bytes, size alignment 4 bytes; `AMDGPU_INFO_FW_VPE` (0x1c). See
+  [VideoCodecs.Vpe.md](VideoCodecs.Vpe.md) section 17.
+- The `radeon` driver has no video query: user mode reads the VCE firmware version through `RADEON_INFO_VCE_FW_VERSION` and runs
+  UVD/VCE IBs through `RADEON_CS_RING_UVD`/`RADEON_CS_RING_VCE`, checked as in [VideoCodecs.Legacy.md](VideoCodecs.Legacy.md).
 - `AMDGPU_INFO_NUM_HANDLES` (0x1C): UVD session count (max and used).
 - `AMDGPU_INFO_VCE_CLOCK_TABLE` (0x1A): VCE clock states (sclk, mclk, eclk) for the encoder's rate control.
 - `AMDGPU_INFO_VIDEO_CAPS` (0x21) with `AMDGPU_INFO_VIDEO_CAPS_DECODE` (0) or `_ENCODE` (1): returns `codec_info[8]` (index MPEG2 0,
@@ -1421,31 +1580,63 @@ write anywhere.
 11. User-mode: decode one H.264 and one HEVC stream (create, decode frames, destroy) comparing output with a software decoder; then
     VP9, AV1 (VCN 2+/3+), JPEG; encode H.264/HEVC/AV1 and decode the result.
 12. Suspend/resume with an open session; hang recovery (VCN 2.0+ and JPEG ring reset, 15.5).
+13. VPE on APUs that have it: follow the checklist in [VideoCodecs.Vpe.md](VideoCodecs.Vpe.md) section 18.
+14. Pre-GCN and SI/CIK through the `radeon` model: UVD PLL and VCE clocks, VCE 1.0 signature, the CS checker of
+    [VideoCodecs.Legacy.md](VideoCodecs.Legacy.md).
 
 ## 19. Open gaps
 
-- MMSCH (SR-IOV) table content is given for VCN 4.0 only (7.10); the per-register contents of the UVD 7/VCE 4, VCN 2.x, 3.0, 4.0.3
-  and 5.0.1 tables, and the JPEG entries of the v4/v4.0.3/v5 headers, are not listed.
-- VCN 4.0.5/4.0.6, 5.0.1, 5.0.2 and 5.3.0 sequences were read only for their differences from 4.0 and 4.0.3; JPEG 3.0 to 5.3 start
-  sequences were compared at register-name level only. The ring-reset hooks of VCN 4.0.3/5.0.1 were not read.
-- UVD 7 per-step delays (7.4) are not given.
-- Still unverified: the meaning of `UVD_POWER_STATUS` states 2 and 3 (section 5), the `UVD_STATUS` idle mask on VCN versions other
-  than 2.0 (15.4), the firmware's reaction to an encoder interface version it does not know (8.3), and whether the PSP tolerates
-  duplicate DPG SRAM entries (7.7).
-- Register 0x3D49 (UVD 3.1/4.2 stop) has no name or field description in any source.
-- VCN 2.6 has its own register headers (`vcn_2_6_0_*`) that the companion does not list separately; it is driven by the VCN 2.5 code.
-- The legacy `radeon` driver's UVD 1.0/2.2 (R600-Evergreen) engines are not covered.
-- The HEVC 10-bit and AV1 context-size formulas (9.3) and the encoder's surface alignments per generation are not reproduced.
-- The unified-queue signature checksum algorithm is unverified.
+Every remaining gap is listed once, under the reason it stays open.
+
+### No public source
+
+- Register 0x3D49 (byte 0xF524; bit 2 cleared by the `amdgpu` UVD 3.1/4.2 stop) has no name or field description. Searched: every
+  header under `drivers/gpu/drm/amd/include/asic_reg/` (the only 0x3d49 is an unrelated GC 9.4.3 register; `uvd_4_0_d.h` lists
+  nothing after `UVD_MASTINT_EN` 0x3D40 in that range), the `radeon` headers (`r600d.h`, `rv770d.h`, `evergreend.h`, `sid.h`,
+  `cikd.h`), AMD PAL's `si_ci_vi_merged_offset.h` (pal-18.40), Mesa, and a web search. It sits in the UVD VCPU/interrupt group
+  between `UVD_MASTINT_EN` (0x3D40) and `UVD_FW_STATUS` (0x3D57). A driver only needs to repeat the write (quirk 21). Settle it on
+  an SI or CIK board: read the register before and after UVD boot and stop, and check whether a stop without the write leaves the
+  next start hanging.
 - The firmware semantics of many encoder parameters (rate-control methods, quality presets) come only from the driver's emitters and
-  the field names; their exact effect is not documented by the sources.
-- The meaning of the JPEG fence's write to byte 0x3fbc << 2, and the PACKETJ types 2, 4 and 7 beyond how the driver uses them, are
-  inferred.
-- Doorbells of JPEG 2.5/3.0/4.0.5/5.x under SR-IOV were not checked (only JPEG 4.0, 4.0.3 and 5.0.1 SR-IOV values are given).
-- Interrupt source ids for the UVD 6.x encode rings were taken from the driver only.
-- The DecodeMessages, EncodeCommands and SharedMemory companions were spot-checked (structure sizes and offsets, packet orders),
-  not compared row by row.
-- The VPE block is out of scope.
-- Mesa's radv Vulkan video and the r600 (UVD on R600-NI) paths were not read in detail.
-- Nothing here has been tested on hardware.
-- Chip names for VCN 4.0.5/4.0.6, 5.0.2 and 5.3.0, and the VCN 4.0.x minor-version-to-chip mapping, are not in the sources.
+  the field names; no source documents their exact effect. Settle it by encoding a reference clip with each setting and comparing
+  bitrate and quality against the request.
+- PACKETJ types 2, 4 and 7 are described by how the drivers use them (wait setup, memory-write trigger, trap); no source defines
+  their full semantics (Linux `soc15d.h` and igt-gpu-tools `amd_jpeg_shared.h` give only the numbers). A driver needs only the uses
+  documented in 10.8.
+
+### Not needed by a driver
+
+- Products carrying VCN 5.0.2 and VCN 5.3.0 are not named in any source. Searched: the kernel ASIC tables
+  (`Documentation/gpu/amdgpu/*-asic-info-table.csv`), `amdgpu_discovery.c`, Mesa `ac_gpu_info.c`, linux-firmware's file list
+  (`vcn_5_3_0*.bin` only) and a web search. A driver selects the programming from the IP discovery version, not the product name.
+
+- VPE gaps (6.1.2 and 3.0 without firmware or user-mode support; products per version; opcode 0xB, the VPE 2.0 reuse bit and the
+  DPM mailbox, which need a hardware test; the untranscribed pipeline register programming) are listed, classified, in
+  [VideoCodecs.Vpe.md](VideoCodecs.Vpe.md) section 19.
+
+### Needs a hardware test
+
+Sources document the expected behaviour (or the drivers' use of it), but only hardware can confirm it:
+
+- `UVD_POWER_STATUS` state 3: only the VCN 2.5/2.6 non-DPG stop writes it ("anti-hang on" in the driver's words) and nothing reads
+  it back. Write each state value on a VCN 2.x/3.x part with the engine idle and read `UVD_POWER_STATUS` and `UVD_PGFSM_STATUS`
+  back (section 5).
+- The MMSCH read-modify-write command: the UVD 7/VCN tables imply "mask bits are kept", two VCE 4 entries imply the opposite
+  argument order ([VideoCodecs.Sequences.md](VideoCodecs.Sequences.md) section 1.1). Run the VCE 4 table on a Vega 10 VF and read
+  `VCE_SYS_INT_EN` and `VCE_STATUS` afterwards.
+- The JPEG fence's write of 1 to dword 0x3fbc (JPEG 1.0 to 4.0.5; JPEG 4.0.3 and later replace it with two NOPs, 10.8.2): confirm,
+  on a JPEG 2.0 to 4.0.5 part, whether omitting it changes the interrupt or a status register.
+- Duplicate DPG SRAM records: the driver never produces them. Load an SRAM image with one register recorded twice on a VCN 2.x/3.x
+  part and check the register's final value and whether the PSP accepts the image (7.7).
+- An encoder `session_info.interface_version` newer than the firmware's `enc_minor`: submit one on VCN 2+ and read the feedback
+  status and the ring state (8.3).
+- The unified-queue signature checksum (10.7): the kernel's test IBs and igt-gpu-tools compute it as a 32-bit sum; check on VCN 4+
+  whether a wrong checksum is rejected.
+- The VCN 4.0.3/5.0.1 per-queue reset firmware thresholds and the `IPX_DLDO` island order (VideoCodecs.Sequences.md, sections 4
+  and 5) come from the driver; run a forced hang and an idle gate/ungate cycle on those parts.
+- radv's fixed encoder interface versions (11.1) against older firmware: run radv encode on a VCN 3 part whose firmware reports an
+  `enc_minor` below 27 and check the feedback status.
+- Mesa r600's VCE encoder cannot be created in the Mesa tree that was read ([VideoCodecs.Legacy.md](VideoCodecs.Legacy.md) 3.3);
+  the `radeon` VCE kernel path is therefore exercised only by the kernel's own IB test. Run that test on an Aruba or SI board
+  with the TAHITI firmware.
+- Nothing in this document has been run on hardware.

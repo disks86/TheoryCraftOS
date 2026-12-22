@@ -6,14 +6,21 @@ resource of the device-tree node; 16 KiB covers every register below). 64-bit qu
 words; read them with the HI-LO-HI sequence described in the main document. Access: RO read-only, WO write-only
 (reads return undefined data), RW read-write.
 
+Sources: Linux panfrost (`panfrost_regs.h`) and Mesa, as listed in the main document, and Arm's own Midgard kernel driver,
+kbase r18p0-01rel0 as shipped in the Rockchip vendor kernel (`rockchip-linux/drivers/gpu/arm/midgard/mali_midg_regmap.h`,
+`mali_kbase_gpuprops.c`, `backend/gpu/*.c`; written "kbase" below). Facts taken only from kbase, or from the Bifrost kbase in
+`rockchip-linux/drivers/gpu/arm/bifrost` ("Bifrost kbase": `hw_access/mali_kbase_hw_access_regmap.h`,
+`hw_access/mali_kbase_hw_access_regmap_legacy.h`, `hw_access/regmap/mali_kbase_regmap_jm_macros.h`), say so. kbase reaches every register with 32-bit `readl`/`writel`
+only, like panfrost.
+
 ## Register map: GPU control (0x0000-0x0FFF)
 
 | Offset | Name | Access | Description |
 |---|---|---|---|
 | 0x0000 | GPU_ID | RO | Product and revision identification (fields below) |
-| 0x0004 | L2_FEATURES | RO | L2 cache geometry; bits [27:24] = log2 of bus width in bits |
-| 0x0008 | CORE_FEATURES | RO | Shader core variant (not decoded for Midgard; may read 0) |
-| 0x000C | TILER_FEATURES | RO | Bits [4:0] log2 bin size in bytes; bits [11:8] max hierarchy levels |
+| 0x0004 | L2_FEATURES | RO | L2 cache geometry (fields below) |
+| 0x0008 | SUSPEND_SIZE (Midgard) / CORE_FEATURES (Bifrost) | RO | kbase r18p0 names this register SUSPEND_SIZE (the size of a suspend buffer for fixed-function state), reads it at probe and passes it to user space without using it; for user-space ABIs older than 8.2 it reports 0 there, where those expected L3 cache information. Bifrost kbase and panfrost call the same offset CORE_FEATURES (shader-core variant). A Midgard driver needs neither |
+| 0x000C | TILER_FEATURES | RO | Bits [5:0] log2 bin size in bytes (kbase; Mesa masks [4:0]); bits [11:8] max hierarchy levels |
 | 0x0010 | MEM_FEATURES | RO | Bit 0 core groups are L2-coherent; bits [11:8] L2 slices minus 1 |
 | 0x0014 | MMU_FEATURES | RO | Bits [7:0] virtual address bits; bits [15:8] physical address bits |
 | 0x0018 | AS_PRESENT | RO | Bit n set = address space n implemented |
@@ -23,12 +30,12 @@ words; read them with the HI-LO-HI sequence described in the main document. Acce
 | 0x0028 | GPU_IRQ_MASK | RW | Bit set = interrupt enabled |
 | 0x002C | GPU_IRQ_STATUS | RO | RAWSTAT AND MASK |
 | 0x0030 | GPU_COMMAND | WO | GPU command (GPU command table) |
-| 0x0034 | GPU_STATUS | RO | Bit 2 performance counters active (other bits unverified) |
+| 0x0034 | GPU_STATUS | RO | Status bits (fields below) |
 | 0x0038 | LATEST_FLUSH_ID | RO | Flush-reduction ID; not used on Midgard (no flush reduction) |
 | 0x003C | GPU_FAULT_STATUS | RO | Bits [7:0] exception type, [9:8] access type, [31:16] source id |
 | 0x0040 | GPU_FAULT_ADDRESS_LO | RO | Faulting address, low 32 bits |
 | 0x0044 | GPU_FAULT_ADDRESS_HI | RO | Faulting address, high 32 bits |
-| 0x004C | AFBC_FEATURES | RO | Bifrost register; its Midgard value is unverified. AFBC support follows the architecture (v5) |
+| 0x004C | AFBC_FEATURES | RO | Bifrost register; not part of the Midgard map (kbase r18p0 defines nothing at 0x04C and never reads it). Do not read it on Midgard; AFBC support follows the architecture (v5) |
 | 0x0050 | PWR_KEY | WO | Write 0x2968A819 to unlock PWR_OVERRIDE0/1 |
 | 0x0054 | PWR_OVERRIDE0 | RW | Power manager override (implementation specific) |
 | 0x0058 | PWR_OVERRIDE1 | RW | Power manager override (implementation specific) |
@@ -46,12 +53,12 @@ words; read them with the HI-LO-HI sequence described in the main document. Acce
 | 0x00A0 | THREAD_MAX_THREADS | RO | Maximum threads per core (0 = use 256) |
 | 0x00A4 | THREAD_MAX_WORKGROUP_SIZE | RO | Maximum threads in one workgroup (0 = use THREAD_MAX_THREADS) |
 | 0x00A8 | THREAD_MAX_BARRIER_SIZE | RO | Maximum threads waiting at one barrier |
-| 0x00AC | THREAD_FEATURES | RO | Bits [15:0] registers per core; bits [31:24] max tasks per core |
+| 0x00AC | THREAD_FEATURES | RO | Bits [15:0] registers per core; tasks per core in [23:16] (kbase) or [31:24] (Mesa); fields below |
 | 0x00B0 | TEXTURE_FEATURES_0 | RO | Bit n set = compressed Format enum value n is supported |
-| 0x00B4 | TEXTURE_FEATURES_1 | RO | Texture features (not decoded; unverified) |
-| 0x00B8 | TEXTURE_FEATURES_2 | RO | Texture features (not decoded; unverified) |
-| 0x00BC | TEXTURE_FEATURES_3 | RO | Texture features (not decoded; unverified) |
-| 0x00C0 | JS0_FEATURES | RO | Job types slot 0 accepts (bit layout unverified) |
+| 0x00B4 | TEXTURE_FEATURES_1 | RO | Bit n set = Format enum value 32 + n is supported (kbase: support flags for format indices 32 to 63) |
+| 0x00B8 | TEXTURE_FEATURES_2 | RO | Bit n set = Format enum value 64 + n is supported (formats 64..95) |
+| 0x00BC | TEXTURE_FEATURES_3 | RO | Bifrost kbase: support flags for texture orders (layouts); the Midgard kbase reads only TEXTURE_FEATURES_0..2 (three registers), so treat it as absent on Midgard |
+| 0x00C0 | JS0_FEATURES | RO | Job types slot 0 accepts (JSn_FEATURES fields below) |
 | 0x00C4 | JS1_FEATURES | RO | Job types slot 1 accepts |
 | 0x00C8 | JS2_FEATURES | RO | Job types slot 2 accepts |
 | 0x00CC | JS3_FEATURES.. | RO | 0x0C0 + 4n for n up to 15; only present slots are meaningful |
@@ -93,8 +100,8 @@ words; read them with the HI-LO-HI sequence described in the main document. Acce
 | 0x0264 | L2_PWRACTIVE_HI | RO |  |
 | 0x0300 | COHERENCY_FEATURES | RO | Bifrost-era register; Midgard has none: assume only ACE-Lite (bit 0) |
 | 0x0304 | COHERENCY_ENABLE | RW | Bifrost-era; do not write on Midgard |
-| 0x0310 | THREAD_TLS_ALLOC | RO | Threads per core needing TLS; 0 means use THREAD_MAX_THREADS (the Midgard value is unverified; use THREAD_MAX_THREADS) |
-| 0x0E00 | STACK_PRESENT_LO | RO | Core stacks (Bifrost); reads 0 on Midgard (unverified) |
+| 0x0310 | THREAD_TLS_ALLOC | RO | Bifrost register (threads per core needing TLS). Not in the Midgard map: kbase r18p0 neither defines nor reads it; use THREAD_MAX_THREADS |
+| 0x0E00 | STACK_PRESENT_LO | RO | Core stacks (Bifrost). kbase r18p0 reads it at probe on every GPU but keeps the value only when built with its core-stack option (a Bifrost feature), otherwise it records 0; a Midgard driver ignores it |
 | 0x0E04 | STACK_PRESENT_HI | RO |  |
 | 0x0E10 | STACK_READY_LO | RO |  |
 | 0x0E20 | STACK_PWRON_LO | WO |  |
@@ -113,8 +120,8 @@ words; read them with the HI-LO-HI sequence described in the main document. Acce
 | 0x1004 | JOB_IRQ_CLEAR | WO | Write 1 to clear; also latches JOB_IRQ_JS_STATE |
 | 0x1008 | JOB_IRQ_MASK | RW | Interrupt enable, same layout |
 | 0x100C | JOB_IRQ_STATUS | RO | RAWSTAT AND MASK |
-| 0x1010 | JOB_IRQ_JS_STATE | RO | Bits j and 16+j: slot j still has a current or queued chain (snapshot taken at the last CLEAR write) |
-| 0x1014 | JOB_IRQ_THROTTLE | RW | Interrupt throttling (not used by the reference driver; unverified) |
+| 0x1010 | JOB_IRQ_JS_STATE | RO | Bit j: slot j's current chain is active; bit 16+j: slot j's NEXT registers hold a queued chain (snapshot taken at the last CLEAR write; kbase) |
+| 0x1014 | JOB_IRQ_THROTTLE | RW | Number of GPU cycles by which delivery of the job interrupt to the CPU is delayed; JOB_IRQ_STATUS itself is not delayed (kbase). Neither kbase nor panfrost writes it; leave the reset value |
 
 Per-slot registers: base 0x1800 + 0x80 * n for slot n (n = 0, 1, 2 on Midgard; JS_PRESENT says which exist).
 
@@ -127,7 +134,7 @@ Per-slot registers: base 0x1800 + 0x80 * n for slot n (n = 0, 1, 2 on Midgard; J
 | +0x10 | 0x1810 | 0x1890 | 0x1910 | JS_AFFINITY_LO | RO | Shader core mask of the current chain; low |
 | +0x14 | 0x1814 | 0x1894 | 0x1914 | JS_AFFINITY_HI | RO |  |
 | +0x18 | 0x1818 | 0x1898 | 0x1918 | JS_CONFIG | RO | Configuration of the current chain |
-| +0x1C | 0x181C | 0x189C | 0x191C | JS_XAFFINITY | RO | Extended affinity of the current chain (v5) |
+| +0x1C | 0x181C | 0x189C | 0x191C | JS_XAFFINITY | RO | Extended affinity of the current chain (parts with the XAFFINITY feature: v5; fields below) |
 | +0x20 | 0x1820 | 0x18A0 | 0x1920 | JS_COMMAND | WO | Command for the current chain (stop commands) |
 | +0x24 | 0x1824 | 0x18A4 | 0x1924 | JS_STATUS | RO | Exception code of the current/last chain (exception table) |
 | +0x40 | 0x1840 | 0x18C0 | 0x1940 | JS_HEAD_NEXT_LO | RW | GPU VA of the first job of the next chain; low |
@@ -135,6 +142,7 @@ Per-slot registers: base 0x1800 + 0x80 * n for slot n (n = 0, 1, 2 on Midgard; J
 | +0x50 | 0x1850 | 0x18D0 | 0x1950 | JS_AFFINITY_NEXT_LO | RW | Shader core mask for the next chain; low |
 | +0x54 | 0x1854 | 0x18D4 | 0x1954 | JS_AFFINITY_NEXT_HI | RW |  |
 | +0x58 | 0x1858 | 0x18D8 | 0x1958 | JS_CONFIG_NEXT | RW | Configuration for the next chain |
+| +0x5C | 0x185C | 0x18DC | 0x195C | JS_XAFFINITY_NEXT | RW | Extended affinity for the next chain (kbase; Bifrost kbase lists it at the same offset). Neither kbase r18p0 nor panfrost writes it |
 | +0x60 | 0x1860 | 0x18E0 | 0x1960 | JS_COMMAND_NEXT | RW | Write START to queue the NEXT chain; reads non-zero while queued |
 | +0x70 | 0x1870 | 0x18F0 | 0x1970 | JS_FLUSH_ID_NEXT | RW | Flush ID for flush reduction (not on Midgard) |
 
@@ -156,14 +164,14 @@ have up to 8, typically 4 or 8).
 | +0x04 | 0x2404 | 0x2444 | 0x2484 | 0x24C4 | AS_TRANSTAB_HI | RW |  |
 | +0x08 | 0x2408 | 0x2448 | 0x2488 | 0x24C8 | AS_MEMATTR_LO | RW | Eight 8-bit memory attribute entries, selected by the PTE AttrIndx; low |
 | +0x0C | 0x240C | 0x244C | 0x248C | 0x24CC | AS_MEMATTR_HI | RW |  |
-| +0x10 | 0x2410 | 0x2450 | 0x2490 | 0x24D0 | AS_LOCKADDR_LO | RW | Lock region: base address | log2(size)-1 in bits [5:0]; low |
+| +0x10 | 0x2410 | 0x2450 | 0x2490 | 0x24D0 | AS_LOCKADDR_LO | RW | Lock region: base address OR (log2(size) - 1) in bits [5:0]; low |
 | +0x14 | 0x2414 | 0x2454 | 0x2494 | 0x24D4 | AS_LOCKADDR_HI | RW |  |
 | +0x18 | 0x2418 | 0x2458 | 0x2498 | 0x24D8 | AS_COMMAND | WO | Address space command (AS command table) |
 | +0x1C | 0x241C | 0x245C | 0x249C | 0x24DC | AS_FAULTSTATUS | RO | Fault status (fields below) |
 | +0x20 | 0x2420 | 0x2460 | 0x24A0 | 0x24E0 | AS_FAULTADDRESS_LO | RO | Faulting GPU VA, low |
 | +0x24 | 0x2424 | 0x2464 | 0x24A4 | 0x24E4 | AS_FAULTADDRESS_HI | RO |  |
 | +0x28 | 0x2428 | 0x2468 | 0x24A8 | 0x24E8 | AS_STATUS | RO | Bit 0 AS_ACTIVE: a command is still executing |
-| +0x30 | 0x2430 | 0x2470 | 0x24B0 | 0x24F0 | AS_TRANSCFG_LO | RW | Bifrost only (AArch64 format select); Midgard has no such register (unverified: the reference driver writes 0 there) |
+| +0x30 | 0x2430 | 0x2470 | 0x24B0 | 0x24F0 | AS_TRANSCFG_LO | RW | Only on parts with the AArch64 MMU feature (Bifrost and later; no Midgard part has it). kbase r18p0 writes it only on such parts; panfrost writes 0 on every part. Do not write it on Midgard (no source says whether the offset is decoded there) |
 | +0x34 | 0x2434 | 0x2474 | 0x24B4 | 0x24F4 | AS_TRANSCFG_HI | RW | Bifrost only |
 | +0x38 | 0x2438 | 0x2478 | 0x24B8 | 0x24F8 | AS_FAULTEXTRA_LO | RO | Bifrost only |
 | +0x3C | 0x243C | 0x247C | 0x24BC | 0x24FC | AS_FAULTEXTRA_HI | RO | Bifrost only |
@@ -182,7 +190,8 @@ have up to 8, typically 4 or 8).
 Products are matched by comparing PRODUCT_ID against the table; if PRODUCT_ID has any bit of 0xF000 set, compare
 only the bits in 0xF00F (Bifrost-style ids). The revision key used for erratum lookup is bits [15:0]: walking the
 model's revision entries in order, an exact match wins at once; otherwise the last entry equal to the key with its
-status nibble cleared is used (main document, 1.2).
+status nibble cleared is used (main document, 1.2). That is mainline's rule; Arm's kbase requires an exact match of the
+whole GPU_ID against its own revision table ([MaliMidgard.Errata.md](MaliMidgard.Errata.md)).
 
 ### GPU interrupt bits (GPU_IRQ_RAWSTAT/CLEAR/MASK/STATUS)
 
@@ -211,6 +220,44 @@ All-bits mask used to clear everything: 0x00030781.
 | 0x06 | CYCLE_COUNT_STOP | Stop CYCLE_COUNT |
 | 0x07 | CLEAN_CACHES | Write back dirty L2 lines; raises CLEAN_CACHES_COMPLETED |
 | 0x08 | CLEAN_INV_CACHES | Write back and invalidate the L2; raises CLEAN_CACHES_COMPLETED |
+| 0x09 | SET_PROTECTED_MODE | Enter protected mode (kbase; only on parts with the protected-mode feature, which no Midgard part in kbase r18p0 has) |
+
+CYCLE_COUNT_START starts both the cycle counter and the propagation of the system timestamp; TIMESTAMP_LO/HI only
+advance while a CYCLE_COUNT_START is in force (kbase reference counts its own users and issues CYCLE_COUNT_STOP when the
+last one leaves).
+
+### GPU_STATUS (0x0034)
+
+| Bit | Field | Meaning |
+|---|---|---|
+| 0 | GPU_ACTIVE | Panfrost name; the GPU is executing |
+| 2 | PRFCNT_ACTIVE | Performance counters are enabled or a dump is in progress (kbase) |
+| 6 | CYCLE_COUNT_ACTIVE | The cycle counter runs (Bifrost kbase only; the Midgard kbase does not define it) |
+| 7 | PROTECTED_MODE_ACTIVE | The GPU is in protected mode (kbase) |
+| 8 | GPU_DBG_ENABLED | The DBGEN input is high (Bifrost kbase only) |
+
+kbase does not poll bit 2 (it waits for PRFCNT_SAMPLE_COMPLETED); it reads bit 7 only on protected-mode parts. The other bits are not described by any source.
+
+### TEXTURE_FEATURES_0..2 (0x00B0-0x00B8)
+
+One bit per Format enum value (main document, section 11): TEXTURE_FEATURES_k bit n set means format 32k + n can be
+sampled. kbase only passes the three words to user space; Mesa's panfrost Midgard path does not read them.
+
+### JSn_FEATURES (0x00C0 + 4n)
+
+| Bit | Job type accepted |
+|---|---|
+| 1 | NULL |
+| 2 | SET_VALUE (write value) |
+| 3 | CACHE_FLUSH |
+| 4 | COMPUTE |
+| 5 | VERTEX |
+| 6 | GEOMETRY |
+| 7 | TILER |
+| 8 | FUSED |
+| 9 | FRAGMENT |
+
+Bit numbers equal the job type codes of the job header (kbase `JS_FEATURE_*`). Bit 0 is not described.
 
 ### GPU_FAULT_STATUS (0x003C) and AS_FAULTSTATUS (AS + 0x1C)
 
@@ -219,33 +266,52 @@ All-bits mask used to clear everything: 0x00030781.
 | [7:0] | EXCEPTION_TYPE | Exception code (table below) |
 | [9:8] | ACCESS_TYPE | 0 atomic (or unknown on older parts), 1 execute, 2 read, 3 write |
 | 10 | DECODER_FAULT | 1 = fault raised by the address decoder, 0 = by the slave (AS_FAULTSTATUS) |
-| [31:16] | SOURCE_ID | Internal id of the requesting unit (encoding unverified) |
+| [31:16] | SOURCE_ID | Internal id of the requesting unit |
+
+The exception code's bits [5:3] give the MMU fault subclass (kbase): 0 translation, 1 permission, 2 translation-table bus
+fault, 3 access flag, 4 address size, 5 memory attributes; bits [2:0] then give the table level. SOURCE_ID values are not
+listed by any source. kbase uses one value: in the exception status word of a job header (word 0, bits [31:16]) source id
+0x03 identifies the unit that reads the polygon list, which it uses to recognise errata 11020 and 11024 (main document, section 16).
 
 ### PRFCNT_CONFIG (0x0068)
 
 | Bits | Field | Meaning |
 |---|---|---|
-| [3:0] | MODE | 0 off, 1 manual (dump on PRFCNT_SAMPLE), 2 tile (dump per tile; unverified use) |
+| [3:0] | MODE | 0 off; 1 manual (counters written out only on PRFCNT_SAMPLE); 2 tile (counters written out each time a tile finishes rendering, kbase). No driver uses mode 2 |
 | [7:4] | AS | Address space used to translate PRFCNT_BASE |
 | [9:8] | SETSEL | Counter set select (Bifrost; write 0 on Midgard) |
 
 ### THREAD_FEATURES (0x00AC)
 
+The two sources disagree on this register.
+
+kbase (Arm's driver for Midgard and Bifrost job-manager parts, `mali_kbase_gpuprops.c`):
+
 | Bits | Field | Meaning |
 |---|---|---|
-| [15:0] | MAX_REGISTERS | Work registers per core (0 = use 4 x THREAD_MAX_THREADS) |
-| [23:16] | IMPLEMENTATION_TECHNOLOGY | Not used (unverified) |
-| [31:24] | MAX_TASK_QUEUE | Tasks per core (treat 0 as 1) |
+| [15:0] | MAX_REGISTERS | Work registers per core; kbase uses 1024 (0x400) if the field reads 0 |
+| [23:16] | MAX_TASK_QUEUE | Tasks per core; kbase uses 4 if 0 |
+| [29:24] | MAX_THREAD_GROUP_SPLIT | Thread-group split levels; kbase uses 10 if 0 |
+| [31:30] | IMPLEMENTATION_TECHNOLOGY | 0 not specified, 1 silicon, 2 FPGA, 3 Arm software model |
+
+Mesa panfrost (`panfrost_kmod` property query, `pan_props.c`) takes the tasks-per-core count from bits [31:24], which is
+the layout of the later CSF parts, and uses the same value for its thread-local storage sizing (main document, 15.1). A Midgard driver should follow kbase,
+which is the layout of the register on job-manager parts. When the register reads 0, kbase uses its three defaults above and Mesa
+assumes four registers per thread (registers per core = 4 x threads per core) on v4 and v5; when THREAD_MAX_THREADS,
+THREAD_MAX_WORKGROUP_SIZE or THREAD_MAX_BARRIER_SIZE reads 0, kbase uses 256 for it.
 
 ### L2_FEATURES / TILER_FEATURES / MEM_FEATURES / MMU_FEATURES
 
 | Register | Bits | Meaning |
 |---|---|---|
-| L2_FEATURES | [27:24] | log2(external bus width in bits); other fields (line size, associativity, size) not decoded (unverified) |
-| TILER_FEATURES | [4:0] | log2(bin size in bytes) (default 9, 512 bytes) |
+| L2_FEATURES | [7:0] | log2(cache line size in bytes) (kbase) |
+| L2_FEATURES | [15:8] | Associativity (kbase) |
+| L2_FEATURES | [23:16] | log2(cache size in bytes) (kbase) |
+| L2_FEATURES | [31:24] | log2(external bus width in bits) (kbase; Mesa `pan_props.c` reads [27:24], which gives the same value for widths up to 2^15) |
+| TILER_FEATURES | [5:0] | log2(bin size in bytes) (kbase, 6 bits; Mesa masks 5 bits; Mesa's comment gives 9, 512 bytes, as the old default) |
 | TILER_FEATURES | [11:8] | Maximum active hierarchy levels (default 8) |
-| MEM_FEATURES | 0 | Core groups are coherent through the L2 |
-| MEM_FEATURES | [11:8] | Number of L2 slices minus 1 |
+| MEM_FEATURES | 0 | GROUPS_L2_COHERENT: the shader cores that share an L2 slice are coherent with each other through it, so a coherent group is the set of cores of one L2 slice (L2_PRESENT bits mark where each group starts); when 0, kbase treats every shader core as a coherent group of its own (kbase `mali_kbase_gpuprops.c`) |
+| MEM_FEATURES | [11:8] | Number of L2 slices minus 1 (field added with the T760; earlier parts read 0, one slice) |
 | MMU_FEATURES | [7:0] | Virtual address bits (input to the MMU) |
 | MMU_FEATURES | [15:8] | Physical address bits (output; use as the DMA mask) |
 
@@ -258,18 +324,26 @@ All-bits mask used to clear everything: 0x00030781.
 | 2 | JOB_THROTTLE_ENABLE | Enable job throttling |
 | [8:3] | JOB_THROTTLE_LIMIT | Throttle limit, maximum 0x3F. T860 and T880 with revision >= r2p0 need the register written as 0x3F << 3 (limit 0x3F, throttling bit left clear) |
 | [3:2] | FORCE_COHERENCY_FEATURES | Bifrost G71 only (overlaps bits 2-3 above); not for Midgard |
-| [21:16] | IDVS_GROUP_SIZE | Bifrost IDVS group size (default 0xF); not for Midgard |
+| [21:16] | IDVS_GROUP_SIZE | Bifrost IDVS group size; not for Midgard |
+
+kbase writes JM_CONFIG after every reset. On T860 and T880 at r2p0 or later it builds the value from a four-entry device
+tree property `jm_config` (timestamp override, clock gate override, throttle enable, throttle limit; each of the first three
+sets its bit when non-zero, the limit is clamped to 63) and, without the property, uses 0, 0, 0, 63, which gives
+0x3F << 3 = 0x1F8. On every other Midgard part it writes back the value it read.
 
 ### SHADER_CONFIG (0x0F04)
 
+kbase computes SHADER_CONFIG from the rules below and writes it after every reset; if no rule applies it writes back
+the value it read.
+
 | Bit | Field | Set when |
 |---|---|---|
-| 3 | ALT_COUNTERS | Alternative counter set (not used) |
-| 4 | OVERRIDE_FWD_PIXEL_KILL | Not used by the reference driver |
+| 3 | ALT_COUNTERS | Select the secondary hardware counter set (kbase sets it only when built with the secondary counter set option, and only for Midgard-format GPU ids). The secondary set's counter names are not in any source |
+| 4 | OVERRIDE_FWD_PIXEL_KILL | Never set by kbase or panfrost; its effect is not described |
 | 6 | SDC_DISABLE_OQ_DISCARD | Erratum 10327 |
-| 16 | LS_PAUSEBUFFER_DISABLE / LS_ALLOW_ATTR_TYPES | Errata 8443 or 11035 (pause-buffer meaning); also set for any product up to 0x880 when GPUCORE_1619 is absent (attribute-type meaning). The same bit carries both names |
+| 16 | LS_PAUSEBUFFER_DISABLE / LS_ALLOW_ATTR_TYPES | Errata 8443 or 11035 (pause-buffer meaning); also set for product ids 0x750 to 0x880 (T760 to T880) when GPUCORE_1619 is absent (attribute-type meaning). The same bit carries both names |
 | 17 | TLS_HASH_ENABLE | Bifrost TLS hashing feature only |
-| 18 | LS_ATTR_CHECK_DISABLE | Product id below 0x750 when GPUCORE_1619 is absent |
+| 18 | LS_ATTR_CHECK_DISABLE | Product id below 0x750, or the T600 id 0x6956 (T600, T620, T720), when GPUCORE_1619 is absent |
 | 25 | ENABLE_TEXGRD_FLAGS | Erratum 10797 |
 | 29 | VAR_ALGORITHM | Bifrost erratum TTRX_2968 only |
 
@@ -283,11 +357,14 @@ All-bits mask used to clear everything: 0x00030781.
 
 | Bits | Field | Meaning |
 |---|---|---|
-| 23 | ALLOW_SNOOP_DISPARITY | Implementation specific |
-| [25:24] | LIMIT_EXTERNAL_READS | 0 no limit, 1 one eighth, 2 one quarter, 3 one half of outstanding reads |
-| [27:26] | LIMIT_EXTERNAL_WRITES | Same encoding for writes |
+| 23 | ALLOW_SNOOP_DISPARITY | kbase sets it when the GPU is connected with full ACE coherency; its effect is not described |
+| [25:24] | LIMIT_EXTERNAL_READS | Limit on AXI read IDs: 0 all 32 IDs (5 ID bits, no limit), 1 four IDs (one eighth), 2 eight IDs (one quarter), 3 sixteen IDs (one half) |
+| [27:26] | LIMIT_EXTERNAL_WRITES | Same encoding for AXI write IDs |
 
-The reference driver does not write L2_MMU_CONFIG on Midgard; leave the reset value.
+Panfrost does not write L2_MMU_CONFIG on Midgard. kbase reads it, replaces both limit fields with the platform's limits
+(default 0, no limit), sets ALLOW_SNOOP_DISPARITY when ACE coherency is in use, and writes it back after every reset
+(`backend/gpu/mali_kbase_pm_driver.c`, `mali_kbase_config_defaults.h`). With the defaults on a non-coherent system this
+only clears the two limit fields, so leaving the reset value is equivalent unless the platform firmware set a limit.
 
 ### JOB_IRQ_* (0x1000-0x100C) and JOB_IRQ_JS_STATE (0x1010)
 
@@ -296,10 +373,22 @@ The reference driver does not write L2_MMU_CONFIG on Midgard; leave the reset va
 | [15:0] | Bit j: slot j completed a chain (DONE) |
 | [31:16] | Bit 16+j: slot j stopped with an exception; JS_STATUS holds the code (FAILED) |
 
-Enable mask for three slots: 0x00070007. JOB_IRQ_JS_STATE has the same layout; when both bit j and bit 16+j read 0,
-slot j has neither a running nor a queued chain. Which of the two bits stands for the current and which for the
-queued chain is not stated by the reference (unverified). The snapshot is refreshed for exactly the bits written
-to JOB_IRQ_CLEAR.
+Enable mask for three slots: 0x00070007. JOB_IRQ_JS_STATE has the same layout: bit j set means slot j's current
+chain is still active, bit 16+j set means slot j's NEXT registers still hold a queued chain (kbase). When both read 0
+the slot has neither a running nor a queued chain. kbase reads the register right after writing JOB_IRQ_CLEAR for the slot's
+bits and relies on that write updating the snapshot atomically. kbase counts finished chains on slot j as (chains it submitted) minus bit j minus bit 16+j.
+
+### JS_XAFFINITY / JS_XAFFINITY_NEXT (slot + 0x1C / + 0x5C)
+
+| Bit | Field | Meaning |
+|---|---|---|
+| 0 | XAFFINITY_ENABLE | Use the extended affinity fields below |
+| 8 | TILER_ENABLE | The chain may use the tiler |
+| 16 | CACHE_ENABLE | The chain may use the L2 |
+
+Only on parts with the XAFFINITY feature (T760 and later Midgard). kbase never writes these registers; on such parts the
+tiler is enabled by default, so a tiler-only chain may be started with JS_AFFINITY_NEXT = 0. Without the feature a
+chain that uses the tiler must include shader core 0 in its affinity (kbase `mali_kbase_js_affinity.c`).
 
 ### JS_CONFIG / JS_CONFIG_NEXT (slot + 0x18 / + 0x58)
 
@@ -311,8 +400,8 @@ to JOB_IRQ_CLEAR.
 | 11 | JOB_CHAIN_FLAG | Tag that lets SOFT_STOP_n/HARD_STOP_n pick the chain (v5 job-chain disambiguation) |
 | [13:12] | END_FLUSH | Cache maintenance after the chain: 0 none, 1 clean, 3 clean and invalidate |
 | 14 | ENABLE_FLUSH_REDUCTION | Bifrost only |
-| 15 | DISABLE_DESCRIPTOR_WR_BK | Do not write status back into job headers (not used) |
-| [23:16] | THREAD_PRIORITY | Shader thread priority; the reference driver uses 8 (field width unverified) |
+| 15 | DISABLE_DESCRIPTOR_WR_BK | Do not write status back into job headers; kbase sets it only for chains run in protected mode |
+| [23:16] | THREAD_PRIORITY | Shader thread priority, starting at bit 16. kbase writes 8 and calls it medium priority; panfrost also writes 8. No source gives the field's width or the meaning of other values; the table shows the bits up to the next defined field |
 
 ### JS_COMMAND / JS_COMMAND_NEXT (slot + 0x20 / + 0x60)
 
@@ -344,7 +433,7 @@ Commands 4-7 exist only on parts with job-chain disambiguation (v5: T760 and lat
 
 | Bits | Field | Meaning |
 |---|---|---|
-| [1:0] | ADRMODE | 0 unmapped (unverified), 2 identity, 3 translate through tables |
+| [1:0] | ADRMODE | 0 unmapped (every access faults; kbase disables an address space by writing TRANSTAB with this mode), 2 identity, 3 translate through tables. 1 is not defined |
 | 2 | READ_INNER | Table walks are inner-cacheable reads (always set) |
 | 4 | SHARE_OUTER | Table walks are outer-shareable (set when the walk is IO-coherent) |
 | [63:12] | BASE | Physical address of the level-0 table (4 KiB aligned) |
@@ -354,6 +443,10 @@ Commands 4-7 exist only on parts with job-chain disambiguation (v5: T760 and lat
 Eight 8-bit entries; entry i is bits [8i+7:8i] and is selected by PTE AttrIndx = i. The encodings used on Midgard
 (Mali LPAE format) are:
 
+The two drivers program different values.
+
+Mainline Linux (panfrost through `io-pgtable-arm` ARM_MALI_LPAE format):
+
 | Entry | Value | Use |
 |---|---|---|
 | 0 | 0x88 | Implementation-defined caching policy; used for "non-cacheable" mappings (Mali has no true non-cacheable type) |
@@ -361,8 +454,30 @@ Eight 8-bit entries; entry i is bits [8i+7:8i] and is selected by PTE AttrIndx =
 | 2 | 0x88 | Same as entry 0; reserved for device mappings, which a GPU driver never needs |
 | 3-7 | 0x00 | Unused |
 
-Full register value: 0x0000000000888D88. The bit meaning of each byte follows the Mali LPAE scheme (unverified:
-only these three values are known to work).
+Full register value: 0x0000000000888D88.
+
+kbase r18p0 in LPAE mode (`mali_midg_regmap.h`, `mali_kbase_mmu_mode_lpae.c`):
+
+| Entry | Value | kbase name | Use in kbase |
+|---|---|---|---|
+| 0 | 0x48 | IMPL_DEF_CACHE_POLICY | Default index for allocations without a cache attribute |
+| 1 | 0x4F | FORCE_TO_CACHE_ALL | Not used for mappings |
+| 2 | 0x4D | WRITE_ALLOC | Normal GPU memory |
+| 3 | 0x88 | OUTER_IMPL_DEF | Default index when the GPU is ACE coherent |
+| 4 | 0x8D | OUTER_WA | Coherent memory shared with the CPU over ACE |
+| 5-7 | 0x00 | | Unused |
+
+Full register value: 0x0000008D884D4F48. In kbase's naming the low nibble chooses the policy (0x8 implementation
+defined, 0xD write-allocate, 0xF force cache all) and the high nibble 0x4 or 0x8 selects inner-only or outer attributes,
+with 0x88 and 0x8D the outer forms; no source decodes the individual bits further. The mainline driver uses only the
+outer forms 0x88 and 0x8D and works on every Midgard part it supports; kbase's choice of 0x4D for normal memory is
+equally valid on the same hardware. A new driver can follow mainline.
+
+LPAE page-table entries (kbase `mali_kbase_mmu_mode_lpae.c`, agreeing with `io-pgtable-arm`): bits [1:0] are 3 for a
+table entry at levels 0 to 2, 1 for a page at level 3 (kbase calls it ATE), 2 for an invalid entry; bits [4:2] the
+MEMATTR index, bit 6 read permission, bit 7 write permission, bits [9:8] shareability (2 inner and outer shareable,
+3 inner shareable), bit 10 access flag, bit 54 execute never. kbase maps only 4 KiB level-3 pages and never block
+entries.
 
 ### AS_LOCKADDR (AS + 0x10)
 
@@ -425,8 +540,10 @@ Codes up to 0x3F are status values; codes above 0x3F are faults.
 
 ## Hardware errata by model
 
-Issue numbers are Arm's internal identifiers. The "Meaning" column paraphrases the one-line description in the
-reference's errata list; "No workaround in the reference" means the driver lists the issue but does nothing for it.
+Issue numbers are Arm's internal identifiers. This table follows mainline Linux (`panfrost_issues.h`). The "Meaning"
+column paraphrases the one-line description in that list; "No workaround in the reference" means mainline lists the issue
+but does nothing for it. Arm's kbase implements workarounds for most of those (main document, section 16), and its own
+per-revision issue sets, which list more issues, are in [MaliMidgard.Errata.md](MaliMidgard.Errata.md).
 
 | Issue | Affected | Meaning | Workaround |
 |---|---|---|---|
@@ -472,7 +589,7 @@ reference's errata list; "No workaround in the reference" means the driver lists
 | T720 | all | 9435, 10649, 10797, 10883, 11056, TMIX_8438 |
 | T760 | r0p0 (0x0000), r0p1 (0x0010), r0p2 (0x0020), and 0x0021-0x002F | 9435, 10883, T76X_3953, TMIX_8438, 11020, 11024, T76X_3542 |
 | T760 | 0x0001-0x000F (r0p0 with a status) | same as r0p0 |
-| T760 | r0p1_50rel0: stored as 0x0010 like r0p1, so reached only by 0x0011-0x001F (r0p1 with a non-zero status); r0p3 (0x0030-0x003F) | 9435, 10883, T76X_3953, TMIX_8438, T76X_3542 |
+| T760 | r0p1_50rel0: stored as 0x0010 like r0p1, so reached only by 0x0011-0x001F (r0p1 with a non-zero status). Arm's kbase identifies r0p1_50rel0 as 0x0019 (status 9) exactly, and its r0p0-r0p3 parts all have status 1; r0p3 (0x0030-0x003F) | 9435, 10883, T76X_3953, TMIX_8438, T76X_3542 |
 | T760 | others | 9435, 10883, T76X_3953, TMIX_8438 |
 | T820, T830, T860, T880 | all | 9435, 10883, T76X_3953, TMIX_8438 |
 

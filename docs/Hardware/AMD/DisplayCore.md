@@ -13,10 +13,17 @@ Companions:
 - [DisplayCore.RegistersDcn31.md](DisplayCore.RegistersDcn31.md): DCN 3.1.2/3.1.3, 3.1.4, 3.1.5, 3.1.6.
 - [DisplayCore.RegistersDcn32Dcn35.md](DisplayCore.RegistersDcn32Dcn35.md): DCN 3.2, 3.2.1, 3.5, 3.5.1, 3.6.
 - [DisplayCore.RegistersDcn4x.md](DisplayCore.RegistersDcn4x.md): DCN 4.0.1, 4.2, 4.2.1.
+- [DisplayCore.RegistersDcn60.md](DisplayCore.RegistersDcn60.md): DCN 6.0.
+- [DisplayCore.Dcn60.md](DisplayCore.Dcn60.md): DCN 6.0 (GC 13.0.1): resource pool, PMFW (DALSMC) clock interface,
+  initialisation, HUBBUB, HUBP, DPP, MPC/RMCM, OPTC, DSC, HDMI FRL, interrupts and DMUB differences from DCN 4.x.
+- [DisplayCore.Dml.md](DisplayCore.Dml.md): the bandwidth model's latency, watermark (display and writeback),
+  latency-hiding and FAMS2 formulas, and their conversion to register and DMUB values.
 - [DisplayCore.DmubInterface.md](DisplayCore.DmubInterface.md): every structure, union and enumeration of the DMUB
   command interface with byte offsets.
 - [DisplayCore.Tables.md](DisplayCore.Tables.md): pipe counts per chip, scaler filter coefficients, interrupt source
   IDs, SMU display messages, video-optimised pixel rates, HDMI audio N/CTS.
+- [DisplayCore.Sequences.md](DisplayCore.Sequences.md): step-by-step sequences for 128b/132b DP and HDMI FRL, display
+  writeback, the DCN 3+ colour LUTs, PSR/Replay/IPS, FAMS/SubVP, USB4 DPIA and the DCE PLL divider search.
 
 Related documents: [AtomBios.md](AtomBios.md) (the VBIOS command tables that DCE uses for PLLs, transmitters and CRTC
 timing, and that DCN still uses for transmitters), [FirmwarePspSmu.md](FirmwarePspSmu.md) (SMU and PSP mailboxes, the
@@ -44,7 +51,8 @@ This document covers the display IP that the Linux `amdgpu` display driver ("DC"
 | Newer APUs | DCN 3.5 (GC 11.5.0), 3.5.1, 3.6 (GC 11.5.x, some revisions), DCN 4.2 (GC 11.5.4), DCN 4.2.1 ("4.2B") | Ryzen AI APUs |
 | Navi 4x | DCN 4.0.1 (GC 12.0.x) | RX 9000 |
 
-DCN 6.0 (GC 13.0.1) exists in the driver tree but is outside this document beyond its mentions in tables.
+DCN 6.0 (GC 13.0.1) is described in [DisplayCore.Dcn60.md](DisplayCore.Dcn60.md) (registers in
+[DisplayCore.RegistersDcn60.md](DisplayCore.RegistersDcn60.md)).
 
 ### 1.1 Identifying the version
 
@@ -79,7 +87,7 @@ revision ID (`external_rev_id` from the GPU's ASIC information). The mapping:
 | GC_10_3_6 (149) | any | DCN 3.1.5 |
 | GC_10_3_7 (151) | any | DCN 3.1.6 |
 | GC_11_0_0 (145) | revision 0x10..0x1F (GC 11.0.2) | DCN 3.2.1 |
-| GC_11_0_0 (145) | other (the fallback maps GC 11.0.3, revision 0x20.., to 3.2; IP discovery reports 3.2.1 for it (unverified)) | DCN 3.2 |
+| GC_11_0_0 (145) | other, including GC 11.0.3 (Navi 32, revision 0x20..) | DCN 3.2 |
 | GC_11_0_1 (148) | any | DCN 3.1.4 |
 | GC_11_5_0 (150) | revision 0xC0..0xCF (GC 11.0.4 rule) | DCN 3.5.1 |
 | GC_11_5_0 (150) | revision 0x50..0xBF | DCN 3.6 |
@@ -88,6 +96,16 @@ revision ID (`external_rev_id` from the GPU's ASIC information). The mapping:
 | GC_11_5_4 (154) | any | DCN 4.2 |
 | GC_12_0_0 (152) | revision 0x40..0xFE (GC 12.0.1 from 0x40, GC 12.0.0 from 0x50) | DCN 4.0.1 |
 | GC_13_0_1 (153) | any | DCN 6.0 |
+
+GC 11.0.3 (Navi 32) runs the DCN 3.2 code paths: the DCN 3.2 resource constructor has GC 11.0.3 branches (SDP
+interface request limit of 16 words per UMC when the VBIOS gives 0; MALL channel count 16, of which 8 are available),
+as do the DCN 3.2 HUBBUB code and the DCN 3.2 clock manager (hard-minimum status is used from PMFW 0x503900 on GC
+11.0.3, against 0x4E6A00 on GC 11.0.0 and 0x524E00 on GC 11.0.2). The version number that the IP discovery table
+itself carries for the GC 11.0.3 display block is not in any source (the table is read from the chip; no GC 11.0.3
+discovery binary is in linux-firmware). It can be narrowed: the IP discovery code adds the display block only for the
+DCE_HWIP versions it lists, whose only 3.2 entries are 3.2.0 and 3.2.1, and the DMUB firmware is chosen by that
+version alone (3.2.0 loads `dcn_3_2_0_dmcub.bin`, 3.2.1 loads `dcn_3_2_1_dmcub.bin`, and linux-firmware has no other
+DCN 3.2 image), so a supported Navi 32 reports 3.2.0 or 3.2.1. Which of the two is section 19's hardware test.
 
 The PCI IDs of every GPU are listed in [AmdgpuCore.PciIds.md](AmdgpuCore.PciIds.md).
 
@@ -138,9 +156,28 @@ Everything here was taken from these trees (read-only):
     formats), `src/dmub_srv.c` (region layout, firmware load, ring), `src/dmub_dcn*.c` (DMCUB register procedures per
     version), `dmub_srv.h`.
   - `display/amdgpu_dm/` (glue: firmware names, DMUB bring-up, IRQ registration, atomic modeset order).
+  - For the sequences companion: `dc/hpo/dcn30/`, `dcn31/`, `dcn401/`, `dc/link/protocols/link_hdmi_frl.c`,
+    `link_dp_dpia*.c`, `link_dp_training_dpia.c`, `link_dp_panel_replay.c`, `link_edp_panel_control.c`,
+    `dc/link/hwss/link_hwss_hpo_*.c`, `link_hwss_dpia.c`, `dc/dwb/`, `dc/mmhubbub/`, `dc/dcn30/dcn30_mmhubbub.c`,
+    `dc/dcn30/dcn30_cm_common.c`, `dc/dce/dmub_psr.c`, `dmub_replay.c`, `dce_clock_source.c`, `dc/dc_dmub_srv.c`
+    (file list per section in [DisplayCore.Sequences.md](DisplayCore.Sequences.md) section 9).
+  - For DCN 6.0: `dc/resource/dcn60/`, `dc/clk_mgr/dcn60/` (`dcn60_clk_mgr.c`, `dcn60_clk_mgr_smu_msg.c`,
+    `dcn60_smu_driver_if.h`, `dalsmc.h`), `dc/*/dcn60/` (DCCG, DIO, DPP, DSC, HPO, HUBBUB, HUBP, MPC, OPP, OPTC, IRQ),
+    `dc/hwss/dcn60/`, `dc/soc_and_ip_translator/dcn60/`, `dmub/src/dmub_dcn60.c`, `include/asic_reg/dcn/dcn_6_0_0_*.h`
+    (file list in [DisplayCore.Dcn60.md](DisplayCore.Dcn60.md) section 20).
+  - For the bandwidth-model companion: `dc/dml/dcn2*/`, `dcn3*/` (DML1), `dc/dml2_0/display_mode_core.c` (DML2),
+    `dc/dml2_0/dml21/` (DML2.1 core, PMO, bounding boxes), `dc/dml2_wrapper/` (with `dml21_wrapper/`),
+    `dc/soc_and_ip_translator/`, `dc/mmhubbub/dcn401/` (file list in [DisplayCore.Dml.md](DisplayCore.Dml.md)
+    section 13).
   - `include/asic_reg/dce/*.h`, `include/asic_reg/dcn/*.h` (register offsets and fields), `include/*_ip_offset.h`
     (segment bases), `include/ivsrcid/` (interrupt source IDs), `include/dal_asic_id.h`, `amdgpu/amdgpu_ucode.h`
     (firmware headers).
+- Linux 7.4-rc7 `drivers/gpu/drm/radeon/nid.h` and `radeon_dp_auxch.c` (the AUX interrupt-control bit layout of the
+  older radeon driver, used for section 14).
+- AMD register reference guides published on x.org (`docs/AMD/old/`): RV630 Register Reference Guide (42589, rev
+  1.01o), M76 Register Reference Guide (42590, rev 1.01o) and M56 Register Reference Guide (RRG-216M56-03oOEM), for the
+  `D1CRTC_CONTROL.D1CRTC_DISABLE_POINT_CNTL` encoding (section 5.2) and the `DC_I2C_INTERRUPT_CONTROL` bit meanings
+  (section 14). These describe R6xx-era display blocks; where they are applied to DCN fields the text says so.
 - Mesa 27.0.0-devel, commit 3a97c266: `src/amd/common/ac_surface.c` (which DCC and tiling layouts the display engine
   can scan out). Mesa contains no display engine programming.
 
@@ -261,7 +298,7 @@ identical from DCN 2.0 to 4.x).
 | `OTG_V_TOTAL`, `_MIN`, `_MAX`, `_MID` | vertical total - 1 (lines, per field when interlaced); MIN/MAX bound DRR, MID for the mid-frame step. |
 | `OTG_V_BLANK_START_END`, `OTG_V_SYNC_A`, `OTG_V_SYNC_A_CNTL` | as horizontal, in lines; `OTG_V_SYNC_MODE` = 1 for HDMI FRL with DSC (DCN 3.x). |
 | `OTG_V_TOTAL_CONTROL` | `OTG_V_TOTAL_MIN_SEL`, `OTG_V_TOTAL_MAX_SEL` (1 = DRR active), `OTG_FORCE_LOCK_ON_EVENT`, `OTG_SET_V_TOTAL_MIN_MASK` (event mask that ends a stretched frame), `OTG_VTOTAL_MID_REPLACING_MAX_EN`, `OTG_VTOTAL_MID_FRAME_NUM`. |
-| `OTG_CONTROL` | `OTG_MASTER_EN[0]`, `OTG_DISABLE_POINT_CNTL[9:8]` (where the OTG stops after `OTG_MASTER_EN` is cleared: 0 = at once, 3 = memory requests stop and the OTG stops at the end of the first line of the vertical blank; written 3 with the enable bit on DCN 1.0 to 3.0.x and 2 on DCN 3.1 and later; the meaning of 2 is not stated in the sources (unverified)), `OTG_START_POINT_CNTL[12]` (1 for DP/eDP), `OTG_FIELD_NUMBER_CNTL[13]`, `OTG_FIELD_NUMBER_POLARITY[14]`, `OTG_CURRENT_MASTER_EN_STATE[16]` (read), `OTG_OUT_MUX[21:20]`, `OTG_DISP_READ_REQUEST_DISABLE[24]` (DCN 2.0, 2.0.1 and 2.1 only). |
+| `OTG_CONTROL` | `OTG_MASTER_EN[0]`, `OTG_DISABLE_POINT_CNTL[9:8]` (where the OTG stops after `OTG_MASTER_EN` is cleared. The AMD RV630, M76 and M56 register guides define the same field of `D1CRTC_CONTROL` as 0 = at once, 1 = at the end of the current line (reset value), 2 = reserved, 3 = at the end of the first line of the vertical blank; the DCN driver writes 3 with the enable bit on DCN 1.0 to 3.0.x and 2 on DCN 3.1, 3.1.4, 3.2, 3.5 and 4.0.1. What 2 means on DCN 3.1+ is in no source; section 19 lists it as a hardware test), `OTG_START_POINT_CNTL[12]` (1 for DP/eDP), `OTG_FIELD_NUMBER_CNTL[13]`, `OTG_FIELD_NUMBER_POLARITY[14]`, `OTG_CURRENT_MASTER_EN_STATE[16]` (read), `OTG_OUT_MUX[21:20]`, `OTG_DISP_READ_REQUEST_DISABLE[24]` (DCN 2.0, 2.0.1 and 2.1 only). |
 | `OTG_INTERLACE_CONTROL` | `OTG_INTERLACE_ENABLE`. |
 | `OTG_BLANK_CONTROL` | `OTG_BLANK_DATA_EN` (output black), `OTG_BLANK_DE_MODE` = 0, `OTG_CURRENT_BLANK_STATE` (read). |
 | `OTG_BLACK_COLOR` | `OTG_BLACK_COLOR_B_CB`, `_G_Y`, `_R_CR` (10-bit, the colour shown while blanked). |
@@ -603,9 +640,11 @@ image into their windows, and zero the mailbox, trace buffer, firmware-state and
    without the -1). Program REGION5: `DMCUB_REGION5_OFFSET`/`_OFFSET_HIGH` = trace-buffer address,
    `DMCUB_REGION5_TOP_ADDRESS` {top = size - 1, `DMCUB_REGION5_ENABLE` = 1}. DCN 3.5 and later also program REGION6
    for the shared state the same way: `DMCUB_REGION6_OFFSET`/`_OFFSET_HIGH` = shared-state address,
-   `DMCUB_REGION6_TOP_ADDRESS` {top = size - 1, `DMCUB_REGION6_ENABLE` = 1} (the driver source defines 0xC0000000 as the
-   REGION6 base, by analogy with REGION5 at 0xA0000000, but never uses the constant (unverified that the firmware
-   address is 0xC0000000)).
+   `DMCUB_REGION6_TOP_ADDRESS` {top = size - 1, `DMCUB_REGION6_ENABLE` = 1}. REGION5 and REGION6 have no base-address
+   register: `_OFFSET` [31:8] (so the buffer is 256-byte aligned) and `_OFFSET_HIGH` [15:0] give the memory address and
+   `_TOP_ADDRESS` [28:0] the size - 1, so the address at which the firmware sees the region does not enter any write.
+   The driver keeps the constants 0xA0000000 (REGION5) and 0xC0000000 (REGION6) only for its own bookkeeping; the
+   firmware's view of REGION6 is not needed to program it.
 5. Mailboxes: `DMCUB_INBOX1_BASE_ADDRESS` = 0x64000000, `DMCUB_INBOX1_SIZE` = 8192; `DMCUB_OUTBOX1_BASE_ADDRESS` =
    0x64002000, `DMCUB_OUTBOX1_SIZE` = 8192; `DMCUB_OUTBOX0_BASE_ADDRESS` = 0xA0000010 (REGION5 + 16),
    `DMCUB_OUTBOX0_SIZE` = trace size - 16.
@@ -852,7 +891,8 @@ DCN 1.0 and 2.x DPP: input CSC (`CM_ICSC_*`), bias and scale, degamma (`CM_DGAM_
 curve), gamut remap (`CM_GAMUT_REMAP_*`, 3×4 S2.13), regamma (`CM_RGAM_*` RAM A/B), output CSC (`CM_OCSC_*`, DCN 1.0),
 and denormalisation. DCN 2.0 adds the MPC output gamma and output CSC. DCN 3.0 and later move regamma to the MPC (per
 MPCC "blend gamma" and output gamma), and add in the DPP a shaper LUT and a 3D LUT (17³ or 9³ entries, 10 or 12 bit)
-(the 3D LUT and shaper programming is summarised only; see section 19).
+(the DPP blend gamma, shaper and 3D LUT, the DCN 3.2+ MPC "MCM" copies of them, and the DCN 4.0.1 3D LUT fast load
+from memory are given register by register in [DisplayCore.Sequences.md](DisplayCore.Sequences.md) section 4).
 
 **Curve programming (PWL).** A transfer curve is programmed as a piecewise-linear table with exponentially spaced
 regions:
@@ -953,10 +993,11 @@ Outputs that are programmed into hardware:
 - DET and compressed buffer sizes (section 9.4).
 
 Versions: DCN 1.0 uses the "dcn_calcs" model, DCN 2.0 to 3.1 DML1 ("display_mode_lib" with per-version files), DCN
-3.2 to 3.6 DML1 (DCN 3.2 variant) or DML2, DCN 4.x DML2.1 with the bounding box from firmware. The DML formulas are
-thousands of lines of arithmetic and are not reproduced here (section 19); an implementation can start with
-conservative fixed values for one display (large DET, watermarks at their maximum, VSTARTUP near the vertical blank
-size) and refine.
+3.2 to 3.6 DML1 (DCN 3.2 variant) or DML2, DCN 4.x and 6.0 DML2.1 with the bounding box from firmware. The latency,
+watermark, latency-hiding and FAMS2 formulas and their register conversion are in
+[DisplayCore.Dml.md](DisplayCore.Dml.md); the rest of the model (prefetch, DET and swath sizing, clock selection) is
+not reproduced there. An implementation can start with conservative fixed values for one display (large DET,
+watermarks at their maximum, VSTARTUP near the vertical blank size) and refine.
 
 ## 12. Display
 
@@ -1161,7 +1202,9 @@ OPTC_UNDERFLOW_OCCURRED_STATUS` report that a pipe could not fetch in time (a ba
   `DSCRM_DSC_OPP_PIPE_SOURCE` = OPP}.
 - Enable: power the DSC on (section 15.3), program the config, `DSC_TOP_CONTROL.DSC_CLOCK_EN` = 1,
   `DSCRM_DSC_FORWARD_CONFIG` {FORWARD_EN = 1, OPP_PIPE_SOURCE = opp}. Also program the OTG DSC fields (12.2.4) and
-  the stream encoder's DSC/PPS packet (DP: PPS SDP through `DP_SEC_*`; HDMI FRL: EMP (unverified)). Disable:
+  the stream encoder's DSC/PPS packet (DP 8b/10b: PPS SDP through `DP_SEC_*`; DP 128b/132b: GSP slots 11 to 14; HDMI
+  FRL: a six-packet CVTEM extended metadata packet in HDMI generic slots 5 to 10, byte layout in
+  [DisplayCore.Sequences.md](DisplayCore.Sequences.md) section 2.6). Disable:
   FORWARD_EN = 0, then CLOCK_EN = 0. The forward-enable change is double buffered: wait
   `DSCRM_DSC_DOUBLE_BUFFER_REG_UPDATE_PENDING` = 0 (2 µs × 50000).
 - The sink is configured through DPCD (DP: 0x160 DSC enable, 0x60..0x6F capabilities) or SCDC/EDID (HDMI FRL).
@@ -1178,7 +1221,8 @@ OPTC_UNDERFLOW_OCCURRED_STATUS` report that a pipe could not fetch in time (a ba
    crystal / max_input .. crystal / min_input, clamped to 1 .. the `PLL_REF_DIV` mask; HDMI input range crystal/2 ..
    crystal), keep the VCO within its min/max, and accept the first result within tolerance max(1, adjusted clock ×
    error / 100000).
-3. Spread spectrum (DCE delta-sigma): computed from the VBIOS percentage and modulation: fb amount, fraction ×65536,
+3. Spread spectrum (DCE delta-sigma; full arithmetic and the divider search in
+   [DisplayCore.Sequences.md](DisplayCore.Sequences.md) section 8): computed from the VBIOS percentage and modulation: fb amount, fraction ×65536,
    step size ×65536 × 10; modulation time divided by 4 for centre spread, 2 for down spread. On DCE <= 11.0 disable
    spread spectrum before programming a non-DP PLL.
 4. Pixel clock resync for deep colour: `PIXCLK<n>_RESYNC_CNTL.DCCG_DEEP_COLOR_CNTL` (DCE) or
@@ -1416,16 +1460,23 @@ switch, TPS2_CDS) polled every 2.5 ms, limit (repeaters + 1) × 20 ms. Uses the 
 lowers the rate first, then the lane count (to the number of lanes that achieved CR); an EQ failure lowers the lane
 count first, then the rate (with the maximum lane count).
 
-### 12.13 HPO (128b/132b DP and HDMI FRL, DCN 3.1+)
+### 12.13 HPO (HDMI FRL from DCN 3.0, 128b/132b DP from DCN 3.1)
+
+Which parts have which HPO engine: one HPO FRL stream and link encoder on DCN 3.0, 3.0.2, 3.0.3, 3.1.x, 3.2, 3.2.1,
+3.5, 3.5.1, 3.6, 4.0.1, 4.2 and 6.0, none on DCN 3.0.1 (Van Gogh); HPO DP engines from DCN 3.1 (counts in section 1.2).
+`OTG_CONTROL.OTG_OUT_MUX` routes the OTG: 0 = DIO, 1 = HPO FRL, 2 = HPO DP (DCN 4.0.1: 1 is reserved and 2 selects
+the HPO for both).
 
 The HPO DP stream encoder (`DP_STREAM_ENC*`, `DP_SYM32_ENC*`) maps a stream into 128b/132b symbols; the HPO DP link
 encoder (`DP_LINK_ENC*`, `DP_DPHY_SYM32_*`) drives the PHY with 32-bit symbols and handles the time-slot allocation
 for MST (`DP_DPHY_SYM32_SAT_*`). Their clocks: SYMCLK32 per stream encoder (`SYMCLK32_SE_CNTL` {`SYMCLK32_SE<n>_SRC_SEL`,
 `SYMCLK32_SE<n>_EN`}) and per link encoder (`SYMCLK32_LE_CNTL`), and DPSTREAMCLK (`DPSTREAMCLK_CNTL.DPSTREAMCLK_PIPE<n>_EN`)
-from the DTBCLK DTO. The register sets are in the companions; the programming sequences are summarised only
-(section 19). HDMI FRL (HDMI 2.1 fixed rate link) uses the HPO FRL encoder (`HDMI_FRL_ENC*`) on parts with `hpo_frl`
-in the pool table; FRL link training is driven over SCDC (offsets 0x30/0x31 FRL rate, 0x35, 0x40/0x41 status and LTP
-requests).
+from the DTBCLK DTO. HDMI FRL (HDMI 2.1 fixed rate link) uses the HPO FRL link encoder (`HDMI_LINK_ENC*`,
+`HDMI_FRL_ENC_CONFIG*`) and stream encoder (`HDMI_STREAM_ENC*`, `HDMI_TB_ENC*`); FRL link training is driven over
+SCDC. The register sets are in the companions; the full sequences are in
+[DisplayCore.Sequences.md](DisplayCore.Sequences.md): section 1 (128b/132b DP: link and stream encoder enable,
+MSA, SDPs, PPS, audio, VC payload and ACT, DCCG clocks) and section 2 (HDMI FRL: SCDC registers, rate table, training
+loop, fallback, encoder enable, info packets, CVTEM PPS, audio N/CTS).
 
 ### 12.14 AUX channel
 
@@ -1498,8 +1549,9 @@ DWB takes the output of an OPP (`MPC_DWB0_MUX.MPC_DWB0_MUX` selects the MPC tree
 through MMHUBBUB/MCIF_WB: `DWB_ENABLE_CLK_CTRL`, `DWB_SOURCE_SELECT` (OTG), `CNV_*` (source size, format, window), the
 writeback scaler `WBSCL_*` (coefficient RAM like the DSCL), output gamma (`DWB_OGAM_*`, DCN 3), and in MCIF_WB the
 buffer addresses (`MCIF_WB_BUF_<n>_ADDR_Y/C`, pitch, `MCIF_WB_BUFMGR_*`, arbitration and watermarks). Up to 4 buffers
-rotate. Register tables are in the companions; the programming order and constraints are summarised only (section
-19).
+rotate. Register tables are in the companions; the enable, update and disable order, the DCN 2.0 and DCN 3.0 DWB
+programming, the MCIF_WB buffer and arbitration values, and the DCN 3.0 cache warm-up are in
+[DisplayCore.Sequences.md](DisplayCore.Sequences.md) section 3.
 
 ### 13.2 VGA
 
@@ -1534,7 +1586,7 @@ All display interrupts arrive through the GPU's IH ring ([AmdgpuCore.md](AmdgpuC
 | flip | `DCSURF_SURFACE_FLIP_INTERRUPT.SURFACE_FLIP_INT_MASK` | `SURFACE_FLIP_CLEAR` = 1 |
 | HPD | `DC_HPD_INT_CONTROL.DC_HPD_INT_EN` | `DC_HPD_INT_ACK` = 1 (then flip polarity) |
 | HPD RX | `DC_HPD_RX_INT_EN` | `DC_HPD_RX_INT_ACK` = 1 |
-| AUX done | `AUX_INTERRUPT_CONTROL` {`AUX_SW_DONE_INT[0]` status, `AUX_SW_DONE_ACK[1]`, `AUX_SW_DONE_MASK[2]`}; the reference driver never enables it and polls `AUX_SW_STATUS.AUX_SW_DONE` instead, so the mask polarity is not confirmed (unverified) | `AUX_SW_DONE_ACK` = 1 (written before every transaction) |
+| AUX done | `AUX_INTERRUPT_CONTROL` {`AUX_SW_DONE_INT[0]` status, `AUX_SW_DONE_ACK[1]`, `AUX_SW_DONE_MASK[2]`}; the reference driver never enables it and polls `AUX_SW_STATUS.AUX_SW_DONE` instead (radeon does the same with the identical layout, bits 0/1/2). The AMD RV630 register guide documents the same three-bit layout for `DC_I2C_INTERRUPT_CONTROL` with the mask bit meaning 1 = interrupt enabled; the AUX mask is taken to follow it (section 19 lists it as a hardware test) | `AUX_SW_DONE_ACK` = 1 (written before every transaction) |
 | DMCUB outbox | `DMCUB_INTERRUPT_ENABLE.DMCUB_OUTBOX1_READY_INT_EN` (DCN 3.1+ interrupt table) | `DMCUB_INTERRUPT_ACK.DMCUB_OUTBOX1_READY_INT_ACK` = 1 |
 
 - **Enable and acknowledge** (DCE): flip `GRPH_INTERRUPT_CONTROL.GRPH_PFLIP_INT_MASK` / `GRPH_INTERRUPT_STATUS.
@@ -1593,7 +1645,8 @@ All display interrupts arrive through the GPU's IH ring ([AmdgpuCore.md](AmdgpuC
   SetDisplayIdleOptimizations, 0x15/0x16 Allow/Disallow Z-states, 0x17 SetDtbClk; 0xE/0xF and 0x10/0x11 transfer the
   watermark table).
 - **dGPU (DCN 3.0+, SMU mailbox)**: message register dword 0x1628A, argument 0x16273, response 0x16274 (absolute,
-  DCN 3.0, 3.2, 4.0.1; DCN 6.0: 0x162A2, argument 0x162A4 (and 0x162A5 second argument), response 0x162A3), the same
+  DCN 3.0, 3.2, 4.0.1; DCN 6.0 uses its own DALSMC mailbox: message 0x162A2, response 0x162A3, four arguments
+  0x162A4..0x162A7, with its own message set, in [DisplayCore.Dcn60.md](DisplayCore.Dcn60.md) section 5.1), the same
   sequence (wait for a non-zero response, 10 µs × 200000; write 0 to the response, the argument, then the message id;
   wait again) and result codes; a returned value is read back from the argument register, and the dGPU path does not
   rewrite the response after a failure. `SetHardMinByFreq` / `SetHardMaxByFreq` argument = clock id << 16 | MHz;
@@ -1661,6 +1714,9 @@ buffer.
   driver must exit IPS (command or reg inbox0) before touching registers.
 - PSR/PSR-SU/Replay: the panel keeps the last frame; the source turns off the link and pipes (section 10.5 commands,
   DPCD 0x170 PSR configuration, 0x2008 status).
+- The PSR, Replay and IPS sequences (DPCD set-up, the content of the copy-settings commands, state codes, the IPS
+  shared-state signal bits and the exit handshake with the SMU) are in [DisplayCore.Sequences.md](DisplayCore.Sequences.md)
+  section 5; FAMS, SubVP and FAMS2 command content in section 6.
 
 ### 15.6 Suspend, resume and reset
 
@@ -1730,23 +1786,52 @@ section 9.3). Debug interfaces (debugfs: link settings, PSR state, DMUB trace, C
 
 ## 19. Open gaps
 
-- Only registers that the Linux display driver names are listed in the companions; debug, perfmon and unused fields
-  are omitted. The access type of individual fields is not given in the headers (inferred from names).
-- DCN 6.0 (GC 13.0.1) is out of scope beyond identification and file names.
-- The DML bandwidth/watermark algorithms are described by their outputs only; their formulas are not reproduced.
-- DWB/MMHUBBUB programming order, HPO DP (128b/132b) encoder sequences, HDMI FRL training, the DCN 3+ DPP shaper/3D
-  LUT and MPC blend-gamma programming, PSR/Replay/IPS command payload semantics, FAMS/SubVP, and USB4 DPIA are
-  summarised only; their structure layouts are in [DisplayCore.DmubInterface.md](DisplayCore.DmubInterface.md).
-- The DCE PLL divider search, spread-spectrum and pixel-clock adjustments rely on VBIOS tables described in
-  [AtomBios.md](AtomBios.md); the exact command-table parameter layouts are there.
-- Items still marked (unverified) in the text, which the reference sources do not settle: the IP discovery version
-  of GC 11.0.3 parts; the meaning of `OTG_DISABLE_POINT_CNTL` = 2; the firmware-side REGION6 base; the HDMI FRL PPS
-  transport; the polarity of `AUX_SW_DONE_MASK` (the reference driver polls and never enables the AUX interrupt).
-- Sequences taken from the reference driver's behaviour where the hardware rule behind them is not documented: the
-  DCN 2.1 S0i3 golden-init decision (section 16), the cursor `CURSOR0_CHUNK_HDL_ADJUST` value 3 (no unit given),
-  and the DMCUB firmware-version cut-off for using the DMCU on DCN 2.1.
+Unknown, with what was searched and how to settle it. Each item carries its class: *needs a hardware test*
+(documented behaviour recorded, only a run can confirm), *no public source*, *not needed by a driver* (hardware or
+firmware internals a driver works without), or *not attempted* (a documentation task on sources that exist).
+
+- **Field access types** (needs a hardware test). The register headers give offsets and masks only; read/write/read-only is inferred from
+  field names in the companions. Searched: the Linux register headers, mesa, the radeon headers, and the AMD register
+  guides on x.org (which give access types, but only for R5xx/R6xx-era blocks, not DCE 6+ or DCN). Settle per field by
+  writing the complement of the read value and reading back (skipping fields with side effects such as `*_ACK`,
+  `*_RESET`, `*_GO`, `*_UPDATE_LOCK`).
+- **Firmware-internal behaviour** (not needed by a driver). What DMUB does inside each PSR, Replay, IPS, FAMS and SubVP state (which registers
+  it writes, its timing) is in the firmware, not in any source tree; the driver side (what is sent, in what order,
+  what is polled) is in [DisplayCore.Sequences.md](DisplayCore.Sequences.md) sections 5 and 6. Observing it needs a
+  register trace on hardware while the feature runs. A driver does not need it: it only sends the commands and
+  polls the states described there; the behaviour inside is the firmware image's.
+- **HDMI FRL audio N values above 12 Gb/s** (no public source). The driver's N/CTS table stops at the 12 Gb/s
+  character clock (sequences companion section 2.5); the recommended N for 16, 20 and 24 Gb/s is in the HDMI 2.1
+  specification, which is licensed, not public. CTS follows from N by the ACR relation given there, so a driver can
+  choose N itself; whether a particular sink accepts the choice needs a hardware run.
+- **Driver-behaviour items** (no public source) whose hardware reason no source gives: the DCN 2.1 S0i3 marker decision (section 16),
+  `CURSOR0_CHUNK_HDL_ADJUST` = 3 (no unit given), and the DMCUB firmware-version cut-off for using the DMCU on DCN 2.1
+  (a policy about early firmware builds). The Linux tree is a shallow checkout, so the commit history that might
+  explain them was not available.
+- **DCN 6.0 and the bandwidth model**: their own gaps are listed, with the same classes, in
+  [DisplayCore.Dcn60.md](DisplayCore.Dcn60.md) section 19 (segment 3 base and DALSMC return units: needs a hardware
+  test; static bounding box and IP capabilities: no public source; PMFW internals: not needed by a driver) and
+  [DisplayCore.Dml.md](DisplayCore.Dml.md) section 12 (prefetch, DET, swath, ODM/MPC and clock-selection formulas:
+  not attempted; `otg_vline_time_ticks`: not needed by a driver).
 - The companion register tables were machine-checked against the register headers (offsets, segments, instance
   counts and field masks of 53805 register instances, including the diff sections) and the DMUB companion against
-  `dmub_cmd.h` (enums, constants, and the sizes and offsets of 304 structures, by compiling them); the per-field
-  access type is still inferred from field names only.
-- Nothing in this document has been tested on hardware.
+  `dmub_cmd.h` (enums, constants, and the sizes and offsets of 304 structures, by compiling them). The DCN 6.0
+  register companion was checked the same way against `dcn_6_0_0_*.h` and `dpcs_6_0_0_*.h` (1621 rows, 4669
+  register instances, 5333 field ranges).
+
+### Needs a hardware test
+
+Each item is class *needs a hardware test*. Documented by a source (or an analogous source) but only hardware can confirm:
+
+1. **GC 11.0.3 display IP version.** The driver runs Navi 32 as DCN 3.2 (section 1.1), and the value must be 3.2.0 or
+   3.2.1. Read the IP discovery table's DCE_HWIP entry on a Navi 32 board (RX 7700/7800) to learn which.
+2. **`OTG_DISABLE_POINT_CNTL` = 2 on DCN 3.1+.** The R6xx guides call 2 reserved; DCN 3.1+ writes it. Clear
+   `OTG_MASTER_EN` with the field at 1, 2 and 3 in turn and sample `OTG_STATUS_POSITION` and
+   `OTG_CURRENT_MASTER_EN_STATE` until the OTG stops, to see where 2 stops it.
+3. **`AUX_SW_DONE_MASK` polarity.** Taken from the RV630 `DC_I2C_INTERRUPT_CONTROL` (1 = enabled). Set the mask to 1,
+   run one AUX transaction and check that the AUX-done IH source arrives (and does not with 0).
+4. **3D LUT index order.** The driver passes the DRM cube (red fastest) to the hardware unchanged (sequences companion
+   section 4.4). Load a LUT that maps only the red axis and check the output (OPP CRC or a capture) to confirm the
+   hardware interprets the order the same way.
+5. Everything else: nothing in this document or its companions has been tested on hardware, including the HDMI FRL,
+   128b/132b, DWB, DPIA and IPS sequences.

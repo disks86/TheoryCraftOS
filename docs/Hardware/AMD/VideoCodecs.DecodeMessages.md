@@ -467,6 +467,66 @@ payload).
 | RDECODE_AV1_VER_1 | 1 |
 | RDECODE_AV1_VER_2 | 2 |
 
+## Packet and field macros (function-like, from `ac_uvd_dec.h` and `ac_vcn_dec.h`)
+
+The constant tables above list object-like macros only. The headers also define these parameterised encoders; the field positions
+are facts the packet builders depend on. "Mask" is applied to the argument before the shift.
+
+Type-0/type-2 register packets (identical in both headers, `RUVD_*` in `ac_uvd_dec.h`, `RDECODE_*` in `ac_vcn_dec.h`):
+
+| Field | Bits | Argument mask | Setter / getter |
+|---|---|---|---|
+| packet type | 31:30 | 0x3 | `*_PKT_TYPE_S(x)`, `*_PKT_TYPE_G(x)` |
+| count | 29:16 | 0x3FFF | `*_PKT_COUNT_S(x)`, `*_PKT_COUNT_G(x)` |
+| base register index | 15:0 | 0xFFFF | `*_PKT0_BASE_INDEX_S(x)`, `*_PKT0_BASE_INDEX_G(x)` |
+
+- `RUVD_PKT0(index, count)` / `RDECODE_PKT0(index, count)`: type 0, base index `index`, count field `count` (the drivers pass 0:
+  one register write follows).
+- `RUVD_PKT2()` / `RDECODE_PKT2()`: type 2 with every other bit 0 (a filler packet, 0x80000000).
+
+JPEG packets (`ac_vcn_dec.h`):
+
+| Field | Bits | Argument mask | Macro |
+|---|---|---|---|
+| register | 17:0 | 0x3FFFF | `RDECODE_PKT_REG_J(x)` |
+| reserved | 23:18 | 0x3F | `RDECODE_PKT_RES_J(x)` (always 0 in `RDECODE_PKTJ`) |
+| condition | 27:24 | 0xF | `RDECODE_PKT_COND_J(x)` |
+| type | 31:28 | 0xF | `RDECODE_PKT_TYPE_J(x)` |
+
+`RDECODE_PKTJ(reg, cond, type)` ORs the four fields with reserved = 0. `SOC15_REG_ADDR(reg)` = `UVD_BASE_INST0_SEG1` (0x7E00) + `reg`:
+the absolute dword address of a VCN register from its segment-1 offset, as written into JPEG packets.
+
+UVD surface tile configuration word (`ac_uvd_dec.h`, written into the decode message's tiling field on GFX6-GFX8):
+
+| Field | Bits | Argument mask | Macro |
+|---|---|---|---|
+| bank width | 1:0 | 0x3 | `RUVD_BANK_WIDTH(x)` |
+| bank height | 4:3 | 0x3 | `RUVD_BANK_HEIGHT(x)` |
+| macro tile aspect ratio | 7:6 | 0x3 | `RUVD_MACRO_TILE_ASPECT_RATIO(x)` |
+| number of banks | 11:9 | 0x7 | `RUVD_NUM_BANKS(x)` |
+| pipe config | 16:12 | 0x1F | `RUVD_PIPE_CONFIG(x)` |
+| tile split | 19:17 | 0x7 | `RUVD_TILE_SPLIT(x)` |
+| micro tile mode | 21:20 | 0x3 | `RUVD_MICRO_TILE_MODE(x)` |
+| number of pipes | 24:22 | 0x7 | `RUVD_NUM_PIPES(x)` |
+| pipe interleave | 27:25 | 0x7 | `RUVD_PIPE_INTERLEAVE(x)` |
+| number of shader engines | 30:28 | 0x7 | `RUVD_NUM_SHADER_ENGINES(x)` |
+
+Mesa's r600 copy of this header (`src/gallium/drivers/r600/radeon_uvd.h`) defines `RUVD_BANK_WIDTH`, `RUVD_BANK_HEIGHT`,
+`RUVD_MACRO_TILE_ASPECT_RATIO` and `RUVD_NUM_BANKS` with the same shifts but without the argument masks, and only those four; its
+`RUVD_ARRAY_MODE_*` values are the same as here (`RUVD_ARRAY_MODE_2D_THIN` 4 equals `RUVD_ARRAY_MODE_MACRO_TILED_MICRO_LINEAR`).
+The r600 decoder is described in [VideoCodecs.Legacy.md](VideoCodecs.Legacy.md) part 3.
+
+## Verification against the headers
+
+Every row of this file was compared with the headers by a compile-only check (no code from the Mesa tree was run): a script turned
+each table row into a C11 `_Static_assert` (constant values; `sizeof`, `alignof`, `offsetof` and member sizes of every structure;
+bit-field positions taken from clang's `-fdump-record-layouts`) and compiled them against `ac_vcn.h`, `ac_uvd_dec.h` and
+`ac_vcn_dec.h` at Mesa 3a97c266. Result: 2194 assertions and 21 bit-field rows, all holding, after two label corrections made in
+this pass (the anonymous bit-field struct inside `divx_311_config` of `rvcn_dec_message_mpeg4_asp_vld_t`, and the enum now listed as
+`rvcn_dec_transformation_type_e`). The flexible array member `pBufs` of `rvcn_dec_ref_buffers_header_t` is listed with size 0,
+which is what the compiler reports for it (the check flagged it only because `sizeof` cannot be applied to such a member). Every object-like
+macro of the three headers is in the constant tables; the function-like macros are the section above.
+
 ## Enumerations
 
 #### enum `ruvd_surface_type`
@@ -476,7 +536,7 @@ payload).
 | RUVD_SURFACE_TYPE_LEGACY | 0 |
 | RUVD_SURFACE_TYPE_GFX9 | 1 |
 
-#### enum `(anonymous)`
+#### enum `rvcn_dec_transformation_type_e` (typedef of an anonymous enum)
 
 | Name | Value |
 |---|---|
@@ -1247,7 +1307,7 @@ struct, 216 bytes, alignment 4; also named `rvcn_dec_message_mpeg4_asp_vld_s`.
 | 0x0B2 | 1 | sprite_config.sprite_brightness_change | unsigned char |
 | 0x0B3 | 1 | sprite_config.low_latency_sprite_enable | unsigned char |
 | 0x0B4 | 8 | divx_311_config | struct |
-| 0x0B4 | 4 | divx_311_config | struct |
+| 0x0B4 | 4 | divx_311_config.(anonymous) | struct |
 | 0x0B4 | bit 0 | divx_311_config.check_skip | unsigned int |
 | 0x0B4 | bit 1 | divx_311_config.switch_rounding | unsigned int |
 | 0x0B4 | bit 2 | divx_311_config.t311 | unsigned int |

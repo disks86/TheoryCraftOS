@@ -3,6 +3,10 @@
 This file lists the instruction encodings of Maxwell (GM10x, GM20x, SM 5.0 to 5.3) and Pascal (GP10x, SM 6.0 to 6.2). A
 control word comes before every three instructions; see [ShaderIsa.md](ShaderIsa.md#64-maxwell-and-pascal-control-words).
 
+Codegen emitters change a few bits after writing them (for example the source-1 negate flip of a subtraction); those
+adjustments are listed in [ShaderIsa.md](ShaderIsa.md#67-codegen-adjustments-applied-after-a-field-is-encoded) section 6.7
+and apply on top of the codegen rows below.
+
 Notation of the NAK tables. Each instruction has one table. A row gives the condition under which it applies
 ("always", or a test on the operands such as "src1 is a 32-bit immediate that does not fit 20 bits"), the bit range it
 writes, counted from bit 0 of the first 32-bit word of the instruction, and what goes there. A bold row is the opcode or the

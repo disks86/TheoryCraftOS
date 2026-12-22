@@ -15,6 +15,7 @@ Long tables are in companion files:
 | [Navi3x.MesApi.md](Navi3x.MesApi.md) | MES command frames byte by byte, and the gfx, compute and SDMA queue descriptors (MQD) dword by dword |
 | [Navi3x.GoldenRegisters.md](Navi3x.GoldenRegisters.md) | Golden register settings, the IMU RLC RAM tables, and the default context state |
 | [Navi3x.Swizzle.md](Navi3x.Swizzle.md) | Surface swizzle equations of every GFX11 swizzle mode, and the DCC and HTILE metadata equations |
+| [Navi3x.PciIds.md](Navi3x.PciIds.md) | PCI device IDs, chip per device, product name per PCI revision (generated from libdrm and pci.ids) |
 
 ## 1. Scope and identification
 
@@ -37,35 +38,59 @@ found there.
 | 11.5.1 | Strix Halo | Ryzen AI Max | GFX11.5 | APU | 150 | gfx1151 |
 | 11.5.2 | Krackan Point (Krackan 1) | Ryzen AI 330 to 350 | GFX11.5 | APU | 150 | gfx1152 |
 | 11.5.3 | "GFX1153" (no product name in the sources) | | GFX11.5 | APU | 150 | gfx1153 |
-| 11.5.6 | "GFX1156" (no product name in the sources) | | GFX11.5 | APU | 150 | gfx1153 |
-| 11.5.4 | no name in the sources | | GFX11.5 | APU | 150 | (unverified) |
+| 11.5.6 | "GFX1156" (no product name in the sources) | | GFX11.5 | APU | 150 | gfx1153 (Mesa); the kernel's KFD reports target 11.5.4 (gfx1154) |
+| 11.5.4 | no name in the sources | | GFX11.5 | APU | 150 (display code: 154) | gfx1154 (KFD target version 110504); Mesa has no range for it and compiles for gfx1150, see below |
 | 11.7.0 | "GFX1170" | | GFX11.7 | APU | 154 (GC_11_5_4) | gfx1170 |
 | 11.7.1 | "GFX1171" | | GFX11.7 | APU | 154 | gfx1171 |
 
-Which of Hawk Point 1 and 2 carries GC 11.0.1 and which 11.0.4 follows from the external revision ranges below (unverified: the sources
-map the revision ranges to names, not to GC revisions).
+**LLVM targets.** LLVM's processor table (AMDGPUUsage, "Processors") lists gfx1100 to gfx1103, gfx1150 to gfx1154, gfx1170 and
+gfx1171, all members of `gfx11-generic`. The kernel's compute driver (`amdkfd/kfd_device.c`) reports the target version 110504
+(gfx1154) for both GC 11.5.4 and 11.5.6, while Mesa maps GFX1156 (11.5.6) to gfx1153; GC 11.0.3 is reported as 110001 (gfx1101), the
+other GFX11 parts as their own revision, and 11.0.1 / 11.0.4 both as 110003 (gfx1103).
 
-User space tells chips of one family apart by the **external revision**, which the kernel computes as `PCI revision id + offset`:
+**Hawk Point.** Mesa's chip identification (`ac_gpu_info.c`) folds Hawk Point 1 into the Phoenix chip and Hawk Point 2 into Phoenix 2
+(same GC 11.0.1 / 11.0.4 programming). The revision ranges Mesa keeps for them (below) are never produced by the mainline kernel:
+the external revision is the 4-bit silicon revision plus an offset (below), so GC 11.0.1 yields 0x01 to 0x10 (Phoenix 1 range) and
+GC 11.0.4 yields 0x80 to 0x8F (Phoenix 2 range). A driver therefore never needs to tell Hawk Point from Phoenix. The PCI ID list
+file `pci.ids` (2025.06.09) names device 0x1900 "Phoenix3" and 0x1901 "Phoenix4"; the online PCI ID Repository (pci-ids.ucw.cz, read
+2026-12-21) has since renamed them "HawkPoint1" and "HawkPoint2". libdrm's product list gives 0x1900 the Radeon 780M / 760M names of
+Phoenix 1 and 0x1901 the Radeon 740M name of Phoenix 2, so Hawk Point 1 = 0x1900 is expected to report GC 11.0.1 and Hawk Point 2 =
+0x1901 GC 11.0.4 (no source states the GC revision; see "Needs a hardware test" in section 19).
 
-| GC version | Offset added to the PCI revision id | Mesa range for the chip (external revision) |
+User space tells chips of one family apart by the **external revision**, which the kernel computes as `silicon revision + offset`.
+The silicon revision is **not** the PCI configuration-space revision: it is the 4-bit field `STRAP_ATI_REV_ID_DEV0_F0` (bits 27:24)
+of the NBIO strap register `RCC_DEV0_EPF0_STRAP0`, read through the NBIO block (`get_rev_id`), so it is 0 to 15. Its name and
+index depend on the NBIO version: NBIO 4.3 `RCC_STRAP0_...` segment 2 index 0x16; NBIO 7.7 `RCC_STRAP0_...` segment 2 index 0x15;
+NBIO 7.11.0 to 7.11.3 `RCC_STRAP1_...` segment 2 index 0x15; NBIO 7.11.4 (NBIF 4.10 numbering) `RCC_STRAP0_...` segment 2 index
+0x21; NBIO 7.11.5 `RCC_STRAP1_...` segment 2 index 0x21 (`nbio_v4_3.c`, `nbio_v7_7.c`, `nbio_v7_11.c`, `nbif_v6_3_1.c`,
+`nbio_v7_11_5.c`). The
+PCI revision (0xC8 for an RX 7900 XTX, for example) only names the board product ([Navi3x.PciIds.md](Navi3x.PciIds.md)).
+
+| GC version | Offset added to the silicon revision | Mesa range for the chip (external revision) |
 |---|---|---|
 | 11.0.0 | 0x01 | Navi 31: 0x01 to 0x0F |
 | 11.0.2 | 0x10 | Navi 33: 0x10 to 0x1F |
 | 11.0.3 | 0x20 | Navi 32: 0x20 to 0xFE |
 | 11.0.1 | 0x01 | Phoenix 1: 0x01 to 0x7F; Hawk Point 1: 0xC0 to 0xEF |
 | 11.0.4 | 0x80 | Phoenix 2: 0x80 to 0xBF; Hawk Point 2: 0xF0 to 0xFE |
-| 11.5.0 | 0x01 when the PCI revision is 0, otherwise 0x10 | Strix 1: 0x01 to 0x3F |
+| 11.5.0 | 0x01 when the silicon revision is 0, otherwise 0x10 | Strix 1: 0x01 to 0x3F |
 | 11.5.1 | 0xC1 | Strix Halo: 0xC0 to 0xCF |
 | 11.5.2 | 0x40 | Krackan 1: 0x40 to 0x4F |
 | 11.5.3 | 0x50 | GFX1153: 0x50 to 0xBF |
 | 11.5.6 | 0xD0 | GFX1156: 0xD0 to 0xFE |
-| 11.5.4 | 0x01 | (no Mesa range; overlaps Strix 1, unverified) |
+| 11.5.4 | 0x01 | no range of its own: 0x01 to 0x10 falls in the Strix 1 range, so Mesa identifies it as Strix 1 (gfx1150); the display code instead forces family 154 for it (section 1.2) |
 | 11.7.0 | 0x0F | GFX1170: 0x01 to 0x3F |
 | 11.7.1 | 0x40 | GFX1171: 0x40 to 0x7F |
 
-PCI device IDs seen on products are not in either source tree. Commonly quoted ones are 0x744C (Navi 31), 0x747E (Navi 32), 0x7480
-(Navi 33), 0x15BF (Phoenix), 0x15C8 (Phoenix 2), 0x150E (Strix Point), 0x1586 (Strix Halo) and 0x1114 (Krackan) (all unverified; do
-not match on them, match on vendor and class and read the discovery table).
+PCI device IDs are not in the Mesa or Linux trees (the kernel keys only the "kicker" firmware on device 0x744B revision 0x00). The
+IDs of the products, with the chip each belongs to and the product name per PCI revision, are in [Navi3x.PciIds.md](Navi3x.PciIds.md),
+generated from libdrm's `data/amdgpu.ids` and the `pci.ids` list: Navi 31 0x7448 to 0x745E, Navi 32 0x7460 to 0x747E, Navi 33
+0x7480 to 0x7499, Phoenix 0x15BF, Phoenix 2 0x15C8, Hawk Point 0x1900 / 0x1901, Strix Point 0x150E, Strix Halo 0x1586, Krackan
+0x1114, and three IDs that only the online PCI ID Repository (pci-ids.ucw.cz, read 2026-12-21) names: 0x7449 (Navi 31, Radeon Pro
+W7800 48GB), 0x744B (Navi 31, Radeon Pro W7900D) and 0x1902 ("Krackan2", Radeon 820M / 840M; no source gives its GC version). The
+kernel agrees that 0x744B is a GC 11.0.0 part: the "kicker" firmware it loads for 0x744B revision 0x00 exists for GFX11 only as
+`gc_11_0_0_rlc_kicker.bin` / `gc_11_0_0_imu_kicker.bin` and `psp_13_0_0_*_kicker.bin` (`gfx_v11_0.c`, `imu_v11_0.c`, `psp_v13_0.c`).
+Match on vendor and class and read the discovery table; use the IDs only for product names.
 
 ### 1.2 Blocks on the die and the driver component for each
 
@@ -87,8 +112,8 @@ The version of every block is read from IP discovery. The table gives the versio
 | HDP (host data path) | 6.0.0, 6.0.1, 6.1.0, 6.1.1, 6.4.0 | | sections 6 and 15 |
 | PSP / MP0 | 13.0.x, 14.0.x | secure processor, firmware loader | [FirmwarePspSmu.md](FirmwarePspSmu.md) |
 | SMU / MP1 | 13.0.x, 14.0.x (15.0.x on the newest APUs) | power management firmware | [FirmwarePspSmu.md](FirmwarePspSmu.md) |
-| DCN (display) | from IP discovery (3.1.4 and later; exact per-chip versions unverified here) | | [DisplayCore.md](DisplayCore.md) |
-| VCN / JPEG | 4.0.0, 4.0.2, 4.0.4 (model "4.0"); 4.0.5, 4.0.6 (model "4.0.5") | | [VideoCodecs.md](VideoCodecs.md) |
+| DCN (display) | 3.2 (11.0.0, 11.0.3), 3.2.1 (11.0.2), 3.1.4 (11.0.1, 11.0.4), 3.5 (11.5.0, 11.5.2), 3.5.1 (11.5.1), 3.6 (11.5.3), 4.2.1 "4.2B" (11.5.6), 4.2 (11.5.4, 11.7.x) | the display core picks its programming model from the kernel family and the external revision, not from the discovery version: family 145 -> 3.2, or 3.2.1 for external revision 0x10 to 0x1F; family 148 -> 3.1.4; family 150 -> 3.5, 3.5.1 for 0xC0 to 0xCF, 3.6 for 0x50 to 0xBF, 4.2B for 0xD0 to 0xDF; family 154 -> 4.2. GC 11.5.4 is reported to the display core as family 154 although its kernel family is 150 (`amdgpu_dm.c`, `dc_resource.c`, `dal_asic_id.h`). The discovery DCN version still selects the DMCUB firmware | [DisplayCore.md](DisplayCore.md) |
+| VCN / JPEG | 4.0.0, 4.0.2, 4.0.4 (model "4.0"); 4.0.5, 4.0.6 (model "4.0.5"); 5.3.0 (VCN 5.0.0 programming with JPEG 5.3.0) | the code does not tie 5.3.0 to a GC revision. Kernel commit history (GitHub mirror of the mainline tree, commit dates): JPEG 5.3.0 support was committed on 2026-01-05, together with GC 11.5.4 and NBIO 7.11.4; commit ea3fdd1e ("Disable JDPG on VCN5_3", 2026-07-08) removed JPEG DPG from the power-gating flags of GC 11.7.0 and 11.7.1 only, so GC 11.7.x carries VCN 5.3.0 (11.5.4 keeps JPEG DPG; whether it also has 5.3.0 is open, section 19). A driver selects by the VCN version from discovery | [VideoCodecs.md](VideoCodecs.md) |
 | VPE, UMSCH, ISP | APUs only | video processing, multimedia scheduler, camera | [VideoCodecs.md](VideoCodecs.md) |
 | UMC | 8.10.0, 8.11.0 | memory controller ECC on discrete chips | [AmdgpuCore.md](AmdgpuCore.md) |
 
@@ -144,6 +169,23 @@ Mesa (commit 3a97c266, 27.0.0-devel), under `src/amd/`:
 | `common/ac_gpu_info.c` | Per-chip limits, feature flags, bug flags, ring sizes |
 | `common/ac_cmdbuf.c`, `ac_cmdbuf_cp.c` | Preamble state, attribute ring programming |
 | `common/ac_surface.c`, `include/drm-uapi/drm_fourcc.h` | Swizzle modes, DCC settings, format modifiers |
+
+Further Linux files read for the gap pass (same commit): `amdkfd/kfd_device.c` (compute target versions), `display/amdgpu_dm/amdgpu_dm.c`,
+`display/dc/core/dc_resource.c`, `display/include/dal_asic_id.h` (display family and DCN selection), `amdgpu/imu_v12_0.c` (RLC RAM
+steering encoding of the next generation), `amdgpu/gfx_v10_0.c` (TCP harvest on GFX10), `amdgpu/nbio_v6_3_2.c`, `amdgpu/nbif_v7_10.c`
+(other users of the S2A doorbell entries), `amdgpu/amdgpu_ucode.c` (kicker device list), `amdgpu/psp_v13_0.c` and the kicker
+firmware names in `gfx_v11_0.c` / `imu_v11_0.c`, `display/amdgpu_dm/amdgpu_dm_dmub.c` (DCN 4.2.1 = DMUB "4.2B"), the NBIO 7.7 / 7.11 /
+7.11.5 and NBIF 6.3.1 / 7.10 register headers.
+
+Sources outside Mesa and Linux (they may disagree with mainline; where they are used the text says so):
+
+| Source | Used for |
+|---|---|
+| libdrm (`gitlab.freedesktop.org/mesa/drm`, commit 92e145ce, 2026-11-03), `data/amdgpu.ids` | Product names per PCI device and revision ([Navi3x.PciIds.md](Navi3x.PciIds.md)) |
+| PCI ID Repository, `pci.ids` version 2025.06.09 | Chip names per PCI device id (Navi 31/32/33, Phoenix1 to Phoenix4, Strix, Strix Halo, Krackan) |
+| LLVM, "User Guide for AMDGPU Backend" (`llvm.org/docs/AMDGPUUsage.html`), processor table | gfx1154 and the `gfx11-generic` membership |
+| PCI ID Repository online database (`pci-ids.ucw.cz`, entries 1002:1900, 1901, 1902, 7449, 744B, read 2026-12-21) | Newer chip names than the 2025.06.09 file: HawkPoint1/2, Krackan2, and Navi 31 for 0x7449 / 0x744B |
+| Linux commit history (GitHub mirror `torvalds/linux`) of `amdgpu/soc21.c`, `amdgpu/nbio_v7_11_5.c`, `amdgpu/jpeg_v5_3_0.c`, and commit ea3fdd1e ("Disable JDPG on VCN5_3") | Which NBIO and VCN versions were added together with which GC version (commit dates) |
 
 ## 3. Hardware overview
 
@@ -203,7 +245,9 @@ PCI function 0 of the GPU. BAR layout (same as every SOC15-and-later amdgpu devi
   entries carry bits 47:12 of the physical address.
 - **Option ROM / video BIOS.** Read as for other amdgpu devices (ACPI VFCT on APUs, ROM BAR or the SMUIO ROM registers on discrete
   chips; `REGS_ROM_OFFSET_CTRL.ROM_OFFSET` in NBIO 4.3 gives the offset of the image in the flash). See [AtomBios.md](AtomBios.md).
-- **PCI revision id** is also readable from `RCC_STRAP0_RCC_DEV0_EPF0_STRAP0.STRAP_ATI_REV_ID_DEV0_F0` (`RCC_STRAP1_...` on NBIO 7.11).
+- **Silicon revision** (4 bits, the base of the external revision of 1.1; not the PCI configuration-space revision) is read from
+  `RCC_DEV0_EPF0_STRAP0.STRAP_ATI_REV_ID_DEV0_F0` [27:24] (register name and index per NBIO version in 1.1).
+  The same register holds the device id [15:0] and the major [19:16] and minor [23:20] revision straps.
 
 ### 4.1 Doorbell assignment
 
@@ -474,7 +518,7 @@ All in the `amdgpu/` firmware directory. `<gc>` is `gc_<major>_<minor>_<revision
 | File | Engine | Notes |
 |---|---|---|
 | `<gc>_pfp.bin`, `<gc>_me.bin`, `<gc>_mec.bin` | CP gfx front end, gfx micro engine, compute micro engine | RS64 format when the PFP file's header version is 2.0, else F32 (1.0) |
-| `<gc>_rlc.bin` | RLC | Navi 31 with PCI revision 0xCE uses `gc_11_0_0_rlc_1.bin`; "kicker" boards use `gc_11_0_0_rlc_kicker.bin` |
+| `<gc>_rlc.bin` | RLC | Navi 31 with PCI revision 0xCE (device 0x744C, the RX 7900 GRE per libdrm `amdgpu.ids`) uses `gc_11_0_0_rlc_1.bin`; "kicker" boards use `gc_11_0_0_rlc_kicker.bin` |
 | `<gc>_imu.bin` | IMU | `gc_11_0_0_imu_kicker.bin` on kicker boards. Optional on APUs with PSP load: there the IMU image is part of the system firmware |
 | `<gc>_mes_2.bin` | MES scheduler pipe | falls back to `<gc>_mes.bin` if absent |
 | `<gc>_mes1.bin` | MES KIQ pipe | |
@@ -584,7 +628,23 @@ writes that the RLC replays whenever GFX is powered up:
 The three tables, and the four entries whose values are computed at run time (frame buffer location and AGP window), are in
 [Navi3x.GoldenRegisters.md](Navi3x.GoldenRegisters.md) (67 entries for 11.0.0, 65 for 11.0.2, 74 for 11.0.3). The address flags
 are 0xE0000000 for almost every entry; on 11.0.0 and 11.0.2 the last four entries (SDMA self-load control, CPC/CPG `PSP_DEBUG`) use
-0. What the flag bits mean is not documented in the sources (unverified).
+0 (on 11.0.3 they also use 0xE0000000).
+
+**What the address flags are.** The upper bits of the address word steer the replayed write to shader-engine instances, like
+`GRBM_GFX_INDEX` does for an MMIO write:
+
+- 0xE0000000 is exactly the three broadcast bits of GFX11 `GRBM_GFX_INDEX`: `SA_BROADCAST_WRITES` [29], `INSTANCE_BROADCAST_WRITES`
+  [30], `SE_BROADCAST_WRITES` [31] (its index fields are `INSTANCE_INDEX` [7:0], `SA_INDEX` [15:8], `SE_INDEX` [23:16]). An entry with
+  0xE0000000 is written to every SE, SA and instance; an entry with 0 carries no broadcast and goes to SE 0 / SA 0 / instance 0, which
+  for the non-instanced registers it is used with (SDMA self-load control, `CPC_PSP_DEBUG`, `CPG_PSP_DEBUG`) is the only copy.
+- The GFX12 IMU code of the same driver (`imu_v12_0.c`) makes this explicit for the next generation, with a different bit layout:
+  a `GRBM_GFX_INDEX` entry in the table is not written but turns into steering bits for the following entries, SE broadcast [18],
+  SA broadcast [19], instance broadcast [20], SE index from bit 21, SA index from bit 25, instance index [4:0] in `ADDR_LOW` and
+  instance index bits 5 and up in `ADDR_HIGH`, with 0x001C0000 (all three broadcasts) as the default. GFX12 tables use 0x1C0000
+  where GFX11 tables use 0xE0000000.
+
+The GFX11 reading (that the GFX11 RLC RAM uses the `GRBM_GFX_INDEX` bit positions) is derived from these two facts; no source states
+it, and it is listed under "Needs a hardware test" in section 19. A driver that copies the tables as given is correct either way.
 
 ### 8.6 Instruction caches after auto-load (CP engines)
 
@@ -1569,7 +1629,7 @@ Every doorbell write lands in NBIO, which forwards it to the owning block by ran
 
 | Range | NBIO 4.3 (discrete) | NBIO 7.7 / 7.11 (APU) |
 |---|---|---|
-| CP (gfx, compute, MES) | `S2A_DOORBELL_ENTRY_0_CTRL` = 0x30000007, `S2A_DOORBELL_ENTRY_3_CTRL` = 0x3000000D (GC step 11 in 7.3) | NBIO 7.7 and 7.11.0 to 7.11.3: no write (the reference driver relies on the reset routing; unverified that nothing else is needed). NBIO 7.11.4 and 7.11.5: the same two S2A values as NBIO 4.3 (see below) |
+| CP (gfx, compute, MES) | `S2A_DOORBELL_ENTRY_0_CTRL` = 0x30000007, `S2A_DOORBELL_ENTRY_3_CTRL` = 0x3000000D (GC step 11 in 7.3) | NBIO 7.7 and 7.11.0 to 7.11.3: nothing to write. These NBIO versions use the older `GDC0_BIF_<client>_DOORBELL_RANGE` routing model, whose register set has range registers for SDMA engines, CSDMA, IH, VCN, RLC and (7.11) VPE but **no CP range register at all** (NBIO 7.7 and 7.11 register headers); the CP is the target of every doorbell no range claims, as on every GFX9 and GFX10 part, where no driver ever programs a CP range. NBIO 7.11.4 and 7.11.5: the same two S2A values as NBIO 4.3 (see below) |
 | SDMA | instance 0 only: `S2A_DOORBELL_ENTRY_2_CTRL` = `PORT2_ENABLE` 1, `AWID` 0xE, `RANGE_OFFSET` = first SDMA slot, `RANGE_SIZE` = 20 x number of SDMA instances, `AWADDR_31_28` 3 | `GDC0_BIF_CSDMA_DOORBELL_RANGE` `OFFSET`, `SIZE` (written through the PCIe port register space) |
 | IH | `S2A_DOORBELL_ENTRY_1_CTRL` (14.3 step 5) | `GDC0_BIF_IH_DOORBELL_RANGE` |
 | VCN | `S2A_DOORBELL_ENTRY_4_CTRL` / `_5_CTRL`: `AWID` 4 / 7, `RANGE_SIZE` 8, `AWADDR_31_28` 4 / 7 | (see [VideoCodecs.md](VideoCodecs.md)) |
@@ -1582,12 +1642,27 @@ Every doorbell write lands in NBIO, which forwards it to the owning block by ran
 | 7.11.4 | the "NBIF 6.3.1" model with NBIF 4.10 register indices | `GDC_S2A0_S2A_DOORBELL_ENTRY_0..5_CTRL` at NBIO segment 3, dword indices 0x4F0AEB, 0x4F0AED, 0x4F0AEF, 0x4F0AF1, 0x4F0AF3, 0x4F0AF5 (each followed by a `_CTRL1` register); CP entries 0 and 3 = 0x30000007 / 0x3000000D; SDMA entry 2 (enable, AWID 0xE, size 20 x instances, address nibble 3); IH entry 1 (enable, AWID 0, size 8); VCN entry 4 only (AWID 4, size 8, address nibble 4); VPE entry 5 | PCIe indirect pair is `BIF_BX0_PCIE_INDEX/DATA`; revision id from `RCC_STRAP0_RCC_DEV0_EPF0_STRAP0` at index 0x21 (NBIF 4.10); init only clears `RCC_DEV0_EPF2_STRAP2.STRAP_NO_SOFT_RESET_DEV0_F2` |
 | 7.11.5 | "NBIO 7.11.5" | `GDC_S2A0_S2A_DOORBELL_ENTRY_n_CTRL` of its own header: CP entries 0 / 3 = 0x30000007 / 0x3000000D; SDMA entry 2 (enable, AWID 0xE, size, address nibble 3); IH entry 1 (enable, AWID 0, **size 2**, nibble 0); VPE entry 5 (enable, AWID 0xF, nibble 0xF) | `BIF_BX1_*`, `BIF_BX_PF1_*` (HDP flush, RSMU index/data, self-ring aperture uses `BIF_BX_PF0_*`); `RCC_STRAP1_RCC_DEV0_EPF0_STRAP0` for the revision; init only clears `STRAP_NO_SOFT_RESET_DEV0_F2`; no NBIO clock gating |
 
-Which GC revisions carry NBIO 7.11.4 and 7.11.5 is not stated in the sources (they come from IP discovery; unverified, presumably
-GC 11.5.4 / 11.7.x). Sources: `nbio_v7_11.c`, `nbif_v6_3_1.c`, `nbio_v7_11_5.c`, `amdgpu_discovery.c`.
+Which GC revision carries which NBIO version is not stated in the code (both come from IP discovery, and a driver must go by the
+NBIO version, not the GC version). The kernel's commit history (GitHub mirror of the mainline tree, commit dates) pairs them:
+NBIO 7.11.2 support was committed with GC 11.5.3 (2025-02-13), NBIO 7.11.4 with GC 11.5.4 (2026-01-05); NBIO 7.11.5 (2026-08-25)
+came after both GC 11.5.6 (2026-06-03) and GC 11.7.0 / 11.7.1 (2026-07-01), so the history does not say which of them it belongs
+to. The code agrees with the first two pairings: 7.11.4 is the only NBIF-model version in the soc21 (GFX11) clock-gating list, and
+GC 11.5.4 is the only GFX11.5 part whose display code takes the newer path. Expected pairing therefore: 7.11.2 with GC 11.5.3,
+7.11.4 with GC 11.5.4, 7.11.5 with GC 11.5.6 or 11.7.x. Sources: `nbio_v7_11.c`, `nbif_v6_3_1.c`, `nbio_v7_11_5.c`,
+`amdgpu_discovery.c`, `soc21.c`, the commit logs of `soc21.c` and `nbio_v7_11_5.c`.
 
 `S2A_DOORBELL_ENTRY_n_CTRL` fields: `PORTn_ENABLE` [0], `AWID` [5:1], `FENCE_ENABLE` [6], `RANGE_OFFSET` [16:7], `RANGE_SIZE` [24:17],
-`64BIT_SUPPORT_DIS` [25], `NEED_DEDUCT` [26], `AWADDR_31_28` [31:28]. Decoding the two fixed CP values: 0x30000007 = enable, AWID 3,
-offset 0, size 0, address nibble 3; 0x3000000D = enable, AWID 6 (unverified meaning of size 0).
+`64BIT_SUPPORT_DIS` [25], `NEED_DEDUCT_RANGE_OFFSET` [26], `DROP_EN` [27] (not in the NBIO 4.3 header; present in NBIF 6.3.1,
+NBIF 7.10, NBIO 6.3.2 and 7.11.5), `AWADDR_31_28` [31:28]. Decoding the two fixed CP values: 0x30000007 = enable, AWID 3,
+offset 0, size 0, address nibble 3; 0x3000000D = enable, AWID 6, offset 0, size 0, address nibble 3. Every driver generation that
+has S2A routing writes the same constants for the CP and never a non-zero CP size: NBIO 4.3, NBIF 6.3.1 / NBIO 7.11.4 and NBIO 7.11.5
+write 0x30000007 to entry 0 and 0x3000000D to entry 3; NBIF 7.10 writes the same two values to entries 0 and 1 (its IH is on
+entry 3); NBIO 6.3.2 writes only entry 0 and adds `_CTRL1` = 3. The SDMA, IH, VCN and VPE entries always get a real offset and size.
+NBIO 6.3.2's `_CTRL1` = 3
+(`TARGET_PORT_TYPE` [1:0] = 3; `_CTRL1` also has `TARGET_DIEID` [3:2], `TARGET_PORT_ID` [5:4], `OVERRIDE_POISON_DATA` [6],
+`4K_PAGE_DECODE_DISABLE` [7]). The pattern indicates that the CP entries are not range matches but the catch-all routes of the two CP ports (AWID 3
+and AWID 6) for doorbells outside every sized range (the CP owns indices 0x000 to 0x0FF, 4.1); no source states the hardware rule
+for size 0, so a driver writes the two constants exactly (section 19).
 
 Other NBIO duties: the HDP flush ("host data path" write-back of CPU writes before the GPU reads them) uses `BIF_BX_PF_GPU_HDP_FLUSH_REQ`
 and `_DONE` with one bit per client: CP0 to CP9, SDMA0, SDMA1 (bit numbers in [AmdgpuCore.md](AmdgpuCore.md)); the register hole
@@ -1746,15 +1821,24 @@ on GC 11.0.1 and 11.0.4 first the `gc_11_0_1` list, then on **every** GFX11 chip
 
 ### 16.2 TCP harvest
 
-The kernel's TCP (texture cache per pipe) harvest step is an empty function on GFX11: nothing is written. A driver that needs the
-active TCP mask derives it from the WGP masks of 7.6 (unverified that hardware needs nothing here).
+The kernel's TCP (texture cache per pipe) harvest step is an empty function on GFX11 (and on GFX12): nothing is written. On GFX10 the
+step existed only for GC 10.1.x (Navi 10, 12, 14) and was already skipped for every GFX10.3 chip. What it did there, for each SE and
+SA with inactive WGPs (selected through `GRBM_GFX_INDEX`), was set two TCP bits per inactive WGP and one SQC bit per inactive WGP in
+`GCRD_SA_TARGETS_DISABLE` (TCP bits [2k+1:2k], SQC bits from 2 x WGPs-per-SA), and the TCP and SQC bits in
+`UTCL1_UTCL0_INVREQ_DISABLE`, keeping the GL1C, RMI and SQG bits above them.
+
+GFX11 still has the target registers: `UTCL1_UTCL0_INVREQ_DISABLE` (segment 1 index 0x1984, 32 bits), `GCRD_SA0_TARGETS_DISABLE`
+(0x1987) and `GCRD_SA1_TARGETS_DISABLE` (0x1989), at the same indices on GC 11.0.0, 11.0.3 and 11.5.0; the two GCRD registers
+are 19 bits [18:0] wide on GC 11.0.0 and 11.0.3 and 16 bits [15:0] on GC 11.5.0. The mainline
+driver leaves them as the RLC and firmware set them, and the active TCP set follows the WGP masks of 7.6. Whether the RLC fills them
+on harvested chips is the hardware test listed in section 19.
 
 ### 16.3 Hardware bugs that drivers work around (from Mesa)
 
 | Bug | Chips | Workaround |
 |---|---|---|
 | Attribute-ring reuse | GFX11, GFX11.5 | the hardware starts culling when all exports are done, not when all waves of the NGG workgroup end; if every primitive is culled it frees the workgroup's attribute-ring space while attribute stores may still be in flight, so two workgroups can share it. Shaders issue the attribute stores and wait for them before the last export (compiler) |
-| Export conflict | GFX11 (not 11.5) | a driver state rule, not a compiler one (Mesa flag `has_export_conflict_bug`): when the draw uses 1 coverage sample and blending is enabled on at least one colour target that is written, set `DB_SHADER_CONTROL` (0x2880C) `OVERRIDE_INTRINSIC_RATE_ENABLE` [25] = 1 and `OVERRIDE_INTRINSIC_RATE` [28:26] = 2. Re-evaluate when blend enables, the sample count or polygon/line smoothing (which raises the coverage sample count) change. RADV skips it when POPS (fragment-shader interlock) already programs the override. The hardware cause is not described in the sources |
+| Export conflict | GFX11 (not 11.5) | a driver state rule, not a compiler one (Mesa flag `has_export_conflict_bug`): when the draw uses 1 coverage sample and blending is enabled on at least one colour target that is written, set `DB_SHADER_CONTROL` (0x2880C) `OVERRIDE_INTRINSIC_RATE_ENABLE` [25] = 1 and `OVERRIDE_INTRINSIC_RATE` [28:26] = 2. Re-evaluate when blend enables, the sample count or polygon/line smoothing (which raises the coverage sample count) change. RADV skips it when POPS (fragment-shader interlock) already programs the override. Neither Mesa driver, nor any other source searched, says what the conflict is in hardware; the rule above is complete for a driver |
 | Multi-part shader waits | GFX11 | the compiler adds waits in shaders built from several parts (Mesa flag `needs_llvm_wait_wa`) |
 | Perf-counter stop | GFX11 | never send the `PERFCOUNTER_STOP` event |
 | `DRAW_OPAQUE` | GFX11.5 | the GE can compute a wrong index count for back-to-back opaque draws (draw-transform-feedback) when the `DRAW_OPAQUE` registers change within 5 cycles on different contexts; emit 3 `SQ_NON_EVENT` events after each `DRAW_OPAQUE` draw packet |
@@ -1863,15 +1947,54 @@ Command submission through the kernel (`DRM_AMDGPU_CS`) works as on GFX10: the k
 
 ## 19. Open gaps
 
-- PCI device IDs of the products are not in the source trees (1.1); Hawk Point 1/2 to GC revision mapping and the LLVM target of
-  GC 11.5.4 are unverified.
-- Which GC revisions come with NBIO 7.11.4 and 7.11.5 is not stated in the sources (15.1). On NBIO 7.7 and 7.11.0 to 7.11.3 the
-  driver writes no CP doorbell routing; that the reset routing is sufficient there is assumed, not checked.
-- The meaning of the fixed `S2A_DOORBELL_ENTRY_0/3_CTRL` values (`RANGE_SIZE` = 0 in the CP entries) and of the AWID values is
-  taken as-is from the driver; the hardware meaning is not documented in the sources (15.1).
-- The meaning of the IMU RLC RAM address flags (0xE0000000 vs 0) is not documented (8.5).
-- TCP harvest is a no-op in the reference driver (16.2); whether hardware needs it on harvested APUs is unknown.
-- The hardware cause behind the GFX11 "export conflict" workaround is not described; only the driver rule is (16.3).
-- The per-chip DCN versions (1.2) are not listed; they come from IP discovery at run time.
-- DCN, VCN/JPEG/VPE, PSP and SMU details are delegated to the sibling documents and not repeated here.
-- Nothing in this document has been checked on hardware; it is derived from the Linux (21eda3ea) and Mesa (3a97c266) sources.
+What no source answers, grouped by what it would take to settle. Each entry says what was searched and how to settle it.
+
+### Hardware internals a driver does not need
+
+- **What the S2A doorbell entry with `RANGE_SIZE` = 0 means in hardware, and what the AWID values name (15.1).** Searched: every
+  NBIO/NBIF file of the kernel (4.3, 6.3.1, 6.3.2, 7.10, 7.11.5), their register headers (field names only), Mesa, libdrm, the web.
+  A driver does not need it: the rule (write 0x30000007 to entry 0 and 0x3000000D to entry 3, exactly) is complete. To learn the
+  meaning on a Navi 31 or Navi 33: after bring-up, read `S2A_DOORBELL_ENTRY_0_CTRL` and `_3_CTRL` (NBIO 4.3) to see what the firmware
+  left; then give entry 0 a range that covers only the MES scheduler doorbell (`RANGE_OFFSET` 0x16, `RANGE_SIZE` 2, in the 32-bit slot
+  units the SDMA entry uses) and ring that doorbell and a user compute queue doorbell (index 0x10, slot 0x20). If only the MES doorbell
+  still reaches the CP, size 0 means "match everything not claimed by another entry"; if both still reach it, the entry is not a range
+  match. Restore the constants afterwards.
+- **Why GFX11 has the export conflict that the `DB_SHADER_CONTROL` override works around (16.3).** Searched: Mesa (radeonsi, RADV,
+  `ac_gpu_info.c`), Linux, the web. A driver does not need it: the state rule of 16.3 is complete.
+
+### Needs a hardware test
+
+The sources document or strongly imply the expected behaviour; only hardware can confirm it. In every case the driver selects its
+programming model from the discovery versions, so it works whatever the outcome.
+
+- **Hawk Point GC revisions (1.1).** Expected: device 0x1900 ("HawkPoint1", Radeon 780M/760M) reports GC 11.0.1 and device 0x1901
+  ("HawkPoint2", Radeon 740M) reports GC 11.0.4 in IP discovery, and both report silicon revisions that give Phoenix 1 / Phoenix 2
+  external revisions. Test: on a Ryzen 8040 laptop, read the GC version from the discovery table and `STRAP_ATI_REV_ID_DEV0_F0`.
+- **GC revision of device 0x1902 ("Krackan2", Radeon 820M / 840M; [Navi3x.PciIds.md](Navi3x.PciIds.md)).** No source names it
+  (searched: Linux, Mesa, libdrm, pci.ids file and online database, the web). Test: read the GC version from IP discovery on such a
+  part.
+- **Which GC revisions carry VCN 5.3.0 (1.2).** The commit history ties it to GC 11.7.0 / 11.7.1 (JPEG DPG commit); whether GC 11.5.4
+  also has it is open. Test: read the VCN version from IP discovery on a GC 11.5.4 and a GC 11.7.x part.
+- **NBIO version per GC revision (15.1).** Expected from the commit history: NBIO 7.11.2 with GC 11.5.3, 7.11.4 with GC 11.5.4,
+  7.11.5 with GC 11.5.6 or 11.7.x. Test: read both versions from IP discovery on each part.
+- **IMU RLC RAM address flags (8.5).** Expected: 0xE0000000 = broadcast to all SE, SA and instances in `GRBM_GFX_INDEX` bit
+  positions, 0 = SE 0 / SA 0 / instance 0. Test on a Navi 31 with backdoor auto-load: add one entry for an instanced register (for
+  example a per-SE `SPI_` or `TA_` register whose segment base + index is below 0x10000, so that it cannot overlap bit 16) with flags
+  0x00010000 (SE 1, no broadcast) and a recognisable value; after GFX power-up read the register through `GRBM_GFX_INDEX` from SE 0
+  and SE 1. The value only on SE 1 confirms the encoding; on both, the bits are ignored or mean something else. Copying the tables as
+  given is correct either way.
+- **TCP harvest on harvested chips (16.2).** Expected (mainline behaviour since GFX10.3): the RLC or firmware programs
+  `GCRD_SA0/1_TARGETS_DISABLE` and `UTCL1_UTCL0_INVREQ_DISABLE` itself. Test on a harvested part (Navi 32 RX 7700, Navi 31 RX 7900 GRE,
+  Phoenix 2): after RLC start, for each SE and SA read the three registers and the inactive WGP mask (7.6). Bits set for exactly the
+  inactive WGPs mean nothing is needed; all-zero registers with inactive WGPs mean the driver should apply the GFX10 rule of 16.2.
+- **CP doorbell routing on NBIO 7.7 and 7.11.0 to 7.11.3 (15.1).** Expected: doorbells not claimed by a `GDC0_BIF_*_DOORBELL_RANGE`
+  reach the CP (no CP range register exists). Implied by the mainline driver, which runs MES gfx and compute queues on Phoenix and
+  Strix with no CP routing write; a direct test is to ring a user compute queue doorbell after bring-up and see the queue advance.
+- Nothing in this document has been checked on hardware; it is derived from the Linux (21eda3ea) and Mesa (3a97c266) sources and the
+  further sources of section 2.
+
+### Covered by other documents
+
+- Display (DCN) programming: [DisplayCore.md](DisplayCore.md). Video decode and encode (VCN, JPEG, VPE): [VideoCodecs.md](VideoCodecs.md).
+  PSP firmware loading and SMU messages: [FirmwarePspSmu.md](FirmwarePspSmu.md). This document gives only the versions that select
+  them (1.2).

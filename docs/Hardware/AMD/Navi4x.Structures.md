@@ -6,6 +6,11 @@ SDMA 7.0), `amdgpu/nvd.h` (PM4 packets used by the kernel), `amdgpu/clearstate_g
 `amdgpu/amdgpu_rlc.h` (firmware ids of the RLC table of contents). All values are little-endian 32-bit words unless a type
 says otherwise.
 
+Every row was checked by script against those headers: the MQD layouts, all 42 MES message structures (member order, types, bit
+widths and array lengths) and all 106 MES constants, every SDMA packet field (offset, mask and shift; 821 rows), and every PM4
+opcode and field define of `nvd.h` (433 rows). The complete GFX12 PM4 packet set, beyond the packets the kernel uses, is in
+[Navi4x.Commands.md](Navi4x.Commands.md).
+
 ## 1. Memory queue descriptors (MQD)
 
 A queue descriptor is the memory image of one hardware queue's registers. The firmware loads it into the hardware queue
@@ -1753,7 +1758,9 @@ rows nested below it overlap. Every command union is padded to 64 dwords by its 
 Dword 0 is the header. A field occupies `mask << shift` of the given dword. Dwords without a field in the table carry a full
 32-bit value named by the row (address halves, data, counts). Packets are grouped by the first word of their name; the
 Word column gives the packet variant and the word inside it (for example `LINEAR_HEADER` under `COPY` is the header of the
-linear copy).
+linear copy). Groups whose title starts with `AQL` are the HSA AQL-format packets (`SDMA_AQL_PKT_*`), which an AQL-mode queue
+reads in 64-byte slots; they are kept apart from the SDMA packets of the same name. Checked by script against every
+`_offset`/`_mask`/`_shift` triple of `sdma_v6_0_0_pkt_open.h`.
 
 #### COPY
 
@@ -2207,32 +2214,6 @@ linear copy).
 | 5 | 28:26 | STRUCT_DW_5 | struct_cache_policy |
 | 6 | 31:0 | STRUCT_LINEAR_ADDR_LO | linear_addr_31_0 |
 | 7 | 31:0 | STRUCT_LINEAR_ADDR_HI | linear_addr_63_32 |
-| 0 | 7:0 | LINEAR_HEADER | format |
-| 0 | 8 | LINEAR_HEADER | barrier |
-| 0 | 10:9 | LINEAR_HEADER | acquire_fence_scope |
-| 0 | 12:11 | LINEAR_HEADER | release_fence_scope |
-| 0 | 15:13 | LINEAR_HEADER | reserved |
-| 0 | 19:16 | LINEAR_HEADER | op |
-| 0 | 22:20 | LINEAR_HEADER | subop |
-| 0 | 28 | LINEAR_HEADER | cpv |
-| 1 | 31:0 | LINEAR_RESERVED_DW1 | reserved_dw1 |
-| 2 | 31:0 | LINEAR_RETURN_ADDR_LO | return_addr_31_0 |
-| 3 | 31:0 | LINEAR_RETURN_ADDR_HI | return_addr_63_32 |
-| 4 | 21:0 | LINEAR_COUNT | count |
-| 5 | 17:16 | LINEAR_PARAMETER | dst_sw |
-| 5 | 20:18 | LINEAR_PARAMETER | dst_cache_policy |
-| 5 | 25:24 | LINEAR_PARAMETER | src_sw |
-| 5 | 28:26 | LINEAR_PARAMETER | src_cache_policy |
-| 6 | 31:0 | LINEAR_SRC_ADDR_LO | src_addr_31_0 |
-| 7 | 31:0 | LINEAR_SRC_ADDR_HI | src_addr_63_32 |
-| 8 | 31:0 | LINEAR_DST_ADDR_LO | dst_addr_31_0 |
-| 9 | 31:0 | LINEAR_DST_ADDR_HI | dst_addr_63_32 |
-| 10 | 31:0 | LINEAR_RESERVED_DW10 | reserved_dw10 |
-| 11 | 31:0 | LINEAR_RESERVED_DW11 | reserved_dw11 |
-| 12 | 31:0 | LINEAR_RESERVED_DW12 | reserved_dw12 |
-| 13 | 31:0 | LINEAR_RESERVED_DW13 | reserved_dw13 |
-| 14 | 31:0 | LINEAR_COMPLETION_SIGNAL_LO | completion_signal_31_0 |
-| 15 | 31:0 | LINEAR_COMPLETION_SIGNAL_HI | completion_signal_63_32 |
 
 #### WRITE
 
@@ -2651,7 +2632,7 @@ linear copy).
 | 0 | 29:16 | HEADER | count |
 | 1 | 31:0 | DATA0 | data0 |
 
-#### HEADER
+#### AQL HEADER
 
 | Dword | Bits | Word | Field |
 |---|---|---|---|
@@ -2664,7 +2645,38 @@ linear copy).
 | 0 | 22:20 | HEADER | subop |
 | 0 | 28 | HEADER | cpv |
 
-#### BARRIER
+#### AQL COPY
+
+| Dword | Bits | Word | Field |
+|---|---|---|---|
+| 0 | 7:0 | LINEAR_HEADER | format |
+| 0 | 8 | LINEAR_HEADER | barrier |
+| 0 | 10:9 | LINEAR_HEADER | acquire_fence_scope |
+| 0 | 12:11 | LINEAR_HEADER | release_fence_scope |
+| 0 | 15:13 | LINEAR_HEADER | reserved |
+| 0 | 19:16 | LINEAR_HEADER | op |
+| 0 | 22:20 | LINEAR_HEADER | subop |
+| 0 | 28 | LINEAR_HEADER | cpv |
+| 1 | 31:0 | LINEAR_RESERVED_DW1 | reserved_dw1 |
+| 2 | 31:0 | LINEAR_RETURN_ADDR_LO | return_addr_31_0 |
+| 3 | 31:0 | LINEAR_RETURN_ADDR_HI | return_addr_63_32 |
+| 4 | 21:0 | LINEAR_COUNT | count |
+| 5 | 17:16 | LINEAR_PARAMETER | dst_sw |
+| 5 | 20:18 | LINEAR_PARAMETER | dst_cache_policy |
+| 5 | 25:24 | LINEAR_PARAMETER | src_sw |
+| 5 | 28:26 | LINEAR_PARAMETER | src_cache_policy |
+| 6 | 31:0 | LINEAR_SRC_ADDR_LO | src_addr_31_0 |
+| 7 | 31:0 | LINEAR_SRC_ADDR_HI | src_addr_63_32 |
+| 8 | 31:0 | LINEAR_DST_ADDR_LO | dst_addr_31_0 |
+| 9 | 31:0 | LINEAR_DST_ADDR_HI | dst_addr_63_32 |
+| 10 | 31:0 | LINEAR_RESERVED_DW10 | reserved_dw10 |
+| 11 | 31:0 | LINEAR_RESERVED_DW11 | reserved_dw11 |
+| 12 | 31:0 | LINEAR_RESERVED_DW12 | reserved_dw12 |
+| 13 | 31:0 | LINEAR_RESERVED_DW13 | reserved_dw13 |
+| 14 | 31:0 | LINEAR_COMPLETION_SIGNAL_LO | completion_signal_31_0 |
+| 15 | 31:0 | LINEAR_COMPLETION_SIGNAL_HI | completion_signal_63_32 |
+
+#### AQL BARRIER
 
 | Dword | Bits | Word | Field |
 |---|---|---|---|
@@ -2795,6 +2807,10 @@ dwords.
 | PACKET3_WRITE_DATA__CACHE_POLICY__BYPASS | constant | 3 |
 | PACKET3_DRAW_INDEX_INDIRECT_MULTI | opcode | 0x38 |
 | PACKET3_MEM_SEMAPHORE | opcode | 0x39 |
+| PACKET3_SEM_USE_MAILBOX | flag | value 0x1 at bit 16 |
+| PACKET3_SEM_SEL_SIGNAL_TYPE | flag | value 0x1 at bit 20 (0 = increment, 1 = write 1) |
+| PACKET3_SEM_SEL_SIGNAL | flag | value 0x6 at bit 29 |
+| PACKET3_SEM_SEL_WAIT | flag | value 0x7 at bit 29 |
 | PACKET3_DRAW_INDEX_MULTI_INST | opcode | 0x3A |
 | PACKET3_COPY_DW | opcode | 0x3B |
 | PACKET3_WAIT_REG_MEM | opcode | 0x3C |

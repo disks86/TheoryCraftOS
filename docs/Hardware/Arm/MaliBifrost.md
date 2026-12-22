@@ -54,6 +54,9 @@ and [EthosU.md](EthosU.md).
 | Mali-G52 r1 | v7 | 0x7002 | (7, 4, 2) | g52 |
 | Mali-G31 | v7 | 0x7003 | (7, 0, 3) | g31 |
 
+Arm's own driver (kbase) and its errata lists use internal codenames: TMIX = G71, THEX = G72, TSIX = G51, TNOX = G76,
+TGOX = G52, TDVX = G31 (kbase `mali_kbase_core_linux.c` product-name table and `mali_kbase_hw.c` revision tables).
+
 Both drivers also accept Valhall JM parts (Mali-G57 0x9001/0x9003/0x9093, Mali-G68 0x9004) through the same register interface;
 those are described in [MaliValhallJm.md](MaliValhallJm.md).
 
@@ -117,6 +120,15 @@ really 512); registers per core = max threads x 64 on v6 and x 32 on v7.
 | TLS_HASHING | no | no | no | no | yes | yes | SHADER_CONFIG bit 17 must be set |
 | 3BIT_EXT_RW_L2_MMU_CONFIG | no | no | no | no | yes | yes | L2_MMU_CONFIG uses 3-bit read/write limit fields |
 
+Arm's kbase driver gives TLS_HASHING (g29p1 `mali_base_hwconfig_features.h`) and the 3-bit L2_MMU_CONFIG layout (g29p1
+`backend/gpu/mali_kbase_l2_mmu_config.c`, a per-product table, not a feature bit) to G52 and G76, not to G31 and G76: in kbase
+G31 (TDVX, product 7.3 = Linux 0x7003) has neither TLS hashing nor IDVS, while G52 (TGOX, product 7.2 = Linux 0x7002) has both,
+plus the CORE_FEATURES and THREAD_TLS_ALLOC registers (product codes from the kbase user-API header `gpu/mali_kbase_gpu_id.h`). The same G31/G52 swap appears in the errata (TGOX_R1_1234, section 16): Linux attaches to G31 what
+kbase attaches to the part whose codename is TGOX, i.e. G52. kbase is Arm's own driver and its codename tables are consistent
+with each other; mainline Linux (and Mesa, which reads the kernel's view) follows the Linux table. A driver that wants to be safe
+on both readings can set TLS_HASH_ENABLE on G31, G52 and G76 only after testing each on hardware (see Open gaps).
+kbase also lists PROTECTED_DEBUG_MODE for every Bifrost part except G71, as Linux does.
+
 ### Device-tree compatibles
 
 The Linux driver binds to these compatibles. The generic Bifrost string is `arm,mali-bifrost`; SoC strings carry quirks.
@@ -138,12 +150,24 @@ The same driver also binds `arm,mali-t604` to `arm,mali-t880` (Midgard) and `arm
 before the generic ones so that they win. "Power domains: none/1" means a single domain (or none) attached by the platform core;
 the named lists are attached explicitly and the device-tree count must match exactly.
 
-What the sources say about the GPU behind each SoC compatible: Linux names the Amlogic parts as integrating Mali-T820, Mali-G31
-and Mali-G52 (all three need the PWR_OVERRIDE1 value); MediaTek MT8192 carries a Mali-G57 with the non-standard product id 0x9003
-and MT8188 a Mali-G57 MC3 with product id 0x9093, both Valhall (see [MaliValhallJm.md](MaliValhallJm.md)), so the AArch64
-page-table quirk in the table above is a Valhall concern in practice. For MT8183, MT8186, MT8370, the Renesas and the Allwinner
-parts the sources do not name the GPU **(unverified)**; read GPU_ID. The AArch64 page-table quirk is refused (probe fails) if the
-GPU lacks the AARCH64_MMU feature.
+GPU behind each SoC compatible:
+
+| SoC (compatible) | GPU | Source |
+|---|---|---|
+| Amlogic G12A / GXM | Mali-T820 (GXM, Midgard), Mali-G31 and Mali-G52 | Linux driver comments; all need the PWR_OVERRIDE1 value |
+| MediaTek MT8183 (`mt8183-mali`, `mt8183b-mali`) | Mali-G72 MP3 | LKML review of the 2023 MT8186 panfrost series |
+| MediaTek MT8186 | Mali-G52 MC2 2EE (two cores, two execution engines each) | Same LKML series |
+| MediaTek MT8188 | Mali-G57 MC3, product id 0x9093 (Valhall) | Linux |
+| MediaTek MT8192 | Mali-G57, product id 0x9003 (Valhall) | Linux |
+| MediaTek MT8370 | Valhall: its device tree pairs `mediatek,mt8370-mali` with `arm,mali-valhall-jm` | Linux `mt8370.dtsi` and binding |
+| Allwinner H616 (`sun50i-h616-mali`) | Mali-G31 MP2 | LKML "drm/panfrost: enable G31 on H616" series (2025) |
+| Renesas RZ/G3E (`r9a09g047-mali`) | Mali-G52 | LKML RZ/G3E GPU patches (2025) |
+| Renesas RZ/G3L (`r9a08g046-mali`) | Mali-G31 | LKML RZ/G3L GPU patches (2026: binding patch and "arm64: dts: renesas: r9a08g046: Add Mali-G31 GPU node"); register window 0x108B0000, size 0x10000, four interrupts `job`, `mmu`, `gpu`, `event` |
+
+The Linux binding `arm,mali-bifrost.yaml` also lists SoC compatibles that the driver does not match itself; it binds them through
+the generic `arm,mali-bifrost` string that follows (MT8365, RTD1619, R9A07G044/054, R9A09G056/057, PX30, RK3562, RK3568, RK3576,
+Exynos 850); read GPU_ID on those. The AArch64 page-table quirk in the table above
+is therefore a Valhall concern in practice. It is refused (probe fails) if the GPU lacks the AARCH64_MMU feature.
 
 ## 2. Sources
 
@@ -179,6 +203,31 @@ Mesa 3a97c266 (27.0.0-devel):
 - `src/panfrost/vulkan/jm/*.c` (panvk, built for v6 and v7): the same job types used from Vulkan (Write Value jobs for queries
   and events, Null jobs, indirect dispatch placeholders).
 - `src/panfrost/perf/database/hardwarelayout/Mali-G*.xml`: counter layouts.
+- `include/uapi/drm/drm_fourcc.h` (Linux): the AFBC sparse layout rule.
+
+Arm Mali kbase driver (Arm's own kernel driver, GPL), as shipped in the Rockchip kernel tree:
+
+- Release g29p1-12eac0 (`drivers/gpu/arm/bifrost`): `hw_access/regmap/mali_kbase_regmap_jm.c`, `regmap_jm_macros.h`,
+  `hw_access/mali_kbase_hw_access_regmap.h` (register map per architecture, field values); `mali_base_hwconfig_features.h`,
+  `mali_base_hwconfig_issues.h`, `mali_kbase_hw.c` (features and errata per product and revision);
+  `backend/gpu/mali_kbase_pm_driver.c`, `mali_kbase_l2_mmu_config.c`, `mali_kbase_cache_policy_backend.c` (reset, quirk
+  registers, coherency, protected mode, power); `backend/gpu/mali_kbase_jm_hw.c`, `mali_kbase_jm_rb.c`, `mali_kbase_js_backend.c`
+  (submission, completion, errata handling); `mmu/mali_kbase_mmu_hw_direct.c`, `mmu/backend/mali_kbase_mmu_jm.c`,
+  `mmu/mali_kbase_mmu_mode_aarch64.c`, `mmu/mali_kbase_mmu_faults_decoder.h` (MMU commands, MEMATTR, fault source ids);
+  `mali_kbase_reg_track.c`, `mali_kbase_mem.c` (executable-memory placement); `mali_kbase_gpuprops.c` (feature decoding);
+  `hwcnt/mali_kbase_hwcnt_gpu.c`, `.h`, `backend/gpu/mali_kbase_instr_backend.c` (counters); the dummy software model
+  (`backend/gpu/mali_kbase_model_dummy.c`) for default register values, used only where marked as model values.
+- Release r18p0-01rel0 (`drivers/gpu/arm/midgard`): `mali_midg_regmap.h` (register comments for JOB_INT_JS_STATE,
+  JOB_INT_THROTTLE, JS_XAFFINITY, MEMATTR constants), `mali_midg_coherency.h`.
+- Rockchip kbase user-API tree (`include/uapi/gpu/arm/bifrost`): `gpu/mali_kbase_gpu_id.h` (product codes TGOX = 7.2,
+  TDVX = 7.3), `gpu/mali_kbase_gpu_coherency.h` (coherency protocol numbers 0, 1, 31).
+- Linux `Documentation/devicetree/bindings/gpu/arm,mali-bifrost.yaml`: SoC compatibles and the optional `event` interrupt.
+- kbase device-tree binding text `Documentation/devicetree/bindings/gpu/arm,mali-midgard.txt` (ChromiumOS linux-mtk tree): the
+  `idvs-group-size`, `quirks_*` properties and the IDVS group-size meaning.
+
+Web (read by hardware and document name only): LKML threads on panfrost support for MT8183/MT8186 (2023), Allwinner H616 G31
+(2025), Renesas RZ/G3E and RZ/G3L (2025, 2026; the RZ/G3L device-tree node patch, lkml 2606.0/09000), and the 2022 panfrost RFC thread on the IDVS group size
+(lkml.iu.edu/hypermail/linux/kernel/2201.1/00460.html).
 
 ## 3. Hardware overview
 
@@ -216,7 +265,7 @@ The data path of a frame:
 | Resource | Details |
 |---|---|
 | MMIO | First memory resource of the device-tree node. All registers lie below 0x2800; map at least 16 KiB. |
-| Interrupts | Three, named `job`, `mmu` and `gpu` in the device tree. Linux requests them as shared lines. |
+| Interrupts | Three, named `job`, `mmu` and `gpu` in the device tree. Linux requests them as shared lines. The binding allows a fourth, `event` (required by the binding for `renesas,r9a07g044/r9a07g054/r9a08g046/r9a09g047/r9a09g056/r9a09g057-mali`); the binding calls it only "event interrupt", Linux never requests it, and that it is the line behind the EVENT_IRQ registers of [section 14](#14-interrupts) is **(unverified)**. |
 | Clocks | The core clock (first, unnamed or `core`), optional `bus`, optional `bus_ace`. All are enabled at probe. |
 | Reset | Optional reset line, de-asserted at probe; asserted in runtime suspend on SoCs with runtime clock control. |
 | Regulators | `mali` (and `sram` on the old MediaTek MT8183 binding). |
@@ -240,15 +289,16 @@ layout and the registers a driver needs most.
 
 | Register | Offset | Decoding used by the drivers |
 |---|---|---|
-| L2_FEATURES | 0x004 | External bus width in bits = 1 << bits [27:24] (Linux comments call the field [31:24]; Mesa reads 4 bits) |
+| L2_FEATURES | 0x004 | External bus width in bits = 1 << bits [27:24] (Linux comments call the field [31:24]; Mesa reads 4 bits); L2 size = 1 << bits [23:16] bytes and cache line size = 1 << bits [7:0] bytes (kbase) |
 | TILER_FEATURES | 0x00C | Bin size in bytes = 1 << bits [4:0]; maximum hierarchy levels = bits [11:8] (Mesa requires at least 2) |
 | MEM_FEATURES | 0x010 | L2 slices = bits [11:8] + 1; bit 0 = core groups are L2-coherent |
 | MMU_FEATURES | 0x014 | VA bits = bits [7:0]; PA bits = bits [15:8] |
 | THREAD_MAX_THREADS | 0x0A0 | Threads per core (0 means "use the per-architecture default") |
 | THREAD_MAX_WORKGROUP_SIZE | 0x0A4 | Threads per workgroup (0: same as max threads) |
-| THREAD_FEATURES | 0x0AC | Bits [15:0] registers per core; bits [31:24] maximum concurrent tasks per core (at least 1) |
+| THREAD_FEATURES | 0x0AC | Linux/Mesa: bits [15:0] registers per core; bits [31:24] maximum concurrent tasks per core (at least 1). kbase splits the upper half differently ([THREAD_FEATURES](MaliBifrost.Registers.md#thread_features)) |
 | TEXTURE_FEATURES(0) | 0x0B0 | Bit n set: the compressed texture format with Mali format index n is supported |
-| AFBC_FEATURES | 0x04C | AFBC is available when this reads 0 |
+| AFBC_FEATURES | 0x04C | AFBC is available when this reads 0 (no source decodes the bits) |
+| CORE_FEATURES | 0x008 | G52 (kbase): bits [3:0] = execution engines per core |
 | COHERENCY_FEATURES | 0x300 | Bit 0 ACE-Lite, bit 1 ACE |
 | THREAD_TLS_ALLOC | 0x310 | Thread-local-storage instances per core to allocate (0: use max threads) |
 | SHADER/TILER/L2_PRESENT | 0x100/0x110/0x120 | Bitmaps of present units |
@@ -264,6 +314,18 @@ The thread count a shader can run per core is `min(max_threads, registers_per_co
 | SHADER_CONFIG | 0xF04 | G31 and G76: bit 17 TLS_HASH_ENABLE (0x00020000). Written only if non-zero. |
 | TILER_CONFIG | 0xF08 | Read-modify-write; bit 0 set only for G71 r0p0 status 1 (issue T76X_3953). |
 | L2_MMU_CONFIG | 0xF0C | Not written. |
+
+What kbase writes instead (after every reset, each by read-modify-write, `kbase_pm_hw_issues_detect`/`_apply`):
+
+| Register | kbase value |
+|---|---|
+| JM_CONFIG | G71 forced coherency as above (kbase's expression gives 0x4, see [JM_CONFIG](MaliBifrost.Registers.md#jm_config-fields)); bit 8 MANUAL_POWER_CONTROL when the `corestack_driver_control` option is on (default off); IDVS group size from the DT property `idvs-group-size` (default 0xF, maximum 0x3F) on parts with the IDVS_GROUP_SIZE feature (G52, G76). A DT `quirks_gpu` value replaces all of it. |
+| SHADER_CONFIG | TLS_HASH_ENABLE on parts with TLS_HASHING (kbase: G52, G76); DT `quirks-sc` replaces it. |
+| TILER_CONFIG | bit 0 for T76X_3953; DT `quirks-tiler` replaces it. |
+| L2_MMU_CONFIG | Read limits and write limits set to 0 (no limit) in the product's field positions (3-bit on G52 and G76 in kbase), plus ALLOW_SNOOP_DISPARITY (bit 23) when the coherency is ACE; DT `quirks-mmu` replaces it. |
+
+A driver that follows mainline writes the Linux values; the kbase L2_MMU_CONFIG value only clears limit fields to their "no
+limit" encoding, so writing it is harmless on parts whose reset value already is 0.
 
 ## 6. Access patterns
 
@@ -318,14 +380,20 @@ Bring-up order (Linux `panfrost_device_init` and `panfrost_gpu_init`):
    an unknown product id fails the probe.
 8. Choose coherency: NONE (31) if the device tree does not say `dma-coherent`; otherwise ACE (1) if COHERENCY_FEATURES bit 1 is
    set, else ACE-Lite (0) if bit 0 is set, else NONE with a warning. Linux records the choice but does not write
-   COHERENCY_ENABLE; whether the hardware needs it written is **(unverified)**.
+   COHERENCY_ENABLE. kbase writes COHERENCY_ENABLE = the chosen protocol (0, 1 or 31) after every reset, before any job runs
+   (`kbase_cache_set_coherency_mode`), and, when the chosen protocol is ACE, switches it to ACE-Lite before entering protected
+mode (the reset that leaves protected mode writes the chosen protocol again). Write it: the register
+   exists on every Bifrost part (COHERENCY_REG), and kbase, Arm's driver, never relies on its reset value. Its reset value is not
+   documented by any source.
 9. Set the DMA mask to MMU_FEATURES[15:8] bits.
 10. Install the GPU interrupt handler.
 11. **Power on** (also run after every reset and runtime resume):
     1. Program the quirk registers ([section 5](#implementation-specific-configuration-registers)), then the vendor quirk
        (Amlogic: write PWR_KEY = 0x2968A819, then PWR_OVERRIDE1 = 0x00200FFF).
-    2. Compute the core mask: if L2_PRESENT == 1, all cores; otherwise only the first core group, `~(L2_PRESENT - 1) &
-       (L2_PRESENT - 2)` **(unverified)** for multi-group parts (none is a supported Bifrost part).
+    2. Compute the core mask: if L2_PRESENT == 1, all cores. Every Bifrost part has a single core group (kbase sets up one
+       coherent group equal to SHADER_PRESENT and steers work to slot 2 only when there are two groups), so the mask is always
+       SHADER_PRESENT. Linux's formula for several L2 bits, `~(L2_PRESENT - 1) & (L2_PRESENT - 2)`, is for Midgard parts and is
+       never reached on Bifrost.
     3. Write L2_PWRON_LO = L2_PRESENT & mask; poll L2_READY_LO for the same value (10 us, 20 ms).
     4. Write SHADER_PWRON_LO = SHADER_PRESENT & mask; poll SHADER_READY_LO (10 us, 20 ms).
     5. Write TILER_PWRON_LO = TILER_PRESENT; poll TILER_READY_LO (10 us, 1 ms).
@@ -337,6 +405,12 @@ Bring-up order (Linux `panfrost_device_init` and `panfrost_gpu_init`):
     JOBCHAIN_DISAMBIGUATION, else one.
 14. Performance counters (allocated only when enabled), then the memory manager.
 15. Enable runtime PM with a 50 ms autosuspend delay.
+
+kbase differences worth copying (`backend/gpu/mali_kbase_pm_driver.c`): it waits up to 500 ms (RESET_TIMEOUT) for
+RESET_COMPLETED with only that interrupt unmasked; if the interrupt never arrives but GPU_INT_RAWSTAT shows bit 8 set, the
+interrupt line is miswired. A soft-reset timeout is followed by a hard reset. After a reset it checks that GPU_STATUS bit 7
+(PROTECTED_MODE_ACTIVE) reads 0. On G71 (TMIX_8463) it waits for L2_PWRTRANS to read 0 before issuing the reset. On platforms
+with a CCI interconnect it disables CCI snooping through a platform firmware call before resetting (board specific).
 
 ## 8. Firmware
 
@@ -374,7 +448,12 @@ Every command other than UNLOCK is preceded by a lock of the affected range:
 3. Wait for AS_ACTIVE to clear, write the operation (FLUSH_PT = 4 after a page-table change; FLUSH_MEM = 5 before changing the
    table base), and wait for AS_ACTIVE to clear again.
 
-Linux never issues UNLOCK after a flush; the flush command ends the lock **(unverified)**.
+The flush command ends the lock: kbase, on every architecture before 12 (all of Bifrost), issues LOCK then FLUSH_PT or FLUSH_MEM
+and no UNLOCK, and states that the flush cleans L2 and releases the locked range so that the MMU resumes; Linux does the same.
+UNLOCK (3) is used alone, after writing LOCKADDR, to release a range without flushing; kbase uses it when a fault on an address
+that was already mapped by another fault (a duplicate) must be retried. Before issuing a flush, clear the address space's
+pending MMU interrupt, because the flush restarts stalled transactions in other address spaces too (kbase). If AS_ACTIVE never
+clears, treat the MMU as hung and reset the GPU.
 
 After mapping or unmapping pages, Linux issues the lock + FLUSH_PT sequence over the changed range, but only if the context
 currently owns an AS and the GPU is powered (a context that is not bound will get a full flush when it is enabled again).
@@ -423,6 +502,13 @@ The standard ARMv8 stage-1 format (Linux `ARM_64_LPAE_S1`) with:
   allocation (3 << 2) | Midgard inner, i.e. 0x4C. (Midgard-inner shareability is used without coherency because the hardware
   does not allow inner/outer shareable write-back memory when coherency is off.)
 
+Arm's kbase g29p1 has no Mali LPAE code at all: its JM build programs every Bifrost address space in this AArch64 4K format
+(`mmu/backend/mali_kbase_mmu_jm.c`, `mmu/mali_kbase_mmu_hw_direct.c`). Its TRANSCFG is ADRMODE 6 | PTW_MEMATTR write-back
+(2 << 24) | PTW_RA (bit 30), plus PTW_SH outer shareable (2 << 28) whenever a coherency protocol (ACE-Lite or ACE) is selected;
+INA_BITS is left 0. Its MEMATTR is the six-entry set in [AS_MEMATTR byte](MaliBifrost.Registers.md#as_memattr-byte). Every
+Bifrost part has the AARCH64_MMU feature (Linux table above), so the AArch64 format is usable on all of them; mainline Linux
+keeps the Mali LPAE format unless the SoC quirk asks otherwise.
+
 ### Memory attributes and coherency
 
 - MEMATTR bytes are described in [AS_MEMATTR byte](MaliBifrost.Registers.md#as_memattr-byte). Bifrost has no true non-cacheable
@@ -434,6 +520,12 @@ The standard ARMv8 stage-1 format (Linux `ARM_64_LPAE_S1`) with:
 ### GPU virtual address space layout (Linux policy)
 
 - Each context gets VA range 32 MiB to 4 GiB.
+- What Arm's driver does for the same rules (kbase `mali_kbase.h`, `mali_kbase_reg_track.c`, `mali_kbase_mem.c`): executable
+  allocations are aligned to 2^(program-counter bits) = 16 MiB (KBASE_GPU_PC_SIZE_LOG2 = 24) and are moved up by one alignment
+  step whenever they would start or end exactly on a 4 GiB boundary; a context can also confine all executable memory to an
+  EXEC_VA zone of at most 4 GiB. Thread-local storage is kept inside one 4 GiB region (flag SAME_4GB_PAGE) and may never be
+  executable, matching the Local Storage rule in section 11. Neither driver states why an executable buffer may not touch a 4 GiB
+  boundary; the rule is a hardware constraint taken on trust from both drivers.
 - Buffers are placed by a range allocator with these rules:
   - Executable buffers must not cross a 16 MiB boundary, because the shader program counter is 24 bits wide (Linux states this
     in `panfrost_gem.c`). Linux enforces it by aligning each executable buffer to its own size, assuming executable buffers are
@@ -514,8 +606,10 @@ stencil parts share one 32-bit word per pixel.
   bytes per pixel of the plane) rounded up to 128 bytes. Mesa sizes every AFBC level as: header area = (superblocks per header
   row x superblock rows) x 16 bytes, where the width and height are first aligned to the superblock (or, with tiled headers, the
   superblock tile); body offset = header area aligned to the header alignment; layer (surface) stride = body offset + superblock
-  count x slot size. Which slot the GPU writes each superblock's payload to is not stated by the sources **(unverified)**;
-  readers must follow the payload offset stored in each header.
+  count x slot size. Sparse layout (Linux `drm_fourcc.h`, AFBC_FORMAT_MOD_SPARSE): superblock k (in header order, i.e. the order
+  of the headers) has its payload at a predefined place, slot k of the body, each slot being the uncompressed superblock size
+  rounded up to 128 bytes; so payload of superblock k = body start + k x slot size. Readers must still follow the payload offset
+  stored in each header, which the GPU writes accordingly.
 - Tiled headers (v7 only): headers are grouped in 8x8 superblock tiles (4x4 for formats wider than 32 bits per pixel); the
   header row stride counts a whole row of such tiles.
 - Split-block mode (v6+), YTR colour transform (RGB and RGBA only), and the variants are selected by flags in the surface pointer
@@ -572,8 +666,10 @@ Scoreboarding rules Mesa follows when building a chain (the order in which jobs 
    primitives reach the tiler in submission order.
 3. A tiler job that consumes a vertex job's output takes Dependency 1 = that vertex job's index.
 4. Compute dispatches set Barrier.
-5. Unlike Midgard, Bifrost needs no write-value job to clear the polygon list before the first tiler job; the tiler context and
-   heap are initialised by the hardware **(unverified)** mechanism (Mesa simply omits the job on v6+).
+5. Unlike Midgard, Bifrost needs no write-value job to clear the polygon list before the first tiler job: Mesa omits the job on
+   v6+ and the tiler builds the list from the Tiler Context and Tiler Heap descriptors alone. How the hardware initialises the
+   list (and what it writes to the Tiler Context State words) is not documented by any source; follow Mesa's descriptor
+   contents exactly.
 
 A render pass is submitted as two chains: the vertex/tiler/compute chain on slot 1, then a chain containing one fragment job on
 slot 0. Mesa submits them back to back with the same buffer list; the kernel treats every listed buffer as written, so the
@@ -597,6 +693,12 @@ To start a chain on slot js (offsets in [Job slot registers](MaliBifrost.Registe
 
 When the running chain of a slot completes, the hardware starts the queued one without waiting for software.
 
+kbase (`kbase_job_hw_submit`) differs in details: it waits with a timeout for JS_COMMAND_NEXT to read 0; it writes
+JS_AFFINITY_NEXT = 0 for a chain that uses only the tiler and the full core mask otherwise; it skips the start flush when the
+previous chain on the GPU belonged to the same context and the job asked for it; it sets DISABLE_DESCRIPTOR_WR_BK (bit 15) for
+jobs in protected mode; it writes JS_FLUSH_ID_NEXT before JS_COMMAND_NEXT. THREAD_PRI is always 8 in both drivers. Neither
+driver writes JS_XAFFINITY_NEXT.
+
 ### Completion and errors
 
 Completion is reported in JOB_INT_RAWSTAT: bit js = a chain on slot js finished successfully, bit js + 16 = it failed. The
@@ -608,7 +710,9 @@ handling algorithm (Linux `panfrost_jm_handle_irq`), which copes with both queue
    2. For each slot with its error bit set, write JS_COMMAND_NEXT(js) = 0 (NOP) to cancel the queued chain, and retire the oldest
       chain as failed.
    3. Write JOB_INT_CLEAR = status. Writing CLEAR samples JOB_INT_JS_STATE for those slots; record JS_STATE & (0x10001 << js)
-      for each slot in status.
+      for each slot in status. Bit js of JS_STATE means the slot's current chain is still active, bit js + 16 that its queued
+      chain has not started (kbase register description); kbase counts the chains finished by one interrupt as (chains
+      submitted to the slot) - bit js - bit js + 16.
    4. Re-read JOB_INT_RAWSTAT and loop; this closes the race where the second chain fails between the read and the clear.
 2. For each slot that had events and no failure, if a chain is still recorded as in flight but JS_STATE shows the slot idle,
    that chain also finished (the hardware moved on without a second interrupt); retire it as done.
@@ -617,7 +721,10 @@ handling algorithm (Linux `panfrost_jm_handle_irq`), which copes with both queue
    - 0x04 TERMINATED (after a hard stop): cancelled.
    - Above 0x3F: a fault; fail the chain with an error. On parts with issue TTRX_3076 (Valhall G57, not Bifrost), a JOB_BUS_FAULT
      (0x48) also requires a GPU reset.
-4. After a failure, the chain that was queued behind it was cancelled in step 1.2: if it has already completed its work
+4. kbase handling of two status quirks: a status of NOT_STARTED (0) reported together with the error bit is treated as
+   TERMINATED; a chain that was hard-stopped but reports STOPPED is treated as TERMINATED (G71 issue TMIX_8438). After a soft
+   stop, if JS_TAIL differs from JS_HEAD, kbase replaces the completion code with UNKNOWN (0x7F).
+5. After a failure, the chain that was queued behind it was cancelled in step 1.2: if it has already completed its work
    (no restart address), finish it as cancelled; otherwise, if no reset is pending, restart it with JS_COMMAND_NEXT(js) = 1.
 
 ### Stopping chains
@@ -625,7 +732,8 @@ handling algorithm (Linux `panfrost_jm_handle_irq`), which copes with both queue
 - JS_COMMAND(js) = 2 (SOFT_STOP) stops at the next job boundary; JS_STATUS becomes STOPPED and JS_TAIL holds the job to resume
   from. Because the compute end-point has a four-deep task queue (issue 9435, every model), a soft stop completes only after up
   to four tasks finish.
-- JS_COMMAND(js) = 3 (HARD_STOP) aborts immediately; status TERMINATED.
+- JS_COMMAND(js) = 3 (HARD_STOP) aborts immediately; status TERMINATED. On G71 (TMIX_8438) a hard stop that follows a soft stop
+  closely can report STOPPED; treat that as TERMINATED (kbase does).
 - Commands 4 to 7 apply the soft/hard stop only if the running chain's JOB_CHAIN_FLAG equals 0 (4, 5) or 1 (6, 7). Linux uses
   HARD_STOP_0/1 to kill exactly the chain belonging to a context being destroyed without touching the other chain in the slot.
 
@@ -716,8 +824,10 @@ pointer to the Tiler Context, and a Draw for the fragment stage.
 **Indexed-vertex (IDVS) job, type 10, 384 bytes**: replaces both. Layout: Header @0, Invocation @32, Primitive @40,
 Primitive Size @64, Tiler pointer @72, padding @80, Fragment Draw @128, Vertex Draw @256. The hardware shades only the vertices
 that indices reference, with the position shader from the Vertex Draw; when the Primitive's `Secondary Shader` bit is set it also
-runs a varying shader for vertices of visible primitives. The JM_CONFIG IDVS group size (G52, G76: 0xF) controls the vertex
-batching **(unverified)** semantics. Mesa uses IDVS when the compiler split the vertex shader into position and varying parts.
+runs a varying shader for vertices of visible primitives. The JM_CONFIG IDVS group size (G52, G76) sets how many IDVS tasks
+are sent to a shader core together: groups of (field + 1), so the default 0xF means 16 (kbase DT binding; valid values 0 to
+0x3F; discussed in the 2022 panfrost RFC on LKML). Mesa uses IDVS when the compiler split the vertex shader into position and
+varying parts.
 
 Provoking vertex: for line primitives Mesa sets `First provoking vertex` and selects the provoking vertex through the Draw's
 `Flat Shading Vertex` instead.
@@ -734,7 +844,7 @@ The tiler pointer in each tiler/IDVS job (and the Framebuffer Parameters `Tiler`
 | Sample Pattern | the [Sample Pattern](MaliBifrost.Descriptors.md#sample-pattern) of the render pass |
 | FB Width/Height | render-pass size in pixels (stored minus one) |
 | Heap | address of the 32-byte [Tiler Heap](MaliBifrost.Descriptors.md#tiler-heap) descriptor |
-| Weights, State | zero; the State words are written by the hardware **(unverified)** |
+| Weights, State | zero (Mesa). The genxml names the fields only; no source documents the weights or which State words the hardware writes, so leave them zero |
 
 Tiler Heap: Size = heap size (4096-aligned), Base = Bottom = heap start, Top = heap end.
 
@@ -972,14 +1082,26 @@ Handling order and rules:
   interrupts while the device is marked suspended (the lines are shared).
 
 AS_FAULTSTATUS fields: exception type [7:0] (codes 0xC0-0xEF, see [Exception codes](MaliBifrost.Registers.md#exception-codes)),
-access type [9:8] (0 atomic, 1 execute, 2 read, 3 write), bit 10 decoder fault (1) or slave fault (0), source id [31:16].
+access type [9:8] (0 atomic, 1 execute, 2 read, 3 write), bit 10 decoder fault (1) or slave fault (0), source id [31:16]
+(core id, uTLB and requester fields in [Fault source id](MaliBifrost.Registers.md#fault-source-id)).
+
+JOB_INT_THROTTLE (0x1014) delays the external job interrupt by the programmed number of GPU cycles without delaying
+JOB_INT_STAT; no driver programs it, so leave it at 0. The EVENT_IRQ registers (0x1020-0x102C) and the per-slot EVENT registers
+appear in kbase's register map but are used by no driver; leave them masked.
 
 ## 15. Power, clocks, thermal, reset
 
 ### Power domains inside the GPU
 
 Power-on order is L2, then shader cores, then tiler; power-off order is shader cores, tiler, then L2. Values and timeouts are in
-sections 6 and 7. The core stack registers (0xE00-0xE44) exist on the register map but Linux does not drive them on Bifrost.
+sections 6 and 7. The core stack registers (0xE00-0xE44, from G72 on) are normally driven by the SoC's power domain controller:
+Linux never touches them, and kbase writes STACK_PWRON/STACK_PWROFF (a stack bitmap) only when its `corestack_driver_control`
+option is on, in which case it also sets JM_CONFIG bit 8 and powers the stacks on before the shader cores and off after them.
+
+kbase errata in power management: on parts with GPU2017_1336 (every Bifrost part in kbase's lists) kbase keeps L2 powered while
+the GPU is powered (a build option instead lowers the GPU clock while L2 powers up); on parts with TTRX_921 (every Bifrost part) it
+cleans and invalidates L2 (GPU_CMD = 8) before powering shader cores off, because cache-line evictions can be lost otherwise.
+Linux implements neither.
 
 ### Runtime PM
 
@@ -1020,19 +1142,41 @@ Triggered by a job timeout, an MMU command timeout (AS_ACTIVE stuck), or a fault
    = 0xFFFFFFFF), JOB_INT_CLEAR = 0x00070007, performance counter reset.
 6. Resubmit the chains that had not completed (a soft-stopped chain restarts from its saved TAIL), then JOB_INT_MASK = 0x00070007.
 
+### Protected mode
+
+Not used by Linux. kbase's sequence (`backend/gpu/mali_kbase_jm_rb.c`, `mali_kbase_pm_driver.c`):
+
+Enter:
+
+1. Disable performance counters.
+2. Power shader cores and L2 off through a power override.
+3. On an ACE system, wait for L2 to be off, then set COHERENCY_ENABLE = ACE-Lite (0).
+4. On parts with TGOX_R1_1234 (section 16), power L2 on again under an override reference and wait until it is on.
+5. Write GPU_CMD = 9 (SET_PROTECTED_MODE), or call the platform's protected-mode callback (a secure monitor may own the switch).
+   GPU_STATUS bit 7 then reads 1.
+6. Run the protected jobs with JS_CONFIG bit 15 (DISABLE_DESCRIPTOR_WR_BK) set.
+
+Exit: power L2 off, then soft-reset the GPU (the only way out of protected mode), check that GPU_STATUS bit 7 reads 0, restore
+the coherency mode and re-enable counters. Protected memory itself is a platform (TrustZone) matter that no source describes.
+
 ### Performance counters
 
 1. Enable (the dump buffer must be mapped in an address space that is bound, section 9): write GPU_INT_CLEAR = 0x10000
    (PERFCNT_SAMPLE_COMPLETED); GPU_CMD = 3 (PERFCNT_CLEAR); bind the AS and keep a reference on it; start the cycle counter
    (GPU_CMD = 5, reference-counted together with jobs that request it); write PRFCNT_JM_EN, PRFCNT_SHADER_EN, PRFCNT_MMU_L2_EN and
    PRFCNT_TILER_EN = 0xFFFFFFFF (in that order); then PERFCNT_CFG = AS << 4 | SETSEL(counterset) << 8 | 1 (mode MANUAL; 0 is OFF,
-   2 is TILE). Counter sets 0 and 1 exist on Bifrost (the SETSEL field is written only on Bifrost and later).
+   2 is TILE). Counter sets 0 and 1 exist on Bifrost (the SETSEL field is written only on Bifrost and later). kbase
+   (`backend/gpu/mali_kbase_instr_backend.c`) writes the enables its client asked for rather than all ones, and orders it
+   differently: wait for GPU_STATUS bit 2 (PRFCNT_ACTIVE) to clear, write PERFCNT_CFG = AS << 4 | set << 8 | 0 (OFF), wait
+   for PRFCNT_ACTIVE again, write PERFCNT_BASE, the JM, shader, MMU/L2 and tiler enables, then PERFCNT_CFG again with mode
+   MANUAL; disable is a wait for PRFCNT_ACTIVE to clear, then PERFCNT_CFG = 0.
 2. Sample: write PERFCNT_BASE_LO/HI = the dump buffer GPU VA; GPU_INT_CLEAR = 0x30000 (CLEAN_CACHES_COMPLETED and
    PERFCNT_SAMPLE_COMPLETED); GPU_CMD = 4 (PERFCNT_SAMPLE). When PERFCNT_SAMPLE_COMPLETED arrives: if the selected coherency is
    ACE the dump is complete; otherwise (ACE-Lite or none) issue GPU_CMD = 7 (CLEAN_CACHES) and the dump is complete when
    CLEAN_CACHES_COMPLETED arrives. Linux waits at most 1 s. GPU_STATUS bit 2 (PRFCNT_ACTIVE) reads 1 while a sample is in progress.
 3. Dump buffer size = (L2 slices + fls(SHADER_PRESENT) + 2) blocks x 64 counters x 4 bytes, where L2 slices = MEM_FEATURES[11:8]
-   + 1 (cores missing from a sparse SHADER_PRESENT still get a block). Layout per chip in
+   + 1 (cores missing from a sparse SHADER_PRESENT still get a block; kbase lays out the buffer the same way, so Mesa's
+   popcount-based reading is wrong for sparse masks). The first four values of each block are a header. Layout per chip in
    [MaliBifrost.Counters.md](MaliBifrost.Counters.md).
 4. Disable: PERFCNT_CFG = 0 (OFF), then PRFCNT_JM_EN, PRFCNT_SHADER_EN, PRFCNT_MMU_L2_EN, PRFCNT_TILER_EN = 0; stop the cycle
    counter (GPU_CMD = 6 when its last user goes) and release the AS reference.
@@ -1053,13 +1197,15 @@ is a Linux convention, not a hardware format.
 
 | Issue | Chips | Condition | Effect and workaround | Linux status |
 |---|---|---|---|---|
-| 9435 | all | always | The compute end-point has a 4-deep task queue; a soft stop completes only after up to four tasks finish. Allow for it in stop timeouts. | Listed, no code |
-| TMIX_8463 | G71 | all revisions | L2 must not be in a power transition when the GPU is reset; busy-wait (with a bound) for L2_PWRTRANS to clear before resetting. | Listed, no code |
-| TMIX_8438 | G71 | all revisions | A hard stop issued shortly after a soft stop can report STOPPED instead of TERMINATED. | Listed, no code |
+| 9435 | all | always | The compute end-point has a 4-deep task queue; a soft stop completes only after up to four tasks finish. kbase: soft-stop timeouts would have to be 4x longer for OpenCL conformance, so it runs its scheduling (soft-stop) timer only when at least two compute contexts or at least one graphics context are active. | Listed, no code (kbase implements) |
+| TMIX_8463 | G71 | all revisions | L2 must not be in a power transition when the GPU is reset; busy-wait (bounded by the cache-clean timeout) for L2_PWRTRANS to read 0 before resetting. | Listed, no code (kbase implements) |
+| TMIX_8438 | G71 | all revisions | A hard stop issued shortly after a soft stop can report STOPPED instead of TERMINATED; treat STOPPED after a hard stop as TERMINATED. | Listed, no code (kbase implements) |
 | T76X_3953 | G71 | r0p0 status 1 ("05dev0", revision 0x0001) | Tiler clock gating stalls the GPU: set TILER_CONFIG bit 0. | Implemented |
 | G71 coherency | G71 | COHERENCY_FEATURES reads ACE only | Write JM_CONFIG = 0xC to force-advertise ACE-Lite and ACE. | Implemented |
-| TGOX_R1_1234 | G31 | r1p0 | Protected mode leaks data through L2; the kernel must manage L2 around protected jobs. | Listed, no code (protected mode unused) |
-| TLS hashing | G31, G76 | always | SHADER_CONFIG bit 17 (TLS_HASH_ENABLE) must be set. | Implemented |
+| TGOX_R1_1234 | Linux: G31 r1p0; kbase: TGOX (G52) r1p0 | entering protected mode | L2 must be powered on (and kept on through an override reference) before GPU_CMD = SET_PROTECTED_MODE is written. | Listed, no code (protected mode unused); kbase implements |
+| TLS hashing | Linux: G31, G76; kbase: G52, G76 | always | SHADER_CONFIG bit 17 (TLS_HASH_ENABLE) must be set. | Implemented |
+| GPU2017_1336 | all (kbase) | always | kbase keeps L2 powered whenever the GPU is powered (or slows the clock during L2 power-up). Meaning of the erratum not stated. | Not listed by Linux |
+| TTRX_921 | all (kbase) | shader core power-off | Clean and invalidate L2 before powering shader cores off (evictions can be lost). | Not listed by Linux |
 | IDVS group size | G52, G76 | always | JM_CONFIG IDVS group size = 0xF. | Implemented |
 | Amlogic power override | Amlogic G12A/GXM SoCs | compatible string | Write PWR_KEY = 0x2968A819, then PWR_OVERRIDE1 = 0x00200FFF (meaning undocumented), at every power-on. | Implemented |
 | MediaTek page tables | MT8188, MT8192, MT8370 (MT8188/MT8192 are Valhall G57) | compatible string | Use the AArch64 4K page-table format instead of Mali LPAE. | Implemented |
@@ -1072,7 +1218,32 @@ is a Linux convention, not a hardware format.
 | v7 fixed-function RGB1 | v7 | fixed-function blend | Use RGBA, not RGB1, as the conversion component order. | Mesa |
 | Blend shader address | v6, v7 | blend shaders | Blend shader must share the upper 32 address bits with the fragment shader. | Mesa |
 | DST_ALPHA blending | v6, v7 | target without alpha | Program SRC=DST_ALPHA, DST=1-DST_ALPHA, ADD as opaque. | Mesa |
-| Executable placement | all | executable buffers | Never cross a 16 MiB boundary (24-bit PC) or a 4 GiB boundary; no start/end on a 4 GiB boundary, not within 16 MiB below one; Linux aligns to the size. | Linux |
+| Executable placement | all | executable buffers | Never cross a 16 MiB boundary (24-bit PC) or a 4 GiB boundary; no start/end on a 4 GiB boundary, not within 16 MiB below one; Linux aligns to the size, kbase to 16 MiB. | Linux, kbase |
+
+### kbase errata lists per revision
+
+kbase (`mali_base_hwconfig_issues.h`, revision mapping in `mali_kbase_hw.c`) attaches these issue numbers. "+" marks the
+difference from the row above it.
+
+| Part | Revisions | Issues |
+|---|---|---|
+| G71 (TMIX) | r0p0 status 1 (0x0001) | 9435, 10682, 11054, T76X_3953, TMIX_7891, TMIX_8042, TMIX_8133, TMIX_8138, TMIX_8206, TMIX_8343, TMIX_8463, TMIX_8456, TMIX_8438, TSIX_2033, TTRX_921, GPU2017_1336, TITANHW_2710, GPU2022PRO_148, TITANHW_2938 |
+| G71 | r0p0 (0x0002), r0p1 (0x0010) | as above with TMIX_7940 instead of T76X_3953 |
+| G72 (THEX) | r0p0 to r0p2 (incl. status 1) | 9435, 10682, 11054, TMIX_7891, TMIX_8042, TMIX_8133, TSIX_2033, TTRX_921, GPU2017_1336, TITANHW_2710, GPU2022PRO_148, TITANHW_2938 |
+| G72 | r0p3 | as above without 11054 |
+| G51 (TSIX) | r0p0, r0p1 | 9435, 11054, TMIX_8133, TSIX_1116, TSIX_2033, TSIX_1792, TTRX_921, GPU2017_1336, TTRX_3464, TITANHW_2710, GPU2022PRO_148, TITANHW_2938 |
+| G51 | r1p0 | as above without TSIX_1792 |
+| G51 | r1p1 | as r1p0 without 11054 |
+| G31 (TDVX) | r0p0 | 9435, TMIX_8133, TSIX_1116, TSIX_2033, TTRX_921, GPU2017_1336, TTRX_3464, TITANHW_2710, GPU2022PRO_148, TITANHW_2938 |
+| G76 (TNOX) | r0p0 | the G31 list + TNOX_1194, KRAKEHW_2321 |
+| G52 (TGOX) | r0p0 | the G31 list + TNOX_1194, KRAKEHW_2321 |
+| G52 | r1p0 | the G31 list + TGOX_R1_1234, KRAKEHW_2321 |
+
+kbase code acts on 9435, T76X_3953, TMIX_8463, TMIX_8438, TGOX_R1_1234, TTRX_921 and GPU2017_1336 (described above); TSIX_2033 is
+handled in user mode (section 11); TITANHW_2938 is used only by CSF (Valhall and later) code. For 10682, 11054, TMIX_7891,
+TMIX_7940, TMIX_8042, TMIX_8133, TMIX_8138, TMIX_8206, TMIX_8343, TMIX_8456, TSIX_1116, TSIX_1792, TNOX_1194, TTRX_3464,
+TITANHW_2710, GPU2022PRO_148 and KRAKEHW_2321 no kernel code exists in the tree examined; their effects are handled (if at all) in
+Arm's closed user-mode driver and are not documented.
 
 ## 17. Kernel-to-user interface
 
@@ -1110,8 +1281,9 @@ At most 64 JM contexts per open file. A SUBMIT with the FS requirement goes to s
 ## 18. Implementation checklist
 
 1. **Probe and identify.** Map the registers, enable clocks/regulators/power domains, soft reset (hard-reset fallback), read
-   GPU_ID and the feature registers, match the model table. Test: GPU_ID decodes to the expected product; SHADER_PRESENT,
-   L2_PRESENT, AS_PRESENT, JS_PRESENT are plausible; reset completes on cold boot and after a second reset.
+   GPU_ID and the feature registers, match the model table, write COHERENCY_ENABLE. Test: GPU_ID decodes to the expected product;
+   SHADER_PRESENT, L2_PRESENT, AS_PRESENT, JS_PRESENT, JS_FEATURES(0..2) are plausible (record them: the per-chip values are not
+   published); reset completes on cold boot and after a second reset; GPU_STATUS bit 7 reads 0 after reset.
 2. **Power.** Program the quirk registers, power L2, shader cores, tiler; power off in reverse order. Test: READY equals the
    requested bitmaps; PWRTRANS returns to 0; repeated cycles work.
 3. **Interrupts.** Wire all three lines with mask/clear handling. Test: CLEAN_CACHES via GPU_CMD = 8 raises the GPU interrupt.
@@ -1137,36 +1309,72 @@ At most 64 JM contexts per open file. A SUBMIT with the FS requirement goes to s
     reset sequence; work submitted afterwards must run.
 13. **Runtime PM and DVFS.** Autosuspend after idle, resume with a full reset; OPP changes under load.
 14. **Counters.** Enable, sample, check the block layout against [MaliBifrost.Counters.md](MaliBifrost.Counters.md) (GPU_ACTIVE
-    increases while a job runs).
+    increases while a job runs; header value 2 of each block equals the enable mask).
+15. **Errata.** On G71, wait for L2_PWRTRANS = 0 before reset (TMIX_8463) and treat STOPPED after a hard stop as TERMINATED
+    (TMIX_8438). Decide the TLS-hashing set (section 1) on the chips at hand.
+16. **Protected mode** (only if the platform provides secure memory): the enter and exit sequences of section 15.
 
 ## 19. Open gaps
 
-- No statement in this document was checked on real hardware.
-- PWR_OVERRIDE0/1 field meanings are undocumented; only the Amlogic value 0x00200FFF is known.
-- The 3-bit L2_MMU_CONFIG read/write limit fields (G31, G76): the header's masks contradict its shift constants; the encoding is
-  unconfirmed. Linux never writes L2_MMU_CONFIG.
-- JS slot 2, JS_XAFFINITY, JOB_INT_THROTTLE and the JS_FEATURES bit meanings are not used or decoded by the sources.
-- The exact split of JOB_INT_JS_STATE between bit js and bit js + 16 (current versus queued chain) is inferred.
-- COHERENCY_ENABLE is never written by Linux; whether the hardware defaults to the right protocol is not stated.
-- Whether a FLUSH_PT/FLUSH_MEM command releases the lock taken by LOCK (Linux never issues UNLOCK) is inferred from Linux's usage.
-- Multi-core-group parts (L2_PRESENT with more than one bit) and the core-mask formula for them are untested; no supported
-  Bifrost part has them.
-- Protected mode and the TGOX_R1_1234 (G31 r1p0) workaround are not implemented anywhere in the sources.
-- TMIX_8463 and TMIX_8438 (G71) are listed but not worked around in Linux.
-- Semantics of the IDVS group size, the TLS hashing scheme, the Tiler State and Weights words, and how the hardware initialises
-  the polygon list without a write-value job are not documented.
-- The 24-bit program counter (no shader may cross a 16 MiB boundary) is stated by Linux; why executable buffers must also keep
-  clear of the 16 MiB below a 4 GiB boundary is not explained by the sources.
-- The SoC-to-GPU-model mapping is only partly given by the sources (Amlogic: T820/G31/G52; MT8188 and MT8192: Valhall G57); the
-  GPUs of MT8183, MT8186, MT8370, the Renesas RZ parts and the Allwinner H616 are not named.
-- Address-space count per chip (AS_PRESENT) is not listed by the sources; read it at run time.
-- Performance counter blocks: Linux sizes the dump buffer with fls(SHADER_PRESENT) core blocks, Mesa reads popcount(SHADER_PRESENT)
-  blocks; they agree only when the core mask has no holes.
-  How the hardware places the shader-core blocks for a sparse core mask is not stated (also noted in the Counters companion).
-- Counter sets (SETSEL 0 and 1) and SHADER_CONFIG ALT_COUNTERS: which counters set 1 selects is not documented; Mesa samples set 0.
-- AFBC: which body slot the GPU writes a given superblock's payload to is not stated; Mesa only sizes the body.
-- v6 linear row-stride alignment for formats whose byte-sized channels differ in width (Mesa's test looks at the first channel
-  only).
-- The JM_CONFIG bit 2 overlap (JOB_THROTTLE_ENABLE versus the G71 FORCE_COHERENCY_FEATURES field) is product specific; the
-  width of the forced-coherency field is not given.
-- Display and video: not part of the GPU; see the SoC's display and codec documents.
+Each entry says what is unknown, what was searched, and what would settle it. Sources searched for every entry: Linux, Mesa,
+kbase g29p1 and r18p0 (Rockchip tree and its uAPI headers), mesa-amber, igt-gpu-tools, the Linux bindings, the web.
+
+### Needs a hardware test
+
+The sources document the expected behaviour; only a run on hardware can confirm it.
+
+- **Nothing here was checked on real hardware.** Settled only by running the checklist of section 18 on each chip.
+- JOB_INT_JS_STATE: bit js = current chain active, bit js + 16 = queued chain waiting (kbase register description and kbase's
+  completion counting).
+- JOB_INT_THROTTLE delays only the external interrupt line, not JOB_INT_STAT (kbase r18p0 description).
+- JS_XAFFINITY bit 0 enable, bit 8 tiler, bit 16 L2 (kbase r18p0 and g29p1 headers); unused by all drivers.
+- FLUSH_PT/FLUSH_MEM release the lock taken by LOCK on Bifrost (kbase states it; Linux and kbase rely on it).
+- The L2_MMU_CONFIG 2-bit and 3-bit limit encodings (kbase `mali_kbase_config_defaults.h`).
+- The IDVS group size meaning (tasks per group = value + 1) and its effect on G52 and G76.
+- Sparse AFBC: the GPU places superblock k's payload in slot k of the body (Linux `drm_fourcc.h`).
+- STACK_PWRON/PWROFF are writable (kbase) rather than read-only (Linux header) on G72 and later.
+- Protected-mode entry and exit (kbase sequence, section 15), including TGOX_R1_1234 on whichever of G31/G52 r1p0 has it.
+- The SoC-to-GPU table of section 1 (from LKML threads and device-tree patches): confirm by reading GPU_ID on each SoC.
+- **JM_CONFIG FORCE_COHERENCY_FEATURES value.** Linux writes 0xC; kbase r18p0 and g29p1 both write 0x4 (protocol numbers 0 | 1
+  shifted by 2; section 5 and the Registers companion). Neither gives the field width. Experiment on a G71 whose
+  COHERENCY_FEATURES reads ACE only: write each value and read COHERENCY_FEATURES back.
+- **G31/G52 disagreement** for TLS_HASHING, the 3-bit L2_MMU_CONFIG layout and TGOX_R1_1234 (Linux: G31; kbase: G52, by
+  product code 7.2). Mainline follows Linux. Experiment: on G31 and G52 run a spilling shader with TLS_HASH_ENABLE on and off;
+  write 7 to L2_MMU_CONFIG bits 14:12 and read back.
+- **v6 linear row-stride alignment** for formats with whole-byte channels of different widths: Mesa tests only the first
+  channel. A driver can stay safe by aligning to the whole pixel size. Experiment on G71/G72: import linear images of such a
+  format with strides aligned to the first channel only and to the pixel size, and compare sampling results.
+- **What an absent core's counter block contains** for a sparse core mask (its position is settled). Experiment: a chip with a
+  sparse SHADER_PRESENT.
+
+### No public source
+
+- **Meaning of most errata.** 10682, 11054, TMIX_7891/7940/8042/8133/8138/8206/8343/8456, TSIX_1116/1792, TNOX_1194, TTRX_3464,
+  TITANHW_2710, GPU2022PRO_148, KRAKEHW_2321, GPU2017_1336: kbase lists them without kernel code or description; their handling,
+  if any, is in Arm's closed user-mode driver. Not settable by experiment without Arm's errata notices.
+- **Counter sets 1 and 2 and SHADER_CONFIG ALT_COUNTERS.** kbase confirms set 1 exists only for the shader-core and memory-system
+  blocks on JM parts but names no counters. Experiment: sample set 1 under a known workload and correlate.
+
+### Not needed by a driver
+
+The hardware detail is unknown, but a driver works without it, as stated for each.
+
+- **PWR_OVERRIDE0/1 fields.** Only the Amlogic value 0x00200FFF is known, and it is the only value any driver writes.
+- **AFBC_FEATURES bits.** Drivers only test the register for zero.
+- **AS_TRANSCFG INA_BITS and OUTA_BITS widths.** Start bits 6 and 14 are known; Linux writes INA_BITS = 55 - VA bits and kbase
+  writes 0, and both work.
+- **JS_CONFIG THREAD_PRI width.** Linux and kbase only ever write 8.
+- **TLS hashing scheme.** Only the enable bit is known; Mesa sizes the TLS buffer the same way with or without hashing.
+- **Tiler Context State words, Tiler Weights, and the polygon-list initialisation** on v6+. Mesa leaves them zero and the
+  hardware initialises the list itself; the genxml names the fields only.
+- **Per-chip AS_PRESENT and JS_FEATURES values.** A driver reads the registers; only kbase's software model gives values
+  (8 address spaces; JS_FEATURES 0x20E/0x1FE/0x7E).
+- **EVENT_IRQ and per-slot EVENT registers, GPU_USER_IN/OUT, REVIDR, the stage-2 MMU block, the binding's `event` interrupt:**
+  present in kbase's map or the binding, used by no driver; leave them masked or unused.
+- **Reset value of COHERENCY_ENABLE.** A driver writes the register after every reset (section 7), as kbase does.
+- **Why executable memory must keep off 4 GiB boundaries.** Both Linux and kbase enforce the rule (section 9); the reason is
+  not stated anywhere, and following the rule is enough.
+- **Fault source-id core-id to unit mapping** for Bifrost. kbase decodes it only for architecture 9 and later; the id is used
+  only in fault reports.
+
+Display and video are not gaps: the GPU has neither (sections 12 and 13).

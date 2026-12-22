@@ -2143,7 +2143,8 @@ length 2 dwords, length bias 2, header dword `0x61020000`, engine render
 
 The Sandy Bridge description file leaves these out, but the blitter engine accepts the same encodings (the kernel header
 `drivers/gpu/drm/i915/gt/intel_gpu_commands.h` lists the same opcodes without a generation limit). On Sandy Bridge they must be
-placed in the blitter ring (BCS), not the render ring. Not exercised by the Mesa gen6 driver (unverified on hardware).
+placed in the blitter ring (BCS), not the render ring. The Sandy Bridge PRM (Vol. 1 Part 5) defines the same layouts; every blitter
+command, with the Sandy Bridge additions (Y tiling through BCS_SWCTRL), is in [Gen6SandyBridge.Blitter.md](Gen6SandyBridge.Blitter.md).
 
 ### XY_COLOR_BLT
 

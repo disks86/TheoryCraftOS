@@ -37,7 +37,7 @@ Total: 128 bits. One instruction = four 32-bit words; a program is an array of t
 | 67 | 1 | store0_temporary | bool |  |
 | 68 | 1 | store1_temporary | bool |  |
 | 69 | 1 | branch | bool |  |
-| 70 | 1 | branch_target_lo | bool |  |
+| 70 | 1 | branch_target_lo | bool | inverted bit 8 of the 9-bit branch target (1 = target below 256) |
 | 71-73 | 3 | store0_src_x | store_src |  |
 | 74-76 | 3 | store0_src_y | store_src |  |
 | 77-79 | 3 | store1_src_z | store_src |  |
@@ -253,7 +253,7 @@ Total: 62 bits.
 | 24-28 | 5 | type | sampler_type |  |
 | 29 | 1 | offset_en | bool |  |
 | 30-41 | 12 | index | unsigned |  |
-| 42-61 | 20 | unknown_2 | unsigned | Mesa writes binary 00111001000000000001 |
+| 42-61 | 20 | unknown_2 | unsigned | Mesa writes binary 00111001000000000001; bit 42 = reset texture summation (must be 1), bit 43 = ignore texture unit output (must be 0), GX525 erratum 650468 |
 
 #### `ppir_codegen_field_uniform`
 
@@ -474,7 +474,8 @@ Total: 73 bits.
 
 #### `vec4_mul_op`
 
-Opcodes 0-7 (not listed in the enumeration) are multiplies; 1-3 and 5-7 carry a power-of-two scale, see MaliUtgard.md section 11.4.
+Opcodes 0-7 (not listed in the enumeration) are arg0 x arg1 x 2^x with x = the opcode as a 3-bit two's-complement number (1-3 =
+x2..x8, 4-7 = /16../2; limadriver wiki), see MaliUtgard.md section 11.4.
 
 | Value | Name | Note |
 |-------|------|------|
@@ -488,7 +489,7 @@ Opcodes 0-7 (not listed in the enumeration) are multiplies; 1-3 and 5-7 carry a 
 | 15 (0x0f) | vec4_mul_op_eq | 1.0 if a == b |
 | 16 (0x10) | vec4_mul_op_min | min(a, b) |
 | 17 (0x11) | vec4_mul_op_max | max(a, b) |
-| 31 (0x1f) | vec4_mul_op_mov | move; Mesa writes the operand to arg0 (its header names arg1) |
+| 31 (0x1f) | vec4_mul_op_mov | move; the operand is in the arg0 field (the low operand field), where Mesa writes it; see MaliUtgard.md section 11.4 |
 
 #### `outmod`
 
@@ -522,7 +523,8 @@ Opcodes 0-7 (not listed in the enumeration) are multiplies; 1-3 and 5-7 carry a 
 
 #### `float_mul_op`
 
-Opcodes 0-7 (not listed in the enumeration) are multiplies; 1-3 and 5-7 carry a power-of-two scale, see MaliUtgard.md section 11.4.
+Opcodes 0-7 (not listed in the enumeration) are arg0 x arg1 x 2^x with x = the opcode as a 3-bit two's-complement number (1-3 =
+x2..x8, 4-7 = /16../2; limadriver wiki), see MaliUtgard.md section 11.4.
 
 | Value | Name | Note |
 |-------|------|------|
@@ -536,7 +538,7 @@ Opcodes 0-7 (not listed in the enumeration) are multiplies; 1-3 and 5-7 carry a 
 | 15 (0x0f) | float_mul_op_eq | 1.0 if a == b |
 | 16 (0x10) | float_mul_op_min | min(a, b) |
 | 17 (0x11) | float_mul_op_max | max(a, b) |
-| 31 (0x1f) | float_mul_op_mov | move; Mesa writes the operand to arg0 (its header names arg1) |
+| 31 (0x1f) | float_mul_op_mov | move; the operand is in the arg0 field (the low operand field), where Mesa writes it; see MaliUtgard.md section 11.4 |
 
 #### `float_acc_op`
 
@@ -555,7 +557,7 @@ Opcodes 0-7 (not listed in the enumeration) are multiplies; 1-3 and 5-7 carry a 
 | 20 (0x14) | float_acc_op_dFdx |  |
 | 21 (0x15) | float_acc_op_dFdy |  |
 | 23 (0x17) | float_acc_op_sel | multiplier result of this instruction ? arg0 : arg1 |
-| 31 (0x1f) | float_acc_op_mov | move; Mesa writes the operand to arg0 (its header names arg1) |
+| 31 (0x1f) | float_acc_op_mov | move; the operand is in the arg0 field (the low operand field), where Mesa writes it; see MaliUtgard.md section 11.4 |
 
 #### `combine_scalar_op`
 
@@ -579,3 +581,17 @@ A discard is the branch field (73 bits) with these contents:
 - word0 = 0x007F0003
 - word1 = 0x00000000
 - word2 = 0x000
+
+## Notes from other sources
+
+Added by hand (not generated); sources are named in MaliUtgard.md section 2.
+
+- GP `complex_op` 10 sets the temporary-store address register and the first load address register at once from the pass unit's
+  result (limadriver wiki "Lima ISA", which numbers them address registers 0 and 1; Mesa does not define it).
+- GP source 8 was seen in an Arm workaround shader in a position where 21 (unused) is expected (limadriver wiki); 9-11 are unknown.
+- PP vec4 and scalar adder opcodes 1-3 and 5-7 are scaled additions, (arg0 + arg1) x 2^x with the same opcode encoding as the
+  multipliers (GX525 erratum 654867 names opcodes 1-3 and 5-7 of both adders as scaled additions; Mesa's scalar-adder encoder uses
+  the multiplier's shift-to-opcode mapping for them).
+- PP varying field: `source_type` x 4 + `perspective` is one 4-bit source code when `source_type` is 2 or 3: 8 varying as cube
+  coordinates, 9 register as cube coordinates, 10 normalise a vec3 register, 11 gl_FragCoord, 12 gl_PointCoord, 13 gl_FrontFacing
+  (limadriver wiki; Mesa's values agree).

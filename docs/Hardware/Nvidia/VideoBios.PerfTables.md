@@ -32,6 +32,20 @@ The token's data is an array of u32 ROM pointers; the offsets differ between tok
 | | +0x58 | u32 | Fan table |
 | | +0x60 | u32 | P0260 table (GM107 graphics init) |
 
+NVIDIA's BIT specification (`nvidia-open-gpu-doc`, `BIOS-Information-Table`) names every u32 of the version 2 token. Its names
+for the slots nouveau uses, and for the others, in order from +0x00 in steps of 4: performance; memory clock (nouveau's rammap);
+memory tweak (timing); power control (+0x0c, which nouveau reads as the voltage table); thermal control (+0x10, the thermal table);
+thermal device; thermal coolers; performance settings script (+0x1c); continuous virtual binning (+0x20, nouveau's vmap); Ventura;
+power sensors (+0x28, iccsense); power policy (+0x2c, nouveau's power budget); P-state clock range (+0x30, boost); voltage
+frequency (+0x34, cstep); virtual P-state (+0x38); power topology; power leakage; performance test specifications; thermal
+channel; thermal adjustment; thermal policy; P-state memory clock frequency (+0x54); fan cooler (+0x58, nouveau's fan table); fan
+policy; DI/DT (+0x60, nouveau's P0260); fan test; voltage rail (+0x68); voltage device (+0x6c); voltage policy (+0x70); low-power,
+low-power PCIe, low-power PCIe platform, low-power GR, low-power MS, low-power DI, low-power GC6, low-power PSI (+0x74 - +0x90);
+thermal monitor (+0x94); overclocking (+0x98); low-power NVLink (+0x9c). Version 1 (deprecated) holds performance, memory tweak,
+drive/slew, board temperature control, GPIO voltage select, an 8-bit AGP/PCIe clock in MHz, and NVCLK performance pointers. The
+performance settings script is a devinit script that may be parsed for the register values of a P-state: it reads no hardware
+apart from the memory strap, and parsing stops at DONE.
+
 The perf pointer at +0 is used for token versions 1 and 2. A pointer of 0 means the table is absent. The reference requires these
 minimum token lengths (version 2): current sensor 0x2c, power budget 0x30, boost 0x34, clock step 0x38, vpstate 0x3c, fan 0x5c,
 P0260 0x64. It does not check the length for the perf, rammap, timing, thermal, voltage and vmap pointers; a driver should treat any
@@ -53,6 +67,13 @@ order `+0 header length`, `+1 version`, `+2 entry count`, `+3 entry length`, and
 | 2 (length >= 5) | +0x03 | u16 | M0203 table (memory type and strap groups) |
 | 2 (length >= 9) | +0x05 | u32 | M0205 table (training patterns) |
 | 2 (length >= 13) | +0x09 | u32 | M0209 table (training value packing) |
+| 2 | +0x0d | u32 | memory partition information table (BIT specification) |
+| 2 | +0x11 | u32 | memory script list: u32 pointers to devinit scripts that program the framebuffer registers (BIT specification) |
+
+The BIT specification names version 2 byte +0 the "memory strap data count" (the number of values per row in the XMEMSEL init
+opcodes), +1 the strap translation table and +3 the memory information table (nouveau's M0203), and marks +0x05 - +0x0c reserved;
+nouveau reads the M0205 and M0209 pointers there. Version 1 (deprecated): +0 u16 memory reset script, +2 strap data count, +3 u16
+strap translation table, then u16 scripts for data VREF on, data DQS on, data DLCELL on and DLCELL off.
 
 ## 2. Performance table (perf)
 
@@ -118,7 +139,8 @@ Clock domain indexes of the version 0x40 sub-entries (and of the boost table):
 | 0x0a | PMU | | |
 | 0x0b | hub "hubk07" | | |
 
-The "hubkNN" names are the reference driver's names for clocks whose function is not documented (unverified).
+The "hubkNN" names are nouveau's labels for hub-side clock domains; no available source (nouveau, the NVIDIA BIT and table
+specifications, open-gpu-kernel-modules) says which unit each drives, so they stay unnamed here (see Open gaps in VideoBios.md).
 
 ### Building P-states (reference behaviour)
 
@@ -150,7 +172,7 @@ Version 0x50:
 | Offset | Width | Field |
 |---|---|---|
 | +0x04 | u8 | flags: bit 0 = PWM regulator (else GPIO VID), bit 1 = ranged (GPIO mode) |
-| +0x05 | u32 | PWM mode: PWM frequency in Hz; the reference divides it by 1000 (kHz) (unverified unit) |
+| +0x05 | u32 | PWM mode: PWM frequency; nouveau treats it as Hz and divides by 1000 to get kHz. No NVIDIA document for this table (the BIT specification calls the slot "power control table") was found to confirm the unit. |
 | +0x06 | u8 | GPIO mode: VID mask |
 | +0x0a | u32 | minimum voltage (uV) |
 | +0x0e | u32 | maximum voltage (uV) |
@@ -314,7 +336,10 @@ linear fan control. Fan type values other than 0, 1 and 2 are unknown.
    divided by the frequency (fan table / thermal 0x26), or the perf table divisor when no frequency is given;
    `duty = (period * percent + 99) / 100`. On NV40 and earlier, and when the GPIO's log[0] bit 0 is set, the PWM is inverted:
    program `period - duty`. Reading back: `percent = duty * 100 / period` with the same inversion.
-3. Otherwise toggle the GPIO (on = duty above the midpoint (unverified threshold)).
+3. Otherwise drive the fan GPIO as a software PWM (nouveau `therm/fantog.c`; there is no on/off threshold): a period of 100 ms
+   (10 Hz); at each timer event invert the line; after switching it on, wait `percent x period / 100`, after switching it off
+   wait the rest of the period. At 0 % or 100 % the line stays in the matching state and no timer is set. The starting duty is
+   100 %. The PWM output of the GPIO pin is switched off first, where the chip has one.
 4. A tachometer is GPIO function 0x3d (fan sense).
 5. Unless an immediate change is requested, move the duty towards the target in steps of at most 3 %, waiting the bump period
    (thermal 0x3b, ms) between raising steps and the slow-down period (0x3c, ms) between lowering steps.
@@ -373,13 +398,23 @@ BIT 'P' v2 +0x38, version 0x10.
 Entry: +0 P-state, +5 u16 graphics clock (MHz). The "base" and "boost" clocks are those of the entries named in the header (0xff
 = none).
 
+NVIDIA's virtual P-state table specification (version 0x10, GF11x - GM20x; Pascal changes it) gives: header 20 bytes (`+1` header
+size 20, `+2` base entry size 5, `+3` domain frequency entry size 2, `+4` domain frequency count, `+5` entry count, `+0x11` index
+of the "rated TDP" vP-state, which it calls the base clock; its field list (six bytes, 11 reserved, the index, 5 reserved) adds up
+to 23 bytes although it gives the header size as 20, so locate entries with the header's own size byte); entry `+0` P-state (0xff = skip entry), `+1` - `+4` reserved, then one
+u16 frequency (MHz, 0 = no limit) per clock domain, indexed by the clock domain enumeration; the non-zero one is the GPC clock.
+Entry `i` is at `table + header size + i x (base size + count x domain size)`. Disagreement: the specification takes the base
+clock from header +0x11, which nouveau calls the TDP index, while nouveau takes "base" from +0x0f (a byte the specification marks
+reserved). Mainline follows its own reading; use +0x11 for the base clock.
+
 ## 10. Power budget table
 
 BIT 'P' v2 +0x2c (token length at least 0x30), versions 0x20 and 0x30. Header: `+1 header length`, `+2 entry length`, `+3
 entry count`, and the "cap" entry index at +0x09 (v0x20) or +0x0a (v0x30); 0xff = none; an index at or above the count is
 invalid. Entry: `+0x02 u32 min`, `+0x06 u32 average`, `+0x0a u32 max`. The reference reports average as the power cap and max as
-the critical power, in the unit Linux hwmon uses for power (microwatts); the unit of the table values is therefore assumed to be
-uW (unverified; it could be mW with a conversion elsewhere).
+the critical power, in the unit Linux hwmon uses for power (microwatts), so nouveau treats the table values as uW. The BIT
+specification calls this slot the "power policy table" but no NVIDIA layout of it is published; the unit stays nouveau's
+assumption (see Open gaps in VideoBios.md).
 
 ## 11. Current sensor (iccsense) table
 
@@ -439,8 +474,9 @@ The count of RAM configurations (`g` in the init opcodes) is the 'M' count byte.
 
 ### M0203 (memory types by strap), version 0x10
 
-Header: `+1 header length`, `+2 entry length`, `+3 entry count`, `+4 type` (0 = RAM configuration), `+5 u16 pointer`
-(unverified meaning). Entry: byte 0 bits 3:0 = memory type, bits 7:4 = strap; byte 1 bits 3:0 = group.
+The BIT specification calls this the "memory information table" (BIT 'M' v2 +3); the MEM_INFO init opcode (0x9e) looks its entry
+up from the memory strap and memory ID. Header: `+1 header length`, `+2 entry length`, `+3 entry count`, `+4 type` (0 = RAM
+configuration), `+5 u16 pointer` (nouveau reads it but no source says what it points to). Entry: byte 0 bits 3:0 = memory type, bits 7:4 = strap; byte 1 bits 3:0 = group.
 
 | Type | Memory |
 |---|---|
@@ -530,6 +566,33 @@ Sub-entry (ramcfg) fields:
 | 0x11 | +0x08 | bits 0..5 |
 | 0x11 | +0x09 | byte |
 
+NVIDIA's memory clock table specification (version 0x11, the table nouveau calls rammap 0x11) names some of these fields. Header:
+26 bytes; `+2` base entry size (20), `+3` strap entry size (26), `+4` strap entries per entry, `+5` entry count. Base entry:
+
+| Offset | Field (NVIDIA) | Nouveau name |
+|---|---|---|
+| +0x00 u16 | bits 13:0 minimum frequency (MHz), bits 15:14 reserved | min MHz |
+| +0x02 u16 | bits 13:0 maximum frequency (MHz), bits 15:14 reserved | max MHz |
+| +0x04 - +0x08 | reserved | +0x08 flags "11_08_*" |
+| +0x09 u32 | read/write config 0: bits 8:0 read setting 0, bits 17:9 write setting 0, bits 24:20 read setting 1; bits 19:18 and 31:25 reserved | "09_01ff", "0a_03fe", "0b_01f0"; nouveau also reads bits 18, 19, 25, 26, 27 |
+| +0x0d u32 | read/write config 1: bits 3:0 read setting 0, 7:4 write setting 0, 11:8 read setting 1, 15:12 write setting 1, 19:16 read setting 2, 23:20 write setting 2, 31:24 timing setting 0 | bytes +0x0d - +0x10 |
+| +0x11 - +0x13 | reserved | +0x11 bits 3:2 |
+
+Strap entry (one per RAM configuration; nouveau's ramcfg 0x11):
+
+| Offset | Field (NVIDIA) |
+|---|---|
+| +0x00 | memory tweak (timing) table index |
+| +0x01 | bit 7: alignment mode, 0 = phase detector (default), 1 = pin; bits 6:0 reserved |
+| +0x02 - +0x07 | reserved |
+| +0x08 | bit 7: GDDR5 MRS7 enable; bits 6:0 reserved |
+| +0x09 | reserved |
+| +0x0a | bit 6: GDDR5X internal VrefC, 0 = 70 % (default), 1 = 50 % |
+| +0x0b - +0x19 | reserved |
+
+The specification marks as reserved several bits that nouveau reads and programs (for example ramcfg 0x11 +0x01 bit 5, "DLL
+off"). Mainline keeps using them; the published specification simply does not describe them.
+
 Older boards without a rammap table (perf version 0x3x) carry a "ramcfg" inside each perf entry (size at least 11 bytes; entry
 `+0x16` bits 5 and 6, `+0x17` bit 1 act as rammap flags):
 
@@ -579,5 +642,26 @@ Version 0x20 entry: eleven u32 values at +0x00 ... +0x28. On GK104 they are writ
 registers: values 0 - 7 to 0x10f290 - 0x10f2ac, value 8 to 0x10f2cc, value 9 to 0x10f2e8, value 10 to 0x10f248 (see
 [NVE0Kepler.md](NVE0Kepler.md) and [MemoryAndFifo.md](MemoryAndFifo.md)). Value 1 bits 4:0 = CL and bits 11:7 = CWL, value 2
 bits 22:16 = WR (used to build GDDR3/GDDR5 mode registers). Then: u16 at +0x2c bits 5:0 and 12:6; byte +0x2e bits 1:0, 5:4,
-7:6; byte +0x2f bits 1:0; byte +0x30 bits 2:0 and 7:3; u16 at +0x31 bits 2:0, 6:3, 10:7, 11, 14:12, 15. None of these has a
-known name.
+7:6; byte +0x2f bits 1:0; byte +0x30 bits 2:0 and 7:3; u16 at +0x31 bits 2:0, 6:3, 10:7, 11, 14:12, 15. Nouveau has no names for
+these.
+
+NVIDIA's memory tweak table specification (version 0x20; header 6 bytes: `+2` base entry size 76, `+3` extended entry size 12,
+`+4` extended entries per entry, `+5` entry count; the extended entries are all reserved) names the base entry fields. Bit
+positions within +0x2f - +0x37 count from the least significant bit of byte +0x2f, in the order the specification lists them:
+
+| Offset | Fields (bits) |
+|---|---|
+| +0x00 CONFIG0 | RC 7:0, RFC 16:8, RAS 23:17, RP 30:24 |
+| +0x04 CONFIG1 | CL 6:0, WL 13:7, RD_RCD 19:14, WR_RCD 25:20 |
+| +0x08 CONFIG2 | RPRE 3:0, WPRE 7:4, CDLR 14:8, WR 22:16, W2R_BUS 27:24, R2W_BUS 31:28 |
+| +0x0c CONFIG3 | PDEX 4:0, PDEN2PDEX 8:5, FAW 16:9, AOND 23:17, CCDL 27:24, CCDS 31:28 |
+| +0x10 CONFIG4 | REFRESH_LO 2:0, REFRESH 14:3, RRD 20:15, DELAY0 26:21 |
+| +0x14 CONFIG5 | ADR_MIN 2:0, WRCRC 10:4, OFFSET0 17:12, DELAY0_MSB 19:18, OFFSET1 23:20, OFFSET2 27:24, DELAY0 31:28 |
+| +0x18 - +0x2e | reserved |
+| +0x2f - +0x37 | drive strength 1:0 (DDR2: MR1 bit 1 output impedance; DDR3: unused; GDDR3 and GDDR5: MR1 bits 1:0), Voltage0 4:2, Voltage1 7:5, Voltage2 10:8, R2P 15:11 (minimum read-to-precharge cycles, same bank), Voltage3 18:16, Voltage4 22:20, Voltage5 26:24, RDCRC 35:32; the rest reserved |
+| +0x38 TIMING22 | RFCSBA 9:0, RFCSBR 17:10 |
+| +0x3c - +0x4b | reserved |
+
+Nouveau's CL (value 1 bits 4:0), CWL (value 1 bits 11:7) and WR (value 2 bits 22:16) fall inside CONFIG1 CL, WL and CONFIG2 WR;
+its byte +0x2f bits 1:0 is the drive strength and its byte +0x30 fields are Voltage2 and R2P. Its other fields at +0x2c - +0x32
+do not line up with named fields (the specification calls +0x2c - +0x2e reserved).

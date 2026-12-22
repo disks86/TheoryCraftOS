@@ -9,8 +9,10 @@ field it decodes are given in the main document (sections 9, 10 and 14).
 Each table maps a kind number (the PTE KIND field) to the value nouveau checks it against. A kind whose entry equals the
 invalid marker is rejected. On NV50 the entry is the VRAM bank-swizzle class the backing memory must have
 (0x01 = not swizzled, 0x02 = swizzled). On GF100 and later the entry is the uncompressed kind the compressed kind
-falls back to; an entry equal to its own index is an uncompressed kind, 0xfe and 0xfd are kinds nouveau treats as valid
-but never maps compressed (the hardware meaning of the two markers is (unverified)).
+falls back to; an entry equal to its own index is an uncompressed kind. 0xfe and 0xfd are not markers but ordinary kinds:
+0xfe is GENERIC_16BX2 (generic block-linear, the uncompressed fallback of most compressed colour kinds) and 0xfd is
+PITCH_NO_SWIZZLE; 0xfc is X8C24 and 0xff the invalid kind [hwref GP100/GV100 dev_mmu, NV_MMU_PTE_KIND_*; GM107 has
+GENERIC_16BX2 = 0xfe as well].
 
 ### NV50 / G84 / GT21x / MCP7x (128 kinds, 7-bit field at PTE bit 40)
 

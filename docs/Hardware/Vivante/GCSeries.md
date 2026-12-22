@@ -8,6 +8,7 @@ generated companions:
 | Companion | Contents |
 |---|---|
 | [GCSeries.Registers.md](GCSeries.Registers.md) | Every register and state word with its fields and values, plus the in-memory texture descriptor |
+| [GCSeries.Registers2D.md](GCSeries.Registers2D.md) | The 2D drawing engine (DE) states and enumerations, from libdrm's copy of the 2D register database |
 | [GCSeries.Features.md](GCSeries.Features.md) | Chip model numbers, the 13 feature words bit by bit, the kernel and vendor hardware databases |
 | [GCSeries.Formats.md](GCSeries.Formats.md) | Per-format codes for vertex fetch, texture, PE, depth, TS compression, RS and BLT |
 | [GCSeries.Isa.md](GCSeries.Isa.md) | Shader instruction encodings: enumerations, operand fields, formats and the opcode table |
@@ -101,6 +102,19 @@ Identification algorithm (all reads are plain 32-bit MMIO reads):
 The "idle mask" used by every later idle check is all HI_IDLE_STATE bits except AXI_LP, or, on GC600 and GC300, exactly
 TX | RA | SE | PA | SH | PE | DE | FE.
 
+The vendor kernel driver (NXP's galcore, `hal/kernel/arch/gc_hal_kernel_hardware.c`, `_IdentifyHardwareByDatabase`)
+identifies cores differently in these points:
+
+- It excludes both GC420 and GC428 from the `model & 0x0400` normalisation (Linux excludes only GC420). Linux has no
+  GC428 entry, so the difference only matters for a GC428.
+- It reads one more feature register, HI_CHIP_MINOR_FEATURE_6 at 0x0DC, after the six that Linux reads (it is not in the
+  Linux or Mesa register databases). It then takes every feature and limit from its own database (`gc_feature_database.h`,
+  looked up by model, revision, product id, eco id and customer id) and never decodes HI_CHIP_SPECS*. No source decodes
+  further feature words from registers, so chipMinorFeatures7..11 exist only in database entries.
+- On FPGA builds it reads a "chip config" word at 0x5A0 whose low byte gives the number of live shader clusters
+  (ClusterAliveMask = 0xFF >> (8 - n)).
+- GC300 revision 0x2201 is fixed to 0x1051 under the same date/time condition as Linux.
+
 User space then refines the feature set with the vendor database when it has an entry: first an entry marked
 FormalRelease that matches model, revision, product id, eco id and customer id exactly; failing that, an entry not marked
 FormalRelease that matches model, product id, eco id and customer id and whose revision equals the chip's with the low 4
@@ -157,6 +171,26 @@ Mesa 27.0.0-devel (commit 3a97c266):
   `etnaviv_internal.h`, `etnaviv_blend.c`, `etnaviv_uniforms.c` (uniform upload), `etnaviv_yuv.c`, `etnaviv_yuv.h` (YUV
   tiler).
 - `include/drm-uapi/drm_fourcc.h`: Vivante format modifiers.
+
+Other sources (they may disagree with the mainline drivers; each fact taken from them names them where it is stated):
+
+- NXP's vendor kernel driver "galcore", `nxp-linux-imx` tree, `drivers/mxc/gpu-viv/hal/` (Vivante 2014-2024 code base):
+  `kernel/arch/gc_hal_kernel_hardware.c` (identification, initialisation, reset, clock scaling, DVFS, fences, interrupt
+  handler, MMU exception dump), `kernel/arch/gc_hal_kernel_hardware_waitlink_fe.c` (WAIT/LINK, END, EVENT, CHIP_SELECT,
+  FE start), `kernel/arch/gc_hal_kernel_hardware_mc_fe.c` (multi-channel FE), `kernel/arch/gc_hal_kernel_hardware_async_fe.c`
+  (asynchronous BLT front end), `kernel/arch/gc_hal_kernel_context.c` (pipe flush, SNAP_PAGES),
+  `kernel/arch/gc_hal_kernel_hardware_func.c` and `gc_hal_kernel_hardware_func_flop_reset.c` (built-in command programs),
+  `kernel/gc_hal_kernel_command.c`, `kernel/gc_hal_kernel_event.c` (submission, multi-core command buffers, WAIT_FENCE use),
+  `kernel/gc_hal_kernel_mmu.c`, `kernel/gc_hal_kernel_mmu.h` (MMUv2 page sizes), `kernel/archvg/gc_hal_kernel_hardware_vg.c`
+  and `gc_hal_kernel_hardware_command_vg.c` (GC355 VG core), `security_v1/gc_hal_ta_hardware.c` (trusted-application side
+  of kernel-secure mode). The source writes register fields through expanded bit-field macros; the values here were read
+  after collapsing those macros with a script.
+- libdrm, `tests/etnaviv/state_2d.xml.h`, `cmdstream.xml.h` and `etnaviv_2d_test.c`: the 2D register database and a
+  working 2D clear.
+- The etna_viv project's hardware notes, `doc/hardware.md` on github.com/etnaviv/etna_viv (section "Texture tiling"), the
+  document that `drm_fourcc.h` cites for the super-tiled layout.
+- The etna_viv project's 2D register database with its documentation strings, `rnndb/state_2d.xml` on
+  github.com/etnaviv/etna_viv: number formats of the stretch factors and filter kernels (section 13).
 
 ## 3. Hardware overview
 
@@ -221,8 +255,10 @@ Mesa 27.0.0-devel (commit 3a97c266):
 | DMA | Bus addressing up to 40 bits for buffers; 32-bit coherent allocations (page tables, the MMUv2 bootstrap command buffer and the ring must lie below 4 GiB). Maximum scatter-gather segment 2 GiB. |
 
 The device-tree compatible string is `vivante,gc`. Each GC core on a SoC (for example a 3D core and a separate 2D core)
-is its own node; one driver instance binds all of them. Platform devices named `etnaviv-gpu,2d` are also accepted by the
-Linux driver for boards without device tree (unverified for current platforms).
+is its own node; one driver instance binds all of them. The Linux core driver also carries a platform-device id table
+with the single name `etnaviv-gpu,2d`, but nothing in the Linux tree registers a device of that name (no board file,
+no device tree, no MFD child), so in practice every core is probed from a `vivante,gc` node. A driver of our own needs
+only the device-tree match.
 
 Clock enable order: reg, bus, core, shader; then deassert the reset line. With a reset line, wait 1 us (at least 32 core
 cycles) before deasserting it and 1 us (at least 128 cycles) after it before the first AHB access. Disable order: assert
@@ -246,7 +282,28 @@ MMIO registers:
 | 0x380-0x3A8 | MMUv2 secure and PTA registers, AHB control |
 | 0x400-0x574 | MC: MMUv1 page-table bases, linear-window bases, debug, profiling selectors and counters, bus config, L2 |
 | 0x654-0x670 | FE command start and DMA status (FE_COMMAND_ADDRESS, FE_COMMAND_CONTROL, FE_DMA_STATUS, FE_DMA_DEBUG_STATE, FE_DMA_ADDRESS, FE_DMA_LOW, FE_DMA_HIGH, FE_AUTO_FLUSH) |
-| 0x800-0x808 | DEC400EX (two unknown registers) |
+| 0x800-0x808 | DEC400EX (two registers; see section 7 for the values the vendor driver writes) |
+
+Further MMIO registers that only the vendor driver (galcore) touches; the Linux database either lacks them or names them
+without fields:
+
+| Offset | Use in galcore |
+|---|---|
+| 0x03C | HI_MEMORY_COUNTER_RESET: written 0xFFFFFFFF then 0 during initialisation (clears the HI memory counters) |
+| 0x090 | HI_COMPRESSION_FLAGS (Linux names bit 6 DEC300): bits 1:0 set to 2 on GC2500 r5422 (galcore calls this the AXI switch "split to 64" mode); bit 6 set on NN cores that need the "reorder" fix |
+| 0x09C | HI_CHIP_SPECS_4: on cores with the NN_SUPPORT_EFUSE feature, bits 22:17 give the number of active NN cores |
+| 0x0D4 | HI_BLT_INTR: interrupt status of the asynchronous BLT front end (read clears; bit 31 is ignored), section 14 |
+| 0x0D8 | Interrupt enable for the asynchronous front end (written 0xFFFFFFFF) |
+| 0x0DC | HI_CHIP_MINOR_FEATURE_6 (feature word 7) |
+| 0x110 | DVFS load reading of the pulse eater: four 8-bit fields, one per measured unit (section 15) |
+| 0x114 | DVFS debug word: four 8-bit fields matching those of 0x110; where a field reads 1, galcore replaces the matching byte of the 0x110 reading with 1 |
+| 0x130, 0x134 | Second pulse eater: period in bits 31:16 of 0x130, load reading in 0x134 (used only by an optional galcore build) |
+| 0x154 | Shader control 0: galcore sets bits 3:0 = 1 on model 0x9200 r6304 |
+| 0x500, 0x504 | Command start address and fetch count of the FE 2.0 front end of GC355 VG cores (section 13) |
+| 0x5A0 | Chip configuration (FPGA builds only, section 1) |
+| 0x5E8 | Q-channel control (bit 2 = reset), on cores with a Q-channel power interface |
+| 0x2400-0x2BFC | Multi-channel FE descriptor rings (section 10) |
+| 0x7DC, 0x7E0, 0x7E4 | Asynchronous BLT FE: command start, command end, free descriptor count in bits 6:0 (section 10; Mesa's database lists them as FE_DESC_START/END/AVAIL) |
 
 MMUv2_CONFIGURATION (0x184), MMUv2_SAFE_ADDRESS (0x180) and MMUv2_PTA_CONFIG (0x1AC) are also loaded from the command
 stream with LOAD_STATE, at the same offsets.
@@ -268,7 +325,7 @@ State space (lowest and highest offset of each block; blocks interleave):
 | TS | 0x01650-0x01A9C | Tile status for colour, depth, samplers and extra render targets |
 | YUV | 0x01678-0x0169C | YUV tiler (uses the RS) |
 | TE | 0x02000-0x02C2C | 12 legacy samplers |
-| CO | 0x03008-0x032E0 | Block named CO in the database; per-pipe address arrays, meaning unknown (unverified) |
+| CO | 0x03008-0x032E0 | Block named CO in the database: a kicker (CO_KICKER, 0x300C), an instruction-cache state (CO_ICACHE_UNK0304C), unnamed control states and arrays of 8 per-sampler states. No driver (Mesa, Linux, galcore's kernel) writes it, and no source says what unit it drives (chipMinorFeatures2 has a COMPOSITION bit and the etna_viv notes list a "composition" block, but nothing ties them to CO); leave it alone |
 | GL | 0x03800-0x03C00 | Pipe select, events, semaphores, cache and MMU flush, API mode, varying setup, stall token |
 | NTE | 0x10000-0x175FC | 32 samplers (HALTI1+), descriptor slots and controls (HALTI5) |
 | BLT | 0x14000-0x14338 | BLT engine |
@@ -276,7 +333,7 @@ State space (lowest and highest offset of each block; blocks interleave):
 | TCS, TES | 0x007C0-0x14B5C | Tessellation stages |
 | TFB | 0x1C000-0x1CFFC | Transform feedback |
 | SH | 0x00860-0x37FFC | Unified shader: SH_UNIFORMS 0x30000 (2048 words, HALTI1-4), SH_HALTI5_UNIFORMS 0x36000 and its mirror 0x34000 (2048 words each) |
-| WD | 0x18404 | One register, meaning unknown (unverified) |
+| WD | 0x18404 | One state, WD_UNK18404, with a 2-bit field UNK0[1:0]; no driver writes it and no source names it (HI_IDLE_STATE has a WD idle bit 16) |
 
 
 
@@ -296,9 +353,9 @@ Key host-interface registers in detail:
 | 0x09C | HI_CHIP_SPECS_4 | STREAM_COUNT[16:12] |
 | 0x100 | PM_POWER_CONTROLS | ENABLE_MODULE_CLOCK_GATING[0], DISABLE_STALL_MODULE_CLOCK_GATING[1], DISABLE_STARVE_MODULE_CLOCK_GATING[2], TURN_ON_COUNTER[7:4], TURN_OFF_COUNTER[31:16] |
 | 0x104 | PM_MODULE_CONTROLS | DISABLE_MODULE_CLOCK_GATING_x (1 = gating off) for FE[0], DE[1], PE[2], SH[3], PA[4], SE[5], RA[6], TX[7], SH_EU[10], RA_EZ[16], RA_HZ[17], NN[22]; bit 15 is set by the kernel on older revisions but has no name |
-| 0x10C | PM_PULSE_EATER | DISABLE[0], DVFS_PERIOD[15:8], INTERNAL_DFS[18]; single bits UNK16, UNK17, UNK19, UNK20, UNK22, UNK23 of unknown meaning (bit 21 is not named) |
+| 0x10C | PM_PULSE_EATER | DISABLE[0], DVFS_PERIOD[15:8], INTERNAL_DFS[18]; single bits UNK16, UNK17, UNK19, UNK20, UNK22, UNK23 (bit 21 is not named). Galcore uses bits 7:1 as the shader clock scale (1..64) with bit 0 as its load strobe; see section 15 |
 | 0x654 | FE_COMMAND_ADDRESS | GPU address of the first command |
-| 0x658 | FE_COMMAND_CONTROL | PREFETCH[15:0] (number of 64-bit words to fetch first), ENABLE[16] |
+| 0x658 | FE_COMMAND_CONTROL | PREFETCH[15:0] (number of 64-bit words to fetch first), ENABLE[16]; galcore also sets bits 21:20 = 2 when the host is big-endian (the endian mode of the command fetch; other values are not used) |
 | 0x664 | FE_DMA_ADDRESS (ro) | Address the FE is fetching |
 | 0x660 | FE_DMA_DEBUG_STATE (ro) | CMD_STATE[4:0] and other decoder states |
 
@@ -393,6 +450,24 @@ if it never succeeds, the core is unusable (EBUSY):
 After a successful reset, set the clock (below) and forget all MMU and pipe state: the next submission must restore the
 MMU and re-select a pipe.
 
+The vendor driver's reset (galcore `_ResetGPU`) is the same sequence with these differences:
+
+- Pulse eater: it writes 0x015B0880 (its base value, which already has bit 17 set; the same word as Linux's
+  0x01590880 | bit 17), then the same with bit 0 set, then without bit 0 again, so bit 0 is pulsed rather than left set.
+- Clock: HI_CLOCK_CONTROL = 0x00070B00 (0x00070900 with FSCALE_CMD_LOAD), then 0x00070900: FSCALE_VAL = 64 (full speed)
+  and DISABLE_DEBUG_REGISTERS set; bits 18:16 are the read-only idle bits. It then waits 1 ms for the clock to settle.
+- On a 2D core with DEC400EX compression it also sets bit 4 (soft reset) of DEC400EX register 0x800 before the core
+  reset.
+- With a Q-channel power interface it sets bit 2 of 0x5E8 together with the soft reset.
+- It sets and releases the soft reset with no delay in between (10 ms in FPGA builds) and then waits 1 ms after the
+  release (Linux holds it 10 to 20 us). On cores with SECURITY_AHB in galcore's "secure in normal world" mode it toggles
+  bit 0 of MMUv2_AHB_CONTROL (0x3A8) instead of SOFT_RESET.
+- It checks HI_IDLE_STATE bit 0 (FE idle) only, then IDLE_3D and IDLE_2D, then MMU enable (MMUv2_SEC_CONTROL in secure
+  mode, MMUv2_CONTROL otherwise), and it repeats the whole sequence until two resets in all have passed every check (a failed attempt does not reset the
+  count).
+- Cores with revision below 0x4600 have no ISOLATE_GPU bit according to galcore, which refuses a soft reset on them when
+  its OS layer cannot reset the core another way.
+
 ### Clock setting
 
 - On cores with chipMinorFeatures2.DYNAMIC_FREQUENCY_SCALING (bit 14) the clock is set by the SoC: program the core and
@@ -427,6 +502,36 @@ MMU and re-select a pipe.
 7. HI_INTR_ENBL = 0xFFFFFFFF.
 
 The front end is not started here; it starts on the first submission (section 10), after the MMU has been restored.
+
+The vendor driver's initialisation (galcore `gckHARDWARE_InitializeHardware`) differs from the list above as follows.
+Where the two disagree, the Linux driver keeps its own values; a new driver should start with Linux's (which are tested
+by the open stack) and try the vendor's on a core that misbehaves.
+
+| Item | Linux | Galcore |
+|---|---|---|
+| ISOLATE_GPU and DISABLE_DEBUG_REGISTERS | cleared at the end of the reset | cleared again at the start of initialisation |
+| HI_MEMORY_COUNTER_RESET (0x03C) | not written | 0xFFFFFFFF, then 0 |
+| Linear-window bases | written at MMUv1 restore | MC_MEMORY_BASE_ADDR_FE, _RA, _TX, _PEZ, _PE written here on MMUv1 cores (galcore's MMU version 0) |
+| PM_MODULE_CONTROLS PE bit | revision < 0x5000, HZ set, DISABLE_PE_GATING clear | revision < 0x5000, HZ set, BUG_FIXES4 clear |
+| Bit 15 | revision < 0x5422 | revision < 0x5422, or the core lacks HALTI2 |
+| TX bit | 0x4000/0x5222, 0x2000/0x5108, 0x7000/0x6202, 0x7000/0x6203 | also 0x7000/0x6009, 0x6204, 0x6205, 0x6212, 0x6214, 0x600/0x4653, 0x8000/0x6201, 0x8000/0x6204, and any HALTI5 descriptor core without TX_DESC_CACHE_CLOCKGATE_FIX |
+| SE and RA bits | 0x7000/0x6202 | RA also on HALTI5 cores without RA_CG_FIX; 0x7000/0x6202 additionally clears ENABLE_MODULE_CLOCK_GATING in PM_POWER_CONTROLS |
+| SH bit (3) | never | HALTI5 cores without SH_CLOCK_GATE_FIX, and 0x9200/0x6304 |
+| Bit 22 (named NN by Linux) | never | cores with NEW_GPIPE but without GPIPE_CLOCK_GATE_FIX |
+| SH_EU bit (10) | 0x8000/0x7200, 0x8000/0x8002, 0x9200/0x6304 | the same three |
+| HI_AXI_CONFIG = 0x2200 | every core | only 0x2000/0x5108, 0x2000/0xFFFF5450, 0x320/0x5007, 0x320/0x5303, 0x880/0x5106, 0x400/0x4645 |
+| MC_DEBUG_MEMORY (0x414) bits 7:0 | GC320 r5007/r5220: 0x0C/0x08 | the same values, named "maximum outstanding reads" (also unless CHIP_TIME = 0x2062400); 0x10 on GC880 r5107; sets bit 12 (galcore: "disable HZ-L2") on 0x1000/0x5035 |
+| MC_BUS_CONFIG on 0x2000/0x5108 | FE_BUS_CONFIG[3:0] = 1, TX_BUS_CONFIG[7:4] = 0 | bit 3 = 1 and bit 7 = 0, other bits kept |
+| PM_PULSE_EATER base | 0x01590880 | 0x015B0880 (bit 17 set). On 0x4000/0x5208 and 0x5222 galcore writes 0x01DB0880; on 0x1000/0x5039, 0x1000/0x5040 and also 0x2000/0x5140 it writes 0x015A0880 (bit 16 clear, bit 17 set) |
+| Pulse eater on revision > 0x5420 with PIPE_3D | read, set bit 18 | read, clear bit 16, set bit 17, and set bit 18 only in DVFS builds |
+| Shader clock scale | not used | on 0x7000/0x6203, 0x6204, 0x6214 and 0x8000/0x8002, when the shader scale is not 64: PM_PULSE_EATER bits 7:1 = scale, bit 16 = 0, bit 17 = 1, strobe bit 0 |
+| DEC400EX (0x800, 0x808) | not written | on cores with DEC400EX compression: 0x800 = 0x02010188 (0x0201018A with bit 1 cleared); 0x808 = 0x003FC104 (0x003FC810 with bits 6:0 = 4 and bits 13:7 = 2). The fields have no names in any source |
+| AXI FE APB registers | not written | on cores with the AXI_FE feature: APB window + 0x28 = 2 and + 0x2C = 2 |
+| HI_COMPRESSION_FLAGS (0x090) | not written | GC2500 r5422: bits 1:0 = 2 (AXI switch "split to 64" mode) |
+| GPU timeout | 500 ms per job | GC880 r5106: 140 s |
+
+Galcore also programs the AXI policy ids (MMUv2 AXI policy registers) through `_ConfigurePolicyID` and the NN cluster
+power control; both concern NPU configurations (see [VipNpu.md](VipNpu.md)).
 
 ### Linear window (MC base addresses)
 
@@ -476,8 +581,12 @@ only in the Linux copy of the register database (listed at the end of the Regist
 
 ## 8. Firmware
 
-None. The GC cores have no loadable microcode; the FE executes the command stream directly. (Vendor drivers can load
-shader "patch" programs, but none is needed by the open drivers; see Open gaps.)
+None. The GC cores have no loadable microcode; the FE executes the command stream directly. The vendor kernel driver
+(galcore `gc_hal_kernel_hardware_func.c`, `gc_hal_kernel_hardware_func_flop_reset.c`) carries a few built-in command
+programs instead, which it runs after initialisation: the MMU bootstrap, a cache flush, the flop reset of section 7 (in
+PPU, NN and TP variants for NPU cores) and, in builds with `gcdRESET_USC2`, a USC reset that runs a small shader on all
+cores (CHIP_SELECT 0xFFFF) and loads 20 uniform words at 0x36000. These are ordinary command streams and shaders, not
+firmware images; only the flop reset is needed by the open drivers.
 
 ## 9. Memory management
 
@@ -519,6 +628,23 @@ at it; MMUv2 uses it as the safe address). Reads of unmapped memory therefore re
   command-buffer area, which must fit below 4 MiB) and lets user space choose addresses from 4 MiB up ("softpin").
 - The MTLB and STLBs must be in 32-bit physical memory (MMUv2_CONFIGURATION.ADDRESS holds bits 31:10).
 
+Page sizes and the other MTLB modes, as the vendor driver uses them (galcore `gc_hal_kernel_mmu.h`,
+`gc_hal_kernel_mmu.c`; Linux uses only 4 KiB pages in 4K mode):
+
+- MTLB entry bits 3:2 give the page size of the STLB it points to: 0 = 4 KiB, 1 = 64 KiB, 2 = 1 MiB, 3 = 16 MiB. In
+  4K mode an STLB for 64 KiB pages has 64 entries and one for 1 MiB pages 4 entries (in 1K mode 256 and 16, since one
+  MTLB entry then covers 16 MiB); galcore's 32-bit build gives a 16 MiB-page STLB 16 entries. Entries are 32-bit, in the same
+  format as a 4 KiB entry; the page address then needs the larger alignment. Galcore writes MTLB entry 0 as 0x8
+  (1 MiB pages, not present, no exception) and keeps the first 16 MiB of GPU address space reserved; its flat mappings
+  of physically contiguous ranges use the largest of these page sizes that fits.
+- MMUv2_CONFIGURATION MODE: 4K mode (0) splits a 32-bit address as MTLB index 31:22 / STLB index 21:12 for 4 KiB pages,
+  with a 4 KiB MTLB; 1K mode (1) uses MTLB index 31:24 (256 entries, a 1 KiB MTLB, 1 KiB-aligned) and STLB index 23:12
+  (4096 entries, 16 KiB). In 4K mode the MTLB must be 4 KiB aligned.
+- Cores with a 40-bit virtual address space (database VIRTUAL_ADDRESS_BITS > 32) use MTLB index bits 39:30 in galcore's
+  40-bit build; Linux does not support them.
+- STLB bit 2 (WRITEABLE) clear makes a page read-only; galcore sets EXCEPTION (bit 1) as well on such pages when it wants
+  writes to fault.
+
 Non-secure restore, run once after every reset (if MMUv2_CONTROL.ENABLE already reads 1, the state survived and nothing
 is done). The MMU is still off, so the FE fetches this bootstrap stream at its physical address:
 
@@ -538,6 +664,31 @@ Secure restore (kernel-secure mode; skip if MMUv2_SEC_CONTROL.ENABLE reads 1):
 4. Store PTA[index] = MTLB physical address | MODE4_K.
 5. Bootstrap stream: LOAD_STATE MMUv2_PTA_CONFIG = INDEX(index); END. Start the FE at its physical address, wait idle
    (100 ms), write MMUv2_SEC_CONTROL = ENABLE.
+
+The secure side. On SoCs where the secure registers are reserved to the secure world, a trusted application owns them
+and the normal-world driver only asks it to start command buffers. Galcore's trusted application (`security_v1/
+gc_hal_ta_hardware.c`, with `gc_hal_ta_mmu.c`) does the following, which is also the full layout of a PTA entry:
+
+1. At construction it writes HI_CLOCK_CONTROL = 0x00070900 (full speed, debug registers off).
+2. It allocates the PTA and a small command buffer in secure memory, and builds the bootstrap there: LOAD_STATE
+   MMUv2_PTA_CONFIG with INDEX = 0 and bit 16 = 0, then END (with a zero second word).
+3. PTA entry n is 64 bits: low word = MTLB physical address bits 31:0 OR the mode in bit 0 (0 = 4K mode, MTLB 4 KiB
+   aligned; 1 = 1K mode, MTLB 1 KiB aligned); high word = MTLB physical address bits 39:32 in bits 7:0 (higher bits must
+   be 0), plus bit 8 set for the TA's own (secure) context.
+4. MMUv2_PTA_ADDRESS_LOW/HIGH = PTA physical address; MMUv2_PTA_CONTROL = 1; MMUv2_SEC_SAFE_ADDR_LOW = secure safe page
+   bits 31:0; MMUv2_NONSEC_SAFE_ADDR_LOW = non-secure safe page bits 31:0; MMUv2_SAFE_ADDRESS_CONFIG with
+   SEC_SAFE_ADDR_HIGH[23:16] and NON_SEC_SAFE_ADDR_HIGH[7:0] (galcore fills both from the secure page's high bits) and
+   bits 15 and 31 clear. Safe pages must lie below 2^40.
+5. Start the bootstrap: HI_INTR_ENBL = 0xFFFFFFFF, FE_COMMAND_ADDRESS = address, MMUv2_SEC_COMMAND_CONTROL = ENABLE |
+   PREFETCH((bytes + 7) / 8). Poll HI_IDLE_STATE bit 0 with a doubling delay from 1 ms.
+6. MMUv2_SEC_CONTROL = ENABLE.
+7. Later command buffers from the normal world are started by the TA in the same way (step 5), with the address the
+   normal-world driver passes in its request. MMU exceptions are read from MMUv2_SEC_STATUS (0x384, decoded as four
+   4-bit codes, the same as MMUv2_STATUS) and the single MMUv2_SEC_EXCEPTION_ADDR (0x380).
+
+In galcore's "secure in normal world" mode (SECURITY_AHB present, no TA) the normal-world kernel does all of this
+itself, as Linux does, and starts command buffers by writing both FE_COMMAND_CONTROL and MMUv2_SEC_COMMAND_CONTROL; at
+initialisation it writes MMUv2_AHB_CONTROL = NONSEC_ACCESS (bit 1).
 
 TLB flush and context switch, in the command stream (3 x 64-bit words, plus 1 for a PTA load):
 
@@ -604,15 +755,56 @@ Semantics of the less common commands:
   be restarted with FE_COMMAND_ADDRESS/FE_COMMAND_CONTROL.
 - **STALL** blocks the FE until the semaphore FROM->TO last posted with GL_SEMAPHORE_TOKEN has been signalled, i.e. until
   unit TO has finished everything the FE sent before the semaphore. A STALL must always follow a matching semaphore
-  load; the pair is "SEM + STALL".
-- **CALL/RETURN**, **WAIT_FENCE**, **CHIP_SELECT** and **SNAP_PAGES** are named in the database but not used by the open
-  drivers; their exact behaviour is unverified (CHIP_SELECT selects which cores of a multi-core part execute the
-  following commands; WAIT_FENCE waits on a memory value; SNAP_PAGES belongs to the NPU). See Open gaps.
+  load; the pair is "SEM + STALL". This form is used when the stalled unit (FROM) is the FE. When FROM is another
+  unit, Mesa (`etna_cs_encode.h`, `etna_stall`) loads the state GL_STALL_TOKEN with the same FROM/TO fields instead
+  of emitting the STALL command; that unit then waits on the semaphore inside the pipeline.
+- **CHIP_SELECT** (vendor driver use: galcore `gc_hal_kernel_command.c`, `gc_hal_kernel_event.c`,
+  `gc_hal_kernel_hardware_waitlink_fe.c`): on parts where several 3D cores fetch one shared command buffer (galcore's
+  "combined" multi-core mode, `gcdSHARED_COMMAND_BUFFER`, and MULTI_CLUSTER cores), the commands after a CHIP_SELECT are
+  executed only by the cores whose bit is set in the header (core n = bit n, from the core's position in the system,
+  galcore's chipID). Galcore brackets per-core work (each core's own EVENT and cache flush) with CHIP_SELECT(1 << n) and
+  restores CHIP_SELECT(0xFFFF) afterwards. Before the LINK that returns from a shared user buffer to the kernel ring it
+  puts CHIP_SELECT(0xFFFF) in shared-command-buffer builds and on MULTI_CLUSTER cores, and CHIP_SELECT(1 << n) (the
+  core's own bit) otherwise. The core mask is the low 16 bits of the header (galcore's all-cores mask is 0xFFFF). The
+  second word is padding: galcore's ring code reserves it without writing it, and its built-in programs write 0 or a
+  marker value there.
+- **WAIT_FENCE** (galcore `gckHARDWARE_WaitFence`): the FE waits until a 64-bit value in memory has reached a reference
+  value. Load the reference first: LOAD_STATE FE_FENCE_WAIT_DATA_HIGH (0x7F4) = bits 63:32, then LOAD_STATE
+  FE_FENCE_WAIT_DATA_LOW (0x7E8) = bits 31:0; then WAIT_FENCE with WAITCOUNT = the idle-loop WAIT delay, bits 17:16 = 2,
+  and ADDRESS = the GPU address of the 64-bit fence (8-byte aligned). Galcore skips the command when the fence already
+  holds a value greater than or equal to the reference, so value 2 of bits 17:16 is the "greater or equal" test; the
+  other values of the field are not used by any source. The fence it waits on is written by the GPU with the fence-out
+  states below. Galcore uses it to make the 3D FE wait for the asynchronous BLT FE.
+- **Fence out** (galcore `_FenceRender`, `_FenceBlt`; cores with FENCE_64BIT): the pipe writes a 64-bit value to memory
+  when it reaches the states: 3D: LOAD_STATE GL_FENCE_OUT_ADDRESS (0x3868) = address, GL_FENCE_OUT_DATA_HIGH (0x3898) =
+  bits 63:32, GL_FENCE_OUT_DATA_LOW (0x386C) = bits 31:0, in this order (galcore always writes the low word last). BLT:
+  inside BLT_ENABLE = 1 ... 0, BLT_FENCE_OUT_ADDRESS (0x140A4), BLT_FENCE_OUT_DATA_HIGH (0x140B4), BLT_FENCE_OUT_DATA_LOW
+  (0x140A8). Galcore appends a fence write of an increasing 64-bit "commit stamp" after every user buffer.
+- **SNAP_PAGES** (galcore `gc_hal_kernel_context.c`, `_FlushPipe`): emitted after the pipe flush, as header opcode 0x13
+  with bits 4:0 = 0x1F (every unit's bit set) and a zero second word, only on cores whose database has both SNAPPAGE_CMD
+  and SH_SNAP2PAGE_FIX. Galcore uses no other value. The command is part of the flush; what each of the five bits
+  selects is not named in any source.
+- **CALL/RETURN**: encodings only (CALL: PREFETCH in the header, then ADDRESS, RETURN_PREFETCH, RETURN_ADDRESS; RETURN:
+  header only). Neither the open drivers nor galcore's kernel emit them; the etna_viv notes list the opcodes without
+  semantics. See Open gaps.
+- **Opcode 0x16** (galcore `gc_hal_kernel_hardware_mc_fe.c`): the command of the multi-channel front end (below), with a
+  sub-opcode in bits 25:16 and an argument in the low bits: 0x002 SEND_SEMAPHORE(id), 0x003 WAIT_SEMAPHORE(id) (id in
+  bits 15:0, below 0xFFFF), 0x006 EVENT(event id, bits 4:0). Each is followed by a NOP word (0x18000000).
+- **END** carries no meaning in its second word; galcore stores its own execution counter there for debugging.
+- **LINK** (galcore `gckWLFE_Link`): galcore rounds the fetch to the end of the 64-byte block holding the target's last
+  byte (PREFETCH = (ALIGN(address + size, 64) - address) / 8) and, on cores where its USC-reset feature is enabled, also
+  sets bit 8 of the PREFETCH field. The meaning of that bit is not stated.
+- **WAIT/LINK on cores with a 64 KiB L2 cache** (feature 64K_L2_CACHE): galcore's idle loop is WAIT, LOAD_STATE
+  GL_FLUSH_CACHE = SHADER_L2 (bit 6), LINK back to the WAIT (24 bytes instead of 16).
 - **DRAW_INDIRECT** reads the draw parameters from memory. Mesa passes the standard graphics-API layout: non-indexed
   {count, instance_count, first, base_instance} and indexed {count, instance_count, first_index, base_vertex,
-  base_instance}, all 32-bit (layout inferred from the API, unverified against hardware documentation). Mesa assumes
-  the indirect buffer has no pending GPU write (it only asserts this); how the FE must be synchronised with such writes (a cache flush and a
-  stall are the likely requirement) is not implemented anywhere in the sources (unverified).
+  base_instance}, all 32-bit. No source documents the layout the hardware reads; Mesa's choice is the only evidence,
+  and the vendor database only names the features (DRAW_INDIRECT, MULTIDRAW_INDIRECT, COMPUTE_INDIRECT,
+  FE_COMPUREINDIRECT_SKIP_UNIFORM in galcore `gc_hal_enum_shared.h`, INDIRECT_COMPUTE_ZERODIM_FIX in its
+  `gc_feature_database.h`). Mesa refuses an
+  indirect buffer with a pending GPU write (it asserts that none exists, and its comment says the required
+  synchronisation is not implemented), so how the FE must be synchronised with GPU writes to the parameters is not
+  known; see Open gaps.
 
 Synchronisation units (SYNC_RECIPIENT, used in GL_SEMAPHORE_TOKEN, STALL tokens and GL_EVENT.SOURCE): FE 1, RA 5, PE 7,
 DE (2D engine) 0xB, BLT 0x10. A "semaphore" is LOAD_STATE GL_SEMAPHORE_TOKEN = FROM(from) | TO(to); the following STALL
@@ -628,7 +820,9 @@ carries the same FROM/TO in its token word.
 | GL_FLUSH_CACHE | 0x380C | DEPTH 0x1, COLOR 0x2, TEXTURE 0x4, PE2D 0x8, TEXTUREVS 0x10, SHADER_L1 0x20, SHADER_L2 0x40, UNK10 0x400, UNK11 0x800, DESCRIPTOR_UNK12 0x1000, DESCRIPTOR_UNK13 0x2000, UNK14 0x4000 |
 | GL_FLUSH_MMU | 0x3810 | MMUv1 TLB flush: FLUSH_FEMMU 0x1, UNK1 0x2, UNK2 0x4, FLUSH_PEMMU 0x8, UNK4 0x10 |
 | GL_API_MODE | 0x384C | OPENGL 0, OPENVG 1, OPENCL 2 |
-| GL_STALL_TOKEN | 0x3C00 | Same layout as the STALL token, plus FLIP0[30]/FLIP1[31] (used by the 2D/display path; unverified) |
+| GL_STALL_TOKEN | 0x3C00 | Same layout as the STALL token, plus FLIP0[30]/FLIP1[31]. Mesa loads it (FLIP bits 0) as the stall half of SEM + STALL when the stalled unit is not the FE (see STALL above). No source sets FLIP0/FLIP1 or says what they do |
+| GL_FENCE_OUT_ADDRESS, _DATA_LOW, _DATA_HIGH | 0x3868, 0x386C, 0x3898 | 64-bit fence write by the 3D pipe (FENCE_64BIT cores), see "Fence out" above |
+| FE_FENCE_WAIT_DATA_LOW, _HIGH | 0x7E8, 0x7F4 | Reference value of the next WAIT_FENCE |
 | TS_FLUSH_CACHE | 0x1650 | FLUSH[0]: write back the tile-status cache |
 | BLT_ENABLE | 0x140B8 | 1 = following BLT states and SEM/STALL to BLT go to the BLT engine; 0 = back to the 3D pipe |
 
@@ -665,9 +859,14 @@ The open-source driver (and any compatible driver) keeps the FE running forever 
    bound to E. The FE is back in the new idle WAIT.
 5. **Sync points** (CPU work in the middle of the stream, e.g. reading performance counters): emit GL_EVENT =
    EVENT_ID(E) | FROM_PE; END; WAIT; LINK back to that WAIT (4 units). The FE stops at the END and interrupt E arrives.
-   Read FE_DMA_ADDRESS, do the CPU work, then restart the FE (FE_COMMAND_ADDRESS, FE_COMMAND_CONTROL) at that address
-   + 2 with PREFETCH 2, as the Linux driver does, so that it continues with the WAIT/LINK pair after the END. (Why + 2
-   and not + 8 works is not explained in the sources; unverified.)
+   Read FE_DMA_ADDRESS, do the CPU work, then restart the FE (FE_COMMAND_ADDRESS, FE_COMMAND_CONTROL) at the WAIT/LINK
+   pair after the END with PREFETCH 2. Linux restarts at FE_DMA_ADDRESS + 2, and this is the value in use with the
+   mainline driver. The vendor driver has a helper for the same situation (galcore `gckWLFE_DoneInvalidatePipe`, which
+   nothing in the NXP tree calls; its companion `gckWLFE_InvalidatePipe` writes EVENT + END): it waits until
+   HI_IDLE_STATE reads 0x7FFFFFFF, reads FE_DMA_ADDRESS twice and restarts the FE at exactly that address with the size
+   of a WAIT/LINK, so it assumes that after an END the register already holds the address of the command following
+   the END. Since commands are 8-byte aligned, both agree only if the FE ignores address bits 2:0, which no source
+   states. Follow Linux (+ 2); the difference is listed as a hardware test in section 19.
 6. **Stopping** (suspend, unbind): replace the last WAIT with a LINK (PREFETCH = block length) to a final block: SEM +
    STALL FE->PE, the BLT bracket (if present), GL_FLUSH_CACHE (3D: DEPTH | COLOR | TEXTURE | TEXTUREVS | SHADER_L2, then
    TS_FLUSH_CACHE = FLUSH and, with a BLT engine, BLT_ENABLE = 1, BLT_SET_COMMAND = 1, BLT_ENABLE = 0; 2D: PE2D only),
@@ -678,6 +877,48 @@ The open-source driver (and any compatible driver) keeps the FE running forever 
 
 Event ids 0..29 are available (bits 30 and 31 of the interrupt word are the MMU and AXI errors). A submit uses one
 event, plus one for each of the pre and post performance-monitor sync points it requests.
+
+Galcore's ring differs in small points (`gc_hal_kernel_hardware_waitlink_fe.c`, `gc_hal_kernel_event.c`): an event is
+GL_EVENT = EVENT_ID | FROM_PE (bit 6), or on BLT cores BLT_ENABLE = 1, [on MULTI_CLUSTER cores state 0x14338 = the mask
+of live clusters in bits 7:0], GL_EVENT with source bit 7 (FROM_BLT), BLT_ENABLE = 0. Cores whose database sets
+"extra event states" (cores that cannot take two events back to back) get five dummy writes to state 0x0400 after each
+pixel-engine event (one LOAD_STATE with COUNT 5 and five zeros) to space them out. Galcore can also run with an END after every
+buffer instead of WAIT/LINK (its "END" FE mode): it then waits for HI_IDLE_STATE = 0x7FFFFFFF before each FE start.
+
+### Other front ends (vendor driver only)
+
+Galcore drives two more front ends that the open drivers do not use. Which cores have them is given by the vendor
+database fields MCFE (the core has a multi-channel FE instead of the WAIT/LINK FE) and ASYNC_BLT (a second, BLT-only
+FE next to the normal one). On cores without MCFE, galcore (with its default option gcdWAIT_LINK_FE_MODE = 1) uses WAIT/LINK
+only on cores without 2D_FRAME_DONE_INTR, and its END mode otherwise or when that option is 0.
+
+**Asynchronous BLT front end** (`gc_hal_kernel_hardware_async_fe.c`): a second command fetcher for BLT-only work.
+
+1. Read FE_DESC_AVAIL (0x7E4); bits 6:0 are the number of free command descriptors. Enable its interrupts with
+   0xFFFFFFFF in 0x0D8.
+2. To run a buffer: wait for a free descriptor, write FE_DESC_START (0x7DC) = GPU address, memory barrier, then
+   FE_DESC_END (0x7E0) = address + length in bytes. Each write pair queues one descriptor.
+3. Its events are the same GL_EVENT writes with the BLT source, bracketed by BLT_ENABLE. They arrive in HI_BLT_INTR
+   (0x0D4, read clears; ignore bit 31). Re-read FE_DESC_AVAIL on every interrupt, since reading the acknowledge
+   register updates it.
+4. Galcore synchronises the 3D FE with it through the 64-bit fences of the previous subsection (BLT fence out, 3D
+   WAIT_FENCE).
+
+**Multi-channel front end** (MCFE, `gc_hal_kernel_hardware_mc_fe.c`): instead of a ring with WAIT/LINK, each channel has
+a ring of 8-byte descriptors {start address, end address} of command buffers.
+
+1. Per channel i (channel 0 is the "system" channel; the others are bound to engines by the database): allocate a ring
+   of 2^9 = 512 descriptors (4 KiB, 64-byte aligned, below 4 GiB). Write its address (physical before the MMU is on,
+   GPU virtual afterwards; galcore programs each ring twice, once before and once after enabling the MMU) to
+   0x2400 + 4i (standard ring) and 0x2800 + 4i (priority ring, not on channel 0), and the depth exponent 9 to
+   0x2500 + 4i / 0x2900 + 4i. Read the hardware read pointer from 0x2700 + 4i / 0x2B00 + 4i and start the write pointer
+   at the same value. Write HI_INTR_ENBL = 0xFFFFFFFF.
+2. To submit: when (write + 1) mod 512 equals the read pointer the ring is full (re-read the read pointer and wait).
+   Store {start, start + bytes} at descriptor `write`, clean it from the CPU cache, advance write, and write the new
+   write pointer to 0x2600 + 4i (standard) or 0x2A00 + 4i (priority).
+3. Commands inside the buffers are the usual ones plus opcode 0x16 (EVENT, SEND_SEMAPHORE, WAIT_SEMAPHORE) and NOP;
+   there is no WAIT/LINK.
+4. Idle: HI_IDLE_STATE | bit 14 equals 0x7FFFFFFF and the channel's read pointer equals its write pointer.
 
 ### Command validation (MMUv1 cores)
 
@@ -787,8 +1028,10 @@ on the core:
 | instruction_count <= 256 | VS_INST_MEM (0x4000), PS_INST_MEM (0x6000) | LOAD_STATE the words directly |
 
 A core uses memory-resident shaders when either shader is too long for the state memory or when the two together
-overflow unified memory. The sources state no alignment requirement for shader code in memory; the open driver places
-it in its own buffer objects, which are page aligned (minimum alignment unverified).
+overflow unified memory. No source states the hardware's minimum alignment for shader code in memory. The open driver
+places it in its own buffer objects (4 KiB aligned); the vendor kernel driver allocates the shaders of its built-in
+programs with 64-byte alignment (galcore `gc_hal_kernel_hardware_func_flop_reset.c`, every allocation with alignment 64),
+and the Linux flop reset also rounds its shader offset up to 64 bytes (it lands at offset 768 of its buffer). Align shader code to 64 bytes or more.
 
 **Steering** (HALTI < 5 with unified instruction or uniform memory): writes to the shared state ranges go to the unit
 selected by SH_CONTROL (0x0860 area, see companion): write SH_CONTROL = 0 before VS code and VS uniforms, SH_CONTROL =
@@ -1003,7 +1246,8 @@ Every BLT operation is bracketed by BLT_ENABLE = 1 ... BLT_ENABLE = 0 and trigge
 - **Copy:** BLT_CONFIG = SRC_ENDIAN | DEST_ENDIAN | DOWNSAMPLE_ONE_SAMPLE; BLT_SWIZZLE (source swizzle in bits 11:0,
   destination swizzle shifted by 12); BLT_UNK140A0 = 0x00040004; BLT_UNK1409C = 0x00400040; source TS optional; dest
   config with UNK22 and FLIP_Y; BLT_SRC_POS, BLT_DEST_POS, BLT_IMAGE_SIZE; BLT_UNK14058 = BLT_UNK1405C = 0xFFFFFFFF;
-  command COPY_IMAGE. Copies into a TS-enabled destination are not used (unverified to work).
+  command COPY_IMAGE. Mesa never copies into a TS-enabled destination (it asserts against it), and no source shows
+  whether the BLT then updates the destination TS; see Open gaps.
 - **In-place resolve:** BLT_CONFIG = INPLACE_TS_MODE | INPLACE_BOTH | INPLACE_BPP(log2 bytes per pixel);
   BLT_DEST_TS_CLEAR_VALUE0/1; BLT_DEST_ADDR; BLT_DEST_TS; state 0x14068 = number of tiles; command INPLACE.
 - **Mipmap generation (GEN_MIPMAPS):** one command builds n = last_level - base_level smaller levels from a single
@@ -1035,11 +1279,15 @@ Every BLT operation is bracketed by BLT_ENABLE = 1 ... BLT_ENABLE = 0 and trigge
 | Split tiled (..._SPLIT_TILED) | As tiled, but every second 4x4 tile goes to the second pipe's base address; offsets from each base are halved | 16 x msaa_x by 4 x msaa_y x pipes |
 | Split super-tiled (..._SPLIT_SUPER_TILED) | As super-tiled, with the same alternation | 64 by 64 x pipes |
 
-Texel offset inside a super-tile (bpp = bytes per pixel, x and y within the super-tile), derived from the layout
-description: group = (y / 16) x 8 + x / 8; tile = ((y mod 16) / 4) x 2 + (x mod 8) / 4; pixel = (y mod 4) x 4 + x mod 4;
-offset = ((group x 8 + tile) x 16 + pixel) x bpp. Super-tile n (row-major across the image) starts at n x 4096 x bpp.
-The variant with SUPER_TILED_NEW (CACHE128B256BPERLINE cores) is not described in the sources (unverified, see Open
-gaps).
+Texel offset inside a super-tile (bpp = bytes per pixel, x and y within the super-tile): group = (y / 16) x 8 + x / 8;
+tile = ((y mod 16) / 4) x 2 + (x mod 8) / 4; pixel = (y mod 4) x 4 + x mod 4; offset = ((group x 8 + tile) x 16 +
+pixel) x bpp. Super-tile n (row-major across the image) starts at n x 4096 x bpp. This agrees with the tile numbering
+diagram in the etna_viv hardware notes ("Texture tiling"), which numbers the 256 4x4 tiles of a super-tile so that tiles
+0-7 fill the top-left 8 x 16 pixels (two tiles across, four down, row-major), the next 8 the block to their right, and
+tiles 64-127 the second band of 16 rows. The same notes give the resolve stride of a super-tiled image per row of
+tiles (for example 0x1C00 for a 448-pixel-wide 32-bpp image, that is 448 x 4 x 4 bytes) and record that the vendor
+pads render targets to a multiple of 64 pixels. The variant with SUPER_TILED_NEW (CACHE128B256BPERLINE cores) is not
+described in any source found; see Open gaps.
 
 Mipmap levels follow each other, each level padded as above and starting 64-byte aligned; each level holds all array
 layers (layer stride = padded row stride x padded height); 128-bit formats are emulated as two 64-bit images (the second
@@ -1087,7 +1335,7 @@ Field rules shared by all three:
 - Non-power-of-two textures on cores without NON_POWER_OF_TWO must use CLAMP_TO_EDGE and no mipmaps.
 - HALTI < 2 with depth compare: force NEAREST filtering.
 - ASTC0: ASTC_FORMAT, ASTC_SRGB, UNK8 = UNK16 = UNK24 = 0xC. Mesa disables hardware ASTC on every core (decodes on the
-  CPU), so ASTC sampling is unverified.
+  CPU), so these values have never been exercised by an open driver; see Open gaps.
 - Which layouts a sampler can read: YUV formats never; compressed formats in linear layout; super-tiled with
   SUPERTILED_TEXTURE; linear with LINEAR_TEXTURE_SUPPORT; tiled when HALIGN is supported or the layout uses HALIGN_FOUR.
   Other layouts must first be converted by the RS or BLT.
@@ -1108,7 +1356,10 @@ CL_GLOBAL_WORK_OFFSET_X/Y/Z, CL_WORKGROUP_COUNT_X/Y/Z, CL_WORKGROUP_SIZE_X/Y/Z, 
 CL_THREAD_ALLOCATION, then
 CL_KICKER = 0xBADABEEB starts the grid. The PPU flop-reset sequence in section 7 is a complete worked example. Kernel
 arguments go in the uniform memory (SH_HALTI5_UNIFORMS on HALTI5); image descriptors are uniform vec4s (address, stride,
-size, a format word such as 0x444051F0 for u8, and 0xFFFFFFFF).
+size as height << 16 | width, a format word such as 0x444051F0 for u8), followed in the LOAD_STATE by a 0xFFFFFFFF
+padding word. The vendor driver builds 0x444051F0 from separate fields (galcore `_ProgramPPUCommand`): bits 2:0 = 0,
+bit 3 = 0, bits 5:4 = 3, bits 9:6 = 7, bits 11:10 = 0, bit 12 = 1, bits 15:14 = 1, bits 18:16 = 0, bits 22:20 = 4,
+bits 26:24 = 4, bits 30:28 = 4. The field names are stripped from that source, so only this split is known.
 
 ### Shader instruction set
 
@@ -1165,18 +1416,98 @@ Plane addresses are the level-0 addresses and strides of each plane. The planes 
 ### 2D engine (PIPE_2D)
 
 Cores with chipFeatures.PIPE_2D (bit 9) have a separate 2D drawing engine (the "DE"), selected with GL_PIPE_SELECT = 1
-and driven with the DRAW_2D command (section 10) after loading source, destination, pattern, brush, ROP, clipping and
-filter states. Its state map (around 0x1200-0x13FF and 0x12800-0x12FFF) is not part of the sources used here: the
-reference trees only show which of its states hold addresses (the validator list in section 10). Writing a 2D driver
-needs the separate 2D register database (state_2d.xml from the etnaviv project); see Open gaps. Cores without PIPE_3D only
-have this engine; the kernel driver handles them in the same way (same ring, same
-events, flush with GL_FLUSH_CACHE = PE2D, 2D PE profiling domain).
+and driven with the DRAW_2D command (section 10). Cores without PIPE_3D only have this engine; the kernel driver handles
+them in the same way (same ring, same events, flush with GL_FLUSH_CACHE = PE2D, 2D PE profiling domain). The complete
+state map (0x1200-0x1320, the filter-kernel and palette arrays at 0x1800-0x37FC, and the multi-source blocks at
+0x12800-0x12CFC) is in [GCSeries.Registers2D.md](GCSeries.Registers2D.md), from libdrm's copy of the 2D register
+database; the address-carrying states are those of the MMUv1 validator list in section 10.
+
+Programming model (states from the 2D database; the sequence from libdrm `tests/etnaviv/etnaviv_2d_test.c`, which fills
+rectangles of an A8R8G8B8 surface):
+
+1. Select the 2D pipe (the kernel does this between submissions with exec_state ETNA_PIPE_2D).
+2. Source (unused by a clear; the test writes 0 to all of these except DE_SRC_ADDRESS so no stale value applies):
+   DE_SRC_ADDRESS, DE_SRC_STRIDE (bytes per row,
+   18 bits), DE_SRC_ROTATION_CONFIG (WIDTH and ROTATION), DE_SRC_CONFIG (SOURCE_FORMAT[28:24] from DE_FORMAT, TILED,
+   LOCATION memory or stream, PACK for monochrome sources, SWIZZLE, transparency), DE_SRC_ORIGIN, DE_SRC_SIZE,
+   DE_SRC_COLOR_BG/FG (monochrome expansion colours), DE_STRETCH_FACTOR_LOW/HIGH.
+3. Destination: DE_DEST_ADDRESS, DE_DEST_STRIDE (bytes per row), DE_DEST_ROTATION_CONFIG, DE_DEST_CONFIG = FORMAT
+   (DE_FORMAT code) | COMMAND | SWIZZLE | TILED | MINOR_TILED. COMMAND chooses the operation: CLEAR 0, LINE 1, BIT_BLT 2,
+   BIT_BLT_REVERSED 3 (overlapping copies), STRETCH_BLT 4, HOR_FILTER_BLT 5, VER_FILTER_BLT 6, ONE_PASS_FILTER_BLT 7,
+   MULTI_SOURCE_BLT 8.
+4. Raster operation: DE_ROP = ROP_FG[7:0] | ROP_BG[15:8] | TYPE[21:20] (ROP2_PATTERN 0, ROP2_SOURCE 1, ROP3 2, ROP4 3).
+   The test uses ROP_FG = ROP_BG = 0xCC (the ternary raster-operation code for "copy source") with TYPE ROP4; with
+   COMMAND CLEAR the clear value is written. The test's image check confirms that BOTTOM_RIGHT is exclusive (a
+   rectangle from x to x + 4 fills 4 pixels).
+5. Clipping: DE_CLIP_TOP_LEFT (X[14:0], Y[30:16]) and DE_CLIP_BOTTOM_RIGHT (the test sets it to the surface width and
+   height, so it is exclusive as well).
+6. Clear value (COMMAND CLEAR): DE_CLEAR_PIXEL_VALUE32 (newer cores), DE_CLEAR_PIXEL_VALUE_LOW/HIGH (older cores; the test
+   writes the same 32-bit colour to all three), DE_CLEAR_BYTE_MASK (0xFF = all bytes).
+7. The remaining states are written with neutral values: DE_CONFIG = 0, DE_SRC_ORIGIN_FRACTION = 0, DE_ALPHA_CONTROL = 0
+   (no blending), DE_ALPHA_MODES = 0, DE_DEST_ROTATION_HEIGHT = 0, DE_SRC_ROTATION_HEIGHT = 0, DE_ROT_ANGLE = 0,
+   DE_DEST_COLOR_KEY = 0, DE_GLOBAL_SRC_COLOR = 0, DE_GLOBAL_DEST_COLOR = 0, DE_COLOR_MULTIPLY_MODES = 0,
+   DE_PE_TRANSPARENCY = 0, DE_PE_CONTROL = 0, DE_PE_DITHER_LOW = DE_PE_DITHER_HIGH = 0xFFFFFFFF (dithering off).
+8. DRAW_2D with COUNT[15:8] = number of rectangles (an 8-bit field: the test draws 256 rectangles with COUNT = 0, so
+   0 stands for 256), a zero word, then per rectangle TOP_LEFT (X[15:0], Y[31:16]) and
+   BOTTOM_RIGHT (exclusive) in destination coordinates.
+9. Three LOAD_STATE writes of 0 to state 0x0000 (the libdrm test does this after every DRAW_2D, following the vendor
+   driver's streams; the purpose is not stated), then GL_FLUSH_CACHE = PE2D before the buffer is used elsewhere.
+
+Further operations use the same states: alpha blending with DE_ALPHA_CONTROL.ENABLE and the DE_BLENDMODE factors of
+DE_ALPHA_MODES; colour keying with DE_PE_TRANSPARENCY and the colour-key states; YUV sources with DE_UPLANE_*/
+DE_VPLANE_* and DE_PE_CONTROL.YUV (601 or 709); rotation with DE_ROT_ANGLE (DE_ROT_MODE codes) and the rotation width
+and height states; filter blits with DE_VR_* and the filter kernels; multi-source blits with DE_DE_MULTI_SOURCE and the
+DE_BLOCK4/DE_BLOCK8 arrays.
+
+Number formats of the scaling states, from the documentation strings of the etnaviv 2D register database (etna_viv
+`rnndb/state_2d.xml`; libdrm's generated header drops them):
+
+- DE_STRETCH_FACTOR_LOW.X[30:0] (horizontal) and DE_STRETCH_FACTOR_HIGH.Y[30:0] (vertical) are unsigned 15.16 fixed
+  point: factor = ((source size - 1) << 16) / (destination size - 1) in that direction. A STRETCH_BLT uses only the
+  integer part; the filter blits use all 31 bits.
+- The filter kernels (DE_FILTER_KERNEL, and the separate horizontal and vertical tables DE_HORI_FILTER_KERNEL and
+  DE_VERTI_FILTER_KERNEL) hold 16-bit coefficients, two per word (COEFFICIENT0[15:0], COEFFICIENT1[31:16]), each a
+  sign bit plus 1.14 fixed point. The filter picks a kernel row with 5 bits of the sub-pixel fraction (32 phases) of
+  9 taps each; the table stores only the first 17 rows because the rest mirror them, so 17 x 9 = 153 values, padded
+  to 154, fill 77 words.
+
+No tested sequence for these operations exists in the sources; see Open gaps.
 
 ### Vector graphics (PIPE_VG)
 
-Cores with chipFeatures.PIPE_VG (bit 26) have an OpenVG pipe (exec state ETNA_PIPE_VG = 2). The kernel
-accepts VG submissions but has no VG profiling domains and no VG-specific state; the VG pipe's command format and states
-are not in the sources (unverified, see Open gaps).
+Cores with chipFeatures.PIPE_VG (bit 26) have an OpenVG pipe (exec state ETNA_PIPE_VG = 2). The Linux kernel accepts VG
+submissions on cores without FE20 but has no VG profiling domains and no VG-specific state, and refuses cores that
+combine PIPE_VG with FE20 (chipFeatures bit 28). The kernel side of the GC355 VG core is described by the vendor driver
+(galcore `archvg/gc_hal_kernel_hardware_vg.c`, `archvg/gc_hal_kernel_hardware_command_vg.c`):
+
+- Feature bits: chipFeatures bit 28 = FE20 (the VG core's own front end), chipMinorFeatures0 bit 13 = VG20, bit 18 =
+  VG21.
+- Reset: write PM_MODULE_CONTROLS = 0, wait 1 ms, set ISOLATE_GPU, pulse SOFT_RESET for 1 ms, clear ISOLATE_GPU, then
+  require HI_IDLE_STATE bit 0 and HI_CLOCK_CONTROL IDLE_3D and IDLE_2D; repeat until they hold.
+- MMU: the VG core uses the MMUv1 page table registers (MC_MMU_FE/TX/PE/PEZ/RA_PAGE_TABLE, 0x400-0x410) and flushes the
+  TLB with LOAD_STATE GL_FLUSH_MMU = 0x1F.
+- Starting the FE: without FE20 as for the 3D FE (FE_COMMAND_ADDRESS, FE_COMMAND_CONTROL = ENABLE | PREFETCH). With
+  FE20: write the address to 0x500 and the fetch count to 0x504. HI_INTR_ENBL holds the enabled event mask; events
+  arrive in HI_INTR_ACKNOWLEDGE.
+- FE20 command encoding: opcode in bits 31:28, every command 8 bytes (aligned to 8; command buffers 64-byte aligned):
+
+| Opcode | Command | Fields |
+|---|---|---|
+| 0x0 | END | interrupt id in bits 4:0 (raised when the FE stops) |
+| 0x3 | STATE | state address (byte offset / 4) in bits 11:0, pipe in bits 13:12, count in bits 27:16; followed by the values (4 x (count + 1) bytes in all) |
+| 0x5 | FETCH | count in bits 20:0, second word = address: continue at another buffer (the FE20 LINK) |
+| 0x6 | CALL | count in bits 20:0, second word = address |
+| 0x7 | RETURN | header only (8 bytes reserved) |
+| 0x9 | RESTART | count in bits 20:0, bit 24 = 1 when count is 0 (begin/end mark), second word = address |
+
+- Events: STATE GL_EVENT (0x3804) with pipe 0. On VG21 cores the value is EVENT_ID[4:0] | SOURCE[12:8] with sources
+  0x10, 0x12, 0x14 for tessellators 1-3, 0x0F, 0x11, 0x13 for VG units 1-3 and 0x07 for the pixel engine and rasterizer;
+  older VG cores use FROM_FE (bit 5) or FROM_PE (bit 6). Without FE20, events are the 3D GL_EVENT with FROM_PE, and END is
+  preceded by such an event.
+- The kernel also reserves an interrupt for "tessellation buffer overflow".
+
+The VG pipe's own states (paths, tessellation, paint, image) are written by the user-space VG driver and are not in any
+source available here; see Open gaps.
 
 ### Neural-network and tensor units
 
@@ -1204,6 +1535,13 @@ cores report no faults; unmapped accesses read the bad page.
 
 Read the interrupt status in the handler, not in a deferred thread: the read is what clears it.
 
+On cores with the asynchronous BLT front end (section 10), the vendor driver's handler (galcore
+`gckHARDWARE_Interrupt`) also reads HI_BLT_INTR (0x0D4) every time: its bits 30:0 are the events raised by that front
+end (bit 31 is ignored), and the read also refreshes FE_DESC_AVAIL. A value of 0 in HI_INTR_ACKNOWLEDGE alone means
+"not this device" only when the core has no such second front end. Galcore decodes the secure MMU status
+(MMUv2_SEC_STATUS) with the same 4-bit fields as MMUv2_STATUS, and reads the single secure exception address register
+instead of the per-client array.
+
 ## 15. Power, clocks, thermal, reset
 
 ### Clocks and power gating
@@ -1227,11 +1565,32 @@ Read the interrupt status in the handler, not in a deferred thread: the read is 
 - Cores with DYNAMIC_FREQUENCY_SCALING (chipMinorFeatures2 bit 14): the SoC clocks core and shader are set to
   base_rate >> freq_scale.
 - Other cores: HI_CLOCK_CONTROL.FSCALE_VAL = 1 << (6 - freq_scale) (64 = full speed, 1 = slowest), loaded with
-  FSCALE_CMD_LOAD (set, then clear). FSCALE_VAL is presumably the number of clock pulses passed out of 64 (inferred from
-  the values; unverified).
+  FSCALE_CMD_LOAD (set, then clear). The vendor driver treats FSCALE_VAL as the core clock rate in 64ths of
+  full speed: `gckHARDWARE_SetClock` accepts any value 1..64 (not only powers of two), 64 is its full-speed value, and
+  `gckHARDWARE_SetFscaleValue` multiplies the GPU timeout by 64 / FSCALE_VAL when it changes the value (galcore
+  `gc_hal_kernel_hardware.c`). No source states the hardware definition beyond this use.
 - The WAIT length of the idle loop is scaled at the same time (section 7) and the PM_PULSE_EATER base value is fixed per
-  core (section 7). The meaning of PULSE_EATER bits 16, 17, 19, 20, 22 and 23 is unknown; DVFS_PERIOD[15:8] holds 0x08
-  in the base value.
+  core (section 7). DVFS_PERIOD[15:8] holds 0x08 in the base value.
+
+Vendor use of the clock registers (galcore):
+
+1. Changing the core clock scale: stall the command queue and power the core on; save PM_MODULE_CONTROLS and write it
+   with bits 0-9 and 11 set (module clock gating off); write HI_CLOCK_CONTROL = FSCALE_VAL(v) | FSCALE_CMD_LOAD with
+   CLK3D_DIS and CLK2D_DIS clear, then the same without FSCALE_CMD_LOAD; restore PM_MODULE_CONTROLS. `gckHARDWARE_SetClock`
+   additionally rewrites PM_PULSE_EATER as 0x01020800 | (old value & 0xFF) after a core scale change.
+2. Shader clock scale (separate from the core clock): PM_PULSE_EATER bits 7:1 = shader scale (1..64), bit 16 = 0,
+   bit 17 = 1, written once with bit 0 = 1 and once with bit 0 = 0. So bit 0 is the load strobe of the shader scale in
+   galcore, where Linux calls it DISABLE and leaves it set after the reset; Linux never sets a shader scale.
+3. DVFS load measurement (builds with `gcdDVFS`): PM_PULSE_EATER bits 16 = 1, 18 = 1, 19 = 0, 20 = 1, 22 = 0, 23 = 1
+   configure it; DVFS_PERIOD = the smallest p with 64 << p >= window x frequency x 1000 (window = galcore's analysis
+   window, frequency = the core clock as galcore passes it). The load is read from 0x110 as four 8-bit fields; galcore
+   then reads 0x114 and, for every byte of it that equals 1, sets the matching byte of the load to 1. Which units the
+   four bytes stand for, and the unit of the reading, are not stated.
+4. Before a reset, galcore saves a 64-bit context id from the FE debug registers (FE debug index register 0x470 with
+   index 0x53 and 0x54, data register 0x450) for its post-mortem log.
+
+The other single bits of PM_PULSE_EATER (16, 17, 19, 20, 22, 23) have no names in any source; only the values above are
+used.
 
 ### Reset and hang recovery
 
@@ -1263,8 +1622,9 @@ value, already shifted into the domain's field, as the whole MC_PROFILE_CONFIGn 
 become 0), and then reading the domain's MC_PROFILE_*_READ register.
 
 Linux order at the sync points: before the job, clear PM_POWER_CONTROLS.ENABLE_MODULE_CLOCK_GATING, then take the PRE
-samples; after the job, take the POST samples, set ENABLE_MODULE_CLOCK_GATING again (Linux sets it even on cores where
-section 7 left it off, unverified whether that matters), and only then write each request's sequence number into its
+samples; after the job, take the POST samples, set ENABLE_MODULE_CLOCK_GATING again (the Linux initialisation of
+section 7 sets it on every core, so this restores the initial state; galcore's initialisation leaves it clear on
+GC7000 r6202 only, and a driver following galcore there must not set it again), and only then write each request's sequence number into its
 buffer, so that user space sees the sequence number after the values.
 
 | Domain | Config / read registers | Signals |
@@ -1290,8 +1650,8 @@ Selector values are the MC_PROFILE_CONFIGn field values in the Registers compani
 | GC300 rev 0x2201 | Reports a wrong revision | Treat as rev 0x1051 when HI_CHIP_DATE/TIME match (section 1) |
 | GC600 rev 0x19 | Product and ECO id registers unusable | Skip them |
 | i.MX6QP GC3000 | Reports model 0x2000 rev 0xFFFF5450 | Treat as GC3000 rev 0x5450 |
-| GC320 r5007/r5220 (unless CHIP_TIME 0x2062400) | Memory interface setting | MC_DEBUG_MEMORY low byte = 0x0C / 0x08 |
-| GC2000 r5108 | Bus configuration | MC_BUS_CONFIG FE_BUS_CONFIG = 1, TX_BUS_CONFIG = 0 |
+| GC320 r5007/r5220 (unless CHIP_TIME 0x2062400) | Too many outstanding memory reads (galcore names the field "maximum outstanding reads") | MC_DEBUG_MEMORY low byte = 0x0C / 0x08 |
+| GC2000 r5108 | Bus configuration | Linux: MC_BUS_CONFIG FE_BUS_CONFIG = 1, TX_BUS_CONFIG = 0. Galcore: only bit 3 set and bit 7 cleared (section 7); Linux's value is the one in use upstream |
 | Several (section 7 list) | Position consumes two varying slots | Report varyings_count - 1 |
 | Cores with INSTRUCTION_CACHE (GC3000 class) not in the vendor database | SPECS_2 reports fewer than 512 instructions | Use 512 (Mesa applies this when it falls back to the kernel feature words) |
 | Cores with the NO_ASTC feature | No usable ASTC | Clear TEXTURE_ASTC |
@@ -1316,6 +1676,16 @@ Selector values are the MC_PROFILE_CONFIGn field values in the Registers compani
 | GC400 | No vertex texture units | Report 0 vertex samplers |
 | Pre-HALTI1 GC1000 with > 256 constants | Only 64 PS uniforms in split mode | Limit PS uniforms |
 | HALTI5 parts | Shaders must be fetched through the instruction cache; prefetch after loading | VS/PS_ICACHE_PREFETCH = 0 plus SEM/STALL RA->PE |
+| GC1000 r5035 (galcore) | HZ use of the L2 (galcore: "disable HZ-L2") | MC_DEBUG_MEMORY bit 12 set |
+| GC880 r5107 (galcore) | Too many outstanding memory reads | MC_DEBUG_MEMORY low byte = 0x10 |
+| GC4000 r5208/r5222 (galcore) | Pulse eater | Base value with bit 23 set (0x01DB0880) |
+| GC1000 r5039/r5040, GC2000 r5140 (galcore) | Pulse eater | Bit 16 clear, bit 17 set |
+| GC2500 r5422 (galcore) | AXI switch mode | HI_COMPRESSION_FLAGS bits 1:0 = 2 ("split to 64") |
+| GC880 r5106 (galcore) | Slow jobs | GPU timeout 140 s |
+| Cores without back-to-back event support (galcore "extra event states") | Consecutive events lost | Five dummy writes to state 0x0400 after each event |
+| Cores with 64K_L2_CACHE (galcore) | L2 must be flushed in the idle loop | GL_FLUSH_CACHE SHADER_L2 between WAIT and LINK |
+| Cores with SNAPPAGE_CMD and SH_SNAP2PAGE_FIX (galcore) | Pipe flush | SNAP_PAGES 0x1F after the flush |
+| PIPE_VG cores with FE20 | Different front end | Linux refuses them; galcore uses the FE20 path (section 13) |
 
 ## 17. Kernel-to-user interface
 
@@ -1394,7 +1764,7 @@ Memory mapping: mmap the DRM file at the offset from GEM_INFO; the mapping type 
 
 1. Map the MMIO window; enable clocks (reg, bus, core, shader), deassert reset (section 4).
 2. Identify the core (section 1): model, revision, ids, feature words, specs; apply the database and quirks; compute
-   limits, idle mask, MMU generation and security mode.
+   limits, idle mask, MMU generation and security mode (and, for the vendor database, feature word 7 at 0x0DC).
 3. Soft-reset (section 7) and run the hardware initialisation: clock gating, AXI config, bus fixes, pulse eater,
    HI_INTR_ENBL.
 4. Allocate the 512 KiB command area (32-bit memory), the 4 KiB ring and the 4 KiB bad page; choose memory_base.
@@ -1410,35 +1780,86 @@ Memory mapping: mmap the DRM file at the offset from GEM_INFO; the mapping type 
 13. 3D driver: context init, flush rules, vertex fetch, shader loading per core class, uniforms, linking, viewport,
     PE and render targets, MSAA, TS and fast clear, RS or BLT for clears/resolves/copies, layouts and modifiers,
     samplers (TE/NTE/descriptors), compute dispatch, and a compiler for the ISA (GCSeries.Isa.md).
-14. Test on each core class: pre-HALTI (GC400/GC600/GC880), HALTI0-2 (GC2000/GC3000), HALTI5 (GC7000) with and without
+14. Optional, vendor-driver features (section 10): 64-bit fences and WAIT_FENCE, CHIP_SELECT for shared multi-core
+    command buffers, the asynchronous BLT FE and the multi-channel FE on cores whose database entry has them, and
+    the 2D engine (section 13, [GCSeries.Registers2D.md](GCSeries.Registers2D.md)).
+15. Test on each core class: pre-HALTI (GC400/GC600/GC880), HALTI0-2 (GC2000/GC3000), HALTI5 (GC7000) with and without
     BLT, multi-pipe (GC2000/GC3000 with 2 pipes, with and without SINGLE_BUFFER), MMUv1 and MMUv2.
 
 ## 19. Open gaps
 
-- **Super-tile layout details:** the texel-offset formula in section 11 is derived from the modifier description, not
-  from a hardware reference; the SUPER_TILED_NEW layout of CACHE128B256BPERLINE cores is not described anywhere in the
-  sources.
-- **DRAW_INDIRECT parameter layout:** taken from the graphics-API layout Mesa passes through; not documented in the
-  database. Synchronisation for GPU-written indirect buffers is unknown (Mesa does not support them).
-- **CALL/RETURN, WAIT_FENCE, CHIP_SELECT, SNAP_PAGES, COMPUTE_INDIRECT:** only their encodings are known.
-- **Sync-point restart address:** the Linux driver restarts at FE_DMA_ADDRESS + 2; why this lands on the following
-  WAIT is not explained.
-- **2D engine (PIPE_2D) registers and programming:** not in the sources (needs state_2d.xml from the etnaviv project).
-- **VG pipe (PIPE_VG):** command format and states unknown.
-- **BLT copies into TS-enabled destinations:** Mesa never does this (it asserts against it), so whether the BLT updates
-  the destination TS is unknown. The meaning of BLT_MIPMAP_CONFIG.UNK5 and GEN_MIPMAPS with a base level other than 0
-  are also untested.
-- **Unknown fields and magic values:** many UNK states and fields (PA_VIEWPORT_UNK00A80 = 0x38A01404, VS_HALTI1_UNK00884,
-  PS_HALTI3_UNK0103C, BLT_UNK140A0/1409C/14058/1405C, PE_LOGIC_OP 0x000E4000, GL_FLUSH_CACHE UNK10/11/14, the 0x444051F0
-  image format word, CO and WD blocks) are copied from vendor traces without known meaning.
-- **GL_STALL_TOKEN FLIP0/FLIP1** bits and the minimum alignment of memory-resident shader code.
-- **PM_PULSE_EATER** bits other than DISABLE, DVFS_PERIOD and INTERNAL_DFS; the exact meaning of FSCALE_VAL.
-- **DEC400 compression** (VIVANTE_MOD_COMP_DEC400, DEC400EX registers): only the TS clear value is known.
-- **ASTC:** hardware decoding is disabled in Mesa on every core; the ASTC0 settings are untested.
-- **`etnaviv-gpu,2d`** platform-device match: mentioned for completeness, unverified on hardware.
-- **chipMinorFeatures6..12:** never read from hardware; only the vendor hardware database provides them, so cores
-  missing from the database have them zero.
-- **Security (kernel-secure mode):** described from the Linux code path; the trusted-firmware side that normally owns the
-  secure registers is not covered.
-- **Nothing in this document has been tested on hardware or in an emulator** by the author; everything is taken from
-  the Linux and Mesa sources listed in section 2.
+Searched for each item: the Linux etnaviv driver, Mesa (gallium driver, compiler, hw databases), libdrm's etnaviv tests,
+NXP's galcore vendor driver (`nxp-linux-imx`, `drivers/mxc/gpu-viv`, kernel, VG and trusted-application parts), the
+etna_viv hardware notes and 2D register database, and web searches by register or feature name. The galcore user-space
+libraries, which would answer several of these, are not available as source. Each entry says what is unknown and how
+to settle it.
+
+### No public source describes it
+
+- **SUPER_TILED_NEW layout** (CACHE128B256BPERLINE cores): no source describes how it differs from the super-tiled
+  layout of section 11. Rendering and sampling work without knowing it (the GPU writes and reads the layout itself);
+  it matters only for CPU access and sharing with other devices. Experiment: on such a core, render a gradient (each
+  pixel encodes its x, y) into a super-tiled target with the bit set, read the memory back and map each address to
+  its pixel.
+- **DRAW_INDIRECT and COMPUTE_INDIRECT parameter layout:** only Mesa's API layout for draws ({count, instance_count,
+  first, base_instance} or the indexed variant), and nothing for compute (the vendor database names the features
+  only). Experiment: fill the parameter buffer with distinct values per word and see which ones change the vertex
+  count, instance count and start; for compute, which words give the workgroup counts.
+- **DEC400 compression** (VIVANTE_MOD_COMP_DEC400): only the TS clear value and galcore's two DEC400EX initial values
+  are known; the compressed format and the DEC400 register block are not in any source here. A driver can leave
+  DEC400 compression off.
+- **VG pipe states** (paths, tessellation, paint, image): only the GC355 kernel side is known (section 13). A kernel
+  driver can run VG command streams built by user space; a VG user-space driver cannot be written from this document.
+- **Trusted firmware of kernel-secure SoCs:** the galcore TA shows the register sequence (section 9), but the
+  interface between the normal-world kernel and the SoC's actual trusted firmware is vendor-specific and not covered.
+  Linux and galcore's "secure in normal world" mode program the secure registers from the normal-world kernel instead.
+
+### Not needed by a driver
+
+These are hardware internals or names that a driver can do without: it writes the known values, or does not use the
+feature, as the open drivers do.
+
+- **CALL/RETURN on the 3D FE:** encodings only; no driver (open or galcore) emits them. LINK covers every use.
+- **SNAP_PAGES bit meanings:** galcore only writes 0x1F; write that value on the cores that need it (section 16).
+- **WAIT_FENCE mode values other than 2**, and the meaning of LINK PREFETCH bit 8 that galcore sets on its USC-reset
+  builds: only mode 2 and the plain PREFETCH count are ever used.
+- **BLT into TS-enabled destinations:** no driver does it (Mesa asserts against it); resolve or disable the
+  destination TS first.
+- **Unknown fields and magic values** copied from vendor traces: PA_VIEWPORT_UNK00A80 = 0x38A01404,
+  VS_HALTI1_UNK00884, PS_HALTI3_UNK0103C, BLT_UNK140A0/1409C/14058/1405C, PE_LOGIC_OP 0x000E4000, GL_FLUSH_CACHE bits
+  10, 11 and 14, the field names of the 0x444051F0 image format word (its bit split is in section 11), the DEC400EX
+  register fields (galcore writes 0x02010188 and 0x003FC104), the three zero writes to state 0 after a DRAW_2D. Keep
+  the values; only the names are missing.
+- **CO and WD blocks:** named in the database, never written by any driver; leave them at their reset values.
+- **GL_STALL_TOKEN FLIP0/FLIP1:** no source sets them (Mesa writes the state with both clear); a driver leaves them 0.
+- **PM_PULSE_EATER bits 16, 17, 19, 20, 22, 23:** only the values galcore and Linux write are known (sections 7, 15);
+  write those values.
+- **chipMinorFeatures7..11:** no register holds them (galcore reads up to 0x0DC, feature word 7, only); they come only
+  from the vendor database, and cores missing from it have them zero, which the open drivers handle.
+
+### Needs a hardware test
+
+The sources document the expected behaviour; only a run on the hardware confirms it.
+
+- **Sync-point restart address:** Linux restarts at FE_DMA_ADDRESS + 2; galcore's (uncalled) restart helper uses
+  FE_DMA_ADDRESS itself. Test both on one core; if both work the FE ignores address bits 2:0.
+- **Synchronisation of GPU-written indirect parameters:** write the parameters with a BLT or shader and test whether a
+  SEM/STALL to the FE (with and without a cache flush) is needed before the indirect command reads them.
+- **BLT_MIPMAP_CONFIG.UNK5 and GEN_MIPMAPS with base level > 0:** generate mipmaps from level 1 with UNK5 set and clear
+  and compare with a CPU reduction.
+- **Minimum shader-code alignment:** galcore and the Linux flop reset use 64 bytes. Test by loading a shader at 64,
+  32, 16 and 8-byte offsets through the instruction cache and checking the result.
+- **Module clock gating re-enabled after performance sampling** (section 15): harmless on every core Linux supports
+  according to its initialisation; on GC7000 r6202 galcore leaves it off. Test sampling on that core.
+- **Galcore versus Linux initialisation values** (section 7): pulse-eater base, MC_BUS_CONFIG on GC2000 r5108,
+  HI_AXI_CONFIG on cores galcore leaves alone, extra clock-gating disables, the soft-reset hold time. Use Linux's;
+  switch to galcore's on a core that hangs or corrupts.
+- **ASTC:** the ASTC0 settings of section 11 have never been used by an open driver. Test by sampling each block size
+  and comparing with a CPU decode.
+- **The super-tile formula** of section 11 matches the etna_viv notes; confirm it by rendering a coordinate gradient.
+- **Asynchronous BLT FE, multi-channel FE, WAIT_FENCE, fence-out states and CHIP_SELECT:** documented from galcore
+  only; no open driver uses them.
+- **2D engine programming beyond a clear** (stretch and filter blits, blending, rotation, YUV, multi-source): the
+  states and number formats are known, the sequences are not tested.
+- **Nothing in this document has been run on hardware or in an emulator** by the author; QEMU has no Vivante model, so
+  every part needs an i.MX6/i.MX8 (or similar) board.

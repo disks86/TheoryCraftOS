@@ -12,6 +12,15 @@ Companion files (generated from the register headers, they are the complete regi
   CCK, Bunit, FLISDSI) and the MIPI DSI controller registers.
 - [DisplayLegacy.Tables.md](DisplayLegacy.Tables.md): Haswell/Broadwell DDI buffer translation tables, the WRPLL ppm budget, the
   Pineview self-refresh latency table and the SDVO command constants.
+- [DisplayLegacy.Overlay.md](DisplayLegacy.Overlay.md): the video overlay register image, its default filter coefficients and
+  constants (section 5.3.1).
+- [DisplayLegacy.Tv.md](DisplayLegacy.Tv.md): the TV encoder mode table, colour conversion, video levels, the 206-dword filter
+  table and the TV register constants (section 12.13.4).
+- [DisplayLegacy.Sdvo.md](DisplayLegacy.Sdvo.md): byte layouts of every SDVO command argument and reply (section 12.13).
+- [DisplayLegacy.Dvo.md](DisplayLegacy.Dvo.md): DVO port bits and the register constants and tables of the six DVO encoder chips
+  (section 12.13.3).
+- [DisplayLegacy.Gpio.md](DisplayLegacy.Gpio.md): Valleyview and Cherryview SoC GPIO pad tables for the VBT GPIO element
+  (section 12.22.2).
 
 If an offset quoted in the prose below disagrees with a companion table, the companion table is right (it is generated). The PCH
 AUX channel registers are at `0xE4110`, `0xE4210` and `0xE4310` for channels B, C and D (`0xE4010 + 0x100 * channel`), with the
@@ -128,7 +137,24 @@ generation (IBX for Ironlake, CPT for Sandy/Ivy Bridge, LPT-LP for ULT/ULX parts
 ## 2. Sources
 
 Linux kernel at commit `21eda3ea` (7.4-rc7). All paths are under `linux/drivers/gpu/drm/i915/` unless noted. The Mesa tree has no
-display code and was not used for this document.
+display code and was not used for this document. Other trees, named beside each fact they support: igt-gpu-tools (`lib/intel_reg.h`,
+`tools/intel_audio_dump.c`), xf86-video-intel (`src/legacy/i810/i810_reg.h`, `src/legacy/i810/i810_driver.c`, the SNA overlay
+defaults), xf86-video-intel 2.9.1 (`src/i830_video.c`, the computed overlay filter, shallow-cloned at that tag), and the Linux
+`gma500` driver (`linux/drivers/gpu/drm/gma500/psb_intel_sdvo.c`, `psb_intel_reg.h`).
+
+Intel PRMs (the x.org copies answer with HTTP 403 or 418 to direct fetches; read through the Internet Archive's copies of
+`www.x.org/docs/intel/`), named beside each fact they support:
+
+| PRM | Used for |
+|---|---|
+| Intel 965 Express Chipset Family PRM, Volume 3 "Display Registers" | timing field widths, `DSPCNTR` formats, overlay filter coefficient format |
+| Intel G45 Express Chipset PRM, Volume 3 "Display Registers" | timing field widths |
+| Sandy Bridge PRM Volume 3 Part 2 (display registers) and Part 3 (south display engine) | timing widths, pipe CSC pre-offsets |
+| Ivy Bridge PRM Volume 3 Part 3 (display registers) | timing widths, `CSC_PREOFF`/`CSC_POSTOFF` |
+| Broadwell PRM Volume 2c "Command Reference: Registers", Volume 11 "Display", Volume 14 "Workarounds" | timing widths, CSC offsets, `SRD_CTL`, audio ELD buffer, package C8 sequences |
+
+No Haswell, Valleyview, Ironlake, Gen3 or Gen2 display register PRM could be obtained (HTTP 403/404 on every copy tried); the
+Cherryview volumes that could be read (2c registers, 12 display) contain no display-engine registers beyond VGA.
 
 | Area | Files |
 |---|---|
@@ -142,6 +168,9 @@ display code and was not used for this document.
 | Planes | `display/i9xx_plane.c`, `display/intel_sprite.c`, `display/intel_cursor.c`, `display/intel_overlay.c`, `display/intel_pfit.c`, `display/intel_color.c` |
 | Watermarks, FBC | `display/i9xx_wm.c`, `display/intel_fbc.c` |
 | VLV/CHV PHY and sideband | `display/intel_dpio_phy.c`, `vlv_iosf_sb.c`, `display/vlv_sideband.c`, `display/vlv_clock.c` |
+| Overlay, TV, DVO, SDVO extras | `display/intel_overlay.c`, `i915_overlay.c`, `display/dvo_sil164.c`, `display/dvo_ch7xxx.c`, `display/dvo_ch7017.c`, `display/dvo_ivch.c`, `display/dvo_tfp410.c`, `display/dvo_ns2501.c` |
+| PSR, MST, audio, HDCP, eDP DPCD backlight | `display/intel_psr.c`, `display/intel_dp_mst.c`, `display/intel_audio.c`, `display/intel_hdcp.c`, `display/intel_dp_aux_backlight.c`, `linux/drivers/gpu/drm/display/drm_dp_helper.c`, `linux/include/drm/display/drm_dp.h` |
+| DSI panel support outside i915 | `display/intel_dsi_vbt.c`, `display/intel_dsi_dcs_backlight.c`, `display/intel_bios.c`, `linux/drivers/pinctrl/intel/pinctrl-baytrail.c`, `linux/drivers/pinctrl/intel/pinctrl-cherryview.c`, `linux/drivers/pwm/pwm-crc.c`, `linux/drivers/pwm/pwm-lpss.c`, `linux/drivers/pwm/pwm-lpss-platform.c`, `linux/drivers/gpio/gpio-crystalcove.c`, `linux/drivers/mfd/intel_soc_pmic_crc.c`, `linux/drivers/acpi/pmic/intel_pmic*.c`, `linux/include/video/mipi_display.h` |
 | Power, interrupts | `display/intel_display_power_well.c`, `display/intel_display_power_map.c`, `display/intel_display_irq.c`, `display/intel_hotplug_irq.c`, `display/intel_hotplug.c`, `display/intel_fifo_underrun.c`, `display/intel_vblank.c`, `i915_irq.c`, `i915_pci.c` (which parts lose the display on a GT reset) |
 
 ## 3. Hardware overview
@@ -244,7 +273,7 @@ explains the groups and the registers whose behaviour is not obvious from the fi
 
 | Register | Pipe A address | Content |
 |---|---|---|
-| `TRANS_HTOTAL` | `0x60000` | bits 15:0 active width - 1; bits 31:16 total - 1 (16-bit fields as written by the reference driver; the implemented width per platform: (unverified)) |
+| `TRANS_HTOTAL` | `0x60000` | bits 15:0 active width - 1; bits 31:16 total - 1 (field widths per platform: see the table below) |
 | `TRANS_HBLANK` | `0x60004` | low half blank start - 1, high half blank end - 1 |
 | `TRANS_HSYNC` | `0x60008` | low half sync start - 1, high half sync end - 1 |
 | `TRANS_VTOTAL` | `0x6000C` | low half active lines - 1, high half total lines - 1 |
@@ -264,6 +293,27 @@ explains the groups and the registers whose behaviour is not obvious from the fi
 | `PIPE_FRMCOUNT_G4X`, `PIPE_FLIPCOUNT_G4X` | `0x70040`, `0x70044` | G4x and later: 32-bit frame and flip counters. Gen2 has no frame counter |
 | `PIPE_MISC` | `0x70030` | Broadwell: bits per colour, dither, YUV output |
 | `WM_LINETIME` | `0x45270 + 4*pipe` | HSW/BDW: line time in 1/8 microsecond units (bits 8:0), IPS line time (bits 24:16) |
+
+Implemented field widths. The driver writes each value into a 16-bit half; the hardware uses only the low bits listed here, and
+the mode limits below are what keep the values inside them:
+
+| Platform | Active / blank start / sync start (low half) | Total / blank end / sync end (high half) | Mode limits (hdisplay, vdisplay, htotal, vtotal) | Source |
+|---|---|---|---|---|
+| Gen2 (i830 to i865) | horizontal and vertical active: 11 bits (10:0); horizontal blank start and sync start: 12 bits (11:0) | 12 bits (27:16) | 2048, 2048, 4096, 4096 | field masks: xf86-video-intel `src/legacy/i810/i810_reg.h` (`I830_HTOTAL_MASK` `0x0FFF0000`, `I830_HACTIVE_MASK` `0x7FF`, `I830_HBLANKSTART_MASK` `0xFFF`, and the same for V); limits: Linux `intel_mode_valid` |
+| Gen3 (i915 to i945, G33, Pineview), Valleyview, Cherryview | not documented in any readable source; Linux limits only | not documented | 4096, 4096, 8192, 8192 | Linux `intel_mode_valid` |
+| i965, G4x, Sandy Bridge, Ivy Bridge (CPU pipe/transcoder) | horizontal and vertical active: 12 bits (11:0); horizontal and vertical blank start and sync start: 13 bits (12:0) | 13 bits (28:16) | 4096, 4096, 8192, 8192 | widths: Intel 965 Express Chipset Family PRM Volume 3 and G45 PRM Volume 3 ("Display Registers", `HTOTAL_A`..`VSYNC_A`), Sandy Bridge PRM Volume 3 Part 2 and Ivy Bridge PRM Volume 3 Part 3 (`HTOTAL`..`VSYNC`); limits: Linux `intel_mode_valid`. Ironlake (no PRM available) is limited by Linux the same way |
+| Haswell, Broadwell (CPU transcoders A to C and eDP) | horizontal active, all blank/sync starts: 13 bits (12:0); vertical active: 12 bits (11:0) | 13 bits (28:16) | 8192 (4096 when the output goes over FDI), 4096, 8192, 8192 | widths: Broadwell PRM Volume 2c (`TRANS_HTOTAL` .. `TRANS_VSYNC`); Haswell assumed equal (no Haswell register PRM could be read; Linux treats both alike); limits: Linux `intel_mode_valid` |
+| PCH transcoders (Ibex Peak, Cougar Point, Panther Point, Lynx Point) | horizontal and vertical active: 12 bits (11:0); blank and sync starts: 13 bits (12:0) | 13 bits (28:16) | as the CPU side | Sandy Bridge PRM Volume 3 Part 3 (South Display Engine `HTOTAL`..`VSYNC`), Broadwell PRM Volume 2c (LPT:H `TRANS_HTOTAL_A`, `0xE0000`) |
+
+`PIPESRC`: horizontal source size 27:16 and vertical 11:0 (12 bits each) on i965, G4x, Sandy Bridge and Ivy Bridge (same PRMs);
+on Broadwell `PIPE_SRCSZ` has the horizontal size in 28:16 (13 bits) and the vertical in 11:0. `TRANS_VSYNCSHIFT` is 12:0 on
+Sandy Bridge and Ivy Bridge. Bits outside the fields are reserved and must be written as zero.
+
+`intel_mode_valid` also refuses a line time (`htotal / clock`) above 64 µs, and checks hsync start/end against the total limit.
+`intel_cpu_transcoder_mode_valid` adds: horizontal blank (`htotal - hdisplay`) at least 32 everywhere; vertical blank at least 5
+lines (Ironlake and later) or 3 lines (before); hdisplay at least 64 (Ironlake and later); and on G4x and Ironlake and later a
+horizontal front porch of 0 (`hsync_start == hdisplay`) is refused. Writing a value above a limit is undefined: keep modes inside
+them. The Gen3, Valleyview/Cherryview and Haswell widths are listed under "Needs a hardware test" in section 19.
 
 Rules:
 
@@ -289,7 +339,7 @@ Addresses for plane A (add the pipe displacement): `DSPCNTR` `0x70180`, `DSPADDR
 |---|---|---|
 | 8-bit indexed | `8BPP` (value 2) | all |
 | x1r5g5b5 | `BGRX555` (4) | Gen2, Gen3 |
-| a1r5g5b5 | `BGRA555` (value 3) | encoding defined, but no platform offers it in the reference driver (which parts accept it: (unverified)) |
+| a1r5g5b5 | `BGRA555` (value 3) | do not use: Linux defines the encoding but offers it on no platform, and neither igt (`lib/intel_reg.h`, which has no value 3) nor xf86-video-intel (`DISPPLANE_*` in `src/legacy/i810/i810_reg.h`, also no value 3) uses it; the i965 PRM (Volume 3, `DSPACNTR` bits 29:26) lists values 3 and 4 as reserved on i965, so at most Gen2/Gen3 could implement it; open gap in section 19 |
 | r5g6b5 | `BGRX565` (5) | all |
 | x8r8g8b8 | `BGRX888` (6) | all |
 | x8b8g8r8 | `RGBX888` (14) | Gen4+ |
@@ -340,8 +390,120 @@ orders in addition to the RGB formats; YUV to RGB conversion uses the fixed BT.6
 The exact bit values are in the companion tables for `intel_sprite_regs.h`.
 
 The Gen2 to Gen4 video overlay is a separate unit programmed through a register image in memory and the `MI_OVERLAY_FLIP` ring
-command; the image layout was not transcribed for this document (see Open gaps). Its MMIO registers are `OVADD` (`0x30000`),
-`DOVSTA` (`0x30008`), `OGAMC5..0` (`0x30010`..), and it is switched with the render ring (see [Gen3.md](Gen3.md)).
+command (section 5.3.1). Its MMIO registers are `OVADD` (`0x30000`), `DOVSTA` (`0x30008`), `OGAMC5..0` (`0x30010`..), and it is
+switched with the render ring (see [Gen3.md](Gen3.md)).
+
+#### 5.3.1 Video overlay (Gen2 to i965)
+
+Present on i830, i845G, i85x, i865G, every Gen3 part (i915G/GM, i945G/GM, G33, Pineview) and i965G/GM; not on G4x or later (Linux
+`intel_display_device.c`, `has_overlay`). The overlay scans one YUV or RGB surface, scales it with polyphase filters and blends it
+over the pipe through a destination colour key. Source: Linux `display/intel_overlay.c`, with the gamma defaults from
+xf86-video-intel `src/sna/sna_video_overlay.c` (not used by Linux).
+
+Register image: one page of graphics memory laid out as in [DisplayLegacy.Overlay.md](DisplayLegacy.Overlay.md) table 1 (dwords
+at `0x00`..`0xA4`, then four u16 coefficient arrays: `Y_VCOEFS` at `0x200` (3 taps x 17 phases), `Y_HCOEFS` at `0x300` (5 x 17),
+`UV_VCOEFS` at `0x500` (3 x 17), `UV_HCOEFS` at `0x600` (3 x 17)). The address given to the hardware is a physical address on
+i830, i845G, i85x, i865G, i915G/GM and i945G/GM (`overlay_needs_physical`), and a GGTT address on G33, Pineview and i965. The page
+must stay mapped and unchanged while the hardware may read it.
+
+Image fields:
+
+| Field | Content |
+|---|---|
+| `OBUF_0Y`, `OBUF_0U`, `OBUF_0V` (and `_1*` for the second buffer) | graphics address of the source buffer plus the byte offset of the Y, U and V plane (U/V only for planar); Linux uses buffer 0 only |
+| `OSTART_*`, `OTILEOFF_*`, `FASTHSCALE`, the phase registers (`YRGB_VPH`, `UV_VPH`, `HORZ_PH`, `INIT_PHS`) | not written by Linux (the image page starts zeroed) |
+| `OSTRIDE` | Y (or packed) stride in bytes in 15:0, UV stride in 31:16 |
+| `DWINPOS` | destination `y << 16 \| x` on the pipe |
+| `DWINSZ` | destination `h << 16 \| w` |
+| `SWIDTH` | source width in pixels: Y in 15:0, UV (width / horizontal subsampling) in 31:16 |
+| `SWIDTHSW` | source width in units for the fetch: `(round_up((offset & 31) + width_in_bytes, 32) - 32) >> 3` on Gen2 (alignment 32), the same with 64 on Gen3/i965; Y in 15:0, for planar the larger of the U and V values in 31:16 |
+| `SHEIGHT` | source height: Y in 15:0, UV (height / vertical subsampling) in 31:16 |
+| `YRGBSCALE`, `UVSCALE` | `(yscale & 0xFFF) << 20 \| (xscale >> 12) << 16 \| (xscale & 0xFFF) << 3` (12.12 fixed point, see below) |
+| `UVSCALEV` | `(yscale >> 12) << 16 \| (yscale_uv >> 12)` |
+| `OCLRC0` | contrast `<< 18` \| brightness `& 0xFF` |
+| `OCLRC1` | saturation |
+| `DCLRKV` | destination colour key value (24-bit, below) |
+| `DCLRKM` | key mask; bit 31 enables the destination key |
+| `SCLRKVH`, `SCLRKVL`, `SCLRKEN` | source key high/low/enable (Linux writes 0) |
+| `OCONFIG` | bit 18 pipe B (0 = pipe A); bit 16 gamma 2 enable (Linux sets it when the pipe gamma is enabled); bit 5 BT.709 CSC (0 = BT.601; Linux sets it on i965 only); bit 4 CSC bypass; bit 3 colour-correction output 8 bit (Linux sets it when the pipe gamma is enabled in 8-bit mode); bit 2 test; bit 0 three-line buffer (0 = two-line; Linux leaves it 0). Written only while the overlay is off |
+| `OCMD` | bit 0 enable; bit 1 field select; bits 3:2 buffer select (0 buffer 0, 1 buffer 1); bit 4 test; bit 5 buffer type (0 frame, 1 field); bit 7 TV sync flip enable; bit 9 TV sync flip parity; bits 13:10 source format (1 RGB888, 2 RGB555, 3 RGB565, 8 YUV 4:2:2 packed, 9 YUV 4:1:1 packed, 12 YUV 4:2:0 planar, 13 YUV 4:2:2 planar, 14 YUV 4:1:0 / 4:1:1 planar); bits 15:14 byte order for packed YUV (0 YUYV, 1 YVYU, 2 UYVY, 3 VYUY); bits 18:17 mirror (1 horizontal, 2 vertical, 3 both); bit 19 tiled source |
+
+Linux comments the RGB and 4:1:1 packed source formats as missing from the i965 documentation; it accepts only packed and planar YUV.
+The i965 PRM (Volume 3, `OCOMD`) agrees: on i965 it lists only formats 8, 12, 13 and 14, marks 9 and 15 reserved and bit 9 reserved,
+and confirms bit 1 as the field select and bits 3:2 as the buffer select (Linux's unused `OCMD_FIELD_SELECT` define names bit 2,
+which is wrong).
+
+Scaling (12-bit fraction):
+
+1. `xscale = ((src_w - 1) << 12) / dst_w` when `dst_w > 1`, else `1 << 12`; the same for `yscale` with the heights.
+2. UV: `xscale_uv = xscale / horizontal subsampling`, `yscale_uv = yscale / vertical subsampling`; then recompute
+   `xscale = xscale_uv * horizontal subsampling` and the same vertically, so the Y and UV steps stay in an exact ratio.
+3. Write `YRGBSCALE`, `UVSCALE` (from the UV values) and `UVSCALEV`.
+4. When the scale changed since the last flip, load the horizontal filter tables of
+   [DisplayLegacy.Overlay.md](DisplayLegacy.Overlay.md) tables 2 and 3 into `Y_HCOEFS` and `UV_HCOEFS` (Linux leaves the vertical
+   tables zero) and request a filter update with the flip (below). The fixed tables are enough for a working driver; step 5
+   computes filters matched to the scale instead.
+5. Coefficient word (sources: Intel 965 Express Chipset Family PRM Volume 3 "Display Registers", section 3.2.17 "Overlay
+   Polyphase Filter Coefficient Registers"; xf86-video-intel 2.9.1 `src/i830_video.c`, `SetCoeffRegs`, `UpdateCoeff` and
+   `i830_store_coeffs_in_overlay_regs`, the user-mode overlay code that predates the Linux kernel overlay; Linux only loads the
+   fixed tables, which decode consistently with this layout): bit 15 sign (1 = negative), bits 14:12 exponent `e` (0 = 1.6
+   format with a maximum just under 2.0, 1 = 0.7, 2 = 0.8, 3 = 0.9; 4 to 7 reserved), bits 11:0 the mantissa field `m`, of which
+   only the top 6 to 9 bits are significant and the rest must be zero; magnitude = `m * 2^-(11 + e)`, so `0x0800` is +1.0,
+   `0x3000` is 0 and `0x1930` is about +0.574. The PRM gives the significant bits per tap (vertical Y centre 8, other vertical
+   taps 6, horizontal Y and UV centre 9, other horizontal taps 7), stores taps right to left (horizontal) or top to bottom
+   (vertical) and then phases from 0, and says that in two-line vertical mode the centre tap is 0. The
+   encoder picks the largest `e` whose mantissa still fits: with `s` significant mantissa bits it tries `round(|c| * 2^(s+2-k))`
+   for k = 0..3 (e = 3..0) and takes the first below `2^s`, then shifts it left by `12 - s`. Significant bits used: 7 for the
+   outer horizontal taps and 9 for the centre horizontal tap; 6 and 8 for vertical taps, except that every vertical UV tap uses 6
+   (the same as the PRM). |c| must stay below 2.0. The 2.9.1 filter is a Hamming-windowed sinc over `taps * 16` points per side with cutoff
+   `xscale / 4096` clamped to 1.0..3.0, sampled at phase `i` and tap `j` from point `i + 32 j`, normalised per phase to a sum of
+   1.0; rounding error is put back on the centre tap first, then the taps next to it outwards, until the encoded phase sums to
+   exactly 1.0. Only the horizontal tables were ever computed (Y with the Y scale, UV with the UV scale).
+
+Colour key (`DCLRKV`, written with the key enabled in `DCLRKM`):
+
+| Primary plane format | Key value from the 32-bit key colour `c` | `DCLRKM` mask (low 24 bits) |
+|---|---|---|
+| 8-bit indexed | the index byte copied into all three bytes | 0 |
+| RGB565 | `(c & 0xF800) << 8 \| (c & 0x7E0) << 5 \| (c & 0x1F) << 3` | `0x070307` |
+| RGB555 | `(c & 0x7C00) << 9 \| (c & 0x3E0) << 6 \| (c & 0x1F) << 3` | `0x070707` |
+| 30-bit (10 bpc) | `(c & 0x3FC00000) >> 6 \| (c & 0xFF000) >> 4 \| (c & 0x3FC) >> 2` | 0 |
+| 24-bit | `c` | 0 |
+
+Defaults in Linux: key `0x0101FE`, brightness -19, contrast 75, saturation 146; accepted ranges brightness -128..127, contrast
+0..255, saturation 0..1023.
+
+Gamma (Gen3 and i965 only; Gen2 has no `OGAMC`): `OGAMC5` `0x30010`, `OGAMC4` `0x30014`, `OGAMC3` `0x30018`, `OGAMC2` `0x3001C`,
+`OGAMC1` `0x30020`, `OGAMC0` `0x30024`, each a 24-bit RGB point (bits 31:24 zero). Linux requires every colour byte to increase
+strictly along 0 < `OGAMC0` < `OGAMC1` < ... < `OGAMC5` < `0xFF`, and no byte of `OGAMC5` may be `0x80` (a hardware erratum). Write them only while the overlay is off. Default ramp (from
+xf86-video-intel `sna_video_overlay.c`): `0x080808`, `0x101010`, `0x202020`, `0x404040`, `0x808080`, `0xC0C0C0` for gamma 0..5.
+
+Limits (Linux): source at most 2048 x 2046 (1024 x 1088 on i830 and i845G), at least 20 pixels wide (4 x the 5 horizontal taps)
+and 12 lines high (4 x the 3 vertical taps); the source width a multiple of the horizontal chroma subsampling; packed YUV plane
+offset a multiple of the pixel size; destination inside the pipe; downscale below 8x in each direction; source stride a multiple of 256 bytes on i830/i845G and
+64 elsewhere; Y stride at least 512 on i965; Y (packed) stride at most 4096 for planar and 8192 for packed; UV stride at most 2048;
+the surface must be linear (Linux refuses tiled buffers even though `OCMD` has a tiled bit); not on a pipe in double-wide mode. When
+the pipe source is wider than 1024 and the GMCH panel fitter is enabled, Linux scales `dst_y` and `dst_h` by the fitter's vertical
+ratio (`PFIT_PGM_RATIOS` vertical field on i965, the auto ratios or programmed ratios on Gen3) so the overlay follows the scaled image.
+
+Flip protocol (render ring commands, see [Gen3.md](Gen3.md)):
+
+- `MI_OVERLAY_FLIP` is MI opcode `0x11` with bits 22:21 = 0 continue, 1 on, 2 off; the next dword is the image address, with bit 0
+  set (`OFC_UPDATE`) to make the hardware reload the filter coefficients.
+- `MI_WAIT_FOR_EVENT` with bit 16 (`MI_WAIT_FOR_OVERLAY_FLIP`) waits until the flip is done.
+- On: `MI_OVERLAY_FLIP | ON`, `address | OFC_UPDATE`, then wait for the flip.
+- Update while on: `MI_OVERLAY_FLIP | CONTINUE`, `address` (with `OFC_UPDATE` if the scale changed); no wait is needed, but the old
+  source buffer may be released only after `GEN2_ISR` bit 9 (`I915_OVERLAY_PLANE_FLIP_PENDING_INTERRUPT`) has cleared; if it is
+  still set, queue `MI_WAIT_FOR_EVENT | MI_WAIT_FOR_OVERLAY_FLIP` and release the buffer when that completes.
+- Off: `MI_OVERLAY_FLIP | CONTINUE`, `address | OFC_UPDATE`, wait; then `MI_OVERLAY_FLIP | OFF`, `address | OFC_UPDATE`, wait.
+- `DOVSTA` bit 17 reports an overlay underrun.
+- i830 only, before switching on: write `DSPCLK_GATE_D` = `OVRUNIT_CLOCK_GATE_DISABLE` (bit 3) and set bit 2
+  (`I830_L2_CACHE_CLOCK_GATE_DISABLE`) of byte `0xC8` (`I830_CLOCK_GATE`) in the PCI configuration space of the host bridge
+  (device 0:0.0). After switching off: write `DSPCLK_GATE_D` = 0 and clear that bit again.
+
+Turning the overlay on or off is also tied to the pipe: Linux switches it off at the start of every plane-disable pass on its pipe
+(which every pipe disable and full mode set goes through), before the planes are disabled, and leaves it off; the client switches it
+on again with a new position. The overlay is refused on an inactive pipe.
 
 ### 5.4 Cursor
 
@@ -412,18 +574,63 @@ address is `CUR_FBC_CTL`, IVB+), `CURSURFLIVE` (+0x2C).
     fraction bits of the mantissa: `3` for |c| < 0.125 (12 fraction bits), `2` for < 0.25 (11), `1` for < 0.5 (10), `0` for < 1.0
     (9), `7` for < 2.0 (8), `6` for < 4.0 (7). Encode `mantissa_field = min(round(|c| * 2^(fraction bits + 3)), 0xFFF) & 0xFF8`
     (round by adding 4 before masking). 1.0 is `0x7800`; magnitudes are clamped below 4.0.
-  - Offsets are fractions of full scale with 12 fraction bits in the low bits: one half is `0x800`, the 8-bit black level 16 is
-    `16 << 4` = `0x100` (sign handling of negative offsets: (unverified)).
+  - Offsets: each pre- and post-offset register holds a 13-bit two's-complement fraction of full scale in bits 12:0 (bits 31:13
+    must be zero), range -1 to +1 exclusive, so 12 fraction bits: one half is `0x800`, -1/2 is `0x1800`, the 8-bit black level 16
+    is `16 << 4` = `0x100` and -16/256 is `0x1F00` (sources: Sandy Bridge PRM Volume 3 Part 2, section 2.11.1 "Pipe A Color
+    Control", `Pre-CSC_A ... Color Channel Offset`; Ivy Bridge PRM Volume 3 Part 3, sections 3.10.3/3.10.4 `CSC_PREOFF`/
+    `CSC_POSTOFF`; Broadwell PRM Volume 2c, `CSC_PREOFF`/`CSC_POSTOFF`). The Sandy Bridge PRM's YCbCr-to-RGB example programs
+    pre-offsets of -128, -16 and -128 (in 8-bit terms) for the high, medium and low channels. Linux itself only writes zero or
+    positive offsets on these parts. No Ironlake PRM was available; Linux programs the Ironlake and Sandy Bridge pipe CSC
+    identically.
   - Full-range RGB to limited-range RGB: diagonal `(235 - 16) << 4` = `0xDB0` (exponent 0), post-offsets `0x100`.
     BT.709 full-range RGB to limited YCbCr: c = `0x1E08, 0x9CC0, 0xB528, 0x2BA8, 0x09D8, 0x37E8, 0xBCE8, 0x9AD8, 0x1E08`,
     post-offsets `0x800, 0x100, 0x800`.
   - `PIPE_CSC_MODE`: bit 1 `CSC_POSITION_BEFORE_GAMMA`; on Ironlake/Sandy Bridge, which have no post-offset registers, bit 0
     `CSC_MODE_YUV_TO_RGB` and bit 2 `CSC_BLACK_SCREEN_OFFSET` choose fixed post-offsets: (0,0) gives 1/2, 0, 1/2; (0,1) gives 1/2,
     1/16, 1/2; (1,0) gives 0, 0, 0; (1,1) gives 1/16 on all three.
-- Cherryview CGM block per pipe: `CGM_PIPE_CSC_COEFF*`, `CGM_PIPE_DEGAMMA`, `CGM_PIPE_GAMMA`, `CGM_PIPE_MODE` (degamma, CSC and
-  gamma enables). Valleyview/Cherryview also have a wide-gamut CSC on pipe B sprites/primary (`PIPE_WGC_*`).
+- Cherryview colour gamut mapping (CGM) block, one per pipe, applied in the order degamma, CSC, gamma (Linux
+  `display/intel_color.c`, `intel_color_regs.h`). Addresses (display base `0x180000` included; pipe B at +`0x2000`, pipe C at
+  +`0x4000` for every register):
 
-The Cherryview CGM and sprite CSC coefficient encodings were not transcribed; see Open gaps.
+  | Register | Pipe A | Content |
+  |---|---|---|
+  | `CGM_PIPE_DEGAMMA(i, w)` | `0x1E6000 + 8 * i + 4 * w` | 65 entries; word 0: green 29:16, blue 13:0; word 1: red 13:0 (14-bit unsigned, 0x3FFF = 1.0) |
+  | `CGM_PIPE_GAMMA(i, w)` | `0x1E7000 + 8 * i + 4 * w` | 257 entries; word 0: green 25:16, blue 9:0; word 1: red 9:0 (10-bit unsigned) |
+  | `CGM_PIPE_CSC_COEFF01` .. `COEFF8` | `0x1E7900`, `04`, `08`, `0C`, `10` | `COEFF01` = c1 << 16 \| c0, `COEFF23` = c3 << 16 \| c2, `COEFF45` = c5 << 16 \| c4, `COEFF67` = c7 << 16 \| c6, `COEFF8` = c8 |
+  | `CGM_PIPE_MODE` | `0x1E7A00` | bit 2 gamma enable, bit 1 CSC enable, bit 0 degamma enable |
+
+  CSC: `out = C x in` with rows R, G, B (`c0 c1 c2` produce R). Each coefficient is 16-bit two's complement s4.12 (1.0 = `0x1000`,
+  range -8.0 to just under +8.0; Linux rounds the magnitude to 12 fraction bits, applies the sign, then clamps to that range). Rules from Linux:
+  - keep the CSC enabled at all times (load the identity matrix when none is wanted): switching it on or off outside the short
+    window between the start of vertical blank and the frame start causes underruns;
+  - with the CGM gamma disabled, the legacy palette (`PALETTE`, 10.6 mode as on Gen4) is used instead;
+  - load the tables, then write `CGM_PIPE_MODE`.
+  Gamma and degamma entries must be non-decreasing.
+- Valleyview/Cherryview wide gamut colour correction (WGC) CSC per pipe, enabled by `TRANSCONF_WGC_ENABLE` (bit 15 of `TRANSCONF`):
+  `PIPE_WGC_C01_C00` `0x1E00B0` (c1 << 16 \| c0), `PIPE_WGC_C02` `0x1E00B4` (c2), `PIPE_WGC_C11_C10` `0x1E00B8`, `PIPE_WGC_C12`
+  `0x1E00BC`, `PIPE_WGC_C21_C20` `0x1E00C0`, `PIPE_WGC_C22` `0x1E00C4` (pipe B at +`0x1000`), rows R, G, B. Coefficients are
+  12-bit two's complement s2.10 in the low bits of each 16-bit half (1.0 = `0x400`, range -2.0 to just under +2.0). Linux uses the WGC
+  only on Valleyview (when a colour matrix is set) and the CGM CSC on Cherryview.
+- Cherryview pipe B sprite CSC (sprites 0 and 1 of pipe B; sprite 1 registers at +`0x1000`), YCbCr to RGB for YUV sources only (RGB
+  sources bypass it). `out = C x (in + in_offset) + out_offset`, input order (Cr, Y, Cb), output order (R, G, B):
+
+  | Register | Address (sprite 0) | Fields |
+  |---|---|---|
+  | `SPCSCYGOFF`, `SPCSCCBOFF`, `SPCSCCROFF` | `0x1ED900`, `04`, `08` | output offset 26:16, input offset 10:0, both 11-bit two's complement |
+  | `SPCSCC01`, `C23`, `C45`, `C67` | `0x1ED90C`, `10`, `14`, `18` | odd coefficient 30:16, even coefficient 14:0, 15-bit two's complement s3.12 (1.0 = 4096) |
+  | `SPCSCC8` | `0x1ED91C` | c8 in 14:0 |
+  | `SPCSCYGICLAMP`, `CBICLAMP`, `CRICLAMP` | `0x1ED920`, `24`, `28` | input max 26:16, input min 10:0 (11-bit two's complement) |
+  | `SPCSCYGOCLAMP`, `CBOCLAMP`, `CROCLAMP` | `0x1ED92C`, `30`, `34` | output max 25:16, output min 9:0 (10-bit unsigned) |
+
+  Linux programs zero offsets, input clamps Y 0..1023 and Cb/Cr -512..512, output clamps 0..1023, and the full-range matrices
+  BT.601 c0..c8 = 5743, 4096, 0, -2925, 4096, -1410, 0, 4096, 7258 and BT.709 = 6450, 4096, 0, -1917, 4096, -767, 0, 4096, 7601
+  (Cb and Cr arrive already signed). On every Valleyview and Cherryview sprite (all pipes, Linux `vlv_sprite_update_clrc`),
+  limited-range YCbCr input is expanded by the sprite colour controls:
+  `SPCLRC0` = contrast (u3.6, bits 26:18) \| brightness (s8, bits 7:0), `SPCLRC1` = sine (s4.7, 26:16) \| cosine (u3.7, 9:0);
+  for limited-range YCbCr Linux uses contrast `round(255 * 64 / 219)`, brightness `-round(16 * 255 / 219)`, cosine
+  `round(128 * 128 / 112)`, sine 0; for full range contrast 64, brightness 0, cosine 128, sine 0. These colour registers are not
+  double-buffered. The Valleyview sprites and the Cherryview pipe A/C sprites have only the fixed BT.601/BT.709 conversion
+  selected in `SPCNTR`.
 
 ### 5.7 PLL registers
 
@@ -624,7 +831,7 @@ Apply these at init and after each resume. All are set or cleared with read-modi
 | Ironlake | `ILK_DSPCLK_GATE_D` = `ILK_VRHUNIT_CLOCK_GATE_DISABLE` \| `ILK_DPFCRUNIT_CLOCK_GATE_DISABLE` \| `ILK_DPFCUNIT_CLOCK_GATE_DISABLE` \| `ILK_DPFDUNIT_CLOCK_GATE_ENABLE` \| `ILK_DPARBUNIT_CLOCK_GATE_ENABLE`; `ILK_DISPLAY_CHICKEN2` \|= `ILK_DPARB_GATE` \| `ILK_VSDPFD_FULL` \| `ILK_ELPIN_409_SELECT`; `DISP_ARB_CTL` \|= `DISP_FBC_WM_DIS`; mobile: `ILK_DISPLAY_CHICKEN1` \|= `ILK_FBCQ_DIS`; trickle feed disable on all primary planes |
 | Sandy Bridge | `ILK_DSPCLK_GATE_D` = `ILK_VRHUNIT_CLOCK_GATE_DISABLE`, then \|= `ILK_DPARBUNIT_CLOCK_GATE_ENABLE` \| `ILK_DPFDUNIT_CLOCK_GATE_ENABLE`; `ILK_DISPLAY_CHICKEN2` \|= `ILK_ELPIN_409_SELECT` \| `ILK_DPARB_GATE` \| `ILK_VSDPFD_FULL`; `ILK_DISPLAY_CHICKEN1` \|= `ILK_FBCQ_DIS` \| `ILK_PABSTRETCH_DIS`; trickle feed disable |
 | Ivy Bridge | `ILK_DSPCLK_GATE_D` = `ILK_VRHUNIT_CLOCK_GATE_DISABLE`; `ILK_DISPLAY_CHICKEN1` \|= `ILK_FBCQ_DIS`; trickle feed disable |
-| Haswell, Broadwell | `CHICKEN_PIPESL_1(PIPE_A)` \|= `HSW_FBCQ_DIS`; `CHICKEN_PAR1_1` \|= `HSW_MASK_VBL_TO_PIPE_IN_SRD`; for every pipe `CHICKEN_PIPESL_1(pipe)` \|= `HSW_UNMASK_VBL_TO_REGS_IN_SRD`; Broadwell also `CHICKEN_PAR2_1` \|= `KVM_CONFIG_CHANGE_NOTIFICATION_SELECT` |
+| Haswell, Broadwell | `CHICKEN_PIPESL_1(PIPE_A)` \|= `HSW_FBCQ_DIS` (bit 22); `CHICKEN_PAR1_1` \|= `HSW_MASK_VBL_TO_PIPE_IN_SRD` (bit 15); for every pipe `CHICKEN_PIPESL_1(pipe)` \|= `HSW_UNMASK_VBL_TO_REGS_IN_SRD` (bit 15) on Haswell, `BDW_UNMASK_VBL_TO_REGS_IN_SRD` (bit 0) on Broadwell; Broadwell also `CHICKEN_PAR2_1` \|= `KVM_CONFIG_CHANGE_NOTIFICATION_SELECT` |
 | IBX | `SOUTH_DSPCLK_GATE_D` = `PCH_DPLSUNIT_CLOCK_GATE_DISABLE` |
 | CPT/PPT | `SOUTH_DSPCLK_GATE_D` = `PCH_DPLSUNIT_CLOCK_GATE_DISABLE` \| `PCH_DPLUNIT_CLOCK_GATE_DISABLE` \| `PCH_CPUNIT_CLOCK_GATE_DISABLE`; `SOUTH_CHICKEN2` \|= `DPLS_EDP_PPS_FIX_DIS`; for each pipe: `TRANS_CHICKEN2(pipe)` \|= `TRANS_CHICKEN2_TIMING_OVERRIDE`, with `TRANS_CHICKEN2_FDI_POLARITY_REVERSED` set if the VBT says the FDI receiver polarity is inverted, and the two deep-colour bits (`TRANS_CHICKEN2_DISABLE_DEEP_COLOR_COUNTER`, `..._MODESWITCH`) cleared; `TRANS_CHICKEN1(pipe)` = `TRANS_CHICKEN1_DP0UNIT_GC_DISABLE` |
 | LPT | LPT-LP: `SOUTH_DSPCLK_GATE_D` \|= `PCH_LP_PARTITION_LEVEL_DISABLE`; `TRANS_CHICKEN1(PIPE_A)` \|= `TRANS_CHICKEN1_DP0UNIT_GC_DISABLE` |
@@ -1737,7 +1944,10 @@ unless the VBT gives another address).
 
 Port bits: 31 enable; 30 pipe select (30:29 on CPT); 29 stall select (set before Ironlake when the input timing asks for it); 26 SDVO
 interrupt enable; 25:23 `SDVO_PORT_MULTIPLY` (pixel multiplier - 1; only i915G/GM: on i945, G33 and Pineview the multiplier is in `DPLL`,
-on Gen4 in `DPLL_MD`); 22:19 phase select (Gen3 writes the value 9 here; the meaning of the phase values was not transcribed); 18 clock
+on Gen4 in `DPLL_MD`); 22:19 phase select (`SDVO_PHASE_SELECT_MASK`; the default is 6, `SDVO_PHASE_SELECT_DEFAULT` in Linux, igt
+`lib/intel_reg.h` and xf86-video-intel `src/legacy/i810/i810_reg.h`; Linux and gma500 write 9 on Gen3 and leave the field 0 on Gen4
+and later; what each value selects is not described by any available source; a driver does not need it: write 9 on Gen3 and 0 on
+Gen4 and later as the reference does, see section 19); 18 clock
 output invert; 16 port C gang mode; 7 border enable; 4:3 sync polarity (Gen4+); 3 port B PCIe concurrency (Gen3); 2 detected. Preserve
 bits 17, 16, 14 and 26 of `SDVOB` and bits 17 and 26 of `SDVOC` when writing. On GMCH, writes to `SDVOB` and `SDVOC` interfere: write the
 target register, then write both twice (each with its own value). IBX: write twice.
@@ -1785,10 +1995,190 @@ Detailed timing descriptor (DTD) for `SET_*_TIMINGS`:
 | 6 | vertical sync offset bits 7:6 << 6 (high part) |
 | 7 | reserved |
 
-DVO (i830 to i865 external encoders: Silicon Image SiI164, Chrontel CH7xxx, TI TFP410, NS LVDS "ivch"/"ns2501") uses the `DVOA`/`DVOB`/
-`DVOC` port registers (`0x61120`, `0x61140`, `0x61160`) and chip-specific I2C programming that is not covered here (section 19). The TV
-encoder of i915 to i965 (`TV_CTL` `0x68000` and the block up to `0x68A00`) needs per-standard mode tables (NTSC, PAL, 480p, 720p, 1080i)
-that are not transcribed (section 19); the register list is in the companion file.
+The byte layouts of every other command argument and reply (capabilities, output flags, pixel clock range, preferred input timing
+arguments, trained inputs, input/output map, interrupt event source, target input, TV format, SDTV and HDTV resolution request and
+reply, panel power sequencing, backlight, ambient light, picture enhancements and their limits, encode) are in
+[DisplayLegacy.Sdvo.md](DisplayLegacy.Sdvo.md), generated from `intel_sdvo_regs.h`.
+
+#### 12.13.1 SDVO HDMI: infoframes and audio
+
+Source: Linux `display/intel_sdvo.c`.
+
+- The SDVO chip holds data island buffers ("HBUF"), selected by index: 0 = ELD, 1 = AVI infoframe (`SDVO_HBUF_INDEX_ELD`,
+  `SDVO_HBUF_INDEX_AVI_IF`). Transmit rate byte: 0 disabled, `2 << 6` once, `3 << 6` every vsync.
+- Writing a buffer: `SET_HBUF_INDEX` with 2 bytes `[index, 0]`; `GET_HBUF_INFO` returns 1 byte, the buffer size minus 1 (0 means
+  empty: size 0); the data must fit. Then `SET_HBUF_DATA` with 8-byte chunks until the whole buffer size is written (zero-padded
+  after the data); last `SET_HBUF_TXRATE` with the rate byte.
+- AVI infoframe (HDMI sinks): pack the infoframe (header and payload, as for native HDMI) and write it to index 1 with rate "every
+  vsync". Colorimetry: `SET_COLORIMETRY` with `SDVO_COLORIMETRY_RGB220` (limited range) when the chip reports that capability in
+  `GET_COLORIMETRY_CAP` and limited range is wanted, else `SDVO_COLORIMETRY_RGB256`. `SET_ENCODE` 1 = HDMI, 0 = DVI.
+- Audio (when the sink has audio): `SET_AUDIO_STAT` 0; write the sink's ELD (from its EDID) to buffer index 0 with rate "disabled"
+  (the ELD is passed to the chip's audio function, not transmitted); `SET_AUDIO_STAT` with `SDVO_AUDIO_ELD_VALID` (bit 0) |
+  `SDVO_AUDIO_PRESENCE_DETECT` (bit 1). Disable: `SET_AUDIO_STAT` 0. Bit 2 of the audio status is `SDVO_AUDIO_CP_READY`. The
+  port register's audio enable bit (6) is set as for HDMI (section 12.12). Reading back: `GET_AUDIO_STAT`; with ELD valid, read
+  buffer 0 with `GET_HBUF_DATA` 8 bytes at a time.
+
+#### 12.13.2 SDVO TV outputs
+
+Source: Linux `display/intel_sdvo.c`.
+
+1. `SET_TARGET_OUTPUT` (TV output) and `SET_OUTPUT_TIMINGS_PART1/2` with the requested mode.
+2. `CREATE_PREFERRED_INPUT_TIMING` with the arguments of `intel_sdvo_preferred_input_timing_args` (clock / 10 kHz, width, height,
+   flags: bit 0 interlace, bit 1 scaled), then `GET_PREFERRED_INPUT_TIMING_PART1/2`: the returned DTD is the pipe mode; keep its
+   `sdvo_flags` byte for `SET_INPUT_TIMINGS_PART2` (bit 7, `SDVO_NEED_TO_STALL`, also sets the port stall bit before Ironlake).
+3. `SET_TV_FORMAT` with 6 bytes: a one-hot bit mask in the order NTSC-M, NTSC-J, NTSC-443, PAL-B, PAL-D, PAL-G, PAL-H, PAL-I,
+   PAL-M, PAL-N, PAL-NC, PAL-60, SECAM-B, SECAM-D, SECAM-G, SECAM-K, SECAM-K1, SECAM-L, SECAM-60 (bit 0 upward), followed by the
+   HDTV standards (layout in [DisplayLegacy.Sdvo.md](DisplayLegacy.Sdvo.md), `intel_sdvo_tv_format`).
+4. The pixel PLL does not use the divider search: it takes the SDVO TV clock input (`DPLL` reference `PLL_REF_INPUT_TVCLKINBC`)
+   with fixed dividers: dot clock 100000 to 140499 kHz: P1 2, P2 10, N 3, M1 16, M2 8; 140500 to 200000 kHz: P1 1, P2 10, N 6,
+   M1 12, M2 8; other clocks are refused.
+5. The TV formats the chip supports come from `GET_SUPPORTED_TV_FORMATS`; the resolutions for one format from
+   `GET_SDTV_RESOLUTION_SUPPORT` (request and reply layouts in the companion).
+
+#### 12.13.3 DVO (i830 to i865)
+
+Sources: Linux `display/intel_dvo.c`, `display/intel_dvo_regs.h`, `display/dvo_*.c`. All register constants and the NS2501 tables
+are in [DisplayLegacy.Dvo.md](DisplayLegacy.Dvo.md).
+
+Port registers `DVO(port)` = `DVOA` `0x61120`, `DVOB` `0x61140`, `DVOC` `0x61160`; `DVO_SRCDIM(port)` at `+4` (horizontal size
+bits 22:12, vertical 10:0, written with the active width and height). `DVO` bits: 31 enable; 30 pipe select; 29:28 stall
+(`DVO_PIPE_STALL` = 1, `DVO_PIPE_STALL_TV` = 2); 27 interrupt select; 26 dedicated interrupt enable; 25:24 preserve; 15 VGA sync;
+14 data order (1 = flat panel order); 11/10 vsync/hsync disable; 9/8 tristate; 7 border enable; 6 active data order; 4 vsync active
+high, 3 hsync active high, 2 blank active high.
+
+Probing (each entry in this order; the first chip that answers is used; i830 to i865 only):
+
+| Chip | DVO port | I2C address (7-bit) | Type | GMBUS pin used for the chip |
+|---|---|---|---|---|
+| Silicon Image SiI164 | C | `0x38` | TMDS | `GMBUS_PIN_DPB` |
+| Chrontel CH7xxx (CH7009/CH7010/CH7011/CH7301) | C | `0x76` | TMDS | `GMBUS_PIN_DPB` |
+| Chrontel CH7010 (alternative address) | C | `0x75` | TMDS | `GMBUS_PIN_DPB` |
+| Intel IVCH (i82807AA "LVDS") | A | `0x02` | LVDS | `GMBUS_PIN_SSC` |
+| TI TFP410 | C | `0x38` | TMDS | `GMBUS_PIN_DPB` |
+| Chrontel CH7017/CH7018/CH7019 | C | `0x75` | LVDS | `GMBUS_PIN_DPB` (given explicitly) |
+| National Semiconductor NS2501 | B | `0x38` | LVDS without fixed mode | `GMBUS_PIN_DPB` |
+
+While probing, force the bus to bit-banging (GMBUS NAK handling was unreliable) and set `DPLL_DVO_2X_MODE` in every pipe's `DPLL`
+(the NS2501 answers only with the DVO 2x clock running); restore the `DPLL` values afterwards. The monitor's DDC (for TMDS chips) is
+on `GMBUS_PIN_DPC`; TMDS chips are polled for connect and disconnect. LVDS chips (IVCH, CH7017) take their fixed panel mode
+from the mode the firmware is currently driving through the DVO port (Linux reads it back from the pipe; the VBIOS keeps it in a
+format Linux does not parse).
+
+Mode set: `DVO` = (old value & (bit 26 | bits 25:24 | bit 6)) | flat panel data order | border enable | blank active high | pipe
+select | `DVO_PIPE_STALL` | sync polarities; write `DVO_SRCDIM`, then `DVO`. Enable: chip mode set; set `DVO` bit 31 (posting
+read); chip power on. Disable: chip power off; clear bit 31 (posting read).
+
+Chip programming (register numbers are I2C register offsets; each byte register is written with a 2-byte write `[reg, value]` and
+read with a write of `[reg]` followed by a 1-byte read):
+
+- **SiI164** (probe: register 0 = `0x01` and register 2 = `0x06`, the low bytes of vendor ID `0x0001` and device ID `0x0006`): detect reads register 9 bit 1 (hot plug). Mode set
+  writes register 8 = `0x30` (VEN | HEN), register 9 = `0x08` (TSEL), register `0x0C` = `0x09` (PLL filter 4 << 1 | PFEN). Power:
+  register 8 bit 0 (PD, 1 = on).
+- **CH7xxx** (vendor ID register `0x4A`: `0x83` CH7011, `0x05` CH7010B, `0x84` CH7009A, `0x85` CH7009B, `0x95` CH7301; device ID
+  register `0x4B` = `0x17`, or `0x16` for the CH7010): detect: save register `0x49` (PM), write it with bit 0 (FPD) cleared and bits
+  6 (DVIL) and 7 (DVIP) set, read register `0x20` (CDET) bit 5, restore PM. Mode set: `0x31` (TCTL) = 0, `0x32` (TVCO), `0x33`
+  (TPCP), `0x34` (TPD), `0x35` (TPVT) = `0x30`, `0x36` (TLPF), `0x37` (TCT) = 0, with TVCO/TPCP/TPD/TLPF = `0x23`/`0x08`/`0x16`/`0x60`
+  for clocks up to 65 MHz and `0x2D`/`0x06`/`0x26`/`0xA0` above; register `0x1F` (IDF, read-modify-write): set bit 7 (IBS), clear bits 3 (HSP) and 4 (VSP), then
+  set HSP for positive hsync and VSP for positive vsync; `0x21` (DAC control) = `0x08`; `0x22` (clock output) = `0x10 | 6`. Power: PM = `0xC0` on,
+  `0x01` off. Maximum 165 MHz.
+- **TFP410** (probe: vendor ID `0x014C` in registers 0 (low) and 1 (high), device ID `0x0410` in registers 2 and 3): detect reads register 9 (CTL_2) bit 2 (RSEN); power is
+  register 8 (CTL_1) bit 0 (PD, 1 = on); mode set writes nothing (the chip follows the input).
+- **IVCH** (registers are 16-bit "VR" registers, little-endian on the wire): read = three messages in one transfer: a zero-length
+  message with the read bit, then the register byte without a new start condition, then a 2-byte read without a new start
+  condition; write = one message `[reg, low, high]`. VR00 bits 6:0 must equal the I2C address. At init read VR20/VR21 (panel width
+  and height) and save the registers listed in [DisplayLegacy.Dvo.md](DisplayLegacy.Dvo.md) table 11. Reset = write VR10 = 0, then
+  write the saved values back in the same order (VR10 last). The chip always reports a connected panel. Power: reset, VR80 = 1 (on)
+  or 0 (off), set or clear VR01 bits 2 (LCD enable) and 0 (DVO enable), poll VR30 bit 15 (panel on) until it matches, up to 100
+  times 1 ms apart, then wait 16 ms. Mode set: reset; VR01 = bit 4 (dither) when the saved VR10 bits 3:2 say an 18-bit panel (0 or
+  2); VR40 = bit 13 (stall) | bit 12 (vertical interpolation) | bit 10 (horizontal interpolation); when the mode differs from the
+  panel's also set VR01 bit 3 (panel fit) and VR40 bit 8 (clock gating) and write VR42 = `(((hdisplay - 1) << 16) / (panel_hdisplay
+  - 1)) >> 2` and VR41 = the same for the heights; write VR01, then VR40. Maximum 112 MHz.
+- **CH7017/18/19** (device ID register `0x4B` = `0x1B`, `0x1A`, `0x19`; always reported connected). Mode set (power off first):
+  below 100 MHz: `0x73` (outputs) = channel A (`0x08`) | charge pump low (0), `0x71` (PLL feedback divider) = `0x80 | 2 << 4 |
+  13`, `0x72` (PLL VCO control) = `0x80 | 2 << 4 | 3`, `0x78` (LVDS control 2) = `1 << 5`; at 100 MHz and above (dual channel
+  assumed): `0x73` = channel A | channel B (`0x10`) | charge pump high (3), `0x71` = `0x80 | 2 << 4 | 3`, `0x72` = `0x80 | 2 << 4 |
+  13`, `0x78` = `3 << 5`. Size registers: `0x5F` (horizontal active input) and `0x62` (horizontal active output) = hdisplay bits
+  7:0, `0x61` (vertical active output) = vdisplay bits 7:0, `0x60` = hdisplay bits 10:8 | vdisplay bits 10:8 << 3, `0x63` (LVDS
+  power down) = `0x08` | hdisplay bits 10:8. Write order: `0x5F`, `0x62`, `0x61`, `0x60`, `0x72`, `0x71`, `0x78`, `0x73`, `0x63`.
+  Power: write `0x49` (power management) = `0x3E` (DAC0 to DAC3 and the TV block powered down), then clear (on) or set (off) bit 6 of
+  `0x63`; wait 20 ms. Maximum 160 MHz.
+- **NS2501** (probe: register 0 = `0x05` and register 2 = `0x26`, the low bytes of vendor ID `0x1305` and device ID `0x6726`): only 640 x 480 at 25.175 MHz, 800 x 600 at 40 MHz and 1024 x 768 at 65 MHz on
+  a 1024 x 768 panel. Mode set: write the 3 `regs_init` values, the 61 mode-independent values, then from the per-mode table:
+  register 8 = `conf`, `0x1B` = `pll_a`, `0x1C`/`0x1D` = `pll_b`, `0xC1`/`0xC2` = `hstart`, `0xC3`/`0xC4` = `hstop`, `0xC5`/`0xC6` =
+  `vstart`, `0xC7`/`0xC8` = `vstop`, `0x80`/`0x81` = `vsync`, `0x82`/`0x83` = `vtotal`, `0x98`/`0x99` = `hpos`, `0x8E`/`0x8F` =
+  `vpos`, `0x9C`/`0x9D` = `voffs`, `0xB8`/`0xB9` = `hscale`, `0x10`/`0x11` = `vscale` (low byte first), `0xF9` = `dither`, `0x41`
+  = `syncb`, `0xC0` = `sync`. Other mode sizes are ignored. Power on: `0xC0` = `sync | 0x08`, `0x41` = `syncb`, `0x34` = 1 (output
+  enable), wait 15 ms, register 8 = `conf |` bit 2 (BPAS, bypass), then register 8 = `conf` again if `conf` has BPAS clear, wait 200
+  ms, `0x34` = 3 (output and backlight enable), `0xC0` = `sync`. Power off: `0x34` = 1, wait 200 ms, register 8 =
+  `0x34`, wait 15 ms, `0x34` = 0. The values are reverse-engineered by the Linux authors from one laptop's firmware.
+
+#### 12.13.4 TV encoder (i915GM, i945GM, i965GM, GM45)
+
+Sources: Linux `display/intel_tv.c`, `display/intel_tv_regs.h`. All mode, colour and filter values are in
+[DisplayLegacy.Tv.md](DisplayLegacy.Tv.md).
+
+Presence: skip the encoder when `TV_CTL` bits 5:4 (fuse state) read 2 (disabled), when the VBT has no integrated TV child device, or
+when `TVDAC_STATE_CHG_EN` (bit 27 of `TV_DAC`) does not read back as written (set, then clear, then restore).
+
+Modes (one per TV standard, chosen by the user; the TV standard is not detectable): NTSC-M, NTSC-443, NTSC-J, PAL-M, PAL-N, PAL,
+and component-only 480p, 576p, 720p@60, 720p@50, 1080i@50, 1080i@60, 1080p@30, 1080p@50, 1080p@60. A requested pipe mode is
+accepted only if its refresh rate is within 1 Hz of the TV mode's. Linux does not offer the 1080p@50/60 modes (oversample 1) on Gen3
+(it marks them unsupported there).
+
+Pipe timing from a TV mode (Linux `intel_tv_mode_to_mode`), then scaled to the requested size:
+
+1. `clock = tv.clock / (oversample >> (interlaced ? 1 : 0))`; `hdisplay = hblank_start - hblank_end`; `hsync_start = hdisplay +
+   htotal - hblank_start`; `hsync_end = hsync_start + tv.hsync_end`; `htotal = tv.htotal + 1`.
+2. `vdisplay = nbr_end + 1` (progressive) or `2 * (nbr_end + 1)` (interlaced). Progressive: `vsync_start = vdisplay +
+   vsync_start_f1 + 1`, `vsync_end = vsync_start + vsync_len`, `vtotal = vdisplay + vi_end_f1 + 1`. Interlaced: `vsync_start =
+   vdisplay + vsync_start_f1 + 1 + vsync_start_f2 + 1`, `vsync_end = vsync_start + 2 * vsync_len`, `vtotal = vdisplay + vi_end_f1 +
+   1 + vi_end_f2 + 1`.
+3. Margins (defaults left 54, top 36, right 46, bottom 37) shrink the TV window. If the source is wider than 1024 on Gen3, or the
+   requested height equals the TV height minus the margins (no vertical scaling), the vertical filter is bypassed: the extra lines
+   are split between top and bottom margin in the ratio of the configured margins, and for interlaced modes the pipe runs an
+   interlaced mode at half the clock. A source taller than the TV area with the bypass is refused.
+4. Scale horizontally: `new_htotal = htotal * hdisplay_requested / (hdisplay - left - right)`, `clock = clock * new_htotal / htotal`,
+   sync positions scaled by `new_htotal / htotal` and offset by the right margin; then vertically the same way with the top/bottom
+   margins.
+5. 24 bpp, port clock = the TV mode clock (108 MHz or 148.5 MHz), normal 96 MHz reference PLL search. On i965GM the pipe pixel
+   counter is unusable with the TV encoder: use the scan line counter for vblank timestamps.
+
+Pre-enable (with the pipe still off):
+
+1. `tv_ctl` = `TV_CTL` & `TV_CTL_SAVE` (bits 11, 10:9, 8:6, 3:0); add the output type in bits 29:28 (0 composite, 1
+   S-video, 2 component); component uses `component_levels` and `sdtv_csc_yprpb` when the mode has burst enabled, else
+   `hdtv_csc_yprpb`, with burst off; composite and S-video use the mode's own levels and colour table. Add the pipe select (bit
+   30), oversample (bits 19:18: 8x = 3, 4x = 0, 2x = 1, none = 2), progressive (bit 17), tri-level sync (bit 21), PAL burst (bit 16);
+   on i915GM also bits 10 (`TV_ENC_C0_FIX`) and 11 (`TV_ENC_SDP_FIX`).
+2. Timing registers `TV_H_CTL_1..3`, `TV_V_CTL_1..7` from the mode (field placement in [DisplayLegacy.Tv.md](DisplayLegacy.Tv.md)
+   table 4: e.g. `TV_H_CTL_1` = hsync_end << 16 | htotal; `TV_H_CTL_2` = burst enable bit 31 | hburst_start << 16 | hburst_len;
+   `TV_H_CTL_3` = hblank_end << 16 | hblank_start; `TV_V_CTL_1` = nbr_end << 16 | vi_end_f1 << 8 | vi_end_f2; `TV_V_CTL_2` =
+   vsync_len << 16 | vsync_start_f1 << 8 | vsync_start_f2; `TV_V_CTL_3` = equalisation enable bit 31 | veq_len << 16 | veq_start_f1
+   << 8 | veq_start_f2; `TV_V_CTL_4..7` = vburst_start_fN << 16 | vburst_end_fN).
+3. Subcarrier: `TV_SC_CTL_1` = DDA1/2/3 enable (bits 31, 30, 29, each set when its increment is non-zero) | sc_reset (25:24) |
+   burst level << 16 | dda1_inc; `TV_SC_CTL_2` = dda2_size << 16 | dda2_inc; `TV_SC_CTL_3` = dda3_size << 16 | dda3_inc. The
+   subcarrier is `pixel_clock * (dda1_inc + dda2_inc / dda2_size) / 4096` (Linux's description of the DDA).
+4. Colour conversion `TV_CSC_Y/Y2/U/U2/V/V2` from the chosen table; `TV_CLR_KNOBS` = `0x00404000` on i965GM/GM45, `0x00606000` on
+   Gen3 (brightness 31:24, contrast 23:16, saturation 15:8, hue 7:0); `TV_CLR_LEVEL` = black << 16 | blank.
+5. `TV_FILTER_CTL_1` = `TV_AUTO_SCALE` (bit 31) | `TV_V_FILTER_BYPASS` (bit 29) when bypassed; this must be written before
+   `TV_WIN_SIZE`.
+6. `TV_WIN_POS` = left << 16 | top; `TV_WIN_SIZE` = (hblank_start - hblank_end - left - right) << 16 | (TV vdisplay - top -
+   bottom).
+7. The 206 filter dwords into `TV_H_LUMA`, `TV_H_CHROMA`, `TV_V_LUMA`, `TV_V_CHROMA`.
+8. `TV_DAC` = `TV_DAC` & `0x00FFFF00`; then `TV_CTL` = `tv_ctl` (still without the enable bit).
+
+Enable (after the pipe runs): wait one vblank, set `TV_ENC_ENABLE` (bit 31). Disable: clear bit 31.
+
+Connection detection (load sense; needs a running pipe, done with the TV hotplug interrupts in `PIPESTAT` masked):
+
+1. Save `TV_CTL` and `TV_DAC`. `TV_CTL`: clear enable, pipe select and the test mode field, set test mode 7
+   (`TV_TEST_MODE_MONITOR_DETECT`) and the pipe.
+2. `TV_DAC`: clear the sense bits 30:28 and the DAC level fields; set `TVDAC_STATE_CHG_EN` (27), the A/B/C sense controls (26:24),
+   `DAC_CTL_OVERRIDE` (7) and the 0.7 V level for DACs A, B, C. On GM45 clear bits 27:24 again (hardware requirement).
+3. Write `TV_CTL`, `TV_DAC`, posting read, wait one vblank, read `TV_DAC` sense bits A (30), B (29), C (28): B and C set with A clear
+   = composite; A set with B clear = S-video; none set = component; anything else = nothing connected.
+4. Write `TV_DAC` = saved value with bit 27 clear, `TV_CTL` = saved value, posting read, wait one vblank (the reference notes the
+   hardware misbehaves without this wait).
 
 ### 12.14 LVDS
 
@@ -1922,8 +2312,62 @@ the period field holds `max / 255`.
 Enable order: disable the PWM if found enabled; program the period (and the polarity bit if the VBT says active-low); select the pipe
 (Gen4, PCH CPU side); enable (CPU side first on Ironlake to Ivy Bridge, then the PCH side after writing its period); set the duty.
 Gen2 also sets `BLC_HIST_CTL` bit 31 (`BLM_HISTOGRAM_ENABLE`). Disable: duty 0, then clear the enable bits (CPU, then PCH). eDP panels
-also need `EDP_BLC_ENABLE` in `PP_CONTROL` (section 12.16). Some panels are controlled through DPCD (eDP AUX backlight, DPCD
-`0x720`..); that is outside this document.
+also need `EDP_BLC_ENABLE` in `PP_CONTROL` (section 12.16).
+
+#### 12.17.1 eDP backlight through DPCD (VESA interface)
+
+Sources: Linux `drivers/gpu/drm/display/drm_dp_helper.c` (`drm_edp_backlight_*`), `display/intel_dp_aux_backlight.c`,
+`include/drm/display/drm_dp.h`. The interface is the panel's, so it is the same on every GPU generation.
+
+When to use it (Linux default behaviour): the VBT backlight type of the panel (`0` PMIC, `1` LPSS PWM, `2` display DDI PWM, `3` DSI
+DCS, `4` panel driver, `5` VESA eDP AUX) selects the method: type 5 tries the VESA interface, type 2 tries the Intel proprietary
+DPCD interface (only on eDP 1.4b and older, a sink with Intel's OUI; Linux probes it first because programming the Intel OUI can
+stop the VESA interface working), other types use the PWM of section 12.17. An eDP 1.5 or newer sink always also tries VESA. A
+per-sink quirk list can force the DPCD path.
+
+Capability bytes: read DPCD `0x700` to `0x703` once.
+
+| DPCD | Bits used |
+|---|---|
+| `0x700` eDP revision | 3 = eDP 1.4, 4 = 1.4a, 5 = 1.4b, 6 = 1.5 |
+| `0x701` general capability 1 | 0 TCON backlight adjustment capable; 2 backlight enable through AUX capable |
+| `0x702` backlight adjustment capability | 0 PWM pin capable; 1 brightness set through AUX capable; 2 brightness byte count (1 = 16-bit); 5 frequency set through AUX capable |
+| `0x703` general capability 2 | 4 luminance (nits) control capable; 6 smooth brightness capable |
+
+The VESA interface is usable when (luminance capable and smooth brightness capable), or (TCON adjustment capable and AUX
+brightness set capable, with a valid PWM bit-count range: minimum at least 1 and maximum at least the minimum).
+
+Control registers: `0x720` bit 0 backlight enable; `0x721` mode set: bits 1:0 brightness control mode (0 PWM pin, 1 preset, 2 DPCD,
+3 product specific), bit 3 frequency set enable, bit 7 luminance control enable; `0x722`/`0x723` brightness MSB/LSB; `0x724` PWM
+generator bit count (4:0); `0x725`/`0x726` bit count minimum/maximum (4:0); `0x728` backlight frequency pre-divider; `0x734`..`0x736`
+target luminance in millinits, 24-bit little-endian.
+
+Initialisation:
+
+1. `aux_enable` = `0x701` bit 2; `aux_set` = `0x702` bit 1; `lsb_reg_used` (16-bit level) = `0x702` bit 2; `luminance_set` =
+   revision at least 1.5 and `0x703` bit 4.
+2. Level range: with luminance, minimum and maximum come from the EDID's luminance data in nits (0 to 512 if absent). Otherwise,
+   with `aux_set`: read the bit count `pn` (`0x724`), `pn_min` (`0x725`), `pn_max` (`0x726`), all masked to bits 4:0; refuse the
+   panel if `pn_min > pn_max`; if `pn < pn_min` use `pn_min`; maximum level = `2^pn - 1`.
+3. Frequency (only when the VBT gives a PWM frequency in Hz): `fxp = round(27000000 / Hz)` (27 MHz base); accept `fxp` from
+   `round(fxp * 3 / 4)` to `round(fxp * 5 / 4)`; if `fxp_min < 2^pn_min` or `255 * 2^pn_max < fxp_max` keep the panel's bit count;
+   otherwise for `pn` from `pn_max` down to `pn_min` take `F = clamp(round(fxp / 2^pn), 1, 255)` and stop at the first `F * 2^pn`
+   inside the window. Write `0x724` = `pn` (also when step 2 changed it), maximum level = `2^pn - 1`; when `0x702` bit 5 is set,
+   remember `F` for `0x728`.
+4. Read the current mode (`0x721`) and level: in DPCD mode read `0x722` (and `0x723` if 16-bit), level = MSB << 8 | LSB, or MSB
+   alone; with luminance read the 3 bytes at `0x734` and divide by 1000; otherwise the panel is driven by the PWM pin.
+
+Enable:
+
+1. If neither `aux_enable` nor `luminance_set`: enable the GPU PWM as in section 12.17, at the requested level when the panel has
+   no AUX brightness, or at full duty (the DPCD then sets the brightness).
+2. Write `0x724` = `pn` again if a bit count was chosen; when a pre-divider was chosen write `0x728` = `F`. Then `0x721` = mode
+   DPCD (2) if `aux_set`, else PWM (0), | bit 7 if `luminance_set`, | bit 3 if the pre-divider write succeeded.
+3. Write the level: luminance: `level * 1000` as 3 bytes little-endian at `0x734`; 16-bit: `0x722` = level >> 8, `0x723` = level &
+   0xFF in one 2-byte write; 8-bit: `0x722` = level (Linux writes 2 bytes with `0x723` = 0).
+4. If `aux_enable`: read `0x720`, set bit 0, write it back.
+
+Disable: if `aux_enable`, clear `0x720` bit 0; if neither `aux_enable` nor `luminance_set`, disable the GPU PWM (duty 0).
 
 ### 12.18 Hotplug detection
 
@@ -2308,9 +2752,334 @@ Disable sequence:
 7. VBT assert reset, wait the VBT panel-off delay, VBT power off; record the power-off time for the power cycle delay.
 
 Valleyview raises the minimum CDCLK to 320000 when a DSI output is active (section 7.5). The pipe reports the DSI PLL lock in
-`TRANSCONF` bit 29 (Valleyview, pipe A). Not covered (section 19): the VBT MIPI sequence block interpreter (element types, GPIO
-tables per platform, DCS packets, delays, I2C and PMIC elements), command-mode memory writes and the PMIC panel power and backlight.
-A driver without DSI support should leave a firmware-lit DSI panel as it is and not report the output.
+`TRANSCONF` bit 29 (Valleyview, pipe A). A driver without DSI support should leave a firmware-lit DSI panel as it is and not report
+the output.
+
+#### 12.22.1 VBT MIPI sequences
+
+Sources: Linux `display/intel_dsi_vbt.c`, `display/intel_bios.c`, `display/intel_dsi_vbt_defs.h`. The block layout (block 53:
+version byte, panel entries, sequence IDs, element encodings for sequence versions 1 to 3) is in
+[DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md) section 8 ("Block 53 (MIPI sequences)"); it is the same VBT format.
+
+Running one sequence:
+
+1. Look up the sequence by ID in the panel's entry; a missing sequence is skipped (no error).
+2. Skip the sequence ID byte, and on sequence version 3 or later the u32 size that follows.
+3. Repeat until the element byte is 0 (end): read the element opcode; on version 3 or later read a u8 element size. Opcodes 1 to 6
+   run the element below. On version 3, check that the element consumed exactly its size (stop the sequence if not) and skip
+   unknown opcodes by their size; below version 3 an unknown opcode stops the sequence (its length is unknown).
+4. Around the sequence: when the board has a panel-enable GPIO (below), set it before the power-on sequence and clear it after
+   the power-off sequence; when it has a backlight-enable GPIO, set it before backlight on and clear it after backlight off.
+
+Elements on Valleyview and Cherryview:
+
+- **Send packet**: build a DSI packet from the data type and payload (short packets: header bytes = data type | virtual channel
+  << 6, parameter 0, parameter 1; long packets: data type | channel << 6, word count low, word count high, then the payload) and
+  send it through the generic FIFO of the chosen port (below) in LP mode (flags bit 0 clear) or HS mode. Supported types: generic
+  short write with 0, 1 or 2 parameters, generic long write, DCS short write without and with one parameter, DCS long write.
+  Read requests are not executed. After each packet wait (up to 100 ms) until the port's four FIFO-empty bits are set.
+- **Delay**: u32 microseconds.
+- **GPIO**: drive a SoC pad (section 12.22.2).
+- **I2C** (version 2+): one I2C write to the 7-bit target address (u16 at +3) of the register byte (+5) followed by the payload
+  (length at +6, data at +7), on a SoC I2C controller (the "designware" LPSS I2C of the SoC, not GMBUS). The VBT bus number (+2) is
+  only a fallback: Linux searches the graphics device's ACPI `_CRS` for an `I2cSerialBus` resource with the same target address
+  and uses the controller it names.
+- **SPI** (version 3): not executed by the reference driver (skipped by its length at +5). See section 19.
+- **PMIC** (version 3): read-modify-write of a PMIC register: `new = (old & ~mask) | (value & mask)` with the u16 I2C address
+  at +1, u32 register at +3, u32 value at +7, u32 mask at +11 (byte 0 is reserved). With the Crystal Cove PMIC of Valleyview and
+  Cherryview tablets the address must be `0x6E` (the PMIC itself); X-Powers AXP288 boards use address `0x34` and the access must
+  hold the P-unit's I2C semaphore (the PMIC bus is shared with the P-unit; Linux `iosf_mbi_block_punit_i2c_access`); Whiskey Cove
+  (Cherryview) takes the address as the high byte of a 16-bit register number (`address << 8 | register`, both at most `0xFF`);
+  Dollar Cove TI expects `0x5E`. Sources: Linux `drivers/acpi/pmic/intel_pmic*.c`.
+
+Fix-up (Linux `vlv_fixup_mipi_sequences`): for video-mode panels with sequence version 1 or 2 that have init-OTP and assert-reset
+sequences but no deassert-reset sequence, the init-OTP sequence starts with the GPIO/delay steps that deassert reset. Walk the
+init-OTP elements from the start (delay = 5 bytes, GPIO = 3 bytes, anything else ends the scan without a fix-up); at the first
+send-packet element, if it is not the first element, split there: the part before it becomes the deassert-reset sequence and the
+rest the init-OTP sequence. Deassert reset must run before the device-ready step of the enable sequence.
+
+#### 12.22.2 VBT GPIO element on Valleyview and Cherryview
+
+Sources: Linux `display/intel_dsi_vbt.c`, `drivers/pinctrl/intel/pinctrl-baytrail.c`, `pinctrl-cherryview.c`. The pin tables are in
+[DisplayLegacy.Gpio.md](DisplayLegacy.Gpio.md).
+
+Element layout: sequence version 1-2: GPIO number, value byte (bit 0 level; version 2: bits 2:1 source); version 3 and later: GPIO
+index, GPIO number, value byte (bit 0 level).
+
+- **Valleyview**: the GPIO number is a pin of the north-core (NC) community, ACPI `INT33FC` with `_UID` 2 (second instance, Linux
+  name `INT33FC:01`), whose MMIO base is in its `_CRS`. On version 1-2, source 1 (the south-core community) is not supported by
+  the reference and is ignored, source 2 and above are unknown and ignored. Pad = base + pad offset x 16 from the companion's
+  table 1. Programming: make sure `CONF0` bits 2:0 (function) are 0, the GPIO function on the NC community (the reference rewrites
+  a wrong value); then one write of `VAL` (pad + 8) = `VAL` with bits 2:1 cleared (both input and output buffers enabled; the
+  bits are active low) and bit 0 = level.
+- **Cherryview**: version 3 and later: GPIO number 0 to 72 = North community (`INT33FF` `_UID` 2, Linux `INT33FF:01`), pin =
+  number; 73 to 99 = East (`_UID` 3, `INT33FF:02`), pin = number - 73; 100 to 197 = Southwest (`_UID` 1, `INT33FF:00`), pin = number - 100; 198 and
+  above = Southeast (`_UID` 4, `INT33FF:03`), pin = number - 198 (the reference is unsure whether the last numbers up to 255 belong to
+  Southeast). Version 2: source must be 0 and the number below 73 (North only). Pad registers: `PADCTRL0` at base + `0x4400` +
+  `0x400` x (pin / 15) + 8 x (pin % 15), `PADCTRL1` at +4. Programming: if `PADCTRL1` bit 31 (configuration lock) is set, the pad
+  can only be used if `PADCTRL0` bit 15 (GPIO enable) is already set; otherwise clear the pad's interrupt triggering, set
+  `PADCTRL0` bit 15 (a pad in Hi-Z mode, bits 10:8 = 3, becomes input 2 first). Then set the level in `PADCTRL0` bit 1 (TX state)
+  and set bits 10:8 to 1 (GPO, output only).
+
+Boards with panel control outside the VBT sequences (Linux `intel_dsi_vbt_gpio_init`), chosen by the VBT MIPI configuration's
+backlight-control field `pwm_blc`:
+
+| `pwm_blc` | Platform | Panel enable | Backlight enable | Backlight PWM |
+|---|---|---|---|---|
+| PMIC | Valleyview, Cherryview | Crystal Cove virtual GPIO 94 (`0x5E`) = PMIC register `GPIOPANELCTL` `0x52` bit 0 | none | PMIC PWM (below) |
+| SoC | Valleyview | NC pin 11 (`PANEL1_BKLTCTL` pad) | NC pin 10 (`PANEL1_BKLTEN`) | SoC LPSS PWM 0 (below); its pin must be switched from GPIO to the PWM function (pin group `pwm0_grp` of `INT33FC:00`, the south-core community) |
+| SoC | Cherryview | none | none | SoC LPSS PWM (below) |
+
+At driver load the GPIOs are taken over in the state matching whether the firmware left the panel on.
+
+#### 12.22.3 DSI panel backlight
+
+Selected by the VBT backlight type of the panel (section 12.17.1 lists the type values):
+
+- **PMIC PWM (Crystal Cove)** (Linux `drivers/pwm/pwm-crc.c`): PMIC registers over its I2C address `0x6E`: `PWM0_CLK_DIV` `0x4B`
+  (bit 7 output enable, bits 6:0 divider - 1), `PWM0_DUTY_CYCLE` `0x4E` (0 to 255), `BACKLIGHT_EN` `0x51` (1 on, 0 off). Base clock
+  6 MHz; period = divider x 256 / 6 MHz, so the longest period is 5461334 ns (183 Hz) and the divider for a period is
+  `6 * period_ns / 256000` minus 1 (0 stays 0). Only normal polarity. Enable from off: write the duty (`duty_ns * 255 / period_ns`),
+  write `PWM0_CLK_DIV` = divider | bit 7, then `BACKLIGHT_EN` = 1. Changing the period while on: write `PWM0_CLK_DIV` = 0 first,
+  then the new value with bit 7. Disable: `BACKLIGHT_EN` = 0, then `PWM0_CLK_DIV` without bit 7. The display driver uses a period of
+  1 s / VBT PWM frequency and a level in percent (VBT minimum to 100), inverted if the VBT says so.
+- **SoC LPSS PWM** (Linux `drivers/pwm/pwm-lpss.c`): a separate SoC device (ACPI `80860F09` on Valleyview, `80862288` on
+  Cherryview, from Linux `pwm-lpss-platform.c`), one register `PWM` at offset 0: bit 31 enable, bit 30 software update, bits
+  23:8 base unit (16 bits), bits 7:0 on-time divider. Input clock 25 MHz (Valleyview) or 19.2 MHz (Cherryview).
+  `base_unit = clamp(round(65536 * freq_hz / clock), 1, 65535)`; `on_time_div = 255 - 255 * duty / period`. Programming: if bit
+  30 is still set, do not write (the PWM can freeze); write the new base unit and divider, write again with bit 30, set bit 31,
+  then wait (40 us polls, up to 500 ms) until bit 30 clears. On Cherryview firmware AML may also touch the register.
+- **DSI DCS** (Linux `display/intel_dsi_dcs_backlight.c`): maximum level 255, or `2^n - 1` when the VBT brightness precision `n` is
+  above 8. Enable, on each backlight port of the VBT (`dl_dcs_backlight_ports`, or the DSI port): read DCS `0x54`
+  (`GET_CONTROL_DISPLAY`) and write `0x53` (`WRITE_CONTROL_DISPLAY`) with bits 5 (brightness control block), 3 (display dimming)
+  and 2 (backlight) set; on each CABC port write `0x55` (`WRITE_POWER_SAVE`) = 2 (medium); then set the level. Level: DCS `0x51`
+  (`SET_DISPLAY_BRIGHTNESS`) in HS mode with 1 byte, or 2 bytes most significant first when the maximum is above 255. Disable:
+  level 0, `0x55` = 0 on the CABC ports, and `0x53` with bits 5, 3 and 2 cleared. Reading the level uses DCS `0x52`, which needs a
+  DSI read (below).
+- **Display PWM**: the Valleyview/Cherryview per-pipe PWM of section 12.17 is used for other backlight types.
+
+#### 12.22.4 Generic packet FIFO
+
+Sources: Linux `display/vlv_dsi.c`, `display/vlv_dsi_regs.h`. Per port (port C at +`0x800`), offsets from `0x180000`:
+`MIPI_LP_GEN_DATA` `0xB064`, `MIPI_HS_GEN_DATA` `0xB068`, `MIPI_LP_GEN_CTRL` `0xB06C`, `MIPI_HS_GEN_CTRL` `0xB070`,
+`MIPI_GEN_FIFO_STAT` `0xB074` (bits 26 LP control FIFO empty, 24 LP control full, 18 HS control empty, 16 HS control full, 10 LP
+data empty, 8 LP data full, 2 HS data empty, 0 HS data full), `MIPI_INTR_STAT` `0xB004` (bit 29 `GEN_READ_DATA_AVAIL`).
+
+Sending (pick the LP or HS register pair):
+
+1. Long packet: wait up to 50 ms until the data FIFO is not full, then write the payload in 32-bit words, little-endian, the last
+   word zero-padded.
+2. For a read request write bit 29 to `MIPI_INTR_STAT` (clear).
+3. Wait up to 50 ms until the control FIFO is not full; write the control register = header byte 2 << 16 | byte 1 << 8 | byte 0
+   (data type 5:0, virtual channel 7:6, then the two parameters or the word count).
+4. Read request: wait up to 50 ms for `GEN_READ_DATA_AVAIL`, then read the reply from the same data register, 4 bytes per read.
+
+Reads are used only for the DCS backlight; the VBT sequences never read. Command-mode frame transfer registers (field layout
+from Linux `vlv_dsi_regs.h`; port C at +`0x800`): `MIPI_DATA_ADDRESS` `0xB108` (bits 31:5 memory address, bit 0 data valid),
+`MIPI_DATA_LENGTH` `0xB10C` (bits 19:0 length), `MIPI_COMMAND_ADDRESS` `0xB110` (bits 31:5 memory address, bit 2 automatic
+power gating enable, bit 1 `MEMORY_WRITE_DATA_FROM_PIPE_RENDERING`, bit 0 command valid), `MIPI_COMMAND_LENGTH` `0xB114` (four
+8-bit lengths, command n in bits 8n+7:8n), `MIPI_READ_DATA_RETURN0..7` `0xB118` + 4n. The reference driver never writes them, so
+the sequence that refreshes a command-mode panel's frame memory from the pipe through them is not documented here (section 19).
+
+### 12.23 Panel self refresh (Haswell, Broadwell)
+
+Sources: Linux `display/intel_psr.c`, `display/intel_psr_regs.h`, `display/intel_display_clock_gating.c`. The sink side (DPCD
+capability bytes `0x070`/`0x071`, setup time, sync latency, `DP_PSR_EN_CFG`) is shared with later parts and described in
+[DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md) section 12.11.2; only PSR1 exists here (no PSR2, no Panel Replay).
+
+Availability: only on the eDP panel of DDI A; the setup time in lines must fit in `vtotal - vdisplay - 1` lines; never with VRR
+(none here). The VBT PSR block gives the full-link (link standby) choice, idle frames and the TP1 and TP2/TP3 wake-up times.
+
+Registers (Haswell at fixed addresses; Broadwell in the eDP transcoder's block):
+
+| Register | Haswell | Broadwell | Fields |
+|---|---|---|---|
+| `SRD_CTL` / `EDP_PSR_CTL` | `0x64800` | `0x6F800` | 31 enable; 30 single frame update (Broadwell); 29 restore PSR-active context (hardware owned: preserve on writes); 27 link standby; 26:25 minimum link entry time (0 = 8 lines, 1 = 4, 2 = 2, 3 = 0); 24:20 maximum sleep time; 12 skip AUX on exit; 11 training pattern on exit (0 TP1 then TP2, 1 TP1 then TP3); 10 CRC enable (Broadwell); 9:8 TP2/TP3 time (0 = 500 us, 1 = 100 us, 2 = 2500 us, 3 = 0); 5:4 TP1 time (same encoding); 3:0 idle frames before entry |
+| `SRD_AUX_CTL` | `0x64810` | `0x6F810` | AUX control used by the hardware on exit |
+| `SRD_AUX_DATA(i)` | `0x64814 + 4i`, i = 0..4 | `0x6F814 + 4i` | the AUX message the hardware sends on exit |
+| `SRD_STATUS` | `0x64840` | `0x6F840` | 31:29 state (0 idle, 1 SRDONACK, 2 SRDENT, 3 BUFOFF, 4 BUFON, 5 AUXACK, 6 SRDOFFACK); other fields counters |
+| `SRD_PERF_CNT` | `0x64844` | `0x6F844` | residency counter |
+| `SRD_DEBUG` / `EDP_PSR_DEBUG` | `0x64860` | `0x6F860` | masks of exit events: 28 max sleep, 27 LPSP, 26 MEMUP, 25 HPD, 24 FBC modify, 23 primary flip (Haswell), 22 HDCP enable, 21 sprite enable (Haswell), 20 cursor move (Haswell), 19 vblank/vsync interrupt (Haswell), 18 DPST phase-in (Haswell), 17 KVMR session enable, 16 display register write, 2 RFB update sent (Broadwell), 1 entry completion |
+| `EDP_PSR_IMR` / `EDP_PSR_IIR` | `0x64834` / `0x64838` | same | eDP transcoder at shift 0: bit 2 error, 1 post-exit, 0 pre-entry |
+
+Broadwell PRM facts (Volume 2c `SRD_CTL`, `SRD_IIR`; Volume 11 "SRD"; Volume 14 "Workarounds"), which Linux follows except
+where noted:
+
+- The PRM marks `SRD_CTL` bits 26:25, 12 and 10 reserved on Broadwell; Linux writes the minimum link entry time (26:25) only on
+  Haswell and never sets bit 12 here, but always sets bit 10 (CRC enable) on Broadwell; the two sources disagree on bit 10 and
+  this document follows Linux.
+- Maximum sleep time is in steps of about 1/8 s (default 1; all ones is about 3.875 s); 0 is invalid. Bit 27 (link standby) is
+  ignored by transcoders A to C. Only the enable bit (31) and single frame update (30) may change while SRD is enabled.
+- SRD must not be enabled when the sink's PSR setup time (DPCD `0x071`) exceeds the vertical blank minus one line, nor together
+  with interlacing, black frame insertion or audio on the same transcoder. Linux does not check the audio restriction.
+- Before enabling SRD and while it is on: `0x42080` (`CHICKEN_PAR1_1`) bit 15 and `0x420B0`/`0x420B4`/`0x420B8`
+  (`CHICKEN_PIPESL_1` of pipes A to C) bit 0 set (section 7.2).
+- Single frame update (bit 30): mask register-write exit events (`EDP_PSR_DEBUG` bit 16) while it is used; when sprites are used
+  with it, mask the sprite enable in `PIPE_MISC`; with vblank or vsync interrupts, mask them in `PIPE_MISC` (workaround
+  `WaMaskVBIduringSFU`: `PIPE_MISC` bit 20). Linux does not use single frame update on these parts.
+- Enable order: FBC host and render tracking configured (FBC itself need not be on), the eDP transcoder's VSC DIP written for PSR,
+  then `SRD_CTL`. Disable: clear the enable and wait for `SRD_STATUS` idle, which takes up to one frame plus up to 6 ms of exit
+  training plus up to 1.5 ms of AUX handshake.
+- eDP workaround: package C6 entered with the display power well off can make eDP link training fail; write the maximum sleep time
+  to 0 in `SRD_CTL` of the eDP transcoder before eDP link training and restore it after `TRANSCONF` of the eDP transcoder is
+  enabled.
+- `SRD_IMR`/`SRD_IIR` (`0x64834`/`0x64838`, Linux `EDP_PSR_IMR`/`EDP_PSR_IIR`) hold the PSR interrupt bits.
+
+The PSR interrupt reaches the CPU through `DE_IIR` bit 19 (`DE_EDP_PSR_INT_HSW`) on Haswell and `GEN8_DE_MISC_IIR` bit 19 on
+Broadwell (section 14). On Broadwell the per-pipe exit masks for planes, cursor and vblank are in `PIPE_MISC` (bits 23 primary
+flip, 22 sprite enable, 21 cursor move, 20 vblank/vsync interrupt), not in `EDP_PSR_DEBUG`.
+
+One-time setup (section 7.2): `CHICKEN_PAR1_1` bit 15 (`HSW_MASK_VBL_TO_PIPE_IN_SRD`), and per pipe `CHICKEN_PIPESL_1` bit 15
+(Haswell) or bit 0 (Broadwell) to let vblank reach the registers during self refresh.
+
+Enable (after the pipe and planes run):
+
+1. Sink: `DP_PSR_EN_CFG` (DPCD `0x170`) = "main link active" (bit 1) when link standby is used, | CRC verification (bit 2) on
+   Broadwell; write it, then write it again with bit 0 (enable).
+2. Exit AUX message (`hsw_psr_setup_aux`): the hardware sends one native AUX write of `DP_SET_POWER` (DPCD `0x600`) = 1 (D0) on
+   exit. Write the 5 bytes `0x80`, `0x06`, `0x00`, `0x00` (length - 1), `0x01` into `SRD_AUX_DATA` packed big-endian (byte 0 in
+   bits 31:24 of the first register; the reference packs with its AUX data helper), then `SRD_AUX_CTL` = the port's normal AUX
+   control value (section 12.7) limited to the timeout, message size (5), precharge and bit-clock-2x divider fields.
+3. `SRD_DEBUG`/`EDP_PSR_DEBUG` = HPD | MEMUP | MAX_SLEEP masks, plus LPSP on Broadwell and on Haswell ULT only (the reference
+   leaves LPSP unmasked on other Haswell parts because external displays flickered), plus on Haswell the sprite-enable mask.
+4. Unmask the PSR interrupts in `EDP_PSR_IMR` if wanted.
+5. Activate: `SRD_CTL` = enable | idle frames | maximum sleep time `0x1F` | (Haswell) minimum link entry time 8 lines | link
+   standby (if used) | TP1 time | TP2/TP3 time | training pattern select (TP3 when both source and sink support TPS3) | (Broadwell)
+   CRC enable, preserving bit 29.
+   - Idle frames = max(6, VBT idle frames, sink sync latency + 1), at most 15.
+   - TP times from the VBT wake-up times in us: 0 -> code 3, up to 100 -> 1, up to 500 -> 0, above -> 2.
+   - Workaround 0479 (Haswell, Broadwell): TP1 and TP2/TP3 must not both be skipped: if both VBT times are 0, use 100 us for
+     TP2/TP3. Linux ORs the 100 us code (1) into a field that already holds the 0 us code (3), so its written value stays 3; the
+     intended setting, which this document follows, is code 1 (100 us).
+
+Exit and re-entry: the hardware leaves self refresh on the unmasked events. To force an exit after a front-buffer change, write
+`CURSURFLIVE(pipe)` (any value; the reference writes 0), or deactivate: clear bit 31 of `SRD_CTL` and wait up to 2 s for
+`SRD_STATUS` bits 31:29 to read 0 before changing the configuration. Disable: deactivate, wait for idle, then write
+`DP_PSR_EN_CFG` = 0.
+
+### 12.24 DisplayPort MST (Haswell, Broadwell)
+
+Sources: Linux `display/intel_dp_mst.c`, `display/intel_ddi.c`, `display/intel_display_regs.h`. The general model (master
+transcoder, payload table, PBN/time slots, ACT) is in [DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md) section 12.5.5; this
+section lists what differs on Haswell and Broadwell.
+
+- Ports B, C, D only (not eDP, not port A, not port E). Up to 3 streams (one per pipe) on one port.
+- `DP_TP_CTL(port)` bit 27 selects MST mode (set before link training) and bit 25 forces an ACT.
+- `DP_TP_STATUS(port)` (`0x64044 + 0x100 * port`): 25 idle done, 24 ACT sent (write 1 to clear), 23 MST mode active, 17:16 streams
+  enabled (bit 18 must be zero on Haswell), 12 autotrain done, payload mapping VC2 9:8, VC1 5:4, VC0 1:0.
+- Each stream transcoder's `TRANS_DDI_FUNC_CTL` uses mode 3 (DP MST) and the shared port; `TRANS_CLK_SEL` of every stream
+  transcoder selects the port clock.
+
+Per-stream enable:
+
+1. First stream only: sink `DP_SET_POWER` = D0, then the normal DDI port enable of section 12.8 with `DP_TP_CTL` MST mode set
+   (link training as for SST).
+2. Allocate the stream's time slots in the sink's payload table (DisplayPort standard sideband and DPCD `0x1C0`..`0x1C2` writes,
+   part 1).
+3. `TRANS_CLK_SEL(transcoder)` = the port; program the transcoder timing, M/N (computed with the MST data rate) and MSA.
+4. `TRANS_DDI_FUNC_CTL` with enable; write `DP_TP_STATUS` bit 24 to clear ACT sent; set `TRANS_DDI_FUNC_CTL` bit 8
+   (`DP_VC_PAYLOAD_ALLOC`); wait up to 1 ms for ACT sent; check the sink's payload table update status (DPCD `0x2C0` bit 1 "ACT
+   handled"); finish the sink payload (part 2); enable `TRANSCONF`.
+
+Per-stream disable: disable `TRANSCONF` (wait for the pipe to stop); remove the payload in the sink (part 1); clear ACT sent;
+clear `DP_VC_PAYLOAD_ALLOC`; wait for ACT sent; payload removal part 2; disable `TRANS_DDI_FUNC_CTL`; panel fitter off;
+`TRANS_CLK_SEL` = none. The last stream then disables the port as for SST.
+
+### 12.25 HD audio (G4x to Broadwell, Valleyview, Cherryview)
+
+Sources: Linux `display/intel_audio.c`, `display/intel_audio_regs.h`; igt `tools/intel_audio_dump.c` (field names of registers
+Linux does not decode). The HD-audio controller and codec are outside the display engine; the display side enables audio on the
+port, tells the codec that a sink is present with its ELD, and sets the audio clock recovery values. The N/CTS tables for HDMI
+are the same as in [DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md) section 12.16.7.
+
+Port bits: HDMI `SDVO/HDMI` port bit 6 (audio enable, section 12.12); DP port `DP_AUDIO_OUTPUT_ENABLE` (bit 6, section 12.6); DDI
+ports use the transcoder registers below. Audio needs CDCLK constraints of section 7.5.
+
+`AUD_CONFIG` (all generations, per pipe or transcoder): 29 N value index (1 = DP, hardware M/N; 0 = HDMI), 28 N programming enable,
+27:20 N bits 19:12, 19:16 HDMI pixel clock index, 15:4 N bits 11:0, 3 disable N/CTS. Pixel clock index: 0 = 25.175 MHz, 1 =
+25.2 (default), 2 = 27, 3 = 27.027, 4 = 54, 5 = 54.054, 6 = 74.176, 7 = 74.25, 8 = 148.352, 9 = 148.5, 10 = 296.703, 11 = 297, 12
+= 593.407, 13 = 594 MHz; a clock not in the list, and on these generations any clock above 148.5 MHz, uses index 1.
+
+**G4x** (one audio function): `G4X_AUD_CNTL_ST` `0x620B4`: 14 ELD valid, 13:9 ELD buffer size in dwords (read only), 8:5 ELD write
+address, 4 ELD acknowledge; `G4X_HDMIW_HDMIEDID` `0x6210C`: ELD data port (each write advances the address).
+- Enable: wait a vblank; clear bit 14 and the address; write the ELD dwords (little-endian) to the data port, then zeros up to the
+  buffer size; set bit 14.
+- Disable: clear bit 14; wait two vblanks.
+
+**Ironlake (IBX), Cougar Point/Panther Point (CPT, PPT) and Valleyview/Cherryview**, per pipe (B at +`0x100`):
+
+| Register | IBX | CPT/PPT | Valleyview/Cherryview |
+|---|---|---|---|
+| `AUD_CFG(pipe)` | `0xE2000` | `0xE5000` | `0x1E2000` |
+| `HDMIW_HDMIEDID(pipe)` | `0xE2050` | `0xE5050` | `0x1E2050` |
+| `AUD_CNTL_ST(pipe)` (14:10 buffer size, 9:5 address, 4 ack) | `0xE20B4` | `0xE50B4` | `0x1E20B4` |
+| `AUD_CNTL_ST2` (one register; port B/C/D at 4 bits each: bit `4 * (port - 1)` ELD valid, `+1` CP ready) | `0xE20C0` | `0xE50C0` | `0x1E20C0` |
+
+- Enable (HDMI or DP port B to D; port A has no audio): wait a vblank; clear the port's ELD valid; `AUD_CFG` = (`AUD_CFG` with bits
+  29, 28 and 19:16 cleared) | bit 29 for DP, or the pixel clock index for HDMI.
+- Disable: `AUD_CFG` with bits 29, 27:20 and 15:4 cleared, then bit 28 set and (DP) bit 29 set; clear the port's ELD valid; wait two
+  vblanks.
+
+**Haswell, Broadwell**, per transcoder A to C (B at +`0x100`):
+
+| Register | Address (A) | Fields |
+|---|---|---|
+| `HSW_AUD_CFG` | `0x65000` | as `AUD_CONFIG` above |
+| `HSW_AUD_MISC_CTRL` | `0x65010` | |
+| `HSW_AUD_M_CTS_ENABLE` | `0x65028` | 21 M value index, 20 M programming enable, 19:0 M |
+| `HSW_AUD_EDID_DATA` | `0x65050` | ELD data port |
+| `HSW_AUD_DIP_ELD_CTRL` | `0x650B4` | 30:29 DIP port select, 24:21 DIP type enables, 20:18 DIP buffer index, 17:16 DIP transmit frequency, 14:10 ELD buffer size, 4 ELD acknowledge (igt `tools/intel_audio_dump.c`; igt does not decode an ELD address field here, the 9:5 address of the IBX/CPT/VLV `AUD_CNTL_ST` is the likely counterpart but no source confirms it) |
+| `HSW_AUD_PIPE_CONV_CFG` | `0x6507C` | |
+| `AUD_DIG_CNVT` | `0x65080` | 1:0 DIP port select |
+| `HSW_AUD_PIN_ELD_CP_VLD` | `0x650C0` (one register) | per transcoder 4 bits at `4 * transcoder`: +3 inactive, +2 output enable (presence detect), +1 CP ready, +0 ELD valid |
+
+- Enable: set the transcoder's output-enable bit in `HSW_AUD_PIN_ELD_CP_VLD`; wait a vblank; clear its ELD-valid bit; then DP:
+  `HSW_AUD_CFG` with bits 29, 19:16, 27:20, 15:4 and 28 cleared, then bit 29 set (hardware computes Maud/Naud). HDMI: clear bits 29,
+  19:16 and 28, set the pixel clock index; if the HDMI N table has an entry for this TMDS clock and the sample rate, write N into
+  27:20/15:4 and set bit 28; then clear bits 20 and 21 of `HSW_AUD_M_CTS_ENABLE` (hardware CTS).
+- Disable: `HSW_AUD_CFG` with bits 29, 27:20 and 15:4 cleared, bit 28 set, bit 29 set for DP; clear ELD valid; wait two vblanks;
+  clear output enable.
+- The sample rate of a stream is known only to the audio driver; it is passed to the display side so that the HDMI N value can be
+  chosen (Linux: through its audio component), and the HDMI N is re-programmed when the rate changes.
+
+ELD delivery: on G4x the ELD is written into the hardware buffer. On Ironlake and later Linux leaves the hardware ELD buffer alone
+and hands the ELD to its HD-audio driver directly (the "audio component"), together with the port and pipe; the HD-audio codec
+driver then sets ELD valid / presence through its own codec verbs. An operating system whose display and audio drivers share
+memory can do the same.
+
+Hardware ELD buffer on Broadwell (Broadwell PRM Volume 2c `AUD_DIP_ELD_CTRL_ST`, `AUD_EDID_DATA`; Volume 11 "Audio Programming
+Sequence" and the codec's "F2Fh: Get ELD Data" verb), for a codec driver that reads the ELD with the HD-audio verb instead of
+receiving it from the display driver:
+
+- `HSW_AUD_DIP_ELD_CTRL` (`AUD_DIP_ELD_CTRL_ST`, reset value `0x00005400`): 14:10 ELD buffer size in dwords (read only, 21 =
+  84 bytes), 9:5 ELD access address (dword index, takes effect at once, auto-increments on each data access), 4 ELD acknowledge
+  (set by the audio driver after it has read the ELD), 3:0 DIP access address. The PRM gives the address wrap point as `0x1F` in
+  this register and as `0xF` in the `AUD_EDID_DATA` description, and limits the data written to 48 bytes there although the buffer
+  is 84 bytes; write no more than the buffer size and never rely on wrapping.
+- Write: clear the transcoder's ELD-valid bit in `HSW_AUD_PIN_ELD_CP_VLD`; write the access address (bits 9:5) = 0; write the ELD
+  one whole dword at a time to `HSW_AUD_EDID_DATA` (ELD byte 0 in bits 7:0, as Linux packs it for the G4x buffer; the PRM does not
+  state the byte order; the address advances by itself); set
+  ELD valid. The codec re-checks the valid bit on every byte it reads, so the display driver may rewrite the ELD at any time. Read
+  back the same way with reads of `HSW_AUD_EDID_DATA`. The buffer is not cleared when ELD valid is cleared.
+- Codec enable order (Volume 11): presence detect (output enable) on, wait one vblank, load the ELD and set ELD valid, then
+  `AUD_CONFIG` (bit 29 by port type, bit 28 cleared, N only if a non-default N is needed), then sample fabrication
+  (`HSW_AUD_MISC_CTRL` bit 2) if wanted. Disable order: sample fabrication off; `AUD_CONFIG` bit 29 by port type, bit 28 set, N
+  fields 0; ELD valid off; wait two vblanks; optionally presence detect off. The audio controller side (HD-audio verbs `706`
+  stream ID, `732` infoframe transmission, `70D` digital enable) runs after the codec enable and before the codec disable.
+  Linux follows this order; it differs only in setting bit 28 when it programs an N value from its HDMI table.
+
+Haswell uses the same registers in Linux; no Haswell PRM could be read. The Ironlake to Ivy Bridge and Valleyview/Cherryview
+buffers (`AUD_CNTL_ST`: 14:10 size, 9:5 address, 4 acknowledge; `HDMIW_HDMIEDID` data) have the same fields, and Linux's G4x code
+uses the G4x equivalent this way, but no source describes the write procedure for those parts (section 19).
+
+### 12.26 HDCP (Haswell, Broadwell)
+
+Linux enables HDCP only from display version 9 (`has_hdcp` is set first in the Skylake device description), so it never
+authenticates a link on these parts. Two facts it does state for Haswell and Broadwell: the display loads the HDCP 1.4 key from
+fuses by itself when the display comes out of reset (software cannot trigger a load; if `HDCP_KEY_STATUS` does not show "load
+done", the key is unusable), and key loading depends on the global power well rather than Skylake's power well 1. The Skylake
+HDCP 1.4 procedure is in [DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md) section 12.14; whether its per-DDI register blocks
+apply unchanged to Haswell and Broadwell is not confirmed by any available source (section 19).
 
 ## 13. Video and other engines
 
@@ -2321,12 +3090,11 @@ block that serve video playback are:
   scaling. These are the normal way to show video from Gen4/G4x (video sprite on Ironlake) onward.
 - The legacy overlay of Gen2 and Gen3 (and i965, which still has it): a scaled YUV plane driven by a register image in memory
   (`OVADD` `0x30000` points to it; `DOVSTA` `0x30008` status; the `MI_OVERLAY_FLIP` command of the render ring loads a new image).
-  Its register image layout, polyphase filter coefficients and colour-key/gamma registers are not transcribed in this document
-  (section 19).
+  Programming is in section 5.3.1.
 - MIPI DSI on Valleyview/Cherryview (section 12.22).
 - HD audio: from G4x, Ironlake on, the display codec receives the ELD (EDID-like data of the sink) and audio is embedded in HDMI or DP
-  data islands (`HDMI_AUDIO_ENABLE`, `DP_AUDIO_OUTPUT_ENABLE`). The audio codec programming (`AUD_CONFIG`, `AUD_CNTL_ST`, ELD buffer,
-  N/CTS values; register list in the companion file) is not described here (section 19).
+  data islands (`HDMI_AUDIO_ENABLE`, `DP_AUDIO_OUTPUT_ENABLE`). The display-side programming (`AUD_CONFIG`, `AUD_CNTL_ST`, ELD,
+  N/CTS) is in section 12.25.
 
 ## 14. Interrupts
 
@@ -2506,7 +3274,26 @@ palette. `IPS_CTL` (`0x43408`): bit 31 `IPS_ENABLE`, bit 4 false colour (debug).
 The LCPLL disable and restore sequences are in section 12.9. Conditions: all pipes, ports, WRPLLs and SPLL off; power well 2 off; panel
 power, backlight PWMs and the utility pin off; PCH GTC (`PCH_GTC_CTL` `0xE7000` bit 31) off; display interrupts other than hotplug
 masked. After restore, re-initialise the PCH reference clock (section 7.4) and the clock gating (section 7.2), and program the
-hotplug detection (`PCH_PORT_HOTPLUG`, section 12.18) again, as the reference driver does after package C8.
+hotplug detection (`PCH_PORT_HOTPLUG`, section 12.18) again, as the reference driver does after package C8. Linux enters PC8
+(`hsw_enable_pc8`) by clearing the LPT-LP `PCH_LP_PARTITION_LEVEL_DISABLE` bit of `SOUTH_DSPCLK_GATE_D`, switching off
+`CLKOUT_DP` (section 7.4) and disabling LCPLL; it leaves (`hsw_disable_pc8`) by restoring LCPLL, re-initialising the PCH reference
+clock and running the clock-gating setup; the hotplug registers are rewritten by its runtime-resume path (`intel_hpd_init`) in any
+case. A display interrupt other than hotplug that fires while in PC8 can hang the machine (Linux comment), so mask them all first.
+
+The Broadwell PRM (Volume 11 "Display", "Broadwell Sequences for Package C8+") states the hotplug side: the hardware itself saves
+and restores part of the display state across C8+; a PCH display interrupt from DDI B, C or D hotplug wakes the package from C8+,
+and those three hotplug detections and their interrupts may stay enabled while C8+ is allowed, whereas DDI A (eDP) hotplug cannot
+wake it and must be disabled and masked in both the CPU and the PCH display beforehand; the PCH display interrupt line must read 0
+(no pending interrupt) for C8+ to be entered. Its allow sequence is: full mode-set disable of everything (including panel power,
+backlight PWM, utility pin, GTC, the audio controller, the display power well and the PCH SSC `CLKOUT_DP`); clear and mask
+interrupts as above; save the registers the driver chooses; set `LCPLL_CTL` bit 21 (CD clock source Fclk) and poll bit 19 (Fclk
+selected, 1 us timeout); set bit 31 (PLL disable) and poll bit 30 (lock) to clear (1 ms, continue on timeout); set `D_COMP` bit 0
+(disable), wait 100 ns, poll bit 9 (RCOMP in progress) to clear (1 ms); set `LCPLL_CTL` bit 22 (display power-down allow). The
+disallow sequence reads `LCPLL_CTL`, clears bit 22 if set, and if bit 21 is set: `D_COMP` bit 8 (force) set and bit 0 cleared,
+`LCPLL_CTL` bit 31 cleared, poll bit 30 set (5 ms), clear bit 21, poll bit 19 clear (1 us); then restores the saved registers if
+power-down had been allowed, services the waking interrupt, and runs a full mode set if displays are wanted. So `PCH_PORT_HOTPLUG`
+for ports B to D is meant to stay effective through C8+; rewriting it afterwards, as Linux does, is harmless. Haswell is assumed
+to behave the same (Linux treats both alike; no Haswell display PRM could be read).
 
 ### 15.6 Thermal and reset
 
@@ -2577,34 +3364,64 @@ invalidation for FBC (the kernel performs the nuke when it is told about a front
 11. Watermarks for the platform (12.19); verify no FIFO underrun is reported in each mode.
 12. Power management: CxSR/LP watermarks, FBC (12.20), IPS (15.4), CDCLK changes (7.5), LCPLL off (15.5), power well gating (15.1).
 13. Suspend/resume (15.7) and GPU reset recovery on Gen2 to i965GM (14.1).
-14. Test: every output type on every platform the driver claims; mode changes on two pipes at once; hotplug during scan-out; long
+14. Older outputs where the platform has them: SDVO with its HDMI and TV extras (12.13 to 12.13.2), DVO chips on i830 to i865
+    (12.13.3), the TV encoder with load detection (12.13.4), the video overlay (5.3.1).
+15. Valleyview/Cherryview DSI panels: the VBT sequence interpreter, GPIO, I2C and PMIC elements, the PMIC/SoC/DCS backlight and the
+    generic packet FIFO (12.22.1 to 12.22.4).
+16. eDP extras: the DPCD backlight (12.17.1) and, on Haswell/Broadwell, PSR (12.23); DP MST on Haswell/Broadwell (12.24); HD audio
+    on every platform with HDMI or DP (12.25); the Cherryview CGM and sprite CSC (5.6).
+17. Test: every output type on every platform the driver claims; mode changes on two pipes at once; hotplug during scan-out; long
     sessions without underruns.
 
 ## 19. Open gaps
 
-Items marked "(unverified)" in this document:
+Every item below was searched for in Linux 7.4-rc7 (`drivers/gpu/drm/i915`, `drivers/gpu/drm/gma500`, `drivers/pinctrl`,
+`drivers/pwm`, `drivers/acpi/pmic`), igt-gpu-tools, xf86-video-intel (current and 2.9.1), Mesa and mesa-amber, and in the Intel
+PRMs listed in section 2 (965, G45, Sandy Bridge, Ivy Bridge, Broadwell, Cherryview; the Haswell, Valleyview, Ironlake and Gen2/Gen3
+volumes could not be obtained). Each entry says what is unknown, why it remains, and how to settle it.
 
-- Which Gen2/Gen3 parts accept the BGRA555 (XRGB1555) primary plane format; the reference defines the encoding but offers it on no
-  platform (section 5.2).
-- How many bits of the 16-bit timing register fields each platform implements (section 5.1).
-- How the pipe CSC pre/post offset registers encode negative values (section 5.6).
+Needs a hardware test (the reference behaviour is documented; only a run on the part can confirm the rest):
 
-Not covered or not transcribed:
+- **BGRA555 primary format (value 3 of `DSPCNTR` 29:26, Gen2/Gen3).** Linux defines the encoding but offers it on no platform;
+  igt and xf86-video-intel list no value 3; the i965 PRM marks it reserved on i965. No Gen2/Gen3 PRM was available. Section 5.2
+  says not to use it. Test: set format 3 on a Gen2 and a Gen3 part, scan out a surface with bit 15 varying, and look for alpha
+  or a corrupt image.
+- **Timing register widths on Gen3, Valleyview/Cherryview and Haswell (section 5.1).** The widths are now documented for i965, G4x,
+  Sandy Bridge, Ivy Bridge, Broadwell and the PCH transcoders; for these three the driver limits of section 5.1 are all that is
+  known (Haswell is assumed equal to Broadwell). Test: write all-ones into the timing registers and read them back.
+- **HDMI 12 bpc on Valleyview/Cherryview.** Linux refuses 12 bpc on every GMCH platform (`intel_hdmi_source_bpc_possible`); the
+  port colour-format field exists; no Valleyview display PRM was available. Test: 12 bpc with a 1.5x TMDS clock on a
+  12-bit-capable sink; check the picture and the sink's reported depth.
+- **Gen2 interrupt register width.** Linux uses 32-bit access to `GEN2_IIR`/`IMR`/`IER` on all GMCH parts; xf86-video-intel's i810
+  driver uses 16-bit accesses, but that is the i810, not the i830/i845, and no i830/i845 PRM was available. Test: write
+  `0xFFFFFFFF` to `IMR` on an i830/i845 and read it back.
+- **Hardware ELD buffer on Ironlake to Ivy Bridge and Valleyview/Cherryview (section 12.25).** The Broadwell procedure is now
+  documented from its PRM; for the older parts only the register fields are known (Linux uses its audio component instead, and
+  an OS can do the same, so a driver does not depend on this path). Test: write the ELD through `HDMIW_HDMIEDID` as on Broadwell
+  and read it back with the HD-audio "get ELD" verb.
+- **PSR workaround 0479 value.** Linux ORs the 100 us code into a field that already holds the 0 us code (writing 3); this
+  document follows the intended code 1; the Broadwell PRM and workaround volume do not list this workaround. Test: compare PSR
+  exit with TP2/TP3 time code 1 and code 3 on a Haswell/Broadwell eDP panel whose VBT gives zero wake-up times.
+- **No sequence in this document has been run on hardware for this project.** In particular every DVO chip sequence (12.13.3),
+  the TV encoder modes and load detection (12.13.4), SDVO TV and audio (12.13.1, 12.13.2), the overlay including computed filter
+  coefficients (5.3.1), the Valleyview/Cherryview DSI sequence interpreter, GPIO pads and PMIC/SoC/DCS backlights (12.22), the eDP
+  DPCD backlight (12.17.1), Haswell/Broadwell PSR and MST (12.23, 12.24), the audio programming (12.25) and the package C8
+  sequences (15.5) need a run on each platform.
 
-- The overlay register image, its filter coefficients, colour key and gamma registers (Gen2 to Gen4).
-- The Cherryview CGM colour block and the sprite plane CSC coefficient encodings (register addresses only, in the companion file).
-- TV encoder mode tables (NTSC, PAL, 480p, 576p, 720p, 1080i) and the TV DAC detection sequence (i915 to i965).
-- DVO encoder chips (SiI164, CH7xxx, TFP410, IVCH, NS2501) and their I2C programming.
-- SDVO: the meaning of the Gen3 phase select value 9, the full opcode argument layouts beyond the DTD, HDMI audio and TV over SDVO.
-- MIPI DSI on Valleyview/Cherryview: the VBT MIPI sequence block interpreter (element types, per-platform GPIO tables, DCS and I2C
-  elements), command-mode memory writes, and the PMIC-controlled panel power and backlight (section 12.22 covers the PLL, controller
-  programming and the enable/disable sequences).
-- DisplayPort MST (stream allocation, `DP_TP_CTL` MST mode, ACT handshake) on Haswell/Broadwell, PSR (panel self refresh) on Haswell
-  and Broadwell, the HD audio codec programming (ELD, N/CTS), HDCP.
-- The eDP AUX (DPCD) backlight interface.
-- HDMI 12 bpc on Valleyview/Cherryview (not offered by the reference driver).
-- Gen2 interrupt register width: the reference driver accesses `GEN2_IIR`/`IMR`/`IER` as 32-bit registers on every GMCH platform;
-  whether i830/i845 implement more than 16 bits is not stated by the sources.
-- Whether `PCH_PORT_HOTPLUG` keeps its configuration across Haswell/Broadwell package C8 (the reference re-programs it).
-- None of the sequences in this document has been tried on hardware for this project; they are transcribed from the reference driver
-  and must be checked on each platform.
+No public source:
+
+- **DSI SPI element (section 12.22.1).** Linux skips it; no available source (no Valleyview PRM could be obtained) describes the
+  SPI controller it drives. A VBT that contains SPI elements cannot be executed completely; the remaining elements still run.
+  Settling it needs a device whose VBT uses the element and its schematic.
+- **DSI command-mode frame transfer (section 12.22.4).** The register fields are documented, but the reference driver never uses
+  them and no Valleyview/Cherryview display PRM is available, so the sequence that refreshes a command-mode panel's frame memory
+  from the pipe is unknown. Settling it needs a command-mode DSI panel on a Valleyview/Cherryview device.
+- **HDCP on Haswell/Broadwell (section 12.26).** Linux enables HDCP only from Skylake, and the Broadwell PRM volumes that could be
+  read contain no HDCP registers. Whether the Skylake per-DDI HDCP registers and procedure apply is unknown. Settling it needs the
+  HDCP 1.4 procedure of the Skylake document run on DDI B with `HDCP_STATUS` and the sink's link verification values checked.
+
+Not needed by a driver:
+
+- **SDVO phase select (port bits 22:19).** Linux, igt and xf86-video-intel (current and 2.9.1) define a default of 6 and write 9 on
+  Gen3 and 0 on Gen4 and later, with no explanation; gma500 describes the similar `DPLL` load-pulse phase as a phase of the 10x
+  clock. A driver needs only the values the reference writes (section 12.13), not their meaning.

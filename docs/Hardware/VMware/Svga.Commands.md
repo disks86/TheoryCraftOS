@@ -2,7 +2,8 @@
 
 Companion to [Svga.md](Svga.md). Generated from the SVGA device headers in Mesa `src/gallium/drivers/svga/include/` (commit 3a97c266) and
 Linux `drivers/gpu/drm/vmwgfx/` (commit 21eda3ea). Offsets and sizes were computed by compiling the headers (the command bodies and most
-table structures are declared byte-packed), constants by evaluating them.
+table structures are declared byte-packed), constants by evaluating them. Descriptions that cite another source (the commented VMware
+headers, the SVGA SDK) were added by hand from the sources listed in [Svga.md](Svga.md) section 2.
 
 ## 1. 2D (FIFO) commands
 
@@ -15,11 +16,11 @@ from 1000 up is a 3D command with a length header.
 | 0 | SVGA_CMD_INVALID_CMD | - | 0 | Unused / dead id. |
 | 1 | SVGA_CMD_UPDATE | `SVGAFifoCmdUpdate` | 16 | Copy a rectangle of the legacy framebuffer / screen to the host display. |
 | 3 | SVGA_CMD_RECT_COPY | `SVGAFifoCmdRectCopy` | 24 | Legacy accelerated screen-to-screen copy (SVGA_CAP_RECT_COPY). |
-| 14 | SVGA_CMD_RECT_ROP_COPY | `SVGAFifoCmdRectRopCopy` | 28 | Legacy copy with raster op (obsolete) (unverified). |
-| 19 | SVGA_CMD_DEFINE_CURSOR | `SVGAFifoCmdDefineCursor` | 28 | Define a colour cursor: AND mask then XOR mask follow (mask layout unverified). |
+| 14 | SVGA_CMD_RECT_ROP_COPY | `SVGAFifoCmdRectRopCopy` | 28 | Framebuffer-to-framebuffer copy as RECT_COPY; `rop` must be SVGA_ROP_COPY (3); kept for compatibility only (SVGA_CAP_RECT_COPY; VMware `svga_reg.h` (2021)). |
+| 19 | SVGA_CMD_DEFINE_CURSOR | `SVGAFifoCmdDefineCursor` | 28 | AND/XOR cursor (SVGA_CAP_CURSOR): AND mask then XOR mask follow; each mask depth is 1 or BITS_PER_PIXEL; every scanline is padded to 32 bits; `id` must be 0 (VMware `svga_reg.h` (2021)). |
 | 22 | SVGA_CMD_DEFINE_ALPHA_CURSOR | `SVGAFifoCmdDefineAlphaCursor` | 20 | Define a 32-bit premultiplied ARGB cursor: width*height uint32 pixels follow. |
 | 25 | SVGA_CMD_UPDATE_VERBOSE | `SVGAFifoCmdUpdateVerbose` | 20 | UPDATE with a reason code (debugging). |
-| 29 | SVGA_CMD_FRONT_ROP_FILL | `SVGAFifoCmdFrontRopFill` | 24 | Legacy fill with raster op (obsolete) (unverified). |
+| 29 | SVGA_CMD_FRONT_ROP_FILL | `SVGAFifoCmdFrontRopFill` | 24 | Hint (FIFO flag ACCELFRONT) that the guest has filled a framebuffer rectangle with one colour (in framebuffer format); `rop` must be SVGA_ROP_COPY (VMware `svga_reg.h` (2021)). |
 | 30 | SVGA_CMD_FENCE | `SVGAFifoCmdFence` | 4 | Fence: when the device passes it, SVGA_FIFO_FENCE / SVGA_REG_FENCE becomes `fence` and SVGA_IRQFLAG_ANY_FENCE is raised. |
 | 33 | SVGA_CMD_ESCAPE | `SVGAFifoCmdEscape` | 8 | Vendor escape: `size` bytes of payload in namespace `nsid` follow. |
 | 34 | SVGA_CMD_DEFINE_SCREEN | `SVGAFifoCmdDefineScreen` | 44 | Create or reconfigure a screen object. |
@@ -34,7 +35,7 @@ from 1000 up is a 3D command with a length header.
 | 43 | SVGA_CMD_DEAD | - | 0 | Unused / dead id. |
 | 44 | SVGA_CMD_DEAD_2 | - | 0 | Unused / dead id. |
 | 45 | SVGA_CMD_NOP | - | 0 | No operation (no body). |
-| 46 | SVGA_CMD_NOP_ERROR | - | 0 | No operation that the device reports as an error (testing) (unverified). |
+| 46 | SVGA_CMD_NOP_ERROR | - | 0 | No body. Named in every header but never described; by its name a no-op that completes with an error (Svga.md 12.2). |
 
 SVGA_REMAP_GMR2 flags:
 
@@ -303,7 +304,7 @@ device has guest-backed objects, `GB` = rejected unless it has them, `-` = absen
 | 1055 | SVGA_3D_CMD_SETVIEWPORT | `SVGA3dCmdSetViewport` | 20 |  | user |
 | 1056 | SVGA_3D_CMD_SETCLIPPLANE | `SVGA3dCmdSetClipPlane` | 24 |  | user |
 | 1057 | SVGA_3D_CMD_CLEAR | `SVGA3dCmdClear` | 20 | SVGA3dRect[] clear rectangles | user |
-| 1058 | SVGA_3D_CMD_PRESENT | `SVGA3dCmdPresent` | 4 | SVGA3dCopyRect[] (unverified: no current driver emits it) | kernel |
+| 1058 | SVGA_3D_CMD_PRESENT | `SVGA3dCmdPresent` | 4 | SVGA3dCopyRect[]: copy rectangles of surface `sid` to the legacy screen (SVGA SDK `svga3d.c`; Svga.md 11.2) | kernel |
 | 1059 | SVGA_3D_CMD_SHADER_DEFINE | `SVGA3dCmdDefineShader` | 12 | SM 2/3 shader token stream (uint32 tokens) | user |
 | 1060 | SVGA_3D_CMD_SHADER_DESTROY | `SVGA3dCmdDestroyShader` | 12 |  | user |
 | 1061 | SVGA_3D_CMD_SET_SHADER | `SVGA3dCmdSetShader` | 12 |  | user |
@@ -463,7 +464,7 @@ device has guest-backed objects, `GB` = rejected unless it has them, `-` = absen
 | 1215 | SVGA_3D_CMD_DX_PRED_TRANSFER_FROM_BUFFER | `SVGA3dCmdDXPredTransferFromBuffer` | 48 |  | - |
 | 1216 | SVGA_3D_CMD_DX_MOB_FENCE_64 | `SVGA3dCmdDXMobFence64` | 16 |  | - |
 | 1217 | SVGA_3D_CMD_DX_BIND_ALL_SHADER | `SVGA3dCmdDXBindAllShader` | 8 |  | - |
-| 1218 | SVGA_3D_CMD_DX_HINT | `SVGA3dCmdDXHint` | 4 | hint payload (unverified) | - |
+| 1218 | SVGA_3D_CMD_DX_HINT | `SVGA3dCmdDXHint` | 4 | payload by hintId: none (0), SVGAObjectRef (1, 2), SVGACObjectRef (3, 4) (VMware `svga3d_dx.h` (2021); Svga.md 11.3) | - |
 | 1219 | SVGA_3D_CMD_DX_BUFFER_UPDATE | `SVGA3dCmdDXBufferUpdate` | 12 |  | - |
 | 1220 | SVGA_3D_CMD_DX_SET_VS_CONSTANT_BUFFER_OFFSET | `SVGA3dCmdDXSetVSConstantBufferOffset` | 8 |  | user, GB |
 | 1221 | SVGA_3D_CMD_DX_SET_PS_CONSTANT_BUFFER_OFFSET | `SVGA3dCmdDXSetPSConstantBufferOffset` | 8 |  | user, GB |
@@ -510,14 +511,14 @@ device has guest-backed objects, `GB` = rejected unless it has them, `-` = absen
 | 1262 | SVGA_3D_CMD_LOGICOPS_COLORFILL | `SVGA3dCmdLogicOpsColorFill` | 20 |  | - |
 | 1263 | SVGA_3D_CMD_LOGICOPS_ALPHABLEND | `SVGA3dCmdLogicOpsAlphaBlend` | 104 |  | - |
 | 1264 | SVGA_3D_CMD_LOGICOPS_CLEARTYPEBLEND | `SVGA3dCmdLogicOpsClearTypeBlend` | 68 |  | - |
-| 1265 | SVGA_3D_CMD_DX_COPY_COTABLE_INTO_MOB | `SVGA3dCmdDXCopyCOTableIntoMob` | 12 |  | - |
-| 1266 | SVGA_3D_CMD_UPDATE_GB_SCREENTARGET_V2 | `SVGA3dCmdUpdateGBScreenTarget_v2` | 24 |  | - |
+| 1265 | SVGA_3D_CMD_DX_COPY_COTABLE_INTO_MOB | `SVGA3dCmdDXCopyCOTableIntoMob` | 12 | mainline headers only; id 1265 is RESERVED2_1 in the VMware 2021 header (Svga.md 10.5) | - |
+| 1266 | SVGA_3D_CMD_UPDATE_GB_SCREENTARGET_V2 | `SVGA3dCmdUpdateGBScreenTarget_v2` | 24 | mainline headers only; id 1266 is RESERVED2_2 in the VMware 2021 header | - |
 | 1267 | SVGA_3D_CMD_DEFINE_GB_SURFACE_V4 | `SVGA3dCmdDefineGBSurface_v4` | 56 |  | rejected, GB |
 | 1268 | SVGA_3D_CMD_DX_SET_CS_UA_VIEWS | `SVGA3dCmdDXSetCSUAViews` | 4 | SVGA3dUAViewId[] | user, GB |
 | 1269 | SVGA_3D_CMD_DX_SET_MIN_LOD | `SVGA3dCmdDXSetMinLOD` | 8 |  | - |
 | 1272 | SVGA_3D_CMD_DX_DEFINE_DEPTHSTENCIL_VIEW_V2 | `SVGA3dCmdDXDefineDepthStencilView_v2` | 32 |  | user, GB |
 | 1273 | SVGA_3D_CMD_DX_DEFINE_STREAMOUTPUT_WITH_MOB | `SVGA3dCmdDXDefineStreamOutputWithMob` | 32 |  | user, GB |
-| 1274 | SVGA_3D_CMD_DX_SET_SHADER_IFACE | `SVGA3dCmdDXSetShaderIface` | 20 | SVGA3dIfaceData[] (unverified) | - |
+| 1274 | SVGA_3D_CMD_DX_SET_SHADER_IFACE | `SVGA3dCmdDXSetShaderIface` | 20 | none: the 20-byte body ends with one SVGA3dIfaceData (VMware `svga3d_dx.h` (2021)); behaviour undescribed (Svga.md 19) | - |
 | 1275 | SVGA_3D_CMD_DX_BIND_STREAMOUTPUT | `SVGA3dCmdDXBindStreamOutput` | 16 |  | user, GB |
 | 1276 | SVGA_3D_CMD_SURFACE_STRETCHBLT_NON_MS_TO_MS | `SVGA3dCmdSurfaceStretchBltNonMSToMS` | 72 |  | - |
 | 1277 | SVGA_3D_CMD_DX_BIND_SHADER_IFACE | `SVGA3dCmdDXBindShaderIface` | 12 |  | - |

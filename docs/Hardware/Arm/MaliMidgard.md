@@ -22,8 +22,11 @@ Companion files (generated tables):
   positions, for v4 and v5.
 - [MaliMidgard.Formats.md](MaliMidgard.Formats.md): the 22-bit pixel format word, the format/swizzle per API format and which uses
   (vertex, texture, render target, depth) each supports, and the blendable render-target formats.
-- [MaliMidgard.Counters.md](MaliMidgard.Counters.md): the performance-counter names and their positions inside each counter block
-  for the T720, T760, T820/T830 and T860/T880 layouts.
+- [MaliMidgard.Counters.md](MaliMidgard.Counters.md): the performance-counter dump format (block order on v4 and v5, block
+  header, enable-mask granularity) and the counter names and positions inside each block for every Midgard product (T600, T620,
+  T720, T760, T820, T830, T860, T880), with Arm's and Mesa's names side by side.
+- [MaliMidgard.Errata.md](MaliMidgard.Errata.md): Arm's own revision table (every known GPU_ID of every Midgard product), the
+  issues listed for each revision and the feature flags per product, from Arm's kernel driver.
 
 ## 1. Scope and identification
 
@@ -73,6 +76,14 @@ revision equals GPU_ID[15:0] wins at once; otherwise every entry whose stored re
 cleared becomes the candidate, the last such entry winning. An entry stored with a non-zero status (T600 r0p0_15dev0, 0x0001) can
 therefore only match exactly. If no entry matches, only the common and base sets apply. A product id that is not in the table is
 not a Midgard part: refuse to bind.
+
+That is the rule of the mainline Linux driver. Arm's own driver (kbase r18p0, 2.) instead requires an exact match of the whole
+32-bit GPU_ID against its revision table and refuses a Midgard part whose revision is not listed; it knows 34 revisions, listed
+with their issue sets in [MaliMidgard.Errata.md](MaliMidgard.Errata.md). The two tables disagree on one entry: Arm's table
+gives T760 r0p1_50rel0 status 9 (GPU_ID 0x07500019), while mainline stores it with status 0, the same value as r0p1, so in
+mainline only a T760 r0p1 with a non-zero status that has no exact entry reaches it. Arm's T760 r0p0 to r0p3 parts all carry
+status 1. A new driver should match exactly against Arm's table first and fall back to the mainline rule for unknown
+revisions.
 
 Product ids with any bit of 0xF000 set belong to Bifrost and later (their architecture is in bits [15:12]); for those, compare
 only the bits in 0xF00F. All Midgard ids have [15:12] = 0, so this never applies here, but a driver that shares code with Bifrost
@@ -128,6 +139,36 @@ Mesa (commit 3a97c266, 27.0.0-devel):
 - `src/panfrost/compiler/midgard/midgard_quirks.h`: shader-compiler quirks per product id.
 - `src/panfrost/perf/database/hardwarelayout/Mali-T720.xml`, `Mali-T760.xml`, `Mali-T830.xml`, `Mali-T880.xml`, `meson.build`,
   `lib/kmod/panfrost_kmod.c`: performance-counter names and block layout (source of the Counters companion).
+- `include/drm-uapi/drm_fourcc.h`: AFBC modifier bits (solid colour, split, wide blocks).
+
+Linux device trees (same commit): `arch/arm/boot/dts/samsung/exynos5250.dtsi`, `exynos5420.dtsi`,
+`arch/arm/boot/dts/rockchip/rk3288.dtsi`, `arch/arm64/boot/dts/arm/juno-base.dtsi`, `arch/arm64/boot/dts/exynos/exynos5433.dtsi`,
+`exynos7.dtsi`, `exynos7870.dtsi`, `arch/arm64/boot/dts/amlogic/meson-gxm.dtsi`, `arch/arm64/boot/dts/allwinner/sun50i-h6.dtsi`,
+`arch/arm64/boot/dts/rockchip/rk3399-base.dtsi`: the interrupt wiring of every Midgard integration in mainline (section 4).
+
+Arm's own kernel driver for Midgard, "kbase", release r18p0-01rel0, as shipped in the Rockchip vendor kernel
+(`rockchip-linux/drivers/gpu/arm/midgard`). Facts taken from it are marked "kbase" where they appear:
+
+- `mali_midg_regmap.h`: register offsets and fields that panfrost does not define (TEXTURE_FEATURES, JSn_FEATURES, GPU_STATUS,
+  JOB_IRQ_JS_STATE, JOB_IRQ_THROTTLE, JS_XAFFINITY(_NEXT), AS_TRANSTAB modes, AS_MEMATTR values, L2_MMU_CONFIG, PRFCNT modes).
+- `mali_kbase_gpuprops.c`, `mali_kbase_gpuprops_types.h`: decoding of L2_FEATURES, TILER_FEATURES, MEM_FEATURES, THREAD_FEATURES,
+  core groups, the 24-bit program counter.
+- `mali_kbase_hw.c`, `mali_base_hwconfig_issues.h`, `mali_base_hwconfig_features.h`, `mali_kbase_gpu_id.h`: revision table,
+  issue and feature sets (source of the Errata companion).
+- `backend/gpu/mali_kbase_pm_driver.c`, `mali_kbase_config_defaults.h`: reset, quirk registers, bus limits, timeouts.
+- `backend/gpu/mali_kbase_jm_hw.c`, `mali_kbase_jm_rb.c`, `mali_kbase_js_affinity.c`, `mali_kbase_js_backend.c`: job slots,
+  interrupt counting, core-group affinity, stop and reset paths and their errata workarounds.
+- `backend/gpu/mali_kbase_mmu_hw_direct.c`, `mali_kbase_mmu.c`, `mali_kbase_mmu_mode_lpae.c`: address-space commands, fault
+  handling, LPAE entries.
+- `mali_kbase_core_linux.c`, `mali_kbase_mem.c`, `mali_kbase_mem.h`: GPU address placement, shader-code alignment, VA width.
+- `mali_kbase_replay.c`: the tiler-context fields and the job rewriting used for errata 11020 and 11024.
+- `mali_kbase_vinstr.c`, `mali_kbase_gator_api.c`, `mali_kbase_gator_hwcnt_names.h`: performance-counter dump layout and counter
+  names (Counters companion).
+- `platform/rk/mali_kbase_config_rk.c`: the Rockchip power-up order.
+
+Arm kbase for Bifrost from the same tree (`rockchip-linux/drivers/gpu/arm/bifrost`: `hw_access/mali_kbase_hw_access_regmap.h`,
+`hw_access/regmap/mali_kbase_regmap_jm_macros.h`, `hwcnt/mali_kbase_hwcnt_gpu.c`): the same registers under their later names, used where the Midgard release says nothing (GPU_STATUS
+bits 6 and 8, the performance-counter enable granularity).
 
 ## 3. Hardware overview
 
@@ -168,10 +209,11 @@ used by the reference driver on Midgard.
 - **MMIO**: one region, the first memory resource of the device-tree node. All registers lie below 0x4000; 16 KiB is enough (the
   per-AS block for AS 7 ends at 0x25FF, the per-slot block for slot 2 at 0x197F, the implementation registers at 0x0F0F).
 - **Interrupts**: three lines, named in the device tree "job", "mmu" and "gpu". Each stays asserted while its STATUS register
-  (RAWSTAT AND MASK) is non-zero (level behaviour; the trigger type comes from the device tree, unverified for the GPU side).
-  The reference requests all three as shareable lines, so a handler must return "not mine" when its block's STATUS reads 0, and
-  must also ignore its line while the GPU is suspended (registers may not be readable then). Whether any SoC actually wires
-  them together is unverified.
+  (RAWSTAT AND MASK) is non-zero. Every Midgard node in the mainline device trees (Exynos 5250, 5420, 5433, 7 and 7870, RK3288,
+  RK3399, Juno, Meson GXM, Allwinner H6) wires the three as separate GIC SPIs with trigger type level-high, and none shares a
+  line with another device or with each other. The panfrost and kbase drivers both request the lines as shareable, so a handler
+  must return "not mine" when its block's STATUS reads 0, and must also ignore its line while the GPU is suspended (registers may
+  not be readable then).
 - **Clocks**: the core clock (the first, unnamed clock of the node), and optionally "bus" and "bus_ace" (both are simply enabled
   with the core clock). Frequency scaling acts on the core clock.
 - **Regulators**: "mali" (GPU supply) for every Midgard compatible. (The two-supply "mali" + "sram" and multi-domain MediaTek
@@ -219,15 +261,16 @@ bit 0 (ACE-Lite only), no flush reduction, no TLS-allocation limit (use THREAD_M
 
 | Register | Decoding |
 |---|---|
-| L2_FEATURES (0x004) | External bus width in bits = 1 << bits [27:24] |
-| TILER_FEATURES (0x00C) | Bin size = 1 << bits [4:0] bytes; maximum hierarchy levels = bits [11:8] |
-| MEM_FEATURES (0x010) | L2 slices = bits [11:8] + 1; bit 0 = core groups coherent through L2 |
+| L2_FEATURES (0x004) | Line size = 1 << bits [7:0] bytes, associativity = bits [15:8], cache size = 1 << bits [23:16] bytes, external bus width = 1 << bits [31:24] bits (kbase; Mesa reads the bus width from [27:24]) |
+| TILER_FEATURES (0x00C) | Bin size = 1 << bits [5:0] bytes (kbase; Mesa masks [4:0]); maximum hierarchy levels = bits [11:8] |
+| MEM_FEATURES (0x010) | L2 slices = bits [11:8] + 1 (T760 and later; earlier parts read 0); bit 0 (kbase GROUPS_L2_COHERENT) = the cores of one L2 slice are coherent through it, otherwise each core is coherent only with itself (15.1) |
 | MMU_FEATURES (0x014) | VA bits = bits [7:0]; PA bits = bits [15:8] |
 | THREAD_MAX_THREADS (0x0A0) | Threads per core; 0 means 256 |
 | THREAD_MAX_WORKGROUP_SIZE (0x0A4) | Largest workgroup; 0 means the threads-per-core value above |
 | THREAD_MAX_BARRIER_SIZE (0x0A8) | Largest barrier group |
-| THREAD_FEATURES (0x0AC) | Work registers per core = bits [15:0] (0 means 4 x max threads); max tasks per core = bits [31:24] (0 means 1) |
-| TEXTURE_FEATURES_0 (0x0B0) | Bit n = compressed Format enum value n supported (ETC2, BC, ASTC) |
+| THREAD_FEATURES (0x0AC) | kbase: work registers per core = bits [15:0] (0 means 1024), max tasks per core = bits [23:16] (0 means 4), thread-group split = bits [29:24] (0 means 10), implementation technology = bits [31:30] (1 silicon, 2 FPGA, 3 software model). Mesa instead reads tasks per core from bits [31:24] (the later CSF layout) and treats 0 as 1, and when bits [15:0] read 0 it assumes 4 x THREAD_MAX_THREADS registers per core on v4/v5. Follow kbase, whose layout is the job-manager one |
+| TEXTURE_FEATURES_0..2 (0x0B0-0x0B8) | Bit n of register k = Format enum value 32k + n can be sampled (kbase); Mesa uses register 0 to gate the compressed formats (ETC2, BC, ASTC). TEXTURE_FEATURES_3 is a Bifrost register (texture orders) that the Midgard kbase does not read |
+| JSn_FEATURES (0x0C0 + 4n) | Bit t set = slot n accepts job type t (1 null, 2 write value, 3 cache flush, 4 compute, 5 vertex, 6 geometry, 7 tiler, 8 fused, 9 fragment; kbase) |
 | SHADER_PRESENT (0x100) | Core count = popcount; core-id range = index of the highest set bit + 1 |
 | L2_PRESENT (0x120) | Number of core groups = popcount |
 
@@ -237,12 +280,14 @@ count up to a power of two, at least 4). Threads per core = min(THREAD_MAX_THREA
 ## 6. Access patterns
 
 - **Direct MMIO only.** Every register is reached with a plain aligned 32-bit load or store; there are no index/data pairs, no
-  mailbox and no firmware in between. Byte or 16-bit accesses are not supported (unverified: never used by any reference).
+  mailbox and no firmware in between. Both panfrost and Arm's kbase use only 32-bit accesses; no source describes what a byte or
+  16-bit access does, so never issue one (section 19).
 - **Powered state.** The register window is readable as soon as the clocks, regulators and power domains are on and the resets are
   deasserted. The shader cores, tiler and L2 power up separately through the power controller (section 7); jobs and MMU commands
   need the L2 powered (MMU commands are only issued while the device is runtime-active).
-- **64-bit registers.** Counters and addresses are split in LO/HI halves. Write LO then HI for addresses; the order is not known to
-  matter (unverified). For the free-running CYCLE_COUNT and TIMESTAMP read HI, then LO, then HI again, and repeat if the two HI reads
+- **64-bit registers.** Counters and addresses are split in LO/HI halves. Write LO then HI for addresses, as panfrost and kbase both
+  do (the halves only take effect at the following command write: START, UPDATE, PRFCNT_SAMPLE); no source says whether the
+  other order would work. For the free-running CYCLE_COUNT and TIMESTAMP read HI, then LO, then HI again, and repeat if the two HI reads
   differ.
 - **Interrupt acknowledge.** Write the bits to clear into the block's CLEAR register; RAWSTAT shows unmasked state, STATUS shows
   RAWSTAT AND MASK. Writing a 0 bit has no effect.
@@ -274,8 +319,10 @@ count up to a power of two, at least 4). Threads per core = min(THREAD_MAX_THREA
 Bring-up order for one device:
 
 1. Attach and enable the power domains, deassert the resets, enable the core clock and the optional "bus" and "bus_ace" clocks,
-   set up the operating points, then enable the "mali" (and if present "sram") regulators. This is the reference order; the
-   hardware requirement on the order is unverified.
+   set up the operating points, then enable the "mali" (and if present "sram") regulators. This is the panfrost order. Arm's
+   Rockchip platform code (kbase `platform/rk/mali_kbase_config_rk.c`) instead enables the clock, then the regulator, and only
+   then the power domain (through runtime power management), and notes that the GPU supply must be on before the power domain.
+   Both orders work on their boards; the order the GPU itself requires is not documented beyond "supply before domain".
 2. Map the register window.
 3. **Soft reset** the GPU:
    1. Write GPU_IRQ_MASK = 0.
@@ -284,6 +331,9 @@ Bring-up order for one device:
    4. Poll GPU_IRQ_RAWSTAT bit 8 (10 us step, 10 ms limit).
    5. If it did not set: write GPU_COMMAND = 0x02 (HARD_RESET) and poll bit 8 again (100 us step, 10 ms). If that also fails, the
       device is unusable.
+   (kbase does the same with the interrupt instead of polling: it unmasks only RESET_COMPLETED, waits up to 500 ms for the
+   interrupt, and if RAWSTAT bit 8 is set but no interrupt arrived it stops with "interrupt not reaching the CPU", a useful
+   check of the interrupt wiring; only if bit 8 is clear does it fall back to HARD_RESET, again with 500 ms.)
    6. Write GPU_IRQ_CLEAR = 0x00030781 (every GPU interrupt bit).
    7. Write GPU_IRQ_MASK = 0x00030081: GPU_FAULT (bit 0), MULTIPLE_GPU_FAULTS (bit 7), PRFCNT_SAMPLE_COMPLETED (bit 16) and
       CLEAN_CACHES_COMPLETED (bit 17). Reset and power-change interrupts are polled, not taken.
@@ -299,6 +349,10 @@ Bring-up order for one device:
    1. SHADER_CONFIG: build the value from the errata; write it only if it is non-zero.
    2. TILER_CONFIG: read it, set bit 0 if erratum T76X_3953 applies, write it back (always written).
    3. JM_CONFIG: on T860/T880 with GPU_ID[15:0] >= 0x2000, write 0x000001F8; otherwise leave it.
+   (kbase writes all four registers after every reset: SHADER_CONFIG and JM_CONFIG with the value it read when no rule applies,
+   and L2_MMU_CONFIG with its two AXI ID limit fields set to the platform's limits, 0 = no limit by default, and
+   ALLOW_SNOOP_DISPARITY when the GPU is fully ACE coherent. The result equals panfrost's except where a platform sets a bus
+   limit; see the Registers companion.)
    4. Last, on the Amlogic Meson GXM integration (T820, `amlogic,meson-gxm-mali`): write PWR_KEY = 0x2968A819, then
       PWR_OVERRIDE1 = 0x00200FFF (bits [11:0] and bit 21 set; the bits are undocumented).
 8. **Power up**, in this order (each write is to the _LO half; Midgard has at most 16 cores):
@@ -323,7 +377,8 @@ Midgard runs no firmware. The job manager, MMU and power controller are fixed-fu
 
 ### 9.1 Address spaces
 
-The GPU has up to eight address spaces (bit n of AS_PRESENT set = AS n exists; the count per part is unverified). Each job chain
+The GPU has up to eight address spaces (bit n of AS_PRESENT set = AS n exists; no source lists the count per part, read it).
+Each job chain
 names its AS in JS_CONFIG bits [3:0]; performance-counter dumps name theirs in PRFCNT_CONFIG bits [7:4]. A driver gives each GPU
 context (process) its own page table and binds it to a free AS when the context submits work:
 
@@ -338,7 +393,12 @@ context (process) its own page table and binds it to a free AS when the context 
 
 The reference kernel (not user space) chooses every buffer's GPU address, from the range 32 MiB (0x0200_0000) to 4 GiB
 (0x1_0000_0000), keeping the low 32 MiB unmapped so that small null-pointer offsets fault. MMU_FEATURES[7:0] gives the largest
-usable VA width (the value per part is unverified); the page-table walker always uses four levels whatever that width is.
+usable VA width; the page-table walker always uses four levels whatever that width is. No source lists the value per part.
+Arm's kbase marks T720, T820 and T830 with the feature "33BIT_VA" and limits the GPU address range of a 64-bit process to 33 bits (8 GiB) on
+them, while on the other parts it requires MMU_FEATURES[7:0] to cover the CPU's whole user address width (39 or more bits on
+64-bit kernels), refusing the context otherwise; a 32-bit process always gets 32 bits plus its 16 MiB executable zone
+(`mali_kbase_mem.c`). The 32 MiB to 4 GiB range above fits every
+part.
 
 ### 9.2 Page-table format (Mali LPAE)
 
@@ -348,8 +408,9 @@ here.
 - 4 KiB granule, 64-bit entries, 512 entries per table, always four levels (level 0 to level 3) whatever the VA size. Level 0 is
   indexed by VA[47:39], level 1 by VA[38:30], level 2 by VA[29:21], level 3 by VA[20:12].
 - Input addresses up to 48 bits, output addresses up to 40 bits.
-- Page sizes: 4 KiB (level-3 leaf), 2 MiB (level-2 block). The reference uses only these two; 1 GiB blocks at level 1 are
-  possible in the format but not used (unverified).
+- Page sizes: 4 KiB (level-3 leaf), 2 MiB (level-2 block). Panfrost uses these two; Arm's kbase maps only 4 KiB pages at level
+  3 and never writes a block entry. A 1 GiB block at level 1 fits the format, but no driver writes one and no source says the
+  walker accepts it, so do not use it.
 
 Entry layout:
 
@@ -361,7 +422,7 @@ Entry layout:
 | 6 | ignored | Read permission (1 = readable) |
 | 7 | ignored | Write permission (1 = writable) |
 | [9:8] | ignored | Shareability: always 0b10 (outer shareable, meaning "outside the GPU") |
-| 10 | ignored | Access flag: not used by Mali LPAE, leave 0 |
+| 10 | ignored | Access flag: panfrost leaves it 0; kbase defines the bit (its Bifrost AArch64 mode uses it) but does not set it in LPAE mode either |
 | 11 | ignored | 0 (the reference sets the non-global bit only in other formats) |
 | [39:12] | Next-level table physical address | Output physical address (bits [20:12] zero for a 2 MiB block) |
 | [52:40] | 0 | 0 |
@@ -384,7 +445,10 @@ For an AS in table mode:
 - AS_TRANSTAB = level-0 table physical address OR 0x4 (READ_INNER) OR 0x3 (ADRMODE = table), plus 0x10 (SHARE_OUTER) when walks
   are coherent. The table must be 4 KiB aligned.
 - AS_MEMATTR = 0x0000_0000_0088_8D88: entry 0 = 0x88 (implementation-defined policy, used as "non-cacheable"), entry 1 = 0x8D
-  (write-allocate cacheable), entry 2 = 0x88 (device; never needed by a GPU driver).
+  (write-allocate cacheable), entry 2 = 0x88 (device; never needed by a GPU driver). This is mainline's value. Arm's kbase
+  programs 0x0000_008D_884D_4F48 instead (entries 0x48 implementation defined, 0x4F force cache all, 0x4D write-allocate,
+  0x88 and 0x8D their outer forms) and maps ordinary memory with entry 2 (0x4D), or entry 4 (0x8D) for memory shared coherently
+  over ACE (Registers companion, AS_MEMATTR). Both work on the same parts; follow mainline.
 - AS_LOCKADDR: base of a region aligned to its size, OR (log2(size) - 1) in bits [5:0]; the smallest region is 32 KiB.
 
 ### 9.4 Address-space commands
@@ -405,11 +469,12 @@ Sequences built from it:
 - **Enable an AS** (bind a page table):
   1. FLUSH_MEM (0x5) over the whole address range (lock region covering 0 to 2^64) so nothing of the previous context stays
      cached.
-  2. Write AS_TRANSTAB_LO/HI and AS_MEMATTR_LO/HI. The reference also writes AS_TRANSCFG = 0 (legacy mode), which only exists on
-     Bifrost; on Midgard the write is harmless but unnecessary (unverified whether the offset is decoded).
+  2. Write AS_TRANSTAB_LO/HI and AS_MEMATTR_LO/HI. Panfrost also writes AS_TRANSCFG = 0 (legacy mode), which only exists on
+     parts with the AArch64 MMU feature; Arm's kbase writes AS_TRANSCFG only on such parts, never on Midgard. Skip the write.
   3. Write AS_COMMAND = 0x1 (UPDATE) and wait for AS_STATUS bit 0 to clear.
 - **Disable an AS**: FLUSH_MEM over the whole range, then AS_TRANSTAB = 0, AS_MEMATTR = 0 (and the Bifrost TRANSCFG = 1,
-  unmapped), then UPDATE.
+  unmapped), then UPDATE. TRANSTAB = 0 selects ADRMODE 0, "unmapped", in which every access faults; kbase disables an AS the
+  same way (it writes only the mode bits).
 - **After changing page-table entries** of a bound AS (map or unmap), issue FLUSH_PT (0x4) over the changed VA range, so the L2 is
   flushed and the TLB entries of that range are dropped. Skip it while the GPU is powered off (the AS is reprogrammed on power-up).
   On T600 the same command value 4 is documented as FLUSH; it behaves the same way for this purpose.
@@ -438,15 +503,24 @@ Any other fault, or a fault outside a growable buffer, is fatal for that address
   on a 4 GiB boundary (the page at a multiple of 4 GiB is skipped), it must not end exactly at one (the allocator stops the
   usable range one page earlier), and it must not cross one.
   If the next 4 GiB boundary is 16 MiB or less after the candidate start, the buffer is moved to start one page past that
-  boundary. The hardware reason (presumably the shader program counter or instruction prefetch not carrying into the upper 32
-  address bits) is unverified; follow the rules for every executable buffer, blend shaders included.
+  boundary. Follow the rules for every executable buffer, blend shaders included.
+  Arm's kbase is stricter: it reports the shader program counter as 24 bits wide (`KBASE_GPU_PC_SIZE_LOG2`,
+  `mali_kbase_gpuprops_types.h`) and places every executable buffer whose GPU address equals its CPU address at an address
+  aligned to 2^24 = 16 MiB (`mali_kbase_core_linux.c`, the shared-address allocator); if that start, or the end, falls on a
+  4 GiB boundary it moves the buffer down by another 16 MiB. Executable buffers must be GPU read-only and cannot grow on
+  fault (`mali_kbase_mem.c`). 32-bit processes get a dedicated 16 MiB executable zone at 0x1_0100_0000 to 0x1_01FF_FFFF
+  (`mali_kbase_mem.h`). The link between the 24-bit program counter and the 16 MiB alignment is kbase's; that a shader
+  buffer larger than 16 MiB would then fail is an inference no source states (unverified). A new driver should apply
+  kbase's placement (16 MiB alignment, no 4 GiB boundary at either end), which satisfies mainline's rule as well.
+  Why the 4 GiB boundary itself must be avoided at the start and end is not stated.
 - **Workgroup-local storage** (WLS) must be 4 KiB aligned and must not cross a 4 GiB boundary (its upper 32 address bits are
   constant across the region).
 - **Descriptors**: job descriptors, renderer state, framebuffer descriptors and render targets are 64-byte aligned; texture
   descriptors 64 bytes; attribute buffer records 32 bytes; attribute records 8 bytes; samplers 32 bytes; uniform buffer records 8
   bytes; viewport 32 bytes (alignments from the Descriptors companion).
 - **Polygon list** and **tiler heap**: see 10.6.
-- **Surfaces**: base 64-byte aligned (AFBC: header 64-byte aligned on v5), see 11.6.
+- **Surfaces**: base 64-byte aligned when the driver chooses it (AFBC: header 64-byte aligned on v5), see 11.6; for imported
+  linear and u-interleaved surfaces Mesa requires only the format alignment (9.7).
 
 ### 9.7 Surface layouts
 
@@ -457,11 +531,17 @@ Midgard reads and writes three layouts. The layout of a surface is given by the 
 |---|---|---|---|
 | Linear | 2 | 2 | Any; row stride free (aligned as below) |
 | U-interleaved 16x16 tiles | 0 | 1 | Textures, render targets, depth/stencil |
-| Tiled linear | 1 | n/a | Not used by the reference (unverified meaning) |
+| Tiled linear | 1 | n/a | Named in the Block Format enum only; no driver writes it and no source describes its layout (section 19) |
 | AFBC (v5 only) | 3 | 12 | Compressed textures and render targets |
 
-**Linear**: pixel (x, y) at `base + y * row_stride + x * bytes_per_pixel`. The row stride must be a multiple of 64 bytes for
-render targets (unverified for sampling-only surfaces; the reference always aligns to 64).
+**Linear**: pixel (x, y) at `base + y * row_stride + x * bytes_per_pixel`. When Mesa chooses the layout it rounds the row
+stride and the level offset up to a multiple of 64 bytes, which its comment gives as a cache-line performance choice. For an
+imported (externally laid out) linear or u-interleaved surface, which it both samples and renders to, Mesa requires only that
+the row stride and the base offset be multiples of the format's alignment on v4/v5 (`pan_layout.h`
+`pan_linear_or_tiled_row_align_req`, `pan_mod.c`): the component size when every component has the same power-of-two size
+of 8 bits or more, otherwise the pixel size rounded up to a power of two, the block size for compressed formats, and the
+plane's block size for planar formats; and the stride must cover the width. Use 64 bytes for surfaces the driver lays out
+itself.
 
 **U-interleaved** (DRM modifier ARM_16X16_BLOCK_U_INTERLEAVED): the surface is cut into 16x16-pixel tiles (16x16 compression
 blocks for block-compressed formats, that is 4x4 tiles of blocks when the blocks are 4x4 pixels). Tiles are stored row by row; a
@@ -506,9 +586,15 @@ in its NEXT registers, which it starts by itself as soon as the current chain fi
 |---|---|---|
 | JS0 | Fragment jobs | One fragment job per render pass (or per layer) |
 | JS1 | Vertex, tiler, compute, write-value jobs | The "vertex/tiler/compute" chain of a render pass, and compute dispatches |
-| JS2 | Compute jobs | Exists, not used by the reference driver (JS2_FEATURES describes what it accepts) |
+| JS2 | Compute jobs | Exists, not used by panfrost (JS2_FEATURES describes what it accepts); kbase uses it as below |
 
-JSn_FEATURES (0x0C0 + 4n) is a bitmap of the job types a slot accepts (bit layout unverified). The fragment chain of a render pass
+JSn_FEATURES (0x0C0 + 4n) is a bitmap of the job types a slot accepts: bit t set means job type t (10.3) is accepted (kbase).
+
+Arm's kbase uses the third slot only on parts with two core groups: compute work that must stay coherent within one core group
+runs on slot 1 with the cores of group 0 or on slot 2 with the cores of group 1, so the two groups work in parallel. Slots 1 and 2
+must then never be given overlapping core masks (a job on one could block the other inside a core). On parts with erratum 8987
+(T600 r0p0_15dev0) slot 2 must never run at the same time as slots 0 and 1, and kbase sends all compute work there
+(`mali_kbase_js_affinity.c`, `mali_kbase_jm_rb.c`). The fragment chain of a render pass
 must not start before the vertex/tiler chain that fills its polygon list has finished: the reference submits them as two kernel
 jobs with an implicit dependency, and serialises all tiler work of all contexts because they share one tiler heap (10.6).
 
@@ -573,8 +659,9 @@ followed by the job payload; the whole descriptor is 64-byte aligned:
    the first. Tiler jobs are thereby strictly ordered, which keeps the polygon list in draw order.
 4. Each draw is a vertex job (type 5) followed by a tiler job (type 7) whose dependency 1 is the vertex job's index.
 5. When the chain is complete, prepend the write-value job: type 2, the reserved index, Next = the old first job, payload address =
-   the polygon list, type 3 (zero). It clears the polygon-list header before any tiler job writes it (the number of bytes written
-   is unverified; it is at least the first 8).
+   the polygon list, type 3 (zero). It clears the start of the polygon-list header before any tiler job writes it. No source
+   says how many bytes a "zero" write-value job writes on Midgard (the later v6 descriptors replace it by immediate writes of
+   8 to 64 bits); it is at least the first 8 (section 19).
 6. Compute jobs (type 4) carry the barrier bit, so they are ordered against everything before them.
 7. The fragment job is a chain of its own (index 1, no dependencies) submitted to slot 0 after the vertex/tiler chain completes.
 
@@ -608,6 +695,19 @@ closely follows a soft stop can report 0x03 (STOPPED) instead, so do not resume 
 A JOB_BUS_FAULT does not require a GPU reset on Midgard (that rule is for a Bifrost erratum); other faults leave the GPU usable but
 the job's context is marked guilty.
 
+Arm's kbase adds these rules, all tied to errata (section 16 and [MaliMidgard.Errata.md](MaliMidgard.Errata.md)):
+
+- A chain that ends with NOT_STARTED (0x00) together with a FAILED interrupt was in fact terminated (issue 10673 in kbase's
+  comments); a STOPPED status for a chain that was hard-stopped is reported as TERMINATED (TMIX_8438).
+- After the interrupt has been handled, if JOB_IRQ_JS_STATE still shows the slot's current chain as active but JS_STATUS reads 0,
+  handle the slot again (erratum 10883: the completion interrupt can be missing).
+- On a dump-to-tile range fault: a soft-stopped fragment job that fails with TILE_RANGE_FAULT (0x59) on a part with 10817 or
+  10959 really finished, treat it as DONE; on T600 with 10969 the tile that faulted, reported in job-header word 2 (the low word of
+  the fault pointer: x in bits [11:0], y in bits [27:16]), may lie outside the job's bounding box. kbase copies it to word 1
+  (the restart index), clamps x and y into the bounding box held in descriptor words 8 and 9 (fragment payload words 0 and 1,
+  minimum and maximum tile, same bit layout), clears word 2, sets the status word to 0x03 STOPPED and runs the job once more
+  (`mali_kbase_10969_workaround.c`, `backend/gpu/mali_kbase_jm_rb.c`).
+
 ### 10.5 Synchronisation
 
 There is no hardware fence object. Completion is known from the job interrupt; ordering between chains on different slots is the
@@ -630,7 +730,13 @@ in the framebuffer descriptor at byte 192 on v4 and byte 56 on v5:
 | 24-31 | Heap Start | Start of the tiler heap |
 | 32-39 | Heap End | End of the tiler heap (exclusive) |
 
-The tiler weights (8 words after the tiler context, at byte 256 on v4 and 96 on v5) are written as zero.
+The tiler weights (8 words after the tiler context, at byte 256 on v4 and 96 on v5) are written as zero by Mesa. Arm's kbase
+(`mali_kbase_replay.c`) treats them as one 32-bit weight per enabled hierarchy level, packed in level order (the lowest enabled
+level first, up to 8), with unused words zero; it only rewrites them when it changes the hierarchy mask, and then sets bit 16 of
+the word that holds the mask (bytes 4-7 of the tiler context: mask in bits [12:0]). What the weights do in the tiler is not
+described; zero works for every driver that uses it. kbase calls bytes 24-31 of the tiler context the "heap free" address and
+resets it to a value user space supplies before rerunning a tiler chain, which implies that the tiler moves it as it
+consumes the heap (an inference; no source states it).
 
 **Hierarchical tiling** (T600, T620, T760, T860, T880). Bins exist at several sizes: level L covers (16 << L) x (16 << L) pixels,
 L = 0 (16 x 16) to 8 (4096 x 4096). Bit L of the hierarchy mask enables level L. The driver picks the mask per render pass:
@@ -644,21 +750,22 @@ L = 0 (16 x 16) to 8 (4096 x 4096). Bit L of the hierarchy mask enables level L.
    (The heuristic aims for bins about the size of the average primitive; at most 8 levels are enabled, as TILER_FEATURES[11:8]
    allows.)
 3. Header size = 0x40 + sum over enabled levels L of ceil(W / (16 << L)) * ceil(H / (16 << L)) * 8 bytes, rounded up to 0x200.
-4. Body ("full") size = 0x40 + the same sum with 512 bytes per bin, rounded up to 0x200. This goes in Polygon List Size. (The
-   reference describes this value as the combined header and body size, yet allocates header + body; allocating both, as below,
-   is the safe reading. Which one the hardware assumes is unverified.)
+4. Body ("full") size = 0x40 + the same sum with 512 bytes per bin, rounded up to 0x200. This goes in Polygon List Size. (Mesa
+   describes this value as the combined header and body size, yet allocates header + body; allocating both, as below, is the
+   safe reading. No source says which one the hardware assumes; section 19.)
 5. Allocate header + body bytes; Polygon List = start, Polygon List Body = start + header size.
 
 **Flat tiling** (T720, T820, T830: no hierarchy). There is one bin size, chosen from the framebuffer size:
 
-1. Bin width w = max(16, next_pow2(W / 63)); bin height h = max(16, next_pow2(H / 63)) (at most 63 bins per direction, unverified
-   limit inferred from the divisor).
+1. Bin width w = max(16, next_pow2(W / 63)); bin height h = max(16, next_pow2(H / 63)). Mesa states the intent as "fewer than
+   64 bins in each direction"; no source gives the hardware limit itself.
 2. Hierarchy mask = log2(w / 16) | (log2(h / 16) << 6).
 3. Header and body sizes: with the bin dimensions decoded from the mask as tw = (1 << (mask AND 7)) * 8 and th = (1 << ((mask >> 6)
    AND 7)) * 8, raw = ceil(W / tw) * ceil(H / th) * bytes_per_bin (8 for the header, 512 for the body); size = 0x200 +
    floor(raw / 0x200) * 0x200 (no 0x40 prologue in flat mode). The header size is used as the body offset, the body size as
    Polygon List Size; allocate header + body. (The decode multiplies by 8 although the encoding counts in 16-pixel units, so
-   the computed sizes are about four times larger than needed; this is safe, but the exact hardware rule is unverified.)
+   the computed sizes are about four times larger than needed; this is safe. No source gives the exact size the hardware
+   needs; section 19.)
 
 **Tiler disabled** (render pass with no draws, for example a clear): hierarchy mask 0x1000 on hierarchical parts, 0xFFF on flat
 parts; Polygon List Size = 512 (+4 on flat parts); Polygon List Body = Polygon List + 512; Heap Start = Heap End = Polygon List;
@@ -666,8 +773,9 @@ allocate 512 + 4 bytes. Such a pass has no vertex/tiler chain and therefore no w
 list itself before submitting the fragment job:
 
 - hierarchical parts: zero all 516 bytes;
-- flat parts (T720, T820, T830): write the 32-bit value 0xA0000000 at byte 512 (the first word of the body). The meaning of this
-  value is unverified; the reference describes it only as a T720 requirement and applies it to all flat-tiling parts.
+- flat parts (T720, T820, T830): write the 32-bit value 0xA0000000 at byte 512 (the first word of the body). Mesa describes it
+  only as a value the T720 needs and applies it to all flat-tiling parts; no source decodes it, since the polygon-list format
+  is not described anywhere (section 19).
 
 When the pass has draws, the polygon list buffer can stay invisible to the CPU, because the write-value job of 10.3 clears it.
 
@@ -818,8 +926,9 @@ The 64-byte RSD describes one shader and, for fragment shaders, the per-draw fix
   operations, alpha-to-coverage, and on v4 colour write enable, sRGB and dithering of the render target.
 - Alpha reference (word 12) for the fixed-function alpha test, thread balancing (word 13).
 - Words 14-15: v4: either the blend shader address (with its first tag) or the blend equation (word 14) plus a float blend constant
-  (word 15). v5: "legacy blend shader" address; the reference fills it with the last non-null blend-shader address as a workaround
-  (unverified purpose), and puts the real per-target blend state in the array that follows the RSD.
+  (word 15). v5: "legacy blend shader" address; Mesa fills it with the last non-null blend-shader address, calling it a workaround
+  without saying for what, and puts the real per-target blend state in the array that follows the RSD. No other source names the
+  field; follow Mesa (section 19).
 
 On v5 the RSD is followed directly (in the same 64-byte aligned allocation) by one 16-byte **Blend** descriptor per render target
 (at least one): flags (load destination, blend shader, shader contains discard, alpha-to-one, enable, sRGB, round to framebuffer
@@ -862,8 +971,9 @@ fragment shader belongs to Bifrost, whose blend descriptor holds only a 32-bit p
 64-bit address.)
 
 On a render target whose format has no alpha channel, rewrite every destination-alpha factor as one (and one minus destination
-alpha as zero) before the translation above, for both the RGB and the alpha equation; the reference always does this, so a
-target without alpha must not be assumed to read back alpha = 1 (unverified whether the hardware would). An equation that then
+alpha as zero) before the translation above, for both the RGB and the alpha equation; Mesa always does this, so a target without
+alpha must not be assumed to read back alpha = 1 (no source says what the tile buffer returns there; section 19). An equation
+that then
 reduces to "source x 1 + destination x 0" is an opaque write and needs no destination load.
 
 ### 11.8 Framebuffer descriptors
@@ -988,7 +1098,8 @@ buffer: a header array, then the body.
 - The YTR (colour transform) flag is valid only for RGB and RGBA formats.
 
 Render-target use: AFBC RGB Render Target with Header = surface base, Body = header + body offset, Body Size = surface stride - body
-offset, chunk size 9 (meaning unverified), Sparse = 1, YUV Transform from the modifier. Texture use: Texel ordering = 12 (AFBC), surface
+offset, chunk size 9 (Mesa's constant in a 12-bit field; no source explains the unit), Sparse = 1, YUV Transform from the
+modifier. Texture use: Texel ordering = 12 (AFBC), surface
 pointer = header address, tagged with the YTR flag.
 
 Erratum T76X_3542 (in the errata sets of T760 r0p0 to r0p3; the errata description names r0p0, r0p1 and r0p1_50rel0): a fragment
@@ -1038,6 +1149,11 @@ Top half: read JOB_IRQ_STATUS; if zero, not ours. Write JOB_IRQ_MASK = 0 and def
 5. For each slot where a failure cancelled the queued chain, restart it (JS_COMMAND_NEXT = START) unless its context is gone.
 6. Re-enable the job interrupts: JOB_IRQ_MASK = 0x00070007 (unless a reset is pending).
 
+JOB_IRQ_JS_STATE bit j means the slot's current chain is still active and bit 16+j that its NEXT registers still hold a queued
+chain (kbase). Arm's kbase uses it to count completions: chains finished on slot j = chains submitted to the slot minus bit j minus
+bit 16+j. When the snapshot shows nothing active and no FAILED bit for the slot, but RAWSTAT has meanwhile raised one, kbase leaves
+the last chain on the slot to be handled in the next pass, since only the last of several finished chains can be the failed one.
+
 ### 14.3 MMU interrupt
 
 Top half: read MMU_IRQ_STATUS; if zero, not ours; write MMU_IRQ_MASK = 0. Bottom half:
@@ -1072,11 +1188,28 @@ Top half: read MMU_IRQ_STATUS; if zero, not ours; write MMU_IRQ_MASK = 0. Bottom
 
 ### 15.1 Core mask and core groups
 
-L2_PRESENT has one bit per core group. With one core group use every core in SHADER_PRESENT. With more than one, the reference powers
+L2_PRESENT has one bit per core group. With one core group use every core in SHADER_PRESENT. With more than one, panfrost powers
 and uses only the first core group: it takes the cores below the second L2 bit, computed as `NOT(l2_present - 1) AND (l2_present - 2)`
-applied as the shader mask (unverified as a hardware rule: the cores of the second group are usable, but then jobs need the group's
-affinity and coherency handled, which the reference does not implement). The same mask, ANDed with L2_PRESENT, selects the L2
-slices to power.
+applied as the shader mask. The same mask, ANDed with L2_PRESENT, selects the L2 slices to power.
+
+Arm's kbase uses every core group (`mali_kbase_gpuprops.c`, `mali_kbase_js_affinity.c`):
+
+1. Core group n consists of the shader cores whose bit lies between L2_PRESENT bit n (inclusive) and the next set bit of
+   L2_PRESENT (exclusive); the last group takes all remaining cores. That is, the L2_PRESENT bit positions mark where each group's
+   cores start in SHADER_PRESENT.
+2. User space marks each job that needs its threads to be memory-coherent with each other (OpenCL work with shared data, in
+   practice) as "coherent group". Such a job runs only on the cores of one group: on slot 0, or on any part with one group, the
+   cores of group 0; on a part with two groups, slot 1 gets the cores of group 0 and slot 2 those of group 1, so both groups work
+   in parallel. These "coherent groups" are the L2 groups of point 1 only when MEM_FEATURES bit 0 (GROUPS_L2_COHERENT) is set;
+   when it is clear kbase makes every shader core a coherent group of its own (one bit of SHADER_PRESENT each), while it still
+   counts core groups as L2_PRESENT bits for the slot choice (`mali_kbase_gpuprops.c`).
+3. Every other job, fragment work included, may use every available core. A chain that only uses the tiler gets affinity 0 on
+   parts with the XAFFINITY feature and core 0 alone without it.
+4. Erratum 10676 (T600, T620 r0p1): a chain that ran only on core group 1 does not flush its cache at the end; issue
+   GPU_COMMAND = CLEAN_INV_CACHES (wait for CLEAN_CACHES_COMPLETED) before reusing its memory.
+5. On parts without the XAFFINITY feature (v4) a chain that uses the tiler must have shader core 0 in its affinity.
+
+A driver that uses only group 0, like panfrost, needs none of this.
 
 ### 15.2 Power sequencing
 
@@ -1114,7 +1247,8 @@ reference samples GPU busy time every 50 ms and uses an on-demand policy (raise 
 Busy time comes from the driver's own job accounting.
 
 The cycle counter runs only between GPU_COMMAND = CYCLE_COUNT_START and CYCLE_COUNT_STOP; keep a use count, start it on the first
-user and stop it on the last. GPU timestamps (TIMESTAMP_LO/HI) are valid while it runs (unverified for TIMESTAMP).
+user and stop it on the last. CYCLE_COUNT_START starts both the cycle counter and the propagation of the system timestamp, so
+TIMESTAMP_LO/HI advance only while it is in force (kbase register description).
 
 **Performance counters** (manual mode):
 
@@ -1123,12 +1257,17 @@ user and stop it on the last. GPU timestamps (TIMESTAMP_LO/HI) are valid while i
    block each for the job manager and the tiler, one per L2 slice, one per core position including absent cores). Mesa reads the
    dump as: GPU front-end (job manager) block, tiler block, one memory-system block per L2 slice, one shader-core block per core
    (it counts cores with popcount, the kernel sizes by the highest core position; the two agree only for a dense SHADER_PRESENT).
-   The v4 order (eight blocks per core group) is unverified. Counter names and their index inside each block are in
-   [MaliMidgard.Counters.md](MaliMidgard.Counters.md).
+   On v4 the dump holds eight blocks per core group: four shader-core positions, tiler, L2/MMU, a reserved block, and the job
+   manager in group 0 only (Arm kbase `mali_kbase_vinstr.c`; Mesa reads v4 parts in the v5 order, which does not match). Every
+   block starts with a 16-byte header whose word at byte 8 is the block's enable mask. The block formats and every counter name
+   and index are in [MaliMidgard.Counters.md](MaliMidgard.Counters.md).
 2. Write GPU_IRQ_CLEAR = PRFCNT_SAMPLE_COMPLETED and GPU_COMMAND = PRFCNT_CLEAR.
 3. Write PRFCNT_JM_EN, PRFCNT_SHADER_EN, PRFCNT_MMU_L2_EN = 0xFFFFFFFF; PRFCNT_TILER_EN = 0 if erratum 8186 applies (T600
-   r0p0_15dev0), otherwise 0xFFFFFFFF.
-4. Write PRFCNT_CONFIG = (as << 4) | 1 (manual).
+   r0p0_15dev0), otherwise 0xFFFFFFFF. Each enable bit b turns on counters 4b to 4b + 3 of every block of its type (Arm kbase for
+   Bifrost, which converts these masks), so bits 0 to 15 cover a block.
+4. Write PRFCNT_CONFIG = (as << 4) | 1 (manual). Mode 2 instead writes the counters out each time a tile finishes rendering
+   (kbase); no driver uses it. Selecting the secondary counter set (SHADER_CONFIG bit 3, written before PRFCNT_CONFIG) is
+   possible on Midgard, but no source lists its counter names.
 5. With erratum 8186: now write PRFCNT_TILER_EN = 0xFFFFFFFF.
 6. To sample: write PRFCNT_BASE_LO/HI = the buffer's GPU address, GPU_IRQ_CLEAR = PRFCNT_SAMPLE_COMPLETED | CLEAN_CACHES_COMPLETED,
    GPU_COMMAND = PRFCNT_SAMPLE; wait for completion as in 14.4 (1 s limit).
@@ -1152,6 +1291,14 @@ A chain that does not complete within the watchdog time (500 ms per job in the r
 
 Contexts whose page table faulted (14.3) are not reset; their AS stays disabled and new submissions from them fail.
 
+Arm's kbase uses a different watchdog (`mali_kbase_config_defaults.h`, `mali_kbase_js_backend.c`): every 100 ms it checks each
+running chain; after one period it soft-stops the chain (to share the GPU with other contexts), after 50 periods (5 s) it
+hard-stops it, and after 55 periods (5.5 s) it resets the GPU. On parts with erratum 8408 (T600) the hard stop comes after 30 s
+and the reset after 45 s, and with erratum 9435 (every Midgard part) kbase soft-stops for scheduling only when at least two
+OpenCL contexts or one GLES context are active. Before a reset it waits up to 3 s for the jobs to stop. On T600 parts with
+errata 8401 or 9510, and on T760 r0p0 to r0p3 with T76X_3542 when the stopped chain was a fragment chain writing AFBC, it
+soft-resets the GPU after every hard stop.
+
 ### 15.6 Thermal
 
 No thermal sensor or throttling register exists in the GPU; thermal management is done by the SoC through the operating-point
@@ -1160,7 +1307,8 @@ tables and the clock.
 ## 16. Quirks and workarounds
 
 Per-model feature flags and errata sets are tabulated in [MaliMidgard.Registers.md](MaliMidgard.Registers.md) (sections "Hardware
-errata by model" and "Feature flags per model"). The workarounds with an effect on the driver:
+errata by model" and "Feature flags per model", from mainline Linux) and, per exact revision from Arm's own driver, in
+[MaliMidgard.Errata.md](MaliMidgard.Errata.md). The workarounds with an effect on the driver:
 
 | Condition | Action |
 |---|---|
@@ -1188,7 +1336,7 @@ errata by model" and "Feature flags per model"). The workarounds with an effect 
 | Lines, provoking vertex | Primitive "first provoking vertex" = 1 and Draw "flat shading vertex" chooses (inverse of Bifrost) |
 | T760 before r1p0 | At most 8 samples per pixel (16x MSAA broken) |
 | v4 (T600, T620, T720) | Do not offer Z16 as a depth format (fails conformance tests on T720; the reference disables it on all v4) |
-| Occlusion queries without MSAA | Sum the per-core counters (one 64-bit counter per core position) and divide by 4 when the pass is single-sampled; the reference does this on v4 and v5 (why the hardware counts four is unverified) |
+| Occlusion queries without MSAA | Sum the per-core counters (one 64-bit counter per core position) and divide by 4 when the pass is single-sampled; Mesa does this on v4 and v5. No source says why the hardware counts four (presumably once per sample of a fixed 4-sample pattern; section 19) |
 | Compute workgroup size | The reference advertises at most 128 invocations per workgroup: with the maximum register use only 64 threads fit, and kernels that need 128 must be compiled with fewer registers |
 | Erratum 10471 (all v4) | Texture fetches with explicit gradients ignore the sampler's LOD clamps and bias: apply them in the shader |
 | T600, T620 (shader compiler quirk "broken blend loads", issues 10607 and 10632) | Typed tile-buffer loads in blend shaders are broken: unpack in software |
@@ -1196,8 +1344,34 @@ errata by model" and "Feature flags per model"). The workarounds with an effect 
 | T720, T820, T830 (inter-pipe register aliasing, BASE_HW_FEATURE_INTERPIPE_REG_ALIASING) | Texture output registers alias work registers r0/r1 and texture inputs alias load/store registers r26/r27: register allocation must respect it |
 
 SHADER_CONFIG is written only when at least one of its bits is needed; TILER_CONFIG is always written back; JM_CONFIG only when
-needed. The Registers companion gives the one-line description the reference's errata list carries for every issue; those
-without an action in the table above have no workaround in the reference.
+needed. The Registers companion gives the one-line description the mainline errata list carries for every issue.
+
+Arm's kbase r18p0 implements workarounds for many of the issues that mainline lists without one. They apply to the revisions given
+in [MaliMidgard.Errata.md](MaliMidgard.Errata.md):
+
+| Issue | Parts (kbase) | kbase action |
+|---|---|---|
+| 6367 | T600 | Use AS command FLUSH (4) for the fault path; after a synchronous flush, wait about 1000 GPU cycles (CYCLE_COUNT advance) so the write buffer drains before memory is reused |
+| 6787 | T600 | A chain that ends with any status other than DONE does not flush the cache: issue GPU_COMMAND = CLEAN_INV_CACHES and wait for CLEAN_CACHES_COMPLETED before the chain's memory is reused (also done for chains submitted without an end flush) |
+| 8245 | T600 r0p0_15dev0 | Using an AS in unmapped mode requires a GPU reset afterwards: on a bus fault, or on a fatal page fault that also shows a bus fault, kbase starts the soft reset before switching the faulting AS to unmapped, so that unrelated jobs are evicted first (`mali_kbase_mmu.c`) |
+| 8316 | T600 r0p0_15dev0 | kbase expects every allocation and every growth to be a multiple of 4 pages (16 KiB), so a valid and an invalid page never share a 16 KiB block; because a misbehaving job can still trigger the deadlock, from each soft stop until the stopped chain completes it issues AS_COMMAND = UNLOCK on that AS every 5 ms to force the uTLBs to reload (`mali_kbase_mmu.c`, `backend/gpu/mali_kbase_jm_hw.c`) |
+| 8394 | T600 r0p0_15dev0 | Never hard-stop a tiler chain |
+| 8401, 9510 | T600 | After a hard stop, soft-reset the GPU |
+| 8408 | T600 | Never soft-stop a chain containing tiler jobs; use the longer watchdog times of 15.5 |
+| 8987 | T600 r0p0_15dev0 | Run compute only on slot 2 and never run slot 2 at the same time as slots 0 and 1 |
+| 9435 | every Midgard part | Soft-stop for scheduling only with two or more OpenCL contexts or one GLES context (15.5) |
+| 9630 | T600 r0p0_15dev0 | The MMU may not re-read updated page-table entries, raising repeated faults for one address: after every lock-and-flush AS command kbase issues AS_COMMAND = UNLOCK twice to flush the MMU and uTLBs (`backend/gpu/mali_kbase_mmu_hw_direct.c`). Mainline instead treats a fault on an already-backed heap chunk as handled (9.5); doing both is safe |
+| 10649 | T600, T620, T720 | JS_CONFIG.START_MMU on every chain |
+| 10676 | T600, T620 r0p1 | Clean and invalidate the caches after a chain that ran only on core group 1 (15.1) |
+| 10817, 10959 | T620 | A soft-stopped fragment chain that fails with TILE_RANGE_FAULT finished: report it as DONE (10.4) |
+| 10883 | every Midgard part | Re-examine a slot whose JS_STATE shows an active current chain while JS_STATUS reads 0 (10.4) |
+| 10969 | T600 r0p0 (status 1 and 2) | Clamp the restart tile of a soft-stopped fragment chain that failed with TILE_RANGE_FAULT and rerun it once (10.4) |
+| 11020, 11024 | T600, T620 r0p1/r1p0, T760 r0p0 to r0p2 | Tile-list corruption: when a fragment chain fails with DATA_INVALID_FAULT from the polygon-list reader (fault source id 0x03) or with JOB_WRITE_FAULT, "replay" the render pass: reset every job's status word to 0, turn the vertex jobs into null jobs (their output already exists), set the barrier bit on the first job, offset the job indices, reset the tiler context's heap pointer and hierarchy mask (10.6), run the tiler chain again and then the fragment chain; at most 15 attempts (`mali_kbase_replay.c`) |
+| T76X_3542 | T760 r0p0 to r0p3 | After hard-stopping a fragment chain that writes AFBC, soft-reset the GPU |
+| TMIX_8438 | every Midgard part | Report STOPPED on a chain that was hard-stopped as TERMINATED |
+
+The issues of the Errata companion that do not appear in either table have no driver action in kbase either: most concern the
+shader compiler, which carries its own workarounds.
 
 ## 17. Kernel-to-user interface
 
@@ -1259,41 +1433,73 @@ whose magic is the ASCII string "PANF" (0x464E4150).
 
 ## 19. Open gaps
 
-Not covered, or not confirmed by the sources:
+The Midgard shader ISA, blend-shader calling conventions and the shader-side ABI (uniform/varying/attribute access) are described
+in [MaliShaderIsa.md](MaliShaderIsa.md), not here.
 
-- The Midgard shader ISA, blend-shader calling conventions and the shader-side ABI (uniform/varying/attribute access) are in
-  [MaliShaderIsa.md](MaliShaderIsa.md), not here.
-- Workarounds for the errata the reference lists without one (6367, 6787, 8245, 8316, 8394, 8401, 8408, 8987, 9435, 9510, 9630,
-  10676, 10817, 10883, 10959, 10969, 11020, 11024, 11056, TMIX_8438, T76X_3542): only their one-line descriptions are known
-  (Registers companion); what a driver should do beyond the actions in section 16 is unverified.
-- Which errata set a T760 r0p1 with a non-zero status nibble really needs: the reference's revision list gives the r0p1_50rel0
-  entry the same stored revision as r0p1, so only the status-ignored match reaches it (1.2).
-- JS_FEATURES, TEXTURE_FEATURES_1..3, CORE_FEATURES and most L2_FEATURES fields are not decoded (unverified).
-- GPU_STATUS bits other than bit 2, JOB_IRQ_THROTTLE, PWR_OVERRIDE0, and the full meaning of SHADER_CONFIG bits 3 and 4 and of
-  JM_CONFIG bits 0 and 1 (unverified).
-- Which JOB_IRQ_JS_STATE bit (j or 16+j) stands for the current and which for the queued chain (unverified).
-- JS_XAFFINITY and the existence/offset of a JS_XAFFINITY_NEXT register (unverified); the reference never writes them.
-- JS_CONFIG thread-priority field width (unverified; the reference only writes 8).
-- AS_TRANSTAB ADRMODE values other than 2 and 3, the bit meaning of AS_MEMATTR bytes beyond the three values used, 1 GiB blocks, and
-  whether AS_TRANSCFG (+0x30) is decoded on Midgard (unverified).
-- FAULTSTATUS source-id encoding (unverified).
-- Whether the three interrupt lines may be shared on some integrations (unverified).
-- Cache-flush job usage, the "tiled linear" block format (value 1) and the "fused" and "geometry" job types are not used by the
-  reference (unverified behaviour).
-- The pixel format word bit 21 (unverified; write 0).
-- The number of bytes a write-value "zero" job writes, and whether Polygon List Size means body or header + body (unverified; the
-  safe allocation is given in 10.6).
-- The flat-tiling bin-size formula multiplies by 8 while describing a 16-pixel minimum (unverified; the resulting allocation is an
-  overestimate and safe).
-- The AFBC render-target "chunk size" value 9 and the absence of solid-colour superblocks on v5 (unverified).
-- The order of blocks in the performance-counter dump on v4 (eight blocks per core group in the kernel's sizing), the meaning of
-  indices 0 to 3 of each counter block, and any counter names for T600 and T620 (the Mesa counter database has no layout for
-  them).
-- Use of the second core group on multi-core-group parts (15.1) and of job slot 2 (not used by the reference).
-- The hardware reason for the 4 GiB / 16 MiB placement rules for executable buffers (9.6); the rules are enforced by the
-  reference kernel allocator, the underlying behaviour is unverified.
-- The meaning of the 0xA0000000 word written into an empty polygon list on flat-tiling parts, and the internal format of the
-  polygon list and the tiler heap (not described by any source).
-- The RSD v5 "legacy blend shader" word: the reference fills it with the last blend-shader address as a workaround whose purpose is
-  unverified.
-- Nothing in this document has been checked on real hardware.
+Searched for every gap below: mainline Linux (panfrost, io-pgtable-arm, the device trees), Mesa (panfrost genxml, lib, gallium
+driver, compiler, perf database), Mesa Amber, Arm's kbase r18p0 for Midgard and the Bifrost and Valhall kbase in the Rockchip vendor
+kernel (register map, gpuprops, hw issue and feature tables, power, job, MMU, replay, vinstr and gator sources, the Bifrost and
+Valhall software-model register values, which list no Midgard part), and the other reference trees. Arm has not published a Midgard
+architecture or register specification; its product errata notices for these GPUs are not public.
+
+**Not needed by a driver.** A driver works without knowing these; the document gives the value or rule that the reference
+drivers use, which is enough to program the hardware. Each is still unexplained by any public source:
+
+- What a byte or 16-bit register access does, and whether HI may be written before LO for 64-bit pairs: drivers use only
+  aligned 32-bit accesses, LO first (section 6).
+- AS_PRESENT and MMU_FEATURES (address-space count, VA and PA widths) per product: a driver reads both registers (9.1); only
+  kbase's 33-bit VA flag for T720, T820 and T830 is known per product.
+- 1 GiB level-1 block entries in the Mali LPAE table: allowed by the format, never written by any driver; use 4 KiB and 2 MiB
+  entries (9.2).
+- The bit meaning of AS_MEMATTR bytes other than 0x48, 0x4D, 0x4F, 0x88 and 0x8D, and whether AS_TRANSCFG (+0x30) is decoded on
+  Midgard: program mainline's value and do not write AS_TRANSCFG (9.3, 9.4).
+- The width of the JS_CONFIG thread-priority field and the effect of values other than 8: both drivers write 8 (10.2).
+- FAULTSTATUS source-id values other than 0x03 (the polygon-list reader): only diagnostic; the fault is handled by its exception
+  code and address (14.3).
+- GPU_STATUS bits other than 2 and 7, PWR_OVERRIDE0, SHADER_CONFIG bit 4, the effect of JM_CONFIG bits 0 and 1 and of
+  L2_MMU_CONFIG.ALLOW_SNOOP_DISPARITY, and JOB_IRQ_THROTTLE's reset value: no driver uses them, and the Registers companion gives
+  the values to write (section 7, step 7).
+- TEXTURE_FEATURES_3 on Midgard: a Bifrost register that the Midgard kbase never reads; format support comes from
+  TEXTURE_FEATURES_0..2 and the architecture (5.1).
+- The secondary performance-counter set (SHADER_CONFIG bit 3) and header words 0, 1 and 3 of each counter block: kbase copies
+  the header without interpreting it and the primary set is fully named (Counters companion).
+- Erratum descriptions known only by number (11051, 11054, T76X_1909, T76X_3086, T76X_3700, T76X_3793, T76X_3960, T76X_3966,
+  T76X_3979, TMIX_7891, T720_1386): kbase takes no kernel action for them, so they are presumed to concern the shader compiler.
+- The "tiled linear" block format (value 1), the geometry and fused job types and the cache-flush job: defined in the
+  descriptor set and used by no driver on Midgard (9.7, 10.3).
+- Bit 21 of the pixel format word: write 0 (Formats companion).
+- How many bytes a write-value "zero" job writes, and whether Polygon List Size means the body or header plus body: allocate
+  header plus body and let the zero job clear the header, as Mesa does (10.3, 10.6).
+- The exact flat-tiling sizes and bin limit, the internal format of the polygon list and tiler heap, and the meaning of the
+  0xA0000000 word of an empty flat-tiling polygon list: the hardware writes and reads these itself; Mesa's (oversized) sizes and
+  the fixed word are what a driver needs (10.6).
+- What the tiler weights do and the meaning of tiler-context bit 16: write the weights as 0 and leave the bit clear, as Mesa
+  does (10.6).
+- The unit of the AFBC render-target chunk size (value 9) and the purpose of the v5 "legacy blend shader" word: use Mesa's
+  values (11.6, 11.11).
+- What a render target without alpha returns for destination alpha, and why single-sampled occlusion counts are four times
+  too high: substitute one for destination alpha and divide the count by 4, as Mesa does (11.7, 16).
+- Why executable buffers must not start or end at a 4 GiB boundary: follow the placement rule (9.6).
+
+**Needs a hardware test** (the expected behaviour is documented above from the sources, but nothing in this document has been
+checked on real hardware):
+
+- Power-up order: panfrost enables the power domain before the GPU supply, Arm's Rockchip code the supply before the domain
+  (section 7). Both work on their boards; which order the GPU itself requires is not stated. Experiment: on a board with
+  separately controlled supply and domain, bring the GPU up in each order and check GPU_ID and a soft reset.
+- Identification against [MaliMidgard.Errata.md](MaliMidgard.Errata.md): the exact GPU_ID values, notably the status nibbles (T760
+  r0p1_50rel0 = 0x07500019) where kbase and mainline disagree (1.2).
+- THREAD_FEATURES layout on any part where it reads non-zero: kbase's [23:16] tasks per core against Mesa's [31:24] (5.1).
+- L2_FEATURES fields against the documented cache sizes of a few SoCs, and TILER_FEATURES bit 5 (5.1).
+- TEXTURE_FEATURES_0..2 and JSn_FEATURES bit meanings (Registers companion).
+- JOB_IRQ_JS_STATE (bit j current, bit 16+j queued) with two chains queued on one slot (14.2).
+- JS_XAFFINITY: a tiler-only chain with JS_AFFINITY_NEXT = 0 on a v5 part (15.1).
+- Interrupt wiring: the soft-reset check of section 7 (RAWSTAT set but no interrupt) on each board, and level-triggered behaviour.
+- AS_MEMATTR: both the mainline value 0x888D88 and kbase's 0x8D884D4F48 on the same part (9.3).
+- TIMESTAMP advancing only between CYCLE_COUNT_START and CYCLE_COUNT_STOP (15.4).
+- The v4 performance-counter dump order (eight blocks per core group) and the enable-bit granularity (Counters companion).
+- Use of the second core group with the kbase affinity rules on a part with two core groups (two bits in L2_PRESENT), and kbase's
+  per-core coherent groups when MEM_FEATURES bit 0 is clear (15.1).
+- The kbase errata workarounds of section 16 on the affected revisions, and the 16 MiB executable alignment (9.6; whether a shader
+  buffer may exceed 16 MiB is unverified).
+- Linear and u-interleaved row strides below 64 bytes (only the format alignment, as Mesa accepts for imported surfaces, 9.7).

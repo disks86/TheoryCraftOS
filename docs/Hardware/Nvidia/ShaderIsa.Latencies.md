@@ -13,9 +13,10 @@ The SM 7.5 tables come from NVIDIA-provided data for Turing; the SM 8.x tables c
 SM 10.0 (B100) matrices. Because the consumer chips (SM 12.x) need longer distances, NAK pads every Blackwell lookup (it does
 not distinguish SM 10.x from 12.x here): a GPR RAW distance gets `max(adjust(writer), adjust(reader), 1)` added, a GPR WAR or
 WAW distance gets `max(adjust(a), adjust(b))` added, where adjust is 9 for the Hmma category, 7 for Imma and 0 otherwise, and
-uniform-GPR, predicate and uniform-predicate RAW distances get 1 added. The HMMA/IMMA values were measured on RAW only by
-Mesa developers; applying them to WAR/WAW is unverified. Volta (SM 7.0) and Hopper use simpler fixed rules described in the
-main document.
+uniform-GPR, predicate and uniform-predicate RAW distances get 1 added. The HMMA/IMMA values were derived by Mesa developers
+from RAW distances in disassembled NVIDIA-compiled SM 12.x code; NAK applies them to WAR/WAW as a precaution, and the check is listed under "Needs a hardware test" in
+[ShaderIsa.md](ShaderIsa.md#19-open-gaps). Volta (SM 7.0) and Hopper use simpler fixed rules described in the main document,
+which also gives the published measured Volta latencies (section 6.6).
 
 In the generated matrices below, a cell's row is the category of the second instruction and its column that of the first; the
 row order is that of the header row (the first cell of each row only repeats the name).

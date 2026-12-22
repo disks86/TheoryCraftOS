@@ -20,6 +20,16 @@ Companion files, generated from the machine-readable sources:
 - [Xe2Xe3.Commands.md](Xe2Xe3.Commands.md): every command packet, with all fields.
 - [Xe2Xe3.Structures.md](Xe2Xe3.Structures.md): state structures, batch-programmed registers, enumerations, ray-tracing structures.
 - [Xe2Xe3.Workarounds.md](Xe2Xe3.Workarounds.md): the register workarounds, tunings and whitelists with their conditions.
+- [Xe2Xe3.VideoCommands.md](Xe2Xe3.VideoCommands.md): the VVCP and AQM command layouts, the media command changes against Xe-HPG,
+  the VVC and AV1 buffer and row-store tables.
+- [Xe2Xe3.OaCounters.md](Xe2Xe3.OaCounters.md): every performance-counter metric set of Lunar Lake, Battlemage and Panther Lake, with
+  the counters and their equations.
+- [Xe2Xe3.OaConfigs.md](Xe2Xe3.OaConfigs.md): the register programming of those metric sets.
+- [Xe2Xe3.OaIgt.md](Xe2Xe3.OaIgt.md): the metric sets igt-gpu-tools has and Mesa lacks (Crescent Island including the MERT unit,
+  five more Lunar Lake and Battlemage sets), and igt's changes to the shared sets.
+
+Hand-written companion: [Xe2Xe3.VideoProgramming.md](Xe2Xe3.VideoProgramming.md), the video codec sequences that are new in this
+family (13.1).
 
 Numbers are hexadecimal when prefixed `0x`. Bit ranges are written `high:low`. "Masked register" means the upper 16 bits are
 write-enable bits for the lower 16.
@@ -33,15 +43,32 @@ write-enable bits for the lower 16.
 | Lunar Lake | LNL | integrated | 20.04 (Xe2-LPG) | 20.00 (Xe2-LPM) | 20.00 |
 | Battlemage | BMG | discrete, local memory | 20.01, 20.02 (Xe2-HPG) | 13.01 (Xe2-HPM) | 14.01 |
 | Panther Lake | PTL | integrated | 30.00, 30.01 (Xe3-LPG) | 30.00 (Xe3-LPM) | 30.00 |
-| Wildcat Lake | WCL | integrated (handled as Panther Lake) | 30.03 (unverified which of 30.03 to 30.05) | 30.02 (unverified) | 30.02 |
-| Nova Lake S/U/H/HX/UL | NVL-S | integrated | 30.04, 30.05 (unverified split with WCL) | 35.00 (Xe3P-LPM) (unverified) | 35.00 (unverified) |
-| Nova Lake P | NVL-P | integrated | 35.10 (Xe3P-LPG) | 35.00 (unverified) | 35.00 (unverified) |
+| Wildcat Lake | WCL | integrated (handled as Panther Lake) | 30.03 | 30.02 | 30.02 |
+| Nova Lake S/U/H/HX/UL | NVL-S | integrated | 30.04, 30.05 (which SKU has which: unknown) | 35.00 (Xe3P-LPM) | 35.00 |
+| Nova Lake P | NVL-P | integrated | 35.10 (Xe3P-LPG) | 35.00 | 35.00 |
 | Crescent Island | CRI | discrete, local memory, no display | 35.11 (Xe3P-XPC) | 35.03 (Xe3P-HPM) | none |
 
 The platform a PCI device ID belongs to is fixed (next table). The IP versions are **not** taken from a table per platform: they are
 read from the hardware (1.3). The driver's tables only say which IP versions exist and what each is called, so the version columns
-above are inferred from the IP names (LPG and LPM are the integrated variants, HPG and HPM the discrete ones) and from the order
-the versions were added; the cells marked (unverified) are the least certain. Always decide by the value read from the device.
+above are inferred from the IP names (LPG and LPM are the integrated variants, HPG and HPM the discrete ones), from the order the
+versions were added, and, for Wildcat Lake and Nova Lake, from these sources outside the xe driver:
+
+- Wildcat Lake: the patch series that added it to xe (intel-xe list, June 2025) consists of "Add support for graphics IP version
+  30.03" and "...media IP version 30.02" (both under the Xe3 heading) followed by the Wildcat Lake platform patch; i915's display
+  table maps display IP 30.02 to the Wildcat Lake display description (`i915/display/intel_display_device.c`).
+- Nova Lake S: igt-gpu-tools `lib/intel_device_info.c` gives it graphics version 30 and display version 35. With 30.00/30.01
+  belonging to Panther Lake and 30.03 to Wildcat Lake, 30.04 and 30.05 are the remaining Xe3 graphics versions known to xe
+  (`xe_pci.c`). Mesa splits the Nova Lake S device IDs into two configurations (`include/pci_ids/iris_pci_ids.h`,
+  `intel_device_info.c`): 0xD740 (S) and 0xD743, 0xD745 (HX) without ray tracing, 0xD741 (U) and 0xD742 (H) with it, which fits two
+  graphics IP versions; which configuration reports 30.04 and which 30.05 is not stated in any source read (Open gaps). 0xD74A and
+  0xD74B are in the kernel's list only.
+- Nova Lake media: intel-media-driver `media_softlet/linux/xe3p_lpm/ddi/media_sysinfo_nvl.cpp` registers the Nova Lake S device IDs
+  as an Xe3 render / Xe3P media part and the Nova Lake P IDs as Xe3P / Xe3P; 35.00 is the only Xe3P-LPM media version in xe.
+  The media driver also registers 0xD744 as Nova Lake S, an ID that neither the kernel (`pciids.h`) nor Mesa lists; the kernel
+  does not bind it, so the media driver's entry has no effect on a mainline system.
+- Nova Lake display: 35.00 is the only display version 35 in i915's table, and igt gives display version 35 for both Nova Lake parts.
+
+Always decide by the value read from the device.
 
 ### 1.2 PCI IDs
 
@@ -170,6 +197,20 @@ Linux, `drivers/gpu/drm/xe/`:
 - Workarounds: `xe_wa.c`, `xe_wa_oob.rules`, `xe_device_wa_oob.rules`, `xe_tuning.c`, `xe_reg_whitelist.c`.
 - Interface: `include/uapi/drm/xe_drm.h`.
 - Display identification: `drivers/gpu/drm/i915/display/intel_display_device.c`, `intel_display_regs.h`.
+- Survivability, flash, I2C: `xe_survivability_mode.c`, `xe_survivability_mode_types.h`, `xe_nvm.c`, `xe_i2c.c`, `xe_i2c.h`,
+  `regs/xe_i2c_regs.h`, `xe_amc.c`, `xe_hw_error.c`, `xe_ras.c`; `drivers/mtd/devices/mtd_intel_dg.c`; late-binding transport:
+  `drivers/misc/mei/mei_lb.c`, `mkhi.h`.
+- Performance counters (13.2, 13.3): `xe_oa.c`, `xe_oa_types.h`, `regs/xe_oa_regs.h`, `xe_eu_stall.c`, `regs/xe_eu_stall_regs.h`,
+  `xe_wa_oob.rules`, `xe_device_wa_oob.rules`.
+- Hardware errors and RAS (14.5, 14.7): `xe_hw_error.c`, `regs/xe_hw_error_regs.h`, `regs/xe_gsc_regs.h`, `xe_drm_ras.c`, `xe_ras.c`,
+  `xe_ras_types.h`, `xe_pci_error.c`, `xe_ttm_vram_mgr.c`, `xe_guc.c`, `xe_guc_ct.c`, `xe_guc_submit.c`, `abi/guc_actions_abi.h`,
+  `abi/guc_klvs_abi.h`, `xe_soc_remapper.c`, `regs/xe_soc_remapper_regs.h`, `xe_vsec.c`, `regs/xe_pmt.h`, `xe_hwmon.c`,
+  `xe_debugfs.c`, `xe_device.c`, `xe_device_sysfs.c`, `xe_mmio.c`, `regs/xe_regs.h`, `xe_mert.c`, `regs/xe_mert_regs.h`,
+  `regs/xe_irq_regs.h`; outside the driver: `drivers/gpu/drm/drm_ras.c`, `include/uapi/drm/drm_ras.h`,
+  `Documentation/netlink/specs/drm_ras.yaml`, `include/linux/intel_vsec.h`, `Documentation/ABI/testing/sysfs-driver-intel-xe-gpu`.
+- i915, for the context-image offsets of 10.3: `drivers/gpu/drm/i915/gt/intel_lrc_reg.h`, `intel_lrc.c`, `intel_context_sseu.c`.
+- Linux v6.10 `drivers/gpu/drm/xe/xe_gt_pagefault.c` and `xe_guc_fwif.h`, for the access-counter descriptor of 9.4.3 (removed
+  from later kernels).
 
 Mesa:
 
@@ -180,6 +221,25 @@ Mesa:
 - State emission: `src/intel/vulkan/genX_init_state.c`, `genX_cmd_buffer.c`, `genX_cmd_compute.c`, `genX_cmd_draw.c`,
   `genX_query.c`; `src/gallium/drivers/iris`.
 - Kernel interface use: `src/intel/vulkan/xe/anv_kmd_backend.c`, `src/intel/common/xe/`, `src/intel/dev/xe/`.
+- Workaround actions: the files listed per identifier in [Xe2Xe3.Workarounds.md](Xe2Xe3.Workarounds.md); register blocks:
+  `src/intel/common/intel_common.c`; compressed scanout: `src/intel/isl/isl_drm.c`, `src/gallium/drivers/iris/iris_resource.c`.
+- Performance counters: `src/intel/perf/oa-lnl.xml`, `oa-bmg.xml`, `oa-ptl.xml` (the metric sets), `intel_perf.c`, `intel_perf.h`
+  (report layout), `src/intel/perf/xe/intel_perf.c` (configuration upload, EU stall records), `src/intel/tools/intel_monitor_eustall.c`,
+  `intel_monitor.c` and `src/intel/vulkan/anv_shader.c` (EU stall instruction-pointer unit and base).
+- Video (13.1): `src/intel/vulkan/genX_cmd_video.c`, `genX_cmd_video_enc.c`.
+
+Other sources, each named again beside the facts taken from it:
+
+- igt-gpu-tools: `lib/intel_device_info.c` (platform versions), `lib/intel_blt.c` (`XY_FAST_COPY_BLT` fields),
+  `tests/intel/xe_oa.c`, `lib/xe/xe_oa.c`, `lib/xe/oa-configs/oa-metricset-codegen.py` (media and MERT OA report offsets,
+  13.2.2), `lib/xe/oa-configs/oa-cri.xml`, `oa-lnl.xml`, `oa-bmg.xml` (metric sets Mesa lacks, in
+  [Xe2Xe3.OaIgt.md](Xe2Xe3.OaIgt.md)), commit fdd72b2.
+- intel-media-driver: `media_softlet/linux/xe3p_lpm/ddi/media_sysinfo_nvl.cpp` (Nova Lake media); for 13.1 the codec, hardware
+  interface and register files under `media_softlet/agnostic/Xe2_M_plus/`, `Xe3_M_plus/`, `Xe3P_M_plus/`, `common/`, listed with
+  their facts in [Xe2Xe3.VideoProgramming.md](Xe2Xe3.VideoProgramming.md).
+- The intel-xe mailing-list series "Add WildCat Lake support" (lists.freedesktop.org intel-xe archive, June 2025, revisions 1 to
+  6; patch "drm/xe/xe3: Add support for graphics IP version 30.03"), and the xe commits it became, for the Wildcat Lake IP versions.
+- intel-media-driver also registers 0xD744 for Nova Lake S (1.1); mainline does not.
 
 ## 3. Hardware overview
 
@@ -281,7 +341,7 @@ noted.
 | PAT entries | 0x4800 + 4n for n = 0 to 7, 0x4848 + 4(n - 8) for n = 8 to 31 | MCR on the primary GT, plain on the media GT | Page attribute table (9.5) |
 | `PAT_ATS` | 0x47FC | as PAT | PAT entry used for address-translation-service requests |
 | `PAT_PTA` | 0x4820 | as PAT | PAT entry used for page-table accesses |
-| `PAT_TR_PTA` (Xe3P) | 0x48CC | as PAT | PAT entry for translation-table page accesses (unverified expansion of the name) |
+| `PAT_TR_PTA` (Xe3P) | 0x48CC | as PAT | PAT entry for the page-table walks of the tiled-resources translation table (TR-TT; `BLT_TRTT_*` and the per-engine TR-TT registers) |
 | Global MOCS | 0x4000 + 4n, n = 0 to 15 | MCR on the primary GT | Memory object control table (9.6) |
 | `XE2_FLAT_CCS_BASE_RANGE_LOWER` / `_UPPER` | 0x8800 / 0x8804 | MCR, read-only | Flat CCS location; bit 0 of the lower register = flat CCS enabled |
 | `MIRROR_FUSE3` | 0x9118 | read-only | bits 31:16 node enable mask; bits 7:4 L3 bank mask per node |
@@ -734,7 +794,56 @@ only reads.
    MEI client is busy, retry up to 30 times at 200 ms intervals.
 5. Wait for an outstanding push before suspending, and push again after a resume from D3cold.
 
-The MEI message framing itself belongs to the MEI late-binding client (`drivers/misc/mei`), which was not read (Open gaps).
+#### 8.5.1 MEI message framing
+
+The push goes to one of two MEI (HECI) clients of the CSC, chosen by the client's UUID (`drivers/misc/mei/mei_lb.c`,
+`drivers/misc/mei/mkhi.h`). All fields are little-endian; the payload follows the header without padding. Send and receive each time
+out after 3 s. Every send is followed by exactly one reply before the next send.
+
+**Version 1**, client UUID `e2c2afa2-3817-4d19-9d95-06b16b588a5d` (the MKHI client, protocol version 1). One message carries the
+whole payload; a request larger than the client's maximum message size (MTU) is refused by the host side.
+
+| Request offset | Size | Field |
+|---|---|---|
+| 0 | 1 | MKHI group: 0x30 (graphics) |
+| 1 | 1 | MKHI command: 0x12 |
+| 2 | 1 | reserved, 0 |
+| 3 | 1 | MKHI result, 0 in a request |
+| 4 | 4 | payload type (1 fan control, 3 Ocode) |
+| 8 | 4 | flags (bit 0 persistent) |
+| 12 | 8 | reserved, 0 |
+| 20 | 4 | payload size in bytes |
+| 24 | n | payload |
+
+The 20-byte reply has the same 4-byte MKHI header with command 0x92 (request command with bit 7 set), then type (4 bytes, offset
+4), 8 reserved bytes (offset 8) and a 4-byte status (offset 16; the codes of step 4). Check in this order: at least 4 bytes
+received, group 0x30, command 0x92, MKHI result 0 (a non-zero result may come with only the header), then the full 20 bytes; the
+status is the answer.
+
+**Version 2**, client UUID `4ed87243-3980-4d8e-b1f9-6fb7c0148c4d` (any protocol version). The payload is split into chunks that fit
+the MTU together with the 28-byte header:
+
+| Request offset | Size | Field |
+|---|---|---|
+| 0 | 4 | command: 1 |
+| 4 | 1 | transport flags: 0 in a request (bit 0 marks a reply) |
+| 5 | 3 | reserved, 0 |
+| 8 | 4 | payload type |
+| 12 | 4 | flags: bit 0 persistent, bit 1 first chunk, bit 2 last chunk (a payload that fits in one chunk has both) |
+| 16 | 4 | reserved, 0 |
+| 20 | 4 | total payload size |
+| 24 | 4 | this chunk's size |
+| 28 | n | chunk data |
+
+The 24-byte reply: command (4 bytes, must be 1), transport flags (bit 0 must be set), 3 reserved bytes, status (4 bytes; non-zero
+ends the transfer, and may come with only these first 12 bytes), type (4 bytes), 8 reserved bytes. After a successful reply, send
+the next chunk; the transfer is done after the reply to the chunk marked last. Status values are those of step 4, extended in this
+version with: 10 invalid flash partition table, 11 signed-payload verification error, 12 invalid code partition directory, 13
+firmware version mismatch, 14 invalid manifest, 15 invalid hash, 16 binding-type mismatch, 17 security-version check failed, 18
+destination mailbox failure, 19 missing loading patch, 20 invalid command, 21 invalid transport header; values with bit 31 set are
+internal errors (`include/drm/intel/intel_lb_mei_interface.h`). An MTU of 0 means a link reset disconnected the client.
+
+Before each push the host enables the MEI client and disables it afterwards.
 
 ## 9. Memory management
 
@@ -857,10 +966,9 @@ context, 3 = GuC's own TLB; mode 0 = heavy, 1 = lite. Action codes: `TLB_INVALID
   max(length, 4 KiB) rounded up to a power of two, align the start down to it, and double the length until the aligned block covers
   the original end. If the result is 2 MiB or more, raise it to at least 16 MiB (and re-align). A full invalidation (type 0) is sent
   instead when the device has no range invalidation or the length is larger than the largest power of two an unsigned long holds.
-- **Page reclamation (Nova Lake P, hardware-assisted)**: when unbinding produced a page-reclaim list (a 4 KiB buffer of up to 512
-  64-bit entries: bit 0 valid, bits 6:1 size code, bits 51:12 physical address), the range invalidation is sent with the "no
-  sequence number" value and is followed by action 0x7003 with the real sequence number and the 64-bit GPU address of the list
-  (low dword, high dword). The meaning of the size code is not documented in the sources (unverified).
+- **Page reclamation (Nova Lake P, hardware-assisted)**: when unbinding produced a page-reclaim list, the range invalidation is
+  sent with the "no sequence number" value and with the flush-cache bit clear, and is followed by action 0x7003 with the real
+  sequence number and the 64-bit GPU address of the list (low dword, high dword). The list and how it is built are in 9.4.1.
 - **Context-based invalidation** (type 2): the driver has the code, but no platform descriptor in Linux 7.4-rc7 enables it. When
   used, the driver sends a full invalidation once the address space has 8 or more exec queues on that GT; otherwise it sends one
   type-2 request per exec queue with the queue's GuC context ID as the first operand, where only the last request carries the real
@@ -869,6 +977,88 @@ context, 3 = GuC's own TLB; mode 0 = heavy, 1 = lite. Action codes: `TLB_INVALID
 
 The invalidation is complete when the "done" message with that sequence number arrives; the driver waits for it before freeing or
 reusing the pages, with a time-out derived from the transport's queue depth.
+
+#### 9.4.1 Page-reclaim list (Nova Lake P)
+
+The flush-cache bit of a range invalidation makes the primary GT also flush what the cache the driver calls the PPC holds for the
+invalidated range (the media GT has no PPC; the sources do not expand the abbreviation). The GuC interface header
+(`abi/guc_actions_abi.h`, beside the flush-cache bit) describes the bit as flushing "PPC or SMRO" caches together with the TLB
+invalidation; SMRO is not expanded either and appears nowhere else in the driver. On Nova Lake P (`has_page_reclaim_hw_assist`)
+the driver can instead name the physical pages that are being unmapped, so that only those are flushed. The list:
+
+- One 4 KiB buffer, at most 512 entries of 64 bits. The last used entry is followed by an all-zero entry (the terminator), so at
+  most 511 pages fit; the buffer handed to the GuC is (entries + 1) x 8 bytes, at most 4 KiB.
+- Entry: bit 0 valid (1); bits 6:1 size code; bits 11:7 reserved (0); bits 51:12 physical address of the page divided by 4096
+  (bits 31:12 hold the low 20 bits of the 4 KiB page number, bits 51:32 the high 20 bits); bits 63:52 reserved (0).
+- Size code: the page is 2^(12 + code) bytes. Only three values are used: 0 = 4 KiB page (a level-0 entry), 4 = 64 KiB page (a level-0
+  entry with the 64 KiB bit, or an entry of a compact 64 KiB page table), 9 = 2 MiB page (a level-1 entry with the page-size bit).
+  The hardware supports only these three sizes; a 1 GiB page cannot be listed.
+- The physical address is taken from the PTE masked to the page size (bits 51:21 for 2 MiB, 51:16 for 64 KiB, 51:12 for 4 KiB) and
+  then expressed in 4 KiB units whatever the size.
+- The list lives in a 1 MiB pool of 4 KiB slots that the tile keeps for this purpose; a slot is freed when the invalidation fence
+  signals.
+
+Building it while unbinding (the page-table walk of 9.3):
+
+1. Allocate an empty list for the unbind operation (only on the primary GT; the media GT has no PPC, so its invalidation needs no
+   list and no flush).
+2. Skip a mapping entirely (no entries, no effect on the list) when it is a null (sparse) mapping, or when its PAT index has the
+   transient-display L3 policy (XD, 1): the hardware already flushes transient-display lines at its own synchronisation points.
+3. For each leaf entry in the range being removed, add one entry: 4 KiB pages one by one; when a level-0 entry has the 64 KiB bit,
+   add one 64 KiB entry and skip the next 15 PTEs; for a compact 64 KiB page table that is being dropped whole, read its 32 entries
+   and add a 64 KiB entry for each.
+4. Abandon the list (mark it invalid and fall back to the normal flush-cache invalidation) when: a PTE read back is 0 (not yet
+   written), the list would exceed 511 entries, an entry is at a level that is not 4 KiB, 64 KiB or 2 MiB, the walk skips a
+   lower-level table it would have had to descend into, or a non-leaf table with live entries is removed or fully covered by the
+   range (its pages would not be listed).
+5. If the list is valid, send the range invalidation without a sequence number and without flush-cache, then `PAGE_RECLAMATION` with
+   the sequence number and the list address; completion arrives as `PAGE_RECLAMATION_DONE` (0x7004) and is handled exactly like a
+   TLB-invalidation "done" message. If the list buffer cannot be allocated, send the normal invalidation with flush-cache instead.
+
+Sources: `xe_page_reclaim.h`, `xe_page_reclaim.c`, `xe_pt.c` (unbind walk), `xe_tlb_inval_job.c`, `xe_guc_tlb_inval.c`,
+`xe_tile.c` (pool).
+
+#### 9.4.2 Cached page tables
+
+Page-table memory is normally mapped write-combined by the CPU on these platforms, because the page walker of Xe-LPG and later
+reads page tables without snooping the CPU caches. Nova Lake P (graphics 35.10) walks page tables coherently, so its page tables
+may be written through ordinary write-back CPU mappings (`has_cached_pt`). Exception: when workaround 16029380221 applies (media
+35.00) the affected GT still reads page tables non-coherently, and the driver turns the feature off for the whole device (all page
+tables written uncached/write-combined). Sources: `xe_bo.c` (CPU caching choice for page-table buffers), `xe_device.c`,
+`xe_pci.c`.
+
+#### 9.4.3 Access counters
+
+On every graphics version except 35.11 the hardware can count accesses to regions of a fault-mode address space and notify the
+GuC, which forwards each notification to the driver as `ACCESS_COUNTER_NOTIFY` (0x6004) through the access-counter queue of the
+GuC's unified-memory queues ([GuCHuC.md](GuCHuC.md)). Linux 7.4-rc7 sets up the queue only and does not consume notifications.
+Linux 6.8 to 6.10 had a consumer (`xe_gt_pagefault.c`, removed later), from which the descriptor is decoded as follows (4 dwords):
+
+| Dword | Bits | Field |
+|---|---|---|
+| 0 | 0 | type: 0 = trigger (threshold reached), 1 = notify |
+| 0 | 31:1 | sub-granularity vector, bits 30:0 |
+| 1 | 0 | sub-granularity vector, bit 31 |
+| 1 | 8:3 | engine instance |
+| 1 | 11:9 | engine class |
+| 1 | 31:12 | address-space ID |
+| 2 | 5:0 | virtual function |
+| 2 | 10:8 | granularity: 0 = 128 KiB, 1 = 2 MiB, 2 = 16 MiB, 3 = 64 MiB region (values 4 to 7 undefined; that driver treated them as size 0) |
+| 2 | 31:17 | region base address bits 31:17 |
+| 3 | 31:0 | region base address bits 63:32 |
+
+Each region is split into 32 sub-regions of region size / 32 (4 KiB, 64 KiB, 512 KiB or 2 MiB); a set bit in the vector names a
+sub-region that was counted. That driver handled only the trigger type: it found the VM by address-space ID, took the first set
+sub-region (region base + index of the lowest set vector bit x sub-region size), looked up the mapping covering that address,
+and, if it was backed by a buffer object, ran the page-fault service path in atomic mode: on a discrete part that migrates the
+object to the local memory of the tile that reported it; on an integrated part it only revalidates the object. It did not rebind
+page tables. Mappings without a buffer object (userptr, null) were ignored, and a zero vector was not guarded against.
+
+The per-context threshold register `CS_ACC_CTR_THOLD` (engine base + 0x280, context image dwords 0x2A/0x2B, 10.3) was never
+written by any mainline driver; its field layout is an open gap (19).
+
+Source for the descriptor and the granularity table: Linux v6.10, `drivers/gpu/drm/xe/xe_gt_pagefault.c` and `xe_guc_fwif.h`
+(read from the tagged release; not in the 7.4-rc7 tree).
 
 ### 9.5 Page attribute table (PAT)
 
@@ -920,6 +1110,9 @@ Graphics 20.01 has only 28 entries: indices 28 to 31 (class of service 3) are ne
 Special entries, versions 20.xx and 30.xx: `PAT_ATS` = L4 uncached, two-way coherent (value 0x0F); `PAT_PTA` is written on
 discrete parts only = L4 uncached, no coherency (0x0C). Version 35.10 (integrated): the primary GT's `PAT_PTA` is two-way coherent
 with L4 write-back (0x03), the media GT's is one-way coherent with L4 write-back (0x02), and `PAT_TR_PTA` is 0 on both.
+`PAT_TR_PTA` is the attribute used when the hardware walks the tiled-resources translation table (TR-TT, the sparse-resource
+table whose base, null and invalid-tile values are in the `*_TRTT_*` registers of the Structures file). The expansion of the name
+comes from the description of the driver's `pat_primary_tr_pta` and `pat_media_tr_pta` fields (`xe_device_types.h`).
 
 Version 35.11 (Crescent Island) has no compression bit and its own table:
 
@@ -974,8 +1167,19 @@ on each GT (replicated on the primary GT; the media GT's copy at 0x384000 + 4n).
 | 5 to 15 | copy of entry 4 | copy of entry 4 |
 
 Driver-internal indices: "uncached" = 3 and "write-back" = 4 (Crescent Island: 1 and 4). There is no separate L3 control table
-(the `LNCFCMOCS` registers of older generations) on version 20 and later. Mesa uses index 1 for almost everything on Xe2 (defer to
-PAT is index 0; the exact per-usage table is in `isl`), because caching is now chosen per page through the PAT.
+(the `LNCFCMOCS` registers of older generations) on version 20 and later.
+
+Mesa's choice per usage on graphics version 20 and later (`isl_device_setup_mocs` and `isl_mocs` in `src/intel/isl/isl.c`; the
+Vulkan driver's `anv_mocs` and the Gallium driver's `iris_mocs` both call `isl_mocs`): **index 1 for every usage**: internal
+surfaces and buffers, external (shared, scanout) buffers, blitter source and destination, vertex, index, constant, storage, render
+target, texture, stream-out and command-streamer state. The field value written is therefore 2 (index 1 shifted left by one), or 3
+when the surface is protected (PXP): bit 0 is set for protected usage. Mesa sets no "uncached" MOCS value on Xe2 (the field stays
+0, and the Meteor Lake stream-out case that uses it does not apply), and gives the blitter index 1 too. Its comment there ties
+the blitter choice to workaround 14018443005, which forbids L3-uncached MOCS or PAT for compressible memory that an application
+may recycle (sparse backing memory, Vulkan heaps), and marks a move to an uncached index as future work. Mesa's comment describes index 1 as "L3 and L4 write-back"; the table the kernel actually programs (above, `xe_mocs.c`)
+makes index 1 "ignore PAT, L3 write-back, L4 uncached". The hardware follows the kernel's table, so on these platforms every Mesa
+access is L3-cached and L4-uncached, overriding the PAT's cache policy (compression still comes from the PAT, which MOCS does not
+control).
 
 ### 9.7 Cache flushes the driver must issue
 
@@ -1139,8 +1343,12 @@ first dword of the image; every register offset is relative to the engine's MMIO
 
 Render engines continue: two `MI_NOOP` at 0x34, `MI_LOAD_REGISTER_IMM` of 2 registers at 0x36 (0x5A8 context scheduling attributes,
 0x5AC preemption status), six `MI_NOOP`, then at 0x41 `MI_LOAD_REGISTER_IMM` of 1 register (not posted): 0x0C8 `R_PWR_CLK_STATE`,
-value at 0x43. (The position follows from the driver's offset tables; a comment in the Linux source places this command at 0x47,
-which does not match the encoding, so treat the exact dword as unverified and locate it by parsing.) Copy engines continue: thirteen
+value at 0x43. The position is confirmed three ways: counting the encoding (0x36 + 1 + 2 x 2 = 0x3B, plus six no-ops = 0x41);
+the i915 driver, whose Meteor Lake render layout is identical up to this point, writes the slice/EU power configuration at context
+dword 0x43 for every Gen8+ render context (`i915/gt/intel_lrc_reg.h` `CTX_R_PWR_CLK_STATE`, used by `intel_lrc.c` and
+`intel_context_sseu.c`); and the copy-engine table of the Xe driver places its own following load at 0x41 after the same 0x34
+start. The 0x47/0x48 in the comments of the Xe driver's render table are a comment error: they are six dwords too high (the no-ops start at 0x3B, not 0x41).
+Copy engines continue: thirteen
 `MI_NOOP`, then at 0x41 `MI_LOAD_REGISTER_IMM` of 2 registers: 0x200 `BCS_SWCTRL`, 0x204 `BLIT_CCTL`. The driver-built part ends
 with `MI_BATCH_BUFFER_END` with bit 0 set; the rest of the image is engine state the hardware saves there (pipeline state for render
 and compute).
@@ -1296,11 +1504,22 @@ uncached one.
 | 7 to 10 | fill colour (four 32-bit channels); 0 for a clear to zero |
 | 11 to 15 | 0 (surface format and layout fields; all zero selects a linear surface) |
 
-**`XY_FAST_COPY_BLT`**, DW0 = 0x50800000 | 8, 10 dwords: DW1 = bits 26:24 colour depth (3 = 32 bits) | bit 31 source is Tile4 | bit
-30 destination is Tile4 | bits 23:20 MOCS index | destination pitch; DW2 = 0 (top-left); DW3 = height << 16 | width; DW4, DW5
-destination address; DW6 = 0 (source top-left); DW7 = source pitch | MOCS index in bits 23:20; DW8, DW9 source address. The
-kernel uses it for raw copies by treating memory as a 32-bit surface with both Tile4 bits set (unverified why Tile4 rather than
-linear is chosen; the copy is byte-exact either way because source and destination use the same layout).
+**`XY_FAST_COPY_BLT`**, DW0 = 0x50800000 | bits 21:20 source tiling | bits 14:13 destination tiling | 8, 10 dwords. The tiling
+fields select the layout: 0 = linear, 1 = X-major, 2 = Y-major family (Tile4 on Xe-HPG and later), 3 = Tile64. DW1 = bit 31
+source Y-type | bit 30 destination Y-type | bits 26:24 colour depth (0 = 8, 1 = 16, 3 = 32, 4 = 64 bits) | bits 23:20 MOCS index
+(Xe2 and later) | bit 17 protected (PXP) access (Xe2 and later) | destination pitch in bits 15:0; DW2 = destination top-left
+(y << 16 | x); DW3 = destination bottom-right; DW4, DW5 destination address; DW6 = source top-left; DW7 = source pitch | MOCS
+index in bits 23:20; DW8, DW9 source address. Before Xe2, DW1 bit 29 and bit 28 give the source and destination memory type
+(1 = system memory); on Xe2 those bits are reserved.
+
+The Y-type bits do not choose a tiling. They qualify a Y-major tiling field: 0 = legacy Tile-Y, 1 = the newer Y layout (Tile4 on
+Xe-HPG and later, which have no legacy Tile-Y). On Xe2 (graphics 20 and later) both bits must be 1 whatever the tiling, and
+leaving them 0 is undefined: igt-gpu-tools `lib/intel_blt.c` (`emit_blt_fast_copy`) sets both to 1 for every tiling from 20.00
+on, and decodes them as "0 legacy, 1 Tile4" in its dump. For 12.50 to 12.7x igt sets each bit only when that side is Tile4 or
+Yf-major, so it does not treat the rule as applying before Xe2; the Linux xe driver (`xe_migrate.c`) sets both bits from 12.50
+on for its linear byte copy, which igt's per-side rule would leave 0. The kernel's raw byte copy leaves both DW0 tiling fields 0
+(linear) and sets both Y-type bits: the copy is linear, and the bits only carry the value required on Xe2 for a field that has no
+effect on a linear surface.
 
 **`MEM_COPY`** (version 20 and later), DW0 = 0x56800000 | mode | type | 8, 10 dwords:
 
@@ -1374,8 +1593,8 @@ commands (query results, for example).
 | 2 and 3 | 63:3 | barrier-ID address (8-byte aligned), used by signal/wait pairs |
 
 Stage bits: 0 none, 1 top, 2 colour, 4 GPGPU, 16 geometry, 32 raster, 64 depth, 128 pixel (genxml also names the combinations 6 and
-20). The meaning of the UAV barrier type and of the AMFS bit is not described in the sources read, and Mesa never sets them (it only
-prints AMFS in a debug dump) (unverified). The stage named as signal must finish its outstanding work, the listed caches are
+20). Mesa never sets the UAV barrier type or the AMFS bit, and no public source says what either does; see the note below and the
+open gap in 19. The stage named as signal must finish its outstanding work, the listed caches are
 flushed, and the wait stage does not start until then. Guidance from Mesa's use:
 
 - Use it only when no post-sync write is needed and when none of these is wanted: tile cache flush, data cache flush (device
@@ -1385,6 +1604,18 @@ flushed, and the wait stage does not start until then. Guidance from Mesa's use:
 - When both geometry and colour are signalled, drop geometry (colour is later); when GPGPU and pixel are both signalled, replace
   pixel by colour.
 - Workaround 18037648410: when the vertex-fetch cache must be invalidated and the only signal stage is GPGPU, add geometry.
+
+What is known about AMFS, from the places the name appears (none of them expands the abbreviation): it is a unit of the render
+pipeline that has its own memory traffic and caches. `3DSTATE_BTD` (ray-tracing bindless thread dispatch) has an "AMFS mode" field
+(0 normal, 1 touch, 2 backfill, 3 fallback) beside the memory-backed buffer and scratch space it programs; the page-fault source
+IDs 0x5A and 0x5B name AMFS accesses to that memory-backed buffer (indirect state) and to its scratch space (Mesa
+`common/xe/intel_srcids.h`, `intel_pagefault.c`); `3DSTATE_3D_MODE` on Xe2 and later gives AMFS its own MOCS index (DW2 bits 6:0,
+masked by bits 22:16); the Battlemage and Lunar Lake OA metric sets count AMFS reads, writes, atomics and hits in the device cache,
+AMFS cache hits and misses, AMFS stalls at the colour-pipe inputs and "evaluate" shading requests processed by AMFS
+(`src/intel/perf/oa-bmg.xml`, `oa-lnl.xml`); the `SC_INSTDONE` status register (0x7100) has an "AMFS done" bit (27); and
+`PIPE_CONTROL` DW1 bit 25 is "AMFS flush enable", which the kernel sets in its end-of-job render flush (10.6). The `RESOURCE_BARRIER`
+AMFS bit sits among the cache flush and invalidate bits, so a driver that replaces an end-of-pass `PIPE_CONTROL` that set bit 25
+should set it; Mesa never does so, because it keeps `PIPE_CONTROL` for those cases.
 
 **`PIPE_CONTROL`.** The "DC flush" bit is renamed "force device coherency" and now also covers the tile cache; a CCS flush bit
 (DW0 bit 13) is added. The post-sync and stall rules of Xe-HPG still apply.
@@ -1491,11 +1722,94 @@ placed at this offset inside the tail's tile, in elements (x, y) for 2D and (x, 
 | 13 | 2, 0 | 4, 0 | 4, 0 | 8, 0 | 0, 8 | 0, 0, 2 | 0, 0, 2 | 0, 0, 2 | 0, 0, 2 | 0, 0, 2 |
 | 14 | 3, 0 | 6, 0 | 4, 4 | 8, 4 | 0, 12 | 0, 0, 3 | 0, 0, 3 | 0, 0, 3 | 0, 0, 3 | 0, 0, 3 |
 
-The first tail level is written into the surface state's mip-tail start LOD field, so that the sampler applies the same table.
-(Source: `src/intel/isl/isl.c`; the choice of the mip-tail start level and the array-slice pitch computation are in the same file
-and were not transcribed in full, see Open gaps.)
+The first tail level is written into the surface state's mip-tail start LOD field (`RENDER_SURFACE_STATE` DW5 bits 11:8; the depth,
+stencil and HiZ buffer commands have their own copy in DW6 bits 29:26), so that the sampler applies the same table. 15 means "no
+mip tail".
 
-**MOCS and PAT.** Caching is chosen per page by the PAT (9.5); surface and buffer MOCS fields normally carry index 1.
+**Choosing the mip-tail start level** (Mesa `isl_choose_miptail_start_level`; any value the hardware accepts is legal, this is the
+rule Mesa uses and the one other drivers must match to share images):
+
+1. No tail (start = number of levels, or 15 in the surface state) when the tiling is not Tile64 (linear, X, Tile4, HiZ have none),
+   when the surface is multisampled (Xe2 does not support tails on multisampled surfaces), for planar YUV formats (start 15), for
+   surfaces that software will detile, and when workaround 22015614752 applies to a compressible Tile64 surface used by several
+   engines in parallel (start 15). Mesa's workaround table (`dev/mesa_defs.json`) lists 22015614752 only for DG2, Arc A-series
+   server parts, Meteor Lake and Arrow Lake, so on the platforms of this document it never applies.
+2. The table size limits the tail: at most 15 levels for 2D, and as many as the 3D table has rows for 3D.
+3. For 2D compressible surfaces (any format that supports lossless compression) and for 2D 128-bit formats, at most 11 tail levels
+   (compression must not be used with tail slots above 11).
+4. The first possible start is max(0, levels - maximum tail levels), raised to the minimum start the caller asks for.
+5. From there, take the first level whose size in elements fits inside the space of tail slot 0: (tile width - slot-0 x offset) by
+   (tile height - slot-0 y offset) by (tile depth - slot-0 z offset), using the slot-0 offsets of the table above and the Tile64
+   logical extent in elements. If no level fits, there is no tail.
+
+**Miplevel and slice placement** (the 2D layout, used for 2D, cube, 3D and tiled 1D surfaces on Gen9 and later). Each array slice
+(or each 3D depth slice when the surface is Tile4/linear) holds the full mip chain laid out in two dimensions, with every level's
+width and height rounded up to the image alignment:
+
+- Level 0 at (0, 0); level 1 directly below level 0, at x = 0; level 2 to the right of level 1 (x = aligned width of level 1, same
+  y as level 1); each later level directly below the previous one, at the same x as level 2.
+- Levels at or after the tail start are not placed separately: they sit in the tail tile at the start level's position, at the
+  table offsets.
+- Slice width = max(aligned width of level 0, aligned width of level 1 + aligned width of level 2); slice height = max(aligned height
+  of level 0 + aligned height of level 1, aligned height of level 0 + heights of levels 2 to the last placed level). With one level
+  and a tail start above 0, the slice is just level 0.
+- Tile64 (a standard tiling): array slices and 3D depth slices are not stacked by rows. The array index selects whole slices of
+  `array pitch` bytes, and the 3D depth coordinate enters the tile swizzle (`r` bits) like x and y.
+
+**Array pitch (QPitch).** From Gen8 on the pitch is programmable and Mesa always uses the compact form:
+
+1. Rows per slice = slice height rounded up to the vertical image alignment (or the caller's explicit pitch, which must be a
+   multiple of the tile-aligned row pitch).
+2. Convert to element rows (divide by the format's block height).
+3. For 3D surfaces that are tiled, round up to the tile height in elements, so that every depth slice starts on a tile row.
+4. For depth surfaces that can be compressed, round up to a multiple of 8 rows.
+5. The surface-state QPitch field (`RENDER_SURFACE_STATE` DW1 bits 14:0; DW7 bits 14:0 of the depth, stencil and HiZ commands) holds
+   this pitch in element rows divided by 4. For a 3D stencil buffer (W-tiled, not used with Tile64) the field holds half of it.
+6. The surface's total height is pitch x number of slices (array layers, x samples for the array MSAA layout, or depth for a 3D
+   Tile4 surface).
+
+Alignment fields in the surface state on Xe-HPG and later: horizontal (DW0 bits 15:14) is in **bytes**, 0 = 16, 1 = 32, 2 = 64,
+3 = 128, except for formats whose block is a multiple of three bytes, where it is in elements; vertical (DW0 bits 17:16) is in rows,
+1 = 4, 2 = 8, 3 = 16. Tile64 surfaces and surfaces with one level, one slice and depth 1 are programmed as 128 bytes by 4 rows
+whatever their real alignment.
+
+**Multisample layouts.** Colour render targets use the array layout (MSS): each sample is a separate slice, except that with
+Tile64 the sample index enters the tile swizzle (the multisample rows of the Tile64 table above). Depth, stencil and HiZ use the
+interleaved layout (IMS): the surface is allocated at the sample grid size, width x 2 and height x 1 for 2 samples, 2 x 2 for 4,
+4 x 2 for 8 and 4 x 4 for 16, and the single-sample Tile64 swizzle is used.
+
+**HiZ surface sizing.** A HiZ surface is built for every depth surface that is not a stencil, not sparse and not opted out:
+
+- Same dimension type, logical width, height, depth, level count and array length as the depth surface; one sample even when the
+  depth surface is multisampled (HiZ covers pixels, not samples).
+- Format: 128 bits per block, one block covering 8 x 8 depth pixels on Xe-HPG and later (8 x 4 before).
+- Alignment: 16 x 16 depth pixels, which is 2 x 2 HiZ blocks.
+- Tiling: the HiZ tiling, whose tile is 16 x 16 blocks in 128 bytes x 32 rows (4 KiB). In `3DSTATE_HIER_DEPTH_BUFFER` the tiled-mode
+  field is programmed as Tile4 on Xe-HPG and later (it was "none" on Gen12.0).
+- The command takes the HiZ row pitch minus 1 and the QPitch (array pitch in rows divided by 4) of the HiZ surface.
+- The pitch must fit the width of the command's pitch field.
+
+**MCS surface sizing** (only for array-layout, multisampled colour surfaces; 2D, one level):
+
+| Samples | MCS bits per pixel |
+|---|---|
+| 2 | 8 |
+| 4 | 8 |
+| 8 | 32 |
+| 16 | 64 |
+
+The MCS is a single-sampled 2D surface with the main surface's logical width, its height rounded up to the main surface's vertical
+alignment, the same array length, Tile4 tiling, and an alignment of (1024 / MCS bits per pixel) x 4 elements, that is 128 bytes
+wide by 4 rows.
+
+Sources: Mesa `src/intel/isl/isl.c` (`isl_choose_miptail_start_level`, `tiling_max_mip_tail`, `isl_calc_phys_slice0_extent_sa_gfx4_2d`,
+`isl_calc_array_pitch_el_rows_gfx4_2d`, `get_image_offset_sa_gfx4_2d`, `isl_choose_image_alignment_el`, `isl_surf_get_hiz_surf`,
+`isl_surf_get_mcs_surf`, `isl_get_interleaved_msaa_px_size_sa`, the HiZ tile in `isl_tiling_get_info`), `isl_gfx8.c` (multisample
+layout), `isl_genX_helpers.h` (alignment and QPitch encoding), `isl_surface_state.c`, `isl_emit_depth_stencil.c`,
+`isl_format_layout.csv`, and `genxml/xe2.xml`.
+
+**MOCS and PAT.** Caching is chosen per page by the PAT (9.5); surface and buffer MOCS fields carry index 1 for every usage in
+Mesa (9.6 gives the per-usage rule and what index 1 means).
 
 **Compute.** `STATE_COMPUTE_MODE` grows to 3 dwords with a second mask word; Mesa sets "UAV coherency mode" to "flush data-port L1"
 on every queue, and on compute queues programs the asynchronous compute thread limits (pixel async limit disabled, Z-pass limit 60,
@@ -1601,6 +1915,23 @@ formats; Xe3 adds variable register allocation, Xe3P new instructions. See [Exec
 command-streamer pre-fetch means a batch must not place a command that changes addressing closer than 4096 bytes (render), 1024
 bytes (compute) or 512 bytes (other engines) to the end of mapped memory: keep that much padding after the last command.
 
+**Variable register allocation (VRT), Xe3 and later.** Each shader stage tells the hardware how many GRF registers a thread of the
+kernel needs, in blocks of 32 registers; fewer registers let more threads share an EU. The field is "Registers Per Thread" in
+`INTERFACE_DESCRIPTOR_DATA` (DW2 bits 30:26), `3DSTATE_VS`, `3DSTATE_DS` and `3DSTATE_PS` (DW3 bits 5:0), `3DSTATE_GS` (DW7 bits
+31:26), `3DSTATE_HS` (DW1 bits 9:4), and `3DSTATE_MESH_SHADER` and `3DSTATE_TASK_SHADER` (DW3 bits 25:20) (genxml `xe3.xml`).
+
+- Encoding: value = registers / 32 - 1. Allowed register counts on Xe3: 32, 64, 96, 128, 160, 192 and 256 (values 0 to 5 and 7);
+  224 (value 6) is not supported. Before Xe3 the only count is 128 (value 3), which is also what Mesa uses when VRT is turned off
+  by debug option (`intel/common/intel_common.c` `intel_register_blocks`, `intel_register_blocks_bits`).
+- Choice: round the number of registers the compiled kernel uses up to a multiple of 32 and take the smallest allowed count at
+  least that large; if none is (more than 256 used), take the largest. A kernel compiled with 256 registers per thread must be
+  dispatched with value 7.
+- Mesa's performance model assumes threads per EU = 32 / max(3, value + 1): 10 threads up to 96 registers, 8 at 128, 6 at 160, 5 at
+  192, 4 at 256 (`brw_analysis_performance.cpp`). That is Mesa's estimate, not a documented hardware rule.
+- The thread-payload layouts (which registers hold the dispatch mask, coordinates, barycentrics, push constants), including the
+  Xe2 and later forms, are in [ExecutionUnitIsa.md](ExecutionUnitIsa.md), section 11.12 (source: Mesa
+  `intel/compiler/brw/brw_thread_payload.cpp`).
+
 ## 12. Display
 
 The display engine is driven by the same kernel driver but is a separate IP block with its own version (1.1): Battlemage has the
@@ -1609,14 +1940,48 @@ same description as 20.00 and 30.00 in the display driver. Everything about plan
 and hot plug is in [DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md). Points where the graphics core and display meet:
 
 - Scanout buffers must be mapped in the GGTT, must not use Tile64, and should use the scanout PAT index (6, or 11 when
-  compressed) for user mappings in a VM. Display can decompress flat-CCS render compression on these platforms (unverified for
-  every format; see the display document).
+  compressed) for user mappings in a VM.
+- **Compressed scanout (12.1).**
 - On discrete parts a transient-display flush (9.7) is needed before the display reads a framebuffer that was rendered through a
   transient cache policy.
 - The display interrupt is bit 16 of `GFX_MSTR_IRQ` (14).
-- Lunar Lake display workaround 22019338487 (display variant): affects how the display side handles GGTT updates during flips (see
-  the display document) (unverified detail).
+- Lunar Lake display workaround 22019338487 (display variant, condition: platform Lunar Lake, any stepping): the boot
+  console framebuffer that the driver allocates for itself must not be placed in stolen memory, even when stolen memory is large
+  enough; it is allocated in system memory (write-combined) and mapped through the GGTT instead (`xe/display/xe_display_bo.c`,
+  stolen-memory preference for the console framebuffer; `xe_device_wa_oob.rules`). This is the only action the display variant
+  takes; the GGTT-write part of the workaround (dummy `GMD_ID` writes, frequency caps) belongs to the GT variant of 9.2 and 15.1.
 - Crescent Island has no display.
+
+### 12.1 Compressed scanout
+
+The display engine of every platform here except Crescent Island reads flat-CCS compressed framebuffers and decompresses them
+itself. There is no auxiliary surface: the compression state lives in the flat CCS (9.1) of the pages, and the plane only has to
+be told to expect it.
+
+| Item | Integrated (LNL, PTL, WCL, NVL) | Discrete (BMG) |
+|---|---|---|
+| Framebuffer modifier | `I915_FORMAT_MOD_4_TILED_LNL_CCS` (Intel modifier 16) | `I915_FORMAT_MOD_4_TILED_BMG_CCS` (Intel modifier 17) |
+| Display versions accepted | 20 and later, integrated only | 14 and later, discrete only |
+| Planes in the framebuffer | one per colour plane (no CCS plane, no clear-colour plane) | same |
+| Plane control | Tile4 tiling with render decompression enabled; no media decompression, no clear colour | same |
+| Memory | any; mapped with a compressed PAT index (11 for scanout) | must be physically contiguous in 64 KiB units in local memory, size a multiple of 64 KiB |
+| Mesa placement of an imported buffer | uncached, compressed, scanout heap in system memory | compressed scanout heap in local memory |
+
+Formats the plane accepts with these modifiers: XRGB8888, XBGR8888, ARGB8888, ABGR8888, XRGB2101010, XBGR2101010, ARGB2101010,
+ABGR2101010 and the four 16-bit float RGB formats. YUV formats (NV12, P010, P012, P016, packed 4:2:2, XYUV) are not accepted
+compressed, because there is no media-compression modifier on Xe2 and later; neither are RGB565, C8 or the 12/16-bit YUV
+formats. Mesa additionally offers a modifier only when the render-target format supports lossless colour compression (CCS_E) in
+its format table (`isl_format.c`).
+
+Further rules for compressed planes (same as for earlier CCS planes): stride alignment is at least four Tile4 tiles wide (16 KiB
+surface alignment when the plane would otherwise need less); asynchronous flips are allowed with both modifiers (unlike the
+clear-colour modifiers of Xe-HPG). Discrete scanout of anything rendered with a transient-display policy needs the TD flush of 9.7
+before the flip.
+
+Sources: `include/uapi/drm/drm_fourcc.h` (modifiers 16 and 17), `i915/display/intel_fb.c` (modifier table and platform
+filters), `i915/display/skl_universal_plane.c` (plane control bits, format filter `tgl_plane_format_mod_supported`, surface
+alignment, async-flip list), Mesa `src/intel/isl/isl_drm.c` and `src/gallium/drivers/iris/iris_resource.c`,
+`iris_bufmgr.c`.
 
 ## 13. Video and other engines
 
@@ -1636,6 +2001,273 @@ and hot plug is in [DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md). Point
 - **Parallel submission**: a video decode or enhancement job may span several engines of one class (one context per engine, started
   together).
 - **Media power wells**: besides forcewake, each VCS n has two power-gate enable bits (HCP and MFX/VDEnc; 15.2).
+
+### 13.1 Video codec programming
+
+The command order per codec, the internal buffers and the status registers of Xe-HPG / Xe-LPM+
+([XeHPG.VideoProgramming.md](XeHPG.VideoProgramming.md)) still apply. What is new in this family is in
+[Xe2Xe3.VideoProgramming.md](Xe2Xe3.VideoProgramming.md), with the generated command layouts and buffer tables in
+[Xe2Xe3.VideoCommands.md](Xe2Xe3.VideoCommands.md):
+
+- **VVC (H.266) decode** on a new fixed-function pipe, VVCP (media opcode 15), on Lunar Lake, Panther Lake, Nova Lake and Crescent
+  Island (not Battlemage, not Wildcat Lake). Long-format decode is driven entirely by the driver; short-format decode first runs a
+  HuC kernel that writes the slice commands.
+- **AQM (VDAQM)**, a quality-metrics block that computes per-plane squared-error sums of the reconstructed picture during HEVC, AV1
+  and AVC VDENC encode (all parts, Battlemage included), and from Xe3 on luma and chroma histograms during decode.
+- **AV1**: hardware film grain (also on Meteor Lake in Intel's driver; from version 20 in Mesa), Profile 1 (4:4:4) decode from Xe3
+  with its own buffer and row-store tables, and 4:2:2 tables in the Xe3P code.
+- **`VD_PIPELINE_FLUSH`** DW1 gains "done" and "flush" bits for VDAQM (bits 7 and 22) and VVCP (bits 8 and 23).
+
+### 13.2 Performance counters (OA)
+
+The observation architecture (OA) samples hardware counters into a ring buffer in memory, periodically and on triggers, and can
+also keep per-context counters. Everything here is from Linux `xe_oa.c`, `xe_oa_types.h` and `regs/xe_oa_regs.h` unless another
+source is named; the user interface (observation ioctl 0x0B, the OA unit query 8, the stream properties) is in
+[MemoryAndSubmission.UapiXe.md](MemoryAndSubmission.UapiXe.md). The metric sets themselves, generated from Mesa's
+`src/intel/perf/oa-lnl.xml`, `oa-bmg.xml` and `oa-ptl.xml`, are in [Xe2Xe3.OaCounters.md](Xe2Xe3.OaCounters.md) (counters and their
+equations) and [Xe2Xe3.OaConfigs.md](Xe2Xe3.OaConfigs.md) (register programming). Mesa has no metric files for Xe3P or Crescent
+Island; igt-gpu-tools has one for Crescent Island (including the only MERT set) and newer Lunar Lake and Battlemage files with five
+more sets each, generated into [Xe2Xe3.OaIgt.md](Xe2Xe3.OaIgt.md).
+
+#### 13.2.1 Units
+
+| Unit | Where | Unit index | Engines attached | Report formats accepted |
+|---|---|---|---|---|
+| OAG | primary GT | 0 | render, compute | the PEC formats (and the older OAG/OAR/OAC types, which Xe2 does not register) |
+| MERT OA | primary GT of a part with a MERT (Crescent Island) | 1 | none | OAM, OAM_MPEC; with workaround 14026746987 only `MPEC8u32_B8_C8` |
+| OAM_SAG | media GT | 0 | none (the GSC engine is never attached; streams can still be opened) | OAM, OAM_MPEC |
+| OAM SCMI 0 | media GT | 1 | integrated parts: every video decode and enhancement engine | OAM, OAM_MPEC |
+| OAM SCMI 1 | media GT of a discrete part | 2 | discrete parts: see below | OAM, OAM_MPEC |
+
+On a discrete part the video engines are split between SCMI 0 and SCMI 1: a video enhancement engine on a media version below 35
+goes to unit (instance & 1) + 1; every other video engine goes to unit ((instance / 2) & 1) + 1. Unit indices are local to a GT;
+the kernel numbers all units of the device consecutively. A fused-off engine can leave a unit with no engines; it still works.
+
+Register blocks. OAG uses fixed offsets; each OAM unit has one block at a base (SAG `0x13000`, SCMI 0 `0x14000`, SCMI 1 `0x14800`,
+plus the media GT displacement `0x380000`, so `0x393000`, `0x394000`, `0x394800`); MERT OA has its own fixed block:
+
+| Register | OAG | OAM (base +) | MERT OA |
+|---|---|---|---|
+| Control (`OACONTROL`) | `0xDAF4` | `0x194` | `0x1453A0` |
+| Debug (`OA_DEBUG`, masked) | `0xDAF8` | `0x198` | `0x1453A4` |
+| Status (`OASTATUS`) | `0xDAFC` | `0x19C` | `0x1453A8` |
+| Head pointer | `0xDB00` | `0x1A0` | `0x1453AC` |
+| Tail pointer | `0xDB04` | `0x1A4` | `0x1453B0` |
+| Buffer (`OABUFFER`) | `0xDB08` | `0x1A8` | `0x1453B4` |
+| Context control (`OAGLBCTXCTRL`) | `0x2B28` | `0x1BC` | `0x1453C8` |
+| MMIO trigger | `0xDB1C` | `0x1D0` | `0x1453CC` |
+
+Fields:
+
+| Register | Bits | Meaning |
+|---|---|---|
+| `OACONTROL` (OAG) | 27:22 | PES disaggregation enable; the kernel sets all six bits for OAG streams on version 20 and later |
+| | 18:16 | compute engine select: the instance of the compute engine whose context counters are wanted (0 for render) |
+| | 9 | report the B and C counters (format flag) |
+| | 8 | counter size (format flag: 1 = 64-bit counters) |
+| | 4:2 | counter select (format code) |
+| | 0 | counter enable |
+| `OACONTROL` (OAM, MERT) | 3:1 | counter select; bits 9, 8 and 0 as for OAG |
+| `OA_DEBUG` | 14 | disable the MMIO trigger |
+| | 13 | start-trigger scope control |
+| | 12 | buffer size select: the size field of `OABUFFER` counts in units 8 times larger |
+| | 8, 7 | disable the count qualifier of start trigger 2, 1 |
+| | 6 | include the clock ratio in reports |
+| | 5 | disable clock-ratio reports |
+| | 1 | disable context-switch reports |
+| `OASTATUS` | 6 | MMIO trigger queue full |
+| | 2 | counter overflow |
+| | 1 | buffer overflow |
+| | 0 | report lost |
+| Head, tail pointer | 31:6 | GGTT address of the next report to read (head) and of the end of written data (tail) |
+| `OABUFFER` | 31:6 | GGTT address of the buffer |
+| | 5:3 | size: log2(bytes) - 17 (128 KiB = 0 ... 16 MiB = 7); with `OA_DEBUG` bit 12, log2(bytes) - 20 (32 MiB = 5 ... 128 MiB = 7) |
+| | 0 | memory select: 1 = GGTT (0 = per-process GTT) |
+| Context control | 7:2 | timer period exponent e: one report every 2^(e+1) timestamp ticks |
+| | 1 | timer (periodic sampling) enable |
+| | 0 | counter resume |
+
+Other registers the kernel touches: `SQCNT1` (`0x8718`) bit 30 performance-monitor enable and bit 29 "OA bytes per clock" reporting
+(both set while a stream is open, on every part here); `OAM_COMPRESSION_T3_CONTROL` (`0x1C2E00`, media GT) bit 4 latency measurement
+enable, set for OAM and OAM_SAG streams on version 30 and later and never cleared by the kernel; `RPM_CONFIG1` (`0xD04`) bit 9 NOA
+enable, cleared when a stream closes on GT versions below 35; `SYS_MEM_LAT_MEASURE` (`0x145194`) bit 31, which a configuration may
+not set on Crescent Island (workaround 14026779378). The per-context OA registers are `OAR_OACONTROL` (`0x2960`: bits 3:1 counter
+select, 0 enable), `OAC_OACONTROL` (`0x15114`, same fields), and `OACTXCONTROL` at engine base + `0x360` (bit 0 counter resume).
+The older `OA_TLB_INV_CR` (`0xCEEC`) invalidation after disabling is not used from version 20 on.
+
+#### 13.2.2 Report formats
+
+| Format | Counter select | Size (bytes) | Type | Counter size bit | B/C bit |
+|---|---|---|---|---|---|
+| `MPEC8u64_B8_C8` | 1 | 192 | OAM_MPEC | 0 | 0 |
+| `MPEC8u32_B8_C8` | 2 | 128 | OAM_MPEC | 0 | 0 |
+| `PEC64u64` | 1 | 576 | PEC | 1 | 0 |
+| `PEC64u64_B8_C8` | 1 | 640 | PEC | 1 | 1 |
+| `PEC64u32` | 1 | 320 | PEC | 0 | 0 |
+| `PEC32u64_G1` | 5 | 320 | PEC | 1 | 0 |
+| `PEC32u32_G1` | 5 | 192 | PEC | 0 | 0 |
+| `PEC32u64_G2` | 6 | 320 | PEC | 1 | 0 |
+| `PEC32u32_G2` | 6 | 192 | PEC | 0 | 0 |
+| `PEC36u64_G1_32_G2_4` | 3 | 320 | PEC | 1 | 0 |
+| `PEC36u64_G1_4_G2_32` | 4 | 320 | PEC | 1 | 0 |
+
+These are all the formats the kernel registers for version 20 and later; every one has the 64-bit report header. The control value
+is (counter select shifted to the unit's counter-select field) | (B/C bit << 9) | (counter size bit << 8). Mesa uses only
+`PEC64u64` (its "576B_PEC64LL") for the render and compute sets, and its two media sets name the 128-byte `MPEC8u32_B8_C8` layout
+("128B_MPEC8_NOA16").
+
+Report layout with the 64-bit header (Mesa `src/intel/perf/intel_perf.c`, `intel_perf.h`):
+
+| Bytes | Content |
+|---|---|
+| 0-3 | report id; bits 25:19 the reason the report was written (bit 25, reason bit 6, = written because of an MMIO trigger) |
+| 8-15 | timestamp (64 bits), in ticks of the GT reference clock (7.3) |
+| 16-19 | context id (`0xFFFFFFFF` = none) |
+| 24-31 | GPU clock count (64 bits) |
+| 32-543 | `PEC64u64`: counters 0 to 63, 64 bits each, counter n at byte 32 + 8n |
+| 544-575 | not used by Mesa or igt (see 19.4) |
+
+For the 128-byte media format, igt-gpu-tools places eight 32-bit media counters at byte 32, eight 32-bit B counters at byte 64 and
+eight 32-bit C counters at byte 96; for the 192-byte format, eight 64-bit counters at byte 32, B (32-bit) at 96 and C (32-bit) at
+128. Both reports start with the same 32-byte header (timestamp at byte 8, clock count at byte 24). The offsets are in igt's Meteor
+Lake test table (`tests/intel/xe_oa.c`) and in its report accumulator (`lib/xe/xe_oa.c`), which its metric code generator
+(`lib/xe/oa-configs/oa-metricset-codegen.py`) applies unchanged to Lunar Lake, Battlemage, Panther Lake and Crescent Island; igt's
+Lunar Lake test table itself gives no offsets. igt also decodes the MERT unit's `128B_MERT_PEC8` reports with the 128-byte layout.
+No Xe2 report has been checked on hardware (19.5). Mesa's `A n READ` in the media sets refers to media counter n.
+
+The timestamp frequency is the reference clock of the GT on every part here (the shifted variant is a workaround of 12.55 to 12.60
+only). A periodic exponent e (0 to 31) gives a period of 2^(e+1) / frequency seconds.
+
+#### 13.2.3 Opening and running a stream
+
+1. Choose the unit, the format (it must be one the unit accepts, 13.2.1), the buffer size (a power of two from 128 KiB to 128 MiB,
+   default 16 MiB) and the metric configuration. Hold runtime power and all forcewake domains for the life of the stream, so the
+   GT does not enter RC6.
+2. Allocate the buffer in system memory, mapped in the GGTT (on Crescent Island the MERT OA buffer goes in local memory instead,
+   workaround 14026633728). With sampling on an OAG unit, Xe2 and later fill the buffer only up to the largest multiple of the report
+   size ("overrun mode": no report is split at the end), so the usable ring size is size - (size mod report size).
+3. Write `OA_DEBUG` (masked): set bits 5 and 6, and on version 20 and later bits 13, 8 and 7 (needed for the PEC counters to count);
+   clear bit 1 if reports are wanted, else set it; set bit 12 if the buffer is larger than 16 MiB, else clear it; clear bit 14 if
+   reports are wanted, else set it.
+4. Write the context control register: bit 0, plus bit 1 and the exponent in 7:2 for periodic sampling.
+5. Set bits 30 and 29 of `SQCNT1`. For an OAM or OAM_SAG stream on version 30 and later, set bit 4 of `0x1C2E00`.
+6. If the stream is bound to a render or compute context, program that context's counters (13.2.4).
+7. Write the metric configuration: one batch of `MI_LOAD_REGISTER_IMM` commands (at most 126 registers each) with every register of
+   the configuration in order, run on the stream's context if it has one, else on a kernel context of the unit's engine; wait for
+   it to finish (or signal the caller's sync objects when it does).
+8. Initialise the buffer: write 0 to `OASTATUS`; write the buffer's GGTT address to the head pointer; write `OABUFFER` (address,
+   size field, bit 0); then write the same address to the tail pointer (the buffer register must be written after the head and
+   before the tail for the overflow bit to work). Zero the whole buffer: the reader relies on the report id and timestamp being 0
+   in reports not yet written.
+9. Enable: read-modify-write the control register's used bits (all the fields of the table above) with the format value, the compute
+   engine select, bit 0, and for OAG on version 20 and later bits 27:22.
+10. Poll (Linux every 5 ms) or wait for the requested number of reports.
+
+Reading:
+
+1. Read the tail pointer and subtract the buffer address. A value outside the ring means the device stopped or was reset.
+2. The tail advances in 64-byte steps, not in reports: subtract (tail - last known tail) mod report size, which is a report still
+   being written.
+3. Walk back from there one report at a time while the report's id and timestamp are both 0: those reports have not landed in
+   memory yet. What remains between head and this tail is complete.
+4. Copy each report out. After each one, clear its report id and timestamp (if the ring size is a multiple of the report size), or
+   zero the whole report, wrapping at the end of the ring (otherwise).
+5. Write the new head (buffer address + offset, bits 31:6) to the head pointer.
+6. Read `OASTATUS`, clear only bits 6, 2, 1 and 0 (read-modify-write), and report them to the user.
+
+Closing: clear the used bits of the control register and wait up to 50 ms for bit 0 to read 0; set `OA_DEBUG` bit 14 again; turn the
+context counters off (13.2.4); on GT versions below 35 clear `RPM_CONFIG1` bit 9; clear `SQCNT1` bits 30 and 29. At driver load the
+kernel writes 0 to the control register of every unit and sets `OA_DEBUG` bit 14.
+
+#### 13.2.4 Per-context counters (OAR and OAC)
+
+For a stream bound to a context, the kernel submits on that context a batch of `MI_LOAD_REGISTER_IMM` that sets, for a render
+context: `OACTXCONTROL` = 1, `OAR_OACONTROL` = format value with bit 0, and `RING_CONTEXT_CONTROL` (engine base + `0x244`,
+masked) bit 8 "OAC context enable"; for a compute context: first `OACONTROL` of OAG = the compute engine select alone (which lets the
+context program `OAC_OACONTROL`), then `OACTXCONTROL` = 1, `OAC_OACONTROL` = format value with bit 0, and `RING_CONTEXT_CONTROL` bits
+8 and 7 ("run alone"). Disabling writes the same registers with the enable bits cleared. Video contexts have no per-context
+counters.
+
+#### 13.2.5 Which registers a configuration may write
+
+The kernel rejects a configuration with a register outside these ranges (version 20 and later):
+
+| Range | Registers |
+|---|---|
+| `0xE458`, `0xE558`, `0xE658`, `0xE758`, `0xE45C`, `0xE55C`, `0xE65C` | EU flexible counter selectors (`EU_PERF_CNTL0` to `6`) |
+| `0x5194` | system memory latency measurement, 3D |
+| `0x8704` | local memory latency measurement |
+| `0xB01C` | LNCF miscellaneous configuration 0 |
+| `0xB1BC` | L3 bank latency measurement |
+| `0xD0E0`-`0xD0F4` | VISA control |
+| `0xE18C` | sampler mode |
+| `0xE590` | TDL/LSC latency measurement |
+| `0x13000`-`0x137FC` | PES (performance event select): 512 dwords, named from `PES_0_PESL0` to `PES_63_UPPER_PESL3` (64 selectors, four groups PESL0 to PESL3, a lower and an upper dword each; the order inside the range is not given, 19.4) |
+| `0x145194` | system memory latency measurement (SoC); bit 31 refused on Crescent Island |
+| `0x145340`-`0x14537C` | MERT PES 0 to 7 |
+| `0x393200`-`0x39323C`, `0x394200`-`0x39423C`, `0x394A00`-`0x394A3C` | MPES 0 to 7 of OAM SAG, SCMI 0, SCMI 1 (lower and upper dword) |
+| `0x2B2C`, `0xD900`-`0xD97C`, `0xDC00`-`0xDC48`, `0xDD00`-`0xDD48` | OAG start and report triggers, counter event controls, OAA (inherited ranges) |
+| `0x393000`-`0x39307C` | OAM start and report triggers, counter event controls (inherited ranges) |
+
+#### 13.2.6 MERT OA (Crescent Island)
+
+Crescent Island has a second unit on the primary GT, MERT OA (unit type 3 in the interface), for the memory and fabric side; its
+registers are in the third column of 13.2.1 and its event selectors are the MERT PES range above. Three device workarounds apply:
+14026633728 (its buffer is placed in local memory), 14026746987 (only the 128-byte `MPEC8u32_B8_C8` format), 14026779378 (no
+configuration may set `SYS_MEM_LAT_MEASURE` bit 31). The only public metric set for it is igt's `MertExtSet`
+([Xe2Xe3.OaIgt.md](Xe2Xe3.OaIgt.md) 1.8): MERT PES 0-3 = `0x6400`-`0x6403` (upper dwords 0), counting host-to-device-memory and
+system-memory reads and writes as media counters 0-3 of a 128-byte report.
+
+### 13.3 EU stall sampling
+
+Each Xe-core can record, at a fixed interval, the instruction pointer of its threads together with why they were stalled
+(Linux `xe_eu_stall.c`, `regs/xe_eu_stall_regs.h`; record layouts also in Mesa `src/intel/perf/xe/intel_perf.c`). Supported on every
+part of this family except in a virtual function. All registers are replicated per Xe-core (steered, 5.3); write them with
+multicast and read them per Xe-core:
+
+| Register | Offset | Fields |
+|---|---|---|
+| `EUSTALL_BASE` | `0xE520` | 31:6 GGTT address of the buffer (all Xe-cores' areas, back to back); 5:3 per-Xe-core size in units of 256 KiB; 1 sampling enable |
+| `EUSTALL_BASE_UPPER` | `0xE524` | upper address bits (0: GGTT addresses are 32-bit) |
+| `EUSTALL_REPORT` (masked) | `0xE528` | 15:2 write pointer in 64-byte lines, with one extra wrap bit; 1 overflow (data dropped) |
+| `EUSTALL_REPORT1` (masked) | `0xE52C` | 15:2 read pointer, same encoding |
+| `EUSTALL_CTRL` (masked) | `0xE53C` | 9:3 MOCS index (the uncached index x 2); 2:0 sampling rate multiplier m: one sample every 251 x m cycles (m = 1 to 7) |
+
+Each Xe-core has its own area of 512 KiB (Linux's fixed size) at Xe-core number x 512 KiB; the buffer covers Xe-cores 0 to the
+highest enabled one, and the areas of fused-off Xe-cores stay unused. The
+pointers count 64-byte lines over twice the area size, so read and write pointer equal means empty and differ only in the wrap bit
+means full.
+
+Record (64 bytes on every part; the fields move on Xe3P):
+
+| Field | Xe2, Xe3 bits | Xe3P bits |
+|---|---|---|
+| Instruction pointer | 28:0 | 60:0 |
+| Stall counts, 8 bits each: thread dependency (TDR), other, control, pipe stall, send, distance/accumulator, scoreboard (SBID), sync, instruction fetch, active | 29 to 108, in that order | 61 to 140, in that order |
+| Execution unit id | 111:109 | 143:141 |
+| End flag | 112 | 144 |
+
+Each count is the number of samples in which at least one thread waited for that reason; "active" counts samples with no thread
+waiting.
+
+Sequence:
+
+1. Hold runtime power and render forcewake. On graphics 35.11 (workaround 14027054324): write 1 << 5 (enable request) to the
+   software scratch register 0 (`0x4F000`) and poll until its bits 6:5 are both set (acknowledge), up to 10 ms.
+2. For each Xe-core: read `EUSTALL_REPORT`. If bit 1 is set from a previous session, clear it: on version 20 and later by a masked
+   write of 0 to bit 1 (PVC wrote 1). Copy the write pointer into `EUSTALL_REPORT1` (masked), so the area starts empty.
+3. Write `EUSTALL_CTRL` = MOCS and rate; `EUSTALL_BASE_UPPER` = 0; `EUSTALL_BASE` = address | size code (2 for 512 KiB) | bit 1.
+4. Poll (Linux every 5 ms): per Xe-core read the write pointer, note bit 1 (dropped data), and add up the bytes available. If
+   `EUSTALL_BASE` reads 0, a GT or engine reset cleared the unit and the stream must be restarted.
+5. To read: copy from the read offset up to the write offset (handling the wrap), advance the read pointer, write it to
+   `EUSTALL_REPORT1`, and clear a pending overflow bit as in step 2.
+6. To stop: write 0 to `EUSTALL_BASE`; on 35.11 write 1 << 6 (disable request) to scratch register 0 and poll bits 6:5 for 0.
+
+The sampling rates are reported to user space as cycle counts (251, 502, ... 1757). The instruction pointer is in units of 8 bytes,
+counted from the Instruction Base Address of `STATE_BASE_ADDRESS`: Mesa's `intel_monitor` tool (`src/intel/tools/intel_monitor_eustall.c`)
+shifts the field left by 3 and matches the result against the byte offsets that `INTEL_DEBUG=shaders-lineno` prints for each
+shader, which anv computes from the start of its shader heap, the address it programs as the Instruction Base Address
+(`src/intel/vulkan/anv_shader.c`, `genX_cmd_buffer.c`). Neither Linux nor a document states it; only Mesa's tool relies on it (19.5).
 
 ## 14. Interrupts
 
@@ -1744,13 +2376,206 @@ layout is in 14.6.
 
 ### 14.5 Hardware error reporting
 
-Bits 26 (correctable), 27 (non-fatal) and 28 (fatal) of `GFX_MSTR_IRQ` report hardware errors. For severity s read the device
-error status register (`DEV_ERR_STAT_REG`: correctable 0x10017C, non-fatal 0x100178, fatal 0x100174):
-bit 0 = GT error, bit 16 = SoC error, bit 17 = CSC error. For a GT error read the GT error status (correctable 0x100160,
-non-fatal 0x100164, fatal 0x100168; named bits include GuC, EU register file, EU instruction cache, shared local memory, FPU),
-count the errors, and write the value back to clear; then write the device status back. Fatal errors may require a reset through
-the survivability or FLR paths. On Crescent Island and versions with "uncorrectable error reporting" further vectors are read
-through the system controller; that path is not covered here.
+Hardware errors reach the driver in one of two ways. On discrete parts without a system controller (Battlemage, and the earlier
+Ponte Vecchio whose trees are given here because the registers are shared) they raise `GFX_MSTR_IRQ` bits and are read from a tree
+of status registers in the SG unit (`xe_hw_error.c`, `regs/xe_hw_error_regs.h`). On Crescent Island they are collected by the
+system controller and fetched through its mailbox (14.5.6); a hardware-error interrupt there is a routing fault, which the driver
+only logs. Integrated parts (Lunar Lake, Panther Lake, Wildcat Lake, Nova Lake) take no part: the driver ignores these interrupts
+on them. Virtual functions do not handle hardware errors.
+
+#### 14.5.1 Severity and the top-level register
+
+| Severity | `GFX_MSTR_IRQ` bit | `DEV_ERR_STAT` | Counter node it feeds (14.5.5) |
+|---|---|---|---|
+| correctable | 26 | `0x10017C` | correctable |
+| non-fatal | 27 | `0x100178` | uncorrectable |
+| fatal | 28 | `0x100174` | uncorrectable |
+
+`DEV_ERR_STAT` bits: 0 GT error (component "core compute"), 16 SoC error (component "SoC internal"), 17 CSC error. Other bits are
+not named by any source.
+
+For each severity whose master bit is set (the interrupt handler, 14.4, calls this with the master value it read):
+
+1. Read `DEV_ERR_STAT` of that severity. If it is 0, log "register blank" and stop (nothing to clear).
+2. If bit 17 (CSC) is set, run 14.5.2 and go to step 5 without looking at the other bits: the device cannot be recovered without a
+   firmware flash.
+3. For bit 0 run the GT tree (14.5.3); for bit 16 the SoC tree (14.5.4). Both count into the RAS counters.
+4. Other set bits, and bits 0 and 16 on a part without RAS counters (Battlemage), are not examined further; step 5 clears them.
+5. Write the value read back to `DEV_ERR_STAT` (write 1 to clear).
+
+All of this runs under the interrupt lock.
+
+#### 14.5.2 CSC errors (Battlemage)
+
+The CSC (the GSC of the card, HECI 1 at `0x373000`) reports its own failures:
+
+| Register | Offset | Content |
+|---|---|---|
+| `HEC_UNCORR_ERR_STATUS` | HECI base + `0x118` (`0x373118`) | bit 6 = an error reported by the firmware; other bits not named |
+| `HEC_UNCORR_FW_ERR_DW0` | HECI base + `0x124` (`0x373124`) | firmware error bits: 0 fatal, 1 CSE disabled, 2 flash descriptor corruption, 3 data corruption |
+
+1. Read `HEC_UNCORR_ERR_STATUS`. If it is 0, log and stop.
+2. If bit 6 is set, read `HEC_UNCORR_FW_ERR_DW0`; for each of its bits 0-3 that is set, log it and schedule the change to runtime
+   survivability mode (the survivability section of 15, which reads the boot-status words and wedges the device).
+3. Write the status value back to clear it.
+
+#### 14.5.3 GT error tree (Ponte Vecchio layout)
+
+The Linux driver walks this tree only on Ponte Vecchio; on Battlemage the GT bit of `DEV_ERR_STAT` is only cleared and the
+registers below are not read. Whether Battlemage implements them at the same offsets is not stated by any source (19.5).
+
+| Register | Correctable | Non-fatal | Fatal |
+|---|---|---|---|
+| `ERR_STAT_GT` | `0x100160` | `0x100164` | `0x100168` |
+| `ERR_STAT_GT_VECTOR` n | `0x1002A0` + 4n (n = 0-3) | not read | `0x100260` + 4n (n = 0-7) |
+
+Named `ERR_STAT_GT` bits: correctable: 15 EU register file, 14 EU instruction cache, 13 shared local memory, 1 GuC; fatal: 15 EU
+register file, 13 shared local memory, 6 GuC, 3 FPU.
+
+Vector meaning (one bit per unit instance; the count of set bits is the number of errors):
+
+| Vector | Unit |
+|---|---|
+| 0, 1 | Xe-core (subslice) |
+| 2, 3 | L3 bank |
+| 4, 5 | not named |
+| 6 | TLB |
+| 7 | L3 fabric |
+
+Sequence:
+
+1. Non-fatal: add 1 to the core-compute counter of the uncorrectable node and stop; no register is read.
+2. For each vector of the severity: read it; skip it if 0; add its number of set bits to the core-compute counter.
+3. On a non-zero vector 0 or 1, unless an earlier read already returned a non-zero value: read `ERR_STAT_GT` of the severity, add 1 for every set bit that is one of the named
+   bits of that severity, and write the value back if non-zero.
+4. Write each non-zero vector back to clear it.
+
+#### 14.5.4 SoC error tree (Ponte Vecchio layout)
+
+The SoC has two integrated error handlers (IEH): the master at `0x282000` and the slave at `0x283000` (both in the SoC block at
+`0x280000`). Each has, at its base:
+
+| Register | Offset | Content |
+|---|---|---|
+| Global error status, correctable | + `0x200` | per-source bits (below) |
+| Global error status, non-fatal | + `0x210` | |
+| Global error status, fatal | + `0x220` | |
+| `GSYSEVTCTL` | + `0x264` | system-event enable, one bit per severity (0 correctable, 1 non-fatal, 2 fatal) |
+| Local uncorrectable status (`LERRUNCSTS`) | + `0x280` | used for non-fatal and fatal |
+| Local correctable status (`LERRCORSTS`) | + `0x294` | |
+
+Global status bits of the master: 0 = its local status has errors, 1 = the slave IEH has errors, 2-9 HBM stack 0 channels 0-7,
+10-17 HBM stack 1 channels 0-7; the rest not named. Slave: 0 = its local status has errors, 1-8 HBM stack 2 channels 0-7, 9-16
+HBM stack 3 channels 0-7, 18 "ANR MDFI"; the rest not named.
+
+Local fatal bits, master: 0 malformed IOSF PCIe AER, 1 malformed IOSF PCIe ERR, 2 unsupported-request response, 3 SERR from the SPI
+controller, 4 base-die MDFI tile-to-tile, 6 base-die MDFI tile-to-chip, 8 CSC PSF command parity, 9 CSC PSF unexpected completion,
+10 CSC PSF unsupported request, 11 PCIe PSF command parity, 12 PCIe PSF unexpected completion, 13 PCIe PSF unsupported request,
+20 malformed MCA packet (HBM or power unit). Local non-fatal bits, master: 4, 6, 8, 9 as above and 10 PCIe PSF command parity
+(the meaning of bit 10 differs from the fatal register). Local fatal bits, slave: 0 malformed PCIe AER, 1 malformed PCIe ERR, 2
+unsupported request in the IEH, 3 from SERR sources, 20 malformed MCA packet.
+
+Sequence for severity s:
+
+1. Mask the severity: write the complement of bit s to `GSYSEVTCTL` of the master and of the slave.
+2. Correctable: write `0xFFFFFFFF` to the master's and slave's global and local correctable status registers (no counting) and go
+   to step 6.
+3. Read the master's global status. If bit 1 is set, handle the slave: read its global status; if its bit 0 is set, read its local
+   uncorrectable status, count each named bit (fatal only), and write it back; then count each named global bit and write the
+   global status back.
+4. If the master's bit 0 is set, read its local status, count each named bit of the matching (fatal or non-fatal) table, and write
+   it back.
+5. Count each named bit of the master's global status and write it back.
+6. Unmask: write 7 to both `GSYSEVTCTL` registers.
+
+"Count" adds 1 to the SoC-internal counter of the severity's node; bits without a name are ignored.
+
+At driver load, before it resets and installs the interrupt handler (discrete parts only, not in a virtual function), the driver reads
+`GFX_MSTR_IRQ` of each tile, runs the steps above for the errors latched before the driver started, and writes the master value
+back.
+
+#### 14.5.5 RAS counters for user space (DRM RAS netlink)
+
+Ponte Vecchio and Crescent Island (not Battlemage, not a virtual function) publish error counters through the generic DRM RAS
+netlink family (Linux `drivers/gpu/drm/drm_ras.c`, `Documentation/netlink/specs/drm_ras.yaml`, `include/uapi/drm/drm_ras.h`;
+the Xe names in `include/uapi/drm/xe_drm.h`).
+
+Generic netlink family `drm-ras`, multicast group `error-report`:
+
+| Command | Number | Use | Needs admin |
+|---|---|---|---|
+| list-nodes | 1 | dump: one reply per node | yes |
+| get-error-counter | 2 | do (one counter by node id and error id) or dump (every counter of a node) | yes |
+| clear-error-counter | 3 | do | yes |
+| error-event | 4 | sent to the multicast group | (event) |
+| get-error-threshold | 5 | do | yes |
+| set-error-threshold | 6 | do | yes |
+
+Attributes. Node: 1 node-id (u32), 2 device-name (string), 3 node-name (string), 4 node-type (u32; 1 = error counter). Counter: 1
+node-id, 2 error-id (u32), 3 error-name (string), 4 error-value (u32), 5 error-threshold (u32). Event: 1 device-name, 2 node-id,
+3 node-name, 4 error-id, 5 error-name, 6 error-value.
+
+Xe registers two nodes per device, named after the PCI address (`dddd:bb:ss.f`):
+
+| Node id | Node name | Errors (error id: name) |
+|---|---|---|
+| 0 | `correctable-errors` | 1 `core-compute`, 2 `soc-internal`, 3 `device-memory`, 4 `pcie`, 5 `fabric` |
+| 1 | `uncorrectable-errors` | the same five |
+
+On Ponte Vecchio the counters are the driver's own (14.5.3, 14.5.4) and clearing sets them to 0. On Crescent Island every query,
+clear and threshold operation becomes a system-controller command (get counter 0x03, clear counter 0x04, get threshold 0x05, set
+threshold 0x06, payloads in [GuCHuC.GscServices.md](GuCHuC.GscServices.md) 4.4) with the severity and component translated:
+
+| Netlink | Controller |
+|---|---|
+| severity 0 correctable | 1 |
+| severity 1 uncorrectable | 2 |
+| component 1 core compute | 2 |
+| component 2 SoC internal | 6 |
+| component 3 device memory | 1 |
+| component 4 PCIe | 4 |
+| component 5 fabric | 5 |
+
+Thresholds exist only for the correctable node. Controller statuses map to errors: 1 invalid argument, 2 not supported, 3 timed
+out, 4 I/O error, 5 no space, other values a protocol error. A reply of the wrong length is an I/O error.
+
+When the controller raises "counter threshold crossed" (event type 1 of "get pending event", GscServices 4.3), the driver takes the
+list of up to 16 error classes, drops those whose severity is not 1-3 or component not 1-6, and for the first class of each
+component reads the counter again and sends one `error-event` with the translated ids and the value.
+
+#### 14.5.6 Crescent Island: the system-controller path
+
+1. At the end of probe, and again when the PCIe error handler (below) reaches the "MMIO enabled" step, the driver asks the
+   controller for the pending SoC errors ("get SoC error" 0x01) and applies the recovery policy of
+   [GuCHuC.GscServices.md](GuCHuC.GscServices.md) 4.4: global uncorrectable core-compute errors need a reset; a CSC firmware error
+   turns on runtime survivability and disconnects the device; an IEH power-unit error wedges the device until a cold reset and
+   disconnects it; poison and data-parity memory errors are logged and count as recovered; double-bit ECC and anything else need a
+   reset.
+2. The engines report a local uncorrectable error (an error confined to one context) to the GuC; with GuC submission version
+   1.18.0 or later and the GT flag "uncorrectable error reporting" (Xe3P LPG, Xe3P XPC, Xe3P HPM media), the driver opts in with
+   KLV `0x4004` (no value), and the GuC then sends G2H `0x6005` with one dword, the GuC id of the context (`0xFFFFFFFF` = unknown,
+   only logged). The driver treats it as an engine reset of that context. This step is not limited to Crescent Island: it applies
+   to every GT with those IP versions. On Crescent Island the driver logs it only at debug level, because the hardware cannot tell
+   a GT translation fault from a real RAS error there.
+3. Upstream-port AER: the card's PCIe switch upstream port is two bridges above the GPU function. If it has an AER capability, the
+   driver clears a pending "uncorrectable internal error" (bit 22) in its uncorrectable status, makes that error non-fatal in the
+   severity register, unmasks it in the mask register, and saves the port's state, so internal errors arrive as non-fatal AER
+   events that reach the handler below.
+4. PCIe error handlers (`xe_pci_error.c`; registered on every part, used here through AER):
+
+   | Step | Action |
+   |---|---|
+   | error detected | permanent failure, boot survivability or an already wedged device: disconnect. Normal state: "can recover". Frozen: prepare for reset (mark wedged, declare every GT wedged, disable the PCI device) and ask for a reset |
+   | MMIO enabled | run step 1. If the wedge mode is "on any hang, no reset", wedge with no recovery and disconnect. Otherwise recovered → recovered, reset → prepare for reset and ask for a reset, disconnect → disconnect |
+   | slot reset | restore the PCI state, enable the device, remove and probe the driver again, and leave the new instance marked wedged until resume |
+   | resume | clear the wedged mark |
+
+5. `gpu_health` (sysfs, read and write): reading sends "get health" 0x0B and prints `ok`, `warning` or `critical`; writing one of
+   those words sends "set health" 0x0C. Only on parts with a system controller.
+6. Device-memory page offlining: a corrupted VRAM address (page aligned) is reserved in the VRAM allocator so it is never handed out
+   again; an address in the stolen GSM area cannot be reserved and asks for a secondary bus reset; an address outside VRAM is
+   ignored. A configfs switch per device (`disable_vram_page_offline`, read on Crescent Island only) turns this off. In the Linux
+   driver only a debugfs fault-injection file calls it; the RAS path logs double-bit ECC addresses and resets instead (19.3).
 
 ### 14.6 Memory-based interrupt pages
 
@@ -1787,6 +2612,66 @@ Handling a vector: for each engine, read its source byte; if non-zero write 0 to
 fired (the status byte for bit 0 need not be consulted, since the user interrupt is the only one enabled). For each GuC do the
 same with its source byte, handle a GuC-to-host event, and additionally test the status byte of its software interrupt 0 and
 clear it after handling. A byte value other than 0x00 or 0xFF is unexpected.
+
+### 14.7 SoC remapper, PMT telemetry, device UID and MERT errors
+
+**SoC remapper.** Two windows in the SoC block (`0x280000`) are redirected to SoC agents by `SG_REMAP_INDEX1` (`0x280008`): bits
+31:24 select the agent seen through the telemetry window, bits 23:16 the agent seen through the system-controller window. Each
+field is changed by read-modify-write under one lock, because the two users share the register. Battlemage has only the telemetry
+field; Crescent Island has both (feature table in 1.4). The system controller uses index 3 and writes 0 when the driver unloads
+([GuCHuC.GscServices.md](GuCHuC.GscServices.md) 4.1). No Linux code uses the telemetry field on Crescent Island (19.3).
+
+**Battlemage PMT telemetry** (`xe_vsec.c`, `regs/xe_pmt.h`; read by the Intel PMT class driver through `intel_vsec`, which the xe
+driver feeds with two capability headers instead of a PCI VSEC capability):
+
+| Header | Revision | Length | Entries | Entry size (dwords) | BAR | Discovery offset |
+|---|---|---|---|---|---|---|
+| telemetry (VSEC id 2) | 1 | `0x10` | 2 | 4 | 0 | `0x35B000` |
+| crash log (VSEC id 4) | 1 | `0x10` | 2 | 6 | 0 | `0x35B060` |
+
+The power unit's telemetry GUID is the dword at `0x35B004`. A GUID decodes as: bits 3:0 iteration, 7:4 segment, 11:8 SoC SKU,
+27:12 device (must be `0xE2F8` on Battlemage, which is not a PCI id), 29:28 capability (0 crash log, 1 telemetry, 2 watcher), 31:30
+record (0 power unit, 1 OOBMSM 0, 2 OOBMSM 1). The data window is at `0x360000`; the remapper index and the offset in the window
+follow from the GUID:
+
+| Record and capability | Remapper index | Offset in the window |
+|---|---|---|
+| power unit, telemetry | 0 | `0x200` |
+| power unit, watcher | 0 | `0x14A0` |
+| OOBMSM 0, watcher | 1 | `0x18D8` |
+| OOBMSM 0, telemetry | 1 | 0 |
+| OOBMSM 1, telemetry | 1 | `0x1000` |
+| OOBMSM 1, watcher | 1 | 0 |
+| power unit, crash log | 2 | 0 |
+| any other record, crash log | 4 | 0 |
+
+To read: take the PMT lock; refuse if the device is runtime suspended (no data); write the index into bits 31:24 of `0x280008`;
+copy from `0x360000` + offset + the caller's offset. Offsets in the power unit's telemetry record used by the driver: `0x30` energy
+(bits 31:0 package, 63:32 card; the hwmon energy inputs), `0xA0` power unit firmware version, `0x4B0` G7 residency, `0x4D0` ModS
+residency, `0x530` G2, `0x538` G6, `0x540` G8, `0x548` G10, `0x570` PCIe link L0, `0x578` L1, `0x580` L1.2 residency (64-bit
+counters, unit not given).
+
+**Device UID** (Crescent Island, not a virtual function): `CRI_DEVICE_UID` at `0x102008` is a 64-bit identifier of the SoC. Read it
+once at probe as two dwords (low at `0x102008`, high at `0x10200C`): read high, then low and high again, and repeat (at most 5
+times) until the high dword is the same twice. Linux shows it in the admin-only sysfs file `device_uid` as `0x` and 16 hex digits.
+
+**MERT errors and LMTT invalidation** (Crescent Island, `xe_mert.c`, `regs/xe_mert_regs.h`). The MERT is the unit that translates
+virtual-function accesses to local memory (its LMTT setup, `MERT_LMEM_CFG` `0x1448B0`, is in [GuCHuC.SrIov.md](GuCHuC.SrIov.md)).
+It interrupts through `GFX_MSTR_IRQ` bit 13 of the root tile.
+
+| Register | Offset | Fields |
+|---|---|---|
+| `MERT_TLB_CT_INTR_ERR_ID_PORT` | `0x145190` | 16:9 VF number; 5:0 error code: 0 none, 1 access to an unmapped GGTT entry, 5 LMTT fault, others not named |
+| `MERT_TLB_INV_DESC_A` | `0x14CF7C` | bit 0: write 1 to start an LMTT invalidation; reads 1 until it is done |
+
+Interrupt (bit 13):
+
+1. Read the error register. If non-zero, write 0. Code 0: nothing. Code 5: log at debug level (a VF touched memory it does not
+   own). Code 1 or any other: wedge the device with "rebind and bus reset" as the recovery.
+2. If an invalidation is outstanding and bit 0 of `MERT_TLB_INV_DESC_A` reads 0, mark it finished and wake the waiters.
+
+Invalidation (after the LMTT changes): if none is outstanding, mark one outstanding and write 1 to `MERT_TLB_INV_DESC_A`; then wait
+up to 250 ms for the interrupt to finish it (time-out error otherwise). Several callers share one outstanding invalidation.
 
 ## 15. Power, clocks, thermal, reset
 
@@ -1893,14 +2778,95 @@ Used at driver unload (and optionally at load) to return the device to its power
 
 If pcode never reports ready, or reports a boot failure in its scratch registers, the driver does not bring up the GTs. It
 exposes only what is needed to recover the card: the MEI interface to the CSC for re-flashing firmware, the hardware monitor, and
-the status words read from `PCODE_SCRATCH(n)` (0x138320 + 4n). Field meanings are in the Registers file; the recovery protocol
-itself is outside this document.
+the status words read from `PCODE_SCRATCH(n)` (0x138320 + 4n). Field meanings are in the Registers file. Battlemage and later
+discrete parts only; never on a virtual function (`xe_survivability_mode.c`, `xe_pcode_api.h`).
+
+**Entering at boot.** After the early wait for pcode (whether it succeeded or timed out), and before the GTs are probed, read
+`PCODE_SCRATCH(0)` (the "capability info" word). Bits 3:1 are the boot status: 4 is a critical failure, 7 a non-critical failure,
+any other value is no failure. The mode is entered when the status is 4 or 7, or when the administrator forces it; a pcode time-out
+with any other status fails the probe without entering the mode. Bits 31:29 give the breadcrumb version. With a version below 2 a
+critical failure cannot be recovered by the driver: log the words and fail the probe. From version 2 both failures enter the mode,
+and bit 4 (FDO mode) says pcode has enabled the SPI flash-descriptor override, which makes the flash writable directly (15.8)
+without the CSC.
+
+**The other words.** Bit 11 of word 0 says word 1 holds a postcode history: eight 8-bit postcodes, each a boot failure event, the
+newest in the low byte (pcode shifts the older ones left); bit 10 says word 2 holds the overflow of that history. Bit 9 says words
+3 to 7 hold auxiliary data for the failure. Bits 17:15 and 14:12 (auxiliary and overflow word offsets) and bits 31:29 of an
+auxiliary word (history offset) are defined but not used by the driver; their meaning is not given by any source read. What the
+postcodes and auxiliary values mean is not public.
+
+**What runs in the mode.** Only these: the CSC HECI interface (so the MEI firmware-update client can re-flash), the SoC remapper and
+the telemetry region (`xe_vsec.c`), the NVM interface when FDO mode is set, and the I2C controller (15.9) without its interrupt.
+No GT, GuC, display or memory manager is started.
+
+**Runtime survivability.** A CSC fatal error reported later through the hardware-error interrupt (14.5, `xe_hw_error.c`), or a CSC
+firmware error in a Crescent Island RAS report (`xe_ras.c`; pcode sets FDO mode for it), makes the driver read the same words, mark the device wedged with "vendor-specific recovery", and report that a firmware
+flash is required. If pcode set FDO mode, the only recovery is writing the flash through 15.8.
+
+**Leaving the mode** needs a re-flash and a new device probe (a function-level or bus reset); the driver does not leave it by itself.
 
 ### 15.7 Thermal and monitoring
 
 Battlemage and Crescent Island report power limits, energy, temperatures (package, memory controller, VRAM and, on Crescent
 Island, more sensors with a "sentinel" value for an absent sensor) and fan speeds through the pcode mailbox commands of 6.5.
 Thermal throttling is done by the firmware; the driver only reads.
+
+### 15.8 On-card flash (NVM), Battlemage and Crescent Island
+
+The SPI flash is reached through a G-unit window in BAR 0, owned by the SGunit (`xe_nvm.c`, `drivers/mtd/devices/mtd_intel_dg.c`).
+Two windows: the access window at 0x102040 (0x80 bytes) and a one-register debug window at 0x101018.
+
+| Window offset | Register | Use |
+|---|---|---|
+| 0x00 | trigger | read or write the data at the address last written to 0x40 (32-bit or 64-bit access) |
+| 0x10 | valid signature | in region 0, reads 0x0FF0A55A on a valid flash |
+| 0x40 | address | byte address inside the selected region |
+| 0x44 | region ID | the flash region the next accesses go to |
+| 0x48 | erase | bits 15:0 erase size (0x10 = 4 KiB, 0x80 = 32 KiB, 0x100 = 64 KiB), bits 31:24 region ID; written after the address |
+| 0x70 | access error | bits 2:0 non-zero after a failed access; write the value back to clear |
+| 0x74 | address error | |
+| debug 0x00 | erase status | bit 23 erase done (write back to clear) |
+
+Region IDs the driver exposes: 0 descriptor, 2 GSC firmware, 5 system controller, 9 padding, 11 option ROM, 12 DAM.
+
+Procedure:
+
+1. Clear the access-error register, select region 0, check the valid signature.
+2. Read the flash map: in region 0, read offset 0x18 (FLMAP1); bits 7:0 times 16 are the master-section base; the word at that
+   base + 0x0C is the access map of this master. Bits 19:8 are read permission and bits 31:20 write permission for regions 0 to 11,
+   bits 3:0 read and 7:4 write for regions 12 to 15.
+3. For each region n, the word at offset 0x40 + 4n of region 0 gives base (bits 15:0) and limit (bits 31:16), both in 4 KiB units;
+   the region covers `base << 12` to `(limit << 12) | 0xFFF`. A base not below the limit means the region is absent.
+4. Read and write in 32-bit or 64-bit units; handle unaligned heads and tails with a 32-bit read-modify-write. An access that is not
+   8-byte aligned and crosses a 1 KiB boundary fails on the hardware: do one 32-bit access first to reach 8-byte alignment.
+   Check the access-error register after every access.
+5. Erase in 4 KiB blocks: write the address, then the erase register with (region << 24) | 0x10. Where erase is non-posted (Battlemage
+   and Crescent Island when bit 13 of 0x10100C is clear), poll debug bit 23 every 10 ms for up to 3000 tries and clear it; in every
+   case wait 50 ms between erases.
+6. Write protection: regions without write permission stay read-only unless the override is set. The override is on when a jumper
+   enabled it, read on Battlemage as bit 3 of `HECI_FWSTS2` of HECI2 (0x374000 + 0xC48) being 0, and on Crescent Island as FDO mode
+   (bit 4 of `PCODE_SCRATCH(0)`).
+
+### 15.9 I2C controller and the add-in management controller
+
+Battlemage and Crescent Island contain a DesignWare I2C/SMBus controller behind the SoC block (`xe_i2c.c`, `regs/xe_i2c_regs.h`,
+`xe_amc.c`). It is present when the byte at `SOC_BASE + 0x164` (SOC_BASE = 0x280000) reads 0xDE; that dword and the next (0x168)
+form an endpoint record: byte 0 cookie 0xDE, byte 1 capabilities (bit 0: interrupt wired), then three 16-bit client addresses
+(index 1 is the add-in management controller, AMC).
+
+- Registers: the controller's standard DesignWare registers at `SOC_BASE + 0xF7400`; its PCI-style config space at
+  `SOC_BASE + 0xF6000` (command register at +0x04, power-management control at +0x84); a bridge at `SOC_BASE + 0xD9000` whose
+  register +0x200 bit 1 enables its interrupt. The PCI layer does not know this function: set D0 and, after D3cold, memory and
+  bus-master enable in that config space yourself; set D3hot on suspend.
+- The controller must be disabled before writing its control, target-address or slave-address registers and enabled again after.
+  The SMBus alert interrupt must never be masked. Clock: fast-mode plus (1 MHz).
+- Interrupt: `GFX_MSTR_IRQ` bit 12. On an interrupt read the SMBus interrupt status, write it back to clear; an alert goes to the
+  AMC handler, anything else re-enables INTx. Not used in survivability mode.
+- AMC alert: send a 15-byte request to the AMC client address: command 0x0F, length 13, address 0x8F, version 1, destination 12,
+  source 8, flags 0xC8, then message type 0x7E, vendor 0x8086 big-endian, command 1 (get alert reason), 4 reserved bytes. Wait 20 ms,
+  read 13 bytes: the same 7-byte header and 4-byte message, an error byte and the reason. Reasons 1 firmware download, 2 thermal
+  trip, 3 out-of-band request, 4 out-of-band reset, 5 catastrophic error: each one wedges the device (recovery by rebind or bus
+  reset). Re-enable INTx afterwards.
 
 ## 16. Quirks and workarounds
 
@@ -1917,7 +2883,7 @@ register write.
 | 22019338487 (display variant) | Lunar Lake | Display-side handling of the same GGTT update problem (see the display document) |
 | 14022085890 | Battlemage G21 | Minimum GT frequency of 1200 MHz on every GT (15.1) |
 | 14026539277 | Nova Lake P, platform steppings A0 up to, not including, B0 | `L2COMPUTESIDECTRL` field bits 2:1 = 0 (7.2 step 10) |
-| 14026633728 | Crescent Island | Changes how the MERT performance-counter buffer is polled |
+| 14026633728 | Crescent Island | The MERT performance-counter buffer is allocated in the root tile's local memory instead of system memory (13.2.3) |
 | 14026746987 | Crescent Island | Restricts the MERT performance-counter report format to the 8-counter MPEC format |
 | 14026779378 | Crescent Island | Refuses user counter configurations that set the "system memory latency measure" enable bit |
 
@@ -1951,8 +2917,8 @@ register write.
 
 The complete list of the workaround identifiers Mesa knows for Lunar Lake, Battlemage, Panther Lake, Wildcat Lake and Nova Lake,
 with the steppings each applies to and the Mesa files that test it, is the last table of
-[Xe2Xe3.Workarounds.md](Xe2Xe3.Workarounds.md). What each of them changes, beyond those described above, has to be read at the
-listed place (Open gaps).
+[Xe2Xe3.Workarounds.md](Xe2Xe3.Workarounds.md). The section after it, "What each Mesa workaround does", gives the action of each
+identifier that Mesa implements.
 
 ## 17. Kernel-to-user interface
 
@@ -2064,51 +3030,126 @@ VM-bind queue.
     banned and others continue.
 18. **Suspend and resume**, including eviction on discrete and the pcode wait on resume.
 19. **Display** per [DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md), then the TD flush rule for discrete scanout.
-20. **Media**: video engines, HuC authentication, per-engine power wells.
+20. **Media**: video engines, HuC authentication, per-engine power wells; then the codec sequences of 13.1. Test: decode a VVC
+    stream in long format on Lunar Lake and compare the output with a software decoder; encode HEVC with AQM enabled and check that
+    the squared-error sums match ones computed on the CPU from the reconstructed picture.
+21. **Performance counters.** Open an OAG stream with `PEC64u64` and a periodic exponent (13.2.3) without a metric set. Test: reports
+    arrive at the expected period, their timestamps increase by 2^(e+1), and the GPU clock dword advances; then load the
+    `RenderBasic` set (or `TestOa` on Panther Lake) of [Xe2Xe3.OaConfigs.md](Xe2Xe3.OaConfigs.md) and check its counters against
+    the equations of [Xe2Xe3.OaCounters.md](Xe2Xe3.OaCounters.md). Repeat on a media unit with `MPEC8u32_B8_C8` and the Panther
+    Lake `MediaSet1`.
+22. **EU stall sampling** (13.3). Test: run a compute kernel with a long dependency chain; the records show its instruction pointers
+    and non-zero "TDR" or "SBID" counts; with no work running the write pointers do not move.
+23. **Hardware errors** (14.5). On Battlemage, scan `GFX_MSTR_IRQ` and `DEV_ERR_STAT` at load and log what was latched; on Crescent
+    Island, fetch pending errors from the system controller at load and register the RAS counters. Test: `DEV_ERR_STAT` of every
+    severity reads 0 after the scan; on Crescent Island, get-counter returns status 0 for each component.
 
 ## 19. Open gaps
 
-Not covered, or covered only by reference:
+Each remaining gap is listed once, under its class.
+
+### 19.1 Covered by another document (out of scope here)
 
 - The GuC, HuC and GSC protocols (firmware containers, upload, the command transport, context registration, scheduling policies,
   SLPC parameters, multi-queue group actions, the page-fault messages, the hardware configuration table format): see
   [GuCHuC.md](GuCHuC.md).
-- The display engine: see [DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md). The Lunar Lake display variant of workaround
-  22019338487 and flat-CCS decompression by the display were not read.
-- The EU instruction set and the binary interface between shaders and the fixed-function pipeline: see
-  [ExecutionUnitIsa.md](ExecutionUnitIsa.md). Thread payload layouts for Xe2 and the VRT register-block encoding were not read.
-- Video codec command sequences (only the packet formats are listed, in the Commands file and in the Xe-HPG video companion).
-- Page-fault handling details beyond the GuC messages: access-counter configuration (`CS_ACC_CTR_THOLD`), how the driver
-  builds the page-reclaim list of Nova Lake P (only the list entry layout and the GuC actions are in 9.4), and the cached page
-  tables of Nova Lake P.
-- Context-based TLB invalidation (9.4) is described from driver code that no platform enables in Linux 7.4-rc7; which platform
-  will use it is not known.
-- SR-IOV (virtual function register access rules beyond the `VF` marking, the local-memory translation table, GuC VF interfaces).
-- Protected content (PXP) session management and the KCR registers' use.
-- Performance counters (OA units, report formats, the MERT unit on Crescent Island) and EU stall sampling beyond the register list.
-- Crescent Island specifics: the system controller mailbox, RAS error counters, SoC remapper, MERT, device UID register (0x102008).
-- Battlemage specifics: the MEI message framing of late binding, the NVM (flash) interface, the I2C controller,
-  survivability-mode recovery.
-- Hardware-error decoding beyond the top-level status registers (SoC error trees, CSC errors).
-- What each Mesa workaround does: the companion lists the identifiers, steppings and the files that test them, not the actions,
-  except for those described in 11 and 16.3. Mesa's Gallium driver (`iris`) was only checked to share the common state layout
-  with the Vulkan driver.
-- Surface layout beyond the tile swizzles and mip-tail tables of 11.1: the rule that selects the mip-tail start level, array
-  and 3D slice pitch (QPitch) computation, HiZ and MCS sizing.
-- The exact per-usage MOCS choices of Mesa beyond "index 1".
+- SR-IOV: VF detection and bootstrap, PF provisioning and its configuration KLVs, the PF/VF relay, and the local-memory
+  translation table (LMTT): see [GuCHuC.SrIov.md](GuCHuC.SrIov.md).
+- Protected content (PXP: the KCR registers, the default session, the GSC commands) and the Crescent Island system-controller
+  mailbox: see [GuCHuC.GscServices.md](GuCHuC.GscServices.md).
+- The display engine: see [DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md); the Xe2-specific scanout of compressed surfaces
+  is in 12.1.
+- The EU instruction set, and the thread payload layouts per stage including Xe2 and later (64-byte registers, the Xe2 fragment
+  payload and packed setup data, the compute and mesh payloads): see [ExecutionUnitIsa.md](ExecutionUnitIsa.md), section 11.12.
 
-Marked (unverified) in the text:
+### 19.2 Not attempted (public, in the named source, not transcribed)
 
-- The assignment of IP versions to platforms in 1.1 in general (the sources list versions and platforms separately), and in
-  particular of graphics 30.03, 30.04, 30.05 and media 30.02, 35.00 to Wildcat Lake, Nova Lake S and Nova Lake P; the display
-  version of Nova Lake.
-- The expansion of the name `PAT_TR_PTA`.
-- Why the kernel's raw copy with `XY_FAST_COPY_BLT` marks both surfaces Tile4.
-- In section 12: that the display decompresses flat-CCS compression for every format, and the display-side variant of
-  workaround 22019338487.
-- In 9.4: the meaning of the size code (bits 6:1) of a page-reclaim list entry.
-- In 10.3: the exact dword of the render context's `R_PWR_CLK_STATE` load (0x41 by the driver's offset tables, 0x47 by a source
-  comment).
-- In 11.1: the meaning of the `RESOURCE_BARRIER` "UAV" barrier type and of its AMFS bit, which no source read explains or uses.
+- Mesa's Gallium driver (`iris`) was only checked to share the common state layout with the Vulkan driver, and for the workaround
+  actions of [Xe2Xe3.Workarounds.md](Xe2Xe3.Workarounds.md).
+- **The VVC short-format (S2L) HuC parameter block** (VideoProgramming 2.4): its layout is the C structures `HucVvcS2lPicBss`,
+  `VvcS2lBss` and `VvcS2lExtraBss` of intel-media-driver `decode_vvc_s2l_packet.h` (about 400 lines of packed bit fields), not
+  transcribed here; the HuC kernel that reads it is distributed only as a binary, so no field has a meaning beyond its name. A driver
+  can decode VVC without it through the long format (2.3).
+
+### 19.3 No public source
+
+- **Which platform uses context-based TLB invalidation** (9.4). The driver code exists (Linux 7.4-rc7), but no device descriptor
+  sets `has_ctx_tlb_inval`, and no later public patch enabling it was found. A driver does not need it: page-selective
+  invalidation by address-space ID (type 1) works on every platform here. On hardware, a GuC that rejects the context-based
+  action on a given part shows that it is not that part.
+- **`CS_ACC_CTR_THOLD` field layout** (9.4.3). The register is named, but no source gives its fields: Linux (current and v6.10,
+  where access counters were consumed), Mesa, intel-media-driver, igt-gpu-tools. No mainline driver ever wrote it; a driver that
+  does not use access counters leaves it at its reset value. Experiment: on a discrete part, write all-ones and read back to find
+  the implemented bits, then vary the low field with a known access pattern and count the GuC access-counter notifications.
+- **The `RESOURCE_BARRIER` "UAV" barrier type and the AMFS bit** (11.1). No source uses or explains either; Mesa sets neither, and
+  intel-media-driver names AMFS only as a `PIPE_CONTROL` flush bit. A driver can avoid both by keeping `PIPE_CONTROL` for the cases
+  that would need them, as Mesa does. Experiment: compare a barrier with and without the bit around a UAV write-then-read in a pixel
+  shader and look for changed ordering or hangs.
+- **VVCP and AQM status registers, the dword layouts of `AQM_HIST_STATE`, `AQM_HIST_BUFF_ADDR_STATE`, `AQM_HIST_FLUSH`, and the
+  meaning of `AQM_PIC_STATE` DW2-11** ([Xe2Xe3.VideoProgramming.md](Xe2Xe3.VideoProgramming.md) 3.4, 4, 7). intel-media-driver
+  compiles these only in its internal build and declares the histogram commands without fields; Mesa has no VVC or AQM code; Linux
+  names no media status registers. A driver can decode VVC and encode with AQM without them (the public driver does); the
+  histograms cannot be used. Experiment: none without Intel's definitions, beyond reading the VDBOX register space after a VVC
+  decode error.
+- **Telemetry on Crescent Island** (14.7). The device sets the remapper's telemetry flag, but no Linux code registers a PMT
+  telemetry region for it and no other source describes one. Experiment: read the discovery area at 0x35B000 on a Crescent Island
+  card and check whether it holds PMT headers.
+- **Device-memory page offlining after a double-bit ECC error** (14.5.6). Linux logs the failing address and resets; its page
+  reservation function is only called from a debugfs file. Whether the system controller or the firmware retires the page on its
+  own is not stated.
+- **`DEV_ERR_STAT` bits other than 0, 16 and 17, the unnamed `ERR_STAT_GT` bits and vectors 4 and 5** (14.5.1, 14.5.3). Linux names
+  no others; no other public source describes the SG unit's error registers.
+
+### 19.4 Hardware internals a driver does not need
+
+- **Which Nova Lake S configuration reports graphics 30.04 and which 30.05** (1.1). Searched: xe and i915 (versions only, no
+  platform link), Mesa (platform only, by PCI ID), igt (major version only), intel-media-driver (no graphics release number), the
+  intel-xe series adding the versions, press reports of the patches. A driver does not need the mapping: it reads `GMD_ID` (1.3)
+  and treats both versions alike (same Xe3-LPG description in xe). To settle it, read `GMD_ID` (0xD8C) on a 0xD740/0xD743/0xD745
+  part and on a 0xD741/0xD742 part.
+- **Meaning of the survivability postcodes and auxiliary words** (15.6), and of the auxiliary/overflow offset fields of
+  `PCODE_SCRATCH(0)`. Linux names the fields but only logs the words; recovery (re-flash through the CSC or, in FDO mode, through
+  15.8) does not depend on them.
+- **The expansion of "PPC" and "SMRO"** (9.4.1). The sources use the abbreviations only; the driver needs only the flush-cache bit
+  and the page-reclaim list, both fully described.
+- **The last 32 bytes of the 576-byte `PEC64u64` report** (13.2.2, bytes 544-575). Mesa and igt (`lib/xe/xe_oa.c`) read the header and
+  the 64 counters only; Linux only copies whole reports; no metric file refers to them. A driver that copies whole reports and
+  decodes the header and counters does not need them. Experiment: on Lunar Lake, take reports with a known configuration and
+  compare those bytes across reports and reasons.
+- **Order of the PES registers inside 0x13000-0x137FC** (13.2.5). The names (`PES_n_PESLg` and `PES_n_UPPER_PESLg`) and the range
+  are in Linux, the values in Mesa's metric files, but no source gives the address of a named selector or what a lower and upper
+  dword select. A driver only replays Mesa's address and value pairs, so it does not need it. Experiment: program one selector at
+  a time with a known event and see which counter of the report moves.
+- **The unit of the row-store cache addresses** (VideoProgramming 2.6 and 5) is not stated by intel-media-driver or Mesa for any
+  generation here. A driver does not need it: placing every row-store buffer in memory is always valid, and the public driver
+  programs the cache with the fixed address values given there. Experiment: enable the cache for one buffer at a time with doubled
+  addresses and look for corruption.
+
+### 19.5 Needs a hardware test (a source documents the behaviour, but it has never been run)
+
+- The page-reclaim list of Nova Lake P (9.4.1): entry layout, the 511-entry limit and the abort rules come from the driver only.
+- The `R_PWR_CLK_STATE` position in the render context image (10.3, dword 0x41, value at 0x43): derived from the encoding and i915's
+  offset table; one Xe comment says 0x47. Read the default context image of a Lunar Lake render engine and find the load.
+- The Wildcat Lake versions 30.03 / 30.02 / 30.02 (1.1): from the patch series, not from a device.
+- `XY_FAST_COPY_BLT` Y-type bits (10.7): set on every copy from 20.00 on per igt; the kernel also sets them from 12.50 on for its
+  linear copy, which igt would leave 0 on 12.50 to 12.7x.
+- Compressed scanout (12.1), including Battlemage's 64 KiB contiguity rule and the Lunar Lake boot-framebuffer rule.
+- The Mesa workaround actions (Workarounds companion): taken from Mesa source, not from Intel's descriptions.
+- The NVM (15.8) and I2C/AMC (15.9) procedures: Battlemage only, and destructive if wrong; test reads before any erase.
+- The late-binding MEI framing (8.5.1): from the Linux mei client only.
+- The variable register allocation threads-per-EU figures (11.6) are Mesa's model only.
+- The media and MERT OA report layouts (13.2.2): the counter positions of the 128- and 192-byte formats come from igt (its Meteor
+  Lake test table and the report accumulator its generator applies to Lunar Lake and later); no driver has been checked against a
+  report on these parts. Take a report from OAM SCMI 0 with the Panther Lake `MediaSet1` and check that its counters sit at bytes
+  32, 64 and 96.
+- The EU stall instruction-pointer unit (8 bytes) and base (Instruction Base Address), 13.3: Mesa's `intel_monitor` tool assumes
+  them, no driver or document states them. Run a kernel with a long-latency instruction at a known offset and check that the
+  sampled value is that offset from the instruction base divided by 8.
+- The OA and EU stall programming (13.2, 13.3) and the MERT unit with its three workarounds (13.2.6, 14.7): from Linux only.
+- The GT and SoC error trees (14.5.3, 14.5.4) are driven by Linux on Ponte Vecchio only; whether Battlemage implements the same
+  registers is not stated. Read them on a Battlemage card (they should read 0) before relying on them.
+- The Crescent Island RAS path (14.5.5, 14.5.6), the device UID and the Battlemage telemetry offsets (14.7): from Linux only.
+- The VVC, AQM and AV1 4:4:4 sequences ([Xe2Xe3.VideoProgramming.md](Xe2Xe3.VideoProgramming.md)): from intel-media-driver source
+  only; the AV1 4:2:2 tables exist only in Xe3P code that no feature switch enables.
 
 Nothing in this document has been checked against real hardware.

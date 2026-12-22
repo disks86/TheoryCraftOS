@@ -1,4 +1,4 @@
-# Qualcomm Adreno A4xx (A405, A420, A430)
+# Qualcomm Adreno A4xx (A405, A418, A420, A430)
 
 The fourth Adreno generation. It keeps the A3xx command processor model (a PM4 ring of type-0, type-2 and type-3 packets, two
 microcode engines called PFP and ME, loaded by the kernel at every power-up) and the ir3 shader ISA. On top of that it adds
@@ -11,6 +11,9 @@ Companion files:
   (sampler, texture, SSBO), every enumeration and the performance-counter selects.
 - [AdrenoA4xx.Formats.md](AdrenoA4xx.Formats.md): the format table (vertex fetch, texture, render target and swap codes per API
   format).
+- [AdrenoA4xx.VendorKernel.md](AdrenoA4xx.VendorKernel.md): facts known only from Qualcomm's downstream KGSL driver: registers the
+  mainline database lacks, the KGSL interrupt names, performance-counter wiring and A420 counter defects, debug-bus block IDs and
+  extra crash-dump ranges.
 
 Related documents: [AdrenoCommandStream.md](AdrenoCommandStream.md) (PM4 packet encoding, shared by all generations),
 [Ir3ShaderIsa.md](Ir3ShaderIsa.md) (the shader instruction set), [AdrenoA3xx.md](AdrenoA3xx.md) (the previous generation, which
@@ -22,16 +25,23 @@ document applies from A6xx on).
 
 | Chip | Chip ID | `revn` (GPU ID) | GMEM | SoCs | Notes |
 |---|---|---|---|---|---|
-| A405 | 0x04000500 | 405 | 256 KiB internal | MSM8939; MSM8929 (unverified) | No CCU blocks, different VBIF revision (0x20050000) |
+| A405 | 0x04000500 | 405 | 256 KiB internal | MSM8939, MSM8929 (KGSL device tree) | No CCU blocks, one SP/TP/RB instance, different VBIF revision (0x20050000), SMMU-500 instead of the msm-iommu-v1 |
+| A418 | 0x04010800 | 418 | 512 KiB in OCMEM | MSM8992 (KGSL only; not in mainline) | An A430 derivative: same VBIF values, SP/TP power collapse, 24 protect slots |
 | A420 | 0x04020000 | 420 | 1.5 MiB in OCMEM | APQ8084 | Several A420-only workarounds (section 16) |
-| A430 | 0x04030002 | 430 | 1.5 MiB (location unverified) | MSM8992/MSM8994 (unverified, no upstream device tree) | Has an SP/TP power-collapse switch |
+| A430 | 0x04030000, 0x04030001, 0x04030002 | 430 | 1.5 MiB in OCMEM | MSM8994 v1, v2.0, v2.1 (KGSL device tree) | SP/TP power collapse, peak-power detection on patch 1, 24 protect slots |
 
 The chip ID is a packed 32-bit value: core (bits 31:24), major (23:16), minor (15:8), patch (7:0). The three digits of the part
-number are core, major and minor: A405 is core 4, major 0, minor 5 (0x04000500); A420 is core 4, major 2, minor 0 (0x04020000); A430
-is core 4, major 3, minor 0, patch 2 (0x04030002). The low byte is the patch level; the driver uses it to tell A430 patch levels
-0 and 1 (which need clock gating off) from later ones. The Linux catalog matches chip IDs exactly and lists only 0x04030002 for
-A430, so that branch never runs upstream; whether A430 steppings with patch level 0 or 1 shipped is unverified. A new driver should
-still accept them and apply the workaround.
+number are core, major and minor: A405 is core 4, major 0, minor 5 (0x04000500); A418 is core 4, major 1, minor 8 (0x04010800); A420
+is core 4, major 2, minor 0 (0x04020000); A430 is core 4, major 3, minor 0. The low byte is the patch level. A430 exists with patch
+levels 0, 1 and 2: the vendor kernel tree gives MSM8994 v1 chip ID 0x04030000, MSM8994 v2.0 0x04030001 and MSM8994 v2.1 0x04030002
+(KGSL `arch/arm/boot/dts/qcom/msm8994-gpu.dtsi`, `msm8994-v2.0.dtsi`, `msm8994-v2.1.dtsi`). Patch levels 0 and 1 need top-level clock
+gating off; patch level 1 alone has peak-power detection (section 15). The Linux catalog matches chip IDs exactly and lists only
+0x04030002 for A430, so mainline runs only on MSM8994 v2.1 and its patch-level branch never runs; a new driver should accept all
+three IDs and apply the workarounds. KGSL matches A4xx entries on core, major and minor with any patch level.
+
+Sources beyond mainline: the A405 on MSM8929 comes from KGSL's `msm8929.dtsi`, which includes `msm8939.dtsi` and its GPU node
+(chip ID 0x04000500); the A418 and the MSM8992/MSM8994 assignments come from KGSL's `adreno-gpulist.h` and `msm8992-gpu.dtsi` /
+`msm8994-gpu.dtsi`. Mainline Linux and Mesa know no A418; Mesa would need a device entry for it.
 
 How the kernel gets the chip ID: the GPU has no ID register that the driver trusts. `RBBM_HW_VERSION` (offset 0x0) exists, but
 neither Linux nor Mesa reads it for identification. The ID comes from the device tree:
@@ -41,8 +51,8 @@ neither Linux nor Mesa reads it for identification. The ID comes from the device
 2. Otherwise a compatible string `qcom,adreno-` followed by eight hex digits is the chip ID itself.
 3. Otherwise the legacy property `qcom,chipid` holds it.
 
-The match against the catalog compares the whole chip ID. All three parts share the microcode files, the 66 ms auto-suspend delay and
-the absence of speed bins and of a secure (zap) shader.
+The match against the catalog compares the whole chip ID. All parts share the microcode files, the 66 ms auto-suspend delay and
+the absence of speed bins and of a secure (zap) shader. KGSL reads the ID only from the `qcom,chipid` property.
 
 What this document does not cover:
 
@@ -82,6 +92,32 @@ Mesa:
 - `src/freedreno/ir3/ir3_compiler.c`, `ir3_shader.c`, `ir3_context.c`, `ir3_compiler_nir.c`: A4xx-specific compiler behaviour.
 - `src/freedreno/computerator/a4xx.cc`: a minimal compute dispatch.
 
+Qualcomm's downstream kernel driver (KGSL). Mainline does not follow it in several places; where they differ, both are given and the
+text says which one mainline follows. Facts from these trees are marked "(KGSL)" where they appear.
+
+- LineageOS `android_kernel_oneplus_msm8994` (msm-3.10 kernel for MSM8994/MSM8992), commit
+  `3499f4ec5d7de6b4d052454cc72c38fac4cbedd9`, sparse clone in `reference/kgsl-msm8994`:
+  - `drivers/gpu/msm/adreno-gpulist.h`: the A4xx parts, features, GMEM sizes, microcode jump-table and bootstrap sizes.
+  - `drivers/gpu/msm/adreno_a4xx.c`, `a4xx_reg.h`: start sequence, VBIF tables, protection list, SP/TP power collapse, peak-power
+    detection, performance counters, the power-on fixup shader, interrupt handling.
+  - `drivers/gpu/msm/adreno_a4xx_snapshot.c`: debug bus, shader memory, crash-dump ranges.
+  - `drivers/gpu/msm/adreno_a3xx.c` (`a3xx_rb_init`, shared with A4xx), `adreno_ringbuffer.c` (microcode load and bootstrap,
+    submission), `adreno.c`, `adreno.h` (protect-register encoding, soft reset, VBIF halt), `adreno_iommu.c`, `kgsl_iommu.c`,
+    `kgsl_iommu.h` (per-process page-table switching), `kgsl.c` (cache maintenance).
+  - `drivers/soc/qcom/ocmem_core.c`, `ocmem.c`: the downstream OCMEM driver.
+  - `arch/arm/boot/dts/qcom/msm8994-gpu.dtsi`, `msm8994-v2.0.dtsi`, `msm8994-v2.1.dtsi`, `msm8992-gpu.dtsi`, `msm8939-gpu.dtsi`,
+    `msm8939-iommu.dtsi`, `msm8994-iommu.dtsi`, `msm8994.dtsi`, `msm8992.dtsi`, `msm8929.dtsi`: device-tree nodes.
+- LineageOS `android_kernel_samsung_apq8084`, commit `45470c5e5fde343926188c3e78a3c652c81408cb`, sparse clone in
+  `reference/kgsl-apq8084`: `drivers/gpu/msm/adreno_a4xx.c`, `a4xx_reg.h`, `adreno_ringbuffer.c` (the `CP_INTERRUPT` at the end of
+  each submission) and `arch/arm/boot/dts/qcom/apq8084-gpu.dtsi`, `apq8084.dtsi` (A420 node, OCMEM), plus
+  `arch/arm/mach-msm/clock-8084.c` read from the same commit (the GPU and OCMEM clock bindings by device name).
+- In the MSM8994 tree also: `arch/arm/boot/dts/qcom/msm-iommu-v1.dtsi`, `msm-iommu-v2.dtsi`, `apq8084-iommu.dtsi`,
+  `msm8992-iommu.dtsi` (GPU IOMMU banks and stream IDs), `drivers/gpu/msm/a3xx_reg.h` (the `CP_INTERRUPT` mask bits), `kgsl_mmu.c`
+  (global mappings).
+- CyanogenMod `android_kernel_google_msm` (msm-3.4), `drivers/gpu/msm/adreno_a2xx.c` `a2xx_rb_init`: the annotated ME_INIT field
+  layout that A3xx and A4xx reuse.
+- linux-firmware `qcom/a420_pfp.fw` and `qcom/a420_pm4.fw` headers (read only, not executed): version words.
+
 ## 3. Hardware overview
 
 The GPU is a tile-based renderer with an optional hardware binning pass. A frame is split into bins (tiles) small enough that all
@@ -118,7 +154,7 @@ Key numbers (from Mesa's device info, its A4xx driver and the ir3 compiler):
 | Shader instruction memory | 64 units of 16 instructions (1024 instructions shared between the VS and FS slots) |
 | Constant memory | 128 units of 4 vec4 (512 vec4), split between stages by the driver |
 | Compute shared memory | 32 KiB |
-| SP cores | 16 is the upper bound Mesa uses for private-memory sizing; the real count per part is unverified |
+| SP cores | A405: 1 SP, 1 TPL1, 1 RB; A418, A420, A430: 4 of each, plus 4 CCU and 4 MARB (KGSL debug-bus and shader-memory dump lists, `adreno_a4xx_snapshot.c`). Mesa uses 16 only as an upper bound for private-memory sizing. |
 | Fibers (threads) per SP | 256 |
 | Wave granularity | 2 |
 | Register file per fiber | 48 vec4 (`reg_size_vec4`) |
@@ -150,8 +186,23 @@ Clocks (MSM8939 order; the binding requires seven entries for A405):
 | gfx3d | GFX3D_CLK_SRC | Source of the core clock. |
 | rbbmtimer | GCC_OXILI_TIMER_CLK | RBBM timer. The driver sets it to 19.2 MHz when powering up and to 0 when powering down. |
 
-An optional clock named `bus` (the EBI1 clock) is enabled after the others if present. A420 and A430 clock lists are not in the
-tree (no device tree for APQ8084 or MSM8992/8994 graphics); assume a similar set (unverified).
+An optional clock named `bus` (the EBI1 clock) is enabled after the others if present.
+
+Mainline has no device tree for APQ8084, MSM8992 or MSM8994 graphics. The vendor kernel trees give these nodes (KGSL device tree,
+files listed in section 2):
+
+| Part, SoC | Register window | Shader-memory window | IRQ | Clocks | Rails | Operating points (MHz) |
+|---|---|---|---|---|---|---|
+| A405, MSM8939 | 0x01c00000, 64 KiB | 0x01c20000, 64 KiB | SPI 33 | core, iface, mem, mem_iface, alt_mem_iface, gtcu_iface, gtcu, gtbu | `vdd` = OXILI GX GDSC | 550, 465, 400, 220, 19.2 |
+| A420, APQ8084 | 0xfdb00000, 0x1b000 bytes | 0xfdb20000, 64 KiB | SPI 33 | core_clk = OXILI_GFX3D, iface_clk = OXILICX_AHB, rbbmtimer_clk = OXILI_RBBMTIMER (not in the node: the APQ8084 tree binds them by device name in its clock driver, `arch/arm/mach-msm/clock-8084.c`) | `vddcx` = OXILI CX GDSC, `vdd` = OXILI GX GDSC | 600, 500, 389, 300, 240, 27 (MSM8994 tree's copy); 600, 500, 389, 300, 240, 166, 27 (APQ8084 tree) |
+| A430, MSM8994 | 0xfdb00000, 0x40000 bytes (covers the shader memory at +0x20000) | inside the register window | SPI 33 | core_clk = OXILI_GFX3D, iface_clk = OXILICX_AHB, rbbmtimer_clk = OXILI_RBBMTIMER | as A420 | 600, 400, 300, 150, 27 |
+| A418, MSM8992 | 0xfdb00000, 0x40000 bytes | inside the register window | SPI 33 | as MSM8994 | as A420 | 600, 490, 450, 367, 300, 180, 27 |
+
+The A420 node votes for bandwidth on two bus paths in one client (bus master 26 to slave 512, graphics to DDR; master 89 to slave 662,
+graphics to OCMEM), one vote pair per GPU/bus frequency combination. The A430 and A418 nodes vote only for the DDR path in the main
+client and put the OCMEM vote (89 to 662) in a separate child client, `qcom,ocmem-bus-client`, with one vote per power level
+(A430: 9600000, 6400000, 4800000, 2400000, 0 KB/s for 600, 400, 300, 150 MHz and the lowest level). The mainline MSM8939 node uses `rbbmtimer`, `gfx3d` and the seven-clock binding instead of
+KGSL's names; the hardware clocks are the same GCC clocks.
 
 Power domain: OXILI_GDSC on MSM8939. Optional regulators `vdd` (GPU rail) and `vddcx` are enabled before the clocks if present.
 
@@ -163,11 +214,34 @@ for a bandwidth of fast rate x 8 bytes per second on both. The MSM8939 node uses
 
 IOMMU: the GPU's memory accesses go through the SoC IOMMU. On MSM8939 that is `gpu_iommu` at 0x01f08000 (`qcom,msm8916-iommu`,
 `qcom,msm-iommu-v1`) with context bank 1 (user, IRQ SPI 241) and context bank 2 (privileged, IRQ SPI 242); the GPU node lists both.
+The vendor trees describe the GPU IOMMUs this way (KGSL `msm8939-iommu.dtsi`, `msm8994-iommu.dtsi`, `apq8084-iommu.dtsi`):
 
-OCMEM (A420 on APQ8084 and, through the shared binding, other SoCs that have it): the GPU node's `sram` property points at a region
-of the OCMEM block. The OCMEM example in the binding is MSM8974's: control registers at 0xfdd00000, memory at 0xfec00000 (1.5 MiB),
-with the GPU's region at offset 0, 1 MiB. The upstream OCMEM driver matches only MSM8226 and MSM8974, not APQ8084, so how A420
-reaches its OCMEM upstream is unverified.
+| SoC | IOMMU | Global registers | Context banks (stream ID, IRQ) | Address the GPU's CP uses for it |
+|---|---|---|---|---|
+| APQ8084 | Qualcomm SMMU v1 (`qcom,msm-smmu-v1`, base node in `msm-iommu-v1.dtsi`), inside the GPU register window | 0xfdb10000, 64 KiB (GPU byte offset 0x10000, dword 0x4000) | 0xfdb18000 user (SID 0), 0xfdb19000 privileged (SID 1), 0xfdb1a000 spare (SID 2), all SPI 241 | dword 0x4000 + register, through type-0 packets |
+| MSM8994, MSM8992 | as APQ8084 | as APQ8084 | `msm8994-iommu.dtsi` / `msm8992-iommu.dtsi` override the banks: 0xfdb18000 serves both SID 0 and SID 1, 0xfdb19000 has no stream IDs, 0xfdb1a000 is the secure bank (SID 2, SPI 241 and 240, backed by a secure memory region) | as APQ8084 |
+| MSM8939 (A405) | ARM MMU-500 (`qcom,msm-smmu-v2`) | 0x01f00000 | 0x01f09000 user (SID 0, SPI 241), 0x01f0a000 privileged (SID 1, SPI 242) | GPU AHB alias at byte 0x48000, through `CP_WIDE_REG_WRITE` |
+
+The MSM8939 numbering differs between trees: mainline names the same banks "context bank 1 and 2" of a `msm-iommu-v1` at
+0x01f08000, KGSL describes an MMU-500 at 0x01f00000 whose banks sit at 0x01f09000 and 0x01f0a000. Mainline follows its own
+binding; both name the user bank first and the privileged bank second. Global SMMU v1 interrupts on MSM8994 (KGSL tree): pmon SPI 38,
+non-secure configuration SPI 229, secure configuration SPI 230, non-secure client SPI 231, secure client SPI 232.
+
+OCMEM (A418, A420, A430): GMEM is a region of the SoC's OCMEM block. Mainline: the GPU node's `sram` property points at a region; the
+binding's example is MSM8974's (control registers at 0xfdd00000, memory at 0xfec00000, 1.5 MiB, the GPU's region at offset 0, 1 MiB).
+The upstream OCMEM driver matches only MSM8226 and MSM8974, so mainline Linux has no working A420/A430 GMEM. The vendor trees give the
+layout on the A4xx SoCs (KGSL `apq8084.dtsi`, `msm8994.dtsi`, `msm8992.dtsi`):
+
+| SoC | Control | DM (data mover) control | BR control | Memory | Macros, regions | Graphics partition | Other partitions |
+|---|---|---|---|---|---|---|---|
+| APQ8084 | 0xfdd00000, 8 KiB | 0xfdd02000, 8 KiB | 0xfe070000, 1 KiB | 0xfec00000, 2 MiB | 32 macros of 64 KiB, 4 regions | offset 0, 1.5 MiB (minimum 512 KiB) | video at 0x180000, 512 KiB (minimum 0x55000); low-power audio declared at the same 0x180000, 512 KiB (minimum 512 KiB) |
+| MSM8994 | 0xfdd00000, 8 KiB | 0xfdd02000, 8 KiB | 0xfe039000, 1 KiB | 0xfec00000, 2 MiB | 32 macros of 64 KiB, 4 regions | offset 0, 1.5 MiB (minimum 512 KiB) | video at 0x180000, 512 KiB (minimum 0x55000) |
+| MSM8992 | 0xfdd00000, 8 KiB | 0xfdd02000, 8 KiB | 0xfe070000, 1 KiB | 0xfec00000, 1 MiB | 16 macros of 64 KiB, 4 regions | offset 0, 512 KiB (minimum 512 KiB) | video at 0x80000, 512 KiB (minimum 0x55000) |
+
+The MSM8994 and MSM8992 nodes also name the OCMEM clocks: `core_clk` = the RPM's OCMEMGX core clock, `iface_clk` = the MMSS
+OCMEMCX OCMEMNOC clock (the APQ8084 tree binds the same two by device name in `clock-8084.c`). OCMEM interrupts: SPI 76 (controller)
+and SPI 77 (data mover). KGSL asks the OCMEM driver for the graphics partition and puts the
+offset it returns into `RB_GMEM_BASE_ADDR`; the GMEM size is the catalog size (1.5 MiB on A420 and A430, 512 KiB on A418).
 
 ## 5. Register reference
 
@@ -186,15 +260,20 @@ registers a kernel driver touches, with their dword offsets.
 | 0x0036 | RBBM_INT_CLEAR_CMD | Interrupt acknowledge (A4XX_INT0 layout). |
 | 0x0037 | RBBM_INT_0_MASK | Interrupt enables. |
 | 0x003e | RBBM_RBBM_CTL | Power counter enable (0x30). |
-| 0x0098 | RBBM_POWER_CNTL_IP | A430 SP/TP power collapse (bit 0 SW_COLLAPSE). |
+| 0x0045 | RBBM_BLOCK_SW_RESET_CMD | Per-block reset: bit 20 CP, bit 25 HLSQ (KGSL resets the CP and then the HLSQ during a crash dump on parts other than A430, section 15). |
+| 0x0098 | RBBM_POWER_CNTL_IP | A430/A418 SP/TP power rail (bit 0 SW_COLLAPSE). |
 | 0x0099, 0x009a | RBBM_SP_REGFILE_SLEEP_CNTL_0/1 | SP register-file sleep. |
 | 0x009c, 0x009d | RBBM_PERFCTR_CP_0_LO/HI | Always-counting GPU clock counter, used as the timestamp. |
 | 0x00ae, 0x00af | RBBM_PERFCTR_RBBM_1_LO/HI | GPU busy counter. |
 | 0x0170 | RBBM_PERFCTR_CTL | Performance counters on. |
 | 0x017a | RBBM_GPU_BUSY_MASKED | Which blocks count as busy. |
+| 0x016e, 0x016f | RBBM_ALWAYSON_COUNTER_LO/HI | Free-running always-on counter (KGSL uses it for profiling timestamps). |
 | 0x017d | RBBM_INT_0_STATUS | Pending interrupts. |
+| 0x018c, 0x018d | RBBM_AHB_ME_SPLIT_STATUS, RBBM_AHB_PFP_SPLIT_STATUS | AHB split-transaction state, logged on an AHB error. |
+| 0x018f | RBBM_AHB_ERROR_STATUS | AHB error detail (section 14). |
 | 0x0191 | RBBM_STATUS | Bit 31 GPU_BUSY, plus per-block busy bits. |
-| 0x01b0 | RBBM_POWER_STATUS | Bit 20 SP_TP_PWR_ON (A430). |
+| 0x01b0 | RBBM_POWER_STATUS | Bit 20 SP_TP_PWR_ON (A430, A418). |
+| 0x01b2-0x01bd | RBBM_PPD_* | Peak-power detection, A430 patch 1 (KGSL only; section 15). |
 | 0x0200 | CP_RB_BASE | Ring GPU address. |
 | 0x0201 | CP_RB_CNTL | Ring size, block size, read-pointer write-back control. |
 | 0x0203 | CP_RB_RPTR_ADDR | Address the CP would write the read pointer to (unused: write-back is turned off). |
@@ -203,18 +282,26 @@ registers a kernel driver touches, with their dword offsets.
 | 0x020c, 0x020d | CP_ME_NRT_ADDR, CP_ME_NRT_DATA | Address and data for CP stores from the command stream (Mesa's time queries). |
 | 0x0223, 0x0224 | CP_PFP_UCODE_ADDR, CP_PFP_UCODE_DATA | PFP microcode upload. |
 | 0x0225, 0x0226, 0x0227 | CP_ME_RAM_WADDR, CP_ME_RAM_RADDR, CP_ME_RAM_DATA | ME microcode upload. |
+| 0x022c | CP_CNTL | Bit 0 APRIV: lets the CP's own accesses use the privileged IOMMU bank (KGSL sets it around page-table switches). |
 | 0x022d | CP_ME_CNTL | Bit 28 HALT, bit 29 BUSY. |
-| 0x022e | CP_DEBUG | Debug and feature bits. |
+| 0x022e | CP_DEBUG | Debug and feature bits (section 7). |
+| 0x022f, 0x0230 | CP_STATE_DEBUG_INDEX, CP_STATE_DEBUG_DATA | Indexed read of CP internal state (KGSL). |
+| 0x0234 | CP_POWER_COLLAPSE_CNTL | SP/TP hardware power collapse enable (A430, A418; KGSL). |
 | 0x0240-0x024f | CP_PROTECT[0..15] | Register protection ranges. |
 | 0x0250 | CP_PROTECT_CTRL | Protection enable. |
+| 0x0251-0x0258 | CP_PROTECT_REG_10..17 | Protection slots 16-23 on A430 and A418 (KGSL). |
 | 0x04d8 | CP_HW_FAULT | Fault detail for the CP_HW_FAULT interrupt. |
 | 0x04da | CP_PROTECT_STATUS | Fault detail for a protection fault. |
 | 0x0500 | CP_PERFCTR_CP_SEL_0 | Countable for `RBBM_PERFCTR_CP_0`. |
+| 0x04d2 | CP_WFI_PEND_CTR | Number of pending wait-for-idle requests; KGSL waits for it to read 1 before a page-table switch. |
 | 0x0578-0x058e | CP_SCRATCH[0..22] | Scratch registers. The kernel writes the fence sequence number to scratch 2 (0x057a); Mesa uses scratch 4 for query bases and scratch 6 and 7 as debug markers. |
 | 0x0cc0 | RB_GMEM_BASE_ADDR | GMEM base address >> 14. |
+| 0x0e30 | HLSQ_SPTP_RDSEL | Selects the SP/TP whose shader memory the debug window shows (KGSL). |
 | 0x0e83, 0x0e84 | UCHE_TRAP_BASE_LO/HI | Address that traps out-of-bounds UCHE accesses. |
-| 0x0e8c | UCHE_CACHE_WAYS_VFD | A430 cache way split. |
-| 0x3000 and up | VBIF_* | Bus interface tuning. |
+| 0x0e8c | UCHE_CACHE_WAYS_VFD | Ways of the 8-way UCHE given to vertex fetch (mainline: A430 only; KGSL: all parts). |
+| 0x3000 and up | VBIF_* | Bus interface tuning; `VBIF_XIN_HALT_CTRL0/1` (0x3080/0x3081) halt the bus clients before a reset. |
+| 0x4000-0x7fff | SMMU v1 (APQ8084, MSM8994, MSM8992) | The GPU IOMMU's registers, reachable by the CP (section 9). |
+| 0xf000-0xf802 | RBBM_SECVID_* | Content-protection (secure video) range control (A430; KGSL). |
 
 The companion file is generated from the register database; where this table and the companion differ, the companion is right.
 
@@ -224,31 +311,61 @@ Register groups by offset:
   0x0e00-0x0e8f: UCHE and VFD/VPC/TPL1/SP/GRAS/HLSQ perf-counter selects. 0x3000-0x31ff: VBIF.
 - 0x2000-0x23ff: context registers, grouped by block (GRAS from 0x2000, RB from 0x20a0, VPC from 0x2140, PC from 0x21c0, VFD from
   0x2200, SP from 0x22c0, TPL1 from 0x2380, HLSQ from 0x23c0); see the companion for exact boundaries.
-- The kernel's crash-dump lists (section 15) also read the GRAS, PC and VFD context ranges again at +0x400 (0x2400-0x26a9). The
-  register database has nothing there; this may be a second context bank, but its purpose is unverified and neither driver writes
-  it.
+- 0x2400-0x27ff: the second context register bank. KGSL's crash-dump lists label the GRAS, PC, VFD, SP and TPL1 ranges at 0x2000+
+  "CTX 0" and the same ranges at +0x400 (GRAS, PC, VFD from 0x2400, SP from 0x26c0, TPL1 from 0x2780) "CTX 1" (KGSL
+  `adreno_a4xx_snapshot.c`, `adreno_a4xx.c`). The hardware keeps two copies of the context registers so that the next draw's state
+  can be loaded while the previous draw runs; type-0 writes go to 0x2000+ and the CP selects the bank, so neither driver writes the
+  0x2400 copies directly. Mainline's crash-dump list reads the GRAS, PC and VFD copies (0x2400-0x26a9) without naming them.
+- KGSL-only registers (performance-counter plumbing, debug bus, PPD, VBIF test bus, SECVID) are listed with their use in
+  [AdrenoA4xx.VendorKernel.md](AdrenoA4xx.VendorKernel.md).
 
-Register protection format (`CP_PROTECT[n]`): bits 16:0 hold the base dword offset, bits 28:24 hold log2 of the range length in
-registers (unverified: inferred from the values the kernel writes, which line up with power-of-two blocks), bit 29 traps writes, bit 30
-traps reads. The kernel programs:
+Register protection format (`CP_PROTECT[n]`), from KGSL's encoder (`adreno.h`, `adreno_set_protected_registers`) and confirmed by
+decoding mainline's constants with it:
 
-| Slot | Value | Range it covers | Block |
+| Bits | Field |
+|---|---|
+| 19:0 | Base, as a byte address (dword offset x 4). KGSL masks the shifted value to 20 bits; the register database names bits 16:0 BASE_ADDR, which covers every base mainline uses; KGSL's SECVID slots (bytes 0x3d000, 0x3e000) and A405 IOMMU slot (byte 0x48000) need bits 19:17, so the database field is too narrow for them. |
+| 23:20 | 0. |
+| 28:24 | log2 of the range length in dword registers (0 = one register). The base should be aligned to the length. |
+| 29 | Trap writes. |
+| 30 | Trap reads (the KGSL value sets it too; reads by the CP of a protected range fault). |
+| 31 | 0. |
+
+So a slot value is `0x60000000 | (log2_count << 24) | (dword_offset << 2)`. Mainline programs 12 slots:
+
+| Slot | Value | Dword range it covers | Block |
 |---|---|---|---|
-| 0 | 0x62000010 | 0x0010-0x0013 | RBBM |
-| 1 | 0x63000020 | 0x0020-0x0027 | RBBM |
-| 2 | 0x64000040 | 0x0040-0x004f | RBBM |
-| 3 | 0x65000080 | 0x0080-0x009f | RBBM |
-| 4 | 0x66000100 | 0x0100-0x013f | RBBM |
-| 5 | 0x64000200 | 0x0200-0x020f | CP ring registers |
-| 6 | 0x67000800 | 0x0800-0x087f | CP |
-| 7 | 0x64001600 | 0x1600-0x160f | CP |
-| 8 | 0x60003300 | 0x3300 | RB |
-| 9 | 0x60003800 | 0x3800 | HLSQ |
-| 10 | 0x61003980 | 0x3980-0x3981 | VPC |
-| 11 | 0x6e010000 | 0x10000-0x13fff | SMMU |
+| 0 | 0x62000010 | 0x0004-0x0007 | RBBM (clock control) |
+| 1 | 0x63000020 | 0x0008-0x000f | RBBM |
+| 2 | 0x64000040 | 0x0010-0x001f | RBBM |
+| 3 | 0x65000080 | 0x0020-0x003f | RBBM (reset, AHB, interrupts) |
+| 4 | 0x66000100 | 0x0040-0x007f | RBBM |
+| 5 | 0x64000200 | 0x0080-0x008f | RBBM |
+| 6 | 0x67000800 | 0x0200-0x027f | CP (ring, microcode, protection) |
+| 7 | 0x64001600 | 0x0580-0x058f | CP scratch 8-23 |
+| 8 | 0x60003300 | 0x0cc0 | RB_GMEM_BASE_ADDR |
+| 9 | 0x60003800 | 0x0e00 | HLSQ_TIMEOUT_THRESHOLD |
+| 10 | 0x61003980 | 0x0e60-0x0e61 | VPC debug RAM select/read |
+| 11 | 0x6e010000 | 0x4000-0x7fff | SMMU v1 registers |
 
-(The "range it covers" column assumes the log2 interpretation; the block names are the kernel's.) `CP_PROTECT_CTRL` = 7 turns
-protection on. A packet that writes a protected register raises CP_REG_PROTECT_FAULT and halts the CP.
+`CP_PROTECT_CTRL` = 7 turns protection on; neither driver nor the database names its three bits, and both drivers write 7. A packet that writes a protected register raises CP_REG_PROTECT_FAULT and
+halts the CP. `CP_PROTECT_STATUS` reports the fault: bit 24 set means a write, bits 19:0 hold the byte address (shift right by 2 for
+the dword offset).
+
+KGSL programs a longer list (`adreno_a4xx.c`, `a4xx_protect_init`), in this order, as (dword base, log2 count):
+
+1. RBBM: (0x0004, 2), (0x0008, 3), (0x0010, 4), (0x0020, 5), (0x0040, 6), (0x0080, 4).
+2. Only when the IOMMU is in secure mode: (0xf800, 3) SECVID_TSB_* and (0xf400, 1) SECVID_TRUST_CONTROL.
+3. CP: (0x0200, 7), (0x0580, 4).
+4. RB (0x0cc0, 0), HLSQ (0x0e00, 0), VPC (0x0e60, 1).
+5. A420, A430 and A418: (0x2c00, 10), (0x3300, 8), (0x3400, 10), which KGSL says stop GPU accesses that the SoC's XPU (access
+   protection unit) would reject. KGSL's A420 crash dump reads XPU registers at 0x2c00-0x2c95.
+6. The IOMMU: (0x4000, 14) for SMMU v1; for an MMU-500 (IOMMU v2), base = the GPU's AHB alias of the IOMMU in bytes / 4 with log2
+   count 10, the alias being byte 0x48000 on A405 (dword 0x12000) and byte 0xa000 on other v2 parts. Nothing is protected on SoCs
+   with the older IOMMU v0.
+
+A430 and A418 have 24 slots: 0-15 at 0x0240-0x024f, 16-23 at 0x0251-0x0258 (`CP_PROTECT_CTRL` sits between them at 0x0250). The other
+parts have 16. KGSL stops with a kernel BUG if the list does not fit.
 
 ## 6. Access patterns
 
@@ -279,7 +396,7 @@ Hardware initialization (all MMIO):
 
 1. VBIF, per chip:
 
-   | Register | A405 | A420 | A430 |
+   | Register | A405 | A420 | A430, A418 |
    |---|---|---|---|
    | VBIF_ABIT_SORT | - | 0x0001001F | - |
    | VBIF_ABIT_SORT_CONF | - | 0x000000A4 | - |
@@ -290,40 +407,73 @@ Hardware initialization (all MMIO):
    | VBIF_IN_WR_LIM_CONF1 | - | 0x18 | 0x18 |
    | VBIF_ROUND_ROBIN_QOS_ARB | 3 | 3 | 3 |
 
-   Linux refuses (BUG) any other A4xx; a new driver should fail the probe instead.
+   The A418 column is KGSL's (`adreno_a4xx.c`, which gives A418 the A430 table); mainline knows no A418. Linux refuses (BUG) any
+   other A4xx; a new driver should fail the probe instead.
 2. `RBBM_GPU_BUSY_MASKED` = 0xffffffff: every block contributes to the busy counter.
 3. `RBBM_SP_HYST_CNT` = 0x10 and `RBBM_WAIT_IDLE_CLOCKS_CTL` = 0x10 (idle-detection hysteresis). A430 also
    `RBBM_WAIT_IDLE_CLOCKS_CTL2` = 0x30.
 4. `RBBM_AHB_CTL0` = 1 and `RBBM_AHB_CTL1` = 0xa6ffffff: report AHB (register bus) errors.
 5. `RBBM_RBBM_CTL` = 0x30: enable the power counters.
-6. `RBBM_INTERFACE_HANG_INT_CTL` = (1 << 30) | 0xFFFF: hang detection, which records extra state in RBBM registers on a hang.
+6. `RBBM_INTERFACE_HANG_INT_CTL` = (1 << 30) | 0xFFFF: hang detection (bit 30 enable, bits 15:0 the hang threshold in cycles),
+   which records extra state in RBBM registers on a hang. KGSL also unmasks interrupt bit 24 (MISC_HANG_DETECT) so a hang raises an
+   interrupt and starts recovery; mainline leaves bit 24 masked and finds hangs with its periodic timer (section 14).
 7. `RB_GMEM_BASE_ADDR` = GMEM base >> 14. The base is the address the OCMEM driver hands out; that driver gives out offset 0 and turns
    it into an address relative to the OCMEM region, which is 0 for the GPU's region, so in practice the value is 0 on every part.
 8. `RBBM_PERFCTR_CTL` = 1 (performance counters on) and `CP_PERFCTR_CP_SEL_0` = 0 (CP_ALWAYS_COUNT), which makes
    `RBBM_PERFCTR_CP_0` a free-running GPU clock counter.
-9. A430: `UCHE_CACHE_WAYS_VFD` = 7.
-10. `UCHE_TRAP_BASE_LO` = 0xffff0000 and `UCHE_TRAP_BASE_HI` = 0xffff0000. The kernel describes this as turning off L2 bypass so
-    that the UCHE does not report out-of-bounds errors; how the trap address is used is unverified.
-11. `CP_DEBUG` = bit 25 (MIU_128BIT_WRITE_ENABLE), plus bit 29 on A420 (bit 29 has no name in the database; unverified meaning).
+9. `UCHE_CACHE_WAYS_VFD` = 7: vertex fetch may use 7 of the UCHE's 8 ways. Mainline writes it on A430 only; KGSL writes it on
+   every A4xx part.
+10. `UCHE_TRAP_BASE_LO` = 0xffff0000 and `UCHE_TRAP_BASE_HI` = 0xffff0000. Both drivers describe this as turning off L2 bypass so
+    that the UCHE does not report out-of-bounds errors (mainline `a4xx_gpu.c`, KGSL `adreno_a4xx.c`, with identical values; A5xx
+    writes the same value to its trap and write-through bases). No source says how the UCHE compares addresses with the trap base;
+    see Open gaps.
+11. `CP_DEBUG` = bit 25 (MIU_128BIT_WRITE_ENABLE), plus bit 29 on A420. KGSL names bit 29 SKIP_IB2_DISABLE (in `a4xx_start`,
+    `adreno_a4xx.c`; `a4xx_reg.h` defines only the default, bit 25) and sets it on A420 alone, like mainline. KGSL additionally sets bit 14 on every part other than A420 before the microcode bootstrap and
+    clears it after the bootstrap (section 8): KGSL calls bit 14 a chicken bit that disables a bootstrap speed-up on A430 and its
+    derivatives. On A405, which does not bootstrap, KGSL sets it and never clears it. Mainline never sets bit 14.
 12. All chips except A420: `RBBM_SP_REGFILE_SLEEP_CNTL_0` = `RBBM_SP_REGFILE_SLEEP_CNTL_1` = 0x441 (SP register-file sleep).
 13. Clock gating (section 15).
 14. A420: in `RBBM_CLOCK_DELAY_HLSQ`, set field EARLY_CYC (bits 22:20) to 2, keeping the other bits.
 15. `CP_PROTECT_CTRL` = 7 and `CP_PROTECT[0..11]` as in section 5.
 16. `RBBM_INT_0_MASK` = 0x0231EF22 (section 14).
-17. Reset the software ring state: read pointer 0, write position at the start; if the fence value in memory is later than the last
+17. A430 patch 1 (KGSL only): program peak-power detection (section 15).
+18. Reset the software ring state: read pointer 0, write position at the start; if the fence value in memory is later than the last
     fence issued, discard it.
-18. `CP_RB_CNTL` = 0x0800020C: BUFSZ 12 (ring of 2^12 x 8 bytes = 32 KiB), BLKSZ 2 (2^2 x 8 = 32-byte blocks), NO_UPDATE (bit 27, no
+19. `CP_RB_CNTL` = 0x0800020C: BUFSZ 12 (ring of 2^12 x 8 bytes = 32 KiB), BLKSZ 2 (2^2 x 8 = 32-byte blocks), NO_UPDATE (bit 27, no
     read-pointer write-back).
-19. `CP_RB_BASE` = low 32 bits of the ring's GPU address. A4xx addresses are 32-bit throughout.
-20. ME microcode: `CP_ME_RAM_WADDR` = 0, then every dword of the PM4 file except the first to `CP_ME_RAM_DATA`.
-21. PFP microcode: `CP_PFP_UCODE_ADDR` = 0, then every dword of the PFP file except the first to `CP_PFP_UCODE_DATA`.
-22. `CP_ME_CNTL` = 0: clear HALT. The CP starts reading the ring.
-23. ME_INIT: write to the ring a type-3 `CP_ME_INIT` (opcode 0x48) packet with 17 payload dwords:
+20. `CP_RB_BASE` = low 32 bits of the ring's GPU address. A4xx addresses are 32-bit throughout.
+21. ME microcode: `CP_ME_RAM_WADDR` = 0, then every dword of the PM4 file except the first to `CP_ME_RAM_DATA`.
+22. PFP microcode: `CP_PFP_UCODE_ADDR` = 0, then every dword of the PFP file except the first to `CP_PFP_UCODE_DATA`.
+23. `CP_ME_CNTL` = 0: clear HALT. The CP starts reading the ring.
+24. ME_INIT: write to the ring a type-3 `CP_ME_INIT` (opcode 0x48) packet with 17 payload dwords:
 
     `0x000003f7, 0, 0, 0, 0x00000080, 0x00000100, 0x00000180, 0x00006600, 0x00000150, 0x0000014e, 0x00000154, 1, 0, 0, 0, 0, 0`
 
-    then move `CP_RB_WPTR` past it and wait for idle. Failure here fails the whole initialization. The meaning of the payload is
-    not documented in the sources (unverified; it matches the A3xx sequence in shape).
+    then move `CP_RB_WPTR` past it and wait for idle. Failure here fails the whole initialization.
+
+    The payload layout is the one Qualcomm's A2xx driver documents field by field (msm-3.4 `adreno_a2xx.c`, `a2xx_rb_init`); A3xx
+    and A4xx reuse it (KGSL `adreno_a3xx.c`, `a3xx_rb_init`, called for both). Dword 0 is a mask saying which optional groups
+    follow; each set bit adds its group, in bit order:
+
+    | Mask bit | Group | Dwords | Value sent |
+    |---|---|---|---|
+    | 0 | Real-time stream control | 1 | 0 |
+    | 1 | Implicit synchronisation control | 1 | 0 |
+    | 2 | Register offsets used by the microcode's context shadow, 8 offsets | 8 | 0, 0x80, 0x100, 0x180, 0x6600, 0x150, 0x14e, 0x154 |
+    | 3 | Instruction-memory size | 1 | (bit clear, not sent) |
+    | 4 | Maximum contexts | 1 | 1 |
+    | 5 | Write-confirm interval | 1 | 0 |
+    | 6 | Queue (NQ) and external-memory swap | 1 | 0 |
+    | 7 | Protected-mode error checking: 0x20000000 turns it on | 1 | mainline 0, KGSL 0x20000000 |
+    | 8 | Header-dump enable and address (0 = off) | 1 | 0 |
+    | 9 | Header-dump size | 1 | 0 |
+
+    Mask 0x3f7 has bits 0-2 and 4-9 set: 1 + 1 + 8 + 1 + 1 + 1 + 1 + 1 + 1 = 16 dwords after the mask, 17 in all, the packet length
+    both drivers use. The A2xx driver sets bit 3 as well and sends 18 dwords. The 8 context-shadow offsets are A2xx-era register
+    offsets that the A3xx/A4xx microcode receives unchanged; what it does with them on A4xx is not described anywhere. The only
+    difference between the drivers is payload dword 14 (0-based; the protected-mode group):
+    KGSL sends 0x20000000 so that the CP checks register writes against CP_PROTECT and raises CP_REG_PROTECT_FAULT; mainline sends 0.
+    A driver that relies on register protection should send 0x20000000, as KGSL does.
 
 Probe-time work (once):
 
@@ -335,7 +485,7 @@ Probe-time work (once):
 
 ## 8. Firmware
 
-Two files, the same for all three parts:
+Two files, the same for every A4xx part (mainline and KGSL agree):
 
 | File | Engine | Upload registers |
 |---|---|---|
@@ -343,10 +493,50 @@ Two files, the same for all three parts:
 | `a420_pfp.fw` | PFP (prefetch parser) | CP_PFP_UCODE_ADDR / CP_PFP_UCODE_DATA |
 
 - Look for each file first as `qcom/<name>`, then as `<name>`. The linux-firmware package installs them under `qcom/`.
-- Format: little-endian 32-bit words. Word 0 is a version number and is not uploaded; words 1 to n-1 are the microcode.
+- Format: little-endian 32-bit words. Word 0 is not uploaded; words 1 to n-1 are the microcode. Mainline logs word 0 as the
+  version, but it is 0 in both linux-firmware files. KGSL reads the versions from inside the microcode instead: PM4 word 1 and PFP
+  word 5 (`adreno_ringbuffer.c`). In the linux-firmware files (`a420_pm4.fw`, 9556 bytes = 2389 words; `a420_pfp.fw`, 4292 bytes =
+  1073 words) these are 0x004ff065 (PM4) and 0x004ff087 (PFP).
 - There is no signature check, no secure world involvement and no zap shader. The microcode is uploaded by the CPU after every
   power-up, before `CP_ME_CNTL.HALT` is cleared.
 - The microcode cannot be generated; it has to come with the OS image (the Linux firmware package ships it under `qcom/`).
+
+Microcode bootstrap (KGSL only; mainline always uploads both images through the registers as in section 7). Parts with KGSL's
+USE_BOOTSTRAP feature (A420, A430, A418; not A405) load most of the microcode through the CP itself, when the PFP version is at
+least 0x004ff083 (true for the shipped 0x004ff087). Per-part constants (`adreno-gpulist.h`, identical for A420, A430, A418):
+
+| Constant | Value | Meaning |
+|---|---|---|
+| PM4 bootstrap size | 6 | PM4 words 1-6 are the minimal dispatcher and loader |
+| PFP bootstrap size | 0x28 | PFP words 1-0x28 likewise |
+| PM4 jump-table index / address | 0x901 / 0x300 | PM4 file words from 0x901 on are the jump table, loaded at ME RAM address 0x300 |
+| PFP jump-table index / address | 0x401 / 0x400 | PFP file words from 0x401 on are the jump table, loaded at PFP address 0x400 |
+
+Cold start (every power-up):
+
+1. `CP_DEBUG` bit 14 is already set by the start sequence on parts other than A420 (section 7).
+2. Upload PM4 words 1-6 to ME RAM address 0 and PFP words 1-0x28 to PFP address 0 through the address/data registers.
+3. Write `CP_PFP_UCODE_ADDR` = 0x400 and `CP_PFP_UCODE_DATA` = 0x006f0009: this replaces the first PFP jump-table entry with the
+   entry for the bootstrap opcode (A3xx uses address 0x200 and 0x006f0005).
+4. `CP_ME_CNTL` = 0 to start the CP.
+5. Write into the ring a `CP_BOOTSTRAP_UCODE` (type-3 opcode 0x6f) packet with count = PM4 words + PFP words + 4 payload dwords:
+   PFP word count, PFP load address (0), PM4 word count, PM4 load address (0), then PM4 words 1..end, then PFP words 1..end. (A3xx
+   sends the PFP words first.)
+6. Directly after it write a `CP_REG_RMW` packet (3 payload dwords: 0x20000000 + `CP_RB_WPTR` (0x0205), 0xffffffff, 2) and a
+   `CP_INTERRUPT` packet with payload 0, but set `CP_RB_WPTR` only to the end of the `CP_REG_RMW` (two dwords short). The RMW header
+   dword has SRC1_ADD (bit 29) set, so it computes WPTR = (WPTR AND 0xffffffff) + 2: the CP itself moves the write pointer over the
+   two-dword `CP_INTERRUPT` once it has executed the bootstrap. KGSL explains the need: on A4xx the PFP must not fetch instructions
+   while its instruction RAM is being loaded (by type-0 writes from the ME), so during the load it sits in a one-instruction loop
+   copying ring data to the ME.
+7. Wait for idle (fail start-up otherwise), then clear `CP_DEBUG` bit 14 on parts other than A420.
+8. Send ME_INIT as in section 7.
+
+Warm start (KGSL WARM_START feature: A420, A430, A418; used after a soft reset, when the instruction RAMs keep their contents): load
+only the jump tables, either with the same bootstrap packet (PM4 words from 0x901 at 0x300, PFP words from 0x401 at 0x400) or, without
+bootstrap, through the address/data registers, then ME_INIT.
+
+The ring itself is set up the same way in both drivers (KGSL: `CP_RB_CNTL` = log2(ring dwords / 2) | bit 27); KGSL fills a new ring
+with 0xAA bytes.
 
 ## 9. Memory management
 
@@ -356,20 +546,67 @@ and the descriptor base fields are 32-bit. Buffers must therefore be mapped belo
 The GPU has no page tables of its own. Its accesses go through the SoC IOMMU (on MSM8939 a `qcom,msm-iommu-v1` instance), which the
 kernel programs like any other IOMMU client:
 
-- One address space for everything. Linux creates a single GPU VM over the IOMMU domain, starting at 16 MiB or the domain's aperture
-  start, whichever is higher, and ending at the aperture end. The low 16 MiB are kept free. There is no per-process page table on
-  A4xx (the CP cannot switch page tables), so `MSM_PARAM_VA_START` and `MSM_PARAM_VA_SIZE` fail with EINVAL.
-- The context banks: the device tree gives the GPU two context banks of the IOMMU (user and privileged). Linux uses the IOMMU through
-  the standard IOMMU API; which bank serves which accesses is decided by the IOMMU driver (unverified).
+- Mainline: one address space for everything. Linux creates a single GPU VM over the IOMMU domain, starting at 16 MiB or the
+  domain's aperture start, whichever is higher, and ending at the aperture end. The low 16 MiB are kept free. Mainline does not
+  switch page tables on A4xx, so `MSM_PARAM_VA_START` and `MSM_PARAM_VA_SIZE` fail with EINVAL.
+- The hardware can switch page tables from the command stream, and KGSL does so for every process (below). A new driver may do
+  either; per-process tables need the CP sequence below and the IOMMU registers to be reachable by the CP.
+- The context banks: the device tree gives the GPU two or three context banks (user, privileged, and on SMMU v1 a secure/spare
+  bank). In KGSL (`kgsl_iommu.c`, `adreno_iommu.c`) the user bank translates every access the CP and the shader cores make on behalf
+  of a submission and is the one whose TTBR0 is switched per process. The privileged bank holds a separate page table with the
+  kernel's global buffers (ring, microcode copies, scratch memory) and translates the CP's own accesses while `CP_CNTL.APRIV`
+  (bit 0) is set. The third bank serves content-protected (secure) buffers. The stream-ID assignment in the device tree decides
+  this: in the APQ8084 tree SID 0 goes to the user bank and SID 1 to the privileged bank, but the MSM8994 and MSM8992 trees route
+  both SID 0 and SID 1 to the user bank and leave the privileged bank without stream IDs (section 4), so there the CP's privileged
+  accesses are also translated by the user bank, whose table must then map the kernel's global buffers too (KGSL maps its global
+  buffers, except those it marks private such as the IOMMU register mapping, into every process table, `kgsl_mmu.c`). Mainline attaches one domain through the IOMMU API and
+  does not set APRIV.
 - A fault in the IOMMU is reported by the IOMMU's own interrupt, not by the GPU. The GPU-side signal for bad accesses is
   UCHE_OOB_ACCESS (section 14) and the UCHE trap base.
 - Memory attributes: the CPU mapping of each buffer is chosen at allocation (write-combined or cached; the kernel's own buffers,
-  such as microcode copies, are write-combined). Whether the GPU snoops CPU caches on these SoCs is not stated in the sources
-  (unverified); a driver that offers cached CPU mappings must clean and invalidate them around GPU use unless coherency is proven.
+  such as microcode copies, are write-combined). Neither driver treats the GPU as I/O-coherent: KGSL offers cached CPU mappings only
+  together with an explicit cache clean/invalidate request (`IOCTL_KGSL_GPUMEM_SYNC_CACHE`, `kgsl.c`); mainline cleans the pages of
+  every write-combined buffer when it allocates them because, in its own words, the GPU and the display controller are not coherent
+  (`msm_gem.c`), and offers the coherent cached mode (`MSM_BO_CACHED_COHERENT`) only from A6xx on. A driver must clean and invalidate
+  CPU caches around GPU use of any cached buffer. (Whether the
+  interconnect could snoop is a hardware question; see "Needs a hardware test".)
+
+Per-process page-table switch (KGSL `adreno_iommu.c`; mainline does not do this). KGSL writes the following into a kernel command
+buffer, submits it in "protected mode off" form (the ring gets `CP_SET_PROTECTED_MODE` 0 before it and 1 after it), and keeps the
+IOMMU clocks on until it retires. The CP reaches SMMU v1 registers with type-0 packets at dword 0x4000 + (byte offset within the
+SMMU / 4), the MMU-500 of A405 with `CP_WIDE_REG_WRITE` at the AHB alias. `CP_WAIT_REG_MEM` (opcode 0x3c) payload: function (3 =
+equal), register, reference value, mask, poll interval (KGSL uses 0xF); the microcode turns protected mode back on after it, so each
+one is followed by `CP_SET_PROTECTED_MODE` 0.
+
+1. WFI (`CP_WAIT_FOR_IDLE`), `CP_WAIT_FOR_ME`, then `CP_CNTL` = 1 (APRIV on): the switch may touch privileged memory.
+2. Idle: an indirect buffer containing only a NOP, then WFI.
+3. SMMU v1 only: write 1 to a "switch needed" word in a kernel buffer (`CP_MEM_WRITE`), `CP_WAIT_MEM_WRITES`, `CP_WAIT_FOR_ME`; then
+   `CP_COND_WRITE` with flags (1 << 8) | (1 << 4) | 3 (write to memory if the memory word equals the reference) comparing the "current
+   page table id" word with the target id, writing 0 to the "switch needed" word if equal; `CP_WAIT_MEM_WRITES`, `CP_WAIT_FOR_ME`;
+   then `CP_COND_EXEC` on the "switch needed" word around steps 4-9, so a switch to the table already in use is skipped.
+4. For each SMMU instance: WFI; `CP_WAIT_REG_MEM` until `CP_WFI_PEND_CTR` (0x04d2) equals 1.
+5. Halt the SMMU's micro-TLB: SMMU v1: `CP_REG_RMW` on IMPLDEF_MICRO_MMU_CTRL (global byte offset 0x2000) setting HALT (bit 2,
+   0x4), then `CP_WAIT_REG_MEM` until IDLE (bit 3, 0x8) is set. MMU-500 (A405): `CP_REG_RMW` setting bit 0 of
+   `VBIF_DDR_OUTPUT_RECOVERABLE_HALT_CTRL0` (dword 0x3800), then wait until `..._CTRL1` (0x3801) equals 1.
+6. Write the user bank's TTBR0 (byte offset 0x20 in the bank) with the new page-table base, keeping the attribute bits of the
+   default TTBR0 (SMMU v1 without LPAE: address bits 31:14).
+7. MMU-500 only: clear the VBIF halt bit, `CP_WAIT_FOR_ME`.
+8. TLB maintenance: TLBIALL (bank offset 0x618) = 1, TLBSYNC (0x7f0) = 0, then `CP_WAIT_REG_MEM` until TLBSTATUS (0x7f4) bit 0
+   (SACTIVE) is 0.
+9. SMMU v1: clear HALT with `CP_REG_RMW`. Then `CP_WAIT_FOR_ME`.
+10. WFI; record the new id in the "current page table" words; clear the "switch needed" word; `CP_WAIT_MEM_WRITES`, `CP_WAIT_FOR_ME`.
+11. `CP_INVALIDATE_STATE` = 0x7fff: drop every cached state base pointer, since they were translated with the old table.
+12. WFI, `CP_WAIT_FOR_ME`, `CP_CNTL` = 0 (APRIV off).
+
+SMMU v1 register map as KGSL uses it (`kgsl_iommu.h`, `kgsl_iommu.c`; byte offsets): context bank n at global base + 0x8000 +
+n x 0x1000; inside a bank SCTLR 0x0, RESUME 0x8, TTBR0 0x20, TTBR1 0x28, FSR 0x58, FAR 0x60, FSYNR0 0x68, FSYNR1 0x6c, TLBIALL 0x618,
+TLBSYNC 0x7f0, TLBSTATUS 0x7f4. When the CP cannot be used (the GPU is idle and no ring work is pending) KGSL writes the same
+registers from the CPU instead.
 
 GMEM:
 
-- A405 has 256 KiB of internal GMEM. A420 and A430 have 1.5 MiB; on A420 it is a region of the SoC's OCMEM, allocated at probe time.
+- A405 has 256 KiB of internal GMEM. A420 and A430 have 1.5 MiB and A418 512 KiB, in each case a region of the SoC's OCMEM
+  (KGSL features USES_OCMEM on A420, A430, A418), allocated at probe time.
 - OCMEM allocation (when the node has `sram`): the whole GMEM size is taken for graphics in one piece, which must be a multiple of
   64 KiB. The OCMEM driver switches the covered macros to the "core on" power state and wide mode, then either asks the secure
   monitor to lock the range for graphics or, if that call is not available, writes the start and end offset to the OCMEM graphics
@@ -377,16 +614,29 @@ GMEM:
   returned is relative to the OCMEM region (0 for the first allocation), and that relative value is what goes into
   `RB_GMEM_BASE_ADDR`.
 - OCMEM controller procedure in register terms (Linux's driver, byte offsets in the OCMEM control block):
-  - Probe: set the OCMEM core clock to 1000 Hz (Linux notes the core clock runs synchronously with graphics, so the request only
-    makes the clock driver pick its lowest setting; unverified), enable the core and interface clocks, ask the secure monitor to
+  - Probe: set the OCMEM core clock to 1000 Hz. Both mainline and the downstream driver (`drivers/soc/qcom/ocmem.c` in the KGSL
+    tree) make the same request with the same reason, that the OCMEM core clock runs synchronously with graphics: the number is a
+    placeholder and the rate actually used is whatever the SoC clock provider rounds it to. Then enable the core and interface clocks, ask the secure monitor to
     restore the OCMEM security configuration if that call exists. Read `HW_VERSION` (0x0: major 31:28, minor 27:16, step 15:0) and
     `HW_PROFILE` (0x4: ports 3:0, macros 13:8, LAST_REGN_HALFSIZE bit 16, INTERLEAVING bit 17). Each region has ports / 2 macros
     (at most 4) of the SoC's macro size (128 KiB on MSM8974 and MSM8226; MSM8974 has 3 regions, MSM8226 1); the last region's
     macros are half size when LAST_REGN_HALFSIZE is set. Every macro starts in state CLK_OFF (4), every region in wide mode.
   - Power state: `PSGSC_CTL(i)` (region i) holds a 3-bit state per macro at bits 2:0, 6:4, 10:8 and 14:12: 0 pass-through, 1
-    peripheral on, 2 core on, 4 clock off. Linux writes it at byte offset 0x3c + i, which is not dword aligned for i > 0 (as written
-    in the driver; unverified, probably meant 0x3c + 4i). `REGION_MODE_CTL` (0x1000) has one THIN bit per region (bit i); Linux
-    writes it only when there is no secure-monitor lock call.
+    peripheral on, 2 core on, 4 clock off. The downstream driver (`ocmem_core.c`) defines sleep with retention as 6 (clock off +
+    core on); its macro-level constant for retention with periphery on works out to 4 (clock off + "macro on", which it defines as
+    0), while its whole-region preset for the same state uses 7 per macro. The two disagree; mainline uses neither and switches the GPU
+    partition only between core on (2) and clock off (4). The
+    register for region i is at byte offset 0x3c + 4 x i: the downstream driver (`ocmem_core.c`) uses a stride of 4, while mainline
+    writes 0x3c + i, which is not dword aligned for i > 0 and is a mainline bug. Whole-region presets from the downstream driver: 0x0000
+    pass-through, 0x1111 force periphery on, 0x2222 force core on (the "on" state), 0x3333 all on, 0x4444 sleep without retention
+    (the "off" state), 0x6666 sleep with periphery off (retention), 0x7777 sleep with periphery on. `PSGSC_STATUS` (0x38) reports the
+    state and `GEN_STATUS` (0xc) the controller status.
+  - `REGION_MODE_CTL` (0x1000): one THIN-mode bit per region. Mainline puts region i's bit at bit i; the downstream driver puts it at
+    bit 4 x i. They disagree; mainline follows its own layout, and the downstream layout matches the 4-bit-per-region layout of
+    `PSGSC_CTL`. Both write it only when there is no secure-monitor lock call (downstream: when built for non-secure OCMEM).
+  - Graphics MPU: mainline writes `GFX_MPU_START` = offset and `GFX_MPU_END` = offset + length in bytes. The downstream driver writes
+    both in 4 KiB granules: START = (offset / 4096 - 1) x 4096 (0 when the offset is 0) and END = ((offset + length) / 4096) x 4096.
+    For the graphics partition at offset 0, which is the only one the GPU uses, both give START 0 and END = length.
   - Allocate for graphics: mark every macro whose offset lies inside [offset, offset + length) CORE_ON and its region wide, rewrite
     the registers above, then lock the range for graphics through the secure monitor (graphics client, offset, length, wide mode)
     or, without that call, write `GFX_MPU_START` (0x1004) = offset and `GFX_MPU_END` (0x1008) = offset + length.
@@ -453,15 +703,15 @@ Mesa-side conventions that a driver of its own may follow or change:
   after a WFI, so a register dump after a hang points at the buffer and draw.
 - Mesa uses `CP_SCRATCH_REG4` to hold the base address of the per-tile query results (section 11).
 
-Type-3 opcodes the packet database lists as valid on A4xx (whether the A4xx microcode implements each one is unverified for those
-no driver uses; the ones Mesa or Linux use on A4xx are marked "used"):
+Type-3 opcodes the packet database lists as valid on A4xx. The ones Mesa or Linux use on A4xx are marked "used", the ones only
+KGSL uses on A4xx "KGSL". For the unmarked ones no driver shows that the A4xx microcode implements them (see Open gaps):
 
 | Opcode | Name | Notes |
 |---|---|---|
 | 0x10 | CP_NOP | |
 | 0x11 | CP_RECORD_PFP_TIMESTAMP | |
-| 0x12 | CP_WAIT_MEM_WRITES | |
-| 0x13 | CP_WAIT_FOR_ME | |
+| 0x12 | CP_WAIT_MEM_WRITES | KGSL: wait until earlier memory writes have landed |
+| 0x13 | CP_WAIT_FOR_ME | KGSL: make the PFP wait for the ME to catch up |
 | 0x19, 0x1a | CP_DRAW_PRED_ENABLE_GLOBAL, _LOCAL | |
 | 0x21 | CP_REG_RMW | used: register, AND mask, OR value |
 | 0x22 | CP_DRAW_INDX | |
@@ -471,26 +721,26 @@ no driver uses; the ones Mesa or Linux use on A4xx are marked "used"):
 | 0x26 | CP_WAIT_FOR_IDLE | used |
 | 0x28 | CP_DRAW_INDIRECT | used |
 | 0x29 | CP_DRAW_INDX_INDIRECT | used |
-| 0x2d | CP_SET_CONSTANT | used by Mesa's occlusion query although the database tags it A2xx-only |
+| 0x2d | CP_SET_CONSTANT | used by Mesa's occlusion query although the database tags it A2xx-only; KGSL's optional indirect-buffer checker accepts it, and KGSL itself emits it on A3xx only |
 | 0x2f | CP_SET_BIN_DATA | used |
 | 0x30 | CP_LOAD_STATE4 | used |
-| 0x31 | CP_RUN_OPENCL | used by the minimal compute tool after `CP_EXEC_CS` (unverified purpose) |
+| 0x31 | CP_RUN_OPENCL | KGSL calls it CP_EXEC_CL: it starts an OpenCL-style dispatch described by the `HLSQ_CL_*` registers (NDRANGE, kernel group counts, control), payload one dword 0; KGSL's power-on fixup uses it (section 15). Mesa's compute tool also emits it after `CP_EXEC_CS`. |
 | 0x33 | CP_EXEC_CS | used |
 | 0x34, 0x35, 0x36 | CP_DRAW_INDX_BIN, CP_DRAW_INDX_2_BIN, CP_DRAW_INDX_2 | |
 | 0x37 | CP_INDIRECT_BUFFER_PFD | used |
 | 0x38 | CP_DRAW_INDX_OFFSET | used, the main draw packet |
 | 0x3a | CP_COND_INDIRECT_BUFFER_PFE | |
 | 0x3b | CP_INVALIDATE_STATE | used |
-| 0x3c | CP_WAIT_REG_MEM | |
+| 0x3c | CP_WAIT_REG_MEM | KGSL |
 | 0x3d | CP_MEM_WRITE | used |
 | 0x3e | CP_REG_TO_MEM | used |
 | 0x3f | CP_INDIRECT_BUFFER_PFE | used; the database names 0x3f CP_INDIRECT_BUFFER for all generations and tags the _PFE alias A5xx, but the packet is the same |
-| 0x40 | CP_INTERRUPT | |
+| 0x40 | CP_INTERRUPT | KGSL (microcode bootstrap) |
 | 0x41 | CP_EXEC_CS_INDIRECT | used |
 | 0x42 | CP_MEM_TO_REG | used |
 | 0x43 | CP_SET_DRAW_STATE | used (only to disable all groups) |
-| 0x44 | CP_COND_EXEC | |
-| 0x45 | CP_COND_WRITE | |
+| 0x44 | CP_COND_EXEC | KGSL |
+| 0x45 | CP_COND_WRITE | KGSL |
 | 0x46 | CP_EVENT_WRITE | used |
 | 0x47 | CP_COND_REG_EXEC | |
 | 0x48 | CP_ME_INIT | used by the kernel |
@@ -504,12 +754,12 @@ no driver uses; the ones Mesa or Linux use on A4xx are marked "used"):
 | 0x52, 0x53 | CP_WAIT_REG_EQ, CP_WAIT_REG_GTE | |
 | 0x5c, 0x5d | CP_WAIT_UNTIL_READ, CP_WAIT_IB_PFD_COMPLETE | |
 | 0x5e | CP_CONTEXT_UPDATE | |
-| 0x5f | CP_SET_PROTECTED_MODE | |
+| 0x5f | CP_SET_PROTECTED_MODE | KGSL |
 | 0x66 | CP_SET_SECURE_MODE | |
-| 0x6f | CP_BOOTSTRAP_UCODE | |
+| 0x6f | CP_BOOTSTRAP_UCODE | KGSL (section 8) |
 | 0x71 | CP_TEST_TWO_MEMS | |
 | 0x73 | CP_MEM_TO_MEM | used by Mesa on A4xx (32-bit form, see below) although the database tags it A5xx and later; unverified |
-| 0x74 | CP_WIDE_REG_WRITE | |
+| 0x74 | CP_WIDE_REG_WRITE | KGSL: writes a register whose offset does not fit a type-0 header (15 bits) |
 | 0x78 | CP_REG_WR_NO_CTXT | |
 
 Payloads of the packets a driver needs (A4xx forms, all addresses 32-bit):
@@ -523,7 +773,13 @@ Payloads of the packets a driver needs (A4xx forms, all addresses 32-bit):
 | CP_MEM_WRITE | dword 0: address; then the dwords to write. |
 | CP_MEM_TO_MEM | dword 0: flags (0 for a plain copy); dword 1: destination; dword 2: source. One dword per packet as Mesa uses it. |
 | CP_WAIT_FOR_IDLE | one dword, 0. |
-| CP_INVALIDATE_STATE | one dword; Mesa writes 0x1000 at the start of every batch (meaning unverified). |
+| CP_INVALIDATE_STATE | one dword, a mask of state groups whose cached base pointers the CP drops. KGSL writes 0x7fff (bits 14:0, which it describes as invalidating all base pointers) after a page-table switch; Mesa writes 0x1000 (bit 12 alone) at the start of every batch. Which state each bit covers is not given by any source. |
+| CP_WAIT_REG_MEM | 5 dwords: function (bits 2:0: 0 always, 1 <, 2 <=, 3 ==, 4 !=, 5 >=, 6 >; bit 4 poll memory instead of a register), poll address or register, reference, mask, delay between polls in cycles. Waits until (value & mask) compares true with the reference. KGSL notes that the A4xx microcode turns protected mode on again after this packet. |
+| CP_COND_WRITE | 6 dwords: function as above (bit 4 poll memory, bit 8 write memory), poll address or register, reference, mask, write address or register, value. Writes the value once if the comparison holds. |
+| CP_COND_EXEC | 4 dwords on A4xx (32-bit addresses): condition address, timestamp address, active timestamp, number of following dwords. The database describes the test: the dwords run if the condition word is non-zero and (active timestamp - the word at the timestamp address) is below 0x80000000. KGSL passes the same word for both addresses and 1 as the timestamp, so the block runs exactly when that word is 1. |
+| CP_SET_PROTECTED_MODE | one dword: 0 turns the CP_PROTECT checks off, 1 on. KGSL brackets every privileged sequence with 0 and 1. |
+| CP_WIDE_REG_WRITE | 2 dwords: register offset (full width), value. |
+| CP_INTERRUPT | one dword, a mask of the CP interrupts to raise: bit 31 RB, bit 30 IB1, bit 29 IB2 (KGSL `a3xx_reg.h`, the same bits as the A2xx `CP_INT_CNTL` RB_INT/IB1_INT/IB2_INT masks in msm-3.4 `a2xx_reg.h`). The APQ8084 KGSL tree, which drives A420, ends every submission with `CP_INTERRUPT` 0x80000000 and retires work on RBBM_INT_0 bit 15 (CP_RB_INT); by the names, bits 30 and 29 raise bits 14 (CP_IB1_INT) and 13 (CP_IB2_INT). The bootstrap sequence of section 8 sends 0, which by the mask reading raises none of them. (The mapping is from the names; see "Needs a hardware test".) |
 | CP_SET_DRAW_STATE | groups of: dword COUNT (15:0), DIRTY (16), DISABLE (17), DISABLE_ALL_GROUPS (18), GROUP_ID (28:24); dword address. Mesa only writes one group with DISABLE_ALL_GROUPS and address 0. |
 | CP_SET_CONSTANT | as Mesa uses it: dword 0 = `(4 << 16) \| (register - 0x2000) \| (1 << 31)`, dword 1 = a source register, dword 2 = a value; with bit 31 the value plus the source register's contents is written to the context register (unverified beyond this use). |
 | CP_SET_BIN | dword 0: 0; dword 1: X1 (15:0), Y1 (31:16); dword 2: X2, Y2 (inclusive bin corners). |
@@ -603,7 +859,8 @@ masking, FLOAT field fp16 1.0 = 0x3c00), so in effect RED, RED_F32 and GREEN are
 real blend constant is always rewritten with all eight registers before it matters (section "Render targets, depth and blending").
 A new driver should simply write all eight registers at batch start.
 
-The minimal compute tool uses `TPL1_TP_MODE_CONTROL` = 0x38 instead of 0x3a for compute-only work (the difference is unverified).
+The minimal compute tool uses `TPL1_TP_MODE_CONTROL` = 0x38 instead of 0x3a for compute-only work, and KGSL's compute fixup uses 2;
+no source explains the field (see "Compute" below and Open gaps).
 
 ### CP_LOAD_STATE4
 
@@ -982,8 +1239,16 @@ Mesa's compute path, after the batch-start state of this section (which already 
 12. `CP_EXEC_CS`, or for an indirect dispatch `CP_EVENT_WRITE` CACHE_FLUSH, WFI, `CP_EXEC_CS_INDIRECT`.
 
 The minimal compute tool additionally writes `HLSQ_CL_KERNEL_GROUP_X/Y/Z` with the group counts and issues `CP_RUN_OPENCL` (one
-dword, 0) after `CP_EXEC_CS`, then a WFI; whether either is needed is unverified. It uses `TPL1_TP_MODE_CONTROL` = 0x38 and
-`SP_INSTR_CACHE_CTRL` = 0x4ff.
+dword, 0) after `CP_EXEC_CS`, then a WFI. It uses `TPL1_TP_MODE_CONTROL` = 0x38 and `SP_INSTR_CACHE_CTRL` = 0x4ff.
+
+KGSL's power-on fixup (section 15) shows the second dispatch path: it programs the same HLSQ_CL_* registers plus
+`HLSQ_CL_KERNEL_GROUP_X/Y/Z` (the group counts, 1 x 1 x 1 there) and starts the grid with `CP_RUN_OPENCL` (KGSL's CP_EXEC_CL)
+alone, with no `CP_EXEC_CS`. So `CP_RUN_OPENCL` is a complete dispatch command that takes its group counts from the KERNEL_GROUP
+registers, while `CP_EXEC_CS` carries them in the packet; Mesa's driver uses only `CP_EXEC_CS`. What the tool's `CP_RUN_OPENCL`
+after `CP_EXEC_CS` does (a second launch of the same grid, or nothing) is not stated by any source. KGSL's dispatch also uses
+`HLSQ_CONTROL_0` = 0x800001a0 (the value Mesa uses for compute: SINGLECONTEXT plus 0x1a0), `SP_SP_CTRL` = 0x920000,
+`SP_INSTR_CACHE_CTRL` = 0x260, `SP_MODE_CONTROL` = 0x18 and `TPL1_TP_MODE_CONTROL` = 2; none of the three sources explains these
+mode values, so for `TPL1_TP_MODE_CONTROL` there are three observed settings (Mesa 0x3a, the tool 0x38, KGSL's fixup 2).
 
 Storage buffers and images share the SSBO state blocks: part 0 (`SSBO_0`, 4 dwords: base, pitch, array pitch, cpp) and part 1
 (`SSBO_1`, 2 dwords: cpp, format and width, then height and depth).
@@ -1013,40 +1278,53 @@ Venus block.
 ## 14. Interrupts
 
 One interrupt line. Status in `RBBM_INT_0_STATUS`, enables in `RBBM_INT_0_MASK`, acknowledge by writing the handled bits to
-`RBBM_INT_CLEAR_CMD`. Layout (A4XX_INT0):
+`RBBM_INT_CLEAR_CMD`. The mainline register database (A4XX_INT0) and KGSL (`a4xx_reg.h`) disagree on the names of bits 5-8: the
+database keeps the A3xx names, KGSL uses its own A4xx names, and KGSL also names bits 22 and 27-31, which the database leaves out.
+Mainline follows the database names but enables bits 5 and 8 under them; KGSL enables bits 5 and 6 under its names. Since the
+A4xx-specific vendor names are the newer ones, treat the KGSL column as the better description; the full comparison is in
+[AdrenoA4xx.VendorKernel.md](AdrenoA4xx.VendorKernel.md).
 
-| Bit | Name | Enabled by Linux | Handling |
-|---|---|---|---|
-| 0 | RBBM_GPU_IDLE | no | |
-| 1 | RBBM_AHB_ERROR | yes | Register bus error; log. |
-| 2 | RBBM_REG_TIMEOUT | no | |
-| 3 | RBBM_ME_MS_TIMEOUT | no | |
-| 4 | RBBM_PFP_MS_TIMEOUT | no | |
-| 5 | RBBM_ATB_BUS_OVERFLOW | yes | Log. |
-| 6 | VFD_ERROR | no | |
-| 7 | CP_SW_INT | no | |
-| 8 | CP_T0_PACKET_IN_IB | yes | Type-0 packet error inside an indirect buffer (exact condition unverified); log. |
-| 9 | CP_OPCODE_ERROR | yes | Bad packet opcode; log. |
-| 10 | CP_RESERVED_BIT_ERROR | yes | Log. |
-| 11 | CP_HW_FAULT | yes | `CP_HW_FAULT` (0x04d8) holds detail (layout unverified); log. |
-| 12 | CP_DMA | no | |
-| 13 | CP_IB2_INT | yes | |
-| 14 | CP_IB1_INT | yes | |
-| 15 | CP_RB_INT | yes | |
-| 16 | CP_REG_PROTECT_FAULT | yes | Read `CP_PROTECT_STATUS`: bit 24 set means a write; bits 19:0 hold the byte address, so the register is (status & 0xFFFFF) >> 2. |
-| 17 | CP_RB_DONE_TS | no | |
-| 18 | CP_VS_DONE_TS | no | |
-| 19 | CP_PS_DONE_TS | no | |
-| 20 | CACHE_FLUSH_TS | yes | Fence written: retire submissions. |
-| 21 | CP_AHB_ERROR_HALT | yes | Log. |
-| 24 | MISC_HANG_DETECT | no | |
-| 25 | UCHE_OOB_ACCESS | yes | Out-of-bounds UCHE access; log. |
+| Bit | Database name | KGSL name | Linux | KGSL | Handling |
+|---|---|---|---|---|---|
+| 0 | RBBM_GPU_IDLE | same | no | no | |
+| 1 | RBBM_AHB_ERROR | same | yes | yes | Register bus error. Read `RBBM_AHB_ERROR_STATUS` (0x018f): bit 28 set means a write, bits 19:0 the byte address (shift right by 2 for the dword offset), bits 21:20 and 27:24 the port numbers. Clear it by writing `RBBM_AHB_CMD` (0x0025) = 1 << 4 (KGSL). |
+| 2 | RBBM_REG_TIMEOUT | same | no | yes | AHB register access timed out; log. |
+| 3 | RBBM_ME_MS_TIMEOUT | same | no | yes | ME master split timeout; log `RBBM_AHB_ME_SPLIT_STATUS` (0x018c). |
+| 4 | RBBM_PFP_MS_TIMEOUT | same | no | yes | PFP master split timeout; log `RBBM_AHB_PFP_SPLIT_STATUS` (0x018d). |
+| 5 | RBBM_ATB_BUS_OVERFLOW | RBBM_ETS_MS_TIMEOUT | yes | yes | Log. |
+| 6 | VFD_ERROR | RBBM_ASYNC_OVERFLOW | no | yes | Log. |
+| 7 | CP_SW_INT | RBBM_GPC_ERR | no | no | |
+| 8 | CP_T0_PACKET_IN_IB | CP_SW | yes | no | Mainline treats it as an error and logs it; KGSL names it the CP software interrupt and leaves it masked. |
+| 9 | CP_OPCODE_ERROR | same | yes | yes | Bad packet opcode; log. |
+| 10 | CP_RESERVED_BIT_ERROR | same | yes | yes | Log. |
+| 11 | CP_HW_FAULT | same | yes | yes | Log `CP_HW_FAULT` (0x04d8). KGSL then masks this bit until the next reset because it can repeat continuously. |
+| 12 | CP_DMA | same | no | no | |
+| 13 | CP_IB2_INT | same | yes | yes | CP progress; KGSL runs its retire path. |
+| 14 | CP_IB1_INT | same | yes | yes | As above. |
+| 15 | CP_RB_INT | same | yes | yes | As above. |
+| 16 | CP_REG_PROTECT_FAULT | same | yes | yes | Read `CP_PROTECT_STATUS`: bit 24 set means a write; bits 19:0 hold the byte address, so the register is (status & 0xFFFFF) >> 2. |
+| 17 | CP_RB_DONE_TS | same | no | no | |
+| 18 | CP_VS_DONE_TS | same | no | no | |
+| 19 | CP_PS_DONE_TS | same | no | no | |
+| 20 | CACHE_FLUSH_TS | same | yes | yes | Fence written: retire submissions. |
+| 21 | CP_AHB_ERROR_HALT | same | yes | yes | Log. |
+| 22 | (none) | RBBM_ATB_BUS_OVERFLOW | no | yes | Log. |
+| 24 | MISC_HANG_DETECT | same | no | yes | KGSL: disable all GPU interrupts and start fault recovery (section 15). Needs `RBBM_INTERFACE_HANG_INT_CTL` (section 7). |
+| 25 | UCHE_OOB_ACCESS | same | yes | yes | Out-of-bounds UCHE access; log. |
+| 27 | (none) | RBBM_TRACE_MISR | no | no | |
+| 28 | (none) | RBBM_DPM_CALC_ERR | no | yes | Log. |
+| 29 | (none) | RBBM_DPM_EPOCH_ERR | no | yes | Log (peak-power detection epoch error). |
+| 30 | (none) | RBBM_DPM_THERMAL_YELLOW_ERR | no | yes | Log. |
+| 31 | (none) | RBBM_DPM_THERMAL_RED_ERR | no | yes | Log. |
 
-The enabled set is 0x0231EF22. Linux's handler reads the status, prints the protection fault detail if that bit is set, writes the
-status to the clear register and then retires completed work on every interrupt; it does not separate the fence interrupt from the
-error interrupts, and no interrupt by itself triggers recovery (the hang check does). A new driver should at least log the error
-bits and start recovery on CP_OPCODE_ERROR, CP_RESERVED_BIT_ERROR, CP_HW_FAULT and CP_REG_PROTECT_FAULT, which leave the CP halted
-(unverified that all of them halt it).
+Linux enables 0x0231EF22. KGSL's base mask is 0xF271EE7E, and its A4xx start sequence always adds bit 24, giving 0xF371EE7E.
+
+Linux's handler reads the status, prints the protection fault detail if that bit is set, writes the status to the clear register and
+then retires completed work on every interrupt; it does not separate the fence interrupt from the error interrupts, and no interrupt
+by itself triggers recovery (the hang check does). KGSL likewise only logs the error interrupts; recovery starts from bit 24 or from
+its dispatcher's timeout. Neither driver says which errors leave the CP halted, and the layout of `CP_HW_FAULT` is not given by any
+source (see Open gaps). A new driver should log all error bits and, as both drivers effectively do, rely on a progress timeout (and
+bit 24) to decide that the GPU must be reset.
 
 ## 15. Power, clocks, thermal, reset
 
@@ -1091,9 +1369,27 @@ Hardware clock gating (programmed during initialization; RB, CCU, TP and SP regi
 Power states:
 
 - Runtime suspend after 66 ms idle. Suspend (Linux order): stop frequency scaling, turn off the `bus` clock, then the GPU clocks
-  (core clock parked at 27 MHz, RBBM timer at 0), then the `vdd` and `vddcx` regulators, then the power domain. On A430 Linux writes `RBBM_POWER_CNTL_IP` = 0x00778001 (SW_COLLAPSE set) after the
-  clocks are already off; a register write with the clocks off is suspect, so a new driver should collapse SP/TP before turning the
-  clocks off (unverified which order the hardware expects).
+  (core clock parked at 27 MHz, RBBM timer at 0), then the `vdd` and `vddcx` regulators, then the power domain. On A430 Linux writes
+  `RBBM_POWER_CNTL_IP` = 0x00778001 (SW_COLLAPSE set) after the clocks are already off. KGSL (`adreno_a4xx.c`,
+  `a4xx_regulator_disable` and `a4xx_regulator_enable`) states that the GPU clocks must be on while this register is written, both
+  for the collapse (0x00778001) and for the power-up (0x00778000 followed by polling `RBBM_POWER_STATUS` bit 20 every 5 µs), and
+  does both on A430 and A418. The KGSL order is the one to follow: collapse SP/TP, then turn the clocks off; on power-up turn the
+  clocks on, then un-collapse SP/TP. The KGSL comment gives the reason for collapsing explicitly: to avoid current spikes at power
+  down.
+- SP/TP hardware power collapse (A430 and A418, KGSL feature SPTP_PC, off unless enabled through KGSL's power-control flag): writing
+  `CP_POWER_COLLAPSE_CNTL` (0x0234) = 0x00400010 lets the hardware power the SP/TP blocks down by itself when they are idle. KGSL then
+  counts the GPU as idle only when SP/TP are off: if bit 4 of `CP_POWER_COLLAPSE_CNTL` is clear the feature is off and SP/TP count as
+  idle; otherwise `RBBM_POWER_STATUS` bit 20 must read 0. The other bits of 0x00400010 (bit 22) are not explained by any source.
+- A soft reset (`RBBM_SW_RESET_CMD`) turns the SP/TP rail off; KGSL repeats the power-up write and poll after every soft reset.
+- Peak-power detection (KGSL feature PPD, A430 with patch level 1, chip 0x04030001, only): the hardware watches for peak-current
+  conditions and throttles the ALU workload. Program, in order: `RBBM_PPD_EPOCH_INTER_TH_HIGH_CLEAR_THR` (0x01bc) = 0x003F0101,
+  `RBBM_PPD_EPOCH_INTER_TH_LOW` (0x01bd) = 0x00000101, `RBBM_PPD_V2_SP_PWR_WEIGHTS` (0x01b2) = 0x00085014,
+  `RBBM_PPD_V2_SP_RB_EPOCH_TH` (0x01b3) = 0x00000B46, `RBBM_PPD_V2_TP_CONFIG` (0x01b4) = 0xE4525111, `RBBM_PPD_RAMP_V2_CONTROL`
+  (0x01b5) = 0x0000000B, then `RBBM_PPD_CTRL` (0x01b9) = 0x1002E40C to enable it. On a change of power level: entering a non-turbo
+  level, write `RBBM_PPD_CTRL` = 0x1002E40E then 0x1002E40C (mask the throttle and reset); entering the turbo level, write
+  0x1002E40A then 0x1002E408 (unmask the throttle and reset). Comparing the values with KGSL's comments, bit 1 is the reset pulse and
+  bit 2 masks the throttle. Interrupt bits
+  28-31 report PPD errors and thermal warnings (section 14).
 - Resume: the order in section 7, followed by the full hardware initialization at the next submission.
 - Frequency scaling: the GPU-side input is the busy counter `RBBM_PERFCTR_RBBM_1` (the kernel treats it as counting at the core
   clock rate); the governor picks an OPP and sets the SoC core clock. No GPU register controls the frequency in the sources.
@@ -1101,12 +1397,77 @@ Power states:
 Thermal: the GPU node is a cooling device (`#cooling-cells` = 2) whose states are the OPPs. The sources describe no GPU-side
 temperature sensor; temperature comes from the SoC's sensors.
 
-Reset and recovery:
+Reset and recovery (mainline):
 
 1. Dump `CP_SCRATCH_REG0..7` (scratch 2 holds the last sequence number started, 6 and 7 Mesa's debug markers) and optionally the
    register ranges below.
 2. `RBBM_SW_RESET_CMD` = 1, read it back (to post the write), `RBBM_SW_RESET_CMD` = 0.
 3. Power the GPU off and on (section 7) and rerun the hardware initialization, then replay or drop the outstanding submissions.
+
+KGSL's recovery (`adreno.c`, `adreno_reset`) tries a soft reset first and keeps the power on when it can:
+
+1. Halt the bus clients: `VBIF_XIN_HALT_CTRL0` (0x3080) = 0x1F (all five clients), poll `VBIF_XIN_HALT_CTRL1` (0x3081) until
+   (value & 0x1F) == 0x1F, at most 100 ms, then write `VBIF_XIN_HALT_CTRL0` = 0.
+2. If the VBIF drained and no IOMMU fault is pending: `RBBM_SW_RESET_CMD` = 1, read back, = 0; on A430/A418 power SP/TP up again
+   (above); restore the performance counters; rerun the start sequence of section 7; re-enable interrupts; restart the ring with a
+   warm start (section 8: only the jump tables are reloaded, the instruction RAMs keep their contents).
+3. Otherwise, or if that fails: power the GPU off completely and run the full start sequence, retrying (KGSL tries up to 5 times,
+   20 ms apart, `NUM_TIMES_RESET_RETRY` in `adreno.c`).
+
+Crash-dump extras (KGSL `adreno_a4xx_snapshot.c`):
+
+- Before reading the debug bus: on A430 patch 1 and A418 write 0 to `RBBM_CLOCK_CTL_SP0..3` and `RBBM_CLOCK_CTL2_SP0..3` (SP clock
+  gating off), and on every part write 0 to `RBBM_CLOCK_CTL` and `RBBM_CLOCK_CTL2` (top-level clock gating off); the debug bus does not
+  work with them gated.
+- On parts other than A430, the SP and TPL1 register ranges are read only after a block reset: `RBBM_BLOCK_SW_RESET_CMD` (0x0045) =
+  1 << 20 (CP), read back; = 1 << 25 (HLSQ), read back; = 0, read back. Then KGSL updates `HLSQ_TIMEOUT_THRESHOLD` (0x0e00), aiming
+  to set its bits 28:24 (the SP cycle-timeout limit) to 26: as written it keeps only the old bits 28:24, ORs 26 into them and clears
+  every other bit.
+- Indexed reads: `CP_STATE_DEBUG_INDEX/DATA` (0x022f/0x0230) from index 0, 0x14 entries on A420 and 0x34 on the others;
+  `CP_ME_CNTL`/`CP_ME_STATUS` (0x022d/0x04d1) 44 entries from index 64. VPC memory (2048 entries), CP MEQ (64), ROQ (512), MERCIU (64)
+  are read through the A3xx-style debug paths.
+- Debug-bus block IDs and the shader-memory window are in [AdrenoA4xx.VendorKernel.md](AdrenoA4xx.VendorKernel.md).
+
+Power-on fixup (KGSL only, A405 and A420): KGSL describes it as a fix for shader corruption after power-up on the 28 nm parts. On the
+first submission after every power-up it runs, between `CP_SET_PROTECTED_MODE` 0 and 1, an indirect buffer (`CP_INDIRECT_BUFFER_PFE`)
+built once at start-up that dispatches a dummy compute shader:
+
+1. `CP_WAIT_FOR_IDLE`.
+2. `SP_MODE_CONTROL` (0x0ec3) = 0x18; `TPL1_TP_MODE_CONTROL` (0x0f03) = 2.
+3. `CP_WAIT_FOR_IDLE`.
+4. `HLSQ_CONTROL_0..4` (0x23c0-0x23c4) = 0x800001a0, 0xfcfc0000, 0xcff3f3f0, 0xfcfcfcfc, 0xccfcfcfc.
+5. `SP_FS_CTRL_1` (0x22e9) = 0x80000000.
+6. `HLSQ_UPDATE_CONTROL` (0x23db) = 0x38; `HLSQ_MODE_CONTROL` (0x0e05) = 3; `HLSQ_UPDATE_CONTROL` = 0.
+7. `TPL1_TP_TEX_TSIZE_1` (0x23a0) = 0x8000.
+8. `HLSQ_CONTROL_0..1` = 0x800001a0, 0xfcfc0000.
+9. `HLSQ_CS_CONTROL` (0x23ca) = 0x00018030 | (N << 24), where N = shader length in dwords / 32, rounded down (7 for the 224-dword shader below).
+10. `HLSQ_CL_NDRANGE_0..6` (0x23cd-0x23d3) = 0xfd, 0x40, 0, 1, 0, 1, 0.
+11. `HLSQ_CL_CONTROL_0..1` (0x23d4-0x23d5) = 0x0001201f, 0x0000f003.
+12. `HLSQ_CL_KERNEL_CONST` (0x23d6) = 0x0001800b.
+13. `HLSQ_CL_KERNEL_GROUP_X/Y/Z` (0x23d7-0x23d9) = 1, 1, 1.
+14. `HLSQ_CL_WG_OFFSET` (0x23da) = 0x22.
+15. `UCHE_INVALIDATE0/1` (0x0e8a-0x0e8b) = 0, 0x12.
+16. `HLSQ_MODE_CONTROL` = 3.
+17. `SP_SP_CTRL` (0x22c0) = 0x00920000; `SP_INSTR_CACHE_CTRL` (0x22c1) = 0x260.
+18. `SP_CS_CTRL_0` (0x2300) = 0x00200400; `SP_CS_OBJ_OFFSET` (0x2301) = 0; `SP_CS_OBJ_START` (0x2302) = 0; `SP_CS_LENGTH` (0x2306) = N.
+19. `SP_MODE_CONTROL` = 0x18.
+20. `CP_LOAD_STATE` (0x30) with 2 + 224 payload dwords: 0x00340000 | (N << 22), 0, then the 224 shader dwords.
+21. `CP_EXEC_CL` (0x31, the database's CP_RUN_OPENCL) with payload 0.
+22. `CP_WAIT_FOR_IDLE`.
+
+The shader is 224 dwords (112 instruction pairs), regular enough to state as a rule. Each pair below is (low dword, high dword):
+
+| Run | Pairs, k = 0..15 | Then |
+|---|---|---|
+| A | (0x00000000, 0x304CC300 + 4k) | (0, 0x400) |
+| B | ((4k + 2) << 16 \| 4k, 0x63808003 + 0x00020004 x k) | (0, 0x400) |
+| C | (4k + 3, 0x80D00003 + 4k) | (0, 0x400) |
+| A' | (0xFFFFFFFF, 0x304CC300 + 4k) | (0, 0x400) |
+| B | as above | (0, 0x400) |
+| C | as above | (0, 0x03000000) |
+
+followed by 20 zero dwords. (The rule was checked against KGSL's table word for word with a script.) The instruction meanings are
+not given by KGSL; decode them with [Ir3ShaderIsa.md](Ir3ShaderIsa.md) if needed.
 
 Register ranges that are safe to read for a crash dump (dword offsets, generated from the kernel's lists; group names are the
 kernel's). A405 has no VMIDMT or XPU ranges and a different VBIF revision (0x20050000).
@@ -1160,8 +1521,13 @@ A405:
 | Chip | Problem | Workaround |
 |---|---|---|
 | A430 | The CP does not write the read pointer to memory. | Turn write-back off (`CP_RB_CNTL.NO_UPDATE`) and read `CP_RB_RPTR` (all A4xx in Linux). |
-| A430 patch < 2 | SP/TP power-collapse timing problem with clock gating. | `RBBM_CLOCK_CTL` = 0 (top-level clock gating off). |
-| A430 | SP/TP power collapse is software-controlled. | Write `RBBM_POWER_CNTL_IP` on suspend and resume and wait for SP_TP_PWR_ON. |
+| A430 patch < 2 | SP/TP power-collapse timing problem with clock gating: KGSL says top-level gating drops register reads and writes. | `RBBM_CLOCK_CTL` = 0 (top-level clock gating off). Both drivers. |
+| A430, A418 | SP/TP power collapse is software-controlled. | Write `RBBM_POWER_CNTL_IP` on suspend and resume, with the clocks on, and wait for SP_TP_PWR_ON; repeat after every soft reset (section 15). |
+| A430 patch 1, A418 | The debug bus does not work while SP clock gating is on. | Write 0 to the SP clock-control registers before reading the debug bus (KGSL, section 15). |
+| A405, A420 | Shader corruption after power-up (KGSL: "28 nm targets"). | Run KGSL's power-on fixup compute dispatch on the first submission after each power-up (section 15). Mainline does not. |
+| A430, A418 | The microcode bootstrap speed-up must be off while bootstrapping. | Set `CP_DEBUG` bit 14 before `CP_BOOTSTRAP_UCODE` and clear it afterwards (KGSL, section 8). KGSL also sets it on A405, which does not bootstrap, and there it stays set. Mainline uploads through registers and never sets it. |
+| A420 | CP performance-counter select registers are swizzled; many countables do not count. | Use only CP counters 0, 1, 3, 5, 7 with SEL_0..4, and avoid the countables listed in [AdrenoA4xx.VendorKernel.md](AdrenoA4xx.VendorKernel.md) (KGSL). |
+| A420, A430, A418 | GPU accesses to some register ranges cause SoC XPU violations. | Protect dwords 0x2c00-0x2fff, 0x3300-0x33ff and 0x3400-0x37ff with CP_PROTECT (KGSL, section 5). Program the SECVID registers through the CP first, because a CPU write can cause an XPU violation (KGSL `adreno.c`). |
 | A420 | CCU problem with L1 clock gating. | `RBBM_CLOCK_CTL2_RB[i]` = 0x00002020. |
 | A420 | Timing problem with the HLSQ to TP clock enable. | `RBBM_CLOCK_DELAY_HLSQ.EARLY_CYC` >= 2. |
 | A420 | ASTC sRGB textures cannot be sampled in one go (Mesa does not say what goes wrong; unverified). | For each ASTC sRGB texture, add a second descriptor without the SRGB bit after the normal ones; the shader samples RGB from the sRGB descriptor and alpha from the extra one. |
@@ -1178,7 +1544,7 @@ A405:
 
 The Linux msm DRM interface (`msm_drm.h`) is the reference that Mesa's A4xx driver expects:
 
-- `GET_PARAM` values: GPU_ID (0x01) = revn (405, 420, 430); GMEM_SIZE (0x02) = 262144 or 1572864; CHIP_ID (0x03) = the chip ID; MAX_FREQ
+- `GET_PARAM` values: GPU_ID (0x01) = revn (405, 420, 430; mainline has no A418); GMEM_SIZE (0x02) = 262144 or 1572864; CHIP_ID (0x03) = the chip ID; MAX_FREQ
   (0x04) = fast rate in Hz; TIMESTAMP (0x05) = 64-bit `RBBM_PERFCTR_CP_0` (GPU clocks); GMEM_BASE (0x06) = 0x100000 (the value the kernel
   reports for every generation before A6xx gen 3; the A4xx state in this document only uses GMEM offsets); PRIORITIES (0x07) = number of
   rings x scheduler priorities; FAULTS (0x09) and SUSPENDS (0x0a) counters; VA_START and VA_SIZE fail with EINVAL (no per-process page
@@ -1196,22 +1562,36 @@ The Linux msm DRM interface (`msm_drm.h`) is the reference that Mesa's A4xx driv
 A TheoryCraftOS driver can expose any interface, but a Mesa-compatible one needs the GET_PARAM values above, the three
 command-buffer types, and the fence semantics of section 10.
 
+Qualcomm's Android user-mode driver talks to KGSL instead (`/dev/kgsl-3d0`, `include/uapi/linux/msm_kgsl.h` in the vendor tree), with
+per-process GPU address spaces, explicit cache maintenance (`IOCTL_KGSL_GPUMEM_SYNC_CACHE`) and an optional debug checker that walks
+indirect buffers and accepts only known opcodes. Supporting that binary driver would need that interface; it is not described here.
+
 ## 18. Implementation checklist
 
 Kernel side:
 
 1. Parse the device tree: register window, interrupt, clocks, power domain, regulators, IOMMU, `sram` (OCMEM), OPP table, chip ID.
+   Accept A405 0x04000500, A418 0x04010800, A420 0x04020000 and A430 0x04030000/01/02 (section 1); section 4 gives the vendor nodes
+   for SoCs mainline lacks.
 2. Load `a420_pm4.fw` and `a420_pfp.fw` (with and without the `qcom/` prefix); keep them for every power-up.
-3. Set up the IOMMU domain, a GPU address space between 16 MiB and 4 GiB, and map the ring and the fence memory.
-4. On A420 (and other OCMEM SoCs): allocate GMEM from OCMEM and program the OCMEM MPU or secure lock.
-5. Implement power-up: regulators, clocks (core at the top OPP, RBBM timer at 19.2 MHz), A430 SP/TP power-up.
-6. Implement the hardware initialization of section 7 exactly, including per-chip VBIF values and clock gating.
-7. Upload the microcode, start the CP, send ME_INIT, wait for idle.
-8. Implement submission (section 10) with the fence write and interrupt.
-9. Implement the interrupt handler and protection-fault decoding.
-10. Implement hang detection (500 ms period), recovery (soft reset, power cycle, re-initialization).
-11. Implement runtime suspend after 66 ms idle, with the A430 power-collapse step.
-12. Provide GET_PARAM values, buffer allocation with cache control, and submission with fences.
+3. Set up the IOMMU domain, a GPU address space between 16 MiB and 4 GiB, and map the ring and the fence memory. Optionally, per
+   process page tables switched by the CP (section 9), with the privileged bank and APRIV for kernel buffers.
+4. On A418, A420 and A430: allocate GMEM from OCMEM and program the OCMEM power states (stride 4 for `PSGSC_CTL`), region modes and
+   graphics MPU or secure lock (section 9).
+5. Implement power-up: regulators, clocks (core at the top OPP, RBBM timer at 19.2 MHz), then A430/A418 SP/TP power-up with the clocks
+   on.
+6. Implement the hardware initialization of section 7 exactly, including per-chip VBIF values, clock gating and the protect list
+   (decoded with the byte-address rule of section 5; 24 slots on A430/A418).
+7. Upload the microcode (registers, or the KGSL bootstrap of section 8), start the CP, send ME_INIT with protected mode on
+   (0x20000000), wait for idle.
+8. On A405 and A420, run the power-on fixup dispatch on the first submission after every power-up (section 15).
+9. On A430 patch 1, program peak-power detection and the turbo/non-turbo writes on frequency changes (section 15).
+10. Implement submission (section 10) with the fence write and interrupt.
+11. Implement the interrupt handler, AHB error and protection-fault decoding, and the hang-detect interrupt (section 14).
+12. Implement hang detection (a progress timer plus MISC_HANG_DETECT), recovery (VBIF halt, soft reset with SP/TP power-up and warm
+    start, or a full power cycle).
+13. Implement runtime suspend after 66 ms idle, with SP/TP collapse before the clocks go off.
+14. Provide GET_PARAM values, buffer allocation with explicit cache maintenance for cached buffers, and submission with fences.
 
 User side (3D driver):
 
@@ -1226,38 +1606,88 @@ User side (3D driver):
 9. Compute dispatch, direct and indirect, with SSBOs and images.
 10. Linear texture layout with 32-pixel pitch alignment, layer-first arrays and level-first 3D textures, border colours.
 
+Items the checklist needs that no source gives are listed in section 19 (MSAA, tiled layouts, transform-feedback draws with
+`CP_DRAW_AUTO`).
+
 ## 19. Open gaps
 
-- Device tree details for A420 (APQ8084) and A430 (MSM8992/8994): register window, interrupt, clocks, OPPs and OCMEM wiring are not in
-  the Linux tree. The upstream OCMEM driver does not match APQ8084.
-- Whether A430 GMEM is internal or in a system cache is not stated in the sources.
-- The meaning of the ME_INIT payload, of `CP_DEBUG` bit 29 (A420), of `RB_RENDER_CONTROL` bit 3, of `VFD_CONTROL_0`'s 0xa0000 bits,
-  of `HLSQ_CONTROL_4_REG` = 0x00fcfcfc, of `SP_SP_CTRL_REG` 0x140010/0x860010, of `CP_INVALIDATE_STATE` 0x1000, of
-  `GRAS_CL_CLIP_CNTL` 0x80000 and of every UNKNOWN_* register written at batch start. The values are copied from the vendor driver.
-- `CP_PROTECT` MASK_LEN as log2 of the range length is inferred, not documented.
-- `CP_MEM_TO_MEM`, `CP_SET_BIN` and `CP_SET_CONSTANT` are tagged for other generations in the packet database although Mesa emits
-  them on A4xx; their exact A4xx payload rules beyond Mesa's use are unverified.
-- `CP_DRAW_AUTO` and `CP_RUN_OPENCL` behaviour on A4xx is unverified.
-- MSAA: the registers have sample-count fields, but Mesa does not expose MSAA on A4xx; whether multisampled rendering and resolve
-  work is unknown.
-- Tiled (non-linear) texture and render-target layouts in system memory are unverified (Mesa uses only linear).
-- The UBO state types in `CP_LOAD_STATE4` and state blocks 6 and 7 are described only by the database's notes on the vendor driver
-  (section 11); no open driver uses them, so their exact layout is unverified.
-- The OCMEM `PSGSC_CTL(i)` register stride (Linux writes byte offset 0x3c + i) is unverified.
-- Border-colour entry bytes 8-15 and 24-31 (possibly unorm/snorm encodings) are unverified.
-- The VMIDMT and XPU blocks that appear in the A420/A430 crash-dump ranges are not described in the register database.
-- The real SP core count per part (Mesa uses 16 as an upper bound) is unknown.
-- The IOMMU context bank assignment (user versus privileged bank) is decided by the IOMMU driver; not described here.
-- The register range at 0x2400-0x26a9 (read by the kernel's crash dump, absent from the database) is unexplained.
-- Mesa comments that integer varyings may need shader-side handling on A420.0; it programs the flat mode anyway. Unverified which
-  parts need what.
-- Which SoCs carry each part beyond MSM8939 (A405) and APQ8084 (A420): MSM8929 for A405 and MSM8992/8994 for A430 are unverified,
-  as is whether A430 steppings below patch level 2 shipped.
-- The layout of `CP_HW_FAULT`, the exact condition behind CP_T0_PACKET_IN_IB, and which error interrupts leave the CP halted.
-- Whether the GPU snoops CPU caches (I/O coherency) on these SoCs.
-- The difference between `TPL1_TP_MODE_CONTROL` 0x3a and 0x38, and between the two `HLSQ_CONTROL_0_REG` values used for compute
-  (Mesa SINGLECONTEXT | 0x1a0, the compute tool 0x080005f0).
-- The meaning of `CP_SET_CONSTANT` bit 31 (add a register's value) beyond the occlusion-query use.
+Searched for every entry below: Mesa and Linux (the trees in section 2, including the A3xx/A5xx code that shares packets and
+registers), the KGSL trees for MSM8994/MSM8992 and APQ8084 (whole `drivers/gpu/msm`, the OCMEM and IOMMU drivers, device trees and
+the APQ8084 clock driver), the msm-3.4 KGSL tree, the newer `qcom-graphics-kernel` KGSL (A3xx/A5xx/A6xx code), and the
+linux-firmware headers. No Qualcomm register specification for A4xx is public. Each entry is in exactly one of the three groups below.
+
+### No public source
+
+Nothing public answers these, and a driver that wants the feature needs the answer:
+
+- `CP_DRAW_AUTO`: the A4xx payload (32-bit or 64-bit count address). No A4xx driver uses it, so draws from transform-feedback
+  counts must be done another way (read the count back and issue an ordinary draw).
+- MSAA: the registers have sample-count fields, but neither Mesa nor any KGSL tree shows multisampled rendering or resolve on A4xx.
+  A driver can only offer single-sample rendering.
+- Tiled layouts: the tile modes TILE4_2 and TILE4_3 exist in the database, but no driver uses tiled textures or render targets in
+  system memory, so their layout is unknown. A driver uses linear surfaces (section 9).
+- Border-colour entry bytes 8-15 and 24-31 (possibly unorm/snorm encodings): Mesa leaves them 0 and no other source fills them.
+- Integer varyings on A420.0: Mesa notes they may need shader-side handling but programs the flat mode anyway; which parts need what
+  is not stated anywhere.
+
+### Hardware internals a driver does not need
+
+A driver works by writing the documented values and using the documented packet forms; the meaning behind them is not needed:
+
+- Batch-start values with no known meaning: `RB_RENDER_CONTROL` bit 3, `VFD_CONTROL_0`'s 0xa0000 bits, `HLSQ_CONTROL_4_REG` =
+  0x00fcfcfc, `SP_SP_CTRL_REG` 0x140010/0x860010, `GRAS_CL_CLIP_CNTL` bit 19 (0x80000) and every UNKNOWN_* register written at batch
+  start. KGSL's power-on fixup writes related values (`HLSQ_CONTROL_4` 0xccfcfcfc, `SP_SP_CTRL` 0x920000) but explains none. Copy the
+  values of section 11.
+- `TPL1_TP_MODE_CONTROL` (Mesa 0x3a, compute tool 0x38, KGSL fixup 2) and `SP_MODE_CONTROL` (Mesa 0x1e, KGSL fixup 0x18): field
+  meanings. Use Mesa's values for rendering and compute.
+- `CP_MEM_TO_MEM`, `CP_SET_BIN`, `CP_SET_CONSTANT` (including bit 31) and `CP_REG_TO_MEM` beyond the forms Mesa uses (section 10);
+  a driver needs only those forms.
+- What the compute tool's `CP_RUN_OPENCL` after `CP_EXEC_CS` does (section 11); Mesa's driver dispatches with `CP_EXEC_CS` alone.
+- The meaning of each `CP_INVALIDATE_STATE` bit (KGSL: 0x7fff after a page-table switch; Mesa: 0x1000 per batch; the A2xx-era KGSL
+  bits 0x100 vertex and 0x200 pixel belong to a different state layout). Use those two values.
+- Which unmarked type-3 opcodes of section 10 the A4xx microcode implements; a driver uses only the marked ones.
+- UBO state in `CP_LOAD_STATE4` blocks 6 and 7 (only the database's notes describe them); Mesa reaches UBOs through constants and
+  never loads these blocks.
+- The layout of `CP_HW_FAULT` and which error interrupts leave the CP halted: both drivers only log the raw value and recover through
+  the hang detection of section 10 and bit 24.
+- How the UCHE uses `UCHE_TRAP_BASE` (both drivers write 0xffff0000 to both halves).
+- `CP_PROTECT_CTRL` bit meanings (both drivers write 7), bit 22 of `CP_POWER_COLLAPSE_CNTL` (KGSL writes 0x00400010) and the
+  context-shadow offsets in ME_INIT (A2xx-era values that both drivers send unchanged).
+- The VMIDMT block (dwords 0x1000-0x1380 in the A420/A430 crash-dump list) and the XPU block at 0x2c00: no source describes their
+  registers; KGSL only reads them for a dump and protects the XPU range (section 5). A driver never programs them.
+- Why ASTC sRGB needs the extra descriptor on A420 and why the ir3 conversion-folding pass is off on A4xx: the workarounds of
+  section 16 are known and sufficient.
+
+### Needs a hardware test
+
+The sources document the expected behaviour of these; only the hardware can confirm it.
+
+- I/O coherency: both drivers treat the GPU as not coherent with CPU caches (section 9). Test: write a cached buffer from the CPU
+  without cleaning, let the GPU copy it, compare.
+- SP/TP collapse order: KGSL requires the clocks on while `RBBM_POWER_CNTL_IP` is written (section 15); mainline writes it with the
+  clocks off. Test: suspend with each order on A430 and read `RBBM_POWER_STATUS` bit 20.
+- Protected mode from ME_INIT: KGSL sends 0x20000000 to turn on CP_PROTECT checking, mainline 0 (section 7). Test: write a protected
+  register from an indirect buffer with each value and watch for CP_REG_PROTECT_FAULT.
+- Interrupt bits 5-8: KGSL names them ETS_MS_TIMEOUT, ASYNC_OVERFLOW, GPC_ERR and CP_SW, the database ATB_BUS_OVERFLOW, VFD_ERROR,
+  CP_SW_INT and CP_T0_PACKET_IN_IB (section 14). Test: put a type-0 packet in an indirect buffer and see which bit is set.
+- `CP_INTERRUPT` payload: the APQ8084 KGSL tree sends 0x80000000 and handles CP_RB_INT (bit 15); the IB1/IB2 bits are inferred from
+  the mask names (section 10). Test: send each mask bit alone and read `RBBM_INT_0_STATUS`.
+- OCMEM `REGION_MODE_CTL`: the downstream driver places region i's THIN bit at bit 4i, mainline at bit i (section 9). Test: set one
+  region thin each way and read back or measure the region's behaviour.
+- OCMEM graphics MPU granularity: the downstream driver writes 4 KiB-aligned values, mainline raw byte offsets; equal for the GPU's
+  partition at offset 0.
+- The power-on fixup on A405/A420 (section 15): KGSL says it prevents shader corruption after power-up. Test: many suspend/resume
+  cycles with a shader checksum test, with and without the fixup.
+- Microcode bootstrap and warm start (section 8): documented by KGSL only; mainline uploads through registers. Test: bootstrap on
+  A420/A430 and compare `CP_ME_RAM`/`CP_PFP_UCODE` read-back with the files.
+- Per-process page-table switching by the CP (section 9), including the MSM8994/MSM8992 stream-ID routing that sends the CP's
+  privileged accesses through the user bank: documented by KGSL only.
+- Section 11 details that Mesa states without proof: mirror-clamp only for power-of-two sizes, the width of the LOD bias field,
+  `RB_MRT_CONTROL3.STRIDE` = 0, how many of the 16 reserved 64-bit sample counters the RB writes for an occlusion query, the 4-byte
+  step between the two `CP_ME_NRT_DATA` writes, the UNK0CONSTID fields as work-group offset, the hardware writing the work-group id
+  into the constant file, the 32-unit limit for loading compute shaders through `CP_LOAD_STATE4`, and the guard-band size behind
+  `GRAS_CL_GB_CLIP_ADJ`. Mesa's behaviour is recorded; a run confirms it.
 - Fields the register database marks as guesses are flagged "(unverified)" in [AdrenoA4xx.Registers.md](AdrenoA4xx.Registers.md);
-  UNKNOWN_* registers and UNK* fields have no known meaning.
+  KGSL's register header gives offsets only, so it settles none of them. In [AdrenoA4xx.Formats.md](AdrenoA4xx.Formats.md), the
+  conversion of INT vertex formats to float by the fetcher is implied by Mesa's use only.
 - Nothing in this document has been checked on hardware by this project.

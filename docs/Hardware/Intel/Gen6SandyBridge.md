@@ -13,10 +13,20 @@ Companion files (generated from the machine-readable command descriptions):
 - [Gen6SandyBridge.Formats.md](Gen6SandyBridge.Formats.md): surface format numbers and what each can be used for.
 - [Gen6SandyBridge.GoldenState.md](Gen6SandyBridge.GoldenState.md): the default render state batch Linux runs in a new context.
 
+Companion files written by hand:
+
+- [Gen6SandyBridge.Video.md](Gen6SandyBridge.Video.md): video decode (AVC, MPEG-2, VC-1) and AVC encode programming, the media
+  pipeline of the render engine.
+- [Gen6SandyBridge.Blitter.md](Gen6SandyBridge.Blitter.md): every blitter command, its fields, Y tiling and the overlap rules.
+- [Gen6SandyBridge.ContextImage.md](Gen6SandyBridge.ContextImage.md): the layout of the render context image and the per-process
+  status page.
+
 Conventions: registers are 32 bits wide and little-endian unless a width is given. Bit 0 is the least significant bit. "Masked
 register" means the upper 16 bits are a write-enable mask for the lower 16: to set bit n write `(1 << (n + 16)) | (1 << n)`, to
-clear it write `1 << (n + 16)`; bits whose mask bit is zero keep their value. A fact marked "(unverified)" could not be confirmed in
-the two source trees and is repeated under Open gaps.
+clear it write `1 << (n + 16)`; bits whose mask bit is zero keep their value. "PRM" means Intel's "OpenSource HD Graphics
+Programmer's Reference Manual for the 2011 Intel Core Processor Family" (May 2011), the published Sandy Bridge specification; a
+reference such as "PRM Vol. 1 Part 3, 1.1.6.4" names its volume, part and section. Facts that remain open, and those that only a
+test on real hardware can settle, are listed in section 19.
 
 ## 1. Scope and identification
 
@@ -25,7 +35,7 @@ the two source trees and is repeated under Open gaps.
 | PCI device ID | Form | Tier | Marketing name | Notes |
 |---------------|------|------|----------------|-------|
 | 0x0102 | desktop | GT1 | HD Graphics 2000 | |
-| 0x010A | desktop (Linux lists it with the desktop GT1 IDs; often called the server part, unverified) | GT1 | HD Graphics 2000 (the name Mesa gives it) | same core as 0x0102 |
+| 0x010A | server (Xeon E3-1200 family) | GT1 | HD Graphics 2000 in Mesa; "HD Graphics" in xf86-video-intel | same core as 0x0102; Linux lists it with the desktop GT1 IDs |
 | 0x0112 | desktop | GT2 | HD Graphics 3000 | |
 | 0x0122 | desktop | GT2 | HD Graphics 3000 | |
 | 0x0106 | mobile | GT1 | HD Graphics 2000 | |
@@ -33,7 +43,9 @@ the two source trees and is repeated under Open gaps.
 | 0x0126 | mobile | GT2 | HD Graphics 3000 | |
 
 All are PCI vendor 0x8086, class 0x0300 (VGA) or 0x0380, at bus 0, device 2, function 0. Sources: Linux
-`include/drm/intel/pciids.h`, Mesa `include/pci_ids/crocus_pci_ids.h`.
+`include/drm/intel/pciids.h`, Mesa `include/pci_ids/crocus_pci_ids.h`. 0x010A as the server part: libdrm `intel/intel_chipset.h`
+(PCI_CHIP_SANDYBRIDGE_S, "server"), intel-vaapi-driver `src/i965_pciids.h` ("Sandybridge Server", GT1), xf86-video-intel
+`src/intel_driver.h` (PCI_CHIP_SANDYBRIDGE_S_GT).
 
 There is no chip-ID register beyond the PCI device ID and revision ID (config offset 0x08). The tier (GT1/GT2) follows from the
 device ID as in the table. The two tiers differ only in the numbers below; the register map and command set are identical.
@@ -43,7 +55,7 @@ device ID as in the table. The two tiers differ only in the numbers below; the r
 | Property | GT1 | GT2 | Source |
 |----------|-----|-----|--------|
 | Execution units | 6 | 12 | Mesa `src/intel/dev/intel_device_info.c` |
-| Hardware threads per EU | 6 (unverified) | 6 (unverified) | same; the file marks both values as not confirmed (the GT2 VS limit of 60 threads would allow only 5 per EU) |
+| Hardware threads per EU | 4 | 5 | PRM Vol. 1 Part 1, 3.2.1.1 (scratch space sizing: GT1 6 EUs x 4 threads, GT2 12 EUs x 5 threads); PRM Vol. 4 Part 2 gives 640 GRF registers per EU, 5 x 128. Mesa `intel_device_info.c` says 6 for both and marks the value as not confirmed; size per-thread resources (scratch, media maximum threads) from the PRM numbers, which match the GT2 VS limit of 60 = 12 x 5 |
 | Maximum VS threads | 24 | 60 | same |
 | Maximum GS threads | 21 (24 when rendering is disabled) | 60 | same |
 | Maximum pixel-shader (WM) threads | 40 | 80 | same |
@@ -120,6 +132,36 @@ Mesa (commit 3a97c266, 27.0.0-devel):
 - `src/intel/common/intel_guardband.h`: the guard band computation.
 - `src/gallium/drivers/crocus/crocus_blt.c`: the rules of the XY blit commands (the file drives the blitter on the two older
   generations only; the command family is the same).
+- `src/intel/blorp/blorp_blit.c`: coordinate transforms of the blit kernels (section 11.11).
+- `src/intel/compiler/elk/elk_compile_ff_gs.c`: the stream-output geometry kernel (section 11.8).
+
+Intel, "Intel OpenSource HD Graphics Programmer's Reference Manual (PRM) for the 2011 Intel Core Processor Family", May 2011 (the
+Sandy Bridge PRM, published at intel.com and 01.org), cited as "PRM Vol. n Part m, section":
+
+- Vol. 1 Part 1 "Graphics Core": 3.2.1.1 (EU and thread counts), 7.19 (context images, per-process status page).
+- Vol. 1 Part 2 "MMIO, Media Registers and Programming Environment": 2.2 and 2.3 (GGTT and PPGTT entries, PPGTT/GGTT TLB
+  limitation), table 4-2 (address spaces), 5.3.6.1 (context images in unsnooped memory), 5.3.7.6 and 5.3.8 (batch protection, engine
+  synchronisation).
+- Vol. 1 Part 3 "Memory Interface and Commands for the Render Engine": 1.1.5.9 to 1.1.5.11 (mailboxes, general sync registers),
+  1.1.6 (ring registers, RING_START, RING_CTL), 1.1.11 (OA registers), 1.2 (MI commands, privilege, table 1-3; 1.2.12 MI_NOOP,
+  1.2.16 MI_SET_CONTEXT).
+- Vol. 1 Part 4 "Video Codec Engine": 1.1 (VCS registers, MFC status registers), 1.2.7 (MI_FLUSH_DW), 1.2.11 (MI_SEMAPHORE_MBOX).
+- Vol. 1 Part 5 "Blitter Engine": chapters 1 and 2.
+- Vol. 2 Part 2 "Media": 1.3 to 1.8 (media pipeline).
+- Vol. 4 Part 1 "Shared Functions": SAMPLER_STATE.
+- Vol. 4 Part 2: GRF size per EU.
+
+Other repositories:
+
+- intel-vaapi-driver (the VA-API driver for Intel generations 4 to 9): `src/gen6_mfd.c`, `src/gen6_mfc.c`, `src/gen6_mfc_common.c`,
+  `src/gen6_vme.c`, `src/i965_gpe_utils.c`, `src/i965_decoder_utils.c`, `src/i965_defines.h`, `src/i965_device_info.c`,
+  `src/i965_pciids.h`: video decode and encode, the media pipeline, the 0x010A server ID.
+- xf86-video-intel: `src/sna/kgem.c`, `src/sna/sna_reg.h`, `src/intel_driver.h`: blitter use on Sandy Bridge, Y-tiling select,
+  0x010A.
+- igt-gpu-tools: `lib/igt_draw.c` (bit-6 swizzle transform), `tools/intel_perf_counters.c` (OA report layout),
+  `lib/intel/genxml/gen60.xml` (RPSTAT1 as Mesa describes it).
+- libdrm: `intel/intel_chipset.h` (0x010A).
+- mesa-amber (Mesa's legacy drivers branch): `src/mesa/drivers/dri/i965/genX_state_upload.c` (border colour layout).
 
 ## 3. Hardware overview
 
@@ -160,7 +202,7 @@ Mesa (commit 3a97c266, 27.0.0-devel):
 | Offset | Width | Name | Fields |
 |--------|-------|------|--------|
 | 0x10 | 64 | BAR0, GTTMMADR | 4 MiB memory BAR. Bytes 0x000000-0x1FFFFF: registers. Bytes 0x200000-0x3FFFFF: global GTT entries. |
-| 0x18 | 64 | BAR2, GMADR | Prefetchable aperture (its size is the BAR size; the range of sizes a board may report is unverified). Maps the first part of the global GTT address space. |
+| 0x18 | 64 | BAR2, GMADR | Prefetchable aperture. Its size is the BAR size, found by BAR sizing (Linux reads it as the PCI resource length); never assume a value. Maps the first part of the global GTT address space. The PRM's table of address spaces (Vol. 1 Part 2, table 4-2) lists 64, 128, 256 or 512 MiB, text carried over from older parts; which of these sizes Sandy Bridge boards report is listed in section 19. |
 | 0x20 | 32 | BAR4, IOBAR | Legacy I/O index/data pair; not needed. |
 | 0x50 | 16 | GMCH control (SNB_GMCH_CTRL) | Bits 9:8 GGMS: size of the GTT entry table in MiB (0 = none, 1 = 1 MiB, 2 = 2 MiB). Bits 7:3 GMS: stolen memory size code. |
 | 0x5C | 32 | BSM | Base of stolen memory: bits 31:20 are the physical address, the low 20 bits are not address bits. |
@@ -204,8 +246,8 @@ Each engine has the same block at its own base: RCS 0x02000, VCS 0x12000, BCS 0x
 |--------|------|--------|-------------|
 | base+0x30 | RING_TAIL | RW FW | Bits 20:3: byte offset of the next free qword in the ring (mask 0x001FFFF8). Writing it starts execution up to that offset. |
 | base+0x34 | RING_HEAD | RW FW | Bits 20:2: byte offset the streamer has reached (mask 0x001FFFFC). Bits 31:21: wrap counter. |
-| base+0x38 | RING_START | RW FW | Global GTT address of the ring buffer, page aligned (bits 31:12). |
-| base+0x3C | RING_CTL | RW FW | Bit 0: ring valid (enable). Bits 2:1: automatic head-report interval (Linux: 0 = off, 1 = every 64 KiB, 2 = every 128 KiB; Mesa's description gives 3 for 128 KiB, so the encoding of 128 KiB is unverified; leave 0). Bit 10: the streamer is waiting on a semaphore. Bit 11: the streamer is waiting for an event (MI_WAIT_FOR_EVENT). Bits 10 and 11 are read as status; whether writing them releases the wait is unverified. Bits 20:12: ring length in pages minus one (so the byte value written is `size - 4096`). |
+| base+0x38 | RING_START | RW FW | Global GTT address of the ring buffer, page aligned (bits 31:12). Always a GGTT address, also with the per-process GTT on. The PRM requires the ring's pages to be mapped uncached and address bits 31:29 to be zero (ring in the lowest 512 MiB of the GGTT) (PRM Vol. 1 Part 3, 1.1.6.3). Linux, which works on this hardware, follows neither: it maps rings with the LLC cache level (stolen or internal objects on an LLC part) and pins them high in the GGTT (`gt/intel_ring.c`, PIN_HIGH). Since Linux runs this way on real hardware, both placements work in practice; following the PRM costs nothing. |
+| base+0x3C | RING_CTL | RW FW | Bit 0: ring valid (enable). Bits 2:1: automatic head report, the head pointer written to dword 4 of the status page: 0 = off, 1 = every 64 KiB of ring (every 4 KiB when the per-process address space is in use; then the report goes to the per-process status page and the value must be 1), 2 = reserved, 3 = every 128 KiB (PRM Vol. 1 Part 3, 1.1.6.4, agreeing with Mesa's description; Linux's header names 2 for 128 KiB and never uses it). Leave 0. Bit 10 (B stepping and later): the streamer is waiting on a semaphore (MI_SEMAPHORE_MBOX compare); writing 1 clears it and ends the wait, returning the ring to arbitration. Bit 11: the streamer is waiting for an event (MI_WAIT_FOR_EVENT); writing 1 likewise ends that wait. Bits 9:3 must be 0. Bits 20:12: ring length in pages minus one, 4 KiB to 2 MiB (so the byte value written is `size - 4096`). Disabling a ring whose head equals its tail makes its state invalid until it is programmed again. |
 | base+0x40 | RING_SYNC_0 | RW FW | Semaphore mailbox 0. Pairs this engine with: RCS: the video engine ("RV"). VCS: the blitter ("VB"). BCS: the render engine ("BR"). |
 | base+0x44 | RING_SYNC_1 | RW FW | Semaphore mailbox 1. RCS: the blitter ("RB"). VCS: the render engine ("VR"). BCS: the video engine ("BV"). |
 | base+0x50 | RING_PSMI_CTL | RW FW M | Bit 0: disable the RC "sleep" message (keeps the engine awake). Bit 2: BSD sleep flush disable. Bit 3: BSD sleep indicator (read: 1 = the video engine is asleep). Bit 4: BSD go indicator. Bits 3 and 4 matter on VCS only. |
@@ -230,12 +272,15 @@ Each engine has the same block at its own base: RCS 0x02000, VCS 0x12000, BCS 0x
 | base+0x1D0 | RING_ECOSKPD | RW FW M | Engineering change bits; not written by the driver. |
 | base+0x220 | RING_PP_DIR_DCLV | RW FW | Page-directory valid mask: one bit per 16 directory entries (32 bits cover 512 entries). Write 0xFFFFFFFF for the full 2 GiB. |
 | base+0x228 | RING_PP_DIR_BASE | RW FW | Bits 31:16: position of the page directory inside the global GTT entry table, in units of 64 bytes (16 entries). Writing it loads the directory and switches address space. |
-| base+0x358 | RING_TIMESTAMP | RO FW | Free-running 64-bit counter (low dword here, high dword at +4), 80 ns per tick. Usable width 36 bits. |
+| base+0x358 | RING_TIMESTAMP | RO FW | Free-running 64-bit counter (low dword here, high dword at +4). Usable width 36 bits. The render engine's ticks every 80 ns (PRM Vol. 1 Part 3; Linux's 12.5 MHz). The PRM gives 640 ns for the blitter's (Vol. 1 Part 5, 2.1.8.1) and 640 ns units for MI_FLUSH_DW's timestamp write on the video ring (Vol. 1 Part 4, 1.2.7). Not reset by a GT reset. |
 | base+0x518 | RING_PP_DIR_BASE_READ | RO FW | Read-back of the page-directory base in use. |
 | base+0x2080 | RING_HWS_PGA | RW FW | Global GTT address of the 4 KiB hardware status page, page aligned. Note the offset: 0x4080 for RCS, 0x14080 for VCS, 0x24080 for BCS. |
 
 Note on the status-page register: on Sandy Bridge it is at base+0x2080 for every engine, not at base+0x80 as on Ironlake and Ivy
-Bridge's render engine. Source: Linux `gt/intel_engine_regs.h`, `gt/intel_ring_submission.c`.
+Bridge's render engine. Source: Linux `gt/intel_engine_regs.h`, `gt/intel_ring_submission.c`. The PRM agrees for the render engine
+(0x4080) and the blitter (0x24080) but names 0x4180 as the video engine's status-page register (VCS_HWS_PGA, Vol. 1 Part 4,
+1.1.9.1.1, with the note that a workload must be sent to the video engine after writing it). Linux writes 0x14080 on Sandy Bridge
+and uses 0x4180 only from Ivy Bridge on; follow Linux, which is known to work (section 19 lists the check).
 
 The layout has room for a third mailbox (RING_SYNC_2, base+0x48), which pairs with the video-enhancement engine of later generations
 and is unused here. A mailbox belongs to the engine that waits: the two-letter name is "waiter, signaller" in the register names
@@ -365,7 +410,7 @@ Frequencies are in units of 50 MHz. Times are in units of 1.28 microseconds.
 | 0xA00C | GEN6_RC_VIDEO_FREQ | RW FW | Video frequency request; not written on Sandy Bridge. |
 | 0xA010 | GEN6_RP_DOWN_TIMEOUT | RW FW | Time without a request after which a down-timeout event fires. |
 | 0xA014 | GEN6_RP_INTERRUPT_LIMITS | RW FW | Bits 31:24: upper limit; no up interrupts at or above it. Bits 23:16: lower limit; no down interrupts at or below it. |
-| 0xA01C | GEN6_RPSTAT1 | RO FW | Bits 14:8: current actual frequency (CAGF), as Linux reads it. Mesa's description instead gives bits 14:7 "current GT frequency" and bits 6:0 "previous GT frequency"; which is right is unverified (use 14:8, the value Linux reports). |
+| 0xA01C | GEN6_RPSTAT1 | RO FW | Bits 14:8: current actual frequency (CAGF), as Linux reads it (Haswell moves it to 13:7). Mesa's description, and the same file in igt-gpu-tools, instead give bits 14:7 "current GT frequency" and bits 6:0 "previous GT frequency"; the PRM does not describe the register. Use 14:8, the field Linux reports; the hardware check is in section 19. |
 | 0xA024 | GEN6_RP_CONTROL | RW FW | Bit 11: media turbo. Bits 10:9: mode (2 = hardware-timed, the normal mode). Bit 8: treat media as graphics. Bit 7: enable. Bits 5:3: up-evaluation mode (2 = average busy). Bits 2:0: down-evaluation mode (2 = average idle). |
 | 0xA02C | GEN6_RP_UP_THRESHOLD | RW FW | Busy time inside an up interval above which an up event fires. |
 | 0xA030 | GEN6_RP_DOWN_THRESHOLD | RW FW | Busy time inside a down interval below which a down event fires. |
@@ -410,7 +455,7 @@ A voltage ID v means `245 + 5 * v` millivolts.
 | 0x145994 | GEN6_RP_STATE_LIMITS | RO | Frequency limits set by the platform. |
 | 0x145998 | GEN6_RP_STATE_CAP | RO | Bits 7:0: RP0, the highest non-overclocked frequency. Bits 15:8: RP1, the most efficient frequency. Bits 23:16: RPn, the lowest frequency. 50 MHz units. |
 | 0x145D10 | MCH_SSKPD | RW | Bits 5:0: memory latency value WM0; expected to read 12. Any other value means the firmware programmed the latency wrongly and display watermarks may underrun. |
-| 0x145E04 | DCLK | RO | Bits 3:0: memory clock in units of 266.67 MHz. The Linux header describes it for Haswell and "possibly" Sandy Bridge (unverified here); Linux reads it on every LLC part but uses the result only from Haswell on, so a Sandy Bridge driver does not need it. |
+| 0x145E04 | DCLK | RO | Bits 3:0: memory clock in units of 266.67 MHz. The Linux header describes it for Haswell and "possibly" Sandy Bridge; the PRM's MCHBAR chapter does not list it. Linux reads it on every LLC part but uses the result only from Haswell on, so a Sandy Bridge driver does not need it (section 19 lists the check). |
 
 ### 5.9 Interrupt registers
 
@@ -609,13 +654,14 @@ One level. The entry table sits in BAR0 at 0x200000; entry n maps global address
 | Bits | Meaning |
 |------|---------|
 | 0 | Valid |
-| 2:1 | Cache level: 1 = uncached, 2 = LLC (write-back, shared last-level cache). Other values are not used on Sandy Bridge. |
-| 3 | Not set by Linux; leave 0. (Whether it is a graphics-data-type flag, as the GFDT bits of later PTE formats and of Mesa's MEMORY_OBJECT_CONTROL_STATE suggest, is unverified.) |
+| 2:1 | Cacheability: 0 = reserved, 1 = uncached, 2 = cached in the LLC only, 3 = cached in the mid-level cache (the GPU's L3) and the LLC. Linux uses 1 and 2 only, and maps its "L3 and LLC" level to 2 on Sandy Bridge. |
+| 3 | GFDT, graphics data type: OR-ed with the GFDT bit that state commands and indirect objects give a surface; it marks written lines so that a later flush with "synchronize GFDT" (MI_FLUSH_DW bit 17, PIPE_CONTROL) evicts them from the LLC. Ignored on reads. Default 0; Linux never sets it. |
 | 11:4 | Physical address bits 39:32 |
 | 31:12 | Physical address bits 31:12 |
 
 Encoding: `entry = phys | ((phys >> 28) & 0xFF0) | (cache << 1) | 1`. Decoding: `phys = ((entry & 0xFF0) << 28) | (entry &
-0xFFFFF000)`.
+0xFFFFF000)`. An access through an entry whose valid bit is clear, other than a CPU read through the aperture, raises a page table
+error (EIR bit 4, fatal to the engine). Bit layout and meanings: PRM Vol. 1 Part 2, 2.2.2.1 and 2.3.2. The PRM's GGTT entry is not self-consistent: its figure gives bits 2:1 as the two-bit cacheability field above, while the bit table under it describes bit 2 as an "LLC cacheability" flag and bit 1 as an "L3 cacheability" flag (the Ivy Bridge layout). Linux follows the figure (`gt/intel_gtt.h`: GEN6_PTE_UNCACHED is field value 1, GEN6_PTE_CACHE_LLC field value 2).
 
 - Normal objects use the LLC level. Scanout buffers and anything the display engine reads use uncached. There is no read-only bit.
 - Unused slots point to the scratch page (valid, LLC), never to an invalid entry: the hardware prefetches past the end of buffers
@@ -632,8 +678,15 @@ Two levels, 32-bit entries, 4 KiB pages:
 
 - Page directory: 512 entries, each covering 4 MiB, for 2 GiB of address space (addresses 0 to 0x7FFFFFFF). Directory index =
   address bits 30:22; table index = bits 21:12.
-- Page table: one 4 KiB page of 1024 entries with the same format as GGTT entries (valid, cache level, address split).
-- Directory entry: `page_table_phys | ((page_table_phys >> 28) & 0xFF0) | 1`.
+- Page table: one 4 KiB page of 1024 entries with the same format as GGTT entries (valid, cache level, address split). The PRM's
+  description of the per-process entry (Vol. 1 Part 2, 2.3.2) lists cacheability 3 as reserved, where the GGTT entry has "MLC and
+  LLC"; use 1 or 2 as Linux does. Page tables must be in ordinary (not snooped) memory.
+- Directory entry: `page_table_phys | ((page_table_phys >> 28) & 0xFF0) | 1`. In the PRM's layout (2.3.1) bit 0 is valid (an
+  access through an invalid directory entry faults), bit 1 selects 32 KiB pages for that 4 MiB range (0 = 4 KiB pages; with 32 KiB
+  pages the table is indexed by address bits 21:15 and bits 14:0 are the offset; each page must be 32 KiB aligned), bits 7:4 hold
+  physical address bits 35:32 and bits 31:12 bits 31:12 (the section's figure instead labels bits 11:4 as address bits 39:32, like a
+  table entry; its bit table marks 11:8 reserved). Linux writes bits 11:4 as address bits 39:32, as in a table entry; with
+  memory below 64 GiB the two agree. Linux never uses 32 KiB pages.
 
 The directory is not a page of its own: its 512 entries are stored in 512 consecutive slots of the global GTT entry table. Reserve
 512 pages (2 MiB) of global address space, aligned to 64 KiB (16 pages, so that the slots start on a 64-byte boundary of the entry
@@ -654,13 +707,27 @@ Rules:
   back the last entry written, write GFX_FLSH_CNTL = 1, and make the next request on every engine reload the directory
   (section 10.4). Never remove a page table while the directory may still be cached; only reset its entries to scratch.
 - Linux uses a single such address space for all clients ("aliasing"): every object is bound at the same offset in both the GGTT
-  range and the PPGTT, unprivileged batches execute from the PPGTT, and nothing isolates clients from each other. A driver may
-  instead give each context its own directory (each needs its own 2 MiB slot reservation) and switch with the sequence of section
-  10.4. (unverified on hardware: Linux does this only on Ivy Bridge and later.)
+  range and the PPGTT, unprivileged batches execute from the PPGTT, and nothing isolates clients from each other. The reason is a
+  hardware limitation (PRM Vol. 1 Part 2, 2.3.4): the TLBs of the command streamer, vertex fetch, state, instruction and constant
+  fetch do not tag entries with the address space, so a page mapped through the PPGTT and a page at the same address mapped
+  through the GGTT can be confused. Either the two address spaces must use different addresses, or an address used in both must map
+  the same physical page; the PRM's own recommendation for Sandy Bridge is to make the PPGTT and GGTT overlap completely, which is
+  the aliasing scheme.
+- Per-context directories (each with its own 2 MiB slot reservation, switched with the sequence of section 10.4) are therefore only
+  safe if no address a context uses through its PPGTT is also used through the GGTT with a different page: for example by giving
+  per-process mappings an address range that the GGTT never maps (the GGTT and PPGTT are both 2 GiB, so this splits the space), and
+  by invalidating the TLBs at every switch. Linux gives contexts separate address spaces only from Ivy Bridge on; section 19 lists
+  the experiment that would confirm the scheme.
+- Directory entries should only be changed while no context that uses the directory is running: the device caches them, and it is
+  not defined when an update to a running directory takes effect (PRM Vol. 1 Part 2, 2.3.1).
+- A-step parts did not invalidate the context TLBs on a TLB invalidation; keep context images at fixed GTT addresses, or (the PRM's
+  other option) align context GTT entries to a cache line of the entry table (fixed from B-step on; PRM Vol. 1 Part 2, 2.3.3).
 - Sandy Bridge erratum: addresses written by MI commands and by PIPE_CONTROL post-sync operations from an unprivileged batch are
   not translated through the PPGTT. Any buffer that is the target of MI_STORE_REGISTER_MEM, MI_STORE_DATA_IMM or a PIPE_CONTROL
   write must also be bound in the GGTT at the address the command carries, and PIPE_CONTROL must have its "GGTT" address-type bit
-  set. Source: Linux `gem/i915_gem_execbuffer.c`, Mesa `crocus_state.c` (PIPE_CONTROL emission).
+  set. Source: Linux `gem/i915_gem_execbuffer.c`, Mesa `crocus_state.c` (PIPE_CONTROL emission). The PRM explains the behaviour:
+  once the per-process GTT is enabled, every batch is treated as secure, so the address-space selector of MI commands and
+  PIPE_CONTROL is honoured as written (section 10.3).
 
 Source: Linux `gt/gen6_ppgtt.c`, `gt/intel_gtt.h`.
 
@@ -715,13 +782,14 @@ once at start-up:
 - Otherwise read MAD_DIMM_C0 (0x145004) and MAD_DIMM_C1 (0x145008); bits 7:0 are the size of DIMM A and bits 15:8 the size of DIMM
   B of each channel. Swizzling is on if the low 16 bits of the two registers are equal.
 
-When it is on, set the three enable bits of section 7.3 step 4. The mode is then "9/10" for X tiling and "9" for Y tiling, which by
-the names of the modes means that bit 6 of a byte's offset is XOR-ed with offset bits 9 and 10 (X) or bit 9 (Y). The GPU, the
-display and fenced aperture access handle this by themselves; only software that tiles or detiles through a plain CPU mapping of
-the pages must apply the same XOR (the exact transform is taken from the mode names and is unverified). Sandy Bridge never uses the
-physical-address-bit-17 modes of older chipsets, so pages need no fix-up when they move.
+When it is on, set the three enable bits of section 7.3 step 4. The mode is then "9/10" for X tiling and "9" for Y tiling. The GPU,
+the display and fenced aperture access handle this by themselves; only software that tiles or detiles through a plain CPU mapping
+of the pages must apply the same transform. It works on the byte offset within the object (the tiled address, after the tiling
+arithmetic): mode 9 replaces bit 6 by bit 6 XOR bit 9; mode 9/10 replaces bit 6 by bit 6 XOR bit 9 XOR bit 10. No other bit
+changes. Sandy Bridge never uses the physical-address-bit-17 modes of older chipsets, so pages need no fix-up when they move.
 
-Source: Linux `gt/intel_ggtt_fencing.c`, `include/drm/intel/mchbar_regs.h`.
+Source: Linux `gt/intel_ggtt_fencing.c`, `include/drm/intel/mchbar_regs.h`; the transform: igt-gpu-tools `lib/igt_draw.c`
+(`swizzle_addr`), which detiles buffers through CPU mappings in Intel's own GPU tests.
 
 ### 9.7 Tiling formats
 
@@ -861,9 +929,33 @@ write ("breadcrumb") and a user interrupt. After writing it into the ring:
 Batch buffer start: `MI_BATCH_BUFFER_START` is two dwords: `0x18800000 | flags`, then the batch address.
 
 - Bit 8 of dword 0 set: unprivileged batch. On Sandy Bridge the same bit also selects the per-process GTT for the batch's own
-  address, so an unprivileged batch always runs from the PPGTT when one is enabled. The hardware refuses privileged commands in
-  such a batch (register loads, context switches); the exact list of commands it refuses was not checked (unverified).
+  address, so an unprivileged batch always runs from the PPGTT when one is enabled.
 - Bit 8 clear: privileged batch, fetched through the GGTT.
+
+What "unprivileged" enforces depends on whether the per-process GTT is enabled (PRM Vol. 1 Part 3, 1.2.7 and 1.2.7.1; Vol. 1 Part 2,
+5.3.7.6):
+
+- Per-process GTT enabled (as Linux runs it): the hardware treats all code as secure. Bit 8 only selects the address space of the
+  batch; every command executes as written, including register loads and the GGTT selector of MI commands. Isolation then rests on
+  what the PPGTT maps, plus the per-ring "disable register access" control that turns MI_LOAD_REGISTER_IMM into a no-op.
+- Per-process GTT disabled: in a non-secure batch, privileged commands are replaced by MI_NOOP and set EIR bit 2 (command privilege
+  violation); a GGTT selector in a command is treated as PPGTT and sets EIR bit 3 (memory privilege violation).
+
+Privileged commands: MI_LOAD_REGISTER_IMM (also always a no-op when the ring's register access is disabled), MI_UPDATE_GTT,
+MI_SUSPEND_FLUSH, MI_ARB_ON_OFF on the render ring (on the video ring only when VCS MI_MODE bit 2, "MI_ARB_ON_OFF privileged", is
+set), and MI_STORE_DATA_IMM with a physical address (in a non-secure batch this is a command error that only a full
+reset clears). Commands whose address may name either space (PRM Vol. 1 Part 3, table 1-3): MI_BATCH_BUFFER_START, MI_STORE_DATA_IMM,
+MI_STORE_DATA_INDEX, MI_STORE_REGISTER_MEM, MI_SEMAPHORE_MBOX, PIPE_CONTROL; MI_DISPLAY_FLIP always uses the GGTT. EIR bits 0
+(instruction error) and 4 (page table error) are fatal; bits 2 and 3 are not.
+
+Other batch rules (PRM Vol. 1 Part 3, 1.2.7, 1.2.11 and 1.2.19): the batch start address is dword aligned (bits 31:2), its length is
+padded to a whole quadword with MI_NOOP (1.2.12), and the page after its last dword must be mapped (the streamer prefetches beyond
+the end; one extra page is enough). MI_LOAD_REGISTER_IMM must not target 0x8800 to 0x88FF or offsets at or above 0xC0000; display
+registers (0x40000 to 0xBFFFF) take one load at a time, so follow each with an MI_STORE_REGISTER_MEM of the same register. To make a
+load take effect before the commands after it, follow it with a stalling PIPE_CONTROL or set INSTPM (0x20C0) bit 7, force ordering.
+MI_STORE_REGISTER_MEM must not read 0x8800 to 0x88FF or anything at or above 0x40000 (the only exception being that read-back of a
+display register after a load), and stores undefined data if pointed at PGTBL_CTL or a fence register; in a non-secure batch with
+the GGTT selector set it writes with all byte enables off, that is, nothing.
 
 A batch ends with MI_BATCH_BUFFER_END (0x05000000), padded with one MI_NOOP if needed to make the batch length a multiple of 8
 bytes.
@@ -930,7 +1022,11 @@ the Linux header warns that the hardware can otherwise ignore the load under con
 ### 10.5 Render contexts
 
 Only the render engine has hardware context save and restore. A context image is a GGTT-bound buffer of
-`align((ring + extended + pipeline fields of CXT_SIZE) * 64, 4096)` bytes; the hardware defines its content.
+`align((ring + extended + pipeline fields of CXT_SIZE) * 64, 4096)` bytes; the hardware defines its content, laid out in
+[Gen6SandyBridge.ContextImage.md](Gen6SandyBridge.ContextImage.md) (PRM Vol. 1 Part 1, 7.19). In short: the first cache line holds
+the ring and address-space registers, then come the statistics counters, the semaphore mailboxes RVSYNC and RBSYNC, INSTPM,
+MI_MODE, CACHE_MODE_0/1, every non-pipelined 3D and media state command, and (extended state only) the sampler palettes and the
+polygon stipple; the pipelined 3D state commands follow, in separate pages when the per-process GTT is on.
 
 Switch command, placed in the ring before the batch start (4 dwords):
 
@@ -957,30 +1053,67 @@ inhibited) and updates CCID. Use: bits 8 and 3 always; bit 2 if the image has be
 - The image being left must stay bound until another MI_SET_CONTEXT has completed, because the save happens then. Before unbinding
   the last user context (suspend, idle), switch to a kernel-owned context.
 - After a reset CCID is zero: the next switch saves nothing.
+- The PRM requires context images to be in unsnooped main memory (Vol. 1 Part 2, 5.3.6.1); Linux maps them with the LLC cache
+  level on this LLC part.
+- The PRM (Vol. 1 Part 3, 1.2.16) says MI_SET_CONTEXT is legal only while the per-process address space bit of GFX_MODE is clear;
+  Linux sets that bit (GFX_PPGTT_ENABLE, `gt/gen6_ppgtt.c`, `gt/intel_ring_submission.c`) and switches contexts with
+  MI_SET_CONTEXT on this generation all the same, which is known to work. The same section requires bits 2 and 3 to be set when the
+  RS2 power state is enabled (MCHBAR 0x11B8), and asks for a pipelined PIPE_CONTROL with TLB invalidate immediately before
+  MI_SET_CONTEXT when GTT mappings changed since the previous switch and GFX_MODE's flush-TLB-invalidation mode is on.
 - Linux does not rely on the context image for the page-directory registers on this generation: it reloads them as in section
   10.4.
-- VCS and BCS have no context image. State that must persist there is re-emitted by each batch.
+- VCS and BCS have no context image that software switches. The PRM lists a 16-dword register context for each (saved in the
+  power context; for the blitter it includes BCS_SWCTRL), but no command loads it from software; state that must persist there is
+  re-emitted by each batch.
 
 ### 10.6 Synchronisation between engines
 
-Hardware semaphores: MI_SEMAPHORE_MBOX (`0x0B000001`, 3 dwords) either updates a mailbox register with a sequence number (bit 21
-"update") or makes the executing engine wait on one of its own mailboxes (bit 20 "compare", bit 18 "register": compare against the
-mailbox register; bit 22: the address form uses the global GTT). In a wait, bits 17:16 select the mailbox:
+Hardware semaphores: MI_SEMAPHORE_MBOX, opcode 0x16, 3 dwords (header `0x0B000001` plus option bits). Layout (PRM Vol. 1 Part 3,
+1.2.15; the same command on the video and blitter rings in Part 4, 1.2.11 and Part 5, 2.2.9):
 
-| Bits 17:16 | Executed on RCS | Executed on VCS | Executed on BCS |
-|------------|-----------------|-----------------|-----------------|
-| 0 | wait for VCS (RVSYNC, 0x2040) | wait for BCS (VBSYNC, 0x12040) | wait for RCS (BRSYNC, 0x22040) |
-| 1 | (video-enhancement engine: not on this generation) | same | same |
-| 2 | wait for BCS (RBSYNC, 0x2044) | wait for RCS (VRSYNC, 0x12044) | wait for VCS (BVSYNC, 0x22044) |
-| 3 | invalid (Linux); Mesa's description names it "use general register select", whose meaning is unverified | same | same |
+| Dword | Bits | Meaning |
+|-------|------|---------|
+| 0 | 22 | use the global GTT for the address in dword 2. Only honoured in a secure batch or the ring; ignored (treated as 0) in a non-secure batch |
+| 0 | 21 | update: write the data dword to the semaphore address. With compare also set, the write happens only if the comparison succeeds |
+| 0 | 20 | compare: continue only when the value at the semaphore address, or in the register, is greater than the data dword (unsigned, strictly greater); otherwise wait. Without compare, update must be set |
+| 0 | 19 | must be 0 |
+| 0 | 18 | compare against an MMIO register instead of memory |
+| 0 | 17:16 | register select, when bit 18 is set (table below) |
+| 0 | 7:0 | 1 (dword count - 2) |
+| 1 | 31:0 | semaphore data |
+| 2 | 31:2 | graphics address of the 32-bit semaphore in memory, or, with bit 18 and register select 3, the MMIO offset of a general sync register |
 
-The signalling engine is expected to store its new sequence number into the waiter's mailbox at the end of each request, for
-example the video engine writing 0x2040 so that the render engine can wait for it (unverified: the code that did this is no longer
-in Linux; the pairing above is from the register and command definitions). Current Linux no longer uses hardware semaphores on
-Sandy Bridge and orders requests across engines in software: the dependent request is not written to its ring until the earlier engine's user
-interrupt has reported completion. That is the recommended design. The comparison the wait performs (which of "greater" or "greater
-or equal" releases the waiter, and how wrap-around is treated) and the dword layout of the update form are not in the two trees
-(unverified); the field list is in the Commands companion.
+Register select, per engine executing the wait:
+
+| Bits 17:16 | On RCS | On VCS | On BCS |
+|------------|--------|--------|--------|
+| 0 | RVSYNC 0x2040 (written by VCS) | VBSYNC 0x12040 (written by BCS) | BRSYNC 0x22040 (written by RCS) |
+| 1 | reserved | reserved | reserved |
+| 2 | RBSYNC 0x2044 (written by BCS) | VRSYNC 0x12044 (written by RCS) | BVSYNC 0x22044 (written by VCS) |
+| 3 | general sync register named by dword 2 | reserved | reserved |
+
+The general sync registers (SEMA_REG, render engine only, PRM Vol. 1 Part 3, 1.1.5.11) are 32 read/write registers at 0x2680 + 4 *
+n for n = 0 to 31. Linux's header gives no meaning to select 3 and calls it invalid.
+
+How a semaphore is used:
+
+1. The signalling engine writes its new sequence number into the waiter's mailbox register, for example the video engine writing
+   0x2040 (RVSYNC) so that the render engine can wait for it. The PRM lists each mailbox as written by the other engine and read by
+   the owner (Vol. 1 Part 3, 1.1.5.9 and 1.1.5.10; Part 4, 1.1.2.6 and 1.1.2.7; Part 5, 2.1.4.5 and 2.1.4.6) but does not say
+   which command performs the write: MI_LOAD_REGISTER_IMM of the mailbox's MMIO offset is the plain way; the PRM describes the
+   update form of MI_SEMAPHORE_MBOX (bit 21) only as a memory write. Section 19 lists the check.
+2. The waiter executes MI_SEMAPHORE_MBOX with compare (bit 20) and compare-register (bit 18) set, the select of the signalling
+   engine, and data = the awaited sequence number minus 1: it proceeds once the mailbox is greater than that value. The comparison
+   is a plain greater-than with no wrap-around handling: software must keep sequence numbers from wrapping between a signal and its
+   wait (for example by idling the engines and resetting the mailboxes and its counters before a wrap).
+3. While waiting, RING_CTL bit 10 is set and the ring may be switched away from; writing 1 to bit 10 ends the wait (section 5.1).
+4. Before a signal whose waiter reads data produced by the signalling engine, flush that data: the PRM requires an explicit
+   pipeline flush before an MI_SEMAPHORE_MBOX update that another pipe depends on (Vol. 1 Part 2, 5.3.8).
+
+RVSYNC and RBSYNC are saved in the render context image (dwords 0x58 and 0x59), so a context switch keeps the render engine's view of
+the mailboxes. Current Linux does not use hardware semaphores on Sandy Bridge: it orders requests across engines in software, and
+the dependent request is not written to its ring until the earlier engine's user interrupt has reported completion. That is the
+recommended design; it needs none of the above.
 
 MI_WAIT_FOR_EVENT (display events) and MI_DISPLAY_FLIP exist on RCS and BCS; they belong to the display path
 ([DisplayLegacy.md](DisplayLegacy.md)).
@@ -1228,8 +1361,13 @@ Samplers (SAMPLER_STATE, 4 dwords each, indexed by sampler number):
 - Border colour pointer: offset from the dynamic state base to a 12-dword SAMPLER_BORDER_COLOR_STATE holding the same colour in
   every representation the sampler may need (8-bit unorm, float, half float, 16-bit unorm, 16-bit snorm, 8-bit snorm = the snorm16
   value shifted right by 8). For alpha-only and luminance formats, swizzle the colour first so that the channel the hardware reads
-  holds the right value. Integer border colours are not supported by this layout (unverified whether the hardware supports
-  integer-format border colours at all).
+  holds the right value. The layout has no integer fields: the older Mesa i965 driver for this generation (mesa-amber
+  `src/mesa/drivers/dri/i965/genX_state_upload.c`, `upload_default_color`) fills the same six representations and nothing else
+  for generations 5 and 6, while Haswell's layout adds 8-, 16- and 32-bit integer fields. What an integer-format texture returns
+  for a border texel is listed in section 19.
+- PRM Vol. 4 Part 1 (SAMPLER_STATE, TCZ address control mode): with the third coordinate in CLAMP_BORDER mode, samples outside the
+  map in that coordinate return 0 instead of the border colour. Avoid CLAMP_BORDER on the R coordinate of 3D textures, or clamp in
+  the shader.
 
 ### 11.5 URB allocation
 
@@ -1350,7 +1488,28 @@ none) writes each vertex with data-port "streamed vertex buffer write" messages 
   enable with the per-primitive vertex count, so the hardware advances index 0 itself. A user GS kernel increments through its own
   messages.
 - Software keeps the running vertex count across batches (the SVBI registers are not part of what Mesa relies on being saved) and
-  reloads it with 3DSTATE_GS_SVB_INDEX.
+  reloads it with 3DSTATE_GS_SVB_INDEX. (The context image does hold the four indices and their maxima, dwords 0x3C to 0x3F and
+  0x50 to 0x53 of [Gen6SandyBridge.ContextImage.md](Gen6SandyBridge.ContextImage.md).)
+
+The driver-supplied geometry kernel for stream output (Mesa `src/intel/compiler/elk/elk_compile_ff_gs.c`, `gfx6_sol_program`),
+one variant per primitive size (1, 2 or 3 vertices) and per set of captured varyings:
+
+1. Its SVBI post-increment value is the vertex count of the primitive, so the hardware advances index 0 by one primitive per
+   thread.
+2. Check room: if index 0 plus the vertex count exceeds the maximum index of SVBI 0 (both arrive in the payload), skip the writes
+   (the primitive is still passed down the pipeline).
+3. Destination indices: index 0 + (0, 1, 2). For triangles of a strip that arrive with reversed winding (the primitive type in r0.2
+   bits 4:0 is TRISTRIP_REVERSE), use (0, 2, 1) when the first vertex is the provoking vertex and (1, 0, 2) otherwise, so that the
+   captured order and the flat-shading vertex are those the API expects.
+4. For each vertex and each captured varying, a streamed-vertex-buffer write of the four components of that varying's URB slot
+   (gl_PointSize comes from the W component of its slot) to binding-table entry "SOL binding start + varying number", with the
+   destination index in dword 5 of the message header. The last write is sent with a write commit, and a register move of the
+   commit's destination waits for it before the kernel goes on.
+5. Then the normal geometry work: request URB handles (FF_SYNC) and write the vertices to the URB with primitive start and end
+   flags, as the fixed-function GS does on earlier generations; for polygons with edge flags, vertices 0 and 1 are emitted only for
+   the first triangle and the primitive is closed only on the last.
+
+The message formats are in [ExecutionUnitIsa.md](ExecutionUnitIsa.md).
 - Counters: SO_NUM_PRIMS_WRITTEN (0x2288) and SO_PRIM_STORAGE_NEEDED (0x2280) advance when "SO statistics enable" is set in
   3DSTATE_GS; read them with MI_STORE_REGISTER_MEM at query begin and end.
 - Only one vertex stream is supported.
@@ -1410,7 +1569,21 @@ ordinary 3D draws, not with the blitter engine:
   disabled, the viewport transform disabled in 3DSTATE_SF, and a small pixel shader that writes a constant or samples the source.
 - Multisample resolves and stencil blits are done by pixel shader kernels that compute sample or tile coordinates themselves
   (multisampled surfaces are interleaved, W-tiled stencil cannot be bound to the sampler or as a colour target). The kernels are
-  generated by Mesa's blit-shader builder (`src/intel/blorp/blorp_blit.c`), which was not read: the details are an open gap.
+  generated by Mesa's blit-shader builder (`src/intel/blorp/blorp_blit.c`); the coordinate transforms they apply are below.
+
+Coordinate transforms of the blit kernels (blorp_blit.c, `blorp_nir_retile_*`, `blorp_nir_encode_msaa`, `blorp_nir_decode_msaa`).
+Bits are named from bit 0 upwards:
+
+- Stencil (W-tiled) accessed as a Y-tiled surface of the same memory, for rendering into it: a pixel (X, Y) of the Y-tiled view
+  is pixel (X', Y') of the W-tiled stencil with `X' = ((X & ~0xB) >> 1) | ((Y & 1) << 2) | (X & 1)` and `Y' = ((Y & ~1) << 1) |
+  ((X & 8) >> 2) | ((X & 2) >> 1)`. The reverse: `X = ((X' & ~5) << 1) | ((Y' & 2) << 2) | ((Y' & 1) << 1) | (X' & 1)`, `Y = ((Y'
+  & ~3) >> 1) | ((X' & 4) >> 2)`. The kernel renders to the Y-tiled view at twice the width and half the height and discards pixels
+  outside the stencil rectangle.
+- Interleaved 4x multisampling (the only multisample layout of this generation): sample S of pixel (X, Y) is stored at the
+  single-sampled position `X' = ((X & ~1) << 1) | ((S & 1) << 1) | (X & 1)`, `Y' = ((Y & ~1) << 1) | (S & 2) | (Y & 1)`. Decoding:
+  `X = ((X' & ~3) >> 1) | (X' & 1)`, `Y = ((Y' & ~3) >> 1) | (Y' & 1)`, `S = (Y' & 2) | ((X' & 2) >> 1)`. A resolve reads all four
+  samples with the multisample load message and averages them; a blit from a multisampled stencil or depth surface reads it as a
+  single-sampled surface of twice the size through these formulas.
 - Before and after such an operation the same flush rules apply (section 11.9), and afterwards all pipeline state is stale and must
   be re-emitted for the next normal draw.
 
@@ -1439,37 +1612,32 @@ The video ring at base 0x12000 drives the multi-format codec engine. Supported i
 set: decoding of AVC (H.264), VC-1 and MPEG-2 at the bitstream (VLD) level and at the inverse-transform (IT) level; AVC encoding with
 the PAK back end (motion estimation and mode decision run as media kernels on the render engine and feed PAK objects).
 
-The command layouts are in the Commands companion (all instructions whose engine attribute is "video"). The shape of a decode batch
-on the video ring, as it follows from the layouts and their field names (the sequence itself is unverified: no code in the two
-trees emits it):
+The command layouts are in the Commands companion (all instructions whose engine attribute is "video"). How to program them
+(command order, the value of every field for each codec, the sizes of the row-store and direct-MV scratch buffers, phantom slices,
+and the VME and PAK halves of AVC encoding) is in [Gen6SandyBridge.Video.md](Gen6SandyBridge.Video.md), taken from the production
+VA-API driver for this generation (intel-vaapi-driver) and the PRM. Summary of a decode batch:
 
-1. MFX_PIPE_MODE_SELECT: codec (standard select), decode or encode, VLD or IT mode, post-deblocking and pre-deblocking output
-   enables, stream-out enable.
-2. MFX_SURFACE_STATE: destination surface geometry: width, height, pitch, tiling (Y-tiled NV12: planar 4:2:0 with interleaved
-   chroma), Y offset of the chroma plane.
-3. MFX_PIPE_BUF_ADDR_STATE: addresses of the pre- and post-deblocking outputs, the row-store scratch buffers (intra, deblocking
-   filter), and up to 16 reference pictures.
-4. MFX_IND_OBJ_BASE_ADDR_STATE: base and upper bound of the bitstream buffer (and of the MV / coefficient buffers in IT and encode
-   modes).
-5. MFX_BSP_BUF_BASE_ADDR_STATE: bitstream-parser row-store and MPR row-store scratch buffers.
-6. Per-picture state for the codec: MFX_AVC_IMG_STATE, MFX_AVC_QM_STATE, MFX_AVC_DIRECTMODE_STATE (AVC); MFX_VC1_PIC_STATE,
-   MFX_VC1_PRED_PIPE_STATE, MFX_VC1_DIRECTMODE_STATE (VC-1); MFX_MPEG2_PIC_STATE, MFX_MPEG2_QM_STATE (MPEG-2).
-7. Per slice: MFX_AVC_SLICE_STATE, MFX_AVC_REF_IDX_STATE, MFX_AVC_WEIGHTOFFSET_STATE, then MFD_AVC_BSD_OBJECT with the offset and
-   length of the slice data in the indirect bitstream buffer (MFD_VC1_BSD_OBJECT, MFD_MPEG2_BSD_OBJECT for the other codecs;
-   MFD_IT_OBJECT in IT mode).
-8. MI_FLUSH_DW, MI_BATCH_BUFFER_END.
+1. MI_FLUSH_DW with the video-cache invalidate bit.
+2. MFX_PIPE_MODE_SELECT (codec, decode, VLD, which deblocking output is written).
+3. MFX_SURFACE_STATE: the NV12, Y-tiled destination.
+4. MFX_PIPE_BUF_ADDR_STATE (outputs, intra and deblocking row stores, 16 reference slots) and MFX_BSP_BUF_BASE_ADDR_STATE
+   (bitstream-parser and MPR row stores, VC-1 bit plane).
+5. Picture state of the codec.
+6. Per buffer of slice data MFX_IND_OBJ_BASE_ADDR_STATE, then per slice the slice state and a BSD object; AVC ends with a phantom
+   slice that covers the rest of the picture.
 
-The sizes of the scratch buffers, the exact field values per codec and the order constraints between these commands are defined
-by the hardware specification and by the media driver (intel-vaapi-driver, not part of the two source trees); they are not
-derivable from the layouts alone and are an open gap. Neither Mesa nor the Linux kernel at the given commits contains code that
-builds video batches for this generation.
+Neither Mesa nor the Linux kernel at the given commits builds video batches for this generation.
 
 Kernel-side requirements specific to VCS:
 
 - The tail-write wake-up sequence of section 10.3.
 - Flush with MI_FLUSH_DW; set the BSD-invalidate bit (bit 7) together with the TLB-invalidate bit when invalidating.
 - Do not use MI_STORE_DATA_IMM / MI_STORE_DATA_INDEX on this ring.
+- After the last MI_FLUSH_DW before the ring runs empty, an MI_NOOP with its identification-write bit set (PRM Vol. 1 Part 4,
+  1.2.7). Linux follows its flushes with a plain MI_NOOP (identification bit clear) and works; the PRM's form costs nothing.
 - No hardware context: every batch programs the complete MFX state.
+- Codec status registers (decode error flags, bytes and bits written per slice and frame) are at 0x12400 to 0x12428
+  ([Gen6SandyBridge.Video.md](Gen6SandyBridge.Video.md) section 5.5).
 - RING_MAX_IDLE (0x12054) is programmed as for the other engines (section 15.1).
 
 ### 13.2 Media pipeline on the render engine
@@ -1480,48 +1648,51 @@ INTERFACE_DESCRIPTOR_DATA (kernel pointer, sampler and binding table pointers, c
 MEDIA_INTERFACE_DESCRIPTOR_LOAD, then MEDIA_OBJECT (one thread with inline data), MEDIA_OBJECT_WALKER (a hardware-generated grid of
 threads) or MEDIA_OBJECT_PRT (persistent root thread), and MEDIA_STATE_FLUSH. This is what video post-processing (scaling, colour
 conversion, deinterlacing) and encode motion estimation use. Switching between the 3D and media pipelines needs the flush pair of
-section 11.2 steps 1 and 2 before PIPELINE_SELECT, and a new STATE_BASE_ADDRESS. No source in the two trees drives it on this
-generation (open gap).
+section 11.2 steps 1 and 2 before PIPELINE_SELECT, and a new STATE_BASE_ADDRESS. The mandatory command order, the field values,
+the URB budget and the root-thread payload are in [Gen6SandyBridge.Video.md](Gen6SandyBridge.Video.md) section 4 (from PRM Vol. 2
+Part 2 and intel-vaapi-driver). On this generation the media pipeline has no fixed-function decode units left: it only runs
+kernels.
 
 ### 13.3 Blitter engine (BCS)
 
 The blitter ring at base 0x22000 executes 2D commands: solid fills, screen-to-screen copies, monochrome and colour pattern fills,
-text. Encodings (header dword; full layouts for the first three in the Commands companion):
+text. Every command, its dword layout, the field definitions, the fixed patterns and the rules are in
+[Gen6SandyBridge.Blitter.md](Gen6SandyBridge.Blitter.md) (from PRM Vol. 1 Part 5 and xf86-video-intel, the X driver that uses the
+blitter on Sandy Bridge). The common ones:
 
 | Command | Header | Dwords | Body |
 |---------|--------|--------|------|
 | XY_COLOR_BLT | 0x54000004 | 6 | BR13 (raster op, colour depth, pitch), top-left (y << 16 or x), bottom-right, destination address, colour |
 | XY_SRC_COPY_BLT | 0x54C00006 | 8 | BR13, destination top-left, bottom-right, destination address, source top-left, source pitch, source address |
-| XY_SETUP_BLT | 0x40400006 (2D opcode 0x01) | 8 | Clip rectangle, destination, background and foreground colours, pattern address |
+| XY_SETUP_BLT | 0x40400006 | 8 | BR01, clip rectangle, destination, background and foreground colours, pattern address |
 | COLOR_BLT | 0x50000003 | 5 | Non-XY form: BR13, (height << 16) or width in bytes, address, colour |
 | SRC_COPY_BLT | 0x50C00004 | 6 | Non-XY form |
-| XY_MONO_SRC_COPY_IMM_BLT | 0x5C400000 + length | variable | Monochrome source bits inline |
+| XY_MONO_SRC_COPY_IMMEDIATE_BLT | 0x5C400005 + n | 7 + n | Monochrome source bits inline |
 
 Header bits: bit 21 write alpha, bit 20 write RGB (both needed for 32-bit colour; for 8- and 16-bit colour only bit 20), bit 15
-source is tiled, bit 11 destination is tiled. Rules of the XY commands (Mesa `crocus_blt.c`, which uses them on the two previous
-generations):
+source is tiled, bit 11 destination is tiled. Rules of the XY commands:
 
-- The pitch fields are signed 16-bit values: in bytes for a linear surface, in dwords (bytes / 4) for a tiled one. The byte pitch
-  must be a multiple of 4 (the hardware drops the low bits otherwise), and for a tiled surface a multiple of the tile width. The
-  value written must stay below 32768, so the limits are 32 KiB of pitch linear and 128 KiB tiled.
-- Base addresses must be aligned to the pixel size. To blit inside a large tiled surface, point the base address at the start of
-  the tile that contains the origin and put the remainder in the coordinates.
-- A blit covers at most 32768 bytes per scan line and 65536 lines. Coordinates are 16-bit; split larger areas (Mesa uses chunks of
-  16384 pixels).
+- The pitch fields are signed 16-bit values: in bytes for a linear surface, in dwords (bytes / 4) for a tiled one. A tiled pitch
+  must be a multiple of 512 bytes (X) or 128 bytes (Y); the limits are 32 KiB of pitch linear and 128 KiB tiled.
+- A tiled base address must be 4 KiB aligned; reach the origin inside a large surface through the coordinates (Mesa points the
+  base at the tile that contains the origin).
+- Coordinates are signed 16-bit; the second corner is exclusive. Split larger areas (Mesa uses chunks of 16384 pixels).
 - Pixels wider than 4 bytes are copied as 16- or 32-bit pixels with the X coordinates multiplied accordingly. Block-compressed
   surfaces are copied in units of blocks.
-- Give the blitter X-tiled or linear surfaces only: no Y-tiling select for the blitter is defined for this generation in the Linux
-  headers, and Mesa never passes it a Y-tiled surface.
+- Tiled means X-tiled unless BCS_SWCTRL (0x22200, masked; bit 0 source, bit 1 destination) selects Y tiling: load it with
+  MI_LOAD_REGISTER_IMM after an MI_FLUSH_DW, and restore it to 0 at the end of the batch (xf86-video-intel `src/sna/kgem.c`).
+- For an overlapping copy inside one surface the engine picks the direction itself, from the base addresses and the top-left
+  corners only; linear overlapping copies need the same base address for source and destination and pitches that are multiples of
+  64 bytes, otherwise copy through a temporary surface.
+- All reserved fields are 0; an immediate blit must be followed by at least one more command (MI_NOOP) before the ring runs empty.
 
 BR13 (dword 1): bits 15:0 destination pitch (signed), bits 23:16 raster operation (the Windows ROP3 code: 0xCC = copy source, 0xF0 =
 fill with the pattern or solid colour), bits 25:24 colour depth (0 = 8 bpp, 1 = 16 bpp 5-6-5, 2 = 16 bpp 1-5-5-5, 3 = 32 bpp), bit
 30 clipping enable.
 
-The second corner is exclusive: a fill or copy of w by h pixels at (x, y) has corners (x, y) and (x + w, y + h). In
-XY_SRC_COPY_BLT the source has only a top-left corner. End each blit batch with MI_FLUSH_DW so the data reaches memory before
-another engine or the CPU reads it. Opcodes are from Linux `gt/intel_gpu_commands.h`; no code in the two trees uses the blitter on
-Sandy Bridge itself for anything but tests and legacy display paths, so the rules above are those of the same commands on the
-previous generation and are unverified on this one.
+End each blit batch with MI_FLUSH_DW so the data reaches memory before another engine or the CPU reads it; colour sources and
+destinations go through the render cache, patterns and monochrome sources through the texture cache, so flush before sampling a
+blit result. Opcodes agree between the PRM, Linux `gt/intel_gpu_commands.h` and xf86-video-intel `src/sna/sna_reg.h`.
 
 ## 14. Interrupts
 
@@ -1792,8 +1963,9 @@ low-priority "heartbeat" request per engine) check that the engine completed wha
 within the next periods, capture state and reset. Useful registers for the decision and for the error record: RING_ACTHD (must
 advance), RING_HEAD/TAIL, RING_CTL bits 10 and 11 (see below), RING_INSTDONE and INSTDONE_1
 (which units are still busy), RING_IPEHR (current command), the fault registers and EIR. RING_CTL bit 10 or 11 set means the
-streamer is parked in a semaphore or event wait; current Linux only reports this ("waiting") and resets like any other hang
-(whether writing the bit back releases the wait is unverified).
+streamer is parked in a semaphore or event wait; current Linux only reports this ("waiting") and resets like any other hang.
+Writing 1 to the bit ends the wait without a reset (PRM Vol. 1 Part 3, 1.1.6.4): the streamer continues with the next command, so
+use it only when the awaited event is known to be lost, for example a semaphore whose signaller was reset.
 
 ### 15.7 Suspend and resume
 
@@ -1810,6 +1982,54 @@ registers; context images and buffer contents in system memory are kept (stolen 
 
 Runtime power management (the device idle with the display off) is the same as "parked": RC6 does the power saving; there is no
 separate D3 sequence for the GT beyond PCI power state handling.
+
+### 15.8 Performance counters (OA)
+
+The render engine has an observation architecture unit whose aggregate counters can be snapshotted from a batch. Linux exposes no
+OA interface for this generation (its i915 perf support starts with Haswell), so a driver programs it directly. Registers (PRM Vol.
+1 Part 3, 1.1.11; all on the render engine, in the GT power well):
+
+| Offset | Name | Fields |
+|--------|------|--------|
+| 0x2360 | OACONTROL | Bits 31:12: context ID counted when bit 1 is set. Bits 11:6: timer period exponent: a report every `2^n` timestamp periods. Bit 5: timer enable (periodic reports to the OA buffer). Bits 4:2: reserved in the PRM; igt-gpu-tools writes 1 there as the counter select (report format) and gets the 32-dword report below. Bit 1: count only the context in bits 31:12 (masked by MMIO 0x2000 bit 16; OA unit clock gating must stay enabled). Bit 0: enable counting; MI_REPORT_PERF_COUNT is undefined while it is clear. |
+| 0x2364 | OASTATUS1 | Bits 31:6: tail pointer of the timer-driven report buffer (software sets it to the buffer base before enabling). Bits 5:3: buffer size, (n + 1) * 16 KiB, 16 to 128 KiB. Bit 2: a counter overflowed. Bit 1: buffer overflow. Bit 0: a report was lost. |
+| 0x2368 | OASTATUS2 | Bits 31:6: head pointer, advanced by software after consuming reports. Bit 0: 1 = the buffer address is in the GGTT, 0 = PPGTT. |
+| 0x23B0 | OABUFFER | Write only. Bits 31:6: report buffer address, 512 KiB aligned on this generation. Bit 2: report trigger select, level or edge (the PRM's value table for the bit is garbled and does not say which value is which). Must be written after OASTATUS2 and before OASTATUS1, or the overflow bit misbehaves. |
+| 0x2378, 0x237C | OAREPORTTRIG2, 1 | Report-trigger logic: threshold (bits 15:0 of 1), occurrence or duration per counter (bits 31:16 of 1), inversion enables and threshold enable (2), bit 31 of 2 enables threshold reports. |
+| 0x2388, 0x238C | OASTARTTRIG2, 1 | Start-trigger logic for the boolean counters, the same layout. |
+| 0x2390 to 0x23AC | CEC0-0 to CEC3-1 | Customizable event creation for the boolean counters. |
+
+Rules (same section):
+
+- While OACONTROL bit 0 is set, RC6 must be off for coherent counts (the PRM's recipe: write 0xA094 = 0 and set bit 31 of
+  0xA090), and EU clock gating must be disabled.
+- To move or reset the report buffer: clear OACONTROL bit 0, write OASTATUS2, OABUFFER, OASTATUS1, then set OACONTROL bit 0 again.
+  Head and tail must be equal while programming. Clear OASTATUS1 bit 2 after the ring is enabled and before OA is enabled.
+
+Snapshot from a batch: MI_REPORT_PERF_COUNT, opcode 0x28 on this generation (it was 0x26 on Ironlake, where Sandy Bridge put
+MI_FLUSH_DW), 3 dwords on the render ring: header `0x14000001`, then the destination address with bit 0 = 1 for a GGTT address, then a
+report ID. With counter select 1 the report is 32 dwords: the report ID and a timestamp in the first dwords and the 29 aggregate
+counters A0 to A28 in dwords 3 to 31. igt-gpu-tools (`tools/intel_perf_counters.c`) reads them at these dword positions:
+A0 7, A1 6, A2 5, A3 4, A4 3, A5 to A12 at 15 down to 8, A13 to A20 at 23 down to 16, A21 to A28 at 31 down to 24. Its names for
+them (the Ironlake PRM names; the PRM lists 28 names for 29 counters and the tool infers the missing one):
+
+| Counter | Meaning |
+|---------|---------|
+| A0, A1 | aggregated EU array active / stalled |
+| A2 to A6 | vertex shader: active, stalled, stalled on the EU core, threads loaded, ready but not running |
+| A7 to A11 | geometry shader: the same five |
+| A12 to A16 | pixel shader: the same five |
+| A17, A18 | early depth test pixels passing / failing |
+| A19, A20 | early stencil test pixels passing / failing |
+| A21 | pixels killed in the shader |
+| A22 | alpha test failures |
+| A23, A24 | post-shader stencil / depth failures |
+| A25 | pixels or samples written |
+| A26 | GPU busy |
+| A27 | clipper active and not stalled |
+| A28 | strips-and-fans unit active and stalled |
+
+The tool enables OACONTROL with counter select 1 and bit 0 by MMIO, holds forcewake, and computes deltas between two reports.
 
 ## 16. Quirks and workarounds
 
@@ -1853,6 +2073,19 @@ All apply to every Sandy Bridge device and revision unless a condition is given.
 | Sampler | Cube maps need CUBE or CLAMP address modes on all axes; 1D textures need T = WRAP | always | Mesa `crocus_state.c` |
 | Vertex fetch | 10-10-10-2 scaled/normalised/BGRA and 3-component integer formats need shader fix-up | those formats | Mesa `crocus_state.c` |
 | Memory latency | MCH_SSKPD WM0 should be 12; warn otherwise | always | `intel_clock_gating.c` |
+| PPGTT | TLB entries are not tagged with the address space: an address used through both the PPGTT and the GGTT must map the same page (hence the aliasing PPGTT) | PPGTT enabled | PRM Vol. 1 Part 2, 2.3.4 |
+| Context TLB | Context TLBs are not invalidated on a TLB invalidation; keep context images at fixed GTT addresses | A-step | PRM Vol. 1 Part 2, 2.3.3 |
+| Batch buffers | The page after the end of a batch must be mapped (prefetch) | always | PRM Vol. 1 Part 3, 1.2.7 |
+| MI_FLUSH_DW | An MI_NOOP with the identification-write bit set must follow the last MI_FLUSH_DW before the ring empties; no qword store when address bit 5 is set on A-step | video and blitter rings | PRM Vol. 1 Part 4, 1.2.7 |
+| Blitter | At least one command (MI_NOOP) after an immediate blit before the ring empties | always | PRM Vol. 1 Part 5, 1.7.1 |
+| Blitter | Linear overlapping copies: same base address and 64-byte-multiple pitches, else copy through a temporary | always | PRM Vol. 1 Part 5, 1.7.1 |
+| Blitter | Do not use the blitter; xf86-video-intel calls these parts pre-production with a broken blitter | revision below 8 | xf86-video-intel `src/sna/kgem.c` |
+| Blitter | XY_SETUP_CLIP_BLT with a zero rectangle after a copy within one buffer | always | xf86-video-intel `src/sna/sna_blt.c` |
+| Sampler | TCZ address mode CLAMP_BORDER returns 0 instead of the border colour outside the map | always | PRM Vol. 4 Part 1, SAMPLER_STATE |
+| Semaphores | A pipeline flush must precede a semaphore signal that another engine's consumer depends on | when semaphores are used | PRM Vol. 1 Part 2, 5.3.8 |
+| Pipeline flush | Follow a pipeline flush that a consumer (another engine, the CPU) depends on with 8 separate store-dword commands, as a delay until all writes reach their global observation point; Linux and Mesa do not do this, they rely on PIPE_CONTROL / MI_FLUSH_DW post-sync writes | producer/consumer hand-off | PRM Vol. 1 Part 2, 5.3.8 |
+| OA counters | RC6 off and EU clock gating off while the OA unit counts; clear OASTATUS1 bit 2 before enabling | when OA is used | PRM Vol. 1 Part 3, 1.1.11 |
+| Video decode | Never refer to an empty reference frame store: force reference counts to 0 when no reference surfaces are bound (the engine hangs otherwise) | AVC decode | intel-vaapi-driver `src/gen6_mfd.c` |
 
 ## 17. Kernel-to-user interface
 
@@ -1928,8 +2161,9 @@ are tiled and detiled by the CPU or accessed through the fenced aperture mapping
 
 Each step can be tested before the next is started.
 
-1. Probe: match the ID, map BAR0, read GMCH control, BSM and the aperture size. Test: sizes are plausible (GTT 2 MiB entries, 2 GiB
-   address space; aperture 256 MiB on most machines).
+1. Probe: match the ID, map BAR0, read GMCH control, BSM and the aperture size (BAR2 sizing). Test: sizes are plausible (GTT 2 MiB
+   entries, 2 GiB address space; an aperture size that is a power of two no larger than the 2 GiB address space; log it, see
+   section 19).
 2. Forcewake and FIFO-checked register access. Test: with forcewake held, RING_CTL and RING_HEAD of each engine read sane values;
    GTFIFODBG stays 0; FORCEWAKE_ACK follows the request.
 3. Interrupt reset and handler skeleton. Test: no interrupt storm with everything masked.
@@ -1963,48 +2197,93 @@ Each step can be tested before the next is started.
 23. RC6. Test: GEN6_GT_GFX_RC6 advances while idle, GT_CORE_STATUS shows RC6, rendering is still correct after wake-ups.
 24. RPS and the ring-frequency table. Test: RPSTAT1 follows load; a benchmark scales with the requested frequency.
 25. Suspend/resume. Test: rendering continues correctly after S3 with contexts intact.
-26. Video decode and the media pipeline (needs information outside this document, see Open gaps).
+26. Blitter beyond fills: XY_SRC_COPY_BLT between linear, X- and Y-tiled surfaces (BCS_SWCTRL), overlapping self-copies, mono
+    expansion ([Gen6SandyBridge.Blitter.md](Gen6SandyBridge.Blitter.md)). Test: compare each result with a CPU copy, using the
+    swizzle transform of 9.6 to detile.
+27. Media pipeline: the command sequence of [Gen6SandyBridge.Video.md](Gen6SandyBridge.Video.md) section 4 with a kernel that writes
+    its thread position to a buffer through a media block write. Test: one record per MEDIA_OBJECT.
+28. Video decode: MPEG-2 I frames first (no references, no deblocking), then AVC I, P and B, then VC-1
+    ([Gen6SandyBridge.Video.md](Gen6SandyBridge.Video.md) section 3). Test: decoded frames match a software decoder bit for bit;
+    MFC_VIN_AVD_ERROR_FLAGS stays 0.
+29. AVC encode: VME batch on the render engine, PAK batch on the video ring (section 5 of the same file). Test: the stream decodes in
+    a software decoder; MFC_BITSTREAM_BYTECOUNT_FRAME matches the bytes written.
+30. Performance counters (15.8). Test: MI_REPORT_PERF_COUNT before and after a draw; the pixel-written counter grows by the number
+    of pixels drawn.
 
 ## 19. Open gaps
 
-Not covered:
+Each gap is classified as in the hardware documentation conventions: no public source, not needed by a driver, covered by another
+document, or needing a run on hardware. Nothing in this document has been checked on Sandy Bridge hardware by this project.
 
-- Video codec programming (section 13.1): only the command layouts are given. Scratch buffer sizes, per-codec field values, command
-  ordering rules and the encode (PAK, VME kernels) flow are not in the two source trees.
-- The media pipeline on the render engine (section 13.2): layouts only.
-- The shader kernels themselves: the EU instruction set, thread payload layouts for VS, GS, SF/WM dispatch, message formats to
-  the sampler, data port and URB (see [ExecutionUnitIsa.md](ExecutionUnitIsa.md)); the driver-supplied GS kernel for stream output
-  and the blit, resolve and stencil-swizzle kernels (Mesa `src/intel/compiler/elk/`, `src/intel/blorp/blorp_blit.c`) were not read.
-- The content of the render context image (hardware-defined). The default-state batch Linux runs once is reproduced in
-  [Gen6SandyBridge.GoldenState.md](Gen6SandyBridge.GoldenState.md) with its commands delimited, but its pixel-shader kernel and
-  the field values of its commands are not explained there.
-- The display engine: see [DisplayLegacy.md](DisplayLegacy.md).
-- Hardware semaphores between engines (MI_SEMAPHORE_MBOX): encodings and the mailbox pairing only; current Linux does not use
-  them.
-- The legacy overlay, MI_DISPLAY_FLIP / MI_WAIT_FOR_EVENT flipping and frame-buffer compression interplay.
-- Performance counters (OA): not available through Linux on this generation.
+### No public source
+
+- The VME message (the motion-estimation unit's message format, its search controls and its write-back layout). None of the
+  published Sandy Bridge PRM volumes read for this document (Vol. 1 Parts 1 to 5, Vol. 2 Parts 1 and 2, Vol. 4 Parts 1 and 2) has a
+  chapter on it; Vol. 1 Part 1 and Vol. 4 Part 2 only name the shared-function ID (8). Searched as well: Mesa, Linux, intel-media-driver (starts
+  at Broadwell). The only public description is the use made of it by the assembler sources of intel-vaapi-driver's kernels
+  (`src/shaders/vme/intra_frame.asm`, `inter_frame.asm`, `vme.inc`), which cover the fields those kernels set and not the whole
+  message. [Gen6SandyBridge.Video.md](Gen6SandyBridge.Video.md) describes encoding with those pre-assembled kernels, which is enough
+  for an encoder that uses them.
+- MFD_IT_OBJECT (the inverse-transform decode level) and interlaced VC-1: their command layouts are in
+  [Gen6SandyBridge.Commands.md](Gen6SandyBridge.Commands.md), but the published PRM has no chapter on the MFX commands, and no
+  driver uses them on this generation (searched: intel-vaapi-driver, which rejects interlaced VC-1 in `gen6_mfd.c`;
+  intel-media-driver; Mesa; Linux). A driver decodes at the VLD level, which is fully described, and reports interlaced VC-1 as
+  unsupported.
+
+### Not needed by a driver
+
+- The pixel-shader kernel inside the golden state batch is not disassembled
+  ([Gen6SandyBridge.GoldenState.md](Gen6SandyBridge.GoldenState.md)); the batch only loads state and draws nothing, so the kernel
+  never runs.
+- DCLK (MCHBAR 0x145E04, section 5.8). Linux describes it for Haswell and "possibly" Sandy Bridge; the PRM's MCHBAR list does not
+  have it. Only used for reporting the memory clock. Check if ever wanted: read it on machines with DDR3-1066 and DDR3-1333 memory;
+  bits 3:0 should read 4 and 5 (266.67 MHz units) if the register exists.
+- Aperture sizes (section 4). The PRM's address-space table lists 64 to 512 MiB, carried over from older parts; a driver sizes BAR2
+  and needs no table. Check if ever wanted: size BAR2 with each firmware "aperture size" option.
+
+### Covered by other documents
+
+- The shader instruction set, thread payloads and message formats (other than VME): [ExecutionUnitIsa.md](ExecutionUnitIsa.md).
+- The display engine (planes, pipes, FDI, the Cougar Point PCH, FBC), MI_DISPLAY_FLIP and MI_WAIT_FOR_EVENT flipping:
+  [DisplayLegacy.md](DisplayLegacy.md). Sandy Bridge has no legacy overlay.
 - Related generations: [Gen4Gen5.md](Gen4Gen5.md) (predecessors, whose command descriptions this generation inherits),
   [Gen7IvyBridgeHaswell.md](Gen7IvyBridgeHaswell.md) (successor), [MemoryAndSubmission.md](MemoryAndSubmission.md) (the memory and
   submission model across generations).
 
-Marked unverified in the text:
+### Needs a hardware test
 
-- Threads per EU for each tier (section 1); whether PCI ID 0x010A is the server (Xeon E3) part; the range of aperture (BAR2)
-  sizes.
-- GGTT PTE bit 3 (section 9.1).
-- RING_CTL: the automatic head-report encoding for 128 KiB (Linux and Mesa disagree) and whether writing bits 10/11 releases a
-  wait (sections 5.1, 15.6).
-- RPSTAT1 field layout (Linux 14:8 versus Mesa 14:7 plus a previous-frequency field in 6:0) (section 5.6).
-- DCLK on Sandy Bridge (section 5.8; not needed).
-- MI_SEMAPHORE_MBOX register select 3 ("use general register select" in Mesa's description).
-- How a mailbox is signalled, the comparison MI_SEMAPHORE_MBOX performs in a wait and the layout of its update form (section
-  10.6).
-- Per-context page directories instead of one aliasing PPGTT (section 9.2): Linux does not do this on Sandy Bridge.
-- The exact byte transform of bit-6 swizzling for CPU detiling (section 9.6).
-- Which commands the hardware refuses in an unprivileged batch (section 10.3).
-- Integer border colours (section 11.4).
-- Blitter rules (section 13.3): they come from the Ironlake command description, the Linux opcode list and Mesa's blitter code for
-  the two previous generations; no driver in the two trees exercises the blitter on Sandy Bridge. Y-tiled blits are not covered.
-- The video decode command sequence (section 13.1).
-- Nothing in this document was checked against real Sandy Bridge hardware; the sources are the Linux and Mesa drivers at the
-  commits named in section 2.
+Each item gives what the sources say, what was searched, and the experiment that settles it. Run them on a GT1 (0x0102/0x0106) and a
+GT2 (0x0112/0x0116/0x0122/0x0126) part where the result could differ.
+
+1. RPSTAT1 (0xA01C) field layout (section 5.6). Linux reads the current frequency from bits 14:8; Mesa's and igt-gpu-tools'
+   gen60.xml give 14:7 (current) and 6:0 (previous); the PRM does not describe the register. Experiment: with RC6 and RPS off,
+   request RPn and then RP0 through GEN6_RPNSWREQ, wait 10 ms after each, read 0xA01C. If bits 14:8 equal the requested 50 MHz
+   ratio, Linux's layout holds; if bits 14:7 equal twice the ratio (or bits 6:0 show the previous request), Mesa's does.
+2. Integer border colours (section 11.4). The border colour state has only normalised and float fields (mesa-amber, Mesa); the PRM
+   sampler chapter does not describe an integer path. Experiment: sample an R32_UINT and an R8_SINT texture with CLAMP_BORDER and
+   a border state whose float field holds 1.0, whose 16-bit fields hold 0x1234 and whose 8-bit fields hold 0x56; read the result
+   as integer. A value equal to the raw bits of one field identifies the field the hardware uses; 0 means integer formats always
+   get 0.
+3. The video engine's status-page register (section 5.1). Linux writes 0x14080; the PRM names 0x4180. Experiment: with the video
+   ring idle, write a page address to 0x14080 and a different one to 0x4180, then run MI_FLUSH_DW with a status-page index store on
+   VCS: the page that receives the value is the one the hardware uses.
+4. Semaphore signalling (section 10.6). The PRM gives the mailbox registers as written by the other engine, but not by which
+   command. Experiment: from the video ring, MI_LOAD_REGISTER_IMM 0x2040 = 5; then on the render ring MI_SEMAPHORE_MBOX compare
+   register, select 0, data 4, followed by a store of a marker. If the marker appears, register loads signal. Repeat with data 5:
+   the render ring must stay blocked (RING_CTL bit 10 set) until a write of 6, which confirms strict greater-than; writing 1 to
+   RING_CTL bit 10 must then release it.
+5. Per-context page directories (section 9.2). The PRM requires that no address be mapped differently by the PPGTT and the GGTT;
+   Linux only ever used the aliasing PPGTT on Sandy Bridge. Experiment: reserve the upper 1 GiB of the address space for
+   per-process mappings that the GGTT never maps there, give two contexts different directories, switch between them with the
+   section 10.4 sequence and a TLB invalidate, and have each batch write a distinct pattern to the same PPGTT address; each
+   context's page must get its own pattern, with no page-table error in EIR.
+6. Timestamp rate of the video and blitter rings (section 5.1). The PRM gives 80 ns for the render engine's TIMESTAMP and 640 ns for
+   the blitter's and for MI_FLUSH_DW timestamp writes on the video ring; Linux uses one 12.5 MHz rate for all engines. Experiment:
+   read 0x2358, 0x12358 and 0x22358 one second apart (CPU timed): about 12.5 million ticks means 80 ns, about 1.56 million 640 ns.
+7. Blitter address width (Blitter companion, section 3.1). The PRM's register descriptions give 29-bit base addresses (512 MiB);
+   the GTT spans 2 GiB. Experiment: XY_COLOR_BLT into a buffer bound above 1 GiB in the GGTT; check that the fill lands there and
+   not 512 MiB lower.
+8. Threads per EU (section 1). The PRM gives 4 (GT1) and 5 (GT2); Mesa, the mainline driver, uses 6 and marks it unconfirmed.
+   Experiment: a media pipeline run with MEDIA_VFE_STATE maximum threads at 6 per EU and thousands of MEDIA_OBJECTs whose kernel
+   stores its EU and thread number (from the thread state register) to a buffer: the highest thread number seen plus one is the
+   number of threads per EU.

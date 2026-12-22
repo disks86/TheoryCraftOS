@@ -101,6 +101,18 @@ command-stream register limits.
 |---|---|
 | AMDGPU_VCN_RRMT_ENABLED | 0 |
 
+`AMDGPU_VCN_CAPS(x)` (`amdgpu_vcn.h`) is the bit `1 << AMDGPU_VCN_x` in the driver's capability mask; RRMT enabled is therefore
+mask bit 0.
+
+#### enum `amdgpu_jpeg_caps` (`amdgpu_jpeg.h`)
+
+| Name | Value |
+|---|---|
+| AMDGPU_JPEG_RRMT_ENABLED | 0 |
+
+`AMDGPU_JPEG_CAPS(x)` is the bit `1 << AMDGPU_JPEG_x` in the JPEG block's capability mask (bit 0: RRMT enabled, see section 4.1 of
+[VideoCodecs.md](VideoCodecs.md) for what RRMT changes).
+
 #### enum `fw_queue_mode`
 
 | Name | Value |
@@ -344,3 +356,19 @@ struct, 532 bytes, alignment 4.
 | 0x078 | 4 | smu_dpm_interface | amdgpu_fw_shared_smu_interface_info |
 | 0x07C | 4 | drm_key_wa | amdgpu_fw_shared_drm_key_wa |
 | 0x080 | 404 | pad3 | uint8_t[404] |
+
+## Verification against the headers
+
+Every row of this file was compared with `amdgpu_vcn.h` and `amdgpu_jpeg.h` (Linux 21eda3ea) by a compile-only check: a script
+turned each constant, each structure size and alignment, and each member offset and size into a C11 `_Static_assert` and compiled
+the result against a standalone copy of the headers' definitions (nothing from the kernel tree was run). 294 assertions, all holding.
+One constant cannot be checked that way: `VCN_IDLE_TIMEOUT` is `msecs_to_jiffies(1000)`, a run-time conversion, and is listed as
+written. Names in the headers that are not listed here, on purpose:
+
+- The DPG register-access helpers (`RREG32_SOC15_DPG_MODE_1_0`, `WREG32_SOC15_DPG_MODE_1_0`, `SOC15_DPG_MODE_OFFSET`,
+  `RREG32_SOC15_DPG_MODE`, `WREG32_SOC15_DPG_MODE`, `SOC24_DPG_MODE_OFFSET`, `WREG32_SOC24_DPG_MODE`, and the JPEG
+  `*_JPEG_DPG_MODE` and `ADD_SOC24_JPEG_TO_DPG_SRAM` macros). They are driver code; the indirect-SRAM record format and the
+  `UVD_DPG_LMA_*` access sequence they implement are described in section 7.7 of [VideoCodecs.md](VideoCodecs.md).
+- The driver's bookkeeping structures (`dpg_pause_state`, `amdgpu_vcn_inst`, `amdgpu_vcn_ras`, `amdgpu_vcn`,
+  `amdgpu_jpeg_inst`, `amdgpu_jpeg_ras`, `amdgpu_jpeg`), which the firmware never sees. (`amdgpu_vcn_fw_shared`, the driver's
+  handle on the shared buffer, is listed above because it gives the buffer's placement.)

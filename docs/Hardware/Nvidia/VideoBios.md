@@ -15,6 +15,8 @@ Companion files in this folder:
   opcode.
 - [VideoBios.PerfTables.md](VideoBios.PerfTables.md): performance levels, voltage and voltage maps, thermal, fan, clock step,
   boost, virtual P-state, power budget, current sensor, and the memory (strap, rammap, ramcfg, timing, training) tables.
+- [VideoBios.DevinitSpec.md](VideoBios.DevinitSpec.md): generated table of all 143 init opcodes of NVIDIA's devinit
+  specification (layouts, condition-flag behaviour, VBIOS generations).
 
 Related NVIDIA documents: the EVO/NVDisplay display engine that runs the IED and DP scripts ([DisplayEvo.md](DisplayEvo.md));
 the falcon microcontroller that runs the PMU devinit and FWSEC images ([Falcon.md](Falcon.md)); the GSP boot that consumes
@@ -83,6 +85,21 @@ Linux, `drivers/gpu/drm/nouveau/`:
 
 Linux, `drivers/gpu/nova-core/`: `vbios.rs` (image chain, BIT, PMU lookup table, FWSEC descriptors), `firmware.rs`,
 `firmware/fwsec.rs`, `regs.rs`, `gpu/hal/tu102.rs`, `gpu/hal/gh100.rs`; `Documentation/gpu/nova/core/vbios.rst`.
+
+Other sources, named beside each fact they gave:
+
+- NVIDIA's published documents (`nvidia-open-gpu-doc`): `BIOS-Information-Table` (the BIT and its tokens, called "BIT
+  specification" below), `DCB/DCB-4.x-Specification` ("DCB specification"), `Devinit/devinit.xml` (the init opcodes, "devinit
+  specification"), `pascal/BIT_DISPLAY_PTRS-U-BIT_DP_PTRS-d.pdf` ("display tables specification"), `MemoryClockTable`,
+  `MemoryTweakTable` and `virtual-p-state-table` (used in the PerfTables companion).
+- NVIDIA's open kernel driver (`open-gpu-kernel-modules`, commit f6913565): `src/nvidia/src/kernel/gpu/vbios/kern_vbios.c`,
+  `.../vbios/arch/turing/kern_vbios_tu102.c` (falcon ucode table, FWSEC descriptors, FRTS and SB commands, IFR versions),
+  `kernel_gsp_tu102.c` (when FWSEC-SB runs), the `dev_fuse.h` headers (debug fuse), `disp/v04_00/dev_disp.h` and
+  `kern_disp_0400.c` (VGA workspace register). Called "open RM" below.
+- envytools (commit f102b823): `docs/hw/bus/hwsq.rst`, `rnndb/bus/pbus.xml`, `rnndb/io/pnvio.xml`, `rnndb/pm/g80_pclock.xml`,
+  `rnndb/display/g80_pdisplay.xml` (ROM window register),
+  `nvbios/nvbios.c`, `nvbios/bios.c`, `nvbios/T.c` (HWSQ, GPIO bit names, PLL registers, PLL table fields, macro tables, TMDS
+  table header).
 
 ## 3. Hardware overview
 
@@ -294,9 +311,18 @@ The best-scoring source wins; ties go to the earlier source. A score of 0 everyw
 
 1. If the display engine is fused off (section 5), there is no copy.
 2. `v = read(0x619f04)` (0x625f04 on GV100+). Bit 3 must be set and bits 1:0 must equal 1 (VRAM); otherwise no copy.
-3. `addr = (v & 0xffffff00) << 8`. If `addr` is 0, use `(read(0x001700) << 16) + 0xf0000` (the last 64 KiB of the first
-   1 MiB block that BAR0 PRAMIN currently maps; observed fall-back (unverified for all boards)).
+3. `addr = (v & 0xffffff00) << 8`. If `addr` is 0, nouveau uses `(read(0x001700) << 16) + 0xf0000` (the last 64 KiB of the
+   1 MiB block that BAR0 PRAMIN currently maps). No other source documents this fall-back (see Open gaps); since the copy is
+   scored like any other source, a wrong guess only costs a failed score.
 4. Save 0x001700, write `addr >> 16` to it, read the image through BAR0 0x700000 + offset, restore 0x001700.
+
+Second sources for the register: envytools (`rnndb/display/g80_pdisplay.xml`) names 0x619f04 ROM_WINDOW with bits 31:8 = base
+(the address is `base << 16`, the same as step 3), bit 3 = enable and bits 1:0 = target (1 VRAM, 2 system memory, 3 system memory
+non-snooped, the last marked as a guess); its neighbour 0x619f00 RAM_WINDOW has the same layout with the base at bits 31:10 (`<<
+18`). Open RM (`dev_disp.h` v04_00, `kern_disp_0400.c`) calls 0x625f04 NV_PDISP_VGA_WORKSPACE_BASE (bit 3 = valid, bits 31:8 =
+address, `<< 16`) and uses it only to find the VBIOS's VRAM workspace when laying out the GSP's memory map; it never reads the
+ROM image from there. Neither source mentions the address-0
+fall-back.
 
 ### ACPI
 
@@ -313,9 +339,15 @@ correct checksum; boards that refuse large reads fall through to the slow varian
 | +0x02 | 4 bytes | "BIT\0" |
 | +0x06 | u16 | BCD version (0x0100) |
 | +0x08 | u8 | header size (12) |
-| +0x09 | u8 | token size (6) |
+| +0x09 | u8 | token size (6, or 8) |
 | +0x0a | u8 | token count |
 | +0x0b | u8 | checksum |
+
+The BIT specification: the 8-bit sum of the `header size` header bytes must be 0. Open RM checks it when searching and also
+accepts tokens of 8 bytes, whose data offset is a u32 (layout id u8, version u8, length u16, offset u32); nouveau reads only the
+6-byte form. A token whose data offset is 0 is treated as a NOP token (the BIT specification), as is token id 'N' (0x4e). The
+specification's search rule for a ROM file that has extra data in front of the expansion ROM: look for 0x55 0xAA at each 512-byte
+boundary and accept the first one whose PCIR is valid.
 
 Tokens start at `bit + 12` (nova: `bit + header size`, identical in practice) and are `token size` bytes apart:
 
@@ -324,7 +356,10 @@ Tokens start at `bit + 12` (nova: `bit + header size`, identical in practice) an
 | +0 | u8 | id (an ASCII letter or a number) |
 | +1 | u8 | version |
 | +2 | u16 | data length |
-| +4 | u16 | data offset (ROM address) |
+| +4 | u16 (u32 in 8-byte tokens) | data offset (ROM address) |
+
+Pointer relocation in the BIT specification: a pointer above the length of the PC-AT image is to be increased by the length of the
+UEFI image. This is the same rule as nouveau's relocation (section "Reading the ROM image"), expressed the other way round.
 
 Every field read from a token's data must be checked against its length; older tokens are shorter.
 
@@ -345,7 +380,32 @@ Every field read from a token's data must be checked against its length; older t
 | 'U' (0x55) | 1 | +0 u16 display (IED) table |
 | 'd' (0x64) | 1 | +0 u16 DisplayPort table (length >= 2) |
 | 'p' (0x70) | 2 | length >= 4: +0 u32 falcon application (PMU) table, also called the "PMU lookup table" or "falcon data" (section 8). nova reads the same token (id 0x70) without checking its version. |
-| 'x' (0x78) | 1 | MXM (length >= 3): +0 MXM version (high nibble major, low nibble minor; 0 = no MXM), +1 module flags, +2 configuration flags (bit meanings of both unknown; only logged), +4 u16 SOR map (length >= 6), +6 u16 DDC map (length >= 8) |
+| 'x' (0x78) | 1 | MXM (length >= 3): +0 MXM version (BCD: high nibble major, low nibble minor; 0 = no MXM), +1 module flags, +2 configuration flags (both below), +3 DP drive strength scale, +4 u16 SOR map ("digital connector table", length >= 6), +6 u16 DDC map ("DDC/AUX to CCB table", length >= 8) |
+
+Further tokens from the BIT specification (nouveau reads none of them):
+
+| Id | Contents |
+|---|---|
+| '2' (0x32) | I2C script pointers |
+| 'B' (0x42) | BIOSDATA (versions 1, 2): BIOS version and option data; open RM takes the VBIOS version from it |
+| 'S' (0x53) | string pointers (version 1, deprecated): u16 pointer and u8 maximum length for each string, the sign-on message first |
+| 'V' (0x56) | virtual strap fields: u16 virtual strap field table, the strap register, and a translation table so the virtual straps can be sparse (used by the `*_XLAT_VFIELD` init opcodes) |
+| 'c' (0x63) | 32-bit pointer data: tables outside the first 64 KiB that the VBIOS copies into its run-time image during POST (no structure defined) |
+| 'C' (0x43) version 2 | (BIT specification) u32 pointers to the PLL information, VBE-mode pixel clock, clocks, clock programming, NAFLL, ADC and frequency-controller tables; nouveau reads only the first |
+| 'u' (0x75) | UEFI driver data |
+| 'R' (0x52) | bridge firmware data |
+| 'p' (0x70) | version 2: u32 pointer to the falcon ucode table (section 8) |
+
+BIT 'x' module flags (+1): bits 3:0 form factor: 0 not MXM, 1 - 4 MXM type I - IV, 0xf undefined. Configuration flags (+2): bit 0
+= the MXM structure is required, bit 1 = its validation failed, bits 3:2 = DCB modification status (0 = the VBIOS has changed the
+DCB to match the MXM data, 3 = the MXM default DCB is in use), bits 7:4 = package type (0 older than G3, 1 G3, 2 GB1-128/256, 3
+GB1-64, 4 GB4-256). (BIT specification.)
+
+BIT 'U' (display): +0 u16 display script (IED) table, +2 display control flags: bit 0 white overscan border, bit 1 no display
+subsystem (display-less compute part), bit 2 FPGA, bit 3 the VBIOS avoids the memory pool while drivers run, bit 4 offset the
+pixel clock between two heads, bit 5 boot with DP hot-plug disabled, bit 6 detect DP sinks by a DPCD read; +3 u16 SLI table.
+(BIT specification and display tables specification; the latter marks bits 0 and 2 reserved.) BIT 'A' (DAC) data: +0 u16 DAC
+data pointer, +2 flags with bit 0 = DAC sleep supported.
 
 ### Init tables
 
@@ -359,9 +419,16 @@ The init table is the data of BIT 'I'; on BMP-only images from BMP 5.10 it is th
 | +0x06 | u16 | condition table (12-byte entries) |
 | +0x08 | u16 | IO condition table (5-byte entries) |
 | +0x0a | u16 | IO flag condition table (9-byte entries) |
-| +0x0c | u16 | function table (unused by any known opcode) |
-| +0x0e | u16 | "unknown" script, run after the script table (only if the init table is at least 16 bytes) |
-| +0x10 | u16 | XLAT table |
+| +0x0c | u16 | function table: one u16 per VBIOS routine, called by INIT_FUNCTION (0x35, not in nouveau) |
+| +0x0e | u16 | VBIOS private boot script, run after the script table (only if the init table is at least 16 bytes) |
+| +0x10 | u16 | data arrays table (XLAT table): u16 pointers to byte arrays, used by opcode 0x96 |
+| +0x12 | u16 | PCIe settings script |
+| +0x14 / +0x16 | u16 | devinit tables image and its size (PMU devinit, GM20x+) |
+| +0x18 / +0x1a | u16 | boot scripts image and its size |
+| +0x1c | u16 | NVLink configuration data |
+| +0x1e / +0x20 | u16 | boot scripts for the non-GC6 path, and their size |
+
+Names from the BIT specification (BIT_NVINIT_PTRS); nouveau reads +0x00 - +0x10 and the four PMU fields.
 
 A field beyond the token length is absent. See [VideoBios.InitOpcodes.md](VideoBios.InitOpcodes.md).
 
@@ -425,6 +492,21 @@ entry count and the entry size (which must be 36). Only entry 0 is loaded (the c
 first u32 to BAR0 0x001304 (sequencer control), then its remaining 32 bytes as 8 u32 to 0x001400 - 0x00141c, then OR 0x18 into
 NV_PBUS_DEBUG_4 (0x001098). BIT images do not have this block (their scripts do the same work).
 
+What the words are (envytools `hwsq.rst` and `pbus.xml`; envytools calls 0x001098 PBUS DEBUG_6): the hardware sequencer is a small
+script engine on NV17 - NV1F and NV25 - GF100. 0x001304 holds four 8-bit entry points (byte `n` = start address of entry point
+`n`), so the first u32 of the VBIOS entry sets all four; 0x001400 is its code memory (0x40 bytes on NV17 - NV40, 0x80 on NV41 - G7x,
+0x100 on G80, and a 0x200-byte window at 0x080000 on G92 - GT21x), so the 32 bytes are sequencer code. 0x001098 bit 3 makes the
+sequencer's flag overrides and register writes take effect (with it clear, programs still run but overrides are ignored and
+register writes stall until it is set); bit 4 = 1 makes CPU reads of an overridden register bit return the override value instead
+of the pre-override value. 0x00130c starts it (bit 0 = 1 start, 0 abort; bits 3:2 = entry point; bit 1 = execution slot, 1 = A,
+0 = B, NV17 - G8x only; G92+ have one slot). Opcodes: 0x00 - 0x3f wait, 0x40 set the address's low 16 bits and write, 0x42 set the
+data's low 16 bits, 0x5f wait for an event, 0x7f exit, 0x80 - 0x9f release flag `n` (bits 4:0), 0xa0 - 0xbf force flag `n` to 1,
+0xc0 - 0xdf force it to 0, 0xe0 set the full address and write, 0xe2 set the full data (the address and data opcodes and 0x5f exist
+only from NV41). The flags override register bits elsewhere: flags 0 - 3 are GPIO 2 and 3 output and output-enable bits (0x60081c
+bits 0, 1, 4, 5), flags 4 - 7 PRAMDAC bits (0x680880 / 0x682880 bits 28, 29), which is how the VBIOS sequences the LVDS panel power
+lines. 0x001310 holds the values of flags 0 - 15 (bits 15:0) and their override enables (bits 31:16); 0x001314 the same for flags
+16 - 31.
+
 ### DCB: display configuration block
 
 Pointer: u16 at ROM 0x36 (not on NV04, and not on BMP below 5).
@@ -437,14 +519,28 @@ Pointer: u16 at ROM 0x36 (not on NV04, and not on BMP below 5).
 | 0x15 - 0x1f | the string "DEV_REC" at DCB - 7; header 4 bytes; entries 10 bytes; count = (I2C pointer (+2) - DCB) / 10 |
 | below 0x15 | not usable (fall back as described under "No DCB") |
 
+Generations, from the DCB specification: DCB 1.x was used by VBIOS "core3" (NV5 - NV20), 2.x by core4 (NV17, NV25, NV28, NV3x), 3.0
+by core5 (NV4x, G7x) and 4.x from G80. A version byte of 0 tells the driver to use a built-in table. DCB 4.1 (GM20x and later)
+changes two fields: the output resource mask becomes a pad-macro mask and the link mask becomes pad links 0/1 (below). No
+published source describes a DCB above 4.1; open RM's NVSwitch ROM code also knows only 0x41.
+
 DCB 3.0 and later header pointers (u16, ROM addresses):
 
 | Offset | Table |
 |---|---|
 | +0x04 | I2C (CCB) table |
 | +0x0a | GPIO table (header length >= 0x0c) |
-| +0x12 | external device table |
+| +0x0c | input devices table (DCB specification; video-in devices on VIVO boards) |
+| +0x0e | personal cinema table (DCB specification) |
+| +0x10 | spread spectrum table (DCB specification) |
+| +0x12 | external device table ("I2C devices table") |
 | +0x14 | connector table (header length >= 0x16) |
+| +0x16 | u8 flags (DCB specification): bit 0 = two boot displays allowed; bits 5:4 = VIP on pin set A (1) or B (2); bit 6 / bit 7 = distributed-rendering pin set A / B routed to the SLI connector |
+| +0x17 | HDTV translation table (header 25 bytes or more) |
+| +0x19 | switched outputs table (header 27 bytes) |
+
+DCB 4.x header sizes: 23 bytes at first, 25 from August 2006, 27 from November 2006 (DCB specification). +0x06 is the signature in
+both 3.0 and 4.x headers.
 
 DCB 1.5 - 2.x: the I2C table pointer is at +2. DCB 2.2 and later without the 3.0 GPIO pointer also have a GPIO table pointer at
 DCB - 0x0f if the byte at DCB - 1 is 0x13 or more. DCB 2.2 - 2.x also define a fixed TV-DAC 0 GPIO (function 0x0c), used when
@@ -457,13 +553,20 @@ Word 0 ("conn"):
 
 | Bits | Field |
 |---|---|
-| 3:0 | type: 0 analog (CRT), 1 TV, 2 TMDS, 3 LVDS, 6 DisplayPort, 8 wireless (WFD), 0xe end of list, 0xf unused/skip |
-| 7:4 | I2C (CCB) index |
-| 11:8 | heads (bit mask) |
+| 3:0 | type: 0 analog (CRT), 1 TV, 2 TMDS, 3 LVDS, 5 SDI (DCB specification), 6 DisplayPort, 8 wireless (WFD; the DCB specification lists 8 as reserved), 0xe end of list, 0xf unused/skip; 4 and other values reserved |
+| 7:4 | I2C (CCB) index of the EDID bus; 0xf = none |
+| 11:8 | heads (bit mask; heads 2 and 3 only from GK107) |
 | 15:12 | connector table index |
-| 19:16 | bus (outputs with the same bus number share hardware; meaning beyond that unverified) |
-| 21:20 | location: 0 on-chip; non-zero = off-chip (external encoder on the board) |
-| 27:24 | OR (output resource) bit mask |
+| 19:16 | bus: a logical number only; two outputs with the same bus number cannot be used at the same time (DCB specification) |
+| 21:20 | location: 0 on-chip, 1 on the board (external encoder), 2 reserved |
+| 22 | (DCB specification) not allowed as a boot display |
+| 23 | (DCB specification) BBDR: if set, the board may not boot when no display is detected |
+| 27:24 | OR (output resource) bit mask; DCB 4.1 DFPs: pad macro mask, macro 0 - 3 = links A/B, C/D, E/F, G |
+| 28 | (DCB specification) virtual device |
+| 31:29 | reserved |
+
+Entries are in boot priority order; LVDS entries must come before eDP entries; a DVI-I connector has two entries (CRT and DFP)
+that share the I2C index (DCB specification).
 
 Word 1 ("conf"), by type:
 
@@ -481,13 +584,31 @@ Word 1 ("conf"), by type:
 | DP (DCB 4.x) | 27:24 | maximum lanes: 0xf or 4 -> 4; 3 or 2 -> 2; else 1 |
 | TMDS, LVDS, DP (DCB 4.x) | 5:4 | SOR link mask: 1 = A, 2 = B, 3 = both (dual link) |
 | TMDS, LVDS, DP (DCB 4.x), location != 0 | 15:8 | external encoder type. Known values: 0x0d = ANX9805 at 8-bit I2C address 0x39, 0x0e = ANX9805 at 0x3b (a DP/TMDS encoder reached over the output's I2C bus, which then provides the DP AUX channel or the DDC bus). These are not extdev-table types. |
-| any | 20 | "I2C upper default": scripts' default bus is the secondary one |
+| any | 20 | "I2C upper default": scripts' default bus is the secondary one (DCB specification: external communications port, 0 = primary, 1 = secondary) |
+| DFP (DCB 4.x) | 1:0 | EDID source: 0 DDC, 1 straps and VBIOS tables, 2 ACPI `_DDC` or INT15 (DCB specification) |
+| DFP (DCB 4.x) | 3:2 | power and backlight control: 0 external, 1 scripts, 2 system BIOS callbacks |
+| DFP (DCB 4.x) | 17 | HDMI allowed on this output (also read by envytools) |
+| TV (DCB 4.x) | 2:0 | SDTV format: 0 NTSC-M, 1 NTSC-J, 2 PAL-M, 3 PAL-BDGHI, 4 PAL-N, 5 PAL-NC |
+| TV | 7:4, 19:16 | TV DAC assignment, low and high bits (values 0x02 - 0x13 in the DCB specification's table) |
+| TV | 15:8 | encoder: 0x00 - 0x07 Brooktree/Conexant, 0x40 - 0x4b Chrontel, 0x80 - 0x88 Philips, 0xc0 NVIDIA internal |
+| TV | 20 | (named "E" in the DCB specification) |
+| TV | 22:21 | number of connectors |
+| TV | 26:23 | HDTV format: 0 576i, 1 480i, 2 480p60, 3 576p50, 4 720p50, 5 720p60, 6 1080i50, 7 1080i60, 8 1080p24 |
+
+DFP maximum lane field (27:24) in the DCB specification: 1 = one lane, 2 = two lanes and 4 = four lanes (Maxwell and later), 3 =
+two lanes and 0xf = four lanes (older encodings, deprecated). A dual-link connection does not force dual-link operation: the
+driver uses dual link only above the 165 MHz single-link limit. External link types (word 1 bits 15:8, location 1), with their
+8-bit I2C addresses: 0 undefined; 1 SiI164 (0x70); 2 SiI178 (0x70); 3 dual SiI178 (0x70, 0x72); 4 CH7009 (0xea); 5 CH7019
+(0xea); 6 DS90C387; 7 SiI164 (0x74); 8 CH7301; 9 SiI1162 (0x72); 0xa reserved; 0xb ANX9801 (0x70, 0x72); 0xc DP501; 0xd ANX9805
+(0x70, 0x72, 0x7a, 0x74); 0xe ANX9805 (0x78, 0x76, 0x7e, 0x7c). Nouveau's ANX9805 addresses 0x39 / 0x3b are the 7-bit forms of
+the first address of each list.
 
 Dual link: DCB 4.x when the link mask is 3; earlier, when the OR field equals 3 x (its lowest set bit) (two adjacent ORs).
 
 Iteration: stop at an entry whose first u32 is 0x00000000 (seen with DCB 1.5) or 0xffffffff (seen with DCB 2.0); skip an entry
-whose type (byte 0 bits 3:0) is 0xf; stop at type 0xe. (The kernel-mode nvkm walker compares the whole byte 0 with 0x0f/0x0e,
-which matches only entries with I2C index 0; the older walker masks bits 3:0. Masking is the intended rule.) An on-chip TV output
+whose type (byte 0 bits 3:0) is 0xf; stop at type 0xe. The DCB specification defines the type as bits 3:0 alone, so mask; the
+kernel-mode nvkm walker compares the whole byte 0 with 0x0f/0x0e, which matches only entries with I2C index 0 (a nouveau bug;
+the older walker masks). An on-chip TV output
 (type 1, location 0) has its I2C index forced to 0xf (none): boards exist with bogus values there.
 
 Matching an output with the IED and DP tables uses two 16-bit keys: `hasht = extdev << 8 | location << 4 | type` (extdev only
@@ -516,20 +637,26 @@ DCB below 2.1: merge entries that have the same I2C index, type, location and OR
 
 #### Connector table (DCB 3.0+, versions 0x30 and 0x40)
 
-Header: `+0 version`, `+1 header length`, `+2 entry count`, `+3 entry length`. Entry:
+Header: `+0 version`, `+1 header length`, `+2 entry count`, `+3 entry length`, `+4` platform (DCB specification, header of 5
+bytes): 0 normal add-in card, 1 add-in card with two back plates, 2 configurable add-in card, 7 desktop with integrated full DP, 8
+mobile add-in, 9 MXM module, 0x10 mobile system with all displays on the back, 0x11 mobile with connectors on the back and the left side,
+0x18 mobile with extra connectors on the dock, 0x20 Crush (nForce chipset) back plate. Entries were 2 bytes long until mid-2007, 4
+bytes since. Entry (bit numbers of the u32; field names from the DCB
+specification, which corrects the names the reference uses):
 
-| Byte | Bits | Field |
+| Bits | Byte.bits | Field |
 |---|---|---|
-| 0 | 7:0 | connector type (below) |
-| 1 | 3:0 | location |
-| 1 | 5:4 | hot-plug select, bits 1:0 |
-| 1 | 7:6 | DP AUX select, bits 1:0 |
-| 2 (entry >= 4) | 1:0 | hot-plug select, bits 3:2 |
-| 2 | 3:2 | DP AUX select, bits 3:2 |
-| 2 | 7:4 | "DI" (unknown) |
-| 3 (entry >= 4) | 2:0 | hot-plug select, bits 6:4 |
-| 3 | 3 | "SR" (unknown) |
-| 3 | 6:4 | LCD id |
+| 7:0 | 0.7:0 | connector type (below) |
+| 11:8 | 1.3:0 | location (connector number on the back plate) |
+| 12, 13 | 1.5:4 | hot-plug A, B |
+| 14, 15 | 1.7:6 | DP-to-DVI dongle detect A, B (GPIO functions 0x4a, 0x4b). Nouveau calls these "DP AUX select"; it does not use them. |
+| 16, 17 | 2.1:0 | hot-plug C, D (entry length >= 4) |
+| 18, 19 | 2.3:2 | DP-to-DVI dongle detect C, D (GPIO functions 0x53, 0x54) |
+| 20 - 23 | 2.7:4 | DP AUX / I2C select A - D (GPIO functions 0x5a - 0x5d: a GPIO that switches the connector's pins between the AUX channel and the DDC bus). Nouveau's "DI". |
+| 24 - 26 | 3.2:0 | hot-plug E, F, G |
+| 27 | 3.3 | panel self refresh frame lock A (GPIO function 0x85). Nouveau's "SR". |
+| 30:28 | 3.6:4 | LCD id (which LCD's GPIO functions, LCD0 - LCD7, belong to this connector) |
+| 31 | 3.7 | reserved |
 
 Hot-plug: the lowest set bit of the 7-bit hot-plug select picks a GPIO function: bit 0 -> 0x07, 1 -> 0x08, 2 -> 0x51,
 3 -> 0x52, 4 -> 0x5e, 5 -> 0x5f, 6 -> 0x60; the GPIO table then gives the line (HPD interrupt source). No bit = no hot plug.
@@ -544,7 +671,7 @@ Hot-plug: the lowest set bit of the 7-bit hot-plug select picks a GPIO function:
 | 0x12 | TV S-video breakout |
 | 0x13 | TV component |
 | 0x14 | TV SCART |
-| 0x16 | TV SCART-D |
+| 0x16 | TV SCART-D (DCB specification: composite and SCART over the blue line of a D-connector) |
 | 0x17 | TV D-terminal |
 | 0x18 - 0x1a | pod TV (composite, S-video, ...) |
 | 0x20 - 0x22 | DVI-I with TV |
@@ -559,13 +686,13 @@ Hot-plug: the lowest set bit of the 7-bit hot-plug select picks a GPIO function:
 | 0x47 | embedded DisplayPort |
 | 0x48 | mini DisplayPort |
 | 0x50 - 0x59 | docking-station connectors |
-| 0x60 | HDMI (NVIDIA documents 0x60 as an HDMI or DIN-style connector; drivers treat it as HDMI type A) |
+| 0x60 | 3-pin DIN stereo connector in the DCB specification; nouveau treats it as HDMI type A |
 | 0x61 | HDMI type A |
 | 0x62 | S/PDIF |
 | 0x63 | HDMI type C |
 | 0x64, 0x65 | DMS-59 DisplayPort halves |
 | 0x70 | wireless (WFD) |
-| 0x71 | USB-C |
+| 0x71 | USB-C (nouveau; not in the 2014 DCB specification) |
 | 0xff | skip |
 
 The connector table is used only when the DCB is version 0x30 or later with a header of at least 0x16 bytes and the table's own
@@ -594,10 +721,35 @@ Entry formats:
 | 0x41 | u32 + u8 | 5:0 | 15:8 | byte +4 bits 5:4 | byte +4 bits 7:6 | 31 | default 7, unk0 23:16, unk1 28:24 |
 
 `log[state]` says how to drive the line for logical state 0 (off) or 1 (on): bit 0 = output value `out`, bit 1 = a direction
-flag `D` passed to the drive registers below (the reference calls it "dir"; on NV50 and later it is written inverted into the
-output-enable bit, so `D = 1` releases the pin there, which is why it is usually read as "tristate"; its physical meaning on
-NV10 - NV4x, where it is written as is, is unverified). Reading a function's state: `state = (pin_level == (log[1] & 1))`.
-Function 0xff = unused entry.
+flag `D` passed to the drive registers below. The DCB specification defines it for GPIO 4.x: `D = 0` makes the pin an output
+driving `out`, `D = 1` makes it an input (tristate). On NV50 and later nouveau writes `!D` into the output-enable bit, which
+matches. On NV10 - NV4x nouveau writes `D` unchanged into bit 1 of the line's field, and envytools names that bit OE (output
+enable) in its NV17 - G80 sequencer flag list; if both are right, nouveau drives these chips' lines the wrong way round. Which is
+true is a hardware question (Open gaps, "Needs a hardware test"). Reading a function's state: `state = (pin_level == (log[1] &
+1))`. Function 0xff = unused entry.
+
+GPIO 4.1 entries in full (DCB specification; header 6 bytes, entries 5 bytes):
+
+| Bits | Field |
+|---|---|
+| 5:0 | GPIO number (0 for a dedicated lock pin) |
+| 6 | I/O type: 0 = normal GPIO, 1 = dedicated lock pin (no GPIO behind it) |
+| 7 | initial state at boot: 0 = use the "off" fields, 1 = the "on" fields (nouveau's `default`) |
+| 15:8 | function |
+| 23:16 | output hardware select (nouveau's `unk0`), below |
+| 28:24 | input hardware select (nouveau's `unk1`), below |
+| 29 | G-SYNC header: raster sync / flip lock connected |
+| 30 | reserved |
+| 31 | the pin carries a PWM signal |
+| 35:32 | lock pin number (0xf = none) |
+| 36 / 37 | off data / off enable (1 = input) |
+| 38 / 39 | on data / on enable (1 = input) |
+
+Output hardware select: 0x00 normal GPIO; 0x40 - 0x43 raster sync 0 - 3; 0x48 - 0x4b stereo; 0x50 - 0x53 swap-ready out; 0x58
+thermal overtemperature; 0x59 fan alert; 0x5a, 0x5b thermal load step; 0x5c PWM output; 0x80 + 4n, +1, +2 = SOR n TMDS PWM, pin A,
+pin B. Input hardware select: 1 - 7 AUX hot-plug 0 - 6; 9 - 12 raster sync 0 - 3; 0x11, 0x12 swap ready 0, 1; 0x15 thermal
+overtemperature; 0x16 thermal alert; 0x17 power alert; 0x18 fan tachometer. GPIO 4.1 header +4 is a u16 pointer to the external
+GPIO master table (below).
 
 | Function | Meaning |
 |---|---|
@@ -605,9 +757,9 @@ Function 0xff = unused entry.
 | 0x04, 0x05, 0x06, 0x1a, 0x73, 0x74, 0x75, 0x76 | voltage VID bits 0 - 7 |
 | 0x07, 0x08, 0x51, 0x52, 0x5e, 0x5f, 0x60 | hot-plug detect for connectors (see connector table) |
 | 0x09 | fan (PWM or on/off) |
-| 0x0c | TV-DAC 0 load detect |
+| 0x0c | DCB specification: DAC 1 select (switches a DAC between CRT and TV); nouveau calls it TV-DAC 0 |
 | 0x10 | thermal / external power event (asserted = missing power) |
-| 0x2d | TV-DAC 1 |
+| 0x2d | DCB specification: RSET select for HDTV; nouveau calls it TV-DAC 1 |
 | 0x3d | fan tachometer |
 | 0x4c | power alert (asserted = missing power) |
 | 0x79 | external power low (asserted = missing power) |
@@ -615,10 +767,49 @@ Function 0xff = unused entry.
 | 0x84 | logo LED PWM |
 | 0xff | unused |
 
-XPIO: a GPIO table of version 0x40 or later with a header of 6 bytes or more has a u16 XPIO directory pointer at +4. The
-directory (header: version, header length, count, entry length) lists u16 pointers to XPIO tables (external GPIO expanders);
-each XPIO table header has type +4, I2C address +5, flags +6 (bit 4 = on AUX channel 1). The reference reads but does not use
-them (its parser returns no table; unverified behaviour beyond this layout).
+The DCB specification lists about 180 functions. The ones not above (decimal numbers as the specification gives them; hex in
+brackets): 0 LCD0 backlight, 2 power status, 3 VSYNC, 13 DAC1 alternate load detect, 14 / 15 stereo, 17 thermal event, 24 FBVDDQ
+select, 25 customer, 27 default voltage select, 33 (0x21) LCD0 brightness PWM, 34 required power sense, 35 overtemperature, 39
+optional power sense, 42 software slowdown request, 43 hardware slowdown enable, 44 disable power sense, 46 FBVREF select, 48
+generic "initialised", 52 / 53 thermal alert / critical, 74 / 75 / 83 / 84 (0x4a, 0x4b, 0x53, 0x54) DP-to-DVI dongle A - D, 77 DAC0
+load detect, 79 SCL keeper (for the ANX9805, whose clock stretching the software I2C cannot follow), 90 - 93 (0x5a - 0x5d) DP AUX /
+I2C select A - D, 99 GPIO expander 1 interrupt, 106 switched outputs, 108 - 110 MXM direct GPIO 0 - 2, 111 hardware-only slowdown,
+120 fan fail-safe PWM, 121 external power emergency, 122 NVVDD PSI, 123 fan with overtemperature, 124 "POSTed" LED, 129 serial VID
+PWM for NVVDD, 131 SLI bridge LED, 132 logo LED (0x84), 133 (0x85) PSR frame lock A, 134 / 135 framebuffer clamp, 138 - 179 the
+LCD1 - LCD7 groups (six functions each, like LCD0's), 255 skip. Hardware slowdown: functions 16, 17, 34, 39 and 43 relate to GPIO 8,
+which (NV18 and NV30 and later) halves, quarters or eighths the clocks when pulled low.
+
+#### External GPIO (XPIO) tables
+
+DCB specification. GPIO 4.0/4.1 header +4 (header of 6 bytes or more) points to the external GPIO master table: header `+0
+version` (0x40), `+1 header length` (4), `+2 entry count`, `+3 entry length` (2); entries are u16 pointers to specific tables, 0 =
+skip. Specific table header (version 0x40, 7 bytes, entries 4 bytes):
+
+| Offset | Field |
+|---|---|
+| +4 | expander type: 0 skip the table, 1 PCA9555 on a VIVO pod, 2 ADT7473 fan controller, 3 CX25875 outputs, 4 PCA9555 for MXM HDMI, 5 PCA9536 HDMI/DVI multiplexer, 6 PCA9555, 7 PCA9536, 8 PCA9555 (S/PDIF detect and TV LEDs), 9 ANX9805 (deprecated), 0xa PIC18F24K20 (deprecated) |
+| +5 | 8-bit I2C address |
+| +6 | bits 1:0 interrupt: 0 none, 1 through the GPU GPIO with function 99; bit 4 bus: 0 primary, 1 secondary |
+
+Its entries use the internal GPIO entry format (function 0 = skip); the GPIO number is the expander's pin (its own pin label, or
+pins counted from the one nearest the part's pin 0). The function codes are specific to the expander type, not the internal list:
+
+| Expander type | Functions |
+|---|---|
+| 1 (VIVO pod PCA9555, 16 pins) | 1, 3, 5, 7, 8, 10 D-connector lines 1A, 1B, 2A, 2B, 3A, 3B; 2 / 4 / 6 user wants 480p-576p / 720p / 1080i; 9 SDTV load detect; 11 enable SDTV connectors; 12 D-connector sense; 13 boot default SDTV rather than component; 14, 15 pod locale bits 0, 1: both 0 North America YPrPb, bit 0 only Japanese D-connector, bit 1 only European SCART RGB, both reserved (the specification's table has no column headings; read here as bit 0 then bit 1) |
+| 2 (ADT7473) | 1 fan control (on, off or PWM; as an input the chip switches to automatic control); the GPIO number picks one of its 3 fan controllers |
+| 3 (CX25875, 3 pins) | 1 SCART composite (low) / RGB (high); 2 SCART aspect 16:9 (low) / 4:3 (high) |
+| 4 (MXM HDMI PCA9555) | 1 digital encoder interrupt enable (SI1930 firmware update I2C clock); 2 SI1930 programming; 3 SI1930 reset |
+| 5 (HDMI/DVI mux PCA9536) | 1 DVI/HDMI select; 2 HDMI I2C enable; 3 DVI I2C enable (never both): DVI mode = 1/0/1, HDMI mode = 0/1/0 |
+| 6, 7 (PCA9555, PCA9536) | 1 switched-output control (DDC expander or mux); 5 - 7 D-connector lines 1 - 3; 8 D-connector plug detect; 9 - 11 D-connector spare lines 1 - 3; 12 - 19 VSEL0 - VSEL7; 31 LCD self test; 32 LCD lamp status; 36 HDTV select; 37 HDTV alternate detect |
+| 8 (PCA9555, S/PDIF and LEDs) | 1 - 5 LEDs for 480/576i, 480/576p, 720p, 1080i, 1080p (outputs); 6 HD audio signal detect; 7 / 8 S/PDIF coax / header signal detect (inputs); 9 S/PDIF input select (0 coax, 1 header); 10 "panic" button (lowest resolution); 11 resolution-change button |
+| 9 (ANX9805, deprecated from Fermi) | 1 - 4 DP-to-DVI dongle detect A - D (inputs, tied to the connector table's DP2DVI bits) |
+| 0xa (PIC18F24K20, deprecated from Fermi) | 1 switched-output control |
+
+(DCB specification, "External GPIO Assignment Specific Table Entry".) Nouveau parses the
+headers (reading bit 4 as "AUX channel 1"; the specification calls it the I2C bus) but its parser never returns an entry, so
+mainline never drives an expander. A driver drives an expander pin by writing the expander's own output and configuration
+registers over I2C; for the PCA95xx parts those are in the parts' data sheets.
 
 #### GPIO registers
 
@@ -649,8 +840,17 @@ GPIO reset (put every function into its default state; INIT_GPIO, and at driver 
 | 0x15 - 0x2f | u16 at DCB +2 | 0 | 16 | 4 |
 
 The reference rejects the table when the DCB version is 0x42 or above (which the DCB parser already refuses); it does not check
-the CCB's own version byte beyond choosing the entry format below. CCB 3.0+ header byte +4: bits 3:0 = primary ("default 0")
-bus index, bits 7:4 = secondary. Without a CCB 3.0 header both default to index 2 (unverified intent; reference behaviour).
+the CCB's own version byte beyond choosing the entry format below. CCB 3.0 and 4.0 header byte +4: bits 3:0 = primary ("default
+0") bus index, bits 7:4 = secondary. CCB 4.1 (DCB specification) has a 6-byte header with the primary index in byte +4 and the
+secondary in byte +5; nouveau reads the 4.0 form for both, which gives the same primary only while the secondary is 0. Without a
+CCB 3.0 header (DCB below 3.0) nouveau uses index 2 for both; no specification of those older DCBs is published.
+
+CCB 4.0 entries in the DCB specification are a u32: bits 31:24 access method (0 - 4 reserved, used by older DCBs; 5 = I2C, 6 = DP
+AUX). I2C method: bits 3:0 physical I2C port (0 DDC0, 1 DDC1, 2 DDC2, 3 I2C), bits 7:4 speed (0 default, 1 100 kHz, 2 200 kHz, 3
+400 kHz, 4 800 kHz, 5 1.6 MHz, 6 3.4 MHz, 7 60 kHz), bit 8 the pad is a hybrid I2C/AUX pad, bits 12:9 the DP AUX port that shares
+it. AUX method: bits 3:0 AUX port, bit 8 hybrid, bits 12:9 the I2C port that shares the pad. These are nouveau's types 5 and 6
+(byte +3) with the shared-port bit at byte +1 bit 0. CCB 4.1 entries: bits 4:0 I2C port, bits 9:5 AUX port (0x1f = unused), bits
+31:28 speed (as above; 8 = 300 kHz).
 
 Entry formats:
 
@@ -693,7 +893,11 @@ sense bit every 1 us for up to 2.2 ms (clock stretching) before giving up with a
 DCB 0x30, 0x40 or 0x41 exactly: u16 at DCB +0x12 (0 = none). Header: version, header length, entry count, entry length; entries
 start at table + header length. Entry: `+0 type`,
 `+1 8-bit I2C address`, `+2` bit 4 = bus (0 primary, 1 secondary). Version 0x40 with a header of 5 or more: header byte +4 bit 0 =
-do not probe for undeclared devices.
+do not probe for undeclared devices. The DCB specification calls it the I2C device table and adds, in the entry's u32: bit 20 the
+bus (= byte +2 bit 4), bits 23:21 write-access privilege level and bits 26:24 read-access privilege level (all values reserved so
+far, so 0).
+
+Device types, nouveau's list:
 
 | Type | Device |
 |---|---|
@@ -707,6 +911,35 @@ do not probe for undeclared devices.
 | 0x70 | ADT7473 temperature/fan controller |
 | 0x90 | HDCP key EEPROM |
 | 0xff | unused |
+
+The DCB specification's list: thermal sensors 0x01 ADM1032, 0x02 MAX6649, 0x03 LM99, 0x06 MAX1617, 0x07 LM64, 0x0a ADT7473, 0x0b
+LM89, 0x0c TMP411, 0x0d ADT7461 (0x04, 0x05, 0x08, 0x09 deprecated); 0x30 ADS1112 ADC; 0xc0 PIC16F690 microcontroller; voltage
+controllers 0x40 VT1103, 0x41 PX3540, 0x42 VT1165, 0x43 CHL8203/8212/8213/8214, 0x44 NCP4208, 0x48 CHL8112A/B, 8225, 8228, 0x49
+CHL8266, 8316, 0x4a DS4424N, 0x4b NCT3933U; current sensors 0x4c INA219, 0x4d INA209, 0x4e INA3221; 0x50 CY2XP304 clock
+generator; GPIO expanders 0x60 PCA9555, 0x82 PCA9536; 0x70 ADT7473; 0x80 SI1930 microcontroller; 0xb0 I2C slave of GT21x - GF10x,
+0xb1 I2C slave of GF11x and later; 0xd0 ANX9805; 0xff skip. Disagreements with nouveau: the specification has 0x02 = MAX6649 and
+0x0b = LM89 where nouveau says 0x02 = LM89, and 0x42 = VT1165 where nouveau says VT1105M. Mainline follows its own list.
+
+#### Spread spectrum table
+
+DCB specification; header +0x10. Header: version 0x41, header length 5, entry count, entry length 2. Entry (u16): bit 0 valid; bits
+2:1 VPLL source (0 internal VPLL 0, 1 internal VPLL 1, 2 external, 3 the PLL itself); bits 7:4 DCB index; bits 13:8 frequency
+deviation in 0.05 % steps; bit 14 type, 0 = centre spread, 1 = down spread; bits 3 and 15 reserved. Header byte +4 is a flags byte
+with no bits defined. The deviation and type are used only when the source is 3 (the VPLL's own spread): centre spread then spans
+twice the deviation, down spread once. The modulation frequency is fixed at 33 kHz. Nouveau does not read this table.
+
+#### HDTV translation and switched outputs tables
+
+DCB specification; nouveau reads neither. HDTV translation (header +0x17): header `+0 version` (0), `+1 header length` (4), `+2
+entry count`, `+3 entry length` (1); the state of the two HD-dongle strap GPIOs indexes the entries; entry bits 3:0 = HD standard
+(0 576i, 1 480i, 2 480p60, 3 576p50, 4 720p50, 5 720p60, 6 1080i50, 7 1080i60, 8 1080p24).
+
+Switched outputs (header +0x19), for boards where a GPIO switches detection, selection or the DDC bus between outputs: header
+version 0x10, header length 4, entry count, entry length 5. Entry: bits 4:0 DCB index, bits 7:5 reserved, then four 8-bit groups,
+in this order: device selection, detection switching, detection load, DDC switching. Each group: bit 0 = GPIO is on an external
+expander, bits 5:1 = GPIO number (0x1f = not used), bit 6 = state, bit 7 reserved. For selection, detection switching and DDC
+switching the state is the logical GPIO state to set before using the output; for detection load it is the physical level that
+means "connected". To detect: set the detection-switching GPIO, then read the load GPIO.
 
 #### MXM
 
@@ -763,7 +996,8 @@ Resume from suspend (other than power-off) always requires a new POST. A user op
    that output, `or = index of the lowest set bit of the OR mask`, and the SOR link. The interpreter's link test (bit 29 address
    modifier, InitOpcodes section 1) expects the link mask (1 = A, 2 = B), as the display code passes it; the reference's devinit
    instead passes `1 if the link mask is 2 else 0`, so in this run the bit-29 modifier never adds 0x80 and a link-A output
-   reports "script needs OR link" (probable reference bug; a driver should pass the link mask).
+   reports "script needs OR link". The devinit specification defines the bit-29 input as the sublink index of the output (link B
+   adds 0x80), so this is a nouveau bug: pass the link mask, as the display code does.
 5. On unload: restore the saved VGA owner (pre-NV50) and lock the CRTC registers again (0x99 to CR1F / CR3F).
 
 The NV11 VGA owner is not a plain CR44 read: if 0x001084 bit 28 is set the heads are tied (owner 4); otherwise, with
@@ -807,19 +1041,64 @@ bookkeeping (last script run, "init" done) when the board was not posted.
 
 ### BMP-era memory initialisation (NV04 - NV2x)
 
-Run by COMPUTE_MEM (0x63) or by CONFIGURE_MEM (0x66) on very old images:
+Run by COMPUTE_MEM (0x63) or by CONFIGURE_MEM (0x66) on very old images. All probes write and read 32-bit words through the
+framebuffer aperture (BAR1), with write-combining flushed after each write. "readback(off, v)" = write `v` at `off` and report
+whether reading `off` returns `v`. Registers: PFB_BOOT_0 0x100000 (bits 1:0 amount: 0 = 32 MiB, 1 = 4, 2 = 8, 3 = 16; bit 2 =
+128-bit bus; bits 5,3 type (mask 0x28): 0x00 SGRAM 8 Mbit, 0x08 SGRAM 16 Mbit, 0x10 SGRAM 16 Mbit 4-bank, 0x18 SDRAM 16 Mbit,
+0x20 SDRAM 64 Mbit, 0x28 SDRAM 64 Mbit x16; bit 8 UMA enable; bits 15:12 UMA size), PFB_DEBUG_0 0x100080 (bit 4 refresh off),
+CFG0 0x100200 (bit 29 scrambler enable), CFG1 0x100204, scrambler words 0x100400 + 4 i (i = 0 - 7), REFCTRL 0x100210 (bit 31
+valid). Which sequence a chip uses (nouveau's devinit per chipset):
 
-- NV04: screen off (SR01 bit 5); refresh off (0x100080 bit 4); probe sizes by writing 0xdeadbeef patterns at framebuffer
-  offsets and reading them back; set the PFB_BOOT_0 (0x100000) amount (bits 1:0: 0 = 32 MiB, 1 = 4, 2 = 8, 3 = 16), width (bit
-  4) and type fields.
-- NV05: the memory init table (BMP) entry at `2 x strap` gives the configuration; the scrambler words at table +0x10 go to
-  0x100400 + 4 i; CFG0 0x100200 bit 29; CFG1 0x100204.
-- NV10 - NV1A: REFCTRL 0x100210 = bit 31; probe the bus width by trying CFG0 (0x100200) width bits 0x30 = 0x10, 0x00, 0x20; the
-  amount is read back from 0x10020c.
-- NV20 - NV2x: CFG0 mask 0x300 (chipsets 0x25 and later) or 0x900.
-- PFB_BOOT_0 constants: type field (mask 0x28) values 0, 8, 0x10, 0x18, 0x20, 0x28; UMA enable 0x100; UMA size 0xf000 (IGPs).
+| Chips | Sequence |
+|---|---|
+| NV04 | NV04 |
+| NV05 | NV05 |
+| NV10, NV11, NV15, NV17, NV18, NV34 | NV10 |
+| NV20, NV25, NV28, NV2A, NV30, NV31, NV35, NV36 | NV20 |
+| NV1A, NV1F (IGPs), NV40 family | none (COMPUTE_MEM does nothing) |
 
-The detailed register sequences are in [NV30NV40.md](NV30NV40.md) (and the NV04-era chips are out of scope for 3D).
+**NV04.** `p = 0xdeadbeef`.
+
+1. Screen off: SR01 |= 0x20. Refresh off: PFB_DEBUG_0 |= 0x10.
+2. PFB_BOOT_0 = 0x0b (16 MiB, 128-bit, SGRAM 16 Mbit; the whole register is replaced). Write `p` to offsets 0, 4, 8, 0xc; write `p + 1` to 0x400000.
+3. If offset 0 now reads `p + 1` (the 4 MiB write wrapped): type = SDRAM 16 Mbit (0x18), refresh on, write `p` to 0 - 0xc again;
+   if the low 16 bits at 0xc differ from those of `p`, clear the 128-bit bit and set the amount to 8 MiB.
+4. Else, if the high 16 bits at 0xc differ from those of `p`: clear the 128-bit bit and set the amount to 4 MiB.
+5. Else, if offset 0 does not read `p`: amount = 8 MiB if readback(0x800000, p) succeeds, else 4 MiB; type = SGRAM 8 Mbit.
+6. Else, if readback(0x800000, p) fails: amount = 8 MiB.
+7. Refresh on (clear PFB_DEBUG_0 bit 4); screen on (SR01 &= ~0x20).
+
+**NV05.** `strap = (R[0x101000] >> 2) & 0xf`. With the BMP memory init table (BMP +24): `cfg0 = rom8(table + 2 strap)`,
+`cfg1 = rom8(table + 2 strap + 1)`; without it, from the built-in table indexed by strap (strap 0 - 7: {0x24, 0}, {0x28, 0},
+{0x24, 1}, {0x1f, 0}, {0x0f, 0}, {0x17, 0}, {0x06, 0}, {0, 0}).
+
+1. Screen off (SR01 |= 0x20). If PFB_BOOT_0 bit 8 (UMA) is set, go to step 7.
+2. Refresh on (PFB_DEBUG_0 &= ~0x10).
+3. With the table: write the eight u32 at table + 0x10 to 0x100400 - 0x10041c.
+4. PFB_BOOT_0 bits 5:0 = `cfg0`. If `cfg1` bit 7: CFG0 |= bit 29. CFG1 = (CFG1 & ~0x700001) | ((cfg1 & 1) << 20), then CFG1
+   |= 1.
+5. Width: write `p` (0xdeadbeef) to 0 - 0xc; if 0xc does not read `p`, clear the 128-bit bit.
+6. Amount (`v` = amount field now): if `v` is 32 MiB and either readback(0x1000000, p + 1) or readback(0, p + 2) fails, set
+   16 MiB; if `v` is 16 MiB and readback(0x800000, p + 3) fails, set 8 MiB (each test increments `p` first, so the values are
+   p + 1, p + 2, ... in the order the tests run); then if readback(0x400000, next p) fails, set 4 MiB.
+7. Screen on (SR01 &= ~0x20). Refresh stays on.
+
+**NV10.** Widths tried (CFG0 bits 5:4): 0x10, 0x00 and, on NV17, NV18 and NV34 (chipset 0x17 and later), also 0x20.
+
+1. REFCTRL = 0x80000000.
+2. For each width: CFG0 bits 5:4 = width; up to four times: write 0 to offset 0x1c four times, write `p` (0xdeadbeef) to 0x1c
+   and 0 to 0x3c; if 0x1c reads `p`, keep this width and stop. If none matches, the last width stays.
+3. `p <<= 1` (0xbd5b7dde). Up to four times: `off = R[0x10020c] - 1 MiB`; write `p` at `off` and 0 at 0; read offset 0 four
+   times; if `off` reads `p`, done.
+4. If no attempt matched, a memory chip is missing: clear CFG0 bit 12 (use only the lower half of the address space).
+
+**NV20.** `mask = 0x300` on chipset 0x25 and later, else 0x900.
+
+1. REFCTRL = 0x80000000; CFG0 |= `mask` (full addressing).
+2. `amount = R[0x10020c]`; for `off = amount` down to above 32 MiB in 32 MiB steps: write the value `off` at offset `off - 4`.
+3. If the word at `amount - 4` does not read back as `amount`, clear the `mask` bits of CFG0 (upper half missing).
+
+NV30-family specifics (CFG0 layout, which bits the mask selects) are in [NV30NV40.md](NV30NV40.md) section 7.
 
 ## 8. Firmware
 
@@ -837,9 +1116,12 @@ header length + i x entry length): `+0 type u8` (nova calls it the application i
 |---|---|
 | 0x01 | PRE_OS (fan control before the driver) |
 | 0x04 | DEVINIT |
-| 0x05 | firmware security licence (nova) (unverified use) |
-| 0x45 | FWSEC, debug-signed (defined by nova, never selected) |
-| 0x85 | FWSEC, production-signed (the only FWSEC entry both reference drivers use) |
+| 0x05 | FIRMWARE_SEC_LIC: open RM accepts it as an FWSEC image in every mode (it takes the first entry that is 0x05, or 0x45 / 0x85 as below) |
+| 0x45 | FWSEC, debug-signed: open RM uses it when the GPU's debug fuse says debug mode (below) |
+| 0x85 | FWSEC, production-signed: used on production-fused GPUs (the only FWSEC entry nouveau and nova use) |
+
+Open RM's falcon ucode table header (version 1) is 6 bytes: `+0 version`, `+1 header size`, `+2 entry size`, `+3 entry count`,
+`+4 descriptor version`, `+5 descriptor size`; entries are `{app id u8, target id u8, descriptor pointer u32}` as above.
 
 Application descriptor for PRE_OS and DEVINIT (`d` = descriptor address). The program bytes start at `d + 0x30`:
 
@@ -875,21 +1157,28 @@ This is the same 'p' table as above, located without the relocation helper:
 2. Table header: `+0 version`, `+1 header length`, `+2 entry length`, `+3 entry count`. Entries: `+0 application id u8`,
    `+1 target id u8`, `+2 data u32`; the table must fit in the section.
 3. For FWSEC, take the first entry with application id 0x85 (production); the ucode descriptor is at `entry data - PC-AT image
-   length` within the FWSEC section. Both reference drivers use 0x85 only; when a debug-fused part would need 0x45 is not stated
-   (unverified).
+   length` within the FWSEC section. Nouveau and nova use 0x85 only. Open RM chooses: 0x05 always qualifies; 0x45 when the GPU is
+   in debug mode; else 0x85. Debug mode is fuse `NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS` bit 0 = 0: register 0x02174c on TU10x and
+   0x82074c on GA100 and later (open RM `dev_fuse.h`). A production board reads 1 there and needs 0x85.
 
 ### FWSEC ucode descriptor
 
-The first u32 ("Hdr"): bit 0 must be 1 (valid), bits 15:8 = version (2 or 3), bits 31:16 = descriptor size in bytes. The ucode
-image (IMEM part followed by DMEM part, `IMEMLoadSize + DMEMLoadSize` bytes) starts at `descriptor + descriptor size`.
+The first u32 ("Hdr"): bit 0 must be 1 (version field valid), bit 1 reserved, bit 2 = image encrypted, bits 7:3 reserved, bits
+15:8 = version (2 or 3; open RM also defines 1, which GSP-RM does not use, and 4), bits 31:16 = descriptor size in bytes (open
+RM). The ucode image (IMEM part followed by DMEM part, `IMEMLoadSize + DMEMLoadSize` bytes) starts at `descriptor + descriptor
+size`.
 
 Version 2 (all u32): Hdr, StoredSize, UncompressedSize, VirtualEntry, InterfaceOffset, IMEMPhysBase, IMEMLoadSize, IMEMVirtBase,
 IMEMSecBase, IMEMSecSize, DMEMOffset, DMEMPhysBase, DMEMLoadSize, alternate IMEM load size, alternate DMEM load size (60 bytes).
 Loading: non-secure IMEM = image bytes 0 .. `IMEMLoadSize - IMEMSecSize` to IMEM `IMEMPhysBase`; secure IMEM = `IMEMSecSize` bytes
 to IMEM `IMEMSecBase` (nouveau takes them from image offset 0 as well); DMEM = `DMEMLoadSize` bytes from image offset `DMEMOffset`
 to DMEM `DMEMPhysBase`. A generic falcon bootloader (the "acr/bl" firmware file: its descriptor's start tag x 256 is the boot
-address) loads and starts it. The DMEM image offset used for the interface table is `DMEMOffset` (nouveau) where nova uses
-`IMEMLoadSize`; the two agree when the DMEM part follows the IMEM part directly (unverified for v2 images in general).
+address) loads and starts it. Open RM loads version 2 the same way: the non-secure IMEM part is `IMEMLoadSize - IMEMSecSize`
+bytes at `IMEMPhysBase`; the secure part (its size rounded up to 256) goes to `IMEMSecBase - IMEMVirtBase + IMEMPhysBase`; the
+entry point is `VirtualEntry`; the DMEM data is at image offset `DMEMOffset`, and the interface table offset is relative to that
+DMEM data. So the DMEM image offset for the interface table is `DMEMOffset`, as nouveau has it; nova's `IMEMLoadSize` gives the
+same result only when the DMEM part follows the IMEM part directly. Open RM for version 3: image size = `StoredSize` rounded up to
+256, DMEM data at image offset `IMEMLoadSize`, total signature bytes = descriptor size - 44.
 
 Version 3 (0x2c bytes):
 
@@ -935,8 +1224,9 @@ entry has id 4, fail:
 | init command (u32): the command to run |
 | feature flags, command mask 0, command mask 1, multi-target table |
 
-Commands: 0x15 = FRTS (set up the firmware runtime security region in VRAM), 0x19 = SB (secure boot; used by the reference to
-re-run the secure boot sequence).
+Commands: 0x15 = FRTS (set up the firmware runtime security region in VRAM), 0x19 = SB (secure boot). Open RM runs FWSEC-SB
+when the driver unloads, to put back the pre-OS applications (fan control and the like) that the GSP boot stopped. Open RM
+requires the interface table to have at least 2 entries.
 
 Patch the mapper's init command, then fill the command-in buffer (DMEM-image offset `command-in buffer offset`); the same
 read_vbios part is written for both commands, frts_region only for FRTS:
@@ -953,10 +1243,26 @@ After FWSEC halts: FRTS error = `read(0x001400 + 0x0e x 4) >> 16`, must be 0; SB
 The WPR2 bounds are then readable at 0x1fa824 / 0x1fa828 and must be non-zero. The region size and placement are given in
 [GspRm.md](GspRm.md).
 
+Open RM's arguments and checks (TU102 code, used up to Ada):
+
+| Command | Command-in buffer | Checks after the run |
+|---|---|---|
+| FRTS (0x15) | read_vbios (24 bytes, flags 2) followed by frts_region: size 0x100 pages of 4 KiB (1 MiB), media type 2 (framebuffer), address = FRTS offset >> 12 | scratch 0x0e bits 31:16 = 0; WPR2 upper bound non-zero; WPR2 lower bound == FRTS offset >> 12 |
+| SB (0x19) | read_vbios only, flags 2 | the PRIV level mask of secure scratch group 05 has read protection level 0 enabled; the GPU firmware boot progress reads "completed"; scratch 0x15 bits 15:0 = 0 |
+
+Images usually carry two type-0xE0 images; all drivers treat them as one concatenated section (section 6), and open RM uses only
+the first one's offset for relocation. GH100 and later boot through the FSP instead ([GspRm.md](GspRm.md) section 7.3); FWSEC is then not run by the driver.
+
 ### IFR and EFI
 
 The IFR header in the flash (section 6) is skipped by the PROM reader. The EFI image (type 0x03) is the UEFI driver and is not
 used.
+
+Open RM's image walk (TU102 code) adds: IFR version 3 directories of version 3 or 4 (the "RFRD" directory at flash status offset +
+4096, option ROM offset at directory +8, which must be 4-byte aligned); NPDE revisions 0x10 and 0x11; an image whose NPDE length
+does not reach the "last image" byte and whose sub-image length is below the image length is not the last; and the expansion-ROM
+offset used for pointers = offset of the first type-0xE0 image - size of the first type-0x00 image (the same relocation as
+section 6).
 
 ## 9. Memory management
 
@@ -981,13 +1287,27 @@ The table header's sub-entry length (+4) is the length of each output entry's he
 |---|---|---|
 | +0x00 | u16 | type, compared with `hasht` |
 | +0x02 | u16 | mask, tested against `hashm`: bits 3:0 OR mask, bits 7:6 link, bits 11:8 heads |
-| +0x04 | u8 | unknown |
+| +0x04 | u8 | flags (display tables specification): bit 1 = driver skip, bit 2 = manual power control; others reserved |
 | +0x05 | u8 | number of output configurations |
-| +0x06 | u16 | script 0 (run once after POST) |
-| +0x08 | u16 | script 1 (output going off: supervisor 1.0) |
-| +0x0a | u16 | script 2 (supervisor 2.0) (only if the header is at least 0x0c) |
+| +0x06 | u16 | script 0 (InitScript: run once at boot) |
+| +0x08 | u16 | script 1 (OffINT1Script: output going off, supervisor 1) |
+| +0x0a | u16 | script 2 (OffINT2Script: supervisor 2) (only if the header is at least 0x0c) |
 
 Table version 0x20: OR 0x00c0 into the mask (its outputs match any link).
+
+From NVIDIA's display tables specification (BIT 'U' and 'd' document): the table header is `+0 version` (0x20, 0x21, 0x22 =
+versions 2.0 - 2.2), `+1 header size` (5), `+2 entry size` (2), `+3 entry count`, `+4 target size` (the output-entry header size;
+the structure it describes is 12 bytes, although the specification's sample header shows 14, so read the field rather than
+assume either); a null entry pointer is allowed. The output entry's first 4 bytes (`type` and `mask` above) form a u32 key built from DCB fields
+(the same split nouveau uses for `type` and `mask`): bits 3:0 type, 5:4 location, 15:8 external encoder type (only when the location is "on board"), 19:16 output resource mask (DCB
+4.1 boards: pad macro mask), bits 25:24 (2.0) or 27:24 (2.1, 2.2) head mask, and from 2.1 bits 23:22 the sublink mask (2.2: pad
+links). A key matches a DCB entry when type, location and encoder type are equal, and the key's head, OR and sublink masks each
+share a bit with the entry's (for the head: with the head being driven). Nouveau's test `(entry_mask & hashm) == hashm` is the
+same during a mode set, where `hashm` has one bit per field, but at POST it passes the DCB entry's whole head and link masks and so
+demands every head and link of the entry; follow the specification (any shared bit) there. Flags: "driver skip" asks a driver not to use the entry (the VBIOS may still), and "manual power
+control" marks devices (typically external PIOR encoders) that need a running pixel clock while they are talked to over I2C.
+Configuration flags (+1 of each 6-byte configuration) are defined for flat panels only: bit 0 = dual link, bit 1 = 24 bpp (LVDS;
+0 for TMDS).
 
 Output configurations (6 bytes each, after the output entry header):
 
@@ -1013,8 +1333,12 @@ protocol is bits 11:8 of the SOR control register (bits 1:0 or the low bits = he
 Values: 0 LVDS, 1 TMDS single link A, 2 TMDS single link B, 5 TMDS dual link, and (G94 and later) 8 DP link A, 9 DP link B.
 
 Clock-compare list: 4-byte entries `{u16 pixel clock in 10 kHz units, u16 script}` in descending clock order; take the first
-entry with `kHz / 10 >= entry clock` and run its script. The list has no length, so it must end with a clock of 0, which
-always matches (inferred from the walk; bound the walk by the image size anyway).
+entry with `kHz / 10 >= entry clock` and run its script (nouveau's test; the display tables specification asks for the first entry
+whose clock is strictly below the SOR clock, so the two differ only when the SOR clock equals an entry's clock exactly, where the
+specification picks the next, lower entry). The display tables specification fixes the terminator: the last entry
+always has clock 0, so a match is always found; a list with no frequency dependence has just that one entry. A null list pointer
+or a null script pointer means "run nothing". The clock compared is the SOR clock, which equals the pixel clock except for
+dual-link DVI, HDMI deep colour and pixel repetition. (Bound the walk by the image size anyway.)
 
 Script use during a mode set (EVO supervisor interrupts, see [DisplayEvo.md](DisplayEvo.md)):
 
@@ -1030,14 +1354,25 @@ Script use during a mode set (EVO supervisor interrupts, see [DisplayEvo.md](Dis
 ### DisplayPort table, BIT 'd'
 
 Versions 0x20, 0x21, 0x30, 0x40, 0x41, 0x42. Header: `+1 header length`, `+2 entry length`, `+3 entry count`. Entries are u16
-pointers to output entries. Version 2x/0x30 header: `+4` output-entry header length, `+5` output-entry length, and the output
+pointers to output entries.
+
+Display tables specification, versions 4.1 (0x41) and 4.2 (0x42, Pascal and later): header `+4 target size` (19), `+5` number of
+level tables (2 or 3 for 4.2), `+6` level entry size (4 for 4.1, 3 for 4.2), `+7` level entries per table (40 for 4.1, 10 for
+4.2), `+8 flags`: bit 0 force single-stream, bit 1 force multi-stream, bit 2 MST enabled, bit 3 stream cloning enabled, bit 4
+post-cursor-2 disabled (4.1 only). Version 4.2 adds two u16 fields, the regular voltage swing (link rates below HBR3) and the low
+voltage swing (HBR3), each bits 7:0 DRVI (driver current), 11:8 DRVZ (driver impedance), 15:12 CMH (common-mode voltage); the
+specification still gives the header size as 9, so look for them only when the header length says they are there. Output entry
+(19 bytes): `+0` u32 key (as the IED key), `+4` flags (bit 0 SPPLL0, bit 1 SPPLL1, bits 3:2 reserved for more SPPLLs, bit 4 default
+colour depth 18 bpp instead of 24), `+5` before link training, `+7` after link training, `+9` link-rate list, `+0x0b` enable
+spread, `+0x0d` disable spread, `+0x0f` disable link training (undoes "before link training"), `+0x11` level table index, `+0x12`
+reserved ("HBR2 minimum VDT index"). Version 2x/0x30 header: `+4` output-entry header length, `+5` output-entry length, and the output
 entry's level count at its +4.
 
 Output entry:
 
 | Field | v0x20 - 0x30 | v0x40 - 0x42 |
 |---|---|---|
-| type (u16) / mask (u16), matched like the IED table | +0 / +2 (v0x20: mask |= 0x00c0) | +0 / +2 |
+| type (u16) / mask (u16), matched like the IED table | +0 / +2 (v0x20: mask `\|= 0x00c0`) | +0 / +2 |
 | flags | +5 | +4 |
 | script 0: before link training | +6 | +5 |
 | script 1: after link training | +8 | +7 |
@@ -1056,8 +1391,10 @@ header byte +8 bit 2 = the board supports DP multi-stream (MST).
 Link-compare list (entries in descending rate order): version below 0x30: entries `{u16 link rate in 10 kHz units (compare with
 bw code x 2700), u16 script}`; version 0x30 and later: `{u8 bw code (0x06, 0x0a, 0x14, 0x1e), u16 script}`. Skip entries while
 the configured link rate is below the entry's rate; run the script of the first entry whose rate is at or below the configured
-rate, after choosing the link configuration and before programming the source for training. The list has no terminator of its
-own: the last entry must have rate 0 (inferred; bound the walk by the image).
+rate, after choosing the link configuration and before programming the source for training. The display tables specification
+shows the list as one 3-byte entry per supported link rate, highest first, ending with 1.62 Gb/s (0x06): three entries on Kepler
+and Maxwell, four (adding 8.1 Gb/s) from GP100. There is no rate-0 terminator. The walk still ends because every configured rate is
+at least 1.62 Gb/s; bound it by the number of DP link rates (4) and the image size.
 
 Order of the DP scripts around link training (each run with the output, `or` = SOR index, `link` = link mask, no head):
 
@@ -1081,6 +1418,12 @@ length x entry count`; table header byte +6 = level entry length, +5 x +7 = coun
 | 0x30, 0x40, 0x41 | +0 post-cursor, +1 drive current, +2 pre-emphasis, +3 TX power-up |
 | 0x42 | +0 drive current, +1 pre-emphasis, +2 TX power-up |
 
+The display tables specification prints one default level table per version. Version 4.1 (index order post-cursor-2, swing,
+pre-emphasis; the 10 (swing, pre-emphasis) pairs repeat for post-cursor-2 levels 0 - 3 with post-cursor value 0): drive current /
+pre-emphasis / TX power-up = 0x11/0x00/2, 0x15/0x04/2, 0x1a/0x08/4, 0x22/0x11/4, 0x1a/0x00/4, 0x20/0x06/4, 0x27/0x0d/4,
+0x22/0x00/4, 0x2b/0x11/4, 0x33/0x00/4 for (vs, pe) = (0,0), (0,1), (0,2), (0,3), (1,0), (1,1), (1,2), (2,0), (2,1), (3,0). Version
+4.2 uses the same ten triples without the post-cursor byte. Boards may carry other values; use the table in the image.
+
 Index (version 0x30 and later): `pc x 10 + vsoff[vs] + pe` with `vsoff = {0, 4, 7, 9}` (only the 10 legal (vs, pe) pairs with
 vs + pe <= 3) and `pc` the post-cursor-2 level, plus `selector x 40` when the version is 0x40/0x41 and the DP table header byte +4
 (the output-entry header length) is 0x12 or more, or `selector x 10` for version 0x42; `selector` is the output entry's byte
@@ -1102,7 +1445,8 @@ DAC test value from 'i' (the second entry is not used). Used by the NV04-style D
 
 Location: BIT 'C' (v1: u16 at +8; v2: u32 at +0); or, on BMP 5.24 and later, the u16 at BMP +142. Header: `+0 version`, `+1 header
 length`, `+2 entry length`, `+3 entry count`. For the BMP pointer the reference reads only the version byte and assumes header
-length 1, one entry of 0x18 bytes (unverified for all BMP images).
+length 1, one entry of 0x18 bytes. envytools' table printer reads versions 0x10 and 0x11 the same way (header 1, one 0x18-byte
+record).
 
 Finding the entry for a PLL:
 
@@ -1122,7 +1466,11 @@ Fixed type -> register maps (versions below 0x30):
 | NV50 | core 0x4028, shader 0x4020, 0x03 -> 0x4000, memory 0x4008, 0x40 -> 0xe810, 0x41 -> 0xe818, 0x42 -> 0xe824, VPLL0 0x614100, VPLL1 0x614900 |
 | G84 - G98, MCP77/79 (0x84 - 0xa0, 0xaa, 0xac) | core 0x4028, shader 0x4020, memory 0x4008, video decoder 0x4030, 0x41 -> 0xe818, VPLL0 0x614100, VPLL1 0x614900 |
 
-Types: 0x01 core, 0x02 shader, 0x03 (unknown), 0x04 memory, 0x05 video decoder, 0x40 - 0x42 (unknown), 0x80 - 0x83 VPLL0 - VPLL3.
+Types: 0x01 core, 0x02 shader, 0x03 NVIO PLL (register 0x4000), 0x04 memory, 0x05 video decoder, 0x40 ZPLL (0xe810), 0x41 RPLL1
+(0xe818), 0x42 RPLL2 (0xe824 on G80 and GT200, 0xe840 on G94 - G98; envytools `pnvio.xml`), 0x80 - 0x83 VPLL0 - VPLL3. The names of 0x03 and 0x40 -
+0x42 come from envytools (`rnndb/io/pnvio.xml`, `rnndb/pm/g80_pclock.xml`), which names the registers nouveau's map assigns to them;
+nouveau calls them PLL_UNK03 and PLL_UNK40 - 42. The devinit specification adds that PLL IDs from 0x80 come in groups of 16 sharing
+one set of limits.
 
 Limits by version (offsets from the entry, or from the pointed-to block; frequencies in kHz after the stated scaling):
 
@@ -1145,9 +1493,17 @@ Limits by version (offsets from the entry, or from the pointed-to block; frequen
 | | +9/+11 | input min/max (u16 x 1000) |
 | | +13/+14, +15/+16, +17/+18 | M min/max, N min/max, P min/max |
 
+envytools (`nvbios/nvbios.c`) reads the version 0x20/0x21 input-frequency words in a different order: +12/+14 as VCO1 input
+minimum/maximum and +16/+18 as VCO2 input minimum/maximum (nouveau: +12 VCO1 min, +14 VCO2 min, +16 VCO1 max, +18 VCO2 max), and
+it also names +28 "minimum log2 P" (+24 in the version 0x30 block, with +26 unnamed). No NVIDIA document gives this layout (the
+devinit specification points to an unpublished "Core 6 Design Specification" for the PLL table); mainline follows its own
+order, and the disagreement is listed under Open gaps.
+
 Fix-ups after parsing:
 
-- Reference clock 0 means the crystal frequency (from the straps; see the per-generation documents).
+- Reference clock 0 means the crystal frequency (from the straps; see the per-generation documents). envytools decodes it from
+  0x101000 bits 22 and 6: neither set 13.5 MHz, bit 6 only 14.318 MHz, bit 22 only 27 MHz, both 25 MHz. Version 0x40 entries
+  also carry an alternate reference clock at +7 (envytools) next to the reference clock at +9.
 - C51 (VBIOS chip byte 0x51) VPLLs: if `SEL_CLK` 0x680524 has bit 5 (0x20, for VPLL0 0x680508) or bit 7 (0x80, for VPLL1
   0x680520) set, the reference clock is 200 MHz when CR27 is below 0xa3, else 25 MHz.
 - If VCO1 max is still 0 (no table, or an empty one as on some NV18 boards): VCO1 range from BMP +67 (max) / +71 (min), or
@@ -1202,14 +1558,14 @@ input max, M min)`, `hM = min((ref + input min) / input min, M max)`, `lM = min(
 | NV04 - NV4x | single-stage | NV04 `setPLL_single`: register = M bits 7:0, N bits 15:8, P bits 18:16 (see [NV30NV40.md](NV30NV40.md)) |
 | NV04 - NV4x | two-stage, "high" registers (0x680500 ...) | 0x680580 single-stage select bits, 0xc040 power masks, 0x001584 power control; full sequence in [NV30NV40.md](NV30NV40.md) |
 | NV40 family | two-stage "low" registers (0x4000, 0x4020) | 0x4020 / 0x4038 / 0x4600 sequence ([NV30NV40.md](NV30NV40.md)) |
-| NV50 - G98 | VPLL (0x614100 / 0x614900) | `R[reg] = 0x10000611`; `R[reg+4] = (R & ~0x00ff00ff) | M1 << 16 | N1`; `R[reg+8] = (R & ~0x7fff00ff) | P << 28 | M2 << 16 | N2` |
-| NV50 - G98 | memory (0x4008) | `R[reg] = (R & ~0x01ff0000) | P << 22 | bias << 19 | P << 16`; `R[reg+4] = N1 << 8 | M1` |
-| NV50 - G98 | others | `R[reg] = (R & ~0x00070000) | P << 16`; `R[reg+4] = N << 8 | M` |
-| GT215 - GT21x | VPLL | `R[reg] = 0x50000610`; `R[reg+4] = (R & ~0x003fffff) | P << 16 | M << 8 | N`; `R[reg+8] = fN` |
-| GF100 - GP10x | VPLL | `R[reg+0x0c] |= 0x100`; `R[reg+4] = P << 16 | N << 8 | M`; `R[reg+0x10] = fN << 16` |
-| GV100 | VPLL head h | `R[0x00ef10 + 0x40 h] = fN << 16`; `R[0x00ef04 + 0x40 h] = P << 16 | N << 8 | M` |
+| NV50 - G98 | VPLL (0x614100 / 0x614900) | `R[reg] = 0x10000611`; `R[reg+4] = (R & ~0x00ff00ff) \| M1 << 16 \| N1`; `R[reg+8] = (R & ~0x7fff00ff) \| P << 28 \| M2 << 16 \| N2` |
+| NV50 - G98 | memory (0x4008) | `R[reg] = (R & ~0x01ff0000) \| P << 22 \| bias << 19 \| P << 16`; `R[reg+4] = N1 << 8 \| M1` |
+| NV50 - G98 | others | `R[reg] = (R & ~0x00070000) \| P << 16`; `R[reg+4] = N << 8 \| M` |
+| GT215 - GT21x | VPLL | `R[reg] = 0x50000610`; `R[reg+4] = (R & ~0x003fffff) \| P << 16 \| M << 8 \| N`; `R[reg+8] = fN` |
+| GF100 - GP10x | VPLL | `R[reg+0x0c] \|= 0x100`; `R[reg+4] = P << 16 \| N << 8 \| M`; `R[reg+0x10] = fN << 16` |
+| GV100 | VPLL head h | `R[0x00ef10 + 0x40 h] = fN << 16`; `R[0x00ef04 + 0x40 h] = P << 16 \| N << 8 \| M` |
 | TU102 | VPLL head h | as GV100, then `R[0x00ef0c + 0x40 h] = 0x900`; `R[0x00ef00 + 0x40 h] = 0x02000014` |
-| GA100 and later | VPLL head h | `R[0x00ef00 + 0x40 h] = 0x02080004`; `R[0x00ef18 + 0x40 h] = N << 16 | fN`; `R[0x00ef04 + 0x40 h] = P << 16 | M`; `R[0x00e9c0 + 4 h] = 1` |
+| GA100 and later | VPLL head h | `R[0x00ef00 + 0x40 h] = 0x02080004`; `R[0x00ef18 + 0x40 h] = N << 16 \| fN`; `R[0x00ef04 + 0x40 h] = P << 16 \| M`; `R[0x00e9c0 + 4 h] = 1` |
 
 The NV50 "type" argument used by RAM_RESTRICT_PLL is a PLL limits type; the other script opcodes give a register address, which
 the driver looks up in the PLL limits table (entry with that register) to get the limits.
@@ -1276,7 +1632,7 @@ the head. Preserve bits 0x50000 of SEL_CLK (0x680524) across the script, and wri
 | Offset | Width | Field |
 |---|---|---|
 | +0 | u8 | version (0x11; others unsupported) |
-| +7, +9 | u16 | two script pointers, expected to be empty (first byte 0x71 DONE); the reference only warns when they are not and never runs them (their purpose is unknown) |
+| +7, +9 | u16 | two script pointers, expected to be empty (first byte 0x71 DONE); nouveau only warns when they are not and never runs them. No available source names them (the BIT specification only names the token "TMDS table pointers"). |
 | +11 | u16 | clock-compare table for output 0 |
 | +13 | u16 | clock-compare table for output 1 |
 
@@ -1287,7 +1643,9 @@ with BIT; first record with `pixel kHz >= clock x 10`; a clock of 0 ends the tab
 the output and head (selected through CR44), then bind the flat-panel output to the head as dual link when the pixel clock is
 165 MHz or more. Preserve bits 0x50000 (the PLL-to-head binding) of SEL_CLK (0x680524) across the script.
 
-TMDS 2.0 tables (NV50+) are not parsed by the reference (the IED table replaces them).
+TMDS 2.0 tables (NV50+) are not parsed by nouveau (the IED table replaces them). envytools (`nvbios/T.c`) knows their header
+only: version 0x11 or 0x20, `+1 header length`, `+2 entry length`, `+3 entry count`, entries at `table + header length`; it dumps
+the entries as bytes.
 
 ### No DCB (or an unusable one)
 
@@ -1372,7 +1730,7 @@ GPU firmware waited for again (TU102+).
 | MXM boards (DCB 4.0/4.1) | Sanitise the DCB with the SIS (section 6, MXM). |
 | ACPI `_ROM` that rejects reads over 4 KiB | Use the slow (4 KiB) variant. |
 | Some ACPI `_DSM` MXM implementations | Pass the exact MXM revision, not 0 ("highest"). |
-| Possible reference bugs | INIT_ZM_REG_INDIRECT target register; the XPIO parser never returns a table (see Open gaps). |
+| Nouveau deviations from the NVIDIA specifications | INIT_MACRO ignores the macro index table; INIT_CONDITION_TIME timing; I2C_CONDITION address; IED script 0 link; DCB type mask; vpstate base clock index; the XPIO parser never returns a table (sections 6, 7, 12 and the companions). |
 
 ## 17. Kernel-to-user interface
 
@@ -1403,36 +1761,105 @@ the kernel driver into a validated, bounds-checked structure, and only derived v
 
 ## 19. Open gaps
 
-- Nothing in this document has been checked against hardware; all of it comes from the Linux nouveau and nova-core sources.
-- Mesa contains no VBIOS code, so there was no second source to cross-check.
-- DCB versions above 4.1 and CCB versions 4.2 and later are not described (the reference rejects them); boards with them (if any)
-  are unsupported.
-- XPIO tables: layout only; the reference parser returns no table, so their use is unknown.
-- PLL types 0x03 and 0x40 - 0x42 are unidentified; the BMP 5.24+ PLL table shape (header 1, one 0x18-byte entry) is the
-  reference's assumption (unverified).
-- PRAMIN fall-back address `(0x001700 << 16) + 0xf0000` when the VGA window address is 0 is inherited from older drivers
-  (unverified).
-- The full NV04 - NV4x PLL register sequences (single/double, high/low registers) and the NV04 - NV2x memory sizing sequences are
-  summarised here and given in NV30NV40.md, not in full.
-- IED output entry byte +4, the bit meanings of the BIT 'x' module and configuration flag bytes (+1/+2), connector "DI"/"SR"
-  fields, the init table's function and macro-index tables, and the TMDS table's two empty scripts are not understood.
-- The physical meaning of the GPIO "direction" log bit on NV10 - NV4x (written unchanged there, inverted from NV50) is unverified.
-- FWSEC descriptor version 2: nouveau and nova disagree on where the DMEM part starts when looking for the interface table
-  (`DMEMOffset` versus `IMEMLoadSize`); which is right for every v2 image is unverified. When a debug-fused part needs the
-  debug-signed FWSEC (application id 0x45) is not stated by either reference.
-- The devinit run of IED script 0 passes the link as 0/1 rather than as a link mask (section 7); the reference's behaviour for
-  link-dependent registers in that run is therefore probably wrong.
-- The kernel-mode DCB walker tests the whole byte 0 against the "unused" and "end" types while the older one masks bits 3:0
-  (section 6); the masked rule is assumed to be the intended one (unverified).
-- The DP link-compare and IED clock-compare lists are assumed to end with an entry of rate/clock 0 (inferred from the walk).
-- TMDS table version 2.0 (NV50+) is not parsed; the NV28 "pidt" panel-id table is not handled.
-- The FWSEC image's two partitions are not understood; the SB command's arguments are not documented; the GH100+ FSP boot path is
-  not covered; application type 0x05 is listed by nova without a known use.
-- The NV17 HWSQ meaning of the words written to 0x001304/0x001400 is not documented.
-- Many rammap, ramcfg and timing fields are unnamed (companion file); power budget units are assumed to be microwatts; the vmap
-  and P0260 details listed as unverified in the companion.
-- Probable reference bugs, flagged where they occur: INIT_ZM_REG_INDIRECT (0x5a) writes to the pointer instead of the register;
-  INIT_INDEX_IO and INIT_IO read byte operands with 16-bit reads (harmless); I2C_IF uses its address byte unshifted and truncates a
-  failed read's error code to a byte; a non-indexed VGA port access from a head-less script uses head -1 before NV50.
-- CONDITION_TIME caps its wait at 100 polls (2 s) regardless of the retry count (reference behaviour; intent unverified).
+Each entry says what is unknown, where it was looked for, and what would settle it. Sources searched for every entry: Linux
+nouveau and nova-core, NVIDIA's `nvidia-open-gpu-doc` (BIT, DCB 4.x, devinit, display tables, memory clock and tweak, virtual
+P-state documents), NVIDIA's open kernel driver (open RM), envytools (`rnndb`, `docs`, `nvbios`), xf86-video-nouveau and
+xf86-video-nv.
+
+Each entry is tagged with its class: **[hardware test]** (a source documents the expected behaviour; only a run on hardware or a
+real VBIOS dump can confirm it; also listed under "Needs a hardware test"), **[no public source]** (nothing public answers it),
+**[not needed by a driver]** (a driver works without it; the reason is given), **[other document]** (covered by the named
+sibling document).
+
+- **PRAMIN fall-back** [hardware test]. When the VGA window register (0x619f04 / 0x625f04) is enabled but holds address 0,
+  nouveau reads the image at `(0x001700 << 16) + 0xf0000`. Only nouveau has this; envytools names the register ROM_WINDOW and
+  open RM names 0x625f04 the VGA workspace base, but neither says what address 0 means, and open RM never reads the ROM from VRAM.
+  A wrong guess only costs a failed score (section 6). Settle it by dumping, on an NV50 or later board whose 0x619f04 address
+  field is 0 after POST, 64 KiB at that address through PRAMIN and checking for 0xAA55 and a valid PCIR.
+- **DCB above 4.1, CCB above 4.1** [no public source]. The DCB specification ends at 4.1, open RM's NVSwitch ROM code knows only
+  0x41, nouveau rejects 0x42 and later. A driver that meets a higher version must treat the DCB as unusable. Reading the DCB
+  version byte (ROM 0x36 -> DCB +0) in VBIOS dumps of Ada, Hopper and Blackwell boards would show whether one exists.
+- **CCB without a 3.0 header** [hardware test] (DCB below 3.0): nouveau uses bus index 2 as both defaults; the DCB 1.x/2.x
+  specifications are not published. Settle it on an NV1x - NV3x board by checking which bus carries the TV encoder or external
+  TMDS transmitter that the scripts address with index 0x80/0x81.
+- **INIT_FUNCTION routines (0x35)** [no public source]. The devinit specification says only that the opcode calls VBIOS routine
+  `n` through the function table (init table +0x0c); the routines are x86 code in the PC-AT image and are not documented. A driver
+  must stop the script at this opcode.
+- **0x3c3 sequence** [hardware test] (InitOpcodes 0x69): nouveau's extra display reset around a VGA-enable write on NV50 and
+  later has no source explaining it; the devinit specification defines INIT_IO without it.
+- **Display-method opcode flags** [not needed by a driver] (0x1e, 0x2e, 0x95): the bit positions of the head/DAC/SOR/PIOR flags
+  in the method offset are not given (only "top nibble"). The devinit specification says these opcodes are never included in
+  scripts the driver sees, so a driver never has to execute them.
+- **Boot-script data buffer source** [no public source]: the devinit specification leaves the name of the BIT-referenced table
+  that pre-fills the boot scripts' data buffer open ("TBD"). Only the VBIOS and the PMU/GPU firmware run boot scripts with a data
+  buffer; on the chips where a driver runs the boot scripts itself (before GM20x) no image examined uses the data-buffer opcodes.
+- **INIT_NV_REG_ARRAY_REITERATE (0xaf)** [not needed by a driver]: the specification gives an `{addr, data}` array with
+  `reiterate` and `count` but not how addresses and data are split across passes. Its own audit lists only the PMU devinit engine
+  as implementing it, so it belongs to the boot scripts the PMU or the GPU firmware runs (GM20x and later), not to scripts a driver
+  interprets; a driver that meets it stops the script.
+- **TMDS table +7/+9 scripts and TMDS 2.0 entries** [not needed by a driver]: no source names the two script pointers at +7/+9,
+  and nouveau never runs them (it only checks that they are empty); TMDS 2.0 tables are on NV50 and later, where the IED table
+  (section 12) replaces them. envytools dumps their entries as raw bytes.
+- **NV25 - NV28 "pidt" panel-id table** [no public source]: named only in a nouveau comment; no tool parses it. Without it the
+  LVDS script index for EDID panels on these chips is 0 (section 12), which is what mainline does.
+- **Two FWSEC (type 0xE0) images** [not needed by a driver]: nova notes that it is not clear why the ROM has two; every driver,
+  open RM included, treats them as one concatenated section and finds what it needs through the 'p' table.
+- **PLL limits version 0x20/0x21 field order** [hardware test]: nouveau and envytools read the input-frequency words at +12 - +18
+  in different orders, and envytools names +28 as "minimum log2 P" (section 12). No NVIDIA document gives the table (the devinit
+  specification refers to an unpublished "Core 6 Design Specification"). Settle it by checking, on an NV3x/NV4x board, which
+  reading gives input ranges that contain the reference clock divided by the M values the VBIOS itself programs.
+- **Perf companion: names and units** (see [VideoBios.PerfTables.md](VideoBios.PerfTables.md)). [no public source]: the clock
+  domains nouveau calls "hubk01", "hubk06", "hubk07"; the M0203 header pointer at +5, the M0205 header frequency and the M0209
+  "v00_40" / "v02_40" flags; and the rammap, ramcfg and timing fields that neither nouveau nor NVIDIA's memory clock and memory
+  tweak specifications name (nouveau passes them to the registers as bit fields, which the companion records). NVIDIA publishes no
+  layout for the voltage, power-policy, M0205 or M0209 tables. [hardware test]: the unit of the version 0x50 voltage table PWM
+  frequency (nouveau assumes Hz) and of the power budget ("power policy") table (nouveau assumes uW); settle them on a board
+  whose PWM frequency and TDP are known (PWM measured with a scope; TDP from the board's specification).
+- **NV30 - NV4x PLL programming and NV30-family memory probing** [other document]: given in full in [NV30NV40.md](NV30NV40.md)
+  (section 7 "Memory probing on NV30-family POST"; section 15 "PLLs", "PLL coefficient algorithm" and "Writing a PLL"; section 12
+  "Pixel clock"); NV04 - NV2x memory sizing is in section
+  7 above. The single- and two-stage NV04-style PLL registers (0x680500 ...) that NV04 - NV2x share with NV3x are also
+  described there.
 - Sections 10 and 11 (command submission, rendering state) do not apply to the VBIOS and are omitted.
+
+Known nouveau deviations, each described where it occurs and to be done the specification's way: INIT_MACRO ignores the macro
+index table; CONDITION_TIME waits `timeout` seconds capped at 2 s instead of `timeout x 100` ms; I2C_CONDITION uses its address
+unshifted and truncates a failed read's error code; INIT_INDEX_IO and INIT_IO read byte operands with 16-bit reads (harmless); a
+non-indexed VGA port access from a head-less script uses head -1 before NV50; IED script 0 at devinit gets the link as 0/1; the
+nvkm DCB walker compares the whole byte 0 with the skip/end types; the sub-script condition flag is shared rather than saved and
+restored; the vpstate base clock is read from +0x0f instead of +0x11; GENERIC_CONDITION does not know id 6; the IED
+clock-compare walk takes an entry whose clock equals the SOR clock (the specification wants a strictly lower one); the IED match
+at POST demands every head and link of the DCB entry instead of any shared one.
+
+### Needs a hardware test
+
+Nothing in this document has been checked on hardware. The entries below are the ones where a source documents the expected
+behaviour but only hardware (or a real VBIOS dump) can confirm it:
+
+- **GPIO direction bit on NV10 - NV4x.** Expected (DCB specification): log bit 1 = 1 makes the pin an input. Nouveau writes the bit
+  unchanged into bit 1 of the line's field at 0x600818 / 0x60081c / 0x600850, which envytools names "output enable". Test: on an
+  NV17 - NV4x board, pick a GPIO entry with log bit 1 set (e.g. a hot-plug input), program it both ways and read the sense bit with
+  the pin driven externally; the setting under which the sense bit follows the external level is "input".
+- **Opcodes 0x34, 0x59 and 0x5a.** Expected (devinit specification): 0x34 has a 16-bit PLL register (`10 + 2n` bytes), 0x59 is
+  IO_RESTRICT_PROG_WM (`15 + 4n`), 0x5a is POLL_I2C (7 bytes). Nouveau and envytools read 0x34 with a 32-bit register, 0x59 as a
+  7-byte PLL_INDIRECT and 0x5a as ZM_REG_INDIRECT. Test: parse-only walks of VBIOS dumps from core3 - core6 era boards that contain
+  these opcodes, under each reading; the reading under which every script ends at DONE with plausible operands (valid I2C bus
+  indexes and 8-bit device addresses for POLL_I2C; ROM pointers inside the image for ZM_REG_INDIRECT) is the one the images use.
+- **CONDITION_TIME (POLL_NV) timeout.** Expected (devinit specification): `timeout x 100` ms. Test: run a script with a condition
+  that never becomes true under the x86 VBIOS (QEMU with the option ROM and MMIO tracing) and time the poll.
+- **0x3c3 sequence on NV50+.** Expected (devinit specification): INIT_IO only writes the port. Test: on an NV50 - GT21x board, run
+  the boot scripts with and without nouveau's extra sequence and compare whether VGA text output and the VPLLs come up.
+- **Virtual P-state base clock.** Expected (virtual P-state specification): base clock = entry named by header +0x11. Test: on a
+  GF11x - GM20x board compare the graphics clock of the entries named by +0x0f and +0x11 with the base clock the board is sold with.
+- **External GPIO expanders.** Expected (DCB specification): a pin on an XPIO expander behaves like an internal GPIO entry. Test:
+  on a board with an XPIO table, drive an expander pin by its function and observe the function (for example an HDMI/DVI mux).
+- **I2C device types 0x02 and 0x42.** The DCB specification and nouveau name different parts; reading the device's ID registers on
+  boards that list these types settles which part is fitted.
+- **FWSEC debug selection.** Expected (open RM): on a debug-fused part (fuse 0x02174c / 0x82074c bit 0 = 0) the 0x45 image must be
+  used. Test only on such a part; production boards read 1 there.
+- **PRAMIN fall-back address.** Expected (nouveau only): with the window enabled at address 0 the image is at
+  `(0x001700 << 16) + 0xf0000`. Test as described under Open gaps.
+- **CCB defaults below DCB 3.0.** Expected (nouveau): index 2 for both the primary and the secondary bus. Test as described under
+  Open gaps.
+- **PLL limits version 0x20/0x21 input-frequency order.** Two readings (nouveau, envytools); test as described under Open gaps.
+- **Voltage PWM frequency and power budget units.** Expected (nouveau): Hz and microwatts. Test as described under Open gaps.

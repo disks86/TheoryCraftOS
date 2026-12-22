@@ -14,10 +14,15 @@ Companion files (generated tables):
 
 - [Gen11IceLake.Registers.md](Gen11IceLake.Registers.md): GT, engine, interrupt, PCODE and OA registers with bit fields and forcewake
   domain.
+- [Gen11IceLake.RegisterAccess.md](Gen11IceLake.RegisterAccess.md): access type, size and reset value of every register and field
+  in Intel's published Ice Lake register reference (PRM Vol 2c).
 - [Gen11IceLake.Commands.md](Gen11IceLake.Commands.md): MI, 3D and GPGPU/media-pipeline commands, bit by bit (the blitter
-  XY_* commands are in section 11.8, since Mesa's database has none for Gen11).
+  XY_* commands are in [Gen11IceLake.Blitter.md](Gen11IceLake.Blitter.md), since Mesa's database has none for Gen11).
+- [Gen11IceLake.Blitter.md](Gen11IceLake.Blitter.md): blitter engine rules, BCS_SWCTRL, every XY_* opcode and the layouts drivers use.
 - [Gen11IceLake.Structures.md](Gen11IceLake.Structures.md): indirect state structures (surface, sampler, blend, ...) and enumerations.
 - [Gen11IceLake.VideoCommands.md](Gen11IceLake.VideoCommands.md): MFX, HCP, HuC, VDEnc, VEBOX and SFC commands.
+- [Gen11IceLake.Video.md](Gen11IceLake.Video.md): video programming: per-codec command order, HuC use, status registers, scratch
+  buffer sizes, row-store cache, two-VDBOX decode.
 - [Gen11IceLake.Display.md](Gen11IceLake.Display.md): combo PHY and MG PHY registers, voltage swing tables, DPLL tables.
 
 ## 1. Scope and identification
@@ -41,11 +46,16 @@ All devices are PCI display controllers, vendor 0x8086, at bus 0 device 2 functi
 | 0x8A5B | HD Graphics | GT1 | 1 x 4 x 8 | 6 | |
 | 0x8A5C | Iris Plus Graphics | GT1.5 | 1 x 6 x 8 | 6 | |
 | 0x8A5D | HD Graphics | GT1 | 1 x 4 x 8 | 6 | no display port F |
-| 0x8A70 | (kernel ID list only) | - | - | - | not known to Mesa (unverified what it is) |
+| 0x8A70 | HD Graphics (xf86-video-intel `src/intel_module.c`) | unknown | unknown | unknown | In the Linux and igt-gpu-tools Ice Lake ID lists (with port F) and in xf86-video-intel; absent from Mesa, mesa-amber and intel-media-driver, so no user-space driver claims it. Topology must come from the fuses (section 7.3); see Open gaps |
 | 0x8A71 | HD Graphics | GT0.5 | 1 x 1 x 8 (8 EUs) | 6 | |
 
 The EU counts in the table are the design maximum; the real topology is read from fuses (section 7.3). Every Ice Lake ID except
 0x8A51 and 0x8A5D has display port F.
+
+Intel's media driver (intel-media-driver `media_driver/linux/gen11/ddi/media_sysinfo_g11.cpp`) adds per-GT sizes that Mesa and Linux
+do not state: GT2 3072 KiB of L3 in 8 banks; GT1 (it uses the same entry for the IDs Mesa calls GT1.5) 2304 KiB in 6 banks with up to
+48 EUs; GT0.5 (0x8A71) 8 EUs and 6 banks; Elkhart/Jasper Lake 1280 KiB in 4 banks with up to 32 EUs (16 for 0x4555 and 0x4E55).
+It counts 7 hardware threads per EU.
 
 ### Elkhart Lake (EHL) and Jasper Lake (JSL), 10 nm Atom-class, PCH: Mule Creek Canyon (EHL), Jasper Point (JSL)
 
@@ -126,6 +136,26 @@ Mesa (commit 3a97c266, 27.0.0-devel), under `src/`:
 - `intel/common/intel_l3_config.c`, `intel_urb_config.c`, `intel_pixel_hash.h`: L3 partitioning, URB layout, pixel hashing.
 - `intel/isl/isl.c`, `isl_format.c`, `isl_surface_state.c`: surface layout rules and MOCS use.
 - `intel/blorp/blorp_genX_exec_brw.h`, `intel/compiler/brw/brw_shader.cpp`: workarounds in blits and generated code.
+
+Intel's published programmer's reference manuals (Ice Lake, revision 1.20 of January 2020; the documents are named in each place
+they are used):
+
+- "Volume 2c: Command Reference: Registers" (IHD-OS-ICLLP-Vol 2c-1.20, parts 1 and 2): access types, reset values, CTX_TIMESTAMP,
+  TIMESTAMP, RPM_CONFIG0, BCS_SWCTRL, CXT_SIZE, CXT_EL_OFFSET, DSSM; the source of
+  [Gen11IceLake.RegisterAccess.md](Gen11IceLake.RegisterAccess.md).
+- "Volume 8: Command Stream Programming" (IHD-OS-ICLLP-Vol 8-1.20): logical ring context format, context descriptor.
+- "Volume 10: Copy Engine" (IHD-OS-ICLLP-Vol 10-1.20): blitter.
+- Skylake "Volume 2a: Command Reference: Instructions" (IHD-OS-SKL-Vol 2a-05.16): blitter command layouts (the Ice Lake volume 2a
+  could not be read here; see [Gen11IceLake.Blitter.md](Gen11IceLake.Blitter.md) for why the Skylake layouts apply).
+- Lakefield "Volume 2a: Command Reference: Instructions" (IHD-OS-LKF-Vol 2a-5.21, May 2021): the command reference of the same Gen11
+  graphics IP; used for XY_FAST_COPY_BLT on Gen11 and the XY_FULL_MONO_PATTERN_BLT and XY_MONO_PAT_FIXED_BLT layouts.
+- "Intel 965 Express Chipset Family PRM, Volume 1: Graphics Core" (January 2008), BR00: the encoding of the chroma-key transparency
+  range mode, which no Gen9-Gen11 manual prints (Gen4 value, assumed to carry over; see the Blitter companion).
+
+Other open-source trees, each cited where used: Intel's media driver (`intel-media-driver`, Gen11 codec and video-processing code),
+igt-gpu-tools (`lib/intel_cmds_info.c`, `lib/intel_blt.c`, `tests/intel/gem_exec_balancer.c`, `gem_exec_fair.c`), mesa-amber (the
+classic i965 driver, `src/mesa/drivers/dri/i965/brw_blit.c`, `i965_pci_ids.h`), xf86-video-intel (`src/intel_module.c`,
+`src/sna/kgem_debug.c`).
 
 ## 3. Hardware overview
 
@@ -226,7 +256,7 @@ write `(1 << (n + 16)) | (1 << n)`, to clear it write `1 << (n + 16)`; bits whos
 | 0x0A8 | IMR | engine interrupt mask (not used with the Gen11 interrupt tree; leave at reset value) |
 | 0x0B0 / 0x0B4 / 0x0B8 | EIR / EMR / ESR | error identity (write 1 to clear) / error mask / error status; bit 0 instruction error |
 | 0x0C8 | R_PWR_CLK_STATE (render only) | slice/subslice/EU power gating request, section 15.4 |
-| 0x0D0 | RESET_CTL (masked) | bit 0 request reset, bit 1 ready for reset (read-only), bit 2 catastrophic error |
+| 0x0D0 | RESET_CTL (masked) | bit 0 request reset, bit 1 ready for reset (read-only), bit 2 catastrophic error (Linux; ICL PRM Vol 2c lists bits 0-1 only and leaves bit 2 reserved, section 15.5) |
 | 0x110, 0x140, 0x168 | BBSTATE, BBADDR low, high | current batch buffer state and address |
 | 0x1C0 | BB_PER_CTX_PTR | per-context batch pointer: bit 0 valid, bit 2 force |
 | 0x1C4 / 0x1C8 | INDIRECT_CTX / INDIRECT_CTX_OFFSET | indirect context batch: GGTT address with size in cachelines in bits 5:0; offset register holds the restore point shifted left by 6, default 0x1A on Gen11 |
@@ -485,7 +515,28 @@ The command streamer timestamps and the RPS interval registers count a clock der
 3. The frequency from steps 1-2 is the one the reference driver uses for the RPS evaluation intervals and thresholds (section 15.2)
    and for converting command streamer timestamps. Only the per-context run time counter (CTX_TIMESTAMP, context image) is
    converted with a fixed period of 1 s / 13 750 000 (72 ns after integer division) on Gen11, because that counter appears to run
-   from a different fixed clock. Mesa reports a timestamp frequency of 12 500 000 Hz (80 ns ticks) to applications. See Open gaps.
+   from a different fixed clock. Mesa does not compute the frequency itself: it asks the kernel (`I915_PARAM_CS_TIMESTAMP_FREQUENCY`,
+   Mesa `intel/dev/i915/intel_device_info.c`), which returns the value from steps 1-2. On Gen10 and later Mesa refuses to open the
+   device when the kernel lacks that query; the 12 500 000 Hz in its static device table (`intel/dev/intel_device_info.c`) is used
+   only where no kernel is asked (older generations, offline tools).
+
+What the published register reference says (ICL PRM Vol 2c):
+
+- TIMESTAMP ("Reported Timestamp Count", engine + 0x358, 0x2358 for the render engine) is 36 bits (the upper dword holds bits
+  35:32) and is not reset by a graphics reset.
+- RPM_CONFIG0 (0xD00, the PRM's CONFIG0): bit 31 lock (once set, the register cannot be written until reset); bit 30 engineering
+  sample indicator; bits 5:3 crystal frequency (read-only); bits 2:1 crystal clock shift, reset value 10b, programmed by firmware:
+  00 means bit 7 of the crystal counter is the microsecond bit and bit 3 the lowest bit the CS timestamp reports, 01 bits 6 and 2,
+  10 bits 5 and 1, 11 bits 4 and 0 (the `>> (3 - shift)` of step 1); bit 0 disables synchronisation with the CPU TSC.
+- DSSM (0x51004) bits 31:29 give the display's reference clock: 000 24 MHz, 001 19.2 MHz, 010 38.4 MHz.
+- CTX_TIMESTAMP (engine + 0x3A8, read/write, saved and restored with the context, cleared by an engine reset, software must zero it
+  in a new context) counts at the rate of bit 3 of TIMESTAMP, that is 8 times slower than TIMESTAMP, and the hardware adjusts the
+  increment to the reference clock so that it runs at a constant rate. The worked examples elsewhere in the PRM use an 80 ns
+  timestamp unit.
+
+The three sources disagree about CTX_TIMESTAMP: Linux uses 13.75 MHz; igt-gpu-tools uses 12.5 MHz for it on Gen11
+(`tests/intel/gem_exec_fair.c`, `tests/intel/gem_exec_balancer.c`, with a comment that the context and CS clocks differ); the PRM
+gives one eighth of the TIMESTAMP rate. Mainline follows 13.75 MHz. A driver should measure it (Open gaps, hardware tests).
 
 ### 7.3 Fuses, engines and topology
 
@@ -538,6 +589,11 @@ encode work. The container format, the load through the DMA registers at 0xC300 
 - HuC authentication status is bit 0 of 0xC1DC (not 0xD3B0 bit 7 as on Gen9).
 - The GuC must be told to poll the command streamers for context switches (workaround Wa_22012773006, GuC control flag POLLCS).
 - With the GuC loaded, the first 2 MiB of the GGTT (WOPCM) and the last page range above 0xFEE00000 must not hold objects the GuC accesses.
+- GuC submission: Linux accepts it from Gen11 on (`gt/uc/intel_guc_submission.c`, `__guc_submission_supported`, which also asserts
+  that its interrupt assumptions hold only from Gen11), but enables it by default only from Gen12 and even there not on Tiger Lake
+  or Rocket Lake (`gt/uc/intel_uc.c`); it must be asked for with `enable_guc`. The protocol (ADS, CT buffers, context registration,
+  scheduling policies) is the generation-independent one of [GuCHuC.md](GuCHuC.md), sections 7, 8 and 10; the only Gen11
+  differences are the registers above and that the Gen12 semaphore-interrupt routing step (`guc_route_semaphores`) is skipped.
 
 DMC (display microcontroller firmware for DC5/DC6) is described in [DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md); without it
 the display works but the deeper display power states must stay disabled.
@@ -592,7 +648,8 @@ Every surface, buffer and state base address a command names carries a 6-bit MOC
   Fields: bits 1:0 LLC/eLLC cacheability (0 from page table, 1 uncached, 2 write-through, 3 write-back), bits 3:2 target cache
   (0 from page table, 1 LLC, 2 LLC+eLLC), bits 5:4 LRU age (LRUM), bit 6 age-on-miss only (AOM), bit 7 reduced-size cache (RSC),
   bits 10:8 skip caching control (SCC), bits 13:11 page faulting mode, bit 14 snoop control (SCF), bits 16:15 class of service,
-  bits 18:17 smart size enable (SSE).
+  bits 18:17 self-snoop enable (SSE; Linux names the field only by its abbreviation, ICL PRM Vol 2c `GFX_MOCS_*`/`BLT_MOCS_*`
+  spells it out: 00 leave the decision to the unit, 01 never send self snoops, 11 always send them).
 - The L3 control table: 64 entries of 16 bits packed two per register at 0xB020 + 4i (entry 2i in bits 15:0, entry 2i + 1 in bits
   31:16). Fields: bit 0 enable skip caching, bits 3:1 skip caching control, bits 5:4 L3 cacheability (1 uncached, 3 write-back),
   bit 6 global GO, bit 7 lookup.
@@ -765,9 +822,9 @@ Initial values a driver writes into a new image:
 | CONTEXT_CONTROL | masked: set "inhibit synchronous context switch" (bit 3), clear "restore inhibit" (bit 0): `0x00090008`. For the very first run of a context whose engine state has never been saved use `0x00090009` (restore inhibited) |
 | RING_HEAD, RING_TAIL | 0 (then kept up to date by the driver before each submission) |
 | RING_START | GGTT address of the ring |
-| RING_CTL | `(ring_size - 4096) | 1` |
+| RING_CTL | `(ring_size - 4096) \| 1` |
 | BBSTATE | 0 (the reference driver does not initialise it; bit 5 of this register is "batch in PPGTT" and is maintained by the hardware) |
-| BB_PER_CTX_PTR, INDIRECT_CTX, INDIRECT_CTX_OFFSET | 0: Gen11 needs no workaround batches. (If one is used: INDIRECT_CTX = GGTT address | size in 64-byte units, INDIRECT_CTX_OFFSET = `0x1A << 6`, BB_PER_CTX_PTR = address | 1) |
+| BB_PER_CTX_PTR, INDIRECT_CTX, INDIRECT_CTX_OFFSET | 0: Gen11 needs no workaround batches. (If one is used: INDIRECT_CTX = GGTT address \| size in 64-byte units, INDIRECT_CTX_OFFSET = `0x1A << 6`, BB_PER_CTX_PTR = address \| 1) |
 | CTX_TIMESTAMP | 0 |
 | PDP3..PDP1 | 0 |
 | PDP0 | physical (DMA) address of the PML4 page, upper dword and lower dword |
@@ -778,6 +835,33 @@ Initial values a driver writes into a new image:
 A robust way to obtain default values for the engine-specific part of the render image is the reference driver's: run the first
 context once with restore inhibited, emitting the context workarounds and an idle batch, let the hardware save it, and copy that saved
 image as the template for all later contexts of that engine.
+
+The published PRM takes the same approach. ICL PRM Vol 8 ("Logical Ring Context Format", "Context Descriptor Format") says the
+render state need not be initialised: set the render context restore inhibit bit in the first image so that the hardware does not
+restore garbage, and let the first save write the engine state. Only the ring context (the table above) and the page directory must
+be valid. Beyond dword 0xAA the engine part of the image has no published per-dword layout: it is opaque hardware state, written and
+read only by the hardware, and a driver needs only its size. The sizes the hardware reports (ICL PRM Vol 2c):
+
+| Register | Field | Reset value | Meaning |
+|---|---|---|---|
+| CXT_SIZE (`0x21A8`, render, power-context saved, software need not write it) | bits 27:16 render engine context size | `0x15E` (350 cache lines, 22 400 bytes) | Render engine state saved and restored, excluding the ring context, the state the command-streamer front end saves, and the URB |
+| CXT_SIZE | bits 15:8 SOL context offset | `0x66` cache lines | Offset of the stream-output state from the start of the ring context |
+| BCS_CXT_SIZE (`0x221A8`) | bits 12:8 BCS context size, bits 4:0 execlist context size | not printed | Blitter sizes; the PRM gives no default |
+| CXT_EL_OFFSET (engine + `0x1AC`, software must not write it) | bits 3:0 PPHWSP offset | 0 | In 4 KiB pages from the context address |
+| CXT_EL_OFFSET | bits 19:16 ring context offset | 1 | In 4 KiB pages: the ring context starts on page 1 |
+| CXT_EL_OFFSET | bits 15:13 ring context size | 5 | Unit not given in the register entry (which says only that its fields are 4 KiB offsets from the context address); ICL PRM Vol 8 "Logical Ring Context" says the ring context is five cache lines, which matches the value if the unit is 64-byte lines |
+| CXT_EL_OFFSET | bits 23:20 CSFE engine context size | 6 | Unit not given; by the same reading, six cache lines |
+
+The two PRM volumes do not agree with the layout a driver actually uses: the ring-context register list of 10.2 (from the Linux
+driver) runs to dword 0xAA, about eleven cache lines, not five. The sizes in CXT_EL_OFFSET are hardware-internal (software must not
+write the register) and a driver does not need them; it allocates the page counts below.
+
+Allocate the image at the sizes of section 7.3 (render 14 pages, the other engines 2 pages; the reference driver's figures). The
+PRM figures above fit within them.
+
+ICL PRM Vol 8 describes the descriptor's upper dword as the software's to use: engine ID, a submission counter, one bit used by the
+hardware, and the software context ID; bit 20 (bit 52 of the descriptor) marks a proxy submission, where the context ID's low 20 bits
+equal bits 31:20 of the context address. The reference driver does not use proxy submission and uses the layout below.
 
 ### 10.3 Context descriptor
 
@@ -1034,7 +1118,8 @@ MEDIA_VFE_STATE's "maximum number of threads" follows the rule in the limits tab
 ### 11.8 Blitter
 
 Mesa's genxml has no blitter (XY_*) commands for Gen11, so the commands file has no blitter table; the layouts below come from the
-kernel's command definitions (`gt/intel_gpu_commands.h`) and its users (`gt/intel_migrate.c`, `gem/selftests/i915_gem_client_blt.c`).
+kernel's command definitions (`gt/intel_gpu_commands.h`) and its users (`gt/intel_migrate.c`, `gem/selftests/i915_gem_client_blt.c`),
+checked against Intel's published PRMs (ICL Vol 10 "Copy Engine", SKL Vol 2a); the complete set is in the Blitter companion.
 All are command type 2 (bits 31:29 = 2) with the opcode in bits 28:22 and DWord Length (total dwords - 2) in bits 7:0. Pitches
 are in bytes for linear surfaces and in dwords for tiled ones; addresses are 48-bit graphics addresses split low/high dword.
 
@@ -1042,7 +1127,7 @@ are in bytes for linear surfaces and in dwords for tiled ones; addresses are 48-
 |---|---|---|---|
 | XY_SRC_COPY_BLT | `0x54C00000 \| 0x300000 \| 8` (opcode 0x53, bits 21:20 write alpha/RGB), bit 15 source tiled, bit 11 destination tiled | 10 | DW1: bits 25:24 colour depth (3 = 32 bpp, 0 = 8, 1 = 565, 2 = 1555), bits 23:16 raster operation (0xCC = source copy), bits 15:0 destination pitch; DW2: destination top-left (y << 16 \| x); DW3: destination bottom-right (exclusive, y << 16 \| x); DW4-5: destination address; DW6: source top-left; DW7: source pitch; DW8-9: source address |
 | XY_COLOR_BLT | `0x54000000 \| 0x300000 \| 5` (opcode 0x50) | 7 | DW1: depth, raster operation (0xF0 = pattern/colour copy), destination pitch; DW2: top-left; DW3: bottom-right; DW4-5: destination address; DW6: fill colour |
-| XY_FAST_COPY_BLT | `0x50800000 \| 8` (opcode 0x42); bits 21:20 source tiling, bits 14:13 destination tiling (0 linear, 1 X, 2 Y-major) | 10 | DW1: bits 25:24 depth, bits 15:0 destination pitch; DW2: destination top-left; DW3: destination bottom-right; DW4-5: destination address; DW6: source top-left; DW7: source pitch; DW8-9: source address. No raster operation |
+| XY_FAST_COPY_BLT | `0x50800000 \| 8` (opcode 0x42); bits 21:20 source tiling, bits 14:13 destination tiling (0 linear, 1 X, 2 Y-major) | 10 | DW1: bits 26:24 depth (3 = 32 bpp), bits 15:0 destination pitch; DW2: destination top-left; DW3: destination bottom-right; DW4-5: destination address; DW6: source top-left; DW7: source pitch; DW8-9: source address. No raster operation |
 
 Rules:
 
@@ -1051,9 +1136,15 @@ Rules:
   followed by MI_FLUSH_DW before the blit. XY_FAST_COPY_BLT carries the tiling in the command and needs no BCS_SWCTRL.
 - Gen11 workaround Wa_1209644611: the kernel avoids XY_FAST_COPY_BLT for copies whose height (in rows) is at most 8 with
   height mod 4 = 3, and uses XY_SRC_COPY_BLT for those instead.
-- The kernel's blit self-test writes BLIT_CCTL (engine base + 0x204: bits 6:0 source MOCS, bits 14:8 destination MOCS, each
-  `index << 1`) with the uncached MOCS index before any XY_FAST_COPY_BLT on every Gen9+ part; whether Gen11 hardware honours the
-  register is not stated in the sources (unverified).
+- BLIT_CCTL (engine base + 0x204: bits 6:0 source MOCS, bits 14:8 destination MOCS, each `index << 1`) does not exist on Gen11 as
+  far as the sources show: Intel's Ice Lake register reference (ICL PRM Vol 2c) has no such register, and Linux programs it in the
+  default context only from Gen12 on (`gen12_ctx_gt_mocs_init`, `gt/intel_workarounds.c`). The kernel's blit self-test writes it on
+  every generation before XY_FAST_COPY_BLT, which on Gen11 has no defined effect. Do not rely on it; which MOCS entry a Gen11 fast
+  copy uses is an open gap.
+- BCS_SWCTRL bits 2 (do not invalidate the blitter cache on a flush) and 3 (shrink the blitter cache to 16 lines) apply only to
+  XY_FAST_COPY_BLT (ICL PRM Vol 2c). Change bits 0-1 only with the engine idle (MI_FLUSH_DW first).
+- Full rules (coordinates, pitch and alignment limits, cacheable memory, coherency with the render engine, the state saved in the
+  context) and the layout of every XY_* command: [Gen11IceLake.Blitter.md](Gen11IceLake.Blitter.md).
 - Flush and synchronise with MI_FLUSH_DW (post-sync write for completion), not PIPE_CONTROL.
 
 ## 12. Display
@@ -1062,6 +1153,20 @@ The Gen11 display engine is the Skylake-generation engine with changes; planes, 
 link training, PSR, FBC, DSC, HDCP and the DMC are described in [DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md). This section
 gives the Gen11 inventory and the sequences that are new: PHYs, PLLs, CD clock, power wells and interrupts. Tables of values are in
 [Gen11IceLake.Display.md](Gen11IceLake.Display.md).
+
+Where the display version 11 parts not repeated here are described in [DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md):
+
+| Topic | Section there |
+|---|---|
+| MG PHY programming order, lane-mode registers, PHY lanes versus DDI lanes | 12.6.3, with the PLL in 12.4.4 |
+| FIA ownership, lane assignment, lane enables, TC-cold, connect/disconnect | 12.7 |
+| Lane reversal and pin assignments for DP alternate mode | 12.5.2, 12.7 |
+| DSI transcoders and the combo PHY in D-PHY mode | 12.15.1, registers in [DisplaySkylakeAndLater.DsiRegisters.md](DisplaySkylakeAndLater.DsiRegisters.md) |
+| DSC engines, picture parameters, rate-control tables | 12.10, tables in [DisplaySkylakeAndLater.DscTables.md](DisplaySkylakeAndLater.DscTables.md) |
+| HDR planes and their formats | 12.2.1 |
+| Multi-segment gamma and the other LUT formats | 12.13.3 |
+| Watermarks, DBUF slices (2 on version 11) and allocation | 12.9.1-12.9.3, 12.9.5 |
+| SAGV block time (10 µs on version 11) and QGV point bandwidth checks | 12.9.4 |
 
 ### 12.1 Inventory
 
@@ -1306,7 +1411,8 @@ legacy (fixed) ports report through the PCH hotplug status instead.
   fields) must be programmed; the registers and the swing tables are in the display companion, and the sequence is the one of the
   common display document's Type-C section. In Thunderbolt mode only the TBT PLL and the DDI clock select are needed.
 - The MG PLL registers (field positions in the display companion) are computed from the port clock `c` (kHz, link rate / 10) and
-  the reference `r` (kHz, 19200, 24000 or 38400, not halved for the MG PLL). The reference never uses spread spectrum here:
+  the reference `r` (kHz, 19200, 24000 or 38400, not halved for the MG PLL). The reference always runs these steps with spread
+  spectrum off; the variant with spread spectrum on, which it carries but never selects, is step 8:
 
   1. Divider search: for div1 in 7, 5, 3, 2 (outer loop) and div2 from 10 down to 1 (inner loop), DCO = div1 x div2 x c x 5; take
      the first pair whose DCO lies in the window: DisplayPort exactly 8 100 000 kHz; HDMI 7 992 000-10 000 000 kHz. None: reject.
@@ -1332,6 +1438,12 @@ legacy (fixed) ports report through the PCH hotplug status instead.
      enable and wait for lock (1 ms). Disable as for the combo PLLs.
   7. Read-back: port clock = (m1 x m2_int x r + ((m1 x m2_frac x r) >> 22)) / (5 x div1 x div2), with m2_frac taken as 0 when
      FRACNEN_H is clear and a DSDIV field of 0 read as 1.
+  8. Spread spectrum (Linux `display/intel_dpll_mgr.c`, `icl_calc_mg_pll_state` and `icl_mg_pll_find_divisors`, where the flag is
+     hard-wired off): the HDMI DCO window starts at 8 000 000 kHz instead of 7 992 000 (DP is unchanged); feedfwgain is computed
+     with the step 4 formula even when m2_rem is 0, and FEEDFWRDCAL_EN is set; ssc_stepsize = floor(DCO x 47 x 32 / (r x m1 x
+     10000)); ssc_steplen = ceil(DCO x 1000 / 2048); step log stays 4; the SSC register gets MG_PLL_SSC_EN (bit 28) in addition to
+     TYPE(2), FLLEN, STEPNUM(4), STEPLENGTH(ssc_steplen) and STEPSIZE(ssc_stepsize). Because no driver has run this, whether the
+     resulting modulation is within the DisplayPort or HDMI limits is untested (Open gaps, hardware tests).
 
 ### 12.8 Display interrupts and hotplug
 
@@ -1372,9 +1484,12 @@ Command layouts: [Gen11IceLake.VideoCommands.md](Gen11IceLake.VideoCommands.md).
 - Engine-specific flush: MI_FLUSH_DW (post-sync write to the status page with the store-data-index bit for GGTT writes).
 - Non-render context images are 2 pages and use the layout of section 10.2.
 
-The codec-specific programming (reference lists, quantiser tables, bitstream formats) follows the codec specifications and Intel's
-media driver; the open sources read for this document contain the command layouts and the Vulkan video driver's use of them
-(`intel/vulkan/genX_cmd_video.c`, `genX_cmd_video_enc.c`), not a complete programming model for every codec (see Open gaps).
+The programming model for each codec, taken from Intel's media driver (the reference for video on this generation), is in
+[Gen11IceLake.Video.md](Gen11IceLake.Video.md): the command order for HEVC, VP9, AVC, MPEG-2, JPEG, VC-1 and VP8 decode, the HuC
+short-to-long conversion and bitrate-control kernels with their descriptors and status bits, the outlines of HEVC/AVC/VP9 VDEnc
+encode and of VEBOX with SFC, the status registers read after each frame, the size formula of every HCP scratch buffer, the
+row-store cache placement, the relative-MMIO convention that lets one batch run on either VDBOX, and the two-VDBOX scalable decode.
+What to put into each field from a bitstream follows the codec specifications.
 
 ## 14. Interrupts
 
@@ -1508,7 +1623,12 @@ Engine reset (execlists), with forcewake held:
    even if it does not idle.
 2. Request reset readiness in RESET_CTL (base + 0xD0): if bit 2 (catastrophic error) is set, write `0x00040004` and wait for bit 2 to
    clear; otherwise, unless bit 1 (ready) is already set, write `0x00010001` and wait for bit 1. Either wait is a busy poll of up to
-   700 microseconds; on timeout the reference logs an error and goes on with the reset.
+   700 microseconds; on timeout the reference logs an error and goes on with the reset. The published register reference (ICL
+   PRM Vol 2c, "Reset Control Register") defines only bits 0 (request) and 1 (ready) and marks bit 2 reserved; Linux tests and clears
+   bit 2 as a catastrophic-error flag on every generation from Gen8. Mainline follows Linux; a driver that does the same loses
+   nothing when the bit is never set. The PRM does add a programming note that fits Linux's branch: when recovering from a
+   catastrophic (CAT) error, do not perform the request/ready handshake. The PRM also allows software to withdraw a request by
+   writing bit 0 back to 0, after which the engine continues.
 3. SFC interlock, for a VDBOX with SFC access and for the VEBOX, because an SFC in use by the engine being reset must be reset with it:
    - VDBOX: if bit 0 of SFC_LOCK_STATUS (base + 0x890) is clear, nothing to do. Otherwise set bit 0 of SFC_FORCED_LOCK (base + 0x88C),
      wait up to 1 ms for bit 1 of SFC_LOCK_STATUS (acknowledge). If bit 0 (usage) is now clear the SFC was released: reset the engine
@@ -1661,38 +1781,90 @@ forces every context to a fixed slice/subslice configuration (half of the subsli
 4. Interrupt tree reset; handler with selector/identity decoding.
 5. GGTT probe and clear, stolen memory accounting, PAT, scratch pages; PPGTT (4-level) allocation, 2 MiB/64 KiB pages optional.
 6. GT workarounds, engine workarounds, whitelists, MOCS (per engine and L3).
-7. Context images (layouts of 10.2), default-state capture for the render engine, context workarounds.
+7. Context images (layouts of 10.2; render image size checked against CXT_SIZE), default-state capture for the render engine with
+   restore inhibited on the first run, context workarounds. Zero CTX_TIMESTAMP in every new image.
 8. Execlists: ELSQ submission, CSB processing, breadcrumbs, user interrupts; then preemption and timeslicing.
 9. Engine reset and full reset including the SFC interlock; hang detection.
-10. RC6, then RPS; PCODE mailbox.
+10. RC6, then RPS; PCODE mailbox. Measure the CS and context timestamp rates once at start-up (7.2) instead of trusting a constant.
 11. Display: core init, combo PHYs, power wells, CD clock, combo PLLs, DDI on ports A/B, then hotplug; Type-C last.
 12. User-space driver: context initialisation (11.4), the Gen11 draw rules (11.5), pixel hashing, L3 configuration, MOCS use.
-13. Video engines and SFC; GuC/HuC only if HuC-dependent codecs are needed.
-14. OA/perf.
+13. Blitter: MI_FLUSH_DW discipline, BCS_SWCTRL for Tile-Y, XY_FAST_COPY_BLT rules ([Gen11IceLake.Blitter.md](Gen11IceLake.Blitter.md)).
+14. Video engines and SFC: relative MMIO, status registers, scratch buffers, per-codec order
+    ([Gen11IceLake.Video.md](Gen11IceLake.Video.md)); GuC/HuC only if HEVC short-format decode or VDEnc bitrate control is needed.
+15. OA/perf.
+16. Check the access type and reset value of every register the driver writes against
+    [Gen11IceLake.RegisterAccess.md](Gen11IceLake.RegisterAccess.md) (masked, read-only and lock bits).
 
 Minimal path to first triangle: steps 1-8 with a single context per engine, no preemption, no RC6/RPS (leave the firmware's
 frequency), firmware-configured display.
 
 ## 19. Open gaps
 
-- Device 0x8A70 is in the kernel's ID list but not Mesa's; its GT level and EU count are unknown.
-- Timestamp frequency: the kernel converts RPS intervals with the frequency read from CTC_MODE/RPM_CONFIG0 but context run time with
-  a fixed 13.75 MHz period on Gen11, while Mesa reports 12.5 MHz to applications; which crystal/shift combinations real devices
-  use, and so which of these matches the command streamer TIMESTAMP register, was not determined.
-- The PCODE "request until acknowledged" retry and the RPS interrupt policy are those of the reference driver; the hardware's own
-  requirements (minimum spacing of requests, whether the down-timeout event works on Gen11) are not documented in the sources.
-- Register access types (read-only, write-once, write-1-to-clear) and reset values are not recorded in the sources; the tables give
-  offsets and fields only.
-- The register companion was selected by name prefix; a few listed registers may not exist on Gen11 and Gen11-relevant registers
-  defined only in display headers are not in it.
-- MG PHY lane programming order, the FIA ownership and lane-reversal details, DSI (the Gen11 DSI transcoders and D-PHY use of the
-  combo PHY: `icl_dsi.c`), DSC, HDR planes, the multi-segment gamma LUT, watermark/DBUF slice assignment and SAGV/QGV bandwidth
-  checks are not covered here; they belong to the common display document.
-- Blitter: the XY_* layouts (section 11.8) come from the kernel's own users, not a field-by-field database; the less common fields
-  (clipping, colour keys, 8/16 bpp details) and whether BLIT_CCTL exists on Gen11 were not confirmed.
-- MG PLL with spread spectrum: the reference never enables SSC on the MG PLL, so the SSC step formulas were not carried over.
-- Codec programming (per-codec state for MFX/HCP/VDEnc, HuC firmware interfaces, VEBOX/SFC algorithms) is limited to the command
-  layouts.
-- GuC submission on Gen11 (not the default) is not described beyond the register differences in section 8.
-- The engine-specific part of the render context image (beyond dword 0x44) is opaque; only the OA-related offsets are known.
-- Nothing here was tested on hardware; the sequences are those of the reference drivers at the commits named in section 2.
+Closed since the previous revision, with where the answer now is: register access types and reset values
+([Gen11IceLake.RegisterAccess.md](Gen11IceLake.RegisterAccess.md), from ICL PRM Vol 2c); which listed registers exist on Gen11 (the
+same companion is the PRM's own list; display registers are in [Gen11IceLake.Display.md](Gen11IceLake.Display.md) and
+[DisplaySkylakeAndLater.Registers.md](DisplaySkylakeAndLater.Registers.md)); the display topics that belong to the common document
+(table at the start of section 12); blitter command layouts, including XY_FULL_MONO_PATTERN_BLT and XY_MONO_PAT_FIXED_BLT from the
+Gen11 (Lakefield) command reference, and BLIT_CCTL (section 11.8 and [Gen11IceLake.Blitter.md](Gen11IceLake.Blitter.md)); the
+encoding of the chroma-key transparency range mode (Blitter companion 5.3, from the 965 PRM); MG PLL spread-spectrum formulas
+(12.7 step 8); codec programming ([Gen11IceLake.Video.md](Gen11IceLake.Video.md)); GuC submission on Gen11 (section 8); the render
+context image beyond the ring context (10.2: opaque by the PRM's design, sizes from CXT_SIZE and CXT_EL_OFFSET); Mesa's timestamp
+frequency (7.2: it uses the kernel's value).
+
+### Not needed by a driver
+
+Hardware or firmware internals that a driver works without; recorded so that nobody searches for them again.
+
+- **MOCS entry used by XY_FAST_COPY_BLT on Gen11.** BLIT_CCTL does not exist on this generation (11.8) and no source says which
+  entry of the blitter MOCS table (0xCC00, section 9.4) a fast copy applies. A driver does not need to know: it programs all 64
+  entries of that table, the unlisted ones with the values of index 1, as Linux does, so every possible choice is a defined entry.
+- **Units of CXT_EL_OFFSET's ring context size (5) and CSFE context size (6).** ICL PRM Vol 8 gives the ring context as five
+  cache lines, which matches the value if the unit is a cache line; the register entry itself does not say (10.2). The register must not be written and a driver allocates the reference driver's page
+  counts, so it never uses these values.
+- **Encoder internals.** The HuC kernels' DMEM structures are firmware ABI defined by the media driver's per-kernel structures
+  (copied from there, not from hardware documentation); the rate-control and mode-decision algorithms are inside the firmware and the
+  VDEnc hardware; status-register bits beyond those in the Video companion are given by no source read and the media driver does not
+  read them.
+- **The bit patterns of the ten fixed blitter patterns** (XY_MONO_PAT_FIXED_BLT, Blitter companion 5.8): no manual prints them; a
+  driver that needs a given pattern sends it explicitly with XY_MONO_PAT_BLT.
+- **Identity of device 0x8A70.** Searched: Linux and igt-gpu-tools ID lists (Ice Lake with port F), xf86-video-intel
+  (`src/intel_module.c` calls it "HD Graphics"), Mesa `include/pci_ids/iris_pci_ids.h`, mesa-amber `include/pci_ids/i965_pci_ids.h`,
+  intel-media-driver `media_sysinfo_g11.cpp`, intel-vaapi-driver, compute-runtime (absent from all but the first three). No source
+  gives its GT level, EU count or L3 banks or names the product. A driver handles it like any other Ice Lake ID and takes the
+  topology from the fuses (7.3); hardware test 2 records what a real part reports.
+
+### Needs a hardware test
+
+Each of these has documented or reference-driver behaviour to compare against; only a run on the device settles it.
+
+1. **CTX_TIMESTAMP and TIMESTAMP rates** (7.2). Expected, by source: TIMESTAMP at the CTC_MODE/RPM_CONFIG0 frequency of steps 1-2;
+   CTX_TIMESTAMP at 13.75 MHz (Linux), 12.5 MHz (igt) or TIMESTAMP / 8 (ICL PRM Vol 2c). Test: on each of Ice Lake, Elkhart Lake
+   and Jasper Lake, read RPM_CONFIG0 and CTC_MODE, then run a batch that stores TIMESTAMP and CTX_TIMESTAMP (MI_STORE_REGISTER_MEM)
+   before and after an MI_SEMAPHORE_WAIT released by the CPU after a delay measured with the CPU's TSC; divide the deltas.
+2. **Device 0x8A70 topology.** On a device with that ID read GT_SLICE_ENABLE (0x9138), GT_SUBSLICE_DISABLE (0x913C), EU_DISABLE
+   (0x9134), MIRROR_FUSE3 (0x9118) and GT_VEBOX_VDBOX_DISABLE (0x9140) and record the GT level they imply.
+3. **PCODE request spacing and the RPS down-timeout event.** The Ice Lake PRM published in the open omits the RPS registers at
+   0xA000-0xA2FF; it lists GTDRIVER_MAILBOX_INTERFACE (0x138124) and GTDRIVER_MAILBOX_DATA1 (0x13812C) without fields or commands
+   (the data register at 0x138128 has no entry), and GTDRIVER_P2G_EVENTS (0x138160, write 1 to clear), through which PCODE can raise
+   an interrupt when a mailbox command completes once that is enabled through the mailbox; the enabling command is not given and
+   Linux polls instead. Linux's retry loop and its choice not to use the down-timeout event (15.2) are policy. Test: issue mailbox
+   requests back to back with decreasing gaps and record when the busy bit stays set or the reply is an error; program
+   RP_DOWN_TIMEOUT and enable only the down-timeout event (bit 6 in the GPM enable register) while the GPU idles, and see whether
+   the interrupt arrives.
+4. **MG PLL with spread spectrum** (12.7 step 8). The formulas are those of the reference driver, which never enables them. Program
+   a DP or HDMI port with SSC enabled using the formulas, check PLL lock, then measure the modulation on the lanes with a scope or a
+   DP/HDMI analyser against the specification limits (DP: down-spread 0.5 % at 30-33 kHz).
+5. **XY_FAST_COPY_BLT with Tile-X** on Gen11. igt's `lib/intel_cmds_info.c` (gen11 table) lists no Tile-X for fast copy; the Linux
+   blit self-test treats Tile-X as supported before Gen12; SKL Vol 2a and the Gen11 LKF Vol 2a give Tile-X an encoding. Mainline
+   copies only linear buffers. Until tested, use XY_SRC_COPY_BLT for Tile-X. Test: copy a Tile-X surface to linear with fast copy
+   and compare with an XY_SRC_COPY_BLT copy.
+6. **Chroma-key transparency range mode on Gen11** (Blitter companion 5.3). The encoding is the Gen4 one (965 PRM); the Gen9-Gen11
+   manuals keep the field but print no values. Test: blit a ramp with DW10/DW11 bracketing part of it for each of the eight values
+   and compare the pixels kept with the table.
+7. **Wa_1209644611 boundary**: fast copies of 3 and 7 rows (height mod 4 = 3, height <= 8) against other heights, to confirm the
+   corruption the workaround avoids and that larger heights are safe.
+8. **RESET_CTL bit 2** (15.5): whether the bit ever reads set on Gen11 (PRM: reserved; Linux: catastrophic error). Force an engine
+   hang with a bad batch address and read RESET_CTL before the reset request.
+9. **Everything else.** No sequence in this document has been run on Gen11 hardware by this project; they are those of the
+   reference drivers at the commits in section 2 and of Intel's PRMs. Bring-up should follow section 18 and compare each step's
+   register reads with the reset values in the RegisterAccess companion.

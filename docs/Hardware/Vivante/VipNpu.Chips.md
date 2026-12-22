@@ -11,7 +11,12 @@ CustomerID are equal and the revisions agree after masking with 0xFFF0. "NN ver"
 The six vendor files hold 49 entries in all (the `d-robotics` file has none with NN cores); the 21 listed here are every
 entry with `NNCoreCount` > 0. A core with `COMPUTE_ONLY` = 0 (C1 to C4) is also usable as a GPU: Mesa may then use the same
 core for graphics and for the NPU. C1 stores `VIP_SRAM_SIZE` = 0x200 (512 bytes), which is too small for the 0x800-byte
-reserved area the NN descriptor setup assumes; whether the value is a database error is unknown (unverified).
+reserved area the NN descriptor setup assumes. No other source gives the size (galcore's database in the NXP kernel tree has no
+customer 0x13 entry), so whether the value is a database error is open; the experiment is in [VipNpu.md](VipNpu.md) section 19,
+"Needs a hardware test". C19 is the Allwinner A523 / A527 / T527 NPU: etnaviv reports model 0x9000 revision 0x9003 for it on a T527 board
+(device-tree patch "arm64: dts: allwinner: a523: Add NPU device node", v2, linux-arm-kernel, September 2025), and C19 is the
+only entry with that revision. C4, C15, C17, C18, C19, C20 and C21 have `NN_TENSOR_ADD_FIELD_MOVE_TO_EXT_CMD` and use a 192-byte NN
+descriptor (galcore; [VipNpu.md](VipNpu.md) 11.11).
 
 ## 1. Identity and the values Mesa uses
 

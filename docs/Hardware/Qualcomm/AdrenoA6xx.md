@@ -24,6 +24,9 @@ Generated companion files (tables produced by scripts from the reference sources
   device table (GMEM size, CCUs, tile alignment, magic registers), UBWC parameters per SoC, crash-dump and
   debug-bus lists.
 - [AdrenoA6xx.Formats.md](AdrenoA6xx.Formats.md): hardware format codes and the API-format to hardware-format table.
+- [AdrenoA6xx.Kgsl.md](AdrenoA6xx.Kgsl.md): Qualcomm's downstream KGSL driver tables (core table with A616, A620 and
+  A662, feature flags, hang-detect and FIFO values, GBIF/VBIF lists) and their differences from Linux in the HWCG and
+  CP protect tables.
 
 ## 1. Scope and identification
 
@@ -39,8 +42,8 @@ The GPU has no PCI identity. The device tree node names the chip:
 - Legacy trees carry a `qcom,chipid` property instead.
 
 The chip id is not readable from a GPU register on A6xx (the register database has no ID register in the A6XX
-domain). A driver must take it from firmware tables (device tree, or the ACPI tables of Windows-on-Arm laptops,
-which this document does not cover (unverified)).
+domain). A driver must take it from firmware tables: the device tree, or the ACPI tables of Windows-on-Arm laptops.
+No reference source describes the ACPI form (see section 19).
 
 Some chip ids are shared between different SoC integrations; the kernel then also matches the machine
 compatible string (`qcom,sm7150`, `qcom,sm4350`, `qcom,sm6375`) and uses the first entry whose machine matches,
@@ -113,6 +116,21 @@ SM4350 and SM6375 are the "holi" GMU-wrapper integrations only if their device t
 | A635 | 0->0, 117->0, 129->4, 172->2, 190->1 |
 | A702 | 0->0, 236->1, 178->2, 142->3 |
 
+Parts that the Linux catalog lacks but Qualcomm's KGSL driver supports (KGSL `adreno-gpulist.h`; full rows in
+AdrenoA6xx.Kgsl.md section 1):
+
+| GPU (Mesa name) | Chip id | Family | SQE | GMU firmware | Zap | GMEM | HBB | Notes (KGSL) |
+|---|---|---|---|---|---|---|---|---|
+| A616 | 6.1.6.x (0x060106xx) | GEN1 | a630_sqe.fw | a630_gmu.bin (min 1.3) | a615_zap.mdt | 512 KiB | 14 | Uses every A615 table (a615 HWCG, a615 GBIF, a630 protect); KGSL counts it in the a615 family. |
+| A620 | 6.2.0.x | GEN3 | a650_sqe.fw | a650_gmu.bin (min 2.0) | a620_zap.mdt | 512 KiB | 14 | a620 HWCG and protect tables (the ones Linux uses for A621/A623), APRIV, ACD; prim_fifo 0x00010000. |
+| A662 (Mesa "FD644", chip id 0x06060201) | any, matched by compatible `qcom,adreno-gpu-a662` | GEN4 | a660_sqe.fw | a662_gmu.bin | a662_zap.mdt | 1.5 MiB | 15 | a660 tables; BCL and ACD; GBIF_CX_CONFIG fix-up (section 7.6). Mesa's device table notes that KGSL calls FD644 "A662". |
+
+KGSL has no entries for A605, A608 or A613, and none of their firmware is in linux-firmware; Mesa groups A605 with
+A610 and A608/A613 with A612 (GEN1 "low" parts, 128 + 4 KiB GMEM), which is the only information about them (see
+section 19). On SoCs whose memory is DDR4 (KGSL reads the DDR type 7 from the flattened device tree), KGSL lowers
+the HBB to 14 on A635, A662 and A660-shima and to 15 on A650 and A660; Linux takes HBB from its per-SoC UBWC table
+instead (section 7.5).
+
 ### 1.3 Kernel quirk bits
 
 | Bit | Name | Meaning |
@@ -148,6 +166,19 @@ All facts come from these files; nothing was measured on hardware.
   layout choice), `tu_device.cc`; also `src/freedreno/fdl/freedreno_layout.h`, `freedreno_lrz_layout.c`,
   `src/gallium/drivers/freedreno/a6xx/fd6_screen.cc`, `fd6_blitter.cc`, `src/freedreno/common/fd6_gmem_cache.h`, and
   Linux `drivers/gpu/drm/msm/adreno/a6xx_gpu_state.c`, `drivers/gpu/drm/msm/msm_gpu.h` (ring constants, priorities).
+- Later passes also read: Mesa `src/freedreno/common/freedreno_dev_info.h` (quirk descriptions),
+  `src/freedreno/vulkan/tu_cmd_buffer.cc`, `tu_pipeline.cc`, `tu_descriptor_set.cc`, `src/freedreno/fdl/fd6_view.cc`,
+  `freedreno_layout.h`, `src/gallium/drivers/freedreno/a6xx/fd6_draw.cc`, `fd6_zsa.cc`, `src/freedreno/qrisc/README.rst`,
+  `util.h`, `disasm.c` (SQE microcode format); Linux `drivers/firmware/qcom/qcom_scm.c` / `qcom_scm.h` (aperture call),
+  `drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c` (Adreno SMMU integration), `a6xx_gmu.c` and the `sm6115.dtsi` /
+  `agatti.dtsi` GMU-wrapper nodes.
+- **Qualcomm KGSL** (downstream, not mainline): `reference/qcom-graphics-kernel`, commit 25f92a7d (2022-11-15):
+  `adreno-gpulist.h`, `adreno_a6xx.c`, `adreno_a6xx.h`, `adreno_a6xx_ringbuffer.c`, `adreno_a6xx_preempt.c`,
+  `adreno_a6xx_rgmu.c`, `adreno_a6xx_gmu.c` (reset path), `adreno_a6xx_snapshot.c`, `adreno.c`, `adreno.h`,
+  `adreno_dispatch.c`, `kgsl_iommu.c`, `kgsl_util.h`, and `adreno_a5xx.c` (CP_ME_INIT bit 4 payload only). Facts from it
+  are marked "(KGSL)" in the text; where KGSL and Linux differ the text gives both and says that the mainline driver
+  follows Linux.
+- linux-firmware `qcom/` (headers inspected only): `a630_sqe.fw`, `a650_sqe.fw`, `a660_sqe.fw`, `a702_sqe.fw`.
 
 ## 3. Hardware overview
 
@@ -197,7 +228,7 @@ draw, with masks saying whether a group applies to the binning pass, the GMEM pa
 | `cx_mem` | GPU base + 0x9e000 (0x03d9e000, 0x0599e000, 0x0509e000) | 0x10 to 0x1000 | CX_MISC: system-cache control (SYSTEM_CACHE_CNTL_0/1). Mapped by the kernel only when the GPU is not behind an MMU-500 (on MMU-500 parts the GBIF_SCACHE registers are used instead). |
 | `cx_dbgc` | GPU base + 0x61000 (0x03d61000, 0x05961000) | 0x800 | CX debug-bus controller. Optional (crash dumps only). |
 | GMU node `gmu`, `rscc`, `gmu_pdc`, `gmu_pdc_seq` | 0x03d6a000 (= GPU base + 0x6a000 = dword 0x1a800), ... | | GMU, RSC and PDC; see [AdrenoGmu.md](AdrenoGmu.md). |
-| GMU-wrapper node (A610, A702, A619-holi) | | | Register block standing in for the GMU on parts without one (unverified layout). |
+| GMU-wrapper node `gmu` (A610, A702, A619-holi), compatible `qcom,adreno-gmu-wrapper` | 0x0596a000 on SM6115 and QCM2290/agatti (= GPU base + 0x6a000) | 0x30000 | Not a processor: the same always-on/CX register window that the GMU node maps (dword 0x1a800-0x267ff of the GPU space), so the GMU register offsets of AdrenoGmu.md apply unchanged. The node also carries `power-domains` cx and gx. Registers the driver uses through it are listed in section 15.2. |
 
 All registers are 32 bits wide and accessed with aligned 32-bit loads and stores. Offsets in this document and its
 companions are dword indices; the byte address is base + 4 * offset.
@@ -462,7 +493,8 @@ All writes are to the GPU register space unless marked GMU.
 35. CP_SQE_CNTL = 1 (start the microcode).
 36. Send CP_ME_INIT (opcode 0x48) with 8 dwords: 0x0000002f, 0x00000003 (multiple hardware contexts),
     0x20000000 (error detection), 0, 0 (no header dump), 0 (no workarounds), 0, 0. Kick the ring (CP_RB_WPTR) and wait
-    for idle (1 s).
+    for idle (1 s). The first dword is a mask of which optional fields follow; the field meanings are named in KGSL's
+    `a6xx_cp_init_cmds` and listed in section 7.6 (KGSL sends mask 0x16f and three more fields).
 37. Leave secure mode:
     - If the zap shader loads (section 8.3), send CP_SET_SECURE_MODE (0x66) with payload 0, kick, wait for idle.
     - If the device has no zap shader node (or the platform has no secure monitor), write
@@ -524,6 +556,120 @@ Writes:
 The same HBB, swizzle mask (level bits: level 1 = bit 0, level 2 = bit 1, level 3 = bit 2) and macrotile mode are
 given to user space (section 17), which needs them for the UBWC and tiled layouts (section 9.4).
 
+### 7.6 How Qualcomm's KGSL driver starts the GPU (differences from 7.2)
+
+Source: KGSL `adreno_a6xx.c` (`a6xx_start`, `a6xx_patch_pwrup_reglist`, `a6xx_send_cp_init`, `a6xx_rb_start`),
+`adreno_a6xx_ringbuffer.c`, `adreno-gpulist.h`. The mainline driver follows section 7.2; this section is what the
+vendor driver does, and is where it explains values that 7.2 only lists.
+
+**Start order (KGSL).**
+
+1. ADDR_MODE_CNTL writes, then the per-chip GBIF/VBIF list (AdrenoA6xx.Kgsl.md section 3).
+2. If the GPU node has the boolean property `qcom,gpu-quirk-limit-uche-gbif-rw`: UCHE_GBIF_GX_CONFIG (0x00e3a) =
+   0x010200f9. (KGSL quirks are device-tree properties, not per-chip constants; the name says the write limits the
+   UCHE's outstanding reads/writes towards the GBIF, the field layout is not given.)
+3. RBBM_PERFCTR_GPU_BUSY_MASKED, UCHE trap/write-through, and the UCHE GMEM range only when the core's
+   `uche_gmem_alignment` is non-zero (1 MiB on GEN1/GEN2, 0 on GEN3/GEN4: the same split as 7.2 step 12).
+4. UCHE_FILTER_CNTL = 0x804, UCHE_CACHE_WAYS = 4, ROQ thresholds (the three value pairs of 7.2 step 14, but chosen
+   by KGSL's revision number: 0x02000140/0x8040362c when the revision number is 640 or higher, the A610/A612 pair
+   on those two, else 0x010000c0/0x8040362c; so KGSL gives A620, A621 and A635 (revision numbers 620, 621, 635) the
+   smaller A630 pair, where Linux gives them the a650-family pair; the mainline driver follows Linux),
+   CP_LPAC_PROG_FIFO_SIZE 0x20 on A660/A635/A662, CP_MEM_POOL_SIZE 48 (DBG_ADDR 47) on A610/A612 else 128.
+   KGSL's comment on the ROQ values: the ROQ is twice as large on A640/A680 as on A630. The ROQ field layout (in
+   quad-dwords: the register value is the dword position divided by 4) is in Mesa's register database:
+   CP_ROQ_THRESHOLDS_1 [7:0] MRB start, [15:8] VSD start, [23:16] IB1 start, [31:24] IB2 start;
+   CP_ROQ_THRESHOLDS_2 [8:0] SET_DRAW_STATE start (Mesa notes that bit 8 belonging to it is a guess), [31:16] total
+   ROQ size.
+5. PC_DBG_ECO_CNTL = prim_fifo_threshold (KGSL values differ: A630/A615/A616/A618/A619 0x00018000, A640 0x00200000,
+   A680 0x00400000, A650/A660/A662 0x00300000, A635 0x00200000; Linux uses its own values in 1.2, e.g. A640
+   0x00180000, A680 0x00200200). KGSL names the field only as the primitive FIFO threshold.
+6. CP_AHB_CNTL = 1: KGSL documents this as setting the AHB default slave response to ERROR (an AHB access that no
+   slave claims gets an error response).
+7. RBBM_PERFCTR_CNTL = 1; GMU_CX_GMU_POWER_COUNTER_SELECT_1 low byte = 4 (selects the IFPC counter on XOCLK4).
+8. A612 with RGMU: RBBM_BLOCK_GX_RETENTION_CNTL (0x00050) = 0x7fb and RBBM_INT_2_MASK (0x0003a) = 0x10 (CP IPC
+   interrupt).
+9. UBWC: from DT `qcom,min-access-length` (32 default, 64 sets the MAL bit) and `qcom,ubwc-mode` (1 = UBWC 1.0
+   sets mode 1; 3 sets AMSBC; 4 sets AMSBC and the RGB565 predicator), HBB from the core table (DDR4 override in
+   1.2). A680 also writes RBBM_NC_MODE_CNTL = 1. KGSL writes no level-2 swizzle-disable bit (Linux does, 7.5).
+10. RBBM_INTERFACE_HANG_INT_CNTL = (1 << 30) | hang_detect_cycles, with KGSL's per-core values (AdrenoA6xx.Kgsl.md:
+    0xcfffff on A630/A615/A616/A640/A650/A660/A680, 0x3fffff on A612/A618/A619, 0x3ffff on A610/A620/A621/A635/A650v2/
+    A660-shima/A662). Linux's values (7.2 step 20) differ; both are timer reload counts in GPU cycles.
+11. UCHE_CLIENT_PF = (1 << 7) | 1; the a650-family bicubic weights.
+12. PC_DBG_ECO_CNTL bit 8 ("TWOPASSUSEWFI") when the GPU node has `qcom,gpu-quirk-two-pass-use-wfi`, and bit 9
+    ("vccCacheSkipDis", disables the TSE skip / VCC cache skip) when the core has `disable_tseskip` (A620, A621,
+    A640, A650, A660, A635, A662, A680). Linux sets neither bit.
+13. RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE = 1 when preemption is enabled (KGSL enables it; 10.8).
+14. GMU CX busy mask, power counter 0 select 0x20 and enable (as 7.2 step 23).
+15. CP protect table. KGSL's tables differ from Linux in three ranges (AdrenoA6xx.Kgsl.md section 4): KGSL's slot 9
+    starts at 0x008d0 (Linux 0x008de); KGSL's A620 table protects 0x1c800-0x1e7ff and its A660 table 0x1c400-0x1e3ff
+    (Linux has neither); and KGSL masks the (count - 1) field to 13 bits (Linux 14).
+16. Last-level cache (LLCC) slice ids as 9.6. Without an MMU-500: CX_MISC_SYSTEM_CACHE_CNTL_0 = 3. KGSL's comment
+    splits this value into four fields (read no-allocate override enable, read no-allocate, write no-allocate
+    override enable, write no-allocate) and says 3 leaves the read fields 0 (lines are allocated on a read miss) and
+    sets both write fields (no allocation on a write miss); it does not give the bit position of each field. With an
+    MMU-500 KGSL writes neither this register nor the page-table-walker slice id, which the boot firmware (XBL)
+    programs through a NoC override.
+17. A662: GBIF_CX_CONFIG (0x03c00) read-modify-write, field [7:6] = 1 and field [9:8] = 1 (KGSL gives no meaning).
+18. A660 family: CP_CHICKEN_DBG = 1 and GBIF QoS = 0; UCHE_CMDQ_CONFIG = 0x66906 except on A635, which KGSL
+    describes as selecting dual command queues and disabling the "almost full" back-pressure. KGSL's snapshot code
+    names CP_CHICKEN_DBG bit 2 "StabilizeMVC" (set while dumping state).
+19. CP_APRIV_CNTL on APRIV parts.
+20. Secure video range: with a secure MMU, RBBM_SECVID_TSB_CNTL = 0, TRUSTED_BASE = the secure address-space base,
+    TRUSTED_SIZE [31:12] = size / 4 KiB (with `qcom,gpu-quirk-secvid-set-once`: only on the first start).
+21. HWCG last (Linux enables it first). KGSL's HWCG step also writes GMU_CX_GMU_WFI_CONFIG (0x1f802) = 2 on A620,
+    A640 and A650 (0 on the others) and sets UCHE_GBIF_GX_CONFIG [18:16] = 2 when gating is on, 0 when off ("GBIF L2
+    CGC"). It skips the SPTPRAC clock toggle on A610/A612 and on A619-holi uses a read-modify-write of bit 0. CGC
+    mode/delay/hysteresis (KGSL): A612 0x22/0x11/0x55; A615, A616, A618, A619 0x222/0x111/0x555 for every member,
+    whatever its revn; A621/A662 mode 0x20200, A660 and A635 0x20000, others 0x20202, all with delay 0x10111 and
+    hysteresis 0x5555. (Linux gives A635 mode 0x20202.)
+    KGSL's HWCG table values match Linux except a630 RBBM_CLOCK_CNTL_SP0..3 (KGSL 0x02222222, Linux 0x22222222) and
+    a615 RBBM_CLOCK_CNTL_CCU0 (KGSL 0x00002220, Linux 0x00002020) (AdrenoA6xx.Kgsl.md section 2).
+22. Patch the power-up register list (below), release the GBIF halt.
+
+**Power-up register list (KGSL, IFPC and preemption).** A one-page privileged buffer whose address CP_ME_INIT
+passes; the SQE replays it after inter-frame power collapse (IFPC) and after preemption, so registers lost with GX
+power are restored by the CP itself.
+
+| Byte offset | Content |
+|---|---|
+| 0 | u32 gpu_req, u32 cpu_req, u32 turn (a CPU/GPU spin lock, Peterson style) |
+| 12 | u16 list_length: number of dwords after the 16-byte header, so the last dword is at 16 + 4 * (length - 1) |
+| 14 | u16 list_offset: dword index where the preemption-only part starts (16 + 4 * offset) |
+| 16 | (register, value) pairs |
+
+Pair order: first the IFPC-only registers (CP_CHICKEN_DBG, CP_DBG_ECO_CNTL, CP_PROTECT_CNTL, CP_PROTECT[0..31],
+CP_AHB_CNTL, and CP_PROTECT[32..47] on the a650 family); list_offset is their dword count. Then the registers both
+IFPC and preemption restore: the ADDR_MODE_CNTL registers except CP's, UCHE write range/trap/write-through, UCHE
+GMEM range, UCHE_FILTER_CNTL, UCHE_CACHE_WAYS, UCHE_MODE_CNTL, the RB/TPL1/SP NC_MODE registers, PC_DBG_ECO_CNTL,
+RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE, UCHE_GBIF_GX_CONFIG, UCHE_CLIENT_PF; a615 family adds UCHE_GBIF_GX_CONFIG, a650
+family the five bicubic weights and UCHE_CMDQ_CONFIG; then the bus QoS register (VBIF on A630, else GBIF); last
+RBBM_PERFCTR_CNTL = 1, which must stay last. Values are read back from the registers when the list is patched.
+Performance-counter select writes are inserted before the final PERFCTR_CNTL entry under the lock: set cpu_req = 1,
+turn = 0, spin (up to 1 s) while gpu_req is set and turn is 0, edit, then cpu_req = 0.
+
+**CP_ME_INIT (KGSL).** 11 dwords including the header. Dword 1 is the field mask; each set bit adds payload dwords
+in bit order:
+
+| Bit | Field | Payload (KGSL value) |
+|---|---|---|
+| 0 | Multiple hardware contexts: whether contexts may run at once or are serialized | 1 dword: 3 |
+| 1 | Error detection control (KGSL: "enables register protection mode") | 1 dword: 0x20000000 |
+| 2 | Header dump (reserved) | 2 dwords: address 0, 0 |
+| 3 | Default reset state for PFP and ME | none |
+| 4 | Draw-call filter range | not set by any A6xx driver. KGSL's A5xx CP_ME_INIT builder (`adreno_a5xx.c`, same bit numbering) places 2 dwords here when the bit is set: start of the range, then end of the range (inclusive); it never sets the bit either, so the A6xx layout is unconfirmed (section 19) |
+| 5 | Microcode workaround mask | 1 dword: 0 |
+| 6 | Operation mode | 1 dword: 2 (KGSL says this field can turn off saving performance counters across preemption; Linux's A7xx init sends the same 2 with that comment) |
+| 7 | Register init list | not used by KGSL or Linux; payload size not given in any source |
+| 8 | Register init list with spin lock | 3 dwords: power-up list address LO, HI, then 0 (KGSL A6xx); Linux's A7xx init sends bit 31 set in the third dword, meaning the CP reads the registers from the list |
+
+KGSL's mask is 0x16f (bits 0-3, 5, 6, 8). Linux's 0x2f (bits 0-3, 5) gives the 8-dword form of 7.2 step 36.
+
+**Ring start (KGSL).** Fill the 32 KiB ring with 0xaa and zero the read-pointer shadow; preemption start (10.8);
+CP_RB_RPTR_ADDR; CP_RB_CNTL = (2 << 8) | log2(4096) (0x20c; plus bit 27 without APRIV); CP_RB_BASE; CP_SQE_INSTR_BASE;
+CP_SQE_CNTL = 1; CP_ME_INIT; wait 2 s for idle; zap or SET_SECURE_MODE 0 (or SECVID_TRUST_CNTL = 0); then with
+preemption: CP_SET_PROTECTED_MODE 0 (non-APRIV parts), CP_SET_PSEUDO_REG PRIV_NON_SECURE_SAVE_ADDR and
+PRIV_SECURE_SAVE_ADDR for ring 0, protected mode 1, CP_CONTEXT_SWITCH_YIELD 0, 0, 0, 0.
+
 ## 8. Firmware
 
 ### 8.1 SQE microcode
@@ -541,6 +687,21 @@ given to user space (section 17), which needs them for the UBWC and tiled layout
     refused (they have a known bug and no CP_WHERE_AM_I).
   - a650_sqe.fw: accept when `(buf[0] & 0xfff) >= 0x095`; older images are refused.
   - a660_sqe.fw and a702_sqe.fw: always accepted.
+- Image layout (Mesa `src/freedreno/qrisc/README.rst`, `util.h`, `disasm.c`; checked against the headers of the
+  linux-firmware files listed in section 2). File dword 0 is the header the kernel drops (0 in all four files). Image
+  dword 0 (file dword 1) is an instruction-sized NOP whose bits [23:12] carry the firmware id and whose low 12 bits
+  are the version the kernel checks: 0x6ee = a630_sqe (file value 0x016ee207), 0x6dd = a650_sqe (0x016dd112),
+  0x6dc = a660_sqe (0x016dc112), 0x7aa = a702_sqe (0x017aa049). Image dword 1 is a NOP whose low 16 bits give the
+  dword index of the packet jump table (one entry per PM4 type-7 opcode, 128 entries, each the instruction index of
+  that opcode's handler). The top byte 0x01 marks these as NOPs in the A6xx encoding.
+- Processor (Mesa qrisc README): a 32-bit RISC core with 32 general registers, MIPS-style branch delay slots, call
+  and return with a hardware stack, and three register spaces: GPU registers (written through a per-cluster queue on
+  A6xx), SQE control registers (0x000-0x0ff private, 0x100-0x17f scratch, 0x200-0x27f shared with the LPAC/BV
+  processors) and SQE state reached with sread/swrite. Packet payload is read from a `$data` FIFO; memory and
+  register reads return through `$memdata` / `$regdata`. Register writes from command-stream data go through
+  `$usraddr`, which is checked against CP_PROTECT; `$addr` is unchecked, and its bit 18 stops auto-increment. On
+  a660_sqe.fw the LPAC microcode is bundled into the same image and the SQE starts it by writing
+  CP_LPAC_SQE_INSTR_BASE (Mesa `qrisc/emu.c` models this boot step).
 
 ### 8.2 GMU firmware
 
@@ -577,6 +738,29 @@ state. Procedure:
   expose its TTBR1 configuration. TTBR0 and TTBR1 have the same size; address bit 48 selects TTBR1 (kernel).
 - UCHE_TRAP_BASE (0x0001fffffffff000) is a reserved address: shader accesses to it trap (UCHE_TRAP_INTR); user
   space is told this value.
+
+**SMMU integration (Linux `arm-smmu-qcom.c`, `qcom_scm.c`).**
+
+1. The GPU is the master with stream id 0 on the GPU SMMU (`qcom,adreno-smmu`); it always gets context bank 0, every
+   other master (for example the GMU) gets banks 1 and up. Bank 0 is what the CP reprograms with
+   CP_SMMU_TABLE_UPDATE, so the GPU must own it.
+2. Split page tables: for that bank only, when the SMMU is in AArch64 stage-1 format and is not the MSM8996
+   `qcom,msm8996-smmu-v2`, the kernel table is built for TTBR1 (upper half). TTBR0 starts disabled (TCR.EPD0 set).
+   Enabling per-process tables clears EPD0 and EPD1, merges the TTBR0 table's TCR fields and writes TTBR0 with the
+   bank's ASID; disabling restores the original TCR. Only possible when split tables are already on (EPD1 clear).
+3. SCTLR of the GPU bank always has HUPCF (hit-under-previous-context-fault, so later transactions keep flowing
+   after a fault) and CFCFG (stall on fault) only while stall-on-fault is enabled.
+4. Secure-monitor aperture call, made at every GPU start on A6xx and later when available: SiP service 0x0c (MP),
+   command 0x1b (CP_SMMU_APERTURE_ID), four arguments: `0xffff0000 | context_bank` (bank in bits [7:0]; the kernel
+   passes bank 0), then 0xffffffff three times. Availability is tested first with the SCM "is call available"
+   query; failure is only logged. KGSL (`kgsl_iommu.c`, `adreno.c`) makes the call (through its own SCM wrapper) for
+   its user context bank on every A6xx and later part, once at probe after enabling TTBR0 and again when restoring
+   from hibernation (not at every GPU start), retries once when the monitor answers busy, and reports that the
+   aperture must be set for per-process page tables to work. Neither source says what the monitor programs; the
+   arguments are as above.
+5. MMU-500 parts (`arm,mmu-500` in the SMMU compatible) and Qualcomm SMMU-v2 parts differ for the GPU only in the
+   system-cache programming (9.6); on `qcom,smmu-500` + `qcom,adreno-smmu` (except SM8250) Linux also offers the
+   partially-resident-region (PRR) bit and address, which A6xx does not use.
 
 ### 9.2 Privileged buffers
 
@@ -652,8 +836,8 @@ grouped into 4 x 4 macrotiles. For block coordinates (bx, by) inside the macroti
   R8G8 formats, else 0.
 - "8-channel mode" is the macrotile mode from section 7.5 (UBWC 3.1+); otherwise 4-channel.
 
-This algorithm comes from Mesa's CPU tiling code, which is used to upload and read back tiled images; it is
-consistent with what the hardware reads (unverified beyond Mesa's own tests).
+This algorithm comes from Mesa's CPU tiling code, which is used to upload and read back tiled images; no other
+source (KGSL, the register database) describes the tiled layout. A hardware check is listed in section 19.
 
 **UBWC.** UBWC (bandwidth compression) stores a metadata ("flag") plane before the pixel data:
 
@@ -763,10 +947,11 @@ The GPU is idle when CP_RB_RPTR == CP_RB_WPTR, the GMU reports idle (GMU parts),
 - Busy cycles: GMU_CX_GMU_POWER_COUNTER_XOCLK_0 (64-bit, 19.2 MHz) after counter select 0x20 (7.2 step 23).
 - GPU time: GMU_ALWAYS_ON_COUNTER (64-bit, read HI/LO/HI); parts without a GMU read CP_ALWAYS_ON_COUNTER.
 
-### 10.7 Preemption (hardware support; not enabled for A6xx by the reference kernel)
+### 10.7 Preemption in Linux (hardware support; not enabled for A6xx by the mainline kernel)
 
-A6xx has the ring-preemption hardware used on A7xx, but no A6xx catalog entry enables it, so the following is
-documented from the shared A6xx/A7xx code and is (unverified) on A6xx hardware:
+A6xx has the ring-preemption hardware used on A7xx. No Linux A6xx catalog entry enables it; the following is the
+shared A6xx/A7xx Linux code. Qualcomm's KGSL does enable preemption on A6xx and its full protocol is in 10.8, which
+is the reference for A6xx; differences are noted there.
 
 - Rings: preemption needs more than one ring. With one ring (the A6xx default) none of the steps below is done.
 - Per ring, a privileged, write-combined preemption record of 4192 KiB (unless the catalog gives another size; no
@@ -798,8 +983,9 @@ documented from the shared A6xx/A7xx code and is (unverified) on A6xx hardware:
   GMU_PWR_COL_PREEMPT_KEEPALIVE, and evaluate again. A watchdog expiry in TRIGGERED also means FAULTED.
 - Per-submit packets. Note that the reference kernel's A6xx submit sequence (10.2) emits none of the following;
   only its A7xx submit sequence does, and the A6xx path triggers preemption only from the CP_CACHE_FLUSH_TS
-  interrupt. Forcing preemption on with A6xx therefore runs with an incomplete protocol (unverified whether it
-  works at all). In the A7xx-style sequence each submit sets CP_SET_PSEUDO_REG (0x56) with three dwords per entry
+  interrupt. Forcing preemption on with Linux on A6xx therefore runs with an incomplete protocol; KGSL's A6xx
+  submit sequence (10.8) shows the packets A6xx needs. In the A7xx-style sequence each submit sets
+  CP_SET_PSEUDO_REG (0x56) with three dwords per entry
   (id, address LO, HI):
   SMMU_INFO = 0 (the kernel writes the SMMU info itself), NON_SECURE_SAVE_ADDR = this ring's record,
   NON_PRIV_SAVE_ADDR = 0, COUNTER = 0. Then CP_SET_AMBLE (0x55): postamble address LO, HI, and dword 2 = length in
@@ -812,6 +998,77 @@ documented from the shared A6xx/A7xx code and is (unverified) on A6xx hardware:
 - States: NONE 0, START 1, FINISH 2, TRIGGERED 3, FAULTED 4, PENDING 5. "In preemption" means any state other than
   NONE and FINISH; while in preemption CP_RB_WPTR updates are deferred (flag the ring and write it at completion).
 - Suspend and recovery zero every whole preemption record (the next hardware init rewrites the headers).
+
+### 10.8 Submission and preemption in Qualcomm's KGSL driver
+
+Source: KGSL `adreno_a6xx_ringbuffer.c`, `adreno_a6xx_preempt.c`, `adreno_a6xx.c`, `adreno.h`. KGSL enables
+preemption on every A6xx core whose feature list has PREEMPTION (all but A650 v1 and A635, AdrenoA6xx.Kgsl.md
+section 1), with 4 rings of 32 KiB. This is the vendor's working A6xx protocol; the mainline kernel does not use it.
+
+**Context and page-table switch (KGSL).** Emitted on every context switch, as a kernel command batch that runs with
+protected mode off (CP_SET_PROTECTED_MODE 0 before, 1 after). Steps 1-6 only when the context's page table differs
+from the ring's current one (steps 2-5 are left out when the new table is the default kernel page table); step 7
+always:
+
+1. Unless performance counters are being kept: type-4 RBBM_PERFCTR_SRAM_INIT_CMD = 1.
+2. CP_SMMU_TABLE_UPDATE with 3 dwords: TTBR0 LO, TTBR0 HI (ASID included by the IOMMU layer), context id. (Linux
+   sends 4 dwords, 10.4.)
+3. Non-APRIV parts: CP_WAIT_FOR_IDLE, CP_WAIT_FOR_ME, type-4 CP_MISC_CNTL (0x00840) = 1, so the following
+   CP_MEM_WRITE to a privileged buffer is allowed.
+4. CP_MEM_WRITE of TTBR0 LO, HI and context id into the ring's scratch record (preemption reads them back).
+5. Non-APRIV parts: CP_WAIT_FOR_IDLE, CP_WAIT_FOR_ME, CP_MISC_CNTL = 0.
+6. If step 1 ran: CP_WAIT_REG_MEM (function 3 = equal), RBBM_PERFCTR_SRAM_INIT_STATUS, reference 1, mask 1, delay 0.
+7. CP_NOP with a context-switch identifier, CP_MEM_WRITE of the context id to the ring's and the global
+   memstore "current context", CP_EVENT_WRITE 0x31 (CACHE_INVALIDATE).
+
+**Per-submit sequence (KGSL).**
+
+1. CP_NOP with a start identifier.
+2. With preemption: CP_SET_PSEUDO_REG entries SMMU_INFO = 0 (the kernel keeps the SMMU info itself), PRIV_NON_SECURE_SAVE_ADDR =
+   this ring's record, PRIV_SECURE_SAVE_ADDR = this ring's secure record, NON_PRIV_SAVE_ADDR = the context's user
+   record (192 KiB, allocated per context; this entry is left out for kernel-internal submits with no context),
+   COUNTER = the ring's 4 KiB performance-counter save area. Then, for context submits only, CP_MEM_WRITE of the
+   user-record address into the preemption scratch slot of this ring (index = ring id), and, when performance
+   counters are not being kept, CP_SET_AMBLE (0x55): postamble address LO, HI, dword (type KMD = 3) << 20 | length
+   in dwords (bits [19:0]). The postamble lives at scratch u64 index 100 and holds CP_REG_RMW
+   RBBM_PERFCTR_SRAM_INIT_CMD (AND 0, OR 1) and CP_WAIT_REG_MEM (3, STATUS, 0, 1, 1, 0).
+3. CP_SET_MARKER 0x101 (IFPC disabled while the job runs).
+4. CP_MEM_WRITE of the timestamp to the start-of-pipe slots.
+5. CP_SET_SECURE_MODE 1 for secure jobs; CP_SET_PROTECTED_MODE 0 before and 1 after the payload for kernel-internal
+   command batches that must write protected registers (the page-table switch above is one).
+6. The CP_INDIRECT_BUFFER packets (or CP_INDIRECT_BUFFER_PFE for profiling).
+7. CP_EVENT_WRITE CACHE_FLUSH_TS with IRQ to the context's end-of-pipe timestamp, plus a CACHE_FLUSH_TS without
+   IRQ to the ring's timestamp (internal commands: one event, with IRQ, to the ring's).
+8. CP_SET_MARKER 0x100 (IFPC allowed again); optional CP_WAIT_FOR_IDLE; CP_SET_SECURE_MODE 0 after secure jobs.
+9. With preemption: CP_MEM_WRITE 0, 0 to the current ring's scratch slot, then CP_CONTEXT_SWITCH_YIELD 0, 0, 1, 0.
+10. Non-APRIV parts, synchronous submits only: CP_WHERE_AM_I to refresh the read-pointer shadow.
+
+**Preemption records (KGSL).** Per ring: a privileged record of 2112 KiB (2496 KiB on A660, A635 and A662), 16 KiB
+aligned, plus a secure record of the same size. Linux uses 4192 KiB (10.7). The header is the same (magic
+0xAE399D6E, info, errno, data, cntl, rptr, wptr, pad, rptr_addr, rbase, counter; KGSL has no bv_rptr_addr). SMMU
+info: magic 0x241350D5, ttbr0 = default page table, asid 0xDECAFBAD, context_idr 0; CP_CONTEXT_SWITCH_SMMU_INFO
+(64-bit) = its address when per-process page tables are used.
+
+**Trigger (KGSL).**
+
+1. State NONE -> START; choose the highest-priority ring with work. Same ring or none: only refresh CP_RB_WPTR,
+   state NONE.
+2. Copy the target's TTBR0/CONTEXTIDR from scratch into the SMMU info and its write pointer into record.wptr.
+3. Keep GX powered: on A660, A635 and A662 GMU_PWR_COL_PREEMPT_KEEPALIVE (0x1f8c4) = 1; on the other GMU parts set
+   bit 1 of GMU_AO_SPARE_CNTL (0x23b16). Parts without a GMU skip this.
+4. Fenced writes (6.2, WRITEDROPPED1 mask) of CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR LO (0x008a3) and HI,
+   CP_CONTEXT_SWITCH_PRIV_SECURE_RESTORE_ADDR LO/HI (0x008a5/0x008a6) = the target's secure record, and
+   CP_CONTEXT_SWITCH_NON_PRIV_RESTORE_ADDR LO/HI (0x008a7/0x008a8) = the user-record address from the target's
+   scratch slot. (Linux writes only the SMMU info and the non-secure restore address.)
+5. Start a 10 s watchdog; state TRIGGERED; fenced write CP_CONTEXT_SWITCH_CNTL = level << 6 | 1, plus bit 9
+   (skip save/restore) and bit 8 (use GMEM): KGSL defaults level 1, both bits set, giving 0x341 as in Linux. A failed
+   fenced write is a GMU fault and starts recovery.
+
+**Completion (KGSL).** On CP_SW: TRIGGERED -> PENDING. If CP_CONTEXT_SWITCH_CNTL bit 0 is still set, state COMPLETE
+and let the dispatcher worker re-check (assumed to be a race); the worker treats it as a fault if it persists.
+Otherwise drop the keep-alive, stop the watchdog, read CP_CONTEXT_SWITCH_LEVEL_STATUS (0x008ab) for tracing, make
+the target ring current, write its CP_RB_WPTR, state NONE, and trigger again. States: NONE, START, TRIGGERED,
+FAULTED, PENDING, COMPLETE.
 
 ## 11. Rendering and compute state
 
@@ -847,7 +1104,11 @@ Every command buffer must assume nothing about GPU state (another process may ha
    - CP_SET_DRAW_STATE with DISABLE_ALL_GROUPS (drop draw-state groups inherited from earlier IBs).
 6. CCU placement for sysmem (11.4).
 
-The magic register values are unexplained chicken bits; they must match the table (unverified meaning).
+The magic register values are the proprietary driver's chicken bits and must match the table. The sources name
+only a few of their fields (register database): PC_MODE_CNTL [4:0] is a primitive-fetch depth (higher is faster),
+bit 5 serializes the primitive pipeline (slower, once used against vertex corruption); GRAS_DBG_ECO_CNTL bit 11
+LRZCACHELOCKDIS; SP_CHICKEN_BITS bit 1 EOLM_ENABLE (waves may be released once all invocations signal end of local
+memory). KGSL does not write any of these registers, and no source names the other bits (section 19).
 
 ### 11.2 Draw-state groups
 
@@ -929,7 +1190,9 @@ idle on A6xx):
   for example an MSAA resolve of a format the resolve event cannot average, an unaligned store, a stencil-only
   S8 store, a custom resolve) must keep its bin buffers below the colour cache offset, and below the depth cache
   offset as well when depth/stencil is resolved through the CCU. Turnip chooses this "avoid CCU" layout per render
-  pass; Gallium does not, and relies on its CP_BLIT per-bin resolves not colliding (unverified that this is safe).
+  pass; Gallium does not. By the rule above, a Gallium pass that resolves with CP_BLIT while bins reach into the
+  colour-cache area can have its bin contents overwritten by the CCU; no source says Gallium avoids that case, so a
+  new driver should follow Turnip (a hardware test is listed in section 19).
 
 ### 11.5 Binning and per-bin rendering
 
@@ -1122,16 +1385,26 @@ AdrenoA6xx.CpAndDescriptors.md. Construction rules:
   depth).
 - Dword 6: MIN_LOD_CLAMP, or PLANE_PITCH for multi-plane, or LOG2_PHASES / DILATION for weight tables.
 - Dwords 7-8: UBWC metadata address (or plane 1 address); dword 8 also FILTER_SIZE for weight tables.
-- Dword 9: FLAG_BUFFER_ARRAY_PITCH [16:0], or plane 2 low. Mesa writes the metadata layer size in bytes >> 6 into
-  this field: the register database declares the field as bytes >> 4, and Mesa passes the size >> 2 into that
-  conversion. Mesa's value (bytes >> 6) is the one used in practice; the database's unit label is therefore
-  unverified. Dword 10: FLAG_BUFFER_PITCH [6:0] = metadata pitch in bytes
+- Dword 9: FLAG_BUFFER_ARRAY_PITCH [16:0] = metadata layer size in bytes >> 6 (64-byte units), or plane 2 low.
+  The register database's field definition shifts its argument right by 4, and every Mesa caller passes the size
+  already shifted right by 2, so the stored value is bytes >> 6. The same holds for the render-target flag-buffer
+  ARRAY_PITCH fields ([28:11], the database shifts by 7; Mesa passes size >> 2, so the stored unit is 512 bytes),
+  which RB_DEPTH_FLAG_BUFFER_PITCH, the colour flag-buffer pitches and the resolve flag-buffer pitch share. Dword 10: FLAG_BUFFER_PITCH [6:0] = metadata pitch in bytes
   (one byte per compression block, 64-aligned) >> 6, FLAG_BUFFER_LOGW / LOGH [11:8] / [15:12] = ceil(log2(ceil(width
   / block_w))) and likewise for height (base-level size), or plane 2 high.
 - Texel buffers: base aligned down to 64 bytes and STARTOFFSETTEXELS = misalignment / element size; WIDTH =
-  elements & 0x7fff, HEIGHT = elements >> 15; STRUCTSIZETEXELS; TYPE BUFFER. Mesa's SSBO-through-texture path puts
-  the size << 6 in dwords 7-8 and the address in dwords 11-12 (software convention, unverified as hardware
-  meaning).
+  elements & 0x7fff, HEIGHT = elements >> 15; STRUCTSIZETEXELS; TYPE BUFFER. When Mesa's D3D12-style buffer range
+  emulation is on (Turnip `enable_ssbo_emulation`), it also stores E = byte size << 6 in dwords 7-8 through the
+  FLAG_LO/FLAG_HI fields: dword 7 = E & 0x07ffffe0 (FLAG_LO is bits [31:5]; Mesa keeps only E bits [26:5], so
+  dword 7 bits [26:6] hold size bits [20:0]) and dword 8 bits [16:0] = E >> 26 (size bits [36:20]; size bit 20
+  appears in both dwords). It stores the unaligned 64-bit address in dwords 11-12. Turnip's emulated texel buffers
+  encode E = `(elements | offset_in_texels << 30) << 6` in dwords 7-8 the same way instead. The hardware side is the ir3 instruction RESBASE (cat6, opcode 0b001100, Mesa `isa/ir3-cat6.xml`):
+  it returns to the shader, as two components, the value held in the descriptor's FLAG_LO/FLAG_HI fields, and 0
+  when the descriptor's element count is 0. So dwords 7-8 of a buffer descriptor are a hardware-readable 64-bit
+  field whose content software chooses; the shader uses it for bounds checks. Mesa's `freedreno_layout.h` names
+  dwords 7 and 11 as the two places this emulation fills; both overlap UBWC flag-buffer fields that buffers do not
+  use, and no source names an instruction that returns dwords 11-12. Mesa gives an empty buffer WIDTH 1 so that RESBASE still
+  returns the stored value.
 - GMEM surfaces are TILE6_2 with WZYX swap.
 
 ## 12. Display
@@ -1223,7 +1496,45 @@ Suspend:
 4. Disable clocks, release the GX domain, drop the OPP, release the wrapper device.
 5. Zero the read-pointer shadow; reset preemption records.
 
-A612 uses an RGMU (reduced GMU) with its own firmware and the GMU-wrapper style callbacks (AdrenoGmu.md).
+**Wrapper register window (Linux `a6xx_gmu.c`, `a6xx_gpu.c`; DT `sm6115.dtsi`, `agatti.dtsi`).** The wrapper node's
+`gmu` region is the same register window a GMU node maps (section 4.1), so registers keep their GMU-space offsets.
+There is no processor, firmware, HFI, fence or OOB vote: Linux skips the AHB fence, keep-alive and GMU idle checks on
+wrapper parts. Registers the GPU driver uses through it:
+
+| Offset | Register | Use on wrapper parts |
+|---|---|---|
+| 0x1a880 | GPU_GMU_GX_SPTPRAC_CLOCK_CONTROL | HWCG steps 4 and 6 (bit 0; not on A610/A702). |
+| 0x1a881 | GMU_GX_SPTPRAC_POWER_CONTROL | A619-holi SPTPRAC: 0x778000 = power on, then poll GMU_SPTPRAC_PWR_CLK_STATUS until (value & 0x38) == 0x28 (1 us steps, 100 us); 0x778001 = power off, then poll for bit 2 (100 us steps, 10 ms). |
+| 0x1f8d0 | GMU_SPTPRAC_PWR_CLK_STATUS | SPTPRAC and GX power state, as above. |
+| 0x24403 | GPU_CC_GX_GDSCR | Bit 11 (retention) set before SPTPRAC power-off. |
+| - | GMU AO CGC_MODE/DELAY/HYST, GPU_CX_BUSY_MASK, CX POWER_COUNTER_SELECT_0/1 and ENABLE | HWCG (15.4) and 7.2 step 23, unchanged. |
+
+Offsets of the AO/CX registers are in AdrenoA6xx.Registers.md and AdrenoGmu.md.
+
+**RGMU (A612; KGSL `adreno_a6xx_rgmu.c`).** Linux's catalog lists A612 with `a612_rgmu.bin` but drives it through
+the wrapper callbacks; KGSL runs the RGMU, a Cortex-M3 with no HFI queues. Device-tree resources: interrupts
+`kgsl_oob` and `kgsl_rgmu`, regulators `vddcx` and `vdd`, clocks `core`, `gmu` (200 MHz), `apb_pclk`. Boot:
+
+1. CX GDSC on, clocks on. Write all ones to GMU2HOST_INTR_CLR and GMU_AO_HOST_INTERRUPT_CLR; GMU2HOST_INTR_MASK =
+   ~0xff000000 (bits 24-31 unmasked); GMU_AO_HOST_INTERRUPT_MASK = ~(1 << 3).
+2. GMU_GENERAL_7 (0x1f9cc) = 1 (keep the TCM contents across power collapse).
+3. Copy the firmware dwords, unchanged, into the RGMU instruction TCM at GMU-space dword 0x1b400 and up.
+4. With IFPC: GMU_PWR_COL_INTER_FRAME_HYST (0x1f8c1) = 0x000a1680 and GMU_PWR_COL_INTER_FRAME_CTRL (0x1f8c0) = 1.
+5. RGMU_CX_INTR_GEN_EN (0x1f80f) = 0x20060; GMU_AO_INTERRUPT_EN (0x23b03) = 0x8; HOST2GMU_INTR_EN_2 (0x1f999) =
+   0x00ff0000; HOST2GMU_INTR_EN_3 (0x1f99a) = 0xff000000.
+6. GMU_AHB_FENCE_RANGE_0 (0x23b11) = 0x80a008a0; GMU_AO_AHB_FENCE_CTRL = 0 (allow all writes).
+7. With BCL: GPU_GMU_AO_GPU_LM_GLM_HW_CRC_DISABLE (0x23b82) = 0.
+8. RGMU_CX_PCC_CTRL (0x1f838) = 0, then 1 (start the core); poll RGMU_CX_PCC_INIT_RESULT (0x1f839) bit 0 for up to
+   100 ms. The firmware version is then in GMU_GENERAL_0 (0x1f9c5).
+
+OOB request n (0 = GPU, 1 = performance counters): HOST2GMU_INTR_SET (0x1f994) = 1 << (n + 16); poll
+GMU2HOST_INTR_INFO (0x1f992) for that bit up to 100 ms; write it to GMU2HOST_INTR_CLR (0x1f991). Release: SET =
+1 << (n + 24). GX is on when GMU_SPTPRAC_PWR_CLK_STATUS bit 6 is clear; entering IFPC waits up to 100 ms for bit 6.
+Interrupts: GMU_AO_HOST_INTERRUPT_STATUS (0x23b05) bit 3 = fence error; GMU2HOST_INTR_INFO bit 24 = error message
+from the firmware, treated as an RGMU fault. Slumber: RBBM_BLOCK_GX_RETENTION_CNTL = 0, GBIF client halt;
+power-counter enable = 0; with BCL set GLM_HW_CRC_DISABLE = 1, wait up to 10 ms for GLM_SLEEP_STATUS (0x23b81) bit 1
+and clear GLM_SLEEP_CTRL (0x23b80) bit 7; GBIF arbiter halt then GBIF_HALT = 0; interrupts off, clocks off, CX GDSC off
+(wait up to 5 s). Halt on fault: mask interrupts, PCC_CTRL = 0, GMU_AO_AHB_FENCE_CTRL = 0. Reset = slumber then boot.
 
 ### 15.3 Frequency and speed bins
 
@@ -1237,8 +1548,9 @@ Enable (state = on) or disable:
 1. If the chip has no HWCG table (the generic A618 entry, revn 618), do nothing at all.
 2. GMU space: GPU_GMU_AO_GMU_CGC_MODE_CNTL = gmu_cgc_mode (section 1.2) or 0; GPU_GMU_AO_GMU_CGC_DELAY_CNTL = 0x11
    on A612, 0x111 on the entries with revn 618 or 619, else 0x10111 (or 0); GPU_GMU_AO_GMU_CGC_HYST_CNTL = 0x55 on
-   A612, 0x555 on revn 618/619, else 0x5555 (or 0). (The SM7150 A618 entry has no revn and so gets 0x10111 and
-   0x5555; whether that is intended is unknown.)
+   A612, 0x555 on revn 618/619, else 0x5555 (or 0). The SM7150 A618 entry has no revn and so gets 0x10111 and
+   0x5555 in Linux. KGSL gives every A615-family part (A615, A616, A618, A619, any SoC) 0x111 and 0x555, with mode
+   0x222 (section 7.6), so 0x111/0x555 is the vendor value for SM7150 too; the mainline driver follows Linux.
 3. Target RBBM_CLOCK_CNTL value: on = 0x8aa8aa02 on A630, 0xaaa8aa82 on A610/A612, 0xaaaaaa82 on A702,
    0x8aa8aa82 otherwise; off = 0. If RBBM_CLOCK_CNTL already holds it, stop.
 4. Except A610/A612/A702: clear bit 0 of GPU_GMU_GX_SPTPRAC_CLOCK_CONTROL (GMU space).
@@ -1260,6 +1572,27 @@ reference driver ignores a timeout and continues (a new driver should at least l
   3. GBIF_HALT = 2 (halt all clients); wait for GBIF_HALT_ACK bit 1.
   4. GBIF_HALT = 0.
   (The release of RBBM_GBIF_HALT happens in the next hw_init.)
+
+KGSL (`adreno_a6xx.c`, `adreno_a6xx_gmu.c`) polls the same acknowledge bits every 100 us for 100 ms, logs a timeout
+and returns an error. Every A6xx KGSL back end installs its own reset routine, so the generic `adreno.c` fallback
+(soft reset, then up to four more power-up attempts 20 ms apart) is not used on A6xx. On parts without a GMU
+(`a6xx_reset`: A610 and A619-holi; KGSL has no A702 entry) the routine runs the bus halt above (A619-holi: RBBM_GPR0_CNTL = 0x1e0 and the
+VBIF_GX_RESET_STATUS 0xf0 ack instead of RBBM_GBIF_HALT) and, if the halt times out, returns the error at once with
+no soft reset and no power cycle; the dispatcher then stops the kernel (BUG) because the reset failed. If the halt
+succeeds it powers the GPU off and starts it once. On GMU parts (`a6xx_gmu_reset`) the recovery path does not depend
+on the halt succeeding: it powers SPTPRAC off, clears the fence status (GMU_AHB_FENCE_STATUS_CLR (0x23b14) = 7),
+opens the fence, resets the GMU's Cortex-M3 (GMU_CM3_SYSRESET (0x1f800) = 1), halts the GBIF (RBBM_GBIF_HALT with
+GX ack if GX is on, then GBIF_HALT clients bit 0, then arbiter bit 1; skipped on A630), sets GBIF_HALT = 0, writes
+RBBM_SW_RESET_CMD = 1 if GX is on (not released), waits 100 us and forces the GX GDSC off (A660: clears
+GPU_CPR_FSM_CTL bit 0 and waits 520 ns first), then the CX GDSC, so the power collapse clears whatever state a failed
+halt left, and boots the GMU again. RGMU parts reset by running the slumber sequence then the boot sequence (15.2).
+Linux ignores the timeout (above) and also ends in a full power cycle (15.6). The mainline driver follows the Linux
+behaviour.
+
+A619-holi (KGSL `gx_cpr_toggle`): after a reset, in the device-tree region `gx_cpr`, read the CPR FSM control
+register (byte offset 0x4), write it back with bits [3:0] cleared, wait 5 us, write the original value with bit 0
+set. KGSL describes this as switching the GX core-power-reduction closed loop off and on again, to recover CPR
+measurements that stall under some conditions. Linux does not do this.
 
 ### 15.6 Reset and recovery
 
@@ -1294,13 +1627,19 @@ and the SoC's thermal framework (`#cooling-cells` on the GPU node).
 | GEN3 (early preamble) | Draws skipped for zero instances can still run the FS early preamble of the last draw (possibly from another process). | Reset SP_PS_CNTL_0 at command-stream start. |
 | All | LRZ cache returns stale data after switching LRZ buffers. | LRZ_FLUSH before changing GRAS_LRZ_BUFFER_BASE. |
 | A615, A616, A618, A619 (Mesa "blit_wfi_quirk") | A 2D blit may start before earlier draws finish (hardware cause not described). | CP_WAIT_FOR_IDLE immediately before every CP_BLIT (Turnip does this unconditionally on these parts). |
-| GEN1/GEN2 (Mesa quirks) | indirect_draw_wfm, indirect_multi_binning, draw_auto_stale_stride, predicated_binning, depth_bounds_require_depth_test. | See the Mesa device table; each is a user-mode workaround (exact behaviour unverified). |
+| GEN1 (including A620 and A702) and GEN2 (Mesa indirect_draw_wfm_quirk) | The latest known a630_sqe.fw reads the indirect-draw parameters of CP_DRAW_INDIRECT_MULTI without first waiting for a preceding CP_WAIT_FOR_IDLE, so it can read parameters that earlier work has not finished writing. a650_sqe.fw is fixed. | Emit CP_WAIT_FOR_ME before every indirect draw (Turnip) or whenever a barrier asks for indirect-argument visibility (Gallium). |
+| a630_sqe.fw parts except A620 and A702 (indirect_multi_binning_quirk) | In a GMEM pass with a visibility stream, CP_DRAW_INDIRECT_MULTI skips a draw with zero vertices but non-zero instances while binning (no visibility entry) but counts it while rendering, so the draw index and the visibility stream fall out of step and the next visible draw hangs the GPU. The legacy CP_DRAW_INDIRECT / CP_DRAW_INDX_INDIRECT packets are not affected. | Use the legacy packets (one per draw) when possible, otherwise render the pass in sysmem mode (no binning). |
+| a630_sqe.fw parts except A620 and A702 (draw_auto_stale_stride_quirk) | The latest a630_sqe.fw can read PC_AUTO_VERTEX_STRIDE before the CP has written it for CP_DRAW_AUTO. | Write PC_AUTO_VERTEX_STRIDE with a type-4 packet right before every CP_DRAW_AUTO. |
+| a630_sqe.fw parts except A620 and A702 (predicated_binning_quirk) | Newer a630_sqe.fw versions (Mesa: 016ee176 and up to 016ee17a work; 016ee207 is broken, and is the version in current linux-firmware, whose `a630_sqe.fw` second dword reads 0x016ee207) apply visibility skipping before predication in CP_DRAW_INDX and CP_DRAW_INDX_OFFSET, so a draw skipped by predication has no visibility entry and the next non-predicated draw hangs. Predicating a whole render pass works. | Render a pass that starts conditional rendering inside it in sysmem mode. |
+| GEN1/GEN2 (depth_bounds_require_depth_test_quirk) | Depth-bounds test without depth test on a UBWC depth attachment hangs the GPU. | When depth bounds is on and depth test is off, enable depth test with function ALWAYS and depth writes off. |
 | GEN1/GEN2/GEN3 (QCTDD05884411) | Stencil with Z32F_S8 and early Z misbehaves when the shader discards. | Use LATE_Z in that case. |
 | A640/A680 | MSAA Z24S8 with UBWC broken (broken_msaa_z24s8_ubwc_quirk). | Do not compress MSAA Z24S8. |
 | A690 | Depth/stencil UBWC broken (broken_ds_ubwc_quirk). | Do not compress depth/stencil. |
 | GEN3/GEN4 | Instruction cache limit 128 hangs. | Use at most 127. |
 | GEN3/GEN4 | Hardware supports a linear-mipmap threshold in blocks, but the proprietary driver does not enable it. | Leave TPL1_DBG_ECO_CNTL LINEAR_MIPMAP_FALLBACK_IN_BLOCKS clear. |
-| All A6xx | Preemption hardware present but not enabled by the reference kernel. | Single effective ring (section 10.7). |
+| All A6xx | Preemption hardware present; Linux does not enable it, KGSL does (all but A650 v1 and A635). | Single ring in Linux (10.7); KGSL protocol in 10.8. |
+| A620, A621, A640, A650, A660, A635, A662, A680 (KGSL `disable_tseskip`) | KGSL disables the TSE skip / VCC cache skip. | PC_DBG_ECO_CNTL bit 9 (KGSL only, 7.6). |
+| A615 family (KGSL) | UCHE_GBIF_GX_CONFIG must be restored after IFPC. | Included in KGSL's power-up list (7.6). |
 
 ## 17. Kernel-to-user interface
 
@@ -1345,30 +1684,73 @@ VM_BIND (user-managed address space after SET_PARAM EN_VM_BIND).
 13. In user space: surface layout (9.4), descriptors (11.11), GMEM layout and binning (11.3-11.5), CCU placement,
     LRZ, resolves, events and flush rules, the 2D engine and compute dispatch.
 14. Optional: crash dumper and debug-bus state capture; performance counters.
+15. Optional, following KGSL: IFPC with the power-up register list and the spin-locked CP_ME_INIT field (7.6), and
+    multi-ring preemption with its per-submit packets (10.8); RGMU support for A612 (15.2).
 
 ## 19. Open gaps
 
-- Nothing here was tested on hardware; all sequences come from the Linux and Mesa sources.
-- Preemption is not enabled on A6xx by the reference kernel; the preemption description is from shared A6xx/A7xx
-  code and is unverified on A6xx.
-- A605, A608, A613, A616, A620 and A644 appear only in Mesa's device table; the kernel catalog has no entries for
-  them (no init values, firmware names or protect tables).
-- The meaning of the "magic" registers, the HWCG table values, PC_DBG_ECO_CNTL thresholds, ROQ thresholds,
-  CP_CHICKEN_DBG values and many UNKNOWN registers is not documented in the sources.
-- The register database does not record access direction (read-only vs read/write).
-- The GMU-wrapper register block layout and the RGMU interface are not covered here (see AdrenoGmu.md).
-- The SMMU aperture SCM call and the per-SoC SMMU integration (TTBR1 split, Qualcomm SMMU vs MMU-500) are only
-  outlined.
-- Bus-halt acknowledge polls time out after 1 s in the reference, which then continues silently; what the hardware
-  state is after such a timeout, and whether recovery should escalate, is unknown.
-- The reference kernel's A6xx submit path emits no preemption pseudo-registers, postamble or yield packets; whether
-  A6xx preemption works when forced on is unknown.
-- Gallium does not keep bin buffers clear of the CCU cache area when it resolves with CP_BLIT in GMEM mode (11.4);
-  whether that is safe on the hardware is not established.
-- The SM7150 A618 catalog entry has no revn, so it gets the generic CGC delay/hysteresis values (0x10111/0x5555)
-  rather than the A618/A619 values; whether that is intended is unknown.
-- The meanings of the Mesa quirk flags indirect_draw_wfm, indirect_multi_binning, draw_auto_stale_stride,
-  predicated_binning and depth_bounds_require_depth_test (hardware cause) are not described in the sources.
-- SQE microcode internals and the CP_ME_INIT dword meanings beyond those named in 7.2 step 36 are not documented.
-- ACPI (Windows-on-Arm) enumeration of the GPU is not covered.
-- The tiling/swizzle algorithm is documented from Mesa's CPU tiling code and its tests, not from hardware docs.
+Sources searched for every item: Linux, Mesa, Qualcomm KGSL `qcom-graphics-kernel` (25f92a7d) and its newer copies
+`qcom-graphics-kernel-lnx16` / `kgsl-gen8` (7f4e7b2, which add A611, A622, A642, A643, A702 and A704 but still no
+A605, A608 or A613), the older KGSL trees under `reference/` (`msm-3.4-kgsl`, `kgsl-msm8994`, `kgsl-apq8084`),
+linux-firmware headers, and a web search by hardware name. Each gap carries its class.
+
+**No public source.**
+
+- **A605, A608, A613.** Only Mesa's device table names them (A605 with A610; A608 and A613 with A612). No Linux or
+  KGSL tree has a catalog entry, so their chip ids, firmware names, zap images, protect, HWCG and GBIF tables, CGC
+  values and hang-detect values are unknown. Experiment: on a device with one of them, read the device-tree
+  `compatible` / chip id and the firmware names its vendor kernel loads, then boot with the A610 (A605) or A612
+  (A608/A613) values and compare RBBM_STATUS, the protect-fault behaviour and clock-gating status (RBBM_CLOCK_CNTL
+  read-back) against those parts.
+- **CP_ME_INIT field 7.** The payload of the plain register init list (bit 7) is not built by any Linux, KGSL
+  (A3xx-A7xx) or Mesa source. A driver does not need it: bit 8 (the spin-locked list, 7.6) covers the same purpose.
+  Experiment: send CP_ME_INIT with only bit 7 set and a varying number of payload dwords and watch for
+  CP_OPCODE_ERROR / the read pointer.
+- **ACPI (Windows-on-Arm).** No reference tree enumerates the GPU from ACPI (Linux and KGSL are device-tree only) and
+  a web search found no published `_HID` or resource layout for the Adreno device. Experiment: dump the DSDT of a
+  Snapdragon 8cx / 7c laptop (`acpidump`) and map the GPU, GMU and SMMU devices' resources to the device-tree regions
+  of section 4.1.
+
+**Hardware internal, not needed by a driver.**
+
+- **Magic registers.** The meaning of most bits of the per-chip "magic" registers (AdrenoA6xx.Tables.md section 3),
+  PC_POWER_CNTL, VFD_POWER_CNTL, RB_RBP_CNTL, RB_DBG_ECO_CNTL, UCHE_UNKNOWN_0E12, the HWCG table values, the
+  PC_DBG_ECO_CNTL threshold field, GBIF_CX_CONFIG [9:6] on A662, UCHE_GBIF_GX_CONFIG 0x010200f9 and CP_CHICKEN_DBG
+  bits other than bit 2 is not described by any source; only the fields listed in 11.1 and 7.6 are named. A driver
+  writes the listed values unchanged, as both Linux and KGSL do, and needs no further meaning. Experiment if wanted:
+  toggle one bit at a time while running the dEQP subsets that exercise the block (dEQP-VK.draw, .renderpass,
+  .texture) and record hangs, corruption and performance-counter changes.
+- **Register access direction.** The register database records no read-only / write-only / read-write attribute,
+  and neither KGSL's `a6xx_reg.h` nor Linux adds one. A driver only reads registers documented as status and writes
+  the ones the sequences write, so it does not need the attribute. Experiment: write a known pattern to each
+  register with GX on, read it back, and restore the value (skip the CP, RBBM_SW_RESET and halt registers).
+- **SQE microcode internals.** The microcode's own algorithms (what each opcode handler does step by step, the
+  meaning of SQE control registers beyond those Mesa's qrisc tools name) are only available by disassembling the
+  firmware with Mesa's tools. The driver loads the image unchanged (8.1) and talks to it only through the packets.
+
+**Needs a hardware test** (a source documents the behaviour, but nothing was run on hardware):
+
+- Every sequence in this document: nothing here was measured; all values come from Linux, Mesa and KGSL.
+- Preemption on A6xx: KGSL documents and enables it (10.8), Linux does not (10.7). Test: run two rings of different
+  priority with KGSL's sequence and check that CP_SW arrives, CP_CONTEXT_SWITCH_CNTL bit 0 clears and both rings'
+  results are correct; then repeat with Linux's sequence to confirm that it is incomplete.
+- CP_ME_INIT bit 4 (draw-call filter range) on A6xx: the two-dword start/end (inclusive) payload comes from KGSL's
+  A5xx code, which never sets the bit. Test: send CP_ME_INIT with bit 4 and a range that excludes draw 0, and check
+  whether draws outside the range are skipped.
+- Tiling and UBWC swizzle (9.4): documented only from Mesa's CPU tiling code and its tests. Test: render a gradient
+  with the GPU into a TILE6_3 / UBWC surface and compare it byte for byte with Mesa's CPU tiler output.
+- CCU placement (11.4): the overlap rule comes from Turnip; Gallium does not follow it for CP_BLIT resolves. Test: a
+  GMEM pass whose bins reach into the colour-cache area and that resolves with CP_BLIT, comparing against sysmem
+  rendering.
+- Bus halt after a timeout (15.5): Linux ignores the timeout and power-cycles; KGSL's GMU path power-cycles whatever
+  the halt did, while its no-GMU path gives up (and stops the kernel) when the halt times out. Whether a soft reset
+  alone is enough after a failed halt is untested. Test: force a halt timeout (halt with a CP job stalled on an SMMU
+  fault) and try a soft reset first.
+- KGSL-versus-Linux values (7.6, AdrenoA6xx.Kgsl.md): hang-detect counts, prim_fifo thresholds, ROQ thresholds on
+  A620/A621/A635, the two HWCG entries, the protect ranges and CGC delay/hysteresis on SM7150 A618 differ. Both
+  drivers ship; which is better is a measurement (hang-detect false positives, power, performance).
+- Buffer-descriptor dwords 7-8 read by RESBASE (11.11): Mesa's ISA description states it; confirm by reading a
+  stored value back through RESBASE in a compute shader.
+
+**Maintenance note.** AdrenoA6xx.Tables.md, "Raw magic register values", carries one hand-edited sentence (a pointer
+to 11.1 and this section) because its generator was not available; regenerating that companion would revert it.

@@ -13,8 +13,10 @@ The header kind is chosen by the HEADER_VERSION field: bits 87:85 (word 2, bits 
 SELECT_ONE_D_BUFFER = 0, SELECT_PITCH_COLOR_KEY = 1, SELECT_PITCH = 2, SELECT_BLOCKLINEAR = 3, SELECT_BLOCKLINEAR_COLOR_KEY = 4;
 bits 127:124 (word 3, bits 31:28) in the version-2 layouts, with SELECT_PITCH_COLOR_KEY_V2 = 1, SELECT_PITCH_V2 = 2,
 SELECT_BLOCKLINEAR_V2 = 3, SELECT_BLOCKLINEAR_COLOR_KEY_V2 = 4, SELECT_ONE_D_RAW_TYPED = 5, SELECT_ONE_D_STRUCT_BUF = 6.
-The colour-key layouts (`BLCK`, `PITCHCK`) and the structured-buffer layout (`1DSB`) are defined by the headers but never
-written by NVK, so they are not reproduced here; their behaviour is (unverified).
+The colour-key layouts (`BLCK`, `PITCHCK`) and the structured-buffer layout (`1DSB`) are tabulated in
+[Colour-key and structured-buffer headers](#colour-key-and-structured-buffer-headers). NVK never writes them, so their
+field layout is NVIDIA's header definition with no driver use behind it, and the effect of COLOR_KEY_OP and COLOR_KEY_VALUE
+(no values are defined for them) is not described by any source.
 
 Shaders name a texture by a 32-bit handle: bits 19:0 are the index of the texture header in the header pool
 (SET_TEX_HEADER_POOL) and bits 31:20 the index of the sampler in the sampler pool (SET_TEX_SAMPLER_POOL); this split
@@ -918,6 +920,255 @@ Source header: `clcb97tex.h`, field prefix `NVCB97_TEXHEAD_V2_1DRT_`. 17 fields.
 | 0x34 | SIZES_1D_R8_SRGB |
 | 0x3f | SIZESV2_CS_BITFIELD_SIZE |
 
+## Colour-key and structured-buffer headers
+
+Generated from the same headers by the field parser used for the tables above. The enumerated fields that are not listed
+in full (COMPONENTS, RESOURCE_VIEW_COHERENCY_HASH, TEXTURE_TYPE) have exactly the value lists of the layout without colour
+key (checked by comparing the headers' value definitions).
+
+### TEXHEAD_BLCK
+
+Version 1 block-linear header with colour key (HEADER_VERSION = SELECT_BLOCKLINEAR_COLOR_KEY). Source header: `clc597tex.h`, field prefix `NVC597_TEXHEAD_BLCK_`. 56 fields.
+
+| Bits | Word | Word bits | Field | Values |
+|---|---|---|---|---|
+| 6:0 | 0 | 6:0 | COMPONENTS | 78 values, the same list as the field of that name in the layout without colour key |
+| 9:7 | 0 | 9:7 | R_DATA_TYPE | NUM_SNORM=1, NUM_UNORM=2, NUM_SINT=3, NUM_UINT=4, NUM_SNORM_FORCE_FP16=5, NUM_UNORM_FORCE_FP16=6, NUM_FLOAT=7 |
+| 12:10 | 0 | 12:10 | G_DATA_TYPE | NUM_SNORM=1, NUM_UNORM=2, NUM_SINT=3, NUM_UINT=4, NUM_SNORM_FORCE_FP16=5, NUM_UNORM_FORCE_FP16=6, NUM_FLOAT=7 |
+| 15:13 | 0 | 15:13 | B_DATA_TYPE | NUM_SNORM=1, NUM_UNORM=2, NUM_SINT=3, NUM_UINT=4, NUM_SNORM_FORCE_FP16=5, NUM_UNORM_FORCE_FP16=6, NUM_FLOAT=7 |
+| 18:16 | 0 | 18:16 | A_DATA_TYPE | NUM_SNORM=1, NUM_UNORM=2, NUM_SINT=3, NUM_UINT=4, NUM_SNORM_FORCE_FP16=5, NUM_UNORM_FORCE_FP16=6, NUM_FLOAT=7 |
+| 21:19 | 0 | 21:19 | X_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 24:22 | 0 | 24:22 | Y_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 27:25 | 0 | 27:25 | Z_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 30:28 | 0 | 30:28 | W_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 31 | 0 | 31 | PACK_COMPONENTS |  |
+| 36:32 | 1 | 4:0 | RESERVED1Y |  |
+| 38:37 | 1 | 6:5 | GOB_DEPTH_OFFSET |  |
+| 40:39 | 1 | 8:7 | RESERVED1X |  |
+| 63:41 | 1 | 31:9 | ADDRESS_BITS31TO9 |  |
+| 80:64 | 2 | 16:0 | ADDRESS_BITS48TO32 |  |
+| 84:81 | 2 | 20:17 | RESERVED_ADDRESS |  |
+| 87:85 | 2 | 23:21 | HEADER_VERSION | SELECT_ONE_D_BUFFER=0, SELECT_PITCH_COLOR_KEY=1, SELECT_PITCH=2, SELECT_BLOCKLINEAR=3, SELECT_BLOCKLINEAR_COLOR_KEY=4 |
+| 88 | 2 | 24 | RESERVED_HEADER_VERSION |  |
+| 92:89 | 2 | 28:25 | RESOURCE_VIEW_COHERENCY_HASH | 16 values, the same list as the field of that name in the layout without colour key |
+| 95:93 | 2 | 31:29 | RESERVED2A |  |
+| 98:96 | 3 | 2:0 | GOBS_PER_BLOCK_WIDTH | ONE_GOB=0 |
+| 101:99 | 3 | 5:3 | GOBS_PER_BLOCK_HEIGHT | ONE_GOB=0, TWO_GOBS=1, FOUR_GOBS=2, EIGHT_GOBS=3, SIXTEEN_GOBS=4, THIRTYTWO_GOBS=5 |
+| 104:102 | 3 | 8:6 | GOBS_PER_BLOCK_DEPTH | ONE_GOB=0, TWO_GOBS=1, FOUR_GOBS=2, EIGHT_GOBS=3, SIXTEEN_GOBS=4, THIRTYTWO_GOBS=5 |
+| 105 | 3 | 9 | RESERVED3Y |  |
+| 108:106 | 3 | 12:10 | TILE_WIDTH_IN_GOBS | ONE_GOB=0, TWO_GOBS=1, FOUR_GOBS=2, EIGHT_GOBS=3, SIXTEEN_GOBS=4, THIRTYTWO_GOBS=5 |
+| 109 | 3 | 13 | GOB3D |  |
+| 111:110 | 3 | 15:14 | RESERVED3Z |  |
+| 112 | 3 | 16 | LOD_ANISO_QUALITY2 |  |
+| 113 | 3 | 17 | LOD_ANISO_QUALITY | LOD_QUALITY_LOW=0, LOD_QUALITY_HIGH=1 |
+| 114 | 3 | 18 | LOD_ISO_QUALITY | LOD_QUALITY_LOW=0, LOD_QUALITY_HIGH=1 |
+| 116:115 | 3 | 20:19 | ANISO_COARSE_SPREAD_MODIFIER | SPREAD_MODIFIER_NONE=0, SPREAD_MODIFIER_CONST_ONE=1, SPREAD_MODIFIER_CONST_TWO=2, SPREAD_MODIFIER_SQRT=3 |
+| 121:117 | 3 | 25:21 | ANISO_SPREAD_SCALE |  |
+| 122 | 3 | 26 | USE_HEADER_OPT_CONTROL |  |
+| 123 | 3 | 27 | DEPTH_TEXTURE |  |
+| 127:124 | 3 | 31:28 | MAX_MIP_LEVEL |  |
+| 144:128 | 4 | 16:0 | WIDTH_MINUS_ONE |  |
+| 145 | 4 | 17 | DEPTH_MINUS_ONE_BIT14 |  |
+| 146 | 4 | 18 | HEIGHT_MINUS_ONE_BIT16 |  |
+| 149:147 | 4 | 21:19 | ANISO_SPREAD_MAX_LOG2 |  |
+| 150 | 4 | 22 | S_R_G_B_CONVERSION |  |
+| 154:151 | 4 | 26:23 | TEXTURE_TYPE | 13 values, the same list as the field of that name in the layout without colour key |
+| 156:155 | 4 | 28:27 | SECTOR_PROMOTION | NO_PROMOTION=0, PROMOTE_TO_2_V=1, PROMOTE_TO_2_H=2, PROMOTE_TO_4=3 |
+| 159:157 | 4 | 31:29 | BORDER_SIZE | BORDER_SIZE_ONE=0, BORDER_SIZE_TWO=1, BORDER_SIZE_FOUR=2, BORDER_SIZE_EIGHT=3, BORDER_SAMPLER_COLOR=7 |
+| 175:160 | 5 | 15:0 | HEIGHT_MINUS_ONE |  |
+| 189:176 | 5 | 29:16 | DEPTH_MINUS_ONE |  |
+| 190 | 5 | 30 | RESERVED5A |  |
+| 191 | 5 | 31 | NORMALIZED_COORDS |  |
+| 192 | 6 | 0 | COLOR_KEY_OP |  |
+| 197:193 | 6 | 5:1 | TRILIN_OPT |  |
+| 210:198 | 6 | 18:6 | MIP_LOD_BIAS |  |
+| 214:211 | 6 | 22:19 | ANISO_BIAS |  |
+| 216:215 | 6 | 24:23 | ANISO_FINE_SPREAD_FUNC | SPREAD_FUNC_HALF=0, SPREAD_FUNC_ONE=1, SPREAD_FUNC_TWO=2, SPREAD_FUNC_MAX=3 |
+| 218:217 | 6 | 26:25 | ANISO_COARSE_SPREAD_FUNC | SPREAD_FUNC_HALF=0, SPREAD_FUNC_ONE=1, SPREAD_FUNC_TWO=2, SPREAD_FUNC_MAX=3 |
+| 221:219 | 6 | 29:27 | MAX_ANISOTROPY | ANISO_1_TO_1=0, ANISO_2_TO_1=1, ANISO_4_TO_1=2, ANISO_6_TO_1=3, ANISO_8_TO_1=4, ANISO_10_TO_1=5, ANISO_12_TO_1=6, ANISO_16_TO_1=7 |
+| 223:222 | 6 | 31:30 | ANISO_FINE_SPREAD_MODIFIER | SPREAD_MODIFIER_NONE=0, SPREAD_MODIFIER_CONST_ONE=1, SPREAD_MODIFIER_CONST_TWO=2, SPREAD_MODIFIER_SQRT=3 |
+| 255:224 | 7 | 31:0 | COLOR_KEY_VALUE |  |
+
+### TEXHEAD_PITCHCK
+
+Version 1 pitch-linear header with colour key (HEADER_VERSION = SELECT_PITCH_COLOR_KEY). Source header: `clc597tex.h`, field prefix `NVC597_TEXHEAD_PITCHCK_`. 48 fields.
+
+| Bits | Word | Word bits | Field | Values |
+|---|---|---|---|---|
+| 6:0 | 0 | 6:0 | COMPONENTS | 78 values, the same list as the field of that name in the layout without colour key |
+| 9:7 | 0 | 9:7 | R_DATA_TYPE | NUM_SNORM=1, NUM_UNORM=2, NUM_SINT=3, NUM_UINT=4, NUM_SNORM_FORCE_FP16=5, NUM_UNORM_FORCE_FP16=6, NUM_FLOAT=7 |
+| 12:10 | 0 | 12:10 | G_DATA_TYPE | NUM_SNORM=1, NUM_UNORM=2, NUM_SINT=3, NUM_UINT=4, NUM_SNORM_FORCE_FP16=5, NUM_UNORM_FORCE_FP16=6, NUM_FLOAT=7 |
+| 15:13 | 0 | 15:13 | B_DATA_TYPE | NUM_SNORM=1, NUM_UNORM=2, NUM_SINT=3, NUM_UINT=4, NUM_SNORM_FORCE_FP16=5, NUM_UNORM_FORCE_FP16=6, NUM_FLOAT=7 |
+| 18:16 | 0 | 18:16 | A_DATA_TYPE | NUM_SNORM=1, NUM_UNORM=2, NUM_SINT=3, NUM_UINT=4, NUM_SNORM_FORCE_FP16=5, NUM_UNORM_FORCE_FP16=6, NUM_FLOAT=7 |
+| 21:19 | 0 | 21:19 | X_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 24:22 | 0 | 24:22 | Y_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 27:25 | 0 | 27:25 | Z_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 30:28 | 0 | 30:28 | W_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 31 | 0 | 31 | PACK_COMPONENTS |  |
+| 36:32 | 1 | 4:0 | RESERVED1A |  |
+| 63:37 | 1 | 31:5 | ADDRESS_BITS31TO5 |  |
+| 80:64 | 2 | 16:0 | ADDRESS_BITS48TO32 |  |
+| 84:81 | 2 | 20:17 | RESERVED_ADDRESS |  |
+| 87:85 | 2 | 23:21 | HEADER_VERSION | SELECT_ONE_D_BUFFER=0, SELECT_PITCH_COLOR_KEY=1, SELECT_PITCH=2, SELECT_BLOCKLINEAR=3, SELECT_BLOCKLINEAR_COLOR_KEY=4 |
+| 88 | 2 | 24 | RESERVED_HEADER_VERSION |  |
+| 92:89 | 2 | 28:25 | RESOURCE_VIEW_COHERENCY_HASH | 16 values, the same list as the field of that name in the layout without colour key |
+| 95:93 | 2 | 31:29 | RESERVED2A |  |
+| 111:96 | 3 | 15:0 | PITCH_BITS20TO5 |  |
+| 112 | 3 | 16 | LOD_ANISO_QUALITY2 |  |
+| 113 | 3 | 17 | LOD_ANISO_QUALITY | LOD_QUALITY_LOW=0, LOD_QUALITY_HIGH=1 |
+| 114 | 3 | 18 | LOD_ISO_QUALITY | LOD_QUALITY_LOW=0, LOD_QUALITY_HIGH=1 |
+| 116:115 | 3 | 20:19 | ANISO_COARSE_SPREAD_MODIFIER | SPREAD_MODIFIER_NONE=0, SPREAD_MODIFIER_CONST_ONE=1, SPREAD_MODIFIER_CONST_TWO=2, SPREAD_MODIFIER_SQRT=3 |
+| 121:117 | 3 | 25:21 | ANISO_SPREAD_SCALE |  |
+| 122 | 3 | 26 | USE_HEADER_OPT_CONTROL |  |
+| 123 | 3 | 27 | DEPTH_TEXTURE |  |
+| 127:124 | 3 | 31:28 | MAX_MIP_LEVEL |  |
+| 144:128 | 4 | 16:0 | WIDTH_MINUS_ONE |  |
+| 145 | 4 | 17 | PITCH_BIT21 |  |
+| 146 | 4 | 18 | HEIGHT_MINUS_ONE_BIT16 |  |
+| 149:147 | 4 | 21:19 | ANISO_SPREAD_MAX_LOG2 |  |
+| 150 | 4 | 22 | S_R_G_B_CONVERSION |  |
+| 154:151 | 4 | 26:23 | TEXTURE_TYPE | 13 values, the same list as the field of that name in the layout without colour key |
+| 156:155 | 4 | 28:27 | SECTOR_PROMOTION | NO_PROMOTION=0, PROMOTE_TO_2_V=1, PROMOTE_TO_2_H=2, PROMOTE_TO_4=3 |
+| 159:157 | 4 | 31:29 | BORDER_SIZE | BORDER_SIZE_ONE=0, BORDER_SIZE_TWO=1, BORDER_SIZE_FOUR=2, BORDER_SIZE_EIGHT=3, BORDER_SAMPLER_COLOR=7 |
+| 175:160 | 5 | 15:0 | HEIGHT_MINUS_ONE |  |
+| 189:176 | 5 | 29:16 | DEPTH_MINUS_ONE |  |
+| 190 | 5 | 30 | RESERVED5A |  |
+| 191 | 5 | 31 | NORMALIZED_COORDS |  |
+| 192 | 6 | 0 | COLOR_KEY_OP |  |
+| 197:193 | 6 | 5:1 | TRILIN_OPT |  |
+| 210:198 | 6 | 18:6 | MIP_LOD_BIAS |  |
+| 214:211 | 6 | 22:19 | ANISO_BIAS |  |
+| 216:215 | 6 | 24:23 | ANISO_FINE_SPREAD_FUNC | SPREAD_FUNC_HALF=0, SPREAD_FUNC_ONE=1, SPREAD_FUNC_TWO=2, SPREAD_FUNC_MAX=3 |
+| 218:217 | 6 | 26:25 | ANISO_COARSE_SPREAD_FUNC | SPREAD_FUNC_HALF=0, SPREAD_FUNC_ONE=1, SPREAD_FUNC_TWO=2, SPREAD_FUNC_MAX=3 |
+| 221:219 | 6 | 29:27 | MAX_ANISOTROPY | ANISO_1_TO_1=0, ANISO_2_TO_1=1, ANISO_4_TO_1=2, ANISO_6_TO_1=3, ANISO_8_TO_1=4, ANISO_10_TO_1=5, ANISO_12_TO_1=6, ANISO_16_TO_1=7 |
+| 223:222 | 6 | 31:30 | ANISO_FINE_SPREAD_MODIFIER | SPREAD_MODIFIER_NONE=0, SPREAD_MODIFIER_CONST_ONE=1, SPREAD_MODIFIER_CONST_TWO=2, SPREAD_MODIFIER_SQRT=3 |
+| 255:224 | 7 | 31:0 | COLOR_KEY_VALUE |  |
+
+### TEXHEAD_V2_BLCK
+
+Version 2 block-linear header with colour key (HEADER_VERSION = SELECT_BLOCKLINEAR_COLOR_KEY_V2). Source header: `clcb97tex.h`, field prefix `NVCB97_TEXHEAD_V2_BLCK_`. 48 fields.
+
+| Bits | Word | Word bits | Field | Values |
+|---|---|---|---|---|
+| 3:0 | 0 | 3:0 | RESERVED0A |  |
+| 8:4 | 0 | 8:4 | GOB_DEPTH_OFFSET |  |
+| 31:9 | 0 | 31:9 | ADDRESS_BITS31TO9 |  |
+| 56:32 | 1 | 24:0 | ADDRESS_BITS56TO32 |  |
+| 63:57 | 1 | 31:25 | RESERVED1A |  |
+| 66:64 | 2 | 2:0 | GOBS_PER_BLOCK_WIDTH | ONE_GOB=0 |
+| 69:67 | 2 | 5:3 | GOBS_PER_BLOCK_HEIGHT | ONE_GOB=0, TWO_GOBS=1, FOUR_GOBS=2, EIGHT_GOBS=3, SIXTEEN_GOBS=4, THIRTYTWO_GOBS=5 |
+| 72:70 | 2 | 8:6 | GOBS_PER_BLOCK_DEPTH | ONE_GOB=0, TWO_GOBS=1, FOUR_GOBS=2, EIGHT_GOBS=3, SIXTEEN_GOBS=4, THIRTYTWO_GOBS=5 |
+| 73 | 2 | 9 | RESERVED3Y |  |
+| 76:74 | 2 | 12:10 | TILE_WIDTH_IN_GOBS | ONE_GOB=0, TWO_GOBS=1, FOUR_GOBS=2, EIGHT_GOBS=3, SIXTEEN_GOBS=4, THIRTYTWO_GOBS=5 |
+| 77 | 2 | 13 | GOB3D |  |
+| 79:78 | 2 | 15:14 | RESERVED2Z |  |
+| 80 | 2 | 16 | LOD_ANISO_QUALITY2 |  |
+| 81 | 2 | 17 | LOD_ANISO_QUALITY | LOD_QUALITY_LOW=0, LOD_QUALITY_HIGH=1 |
+| 82 | 2 | 18 | LOD_ISO_QUALITY | LOD_QUALITY_LOW=0, LOD_QUALITY_HIGH=1 |
+| 84:83 | 2 | 20:19 | ANISO_COARSE_SPREAD_MODIFIER | SPREAD_MODIFIER_NONE=0, SPREAD_MODIFIER_CONST_ONE=1, SPREAD_MODIFIER_CONST_TWO=2, SPREAD_MODIFIER_SQRT=3 |
+| 89:85 | 2 | 25:21 | ANISO_SPREAD_SCALE |  |
+| 90 | 2 | 26 | USE_HEADER_OPT_CONTROL |  |
+| 91 | 2 | 27 | DEPTH_TEXTURE |  |
+| 95:92 | 2 | 31:28 | MAX_MIP_LEVEL |  |
+| 98:96 | 3 | 2:0 | X_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 101:99 | 3 | 5:3 | Y_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 104:102 | 3 | 8:6 | Z_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 107:105 | 3 | 11:9 | W_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 111:108 | 3 | 15:12 | DATA_TYPE | TEX_DATA_TYPE_UNORM=0, TEX_DATA_TYPE_SNORM=1, TEX_DATA_TYPE_FLOAT=2, TEX_DATA_TYPE_SGNRGB=3, TEX_DATA_TYPE_SGNA=4, TEX_DATA_TYPE_DSDT=5, TEX_DATA_TYPE_UINT=6, TEX_DATA_TYPE_SINT=7, TEX_DATA_TYPE_ZS=8, TEX_DATA_TYPE_SZ=9, TEX_DATA_TYPE_ZFS=0xa |
+| 118:112 | 3 | 22:16 | COMPONENTS | 62 values, the same list as the field of that name in the layout without colour key |
+| 119 | 3 | 23 | PACK_COMPONENTS |  |
+| 123:120 | 3 | 27:24 | RESERVED3A |  |
+| 127:124 | 3 | 31:28 | HEADER_VERSION | SELECT_PITCH_COLOR_KEY_V2=1, SELECT_PITCH_V2=2, SELECT_BLOCKLINEAR_V2=3, SELECT_BLOCKLINEAR_COLOR_KEY_V2=4, SELECT_ONE_D_RAW_TYPED=5, SELECT_ONE_D_STRUCT_BUF=6 |
+| 144:128 | 4 | 16:0 | WIDTH_MINUS_ONE |  |
+| 145 | 4 | 17 | NORMALIZED_COORDS |  |
+| 148:146 | 4 | 20:18 | ANISO_SPREAD_MAX_LOG2 |  |
+| 149 | 4 | 21 | S_R_G_B_CONVERSION |  |
+| 153:150 | 4 | 25:22 | TEXTURE_TYPE | 13 values, the same list as the field of that name in the layout without colour key |
+| 155:154 | 4 | 27:26 | SECTOR_PROMOTION | NO_PROMOTION=0, PROMOTE_TO_2_V=1, PROMOTE_TO_2_H=2, PROMOTE_TO_4=3 |
+| 156 | 4 | 28 | BORDER_SOURCE | BORDER_TEXTURE=0, BORDER_COLOR=1 |
+| 159:157 | 4 | 31:29 | RESERVED4A |  |
+| 176:160 | 5 | 16:0 | HEIGHT_MINUS_ONE |  |
+| 191:177 | 5 | 31:17 | DEPTH_MINUS_ONE |  |
+| 192 | 6 | 0 | COLOR_KEY_OP |  |
+| 197:193 | 6 | 5:1 | TRILIN_OPT |  |
+| 210:198 | 6 | 18:6 | MIP_LOD_BIAS |  |
+| 214:211 | 6 | 22:19 | ANISO_BIAS |  |
+| 216:215 | 6 | 24:23 | ANISO_FINE_SPREAD_FUNC | SPREAD_FUNC_HALF=0, SPREAD_FUNC_ONE=1, SPREAD_FUNC_TWO=2, SPREAD_FUNC_MAX=3 |
+| 218:217 | 6 | 26:25 | ANISO_COARSE_SPREAD_FUNC | SPREAD_FUNC_HALF=0, SPREAD_FUNC_ONE=1, SPREAD_FUNC_TWO=2, SPREAD_FUNC_MAX=3 |
+| 221:219 | 6 | 29:27 | MAX_ANISOTROPY | ANISO_1_TO_1=0, ANISO_2_TO_1=1, ANISO_4_TO_1=2, ANISO_6_TO_1=3, ANISO_8_TO_1=4, ANISO_10_TO_1=5, ANISO_12_TO_1=6, ANISO_16_TO_1=7 |
+| 223:222 | 6 | 31:30 | ANISO_FINE_SPREAD_MODIFIER | SPREAD_MODIFIER_NONE=0, SPREAD_MODIFIER_CONST_ONE=1, SPREAD_MODIFIER_CONST_TWO=2, SPREAD_MODIFIER_SQRT=3 |
+| 255:224 | 7 | 31:0 | COLOR_KEY_VALUE |  |
+
+### TEXHEAD_V2_PITCHCK
+
+Version 2 pitch-linear header with colour key (HEADER_VERSION = SELECT_PITCH_COLOR_KEY_V2). Source header: `clcb97tex.h`, field prefix `NVCB97_TEXHEAD_V2_PITCHCK_`. 41 fields.
+
+| Bits | Word | Word bits | Field | Values |
+|---|---|---|---|---|
+| 3:0 | 0 | 3:0 | RESERVED0A |  |
+| 4 | 0 | 4 | RESERVED0X |  |
+| 31:5 | 0 | 31:5 | ADDRESS_BITS31TO5 |  |
+| 56:32 | 1 | 24:0 | ADDRESS_BITS56TO32 |  |
+| 63:57 | 1 | 31:25 | RESERVED1A |  |
+| 80:64 | 2 | 16:0 | PITCH_BITS21TO5 |  |
+| 81 | 2 | 17 | LOD_ANISO_QUALITY2 |  |
+| 82 | 2 | 18 | LOD_ANISO_QUALITY | LOD_QUALITY_LOW=0, LOD_QUALITY_HIGH=1 |
+| 83 | 2 | 19 | LOD_ISO_QUALITY | LOD_QUALITY_LOW=0, LOD_QUALITY_HIGH=1 |
+| 85:84 | 2 | 21:20 | ANISO_COARSE_SPREAD_MODIFIER | SPREAD_MODIFIER_NONE=0, SPREAD_MODIFIER_CONST_ONE=1, SPREAD_MODIFIER_CONST_TWO=2, SPREAD_MODIFIER_SQRT=3 |
+| 90:86 | 2 | 26:22 | ANISO_SPREAD_SCALE |  |
+| 91 | 2 | 27 | DEPTH_TEXTURE |  |
+| 95:92 | 2 | 31:28 | MAX_MIP_LEVEL |  |
+| 98:96 | 3 | 2:0 | X_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 101:99 | 3 | 5:3 | Y_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 104:102 | 3 | 8:6 | Z_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 107:105 | 3 | 11:9 | W_SOURCE | IN_ZERO=0, IN_R=2, IN_G=3, IN_B=4, IN_A=5, IN_ONE_INT=6, IN_ONE_FLOAT=7 |
+| 111:108 | 3 | 15:12 | DATA_TYPE | TEX_DATA_TYPE_UNORM=0, TEX_DATA_TYPE_SNORM=1, TEX_DATA_TYPE_FLOAT=2, TEX_DATA_TYPE_SGNRGB=3, TEX_DATA_TYPE_SGNA=4, TEX_DATA_TYPE_DSDT=5, TEX_DATA_TYPE_UINT=6, TEX_DATA_TYPE_SINT=7, TEX_DATA_TYPE_ZS=8, TEX_DATA_TYPE_SZ=9, TEX_DATA_TYPE_ZFS=0xa |
+| 118:112 | 3 | 22:16 | COMPONENTS | 62 values, the same list as the field of that name in the layout without colour key |
+| 119 | 3 | 23 | PACK_COMPONENTS |  |
+| 123:120 | 3 | 27:24 | RESERVED3A |  |
+| 127:124 | 3 | 31:28 | HEADER_VERSION | SELECT_PITCH_COLOR_KEY_V2=1, SELECT_PITCH_V2=2, SELECT_BLOCKLINEAR_V2=3, SELECT_BLOCKLINEAR_COLOR_KEY_V2=4, SELECT_ONE_D_RAW_TYPED=5, SELECT_ONE_D_STRUCT_BUF=6 |
+| 144:128 | 4 | 16:0 | WIDTH_MINUS_ONE |  |
+| 145 | 4 | 17 | NORMALIZED_COORDS |  |
+| 148:146 | 4 | 20:18 | ANISO_SPREAD_MAX_LOG2 |  |
+| 149 | 4 | 21 | S_R_G_B_CONVERSION |  |
+| 153:150 | 4 | 25:22 | TEXTURE_TYPE | 13 values, the same list as the field of that name in the layout without colour key |
+| 155:154 | 4 | 27:26 | SECTOR_PROMOTION | NO_PROMOTION=0, PROMOTE_TO_2_V=1, PROMOTE_TO_2_H=2, PROMOTE_TO_4=3 |
+| 156 | 4 | 28 | BORDER_SOURCE | BORDER_TEXTURE=0, BORDER_COLOR=1 |
+| 159:157 | 4 | 31:29 | RESERVED4A |  |
+| 176:160 | 5 | 16:0 | HEIGHT_MINUS_ONE |  |
+| 191:177 | 5 | 31:17 | RESERVED5Y |  |
+| 192 | 6 | 0 | COLOR_KEY_OP |  |
+| 197:193 | 6 | 5:1 | TRILIN_OPT |  |
+| 210:198 | 6 | 18:6 | MIP_LOD_BIAS |  |
+| 214:211 | 6 | 22:19 | ANISO_BIAS |  |
+| 216:215 | 6 | 24:23 | ANISO_FINE_SPREAD_FUNC | SPREAD_FUNC_HALF=0, SPREAD_FUNC_ONE=1, SPREAD_FUNC_TWO=2, SPREAD_FUNC_MAX=3 |
+| 218:217 | 6 | 26:25 | ANISO_COARSE_SPREAD_FUNC | SPREAD_FUNC_HALF=0, SPREAD_FUNC_ONE=1, SPREAD_FUNC_TWO=2, SPREAD_FUNC_MAX=3 |
+| 221:219 | 6 | 29:27 | MAX_ANISOTROPY | ANISO_1_TO_1=0, ANISO_2_TO_1=1, ANISO_4_TO_1=2, ANISO_6_TO_1=3, ANISO_8_TO_1=4, ANISO_10_TO_1=5, ANISO_12_TO_1=6, ANISO_16_TO_1=7 |
+| 223:222 | 6 | 31:30 | ANISO_FINE_SPREAD_MODIFIER | SPREAD_MODIFIER_NONE=0, SPREAD_MODIFIER_CONST_ONE=1, SPREAD_MODIFIER_CONST_TWO=2, SPREAD_MODIFIER_SQRT=3 |
+| 255:224 | 7 | 31:0 | COLOR_KEY_VALUE |  |
+
+### TEXHEAD_V2_1DSB
+
+Version 2 structured-buffer header (HEADER_VERSION = SELECT_ONE_D_STRUCT_BUF). Source header: `clcb97tex.h`, field prefix `NVCB97_TEXHEAD_V2_1DSB_`. 14 fields.
+
+| Bits | Word | Word bits | Field | Values |
+|---|---|---|---|---|
+| 31:0 | 0 | 31:0 | ADDRESS_BITS31TO0 |  |
+| 63:32 | 1 | 31:0 | ADDRESS_BITS63TO32 |  |
+| 95:64 | 2 | 31:0 | WIDTH_MINUS_ONE |  |
+| 107:96 | 3 | 11:0 | STRIDE |  |
+| 111:108 | 3 | 15:12 | DATA_TYPE | TEX_DATA_TYPE_UNORM=0, TEX_DATA_TYPE_SNORM=1, TEX_DATA_TYPE_FLOAT=2, TEX_DATA_TYPE_SGNRGB=3, TEX_DATA_TYPE_SGNA=4, TEX_DATA_TYPE_DSDT=5, TEX_DATA_TYPE_UINT=6, TEX_DATA_TYPE_SINT=7, TEX_DATA_TYPE_ZS=8, TEX_DATA_TYPE_SZ=9, TEX_DATA_TYPE_ZFS=0xa |
+| 117:112 | 3 | 21:16 | COMPONENTS | 32 values, the same as [TEXHEAD_V2_1DRT.COMPONENTS](#texhead_v2_1drtcomponents) |
+| 119:118 | 3 | 23:22 | SECTOR_PROMOTION | NO_PROMOTION=0, PROMOTE_TO_2_V=1, PROMOTE_TO_2_H=2, PROMOTE_TO_4=3 |
+| 123:120 | 3 | 27:24 | RESERVED3A |  |
+| 127:124 | 3 | 31:28 | HEADER_VERSION | SELECT_PITCH_COLOR_KEY_V2=1, SELECT_PITCH_V2=2, SELECT_BLOCKLINEAR_V2=3, SELECT_BLOCKLINEAR_COLOR_KEY_V2=4, SELECT_ONE_D_RAW_TYPED=5, SELECT_ONE_D_STRUCT_BUF=6 |
+| 156:128 | 4 | 28:0 | RESERVED4X |  |
+| 159:157 | 4 | 31:29 | RESERVED4A |  |
+| 191:160 | 5 | 31:0 | RESERVED5X |  |
+| 223:192 | 6 | 31:0 | RESERVED6X |  |
+| 255:224 | 7 | 31:0 | RESERVED7X |  |
+
+
 ## Sampler (TEXSAMP)
 
 Words 0 to 7 are TEXSAMP0 to TEXSAMP7. The same layout is used from Turing to Blackwell; the Blackwell header no longer
@@ -999,8 +1250,12 @@ From TURING_A on the header is 128 bytes (32 words; Fermi to Volta used 80 bytes
 128-byte aligned, so the header itself starts on a 128-byte boundary and SET_PIPELINE_PROGRAM_ADDRESS_A/B points at it.
 SM 7.3 and later write VERSION = 4 (earlier: 3). Type 1 (SPH_TYPE = TYPE_01_VTG) is used for vertex, tessellation and
 geometry shaders, type 2 (TYPE_02_PS) for pixel shaders. Both tables are complete; the first five words are common.
-NVK arms the version check with CHECK_SPH_VERSION current = 3, oldest_supported = 3 on all of these classes, although it
-writes VERSION = 4 into the headers; how the two relate is (unverified).
+NVK arms the version check with CHECK_SPH_VERSION (0x16a8: CURRENT bits 15:0, OLDEST_SUPPORTED bits 31:16) = 3 and 3 on
+all of these classes, although it writes VERSION = 4 into the headers. NVIDIA's SPH description (open-gpu-doc
+`Shader-Program-Header/Shader-Program-Header.html`, field Version) says only that the 5-bit Version field serves during
+development to choose a header version; neither it nor the class headers say whether or how the hardware compares it
+with CHECK_SPH_VERSION. Since NVK's combination works on every chip it supports, the field is evidently not checked
+against the method on these GPUs; what the method does is open ([TuringAndLater.md](TuringAndLater.md) 19).
 
 ### SPHV4 type 1 (vertex, tessellation, geometry)
 

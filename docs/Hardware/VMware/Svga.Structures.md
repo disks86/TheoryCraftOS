@@ -303,9 +303,11 @@ table structures are declared byte-packed), constants by evaluating them.
 | 7184 | 256 | uint32 | csuaViewIds[64] |
 | 7440 | 752 | uint32 | pad8[188] |
 
-`shaderState` has one element per shader type (presumably type - `SVGA3D_SHADERTYPE_MIN`: VS, PS, GS, HS, DS, CS (unverified; no driver
-reads this MOB)); each element is 772 bytes, so element *t* starts at
-1632 + 772 *t*. The offsets of its members above are those of element 0.
+`shaderState` has one element per shader type, indexed by type - `SVGA3D_SHADERTYPE_MIN` (VS 0, PS 1, GS 2, HS 3, DS 4, CS 5). The
+VMware headers do not say so; the order is the one VirtualBox's device uses when it reads and writes this MOB
+(`DevVGA-SVGA3d-dx.cpp`, index = shaderType - `SVGA3D_SHADERTYPE_MIN`), and it matches the order of the type enumeration. No guest
+driver reads this MOB. Each element is 772 bytes, so element *t* starts at 1632 + 772 *t*. The offsets of its members above are
+those of element 0.
 
 ### SVGADXInputAssemblyMobFormat (408 bytes)
 

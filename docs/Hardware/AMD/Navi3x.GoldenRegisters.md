@@ -38,8 +38,10 @@ index (segment base + index) OR-ed with the **address flags**, the data word is 
 `GCMC_VM_AGP_BASE` = 0x00FFFFFF, `GCMC_VM_AGP_TOP` = 0, `GCMC_VM_FB_LOCATION_BASE` = VRAM start >> 24,
 `GCMC_VM_FB_LOCATION_TOP` = VRAM end >> 24. After the last entry the driver writes one terminating entry (`ADDR_HIGH` 0, `ADDR_LOW` 0,
 `DATA` 0). On GC 11.0.0 and 11.0.2 the last four entries (SDMA self-load control and the CPC/CPG `PSP_DEBUG` GPA override) carry
-address flags 0, on GC 11.0.3 they carry 0xe0000000 like the rest; what the flag bits select is not documented in the sources
-(unverified). `SDMA0/1_UCODE_SELFLOAD_CONTROL` are segment 1 indices 0x5882 / 0x58A2, `CPG_PSP_DEBUG` / `CPC_PSP_DEBUG` segment 1
+address flags 0, on GC 11.0.3 they carry 0xe0000000 like the rest. The flags are expected to be instance steering (derived, not
+stated by a source): 0xe0000000 equals the SA, instance and SE broadcast bits [29], [30], [31] of `GRBM_GFX_INDEX`, and 0 would mean
+no broadcast. Copying the tables as given is correct whatever the encoding (see section 8.5 of the main document, which also
+gives the GFX12 form of the same encoding and the hardware test that would confirm the GFX11 bit positions). `SDMA0/1_UCODE_SELFLOAD_CONTROL` are segment 1 indices 0x5882 / 0x58A2, `CPG_PSP_DEBUG` / `CPC_PSP_DEBUG` segment 1
 indices 0x5C10 / 0x5C11.
 
 ### imu_rlc_ram_golden_11: GC 11.0.0 (Navi 31)

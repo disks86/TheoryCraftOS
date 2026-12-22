@@ -16,6 +16,8 @@ the GMU-less "GMU wrapper" parts, and the CP crash dumper. The GPU itself (regis
 |---|---|
 | [AdrenoGmu.Registers.md](AdrenoGmu.Registers.md) | Every GMU, AO, RSCC, PDC, CX_MISC and CX_DBGC register with fields, plus the GPU registers the sequences below use, at every generation's offset |
 | [AdrenoGmu.Tables.md](AdrenoGmu.Tables.md) | Fixed HFI bandwidth tables per chip, the per-chip hardware clock-gating lists, GBIF CX lists, and the IFPC / power-up register lists |
+| [AdrenoGmu.Hfi.md](AdrenoGmu.Hfi.md) | From Qualcomm's KGSL driver: GMU firmware metadata blocks, GMU address windows, the full HFI message set and reply codes, the virtual register bank, thermal table, hardware scheduling (HWSCHED) and the RGMU OOB protocol |
+| [AdrenoGmu.Qrisc.md](AdrenoGmu.Qrisc.md) | SQE (QRisc) control and pipe registers, generated from Mesa's register database |
 
 Conventions: register offsets are dword offsets unless written as "byte". "GPU register" means an offset in the GPU register block
 (the `kgsl_3d0_reg_memory` resource); "GMU register" means an offset in the same numbering that lives in the GMU block (section 6.1).
@@ -31,7 +33,7 @@ Every A6xx and later chip has one of three power-control arrangements:
 |---|---|---|
 | Full GMU, HFI v1 ("legacy") | A630 family: A615, A618, A619, A630 (6XX_GEN1 chips that have a GMU) | Boots the GMU, talks HFI v1, drives SPTPRAC, GX rail and DCVS through registers |
 | Full GMU, HFI v2 | A640/A680 (6XX_GEN2), A621/A623/A650 (GEN3), A660/A663/A690/7c3 (GEN4), all A7xx, all A8xx | Boots the GMU, talks HFI v2; the GMU firmware owns power sequencing |
-| No GMU ("GMU wrapper") | A610, A702, A619 "holi" variant; A612 has a reduced "RGMU" handled the same way | Host drives GDSCs, clocks and OPPs directly; only the GMU register window is used |
+| No GMU ("GMU wrapper") | A610, A702, A619 "holi" variant; A612 has a reduced "RGMU" that Linux handles the same way (KGSL runs its firmware, section 15.12) | Host drives GDSCs, clocks and OPPs directly; only the GMU register window is used |
 
 Chips covered, with the firmware they need (names as requested from the firmware loader, normally under `qcom/`):
 
@@ -99,7 +101,7 @@ Family groupings used below:
 |---|---|---|
 | GMU | `qcom,adreno-gmu-<ver>` followed by `qcom,adreno-gmu`, e.g. `qcom,adreno-gmu-630.2` | Versions named in the binding: 615.0, 618.0, 623.0, 630.2, 635.0, 640.1, 650.2, 660.1, 663.0, 722.0, 730.1, 740.1, 750.1, x185.1, 810.0, 830.1, 840.1, x285.0, x290.1 (any `[6-8]NN.N` or `xNNN.N` matches the pattern) |
 | GMU wrapper | `qcom,adreno-gmu-wrapper` | Register window only |
-| RGMU | `qcom,adreno-rgmu-612.0` | Interrupts named `oob` and `gmu` |
+| RGMU | `qcom,adreno-rgmu-612.0` | Interrupts named `oob` and `gmu` (KGSL's binding: `qcom,gpu-rgmu`, interrupts `kgsl_oob` and `kgsl_rgmu`) |
 | GPU | `qcom,adreno-XYZ.W` or `qcom,adreno-%08x`, plus `qcom,adreno` | Has a `qcom,gmu` phandle to the GMU node |
 
 ## 2. Sources
@@ -126,6 +128,21 @@ Mesa (`src/freedreno/`):
 - `registers/adreno/a6xx_gmu.xml`: same as the Linux copy except that it lacks `CX_GX_CPU_BUSY_IGN_AHB` (bit 30 of
   `GMU_CX_BUSY_STATUS`).
 - `decode/crashdec.c`, `decode/crashdec-hfi.c`, `decode/snapshot.h`: crash-dump layout, SQE debug sections, HFI decoding.
+
+Linux, outside `drm/msm`: `drivers/soc/qcom/rpmh-rsc.c` (TCS message-id bits used to decode the PDC commands in section 15.8).
+
+Other sources (they may disagree with mainline; each fact taken from them says so where it is stated):
+
+- Qualcomm KGSL, the vendor's downstream Adreno kernel driver: `reference/kgsl-gen8` (identical to
+  `reference/qcom-graphics-kernel-lnx16`), commit `7f4e7b2763c099d927ae41f8209fa054a7f6891c` (2026-08), and
+  `reference/qcom-graphics-kernel`, commit `25f92a7d331424887557f62bcf9755c353fd2398` (2022-11). Files: `kgsl_gmu_core.h`,
+  `kgsl_gmu_core.c`, `kgsl_util.c`, `kgsl_util.h`, `adreno_hfi.h`, `adreno.h`, `adreno-gpulist.h`, `a6xx_reg.h`, `gen7_reg.h`,
+  `gen8_reg.h`, `adreno_a6xx.c`, `adreno_a6xx_gmu.c`, `adreno_a6xx_hfi.c`, `adreno_a6xx_rgmu.c`, `adreno_a6xx_rgmu.h`,
+  `adreno_a6xx_preempt.c`, `adreno_a6xx_snapshot.c`, `adreno_gen7.c`, `adreno_gen7_gmu.c`, `adreno_gen7_hfi.c`,
+  `adreno_gen7_snapshot.c`, `adreno_gen8.c`, `adreno_gen8_gmu.c`, `adreno_gen8_hfi.c`, `adreno_gen8_hwsched_hfi.c`,
+  `adreno_gen8_hwsched_hfi.h`, `adreno_gen8_hwsched.h`, `adreno_gen7_hwsched.c`, `adreno_gen7_hwsched_hfi.c`,
+  `adreno_a6xx_hwsched_hfi.c`, `adreno_hwsched.c`, `adreno_debugfs.c`, `adreno.c`. Cited below as "KGSL". KGSL names chips by generation; the mapping to the chip
+  ids of section 1.1 is in [AdrenoGmu.Hfi.md](AdrenoGmu.Hfi.md).
 
 ## 3. Hardware overview
 
@@ -230,7 +247,8 @@ Bit fields that matter:
 | Register | Bits |
 |---|---|
 | AO_HOST_INTERRUPT_STATUS / _MASK / _CLR | 0 WDOG_BITE, 1 RSCC_COMP, 2 VDROOP, 3 FENCE_ERR, 4 DBD_WAKEUP, 5 HOST_AHB_BUS_ERROR |
-| GMU2HOST_INTR_INFO / _MASK / _CLR | 0 MSGQ (response queue has data), 1 DSGQ, 2 BLOCKED_MSG, 22:16 GMU error, 23 CM3_FAULT, 31:24 OOB acknowledgements |
+| GMU2HOST_INTR_INFO / _MASK / _CLR | Linux register database: 0 MSGQ (response queue has data), 1 DSGQ, 2 BLOCKED_MSG, 22:16 GMU error, 23 CM3_FAULT, 31:24 OOB acknowledgements. KGSL: 0 MSGQ, 1 side message queue, 2 debug queue, 15 CM3_FAULT, 31:16 OOB acknowledgements (both drivers' OOB bits of section 10.12 lie in 31:16). The two disagree on CM3_FAULT (section 14) |
+| AHB_FENCE_RANGE_0 | 31 range enable; 30:18 number of registers in the range; 17:0 first register (dword offset). Field split from both drivers' writes; meaning of the fields from KGSL, which writes CP_CONTEXT_SWITCH_CNTL as the start (section 7.4, step 7) |
 | GPU_CX_BUSY_STATUS | 23 GPU busy ignoring AHB; 30 CX/GX/CPU busy ignoring AHB |
 | PWR_COL_INTER_FRAME_CTRL | 0 IFPC_ENABLE, 1 HM_POWER_COLLAPSE_ENABLE, 2 SPTPRAC_POWER_CONTROL_ENABLE, 13:10 NUM_PASS_SKIPS, 31:14 MIN_PASS_LENGTH |
 | SPTPRAC_PWR_CLK_STATUS (A6xx) | 0 GDSC powering off, 1 powering on, 2 power off, 3 power on, 4 SP clock off, 5 GMU up, 6 GX head-switch GDSC off, 7 GX head-switch clock off |
@@ -238,7 +256,7 @@ Bit fields that matter:
 | CX_MISC_GFX_PWR_CLK_STATUS (A8xx, 0x83 in `cx_mem`) | 3 GX GDSC off, 4 GX clock off |
 | RPMH_CTRL | 0 RPMH_INTERFACE_ENABLE, 4 LLC_VOTE_ENABLE, 8 DDR_VOTE_ENABLE, 9 MX_VOTE_ENABLE, 10 CX_VOTE_ENABLE, 11 GFX_VOTE_ENABLE, 12 DDR_MIN, 13 MX_MIN, 14 CX_MIN, 15 GFX_MIN |
 | GPU_NAP_CTRL | 0 HW_NAP_ENABLE, 8:4 SID |
-| AHB_FENCE_STATUS | WRITEDROPPED0 and WRITEDROPPED1 are bits 0 and 1 (section 6.3) (bit numbers unverified beyond their use as masks 0x1 and 0x2) |
+| AHB_FENCE_STATUS | 0 WRITEDROPPED0, 1 WRITEDROPPED1; cleared through AHB_FENCE_STATUS_CLR. KGSL names the two masks (0x1, 0x2, `kgsl_gmu_core.h`); Linux uses the same two bits unnamed. KGSL checks bit 0 after writing CP_RB_WPTR, which lies outside the AHB_FENCE_RANGE_0 range, and bit 1 after writing the context-switch registers, which lie inside it: bit 1 reports drops inside the programmed range, bit 0 drops of other fenced writes (section 6.3) |
 | CX_MISC_SW_FUSE_VALUE (0x400) | 0 FASTBLEND, 1 LPAC, 2 RAYTRACING |
 | CX_MISC_SW_FUSE_FREQ_LIMIT_STATUS (0x405) | 8:0 FINALFREQLIMIT (speed bin on soft-fuse chips), 24 SOFTSKUDISABLED |
 
@@ -278,7 +296,16 @@ write. The host write itself wakes the GMU, which reopens the fence and the next
 A 64-bit register is written as two fenced writes, low dword at the offset, then high dword at offset + 1, each with its own
 retry loop; the high half is skipped if the low half failed.
 
-On a GMU-wrapper chip there is no fence; write directly.
+KGSL (all generations) uses a simpler counted loop with the same effect: write, full barrier, read AHB_FENCE_STATUS; if the mask
+bit is clear, done; otherwise wait 10 us and write again; give up after 200 tries (about 2 ms), and log a delay when more than 100
+tries were needed.
+
+The fenced range (AHB_FENCE_RANGE_0, section 7.4 step 7) covers the CP context-switch registers from CP_CONTEXT_SWITCH_CNTL
+upward; status bit 1 reports drops there, bit 0 drops of other fenced GX writes such as CP_RB_WPTR (from KGSL's use of the two
+bits, see section 5).
+
+On a GMU-wrapper chip there is no fence; write directly. The A612 RGMU has a fence (KGSL programs its range and handles its
+FENCE_ERR interrupt, section 15.12), so ring write-pointer writes on A612 do go through the fenced-write loop.
 
 ### 6.4 Keepalive
 
@@ -288,9 +315,11 @@ Two GMU registers ask the GMU not to start a power collapse:
   reading GPU interrupt state, poll AO_AHB_FENCE_CTRL until it reads 0 (1 us interval, 100 us timeout).
 - PWR_COL_PREEMPT_KEEPALIVE (0x1f8c4; 0x1f7e5 on A8xx): set to 1 before triggering a preemption, cleared when it completes.
 
-A8xx hang handling in Linux writes the A6xx keepalive offset 0x1f8c3 rather than 0x1f7e4 (unverified which is correct). The A8xx
-GPU interrupt handler in Linux does not take the keepalive vote or poll the fence at all (section 14); the forced-off path clears
-the A8xx offset 0x1f7e4.
+On A8xx the keepalive is 0x1f7e4: KGSL's register file names GMUCX_PWR_COL_KEEPALIVE 0x1f7e4 and
+PWR_COL_PREEMPTION_KEEPALIVE 0x1f7e5, and KGSL writes only those. Linux's A8xx hang handling writes the A6xx offset 0x1f8c3,
+which on A8xx is not the keepalive (KGSL's A8xx register file names nothing at 0x1f8c3); use 0x1f7e4. KGSL's A8xx interrupt handler sets the keepalive and polls the
+fence exactly as the A6xx/A7xx handler of section 14 does (Linux's A8xx handler does neither); in KGSL's hardware-scheduling mode
+it sets the keepalive but skips the fence poll.
 
 ### 6.5 SQE indexed debug ports
 
@@ -300,7 +329,7 @@ returns the next word (auto-increment):
 | Port | ADDR / DATA | Words | Contents |
 |---|---|---|---|
 | CP_SQE_STAT | 0x908 / 0x909 | 0x33 (A6xx), 0x40 (A7xx) | Word 0 the SQE program counter, then the register file from $01 upward (Mesa decodes 32 words) |
-| CP_SQE_UCODE_DBG | 0x910 / 0x911 | 0x8000 | Debug sections every 0x1000 dwords, each padded with mirrors of its data: 0 instruction cache (0x400 words), 1 unknown (0x80), 2 unknown (0x200), 3 unknown (0x80), 4 packet jump table (0x80 entries), 5 scratch control registers (0x80 words on A6xx, 0x100 on A7xx and later), 7 (A750 and later) control registers 0x000-0x3ff; 6 not decoded |
+| CP_SQE_UCODE_DBG | 0x910 / 0x911 | 0x8000 | Debug sections every 0x1000 dwords, each padded with mirrors of its data: 0 instruction cache (0x400 words), 1 unknown (0x80), 2 unknown (0x200), 3 unknown (0x80), 4 packet jump table (0x80 entries), 5 scratch control registers (0x80 words on A6xx, 0x100 on A7xx and later), 7 control registers 0x000-0x3ff (Linux decodes it on A750 and later; KGSL reads control register 0xd3, the hidden CP_ROQ_THRESHOLDS_2 whose bits 31:20 give the ROQ size in 4-dword units, at offset 0x70d3 on every A7xx, for SQE, BV and LPAC, so the section exists on all A7xx); 6 not decoded |
 | CP_BV_SQE_STAT, CP_BV_SQE_UCODE_DBG (A7xx) | 0xa87/0xa88, 0xa85/0xa86 | 0x40, 0x8000 | Same for BV |
 | CP_SQE_AC_STAT, CP_SQE_AC_UCODE_DBG (A7xx) | 0xb29/0xb2a, 0xb27/0xb28 | 0x40, 0x8000 | Same for LPAC |
 | CP_ROQ_DBG | 0x90c / 0x90d | A6xx: CP_ROQ_THRESHOLDS_2 >> 14; A7xx: read through UCODE_DBG offset 0x70d3 | Prefetch queue |
@@ -344,7 +373,11 @@ A8xx uses per-pipe versions of these ports selected through the CP aperture: CP_
 6. AO interrupts: write AO_HOST_INTERRUPT_CLR = 0xffffffff, AO_HOST_INTERRUPT_MASK = ~(WDOG_BITE | HOST_AHB_BUS_ERROR | FENCE_ERR)
    = 0xffffffd6, then enable the `gmu` interrupt.
 7. Choose warm or cold boot: A7xx/A8xx warm if CX_MISC_TCM_RET_CNTL reads 1; legacy (A630 family) warm if GENERAL_7 reads 1;
-   other A6xx always cold.
+   other A6xx always cold. KGSL never takes this shortcut: on every generation it rewrites the TCMs at every GMU boot (A6xx
+   legacy image included, and it always sends INIT with boot state "cold"), never reads or writes CX_MISC_TCM_RET_CNTL, and on
+   A7xx/A8xx keeps a host copy of the ITCM only for snapshots. KGSL's only warm boot is the HFI record-and-replay of its
+   scheduling mode ([AdrenoGmu.Hfi.md](AdrenoGmu.Hfi.md) section 9.8). A driver that always boots cold is therefore safe on
+   every chip; the TCM-retention warm boot is an optimisation.
 8. GMU firmware start (section 7.4).
 9. HFI start (section 10.11).
 10. GMU-to-host interrupts: GMU2HOST_INTR_CLR = 0xffffffff, GMU2HOST_INTR_MASK = ~CM3_FAULT = 0xff7fffff, enable the `hfi` interrupt.
@@ -367,9 +400,11 @@ See section 8.4 for the image format.
 4. Cold boot: load the GMU firmware (section 8.4).
 5. Write CM3_FW_INIT_RESULT = 0, CM3_BOOT_CONFIG = 0x2.
 6. Write HFI_QTBL_ADDR = GMU address of the HFI buffer, HFI_QTBL_INFO = 1.
-7. Write AHB_FENCE_RANGE_0 = 0x80000000 | (upper << 18) | lower, with (upper, lower) = (0xa, 0xa0) on A6xx, (0x32, 0x8a0) on A7xx,
-   (0x32, 0x8c0) on A8xx; that is 0x802800a0, 0x80c808a0 and 0x80c808c0. Bits 30:18 and 17:0 presumably hold a register count and
-   a start offset of the fenced range (unverified).
+7. Write AHB_FENCE_RANGE_0 = bit 31 (enable) | count << 18 | first register: the fenced range starts at CP_CONTEXT_SWITCH_CNTL
+   (0x8a0 on A6xx and A7xx, 0x8c0 on A8xx) and spans `count` registers. KGSL writes count 0x28 (40) on A6xx and the RGMU and 0x32
+   (50) on A7xx and A8xx: 0x80a008a0 (A6xx), 0x80c808a0 (A7xx), 0x80c808c0 (A8xx). Linux writes the same A7xx and A8xx values but
+   0x802800a0 (first register 0xa0, count 10) on A6xx, a range that does not contain the context-switch registers whose fenced
+   writes Linux checks against bit 1 (section 6.3). Use KGSL's A6xx value.
 8. Write CM3_CFG = 0x4052 (this keeps the GMU away from its NMI path).
 9. GMU chip id: the catalog's GMU chip id if set, otherwise derived from the GPU chip id as
    `(id & 0xffff0000) | ((id << 4) & 0xf000) | ((id << 8) & 0x0f00)` (A630 0x06030001 becomes 0x06030100). On A7xx and A8xx write it
@@ -377,13 +412,22 @@ See section 8.4 for the image format.
    HFI_SFR_ADDR and the log value to PWR_COL_CP_MSG.
 10. Write each register/value pair of the chip's GBIF CX list to GPU registers ([AdrenoGmu.Tables.md](AdrenoGmu.Tables.md)
     section 3), in list order. A8xx then writes GBIF_CX_CONFIG = 0x20023000 and GMU MRC_GBIF_QOS_CTRL = 0x33; on the A850 family
-    this overwrites the 0x20023020 its list has just written, so the final value is 0x20023000 on every A8xx (unverified whether
-    the A850 family should keep bit 5). A722 sets bits 31:29 of GBIF_CX_CONFIG to 2 (read-modify-write).
+    this overwrites the 0x20023020 its list has just written, so the final value is 0x20023000 on every A8xx. KGSL puts the same
+    pair in its gen8_0_0/gen8_2_x list (GBIF_CX_CONFIG = 0x20023000, MRC_GBIF_QOS_CTRL = 0x33); its gen8_3_0 (A810) list writes
+    GBIF_CX_CONFIG = 0x20023000 without the QoS write, and gen8_8_0 0x40023000. KGSL has no A850-family entry, so whether the
+    A850 family wants bit 5 is still open (section 19). Bits 18:16 of GBIF_CX_CONFIG are the GBIF clock-gating mode (KGSL: 0 = off
+    at reset, the boot value 2 turns it on; section 15.4). A722 sets bits 31:29 of GBIF_CX_CONFIG to 2 (read-modify-write).
+    KGSL A6xx also writes GBIF_HALT = 0 here (every chip but A630) and gen8 writes GBIF_HALT = bit 3, to clear a halt left by a
+    reset in which the GDSC did not collapse.
 11. Power configuration (section 15.5, "power config").
 12. Start the core:
-    1. Read the GMU register CM3_DTCM_START + 0xff8 (dword offset 0x1d3f8, which is also the address of CORE_FW_VERSION, so this is
-       presumably the version word the firmware image loaded into the DTCM; unverified). If it is at most 0x20010004 the boot
-       handshake is "mask 0xffffffff, value 0xbabeface", otherwise "mask 0x1ff, value 0x100".
+    1. Read the GMU register CM3_DTCM_START + 0xff8 (dword offset 0x1d3f8, also named CORE_FW_VERSION). It is the first of five
+       version words the firmware image places at the end of the DTCM: 0xff8 core version, 0xff9 core device version, 0xffa
+       power version, 0xffb power device version, 0xffc HFI version, each MAJOR 31:28, MINOR 27:16, STEP 15:0 (KGSL reads all
+       five there on A6xx, gen7 and gen8; gen8 skips the read when the image's capability data announces that the versions come
+       from the metadata blocks of section 8.4). If the core
+       version is at most 0x20010004 the boot handshake is "mask 0xffffffff, value 0xbabeface", otherwise "mask 0x1ff, value
+       0x100" (KGSL A6xx makes the same choice; KGSL gen8 always uses 0x100/0x1ff).
     2. Write CM3_SYSRESET = 1.
     3. Clear the firmware log write index: GENERAL_9 on A7xx and A8xx (A8xx offset), PWR_COL_CP_RESP on A6xx.
     4. Write CM3_SYSRESET = 0.
@@ -520,8 +564,23 @@ RISC with fixed 32-bit instructions:
 - Control registers 0x000-0x0ff are fixed-function; 0x100-0x17f (0x100-0x1ff on A7xx; 0x400-0x4ff on A750 and later) are
   firmware scratch; 0x200-0x27f are shared between processors.
 
-The full control and pipe register lists are in Mesa's `adreno_control_regs.xml` and `adreno_pipe_regs.xml`; this document does
-not reproduce them.
+- Modifiers (Mesa `src/freedreno/qrisc/README.rst`, "Set Draw State" and "Peek"; instruction fields from `qrisc.xml`):
+  - `(sdsN)` on `cwrite` reads the source N more times (N = 1..3, bits 13:12). Written to the DRAW_STATE_SET_HDR control
+    register, the first word is the group header and the N extra words go straight into the draw-state RAM as the group's base
+    address and size; this is how CP_SET_DRAW_STATE copies each 3-word group with one `(rep)(sds2)cwrite`. With any other
+    control register the extra reads are discarded.
+  - `(peek)` (A7xx and later, ALU instructions without an immediate) reads `$data` (Mesa adds: possibly also `$memdata`/`$regdata`) without
+    consuming the word, so the next read returns it again. The firmware uses it only in CP_INDIRECT_BUFFER, to look at the next
+    packet header and prefetch a following IB; earlier generations used a control register for this.
+  - `jumpd` (110111 with bit 20 = 1, SRC1 in 25:21, SRC2 in 4:0, bits 19:5 zero) behaves like `jumpr` to SRC1 as far as Mesa
+    can tell. What SRC2 does is unknown; it appears only as `jumpd $lr, $lr` in hand-written AQE support code (section 19).
+- `waitin` decodes the next packet header through the packet jump table and branches to its handler without consuming the
+  header; by convention its delay slot moves `$data` into `$01`, consuming it. The bootstrap code at the start of the image
+  builds the jump table through the PACKET_TABLE_WRITE control register from a table at the end of the image, whose offset is
+  in the leading NOP packet (Mesa `qrisc/README.rst`, "Packet Table").
+
+The control and pipe register lists, generated from Mesa's `adreno_control_regs.xml` and `adreno_pipe_regs.xml`, are in
+[AdrenoGmu.Qrisc.md](AdrenoGmu.Qrisc.md).
 
 ### 8.4 GMU firmware image and load
 
@@ -538,19 +597,28 @@ CM3_DTCM_START (0x1c400), one dword per register, 16 KiB of window each.
 |---|---|
 | 0 | Load address in the GMU address space |
 | 1 | Payload size in bytes |
-| 2 | Block type (not used by the host; unverified meaning) |
-| 3 | Value (not used by the host; unverified meaning) |
+| 2 | Block type (KGSL; Linux ignores it) |
+| 3 | Value (KGSL; Linux ignores it) |
 
   For each block: skip it if `size` is 0. If the address is within 16 KiB above the ITCM base, write the payload into the ITCM
   window at `(addr - itcm_base) / 4`; else if within 16 KiB above the DTCM base, into the DTCM window; else if the range lies
   inside the GMU icache, dcache or dummy buffer (section 9.1), copy it into that host buffer at the matching offset; otherwise the
   image is invalid. Walk until the end of the file. Linux logs an unmatched block as an error but does not stop the boot (the
-  return value of the load is not checked by the resume path); a new driver should treat it as a fatal image error.
+  return value of the load is not checked by the resume path); a new driver should treat it as a fatal image error, as KGSL
+  does.
+- Blocks with `size` 0 are metadata (KGSL, `kgsl_gmu_core.h` and `adreno_gen8_gmu.c`; they come before the loadable blocks):
+  `type` 0 none; 1 and 7 ask the host to back the GMU range `addr .. addr + value` with memory before boot (nothing to do if the
+  range is in the ITCM, the DTCM or a buffer the host already has; otherwise allocate `value` bytes and map them at `addr`); 2
+  core firmware version, 3 core device version, 4 power version, 5 power device version, 6 HFI version, each in `value` with
+  the MAJOR/MINOR/STEP split below. Loadable blocks with `type` 2 or 3 additionally carry firmware capability data on A8xx
+  (KGSL), a bit array of optional firmware features. Details, the capability bits and the KGSL GMU address windows are in [AdrenoGmu.Hfi.md](AdrenoGmu.Hfi.md), sections 1 and 2. Linux
+  provides fixed buffers instead (section 9.1), which covers every range the firmware Linux loads asks for.
 - After the load, read CORE_FW_VERSION (MAJOR 31:28, MINOR 27:16, STEP 15:0) for diagnostics.
 
 The A612 RGMU image `a612_rgmu.bin` is requested at GPU init (the request fails, and the GPU with it, if the file is missing), but
-Linux never writes it to the device: an A612 is driven as a GMU-wrapper chip (section 15.12). How an RGMU boots its own firmware is
-unverified.
+Linux never writes it to the device: an A612 is driven as a GMU-wrapper chip (section 15.12). KGSL (`adreno_a6xx_rgmu.c`) boots it
+on every power-up: the image is raw ITCM contents, like the legacy GMU image, written dword by dword from CM3_ITCM_START after
+GENERAL_7 is set to 1; then the core is released through RGMU_CX_PCC_CTRL (section 15.12).
 
 ### 8.5 GMU firmware protocol
 
@@ -612,6 +680,12 @@ placed in 0x60000000 + 4 KiB up to 0x80000000, CPU-mapped write-combined; fixed-
 The debug buffer address and size are passed to the legacy firmware in the HFI INIT message. The log buffer address goes to
 GENERAL_8 / PWR_COL_CP_MSG at boot (section 7.4).
 
+KGSL lays the same space out as named windows (ITCM, cache, DTCM, non-cached kernel at 0x60000000, and on A7xx/A8xx a second
+non-cached window at 0xc0000000), makes the log 64 KiB, and adds a 4 KiB "virtual register bank" whose address goes to
+GENERAL_11 before boot, through which the firmware and host exchange settings and statistics. Firmware that asks for memory
+through PREALLOC metadata blocks (section 8.4) gets exactly the ranges it names. See [AdrenoGmu.Hfi.md](AdrenoGmu.Hfi.md),
+sections 2 and 5.
+
 ### 9.2 HFI shared memory
 
 The 16 KiB `hfi` buffer holds the queue table at offset 0 and three queues of 4 KiB each:
@@ -628,7 +702,7 @@ Queue table header:
 | Dword | Field | Value |
 |---|---|---|
 | 0 | version | 0 |
-| 1 | size | 168 (header plus three queue headers, in bytes; the field is documented as dwords, unverified which the firmware expects) |
+| 1 | size | Linux: 168 (header plus three queue headers, counted in bytes). KGSL: 210, the size in dwords of a table declared with room for 17 queue headers (6 + 17 x 12), whatever the number of queues used. The field is defined in dwords; since both values work with the shipped firmware, the firmware does not check it (KGSL `adreno_hfi.h`, `adreno_*_hfi.c`) |
 | 2 | first queue header offset (dwords) | 6 |
 | 3 | queue header size (dwords) | 12 |
 | 4 | number of queues | 3 |
@@ -640,25 +714,27 @@ Queue header:
 |---|---|---|
 | 0 | status | 1 |
 | 1 | GMU address of the queue data | buffer + 0x1000 / 0x2000 / 0x3000 |
-| 2 | type | `10 << 8 | queue id` |
+| 2 | type | `10 << 8 | queue id` (bits 7:0 queue id, 15:8 priority with 1 highest, 23:16 receive type, 31:24 send type; KGSL gives the debug queue priority 40) |
 | 3 | size in dwords | 1024 |
 | 4 | message size | 0 |
-| 5 | dropped message count | 0 |
-| 6 | receive watermark | 1 |
-| 7 | transmit watermark | 1 |
-| 8 | receive request | 1 |
-| 9 | transmit request | 0 |
+| 5 | dropped message count (Linux name) | 0 |
+| 6 | receive watermark (Linux name) | 1 |
+| 7 | transmit watermark (Linux name) | 1 |
+| 8 | receive request (Linux name) | 1 |
+| 9 | transmit request (Linux name) | 0 |
 | 10 | read index (dwords) | 0 |
 | 11 | write index (dwords) | 0 |
 
 The read and write indices are the only fields that change at run time; on GMU stop (slumber or forced off) the host resets both
-to 0 in every queue.
+to 0 in every queue. KGSL declares dwords 5-9 unused and writes 0 to all of them; the firmware therefore does not rely on the
+watermark and request values Linux writes there. KGSL places the queues at 0x350, 0x1350 and 0x2350 (the table size rounded up
+to 16 bytes, then 4 KiB apart); the firmware reads each queue's address from its header, so either placement works.
 
 ### 9.3 Power-up register list (A7xx, A8xx)
 
 The CP restores registers that do not survive IFPC or a preemption from a host buffer of 2 pages (8 KiB), mapped privileged and
-passed in CP_ME_INIT (section 10.13). Linux allocates the buffer on A6xx too but neither fills it nor passes it there; the A6xx
-ME_INIT has no such field. Layout:
+passed in CP_ME_INIT (section 10.13). Linux allocates the buffer on A6xx too but neither fills it nor passes it there. KGSL does
+use it on A6xx (ME_INIT field 8, section 10.13), with the A6xx layout described below. Layout:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -681,8 +757,21 @@ When: A7xx fills the buffer once after boot, after starting the SQE and before C
 the end of hardware init. The host zeroes the three lock words, writes each listed register's current value (A7xx: selects the pipe
 through CP_APERTURE_CNTL_HOST, reads the register, and sets the aperture back to "none" at the end; A8xx: reads the per-pipe register
 on the first enabled slice through the pipe/slice aperture, then clears it), and remembers where the dynamic list ends so perf-counter
-select registers can be appended there. The lists per chip are in [AdrenoGmu.Tables.md](AdrenoGmu.Tables.md) section 4. The lock
-protocol between `gpu_req`, `cpu_req` and `turn` is a Peterson-style lock used while the host edits the list (unverified details).
+select registers can be appended there. The lists per chip are in [AdrenoGmu.Tables.md](AdrenoGmu.Tables.md) section 4. The
+lock words implement Peterson's two-party lock between the host and the CP (KGSL `kgsl_util.c`, used when KGSL edits the
+perf-counter part of the list while the GPU may be powering up):
+
+1. Lock: write `cpu_req` = 1, write barrier, write `turn` = 0, full barrier; then spin while `gpu_req` != 0 and `turn` == 0.
+   KGSL gives up after 1 s, releases the lock (step 2) and fails the edit.
+2. Unlock: write barrier, `cpu_req` = 0.
+
+The CP takes the lock from its side with `gpu_req` and `turn` = 1 while it reads the list. A host that only fills the list before
+CP init (as Linux does) never needs the lock.
+
+A6xx layout (KGSL; Linux leaves the A6xx list empty): dword 3 holds `list_length` and `list_offset`; the entries are (register,
+value) pairs from offset 16; the CP restores the whole list after IFPC, and only the part starting at dword `list_offset` after a
+preemption. KGSL A6xx appends perf-counter select pairs at the end and keeps RBBM_PERFCTR_CNTL = 1 as the last pair; on A7xx and
+later it appends triples to the dynamic list, again with RBBM_PERFCTR_CNTL last.
 
 ### 9.4 Crash dumper buffer
 
@@ -703,8 +792,22 @@ skipped (its fields are not written). GMU-wrapper chips do not use the LLC.
 | A7xx | GBIF_SCACHE_CNTL1 = SCID (5 bits) in six fields at 29:25, 24:20, 19:15, 14:10, 9:5, 4:0; GBIF_SCACHE_CNTL0 = SCID << 10 with bit 8 set; HTW slice only activated |
 | A8xx | GBIF_SCACHE_CNTL1 = SCID (6 bits) in five fields at 29:24, 23:18, 17:12, 11:6, 5:0; GBIF_SCACHE_CNTL0 = SCID at 27:22, 21:16 and 15:10, with bit 8 set; HTW slice only activated |
 
-What the individual fields select (which GPU clients) is not documented in the sources (unverified). The GMU itself only votes the
-LLC through RPMH_CTRL bit 4 (section 15.5).
+Field meanings known from KGSL (`adreno_a6xx.c`, `adreno_gen7.c`, `adreno_gen8.c`):
+
+- GBIF_SCACHE_CNTL0 bits 14:10 carry the SCID for UCHE traffic (KGSL names this for the A660); bit 8 enables GFO, which lets the
+  64-byte-line LLC allocate partial cache lines. A8xx writes the same SCID into two more 6-bit fields at 21:16 and 27:22, whose
+  clients no source names.
+- On A6xx with an MMU-500, bits 19:15 of GBIF_SCACHE_CNTL1 can instead hold the SCID of a separate "GPU MV" slice used for the
+  CCU (KGSL programs it when the device tree provides that slice, overwriting the GPU SCID there); the HTW SCID is set by a
+  NoC override in the boot loader, which is why the host does not write it.
+- SYSTEM_CACHE_CNTL_0 = 3 (KGSL writes the whole register; Linux sets the low nibble): bit 0 write-no-alloc (do not allocate on
+  a write miss), bit 1 write-no-alloc override enable, bits 2 and 3 the read equivalents left 0 (allocate on read miss). KGSL
+  names the four flags of the value 3 without bit numbers; the order above reads its list from bit 3 down to bit 0. Not written
+  with an MMU-500, where page-table attributes decide.
+
+Which GPU client each of the five or six SCID fields of SYSTEM_CACHE_CNTL_1 / GBIF_SCACHE_CNTL1 serves is still unknown (section
+19): every driver writes the same SCID into all of them. The GMU itself only votes the LLC through RPMH_CTRL bit 4 (section
+15.5).
 
 ## 10. Command submission
 
@@ -745,6 +848,14 @@ Wait for the answer:
    126) has: header, the header of the command it answers, an error word, and up to 16 dwords of payload. Skip acknowledgements
    whose echoed sequence number is not the one sent. A non-zero error word fails the command. Otherwise the payload is the reply.
 
+KGSL reads the error word differently from HFI version 2.5 on (HFI minor version 5, from the image's HFI version): the word is
+then the return value and a fourth dword is a status code (0 success, 1 fatal, 2 memory failure, 3 invalid parameter, 4 null
+pointer, 5 out of bounds, 6 timeout, 7 not supported, 8 no such entry). Status 8 means the firmware does not know the message
+and lets a driver skip an optional feature; anything else non-zero is a failure. A host that keeps to the messages of section
+10.3 can keep the Linux rule: KGSL itself still fails any of those
+messages whose dword 2 is non-zero, and uses the status word only for GET_VALUE-style requests and optional features. Full list:
+[AdrenoGmu.Hfi.md](AdrenoGmu.Hfi.md) section 4.
+
 ### 10.3 Host-to-GMU messages
 
 | Id | Name | Payload after the header (dwords) |
@@ -766,12 +877,17 @@ Wait for the answer:
 TABLE types: 0 BW_VOTE, 1 GPU_PERF, 2 DIDT, 3 ACD, 4 CLX_V1 (unused), 5 CLX_V2, 6 THERM, 7 DCVS, 8 SYS_TIME, 9 GMU_DCVS,
 10 LIMITS_MIT. Linux sends only types 1 and 10.
 
-GMU-to-host messages: 100 ERROR, 126 ACK.
+GMU-to-host messages: 100 ERROR, 126 ACK. The other ids the firmware understands (GET_VALUE 12, SET_VALUE 13, THERM_TBL 9,
+FW_HALT 32, the hardware-scheduling messages 128-157, and the firmware's own requests MEM_ALLOC 20, GMU_CNTR_REGISTER 110,
+LOG_BLOCK 102, DEBUG 101) are used only by KGSL and are described with their payloads in [AdrenoGmu.Hfi.md](AdrenoGmu.Hfi.md)
+section 4. KGSL also sends no START (10) on A8xx in its non-scheduling mode: it sends the tables and feature controls and ends
+with CORE_FW_START; Linux's START there is accepted by the firmware.
 
 ### 10.4 Messages without payload
 
-TEST, START and CORE_FW_START (handle 0) are sent with zeroed payloads. The meaning of `seg_id` (INIT) and `handle`
-(CORE_FW_START) is unverified; Linux sends 0.
+TEST, START and CORE_FW_START (handle 0) are sent with zeroed payloads. KGSL also always sends `seg_id` 0 in INIT and `handle`
+0 in CORE_FW_START, and always sends INIT with boot state 1 (cold). What other values of `seg_id` and `handle` would select is
+not documented anywhere (section 19); 0 is the only value either driver uses.
 
 ### 10.5 Performance table
 
@@ -847,7 +963,14 @@ Other chips send a fixed table; all of them are in [AdrenoGmu.Tables.md](AdrenoG
 
 Uses in the startup sequence: IFPC (9) enable 1, data 0x1680 (hysteresis in 19.2 MHz XO cycles, 300 us); ACD (12) enable 1, data 0;
 CLX (21) and IFF_PCLX (32) enable 1, data 0; THINMEM_CFG (38) enable 1, data = config << 4 (bits 7:4; config 14 on A845/A850).
-The data meaning of the others is not documented in the sources.
+KGSL documents more data words (`adreno_gen8_gmu.c`, `adreno_a6xx_gmu.c`, `adreno-gpulist.h`): BCL (11) bit 0 response type and
+three optional throttle levels in bits 7:1, 14:8 and 21:15 (percent); MINBW (20) bits 15:0 hysteresis in XO cycles (default
+0x1e00, 400 us) and bits 23:16 the bandwidth level to drop to (default 1); GMU_STATS (18) sampling interval in 50 us units;
+THERMAL (28) data 0, followed by a THERM_TBL message; DCVS (0) data 3 (the GMU runs a governor matching the host's) followed by
+a DCVS_DATA table; LM (7, A6xx) a throttle mask of GPU levels; PERF_NORETAIN (26) sent disabled with data 0; DMS (27) data 0.
+The feature ids above 0x10000000 and the scheduling features take data 0. Details in [AdrenoGmu.Hfi.md](AdrenoGmu.Hfi.md)
+section 6. The data of the remaining ids (CLOCKS_ON, BUS_ON, RAIL_ON, HWCG, THROTTLE, NAP, DIDT, CB, DBQ, TDCVS, DCE) is not
+described by any source, and neither driver sends them.
 
 ### 10.8 ACD (adaptive clock distribution)
 
@@ -930,6 +1053,11 @@ HFI v2:
 
 Every message waits for its acknowledgement before the next is sent.
 
+KGSL (A8xx, without hardware scheduling) sends PERF table, BW table, ACD (then SET_VALUE(LOG_EVENT_ON, 44, 0)), BCL, MINBW, CLX,
+IFPC and CORE_FW_START, and no START. With hardware scheduling it uses a longer sequence ending in START, during which the
+firmware asks the host for memory ([AdrenoGmu.Hfi.md](AdrenoGmu.Hfi.md) section 9.1). KGSL also resets each queue's read index
+to its write index before starting HFI.
+
 ### 10.12 OOB requests
 
 An out-of-band (OOB) request is a register handshake for things that cannot wait for HFI. The host sets a bit in
@@ -947,12 +1075,31 @@ The register database's legacy GPU bits (set 18, ack 26) differ from the bits th
 
 Set: write HOST2GMU_INTR_SET = 1 << set; poll GMU2HOST_INTR_INFO for the ack bit every 100 us up to 10 ms; write
 GMU2HOST_INTR_CLR = 1 << ack. A timeout is an error (dump GMU2HOST_INTR_INFO for diagnosis). Release: write HOST2GMU_INTR_SET = 1 <<
-clear. Requests that do not exist on the running HFI version are errors. The A612 RGMU has no OOB; skip both.
+clear. Requests that do not exist on the running HFI version are errors. KGSL uses the same HFI v2 bits (set `30 - 2n`, ack
+`31 - n`, clear `31 - 2n` for request n = 0 GPU, 1 perf counter), polls for 100 ms instead of 10 ms, and reference-counts the
+perf-counter request. Linux drives the A612 as a wrapper chip and skips OOB there. Under KGSL the A612 RGMU does have OOB requests
+(set bit `16 + n`, ack bit `16 + n`, clear bit `24 + n`; [AdrenoGmu.Hfi.md](AdrenoGmu.Hfi.md) section 10).
 
 ### 10.13 CP_ME_INIT
 
-A6xx: `CP_ME_INIT` with 8 dwords: 0x2f, 0x3 (multiple hardware contexts), 0x20000000 (error detection), then five zeros. (The first
-word enables, among others, the default reset state; field meanings per bit are in [AdrenoCommandStream.md](AdrenoCommandStream.md).)
+The first payload dword is a mask of the fields that follow; each set bit adds its dwords in bit order (bit meanings from KGSL
+`adreno_a6xx.c`):
+
+| Bit | Field | Dwords that follow |
+|---|---|---|
+| 0 | Multiple hardware contexts (concurrent rather than serialised) | 1: number of contexts (3) |
+| 1 | Error detection (register protection) | 1: 0x20000000 |
+| 2 | Header dump (reserved) | 2: dump address, dump enable and size (both 0) |
+| 3 | Default reset state for PFP and ME | none |
+| 4 | Draw-call filter range | not used by any driver |
+| 5 | Microcode workaround mask | 1 (0) |
+| 6 | Operation mode | 1: 2 = do not save and restore perf counters across preemption |
+| 7 | Register init list | not used by any driver |
+| 8 | Register init list with spinlock (the power-up list, section 9.3) | 3: address low, high, then a flags word (0 on A6xx; 0x80000000 = list includes the dynamic triple list, A7xx and later) |
+
+A6xx under Linux: `CP_ME_INIT` with 8 dwords: 0x2f, 0x3, 0x20000000, then five zeros (the two header-dump words, the workaround
+word and two trailing zeros). KGSL on A6xx: mask 0x16f, then 0x3, 0x20000000, 0, 0, 0, 0x2, power-up list address low and high,
+and 0 (10 payload dwords, 11 with the packet header), so KGSL restores registers after IFPC on A6xx too.
 
 A7xx and A8xx: first `CP_THREAD_CONTROL` with bit 27 set (disables concurrent binning for the init), then `CP_ME_INIT` with 7
 dwords: mask 0x14b (bit 0 multiple hardware contexts, 1 error detection, 3 default reset state, 6 no perf-counter save/restore
@@ -993,7 +1140,13 @@ Debug buses and cluster registers are read by scripts that first write a selecto
 | Line | Status / clear / mask | Handling |
 |---|---|---|
 | `gmu` | AO_HOST_INTERRUPT_STATUS 0x23b05 / CLR 0x23b04 / MASK 0x23b06 (1 = masked) | Read status, write it back to CLR. WDOG_BITE (bit 0): the GMU watchdog fired, mark the GMU hung and start recovery. HOST_AHB_BUS_ERROR (bit 5): log. FENCE_ERR (bit 3): read AHB_FENCE_STATUS and log it. Unmasked set: bits 0, 3, 5 |
-| `hfi` | GMU2HOST_INTR_INFO 0x1f992 / CLR 0x1f991 / MASK 0x1f993 | Read info, write it back to CLR. CM3_FAULT (bit 23): the GMU firmware faulted, mark hung and recover. MSGQ is polled, not interrupt-driven, so it stays masked. Unmasked set: bit 23 only, enabled after a successful boot |
+| `hfi` | GMU2HOST_INTR_INFO 0x1f992 / CLR 0x1f991 / MASK 0x1f993 | Read info, write it back to CLR. CM3_FAULT (bit 23 in Linux): the GMU firmware faulted, mark hung and recover. MSGQ is polled, not interrupt-driven, so it stays masked. Unmasked set: bit 23 only, enabled after a successful boot |
+
+KGSL (all generations, including the 2022 tree) places CM3_FAULT at bit 15 of GMU2HOST_INTR_INFO and unmasks bits 1 (side
+message queue), 2 (debug queue) and 15, i.e. writes MASK = 0xffff7ff9 on A6xx/A7xx; it also treats AO_HOST_INTERRUPT bit 3
+(FENCE_ERR) as a GMU fault when the fence status shows a drop, and on A8xx handles AO bit 1 only when the chip has LSR. The
+two drivers cannot both be right about the fault bit; until a hardware test settles it (section 19), a driver can unmask both
+bits 15 and 23 and treat either as a firmware fault: neither bit is used for anything else by either driver.
 
 GPU interrupts (RBBM) are handled by the GPU driver, but with IFPC enabled the handler must keep GX from collapsing while it
 reads and clears them. The A6xx/A7xx handler in Linux, on GMU chips:
@@ -1005,8 +1158,10 @@ reads and clears them. The A6xx/A7xx handler in Linux, on GMU chips:
 4. Handle the bits (hang detect, CP errors and so on, in the per-generation documents).
 5. GMU_PWR_COL_KEEPALIVE = 0.
 
-GMU-wrapper chips skip steps 1, 2 and 5. The A8xx handler in Linux takes neither the keepalive nor the fence poll (unverified
-whether A8xx needs them; a cautious driver does both, with the A8xx keepalive offset). Preemption uses the separate
+GMU-wrapper chips skip steps 1, 2 and 5. The A8xx handler in Linux takes neither the keepalive nor the fence poll. KGSL's A8xx
+handler does both (keepalive at 0x1f7e4, fence poll every 1 us up to 100 tries; on timeout it logs
+RBBM_INT_UNMASKED_STATUS_SHADOW 0x23b15 and raises a GMU fault), and clears the keepalive at the end unless a hard fault is being
+handled; follow KGSL. In KGSL's hardware-scheduling mode the A8xx handler sets the keepalive but skips the fence poll. Preemption uses the separate
 PWR_COL_PREEMPT_KEEPALIVE vote (section 6.4) from the trigger until the preemption-complete interrupt.
 
 ## 15. Power, clocks, thermal, reset
@@ -1098,11 +1253,29 @@ A7xx and A8xx always continue. Enable (disable writes 0 everywhere a value is li
 | gen71500 | 0x20222 | 0x10111 | 0x5555 |
 | A8xx | not set in the catalog (0) | 0x110111 | 0x55555 |
 
-   On A8xx the catalog gives no mode, so CGC_MODE_CNTL is written 0 even when enabling (unverified whether that is intended).
+   On A8xx the Linux catalog gives no mode, so Linux writes CGC_MODE_CNTL = 0 even when enabling. KGSL (`adreno-gpulist.h`,
+   lists of GMU AO clock-gating registers per chip) never writes 0 there when enabling:
+
+| KGSL chips | CGC_MODE_CNTL | CGC_DELAY_CNTL | CGC_HYST_CNTL |
+|---|---|---|---|
+| gen7_0_x (A730 family), gen7_3_0, gen7_4_0, gen7_14_0, gen7_17_0 | 0x00020000 | 0x00010111 | 0x00005555 |
+| gen7_2_x (A740 family), gen7_6_0 | 0x00020202 | 0x00010111 | 0x00005555 |
+| gen7_9_x (A750), gen7_11_0, gen7_15_0; these also write GMU_CX_GMU_WFI_CONFIG (GMU 0x1f802, KGSL `gen7_reg.h`) = 3 | 0x00020222 | 0x00010111 | 0x00005555 |
+| gen8_0_x (A830), gen8_3_0 (A810), gen8_4_0, gen8_6_0, gen8_8_0, gen8_17_0 | 0x00020000 | 0x00010111 | 0x00005555 |
+| gen8_2_x (A840), gen8_5_0, gen8_9_0 | 0x02220000 | 0x00110111 | 0x00055555 |
+
+   The two drivers also disagree on the A750: Linux's catalog gives 0x20202, KGSL's gen7_9_x list 0x20222 plus the
+   WFI_CONFIG write, which Linux never makes (Linux follows its own value; a hardware comparison is listed in section 19).
+   Linux's A8xx delay and hysteresis values are KGSL's gen8_2_x values; for the A830 family KGSL uses the narrower A7xx-style
+   values. Use KGSL's per-chip triple; for an A8xx chip KGSL does not list (X285 and A850 families), the gen8_2_x triple matches
+   Linux's delay and hysteresis and supplies the missing mode bits.
 3. Chips without a register list (A750 and all A8xx): write RBBM_CLOCK_CNTL_GLOBAL = 1 (also when disabling), then
    RBBM_CGC_GLOBAL_LOAD_CMD = 1 to enable or 0 to disable. When enabling, write RBBM_CGC_P2S_TRIG_CMD = 1, poll RBBM_CGC_P2S_STATUS
-   bit 0 (TXDONE) every 1 us up to 10 us, then RBBM_CLOCK_CNTL_GLOBAL = 0. A8xx disabling also clears GBIF_CX_CONFIG bit 0 (the GMU
-   enables GBIF gating at boot). Done.
+   bit 0 (TXDONE) every 1 us up to 10 us (KGSL: 3 tries 1 us apart), then RBBM_CLOCK_CNTL_GLOBAL = 0. A8xx disabling in Linux
+   clears GBIF_CX_CONFIG bit 0, which the boot value 0x20023000 never sets, so the write changes nothing. KGSL clears bits
+   18:16 instead (the GBIF clock-gating mode, off at reset, which the boot value sets to 2 whatever the clock-gating setting);
+   the next GMU boot sets the mode again. Follow KGSL.
+   KGSL enables A8xx clock gating at the end of init as Linux does, but on gen8_2_x only after the post-start packets. Done.
 4. Chips with a list: if RBBM_CLOCK_CNTL already reads the target (0 when disabling; when enabling 0x8aa8aa02 on A630, 0xaaa8aa82 on
    A610/A612, 0xaaaaaa82 on A702, 0x8aa8aa82 otherwise), stop.
 5. Except on the A610 family and A7xx, clear bit 0 of GPU_GMU_GX_SPTPRAC_CLOCK_CONTROL (SP clock off).
@@ -1166,7 +1339,10 @@ Linux uses forced off (section 15.6) directly when a hang was detected; otherwis
       read 0xf.
    4. AO_AHB_FENCE_CTRL = 0 (fence to allow mode).
    5. GEMNoC workaround: on A7xx, A621 and 7c3 write CX_FALNEXT_INTF = 1 (A8xx offset on A8xx).
-5. Poll GPU_CX_BUSY_STATUS bit 30 clear every 100 us up to 100 ms. A timeout here is only logged; shutdown continues.
+5. Poll GPU_CX_BUSY_STATUS bit 30 clear every 100 us up to 100 ms. A timeout here is only logged by Linux; shutdown continues.
+   KGSL (`adreno_gen8_gmu.c`, `adreno_a6xx_gmu.c`) treats it as a failure instead: it reads GPU_CX_BUSY_STATUS2 for the log,
+   takes a fault snapshot, disables the GMU interrupts, stops HFI and powers down through its forced-off path (section 15.6).
+   Follow KGSL.
 6. Reset the HFI queue indices, disable both interrupts and mask them (AO and GMU2HOST masks 0xffffffff), write
    CM3_SYSRESET = 1, then stop the RSC (section 15.8).
 7. A failure of the dummy OOB handshake in 1, of the idle wait in 3 or of the slumber notification in 4: use the forced-off
@@ -1203,7 +1379,9 @@ Bus halt:
   RBBM_GBIF_HALT_ACK bit 0 (0x16/0x17; A8xx 0x0a/0x0b). Then GBIF_HALT (0x3c45) = 1, poll GBIF_HALT_ACK (0x3c46) bit 0;
   GBIF_HALT = 2, poll GBIF_HALT_ACK bit 1; GBIF_HALT = 0.
 
-Linux polls these with a busy loop limited to 1 s and ignores a timeout silently; a new driver should at least report it.
+Linux polls these with a busy loop limited to 1 s and ignores a timeout silently. KGSL (`adreno.h`, `adreno_gen8_gmu.c`) polls
+each acknowledgement every 100 us for up to 100 ms, logs the halt register and status on a timeout, and in the slumber path
+fails the power-down, which sends it to the forced-off path (section 15.6) instead. Follow KGSL.
 
 GPU software reset (skipped on A610, whose 11 nm parts have a faulty reset line, and on A8xx): write RBBM_SW_RESET_CMD = 1 (or 0 to
 release), read it back, wait 1 us; after asserting, wait a further 100 us.
@@ -1250,7 +1428,25 @@ PDC, only on chips whose PDC is not owned by AOP (everything before the A650 fam
 
 Always (also for AOP-owned PDCs): PDC GPU_SEQ_START_ADDR (0x1148) = 0, GPU_ENABLE_PDC (0x1140) = 0x80000001, then a write barrier.
 
-The PDC microcode words, TCS addresses and data are opaque RPMh programming copied from the vendor (unverified meaning).
+What the PDC TCS commands mean (KGSL `adreno_a6xx_gmu.c`, Linux `drivers/soc/qcom/rpmh-rsc.c`):
+
+- MSGID 0x10108 is an RPMh command header: bit 16 write, bit 8 response required, bits 3:0 length 8 (bytes). Each command
+  therefore writes one value to one RPMh resource.
+- The addresses are RPMh resource addresses from the command database. KGSL looks them up by name at probe: command 0 is the MX
+  ARC (`mx.lvl`), command 1 the CX ARC (`cx.lvl`), command 2 the XO clock (`xo.lvl`). Linux's fixed 0x30010, 0x30000 and
+  `pdc_address_offset` are the values those names resolve to on the SoCs Linux supports; a new driver should read cmd-db.
+- The data words are ARC levels (indices into the resource's level table, section 15.1) or XO states. TCS1 votes MX 1, CX 0 and
+  XO 0; TCS3 votes MX 2, CX 2 or 3 and XO 3. From the values (KGSL only calls them the commands for low-power modes), TCS1 is
+  the vote the PDC sends when the GPU subsystem goes to sleep and TCS3 the one it sends on wake-up; no source says so directly.
+- A620 (KGSL only): a fourth command in each TCS writes the `vrm.soc` resource address + 4 (the VRM regulator's enable field)
+  with 0 in TCS1 and 1 in TCS3, so that the SoC regulator follows the GPU. Linux omits it.
+- KGSL takes the PDC configuration and sequencer blocks from the device tree when named separately; with a single PDC region
+  they sit at +0x80000 and +0x280000 (+0x90000 and +0x290000 on the A640 v2). On A622 with an AOP-owned PDC KGSL skips even the
+  sequence start and enable writes.
+
+The PDC and RSCC sequencer microcode words themselves remain opaque: no source decodes their instruction format (section 19).
+RSC_STATUS0_DRV0 bit 24, written 1 at RPMh init, disables "SDE" clock gating (KGSL `adreno_a6xx_gmu.c`, `adreno_gen7_gmu.c`
+name it so without explaining which block SDE is).
 
 **RSC start** (in firmware start, only if the last stop put the RSC to sleep): GMU RSCC_CONTROL_REQ = 0x2; poll RSCC_CONTROL_ACK
 bit 1 every 100 us up to 10 ms; poll RSCC SEQ_BUSY_DRV0 until 0 (100 us, 10 ms); RSCC_CONTROL_REQ = 0. After probe the RSC is
@@ -1265,7 +1461,11 @@ Once per system boot, on A750 and A8xx: call the secure world's GPU init-registe
 SMCCC SiP call with one argument) with request bits ALWAYS_EN (bit 0) | TSENSE_EN (bit 3), plus CLX_EN (bit 2) if the chip has a
 CLX table. The bits ask the secure world to program access-controlled GPU registers: ALWAYS_EN those needed whatever the feature
 set, BCL_EN (bit 1, not requested by Linux) the battery-current-limit id, CLX_EN the CLX registers, TSENSE_EN the temperature
-sensor ids so that the GPU can read its sensors.
+sensor ids so that the GPU can read its sensors. KGSL (`kgsl_util.h`, `adreno_gen8_gmu.c`) defines one more request bit, 4
+TSENSE_MEASURE_DEFAULT_DISABLE: sent together with TSENSE_EN it asks the secure world to switch the sensors to a long
+measurement period, and TSENSE_EN alone restores the default; KGSL requests BCL_EN on chips with BCL enabled. When GMU
+thermal mitigation is enabled KGSL sends the junction-temperature table described in [AdrenoGmu.Hfi.md](AdrenoGmu.Hfi.md)
+section 8 (Tj limit 90.0 C, three throttle levels 50/37/20 % on A830 and A840).
 Then read CX_MISC_SW_FUSE_VALUE: bit 2 says ray tracing is available. If no secure world is present, write SW_FUSE_VALUE = 0x7
 (ray tracing, fast blend, LPAC) directly and assume ray tracing. A740 always has ray tracing. A failed call is fatal to the boot.
 
@@ -1313,15 +1513,52 @@ a register window and power domains. The driver:
 - Frequency: set OPPs directly.
 - Timestamp (section 15.10): the CP's own CP_ALWAYS_ON_COUNTER (GPU register 0x980, 64-bit), not a GMU register.
 - Still writes the GMU AO CGC registers for clock gating (section 15.4) through the window.
-- Never writes the GBIF CX list (section 7.4, step 10), although the catalog gives A610 and A702 one: in Linux the list is
-  only written by GMU firmware start (unverified whether wrapper chips need it).
+- Writes the GBIF CX settings itself during hardware init, right after enabling clock gating: on the A610 family (A610, A612,
+  A702) GBIF_QSB_SIDE0-3 = 0x00071620, then RBBM_GBIF_CLIENT_QOS_CNTL = 3 (Linux `a6xx_gpu.c`, hardware init). The catalog's
+  GBIF list for these chips holds the same four QSB values; it is the GMU firmware-start path (section 7.4, step 10) that is
+  skipped. KGSL writes the same five values (`a640_vbif_regs` plus the QoS register) in its A6xx start for A610, A612 and A702.
+  A619 holi gets no QSB write from either path.
 
 The A612 RGMU node (`qcom,adreno-rgmu`) uses the same power functions and register-window setup, but Linux does not mark it as a
 wrapper, so a few paths differ: the set/clear OOB functions return at once (no OOB), while ring write-pointer writes still go
 through the fenced-write poll (section 6.3), the idle check still asks the GMU, the interrupt handler still takes the keepalive,
 GX-on is read from SPTPRAC_PWR_CLK_STATUS, and hardware init continues past CP init into the preemption start like a GMU chip.
-Recovery takes the wrapper branch (bus halt and software reset). Whether an
-RGMU actually runs firmware that honours the fence and keepalive is unverified.
+Recovery takes the wrapper branch (bus halt and software reset).
+
+**RGMU under KGSL.** KGSL (`adreno_a6xx_rgmu.c`, `adreno_a6xx_rgmu.h`, `a6xx_reg.h`; device-tree compatible `qcom,gpu-rgmu`,
+interrupts `kgsl_oob` and `kgsl_rgmu`, clocks `gmu` at 200 MHz and `core`) does run the RGMU firmware, and the AHB fence and
+keepalive are real on it. RGMU-only registers (GMU register window dword offsets):
+
+| Register | Offset | Use |
+|---|---|---|
+| RGMU_CX_INTR_GEN_EN | 0x1f80f | 0x20060: bits 5 and 6 (timers) and 17 (host-to-RGMU) may raise RGMU interrupts |
+| RGMU_CX_RGMU_TIMER0 / TIMER1 | 0x1f834 / 0x1f835 | snapshot only |
+| RGMU_CX_PCC_CTRL | 0x1f838 | 1 runs the RGMU core (PCC), 0 holds it |
+| RGMU_CX_PCC_INIT_RESULT | 0x1f839 | bit 0 set when the firmware has initialised |
+| RGMU_CX_PCC_BKPT_CFG, BKPT_ADDR, STATUS, DEBUG | 0x1f83a - 0x1f83d | debug |
+| GMU_HOST2GMU_INTR_EN_2 / EN_3 | 0x1f999 / 0x1f99a | 0x00ff0000 / 0xff000000: route OOB set bits 23:16 and clear bits 31:24 to the RGMU |
+| GMU_AO_RGMU_GLM_SLEEP_CTRL | 0x23b80 | bit 7 "sleep request valid" |
+| GMU_AO_RGMU_GLM_SLEEP_STATUS | 0x23b81 | bit 1 acknowledges the CRC-disable (BCL off) request |
+| GMU_AO_RGMU_GLM_HW_CRC_DISABLE | 0x23b82 | 0 enables BCL hardware, 1 disables it |
+
+KGSL power-up of an RGMU chip, after clocks and the CX domain are on:
+
+1. GENERAL_7 = 1 (retention), then write the whole `a612_rgmu.bin` (raw ITCM image) from CM3_ITCM_START.
+2. IFPC enabled: GMU_PWR_COL_INTER_FRAME_HYST = 0xa << 16 | 0x1680, GMU_PWR_COL_INTER_FRAME_CTRL = 1 (IFPC enable).
+3. RGMU_CX_INTR_GEN_EN = 0x20060; AO_INTERRUPT_EN = bit 3; HOST2GMU_INTR_EN_2 = 0x00ff0000; HOST2GMU_INTR_EN_3 = 0xff000000.
+4. AHB_FENCE_RANGE_0 = 0x80a008a0 (as A6xx, section 7.4); AO_AHB_FENCE_CTRL = 0 (allow).
+5. GLM_HW_CRC_DISABLE = 0 (BCL hardware interface on; KGSL does this on every start, whether or not BCL is enabled).
+6. Barrier, RGMU_CX_PCC_CTRL = 0 then 1; poll PCC_INIT_RESULT bit 0 for up to 100 ms; the firmware version is in GENERAL_0.
+7. Unmask GMU2HOST bits 31:24 (RGMU error messages; bit 24 is a firmware error, handled as a GMU fault) and AO FENCE_ERR.
+8. OOB GPU request for the GPU start (set bit 16, ack bit 16, clear bit 24; perf counters 17/17/25), then the A6xx start, which
+   writes the A640-style GBIF list and QoS value.
+
+Power-down: power counters off (POWER_COUNTER_ENABLE = 0); GLM_HW_CRC_DISABLE = 1 (always), poll GLM_SLEEP_STATUS bit 1 (10 ms),
+clear GLM_SLEEP_CTRL bit 7; halt the GBIF arbiter (GBIF_HALT bit 1, wait for the acknowledgement, write 0); with IFPC wait for
+the GX GDSC to report off (SPTPRAC_PWR_CLK_STATUS bit 6, 100 ms); RBBM_BLOCK_GX_RETENTION_CNTL = 0; then clocks and domains off.
+GX is on when SPTPRAC_PWR_CLK_STATUS bit 6 is clear. On a fault KGSL halts the core (PCC_CTRL = 0) and puts the fence in allow
+mode. Whether the RGMU firmware also works with the Linux wrapper path (no firmware loaded: the fence and keepalive writes then
+have no firmware behind them, but the register block is hardware) has not been checked (section 19).
 
 ## 16. Quirks and workarounds
 
@@ -1341,12 +1578,17 @@ RGMU actually runs firmware that honours the fence and keepalive is unverified.
 | A750 family | AB bandwidth vote at 25 % of the IB vote |
 | A6xx BCM votes | Fixed BCMs always vote performance mode |
 | Firmware without a zap shader | Write RBBM_SECVID_TRUST_CNTL = 0 from the host |
-| A612 | RGMU: no OOB, wrapper power path, but fenced writes and keepalive still used (section 15.12) |
+| A612 | Linux: RGMU firmware not run, no OOB, wrapper power path, but fenced writes and keepalive still used. KGSL: RGMU firmware loaded and run, OOB through bits 16/24 (section 15.12) |
+| A6xx | AHB_FENCE_RANGE_0: Linux writes 0x802800a0, KGSL 0x80a008a0 (range from CP_CONTEXT_SWITCH_CNTL); use KGSL's (section 7.4) |
+| A8xx | Keepalive is 0x1f7e4; Linux's hang path writes 0x1f8c3 by mistake (section 6.4) |
+| A8xx | GMU AO CGC_MODE_CNTL: Linux writes 0, KGSL a per-chip mode (section 15.4) |
+| A610 family | GBIF QSB_SIDE0-3 = 0x00071620 written by the host in hardware init, since no GMU firmware start runs (section 15.12) |
 | A610, A8xx | No GPU software reset (A610: faulty reset line on 11 nm parts) |
 | Generic A618 catalog entry | No clock-gating list: hardware clock gating left untouched |
 | A618, 7c3 | Governor may clamp to the lowest frequency when idle; other chips keep the frequency |
 | A722 | GBIF_CX_CONFIG bits 31:29 = 2 at boot |
-| A8xx | GBIF_CX_CONFIG = 0x20023000 and MRC_GBIF_QOS_CTRL = 0x33 at boot, written after the GBIF list, so the A850 family's list value 0x20023020 does not survive (unverified whether intended) |
+| A8xx | GBIF_CX_CONFIG = 0x20023000 and MRC_GBIF_QOS_CTRL = 0x33 at boot, written after the GBIF list, so the A850 family's list value 0x20023020 does not survive; KGSL agrees for the A830/A840 (it has no A850 entry, section 19) |
+| A8xx | KGSL writes GBIF_HALT = bit 3 at GMU boot to clear a halt left by a reset without a GDSC collapse (section 7.4) |
 | System profiling active | Hold the PERFCOUNTER OOB (blocks IFPC), because collapse loses perf-counter selects |
 
 ## 17. Kernel-to-user interface
@@ -1381,44 +1623,71 @@ Module parameters of the Linux driver relevant here: `disable_acd` (skip ACD), `
 7. **OOB GPU set/clear**, then GPU register access, SQE upload and version check, CP_SQE_CNTL, CP_ME_INIT, zap / secure mode.
    Test: a NOP submission retires; RBBM_SECVID_TRUST_CNTL is not touched when a zap shader is present.
 8. **Frequency**: GX_BW_PERF_VOTE at every level; read back through the busy counter and the always-on counter.
-9. **Slumber and resume** in a loop (thousands of cycles), including warm boot on A7xx/A8xx (TCM retention).
+9. **Slumber and resume** in a loop (thousands of cycles), cold boot first; then, optionally, the TCM-retention warm boot on
+   A7xx/A8xx (section 7.2, step 7), comparing CM3_FW_INIT_RESULT and HFI behaviour with the cold path.
 10. **Clock gating** on and off (section 15.4); confirm RBBM_CLOCK_CNTL or the P2S TXDONE handshake.
 11. **IFPC** (A750, A8xx): enable, then submit with gaps longer than 300 us; verify fenced writes never report a drop after the
     retry and that power-up-list registers survive (read them back after a collapse).
 12. **Faults**: watchdog and CM3 fault interrupts lead to forced off and a clean resume; crash dumper produces a register dump.
+    Unmask both candidate CM3_FAULT bits (15 and 23, section 14) and log which one fires.
+13. **Fence and keepalive**: with IFPC on, write CP_RB_WPTR and a context-switch register while GX is collapsed and log
+    AHB_FENCE_STATUS after each, to confirm which WRITEDROPPED bit each sets (sections 5 and 6.3).
+14. **A612 (RGMU)** only if the KGSL-style RGMU path is used: firmware load, PCC_INIT_RESULT, OOB bits 16/24 (section 15.12).
 
 ## 19. Open gaps
 
-- Meaning of the GMU firmware block header's `type` and `value` dwords (section 8.4) (unverified).
-- How the A612 RGMU firmware (`a612_rgmu.bin`) is loaded and booted: Linux requests the file (it must exist) but never writes it to
-  the device, and whether the RGMU honours the AHB fence and keepalive that Linux still uses on it is unknown (unverified).
-- The HFI queue table `size` field: Linux writes 168 (bytes) where the field is described as dwords (unverified).
-- Meaning of HFI INIT `seg_id` and CORE_FW_START `handle`; data words of most feature ids; reply formats of every message other than
-  FW_VERSION (unverified).
-- The semantics of the RSCC/PDC microcode words, hidden TCS values, PDC TCS addresses and data (copied values; unverified meaning).
-- AHB_FENCE_RANGE_0 field meaning (count/offset) and which registers the fence covers on each generation (unverified).
-- A8xx: CGC_MODE_CNTL written 0 when enabling clock gating because no `gmu_cgc_mode` is given (unverified whether intended).
-- A8xx hang handling writes the A6xx keepalive offset (0x1f8c3) instead of 0x1f7e4, and the A8xx GPU interrupt handler takes no
-  keepalive and does not poll the fence (unverified whether A8xx needs either).
-- A850 family: its GBIF list writes GBIF_CX_CONFIG = 0x20023020, which the generic A8xx boot write of 0x20023000 then overwrites
-  (unverified which value the hardware wants).
-- Whether the GMU-wrapper chips A610 and A702 need their catalog GBIF CX list written: Linux never writes it on them (section
-  15.12) (unverified).
-- What the individual SCID fields of SYSTEM_CACHE_CNTL_1 / GBIF_SCACHE_CNTL0/1 select (section 9.5) (unverified).
-- The meaning of the DTCM word at CM3_DTCM_START + 0xff8 used for the boot-handshake choice (presumably a firmware version word;
-  unverified).
-- A8xx reads CX_MISC_TCM_RET_CNTL for the warm/cold decision but never writes it; presumably the A8xx firmware or AOP sets it
-  (unverified).
-- The power-up list lock protocol (`gpu_req`, `cpu_req`, `turn`) beyond its initial zero values (unverified).
-- CP_ME_INIT first-word bits on A6xx (0x2f) are only partly named in the sources.
-- CP_SQE_UCODE_DBG sections 1, 2, 3 and 6 are not described in the sources.
-- QRisc: full control-register and pipe-register maps are not reproduced here (see Mesa `adreno_control_regs.xml`,
-  `adreno_pipe_regs.xml`); the exact semantics of `(peek)`, `(sdsN)` and `jumpd` are not documented.
-- Legacy warm-boot details: which state the firmware keeps across GENERAL_7 retention (unverified).
-- Thermal: the secure-init request bits are named (section 15.9: TSENSE_EN programs the GPU temperature-sensor ids, BCL_EN the
-  battery-current-limit id), but what the GPU and GMU do with the sensors, and the THERMAL/LM HFI features, are not described in
-  the sources; no host-side thermal mitigation is documented.
-- Speed-bin to OPP mapping tables are left to the per-generation documents.
-- Linux tolerates several failures that a driver should not: an unmatched GMU firmware block, a bus-halt poll timeout, and a
-  slumber that never clears CX busy are all only logged. The right recovery for each on real hardware is untested.
+Searched for every entry: mainline Linux `drm/msm` and `drivers/soc/qcom`, Mesa (`freedreno` registers, `qrisc`, `decode`), and
+both KGSL trees named in section 2. Firmware images were not disassembled. Each gap is classified by what would close it.
+
+### Not needed by a driver (hardware or firmware internals)
+
+A driver works without these; it writes the documented values and never needs their meaning.
+
+- **Which GPU client each SCID field selects** (SYSTEM_CACHE_CNTL_1 and GBIF_SCACHE_CNTL1, five or six fields, and the A8xx
+  GBIF_SCACHE_CNTL0 fields at 21:16 and 27:22; section 9.5). Every driver writes the same SCID into all of them. KGSL names only
+  the UCHE field (CNTL0 14:10) and the A6xx MMU-500 "GPU MV" (CCU) field at CNTL1 19:15. Only matters for per-client slice
+  tuning; experiment: give one field at a time a different slice and watch the LLCC per-slice counters.
+- **CP_SQE_UCODE_DBG sections 1, 2, 3 and 6** (section 6.5): debug-dump contents that neither Linux, Mesa nor KGSL decodes; a
+  crash dump can store them raw.
+- **QRisc `jumpd` second source** (section 8.3): only needed to disassemble AQE support code; Mesa observes only `jumpd $lr, $lr`.
+- **PDC and RSCC sequencer microcode words and the hidden-TCS data 0x80000021 / 0x80000000** (section 15.8): copied as fixed
+  values by both drivers; their instruction format is not public.
+- **HFI INIT `seg_id` and CORE_FW_START `handle`**: both drivers send only 0, the value to use.
+- **Feature data words** of CLOCKS_ON, BUS_ON, RAIL_ON, HWCG, THROTTLE, NAP, DIDT, CB, DBQ, TDCVS and DCE (section 10.7): no
+  driver sends these features, so the firmware's defaults apply.
+
+### Covered by other documents
+
+- **Speed-bin to OPP mapping tables**: per chip in [AdrenoA6xx.md](AdrenoA6xx.md) (section 1), [AdrenoA7xx.md](AdrenoA7xx.md)
+  (section 18) and [AdrenoA8xx.md](AdrenoA8xx.md) ("Speed bins"); the lookup itself is section 15.9 here.
+
+### Needs a hardware test
+
+The behaviour below is documented by at least one source, but the sources disagree, only infer it, or leave the recovery
+untried:
+
+- **A850 family GBIF_CX_CONFIG bit 5.** Its Linux GBIF list writes 0x20023020, which the generic A8xx boot write of 0x20023000
+  then overwrites, so the value in effect under Linux is 0x20023000. KGSL has no A850-family entry (no `gen81100`/`gen81400`
+  chip) and its other A8xx lists never set bit 5. Experiment: boot an A850 with each value and compare GBIF_CX_CONFIG
+  read-back, bus error interrupts and memory-bound throughput.
+- **CM3_FAULT bit**: Linux and its register database say GMU2HOST_INTR_INFO bit 23, KGSL bit 15 (section 14). Unmask both and
+  provoke a firmware fault (NMI through CM3_CFG bit 9) to see which bit is set.
+- **AHB_FENCE_STATUS bits**: the split "bit 0 = drop outside AHB_FENCE_RANGE_0, bit 1 = drop inside" is inferred from which
+  writes KGSL checks against which bit (sections 5 and 6.3). Test as in checklist item 13.
+- **A6xx AHB_FENCE_RANGE_0**: KGSL 0x80a008a0 against Linux 0x802800a0 (section 7.4). With IFPC on, check that context-switch
+  register writes during collapse are reported (bit 1) only with KGSL's value.
+- **A8xx keepalive and fence poll in the GPU interrupt handler**: KGSL does both at 0x1f7e4, Linux neither (sections 6.4 and 14).
+  Run IFPC with frequent GPU interrupts and look for lost or spurious RBBM interrupts with each variant.
+- **GMU AO CGC_MODE_CNTL**: on A8xx Linux writes 0 and KGSL a per-chip mode; on the A750 Linux writes 0x20202 and KGSL 0x20222
+  plus GMU_CX_GMU_WFI_CONFIG = 3 (section 15.4). Compare idle power and GPU stability with both.
+- **HFI queue table `size`**: Linux 168, KGSL 210 (section 9.2); both evidently work, so the firmware ignores the field. Confirm
+  by booting with each.
+- **A612 RGMU**: the KGSL boot sequence (section 15.12) has not been tried with mainline's GMU-wrapper power path, and Linux's
+  fenced writes and keepalive on A612 run without the RGMU firmware started.
+- **TCM-retention warm boot on A7xx/A8xx** (section 7.2, step 7): Linux uses it, KGSL never does. Compare warm and cold resume
+  on a few hundred slumber cycles.
+- **Thermal and BCL tables** ([AdrenoGmu.Hfi.md](AdrenoGmu.Hfi.md) section 8): KGSL values for A830/A840 only; their effect
+  (throttle points, levels) needs a thermal-load test.
+- **Recovery from failures Linux only logs**: a bus-halt poll timeout and a slumber that never clears CX busy now follow KGSL's
+  forced-off fallback (sections 15.5 and 15.7); that this fallback leaves the GPU resumable has not been tried.
 - Nothing in this document has been tried on hardware.

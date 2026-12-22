@@ -8,47 +8,59 @@ Companion of [MaxwellPascal.md](MaxwellPascal.md), section "Scope and identifica
    end).
 
 The driver binds every NVIDIA display-class device and identifies the chip from PMC_BOOT_0, never from the device ID; the ID
-only selects a marketing name. The "Likely chip" columns group IDs by the ranges NVIDIA used for each die; neither source
-states this mapping, so it is marked (unverified). Always read PMC_BOOT_0.
+only selects a marketing name. Neither name table states the chip, so the "Chip" columns come from two other sources:
+
+- envytools `docs/hw/pciid.rst` (device-ID ranges per die: GM108 0x1340-0x137f, GM107 0x1380-0x13bf, GM204 0x13c0-0x13ff plus
+  0x1617-0x161a and 0x1667, GM206 0x1400-0x143f, GP100 0x1580-0x15ff, GP102 0x1b00-0x1b7f, GP104 0x1b80-0x1bff, GP106
+  0x1c00-0x1c7f (envytools prints the end as 0x1b7f, an evident typo), GP107 0x1c80-0x1cff, GP108 0x1d00-0x1d7f, Volta from
+  0x1d80; `docs/hw/gpu.rst` gives 0x17cX for GM200 and 0x10e5 for the GP10B Tegra GPU);
+- the PCI ID Repository (`pci.ids`, version 2025.06.09, vendor 10de), which names the die of each ID (suffixes M = mobile, GL =
+  professional, GLM = professional mobile, BM = mobile with a different package; the column gives the die only).
+
+A plain chip name means both sources agree. "(pci.ids only)" marks IDs outside every envytools range (GM200 and the 0x174x/0x179x
+GM107/GM108 refreshes); no ID in these tables is contradicted by the other source. Three IDs that an earlier revision of this
+file grouped by range alone are corrected by pci.ids: 0x137a and 0x137d are GM108, 0x179c is GM107. The same product name can sit
+on two dies (GeForce GTX 1060 3GB/6GB exist as GP104 0x1b83/0x1b84 and as GP106 0x1c02/0x1c03), which is why the driver must
+still read PMC_BOOT_0.
 
 ## nouveau name table
 
-| Device ID | Product name | Likely chip |
+| Device ID | Product name | Chip |
 |---|---|---|
-| 0x1340 | GeForce 830M | GM108 (unverified) |
-| 0x1341 | GeForce 840M | GM108 (unverified) |
-| 0x1344 | GeForce 845M | GM108 (unverified) |
-| 0x1346 | GeForce 930M | GM108 (unverified) |
-| 0x1347 | GeForce 940M | GM108 (unverified) |
-| 0x137a | (name from subsystem only) | GM107 (unverified) |
-| 0x137d | (name from subsystem only) | GM107 (unverified) |
-| 0x1380 | GeForce GTX 750 Ti | GM107 (unverified) |
-| 0x1381 | GeForce GTX 750 | GM107 (unverified) |
-| 0x1382 | GeForce GTX 745 | GM107 (unverified) |
-| 0x1390 | GeForce 845M | GM107 (unverified) |
-| 0x1391 | GeForce GTX 850M | GM107 (unverified) |
-| 0x1392 | GeForce GTX 860M | GM107 (unverified) |
-| 0x1393 | GeForce 840M | GM107 (unverified) |
-| 0x1398 | GeForce 845M | GM107 (unverified) |
-| 0x139a | GeForce GTX 950M | GM107 (unverified) |
-| 0x139b | GeForce GTX 960M | GM107 (unverified) |
-| 0x139c | GeForce 940M | GM107 (unverified) |
-| 0x13b3 | Quadro K2200M | GM107 (unverified) |
-| 0x13ba | Quadro K2200 | GM107 (unverified) |
-| 0x13bb | Quadro K620 | GM107 (unverified) |
-| 0x13bc | Quadro K1200 | GM107 (unverified) |
-| 0x13c0 | GeForce GTX 980 | GM204 (unverified) |
-| 0x13c2 | GeForce GTX 970 | GM204 (unverified) |
-| 0x13d7 | GeForce GTX 980M | GM204 (unverified) |
-| 0x13d8 | GeForce GTX 970M | GM204 (unverified) |
-| 0x13d9 | GeForce GTX 965M | GM204 (unverified) |
-| 0x1401 | GeForce GTX 960 | GM206 (unverified) |
-| 0x1617 | GeForce GTX 980M | GM204 (unverified) |
-| 0x1618 | GeForce GTX 970M | GM204 (unverified) |
-| 0x1619 | GeForce GTX 965M | GM204 (unverified) |
-| 0x17c2 | GeForce GTX TITAN X | GM200 (unverified) |
-| 0x17c8 | GeForce GTX 980 Ti | GM200 (unverified) |
-| 0x17f0 | Quadro M6000 | GM200 (unverified) |
+| 0x1340 | GeForce 830M | GM108 |
+| 0x1341 | GeForce 840M | GM108 |
+| 0x1344 | GeForce 845M | GM108 |
+| 0x1346 | GeForce 930M | GM108 |
+| 0x1347 | GeForce 940M | GM108 |
+| 0x137a | (name from subsystem only) | GM108 |
+| 0x137d | (name from subsystem only) | GM108 |
+| 0x1380 | GeForce GTX 750 Ti | GM107 |
+| 0x1381 | GeForce GTX 750 | GM107 |
+| 0x1382 | GeForce GTX 745 | GM107 |
+| 0x1390 | GeForce 845M | GM107 |
+| 0x1391 | GeForce GTX 850M | GM107 |
+| 0x1392 | GeForce GTX 860M | GM107 |
+| 0x1393 | GeForce 840M | GM107 |
+| 0x1398 | GeForce 845M | GM107 |
+| 0x139a | GeForce GTX 950M | GM107 |
+| 0x139b | GeForce GTX 960M | GM107 |
+| 0x139c | GeForce 940M | GM107 |
+| 0x13b3 | Quadro K2200M | GM107 |
+| 0x13ba | Quadro K2200 | GM107 |
+| 0x13bb | Quadro K620 | GM107 |
+| 0x13bc | Quadro K1200 | GM107 |
+| 0x13c0 | GeForce GTX 980 | GM204 |
+| 0x13c2 | GeForce GTX 970 | GM204 |
+| 0x13d7 | GeForce GTX 980M | GM204 |
+| 0x13d8 | GeForce GTX 970M | GM204 |
+| 0x13d9 | GeForce GTX 965M | GM204 |
+| 0x1401 | GeForce GTX 960 | GM206 |
+| 0x1617 | GeForce GTX 980M | GM204 |
+| 0x1618 | GeForce GTX 970M | GM204 |
+| 0x1619 | GeForce GTX 965M | GM204 |
+| 0x17c2 | GeForce GTX TITAN X | GM200 (pci.ids only) |
+| 0x17c8 | GeForce GTX 980 Ti | GM200 (pci.ids only) |
+| 0x17f0 | Quadro M6000 | GM200 (pci.ids only) |
 
 ## Names chosen by subsystem ID
 
@@ -78,160 +90,160 @@ and subsystem device.
 ## NVIDIA name table (Maxwell and Pascal)
 
 Generated from NVIDIA's released-name table that Mesa carries (`src/nouveau/headers/nvidia/g_nv_name_released.h`), restricted to device
-IDs 0x1340..0x1d7f, the range in which the Maxwell and Pascal products lie (0x1d80 and later belong to Volta and newer; the exact
-boundaries are unverified). 147 base entries (subsystem 0) and 162 subsystem-specific entries; the counts match the source table for this
-range. The table gives names only. The "Likely chip" column is derived from the device-ID ranges NVIDIA used for each die and is not
-stated by the source (unverified); identify the chip from PMC_BOOT_0.
+IDs 0x1340..0x1d7f, the range in which the Maxwell and Pascal products lie (0x1d80 and later belong to Volta and newer, per the envytools
+ranges above). 147 base entries (subsystem 0) and 162 subsystem-specific entries; the counts match the source table for this
+range. The table gives names only; the "Chip" column comes from envytools and pci.ids as described at the top. Identify the
+chip from PMC_BOOT_0.
 
-| Device ID | Product name | Likely chip |
+| Device ID | Product name | Chip |
 |---|---|---|
-| 0x1340 | NVIDIA GeForce 830M | GM108 (unverified) |
-| 0x1341 | NVIDIA GeForce 840M | GM108 (unverified) |
-| 0x1344 | NVIDIA GeForce 845M | GM108 (unverified) |
-| 0x1346 | NVIDIA GeForce 930M | GM108 (unverified) |
-| 0x1347 | NVIDIA GeForce 940M | GM108 (unverified) |
-| 0x1348 | NVIDIA GeForce 945M | GM108 (unverified) |
-| 0x1349 | NVIDIA GeForce 930M | GM108 (unverified) |
-| 0x134b | NVIDIA GeForce 940MX | GM108 (unverified) |
-| 0x134d | NVIDIA GeForce 940MX | GM108 (unverified) |
-| 0x134e | NVIDIA GeForce 930MX | GM108 (unverified) |
-| 0x134f | NVIDIA GeForce 920MX | GM108 (unverified) |
-| 0x137a | NVIDIA N15M-Q3 | GM108 (unverified) |
-| 0x137b | Quadro M520 | GM108 (unverified) |
-| 0x1380 | NVIDIA GeForce GTX 750 Ti | GM107 (unverified) |
-| 0x1381 | NVIDIA GeForce GTX 750 | GM107 (unverified) |
-| 0x1382 | NVIDIA GeForce GTX 745 | GM107 (unverified) |
-| 0x1390 | NVIDIA GeForce 845M | GM107 (unverified) |
-| 0x1391 | NVIDIA GeForce GTX 850M | GM107 (unverified) |
-| 0x1392 | NVIDIA GeForce GTX 860M | GM107 (unverified) |
-| 0x1393 | NVIDIA GeForce 840M | GM107 (unverified) |
-| 0x1398 | NVIDIA GeForce 845M | GM107 (unverified) |
-| 0x1399 | NVIDIA GeForce 945M | GM107 (unverified) |
-| 0x139a | NVIDIA GeForce GTX 950M | GM107 (unverified) |
-| 0x139b | NVIDIA GeForce GTX 960M | GM107 (unverified) |
-| 0x139c | NVIDIA GeForce 940M | GM107 (unverified) |
-| 0x139d | NVIDIA GeForce GTX 750 Ti | GM107 (unverified) |
-| 0x13b0 | Quadro M2000M | GM107 (unverified) |
-| 0x13b1 | Quadro M1000M | GM107 (unverified) |
-| 0x13b2 | Quadro M600M | GM107 (unverified) |
-| 0x13b3 | Quadro K2200M | GM107 (unverified) |
-| 0x13b4 | Quadro M620 | GM107 (unverified) |
-| 0x13b6 | Quadro M1200 | GM107 (unverified) |
-| 0x13b9 | NVS 810 | GM107 (unverified) |
-| 0x13ba | Quadro K2200 | GM107 (unverified) |
-| 0x13bb | Quadro K620 | GM107 (unverified) |
-| 0x13bc | Quadro K1200 | GM107 (unverified) |
-| 0x13c0 | NVIDIA GeForce GTX 980 | GM204 (unverified) |
-| 0x13c2 | NVIDIA GeForce GTX 970 | GM204 (unverified) |
-| 0x13d7 | NVIDIA GeForce GTX 980M | GM204 (unverified) |
-| 0x13d8 | NVIDIA GeForce GTX 970M | GM204 (unverified) |
-| 0x13d9 | NVIDIA GeForce GTX 965M | GM204 (unverified) |
-| 0x13da | NVIDIA GeForce GTX 980 | GM204 (unverified) |
-| 0x13f0 | Quadro M5000 | GM204 (unverified) |
-| 0x13f1 | Quadro M4000 | GM204 (unverified) |
-| 0x13f2 | Tesla M60 | GM204 (unverified) |
-| 0x13f3 | Tesla M6 | GM204 (unverified) |
-| 0x13f8 | Quadro M5000M | GM204 (unverified) |
-| 0x13f9 | Quadro M4000M | GM204 (unverified) |
-| 0x13fa | Quadro M3000M | GM204 (unverified) |
-| 0x13fb | Quadro M5500 | GM204 (unverified) |
-| 0x1401 | NVIDIA GeForce GTX 960 | GM206 (unverified) |
-| 0x1402 | NVIDIA GeForce GTX 950 | GM206 (unverified) |
-| 0x1406 | NVIDIA GeForce GTX 960 | GM206 (unverified) |
-| 0x1407 | NVIDIA GeForce GTX 750 | GM206 (unverified) |
-| 0x1427 | NVIDIA GeForce GTX 965M | GM206 (unverified) |
-| 0x1430 | Quadro M2000 | GM206 (unverified) |
-| 0x1431 | Tesla M4 | GM206 (unverified) |
-| 0x1436 | Quadro M2200 | GM206 (unverified) |
-| 0x15f0 | Quadro GP100 | GP100 (unverified) |
-| 0x15f7 | Tesla P100-PCIE-12GB | GP100 (unverified) |
-| 0x15f8 | Tesla P100-PCIE-16GB | GP100 (unverified) |
-| 0x15f9 | Tesla P100-SXM2-16GB | GP100 (unverified) |
-| 0x1617 | NVIDIA GeForce GTX 980M | GM204 (unverified) |
-| 0x1618 | NVIDIA GeForce GTX 970M | GM204 (unverified) |
-| 0x1619 | NVIDIA GeForce GTX 965M | GM204 (unverified) |
-| 0x161a | NVIDIA GeForce GTX 980 | GM204 (unverified) |
-| 0x1667 | NVIDIA GeForce GTX 965M | GM204 (unverified) |
-| 0x174d | NVIDIA GeForce MX130 | GM108 (unverified) |
-| 0x174e | NVIDIA GeForce MX110 | GM108 (unverified) |
-| 0x179c | NVIDIA GeForce 940MX | GM108 (unverified) |
-| 0x17c2 | NVIDIA GeForce GTX TITAN X | GM200 (unverified) |
-| 0x17c8 | NVIDIA GeForce GTX 980 Ti | GM200 (unverified) |
-| 0x17f0 | Quadro M6000 | GM200 (unverified) |
-| 0x17f1 | Quadro M6000 24GB | GM200 (unverified) |
-| 0x17fd | Tesla M40 | GM200 (unverified) |
-| 0x1b00 | NVIDIA TITAN X (Pascal) | GP102 (unverified) |
-| 0x1b02 | NVIDIA TITAN Xp | GP102 (unverified) |
-| 0x1b06 | NVIDIA GeForce GTX 1080 Ti | GP102 (unverified) |
-| 0x1b30 | Quadro P6000 | GP102 (unverified) |
-| 0x1b38 | Tesla P40 | GP102 (unverified) |
-| 0x1b80 | NVIDIA GeForce GTX 1080 | GP104 (unverified) |
-| 0x1b81 | NVIDIA GeForce GTX 1070 | GP104 (unverified) |
-| 0x1b82 | NVIDIA GeForce GTX 1070 Ti | GP104 (unverified) |
-| 0x1b83 | NVIDIA GeForce GTX 1060 6GB | GP104 (unverified) |
-| 0x1b84 | NVIDIA GeForce GTX 1060 3GB | GP104 (unverified) |
-| 0x1b87 | NVIDIA P104-100 | GP104 (unverified) |
-| 0x1ba0 | NVIDIA GeForce GTX 1080 | GP104 (unverified) |
-| 0x1ba1 | NVIDIA GeForce GTX 1070 | GP104 (unverified) |
-| 0x1ba2 | NVIDIA GeForce GTX 1070 | GP104 (unverified) |
-| 0x1bb0 | Quadro P5000 | GP104 (unverified) |
-| 0x1bb1 | Quadro P4000 | GP104 (unverified) |
-| 0x1bb4 | Tesla P6 | GP104 (unverified) |
-| 0x1bb5 | Quadro P5200 | GP104 (unverified) |
-| 0x1bb6 | Quadro P5000 | GP104 (unverified) |
-| 0x1bb7 | Quadro P4000 | GP104 (unverified) |
-| 0x1bb8 | Quadro P3000 | GP104 (unverified) |
-| 0x1bb9 | Quadro P4200 | GP104 (unverified) |
-| 0x1bbb | Quadro P3200 | GP104 (unverified) |
-| 0x1bc7 | NVIDIA P104-101 | GP104 (unverified) |
-| 0x1be0 | NVIDIA GeForce GTX 1080 | GP104 (unverified) |
-| 0x1be1 | NVIDIA GeForce GTX 1070 | GP104 (unverified) |
-| 0x1c02 | NVIDIA GeForce GTX 1060 3GB | GP106 (unverified) |
-| 0x1c03 | NVIDIA GeForce GTX 1060 6GB | GP106 (unverified) |
-| 0x1c04 | NVIDIA GeForce GTX 1060 5GB | GP106 (unverified) |
-| 0x1c06 | NVIDIA GeForce GTX 1060 6GB | GP106 (unverified) |
-| 0x1c07 | NVIDIA P106-100 | GP106 (unverified) |
-| 0x1c09 | NVIDIA P106-090 | GP106 (unverified) |
-| 0x1c20 | NVIDIA GeForce GTX 1060 | GP106 (unverified) |
-| 0x1c21 | NVIDIA GeForce GTX 1050 Ti | GP106 (unverified) |
-| 0x1c22 | NVIDIA GeForce GTX 1050 | GP106 (unverified) |
-| 0x1c23 | NVIDIA GeForce GTX 1060 | GP106 (unverified) |
-| 0x1c30 | Quadro P2000 | GP106 (unverified) |
-| 0x1c31 | Quadro P2200 | GP106 (unverified) |
-| 0x1c60 | NVIDIA GeForce GTX 1060 | GP106 (unverified) |
-| 0x1c61 | NVIDIA GeForce GTX 1050 Ti | GP106 (unverified) |
-| 0x1c62 | NVIDIA GeForce GTX 1050 | GP106 (unverified) |
-| 0x1c81 | NVIDIA GeForce GTX 1050 | GP107 (unverified) |
-| 0x1c82 | NVIDIA GeForce GTX 1050 Ti | GP107 (unverified) |
-| 0x1c83 | NVIDIA GeForce GTX 1050 | GP107 (unverified) |
-| 0x1c8c | NVIDIA GeForce GTX 1050 Ti | GP107 (unverified) |
-| 0x1c8d | NVIDIA GeForce GTX 1050 | GP107 (unverified) |
-| 0x1c8f | NVIDIA GeForce GTX 1050 Ti | GP107 (unverified) |
-| 0x1c90 | NVIDIA GeForce MX150 | GP107 (unverified) |
-| 0x1c91 | NVIDIA GeForce GTX 1050 | GP107 (unverified) |
-| 0x1c92 | NVIDIA GeForce GTX 1050 | GP107 (unverified) |
-| 0x1c94 | NVIDIA GeForce MX350 | GP107 (unverified) |
-| 0x1c96 | NVIDIA GeForce MX350 | GP107 (unverified) |
-| 0x1cb1 | Quadro P1000 | GP107 (unverified) |
-| 0x1cb2 | Quadro P600 | GP107 (unverified) |
-| 0x1cb3 | Quadro P400 | GP107 (unverified) |
-| 0x1cb6 | Quadro P620 | GP107 (unverified) |
-| 0x1cba | Quadro P2000 | GP107 (unverified) |
-| 0x1cbb | Quadro P1000 | GP107 (unverified) |
-| 0x1cbc | Quadro P600 | GP107 (unverified) |
-| 0x1cbd | Quadro P620 | GP107 (unverified) |
-| 0x1cfa | Quadro P2000 | GP107 (unverified) |
-| 0x1cfb | Quadro P1000 | GP107 (unverified) |
-| 0x1d01 | NVIDIA GeForce GT 1030 | GP108 (unverified) |
-| 0x1d02 | NVIDIA GeForce GT 1010 | GP108 (unverified) |
-| 0x1d10 | NVIDIA GeForce MX150 | GP108 (unverified) |
-| 0x1d11 | NVIDIA GeForce MX230 | GP108 (unverified) |
-| 0x1d12 | NVIDIA GeForce MX150 | GP108 (unverified) |
-| 0x1d13 | NVIDIA GeForce MX250 | GP108 (unverified) |
-| 0x1d16 | NVIDIA GeForce MX330 | GP108 (unverified) |
-| 0x1d33 | Quadro P500 | GP108 (unverified) |
-| 0x1d34 | Quadro P520 | GP108 (unverified) |
-| 0x1d52 | NVIDIA GeForce MX250 | GP108 (unverified) |
+| 0x1340 | NVIDIA GeForce 830M | GM108 |
+| 0x1341 | NVIDIA GeForce 840M | GM108 |
+| 0x1344 | NVIDIA GeForce 845M | GM108 |
+| 0x1346 | NVIDIA GeForce 930M | GM108 |
+| 0x1347 | NVIDIA GeForce 940M | GM108 |
+| 0x1348 | NVIDIA GeForce 945M | GM108 |
+| 0x1349 | NVIDIA GeForce 930M | GM108 |
+| 0x134b | NVIDIA GeForce 940MX | GM108 |
+| 0x134d | NVIDIA GeForce 940MX | GM108 |
+| 0x134e | NVIDIA GeForce 930MX | GM108 |
+| 0x134f | NVIDIA GeForce 920MX | GM108 |
+| 0x137a | NVIDIA N15M-Q3 | GM108 |
+| 0x137b | Quadro M520 | GM108 |
+| 0x1380 | NVIDIA GeForce GTX 750 Ti | GM107 |
+| 0x1381 | NVIDIA GeForce GTX 750 | GM107 |
+| 0x1382 | NVIDIA GeForce GTX 745 | GM107 |
+| 0x1390 | NVIDIA GeForce 845M | GM107 |
+| 0x1391 | NVIDIA GeForce GTX 850M | GM107 |
+| 0x1392 | NVIDIA GeForce GTX 860M | GM107 |
+| 0x1393 | NVIDIA GeForce 840M | GM107 |
+| 0x1398 | NVIDIA GeForce 845M | GM107 |
+| 0x1399 | NVIDIA GeForce 945M | GM107 |
+| 0x139a | NVIDIA GeForce GTX 950M | GM107 |
+| 0x139b | NVIDIA GeForce GTX 960M | GM107 |
+| 0x139c | NVIDIA GeForce 940M | GM107 |
+| 0x139d | NVIDIA GeForce GTX 750 Ti | GM107 |
+| 0x13b0 | Quadro M2000M | GM107 |
+| 0x13b1 | Quadro M1000M | GM107 |
+| 0x13b2 | Quadro M600M | GM107 |
+| 0x13b3 | Quadro K2200M | GM107 |
+| 0x13b4 | Quadro M620 | GM107 |
+| 0x13b6 | Quadro M1200 | GM107 |
+| 0x13b9 | NVS 810 | GM107 |
+| 0x13ba | Quadro K2200 | GM107 |
+| 0x13bb | Quadro K620 | GM107 |
+| 0x13bc | Quadro K1200 | GM107 |
+| 0x13c0 | NVIDIA GeForce GTX 980 | GM204 |
+| 0x13c2 | NVIDIA GeForce GTX 970 | GM204 |
+| 0x13d7 | NVIDIA GeForce GTX 980M | GM204 |
+| 0x13d8 | NVIDIA GeForce GTX 970M | GM204 |
+| 0x13d9 | NVIDIA GeForce GTX 965M | GM204 |
+| 0x13da | NVIDIA GeForce GTX 980 | GM204 |
+| 0x13f0 | Quadro M5000 | GM204 |
+| 0x13f1 | Quadro M4000 | GM204 |
+| 0x13f2 | Tesla M60 | GM204 |
+| 0x13f3 | Tesla M6 | GM204 |
+| 0x13f8 | Quadro M5000M | GM204 |
+| 0x13f9 | Quadro M4000M | GM204 |
+| 0x13fa | Quadro M3000M | GM204 |
+| 0x13fb | Quadro M5500 | GM204 |
+| 0x1401 | NVIDIA GeForce GTX 960 | GM206 |
+| 0x1402 | NVIDIA GeForce GTX 950 | GM206 |
+| 0x1406 | NVIDIA GeForce GTX 960 | GM206 |
+| 0x1407 | NVIDIA GeForce GTX 750 | GM206 |
+| 0x1427 | NVIDIA GeForce GTX 965M | GM206 |
+| 0x1430 | Quadro M2000 | GM206 |
+| 0x1431 | Tesla M4 | GM206 |
+| 0x1436 | Quadro M2200 | GM206 |
+| 0x15f0 | Quadro GP100 | GP100 |
+| 0x15f7 | Tesla P100-PCIE-12GB | GP100 |
+| 0x15f8 | Tesla P100-PCIE-16GB | GP100 |
+| 0x15f9 | Tesla P100-SXM2-16GB | GP100 |
+| 0x1617 | NVIDIA GeForce GTX 980M | GM204 |
+| 0x1618 | NVIDIA GeForce GTX 970M | GM204 |
+| 0x1619 | NVIDIA GeForce GTX 965M | GM204 |
+| 0x161a | NVIDIA GeForce GTX 980 | GM204 |
+| 0x1667 | NVIDIA GeForce GTX 965M | GM204 |
+| 0x174d | NVIDIA GeForce MX130 | GM108 (pci.ids only) |
+| 0x174e | NVIDIA GeForce MX110 | GM108 (pci.ids only) |
+| 0x179c | NVIDIA GeForce 940MX | GM107 (pci.ids only) |
+| 0x17c2 | NVIDIA GeForce GTX TITAN X | GM200 (pci.ids only) |
+| 0x17c8 | NVIDIA GeForce GTX 980 Ti | GM200 (pci.ids only) |
+| 0x17f0 | Quadro M6000 | GM200 (pci.ids only) |
+| 0x17f1 | Quadro M6000 24GB | GM200 (pci.ids only) |
+| 0x17fd | Tesla M40 | GM200 (pci.ids only) |
+| 0x1b00 | NVIDIA TITAN X (Pascal) | GP102 |
+| 0x1b02 | NVIDIA TITAN Xp | GP102 |
+| 0x1b06 | NVIDIA GeForce GTX 1080 Ti | GP102 |
+| 0x1b30 | Quadro P6000 | GP102 |
+| 0x1b38 | Tesla P40 | GP102 |
+| 0x1b80 | NVIDIA GeForce GTX 1080 | GP104 |
+| 0x1b81 | NVIDIA GeForce GTX 1070 | GP104 |
+| 0x1b82 | NVIDIA GeForce GTX 1070 Ti | GP104 |
+| 0x1b83 | NVIDIA GeForce GTX 1060 6GB | GP104 |
+| 0x1b84 | NVIDIA GeForce GTX 1060 3GB | GP104 |
+| 0x1b87 | NVIDIA P104-100 | GP104 |
+| 0x1ba0 | NVIDIA GeForce GTX 1080 | GP104 |
+| 0x1ba1 | NVIDIA GeForce GTX 1070 | GP104 |
+| 0x1ba2 | NVIDIA GeForce GTX 1070 | GP104 |
+| 0x1bb0 | Quadro P5000 | GP104 |
+| 0x1bb1 | Quadro P4000 | GP104 |
+| 0x1bb4 | Tesla P6 | GP104 |
+| 0x1bb5 | Quadro P5200 | GP104 |
+| 0x1bb6 | Quadro P5000 | GP104 |
+| 0x1bb7 | Quadro P4000 | GP104 |
+| 0x1bb8 | Quadro P3000 | GP104 |
+| 0x1bb9 | Quadro P4200 | GP104 |
+| 0x1bbb | Quadro P3200 | GP104 |
+| 0x1bc7 | NVIDIA P104-101 | GP104 |
+| 0x1be0 | NVIDIA GeForce GTX 1080 | GP104 |
+| 0x1be1 | NVIDIA GeForce GTX 1070 | GP104 |
+| 0x1c02 | NVIDIA GeForce GTX 1060 3GB | GP106 |
+| 0x1c03 | NVIDIA GeForce GTX 1060 6GB | GP106 |
+| 0x1c04 | NVIDIA GeForce GTX 1060 5GB | GP106 |
+| 0x1c06 | NVIDIA GeForce GTX 1060 6GB | GP106 |
+| 0x1c07 | NVIDIA P106-100 | GP106 |
+| 0x1c09 | NVIDIA P106-090 | GP106 |
+| 0x1c20 | NVIDIA GeForce GTX 1060 | GP106 |
+| 0x1c21 | NVIDIA GeForce GTX 1050 Ti | GP106 |
+| 0x1c22 | NVIDIA GeForce GTX 1050 | GP106 |
+| 0x1c23 | NVIDIA GeForce GTX 1060 | GP106 |
+| 0x1c30 | Quadro P2000 | GP106 |
+| 0x1c31 | Quadro P2200 | GP106 |
+| 0x1c60 | NVIDIA GeForce GTX 1060 | GP106 |
+| 0x1c61 | NVIDIA GeForce GTX 1050 Ti | GP106 |
+| 0x1c62 | NVIDIA GeForce GTX 1050 | GP106 |
+| 0x1c81 | NVIDIA GeForce GTX 1050 | GP107 |
+| 0x1c82 | NVIDIA GeForce GTX 1050 Ti | GP107 |
+| 0x1c83 | NVIDIA GeForce GTX 1050 | GP107 |
+| 0x1c8c | NVIDIA GeForce GTX 1050 Ti | GP107 |
+| 0x1c8d | NVIDIA GeForce GTX 1050 | GP107 |
+| 0x1c8f | NVIDIA GeForce GTX 1050 Ti | GP107 |
+| 0x1c90 | NVIDIA GeForce MX150 | GP107 |
+| 0x1c91 | NVIDIA GeForce GTX 1050 | GP107 |
+| 0x1c92 | NVIDIA GeForce GTX 1050 | GP107 |
+| 0x1c94 | NVIDIA GeForce MX350 | GP107 |
+| 0x1c96 | NVIDIA GeForce MX350 | GP107 |
+| 0x1cb1 | Quadro P1000 | GP107 |
+| 0x1cb2 | Quadro P600 | GP107 |
+| 0x1cb3 | Quadro P400 | GP107 |
+| 0x1cb6 | Quadro P620 | GP107 |
+| 0x1cba | Quadro P2000 | GP107 |
+| 0x1cbb | Quadro P1000 | GP107 |
+| 0x1cbc | Quadro P600 | GP107 |
+| 0x1cbd | Quadro P620 | GP107 |
+| 0x1cfa | Quadro P2000 | GP107 |
+| 0x1cfb | Quadro P1000 | GP107 |
+| 0x1d01 | NVIDIA GeForce GT 1030 | GP108 |
+| 0x1d02 | NVIDIA GeForce GT 1010 | GP108 |
+| 0x1d10 | NVIDIA GeForce MX150 | GP108 |
+| 0x1d11 | NVIDIA GeForce MX230 | GP108 |
+| 0x1d12 | NVIDIA GeForce MX150 | GP108 |
+| 0x1d13 | NVIDIA GeForce MX250 | GP108 |
+| 0x1d16 | NVIDIA GeForce MX330 | GP108 |
+| 0x1d33 | Quadro P500 | GP108 |
+| 0x1d34 | Quadro P520 | GP108 |
+| 0x1d52 | NVIDIA GeForce MX250 | GP108 |
 
 Subsystem-specific names from the same table:
 

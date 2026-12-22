@@ -194,7 +194,38 @@ Mesa (`src/intel/`, commit 3a97c266, 27.0.0-devel):
 - `compiler/brw/brw_nir_rt_builder.h`, `brw_nir_rt.h`, `brw_nir_lower_shader_calls.c`, `brw_lower_logical_sends.cpp`, `brw_eu.h`,
   `brw_thread_payload.cpp`, `vulkan/genX_cmd_compute.c`, `vulkan/genX_acceleration_structure.c`: ray and hit records, stack
   addressing, trace-ray and bindless-dispatch messages.
-- `genxml/xe2.xml`: only for the names of the `3DSTATE_BTD` buffer size codes.
+- `genxml/xe2.xml`: only to cross-check the `3DSTATE_BTD` buffer size codes.
+- `vulkan/anv_genX.h` (`anv_get_btd_dispatch_timeout_counter`), `vulkan/anv_physical_device.c`, `vulkan/anv_drirc_gen.py`: the
+  `3DSTATE_BTD` dispatch timeout encoding; `compiler/brw/brw_nir_rt_builder.h`: MemHit field comment.
+- `vulkan/genX_cmd_video.c`, `genX_cmd_video_enc.c`: the Vulkan video path (compared in
+  [XeHPG.VideoProgramming.md](XeHPG.VideoProgramming.md) section 10); `compiler/brw/brw_lower_logical_sends.cpp`,
+  `brw_from_nir.cpp`, `brw_to_binary.cpp`, `brw_workaround.cpp`, `gallium/drivers/iris/iris_state.c`: compiler and driver
+  workaround use sites.
+
+Linux, additional files used for sections 4.2, 8.3, 13.2-13.4, 14, 15:
+
+- `xe/xe_guc.c`, `xe/xe_guc_fwif.h`, `xe/abi/guc_klvs_abi.h`, `xe/xe_guc_ads.c`, `xe/abi/guc_actions_slpc_abi.h`: GuC flags, KLVs,
+  SLPC.
+- `xe/xe_oa.c`, `xe/regs/xe_oa_regs.h`: observation architecture.
+- `xe/xe_pxp.c`, `xe/xe_pxp_submit.c`, `xe/regs/xe_pxp_regs.h`, `xe/abi/gsc_pxp_commands_abi.h`, `i915/pxp/intel_pxp.c`: protected
+  content.
+- `xe/xe_sriov.c`, `xe/xe_lmtt.c`, `xe/xe_lmtt_2l.c`, `xe/xe_ggtt.c`, `xe/xe_pci_sriov.c`, `xe/regs/xe_bars.h`: SR-IOV.
+- `xe/xe_hwmon.c`, `i915/i915_hwmon.c`: hardware monitoring. `xe/xe_i2c.c`, `xe/xe_irq.c`, `xe/xe_device.h`: interrupts, MSI-X.
+- `i915/i915_driver.c`, `i915/gem/i915_gem_pm.c`, `i915/gt/intel_llc.c`, `i915/gt/intel_gt_irq.c`,
+  `i915/display/intel_display_device.c`: i915 suspend order, min-frequency table, GuC interrupts, display versions.
+
+Other repositories (each fact taken from them names its file where it is used):
+
+- igt-gpu-tools (freedesktop.org, commit fdd72b2): `lib/intel_blt.c`, `include/intel_gpu_commands.h`: full layouts of `XY_CTRL_SURF_COPY_BLT`
+  and `XY_FAST_COPY_BLT` (9.7).
+- mesa-amber (commit 027ccc8): `src/mesa/drivers/dri/i965/brw_defines.h`: fast-copy tiling and colour-depth codes, cross-check.
+- Intel compute runtime (intel/compute-runtime, commit ac13f10):
+  `shared/source/generated/xe_hpg_core/hw_cmds_generated_xe_hpg_core.inl`: `3DSTATE_BTD` for version 12.55 (11.5).
+- Intel Graphics Compiler (intel/intel-graphics-compiler, commit c196c98): `IGC/AdaptorCommon/RayTracing/RTStackFormat.h`,
+  `IGC/BiFModule/Languages/OpenCL/Raytracing/IBiF_intel_rt_struct_defs.h`: ray tracing memory structures and trace controls (11.5);
+  `IGC/BiFModule/Languages/OpenCL/Raytracing/IBiF_intel_rt_production.cl`: use of the "instance" trace control (11.5).
+- Intel media driver (intel/media-driver, commit b8a5644): video aux-table registers (9.9) and everything in
+  [XeHPG.VideoProgramming.md](XeHPG.VideoProgramming.md) and [XeHPG.CommandsVebox.md](XeHPG.CommandsVebox.md).
 
 ## 3. Hardware overview
 
@@ -255,8 +286,15 @@ No I/O ports are needed. Legacy VGA resources exist only where a display engine 
 
 ### 4.2 Interrupt
 
-One interrupt, MSI preferred (MSI-X exists on later families only). All sources are funnelled through the registers at `0x190000`
-(section 14).
+One interrupt vector through MSI. All sources are funnelled through the registers at `0x190000` (section 14).
+
+How the drivers choose: i915 enables MSI (`pci_enable_msi`, `i915_driver.c`) and never MSI-X. xe asks the PCI core for the MSI-X
+vector count; if the function has no MSI-X capability (PCI capability ID `0x11`) it allocates one MSI vector, otherwise it
+allocates all MSI-X vectors and then delivers engine interrupts as memory-based interrupts (a status page in memory written by
+the hardware, available from graphics version 12.50) instead of through the registers of section 14 (`xe_irq.c`
+`xe_irq_msix_init` and `xe_irq_install`, `xe_device.h` `xe_device_uses_memirq`). Nothing in either kernel says whether DG2, ATS-M
+or Meteor Lake expose MSI-X on the physical function, so a driver must read the capability list and support both paths, or use MSI
+only (which works on every part of the family). Settling it on hardware is listed in section 19.
 
 ### 4.3 Power wells and clocks at the bus level
 
@@ -643,18 +681,30 @@ is to allocate no GGTT address outside that range at all.
 
 ### 8.3 GuC specifics of this family
 
-Flags and parameters the Linux drivers pass because of hardware bugs (bit meanings in [GuCHuC.md](GuCHuC.md)):
+Flags and parameters the Linux drivers pass because of hardware bugs. The workaround flags go in the GuC boot parameter word
+`GUC_CTL_WA` (parameter index 1 of the 14 boot parameter dwords); key-value workarounds go in the ADS workaround KLV list
+(the format of both is in [GuCHuC.md](GuCHuC.md) and [GuCHuC.Abi.md](GuCHuC.Abi.md)).
 
-| Workaround | Platforms | Effect |
-|---|---|---|
-| 22011391025 | DG2 | GuC uses a dual-queue for same-context submissions |
-| 14014475959 | DG2 (and Meteor Lake A-steppings in i915) | GuC holds a compute context at switch-out; the kernel appends the busy-wait sequence of 10.5 |
-| 22012727170, 22012727685 | DG2-G11 | GuC enforces context isolation |
-| pre-parser | versions below 12.70 | GuC inserts the pre-parser disable around its own sequences |
-| 14018913170 | DG2, 12.70-12.74, media 13.00 | GuC checks the TSC on RC6 exit |
-| 16021333562 | up to 12.74, media 13.00 | GuC blocks interrupts while a media-slice reset is blocked |
-| 22016122933 | media 13.00 | buffers shared with the media GuC must be mapped uncached on the CPU side and use the uncached PAT |
-| 14015076503 | media 13.00 | before a media GT reset, tell the GSC through its HECI register to prepare (ER_PREP), and wait; skip if GSC is idle |
+| Workaround | Platforms | Delivered as | Effect |
+|---|---|---|---|
+| 22011391025 | DG2 | `GUC_CTL_WA` bit 11 (DUAL_QUEUE) | GuC uses a dual-queue for same-context submissions |
+| 14014475959 | DG2 (and Meteor Lake A-steppings in i915) | `GUC_CTL_WA` bit 17 (HOLD_CCS_SWITCHOUT) | GuC holds a compute context at switch-out; the kernel appends the busy-wait sequence of 10.5 |
+| 22012727170, 22012727685 | DG2-G11 | `GUC_CTL_WA` bit 15 (CONTEXT_ISOLATION) | GuC enforces context isolation |
+| 22011802037 | versions below 12.70 | `GUC_CTL_WA` bit 14 (PRE_PARSER) | GuC inserts the pre-parser disable around its own sequences |
+| 14018913170 | DG2, 12.70-12.74, media 13.00 | `GUC_CTL_WA` bit 22 (ENABLE_TSC_CHECK_ON_RC6) | GuC checks the TSC on RC6 exit |
+| 16021333562 | graphics 12.00-12.74, media 13.00 | ADS KLV key `0x9002` (BLOCK_INTERRUPTS_WHEN_MGSR_BLOCKED), no data | GuC blocks interrupts while a media-slice reset is blocked |
+| 16026508708 | graphics 12.00-30.05, media 13.00-30.02, GuC 70.44 or later | ADS KLV key `0x900b` (RESET_BB_STACK_PTR_ON_VF_SWITCH), no data | GuC resets the batch-buffer stack pointer when it switches between virtual functions |
+| 22016122933 | media 13.00 | driver side only | buffers shared with the media GuC must be mapped uncached on the CPU side and use the uncached PAT |
+| 14015076503 | media 13.00 | driver side only | before a media GT reset, tell the GSC through its HECI register to prepare (ER_PREP), and wait; skip if GSC is idle |
+
+Other `GUC_CTL_WA` bits are not set on this family: bit 18 POLLCS (Wa_22012773006) is limited to graphics 12.00-12.50, bit 21
+RCS_REGS_IN_CCS_REGS_LIST to Ponte Vecchio, bit 25 SAVE_RESTORE_MCFG_REG_AT_MC6 to media 20.00. The other KLV workaround keys
+(`0x9004`, `0x9005`, `0x9007`-`0x900a`, `0x900c`, `0x900e`-`0x9011`) belong to later families (Source: `xe/xe_guc.c`
+`guc_ctl_wa_flags`, `xe/xe_guc_fwif.h`, `xe/abi/guc_klvs_abi.h`, `xe/xe_guc_ads.c`, `xe/xe_wa_oob.rules`).
+
+Power control: SLPC requests use H2G action `0x3003` and GuC RC is set up with action `0x3004` (parameter 1 hands RC6 control to
+the firmware). The SLPC parameter identifiers and the shared-data page are in [GuCHuC.Abi.md](GuCHuC.Abi.md) sections 5-6;
+section 15.2 below lists the ones the drivers use on this family.
 
 ### 8.4 The hwconfig table
 
@@ -885,19 +935,25 @@ Consequences:
 | 0 | 28:22 | opcode `0x48` |
 | 0 | 21 | source access: 0 = indirect (the address is that of a main surface; access its CCS), 1 = direct (the address holds CCS bytes) |
 | 0 | 20 | destination access, same encoding |
+| 0 | 19:18 | reserved, 0 |
 | 0 | 17:8 | size - 1, in CCS blocks of 256 bytes (one block per 64 KiB of main surface); at most 1024 blocks per command |
 | 0 | 7:0 | length field = 3 |
 | 1 | 31:0 | source address low |
-| 2 | 15:0 | source address high |
+| 2 | 24:0 | source address high (25 bits; a 48-bit address uses 15:0) |
+| 2 | 25 | source protected (PXP) access |
 | 2 | 31:26 | source MOCS index (the kernel uses the uncached index of 9.6) |
 | 3 | 31:0 | destination address low |
-| 4 | 15:0 | destination address high |
+| 4 | 24:0 | destination address high |
+| 4 | 25 | destination protected (PXP) access |
 | 4 | 31:26 | destination MOCS index |
 
 Header value without the variable fields: `0x52000003` (= `2 << 29 | 0x48 << 22 | 3`). One command covers at most 1024 * 256 bytes of
 CCS = 64 MiB of main surface. The addresses are GPU virtual addresses; an "indirect" address must map local memory. The MOCS
 fields are given as xe writes them (index in bits 31:26); i915 describes them as 7-bit fields at bits 31:25 and writes
-`index << 1`, which lands in the same bits.
+`index << 1`, which lands in the same bits. The full field list above, including the 25-bit address-high fields and the PXP bits,
+is from igt-gpu-tools `lib/intel_blt.c` (`struct gen12_ctrl_surf_copy_data`), which also splits large copies into chunks of
+at most 1024 blocks. The successor family moves the size to bits 18:9 and the PXP and MOCS fields (Xe2 layout in the same file);
+do not mix the two layouts.
 
 Operations (all on the copy engine, in the kernel's own address space):
 
@@ -921,11 +977,36 @@ unaligned ends), so local-memory pages need no per-copy mapping at all.
 
 Main-surface copy and clear used with it:
 
-- `XY_FAST_COPY_BLT` (opcode `0x42`, header `0x50800008` for 10 dwords): dword 1 = bits 25:24 colour depth 3 (32 bpp), bits 15:0
-  destination pitch in
-  bytes, bit 31 source is Tile4, bit 30 destination is Tile4; dword 2 = (y1 << 16) | x1; dword 3 = (y2 << 16) | x2; dwords 4, 5 =
-  destination address; dword 6 = (y1 << 16) | x1 of the source; dword 7 = source pitch; dwords 8, 9 = source address. The kernel
-  copies raw pages as a 32 bpp linear surface of width = pitch / 4 pixels.
+- `XY_FAST_COPY_BLT` (opcode `0x42`, header `0x50800008` for 10 dwords). The kernel copies raw pages as a 32 bpp linear surface of
+  width = pitch / 4 pixels. Full field list (igt-gpu-tools `lib/intel_blt.c`, `struct gen12_fast_copy_data` and
+  `emit_blt_fast_copy`; the tiling and depth codes agree with mesa-amber `src/mesa/drivers/dri/i965/brw_defines.h`, the fast-copy
+  `XY_FAST_SRC_TILED_*`, `XY_FAST_DST_TILED_*` and `BR13_*` definitions):
+
+  | Dword | Bits | Field |
+  |---|---|---|
+  | 0 | 31:29 | client 2 |
+  | 0 | 28:22 | opcode `0x42` |
+  | 0 | 21:20 | source tiling: 0 linear, 1 X-major, 2 Y-major / Tile4 / Yf, 3 Tile64 |
+  | 0 | 19:15 | reserved |
+  | 0 | 14:13 | destination tiling, same codes |
+  | 0 | 12:8 | reserved |
+  | 0 | 7:0 | length 8 |
+  | 1 | 31 | source "new Y tile" type: 1 when the source is Tile4 (or Yf), 0 for legacy Y |
+  | 1 | 30 | destination "new Y tile" type, same meaning |
+  | 1 | 29 | source memory: 0 local, 1 system |
+  | 1 | 28 | destination memory: 0 local, 1 system |
+  | 1 | 27 | reserved |
+  | 1 | 26:24 | colour depth: 0 = 8 bpp, 1 = 16, 3 = 32, 4 = 64, 5 = 128 (96 bpp has no code) |
+  | 1 | 23:16 | reserved |
+  | 1 | 15:0 | destination pitch: bytes for a linear surface, dwords (bytes / 4) for a tiled one |
+  | 2 | 31:16, 15:0 | destination y1, x1 (signed 16-bit) |
+  | 3 | 31:16, 15:0 | destination y2, x2 (exclusive) |
+  | 4, 5 | | destination address low, high |
+  | 6 | 31:16, 15:0 | source y1, x1 |
+  | 7 | 15:0 | source pitch (same units as the destination pitch); 31:16 reserved |
+  | 8, 9 | | source address low, high |
+
+  This command has no MOCS field on this family (the Xe2 layout adds 4-bit MOCS indexes at dword 1 and 7 bits 23:20).
 - `XY_FAST_COLOR_BLT` (opcode `0x44`, 16 dwords on this family, header `0x5100000e`): dword 0 bits 21:19 colour depth (2 = 32 bpp);
   dword 1 = MOCS and pitch. genxml has a 7-bit Destination MOCS at bits 27:21 whose bit 21 is the encryption bit; the xe driver
   writes the 6-bit MOCS *index* into bits 27:22, i915 writes `index << 1` into bits 27:21 - the same bits either way. Bits 17:0 are
@@ -934,7 +1015,14 @@ Main-surface copy and clear used with it:
   1 = system); dwords 7 to 10 = fill colour; the remaining dwords describe the surface for tiled targets and are zero for linear.
 
 The exact bit positions of all blitter commands are in [XeHPG.Commands.md](XeHPG.Commands.md) (`XY_BLOCK_COPY_BLT`,
-`XY_FAST_COLOR_BLT`); `XY_CTRL_SURF_COPY_BLT` and `XY_FAST_COPY_BLT` are not in genxml and are given here from the kernel.
+`XY_FAST_COLOR_BLT`); `XY_CTRL_SURF_COPY_BLT` and `XY_FAST_COPY_BLT` are not in genxml and are given here from the kernel and
+igt-gpu-tools.
+
+`MI_FLUSH_DW` fields used around these copies (igt-gpu-tools `include/intel_gpu_commands.h`, matching the kernel's
+`instructions/xe_mi_commands.h`): opcode `0x26` in bits 28:23, bit 8 notify, bit 9 flush LLC, bits 15:14 post-sync operation
+(0 none, 1 store immediate data; the drivers use no other value), bits 5:0 length (2 for one data dword, 3 for a qword), bit 2 the
+address is a GGTT address, bit 16 flush CCS, bit 18 invalidate TLB, bit 21 store-index (address is an
+offset in the per-process hardware status page), bit 22 protected-memory enable (PXP, 13.2).
 
 ### 9.8 TLB invalidation by register
 
@@ -980,9 +1068,27 @@ aligned to 1 MiB.
 
 The table base goes into a per-engine register pair that is part of the context image, written by `MI_LOAD_REGISTER_IMM` from the
 context initialization batch (low 32 bits, then high at `+4`): render `GFX_AUX_TABLE_BASE_ADDR` `0x4200`, compute
-`COMPCS0_AUX_TABLE_BASE_ADDR` `0x42c0`, video decode `0x4210`, video enhance `0x4230` (unverified: no register of that name or
-offset appears in genxml, Mesa or the kernels; inferred from the invalidation register `0x4238`), copy `0x4240` (offsets as in genxml; see
-[XeHPG.Structures.md](XeHPG.Structures.md), section Registers).
+`COMPCS0_AUX_TABLE_BASE_ADDR` `0x42c0`, copy `0x4240` (offsets as in genxml; see
+[XeHPG.Structures.md](XeHPG.Structures.md), section Registers), and for the video engines (from intel-media-driver
+`media_softlet/agnostic/common/hw/mhw_mi_impl.h` and `media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus/hw/mhw_mmio_xe_lpm_plus.h`,
+which name and use them; genxml, Mesa and the kernels do not):
+
+| Engine | Base low | Base high | Invalidate |
+|---|---|---|---|
+| render | `0x4200` | `0x4204` | `0x4208` |
+| video decode 0 | `0x4210` | `0x4214` | `0x4218` |
+| video decode 1 | `0x4220` | `0x4224` | `0x4228` |
+| video decode 2 | `0x4290` | `0x4294` | `0x4298` |
+| video decode 3 | `0x42a0` | `0x42a4` | `0x42a8` |
+| video enhance 0 | `0x4230` | `0x4234` | `0x4238` |
+| video enhance 1 | `0x42b0` | `0x42b4` | `0x42b8` |
+| compute 0 | `0x42c0` | `0x42c4` | `0x42c8` |
+| copy | `0x4240` | `0x4244` | `0x4248` (kernels; the media driver does not list it) |
+
+On Meteor Lake the media driver loads base pairs with `MI_LOAD_REGISTER_IMM` (low then high) at the start of each command
+buffer: a render-side buffer loads both the render and the compute 0 pairs, a video buffer loads both the video decode 0 and the
+video decode 2 pairs (`media_softlet/agnostic/Xe_M_plus/Xe_LPM_plus_base/codec/hal/shared/codec_mem_compression_xe_lpm_plus_base_next.cpp`,
+`LoadAuxTableMmio`), and the VEBOX path loads the video enhance 0 pair (`mhw_vebox_xe_lpm_plus_base_next_impl.h`).
 
 After changing table entries, the engine's cached copies must be invalidated before the next use: load 1 into the engine's
 invalidation register with `MI_LOAD_REGISTER_IMM` (render `0x4208`, video decode 0 `0x4218`, video decode 2 `0x4298`, video
@@ -1042,6 +1148,27 @@ byte 4*d of the register state page):
 On the copy engine the first LRI has 13 registers (no `0x120`/`0x124`) followed by 5 NOOPs so that the second LRI is at the same
 place. The xe layout header also records that the value of CS_CHICKEN1 is at dword `0x12f` of the render image. The register-state
 part is 96 dwords on this family; engine state (3D pipeline state, EU state) follows and is opaque.
+
+The two kernels disagree on which list two engine classes get (i915 `gt/intel_lrc.c` `reg_offsets()` and the tables `dg2_xcs_offsets`,
+`gen12_xcs_offsets`, `dg2_rcs_offsets`, `mtl_rcs_offsets`; xe `xe_lrc.c` `reg_offsets()` and its tables of the same names):
+
+| Engine class | i915 | xe |
+|---|---|---|
+| render | DG2 or Meteor Lake render list (as above) | same |
+| compute | render list: i915 marks compute engines as having render register state (`I915_ENGINE_HAS_RCS_REG_STATE`, `intel_engine_cs.c`), so the image starts like the render image including the trailing LRIs of `0x1b0`/`0x5a8`/`0x5ac` and `0x0c8` | the 15-register DG2 non-render list, no render tail |
+| copy | the 15-register DG2 list (`0x120`, `0x124` included) | the 13-register gen12 list with 5 NOOPs |
+| video decode, video enhance | 15-register DG2 list | 15-register DG2 list |
+
+Only the software-written defaults differ: the hardware saves the real layout when it switches the context out, and both drivers then
+reuse that saved image as the default (10.2). Linux reads back nothing from those positions except RING_* registers, PDPs and the
+timestamp, which sit at the same dwords in every list, so both choices work. A new driver should follow xe for the copy engine (it
+writes fewer registers that may not exist) and either for compute; the hardware experiment that settles it is listed in section 19.
+
+Image sizes: xe allocates the PPHWSP plus 13 pages for render and compute and plus 1 page for the other classes, and (on later
+families only) one more page for the indirect ring state (`xe_lrc.c`, `xe_gt_lrc_hang_replay_size`). i915 allocates 14 pages
+(`GEN11_LR_CONTEXT_RENDER_SIZE`, including the PPHWSP) for render and compute on version 12 and 2 pages for the others
+(`intel_engine_cs.c`, `intel_engine_context_size`). The two agree. The hardware's own minimum is reported by hwconfig key 62
+(8.4); neither kernel reads it.
 
 Initial values for a new context:
 
@@ -1312,18 +1439,27 @@ hardware; the instruction encoding itself is in [ExecutionUnitIsa.md](ExecutionU
 
 | Field | Value |
 |---|---|
-| Dispatch Timeout Counter (dword 1 bits 1:0) and its extension (bits 6:5) | how long BTD waits to fill a SIMD dispatch; low two bits and high two bits of a 4-bit setting |
-| AMFS mode (bits 4:3) | 0 normal |
-| Per DSS Memory Backed Buffer Size (dword 2 bits 2:0) | size code of the per-DSS BTD FIFO; Mesa uses 6 |
-| Memory Backed Buffer Base Pointer (bits 63:10 of dwords 2-3) | address of the BTD FIFO buffer: 128 KiB per DSS, times the DSS ID bound (highest possible DSS number + 1) |
-| Scratch Space Buffer (dword 4 bits 31:10) | surface-state offset of the scratch surface for bindless threads |
+| Header (dword 0) | command type 3, subtype 0, opcode 1 (non-pipelined), sub-opcode 6, length 4 |
+| Dispatch Timeout Counter (dword 1 bits 1:0) and its extension (bits 6:5) | how long the bindless thread dispatcher waits to fill a SIMD dispatch before it sends a partial wave. The extension is the high two bits and the counter the low two bits of a 4-bit value v; the wait is (v + 1) * 128 clocks, so 0 = 128 clocks up to 15 = 2048 clocks. Mesa's default (drirc option `anv_rt_dispatch_timeout`, 128) gives 0; the compute runtime writes 0 |
+| AMFS mode (dword 1 bits 4:3) | 0 normal, 1 touch, 2 backfill, 3 fallback; everyone uses 0 |
+| Per DSS Memory Backed Buffer Size (dword 2 bits 2:0) | size code of the per-DSS BTD FIFO: 0 = 2 KiB, 1 = 4 KiB, 2 = 8 KiB, 3 = 16 KiB, 4 = 32 KiB, 5 = 64 KiB, 6 = 128 KiB; Mesa and the compute runtime use 6 |
+| Memory Backed Buffer Base Pointer (bits 63:10 of dwords 2-3) | address of the BTD FIFO buffer, 1 KiB aligned: the per-DSS size times the DSS ID bound (highest possible DSS number + 1) |
+| Scratch Space Buffer (dword 4 bits 31:10) | surface-state offset of the scratch surface for bindless threads, in 64-byte units (the value is offset >> 6, so the offset is 64-byte aligned) |
+| dword 5 | reserved |
 
-Size code 6 goes with the 128 KiB per DSS that Mesa allocates. The version 12.5 command definition does not name the codes; the
-definition of the same field for the successor family names them 0 = 2 KiB, 1 = 4 KiB, 2 = 8 KiB, 3 = 16 KiB, 4 = 32 KiB,
-5 = 64 KiB, 6 = 128 KiB (`genxml/xe2.xml`), which agrees with code 6 here; codes other than 6 are unverified for this family.
+The size codes, the AMFS mode names and the alignments are those of the version 12.55 command definition in the Intel compute
+runtime (intel/compute-runtime `shared/source/generated/xe_hpg_core/hw_cmds_generated_xe_hpg_core.inl`, `3DSTATE_BTD`); they
+agree with Mesa's `genxml/xe2.xml` for the successor family. The dispatch-timeout encoding is from Mesa
+(`vulkan/anv_genX.h`, `anv_get_btd_dispatch_timeout_counter`, which converts a clock count to the 4-bit value with
+v = ceil(clamp(clocks, 128, 2048) / 128) - 1; the accepted drirc values are checked in `anv_physical_device.c`). The successor
+family changes the field to 3 bits at 2:0 with a different scale (64, 128, 192, 256, 512, 1024, 2048, 4096 clocks, `genxml/xe2.xml`);
+do not mix the two.
 
-**BINDLESS_SHADER_RECORD** (8 bytes): bits 2:0 offset to local arguments (in 8-byte units), bit 4 dispatch mode (0 = SIMD16,
-1 = SIMD8), bits 31:6 kernel start pointer (offset from the instruction base, 64-byte aligned); dword 1 reserved.
+**BINDLESS_SHADER_RECORD** (8 bytes): bits 2:0 offset to local arguments (in 8-byte units, counted from the start of this
+record), bit 3 push-constant enable (when set, the hardware pushes 8 dwords taken from the local arguments into the thread's
+registers), bit 4 dispatch mode (0 = SIMD16, 1 = SIMD8), bit 5 reserved, bits 31:6 kernel start pointer (offset from the
+instruction base, 64-byte aligned); dword 1 unused (intel-graphics-compiler `IGC/AdaptorCommon/RayTracing/RTStackFormat.h`,
+`KSP`/bindless shader record definitions; Mesa leaves bit 3 clear).
 
 **Shader binding table handles** (32 bytes each, what the application copies into its shader binding tables):
 
@@ -1417,9 +1553,15 @@ Mesa writes the shader index equal to the geometry index.
 
 Quad leaf (64 bytes): descriptor; `prim_index0` (dword 2): primitive index of the first triangle; dword 3: bits 15:0 delta from that
 to the second triangle's primitive index, bits 17:16, 19:18, 21:20 the vertex indices j0, j1, j2 of the second triangle within the
-four vertices, bit 22 "last quad in leaf" (always 1 here), bits 31:23 reserved; then four vertices of three floats each (bytes 16
+four vertices, bit 22 "last quad in leaf", bits 31:23 reserved; then four vertices of three floats each (bytes 16
 to 63: the three vertices of the first triangle, then the extra vertex of the second). A single triangle is stored with delta 0,
 the second triangle's indices all 0 and the fourth vertex unused.
+
+A leaf may consist of several consecutive 64-byte quad blocks: the traversal unit intersects each block in turn and stops after
+the one whose "last" bit is set, so every block of a leaf except the final one has the bit clear. The parent's per-child block
+increment (2 bits: 1 to 3 blocks) gives the size of the leaf, and the MemHit field "index of the hit primitive inside the leaf"
+(dword 3 bits 23:20) identifies the hit triangle within the leaf list (IGC `RTStackFormat.h`: the `QuadLeaf` "last" bit marks the last triangle of a leaf list,
+and the internal-node child data carries the block increment). Mesa always writes one quad per leaf with "last" set.
 
 Procedural leaf (64 bytes): descriptor; dword 2 is not read by the hardware: bits 3:0 number of primitives stored, and a "last" bit
 per primitive counted down from bit 31 (Mesa stores one primitive per leaf: value `0x80000001`); then up to 13 primitive indices
@@ -1461,9 +1603,27 @@ ID is the per-DSS ID the hardware hands to a bindless thread (in the thread payl
 | 32 | 32 | MemHit, potential (uncommitted) hit |
 | 64 | 64 | MemRay for BVH level 0 (world / top level) |
 | 128 | 64 | MemRay for BVH level 1 (object / bottom level) |
-| 192 | 64 | two traversal stacks of 32 bytes, private to the hardware |
+| 192 | 64 | two traversal stacks of 32 bytes (one per BVH level), written by the hardware |
 | 256 | 32 | software: hit attributes of the committed hit (Mesa's convention) |
 | 288 | 32 | software: hit attributes of the potential hit |
+
+Traversal stack (32 bytes, `MemTravStack` in IGC `RTStackFormat.h`); software never writes it except by asking for a fresh
+traversal (trace control "initial" or "instance", below), but a driver that saves and restores ray state (for example to migrate a
+stack) must keep it intact:
+
+| Bytes | Bits | Field |
+|---|---|---|
+| 0-7 | 4:0 | current depth in the restart trail |
+| 0-7 | 33:5 | restart trail, low 29 bits |
+| 0-7 | 62:34 | restart trail, middle 29 bits |
+| 0-7 | 63 | last-child flag of short-stack entry 0 |
+| 8-11 | 28:0 | restart trail, high 29 bits |
+| 8-11 | 31:29 | last-child flags of short-stack entries 1, 2, 3 |
+| 12-27 | 4 dwords | short stack, 4 entries: bits 30:0 signed offset of the node relative to the BVH root, in 64-byte blocks; bit 31 "last child" |
+| 28-31 | 4 bytes | node info per short-stack entry: bits 2:0 node type, bit 3 "parent" (a culled entry where one parent node stands in for several children), bits 7:4 current primitive inside the leaf |
+
+IGC carries two overlapping definitions of the first 12 bytes (three restart-index dwords, or the bit fields above); both describe
+the same 96 bits. The restart trail is how the hardware resumes traversal after a shader returns with "continue" or "commit".
 
 *Synchronous (ray query) stack*, 256 bytes, same internal order (two MemHit, two MemRay, two traversal stacks), addressed downwards:
 
@@ -1517,6 +1677,13 @@ MemHit (32 bytes), written by the hardware:
 | 6-7 | 41:0 | instance leaf address / 64 |
 | 6-7 | 63:42 | high 22 bits of the hit group record pointer |
 
+The two 22-bit halves hold the pointer to the hit group shader record of the hit triangle or procedural. IGC
+(`RTStackFormat.h`, `MemHit<Xe>`) describes both halves as counted in 16-byte units, which makes the address
+((high << 22) | low) * 16; the field comment in Mesa (`compiler/brw/brw_nir_rt_builder.h`, quoting the same hardware
+specification) gives 16-byte units for the low half but 32-byte units for the high half. The two disagree and neither driver
+or compiler reads the field (Mesa computes the record address itself from the shader binding table), so a driver does not
+need it; how the hardware derives the value is not stated by either source. Do not rely on it.
+
 To turn a leaf field into an address: multiply the 64-bit pair by 64, keep the low 48 bits and sign-extend from bit 47. Committing a
 potential hit from software (any-hit or intersection shader accepting): copy the 32 bytes at offset 32 to offset 0 with the valid
 bit set. A ray query is initialized by writing 0 to dword 3 of both MemHit records, and software marks it finished by setting bit 28
@@ -1531,14 +1698,29 @@ descriptor bit 8 is the SIMD mode (0 = SIMD8, 1 = SIMD16) and bits 17:14 the mes
 | bindless spawn | 7 (bindless thread dispatch) | 1 | two registers: dwords 0-1 of the first = global argument address (the RT_DISPATCH_GLOBALS address the new thread receives); the second = stack IDs, one 16-bit word per lane | one 64-bit shader record address per lane (the address of a BINDLESS_SHADER_RECORD) |
 | bindless retire | 7 | 1 | as spawn, but dword 0 of the first register = 1 (release the stack ID) | zeros |
 
+Trace-ray control values (IGC `RTStackFormat.h`, `TraceRayCtrl`; the payload dword has bits 2:0 BVH level, 10:8 control and a
+12-bit stack ID field at bits 27:16, of which Mesa uses 11 bits):
+
+| Value | Name | What the hardware loads before it traverses |
+|---|---|---|
+| 0 | initial | initializes the committed hit and the traversal state (a new ray from the top) |
+| 1 | instance | loads the committed hit, initializes the traversal state: a fresh traversal that keeps the closest hit found so far. Used for software-driven instancing in ray queries: software writes a new MemRay (origin, direction, t range, mask, flags, root node = the bottom-level structure's address + 128) into the ray record of the next BVH level (current level + 1), then sends the trace with control 1 and that level in bits 2:0, and traversal starts from that record's root (IGC `IGC/BiFModule/Languages/OpenCL/Raytracing/IBiF_intel_rt_production.cl`, `intel_ray_query_forward_ray`). Mesa does not use it |
+| 2 | commit | loads the potential hit and the traversal state: the potential hit is accepted and traversal resumes where it stopped |
+| 3 | continue | loads the committed hit and the traversal state: the potential hit is rejected and traversal resumes |
+| 5 | none | illegal |
+
 An asynchronous trace ends the calling thread: the hardware later spawns the any-hit, intersection, closest-hit or miss shader
 through BTD with the same stack ID, using the hit group and miss records stored in the ray. Before either message the shader must
 make its writes to the stacks visible (a memory fence on the data port).
 
 **Bindless thread payload**: r0 = thread header (dword 3 bits 3:0 = shader type for hit shaders: 0 any-hit, 1 closest-hit, 2 miss,
 3 intersection); r1 = stack IDs, one 16-bit word per lane; r2 = inline data: dwords 0-1 the global argument pointer, dwords 2-3 the
-local argument pointer (the application's shader-record data that follows the handle in the shader binding table entry; how the
-hardware derives it from `Offset To Local Arguments` is unverified). End of a shader: a raygen shader sends "retire", which frees
+local argument pointer (the application's shader-record data that follows the handle in the shader binding table entry). The
+hardware computes it as the address of the BINDLESS_SHADER_RECORD it dispatched from plus 8 times its "offset to local arguments"
+field (IGC `RTStackFormat.h`). Since the handles are 32 bytes and the local data starts right after the handle, Mesa
+(`vulkan/genX_shader.c`) writes offset 4 (32 bytes) into the general and closest-hit records, which sit at byte 0 of the handle,
+and offset 3 (24 bytes) into the any-hit and intersection records, which sit at byte 8; both resolve to handle + 32. End of a
+shader: a raygen shader sends "retire", which frees
 the stack ID; a callable, miss or closest-hit shader loads the resume record address from its stack frame and spawns it; an
 any-hit shader commits the hit and sends a trace ray with control "commit" (or "continue" to reject it); an intersection shader
 does the same after writing the potential hit. The Call Stack Handler of RT_DISPATCH_GLOBALS is a shader that does nothing but
@@ -1686,8 +1868,14 @@ The display engine is a separate IP block with its own version numbering; it is 
 relevant to the GT driver:
 
 - ATS-M has no display engine: no planes, no VGA, no stolen framebuffer.
-- DG2 has the Xe_LPD display (version 13, unverified here) with four pipes; Meteor Lake and Arrow Lake have Xe_LPD+ (version 14,
-  unverified here), where the display also has its own GMD_ID-style identification.
+- DG2 has the Xe_HPD display, display version 13 (the Xe_LPD feature set: `i915/display/intel_display_device.c`,
+  `xe_hpd_display`). Four pipes A-D and transcoders A-D; ports A, B, C, D (the Xe_LPD "D" port) and TC1; CD clock squashing; DMC
+  firmware; DSC; HDCP; FBC on pipe A only; display buffer of 4096 blocks in 4 slices; degamma LUT 129 entries, gamma LUT 1024
+  entries. The display has its own stepping, taken from the PCI revision ID: DG2-G10 revisions 0 and 1 = A0, 4 = B0, 8 = C0;
+  DG2-G11 revision 0 = B0, 4 and 5 = C0; DG2-G12 revisions 0 and 1 = C0.
+- Meteor Lake and Arrow Lake identify the display by its own GMD_ID register at `0x510a0`: bits 31:22 architecture, 21:14
+  release, 5:0 stepping; a value of 0 means there is no display. Version 14.0 is Xe_LPD+ (`xe_lpdp_display`): pipes A-D, ports A,
+  B and TC1-TC4, CD clock crawling and squashing, FBC on pipes A and B. (14.1 belongs to the successor discrete family.)
 - Scanout buffers must be linear, X-tiled or Tile4 (Tile4 replaces Y tiling for display); on DG2 scanout buffers in local memory are
   mapped in the GGTT (64 KiB rule, 9.3) and the display reads them through the GGTT.
 - Scanout of compressed surfaces: DG2 supports render-compressed (and clear-colour) Tile4 framebuffers with flat CCS and
@@ -1714,8 +1902,167 @@ relevant to the GT driver:
 - **GSCCS (Meteor Lake/Arrow Lake media GT)**: a command streamer whose batches carry HECI messages to the GSC firmware
   (`GSC_HECI_CMD_PKT`), used for HuC authentication, content protection and firmware version queries; see [GuCHuC.md](GuCHuC.md).
 - **Observation (OA) units**: one OA unit on the render side (OAG) and, on the media GT of Meteor Lake, OAM units per media slice.
-  Registers in the companion under `xe_oa_regs.h`. The OA timestamp frequency is the reference clock of 7.4; where Wa_18013179988
-  or Wa_14015568240 applies (see the out-of-band list in the workaround companion) it is `reference clock << (3 - CTC shift)`.
+  Registers in the companion under `xe_oa_regs.h`; programming in 13.3. The OA timestamp frequency is the reference clock of 7.4;
+  where Wa_18013179988 or Wa_14015568240 applies (see the out-of-band list in the workaround companion) it is
+  `reference clock << (3 - CTC shift)`.
+
+### 13.1 Codec programming
+
+The per-codec command sequences (decode and encode for AVC, HEVC, VP9, AV1, JPEG, MPEG-2, VP8, VEBOX/SFC), the sizes of the
+internal row-store and temporal buffers and the status registers are in [XeHPG.VideoProgramming.md](XeHPG.VideoProgramming.md);
+the commands themselves are in [XeHPG.CommandsVideo.md](XeHPG.CommandsVideo.md).
+VEBOX command and state layouts are in [XeHPG.CommandsVebox.md](XeHPG.CommandsVebox.md).
+
+### 13.2 Protected content (PXP)
+
+Which parts: full PXP (encrypted sessions, protected buffers, protected display) is supported by the drivers on Meteor Lake and
+Arrow Lake only (`has_pxp` in xe `xe_pci.c` for `mtl_desc`; i915 sets it for integrated parts of version 12 and clears it for discrete
+ones in `i915_pci.c`). On DG2 the only protected-content use is the path the GSC firmware needs to authenticate the HuC (i915
+`pxp/intel_pxp.c`: the tee channel alone, no sessions); see [GuCHuC.md](GuCHuC.md).
+
+Hardware pieces (all on the media GT, plain registers):
+
+| Offset | Register | Fields |
+|---|---|---|
+| `0x3860f0` | KCR_INIT (masked) | bit 14: allow the display engine to write through the protected path; the driver sets it at init and clears it at teardown |
+| `0x386260` | KCR_SIP | session-in-play: bit n = session n is active |
+| `0x3860f8` | KCR_GLOBAL_TERMINATE | write 1: clear all keys and protected state in hardware |
+| `0x190040` | CRYPTO_RSVD_INTR_ENABLE | bits 31:16 enable for the KCR events below |
+| `0x1900f0` | CRYPTO_RSVD_INTR_MASK | bits 31:16 mask |
+
+KCR interrupt events (16-bit field, identity class 4 "other", instance 4): bit 1 PXP state terminated (hardware tore down the
+sessions, e.g. after a power event), bit 2 application terminated at firmware request, bit 3 PXP state reset complete. The xe
+driver enables bits 1-3 (`(0xe) << 16` into both registers' upper halves, the complement into the mask) when PXP is in use.
+
+Commands used on a video decode engine to start or stop a session (xe `xe_pxp_submit.c`):
+
+1. `MFX_WAIT` with bit 9 (PXP sync) and bit 8 (MFX sync) set, followed by a zero dword: stall until earlier PXP and media work
+   completes.
+2. `MI_FLUSH_DW` with the immediate-data length (protected mode off), three zero dwords.
+3. `MI_SET_APPID` (MI opcode `0x0e`) with the session ID in bits 6:0, then a zero dword: select the session.
+4. `MFX_WAIT` with PXP and MFX sync again.
+5. `MI_FLUSH_DW` with bit 22 (protected memory enable), post-sync store dword (bit 14), store-index (bit 21) and the
+   immediate-data length; address = PPHWSP offset `0x100` (dword `0x40`, a scratch slot) with bit 2 (GGTT) set; two zero dwords.
+6. `MFX_WAIT` with PXP and MFX sync once more (end of the session-selection part).
+7. For termination: `CRYPTO_KEY_EXCHANGE` (video pipe, subtype 2, opcode 6, sub-opcode 9) followed by a zero dword; then
+   `MFX_WAIT` with PXP and MFX sync; then `MI_BATCH_BUFFER_END`.
+
+Session start goes through the GSC firmware, not through commands: send a GSC HECI message (address `HECI_MEADDRESS_PXP` = 17) of
+API version 4.3 with command `0x36` (INIT_SESSION). The header is four dwords: API version (`major << 16 | minor`), command ID,
+stream ID (bit 0 valid, bit 1 application type: 0 for the display-capable "hardware DRM" session, bits 17:2 the session ID) and the
+payload length excluding the header. The INIT_SESSION payload is protection mode (2 = arbitrary-session mode), sub-session ID, init
+flags and 12 reserved dwords; the reply is the header with a status plus 8 reserved dwords. Then poll KCR_SIP until the session's
+bit is set (xe waits 250 ms). The kernel's default session is ID 15. Other commands: `0x07` INVALIDATE_STREAM_KEY (header plus three
+reserved dwords) after a termination, `0x3f` NEW_HUC_AUTH (64-bit HuC address and size) for HuC authentication on Meteor Lake.
+Status codes: 0 success, `0x1002` API version error, `0x100e` not ready, `0x101a`/`0x101f`/`0x1037` platform-configuration
+errors (the key fuse is not provisioned: PXP is unusable on this machine), `0x4013` operation not permitted. Messages are at most
+64 KiB (`xe/abi/gsc_pxp_commands_abi.h`).
+
+Termination (on a "terminated" interrupt, at suspend, or on request): submit the session-selection and `CRYPTO_KEY_EXCHANGE`
+sequence above for the session, wait until KCR_SIP shows it inactive, write 1 to KCR_GLOBAL_TERMINATE, then send
+INVALIDATE_STREAM_KEY to the GSC. Every buffer encrypted with the old key is now unreadable: xe tracks a key instance number,
+increments it on every termination and rejects jobs that use buffers or queues created under an older instance. Prerequisites
+before the first session: the GSC firmware is loaded and its proxy is initialized, and the HuC is authenticated through the GSC
+(`xe_pxp.c`, `pxp_prerequisites_done`). Hold GT forcewake around the register accesses.
+
+### 13.3 Observation architecture (OA)
+
+Units: OAG (render and compute, on the primary GT); OAR (per-render-context counters saved in the context image), OAC (the same
+for compute contexts); on Meteor Lake and Arrow Lake three OAM units on the media GT, at media-GT offsets `0x13000` (SAG),
+`0x14000` (SCMI 0) and `0x14800` (SCMI 1), each with the same register set at these offsets from its base: control `0x194`, debug
+`0x198`, status `0x19c`, head `0x1a0`, tail `0x1a4`, buffer `0x1a8`, context control `0x1bc`, MMIO trigger `0x1d0` (add
+`0x380000` to reach the media GT). OAM control has the counter select in bits 3:1 and enable in bit 0.
+
+OAG registers (full list in [XeHPG.Registers.md](XeHPG.Registers.md)):
+
+| Offset | Register | Fields |
+|---|---|---|
+| `0xdb00` | OAHEADPTR | bits 31:6 head, a GGTT address |
+| `0xdb04` | OATAILPTR | bits 31:6 tail |
+| `0xdb08` | OABUFFER | bits 31:6 GGTT address of the buffer; bits 5:3 size code; bit 0 memory select (1 = GGTT) |
+| `0xdaf4` | OACONTROL | bits 18:16 compute engine select (OAC instance), bits 4:2 counter select (report format), bit 9 "report B/C", bit 8 counter size, bit 0 enable |
+| `0xdaf8` | OA_DEBUG (masked) | bit 14 disable MMIO trigger, bit 12 buffer size select (multiply the size code's size by 8), bit 6 include clock ratio, bit 5 disable clock-ratio reports, bit 1 disable context-switch reports |
+| `0xdafc` | OASTATUS | bit 6 MMIO trigger queue full, bit 2 counter overflow, bit 1 buffer overflow, bit 0 report lost |
+| `0xdb1c` | MMIOTRIGGER | write to request a report |
+| `0x2b28` | OAGLBCTXCTRL | bits 7:2 timer period exponent (periodic report every 2^(exp+1) timestamp ticks), bit 1 timer enable, bit 0 counter resume |
+| `0x2960` | OAR_OACONTROL | bits 3:1 counter select, bit 0 enable (context image register) |
+| `0x15114` | OAC_OACONTROL | the same for compute contexts |
+| engine base + `0x360` | OACTXCONTROL | bit 0 counter resume (context image register) |
+| `0x8718` | SQCNT1 | bit 30 PMON enable, bit 29 bytes-per-clock reporting (version 12.55 and later) |
+| `0xd04` | RPM_CONFIG1 | bit 9 NOA enable |
+| `0xceec` | OA_TLB_INV_CR | write 1, wait for 0: invalidate the OA unit's TLB after disabling (versions up to 12.70) |
+
+Report formats on this family (counter select value, report size; xe `xe_oa.c` `oa_formats` and `xe_oa_init_supported_formats`):
+
+| Format | Unit | Counter select | Size | Header |
+|---|---|---|---|---|
+| A24u40_A14u32_B8_C8 | OAG | 5 | 256 bytes | 32-bit report ID and timestamp |
+| A32u40_A4u32_B8_C8 | OAR | 5 | 256 bytes | 32-bit |
+| A24u64_B8_C8 | OAC | 1 | 320 bytes | 64-bit |
+| A22u32_R2u32_B8_C8 | OAC | 2 | 192 bytes | 64-bit |
+| MPEC8u64_B8_C8 | OAM (Meteor Lake) | 1 | 192 bytes | 64-bit |
+| MPEC8u32_B8_C8 | OAM (Meteor Lake) | 2 | 128 bytes | 64-bit |
+
+The first dword (or qword) of each report is the report ID and the second the timestamp; the hardware writes a report's header
+last, so software zeroes the buffer and treats a report with ID and timestamp both 0 as not yet landed.
+
+Enabling a stream (xe `xe_oa.c`):
+
+1. Allocate the buffer in GGTT-mapped memory, a power of two from 128 KiB to 128 MiB, aligned to its size.
+2. If Wa_1508761755 applies, set "stall DOP gating disable" in ROW_CHICKEN and "DOP gating disable" in ROW_CHICKEN2 (MCR,
+   masked) because EU signals misbehave with EU clock gating.
+3. Write OA_DEBUG (masked): set "include clock ratio" and "disable clock-ratio reports"; disable context-switch reports unless
+   reports are wanted; set buffer-size select if the buffer is larger than 16 MiB; clear "disable MMIO trigger" if reports are wanted.
+4. Write OAGLBCTXCTRL = counter resume, plus timer enable and the period exponent for periodic sampling.
+5. Set SQCNT1 bits 30 and 29.
+6. For per-context counters, write into the target context image with `MI_LOAD_REGISTER_IMM`: OACTXCONTROL = counter resume,
+   OAR_OACONTROL (render) or OAC_OACONTROL (compute) = counter select of the format | enable, and RING_CONTEXT_CONTROL (masked)
+   bit 8 "OA context enable" (compute also bit 7 "run alone"). For compute, first write the CCS select (bits 18:16) into OAG
+   OACONTROL.
+7. Load the metric set (the NOA multiplexer and counter configuration registers, a list supplied by user space) with
+   `MI_LOAD_REGISTER_IMM`, then wait 500 us more for the NOA programming to settle.
+8. Initialize the buffer, under the buffer lock: OASTATUS = 0; OAHEADPTR = buffer address; OABUFFER = address | size code |
+   bit 0, with size code = log2(size) - 17 for up to 16 MiB, or log2(size) - 20 with the OA_DEBUG size select for larger buffers;
+   then OATAILPTR = buffer address. OABUFFER must be written after the head and before the tail, or the overflow bit does not work.
+   Zero the buffer.
+9. Read-modify-write OACONTROL: counter select of the format, CCS select, report B/C and counter size of the format, enable.
+
+Reading: poll OATAILPTR (xe every 5 ms by default), walk back from the tail over reports whose header is still zero, copy the
+complete reports between head and tail (wrapping at the buffer end), zero their ID and timestamp, and write the new head to
+OAHEADPTR. Before each read, clear OASTATUS bits 6, 2, 1 and 0 by a read-modify-write that writes them as 0 (leave the other bits
+alone); if any was set, report it to the consumer instead of data.
+
+Disabling: clear the used OACONTROL bits and wait up to 50 ms for the enable bit to read 0; then (versions up to 12.70) write 1
+to OA_TLB_INV_CR and wait for 0. Undo the debug, SQCNT1 and context settings, clear RPM_CONFIG1 bit 9 (NOA enable) and restore
+the DOP gating chicken bits.
+
+### 13.4 SR-IOV
+
+Which parts: of this family only ATS-M (the data-centre DG2 variant) is an SR-IOV physical function in the drivers (`has_sriov` in xe
+`xe_pci.c` for `ats_m_desc`; i915 has no SR-IOV). DG2 consumer parts and Meteor Lake/Arrow Lake are not; if such a function
+advertises SR-IOV, xe sets the total VF count to 0.
+
+Pieces the physical-function driver programs:
+
+- **Detecting a VF**: a function is a virtual function if bit 0 of `VF_CAP_REG` (`0x1901f8`) reads 1.
+- **VF local memory BAR**: BAR 9 in the SR-IOV capability (the VF BAR 2); xe resizes it to fit the number of VFs.
+- **GGTT partitioning**: each GGTT entry carries the owning VF in bits 11:2 (0 = the PF); entries the PF hands to a VF are
+  written with that VF number and the present bit (bit 0).
+- **Local memory translation table (LMTT)**: maps each VF's local-memory addresses to physical local memory. Version 12.55 uses
+  the two-level layout (multi-level is version 12.60 and later only): a root directory of 64 entries of 4 bytes (index = VF number,
+  entry 0 for the PF is unused), each entry bit 0 valid and bits 22:4 (for a 35-bit, 32 GiB space; 24:4 for a 37-bit space) the
+  address of a page table in 64 KiB units; page table entries of 4 bytes, one per 2 MiB of VF memory (16384 entries for 32 GiB),
+  bit 0 valid and bits 18:5 (35-bit; 20:5 for 37-bit) the physical address in 2 MiB units. The hardware's local-memory host and
+  guest address widths are both 37 bits (the structure description in `xe_lmtt_2l.c`), so the hardware layout is the 37-bit one
+  and nothing selects a width: the 35-bit variant Linux builds by default (unless `CONFIG_DRM_XE_LMTT_2L_128GB` is set) is the same
+  layout with the top two bits of each pointer left zero and page tables of 16384 instead of 65536 entries, which is only valid while
+  every VF's local memory and every physical page it maps stay below 32 GiB. The directory lives in local memory, 64 KiB aligned. Enable it with
+  `LMEM_CFG` (`0xcf58`) = bit 31 (enable) | directory address / 64 KiB in bits 30:0 (xe `xe_lmtt.c`, `xe_lmtt_2l.c`).
+- **Resource provisioning**: GGTT ranges, contexts, doorbells and local memory per VF are given to the GuC through the PF-only
+  relay and KLV messages in [GuCHuC.Abi.md](GuCHuC.Abi.md); the GuC enforces them and schedules the VFs. The VF driver talks to the
+  PF only through the GuC.
+- **Registers a VF may access** are marked in [XeHPG.Registers.md](XeHPG.Registers.md) (`VF` option); everything else reads as zero
+  or is dropped for a VF.
 
 ## 14. Interrupts
 
@@ -1739,7 +2086,7 @@ Registers (all at fixed offsets, not GT-relative):
 | `0x1900a8`, `0x1900ac`, `0x1900b0`, `0x1900b4` | VCS0_VCS1 .. VCS6_VCS7 masks | bits 31:16 even instance, 15:0 odd |
 | `0x1900d0`, `0x1900d4` | VECS0_VECS1, VECS2_VECS3 masks | likewise |
 | `0x1900e4` | HECI2_RSVD_INTR_MASK | bits 31:16 GSC HECI2 |
-| `0x1900e8` | GUC_SG_INTR_MASK | bits 31:16 GuC; the media GuC of Meteor Lake uses bits 15:0 of this register and of the enable register (per i915; unverified in xe) |
+| `0x1900e8` | GUC_SG_INTR_MASK | bits 31:16 primary GuC, bits 15:0 media GuC of Meteor Lake/Arrow Lake |
 | `0x1900f0` | CRYPTO_RSVD_INTR_MASK | bits 31:16 KCR |
 | `0x1900f4` | GUNIT_GSC_INTR_MASK | bits 15:0 GSC engine |
 | `0x190100`, `0x190104` | CCS0_CCS1, CCS2_CCS3 masks | bits 31:16 even instance, 15:0 odd |
@@ -1761,7 +2108,11 @@ bit 8 context switch, bit 11 semaphore wait. With GuC submission the xe driver e
 1. Reset state: write 0 to all enable registers and `0xffffffff` to all mask registers; clear pending bits by the handler procedure.
 2. Enable: write the wanted event bits into both halves of the enable registers (`0x190030`, `0x190034`, `0x190048`), and the
    complement into the mask registers of the engines that exist (a 0 bit in a mask register lets the event through).
-3. GuC: enable through `0x190038`/`0x1900e8` as described in [GuCHuC.md](GuCHuC.md) (event bit 15 = GuC to host).
+3. GuC: enable through `0x190038`/`0x1900e8` as described in [GuCHuC.md](GuCHuC.md) (event bit 15 = GuC to host). The enable
+   register has one 16-bit field (bits 31:16) shared by both GuCs: write the event bits there for either. The mask register is
+   split: the primary GuC owns bits 31:16 and the media GuC bits 15:0, so unmask with a read-modify-write that leaves the other
+   GuC's half alone (xe `xe_guc.c` `guc_enable_irq`, i915 `gt/intel_gt_irq.c`; the two agree). The media GuC's events arrive as
+   GT_INTR_DW0 bit 24, identity class 4 instance 16.
 4. GU_MISC: unmask and enable bit 27 if the ACPI opregion is used.
 5. Master: discrete parts and Meteor Lake use the tile master: write bit 31 to `0x190008`. (i915 uses `0x190010` bit 31 on integrated
    parts and `0x190008` on discrete ones; xe uses the tile master path for every platform of version 12.10 and later.)
@@ -1785,6 +2136,11 @@ bit 8 context switch, bit 11 semaphore wait. With GuC submission the xe driver e
 
 All of steps 3a to 3c must run under one lock; the selector and identity registers are shared.
 
+Other GFX_MSTR_IRQ bits: bit 13 (SoC host-to-device memory interrupt), bit 12 (the on-card I2C controller) and bit 11 (system
+controller) exist in the xe register file (`regs/xe_irq_regs.h`) but are only used for the successor discrete family and later
+(`has_i2c` is set for Battlemage and later only, `xe_pci.c`; `xe_i2c.c`, `xe_mert.c`, `xe_sysctrl.c`). DG2 and ATS-M have no
+such I2C controller in the drivers, so leave these bits alone on this family. The PXP (KCR) interrupt is covered in 13.2.
+
 ### 14.3 Hardware error reporting (DG2, ATS-M)
 
 On the discrete parts the graphics unit reports RAS errors through three bits of GFX_MSTR_IRQ: bit 26 correctable, bit 27
@@ -1803,7 +2159,9 @@ cannot be used until its firmware is reflashed (xe enters its "survivability" mo
 error as a warning, the others as errors) and pass GT and SoC errors to their detailed handlers. Then write the value read back to
 the register to clear it. Errors latched before the driver loaded are collected the same way at probe: read GFX_MSTR_IRQ, handle
 bits 26 to 28, write GFX_MSTR_IRQ back. The detailed per-unit GT and SoC error registers used by xe (`xe_hw_error_regs.h`) are
-defined for later discrete parts (Battlemage, Ponte Vecchio); which of them exist on DG2 is not known from the sources (Open gaps).
+defined for later discrete parts (Battlemage, Ponte Vecchio) and `xe_hw_error.c` reads them only on those; i915 has no hardware
+error handling at all. Which of them exist on DG2 is not known from any source (section 19): on DG2 log the source bits and clear
+them, nothing more.
 Integrated parts (Meteor Lake, Arrow Lake) do not use these bits.
 
 ## 15. Power, clocks, thermal, reset
@@ -1840,6 +2198,21 @@ Frequency is managed by the GuC's SLPC ([GuCHuC.md](GuCHuC.md)); the driver only
 
 The current frequency reads 0 while the GT is in RC6. The `0x138xxx` registers of Meteor Lake are not GT-relative: read them at
 the same offset for both GTs.
+
+SLPC start-up on each GT (xe `xe_guc_pc.c` `xe_guc_pc_start`; message formats in [GuCHuC.Abi.md](GuCHuC.Abi.md) sections 5-6):
+
+1. Hold GT forcewake. Zero the SLPC shared-data page (one page, GGTT-mapped) and write its size into the header.
+2. Send the SLPC request action `0x3003` with event RESET (0) and two arguments: the shared-data GGTT address and 0.
+3. Poll the global state in the shared data until it is RUNNING (3): xe waits 5 ms, then up to 1 s more before giving up (other
+   states: 0 not running, 1 initializing, 2 resetting, 4 shutting down, 5 error).
+4. Set the frequency bounds with event PARAMETER_SET (6) and two arguments (parameter ID, value): parameter 6 global minimum GT
+   frequency and 7 global maximum, both in MHz; before setting a minimum below RPe also set parameter 28 (ignore efficient
+   frequency) to 1, otherwise SLPC raises the minimum to RPe.
+5. Set parameter 26 (strategies) to bit 0 "compute-optimized" and parameter 27 (power profile) to 0 base or 1 power saving.
+   Parameters 4/5 (enable/disable DCC) and 29 (IBC version) are only changed on later families.
+6. RC6 is set up separately with action `0x3004`, parameter 1 (firmware control); 15.1.
+
+The pcode min-frequency table (15.5) is not written on this family.
 
 ### 15.3 Power gating
 
@@ -1896,14 +2269,34 @@ Registers: `PCODE_MAILBOX` `0x138124` (bit 31 busy/run, bits 23:16 parameter 2, 
    data, 4 illegal subcommand, 6 locked, `0x10` GT ratio out of range, `0x11` rejected.
 
 Commands used on this family: `0x7e` DGFX status (parameter 0 = init status; data bit 0 = complete, bit 31 = PCIe link downgraded),
-`0x7c` power setup (subcommand 4 read / 5 write the I1 current limit, 10.6 fixed point in bits 15:0), `0x8`/`0x9` write/read the
-min-frequency table (integrated parts with LLC only, so not used here).
+`0x7c` power setup (subcommand 4 read / 5 write the I1 current limit, 10.6 fixed point in bits 15:0; bit 31 of the data selects
+watts instead of amperes).
+
+The min-frequency table (commands `0x8` write, `0x9` read) ties the ring (LLC) frequency to the GT frequency. Both kernels write it
+only on parts with an LLC shared with the CPU: for each GT ratio from RPn to RP0 (in 50 MHz units) write DATA0 = `ratio << 16 |
+ratio` with command `0x8` (xe `xe_pcode.c` `xe_pcode_init_min_freq_table`; i915 `gt/intel_llc.c`). DG2, ATS-M, Meteor Lake and
+Arrow Lake have no such LLC (`has_llc` is false in both kernels), so the table is never written on this family.
 
 ### 15.6 Thermal and energy
 
-Hardware monitoring on DG2 uses registers at `0x13xxxx`/`0x28xxxx` (package power limit, energy status, voltage) listed in the
-register companion under `xe_pcode_regs.h` and `xe_mchbar_regs.h`; most entries there belong to later families and none is required
-for operation.
+Hardware monitoring on DG2 and ATS-M (xe `xe_hwmon.c`, registers in `regs/xe_mchbar_regs.h`; i915 `i915_hwmon.c` uses the same
+registers). The registers are the MCHBAR mirror at `0x140000` in BAR 0; none is required for operation. Meteor Lake and Arrow
+Lake expose no GPU hardware-monitoring registers in either driver (the package belongs to the CPU).
+
+| Offset | Register | Fields |
+|---|---|---|
+| `0x145930` (64-bit) | PACKAGE_POWER_SKU | bits 14:0 TDP, 30:16 minimum power, 46:32 maximum power (power units), 54:48 maximum time window |
+| `0x145938` | PACKAGE_POWER_SKU_UNIT | bits 3:0 power unit, 12:8 energy unit, 19:16 time unit: each is a shift, the unit is 1 / 2^value (watts, joules, seconds) |
+| `0x14593c` | PACKAGE_ENERGY_STATUS | 32-bit running energy counter in energy units; it wraps, so accumulate differences |
+| `0x145978` | PACKAGE_TEMPERATURE | bits 7:0 package temperature in degrees Celsius |
+| `0x1459a0` | PACKAGE_RAPL_LIMIT | bits 14:0 power limit 1 (power units), bit 15 enable, bits 23:17 time window: X = bits 23:22, Y = bits 21:17, window = (1 + X/4) * 2^Y time units |
+| `0x1381b4` | GT_PERF_STATUS | bits 19:11 current frequency (15.2); bits 10:0 GT voltage in units of 2.5 mV |
+| `0x1382c0` | VRAM_TEMPERATURE | bits 7:0 local-memory temperature in degrees Celsius (xe reads it on DG2 too; the register name in xe is that of the successor family) |
+
+Conversions: power in microwatts = value * 1 000 000 >> power unit; energy in microjoules = value * 1 000 000 >> energy unit;
+the time window in milliseconds = ((4 | X) << Y) * 1000 >> (time unit + 2). When writing a power limit, write the 15-bit value and
+the enable bit together with a read-modify-write of bits 15:0 (leave the time window alone unless it is being changed). Neither
+driver reads a fan speed on this family (the fan registers in xe are for later discrete parts).
 
 ### 15.7 Suspend and resume
 
@@ -1930,6 +2323,23 @@ Resume (system, or runtime from D3cold):
 5. Restore the remaining (user) buffers; restart display and protected content.
 
 Runtime resume from D3hot only re-enables interrupts and resumes the GTs whose firmware stayed loaded.
+
+i915 (the default Linux driver for this family) splits the same work across the kernel's suspend phases (`i915_driver.c`
+`i915_drm_prepare`, `i915_drm_suspend`, `i915_drm_suspend_late`, `i915_drm_resume_early`, `i915_drm_resume`;
+`gem/i915_gem_pm.c` `i915_gem_backup_suspend`):
+
+| Phase | i915 | xe equivalent |
+|---|---|---|
+| prepare | stop protected content; evict unpinned local-memory buffers with the GPU; quiesce the GT; evict again including pinned buffers not needed for restart, still with the GPU; then copy the rest with the CPU | steps 1-2 (xe evicts in one pass after stopping display) |
+| suspend | display off; interrupts off; GGTT state saved; display firmware (DMC) suspended | display off, step 4 |
+| suspend late | protected content suspended; GT suspend late (GuC/HuC stopped, power gating and RC6 off); uncore (forcewake) suspended; display late suspend | step 3 |
+| resume early | per GT early resume (forcewake and register access back) | resume step 1-2 |
+| resume | wait for pcode; sanitize the GPU (full GT reset); GGTT restore; PAT; display firmware; interrupts on; GEM resume (restart GT, GuC, restore buffers); clock-gating setup; display resume | resume steps 1-5 |
+
+Differences that matter to firmware: i915 evicts local memory before the GT is idle as well as after (two GPU passes), xe only
+after display stops; i915 resets the GPU ("sanitize") on resume before restoring the GGTT, xe restarts each GT through the reset
+path. Both wait for pcode before anything else on resume and both stop the GuC before power-off; neither documents a firmware
+requirement beyond that, so either order works with the same firmware.
 
 ## 16. Quirks and workarounds
 
@@ -2070,43 +2480,66 @@ Bring-up order with a test for each step.
 22. **Power**: RC6 through GuC, power gating, runtime suspend (D3hot; local memory content must be saved or kept by firmware on
     D3cold).
 23. **Display**: see [DisplaySkylakeAndLater.md](DisplaySkylakeAndLater.md).
+24. **Video**: per codec as in [XeHPG.VideoProgramming.md](XeHPG.VideoProgramming.md), VEBOX with
+    [XeHPG.CommandsVebox.md](XeHPG.CommandsVebox.md). Test: decode a conformance stream and compare the frame CRC registers with
+    a software decoder.
+25. **Optional units**: PXP on Meteor Lake (13.2; test: the session's bit is set in KCR_SIP), OA (13.3; test: periodic reports with
+    increasing timestamps), SR-IOV on ATS-M (13.4), hardware monitoring on DG2 (15.6; test: the energy counter grows under load).
 
 ## 19. Open gaps
 
-Facts this document could not confirm from the two source trees, or did not cover:
+Sources searched for every entry: Linux (xe and i915), Mesa (current and mesa-amber), igt-gpu-tools, the Intel media driver, the
+Intel compute runtime, the Intel Graphics Compiler, and the firmware containers in linux-firmware (headers only). No entry below is
+a fact a driver cannot do without; each is either a hardware detail a driver does not need or a documented behaviour that only a
+run on the hardware can confirm.
 
-- No statement here was tested on hardware; everything is from reading Linux and Mesa.
-- Display engine versions of DG2 (13) and Meteor Lake/Arrow Lake (14) and all display details: not checked here; see the display
-  document.
-- GuC: the numeric values of the workaround flags, of the workaround key-value identifiers and of the power-control actions are not
-  given here (names only); see [GuCHuC.md](GuCHuC.md).
-- Frequency management: only the capability and status registers are given; SLPC parameters and the pcode frequency table are not.
-- `XY_CTRL_SURF_COPY_BLT` and `XY_FAST_COPY_BLT` are described from the kernel's use (the fields it sets), not from a full field
-  list; other fields are unknown.
-- The media-GuC half of the GuC interrupt registers (14) is from i915 (unverified in xe).
-- Ray tracing: the BTD per-DSS buffer size codes other than 6 are taken from the successor family's definition; how the hardware
-  derives the local argument pointer of a bindless thread; quad-leaf handling for more than one quad per leaf (Mesa always sets
-  "last"); the layout of the two hardware-private traversal stacks; the use the hardware makes of the hit group record pointer
-  bits in MemHit; the exact semantics of the trace-ray control value "instance". The BTD dispatch timeout encoding is not named in
-  the version 12.5 command definition. Ray tracing state was written from Mesa's Vulkan driver only (`iris` has no ray tracing).
-- The software stack frame layout and the hot zone are Mesa conventions, not hardware requirements; only their placement relative
-  to the hardware stacks matters to the hardware.
-- Context image: only the register-state part is described. Sizes are those Linux allocates, not the exact hardware sizes; the
-  position of fields beyond the first two LRI blocks was not cross-checked for each engine class.
-- Video commands are listed as Mesa encodes them (genxml); codec programming sequences are not described.
-- OA/performance counters, PXP (protected content), SR-IOV (ATS-M virtual functions, VF-accessible registers are only marked in the
-  register list), hardware monitoring (power/energy/fan), and the I2C/SoC interrupt bits are not covered.
-- MSI versus MSI-X: this family uses a single MSI interrupt as far as the drivers show; not verified against the PCI capabilities.
-- Mesa's workaround database lists "ARL_U[a0..b0]" for many DG2 workarounds; whether that reflects hardware or a database
-  artefact is unknown.
-- Workarounds used only by Mesa's shader compiler are listed by number without description.
-- i915 and xe differ in places (TLB invalidation method on DG2, number of CCS engines exposed, which workarounds are applied to
-  Arrow Lake steppings); where they differ both behaviours are given and the choice was not validated.
-- The i915 stepping conditions in the workaround companion were compiled by hand; re-check against
-  `i915/gt/intel_workarounds.c` before relying on a stepping boundary.
-- The video-enhance aux table base register (`0x4230`, 9.9) is inferred: no source names it. Only the matching invalidation register
-  `0x4238` is used by i915.
-- Hardware error reporting (14.3): only the three device error source registers and their top-level bits are known for DG2; the
-  per-unit GT and SoC error registers in xe are defined for Battlemage and Ponte Vecchio, and whether DG2 has the same layout is not
-  shown by the sources.
-- Suspend/resume (15.7) is the xe order only; i915's order and the firmware's requirements on it were not compared.
+### Not needed by a driver
+
+- **DG2 per-unit hardware error registers** (14.3). Only the three device error source registers are known for DG2; xe's per-unit
+  GT and SoC error registers are read only on Battlemage and Ponte Vecchio (`xe/xe_hw_error.c`), and i915 has no hardware error
+  handling. Both Linux drivers run DG2 by logging and clearing the source bits, which is what 14.3 describes, so a driver does not
+  need the per-unit layout. To learn it anyway: on a DG2 card, read the later family's GT and SoC error registers
+  (`xe/regs/xe_hw_error_regs.h`), note which are implemented (writable, not `0xffffffff`), and whether they latch when a device
+  error source bit is set.
+- **MemHit hit-group record pointer units** (11.5). IGC gives 16-byte units for both 22-bit halves, Mesa's field comment 32-byte
+  units for the high half. Neither Mesa nor IGC reads the field; a driver computes the shader record address itself.
+- **HuC error mask `0xfffe`** ([XeHPG.VideoProgramming.md](XeHPG.VideoProgramming.md) 4). Defined by the media driver but read
+  nowhere; the conversion-failed bit and the firmware-loaded bit, which are used, are documented.
+
+### Needs a hardware test
+
+The behaviour below is documented by a source, or two sources disagree; only hardware can confirm which is right. None of this
+document was tested on hardware: everything comes from reading the sources listed in section 2.
+
+- **MSI-X capability** (4.2). xe uses MSI-X and memory-based interrupts when the function has an MSI-X capability; i915 always
+  uses MSI. Whether DG2, ATS-M, Meteor Lake or Arrow Lake have one is not in any source. Test: read the PCI capability list of
+  the GPU function and look for capability ID `0x11`; if present, check that engine interrupts arrive through the memory-based
+  interrupt page.
+- **Context image lists for copy and compute engines** (10.1). xe writes the 13-register list for the copy engine and the
+  15-register non-render list for compute; i915 writes the 15-register list for copy and the render list for compute. Test:
+  let the hardware save a context of each engine and dump dwords `0x01`-`0x21` and the tail of the register-state page; the saved
+  LRI headers show the real lists. Also compare the hardware-saved size against hwconfig key 62 to check the allocation sizes.
+- **i915 versus xe choices**: TLB invalidation by register versus through the GuC on DG2 (9.8), the number of compute engines
+  exposed and CCS mode (10.6), and which stepping-limited workarounds Arrow Lake receives (16.1, workaround companion). Both
+  behaviours are documented; test each on the hardware (invalidation latency and correctness under a page-table stress test,
+  compute throughput per CCS mode, a workaround-register dump on an Arrow Lake part).
+- **Multi-quad BVH leaves** (11.5). IGC defines the "last" bit of a quad leaf as the end of a leaf list; Mesa always writes one
+  quad per leaf. Test: build a leaf of two and three quad blocks with the block increment set accordingly and check that every
+  triangle is hit.
+- **Video sequences** ([XeHPG.VideoProgramming.md](XeHPG.VideoProgramming.md)). Taken from the media driver and cross-checked against
+  Mesa's Vulkan video; never run on this family by this project. Test: decode the conformance streams of each codec and compare
+  the output CRC registers with a software decoder.
+- **OA, PXP and SR-IOV** (13.2-13.4). Documented from the xe driver only (i915 does the same for OA and PXP); test with a periodic
+  OA stream on DG2, a PXP session on Meteor Lake, and a virtual function on ATS-M.
+- **VEBOX IECP state layout** ([XeHPG.CommandsVebox.md](XeHPG.CommandsVebox.md)). The DG2 media-driver header's comments give a
+  115-dword block, its structures (which the driver fills) a 133-dword block; the Meteor Lake header agrees with 133. Test: run a
+  VEBOX colour-processing job with a recognisable TCC setting at each of the two offsets and see which one takes effect.
+- **VP8 decode error count** ([XeHPG.VideoProgramming.md](XeHPG.VideoProgramming.md) 1). The media driver reads MFX_MB_COUNT bits
+  15:0 for AVC, MPEG-2 and JPEG but bits 31:18 for VP8. Test: decode a corrupted VP8 stream and read the register.
+- **35-bit LMTT tables on ATS-M** (13.4). Linux's default build writes the 37-bit hardware layout with smaller page tables; test
+  that a VF whose memory lies wholly below 32 GiB works with them, and that a 37-bit table reaches memory above 32 GiB.
+- **Trace-ray control "instance"** (11.5). Only IGC's OpenCL ray-query library uses it; test a two-level ray query that forwards a
+  transformed ray to a bottom-level structure and check that hits of both levels are kept.
+
+Conventions rather than gaps: the software stack frame layout and the hot zone of ray tracing (11.5) are Mesa's conventions, not
+hardware requirements; only their placement relative to the hardware stacks matters.

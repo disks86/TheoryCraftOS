@@ -259,7 +259,12 @@ class and SET_TEX_HEADER_POOL_A/B/C on the compute class. Maxwell and Pascal use
 per header by its HEADER_VERSION field. On MAXWELL_A the layouts are only used when the 3D method
 SET_SELECT_MAXWELL_TEXTURE_HEADERS (0x0f10) is set to TRUE (and the compute method of the same name); otherwise
 MAXWELL_A reads the Kepler header layout. Mesa writes the method only on MAXWELL_A and uses these layouts on MAXWELL_B
-and later without writing it; that the later classes default to the Maxwell layout is Mesa's assumption (unverified).
+and later without writing it. NVIDIA's class headers in open-gpu-doc keep the method in MAXWELL_B, PASCAL_A and PASCAL_B, and still
+define the Kepler layouts in `clb197tex.h` (MAXWELL_B) but no longer in `clc097tex.h`/`clc197tex.h` (Pascal), so Pascal headers have
+only the layouts below. NVIDIA's method-default lists in linux-firmware (`gr/sw_method_init.bin`) do not set the method, so its
+reset value on MAXWELL_B is not documented; a driver writes TRUE on every class that has it (the Pascal tex headers define no other layout, so TRUE is the only
+consistent value; unconfirmed on hardware). See
+[MaxwellPascal.md](MaxwellPascal.md) section 11.6 and the hardware-test list in section 19.
 
 ### TEXHEAD_BL: block-linear 2D/3D/cube/array texture (MAXWELL_A/MAXWELL_B header)
 

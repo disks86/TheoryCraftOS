@@ -268,6 +268,13 @@ part 3.
 | Name | Value |
 |---|---|
 | RVCE_MAX_AUX_BUFFER_NUM | 4 |
+| RVCE_MAX_BITSTREAM_OUTPUT_ROW_SIZE | (4096 * 16 * 2.5) = 163840 bytes |
+
+`RVCE_MAX_BITSTREAM_OUTPUT_ROW_SIZE` is written as a floating-point expression in the header; the emitter stores it into a
+dword (163840, the size of each auxiliary bitstream-row buffer of the dual-pipe encoder, packet `0x05000002`: eight offsets
+0, 163840, ... then eight sizes of 163840). radeonsi treats Tonga and later VCE 3.x parts as dual-pipe except Stoney, Polaris 11,
+Polaris 12 and VegaM, and then reserves `RVCE_MAX_AUX_BUFFER_NUM` x that size x 2 = 1310720 bytes at the start of the CPB buffer
+for them (the reference frames follow).
 
 ### Constants from `mesa/src/gallium/drivers/radeonsi/mm/radeon_uvd_enc.h`
 
@@ -424,6 +431,10 @@ struct, 796 bytes, alignment 4; also named `rvcn_enc_qp_map_s`.
 | 0x014 | 4 | width_in_block | uint32_t |
 | 0x018 | 4 | height_in_block | uint32_t |
 | 0x01C | 768 | map | rvcn_enc_qp_map_region[RENCODE_QP_MAP_MAX_REGIONS = 32] |
+
+`version` is an anonymous enum inside the structure: `RENCODE_QP_MAP_LEGACY` 0 (one 32-bit word per map unit; VCN 1-4),
+`RENCODE_QP_MAP_VCN5` 1 (one 32-bit word per two units, and the map width aligned to two units; VCN 5). It selects how the driver
+fills the QP map buffer, not a value sent to the firmware.
 
 #### `radeon_uvd_enc_feedback_t`
 
@@ -2323,3 +2334,41 @@ Emitted only when: if (hevc_slice_ctrl.slice_control_mode == RENCODE_HEVC_SLICE_
 #### radeon_enc_destroy: packet order
 
 1. `destroy` (when if (si))
+
+## Emitter macros and driver-private values
+
+The packet tables above are what these macros produce; they are listed here because their behaviour decides the dword order:
+
+- `RADEON_ENC_BEGIN(cmd)` / `RVCE_BEGIN(cmd)`: reserve one dword for the size, then write `cmd`. `RADEON_ENC_END()` / `RVCE_END()`:
+  store the packet's byte size (header included) in the reserved dword; the VCN version also adds it to the task's running total,
+  which `task_info` carries (`total_size_of_all_packages`).
+- `RADEON_ENC_CS(v)` / `RVCE_CS(v)`: append one dword.
+- `RADEON_ENC_READ`, `RADEON_ENC_WRITE`, `RADEON_ENC_READWRITE`: add the buffer to the submission's buffer list and append its GPU
+  address plus offset as two dwords, bits 63:32 first. The `RVCE_*` versions do the same when the kernel runs VCE IBs in VM mode;
+  without a VM (VCE 1.0-3.x physical mode, section 10.5 of [VideoCodecs.md](VideoCodecs.md)) they append the relocation index x 4
+  and the offset instead, which the kernel's command-stream checker replaces with the buffer's physical address (bits 63:32 in the
+  first dword, 31:0 in the second).
+- `RADEON_ENC_ADDR_SWAP()`: exchange the last two dwords written, so that an address just appended by one of the macros above ends
+  up with bits 31:0 first. The packet tables mark these places as "address swap".
+- `dpb_type` (radeonsi encoder state, `radeon_vcn_enc.h`): `DPB_LEGACY` 0, `DPB_TIER_2` 1. Tier 2 passes the reference pictures as
+  separate surfaces (one per DPB slot) instead of offsets into one context buffer. A driver-side choice, not a firmware value.
+
+Not listed in this file, on purpose: the parameter structures the emitters read from (`rvcn_enc_*_t` of `ac_vcn_enc.h` other than the
+firmware-written ones in part 2, `ruvd_enc_*` of `radeon_uvd_enc.h`, `rvce_*` of `radeon_vce.h`). They are the drivers' staging
+areas; what reaches the firmware is exactly the packet layouts of part 3, with the field names of those structures.
+
+## Verification against the headers and emitters
+
+Part 1 and part 2 were compared with `ac_vcn_enc.h`, `ac_vcn_enc.c` (the `RENCODE_IB_PARAM_*` defines that live in the `.c` file),
+`radeon_vce.h`, `radeon_uvd_enc.h` and `radeon_vcn_enc.h` by a compile-only check (each constant, structure size, alignment and
+member offset turned into a C11 `_Static_assert`): 438 assertions, all holding. Part 3 was compared with the emitters by a script
+that reads every `BEGIN ... END` block of `radeon_vce.c`, `radeon_uvd_enc.c`, `radeon_vcn_enc_1_2.c`, `radeon_vcn_enc_2_0.c`,
+`radeon_vcn_enc_3_0.c`, `radeon_vcn_enc_4_0.c` and `radeon_vcn_enc_5_0.c` (14, 24, 35, 6, 8, 6 and 17 blocks) and checks that each
+has a packet table with the same items in the same order: 110 packet sections, every block covered. Six sections differ from a
+literal reading of the macros, all for reasons the tables already state: rows that the emitter patches after the block (task size),
+slice-header and bitstream-instruction template rows written in a loop, and the VCN 4 AV1 CDF default table address, which is
+written low dword first (address swap).
+
+Radv (`src/amd/vulkan/radv_video_enc.c`) builds the same packets for Vulkan video. Its blocks were compared with radeonsi's: the
+dword layouts are the same per generation. Differences in what it sends are listed in section 11.1 of [VideoCodecs.md](VideoCodecs.md).
+

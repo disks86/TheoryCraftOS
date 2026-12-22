@@ -17,11 +17,17 @@ Gen8 is where the render side changes most between Haswell and Skylake:
 - Interrupts move to a master register with four GT banks.
 
 What is here: identification, bus resources, the registers of the GT (render/media) part, forcewake, bring-up, the global GTT and
-PPGTT, execlist submission and the context image, the 3D/compute state that differs from Gen7, GT interrupts, RC6, frequency scaling,
-reset, and the workarounds. What is elsewhere:
+PPGTT, execlist submission and the context image, the 3D/compute state that differs from Gen7, video decode and encode, the video
+enhancement engine, the blitter, GT interrupts, RC6, frequency scaling, reset, the workarounds, the OA performance counters and
+running as a GVT-g guest. What is elsewhere:
 
 - Full command, structure and enumeration tables: [Gen8Broadwell.Commands.md](Gen8Broadwell.Commands.md),
   [Gen8Broadwell.MediaCommands.md](Gen8Broadwell.MediaCommands.md), [Gen8Broadwell.Structures.md](Gen8Broadwell.Structures.md).
+- The MFX (video codec) and VEBOX (video enhancement) command fields as the Intel Media Driver defines them, with a length
+  comparison against genxml: [Gen8Broadwell.VideoCommands.md](Gen8Broadwell.VideoCommands.md). Section 13 gives the command order,
+  buffer sizes and field values for decode, encode, VEBOX and the blitter.
+- The performance-counter (OA) metric sets, the register writes behind each one: [Gen8Broadwell.OaMetrics.md](Gen8Broadwell.OaMetrics.md)
+  (section 17.1 explains how to program the unit).
 - The golden render state batch, decoded: [Gen8Broadwell.GoldenState.md](Gen8Broadwell.GoldenState.md).
 - Every GT register offset and named bit, generated from the kernel headers: [Gen8Broadwell.Registers.md](Gen8Broadwell.Registers.md).
 - The surface format table with what each format can be used for: [Gen8Broadwell.Formats.md](Gen8Broadwell.Formats.md).
@@ -85,12 +91,26 @@ Limits Mesa programs into state (maximum thread counts and URB entries):
 | Max VS / HS / DS / GS threads | 504 | 504 | 504 | 80 |
 | Max pixel shader threads (whole device) | 384 | 384 | 384 | 128 |
 | Max threads per pixel shader dispatcher | 64 | 64 | 64 | 64 |
-| Max compute threads (per subslice) | 42 | 56 | 56 | 42 (Mesa assumes 6 EUs per subslice) |
+| Max compute threads (per subslice) | 42 | 56 | 56 | 42 (see the note below) |
 | Min URB entries VS / HS / DS / GS | 64 / 0 / 34 / 8 | same | same | 34 / 1 / 34 / 2 |
 | Max URB entries VS / HS / DS / GS | 2560 / 504 / 1536 / 690 | 2560 / 504 / 1536 / 960 | 2560 / 504 / 1536 / 960 | 640 / 80 / 384 / 256 |
 | Max push-constant URB space | 32 KiB | 32 KiB | 32 KiB | 32 KiB |
 
 The values written into the thread-count fields are not always "maximum minus one" on Gen8: see section 11.5.
+
+Cherryview compute threads: the hardware has 7 threads per EU, so a subslice with 8 EUs can run 56 compute threads and one with 6
+EUs 42. Sources disagree on what a driver should use:
+
+- Mainline Mesa uses a fixed 42 (6 EUs x 7) for every Cherryview part. It does size the scratch space for 8 x 7 = 56 thread IDs per
+  subslice, because a part with 6 EUs per subslice still numbers its threads as if it had 8.
+- mesa-amber (`src/intel/dev/intel_device_info.c`, the Cherryview fix-up) starts from the same 42 and then, from the kernel's
+  topology query, raises it to (EUs per subslice) x 7. That gives 56 on 16-EU parts. It never lowers the value.
+- intel-vaapi-driver (`gen8_post_processing.c`, `gen8_mfc.c`) sets the MEDIA_VFE_STATE maximum threads to 6 x the total EU count
+  reported by the kernel, on every Gen8 part (Broadwell too), not 7 x; this is a per-GPU limit for its media kernels, not a
+  per-subslice compute limit.
+
+42 is safe on every part, and it is what mainline follows. 56 is the hardware limit on parts whose topology reports 8 EUs per
+subslice.
 
 ## 2. Sources
 
@@ -114,6 +134,9 @@ Linux (`drivers/gpu/drm/i915/` unless another directory is given):
 | `gt/intel_workarounds.c`, `intel_clock_gating.c` | workarounds and clock gating setup |
 | `gt/intel_renderstate.c`, `gt/gen8_renderstate.c` | golden render state |
 | `include/uapi/drm/i915_drm.h` | user interface |
+| `i915_perf.c`, `i915_perf_oa_regs.h`, `i915_perf_types.h` | OA unit programming, report formats, context image slots for OA (section 17.1) |
+| `i915_pvinfo.h`, `i915_vgpu.c`, `gvt/vgpu.c`, `gvt/handlers.c`, `gvt/execlist.c` | GVT-g shared page and guest behaviour (section 17.2) |
+| `gt/selftest_lrc.c` | check of the fixed context image offsets against the image the hardware saves (section 10.5) |
 
 Mesa (`src/intel/` unless another directory is given):
 
@@ -125,9 +148,22 @@ Mesa (`src/intel/` unless another directory is given):
 | `isl/isl.c`, `isl/isl_gfx8.c`, `isl/isl_surface_state.c`, `isl/isl_format.c`, `isl/isl_format_layout.csv` | MOCS values, surface alignment and layout, format capabilities |
 | `src/gallium/drivers/iris/iris_state.c`, `iris_pipe_control.c`, `iris_query.c`, `iris_resource.c` | context setup, PIPE_CONTROL rules, Gen8-only workarounds |
 | `vulkan_hasvk/genX_state.c`, `vulkan_hasvk/genX_cmd_buffer.c`, `vulkan_hasvk/gfx8_cmd_buffer.c` | cross-check of the same rules |
+| `perf/oa-bdw.xml`, `perf/oa-chv.xml`, `perf/intel_perf.c` | OA metric sets and report layout (section 17.1, [Gen8Broadwell.OaMetrics.md](Gen8Broadwell.OaMetrics.md)) |
 
 The iris driver handles Broadwell; the crocus driver handles Cherryview with the same Gen8 state packets; hasvk is the Vulkan driver
 for both.
+
+Other sources (each fact taken from them names its source where it is used):
+
+| Source | Files | Used for |
+|---|---|---|
+| intel-vaapi-driver (the VA-API driver for Gen4 to Gen9) | `src/gen8_mfd.c`, `src/gen8_mfc.c`, `src/gen8_vme.c`, `src/gen75_vpp_vebox.c`, `src/i965_decoder_utils.c`, `src/i965_defines.h`, `src/intel_driver.c`, `src/gen8_post_processing.c` | video decode, encode and VEBOX command order, field values and buffer sizes (section 13) |
+| Intel Media Driver | `media_driver/agnostic/gen8_bdw/hw/vdbox/mhw_vdbox_mfx_hwcmd_g8_bdw.{h,cpp}`, `media_driver/agnostic/gen8/hw/mhw_vebox_hwcmd_g8_X.{h,cpp}`, `gen8/hw/mhw_mmio_g8.h`, `gen8/hw/vebox/vphal_render_vebox_g8_base.h` | MFX and VEBOX field tables ([Gen8Broadwell.VideoCommands.md](Gen8Broadwell.VideoCommands.md)), video MMIO, VEBOX statistics layout |
+| xf86-video-intel (the SNA X driver) | `src/sna/sna_reg.h`, `src/sna/sna_blt.c`, `src/sna/sna_accel.c`, `src/sna/kgem.c`, `src/sna/gen8_render.h` | blitter command encodings and lengths (section 13.7), the name of opcode 0x791b |
+| igt-gpu-tools | `lib/igt_draw.c`, `lib/intel_reg.h` | Gen8 layout of XY_PAT_BLT_IMMEDIATE and the BCS_SWCTRL load around it (section 13.7) |
+| mesa-amber | `src/intel/dev/intel_device_info.c` | the Cherryview compute-thread fix-up (section 1.3) |
+| Mesa `perf/oa-bdw.xml`, `oa-chv.xml` (decoded) | FLEX register values | EU_PERF_CNT_CTL field positions, derived from the values (section 17.1) |
+| Intel Broadwell PRM (Intel Open Source graphics documentation, November 2015 edition, IHD-OS-BDW) | Volume 6 "Command Stream Programming", Volume 8 "Media VDBOX", Volume 10 "Blitter", Volume 14 "Observability" | context status format and execlist rules (sections 5.1, 10.4), VDBOX sequencing and context switch rules (13.1), blitter limits (13.7), OA report format and counter assignment (17.1) |
 
 ## 3. Hardware overview
 
@@ -324,8 +360,12 @@ EXECLIST_STATUS_LO fields:
 | 17 | execlist 1 active | |
 | 18 | execlist 0 active | |
 
-The layout is from the kernel's Broadwell virtualisation code (`gvt/execlist.h`); the submission code itself only uses bits 15:14 and
-the context ID in EXECLIST_STATUS_HI.
+The layout is from the kernel's Broadwell virtualisation code (`gvt/execlist.h`), which emulates this register for guests that run
+the real i915 driver. The submission code itself only uses bits 15:14 and the context ID in EXECLIST_STATUS_HI. The Broadwell PRM
+Volume 6 lists EXECLIST_STATUS among the execlist registers, but its field table is in Volume 2c, which was not available in
+readable form here. Reading the register while one context runs, with a second pair pending, and then when idle, confirms the
+fields (see "Needs a hardware test" in section 19). A driver that, like Linux, uses only bits 15:14 and the high dword does not
+depend on the rest.
 
 Statistics counters readable from the render engine block (64-bit each; all are saved in the render context): see the register table
 in the Structures companion (IA_VERTICES_COUNT 0x2310, IA_PRIMITIVES_COUNT 0x2318, VS/HS/DS/GS/CL/PS invocation counts,
@@ -921,22 +961,37 @@ The fourth write triggers the submission. An unused element 1 is written as two 
   over, and otherwise sets the force-restore bit.
 - Set force restore on the first submission after the image was modified by the CPU (after creation, after a reset fix-up, after
   changing register slots), because the hardware may still hold the old values if it is the current context.
-- Gen8 hardware cannot preempt a running context from ELSP in a way the Linux driver uses (preemption is enabled from Gen9). A new
-  pair written while a list is running takes effect only when the hardware reaches an arbitration point with arbitration enabled, and
-  user batches are run with arbitration disabled, so in practice the new list starts when the running context's ring empties.
+- Preemption. The PRM (Volume 6, "Execlists") treats any ELSP write while a list is running as a preemption request: the hardware
+  switches to the new list as soon as it can, and this is the only thing that makes it change lists. Inside a list it moves from
+  element 0 to element 1 only for reasons that come from the running context (its ring emptied, or it waited on an event). The
+  hardware switches at arbitration points (MI_ARB_CHECK, and the ends of commands while MI_ARB_ON_OFF has arbitration enabled).
+  Linux does not use preemption on Gen8 (`can_preempt()` is true only from Gen9). It runs user batches with arbitration disabled,
+  turns it on only between batches, and never sends a new pair until the previous one has been taken. A new pair therefore starts
+  only when the running context reaches the arbitration point after its batch. A switched-out context exists only in its saved
+  image: the only way to run it again is to submit it again.
 
 ### 10.4 Context status buffer
 
-The hardware reports every context switch as a 64-bit event in a six-entry circular buffer and raises the engine's context-switch
-interrupt. The buffer is visible in two places: registers CONTEXT_STATUS_BUF 0..5 (base + 0x370 + 8n), and a copy in the engine status
-page at dword index 0x10 (byte 0x40) onwards, with the hardware's write pointer mirrored in the low byte of dword index 0x1f (byte
-0x7c). Reading the status page copy needs no forcewake and is what Linux does.
+The hardware reports every context switch, and every change of list that involves no switch, as a 64-bit event in a six-entry
+circular buffer, and raises the engine's context-switch interrupt. The buffer is visible in two places: registers CONTEXT_STATUS_BUF
+0..5 (base + 0x370 + 8n, an on-chip copy that can be read and written over MMIO), and a copy in the engine status page at dword index
+0x10 (byte 0x40) onwards. Reading the status page copy needs no forcewake and is what Linux does.
+
+The status-page copy is one 64-byte cache line of eight quadwords (PRM Volume 6, "Format of the Context Status Buffer"): quadwords
+0 to 5 are the six events; quadword 6 is reserved (zero); quadword 7 holds in its low byte the index (0 to 5, in bits 2:0) of the
+event just written, and the other bits are reserved. The two sources disagree on where that byte is:
+
+- The PRM puts it in the low byte of quadword 7, which is dword index 0x1e (byte 0x78) of the status page.
+- Linux (`I915_HWS_CSB_WRITE_INDEX`) and its GVT-g emulation use dword index 0x1f (byte 0x7c).
+
+Mainline Linux reads 0x1f and works on Broadwell and Cherryview hardware, so follow Linux. Where it matters, read the write pointer
+from the CONTEXT_STATUS_PTR register instead (section 5.1). The experiment that settles it is in section 19.
 
 Event format: upper dword = context ID of the context the event is about; lower dword:
 
 | Bit | Event |
 |---|---|
-| 0 | idle to active: the engine was idle and started the submitted list |
+| 0 | idle to active: the engine was idle and started the submitted list. When set, the other fields, including the context ID, are not valid |
 | 1 | preempted: the running list was replaced by the newly submitted one |
 | 2 | element switch: element 0 finished, element 1 started |
 | 3 | active to idle: the list finished and nothing else is pending |
@@ -945,12 +1000,17 @@ Event format: upper dword = context ID of the context the event is about; lower 
 | 6 | ... waiting on vertical blank |
 | 7 | ... waiting on a semaphore |
 | 8 | ... waiting on a scan line |
-| 11 | semaphore wait mode |
-| 14:12 | display plane the wait refers to |
-| 15 | lite restore: the preemption was a tail update of the same context |
+| 10:9 | reserved |
+| 11 | semaphore wait mode, valid only with bit 7: 0 signal mode, 1 poll mode |
+| 14:12 | display plane the wait (bits 5, 6 or 8) refers to: 0 plane A, 1 plane B, 2 plane C, 3 sprite A, 4 sprite B, 5 sprite C |
+| 15 | lite restore, valid only with bit 1: the context was preempted by a submission of the same context (a tail update) |
+| 31:16 | reserved |
 
-Bits 5 to 14 come from the virtualisation code's model of the register; the submission code never looks at them, and with
-"inhibit synchronous context switch" set in CONTEXT_CONTROL (section 10.5) a context is not switched out on those waits.
+Source for the whole table: the Broadwell PRM, Volume 6, "Format of Context Status QWord". It agrees bit for bit with the kernel's
+virtualisation model (`gvt/execlist.h`), which was the only source for bits 5 to 15 before. The PRM adds that exactly one of bits 0
+to 3 (the switch type) is set, while several of bits 4 to 8 (the reason) can be set together. The submission code never looks at
+bits 5 to 15. With "inhibit synchronous context switch" set in CONTEXT_CONTROL (section 10.5), a context is not switched out on
+those waits.
 
 Pointer reset (at engine enable and after every reset): write CONTEXT_STATUS_PTR (base + 0x3a0) = 0xffff0505 (mask all, read pointer
 5, write pointer 5) and read it back; set the driver's read index to 5 and store 5 in the write-pointer byte of the status page; fill
@@ -1016,9 +1076,21 @@ Render engine (RCS):
 | 0x42 | R_PWR_CLK_STATE (0xc8) |
 | 0x44 | MI_BATCH_BUFFER_END when the image is built from nothing; otherwise the rest of the engine state follows |
 
-Further slots that the
-driver may need to locate in a render image copied from the default state: MI_MODE value at dword 0x58 + 1, BB_OFFSET at 0xc4 + 1,
-CS_GPR0 at 0xd8 + 1.
+Further slots in a render image copied from the default state, at fixed dword indices. Linux hard-codes these for Gen8 RCS
+(`lrc_ring_mi_mode()`, `lrc_ring_bb_offset()`, `lrc_ring_gpr0()` in `gt/intel_lrc.c`); it does not search the image for them:
+
+| Slot | Register dword | Value dword |
+|---|---|---|
+| MI_MODE (base + 0x9c) | 0x58 | 0x59 |
+| BB_OFFSET (base + 0x158) | 0xc4 | 0xc5 |
+| CS_GPR0 (base + 0x600, 16 x 64-bit follow) | 0xd8 | 0xd9 |
+| OACTXCONTROL (0x2360, section 17.1) | 0x120 | 0x121 |
+| EU_PERF_CNT_CTL0 (0xe458; CTL1 to CTL6 follow, one register per 2 dwords) | 0x2ce | 0x2cf |
+
+The kernel's self-test `live_lrc_fixed` (`gt/selftest_lrc.c`) checks the first three against the image the hardware actually saved:
+it reads the default image and checks that the register address stands at the expected dword. i915 perf takes the two OA slots from
+`i915_perf.c` (the Gen8 values set in its init function). Use the same table, or search the default image for the register address
+and take the next dword. For the other engines, Linux uses MI_MODE at 0x58 only for RCS and reports no other fixed slot.
 
 Other engines (VCS, BCS, VECS):
 
@@ -1398,7 +1470,7 @@ limit; for compute, x threads per subslice x subslices). This differs from Haswe
 
 ## 12. Display
 
-Not covered here. Both platforms' display engines are driven by the same kernel driver but are documented separately:
+This document does not program the display engine. Each platform's display is documented elsewhere:
 
 - Broadwell: Haswell-style DDI display (pipes A to C, eDP transcoder, DDI ports, WRPLL/SPLL/LCPLL, power well, FBC, PSR, IPS) with
   the Gen8 display interrupt layout (DE pipe/port/misc banks of section 5.3) and an LPT-LP or WPT PCH: [DisplayLegacy.md](DisplayLegacy.md).
@@ -1409,26 +1481,373 @@ Not covered here. Both platforms' display engines are driven by the same kernel 
 What the render side must know: scanout buffers live in the GGTT, are X-tiled or linear on Gen8 (Y-tiled scanout arrives with Gen9),
 should be mapped with the display/write-through cache level, and on parts with eDRAM use the eLLC target.
 
+Broadwell display interrupt bits. The master register (section 14.1) routes them to the three DE banks. The full bit lists with
+their register offsets are in [DisplayLegacy.Registers.md](DisplayLegacy.Registers.md); the bits a driver for this GT needs are:
+
+| Bank | Bit | Event |
+|---|---|---|
+| DE pipe n (IIR 0x44408 + 0x10n) | 0 | vertical blank |
+| | 1 | vertical sync |
+| | 2 | scan line compare |
+| | 4 | primary plane flip done |
+| | 5 | sprite plane flip done |
+| | 8, 9, 10 | primary, sprite, cursor plane fault |
+| | 28, 29 | CRC done, CRC error |
+| | 31 | FIFO underrun |
+| DE port (IIR 0x44448) | 0 | AUX channel A done |
+| | 3 | port A (eDP) hot plug |
+| DE misc (IIR 0x44468) | 27 | GSE (the ASLE / opregion event) |
+| | 19 | eDP PSR |
+
+Cherryview display interrupts arrive through the Valleyview display IIR (0x1820a4), which has no bit in the master register:
+the interrupt handler reads both GEN8_MASTER_IRQ and VLV_IIR, and turns off the master enable and VLV_IER while it works. The
+VLV_IIR bits are in [DisplayLegacy.md](DisplayLegacy.md).
+
+Cherryview Punit functions other than GPU frequency. The Punit (sideband port 0x04) also controls these, each documented in the
+display companions:
+
+| Punit register | Use | Where |
+|---|---|---|
+| 0x36 DSPSSPM | display CDCLK request and status (Cherryview) | [DisplayLegacy.md](DisplayLegacy.md) section 7.5 |
+| 0x60 PWRGT_CTRL, 0x61 PWRGT_STATUS | power islands, two bits each (0 on, 1 clock gated, 2 reset, 3 power gated): index 0 render, 1 media, 3 display 2D, 5-12 DPIO (Linux `vlv_iosf_sb_regs.h`); Linux defines the render and media indices but never writes them | [DisplayLegacy.md](DisplayLegacy.md) section 7.7 |
+| 0x32, 0x33 VEDSSPM0/1; 0x39, 0x3a ISPSSPM0/1 | video decoder and camera (ISP) power islands | [DisplayLegacy.Sideband.md](DisplayLegacy.Sideband.md) |
+| 0xd4 GPU_FREQ_REQ, 0xd8 GPU_FREQ_STS, 0xdc MEDIA_TURBO_FREQ_REQ | GPU frequency (section 15.2) | [DisplayLegacy.Sideband.md](DisplayLegacy.Sideband.md) |
+| 0xce CZ_TIMESTAMP, 0x139 DDR_SETUP2 | CZ clock time base; memory self-refresh setup | [DisplayLegacy.Sideband.md](DisplayLegacy.Sideband.md) |
+
+Thermal control of the Cherryview GT is not done by the graphics driver. i915 has no Cherryview GT thermal code: the Punit throttles
+the GT by itself, and the GT frequency that results is what GPU_FREQ_STS reports. On these systems-on-chip the SoC digital thermal
+sensors are read by the platform thermal driver over the same IOSF sideband (Linux `drivers/thermal/intel/intel_soc_dts_iosf.c`), not
+by the GPU driver.
+
 ## 13. Video and other engines
 
-- **VCS (video).** The MFX fixed-function codec pipeline: AVC, MPEG-2, VC-1 and JPEG decode, VP8 decode, AVC and MPEG-2 encode
-  (PAK), with motion estimation done by media kernels on the render engine. Broadwell GT3 has two identical VCS engines; work may be
-  placed on either. The command tables are in [Gen8Broadwell.MediaCommands.md](Gen8Broadwell.MediaCommands.md). Neither reference tree
-  contains code that drives them (the user-mode media driver is a separate project), so sequencing, the row-store and deblocking
-  scratch buffer sizes and the bitstream formats are not documented (section 19).
-- **VECS (video enhancement).** Denoise, deinterlace, colour processing, scaling. Commands are not in genxml for Gen8.
-- **BCS (blitter).** 2D copy and fill with raster operations (the XY_* command family). genxml does not describe these commands for
-  Gen8 (its definitions stop at Gen5), and Mesa performs Gen8 copies on the render engine. The kernel header gives the opcodes, which
-  are unchanged from earlier generations: command type 2 in bits 31:29 and the opcode in bits 28:22, so XY_COLOR_BLT is 0x54000000,
-  XY_SRC_COPY_BLT 0x54c00000, COLOR_BLT 0x50000000, SRC_COPY_BLT 0x50c00000 and XY_MONO_SRC_COPY_IMM_BLT 0x5c400000, each ORed with
-  its length field (total dwords - 2) in the low bits. DW0 flags: bit 21 write alpha, bit 20 write RGB, bit 15 source is tiled, bit
-  11 destination is tiled (the pitch of a tiled surface is then given in dwords, not bytes). DW1: bits 25:24 colour depth (0 = 8 bit,
-  1 = 565, 2 = 1555, 3 = 32 bit), bits 23:16 raster operation (0xcc copy source, 0xf0 fill with the colour), bits 15:0 destination
-  pitch. On Gen8 each address in these commands is two dwords, which makes the commands longer than the Gen5 layouts in
-  [Gen4Gen5.Commands.md](Gen4Gen5.Commands.md); the Gen8 lengths are not in either source tree **(unverified: XY_COLOR_BLT 7 dwords,
-  XY_SRC_COPY_BLT 10 dwords, from memory of the published command reference)**.
-- All three use the same execlist submission as the render engine, with the 2-page context image and MI_FLUSH_DW in place of
-  PIPE_CONTROL.
+The three non-render engines use the same execlist submission as the render engine (section 10), with the smaller context image of
+section 10.5, and MI_FLUSH_DW in place of PIPE_CONTROL. Broadwell GT3 has two identical VCS engines; work may be placed on either.
+
+### 13.1 Video codec engine (VCS): rules for every codec
+
+The MFX pipeline decodes AVC (H.264, including MVC), MPEG-2, VC-1, JPEG and VP8, and encodes AVC, MPEG-2 and JPEG (VP8 encode on
+Cherryview only: the Intel Media Driver's definition of the standard-select value 5 says VP8 encode starts with Cherryview, and
+vaapi's `gen8_mfc.c` holds the VP8 encoder).
+The commands and their fields are in [Gen8Broadwell.VideoCommands.md](Gen8Broadwell.VideoCommands.md). The order and the values
+below come from intel-vaapi-driver (`gen8_mfd.c`, `gen8_mfc.c`) unless another source is named. The rules marked PRM are from the
+Broadwell PRM Volume 8 "Media VDBOX".
+
+1. The engine keeps no state between pictures (PRM): send the full picture state before every picture, and the full slice state
+   before every slice. RC6 may happen between pictures and the media context holds no MFX state.
+2. The engine cannot be preempted inside a picture (PRM): a context switch happens only at a picture boundary, so a batch that
+   decodes one picture runs to the end.
+3. The pipeline flushes itself at the end of each AVC or VC-1 slice. For MPEG-2 it flushes when the next picture state arrives
+   (PRM). Between pictures, and before reusing a reference picture, the driver sends MI_FLUSH_DW. vaapi starts every picture with
+   MI_FLUSH_DW with bit 7 set (video pipeline cache invalidate) and ends it with a plain MI_FLUSH_DW.
+4. Surfaces are NV12 (planar 4:2:0 with interleaved chroma) or monochrome, and Y-tiled: vaapi marks MFX_SURFACE_STATE bit 1
+   (tiled) and bit 0 (tile walk Y) as required. JPEG output uses three separate planes instead.
+5. vaapi writes 0 in every MOCS field on Gen8 (`intel_driver.c` sets its MOCS value only for Gen9 and later). The page-table
+   cacheability then applies.
+
+The command order for one decoded picture:
+
+1. MI_FLUSH_DW, video pipeline cache invalidate.
+2. MFX_PIPE_MODE_SELECT (5 dwords): DW1 = standard (bits 3:0: 0 MPEG-2, 1 VC-1, 2 AVC, 3 JPEG, 5 VP8) | decode (bit 4 = 0) |
+   pre-deblocking output enable (bit 8) | post-deblocking output enable (bit 9) | VLD mode (bits 16:15 = 0) | long format (bit 17
+   = 1). vaapi always uses the long format: the hardware parses the slice header itself, and the driver gives slice parameters
+   in the slice state. DW2 to DW4 = 0.
+3. MFX_SURFACE_STATE (6 dwords) for the output picture: DW2 = (height - 1) << 18 | (width - 1) << 4; DW3 = format << 28 (4 planar
+   4:2:0 8-bit, 12 monochrome) | interleaved chroma << 27 (1, except 0 for JPEG) | (pitch - 1) << 3 | 1 << 1 (tiled) | 1 (Y tile
+   walk); DW4 = row offset of the Cb plane (in rows from the Y plane); DW5 = row offset of the Cr plane for JPEG, 0 otherwise.
+4. MFX_PIPE_BUF_ADDR_STATE (61 dwords). Each buffer is a 64-bit address followed by a MOCS dword:
+
+   | Dwords | Buffer |
+   |---|---|
+   | 1-3 | pre-deblocking output picture |
+   | 4-6 | post-deblocking output picture |
+   | 7-9 | original uncompressed picture (encode input) |
+   | 10-12 | stream-out data |
+   | 13-15 | intra row store |
+   | 16-18 | deblocking filter row store |
+   | 19-50 | 16 reference pictures, 64-bit address each |
+   | 51 | MOCS for all references |
+   | 52-54 | macroblock status buffer (encode) or decoded-picture error status |
+   | 55-57 | macroblock ILDB stream-out |
+   | 58-60 | second ILDB stream-out |
+
+   Point both output addresses at the same picture, and enable only one of them in MFX_PIPE_MODE_SELECT.
+5. MFX_IND_OBJ_BASE_ADDR_STATE (26 dwords): DW1-3 compressed bitstream base and MOCS, DW4-5 bitstream upper bound; DW6-10 motion
+   vector object (encode: the VME output); DW11-15 IT coefficients; DW16-20 IT deblocking control; DW21-25 PAK bitstream output
+   (encode: base, MOCS, end). In decode only the bitstream fields are used. The BSD objects then give offsets relative to this base.
+6. MFX_BSP_BUF_BASE_ADDR_STATE (10 dwords): DW1-3 BSD/MPC row store; DW4-6 MPR row store; DW7-9 bitplane buffer (VC-1).
+7. The codec's picture state (below), then for each slice its slice state and its BSD object.
+8. MI_FLUSH_DW.
+
+Scratch buffers per codec (vaapi sizes, each rounded up to 4 KiB; W and H are the picture size in macroblocks):
+
+| Buffer | AVC | MPEG-2 | VC-1 | JPEG | VP8 |
+|---|---|---|---|---|---|
+| intra row store | W x 64 | none | W x 64 | none | W x 64 |
+| deblocking filter row store | W x 64 x 4 | none | W x 7 x 64 | none | W x 64 x 4 |
+| BSD/MPC row store | W x 64 x 2 | W x 96 | W x 96 | none | W x 64 x 2 |
+| MPR row store | W x 64 x 2 | none | none | none | W x 64 x 2 |
+| direct motion vectors, per picture | W x H x 128 | none | 128 x H x 64 (two for interlaced) | none | none |
+| bitplane | none | none | ceil(W / 2) x H | none | none |
+| segmentation map | none | none | none | none | ceil(W / 4) x 64 x H |
+
+The PRM's "Row Store Sizes and Allocations" table confirms which buffers each codec uses: MPEG-2 VLD needs only the BSD row store,
+MPEG-2 IT mode none, JPEG none. It does not give sizes; the sizes above are vaapi's. Pictures are at most 256 x 256 macroblocks
+(4096 x 4096 pixels) in vaapi's AVC path.
+
+### 13.2 AVC decode
+
+Per picture, after the common commands:
+
+1. MFX_QM_STATE (18 dwords) for each scaling list: DW1 = type (0 4x4 intra, 1 4x4 inter, 2 8x8 intra, 3 8x8 inter); DW2-17 = the
+   matrix bytes. A 4x4 type carries the three 16-byte lists Y, Cb, Cr (48 bytes); the 8x8 types are sent only when transform_8x8_mode
+   is on (64 bytes each).
+2. MFD_AVC_PICID_STATE (10 dwords): DW1 = 0 enables picture-ID remapping; DW2-9 = sixteen 16-bit picture IDs, one per reference slot.
+3. MFX_AVC_IMG_STATE (17 dwords): DW1 = W x H - 1; DW2 = (H - 1) << 16 | (W - 1), with H in frame macroblock rows (for a field
+   picture, the field height); DW3 = second chroma QP offset (5 bits) << 24 | chroma QP offset (5 bits) << 16 | weighted_pred_flag
+   << 12 | weighted_bipred_idc << 10 | picture structure << 8 (0 frame, 1 top field, 3 bottom field); DW4 = chroma_format_idc << 10 |
+   CABAC << 7 | (not a reference picture) << 6 | constrained_intra_pred << 5 | direct_8x8_inference << 4 | transform_8x8_mode << 3 |
+   frame_mbs_only << 2 | MBAFF frame << 1 | field picture; DW5 to DW16 = 0 for decode.
+
+Per slice:
+
+1. MFX_AVC_DIRECTMODE_STATE (71 dwords): DW1-32 the direct-MV buffers of the 16 reference slots (64-bit each), DW33 their MOCS;
+   DW34-35 the current picture's direct-MV buffer, DW36 its MOCS; DW37-68 the top and bottom POC of each reference slot; DW69-70
+   the current picture's top and bottom POC.
+2. MFX_AVC_REF_IDX_STATE (10 dwords), once per list used (DW1 = 0 for list 0, 1 for list 1): DW2-9 hold 32 one-byte entries.
+   Entry: bit 6 long-term, bit 5 frame (not a single field), bits 4:1 reference slot (the index into the 16 slots of the buffer
+   state), bit 0 bottom field; 0xff for an unused entry.
+3. MFX_AVC_WEIGHTOFFSET_STATE (98 dwords), only for explicit weighted prediction: DW1 = table (0 list 0, 1 list 1), then 32 entries
+   of six 16-bit values (luma weight, luma offset, Cb weight, Cb offset, Cr weight, Cr offset).
+4. MFX_AVC_SLICE_STATE (11 dwords): DW1 = slice type (0 P, 1 B, 2 I); DW2 = num_ref_idx_l1 << 24 | num_ref_idx_l0 << 16 |
+   chroma_log2_weight_denom << 8 | luma_log2_weight_denom; DW3 = direct_spatial_mv_pred << 29 | disable_deblocking_filter_idc << 27
+   | cabac_init_idc << 24 | slice QP << 16 | (beta_offset_div2 & 0xf) << 8 | (alpha_c0_offset_div2 & 0xf); DW4 = first macroblock
+   row << 24 | column << 16 | first_mb_in_slice; DW5 = row << 16 | column of the next slice's first macroblock (the picture end for
+   the last slice); DW6 = last slice << 19; DW7-10 = 0.
+5. MFD_AVC_BSD_OBJECT (6 dwords): DW1 = slice data size in bytes; DW2 = offset of the slice NAL unit from the indirect base; DW3 = 0;
+   DW4 = byte offset of the first macroblock << 16 | 1 << 7 | last slice << 3 | bit offset (bits 2:0). The first-macroblock offset
+   is counted in the NAL payload without emulation-prevention bytes (the hardware removes them itself) and is rounded up to a byte
+   for CABAC; DW5 = 0.
+
+If the first slice does not start at macroblock 0, vaapi first sends a "phantom" slice (slice state plus a BSD object of length 0)
+that covers the missing macroblocks, so that the hardware conceals them instead of hanging. Output: the post-deblocking output if
+any slice has disable_deblocking_filter_idc other than 1, otherwise the pre-deblocking output.
+
+### 13.3 MPEG-2, VC-1, JPEG and VP8 decode
+
+MPEG-2 (only the pre-deblocking output and the BSD row store are used):
+
+1. MFX_MPEG2_PIC_STATE (13 dwords): DW1 = the four f_codes in bits 31:16 (31:28 backward vertical f_code[1][1], 27:24 backward
+   horizontal f_code[1][0], 23:20 forward vertical f_code[0][1], 19:16 forward horizontal f_code[0][0]) | intra_dc_precision << 14 | picture_structure << 12 | top_field_first << 11 |
+   frame_pred_frame_dct << 10 | concealment_motion_vectors << 9 | q_scale_type << 8 | intra_vlc_format << 7 | alternate_scan << 6;
+   DW2 = picture_coding_type << 9; DW3 = slice concealment disable << 31 | (H - 1) << 16 | (W - 1); others 0.
+2. MFX_QM_STATE: type 0 intra, type 1 non-intra, 64 bytes each in raster order (vaapi converts from the zig-zag order of the
+   bitstream).
+3. Per slice, MFD_MPEG2_BSD_OBJECT (5 dwords): DW1 = slice size minus the macroblock byte offset; DW2 = slice offset plus that byte
+   offset; DW3 = first macroblock column << 24 | row << 16 | macroblock count << 8 | last-slice flags (bits 5 and 3) | bit offset of
+   the first macroblock (bits 2:0); DW4 = quantiser_scale_code << 24 | next slice's row << 8 | next slice's column. For a field
+   picture vaapi halves the vertical positions when the stream codes them in frame rows.
+
+VC-1:
+
+1. MFD_VC1_LONG_PIC_STATE, MFX_VC1_PRED_PIPE_STATE, MFX_VC1_DIRECTMODE_STATE, then per slice MFD_VC1_BSD_OBJECT (5 dwords). (The
+   PRM lists the direct-mode, prediction-pipe and picture state in that order; vaapi sends the picture state first. Both work because
+   the state takes effect at the BSD object.)
+2. The bitplane buffer holds one nibble per macroblock, two macroblocks per byte, each row starting on a byte. vaapi repacks the
+   VA-API bitplanes into this layout; for a skipped picture every nibble is 2.
+3. The direct-MV buffer assumes a picture 128 macroblocks wide whatever the real width; an interlaced picture uses a second buffer
+   for the bottom field.
+4. Advanced profile: the macroblock bit offset in the BSD object must count the emulation-prevention bytes in the slice header, which
+   the hardware does not remove for VC-1.
+5. Field pairs in the short (DXVA) format (PRM): decode the top field in one batch, ending with MI_FLUSH_DW, a register store and
+   MI_FLUSH_DW; then decode the bottom field in the next batch, which starts with the matching register load and MI_FLUSH_DW. The PRM
+   names neither the register nor the store command. vaapi uses the long format, where this is not needed.
+
+JPEG (baseline, only the pre-deblocking output is used, no row stores):
+
+1. Once per image (PRM order): MFX_PIPE_MODE_SELECT, MFX_SURFACE_STATE, MFX_IND_OBJ_BASE_ADDR_STATE, MFX_PIPE_BUF_ADDR_STATE,
+   MFX_JPEG_PIC_STATE (3 dwords: DW1 = rotation << 4 | input chroma format; DW2 = (height in blocks - 1) << 16 | (width in blocks -
+   1)).
+2. Per frame or per scan: MFX_JPEG_HUFF_TABLE_STATE (53 dwords: DW1 table ID 0 luma, 1 chroma; DW2-4 the 12 DC code counts; DW5-7
+   the 12 DC values; DW8-11 the 16 AC code counts; DW12-51 the first 160 AC values; DW52 bits 15:0 the last two AC values) and MFX_QM_STATE per component
+   (type 0 Y, 1 Cb, 2 Cr, 3 alpha).
+3. Per scan: MFD_JPEG_BSD_OBJECT (6 dwords): DW1 scan data size; DW2 offset; DW3 = first MCU column << 16 | row; DW4 = interleaved
+   << 30 | component mask << 27 | MCU count; DW5 = restart interval.
+
+VP8 (same row stores as AVC, plus the segmentation map):
+
+1. MFX_IND_OBJ_BASE_ADDR_STATE comes before the picture state.
+2. MFX_VP8_PIC_STATE (38 dwords): frame size, filter levels and sharpness, the quantiser indices per segment, the address of the
+   coefficient probability buffer, the probability fields, the motion vector probabilities, the loop-filter deltas and the
+   segmentation map address. The field layout is in [Gen8Broadwell.VideoCommands.md](Gen8Broadwell.VideoCommands.md).
+3. MFD_VP8_BSD_OBJECT (22 dwords): DW1 = partition 0's bool decoder bit count (bits 20:16) and range (15:8), the number of token
+   partitions as a power of two (bits 5:4), and the bit offset of the first macroblock (2:0); DW2 bits 31:24 = partition 0's bool
+   decoder value; DW3-20 = size and offset of partition 0 and of up to eight token partitions; DW21 = 0.
+
+### 13.4 AVC encode (PAK) and motion estimation (VME)
+
+Encoding is split between two engines. The motion search (VME) runs as media kernels on the render engine: intel-vaapi-driver's
+`gen8_vme.c` dispatches them with MEDIA_OBJECT commands, and they write one record per macroblock (mode, motion vectors, intra
+modes, distortion). The kernels are binaries that ship with the driver. Then the PAK on VCS turns these records into a bitstream.
+The rate control loop reruns the PAK when the size misses its target.
+
+PAK per picture (vaapi `gen8_mfc.c`):
+
+1. MFX_PIPE_MODE_SELECT with codec select 1 (encode) and standard 2, post-deblocking output enabled when the deblocking filter is on,
+   otherwise pre-deblocking.
+2. MFX_SURFACE_STATE for the input picture.
+3. MFX_IND_OBJ_BASE_ADDR_STATE: motion vector object = the VME output buffer; PAK-BSE object = the coded buffer, with its end address
+   as the upper bound.
+4. MFX_PIPE_BUF_ADDR_STATE: reconstructed picture, input picture (dwords 7-9), references, row stores, macroblock status buffer
+   (W x H x 16 bytes).
+5. MFX_BSP_BUF_BASE_ADDR_STATE, MFX_AVC_IMG_STATE (vaapi sends 16 dwords here; the frame-size and conformance fields matter in
+   encode), MFX_QM_STATE, MFX_FQM_STATE (34 dwords: 16-bit reciprocals of the scaling lists, which the driver must always send,
+   PRM), MFX_AVC_DIRECTMODE_STATE, MFX_AVC_REF_IDX_STATE.
+6. MI_BATCH_BUFFER_START (bit 8 set: second level in the PPGTT) to a per-slice batch that holds MFX_AVC_SLICE_STATE, the headers
+   as MFX_PAK_INSERT_OBJECT commands (sequence and picture parameter sets, slice header, with the emulation prevention and the
+   number of bits of the last dword given in the command), one MFC_AVC_PAK_OBJECT per macroblock, and a final MFX_PAK_INSERT_OBJECT
+   for the tail. The second-level batch ends with MI_BATCH_BUFFER_END.
+
+MFC_AVC_PAK_OBJECT (12 dwords, opcode MFX(2, 1, 2, 9) = 0x71490000 | 10) as vaapi fills it:
+
+| DW | Content |
+|---|---|
+| 1 | indirect MV data length in bytes: 0 for intra, 32 (8 MVs) or 128 (32 MVs) for inter |
+| 2 | offset of this macroblock's motion vectors in the MV object |
+| 3 | macroblock type and flags from the VME record; bits 19:17 force DC coded block flags for Y, Cb, Cr; bit 13 intra; bits 22:20 MV count format (4: 8 MVs, 6: 32 MVs) |
+| 4 | coded block pattern for Y in bits 31:16 (0xffff), macroblock row in bits 15:8, column in bits 7:0 |
+| 5 | coded block pattern for Cb and Cr (0x000f000f) |
+| 6 | bit 26 last macroblock of the slice; QP in the low bits |
+| 7-9 | intra: the luma prediction modes and the chroma mode from VME; inter: sub-macroblock shapes and the reference indices of lists 0 and 1 |
+| 10 | maximum size in bits 31:24 and target size in bits 23:16, in 16-bit words, for the per-macroblock rate control |
+| 11 | 0 |
+
+The MV data for an 8x16 or 16x8 partition must be expanded to the PAK's layout first (vaapi copies the VME vectors into the eight
+slots the PAK reads). After the frame, the driver reads the byte count (MFC_BITSTREAM_BYTECOUNT_FRAME) through
+MI_STORE_REGISTER_MEM to decide whether to re-encode with another QP.
+
+JPEG encode (MFC_JPEG_HUFF_TABLE_STATE 176 dwords, MFC_JPEG_SCAN_OBJECT) and VP8 encode (Cherryview only, MFX_VP8_ENCODER_CFG 30
+dwords) follow the same scheme in vaapi's `gen8_mfc.c`.
+
+### 13.5 Video status registers
+
+Read with MI_STORE_REGISTER_MEM at the end of a picture. VCS0 is at 0x12000 and VCS1 at 0x1c000, and the registers have the same
+offsets within each engine. VCS0 offsets from the Intel Media Driver `mhw_mmio_g8.h`, with names from PRM Volume 8:
+
+| VCS0 offset | Register |
+|---|---|
+| 0x12800 | MFD_ERROR_STATUS (decode error flags) |
+| 0x12850 | MFX frame CRC |
+| 0x12868 | MFX_MB_COUNT (macroblocks done) |
+| 0x128a0 | MFC_BITSTREAM_BYTECOUNT_FRAME |
+| 0x128a4 | MFC_BITSTREAM_SE_BITCOUNT_FRAME |
+| 0x128b4 | MFC_IMAGE_STATUS_MASK |
+| 0x128b8 | MFC_IMAGE_STATUS_CONTROL |
+| 0x128bc | MFC_QUP_CT (QP status count) |
+| 0x128d0 | MFC_BITSTREAM_BYTECOUNT_SLICE |
+| 0x12900, 0x12904, 0x12908 | VP8 bitstream counts and status |
+| 0x12910-0x12928 | VP8 rate-control registers |
+| 0x12600 + 8n | CS_GPR n of VCS0, for MI_MATH on the results (VECS: 0x1a600) |
+
+The full field layout of these registers is in PRM Volume 8 "MMIO Interface". The register companion
+([Gen8Broadwell.Registers.md](Gen8Broadwell.Registers.md)) lists only what the kernel names.
+
+### 13.6 Video enhancement engine (VECS / VEBOX)
+
+VEBOX does denoise (DN), deinterlace (DI), and image enhancement and colour processing (IECP: skin-tone detection and enhancement,
+adaptive contrast, total colour control, ProcAmp, colour-space conversion, gamut compression and expansion), and writes statistics
+for each frame. Its three commands are VEB(pipeline 2, opcode 4, sub-opcode A 0) with sub-opcode B 0 VEBOX_SURFACE_STATE, 2
+VEBOX_STATE and 3 VEB_DI_IECP (PRM Volume 6 command map). The fields are in
+[Gen8Broadwell.VideoCommands.md](Gen8Broadwell.VideoCommands.md).
+
+Per frame (intel-vaapi-driver `gen75_vpp_vebox.c`, `gen8_vebox_process_picture`):
+
+1. MI_FLUSH_DW.
+2. Fill the state tables in memory, each in its own 4 KiB page (the Intel Media Driver sizes them the same way): the DN/DI table
+   (VEBOX_DNDI_STATE, 10 dwords on Gen8 in the media driver), the IECP table (VEBOX_IECP_STATE, 97 dwords: STD/STE 29, ACE 13, TCC
+   11, ProcAmp 2, CSC 8, alpha/AOI 3, colour correction matrix 9, black-level correction 2, forward gamma 12, front-end CSC 8), the
+   gamut table (VEBOX_GAMUT_STATE, 38 dwords) and the vertex table (512 entries).
+3. VEBOX_STATE (12 dwords): DW1 = DI output frames << 8 (0 both, 1 previous only, 2 current only) | 4:4:4-to-4:2:2 method << 7
+   (1 averages) | 4:2:2-to-4:2:0 method << 6 | first frame << 5 (no valid previous frame) | DI enable << 4 | DN enable << 3 | IECP
+   enable << 2 | gamut compression << 1 | gamut expansion; DW2-3, DW4-5, DW6-7, DW8-9 = the DN/DI, IECP, gamut and vertex tables
+   (4 KiB-aligned 48-bit addresses); DW10-11 = capture-pipe state (0).
+4. VEBOX_SURFACE_STATE for the input (DW1 bit 0 = 0) and for the output (bit 0 = 1): DW2 = (height - 1) << 18 | (width - 1) << 4;
+   DW3 = format << 28 | interleaved chroma << 27 | (pitch - 1) << 3 | half-pitch chroma << 2 | tiled << 1 | Y tile walk; DW4-5 =
+   the Y offsets of the Cb and Cr planes. vaapi sends 6 dwords; the media driver defines 7, the last one 0. The length field makes
+   either form valid as long as it matches.
+5. VEB_DI_IECP (20 dwords): DW1 = (width rounded up to 64, but not beyond the surface) - 1; then eight 64-bit addresses: current
+   input, previous input, STMM input, STMM output, denoised output, current output, previous output, statistics output; DW18-19 = 0.
+6. MI_FLUSH_DW.
+
+The statistics surface holds 288 dwords per frame for each slice the VEBOX processes, two blocks on Broadwell. Within it, the film
+mode detection data starts at byte 0x400, the global noise estimate at 0x42c and the skin-tone data at 0x444 (Intel Media Driver
+`vphal_render_vebox_g8_base.h`). The denoise filter uses the global noise estimate of the previous frame, so the statistics buffer
+must persist between frames. Deinterlacing needs the previous input and the STMM history, which the driver carries from one frame to
+the next.
+
+### 13.7 Blitter (BCS)
+
+The blitter does 2D copies and fills with raster operations: the XY_* command family. genxml does not describe these commands for
+Gen8 (its definitions stop at Gen5), and Mesa performs Gen8 copies on the render engine. Facts below are from xf86-video-intel
+(`src/sna/sna_reg.h`, `sna_blt.c`, `kgem.c`, the Gen8 paths) and the Broadwell PRM Volume 10 "Blitter".
+
+Rules (PRM): only the XY_ commands are supported on Broadwell; the linear-address forms COLOR_BLT and SRC_COPY_BLT are not
+supported. X1 and Y1 are inclusive and X2 and Y2 exclusive. Only destination coordinates may be negative. Untiled pitches are in
+bytes and must be dword multiples. A tiled surface's pitch is given in dwords. A copy within one surface must not rely on an
+overlap direction: the engine picks the direction itself from the base addresses and coordinates. XY_SETUP_BLT, XY_SETUP_CLIP_BLT
+and XY_SETUP_MONO_PATTERN_SL_BLT load shared state used by XY_PIXEL_BLT, XY_SCANLINES_BLT and XY_TEXT_(IMMEDIATE_)BLT, so a context
+that uses those must not be interleaved with another.
+
+Header: command type 2 in bits 31:29, opcode in bits 28:22, length (total dwords - 2) in the low bits. DW0 flags: bit 21 write
+alpha, bit 20 write RGB (set both for 32-bit), bit 15 source tiled, bit 11 destination tiled.
+
+| Command | Opcode | DW0 without length | Gen8 length |
+|---|---|---|---|
+| XY_SETUP_BLT | 0x01 | 0x40400000 | 10 |
+| XY_SETUP_CLIP_BLT | 0x03 | 0x40c00000 | 3 |
+| XY_SETUP_MONO_PATTERN_SL_BLT | 0x11 | 0x44400000 | 10 |
+| XY_PIXEL_BLT | 0x24 | 0x49000000 | 2 |
+| XY_SCANLINES_BLT | 0x25 | 0x49400000 | 3 |
+| XY_TEXT_IMMEDIATE_BLT | 0x31 | 0x4c400000 | 3 + data |
+| XY_COLOR_BLT | 0x50 | 0x54000000 | 7 |
+| XY_PAT_BLT | 0x51 | 0x54400000 | 8 |
+| XY_MONO_PAT_BLT | 0x52 | 0x54800000 | 10 |
+| XY_SRC_COPY_BLT | 0x53 | 0x54c00000 | 10 |
+| XY_MONO_SRC_COPY_BLT | 0x54 | 0x55000000 | 10 |
+| XY_FULL_MONO_PATTERN_BLT | 0x57 | 0x55c00000 | 14 |
+| XY_FULL_MONO_PATTERN_MONO_SRC_BLT | 0x58 | 0x56000000 | 14 |
+| XY_MONO_SRC_COPY_IMMEDIATE_BLT | 0x71 | 0x5c400000 | 8 + data |
+| XY_PAT_BLT_IMMEDIATE | 0x72 | 0x5c800000 | 6 + pattern data (igt) |
+
+The lengths are the ones SNA emits on Gen8 (`kgem->gen >= 0100` branches). Each is one dword longer per address than the Gen5
+layout in [Gen4Gen5.Commands.md](Gen4Gen5.Commands.md), because every address is 64 bits. Commands without an address
+(XY_SETUP_CLIP_BLT, XY_PIXEL_BLT, XY_SCANLINES_BLT, XY_TEXT_IMMEDIATE_BLT) keep their old length. SNA never emits
+XY_PAT_BLT_IMMEDIATE; igt-gpu-tools (`lib/igt_draw.c`, its 64-bit-pixel fill path) does, with a length field of 4 + pattern dwords
+on Gen8 and later (3 + pattern dwords before): DW1 BR13, DW2 y1 << 16 | x1, DW3 y2 << 16 | x2, DW4-5 destination address, then the
+8 x 8 pattern, 64 dwords at 32 bits per pixel. igt surrounds it with the same BCS_SWCTRL load as SNA when the surface is
+Y-tiled.
+
+BR13 (DW1 of most commands): bits 25:24 colour depth (0 8-bit, 1 RGB565, 2 ARGB1555, 3 32-bit), bits 23:16 raster operation,
+bits 15:0 destination pitch (signed, at most 32767). Bit 31 selects a solid pattern: SNA sets it in the BR13 of
+XY_SETUP_MONO_PATTERN_SL_BLT for solid fills. In XY_SETUP_BLT it sets bit 30 (clipping enabled) and bit 29 (mono source
+transparency) instead (`sna_accel.c`; the bit names are the Gen5 ones in [Gen4Gen5.Commands.md](Gen4Gen5.Commands.md)). The raster operation is the standard ternary ROP code: 0xcc copies the source,
+0xf0 fills with the pattern or colour, 0x55 inverts the destination, 0x00 writes black and 0xff writes white (SNA's `copy_ROP` and
+`fill_ROP` tables map the X11 operations to these).
+
+Layouts used by SNA on Gen8:
+
+- XY_COLOR_BLT (7 dwords): DW1 BR13; DW2 y1 << 16 | x1; DW3 y2 << 16 | x2; DW4-5 destination address; DW6 the colour.
+- XY_SRC_COPY_BLT (10 dwords): DW1 BR13; DW2 destination y1 << 16 | x1; DW3 destination y2 << 16 | x2; DW4-5 destination address;
+  DW6 source y << 16 | x; DW7 source pitch; DW8-9 source address.
+- XY_SETUP_MONO_PATTERN_SL_BLT (10 dwords): DW1 BR13 with bit 31; DW2-3 the clip rectangle (0 when unused); DW4-5 destination
+  address; DW6 background colour; DW7 foreground colour; DW8-9 pattern data.
+- XY_SETUP_BLT (10 dwords): as above with the clip rectangle and, in DW8-9, the pattern base address; then XY_SCANLINES_BLT (DW1 y1
+  << 16 | x1, DW2 y2 << 16 | x2) fills rectangles with that state.
+
+Y-tiled surfaces: the XY commands' tiled bits mean X-tiling unless BCS_SWCTRL (0x22200) says otherwise. Bit 0 makes the source
+Y-tiled and bit 1 the destination; bits 17:16 are their write masks. SNA sets it with MI_LOAD_REGISTER_IMM in the batch, preceded by
+MI_FLUSH_DW unless it is the first command of the batch, and sets it back to 0 at the end of every batch so the next user starts from X-tiling. The register lies in the 0x22xx
+range, which the PRM allows a non-privileged batch to load. XY_FAST_COPY_BLT does not exist before Gen9.
 
 ## 14. Interrupts
 
@@ -1665,8 +2084,14 @@ Engine or full reset sequence:
 8. Re-run step 7 of section 7 for a full reset (workarounds, PAT, clock gating), re-enable execlists on each engine (section 10.2),
    and resubmit.
 
-A full reset loses all engine state not held in context images, the PAT and the global chicken registers, but not GGTT entries.
-Display is unaffected by a GT reset on Gen8.
+A full reset loses all engine state not held in context images, the PAT and the global chicken registers.
+
+- Display: a GT reset does not disturb the display on Gen8. The kernel marks only some Gen2 to Gen4 parts as having a reset that
+  clobbers the display (the `gpu_reset_clobbers_display` device flag in `i915_pci.c`, never set for G45 or anything later). Only
+  for those does `intel_reset.c` save and restore the display around the reset. Broadwell and Cherryview do not have the flag.
+- GGTT entries: Linux does not rewrite the GGTT after a reset. Its reset path restores only the fence registers, which Gen8 does
+  not use. So the driver assumes the entries survive. No source states this as a hardware property, so it is listed under "Needs
+  a hardware test" in section 19. A driver that rewrites its GGTT after every full reset does not depend on it.
 
 Fault reporting: when RING_FAULT (0x4094) bit 0 is set, a page fault happened. The address is
 `(FAULT_TLB_DATA1 & 0xf) << 44 | FAULT_TLB_DATA0 << 12`; FAULT_TLB_DATA1 bit 4 says GGTT (1) or PPGTT (0); RING_FAULT bits 16:12 give
@@ -1787,10 +2212,170 @@ on in particular:
 | Reset reporting | per-context counts of batches active and pending during a reset |
 | Topology | slice/subslice/EU masks from the fuses of section 5.9; eDRAM and LLC presence; timestamp frequency 12500000 Hz |
 | Register reads | a small allowlist of registers readable through an ioctl (the render timestamp) |
-| Performance | OA counters exist on Gen8 but are not covered here |
+| Performance | the i915 perf stream: one OA stream at a time, opened with a metric set ID, report format, timer exponent and optional context filter; reports are read from a file descriptor (section 17.1) |
 | Coherency | "has LLC" is true on Broadwell and false on Cherryview: on Cherryview user space must expect CPU cache flushes on map/unmap of buffers and prefers write-combined mappings |
 
 Revision identification for user space: the PCI revision ID. No revision-specific workaround for Gen8 remains in either tree.
+
+### 17.1 OA performance counters
+
+The Observation Architecture (OA) unit samples the GT's counters into a ring buffer in memory, periodically or on request, and
+writes each sample as a fixed-format report. Sources: Linux `i915_perf.c` and `i915_perf_oa_regs.h`, Mesa `src/intel/perf/`, and
+the Broadwell PRM Volume 14 "Observability" for the report format and the meaning of the counters. The metric sets (which signals
+feed the counters, and the formulas for the metrics) are in [Gen8Broadwell.OaMetrics.md](Gen8Broadwell.OaMetrics.md).
+
+Counters (PRM Volume 14):
+
+| Counters | Width | What they count |
+|---|---|---|
+| A0 | 40 bit | render engine busy (not counting context switches, MI_WAIT_FOR_EVENT, semaphore waits, or time when only other engines are busy) |
+| A1-A6 | 40 bit | VS, HS, DS, GPGPU, GS and PS threads dispatched |
+| A7-A20 | 40 bit | the 14 aggregated flexible EU counters, programmed by EU_PERF_CNT_CTL0 to 6 |
+| A21-A27 | 40 bit | 2x2 blocks rasterised, failing early tests (fast, slow), failing late tests, written, blended and written (A24 is not listed) |
+| A28, A29 | 40 bit | sampler 2x2 texel requests, sampler L1 misses |
+| A30, A31 | 40 bit | SLM reads, SLM writes |
+| A32-A35 | 32 bit | other shader memory accesses, (A33 not listed), atomic accesses, barrier messages |
+| B0-B7 | 32 bit | custom events: Boolean combinations of signals selected by the start/report trigger and CEC registers |
+| C0-C7 | 32 bit | NOA counters: signals routed through the mux (0x9888) |
+
+The 40-bit counters are readable as MMIO at 0x2800 + 8n (low dword) and 0x2804 + 8n (high byte) for A0 to A31, the 32-bit A32 to A35
+at 0x2900 + 4n, the GPU tick counter at 0x2910, B0 to B7 at 0x2920 + 4n and C0 to C7 at 0x2940 + 4n (Mesa `intel_perf_regs.h`).
+Mesa reads B and C this way when it cannot take them from a report. These counters are part of the power context.
+
+Flexible EU counter control (EU_PERF_CNT_CTL, PRM Volume 14): each counter selects an increment event, a coarse filter and a fine
+filter. Increment events: 0 FPU0 active, 1 FPU1 active, 2 send pipe active, 3 FPU0 and FPU1 both active, 4 any pipe active, 5 a
+thread loaded but no pipe active, 8 an accumulator of loaded threads overflowing (thread occupancy). Coarse filters: 0 none, 1 to 6
+the thread came from VS, HS, DS, GS, PS or TS, 7 row 0, 8 row 1. Fine filters: 0 none, 1 hybrid, 2 ternary, 3 binary, 4 mov
+instructions, 5 send starts, 7 to 10 EU number 0 to 3. The PRM restricts which filters each event supports.
+
+Field positions. PRM Volume 2c, which defines them, was not available in readable form. They can be read off the complete register
+values in Mesa's `oa-bdw.xml` and `oa-chv.xml`, by decoding every FLEX value of every set and comparing it with the name of the
+counter that reads the result. Every named counter agrees with this layout, and no value sets a bit outside it:
+
+| Bits | Field |
+|---|---|
+| 31:24 | 0 in every metric set |
+| 23:12 | second counter of the register: same three fields as bits 11:0, at +12 |
+| 11:8 | fine filter of the first counter |
+| 7:4 | coarse filter of the first counter |
+| 3:0 | increment event of the first counter |
+
+EU_PERF_CNT_CTL0 (0xe458) feeds A7 (bits 11:0) and A8 (bits 23:12), CTL1 (0xe558) A9 and A10, CTL2 (0xe658) A11 and A12, CTL3
+(0xe758) A13 and A14, CTL4 (0xe45c) A15 and A16, CTL5 (0xe55c) A17 and A18, CTL6 (0xe65c) A19 and A20. Examples: Render Basic
+writes 0x00005004 to CTL0 (A7 = event 4 "EU active", A8 = event 5 "EU stall"), and Compute L3 Cache gives A13 event 0 with fine
+filter 1 ("EU FPU0 hybrid instruction"). The widths of 4 bits are the smallest that hold the documented encodings; whether any field
+is wider is not visible in the data (section 19).
+
+Registers:
+
+| Offset | Register | Fields |
+|---|---|---|
+| 0x2b00 | OACONTROL | bits 4:2 report format (0 A12, 64 bytes; 2 A12_B8_C8, 128 bytes; 5 A32u40_A4u32_B8_C8, 256 bytes; 7 C4_B8, 64 bytes); bit 1 specific-context filter; bit 0 counter enable |
+| 0x2b04 | OA_DEBUG | no Gen8 bits used |
+| 0x2b08 | OASTATUS | bit 17 tail pointer wrap, 16 head pointer wrap, 3 overrun, 2 counter overflow, 1 buffer overflow, 0 report lost |
+| 0x2b0c | OAHEADPTR | GGTT address of the next report software will read (bits 31:6) |
+| 0x2b10 | OATAILPTR | GGTT address after the last report written (bits 31:6, mask 0xffffffc0) |
+| 0x2b14 | OABUFFER | GGTT address of the buffer (aligned to its size) in the upper bits, size in bits 5:3 (0 128 KiB, doubling to 7 16 MiB), bit 0 GGTT |
+| 0x23b4 | OABUFFER_UDW | upper address bits (0) |
+| 0x2360 | OACTXCONTROL | bits 7:2 timer exponent, bit 1 timer enable, bit 0 counter resume; per context: the render image holds its LRI register dword at 0x120 and the value at 0x121 (section 10.5) |
+| 0x2364 | OACTXID | context ID compared by the specific-context filter |
+| 0x9840 | GDT_CHICKEN_BITS | bit 7 NOA enable |
+| 0x9888 | NOA_WRITE | mux programming port |
+| 0x2710-0x272c, 0x2740-0x275c, 0x2770-0x27ac | OASTARTTRIG1-8, OAREPORTTRIG1-8, CEC0-0 to CEC7-1 | B-counter logic |
+| 0xe458, 0xe558, 0xe658, 0xe758, 0xe45c, 0xe55c, 0xe65c | EU_PERF_CNT_CTL0-6 | flexible EU counters; per context, render image register dword 0x2ce + 2n, value dword 0x2cf + 2n |
+| 0x91b8, 0x91c0 | PERF_CNT_1, PERF_CNT_2 | 44-bit programmable counters, read as 64 bits |
+
+Bit 28 of the GT bank-3 interrupt registers (PRM: "buffer half full") fires when timer reports cross half of the buffer. Linux does
+not use it: it polls the tail with a timer at 200 Hz.
+
+Enabling, as i915 does it:
+
+1. Take a forcewake reference and an engine power reference for the whole session, so RC6 does not run while OA is on (the mux
+   state is not saved in the power context).
+2. Allocate the buffer (i915 uses 16 MiB), pin it in the GGTT aligned to its size, map it write-back with LLC coherency.
+3. Write OACTXCONTROL and the seven EU_PERF_CNT_CTL values into every render context image, and into the running context through
+   MI_LOAD_REGISTER_IMM. OACTXCONTROL = exponent << 2 | timer enable << 1 | 1. This must happen before the mux is programmed, so
+   that every slice and subslice is powered.
+4. Write the metric set's NOA, OA and FLEX registers ([Gen8Broadwell.OaMetrics.md](Gen8Broadwell.OaMetrics.md)) from a batch of
+   MI_LOAD_REGISTER_IMM, followed by a delay so the mux settles (i915 builds a small wait batch from the timestamp register).
+5. Initialise the buffer, in this order: OASTATUS = 0; OAHEADPTR = buffer address; OABUFFER_UDW = 0; OABUFFER = address | size code
+   | 1 (this write must come after the head and before the tail); OATAILPTR = buffer address; then clear the buffer to zero.
+6. OACONTROL = format << 2 | 1. i915 does not use the context filter. It keeps all reports and filters them by context ID itself.
+
+The timer period is 2^(exponent + 1) timestamp ticks of 80 ns (exponent 0 to 31): exponent 0 is 160 ns, exponent 16 about 10.5 ms.
+
+Reading:
+
+1. Read OATAILPTR. The hardware may advance the tail before the report is fully in memory. Step back over reports whose report ID
+   and timestamp dwords are still zero, and treat the remainder as not yet written.
+2. Process the reports from head to tail (each the size of the format). Set the report ID and timestamp dwords of each consumed
+   report to zero so the check in step 1 works on the next pass.
+3. Write OAHEADPTR = buffer address + new head.
+4. On OASTATUS bit 1 (buffer overflow): disable and re-enable OA, which reinitialises the buffer. On bit 0 (report lost): rewrite
+   OASTATUS with bits 0 and 2 cleared and the wrap bits 16 and 17 set (Linux sets the two wrap bits in this write on Gen8 to
+   Gen11 and on no later generation).
+
+Disabling: OACONTROL = 0, wait up to 50 ms for bit 0 to read 0, clear OACTXCONTROL and the flexible counters in the context
+images, and clear bit 7 of GDT_CHICKEN_BITS.
+
+Report layout (PRM Volume 14; Mesa `intel_perf.c`). Dword 0 is the report ID: bit 25 render context valid, bits 24:19 reason (bit 19
+timer, 20 internal trigger 1, 21 internal trigger 2, 22 render context switch, 23 counters stopping (GO 1 to 0)), bit 18 start
+trigger event, bit 17 threshold enable, bit 16 timer enabled. Dword 1 is the timestamp (80 ns ticks, low 32 bits). Dword 2 is the
+context ID: in execlist mode, the context ID from the upper dword of the running context's descriptor (21 bits used on Gen8, section
+10.3). i915 gives the context it watches the ID 0x1fffff and compares the low 21 bits of this dword. Dword 3 is the GPU tick count. Then:
+
+| Format | Dwords 4 onwards |
+|---|---|
+| 0, A12 (64 bytes) | A7 to A18, low dwords |
+| 2, A12_B8_C8 (128 bytes) | A7 to A18 low dwords (4-15), B0-B7 (16-23), C0-C7 (24-31) |
+| 5, A32u40_A4u32_B8_C8 (256 bytes) | A0 to A31 low dwords (4-35), A32 to A35 (36-39), the high bytes of A0 to A31 as 32 bytes from byte offset 160 (dwords 40-47), B0-B7 (48-55), C0-C7 (56-63) |
+| 7, C4_B8 (64 bytes) | C0-C3 (4-7), B0-B7 (8-15) |
+
+A 40-bit counter's value is its low dword plus its high byte << 32. Differences between two reports must be taken modulo 2^40, and
+modulo 2^32 for the 32-bit counters. Mesa and i915 use format 5 on Gen8.
+
+### 17.2 Running as a guest under GVT-g
+
+Broadwell (and later, until Gen11) can be shared between virtual machines by GVT-g, a host driver that gives each guest a mediated
+virtual GPU. A guest driver needs to know this because some hardware features behave differently. Sources: Linux `i915_pvinfo.h`,
+`i915_vgpu.c`, `gvt/vgpu.c`, `gvt/handlers.c`.
+
+Detection: read 64 bits at BAR0 + 0x78000 (the PVINFO page, 4 KiB). The value 0x4776544776544776 ("vGTvGTvG") means GVT-g; then the
+16-bit major version at +0x08 must be at least 1.
+
+PVINFO layout (offsets from 0x78000):
+
+| Offset | Field |
+|---|---|
+| 0x00 | magic (64 bit) |
+| 0x08, 0x0a | version major (16 bit), minor (16 bit). The host writes 1.0 |
+| 0x0c | vGPU ID |
+| 0x10 | capabilities: bit 2 full PPGTT, bit 3 status-page (HWSP) emulation, bit 4 huge GTT pages |
+| 0x40, 0x44 | mappable GGTT range given to this guest: base, size |
+| 0x48, 0x4c | non-mappable GGTT range: base, size |
+| 0x50 | number of fence registers given to this guest |
+| 0x804 | display_ready: the guest writes 1 when it has taken over the display |
+| 0x818 | g2v_notify: writing a message number here sends it to the host |
+| 0x830, 0x834 | cursor hot-spot x, y (the host initialises them to 0xffffffff) |
+| 0x838 + 8n | pdp[n].lo, pdp[n].hi, n = 0..3: page-table roots for the notification messages |
+| 0x858, 0x85c | execlist context descriptor, low and high |
+
+Notifications written to g2v_notify: 2 3-level PPGTT created, 3 destroyed, 4 4-level PPGTT created, 5 destroyed, 6 execlist context
+created, 7 destroyed. Before sending a PPGTT message, the guest writes the roots into pdp[]: the PML4 address into pdp[0] for a
+4-level table, or the four page-directory addresses for a 3-level table. Linux holds a lock across the writes and the notification
+and marks a table it has announced as never freeable until it sends the destroy message.
+
+What a guest driver changes:
+
+1. Refuse to run if the full-PPGTT capability is missing, and if HWSP emulation is missing (Linux reads the context status
+   buffer only from the status page, and older hosts emulated only the MMIO copy).
+2. Without the huge-GTT capability, use only 4 KiB GTT pages.
+3. Use only its share of the GGTT: reserve ("balloon") everything outside the mappable and non-mappable ranges in the PVINFO, and
+   check that the ranges lie inside the real aperture and GGTT.
+4. Do not use stolen memory, and do not enable RC6. Do not use forcewake: register access is plain MMIO that the host traps.
+5. Do not use semaphores, preemption or timeslicing (Linux enables none of them on a vGPU).
+6. Announce each PPGTT when it is created and destroyed, as above.
+7. Write display_ready = 1 once the display is initialised.
 
 ## 18. Implementation checklist
 
@@ -1821,42 +2406,58 @@ Revision identification for user space: the PCI revision ID. No revision-specifi
 12. **User-mode state.** L3 configuration, STATE_BASE_ADDRESS, PIPE_CONTROL rule checker (assert every rule of section 11.4 when
     building the command), URB allocation, then the draw path of the Gen7 document with the Gen8 packet changes of section 11.1.
 13. **Suspend/resume** and repeated full resets under load.
+14. **Blitter.** XY_COLOR_BLT and XY_SRC_COPY_BLT on BCS, linear and X-tiled, then Y-tiled through BCS_SWCTRL. Test: compare with a
+    CPU copy, including copies within one surface in both directions.
+15. **Video decode.** An MPEG-2 I-frame first (fewest buffers), then an AVC stream with B-frames, on VCS0 and (GT3) VCS1. Test:
+    the output matches a software decoder's, and MFD_ERROR_STATUS (0x12800) reads 0 after each picture.
+16. **VEBOX.** Denoise and deinterlace of a known interlaced clip. Test: the statistics surface is written and the output is stable
+    between runs.
+17. **OA.** Program the Render Basic set, run timer reports at exponent 16, and compare A0 (busy) with the CTX_TIMESTAMP of a
+    busy-loop batch.
 
 ## 19. Open gaps
 
-Not covered:
+Scope (not gaps): the full 3D draw path shared with Gen7 (dispatch ABI, binding tables, payload layouts, format tables) and the
+format rules for multisample control surfaces and fast clears are in [Gen7IvyBridgeHaswell.md](Gen7IvyBridgeHaswell.md) ("Fast
+colour clear and multisample control surfaces (MCS)"); this document gives only the Gen8 differences. Display programming is in
+[DisplayLegacy.md](DisplayLegacy.md) (section 12 lists the interrupt bits and the Punit functions). The reference user-mode
+drivers were read for hardware facts only. API policy in them (descriptor layout, pipeline caching, resolve tracking) is left out.
 
-- The display engine (see [DisplayLegacy.md](DisplayLegacy.md)); display interrupt bits are only named.
-- Video: the MFX command tables are listed in the companion, but not how to sequence them, the scratch buffer sizes, or any VECS
-  command. No reference driver for them is in the two source trees.
-- Blitter (XY_*) command encodings for Gen8: not in genxml.
-- The OA performance counter unit and the perf interface.
-- The full 3D draw path shared with Gen7 (dispatch ABI, binding tables, payload layouts, format tables) is in the Gen7 document; this
-  document only gives the Gen8 differences.
-- GVT-g (mediated pass-through) hooks that exist on Broadwell.
-- The reference user-mode drivers were read for what they do differently on Gen8 (iris for Broadwell in full; crocus and hasvk through
-  their Gen8-only code paths). Vulkan- or GL-specific policy in them (descriptor layout, pipeline caching, resolve tracking) is not
-  hardware fact and is left out.
-- Cherryview Punit functions other than GPU frequency (display power wells, DSP frequency, thermal).
-- The format-dependent rules for multisample control surfaces (MCS) and the full fast-clear/resolve state machine, which Gen8 shares
-  with Gen7: see [Gen7IvyBridgeHaswell.md](Gen7IvyBridgeHaswell.md).
+Remaining gaps, classified. None blocks a driver: the first group is detail a driver does not need, the second needs a run on the
+hardware to confirm what the sources already document.
 
-Marked unverified in the text:
+Not needed by a driver (hardware detail that working drivers never program):
 
-- The name of the golden-state command 0x791b (not present in genxml).
-- The Gen8 lengths of the blitter XY_* commands (section 13).
-- Bits 5 to 14 of a context status event and the execlist status register layout come from the kernel's virtualisation model of
-  Broadwell, not from code that drives real hardware.
-- Cherryview compute thread limit on parts with 8 EUs per subslice (Mesa assumes 6).
-- The reset-survival statement for GGTT entries and "display is unaffected by a GT reset" are taken from the driver's behaviour (it
-  does not rewrite the GGTT or touch display after a GT reset), not from a hardware statement.
+- **MFX_PIPE_MODE_SELECT DW2 non-zero values.** The Intel Media Driver's generated Gen8 layout names bit 3 VDS ILDB calculation,
+  bit 6 slice-level clock gating, bit 10 MPC 8x8 prefetch disable, bit 14 VC-1 720i odd-height handling, bit 24 MVC field
+  reference-list logic, bit 27 SVC TLB dummy-fetch disable and bit 28 SVC 8x8 MV replication
+  ([Gen8Broadwell.VideoCommands.md](Gen8Broadwell.VideoCommands.md)). vaapi's comments name bits 4:2 as "terminate on" three kinds of AVC error;
+  the two layouts disagree. Both drivers write 0 on Gen8 (the media driver only sets bit 14 from Gen9), so DW2 = 0 is what a driver uses.
+  What a non-zero value does would need PRM Volume 2a.
+- **EU_PERF_CNT_CTL field widths beyond the values used.** The positions in section 17.1 are derived from every metric-set value;
+  whether a field is wider than 4 bits, and what bits 31:24 do, only PRM Volume 2c says (not readable here). Every metric set
+  writes values inside the derived fields, so a driver that programs those sets needs nothing more.
 
-Things stated from the sources but worth re-checking on hardware before relying on them:
+Needs a hardware test (the sources document these, but they disagree or give only driver behaviour):
 
-- EXECLIST_STATUS bit meanings other than "context ID in the upper dword": the kernel only uses them for diagnostics.
-- The Gen8 preemption statement: hardware behaviour when a second ELSP write arrives while a list runs is described from the
-  driver's rules (it never preempts on Gen8), not from experiments.
-- The context image offsets of MI_MODE (0x58), BB_OFFSET (0xc4) and CS_GPR0 (0xd8) in the render image: the kernel computes some of
-  these by scanning the default image at run time; a new driver should do the same (search page 1 for the register address) instead of
-  trusting constants.
-- Nothing in this document has been run on real Broadwell or Cherryview hardware.
+1. **Context status buffer write pointer in the status page.** The PRM puts it in the low byte of quadword 7 (dword 0x1e); Linux
+   reads dword 0x1f. Experiment: enable execlists on BCS, submit two contexts, and dump status-page dwords 0x10 to 0x1f after each
+   context-switch interrupt. The dword that changes with CONTEXT_STATUS_PTR bits 2:0 is the right one. Until then, follow Linux, or
+   read CONTEXT_STATUS_PTR.
+2. **EXECLIST_STATUS fields other than bits 15:14 and the context ID.** The layout is the GVT-g model (`gvt/execlist.h`); PRM
+   Volume 2c has the real table. Experiment: read EXECLIST_STATUS_LO while one context runs (expect bit 0 and the active bits to
+   follow the running element), after a second ELSP write (expect bit 2 "queue full" until it is taken), and when idle.
+3. **GGTT contents across a full reset.** Linux assumes the entries survive. Experiment: write a known PTE at BAR0 + 0x800000 + 8n,
+   reset the GT through GDRST bit 0, and read the entry back, together with a read through the aperture of the page it maps.
+4. **Preemption on ELSP write.** The PRM says a new submission preempts at the next arbitration point. Linux never relies on this
+   on Gen8. Experiment: run a batch that spins on MI_ARB_CHECK with arbitration enabled, submit a second pair, and check for a
+   "preempted" event (bit 1) in the context status buffer and the saved RING_HEAD of the first context.
+5. **Cherryview compute threads with 8 EUs per subslice.** mesa-amber uses 56, mainline 42. Experiment: dispatch a compute walker
+   with 56 threads per subslice on a 16-EU part and check that every thread runs (each writes its thread ID) without a hang.
+6. **VEBOX_SURFACE_STATE length.** vaapi sends 6 dwords and the media driver 7 (its DW6 is reserved). Both work for their users.
+   Check that the 7th dword is ignored when the length field says 7.
+7. **The blitter lengths and BCS_SWCTRL.** They come from SNA and igt-gpu-tools, which ran on this hardware, but nothing in this
+   project has. Run checklist item 14, and XY_PAT_BLT_IMMEDIATE with a 64-dword pattern.
+8. **EU_PERF_CNT_CTL derived positions.** Program one event by hand (for example 0x004 in bits 11:0 of 0xe458, "EU active" on A7)
+   and compare A7 with the Render Basic set's value for the same workload.
+9. Nothing in this document has been run on real Broadwell or Cherryview hardware. Every checklist item in section 18 is a test.

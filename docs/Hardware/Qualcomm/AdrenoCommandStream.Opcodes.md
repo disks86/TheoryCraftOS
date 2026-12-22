@@ -35,7 +35,7 @@ short summary; the main document describes the important packets in full, and th
 | 0x1c | CP_PREEMPT_ENABLE | A5XX | - | A5xx: enable or disable preemption. |
 | 0x1c | CP_YIELD_ENABLE | A5XX | - | A5xx: enable yield (preemption point) in the ring. |
 | 0x1d | CP_SKIP_IB2_ENABLE_GLOBAL | A5XX- | - | Enable skipping of IB2s/draws that the visibility stream marks as empty (global bit). |
-| 0x1e | CP_PREEMPT_TOKEN | A5XX | - | A5xx: preemption token. |
+| 0x1e | CP_PREEMPT_TOKEN | A5XX | - | A5xx: preemption token. Payload: main document 10.11. |
 | 0x1f | CP_RESET_CONTEXT_STATE | A7XX- | [CP_RESET_CONTEXT_STATE](AdrenoCommandStream.Packets.md#cp_reset_context_state) | A7xx+: reset on-chip timestamps, the resource table and BV/BR counters. |
 | 0x1f | IN_SUBBLK_PREFETCH | A2XX | - | A2xx internal: sub-block prefetch. |
 | 0x20 | IN_INSTR_PREFETCH | A2XX | - | A2xx internal: instruction prefetch. |
@@ -55,7 +55,7 @@ short summary; the main document describes the important packets in full, and th
 | 0x2c | CP_BLIT | A5XX- | [CP_BLIT](AdrenoCommandStream.Packets.md#cp_blit) | A5xx+: 2D blit engine fill/copy/scale with source and destination rectangles. |
 | 0x2c | CP_IM_STORE | A2XX | - | A2xx: copy shader instruction memory to system memory. |
 | 0x2d | CP_SET_CONSTANT | A2XX | - | A2xx: load a constant/register into the chip and memory. |
-| 0x2d | CP_SET_UNK_BIN_DATA | A7XX- | - | A750+: used instead of CP_SET_BIN_DATA5_OFFSET with different values (unverified layout). |
+| 0x2d | CP_SET_UNK_BIN_DATA | A7XX- | - | A750+: seen in place of CP_SET_BIN_DATA5_OFFSET with different values (database note); layout unknown, no driver emits it (main document, Open gaps). |
 | 0x2e | CP_LOAD_CONSTANT_CONTEXT | A2XX | - | A2xx: load constants from memory. |
 | 0x2e | CP_SET_BIN_DATA5_OFFSET | A6XX- | [CP_SET_BIN_DATA5_OFFSET](AdrenoCommandStream.Packets.md#cp_set_bin_data5_offset) | A6xx+: CP_SET_BIN_DATA5 with offsets relative to the VSC base registers/pseudo registers. |
 | 0x2f | CP_SET_BIN_DATA | A2XX-A4XX | [CP_SET_BIN_DATA](AdrenoCommandStream.Packets.md#cp_set_bin_data) | A2xx-A4xx: set the visibility-stream data address and size address for the current bin. |
@@ -75,9 +75,9 @@ short summary; the main document describes the important packets in full, and th
 | 0x37 | CP_INDIRECT_BUFFER_PFD | all | [CP_INDIRECT_BUFFER](AdrenoCommandStream.Packets.md#cp_indirect_buffer) | Indirect buffer call with pipelined (prefetch-disabled) start; used from the ring on A2xx-A4xx. |
 | 0x38 | CP_DRAW_INDX_OFFSET | all | [CP_DRAW_INDX_OFFSET](AdrenoCommandStream.Packets.md#cp_draw_indx_offset) | A4xx+ main draw: initiator, instances, index count, first index, index buffer address and size. |
 | 0x39 | CP_REG_TEST | A5XX- | [CP_REG_TEST](AdrenoCommandStream.Packets.md#cp_reg_test) | A5xx+: test one bit of a register and set a predicate bit used by CP_COND_REG_EXEC. |
-| 0x3a | CP_CCHE_INVALIDATE | A7XX- | - | A740+: invalidate the CCHE cache. |
+| 0x3a | CP_CCHE_INVALIDATE | A7XX- | - | A740+: invalidate the CCHE cache. Payload: main document 10.11. |
 | 0x3a | CP_COND_INDIRECT_BUFFER_PFE | A3XX-A5XX | [CP_INDIRECT_BUFFER](AdrenoCommandStream.Packets.md#cp_indirect_buffer) | Call an IB if a flag is set (prefetch enabled). |
-| 0x3b | CP_INVALIDATE_STATE | all | - | Selectively invalidate state pointers. |
+| 0x3b | CP_INVALIDATE_STATE | all | - | Selectively invalidate state pointers. Payload: main document 10.11. |
 | 0x3c | CP_WAIT_REG_MEM | all | [CP_WAIT_REG_MEM](AdrenoCommandStream.Packets.md#cp_wait_reg_mem) | Poll a register, memory word or scratch until a masked compare is true; busy-loops DELAY_LOOP_CYCLES between tries. |
 | 0x3d | CP_MEM_WRITE | all | [CP_MEM_WRITE](AdrenoCommandStream.Packets.md#cp_mem_write) | Write the following payload dwords to memory at the given address. |
 | 0x3e | CP_REG_TO_MEM | all | [CP_REG_TO_MEM](AdrenoCommandStream.Packets.md#cp_reg_to_mem) | Copy one or more registers (optionally as one 64-bit atomic read, optionally accumulating) to memory. |
@@ -122,14 +122,14 @@ short summary; the main document describes the important packets in full, and th
 | 0x57 | IN_INCR_UPDT_INSTR | A2XX | - | A2xx internal: incremental instruction update. |
 | 0x58 | CP_EVENT_WRITE_SHD | A2XX | - | A2xx: generate a VS/PS done event. |
 | 0x58 | CP_MEMORY_MAP_UPDATE | A8XX- | - | A8xx: memory map update. |
-| 0x59 | CP_BARRIER | A8XX- | - | A8xx: barrier. |
+| 0x59 | CP_BARRIER | A8XX- | - | A8xx: barrier. Payload: main document 10.11. |
 | 0x59 | CP_EVENT_WRITE_CFL | A2XX | - | A2xx: generate a cache-flush done event. |
 | 0x5b | CP_EVENT_WRITE_ZPD | A2XX | - | A2xx: generate a Z-pass done event. |
 | 0x5c | CP_CONTEXT_REG_BUNCH | A5XX- | - | Write a list of (register, value) pairs to context registers. |
 | 0x5c | CP_WAIT_UNTIL_READ | A2XX-A4XX | - | Wait until a read completes. |
 | 0x5d | CP_NON_CONTEXT_REG_BUNCH | A7XX- | - | A7xx+: write a list of (register, value) pairs to non-context registers. |
 | 0x5d | CP_WAIT_IB_PFD_COMPLETE | A2XX-A4XX | - | Wait until base/size writes from an IB_PFD have landed (not implemented in A5xx+ firmware). |
-| 0x5e | CP_CONTEXT_UPDATE | all | - | Update the current hardware context if needed. |
+| 0x5e | CP_CONTEXT_UPDATE | all | - | Update the current hardware context if needed. Payload: main document 10.11. |
 | 0x5f | CP_SET_PROTECTED_MODE | all | - | Payload 0 disables, 1 enables register protection (privileged streams only). |
 | 0x62 | CP_WHERE_AM_I | A5XX- | - | Write the current ring read pointer to the given 64-bit address (RPTR shadow without APRIV). |
 | 0x63 | CP_SET_MODE | A6XX- | - | A6xx+: set the mode flags that select which CP_SET_DRAW_STATE groups run; 1 makes groups with the GMEM/SYSMEM masks run immediately. |
@@ -140,19 +140,19 @@ short summary; the main document describes the important packets in full, and th
 | 0x6a | CP_PREEMPT_ENABLE_LOCAL | A5XX | - | A5xx: enable/disable local preemption. |
 | 0x6b | CP_CONTEXT_SWITCH_YIELD | A5XX- | - | A5xx+: preemption point; dwords 1-2 optional address written with dword 3 on preempt; dword 4 IRQ flag. |
 | 0x6c | CP_PREEMPT_DISABLE | A6XX | - | A6xx: payload 1 disables, 0 re-enables preemption. |
-| 0x6c | CP_SCOPE_CNTL | A7XX- | [CP_SCOPE_CNTL](AdrenoCommandStream.Packets.md#cp_scope_cntl) | A7xx+: scope control (disable preemption in a scope). |
+| 0x6c | CP_SCOPE_CNTL | A7XX- | [CP_SCOPE_CNTL](AdrenoCommandStream.Packets.md#cp_scope_cntl) | A7xx+: scope control (disable preemption in a scope). Payload: main document 10.11. |
 | 0x6c | CP_SET_RENDER_MODE | A5XX | [CP_SET_RENDER_MODE](AdrenoCommandStream.Packets.md#cp_set_render_mode) | A5xx: tell the CP the render mode (bypass, binning, GMEM, 2D) and the context-save buffers. |
 | 0x6d | CP_REG_WRITE | A6XX | [CP_REG_WRITE](AdrenoCommandStream.Packets.md#cp_reg_write) | A6xx: register write with firmware tracking of selected registers (TRACKER field). |
 | 0x6e | CP_COMPUTE_CHECKPOINT | A5XX | [CP_COMPUTE_CHECKPOINT](AdrenoCommandStream.Packets.md#cp_compute_checkpoint) | A5xx: compute checkpoint for preemption. |
-| 0x6f | CP_BOOTSTRAP_UCODE | all | - | Bootstrap microcode load. |
+| 0x6f | CP_BOOTSTRAP_UCODE | all | - | Bootstrap microcode load. Payload: main document 10.11. |
 | 0x70 | CP_WAIT_TWO_REGS | A6XX | [CP_WAIT_TWO_REGS](AdrenoCommandStream.Packets.md#cp_wait_two_regs) | A6xx: wait until REG0 != 0 or REG1 != REF. |
-| 0x71 | CP_TEST_TWO_MEMS | all | - | Test two memory locations against values. |
+| 0x71 | CP_TEST_TWO_MEMS | all | - | Test two memory locations against values. Payload: main document 10.11. |
 | 0x72 | CP_REG_TO_MEM_OFFSET_REG | A6XX- | [CP_REG_TO_MEM_OFFSET_REG](AdrenoCommandStream.Packets.md#cp_reg_to_mem_offset_reg) | A6xx+: CP_REG_TO_MEM with the destination offset taken from one or two registers or scratch. |
 | 0x73 | CP_MEM_TO_MEM | A5XX- | [CP_MEM_TO_MEM](AdrenoCommandStream.Packets.md#cp_mem_to_mem) | A5xx+: dst = sum of up to N source values (each optionally negated), 32- or 64-bit. |
 | 0x74 | CP_REG_TO_MEM_OFFSET_MEM | A6XX- | [CP_REG_TO_MEM_OFFSET_MEM](AdrenoCommandStream.Packets.md#cp_reg_to_mem_offset_mem) | A6xx+: CP_REG_TO_MEM with the destination offset read from memory. |
-| 0x74 | CP_WIDE_REG_WRITE | A4XX | - | A4xx: write a register whose offset does not fit a type-0 header. |
+| 0x74 | CP_WIDE_REG_WRITE | A4XX | - | A4xx: write a register whose offset does not fit a type-0 header. Payload: main document 10.11. |
 | 0x75 | CP_MEMCPY | A6XX- | [CP_MEMCPY](AdrenoCommandStream.Packets.md#cp_memcpy) | A6xx+: copy DWORDS dwords from SRC to DST. |
-| 0x78 | CP_REG_WR_NO_CTXT | all | - | Write a register ignoring context state for context registers. |
+| 0x78 | CP_REG_WR_NO_CTXT | all | - | Write a register ignoring context state for context registers. Payload: main document 10.11. |
 | 0x7a | CP_SEND_ME_TO_AQE | A7XX- | [CP_SEND_ME_TO_AQE](AdrenoCommandStream.Packets.md#cp_send_me_to_aqe) | A7xx+: forward the packet to the AQE (ray tracing / mesh dispatch). |
 | 0x7c | CP_SET_MVIZ_DATA | A7XX- | [CP_SET_MVIZ_DATA](AdrenoCommandStream.Packets.md#cp_set_mviz_data) | A7xx+: internal packet from AQE setting the mesh visibility buffer. |
 | 0x7f | CP_FIXED_STRIDE_DRAW_TABLE | A7XX- | [CP_FIXED_STRIDE_DRAW_TABLE](AdrenoCommandStream.Packets.md#cp_fixed_stride_draw_table) | A7xx+: run an array of fixed-stride single-draw command buffers, skipping invisible ones. |

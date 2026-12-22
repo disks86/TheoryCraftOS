@@ -4,6 +4,11 @@ This file lists every instruction form that Mesa's nv50 code generator writes fo
 NAK does not support Tesla. Instruction framing, operand files and the flow-control stack are described in
 [ShaderIsa.md](ShaderIsa.md#61-nv50-tesla-encoding).
 
+Codegen emitters change a few bits after writing them (for example the source-1 negate flip of a subtraction); those
+adjustments are listed in [ShaderIsa.md](ShaderIsa.md#67-codegen-adjustments-applied-after-a-field-is-encoded) section 6.7
+and apply on top of the codegen rows below.
+Encodings that codegen does not emit are in [ShaderIsa.Nv50Envydis.md](ShaderIsa.Nv50Envydis.md).
+
 Notation of the codegen tables. These come from the older Gallium compiler (nv50_ir). Each table is one
 instruction or one shared field helper. "word 0"/"word 1" are the low and high 32-bit halves of a 64-bit instruction
 (word 2 and 3 for 128-bit Volta instructions); a bit number counts from bit 0 of word 0. Where a row says

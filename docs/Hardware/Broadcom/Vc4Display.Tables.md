@@ -107,10 +107,12 @@ YCbCr 4:2:2 output, rows 0, 1, 2 go to (`CSC_12_11`, `CSC_14_13`), (`CSC_22_21`,
 YCbCr 4:4:4 output the rows are rotated: row 1 goes to (`CSC_12_11`, `CSC_14_13`), row 2 to (`CSC_22_21`, `CSC_24_23`) and row 0 to
 (`CSC_32_31`, `CSC_34_33`).
 
-Note on `full_rgb_to_yuv_bt2020`: the limited-range variant in Linux has exactly the BT.601 limited-range values (0x082f = 0.2558,
-the BT.601 luma weight), although the description beside it gives BT.2020 weights (0.2247 0.5800 0.0507). The table below reproduces
-the values Linux programs. Correct BT.2020 limited-range values would differ (unverified which the hardware expects; nothing in the
-hardware makes this matrix special).
+Note on `full_rgb_to_yuv_bt2020`: the limited-range variant in both mainline and raspberrypi-linux `vc4_hdmi.c` has exactly the
+BT.601 limited-range values (0x082f = 0.2558, the BT.601 luma weight), although the comment beside it gives the BT.2020 weights. The
+CSC hardware is a plain 3x3 multiply-add, so the right values follow from the BT.2020 equations; the table "full_rgb_to_yuv_bt2020
+(corrected limited range)" below gives them, computed from the coefficients in the Linux comment (0.224732 0.580008 0.050729 16;
+-0.122176 -0.315324 0.4375 128; 0.4375 -0.402312 -0.035188 128) in the same S2.13 / S9.6 encoding. Both drivers program the BT.601
+values; a driver that wants correct BT.2020 limited-range YCbCr output should use the corrected rows.
 
 ### full_rgb_to_rgb
 
@@ -155,6 +157,87 @@ hardware makes this matrix special).
 | limited | 0 | 0x082f | 0x1012 | 0x031f | 0x0400 |
 | limited | 1 | 0xfb48 | 0xf6ba | 0x0e00 | 0x2000 |
 | limited | 2 | 0x0e00 | 0xf448 | 0xfdba | 0x2000 |
+
+### full_rgb_to_yuv_bt2020 (corrected limited range)
+
+Computed (round to nearest, x 8192 for the multipliers, x 64 for the offsets); not used by either Linux driver.
+
+| variant | row | c0 | c1 | c2 | offset |
+|---|---|---|---|---|---|
+| limited | 0 | 0x0731 | 0x128f | 0x01a0 | 0x0400 |
+| limited | 1 | 0xfc17 | 0xf5e9 | 0x0e00 | 0x2000 |
+| limited | 2 | 0x0e00 | 0xf320 | 0xfee0 | 0x2000 |
+
+## BCM2712 D0 HVS plane YCbCr-to-RGB converter (PI_CMP_CSC)
+
+Each set i at HVS 0x200 + 0x40 i has three rows (RED at +0x00, GREEN at +0x10, BLUE at +0x20). Each row is two words with the same
+layout as the D0 channel matrix (`DISPX_CSC` in [Vc4Display.Downstream.md](Vc4Display.Downstream.md)):
+
+- word 0 (`*0`): OFFS [28:16], a signed 13-bit offset in 12-bit pixel units; Y coefficient [15:0];
+- word 1 (`*1`): Cb coefficient [31:16], Cr coefficient [15:0];
+- coefficients are signed 16-bit with 13 fractional bits (0x2000 = 1.0; 0x2543 = 1.164, the BT.601 luma gain);
+- `*_CLAMP` (+0x08, +0x18, +0x28): HIGH [31:20], LOW [15:4], written 0xfff00000 (high 0xfff, low 0);
+- `CFG` (+0x0c): 1 = apply the offsets before the multiply. With CFG = 1 the OFFS of row 0 is the offset added to Y (-256 = -16 in
+  8-bit terms) and the OFFS of rows 1 and 2 the offsets added to Cb and Cr (-2048 = -128). This reading of OFFS as the per-input
+  offset follows from the values; the downstream comment only says the offset can be applied before or after the multiply. (The same
+  comment calls the coefficients "signed 3.12"; the values only make sense as S2.13.)
+
+raspberrypi-linux `vc4_hvs.c` programs six sets, index = range * 3 + encoding (encoding 0 BT.601, 1 BT.709, 2 BT.2020; range 0 limited,
+1 full), matching the CTL2 matrix index of a plane:
+
+| set | range | encoding | RED0 | RED1 | GREEN0 | GREEN1 | BLUE0 | BLUE1 |
+|---|---|---|---|---|---|---|---|---|
+| 0 | limited | BT.601 | 0x1f002543 | 0x00003313 | 0x18002543 | 0xf377e5fc | 0x18002543 | 0x408d0000 |
+| 1 | limited | BT.709 | 0x1f002543 | 0x0000395e | 0x18002543 | 0xf92deef2 | 0x18002543 | 0x43990000 |
+| 2 | limited | BT.2020 | 0x1f002543 | 0x000035a0 | 0x18002543 | 0xfa00eb20 | 0x18002543 | 0x44800000 |
+| 3 | full | BT.601 | 0x00002000 | 0x00002cdd | 0x18002000 | 0xf4fde926 | 0x18002000 | 0x38b40000 |
+| 4 | full | BT.709 | 0x00002000 | 0x00003265 | 0x18002000 | 0xfa01f105 | 0x18002000 | 0x3b610000 |
+| 5 | full | BT.2020 | 0x00002000 | 0x00002f30 | 0x18002000 | 0xfabcedb7 | 0x18002000 | 0x3c340000 |
+
+Mainline instead writes the same set to all eight slots (RED0 0x1f002566, RED1 0x00003994, GREEN0 0x18002566, GREEN1 0xf927eee2,
+BLUE0 0x18002566, BLUE1 0x43d80000, clamps 0xfff00000, CFG 1), with no comment saying which standard it is. Decoded in the format
+above it is Y gain 1.1687, Cr-to-R 1.7993, Cb-to-G -0.2140, Cr-to-G -0.5349, Cb-to-B 2.1201 with limited-range offsets: close to the
+BT.709 limited-range matrix (1.164, 1.793, -0.213, -0.533, 2.112) and far from BT.601 (1.164, 1.596, -0.392, -0.813, 2.017). So on D0
+mainline converts every YUV plane with this one approximately-BT.709 matrix, whatever encoding the plane asks for. The downstream sets
+are the standard matrices and are selected per plane.
+
+## Raspberry Pi kernel PPF filter kernels
+
+Packed as described in [Vc4Display.Downstream.md](Vc4Display.Downstream.md) section 4 (11 words, uploaded like the mainline kernel
+above). Computed from the coefficients in raspberrypi-linux `vc4_hvs.c` with a script.
+
+Mitchell-Netravali B = C = 1/3 at the 8 key phases. Coefficients c0..c31: 0, -1, -4, -7, -9, -9, -6, 1, 14, 36, 66, 101, 137, 171,
+200, 220, 228, 220, 200, 171, 137, 101, 66, 36, 14, 1, -6, -9, -9, -7, -4, -1.
+
+| word | value |
+|---|---|
+| 0 | 0x07f3fe00 |
+| 1 | 0x07dfeff9 |
+| 2 | 0x003803fa |
+| 3 | 0x01948424 |
+| 4 | 0x03215689 |
+| 5 | 0x0001c8dc |
+| 6 | 0x037190ab |
+| 7 | 0x0224ca42 |
+| 8 | 0x00901c01 |
+| 9 | 0x07ebeff7 |
+| 10 | 0x07e7f9ff |
+
+Nearest neighbour (linear phase; c0..c15 = 0 x8, 1 x4, 255 x4, mirrored for c16..c31):
+
+| word | value |
+|---|---|
+| 0 | 0x00000000 |
+| 1 | 0x00000000 |
+| 2 | 0x00040000 |
+| 3 | 0x00040201 |
+| 4 | 0x03fdfeff |
+| 5 | 0x0001feff |
+| 6 | 0x03fdfeff |
+| 7 | 0x00040201 |
+| 8 | 0x00040000 |
+| 9 | 0x00000000 |
+| 10 | 0x00000000 |
 
 ## BCM2711 HDMI PHY lane settings by TMDS character rate
 

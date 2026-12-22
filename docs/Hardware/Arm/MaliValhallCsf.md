@@ -43,7 +43,7 @@ the GPU variant (`core_variant`, CORE_FEATURES[7:0]), the shader-core count and 
 | v14 | Mali-G1-Ultra | (14, 0) | 14.8.0 variant 4 | new PWR_CONTROL block |
 | v14 | Mali-G1-Premium | (14, 1) | 14.8.1 variant 4 | |
 | v14 | Mali-G1-Pro | (14, 3) | 14.8.3 variants 1 and 4 | |
-| v15 | (no product name in either tree) | not supported by the kernel | genxml only | descriptors and CS ISA only |
+| v15 | Mali-G2-Ultra, G2-Premium, G2-Pro: (15, 0), (15, 1), (15, 3) in the unmerged v15 RFC (section 5.8); no name in Mesa or mainline | not supported by mainline | genxml only | descriptors and CS ISA in Mesa; register map from the RFC only |
 
 Mesa per-model constants (tile-buffer sizes in bytes; colour/depth):
 
@@ -85,8 +85,20 @@ probe with ENXIO).
 
 v15 and later use a 64-bit GPU ID (Mesa `model/pan_model.h`). The 32-bit `arch_major` field then reads 0xF, and the real fields are
 in the 64-bit value: [63:56] arch_major, [55:48] arch_minor, [47:40] arch_rev, [39:32] prod_major, [23:16] ver_major, [15:8]
-ver_minor, [7:0] ver_status. Mesa forms its product id from these for arch >= 15. The MMIO layout of the 64-bit ID on v15 is not
-given in either tree (unverified).
+ver_minor, [7:0] ver_status. Mesa forms its product id from these for arch >= 15. kbase g29p1 reads GPU_ID as one 32-bit register on
+every version it supports (v10.8 to v14.8) and has no v15 register map. The MMIO layout comes from Arm's unmerged panthor RFC series
+"drm/panthor: Add Mali v15 AM virtualization support" (Karunika Choo, LKML, 28 May 2026, patches 04 and 07, with Boris Brezillon's
+and Steven Price's reviews; not in Linux 7.4-rc7): read the 32-bit GPU_ID at 0x000; if its [31:28] equals 0xF (the "compatibility"
+value), read the 64-bit GPU_WIDE_ID at the same offset 0x000 (64-bit access) and decode it with the layout above (bits [31:24] are
+not named). The register map of v15 is in section 5.8.
+
+kbase (Arm DDK g29p1, `rockchip-linux/kernel` `include/uapi/gpu/arm/valhall/gpu/mali_kbase_gpu_id.h` and
+`drivers/gpu/arm/valhall/mali_kbase_gpuprops.c`) uses the same 32-bit field layout and forms two derived values: `arch_id = major <<
+16 | minor << 8 | rev` (used for every "from architecture x.y.z" check below) and `product_id = major << 24 | minor << 16 | rev << 8
+| prod_major`. Its product codenames, by (arch_major, prod_major): (10, 2) TODX = G710, (10, 3) TGRX = G510, (10, 4) TVAX = G310,
+(10, 7) LODX = G610, (11, 2) TTUX, (11, 3) LTUX, (12, 0) TTIX, (12, 1) LTIX, (13, 0) TKRX, (13, 1) LKRX, (14, 0) IDRX, (14, 1) TDRX,
+(14, 3) LDRX. The "T" products are the larger configurations and the "L" products the smaller ones of the same generation, which
+matches panthor's naming in the table above.
 
 ## 2. Sources
 
@@ -118,6 +130,39 @@ Mesa (`src/panfrost/`):
 - `lib/pan_props.c`, `lib/pan_desc.c`: feature-register decoding, tiler hierarchy mask selection.
 - `gallium/drivers/panfrost/pan_csf.c`: how a user-mode driver drives CSF (tiler heap setup, OOM handler, fragment and compute
   sequences, register conventions).
+
+Arm's own kernel driver (kbase, Valhall DDK release "g29p1-11eac0"), as carried in the Rockchip BSP tree
+`github.com/rockchip-linux/kernel` branch `develop-6.1`, directory `drivers/gpu/arm/valhall/` (cited as "kbase" below):
+
+- `hw_access/regmap/mali_kbase_regmap_csf_enums.h`, `mali_kbase_regmap_csf_macros.h`, `mali_kbase_regmap_csf.c`: the register map
+  of each architecture version (v10.8, v10.10, v11, v12, v14.8) and register fields.
+- `hw_access/mali_kbase_hw_access_regmap.h`, `mali_kbase_gpuprops.c`: L2_FEATURES/L2_CONFIG, AS_LOCKADDR, AS_TRANSCFG and AS_MEMATTR
+  fields, GPU_STATUS bits, GPU_FEATURES decoding (bits 2..5).
+- `csf/mali_kbase_csf_reset_gpu.c`: the register dump after a hang (the only PWR_OVERRIDE0/1 read).
+- `csf/mali_kbase_csf_registers.h`: every field of the global, CSG and CS interfaces, including the ones panthor does not use.
+- `csf/mali_kbase_csf_firmware.c`, `mali_kbase_csf_firmware_cfg.c`, `mali_kbase_csf_trace_buffer.c`, `mali_kbase_csf_firmware_log.c`,
+  `mali_kbase_csf_firmware_core_dump.c`: the firmware entry types panthor skips, global initialisation, protected-mode entry.
+- `csf/mali_kbase_csf.c`, `mali_kbase_csf_scheduler.c`, `mali_kbase_csf_protected_memory.c`: event handling, protected mode.
+- `csf/mali_kbase_csf_tiler_heap.c`, `mali_kbase_csf_heap_context_alloc.c`: heap context and chunk reclaim.
+- `hwcnt/backend/mali_kbase_hwcnt_backend_csf_if_fw.c`, `mali_kbase_hwcnt_backend_csf.c`, `hwcnt/mali_kbase_hwcnt_gpu.h`:
+  performance-counter sampling through the firmware.
+- `backend/gpu/mali_kbase_pm_driver.c`, `mali_kbase_pm_backend.c`, `mali_kbase_pm_ca.c`, `mmu/mali_kbase_mmu_hw_direct.c`,
+  `mali_kbase_hwconfig_issues.h`, `mali_kbase_defs.h`, `device/mali_kbase_device_hw.c`: power state machines, MMU commands, errata.
+- `include/uapi/gpu/arm/valhall/` of the same tree (fetched as a sparse clone into `reference/rockchip-linux-kbase-uapi`):
+  `gpu/mali_kbase_gpu_id.h`, `csf/mali_base_csf_kernel.h`.
+
+The Amlogic platform glue of the older Bifrost kbase in the same tree (`drivers/gpu/arm/bifrost/platform/meson/mali_kbase_runtime_pm.c`)
+is the only place that writes PWR_KEY/PWR_OVERRIDE1 (section 5.1).
+
+Arm's unmerged panthor RFC series "drm/panthor: Add Mali v15 AM virtualization support" (Karunika Choo, posted to LKML on 28 May
+2026; patch 04 "Add 64-bit GPU_ID decoding for v15 GPUs" and patch 07 "Add Mali v15 hardware support", with the review replies of
+Boris Brezillon on 8 June 2026 and Steven Price on 11-12 June 2026; read from the lkml.iu.edu archive): the v15 GPU_WIDE_ID access,
+DISCOVER block and block base offsets (sections 1 and 5.8). It is not merged and may change.
+
+Firmware images: `linux-firmware` `arm/mali/arch*/mali_csffw.bin` and `WHENCE`. Their containers and entry headers were decoded with
+a parsing script (no image was executed); the results are in section 8.
+
+Where kbase and panthor disagree the text gives both and says which one mainline (panthor) follows.
 
 ## 3. Hardware overview
 
@@ -177,34 +222,38 @@ offset, HI at +4). Offsets are from the start of the GPU MMIO region. RO = read 
 | Offset | Name | Width | Access | Fields |
 |-------:|------|------:|--------|--------|
 | 0x000 | GPU_ID | 32 | RO | [31:28] arch_major, [27:24] arch_minor, [23:20] arch_rev, [19:16] prod_major, [15:12] ver_major, [11:4] ver_minor, [3:0] ver_status |
-| 0x004 | L2_FEATURES | 32 | RO | [7:0] log2 line size, [15:8] log2 associativity, [23:16] log2 cache size, [31:24] log2 bus width (bits). v15: L2 slice count minus 1 in [35:32] of the 64-bit form (Mesa) |
-| 0x008 | CORE_FEATURES | 32 | RO | [7:0] core variant (Mesa model match) |
+| 0x004 | L2_FEATURES | 32 | RO | [7:0] log2 line size, [15:8] log2 associativity, [23:16] log2 cache size, [31:24] log2 bus width (bits). kbase names [23:16] the log2 of the largest cache size that can be programmed into L2_CONFIG. v15: L2 slice count minus 1 in [35:32] of the 64-bit form (Mesa) |
+| 0x008 | CORE_FEATURES | 32 | RO | [7:0] core variant (Mesa model match). kbase maps it from v10.10 on (not on v10.8) |
 | 0x00C | TILER_FEATURES | 32 | RO | [5:0] log2 bin size (bytes), [11:8] max hierarchy levels |
 | 0x010 | MEM_FEATURES | 32 | RO | [0] coherent core group, [1] coherent super group, [11:8] L2 slices minus 1 (v10..v14) |
 | 0x014 | MMU_FEATURES | 32 | RO | [7:0] VA bits, [15:8] PA bits |
 | 0x018 | AS_PRESENT | 32 | RO | bit n = address space n present |
-| 0x01C | CSF_ID | 32 | RO | [31:26] CSHW major, [25:20] CSHW minor, [19:16] CSHW rev, [15:10] MCU major, [9:4] MCU minor, [3:0] MCU rev |
+| 0x01C | CSF_ID | 32 | RO | [31:26] CSHW major, [25:20] CSHW minor, [19:16] CSHW rev, [15:10] MCU major, [9:4] MCU minor, [3:0] MCU rev. Not in kbase's v14.8 map |
 | 0x020 | GPU_IRQ_RAWSTAT | 32 | RO | GPU interrupt bits (below) before masking |
 | 0x024 | GPU_IRQ_CLEAR | 32 | WO | write 1 to clear |
 | 0x028 | GPU_IRQ_MASK | 32 | RW | 1 = enabled |
 | 0x02C | GPU_IRQ_STATUS | 32 | RO | RAWSTAT & MASK |
 | 0x030 | GPU_CMD | 32 | WO | [7:0] command, [31:8] payload (below) |
 | 0x034 | GPU_STATUS | 32 | RO | [0] GPU active, [1] power active, [4] page fault, [7] protected mode active, [8] debug enabled |
-| 0x03C | GPU_FAULTSTATUS | 32 | RO | [7:0] exception type (section 5.8), [9:8] access type, [10] address valid, [11] JASID valid |
+| 0x03C | GPU_FAULTSTATUS | 32 | RO | [7:0] exception type (section 5.7), [9:8] access type, [10] address valid, [11] JASID valid, [15:12] JASID (kbase), [31:16] source id (kbase) |
 | 0x040 | GPU_FAULTADDRESS | 64 | RO | faulting address |
-| 0x048 | L2_CONFIG | 32 | RW | [23:16] cache size, [31:24] hash function; bit 24 = ASN_HASH_ENABLE (v11+) |
-| 0x050 | PWR_KEY | 32 | WO | write 0x2968A819 to unlock PWR_OVERRIDE (never used by panthor) |
-| 0x054 | PWR_OVERRIDE0 | 32 | RW | (meaning not documented; unverified) |
-| 0x058 | PWR_OVERRIDE1 | 32 | RW | (meaning not documented; unverified) |
-| 0x060 | GPU_FEATURES | 64 | RO | v11+: bit 2 RAY_INTERSECTION, bit 5 RAY_TRAVERSAL (v14: selects the RTU power subdomain). Other bits unknown |
+| 0x048 | L2_CONFIG | 32 | RW | [15:12] PBHA_HWU (kbase), [23:16] cache size (log2), [31:24] hash function; bit 24 = ASN_HASH_ENABLE (v11+; kbase calls it the L2 slice hash enable) |
+| 0x050 | PWR_KEY | 32 | WO | write 0x2968A819 (panthor's unlock constant) to unlock PWR_OVERRIDE0/1; never written by panthor or by the Valhall kbase |
+| 0x054 | PWR_OVERRIDE0 | 32 | RW | power-manager override settings; field layout not given by any source (section 19). The Valhall kbase only reads PWR_OVERRIDE0/1 into its register dump after a GPU hang (`csf/mali_kbase_csf_reset_gpu.c`) |
+| 0x058 | PWR_OVERRIDE1 | 32 | RW | power-manager override settings; field layout not given by any source. The only known use: the Amlogic Bifrost (job manager) platform code writes PWR_KEY and then PWR_OVERRIDE1 = 0x00200FFF (low 12 bits all set, 0x20 in [23:16]) at power-up |
+| 0x060 | GPU_FEATURES | 64 | RO | v11+ (kbase maps it from v11): bit 2 RAY_INTERSECTION (panthor; kbase regmap macro: RAY_TRACING), bit 3 CROSS_STREAM_SYNC (kbase `mali_kbase_gpuprops.c`), bit 4 NEURAL_ENGINE (kbase, v14), bit 5 RAY_TRAVERSAL (panthor and kbase gpuprops; v14: selects the RTU power subdomain). Other bits are not named for v10..v14 (v15 names more, section 5.8) |
+| 0x068 | PRFCNT_FEATURES | 32 | RO | kbase maps it from its v11 register map and says the register exists from architecture 11.x.7: [7:0] counter block size in units of 256 bytes. Without it a block is 64 counters of 4 bytes (256 bytes) |
 | 0x088 | TIMESTAMP_OFFSET | 64 | RW | added to the system timestamp |
 | 0x090 | CYCLE_COUNT | 64 | RO | GPU cycle counter |
 | 0x098 | TIMESTAMP | 64 | RO | GPU timestamp (system counter frequency) |
 | 0x0A0 | THREAD_MAX_THREADS | 32 | RO | max threads per core |
 | 0x0A4 | THREAD_MAX_WORKGROUP_SIZE | 32 | RO | |
 | 0x0A8 | THREAD_MAX_BARRIER_SIZE | 32 | RO | |
-| 0x0AC | THREAD_FEATURES | 32 | RO | [21:0] max registers, [23:22] implementation technology, [31:24] max task queue |
+| 0x0AC | THREAD_FEATURES | 32 | RO | [21:0] max registers, [23:22] implementation technology (kbase: 0 not specified, 1 silicon, 2 FPGA, 3 software model), [31:24] max task queue |
 | 0x0B0 | TEXTURE_FEATURES[0..3] | 4x32 | RO | compressed-format support bitmap; TEXTURE_FEATURES[0] bit 25 = AFRC (Mesa) |
+| 0x0C0 | DOORBELL_FEATURES | 32 | RO | v11+ (kbase maps it, never reads it); field layout not given by any source |
+| 0x0D0 | GPU_COMMAND_ARG0 | 64 | RW | v12+ (kbase): first argument of FLUSH_PA_RANGE (start physical address) |
+| 0x0D8 | GPU_COMMAND_ARG1 | 64 | RW | v12+ (kbase): second argument of FLUSH_PA_RANGE (last physical address, inclusive) |
 | 0x100 | SHADER_PRESENT | 64 | RO | shader core mask |
 | 0x110 | TILER_PRESENT | 64 | RO | |
 | 0x120 | L2_PRESENT | 64 | RO | one bit per core group |
@@ -224,13 +273,46 @@ offset, HI at +4). Offsets are from the start of the GPU MMIO region. RO = read 
 | 0x250 | TILER_PWRACTIVE | 64 | RO | v10..v13 |
 | 0x260 | L2_PWRACTIVE | 64 | RO | v10..v13 |
 | 0x280 | REVIDR | 32 | RO | revision id (reported to user space as gpu_rev) |
-| 0x2C0 | ASN_HASH[0..2] | 3x32 | RW | L2 address-hash coefficients (v11+, only when the SoC requires) |
-| 0x300 | COHERENCY_FEATURES | 32 | RO | bit 0 ACE-Lite supported, bit 1 ACE supported |
-| 0x304 | COHERENCY_ENABLE | 32 | RW | selected protocol: 0 ACE-Lite, 1 ACE, 31 none |
+| 0x2C0 | ASN_HASH[0..2] | 3x32 | RW | L2 address-hash coefficients (v11+, only when the SoC requires); kbase v14.8 calls them L2C_SLICE_HASH |
+| 0x300 | COHERENCY_FEATURES | 32 | RO | bit 0 ACE-Lite supported, bit 1 ACE supported. kbase v12+ calls it AMBA_FEATURES and adds bit 5 shareable-cache support and bit 6 invalidate hint |
+| 0x304 | COHERENCY_ENABLE | 32 | RW | selected protocol: 0 ACE-Lite, 1 ACE, 31 none. kbase v12+ calls it AMBA_ENABLE: [4:0] protocol, bit 5 shareable-cache support enable, bit 6 invalidate hint enable |
+| 0x310 | THREAD_TLS_ALLOC | 32 | RO | kbase reports it raw to user space (thread-local-storage allocation property); not decoded |
+| 0x320 | SYSC_PBHA_OVERRIDE[0..3] | 4x32 | RW | v11+ (kbase): page-based hardware attribute overrides per source id |
+| 0x340 | SYSC_ALLOC[0..7] | 8x32 | RW | v11+ (kbase): system-cache allocation policy, 4-bit read and write fields per source id; values 0 L2 decides, 2 never, 3 always, 4 page-table attribute, 5 L2 and page-table attribute |
 
 On v14 panthor reads L2_PRESENT, TILER_PRESENT and SHADER_PRESENT from the PWR_CONTROL block (0x900, 0x940, 0xA00; section 5.3)
-instead of 0x100/0x110/0x120, and never touches 0x100..0x260 (whether those registers still exist on v14 is unverified).
+instead of 0x100/0x110/0x120, and never touches 0x100..0x260. kbase's v14.8 register map confirms the move: it has no
+GPU_CONTROL PRESENT/READY/PWRON/PWROFF/PWRTRANS/PWRACTIVE registers for L2, tiler, shader cores or core stacks, and also drops
+CSF_ID, GPU_DBG, SHADER_PWRFEATURES and every AS_FAULTEXTRA. A v14 driver must therefore not touch 0x100..0x260 or 0xE00..0xE40.
 GPU_FEATURES (0x060) is read on every version; it exists from v11 (on v10 its value is not used).
+
+Registers kbase maps that panthor does not (all at GPU_CONTROL offsets):
+
+| Offset | Name | From | Fields / use |
+|-------:|------|------|--------------|
+| 0x188 | SHADER_PWRFEATURES | v12 to v13 | RW; bit 0: power the ray-tracing unit together with the shader cores. kbase writes 1 at global init only in its optional mode where the host, not the firmware, powers the shader cores |
+| 0x708 | MCU_FEATURES | v12 | RO; kbase maps it but never reads it |
+| 0xE00 | STACK_PRESENT | v10 | 64-bit RO, core-stack mask (v10 to v13; on v14 in PWR_CONTROL) |
+| 0xE10 | STACK_READY | v10 | 64-bit RO |
+| 0xE20 | STACK_PWRON | v10 | 64-bit WO |
+| 0xE30 | STACK_PWROFF | v10 | 64-bit WO |
+| 0xE40 | STACK_PWRTRANS | v10 | 64-bit RO |
+| 0xEFC | NEURAL_CONTROL | v14.8 | neural-engine control |
+| 0xF00 | CSF_CONFIG | v10 | bit 2 FORCE_COHERENCY_FEATURES |
+| 0xF04 | SHADER_CONFIG | v10 | bit 16 LS_ALLOW_ATTR_TYPES, bit 17 TLS_HASH_ENABLE, bit 18 LS_ATTR_CHECK_DISABLE, bit 29 VAR_ALGORITHM. kbase reads it after each reset and writes it back; it sets bit 17 or 29 only for older job-manager parts, so on CSF parts the value is written back unchanged |
+| 0xF08 | TILER_CONFIG | v10 | bit 0 clock-gate override (kbase sets it only for an old Midgard erratum; read and written back unchanged on CSF) |
+| 0xF0C | L2_MMU_CONFIG | v10 | bit 23 allow snoop disparity |
+| 0xF10 | NEURAL_CONFIG | v14.8 | neural-engine configuration |
+| 0xFE8 | GPU_DBG | v10 to v13 | debug register |
+| 0x40000 | IPA_CONTROL block | v10 | power-model counters: COMMAND +0x00, STATUS +0x04, TIMER +0x08, SELECT_CSHW/MEMSYS/TILER/SHADER (64-bit) +0x10/+0x18/+0x20/+0x28, VALUE_CSHW/MEMSYS/TILER/SHADER[0..7] (64-bit) +0x100/+0x140/+0x180/+0x1C0. On v14.8 the block moves to 0x41000 and adds SELECT_NEURAL +0x30 and VALUE_NEURAL[0..7] +0x200 |
+| 0x40100 | GOV_FEATURES | v14.8 | core-mask governor features |
+| 0x40120 | GOV_CORE_MASK | v14.8 | core-mask governor mask |
+
+kbase register-map versions (each adds to the one before): v10.8 is the base set; v10.10 adds CORE_FEATURES; v11 adds ASN_HASH0..2,
+DOORBELL_FEATURES, GPU_FEATURES, PRFCNT_FEATURES, SYSC_ALLOC0..7 and SYSC_PBHA_OVERRIDE0..3, and makes the user LATEST_FLUSH register
+read/write in its access table; v12 adds AMBA_ENABLE/AMBA_FEATURES (replacing the COHERENCY names), GPU_COMMAND_ARG0/1, MCU_FEATURES
+and SHADER_PWRFEATURES; v14.8 replaces the power registers with the PWR_CONTROL block (section 5.3) and adds the neural-engine and
+governor registers above.
 
 L2_FEATURES field names follow tyr's register description (line size, associativity, slice size, bus width; the values are log2
 encoded per panthor and Mesa). MEM_FEATURES [11:8] is the L2 slice count minus 1 (Mesa, v10..v14). THREAD_FEATURES [21:0] is the total
@@ -246,8 +328,9 @@ GPU interrupt bits (GPU_IRQ_*):
 | 9 | POWER_CHANGED (single) | a power domain changed state (panthor enables 9 and 10 only while its power trace point is on) |
 | 10 | POWER_CHANGED_ALL | all pending power transitions finished |
 | 17 | CLEAN_CACHES_COMPLETED | cache flush finished |
-| 18 | DOORBELL_MIRROR | mirrors the doorbell interrupt line (not used) |
-| 19 | MCU_STATUS_CHANGED | (not used) |
+| 18 | DOORBELL_MIRROR | mirrors the doorbell interrupt line (not used by panthor; kbase unmasks it while the MCU sleeps so that a user doorbell ring wakes the host, which then wakes the MCU) |
+| 19 | MCU_STATUS_CHANGED | the MCU needs attention (MCU_STATUS changed). Not used by panthor; kbase keeps it in its always-enabled set (FAULT, PROTECTED_FAULT, MCU_STATUS) and masks it only while it polls MCU_STATUS itself after MCU_CONTROL = 0 |
+| 20 | FLUSH_PA_RANGE_COMPLETED | v12+ (kbase): a FLUSH_PA_RANGE command finished |
 
 A write to GPU_IRQ_RAWSTAT sets the written bits (useful to inject an interrupt); only GPU_IRQ_CLEAR clears them (tyr).
 
@@ -256,17 +339,23 @@ GPU_CMD encoding (`value = command | payload << 8`):
 | Command | Value | Payload |
 |---------|------:|---------|
 | NOP | 0 | 0 |
-| RESET | 1 | 1 = soft reset, 2 = hard reset |
+| RESET | 1 | 0 = fast reset (kbase), 1 = soft reset, 2 = hard reset |
+| TIME | 3 | kbase: 0 = stop the cycle counter, 1 = start it |
 | FLUSH_CACHES | 4 | [3:0] L2 mode, [7:4] LSC (load/store cache) mode, [11:8] other caches mode; mode 0 none, 1 clean, 2 invalidate, 3 clean+invalidate |
+| SET_PROTECTED_MODE | 5 | 0 (kbase; on CSF the firmware enters protected mode itself, section 10.11) |
+| FINISH_HALT | 6 | 0 (kbase names it "halt CSF"; it never issues it) |
 | CLEAR_FAULT | 7 | 0 |
+| FLUSH_PA_RANGE | 8 | v12+ (kbase): [1:0] mode (0 none, 1 clean, 2 invalidate, 3 clean+invalidate), bit 4 other caches, bit 5 LSC, bit 6 L2. The range is GPU_COMMAND_ARG0 (first physical byte) to GPU_COMMAND_ARG1 (last physical byte); completion is GPU IRQ bit 20 |
 
 So soft reset is 0x00000101; "clean+invalidate L2 and LSC, nothing else" is 0x00003304; "clean L2 and LSC" is 0x00001104.
+kbase's physical-range flush of L2 and LSC is 0x00006308: clear IRQ bit 20, write ARG0 and ARG1 (64-bit each), write the command,
+busy-wait for bit 20.
 
 ### 5.2 MCU_CONTROL (base 0x0700)
 
 | Offset | Name | Access | Values |
 |-------:|------|--------|--------|
-| 0x700 | MCU_CONTROL | RW | 0 DISABLE, 1 ENABLE, 2 AUTO (start, and let the MCU power itself with the GPU) |
+| 0x700 | MCU_CONTROL | RW | [1:0] 0 DISABLE, 1 ENABLE, 2 AUTO (start, and let the MCU power itself with the GPU); bit 31 DOORBELL_DISABLE (kbase: set to stop doorbells from waking the MCU, cleared again before a wake-up) |
 | 0x704 | MCU_STATUS | RO | 0 DISABLED, 1 ENABLED, 2 HALT, 3 FATAL |
 
 ### 5.3 PWR_CONTROL (base 0x0800, v14 only)
@@ -280,7 +369,7 @@ Offsets below are absolute.
 | 0x808 | PWR_IRQ_MASK | 32 | RW | |
 | 0x80C | PWR_IRQ_STATUS | 32 | RO | |
 | 0x820 | PWR_STATUS | 64 | RO | bits below |
-| 0x828 | PWR_COMMAND | 32 | WO | [7:0] command, [15:8] domain, [19:16] subdomain |
+| 0x828 | PWR_COMMAND | 32 | WO | [7:0] command, [11:8] domain, [23:16] subdomain (field widths from kbase's PWR_COMMAND masks; panthor only shifts the values to 0, 8 and 16) |
 | 0x830 | PWR_CMDARG | 64 | WO | core mask argument for the next command |
 | 0x900 | L2_PRESENT | 64 | RO | |
 | 0x908 | L2_READY | 64 | RO | |
@@ -294,6 +383,7 @@ Offsets below are absolute.
 | 0xA08 | SHADER_READY | 64 | RO | |
 | 0xA10 | SHADER_PWRTRANS | 64 | RO | |
 | 0xA18 | SHADER_PWRACTIVE | 64 | RO | |
+| 0xA40 | NEURAL_PRESENT | 64 | RO | v14.8 neural-engine domain (kbase): PRESENT, READY +8, PWRTRANS +0x10, PWRACTIVE +0x18 (0xA40..0xA58) |
 | 0xB80 | BASE_PRESENT | 64 | RO | |
 | 0xB88 | BASE_READY | 64 | RO | |
 | 0xB90 | BASE_PWRTRANS | 64 | RO | |
@@ -303,7 +393,9 @@ Offsets below are absolute.
 | 0xBD0 | STACK_PWRTRANS | 64 | RO | |
 
 PWR_IRQ bits: 0 POWER_CHANGED_SINGLE, 1 POWER_CHANGED_ALL, 2 DELEGATION_CHANGED, 3 RESET_COMPLETED, 4 RETRACT_COMPLETED,
-5 INSPECT_COMPLETED, 30 COMMAND_NOT_ALLOWED, 31 COMMAND_INVALID.
+5 INSPECT_COMPLETED, 30 COMMAND_NOT_ALLOWED, 31 COMMAND_INVALID. The sources disagree on the last two: panthor uses bits 30 and 31;
+kbase's register description gives 30 and 31 too, but its interrupt-mask macros use bits 6 and 7. Mainline (panthor) follows 30/31;
+a driver should unmask and clear both pairs until a hardware test settles it (section 19).
 
 PWR_STATUS bits:
 
@@ -311,6 +403,8 @@ PWR_STATUS bits:
 |----:|------|
 | 0, 1, 8, 14, 15 | ALLOW_L2, ALLOW_TILER, ALLOW_SHADER, ALLOW_BASE, ALLOW_STACK: the host may issue commands to that domain |
 | 16, 17, 24, 30, 31 | DELEGATED_L2, _TILER, _SHADER, _BASE, _STACK: the domain is owned by the firmware |
+| 9, 25 | ALLOW_NEURAL, DELEGATED_NEURAL (kbase, v14.8 parts with a neural engine) |
+| 32 | ALLOW_HARD_RESET (kbase) |
 | 33 | ALLOW_SOFT_RESET |
 | 34 | ALLOW_FAST_RESET |
 | 41 | POWER_PENDING |
@@ -318,9 +412,12 @@ PWR_STATUS bits:
 | 43 | RETRACT_PENDING |
 | 44 | INSPECT_PENDING |
 
-PWR_COMMAND commands: 0x10 POWER_UP, 0x11 POWER_DOWN, 0x20 DELEGATE, 0x21 RETRACT, 0x31 RESET_SOFT, 0x32 RESET_FAST, 0xF0 INSPECT.
-Domains: 0 L2, 1 TILER, 8 SHADER, 14 BASE, 15 STACK. Subdomain bit 0 = RTU (ray-tracing unit), used with the SHADER domain when
-GPU_FEATURES.RAY_TRAVERSAL is set.
+PWR_COMMAND commands: 0x00 NOP (kbase), 0x10 POWER_UP, 0x11 POWER_DOWN, 0x20 DELEGATE, 0x21 RETRACT, 0x30 RESET_HARD (kbase), 0x31
+RESET_SOFT, 0x32 RESET_FAST, 0xF0 INSPECT. Domains: 0 L2, 1 TILER, 8 SHADER, 9 NEURAL (kbase), 14 BASE, 15 STACK. Subdomain bit 0 =
+RTU (ray-tracing unit), used with the SHADER domain when GPU_FEATURES.RAY_TRAVERSAL is set.
+
+INSPECT (kbase): write PWR_CMDARG = `1 << endpoint`, PWR_COMMAND = 0xF0 | domain << 8, poll PWR_STATUS until INSPECT_PENDING (bit
+44) clears, then read the domain status from the low 32 bits of PWR_CMDARG.
 
 ### 5.4 Interrupt blocks for job and MMU
 
@@ -330,7 +427,7 @@ GPU_FEATURES.RAY_TRAVERSAL is set.
 | 0x1004 | JOB_IRQ_CLEAR | |
 | 0x1008 | JOB_IRQ_MASK | |
 | 0x100C | JOB_IRQ_STATUS | |
-| 0x2000 | MMU_IRQ_RAWSTAT | bits [15:0] page fault in AS n; bits [31:16] command completed in AS n-16 |
+| 0x2000 | MMU_IRQ_RAWSTAT | bits [15:0] page fault in AS n; bits [31:16] AS n-16 (panthor: command completed; kbase's bit macros: bus error in that AS). Both CSF drivers process only bits [15:0] and leave the upper bits masked, so the difference has no effect on a driver that does the same |
 | 0x2004 | MMU_IRQ_CLEAR | |
 | 0x2008 | MMU_IRQ_MASK | panthor never unmasks the command-completed bits |
 | 0x200C | MMU_IRQ_STATUS | |
@@ -341,13 +438,19 @@ GPU_FEATURES.RAY_TRAVERSAL is set.
 |-------:|------|------:|--------|--------|
 | +0x00 | AS_TRANSTAB | 64 | RW | physical address of the top-level page table (16-byte aligned) |
 | +0x08 | AS_MEMATTR | 64 | RW | 8 attribute bytes, byte i used for PTE AttrIndx i |
-| +0x10 | AS_LOCKADDR | 64 | RW | [5:0] log2(region size) - 1, [63:12] region base |
+| +0x10 | AS_LOCKADDR | 64 | RW | [5:0] log2(region size) - 1, [9:6] FLUSH_SKIP_LEVELS (from arch 12.0.4, kbase), [63:12] region base |
 | +0x18 | AS_COMMAND | 32 | WO | [7:0]: 0 NOP, 1 UPDATE (load TRANSTAB/MEMATTR/TRANSCFG), 2 LOCK (lock the AS_LOCKADDR region), 3 UNLOCK, 4 FLUSH_PT (clean+invalidate the L2, then unlock), 5 FLUSH_MEM (clean+invalidate all GPU caches, then unlock) |
 | +0x1C | AS_FAULTSTATUS | 32 | RO | [7:0] exception type, [9:8] access (0 atomic, 1 execute, 2 read, 3 write), [10] decoder fault (vs slave), [31:16] source id |
 | +0x20 | AS_FAULTADDRESS | 64 | RO | |
-| +0x28 | AS_STATUS | 32 | RO | bit 0 AS_ACTIVE: an externally issued AS command is in progress; bit 1: an internal AS command is active |
+| +0x28 | AS_STATUS | 32 | RO | bit 0 AS_ACTIVE: an externally issued AS command is in progress; bit 1 AS_ACTIVE_INT (kbase name): an internal AS command is active |
 | +0x30 | AS_TRANSCFG | 64 | RW | below |
-| +0x38 | AS_FAULTEXTRA | 64 | RO | "extra fault information" (tyr); its fields are not described (unverified) |
+| +0x38 | AS_FAULTEXTRA | 64 | RO | v10 to v13 only (absent from kbase's v14.8 map). The whole register is one value: the secondary fault address of the last fault (kbase reads it with the fault address and reports it as `extra_addr`; tyr calls it "extra fault information"). Neither driver acts on it |
+
+AS_LOCKADDR.FLUSH_SKIP_LEVELS (kbase, arch >= 12.0.4): bit i set tells a following FLUSH_PT/FLUSH_MEM that page-table level i was not
+changed inside the lock region, so its cached entries need not be flushed. kbase writes `~dirty_levels & 0xF`, where bit i of
+`dirty_levels` is set when an entry at level i was written; 0 (flush all levels) is always safe and is what panthor effectively
+uses. kbase's minimum lock region is 4 KiB (`[5:0]` = 11) when the product model is >= 12.0 and 32 KiB (`[5:0]` = 14) before; the
+largest is 2^48 bytes. panthor's 32 KiB minimum (9.4) is valid on every version.
 
 AS_TRANSCFG fields:
 
@@ -355,7 +458,7 @@ AS_TRANSCFG fields:
 |-----:|------|--------|
 | 3:0 | ADRMODE | 1 UNMAPPED (every access fails with a decode fault), 2 IDENTITY (deprecated), 6 AARCH64_4K, 8 AARCH64_64K |
 | 10:6 | INA_BITS | 55 - input VA bits (7 = 48 bits ... 30 = 25 bits; 0 = reset value, invalid). The usable VA width is min(hardware VA bits, 55 - INA_BITS) |
-| 18:14 | OUTA_BITS | output address restriction (left 0 by panthor and tyr; encoding unverified) |
+| 18:14 | OUTA_BITS | output address restriction. panthor, tyr and kbase all leave it 0 and none defines its encoding (section 19); write 0 |
 | 22 | SL_CONCAT | translation-table (start-level) concatenation enable |
 | 25:24 | PTW_MEMATTR | page-table walk attributes: 0 invalid (reset), 1 non-cacheable, 2 write-back |
 | 29:28 | PTW_SH | page-table walk shareability: 0 non-shareable, 2 outer, 3 inner |
@@ -385,8 +488,12 @@ AS_MEMATTR byte layout:
 
 Architecturally there are up to 64 doorbell pages (DOORBELL_BLOCK 0..63), but only those inside the SoC's MMIO window are reachable:
 a 2 MiB window holds 24. A driver that follows panthor's scheme needs at most 17 (doorbell 0 plus one per CSG slot, slots limited to
-16; section 10.3), which is why tyr defines 17. How many doorbells a given chip implements is not readable from any register in
-these sources (unverified).
+16; section 10.3), which is why tyr defines 17.
+
+kbase's rule for the count: `num_doorbells = (MMIO region size - 0x80000) / 0x10000`, taken from the device-tree `reg` size, and the
+probe fails if the result is 0 or above 64. It never reads DOORBELL_FEATURES (0x0C0, v11+) for this, so the DT window size is the
+authority. A driver should use the same rule and limit the CSG slots it uses to `num_doorbells - 1` when it gives each slot its own
+doorbell (no such SoC is known: the RK3588 window gives 24, the MT8196 window 64).
 
 ### 5.7 CS-slot exception and fault codes
 
@@ -410,9 +517,50 @@ faults.
 | 0x4B | CS_INHERIT_FAULT | 0xE0 | ADDR_SIZE_FAULT_IN |
 | 0x50 | INSTR_INVALID_PC | 0xE4..0xE7 | ADDR_SIZE_FAULT_OUT level 0..3 |
 | 0x51 | INSTR_INVALID_ENC | 0xE8..0xEB | MEM_ATTR_FAULT level 0..3 |
-| 0x55 | INSTR_BARRIER_FAULT | | |
-| 0x58 | DATA_INVALID_FAULT | | |
-| 0x59 | TILE_RANGE_FAULT | | |
+| 0x55 | INSTR_BARRIER_FAULT | 0x61 | NE_DATA_INVALID_FAULT (kbase, neural engine) |
+| 0x56 | RT_STACK_OVERFLOW (kbase) | 0x62 | NE_ADDR_RANGE_FAULT (kbase) |
+| 0x58 | DATA_INVALID_FAULT | 0x63 | NE_TSU_SPACE_FAULT (kbase) |
+| 0x59 | TILE_RANGE_FAULT | 0x64 | NE_TSU_INVALID_ENC (kbase) |
+| | | 0x65 | NE_WEIGHT_STREAM_ERROR (kbase) |
+| | | 0x70..0x7F | SW_FAULT_0..15: software-defined codes (kbase). kbase uses 0x70..0x72 as the status it reports to user space for kernel-detected group errors |
+
+### 5.8 v15 register layout (unmerged RFC)
+
+No merged driver supports v15. Arm's RFC series "drm/panthor: Add Mali v15 AM virtualization support" (Karunika Choo, LKML, 28 May
+2026; patch 04 "Add 64-bit GPU_ID decoding for v15 GPUs", patch 07 "Add Mali v15 hardware support"; reviewed by Boris Brezillon
+and Steven Price in June 2026) gives the layout below. It is a proposal under review and may change before it is merged; mainline
+(Linux 7.4-rc7) has none of it.
+
+- The register blocks move. A DISCOVER block (read-only feature registers) starts at offset 0. GPU_CONTROL moves to 0x3000,
+  MCU_CONTROL to 0x3100, PWR_CONTROL to 0x3800 (the v14 PWR_CONTROL layout of 5.3 relative to that base; the RFC reads L2, TILER and
+  SHADER PRESENT from it and reuses the v14 soft-reset and L2 power on/off procedures of 7.4..7.6), and the MMU address spaces to
+  0x2800 + 0x80 * n (stride 0x80 instead of 0x40).
+- AS_PRESENT is gone; the number of address spaces is MMU_FEATURES [23:16] (AS_COUNT), and the AS mask is derived from it.
+
+DISCOVER block (offsets from 0):
+
+| Offset | Name | Width read by the RFC | Fields |
+|-------:|------|------|--------|
+| 0x000 | GPU_ID / GPU_WIDE_ID | 32, then 64 | see "Identification registers" in section 1 |
+| 0x008 | REVIDR | 64 | revision id (reported as a 64-bit `gpu_rev_wide`) |
+| 0x020 | GPU_FEATURES | 64 | bit 0 VARIABLE_RATE_SHADING, bit 1 SIMD_STATE, bit 3 CROSS_STREAM_SYNC, bit 4 NX, bit 5 RAY_TRAVERSAL, bit 6 LD_LEA_TENSOR_INSTRUCTIONS. Bit 4 has a different name than kbase's v14 NEURAL_ENGINE; bit 2 is not named for v15 |
+| 0x040 | MCU_FEATURES | 32 | no fields defined |
+| 0x050 | PRFCNT_FEATURES | 32 | [7:0] counter block size / 256 |
+| 0x060 | DOORBELL_FEATURES | 32 | no fields defined |
+| 0x100 | MEM_FEATURES | 32 | fields not restated by the RFC |
+| 0x108 | MMU_FEATURES | 32 | [23:16] AS_COUNT (new); other fields not restated by the RFC |
+| 0x120 | AMBA_FEATURES | 32 | the COHERENCY_FEATURES of earlier versions |
+| 0x128 | L2_FEATURES | 64 | 64-bit form (`l2_features_wide`; Mesa: [35:32] L2 slice count minus 1) |
+| 0x200 | TILER_FEATURES | 32 | |
+| 0x300 | CORE_FEATURES | 32 | |
+| 0x320 | THREAD_FEATURES | 32 | |
+| 0x330 | THREAD_MAX_THREADS | 32 | |
+| 0x334 | THREAD_NUM_ACTIVE_GRANULARITY | 32 | new; reported to user space |
+| 0x360 | TEXTURE_FEATURES | 64 | read as one 64-bit value and split into two 32-bit words |
+
+The RFC says the upper halves of some of these registers carry no information yet, which is why it reads them as 32-bit. It does not
+give the registers inside the moved GPU_CONTROL block, the doorbell or LATEST_FLUSH offsets, or a firmware-loader change for the v1.0
+container (8.2), so those stay open (section 19).
 
 ## 6. Access patterns
 
@@ -479,13 +627,19 @@ the GPU running).
 2. If the SoC needs an ASN hash: on arch_major < 11 this is not supported (panthor logs an error and skips it); otherwise write
    ASN_HASH[0], [1], [2], then set L2_CONFIG bit 24 (read-modify-write).
 3. Wait until `L2_PWRTRANS & mask` (0x220) is 0 (poll every 100 us, 20 ms timeout).
-4. Write L2_PWRON (0x1A0, 64-bit) with mask 1 (only the first core group is used; panthor powers bit 0 only, even when L2_PRESENT has
-   more bits).
-5. Poll L2_READY (0x160) until the mask bits are set (100 us interval, 20 ms timeout). tyr polls every 1 ms up to 100 ms and also
-   skips step 3. (panthor's poll condition is written as "READY is a subset of the mask", which is already true while READY is 0, so in
-   effect it does not wait; a new driver should wait for `(READY & mask) == mask`.)
+4. Write L2_PWRON (0x1A0, 64-bit) with the mask. panthor uses mask 1 (bit 0 only, even when L2_PRESENT has more bits). kbase writes
+   the whole L2_PRESENT mask (`curr_config.l2_present`); mainline follows the first-core-group-only rule. Use L2_PRESENT: it is what
+   Arm's driver does, and it is the same value on every known CSF part (one L2 bit; the slices of that L2 are counted separately in
+   MEM_FEATURES [11:8]).
+5. Poll until the L2 is up. kbase's condition (state KBASE_L2_PEND_ON) is `L2_PWRTRANS == 0` and `L2_READY == L2_PRESENT`, re-read
+   on every power interrupt or poll. panthor polls L2_READY (0x160) every 100 us for 20 ms, but its condition is written as "READY is
+   a subset of the mask", which is already true while READY is 0, so in effect it does not wait. tyr polls every 1 ms up to 100 ms
+   and skips step 3. Use kbase's condition.
 
-Shader and tiler cores are left to the firmware: it powers them as needed.
+Shader and tiler cores are left to the firmware: it powers them as needed. kbase additionally has an optional mode (build
+configuration, not the default) in which the host powers core stacks, then shader cores, through STACK_PWRON (0xE20) and
+SHADER_PWRON and tells the firmware the ready masks through the CSG core-attribute update; in that mode the host also powers the tiler
+with TILER_PWRON, which powers the L2 with it. Panthor does not use it.
 
 ### 7.4 Soft reset, v14
 
@@ -525,12 +679,21 @@ After delegation the firmware powers shader cores and tiler itself.
 
 ### 7.6 Teardown / L2 power off
 
-v10..v13 (panthor powers off only the L2; shader and tiler power is left to the firmware, and whether they are guaranteed to be off at
-this point is unverified):
+v10..v13: panthor powers off only the L2; shader and tiler power is left to the firmware. kbase's power state machine (the default
+mode, where the firmware controls core power) does the same: it halts the MCU (GLB halt request, wait for MCU_STATUS = HALT), writes
+MCU_CONTROL = 0 and waits for MCU_STATUS = DISABLED, and only then writes L2_PWROFF = L2_PRESENT; it never writes SHADER_PWROFF or
+TILER_PWROFF in this mode. Its source states that powering off the L2 also powers off the tiler. For the shader cores kbase relies on the
+halted firmware having powered them down (it does not check SHADER_READY); no source states that rule outright, so it is listed
+under "Needs a hardware test" in section 19. In kbase's optional host-controlled mode the order is: halt the MCU, SHADER_PWROFF (ready mask), wait,
+core-stack power-off (STACK_PWROFF), wait, disable the MCU, then L2 power-off.
 
 1. Wait until `L2_PWRTRANS & L2_PRESENT` is 0 (100 us poll, 20 ms timeout).
 2. Write L2_PWROFF (0x1E0, 64-bit) = L2_PRESENT.
-3. Wait again until `L2_PWRTRANS & L2_PRESENT` is 0 (100 us, 20 ms).
+3. Wait again until `L2_PWRTRANS & L2_PRESENT` is 0 (100 us, 20 ms). kbase first polls; if that times out it unmasks
+   POWER_CHANGED_ALL and waits for the interrupt, and it also waits for both L2_PWRTRANS and L2_READY to read 0.
+
+Erratum TITANHW_2922 (kbase: tTUx r0p1 and later revisions listed, tTIx r0p0, tKRx r0p0): MCU_CONTROL = 0 must be written only after
+the L2 has finished powering off, not before. On those parts swap the MCU-disable step to after step 3.
 
 v14:
 
@@ -550,8 +713,11 @@ v14:
 
 `arm/mali/arch<arch_major>.<arch_minor>/mali_csffw.bin`, from GPU_ID[31:28] and [27:24]. Files expected by the kernel
 (MODULE_FIRMWARE): `arch10.8`, `arch10.10`, `arch10.12`, `arch11.8`, `arch12.8`, `arch13.8`, `arch14.8`. The files are
-distributed in linux-firmware. Which product uses `arch10.10` is unverified; Mesa's G310 product id is 10.12.4, so G310 uses
-`arch10.12` (inferred).
+distributed in linux-firmware. The three v10 files (`arch10.8`, `arch10.10`, `arch10.12`) are byte-identical (same MD5,
+cd95e83312eec65ff523025b52badb4a, in linux-firmware), so which v10 product reports which `arch_minor` does not matter for loading:
+any v10 part gets the same image. (Mesa's G310 product id is 10.12.4, so G310 reads `arch10.12`; kbase's register map treats 10.10
+as the first revision with CORE_FEATURES.) linux-firmware also ships `arch15.8` and `arch15.14`, which use a new container version
+(8.2) that no driver in the sources loads.
 
 ### 8.2 Container format
 
@@ -573,10 +739,15 @@ Entries follow from offset 20 to `size`. Each starts with a 32-bit entry header:
 
 | Bits | Field |
 |-----:|-------|
-| 7:0 | type: 0 IFACE (memory section), 1 CONFIG, 2 FUTF_TEST, 3 TRACE_BUFFER, 4 TIMELINE_METADATA, 6 BUILD_INFO_METADATA |
+| 7:0 | type: 0 IFACE (memory section), 1 CONFIG, 2 FUTF_TEST, 3 TRACE_BUFFER, 4 TIMELINE_METADATA, 6 BUILD_INFO_METADATA; kbase adds 7 FUNC_CALL_LIST, 8 PAGE_FAULT_CNT, 9 CORE_DUMP. Type 5 occurs in the v0.3/v0.4 images but is known to neither driver |
 | 15:8 | entry size in bytes, including this header; must be a multiple of 4; entries start 4-byte aligned |
-| 30 | UPDATE |
+| 30 | UPDATE: for CONFIG, the value may be changed at run time with GLB FWCFG_UPDATE; for TRACE_BUFFER, the enable bits may be changed at run time the same way |
 | 31 | OPTIONAL: an unknown optional entry may be skipped; an unknown non-optional entry is an error |
+
+kbase g29p1 accepts only header version 0.3 exactly; panthor accepts any minor with major 0. The shipped images are v0.3
+(arch10.x to arch13.8) and v0.4 (arch14.8), so the linux-firmware arch14.8 image loads in panthor but would be refused by this kbase
+release. The v0.4 image uses the same entry layouts as v0.3 (it decodes with the v0.3 rules below); no source lists what changed.
+Follow panthor: accept major 0, any minor.
 
 IFACE entry body (after the header):
 
@@ -587,7 +758,12 @@ IFACE entry body (after the header):
 | 8 | 4 | va_end (exclusive, page aligned) |
 | 12 | 4 | data_start (file offset) |
 | 16 | 4 | data_end (file offset, <= file size) |
-| 20 | rest | section name (not NUL-terminated; length = entry size - 24) |
+| 20 | rest | panthor: section name, not NUL-terminated, length = entry size - 24. kbase: a NUL-terminated name, then a u32 `virtual_exe_start` that starts on the byte right after the NUL (not padded to a 4-byte boundary; with an empty name it is at body offset 21), the address at which the MCU executes the section when it differs from `va_start` |
+
+The two readings agree on every shipped image: each IFACE entry is 32 bytes, with an empty name (one NUL byte), the u32 execution
+address in the four bytes after it (body offset 21, unaligned) and three bytes of padding. The execution address equals `va_start`
+except for the 0x00C00000 section (execution address 0). Neither driver acts on the
+execution address (the MCU's own memory map is fixed by the firmware), so treating the bytes as an opaque name is safe.
 
 IFACE flags: bit 0 RD, bit 1 WR, bit 2 EX, bits [4:3] cache mode (0 none, 1 cached, 2 uncached coherent, 3 cached coherent), bit 5
 PROT (protected-mode section; panthor skips it), bit 30 SHARED (host must map it too), bit 31 ZERO (zero-fill the part past the
@@ -603,7 +779,92 @@ BUILD_INFO_METADATA body: meta_start u32 (file offset), meta_size u32. The data 
 NUL; it is informational. A malformed build-info entry (range outside the file, size not larger than the 9-byte prefix, wrong
 prefix, missing NUL) is ignored, not an error.
 
-CONFIG, FUTF_TEST, TRACE_BUFFER and TIMELINE_METADATA entries are ignored by panthor (their bodies are not documented here).
+panthor ignores every other entry type. A driver can do the same and still run the GPU; the entries below add logging, tracing,
+configuration and debugging. Their layouts come from kbase (`mali_kbase_csf_firmware.c`, `_cfg.c`, `_trace_buffer.c`, `_log.c`,
+`_core_dump.c`) and were checked against the shipped images. All addresses are MCU VAs; all words u32.
+
+CONFIG (type 1): `address` (the firmware variable), `min`, `max`, then a NUL-terminated name. The host reads the current value from
+the firmware's memory at `address` (through the section that contains it) and may write a new value within `[min, max]` straight
+into that memory. If the entry's UPDATE bit is set the new value takes effect after a GLB FWCFG_UPDATE request (toggle bit 9, ring
+doorbell 0, wait for the ack); otherwise the firmware reads it only at boot, so kbase applies it with a silent firmware reload. Names in
+the shipped images: `Log verbosity` (0..3, UPDATE set) and `WA_CFG0` (0..0xFFFFFFFF, no UPDATE). kbase writes `WA_CFG0` at load
+time from the optional DT property `quirks-ext` (older name `quirks_ext`): a list of u32 workaround bits defined by Arm per product;
+no source lists them. Leave it at its image value unless the platform's DT gives one.
+
+FUTF_TEST (type 2): firmware unit-test fixtures; used only by Arm's test builds (GLB debug arguments 0xFE0..0xFEC name the fixture
+and test). Not present in the shipped images.
+
+TRACE_BUFFER (type 3): `type`, `size_address`, `insert_address`, `extract_address`, `data_address`, `trace_enable_address`,
+`trace_enable_bit_count`, then a NUL-terminated name (body offset 0x1C). The firmware variables at the five addresses receive the
+buffer description; the host:
+
+1. Allocates the data buffer (a number of pages chosen by the host per buffer name) in the MCU VM, plus one shared page
+   for all buffers' extract offsets (GPU read/write) and one for their insert offsets (GPU write); each buffer gets its own
+   cache-line-sized slot in those pages, so producer and consumer never share a line.
+2. Writes into the firmware's memory: at `size_address` the data size in bytes, at `insert_address` and `extract_address` the MCU
+   VAs of this buffer's slots, at `data_address` the MCU VA of the data buffer, and at `trace_enable_address` the enable bitmap
+   (`(trace_enable_bit_count + 31) / 32` words; kbase sets them from a module parameter).
+3. Reads: `insert` and `extract` are byte offsets that wrap at the buffer size; the bytes from `extract` up to `insert` are new. After
+   copying them out the host writes the new extract offset back to its slot.
+
+Buffer names and kbase's default sizes in pages: `fwutf` (test results), `firmware trace` (v0 images only), `fwlog` (firmware text
+log, 4), `benchmark` (2), `timeline` (128; the timeline stream described by TIMELINE_METADATA), `debug monitor in` and
+`debug monitor out` (debugger channel), `gpu_metrics` (32). Changing a buffer's enable bits needs the entry's UPDATE bit and a FWCFG_UPDATE request.
+
+TIMELINE_METADATA (type 4): `data_start` (file offset), `data_size`, then a NUL-terminated name (`timeline_header` in every image).
+kbase keeps the data and gives it, unchanged, to its timeline reader as the description of the `timeline` buffer's stream; it is
+not needed to run the GPU.
+
+FUNC_CALL_LIST (type 7): `list_start`, `list_end` (MCU VAs inside a loaded section), then a name (`log`). Between the two addresses
+lie pairs of u32 (call site, callee). kbase uses them to turn function-call logging on and off: to enable, it rewrites each call
+site in the loaded image as an ARMv7 Thumb-2 BL to the callee (the MCU is a Thumb core); to disable, it writes the double Thumb NOP
+0xBF00BF00. Only for debugging.
+
+PAGE_FAULT_CNT (type 8): one u32, the MCU VA of a firmware counter of handled page faults (read-only diagnostic).
+
+CORE_DUMP (type 9): `version` ([15:8] major, [7:0] minor; kbase accepts 0.1), then the MCU VA of a register save area: a status word
+(bit 0 = dump valid) followed by r0..r12, sp, lr and pc. The host requests a dump with GLB_DEBUG_REQ bit 23 DEBUG_RUN and [31:24]
+RUN_MODE = 1 (CORE_DUMP), rings doorbell 0, waits for GLB_DEBUG_ACK, then reads the save area. Debug only.
+
+Type 5 (20-byte entry, OPTIONAL set, in every v0 image; body words 0x34C, 0x28, 1, 0x100 in arch10.x) is not interpreted by any
+source; skip it.
+
+The firmware images in linux-firmware, decoded (all v0 images have the same section layout; VAs are MCU VAs):
+
+| VA range | Flags | Meaning |
+|----------|------:|---------|
+| 0x00400000..0x00410000 | 0x00000009 | RD, cached: data copied from the image |
+| 0x00410000..0x00420000 | 0x00000009 | RD, cached: firmware variables that the CONFIG and TRACE_BUFFER entries point into |
+| 0x00420000..0x00420000 | 0x00000009 | empty (arch14.8 only; skipped) |
+| 0x00000000..0x00010000 | 0x00000009 | RD, cached: an alias of the 0x00400000 data (same file range) |
+| 0x00800000..0x00820000 | 0x0000000D | RD, EX, cached: code |
+| 0x02000000..0x02040000 | 0x8000000B | RD, WR, cached, ZERO: data and bss |
+| 0x01000000..0x01040000 | 0x80000009 | RD, cached, ZERO: a read-only alias of the same file range |
+| 0x03000000..0x03040000 | 0x0000002B | RD, WR, cached, PROT: protected-mode memory, no data (skipped without protected memory) |
+| 0x00C00000..0x00C10000 | 0x00000009 | RD, cached (arch12.8 and later; execution address 0) |
+| 0x04000000..0x04010000 | 0xC000001B | RD, WR, cached-coherent, SHARED, ZERO: the interface section (8.5); its file data is all zero |
+
+Header `version_hash` values: 0x01050000 (arch10.x), 0x02080000 (arch11.8), 0x030D0000 (arch12.8, arch13.8), 0x04060000 (arch14.8).
+The BUILD_INFO text is `git_sha: ` and 40 hex digits.
+
+Container v1.0 (arch15.8 and arch15.14 only). No source describes it, and no driver in the sources loads it (both require major 0).
+What the images show:
+
+- 16-byte header: magic 0xC3F13A6E; at 0x04 minor 0, at 0x05 major 1, at 0x06 the half-word 0x8000; at 0x08 and 0x0C the value
+  0x384, which is the offset where the entry list ends (the entries start at 0x10). There is no `version_hash`.
+- The entry header keeps the v0 encoding (type [7:0], size [15:8], bit 30 UPDATE, bit 31 OPTIONAL), but IFACE entries are 28 bytes
+  with no name: flags, va_start, va_end, data_start, data_end, execution address.
+- IFACE flags use two new bits: bit 28 is set on every large new section, and bit 29 on every v0-style section and on the new sections
+  at 0x10000000, 0x30000000 and 0x70000000 but not on those at 0x18000000, 0x50000000 and 0x60000000; their meaning is not known.
+  In v1.0 the execution address is an aligned u32 at body offset 20 (no name field).
+  Sections are 16 KiB granular. New zero-data sections exist at 0x10000000..0x18000000, 0x18000000..0x2C040000,
+  0x30000000..0x38000000, 0x50000000..0x60000000, 0x60000000..0x70000000 and 0x70000000..0x78000000 (some with PROT, one SHARED
+  without ZERO), i.e. several hundred MiB of MCU VA space.
+- CONFIG, TRACE_BUFFER, TIMELINE_METADATA, FUNC_CALL_LIST, PAGE_FAULT_CNT and CORE_DUMP entries keep their v0 bodies; there is no
+  BUILD_INFO, no type 5 and no `firmware trace` buffer.
+
+A v15 driver needs the meaning of the new flag bits and of the big sections (whether they must be backed, or only reserved) before it
+can load these images (section 19).
 
 ### 8.3 Loading
 
@@ -663,13 +924,14 @@ Global control block (offset 0, u32 each):
 | Offset | Field | Notes |
 |-------:|-------|-------|
 | 0x00 | version | interface version |
-| 0x04 | features | |
+| 0x04 | features | kbase: bit 4 = iterator trace supported (GLB req bit 11, CSG `iter_trace_config`) |
 | 0x08 | input_va | MCU VA of the global input block (host writes) |
 | 0x0C | output_va | MCU VA of the global output block (firmware writes) |
 | 0x10 | group_num | number of CSG slots |
 | 0x14 | group_stride | stride between CSG control blocks |
-| 0x18 | perfcnt_size | |
+| 0x18 | perfcnt_size | kbase: [15:0] hardware counter bytes / 256, [31:16] firmware counter bytes / 256 (10.12) |
 | 0x1C | instr_features | only valid if version >= 1.1.0 (instrumentation) |
+| 0x20 | prfcnt_features | kbase: [3:0] counter metadata bytes / 256 (10.12) |
 
 CSG control block i at offset `0x1000 + i * group_stride`:
 
@@ -687,7 +949,7 @@ CS control block j of CSG i at offset `0x1000 + i * group_stride + 0x40 + j * st
 
 | Offset | Field | Notes |
 |-------:|-------|-------|
-| 0x00 | features | [7:0] work registers - 1, [15:8] scoreboard count, bit 16 COMPUTE, bit 17 FRAGMENT, bit 18 TILER |
+| 0x00 | features | [7:0] work registers - 1, [15:8] scoreboard count, bit 16 COMPUTE, bit 17 FRAGMENT, bit 18 TILER, bit 19 NEURAL (kbase, v14.8) |
 | 0x04 | input_va | |
 | 0x08 | output_va | |
 
@@ -717,10 +979,19 @@ GLB input:
 | 0x54 | perfcnt_shader_enable | |
 | 0x58 | perfcnt_tiler_enable | |
 | 0x5C | perfcnt_mmu_l2_enable | |
+| 0x60 | perfcnt_neural_enable | kbase, parts with a neural engine (v14.8) |
 | 0x80 | idle_timer | |
+| 0x84 | idle_timer_config | kbase: bit 0 NO_MODIFIER (the idle_timer count is used as is instead of in units of 1024), bit 9 SLEEP_ON_IDLE (firmware puts the MCU to sleep by itself when idle; from arch 11.8.10, kbase) |
+| 0x88 | poweroff_timer_config | kbase: bit 0 NO_MODIFIER, as above for poweroff_timer |
+| 0x90 | eviction_timer | kbase: CSG suspend timeout; [30:0] count, bit 31 source (0 system timestamp, 1 GPU cycle counter). Applied with req bit 16 |
+| 0x94 | eviction_timer_config | kbase: bit 0 NO_MODIFIER |
+| 0xFE0..0xFEC | debug_arg_in[0..3] | kbase debug interface: arguments of a debug request |
+| 0xFF8 | debug_ack_irq_mask | |
+| 0xFFC | debug_req | bit 4 FW_AS_WRITE, bit 5 FW_AS_READ, bit 23 DEBUG_RUN (event), [31:24] RUN_MODE (1 = core dump, 8.2) |
 
-Offsets 0x0C, 0x20, 0x34..0x3F and 0x60..0x7F are reserved. The offsets of the performance-counter fields are certain (they come
-from panthor's structure layout), but panthor does not use them and their encodings are not described.
+Offsets 0x0C, 0x20, 0x34..0x3F, 0x64..0x7F, 0x8C and 0x98..0xFDF are reserved. The performance-counter fields are described in
+section 10.12 (from kbase; panthor does not use them). panthor's NO_MODIFIER-less timer encoding (8.4) is the same as kbase's with
+the config words left 0.
 
 GLB req/ack bits:
 
@@ -737,7 +1008,11 @@ GLB req/ack bits:
 | 8 | PING | event |
 | 9 | FWCFG_UPDATE | event |
 | 10 | IDLE_ENABLE | config |
+| 11 | ITER_TRACE_ENABLE | config (kbase; only if GLB `features` bit 4 says iterator tracing is supported): enable the per-CSG iterator trace (CSG `iter_trace_config`) |
+| 12 | SLEEP (kbase, older interfaces) | event: ask the MCU to sleep |
 | 14:12 | STATE (interface >= 4.1.0) | config: 0 ACTIVE, 1 HALT, 2 SLEEP, 3 SUSPEND |
+| 15 | YIELD_ENABLE | config (kbase name; not used by kbase itself) |
+| 16 | CFG_EVICTION_TIMER | event (kbase): apply eviction_timer |
 | 20 | INACTIVE_COMPUTE | firmware event |
 | 21 | INACTIVE_FRAGMENT | firmware event |
 | 22 | INACTIVE_TILER | firmware event |
@@ -745,10 +1020,19 @@ GLB req/ack bits:
 | 24 | PERFCNT_THRESHOLD | firmware event |
 | 25 | PERFCNT_OVERFLOW | firmware event |
 | 26 | IDLE | firmware event: all groups idle |
-| 30 | DEBUG_CSF_REQ | |
-| 31 | DEBUG_HOST_REQ | |
+| 27 | FATAL (ack only, kbase) | firmware sets it, as a level, when it hit an unrecoverable error; read GLB output `fatal_status`/`fatal_info`, then reset the GPU |
+| 30 | DEBUG_CSF_REQ | firmware event: the firmware has a debug request for the host |
+| 31 | DEBUG_HOST_REQ | host event: a debug request in debug_req is pending |
 
 Host request bits are [10:0] (plus STATE); firmware event bits are [26:20].
+
+kbase's global initialisation (compare panthor's in 8.4): if the host powers the shader cores itself (optional mode) write
+SHADER_PWRFEATURES = 1 on v12/v13; set `core_en_mask` and toggle CFG_ALLOC_EN; set poweroff_timer (and its config word) and toggle
+CFG_POWEROFF_TIMER; set progress_timer (timeout divided by 1024) and toggle CFG_PROGRESS_TIMER; set idle_timer_config SLEEP_ON_IDLE
+when the firmware may sleep by itself; set eviction_timer and toggle CFG_EVICTION_TIMER; write ack_irq_mask = CFG_ALLOC_EN, PING,
+CFG_PROGRESS_TIMER, CFG_POWEROFF_TIMER, IDLE_ENABLE, PROTM_ENTER, PROTM_EXIT, FWCFG_UPDATE, CFG_EVICTION_TIMER, ITER_TRACE_ENABLE,
+FATAL, DEBUG_CSF_REQ, IDLE_EVENT, plus STATE when it uses the GLB STATE field, keeping the performance-counter bits as they were;
+ring doorbell 0 and wait for all the CFG acks.
 
 GLB output:
 
@@ -756,9 +1040,12 @@ GLB output:
 |-------:|-------|-------|
 | 0x00 | ack | |
 | 0x08 | doorbell_ack | |
-| 0x10 | halt_status | 0 OK, 0x4E panic, 0x4F watchdog |
+| 0x10 | halt_status | panthor: 0 OK, 0x4E panic, 0x4F watchdog. kbase names the same word FATAL_STATUS: 0 OK, 1 firmware assert, 2 unexpected exception, 3 hang (watchdog), 4 power-delegation error, 5 unexpected GLB request, 6 no cores available, 7 DMA controller failure. The two value sets differ; panthor only logs the value. Treat any non-zero value as fatal and log it raw |
 | 0x14 | perfcnt_status | |
-| 0x18 | perfcnt_insert | |
+| 0x18 | perfcnt_insert | index of the next counter sample the firmware will write (10.12) |
+| 0x20 | fatal_info | 64-bit (kbase): extra information for FATAL |
+| 0xFE0..0xFEC | debug_arg_out[0..3] | kbase: results of a debug request |
+| 0xFFC | debug_ack | |
 
 ### 8.7 Halt, stop and fast reset
 
@@ -920,15 +1207,25 @@ CSG input (offsets in the CSG input block):
 | 0x04 | ack_irq_mask | which ack changes raise JOB IRQ bit n |
 | 0x08 | doorbell_req | bit j toggled = CS j has a request |
 | 0x0C | cs_irq_ack | bit j: host's copy of cs_irq_req (acknowledges CS j events) |
+| 0x18 | allow_neural | 64-bit neural-engine mask (kbase, v14.8 parts with a neural engine) |
 | 0x20 | allow_compute | 64-bit shader core mask for compute |
 | 0x28 | allow_fragment | 64-bit shader core mask for fragment |
 | 0x30 | allow_other | 32-bit tiler mask |
 | 0x34 | endpoint_req | [7:0] max compute cores, [15:8] max fragment cores, [19:16] max tiler, bit 20 exclusive compute, bit 21 exclusive fragment, [31:28] CSG priority |
-| 0x38 | endpoint_req2 | 64-bit form of endpoint_req with the same field positions in its low 32 bits; used instead of `endpoint_req` when the global interface version is >= 4.0.0 |
+| 0x38 | endpoint_req2 | 64-bit form of endpoint_req: the low 32 bits as above, plus [39:32] max neural engines, [47:40] compute priority threshold (0..0xFF), [51:48] compute priority ratio (0..0xF) (kbase). Used instead of `endpoint_req` on newer firmware (below) |
 | 0x40 | suspend_buf | 64-bit GPU VA |
 | 0x48 | protm_suspend_buf | 64-bit GPU VA |
 | 0x50 | config | [3:0] address space number |
-| 0x54 | iter_trace_config | |
+| 0x54 | iter_trace_config | kbase writes a per-group identifier here when iterator tracing is enabled (GLB req bit 11) |
+| 0x58 | endpoint_task_limit | kbase, arch >= 14.8.4 only: endpoint task limit configuration (kbase leaves the default) |
+| 0x60 | dvs_buf | 64-bit (kbase): deferred vertex shading buffer; [11:0] size, [63:12] pointer (4 KiB aligned) |
+
+Which endpoint-request word to use: kbase writes the 64-bit form at 0x38 when the GPU is arch >= 14.8.4, and otherwise writes the
+low word at 0x34 and the high word at 0x38 (an unaligned 64-bit field whose high word is zero on parts without a neural engine).
+panthor writes the 64-bit form at 0x38 when the global interface version is >= 4.0.0, else only the 32-bit word at 0x34. The two rules
+can differ only for a firmware whose interface version and GPU revision fall on different sides of the two thresholds; mainline
+follows the interface-version rule, which tests what the firmware actually implements.
+The upper fields are 0 unless a neural engine is present or the host wants to tune compute priority; 0 is the firmware default.
 
 CSG req/ack bits:
 
@@ -949,10 +1246,10 @@ CSG output:
 | 0x00 | ack | |
 | 0x08 | doorbell_ack | |
 | 0x0C | cs_irq_req | bit j differs from cs_irq_ack = CS j has an event |
-| 0x10 | status_endpoint_current | |
-| 0x14 | status_endpoint_req | |
+| 0x10 | status_endpoint_current | endpoints currently allocated: [7:0] compute, [15:8] fragment, [19:16] tiler, [31:24] neural (kbase) |
+| 0x14 | status_endpoint_req | endpoints requested: same fields, plus bit 20 exclusive compute, bit 21 exclusive fragment, bit 22 exclusive neural (kbase) |
 | 0x18 | status_state | bit 0 IDLE |
-| 0x1C | resource_dep | |
+| 0x1C | resource_dep / progress_timer_state | panthor calls it resource_dep and does not read it; kbase calls the old meaning deprecated and reads it as PROGRESS_TIMER_STATE after a PROGRESS_TIMER_EVENT: the endpoint that made no progress, 0 compute, 1 fragment, 2 tiler, 3 neural |
 
 CS input:
 
@@ -967,7 +1264,7 @@ CS input:
 | 0x28 | heap_end | 64-bit |
 | 0x30 | ringbuf_input | 64-bit GPU VA of the ring input page (insert, extract) |
 | 0x38 | ringbuf_output | 64-bit GPU VA of the ring output page (extract, active) |
-| 0x40 | instr_config | |
+| 0x40 | instr_config | kbase: [3:0] address space (JASID) of the instrumentation buffer, [7:4] event size, [23:16] event state; 0 disables instrumentation |
 | 0x44 | instrbuf_size | |
 | 0x48 | instrbuf_base | 64-bit |
 | 0x50 | instrbuf_offset_ptr | 64-bit |
@@ -982,6 +1279,7 @@ CS req/ack bits:
 | 9 | IDLE_PROTM_PENDING | config |
 | 10 | IDLE_EMPTY | config: count a CS with an empty ring as idle |
 | 11 | IDLE_RESOURCE_REQ | config |
+| 12 | IDLE_SHARED_SB_DEC | config (kbase): count a CS waiting on a shared scoreboard decrement as idle |
 | 26 | TILER_OOM | firmware event: tiler heap exhausted |
 | 27 | PROTM_PENDING | firmware event |
 | 30 | FATAL | firmware event: unrecoverable CS error |
@@ -993,17 +1291,19 @@ CS output:
 |-------:|-------|-------|
 | 0x00 | ack | |
 | 0x40 | status_cmd_ptr | 64-bit GPU VA of the current instruction |
-| 0x48 | status_wait | [15:0] scoreboard mask, [19:16] SB source (0 none, 8 WAIT instruction), [27:24] sync condition (0 LE, 1 GT), bit 28 PROGRESS, bit 29 PROTM, bit 30 SYNC_64B, bit 31 SYNC wait |
-| 0x4C | status_req_resource | |
+| 0x48 | status_wait | [15:0] scoreboard mask, [19:16] SB source (0 none, 8 WAIT instruction), [27:24] sync condition (0 LE, 1 GT, 5 GE (kbase)), bit 28 PROGRESS, bit 29 PROTM, bit 30 SYNC_64B, bit 31 SYNC wait |
+| 0x4C | status_req_resource | resources the CS is requesting (kbase): bit 0 compute, bit 1 fragment, bit 2 tiler, bit 3 IDVS, bit 4 neural |
 | 0x50 | status_wait_sync_ptr | 64-bit address being waited on |
 | 0x58 | status_wait_sync_value | low 32 bits of the reference value |
-| 0x5C | status_scoreboards | |
+| 0x5C | status_scoreboards | [15:0] bit n = scoreboard entry n is non-zero (kbase) |
 | 0x60 | status_blocked_reason | [3:0]: 0 unblocked, 1 SB wait, 2 progress wait, 3 sync wait, 4 deferred, 5 resource, 6 flush |
 | 0x64 | status_wait_sync_value_hi | high 32 bits (64-bit waits) |
 | 0x80 | fault | [7:0] exception type, [31:8] exception data |
 | 0x84 | fatal | same layout |
 | 0x88 | fault_info | 64-bit (usually the faulting address) |
 | 0x90 | fatal_info | 64-bit |
+| 0xA0, 0xA4, 0xA8 | fault_trace_id0, fault_trace_id1, fault_trace_task | kbase: trace identifiers of the work that caused the last fault (logged only) |
+| 0xB0, 0xB4, 0xB8 | fatal_trace_id0, fatal_trace_id1, fatal_trace_task | kbase: the same for the last fatal error |
 | 0xC0 | heap_vt_start | count of VERTEX_TILER_STARTED heap operations |
 | 0xC4 | heap_vt_end | count of VERTEX_TILER_COMPLETED |
 | 0xCC | heap_frag_end | count of FRAGMENT_COMPLETED |
@@ -1152,7 +1452,7 @@ The sequence is padded with NOPs to a multiple of 64 bytes (8 instructions). Wit
 | # | Instruction | Effect |
 |--:|-------------|--------|
 | 1 | MOVE32 r(X+2) = latest_flush | flush id from the submit |
-| 2 | FLUSH_CACHE2 L2 clean+invalidate, LSC clean+invalidate, other invalidate, flush id r(X+2), wait mask 0, signal slot 0 (low 16 bits 0x0233) | the flush is skipped if one already happened since latest_flush (unverified exact rule) |
+| 2 | FLUSH_CACHE2 L2 clean+invalidate, LSC clean+invalidate, other invalidate, flush id r(X+2), wait mask 0, signal slot 0 (low 16 bits 0x0233) | flush reduction: the CS may skip the flush when a flush already happened after `latest_flush` was sampled; the exact comparison is not given by any source (section 19), and correctness never depends on it because a stale or small ID only causes an extra flush |
 | 3 | MOVE48 r(X..X+1) = stream_addr | |
 | 4 | MOVE32 r(X+2) = stream_size | |
 | 5 | WAIT scoreboard mask 0x0001 | wait for the flush (slot 0) |
@@ -1264,7 +1564,10 @@ Chunk: `chunk_size` bytes (128 KiB .. 8 MiB, multiple of 4 KiB), 4 KiB aligned. 
 | 0x00 | next (u64): `(next_chunk_va & ~0xFFF) | (chunk_size >> 12)`; 0 for the last chunk |
 | 0x08 | 14 x u32 must be zero |
 
-Heap context: 32 bytes, zero-initialised, owned by the firmware/tiler; contents not documented. Allocated in a per-VM pool: one
+Heap context: 32 bytes, zero-initialised, owned by the firmware/tiler. kbase documents one field: the u64 at offset 0 is the head of
+the heap's free-chunk list, in the chunk-header encoding (`(chunk_va & ~0xFFF) | (chunk_size >> 12)`, 0 = empty); the chunks on that
+list are linked through their own headers. kbase's memory-pressure reclaim walks this list, frees chunks from its head (keeping at least a minimum count) and writes the new head back. Offsets 8..31 are private to the
+firmware: no source describes them, and a driver must only zero them at creation. Allocated in a per-VM pool: one
 buffer of `128 * stride` bytes rounded up to 4 KiB, `stride = align(32, L2 line size)` where the line size is
 `1 << L2_FEATURES[7:0]`. Heap `id` (0..127) uses the context at `pool_va + id * stride`; the kernel finds the heap from the context
 VA the firmware reports (`heap_address`) as `(heap_address - pool_va) / stride`. The CS points at it with HEAP_SET.
@@ -1275,7 +1578,9 @@ new chunk is placed in front, its `next` pointing at the previous first chunk), 
 the first chunk VA. `target_in_flight` is the number of render passes allowed in flight before the kernel stops growing the heap.
 
 User-space setup (Mesa): write a TILER_HEAP descriptor (Descriptors companion) with `size` = chunk size, `base` = first chunk VA,
-`bottom` = base + 64, `top` = base + chunk size; point TILER_CONTEXT.heap at it; run HEAP_SET with the heap context VA once per queue;
+`bottom` = base + 64, `top` = base + chunk size (kbase reads the same 32 bytes as: u32 word 0, u32 size, u64 pointer at 8, u64 low
+pointer at 16, u64 high pointer at 24; the tiler keeps the chunk it is currently filling in `pointer`, in the chunk-header encoding,
+and kbase's reclaim may also free chunks linked behind it when user space passed the descriptor's VA at heap creation); point TILER_CONTEXT.heap at it; run HEAP_SET with the heap context VA once per queue;
 install a TILER_OOM exception handler with SET_EXCEPTION_HANDLER.
 
 Per render pass: HEAP_OPERATION vertex/tiler started before the first draw, vertex/tiler completed after FINISH_TILING, then
@@ -1301,6 +1606,93 @@ Mesa's OOM handler (user stream, called by the firmware when no chunk is given):
 "first" or "middle" incremental-render FBD, increments a counter in its OOM context, runs FINISH_FRAGMENT on the completed chunk range,
 zeroes the completed-chunk fields in the tiler context (offsets 0, 40, 48) and flushes caches. The final fragment pass then uses the
 "last" FBD if the counter is non-zero.
+
+### 10.11 Protected mode
+
+panthor does not implement protected mode (it skips PROT firmware sections and never acknowledges PROTM_PENDING). kbase does; its
+procedure is below. Protected mode is optional: a driver without it must leave CS PROTM_PENDING unacknowledged, and a stream that
+reaches a PROT_REGION instruction then stalls until the group is terminated.
+
+Requirements:
+
+- A protected-memory allocator provided by the platform (the secure world). kbase finds it through the DT phandle property
+  `protected-memory-allocator` on the GPU node; without it protected mode is unsupported. The host cannot read or write protected
+  memory; it only obtains physical pages from the allocator and maps them.
+- Firmware IFACE sections with the PROT flag (bit 5; in the shipped images the 256 KiB section at MCU VA 0x03000000, RD, WR, cached,
+  no data) are backed with protected pages and mapped in the MCU VM like the other sections.
+- Each group that may use protected mode gets a protected suspend buffer of the CSG `protm_suspend_size`, from protected memory,
+  mapped in the MCU VM; its MCU VA goes into CSG input `protm_suspend_buf` (0x48) whenever the group is put on a slot.
+
+Entering (kbase `scheduler_group_check_protm_enter`):
+
+1. A CS that reaches a protected region raises PROTM_PENDING (CS ack bit 27 toggled). The host records it per group.
+2. At a scheduling point, only if the GPU is not already in (or entering or leaving) protected mode, only for the highest-priority
+   group that is running on its slot, and only if its address space is enabled: acknowledge PROTM_PENDING on each pending CS of that
+   group (copy CS ack bit 27 into CS req). Do not acknowledge PROTM_PENDING after step 3 has been sent: the firmware samples those ack
+   bits when it receives PROTM_ENTER, and a later ack might never be acted on.
+3. Stop issuing MMU commands (kbase holds a lock against them for the whole transition, so that no lock region is held when the GPU
+   switches), toggle GLB req bit 4 PROTM_ENTER and ring doorbell 0.
+4. Wait for the GLB ack of PROTM_ENTER (normal ack timeout), then poll GPU_STATUS bit 7 (PROTECTED_MODE_ACTIVE) every 10 us for up
+   to 50 ms, stopping early if the firmware has already left protected mode (step 6). A timeout of either wait means a full reset
+   (15.4).
+5. While the GPU is in protected mode the host-visible performance and IPA counters stop counting (kbase marks them as such).
+
+Leaving:
+
+6. When the protected work is done, or when the host sends any request that needs the firmware (kbase sends PING to force it), the
+   firmware leaves protected mode and raises GLB PROTM_EXIT (ack bit 23 toggled). Acknowledge it by copying ack bit 23 into req, and
+   resume normal scheduling. kbase forces an exit with a PING when a group has stayed in protected mode longer than its protected
+   progress timeout; if no PROTM_EXIT follows, it resets the GPU.
+7. A GPU reset always leaves protected mode: kbase's "leave protected mode" operation at the GPU level is a soft reset, and it
+   checks GPU_STATUS bit 7 is clear after every reset. GPU_CMD SET_PROTECTED_MODE (5) is a job-manager-era command; on CSF the
+   firmware performs the switch.
+
+### 10.12 Performance counters
+
+panthor does not use the counter interface; kbase's sampling protocol (`hwcnt/backend/mali_kbase_hwcnt_backend_csf_if_fw.c`,
+`mali_kbase_hwcnt_backend_csf.c`) is:
+
+Sizes, read once after boot:
+
+- Block size: PRFCNT_FEATURES (GPU_CONTROL 0x068, v11+) [7:0] * 256 bytes; without that register 256 bytes (64 values of 4 bytes).
+- From the global control block: hardware bytes = `perfcnt_size[15:0] * 256`, firmware bytes = `perfcnt_size[31:16] * 256`,
+  metadata bytes = `prfcnt_features[3:0] * 256` (8.5). Firmware bytes must be 0, one block (global firmware block only), or
+  `(1 + group_num)` blocks (global block plus one per CSG slot); anything else is unsupported.
+- One sample = metadata + firmware + hardware bytes.
+
+Ring buffer: `count` samples, `count` a power of two and at most 255 (it goes into an 8-bit field); kbase maps it in the MCU VM at
+VA 0x1_0000_0000, GPU write-only, no-exec, non-cacheable, and reads it from the CPU.
+
+Enabling (all GLB input fields; then ring doorbell 0 and wait for the PRFCNT_ENABLE ack):
+
+1. `perfcnt_as` (0x24) = the address space the buffer is mapped in (0 = MCU VM); `perfcnt_base` (0x28) = buffer VA;
+   `perfcnt_extract` (0x30) = 0.
+2. Counter enable bitmaps, one bit per group of 4 counter values of a block (bit n enables values 4n..4n+3; kbase builds the 32-bit
+   word from its 128-bit per-value map):
+   `perfcnt_csf_enable` (0x50, front end), `perfcnt_shader_enable` (0x54), `perfcnt_tiler_enable` (0x58), `perfcnt_mmu_l2_enable`
+   (0x5C), `perfcnt_fw_enable` (0x48), `perfcnt_csg_enable` (0x4C), and on neural-engine parts `perfcnt_neural_enable` (0x60).
+   `perfcnt_csg_select` (0x44) = mask of CSG slots to count (kbase: all, `(1 << group_num) - 1`).
+3. `perfcnt_config` (0x40) = `count` in [7:0], counter set in [9:8] (0 primary, 1 secondary, 2 tertiary), bit 10 = 1 (write the
+   metadata blocks).
+4. Set ack_irq_mask bits 5 (ENABLE), 6 (SAMPLE), 24 (THRESHOLD) and 25 (OVERFLOW); set GLB req bit 5 PRFCNT_ENABLE to 1 (a config
+   bit, written as a level).
+
+Disabling: clear req bit 5 (level), ring doorbell 0, wait for its ack, and clear the four ack_irq_mask bits.
+
+Sampling: toggle GLB req bit 6 PRFCNT_SAMPLE and ring doorbell 0. When its ack arrives the firmware has written a new sample.
+`perfcnt_extract` (GLB input 0x30, host) and `perfcnt_insert` (GLB output 0x18, firmware) are free-running u32 sample indices; the
+samples `extract .. insert - 1` are ready, sample `i` is at byte `(i & (count - 1)) * sample_size`. After reading them the host
+writes the new `perfcnt_extract`. The firmware raises THRESHOLD (bit 24) when the buffer is filling up and OVERFLOW (bit 25) when samples
+were lost; acknowledge both by copying the ack bit into req, consume the samples on THRESHOLD, and treat OVERFLOW as lost data (kbase
+treats it as a recoverable error). Counter values are cleared at each
+sample, so a sample holds the counts since the previous one.
+
+Sample layout, in blocks of the block size, in this order: metadata blocks; firmware blocks (global, then one per CSG slot); one
+front-end (CSF) block; one tiler block; one memory-system block per L2 slice (MEM_FEATURES [11:8] + 1); one shader-core block per
+bit position up to the highest set bit of SHADER_PRESENT (absent cores keep their slots); on v14.8 parts with a neural engine, one
+neural block per shader-core position. Each block starts with 4 header words: words 0 and 1 are a 64-bit GPU timestamp (kbase reads
+the sample time from the first block after the metadata), word 2 is the enable mask the block was sampled with, word 3 is not named; the
+counters follow as u32 values. The meaning of each counter is product-specific and outside this document.
 
 ## 11. Rendering and compute state
 
@@ -1433,6 +1825,13 @@ slow boot instead.
 | `latest_flush` from user space | Bits [30:24] must be 0 (reserved); reject otherwise |
 | arch_major not 10..14 | Not supported (v15 hardware has no kernel support at these commits) |
 | G715 / G720 / G725 marketing names | Depend on core count and GPU_FEATURES bit 2, not only on GPU_ID |
+| Erratum GPU2019_3901 (kbase: TODX, TGRX, TVAX, TTUX; all revisions) | Before an AS FLUSH_MEM while the L2 is on: send LOCK and wait for it, flush the LSC with GPU_CMD (LSC clean+invalidate, 0x3004) and wait, wait (up to 50 ms) for SHADER_PWRTRANS to read 0, then send FLUSH_PT instead of FLUSH_MEM. Shader cores powering down could otherwise drop the LSC flush for unmapped pages. kbase also blocks MMU commands while it changes the shader core mask on these parts. panthor's GPU_CMD flush (9.4) includes the LSC but does not wait for SHADER_PWRTRANS; follow kbase on these parts |
+| Erratum TURSEHW_2716 (kbase: TTUX and later, TTIX, TKRX, TDRX) | Before letting the MCU wake from sleep (re-enabling MCU doorbells), poll AS0 AS_STATUS bit 1 (AS_ACTIVE_INT) until 0; if it stays set, reset the GPU |
+| Erratum TITANHW_2922 (kbase: TTUX r0p1 and later revisions listed, TTIX r0p0, TKRX r0p0) | Write MCU_CONTROL = 0 only after the L2 has powered off (7.6) |
+| Erratum TITANHW_2938 (kbase: TODX..TTIX) | When the GPU sleep feature is used: after a FLUSH_MEM issued while the L2 is powering down, poll L2_PWRTRANS until 0 |
+| Erratum TURSEHW_1997 (kbase: TTUX r0p0 and r0p1) | Do not use GPU sleep (MCU sleep while the host keeps the L2 on) |
+| Firmware sleep-on-idle (kbase) | Only from arch 11.8.10 (arch_major > 11, or 11 with minor >= 8 and rev >= 10): idle_timer_config bit 9 |
+| MCU fault on AS0 (kbase) | A page fault in AS0 is a firmware bug: kbase reports it and resets the GPU without processing other faults |
 
 ## 17. Kernel-to-user interface (panthor, driver version 1.9)
 
@@ -1511,26 +1910,65 @@ SET_USER_MMIO_OFFSET; 1.6 COUNTER_EN (cycle counter enable for user timestamps);
 12. Multi-group scheduling with priorities and AS eviction (10.6, 9.2); timeouts and full reset (15.3, 15.4).
 13. Runtime PM and DVFS (15.1, 15.2). Test: suspend/resume with a queue mid-stream.
 14. v14 only: PWR_CONTROL delegation and retract (7.5, 7.6).
+15. Optional: performance counters (10.12). Test: enable, sample twice around a compute job, and see the shader-core cycle counters
+    grow only in the second sample.
+16. Optional: firmware log through the `fwlog` trace buffer and the `Log verbosity` CONFIG entry (8.2). Test: raise the verbosity and
+    see the insert offset advance.
+17. Optional, needs a platform protected-memory allocator: protected mode (10.11). Test: a stream with a protected region completes and
+    GLB PROTM_EXIT arrives.
 
 ## 19. Open gaps
 
-- Nothing in this document has been tested on hardware.
-- Protected mode (PROT sections, protm_suspend_buf, PROTM_ENTER/EXIT, PROT_REGION) is not covered beyond the field names.
-- Performance counters (GLB perfcnt_* fields, PERFCNT events): the field offsets are known, but panthor does not use them and their
-  encodings and the sampling protocol are not documented.
-- CONFIG, FUTF_TEST, TRACE_BUFFER and TIMELINE_METADATA firmware entries are skipped; their formats are not documented.
-- Heap context contents, PWR_OVERRIDE0/1 and PWR_KEY usage, the fields of AS_FAULTEXTRA, the OUTA_BITS encoding, the meaning of most
-  GPU_FEATURES bits and the exact L2_FEATURES field layout are unknown (unverified).
-- The meaning of the upper 32 bits of `endpoint_req2` is not documented (panthor writes only the low-word fields).
-- Which products use firmware `arch10.10` and the G310 firmware path (`arch10.12`, inferred from Mesa's product id) are unverified.
-- The number of doorbells a chip implements cannot be read from a register; only the window size bounds it (24 in 2 MiB). A driver
-  needs 17 (unverified whether every SoC maps that many).
-- Only the first L2 core group is powered; multi-core-group configurations are unsupported.
-- Whether v14 keeps the GPU_CONTROL PRESENT/READY/PWRON/PWRTRANS registers is unverified (panthor does not use them there).
-- Whether the v10..v13 firmware always has shader cores and tiler powered down before the host powers off the L2 is unverified.
-- v15 (and any later) hardware is not supported by the kernel at these commits; only its descriptors and CS encodings (Mesa genxml)
-  and the 64-bit GPU ID layout are documented. How the 64-bit GPU ID is read over MMIO is unverified.
-- panthor's v10..v13 L2 power-on poll condition is satisfied while L2_READY is still 0 (7.3); whether real hardware needs the
-  stricter wait recommended there is untested.
-- Mesa's model table has no entries for G510, G620 and G625; their tile-buffer sizes and rates are unknown.
-- Display and video engines: these GPUs have none (sections 12 and 13 omitted).
+Gaps that no source answers. Each says what is unknown, what was searched (panthor, tyr, Mesa genxml/model/gallium, kbase g29p1
+including its uapi headers and the Bifrost tree, the linux-firmware images, and the other reference trees for the register names),
+and the experiment that would settle it.
+
+- **v15 (arch 15) kernel support** (no public source). The 64-bit GPU_ID access and the DISCOVER block and block base offsets are
+  now known from Arm's unmerged RFC (1, 5.8). Still unknown: the register offsets inside the moved GPU_CONTROL block (0x3000) and
+  the doorbell and LATEST_FLUSH placement on v15, and the firmware container v1.0 (8.2: the header word at 0x08, IFACE flag bits
+  28 and 29, and whether the multi-hundred-MiB zero sections must be backed or only reserved). kbase g29p1 stops at v14.8 and the
+  RFC does not touch the firmware loader. Experiment: once the RFC or a later kbase release is public in full, compare; on a v15
+  board, load arch15.8 with only the flag-28 sections left unbacked and watch MCU_STATUS and the MCU's AS0 faults.
+- **PWR_OVERRIDE0/1 field layout** (hardware internal, not needed by a driver: panthor and the Valhall kbase never write them). Only "power manager override settings" (kbase register list) and one platform write (5.1).
+  Experiment: none safe without Arm documentation; leave both registers untouched.
+- **AS_TRANSCFG OUTA_BITS encoding** (not needed by a driver: every driver writes 0, the reset value). No driver writes a non-zero value or defines the field. Experiment: set OUTA_BITS to small
+  values on an AS whose page tables map a page above 2^32 and see at which value accesses fault with ADDR_SIZE_FAULT_OUT.
+- **DOORBELL_FEATURES (0x0C0, v11+; DISCOVER 0x060 on v15) layout** (not needed by a driver: the doorbell count comes from the DT window, 5.6). Mapped by kbase and named by the v15 RFC, read by nobody. Experiment: read it on v11..v14 boards and compare with
+  the DT window's doorbell count.
+- **GPU_FEATURES bits other than 2, 3, 4, 5 on v10..v14** (no public source; the v15 RFC names bits 0, 1 and 6 for v15 only, 5.8). No v10..v14 driver reads them. Experiment: read the register on several parts and correlate.
+- **Heap context bytes 8..31** (hardware internal, not needed by a driver: it only zeroes them). Only word 0 (free-list head) is described (10.10); the rest is firmware-private.
+- **Type-5 firmware entry** (8.2; not needed by a driver) in the v0 images: known to no driver; skipped safely because its OPTIONAL bit is set.
+- **`WA_CFG0` bits** (8.2; no public source, and not needed: the image default is used unless a DT supplies a value): the per-product workaround bits a platform may pass through `quirks-ext` are not listed anywhere.
+- **FLUSH_CACHE2 flush-reduction rule** (10.8; hardware internal, not needed by a driver, which only passes the value through): the comparison the CS makes between the flush ID operand and LATEST_FLUSH is not given
+  by any source (Mesa, panthor and kbase only pass the value through; the JM documents describe the same idea for JS_FLUSH_ID_NEXT,
+  see [MaliValhallJm.md](MaliValhallJm.md)). Experiment: submit two jobs with the same old `latest_flush`, the second after a host
+  cache flush, and check with a GPU-written then CPU-read buffer whether the second job's flush ran.
+- **G510, G620 and G625 tile-buffer sizes and rates** (no public source; user-space only, not needed by the kernel driver). Mesa's model table has no entries and kbase carries no such table.
+  Experiment: none needed for the kernel; user space can pick the smallest known values (G310v1 row) until measured.
+- **Display and video:** these GPUs have none (sections 12 and 13 omitted). Not a gap.
+
+### Needs a hardware test
+
+Facts that a source documents but that only a run on real hardware can confirm. Nothing in this document has been tested on
+hardware yet.
+
+- PWR_IRQ COMMAND_NOT_ALLOWED / COMMAND_INVALID position (5.3): bits 30/31 (panthor, kbase register description) or 6/7 (kbase
+  interrupt mask). Test: issue a POWER_UP for a delegated domain on v14 and see which RAWSTAT bit sets.
+- The v10..v13 power-off order (7.6): kbase and panthor power off only the L2 after the MCU halt, relying on the firmware to have
+  turned the shader cores off. Test: halt the MCU, read SHADER_READY and TILER_READY before writing L2_PWROFF.
+- The L2 power-up wait (7.3): kbase waits for `L2_PWRTRANS == 0 && L2_READY == L2_PRESENT`; panthor effectively does not wait. Test:
+  read L2_READY immediately after L2_PWRON and after the wait.
+- Powering all of L2_PRESENT (kbase) versus bit 0 only (panthor) (7.3) on a part whose L2_PRESENT has more than one bit, if one exists.
+- AS_FAULTEXTRA (5.5): the secondary fault address per kbase. Test: provoke a fault on an access that crosses a page boundary and
+  compare with AS_FAULTADDRESS.
+- MMU_IRQ bits [31:16] (5.4): command-completed (panthor) or bus error (kbase). Test: unmask one bit, send an AS UPDATE, and see
+  whether it fires.
+- Doorbell count rule (5.6): kbase derives it from the DT window. Test: ring the last doorbell of the window on each SoC.
+- The protected-mode sequence (10.11) and the counter sampling protocol (10.12): taken from kbase only; protected mode also needs a
+  platform protected-memory allocator.
+- The firmware entry layouts decoded from the images (8.2), and the claim that CONFIG writes and trace-buffer setup work with the
+  addresses shown there.
+- The errata workarounds in section 16 (kbase only).
+- The v15 layout of section 5.8 (from an unmerged RFC): the GPU_WIDE_ID access, the DISCOVER offsets and the block bases. Test: on a
+  v15 board read 0x000 as 32 and 64 bits and the DISCOVER registers, and check that 0x3000/0x3100/0x3800 respond as GPU_CONTROL,
+  MCU_CONTROL and PWR_CONTROL.

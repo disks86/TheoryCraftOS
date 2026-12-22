@@ -207,3 +207,40 @@ main document, sections 11 and 16.3.
 | 22019537964 | all |  |  |  |  |  | (none: handled by version checks or not needed in user space) |
 | 22020521218 | all | all | all | all | all |  | (none: handled by version checks or not needed in user space) |
 | 22023388425 |  |  |  |  |  | all | (none: handled by version checks or not needed in user space) |
+
+## What each Mesa workaround does
+
+Written by hand from the Mesa files listed in the table above (27.0.0-devel). The platforms and steppings are those of the table;
+"Vulkan" is the `anv` driver, "Gallium" the `iris` driver. Workarounds that both drivers implement are described once.
+
+| Identifier | Action |
+|---|---|
+| 14017794102, 14023061436 | Ray-tracing dispatch must not be preempted mid-thread: clear "BTD mid-thread preemption" in `3DSTATE_BTD`, and clear "thread preemption" in the interface descriptor of every compute walker that runs in BTD mode (the ray-tracing trampoline). Graphics version 35 and later always do this. |
+| 14018283232 | When the depth-bounds test is enabled and the bound fragment shader can discard pixels, emit `RESOURCE_BARRIER` (immediate type, signal colour stage, wait pixel stage) before the draw. The condition is tracked as a toggle: the barrier is emitted each time the condition becomes true, and the internal draws Mesa issues itself (copies, blits, simple shaders) reset the toggle first. |
+| 14018471104 | Set "enable sampler route to LSC" in `RENDER_SURFACE_STATE` only when the view's minimum-LOD clamp is 0.0 (in addition to the usual conditions: 2D, single layer, supported format). |
+| 14018813551, 14021821874, 14026600921 | Ray-tracing stack IDs: use 2048 stack IDs per Xe-core (the "stack ID control override" value 0 in the ray-tracing globals), and size the per-ray stack as the workaround requires; Mesa's comment says its ray-tracing lowering already uses the required stack size of 64 (the stack-size fields of the globals are in 64-byte units). |
+| 14018912822 | Opt-in (driver configuration option, default off): with multisampling, a destination colour or alpha blend factor of ZERO is replaced by CONST_COLOR or CONST_ALPHA, and the corresponding blend-constant channels are forced to 0.0, in `BLEND_STATE`, `3DSTATE_PS_BLEND` and `COLOR_CALC_STATE`. Re-emit blend state when the sample count crosses 1. |
+| 14019166699 | When a geometry or tessellation stage, or the fragment stage through an SBE override, uses the primitive ID, set `3DSTATE_VFG` distribution granularity to instance level instead of batch level. |
+| 14019708328 | Buffer surfaces must not carry the buffer length in the auxiliary-surface-address field: allocate a 4 KiB dummy buffer and point `RENDER_SURFACE_STATE` "auxiliary surface base address" of every buffer surface at it (the auxiliary mode stays none); shaders then read buffer sizes from other descriptor data. |
+| 14019857787 | At context start, set "enable out-of-order reads in RCPB" in `3DSTATE_3D_MODE` (with its mask bit). |
+| 14022863161 | Ray queries on the compute engine need their own ray-query memory: allocate a second ray-query buffer (and shadow buffers) and use it for command buffers that run on compute queues. |
+| 14024015672 | The render-cache "RHWO" optimisation is disabled by default at context start (`3DSTATE_3D_MODE` "RCC RHWO optimization disable" with its mask) and enabled only around multisample work (MSAA draws and resolves); a driver configuration option can keep it enabled for MSAA. |
+| 14024997852 | With a triangle-list topology and primitive restart (cut index) enabled, autostrip must be off. On change: `PIPE_CONTROL` with CS stall, then `VFL_SCRATCH_PAD` (0x62A8, masked) bits 6 autostrip disable and 9 partial autostrip disable, then read-modify-write `FF_MODE` (0x6210) bits 31 TE autostrip disable, 15 mesh autostrip disable and 16 mesh partial autostrip disable through the command streamer's ALU. Autostrip is enabled again for other draws. |
+| 14025112257 | Gallium on the compute engine: after every compute walker (and after blits executed on the compute batch) emit `PIPE_CONTROL` with state-cache invalidate. |
+| 14026781792 | Whenever Mesa rewrites `FF_MODE` (for 14024997852), it also sets bit 4 "TE patch control bug fix". |
+| 16018610683 | Largest shared local memory per work group on Xe2: 128 KiB instead of 160 KiB. |
+| 16020916187 | Mesh shaders that write the primitive shading rate also get layer and viewport slots in the mesh URB entry, initialised to 0, and autostrip must be disabled for them. |
+| 16021021469 | `XY_FAST_COLOR_BLT` must not be used on 96-bit formats (Mesa asserts it never does; use a 3D or compute clear). |
+| 16021232440 | No fast clear for colour surfaces whose level-0 width or height is exactly 16384. |
+| 16021867713 | Video: set "VDBOX pipeline architecture clock-gate disable" in every `VD_CONTROL_STATE` (and the one inside `AVP_VD_CONTROL_STATE`) used for pipeline initialisation and for the final memory-implicit flush. |
+| 16025326720 | Reduce the URB entry limits: tessellation control and task 1408 entries, mesh and geometry 1792. |
+| 16025857284 | `3DSTATE_TE` tessellation distribution level "patch" instead of "region". |
+| 16029281427 | When primitive restart is enabled with any strip topology (triangle strip and strip-with-adjacency, quad strip, line strips including continued and back-face variants), `3DSTATE_VFG` distribution mode must be "round robin strict", not "free". |
+| 16030144090 | Set "enable PS dependency on CP size change" in `3DSTATE_PS_EXTRA` when the pixel shader runs per sample; Mesa's own internal shaders never run per sample. |
+| 18035690555 | Compiler: insert a dummy `MOV` between two integer multiply-class instructions (`MUL`/`MAC`, `MACH`/`MACL`) that share the same second source, and between a non-multiply instruction and a following multiply that share it, in the register/regioning cases listed by the workaround. |
+| 18037648410 | `RESOURCE_BARRIER` that invalidates the vertex-fetch cache with GPGPU as the only signal stage must also signal the geometry stage. |
+| 18038825448 | Whenever coarse pixel shading changes from active to inactive (Mesa's internal draws turn it off), set "enable PS dependency on CP size change" in `3DSTATE_PS_EXTRA` of the next pixel shader. |
+| 18040209780 | Limit geometry-shader threads to 312 (the hardware configuration table reports 336; ignore that value). |
+| 18040903259 | On the render engine in GPGPU mode, a `PIPE_CONTROL` that writes a timestamp or immediate value after a compute walker must be split: first a `PIPE_CONTROL` with the same flush bits and CS stall but no post-sync operation, then one with only CS stall and the post-sync write. |
+| 22016140776 | Compiler: half-float (HF) math instructions must not use a scalar (broadcast `<0;1,0>`) source; expand the scalar with a `MOV` first, or, when the value is known uniform, encode the region as `<16;16,1>`. |
+| 22018390030 | Colour Tile4 surfaces that are not 3D and can be compressed get a vertical alignment of 8 rows (never 4); surfaces that still end up with vertical alignment 4 are never fast-cleared. Also required on graphics 35 and later. |

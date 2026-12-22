@@ -4,6 +4,10 @@ This file lists the instruction encodings of the second Kepler encoding, used by
 (Tegra K1) and GK210 (SM 3.2, 3.5, 3.7). Scheduling words come before every seven instructions; see
 [ShaderIsa.md](ShaderIsa.md#63-kepler-scheduling-words).
 
+Codegen emitters change a few bits after writing them (for example the source-1 negate flip of a subtraction); those
+adjustments are listed in [ShaderIsa.md](ShaderIsa.md#67-codegen-adjustments-applied-after-a-field-is-encoded) section 6.7
+and apply on top of the codegen rows below.
+
 Notation of the NAK tables. Each instruction has one table. A row gives the condition under which it applies
 ("always", or a test on the operands such as "src1 is a 32-bit immediate that does not fit 20 bits"), the bit range it
 writes, counted from bit 0 of the first 32-bit word of the instruction, and what goes there. A bold row is the opcode or the

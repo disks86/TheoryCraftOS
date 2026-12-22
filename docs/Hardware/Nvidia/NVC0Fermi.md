@@ -27,6 +27,8 @@ Companion files (generated tables):
   M2MF (0x9039) and copy-engine (0x90b5) methods.
 - [NVC0Fermi.TextureHeaders.md](NVC0Fermi.TextureHeaders.md): texture header (TIC) and sampler (TSC) word layouts.
 - [NVC0Fermi.Tables.md](NVC0Fermi.Tables.md): the memory-kind table and the PCI device ID list.
+- [NVC0Fermi.Video.md](NVC0Fermi.Video.md): the video decoder (MSVLD/MSPDEC/MSPPP, VP4 and VP5) and its command protocol
+  (section 13.3).
 
 Conventions: register addresses are BAR0 offsets. `mask(reg, m, v)` means read `reg`, clear the bits in `m`, set `v`,
 write back. "Wait for X" means poll with the timeout given (nouveau uses 2 s unless stated otherwise) and treat expiry as
@@ -34,8 +36,12 @@ an error. Bits are numbered from 0.
 
 ## 1. Scope and identification
 
-All Fermi parts are PCI Express display controllers (class 0x0300; compute-only boards may report 0x0302 (unverified)), vendor 0x10de.
-The driver identifies the chip from the BOOT0 register, never from the PCI device ID.
+All Fermi parts are PCI Express display controllers, vendor 0x10de. The class code is 0x0300 (VGA-compatible) on boards
+that drive displays, and 0x0302 (3D controller) on parts that are not the primary display adapter, such as the
+render-only GPU of an Optimus laptop. nouveau binds to the whole display base class 0x03 and, when it looks for the
+discrete GPU of a switchable-graphics laptop, accepts exactly the two sub-classes 0x0300 and 0x0302 (`nouveau_drm.c`
+PCI match table, `nouveau_acpi.c` DSM probe). The driver identifies the chip from the BOOT0 register, never from the
+PCI device ID.
 
 ### 1.1 Chips
 
@@ -105,10 +111,34 @@ CE1), video 0x90b1 (MSVLD), 0x90b2 (MSPDEC), 0x90b3 (MSPPP).
 ### 1.5 Unit counts
 
 The numbers of GPCs, TPCs, ROP partitions and frame-buffer partitions are read from the hardware (sections 5.6 and 9.6)
-because the same chip ships with units fused off. Full configurations commonly given for these chips are (unverified,
-not in the sources): GF100/GF110 4 GPC x 4 TPC, 6 FB partitions; GF104/GF114 2 GPC x 4 TPC, 4 FB partitions;
-GF106/GF116 1 GPC x 4 TPC, 3 FB partitions; GF108 1 GPC x 2 TPC; GF117 1 GPC x 2 TPC; GF119 1 GPC x 1 TPC. Each TPC holds
-one SM (32 CUDA cores on GF100/GF110, 48 on the others (unverified)).
+because the same chip ships with units fused off. The full (unfused) configuration of each die, from envytools
+`docs/hw/gpu.rst` (Fermi table; values in square brackets there are marked by envytools as its own estimate and are
+given here with "est."):
+
+| Chip | Core PCI IDs | HDA function ID | GPCs | TPCs per GPC | ROP partitions | Memory controllers | ZCULLs per GPC | Copy engines | Heads | PPCs per GPC | Subpartitions per partition | PBDMAs | Video engine |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| GF100 | 0x06c0-0x06df | 0x0be5 | 4 | 4 | 6 | 6 (est.) | 4 (est.) | 2 (est.) | 2 (est.) | - | 2 | 3 | VP4 |
+| GF104 | 0x0e20-0x0e3f | 0x0beb | 2 | 4 | 4 | 4 (est.) | 4 (est.) | 2 (est.) | 2 (est.) | - | 2 | 3 | VP4 |
+| GF114 | 0x1200-0x121f | 0x0e0c | 2 | 4 | 4 | 4 (est.) | 4 (est.) | 2 (est.) | 2 (est.) | - | 2 | 3 | VP4 |
+| GF106 | 0x0dc0-0x0ddf | 0x0be9 | 1 | 4 | 3 | 3 (est.) | 4 (est.) | 2 (est.) | 2 (est.) | - | 2 | 3 | VP4 |
+| GF116 | 0x1240-0x125f | 0x0bee | 1 | 4 | 3 | 3 (est.) | 4 (est.) | 2 (est.) | 2 (est.) | - | 2 | 3 | VP4 |
+| GF108 | 0x0de0-0x0dff, 0x0f00-0x0f1f | 0x0bea | 1 | 2 | 1 | 2 | 4 | 2 (est.) | 2 (est.) | - | 2 | 1 | VP4 |
+| GF110 | 0x1080-0x109f | 0x0e09 | 4 | 4 | 6 | 6 (est.) | 4 (est.) | 2 (est.) | 2 (est.) | - | 2 | 3 | VP4 |
+| GF119 | 0x1040-0x107f | 0x0e08 | 1 | 1 | 1 | 1 | 4 | 1 | 2 | - | 1 | 1 | VP5 |
+| GF117 | 0x1140-0x117f | none | 1 | 2 | 1 | 1 | 4 | 1 | none (envytools: 4 register sets, no display) | 1 | 2 | 1 | VP5 |
+
+A "-" means envytools gives no value. envytools counts copy-engine register sets ("PCOPYs") as an estimate of 2 on
+GF106/GF108/GF116; nouveau instantiates only CE0 on those chips (section 1.4), which is what a driver should follow.
+PBDMAs are envytools' "SPOONs" (the PFIFO subunits of section 10). The video column is from Mesa
+(`nvc0_video.c`: chipsets below 0xd0 are VP4, 0xd0 and above VP5). The GF117 PPC count agrees with nouveau
+(`gr/gf117.c`). For GF117 envytools records no display, while nouveau
+creates the GF119-style display engine for it (section 12); nouveau's behaviour is the one this document follows, and
+the fuse 0x022500 bit 0 decides at run time (section 7.2).
+
+Each TPC holds one SM. The number of CUDA cores per SM (32 on GF100/GF110, compute capability 2.0; 48 on the other
+chips, compute capability 2.1) is given by NVIDIA's CUDA C Programming Guide (NVIDIA, published), appendix "Compute
+Capabilities", section "Compute Capability 2.x", "Architecture". No driver programs or reads it; the scheduler-visible
+units are the TPC counts above.
 
 ## 2. Sources
 
@@ -154,7 +184,27 @@ Mesa:
 - `src/nouveau/mme/mme_fermi.h`, `mme_fermi.c`, `mme_fermi_sim.c` (macro engine instruction set).
 - `src/nouveau/nil/tiling.rs`, `copy.rs` (GOB layout).
 - `src/gallium/drivers/nouveau/nvc0/nvc0_screen.c`, `nvc0_winsys.h`, `nvc0_miptree.c`, `nvc0_resource.h`,
-  `nvc0_context.h`, `nvc0_tex.c`; `src/gallium/drivers/nouveau/nv50/nv50_miptree.c`.
+  `nvc0_context.h`, `nvc0_tex.c`, `nvc0_program.c`; `src/gallium/drivers/nouveau/nv50/nv50_miptree.c`.
+- `src/gallium/drivers/nouveau/nvc0/nvc0_video*.c`, `nouveau_vp3_video*.c` (video decoder, [NVC0Fermi.Video.md](NVC0Fermi.Video.md)).
+
+Other sources (not mainline; every fact taken from one of them names it where it is used):
+
+- envytools (commit f102b823): `rnndb/bus/pmc.xml`, `rnndb/bus/pbus.xml`, `rnndb/fifo/gf100_pfifo.xml`, `rnndb/falcon.xml`,
+  `rnndb/nv_defs.xml`, `rnndb/memory/gf100_pffb.xml`, `gf100_pbfb.xml`, `rnndb/gf100_pcounter.xml`,
+  `rnndb/graph/gf100_pgraph/pgraph.xml`, `rnndb/graph/g80_texture.xml`, `rnndb/graph/nv_m2mf.xml`,
+  `rnndb/graph/gf100_compute.xml`, `rnndb/fifo/gk104_copy.xml`, `rnndb/hw_blk.xml`, `envydis/macro.c` (macro ISA, reverse-engineered on
+  hardware), `docs/hw/gpu.rst`, `docs/hw/pciid.rst`, `docs/hw/bus/pmc.rst`, `docs/hw/fifo/dma-pusher.rst`, `docs/hw/fifo/puller.rst`, `docs/envydis/index.rst`,
+  `docs/hw/memory/g80-surface.rst`, `docs/hw/pm/gf100-clock.rst`, `docs/hw/pm/pdaemon/*.rst`, `docs/hw/pcounter/fermi.rst`,
+  `docs/hw/graph/fermi/ctxctl/intro.rst`, `docs/hw/vdec/vp3/*.rst`.
+- nvgpu (NVIDIA's Tegra driver, commit 7fbefcbf, under `drivers/gpu/nvgpu/`): `include/nvgpu/hw/gk20a/hw_ram_gk20a.h`,
+  `hw_pbdma_gk20a.h`, `hw_fifo_gk20a.h`, `common/mc/mc_gm20b.c`. These describe GK20A, the Kepler-class Tegra GPU whose PFIFO, PBDMA, RAMFC and
+  USERD layouts continue Fermi's; they are used here only where envytools gives the same register on GF100.
+- nvidia-open-gpu-kernel-modules: `src/common/inc/swref/published/turing/tu102/dev_fbif_v4.h` and
+  `turing/tu102/dev_sec_addendum.h` and `nvswitch/lr10/dev_soe_ip.h` (falcon memory-interface port fields on later chips,
+  section 8.1).
+- The PCI ID database `pci.ids` (version 2025.06.09) for the device names and chips in
+  [NVC0Fermi.Tables.md](NVC0Fermi.Tables.md).
+- NVIDIA's CUDA C Programming Guide (cores per SM, section 1.5).
 
 ## 3. Hardware overview
 
@@ -194,10 +244,15 @@ Mesa:
 
 | BAR | Contents |
 |---|---|
-| 0 | MMIO registers (32-bit, non-prefetchable; 16 MiB on the parts seen, unverified: read the size from the BAR). |
+| 0 | MMIO registers: 32-bit, non-prefetchable, 16 MiB (envytools `docs/hw/bus/bars.rst`: 16 MiB since NV40, larger sizes possible by straps; read the size from the BAR rather than assuming it). |
 | 1 | Frame-buffer aperture. The CPU sees the BAR1 virtual address space (section 9.5), not VRAM directly. 64-bit prefetchable on most boards. |
 | 2/3 | Instance-memory aperture (the BAR2 virtual address space). Its BAR index is 3 when BAR1 is 64-bit (it occupies two slots), otherwise 2. |
-| 5 | I/O ports (legacy VGA I/O mirror) (unverified: not used by nouveau). |
+| 5 | 128 bytes of I/O ports, present on G80 and later (envytools `docs/hw/bus/bars.rst`). Not used by nouveau. Layout: +0x00 signature 0x2469fdb9 on read, writing it is the master enable of the window; +0x04 enable; +0x08/+0x0c BAR0 address/data pair (24-bit address); +0x10/+0x14 BAR1 address/data pair; +0x18/+0x1c BAR2/3 (instance aperture) address/data pair (24-bit address). It gives indirect register and memory access to firmware that cannot map memory BARs. |
+| 6 | Expansion ROM (the VBIOS image, [VideoBios.md](VideoBios.md)). |
+
+Besides the BARs the card decodes the legacy VGA ranges (I/O 0x3b0-0x3bb and 0x3c0-0x3df, memory 0xa0000-0xbffff) when
+VGA decoding is enabled (envytools `docs/hw/bus/bars.rst`). BAR1 is 64-bit on PCIe parts with a size between 64 MiB and
+64 GiB chosen by straps; the instance-memory aperture is prefetchable on these chips (same source).
 
 ### 4.2 PCI configuration mirror and PCIe link
 
@@ -234,13 +289,24 @@ This section groups the registers by unit. Bit fields of the larger units are gi
 | 0x000000 | BOOT0 | Chip ID (section 1.2). |
 | 0x000004 | BOOT1 | Endianness. |
 | 0x000100 | INTR_0 | Stall interrupt status, one bit per unit (section 14.1). |
-| 0x000104 | INTR_1 | Non-stall interrupt status. |
+| 0x000104 | INTR_1 | Non-stall interrupt status ("NRHOST"), same bit layout as INTR_0 (envytools `rnndb/bus/pmc.xml`). |
+| 0x000108 | INTR_DAEMON | Third interrupt tree with the same bit layout, routed to the PMU Falcon (its interrupt line 10) instead of the host (envytools `rnndb/bus/pmc.xml`, `docs/hw/bus/pmc.rst`). |
 | 0x000140 | INTR_EN_0 | 1 = route stall interrupts to the host, 0 = disarm. |
 | 0x000144 | INTR_EN_1 | Same for non-stall. |
+| 0x000148 | INTR_EN_DAEMON | Same for the PMU tree. In all three enable registers bit 0 enables hardware sources and bit 1 the software interrupt (bit 31 of the status). |
+| 0x000160, 0x000164, 0x000168 | INTR_LINE_* | Read-only state of the HOST, NRHOST and DAEMON interrupt lines; 1 = line asserted (envytools). |
+| 0x00017c | INTR_PMFB | One bit per memory-partition (PMFB) unit with an interrupt pending (envytools). |
+| 0x000180 | INTR_PBFB | One bit per frame-buffer partition (PBFB) unit with an interrupt pending (envytools). |
 | 0x000200 | ENABLE | Engine enable/reset bits (section 15.1). Writing 0 to a bit holds the unit in reset. |
-| 0x000260 | UNK260 | Written 0 before, and 1 after, any falcon firmware upload or golden-context generation (purpose unverified; nouveau calls it "unk260"). |
+| 0x000204 | PBDMA_ENABLE | One enable bit per PBDMA ("SPOON" in envytools; section 10). |
+| 0x000208 | UNK208 | Same bit assignment as ENABLE; envytools records the reset value as all ones except the display bit; function unknown. |
+| 0x00020c | UNK20C | Engine bits like ENABLE; function unknown (envytools). |
+| 0x000260 | UNK260 | First of six single-bit registers 0x000260-0x000274 that envytools (`rnndb/bus/pmc.xml`, `FIFO_ENG_UNK260`) relates to the PFIFO engines and marks as not yet reverse-engineered. nouveau writes 0 to 0x000260 before, and 1 after, every Falcon firmware upload and golden-context generation (`gr/gf100.c`, `gr/ctxgf100.c`), and never touches 0x000264-0x000274. What the bit gates is not known (section 19, with the test that would settle it). |
+| 0x000300, 0x000304 | VRAM_HIDE | Pre-Fermi VRAM hiding window; no effect on GF100 and later (envytools). |
 | 0x000640 | INTR_MASK_0 | Per-leaf stall interrupt mask (gf100-style MC). |
-| 0x000644 | INTR_MASK_1 | Per-leaf non-stall interrupt mask. |
+| 0x000644 | INTR_MASK_1 | Per-leaf non-stall interrupt mask. On the non-stall tree every source except the software bit can be masked; the software interrupt works even when masked (envytools). |
+| 0x000648 | INTR_MASK_DAEMON | Per-leaf mask for the PMU tree. |
+| 0x000a00 | NEW_ID | Mirror of the device's PCI ID as programmed by straps (envytools `rnndb/bus/pmc.xml`). |
 
 ### 5.2 PBUS, PTIMER, PRIVRING, FUSE
 
@@ -248,10 +314,10 @@ This section groups the registers by unit. Bit fields of the larger units are gi
 |---|---|
 | 0x001100 | PBUS interrupt status. Bits 1-3 are MMIO access faults. Write 1 to clear. |
 | 0x001140 | PBUS interrupt enable (init: 0x0000000e). |
-| 0x001700 | PRAMIN window base: VRAM address >> 16. The 1 MiB window appears at 0x700000. |
+| 0x001700 | PRAMIN window base: bits 23:0 = VRAM address >> 16, bits 25:24 = target (0 VRAM; envytools `rnndb/bus/pbus.xml`). The 1 MiB window appears at 0x700000. |
 | 0x001704 | BAR1 instance block: `0x80000000 | inst >> 12`. |
-| 0x001714 | BAR2 instance block: `0x80000000 | inst >> 12`; bit 30 also set selects half the BAR size (unverified meaning). |
-| 0x001718 | Channel instance for the software semaphore release path: `0x80000000 | inst >> 12` (section 10.9). |
+| 0x001714 | BAR2 instance block: bits 29:0 = `inst >> 12`, bit 31 = mode (1 = through the VM described by that instance block, 0 = VRAM direct; envytools `rnndb/bus/pbus.xml`). Bit 30 is named UNK30 by envytools with no known function; nouveau sets it only with the option `NvBar2Halve`, and then sizes the BAR2 address space at half the PCI BAR length (`bar/gf100.c`). See section 19. |
+| 0x001718 | Channel instance for the software semaphore release path ("PEEPHOLE" in envytools): same field layout as 0x001714 (section 10.9). |
 | 0x009084 | MMIO fault address (bit 1 = the access was a write). |
 | 0x009088 | MMIO fault data. |
 | 0x009100 | PTIMER interrupt status (bit 0 alarm). |
@@ -299,10 +365,14 @@ TIME_1 reads agree.
 | 0x002270 | Runlist base: `target << 28 | address >> 12` (target 0 VRAM, 3 non-coherent system memory). |
 | 0x002274 | Runlist submit: `0x01f00000 | entry count`. Writing starts the update. |
 | 0x00227c | Runlist status: bit 20 set while an update is pending. |
-| 0x00252c | Interrupt 0 detail (bit 0 of 0x2100). |
+| 0x00252c | BIND_ERROR code (bit 0 of 0x2100; section 14.3). |
 | 0x00254c | SCHED_ERROR code (bit 8 of 0x2100). |
-| 0x00256c | Interrupt 16 detail (bit 16 of 0x2100). |
-| 0x00258c | Interrupt 24 detail (bit 24 of 0x2100). |
+| 0x00256c | CHSW_ERROR detail (bit 16 of 0x2100). |
+| 0x00258c | LB_ERROR source (bit 24 of 0x2100). |
+| 0x002310 + e*4, e = 0..15 | Runlist timeslice of engine e; the value is copied into RAMFC 0x0f8 (section 10.3; envytools `ENG_RAMFC_UNKF8`). |
+| 0x002350 + e*4, e = 0..15 | Push-buffer timeslice of engine e; copied into RAMFC 0x0fc (envytools). |
+| 0x002a08, 0x002a0c | Push-buffer and engine timeouts (envytools `PB_TIMEOUT`, `ENG_TIMEOUT`; nvgpu: bit 31 = detection enable, low bits = period). envytools records the GF100 reset values 0x80ffffff and 0xffffffff. |
+| 0x002a18, 0x002a20 | Channel-switch and priv-access timeouts (envytools; reset values 0x80ffffff and 0x8000ffff on GF100). |
 | 0x00259c | MMU fault: mask of units with a pending fault. |
 | 0x0025a0 | PBDMA interrupt pending mask. |
 | 0x0025a4 | Mask of engines with a pending engine (non-stall) interrupt (one bit per engine e). |
@@ -314,7 +384,7 @@ TIME_1 reads agree.
 | 0x002640 + n*4 | Engine n status (section 10.8). |
 | 0x002800 + u*0x10 | MMU fault of unit u: +0 instance, +4 VA low, +8 VA high, +0xc fault info. |
 | 0x002a00 | Runlist interrupt status (bit 28 = runlist update done). |
-| 0x002a04 | Runlist interrupt mask (init: `mask(0x2a04, 0xbfffffff, 0xbfffffff)`). |
+| 0x002a04 | FB_TIMEOUT (envytools and nvgpu `fifo_fb_timeout_r`): bit 31 = timeout detection enable, bits 29:0 = period; GF100 reset value 0x8001ffff (envytools). nouveau writes `mask(0x2a04, 0xbfffffff, 0xbfffffff)` at init, which enables detection with the longest period (nouveau does not name the register; it is not a runlist interrupt mask). |
 | 0x002a30 + n*4 | Force an MMU fault on engine n: `0x00000100 | fault engine id`. |
 | 0x003000 + c*8 | Channel c instance: `0xc0000000 | inst >> 12` (0 = unbound). |
 | 0x003004 + c*8 | Channel c control: write 0x001f0001 to enable; clear bit 0 to disable. |
@@ -474,7 +544,9 @@ PGRAPH needs (1) its MMIO init lists, (2) floor-sweeping configuration that depe
 4. GF108 only: `0x405a14 = 0x80000000`.
 5. `mask(TPC_UNIT(0, 0, 0x05c), 0x00000001, 0x00000001)` (the first TPC is the VSC stream master).
 6. Zcull configuration (section 11.4).
-7. `GPC_BCAST(0x08ac) = rd32(0x100800)` (number of active L2 slices, copied from the FB unit; bit meaning unverified).
+7. `GPC_BCAST(0x08ac) = rd32(0x100800)`: copies the hub's partition configuration to the GPCs. 0x100800 (PFFB
+   PART_CONFIG, envytools `rnndb/memory/gf100_pffb.xml`): bits 3:0 = number of active memory partitions, bit 4 =
+   MEM_SPLIT_ENABLE (set when the partitions carry unequal amounts of memory, the "mixed" layout of section 9.6).
 8. `0x400500 = 0x00010001`.
 9. Interrupts: `0x400100 = 0xffffffff` (clear), `0x40013c = 0xffffffff` (enable all), `0x400124 = 0x00000002`.
 10. FECS interrupt-up enable: `0x409c24 = 0x000e0001` with the built-in firmware, `0x000e0000` with NVIDIA's firmware.
@@ -537,7 +609,20 @@ through its IMEM/DMEM ports (the Falcon core and its ports are described in [Fal
 
 Alternatively, a "self-bootstrapping" image may be placed in VRAM (256-byte aligned) and loaded by the Falcon's DMA:
 `base + 0x618 = 0x00000114`, `base + 0x11c = 0`, `base + 0x110 = address >> 8`, `base + 0x114 = 0`,
-`base + 0x118 = 0x00006610` (meaning of the individual values unverified), then start as in step 6.
+`base + 0x118 = 0x00006610`, then start as in step 6. The fields (envytools `rnndb/falcon.xml`, `docs/hw/falcon/xfer.rst`):
+
+| Register | Name | Value written and meaning |
+|---|---|---|
+| `base + 0x618` | MEMIF port 6 configuration (`0x600 + port*4`) | 0x114: bits 2:0 = 4 (VRAM, physical), bits 5:4 = 1 and bits 9:8 = 1 (write and read request attributes). Other target values: 0 = through the channel VM, 5 = system memory (snooped), 6 = system memory (not snooped). envytools names bits 5:4 and 9:8 only as unknown write and read request fields. NVIDIA's published headers for the same register on later falcons (`FBIF_TRANSCFG(port)` in nvidia-open-gpu-kernel-modules: `turing/tu102/dev_fbif_v4.h` gives it relative to the FBIF block, which the Turing addenda such as `dev_sec_addendum.h` place at falcon base + 0x600; `nvswitch/lr10/dev_soe_ip.h` gives it directly at 0x600 + port*4) split the target field the same way: bits 1:0 = 0 video memory, 1 coherent system memory, 2 non-coherent system memory, bit 2 = physical (1) or virtual (0), which gives exactly envytools' values 4, 5, 6 and 0. `dev_soe_ip.h` (the Turing header stops at bit 2) names bits 5:4 L2C_WR and bits 9:8 L2C_RD, the L2 eviction class of writes and reads: 0 evict first, 1 evict normal (the reset value), 2 evict last. So 0x114 means physical VRAM with normal L2 eviction for both directions. That the Fermi field has the same meaning is inferred from the matching layout (section 19, hardware test list). |
+| `base + 0x11c` | XFER_EXT_OFFSET | 0: byte offset added to the base; for a code load also the virtual code address the loaded page is tagged with. |
+| `base + 0x110` | XFER_EXT_BASE | External address >> 8. |
+| `base + 0x114` | XFER_LOCAL_ADDRESS | 0: physical address in the Falcon's code (or data) memory. |
+| `base + 0x118` | XFER_CTRL | 0x6610: bits 5:4 = 1 (code load; 0 = data load, 2 = data store), bits 10:8 = 6 (transfer size 4 << 6 = 256 bytes; code loads always move 256 bytes), bits 14:12 = 6 (MEMIF port 6). Writing the register queues the transfer; bit 0 reads 1 while the request still waits for a queue slot. |
+
+The DMA therefore copies only the first 256-byte page of the image into code memory at address 0; that page must load
+the rest of the image itself (with the Falcon's own transfer instructions), hence "self-bootstrapping". Transfer status:
+`base + 0x120` bit 1 = a data transfer is pending, bits 18:16 = stores pending, bits 26:24 = loads pending. Pre-Fermi
+Falcons used the value 0x04000000 for the port register instead (port layout differs; `engine/falcon.c`).
 
 Shutdown: `mask(base + 0x048, 3, 0)` and `base + 0x014 = 0xffffffff`.
 
@@ -637,7 +722,12 @@ class, CC_SCRATCH[3] (0x40980c) the method address and CC_SCRATCH[4] (0x409810) 
 
 nouveau uses 0x38/0x39 to pause and resume context switching (nested: the first pause sends 0x38, the matching last
 resume sends 0x39) and sends 0x04 only when NVIDIA's firmware is loaded. The built-in firmware's command decoder only
-knows 0x0001, 0x0002 and 0x4001 (unverified how it reacts to 0x38/0x39: by its code it reports E_BAD_COMMAND).
+knows 0x0001, 0x0002 and 0x4001. Its main loop (`gr/fuc/hub.fuc`) answers any other command, 0x38 and 0x39 included, by
+writing `command << 16 | 1` (E_BAD_COMMAND) to CC_SCRATCH[5] and raising its host interrupt (FECS status bit 0, section
+14.2); it does not set bit 31 of CC_SCRATCH[0] and never writes 0x409804, so 0x409804 keeps the 0xffffffff the host wrote
+and the host's wait for 1 or 2 times out (nouveau: -ETIMEDOUT after 2 s). With the built-in firmware a driver must
+therefore not send 0x38/0x39. nouveau never does on Fermi: its only callers of the pause/resume pair are in the Pascal
+fault-replay code (`subdev/mmu/vmmgp100.c`), and 0x04 is sent only when NVIDIA's firmware is loaded.
 
 Context-switch load detection (used in recovery): with the built-in firmware a load is in progress when 0x40981c
 bit 6 is set; with NVIDIA's firmware when 0x409808 bit 19 is set.
@@ -710,7 +800,12 @@ FECS start-up:
 3. Read the GPC and ROP counts; BAR_MASK0/1 = `(1 << gpc_count) - 1`.
 4. Context layout: the first 256 bytes of every context image are reserved for the firmware (the header below). The
    hub's MMIO register list (from csdata) follows, then the strands (256-byte aligned; strand size in 256-byte blocks
-   = `(STRAND_WORDS >> 6) + 1`, unverified exact formula), then each GPC's area.
+   = `(STRAND_WORDS >> 6) + 1`), then each GPC's area. The formula is the firmware's own (`gr/fuc/com.fuc`,
+   `strand_ctx_init`): after a GET_INFO command on all strands it walks the strands in order, writes the running offset
+   (256-byte units) into each strand's STRAND_SAVE_SWBASE (0x409908) and STRAND_LOAD_SWBASE (0x40990c), reads the strand's
+   size in 32-bit words from 0x409910 and advances by `(words >> 6) + 1` blocks; the strand count is in 0x409880. Because
+   the firmware itself programs every strand's base, the layout it builds is by definition the one the hardware uses; the
+   extra block when the size is an exact multiple of 64 words is just slack.
 5. For each GPC g: write the GPC's context offset to `GPC g CC_SCRATCH[1]` (`0x502804 + g*0x8000`), `0x50210c = 0`,
    `0x502104 = 0` (entry), `0x502100 = 2` (start); wait for `GPC g CC_SCRATCH[0]` (0x502800) bit 31; add the size that
    the GPC returns in CC_SCRATCH[1] to the total.
@@ -762,7 +857,8 @@ with stride 0x800 under the TPC mask (MMCTX_MULTI_STRIDE/MASK).
   `nouveau/nvXX_fucYYY` (self-bootstrapping image in VRAM, 8.1) or the pair `nouveau/nvXX_fucYYYd` (data) and
   `nouveau/nvXX_fucYYYc` (code), with `XX` the chipset and `YYY` the base >> 12 (084, 085, 086). After start it writes
   `base + 0x010 = 0x0000fff2` and `base + 0x01c = 0x0000fff2` (interrupt enables and routing). The command interface of
-  these engines (classes 0x90b1, 0x90b2, 0x90b3) is defined by the firmware, which is not available (open gap).
+  these engines (classes 0x90b1, 0x90b2, 0x90b3) is defined by that firmware; Mesa's reverse-engineered protocol is in
+  [NVC0Fermi.Video.md](NVC0Fermi.Video.md).
 - PMU: section 15.5.
 
 ## 9. Memory management
@@ -902,12 +998,27 @@ Within a color GOB the bytes are arranged in 16-byte lines. With `x` the byte of
 | 0x100-0x1f0 | as 0x000-0x0f0 with x + 32 | same |
 
 (The comment that accompanies this code in Mesa draws the sector grid differently from what the code does; the table
-follows the code (unverified on hardware).) Depth/stencil surfaces use a different GOB arrangement ("FermiZS") that is
-not documented in the sources; the CPU should access them only through the copy engine or the 2D engine.
+follows the code.)
+
+This arrangement inside the GOB is what envytools (`docs/hw/memory/g80-surface.rst`) calls the low-level rearrangement.
+It depends on the storage type (kind), and the VM hides it: when a surface is accessed through a virtual mapping whose
+PTEs carry the surface's own kind (section 9.3), the CPU or engine sees only the high-level block-linear layout, in which
+a Fermi GOB is 64 bytes by 8 rows stored row by row (row y of the GOB at byte `y * 64`, GOB size and alignment 0x200
+bytes; G80 GOBs are 64 bytes by 4 rows). The low-level arrangement is visible only when the memory is read with a
+different kind, such as kind 0 (pitch) or through PRAMIN. The table above is the arrangement Mesa's NIL applies when it
+copies between linear memory and a tiled colour image on the CPU, so it is the one to use when the CPU mapping does not
+carry the colour kind; with a correctly kinded BAR1 mapping the CPU uses the plain row-by-row GOB instead (envytools).
+
+Depth/stencil surfaces use their own low-level arrangement (Mesa's NIL names it "FermiZS" and describes it nowhere;
+envytools does not describe it either). A driver never needs it: map the depth surface for the CPU through BAR1 with the
+depth surface's own kind, and the memory controller presents the high-level layout above; or copy it with the copy
+engine or the 2D engine. Only a CPU access through a kind-0 or PRAMIN mapping would see the unknown arrangement.
 
 ### 9.5 BAR1 and BAR2
 
-- Each BAR has a VM covering the BAR size (BAR2 may be halved: then write bit 30 in 0x1714 as well) and a 4 KiB instance
+- Each BAR has a VM covering the BAR size (BAR2 may be halved: then write bit 30 in 0x1714 as well; envytools names
+  bit 30 of the BAR1, BAR3 (= nouveau's BAR2) and PEEPHOLE binding registers 0x001704/0x001714/0x001718 `UNK30` without a
+  meaning; section 16) and a 4 KiB instance
   block whose words 0x200-0x20f hold the page-directory pointer as in section 10.3.
 - BAR1: `0x001704 = 0x80000000 | instance >> 12` (bit 31 = enable; clear bit 31 to disable).
 - BAR2: `0x001714 = 0x80000000 | instance >> 12`. The BAR2 page tables must be allocated in full before it is enabled
@@ -925,7 +1036,11 @@ not documented in the sources; the CPU should access them only through the copy 
 - Mixed memory (partitions with different sizes): with `common = min(size / ltcs)` over enabled partitions and
   `ltc_total` the number of LTCs, the lower region `[0, common * ltc_total)` is interleaved over all partitions; the
   remainder (`total - lower`) is addressed from `common + 0x2_0000_0000` (note: the per-LTC common size plus 8 GiB, not
-  the lower region's size; nouveau's layout, unverified that the hardware requires exactly this offset).
+  the lower region's size). nouveau uses the same 8 GiB base (`.upper = 0x2_0000_0000`) for GF100, GF108 and GK104,
+  and 64 GiB for GM107 and later. envytools (`rnndb/memory/gf100_pffb.xml`) names the hardware control: PFFB
+  `PART_CONFIG` (0x100800) bits 3:0 = partition count, bit 4 = MEM_SPLIT_ENABLE (and on GK104 and later bits 7:5 = the
+  partition that holds the second region). Neither source states the formula the memory controller uses for the
+  second region's address; nouveau's is the only one given (section 19, hardware test list).
 - Reserved VRAM: nouveau keeps the first 256 KiB and the last 1 MiB out of the allocator (VBIOS, display, VGA).
 - Memory type: from the VBIOS M0203 table (`ramcfg = (rd32(0x101000) & 0x3c) >> 2` selects the entry)
   ([VideoBios.md](VideoBios.md)): DDR2, DDR3, GDDR3, GDDR5.
@@ -987,8 +1102,10 @@ GDDR5 training patterns are loaded at init (gf100 RAM code): for `i = 0 .. 0x2f`
 
 `train0 = {0x00, 0xff, 0x55, 0xaa, 0x33, 0xcc, 0x00, 0xff, 0xff, 0x00, 0xff, 0x00}`,
 `train1 = {0x00000000, 0xffffffff, 0x55555555, 0xaaaaaaaa, 0x33333333, 0xcccccccc, 0xf0f0f0f0, 0x0f0f0f0f, 0x00ff00ff,
-0xff00ff00, 0x0000ffff, 0xffff0000}` (the indexing `i % 12` is unverified; nouveau's table is indexed by `i` modulo
-its length).
+0xff00ff00, 0x0000ffff, 0xffff0000}`. nouveau (`ramgf100.c`, `gf100_ram_init`) indexes both 12-entry tables with
+`i % 12` for the 48 entries (`i` = 0 to 0x2f), so the 12 patterns repeat four times. envytools describes neither the
+pattern registers nor the training engine; whether the hardware needs these exact patterns is a hardware question
+(section 19).
 
 Training command: write the command to 0x10f910 and 0x10f914; if bit 31 of the command is set, wait (500 us) for
 `0x110974 + p*0x1000 & 0xf == 0` on every enabled partition p.
@@ -996,8 +1113,10 @@ Training command: write the command to 0x10f910 and 0x10f914; if bit 31 of the c
 Memory reclocking is done by building a script of register writes, waits and delays and executing it on the PMU (MEMX,
 section 15.5) while the frame buffer is paused. The script contents (MPLL/refpll programming, timing registers from the
 VBIOS rammap (version 0x10, entries at least 0x0e bytes) and timing table (entries at least 0x19 bytes), mode
-registers) follow nouveau's `ramgf100.c`; the sequence is long and specific to the memory type and is not reproduced
-here (open gap: an engineer must follow that sequence and the VBIOS tables in [VideoBios.md](VideoBios.md)). Memory clock
+registers) follow nouveau's `ramgf100.c`; the sequence is long and specific to the memory type. nouveau does not
+enable memory reclocking on Fermi by default, and its GDDR5 path has a known defect (section 16), so this document does
+not present that sequence as a working recipe; a driver that wants memory reclocking must port `ramgf100.c` with the
+VBIOS tables in [VideoBios.md](VideoBios.md) and test it on hardware (section 19). Memory clock
 source: 0x1373f0 bit 1 (1 = MPLL from the reference PLL, 0 = divider), reference SPPLL0/1 chosen by 0x137300 bit 8; the
 VBIOS PLL limits use type 0x0c for the reference PLL and 0x04 for the memory PLL.
 
@@ -1059,7 +1178,8 @@ Runlist engine IDs (bit positions in the runlist block/allow masks and engine st
 3. If PBDMAs 0-2 all exist, assign engines to PBDMAs. Register `0x002208 + e*4` is for engine e in the order PGRAPH,
    MSPDEC, MSPPP, MSVLD, CE0, CE1; the value is the complement of the PBDMA bit:
    `0x002208 = ~1`, `0x00220c = ~2`, `0x002210 = ~2`, `0x002214 = ~2`, `0x002218 = ~4`, `0x00221c = ~2`.
-4. `mask(0x002a04, 0xbfffffff, 0xbfffffff)` (runlist interrupt enables).
+4. `mask(0x002a04, 0xbfffffff, 0xbfffffff)`: the frame-buffer access timeout, enabled with the longest period (envytools and
+   nvgpu name 0x002a04 FB_TIMEOUT; see section 5.3).
 5. For each PBDMA p: `mask(0x04013c + p*0x2000, 0x10000100, 0)`, `0x040108 + p*0x2000 = 0xffffffff` (clear),
    `0x04010c + p*0x2000 = 0xfffffeff` (enable all PBDMA interrupts but bit 8).
 6. `mask(0x002200, 1, 1)` (enable PFIFO).
@@ -1071,24 +1191,34 @@ Runlist engine IDs (bit positions in the runlist block/allow masks and engine st
 
 4 KiB, 4 KiB aligned, zeroed, then:
 
-| Offset | Value |
-|---|---|
-| 0x008 | USERD address of this channel (section 10.4), low 32 bits |
-| 0x00c | USERD address, high bits |
-| 0x010 | 0x0000face |
-| 0x030 | 0xfffff902 |
-| 0x048 | GPFIFO GPU virtual address, low 32 bits |
-| 0x04c | GPFIFO address high bits `| ilog2(GPFIFO entries) << 16` (entries = byte length / 8, a power of two) |
-| 0x054 | 0x00000002 |
-| 0x084 | 0x20400000 |
-| 0x094 | `0x30000000 | devm` (devm = 0xfff, the subdevice mask) |
-| 0x09c | 0x00000100 |
-| 0x0a4 | 0x1f1f1f1f |
-| 0x0a8 | 0x1f1f1f1f |
-| 0x0ac | 0x0000001f |
-| 0x0b8 | 0xf8000000 |
-| 0x0f8 | 0x10003080 (shadow of PFIFO 0x002310, unverified meaning) |
-| 0x0fc | 0x10000010 (shadow of PFIFO 0x002350, unverified meaning) |
+| Offset | Value written by nouveau | Meaning (PBDMA register at the same offset; envytools `gf100_pfifo.xml` PSUBFIFO, nvgpu `hw_ram_gk20a.h` and `hw_pbdma_gk20a.h`) |
+|---|---|---|
+| 0x000 | 0 | GP_PUT (GPFIFO put index; the PBDMA copy of USERD 0x8c). |
+| 0x008 | USERD address of this channel (section 10.4), low 32 bits | USERD: bits 1:0 target (0 VRAM, 2 coherent system memory, 3 non-coherent; nvgpu), address bits 31:9. |
+| 0x00c | USERD address, high bits | USERD_HI. |
+| 0x010 | 0x0000face | SIGNATURE. The PBDMA checks the low 16 bits against 0xface when it loads the channel and raises PBDMA interrupt bit 31 (SIGNATURE) on a mismatch (envytools, nvgpu). |
+| 0x014 | 0 | GP_GET. |
+| 0x018, 0x01c | 0 | Push-buffer GET (low, high). |
+| 0x020, 0x024 | 0 | Top-level (main push buffer) GET (low, high). |
+| 0x028 | 0 | REF counter (the value the SET_REFERENCE method writes; USERD 0x48). |
+| 0x030 | 0xfffff902 | ACQUIRE (semaphore acquire retry and timeout): bits 6:0 retry mantissa = 2, bits 10:7 retry exponent = 2, bits 14:11 timeout exponent = 0xf, bits 30:15 timeout mantissa = 0xffff, bit 31 timeout enable (nvgpu `pbdma_acquire`; envytools gives the same TIMEOUT_SHIFT 14:11, TIMEOUT 30:15, TIMEOUT_ENABLE 31). So the acquire polls with a short back-off and times out only after the longest possible interval. |
+| 0x034 | 0 | Semaphore acquire deadline. |
+| 0x038-0x044 | 0 | Semaphore state words A-D (address high/low, payload, execute). |
+| 0x048 | GPFIFO GPU virtual address, low 32 bits | GP_BASE. |
+| 0x04c | GPFIFO address high bits `\| ilog2(GPFIFO entries) << 16` (entries = byte length / 8, a power of two) | GP_BASE_HI: bits 7:0 address bits 39:32, bits 20:16 log2 of the entry count (nvgpu LIMIT2; envytools calls bits 31:16 ORDER). |
+| 0x050 | 0 | GP_FETCH (nvgpu); envytools: unknown. |
+| 0x054 | 0x00000002 | nvgpu: PB_FETCH; envytools: IB_ENTRY_LOW. What the value 2 selects is not stated by either source; nouveau's Kepler code does not write this word (section 19). |
+| 0x05c, 0x060 | 0 | Push-buffer PUT (low, high). |
+| 0x084 | 0x20400000 | PB_HEADER: the initial method-header state. 0x20000000 = header type "increasing methods", 0x00400000 = "first" (nvgpu `pbdma_pb_header_first_true`, `type_inc`); envytools DMA_STATE: mode in bits 31:29. |
+| 0x094 | `0x30000000 \| devm` (devm = 0xfff, the subdevice mask) | SUBDEVICE: bits 11:0 subdevice ID mask, bit 28 status active, bit 29 channel DMA enable (nvgpu); envytools names it SLI with MASK, ACTIVE and ENABLE. |
+| 0x09c | 0x00000100 | FORMATS: bits 9:8 = 1, push-buffer command format "Fermi" (nvgpu `pbdma_formats_pbdma_fermi1`; envytools FEATURE_ENABLE.CMD_TYPES: 0 old NV50 headers only, 1 new headers only, 2 both). |
+| 0x0a4, 0x0a8 | 0x1f1f1f1f | Fermi engine binding per subchannel: four 5-bit fields per word (bits 4:0, 12:8, 20:16, 28:24) for subchannels 0-3 and 4-7; the value is the engine the object on that subchannel belongs to, 0x1f = none yet (envytools; on Kepler these words are reused). |
+| 0x0ac | 0x0000001f | Current target engine: 0x1f = none / software (envytools). |
+| 0x0b8 | 0xf8000000 | envytools `UNKB8` (GF100 to GF119 only): its reset value is 0xf8000000 and writable mask 0xf800007f, so nouveau writes the reset value. Meaning unknown (section 19). |
+| 0x0c0-0x0d8 | 0 | Method cache: address/data pairs (envytools). |
+| 0x0e0 | 0 | IB flags (envytools). |
+| 0x0f8 | 0x10003080 | Runlist timeslice, copied from PFIFO 0x002310 + engine*4: bits 7:0 timeout = 0x80, bits 15:12 timescale = 3, bit 28 enable (nvgpu `fifo_runlist_timeslice`; envytools `ENG_RAMFC_UNKF8`). The slice length is `timeout << timescale` PTIMER-derived microsecond units, here 128 << 3 = 1024, about 1 ms. |
+| 0x0fc | 0x10000010 | Push-buffer timeslice, copied from PFIFO 0x002350 + engine*4: timeout 0x10, timescale 0, enabled (nvgpu `fifo_pb_timeslice`). |
 | 0x200 | Page directory: `PD address | aperture` (aperture bits 1:0: 0 VRAM, 2 coherent host (also set bit 2, volatile), 3 non-coherent host), low 32 bits |
 | 0x204 | Page directory address, high bits |
 | 0x208 | VM limit - 1, low 32 bits |
@@ -1100,8 +1230,9 @@ Runlist engine IDs (bit positions in the runlist block/allow masks and engine st
 | 0x260 | MSPPP context pointer |
 | 0x270 | MSVLD context pointer |
 
-The meaning of the RAMFC magic words (0x010-0x0fc) is not documented in the sources; they are the values nouveau writes
-for every channel. Engine context buffers are mapped into the channel's own VM with 4 KiB pages; the pointer holds the
+RAMFC is the save area of the PBDMA: when the scheduler loads a channel, the PBDMA registers at `0x040000 + p*0x2000 +
+offset` are loaded from RAMFC at the same offset, and saved back there when it switches away (envytools, nvgpu). Every
+word above is therefore a PBDMA register's initial value. Engine context buffers are mapped into the channel's own VM with 4 KiB pages; the pointer holds the
 virtual address with bit 2 set.
 
 ### 10.4 USERD
@@ -1115,12 +1246,13 @@ host clears these words when the channel is created:
 |---|---|---|
 | 0x40 | PUT | Push-buffer put pointer (legacy DMA mode). |
 | 0x44 | GET | Push-buffer get pointer. |
-| 0x48 | REF | Reference counter (SET_REFERENCE method) (unverified). |
-| 0x4c | | |
-| 0x50 | | |
+| 0x48 | REF | Reference counter: the value of the last SET_REFERENCE method (channel method 0x0050) executed; read-only for the CPU (nvgpu `ram_userd_ref`; envytools `dma-pusher.rst`). |
+| 0x4c | PUT_HI | High bits of PUT. |
+| 0x50 | REF_THRESHOLD | nvgpu: reference-count threshold; envytools marks the word as present on GF100 and later with an unknown function. |
+| 0x54 | DMA_CGET | envytools: the push-buffer "current get" used for conditional fetches. |
 | 0x58 | TOP_LEVEL_GET low | Address of the last main-level push buffer fetched. |
 | 0x5c | TOP_LEVEL_GET high | Bits 7:0 address bits 39:32, bit 31 = valid. |
-| 0x60 | | |
+| 0x60 | GET_HI | High bits of GET. |
 | 0x88 | GP_GET | Index of the next GPFIFO entry the PBDMA will read. |
 | 0x8c | GP_PUT | Index one past the last valid GPFIFO entry; written by the producer to submit work. |
 
@@ -1389,7 +1521,9 @@ All values depend on `gpc_nr`, `tpc_nr[g]`, `tpc_total`, `tpc_max = max(tpc_nr)`
 "alpha" TPCs round-robin over the GPCs (one per GPC per pass, skipping full GPCs); `abits[g]` is the count for GPC g.
 `amask |= ((1 << abits[g]) - 1) << (g * 8)`, `bmask |= ((1 << (tpc_nr[g] - abits[g])) - 1) << abits[g] << (g * 8)`.
 Write `0x406800 + i*0x20 = amask`, `0x406c00 + i*0x20 = bmask`. If the table has no row for `tpc_total` (3, 5, 6, 9,
-10, 12, 13), nouveau uses `max(tpc_total * i / 32, 1)` (unverified that this is what the hardware needs).
+10, 12, 13), nouveau uses `max(tpc_total * i / 32, 1)`. No other source has these tables: envytools does not describe
+0x406800/0x406c00, nvgpu (Kepler and later) declares a hook for these tables but no chip in its tree implements it, and NVIDIA's open
+kernel modules do not cover Fermi. The fallback is nouveau's guess (section 19).
 
 | tpc_total | Alpha target for entries 0..31 (value x count) |
 |---|---|
@@ -1420,8 +1554,9 @@ Write `0x406800 + i*0x20 = amask`, `0x406c00 + i*0x20 = bmask`. If the table has
 
 Programs are Fermi ISA binaries ([ShaderIsa.md](ShaderIsa.md)) with a 0x50-byte shader program header in front, stored
 in one code segment: CODE_ADDRESS_HIGH/LOW (3D 0x1608/0x160c, compute similar) point at it and each stage's
-SET_PIPELINE_PROGRAM offset is relative to it. Mesa leaves the last 0x800 bytes of its code segment unused (the reason,
-probably instruction prefetch past the end of a program, is unverified).
+SET_PIPELINE_PROGRAM offset is relative to it. Mesa leaves the last 0x800 bytes of its code segment unused: its
+comment (`nvc0_screen.c`) says that NVIDIA advised a 2 KiB over-allocation at the end of shader storage to avoid
+instruction-prefetch faults. On Fermi each program's start (SP_START_ID) must also be 0x40-byte aligned (`nvc0_program.c`).
 
 Mesa's 3D screen setup on Fermi (useful as a known-good initial state; method names from
 [NVC0Fermi.Methods3D.md](NVC0Fermi.Methods3D.md)):
@@ -1468,8 +1603,9 @@ method `0x3800 + j*8` (CALL_MME_MACRO, first parameter); further parameters are 
 
 Upload: LOAD_MME_INSTRUCTION_RAM_POINTER (0x0114) = start word, then the instruction words to
 LOAD_MME_INSTRUCTION_RAM (0x0118); LOAD_MME_START_ADDRESS_RAM_POINTER (0x011c) = macro index j,
-LOAD_MME_START_ADDRESS_RAM (0x0120) = start word of macro j. Mesa keeps macros within the first 0x800 instruction words
-(Mesa's limit; the real size of the instruction RAM is unverified). The shadow scratch registers
+LOAD_MME_START_ADDRESS_RAM (0x0120) = start word of macro j. The instruction RAM holds 0x800 32-bit words: envytools
+(`rnndb/graph/gf100_pgraph/pgraph.xml`, MACRO unit at 0x404400; `envydis/macro.c`) gives the code space as 0x800 words
+saved with the PGRAPH context, and the trap PC field is 11 bits wide (0x404494 bits 10:0). Mesa uses the same limit. The shadow scratch registers
 (SET_MME_SHADOW_SCRATCH, 0x3400 + i*4; Mesa's macro simulator models 128) can be read by macros through the STATE operation.
 
 Instruction format (32 bits):
@@ -1493,8 +1629,9 @@ ALU ops: 0 ADD, 1 ADDC (add with carry), 2 SUB, 3 SUBB (subtract with borrow), 8
 Operations: ALU_REG `A op B`; ADD_IMM `A + imm`; MERGE `(A & ~(mask << dst)) | (((B >> src) & mask) << dst)` with
 `mask = (1 << size) - 1`; BFE_LSL_IMM = `((B >> A) & mask) << dst_bit` (extract position from register A, shift
 from the instruction's destination-bit field); BFE_LSL_REG = `((B >> src_bit) & mask) << A` (extract position from
-the instruction, shift from register A); both give 0 when the register-supplied amount is above 31. These are the
-semantics of Mesa's macro simulator, not checked on hardware. STATE reads the method shadow value at
+the instruction, shift from register A); both give 0 when the register-supplied amount is above 31 (Mesa's simulator).
+envytools' disassembler, which was built by running macros on hardware, decodes operations 3 and 4 with the same operand
+roles (`extrshl`), so the two sources agree. STATE reads the method shadow value at
 `(A + imm) * 4`; BRANCH jumps to `pc + imm` if `A == 0` (or `!= 0` with bit 4), executing the next instruction first
 unless bit 5 is set.
 
@@ -1507,13 +1644,28 @@ Assignments (what happens to the result `r`):
 | 2 | MOVE_SET_MADDR | dst = r; method address = r |
 | 3 | LOAD_EMIT | dst = next parameter; emit r |
 | 4 | MOVE_EMIT | dst = r; emit r |
-| 5 | LOAD_SET_MADDR | method address = r; dst = r in Mesa's simulator although the name suggests the next parameter (unverified on hardware) |
+| 5 | LOAD_SET_MADDR | method address = r; dst = next parameter (envytools: "use result as maddr, then fetch param"). Mesa's simulator sets dst = r instead; the sources disagree and mainline Mesa follows its simulator (section 19, hardware test list) |
 | 6 | MOVE_SET_MADDR_LOAD_EMIT | dst = r; method address = r; emit next parameter |
 | 7 | MOVE_SET_MADDR_LOAD_EMIT_HIGH | dst = r; method address = r; emit `(r >> 12) & 0x3f` |
 
-The method address register holds `(r & 0xfff) << 2` as the method and `(r >> 12) & 0xf` as the increment (in
-methods); each emit sends the value to the current method and then advances it by the increment. At macro start R1
+The method address register holds `(r & 0xfff) << 2` as the method and the increment (in methods) from the bits above:
+Mesa's simulator takes 4 bits (`(r >> 12) & 0xf`), envytools 6 bits (bits 17:12, matching the 6-bit value that assignment
+7 emits). Each emit sends the value to the current method and then advances it by the increment. At macro start R1
 holds the first parameter.
+
+Further hardware behaviour recorded by envytools (`envydis/macro.c`):
+
+- Operation 5 (STATE) is a method read of method `(A + imm) << 2`; operation 6 is unknown.
+- Branch bit 5 ("annul"): the delay-slot instruction is skipped if the branch is taken. The end bit (7) also has a delay
+  slot; on a branch it ends the macro only if the branch is not taken. A branch in a delay slot is an error (trap
+  DOUBLE_BRANCH).
+- A parameter left unread at the end of the macro, or a method other than 0x3804 + j*8 arriving while the macro waits for
+  a parameter, raises the MACRO trap (TOO_MANY_PARAMS / TOO_FEW_PARAMS, section 14.4).
+- Registers (base 0x404400): R0-R7 at 0x404400 + i*4, current opcode 0x404420, PC 0x404424, next PC 0x404428, state
+  0x40442c (bit 0 carry, bit 8 running, bit 9 opcode pending), entry position 0x404460, code position 0x404464, watchdog
+  0x404468, instruction count 0x40446c, method-shadow access 0x404488 (bits 15:0 class, bits 27:16 method >> 2, bit 30
+  read trigger, bit 31 write trigger) with data at 0x40448c, trap status 0x404490 (bits 0-4 as in section 14.4, bit 29
+  BLOCK, bit 30 CLEAR, bit 31 ENABLE), trap location 0x404494 (bits 10:0 PC, bit 28 valid), status 0x4044a0.
 
 ### 11.8 Zero-bandwidth clears (ZBC)
 
@@ -1550,8 +1702,15 @@ Fermi uses the EVO display engine, described in [DisplayEvo.md](DisplayEvo.md); 
 | GF117, GF119 | GF119 style (registers at 0x610000-0x61ffff re-arranged, per-head blocks at 0x616000 + head*0x800) | 0x9070 GF110_DISP | 0x907d | 0x907c | 0x907e | 0x907b | 0x907a |
 
 - The display interrupt is PMC bit 26 (section 14.1).
-- The engine is present on every chip in the table of section 1.4. A board without connectors may still expose it
-  (unverified which boards fuse it off; nouveau does not check a fuse).
+- nouveau creates the display engine on every chip in the table of section 1.4, GF117 included, and then sizes it from
+  the hardware: on GT215-style display the head mask is fixed at 2 heads (`nv50_head_cnt`) and the DAC, SOR and PIOR
+  masks come from `0x610184` (bits 22:20 DACs, bits 27:24 SORs as read by the G94 code GT215-style display uses, bits 30:28
+  PIORs); on GF119-style display `0x612004` gives the
+  head mask (bits 3:0), the DAC mask (bits 7:4) and the SOR mask (bits 15:8), and `0x022448` the head count. Before
+  that, the engine fuse `0x022500` bit 0 (section 7.2) removes the display engine altogether when set
+  (`devinit/gf100.c`). A die or board without display is therefore recognised by that fuse, or by empty masks.
+  envytools (`docs/hw/gpu.rst`) lists GF117 with no heads; which of these reads tell that on a GF117 board is a hardware
+  question (section 19).
 - The vblank semaphore of the software class (section 10.9) depends on the display's vblank interrupt.
 - Mode setting, the EVO push-buffer channels, SOR/DAC/PIOR output routing, HDMI/DP link training and the I2C/AUX
   channels used for EDID are covered in [DisplayEvo.md](DisplayEvo.md) and [VideoBios.md](VideoBios.md) (DCB, scripts).
@@ -1613,7 +1772,12 @@ A driver must use the layout that matches the firmware it loaded. The built-in f
   SWZ_CONST0, 5 = SWZ_CONST1, 6 or more = zero); bits 17:16 = bytes per component minus one; bits 21:20 = source
   components minus one; bits 25:24 = destination components minus one.
 - TILE_MODE: bits 3:0 select the GOB width (0xe = 16 bytes, otherwise 64 bytes); bits 7:4 plus 3 = log2 of the GOB
-  height in rows; bits 11:8 = log2 of the block depth (unverified beyond the firmware's own address calculation).
+  height in rows; bits 11:8 = log2 of the block depth in GOBs (0-5). The depth field matches the block-dimension word
+  that envytools (`rnndb/nv_defs.xml`, `block_dimensions`) gives for the M2MF block-linear parameters (`graph/nv_m2mf.xml`),
+  the Fermi compute class (`graph/gf100_compute.xml`) and the hardware copy engines from GK104 (`fifo/gk104_copy.xml`): bits 3:0 width
+  (0-1), 7:4 height (0-5), 11:8 depth (0-5), and bits 15:12 the GOB height (0 = 4 rows as on Tesla, 1 = 8 rows as on
+  Fermi). nouveau's firmware reads only bits 11:0, so a block depth above 0 works as the firmware's address calculation
+  defines it.
 - Errors: an unknown method raises ILLEGAL_MTHD (code 1), data with bits outside the valid mask INVALID_BITFIELD (code
   3). The firmware puts the code in bits 15:0 and the method (method >> 2 in bits 26:16, subchannel in bits 29:27) in
   SCRATCH0 (`base + 0x040`) and the data in SCRATCH1 (`base + 0x044`), raises Falcon interrupt bit 6 and waits for the
@@ -1632,11 +1796,13 @@ linear and block-linear layouts. Errors are reported through the PGRAPH M2MF tra
 
 ### 13.3 Video decoding (MSVLD, MSPDEC, MSPPP)
 
-The three video Falcons (0x084000 MSVLD, 0x085000 MSPDEC, 0x086000 MSPPP) form the video decoder (VP4/VP5 generation;
-which chip has which is unverified): MSVLD parses the bitstream (VLD), MSPDEC reconstructs pictures, MSPPP post-processes.
-nouveau loads NVIDIA's firmware images taken from the binary driver (section 8.5); the command classes 0x90b1, 0x90b2
-and 0x90b3 and the content of their method streams are defined by that firmware and are not documented in the sources.
-What is known from the hardware side:
+The three video Falcons (0x084000 MSVLD, 0x085000 MSPDEC, 0x086000 MSPPP) form the video decoder: VP4 on GF100, GF104,
+GF106, GF108, GF110, GF114 and GF116, VP5 on GF117 and GF119 (Mesa `nvc0_video.c`: chipset below 0xd0 is VP4; envytools
+agrees). MSVLD parses the bitstream (VLD), MSPDEC reconstructs pictures, MSPPP post-processes. nouveau loads NVIDIA's
+firmware images taken from the binary driver (section 8.5); the method streams of classes 0x90b1, 0x90b2 and 0x90b3 are
+defined by that firmware and were reverse-engineered by Mesa: see [NVC0Fermi.Video.md](NVC0Fermi.Video.md) (one channel,
+the three objects on subchannels 5, 6 and 7; VP4 also needs per-codec vµc microcode from user space). What is known from the
+hardware side:
 
 | Engine | Base | Runlist ID | PBDMA | PMC enable/intr bit | MMU fault ID | Context pointer |
 |---|---|---|---|---|---|---|
@@ -1651,13 +1817,34 @@ A driver that cannot obtain the firmware must not advertise these classes.
 
 ### 13.4 PMU
 
-The PMU (0x10a000) is a Falcon present on all Fermi chips but GF117 (nouveau has no PMU support there). It runs a
+The PMU (0x10a000) is a Falcon present on all Fermi chips. nouveau has no PMU driver for GF117 (its chip entry has no
+PMU), so GF117 gets no reclocking, MEMX or PMU-side I2C. envytools (`docs/hw/pm/pdaemon/falcon.rst`) lists the PDAEMON
+as v2 on GF100 to GF116 and v3 from GF119 on, and puts GF117 in the GF119 subfamily (`docs/hw/gpu.rst`), so a GF117 driver
+would start from the GF119 PMU (`gf119.fuc4`); no source has tried it (section 19). It runs a
 nouveau-built RTOS (`pmu/fuc/gf100.fuc3`, `gf119.fuc4`) with processes for memory reclocking (MEMX), performance
 counters, I2C and tests; see section 15.5.
 
 ### 13.5 Other units
 
-- PCOUNTER (performance counters) exists (MMU fault engine 0x13, hub client 0x11) but is not documented in the sources.
+- PCOUNTER (performance counters; MMU fault engine 0x13, hub client 0x11). Mainline nouveau no longer drives it. envytools
+  (`rnndb/gf100_pcounter.xml`, `docs/hw/pcounter/fermi.rst`) describes it, and the layout is given here from that source:
+  - Range 0x180000-0x1bffff. Counter domains, each a block of registers with stride 0x200: GPC domains at
+    `0x180000 + gpc*0x1000 + dom*0x200` (8 per GPC), partition domains at `0x1a0000 + part*0x1000 + dom*0x200`, hub
+    domains at `0x1b0000 + dom*0x200`. Domain-set control blocks at 0x1b8000 + gpc*0x200 (GPC), 0x1bc000 + part*0x200
+    (partitions) and 0x1be000 (hub); the record/trace block at 0x1b4000.
+  - Per domain (offsets from its base): 0x00-0x1c signal status; selectors and logic-function words for the
+    PRE (0x40/0x44), START (0x48/0x4c), EVENT (0x50/0x54), STOP (0x58/0x5c), SETFLAG (0x60) and CLRFLAG (0x64) conditions: each source
+    word holds four 8-bit signal numbers, each function word a 16-bit truth table over those four inputs; counters
+    CTR_CYCLES 0x70, CTR_EVENT 0x80, CTR_START 0x88, CTR_PRE 0x8c, CTR_STOP 0x90; THRESHOLD 0x98; CTRL 0x9c (bits 2:0 mode:
+    0 halted, 1 single, 2 quad, 3 and 5 record modes; bits 5:3 counter mode; bits 23:21 periodic sampling period, 0 off,
+    1-7 = 1K to 64K cycles); the "next" copies of the counters 0xa4-0xc4; STATE 0xe4; USER_TRIGGER 0xec (bits 3:0 levels,
+    7:4 pulses); FILTER 0x100 (bits 30:0 source mask, bit 31 enable).
+  - Record block (0x1b4000): 0x70 channel to record for (bits 29:0, bit 31 valid), 0x74 start, 0x78 address high, 0x7c
+    limit, 0x80 position, 0x84 count.
+  - Signal numbers per domain on GF100 are listed in envytools `docs/hw/pcounter/fermi.rst` (for example hub domain 6
+    carries DISPATCH, CCACHE and others; GPC domain 0 carries the TPC L1, TEX, PROP, POLY and ESETUP signals). Many
+    signals there are still marked unknown; Mesa's nvc0 driver reads the SM counters with its own compute programs instead
+    of PCOUNTER.
 - The current sensor (iccsense) and MXM tables come from the VBIOS ([VideoBios.md](VideoBios.md)).
 
 ## 14. Interrupts
@@ -1693,9 +1880,18 @@ is not handled, or it re-fires at once.
 The PFIFO non-stall interrupt (engine semaphore/NON_STALL_INTERRUPT events) is PFIFO status bit 31 (`0x002100`),
 enabled with `mask(0x002140, 0x80000000, 0x80000000)` and disabled with `mask(0x002140, 0x80000000, 0)` when nobody is
 waiting. nouveau delivers it through the ordinary stall tree: PFIFO's PMC bit 8 in 0x000100/0x000640, decoded in
-section 14.3. nouveau arms and reads both trees (0x140/0x144, 0x100/0x104), but registers every Fermi interrupt source
-on the stall tree (leaf 0: bits in 0x000640) and sets no bit in 0x000644, so the non-stall tree's bit assignment is not
-described by the sources.
+section 14.3. nouveau's gf100 MC has both trees (`intr_nonstall = true`: leaves 0x000640 and 0x000644) and arms and reads
+both (0x140/0x144, 0x100/0x104), but registers every Fermi interrupt source on the stall leaf and sets no bit in
+0x000644.
+
+The non-stall ("NRHOST") tree has the same bit positions as the stall tree. envytools (`docs/hw/bus/pmc.rst`, GF100+
+list) records which inputs have a separate non-stall line: bit 0 MSPPP, 5 CE0, 6 CE1, 12 PGRAPH, 15 MSVLD, 17 MSPDEC and
+28 PBUS. For PFIFO, envytools gives a routing register instead: `0x002528` (INTR_EN_NRHOST) has the bit layout of the
+PFIFO interrupt status 0x002100 and selects which PFIFO interrupts go to the non-stall line (`0x002530`, INTR_HALT_MASK,
+has the same layout). nvgpu, for the Kepler-class GK20A and later, enables PFIFO and the engine bits in the non-stall mask
+(`mc_gm20b.c`) and uses it for the engine (semaphore) events. A driver that wants fences on the non-stall line would set
+bit 31 in 0x002528 and bit 8 in 0x000644; nouveau does not do this, so the combination is untested by any source (section
+19, hardware test list).
 
 ### 14.2 Falcon engines (CE, video, PMU, FECS)
 
@@ -1723,17 +1919,22 @@ Status `0x002100`, enable `0x002140`; handle `0x002100 & 0x002140`:
 
 | Bit | Name | Handling |
 |---|---|---|
-| 0 | (unknown) | Read 0x00252c for detail; write 1 to 0x002100. |
-| 8 | SCHED_ERROR | Code = `0x00254c & 0xff`; 0x0a = CTXSW_TIMEOUT: recover as in section 10.11. Write 0x100 to 0x002100. |
-| 16 | (unknown) | Detail in 0x00256c; write the bit back. |
-| 24 | (unknown) | Detail in 0x00258c; write the bit back. |
+| 0 | BIND_ERROR (nvgpu; envytools CHAN_TABLE_ERROR): a bad write to the channel table 0x003000 | Code in 0x00252c: 1 CHANNEL_IN_USE (a valid channel was modified), 2 NO_POLL (a channel with POLL_ENABLE was made valid while the poll area is off), 3 CHANNEL_ACTIVE (a channel active on a PBDMA was made invalid), 4 CHANNEL_PENDING, 5 NO_ENGINE, 6 INVALID_TARGET (instance with an invalid memory target), 0x0b CHANNEL_RUNNABLE (a runnable channel on the runlist was made invalid) (envytools). Write 1 to 0x002100. |
+| 4 | PIO_ERROR (nvgpu; envytools BYPASS_ERROR) | Error of the PFIFO direct-access path; log and write the bit back. |
+| 8 | SCHED_ERROR (envytools PLAYLIST) | Code = `0x00254c & 0xff`: 0x01 INACTIVE_CHANNEL, 0x04 unknown, 0x0a ENGINE_TIMEOUT = CTXSW_TIMEOUT: recover as in section 10.11. Write 0x100 to 0x002100. |
+| 16 | CHSW_ERROR (nvgpu) | Channel-switch error; detail in 0x00256c (envytools INTR_CHSW_ERROR, contents not decoded by any source). Write the bit back. |
+| 23 | FB_FLUSH_TIMEOUT (nvgpu) | A frame-buffer flush did not complete within FB_TIMEOUT (0x002a04). Write the bit back. |
+| 24 | LB_ERROR (nvgpu) | Detail in 0x00258c (envytools INTR24_SOURCE: 0 = overflow of an internal buffer sum, "UNKBUF0_SUM_OVERFLOW"). Write the bit back. |
+| 27 | DROPPED_MMU_FAULT (nvgpu) | An MMU fault was lost because the fault records were full. Write the bit back. |
 | 28 | MMU_FAULT | For each set bit u in `0x00259c`: decode unit u (section 14.5), then write `1 << u` to 0x00259c. |
 | 29 | PBDMA | For each set bit p in `0x0025a0`: handle PBDMA p (section 10.7), then write `1 << p` to 0x0025a0. |
 | 30 | RUNLIST | `0x002a00`: bit 28 = runlist update done (write it back); other bits are errors (write them back). |
 | 31 | ENGINE (non-stall) | Read `0x0025a4` (one bit per engine e with a pending event). For each such e: read `0x0025a8 + e*4` and write the value back to acknowledge; it holds eight 4-bit fields; AND each field with `0x002628`; field bit 0 = non-stall event (signal waiters); any other bit is an error: log it and clear those bits in 0x002628. nouveau does not write 0x002100 for this bit: it drops once the engine words are acknowledged. |
 
-Any other bit: log it, clear it in 0x002140 (stop it re-firing) and write it to 0x002100. The meanings of bits 0, 16 and
-24 are not in the sources (nouveau only logs them).
+Any other bit: log it, clear it in 0x002140 (stop it re-firing) and write it to 0x002100. nouveau decodes only bits 8,
+28, 29, 30 and 31 and logs the others; the names above come from nvgpu (GK20A, same bit positions) and envytools (GF100),
+which agree on the positions. The four-bit engine fields of 0x0025a8 are, per envytools: bit 0 NOTIFY (the non-stall
+event), bit 1 unknown, bit 2 IDLE, bit 3 unknown.
 
 ### 14.4 PGRAPH
 
@@ -1774,7 +1975,7 @@ SEMANTIC_COLOR_FRONT_OVER_LIMIT, 0x46 LAYER_ID_NEEDS_GP, 0x47 SEMANTIC_CLIP_OVER
 | 4 | SHADER | 0x405840 | bits 23:0 shader program header address, bits 29:24 stage |
 | 6 | UNK6 | 0x40601c | bit 0 TEMP_TOO_SMALL (local memory too small) |
 | 7 | MACRO | 0x404490 (bits 28:0); pc in 0x404494 bits 10:0 (bit 28 = pc valid); opcode in 0x40449c | bit 0 TOO_FEW_PARAMS, 1 TOO_MANY_PARAMS, 2 ILLEGAL_OPCODE, 3 DOUBLE_BRANCH, 4 WATCHDOG |
-| 8 | SKED (named so by nouveau; whether Fermi has a SKED unit is unverified) | 0x407020 bits 29:0 | Decoded with the Kepler SKED names: 0x40 CTA_RESUME, 0x80 CONSTANT_BUFFER_SIZE, 0x200 LOCAL_MEMORY_SIZE_POS, 0x400 LOCAL_MEMORY_SIZE_NEG, 0x800 WARP_CSTACK_SIZE, 0x1000 TOTAL_TEMP_SIZE, 0x2000 REGISTER_COUNT, 0x40000 TOTAL_THREADS, 0x100000 PROGRAM_OFFSET, 0x200000 SHARED_MEMORY_SIZE, 0x800000 CTA_THREAD_DIMENSION_ZERO, 0x1000000 MEMORY_WINDOW_OVERLAP, 0x2000000 SHARED_CONFIG_TOO_SMALL, 0x4000000 TOTAL_REGISTER_COUNT. If non-zero write 0x40000000 to 0x407020 |
+| 8 | SKED in nouveau's shared handler. envytools defines the SKED unit (0x407000) and trap bit 8 only from GK104 on, so on Fermi this bit has no known source; mask it and treat it as unknown if it fires | 0x407020 bits 29:0 | nouveau decodes it with the Kepler SKED names: 0x40 CTA_RESUME, 0x80 CONSTANT_BUFFER_SIZE, 0x200 LOCAL_MEMORY_SIZE_POS, 0x400 LOCAL_MEMORY_SIZE_NEG, 0x800 WARP_CSTACK_SIZE, 0x1000 TOTAL_TEMP_SIZE, 0x2000 REGISTER_COUNT, 0x40000 TOTAL_THREADS, 0x100000 PROGRAM_OFFSET, 0x200000 SHARED_MEMORY_SIZE, 0x800000 CTA_THREAD_DIMENSION_ZERO, 0x1000000 MEMORY_WINDOW_OVERLAP, 0x2000000 SHARED_CONFIG_TOO_SMALL, 0x4000000 TOTAL_REGISTER_COUNT. If non-zero write 0x40000000 to 0x407020 |
 | 24 | GPC | 0x400118: one bit per GPC | Per GPC, below; write the GPC bit back to 0x400118 |
 | 25 | ROP | Per ROP r: `ROP_UNIT(r, 0x070)` (Z) and `ROP_UNIT(r, 0x144)` (color) | Re-arm both with 0xc0000000 |
 
@@ -1834,8 +2035,11 @@ address and recover it (section 10.11). Acknowledge with `1 << u` to 0x00259c.
 
 ### 14.6 Frame buffer and L2
 
-- PMC bits 27 (PFFB) and 13 (PBFB) are only logged by nouveau; their status registers are not in the sources (open
-  gap). Mask them in 0x000640 if not handled.
+- PMC bits 27 (PFFB) and 13 (PBFB) are only logged by nouveau. envytools (`rnndb/memory/gf100_pffb.xml`) records
+  `0x100c78` (PFFB `INTR_PBFB`, read-only) as one bit per PBFB unit with a pending interrupt, and PMC `0x000180` as the
+  same summary at the PMC level (section 5.1); the PBFB units' own interrupt status registers and the PFFB interrupt
+  reasons are listed as "to be written" in envytools (`docs/hw/memory/pbfb.rst`, `pffb.rst`) and appear in no other
+  source. Mask both bits in 0x000640 (section 19).
 - LTC (PMC bit 25): `0x00017c` = mask of L2 units (LTC) with a pending interrupt. For each LTC c and each slice s (slices
   per LTC from section 9.7): read `0x141020 + c*0x2000 + s*0x400`; bits 15:0 are the reasons; write the whole value back
   to clear. Reasons: 0 IDLE_ERROR_IQ, 1 IDLE_ERROR_CBC, 2 IDLE_ERROR_TSTG, 3 IDLE_ERROR_DSTG, 4 EVICTED_CB, 5
@@ -1902,8 +2106,13 @@ PMC `0x000200`: a unit is held in reset while its bit is 0. Init writes 0xffffff
 unknown function. PGRAPH also has its own resets: FECS (section 8.3) and the front-end power mode `0x404170` (section
 11.3).
 
-Engine-level clock gating and power gating are not programmed on Fermi by the sources (the PMU power-gating request
-made before PGRAPH set-up does nothing on Fermi; unverified that the hardware needs nothing).
+Engine-level clock gating and power gating are not programmed on Fermi by any source. nouveau's PMU "power-gate on
+boot" request made before PGRAPH set-up (`nvkm_pmu_pgob`) is implemented only for GK104, GK110 and GK208, so on Fermi it
+does nothing. envytools (`rnndb/hw_blk.xml`) lists per-unit gating register blocks on GF100 without their fields: BLCG and SLCG
+(block- and second-level clock gating, group `gf100_hw_cgblk`, used in PGRAPH and the GPCs) and ELPG0/ELPG1 (engine-level
+power gating, group `gf100_hw_blk`, used in PMFB, PBFB and PXBAR; PGRAPH has its own ELPG0/ELPG1 at 0x14/0x24 of that
+block). Leaving them at their reset values is what every working Fermi driver in the
+sources does.
 
 ### 15.2 Clock tree
 
@@ -1911,14 +2120,21 @@ Clock domains, each with a source select bit in `0x137100` (1 = PLL path) and a 
 
 | idx | Domain | Has PLL (0x137000 + idx*0x20) |
 |---|---|---|
-| 0x00 | GPC (graphics core; the relation to the shader clock is not in the sources, unverified) | yes |
-| 0x01 | ROP | yes |
-| 0x02 | HUB07 | yes |
-| 0x07 | HUB06 | yes (PLL at 0x1370e0) |
-| 0x08 | HUB01 | no (uses HUB06 as PLL source) |
-| 0x09 | COPY | no (uses HUB06) |
-| 0x0c | PMU | no |
-| 0x0e | VDEC | no (uses HUB06) |
+| 0x00 | GPC (envytools: GPCPLL, clocks the GPCs) | yes |
+| 0x01 | ROP (envytools: ROPPLL; absent on GF108, which clocks its ROPs from the XBAR clock) | yes |
+| 0x02 | HUB07 (envytools: XBAR clock, the crossbar between GPCs and ROPs) | yes |
+| 0x07 | HUB06 (envytools: core clock NVPLL) | yes (PLL at 0x1370e0) |
+| 0x08 | HUB01 (envytools: VM clock, a guess there) | no (uses HUB06 as PLL source) |
+| 0x09 | COPY (envytools: HUB clock, the common part of PGRAPH and the copy engines) | no (uses HUB06) |
+| 0x0c | PMU (envytools: daemon clock) | no |
+| 0x0e | VDEC (envytools: video-decoder falcons) | no (uses HUB06) |
+
+envytools also names domain 0x0b the PTIMER clock (TCLK). For the GPC domain, nouveau reports the "core" clock as the
+GPC clock divided by two (its domain table gives `nv_clk_src_gpc` a display divisor of 2000 instead
+of the 1000 used for every other domain), so the GPC PLL runs at twice the clock nouveau shows as "core". nouveau thus treats
+domain 0 as the shader ("hot") clock, with the graphics clock at half of it; no source states that the halving is done in
+hardware after the GPC divider (section 19, hardware test list). nouveau uses the same divisor on GK104, which has no
+separate shader clock, so the divisor alone does not prove the Fermi ratio.
 
 (The PLL path is allowed for the domains in the mask 0x00004387: 0, 1, 2, 7, 8, 9, 14.)
 
@@ -2006,9 +2222,13 @@ MEMX (memory reclocking scripts): send (MEMX, INFO 0, INFO_DATA 0, 0) and get (s
 from `0x10a1c0 & 0xffffff`, release; send (MEMX, EXEC 1, base, end) and wait for the reply. Opcodes: 1 ENTER (the
 firmware clears bits 0x00000aa2 and then bit 0 of 0x001620, clears bit 0 of 0x0026f0, asserts its FB_PAUSE output and
 waits until the pause is acknowledged), 2 LEAVE (the reverse, in reverse order), 3 WR32 (pairs of address, value), 4 WAIT
-(address, mask, value, timeout ns), 5 DELAY (ns), 6 VBLANK (wait for vblank), 7 TRAIN. INFO 1 (INFO_TRAIN) returns the
-training data location (unverified use on Fermi). The exact contents of the GDDR5/DDR3 reclock scripts are not
-reproduced here (open gap; see section 9.8 for what is known).
+(address, mask, value, timeout ns), 5 DELAY (ns), 6 VBLANK (wait for vblank), 7 TRAIN. On Fermi two of these do nothing
+in nouveau's firmware (`pmu/fuc/memx.fuc`): TRAIN has a body only in the GT215 build (it runs GT215's DDR3 training loop
+and stores 0x100 bytes of results), and VBLANK is an empty operation in the GF119 build (it waits on the PMU's vblank
+inputs only in the GT215 and GF100 builds). INFO 1 (INFO_TRAIN) returns the location of the training-result buffer in
+DMEM, which only the GT215 TRAIN fills; nouveau's GF100 memory code never sends TRAIN through MEMX (it drives the
+training engine with ordinary WR32 and WAIT script entries for the 0x10f910/0x10f914 commands of section 9.8). So INFO_TRAIN has no use on Fermi. The
+memory reclock sequence itself is in nouveau's `ramgf100.c` (section 9.8).
 
 I2C process: `I2C_` message 0 RD08 / 1 WR08; data0 = port << 24 | address << 14 | register (and bit 8 = sync for
 WR08); data1 = value.
@@ -2039,8 +2259,11 @@ WR08); data1 = value.
   non-zero, n) select `0x00d740 + (n-1)*4` whose bits 7:0 receive the line (input routing).
 - GF117/GF119 I2C bit-banging: port d at `0x00d014 + d*0x20`: bit 0 SCL out, bit 1 SDA out, bit 4 SCL in, bit 5 SDA in;
   write 7 to release both lines. AUX channels and the pad switch (I2C or AUX mode) follow the G94 layout at
-  `0x00e4c0 + ch*0x50` and `0x00e500` (see [NV50Tesla.md](NV50Tesla.md)); the GF119-specific AUX registers are in
-  [DisplayEvo.md](DisplayEvo.md) (unverified that they differ).
+  `0x00e4c0 + ch*0x50` and `0x00e500` (see [NV50Tesla.md](NV50Tesla.md)). GF119 uses the same AUX registers and the
+  same transfer routine as G94 (`i2c/auxgf119.c` calls the G94 transfer code); the only difference nouveau makes is that
+  GF119 AUX channels accept address-only transactions. GF119 has 4 AUX channels with interrupts through 0x00e068/0x00e06c
+  as on G94 (`i2c/gf119.c`); nouveau's GF117 I2C has no AUX interrupt support (`i2c/gf117.c`), in line with GF117 having
+  no display outputs (section 12).
 
 ## 16. Quirks and workarounds
 
@@ -2056,8 +2279,10 @@ WR08); data1 = value.
 - **Golden context with the built-in firmware** is saved by faking a channel-switch interrupt (`0x409000 = 0x100`) with
   "next channel valid" cleared.
 - **ZBC slot 0** is reserved (means "no ZBC"); allocate from 1.
-- **BAR2 halve** (`NvBar2Halve`): nouveau can use half the BAR2 window by adding 0x40000000 to 0x001714 (purpose
-  unverified).
+- **BAR2 halve** (`NvBar2Halve`, off by default): nouveau can build the BAR2 VM over half the BAR2 window and then sets
+  bit 30 of 0x001714 (`0x80000000 | 0x40000000 | instance >> 12`). The same code path is used on Turing (`bar/tu102.c`).
+  envytools names bit 30 of the BAR binding registers `UNK30` and nouveau gives no reason, so what the bit changes in the
+  hardware is unknown (section 19). A driver should leave it clear and map the full window.
 - **Alpha/beta table** has no entries for TPC counts 3, 5, 6, 9, 10, 12 and 13; nouveau falls back to a linear guess.
 - **nouveau's GDDR5 reclock code** (ramgf100) assigns its `r_0x137310` register object twice, first with address
   0x137300 and then with 0x137310, and never initialises the `r_0x137300` object; the script's reads and writes of
@@ -2067,7 +2292,8 @@ WR08); data1 = value.
   must mask bits 31:8 for the TPC count.
 - **Mesa's GOB comment** draws the sector arrangement differently from what its code does; this document follows the
   code (section 9.4).
-- **Tiled depth (FermiZS)** uses a different GOB layout that is not described in the sources.
+- **Tiled depth (FermiZS)**: the low-level GOB arrangement of depth/stencil kinds is described by no source; access
+  depth surfaces through a mapping with their own kind, which hides it (section 9.4).
 - **Thermal sensor** needs fuse 0x1a8 == 1; otherwise the internal reading is invalid.
 
 ## 17. Kernel-to-user interface
@@ -2132,30 +2358,97 @@ GEM_CPU_PREP, 0x43 GEM_CPU_FINI, 0x44 GEM_INFO (0x01, 0x04-0x06 deprecated).
 
 ## 19. Open gaps
 
-- Video decode engines (MSVLD/MSPDEC/MSPPP): the firmware and the command interface of classes 0x90b1/0x90b2/0x90b3 are
-  not in the sources; only the hardware hooks (13.3) are known.
-- MEMX memory reclocking scripts (GDDR5/DDR3 sequences, training data) are not reproduced; the reclock code in nouveau
-  is not enabled by default for Fermi and has a known defect (section 16).
-- PCI device ID to chip mapping in [NVC0Fermi.Tables.md](NVC0Fermi.Tables.md) is by range and unverified; use BOOT0.
-- Full unit counts per chip (section 1.5) are not in the sources.
-- The FermiZS (depth) GOB layout is not described; the colour GOB sector table follows Mesa's code, not its comment.
-- Meanings of PMC 0x000260, the RAMFC constants (0x010-0x0fc), USERD words 0x48-0x60 and PFIFO interrupt bits 0, 16 and
-  24 are unknown.
-- How the built-in FECS firmware reacts to methods 0x38/0x39 is inferred from its code (it reports E_BAD_COMMAND).
-- The strand size formula of the built-in firmware and the meaning of the self-bootstrap register values (8.1, 8.4).
-- Whether Fermi accepts the TEXHEADV2 texture header layouts listed in [NVC0Fermi.TextureHeaders.md](NVC0Fermi.TextureHeaders.md).
-- GDDR5 training table indexing and the offset used for mixed-density memory configurations (9.6, 9.8).
-- GF117: no PMU support in the sources; its display and PMU details beyond the unit table are unknown.
-- PFFB/PBFB interrupt status registers (14.6) and PCOUNTER are undocumented. The trap at 0x407020 is decoded by nouveau
-  with Kepler SKED names; whether Fermi has that unit and raises those bits is unverified.
-- The bit assignment of the PMC non-stall tree (0x000104/0x000644) is not described: nouveau routes every Fermi source,
-  including the PFIFO non-stall event, through the stall tree (14.1).
-- Copy engines: the method interface of NVIDIA's own CE firmware (cl90b5.h layout) cannot be used with the firmware in
-  the sources; a driver must ship nouveau's CE firmware (`ce/fuc/gf100.fuc3`) and use the method set of 13.1. The
-  exact tiled-address formula of that firmware and the meaning of TILE_MODE bits 11:8 are only known from its code.
-- The use of MEMX INFO_TRAIN on Fermi.
-- Alpha/beta tables for TPC counts 3, 5, 6, 9, 10, 12, 13.
-- MME: BFE_LSL and LOAD_SET_MADDR semantics come from Mesa's simulator only; the instruction RAM size is unknown.
-- The GPC-to-shader clock ratio (15.2) is not in the sources.
-- Display is only summarised here; its programming is in [DisplayEvo.md](DisplayEvo.md).
-- Nothing in this document was checked on real hardware by the author; it is derived from nouveau and Mesa.
+Every entry says what is unknown, where it was looked for (nouveau, Mesa, mesa-amber, libdrm, igt, envytools, nvgpu,
+NVIDIA's open kernel modules and documentation repository, linux-firmware headers), and the experiment that would settle
+it. The entries are grouped by what closing them needs. No statement in this document or its companions is marked
+(unverified); the uncertain ones are listed here.
+
+### Not needed by a driver (hardware internals)
+
+A driver works without knowing these: it writes the values the sources write, or never uses the feature.
+
+- **PMC 0x000260-0x000274.** envytools knows only that these six single-bit registers relate to the PFIFO engines;
+  nouveau toggles 0x000260 around firmware loads (section 15.1), and a driver does the same. No other source names them.
+  Experiment: on a GF100-class board, leave 0x000260 at 1 during a FECS firmware upload and golden-context generation (and
+  separately at 0 afterwards), and see which step fails or which engine stops responding; repeat for 0x000264-0x000274.
+- **RAMFC 0x054 (value 2) and 0x0b8 (0xf8000000).** nvgpu calls 0x054 PB_FETCH and envytools IB_ENTRY_LOW; neither says
+  what 2 selects. 0x0b8 is envytools' UNKB8 and nouveau writes its reset value. A driver writes nouveau's values
+  (section 10.3). Experiment: create channels with 0x054 = 0, 1, 2, 3 and compare GPFIFO fetch behaviour; for 0x0b8 read
+  the PBDMA register back while a channel runs and try the writable bits 6:0.
+- **Low-level GOB arrangement of depth/stencil kinds ("FermiZS").** Not described anywhere; not needed when the surface
+  is accessed through a mapping with its own kind, or copied by the copy or 2D engine (section 9.4). Experiment: write a
+  known pattern through a BAR1 mapping with a Z kind, then read the same pages through a kind-0 mapping or PRAMIN.
+- **BAR binding bit 30 (0x001714 "halve").** envytools: UNK30; nouveau: an option (`NvBar2Halve`, off by default) that
+  halves the BAR2 VM and sets the bit. A driver leaves it clear. Experiment: set the bit with a full-size BAR2 VM and
+  test which half of the window still translates.
+- **Double BAR flush (section 9.5).** nouveau flushes twice after BAR writes and says it does not know why; a driver
+  repeats the double flush.
+
+### No public source
+
+Nothing public answers these; the driver-side handling given in the document (mask, log, fall back) is enough to run.
+
+- **PBFB and PFFB interrupts (PMC bits 13 and 27, section 14.6).** envytools gives only the summary registers
+  0x100c78 and 0x000180; the PBFB status registers and all reasons are "to be written" there and absent elsewhere
+  (nvgpu and NVIDIA's open modules cover only later chips with a different FB unit). Experiment: unmask the bits,
+  provoke memory errors (access beyond the end of VRAM through a pitch mapping, ECC errors on a Tesla/Quadro board) and
+  read the PBFB register space `0x110000 + p*0x1000` for changed words.
+- **PCOUNTER signal meanings.** The register layout is known (section 13.5); many signal numbers in envytools are marked
+  unknown. Experiment: run known workloads (pure fill, pure texture, compute) and see which signals count.
+- **Trap bit 8 of 0x400108 (0x407020).** envytools defines SKED only from GK104; nouveau's decoding with Kepler names is
+  shared code. A driver masks it on Fermi (section 14.4). Experiment: keep the trap enabled while running compute
+  programs that violate the Kepler conditions and see whether bit 8 ever fires on Fermi.
+- **Alpha/beta tables for 3, 5, 6, 9, 10, 12 and 13 TPCs.** Only nouveau has these tables, and only for the other counts;
+  envytools, nvgpu and NVIDIA's open modules have none for Fermi. nouveau's linear fallback works. Experiment: on a board
+  fused to one of these counts, read 0x406800/0x406c00 after NVIDIA's own driver has initialised the GPU (or read them
+  out of its golden context), and compare with the fallback.
+
+### Needs a hardware test
+
+The behaviour below is documented by a source, but only hardware can confirm it.
+
+- **PCI IDs 0x109a and 0x109b** are GF110 by envytools' range and per-ID list but GF100 by pci.ids
+  ([NVC0Fermi.Tables.md](NVC0Fermi.Tables.md)); a driver uses BOOT0 in any case (section 1.2). Read BOOT0 on such a board.
+- **Built-in FECS firmware and methods 0x38/0x39 (section 8.3).** From the firmware source: E_BAD_COMMAND and a host
+  timeout. Send 0x38 once and check CC_SCRATCH[5] = 0x00380001.
+- **Falcon port attribute bits 5:4 and 9:8 (section 8.1).** Taken from the matching layout of NVIDIA's later FBIF
+  headers (L2 eviction class). Compare L2 hit counts for a falcon DMA load with the values 0, 1 and 2.
+- **Mixed-density VRAM (section 9.6).** nouveau places the upper region at `common + 8 GiB` and envytools names the
+  MEM_SPLIT_ENABLE bit; the controller's address formula is not stated. Test on a board with unequal partitions (for
+  example a 1.5 GiB or 768 MiB GF114/GF116 card): write through the upper region and read back through PRAMIN.
+- **GDDR5 training patterns (section 9.8).** nouveau loads the 12 patterns four times over the 48 entries. Run training
+  with these patterns on a GDDR5 board and check the training status bits in 0x110974.
+- **Memory reclocking (sections 9.8 and 15.5).** nouveau's `ramgf100.c` sequence, not enabled by default and with the
+  defect noted in section 16, has to be ported and tried on each memory type (DDR3 and GDDR5 boards).
+- **MME LOAD_SET_MADDR and the method-increment width (section 11.7).** envytools says assignment 5 loads the next
+  parameter into dst and the increment is 6 bits wide (its MACRO register 0x404438 also holds an 18-bit MADDR field);
+  Mesa's simulator says dst = result and 4 bits. Run a macro using assignment 5 and an increment of 0x10 and dump the
+  method stream (for example through the method shadow 0x404488/0x40448c).
+- **GPC clock versus shader clock (section 15.2).** nouveau reports half the GPC clock as "core". Run a timed ALU-bound
+  shader of known instruction count and compare the achieved rate with the GPC PLL frequency.
+- **Non-stall interrupts through 0x002528 and 0x000644 (section 14.1).** envytools' routing register has never been used
+  by nouveau. Set bit 31 in 0x002528 and bit 8 in 0x000644, release a semaphore with NON_STALL_INTERRUPT, and check that
+  0x000104 bit 8 rises while 0x000100 stays clear.
+- **GF117 display (section 12).** envytools lists no heads; nouveau creates a GF119 display unless fuse 0x022500 bit 0
+  is set. Read 0x022500, 0x612004 and 0x022448 on a GF117 board.
+- **GF117 PMU (section 13.4).** nouveau has no PMU for GF117; envytools puts GF117 in the GF119 subfamily (PDAEMON v3).
+  Load nouveau's `gf119.fuc4` PMU image on a GF117 and check that the queues of section 15.5 come up.
+- **Video stage ordering on one channel** ([NVC0Fermi.Video.md](NVC0Fermi.Video.md), sections 3 and 6): envytools'
+  puller description says the puller waits for the previous engine on an engine change, with its own note that this is
+  unverified; the test is given there.
+- **Hardware use of TEXHEADV2** ([NVC0Fermi.TextureHeaders.md](NVC0Fermi.TextureHeaders.md)): Mesa uses it on Fermi and
+  envytools says the bit should always be set on G84 and later; a texture with a restricted view mip range would confirm
+  that word 7 is honoured.
+- **CE firmware TILE_MODE depth (section 13.1).** A 3D copy with block depth 1 and 2 through nouveau's CE firmware,
+  checked against the 2D engine or CPU de-tiling.
+- Nothing in this document was checked on real hardware by its author; it is derived from the sources in section 2.
+
+### Covered by other documents
+
+- Display programming (modes, EVO channels, output routing, link training, the GF119-style registers) is in
+  [DisplayEvo.md](DisplayEvo.md), which covers both the GT215-style and the GF119-style display used by Fermi (its
+  section 1.3 gives the 0x610184 and 0x612004/0x022448 capability masks); the VBIOS tables are in
+  [VideoBios.md](VideoBios.md).
+
+Not a gap but a limit: the NVIDIA copy-engine firmware interface (`cl90b5.h` layout) cannot be used with the firmware in
+the sources (section 13.1).

@@ -309,7 +309,7 @@ Size: 92 bytes.
 | Render Address | 1:6 | 38-63 | 26 | uint | shr(6) |
 | Vertex Address | 2:6 | 70-95 | 26 | uint | shr(6) |
 | FP16 Tilebuffer | 3:0 | 96-96 | 1 | bool |  |
-| Early Z | 3:1 | 97-97 | 1 | bool |  |
+| Early Z | 3:1 | 97-97 | 1 | bool | global early-Z enable; the only bit set at reset (vendor driver: reset value 0x2) |
 | Early Z 1 Disable | 3:3 | 99-99 | 1 | bool |  |
 | Early Z 2 Disable | 3:4 | 100-100 | 1 | bool |  |
 | Origin Lower Left | 3:5 | 101-101 | 1 | bool |  |
@@ -329,7 +329,7 @@ Size: 92 bytes.
 | Fragment Stack Pointer Initial Value | 13:16 | 432-447 | 16 | hex |  |
 | Origin X | 16:0 | 512-527 | 16 | uint |  |
 | Origin Y | 17:0 | 544-559 | 16 | uint | minus(1) |
-| Subpixel Specifier | 18:0 | 576-583 | 8 | uint |  |
+| Subpixel Specifier | 18:0 | 576-583 | 8 | uint | 0x77 = 1/16 pixel (all drivers); reset value 0x75 |
 | Tiebreak Mode | 19:0 | 608-609 | 2 | uint |  |
 | Polygon Tile Amount X | 20:0 | 640-645 | 6 | uint |  |
 | Polygon Tile Amount Y | 20:16 | 656-661 | 6 | uint |  |
@@ -431,8 +431,8 @@ Size: 64 bytes.
 | Has Samplers | 13:5 | 421-421 | 1 | bool |  |
 | Unknown 5 | 13:6 | 422-422 | 1 | bool |  |
 | Has Uniforms | 13:7 | 423-423 | 1 | bool |  |
-| Unknown 6 | 13:8 | 424-424 | 1 | bool |  |
-| Early Z | 13:9 | 425-425 | 1 | bool |  |
+| Unknown 6 | 13:8 | 424-424 | 1 | bool | early-Z test or update flag (GX525 errata 499664/618666; the other of the pair is bit 9) |
+| Early Z | 13:9 | 425-425 | 1 | bool | early-Z test or update flag, see bit 8 |
 | Unknown 7 | 13:10 | 426-427 | 2 | hex |  |
 | Pixel Kill | 13:12 | 428-428 | 1 | bool |  |
 | Unknown 8 | 13:13 | 429-429 | 1 | bool |  |

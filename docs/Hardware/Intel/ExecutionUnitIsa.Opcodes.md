@@ -10,6 +10,12 @@ The opcode is instruction bits 6:0. `-` means the instruction does not exist in 
 "Gen9-11" is the pre-Xe encoding, "Gen12" covers Gen12 and Gen12.5, "Xe2/Xe3" Gen20 and Gen30,
 "Xe3P" Gen35 with SEND/SENDC, "Xe3P 64-bit" Gen35 with SENDG/SENDGC.
 
+The table is Mesa's (`gen/gen_opcodes.py`). Compared with IGA's per-platform opcode tables (intel-graphics-compiler
+`visa/iga/IGALibrary/Models/bxml/Model*.hpp`, commit c196c98c), Mesa's table lists `smov` and `wait` in the Gen12 and later
+encodings although IGA has neither from Gen12 on (Mesa emits neither there; use SYNC.bar instead of WAIT, section 11.8 of the main
+document), lists `rol` and `ror` in the Gen9-11 column although they start with Gen11, and omits `sad2` and `sada2`, which IGA has
+on Gen8 to Gen10 (0x50 and 0x51). IGA's name for `continue` is `cont`.
+
 | Mnemonic | Gen9-11 | Gen12 | Xe2/Xe3 | Xe3P | Xe3P 64-bit | Format | Sources | Properties |
 |---|---|---|---|---|---|---|---|---|
 | add | 64 (0x40) | 64 (0x40) | 64 (0x40) | 64 (0x40) | 64 (0x40) | two sources | 2 |  |

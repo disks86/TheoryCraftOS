@@ -23,6 +23,12 @@ Long generated tables live in the companion files:
   parameters, the extended WPR metadata tail, new control parameters).
 - [GspRm.Constants.md](GspRm.Constants.md): every numeric definition and enumeration from the same headers: control-command numbers,
   allocation flags and their bit positions, engine-type and MC engine-index enumerations, display and DP capability values.
+- [GspRm.ControlCalls.md](GspRm.ControlCalls.md): all 1530 control calls of 570.144 by class, with their parameter structure, how
+  NVIDIA's host driver dispatches each one (handled on the host, forwarded to GSP-RM, internal, vGPU), its 535.113.01 number and whether
+  nouveau uses it.
+- [GspRm.Features.md](GspRm.Features.md): what neither Linux driver uses: control routing and the serialized control format, MIG,
+  NVLink, vGPU, confidential computing (SPDM, key derivation, encrypted queues and fault buffers, the CC signature, protected PCIe),
+  performance counters and RM power policy (GC6, boost, rated TDP).
 
 Related documents: [Falcon.md](Falcon.md) (the falcon and RISC-V microcontroller cores, IMEM/DMEM loading, the heavy-secure boot ROM,
 the signature patching that FWSEC, the booter and the GSP bootloader all go through), [VideoBios.md](VideoBios.md) (the VBIOS image,
@@ -97,6 +103,42 @@ Linux 7.4-rc7, under `drivers/gpu/nova-core/`:
 
 The generated companion files were produced from `nvkm/subdev/gsp/rm/r535/nvrm/*.h`, `nvkm/subdev/gsp/rm/r570/nvrm/*.h` and
 `include/nvrm/nvtypes.h`. Mesa is not involved: no user-space driver talks to GSP-RM directly on Linux (section 17).
+
+Sources other than mesa and linux (marked **[RM 570]**, **[RM 535]** or **[linux-firmware]** where a statement rests on them):
+
+- NVIDIA's own open kernel driver, `github.com/NVIDIA/open-gpu-kernel-modules`, at the tags that match the two firmware versions:
+  `570.144` (commit `8ec351ae`) and `535.113.01` (commit `f59818b7`), shallow-cloned under `reference/nvidia-open-gpu-kernel-modules-570.144`
+  and `-535.113.01`. This is the host half ("kernel RM") that the firmware was built and tested against, so where it and nouveau or
+  nova differ, it is the reference behaviour. Files read: `src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c`, `message_queue_cpu.c`,
+  `arch/turing/kernel_gsp_tu102.c`, `arch/ampere/kernel_gsp_ga102.c`, `arch/ada/kernel_gsp_ad102.c`, `arch/hopper/kernel_gsp_gh100.c`;
+  `src/nvidia/src/kernel/gpu/gpu_suspend.c`; `src/nvidia/src/kernel/gpu/fsp/arch/hopper/kern_fsp_gh100.c`;
+  `src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c`; `src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/fbsr_gm107.c`;
+  `src/nvidia/src/kernel/gpu/mmu/kern_gmmu.c`; `src/nvidia/src/kernel/gpu/disp/inst_mem/disp_inst_mem.c` and
+  `arch/v03/disp_inst_mem_0300.c`; `src/nvidia/inc/kernel/gpu/gsp/gsp_fw_heap.h`; `src/nvidia/arch/nvalloc/common/inc/gsp/gsp_proxy_reg.h`;
+  `src/nvidia/arch/nvalloc/unix/src/osinit.c`; `src/nvidia/generated/g_gpu_nvoc.h`, `g_kernel_gsp_nvoc.c/.h`, `g_gpu_class_list.c`,
+  `g_disp_inst_mem_nvoc.c`, `rmconfig.h`; `src/common/uproc/os/common/include/libos_log.h`, `liblogdecode.h` and
+  `src/common/uproc/os/libos-v3.1.0/lib/liblogdecode.c`; `src/common/inc/swref/published/disp/v03_00/dev_disp.h`,
+  `src/common/inc/swref/published/ada/ad102/dev_gc6_island*.h`; `src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080internal.h`;
+  `kernel-open/common/inc/nv-firmware.h`, `kernel-open/nvidia/nv-pci.c`.
+  Read in the gap-closing pass (all 570.144 unless marked; the 535.113.01 counterparts were compared where a value differs):
+  `src/nvidia/src/kernel/gpu/gsp/kernel_gsp_booter.c`, `arch/turing/kernel_gsp_booter_tu102.c`, `arch/turing/kernel_gsp_tu102.c`
+  (FB layout, boot, teardown, CORE_RESUME, suspend metadata), `arch/hopper/kernel_gsp_gh100.c` (FMC arguments, boot, resume);
+  `src/nvidia/arch/nvalloc/common/inc/gsp/gsp_fw_wpr_meta.h` (both versions);
+  `src/nvidia/src/kernel/gpu/conf_compute/conf_compute.c`, `src/nvidia/src/kernel/gpu/nvlink/kernel_nvlinkoverrides.c` (FMC regkeys);
+  `src/nvidia/src/kernel/rmapi/nv_gpu_ops.c`, `src/nvidia/inc/libraries/containers/queue.h`, `src/nvidia/src/libraries/containers/queue.c`,
+  `src/common/sdk/nvidia/inc/class/clc369.h` (fault buffers); `src/common/uproc/os/libos-v3.1.0/lib/libelf.c` (log decoding);
+  `src/common/inc/swref/published/ada/ad102/dev_gc6_island.h` (scrubber hand-off register); `src/nvidia/generated/g_kernel_gsp_nvoc.h`
+  (both versions: heap bounds, pre-scrubbed size, section names); `src/nvidia/src/kernel/gpu/sec2/arch/ampere/kernel_sec2_ga100.c`
+  (SEC2 fuse word per ucode ID); `src/nvidia/src/kernel/gpu/bif/arch/blackwell/kernel_bif_gb202.c` and
+  `src/common/inc/swref/published/blackwell/gb202/dev_xtl_ep_pcfg_gpu.h` (BAR firewall); `src/nvidia/arch/nvalloc/common/inc/gsp/gspifpub.h`
+  (`GSP_FMC_BOOT_PARAMS`, `GSP_DMA_TARGET`); `src/nvidia/inc/kernel/vgpu/rpc_global_enums.h` (event numbers).
+  Read in the pass that covers the features beyond the Linux drivers (control routing, MIG, NVLink, vGPU, confidential computing,
+  performance counters, power policy): the files listed in [GspRm.Features.md](GspRm.Features.md) section 10, and for
+  [GspRm.ControlCalls.md](GspRm.ControlCalls.md) every `src/common/sdk/nvidia/inc/ctrl/**.h` header of both trees and the export
+  tables in `src/nvidia/generated/g_*_nvoc.c` of 570.144.
+- `linux-firmware` at commit `69bc1ab2` (2026-12-21): `WHENCE` and the images under `nvidia/*/gsp/` and `nvidia/tu102/acr/bl.bin`,
+  inspected (ELF headers and sections, ELF notes, `nvfw_bin_hdr`, `hs_header_v2` and `nvfw_bl_desc` fields, CRC-32 and SHA-384 of the
+  FMC sections) with a parsing script; nothing was executed.
 
 ## 3. Hardware overview
 
@@ -276,6 +318,7 @@ The sequences below assume the PCI device is enabled, bus mastering is on, and t
    - Check that WPR2 now exists (0x1fa828 non-zero) and that its start (0x1fa824 31:4 << 12) equals the FRTS address computed in 8.5.
 4. Reset the GSP falcon again and switch it to the RISC-V core (on GA102 and later, set `RISCV_BCR_CTRL` to 0x111). Write the libos
    argument page address to `MAILBOX0` (bits 31:0) and `MAILBOX1` (bits 63:32). Do not start the core: the booter does.
+   AD10x only, when the GSP reservation exceeds the top 256 MiB of VRAM: run the scrubber ucode on SEC2 here (8.5.4).
 5. Reset SEC2, load `booter_load` onto it (section 8.3), set `MAILBOX0/1` of SEC2 to the WPR metadata address (low, high), and boot it.
    When SEC2 halts, its mailbox0 must read 0; anything else is a booter error code.
 6. Write the bootloader `appVersion` to GSP `OS` (falcon +0x080).
@@ -338,7 +381,7 @@ The sequences below assume the PCI device is enabled, bus mastering is on, and t
 | Field | Value |
 |---|---|
 | `gpuPhysAddr`, `gpuPhysFbAddr`, `gpuPhysInstAddr` | Physical addresses of the register aperture (BAR0), the VRAM aperture (BAR1) and the instance-memory aperture (the third memory BAR, which the PCI header numbers BAR3 because BAR1 is 64-bit) |
-| `nvDomainBusDeviceFunc` | `(bus << 8) \| devfn`, the PCI domain left out. How RM wants a non-zero domain encoded is not known **(unverified)** |
+| `nvDomainBusDeviceFunc` | NVIDIA's encoding **[RM 570, RM 535]**: bits 63:32 PCI domain (segment), bits 15:8 bus, bits 7:0 the PCI **device** number (slot, `PCI_SLOT(devfn)`, 0..31); the function number is not carried. The Linux drivers instead pass `(bus << 8) \| devfn` (`devfn` = slot << 3 \| function) and no domain, which equals NVIDIA's value only for slot 0, function 0 on domain 0 (the usual place of a GPU behind a PCIe port). Use NVIDIA's encoding |
 | `simAccessBufPhysAddr` | 0 |
 | `pcieAtomicsOpMask`, `pcieAtomicsCplDeviceCapMask` | 0 unless atomics are enabled |
 | `maxUserVa` | The host's top of user virtual address space (nouveau passes the kernel's TASK_SIZE) |
@@ -372,11 +415,18 @@ The files come from the `linux-firmware` tree, under `nvidia/<chip>/gsp/`, where
 | `booter_unload-<ver>.bin` | Turing to Ada | Heavy-secure SEC2 ucode that tears WPR2 down | SEC2 |
 | `fmc-<ver>.bin` | GH100, GB10x, GB20x | The GSP FMC (first mutable code), an ELF32 with hash, signature, public key and image sections | GSP, through FSP (8.8) |
 | `nvidia/<chip>/acr/bl.bin` (TU10x, TU11x only) | Turing | The generic falcon DMA bootloader used to load FWSEC | GSP falcon IMEM, by PIO |
+| `gen_bootloader-570.144.bin` **[linux-firmware]** | TU10x, TU11x, GA100 | The same generic falcon bootloader, repackaged: `nvfw_bin_hdr` with `header_offset` 0x18 and `data_offset` 0x30, `data_size` 0x300; the header is an `nvfw_bl_desc` (`start_tag` 0xfd, code at 0 size 0x200, data at 0x200 size 0x100). Its 0x300-byte payload is byte-identical to the payload of `acr/bl.bin` (which has its header at 0x100 and payload at 0x200). Not loaded by nouveau | as `acr/bl.bin` |
+| `scrubber-570.144.bin` **[linux-firmware]** | AD10x | Heavy-secure SEC2 ucode that scrubs VRAM below the pre-scrubbed top 256 MiB (8.5.4). Same container as the booter (8.3): `hs_header_v2` at 0x18, two signatures, metadata {fuse version 1, engine mask 1 (SEC2), ucode ID 0x0d}. Not loaded by nouveau or nova | SEC2 |
 
 nova-core loads repackaged versions of the same images in a TLV container (section 8.9): `gsp.tlv` (which names the RM ELF file to
 load with it), `gsp_bootloader.tlv`, `booter_load.tlv` and `booter_unload.tlv` (Turing to Ada), `gen_bootloader.tlv` (Turing and GA100,
-the falcon DMA bootloader for FWSEC) and `fmc.tlv` (Hopper and Blackwell). Whether the `.tlv` files are published alongside the `.bin`
-files in linux-firmware is not stated in the sources **(unverified)**.
+the falcon DMA bootloader for FWSEC) and `fmc.tlv` (Hopper and Blackwell). **[linux-firmware]** linux-firmware at `69bc1ab2` carries
+none of them: `WHENCE` lists no `.tlv` file and the tree has no file with that extension under `nvidia/`; only the `.bin` files above
+(and `gsp-<ver>.bin`) are published. A driver that wants to use linux-firmware as distributed must read the `.bin` containers.
+
+NVIDIA's own driver also loads, when firmware logging is enabled, a log-format file per RM image (`gsp_log_tu10x.bin` for TU10x, TU11x
+and GA100, `gsp_log_ga10x.bin` for GA10x and later) **[RM 570]** (`kernel-open/common/inc/nv-firmware.h`, `osinit.c`). It is not in
+linux-firmware; section 8.6.1 explains what it is needed for.
 
 FWSEC is not a file: it is part of the VBIOS image ([VideoBios.md](VideoBios.md)).
 
@@ -543,6 +593,29 @@ Mailbox0 = 0 after the halt means success.
 
 The same structure (level 0, 1, 2 over a page list) describes the suspend/resume buffer (15.3).
 
+#### 8.4.1 Layout of the `gsp-<ver>.bin` container
+
+**[linux-firmware]**, inspected; section names as NVIDIA's driver looks them up **[RM 570]** (`g_kernel_gsp_nvoc.h`, `kernel_gsp.c`):
+
+- ELF64, little-endian, `e_type` 1 (relocatable), `e_machine` 243 (RISC-V), no program headers. It is a wrapper made with a binary-to-object
+  tool: nothing in it is linked or relocated by the host.
+- Sections, in file order: the null section; `.fwimage` (type PROGBITS, flags WRITE|ALLOC, file offset 0x40) holding the RM image;
+  in 570.144 only, `.note.gnu.build-id`; `.fwversion`; one `.fwsignature_<family>` per supported family (4 KiB each) and, in the ga10x
+  image, `.fwsignature_cc_gh100` and (570.144) `.fwsignature_cc_gb10x`; `.symtab`; `.strtab`; `.shstrtab`.
+- `.fwversion`: the driver version as a NUL-terminated ASCII string (`"535.113.01"` 11 bytes, `"570.144"` 8 bytes). NVIDIA's driver
+  refuses an image whose `.fwversion` is not exactly its own version string with its terminator; a driver binding to one RPC table set
+  (17.3) should do the same check.
+- `.note.gnu.build-id` (570.144): a standard ELF note, name size 4, descriptor size 20, type 3 (`NT_GNU_BUILD_ID`), name `"GNU"`, then a
+  20-byte build ID. NVIDIA's driver keeps it to match the log-format file (8.6.1); booting does not need it.
+- `.fwsignature_cc_<family>`: the signature to use instead of `.fwsignature_<family>` when the GPU runs in confidential-computing mode
+  ([GspRm.Features.md](GspRm.Features.md) 6.3).
+- `.symtab` holds only the wrapper's `_binary_..._start/_end/_size` symbols (the start and end of `.fwimage` and its size) and, in the
+  535.113.01 images, one section symbol per section; ignore it.
+- The `.fwimage` contents differ by family. In the tu10x image (TU10x, TU11x, GA100, libos 2) it is itself an ELF64 RISC-V executable
+  (entry point 0x4009000) whose sections are the libos kernel, the per-chip `.tu10x_*`/`.ga100_*` code and data, a `.manifest`, and
+  the init and RM task images; in the ga10x image (GA10x and later, libos 3) it is a flat binary that starts with RISC-V code. The host
+  never parses `.fwimage`: it maps the bytes through the radix-3 table, and the bootloader and libos interpret them.
+
 ### 8.5 WPR2 layout and the WPR metadata
 
 `GspFwWprMeta` is a 256-byte structure in DMA memory (full layout in the structure companions). `magic` = 0xdc3aae21371a60b3,
@@ -562,11 +635,29 @@ The RM heap inside WPR2 is sized from the VRAM size:
 | one client | 96 MiB (0x6000000) | same | same |
 | clamp (nova) | [64 MiB, 256 MiB) | [88 MiB, 280 MiB) for 570.144 | same as libos 3 |
 
-The minimum differs between the sources: the 535.113.01 headers give 84 MiB for libos 3; the 570.144 headers as excerpted by nouveau give
-170 MiB (88 plus two deltas of 12 and 70), while nova's 570.144 bindings give 88 MiB and a maximum of 280 MiB. Nouveau compares the
-byte count against the MiB figure, so in practice its minimum never applies. For an 8 GiB Ada board the formula gives 22 + 8 + 1 + 96 =
-127 MiB, which both drivers use. Which minimum 570.144 really enforces is **(unverified)**; using the formula and clamping to [88, 280)
-MiB matches nova. With vGPU enabled nova uses a fixed heap of 609222656 bytes (581 MiB).
+The minimum differs between the Linux sources: the 535.113.01 headers give 84 MiB for libos 3; the 570.144 headers as excerpted by
+nouveau give 170 MiB (88 plus two deltas of 12 and 70), while nova's 570.144 bindings give 88 MiB and a maximum of 280 MiB. Nouveau
+compares the byte count against the MiB figure, so in practice its minimum never applies. For an 8 GiB Ada board the formula gives
+22 + 8 + 1 + 96 = 127 MiB, which both drivers use.
+
+NVIDIA's own driver settles it **[RM 570, RM 535]** (`gsp_fw_heap.h`, `kernel_gsp.c` `_kgspCalculateFwHeapSize` and
+`kgspGetFwHeapSize`, `g_kernel_gsp_nvoc.h`):
+
+- The 170 MiB figure belongs to a code-coverage ("Bullseye") build of GSP-RM only; the released firmware is built without it
+  (`RMCFG_FEATURE_GSPRM_BULLSEYE` = 0), so the minimum for 570.144 is 88 MiB. Nouveau's header excerpt took the wrong branch.
+- How the host computes the heap: `heap = MAX(formula, minimum)`, then `heap = MIN(heap, pre-scrubbed limit)` (8.5.4). The maximum
+  in the table below is applied only to a size forced by the `RmGspFirmwareHeapSizeMB` registry override, never to the formula.
+
+| Bound (MiB) | Turing, GA100 | GA10x and later, 535.113.01 | GA10x and later, 570.144 |
+|---|---|---|---|
+| minimum, bare metal | 64 | 84 | 88 |
+| minimum, vGPU | 64 | 549 | 581 |
+| maximum of an override, bare metal | 256 | 276 | 280 |
+| maximum of an override, vGPU | 256 | 1024 | 1040 |
+
+The vGPU heap is not computed: it is a fixed 581 MiB (570.144) and the OS carve-out is 36 MiB instead of 22 MiB. nova's clamp to
+[88, 280) MiB gives the same result as NVIDIA's driver for every bare-metal board, because the formula never exceeds 280 MiB (96 KiB
+per GiB would need over 1.5 TiB of VRAM).
 
 #### 8.5.2 Booter chips (Turing to Ada)
 
@@ -605,7 +696,13 @@ Fill the metadata:
 | `bootCount` | 0 |
 | `gspFwHeapVfPartitionCount` | 0 (the vGPU VF count when vGPU is enabled) |
 | `pmuReservedSize` (570) | 0 on these chips |
+| `sysmemAddrOfCrashReportQueue`, `sizeOfCrashReportQueue` | 0, or a system-memory CrashCat queue if the host provides one **[RM 570]** (optional; the Linux drivers pass 0) |
+| `flags` (570, u8) | **[RM 570]** (`gsp_fw_wpr_meta.h`): bit 0 `CLOCK_BOOST` (boot GSP-RM with boosted clocks; NVIDIA's driver sets it by default on Turing to Ada), bit 1 `RECOVERY_MARGIN_PRESENT` (a margin was left above WPR2 after a failed boot attempt, see below), bit 2 `PPCIE_ENABLED` (protected-PCIe confidential computing, Hopper and later). The Linux drivers leave the byte 0 |
+| `verified` | 0. The value 0xa0a0a0a0a0a0a0a0 means "verified" (structure definition); which firmware stage writes it, and into which copy, no source shows, and no host driver reads it back |
 | everything else | 0 |
+
+**[RM 570]** NVIDIA's driver, when retrying a boot that failed, lowers `gspFwWprEnd` by a margin (by default the previous WPR size,
+times the number of attempts) and sets flag bit 1; on a first boot the margin is 0 and the layout is exactly the one above.
 
 #### 8.5.3 FMC chips (GH100, GB10x, GB20x)
 
@@ -621,7 +718,38 @@ Only sizes and system-memory addresses are filled; the ACR in the FMC places the
 | `pmuReservedSize` | 0 (GH100), ALIGN(8 MiB + 16 MiB + 4 KiB, 128 KiB) = 0x1820000 (GB10x, GB20x) |
 
 After boot, the static info of 570.144 reports where the regions ended up (`fwWprLayoutOffset`: the non-WPR heap offset and the FRTS
-offset); a driver needs them for suspend (15.2).
+offset); a driver needs them for suspend (15.2). **[RM 570]** NVIDIA's driver copies the two values into its own `GspFwWprMeta`
+(`nonWprHeapOffset`, `frtsOffset`) right after `GET_GSP_STATIC_INFO`, so that the suspend size formula of 15.2 works unchanged on
+these chips. On these chips the heap is never limited by the pre-scrubbed area (8.5.4): the FMC scrubs what it needs.
+
+#### 8.5.4 The pre-scrubbed area and the scrubber ucode (Turing to Ada)
+
+**[RM 570, RM 535]** (`kernel_gsp.c` `kgspGetFwHeapSize`, `_kgspPrepareScrubberImageIfNeeded`; `arch/turing/kernel_gsp_tu102.c`
+`kgspCalculateFbLayout_TU102`, `kgspBootstrap_TU102`; `arch/ada/kernel_gsp_ad102.c`; `g_kernel_gsp_nvoc.c/.h`):
+
+On TU10x, TU11x, GA10x and AD10x the boot firmware scrubs (clears) only the top 256 MiB of VRAM before the driver loads. Nothing in
+WPR2 or the non-WPR heap may lie below that, because GSP-RM may not use unscrubbed memory until it has scrubbed the rest itself.
+GA100 has no such limit (its pre-scrubbed size is unlimited), nor do Hopper and Blackwell.
+
+1. Heap limit. On TU10x, TU11x and GA10x (no scrubber ucode), when computing the heap in 8.5.2 step 7, cap it at
+   `256 MiB - (pre + post)`, where `pre` = ALIGN(256, 1 MiB) + ALIGN(non-WPR heap size, 1 MiB) (the metadata and the non-WPR heap below
+   the heap) and `post` = ALIGN(`fb_size` - RM image start, 1 MiB) (everything above the heap). NVIDIA's 535.113.01 driver uses the
+   looser `256 MiB - (fb_size - RM image start)` (no `pre`, no alignment). The cap is applied after the minimum
+   of 8.5.1, so it wins if the two conflict. For any normal board the formula is far below the cap (an 8 GiB board needs about
+   127 + 1 + 1 + 64 MiB), but an RM image or heap override that pushes `fb_size - nonWprHeapOffset` past 256 MiB would leave GSP-RM in
+   unscrubbed memory.
+2. AD10x instead has the scrubber ucode (`scrubber-570.144.bin`, 8.1). After computing the layout, if `fb_size - gspFwRsvdStart` (the
+   whole GSP reservation) exceeds 256 MiB, load the scrubber and run it during the cold boot, after FWSEC-FRTS and after the GSP has
+   been reset into RISC-V mode with the libos address in its mailboxes (7.2 step 4), and before booter_load:
+   - If `NV_PGC6_BSI_SECURE_SCRATCH_15` (BAR0 0x1180fc, `dev_gc6_island.h`; called `BSI_VPR_SECURE_SCRATCH_15` in the AD102 addendum
+     header) bits 31:29 (`SCRUBBER_HANDOFF`) already read 3 or more, the scrubber has run
+     since the last reset: skip it.
+   - Otherwise reset SEC2 and run the scrubber on it as a heavy-secure ucode exactly like booter_load (signature chosen with the SEC2
+     fuse for ucode ID 0x0d, i.e. the word at 0x824140 + 4 x (0x0d - 1) = 0x824170, `NV_FUSE_OPT_FPF_SEC2_UCODE1_VERSION` plus 4 per
+     ucode ID above 1, **[RM 570]** `kernel_sec2_ga100.c`; no mailbox arguments), wait for the halt, and
+     check that the hand-off field now reads 3 or more. Anything else is a failed boot.
+   It is not run on resume or GC6 exit. 535.113.01 has the same mechanism, but linux-firmware ships no 535.113.01 scrubber image, so
+   with that version the heap must stay within the 256 MiB limit of step 1.
 
 ### 8.6 Libos arguments and the log buffers
 
@@ -639,11 +767,38 @@ The libos argument page is one 4 KiB page of `LibosMemoryRegionInitArgument` ent
 `id8` is the name's ASCII bytes packed into a u64 with the first character in the most significant used byte ("LOGRM" = 0x4c4f47524d).
 `kind` = 1 (contiguous), `loc` = 1 (system memory).
 
-Each log buffer is self-describing: its first u64 is the "put" pointer, written by GSP. It counts u64 slots, not bytes: 0 while the
-buffer is empty, otherwise 1 <= put < buffer size / 8, the slot where the next record will go; the next u64s, starting at byte
-8, list the physical address of every 4 KiB page of the buffer itself. Log data is written after the page list. The records are binary
-format strings and arguments that need NVIDIA's decoder (the format database is not published with the firmware) **(unverified beyond
-the header)**.
+Each log buffer is self-describing: its first u64 is the "put" pointer, written by GSP (0 while nothing has been logged). Before boot
+the host fills the u64s from byte 8 onwards with the physical address of every 4 KiB page of the buffer itself (libos reads them to map
+the buffer); once logging starts, the same words are reused as log storage (8.6.1).
+
+#### 8.6.1 Log record format
+
+**[RM 570]** (`src/common/uproc/os/common/include/libos_log.h`, `liblogdecode.h`, `libos-v3.1.0/lib/liblogdecode.c` and `libelf.c`;
+`kernel_gsp.c` `_kgspInitLibosLoggingStructures`):
+
+- The buffer is an array of u64 words. Word 0 is `put`; words 1 to N, N = buffer size / 8 - 1, are a ring. `put` is a running count
+  of words ever written: it is not wrapped, and the word for running index k is `1 + (k mod N)`. A reader keeps the `put` it saw last;
+  if the new `put` exceeds the old one by more than N, the oldest records were overwritten.
+- GSP appends each record as: its arguments (one u64 each, in order), then a u64 **metadata pointer**, then a u64 **timestamp**, and
+  advances `put` past them. Records are therefore read backwards from `put`: timestamp at `put - 1`, metadata pointer at `put - 2`,
+  then `argumentCount` arguments below that, the last argument first. The timestamp is only used to merge the three buffers in order.
+  (This replaces the reading in a nouveau comment that `put` is an index below the buffer size; NVIDIA's decoder, which this follows,
+  treats it as a running count.)
+- The metadata pointer is a GSP virtual address of a `libosLogMetadata` record stored in the firmware's logging sections: `filename`
+  pointer (u64), `format` pointer (u64), `lineNumber` (u32, padded to 8 bytes), `argumentCount` (u8), `printLevel` (u8: 1 info, 2
+  notice, 3 warning, 4 error), `specialType` (u8). An extended form starts with `versionExtended` = 0x8000000000000000 (read where
+  `filename` would be) followed by a pointer to the ELF section name of the task whose symbols the record refers to, then the normal
+  metadata. `format` is a printf-style string; `%s` arguments are again GSP addresses of strings in the logging sections.
+- The metadata, format strings and file names are not in the host's memory or in `gsp-<ver>.bin`: they live in the log-format ELF
+  (`gsp_log_<family>.bin`, 8.1), whose `.fwversion` must match and whose `.fwlogging` section is itself an ELF (or an ELF container
+  with one ELF per task, sections `.fwlogging_init`, `.fwlogging_rm`, `.fwlogging_kernel_<family>`, ...). A pointer is resolved by
+  finding the program header (or, failing that, the section) whose address range contains it and reading at the matching file offset.
+  Which task ELF a buffer uses: LOGINIT `.fwlogging_init`, LOGINTR and LOGRM `.fwlogging_rm`.
+- Without that file the records cannot even be delimited, because `argumentCount` is part of the metadata. A driver without it can
+  only check `put` (non-zero proves GSP ran) and save the raw buffers for offline decoding, as nouveau does through debugfs.
+
+Buffer sizes in NVIDIA's driver **[RM 570]**: LOGINIT 64 KiB, LOGINTR and LOGRM 64 KiB each (256 KiB in debug builds), plus a 64 KiB
+LOGMNOC buffer on configurations that have it; the Linux drivers' three 64 KiB buffers match the release sizes.
 
 `GSP_ARGUMENTS_CACHED` (RMARGS):
 
@@ -672,6 +827,17 @@ Every section must lie inside the file, and (as nouveau checks) start at or afte
 (`e_shoff` + `e_shnum` x `e_shentsize`). When a section's `sh_info` is non-zero it is the standard CRC-32 of the section's bytes, and must
 match.
 
+**[linux-firmware]** The three published images (GH100, GB100, GB202) contain exactly these six sections and nothing else, in this
+order: null, `.shstrtab` (at file offset 0x124, 0x2a bytes), `hash`, `signature`, `publickey`, `image` (the last ending at the end of
+the file); every section after the string table has a non-zero CRC-32 in `sh_info`, and every one matches. The flags value of the four
+data sections is 0xfff00102. Checked properties of the contents:
+
+- `hash` is the SHA-384 digest of the `image` section (recomputed: equal in all three files).
+- GH100 (COT version 1): `publickey` and `signature` are 384 bytes each, the size of an RSA-3072 modulus and signature.
+- GB10x and GB20x (COT version 2): `publickey` is 97 bytes starting with 0x04 and `signature` is 96 bytes, the sizes of an uncompressed
+  NIST P-384 point and an ECDSA P-384 signature (r and s, 48 bytes each). GB100 and GB202 carry the same public key.
+- `image` is opaque to the host; it is copied as a whole and its integrity is FSP's business.
+
 Sections by name:
 
 | Section | Size GH100 | Size GB10x, GB20x | Use |
@@ -689,20 +855,38 @@ The COT version is 1 on GH100 and 2 on GB10x and GB20x; the key and signature si
 
 | Offset | Field | Value |
 |---|---|---|
-| 0x00 | `initParams.regkeys` | 0 |
-| 0x08 | `bootGspRmParams.target` | 1 (`GSP_DMA_TARGET_COHERENT_SYSTEM`) |
-| 0x0c | `bootGspRmParams.gspRmDescSize` | size of the metadata allocation (the WPR metadata is 256 bytes; nouveau passes the size of the DMA buffer holding it) |
+| 0x00 | `initParams.regkeys` | 0 without confidential computing or NVLink encryption (bits below) |
+| 0x08 | `bootGspRmParams.target` | DMA target of the metadata: 1 (`GSP_DMA_TARGET_COHERENT_SYSTEM`) for cached (snooped) memory, 2 for uncached |
+| 0x0c | `bootGspRmParams.gspRmDescSize` | 256, the size of `GspFwWprMeta` (or of `GspFwSRMeta` on resume). NVIDIA's driver passes the structure size; nouveau passes the size of the DMA buffer holding it |
 | 0x10 | `bootGspRmParams.gspRmDescOffset` | DMA address of the WPR metadata; on resume, of the suspend/resume metadata (15.2, 15.3) |
 | 0x18 | `bootGspRmParams.wprCarveoutOffset` | 0 (the ACR chooses) |
 | 0x20 | `bootGspRmParams.wprCarveoutSize` | 0 |
 | 0x24 | `bootGspRmParams.bIsGspRmBoot` | 1 |
-| 0x28 | `gspRmParams.target` | 2 (`GSP_DMA_TARGET_NONCOHERENT_SYSTEM`) |
+| 0x28 | `gspRmParams.target` | DMA target of the libos argument page: 2 (`GSP_DMA_TARGET_NONCOHERENT_SYSTEM`) when it is uncached, as in both NVIDIA's driver and nouveau |
 | 0x30 | `gspRmParams.bootArgsOffset` | DMA address of the libos argument page |
-| 0x38 | `gspSpdmParams.target` | 0 |
-| 0x40 | `gspSpdmParams.payloadBufferOffset` | 0 |
-| 0x48 | `gspSpdmParams.payloadBufferSize` | 0 |
+| 0x38 | `gspSpdmParams.target` | 0; with confidential computing 1 (coherent system memory) |
+| 0x40 | `gspSpdmParams.payloadBufferOffset` | 0; with confidential computing the DMA address of the SPDM payload buffer |
+| 0x48 | `gspSpdmParams.payloadBufferSize` | 0; with confidential computing its size |
 
-`GSP_DMA_TARGET`: 0 local FB, 1 coherent system memory, 2 noncoherent system memory.
+`GSP_DMA_TARGET`: 0 local FB, 1 coherent system memory, 2 noncoherent system memory. **[RM 570]** NVIDIA's driver derives each target
+from the memory it allocated (`_kgspMemdescToDmaTarget`): cached system memory is 1, uncached system memory 2, VRAM 0. It allocates the
+WPR metadata cached (target 1) and the suspend/resume metadata uncached, so on resume `bootGspRmParams.target` is 2 in NVIDIA's driver
+while nouveau keeps 1; both name memory the FMC can read on a cache-coherent host.
+
+`initParams.regkeys` **[RM 570]** (`gsp_proxy_reg.h`, `conf_compute.c`, `kernel_nvlinkoverrides.c`, `kernel_gsp_gh100.c`): settings
+the FMC applies before GSP-RM starts, as an OR of the confidential-computing and NVLink settings:
+
+| Bits | Name | Values |
+|---|---|---|
+| 0 | `CONFIDENTIAL_COMPUTE` | 1: boot in confidential-computing mode |
+| 1 | `CONF_COMPUTE_EARLY_INIT` | 1: early initialisation of confidential computing |
+| 2 | `CONF_COMPUTE_DEV_MODE` | 1: confidential-computing development mode |
+| 4:3 | `CONF_COMPUTE_MULTI_GPU_MODE` | 0 none, 1 protected PCIe |
+| 5 | `NVLINK_ENCRYPTION` | 1: encrypt NVLink traffic |
+
+A driver that does not support confidential computing passes 0, and then `gspSpdmParams` stays 0 as well. With confidential computing
+the host first sets up SPDM communication buffers and, after the PRIV target mask is released (7.3 step 6), runs an SPDM session with
+GSP before waiting for the lockdown release; that protocol is described in [GspRm.Features.md](GspRm.Features.md) 6.4 and 6.5.
 
 ### 8.8 FSP messages (GH100, GB10x, GB20x)
 
@@ -810,7 +994,9 @@ command is an opcode u32 followed by its payload:
 
 CORE_RESUME: reset the GSP falcon (with the RISC-V core selected), write the libos argument address to GSP `MAILBOX0/1`, start SEC2 (it
 holds booter_load, loaded with the suspend/resume metadata address, 15.3), poll `NV_PGC6_BSI_SECURE_SCRATCH_14` bit 26 (2 s), check
-SEC2 mailbox0 == 0, write `appVersion` to GSP `OS`, and check that the RISC-V core is active.
+SEC2 mailbox0 == 0, write `appVersion` to GSP `OS`, and check that the RISC-V core is active. **[RM 570]** NVIDIA's driver writes the
+address of the libos argument page it allocated at first boot (it keeps the page until the driver unloads) here; see 15.3 for nouveau's
+deviation.
 
 No reply is sent for the sequencer event; GSP-RM continues by itself.
 
@@ -865,6 +1051,68 @@ When RM needs to know about host memory (suspend buffers, display instance memor
   descriptor {`idr`:2, reserved:14, `length`:16} followed by `pageCount` page frame numbers (address >> 12).
 - `NV_MEMORY_DESC_PARAMS` inside channel allocations: {`base` u64, `size` u64, `addressSpace` (1 sysmem, 2 vidmem), `cacheAttrib` (0
   uncached, 1 cached)}.
+
+### 9.6 MMU fault buffers
+
+**[RM 570, RM 535]** (`kern_gmmu.c`, `nv_gpu_ops.c`, `containers/queue.h`, `queue.c`, `ctrl2080internal.h`, `clc369.h`; the controls
+and structures are identical in both versions). The Linux drivers do not use fault buffers with GSP-RM.
+
+A driver needs this only for demand paging or shared virtual memory (replayable faults) or to see the details of non-replayable faults
+itself. Without it, a non-replayable fault still kills the channel through `RC_TRIGGERED` and is logged through `OS_ERROR_LOG` (14.2,
+15.4). The fault-buffer entry is the hardware's 32-byte packet (`NVC369_BUF_SIZE` = 32), described in
+[MemoryAndFifo.md](MemoryAndFifo.md) section 14.5 and [TuringAndLater.md](TuringAndLater.md) section 9.7.
+
+Sizes. Ask `NV2080_CTRL_CMD_INTERNAL_GMMU_GET_STATIC_INFO` (0x20800a59) on the internal subdevice. Reply, four u32:
+`replayableFaultBufferSize`, `replayableShadowFaultBufferMetadataSize`, `nonReplayableFaultBufferSize`,
+`nonReplayableShadowFaultBufferMetadataSize` (bytes; the metadata sizes are non-zero only with confidential computing).
+
+Replayable faults (the hardware buffer is host memory, RM programs it):
+
+1. Allocate `replayableFaultBufferSize` bytes of cached system memory (VRAM only with confidential computing), page-granular, at most
+   256 pages (`NV2080_CTRL_INTERNAL_GMMU_FAULT_BUFFER_MAX_PAGES`).
+2. Send `NV2080_CTRL_CMD_INTERNAL_GMMU_REGISTER_FAULT_BUFFER` (0x20800a9b) on the internal subdevice. Parameters (0x810 bytes):
+   `hClient` u32 @0x00 and `hObject` u32 @0x04 (in NVIDIA's driver, the client and handle of the `MMU_FAULT_BUFFER` (0xc369) object
+   whose creation triggered the registration), `faultBufferSize` u32 @0x08, then at @0x10
+   `faultBufferPteArray[256]` u64, the physical address of each 4 KiB page in order. RM programs the buffer address, size and enable.
+3. The host then services the buffer directly: it reads the buffer's PUT register and writes its GET register in the fault-buffer
+   register block (TuringAndLater.md 5.2), as it would without GSP-RM; NVIDIA's driver hands these register addresses to its UVM module.
+4. Teardown: `NV2080_CTRL_CMD_INTERNAL_GMMU_UNREGISTER_FAULT_BUFFER` (0x20800a9c), no parameters, then free the memory.
+
+The two handles **[RM 570]** (`kern_gmmu.c` `subdeviceCtrlCmdInternalGmmuRegisterFaultBuffer` and `kgmmuFaultBufferReplayableSetup`,
+`arch/volta/kern_gmmu_gv100.c`; internal controls are executed by the physical RM, which under GSP is GSP-RM): the handler only stores
+them, and the fault-servicing code later uses them to look up event notifications registered on that object in the physical RM's own
+client database, to signal fault-buffer overflow (`NVC369_NOTIFIER_MMU_FAULT_ERROR`) and non-replayable faults in privileged contexts
+(`NVC369_NOTIFIER_MMU_FAULT_NON_REPLAYABLE_IN_PRIV`). When the pair names no object with notifications there, as is the case for an
+object that exists only on the host, the lookup fails and nothing is signalled; the buffer itself works regardless. A driver may pass
+its own client and object handles (or 0) and rely on the buffer's PUT pointer and the `MMU_FAULT_QUEUED` event instead.
+
+Non-replayable faults (the hardware buffer belongs to GSP-RM, which copies each packet into a host "shadow" buffer):
+
+1. Allocate the shadow buffer: `nonReplayableFaultBufferSize` bytes of system memory (plus the metadata size), page-granular, at most
+   3000 pages. Allocate separately one page for the queue header below.
+2. Initialise the queue header (a ring of 32-byte entries kept in the shadow buffer's pages, entry i at byte i x 32):
+
+   | Offset | Size | Field | Initial value |
+   |---|---|---|---|
+   | 0x00 | 8 | `capacity` | number of slots = buffer size / 32 (one slot is always left empty, so `capacity - 1` faults fit) |
+   | 0x08 | 8 | allocator pointer | 0 (host-private in NVIDIA's driver) |
+   | 0x10 | 8 | data pointer | 0 (host-private) |
+   | 0x18 | 8 | `msgSize` | 32 |
+   | 0x40 | 8 | `getIdx` | 0; written by the host (consumer), on its own 64-byte line |
+   | 0x80 | 8 | `putIdx` | 0; written by GSP-RM (producer), on its own 64-byte line |
+
+3. Send `NV2080_CTRL_CMD_INTERNAL_GMMU_REGISTER_CLIENT_SHADOW_FAULT_BUFFER` (0x20800a9d) on the internal subdevice. Parameters:
+   `shadowFaultBufferQueuePhysAddr` u64 @0x00 (the header page), `shadowFaultBufferSize` u32 @0x08, `shadowFaultBufferMetadataSize`
+   u32 @0x0c, `shadowFaultBufferPteArray[3000]` u64 @0x10 (the shadow buffer's pages), `shadowFaultBufferType` u32 @0x5dd0
+   (0 non-replayable, 1 replayable), `faultBufferSharedMemoryPhysAddr` u64 @0x5dd8 (0; used only for the replayable buffer under
+   confidential computing); 0x5de0 bytes in all.
+4. On every `MMU_FAULT_QUEUED` event (0x1005, 14.2), drain the ring: while `getIdx` != `putIdx`, copy the 32-byte entry at
+   `getIdx` x 32, then (after a read barrier, so the copy completes first) write `getIdx` = (`getIdx` + 1) mod `capacity`.
+5. Teardown: `NV2080_CTRL_CMD_INTERNAL_GMMU_UNREGISTER_CLIENT_SHADOW_FAULT_BUFFER` (0x20800a9e) with `shadowFaultBufferType` u32.
+
+The same shadow mechanism exists for the replayable buffer (type 1) and is what NVIDIA's driver uses under confidential computing,
+where GSP-RM owns both hardware buffers and the shadow entries are encrypted (each with a metadata record holding a valid flag and an
+authentication tag); [GspRm.Features.md](GspRm.Features.md) 6.9 gives the record layout and the encryption.
 
 ## 10. Command submission
 
@@ -1165,8 +1413,30 @@ For each core, window, window-immediate or cursor channel:
    0x690000 + 0x1000 x (user channel ID - 1) for the others, where the user channel ID is 1 + window for windows and 33 + window for
    window-immediate channels) and pass it as `offset` when the channel is allocated again. Then free the channel object.
 4. RAMHT entries for display objects (the core and window channels bind ctxdma and other objects) are written by the host into the
-   display RAMHT, keyed by the user channel ID; the context value is `(user channel ID << 25) | (display client handle & 0x3fff)`
-   **(as nouveau writes it; meaning of the low bits unverified)**.
+   display RAMHT, keyed by the user channel ID. Each entry is two u32: the object handle, then the context word. The context word's
+   fields **[RM 570]** (`src/common/inc/swref/published/disp/v03_00/dev_disp.h` `NV_UDISP_HASH_TBL_*`, `disp_inst_mem_0300.c`):
+
+   | Bits | Field | Value |
+   |---|---|---|
+   | 13:0 | `CLIENT_ID` | low 14 bits of the RM client handle that owns the object (nouveau: its display client's handle & 0x3fff) |
+   | 24:14 | `INSTANCE` | where the 32-byte ctxdma object is in display instance memory; 0 = invalid entry. Unit (unverified): nouveau writes byte offset / 32; see below |
+   | 31:25 | `CHN` | display channel number: 0 core, 1 + w window w, 33 + w window-immediate w, 73 + h cursor h |
+
+   Nouveau writes `(user channel ID << 25) | (client handle & 0x3fff) | (object byte offset << 9)`, which is the same encoding (it
+   also uses it without GSP-RM on GV100 and later, [DisplayEvo.md](DisplayEvo.md) 6.5). A removed entry is handle 0 and context 0.
+   The table is 0x2000 bytes (1024 entries) at the start of display instance memory; object memory follows from 0x2000 to 0xffff.
+   NVIDIA's hash (the entry index to try first) is the XOR of: handle bits 9:0, handle bits 19:10, handle bits 29:20,
+   `(client bits 7:0 << 2) | handle bits 31:30`, `(channel bits 3:0 << 6) | client bits 13:8`, and channel bits 6:4, all 10-bit values.
+   Nouveau's hash is the same fold of the handle XOR `channel << 6`, which equals NVIDIA's only when the client bits are 0 and the
+   channel is below 16; both probe linearly from the hash slot on a collision. Use NVIDIA's hash (see the hardware test list in 19).
+
+   The unit of `INSTANCE` differs between the sources. Nouveau (`r535/disp.c`, `gv100.c` through `nvkm_ramht_insert` with a shift of
+   9) stores byte offset / 32. NVIDIA's driver **[RM 570, RM 535]** (`disp_inst_mem.c`, `disp_inst_mem_0300.c`) allocates ctxdma
+   objects from a heap counted in 16-byte blocks (two blocks per object, two-block aligned, the heap starting at 0x2000 / 16), writes
+   the object at block x 16, and stores the block number itself in `INSTANCE`, i.e. byte offset / 16; yet its own validity check of
+   that value multiplies it by 32. Only 32-byte units let the 11-bit field reach all of the 64 KiB instance memory, and nouveau's
+   encoding is the one exercised on GV100 and later without GSP-RM as well, so the mainline driver follows byte offset / 32 and so
+   should a new driver; the disagreement is listed in the hardware test of 19.
 
 ### 12.4 Output control
 
@@ -1229,7 +1499,7 @@ drivers handle:
 | `GSP_RUN_CPU_SEQUENCER` | 0x1002 | section 8.10 |
 | `POST_EVENT` | 0x1003 | `hClient`, `hEvent`, `notifyIndex`, `data`, `info16`, `status`, `eventDataSize`, `bNotifyList`, then event data. Route by client (`hClient & 0xffff` is the host's client index) and `hEvent` to the event object (14.3) |
 | `RC_TRIGGERED` | 0x1004 | a channel fault and recovery: engine type, chid, exception type, scope, partition; 570.144 adds GFID, exception level, MMU fault address and type, and a journal. The host must recover or kill the channel |
-| `MMU_FAULT_QUEUED` | 0x1005 | a replayable or non-replayable fault was put in the fault buffer: service it |
+| `MMU_FAULT_QUEUED` | 0x1005 | no payload structure is defined and NVIDIA's handler reads none **[RM 570]**: GSP-RM copied fault packets into a registered shadow fault buffer; drain it (9.6). Ignore it if none is registered |
 | `OS_ERROR_LOG` | 0x1006 | `exceptType` (the Xid number), `runlistId`, `chid`, `errString[256]`: log it |
 | `UCODE_LIBOS_PRINT` | 0x100c | a print from another engine's libos (class 0xf3d722 is the PMU); log it |
 | `PERF_BRIDGELESS_INFO_UPDATE` | 0x100f | ignore |
@@ -1275,14 +1545,32 @@ Common to both versions, in this order:
    `nonWprHeapSize`), with the values in the host's WPR metadata (8.5).
 2. Fill `GspFwSRMeta` (256 bytes, its own DMA page): `magic` = 0x8a3bb9e6c6c39d93, `revision` = 2,
    `sysmemAddrOfSuspendResumeData` = the level-0 address of the S/R buffer's radix-3 table, `sizeOfSuspendResumeData` = its size;
-   everything else 0 (535.113.01 has hash fields there, 570.144 has `internal[32]`, `flags` and `subrevision`).
+   everything else 0 (535.113.01 has hash fields there, 570.144 has `internal[32]`, `flags` and `subrevision`). **[RM 570]** NVIDIA's
+   driver allocates this page uncached, 256-byte aligned, and in 570.144 copies the WPR metadata's `flags` byte (8.5.2) into
+   `flags`; with the Linux drivers' WPR `flags` of 0 the two agree.
 3. Hand RM a system-memory buffer for the VRAM it must preserve (the FBSR step, which differs per version, below).
-4. Wait 200 ms. The reason is empirical: nouveau found that without the delay Turing resets every channel after resume and runtime
-   suspend becomes unreliable on the other architectures. Neither driver knows what the firmware is waiting for **(unverified)**.
+4. Wait 200 ms (nouveau). The reason is empirical: nouveau found that without the delay Turing resets every channel after resume and
+   runtime suspend becomes unreliable on the other architectures, and marks it as a workaround to replace. **[RM 570]** NVIDIA's driver
+   has no such delay (`gpu_suspend.c` `gpuPowerManagementEnter`, `kernel_gsp.c`): before the unload message it unloads the state of
+   every engine with the "preserve" and "PM transition" flags, which idles and saves the channels through RM, and then sends the
+   unload message at once (its only delay, 250 ms, is after the unload and only for an SR-IOV reset under one hypervisor). So the
+   delay most likely stands in for idling the channels; whether it can be dropped once the host idles them is in the hardware test
+   list (19).
 5. Send `UNLOADING_GUEST_DRIVER` with `bInPMTransition` = 1, `bGc6Entering` = 0, `newLevel` = 3, wait for its reply, then poll GSP
    `MAILBOX0` for 0x80000000 (2 s).
 6. Turing to Ada: reset the GSP falcon, run FWSEC-SB, then run booter_unload with the S/R metadata address in SEC2 mailbox0 (low) and
    mailbox1 (high) instead of 0xff/0xff. Hopper and Blackwell: wait for the RISC-V core to halt (15.1 step 5).
+
+Booter_unload arguments by mode **[RM 570]** (`kgspExecuteBooterUnloadIfNeeded_TU102`, `kgspTeardown_TU102`):
+
+| Mode | SEC2 `MAILBOX0` / `MAILBOX1` | FWSEC-SB before it | WPR2 afterwards |
+|---|---|---|---|
+| driver unload | 0xff / 0xff | yes | must be down |
+| suspend (S3, hibernate) | S/R metadata address, low / high | yes | must be down |
+| GC6 entry | 0xdeaddead / 0xdeaddead | no | must still be up |
+
+NVIDIA's driver skips booter_unload entirely when WPR2 is already down (`NV_PFB_PRI_MMU_WPR2_ADDR_HI` reads 0), for example after a
+failed boot.
 
 FBSR with 535.113.01 (the host lists the regions):
 
@@ -1320,17 +1608,30 @@ Readiness for GC6/GCOFF (deep power states with VRAM in self refresh or off) is 
 
 ### 15.3 Resume
 
-1. Keep the shared queue memory, the RM argument page and the log buffers from before; nouveau does not recreate the queues and does
-   not reset their pointers **(whether GSP-RM expects them reset is not shown in the sources)**. Rewrite the RM argument page
-   (`GSP_ARGUMENTS_CACHED`) with the same queue fields and `srInitArguments` for resume: `oldLevel` = 3, `bInPMTransition` = 1,
-   `flags` = 0 with 535.113.01 and bits 0 and 2 with 570.144 (8.6).
+1. Keep the shared queue memory, the RM argument page and the log buffers from before, and do not reinitialise the queues or reset
+   their read and write pointers: GSP-RM restores its queue state itself on resume and GC6 exit, and the host links and initialises
+   the status queue only on a cold boot **[RM 570]** (`kgspBootstrap_TU102`, `kgspBootstrap_GH100`). Nouveau does the same. Rewrite the
+   RM argument page (`GSP_ARGUMENTS_CACHED`) with the same queue fields and `srInitArguments` for resume: `oldLevel` = 3,
+   `bInPMTransition` = 1, `flags` = 0 with 535.113.01 and bits 0 and 2 with 570.144 (8.6). NVIDIA's driver also reprograms the
+   system-memory flush buffer address and waits for the GFW boot to complete (register 0x118234 bits 7:0 = 0xff, section 5) before this step.
 2. Turing to Ada: run booter_load on SEC2 with the S/R metadata address in SEC2 mailbox0 (low) and mailbox1 (high) in place of the WPR
-   metadata address. nouveau does not run FWSEC-FRTS or reset the GSP falcon again on resume (both happen once, at first boot); the
-   libos page address that the sequencer's CORE_RESUME writes into the GSP mailboxes (8.10) is 0, because the page was freed (7.5)
-   **(that GSP-RM ignores it on resume is inferred from nouveau working, not documented)**. Hopper and Blackwell: reuse the
+   metadata address (for GC6 exit NVIDIA's driver passes 0). FWSEC-FRTS is not run again: the booter restores the FRTS region on
+   resume and GC6 exit **[RM 570]** (`kgspBootstrap_TU102`). The libos argument page: NVIDIA's driver keeps it allocated from first
+   boot to driver unload, and the sequencer's CORE_RESUME (8.10) writes its real address into the GSP mailboxes **[RM 570]**
+   (`kgspExecuteSequencerCommand_TU102`, `kgspFreeBootArgs`). Nouveau frees it after boot (7.5), so it writes 0 there, and resumes
+   successfully on the hardware its developers tested; keep the page and write its address, as NVIDIA's driver does. Hopper and
+   Blackwell: reuse the
    `GSP_FMC_BOOT_PARAMS` page with `bootGspRmParams.gspRmDescOffset`/`gspRmDescSize` = the S/R metadata address and size, and send
    the COT message again with `frtsVidmemOffset` = `frtsVidmemSize` = 0 (the message has no resume flag; the zero FRTS fields and the
-   S/R descriptor are the only differences from a cold boot), then wait for the lockdown release (7.3).
+   S/R descriptor are the only differences from a cold boot), then wait for the lockdown release (7.3). **[RM 570]**
+   (`kgspSetupGspFmcArgs_GH100`, `kgspBootstrap_GH100`) NVIDIA's driver does exactly this, with `gspRmDescSize` = 256 and, because
+   its S/R metadata is uncached, `bootGspRmParams.target` = 2 (8.7.2).
+   Blackwell GB20x, before the first BAR0 access after power returns **[RM 570]** (`gpu_suspend.c` `_gpuPollCFGAndCheckD3Hot`,
+   `kernel_bif_gb202.c`, `dev_xtl_ep_pcfg_gpu.h`): poll PCI configuration space until the device answers on the bus (vendor ID
+   readable), then poll the configuration register `NV_EP_PCFG_GPU_VSEC_DEBUG_SEC_2` (config offset 0x2b8) until bit 24
+   (`BAR_FIREWALL_ENGAGE`) reads 0, every 100 us for at least 500 ms: FSP lifts the BAR firewall around the end of its reset
+   handling (about 800 ms after reset), and register reads before that fail. NVIDIA's driver polls this only on the resume path
+   (S3, GC6 and GCOFF exit); at first probe the firmware has long finished.
 3. Write `appVersion` to GSP `OS`, check the RISC-V core is active, then service the message queue until `GSP_INIT_DONE`. On Turing to
    Ada the sequencer event comes first and includes CORE_RESUME (8.10). RM restores VRAM from the FBSR buffer.
 4. 570.144: copy the host's boot objects (BAR2 page tables) back through the BAR0 window (PRAMIN), re-enable BAR2 and flush the BAR2
@@ -1349,14 +1650,18 @@ removed it from the runlist.
 |---|---|
 | GA100 | FRTS region exists but is empty (size 0): skip FWSEC-FRTS. Clamp the VBIOS address to the MMU lock range (8.5.2) |
 | GA102 and later | After resetting the GSP falcon for RISC-V, set `RISCV_BCR_CTRL` (falcon2 +0x668) to 0x111 |
-| Turing | FWSEC needs the generic bootloader (`acr/bl.bin` or `gen_bootloader.tlv`) |
+| Turing | FWSEC needs the generic bootloader (`acr/bl.bin`, `gen_bootloader-570.144.bin` or `gen_bootloader.tlv`; same payload) |
+| AD10x | VRAM below the top 256 MiB is not scrubbed at boot; run the scrubber ucode when the GSP reservation is larger (8.5.4). TU10x, TU11x, GA10x: keep the reservation inside the top 256 MiB |
+| GB20x | After resume, poll the BAR firewall in PCI config space before any BAR0 access (15.3) |
+| Suspend (nouveau) | A 200 ms delay before the unload message, empirical; NVIDIA's driver unloads engine state instead (15.2) |
 | Turing, TU10x with 570.144 (0x162, 0x164, 0x166) | RM needs a scrubber channel: `NV2080_CTRL_CMD_INTERNAL_KGR_INIT_BUG4208224_WAR` (0x20800a46) with `bTeardown` = 0 at init and 1 at teardown, using an RM-shared VA space (handle 0xdada0042), a GR channel (0xdada0045) and a 3D object (0xdada0046); see 11.1 |
 | 570.144 | chid 0 is reserved |
 | GB20x | skip GRCE copy engines without a GR engine; doorbell token bit 30 |
 | Hopper+ | GSP registers read 0xbadf41xx until the FMC releases the PRIV target mask |
 | WPR2 left set | A previous driver did not unload: GSP cannot boot until the GPU is reset |
-| `nvDomainBusDeviceFunc` | The PCI domain is not passed |
-| Nouveau WPR heap minimum | compared in the wrong units, so it never applies (8.5.1) |
+| `nvDomainBusDeviceFunc` (nouveau) | Nouveau passes `(bus << 8) \| devfn` with no domain; NVIDIA's driver encodes domain, bus and slot (7.6). Use NVIDIA's encoding |
+| Nouveau WPR heap minimum | compared in the wrong units, so it never applies; nouveau's 570.144 header also gives the coverage-build minimum of 170 MiB instead of 88 MiB (8.5.1) |
+| Nouveau resume | writes libos page address 0 in CORE_RESUME because it freed the page (15.3) |
 
 ## 17. Kernel-to-user interface
 
@@ -1375,6 +1680,19 @@ The 2D (`FERMI_TWOD_A` 0x902d) and inline-to-memory (`KEPLER_INLINE_TO_MEMORY_B`
 classes run on the graphics engine. Like the 3D and compute classes, each one a channel uses is an RM object: allocate it with
 `GSP_RM_ALLOC` on the channel (parent = the channel object), with the class number and no allocation parameters (`paramsSize` 0).
 The class numbers are those nouveau registers for each chip (`include/nvif/class.h`).
+
+**[RM 570]** NVIDIA's per-chip class list (`src/nvidia/generated/g_gpu_class_list.c`) confirms every entry of the table: 0x902d on
+all chips; 0xa140 on Turing, Ampere, Ada and GH100; 0xcd40 on GB100, GB102, GB10B and GB20x; GB10x has `HOPPER_USERMODE_A` and no
+`BLACKWELL_USERMODE_A`, which only GB20x lists. The list also shows what else GSP-RM accepts:
+
+- Older host classes stay valid: every chip lists `VOLTA_USERMODE_A` (0xc361) and `VOLTA_CHANNEL_GPFIFO_A` (0xc36f) and the Turing
+  classes; Ampere and later also list the Ampere ones, and Blackwell also the Hopper ones (and GB20x `BLACKWELL_CHANNEL_GPFIFO_A`
+  0xc96f). A driver may therefore use the newest class of the table or any older one the chip lists.
+- Graphics engine instances: on GB20x the 2D, inline-to-memory and 3D classes are listed on GR0..GR3 and compute on GR0..GR7; on
+  GA100, GH100, GB100 and GB102 compute is listed on GR0..GR7, on GB10B on GR0..GR1; on the other chips everything is on GR0. Extra GR instances serve partitioned (MIG)
+  use, described in [GspRm.Features.md](GspRm.Features.md) section 3.
+- Copy-engine instances listed: 5 on Turing, GA10x and AD10x; 10 on GA100, GH100 and GB102; 20 on GB100; 8 on GB20x; 4 on GB10B.
+  The copy engines a given board really has come from the device info and the static info (10.6), not from this list.
 
 ### 17.2 RM objects a driver creates
 
@@ -1416,8 +1734,11 @@ handle values under different clients.
 ### 17.4 User space
 
 On Linux no user-space driver talks to GSP-RM: nouveau and nova expose their usual DRM interfaces and translate to RM calls in the
-kernel. The proprietary NVIDIA driver instead forwards most of its user-space control calls (`NV_ESC_RM_CONTROL` and friends) to GSP-RM
-nearly unchanged, which is why the RPC set contains a large number of `CTRL_*` functions the open drivers never use.
+kernel. The proprietary NVIDIA driver instead forwards many of its user-space control calls (`NV_ESC_RM_CONTROL` and friends) to GSP-RM
+nearly unchanged inside `GSP_RM_CONTROL`. The large number of `CTRL_*` RPC functions in the RPC table is a different matter: they
+belong to the vGPU guest-to-host protocol, and a bare-metal driver never sends them. How NVIDIA's driver decides which calls run on the
+host and which go to GSP-RM is in [GspRm.Features.md](GspRm.Features.md) section 2 **[RM 570]**; every call is listed in
+[GspRm.ControlCalls.md](GspRm.ControlCalls.md).
 
 ## 18. Implementation checklist
 
@@ -1444,22 +1765,61 @@ nearly unchanged, which is why the RPC set contains a large number of `CTRL_*` f
 
 ## 19. Open gaps
 
-- Nothing in this document has been tested on hardware; it is written from the nouveau and nova-core sources.
-- The minimum WPR heap size for 570.144 (88 or 170 MiB) is inconsistent between the two drivers' headers (8.5.1).
-- Why the drivers wait 200 ms before unloading for suspend is not stated (15.2).
-- The log-buffer record format (LOGINIT, LOGINTR, LOGRM) beyond the put pointer and page list is not documented; decoding needs NVIDIA's
-  format data.
-- How `nvDomainBusDeviceFunc` should carry a non-zero PCI domain is unknown.
-- The contents of `GSP_FMC_INIT_PARAMS.regkeys` and of the SPDM parameters (confidential computing) are not covered; the drivers pass 0.
-- The meaning of the low bits of the display RAMHT context value is taken from nouveau without explanation.
-- The ELF layout of `gsp-<ver>.bin` beyond `.fwimage` and the signature sections, and of the FMC beyond the four named sections, is not
-  described.
-- Whether nova's `.tlv` firmware files are distributed in linux-firmware is not known.
-- The inline-to-memory class numbers in 17.1 are taken from the class list without cross-checking the chip documents.
-- The full list of RPC and control calls the proprietary driver makes is far larger than the subset here; only the calls used by
-  nouveau and nova (and their parameter structures) are covered. NVLink, MIG, vGPU, confidential computing, the fault buffer
-  (`MMU_FAULT_QUEUED` servicing), the performance counters and RM-managed power policy are out of scope.
-- The GH100/Blackwell resume path is only partly exercised in the sources: nouveau resends the COT message with the FRTS fields 0 and
-  the S/R descriptor in the boot parameters (there is no resume flag in the message itself); nova does not implement suspend.
-- Resume reuses the shared queues without resetting their pointers and passes a freed (0) libos page address on Turing to Ada (15.3);
-  that this is what GSP-RM expects is inferred from nouveau, not documented.
+### Not needed by a driver
+
+- The log-format database. Decoding the LOGINIT, LOGINTR and LOGRM records (8.6.1) needs `gsp_log_tu10x.bin` / `gsp_log_ga10x.bin`
+  of the matching driver version, which are distributed only inside NVIDIA's driver package; neither the reference trees nor
+  linux-firmware `69bc1ab2` contain them, so the format strings, and therefore the meaning of any given record, are not documented
+  here. Searched: linux-firmware `WHENCE` and `nvidia/`, the RM 535.113.01 and 570.144 trees, nouveau and nova-core. A driver does not
+  need it: booting and running only require that `put` advances, and the raw buffers can be saved for offline decoding (8.6.1).
+  Settling it needs the file from the driver package of the same version, not a hardware test.
+
+### Features beyond the Linux drivers
+
+NVLink, MIG, vGPU, confidential computing (SPDM, encrypted queues and fault buffers, `.fwsignature_cc_*`, protected PCIe), performance
+counters, RM power policy and the control calls neither Linux driver uses are described in [GspRm.Features.md](GspRm.Features.md)
+and [GspRm.ControlCalls.md](GspRm.ControlCalls.md), as far as NVIDIA's open kernel modules show them. GspRm.Features.md section 9 has
+the searches made and the test that would settle each point; in short:
+
+- No public source: the request that switches MIG mode on or off (only reading the mode is in the open tree); the performance-counter
+  register map and PMA record format; the field meaning of the ACPI JT power-control command word sent on GC6 entry.
+- Not needed by a driver (inside the firmware): GSP-RM's own handling behind each host call (MIG partitioning of GPCs and memory,
+  NVLink register programming behind the core callbacks, vGPU plugin scheduling, the SPDM responder); the contents of the CC
+  signature sections after their 20-byte prefix, which a driver passes on unchanged.
+- Not attempted: byte offsets of the 570-only internal parameter structures those features use (field lists and sizes are given;
+  the offsets follow from the 570.144 headers but were not generated).
+- Settled: CC on GB20x is not supported with 570.144 (kernel RM never enables it from the hardware there and the image has no
+  `.fwsignature_cc_gb20x`); the consumer side of the encrypted fault buffers is documented from NVIDIA's UVM driver.
+
+### Needs a hardware test
+
+Nothing in this document has been run on hardware; it is written from the nouveau, nova-core and NVIDIA open kernel module sources
+and from inspection of the linux-firmware images. The following points have a documented expected behaviour but differ between the
+drivers or depend on firmware behaviour the sources do not show:
+
+1. The 200 ms delay before the suspend unload (15.2). Expected (NVIDIA's driver): not needed once every engine's state has been
+   unloaded and the channels idled. Test: on a Turing board, idle and disable all channels, send `UNLOADING_GUEST_DRIVER` without the
+   delay, resume, and check that no channel is reset (no `RC_TRIGGERED`) and that a GPU job submitted before suspend completes; repeat
+   twenty runtime-suspend cycles on an Ampere or Ada board.
+2. The display RAMHT `INSTANCE` unit and hash (12.3 step 4). Unit: nouveau's byte offset / 32 against NVIDIA's byte offset / 16
+   (expected: / 32, which nouveau uses on real hardware). Test: write a ctxdma at byte offset 0x3000 of display instance memory, bind it
+   once with `INSTANCE` = 0x180 and once with 0x300, and check which binding lets a method that uses it complete. Hash: expected
+   NVIDIA's hash, which mixes in the client ID bits and all 7 channel bits; nouveau's
+   omits the client bits and the channel bits above 3. Both probe linearly on collisions, so either may work if the display engine
+   searches the whole table, which no source states. Test: bind a ctxdma to a window channel numbered 16 or higher (window 15 or
+   later, or any window-immediate or cursor channel) under a client handle whose low 14 bits are non-zero, at the slot each hash
+   gives, and check which placement the display engine finds (a method that uses the ctxdma completes instead of raising an
+   error).
+3. The libos page address in CORE_RESUME (15.3). Expected (NVIDIA's driver): the real address of the kept page. Nouveau's 0 works on
+   its developers' hardware. Test: optional; resume with the address 0 and with the kept page and compare (only the latter is
+   recommended).
+4. The AD10x scrubber (8.5.4). Expected: with the GSP reservation larger than 256 MiB (for example a heap override of 280 MiB on a
+   24 GiB board), the scrubber runs, sets `NV_PGC6_BSI_SECURE_SCRATCH_15` bits 31:29 to 3 or more, and GSP-RM boots; without it the
+   boot fails or GSP-RM reads stale data. Test: boot with an override, with and without the scrubber step, and read the scratch register.
+5. The Blackwell BAR firewall after resume (15.3): poll limits (500 ms) are from NVIDIA's driver only; confirm on a GB20x board that
+   BAR0 reads fail before bit 24 of config offset 0x2b8 clears and succeed after.
+6. Suspend and resume on Hopper and Blackwell (15.3): the path follows NVIDIA's driver and nouveau, but nova-core does not implement it
+   and neither Linux driver's resume path has been checked against NVIDIA's on these chips in a test log.
+7. The features of [GspRm.Features.md](GspRm.Features.md) (its section 9 has the details): the IV counter start and AAD padding of the
+   encrypted RPC queues on a GH100 in CC mode; WPR2 surviving GC6 entry on Turing to Ada and GSP-RM coming back in boot mode 2; the MIG
+   swizzle-ID ranges GSP-RM returns on GA100; the PMA channel count on GB102 and GB20x.

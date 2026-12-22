@@ -2359,7 +2359,12 @@ USERD (control area) words of this class:
 | 0x08c | GPPut |
 | (size) | 0x200 bytes |
 
-## AMPERE_CHANNEL_GPFIFO_B (0xc76f): Ampere B, offered by GSP-RM (unverified which chips)
+## AMPERE_CHANNEL_GPFIFO_B (0xc76f): Ampere B
+
+Which chips offer this class is not stated by any source: nouveau's GA100, GA10x and AD10x tables (direct and GSP-RM) all
+use 0xc56f and only accept 0xc76f if GSP-RM reports it; Mesa's push dumper pairs it with the AMPERE_B and ADA 3D classes;
+NVIDIA publishes the header (nvidia-open-gpu-doc `classes/host/clc76f.h`) but its open kernel driver has no copy of it
+(main document, section 19).
 
 | Name | Offset, range or value |
 |---|---|

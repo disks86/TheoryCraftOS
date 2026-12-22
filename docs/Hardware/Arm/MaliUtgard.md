@@ -15,6 +15,7 @@ Companion files (generated tables):
   registers, clear values, stencil words and all their enumerations.
 - [MaliUtgard.ShaderIsa.md](MaliUtgard.ShaderIsa.md): the GP 128-bit instruction layout with absolute bit positions, the PP control
   word and every PP instruction field layout, and all opcode enumerations.
+- [MaliUtgard.Counters.md](MaliUtgard.Counters.md): the hardware performance-counter event numbers of the GP, PP and L2 cache.
 
 ## 1. Scope and identification
 
@@ -24,9 +25,13 @@ Companion files (generated tables):
 |---------|------------|-------|
 | Mali-400 MP1..MP4 | 1 GP, 1-4 PP, one L2 cache, optional PMU | each PP and the GP have their own MMU; no broadcast or load-balancing unit |
 | Mali-450 MP1..MP8 | 1 GP, 1-8 PP, two or three L2 caches, optional PMU, broadcast unit (BCAST), dynamic load-balancing unit (DLBU) | PP groups of four share an L2 cache; PPs can be programmed through broadcast copies of the PP and MMU registers |
-| Mali-200, Mali-300 | (product IDs only) | the version register values are known, but no driver supports them; not covered (unverified) |
+| Mali-470 MP1..MP4 | 1 GP, 1-4 PP, one L2 cache shared by the GP and all PPs, PMU, BCAST, DLBU | Arm vendor driver only (r5p0-01rel0); not supported by Linux `lima` or Mesa. Uses the Mali-450 unit layout but with a single L2 cache at 0x01000 (section 4.1) |
+| Mali-300 | 1 GP, 1 PP, one L2 cache | Arm vendor driver only; programmed exactly like a Mali-400 MP1 (it registers the Mali-400 MP1 resource layout for it and takes the Mali-400 code paths). Not supported by Linux `lima` |
+| Mali-200 | 1 GP (MaliGP2), 1 PP | not supported by any available driver: the Arm vendor driver r5p0 rejects it at probe. Known differences: no GP or PP soft reset (section 7.5), 20 instead of 23 PP frame registers (section 11.7), a different PLBU ARRAY_ADDRESS command (section 10.4), and one combined attribute/varying descriptor block in the VS list (section 10.3). limadriver's Mali-200 PP job (section 11.7) otherwise uses the Mali-400 layouts |
 
-Only the device-tree compatible selects Mali-400 versus Mali-450 behaviour; the number of PPs is discovered by probing (section 7.2).
+Only the device-tree compatible selects Mali-400 versus Mali-450 behaviour; the number of PPs is discovered by probing (section 7.2). The
+Arm vendor driver tells the three apart from the resources it is given: an L2 cache at 0x10000 means Mali-450, otherwise a DLBU at
+0x14000 means Mali-470, otherwise Mali-400 (r5p0-01rel0 `linux/mali_osk_mali.c`).
 
 ### 1.2 Device-tree compatibles
 
@@ -37,7 +42,10 @@ The GPU node has one generic compatible, usually preceded by an SoC-specific one
 | `arm,mali-400` | Mali-400 | `allwinner,sun4i-a10-mali`, `allwinner,sun7i-a20-mali`, `allwinner,sun8i-a23-mali`, `allwinner,sun8i-h3-mali`, `allwinner,sun8i-r40-mali`, `allwinner,sun50i-a64-mali`, `rockchip,rk3036-mali`, `rockchip,rk3066-mali`, `rockchip,rk3128-mali`, `rockchip,rk3188-mali`, `rockchip,rk3228-mali`, `samsung,exynos4210-mali`, `st,stih410-mali`, `stericsson,db8500-mali`, `xlnx,zynqmp-mali` |
 | `arm,mali-450` | Mali-450 | `allwinner,sun50i-h5-mali`, `amlogic,meson8-mali`, `amlogic,meson8b-mali`, `amlogic,meson-gxbb-mali`, `amlogic,meson-gxl-mali`, `hisilicon,hi6220-mali`, `mediatek,mt7623-mali`, `rockchip,rk3328-mali`, `rockchip,rk3528-mali` |
 
-`arm,mali-300` appears in the binding only as a comment; no driver binds it.
+`arm,mali-300` appears in the binding only as a comment; no mainline driver binds it. The Arm vendor driver (Rockchip tree,
+r5p0-01rel0) binds `arm,mali-300`, `arm,mali400` (without the hyphen), `arm,mali-450` and `arm,mali-470`, and names its interrupts
+differently from the mainline binding (`Mali_GP_IRQ`, `Mali_GP_MMU_IRQ`, `Mali_PP<n>_IRQ`, `Mali_PP<n>_MMU_IRQ` for units 0-3, and
+`IRQPP<n>`, `IRQPPMMU<n>`, `IRQPP`, `IRQPMU` for the others).
 
 ### 1.3 Version registers
 
@@ -47,8 +55,9 @@ revision in bits 7:0 (for example r1p1 = major 1, minor 1).
 | Register | Offset | Product ID values |
 |----------|--------|-------------------|
 | GP `VERSION` | GP base + 0x6C | 0x0A07 Mali-200 GP, 0x0C07 Mali-300 GP, 0x0B07 Mali-400 GP, 0x0D07 Mali-450 GP |
-| PP `VERSION` | each PP base + 0x1000 | 0xC807 Mali-200 PP, 0xCE07 Mali-300 PP, 0xCD07 Mali-400 PP, 0xCF07 Mali-450 PP |
+| PP `VERSION` | each PP base + 0x1000 | 0xC807 Mali-200 PP, 0xCE07 Mali-300 PP, 0xCD07 Mali-400 PP, 0xCF07 Mali-450 PP, 0xCF08 Mali-470 PP |
 
+The Mali-470 PP ID comes from the Arm vendor driver (r5p0-01rel0 `regs/mali_200_regs.h`); no source gives a separate Mali-470 GP ID.
 The Linux driver only prints these values; it does not change its behaviour on them. Mesa notes that the PP frame's `Origin Y` value
 differs between driver releases r4p0 and r7p0 of the vendor blob (section 16), but has no per-revision table.
 
@@ -72,6 +81,23 @@ Written from (Mesa 3a97c266, Linux 21eda3ea):
   and PP instruction sets and their timing rules.
 - Mesa `src/panfrost/shared/pan_tiling.c`: the 16x16 u-interleaved tiled layout that Utgard shares with later Malis.
 - Mesa `src/gallium/drivers/lima/standalone/lima_disasm.c`: the offline-compiler binary container (MBS1).
+
+Other sources (these may disagree with mainline; each fact taken from them names the source where it is used):
+
+- **Arm vendor kernel driver** "Mali Utgard" r5p0-01rel0, as carried in the Rockchip kernel tree
+  (`rockchip-linux/kernel`, `drivers/gpu/arm/mali400/mali/`): `regs/mali_200_regs.h`, `regs/mali_gp_regs.h` (register names, reset
+  bits, product IDs), `common/mali_pp.c`, `mali_gp.c`, `mali_mmu.c`, `mali_mmu_page_directory.c`, `mali_l2_cache.c`, `mali_pmu.c`, `mali_pm.c`, `mali_dlbu.c`,
+  `mali_broadcast.c`, `mali_group.c`, `mali_executor.c`, `mali_kernel_core.c`, `linux/mali_osk_mali.c`, `linux/mali_kernel_linux.c`,
+  `include/linux/mali/mali_utgard.h`, `include/linux/mali/mali_utgard_uk_types.h`, `Kconfig`. Cited as "vendor driver".
+- **Arm errata notices** (documentation-service.arm.com): "Mali200 with MaliGP2 Core (GX525) Errata Notice", PR292-GENC-007749 v16.0
+  (25 June 2009, revisions r0p4-r0p5), cited as "GX525 erratum *n*"; "Mali-400 MP Symbian OpenGL ES DDK (DX920) Errata Notice" v2.0,
+  cited as "DX920 erratum *n*"; "Mali-200 Symbian OpenGL ES DDK (GX920) Errata Notice".
+- **Arm gator** (ARM-software/gator, tag 6.7) `daemon/events-Mali-4xx.xml`: performance-counter event numbers
+  ([MaliUtgard.Counters.md](MaliUtgard.Counters.md)).
+- **limadriver** (the original reverse-engineering project, github.com/limadriver/lima, commit d3a1d161 of 2012-02-17):
+  `include/plbu.h`, `include/vs.h`, `include/ioctl_registers.h`, `include/formats.h`, `limare/lib/gp.c`, `limare/lib/gp.h`, `limare/lib/plb.c`,
+  `limare/lib/pp.c`; and its wiki at limadriver.org (pages "Lima ISA", "Render State", "Texel Formats", read through the Internet
+  Archive copy of 2018). Its values were captured from the Arm user-space driver of 2011-2012; cited as "limadriver".
 
 ## 3. Hardware overview
 
@@ -133,6 +159,16 @@ PP7). Unit offsets from the region base:
 | PPMMU broadcast | - | 0x15000 | Mali-450: yes | - |
 | PP broadcast | - | 0x16000 | Mali-450: yes | `pp` (the merged PP interrupt) |
 
+Mali-470 (vendor driver, `include/linux/mali/mali_utgard.h`): the Mali-450 layout for GP, PMU, MMUs, PP0..3, BCAST, DLBU and the two
+broadcast regions, but only one L2 cache, at 0x01000, used by the GP and every PP; no L2 at 0x10000 or 0x11000 and no PP4..7.
+
+Mali-450 also has a "DMA" unit at 0x12000 (register space 0x100 bytes) in the vendor driver's resource list (not on Mali-470). The
+vendor driver r5p0 has no code that programs it, and no other source describes it.
+
+Register-space sizes per unit, as the vendor driver maps them: GP 0x98 bytes of registers (0x100 reserved), PP 0x10F0 (0x1100
+reserved), MMU 0x24 (0x100), L2 cache 0x30 (0x200), PMU 0x28 (0x100), BCAST 0x1000, DLBU 0x400. Offsets beyond the register space
+are not decoded by any driver.
+
 Cache assignment: on Mali-400 the GP and all PPs use L2 cache 0. On Mali-450 the GP uses L2 cache 0 (0x10000), PP0..3 use L2 cache 1
 (0x01000) and PP4..7 use L2 cache 2 (0x11000); in general PP *i* uses L2 cache 1 + (*i* >> 2). A PP is usable only when the PP, its MMU
 and its L2 cache are all present.
@@ -141,8 +177,15 @@ and its L2 cache are all present.
 
 The binding allows 4 to 20 interrupts, named `gp`, `gpmmu`, `pp`, `pp0`..`pp7`, `ppmmu0`..`ppmmu7`, `pmu` and `combined`. Each unit has
 its own line, except that on Mali-450 the PP interrupts are taken through the broadcast unit's merged `pp` line (the per-PP lines may
-also be listed). The ST-Ericsson DB8500 has a single `combined` line (unverified how a driver demultiplexes it; Linux does not support
-it). Lines may be shared, so every handler first reads its unit's status register and returns "not mine" when it is zero.
+also be listed). The ST-Ericsson DB8500 has a single `combined` line, which Linux `lima` does not support. Lines may be shared, so
+every handler first reads its unit's status register and returns "not mine" when it is zero.
+
+A combined line has no demultiplexing register: the units' interrupt outputs are simply wired together. The Arm vendor driver handles
+it with its `CONFIG_MALI_SHARED_INTERRUPTS` option (without it, probing fails when two units report the same interrupt number): every
+unit's handler is attached to the same line, and each one, under the scheduler lock, first checks that its unit is powered and has a
+job (a unit that is powered off must not be read), then reads its own status (GP `INT_STAT`, PP `INT_STATUS`, MMU `INT_RAWSTAT`) and
+returns "not mine" when it shows nothing (vendor driver `common/mali_group.c`, `mali_executor.c`, `Kconfig`). A driver for the DB8500
+therefore attaches the GP, GPMMU, PP and PPMMU handlers of section 14 to the `combined` line in that way.
 
 ### 4.3 Clocks, resets, regulators, power domains
 
@@ -174,13 +217,13 @@ All registers are 32-bit and must be accessed with 32-bit reads and writes. The 
 | 0x10 | PLBU_ALLOC_START_ADDR | RW | tile heap start (GPU VA) |
 | 0x14 | PLBU_ALLOC_END_ADDR | RW | tile heap end (GPU VA, exclusive) |
 | 0x20 | CMD | W | bit 0 START_VS, bit 1 START_PLBU, bit 4 UPDATE_PLBU_ALLOC, bit 5 RESET, bit 6 FORCE_HANG, bit 9 STOP_BUS, bit 10 SOFT_RESET |
-| 0x24 | INT_RAWSTAT | R | raw interrupt status |
+| 0x24 | INT_RAWSTAT | RW | raw interrupt status; writing a 1 sets that raw bit (raises the interrupt if it is unmasked) |
 | 0x28 | INT_CLEAR | W | write 1 to clear |
 | 0x2C | INT_MASK | RW | 1 = enabled |
 | 0x30 | INT_STAT | R | RAWSTAT & MASK |
-| 0x34 | WRITE_BOUND_LOW | RW | write-bound check limit (not used by Linux; unverified) |
+| 0x34 | WRITE_BOUND_LOW | RW | lower limit of the write-bound check; no current driver programs it (see below) |
 | 0x3C, 0x40 | PERF_CNT_0/1_ENABLE | RW | performance counter enables |
-| 0x44, 0x48 | PERF_CNT_0/1_SRC | RW | counter event select (event numbers unknown) |
+| 0x44, 0x48 | PERF_CNT_0/1_SRC | RW | counter event select; event numbers in [MaliUtgard.Counters.md](MaliUtgard.Counters.md) |
 | 0x4C, 0x50 | PERF_CNT_0/1_VALUE | R | counter values |
 | 0x54 | PERF_CNT_0_LIMIT | RW | counter 0 limit; also used as a scratch register to detect the end of a hard reset |
 | 0x68 | STATUS | R | bit 1 VS_ACTIVE, bit 2 BUS_STOPPED, bit 3 PLBU_ACTIVE, bit 6 BUS_ERROR, bit 8 WRITE_BOUND_ERR |
@@ -214,6 +257,25 @@ GP interrupt bits (same positions in RAWSTAT, CLEAR, MASK, STAT):
 
 `MASK_ALL` = all bits above; `MASK_ERROR` = bits 2, 6, 9, 10, 11, 13, 14, 20, 21, 22; `MASK_USED` = bits 0, 1 and `MASK_ERROR`.
 
+Notes from the vendor driver and the Arm errata:
+
+- Writing `INT_RAWSTAT` sets raw bits: the vendor driver tests that an interrupt line is wired by unmasking and writing
+  AXI_BUS_ERROR (GP) to `INT_RAWSTAT`, then expecting the interrupt (r5p0 `common/mali_gp.c`). The PP and MMU raw registers behave
+  the same way (sections 5.2, 5.3).
+- `HANG` (bit 5): no source describes what raises the GP's hang interrupt. On the PP side a watchdog does (section 5.2).
+- `PLBCL_START_ADDR_READ` (0x84) should return the address written to `PLBUCL_START_ADDR`; on Mali-200 r0p4 it returns only bits
+  28:0 of it shifted left by 3, so a driver must remember the value it wrote (GX525 erratum 499714).
+- `WRITE_BOUND_LOW` (GP 0x34, PP 0x1044) is a functional register, but Arm's driver r1p1 used it as the scratch register of the
+  hard reset (write 0xC0FFE000 before the reset command, then write 0xC01A0000 and read it back until it holds, at most 15 tries, then
+  write 0), replacing a fixed number of dummy reads that was too short on some systems (DX920 erratum 725067). Later drivers use
+  `PERF_CNT_0_LIMIT` the same way, as Linux and the vendor driver r5p0 do. Its bit layout and the matching upper bound are
+  not in any available source.
+- Performance counters: select the event in `PERF_CNT_n_SRC`, then write 1 to `PERF_CNT_n_ENABLE`. When a counter with a limit has
+  fired, turn it off in two writes: first clear its limit-enable bit, then its enable bit; clearing both at once hangs the bus
+  (GX525 erratum 548681; the position of the limit-enable bit is not given).
+- After a job, the vendor driver reads `PLBU_ALLOC_START_ADDR` back: it holds the PLBU's current heap allocation pointer, which the
+  driver reports to user space as the end of the used heap (r5p0 `common/mali_gp.c`, `mali_utgard_uk_types.h`).
+
 ### 5.2 PP (bases in section 4.1; Mali-450 broadcast copy at 0x16000)
 
 | Offset | Name | Access | Use |
@@ -224,20 +286,33 @@ GP interrupt bits (same positions in RAWSTAT, CLEAR, MASK, STAT):
 | 0x1004 | CURRENT_REND_LIST_ADDR | R | current tile-list pointer |
 | 0x1008 | STATUS | R | bit 0 RENDERING_ACTIVE, bit 4 BUS_STOPPED |
 | 0x100C | CTRL | W | bit 0 STOP_BUS, bit 3 FLUSH_CACHES, bit 5 FORCE_RESET, bit 6 START_RENDERING, bit 7 SOFT_RESET |
-| 0x1020 | INT_RAWSTAT | RW | raw status (Linux also writes it, see section 7.5) |
+| 0x1020 | INT_RAWSTAT | RW | raw status; writing a 1 sets that raw bit (vendor driver: its interrupt probe writes BUS_ERROR here, and a debug build "completes" a job by writing END_OF_FRAME) |
 | 0x1024 | INT_CLEAR | W | write 1 to clear |
 | 0x1028 | INT_MASK | RW | 1 = enabled |
 | 0x102C | INT_STATUS | R | RAWSTAT & MASK |
-| 0x1044 | WRITE_BOUNDARY_LOW | RW | not used by Linux |
+| 0x1044 | WRITE_BOUNDARY_LOW | RW | not used by Linux; see the `WRITE_BOUND_LOW` note in section 5.1 |
 | 0x1050 | BUS_ERROR_STATUS | R | bus error details |
-| 0x1080-0x108C | PERF_CNT_0_ENABLE, _SRC, _LIMIT, _VALUE | RW | counter 0; LIMIT doubles as the hard-reset scratch register |
+| 0x1080-0x108C | PERF_CNT_0_ENABLE, _SRC, _LIMIT, _VALUE | RW | counter 0; LIMIT doubles as the hard-reset scratch register; events in [MaliUtgard.Counters.md](MaliUtgard.Counters.md) |
 | 0x10A0-0x10AC | PERF_CNT_1_ENABLE, _SRC, _LIMIT, _VALUE | RW | counter 1 |
-| 0x10B0 | PERFMON_CONTR | RW | not used |
-| 0x10B4 | PERFMON_BASE | RW | not used |
+| 0x10B0 | PERFMON_CONTR | RW | tile "heat map" control: bits 25:16 = frame width in tiles (10 bits), bit 0 = enable (vendor driver) |
+| 0x10B4 | PERFMON_BASE | RW | GPU VA of the heat-map buffer, 8-byte aligned (low 3 bits cleared) (vendor driver) |
+
+Heat map (vendor driver r5p0 `common/mali_pp.c`, `mali_utgard_uk_types.h`): when user space asks for it (performance flag bit 2 of a
+PP job), the driver writes `PERFMON_CONTR` = ((tiles_x & 0x3FF) << 16) | 1 and `PERFMON_BASE` = buffer address & ~7 before the start.
+The PP then records per-tile data into that buffer; neither the vendor driver nor any other available source gives the record format
+or the per-tile size.
 
 PP interrupt bits: 0 END_OF_FRAME, 1 END_OF_TILE, 2 HANG, 3 FORCE_HANG, 4 BUS_ERROR, 5 BUS_STOP, 6 CNT_0_LIMIT, 7 CNT_1_LIMIT,
 8 WRITE_BOUNDARY_ERROR, 9 INVALID_PLIST_COMMAND, 10 CALL_STACK_UNDERFLOW, 11 CALL_STACK_OVERFLOW, 12 RESET_COMPLETED.
 `MASK_ALL` = bits 0-12; `MASK_ERROR` = bits 3, 4, 8, 9, 10, 11; `MASK_USED` = bit 0 and `MASK_ERROR`.
+
+`HANG` (bit 2) comes from the PP's built-in watchdog, which fires when the PP makes no progress for the number of cycles in its
+`WATCHDOG_TIMEOUT` register (GX525 errata 564465 and 650468, which describe a stalled PP raising it and recovering after a core
+reset). No available source gives that register's offset or reset value; Linux and the vendor driver leave HANG masked and rely on
+their own job timeouts instead.
+
+`CTRL` SOFT_RESET (bit 7) exists on Mali-300 and later only (vendor driver `regs/mali_200_regs.h`); Mali-200 has only the hard reset.
+The PP register bank is 0x10F0 bytes on every model.
 
 ### 5.3 MMU (GPMMU, PPMMUn; Mali-450 broadcast copy at 0x15000)
 
@@ -247,11 +322,23 @@ PP interrupt bits: 0 END_OF_FRAME, 1 END_OF_TILE, 2 HANG, 3 FORCE_HANG, 4 BUS_ER
 | 0x04 | STATUS | R | bit 0 PAGING_ENABLED, 1 PAGE_FAULT_ACTIVE, 2 STALL_ACTIVE, 3 IDLE, 4 REPLAY_BUFFER_EMPTY, 5 PAGE_FAULT_IS_WRITE, 10:6 BUS_ID (which master faulted), 31 STALL_NOT_ACTIVE |
 | 0x08 | COMMAND | W | value, not a mask: 0 ENABLE_PAGING, 1 DISABLE_PAGING, 2 ENABLE_STALL, 3 DISABLE_STALL, 4 ZAP_CACHE (invalidate TLB), 5 PAGE_FAULT_DONE, 6 HARD_RESET |
 | 0x0C | PAGE_FAULT_ADDR | R | faulting virtual address |
-| 0x10 | ZAP_ONE_LINE | W | invalidate the TLB entry of one address (not used by Linux; unverified) |
-| 0x14 | INT_RAWSTAT | R | |
+| 0x10 | ZAP_ONE_LINE | W | invalidate the cached mapping of a single page instead of the whole TLB (vendor driver's description). The vendor helper writes the page-directory index of the address, (VA >> 22) & 0x3FF, but nothing calls it, and Linux does not use the register; which value the hardware expects is in "Needs a hardware test" (section 19) |
+| 0x14 | INT_RAWSTAT | RW | raw status; writing a bit sets it (the vendor interrupt probe writes 3 here) |
 | 0x18 | INT_CLEAR | W | |
 | 0x1C | INT_MASK | RW | |
 | 0x20 | INT_STATUS | R | bit 0 PAGE_FAULT, bit 1 READ_BUS_ERROR |
+
+Command details from the vendor driver (r5p0 `common/mali_mmu.c`):
+
+- `ENABLE_STALL` is done when `STATUS` has STALL_ACTIVE (bit 2) set and STALL_NOT_ACTIVE (bit 31) clear. The vendor driver does not
+  issue it when paging is off (nothing to stall) or when a page fault is active (the MMU cannot stall then), and stops waiting if a
+  page fault appears or paging turns off during the wait.
+- `DTE_ADDR` may only be changed while the MMU is stalled or in the page-fault state.
+- `PAGE_FAULT_DONE` (5) tells the MMU that the fault has been handled and takes it out of the page-fault state. The vendor driver
+  uses it only in recovery, after pointing `DTE_ADDR` at a "fault flush" directory in which every address is mapped (section 15.3),
+  so that the faulting master can complete its outstanding accesses and stop before the reset. Whether the faulting access is
+  replayed against the new directory or dropped is not stated by any source (the `REPLAY_BUFFER_EMPTY` status bit suggests a replay).
+- `HARD_RESET` returns the MMU to its power-on state; a single write is enough (the vendor driver writes it once, Linux twice).
 
 ### 5.4 L2 cache
 
@@ -260,11 +347,17 @@ PP interrupt bits: 0 END_OF_FRAME, 1 END_OF_TILE, 2 HANG, 3 FORCE_HANG, 4 BUS_ER
 | 0x04 | SIZE | R | bits 31:24 log2(external bus width in bits), 23:16 log2(cache size in bytes), 15:8 log2(associativity), 7:0 log2(line size in bytes) |
 | 0x08 | STATUS | R | bit 0 COMMAND_BUSY, bit 1 DATA_BUSY |
 | 0x10 | COMMAND | W | bit 0 CLEAR_ALL (invalidate the whole cache) |
-| 0x14 | CLEAR_PAGE | W | invalidate one page (not used by Linux; unverified) |
-| 0x18 | MAX_READS | RW | maximum outstanding reads; Linux writes 0x1C |
+| 0x14 | CLEAR_PAGE | W | invalidate the lines of one 4 KiB page: write the page's physical address (vendor driver; not used by Linux) |
+| 0x18 | MAX_READS | RW | maximum outstanding reads; Linux writes 0x1C; the vendor driver leaves the reset value unless a module parameter sets it |
 | 0x1C | ENABLE | RW | bit 0 ACCESS, bit 1 READ_ALLOCATE |
-| 0x20, 0x28 | PERFCNT_SRC0/1 | RW | counter event select |
-| 0x24, 0x2C | PERFCNT_VAL0/1 | R | counter values |
+| 0x20, 0x28 | PERFCNT_SRC0/1 | RW | counter event select, 0 = counter off; events in [MaliUtgard.Counters.md](MaliUtgard.Counters.md) |
+| 0x24, 0x2C | PERFCNT_VAL0/1 | RW | counter values; writing 0 restarts the count (vendor driver) |
+
+The register space is 0x30 bytes; offset 0x0C is not used. A command written while `STATUS` COMMAND_BUSY is set is ignored, so poll
+COMMAND_BUSY clear before every write to `COMMAND` or `CLEAR_PAGE`, not only after it (vendor driver r5p0 `common/mali_l2_cache.c`).
+Page-table walks go through the L2 cache: after unmapping, the vendor driver invalidates the page-table and page-directory pages it
+changed with `CLEAR_PAGE` (up to three pages: at most two page tables and the page directory; more than that, `CLEAR_ALL`;
+r5p0 `common/mali_mmu_page_directory.c`).
 
 ### 5.5 PMU (base 0x02000)
 
@@ -278,37 +371,60 @@ PP interrupt bits: 0 END_OF_FRAME, 1 END_OF_TILE, 2 HANG, 3 FORCE_HANG, 4 BUS_ER
 | 0x18 | INT_CLEAR | W | bit 0 = command done |
 | 0x1C | SW_DELAY | RW | power switch delay in cycles; Linux writes 0xFFFF |
 
-Domain masks:
+`SW_DELAY` is the number of GPU clock cycles the PMU spends switching on the power gates of a domain. It matters only where the SoC
+builds the power switches as a high-fanout network; with daisy-chained switches it has no effect (vendor driver r5p0
+`include/linux/mali/mali_utgard.h`). The vendor driver takes the value from platform data (its Arm FPGA platform uses 0xFF); Linux
+always writes 0xFFFF.
 
-| Bit | Mali-400 | Mali-450 |
-|-----|----------|----------|
-| 0 | GP | GP |
-| 1 | L2 cache | PP0 (and its L2 cache) |
-| 2 | PP0 | PP1-PP3 |
-| 3 | PP1 | PP4-PP7 |
-| 4 | PP2 | - |
-| 5 | PP3 | - |
+Domain masks. The Linux driver's assignment and the vendor driver's defaults (r5p0 `common/mali_pm.c`; a platform or the device-tree
+property `pmu_domain_config` can override them, 12 entries in the order GP, PP0-PP7, L2 cache 0-2) agree:
 
-On Mali-400 the PP *i* bit is 2 + *i*. On Mali-450 each domain brings up its own L2 cache, so there is no separate L2 bit.
+| Bit | Mali-400 | Mali-450 | Mali-470 (vendor only) |
+|-----|----------|----------|------------------------|
+| 0 | GP | GP, L2 cache 0 | GP, PP0, the L2 cache |
+| 1 | L2 cache | PP0, L2 cache 1 | PP1-PP3 |
+| 2 | PP0 | PP1-PP3 | - |
+| 3 | PP1 | PP4-PP7, L2 cache 2 | - |
+| 4 | PP2 | - | - |
+| 5 | PP3 | - | - |
+
+On Mali-400 the PP *i* bit is 2 + *i*. On Mali-450 each L2 cache shares a domain with a processor. A PP's domain may only be powered
+while the domain of its L2 cache is on (the vendor driver tracks this dependency).
 
 ### 5.6 BCAST (Mali-450, base 0x13000)
 
 | Offset | Name | Use |
 |--------|------|-----|
-| 0x0 | BROADCAST_MASK | bits 15:0: PPs (bit *i* = PP *i*) that receive writes made to the PP and PPMMU broadcast regions. Linux writes `present_mask << 16` at initialisation and later sets the low half per job keeping the upper half; the meaning of bits 31:16 is unverified |
-| 0x4 | INTERRUPT_MASK | bits 7:0: PPs whose interrupts are merged onto the broadcast `pp` line; Linux writes the present-PP mask |
+| 0x0 | BROADCAST_MASK | bits 7:0: PPs (bit *i* = PP *i*) that receive writes made to the PP broadcast region (0x16000); bits 23:16: PP MMUs (bit 16 + *i* = PPMMU *i*) that receive writes made to the PPMMU broadcast region (0x15000). Other bits are not used. Linux writes `present_mask << 16` at initialisation (every present MMU, no PP) and later sets the low half per job, keeping the MMU half; the vendor driver sets both halves to the same group mask |
+| 0x4 | INTERRUPT_MASK | bits 7:0: PPs whose interrupts are merged onto the broadcast `pp` line ("interrupt override mask" in the vendor driver); Linux writes the present-PP mask, the vendor driver the PPs of the current group |
+
+Field split of `BROADCAST_MASK` from the vendor driver (r5p0 `common/mali_broadcast.c`, which builds it as PP mask | (PP mask << 16));
+Linux's use of bits 31:16 matches it. The broadcast bit of each PP depends on its register base: 0x08000 bit 0, 0x0A000 bit 1,
+0x0C000 bit 2, 0x0E000 bit 3, 0x28000 bit 4, 0x2A000 bit 5, 0x2C000 bit 6, 0x2E000 bit 7. The vendor driver also accepts PP0-PP3 at
+0x20000, 0x22000, 0x24000, 0x26000 (alias mappings of the same PPs on some Mali-450 integrations) with bits 0-3. Disabling the unit
+means writing 0 to both registers. The vendor driver resets BCAST once at initialisation, before any PP is used.
 
 ### 5.7 DLBU (Mali-450, base 0x14000)
 
 | Offset | Name | Use |
 |--------|------|-----|
-| 0x00 | MASTER_TLLIST_PHYS_ADDR | physical address of a 4 KiB working page owned by the DLBU, OR 1 (bit 0 = enable; unverified) |
-| 0x04 | MASTER_TLLIST_VADDR | GPU VA at which that page is mapped in every address space (0xFFF00000) |
-| 0x08 | TLLIST_VBASEADDR | GPU VA of the PLB (polygon list buffer) of the job |
-| 0x0C | FB_DIM | bits 31:16 = frame height in tiles - 1, bits 15:0 = frame width in tiles - 1 (as Mesa encodes it) |
-| 0x10 | TLLIST_CONF | bits 31:28 = log2(PLB block bytes) - 7 (2 for 512-byte blocks), bits 23:16 = block shift in Y, bits 15:0 = block shift in X |
-| 0x14 | START_TILE_POS | Mesa writes ((height in tiles - 1) << 24) \| ((width in tiles - 1) << 16) (meaning unverified) |
-| 0x18 | PP_ENABLE_MASK | bit *i* = PP *i* takes tiles from the DLBU; 0 = DLBU unused |
+| 0x00 | MASTER_TLLIST_PHYS_ADDR | bits 31:12 = physical address of a 4 KiB working page owned by the DLBU; bit 0 = enable. Bit 0 set turns on the AXI router between the PPs and the L2 caches that lets the DLBU see the PPs' tile-list reads; with bit 0 clear no transaction reaches the DLBU |
+| 0x04 | MASTER_TLLIST_VADDR | bits 31:12 = GPU VA at which that page is mapped in every address space (0xFFF00000) |
+| 0x08 | TLLIST_VBASEADDR | bits 31:12 = GPU VA of the PLB (polygon list buffer) of the job; the DLBU adds the block offset to it to form the polygon-list call address it hands to a PP, so the PLB must be 4 KiB aligned |
+| 0x0C | FB_DIM | bits 23:16 = frame height in tiles - 1, bits 7:0 = frame width in tiles - 1 |
+| 0x10 | TLLIST_CONF | bits 29:28 = PLB block size (0 = 128 bytes, 1 = 256, 2 = 512, 3 = 1024); bits 21:16 = log2 of tiles per block in Y (shift_h); bits 5:0 = the same in X (shift_w) |
+| 0x14 | START_TILE_POS | start tiles of the two tile groups: bits 7:0 group 0 X, 15:8 group 0 Y, 23:16 group 1 X, 31:24 group 1 Y |
+| 0x18 | PP_ENABLE_MASK | bits 7:0: bit *i* = PP *i* takes tiles from the DLBU; 0 = DLBU unused |
+
+Field widths and meanings from the vendor driver (r5p0 `common/mali_dlbu.c`). Mesa writes the same values in wider fields (FB_DIM
+bits 31:16/15:0, TLLIST_CONF bits 31:28/23:16/15:0); since its values fit the vendor fields (at most 255 tiles per side, block code
+2), both produce the same register contents. Mesa's START_TILE_POS = ((tiles_h - 1) << 24) | ((tiles_w - 1) << 16) therefore starts
+group 0 at tile (0, 0) and group 1 at the opposite corner (tiles_w - 1, tiles_h - 1); how the DLBU splits the PPs between the two
+groups and in which order each group walks is not described by any source.
+
+The vendor driver writes all seven registers at reset (working page | 1, 0xFFF00000, zeros, then the PP mask) and the four from
+`TLLIST_VBASEADDR` on per job. It allocates the working page from its page-table page pool; the page's contents are managed by the
+hardware and documented nowhere.
 
 ## 6. Access patterns
 
@@ -321,8 +437,11 @@ On Mali-400 the PP *i* bit is 2 + *i*. On Mali-450 each domain brings up its own
   MMIO write ordering (device memory) is enough. No barrier beyond a normal write barrier before the start command is needed (the
   driver writes buffer contents through write-combined or uncached CPU mappings and relies on the cache flush in section 10.1).
 - Mali-450 broadcast: a write to the PP broadcast region (0x16000 + offset) or the PPMMU broadcast region (0x15000 + offset) is
-  repeated to every PP or PP MMU whose bit is set in BCAST `BROADCAST_MASK`. Reads from the broadcast regions are not used (unverified
-  what they return); read each PP's own registers instead.
+  repeated to every PP or PP MMU whose bit is set in BCAST `BROADCAST_MASK`. Reads: Linux reads only the PPMMU broadcast `STATUS`
+  (during recovery). The vendor driver reads more through the broadcast regions for its "virtual" PP group: PP `INT_RAWSTAT`,
+  `INT_STATUS` and `STATUS`, and PPMMU `STATUS` while waiting for a stall (r5p0 `common/mali_pp.c`, `mali_mmu.c`, `mali_group.c`), so
+  a broadcast read returns some combination of the selected units' registers; how they are combined (OR of all, or one unit's value)
+  is in no available source. Until that is tested (section 19, "Needs a hardware test"), read each PP's and each MMU's own registers.
 - One job runs per pipe at a time: one GP job, and one PP job spread over all PPs. GP and PP jobs of different frames may run
   concurrently.
 
@@ -354,13 +473,19 @@ The number of PPs used = the count of PPs that passed the check. The bitmask of 
 ### 7.3 PMU
 
 1. `INT_MASK` = 0 (the driver polls `INT_RAWSTAT` instead).
-2. `SW_DELAY` = 0xFFFF. A smaller value makes the GPU unstable at high clock rates.
+2. `SW_DELAY` = 0xFFFF. A smaller value makes the GPU unstable at high clock rates (Linux; see section 5.5 for what the value does).
 3. Read `STATUS`. If it is non-zero (some domain off), write that value to `POWER_UP`, then poll `INT_RAWSTAT` bit 0 (100 us step,
    100 ms timeout), then write 1 to `INT_CLEAR`.
 
+The vendor driver powers domains up one at a time by default (write one bit to `POWER_UP`, wait for `INT_RAWSTAT` bit 0, write 1 to
+`INT_CLEAR`, next bit); its `CONFIG_MALI_PMU_PARALLEL_POWER_UP` option writes the whole mask at once as
+Linux does. It polls at most 1 000 000 times (r5p0 `common/mali_pmu.c`).
+
 Power-down (suspend): mask = all present domains; `stat` = ~`STATUS` & mask (domains now on); if non-zero write `stat` to `POWER_DOWN`.
 On Mali-400 do not wait: the PMU raises no completion when every domain goes off (this is how Linux handles it); just write 1 to
-`INT_CLEAR`. On Mali-450 poll `INT_RAWSTAT` bit 0 as above, then clear it.
+`INT_CLEAR`. On Mali-450 poll `INT_RAWSTAT` bit 0 as above, then clear it. The vendor driver narrows the Mali-300/400 rule: it skips the
+wait only when the command leaves every domain of the GPU off, and waits for a power-down that leaves some domain on; on Mali-450 and
+Mali-470 it always waits (r5p0 `common/mali_pmu.c`).
 
 ### 7.4 L2 cache
 
@@ -393,7 +518,9 @@ individually through its own registers):
 1. Read and log `VERSION`.
 2. Soft reset:
    1. `INT_MASK` = 0.
-   2. Write `MASK_ALL` to `INT_RAWSTAT` (Linux writes the raw register here, not `INT_CLEAR`; unverified whether it has an effect).
+   2. Write `MASK_ALL` to `INT_RAWSTAT` (Linux and the vendor driver both write the raw register here, not `INT_CLEAR`). A write to
+      `INT_RAWSTAT` sets raw bits (section 5.2), so this sets every raw bit while the interrupt is masked; the soft reset clears
+      them, and step 4 then proves the reset happened by seeing only RESET_COMPLETED. Neither driver says why it does this.
    3. `CTRL` = SOFT_RESET (bit 7).
    4. Busy-poll (timeout 100 us) until `STATUS` bit 0 (RENDERING_ACTIVE) is clear and `INT_RAWSTAT` equals exactly RESET_COMPLETED
       (0x1000).
@@ -413,20 +540,35 @@ Hard reset (recovery after a hang or timeout), the same shape for GP and PP:
 7. `PERF_CNT_0_LIMIT` = 0; `INT_CLEAR` = `MASK_ALL`; `INT_MASK` = `MASK_USED`. Any soft reset that was pending for this processor is
    considered done (do not wait for it before the next job).
 
+The vendor driver differs in small ways (r5p0 `common/mali_gp.c`, `mali_pp.c`): its GP hard reset does not clear `INT_MASK` first, it
+polls the scratch register a fixed number of times instead of with a timeout, and it stops the bus as a separate earlier step. Older
+Arm drivers used `WRITE_BOUND_LOW` instead of `PERF_CNT_0_LIMIT` as the scratch register (DX920 erratum 725067). Stopping the bus
+before the reset is required when the GP is in the PLBU out-of-memory state: the PLBU keeps rewriting its last command while it
+waits, and a reset without a bus stop can leave the bus in an inconsistent state (GX525 erratum 475813).
+
+Soft reset (`CMD` bit 10 on the GP, `CTRL` bit 7 on the PP) exists on Mali-300 and later; on Mali-200 only the hard reset is
+available (vendor driver `regs/mali_200_regs.h`, `regs/mali_gp_regs.h`).
+
 ### 7.6 MMU
 
 For each present MMU (GPMMU, PPMMU*n*; on Mali-450 the PPMMU broadcast copy only receives later VM switches):
 
-1. `COMMAND` = HARD_RESET (6). (Linux writes it twice in a row; one write is expected to suffice, unverified.)
+1. Write 0xCAFEBABE to `DTE_ADDR` (so the poll below cannot see a stale 0), then `COMMAND` = HARD_RESET (6) once. Linux writes the
+   command twice in a row and skips the marker at initialisation; the vendor driver writes the marker and one command (r5p0
+   `common/mali_mmu.c`), and a single write is enough.
 2. Busy-poll until `DTE_ADDR` reads 0 (100 us).
 3. `INT_MASK` = 3 (PAGE_FAULT | READ_BUS_ERROR).
 4. `DTE_ADDR` = physical address of an empty page directory (a VM with nothing mapped except, on Mali-450, the DLBU page).
 5. `COMMAND` = ENABLE_PAGING (0); busy-poll `STATUS` bit 0 set.
 
+The vendor driver wraps the same sequence in ENABLE_STALL before step 1 and DISABLE_STALL after step 5 (the stall is skipped when
+paging is off or a fault is active, section 5.3), and resets the MMUs of a Mali-450 PP group one by one through their own registers,
+not through the broadcast region.
+
 ### 7.7 Mali-450 BCAST and DLBU
 
-BCAST: `BROADCAST_MASK` = present_pp_mask << 16; `INTERRUPT_MASK` = present_pp_mask. Reset of the BCAST is the same two writes.
-To silence the broadcast interrupt write 0 to both registers.
+BCAST: `BROADCAST_MASK` = present_pp_mask << 16 (MMU broadcast to every present PP MMU, no PP yet, section 5.6); `INTERRUPT_MASK` =
+present_pp_mask. Reset of the BCAST is the same two writes. To silence the broadcast interrupt write 0 to both registers.
 
 DLBU:
 
@@ -485,6 +627,10 @@ address space.
 
   On Mali-450 the PP side does this once through the PPMMU broadcast region (with BROADCAST_MASK selecting the PPs).
 - During tile-heap growth (section 10.5) the GPU is not stalled: flush the L2 caches and zap the MMU TLBs before letting it resume.
+- The vendor driver zaps a TLB with ENABLE_STALL, ZAP_CACHE, DISABLE_STALL; when the next job uses the address space already loaded,
+  it sends ZAP_CACHE alone, without a stall (r5p0 `common/mali_mmu.c`, `mali_group.c`).
+- Page-table walks are cached in the L2 cache, so after changing page-table or page-directory memory also invalidate those pages in
+  the L2 (`CLEAR_PAGE` with their physical addresses, or `CLEAR_ALL`) (vendor driver, section 5.4).
 
 ### 9.4 The DLBU page (Mali-450)
 
@@ -498,6 +644,8 @@ the DLBU runs.
 | VS and PLBU command lists | 8 bytes (commands are 64-bit) | |
 | PP tile streams (PLBU array) | 0x20 per PP stream (Mesa) | |
 | PLB blocks | 512 bytes each | |
+| PLB (with the DLBU) | 4 KiB | vendor driver: `TLLIST_VBASEADDR` holds bits 31:12 only |
+| PLB pointer array | 64 bytes | GX525 erratum 475814: the hardware reads it with 64-byte bursts but only enforces 16-byte alignment; a misaligned array causes unaligned bursts, and AXI violations across 4 KiB boundaries |
 | RSW | 64 bytes (address stored >> 6) | |
 | Fragment shader | 32 bytes (address stored >> 5) | |
 | Vertex shader, uniform and varying descriptors | 16 bytes | |
@@ -584,7 +732,7 @@ are those Mesa emits; field meanings are from Mesa.
 | VARYINGS_ADDRESS | GPU VA of the varying descriptors | 0x20000008 \| (varyings << 17) |
 | DRAW | (vertex count << 24) \| (1 if indexed) | vertex count >> 8 |
 | UNKNOWN2 | 0 | 0x60000000 |
-| CONTINUE (decoders only) | GPU VA of the next command | top byte 0xF0 (unverified for the GP lists) |
+| CONTINUE (decoders only) | GPU VA of the next command | top byte 0xF0 (Mesa's decoder; no source shows a VS list using it) |
 
 Per draw, Mesa emits: [SEMAPHORE_BEGIN_1, SEMAPHORE_BEGIN_2 for non-indexed draws only], UNIFORMS_ADDRESS, SHADER_ADDRESS, SHADER_INFO,
 VARYING_ATTRIBUTE_COUNT, UNKNOWN1, ATTRIBUTES_ADDRESS, VARYINGS_ADDRESS, DRAW, UNKNOWN2, SEMAPHORE_END. The list ends where
@@ -596,6 +744,15 @@ Field notes:
 - The vertex count is up to 65535 per DRAW (16 bits split 8/8 across the words); larger draws are split. For indexed draws the count is
   max_index - min_index + 1 and attributes are offset so that min_index is vertex 0.
 - The number of varyings counts gl_Position and gl_PointSize descriptors.
+- limadriver (`include/vs.h`, `limare/lib/gp.c`) encodes the same sizes in other units: SHADER_ADDRESS with the instruction count
+  << 16 and UNIFORMS_ADDRESS with the size in 32-bit floats (rounded up to 4) << 14. Both equal Mesa's byte count << 12, so the size
+  field is in bytes from bit 12 up.
+- Mali-200 has no separate ATTRIBUTES_ADDRESS and VARYINGS_ADDRESS: one command 0x20000000 | (size << 14) points at a single
+  "common" block holding both descriptor arrays (limadriver `include/vs.h`). limadriver (`limare/lib/gp.h`, `gp.c`) lays the block
+  out as 16 attribute descriptors (8 bytes each, section 11.1 format) at offset 0 followed by 16 varying descriptors at offset 0x80,
+  256 bytes in all, aligns it to 64 bytes, fills unused attribute slots with address 0 and word 1 = 0x3F, and writes the size field
+  as 256 << 14. Whether that size field counts bytes from bit 14 (unlike the Mali-400 UNIFORMS_ADDRESS, bytes from bit 12) or is
+  simply larger than needed is not established; limadriver ran this on Mali-200 hardware with these values.
 
 ### 10.4 PLBU command list
 
@@ -620,10 +777,31 @@ Also 64-bit commands. Commands with *w1* = 0x100001*xx* set a single state value
 | INDEXED_DEST | GPU VA of the transformed positions | 0x10000100 |
 | INDICES | GPU VA of the first index | 0x10000101 |
 | INDEXED_PT_SIZE | GPU VA of the per-vertex point sizes | 0x10000102 |
+| TILE_HEAP_START / TILE_HEAP_END | GPU VA, start and end of the tile heap | 0x10000103 / 0x10000104 (limadriver `include/plbu.h`; not emitted by Mesa, which sets the heap through the GP registers) |
+| store state register | GPU VA to store to | 0xA0000000 \| state register number (0x103-0x108 seen; limadriver, see below) |
+| 0xD0000000 | 0 | 0xD0000000 (limadriver: emitted twice before END; see below) |
 | DRAW_ARRAYS | (count << 24) \| first | ((mode & 0x1F) << 16) \| (count >> 8) |
 | DRAW_ELEMENTS | (count << 24) \| first (min index) | 0x00200000 \| ((mode & 0x1F) << 16) \| (count >> 8) |
 | CONTINUE | GPU VA of the next command | top nibble 0xF |
 | END | 0 | 0x50000000 |
+
+The 0x100001*xx* commands write PLBU state registers: 0x100 indexed destination, 0x101 indices, 0x102 point sizes, 0x103/0x104 heap
+start and end, 0x105-0x108 viewport bottom/top/left/right, 0x109 tiled dimensions, 0x10A UNKNOWN1, 0x10B primitive setup, 0x10C block
+step, 0x10D low primitive size, 0x10E/0x10F depth range. Viewport and screen-size state has no reset value: set it before the first
+draw (GX525 erratum 559615, which names VIEWPORT_TOP/BOTTOM/LEFT/RIGHT and SCREENSIZE).
+
+The PLBU can also store its state registers to memory and load them back (GX525 errata 716163 and 526764 describe storing the
+configuration registers, the current heap allocation address and the pointer array, and reading them back for a later draw).
+limadriver records the Arm driver of 2011 ending its PLBU list with six commands *w1* = 0xA0000103, 0xA0000104, 0xA0000107,
+0xA0000108, 0xA0000105, 0xA0000106 whose *w0* are consecutive words of one buffer, which fits "store state register *n* to the address
+in *w0*" (it disables them in its own code), followed by two 0xD0000000 commands and END. The errata's workaround for the pointer-array
+case is to issue the pointer-array flush command twice (each adds 21 write transactions), which suggests 0xD0000000 is the pointer-array flush; no source names it. A new driver does not
+need these commands: Mesa emits none of them and runs on hardware.
+
+Errata to observe (GX525, Mali-200 r0p4-r0p5; later revisions not covered by a public notice): the GP does not wait for write
+responses, so a value stored by the PLBU or the vertex shader and read back soon after can be stale; repeat the last store as many times
+as the system accepts outstanding writes (716163). If the heap address is stored right after a heap block was allocated by one of the
+last three primitives, the stored value is wrong; put three dummy commands before the store (526764).
 
 Decoding: *w1* & 0xFFE00000 == 0 is DRAW_ARRAYS and == 0x00200000 is DRAW_ELEMENTS; *w1* & 0xFF000FFF identifies the 0x100001*xx* state
 commands; top byte 0x28 is ARRAY_ADDRESS; otherwise the top nibble (0x3 BLOCK_STRIDE, 0x6 semaphore, 0x7 SCISSORS, 0x8
@@ -636,21 +814,31 @@ PRIMITIVE_SETUP *w0* = 0x2200 | (0x1000 if forced primitive size) | cull bits | 
 - Bits 17 (0x20000) and 18 (0x40000): cull. Mesa culls the front face with 0x40000 when front = counter-clockwise, else 0x20000; the
   back face with the opposite bit.
 - Index size in bytes (0, 1, 2 or 4) shifted left by 9 and ORed in. Bit 9 is already part of the 0x2200 base, so 1-byte indices do
-  not change the value, 2-byte indices set bit 10 and 4-byte indices bit 11 (Mesa's encoding; unverified what the hardware decodes).
+  not change the value, 2-byte indices set bit 10 and 4-byte indices bit 11. This is Mesa's encoding; limadriver never uses indexed
+  draws, and no source gives the field's width or how the hardware decodes 4-byte indices (Mesa uses them, so bit 11 does select
+  32-bit indices in practice). limadriver names bit 18 (0x40000) "cull counter-clockwise", which agrees with Mesa.
+- limadriver (`include/plbu.h`) reads the low bits differently: bits 11:8 a "block scale" with PLB block size = 0x80 << scale (its
+  constant 0x2200 then means scale 2, the 512-byte blocks every driver uses) and bit 13 "set with GLES 2". Mesa instead ORs the
+  index size in bytes << 9 into the same bits, which changes bits 9-11 for 2- and 4-byte indices. limadriver never drew indexed
+  primitives, and Mesa's indexed draws work on hardware, so follow Mesa; the true split of bits 11:8 between block size and index
+  size is listed under "Needs a hardware test" (section 19).
 
 Mode (5 bits): 0 points, 1 lines, 2 line loop, 3 line strip, 4 triangles, 5 triangle strip, 6 triangle fan. Mesa's reload and clear
-draws use 0xF with three indices (a screen-aligned rectangle from three vertices; unverified semantics).
+draws use 0xF with three indices, which draws a screen-aligned rectangle from three of its corners. No source names mode 0xF or says
+how the fourth corner is formed (section 19).
 
 Viewport: left = translate_x - |scale_x|, right = translate_x + |scale_x|, bottom = translate_y - |scale_y|, top = translate_y +
 |scale_y|. Depth range near/far are 0 and 1 when depth clipping is disabled.
 
 Lines: when the primitive is a line list (mode 1) and the line width is not 1.0, Mesa widens the viewport sent with the VIEWPORT
 commands by half the line width on every side (left - w/2, right + w/2, bottom - w/2, top + w/2), presumably so that wide lines
-touching the viewport edge are not culled (unverified reason).
+touching the viewport edge are not culled. No source states the reason (section 19).
 
-ARRAY_ADDRESS *w1*: Mesa's decoder reads the block count as (*w1* bits 23:0) + 1. Mesa always ORs 1 into the value it writes, so an
-even block count is written as itself rather than count - 1; the effect of this is unverified (the PLB pointer array always has
-*max_blocks* entries, so an over-count of one stays in bounds whenever block_w x block_h < *max_blocks*).
+ARRAY_ADDRESS *w1*: Mesa's decoder reads the block count as (*w1* bits 23:0) + 1. limadriver (`include/plbu.h`, `limare/lib/plb.c`)
+writes 0x28000000 | (blocks - 1) without the extra bit, while Mesa always ORs 1 into the value, so an even block count is written as
+itself rather than count - 1. Both work on hardware; the PLB pointer array always has *max_blocks* entries, so an over-count of one
+stays in bounds whenever block_w x block_h < *max_blocks*. On Mali-200 the command is 0x20000000 with the address in *w0* (limadriver
+`LIMA_M200_PLBU_CMD_PLBU_ARRAY_ADDRESS`; the block-count field of the Mali-400 form is not shown for it).
 
 Scissor rectangle fields (bit ranges as Mesa's decoder reads them): minx bits 1:0 in *w0* bits 31:30 and minx bits 14:2 in *w1* bits
 12:0; maxx - 1 in *w1* bits 27:13; miny in *w0* bits 13:0; maxy - 1 in *w0* bits 29:15. Mesa clips the scissor to the viewport and the
@@ -663,7 +851,10 @@ lines]; then for indexed draws INDEXED_DEST, [INDEXED_PT_SIZE], INDICES (address
 ARRAYS_SEMAPHORE_END; [DRAW_ELEMENTS(mode, min_index, count) for indexed draws]. The list ends with END.
 
 The VS and PLBU semaphores order the two front ends: for non-indexed draws the PLBU must not read positions before the VS has written
-them (unverified exact semantics; follow the sequence above). Indexed draws use the INDEXED_DEST path instead.
+them. limadriver emits the same operand values (VS: 0x00028000, 0x00000001, 0; PLBU: 0x00010002, 0x00010001) and calls the PLBU pair
+"arrays semaphore begin/end". The GP raises SEMAPHORE_UNDERFLOW and SEMAPHORE_OVERFLOW (bits 20, 21) when the counting goes wrong, and
+VS_SEM_IRQ / PLBU_SEM_IRQ (bits 3, 4) exist, so the operands drive a counter shared by the two units; how the operand bits split into
+count and flags is in no source, so copy the sequence above. Indexed draws use the INDEXED_DEST path instead.
 
 ### 10.5 Tiling, the PLB and the tile heap
 
@@ -694,9 +885,16 @@ Tile-heap growth: when the GP raises PLBU_OUT_OF_MEM (only that error bit):
    buffer size) and map them; if the buffer is already fully backed, fail the job.
 3. `INT_MASK` = `MASK_USED`.
 4. `PLBU_ALLOC_START_ADDR` = the previous end; `PLBU_ALLOC_END_ADDR` = the new start + the (new) backed heap size. This is what Linux
-   writes; the new range can extend past the backed part of the buffer, so a later fault there is possible (unverified whether the
-   PLBU uses the whole range).
+   writes; the new range can extend past the backed part of the buffer, so a later fault there is possible. The PLBU allocates from
+   the whole range it is given: `PLBU_ALLOC_START_ADDR` reads back as the allocation pointer, which advances through the range (vendor
+   driver, section 5.1), so program an end no further than the memory that is really mapped.
 5. `CMD` = UPDATE_PLBU_ALLOC; the PLBU resumes.
+
+The vendor driver does the same with memory supplied by user space: on PLBU_OUT_OF_MEM it reports to user space, which returns a new
+block; the driver then clears OUT_OF_MEM and HANG, restores `INT_MASK` = `MASK_USED`, writes the new block's start and end (it need
+not follow the old block) and issues UPDATE_PLBU_ALLOC. It only does this when `INT_RAWSTAT` still shows OUT_OF_MEM (r5p0
+`common/mali_gp.c`). While the PLBU waits it keeps rewriting its last command to the last allocated address (GX525 erratum 475813),
+which wastes bandwidth but is harmless.
 
 ### 10.6 PP job start
 
@@ -747,8 +945,11 @@ tiles_h))), skipping points outside the frame), so each PP gets nearby tiles. St
 off[*i*+1] = align(off[*i*] + (tiles_w x tiles_h / num_pp) x 16 + 16 + (16 if *i* < remainder), 0x20), where remainder =
 (tiles_w x tiles_h) mod num_pp.
 
-The opcodes B8 (set tile position), E0 (call polygon list at address), B0 (end of tile) and BC (end of list) are inferred from these
-values (unverified; no list of PP list opcodes exists in the sources).
+The same four words are used by limadriver (`limare/lib/plb.c`, captured from the Arm driver of 2011), so they are what the hardware
+expects. Their reading as opcodes B8 (set tile position), E0 (call polygon list at address >> 3, with the low bits 2), B0 (end of tile)
+and BC (end of list) is an inference from the values: no source lists the PP polygon-list command set. The vendor driver names the
+condition of a bad entry INVALID_PLIST_COMMAND and has CALL_STACK_UNDERFLOW / OVERFLOW interrupts, which fits E0 being a call with a
+return (B0). The DLBU forms the E0 call address itself from `TLLIST_VBASEADDR` (section 5.7).
 
 ### 10.8 Synchronisation
 
@@ -779,8 +980,11 @@ Varying descriptor (8 bytes, array addressed by VARYINGS_ADDRESS); descriptor *n
 | gl_PointSize | GPU VA of the point-size array (4 bytes per vertex) | 0x2021 (stride 4; low bits Mesa's fixed value) |
 | other varyings | GPU VA of the varying's first element | (stride << 11) \| (components - 1) \| (0x0C if stored as float16) |
 
-The varying word-1 low bits do not follow the attribute type table: 0x0C marks float16 storage, and the bits 0x20/0x21 used for the
-position and point size are not explained by the sources (unverified).
+The varying word-1 low bits do not follow the attribute type table: 0x0C marks float16 storage. The low six bits are the output data
+type of the GP vertex-stream format: 0x21 (33) is the point-size format (`GP_VS_VSTREAM_FORMAT_POINT_SIZE` in GX525 erratum 655369,
+which says Mali-200 handles it as 128 bits wide instead of 32) and 0 is one float32; limadriver writes the position descriptor as
+(16 << 11) | 0x20, the same as Mesa. The meaning of 0x20 is not named by any source beyond its use for gl_Position. For the other
+varyings both Mesa and limadriver put (components - 1) in the low bits.
 
 GP output buffer layout used by Mesa, per draw of *n* vertices: positions (16 x *n* bytes) at offset 0; varyings from align(16 x *n*,
 0x40), interleaved, stride = sum of varying sizes aligned to 16 (float32 vectors 16-byte aligned, float16 vectors 8-byte); point sizes
@@ -842,11 +1046,19 @@ Rules (from Mesa's scheduler):
   previous mul1 result. exp2 needs preexp2 on the pass unit before, log2 needs postlog2 after. The complex1 result takes two cycles and
   cannot be stored directly; move it first.
 - Clamp: pass_op 6 clamps to bounds taken from the memory load's x (low) and y (high).
-- Branch: `branch` = 1, `unknown_1` = 13, target instruction = `branch_target` (8 bits) with `branch_target_lo` set when the target is
-  below 256 (9-bit target space; unverified bit meaning); the branch is taken when the pass unit result of the same instruction is true.
-  An unconditional branch passes the constant 1.0.
-- Temporary store: `storeN_temporary` = 1 and `unknown_1` = 12; the address comes from the complex unit's temp-store-address op.
-  Mesa never emits temporaries; their addressing is unverified.
+- Branch: `branch` = 1, `unknown_1` = 13. The target is an absolute instruction index of 9 bits (programs have at most 512
+  instructions): its low 8 bits go in `branch_target`, and bit 8 is stored inverted in `branch_target_lo` (1 when the target is
+  below 256). Mesa and limadriver's wiki ("Lima ISA", vertex shader instruction format) describe the field the same way. The branch is
+  taken when the pass unit result of the same instruction is true; an unconditional branch passes the constant 1.0.
+- Temporaries (limadriver wiki "Lima ISA"; Mesa has the encodings but does not emit them): temporaries share the address space of
+  the uniforms and are read with the memory load (`load_addr`, plus an address register through `load_offset`). A temporary store sets
+  `storeN_temporary` = 1, `unknown_1` = 12 and `storeN_addr` = 0; the address comes from address register 0, set by complex op 12 in
+  the same instruction (that write takes effect immediately). Complex ops 13-15 set the load address registers that `load_offset`
+  1-3 select; complex op 10 sets the temporary-store address register and the first load address register at once from the pass unit's
+  result (wiki; not in Mesa). Numbering: the wiki calls the store address register "address register 0" and the three load
+  address registers 1-3 (set by complex ops 13-15, selected by `load_offset` 1-3); Mesa and the table above number the load
+  address registers 0-2. `load_offset` 0 (the store address register) was never seen. A temporary store is
+  visible to loads four instructions later, a register store three later, and a write to a load address register four later.
 
 The vertex program size in SHADER_ADDRESS/SHADER_INFO is in bytes and 16-byte instructions respectively. The offline compiler container
 (MBS1: chunks of 4-byte tag + 32-bit size; CVER for vertex, CFRA for fragment, code in DBIN) only matters for importing blob binaries.
@@ -878,15 +1090,19 @@ component; write masks 4 bits. The vec4 and scalar multiplier results feed the c
 
 Opcodes:
 
-- vec4/scalar multiplier: 0 multiply, 8 not, 9 and, 10 or, 11 xor, 12 ne, 13 gt, 14 ge, 15 eq, 16 min, 17 max, 31 mov
-  (Mesa writes the operand to arg0, while its header names arg1 as the result; unverified which the hardware uses). Opcodes 1-7 are
-  also multiplies with a power-of-two scale: Mesa's encoder maps a signed shift of -3..+3 to the opcode as shift (1-3) or shift + 8
-  (5-7), and its disassembler prints them as arg0 shifted left by the opcode value. Mesa never emits a non-zero shift, so whether the
-  scale applies to arg0 or to the product, and whether 5-7 mean right shifts, is unverified. Opcode 4 is unused.
+- vec4/scalar multiplier: 0 multiply, 8 not, 9 and, 10 or, 11 xor, 12 ne, 13 gt, 14 ge, 15 eq, 16 min, 17 max, 31 mov. Opcodes 0-7
+  are one operation: arg0 x arg1 x 2^*x*, where the opcode is *x* as a 3-bit two's-complement number (1, 2, 3 = x2, x4, x8; 5, 6,
+  7 = /8, /4, /2; 4 = /16) (limadriver wiki "Lima ISA"). This agrees with Mesa's encoder, which maps a shift of -3..+3 to 5-7 or 1-3;
+  Mesa never emits a non-zero shift and never uses 4.
 - vec4/scalar adder: 0 add, 4 fract, 8 ne, 9 gt, 10 ge, 11 eq, 12 floor, 13 ceil, 14 min, 15 max, 16 sum3 (vec4 only), 17 sum4 (vec4
-  only), 20 dFdx, 21 dFdy, 23 select (multiplier result ? arg0 : arg1), 31 mov. Mesa writes the mov operand into arg0 for both adders
-  (the scalar-adder header names arg1 as the mov operand; unverified which the hardware uses when the two differ). The scalar adder's
-  add takes the same shift encoding in opcodes 1-3/5-7 as the multiplier (Mesa encodes it the same way, always with shift 0).
+  only), 20 dFdx, 21 dFdy, 23 select (multiplier result ? arg0 : arg1), 31 mov. Opcodes 1-3 and 5-7 are scaled additions,
+  (arg0 + arg1) x 2^*x* with the same encoding as the multiplier (GX525 erratum 654867 confirms scaled additions 1, 2, 3, 5, 6, 7 in
+  both adders, and Mesa's scalar-adder encoder maps an add with a shift through the same function as the multipliers; on Mali-200 r0p4-r0p5 a result that the scaling pushes to infinity or to zero can wrap to the other, so use add then a
+  multiply where the result may be that large or small).
+- mov and the one-operand adder operations (fract, floor, ceil) take their operand from the first operand field, the one Mesa
+  calls arg0 (bits 3:0 of a vec4 field, 5:0 of a scalar field). Mesa's headers say "result = arg1" for some movs, and limadriver's
+  wiki says "arg1 (passthrough)"; the wiki numbers the operands the other way round (its "argument 1" is the low field), so all three
+  agree on the bits. Mesa, which runs on hardware, puts the operand only in that low field.
 - combiner (scalar): 0 rcp, 1 mov, 2 sqrt, 3 rsqrt, 4 exp2, 5 log2, 6 sin, 7 cos, 8 atan, 9 atan2; with `dest_vec` = `src_vec` = 1 it
   is a scalar x vec4 multiply; `dest_vec` = 0, `src_vec` = 1 is the second step of atan2.
 - output modifiers: 0 none, 1 clamp to [0, 1], 2 clamp to [0, inf), 3 round.
@@ -898,16 +1114,25 @@ Loads:
   destination register, `mask` = write mask already shifted to the destination component; `offset_vector`/`offset_scalar` = a scalar
   register added to the index (`offset_vector` = 0xF when there is none). `source_type` and `perspective`:
   - `source_type` 0: a varying; `perspective` 0 = none, 2 = divide by z, 3 = divide by w (texture coordinates).
-  - `source_type` 2, `perspective` 3: gl_FragCoord.
-  - `source_type` 2 with the coordinate perspective: cube-map coordinates from a varying (unverified how this is told apart from
-    gl_FragCoord when the perspective is 3).
-  - `source_type` 3, `perspective` 0: gl_PointCoord; `source_type` 3, `perspective` 1: gl_FrontFacing.
+  - `source_type` and `perspective` together form a 4-bit source code (`source_type` x 4 + `perspective`); with `source_type` 2
+    and 3 the low two bits are not a perspective mode but part of the code (limadriver wiki "Lima ISA", which lists the 4-bit codes;
+    Mesa's values match):
+  - 8 (`source_type` 2, 0): a varying used as cube-map coordinates. No perspective division is possible with it.
+  - 9 (2, 1): a register used as cube-map coordinates (register form).
+  - 10 (2, 2): normalise a vec3 register (register form; not used by Mesa).
+  - 11 (2, 3): gl_FragCoord.
+  - 12 (3, 0): gl_PointCoord; 13 (3, 1): gl_FrontFacing.
+  - Mesa writes the cube case as `source_type` 2 with the texture's perspective mode; for cube maps that mode is always "none", so it
+    produces code 8.
 - varying field, register form: `source_type` 1 = texture coordinates taken from register `source` (with `swizzle`, `negate`,
   `absolute`, `normalize`) and `perspective` 0/2/3 as above; `source_type` 2 with `perspective` 1 = cube-map coordinates from a
   register.
 - sampler field: sample texture `index` (+ `index_offset` register if `offset_en`; Mesa always writes `offset_en` = 0), type 0 =
   generic (2D, 3D, rectangle, external), 0x1F = cube. `lod_bias_en` = 1 adds a LOD bias read from the scalar register whose 6-bit
   index (register x 4 + component) is in `lod_bias`; `explicit_lod` = 1 makes that value an explicit LOD. `unknown_2` must be 0x39001.
+  Its lowest two bits are field bits 42 and 43, which GX525 erratum 650468 names "reset texture summation" (must be 1) and "ignore
+  texture unit output" (must be 0): together they would request a shader-driven texture prefetch, which does not work and can hang
+  the PP.
   The result appears in register 14 in a later instruction after a `sync`.
 - uniform field: `source` 0 = uniform, 3 = temporary (the fragment stack); `alignment` = 2 (Mesa always loads whole vec4s); `index` in
   vec4 units; `offset_en` = 1 adds scalar register `offset_reg` to the index. The result is register 15.
@@ -941,7 +1166,7 @@ The RSW is 64 bytes (16 words), referenced by the PLBU's RSW_VERTEX_ARRAY per dr
 | 10, 11, 15 | varying types (3 bits each, varyings 0-11, split across words) |
 | 11 | 3:0 uniform count code, 31:4 uniform-pointer address >> 4 |
 | 12 | 31:4 texture list address >> 4 |
-| 13 | 4:0 varying stride >> 3, 5 has samplers, 7 has uniforms, 9 early Z, 12 pixel kill, 27:14 sampler count, 31:28 colour output register 1 |
+| 13 | 4:0 varying stride >> 3, 5 has samplers, 7 has uniforms, 8 and 9 the two early-Z flags (early-Z test and early-Z update; Mesa sets only bit 9), 12 pixel kill, 27:14 sampler count, 31:28 colour output register 1 |
 | 14 | 12 front face is counter-clockwise, 13 dithering, 16 uniform flag (Mesa sets it with uniforms) |
 | 15 | bit 0 high bit of varying type 10, 3:1 type 11, 31:4 varying address >> 4 |
 
@@ -956,16 +1181,24 @@ Encodings:
 - Varying types: 0 vec4 fp32, 1 vec2 fp32, 2 vec4 fp16, 3 vec2 fp16, 4 vec2 snorm16, 5 vec2 unorm16, 6 vec3 lowp, 7 vec4 unorm8.
 - Uniform count code: Mesa computes it from the size *s* in bytes of the fp16 uniform block (2 bytes per float): 0 if *s* < 8;
   otherwise *c* = floor(log2(*s* / 8)), plus 1 if any of the low *c* + 3 bits of *s* are set, clamped to 0xF. The result is the
-  smallest *c* with *s* <= 8 x 2^*c*, so the code reads as log2 of the block size in 8-byte units, rounded up (meaning unverified).
+  smallest *c* with *s* <= 8 x 2^*c*, so the code reads as log2 of the block size in 8-byte units, rounded up. No source says what the
+  hardware does with the code (section 19).
 - Uniforms: the PP reads float16 uniforms. Word 11's address points to a 4-byte array holding the GPU VA of the uniform block.
 - Early Z and pixel kill must be off when the shader discards, writes depth, uses alpha test or alpha to coverage; pixel kill must also be
   off with blending, logic op or a partial colour mask.
+- Word 13 bits 8 and 9: GX525 errata 499664 and 618666 call them the early-Z test and early-Z update flags ("subword 13, bits 8 and
+  9") without saying which is which. Mesa names bit 9 "early Z" and sets only it; limadriver's wiki records bit 8 as "usually 1" and
+  bit 9 as "enable early Z" in the Arm driver's output. On Mali-200 r0p4-r0p5 a race between quads on the early-Z and late-Z paths can
+  give single-pixel depth errors; the workaround there is to clear both bits in every RSW (erratum 499664). With dirty-bit write-back
+  (section 11.9) and a pixel-kill shader, clear both too (erratum 618666).
 
 How Mesa fills the RSW for a normal draw (the values a driver needs when it has no better information):
 
 - Word 3 bit 0 ("depth test") is set only when depth testing is enabled *and* depth writes are enabled; the compare function is the
-  application's when depth testing is enabled, otherwise ALWAYS. So bit 0 behaves as a depth-write enable and the function alone
-  does the testing (inferred from Mesa's use; unverified). When the shader writes gl_FragDepth: bit 0 = 1, bit 11 = 1, bits 9:6 = the
+  application's when depth testing is enabled, otherwise ALWAYS. So in Mesa bit 0 behaves as a depth-write enable and the function
+  alone does the testing. limadriver's wiki ("Render State") recorded bit 0 as following `GL_DEPTH_TEST` in the Arm driver's output;
+  its captures used the default depth mask (writes on), which cannot tell the two readings apart. Mesa's use works on hardware, so
+  follow it; the remaining question is in section 19. When the shader writes gl_FragDepth: bit 0 = 1, bit 11 = 1, bits 9:6 = the
   register holding the depth.
 - Word 3 bit 4 (near clip off) is set when near depth clipping is disabled or the near depth is 0.0; bit 5 (far clip off) when far
   clipping is disabled or the far depth is 1.0. Word 4 holds the depth range (near/far, unorm16) that the PLBU DEPTH_RANGE commands
@@ -995,6 +1228,14 @@ Texel formats: 0x09 L8, 0x0A A8, 0x0B I8, 0x0E BGR565, 0x0F BGRA5551, 0x10 BGRA4
 RGB888, 0x16 RGBA8888, 0x17 RGBX8888, 0x20 ETC1, 0x22 L16F, 0x23 A16F, 0x24 I16F, 0x25 L16A16F, 0x26 RGBA16F, 0x2C Z24X8, 0x2F
 RGB16F, 0x32 Z24S8 for depth/stencil reload. Mesa samples RGBA8 as RGBA8888 with R/B swapped, BGRA8 as RGBA8888 unswapped, Z16 as L16,
 R8 as L8 and RG8 as L8A8 with swizzles.
+
+limadriver's wiki ("Texel Formats", a table built from the Arm driver of 2011) lists further codes that Mesa does not use, by their
+bits per texel and components: 0x00 L1, 0x01 A1, 0x02 I1, 0x03 L1A1 (2 bpp), 0x04 L4, 0x05 A4, 0x06 I4, 0x07 RGBA1111 (4 bpp), 0x08
+L4A4, 0x0C RGB332, 0x0D RGBA2222 (8 bpp), 0x18 RGBA 10.10.10.2, 0x19 RGB 11.11.10, 0x1A RGB 10.12.10 (32 bpp), 0x1B L16A16 (32 bpp),
+0x1C RGBA16 (64 bpp, unorm), 0x2E RGB16 (48 bpp, unorm). It marks 0x1D (4 bpp) and 0x1E (8 bpp) as probably paletted, lists 0x2D
+(64 bpp) and 0x32 (32 bpp) without components, and 0x3F as invalid. Its 0x15 RGB888 and 0x2C depth 24 / stencil 8 agree with Mesa. The
+component order inside a texel and the role of its "rb"/"ro" flags (Mesa's swap and reverse-order bits) are not given; check a format
+against a reference before relying on it.
 
 How Mesa fills a descriptor:
 
@@ -1040,6 +1281,51 @@ The 23 frame words are written to PP offsets 0x00-0x58; layout in [MaliUtgard.De
 
 Fragment stack: per PP, stack size x 0x400 bytes; PP *i*'s stack = base + *i* x stack size x 0x400.
 
+Register names and reset values from the vendor driver (r5p0 `common/mali_pp.c`), which relies on them: after a soft reset every frame
+and WB register holds its reset value, and the vendor driver writes only the words that differ from it.
+
+| Word | Vendor name | Reset value |
+|------|-------------|-------------|
+| 0 | Renderer List Address | 0 |
+| 1 | RSW Base Address | 0 |
+| 2 | Renderer Vertex Base | 0 |
+| 3 | Feature Enable | 0x2 (early Z on) |
+| 4 | Z Clear | 0 |
+| 5 | Stencil Clear | 0 |
+| 6-9 | ABGR Clear Value 0-3 | 0 |
+| 10 | Bounding Box Left Right | 0 |
+| 11 | Bounding Box Bottom | 0 |
+| 12 | FS Stack Address | 0 |
+| 13 | FS Stack Size and Initial Value | 0 |
+| 14, 15 | reserved (never written) | - |
+| 16 | Origin Offset X | 0 |
+| 17 | Origin Offset Y | 0 |
+| 18 | Subpixel Specifier | 0x75 |
+| 19 | Tiebreak Mode | 0 |
+| 20 | Polygon List Format | 0 |
+| 21 | Scaling | 0 |
+| 22 | Tilebuffer Configuration | 0 |
+
+Mali-200 has only words 0-19 (20 registers, up to offset 0x4C); words 20-22 exist on Mali-300 and later. limadriver's Mali-400 values
+agree with Mesa where both set a word: word 3 = 0x02 plus 0x01 for 16 bits per channel and 0x20 for on-screen (bottom-up) rendering,
+word 16 = 1, word 18 = 0x77, word 20 = (min(max shift, 2) << 28) | (shift_h << 16) | shift_w, word 21 = 0x10C without supersampling,
+word 22 = 0x8888. limadriver writes the bounding box (words 10, 11) only when the frame is not a multiple of 16 pixels, and
+names word 19 (the vendor's Tiebreak Mode) "onscreen": it writes 1 there together with word 3 bit 5 and word 17 = height - 1, and 0
+for its Mali-400 off-screen setup, where Mesa always writes 1 (limadriver `include/ioctl_registers.h`, `limare/lib/pp.c`).
+
+Mali-200 PP job (limadriver, which ran it on Mali-200 hardware): the same 20 frame words with the Mali-400 meanings (word 3 = 0x22,
+word 16 = 1, word 17 = height - 1, word 18 = 0x77, word 19 = 1) and the same three 12-word WB units; the WB layout in section
+11.9 applies unchanged.
+
+Subpixel specifier: set it to 1/16 pixel. On Mali-200 r0p4 a coarser setting lets the hierarchical rasterizer (which splits primitives
+into 8x8, 4x4 and 2x2 patches) lose all fragments of a primitive in a patch when vertices fall within 1/16 pixel of patch corners
+(GX525 erratum 499914). Every driver writes 0x77, so 0x77 is the 1/16 setting; the field's encoding (reset 0x75) is not described.
+
+Early Z: frame word 3 ("Feature Enable") bit 1 is the global early-Z enable: Mesa names it so, it is the only bit set at reset, and
+GX525 erratum 526763 names an `EARLYZ_ENABLE` bit in that register (without its position). On Mali-200 r0p4 the early-Z
+z-range estimate can be wrong when the plane equation's constant exceeds 1 in magnitude, so patches may be discarded wrongly; Arm's
+workaround is to turn early Z off there.
+
 ### 11.8 Render-target pixel formats
 
 | Code | Format | Used for (Mesa) | Swap R/B (WB flags bit 2) | Tile-buffer layout R/G/B/A |
@@ -1065,18 +1351,46 @@ it stays 8/8/8/8. The fp16 tile buffer (frame word 3 bit 0) is selected whenever
 Each of WB0-WB2 writes the tile buffer to one surface at the end of each tile. Mesa uses WB0 for the colour buffer and the next free
 unit for depth/stencil, and writes a unit only for buffers that must be stored. Registers (offset within the unit):
 
-| Offset | Name | Value |
-|--------|------|-------|
-| 0x00 | type | 0 disabled, 1 depth/stencil, 2 colour |
-| 0x04 | address | GPU VA of the level/layer |
-| 0x08 | pixel format | section 11.8 |
-| 0x0C | downsample factor | 0 (unverified) |
-| 0x10 | pixel layout | 0 linear, 2 16x16 u-interleaved tiled |
-| 0x14 | pitch | linear: stride / 8; tiled: frame width in tiles |
-| 0x18 | flags | bit 2 swap R/B |
-| 0x1C | MRT bits | MSAA: mask of samples written (0xF for 4x) |
-| 0x20 | MRT pitch | MSAA: bytes between per-sample copies |
-| 0x24-0x2C | unused | 0 |
+| Offset | Name (Mesa / vendor driver) | Value |
+|--------|-----------------------------|-------|
+| 0x00 | type / Source Select | 0 disabled, 1 depth/stencil (Z/stencil buffer), 2 colour |
+| 0x04 | address / Target Address | GPU VA of the level/layer |
+| 0x08 | pixel format / Target Pixel Format | section 11.8 |
+| 0x0C | downsample factor / Target AA Format | downsampling of the tile buffer on write-back; 0 = none (all drivers write 0) |
+| 0x10 | pixel layout / Target Layout | 0 linear, 1 interleaved, 2 interleaved blocks (Mesa's 16x16 u-interleaved tiled) |
+| 0x14 | pitch / Target Scanline Length | linear: stride / 8; layout 2: frame width in 16x16 blocks |
+| 0x18 | flags / Target Flags | bit 2 swap R/B; also holds a big-endian bit and the dirty-bit enable (positions unknown, see below) |
+| 0x1C | MRT bits / MRT Enable | MSAA: mask of samples written (0xF for 4x) |
+| 0x20 | MRT pitch / MRT Offset | MSAA: bytes between per-sample copies |
+| 0x24 | Global Test Enable | 0 (no driver uses it) |
+| 0x28 | Global Test Reference Value | 0 |
+| 0x2C | Global Test Compare Function | 0 |
+
+All twelve registers reset to 0, and the vendor driver writes a WB unit only when its source select is non-zero (r5p0
+`common/mali_pp.c`). Facts from the GX525 errata notice (Mali-200 r0p4-r0p5; the later cores are not covered by a public notice):
+
+- Target AA Format selects a downsampling factor: the errata mention none, 2x, 4x, 8x, 16x and 32x (averaging that many tile-buffer
+  samples into one output pixel; dithering is reduced at 4x and lost from 16x up, erratum 502119), but give no register encoding.
+  With downsampling, a bounding box whose height is not a multiple of the downsampled tile size hangs the unit on r0p4 (499713), and
+  WB units with different factors where one is 32x or more cannot be combined with a bounding box (719238).
+- Target Layout 1 is "interleaved" and 2 "interleaved blocks"; with layout 2 the scanline-length register counts blocks in X. Layout 2
+  makes short bursts unless the frame width is a multiple of 128 pixels (8 blocks); pad the pitch to a multiple of 8 blocks for full
+  bursts (719233). The arrangement of layout 1 is not described anywhere.
+- Target Pixel Format 3 is ARGB8888 (Mesa's B8G8R8A8); formats 4 and 5 are the one- and two-component fixed-point formats, and with
+  them the alpha component always reads as 1 (718652).
+- Target Flags has a big-endian bit whose read-back fails (476265) and a dirty-bit enable (`WBx_DIRTY_BIT_ENABLE`) that writes back
+  only pixels marked dirty. Dirty-bit write-back of the Z/stencil buffer (source select 1) is per 2x2 quad and always writes the
+  lower-left quad of each tile on r0p4 (551265); with RSW early Z and a pixel-kill shader it may write too much (618666).
+- On Mali-200 r0p4 the core can deadlock when all three units are disabled or a disabled unit is followed by an enabled one: keep
+  WB0 enabled, and WB1 enabled whenever WB2 is (481018). Mesa fills the units from WB0 upward, which satisfies this whenever at least
+  one buffer is written.
+- On Mali-200 r0p4, a linear target aligned to 64 bytes whose scanline length is not a multiple of 64 bytes can produce AXI bursts that
+  cross 4 KiB; the notice's workaround is to offset the target address by the low set bit of the scanline length (bit 3, 4 or 5,
+  depending on downsampling and pixel size) (509019).
+
+limadriver (`include/formats.h`) names further write-back pixel formats: 0x04 luminance 8, 0x05 luminance-alpha 8, 0x06 RGBA 16-bit
+per channel, 0x07 luminance 16, 0x08 luminance-alpha 16, 0x0D stencil 8, 0x0E depth 16, 0x0F depth 24 / stencil 8. They agree with
+Mesa's codes 0x04-0x08, 0x0E and 0x0F where Mesa uses them for other formats with the same channel sizes.
 
 ### 11.10 Clears and tile-buffer reload
 
@@ -1125,8 +1439,10 @@ PP handler (per PP): read `INT_STATUS`; zero = not ours. If any `MASK_ERROR` bit
 the only enabled sources) means this PP has finished; when the last PP of the job has finished, complete the job.
 
 MMU handler: read `INT_STATUS`; zero = not ours. For PAGE_FAULT read `PAGE_FAULT_ADDR` and `STATUS` (bus ID bits 10:6, write bit 5) for
-the log. (Linux decodes the bus ID and the write flag from the `INT_STATUS` value instead of `STATUS`; the register definitions place
-those fields in `STATUS`, so reading `STATUS` is the consistent choice, unverified on hardware.) Write 0 to `INT_MASK` (no more interrupts
+the log. Linux decodes the bus ID and the write flag from the `INT_STATUS` value instead, which only holds bits 1:0; the vendor driver
+reads them from `STATUS` ((`STATUS` >> 6) & 0x1F and `STATUS` bit 5, r5p0 `common/mali_mmu.c`), as the register map says, so read
+`STATUS`. The vendor driver detects its MMU interrupt from `INT_RAWSTAT` != 0 and masks all MMU interrupts in the handler's first
+half. Write 0 to `INT_MASK` (no more interrupts
 until the MMU is reset), write the status to `INT_CLEAR`, and fail the job running on that pipe. A faulting MMU stays stalled with
 PAGE_FAULT_ACTIVE set until it is reset (section 15.3).
 
@@ -1157,8 +1473,8 @@ Each job has a timeout (Linux default 10 000 ms). On timeout or fatal error:
 5. For each MMU of the pipe in the page-fault state (`STATUS` bit 1): `INT_MASK` = 0; write 0xCAFEBABE to `DTE_ADDR`; `COMMAND` =
    HARD_RESET; busy-poll until `DTE_ADDR` reads 0; `INT_MASK` = 3; `DTE_ADDR` = the empty page directory; `COMMAND` = ENABLE_PAGING
    and busy-poll `STATUS` bit 0. On Mali-450 Linux does this for the PP MMUs only once, through the PPMMU broadcast region (it reads
-   `STATUS` from the broadcast region and writes the sequence there); what a read of the broadcast `STATUS` returns is unverified, so a
-   new driver should test and reset each PP MMU through its own registers.
+   `STATUS` from the broadcast region and writes the sequence there); how a broadcast read combines the MMUs' values is not documented
+   (section 6), so a new driver should test and reset each PP MMU through its own registers, as the vendor driver does.
 6. Forget the pipe's current address space (the next job switches all MMUs again, section 9.3).
 7. Resubmit the queued jobs; a job that hangs more than a limit (Linux parameter, default 0 resubmissions) is dropped with an error.
 
@@ -1167,6 +1483,21 @@ rather than the BCAST base (0x13000), so they land on PP frame words 0 and 1 of 
 values. The intended effect, and the one to implement, is the BCAST writes described above.
 
 The GP/PP `FORCE_HANG` command bits are not used by Linux.
+
+The vendor driver recovers a group whose MMU faulted more gently (r5p0 `common/mali_group.c`, `mali_mmu.c`):
+
+1. Stop the bus of the GP or PP (`CMD`/`CTRL` STOP_BUS).
+2. Point the faulting MMU at the *fault-flush page directory* (stall first if possible; a faulting MMU cannot stall). That directory
+   has every one of its 1024 entries pointing at one page table, and every entry of that table pointing at one zeroed data page with
+   flags PRESENT | READ | WRITE (0x7), so every address resolves.
+3. `COMMAND` = PAGE_FAULT_DONE (5), so the faulting master's outstanding accesses complete against the dummy page.
+4. Wait for the bus stop and hard reset the core (section 7.5). For a Mali-450 PP group the BCAST is disabled while each PP is reset
+   individually, then re-enabled.
+5. Reset the MMU (section 7.6), then continue as in steps 6-7 above.
+
+Linux skips steps 1-3 and resets directly. Arm's own driver r1p0 could leave a core unusable until reboot when a core was reset
+while its MMU was still in the page-fault state (DX920 erratum 725065, fixed in r1p1); the sequence above is how the later vendor
+driver handles that case.
 
 ### 15.4 Thermal
 
@@ -1182,20 +1513,27 @@ No on-GPU sensor; the GPU node can be a cooling device (`#cooling-cells`) that l
 | Mali-400 / Mali-450 PLB size | `max_blocks` 512 on Mali-400, 4096 on Mali-450, but 2048 on the Allwinner H5 (Mali-450) (Mesa's per-SoC choice, overridable). |
 | PLB block dimensions | block_w and block_h must not exceed 255 (BLOCK_STRIDE is 8 bits). |
 | Wide lines | Mesa widens the PLBU viewport by half the line width for line lists (section 10.4). |
-| MMU hard reset | Linux issues HARD_RESET twice; detect the end by `DTE_ADDR` reading 0. |
+| MMU hard reset | Linux issues HARD_RESET twice, the vendor driver once after writing 0xCAFEBABE to `DTE_ADDR`; detect the end by `DTE_ADDR` reading 0. |
 | GP/PP hard reset | Completion is detected by the counter-limit register accepting writes again (0xC01A0000 read back), not by a status bit. |
 | PP soft reset | Wait for RENDERING_ACTIVE clear and RAWSTAT == RESET_COMPLETED exactly. |
-| Origin Y | Mesa writes 2 x height and notes the correct value is related to MSAA and differed between vendor releases r4p0 and r7p0 (unverified). |
+| Origin Y | Mesa writes 2 x height (stored 2 x height - 1) and notes that the right value depends on MSAA and changed between vendor releases r4p0 and r7p0. limadriver (Arm driver of 2011) stored height - 1 for on-screen rendering (frame word 3 bit 5 set) and 1 otherwise. Both work with their own flip settings; the register's exact meaning is open (section 19). |
 | GL_CLAMP / mirror clamp with nearest | Program clamp-to-edge variants. |
 | Nearest minification | Add 0.5 to the LOD bias; but when both filters are nearest, the mip filter field is 0 and min LOD != max LOD, add -1/16 instead (section 11.6). |
 | GP/PP hard reset bus stop | If the bus does not stop within 100 us Linux gives up the hard reset (section 7.5). |
 | Mali-450 BCAST in recovery | Linux writes the BCAST reset/mask values to the PP broadcast base by mistake (section 15.3); write them to BCAST. |
 | Mali-450 PP soft reset | After a job it is issued once through the PP broadcast region and waited for on each PP (section 7.5). |
 | Imported render targets | Linear stride at least the stride of the 16-aligned width; tiled stride exactly that (Mesa's import check). |
-| B5G5R5A1 tile-buffer layout | Mesa programs 5/6/5/8 like B5G6R5 (copied as is; unverified). |
+| B5G5R5A1 tile-buffer layout | Mesa programs 5/6/5/8 like B5G6R5; no other source shows a value for this format (section 19). |
 | Imported buffers | Offset must be 64-byte aligned for anything sampled or rendered; linear stride a multiple of 8. |
 | Mali-450 VA space | Ends at 0xFFF00000 (DLBU page above). |
 | Physical addresses | 32-bit only; allocate GPU memory (and page tables) below 4 GiB. |
+| Mali-400 r0p0/r0p1 points after degenerate triangles | Points drawn after a draw with zero-area triangles can disappear (hardware issue 711869, described in DX920 erratum 716303, whose workaround is a full-screen transparent quad between the two draws). On Mali-200 the same defect covers points and lines: a zero-area flag is not reset for them (GX525 erratum 719236; workaround: before each point or line draw, a full-screen quad with depth function NEVER, shader length 0 and early Z on, or snapping triangle vertices to the rasterizer's grid in the vertex shader). |
+| Mali-400 r0p0/r0p1 last attribute stream | The last attribute stream the GP reads can be corrupted when its data cross a 16-byte boundary (hardware issue 725058, DX920 erratum 724627): use vec4 streams instead of vec3 and default strides. On Mali-200, a vertex input stream whose data cross a 128-bit boundary (3-component and packed streams) can corrupt another stream; use unpacked 1-, 2- or 4-component streams (GX525 defect 475765, quoted by GX920 erratum 589867). |
+| Mali-200 r0p4-r0p5 GP write ordering | The GP does not wait for write responses, so data it stores and reads back soon after (vertices for an indexed draw, PLBU state, the pointer array) can be stale; Arm's workaround adds dummy writes (GX525 erratum 716163, section 10.4). |
+| Mali-200 r0p4 alignment | Keep the PLB pointer array 64-byte aligned and every GP input aligned to its burst size (GX525 erratum 475814). |
+| Performance counter limit | Turn a counter that hit its limit off in two writes (limit enable first), or the bus hangs (GX525 erratum 548681). |
+| Mali-200 PP counters 28 and 46 | On r0p4-r0p5 counter event 28 counts polygon-list items instead of stall cycles and event 46 misses events (GX525 erratum 719237). |
+| PLBU viewport and screen size | No reset value: program them before the first draw (GX525 erratum 559615). |
 
 ## 17. Kernel-to-user interface
 
@@ -1245,33 +1583,101 @@ GPU VA), 2 process name, 3 process ID; size; data}.
 9. Fault and hang recovery: submit a job touching an unmapped address and a job that never ends; verify the recovery sequence of
    section 15.3 and that the next job runs.
 10. Runtime PM and frequency scaling: suspend/resume while idle; verify jobs after resume.
+11. Performance counters (optional): select GP event 0x0A (vertices processed) and PP event 0x18 (polygon count) from
+    [MaliUtgard.Counters.md](MaliUtgard.Counters.md) for the first-triangle job. Test: the GP count is 3 and the PP count is
+    non-zero, and turning the counters off in two writes leaves the bus usable.
 
 ## 19. Open gaps
 
-- Nothing here was checked on hardware.
-- Mali-200 and Mali-300: only their version IDs are known; no register differences are documented.
-- BCAST `BROADCAST_MASK` bits 31:16 (Linux writes the present-PP mask there at initialisation): meaning unverified. Reads from the
-  broadcast regions: unverified.
-- DLBU: meaning of `START_TILE_POS` as Mesa encodes it, of bit 0 in `MASTER_TLLIST_PHYS_ADDR`, and the contents of the DLBU working page.
-- PP tile-list opcodes (0xB8, 0xE0, 0xB0, 0xBC) and the polygon-list format the PLBU writes into PLB blocks and the tile heap: only the
-  values Mesa emits are known.
-- PLBU and VS commands named UNKNOWN1/UNKNOWN2, the semaphore command operands, PLBU primitive mode 0xF, 4-byte index encoding, and
-  the exact meaning of PRIMITIVE_SETUP bit 12.
-- GP: branch target encoding (`branch_target_lo`), temporary store/load addressing, source codes 8-11, `unknown_1` values other than
-  12 and 13, store source 5.
-- PP: registers $6-$11 (Mesa never allocates them), the precision of registers, framebuffer-read details, `unknown` fields of every
-  instruction field, the uniform count code in RSW word 11, RSW word 2 bits 27:24, word 14 bit 16.
-- MMU `ZAP_ONE_LINE` and `PAGE_FAULT_DONE` (Linux never resumes a faulting MMU; it resets it), L2 `CLEAR_PAGE`, GP/PP write-bound
-  registers, performance-counter event numbers, `PERFMON_*` registers, GP `HANG` interrupt.
-- WB `downsample_factor`, flags bits other than 2.
-- The fp16 tile-buffer clear colour is packed as unorm16 by Mesa; whether the hardware reads it as float16 is unverified.
-- PP multiplier/scalar-adder opcodes 1-7 (power-of-two scale): never emitted by Mesa; which operand is scaled and the sign of 5-7.
-- PP mov opcodes (multipliers and scalar adder): Mesa puts the operand in arg0 while its header names arg1.
-- PP varying field: how cube-map coordinates from a varying (`source_type` 2) are told apart from gl_FragCoord when perspective is 3.
-- PLBU ARRAY_ADDRESS: the effect of the extra bit 0 that Mesa always sets in the block count.
-- RSW word 3 bit 0: Mesa's use suggests it is a depth-write enable rather than a test enable.
-- Reads of `STATUS` through the PPMMU broadcast region (Linux relies on them during recovery); and whether the MMU bus ID / write flag
-  are in `STATUS` (as the register map says) or in `INT_STATUS` (as Linux decodes them).
-- Why Mesa widens the viewport for wide lines.
-- How a combined interrupt (`combined`, DB8500) is demultiplexed.
-- Reset values of all registers.
+"Searched" below always includes Mesa, Linux, the Arm vendor driver r5p0-01rel0, the Arm errata notices GX525, DX920, GX920, GX921
+and GX910, gator's Mali-4xx event file, and limadriver's code and archived wiki (section 2); only additional places are named.
+Nothing in this document was checked on hardware.
+
+Every gap below is in exactly one of three groups: no public source answers it; it is internal to the hardware and a driver works
+without it; or a source documents it but only a run on hardware can confirm it. No gap is left to another document.
+
+### No public source
+
+- **Mali-200 programming.** Known differences are listed in section 1.1, and limadriver's Mali-200 GP and PP jobs
+  (sections 10.3, 10.4, 11.7) give the VS common block and the PP frame/WB usage; the rest (L2 cache presence, MMU, the unit
+  offsets, PLBU commands other than ARRAY_ADDRESS, the unit of the common-block size field) is in no available source, because the
+  vendor driver rejects the chip and limadriver used the Arm kernel driver of the day for everything below the job level. Settling it
+  needs a Mali-200 board and the experiments of section 18 run on it.
+- **Mali-470 GP product ID.** The vendor driver lists GP IDs only up to Mali-450 (0x0D07). Read GP `VERSION` on a Mali-470.
+- **Mali-450 DMA unit (0x12000).** Only its address and 0x100-byte size are known. Dump its registers on a Mali-450 to start.
+- **PLBU and VS commands without names.** UNKNOWN1 (0x1000010A), UNKNOWN2 (0x1000010B with 0x200; VS 0x60000000 and 0x10000041 with
+  3), the operand bits of the semaphore commands, primitive mode 0xF, the width of the index-size field of PRIMITIVE_SETUP, and VS
+  CONTINUE. Experiment: vary each value in a known-good stream and watch for VS_INVALID_CMD / PLB_INVALID_CMD and rendering changes.
+- **GP instruction details.** Source codes 8-11 (the wiki saw 8 used like 21 in an Arm workaround shader), store source 5, accumulator
+  op 3, `unknown_1` values other than 12 and 13, and complex op 10 (two address registers at once; wiki only). Experiment: GP-only
+  jobs that store each candidate to a varying, compared with a CPU model.
+- **PP instruction details.** Registers $6-$11 (Mesa never allocates them), register precision (fp16 or fp32 per register), the
+  `unknown` fields of the instruction fields, multiplier opcode 4 (by the wiki's rule x/16; never emitted), framebuffer-read details,
+  and the "normalise" varying source (code 10). Experiment: single-instruction fragment shaders writing the result as colour into an
+  RGBA16F target.
+- **RSW fields.** The meaning of the uniform count code (word 11 bits 3:0; Mesa's formula works), word 2 bits 27:24 (Mesa 0xC,
+  the wiki saw the same in the Arm driver's output), word 14 bits 11:0 and bit 16, word 13 bits 6, 10-11 and 13, word 12 bits 3:0.
+- **WB unit encodings.** The register encoding of the Target AA Format factors, the bit positions of the big-endian and dirty-bit
+  flags, the arrangement of layout 1 ("interleaved"), and what the three "global test" registers test. The GX525 notice names these
+  but gives no encodings; the Mali-200/400 TRMs (ARM DDI0415A and the Mali-200 TRM) that would are not public.
+- **PP `WATCHDOG_TIMEOUT` register and the GP HANG source.** The PP watchdog register is named by GX525 errata 564465 and 650468;
+  its offset and reset value are in no available source, and nothing says what raises the GP's HANG (bit 5). Experiment: look for a
+  register that reads back writes among the PP offsets 0x1000-0x10F0 that no source names, confirm it by lowering it until a long job
+  raises HANG (bit 2), and do the same on the GP (unnamed offsets 0x18, 0x1C, 0x38, 0x58-0x64, 0x70-0x7C, 0x88-0x90).
+- **Write-bound registers and the counter limit-enable bit.** The layout of `WRITE_BOUND_LOW`/`WRITE_BOUNDARY_LOW`, the matching upper
+  bound, and the position of the limit-enable bit named in GX525 erratum 548681.
+- **PP heat map.** The record format written to `PERFMON_BASE` (section 5.2). Experiment: enable it on a frame with a known tile
+  workload and dump the buffer.
+- **L2 slave ports.** Which GPU unit is on which L2 slave port for the port-specific counter events
+  ([MaliUtgard.Counters.md](MaliUtgard.Counters.md)). Experiment: count reads per slave port while only the GP or only one PP runs.
+- **Subpixel specifier encoding.** 0x77 means 1/16 pixel and 0x75 is the reset value; the field layout is undocumented.
+
+### Hardware internals a driver does not need
+
+A driver programs only the values described in sections 5-11 and never reads or writes these; Mesa and Linux run without them.
+
+- **DLBU internals.** The contents of the working page, how the PPs are split between the two tile groups of `START_TILE_POS`, and
+  the order each group walks. Experiment: run a DLBU job with one PP enabled, then two, with a per-tile counter in the shader
+  (fragment-stack writes or a per-PP render target), and record which PP rendered which tile.
+- **Polygon-list format.** (A driver writes only the four tile-stream words of section 10.7, which are known.) The commands the PLBU writes into PLB blocks and the tile heap, and the PP list command set beyond the four
+  words of section 10.7 (their names are inferred). Experiment: dump the PLB after a GP job with one triangle, then vary one input
+  (position, RSW, primitive type) at a time.
+- **Reset values of registers outside the PP frame and WB units.** Known only for the PP frame and WB registers (section 11.7) and the
+  PLBU viewport and screen size (none). Read every register after a hard reset on hardware.
+
+### Needs a hardware test
+
+These are documented by a source, but the sources disagree, rely on undocumented behaviour, or describe a capability without its
+encoding; only a run on hardware settles them.
+
+- **fp16 tile-buffer clear colour.** Mesa packs it as unorm16; whether the hardware reads float16 there. Experiment: clear an RGBA16F
+  target to 0.5 written both ways and read the result.
+- **B5G5R5A1 tile-buffer layout.** Mesa's 5/6/5/8; no other source. Experiment: render a gradient into a B5G5R5A1 target with
+  5/5/5/1 and 5/6/5/8 and compare dithering and alpha.
+- **Why Mesa widens the viewport for wide lines.** No source explains it. Experiment: draw wide lines touching the viewport edge with
+  and without the widening.
+- **Reads through the broadcast regions.** The vendor driver reads PP `INT_RAWSTAT`, `INT_STATUS`, `STATUS` and PPMMU `STATUS` through
+  the broadcast regions, and Linux reads PPMMU `STATUS` there. Test: on a Mali-450 with BROADCAST_MASK selecting two PPs, put one PP
+  in a known state (soft reset pending, or an MMU stalled) and the other idle, and compare the broadcast read with the two direct
+  reads (OR, AND or one unit).
+- **`ZAP_ONE_LINE` operand.** The vendor driver describes it as invalidating one page and writes the page-directory index
+  (VA >> 22) & 0x3FF. Test: map page A, access it, remap it to page B without ZAP_CACHE, write the candidate value (PDE index, page
+  address, page number) and check which one makes the GPU see page B.
+- **`PAGE_FAULT_DONE` semantics.** Whether the faulting access is replayed against the new `DTE_ADDR` or dropped. Test: fault on an
+  unmapped page, map it, write PAGE_FAULT_DONE and see whether the job completes correctly.
+- **RSW word 13 bits 8 and 9.** GX525 errata 499664/618666 say they are the early-Z test and early-Z update flags, not which is which.
+  Test: draw an occluded and then an occluding quad with each bit alone and observe depth-buffer contents.
+- **RSW word 3 bit 0.** Mesa uses it as a depth-write enable; limadriver's wiki records it as the depth-test enable. Test: depth test
+  on with depth writes off and bit 0 set and clear; check whether the depth buffer changes and whether fragments are rejected.
+- **Origin Y (frame word 17).** Mesa writes 2 x height with its flip bits in word 21; limadriver wrote height - 1 with word 3 bit 5.
+  Test: render an asymmetric image with each combination, with and without MSAA, and compare orientation and gl_FragCoord.y.
+- **PLBU store and flush commands.** limadriver recorded 0xA0000103-0xA0000108 and 0xD0000000 from the Arm driver; GX525 errata
+  716163 and 526764 confirm that the PLBU stores and reloads state and flushes the pointer array. Test: issue 0xA0000103 with a buffer
+  address and check that the current heap pointer appears there; issue 0xD0000000 and check the PLB pointer array in memory.
+- **PLBU semaphores.** Operand values come from Mesa and limadriver alike; their encoding (count, increment, wait) is not given.
+  Test: run VS and PLBU lists with deliberately unbalanced semaphores and watch SEMAPHORE_UNDERFLOW / OVERFLOW and the SEM_IRQ bits.
+- **PRIMITIVE_SETUP bits 11:8.** limadriver reads them as the PLB block size (0x80 << n), Mesa ORs the index size << 9 into
+  them (section 10.4). Test: with 512-byte blocks, draw the same indexed triangles with 1-, 2- and 4-byte indices and check the
+  rendered result and the PLB contents; then change bits 9-11 on a non-indexed draw and look for a change in block usage.
+- **WB downsampling.** The factors exist (GX525 errata 499713, 502119, 719238) but not their codes. Test: Target AA Format values 1-7
+  with a gradient scene, measuring the output size and averaging.

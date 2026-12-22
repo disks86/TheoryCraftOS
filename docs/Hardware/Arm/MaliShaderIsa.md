@@ -73,7 +73,19 @@ memory. Multi-byte words are stored little-endian.
 | 5th Gen | v12 | G720 (12.8.0) | Valhall |
 | 5th Gen | v13 | G725, G925 (13.8.0) | Valhall |
 | 5th Gen | v14 | Mali G1-Ultra (14.8.0), G1-Premium (14.8.1), G1-Pro (14.8.3) | Valhall |
-| (unnamed) | v15 | chip names not given in the sources (unverified) | v15 encoding (9-bit sources, 128 registers) |
+| Mali G2 | v15 | G2-Ultra (product major 0), G2-Premium (1), G2-Pro (3); architecture minors 8 and 14 exist [L] [F] | v15 encoding (9-bit sources, 128 registers) |
+
+[L]: the v15 product names come from the kernel patch "drm/panthor: Add Mali v15 hardware support" (RFC PATCH
+07/18, linux-kernel mailing list, June 2026, not merged into the 7.4-rc7 tree this document was checked against), which
+maps (arch major 15, product major 0/1/3) to Mali-G2-Ultra/-Premium/-Pro and declares the firmware file under
+`arm/mali/arch15.8/`. Mainline Linux 7.4-rc7 and Mesa's model table stop at v14 (G1). Arm's product announcement for
+the G2 series describes up to twice as many registers per warp, which matches the move from 64 to 128 registers per
+thread (Arm newsroom, "Arm Mali G2-Ultra NX" blog).
+
+[F]: the linux-firmware tree ships command stream firmware for two v15 architecture minors, `arm/mali/arch15.8/` and
+`arm/mali/arch15.14/` (its `WHENCE` file lists both). Mainline panthor builds the firmware directory name from the
+GPU_ID architecture major and minor (`panthor_fw.c`), so v15 parts with architecture minor 8 and minor 14 exist. Which
+G2 product has which minor is not stated anywhere (Open gaps); the minor does not change the instruction set.
 
 The triple `a.b.c` is architecture major, architecture minor, product major. The instruction set is chosen by
 architecture major alone, except where a section names a minor version.
@@ -112,12 +124,41 @@ Written from Mesa at commit 3a97c266 (27.0.0-devel). All files are under `src/pa
   `pan_nir_lower_fs_inputs.c`, `lib/pan_shader.h`, `model/pan_model.c`, `model/pan_model.h`, and
   `docs/drivers/panfrost/varyings.rst`.
 
+Second pass (closing the open gaps), also in Mesa:
+
+- Kraid, the Rust back end: `compiler/kraid/hw_tests.rs` (tests that run raw instructions on real GPUs and state the
+  expected hardware result, including known hardware bugs), `model.rs` (FAU rules per architecture, preload registers,
+  register counts), `legalize.rs` (FAU legalisation), `ra.rs` (register ranges per architecture), `encode_v9.rs`.
+- Arm's descriptions compared field by field: `kraid/isa-v9-v14.xml` against `kraid/isa-v15.xml` (fixed source values,
+  the `dest_width_m` enumeration, NOP and ADR encodings).
+- Valhall assembler `compiler/bifrost/valhall/asm.py` and packer `va_pack.c` (destination placeholder).
+- Descriptor layouts `genxml/v6.xml`, `v7.xml`, `v9.xml`, `v14.xml`, `v15.xml` (preload bits, register allocation,
+  blend shader pointers, shader program descriptor).
+- `vulkan/panvk_vX_shader.c`, `panvk_vX_blend.c`, `panvk_vX_physical_device.c`, `lib/pan_props.c`, `lib/pan_shader.h`
+  (code alignment, v15 register count and preload use, subgroup size).
+- Midgard: `midgard_compile.c` (`embedded_to_inline_constant`), `midgard_emit.c` (extended branch condition),
+  `disassemble.c` (8-bit swizzle model). Bifrost: `bifrost/bi_opt_message_preload.c`, `bifrost_compile.c`,
+  `bifrost/ISA.xml` (DOORBELL, EUREKA), `ci/` (the boards Mesa's conformance CI runs on).
+
+Outside Mesa and Linux (cited where used):
+
+- [L] The RFC patch "drm/panthor: Add Mali v15 hardware support" (linux-kernel mailing list, June 2026): v15 product
+  IDs and names.
+- [N] Arm newsroom, "Arm Mali G2-Ultra NX" announcement: registers per warp doubled in the G2 execution engine.
+- [F] linux-firmware, `WHENCE` and the `arm/mali/arch15.8`, `arm/mali/arch15.14` directories (names only; the images
+  were not examined): the v15 architecture minors that exist. Linux `drivers/gpu/drm/panthor/panthor_fw.c` for the
+  directory naming rule.
+- Searched without result: Arm's public documents (the "Valhall shader core" overview, document 102203, has no ISA
+  detail), the Rockchip vendor kernel's Mali kbase drivers (`rockchip-linux/drivers/gpu/arm/{midgard,bifrost,valhall}`:
+  GPU IDs and hardware issue lists up to v13, no shader encoding), and the other reference trees (no Mali shader code).
+
 The Linux tree at 21eda3ea (7.4-rc7) contains no shader-ISA material: the kernel drivers (panfrost for job manager GPUs,
 panthor for command stream GPUs) only load buffers and submit jobs that point at shader code. Their interfaces are in the
 per-family documents.
 
-Facts are stated in this document's own words; no code or comments were copied. Where only one source supports a
-fact, or a fact is inferred, it is marked "(unverified)" and listed under Open gaps.
+Facts are stated in this document's own words; no code or comments were copied. What no source settles is named in
+place and listed under Open gaps; behaviour that a source documents but only hardware can confirm is listed under
+"Needs a hardware test" at the end of Open gaps.
 
 ## 3. Hardware overview
 
@@ -129,7 +170,7 @@ access uniforms", on Bifrost and later), arithmetic units, and message-based uni
 | Property | Midgard (v4, v5) | Bifrost (v6, v7) | Valhall (v9 to v14) | v15 |
 |---|---|---|---|---|
 | Issue model | VLIW bundles of up to 5 ALU ops + branch, or 2 load/store ops, or 1 texture op | Clauses of 1 to 8 tuples; each tuple is one FMA and one ADD op | One 64-bit instruction at a time | One 64-bit instruction at a time |
-| Threads in lockstep (warp) | 1 (each thread independent, vector ALUs) | 4 (v6), 8 (v7) | 16 | 16 (unverified) |
+| Threads in lockstep (warp) | 1 (each thread independent, vector ALUs) | 4 (v6), 8 (v7) | 16 | 16 (Mesa's subgroup size for every architecture from v9 on, v15 included; hardware test pending) |
 | Registers per thread | 16 work registers r0 to r15 (fewer when uniforms are mapped), 128-bit each | 64 x 32-bit (32 in half-register mode) | 64 x 32-bit (32 in half mode) | 16 to 128 x 32-bit, in steps of 16 |
 | Vector width | 128-bit registers, 8/16/32/64-bit lanes | scalar 32-bit lanes, v2i16/v4i8 SIMD within a register | as Bifrost | as Bifrost |
 | Constants in code | 128-bit constant quadword per ALU bundle, inline 16-bit immediates | up to 6 x 64-bit embedded constants per clause | 32 small constants in the source field, FAU, constant pool | as Valhall |
@@ -158,8 +199,22 @@ Placement rules that the compiler and driver must keep:
   program empty (size 0).
 - **Valhall and v15**: append at least 16 zero bytes and round the program up to 128 bytes (Mesa's practice; 128 bytes is
   the preferred alignment for instruction fetch). A program of only zeros is invalid and raises an encoding fault, so an
-  empty program must stay empty rather than be padded. The shader start address alignment required by the hardware is
-  not stated in the sources; Mesa allocates programs at 128-byte alignment (unverified as a hardware requirement).
+  empty program must stay empty rather than be padded.
+- **Start address alignment** (Bifrost, Valhall, v15). What the descriptors and the ISA fix:
+  - every Valhall instruction is 8 bytes and branch offsets count instructions, so an entry point is at least 8-byte
+    aligned. The shader program descriptor's `Binary` field is a full 64-bit address with no low bits dropped, so the
+    descriptor itself does not impose more;
+  - a blend shader's entry point is stored in the blend descriptor as a 28-bit field holding address bits 31:4, so blend
+    shaders must be 16-byte aligned and must lie in the same 4 GiB region as the fragment shaders that call them (the
+    descriptor has no room for the high 32 bits);
+  - the Bifrost blend return address is stored as address bits 31:3 (29 bits), so the return point in the fragment
+    shader is 8-byte aligned and also in the same 4 GiB region;
+  - Valhall programs that use the constant pool (section 9.8) reach it as PC plus a 32-bit offset, so a program must not
+    cross a 4 GiB boundary (the Vulkan driver checks this).
+
+  Mesa places every program at 128-byte alignment. Whether the instruction fetch unit needs more than the 8 (16 for
+  blend shaders) bytes above is not stated by any source; align to 128 bytes, which is what every tested driver does
+  (Needs a hardware test, section 19).
 - **Bit 63 of an address** (Valhall): an address with bit 63 set is treated as out of bounds; loads return zero and
   stores are dropped. Compilers use this for robust buffer access.
 
@@ -201,8 +256,13 @@ to r3.
 - **Register allocation modes** (renderer/shader state): a shader either uses all 64 registers or only 32. In 32-register
   mode it may use r0 to r15 and r48 to r63; r16 to r47 are not available. More threads fit in the core in 32-register
   mode (twice as many). v7 and later select "32 per thread" or "64 per thread" in the shader descriptor; a shader that
-  touches any of r16 to r47 must declare 64. Mesa never uses the 32-register mode on v6 (whether v6 hardware has it is
-  unverified). Blend shaders are limited to r0 to r15.
+  touches any of r16 to r47 must declare 64. v6 has no such field: the v6 renderer state's properties word defines no
+  bits 12 to 15 (on v7 they are the primary and secondary shader register allocation), so a v6 driver cannot ask for the
+  32-register mode and every v6 shader runs with 64 registers. Blend shaders are limited to r0 to r15.
+- **Register granularity on v15**: the register count is a multiple of 16 from 16 to 128 and the 32-register hole of
+  v9 to v14 is gone (r0 up to the count are usable). The number of resident threads per core is the core's register
+  file size divided by the rounded register count, then rounded down to the GPU's "active thread granularity" (a new
+  value the v15 kernel interface reports), and at most the core's maximum thread count; before v15 no rounding applies.
 - **Preloaded registers** live at the top (section 11.1) and are why the r48 to r63 range survives in 32-register mode.
 - **Temporaries** (Bifrost only): T is the result of the FMA half of the current tuple read by the ADD half; T0 and T1 are
   the FMA and ADD results of the previous tuple in the same clause. They are not registers and do not survive the clause.
@@ -287,7 +347,7 @@ Layout, from the start of the bundle:
    | 25 | VLUT |
    | 26 | compact branch (16-bit body) |
    | 27 | extended branch (48-bit body) |
-   | 16, 18, 20, 22, 24 | unknown, written as zero (unverified) |
+   | 16, 18, 20, 22, 24 | meaning unknown; always zero in compiled code, and Mesa's disassembler reports a set bit as unknown. Write zero (Open gaps) |
    | 8 to 15, 28 to 31 | zero |
 
 2. **Register words**: one 16-bit register word per enabled ALU unit (not for branches), in unit order VMUL, SADD,
@@ -345,7 +405,14 @@ How the swizzle and expand mode work together:
   a 16-bit operation reading 8-bit data likewise.
 - **64-bit mode**: each 64-bit lane uses two selectors that must name a pair, (x, y) for 64-bit lane 0 or (z, w) for lane
   1. A 64-bit operation reading 32-bit data uses `expand_low` for lanes x, y or `expand_high` for z, w.
-- 8-bit lane swizzles are not fully understood (unverified).
+- **8-bit mode** (16 lanes): Mesa's compiler never emits it (it computes 8-bit values in 16-bit mode), so the only
+  description is the disassembler's model: each 2-bit selector picks a pair of adjacent bytes (selector value c names
+  lanes 2c and 2c + 1) within one 8-lane half, the four selectors fill one half of the result, and the expand mode
+  chooses which source half each result half reads: passthrough low result half from source lanes 0 to 7 and high half
+  from 8 to 15; `rep_low` both from 0 to 7; `rep_high` both from 8 to 15; `swap` low from 8 to 15 and high from 0 to 7.
+  The widening modes (`expand_*`) would mean reading 4-bit source data, which no lane size provides; the disassembler
+  gives them no separate meaning in 8-bit mode, so do not use them there. An encoder should stay in 16-bit mode as Mesa
+  does (Needs a hardware test, section 19).
 
 Output modifiers: float operations: 0 none, 1 clamp to [0, +inf), 2 clamp to [-1, 1], 3 clamp to [0, 1] (saturate).
 Integer operations: 0 signed saturate, 1 unsigned saturate, 2 keep the low half (wrap), 3 keep the high half.
@@ -358,7 +425,11 @@ Inline immediate (when src2_imm is set): the 16-bit immediate is spread over `sr
 `f = src2 >> 2` (the 11 bits above the modifier), the immediate is `(src2_reg << 11) | ((f & 7) << 8) | (f >> 3)`. To encode
 an immediate `imm`: `src2_reg = imm >> 11`, `src2 = (((imm >> 8) & 7) | ((imm & 0xFF) << 3)) << 2`. The immediate is
 16 bits; float operations read it as binary16 (widened as the operation requires), integer operations as a 16-bit
-integer, sign- or zero-extended (unverified for 8-bit and 64-bit modes).
+integer sign-extended to the lane width. Mesa only inlines a constant in 16-bit and 32-bit modes: in 32-bit integer
+operations only when the 32-bit value equals the sign extension of its low 16 bits, in 32-bit float operations only when
+the value converts to binary16 and back exactly, and only when every lane the write mask enables reads the same value
+(the immediate is a scalar replicated to all lanes). For 8-bit and 64-bit operations use the bundle's embedded constants:
+no driver emits an inline immediate there, and how the hardware would extend it is unknown (Needs a hardware test).
 
 ### 7.4 Scalar ALU body (32 bits)
 
@@ -393,8 +464,13 @@ Call modes (2 bits): 1 default (jump), 2 call, 3 return.
 
 - Offsets count quadwords from the start of the next bundle.
 - dest_tag is the tag of the target bundle.
-- The extended form's 16-bit cond is a lookup table indexed by four condition bits taken from r31 (r31.w and r31.x
-  components, as used by Mesa); for a single 2-bit condition write it 8 times. The exact index order is (unverified).
+- The 2-bit condition is itself a truth table of one input bit (the condition in r31): bit 0 of the value is the
+  result when the condition is false, bit 1 when it is true, so 0 never branches (the writeout encoding), 1 branches on
+  false, 2 on true, 3 always. The extended form's 16-bit `cond` is the same idea with four input bits taken from r31
+  (two from r31.w and two from r31.x): bit i of `cond` is the branch decision for input combination i. The ordinary
+  scalar condition (the one Mesa writes to r31.w) is input bit 0, so a branch on that single condition writes its 2-bit
+  value 8 times (`cond = v * 0x5555`); this is the only form any driver emits. Which r31 bits are inputs 1 to 3 is not
+  known (Open gaps).
 - Unconditional extended branches are unreliable on some chips; emit a conditional extended branch with condition
   "always" instead.
 - **Discard**: op 4 with offset 2 and dest_tag 0 (fixed values).
@@ -453,9 +529,9 @@ on the operation class:
   signed_offset bit 0 set, the sample index comes from a register. On v4 use LD_SPECIAL instead (section 11.2).
 - **LD_SPECIAL selectors used by Mesa** (index_reg 7, selector in signed_offset bits 17:9): 1 tile buffer colour,
   converted (LD_SPECIAL_32F/16F); 16 tile buffer raw data (LD_SPECIAL_32U); 96 input sample mask
-  (gl_SampleMaskIn); 97 sample ID. Other selectors are (unverified).
-- **PACK/UNPACK_COLOUR**: the format specifier is `(signed_offset << 4) | index_shift` (22 bits); its fields are not
-  decoded in the sources (unverified).
+  (gl_SampleMaskIn); 97 sample ID. No source names any other selector (Open gaps); do not use others.
+- **PACK/UNPACK_COLOUR**: the format specifier is `(signed_offset << 4) | index_shift` (22 bits). No driver emits these
+  opcodes and no source decodes the specifier (Open gaps); convert colours with ALU code instead.
 - **Varying loads**: the low 9 bits are interpolation parameters: bits 2:0 modifier (0 none, 1 to 3 perspective divide by
   y, z, w, 4 cube map), bit 3 flat, bit 4 perspective correction, bit 5 centroid, bit 6 sample, bit 7 zero; then
   4 bits direct sample position x and 4 bits y.
@@ -586,8 +662,13 @@ Each clause contains at most one message instruction. When it issues the message
 - Mesa also serialises loads, stores, atomics and image loads (LD_ATTR_TEX) against each other by waiting on the slot
   of the previous one; this is the compiler's simple model, not a stated hardware rule.
 - DISCARD.f32 must be scheduled as if it were a message instruction (alone in its clause's message position, nothing
-  reordered across it); otherwise INSTR_INVALID_ENC faults have been observed. The cause is not known (probably an
-  erratum, unverified). BARRIER and DISCARD.f32 also act as scheduling barriers.
+  reordered across it); otherwise INSTR_INVALID_ENC faults have been observed on hardware. No source explains the
+  cause; treat it as a rule of the encoding, not an optional workaround. BARRIER and DISCARD.f32 also act as scheduling
+  barriers.
+- **v6 has no "wait before the first clause" bits.** The renderer state fields that pass the first clause's slot 6/7
+  waits exist from v7 on (properties word bits 30 and 31); the v6 descriptor has no such fields and Mesa drops the bits
+  there. On v6 the first clause of a fragment shader must therefore not depend on slots 6 or 7. Following the header
+  semantics above, an encoder that needs such a wait puts a NOP clause first and sets the wait in that clause's header.
 
 ### 8.4 Tuples and register block
 
@@ -814,11 +895,23 @@ constant-pool addresses survive relocation. The marking is encoded in the differ
 - For EC0 carried in the instruction words (rows 4 and 10) the marker is not a difference: the M sub-field holds M1
   (bits 71:68) and M2 (bits 75:72) directly (Mesa writes M1 = 4 for a PC-relative EC0 and 0 otherwise).
 - M1: 0 neither constant PC-relative; 1 low constant pc_lo; 2 both pc_lo; 3 invalid; 4 low pc_hi; 5 both pc_hi; 6 low
-  pc_lo (same as 1, unverified); 7 consult M2; 8 to 15 none.
-- M2 (when M1 = 7): 0 lohi/none, 1 lohi/pc_hi, 2 lohi/lohi, 3 lohi/pc_hi.
+  pc_lo (Mesa's decoder table gives it the same meaning as 1; no encoder emits it); 7 consult M2; 8 to 15 none.
+- M2 (when M1 = 7): 0 lohi/none, 1 lohi/pc_hi, 2 lohi/lohi, 3 lohi/pc_hi (1 and 3 decode alike in Mesa's table).
 - pc_lo: the 60 stored bits are sign-extended and the clause address is added. pc_hi: the low 32 bits are kept, the high
   half is sign-extended from 28 bits and the clause address is added to it (Mesa describes it as the sign-extended
-  constant plus the PC shifted left by 32). lohi: both halves are sign-extended from 28 bits and adjusted (unverified).
+  constant plus the PC shifted left by 32). lohi: Mesa's disassembler treats each 32-bit half separately, sign-extends
+  it from its bit 27 and prints it as a clause offset; what the hardware adds to each half (the full clause address or
+  only its low or high word) is not stated anywhere. An encoder needs only M1 = 0, 4 and 8 to 15 (and 5 for two pc_hi
+  constants, below); the other values are listed for disassemblers.
+- Why every ordinary pair is encodable: for two constants that are not PC-relative, let d be (top nibble of the first
+  minus top nibble of the second) mod 16. If d is 0 or 8 to 15 the pair already decodes as "none"; if d is 1 to 7,
+  swapping the two gives 16 - d, which is 9 to 15. So any pair of real 60-bit constants can be stored unmodified, at the
+  cost of renumbering the references; no top-nibble choice is ever forced. A single PC-relative constant (pc_hi) gives
+  up its own top nibble (it is recovered by sign extension), so its value must fit in 28 bits of high half, and it goes
+  first with its top nibble set to the other constant's top nibble plus 4. Two pc_hi constants in one pair use M1 = 5:
+  both top nibbles are then replaced by the 28-bit sign extension, so both values must fit in 28 bits of high half and
+  any pair of nibbles with first = second + 5 (mod 16) works (for example the second constant's own sign-extension
+  nibble and that plus 5). Mesa never emits this case (Needs a hardware test).
 - Branch offsets are byte offsets (quadwords x 16) relative to the start of the current clause, in the high 32 bits of
   the constant, with bits 31:28 of that half cleared.
 - For clauses of 5 and 8 tuples the free constant (EC0) has no M field, so a PC-relative value cannot be EC0 there:
@@ -888,8 +981,9 @@ Texel offsets are packed in one 32-bit word as four signed 8-bit fields: x, y, z
 from -31 to +31.
 
 Pixel index word for tile buffer access (LD_TILE, ST_TILE) and blending: bits 7:0 sample, 15:8 render target, 23:16 x,
-31:24 y. y = 255 selects the current pixel (Mesa then leaves x at 0). Sample 255 means all samples; the value 128
-(named "mega sample" in Mesa) is defined but its meaning is not described (unverified).
+31:24 y. y = 255 selects the current pixel (Mesa then leaves x at 0). Sample 255 means all samples. Mesa also
+defines the sample value 128 ("mega sample") but never uses it and no source says what it does (Open gaps); do not
+use it.
 
 ### 8.9 Instruction semantics notes
 
@@ -984,8 +1078,18 @@ usual carrier for an extra flow value).
 The exact position and width of every field for every instruction is in [MaliShaderIsa.Valhall1.md](MaliShaderIsa.Valhall1.md)
 and [MaliShaderIsa.Valhall2.md](MaliShaderIsa.Valhall2.md), which take precedence over this summary.
 
-A destination byte of 0xC0 (register 0, write mask 3 with nothing else) is the placeholder Mesa uses for instructions
-whose destination is unused (unverified whether the hardware treats it specially).
+Instructions without a destination: in Arm's description the non-message encodings without a result (NOP, BRANCH,
+DISCARD.f32, JUMP, JUMP_EX) and the message encodings that use no staging register (BARRIER, DOORBELL, EUREKA, KABOOM)
+fix `dest_width` (bits 47:46) to 3, which the `dest_width_m` enumeration names "none" (no half selected, the
+whole-register value), and fix or reserve bits 45:40 as zero, except JUMP, whose bit 40 is its absolute/relative
+address mode. Their destination byte is therefore 0xC0 (0xC1 for an absolute JUMP) and is part of the opcode match,
+not a placeholder that writes r0. A write width of 0 does not exist in the enumeration; Mesa's assembler notes that
+leaving it zero raises an encoding fault. Message instructions without a result (stores, ATOM, BLEND and so on) use the
+byte for their staging register instead (below). The same value 3 is also fixed on some instructions that do have a
+destination (ADR, FROUND.f32, MMUL), where it means a whole-register write. An instruction
+that has a destination always writes a real register: Arm's description has no "discard the result" register, so a
+result nobody reads still needs a scratch register, or the variant without a result where one exists (for example
+ATOM instead of ATOM_RETURN). v15 keeps the same rule with `dest_width` at bits 54:53.
 
 ### 9.2 Instruction classes (v9 to v14)
 
@@ -1111,7 +1215,7 @@ Special FAU values (the page selects the group; bit 0 the word):
 | 18 | 0x3EA2F983 | 1/pi |
 | 19 | 0x3F317218 | ln 2 |
 | 20 | 0x40490FDB | pi |
-| 21 | 0x00000000 on v9, v10 (spare; Mesa's table calls it float 0.0); 0x272428E0 on v11 to v15 | v11+: named "vgf" in Arm's description, purpose not stated (unverified) |
+| 21 | 0x00000000 on v9, v10 (spare; Mesa's table calls it float 0.0); 0x272428E0 on v11 to v15 | v11+: the bit pattern is fixed by Arm's description (name "kvgf"); as binary32 it is about 2.278e-15, as two binary16 values 0.0381 (low) and 0.0279 (high). What it is meant for is not stated; an encoder uses it only where that exact bit pattern is wanted |
 | 22 | 0x477FFF00 | 65535.0f |
 | 23 | 0x5C005BF8 | half pair 255.0, 256.0 |
 | 24 | 0x2E660000 | half pair 0.0, 0.1 |
@@ -1137,6 +1241,12 @@ FAU limits per instruction:
   constants do not count against the 64-bit limit. ATEST and BLEND are excluded from this relaxation (they may run in
   the arithmetic engine).
 - Message-unit instructions, ATEST and BLEND included, cannot read warp ID or any page-3 special value.
+- v12 and later: the zero constant (byte 0xC0) no longer counts against the 64-bit FAU limit; on v9 to v11 it uses one
+  32-bit word of it, so an arithmetic instruction that reads zero and a 64-bit uniform is illegal there (Kraid's FAU
+  model, `is_zero_free`).
+- Before v14 all FAU words read by one arithmetic instruction must come from the same 64-bit FAU slot (two different
+  32-bit words are allowed only as the two halves of one slot). From v14 the words may come from different slots of
+  the same page, still within the 64-bit and one-special limits (Kraid's FAU model, `single_fau_ram_index`).
 
 ### 9.6 v15 differences
 
@@ -1145,10 +1255,33 @@ rearranges the fields:
 
 - 128 registers: destinations have an 8-bit register index (bits 47:40, maximum 127) and the destination write width moves
   to bits 54:53.
-- Sources are 9 bits: the low 8 bits stay at bits 7:0, 15:8, 23:16, and the ninth bits sit higher in the word (for
-  example bits 48 and 49 for sources 0 and 1 of FADD). How the 9-bit value divides into registers, last use, FAU and
-  constants is not described by any available decoder (Mesa's Rust decoder supports v14 at most). The natural reading,
-  register r0 to r127 when the top bits are clear, is unverified.
+- Sources are 9 bits: the low 8 bits stay at bits 7:0, 15:8, 23:16 (and a fourth source's low byte where present), and
+  the ninth bit of source n sits at bit 48 + n (sources 0 to 3: bits 48, 49, 50, 51). No decoder for v15 exists (Kraid
+  refuses v15 and Mesa's C back end packs v9 to v14 only), but Arm's own description fixes the source field of some
+  encodings, and comparing those with the same encodings in v9 to v14 shows how constants and special values are coded.
+  Arm's v15 description fixes 68 source fields (zero for the AND/shift aliases and for NOP, BARRIER and the job
+  signals, 1.0 for FADD_RSCALE, half 2.0 for FEXP.f16, the program counter for ADR). 60 of them are also fixed in the
+  v9 to v14 description, and in each of those 60 the v15 value is the v9 to v14 byte with the ninth bit set. The other
+  8 (NOP, BARRIER, DOORBELL, EUREKA, KABOOM, LD_GCLK, LD_VAR_FLAT_IMM, LD_VAR_BUF_FLAT_IMM) are 0x1C0 on v15 where
+  v9 to v14 leave the field reserved as zero bits:
+
+  | v9 to v14 byte | v15 9-bit value | Meaning |
+  |---|---|---|
+  | 0xC0 | 0x1C0 | small constant 0 (zero) |
+  | 0xD0 | 0x1D0 | small constant 16 (1.0) |
+  | 0xDC | 0x1DC | small constant 28 (half pair 0.0, 2.0) |
+  | 0xFE | 0x1FE | special value 15 of the FAU page, with FAU page 3: the program counter (ADR fixes page 3 in both) |
+
+  So for v15: a value with bit 8 set and bits 7:5 = 110 is small constant (bits 4:0), with bits 7:5 = 111 a special FAU
+  value (bits 4:1 index within the page, bit 0 the word), exactly as in section 9.4 plus the ninth bit. The small
+  constant table and the special FAU indices are unchanged (`small_constant_t`, `fau_special_index_page*_t` in
+  [MaliShaderIsa.V15Enums.md](MaliShaderIsa.V15Enums.md)). Not settled by any fixed field: how registers r0 to r127,
+  the last-use flag and uniforms are coded in the remaining values. The layout the above suggests (bit 8 clear:
+  register in bits 6:0 with bit 7 last use; bit 8 set and bits 7:6 = 10: uniform) is an inference only (Needs a
+  hardware test).
+- The v15 NOP is `0x02A10000_01E000C0` plus the flow field (bits 61:58): source 0 = 0x1C0 (zero), opcode2 NOP (0) at bits
+  20:16, opcode1 ZERO_OPERANDS (15) at bits 24:21, operands 0 at bits 52:51, subclass dst0 (1) at bits 54:53, major class
+  misc (5) at bits 57:55, FAU page 0.
 - Flow control moves to bits 61:58 and the FAU page to bits 63:62.
 - The instruction class becomes a 3-bit major class at bits 57:55 (dst32_operands01 0, dst32_operands2 1,
   dst32_operands3 2, dst32_operands3cmp 3, dst32_operands4 4, misc 5, msg_group_a 6, msg_group_b 7) with sub-classes
@@ -1161,9 +1294,12 @@ rearranges the fields:
   multiple of 16 (16 to 128; Mesa uses at least 16, even for an empty shader). RUN_COMPUTE on v15 takes a "shader
   program pointer" with the same 5-bit count in bits 4:0 and the 32-byte-aligned address shifted right by 5 above it
   (see [MaliValhallCsf.md](MaliValhallCsf.md)).
-- The v15 descriptor's preload field is described as enable bits for r0 to r15, not r48 to r63 as on v9 to v14, while
-  Mesa's compiler still reads the preloaded values from r55 to r63 for every architecture. Which registers v15 hardware
-  fills is (unverified).
+- Preloads: the v15 shader program descriptor's 16-bit preload field (word 1 bits 15:0) is defined as enable bits for
+  r0 to r15 (bit n enables rn), where v9 to v14 had r48 to r63, and the Vulkan driver for v15 fills it from the low 16
+  bits of the shader's live-in register mask. So on v15 the hardware writes its preloaded values into r0 to r15. Which
+  value lands in which of those registers is not given: the descriptor XML names only the bits, Kraid's preload table
+  (r55 to r63, section 11.1) covers v9 to v14, and no compiler in Mesa generates v15 code yet. A hardware test that
+  enables one bit at a time and stores r0 to r15 settles it (section 19).
 
 ### 9.7 Units and operand order
 
@@ -1197,6 +1333,26 @@ return from them). A blend shader call sequence (non-blend fragment shaders on v
    call; or zero when the blend is the last thing the shader does (the blend shader then ends the thread).
 2. BRANCHZI with "equal to zero" on a zero source to the blend descriptor's shader address.
 3. The fixed-function blend path skips these two instructions (the BLEND instruction's branch offset of 16 bytes).
+
+### 9.10 Behaviour checked on hardware by Mesa's tests (v9 to v15)
+
+Kraid's hardware test suite (`compiler/kraid/hw_tests.rs`) runs single instructions on real GPUs and compares the result
+with a CPU model. Its stated expectations are the only operation-level hardware facts in the sources:
+
+- **LD_PKA hardware bug** (v9 to v15): a byte-lane load into lane b1 behaves as b0, and b3 as b2 (the byte lands in the
+  wrong lane). Lanes b0, b2, h0, h1 and the full register work. Load into a full register and extract the byte with an
+  ALU operation instead.
+- **ST_CHECKED** (v12 and later): for every byte i of the value, the byte is written only if `offset + i < bound`;
+  bytes past the bound are dropped and no fault is raised, including when `offset + i` wraps past 2^32 (tested with
+  offset 0xFFFFFFFE). Widths 8, 16, 24, 32, 48, 64, 96 and 128 bits.
+- **Precision**: FRCP has a maximum error strictly below 1 ulp (Arm's documentation, as quoted by the test); FRSQ is
+  within 1 ulp; FSIN_TABLE and FROUND (all five rounding modes) are exact.
+- **Removed forms**: 8-bit integer comparisons and other 8-bit lane forms exist only up to v10; 16-bit FROUND only up to
+  v10; HADD was removed in v11 (the companions' architecture ranges show the same).
+- **Operand limits**: IADD, ISUB and IMUL accept no `w1` (upper word) widening on source 0; saturating 64-bit IADD,
+  ISUB and IMUL do not exist; IMUL.64 is a 32 x 32 to 64-bit multiply and its sources must carry a 32-bit widening
+  swizzle (the plain 64-bit form is not supported).
+- **CLZ.mask**: returns all ones only for an input of zero (CLZ of zero is 32).
 
 ## 10. Command submission
 
@@ -1261,9 +1417,19 @@ Message preload (v7 only): the renderer state can ask the hardware to run up to 
 fragment shader starts. Each preload slot holds a type (disabled, LD_VAR, VAR_TEX), the varying index, the register
 format (f32 or f16) and, for LD_VAR, the component count, or for VAR_TEX the texture index, the skip flag and the
 zero-LOD flag. The varying is interpolated at the sample position (usable in place of `.center` or `.sample` with
-r61 as the sample source). The results arrive in r0 to r3 for the first preload and r4 to r7 for the second (Mesa's
-ABI, stated in two places in Mesa; not confirmed on hardware). The packed descriptor layout is in
+r61 as the sample source). The results arrive in r0 to r3 for the first preload and r4 to r7 for the second (register
+`4 x slot + component`). Mesa enables this optimisation by default for every v7 fragment shader whose first block starts
+with a suitable LD_VAR_IMM or VAR_TEX, and its conformance CI runs dEQP on v7 hardware (Mali-G52, `ci/deqp-panfrost-g52*`),
+so this register placement is exercised on real chips. The packed descriptor layout is in
 [MaliBifrost.Descriptors.md](MaliBifrost.Descriptors.md).
+
+Preload bit numbering (v6, v7): within the 32-bit preload word, bit n (for n from 6 to 14) enables register r(48 + n),
+the same mapping v9 uses for its 16-bit mask, with one exception: the fragment coverage (r60) is enabled by bit 7. The
+bits are: compute 7 r55, 8 r56, 9 to 11 r57 to r59, 12 to 14 r60 to r62; vertex 10 r58, 11 r59, 13 r61, 14 r62; fragment
+7 coverage (r60), 9 r57, 10 r58, 11 r59, 13 r61. Bit 6 is named "PC" in all three layouts; by the mapping it would load
+r54, but no driver sets it and no source says what value it loads (Open gaps). The uniform count sits at bits 21:15 of the
+same word, and the vertex form also carries a 2-bit warp limit in bits 1:0 (0 none, 1 to 3 limit 2, 4, 8 warps; see
+[MaliBifrost.Descriptors.md](MaliBifrost.Descriptors.md)).
 
 Descriptor fields that come from the compiler:
 
@@ -1292,7 +1458,7 @@ Descriptor fields that come from the compiler:
 - Blend shaders use at most 8 registers and may clobber r0 to r3.
 - v4 has no LD_TILEBUFFER: read the tile buffer with LD_SPECIAL_32F/16F selector 1 (converted colour) or LD_SPECIAL_32U
   selector 16 (raw data), with index_reg 7. On every Midgard, LD_SPECIAL_32U selector 96 reads the input sample mask and
-  selector 97 the sample ID (other selector values are unverified).
+  selector 97 the sample ID. No source names other selector values (Open gaps).
 
 ### 11.3 Varying and attribute linkage
 
@@ -1365,12 +1531,18 @@ Not applicable to the instruction set.
 | Midgard, any | unconditional extended branch unreliable | conditional extended branch with "always" |
 | Midgard, any | texelFetch needs a sampler | bind a sampler at index 0 |
 | G71 (v6, minor < 2) | NO_FP32_TRANSCENDENTALS; no FRCP_FAST | approximation sequences |
-| all v6; v7 with minor < 2 | LIMITED_CLPER | use the old CLPER form (CLPER_OLD) || Bifrost, any | first tuple must set reg2 = reg3 when it uses one of slots 2/3 | encoder rule |
+| all v6; v7 with minor < 2 | LIMITED_CLPER | use the old CLPER form (CLPER_OLD) |
+| Bifrost, any | first tuple must set reg2 = reg3 when it uses one of slots 2/3 | encoder rule |
+| v6 | no register allocation field and no first-clause slot 6/7 wait bits in the renderer state | 64 registers always; put a NOP clause first when the first real clause needs a slot 6/7 wait (section 8.3) |
 | Bifrost, any | prefetch of 128 bytes past the last clause | pad with zeros |
 | Bifrost, any | DISCARD behaves like a message instruction | schedule as one |
 | Bifrost G72 and later | temporaries cannot be swizzled freely | see section 8.5 |
 | Bifrost, any | ATEST coverage must come from a register (r60) | do not feed it from a temporary |
 | Valhall, any | an all-zero program raises an encoding fault | keep empty programs empty |
+| Valhall, any | an instruction without a destination with write width 0 raises an encoding fault | the destination byte is fixed at 0xC0 (section 9.1) |
+| v9 to v15 | LD_PKA into byte lane b1 or b3 writes lane b0 or b2 instead (Kraid hardware test) | load the full register and extract with ALU code |
+| v9 to v11 | the zero constant uses FAU bandwidth | count it against the 64-bit limit (section 9.5) |
+| Valhall, any | blend shaders and fragment shaders share one 4 GiB region; blend entry 16-byte aligned | place them in one code heap (section 4) |
 
 ## 17. Kernel-to-user interface
 
@@ -1397,28 +1569,103 @@ manager) or panthor (command stream) DRM drivers; see the per-family documents.
 8. **Blend shaders** and the blend call ABI, then IDVS on Valhall.
 9. Run conformance suites (dEQP-GLES, dEQP-VK) once the API drivers exist; fix any encoding the GPU rejects with
    INSTR_INVALID_ENC.
+10. **Per-instruction hardware tests** in the style of Mesa's Kraid suite (section 9.10): run one instruction over
+    curated inputs (signed zeros, infinities, NaNs with payloads, subnormals, ulp neighbours, integer boundaries) and
+    compare with a CPU model at the documented precision. Run the "Needs a hardware test" items of section 19 at the same
+    time.
+11. **v15** last: encode the known constant and special sources (section 9.6) first, then settle the register/uniform
+    source coding and the preload register assignment with the experiments in section 19 before compiling real shaders.
 
 ## 19. Open gaps
 
-- Midgard: the meaning of control-word bits 16, 18, 20, 22, 24 and of the "unknown" fields of the texture word; the
-  8-bit lane swizzle rules; inline immediate interpretation in 8-bit and 64-bit modes; the exact bit order of the
-  extended branch condition table; tags 6 and 7. All marked (unverified).
-- Midgard: LD_SPECIAL selectors other than 1, 16, 96 and 97; the fields of the PACK/UNPACK_COLOUR format specifier.
-- Bifrost: whether clause header bits 45 to 63 carry meaning; the M1 value 6 and the M2 values 1 and 3 (both appear to
-  mean the same thing); the message type number of `job_management` (DOORBELL, EUREKA; KABOOM is type 14, "job");
-  the message preload result registers (r0 to r7 is Mesa's assumption); the cause of the DISCARD.f32 encoding fault
-  that makes it a message for scheduling; the pixel-index sample value 128.
-- Bifrost: how an encoder must pick constant top nibbles when both constants of a pair carry real data in those bits
-  and also need specific M1/M2 markers (Mesa packs PC-relative constants with limited combinations only).
-- Valhall: whether destination byte 0xC0 is special to the hardware; the hardware alignment requirement for program
-  start addresses; the purpose of small constant 21 on v11 and later.
-- v15: the meaning of the 9-bit source encoding (registers above 63, last use, FAU and constants), which registers the
-  hardware preloads (the descriptor names r0 to r15), chip names and GPU IDs, and warp size. The v15 encodings in the
-  companion come straight from Arm's description and have not been checked against a decoder (Mesa's decoder stops at
-  v14) or hardware.
-- None of the companion encodings or the rules in this document have been checked on hardware in this project; they come
-  from Mesa and Arm's machine-readable descriptions.
-- Utgard (Mali-400/450) shader instruction sets are not covered here; see [MaliUtgard.md](MaliUtgard.md).
+Second pass, December 2026: every item below was searched for in the parts of Mesa the first pass had not read (Kraid's
+hardware tests, FAU model and encoder, the genxml descriptor layouts, the Vulkan driver, the Midgard and Bifrost
+compiler passes), in the Rockchip vendor Mali kbase drivers, in Arm's public documents and on the linux-kernel mailing
+list. A third, checking pass the same month re-read every source cited for the second pass's additions and searched
+linux-firmware and the other reference trees again (it added the v15 architecture minors). Each entry says what is
+unknown and the experiment that settles it. "Write a test shader" means: a compute job
+(or fragment job where stated) built from raw words, as Kraid's raw test builder does, that stores the registers in
+question to a buffer the CPU reads back.
+
+### Not needed by a driver (no public source; a driver works without it)
+
+Each of these is a value no compiler or driver emits; leaving it out (writing zero, or not using the feature) gives a
+complete driver. They are listed so that a disassembler can flag them and so that the experiment is on record.
+
+- **Midgard ALU control word bits 16, 18, 20, 22, 24.** Write zero; every compiled program does. Experiment (T760 or
+  T860): take a bundle with VMUL, SADD, VADD, SMUL and VLUT all enabled and set one of these bits at a time. Outcomes:
+  an INSTR_INVALID_ENC fault (reserved); unchanged results (ignored); a change in the result of the neighbouring unit
+  (bit 2k sits just below the enable bit of unit k, so a per-unit modifier is the obvious candidate).
+- **Midgard tags 6 and 7.** Never used. Experiment: point the renderer state at a one-quadword bundle with tag 6 (then
+  7) followed by a store; a fault means invalid, otherwise compare the bundle's effect with the texture and load/store
+  forms.
+- **Midgard texture word bits 36:35 and 67:60, and the 13 bits after the writeout opcode.** Write zero. Experiment: set
+  each bit in a texture fetch of a known texture and compare the texels, mask and fault status.
+- **Midgard extended branch inputs 1 to 3** (section 7.5). Drivers branch on one condition, input 0, with
+  `cond = v * 0x5555`. Experiment: write r31.x and r31.w with all 16 combinations of the two compare results each,
+  branch with `cond` = 1 << i for i = 0 to 15, and record which combinations take the branch.
+- **Midgard LD_SPECIAL selectors other than 1, 16, 96, 97** and **PACK/UNPACK_COLOUR format fields.** Colour conversion
+  is done with ALU code instead. Experiment: on a fragment job with a known tile buffer, sweep the 9-bit selector of
+  LD_SPECIAL_32U and record the values returned or the fault; for PACK/UNPACK, sweep the 22-bit specifier field by
+  field with a known colour and compare against the pixel-format encoding of [MaliMidgard.md](MaliMidgard.md).
+- **Bifrost job_management message type** of DOORBELL and EUREKA (KABOOM is type 14, "job"). Job-chaining
+  instructions that Mesa marks unused; Arm's description has no clause message types. Experiment (G52): a clause with
+  EUREKA and message type 14, then 15, then 11; the value that does not fault (INSTR_INVALID_ENC) is the type.
+- **Bifrost M1 = 6, M2 = 1 versus 3, and the hardware arithmetic of "lohi"** (section 8.6). An encoder needs only
+  M1 = 0, 4 and 8 to 15. Experiment: a clause whose constant pair is a branch target or address, encoded once with each
+  marker, run at two load addresses; the difference between the results gives the relocation each marker applies.
+- **Bifrost pixel-index sample value 128** ("mega sample"). Experiment: LD_TILE with sample 128 on a 4x MSAA target
+  with distinct sample values; compare with samples 0 to 3 and 255.
+- **Bifrost and Valhall preload bit 6** ("PC" in Mesa's descriptor layout, register r54 by the bit mapping). No driver
+  sets it. Experiment: enable it in a compute shader that stores r54; a value equal to the shader's start address or
+  its descriptor address identifies it.
+- **Valhall small constant 21 on v11 and later** (0x272428E0, "kvgf"): its value is exact and usable; only its intended
+  purpose is unknown. Nothing to test.
+
+### No public source
+
+- **v15 product details**: which architecture minor (8 or 14, the two that linux-firmware ships firmware for) belongs to
+  which of G2-Ultra, G2-Premium and G2-Pro, their revision numbers, and their 64-bit GPU_ID values. The instruction set
+  is chosen by architecture major 15 alone, and the firmware file follows from the minor read from GPU_ID, so a driver
+  does not need the table; reading GPU_ID on a G2 board settles it.
+
+### Needs a hardware test (a source documents the expected behaviour)
+
+- **Valhall and v15 program start alignment** (section 4): the encoding implies 8 bytes (16 for blend shaders) and
+  every driver uses 128. Experiment (G610, then G925): run a shader placed at offsets 8, 16, 32 and 64 from a 128-byte
+  boundary; a fault or wrong result at some offset gives the real requirement.
+- **v15 register, last-use and uniform source coding** (section 9.6). The constant and special encodings are fixed by
+  Arm's description; the rest is inferred. Experiment (any G2): MOV.i32 from source values 0x000 to 0x0FF and 0x100 to
+  0x1BF into r0, with known values in r0 to r127 and a known uniform page, storing r0 after each; the map from value to
+  result shows which values are registers (and whether bit 7 is last use: a register read with it set should still
+  return the value), and which are uniforms.
+- **v15 preload register assignment** (section 9.6): the descriptor names r0 to r15. Experiment: a compute shader with a
+  single preload bit n set (n = 0 to 15) that stores r0 to r15; with a known dispatch (workgroup 4 x 2 x 1, grid 3 x 2 x 1)
+  the stored values identify each preloaded value (local ID, workgroup ID, global ID); repeat for vertex and fragment
+  jobs.
+- **v15 warp size**: Mesa reports 16 for every architecture from v9 on. Experiment: a compute shader storing the lane ID
+  special value (page 3 index 1) for 64 invocations; the largest lane ID plus one is the warp size.
+- **Bifrost DISCARD.f32 placement**: documented to fault with INSTR_INVALID_ENC unless scheduled as a message
+  (section 8.3); the cause is not known. The rule is safe; confirming it needs only a clause with DISCARD.f32 next to
+  another message instruction.
+- **Bifrost clause with two pc_hi constants in one pair** (M1 = 5, section 8.6): derived from the decoder table, never
+  emitted by Mesa. Experiment: two branch targets in one constant pair, at two load addresses.
+- **v6 first-clause waits through a leading NOP clause** (section 8.3): derived from the header semantics. Experiment
+  (G71 or G72): a fragment shader whose first clause performs ATEST with and without the leading NOP clause, drawing
+  overlapping primitives; wrong depth/colour ordering without it confirms the need.
+- **Midgard 8-bit ALU mode swizzles** (section 7.3): only the disassembler's model exists. Experiment (T860): an 8-bit
+  `iadd` of a register holding bytes 0 to 15 with zero, once per expand mode and with swizzles 0xE4 and 0x1B; the stored
+  result shows which bytes each selector picks.
+- **Midgard inline immediates in 8-bit and 64-bit modes** (section 7.3). Experiment: `iadd` in each mode with immediate
+  0x8001 and source zero; the stored lanes show sign or zero extension and replication.
+
+### Not covered by this document
+
+- None of the companion encodings or the rules here have been checked on hardware in this project; they come from Mesa,
+  Arm's machine-readable descriptions and Mesa's own hardware tests (section 9.10). The v15 encodings in particular come
+  only from Arm's description; the comparison of fixed fields in section 9.6 is the only cross-check made.
+- Utgard (Mali-400/450) shader instruction sets are in [MaliUtgard.md](MaliUtgard.md).
 - Instruction semantics (exact rounding, NaN and denormal behaviour of each operation, transcendental precision) are
-  given only by mnemonic and modifiers, not specified operation by operation; section 8.9 covers the helper operations
-  that Arm's notes describe.
+  given by mnemonic and modifiers, by the helper-operation notes of section 8.9 and by the measured results of
+  section 9.10, not specified operation by operation. Arm publishes no operation-level ISA reference for these GPUs; the
+  way to obtain the rest is the per-instruction hardware test of checklist step 10.

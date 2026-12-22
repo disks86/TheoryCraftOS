@@ -19,6 +19,12 @@ Companion files (generated tables):
   lists, register by register (section 7.12).
 - [SouthernSeaIslands.Baco.md](SouthernSeaIslands.Baco.md): BACO enter and exit register sequences of Bonaire and Hawaii
   (section 15.6).
+- [SouthernSeaIslands.SdmaPackets.md](SouthernSeaIslands.SdmaPackets.md): every GFX7 SDMA packet, word by word (section 10.9).
+- [SouthernSeaIslands.Dpm.md](SouthernSeaIslands.Dpm.md): how the DPM drivers compute the SMC table entries, PowerTune, the
+  MC register table, leakage, fan and multimedia levels (section 15.4).
+- [SouthernSeaIslands.PowerTune.md](SouthernSeaIslands.PowerTune.md): the per-chip PowerTune constants (CAC register lists,
+  leakage coefficients, DTE filters, GFX7 BAPM defaults, DIDT lists), compared with amdgpu (section 15.4).
+- [SouthernSeaIslands.ProductNames.md](SouthernSeaIslands.ProductNames.md): product names by device and revision ID (section 1).
 
 Shared subsystems are described once, in their own documents, and only the parts specific to these chips are repeated here:
 [AtomBios.md](AtomBios.md) (video BIOS tables and command interpreter), [DisplayCore.md](DisplayCore.md) (display engine),
@@ -44,7 +50,11 @@ Two graphics generations are covered. Mesa calls them GFX6 and GFX7; Linux calls
 | GFX7 | Kabini | "Kalindi" core | integrated | DCE 8.3, 2 CRTCs | 4.2 | 2.0 |
 | GFX7 | Mullins | "Godavari" core | integrated, mobile | DCE 8.3, 2 CRTCs | 4.2 | 2.0 |
 
-The marketing names are examples only (unverified); the driver identifies a chip by PCI device ID alone. The CRTC counts of the DCE 8
+The "Other names" column gives typical retail names; the drivers identify a chip by PCI device ID alone, and the full
+device-and-revision to product-name table that user space uses (libdrm `data/amdgpu.ids`) is generated into
+[SouthernSeaIslands.ProductNames.md](SouthernSeaIslands.ProductNames.md). The core names Spectre, Kalindi and Godavari appear
+in the drivers only as prefixes of table names for Kaveri, Kabini and Mullins (golden registers, clock-gating init and RLC
+save/restore lists in radeon `cik.c` and amdgpu `cik.c` / `gfx_v7_0.c`; section 7.2); firmware files use the family names. The CRTC counts of the DCE 8
 variants are those the Linux drivers configure (`cik.c`, `dce_v8_0.c`).
 
 ### 1.1 PCI device IDs
@@ -119,9 +129,28 @@ Mesa (`src/`), commit 3a97c266 (27.0.0-devel):
   `ac_cmdbuf.c` (preamble state), `ac_surface.c` and `amd/addrlib/src/r800` (`egbaddrlib.cpp`, `siaddrlib.cpp`,
   `ciaddrlib.cpp`) with `amd/addrlib/src/core/addrlib1.cpp` (legacy tiling, sections 9.8 to 9.10), `ac_descriptors.c` (texture,
   sampler and buffer descriptors), `ac_cmdbuf_sdma.c` (SDMA sub-window copies), `ac_barrier.c`.
-- `gallium/drivers/radeonsi`, `amd/vulkan` (radv): users of the above; checked for draw and dispatch packet sequences.
+- `gallium/drivers/radeonsi`, `amd/vulkan` (radv): users of the above; checked for draw and dispatch packet sequences;
+  `si_state_streamout.c`, `si_query.c`, `gfx/si_blit.c`, `si_clear.c` (sections 11.8 to 11.10).
 
-Not every file was read in full; section 19 lists what was not.
+Mesa 19.3.5 (`reference/mesa-19.3`, the last release whose radeonsi still had the GFX6 DMA and GFX7 SDMA copy paths):
+`gallium/drivers/radeonsi/si_dma.c`, `cik_sdma.c`, `si_clear.c`, `si_state.c`, `si_texture.c`, `amd/common/sid.h`,
+`ac_gpu_info.c` (sections 10.8, 10.9, 11.10). Mesa amber (`r600/evergreen_state.c`) for the Evergreen DMA comparison.
+
+Other Linux files used: `radeon/dce6_afmt.c`, `radeon_audio.c` (12.2), `r600_dpm.c`, `r600_dpm.h`, `trinity_dpm.h`, `si_dpm.h`,
+`ci_dpm.h`, `kv_dpm.h`, `ni_dpm.h`, `ni_dpm.c`, `sumo_dpm.c`, `sumo_dpm.h`, `rv770_dpm.c`, `radeon_atombios.c`, `radeon_mode.h`,
+`atombios.h` (15.4), `amd/amdgpu/iceland_sdma_pkt_open.h` (SDMA packet fields, shared with GFX7), `amd/amdgpu/amdgpu_device.c`,
+`amdgpu_dpm.c`, `amd/pm/powerplay/amd_powerplay.c`, `hwmgr/smu7_hwmgr.c` (15.6).
+
+Other sources (not Mesa or Linux): libdrm commit 92e145c `data/amdgpu.ids` (product names, section 1); linux-firmware
+(`radeon/` and `amdgpu/` GFX6/GFX7 images: container headers only were read, for the firmware version words of section 10.1).
+AMD's Platform Abstraction Library (PAL, `github.com/GPUOpen-Drivers/pal`, branch `releases/amd-18.40`, the last line with the
+GFX6 to GFX8 back ends; shallow clone in `reference/pal-18.40`): `src/core/hw/ossip/oss1/sdma10_pkt_struct.h` and
+`oss1DmaCmdBuffer.cpp` (the GFX6 DMA engine, "OSS 1"; section 10.8), `src/core/hw/ossip/oss2/sdma20_pkt_struct.h` and
+`oss2DmaCmdBuffer.cpp` (the GFX7 SDMA 2.0 engine; section 10.9 and the SdmaPackets companion). Facts taken from PAL are marked
+"(PAL)" where they appear.
+
+Not every file was read in full. Only the parts this document and its companions describe were read. Section 19 lists the
+questions that are still open.
 
 ## 3. Hardware overview
 
@@ -492,10 +521,12 @@ value changes. PCIE port-space indices are given in brackets (GFX6 numbering).
 GFX7 differences (`radeon/cik.c`): ASPM is also skipped on the APUs; the PIF registers of step 5 and 6 are reached through the
 one PCIE space instead of separate PHY spaces; the PLL ramp-up clearing and the `LS2_EXIT_TIME` writes are not done; the clock
 registers of step 7 are in the SMC space (`MISC_CLK_CTRL` in place of `MISC_CLK_CNTL`) and `SPLL_CNTL_MODE` is not touched. In
-the link-speed sequence the GFX7 code reads `PCIE_LC_STATUS1` from the port space, and when restoring the link-control-2 fields
-after equalisation (Enter Compliance, bit 4, and Transmit Margin, bits 9:7) it sets them to the saved value ORed with the field
-mask, which forces all of them to 1, where the GFX6 code restores the saved bits. Restoring the saved bits is the evident
-intent; whether the GFX7 form matters on hardware is unverified.
+the link-speed sequence the GFX7 code reads `PCIE_LC_STATUS1` from the port space. After each equalisation retry the
+link-control-2 fields Enter Compliance (bit 4) and Transmit Margin (bits 9:7) of both the upstream bridge and the GPU are
+restored from the values saved before the retry. radeon's GFX7 code (`radeon/cik.c`) ORs the field mask into the saved value
+instead of ANDing it, which sets Enter Compliance and a transmit margin of 7 on both ends; radeon's GFX6 code and amdgpu's
+GFX6 and GFX7 code (`amd/amdgpu/si.c`, `amd/amdgpu/cik.c`) restore the saved bits. Restore the saved bits, as amdgpu does;
+the radeon GFX7 form is a defect of that driver.
 
 ### 7.4 Memory controller address map
 
@@ -1177,8 +1208,11 @@ swizzle ps and bank swizzle bs (0 unless the surface uses a base swizzle, see be
    | P16_32x32_8x16 | x4^y3 | x3^y4 | x5^y6 | x6^y5 |
    | P16_32x32_16x16 | x3^y3^x4 | x4^y4 | x5^y6 | x6^y5 |
 
-   (The P8_16x16_8x16 entry has only two pipe bits in the address library; unverified whether bit 2 is meant to be 0.) For the
-   3D array modes add max(1, p / 2 - 1) * (z / T) to ps. Pipe = pipe bits XOR (ps mod p).
+   P8_16x16_8x16 (register value 8) is programmed by no tile-mode table of any chip in these families (TileModes companion),
+   so a driver never meets it. The address library is inconsistent about it: the forward pipe computation
+   (`ComputePipeFromCoord` in `siaddrlib.cpp`) sets only bits 0 and 1 and leaves bit 2 zero, while the inverse
+   (`ComputeTileCoordFromPipeAndElemIdx`) recovers y4 as pipe bit 2 XOR x4, which only works if bit 2 is x4^y4. Treat the mode
+   as unsupported. For the 3D array modes add max(1, p / 2 - 1) * (z / T) to ps. Pipe = pipe bits XOR (ps mod p).
 9. Bank: with tx = x / 8 / (bw * p) and ty = y / 8 / bh, and xn / yn again bit (n - 3) of those:
 
    | Banks | bit 0 | bit 1 | bit 2 | bit 3 |
@@ -1212,8 +1246,115 @@ mod p and bank swizzle += slice * rotation / p mod b.
   pipe count p is the chip's number of tile pipes (section 3). Slice bytes = pitch * height / 128, aligned to p * 256; base
   alignment max(256, p * 256). `CB_COLORn_CMASK_SLICE` = slice bytes / 128 - 1.
   Not used for depth, linear surfaces, or multisampled surfaces without FMASK.
-- FMASK (multisample compression): a separate tiled surface whose element size depends on the sample and fragment counts; its
-  size computation in the address library (`HwlComputeFmaskInfo`, `HwlComputeFmaskBits`) is not reproduced (section 19).
+- FMASK (multisample compression): a separate tiled surface, described below.
+
+FMASK (`HwlComputeFmaskInfo`, `HwlComputeFmaskBits` in `siaddrlib.cpp` and `ciaddrlib.cpp`; Mesa `ac_surface.c`):
+
+1. Element size and sample count of the FMASK surface. Mesa always asks for the unresolved form.
+
+   GFX6, samples = fragments (normal MSAA):
+
+   | Samples | Unresolved: bits per element, samples | Resolved: bits per element, samples |
+   |---|---|---|
+   | 2 | 1, 8 | 8, 1 |
+   | 4 | 2, 4 | 8, 1 |
+   | 8 | 4, 8 | 32, 1 |
+
+   GFX6, fewer fragments than samples (EQAA), unresolved: 1 fragment gives 1 bit with 8 samples (16 with 16 samples); 2
+   fragments 2 bits; 4 fragments 4 bits; 8 fragments (16 samples only) 4 bits; the sample count is kept. Resolved: 1 fragment
+   gives 8 bits (16 with 16 samples); 2 fragments samples * 2; 4 fragments samples * 4; 8 fragments 64; all with 1 sample.
+
+   GFX7 lays the FMASK out with the same element sizes and sample counts as GFX6 (the GFX7 library class inherits the GFX6
+   `HwlComputeFmaskBits`). It computes a second value only to choose the macro-tile entry (step 2): bits = log2(fragments),
+   plus 1 when samples > fragments, a result of 3 becomes 4, then max(8, bits * samples).
+2. Tile mode. GFX6: the non-displayable (thin) entry of the tile-mode table chosen by the FMASK pixel size bits * samples:
+   8 bits index 14, 16 index 15, 32 index 16, 64 index 17. GFX7: index 14 for 2D thin1 or 15 for 3D thin1, with the macro-tile
+   index computed as in 9.8 from the selection value of step 1 (tile bytes = min(tile split, 64 * value / 8), without the
+   sample factor). Only thin 2D modes are used for FMASK
+   (multisampled surfaces are never thick).
+3. Size: lay the FMASK out as an ordinary surface (9.8) of the same width, height and slices with that element size and tile
+   mode. Slice bytes = size / slices; `slice_tile_max` = pitch * height / 64 - 1. A non-zero base swizzle is optional.
+4. Registers: `CB_COLORn_ATTRIB.FMASK_TILE_MODE_INDEX` = the FMASK tile index; `CB_COLORn_FMASK` = FMASK base >> 8;
+   `CB_COLORn_FMASK_SLICE.TILE_MAX` = `slice_tile_max`; GFX7 also `CB_COLORn_PITCH.FMASK_TILE_MAX` = FMASK pitch / 8 - 1. On
+   GFX6 `CB_COLORn_ATTRIB.FMASK_BANK_HEIGHT` must hold the FMASK bank height (Mesa sets it even when there is no FMASK, for fast
+   clears). When a surface has no FMASK, Mesa points `CB_COLORn_FMASK` at the colour base and the FMASK tile index at the colour
+   tile index.
+5. Sampling: a texture descriptor for the FMASK uses the FMASK base, its tile index in word 3 (`TILING_INDEX`), depth - 1 and
+   pitch - 1 in word 4, and the last array slice in word 5.
+
+HTILE and CMASK element address (`HwlComputeXmaskAddrFromCoord` in `siaddrlib.cpp`). For pixel (x, y) in slice s, with
+tx = x / 8 and ty = y / 8 (tile coordinates) and tx0, tx1, ty0, ty1 their low bits:
+
+1. Element index and shift by pipe configuration:
+
+   | Pipe config | Shift | Index bits | Index (bit 2, bit 1, bit 0) |
+   |---|---|---|---|
+   | P2 | 3 | 3 | tx1, tx1^ty1, tx1^ty0 |
+   | P4_8x16 | 2 | 2 | tx1, tx1^ty1 |
+   | P4_16x16 | 2 | 2 | tx1, tx1^ty0 |
+   | P4_16x32 | 2 | 2 | tx1^ty1, tx1^ty0 |
+   | P4_32x32 | 2 | 3 | tx1, tx1^ty1, tx1^ty0 |
+   | P8_16x16_8x16 | 1 | 1 | tx1 |
+   | P8_16x32_8x16 | 1 | 1 | tx0 |
+   | P8_32x32_8x16 | 1 | 2 | tx1, tx1^ty1 |
+   | P8_16x32_16x16 | 1 | 1 | tx0 |
+   | P8_32x32_16x16 | 1 | 2 | tx1, tx1^ty0 |
+   | P8_32x32_16x32 | 1 | 2 | tx1^ty1, tx1^ty0 |
+   | P8_32x64_32x32 | 1 | 3 | tx1, tx1^ty1, tx1^ty0 |
+   | P16_32x32_8x16 | 0 | 2 | tx1, tx1^ty1 |
+   | P16_32x32_16x16 | 0 | 2 | tx1, tx1^ty0 |
+
+2. Element bits e: 4 for CMASK, 32 for HTILE. Tiles per pipe per macro tile n: 256 for CMASK, 512 for HTILE. Let W x H be the
+   macro tile of the metadata (the CMASK cache-line size or the HTILE macro tile above) and P x Hs the pitch and height after
+   the alignment above.
+3. Tiled layout: macro number m = x / W + (y / H) * (P / W) + s * (P / W) * (Hs / H); macro offset = m * n * e bits;
+   micro number u = ((x mod W) / 32 + ((y mod H) / 32) * (W / 32)) << shift.
+   Linear layout (`isLinear`, used when the surface itself is linear): u = (tx / 4 + (ty / 4) * (P / 32)) << shift and macro
+   offset = s * (P / 8 * Hs / 8 / p) * e, where for HTILE the per-slice tile count P / 8 * Hs / 8 is first aligned to
+   (HTILE cache bytes * p / e).
+4. Replace the low "index bits" bits of u by the element index (when index bits equal the shift, just add it). Offset in bits
+   o = e * u + macro offset.
+5. Pipe = the 2D thin1 pipe of (x, y) from 9.9 without swizzle or slice rotation. With I = the pipe interleave in bytes and
+   p pipes: bit address = (o mod 8I) + pipe * 8I + (o / 8I) * 8I * p. Byte = bit address / 8, bit = bit address mod 8.
+
+   The linear-layout metadata macro tile (`HwlComputeTileDataWidthAndHeightLinear`) is 32 x 32 pixels, or 64 x 64 for: on
+   GFX6 P8_32x64_32x32, P16_32x32_8x16 and P8_32x32_16x16 only (the library notes that more configurations need it but GFX6
+   has a defect that this list matches); on GFX7 P16_32x32_8x16, P16_32x32_16x16, P8_32x64_32x32, P8_32x32_16x32,
+   P8_32x32_16x16, P8_32x32_8x16 and P4_32x32 (`ciaddrlib.cpp`).
+
+Partially resident textures (PRT) and 64 KiB alignment:
+
+- PRT tile shape in pixels (`ComputePrtInfo` in `addrlib1.cpp`). The 2D shape applies when the base level is more than one
+  pixel high or more than one slice deep; 24, 48, 96 and fewer than 8 bits per element are rejected:
+
+  | Bits per element | Uncompressed | Block-compressed |
+  |---|---|---|
+  | 8 | 256 x 256 | |
+  | 16 | 256 x 128 | |
+  | 32 | 128 x 128 | |
+  | 64 | 128 x 64 | 512 x 256 (BC1/BC4, 4 x 4 blocks of 64 bits) |
+  | 128 | 64 x 64 | 256 x 256 (BC2/3/5/6/7) |
+
+  With fragments: 2 halves the width; 4 halves width and height; 8 quarters the width and halves the height. A
+  one-dimensional base level gets tiles 65536, 32768, 16384, 8192, 4096 elements wide and 1 high for 8, 16, 32, 64, 128 bits.
+- GFX6, mip level 0 of a PRT surface: if the macro tile in bytes (macro width * macro height * samples * bits / 8) is below
+  64 KiB, pitch alignment and base alignment are multiplied by 64 KiB / macro tile bytes, so that each PRT tile is a whole
+  64 KiB page.
+- GFX7: the PRT macro-tile entries (macro index + 8) are 64 KiB tiles. With 8 or more pipes, when the selected entry's macro
+  tile is not 64 KiB the next tile-mode entry is used instead, which must be. Base alignment of a PRT surface is at least
+  64 KiB. The PRT thick array modes use the non-displayable micro mode on Bonaire and the thick one on the other chips.
+- PRT tile-mode indices on GFX6: depth 16 bits 3, depth 32 bits 6; colour 8 bits 21, 16 bits 22, 32 bits 23, 64 bits 24, 128
+  bits 25.
+
+96-bit elements (three 32-bit channels): the address library treats them as 32-bit elements with three times the width, and
+allows only linear aligned. The generic library form (Evergreen family, `addrlib1.cpp`) divides a level-0 pitch by 3 before
+power-of-two padding, rounds it up to a power of two and multiplies by 3 again. The GFX6/GFX7 overrides
+(`HwlPreHandleBaseLvl3xPitch`, `HwlPostHandleBaseLvl3xPitch` in `siaddrlib.cpp`) do not: they call the generic helper but drop
+its result, so the three-times-wide pitch (in 32-bit units) is padded directly; with power-of-two padding (requested only for
+surfaces with more than one level) it becomes a power of two in 32-bit units, which is not a whole number of 96-bit pixels.
+Mesa (`ac_surface.c`) only creates single-level 96-bit linear surfaces
+with the width aligned to 16 pixels (192 bytes, the least common multiple of 12 and 64), so each row starts on a 64-byte
+boundary.
 
 ## 10. Command submission
 
@@ -1272,9 +1413,16 @@ Opcodes (GFX6 / GFX7 where they differ):
 
 Indirect-buffer opcodes on GFX6: radeon emits `INDIRECT_BUFFER` 0x32 and `INDIRECT_BUFFER_CONST` 0x31; the amdgpu GFX6 code
 emits 0x3F for the draw-engine IB (the GFX7 opcode) and 0x31 for the constant-engine IB. Mesa's header names 0x32 "GFX6 only"
-and gives 0x33 as the constant-engine IB for every generation, but Mesa itself never emits a constant-engine IB. A GFX6 driver
-should use 0x32 and 0x31 as radeon does; whether the GFX6 microcode also accepts 0x3F and 0x33 is (unverified) beyond the
-amdgpu driver using 0x3F.
+and gives 0x33 as the constant-engine IB for every generation, but Mesa itself never emits a constant-engine IB. Mesa uses
+0x3F inside its own buffers only for IB chaining, which it enables from GFX7 on (`has_chaining` in the amdgpu winsys, radv's
+`chain_ib`); its IB parser accepts 0x32 and 0x3F as the same packet.
+
+The two kernel drivers load different GFX6 command-processor images (linux-firmware `radeon/` and `amdgpu/` directories,
+inspected as files only: both are amdgpu-style v1 containers with 8576-byte payloads). Their `ucode_version` header words
+differ: Tahiti and Hainan PFP 0x4F (radeon) and 0x54 (amdgpu); Tahiti and Oland ME 0x8E and 0x91; Tahiti CE 0x39 and 0x3D,
+and the payloads differ. So the amdgpu images accept 0x3F, which amdgpu emits on every GFX6 ring. A driver should pair the
+opcodes with the image it loads: 0x32 and 0x31 with the radeon images, 0x3F and 0x31 with the amdgpu images. Whether the older
+radeon images accept 0x3F, and whether any GFX6 image accepts 0x33, has no source; see the hardware-test list in section 19.
 
 Body layouts and field encodings of the common packets are in section 7 of
 [SouthernSeaIslands.StateRegisters.md](SouthernSeaIslands.StateRegisters.md) and in the `Packet 3 types` groups of
@@ -1434,16 +1582,108 @@ Header: command in bits 31:28, flag b bit 26, flag t bit 23, flag s bit 22, coun
 | WRITE | header (count = data words); destination low & 0xFFFFFFFC; destination high & 0xFF; data words |
 | COPY, word aligned | header (b = 0, count = words, at most 0xFFFFF); destination low & 0xFFFFFFFC; source low & 0xFFFFFFFC; destination high & 0xFF; source high & 0xFF |
 | COPY, byte aligned | header (b = 1, count = bytes, at most 0xFFFFF); destination low; source low; destination high & 0xFF; source high & 0xFF |
-| INDIRECT_BUFFER | header (4 << 28) | (VMID << 20); IB address low & 0xFFFFFFE0; (IB length in words << 12) | (address high & 0xFF). The packet must end on an 8-word boundary: pad with NOP until (write pointer & 7) == 5 before it. IBs are aligned to 32 bytes |
+| INDIRECT_BUFFER | header (4 << 28) \| (VMID << 20); IB address low & 0xFFFFFFE0; (IB length in words << 12) \| (address high & 0xFF). The packet must end on an 8-word boundary: pad with NOP until (write pointer & 7) == 5 before it. IBs are aligned to 32 bytes |
 | FENCE | header (6 << 28); address low & 0xFFFFFFFC; address high & 0xFF; sequence number |
 | TRAP | header (7 << 28): raises the engine's trap interrupt; emitted after a fence |
 | SEMAPHORE | header (5 << 28) with s = 0 wait, s = 1 signal; address low & 0xFFFFFFFC; address high & 0xFF |
-| SRBM_WRITE | header (9 << 28); (0xF << 16) | (register offset >> 2); value |
+| SRBM_WRITE | header (9 << 28); (0xF << 16) \| (register offset >> 2); value |
 | CONSTANT_FILL | header (count = words); destination low & 0xFFFFFFFC; fill value; destination address bits 39:32 placed in bits 23:16 of the fourth word (address high << 16) |
 
 A copy of n bytes is split into packets of at most 0xFFFFF bytes (radeon), 0xFFFF8 bytes (amdgpu, which also limits fills to
 0xFFFF8 bytes) or 0xFFFE0 bytes / 0x3FFFE0 with word alignment (Mesa's limits for user-space copies). After the engine's fence
 the radeon driver also flushes HDP with an `SRBM_WRITE` of 1 to `HDP_MEM_COHERENCY_FLUSH_CNTL`.
+
+The COPY header's bits 27:20 are a sub-command byte; the b and t flags above are its bits 0x40 and 0x08. PAL's header for this
+engine (`DMA_CMD_HEADER_CAYMAN`, used for GFX6) splits the byte further: bit 26 "r8xx command" (0x40), bit 23 tiling (0x08) and
+bits 22:20 a 3-bit command id (0x07); PAL uses id 1 for the partial (sub-rectangle) copies and id 5 for the tiled-to-tiled copy
+(PAL). The radeon command checker (`evergreen_dma_cs_parse`, shared by GFX6) accepts these sub-commands, with the packet length
+in words and the positions of the address words it relocates:
+
+| Sub-command | Copy | Words | Address words |
+|---|---|---|---|
+| 0x00 | linear, word aligned | 5 | destination 1 low, source 2 low; destination 3 high, source 4 high |
+| 0x08 | linear to tiled or tiled to linear (bit 31 of word 2 = to linear) | 9 | tiled 1 (>> 8); linear 7 low, 8 high |
+| 0x40 | linear, byte aligned | 5 | as 0x00 |
+| 0x41 | linear sub-rectangle ("partial") | 9 | source 1 low, 2 high; destination 4 low, 5 high |
+| 0x44 | linear broadcast to two destinations | 7 | destination 1, destination 2, source low in 1 to 3; highs in 4 to 6 |
+| 0x48 | linear to tiled, frame to field | 10 | destinations 1, 2 (>> 8); source 8 low, 9 high |
+| 0x49 | linear/tiled sub-rectangle | 12 | tiled 1 (>> 8); linear 7 low, 8 high |
+| 0x4B | linear to tiled broadcast | 10 | destinations 1, 2 (>> 8); source 8 low, 9 high |
+| 0x4C | linear/tiled in tile units | 9 | tiled 1 (>> 8); linear 7 low, 8 high |
+| 0x4D | tiled to tiled sub-rectangle (tile units) | 13 | source 1, destination 4 (>> 8) |
+| 0x4F | linear to tiled broadcast in tile units | 10 | destinations 1, 2 (>> 8); source 8 low, 9 high |
+
+The 0x44 broadcast is fully described by its address words (count in the header as for 0x00). The tiled copies use these
+words. Field widths are from PAL's `sdma10_pkt_struct.h` (the `si_bits` variants where GFX6 differs from Cayman); Mesa 19.3
+`si_dma.c` (0x08 only) puts every field it writes at the same shift.
+
+Tiled copy 0x08, 9 words (Mesa 19.3 and PAL):
+
+| Word | Content |
+|---|---|
+| 0 | header: command 3, sub-command 0x08, count = dwords copied by this packet |
+| 1 | tiled surface address bits 39:8 |
+| 2 | 17:16 `MACRO_TILE_ASPECT`; 19:18 `BANK_WIDTH`; 22:21 `BANK_HEIGHT`; 26:24 log2(bytes per element); 30:27 `ARRAY_MODE`; 31 direction (1 tiled to linear, 0 linear to tiled); other bits reserved |
+| 3 | 10:0 pitch in tiles - 1 (pitch in elements / 8 - 1); 29:16 tiled height in elements - 1 |
+| 4 | 21:0 slice size in tiles - 1 (pitch * height / 64 - 1); 30:26 `PIPE_CONFIG` |
+| 5 | 13:0 tiled x; 28:18 tiled z |
+| 6 | 13:0 tiled y; 23:21 log2(tile split bytes / 64); 26:25 `NUM_BANKS`; 28:27 `MICRO_TILE_MODE`; 31:30 tiled-surface swap mode |
+| 7 | linear address bits 31:2 (the address of the first copied element; bits 1:0 ignored) |
+| 8 | 7:0 linear address bits 39:32; 31:30 linear-surface swap mode |
+
+The tile-mode fields take the hardware encodings of the GFX6 tile-mode word (9.8). Mesa split a copy into packets of at most
+0x3FFFE0 bytes, whole rows each, advancing tiled y and the linear address per packet, and required the pitch, x, y and height to
+be multiples of 8, equal pitches, x = 0 and the full width and height of the level. Mesa 19.3 disabled this path for
+everything but buffer copies after random GPU lock-ups were reported (freedesktop.org bugs 85647 and 83500); the cause was
+never found. PAL never emits 0x08; it uses 0x49 for all linear/tiled copies. Evergreen and Cayman use the same packet without
+`PIPE_CONFIG` in word 4 and with the non-displayable flag at bit 28 of word 6 (Mesa amber `r600/evergreen_state.c`; PAL's
+Evergreen variant also has a "virtual address" bit 29 there).
+
+Linear sub-rectangle 0x41, 9 words (PAL `DMA_CMD_PACKET_L2L_PARTIAL_COPY`, `oss1DmaCmdBuffer.cpp`):
+
+| Word | Content |
+|---|---|
+| 0 | header: command 3, sub-command 0x41; PAL leaves the count field 0 |
+| 1 | source address bits 31:2 (the first element of the rectangle) |
+| 2 | 7:0 source address bits 39:32; 9:8 swap mode; 10 virtual-address flag (PAL writes 0); 31:13 source row pitch (PAL writes it in bytes) |
+| 3 | source slice pitch (PAL writes it in bytes) |
+| 4 to 6 | destination, as words 1 to 3 |
+| 7 | 13:0 width, 29:16 height, in elements (not minus one) |
+| 8 | 10:0 depth (not minus one); 31:29 log2(bytes per element) |
+
+PAL requires both addresses and the row width in bytes to be multiples of 4.
+
+Linear/tiled sub-rectangle 0x49, 12 words (PAL `DMA_CMD_PACKET_L2TT2L_PARTIAL_COPY`): words 1 to 6 are those of 0x08 (tiled
+base, tiling word, pitch/height, slice/`PIPE_CONFIG`, x/z, y/tile split/banks/micro mode/swap); word 7 the linear address bits
+31:2 of the rectangle's first element; word 8 as word 2 of 0x41 (address high, swap, row pitch in 31:13); word 9 the linear
+slice pitch; word 10 width (13:0) and height (29:16); word 11 depth (10:0). PAL leaves the header count and the element-size
+field of word 11 at 0 (the element size is in word 2) and requires tiled x times bytes per element and the width in bytes to be
+multiples of 4.
+
+Tiled-to-tiled sub-rectangle 0x4D, 13 words (PAL `DMA_CMD_PACKET_T2T_PARTIAL_COPY`, `WriteCopyImageTiledToTiledCmd`):
+
+| Word | Content |
+|---|---|
+| 0 | header: command 3, sub-command 0x4D, count 0 |
+| 1 | source tiled base bits 39:8 |
+| 2 | source: 10:0 pitch in tiles - 1, 29:16 height - 1 |
+| 3 | source: 21:0 slice in tiles - 1, 30:26 `PIPE_CONFIG` |
+| 4 to 6 | destination, as words 1 to 3 |
+| 7 | tiling word for both surfaces: 2:1 source swap; 5:3 log2(tile split / 64); 8:7 `NUM_BANKS`; 10:9 `MICRO_TILE_MODE`; 13:12 destination swap; 17:16 `MACRO_TILE_ASPECT`; 19:18 `BANK_WIDTH`; 22:21 `BANK_HEIGHT`; 26:24 log2(bytes per element); 30:27 `ARRAY_MODE`; 31 direction (PAL writes 0) |
+| 8 | destination x / 8 in 13:3, source x / 8 in 29:19 (x in elements, a multiple of 8) |
+| 9 | destination y / 8 in 13:3, source y / 8 in 29:19 |
+| 10 | 10:0 destination z, 26:16 source z |
+| 11 | width / 8 in 13:3, height / 8 in 29:19 |
+| 12 | 10:0 depth |
+
+PAL fills word 7 from the source surface only, so both surfaces must have the same tiling parameters.
+
+Width defect of the sub-rectangle copies (PAL `GetNextExtentAndOffset`, `CalcBadModValue`, which describes it as a hardware
+shift defect): a width in elements that is a multiple of 0x4000 >> log2(bytes per element) does not copy correctly. PAL then
+copies all but the last 8 elements in one packet and the last 8 in a second, with x and the linear address advanced.
+
+The tiling words of the frame-to-field (0x48), broadcast (0x4B, 0x4F) and tile-unit (0x4C) sub-commands have no source; no
+driver uses them, and 0x41, 0x49 and 0x4D cover every copy a driver makes (section 19).
 
 ### 10.9 SDMA packets (GFX7)
 
@@ -1459,13 +1699,14 @@ WRITE sub-opcodes: 0 linear, 1 tiled.
 | WRITE linear | header; destination low; destination high; word count; data words |
 | INDIRECT_BUFFER | header with extra bits = VMID & 0xF; IB address low & 0xFFFFFFE0; address high; length in words. The packet (4 words) must end on an 8-word boundary: pad with NOP until (write pointer & 7) == 4 before it |
 | FENCE | header; address low; address high; sequence number |
-| TRAP | header; 0 |
+| TRAP | header only (1 word on GFX7: radeon and amdgpu `cik_sdma.c`, PAL `sdma20_pkt_struct.h`; SDMA 2.4 and later add an interrupt-context word) |
 | SEMAPHORE | header with extra bits: bit 13 (O) 0 = increment, 1 = write 1; bit 14 (S) 1 = signal, 0 = wait; bit 15 (M) mailbox mode; address low & 0xFFFFFFF8; address high |
-| POLL_REG_MEM | header with extra bits: operation << 10 (0 poll, 1 write-wait-write), function << 12 (as `WAIT_REG_MEM`), bit 15 = memory instead of register; address or register >> 2; second register or address high; reference; mask; (retry count << 16) | poll interval |
+| POLL_REG_MEM | header with extra bits: operation << 10 (0 poll, 1 write-wait-write), function << 12 (as `WAIT_REG_MEM`), bit 15 = memory instead of register; address or register >> 2; second register or address high; reference; mask; (retry count << 16) \| poll interval |
 | CONSTANT_FILL | header (extra bits: fill element size << 14, 0 = byte fill, 2 = dword fill; the amdgpu driver passes 0); destination low; destination high; fill value; byte count |
 | GENERATE_PTE_PDE | section 9.3 |
 | SRBM_WRITE | header with extra bits = byte enable << 12 (0xF000 for all four); register offset >> 2; value |
 | TIMESTAMP | sub-opcode 0 set local, 1 get local, 2 get global |
+| COND_EXEC | header; address low; address high; bits 13:0 = number of following words whose execution depends on the value at the address. 4 words on SDMA 2.0 (PAL, which uses it for boolean predication of DMA work); SDMA 2.4 inserts a reference word before the count. No Linux GFX7 code emits it, and the sources read do not state the polarity of the test, so a driver should not rely on it |
 
 After a fence, the radeon driver emits TRAP and then an HDP flush (10.5).
 
@@ -1474,16 +1715,61 @@ elements, slice pitches in elements per slice; the GFX7 forms take width, height
 
 | Packet | Words |
 |---|---|
-| COPY linear sub-window (sub-opcode 4), 13 words | 0: header, log2(bytes per element) in bits 31:29; 1-2: source address low, high; 3: source x (15:0), y (31:16); 4: source z (low bits) and source pitch - 1 (from bit 16, pitch at most 16384); 5: source slice pitch - 1; 6-7: destination address low, high; 8: destination x, y; 9: destination z and pitch - 1 as word 4; 10: destination slice pitch - 1; 11: width (15:0) and height (31:16); 12: depth |
-| COPY tiled sub-window (sub-opcode 5), 14 words | 0: header, bit 31 = direction (1 tiled to linear, 0 linear to tiled); 1-2: tiled surface address low, high (base, 256-byte aligned); 3: tiled x, y; 4: tiled z (15:0) and pitch in tiles - 1 (bits 31:16, pitch in tiles = pitch / 8); 5: slice pitch in tiles - 1 (slice size in elements / 64 - 1); 6: tiling information (below); 7-8: linear address low, high; 9: linear x, y; 10: linear z (15:0) and linear pitch - 1 (31:16); 11: linear slice pitch - 1; 12: width (15:0), height (31:16); 13: depth |
+| COPY linear sub-window (sub-opcode 4), 13 words | 0: header, log2(bytes per element) in bits 31:29; 1-2: source address low, high; 3: source x (15:0), y (31:16); 4: source z (11:0) and source pitch - 1 (29:16, pitch at most 16384); 5: source slice pitch - 1; 6-7: destination address low, high; 8: destination x, y; 9: destination z and pitch - 1 as word 4; 10: destination slice pitch - 1; 11: width (15:0) and height (31:16); 12: depth |
+| COPY tiled sub-window (sub-opcode 5), 14 words | 0: header, bit 31 = direction (1 tiled to linear, 0 linear to tiled); 1-2: tiled surface address low, high (base, 256-byte aligned); 3: tiled x, y; 4: tiled z (11:0) and pitch in tiles - 1 (27:16, pitch in tiles = pitch / 8); 5: slice pitch in tiles - 1 (slice size in elements / 64 - 1); 6: tiling information (below); 7-8: linear address low, high; 9: linear x, y; 10: linear z (11:0) and linear pitch - 1 (29:16); 11: linear slice pitch - 1; 12: width (15:0), height (31:16); 13: depth |
 
-Tiling-information word of the tiled sub-window copy: bits 2:0 log2(bytes per element); bits 6:3 `ARRAY_MODE`; bits 10:8
-`MICRO_TILE_MODE_NEW`; from bit 11 log2(tile split bytes / 64); from bit 15 bank width; from bit 18 bank height; from bit 21
-number of banks; from bit 24 macro-tile aspect (these four in the 2-bit encodings of `GB_MACROTILE_MODE`, zero for 1D modes);
-from bit 26 `PIPE_CONFIG` (5 bits). Field widths not stated here were not given in the sources (unverified). Limits: width
-and height at most 16383, linear pitch a multiple of max(1, 4 / bytes per element) and at most 16384, linear slice pitch a
-multiple of 4 when the copy uses depth. The tile-to-tile sub-window copy (sub-opcode 6) and the structure-of-arrays copy are
-not described here (section 19). SDMA 1.0 to 3.x cannot ignore page faults on unmapped sparse pages (Mesa `ac_gpu_info.c`).
+Every field of every SDMA packet, with exact bit ranges, is in
+[SouthernSeaIslands.SdmaPackets.md](SouthernSeaIslands.SdmaPackets.md) (generated from the SDMA 2.4 packet header of the
+amdgpu driver, compared field by field with PAL's SDMA 2.0 header `sdma20_pkt_struct.h`; the differences are listed at the
+top of the companion). The field ranges that matter for the copies above: x and y 13:0 and 29:16; z 11:0 on SDMA 2.0 (PAL;
+10:0 in the SDMA 2.4 header); linear pitch - 1 29:16 and linear slice pitch - 1 27:0; tiled pitch in tiles - 1 27:16 (12 bits;
+Mesa keeps it below 2^11) and slice in tiles - 1 21:0; rectangle width 13:0, height 29:16 and depth 11:0 (PAL; 10:0 in SDMA
+2.4). Mesa 19.3 keeps depth below 2048, inside both.
+
+Tiling-information word (word 6 of the tiled sub-window copy, words 6 and 12 of the tile-to-tile copy):
+
+| Bits | Field | Value |
+|---|---|---|
+| 2:0 | `element_size` | log2(bytes per element). In the destination word of a tile-to-tile copy PAL's SDMA 2.0 header names the field `dst_element_size` and the SDMA 2.4 header leaves it reserved; Mesa writes 0 there |
+| 6:3 | `array_mode` | `ARRAY_MODE` of the tile-mode entry |
+| 10:8 | `mit_mode` | `MICRO_TILE_MODE_NEW` |
+| 13:11 | `tilesplit_size` | log2(tile split bytes / 64) |
+| 16:15 | `bank_w` | `BANK_WIDTH` of the macro-tile entry (2-bit encoding) |
+| 19:18 | `bank_h` | `BANK_HEIGHT` |
+| 22:21 | `num_bank` | `NUM_BANKS` |
+| 25:24 | `mat_aspt` | `MACRO_TILE_ASPECT` |
+| 30:26 | `pipe_config` | `PIPE_CONFIG` |
+
+Requirements Mesa 19.3 (`cik_sdma.c`, the last version with a GFX7 SDMA texture-copy path) checks before using these packets
+on GFX7:
+
+- Linear sub-window: pitches at most 16384, slice pitches at most 2^28, width and height below 16384 and depth below 2048 (GFX7
+  rejects the maximum value itself). On Bonaire and Kaveri, x + width and y + height must not equal 16384.
+- Tiled sub-window: tiled base 256-byte aligned; linear address 4-byte aligned; linear pitch, linear x, tiled x and width
+  multiples of max(1, 4 / bytes per element); not the rotated micro mode; tile split at most 4 KiB; pitch in tiles - 1 below
+  2^11; slice in tiles - 1 below 2^22. Width, height and depth below 16384, 16384 and 2048. Bonaire and Kaveri: not with a
+  linear pitch of 16384 at 16 bytes per element. Bonaire, Kaveri and Kabini: tiled x + width and tiled y + height must not
+  equal 16384. The engine reads the linear surface in units of a granularity, so the first linear access starts
+  (tiled x mod g) elements before the linear start and the last one is rounded up to g; the driver must make sure that range is
+  mapped. g in elements: display micro mode 64 / (8 * bpe) for 1 byte per element, else 128 / (8 * bpe); thin and depth micro
+  modes 64 / (8 * bpe) up to 2 bytes, 128 / (8 * bpe) up to 8 bytes, 256 / (8 * bpe) above (bpe in bytes; Mesa computes
+  these in integer arithmetic).
+- Tile-to-tile (sub-opcode 6), 15 words: 0 header; 1-2 source address (256-byte aligned); 3 source x | y << 16; 4 source z |
+  source pitch in tiles - 1 << 16; 5 source slice in tiles - 1; 6 source tiling information (with `element_size`); 7-8
+  destination address; 9 destination x | y << 16; 10 destination z | pitch in tiles - 1 << 16; 11 destination slice in tiles -
+  1; 12 destination tiling information (`element_size` 0); 13 width | height << 16; 14 depth. Source and destination x and y,
+  width and height multiples of 8 (a region that ends at the surface edge may be rounded up to 8); equal micro tile modes; tile
+  splits at most 4 KiB; the GFX7 size limits above; on Bonaire, Kaveri and Kabini x + width and y + height must not equal
+  16384. GFX7 takes width, height and depth as plain values; GFX8 and later take width - 8, height - 8 and depth - 1 here (and
+  minus 1 in the other sub-window copies).
+- Structure-of-arrays copy (COPY_STRUCT, sub-opcode 3, PAL `SDMA_SUBOP_COPY_SOA`), 8 words: 0 header; 1-2 structure buffer
+  address; 3 start index; 4 element count; 5 `stride` (10:0) with `struct_sw` (17:16), `struct_ha` (22), `linear_sw` (25:24)
+  and `linear_ha` (30); 6-7 linear address. Bit 31 of the header is named `detile`. The SDMA 2.0 header in PAL gives the same
+  layout. No Linux, Mesa or PAL code emits this packet. The GFX6 DMA engine's counterpart in PAL is named a linear-to-structure /
+  structure-to-linear copy with a one-bit `d` field, which suggests that `detile` selects the direction, but no source states
+  it, nor the unit of `stride` (section 19). A driver does not need the packet: buffer copies use COPY linear.
+
+SDMA 1.0 to 3.x cannot ignore page faults on unmapped sparse pages (Mesa `ac_gpu_info.c`).
 
 ### 10.10 User command validation
 
@@ -1666,6 +1952,111 @@ Defaults Mesa establishes once per context on these chips (`ac_cmdbuf.c`): gener
 scissor top-left = window-offset disabled, screen scissor top-left 0; the raster configuration of 11.3; `VGT_GS_PER_ES` 128,
 `VGT_ES_PER_GS` 0x40, `VGT_MAX_VTX_INDX` 0xFFFFFFFF, `VGT_MIN_VTX_INDX` 0, `VGT_INDX_OFFSET` 0; `VGT_INSTANCE_STEP_RATE_0` 1.
 
+### 11.8 Stream-out (transform feedback)
+
+On these chips stream-out is done by the last geometry stage (the VS hardware stage) writing to ordinary buffers with buffer
+store instructions; the VGT only counts primitives, checks for overflow and tells each wave where to write. Sequence from
+radeonsi (`si_state_streamout.c`, `ac_cmdbuf.c`) and the shader lowering in `ac_nir_prerast_utils.c`:
+
+1. Registers per buffer n (0 to 3), 16 bytes apart from `VGT_STRMOUT_BUFFER_SIZE_0` (0x28AD0): `BUFFER_SIZE_n` = (buffer offset
+   + size) / 4 (in words, counted from the start of the buffer object); `VTX_STRIDE_n` (0x28AD4, bits 9:0) = stride in words;
+   `BUFFER_OFFSET_n` (0x28ADC) is written by the packet in step 3. `VGT_STRMOUT_CONFIG` (0x28B94): `STREAMOUT_0_EN` to
+   `_3_EN` (bits 0 to 3), `RAST_STREAM` (6:4), `RAST_STREAM_MASK` (11:8), `USE_RAST_STREAM_MASK` (31).
+   `VGT_STRMOUT_BUFFER_CONFIG` (0x28B98): four bits per stream (stream k at bits 4k+3:4k) saying which buffers it writes. Mesa
+   enables all four streams whenever stream-out or a primitives-generated query is active, and sets the buffer mask to the bound
+   buffers repeated for each stream (the shader decides what goes where).
+2. Shader side: `SPI_SHADER_PGM_RSRC2_VS` `SO_EN` (bit 12) and `SO_BASE0_EN` to `SO_BASE3_EN` (bits 8 to 11, one per buffer
+   with a non-zero stride). The hardware then loads, after the user SGPRs, a stream-out configuration SGPR (bits 22:16 = number
+   of vertices this wave may write; bits 25:24 = stream index, used by a GS copy shader), a write-index SGPR (first vertex
+   index of this wave in the buffers) and one offset SGPR per enabled buffer (buffer offset in words). Thread t of the wave, if
+   t < that vertex count, writes its outputs at byte (write index + t) * stride + offset * 4 of each buffer, through a buffer
+   descriptor the driver passes in user data. The descriptor's size covers the whole buffer from its start.
+3. Begin (each time stream-out is resumed): flush the VGT stream-out state: write 0 to `CP_STRMOUT_CNTL` (GFX6 0x84FC with
+   `SET_CONFIG_REG`, GFX7 0x300FC with `SET_UCONFIG_REG`); `EVENT_WRITE` `SO_VGTSTREAMOUT_FLUSH` (event 31); `WAIT_REG_MEM`
+   until bit 0 (`OFFSET_UPDATE_DONE`) of `CP_STRMOUT_CNTL` equals 1, polling interval 4. Then for each buffer write
+   `BUFFER_SIZE_n` and `VTX_STRIDE_n` and emit `STRMOUT_BUFFER_UPDATE` (opcode 0x34, 5 body words): control word = bit 0
+   store-filled-size, bits 2:1 offset source (0 from the packet, 1 from the VGT's filled size, 2 from memory, 3 none), bit 7
+   data type (1 = offsets in bytes), bits 9:8 buffer select; then two destination words, two source words. To start from the
+   beginning: source = packet, source word 1 = buffer offset / 4. To append after a pause: source = memory, source words =
+   address of the saved filled size.
+4. End (pause or unbind): the same flush as step 3, then per buffer `STRMOUT_BUFFER_UPDATE` with store-filled-size set, offset
+   source none, data type 1 and the destination words = address of a 4-byte slot; the CP writes the buffer's filled size (in
+   bytes) there. Then `BUFFER_SIZE_n` = 0, so that a primitives-written query does not count while no buffer is bound.
+5. Draw from stream-out (`DrawTransformFeedback`): `VGT_STRMOUT_DRAW_OPAQUE_VERTEX_STRIDE` (0x28B30) = stride in bytes; copy the
+   saved filled size into `VGT_STRMOUT_DRAW_OPAQUE_BUFFER_FILLED_SIZE` (0x28B2C) with `COPY_DATA` (memory to register);
+   `VGT_STRMOUT_DRAW_OPAQUE_OFFSET` (0x28B28) = 0; `DRAW_INDEX_AUTO` with the draw initiator's `USE_OPAQUE` bit (bit 6).
+6. Before stream-out writes, finish all readers of the buffers (pixel, compute and PFP-to-ME synchronisation, section 10.4).
+
+### 11.9 Queries
+
+All query results are written by the GPU into a buffer the driver allocates, as begin/end pairs that the driver subtracts. The
+64-bit values carry a "valid" flag in bit 63 on the counters written by the render backends and the VGT; a pair is used only
+when both values have it set. Sequences from radeonsi `si_query.c`:
+
+- Occlusion (samples passed, and the any-samples-passed predicates). Enable counting with `DB_COUNT_CONTROL` (0x28004): GFX6
+  `PERFECT_ZPASS_COUNTS` (bit 1, for exact counts) and `SAMPLE_RATE` (6:4) = log2(samples), with `ZPASS_INCREMENT_DISABLE`
+  (bit 0) clear; GFX7 additionally `ZPASS_ENABLE` (11:8) = 1, `SLICE_EVEN_ENABLE` (27:24) = 1, `SLICE_ODD_ENABLE` (31:28) = 1.
+  To stop counting: GFX6 `ZPASS_INCREMENT_DISABLE` = 1, GFX7 the whole register 0. Begin: `EVENT_WRITE` (2 body words of
+  address) with event `ZPASS_DONE` (21), event index 1, address = slot. Every render backend writes its 64-bit count at
+  slot + 16 * RB index; the end event uses slot + 8, so each RB has begin at +0 and end at +8 of its 16 bytes. The slot is
+  16 * (maximum RB count) bytes plus 16 for a fence. Before use, the driver fills the high words of the entries of RBs that are
+  disabled on this chip with 0x80000000 (valid, zero), because those never write. Result = sum over RBs of end - begin.
+- Pipeline statistics: `EVENT_WRITE` `SAMPLE_PIPELINESTAT` (30), index 2, address = slot (begin) and slot + 88 (end). Eleven
+  64-bit counters in this order: PS invocations, clipper primitives out, clipper invocations, VS invocations, GS invocations,
+  GS primitives, input-assembler primitives, input-assembler vertices, HS invocations, DS invocations, CS invocations. These
+  have no valid bit. Counting is switched on and off with the events `PIPELINESTAT_START` (25) and `PIPELINESTAT_STOP` (26),
+  which radeonsi emits while any pipeline-statistics or stream-out query is active and around internal blits.
+- Stream-out statistics (primitives generated, primitives written, overflow): `EVENT_WRITE` with event
+  `SAMPLE_STREAMOUTSTATS` (32), `_STATS1` (1), `_STATS2` (2) or `_STATS3` (3) for streams 0 to 3, index 3; begin at slot,
+  end at slot + 16. Each sample is two 64-bit values: primitives needed (generated) at +0 and primitives written at +8. Overflow
+  = written differs from needed. Stream-out must be enabled in `VGT_STRMOUT_CONFIG` for the generated count to advance (11.8).
+- Timestamps and elapsed time: `EVENT_WRITE_EOP` (GFX6) or `RELEASE_MEM` (GFX7) with event `BOTTOM_OF_PIPE_TS` (40), data
+  select = 64-bit GPU clock, interrupt none (section 10.4).
+- Predicated rendering: `SET_PREDICATION` (0x20, 2 body words): address low (16-byte aligned), then bits 7:0 address bits
+  39:32, bit 8 draw when visible (1) or when not visible (0), bit 12 hint (0 wait for the final result, 1 draw if it is not
+  yet written), bits 18:16 operation (0 clear, 1 occlusion result, 2 primitive count, 3 64-bit boolean), bit 31 continue (combine
+  with the previous predicate, for results spread over several buffers). Values from Mesa 19.3 `sid.h`.
+
+### 11.10 Depth and colour compression
+
+HTILE (9.10) holds, per 8 x 8 depth tile, hierarchical depth (HiZ) and stencil (HiS) summaries and the compression state; CMASK
+holds per-tile fast-clear state of a colour buffer; FMASK the per-pixel sample-to-fragment mapping. Sequences from radeonsi
+(Mesa 19.3 `si_clear.c`, `si_texture.c`, `si_state.c`; current `gfx/si_blit.c`):
+
+- Enabling HTILE: `DB_Z_INFO.TILE_SURFACE_ENABLE` = 1 and `ALLOW_EXPCLEAR` = 1; for a depth-only surface
+  `DB_STENCIL_INFO.TILE_STENCIL_DISABLE` = 1 (all of HTILE used for depth); with stencil, `DB_STENCIL_INFO.ALLOW_EXPCLEAR` only
+  for single-sample surfaces (Mesa saw corruption on Cape Verde and Bonaire with multisampled fast stencil clears);
+  `DB_HTILE_DATA_BASE` = HTILE address >> 8; `DB_HTILE_SURFACE` (0x28ABC) = `FULL_CACHE` (bit 1). `DB_Z_INFO.ZRANGE_PRECISION`
+  = 1 unless the last depth clear value was 0. `DB_RENDER_OVERRIDE2` (0x28010): `DECOMPRESS_Z_ON_FLUSH` (bit 8) with 4 or more
+  samples. TC-compatible HTILE (readable by the texture unit) is a GFX8 feature; on these chips a depth surface must be
+  decompressed before it is sampled.
+- Initial contents: HTILE is cleared to 0 when the surface is created; CMASK of a multisampled surface with FMASK to 0xCCCCCCCC.
+- Fast depth/stencil clear: only when the whole surface (all layers of the level) is cleared. Set `DB_DEPTH_CLEAR` (0x2802C,
+  float) and `DB_STENCIL_CLEAR` (0x28028, bits 7:0) to the new values; when the value differs from the previous fast clear,
+  set `DISABLE_ZMASK_EXPCLEAR_OPTIMIZATION` (bit 5) / `DISABLE_SMEM_EXPCLEAR_OPTIMIZATION` (bit 6) of `DB_RENDER_OVERRIDE2`
+  for this clear. Set `DB_RENDER_CONTROL` (0x28000) `DEPTH_CLEAR_ENABLE` (bit 0) / `STENCIL_CLEAR_ENABLE` (bit 1), draw a
+  full-surface rectangle with depth/stencil writes enabled, then clear those bits again. Only HTILE is written.
+- Depth decompression (in place, before sampling or CPU access): `DB_RENDER_CONTROL` `DEPTH_COMPRESS_DISABLE` (bit 6) and/or
+  `STENCIL_COMPRESS_DISABLE` (bit 5); draw a full-surface rectangle per level and layer with a depth-stencil state that tests and
+  writes nothing; clear the bits. Depth copy to a colour surface instead: `DEPTH_COPY` (bit 2), `STENCIL_COPY` (bit 3),
+  `COPY_CENTROID` (bit 7) = 1, `COPY_SAMPLE` (11:8) = sample index, with the colour target bound, one draw per sample.
+- Colour fast clear: needs a tiled surface and the whole of mip level 0 (`FAST_CLEAR` is masked off for other levels). Mesa
+  19.3 allowed CMASK and HTILE on 1D-tiled surfaces only with the amdgpu kernel driver (`htile_cmask_support_1d_tiling`, set
+  in the amdgpu query path, not by the radeon winsys). Write the clear colour into `CB_COLORn_CLEAR_WORD0/1` (in the surface
+  format), clear CMASK of the level to 0 with a buffer fill, and set `CB_COLORn_INFO.FAST_CLEAR`. Mesa skips it for single-sample surfaces whose width times height is at most 512 * 512 pixels, where
+  the elimination pass costs more than it saves. After a fast clear the surface must be "eliminated" before anything but the
+  colour block reads it.
+- Fast-clear elimination: `CB_COLOR_CONTROL.MODE` (0x28808, bits 6:4; values 0 disable, 1 normal, 2 eliminate fast clear,
+  3 resolve, 4 decompress, 5 FMASK decompress) = 2, blend disabled, colour write mask
+  0xF on target 0, bind the surface as target 0 and draw a full-surface rectangle per level and layer. The CB writes the clear
+  colour into every tile that CMASK marks cleared.
+- FMASK decompression (multisampled colour, before sampling): the same with `MODE` = `CB_FMASK_DECOMPRESS`; it also eliminates
+  fast clears. Flush and invalidate the CB caches (`FLUSH_AND_INV_CB_META`, event 46) before and immediately after each FMASK
+  decompress draw: on GFX6 to GFX8 the CB's FMASK cache can write corrupt data if its lines are flushed after their context has
+  been retired.
+- Before the texture unit reads a depth or colour surface written by the DB or CB, flush and invalidate the DB/CB caches and
+  their metadata (`FLUSH_AND_INV_DB_META` 44, `FLUSH_AND_INV_CB_META` 46, then the cache-flush events of section 10.4).
+
 ## 12. Display
 
 The display engine is DCE 6.0 / 6.4 on GFX6 and DCE 8.x on GFX7 (table in section 1); Hainan has none. Mode setting is done almost
@@ -1682,9 +2073,77 @@ pipeline, DIG encoders, DisplayPort link training, hot-plug pads, audio endpoint
   GFX7 the pipe configuration. These must match the tile-mode entry the surface was allocated with.
 - Display interrupts (vertical blank, vertical line, page flip, hot plug, DisplayPort short pulse) arrive through the IH ring
   (section 14) with their own status and acknowledge registers per CRTC and per HPD pad.
-- Display watermarks need the memory bandwidth: memory clock, channel count (section 9.7) and the dram-efficiency constants of
-  the Linux drivers (`dce6_program_watermarks`, `dce8_program_watermarks`); not reproduced here (section 19).
+- Display watermarks and the line-buffer split: 12.1. Audio endpoints: 12.2.
 - The amdgpu driver can use either its legacy DCE code (`dce_v6_0.c`, `dce_v8_0.c`) or the common display core.
+
+### 12.1 Line buffer, DMIF and latency watermarks
+
+Run for every CRTC after each mode set and whenever the set of active CRTCs or the power state changes. The bandwidth and latency
+formulas are those of Evergreen ([EvergreenNorthernIslands.md](EvergreenNorthernIslands.md) section 12.5: DRAM bandwidth with
+efficiency 0.7, display share 0.3, data-return bandwidth 32 * sclk * 0.8, the latency sum, source lines per destination line,
+latency hiding, line time). Inputs: pixel clock, horizontal total and active width, scaling, interlace, 4 bytes per pixel, the
+number of active CRTCs ("heads"), the memory channel count of 9.7 (`MC_SHARED_CHMAP.NOOFCHAN` with the SI/CI decoding: codes
+0 to 8 = 1, 2, 4, 8, 3, 6, 10, 12, 16 channels), and the clocks: watermark A uses the highest DPM state's engine and memory clock,
+watermark B the lowest (the DPM clocks are in 10 kHz units and are multiplied by 10 to kHz; without DPM both use the current
+clocks). Differences of these chips (radeon `si.c` `dce6_*`, `cik.c` `dce8_*`; amdgpu `dce_v6_0.c`, `dce_v8_0.c` are the same):
+
+| Item | DCE 6 (GFX6) | DCE 8 (GFX7) |
+|---|---|---|
+| DMIF request bandwidth (MHz) | min(16 * dispclk, 32 * sclk) * 0.8 | 32 * dispclk * 0.8 |
+| Line-buffer fill bandwidth | min(available / heads, 12288 * dispclk / (2000 + 512), dispclk * bytes per pixel / 1000) | same |
+| Line-buffer register | `DC_LB_MEMORY_SPLIT` (0x6B0C + CRTC offset), `DC_LB_MEMORY_CONFIG` bits 21:20 | `LB_MEMORY_CTRL` (0x6B04 + CRTC offset): `LB_MEMORY_SIZE` bits 11:0 = 0x6B0, `LB_MEMORY_CONFIG` bits 21:20 |
+| Line-buffer choice | CRTCs are paired (0/1, 2/3, 4/5); config 0 (half, 4096 * 2 pixels) if the partner is active, 2 (whole, 8192 * 2) otherwise | config 1 (1920 * 2) for active width < 1920, 2 (2560 * 2) for < 2560, else 0 (4096 * 2); a disabled CRTC gets config 1 |
+| DMIF buffers (`PIPEn_DMIF_BUFFER_CONTROL`, 0x0CA0 + 0x20 * n, bits 2:0; poll bit 4 in 1 µs steps) | 1 for half, 2 for whole, 0 when off | 2, or 4 for widths of 2560 and more on discrete chips (2 on APUs); 0 when off |
+| Watermark select register | `DPG_PIPE_ARBITRATION_CONTROL3` (0x6CC8 + CRTC offset), `LATENCY_WATERMARK_MASK` bits 17:16 | `DPG_WATERMARK_MASK_CONTROL` (0x6CC8 + CRTC offset), `LATENCY_WATERMARK_MASK` bits 9:8 |
+| Watermark value register | `DPG_PIPE_LATENCY_CONTROL` (0x6CCC + CRTC offset; amdgpu calls it `DPG_PIPE_URGENCY_CONTROL`): bits 15:0 latency watermark, bits 31:16 line time | `DPG_PIPE_LATENCY_CONTROL` (0x6CCC), same fields |
+| Priority marks | `PRIORITY_A_CNT` (0x6B18) / `PRIORITY_B_CNT` (0x6B1C) + CRTC offset: mark bits 14:0, `PRIORITY_OFF` bit 16 (disabled CRTC), `PRIORITY_ALWAYS_ON` bit 20, computed as for Evergreen | not written |
+
+Programming order for each CRTC: save the select register; select watermark A (mask value 1) and write latency watermark A
+with the line time; select B (value 2) and write watermark B; restore the select register; on DCE 6 write the two priority
+registers. Latencies and the line time (`htotal * 1 000 000 / pixel clock in kHz`, ns) are capped at 65535. The drivers keep the
+line time and both watermarks for the SMC (display gap, section 15.4) and record ceil(line-buffer size / active width) as the
+number of lines the line buffer holds ahead of the active area, for vertical-blank timing.
+
+### 12.2 Audio endpoints (DCE 6 and DCE 8)
+
+HDMI and DisplayPort audio is served by the Azalia controller of the GPU's audio PCI function, whose codec sees one pin widget
+per audio endpoint; the general HDMI/DP audio programming (info frames, ACR, channel status) is in [DisplayCore.md](DisplayCore.md)
+section 12.11. What these chips add (radeon `dce6_afmt.c`, `radeon_audio.c`; amdgpu `dce_v6_0.c`, `dce_v8_0.c`):
+
+- Endpoints: Tahiti, Pitcairn, Cape Verde 6 (6 streams); Oland 2; Bonaire and Hawaii 7 (6 streams); Kaveri 7 (4 streams);
+  Kabini and Mullins 3 (2 streams). Endpoint i has its index/data register pair at 0x5E00 + 0x18 * i:
+  `AZ_F0_CODEC_ENDPOINT_INDEX` (+0) and `AZ_F0_CODEC_ENDPOINT_DATA` (+4). Access: write the endpoint register number to the
+  index register (bits 7:0), then read or write the data register, under a lock. On DCE 6 a write also sets
+  `AZ_ENDPOINT_REG_WRITE_EN` (bit 8) in the index register; DCE 8 does not.
+- Endpoint registers:
+
+  | Number | Name | Fields |
+  |---|---|---|
+  | 0x25 | `PIN_CONTROL_CHANNEL_SPEAKER` | `SPEAKER_ALLOCATION` 6:0, `HDMI_CONNECTION` bit 16, `DP_CONNECTION` bit 17 |
+  | 0x28 to 0x35 | `PIN_CONTROL_AUDIO_DESCRIPTOR0` to `13` | `MAX_CHANNELS` 2:0, `SUPPORTED_FREQUENCIES` 15:8, `DESCRIPTOR_BYTE_2` 23:16, `SUPPORTED_FREQUENCIES_STEREO` 31:24 (descriptor 0 only) |
+  | 0x37 | `PIN_CONTROL_RESPONSE_LIPSYNC` | `VIDEO_LIPSYNC` 7:0, `AUDIO_LIPSYNC` 15:8 (0 invalid, 255 not supported, otherwise the latency value) |
+  | 0x38 | `PIN_CONTROL_RESPONSE_HBR` | |
+  | 0x3A to 0x42 | `PIN_CONTROL_SINK_INFO0` to `8` | |
+  | 0x54 | `PIN_CONTROL_HOT_PLUG_CONTROL` | `AUDIO_ENABLED` bit 31 |
+  | 0x56 | `PIN_CONTROL_RESPONSE_CONFIGURATION_DEFAULT` | `PORT_CONNECTIVITY` 31:30 |
+
+  Descriptor n holds the audio format: 0 LPCM, 1 AC-3, 2 MPEG-1, 3 MP3, 4 MPEG-2, 5 AAC, 6 DTS, 7 ATRAC, 8 one-bit audio
+  (left 0), 9 Dolby Digital Plus, 10 DTS-HD, 11 MAT (MLP), 12 DTS (unused by the drivers), 13 WMA Pro. Frequency bits: bit 0
+  32 kHz, 1 44.1, 2 48, 3 88.2, 4 96, 5 176.4, 6 192 kHz.
+- Pin discovery: an endpoint is connected unless `PORT_CONNECTIVITY` reads 1. Give each digital encoder the first connected
+  endpoint not yet used by another encoder.
+- Routing: `AFMT_AUDIO_SRC_CONTROL` (0x713C + encoder offset) `AFMT_AUDIO_SRC_SELECT` (bits 2:0) = endpoint number.
+- From the sink's EDID: lip-sync = the video and audio latency of the EDID (the interlaced pair for interlaced modes);
+  speaker allocation = the EDID speaker block, or 5 (front left/right) when there is none, with `HDMI_CONNECTION` or
+  `DP_CONNECTION` set; for each descriptor format, the short audio descriptor of that format with the most channels gives
+  `MAX_CHANNELS` (channels - 1), `SUPPORTED_FREQUENCIES` and byte 2; descriptor 0 also gets `SUPPORTED_FREQUENCIES_STEREO`.
+- Enable or disable the endpoint with `AUDIO_ENABLED`.
+- Audio clock: `DCCG_AUDIO_DTO_SOURCE` (0x05AC): `DCCG_AUDIO_DTO0_SOURCE_SEL` from bit 0 = CRTC number (0 to 5), `DCCG_AUDIO_DTO_SEL` bit 4 (0 DTO0,
+  1 DTO1). HDMI uses DTO0: `DCCG_AUDIO_DTO0_PHASE` (0x05B0) = 24000, `DCCG_AUDIO_DTO0_MODULE` (0x05B4) = pixel clock in kHz.
+  DisplayPort uses DTO1 with phase 24000 and module = the DP reference clock: on DCE 6 at 0x05C0 / 0x05C4; on DCE 8 at 0x05B8 /
+  0x05BC, and the clock is first scaled by 100 / divider, where the divider comes from `DENTIST_DISPCLK_CNTL` (0x0490)
+  `DENTIST_DPREFCLK_WDIVIDER` (bits 30:24) decoded as: 8 to 63 give (d - 8) * 25 + 200, 64 to 95 give (d - 64) * 50 + 1600,
+  96 to 127 give (d - 96) * 100 + 3200, anything else 0 (no scaling).
 
 ## 13. Video and other engines
 
@@ -1898,14 +2357,39 @@ Other blocks (both generations; a set bit enables, clear disables, written only 
   `MC_XPB_CLK_GAT` 0x2478, `ATC_MISC_CG` 0x3350, `MC_CITF_MISC_WR_CG` 0x264C, `MC_CITF_MISC_RD_CG` 0x2648,
   `MC_CITF_MISC_VM_CG` 0x2650, `VM_L2_CG` 0x15C0.
 - DMA, GFX6: enable = clear `MEM_POWER_OVERRIDE` in `DMA_POWER_CNTL` and write `DMA_CLK_CTRL` = 0x00000100 per engine; disable =
-  set the override and write 0xFF000000. SDMA, GFX7: `SDMA0_CLK_CTRL` = 0x00000100 / 0xFF000000 and bit 8 (0x100) of
-  `SDMA0_POWER_CNTL` for light sleep.
-- BIF: the four memory light-sleep bits of `PCIE_CNTL2` (bits 16 to 19).
+  set the override and write 0xFF000000. SDMA, GFX7: enable writes `SDMA0_CLK_CTRL` = 0x00000100; disable reads the register
+  and ORs in 0xFF000000 (both drivers), so the low bits are kept. Light sleep: bit 8 (0x100) of `SDMA0_POWER_CNTL`.
+- BIF: `PCIE_CNTL2` `SLV_MEM_LS_EN` (16), `MST_MEM_LS_EN` (18), `REPLAY_MEM_LS_EN` (19) and `SLV_MEM_AGGRESSIVE_LS_EN` (17).
 - HDP: `HDP_HOST_PATH_CNTL` (0x2C00) clock-gating disable bit (bit 23) and `HDP_MEM_POWER_LS` (0x2F50) light-sleep enable (bit 0).
-- UVD: `UVD_CGC_MEM_CTRL` (UVD context space) = 0x3FFF on GFX6 / 0xFFF on GFX7, `DCM` in `UVD_CGC_CTRL`, and the SMC-space
-  `CG_CGTT_LOCAL_0` / `_1`.
+- UVD, radeon: GFX6 enable ORs 0x3FFF into `UVD_CGC_MEM_CTRL` (UVD context space), sets `DCM` in `UVD_CGC_CTRL` and writes 0 to
+  the SMC-space `CG_CGTT_LOCAL_0` / `_1` (0xFFFFFFFF on disable); GFX7 writes `UVD_CGC_MEM_CTRL` = 0xFFF (a plain write) with
+  the same `DCM` and `CG_CGTT_LOCAL` writes.
+- UVD, amdgpu: `uvd_v3_1` (GFX6) ORs 0x3FFF into `UVD_CGC_MEM_CTRL` and sets the dynamic clock mode once at engine start and
+  never writes `CG_CGTT_LOCAL_*`; `uvd_v4_2` (GFX7) ORs 0xFFF at engine start. Its dynamic clock mode set-up writes
+  `UVD_CGC_CTRL` with `CLK_GATE_DLY_TIMER` = 1, `CLK_OFF_DELAY` = 4 and clears the software-gating bits (mask 0x7FFFF800),
+  and sets the ramp bits and `GATER_DIV_ID` = 7 in `UVD_CGC_CTRL2`. Both amdgpu UVD blocks have an empty clock-gating callback:
+  gating state changes are not applied to UVD at run time.
+- VCE 2.0 (GFX7): the same in both drivers, except that amdgpu's dynamic mode also writes `VCE_UENC_REG_CLOCK_GATING` = 0 at
+  the end. Initial set-up: `VCE_CLOCK_GATING_A` low 12 bits = 0x040 (delay 4 in bits 7:4) and OR 0x40000;
+  `VCE_UENC_CLOCK_GATING` low 12 bits = 0x040; `VCE_CLOCK_GATING_B` OR 0x10 and clear 0x100000. Ungate first writes
+  `VCE_CGTT_CLK_OVERRIDE` = 7.
+  Software mode, gate: `VCE_CLOCK_GATING_B` OR 0xE70000; `VCE_UENC_CLOCK_GATING` OR 0xFF000000; `VCE_UENC_REG_CLOCK_GATING`
+  clear 0x3FC; `VCE_CGTT_CLK_OVERRIDE` = 0. Software mode, ungate: `VCE_CLOCK_GATING_B` OR 0xE7 and clear 0xE70000;
+  `VCE_UENC_CLOCK_GATING` OR 0x1FE000 and clear 0xFF000000; `VCE_UENC_REG_CLOCK_GATING` OR 0x3FC.
+  Dynamic mode: `VCE_CLOCK_GATING_B` clear 0x00060006, then gate OR 0xE10000 / ungate OR 0xE1 and clear 0xE10000;
+  `VCE_UENC_CLOCK_GATING` clear 0x1FE000 and 0xFF000000; `VCE_UENC_REG_CLOCK_GATING` clear 0x3FC (amdgpu then writes 0);
+  on gate `VCE_CGTT_CLK_OVERRIDE` = 0.
 
 The clock-gating init tables (`*_mgcg_cgcg_init`) in the GoldenRegisters companion establish the per-block defaults at start-up.
+
+radeon and amdgpu compared, block by block (radeon `si.c`, `cik.c`; amdgpu `gfx_v6_0.c`, `gfx_v7_0.c`, `gmc_v6_0.c`,
+`gmc_v7_0.c`, `si_dma.c`, `cik_sdma.c`, `uvd_v3_1.c`, `uvd_v4_2.c`, `vce_v2_0.c`, `si.c`, `cik.c`): the graphics MGCG and
+CGCG sequences, the MC, BIF, HDP and DMA/SDMA sequences are register for register the same, including the order (GFX7: the GUI
+idle interrupt off, MGCG then CGCG to gate and the reverse to ungate, the GUI idle interrupt on). The GFX7 MGCG enable ORs bit
+0 into `RLC_CGTT_MGCG_OVERRIDE` and clears bit 1, sends the SERDES command with `BPM_ADDR` and `MGCG_OVERRIDE_0`; the disable
+sends `MGCG_OVERRIDE_1` and also clears `RLC_MEM_LS_EN` in `RLC_MEM_SLP_CNTL`. In amdgpu the MC, BIF and HDP gating is done by
+the GMC block (not on APUs for MC); the common `si`/`cik` blocks' clock-gating callbacks do nothing. The only differences are the
+UVD and VCE points above and the feature flags of 15.2.
 
 ### 15.2 Power gating
 
@@ -1915,9 +2399,33 @@ The clock-gating init tables (`*_mgcg_cgcg_init`) in the GoldenRegisters compani
   Graphics power gating writes `RLC_TTOP_D` (0xC414) with 0x10 in each of its four delay fields, sets `GFX_PG_ENABLE` (and the
   source bit) in `RLC_PG_CNTL` (0xC35C), sets `AUTO_PG_EN` in `RLC_AUTO_PG_CTRL` (0xC434) with a `GRBM_REG_SGIT` idle threshold
   of 0x700.
-- GFX7: Kaveri, Kabini and Mullins support graphics power gating through the RLC, and UVD/VCE power gating through the SMU
-  (messages UVD/VCE power on and off). amdgpu enables UVD and VCE gating on Kaveri and UVD on Kabini/Mullins; the graphics gating
-  flags are compiled out or disabled (unverified which flags a given kernel sets). Discrete GFX7 chips have none.
+- GFX7: Kaveri, Kabini and Mullins have graphics power gating through the RLC (the sequences of 15.3) and UVD/VCE power gating
+  through the SMU (messages UVD/VCE power on and off). Discrete GFX7 chips have none.
+
+Feature flags set by Linux at commit 21eda3ea (radeon `radeon_asic.c`, amdgpu `si.c`/`cik.c`). Power gating:
+
+| Chip | radeon | amdgpu |
+|---|---|---|
+| Cape Verde | SDMA (DMA engine gating) | none |
+| other GFX6 | none | none |
+| Kaveri | none (graphics, UVD, VCE, CP, GDS, RLC-SMU handshake, ACP, SAMU all commented out) | UVD, VCE |
+| Kabini, Mullins | none (likewise commented out) | UVD |
+| Bonaire, Hawaii | none | none |
+
+In amdgpu the graphics gating flags (`GFX_PG`, `GFX_SMG`, `GFX_DMG`) and `CP`, `GDS`, `RLC_SMU_HS`, `ACP`, `SAMU` are commented out
+for every GFX7 APU, so no current kernel enables RLC graphics power gating on these chips.
+
+Clock gating (both drivers enable MGCG and light sleep, never CGCG, which is commented out everywhere):
+
+| Chip | Flags |
+|---|---|
+| Tahiti | MGCG, MGLS, CGLS, CGTS, CP_LS, MC_MGCG, SDMA_MGCG, BIF_LS, VCE_MGCG, UVD_MGCG, HDP_LS, HDP_MGCG |
+| Pitcairn | as Tahiti plus RLC_LS and MC_LS |
+| Cape Verde | radeon: as Pitcairn. amdgpu: as Tahiti plus MC_LS, CGTS_LS and SDMA_LS (no RLC_LS) |
+| Oland | as Pitcairn without VCE_MGCG |
+| Hainan | as Pitcairn without VCE_MGCG and UVD_MGCG |
+| Bonaire, Hawaii | MGCG, MGLS, CGLS, CGTS, CGTS_LS (Bonaire only), CP_LS, MC_LS, MC_MGCG, SDMA_MGCG, SDMA_LS, BIF_LS, VCE_MGCG, UVD_MGCG, HDP_LS, HDP_MGCG |
+| Kaveri, Kabini, Mullins | as Bonaire without MC_LS and MC_MGCG |
 
 ### 15.3 RLC buffers for power gating and clear state
 
@@ -1949,8 +2457,22 @@ change control; upload the firmware (section 8.4) and read its header; switch th
 upload the state table, SPLL table, arbiter index, MC register table, CAC and DTE tables and TDP limits; program response times
 and deep-sleep registers; start the SMC; notify the display configuration; enable engine clock control; start DPM; enable the
 thermal throttle source and the thermal controller with its temperature range. GFX7 discrete follows the same outline with the
-SMU7 tables. The content of these tables (how each field is computed from the BIOS tables, leakage and power-containment models)
-is not covered by this document (section 19); without it the card runs at the clocks and voltages the BIOS set at boot.
+SMU7 tables. How each per-level field is computed from the BIOS tables (engine and memory PLL words with spread spectrum, the
+strobe/DLL/EDC/stutter flags, voltage lookup, aT and BSP, arbiter timings, the SPLL table, ULV, the CI default DPM and PCIe
+tables and table header, the Kaveri/Kabini graphics levels and DFS bypass) is in
+[SouthernSeaIslands.Dpm.md](SouthernSeaIslands.Dpm.md). The same companion also describes:
+
+- GFX6 (its section 4): PowerTune, meaning the CAC register lists, the leakage lookup table, DTE, TDP limits, per-level power
+  containment, SQ ramping and the enable order. It also covers the leakage-voltage patching of the dependency tables, the MC
+  register table that memory-clock switching needs, and the fan table and thermal controller.
+- GFX7 discrete (its section 5): PmFuses and BAPM, containment, CAC and DIDT, leakage voltages, the MC register table, the ACPI,
+  ULV and boot levels, the UVD/VCE/ACP/SAMU levels with `DPM_TABLE_475`, and the fan.
+- Kaveri, Kabini and Mullins (its section 6): the remaining SMU fields, the multimedia tables and power gating, the valid level
+  range, deep sleep, the NB P-states and the enable order.
+
+Its section 7 lists places where the Linux code does not do what it evidently intends. The per-chip PowerTune constants are in
+[SouthernSeaIslands.PowerTune.md](SouthernSeaIslands.PowerTune.md). Without DPM the card runs at the clocks and voltages the BIOS
+set at boot.
 
 ### 15.5 Temperature
 
@@ -2028,6 +2550,28 @@ module option can force either. A BACO reset is "enter BACO" followed by "exit B
 request rejection, bypass clocks, PLL and memory-PHY power-down, the `BACO_CNTL` handshake and the exit clean-up), and the test for
 board support, are in [SouthernSeaIslands.Baco.md](SouthernSeaIslands.Baco.md). The amdgpu driver performs no full reset on the
 APUs (the reset request returns success without touching the hardware).
+
+How amdgpu sequences a full reset around these register sequences (amdgpu `cik.c` `cik_asic_reset_method`, `cik_asic_reset`,
+`si.c`, `amdgpu_device.c`, `amdgpu_dpm.c`, `amd_powerplay.c`, `smu7_hwmgr.c`):
+
+1. Method: GFX6 uses the PCI configuration reset, unless the `reset_method` option asks for a PCI reset, in which case
+   amdgpu asks the PCI core for a function reset of the device (`amdgpu_device_pci_reset`); any other value falls back to the
+   configuration reset. GFX7 uses BACO when
+   `reset_method` asks for it, or by default on Bonaire and Hawaii when BACO is supported; otherwise the PCI configuration
+   reset. "Supported" requires PowerPlay to be active, the device not to be a virtual function, the system not to be entering
+   S3, and the board test of the BACO companion (BACO capability in the PowerPlay table and `STRAP_BIF_PX_CAPABLE`).
+2. BACO reset: under the power-management lock, request BACO enter (state 1), and only if that succeeded request exit
+   (state 0). PowerPlay maps both to the CI BACO sequences. If PowerPlay is disabled the request does nothing and reports
+   success, so the method test in step 1 must be honoured. Around enter and exit amdgpu turns the RAS doorbell interrupt off and
+   on (no effect on these chips, which have no RAS).
+3. After either full reset amdgpu treats video memory as lost and re-initialises: run the AtomBIOS `ASIC_Init` table (post the
+   card), resume the early blocks (common, memory controller, interrupt handler), restore the GART and buffer contents that
+   must survive, load firmware, resume the remaining blocks in their normal order (section 7), then run the late initialisation
+   (clock and power gating, section 15.1). Ring and page-table contents are rewritten.
+4. Reset at load time (`need_reset_on_init`): both GFX6 and GFX7 reset the card before initialising it when it is an Apple
+   board and `MC_VM_FB_LOCATION` reads 0 in its base field; a discrete GFX7 card is also reset when the SMC is already running
+   (`SMC_SYSCON_CLOCK_CNTL_0`, SMC address 0x80000004, bit 0 `ck_disable` clear, and `SMC_PC_C` at or above 0x20100), for
+   example after a previous driver left it running (section 7.1).
 
 ### 15.7 Suspend and resume
 
@@ -2151,40 +2695,37 @@ these chips:
 
 ## 19. Open gaps
 
-Not covered, or covered only by reference:
+Not needed by a driver (no public source describes them, and no driver uses them):
 
-- Dynamic power management tables: how the SMC state, MC register, arbiter, SPLL, CAC, DTE, fan and power-containment tables are
-  computed from the BIOS PowerPlay tables (`si_dpm.c`, `ci_dpm.c`, `kv_dpm.c`, about 16000 lines) was not read. Only the load and
-  message protocol, the start-up order and the table layouts are given.
-- How the amdgpu driver selects and sequences BACO around a reset beyond the register tables (the PowerPlay calls in
-  `amdgpu_dpm_baco_reset`) was not followed.
-- Whether the GFX6 microcode accepts the amdgpu `INDIRECT_BUFFER` opcode 0x3F and Mesa's `INDIRECT_BUFFER_CONST` 0x33
-  (section 10.1): radeon uses 0x32 and 0x31.
-- FMASK size and layout computation (`HwlComputeFmaskInfo`, `HwlComputeFmaskBits` in `src/amd/addrlib/src/r800`), the HTILE and
-  CMASK element order inside their surfaces (`HwlComputeXmaskAddrFromCoord`), PRT macro-tile padding to 64 KiB, and the 96-bit
-  (3 x 32-bit) pitch handling of the address library.
-- GFX6 DMA engine tiled copy packets (L2T/T2L, broadcast and partial copies): only their address words are known from the
-  radeon command checker; the tiling-parameter words are not described. SDMA tile-to-tile and structure-of-arrays copies.
-- The GFX7 PCIe link-control-2 restore difference noted in 7.3 was not checked against hardware.
-- Shader stage resource-register fields are in the companion but the calling conventions and ABI are in
-  [GcnShaderIsa.md](GcnShaderIsa.md); stream-out, queries (occlusion, pipeline statistics), HiZ/HiS and fast-clear elimination
-  command sequences from radeonsi/radv are not described.
-- Display watermark computation, audio, and everything else in [DisplayCore.md](DisplayCore.md) and [VideoCodecs.md](VideoCodecs.md).
-- GFX7 graphics power gating was documented from the radeon paths only; which flags current kernels enable per APU is not
-  verified.
-- amdgpu-specific differences were checked for firmware names, MC/VM programming, ring packets, MQD set-up and interrupts; its
-  clock-gating code paths were not compared register by register with radeon's.
+- GFX6 DMA engine (10.8): the tiling words of the frame-to-field (0x48), broadcast (0x4B, 0x4F) and tile-unit (0x4C)
+  sub-commands. Searched: radeon `evergreen_cs.c` (address words only), Mesa 19.3 `si_dma.c`, Mesa amber r600, amdgpu
+  `si_dma.c`, PAL `sdma10_pkt_struct.h` and `oss1DmaCmdBuffer.cpp` (which define 0x08, 0x41, 0x49 and 0x4D only). Linear and
+  tiled copies of every kind are done with 0x00, 0x40, 0x41, 0x49 and 0x4D.
+- SDMA COPY_STRUCT (10.9): the meaning of header bit 31 (`detile`) and the unit of the 11-bit stride (and the same for the
+  GFX6 DMA linear/structure copy in PAL). No Linux, Mesa or PAL code emits either packet; buffer copies use COPY linear.
+- Endian-swap fields (`*_sw` of the SDMA packets, the swap-mode fields of the GFX6 DMA packets): every driver writes 0 (no
+  swap) on little-endian hosts and no source gives the non-zero encodings.
+- SDMA COND_EXEC (10.9): the polarity of the test. No Linux GFX7 code emits it.
 
-Marked "(unverified)" in the text:
+Needs a hardware test (behaviour is documented, but only by code that was not run against the hardware):
 
-- Marketing names in section 1.
-- Whether the GFX6 command processor accepts `INDIRECT_BUFFER` 0x3F / 0x33 (10.1).
-- Which GFX7 power-gating flags kernels set.
-- Whether the GFX7 link-control-2 restore form (7.3) matters on hardware.
-- The P8_16x16_8x16 pipe equation having only two bits (9.9).
-- Field widths of the SDMA tiled-copy tiling-information word not stated in the sources (10.9).
-
-The address computation of 9.9 and the size rules of 9.8 and 9.10 were transcribed from the address library's code paths for
-these chips; they were not checked against hardware or against the library by a test program.
+- Indirect buffers on GFX6 (10.1): whether the radeon linux-firmware CP images (PFP version 0x4F) accept `INDIRECT_BUFFER`
+  0x3F, which the amdgpu images (PFP 0x54) and amdgpu use, and whether any GFX6 image accepts `INDIRECT_BUFFER_CONST` 0x33.
+  Test: submit one IB with each opcode on a Tahiti with each firmware set and check that the IB's fence is written.
+- GFX6 DMA tiled copy 0x08 (10.8): Mesa 19.3 turned it off after lock-ups (fdo bugs 85647, 83500); whether the lock-ups come
+  from the packet form or from the surfaces used. Test: run the 0x08 copy on 1D- and 2D-tiled surfaces of several sizes, and
+  the PAL forms 0x41, 0x49 and 0x4D (whose row-pitch unit and width defect are taken from PAL alone).
+- GFX7 PCIe link-control-2 restore (7.3): radeon `cik.c` ORs the saved bits instead of restoring them; whether that changes
+  the link behaviour after a gen-3 retrain.
+- Address computations of 9.8 to 9.10 (tile modes, FMASK, HTILE/CMASK addressing, PRT padding, 96-bit pitch): transcribed from
+  the address library's code paths and not checked by a test program or on hardware. Test: render with a known pattern, read
+  back the raw surface and compare with the documented address function.
+- The DPM computations of [SouthernSeaIslands.Dpm.md](SouthernSeaIslands.Dpm.md) and the watermarks of 12.1 are transcribed
+  from the drivers, not checked on hardware. This includes the PowerTune, MC register table, leakage, fan, multimedia-level and
+  APU sections (4 to 6), and the constants of [SouthernSeaIslands.PowerTune.md](SouthernSeaIslands.PowerTune.md).
+- Behaviour of the Linux DPM code that contradicts its own intent (Dpm companion section 7) needs a hardware check before an
+  implementation picks a side. Examples are the Hawaii MC sequencer patches that never apply, the GFX7 PmFuses read at a
+  header address, and the unscaled ACP voltage. Test: build both variants and compare the SMC's behaviour, for example the
+  memory-clock switch stability on Hawaii 0x67B0 revision 0 and the reported power on Bonaire.
 
 Nothing in this document has been tested on hardware.

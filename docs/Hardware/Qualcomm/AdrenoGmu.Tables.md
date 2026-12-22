@@ -909,10 +909,12 @@ Used by chip ids: 0x43050a01, 0x43050c01, 0x43030c00.
 
 ## 3. GBIF CX lists
 
-Written to the GPU registers during GMU firmware start (before power configuration), in list order. Only chips that run GMU
-firmware write them: the GMU-wrapper chips listed as users (A610 0x06010000, A702 0x07000200/0x07000400) never reach that step
-in Linux. On every A8xx the firmware start then writes GBIF_CX_CONFIG = 0x20023000 again, so the A850 family's 0x20023020 below
-does not survive (unverified whether intended).
+Written to the GPU registers during GMU firmware start (before power configuration), in list order. The GMU-wrapper chips listed
+as users (A610 0x06010000, A702 0x07000200/0x07000400) never reach that step in Linux; instead Linux hardware init writes the
+same four QSB_SIDE values (0x00071620) directly on the A610 family (A610, A612, A702), and KGSL (`adreno-gpulist.h`, `a640_vbif_regs`)
+writes this list plus RBBM_GBIF_CLIENT_QOS_CNTL = 3 from its A6xx start on A610, A612 and A702 (main document, section 15.12). On every A8xx the firmware start then writes GBIF_CX_CONFIG =
+0x20023000 again, so the A850 family's 0x20023020 below does not survive. KGSL's A830/A840 list also ends with 0x20023000, but
+KGSL has no A850 entry, so whether the A850 wants bit 5 is an open gap (main document, section 19).
 
 ### GBIF list: `a640_gbif`
 

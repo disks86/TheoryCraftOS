@@ -18,8 +18,14 @@ Companion files, generated from the freedreno register database:
 - [AdrenoA7xx.Commands.md](AdrenoA7xx.Commands.md): type-7 opcodes, event numbers and packet payload layouts valid on A7xx.
 - [AdrenoA7xx.PerfCounters.md](AdrenoA7xx.PerfCounters.md): performance-counter groups and countables.
 
+A fourth companion is generated from Qualcomm's own kernel driver (KGSL) and from the firmware images:
+
+- [AdrenoA7xx.Vendor.md](AdrenoA7xx.Vendor.md): the vendor driver's per-target table, its clock-gating, GBIF, protect and power-up
+  lists, and the block headers of every A7xx GMU image and the header words of every SQE/AQE image.
+
 Statements marked "(unverified)" come from one source only, from naming, or from inference, and were not confirmed by a second
-source or by running the hardware.
+source or by running the hardware. Facts taken from a source other than Mesa and mainline Linux name that source beside them
+("KGSL" is Qualcomm's downstream kernel driver, section 2); where it disagrees with mainline, both values are given.
 
 ## 1. Scope and identification
 
@@ -28,18 +34,19 @@ source or by running the hardware.
 | Name | Chip ID | Linux family | Mesa generation | SoC (device-tree file) | Power controller |
 |---|---|---|---|---|---|
 | A702 (also "A704" 0x07000400) | 0x07000200 | ADRENO_6XX_GEN1 | A6XX, gen1 "low" (an A6xx design) | QCM2290 / QRB2210 (`agatti`) | GMU wrapper (no GMU core) |
-| A710 | 0x07010000 | not supported | A7XX gen1 | SM7435 (unverified) | GMU (unverified) |
-| A720 | 0x43020000 | not supported | A7XX gen1 | SM7550 (unverified) | GMU (unverified) |
+| A710 | 0x07010000 | not supported | A7XX gen1 | SM7435 (`parrot`; Mesa device-table comment) | GMU, host ringbuffer (KGSL gen7_3_0) |
+| A720 | 0x43020000 | not supported | A7XX gen1 | SM7550 (`crow`; Mesa device-table comment) | GMU, host ringbuffer (KGSL gen7_14_0) |
 | A722 | 0x43020100 | ADRENO_7XX_GEN1 | A7XX gen1 | `eliza` | GMU (`qcom,adreno-gmu-722.0`) |
-| A725 ("A730v3") | 0x07030002 | not supported | A7XX gen1 | SM7450-class (unverified) | GMU (unverified) |
+| A725 ("A730v3") | 0x07030002 | not supported | A7XX gen1 | Snapdragon 7+ Gen 2 (product listings); see section 1.4 | GMU, host ringbuffer (KGSL gen7_4_0, inferred) |
 | A730 | 0x07030001 | ADRENO_7XX_GEN1 | A7XX gen1 | SM8450 | GMU |
 | X1-45 (A735 family) | 0x43030c00 (also 0x43030b00, 0x43030e01 in Mesa) | ADRENO_7XX_GEN2 | A7XX gen2 | X1P42100 (`purwa`) | GMU (`qcom,adreno-gmu-x145.0`) |
 | A740 | 0x43050a01 ("C510v2") | ADRENO_7XX_GEN2 | A7XX gen2 | SM8550 | GMU (`qcom,adreno-gmu-740.1`) |
 | X1-85 | 0x43050c01 ("C512v2") | ADRENO_7XX_GEN2 | A7XX gen2 | X1E80100 (`hamoa`) | GMU (`qcom,adreno-gmu-x185.1`) |
-| A32 (Mesa "FDA32") | 0x43050a00 | not supported | A7XX gen2 | automotive (unverified) | unknown |
-| A740v3 (Quest 3) | 0x43050b00 | not supported | A7XX gen2 | XR2 Gen 2 (unverified) | unknown |
+| A32 (Mesa "FDA32") | 0x43050a00 | not supported | A7XX gen2 | unknown (Mesa calls it "G3x Gen 2", a gaming-handheld part) | unknown (no KGSL target) |
+| A740v3 (Quest 3) | 0x43050b00 | not supported | A7XX gen2 | XR2 Gen 2 (Mesa: "Quest 3") | GMU, GMU hardware scheduling (KGSL gen7_6_0) |
 | A750 | 0x43051401 ("C520v2") | ADRENO_7XX_GEN3 | A7XX gen3 | SM8650 | GMU (`qcom,adreno-gmu-750.1`) |
-| A753 | 0x43051701 | not supported | A7XX gen3 | unknown | unknown |
+| A735 | 0x43030b00, 0x43030e01 | not supported | A7XX gen2 | unknown | GMU, GMU hardware scheduling (KGSL gen7_11_0, inferred) |
+| A753 | 0x43051701 | not supported | A7XX gen3 | unknown | unknown (no KGSL target) |
 
 "Not supported" means the Linux driver has no catalog entry; Mesa knows the chip from vendor-driver traces. A driver should
 support exactly the chips with a full catalog row in section 18 and refuse the others until their power and firmware
@@ -69,9 +76,50 @@ patch byte is 0xff as matching any patch level.
 
 ### 1.3 Compatibles
 
+The vendor driver (KGSL) uses its own compatibles, `qcom,adreno-gpu-gen7-<major>-<minor>`, and reads the chip ID from
+`qcom,chipid`; see section 1.4.
+
 - GPU node: `qcom,adreno-<chipid>` plus `qcom,adreno`.
 - GMU node: `qcom,adreno-gmu-<model>` plus `qcom,adreno-gmu`; A702 uses `qcom,adreno-gmu-wrapper`.
 - SMMU: `qcom,<soc>-smmu-500`, `qcom,adreno-smmu`, `qcom,smmu-500`, `arm,mmu-500`.
+
+### 1.4 Vendor target names (KGSL)
+
+KGSL names each A7xx target `gen7_<major>_<minor>`; the per-target parameters are in
+[AdrenoA7xx.Vendor.md](AdrenoA7xx.Vendor.md). The GMU chip ID that mainline writes to `GMU_GENERAL_10` (section 8.3) is KGSL's
+target revision packed as `7 << 24 | major << 16 | minor << 8` for every target except gen7_0_x, gen7_3_0 and gen7_4_0, which take
+it from the chip ID instead. That makes the mapping below exact where mainline has a constant for the chip, and inferred from GMEM
+size, firmware names and Mesa's comments otherwise.
+
+| KGSL target | Chip | Chip ID | Evidence |
+|---|---|---|---|
+| gen7_0_0, gen7_0_1 | A730 | 0x07030001 | Mainline and KGSL share `a730_sqe.fw`, `gmu_gen70000.bin`, 2 MiB |
+| gen7_2_0, gen7_2_1 | A740 | 0x43050a01 | Mainline gmu_chipid 0x07020100 = gen7_2_1 |
+| gen7_3_0 | A710 | 0x07010000 | Mesa comment ("710=gen7_3_0"), 512 KiB, `a710_sqe.fw` |
+| gen7_4_0 | A725 (inferred) | 0x07030002 | A730 firmware and lists, chip-ID-derived GMU ID, GMU firmware 4.0.7; no source names the chip ID |
+| gen7_5_0 | X1-85 | 0x43050c01 | Mainline gmu_chipid 0x07050001 (KGSL has no such target: the part ships with Windows) |
+| gen7_6_0 | A740v3 | 0x43050b00 | `a740v3_sqe.fw`, Mesa "FD740v3" |
+| gen7_9_0, gen7_9_1 | A750 | 0x43051401 | Mainline gmu_chipid 0x07090100 = gen7_9_1 (gen7_9_0 is an earlier revision) |
+| gen7_11_0 | A735 (inferred) | 0x43030b00 or 0x43030e01 | 1.5 MiB GMEM and gen2 lists like X1-45; `gen71100_*` firmware |
+| gen7_14_0 | A720 | 0x43020000 | Mesa comment ("crow/SM7550 DT gen7_14_0"), 1 MiB, HBB 15 |
+| gen7_15_0 | X1-45 | 0x43030c00 | Mainline gmu_chipid 0x070f0000, `gen71500_*` firmware |
+| gen7_17_0 | A722 | 0x43020100 | Mainline gmu_chipid 0x07110000, `gen71700_gmu.bin` |
+
+linux-firmware also carries `gen71300_*` and `gen71600_*` images (zap shaders under `qcom/nord/`); neither mainline nor KGSL names
+the chips that use them.
+
+KGSL splits A7xx into families that change the bring-up path:
+
+- **No concurrent binning** (gen7_3_0 A710, gen7_14_0 A720, gen7_17_0 A722): no BV pipe is programmed. KGSL skips
+  `CP_BV_APRIV_CNTL`, writes `GRAS_NC_MODE_CNTL` without the pipe aperture, and uses the no-CB power-up list. Mainline Linux
+  drives A722 with the BV path (BV APRIV, per-pipe GRAS write, BV fence); the two drivers disagree, and mainline is the one that
+  has been run on A722.
+- **gen7_0_x family** (gen7_0_0, gen7_0_1, gen7_3_0, gen7_4_0): chip-ID-derived GMU ID, the shorter IFPC list (which the
+  no-concurrent-binning chips use too).
+- **gen7_2_x family** (gen7_2_x, gen7_6_0, gen7_9_x, gen7_11_0, gen7_14_0, gen7_15_0, gen7_17_0): BCL throttle counter, A740-era
+  defaults.
+- **GMU hardware scheduling** (gen7_2_x, gen7_6_0, gen7_9_x, gen7_11_0): KGSL submits through the GMU instead of a host ring
+  (section 10.7); the others use the host ring as mainline does for all chips.
 
 ## 2. Sources
 
@@ -96,7 +144,27 @@ All sources are open-source and were read at fixed revisions. Nothing was run on
   - `src/freedreno/vulkan/tu_cmd_buffer.cc`, `tu_cs.h`, `tu_common.h`, `tu_knl_drm_msm.cc`: the user-mode command stream for
     A7xx, concurrent binning, the kernel interface as a client sees it.
 
-The generated companions were produced by scripts that read only the database; the generator keeps every register, field,
+- Qualcomm KGSL (downstream kernel driver, `git.codelinaro.org/clo/la/platform/vendor/qcom/opensource/graphics-kernel`), branch
+  `gfx-kernel.lnx.16.0.r15-rel`, commit 7f4e7b2763c099d927ae41f8209fa054a7f6891c (2026-08), shallow-cloned into
+  `reference/qcom-graphics-kernel-lnx16`; also the older 2022 tree `reference/qcom-graphics-kernel` (branch
+  `gfx-kernel.lnx.1.0.r3-rel`, commit 25f92a7d) for comparison:
+  - `adreno-gpulist.h`: targets, lists, protect tables (generated into the Vendor companion).
+  - `adreno_gen7.c`, `adreno_gen7.h`, `gen7_reg.h`: hardware init, CP_ME_INIT ordinals, power-up lists, fenced writes, software
+    fuses, interrupts, preemption record layout.
+  - `adreno_gen7_ringbuffer.c`, `adreno_gen7_preempt.c`, `adreno_a6xx.c`, `adreno_a5xx*.c`: submission, page-table switch,
+    CP_CONTEXT_SWITCH_YIELD and CP_ME_INIT field meanings.
+  - `adreno_gen7_gmu.c`, `kgsl_gmu_core.c`, `kgsl_gmu_core.h`: GMU boot, firmware block types, GMU address map, fence states.
+  - `adreno_gen7_hwsched.c`, `adreno_hfi.h`: GMU hardware scheduling, LPAC, AQE.
+  - `adreno_gen7_perfcounter.c`: GBIF and GMU power-counter programming.
+  - `adreno_rpmh.c`, `adreno_rpmh.h`, `adreno_gen7_rpmh.c`: BCM vote construction.
+  - `kgsl_util.c`, `kgsl_util.h`: the power-up list lock.
+  - `adreno.c`: firmware loading, SQE version word, context-record table.
+- linux-firmware, commit 69bc1ab24120d05e10f9a223f7ef49a517d0cbf1: `WHENCE` and the headers of the `qcom/` A7xx images (inspected with a
+  parsing script, never executed).
+- Linux `drivers/soc/qcom/ubwc_config.c` (re-read: it has an `eliza` entry) and `arch/arm64/boot/dts/qcom/eliza*.dts*`.
+
+The generated companions were produced by scripts that read only the database (the Vendor companion: only the KGSL tables and the
+firmware headers); the generator keeps every register, field,
 enumeration value and packet whose variant attribute includes A7XX.
 
 ## 3. Hardware overview
@@ -129,8 +197,12 @@ The block list is the A6xx one (CP, RBBM, VSC, PC, VFD, VPC, GRAS, RB, CCU, LRZ,
 - Geometry front end (PC, VFD, VPC, TSE, RAS, LRZ, GRAS) exists twice: once for BR and once for BV. The BV copy only runs
   binning passes. Performance counters for the BV copies are separate groups (BV_PC, BV_VFD, ...).
 - The shader processors (SP, TP, HLSQ) are shared, but are scheduled from both pipes.
-- LPAC is a third, compute-only pipe with its own ring-level state; Linux does not use it (it requires firmware support and a
-  second ring set) (unverified).
+- LPAC is a third, compute-only pipe with its own ring-level state, its own APRIV, protect, chicken and interrupt bits, and its own
+  UCHE client IDs. Mainline Linux does not use it. KGSL enables it only on targets that use GMU hardware scheduling and have the
+  LPAC feature (A740, A740v3, A750; on A750 only if the software fuse allows it), and there LPAC work goes to the GMU, not to a
+  host ring (section 10.7).
+- AQE (A750 only, KGSL): two coprocessor engines loaded from a separate firmware image, AQE0 attached to BV and AQE1 to LPAC
+  (section 8.5).
 - GMU: as in [AdrenoGmu.md](AdrenoGmu.md). A7xx adds always-on counter registers in the CX domain, general-purpose registers
   GMU_GENERAL_8 to 10 used at boot, and a TCM-retention control in CX MISC.
 
@@ -246,7 +318,8 @@ Rules:
 Registers known to be banked (the kernel writes them per pipe): `GRAS_NC_MODE_CNTL` (0x08602) and every performance-counter select
 register of a group that has a pipe in the PerfCounters companion. Which other registers are banked is not listed in the
 database; the snapshot cluster lists in Linux (`adreno_gen7_*_snapshot.h`) are the best available map of which register ranges
-exist per pipe and per cluster (unverified as a complete list).
+exist per pipe and per cluster. KGSL's snapshot lists (`adreno_gen7_*_snapshot.h`, one per target) give the same kind of map. No
+source marks individual registers as banked; the open gap in section 19 says how to establish the list on hardware.
 
 ### 5.2 CP registers added or changed on A7xx
 
@@ -337,7 +410,7 @@ exist per pipe and per cluster (unverified as a complete list).
 | GPU_GMU_AO_GMU_CGC_MODE_CNTL / DELAY_CNTL / HYST_CNTL | 0x23b09 / 0x23b0a / 0x23b0b | GMU-driven clock gating (section 15.3) |
 | GPU_GMU_AO_GPU_CX_BUSY_STATUS | 0x23b0c | GPUBUSYIGNAHB[23] |
 | GPU_GMU_AO_GPU_CX_BUSY_MASK | 0x23b0e | 0xff000000 |
-| GMU_AO_AHB_FENCE_CTRL | 0x23b10 | 0 = fence open (accesses pass), nonzero = fence active (unverified meaning of values) |
+| GMU_AO_AHB_FENCE_CTRL | 0x23b10 | 0 = ALLOW mode (accesses pass). The GMU moves it out of ALLOW (KGSL calls the other state "drop mode") around power collapse and back to ALLOW when it aborts or finishes one; the host only ever writes 0. The encodings of the non-ALLOW states are not documented (section 19) |
 | GMU_AHB_FENCE_RANGE_0 | 0x23b11 | Fenced register range: enable[31], count[30:18], first register[17:0] |
 | GMU_AHB_FENCE_STATUS / STATUS_CLR | 0x23b13 / 0x23b14 | Bit set = a fenced write was dropped |
 
@@ -368,11 +441,19 @@ AHB fence, which holds them until GX is back:
 3. If 1 ms passes, write the register once more with a barrier and poll the same way for another 1 ms.
 4. If that also times out, fail with a timeout error.
 
-A 64-bit register is two such fenced writes, low dword first. Without a GMU (A702) a plain write is enough.
+A 64-bit register is two such fenced writes, low dword first. Without a GMU (A702) a plain write is enough. KGSL uses one loop
+instead of two: up to 200 retries 10 µs apart (2 ms), logging when more than 100 were needed.
 
-Status bit 0 is used for the ring write pointer (`CP_RB_WPTR`), bit 1 for the preemption registers. The fenced register range
-is configured at GMU start: `GMU_AHB_FENCE_RANGE_0 = BIT(31) | (0x32 << 18) | 0x8a0`, covering 0x32 registers from 0x008a0
-(the context-switch registers) (unverified: exactly which registers the hardware treats as fenced beyond this range).
+Status bits (KGSL names): WRITEDROPPED0 (bit 0) reports a dropped write to the ring write pointer `CP_RB_WPTR` (0x00807), which
+lies outside the programmed range, so it is fenced without being in the range (KGSL `gen7_fenced_write` callers); WRITEDROPPED1 (bit 1) reports a dropped write inside the
+programmed range. The host clears bits 2:0 with `GMU_AHB_FENCE_STATUS_CLR = 7`. The range is configured at GMU start:
+`GMU_AHB_FENCE_RANGE_0 = BIT(31) | (0x32 << 18) | 0x8a0`, covering 0x32 registers from 0x008a0 (CP_CONTEXT_SWITCH_CNTL and the
+context-switch address registers that follow it). A6xx used a count of 0x28 from the same base. `GMU_AHB_FENCE_RANGE_1` (0x23b12)
+exists and no driver programs it. Mainline and KGSL make fenced writes only to `CP_RB_WPTR` and to registers in that range.
+
+A fenced write also wakes GX from IFPC ("wake on fence", KGSL). It does not guarantee the GMU has finished the wake-up: before
+triggering a preemption, KGSL polls `GPU_GMU_CX_GMU_RPMH_POWER_STATE` (0x1f8ec) bits 3:0 for 0 (ACTIVE), every 100 µs for up to 100 ms,
+after the first fenced write.
 
 ### 6.3 Interrupt-context access
 
@@ -471,8 +552,15 @@ off, RPMh stop, clocks off, GX and CX domains released).
 
 A750 secure init (step 2, first resume only): ask the secure monitor to program the GPU init registers (always-on, temperature
 sensor and, if the chip has a CLX table, CLX enables), then read `CX_MISC_SW_FUSE_VALUE` and record RAYTRACING. Without a secure
-monitor, write `CX_MISC_SW_FUSE_VALUE = FASTBLEND | LPAC | RAYTRACING` directly (unverified whether all fused-off parts accept
-that). A740 always has ray tracing; other chips have none.
+monitor, mainline writes `CX_MISC_SW_FUSE_VALUE = FASTBLEND | LPAC | RAYTRACING` directly. KGSL never writes this register: it
+makes the secure call (requesting always-on, BCL if the target has it, CLX if it has it, and TSENSE on A750) and then only reads the
+fuse value. A740 always has ray tracing; other chips have none.
+
+What the hardware does when software uses a feature the fuse does not grant (KGSL): it raises `SWFUSEVIOLATION` (RBBM interrupt
+bit 29) with the feature's bit set in `RBBM_SW_FUSE_INT_STATUS`. For FASTBLEND this is not a fault: the render backend sends the
+work to the ordinary blender. For LPAC and RAYTRACING it is a fault and KGSL recovers the GPU. `RBBM_INT_CLEAR_CMD` does not clear
+this interrupt; write `RBBM_SW_FUSE_INT_MASK = 0` to clear it. Whether a direct write of the fuse register on a part whose real
+fuses lack a feature is accepted or ignored is not documented (section 19, hardware test).
 
 ### 7.3 GPU hardware init (every resume, after section 7.2)
 
@@ -501,7 +589,7 @@ Request GMU OOB GPU_SET first (keeps GX on), and clear it at the end.
 | 19 | UCHE_CLIENT_PF (0x00e19) | BIT(7) \| 1 |
 | 20 | TPL1_BICUBIC_WEIGHTS_TABLE(0..4) (0x0b608..) | X1-85 only (from the kernel): 0, 0x3fe05ff4, 0x3fa0ebee, 0x3f5193ed, 0x3f0243f0 |
 | 21 | GPU_GMU_AO_GPU_CX_BUSY_MASK (0x23b0e) | 0xff000000 |
-| 22 | GMU_CX_GMU_POWER_COUNTER_SELECT_0 (0x1f841) | read-modify-write: bits 7:0 = 0x20 (selects the GPU-busy input of power counter 0; encoding unverified) |
+| 22 | GMU_CX_GMU_POWER_COUNTER_SELECT_0 (0x1f841) | read-modify-write: bits 7:0 = 0x20, countable 0x20 (GPU busy, filtered by GPU_CX_BUSY_MASK) on XOCLK counter 0; see section 15.5 |
 | 23 | GMU_CX_GMU_POWER_COUNTER_ENABLE (0x1f840) | 1 |
 | 24 | CP_PROTECT_CNTL (0x0084f) and CP_PROTECT(n) | Section 7.4 |
 | 25 | CP_CHICKEN_DBG (0x00841) | A702 only: BIT(24) |
@@ -527,11 +615,39 @@ A702 differences: the reference driver does not treat A702 as an A7xx (its famil
 after step 5 write each A6xx `*_ADDR_MODE_CNTL` register (CP, VSC, GRAS, RB, PC, HLSQ, VFD, VPC, UCHE, SP, TPL1,
 RBBM_SECVID_TSB) = 1 for 64-bit addressing; there is no GMU, so the GBIF QSB values are written here (step 7) instead of by the GMU
 start; step 8 and step 26 are skipped; step 10 also writes `UCHE_WRITE_RANGE_MAX` (64-bit) = trap base + 0xfc0; step 15 is
-skipped; steps 21-23 are still written, through the GMU-wrapper register window that A702 maps in place of a GMU (what they
-count without a GMU core is unverified);
+skipped; steps 21-23 are still written, through the GMU-wrapper register window that A702 maps in place of a GMU. KGSL does the
+same on every A6xx-family chip without a GMU core (its comment says the busy counter applies to all of them) and reads
+`GMU_CX_GMU_POWER_COUNTER_XOCLK_0` for frequency scaling on A702 exactly as on GMU chips (busy µs = ticks x 10 / 192), so the
+counter block runs in the CX always-on domain without a GMU core;
 steps 27-28 become a single `CP_APRIV_CNTL = 0x6e` (bits 1, 2, 3, 5, 6); step 30 uses the A6xx interrupt mask; step 40 uses the
 A6xx `CP_ME_INIT` (8 dwords: 0x2f, 3, 0x20000000, then five zeros) instead of section 10.2; there is no power-up list (step 39),
 no preemption (steps 37 and 42) and no OOB handshake. See [AdrenoA6xx.md](AdrenoA6xx.md) for that path.
+
+KGSL's hardware init (`gen7_start`, `gen7_hwcg_set`, the GMU start) differs from the table above in these points; mainline
+follows the table:
+
+| Item | KGSL | Mainline |
+|---|---|---|
+| RBBM_GBIF_CLIENT_QOS_CNTL | 0x3 on A710, 0x02120212 otherwise; A740v3 also has a per-priority QoS table (0x03230323) | 0x02120212 |
+| GBIF_QSB_SIDE0..3 | 0x00071620 on the gen7_0_x and no-CB families; 0x00071e20 on the A740 family, A750, A735, X1-45, plus GMU_CX_MRC_GBIF_QOS_CTRL (0x1f50b) = 0x33 | 0x00071620 everywhere |
+| GBIF_CX_CONFIG bits 31:29 | 1 on A750, 2 on A720 and A722 | 2 on A722 only |
+| GMU_CX_GMU_WFI_CONFIG (0x1f802) | 3 on A750, A735, X1-45 (part of the GMU clock-gating list) | not written |
+| GPU_GMU_AO_GMU_CGC_MODE_CNTL | 0x00020222 on A750, A735, X1-45 | 0x00020202 on A750 |
+| CP_CHICKEN_DBG, CP_BV_CHICKEN_DBG (and CP_LPAC_CHICKEN_DBG when LPAC is on) | 1 (instruction-cache prefetch off) on A730, A725, A740, A740v3, A735, X1-45 | only A702 bit 24 |
+| SP_CHICKEN_BITS_2, SP_LPAC_CHICKEN_BITS_2 | BIT(4) (L0 STCHE off) on the A740 family when LPAC is on | not written |
+| UCHE_DBG_CNTL_1 | bit 30 set when LPAC is on (LPAC hard-sync event off) | not written |
+| CP_AQE_APRIV_CNTL (0x00b78) | BIT(0) on A750 | not written |
+| GMU_CX_GMU_POWER_COUNTER_SELECT_1 bits 15:8 | 0x26 (time in BCL throttle) on gen7_2_x-family chips with BCL | not written |
+| RB_CMP_DBG_ECO_CNTL bit 11 | not set on A735 and X1-45 | set on all but A750 |
+| RBBM_CLOCK_CNTL3_TP0 (A740 list) | 0x22220222 (same as the A730 list) | 0x22222222 |
+| RBBM_CLOCK_MODE_GPC | rewritten as 0x02222222 after the list on A735 and X1-45 | list value |
+| UCHE_GBIF_GX_CONFIG bits 18:16 | set to 2 when clock gating is turned on and to 0 when it is turned off, on every A7xx except A750 (`gen7_hwcg_set`, after the GMU CGC list) | not written (the register keeps 0x010240e0) |
+| TPL1_BICUBIC_WEIGHTS_TABLE | entries 1 to 4 (same values as step 20) on A750 only, entry 0 not written; saved in the A750 IFPC list | entries 0 to 4 on X1-85 only |
+| GBIF_CX_CONFIG bits 18:16 | cleared to 0 when clock gating is turned off | not written |
+| Preemption record size | A750 4208 KiB (KGSL's snapshot code counts 16 KiB of AQE state in the record, section 8.5); A730 2860, A740 4192, A722 1536 KiB as mainline | A750 3572 KiB |
+| GMU_GENERAL_9 | the GMU log write index saved at the last power-down (log retention) | 0 |
+
+The full KGSL lists are in [AdrenoA7xx.Vendor.md](AdrenoA7xx.Vendor.md).
 
 User space (or a kernel that wants to own these) also writes a set of non-context "magic" registers once per command buffer start;
 the per-chip values are in section 7.5. On A8xx the kernel owns them; on A7xx user space writes them and the protect table
@@ -544,7 +660,10 @@ count. READ = 1 blocks reads and writes, READ = 0 blocks writes only. With LAST_
 its first register to the end of the register space. The CP checks these ranges for register accesses from command buffers (not
 from the ring when RBPRIVLEVEL is set) and raises CP_HW_ERROR with REGISTER_PROTECTION_ERROR. Write
 `CP_PROTECT_CNTL = 0x0b` (ACCESS_PROT_EN \| ACCESS_FAULT_ON_VIOL_EN \| LAST_SPAN_INF_RANGE), then each slot. Slots 45 and 46 are
-left untouched on A7xx (they keep their reset value). Note that CP counter-select registers 0x008d0 to 0x008dd and 0x008e0 to
+left untouched on A7xx (they keep their reset value). The register database declares only 32 `CP_PROTECT` entries; KGSL's
+`gen7_reg.h` and both drivers use 48 (0x00850..0x0087f), and KGSL saves and restores all 48 in its IFPC list, which confirms the
+count. KGSL uses three different tables (A730 family and no-CB chips; A740 family, A735, X1-45; A750), listed in the Vendor companion;
+mainline uses the single table below for all A7xx. Note that CP counter-select registers 0x008d0 to 0x008dd and 0x008e0 to
 0x008e6 are left out of the protected ranges on purpose so that profiling tools can program them from command buffers.
 
 #### A7xx protect table (all A7xx chips, 48 slots)
@@ -915,8 +1034,12 @@ Every command buffer on A7xx starts with:
 | A750 | `gen70900_sqe.fw` |
 
 Load procedure: copy the file, without its first 4 bytes, into a GPU buffer that is mapped read-only for the GPU in the kernel
-(global) address space, and write its address to `CP_SQE_INSTR_BASE`. The first dword of the file is a header the CP does not
-fetch (its meaning is not documented; the version checks that A6xx drivers make on it are skipped for A7xx and A702). The file is
+(global) address space, and write its address to `CP_SQE_INSTR_BASE`. The first dword of the file is not fetched by the CP and
+carries no information: it is 0 in every A7xx and A702 image in linux-firmware, and neither mainline nor KGSL reads it. The second
+dword (the first uploaded one) is the version NOP; KGSL records it as the firmware version (for a value whose low nibble is 0xa it
+replaces bits 11:0 with bits 23:12 of file word 3). Its layout and the firmware IDs are in [AdrenoGmu.md](AdrenoGmu.md) section 8.2,
+and the header words of every image are in the Vendor companion. A8xx images carry a context-record size table (magic 0x0added in
+uploaded word 5); no A7xx image does, so the preemption record size comes from the per-chip table (section 18). The file is
 a single image that implements BR, BV and LPAC. Its instruction set (the "afuc" QRisc ISA) is documented by Mesa's
 `afuc` tools; the CP-internal register spaces it uses are listed in the Commands companion.
 
@@ -941,7 +1064,25 @@ header, next block right after the data). For each block with nonzero size:
   9.3): copy the data into that buffer at addr - buffer base. The reference only logs a block that fits none of them (address,
   size, first data byte) and continues loading; it does not fail the boot.
 
-The meaning of `type` and `value` is not used by the reference driver (unverified). After loading, `GMU_CORE_FW_VERSION`
+Block types (KGSL `kgsl_gmu_core.h`; confirmed by reading every A7xx image in linux-firmware, Vendor companion section 7):
+
+| Type | Meaning | `value` |
+|---|---|---|
+| 0 | Data | unused |
+| 1 | Preallocation request: the firmware expects GMU memory at `addr` | size in bytes |
+| 2, 3 | Core firmware version, core device version | version |
+| 4, 5 | Power firmware version, power device version | version |
+| 6 | HFI version | version |
+| 7 | Persistent preallocation request (kept across GMU reboots) | size in bytes |
+
+Metadata blocks have size 0 and come before all data blocks. In the shipped images the data blocks' `type` and `value` hold the
+filler bytes DE AD BE EF, not 0, so a loader must decide by `size`, not by `type`. Every A7xx image asks for: ITCM 0x0 (0x1dc bytes)
+and 0x200, instruction-cache memory at 0x4000, 0x100000, 0x200000 and 0x300000, DTCM 0x10004000, 0x10007000 and 0x10007fdc, and two
+persistent 4 KiB blocks at 0x60000000 and 0x60001000. KGSL allocates each requested range that is not in a TCM before loading (its GMU
+map: ITCM 0..16 KiB, cached region 16 KiB..16 MiB, DTCM 0x10004000 + 16 KiB, uncached kernel region 0x60000000 + 512 MiB, extended
+region 0xc0000000 + 512 MiB); mainline's fixed buffers (section 9.3) cover the same ranges. KGSL copies data blocks into memory
+buffers only on the first boot but rewrites the TCM blocks on every boot, and treats a data block that fits no region as a fatal
+error. After loading, `GMU_CORE_FW_VERSION`
 (0x1d3f8) reports MAJOR[31:28], MINOR[27:16], STEP[15:0].
 
 ### 8.3 GMU chip ID
@@ -958,13 +1099,23 @@ touch secure state. Files: A730 `a730_zap.mdt`, A740 `a740_zap.mdt`, A750 `gen70
 may override the name (`firmware-name`). Load procedure: load the MDT/MBN image into the reserved memory region named by the
 `zap-shader` node, then ask the secure monitor (SCM) to authenticate and start it with peripheral ID 13 (GPU). This happens once
 per boot; on later resumes the driver only asks the secure monitor to resume it. After the CP init, emit `CP_SET_SECURE_MODE`
-with payload 0 to leave secure mode. If the platform has no zap shader (X1-85, X1-45 and A722 entries have none, and laptops run
-without the secure firmware), write `RBBM_SECVID_TRUST_CNTL = 0` instead.
+with payload 0 to leave secure mode. If the platform has no zap shader (the X1-85, X1-45 and A722 catalog entries name none, and
+laptops booted without Qualcomm's secure firmware cannot load one), write `RBBM_SECVID_TRUST_CNTL = 0` instead. A catalog entry without a zap name does not mean the SoC
+has no zap shader: the board's `firmware-name` supplies it, and linux-firmware ships `qcom/eliza/gen71700_zap.mbn` (A722, used by
+`eliza-mtp.dts`), `qcom/x1e80100/gen70500_zap.mbn` (X1-85) and `qcom/x1p42100/gen71500_zap.mbn` (X1-45). KGSL names a zap shader for
+every A7xx target (Vendor companion).
 
-### 8.5 No other firmware
+### 8.5 Other firmware (AQE)
 
-A7xx has no separate AQE or LPAC firmware (the AQE engine and its firmware are A8xx). There is no PFP image; the SQE file
-covers all pipes.
+There is no PFP or separate LPAC image; the SQE file covers BR, BV and LPAC. A750 has an AQE image, `gen70900_aqe.fw`
+(linux-firmware v0.23; `gen71300_aqe.fw` is a link to it), which mainline does not load for any A7xx chip. KGSL loads it on A750
+(gen7_9_x) the same way as the SQE image (skip the first 4 bytes, GPU read-only buffer) and writes its address to
+`CP_AQE_INSTR_BASE_0` (0x00b70, 64-bit) for AQE0, the coprocessor of BV, and, when LPAC is enabled, also to `CP_AQE_INSTR_BASE_1`
+(0x00b72) for AQE1, the coprocessor of LPAC, before starting the SQE. It sets `CP_AQE_APRIV_CNTL` (0x00b78) bit 0 so AQE instruction
+fetches are privileged, adds an AQE save area to the preemption record (KGSL dumps 112 KiB of it instead of 96 KiB in snapshots),
+and gets AQE faults back from the GMU as distinct error keys. Debug registers: CP_AQE_ROQ_DBG_ADDR/DATA_0/1 (0x00ba8/0x00ba9,
+0x00bac/0x00bad), CP_AQE_UCODE_DBG_ADDR/DATA_0/1 (0x00bb0/0x00bb1, 0x00bb4/0x00bb5), CP_AQE_STAT_ADDR/DATA_0/1 (0x00bb8/0x00bb9,
+0x00bbc/0x00bbd). What work the AQE engines take over (KGSL only enables them with GMU hardware scheduling) is not documented.
 
 ## 9. Memory management
 
@@ -1001,15 +1152,17 @@ The GMU runs in its own SMMU context (stream 5 on SM8550) with a 2 GiB virtual s
 | Log | 16 KiB | any free range in 0x60001000..0x80000000 |
 | HFI queues | 16 KiB | any free range in 0x60001000..0x80000000 |
 
-The debug and dummy buffers are areas the GMU firmware expects at those addresses (its "pre-allocation" requests; their use is not
-documented). The firmware's own instruction-cache blocks are loaded into the 0x4000 buffer (section 8.2). Every buffer is mapped
+The dummy buffer covers the two persistent 4 KiB preallocation requests every A7xx GMU image makes at 0x60000000 and 0x60001000
+(section 8.2); what the firmware keeps there is not documented. No A7xx image requests the debug buffer's range; mainline maps it
+anyway. The firmware's own instruction-cache blocks are loaded into the 0x4000 buffer (section 8.2). Every buffer is mapped
 write-combined on the CPU side and uncached for the GMU.
 
 ### 9.4 UBWC configuration
 
 The SoC, not the GPU, defines the UBWC parameters: encoder version, highest bank bit (HBB) of the DDR address map, and which bank
 swizzle levels are disabled. Values for the A7xx SoCs: SM8450, SM8550, SM8650, X1E80100 and X1P42100 use UBWC 4.0 with HBB 16;
-QCM2290 (A702) has no UBWC and HBB 15 (unverified for `eliza`, A722, which is not in the SoC table).
+QCM2290 (A702) has no UBWC and HBB 15; `eliza` (A722) uses UBWC 5.0 with HBB 15 (the table notes that LPDDR4 boards would need 14),
+with no swizzle level disabled. KGSL's per-target table agrees: HBB 15 for A722, A720 and A710, 16 for the others (Vendor companion).
 
 Derived values: `hbb = HBB - 13` (must be ≥ 0), `hbb_lo = hbb & 3`, `hbb_hi = hbb >> 2`; `ubwc_mode` = 1 only for UBWC 1.0;
 `min_acc_len_64b` = 1 only for UBWC 1.0; `amsbc` = 1 for UBWC ≥ 3.0; `rgb565_pred` = 1 for UBWC ≥ 4.0; `l2dis` = 1 when level-2
@@ -1028,6 +1181,13 @@ swizzling is disabled (never for UBWC 1.0, flag-controlled for ≥ 4.0); `macrot
 For UBWC 4.0 with HBB 16 (all supported A7xx except A702): hbb = 3, so RB_NC_MODE_CNTL = 0x0816 (rgb565_pred, amsbc, hbb_lo 3),
 TPL1_NC_MODE_CNTL = 0x0006, SP_NC_MODE_CNTL = 0x0026, GRAS_NC_MODE_CNTL = 0x0060, UCHE_MODE_CNTL = 0x00600000,
 RBBM_NC_MODE_CNTL = 1.
+
+For UBWC 5.0 with HBB 15 (A722 on `eliza`): hbb = 2, hbb_lo = 2, hbb_hi = 0, so RB_NC_MODE_CNTL = 0x0814, TPL1_NC_MODE_CNTL = 0x0004,
+SP_NC_MODE_CNTL = 0x0024, GRAS_NC_MODE_CNTL = 0x0040, UCHE_MODE_CNTL = 0x00400000, RBBM_NC_MODE_CNTL = 1.
+
+KGSL writes the GRAS field (bits 8:5) with the whole `HBB - 13`, not only its low two bits; the values agree for HBB up to 16. It
+sets AMSBC unconditionally and the RGB565 predictor only when the board's `qcom,ubwc-mode` says UBWC 4.0, and takes the minimum
+access length from `qcom,min-access-length` (default 32 bytes).
 
 ### 9.5 System cache (LLC)
 
@@ -1072,12 +1232,33 @@ After starting the SQE, the kernel submits on ring 0:
 | 0 | 0x0000014b | Enabled fields: bit 0 multiple hardware contexts, bit 1 error detection, bit 3 set default reset state, bit 6 disable save/restore of performance counters, bit 8 register-initialization list |
 | 1 | 0x00000003 | Multiple hardware contexts: enable (value of the bit-0 field) |
 | 2 | 0x20000000 | Error detection: enable hardware fault detection (value of the bit-1 field) |
-| 3 | 0x00000002 | The reference labels this dword only as an "operation mode" mask; that it is the value of the bit-6 field is (unverified) |
+| 3 | 0x00000002 | Operation mode (value of the bit-6 field): bit 1 = do not save and restore performance counters across preemption (KGSL `adreno_a6xx.c` sets the same value under that name) |
 | 4 | low 32 bits of the power-up list address | Register-initialization list (bit-8 field) |
 | 5 | high 32 bits of the power-up list address | |
-| 6 | 0x80000000 | Register-initialization list: list format flag (unverified meaning: "new" list format with lock header) |
+| 6 | 0x80000000 | Register-initialization list: bit 31 tells the CP that the list has the lock header and a dynamic part of (pipe, register, value) triplets (section 10.5) (KGSL `adreno_gen7.c`) |
 
 A702 uses the A6xx form: 8 dwords 0x2f, 3, 0x20000000, 0, 0, 0, 0, 0.
+
+The enable bits of dword 0 (names from KGSL `adreno_a6xx.c` and `adreno_gen7.c`). Each set bit appends its value dwords, in bit
+order:
+
+| Bit | Field | Value dwords |
+|---|---|---|
+| 0 | Multiple hardware contexts may run at once (clear: serialize them) | 1: the drivers write 3 |
+| 1 | Error detection (register-protection mode) | 1: 0x20000000 |
+| 2 | Header dump (KGSL: reserved) | 2: address and enable/size, KGSL writes 0, 0 on A6xx; not used on A7xx |
+| 3 | Default reset state for the pipes | none |
+| 4 | Draw-call filter range | not used by any driver; the dword count is not documented |
+| 5 | Microcode workaround mask | 1: KGSL writes 0 on A6xx; not used on A7xx |
+| 6 | Operation mode | 1: bit 1 = no performance-counter save/restore across preemption |
+| 7 | Register-initialization list without the lock | not used on A6xx or A7xx; the dword count is not documented |
+| 8 | Register-initialization list with the lock header | 3: address low, address high, length/flags word (bit 31 = dynamic part holds triplets) |
+| 11 | Disable DMS (A7xx; the CP enables DMS by default) | none |
+
+KGSL sends the same 7 dwords as mainline, after the same CP_THREAD_CONTROL 0x08000000, and adds bit 11 (dword 0 = 0x94b) when DMS
+is off, which includes every target without the DMS feature (A730, A725, A710, A720, A722). Mainline never sets bit 11, so on
+those chips the CP leaves DMS enabled. KGSL targets with the DMS feature that use GMU scheduling also enable HFI feature 27 (DMS)
+at HFI start (`adreno_gen7_hwsched_hfi.c`). What DMS does is not documented in any source read.
 
 Then wait for the ring to drain and the GPU to go idle (1 s timeout).
 
@@ -1106,7 +1287,13 @@ For each submission (one or more indirect buffers) the kernel writes to the ring
 15. `CP_EVENT_WRITE7` with dword 0 = 0x88000031 (CACHE_CLEAN, WRITE_ENABLED, IRQ), address = memptrs.fence, payload = sequence
     number. This raises CP_CACHE_FLUSH_TS when the write lands.
 16. `CP_THREAD_CONTROL` = BOTH; `CP_SET_MARKER` = 0x100 (IFPC enable).
-17. If more than one ring: `CP_CONTEXT_SWITCH_YIELD` with 4 dwords 0, 0, 1, 0 (a preemption point) (unverified field meaning).
+17. If more than one ring: `CP_CONTEXT_SWITCH_YIELD` with 4 dwords 0, 0, 1, 0, a point where the CP may switch to a pending
+    higher-priority ring. Fields (KGSL `adreno_gen7_ringbuffer.c`, `adreno_a5xx_ringbuffer.c`): dwords 0-1 an address the CP
+    writes when it yields (0 = no write), dword 2 the value written there, dword 3 = 1 to raise an interrupt when the yield
+    completes (A5xx drivers send 1). Both A7xx drivers send 0 in dword 3 and rely on the CP_SW interrupt for completion of a
+host-triggered switch (section 10.6). KGSL sends the same
+0, 0, 1, 0, preceded by a `CP_MEM_WRITE` of two zero dwords to the ring's preemption scratch slot and by CP_THREAD_CONTROL
+BOTH (0x00000003) (`gen7_preemption_post_ibsubmit`).
 18. Write the new write pointer to `CP_RB_WPTR` with a fenced write (section 6.2, status bit 0). When the ring being written is
     not the current ring (preemption pending), only record the write pointer; the preemption code writes it.
 
@@ -1146,8 +1333,20 @@ kernel memory whose address is given in CP_ME_INIT. Layout (two pages):
 | 0x0e | 2 | dynamic_list_len: number of (pipe, register, value) triplets |
 | 0x10 | ... | the lists, as dwords: IFPC pairs, then preemption pairs, then dynamic triplets |
 
-The three lock words implement a CPU/GPU mutual-exclusion lock (Peterson style) (unverified protocol); the kernel only zeroes
-them. The kernel fills the list after its own init writes, each entry being the register offset followed by the value just
+The three lock words implement a CPU/GPU mutual-exclusion lock of Peterson's form (KGSL `kgsl_util.c` `kgsl_hwlock`,
+`kgsl_hwunlock`; mainline only zeroes them because it fills the list before the CP starts). To change the list while the CP may
+be reading it (KGSL does this when it adds or removes a dynamic entry at run time):
+
+1. Write `cpu_req = 1`, then a write barrier.
+2. Write `turn = 0`, then a full barrier.
+3. Spin while `gpu_req != 0` and `turn == 0`; give up after 1 s (the lock is not taken, `-EBUSY`).
+4. Edit the list.
+5. Write barrier, then `cpu_req = 0`.
+
+The CP's half lives in the SQE firmware and is not documented; Peterson's scheme implies it sets `gpu_req` and `turn = 1`. In KGSL's layout the bytes after the lock words are a union:
+either the three length fields above, or `list_length` (u16 at 0x0c) and `list_offset` (u16 at 0x0e) for its A6xx form, where
+the last list dword is at byte 16 + 4 x (list_length - 1) and the preemption-only part starts at byte 16 + 4 x list_offset
+(KGSL `kgsl_util.h`). The kernel fills the list after its own init writes, each entry being the register offset followed by the value just
 programmed:
 
 - IFPC list (A750 and X1-85 only): TPL1_BICUBIC_WEIGHTS_TABLE(0..4), RBBM_PERFCTR_CNTL, TPL1_NC_MODE_CNTL, SP_NC_MODE_CNTL,
@@ -1157,6 +1356,14 @@ programmed:
   RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE (0x08e50), UCHE_GBIF_GX_CONFIG, UCHE_CLIENT_PF, TPL1_DBG_ECO_CNTL1.
 - Dynamic list (all A7xx): GRAS_NC_MODE_CNTL for PIPE_BR and PIPE_BV, each triplet `(PIPE(p) << 12, 0x08602, value)` where the
   first dword is a `CP_APERTURE_CNTL_HOST` value and the value was read back with that aperture set.
+
+KGSL's lists differ (all lists in the Vendor companion section 6): its IFPC list is used on every A7xx target with IFPC (not only
+A750 and X1-85), holds TPL1_NC_MODE_CNTL, SP_NC_MODE_CNTL (not on the gen7_0_x family or the chips without concurrent binning, which keep it in their preemption list), CP_DBG_ECO_CNTL, CP_PROTECT_CNTL,
+CP_LPAC_PROTECT_CNTL and all 48 CP_PROTECT registers, plus the four bicubic tables on A750, SP_CHICKEN_BITS_2 and
+SP_LPAC_CHICKEN_BITS_2 on the A740 family with LPAC, and any CoreSight trace registers in use. Its preemption list drops
+TPL1_DBG_ECO_CNTL1 and adds SP_NC_MODE_CNTL on the A730 family, and on chips without concurrent binning carries GRAS_NC_MODE_CNTL,
+RB_CMP_DBG_ECO_CNTL and SP_NC_MODE_CNTL as plain pairs with no dynamic part. On concurrent-binning chips its dynamic list has
+GRAS_NC_MODE_CNTL for BV and BR and RB_CMP_DBG_ECO_CNTL for BR.
 
 Performance-counter selects programmed by the host are appended to the dynamic list as further triplets so that they survive
 IFPC.
@@ -1183,7 +1390,16 @@ Enabled when the chip has the PREEMPTION quirk (all GMU-based A7xx) and four rin
 | 0x30 | 8 | counter = 0 (GPU address of counter storage; unused by the reference) |
 | 0x38 | 8 | bv_rptr_addr = memptrs.bv_rptr address |
 
-The rest of the record is the CP's save area for GMEM and on-chip state (layout not documented).
+Field behaviour (KGSL `adreno_gen7.h`): `info` is written by the CP (usually non-zero) and must be 0 at init; `errno` is 0 and
+the CP stores an error code there if the preemption fails; `data` receives the DATA field of the `CP_CONTEXT_SWITCH_YIELD` or
+`CP_SET_MARKER` packet at which the ring was switched out; `cntl`, `rptr`, `wptr`, `rptr_addr`, `rbase` and `bv_rptr_addr` are saved
+and restored by the CP and must be initialized; `counter` points to a preemption counter.
+
+The rest of the record is the CP's save area for GMEM and on-chip state. Its internal layout is not documented. KGSL's snapshot
+code shows its start: 48 KiB of BR state followed by 48 KiB of BV state, and on A750 a further 16 KiB of AQE state. KGSL also
+allocates, per ring, a second record of the same size in secure memory (used while the ring runs in secure mode) and a 4 KiB
+performance-counter save area pointed to by the `COUNTER` pseudo register, which mainline leaves 0 because it disables
+counter save/restore in CP_ME_INIT dword 3.
 
 - An SMMU info record of 4096 bytes, GPU read-only: magic 0x241350d5 at 0x00, padding, ttbr0 (64-bit) at 0x08, asid at 0x10,
   context_idr at 0x14, context_bank at 0x18. Initialized with the global page table and asid 0xdecafbad.
@@ -1218,6 +1434,29 @@ this switch was in flight was skipped and would otherwise wait for the next subm
 The trigger check also runs after each CACHE_FLUSH_TS retirement interrupt (section 14.1). If the watchdog fires first, the switch
 is treated as a hang (recovery, section 15.9).
 
+### 10.7 GMU hardware scheduling and LPAC (KGSL only)
+
+Mainline always submits through host rings. KGSL on A740, A740v3, A750 and A735 (the hwsched targets in the Vendor companion)
+instead hands command buffers to the GMU, which owns the rings, preemption and timestamps (`adreno_gen7_hwsched.c`,
+`adreno_hfi.h`):
+
+1. Each context is registered with `H2F_MSG_REGISTER_CONTEXT` (128): context id, flags, page-table base (64-bit), context id
+   register value, SMMU context bank.
+2. A submission is `H2F_MSG_ISSUE_CMD` (130) on a per-priority dispatch queue: header, context id, flags, timestamp, a profiling
+   buffer address (64-bit), the number of IBs, and either the IB list inline (address 64-bit, size dwords per IB) or a GMU address of
+   a larger list.
+3. The GMU reports retirement with `F2H_MSG_TS_RETIRE` (133) and faults with `F2H_MSG_CONTEXT_BAD` (150); external fences can be
+   handed over with `H2F_MSG_HW_FENCE_INFO` (151) and `H2F_MSG_ISSUE_SYNCOBJ` (152).
+4. LPAC work goes the same way with `H2F_MSG_ISSUE_LPAC_CMD_RAW` (135) after the host enables HFI feature 24 (LPAC) and gives the
+   GMU a non-secure LPAC private save area (memory kind `CSW_LPAC_PRIV_NON_SECURE`). Only contexts created with the LPAC flag go
+   there; secure LPAC contexts are refused.
+
+The host side of LPAC that the hardware needs regardless of the scheduler: `CP_LPAC_APRIV_CNTL` (privileged fetches),
+`CP_LPAC_PROTECT_CNTL` (the protect table applies to LPAC too), `SP_LPAC_CHICKEN_BITS_2 = BIT(4)` on the A740 family,
+`UCHE_DBG_CNTL_1` bit 30, `CP_LPAC_CHICKEN_DBG = 1` where KGSL disables instruction-cache prefetch, and the LPAC interrupt
+bits of `CP_INTERRUPT_STATUS`. A host-ring LPAC submission path (`CP_LPAC_RB_BASE` and friends) is declared in the database but no
+driver programs it; its start-up sequence is not documented.
+
 ## 11. Rendering and compute state
 
 The 3D state (render passes, GMEM, binning, LRZ, draw states) follows [AdrenoA6xx.md](AdrenoA6xx.md); the packet and register
@@ -1226,8 +1465,11 @@ layouts are in the companions. This section covers what A7xx changes.
 ### 11.1 CP_THREAD_CONTROL
 
 Payload dword: THREAD[1:0] (1 = BR, 2 = BV, 3 = both), CONCURRENT_BIN_DISABLE[27], SYNC_THREADS[31]. Packets after it go to the
-selected pipes. SYNC_THREADS makes the selected pipes wait for each other before continuing (unverified: exact semantics, but
-the kernel uses it around state that both pipes share). CONCURRENT_BIN_DISABLE makes BV and BR run in lockstep (the binning
+selected pipes. SYNC_THREADS makes the pipes wait for each other at this
+point before the selected ones go on; KGSL uses it so that BV cannot race ahead of BR. KGSL's uses (`adreno_gen7_ringbuffer.c`):
+SYNC | BR after a page-table switch, so BV does not fetch with the new tables while BR is still switching; SYNC | BOTH before a
+context reset; SYNC | CONCURRENT_BIN_DISABLE before entering secure mode and SYNC alone after leaving it. The exact hardware
+condition (whether BV waits for BR to reach the packet or both drain) is not documented. CONCURRENT_BIN_DISABLE makes BV and BR run in lockstep (the binning
 pass completes before rendering starts).
 
 ### 11.2 Concurrent binning
@@ -1266,7 +1508,10 @@ timestamp, 1 BV concurrent-binning timestamp, 2 BV determination finished, 3 BV 
 6 BR RB_DONE, 7 BV RB_DONE.
 
 Each pipe also keeps a "global" and a "local" timestamp; `CP_MODIFY_TIMESTAMP` adds to or clears them and `CP_EVENT_WRITE7` with
-WRITE_SRC = TIMESTAMP_SUM writes global + local (unverified beyond Mesa's use).
+WRITE_SRC = TIMESTAMP_SUM writes global + local; `CP_WAIT_TIMESTAMP` with TS_WAIT_GE_TIMESTAMP_SUM waits for it. KGSL clears both on
+every context switch with `CP_RESET_CONTEXT_STATE` (RESET_GLOBAL_LOCAL_TS | CLEAR_BV_BR_COUNTER | CLEAR_RESOURCE_TABLE |
+CLEAR_ON_CHIP_TS), as mainline does. Which events advance the global and the local counter is not documented outside Mesa's use
+(section 19).
 
 ### 11.4 CCU and GMEM carve-outs
 
@@ -1452,11 +1697,14 @@ The GMU owns the GX clock and voltage. The host sends at HFI start:
 
     Which DDR bandwidth each level stands for is not given, and the reference never selects levels 1-11: without GMU bandwidth
     scaling it always sends bandwidth index 0 and votes DDR bandwidth itself, through the interconnect framework, from the OPP.
+    The table cannot be decoded into kB/s without the SM8450 command database's `unit` and `width` for SH0 and MC0, which no source
+    read gives (section 19). KGSL has no fixed table for any A7xx chip: it always builds the table from the command database.
   - A740 family (A740, X1-85, X1-45, A750) without a generated table: a single level with data 0x40000000 for SH0, MC0 and ACV,
     DDR wait bitmask 0x7.
   - A722 without a generated table falls back to the generic A6xx single "off" table, which uses fixed sdm845 command-database
     addresses (DDR 0x50000, 0x5005c, 0x5000c; three CNOC commands) instead of looking the BCMs up; on A722 these addresses are
-    almost certainly wrong (unverified), so give A722 an OPP table with more than one bandwidth.
+    wrong: the RPMh command database assigns BCM addresses per SoC at boot (KGSL never uses fixed addresses; it looks every BCM up
+    by name, `adreno_rpmh.c`), so give A722 an OPP table with more than one bandwidth.
   - CNOC (all GMU chips): one BCM `CN0`, two levels: 0x40000000 (off) and 0x60000001 (on), CNOC wait bitmask 1. In the generated
     case these are the BCM commands `CMD(commit=1, valid=0, 0, 0)` and `CMD(commit=1, valid=1, x=0, y=1)`.
 
@@ -1468,8 +1716,14 @@ The GMU owns the GX clock and voltage. The host sends at HFI start:
      `peak = bw x aux.width / bcm.buswidth x 1000 / aux.unit` (bcm.buswidth: SH0 16, MC0 4), `vote = clamp(peak, 1, 0x3fff)` and the
      command is `CMD(commit, valid=1, x=vote, y=vote)`.
   4. Fixed BCM (ACV): `CMD(commit, valid=1, x=0, y=perfmode)` if `bw >= perfmode_bw`, else `y=0` (perfmode BIT(3) at 16500000 kB/s;
-     A750 BIT(2) at 10687500 kB/s).
-  5. `CMD(commit, valid, x, y) = commit << 30 | valid << 29 | (x & 0x3fff) << 14 | (y & 0x3fff)`.
+     A750 BIT(2) at 10687500 kB/s). KGSL uses BIT(3) by default and BIT(2) on A750 (DDR 2736 MHz x 4 bytes / 1024 = 10687500 kB/s,
+     the same threshold as mainline: the first table level at or above it). On targets without a threshold (every A7xx but A750)
+     KGSL votes perfmode BIT(3) at every level from 1 up, where mainline votes it only from 16500000 kB/s (`adreno_gen7_rpmh.c`
+     `build_bw_table`).
+  5. `CMD(commit, valid, x, y) = commit << 30 | valid << 29 | (x & 0x3fff) << 14 | (y & 0x3fff)`. X is the average-bandwidth (AB)
+     vote and Y the peak (IB) vote (KGSL `adreno_rpmh.h`). Mainline puts the peak value in both. KGSL puts the peak in Y and fills X
+     only on targets with the GMU_AB feature (A750, A735), where the GMU later sets the average vote itself; elsewhere X = 0, the same form as
+     the A730 fixed table above, which carries only Y.
   6. DDR wait bitmask: bit j set when level 0's command for BCM j has the commit bit.
 - ACD table (if any OPP has `qcom,opp-acd-level`): enable the ACD feature, send the table, and tell the AOSS over QMP
   (`{class: gpu, res: acd, val: 1}`).
@@ -1489,7 +1743,22 @@ interconnect framework. While the GPU is suspended a frequency change is only re
 - Time: on the A750 family read `GMU_CX_AO_COUNTER` high, low, high (repeat if the two high reads differ); on other A7xx read
   `GMU_ALWAYS_ON_COUNTER` the same way. 19.2 MHz.
 - Busy cycles: `GMU_CX_GMU_POWER_COUNTER_XOCLK_0` (0x1f844, 64-bit), counting at 19.2 MHz while GX is busy (select programmed in
-  section 7.3).
+  section 7.3). Busy µs = ticks x 10 / 192.
+
+GMU power-counter selects (KGSL `adreno_gen7.c`, `adreno_gen7_perfcounter.c`): each XOCLK counter has an 8-bit countable field.
+
+| Register | Bits | Counter |
+|---|---|---|
+| GMU_CX_GMU_POWER_COUNTER_SELECT_0 (0x1f841) | 7:0, 15:8, 23:16, 31:24 | XOCLK 0, 1, 2, 3 |
+| GMU_CX_GMU_POWER_COUNTER_SELECT_1 (0x1f842) | 7:0, 15:8, 23:16, 31:24 | XOCLK 4, 5; GMUCLK 0, 1 (counters at 0x1f850 and 0x1f852, 64-bit) |
+| GMU_CX_GMU_POWER_COUNTER_SELECT_2 (0x1f860) | 7:0, 15:8, 23:16, 31:24 | XOCLK 6, 7, 8, 9 |
+| GMU_CX_GMU_POWER_COUNTER_SELECT_3 (0x1f87f) | 7:0 | XOCLK 10 |
+
+Countables known from KGSL: 0x20 GPU busy (gated by `GPU_CX_BUSY_MASK`, written 0xff000000), 0x04 IFPC entry count, 0x13, 0x17 and
+0x19 time in BCL throttling at 25 %, 58 % and 75 % (KGSL puts them on XOCLK 1-3 for its throttling statistics), and 0x26 total
+time in BCL throttling (written to SELECT_1 bits 15:8, XOCLK 5, on the gen7_2_x family with BCL on). At every GMU start KGSL writes
+SELECT_1 = 0x04 (IFPC count on XOCLK 4). KGSL reserves XOCLK 0 (busy) and XOCLK 4 (IFPC) for itself; the others are offered to user
+space as the `GMU_POWER` counter group. Enable with `GMU_CX_GMU_POWER_COUNTER_ENABLE` (0x1f840) = 1.
 
 ### 15.6 Idle detection
 
@@ -1563,7 +1832,9 @@ Recovery after a hang (HANG_DETECT, preemption timeout or failure, software hang
 4. Suspend through section 15.7 (which forces the GMU off if it is hung) and make sure the CX power domain really collapses: ask
    the power-domain framework for a synchronous power-off and wait up to 1 s for its "off" notification (only logged if it does
    not come).
-5. Resume: section 7.2 (expected to be a cold GMU boot, since the CX collapse loses `CX_MISC_TCM_RET_CNTL`; unverified), section
+5. Resume: section 7.2 (mainline decides warm or cold from `CX_MISC_TCM_RET_CNTL`; that a CX collapse resets it to 0, making this a
+   cold boot, is not documented and is listed as a hardware test in section 19; KGSL avoids the question by reloading the TCM
+   blocks at every boot), section
    7.3, then replay the work still queued on the rings; the submission that hung is completed with an error instead of being
    replayed.
 
@@ -1603,7 +1874,7 @@ With the RSCC window (offsets in that window):
 | NMI in GMU after a snapshot | All GMU | `GMU_CM3_CFG = 0x4052` before each start |
 | GMEM range register not honoured | A730, A702 | Do not write `UCHE_GMEM_RANGE_*` |
 | Software hang check unreliable with IFPC | X1-85, A750 | Skip the CP progress check when IFPC is on |
-| The BR fence alone does not prove BV has finished (unverified reason; inferred from the sequence) | All A7xx | BV writes bv_fence, BR waits on it before writing the fence (section 10.3) |
+| The BR fence alone does not prove BV has finished: BR could commit the timestamp while BV is still processing the submission (KGSL `adreno_gen7_ringbuffer.c`) | All A7xx with BV | BV writes bv_fence, BR waits on it before writing the fence (section 10.3) |
 | Counter-select registers must survive IFPC | IFPC chips | Add them to the dynamic power-up list |
 | CP_PROTECT slots 45 and 46 | All A7xx | Do not write them |
 | Concurrent binning disabled cases | All A7xx | Section 11.2 |
@@ -1646,10 +1917,10 @@ sections 7.5, 7.6 and 11; the kernel builds sections 7.3, 10 and 15.
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | 0x07000200, 0x07000400 (A702) | 6XX_GEN1 | a702_sqe.fw / (none) | a702_zap.mbn | 128 KiB | HW_APRIV | - | 0x00020202 | A702 | A650 | - | - |
 | 0x07030001 (A730) | 7XX_GEN1 | a730_sqe.fw / gmu_gen70000.bin | a730_zap.mdt | 2 MiB | CACHED_COHERENT, HW_APRIV, PREEMPTION | derived | 0x00020000 | A730 | A7xx | - | 2860 KiB |
-| 0x43020100 (A722) | 7XX_GEN1 | qcom/gen71700_sqe.fw / qcom/gen71700_gmu.bin | - | 1 MiB | CACHED_COHERENT, HW_APRIV, PREEMPTION | 0x07110000 | 0x00020000 | A730 | A7xx | - | 1536 KiB |
+| 0x43020100 (A722) | 7XX_GEN1 | qcom/gen71700_sqe.fw / qcom/gen71700_gmu.bin | from DT (`qcom/eliza/gen71700_zap.mbn`) | 1 MiB | CACHED_COHERENT, HW_APRIV, PREEMPTION | 0x07110000 | 0x00020000 | A730 | A7xx | - | 1536 KiB |
 | 0x43050a01 (A740) | 7XX_GEN2 | a740_sqe.fw / gmu_gen70200.bin | a740_zap.mdt | 3 MiB | CACHED_COHERENT, HW_APRIV, PREEMPTION | 0x07020100 | 0x00020202 | A740 | A7xx | - | 4192 KiB |
-| 0x43050c01 (X1-85) | 7XX_GEN2 | gen70500_sqe.fw / gen70500_gmu.bin | - | 3 MiB | CACHED_COHERENT, HW_APRIV, PREEMPTION, IFPC | 0x07050001 | 0x00020202 | A740 | A7xx | A750 | 4192 KiB |
-| 0x43030c00 (X1-45) | 7XX_GEN2 | gen71500_sqe.fw / gen71500_gmu.bin | - | 1.5 MiB | CACHED_COHERENT, HW_APRIV, PREEMPTION | 0x070f0000 | 0x00020222 | A740 | A7xx | - | 4192 KiB |
+| 0x43050c01 (X1-85) | 7XX_GEN2 | gen70500_sqe.fw / gen70500_gmu.bin | from DT (`qcom/x1e80100/gen70500_zap.mbn`) | 3 MiB | CACHED_COHERENT, HW_APRIV, PREEMPTION, IFPC | 0x07050001 | 0x00020202 | A740 | A7xx | A750 | 4192 KiB |
+| 0x43030c00 (X1-45) | 7XX_GEN2 | gen71500_sqe.fw / gen71500_gmu.bin | from DT (`qcom/x1p42100/gen71500_zap.mbn`) | 1.5 MiB | CACHED_COHERENT, HW_APRIV, PREEMPTION | 0x070f0000 | 0x00020222 | A740 | A7xx | - | 4192 KiB |
 | 0x43051401 (A750) | 7XX_GEN3 | gen70900_sqe.fw / gmu_gen70900.bin | gen70900_zap.mbn | 3 MiB | CACHED_COHERENT, HW_APRIV, PREEMPTION, IFPC | 0x07090100 | 0x00020202 | none (state machine) | A7xx | A750 | 3572 KiB |
 
 Every GMU-based entry uses the A7xx preemption list, the GRAS_NC_MODE_CNTL dynamic list and the GBIF CX list of section 7.2.
@@ -1658,6 +1929,22 @@ Speed bins (fuse value to bin): A702 0→0, 236→1, 178→2, 142→3; X1-85 0�
 BIT(3) at 16500000 kB/s; A750 the same with perfmode BIT(2) at 10687500 kB/s; A730 has no BCM description (fixed table, section
 15.4). A702 has no GMU: the host sets the operating point (GPU clock and the OPP's interconnect bandwidth) directly. A702's
 primitive FIFO threshold (0x0000c000) is the PC_DBG_ECO_CNTL value of section 7.3 step 12.
+
+Chips mainline does not support, from KGSL (`adreno-gpulist.h`; the full lists are in the Vendor companion). These rows use KGSL's
+values, which differ from mainline's for the chips both drivers support (section 7.3); a mainline-style driver would start from
+the row of the nearest supported chip (A730 for A710, A725; A722 for A720; A740 for A740v3; X1-45 for A735) and apply these
+differences:
+
+| Chip | KGSL target | SQE / GMU firmware / zap | GMEM | HBB | Family | gmu_chipid | gmu_cgc_mode | Clock-gating list | Protect (KGSL) | Preempt record | Min. GMU fw |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0x07010000 (A710) | gen7_3_0 | a710_sqe.fw / gmu_gen70000.bin / a710_zap.mdt | 512 KiB | 15 | no BV | derived (0x07010000) | 0x00020000 | A730 list without its four BV entries (MODE_BV_GRAS, MODE_BV_GPC, MODE_BV_VFD, MODE_BV_LRZ) | A730 table | 862 KiB | 4.0.0 |
+| 0x43020000 (A720) | gen7_14_0 | gen70e00_sqe.fw / gmu_gen70e00.bin / gen70e00_zap.mbn | 1 MiB | 15 | no BV | 0x070e0000 | 0x00020000 | A730 | A730 table | 4192 KiB | - |
+| 0x07030002 (A725, inferred) | gen7_4_0 | a730_sqe.fw / gmu_gen70000.bin / a730_zap.mdt | 2 MiB | 16 | with BV | derived (0x07030200) | 0x00020000 | A730 | A730 table | 2860 KiB | 4.0.7 |
+| 0x43050b00 (A740v3) | gen7_6_0 | a740v3_sqe.fw / gmu_gen70200.bin / a740v3_zap.mbn | 3 MiB | 16 | with BV, LPAC | 0x07060000 | 0x00020202 | A740 | A740 table | 4192 KiB | 4.1.9 |
+| 0x43030b00 / 0x43030e01 (A735, inferred) | gen7_11_0 | gen71100_sqe.fw / gen71100_gmu.bin / gen71100_zap.mbn | 1.5 MiB | 16 | with BV | 0x070b0000 | 0x00020222, WFI_CONFIG 3 | A740, then RBBM_CLOCK_MODE_GPC 0x02222222 | A740 table | 4192 KiB | 4.5.0 |
+
+`a710_*`, `a740v3_*`, `gmu_gen70e00.bin`, `gen70e00_*` and `gen71100_*` are not in linux-firmware at commit 69bc1ab2; they come only
+with vendor (Android) images. A725's files are the A730 ones, which linux-firmware has.
 
 ### 18.2 Bring-up steps
 
@@ -1680,31 +1967,62 @@ primitive FIFO threshold (0x0000c000) is the PC_DBG_ECO_CNTL value of section 7.
 
 ## 19. Open gaps
 
-- No hardware test: everything here is read from source; none of it was run on an A7xx.
-- A710, A720, A725, A32, A740v3 and A753 have no kernel support in the reference; their power and firmware parameters (GMU chip
-  ID, CGC mode, firmware names, protect and power-up lists, BCMs) are unknown.
-- The SQE firmware header (the first dword), the meaning of the GMU firmware block `type` and `value` fields, and the CP save
-  area inside the preemption record are undocumented.
-- The database lists only 32 `CP_PROTECT` entries; the A7xx driver uses 48 (0x00850..0x0087f). Entries 32..47 are taken from the
-  driver's behaviour, not from the database.
-- The full set of pipe-banked registers is not documented; only those the drivers bank are known (section 5.1).
-- `CP_ME_INIT` dword 3 (0x2; the reference only calls it an operation-mode mask) and dword 6 (0x80000000),
-  `CP_CONTEXT_SWITCH_YIELD` payload, the lock protocol in the power-up list header and the exact
-  semantics of `SYNC_THREADS` are inferred from use.
-- On-chip memory size (16 dwords) and the global/local timestamp semantics are inferred from Mesa's use.
-- The fenced register range (0x32 registers from 0x008a0) is configured, but which other registers the fence covers is unknown.
-- The A730 bandwidth table (section 15.4) is fixed numbers from the vendor driver; which bandwidth each level means and why only
-  the Y vote is set is not documented, and the reference never selects levels above 0.
-- LPAC is described in the database (registers, interrupt bits, LPAC APRIV) but no open driver uses it; its submission model is
-  unknown.
-- UBWC parameters for the `eliza` SoC (A722) are not in the reference SoC table.
-- Ray-tracing enable on A750 without a secure monitor writes the fuse register directly; whether this works on fused-off parts
-  is unknown.
-- RBBM_STATUS bit positions other than those quoted come from the database without independent confirmation.
-- `GPU_GMU_CX_GMU_RPMH_POWER_STATE` (0x1f8ec), polled for the GMU idle level before slumber, is declared in the Mesa database
-  only for A6XX; the Linux driver uses the same offset on A7xx, which is the only evidence that it applies.
-- The GBIF performance counters (`GBIF_PERF_*`, `GBIF_PWR_*` at 0x3cc0..0x3cd1) and their countables are in the database, but
-  neither open driver programs them; how the four selectors are packed into `GBIF_PERF_CNT_SEL` is unknown
-  ([AdrenoA7xx.PerfCounters.md](AdrenoA7xx.PerfCounters.md)).
-- What `GMU_CX_GMU_POWER_COUNTER_*` count on A702, where there is no GMU core behind the wrapper registers, is unknown.
-- Whether the CX collapse during recovery always forces a cold GMU boot (by clearing `CX_MISC_TCM_RET_CNTL`) is inferred.
+Sources searched for every item below: Mesa (registers, freedreno, turnip), mainline Linux (`drivers/gpu/drm/msm`, `soc/qcom`,
+device trees), Qualcomm KGSL (graphics-kernel `gfx-kernel.lnx.16.0.r15-rel` 7f4e7b27 and `gfx-kernel.lnx.1.0.r3-rel` 25f92a7d),
+linux-firmware (WHENCE and image headers), and web searches by chip and SoC name. KGSL closed most of the earlier gaps (see the
+sections it is cited in). What remains is grouped by why it remains.
+
+### No public source
+
+- **A32 (0x43050a00) and A753 (0x43051701).** Only Mesa's device table knows them; neither mainline nor KGSL has a target for
+  them, and no firmware image names them. Unknown: SoC, GMU chip ID, CGC mode, firmware names, protect and power-up lists, clock
+  gating, BCMs, preemption record size. A driver must refuse them (section 1.1).
+- **A725 and A735 chip-to-target mapping.** A725 = gen7_4_0 and A735 = gen7_11_0 are inferred from GMEM size, firmware names and
+  list families (section 1.4); no source states the chip ID of either KGSL target. A725's SoC is Snapdragon 7+ Gen 2 by product
+  listings only. A device tree of a phone with each SoC (`qcom,chipid`) would settle it.
+- **`gen71300` and `gen71600` chips.** linux-firmware ships firmware for them (zap shaders under `qcom/nord/`), but no driver
+  names the chips (section 1.4).
+- **Host-ring LPAC.** The LPAC ring registers are in the database, but no driver brings up LPAC through a host ring, so its start
+  sequence (LPAC ME_INIT, ring setup, interrupts) is unknown (section 10.7). A driver without LPAC (mainline) is complete for
+  graphics and compute on BR.
+
+### Hardware-internal, not needed by a driver
+
+- **CP save area.** The preemption record's layout after the 64-byte header is not documented; KGSL only tells how much of it is
+  BR, BV and AQE state (section 10.6). The driver allocates and zeroes it; the CP alone reads and writes it.
+- **AHB fence states.** Only 0 (ALLOW) is documented for `GMU_AO_AHB_FENCE_CTRL`. The encodings of the GMU's drop state(s), and
+  whether any register outside `CP_RB_WPTR` and the programmed range is fenced, are unknown. A driver only writes 0, polls for 0
+  and makes fenced writes to the documented registers (section 6.2).
+- **Pipe-banked registers.** No source marks which registers are banked by `CP_APERTURE_CNTL_HOST`. A driver banks only the
+  registers of section 5.1 and the perf-counter selects; other banked state is programmed from the command stream with
+  `CP_THREAD_CONTROL`.
+- **Global and local timestamps.** What advances the global and the local counter that `CP_EVENT_WRITE7` TIMESTAMP_SUM adds, and
+  whether the on-chip memory really has 16 dwords, is known only from Mesa's use (section 11.3). The kernel only resets them.
+- **A730 bandwidth table.** Which DDR bandwidth each of the 11 fixed levels stands for needs the SM8450 command database's `unit`
+  and `width` for SH0 and MC0, which no source gives. Mainline only ever selects level 0 and votes bandwidth through the
+  interconnect framework (section 15.4).
+- **AQE.** What work the A750 AQE engines take is not documented; KGSL uses them only through the GMU scheduler and mainline does
+  not load the image (section 8.5).
+- **DMS.** What the CP's DMS feature does (CP_ME_INIT bit 11 turns it off; KGSL hwsched targets also enable HFI feature 27) is not
+  documented; mainline leaves the CP default on every chip.
+- **RBBM_STATUS bits.** Only the database defines them; KGSL and mainline test bit 23 (GPU busy ignoring AHB) of
+  `GPU_GMU_AO_GPU_CX_BUSY_STATUS` and the whole of `RBBM_STATUS`, which confirms no individual bit.
+- **SYNC_THREADS exact condition.** KGSL explains its purpose (BV must not race ahead of BR, section 11.1) but not whether the
+  pipes wait for the other to reach the packet or to drain; drivers only need the documented uses.
+
+### Needs a hardware test
+
+These are documented by a source but only running hardware can confirm them for this driver:
+
+- Nothing in this document has been run on an A7xx; every sequence is read from source.
+- A722 without concurrent binning (KGSL) versus with BV (mainline): mainline's path has been run on A722; whether KGSL's no-BV
+  path is required for A720 and A710 (no mainline support) needs a run on those chips.
+- Direct write of `CX_MISC_SW_FUSE_VALUE` without a secure monitor (section 7.2): mainline does it, KGSL never does; whether the
+  register accepts a feature that the real fuses do not grant needs a run on a fused-down A750.
+- Cold GMU boot after recovery (section 15.9): mainline relies on the CX collapse resetting `CX_MISC_TCM_RET_CNTL`; KGSL reloads
+  the TCMs at every boot instead. Check by reading the register after a forced CX collapse.
+- KGSL-only init values (section 7.3 table: GBIF QSB 0x00071e20, instruction-cache prefetch off, the A750 GBIF_CX_CONFIG and CGC
+  values, UCHE_GBIF_GX_CONFIG bits 18:16, ACV perfmode at every level): mainline runs without them; whether they matter for
+  stability or speed needs a comparison run.
+- `GPU_GMU_CX_GMU_RPMH_POWER_STATE` (0x1f8ec): KGSL's `gen7_reg.h` confirms the offset and `kgsl_gmu_core.h` the 0 = ACTIVE,
+  3 = IFPC, 0xf = SLUMBER encoding on A7xx; its use in section 15.7 is untested.

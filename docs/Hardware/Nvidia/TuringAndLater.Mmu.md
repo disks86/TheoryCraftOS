@@ -20,8 +20,8 @@ hold the physical address shifted right by `*_ADDRESS_SHIFT` (12). The headers a
 | | | | 53:8 | ADDRESS_SYS | `RWXVF` |  |
 | | | | 32:8 | ADDRESS_VID | `RWXVF` |  |
 | | | | 35:33 | ADDRESS_VID_PEER | `RWXVF` | 0=0 |
-| | | | | ADDRESS_SHIFT | `` | constant 0xc |
-| | | | | _SIZE | `` | constant 8 |
+| | | | | ADDRESS_SHIFT |  | constant 0xc |
+| | | | | _SIZE |  | constant 8 |
 | (structure) | NV_MMU_VER2_DUAL_PDE | `----G` | | | | |
 | | | | 0 | IS_PTE | `RWXVF` | TRUE=1, FALSE=0 |
 | | | | 0 | IS_PDE | `RWXVF` | TRUE=0, FALSE=1 |
@@ -37,9 +37,9 @@ hold the physical address shifted right by `*_ADDRESS_SHIFT` (12). The headers a
 | | | | 117:72 | ADDRESS_SMALL_SYS | `RWXVF` |  |
 | | | | 96:72 | ADDRESS_SMALL_VID | `RWXVF` |  |
 | | | | 99:97 | ADDRESS_SMALL_VID_PEER | `RWXVF` | 0=0 |
-| | | | | ADDRESS_SHIFT | `` | constant 0xc |
-| | | | | ADDRESS_BIG_SHIFT | `` | constant 8 |
-| | | | | _SIZE | `` | constant 0x10 |
+| | | | | ADDRESS_SHIFT |  | constant 0xc |
+| | | | | ADDRESS_BIG_SHIFT |  | constant 8 |
+| | | | | _SIZE |  | constant 0x10 |
 | (structure) | NV_MMU_VER2_PTE | `----G` | | | | |
 | | | | 0 | VALID | `RWXVF` | TRUE=1, FALSE=0 |
 | | | | 2:1 | APERTURE | `RWXVF` | VIDEO_MEMORY=0, PEER_MEMORY=1, SYSTEM_COHERENT_MEMORY=2, SYSTEM_NON_COHERENT_MEMORY=3 |
@@ -53,8 +53,8 @@ hold the physical address shifted right by `*_ADDRESS_SHIFT` (12). The headers a
 | | | | 35:33 | ADDRESS_VID_PEER | `RWXVF` | 0=0, 1=1, 2=2, 3=3, 4=4, 5=5, 6=6, 7=7 |
 | | | | 55:36 | COMPTAGLINE | `RWXVF` |  |
 | | | | 63:56 | KIND | `RWXVF` |  |
-| | | | | ADDRESS_SHIFT | `` | constant 0xc |
-| | | | | _SIZE | `` | constant 8 |
+| | | | | ADDRESS_SHIFT |  | constant 0xc |
+| | | | | _SIZE |  | constant 8 |
 
 ## PTE kinds (TU102 and later)
 
@@ -320,7 +320,7 @@ stencil kinds; colour compression is a separate COMPRESSIBLE kind. Values from `
 | | | | 2:1 | APERTURE | `RWXVF` | INVALID=0, VIDEO_MEMORY=1, SYSTEM_COHERENT_MEMORY=2, SYSTEM_NON_COHERENT_MEMORY=3 |
 | | | | 5:3 | PCF | `RWXVF` | [12 values](#ver3-nv_mmu_ver3_pde_pcf) |
 | | | | 51:12 | ADDRESS | `RWXVF` | SHIFT=0xc |
-| | | | | _SIZE | `` | constant 8 |
+| | | | | _SIZE |  | constant 8 |
 | (structure) | NV_MMU_VER3_DUAL_PDE | `----G` | | | | |
 | | | | 0 | IS_PTE | `RWXVF` | TRUE=1, FALSE=0 |
 | | | | 0 | VALID | `RWXVF` | TRUE=1, FALSE=0 |
@@ -330,8 +330,8 @@ stencil kinds; colour compression is a separate COMPRESSIBLE kind. Values from `
 | | | | 66:65 | APERTURE_SMALL | `RWXVF` | INVALID=0, VIDEO_MEMORY=1, SYSTEM_COHERENT_MEMORY=2, SYSTEM_NON_COHERENT_MEMORY=3 |
 | | | | 69:67 | PCF_SMALL | `RWXVF` | [12 values](#ver3-nv_mmu_ver3_dual_pde_pcf_small) |
 | | | | 115:76 | ADDRESS_SMALL | `RWXVF` |  |
-| | | | | ADDRESS_SHIFT | `` | constant 0xc |
-| | | | | _SIZE | `` | constant 0x10 |
+| | | | | ADDRESS_SHIFT |  | constant 0xc |
+| | | | | _SIZE |  | constant 0x10 |
 | (structure) | NV_MMU_VER3_PTE | `----G` | | | | |
 | | | | 0 | VALID | `RWXVF` | TRUE=1, FALSE=0 |
 | | | | 2:1 | APERTURE | `RWXVF` | VIDEO_MEMORY=0, PEER_MEMORY=1, SYSTEM_COHERENT_MEMORY=2, SYSTEM_NON_COHERENT_MEMORY=3 |
@@ -342,7 +342,7 @@ stencil kinds; colour compression is a separate COMPRESSIBLE kind. Values from `
 | | | | 51:12 | ADDRESS_PEER | `RWXVF` |  |
 | | | | 39:12 | ADDRESS_VID | `RWXVF` |  |
 | | | | 63:61 | PEER_ID | `RWXVF` | 0=0, 1=1, 2=2, 3=3, 4=4, 5=5, 6=6, 7=7 |
-| | | | | _SIZE | `` | constant 8 |
+| | | | | _SIZE |  | constant 8 |
 
 #### ver3 NV_MMU_VER3_PDE_PCF
 

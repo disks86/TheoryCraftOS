@@ -38,14 +38,31 @@ Two version numbers matter:
 
 The xe driver refuses any GuC older than release 70.29.2.
 
+The CSS header carries the submission version only from release 70.6.0. For older files i915 derives it from the release:
+
+| Release | Submission version |
+|---------|--------------------|
+| 70.6 and later | from the CSS header |
+| 70.3 .. 70.5 | 1.1.0 |
+| 70.0 .. 70.2 | 1.0.0 |
+| 69.x | 0.10.0 (the v69 interface, 10.9) |
+| older | 0.1.0 |
+
+A submission version below 1.0.0 selects the v69 interface of 10.9.
+
 The device identity passed to the GuC at boot is `(pci_device_id << 16) | pci_revision_id` (parameter 5, section 7.3).
 
 ### 1.3 Two driver generations
 
 The Linux i915 driver supports Gen9 through Meteor Lake; the xe driver supports Tiger Lake and later. Both speak the same
 "v70" GuC interface. Where they differ (buffer sizes, timeouts, which registers carry the MMIO transport on Gen9) both are
-given. i915 also keeps a fallback for the older v69 interface (context descriptor pool, per-property priority actions); that
-fallback is not described here (see Open gaps).
+given. i915 also keeps a fallback for the older v69 interface (context descriptor pool, per-property priority actions),
+described in 10.9.
+
+Companions: [GuCHuC.Abi.md](GuCHuC.Abi.md) (generated constant lists), [GuCHuC.SrIov.md](GuCHuC.SrIov.md) (physical and
+virtual functions: provisioning, VF bootstrap, relay, FLR, memory-based interrupts, LMTT, migration) and
+[GuCHuC.GscServices.md](GuCHuC.GscServices.md) (PXP sessions, HDCP 2.x messages, late binding, the system-controller
+mailbox).
 
 ## 2. Sources
 
@@ -74,6 +91,19 @@ Linux (commit `21eda3ea`, 7.4-rc7), under `drivers/gpu/drm/`:
 - `xe/xe_irq.c` (interrupt routing for GuC and GSC), `xe/xe_heci_gsc.h`, `xe/xe_pci.c` (per-platform feature flags)
 - `xe/xe_wa_oob.rules`, `xe/xe_device_wa_oob.rules` (where each workaround applies), `xe/regs/xe_regs.h` (frequency caps)
 - `xe/xe_lrc.c` (parallel scratch offset), `xe/xe_tlb_inval_types.h` (invalid seqno)
+- `i915/gt/uc/intel_guc_submission.c`, `intel_guc_fwif.h`, `intel_uc_fw.c` (the v69 interface and the submission-version
+  fallback, 1.2 and 10.9), `i915/gt/uc/intel_guc_ads.c` (`generic_gt_sysinfo`, the i915 workaround KLV list)
+- `xe/tests/xe_guc_g2g_test.c` (G2G self-test, 8.7), `xe/tests/xe_pci.c` (GMD_ID values per platform, 16.2)
+- `xe/xe_nvm.c` (`FWSTS2` NVM bit) and, outside the GPU drivers, `drivers/misc/mei/hw-me-regs.h`, `hw-me.c`, `gsc-me.c`
+  (the mei driver's view of the GSC HECI status registers, 5.3)
+- SR-IOV and GSC-service sources are listed in the companions.
+
+Older Linux, fetched from the `v6.8` tag of the kernel repository because the local tree has no history:
+
+- `drivers/gpu/drm/xe/xe_gt_pagefault.c`: the only driver code that ever decoded `ACCESS_COUNTER_NOTIFY` (9.2); removed
+  later.
+- `drivers/gpu/drm/xe/xe_guc_pc.c`: the last xe version that sent the SLPC shutdown event (15.1); the event was dropped in
+  2024 ("drm/xe/guc: Remove explicit shutdown of SLPC", intel-xe mailing list, March 2024).
 
 Mesa (commit `3a97c266`, 27.0.0-devel): `src/intel/dev/intel_hwconfig.c`, `src/intel/dev/intel_hwconfig_types.h` (the keys of
 the hardware configuration table the GuC returns). Mesa has no other code that touches these microcontrollers.
@@ -194,14 +224,17 @@ submission (they notify through CT messages); doorbells are only provisioned to 
 | Offset | Name | Fields |
 |--------|------|--------|
 | `base + 0x4` | `HECI_H_CSR` | 0 `IE` interrupt enable; 1 `IS` interrupt status (write 1 to clear); 2 `IG` interrupt generate; 3 `RDY`; 4 `RST` |
-| `base + 0xc40` | `HECI_FWSTS1` | HECI1: 3:0 `CURRENT_STATE` (0 = reset, 5 = normal: proxy initialisation finished); 9 `INIT_COMPLETE` (firmware loaded and running) |
-| `base + 0xc48` | `HECI_FWSTS2` | Firmware defined (diagnostic) |
+| `base + 0xc40` | `HECI_FWSTS1` | HECI1: 3:0 `CURRENT_STATE` (0 = reset, 5 = normal: proxy initialisation finished); 9 `INIT_COMPLETE` (firmware loaded and running); 31 D0i3 supported (the HECI device has the D0i3 low-power control register; mei `hw-me.c`, read for every HECI kind including the GSC) |
+| `base + 0xc48` | `HECI_FWSTS2` | HECI2 of DG1, DG2, Battlemage, PVC: 3 `NVM_ACCESS_MODE` (0 = flash write protection overridden by the board jumper, NVM writable; xe `xe_nvm.c`). 7 power-gating block: while set the firmware asks the host to keep the HECI device out of low power (mei `hw-me.c` reads it on every interrupt and at reset for all HECI kinds, GSC included, and holds off runtime suspend). Other bits not documented in any source |
 | `base + 0xc4c` | `HECI_H_GS1` | 0 `ER_PREP` (prepare for engine reset) |
-| `base + 0xc60`, `0xc64` | `HECI_FWSTS3`, `HECI_FWSTS4` | Firmware defined |
-| `base + 0xc68` | `HECI_FWSTS5` | HECI1: 19 `HUC_AUTH_DONE` (HuC fully authenticated by the GSC) |
-| `base + 0xc6c` | `HECI_FWSTS6` | Firmware defined |
+| `base + 0xc60`, `0xc64` | `HECI_FWSTS3`, `HECI_FWSTS4` | Not documented for the GSC in any source (mei defines CSME-only SKU fields in `FWSTS3`) |
+| `base + 0xc68` | `HECI_FWSTS5` | HECI1: 19 `HUC_AUTH_DONE` (HuC fully authenticated by the GSC). 1:0 boot type, 3 = the GSC booted in PXP mode (mei `hw-me-regs.h`, used for GSC devices in `hw-me.c`) |
+| `base + 0xc6c` | `HECI_FWSTS6` | Not documented for the GSC in any source |
 | `0x11ca28` | `GSCI_TIMER_STATUS` | 1:0: 0 reset in progress, 1 timer expired, 2 reset complete, 3 out of reset |
 | `0xd3b0` | `HUC_STATUS2` | 7 `HUC_FW_VERIFIED` (HuC authenticated by the GuC; Gen9 only) |
+
+The mei GSC driver reads these registers as `base + 0xc00 +` the CSME PCI-config status offsets (`0x40` = `FWSTS1`,
+`0x48`, `0x60`, `0x64`, `0x68`, `0x6c` = `FWSTS6`); see [GuCHuC.GscServices.md](GuCHuC.GscServices.md) section 5.
 
 ### 5.4 Interrupt and reset registers used
 
@@ -688,7 +721,21 @@ To change policies at run time, write a fresh `guc_policies` into GGTT memory an
 |--------|-------|---------|
 | `0x000` | u8 `mapping_table[16][32]` | Indexed by GuC class and *logical* instance; value = physical instance; unused entries = 32 |
 | `0x200` | u32 `engine_enabled_masks[16]` | Per GuC class: bit mask of physical instances present |
-| `0x240` | u32 `generic_gt_sysinfo[16]` | [0] slice enabled, [1] VDBOX-SFC support mask, [2] doorbells per SQIDI = `DIST_DBS_POPULATED[23:16] + 1` (Gen12+ integrated only); rest 0 |
+| `0x240` | u32 `generic_gt_sysinfo[16]` | [0] number of enabled slices; [1] VDBOX-SFC support mask; [2] doorbells per SQIDI = `DIST_DBS_POPULATED[23:16] + 1` (Gen12+ integrated only); rest 0. i915 fills [0] and [1] as described below; xe leaves both 0 |
+
+`generic_gt_sysinfo` [0] and [1] as i915 computes them (`intel_guc_ads.c`):
+
+- [0]: population count of the slice mask from the fuse registers (the same count user space sees as the number of
+  slices).
+- [1]: one bit per *physical* video-decode (VDBOX) instance that has access to a scaler/format-converter (SFC):
+  1. Gen11: every even *logical* VDBOX instance.
+  2. Gen12: every even physical instance; an odd instance also gets the bit when the even instance before it is fused
+     off (the SFC is shared by each pair).
+  3. Media IP 12.55 and later: in addition, the SFC of pair `p` (instance / 2) must be present: bit `p` of the SFC
+     enable field, bits 27:24 of `0x911c`.
+
+  The VDBOX enable mask comes from `0x9140` bits 7:0 (VEBOX from bits 19:16); below media IP 12.55 those fields are
+  disable masks and are inverted first.
 
 GuC engine classes: 0 render, 1 video decode, 2 video enhance, 3 copy (blitter), 4 compute, 5 GSC/other, 6 paging (copy
 engines reserved for page-fault servicing; Nova Lake with firmware >= 70.69, logical instances renumbered from 0).
@@ -844,6 +891,20 @@ GT; it is folded into the id only when the device has more GTs than tiles. Slot 
 2. If `b > a`: `x = b`, `y = a`, `dir = type`; else `x = a`, `y = b`, `dir = 1 - type`.
 3. `idx = sum over i = y down to 1 of (n - i)`, plus `x - 1 - y`; then `slot = idx * 2 + dir`, with `n` the GT count.
 4. Descriptor at `base + slot * 64`, ring at `base + 4096 + slot * 4096`; register with ring size 4096.
+
+Every GuC registers both slots (type 0 and 1) for every other GuC of the device. xe's KUnit self-test
+(`tests/xe_guc_g2g_test.c`) exercises this layout in three placements (the driver's own allocation, one buffer in system
+memory shared by all GuCs, one buffer in one tile's local memory shared by all GuCs) with two test-only actions:
+
+| Action | Code | Direction | Content |
+|--------|------|-----------|---------|
+| `TEST_G2G_SEND` | `0xF001` | host to GuC | far tile, far device, payload length in dwords, payload (opaque to the GuC) |
+| `TEST_G2G_RECV` | `0xF002` | GuC to host (event, at the far GuC) | sender tile, sender device, payload length, payload |
+
+The test sends 15 rounds of sequence numbers from each GuC to every other GuC, waiting (up to 100 ms, 1 ms polls) for the
+previous number to arrive before sending the next, and checks that each arrives at the right GuC, in order. That the test
+exists in the tree shows the layout is the intended one; whether a given firmware build implements the test actions
+(they look like debug-firmware actions) is not stated.
 
 ### 8.8 Opt-in features
 
@@ -1002,11 +1063,12 @@ selective by context, 3 GuC's own TLB; mode 0 heavy, 1 lite. The drivers use hea
 | GGTT, GuC's view | `TLB_INVALIDATION` (`0x7000`), seqno, op(type 3) |
 | GGTT, full | `TLB_INVALIDATION` (`0x7000`), seqno, op(full) |
 | A range of one address space | `TLB_INVALIDATION` (`0x7000`), seqno, op(type 1), ASID, start low, start high, `log2(length) - 12` |
-| A range, per context (type 2) | `TLB_INVALIDATION` (`0x7000`), seqno, op(type 2), GuC context id, start low, start high, `log2(length) - 12`: one message per registered context of the address space on that GT; only the last one carries the real seqno, the others the invalid seqno `0x100000`. With 8 or more contexts, or none, a full (or a GGTT, when others are still in flight) invalidation is sent instead |
+| A range, per context (type 2) | `TLB_INVALIDATION` (`0x7000`), seqno, op(type 2), GuC context id, start low, start high, `log2(length) - 12`: one message per registered context of the address space on that GT; only the last one carries the real seqno, the others the invalid seqno `0x100000`. With 8 or more exec queues of that address space on the GT a single full invalidation is sent instead; with none, nothing is sent if no invalidation is in flight (the request completes as cancelled), otherwise a GGTT invalidation carries the seqno to keep the done events in order |
 | Fallback when range invalidation is unavailable, or the length exceeds the largest power of two that fits | `TLB_INVALIDATION` (`0x7000`), seqno, op(full) |
 
-xe selects the per-context form through a per-device flag (`has_ctx_tlb_inval`) that no platform in the reference tree
-sets yet; every current platform uses the address-space form.
+xe selects the per-context form through a per-device flag (`has_ctx_tlb_inval`, taken from the graphics IP description)
+that no graphics IP in the reference tree sets yet; every current platform uses the address-space form. The per-context
+form is therefore only known from the ABI header and xe's code; it is on the hardware-test list in section 19.
 
 Range normalisation (the hardware takes a power-of-two sized, size-aligned range):
 
@@ -1060,7 +1122,8 @@ After servicing, reply with fast request `PAGE_FAULT_RES_DESC` (`0x6003`) and 2 
 Replies may be batched: xe writes up to 16 replies into the H2G ring before publishing the tail once.
 
 `ACCESS_COUNTER_NOTIFY` (`0x6004`) delivers an access-counter descriptor on hardware with access counters (layout from
-`xe_guc_fwif.h`; no driver in the reference tree handles the event yet):
+`xe_guc_fwif.h`; no driver in the reference tree handles the event, but xe in Linux 6.8 did, in `xe_gt_pagefault.c`,
+and the units below come from that version):
 
 | Dword | Bits | Field |
 |-------|------|-------|
@@ -1075,6 +1138,15 @@ Replies may be batched: xe writes up to 16 replies into the H2G ring before publ
 | 2 | 31:17 | virtual address range, low part |
 | 3 | 31:0 | virtual address range, high part |
 
+Decoding (Linux 6.8 xe):
+
+1. Granularity code (dword 2 bits 10:8): 0 = 128 KiB, 1 = 2 MiB, 2 = 16 MiB, 3 = 64 MiB.
+2. Base address = dword 3 as bits 63:32 and dword 2 bits 31:17 in place (bits 16:0 zero), i.e. `(dw3 << 32) | (dw2 &
+   0xFFFE0000)`.
+3. Sub-granularity is a 32-bit mask (bits 30:0 from dword 0 bits 31:1, bit 31 from dword 1 bit 0); each bit stands for
+   one 1/32 of the granule (4 KiB for 128 KiB granules up to 2 MiB for 64 MiB granules).
+4. xe 6.8 handled only type 0 (trigger) descriptors, rejecting notify ones; it took the lowest set sub-granularity bit `b` and serviced the address `base + b * granule / 32` only.
+5. The event needs no reply.
 ## 10. Command submission
 
 With GuC submission the host never writes the execlist submit port. It registers each context with the GuC under a small
@@ -1222,6 +1294,55 @@ Adding or changing a secondary queue: wait until no sync is pending (1 s, else b
 entry, set only its bit in the bitmap, then send `MULTI_QUEUE_CONTEXT_CGP_SYNC` (`0x4603`) with the primary's `guc_id`.
 Secondary queues are never registered, enabled or deregistered individually; all scheduling messages name the primary.
 
+### 10.9 The v69 interface (i915 fallback)
+
+GuC release 69 (submission version 0.10.0, see 1.2) predates the register-by-value scheme of 10.2. i915 still lists
+`adlp_guc_69.0.3.bin` and `tgl_guc_69.0.3.bin` as last-resort files for Alder Lake-P and Alder Lake-S. Boot, ADS, CT,
+SLPC and the scheduling messages `SCHED_CONTEXT_MODE_SET`, `SCHED_CONTEXT`, `DEREGISTER_CONTEXT` and their done events are
+as in v70. What differs:
+
+**Context descriptor pool.** One GGTT allocation of 65535 descriptors of 128 bytes each (page-aligned size), indexed by
+`guc_id`. Before registering, the host fills the context's descriptor (`guc_lrc_desc_v69`, packed):
+
+| Offset | Field | Content |
+|--------|-------|---------|
+| `0x00` | u32 `hw_context_desc` | the context's LRC address with descriptor flag bits (as written to the submit port) |
+| `0x04` | u32 `slpm_perf_mode_hint` | 0 (only for the first SLPC version) |
+| `0x08` | u32 `slpm_freq_hint` | 0 |
+| `0x0c` | u32 `engine_submit_mask` | logical instances the context may run on |
+| `0x10` | u8 `engine_class` | GuC engine class; 3 bytes reserved |
+| `0x14` | u32 `priority` | 0 kernel-high, 1 high, 2 kernel-normal, 3 normal (as 10.5) |
+| `0x18` | u32 `process_desc` | GGTT address of the process descriptor (parallel contexts), else 0 |
+| `0x1c` | u32 `wq_addr` | GGTT address of the work queue (parallel), else 0 |
+| `0x20` | u32 `wq_size` | bytes |
+| `0x24` | u32 `context_flags` | bit 0 kernel-mode-driver context (always 1) |
+| `0x28` | u32 `execution_quantum` | µs, 0 = no time slicing |
+| `0x2c` | u32 `preemption_timeout` | µs, 0 = no timeout |
+| `0x30` | u32 `policy_flags` | bit 0 preempt to idle when the quantum expires |
+| `0x34` | u32 `reserved[19]` | 0 |
+
+**Registration.** `REGISTER_CONTEXT` (`0x4502`) carries just `guc_id` and the GGTT address of that context's descriptor.
+A parallel context uses `REGISTER_CONTEXT_MULTI_LRC` (`0x4601`): `guc_id`, number of contexts N, then N descriptor
+addresses. The children use the N - 1 ids after the parent, so their descriptors are the next consecutive pool entries.
+
+**Process descriptor** (parallel contexts only, packed, 192 bytes) in place of the v70 work-queue descriptor at the start
+of the parent scratch area (10.4): u32 `stage_id` (= `guc_id`), u64 `db_base_addr` (0), u32 `head`, u32 `tail`, u32
+`error_offset`, u64 `wq_base_addr`, u32 `wq_size_bytes`, u32 `wq_status` (set to 1 = active), u32 `engine_presence`, u32
+`priority`, 36 reserved dwords. `head`/`tail` are used exactly like the v70 work-queue descriptor's; work items are the
+same.
+
+**Policies.** There are no policy KLVs (10.5, 10.6). Initial values go into the descriptor; later changes are single
+actions, each a fast request with `guc_id` and the value:
+
+| Action | Code | Value |
+|--------|------|-------|
+| `SET_CONTEXT_PRIORITY` | `0x1005` | priority 0..3 |
+| `SET_CONTEXT_EXECUTION_QUANTUM` | `0x1006` | µs |
+| `SET_CONTEXT_PREEMPTION_TIMEOUT` | `0x1007` | µs (1 µs before a forced disable, as in 10.3) |
+
+The scheduling-policy KLV of 10.6 is skipped below submission version 1.1.0, and i915 sends no workaround KLVs below
+release 70.10.0 (16.3).
+
 ## 11. Rendering and compute state
 
 Not applicable. The GuC does not interpret command streams; see the per-generation documents and
@@ -1238,8 +1359,9 @@ The HuC firmware is consumed by the video decode/encode engines themselves (the 
 batches on the VCS engines). The kernel's whole job is load and authentication (7.5) and reporting the result to user space
 (section 17). Without an authenticated HuC, hardware HEVC/AV1 low-power encode bitrate control is unavailable.
 
-The GSC provides HDCP 2.x and protected content (PXP) services through messages with client id 17 (8.12). PXP session
-commands (`INIT_SESSION` `0x36`, `INVALIDATE_STREAM_KEY` `0x07`, API version 4.3) are outside this document.
+The GSC provides protected content (PXP, client id 17) and HDCP 2.x (client id 18) services through the messages of 8.12.
+Their commands, the KCR registers and interrupt, the session start and termination sequences and the HDCP message set
+are in [GuCHuC.GscServices.md](GuCHuC.GscServices.md), together with the late-binding firmware push of discrete cards.
 
 ## 14. Interrupts
 
@@ -1301,10 +1423,18 @@ arguments:
 | Event | id | Arguments | Kind |
 |-------|----|-----------|------|
 | Reset (start) | 0 | shared-data GGTT address, 0 | fast |
-| Shutdown | 1 | (not sent by current drivers; arguments **(unverified)**) | |
+| Shutdown | 1 | shared-data GGTT address, 0 | fast; then poll `global_state` until 0 (not running), xe 6.8 waited up to 5 ms (10 µs first poll, doubling). Sent by xe up to 2024 at stop/teardown and by the 2016 i915 SLPC series; dropped because the GuC is reset or loses CT at those points anyway, so current drivers do not send it |
+| Platform info change, display mode change, flip complete | 2, 3, 4 | not used by any merged driver; see below | |
 | Query task state | 5 | shared-data GGTT address, 0 | blocking; the GuC refreshes the task-state block |
 | Set parameter | 6 | parameter id, value | fast |
 | Unset parameter | 7 | parameter id | fast |
+
+Events 2..4 belong to the first SLPC design (intel-gfx mailing list, "Add support for GuC-based SLPC" series by Tom
+O'Rourke and Sagar Kamble, 2016, never merged). There the display-mode-change event carried one global word (active,
+full-screen and vblank-synchronised pipe bit masks) and one word per pipe (refresh rate and flags) for up to 4 pipes,
+sent only when that state changed, and the shared data's `display_data_addr` pointed at the same information. The exact
+bit layout of those words is in patch 13 of that series, which could not be retrieved (the archive refused automated
+access), and the current firmware's handling of these events is not documented anywhere; they stay in the open gaps.
 
 Fused frequency limits (read once, before the first GuC load, with GT forcewake held; RP0 = highest, RPn = lowest, RPe =
 most efficient, RPa = "achievable"):
@@ -1442,9 +1572,12 @@ global, then class, then instance captures; match it to the context by `guc_id`/
 xe evaluates workaround numbers from IP versions (graphics `GMD_ID` version x 100 + release, e.g. 20.04 = 2004; media
 likewise) rather than from platform names. The rows below are the ones the GuC, HuC and GSC code tests, from
 `xe_wa_oob.rules` and `xe_device_wa_oob.rules`; "not VF" means the match is skipped for an SR-IOV virtual function.
-Platform names in brackets are a reading aid only (12.00 Tiger Lake, 12.55 DG2, 12.60 PVC, 12.70..12.74 Meteor/Arrow Lake,
-13.00 Meteor Lake media, 20.01 Battlemage, 20.04 Lunar Lake, 20.00 Lunar Lake/Battlemage media, 30.0x Panther Lake,
-35.xx Nova Lake/Crescent Island).
+The platform for each IP version: 12.00 Tiger Lake, Rocket Lake, Alder Lake (pre-GMD_ID, from the PCI id); 12.55 DG2
+and ATS-M; 12.60 PVC; 12.70, 12.71 and 12.74 Meteor Lake family (12.74 = Arrow Lake), all with media 13.00; 20.04 Lunar
+Lake with media 20.00; 20.01 and 20.02 Battlemage with media 13.01; 30.00 Panther Lake with media 30.00. These pairs are
+the GMD_ID values xe's own KUnit platform table (`tests/xe_pci.c`) uses for Meteor Lake, Lunar Lake, Battlemage and
+Panther Lake. The 30.01..30.05, 35.xx and media 30.02/35.xx assignments to Panther Lake, Wildcat Lake, Nova Lake and
+Crescent Island are given in [Xe2Xe3.md](Xe2Xe3.md) section 1.1, with the parts that are still uncertain marked there.
 
 | Workaround | Applies to | Used for |
 |------------|------------|----------|
@@ -1488,7 +1621,9 @@ driver's workaround tables):
 
 | Key | Values | Condition |
 |-----|--------|-----------|
-| `0x9002` block interrupts when MGSR blocked | none | Wa_16021333562 |
+| `0x9001` serialized RA mode | none | i915 only: Wa_14019159160, graphics 12.70..12.74 |
+| `0x9006` avoid GFX clear while active | none | i915 only: Wa_14019159160, graphics 12.70..12.74 |
+| `0x9002` block interrupts when MGSR blocked | none | Wa_16021333562 (i915: additionally firmware >= 70.21.1, on graphics 12.70..12.74, media 13.00 or DG2) |
 | `0x9005` GAM PFQ shadow tail polling | none | Wa_18024947630 |
 | `0x9007` disable MTP during async compute | none | Wa_16022287689 |
 | `0x900A` wake power domains for outbound MMIO | none | Wa_14022866841 |
@@ -1504,6 +1639,7 @@ driver's workaround tables):
 | `0x5001` disable multi-queue | `1` | primary GT, multi-queue turned off by the administrator, firmware >= 70.66 |
 
 A KLV the firmware does not know makes the boot fail with load status `0x75`, hence the version gates.
+i915 builds the list only with GuC release 70.10.0 or later and only with GuC submission; xe has no such global gate.
 
 ## 17. Kernel-to-user interface
 
@@ -1547,23 +1683,45 @@ For reference when designing our own:
 
 ## 19. Open gaps
 
-- The pre-v70 (v69) GuC interface that i915 still supports as a fallback (context descriptor pool, process descriptor,
-  `SET_CONTEXT_PRIORITY`-style actions at `0x1005`..`0x1007`) is not described.
-- SR-IOV: the PF/VF provisioning actions, VF handshake (`VF2GUC_MATCH_VERSION`, `QUERY_SINGLE_KLV`), relay messages,
-  memory-based interrupts, doorbell and id provisioning and VF migration are only listed by number in the companion.
-- GuC-to-GuC (G2G) channels: registration and xe's slot layout are given (8.7), but no driver enables them, so whether
-  the firmware accepts that layout is **(unverified)**.
-- The GuC log event stream is opaque (decoded only by Intel's tooling); only the container is described.
-- The SLPC shutdown event's arguments are **(unverified)**: no current driver sends it.
-- `HECI_FWSTS2..6` contents other than `FWSTS5` bit 19 are firmware defined and not documented in the sources.
-- The context-selective TLB invalidation (type 2, GuC context id in place of the ASID) is coded in xe but no platform
-  enables it yet; its behaviour on hardware is **(unverified)**.
-- The access-counter descriptor fields are known by name and position (9.2), but no driver consumes the event, so the
-  units of "granularity" and "sub-granularity" are **(unverified)**. `generic_gt_sysinfo[0..1]` and `control_data` are not
-  spelled out in the sources beyond their names.
-- The SLPC platform-info, display-mode-change and flip-complete events (ids 2..4) are defined but sent by no driver; their
-  arguments are **(unverified)**.
-- Platform names given next to IP versions in 16.2 are a reading aid; the drivers key every workaround on the IP version.
-- PXP session commands, HDCP messages and the late-binding firmware push are out of scope here.
-- The system-controller mailbox (`xe_sysctrl`), a different microcontroller on some discrete cards, is not covered.
-- Nothing in this document was checked against real hardware.
+Every gap below is classified. None of them stops a driver: both Linux drivers run without the missing information.
+
+### Not needed by a driver (firmware-internal; no public source)
+
+- **GuC log event stream.** Only the container (8.10) is known. The events are encoded per firmware build; the LFD
+  wrapper has a "binary schema format" record type (`0x6000`, Abi section 7) for the decoder's schema, and no schema or
+  decoder is published. Searched: xe and i915 log code, the LFD/LIC ABI headers, igt-gpu-tools (`intel_guc_logger`
+  only copies the raw buffer). A driver only allocates, flushes and saves the buffer (8.10); decoding is a debugging aid
+  that needs Intel's decoder or schema files.
+- **SLPC events 2..4** (platform-info change, display-mode change, flip complete). The only description is the unmerged
+  2016 SLPC series (15.1); the patch with the word layout ("Add Display mode event related data structures", patch 13
+  of the April 2016 series) sits behind bot protection on the archives tried (lore.kernel.org, patchwork.kernel.org), and
+  nothing says current firmware still handles these events. No merged driver sends them; SLPC works without them.
+- **`control_data` in the ADS** (`0x1010`): both drivers write 0 and no source names any other value or meaning.
+  Write 0.
+- **`HECI_FWSTS3`, `FWSTS4`, `FWSTS6` and the `FWSTS2` bits other than 3 and 7** are not described for the GSC in any
+  source (5.3). Searched: xe, i915, mei, igt. Both drivers need only the bits documented in 5.3.
+- **SLPC frequency hints and the v69 descriptor's `slpm_*` fields** are always written 0; their meaning is not given.
+  Write 0.
+- **SR-IOV**: the open points listed at the end of [GuCHuC.SrIov.md](GuCHuC.SrIov.md) (the pre-70.12 meaning of
+  "schedule if idle", which no supported firmware has, and the GuC's internal division of time between VFs);
+  **GSC services**: those at the end of [GuCHuC.GscServices.md](GuCHuC.GscServices.md) (PXP session types no driver
+  uses, the late-binding OCODE payload no driver sends).
+
+### Needs a hardware test
+
+The sources document the expected behaviour of these; only a run on real hardware can confirm it.
+
+- **GuC-to-GuC channels** (8.7): layout and registration are what xe's G2G self-test uses, but no driver enables G2G in
+  normal operation. Test: on a part with two GuCs (Meteor Lake or later), register the slots as in 8.7 and run the
+  `TEST_G2G_SEND`/`RECV` exchange; expect every sequence number to arrive in order at the right GuC.
+- **Context-selective TLB invalidation** (9.1, type 2): coded in xe, enabled on no platform. Test: on Xe2 or later issue a
+  type 2 range invalidation for one context after changing a PTE and check that the context sees the new mapping while a
+  full invalidation is not issued.
+- **Access counters** (9.2): units come from the 6.8 driver, which was removed. Test: enable access counters on a
+  discrete Xe2 part, touch a buffer from one engine, and check that the reported base and sub-granularity bit match the
+  touched address with the units of 9.2.
+- **SLPC shutdown** (15.1): arguments as xe sent them until 2024. Test: send it with SLPC running and check
+  `global_state` goes to 0 within 5 ms.
+- **v69 interface** (10.9): only i915 on Alder Lake with the 69.0.3 files uses it. Test: boot such a file and register one
+  context through the descriptor pool.
+- **Everything else**: nothing in this document or its companions was checked against real hardware.

@@ -854,6 +854,12 @@ struct, 64 bytes; also named `_ATOM_ANALOG_TV_INFO`.
 | 0x07 | 1 | ucExt_TV_ASIC_SlaveAddr | UCHAR |
 | 0x08 | 56 | aModeTimings | ATOM_DTD_FORMAT[MAX_SUPPORTED_TV_TIMING = 2] |
 
+Note (not generated): this layout is the amdgpu header's, which nothing in amdgpu reads. The table's only reader is radeon. Its own
+`radeon/atombios.h`, and AMD's header in xf86-video-ati 6.14.6, declare the content revision 1 timings as two 32-byte
+`ATOM_MODE_TIMING` entries instead (the DTD array is commented out there), so the structure is 72 bytes. Content revision 2
+(`ATOM_ANALOG_TV_INFO_V1_2`, in the radeon and xf86-video-ati headers, not in amdgpu's) has three 28-byte `ATOM_DTD_FORMAT` entries at 0x08. Use the radeon layouts; see
+section 12.14 of [AtomBios.md](AtomBios.md).
+
 #### ATOM_DPCD_INFO
 
 struct, 4 bytes; also named `_ATOM_DPCD_INFO`.

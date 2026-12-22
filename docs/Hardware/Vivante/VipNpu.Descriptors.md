@@ -5,33 +5,47 @@ descriptor whose address goes in `PS_NN_INST_ADDR` and the TP (tensor processor)
 `PS_TP_INST_ADDR`. The word and bit positions were computed by script from the bit-field layout Mesa uses (C bit-fields
 of `uint32_t`, filled from bit 0 upwards, a field never straddling a 32-bit word); all words are little-endian.
 Field names are Mesa's. "Mesa value" is what Mesa writes; how it computes the computed values is in the main document.
-Fields Mesa calls `unused*` or `further*` are listed with what Mesa writes into them: write the same values.
+Fields Mesa calls `unused*` or `further*` are listed with what Mesa writes into them: write the same values. Facts marked
+"(galcore)" come from the VeriSilicon kernel driver `galcore` 6.4.11.p4 in the NXP kernel tree
+(`drivers/mxc/gpu-viv/hal/kernel/arch/gc_hal_kernel_hardware_func_usc.h`, its NN descriptor generator, and
+`gc_hal_kernel_hardware_func_flop_reset_config.h`, its stored i.MX 8M Plus jobs, decoded in
+[VipNpu.VendorReference.md](VipNpu.VendorReference.md)).
 
-## 1. NN descriptor (34 words, 136 bytes)
+## 1. NN descriptor (34 words, 136 bytes, as Mesa writes it)
 
 Mesa allocates it in its own buffer object (zero-filled, write-combined), so the descriptor starts on a page boundary.
 Mesa adds a small value (0, 1, 0x1F or an operation index + 1) to the address it writes to `PS_NN_INST_ADDR`, so the low
-bits of that register are flags rather than address bits (see section 10.4 of the main document). The descriptor must therefore
-be aligned so that those bits are zero in its address; 64-byte alignment is the safe choice (the real minimum is unverified).
+bits of that register are flags rather than address bits (see section 10.4 of the main document). The register holds address
+bits 31:6 (galcore writes the address >> 6 into bits 31:6 and 0 into bits 4:0), so the descriptor must be 64-byte aligned.
+
+The vendor driver builds 64-byte descriptors on NN v6, 128 bytes (words 0 to 31) on NN v7 and v8, and 192 bytes on cores with
+the database feature `NN_TENSOR_ADD_FIELD_MOVE_TO_EXT_CMD` (galcore `NN_INSTRUCTION_LEN` and `NN_INSTRUCTION_LEN_EXT`, and its
+generator); these are taken to be the sizes the hardware reads.
+Mesa's words 32 and 33 therefore lie outside the 128-byte descriptor; they are zero and harmless. What bytes 128 to 191 of the
+192-byte form hold is not described (main document, Open gaps).
+
+The data types are 4-bit codes split over three places: bits 1:0 in word 1, bit 2 in word 15, bit 3 in word 18 bit 31
+(kernel), word 19 bit 31 (input) and word 20 bit 26 (output) (galcore). Codes (galcore): 0 unsigned 8-bit, 1 FP16, 2 signed
+8-bit, 3 unsigned 16-bit, 4 signed 16-bit, 5 unsigned 4-bit, 6 signed 4-bit, 7 BF16; main document 11.11.
 
 | Word | Byte | Bits | Field | Meaning | Mesa value |
 |---|---|---|---|---|---|
 | 0 | 0x00 | 0 | `layer_type` | Layer type. 0 = convolution, 1 = fully connected (inferred from the name). Mesa writes 0 for every layer, including fully-connected ones it lowers to a convolution. | 0 |
-| 0 | 0x00 | 1 | `no_z_offset` | No Z offset (vendor feature `NN_NO_Z_LOCATION_OFFSET`). Exact effect unverified. | 1 on NN v8, 0 otherwise |
+| 0 | 0x00 | 1 | `no_z_offset` | No Z offset. galcore's generator sets it on every v8 core and Mesa does the same; the database feature `NN_NO_Z_LOCATION_OFFSET` is set on exactly the v8 entries (the A311D, v7, has not), so the bit presumably reflects that feature, but neither driver tests the feature itself. The fields it changes are not described. | 1 on NN v8, 0 otherwise |
 | 0 | 0x00 | 5:2 | `kernel_xy_size` | Kernel size along the first kernel axis (Mesa `weight_width`, the TFLite H axis of an OHWI weight tensor). | kernel size |
-| 0 | 0x00 | 19:6 | `kernel_z_size` | Kernel depth (input channels), bits 13:0. | input channels (1 for a v8 depthwise convolution with per-channel quantised weights; unverified, see main doc 11.4) |
+| 0 | 0x00 | 19:6 | `kernel_z_size` | Kernel depth (input channels), bits 13:0. | input channels (Mesa writes 1 for a v8 depthwise convolution with per-channel quantised weights; which is right is a hardware test, main doc 11.4 and 19) |
 | 0 | 0x00 | 26:20 | `kernels_per_core` | Kernels (output channels) each NN core produces per superblock: ceil(ceil(OC / nn_core_count) / superblocks). | computed |
 | 0 | 0x00 | 28:27 | `pooling` | Pooling after the convolution: 0 none, 1 max, 2 average, 3 first pixel (keep the top-left value of each 2x2 window). | 0 or 3 |
 | 0 | 0x00 | 29 | `pooling_xy_size` | Pooling window size select. Mesa writes 1 with no pooling and 0 with first-pixel pooling (0 = 2x2, inferred). | 1 / 0 |
 | 0 | 0x00 | 30 | `prelu` | PReLU enable. | 0 |
 | 0 | 0x00 | 31 | `nn_layer_flush` | Flush at the end of this layer. | 1 |
-| 1 | 0x04 | 1:0 | `kernel_data_type` | Kernel data type bits 1:0 (bit 2 in word 15). Mesa source comment: 0 = INT8, 2 = UINT8. Mesa writes 0 although it feeds asymmetric unsigned 8-bit data (see the main document). | 0 |
+| 1 | 0x04 | 1:0 | `kernel_data_type` | Kernel data type bits 1:0 (bit 2 in word 15, bit 3 in word 18 bit 31). 0 = unsigned 8-bit, 2 = signed 8-bit (galcore; Mesa's source comment has the two swapped, but Mesa writes 0 for the unsigned data it feeds, consistent with galcore). | 0 |
 | 1 | 0x04 | 3:2 | `in_image_data_type` | Input image data type bits 1:0 (bit 2 in word 15), same encoding as `kernel_data_type`. | 0 |
 | 1 | 0x04 | 5:4 | `out_image_data_type` | Output image data type bits 1:0 (bit 2 in word 15), same encoding. | 0 |
 | 1 | 0x04 | 18:6 | `in_image_x_size` | Input image X size (elements along the contiguous axis of a plane). | see main doc |
 | 1 | 0x04 | 31:19 | `in_image_y_size` | Input image Y size (rows per plane). | see main doc |
-| 2 | 0x08 | 2:0 | `in_image_x_offset` | Input start offset in X, bits 2:0 of a two's-complement value (bit 3 in word 4, bit 4 on 5-bit cores in word 18 bit 29, inferred). Negative = implicit padding. | 0, -1 or -2 |
-| 2 | 0x08 | 5:3 | `in_image_y_offset` | Input start offset in Y, bits 2:0 (bit 3 in word 4, bit 4 in word 18 bit 30, inferred). | 0, -1 or -2 |
+| 2 | 0x08 | 2:0 | `in_image_x_offset` | Input start offset in X, bits 2:0 of a two's-complement value (bit 3 in word 4, bit 4 on 5-bit cores in word 18 bit 29: galcore's generator writes bit 4 of an offset there with the same expression it uses for bit 3 in word 4). Negative = implicit padding. | 0, -1 or -2 |
+| 2 | 0x08 | 5:3 | `in_image_y_offset` | Input start offset in Y, bits 2:0 (bit 3 in word 4, bit 4 in word 18 bit 30, galcore generator as for X). | 0, -1 or -2 |
 | 2 | 0x08 | 6 | `unused0` | Unused / unknown. | 0 |
 | 2 | 0x08 | 7 | `brick_mode` | Brick mode enable. | 0 |
 | 2 | 0x08 | 23:8 | `brick_distance` | Brick distance. | 0 |
@@ -40,12 +54,12 @@ be aligned so that those bits are zero in its address; 64-byte alignment is the 
 | 2 | 0x08 | 26 | `post_multiplier` | Requantisation multiplier, bit 0. Continued in word 15 (bits 6:1), word 17 (bits 14:7) and, on NN v8, word 22 (bits 22:15). | see main doc |
 | 2 | 0x08 | 31:27 | `post_shift` | Requantisation right shift, bits 4:0 (bits 6:5 in word 15). | see main doc |
 | 3 | 0x0C | 2:0 | `unused2` | Unused / unknown. | 0 |
-| 3 | 0x0C | 3 | `no_flush` | Do not flush after this layer. | 1 on NN v8, 0 otherwise |
+| 3 | 0x0C | 3 | `no_flush` | Do not flush after this layer. galcore's stored v8 job writes 0. | 1 on NN v8, 0 otherwise |
 | 3 | 0x0C | 5:4 | `unused3` | Unused / unknown. | 0 |
 | 3 | 0x0C | 18:6 | `out_image_x_size` | Output X size before pooling (Mesa doubles X and Y when first-pixel pooling is on). | see main doc |
 | 3 | 0x0C | 31:19 | `out_image_y_size` | Output Y size before pooling. | see main doc |
 | 4 | 0x10 | 13:0 | `out_image_z_size` | Output channels (Z size). | OC |
-| 4 | 0x10 | 15:14 | `rounding_mode` | Rounding mode of the requantisation. Values other than 1 unverified. | 1 |
+| 4 | 0x10 | 15:14 | `rounding_mode` | Rounding mode of the requantisation. Mesa and galcore both write 1; other values are not described by any source. | 1 |
 | 4 | 0x10 | 16 | `in_image_x_offset_bit_3` | Bit 3 of `in_image_x_offset`. |  |
 | 4 | 0x10 | 17 | `in_image_y_offset_bit_3` | Bit 3 of `in_image_y_offset`. |  |
 | 4 | 0x10 | 24:18 | `out_image_tile_x_size` | Output tile width in elements (from the tiling algorithm). | computed |
@@ -83,13 +97,16 @@ be aligned so that those bits are zero in its address; 64-byte alignment is the 
 | 18 | 0x48 | 25:0 | `out_image_circular_buf_size` | Output circular buffer size >> 6. 0 = no circular buffer. | 0 |
 | 18 | 0x48 | 26 | `per_channel_post_mul` | Per-channel requantisation enable. | 0 |
 | 18 | 0x48 | 27 | `unused7_0` | Unused / unknown. | 0 |
-| 18 | 0x48 | 28 | `unused7_1` | Unused / unknown. | 0 |
-| 18 | 0x48 | 29 | `unused7_2` | Unknown. Mesa sets it to 1 on NN v8 whenever it sets the offset bit 3 fields; probably bit 4 of `in_image_x_offset` (unverified). | 0/1 |
-| 18 | 0x48 | 31:30 | `unused7_3` | Unknown (2 bits). Mesa writes 1 on NN v8 together with `unused7_2`; probably bit 4 of `in_image_y_offset` in bit 30 (unverified). | 0/1 |
+| 18 | 0x48 | 28 | `unused7_1` | Unknown. galcore's stored i.MX 8M Plus job writes 1; its generator does not touch it. | 0 |
+| 18 | 0x48 | 29 | `unused7_2` | Bit 4 of `in_image_x_offset` (galcore). Mesa sets it on NN v8 whenever it sets the offset bit 3 fields, i.e. for offsets -1 and -2 on cores with 5-bit offsets. | 0/1 |
+| 18 | 0x48 | 30 | `unused7_3` (low bit) | Bit 4 of `in_image_y_offset` (galcore). Mesa writes it together with `unused7_2`. | 0/1 |
+| 18 | 0x48 | 31 | `unused7_3` (high bit) | Bit 3 of `kernel_data_type` (galcore). | 0 |
 | 19 | 0x4C | 25:0 | `out_image_circular_buf_end_addr_plus_1` | Output circular buffer end address + 1, >> 6. | 0x3FFFFFF |
-| 19 | 0x4C | 31:26 | `unused8` | Unused / unknown. | 0 |
+| 19 | 0x4C | 30:26 | `unused8` (low bits) | Unused / unknown. | 0 |
+| 19 | 0x4C | 31 | `unused8` (high bit) | Bit 3 of `in_image_data_type` (galcore). | 0 |
 | 20 | 0x50 | 25:0 | `in_image_circular_buf_size` | Input circular buffer size >> 6. | 0 |
-| 20 | 0x50 | 31:26 | `unused9` | Unused / unknown. | 0 |
+| 20 | 0x50 | 26 | `unused9` (low bit) | Bit 3 of `out_image_data_type` (galcore). | 0 |
+| 20 | 0x50 | 31:27 | `unused9` (high bits) | Unused / unknown. | 0 |
 | 21 | 0x54 | 25:0 | `in_image_circular_buf_end_addr_plus_1` | Input circular buffer end address + 1, >> 6. | 0x3FFFFFF |
 | 21 | 0x54 | 31:26 | `unused10` | Unused / unknown. | 0 |
 | 22 | 0x58 | 7:0 | `coef_zero_point` | Coefficient (weight) zero point. | weight zero point |
@@ -99,22 +116,27 @@ be aligned so that those bits are zero in its address; 64-byte alignment is the 
 | 22 | 0x58 | 25:18 | `post_multiplier_15_to_22` | Requantisation multiplier bits 22:15 (NN v8). |  |
 | 22 | 0x58 | 31:26 | `unused11` | Unused / unknown. | 0 |
 | 23 | 0x5C | 31:0 | `unused12` | Unused / unknown. | 0 |
-| 24 | 0x60 | 3:0 | `unused13` | Unused / unknown. | 0 |
-| 24 | 0x60 | 31:4 | `unused14` | Unused / unknown. | 0 |
-| 25 | 0x64 | 3:0 | `unused15` | Unused / unknown. | 0 |
-| 25 | 0x64 | 31:4 | `unused16` | Unused / unknown. | 0 |
+| 24 | 0x60 | 3:0 | `unused13` | Unknown. galcore's generator names a 4-bit field here and writes 0. | 0 |
+| 24 | 0x60 | 31:4 | `unused14` | Unknown. galcore's generator writes an address-shaped value (value >> 4) here, 0 in all its jobs. | 0 |
+| 25 | 0x64 | 3:0 | `unused15` | As word 24 bits 3:0 (galcore). | 0 |
+| 25 | 0x64 | 31:4 | `unused16` | As word 24 bits 31:4 (galcore). | 0 |
 | 26 | 0x68 | 31:0 | `further1` | Unknown. | 0 |
 | 27 | 0x6C | 31:0 | `further2` | Unknown. | 0 |
 | 28 | 0x70 | 31:0 | `further3` | Unknown; 26 one-bits. | 0x03FFFFFF |
-| 29 | 0x74 | 31:0 | `further4` | Unknown; the value is IEEE-754 +infinity (an output clamp maximum is a guess, unverified). | 0x7F800000 |
-| 30 | 0x78 | 31:0 | `further5` | Unknown; the value is IEEE-754 -infinity (an output clamp minimum is a guess, unverified). | 0xFF800000 |
+| 29 | 0x74 | 31:0 | `further4` | Unknown; the value is IEEE-754 +infinity. galcore's stored v8 job writes 0 here and in words 28 and 30 and runs correctly on the i.MX 8M Plus, so these three words have no effect on 8-bit jobs; their role for float data is not described. | 0x7F800000 |
+| 30 | 0x78 | 31:0 | `further5` | Unknown; the value is IEEE-754 -infinity (see word 29). | 0xFF800000 |
 | 31 | 0x7C | 31:0 | `further6` | Unknown. | 0 |
-| 32 | 0x80 | 31:0 | `further7` | Unknown. | 0 |
-| 33 | 0x84 | 31:0 | `further8` | Unknown. | 0 |
+| 32 | 0x80 | 31:0 | `further7` | Outside the 128-byte descriptor fetched on v7/v8 (galcore); on 192-byte cores, unknown. | 0 |
+| 33 | 0x84 | 31:0 | `further8` | As word 32. | 0 |
 
-## 2. TP descriptor (31 words, 124 bytes)
+## 2. TP descriptor (31 words, 124 bytes, as Mesa writes it)
 
-One descriptor per TP job; an operation split across TP cores has one descriptor per core, each in its own buffer.
+One descriptor per TP job; an operation split across TP cores has one descriptor per core, each in its own buffer. The
+hardware descriptor is 128 bytes (galcore `TP_INSTRUCTION_LEN`; word 31 is 0 in every galcore descriptor) and must be
+64-byte aligned: `PS_TP_INST_ADDR` holds address bits 31:6 and uses bit 0 as the "more cores follow" flag (galcore places
+the descriptors of one operation 128 bytes apart in one buffer). galcore's fully-connected TP job (main document 11.11)
+uses `in_tile_sequence` = 3, `alu_horz_proc_count` = output units - 1, `out_loop_4_count` = output units,
+`out_loop_4_inc` = 1 and `alu_load_pwl_lut_address` as the weight address with `alu_load_pwl_lut_global_mem` = 1.
 Mesa's default values (written before the per-operation values) are given in the last column where they apply.
 
 | Word | Byte | Bits | Field | Meaning | Mesa value |
@@ -157,7 +179,7 @@ Mesa's default values (written before the per-operation values) are given in the
 | 11 | 0x2C | 31:0 | `alu_load_pwl_lut_address` | GPU virtual address of the PWL table. | LUT VA or 0 |
 | 12 | 0x30 | 0 | `out_tile_skip_at_border` | Skip output tiles at the border. | 0 |
 | 12 | 0x30 | 1 | `out_image_global_mem` | Output is in memory (not SRAM). | 1 |
-| 12 | 0x30 | 2 | `out_loop_1_reset` | Reset output loop 1 position (semantics unverified). |  |
+| 12 | 0x30 | 2 | `out_loop_1_reset` | Reset output loop 1 position (from the name; no source describes it, and galcore writes 0). |  |
 | 12 | 0x30 | 3 | `out_loop_2_reset` | Reset output loop 2 position. |  |
 | 12 | 0x30 | 4 | `out_loop_3_reset` | Reset output loop 3 position. |  |
 | 12 | 0x30 | 5 | `out_brick_mode` | Output brick mode. | 0 |
@@ -230,3 +252,9 @@ Mesa's default values (written before the per-operation values) are given in the
 The header occupies 64 bytes; the streams start at byte 0x40. With `stream_size` at byte 0x1C, at most 9 cores fit in
 the header; Mesa does not handle more, and its writes for a 10th or later core land in the first stream. Chips C16, C18 and
 C20 of [VipNpu.Chips.md](VipNpu.Chips.md) have 12 NN cores (see Open gaps in [VipNpu.md](VipNpu.md)).
+
+Vendor values (galcore): every vendor v8 buffer sets `run_length_size` = 4 and a non-zero run-length table, and its
+symbol map holds a bit length of 8 for one symbol; for example the stored i.MX 8M Plus job has header word 0 = 0x01030410
+(version 1, `run_length_size` 4, table 3, 1, 0, 1), `symbol_map` = 0x26540781 and `stream_size[0]` = 0x35. `bit16` is set
+for 16-bit, FP16 and BF16 data and `fp16` for FP16 only. The full per-type tables are in
+[VipNpu.VendorReference.md](VipNpu.VendorReference.md) section 7.2; how the decoder uses the run-length table is unknown.

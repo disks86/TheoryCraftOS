@@ -44,9 +44,11 @@ Notes:
   is in each per-generation document. Mesa receives it through `MSM_PARAM_CHIP_ID` (section 17).
 - A2xx to A4xx encode the GPU address in one 32-bit payload dword. A5xx and later use two dwords (low, then high) for every
   address, and therefore different payload layouts for the same opcode. The Packets companion lists both forms.
-- The type-4/type-7 encoding of A5xx and later is not backwards compatible: an A5xx or later CP does not accept type-0 or
-  type-3 headers, and an older CP does not accept type 4 or 7 (unverified for the first half: the decoder only chooses the
-  decoding by generation).
+- The type-4/type-7 encoding of A5xx and later is not backwards compatible: an older CP does not accept type 4 or 7 (top
+  nibbles 0100 and 0111 both have 01 in bits 31:30, so an older CP would read either as a type-1 header). Every driver (Mesa's decoder, Linux, and Qualcomm's KGSL, whose A5xx
+  and later code builds only type-4/7 headers and whose A2xx to A4xx code only type-0/2/3) chooses the encoding by generation,
+  so no source shows what an A5xx or later CP does with a type-0 or type-3 header; send only type 4 and 7 there (see "Needs a
+  hardware test" in section 19).
 - "SQE" (A6xx and later) is a single microcontroller that replaces PFP and ME. "BR" (binning/render) and "BV" (binning
   visibility) are two threads of the A7xx and later CP that can run the binning pass of one render pass concurrently with the
   rendering of the previous one; "LPAC" is a low-priority asynchronous compute pipe; the "AQE" is a further engine on A8xx used
@@ -99,6 +101,33 @@ Linux (`21eda3ea`):
 - `drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c`, `arm-smmu.h`: Adreno SMMU context-bank setup, TTBR split, stall on fault, PRR.
 - `drivers/iommu/io-pgtable-arm.c`: the LPAE page-table and PTE format.
 - `include/linux/adreno-smmu-priv.h`: the GPU-to-SMMU side channel (fault info, TTBR0 programming, stall control).
+
+Other sources (all read-only under the reference trees; facts taken from them are marked with the short name in brackets, since
+they may disagree with mainline):
+
+- [KGSL-3.4] Qualcomm's downstream KGSL driver for A2xx to A4xx, `msm-3.4-kgsl/drivers/gpu/msm/`: `adreno_pm4types.h` (packet
+  builders for types 0 to 3, opcode comments), `adreno_a2xx.c` (`a2xx_rb_init`), `adreno_a3xx.c` (`a3xx_rb_init`, protect setup),
+  `adreno.h` (`adreno_encode_istore_size`, bootstrap check), `adreno.c` (GPU list with jump-table and bootstrap parameters),
+  `adreno_ringbuffer.c` (microcode upload, `CP_BOOTSTRAP_UCODE`, warm start), `adreno_dispatch.c` (CP stop on timeout),
+  `a2xx_reg.h` (`CP_RB_CNTL` field names).
+- [KGSL-8994] `kgsl-msm8994/drivers/gpu/msm/` (and the same files in `kgsl-apq8084`): `adreno_iommu.c` (A3xx/A4xx per-process
+  page-table switch from the ring), `adreno.h` (`adreno_set_apriv`, `adreno_wait_reg_mem`, idle helpers), `kgsl_iommu.c` and
+  `kgsl_iommu.h` (SMMU register offsets as seen from the GPU, protect range), `a3xx_reg.h`, `a4xx_reg.h`.
+- [KGSL] `qcom-graphics-kernel/` (A3xx to A7xx): `adreno_a5xx.c` and `adreno_a6xx.c` (`CP_ME_INIT` field mask, microcode
+  workarounds, protect setup), `adreno_gen7.c` (`CP_ME_INIT` for gen7, `UCHE_CLIENT_PF`), `adreno_a5xx_ringbuffer.c`,
+  `adreno_a6xx_ringbuffer.c`, `adreno_gen7_ringbuffer.c` (page-table switch), `adreno_debugfs.c`, `kgsl_iommu.c` (stall and
+  terminate handling), `adreno_pm4types.h`.
+- [KGSL-gen8] `kgsl-gen8/` (A7xx and A8xx): `adreno_pm4types.h`, `adreno_gen8.c` (`CP_ME_INIT`), `adreno.c` (firmware version
+  decoding, the SQE context-record table), `adreno_gen7_hwsched.c` and `adreno_gen8_hwsched.c` (AQE loading), `adreno_gen8.h`,
+  `adreno_hfi.h`, `adreno-gpulist.h`, `gen7_reg.h`, `gen8_reg.h`, `kgsl_iommu.c` (LPAC context bank).
+- [Xenia] `xenia/src/xenia/gpu/command_processor.cc`: an emulator of the Xbox 360 GPU (Xenos), the ATI design the A2xx (Yamato)
+  derives from. Used only for the A2xx-era header bits, and labelled as related hardware wherever it is used.
+- [R600] Linux `drivers/gpu/drm/radeon/r600.c` and `r600d.h`: the ATI R600 command processor, a relative of the A2xx CP with the
+  same `CP_RB_CNTL` layout. Used only as related-hardware evidence.
+- [linux-firmware] `qcom/*_sqe.fw`, `*_aqe.fw`, `*_pfp.fw`, `*_pm4.fw`: headers and embedded tables inspected with a parsing
+  script (never loaded or executed).
+- Mesa `src/freedreno/common/freedreno_devices.py` (`max_draw_states` per chip) and `src/freedreno/vulkan/tu_cmd_buffer.h`
+  (Turnip's draw-state group IDs).
 
 ## 3. Hardware overview
 
@@ -160,7 +189,7 @@ consecutive offsets. Full bit-field tables for each generation are in the per-ge
 |---|---|---|---|---|---|---|
 | CP_RB_BASE | 0x1c0 | 0x200 | 0x800 (64-bit) | 0x800 (64-bit) | 0x800 (64-bit) | Ring start address (GPU VA). |
 | CP_RB_CNTL | 0x1c1 | 0x201 | 0x802 | 0x802 | 0x802 | Ring size and options (5.2). |
-| CP_RB_RPTR_WR | 0x1c7 | - | - | 0x803 (A7xx) | 0x803 | Lets the host set RPTR (with `RPTR_WR_EN`) (unverified use; Linux never writes it). |
+| CP_RB_RPTR_WR | 0x1c7 | - | - | 0x803 (A7xx) | 0x803 | Value the host loads into RPTR while `CP_RB_CNTL.RPTR_WR_EN` is set. No Adreno driver writes it (Linux and KGSL only read it for diagnostics); see 5.2. |
 | CP_RB_RPTR_ADDR | 0x1c3 | 0x203 | 0x804 (64-bit) | 0x804 (64-bit) | 0x804 (64-bit) | Address the CP copies RPTR to. |
 | CP_RB_RPTR | 0x1c4 | 0x204 | 0x806 | 0x806 | 0x806 | Current read pointer (dwords). |
 | CP_RB_WPTR | 0x1c5 | 0x205 | 0x807 | 0x807 | 0x807 | Write pointer (dwords), written by the host. |
@@ -183,9 +212,19 @@ consecutive offsets. Full bit-field tables for each generation are in the per-ge
 | 5:0 | BUFSZ | log2(ring size in bytes / 8). |
 | 13:8 | BLKSZ | log2(RPTR update block size in bytes / 8): the CP updates the RPTR shadow each time it crosses a block. |
 | 17:16 | BUF_SWAP | Byte swap of ring fetches (AXXX database; Linux leaves 0). |
-| 20 | POLL_EN | (AXXX database; meaning unverified, Linux leaves 0). |
+| 20 | POLL_EN | Named `RB_POLL_EN` in [KGSL-3.4] `a2xx_reg.h` too; no source describes it. Every driver leaves it 0 and works without it, so a driver does not need its meaning; keep it 0 (Open gaps). |
 | 27 | NO_UPDATE | Do not write the RPTR shadow. |
-| 31 | RPTR_WR_EN | Allow the host to write RPTR. |
+| 31 | RPTR_WR_EN | Allow the host to write RPTR through `CP_RB_RPTR_WR`. |
+
+Host RPTR write: no Adreno driver uses it. On the related ATI R600 CP, which has the same `CP_RB_CNTL` layout and an
+`RB_RPTR_WR_ENA` bit 31 ([R600] `r600_cp_resume`), the ring reset is: write `CP_RB_CNTL` with `RB_RPTR_WR_ENA` set, write 0 to
+`CP_RB_RPTR_WR`, write 0 to WPTR, then write `CP_RB_CNTL` again without the bit. Adreno drivers instead reset RPTR by halting
+the CP and reprogramming the ring after a reset (section 7). Whether the Adreno CP honours the R600 sequence is listed under
+"Needs a hardware test".
+
+[KGSL-3.4] writes `CP_RB_CNTL` = log2(ring size in quadwords) | `NO_UPDATE` on A2xx to A4xx, with BLKSZ left 0, and gives as the
+reason that the RPTR shadow cannot always be trusted there; Linux writes BLKSZ = 2 with `NO_UPDATE` set, so the field has no effect in either
+driver on those generations.
 
 The Linux driver uses a 32 KiB ring and a 32-byte block: BUFSZ = 12, BLKSZ = 2, value 0x0000020C. It adds `NO_UPDATE`
 (0x08000000) on A2xx to A5xx and on A6xx-and-later chips without expanded privileged-access support ("APRIV", a per-chip
@@ -206,10 +245,13 @@ the hardware shadow. Without the shadow, RPTR is read by MMIO or written to memo
 | CP_SQE_INSTR_BASE | - | - | - | 0x830 (64-bit) | 0x816 (64-bit) | SQE firmware address. |
 | CP_AQE_INSTR_BASE_0 / _1 | - | - | - | - | 0x818 / 0x81a (64-bit) | AQE firmware addresses (Linux writes only `_0`). |
 | CP_SQE_CNTL | - | - | - | 0x808 | 0x815 | Write 1 to start the SQE; Linux writes 3 to halt it before a crash dump and in recovery. |
-| CP_ME_CNTL | 0x1f6 | 0x22d | - | - | - | Bit 28 HALT (ME halted), bit 29 BUSY. Write HALT before loading microcode, 0 to start the ME. |
+| CP_ME_CNTL | 0x1f6 | 0x22d | - | - | - | Bit 28 HALT (ME halted), bit 29 BUSY. Write HALT before loading microcode, 0 to start the ME. [KGSL-3.4] stops a hung CP by setting bits 27 and 28 together (read-modify-write); bit 27 has no name in any source (on the related R600 CP, bit 26 halts the PFP and bit 28 the ME). |
+| CP_CNTL | 0x1f4 (A3xx only, [KGSL-8994] `a3xx_reg.h`; on A2xx that offset is `CP_INT_ACK`) | 0x22c | 0x831 | `CP_MISC_CNTL` 0x840 (A6xx/A7xx without APRIV) | `CP_MISC_CNTL` 0x84c (database name; [KGSL] use is A6xx only) | Bit 0 = 1 makes the CP's own memory accesses privileged, so a chip without APRIV can write privileged-only kernel buffers ([KGSL-8994] `adreno_set_apriv`: `CP_WAIT_FOR_IDLE`, `CP_WAIT_FOR_ME`, type-0/4 write of 1; afterwards the same with 0). Sections 9.3.1, 9.3.2. |
+| CP_WFI_PEND_CTR | 0x1f5 (A3xx) | 0x4d2 | 0xb15 (database) | - | - | Count of pending wait-for-idle operations; [KGSL-8994] polls it for 1 before reprogramming the SMMU from the ring (9.3.2). |
+| CP_AQE_INSTR_BASE_0 / _1, CP_AQE_APRIV_CNTL | - | - | - | A7xx: 0xb70 / 0xb72 (64-bit), 0xb78 | see below | [KGSL-gen8] A750 (gen7_9_x) AQE registers; bit 0 of `CP_AQE_APRIV_CNTL` makes AQE instruction fetches privileged. Section 13. |
 | CP_DEBUG | 0x1fc | 0x22e | - | - | - | Debug and clocking options, set once at init (fields below). |
 | CP_QUEUE_THRESHOLDS | 0x1d5 | - | - | - | - | ROQ partition: CSQ_IB1_START bits 3:0, CSQ_IB2_START 11:8, CSQ_ST_START 19:16. |
-| CP_INT_CNTL / STATUS / ACK | 0x1f2 / 0x1f3 / 0x1f4 | - | - | - | - | CP interrupt mask, status and acknowledge (5.4). |
+| CP_INT_CNTL / STATUS / ACK | A2xx: 0x1f2 / 0x1f3 / 0x1f4 | - | - | - | - | CP interrupt mask, status and acknowledge (5.4). |
 | CP_SQE_STAT_ADDR / DATA | - | - | - | 0x908 / 0x909 | (A8xx doc) | Indexed SQE status; index 1 reads the faulting opcode. |
 | CP_APRIV_CNTL | - | - | - | 0x844 (A7xx BR); A7xx BV 0xad0, LPAC 0xb31 | 0x84d (per pipe) | Privileges of CP-initiated accesses (5.5). |
 | CP_PREEMPT_THRESHOLD | - | - | - | 0x8c0 | 0x8ec | Preemptions longer than this count as long preemptions in a CP performance counter. |
@@ -270,12 +312,20 @@ the access was a read, bit 21 the CP halted, bit 22 access violation. A8xx repla
 
 Old entry format (A3xx to A5xx): bits 19:0 the byte address of the first register (register offset × 4), bits 28:24 log2 of the
 range length in registers, bit 29 trap writes, bit 30 trap reads. The base must be aligned to the length. The register database
-calls bits 16:0 the base, but the table Linux programs on A3xx and A4xx protects the VBIF block (register 0x3000) with the value
-0x6b00c000, whose base field 0xc000 only makes sense as a byte address, so bits 19:0 are taken as a byte address here. Examples
-from the A3xx table: 0x63000040 protects 8 registers from 0x10 (trap read and write); 0x65000700 protects 32 registers from 0x1c0
-(the CP ring registers); 0x61001178 protects 2 registers from 0x45e (`CP_PROTECT_CTRL`). The old-format `CP_PROTECT_CTRL` value 7
-is written by Linux on A3xx, A4xx and A5xx; its bits are not described in the sources (unverified: presumably enable, fault on
-violation and the last-entry behaviour as on A6xx).
+calls bits 16:0 the base, but both driver families encode the register offset shifted left by 2: Linux's `ADRENO_PROTECT_RW`
+macro masks `offset << 2` to 20 bits, and [KGSL] / [KGSL-8994] build every A3xx, A4xx and A5xx entry as
+0x60000000 | (log2 length << 24) | (offset << 2). The byte-address reading is therefore what both drivers rely on. Examples from
+the A3xx table: 0x63000040 protects 8 registers from 0x10 (trap read and write); 0x65000700 protects 32 registers from 0x1c0 (the
+CP ring registers); 0x61001178 protects 2 registers from 0x45e (`CP_PROTECT_CTRL`); 0x6b00c000 protects the VBIF block (2048
+registers from 0x3000). The two families disagree on one A5xx entry: Linux protects the GPU SMMU window as registers 0x10000 to
+0x17fff (byte 0x40000), while [KGSL] `a5xx_protect_init` passes 0x40000 as a register offset, which after the shift sets bit 20,
+outside the 20-bit field; follow Linux. [KGSL-8994] also protects the SMMU window inside the GPU register space on A3xx/A4xx
+(9.3.2): 2^10 registers from the window base on SMMU-500 systems, 2^14 registers from 0x4000 on older ones.
+
+The old-format `CP_PROTECT_CTRL` value 7 is written by Linux and by every KGSL tree on A3xx, A4xx and A5xx ([KGSL-8994] describes
+the write only as turning on protection of the privileged registers). No source names its three bits; by analogy with the A6xx
+`CP_PROTECT_CNTL` (bit 0 enable, bit 1 fault on violation) they are probably enable, fault and a third control (unverified). A
+driver needs only the value 7 (Open gaps).
 
 New entry format (A6xx and later): bits 17:0 first register, bits 30:18 count of further registers (the entry covers count + 1
 registers), bit 31 set to also block reads (clear = block writes only, reads allowed). Linux's macro masks the count to 14 bits
@@ -313,7 +363,7 @@ Byte offsets within the context bank:
 | 0x058 | FSR | Fault status: 1 TF translation, 2 AFF access flag, 3 PF permission, 4 EF external, 5 TLBMCF, 6 TLBLKF, 7 ASF, 8 UUT, 30 SS (stalled), 31 MULTI. Write 1s to clear. |
 | 0x060 | FAR | Faulting address (64-bit). |
 | 0x068 | FSYNR0 | Fault syndrome 0: bits 1:0 privilege level, bit 4 write (WNR), bit 5 PNU, bit 6 instruction, bit 8 non-secure, bit 10 page-table walk fault, bit 11 address-translation fault, bits 23:16 context bank. |
-| 0x06c | FSYNR1 | Fault syndrome 1; bits 7:0 identify the GPU client (unverified meaning beyond "client ID"). |
+| 0x06c | FSYNR1 | Fault syndrome 1 (implementation defined in the SMMU architecture). Bits 7:0 are the GPU block ID that Linux and [KGSL] decode (15.4); no source uses or describes the other bits. (The old Qualcomm "IOMMU v0" of A2xx/A3xx-era SoCs, at a different offset, had a write flag in bit 8 [KGSL-8994].) |
 
 `CBFRSYNRA(n)` at byte offset 0x400 + 4n in global register space 1 gives, in bits 15:0, the stream ID of the faulting context
 bank n. GFX PRR registers: `GFX_PRR_CFG_LADDR` at 0x6008 and `GFX_PRR_CFG_UADDR` at 0x600c from the SMMU's register base
@@ -360,8 +410,10 @@ The CP bring-up common to all generations, in order (the surrounding GPU init, c
 in the per-generation documents):
 
 1. Halt the CP. A2xx: write `CP_ME_CNTL` = HALT (bit 28) first, before the soft reset of the A2xx bring-up (A2xx document).
-   A3xx/A4xx: Linux does not halt explicitly (unverified that the ME is halted after reset). A5xx and later: the CP is halted out
-   of reset.
+   A3xx/A4xx: neither Linux nor [KGSL-3.4] writes HALT before uploading microcode: both rely on the ME being halted after power-up
+   and soft reset, and release it with `CP_ME_CNTL` = 0 after the upload (listed under "Needs a hardware test"). A driver that
+   reinitialises a CP that may still be running should write HALT (bit 28) first; that is harmless. A5xx and later: the CP is
+   halted out of reset.
 2. Program the protect table and its control register (5.5), and on A6xx and later `CP_APRIV_CNTL` (5.5). A2xx has no protect
    table. (The order relative to steps 3 to 5 does not seem to matter: Linux programs the A3xx table after the ring registers and
    the A4xx-and-later tables before them.)
@@ -391,10 +443,14 @@ in the per-generation documents):
 
 ### 7.1 CP_ME_INIT payloads
 
-`CP_ME_INIT` is opcode 0x48. Its first payload dword is a mask saying which of the following fields are present. The meaning of
-each field is only partly known; send these values exactly.
+`CP_ME_INIT` is opcode 0x48. Its first payload dword is a mask saying which of the following fields are present; each set bit,
+from bit 0 upwards, contributes its field's dwords in that order, and a cleared bit contributes none. Some bits enable a
+behaviour without a field (A5xx and later bit 3). Send the values below exactly.
 
-A2xx (type 3, 18 payload dwords):
+A2xx (type 3, 18 payload dwords; field meanings from [KGSL-3.4] `a2xx_rb_init`, which matches Linux value for value). [KGSL-3.4]
+says only that mask bits 9:0 mark all fields present; with ten bits for ten fields, the mapping in field order is taken to be: 0
+dword 1, 1 dword 2, 2 dwords 3-10, 3 dword 11, 4 dword 12, 5 dword 13, 6 dword 14, 7 dword 15, 8 dword 16, 9 dword 17 (an
+inference from the count and order, consistent with the A3xx mask below):
 
 | Dword | Value | Meaning |
 |---|---|---|
@@ -402,11 +458,11 @@ A2xx (type 3, 18 payload dwords):
 | 1 | 0 | Real-time stream processing disable/enable (present but ignored by the firmware). |
 | 2 | 0 | Implicit 2D/3D synchronisation enable (present but ignored). |
 | 3 to 10 | register offset - 0x2000 of: `RB_SURFACE_INFO`, `PA_SC_WINDOW_OFFSET`, `VGT_MAX_VTX_INDX`, `SQ_PROGRAM_CNTL`, `RB_DEPTHCONTROL`, `PA_SU_POINT_SIZE`, `PA_SC_LINE_CNTL`, `PA_SU_POLY_OFFSET_FRONT_SCALE` | Context-register shadow base offsets (the A2xx document gives the offsets). |
-| 11 | 0x80000300 on A225, 0x80000180 otherwise | Vertex and pixel shader start addresses in the instruction memory, counted in instructions (3 dwords each); how the dword splits into the two addresses is unverified. |
+| 11 | 0x80000300 on A225, 0x80000180 otherwise | Shader instruction-memory partition, the same encoding as `CP_SET_SHADER_BASES` ([KGSL-3.4] `adreno_encode_istore_size`): bits 31:29 = log2(instruction store size in instructions) - 5, where A225 firmware multiplies the decoded size by 3, so A225 encodes its 1536-instruction store as 512; bits 27:16 vertex shader start, in instructions (0 here); bits 11:0 pixel shader start, in instructions. A200 to A220: store 512 instructions, pixel start 384 (0x180); A225: store 1536, pixel start 768 (0x300). One instruction is 3 dwords. |
 | 12 | 1 | Maximum contexts. |
 | 13 | 0 | Write-confirm interval; the CP waits this value × 16 clocks between polls. |
 | 14 | 0 | Queue (NQ) and external-memory swap. |
-| 15 | 0x200001f2, or 0 when protection is disabled | Protected-mode error checking; 0x1f2 is `CP_INT_CNTL`. |
+| 15 | 0x200001f2, or 0 when protection is disabled | Protected-mode error checking: bit 29 set plus the offset 0x1f2 (`CP_INT_CNTL`) in the low bits. Bit 29 as the enable matches the A3xx-A8xx error-detection dword (0x20000000); what the low bits select is not described in any source. [KGSL-3.4] writes 0 here when the GPU uses the IOMMU, so that the ring may reprogram the SMMU (9.3.2). |
 | 16 | 0 | Header dump enable and address (disabled). |
 | 17 | 0 | Header dump size. |
 
@@ -415,33 +471,50 @@ the PM4 firmware is a legacy image: dword 1 of the PM4 file (the version word, 0
 A225 in newer images) is 0.
 
 A3xx and A4xx (type 3, 17 payload dwords): 0x000003f7, 0, 0, 0, 0x00000080, 0x00000100, 0x00000180, 0x00006600, 0x00000150,
-0x0000014e, 0x00000154, 0x00000001, 0, 0, 0, 0, 0. The sources give no meaning for the individual values (unverified; by
-analogy with A2xx they are context-shadow offsets, shader partition and context limits).
+0x0000014e, 0x00000154, 0x00000001, 0, 0, 0, 0, 0 (Linux). [KGSL-3.4] and [KGSL-8994] send the same values except dword 14,
+which they set to 0x20000000, described as turning on protected-mode register checking; Linux sends 0 there. Neither driver names
+the other values. Read with the A2xx field order, the mask 0x3f7 is the A2xx mask with bit 3 (the shader partition dword)
+cleared, which matches the [KGSL-3.4] GPU list giving A3xx a pixel-shader start of 0 with a note that A3xx does not use it, and
+the 16 dwords then
+line up as: dword 1 real-time stream (0), dword 2 2D/3D synchronisation (0), dwords 3-10 the eight context-shadow offsets (0,
+0x80, 0x100, 0x180, 0x6600, 0x150, 0x14e, 0x154), dword 11 maximum contexts (1), dword 12 write-confirm interval (0), dword 13
+queue swap (0), dword 14 protected-mode error checking (bit 29 = enable, as in A2xx dword 15 and A5xx dword 2), dwords 15-16
+header dump address and size (0). This alignment is an inference from the field order, not a documented layout. Either value of
+dword 14 works with the shipped firmware; 0x20000000 additionally turns on the firmware's protected-register error checking.
 
-A5xx (type 7, 8 payload dwords):
+A5xx (type 7, 8 payload dwords). Mask bits ([KGSL] `adreno_a5xx.c` and `adreno_a6xx.c`, which agree with Linux's values): 0
+multiple hardware contexts (one dword: 3 lets contexts run at once, otherwise they are serialised), 1 error detection (one
+dword, enables register protection), 2 header dump (two dwords, address then enable and size; "reserved"), 3 default reset state
+of PFP and ME (no dword), 4 draw-call filter range (two dwords, start and inclusive end), 5 microcode workarounds (one dword), 6
+operation mode (one dword, A6xx and later), 7 register initialisation list (named only; no driver sets it, so its dwords are not
+known), 8 register initialisation list with spinlock (three dwords: list address low, high, then the list length word), 11 disable DMS (A7xx, no dword; set by [KGSL] when
+the chip does not support DMS, a feature the sources do not describe further). Linux and KGSL send:
 
 | Dword | Value | Meaning |
 |---|---|---|
-| 0 | 0x0000002f | Mask of the fields that follow (meaning of the individual mask bits on A5xx/A6xx unverified). |
-| 1 | 3 | Enable multiple hardware contexts. |
-| 2 | 0x20000000 | Enable error detection. |
-| 3, 4 | 0, 0 | Header dump (disabled). |
-| 5 | 0x0000000b on A505, A506, A530; 0x00000001 on A510; 0 otherwise | Microcode workaround bits: 0x0b forces a wait-for-idle after every direct-render 3D draw and every 2D mode-3 draw ("token end sync" workaround); 0x01 is the token-sync workaround alone (per-bit meaning unverified). |
-| 6, 7 | 0, 0 | Padding. |
+| 0 | 0x0000002f | Mask: bits 0, 1, 2, 3, 5. |
+| 1 | 3 | Multiple hardware contexts. |
+| 2 | 0x20000000 | Error detection (bit 29 enable). |
+| 3, 4 | 0, 0 | Header dump address, header dump enable and size (disabled). |
+| 5 | 0x0000000b on A505, A506, A530; 0x00000001 on A510; 0 otherwise | Microcode workaround bits ([KGSL] `_me_init_ucode_workarounds`): 0x01 on A510 is the token-end-sync workaround alone; 0x0b on A505/A506/A530 adds a wait-for-idle after every direct-render 3D-mode draw and one after every 2D mode-3 draw. That bit 1 is the 3D one and bit 3 the 2D one is inferred from the order KGSL lists them (unverified). |
+| 6, 7 | 0, 0 | Padding (the packet is 8 dwords; the firmware reads only the fields the mask selects). |
 
-A6xx (type 7, 8 payload dwords): 0x2f, 3, 0x20000000, 0, 0, 0, 0, 0 (same meaning as A5xx, no workarounds).
+A6xx (type 7): Linux sends 8 payload dwords 0x2f, 3, 0x20000000, 0, 0, 0, 0, 0 (same meaning as A5xx, no workarounds). [KGSL]
+sends 10 dwords with mask 0x16f (bits 0, 1, 2, 3, 5, 6, 8): 3, 0x20000000, 0, 0 (header dump), 0 (workarounds), 2 (operation
+mode), then the power-up list address low, high and a length word of 0. Linux reaches the same state without the power-up list
+because its A6xx code does not use the CP-side list.
 
 A7xx and A8xx (type 7): first `CP_THREAD_CONTROL` with `CONCURRENT_BIN_DISABLE` (bit 27, payload 0x08000000) so the init runs
-before BV is enabled, then `CP_ME_INIT` with 7 payload dwords:
+before BV is enabled, then `CP_ME_INIT` with 7 payload dwords (identical in Linux and [KGSL] / [KGSL-gen8]):
 
 | Dword | Value | Meaning |
 |---|---|---|
-| 0 | 0x0000014b | Mask: bit 0 use multiple hardware contexts, 1 enable error detection, 3 set the default reset state ("operation mode", dword 3), 6 disable save/restore of performance counters across preemption, 8 enable the power-up register list (protected by its spinlock word). |
+| 0 | 0x0000014b | Mask: bit 0 multiple hardware contexts (dword 1), 1 error detection (dword 2), 3 default reset state (no dword), 6 operation mode (dword 3), 8 power-up register list with spinlock (dwords 4-6). [KGSL] adds bit 11 (0x0000094b) on chips without DMS. |
 | 1 | 3 | Multiple hardware contexts. |
 | 2 | 0x20000000 | Error detection. |
-| 3 | 2 | Operation mode mask (meaning of the value 2 unverified). |
+| 3 | 2 | Operation mode. [KGSL] describes this field (mask bit 6) as the option to disable saving and restoring the performance counters across preemption, and both drivers send 2 in it; which bit of the value selects that option is not stated, and no other value is used or described. (The kernel re-initialises the counter SRAM itself at a page-table switch, 9.3.) |
 | 4, 5 | low, high address | Power-up register list (registers the CP restores after IFPC; layout in the A7xx and A8xx documents). |
-| 6 | 0x80000000 | Bit 31: read the registers from the list. On A8xx the list is a dynamic list of (offset, value, pipe) triplets. Other bits unverified. |
+| 6 | 0x80000000 | The list-length word. [KGSL-gen8]: bit 31 tells the CP that the list is a dynamic list of (register, value, pipe) triplets, which chips with concurrent binning (gen7 and gen8) must use; the lower bits are the list length, which both drivers leave 0 (the lists carry their own length header, A7xx and A8xx documents). [KGSL] A6xx sends 0 (plain pairs). |
 
 ## 8. Firmware
 
@@ -478,7 +551,51 @@ Firmware version checks (offsets are dword indices into the loaded buffer, that 
 - `a650_sqe.fw`: accepted when dword 0 bits 11:0 >= 0x095, otherwise refused.
 - `a660_sqe.fw`, A702, every A7xx and A8xx image: accepted without a check. Any other A6xx SQE name is refused.
 
-The version word itself is otherwise diagnostic.
+The version word itself is otherwise diagnostic. [KGSL-gen8] `get_ucode_version` decodes it from the file (header included) as:
+if dword 1 bits 3:0 are not 0xa, the version is dword 1; otherwise it is dword 1 with bits 11:0 replaced by bits 23:12 of dword 3
+(the patched-image form). In linux-firmware every A6xx-and-later SQE image has a header dword of 0 and a dword 1 of the form
+0x01xxxxxx (for example `a630_sqe.fw` 0x016ee207, `a740_sqe.fw` 0x01740181, `gen80000_sqe.fw` 0x01500077).
+
+### 8.2.1 Microcode bootstrap and jump-table reload (A3xx, [KGSL-3.4])
+
+Linux always uploads the whole PM4 and PFP images through the upload ports (8.2). The vendor driver has two faster paths for
+A330-class chips; both rely on facts of the firmware images, so a driver may use them only with the image versions named here:
+
+- **Jump-table-only reload ("warm start").** After a power collapse in which the microcode RAM kept its contents, only each
+  image's jump table needs reloading: write dwords `pm4_jt_idx` to the end of the PM4 file to ME RAM address `pm4_jt_addr`, and
+  dwords `pfp_jt_idx` to the end of the PFP file to PFP address `pfp_jt_addr`. Values: A330 and A305B: PM4 index 0x8ad, address
+  0x2e4; PFP index 0x201, address 0x200.
+- **Bootstrap with `CP_BOOTSTRAP_UCODE` (opcode 0x6f).** Used when the chip entry has bootstrap sizes and the PFP image version
+  (PFP file dword 5) is at least the entry's minimum (A330: PM4 bootstrap 6 dwords, PFP bootstrap 0x20 dwords, PFP version
+  >= 0x330020). Sequence for a full load: upload file dwords 1 to 6 of the PM4 image to ME address 0 and dwords 1 to 0x20 of the
+  PFP image to PFP address 0 by MMIO (a small dispatcher and loader); write `CP_PFP_UCODE_ADDR` = 0x200 and `CP_PFP_UCODE_DATA` =
+  0x006f0005 (registers opcode 0x6f as the bootstrap packet with the PFP); write `CP_ME_CNTL` = 0; then put one type-3
+  `CP_BOOTSTRAP_UCODE` packet in the ring whose payload is: PFP dword count, PFP load address, PM4 dword count, PM4 load address,
+  then the PFP dwords, then the PM4 dwords (for a full load the counts are file size in dwords - 1 and the addresses 0, taking file
+  dwords from index 1; for a jump-table reload the counts, start indices and addresses of the jump tables above). Flush and wait
+  for idle, then send `CP_ME_INIT` as usual.
+
+The image files in linux-firmware (`a330_pm4.fw`, `a330_pfp.fw`) are the ones these values were written for in [KGSL-3.4]; a
+driver that uses either path should check the PFP version word first and fall back to the plain upload.
+
+### 8.2.2 Preemption-record table inside the SQE image (A8xx, [KGSL-gen8])
+
+Newer SQE images carry a table of the preemption-record sizes for every chip they support, which [KGSL-gen8] prefers to its
+built-in sizes. In the loaded buffer (file header dword removed):
+
+1. Dword 5 bits 23:0 must be 0xADDED (the table magic); otherwise there is no table.
+2. Dword 6 bits 23:0 give the dword offset of the table header from the start of the loaded buffer.
+3. The header is 4 dwords: version (bits 31:12 major, 11:0 minor), then a dword with `dwords_per_gpu` in bits 15:0 and
+   `num_gpus` in bits 31:16, then two reserved dwords.
+4. Then `num_gpus` records of `dwords_per_gpu` dwords each: hardware version (bits 31:28 major, 27:16 minor, 15:0 step, 0), the
+   preemption record size in KiB, and the AQE part of the record in KiB.
+5. Pick the record whose major and minor match the GPU's chip revision. From table minor version 2 on, add the GMEM size to the
+   record size (the table no longer includes it). Check that the whole table lies inside the image before reading it.
+
+Checked against linux-firmware with a parsing script: `gen80000_sqe.fw` has a version 0.1 table of 8 entries at dword 0x31dc
+(for example 8.0: 13536 KiB, AQE 16 KiB; 8.2 and 8.11: 19708 KiB), matching the Linux sizes in 10.10; `gen80100_sqe.fw`,
+`gen80200_sqe.fw` and `gen81100_sqe.fw` have version 0.2 tables of 12 entries (8.0: 1248 KiB + GMEM; 8.8 and 8.3: 462 KiB with no
+AQE part). A6xx and A7xx images have no table (dword 5 is ordinary microcode).
 
 ### 8.3 Zap shader
 
@@ -571,12 +688,67 @@ submit always switches). Full sequence (each step a packet in the ring, before t
       `RBBM_PERFCTR_SRAM_INIT_STATUS` (A8xx: the A8xx register of that name), 0, reference 1, mask 1, delay 0.
    2. A6xx only: `CP_SET_PROTECTED_MODE 1`.
 
-The ASID Linux uses for every per-process table is 0, the same as TTBR1, so TLB entries are not tagged per process. Linux issues no
-TLB invalidate around the switch; it is unverified whether `CP_SMMU_TABLE_UPDATE` drops the old TTBR0 entries itself (Linux does
-flush the whole context TLB after every unmap, 9.5).
+The ASID Linux uses for every per-process table is 0, the same as TTBR1, so TLB entries are not tagged per process. Neither Linux
+nor the vendor driver issues a TLB invalidate around the switch: both rely on `CP_SMMU_TABLE_UPDATE` itself, which a comment in
+[KGSL] (`adreno_gen7_ringbuffer.c`) says both switches the table and flushes caches. Since every process shares ASID 0,
+the firmware must invalidate the context's TLB as part of the packet for this to be correct; that is the documented behaviour,
+not yet confirmed by an experiment ("Needs a hardware test"). Linux also flushes the whole context TLB after every unmap (9.5).
 
-A5xx: Linux has no per-process tables and never emits `CP_SMMU_TABLE_UPDATE` there, although the opcode is listed for A5xx and
-later in the database (unverified on A5xx).
+The vendor driver's form of the packet differs from Linux's ([KGSL] A5xx, A6xx and gen7 ringbuffer code): it sends 3 payload
+dwords, TTBR0 low, TTBR0 high (the full 64-bit TTBR0 value, ASID in bits 63:48) and the context ID, with no context-bank dword.
+The third dword ends up in the bank's CONTEXTIDR: no source states this outright, but [KGSL]'s fault handler reads CONTEXTIDR back
+from the SMMU to find the faulting context and KGSL writes it directly when it skips the packet (below), so the field is not unused,
+contrary to the database note. Linux's 4-dword form (CONTEXTIDR = 0, bank = 0)
+works with the same firmware; a driver may use either, and the 3-dword form lets the fault handler identify the context from the
+SMMU alone. When the incoming context shares the current page table, [KGSL] (gen7) skips the packet and instead writes the
+context ID straight into CONTEXTIDR with a type-4 register write: the GPU's SMMU registers are visible in the GPU's own register
+space from dword offset 0x28000 (`GEN7_SMMU_BASE`, [KGSL] `gen7_reg.h`), and CONTEXTIDR of the GPU's context bank 0 is at
+0x28000 + (context-bank-0 byte offset / 4) + 0xd, where the context-bank-0 byte offset is the SMMU page size × 2^(NUMPAGENDXB + 1)
+from the SMMU's IDR1 register. KGSL notes that, unlike TTBR0, this register needs no special sequence.
+
+### 9.3.1 A5xx and A6xx without APRIV ([KGSL])
+
+Linux has no per-process tables on A5xx. [KGSL] has, and switches them with the same packet: `CP_SMMU_TABLE_UPDATE` (3 dwords as
+above), then, because the CP has to write the privileged scratch buffer that records the current TTBR0: `CP_WAIT_FOR_IDLE`,
+`CP_WAIT_FOR_ME`, a type-4 write of 1 to `CP_CNTL` (A5xx 0x831; on A6xx chips without APRIV `CP_MISC_CNTL` 0x840) to make CP
+accesses privileged, the `CP_MEM_WRITE` of TTBR0 low, high and context ID, `CP_WAIT_FOR_IDLE`, `CP_WAIT_FOR_ME`, and a write of
+0 to the same register. Chips with APRIV need neither the waits nor the register writes. This confirms that the A5xx firmware
+implements `CP_SMMU_TABLE_UPDATE`.
+
+### 9.3.2 A3xx and A4xx: switching from the ring by register writes ([KGSL-8994])
+
+Before `CP_SMMU_TABLE_UPDATE` existed, the vendor driver had the CP reprogram the SMMU context bank directly, which works because
+on these SoCs the GPU SMMU's registers are also mapped into the GPU's own register space (the "AHB window"). Window base, as a
+byte offset from the GPU register base: 0xa000 on SoCs with the MMU-500-based "IOMMU v2" (0x48000 on A405); on older SoCs, the
+SMMU's physical address minus the GPU register block's physical address. On SMMU-500 systems the context bank of the user context
+starts at the window base (context n at + n × 0x1000); on the older "IOMMU v1" SoCs the context banks start 0x8000 further in
+([KGSL-8994] `kgsl_iommu.h`). Within a bank the registers have the SMMU-v2 offsets (TTBR0 0x20, TLBIALL 0x618, TLBSYNC
+0x7f0, TLBSTATUS 0x7f4, bit 0 SACTIVE). Register offsets in packets are these byte offsets divided by 4. The window must be in the
+protect table (5.5), and `CP_ME_INIT` protected-mode checking must allow the ring to write it (7.1, A2xx dword 15).
+
+Sequence for SMMU-500 systems (A3xx variant; on A4xx `CP_WAIT_REG_EQ` is replaced by `CP_WAIT_REG_MEM` with function "equal",
+which turns protected mode back on when it completes, so each one is followed by `CP_SET_PROTECTED_MODE 0` (10.7); and the
+register writes use `CP_WIDE_REG_WRITE` 0x74 instead of `CP_REG_WR_NO_CTXT` 0x78):
+
+1. `CP_WAIT_FOR_ME`, then `CP_INDIRECT_BUFFER_PFE` of a 2-dword NOP buffer (forces the prefetcher to drain), then
+   `CP_WAIT_FOR_IDLE`; then `CP_WAIT_FOR_IDLE` and (A3xx) `CP_WAIT_FOR_ME` again.
+2. Wait until `CP_WFI_PEND_CTR` equals 1 (mask 0xffffffff, poll interval 0xf).
+3. Halt the VBIF: `CP_REG_RMW` of `VBIF_DDR_OUTPUT_RECOVERABLE_HALT_CTRL0` (0x3800), AND ~1, OR 1; wait until
+   `..._HALT_CTRL1` (0x3801) equals 1.
+4. Write TTBR0 (two writes, low then high, when the physical address may exceed 32 bits; TTBR0 keeps its other bits from the
+   default table's value, the table address occupies bits 39:5).
+5. Release the VBIF: `CP_REG_RMW` of 0x3800, AND ~1, OR 0; `CP_WAIT_FOR_ME`.
+6. Write 1 to TLBIALL, 0 to TLBSYNC, wait until TLBSTATUS bit 0 reads 0; `CP_WAIT_FOR_ME`.
+7. `CP_WAIT_FOR_IDLE` (and on A3xx `CP_WAIT_FOR_ME`), then `CP_INVALIDATE_STATE` with 0x7fff (invalidate all cached state
+   base pointers).
+
+On A4xx the whole sequence is wrapped in `CP_CNTL` = 1 / 0 (privileged CP accesses, 5.3). On older "IOMMU v1" SoCs the vendor
+driver instead locks the SMMU with bit 2 (HALT) of its implementation-defined `MICRO_MMU_CTRL` register (window offset 0x2000) and
+waits for bit 3 (IDLE), and makes the switch conditional on the incoming table differing from the current one with
+`CP_COND_EXEC` over a flag in memory (the flag is set by `CP_COND_WRITE`, or on chips with register-to-register packets by
+`CP_MEM_TO_REG` of both table IDs into `CP_SCRATCH_REG6`/`7` and a `CP_COND_REG_EXEC` compare; on those chips TTBR0 also travels
+memory → scratch register → ME scratch RAM (`CP_REG_TO_SCRATCH`) → SMMU register (`CP_SCRATCH_TO_REG`), packet layouts in 10.11).
+Linux does not implement any of this: it gives A3xx and A4xx a single address space (9.1).
 
 ### 9.4 Kernel buffer placement
 
@@ -623,12 +795,12 @@ All headers are one dword. Payload dwords follow; the count fields below count p
 
 | Type | Generations | Bits 31:28 | Layout | Total size |
 |---|---|---|---|---|
-| 0 | A2xx-A4xx | 0b00xx | bits 31:30 = 0; bits 29:16 = count - 1; bit 15 not decoded (keep 0; its meaning is unverified); bits 14:0 first register. | count + 1 |
-| 1 | A2xx (unverified) | 0b01xx | bits 31:30 = 1; bits 23:12 second register; bits 11:0 first register; two payload dwords. | 3 |
+| 0 | A2xx-A4xx | 0b00xx | bits 31:30 = 0; bits 29:16 = count - 1; bit 15 "same register": when set, every payload dword is written to the first register instead of to consecutive registers ([KGSL-3.4] `cp_type0_packet_for_sameregister`; [Xenia] implements the same); bits 14:0 first register. | count + 1 |
+| 1 | A2xx-A4xx | 0b01xx | bits 31:30 = 1; two registers, each written with one payload dword. The sources disagree on the field positions: [KGSL-3.4] `cp_type1_packet` puts the second register from bit 12 and the first in the low bits (the form Mesa's disabled decoder also uses, bits 23:12 and 11:0), while [Xenia] decodes 11-bit fields, bits 10:0 and 21:11. They agree on the first register below 0x800 but never on a non-zero second register (bit 12 versus bit 11). They also disagree on the length: Mesa's disabled decoder and [Xenia] take two payload dwords (3 in all), [KGSL-3.4]'s IB checker steps over 2 dwords. No driver emits the packet; use type 0 instead. | 3 (Mesa, Xenia) |
 | 2 | A2xx-A4xx | 0b10xx | 0x80000000 exactly: a one-dword filler. | 1 |
-| 3 | A2xx-A4xx | 0b11xx | bits 31:30 = 3; bits 29:16 = count - 1; bits 15:8 opcode (bit 15 must be 0, so opcodes are below 0x80); bit 0 predicate (unverified meaning); bits 7:1 must be 0. | count + 1 |
+| 3 | A2xx-A4xx | 0b11xx | bits 31:30 = 3; bits 29:16 = count - 1; bits 15:8 opcode (bit 15 must be 0, so opcodes are below 0x80); bit 0 predicate; bits 7:1 must be 0. A predicated packet ([KGSL-3.4] `cp_predicated_type3_packet`) runs only when the bin test passes, that is when the PFP's 64-bit `BIN_SELECT` AND `BIN_MASK` (set by `CP_SET_BIN_SELECT` / `CP_SET_BIN_MASK`, A2xx tiling) is non-zero, and is skipped otherwise ([Xenia]); `CP_DEBUG.PREDICATE_DISABLE` (bit 23) presumably turns the test off (by its name; no source describes it). | count + 1 |
 | 4 | A5xx and later | 0x4 | bits 31:28 = 4; bit 27 parity of the register offset; bits 25:8 first register (18 bits; bit 26 is 0); bit 7 parity of the count; bits 6:0 count (1 to 126 in Mesa, which asserts count < 0x7f; the field could hold 127). | count + 1 |
-| 7 | A5xx and later | 0x7 | bits 31:28 = 7; bits 27:24 = 0; bit 23 parity of the opcode; bits 22:16 opcode; bit 15 parity of the count; bits 13:0 count (the decoder reads 14 bits; bit 14 is 0 in practice, unverified whether the CP uses it). | count + 1 |
+| 7 | A5xx and later | 0x7 | bits 31:28 = 7; bits 27:24 = 0; bit 23 parity of the opcode; bits 22:16 opcode; bit 15 parity of the count; bits 13:0 count (Mesa's decoder and [KGSL-gen8] both read 14 bits; bit 14 is always 0 and no source assigns it, so keep it 0). | count + 1 |
 
 Header detection: on A5xx and later, the top nibble is 4 or 7 and both parity bits check (anything else is an error; for type 7
 bits 27:24 must also be 0). On A2xx to A4xx, the top two bits give the type; a type-2 header must be exactly 0x80000000, and a
@@ -657,7 +829,8 @@ Worked examples (A5xx and later):
 Older generations: `CP_INDIRECT_BUFFER_PFD` (0x37) with 2 dwords is 0xc0013700; type 0 writing one dword to 0x57a (AXXX
 `CP_SCRATCH_REG2`) is 0x0000057a; `CP_ME_INIT` with 17 dwords is 0xc0104800.
 
-Limits: a type-4 packet writes at most 127 registers; split larger writes. Type-7 payloads can be up to 0x7fff dwords, though
+Limits: a type-4 packet writes at most 127 registers (the 7-bit count field; [KGSL-gen8] names 128 as its maximum but never
+builds more than 127); split larger writes. Type-7 payloads can be up to 0x7fff dwords, though
 most packets have a fixed size.
 
 ### 10.3 Opcode summary
@@ -700,7 +873,9 @@ generations.)
 - `CP_INDIRECT_BUFFER_CHAIN` (0x57, A5xx and later per the database) jumps to another buffer at the same level instead of
   calling it; it must be the last packet of its buffer and is not allowed in draw-state groups. User space uses it to link
   command-buffer pieces without nesting.
-- An IB's size must cover whole packets: a packet may not cross the end of an IB (unverified as a hard rule; Mesa never does it).
+- An IB's size must cover whole packets. Mesa, Linux and KGSL all build IBs that end on a packet boundary, and the KGSL command
+  parsers treat a packet running past the end of its buffer as malformed; what the CP does with such a packet is not documented
+  ("Needs a hardware test").
 - IB addresses must be dword aligned. The kernel requires user command buffers to be a non-zero multiple of 4 bytes.
 - `CP_COND_INDIRECT_BUFFER_PFE` calls an IB only when a memory flag is set (see the Packets companion).
 
@@ -790,7 +965,8 @@ retire every submit up to that value.
 ### 10.6 Event writes
 
 `CP_EVENT_WRITE` (A2xx to A6xx): dword 0 bits 7:0 the event number (`vgt_event_type`), bit 30 write a 64-bit timestamp instead of
-the value (A5xx and later, unverified on older), bit 31 raise the CP interrupt when done; for events that write ("_TS" events),
+the value (A5xx and later; no source uses or describes bit 30 on A2xx to A4xx, so do not set it there), bit 31 raise the CP
+interrupt when done; for events that write ("_TS" events),
 dwords 1-2 (A5xx+) or 1 (older) the address, dword 3 the value. Events without a write have only dword 0.
 
 `CP_EVENT_WRITE7` (A7xx and later): dword 0 bits 7:0 the event; bit 12 write sample count, bit 13 sample-count end offset, bit
@@ -810,6 +986,13 @@ CCU invalidate depth/colour, 0x26 LRZ flush, 0x31 `CACHE_INVALIDATE` (A6xx) / `C
   greater-equal, greater), bit 3 signed, bits 5:4 poll source (register, memory, scratch, on-chip memory), bit 8 write memory;
   then the address (or register in the low dword), reference, mask, and the delay in cycles between polls. The CP compares
   (value & mask) with the reference.
+- A2xx to A4xx `CP_WAIT_REG_MEM` (5 dwords): function and memory-space dword (bits 2:0 function, 3 = equal; bit 4 poll memory
+  instead of a register, so 0x13 polls memory for equality), register offset or 32-bit address, reference, mask, poll interval.
+  The packet turns protected mode back on when it completes (as does `CP_TEST_TWO_MEMS`), so a ring sequence that runs with
+  protection off must follow it with `CP_SET_PROTECTED_MODE 0`. [KGSL-8994] does so after every one it emits, in the older
+  IOMMU paths (`kgsl_iommu.c` CPU/GPU lock, `adreno_add_read_cmds`) and in the A4xx switch (`adreno_wait_reg_mem`).
+- `CP_WAIT_REG_EQ` (0x52, A2xx to A4xx, 4 dwords): register, value, mask, poll interval; waits until (register & mask) equals
+  the value ([KGSL-8994]). `CP_WAIT_REG_GTE` (0x53 on these generations) has the same layout with "greater or equal" by its name.
 - `CP_WAIT_TIMESTAMP` (A7xx+), `CP_WAIT_MEM_GTE` (A6xx), `CP_WAIT_TWO_REGS` (A6xx): narrower forms.
 - `CP_COND_EXEC`: run the next N dwords if a boolean in memory is non-zero and a timestamp condition holds.
 - `CP_COND_REG_EXEC`: run the next N dwords if a predicate bit (set by `CP_REG_TEST`), a register comparison, the render mode
@@ -868,6 +1051,38 @@ at the firmware's own preemption points within IBs). The CP saves its state to a
 The trigger registers, the save-address pseudo registers and the restore sequence differ per generation; see the A5xx, A6xx and
 A7xx documents.
 
+### 10.11 Packets known from the vendor driver
+
+Payloads that the PM4 database leaves empty but Qualcomm's KGSL builds (A2xx to A4xx are type 3, 32-bit addresses):
+
+| Opcode | Packet | Payload | Source |
+|---|---|---|---|
+| 0x6f | CP_BOOTSTRAP_UCODE | PFP count, PFP address, PM4 count, PM4 address, then the PFP and PM4 microcode dwords (8.2.1). | [KGSL-3.4] |
+| 0x78 | CP_REG_WR_NO_CTXT | Register offset, value: a register write that bypasses the context-register state tracking (used for SMMU registers in the GPU window). | [KGSL-8994] |
+| 0x74 | CP_WIDE_REG_WRITE (A4xx) | Register offset, value: a write to a register whose offset does not fit the 15-bit type-0 field. | [KGSL-8994] |
+| 0x42 | CP_MEM_TO_REG (A3xx/A4xx) | Dword 0: count in bits 31:16 (1 or 2 registers), register offset in the low bits; dword 1: source address. | [KGSL-8994] |
+| 0x4a | CP_REG_TO_SCRATCH (A3xx/A4xx) | One dword: count in bits 31:24, CP scratch-RAM index in bits 23:16, register offset in the low bits. | [KGSL-8994] |
+| 0x4d | CP_SCRATCH_TO_REG (A3xx/A4xx) | One dword, same layout: copies count scratch-RAM entries starting at the index to the register(s). | [KGSL-8994] |
+| 0x44 | CP_COND_EXEC (A3xx/A4xx) | Flag address, second address (KGSL passes the flag address twice), reference value, dword count of the packets to run if the flag equals the reference. | [KGSL-8994] |
+| 0x45 | CP_COND_WRITE (A3xx/A4xx) | Function dword (bits 2:0 function, 3 = equal; bit 4 poll memory; bit 8 write to memory), poll address, reference, mask, write address, write value. | [KGSL-8994] |
+| 0x47 | CP_COND_REG_EXEC (A3xx/A4xx) | Mode 2 (REG_COMPARE) in bits 31:28 with the first register in the low bits, the second register, the dword count to run when the two registers are equal. | [KGSL-8994] |
+| 0x3b | CP_INVALIDATE_STATE | One dword mask of state base pointers to invalidate; 0x7fff invalidates all. A2xx: 0x100 the vertex-shader and 0x200 the pixel-shader code address and size ([KGSL-3.4] sends 0x300 and 0x3f00 around shader repartitioning). | [KGSL-8994], [KGSL-3.4] |
+| 0x71 | CP_TEST_TWO_MEMS | Three dwords: address A, address B, value. Used by [KGSL-8994] (IOMMU-v0 SoCs) as the wait step of a Peterson-style CPU/GPU lock over flag A and turn word B; like `CP_WAIT_REG_MEM` it turns protected mode back on, so it is followed by `CP_SET_PROTECTED_MODE 0`. The exact test (which comparison of which word ends the wait) is not described. | [KGSL-8994] `kgsl_iommu.c` |
+| 0x5e | CP_CONTEXT_UPDATE (A2xx/A3xx) | One dword, 0. [KGSL-3.4] sends it after register writes so that the hardware context holds the written values before they are read back (context save) or used. | [KGSL-3.4] `adreno_a2xx.c`, `adreno_a3xx.c` |
+| 0x1e | CP_PREEMPT_TOKEN | A preemption point (the database lists the opcode for A5xx only); bit 24 of its payload requests an interrupt when a preemption happens there. No payload layout beyond that bit is given and no driver emits it. | [KGSL] `adreno_pm4types.h` |
+| 0x11 | CP_RECORD_PFP_TIMESTAMP | Records the time at which the PFP processes the packet; no payload layout given and no driver emits it. | [KGSL-8994] |
+
+Packets that Mesa itself emits but the database leaves without a payload description (A7xx and later):
+
+| Opcode | Packet | Payload and use |
+|---|---|---|
+| 0x3a | CP_CCHE_INVALIDATE (A7xx+) | No payload. Invalidates the CCHE cache introduced with A740. Turnip notes that it is executed like a plain register write, so it must be preceded by `CP_WAIT_FOR_IDLE` to take effect at the right point; a UCHE invalidate (`CACHE_INVALIDATE` event) appears to invalidate CCHE as well, so Turnip skips it then. The A8xx Gallium driver uses it in place of the `LRZ_INVALIDATE` event in its cache-invalidate sequence. |
+| 0x59 | CP_BARRIER (A8xx) | One dword, value 1 (the only value used). Both Mesa drivers emit it right after `CP_WAIT_FOR_IDLE` before reading or resetting performance counters on A8xx; what the value selects is not described. |
+| 0x6c | CP_SCOPE_CNTL (A7xx+) | One dword (Packets companion). Turnip writes DISABLE_PREEMPTION = 1 with SCOPE = INTERRUPTS (0) at the start of a performance query and DISABLE_PREEMPTION = 0 with the same scope at its end, so that no preemption happens between: the bit holds off preemption until it is cleared. Other scopes are not known. |
+
+`CP_SET_STATE` (described in the database only as fetching state sub-blocks and starting shader code DMAs) is emitted by no
+driver; its payload remains unknown (section 19).
+
 ## 11. Rendering and compute state
 
 The register state itself is generation-specific (per-generation documents). The CP features that organise it are common.
@@ -880,20 +1095,20 @@ lazily, just before the next draw (or immediately). Each group is 3 dwords on A5
 | Dword | Bits | Field | Meaning |
 |---|---|---|---|
 | 0 | 15:0 | COUNT | Size of the group's IB in dwords (0 with DISABLE). |
-| 0 | 16 | DIRTY | Run the group at the next draw even if unchanged (unverified exact semantics). |
+| 0 | 16 | DIRTY | Force the group to run. The firmware skips a group whose new entry equals the one it ran at the previous draw (same ID and contents); with DIRTY set it runs the IB again anyway. Turnip sets it for groups whose IB memory may have changed behind the same address (descriptor-set loads, the shader groups whose `CP_LOAD_STATE` another group invalidates, and groups the GPU patches) and notes that Qualcomm's GLES driver does the same. |
 | 0 | 17 | DISABLE | Remove this group. |
 | 0 | 18 | DISABLE_ALL_GROUPS | Remove all groups (used once at the start of a command buffer). |
 | 0 | 19 | LOAD_IMMED | A5xx: execute now instead of at the next draw. |
 | 0 | 20 | BINNING | A6xx+: run in the binning pass. |
 | 0 | 21 | GMEM | A6xx+: run when rendering tiles to GMEM. |
 | 0 | 22 | SYSMEM | A6xx+: run when rendering directly to memory. |
-| 0 | 28:24 (29:24 from A750, unverified) | GROUP_ID | Slot 0 to 31. A new group with the same ID replaces the old one. |
+| 0 | 28:24; 29:24 on A750-class and A8xx | GROUP_ID | Slot number. A new group with the same ID replaces the old one. 32 slots (0-31) up to A740; 64 slots (0-63) on the chips Mesa marks with `max_draw_states = 64`: A750 (0x43051401), A753 (0x43051701) and every A8xx entry. Turnip relies on the wider field: it uses its extra autotune group (an ID past its regular ones) only when `max_draw_states` is larger than that ID. |
 | 1-2 | | ADDR | IB address (A4xx: one dword). |
 
 The A6xx and later CP decides which groups to run from the current render mode set by `CP_SET_MARKER` (11.2): in a binning pass
 only groups with BINNING, in a tile pass only GMEM, in direct rendering only SYSMEM. `CP_SET_MODE 1` appears to make the CP run
-the pending groups whose bits intersect 0x6 (GMEM or SYSMEM) immediately, without waiting for a draw (unverified; inferred from
-register database notes, not from a specification). `CP_SET_DRAW_STATE_ENABLE_MASK` (opcode 0x18, A5xx in the database) holds a
+the pending groups whose bits intersect 0x6 (GMEM or SYSMEM) immediately, without waiting for a draw (a register database note only; no
+specification or vendor source confirms it, see Open gaps). `CP_SET_DRAW_STATE_ENABLE_MASK` (opcode 0x18, A5xx in the database) holds a
 mask of group bits, all ones after `CP_ME_INIT`. At a draw: if any pending group is enabled by the mask, the enabled pending
 groups run and every pending group is cleared, the masked-out ones included; if no enabled group is pending, masked-out groups
 stay pending for a later draw. Group IBs may not use `CP_INDIRECT_BUFFER_CHAIN`, and may not call further IBs.
@@ -945,7 +1160,7 @@ A6xx flow (as Mesa drives it; register details in the A6xx document):
    A7xx `CP_SET_MARKER` mode 15 (bin visibility end). After the batch, the driver reads the word: bits 1:0 say which stream
    overflowed, the rest is the pitch in use when it happened; if that is smaller than the current pitch the overflow is stale
    (already handled), otherwise the pitch is doubled for later batches. What the hardware does with the truncated stream of the
-   overflowing batch itself is unverified.
+   overflowing batch itself is in no source (Open gaps); Mesa does not rely on it being usable.
 4. Start of the tile loop: `CP_SKIP_IB2_ENABLE_GLOBAL 0`, `CP_SKIP_IB2_ENABLE_LOCAL 1`.
 5. For each tile: `CP_SET_MARKER` mode 4 with the GMEM bit (bin render start); tile registers; `CP_WAIT_FOR_ME`; `CP_SET_MODE 0`;
    `CP_SET_BIN_DATA5` (7 payload dwords; dword 0: bits 15:0 VSC mask (0 is read as 1, A7xx only per the database), bits 21:16
@@ -987,9 +1202,18 @@ packet or from memory) and an offset and count. The state-block enums are in the
 ### 11.5 Preamble and postamble (A6xx and later)
 
 `CP_SET_AMBLE` registers an IB (dwords 0-1 address, dword 2: size in dwords bits 19:0, type bits 21:20) that the CP runs on its
-own: type 0 preamble (before user IBs after a context switch or restore), 1 per-bin preamble, 2 postamble (before a context
-switch away), 3 the kernel's postamble (the kernel's use is in 10.5). The exact trigger points of types 0 to 2 are inferred from
-their names and Turnip's use (unverified). User space uses the preamble to restore state after preemption.
+own during preemption, for state the context switch does not save itself. Trigger points, as the PM4 database documents them
+([KGSL-gen8] describes the packet the same way, as naming command streams the CP runs around its own state restore during
+preemption):
+
+| Type | Name | Runs |
+|---|---|---|
+| 0 | Preamble | Always, when the CP switches back to the context. |
+| 1 | Bin preamble | When switching back to a context that was preempted at a `CP_SET_MARKER` bin-render-end point with "skip save/restore" set; it must restore the static registers that such a preemption does not save. On BV it also runs at every `CP_THREAD_CONTROL` that synchronises the threads, explicitly (SYNC_THREADS) or implicitly (a change of CONCURRENT_BIN_DISABLE from the previous thread control), since that triggers a skip-save/restore preemption on BV. |
+| 2 | Postamble | When switching away from the context, except for switches caused by `CP_CONTEXT_SWITCH_YIELD`. |
+| 3 | Kernel postamble | Like type 2, but only the ring (kernel) may set it and it runs with protected mode off (the kernel's use is in 10.5). |
+
+User space (Turnip) uses types 0 to 2 to restore its state after preemption.
 
 ## 12. Display
 
@@ -1001,8 +1225,27 @@ No video engine is fed by the CP. Some A8xx chips have an AQE (with its own firm
 through `CP_AQE_INSTR_BASE_0`) that the SQE forwards packets to with `CP_SEND_ME_TO_AQE` (opcode 0x7a, listed for A7xx and later
 in the database; Linux loads an AQE image only on A8xx); it handles ray-tracing and mesh-shader dispatch. The
 forwarded operation numbers known from the register database are: 1 and 2 trace rays, 3 and 4 indirect trace rays, 5 dispatch
-mesh, 7 dispatch mesh indirect (the packet layout is in the Packets companion). The AQE's own protocol beyond that is not
-documented (Open gaps). `MSM_PARAM_AQE` tells user space whether it is present.
+mesh, 7 dispatch mesh indirect (the packet layout is in the Packets companion). `MSM_PARAM_AQE` tells user space whether it is
+present.
+
+What the vendor driver adds ([KGSL-gen8]):
+
+- There are two AQE instances, both running the same image: AQE0 is the BV pipe's coprocessor and AQE1 the LPAC pipe's. Load the
+  image (header dword removed, as for the SQE) once and write its address to `CP_AQE_INSTR_BASE_0`, and also to
+  `CP_AQE_INSTR_BASE_1` when LPAC is enabled. A8xx: 0x818 and 0x81a (64-bit). The AQE also exists on A750-class chips (gen7_9_x,
+  image `gen70900_aqe.fw`, present in linux-firmware), at A7xx offsets 0xb70 and 0xb72 (64-bit), where KGSL also writes bit 0 of
+  `CP_AQE_APRIV_CNTL` (0xb78) to make AQE instruction fetches privileged. Mainline Linux loads an AQE image only on A8xx.
+- The preemption record has an AQE part (16 KiB by default on A8xx; per chip from the SQE image's table, 8.2.2).
+- In KGSL's hardware-scheduling mode the GMU firmware owns the rings; KGSL gives it an "AQE buffer", scratch memory the AQE uses
+  to switch between LPAC and graphics work. Its size and layout are not given.
+
+LPAC ring ([KGSL-gen8], [KGSL]): the vendor driver uses the LPAC pipe only in hardware-scheduling mode, where the GMU programs and
+feeds the LPAC ring; the host only reads `CP_LPAC_RB_RPTR` / `_WPTR` for diagnostics. LPAC accesses go through their own SMMU
+context bank: KGSL maps every kernel buffer into both banks, asks the secure world to set the LPAC bank's aperture (an SCM call
+with the bank number), handles LPAC faults separately (15.4) and enables LPAC only when the software fuse reports it (A8xx
+`CX_MISC_SW_FUSE_VALUE` bit 1, see [AdrenoA8xx.md](AdrenoA8xx.md)). How a host-driven LPAC ring is initialised (its
+`CP_ME_INIT`, kernel ring sequence and fences) is in no source (Open gaps). The A8xx per-pipe register aperture is described in
+[AdrenoA8xx.md](AdrenoA8xx.md) ("Pipe and slice aperture").
 
 ## 14. Interrupts
 
@@ -1072,8 +1315,19 @@ detection). If the fence has not moved since the previous check:
   - A7xx: block IDs 1, 2, 3 and 8. 3: one of 16 BR_ / BV_ variants of the A6xx clients and TP. 8: the LPAC clients (1 SP, 4 HLSQ,
     7 TP). 2: an LPAC catch-all. 1: a BR/BV catch-all.
   - A8xx: as A7xx, with a 17th block-3 client, STCHE (client 16), and client bits 6:0.
-  The full client lists are in the per-generation documents. Linux sets `UCHE_CLIENT_PF` to 0x81 at init (bit 7 plus 1; meaning
-  unverified, presumably "enable client capture").
+  The full client lists are in the per-generation documents. Linux sets `UCHE_CLIENT_PF` to 0x81 at init. [KGSL] writes the
+  same layout, bit 7 set and bits 3:0 a debug setting that chooses what the register captures for page-fault reports; it defaults to 1 and can be changed
+  through the debugfs file `gpu_client_pf` (KGSL power-cycles the GPU to apply it); when read after a fault, the low bits hold the
+  client ID (bits 2:0 on A6xx, 6:0 on the A660 family and later). KGSL ignores the read value while the GPU is in IFPC (it reads
+  back a fixed placeholder). What values of bits 3:0 other than 1 select is not described (Open gaps).
+- Stall and terminate without a reset ([KGSL] `kgsl_iommu.c`; Linux does not use this path). Configuration: with the "halt on
+  page fault" policy, set SCTLR.CFCFG = 1 and HUPCF = 0 (the faulting transaction and every later one stall); otherwise
+  CFCFG = 0 and HUPCF = 1 (terminate the faulting one, let others proceed); chips with the "terminate" feature use CFCFG = 0 and
+  HUPCF = 0. On a stalled fault: clear SCTLR.CFIE (bit 6) so the interrupt does not repeat (FSR is not cleared yet), leave the
+  transaction stalled, and start GPU recovery. In recovery, before halting the GPU's bus interface: write SCTLR with CFCFG = 0
+  and HUPCF = 0 (so further faulting transactions are terminated instead of stalling the halt), write FSR = 0xffffffff (clears
+  the fault bits but not FSR.SS), then write RESUME = 1 (terminate; this is the only way to clear SS and lets the SMMU accept new
+  transactions). Later, clear FSR again and set CFIE back. KGSL always terminates; it never retries (RESUME = 0) a GPU transaction.
 - Faults raise `MSM_PARAM_FAULTS` and, with VM_BIND, mark the VM unusable as in 15.3.
 
 ## 16. Quirks and workarounds
@@ -1093,8 +1347,11 @@ detection). If the fence has not moved since the previous check:
 | A845/A850 family | The BV pipe raises a spurious `RTWROVF` CP fault interrupt; Linux masks it for BV. |
 | Chips with the 4 GB VA quirk | Per-process VA limited to 4 GiB. |
 | SM8250 SMMU | No PRR support. |
-| A750 and later | GROUP_ID field of `CP_SET_DRAW_STATE` widened to 6 bits (unverified). |
-| A750 | `CP_SET_UNK_BIN_DATA` used instead of `CP_SET_BIN_DATA5_OFFSET` (unverified layout). |
+| A750, A753, A8xx | GROUP_ID field of `CP_SET_DRAW_STATE` widened to 6 bits, 64 groups (11.1). |
+| A750 | The PM4 database notes `CP_SET_UNK_BIN_DATA` (0x2d) in place of `CP_SET_BIN_DATA5_OFFSET` in captured streams; no driver emits it and its layout is unknown (Open gaps). Use `CP_SET_BIN_DATA5_OFFSET`, which Mesa uses on A750. |
+| A3xx/A4xx (vendor driver) | `CP_ME_INIT` dword 14 = 0x20000000 in KGSL, 0 in Linux (7.1). |
+| A2xx-A4xx (vendor driver) | `CP_WAIT_REG_MEM` and `CP_TEST_TWO_MEMS` turn protected mode back on when they complete; follow them with `CP_SET_PROTECTED_MODE 0` in sequences that run unprotected (10.7). |
+| A750 (vendor driver) | AQE present and loaded by KGSL (13). |
 | Opcode reuse | 0x14, 0x17, 0x18, 0x1c, 0x1f, 0x2f, 0x46 and others mean different packets on different generations (Opcodes companion). |
 
 ## 17. Kernel-to-user interface
@@ -1267,33 +1524,73 @@ order given to the ioctl. The counter groups are per generation.
 
 ## 19. Open gaps
 
-- Nothing in this document was tested on hardware.
-- The type-1 packet (two registers) is only known from disabled decoder code (unverified). The meaning of the type-3 predicate bit
-  (bit 0) and of type-0 bit 15 is unverified.
-- The A3xx/A4xx `CP_ME_INIT` values, the A5xx/A6xx mask bits and workaround bits, the A2xx split of the shader start-address
-  dword, and the A7xx/A8xx operation-mode value 2 and the low bits of the power-up list dword have no documented meaning; send the
-  values given. The A2xx field meanings (7.1) come from driver comments, not from a specification.
-- The old-format `CP_PROTECT_CTRL` value 7 (A3xx to A5xx) has no documented bit meanings.
-- Many opcodes have no known payload or semantics in the sources: `CP_SET_STATE`, `CP_CONTEXT_UPDATE`, `CP_RECORD_PFP_TIMESTAMP`,
-  `CP_BOOTSTRAP_UCODE`, `CP_PREEMPT_TOKEN`, `CP_TEST_TWO_MEMS`, `CP_SKIP_IB_MODE`, `CP_GLOBAL_TIMESTAMP` /
-  `CP_LOCAL_TIMESTAMP`, `CP_CCHE_INVALIDATE`, `CP_MEMORY_MAP_UPDATE`, `CP_BARRIER`, `CP_SET_UNK_BIN_DATA` and others listed with
-  "-" in the Opcodes companion. `CP_SCOPE_CNTL` has known fields (DISABLE_PREEMPTION bit 0, SCOPE bits 31:28, with only the
-  INTERRUPTS scope 0 named) but no described effect. Unknown payload fields keep their raw names in the Packets companion.
-- The binary format of the visibility streams (draw and primitive streams) is not documented; drivers only allocate them and pass
-  them between VSC and CP. The two extra 64-bit addresses of the A7xx absolute-mask `CP_SET_BIN_DATA5` are unknown, and what the
-  hardware does with an overflowed stream in the same batch is unverified.
-- `CP_SET_MODE` (its effect on draw-state groups is inferred from database notes), the `DIRTY` bit of `CP_SET_DRAW_STATE`, the
-  width of `GROUP_ID` on A750 and later, and the exact trigger points of the preamble/postamble types 0-2 are unverified.
-- Type-7 header bit 14 (outside the 14-bit count the decoder reads) and `CP_RB_CNTL.POLL_EN` are unverified.
-- A8xx is covered only for the registers listed; the per-pipe register aperture, the LPAC ring's use and the AQE protocol beyond
-  the forwarded operation numbers are not described here.
-- The SMMU resume / terminate path (stall-on-fault recovery without reset) is not used by Linux, so its behaviour with the GPU is
-  unverified. The meaning of FSYNR1 beyond the block ID (bits 7:0) is unknown, as is the value 0x81 written to
-  `UCHE_CLIENT_PF`.
-- Whether TLB entries of the old TTBR0 are dropped by `CP_SMMU_TABLE_UPDATE` itself (no explicit TLB invalidate is issued) is
-  unverified. Linux never uses `CP_SMMU_TABLE_UPDATE` on A5xx.
-- Preemption is described only at the record and submit-sequence level; trigger and restore sequences are in the A5xx, A6xx and
-  A7xx documents.
-- The old-format protect entry base: the register database says bits 16:0 (register offset), but the tables Linux programs only
-  make sense as a byte address in bits 19:0 (5.5). The byte-address reading is used here; it is not confirmed on hardware.
-- Whether the A3xx/A4xx ME is halted after reset without an explicit `CP_ME_CNTL` HALT write is unverified.
+Nothing in this document has been tested on hardware. Searched for every entry below: Mesa and Linux (all of
+`src/freedreno` and `drivers/gpu/drm/msm`), the KGSL trees (`msm-3.4-kgsl`, `kgsl-apq8084`, `kgsl-msm8994`,
+`qcom-graphics-kernel`, `qcom-graphics-kernel-lnx16`, `kgsl-gen8`), mesa-amber, libdrm, igt-gpu-tools, Xenia, the radeon R600
+driver and the linux-firmware images. Each entry says what is unknown and, where useful, the experiment that would settle it.
+
+### Not needed by a driver
+
+Hardware details that every driver works without; a driver follows the values and rules given in the sections named.
+
+- **Old-format `CP_PROTECT_CTRL` = 7 (A3xx to A5xx, 5.5).** All drivers write 7; no source names the bits. Experiment (A3xx or
+  A5xx): with the table programmed, write 1, 3 and 7 in turn and have an IB write a protected register; by analogy with A6xx,
+  bit 0 alone should block the write silently and bit 1 add the protection interrupt and CP halt.
+- **`CP_RB_CNTL.POLL_EN` (bit 20, 5.2).** Named only; every driver leaves it 0.
+- **Type-1 header (10.2).** Field positions and packet length disagree between [KGSL-3.4], Mesa's disabled decoder and [Xenia];
+  no driver emits type 1 and type 0 does the same job. Experiment (A2xx/A3xx): a type-1 packet with first register 0x578 and
+  second register 0x579 (`CP_SCRATCH_REG0/1`), encoded once with the second register at bit 12 and once at bit 11, and read
+  both scratch registers back.
+- **Low bits of the A2xx protected-mode dword (0x1f2), which bit of the A6xx-A8xx operation-mode value 2 selects what, and the
+  per-bit assignment of the A5xx workaround values 0x01 / 0x0b (7.1).** Send the values given.
+- **Visibility-stream binary format** (draw and primitive streams) and what the CP does with a stream that overflowed in the
+  same batch (11.3): drivers only allocate the buffers, pass them from the VSC to the CP, detect overflow and grow the pitch.
+- **FSYNR1 bits above 7:0** and **`UCHE_CLIENT_PF` bits 3:0 values other than 1** (5.6, 15.4): fault-report detail only.
+- **AQE internal protocol** beyond the operation numbers forwarded by `CP_SEND_ME_TO_AQE` (13): the driver only loads the image
+  and user space only sends the documented packet.
+- **`CP_SET_UNK_BIN_DATA` (0x2d, A750)**: layout unknown, but every driver uses `CP_SET_BIN_DATA5_OFFSET` instead (16).
+- **The exact test of `CP_TEST_TWO_MEMS`** (10.11): only used by the vendor driver's CPU/GPU lock on IOMMU-v0 SoCs, which a
+  new driver does not need.
+
+### No public source
+
+- **Opcodes with no payload in any source:** `CP_SET_STATE`, `CP_SKIP_IB_MODE`, `CP_GLOBAL_TIMESTAMP` / `CP_LOCAL_TIMESTAMP`,
+  `CP_MEMORY_MAP_UPDATE`, `CP_RECORD_PFP_TIMESTAMP` (purpose known), `CP_PREEMPT_TOKEN` (bit 24 known), the meaning of the
+  value 1 of `CP_BARRIER`, `CP_SCOPE_CNTL` scopes other than 0, and the others listed with "-" in the Opcodes companion. No
+  driver emits them (except `CP_BARRIER` 1 and `CP_SCOPE_CNTL` scope 0, 10.11). Settle by capturing streams from the vendor
+  user-space driver (the freedreno `rd` capture tools record every packet) and correlating with the API calls.
+- **`CP_ME_INIT` mask bit 7 (A5xx and later)**: register initialisation list without spinlock; named only, its dwords unknown.
+- **The two extra 64-bit addresses of the A7xx absolute-mask `CP_SET_BIN_DATA5`** (11.3).
+- **`CP_SET_MODE`** (11.1): the database note that payload 1 makes pending groups with GMEM or SYSMEM bits run at once is the
+  only description. Experiment (A6xx): register a group whose IB writes a scratch register, send `CP_SET_MODE 1` with no draw,
+  and read the scratch register.
+- **Host-driven LPAC ring.** The vendor driver hands the LPAC ring to the GMU scheduler (13); no source shows the host
+  initialising it (`CP_ME_INIT` on LPAC, its fence events). Experiment (A8xx with the LPAC fuse): program the `CP_RB_*_LPAC`
+  registers like the main ring, send the A7xx `CP_ME_INIT` on it and a `CACHE_FLUSH_TS` to memory, and watch
+  `CP_RB_RPTR_LPAC` and the RBBM `CP_CACHE_FLUSH_TS_LPAC` interrupt.
+- **Layout of the AQE scratch buffer** that KGSL hands to the GMU in hardware-scheduling mode (13).
+
+### Needs a hardware test
+
+The sources document or imply the behaviour; only hardware can confirm it.
+
+- **TLB invalidation by `CP_SMMU_TABLE_UPDATE`.** Documented ([KGSL] comment) as switching the table and flushing; every process
+  uses ASID 0 and no explicit invalidate is issued by any driver. Test (A6xx): map one GPU address to different pages in two
+  processes, run a `CP_MEM_TO_MEM` copy from it in process A, switch, run it in process B, and check B reads its own page.
+- **ME halted after reset on A3xx/A4xx.** Both drivers load microcode without writing HALT. Test: after power-up and after a soft
+  reset, read `CP_ME_CNTL` (0x1f6 / 0x22d) and check bit 28.
+- **Type 0/3 headers on A5xx and later** (and type 4/7 on older CPs): expected to raise the opcode or reserved-bit error. Test:
+  put one type-3 `CP_NOP` header in an IB on A6xx and read `CP_INTERRUPT_STATUS` and `CP_SQE_STAT_DATA` index 1.
+- **Packet crossing the end of an IB**: all drivers avoid it and KGSL's parser rejects it. Test (A6xx): an IB whose last packet's
+  count runs 2 dwords past its size; observe whether the CP takes the following IB1 dwords, faults, or stops at the IB end.
+- **`CP_RB_RPTR_WR` with `RPTR_WR_EN`**: the R600 sequence of 5.2 is the expected use. Test: with the CP idle and halted, set
+  bit 31 of `CP_RB_CNTL`, write a value to `CP_RB_RPTR_WR`, and read `CP_RB_RPTR`.
+- **Type-7 header bit 14**: assigned by no source; both decoders read 14 count bits. Test: a `CP_NOP` with bit 14 set (parity
+  recomputed over the 15-bit value and over the 14-bit value) and check which one the CP accepts.
+- **`CP_EVENT_WRITE` bit 30 on A2xx to A4xx**: defined for A5xx and later only. Test (A3xx): a `CACHE_FLUSH_TS` with bit 30 and
+  check whether the memory receives the value or a timestamp.
+- **Old-format protect base**: both driver families use a byte address in bits 19:0; the register database says bits 16:0.
+  Test (A3xx): program only the VBIF entry 0x6b00c000 and check that an IB write to register 0x3000 faults (byte reading) while
+  a write to register 0xc000 does not (register reading).
+- **A3xx/A4xx `CP_ME_INIT` field alignment** (7.1): the decoding of the 16 dwords is inferred from the A2xx field order. Test:
+  compare the protected-register error behaviour with dword 14 = 0 and = 0x20000000.

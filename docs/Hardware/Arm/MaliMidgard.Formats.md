@@ -15,7 +15,7 @@ v4 uses the same table except where noted.
 | [11:9] | Source channel for output A |
 | [19:12] | Format enum value (memory layout of one texel/element) |
 | 20 | sRGB: decode (sample) or encode (write) the colour channels as sRGB |
-| 21 | Not described in the reference (unverified); write 0 |
+| 21 | Not described by any source (Mesa genxml, Mesa format tables, Arm kbase); write 0. See MaliMidgard.md section 19 |
 
 The word is placed at bit 10 of an Attribute record (`Format` field), at word 2 bits [21:0] of the Texture
 descriptor, and in the framebuffer descriptors as described in the main document. The swizzle column below is

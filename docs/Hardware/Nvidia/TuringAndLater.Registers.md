@@ -1,11 +1,20 @@
 # NVIDIA Turing and later: runlist, channel RAM and fault registers
 
 Companion to [TuringAndLater.md](TuringAndLater.md). Generated from the NVIDIA open hardware reference headers in
-Mesa (`src/nouveau/headers/nvidia/hwref`). Access codes are copied from the headers: the first two characters are read
-and write permission (`R`, `W`, `-`), the third is the reset behaviour (`I` = has a reset value, `X` = undefined), and the
-last is the define kind (`R` register, `F` field, `V` value, `D` device range, `G` group/structure, `C` constant).
-The middle digit of register entries (`4`) is the access width in bytes. These semantics are inferred from the header
-conventions and are (unverified) where a header does not say so.
+Mesa (`src/nouveau/headers/nvidia/hwref`). Access codes are copied from the headers. NVIDIA's hardware manuals define
+them in their key legend (open-gpu-doc `manuals/turing/tu104/dev_ram.ref.txt` and the other `.ref.txt` manuals, section
+"KEY LEGEND"): each code has five characters, in this order.
+
+| Position | Meaning | Characters |
+|---|---|---|
+| 1 | read | `R` readable, `C` always reads the same constant (given by the value line that follows), `-` field of a write-only register |
+| 2 | write | `W` writable, `-` must not be written (device ranges) or a written value is ignored (registers, arrays, fields) |
+| 3 | internal state and reset | `-` no state; `X` state with unknown initial value; `I`, `E`, `B`, `C` state with a known initial value given by the value line marked with that letter, set by a reset signal (for graphics-engine registers `E` is the engine reset, `I` the context reset, `B` a delayed reset); legacy letters: `V` set at volatile reset, `D` default at object creation (only in `dev_ram`), `C` set at object creation, also class-based |
+| 4 | declaration or size | `1`, `2`, `3`, `4`, `8` size in bytes (8, 16, 24, 32, 64 bits), `U` unsigned, `S` signed, `F` IEEE float, `V` void, `-` not applicable |
+| 5 | kind of definition | `C` clear value, `D` device range, `L` logical device, `M` memory, `R` register, `A` array of registers, `F` field, `V` value, `T` task, `P` phantom register; legacy `B` bundle address, `G` general-purpose configuration register, `C` class |
+
+A blank character means "other information". A value line carrying `I` (or `E`, `B`, `C`) in position 3 is the reset
+value of its field.
 
 ## GA100 and later: per-runlist registers (NV_RUNLIST) and channel RAM (NV_CHRAM)
 
@@ -20,25 +29,25 @@ doorbell/usermode area. Source: `ampere/ga100/dev_runlist.h`.
 |---|---|---|---|---|---|---|
 | 0x40 | NV_RUNLIST_INT_CYA_PRIV_LEVEL_MASK | `RW-4R` | | | | |
 | | | | 3:0 | READ_PROTECTION | `RWIVF` | DEFAULT_PRIV_LEVEL=0xf, ALL_LEVELS_ENABLED=0xf, ONLY_LEVEL3_ENABLED=8 |
-| | | | 0 | READ_PROTECTION_LEVEL0 | `` | ENABLE=1, DISABLE=0 |
-| | | | 1 | READ_PROTECTION_LEVEL1 | `` | ENABLE=1, DISABLE=0 |
-| | | | 2 | READ_PROTECTION_LEVEL2 | `` | ENABLE=1, DISABLE=0 |
-| | | | 3 | READ_PROTECTION_LEVEL3 | `` | ENABLE=1, DISABLE=0 |
+| | | | 0 | READ_PROTECTION_LEVEL0 |  | ENABLE=1, DISABLE=0 |
+| | | | 1 | READ_PROTECTION_LEVEL1 |  | ENABLE=1, DISABLE=0 |
+| | | | 2 | READ_PROTECTION_LEVEL2 |  | ENABLE=1, DISABLE=0 |
+| | | | 3 | READ_PROTECTION_LEVEL3 |  | ENABLE=1, DISABLE=0 |
 | | | | 7:4 | WRITE_PROTECTION | `RWIVF` | DEFAULT_PRIV_LEVEL=8, ALL_LEVELS_ENABLED=0xf, ONLY_LEVEL3_ENABLED=8 |
-| | | | 4 | WRITE_PROTECTION_LEVEL0 | `` | ENABLE=1, DISABLE=0 |
-| | | | 5 | WRITE_PROTECTION_LEVEL1 | `` | ENABLE=1, DISABLE=0 |
-| | | | 6 | WRITE_PROTECTION_LEVEL2 | `` | ENABLE=1, DISABLE=0 |
-| | | | 7 | WRITE_PROTECTION_LEVEL3 | `` | ENABLE=1, DISABLE=0 |
+| | | | 4 | WRITE_PROTECTION_LEVEL0 |  | ENABLE=1, DISABLE=0 |
+| | | | 5 | WRITE_PROTECTION_LEVEL1 |  | ENABLE=1, DISABLE=0 |
+| | | | 6 | WRITE_PROTECTION_LEVEL2 |  | ENABLE=1, DISABLE=0 |
+| | | | 7 | WRITE_PROTECTION_LEVEL3 |  | ENABLE=1, DISABLE=0 |
 | | | | 8 | READ_VIOLATION | `RWIVF` | REPORT_ERROR=1, SOLDIER_ON=0 |
 | | | | 9 | WRITE_VIOLATION | `RWIVF` | REPORT_ERROR=1, SOLDIER_ON=0 |
 | | | | 10 | SOURCE_READ_CONTROL | `RWIVF` | BLOCKED=1, LOWERED=0 |
 | | | | 11 | SOURCE_WRITE_CONTROL | `RWIVF` | BLOCKED=1, LOWERED=0 |
 | | | | 31:12 | SOURCE_ENABLE | `RWIVF` | ALL_SOURCES_ENABLED=0xfffff |
 | 0x44 | NV_RUNLIST_INT_CYA_SPARE | `RW-4R` | | | | |
-| | | | | _PRIV_LEVEL_MASK | `` | constant 0x40 |
+| | | | | _PRIV_LEVEL_MASK |  | constant 0x40 |
 | | | | 31:0 | DATA | `RWIUF` | INIT=0 |
-| | | | 0 | FORCE_FE_MTHD_THROTTLE | `` |  |
-| | | | 1 | FORCE_FE_MTHD_THROTTLE_VAL | `` | 1MTHD=0, 2MTHD=1 |
+| | | | 0 | FORCE_FE_MTHD_THROTTLE |  |  |
+| | | | 1 | FORCE_FE_MTHD_THROTTLE_VAL |  | 1MTHD=0, 2MTHD=1 |
 | 0x0 | NV_RUNLIST_CONFIG | `RW-4R` | | | | |
 | | | | 0 | SEM_ACQ_STRENGTH | `RWIVF` | WEAK=0, STRONG=1 |
 | | | | 4 | SEM_REL_STRENGTH | `RWIVF` | WEAK=0, STRONG=1 |
@@ -53,14 +62,14 @@ doorbell/usermode area. Source: `ampere/ga100/dev_runlist.h`.
 | | | | 7:0 | FB_THREAD_ID | `R-XVF` |  |
 | | | | 15:8 | ESC_ID | `R-XVF` |  |
 | 0x300 + 0x4*i | NV_RUNLIST_VIRTUAL_CHANNEL_CFG(i) | `RW-4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 0x40 |
-| | | | 11:0 | MASK | `` |  |
+| | | | | _SIZE_1 |  | constant 0x40 |
+| | | | 11:0 | MASK |  |  |
 | | | | 10:0 | MASK_HW | `RWIVF` | INIT=0x7ff |
-| | | | 27:16 | SET | `` |  |
+| | | | 27:16 | SET |  |  |
 | | | | 26:16 | SET_HW | `RWIVF` | INIT=0 |
 | | | | 31 | PENDING_ENABLE | `RWIVF` | TRUE=1, FALSE=0 |
 | 0x10 + 0x4*i | NV_RUNLIST_PBDMA_CONFIG(i) | `R--4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 2 |
+| | | | | _SIZE_1 |  | constant 2 |
 | | | | 7:0 | PBDMA_ID | `R-XUF` |  |
 | | | | 25:10 | PBDMA_BAR0_OFFSET | `R-XUF` |  |
 | | | | 31 | VALID | `R-XUF` | TRUE=1, FALSE=0 |
@@ -75,7 +84,7 @@ doorbell/usermode area. Source: `ampere/ga100/dev_runlist.h`.
 | 0x2c | NV_RUNLIST_ESCHED_CONFIG | `C--4R` | | | | |
 | | | | 15:0 | ESCHED_CLASS_ID | `C--UF` | VALUE=0xc56f |
 | 0x0 + 0x4*i | NV_CHRAM_CHANNEL(i) | `RW-4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 0x800 |
+| | | | | _SIZE_1 |  | constant 0x800 |
 | | | | 0 | WRITE_CONTROL | `-WIVF` | ONES_SET_BITS=0, ONES_CLEAR_BITS=1 |
 | | | | 1 | ENABLE | `RWIVF` | NOT_IN_USE=0, IN_USE=1 |
 | | | | 2 | NEXT | `RWIVF` | FALSE=0, TRUE=1 |
@@ -89,54 +98,54 @@ doorbell/usermode area. Source: `ampere/ga100/dev_runlist.h`.
 | | | | 10 | PBDMA_BUSY | `R-IVF` | FALSE=0, TRUE=1 |
 | | | | 11 | ENG_BUSY | `R-IVF` | FALSE=0, TRUE=1 |
 | | | | 12 | ACQUIRE_FAIL | `RWIVF` | FALSE=0, TRUE=1 |
-| | | | 12:8 | STATUS | `` | [15 values](#ga100-nv_chram_channel_status) |
-| | | | 31:0 | UPDATE | `` | ENABLE_CHANNEL=2, DISABLE_CHANNEL=3, FORCE_CTX_RELOAD=0x200, RESET_PBDMA_FAULTED=0x11, RESET_ENG_FAULTED=0x21, CLEAR_CHANNEL=0xffffffff |
+| | | | 12:8 | STATUS |  | [15 values](#ga100-nv_chram_channel_status) |
+| | | | 31:0 | UPDATE |  | ENABLE_CHANNEL=2, DISABLE_CHANNEL=3, FORCE_CTX_RELOAD=0x200, RESET_PBDMA_FAULTED=0x11, RESET_ENG_FAULTED=0x21, CLEAR_CHANNEL=0xffffffff |
 | 0x80 | NV_RUNLIST_SUBMIT_BASE_LO | `RW-4R` | | | | |
 | | | | 31:12 | PTR_LO | `RWIUF` | NULL=0 |
 | | | | 1:0 | TARGET | `RWIVF` | VID_MEM=0, SYS_MEM_COHERENT=2, SYS_MEM_NONCOHERENT=3 |
-| | | | | PTR_ALIGN_SHIFT | `` | constant 0xc |
+| | | | | PTR_ALIGN_SHIFT |  | constant 0xc |
 | 0x84 | NV_RUNLIST_SUBMIT_BASE_HI | `RW-4R` | | | | |
 | | | | 7:0 | PTR_HI | `RWIUF` | NULL=0 |
 | 0x88 | NV_RUNLIST_SUBMIT | `RW-4R` | | | | |
 | | | | 15:0 | LENGTH | `RWIUF` | ZERO=0, MAX=0xffff |
 | | | | 31:16 | OFFSET | `RWIVF` | ZERO=0 |
 | | | | | INFO | `R--4R` | constant 0x8c |
-| | | | 13:0 | INFO_PREEMPTED_TSGID | `` |  |
+| | | | 13:0 | INFO_PREEMPTED_TSGID |  |  |
 | | | | 10:0 | INFO_PREEMPTED_TSGID_HW | `R-IUF` | DEFAULT=0 |
 | | | | 14 | INFO_PREEMPTED_TSGID_VALID | `R-IUF` | FALSE=0, TRUE=1 |
 | | | | 15 | INFO_PENDING | `R-IVF` | FALSE=0, TRUE=1 |
 | | | | 31:16 | INFO_PREEMPTED_OFFSET | `R-IVF` | ZERO=0 |
 | 0x190 + 0x4*i | NV_RUNLIST_INTR_PRIV_LEVEL_MASK(i) | `RW-4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 2 |
+| | | | | _SIZE_1 |  | constant 2 |
 | | | | 3:0 | READ_PROTECTION | `RWIVF` | DEFAULT_PRIV_LEVEL=0xf, ALL_LEVELS_ENABLED=0xf, ONLY_LEVEL3_ENABLED=8 |
-| | | | 0 | READ_PROTECTION_LEVEL0 | `` | ENABLE=1, DISABLE=0 |
-| | | | 1 | READ_PROTECTION_LEVEL1 | `` | ENABLE=1, DISABLE=0 |
-| | | | 2 | READ_PROTECTION_LEVEL2 | `` | ENABLE=1, DISABLE=0 |
-| | | | 3 | READ_PROTECTION_LEVEL3 | `` | ENABLE=1, DISABLE=0 |
+| | | | 0 | READ_PROTECTION_LEVEL0 |  | ENABLE=1, DISABLE=0 |
+| | | | 1 | READ_PROTECTION_LEVEL1 |  | ENABLE=1, DISABLE=0 |
+| | | | 2 | READ_PROTECTION_LEVEL2 |  | ENABLE=1, DISABLE=0 |
+| | | | 3 | READ_PROTECTION_LEVEL3 |  | ENABLE=1, DISABLE=0 |
 | | | | 7:4 | WRITE_PROTECTION | `RWIVF` | DEFAULT_PRIV_LEVEL=0xf, ALL_LEVELS_ENABLED=0xf, ONLY_LEVEL3_ENABLED=8 |
-| | | | 4 | WRITE_PROTECTION_LEVEL0 | `` | ENABLE=1, DISABLE=0 |
-| | | | 5 | WRITE_PROTECTION_LEVEL1 | `` | ENABLE=1, DISABLE=0 |
-| | | | 6 | WRITE_PROTECTION_LEVEL2 | `` | ENABLE=1, DISABLE=0 |
-| | | | 7 | WRITE_PROTECTION_LEVEL3 | `` | ENABLE=1, DISABLE=0 |
+| | | | 4 | WRITE_PROTECTION_LEVEL0 |  | ENABLE=1, DISABLE=0 |
+| | | | 5 | WRITE_PROTECTION_LEVEL1 |  | ENABLE=1, DISABLE=0 |
+| | | | 6 | WRITE_PROTECTION_LEVEL2 |  | ENABLE=1, DISABLE=0 |
+| | | | 7 | WRITE_PROTECTION_LEVEL3 |  | ENABLE=1, DISABLE=0 |
 | | | | 8 | READ_VIOLATION | `RWIVF` | REPORT_ERROR=1, SOLDIER_ON=0 |
 | | | | 9 | WRITE_VIOLATION | `RWIVF` | REPORT_ERROR=1, SOLDIER_ON=0 |
 | | | | 10 | SOURCE_READ_CONTROL | `RWIVF` | BLOCKED=1, LOWERED=0 |
 | | | | 11 | SOURCE_WRITE_CONTROL | `RWIVF` | BLOCKED=1, LOWERED=0 |
 | | | | 31:12 | SOURCE_ENABLE | `RWIVF` | ALL_SOURCES_ENABLED=0xfffff |
 | 0x160 + 0x4*i | NV_RUNLIST_INTR_VECTORID(i) | `RW-4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 2 |
+| | | | | _SIZE_1 |  | constant 2 |
 | | | | 11:0 | VECTOR | `RWXUF` |  |
 | | | | 30 | GSP | `RWIUF` | DISABLE=0, ENABLE=1 |
 | | | | 31 | CPU | `RWIUF` | DISABLE=0, ENABLE=1 |
 | 0x180 + 0x4*i | NV_RUNLIST_INTR_RETRIGGER(i) | `-W-4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 2 |
+| | | | | _SIZE_1 |  | constant 2 |
 | | | | 0 | TRIGGER | `-W-VF` | TRUE=1 |
 | 0x100 | NV_RUNLIST_INTR_0 | `RW-4R` | | | | |
 | | | | 0 | CTXSW_TIMEOUT_ENG0 | `RWIVF` | NOT_PENDING=0, PENDING=1, RESET=1 |
 | | | | 1 | CTXSW_TIMEOUT_ENG1 | `RWIVF` | NOT_PENDING=0, PENDING=1, RESET=1 |
 | | | | 2 | CTXSW_TIMEOUT_ENG2 | `RWIVF` | NOT_PENDING=0, PENDING=1, RESET=1 |
-| | | | (i):(i) | CTXSW_TIMEOUT_ENG(i) | `` | _SIZE_1=3, NOT_PENDING=0, PENDING=1, RESET=1 |
-| | | | ((i)+1):((i)+1) | CTXSW_TIMEOUT_GRCE(i) | `` | _SIZE_1=2, NOT_PENDING=0, PENDING=1, RESET=1 |
+| | | | (i):(i) | CTXSW_TIMEOUT_ENG(i) |  | _SIZE_1=3, NOT_PENDING=0, PENDING=1, RESET=1 |
+| | | | ((i)+1):((i)+1) | CTXSW_TIMEOUT_GRCE(i) |  | _SIZE_1=2, NOT_PENDING=0, PENDING=1, RESET=1 |
 | | | | 4 | RUNLIST_IDLE | `RWIVF` | NOT_PENDING=0, PENDING=1, RESET=1 |
 | | | | 5 | RUNLIST_AND_ENG_IDLE | `RWXVF` | NOT_PENDING=0, PENDING=1, RESET=1 |
 | | | | 6 | RUNLIST_ACQUIRE | `RWXVF` | NOT_PENDING=0, PENDING=1, RESET=1 |
@@ -147,20 +156,20 @@ doorbell/usermode area. Source: `ampere/ga100/dev_runlist.h`.
 | | | | 17 | PBDMA1_INTR_TREE_0 | `R-XVF` | NOT_PENDING=0, PENDING=1 |
 | | | | 18 | PBDMA0_INTR_TREE_1 | `R-XVF` | NOT_PENDING=0, PENDING=1 |
 | | | | 19 | PBDMA1_INTR_TREE_1 | `R-XVF` | NOT_PENDING=0, PENDING=1 |
-| | | | (i,j)(16+(i)+(j)*2):(16+(i)+(j)*2) | PBDMAi_INTR_TREE_j | `` | _SIZE_1=2, _SIZE_2=2, NOT_PENDING=0, PENDING=1 |
+| | | | (i,j)(16+(i)+(j)*2):(16+(i)+(j)*2) | PBDMAi_INTR_TREE_j |  | _SIZE_1=2, _SIZE_2=2, NOT_PENDING=0, PENDING=1 |
 | | | | 9 | RUNLIST_PREEMPT_COMPLETE | `RWIVF` | NOT_PENDING=0, PENDING=1, RESET=1 |
-| | | | 9 | RUNLIST_EVENT | `` |  |
+| | | | 9 | RUNLIST_EVENT |  |  |
 | | | | | MASK_SET | `RW-4R` | constant 0x110 |
 | | | | 8 | MASK_SET_TSG_PREEMPT_COMPLETE | `RWIVF` | DISABLED=0, ENABLED=1 |
 | | | | | MASK_CLEAR | `RW-4R` | constant 0x118 |
 | | | | 8 | MASK_CLEAR_TSG_PREEMPT_COMPLETE | `RWIVF` | DISABLED=0, ENABLED=1 |
 | 0x120 + 0x8*i | NV_RUNLIST_INTR_0_EN_SET_TREE(i) | `RW-4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 2 |
+| | | | | _SIZE_1 |  | constant 2 |
 | | | | 0 | CTXSW_TIMEOUT_ENG0 | `RWIVF` | DISABLED=0, ENABLED=1 |
 | | | | 1 | CTXSW_TIMEOUT_ENG1 | `RWIVF` | DISABLED=0, ENABLED=1 |
 | | | | 2 | CTXSW_TIMEOUT_ENG2 | `RWIVF` | DISABLED=0, ENABLED=1 |
-| | | | (i):(i) | CTXSW_TIMEOUT_ENG(i) | `` | _SIZE_1=3, DISABLED=0, ENABLED=1 |
-| | | | ((i)+1):((i)+1) | CTXSW_TIMEOUT_GRCE(i) | `` | _SIZE_1=2, DISABLED=0, ENABLED=1 |
+| | | | (i):(i) | CTXSW_TIMEOUT_ENG(i) |  | _SIZE_1=3, DISABLED=0, ENABLED=1 |
+| | | | ((i)+1):((i)+1) | CTXSW_TIMEOUT_GRCE(i) |  | _SIZE_1=2, DISABLED=0, ENABLED=1 |
 | | | | 4 | RUNLIST_IDLE | `RWIVF` | DISABLED=0, ENABLED=1 |
 | | | | 5 | RUNLIST_AND_ENG_IDLE | `RWIVF` | DISABLED=0, ENABLED=1 |
 | | | | 6 | RUNLIST_ACQUIRE | `RWIVF` | DISABLED=0, ENABLED=1 |
@@ -172,14 +181,14 @@ doorbell/usermode area. Source: `ampere/ga100/dev_runlist.h`.
 | | | | 17 | PBDMA1_INTR_TREE_0 | `RWIVF` | DISABLED=0, ENABLED=1 |
 | | | | 18 | PBDMA0_INTR_TREE_1 | `RWIVF` | DISABLED=0, ENABLED=1 |
 | | | | 19 | PBDMA1_INTR_TREE_1 | `RWIVF` | DISABLED=0, ENABLED=1 |
-| | | | (i,j)(16+(i)+(j)*2):(16+(i)+(j)*2) | PBDMAi_INTR_TREE_j | `` | _SIZE_1=2, _SIZE_2=2, DISABLED=0, ENABLED=1 |
+| | | | (i,j)(16+(i)+(j)*2):(16+(i)+(j)*2) | PBDMAi_INTR_TREE_j |  | _SIZE_1=2, _SIZE_2=2, DISABLED=0, ENABLED=1 |
 | 0x140 + 0x8*i | NV_RUNLIST_INTR_0_EN_CLEAR_TREE(i) | `RW-4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 2 |
+| | | | | _SIZE_1 |  | constant 2 |
 | | | | 0 | CTXSW_TIMEOUT_ENG0 | `RWIVF` | DISABLED=0, ENABLED=1 |
 | | | | 1 | CTXSW_TIMEOUT_ENG1 | `RWIVF` | DISABLED=0, ENABLED=1 |
 | | | | 2 | CTXSW_TIMEOUT_ENG2 | `RWIVF` | DISABLED=0, ENABLED=1 |
-| | | | (i):(i) | CTXSW_TIMEOUT_ENG(i) | `` | _SIZE_1=3, DISABLED=0, ENABLED=1 |
-| | | | ((i)+1):((i)+1) | CTXSW_TIMEOUT_GRCE(i) | `` | _SIZE_1=2, DISABLED=0, ENABLED=1 |
+| | | | (i):(i) | CTXSW_TIMEOUT_ENG(i) |  | _SIZE_1=3, DISABLED=0, ENABLED=1 |
+| | | | ((i)+1):((i)+1) | CTXSW_TIMEOUT_GRCE(i) |  | _SIZE_1=2, DISABLED=0, ENABLED=1 |
 | | | | 4 | RUNLIST_IDLE | `RWIVF` | DISABLED=0, ENABLED=1 |
 | | | | 5 | RUNLIST_AND_ENG_IDLE | `RWIVF` | DISABLED=0, ENABLED=1 |
 | | | | 6 | RUNLIST_ACQUIRE | `RWIVF` | DISABLED=0, ENABLED=1 |
@@ -191,9 +200,9 @@ doorbell/usermode area. Source: `ampere/ga100/dev_runlist.h`.
 | | | | 17 | PBDMA1_INTR_TREE_0 | `RWIVF` | DISABLED=0, ENABLED=1 |
 | | | | 18 | PBDMA0_INTR_TREE_1 | `RWIVF` | DISABLED=0, ENABLED=1 |
 | | | | 19 | PBDMA1_INTR_TREE_1 | `RWIVF` | DISABLED=0, ENABLED=1 |
-| | | | (i,j)(16+(i)+(j)*2):(16+(i)+(j)*2) | PBDMAi_INTR_TREE_j | `` | _SIZE_1=2, _SIZE_2=2, DISABLED=0, ENABLED=1 |
+| | | | (i,j)(16+(i)+(j)*2):(16+(i)+(j)*2) | PBDMAi_INTR_TREE_j |  | _SIZE_1=2, _SIZE_2=2, DISABLED=0, ENABLED=1 |
 | 0x224 + 0x40*i | NV_RUNLIST_ENGINE_CTXSW_TIMEOUT_INFO(i) | `R--4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 3 |
+| | | | | _SIZE_1 |  | constant 3 |
 | | | | 13:0 | PREV_TSGID | `R-IUF` | DEFAULT=0 |
 | | | | 15:14 | CTXSW_STATE | `R-IUF` | LOAD=1, SAVE=2, SWITCH=3 |
 | | | | 29:16 | NEXT_TSGID | `R-IUF` | DEFAULT=0 |
@@ -211,26 +220,26 @@ doorbell/usermode area. Source: `ampere/ga100/dev_runlist.h`.
 | 0x174 | NV_RUNLIST_INTR_BAD_TSG | `R--4R` | | | | |
 | | | | 3:0 | CODE | `R-IVF` | NO_ERROR=0, ZERO_LENGTH_TSG=1, MAX_LENGTH_EXCEEDED=2, RUNLIST_OVERFLOW=3, EXPECTED_A_CHID_ENTRY=4, EXPECTED_A_TSG_HEADER=5, INVALID_RUNQUEUE=6 |
 | 0x220 + 0x40*i | NV_RUNLIST_ENGINE_CTXSW_TIMEOUT_CONFIG(i) | `RW-4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 3 |
+| | | | | _SIZE_1 |  | constant 3 |
 | | | | 30:0 | PERIOD | `RWIVF` | INIT=0x3fffff, MAX=0x7fffffff |
 | | | | 31 | DETECTION | `RWIVF` | DISABLED=0, ENABLED=1 |
 | 0x50 | NV_RUNLIST_BLKCG | `RW-4R` | | | | |
 | | | | 5:0 | IDLE_CG_DLY_CNT | `RWIVF` | INIT=0, _PROD=2 |
 | | | | 6 | IDLE_CG_EN | `RWIVF` | ENABLED=1, DISABLED=0, _PROD=1 |
-| | | | 7 | STATE_CG_EN | `` | ENABLED=1, DISABLED=0, _PROD=0 |
-| | | | 13:8 | STALL_CG_DLY_CNT | `` | INIT=0, _PROD=2 |
+| | | | 7 | STATE_CG_EN |  | ENABLED=1, DISABLED=0, _PROD=0 |
+| | | | 13:8 | STALL_CG_DLY_CNT |  | INIT=0, _PROD=2 |
 | | | | 14 | STALL_CG_EN | `RWIVF` | ENABLED=1, DISABLED=0, _PROD=1 |
-| | | | 15 | QUIESCENT_CG_EN | `` | ENABLED=1, DISABLED=0, _PROD=1 |
+| | | | 15 | QUIESCENT_CG_EN |  | ENABLED=1, DISABLED=0, _PROD=1 |
 | | | | 19:16 | WAKEUP_DLY_CNT | `RWIVF` | INIT=0, _PROD=0 |
-| | | | 23:20 | THROT_CLK_CNT | `` | INIT=0xf, FULLSPEED=0xf, _PROD=0 |
-| | | | 27:24 | DI_DT_SKEW_VAL | `` | INIT=0, _PROD=0 |
-| | | | 28 | THROT_CLK_EN | `` | ENABLED=1, DISABLED=0, _PROD=0 |
-| | | | 29 | THROT_CLK_SW_OVER | `` | EN=1, DIS=0, _PROD=0 |
-| | | | 30 | PAUSE_CG_EN | `` | ENABLED=1, DISABLED=0, _PROD=0 |
-| | | | 31 | HALT_CG_EN | `` | ENABLED=1, DISABLED=0, _PROD=0 |
+| | | | 23:20 | THROT_CLK_CNT |  | INIT=0xf, FULLSPEED=0xf, _PROD=0 |
+| | | | 27:24 | DI_DT_SKEW_VAL |  | INIT=0, _PROD=0 |
+| | | | 28 | THROT_CLK_EN |  | ENABLED=1, DISABLED=0, _PROD=0 |
+| | | | 29 | THROT_CLK_SW_OVER |  | EN=1, DIS=0, _PROD=0 |
+| | | | 30 | PAUSE_CG_EN |  | ENABLED=1, DISABLED=0, _PROD=0 |
+| | | | 31 | HALT_CG_EN |  | ENABLED=1, DISABLED=0, _PROD=0 |
 | 0x54 | NV_RUNLIST_BLKCG1 | `RW-4R` | | | | |
 | | | | 0 | MONITOR_CG_EN | `RWIVF` | ENABLED=1, DISABLED=0 |
-| | | | 16:1 | SLCG | `` | ENABLED=0, DISABLED=0xffff, _PROD=1 |
+| | | | 16:1 | SLCG |  | ENABLED=0, DISABLED=0xffff, _PROD=1 |
 | | | | 1 | SLCG_RLP | `RWIVF` | ENABLED=0, DISABLED=1, _PROD=1 |
 | | | | 3 | SLCG_EVH | `RWIVF` | ENABLED=0, DISABLED=1, _PROD=0 |
 | | | | 7 | SLCG_EISM | `RWIVF` | ENABLED=0, DISABLED=1, _PROD=0 |
@@ -244,48 +253,48 @@ doorbell/usermode area. Source: `ampere/ga100/dev_runlist.h`.
 | 0x5c | NV_RUNLIST_SLCG_MISC | `RW-4R` | | | | |
 | | | | 3:0 | EXTRA_BUSY_CLKS | `RWIVF` | ZERO=0 |
 | 0x90 | NV_RUNLIST_INTERNAL_DOORBELL | `-W-4R` | | | | |
-| | | | 11:0 | CHID | `` |  |
+| | | | 11:0 | CHID |  |  |
 | | | | 10:0 | CHID_HW | `-WXUF` |  |
 | | | | 21:16 | GFID | `-WXUF` |  |
 | 0x94 | NV_RUNLIST_SCHED_DISABLE | `RW-4R` | | | | |
 | | | | 0 | RUNLIST | `RWIVF` | ENABLED=0, DISABLED=1, FALSE=0, TRUE=1 |
 | 0x98 | NV_RUNLIST_PREEMPT | `RW-4R` | | | | |
-| | | | 11:0 | ID | `` |  |
+| | | | 11:0 | ID |  |  |
 | | | | 10:0 | ID_HW | `RWIUF` | NULL=0 |
 | | | | 20 | TSG_PREEMPT_PENDING | `R-IVF` | FALSE=0, TRUE=1 |
 | | | | 21 | RUNLIST_PREEMPT_PENDING | `R-IVF` | FALSE=0, TRUE=1 |
 | | | | 25:24 | TYPE | `RWIVF` | RUNLIST=0, TSG=1 |
 | 0x200 + 0x40*i | NV_RUNLIST_ENGINE_STATUS0(i) | `R--4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 3 |
-| | | | 11:0 | TSGID | `` |  |
+| | | | | _SIZE_1 |  | constant 3 |
+| | | | 11:0 | TSGID |  |  |
 | | | | 10:0 | TSGID_HW | `R-XUF` |  |
 | | | | 15:13 | CTX_STATUS | `R-IVF` | INVALID=0, VALID=1, CTXSW_SAVE=5, CTXSW_LOAD=6, CTXSW_SWITCH=7 |
-| | | | 13 | CTX | `` | INVALID=0, VALID=1 |
-| | | | 14 | CTXLOAD | `` | NOT_IN_PROGRESS=0, IN_PROGRESS=1 |
-| | | | 15 | CTXSW | `` | NOT_IN_PROGRESS=0, IN_PROGRESS=1 |
-| | | | 27:16 | NEXT_TSGID | `` |  |
+| | | | 13 | CTX |  | INVALID=0, VALID=1 |
+| | | | 14 | CTXLOAD |  | NOT_IN_PROGRESS=0, IN_PROGRESS=1 |
+| | | | 15 | CTXSW |  | NOT_IN_PROGRESS=0, IN_PROGRESS=1 |
+| | | | 27:16 | NEXT_TSGID |  |  |
 | | | | 26:16 | NEXT_TSGID_HW | `R-XUF` |  |
 | | | | 29 | ENG_RELOAD | `R-IVF` | FALSE=0, TRUE=1 |
 | | | | 30 | FAULTED | `R-IVF` | FALSE=0, TRUE=1 |
 | | | | 31 | ENGINE | `R-IVF` | IDLE=0, BUSY=1 |
 | 0x204 + 0x40*i | NV_RUNLIST_ENGINE_STATUS1(i) | `R--4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 3 |
+| | | | | _SIZE_1 |  | constant 3 |
 | | | | 5:0 | GFID | `R-XVF` |  |
 | | | | 13:8 | NEXT_GFID | `R-XVF` |  |
 | | | | 20:16 | INTR_ID | `R-XVF` |  |
 | | | | 30 | GFID_VALID | `R-IVF` | FALSE=0, TRUE=1 |
 | | | | 31 | NEXT_GFID_VALID | `R-IVF` | FALSE=0, TRUE=1 |
 | (i,j)    (0x208+(i)*64+(j)*4) | NV_RUNLIST_ENGINE_STATUS_CHANNEL | `R--4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 3 |
-| | | | | _SIZE_2 | `` | constant 2 |
-| | | | 11:0 | CHID | `` |  |
+| | | | | _SIZE_1 |  | constant 3 |
+| | | | | _SIZE_2 |  | constant 2 |
+| | | | 11:0 | CHID |  |  |
 | | | | 10:0 | CHID_HW | `R-XUF` |  |
 | | | | 15 | VALID | `R-IVF` | FALSE=0, TRUE=1 |
-| | | | 27:16 | NEXT_CHID | `` |  |
+| | | | 27:16 | NEXT_CHID |  |  |
 | | | | 26:16 | NEXT_CHID_HW | `R-XUF` |  |
 | | | | 31 | NEXT_VALID | `R-IVF` | FALSE=0, TRUE=1 |
 | 0x228 + 0x40*i | NV_RUNLIST_ENGINE_STATUS_DEBUG(i) | `R--4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 3 |
+| | | | | _SIZE_1 |  | constant 3 |
 | | | | 0 | IF_EN | `R-IVF` | DISABLED=0, ENABLED=1 |
 | | | | 8 | PIPE0_NO_CREDITS | `R-IVF` | FALSE=0, TRUE=1 |
 | | | | 12 | PIPE0_WFI | `R-IVF` | FALSE=0, TRUE=1 |
@@ -293,20 +302,20 @@ doorbell/usermode area. Source: `ampere/ga100/dev_runlist.h`.
 | | | | 20 | PIPE1_WFI | `R-IVF` | FALSE=0, TRUE=1 |
 | | | | 29:24 | ENGINE_ID | `R-XUF` |  |
 | 0x210 + 0x40*i | NV_RUNLIST_ENGINE_STATUS_INST(i) | `R--4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 3 |
+| | | | | _SIZE_1 |  | constant 3 |
 | | | | 1:0 | TARGET | `R-XUF` | VID_MEM=0, SYS_MEM_COHERENT=2, SYS_MEM_NONCOHERENT=3 |
 | | | | 11 | VALID | `R-IVF` | FALSE=0, TRUE=1 |
 | | | | 31:12 | PTR_LO | `R-XUF` |  |
 | 0x214 + 0x40*i | NV_RUNLIST_ENGINE_STATUS_INST_HI(i) | `R--4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 3 |
+| | | | | _SIZE_1 |  | constant 3 |
 | | | | 31:0 | PTR_HI | `R-XUF` | ZERO=0 |
 | 0x218 + 0x40*i | NV_RUNLIST_ENGINE_STATUS_NEXT_INST(i) | `R--4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 3 |
+| | | | | _SIZE_1 |  | constant 3 |
 | | | | 1:0 | TARGET | `R-XUF` | VID_MEM=0, SYS_MEM_COHERENT=2, SYS_MEM_NONCOHERENT=3 |
 | | | | 11 | VALID | `R-IVF` | FALSE=0, TRUE=1 |
 | | | | 31:12 | PTR_LO | `R-XUF` |  |
 | 0x21c + 0x40*i | NV_RUNLIST_ENGINE_STATUS_NEXT_INST_HI(i) | `R--4A` | | | | |
-| | | | | _SIZE_1 | `` | constant 3 |
+| | | | | _SIZE_1 |  | constant 3 |
 | | | | 31:0 | PTR_HI | `R-XUF` | ZERO=0 |
 
 #### ga100 NV_CHRAM_CHANNEL_STATUS
@@ -338,22 +347,22 @@ of a fault entry, interpreted by the hub bit. Fault types and access types follo
 
 | Offset | Register / structure | Access | Bits | Field | Access | Values |
 |---|---|---|---|---|---|---|
-| (field) | NV_PFAULT_FAULT_TYPE | `` | | | | |
-| | | | 4:0 |  | `` | [16 values](#tu102-nv_pfault_fault_type_) |
-| (field) | NV_PFAULT_CLIENT | `` | | | | |
-| | | | 14:8 |  | `` | [160 values](#tu102-nv_pfault_client_) |
-| (field) | NV_PFAULT_ACCESS_TYPE | `` | | | | |
-| | | | 19:16 |  | `` | [14 values](#tu102-nv_pfault_access_type_) |
-| (field) | NV_PFAULT_MMU_CLIENT_TYPE | `` | | | | |
-| | | | 20 |  | `` | GPC=0, HUB=1 |
-| (field) | NV_PFAULT_GPC_ID | `` | | | | |
-| | | | 28:24 |  | `` |  |
-| (field) | NV_PFAULT_PROTECTED_MODE | `` | | | | |
-| | | | 29 |  | `` |  |
-| (field) | NV_PFAULT_REPLAYABLE_FAULT_EN | `` | | | | |
-| | | | 30 |  | `` |  |
-| (field) | NV_PFAULT_VALID | `` | | | | |
-| | | | 31 |  | `` |  |
+| (field) | NV_PFAULT_FAULT_TYPE |  | | | | |
+| | | | 4:0 |  |  | [16 values](#tu102-nv_pfault_fault_type_) |
+| (field) | NV_PFAULT_CLIENT |  | | | | |
+| | | | 14:8 |  |  | [160 values](#tu102-nv_pfault_client_) |
+| (field) | NV_PFAULT_ACCESS_TYPE |  | | | | |
+| | | | 19:16 |  |  | [14 values](#tu102-nv_pfault_access_type_) |
+| (field) | NV_PFAULT_MMU_CLIENT_TYPE |  | | | | |
+| | | | 20 |  |  | GPC=0, HUB=1 |
+| (field) | NV_PFAULT_GPC_ID |  | | | | |
+| | | | 28:24 |  |  |  |
+| (field) | NV_PFAULT_PROTECTED_MODE |  | | | | |
+| | | | 29 |  |  |  |
+| (field) | NV_PFAULT_REPLAYABLE_FAULT_EN |  | | | | |
+| | | | 30 |  |  |  |
+| (field) | NV_PFAULT_VALID |  | | | | |
+| | | | 31 |  |  |  |
 
 #### tu102 NV_PFAULT_FAULT_TYPE_
 
@@ -745,208 +754,208 @@ GA100 renumbers part of these lists; use the table of the chip being driven.
 | Offset | Register / structure | Access | Bits | Field | Access | Values |
 |---|---|---|---|---|---|---|
 | (structure) | NV_PFAULT | `----G` | | | | |
-| | | | | MMU_ENG_ID_GRAPHICS | `` | constant 0x40 |
-| | | | | MMU_ENG_ID_DISPLAY | `` | constant 1 |
-| | | | | MMU_ENG_ID_GSP | `` | constant 2 |
-| | | | | MMU_ENG_ID_IFB | `` | constant 9 |
-| | | | | MMU_ENG_ID_FLA | `` | constant 4 |
-| | | | | MMU_ENG_ID_BAR1 | `` | constant 0x80 |
-| | | | | MMU_ENG_ID_BAR2 | `` | constant 0xc0 |
-| | | | | MMU_ENG_ID_SEC | `` | constant 0xe |
-| | | | | MMU_ENG_ID_PERF | `` | constant 8 |
-| | | | | MMU_ENG_ID_NVDEC | `` | constant 0x19 |
-| | | | | MMU_ENG_ID_NVDEC0 | `` | constant 0x19 |
-| | | | | MMU_ENG_ID_NVDEC1 | `` | constant 0x1a |
-| | | | | MMU_ENG_ID_NVDEC2 | `` | constant 0x1b |
-| | | | | MMU_ENG_ID_NVDEC3 | `` | constant 0x1c |
-| | | | | MMU_ENG_ID_NVDEC4 | `` | constant 0x1d |
-| | | | | MMU_ENG_ID_NVJPG0 | `` | constant 0x1e |
-| | | | | MMU_ENG_ID_GRCOPY | `` | constant 0xf |
-| | | | | MMU_ENG_ID_CE0 | `` | constant 0xf |
-| | | | | MMU_ENG_ID_CE1 | `` | constant 0x10 |
-| | | | | MMU_ENG_ID_CE2 | `` | constant 0x11 |
-| | | | | MMU_ENG_ID_CE3 | `` | constant 0x12 |
-| | | | | MMU_ENG_ID_CE4 | `` | constant 0x13 |
-| | | | | MMU_ENG_ID_CE5 | `` | constant 0x14 |
-| | | | | MMU_ENG_ID_CE6 | `` | constant 0x15 |
-| | | | | MMU_ENG_ID_CE7 | `` | constant 0x16 |
-| | | | | MMU_ENG_ID_CE8 | `` | constant 0x17 |
-| | | | | MMU_ENG_ID_CE9 | `` | constant 0x18 |
-| | | | | MMU_ENG_ID_PWR_PMU | `` | constant 6 |
-| | | | | MMU_ENG_ID_PTP | `` | constant 3 |
-| | | | | MMU_ENG_ID_NVENC0 | `` | constant 0xb |
-| | | | | MMU_ENG_ID_NVENC1 | `` | constant 0xc |
-| | | | | MMU_ENG_ID_NVENC2 | `` | constant 0xd |
-| | | | | MMU_ENG_ID_OFA0 | `` | constant 0xa |
-| | | | | MMU_ENG_ID_PHYSICAL | `` | constant 0x1f |
-| | | | | MMU_ENG_ID_HOST0 | `` | constant 0x20 |
-| | | | | MMU_ENG_ID_HOST1 | `` | constant 0x21 |
-| | | | | MMU_ENG_ID_HOST2 | `` | constant 0x22 |
-| | | | | MMU_ENG_ID_HOST3 | `` | constant 0x23 |
-| | | | | MMU_ENG_ID_HOST4 | `` | constant 0x24 |
-| | | | | MMU_ENG_ID_HOST5 | `` | constant 0x25 |
-| | | | | MMU_ENG_ID_HOST6 | `` | constant 0x26 |
-| | | | | MMU_ENG_ID_HOST7 | `` | constant 0x27 |
-| | | | | MMU_ENG_ID_HOST8 | `` | constant 0x28 |
-| | | | | MMU_ENG_ID_HOST9 | `` | constant 0x29 |
-| | | | | MMU_ENG_ID_HOST10 | `` | constant 0x2a |
-| | | | | MMU_ENG_ID_HOST11 | `` | constant 0x2b |
-| | | | | MMU_ENG_ID_HOST12 | `` | constant 0x2c |
-| | | | | MMU_ENG_ID_HOST13 | `` | constant 0x2d |
-| | | | | MMU_ENG_ID_HOST14 | `` | constant 0x2e |
-| | | | | MMU_ENG_ID_HOST15 | `` | constant 0x2f |
-| | | | | MMU_ENG_ID_HOST16 | `` | constant 0x30 |
-| | | | | MMU_ENG_ID_HOST17 | `` | constant 0x31 |
-| | | | | MMU_ENG_ID_HOST18 | `` | constant 0x32 |
-| | | | | MMU_ENG_ID_HOST19 | `` | constant 0x33 |
-| | | | | MMU_ENG_ID_HOST20 | `` | constant 0x34 |
-| | | | | MMU_ENG_ID_HOST21 | `` | constant 0x35 |
-| | | | | MMU_ENG_ID_HOST22 | `` | constant 0x36 |
-| | | | | MMU_ENG_ID_HOST23 | `` | constant 0x37 |
-| | | | | MMU_ENG_ID_HOST24 | `` | constant 0x38 |
-| | | | | MMU_ENG_ID_HOST25 | `` | constant 0x39 |
-| | | | | MMU_ENG_ID_HOST26 | `` | constant 0x3a |
-| | | | | MMU_ENG_ID_HOST27 | `` | constant 0x3b |
-| | | | | MMU_ENG_ID_HOST28 | `` | constant 0x3c |
-| | | | | MMU_ENG_ID_HOST29 | `` | constant 0x3d |
-| | | | | MMU_ENG_ID_HOST30 | `` | constant 0x3e |
-| | | | | MMU_ENG_ID_HOST31 | `` | constant 0x3f |
-| | | | | MMU_ENG_ID_BAR1_FN0 | `` | constant 0x80 |
-| | | | | MMU_ENG_ID_BAR1_FN1 | `` | constant 0x81 |
-| | | | | MMU_ENG_ID_BAR1_FN2 | `` | constant 0x82 |
-| | | | | MMU_ENG_ID_BAR1_FN3 | `` | constant 0x83 |
-| | | | | MMU_ENG_ID_BAR1_FN4 | `` | constant 0x84 |
-| | | | | MMU_ENG_ID_BAR1_FN5 | `` | constant 0x85 |
-| | | | | MMU_ENG_ID_BAR1_FN6 | `` | constant 0x86 |
-| | | | | MMU_ENG_ID_BAR1_FN7 | `` | constant 0x87 |
-| | | | | MMU_ENG_ID_BAR1_FN8 | `` | constant 0x88 |
-| | | | | MMU_ENG_ID_BAR1_FN9 | `` | constant 0x89 |
-| | | | | MMU_ENG_ID_BAR1_FN10 | `` | constant 0x8a |
-| | | | | MMU_ENG_ID_BAR1_FN11 | `` | constant 0x8b |
-| | | | | MMU_ENG_ID_BAR1_FN12 | `` | constant 0x8c |
-| | | | | MMU_ENG_ID_BAR1_FN13 | `` | constant 0x8d |
-| | | | | MMU_ENG_ID_BAR1_FN14 | `` | constant 0x8e |
-| | | | | MMU_ENG_ID_BAR1_FN15 | `` | constant 0x8f |
-| | | | | MMU_ENG_ID_BAR1_FN16 | `` | constant 0x90 |
-| | | | | MMU_ENG_ID_BAR1_FN17 | `` | constant 0x91 |
-| | | | | MMU_ENG_ID_BAR1_FN18 | `` | constant 0x92 |
-| | | | | MMU_ENG_ID_BAR1_FN19 | `` | constant 0x93 |
-| | | | | MMU_ENG_ID_BAR1_FN20 | `` | constant 0x94 |
-| | | | | MMU_ENG_ID_BAR1_FN21 | `` | constant 0x95 |
-| | | | | MMU_ENG_ID_BAR1_FN22 | `` | constant 0x96 |
-| | | | | MMU_ENG_ID_BAR1_FN23 | `` | constant 0x97 |
-| | | | | MMU_ENG_ID_BAR1_FN24 | `` | constant 0x98 |
-| | | | | MMU_ENG_ID_BAR1_FN25 | `` | constant 0x99 |
-| | | | | MMU_ENG_ID_BAR1_FN26 | `` | constant 0x9a |
-| | | | | MMU_ENG_ID_BAR1_FN27 | `` | constant 0x9b |
-| | | | | MMU_ENG_ID_BAR1_FN28 | `` | constant 0x9c |
-| | | | | MMU_ENG_ID_BAR1_FN29 | `` | constant 0x9d |
-| | | | | MMU_ENG_ID_BAR1_FN30 | `` | constant 0x9e |
-| | | | | MMU_ENG_ID_BAR1_FN31 | `` | constant 0x9f |
-| | | | | MMU_ENG_ID_BAR1_FN32 | `` | constant 0xa0 |
-| | | | | MMU_ENG_ID_BAR1_FN33 | `` | constant 0xa1 |
-| | | | | MMU_ENG_ID_BAR1_FN34 | `` | constant 0xa2 |
-| | | | | MMU_ENG_ID_BAR1_FN35 | `` | constant 0xa3 |
-| | | | | MMU_ENG_ID_BAR1_FN36 | `` | constant 0xa4 |
-| | | | | MMU_ENG_ID_BAR1_FN37 | `` | constant 0xa5 |
-| | | | | MMU_ENG_ID_BAR1_FN38 | `` | constant 0xa6 |
-| | | | | MMU_ENG_ID_BAR1_FN39 | `` | constant 0xa7 |
-| | | | | MMU_ENG_ID_BAR1_FN40 | `` | constant 0xa8 |
-| | | | | MMU_ENG_ID_BAR1_FN41 | `` | constant 0xa9 |
-| | | | | MMU_ENG_ID_BAR1_FN42 | `` | constant 0xaa |
-| | | | | MMU_ENG_ID_BAR1_FN43 | `` | constant 0xab |
-| | | | | MMU_ENG_ID_BAR1_FN44 | `` | constant 0xac |
-| | | | | MMU_ENG_ID_BAR1_FN45 | `` | constant 0xad |
-| | | | | MMU_ENG_ID_BAR1_FN46 | `` | constant 0xae |
-| | | | | MMU_ENG_ID_BAR1_FN47 | `` | constant 0xaf |
-| | | | | MMU_ENG_ID_BAR1_FN48 | `` | constant 0xb0 |
-| | | | | MMU_ENG_ID_BAR1_FN49 | `` | constant 0xb1 |
-| | | | | MMU_ENG_ID_BAR1_FN50 | `` | constant 0xb2 |
-| | | | | MMU_ENG_ID_BAR1_FN51 | `` | constant 0xb3 |
-| | | | | MMU_ENG_ID_BAR1_FN52 | `` | constant 0xb4 |
-| | | | | MMU_ENG_ID_BAR1_FN53 | `` | constant 0xb5 |
-| | | | | MMU_ENG_ID_BAR1_FN54 | `` | constant 0xb6 |
-| | | | | MMU_ENG_ID_BAR1_FN55 | `` | constant 0xb7 |
-| | | | | MMU_ENG_ID_BAR1_FN56 | `` | constant 0xb8 |
-| | | | | MMU_ENG_ID_BAR1_FN57 | `` | constant 0xb9 |
-| | | | | MMU_ENG_ID_BAR1_FN58 | `` | constant 0xba |
-| | | | | MMU_ENG_ID_BAR1_FN59 | `` | constant 0xbb |
-| | | | | MMU_ENG_ID_BAR1_FN60 | `` | constant 0xbc |
-| | | | | MMU_ENG_ID_BAR1_FN61 | `` | constant 0xbd |
-| | | | | MMU_ENG_ID_BAR1_FN62 | `` | constant 0xbe |
-| | | | | MMU_ENG_ID_BAR1_FN63 | `` | constant 0xbf |
-| | | | | MMU_ENG_ID_BAR2_FN0 | `` | constant 0xc0 |
-| | | | | MMU_ENG_ID_BAR2_FN1 | `` | constant 0xc1 |
-| | | | | MMU_ENG_ID_BAR2_FN2 | `` | constant 0xc2 |
-| | | | | MMU_ENG_ID_BAR2_FN3 | `` | constant 0xc3 |
-| | | | | MMU_ENG_ID_BAR2_FN4 | `` | constant 0xc4 |
-| | | | | MMU_ENG_ID_BAR2_FN5 | `` | constant 0xc5 |
-| | | | | MMU_ENG_ID_BAR2_FN6 | `` | constant 0xc6 |
-| | | | | MMU_ENG_ID_BAR2_FN7 | `` | constant 0xc7 |
-| | | | | MMU_ENG_ID_BAR2_FN8 | `` | constant 0xc8 |
-| | | | | MMU_ENG_ID_BAR2_FN9 | `` | constant 0xc9 |
-| | | | | MMU_ENG_ID_BAR2_FN10 | `` | constant 0xca |
-| | | | | MMU_ENG_ID_BAR2_FN11 | `` | constant 0xcb |
-| | | | | MMU_ENG_ID_BAR2_FN12 | `` | constant 0xcc |
-| | | | | MMU_ENG_ID_BAR2_FN13 | `` | constant 0xcd |
-| | | | | MMU_ENG_ID_BAR2_FN14 | `` | constant 0xce |
-| | | | | MMU_ENG_ID_BAR2_FN15 | `` | constant 0xcf |
-| | | | | MMU_ENG_ID_BAR2_FN16 | `` | constant 0xd0 |
-| | | | | MMU_ENG_ID_BAR2_FN17 | `` | constant 0xd1 |
-| | | | | MMU_ENG_ID_BAR2_FN18 | `` | constant 0xd2 |
-| | | | | MMU_ENG_ID_BAR2_FN19 | `` | constant 0xd3 |
-| | | | | MMU_ENG_ID_BAR2_FN20 | `` | constant 0xd4 |
-| | | | | MMU_ENG_ID_BAR2_FN21 | `` | constant 0xd5 |
-| | | | | MMU_ENG_ID_BAR2_FN22 | `` | constant 0xd6 |
-| | | | | MMU_ENG_ID_BAR2_FN23 | `` | constant 0xd7 |
-| | | | | MMU_ENG_ID_BAR2_FN24 | `` | constant 0xd8 |
-| | | | | MMU_ENG_ID_BAR2_FN25 | `` | constant 0xd9 |
-| | | | | MMU_ENG_ID_BAR2_FN26 | `` | constant 0xda |
-| | | | | MMU_ENG_ID_BAR2_FN27 | `` | constant 0xdb |
-| | | | | MMU_ENG_ID_BAR2_FN28 | `` | constant 0xdc |
-| | | | | MMU_ENG_ID_BAR2_FN29 | `` | constant 0xdd |
-| | | | | MMU_ENG_ID_BAR2_FN30 | `` | constant 0xde |
-| | | | | MMU_ENG_ID_BAR2_FN31 | `` | constant 0xdf |
-| | | | | MMU_ENG_ID_BAR2_FN32 | `` | constant 0xe0 |
-| | | | | MMU_ENG_ID_BAR2_FN33 | `` | constant 0xe1 |
-| | | | | MMU_ENG_ID_BAR2_FN34 | `` | constant 0xe2 |
-| | | | | MMU_ENG_ID_BAR2_FN35 | `` | constant 0xe3 |
-| | | | | MMU_ENG_ID_BAR2_FN36 | `` | constant 0xe4 |
-| | | | | MMU_ENG_ID_BAR2_FN37 | `` | constant 0xe5 |
-| | | | | MMU_ENG_ID_BAR2_FN38 | `` | constant 0xe6 |
-| | | | | MMU_ENG_ID_BAR2_FN39 | `` | constant 0xe7 |
-| | | | | MMU_ENG_ID_BAR2_FN40 | `` | constant 0xe8 |
-| | | | | MMU_ENG_ID_BAR2_FN41 | `` | constant 0xe9 |
-| | | | | MMU_ENG_ID_BAR2_FN42 | `` | constant 0xea |
-| | | | | MMU_ENG_ID_BAR2_FN43 | `` | constant 0xeb |
-| | | | | MMU_ENG_ID_BAR2_FN44 | `` | constant 0xec |
-| | | | | MMU_ENG_ID_BAR2_FN45 | `` | constant 0xed |
-| | | | | MMU_ENG_ID_BAR2_FN46 | `` | constant 0xee |
-| | | | | MMU_ENG_ID_BAR2_FN47 | `` | constant 0xef |
-| | | | | MMU_ENG_ID_BAR2_FN48 | `` | constant 0xf0 |
-| | | | | MMU_ENG_ID_BAR2_FN49 | `` | constant 0xf1 |
-| | | | | MMU_ENG_ID_BAR2_FN50 | `` | constant 0xf2 |
-| | | | | MMU_ENG_ID_BAR2_FN51 | `` | constant 0xf3 |
-| | | | | MMU_ENG_ID_BAR2_FN52 | `` | constant 0xf4 |
-| | | | | MMU_ENG_ID_BAR2_FN53 | `` | constant 0xf5 |
-| | | | | MMU_ENG_ID_BAR2_FN54 | `` | constant 0xf6 |
-| | | | | MMU_ENG_ID_BAR2_FN55 | `` | constant 0xf7 |
-| | | | | MMU_ENG_ID_BAR2_FN56 | `` | constant 0xf8 |
-| | | | | MMU_ENG_ID_BAR2_FN57 | `` | constant 0xf9 |
-| | | | | MMU_ENG_ID_BAR2_FN58 | `` | constant 0xfa |
-| | | | | MMU_ENG_ID_BAR2_FN59 | `` | constant 0xfb |
-| | | | | MMU_ENG_ID_BAR2_FN60 | `` | constant 0xfc |
-| | | | | MMU_ENG_ID_BAR2_FN61 | `` | constant 0xfd |
-| | | | | MMU_ENG_ID_BAR2_FN62 | `` | constant 0xfe |
-| | | | | MMU_ENG_ID_BAR2_FN63 | `` | constant 0xff |
-| | | | 4:0 | FAULT_TYPE | `` | [16 values](#ga100-nv_pfault_fault_type) |
-| | | | 14:8 | CLIENT | `` | [217 values](#ga100-nv_pfault_client) |
-| | | | 19:16 | ACCESS_TYPE | `` | [14 values](#ga100-nv_pfault_access_type) |
-| | | | 20 | MMU_CLIENT_TYPE | `` | GPC=0, HUB=1 |
-| | | | 28:24 | GPC_ID | `` |  |
-| | | | 29 | PROTECTED_MODE | `` |  |
-| | | | 30 | REPLAYABLE_FAULT_EN | `` |  |
-| | | | 31 | VALID | `` |  |
+| | | | | MMU_ENG_ID_GRAPHICS |  | constant 0x40 |
+| | | | | MMU_ENG_ID_DISPLAY |  | constant 1 |
+| | | | | MMU_ENG_ID_GSP |  | constant 2 |
+| | | | | MMU_ENG_ID_IFB |  | constant 9 |
+| | | | | MMU_ENG_ID_FLA |  | constant 4 |
+| | | | | MMU_ENG_ID_BAR1 |  | constant 0x80 |
+| | | | | MMU_ENG_ID_BAR2 |  | constant 0xc0 |
+| | | | | MMU_ENG_ID_SEC |  | constant 0xe |
+| | | | | MMU_ENG_ID_PERF |  | constant 8 |
+| | | | | MMU_ENG_ID_NVDEC |  | constant 0x19 |
+| | | | | MMU_ENG_ID_NVDEC0 |  | constant 0x19 |
+| | | | | MMU_ENG_ID_NVDEC1 |  | constant 0x1a |
+| | | | | MMU_ENG_ID_NVDEC2 |  | constant 0x1b |
+| | | | | MMU_ENG_ID_NVDEC3 |  | constant 0x1c |
+| | | | | MMU_ENG_ID_NVDEC4 |  | constant 0x1d |
+| | | | | MMU_ENG_ID_NVJPG0 |  | constant 0x1e |
+| | | | | MMU_ENG_ID_GRCOPY |  | constant 0xf |
+| | | | | MMU_ENG_ID_CE0 |  | constant 0xf |
+| | | | | MMU_ENG_ID_CE1 |  | constant 0x10 |
+| | | | | MMU_ENG_ID_CE2 |  | constant 0x11 |
+| | | | | MMU_ENG_ID_CE3 |  | constant 0x12 |
+| | | | | MMU_ENG_ID_CE4 |  | constant 0x13 |
+| | | | | MMU_ENG_ID_CE5 |  | constant 0x14 |
+| | | | | MMU_ENG_ID_CE6 |  | constant 0x15 |
+| | | | | MMU_ENG_ID_CE7 |  | constant 0x16 |
+| | | | | MMU_ENG_ID_CE8 |  | constant 0x17 |
+| | | | | MMU_ENG_ID_CE9 |  | constant 0x18 |
+| | | | | MMU_ENG_ID_PWR_PMU |  | constant 6 |
+| | | | | MMU_ENG_ID_PTP |  | constant 3 |
+| | | | | MMU_ENG_ID_NVENC0 |  | constant 0xb |
+| | | | | MMU_ENG_ID_NVENC1 |  | constant 0xc |
+| | | | | MMU_ENG_ID_NVENC2 |  | constant 0xd |
+| | | | | MMU_ENG_ID_OFA0 |  | constant 0xa |
+| | | | | MMU_ENG_ID_PHYSICAL |  | constant 0x1f |
+| | | | | MMU_ENG_ID_HOST0 |  | constant 0x20 |
+| | | | | MMU_ENG_ID_HOST1 |  | constant 0x21 |
+| | | | | MMU_ENG_ID_HOST2 |  | constant 0x22 |
+| | | | | MMU_ENG_ID_HOST3 |  | constant 0x23 |
+| | | | | MMU_ENG_ID_HOST4 |  | constant 0x24 |
+| | | | | MMU_ENG_ID_HOST5 |  | constant 0x25 |
+| | | | | MMU_ENG_ID_HOST6 |  | constant 0x26 |
+| | | | | MMU_ENG_ID_HOST7 |  | constant 0x27 |
+| | | | | MMU_ENG_ID_HOST8 |  | constant 0x28 |
+| | | | | MMU_ENG_ID_HOST9 |  | constant 0x29 |
+| | | | | MMU_ENG_ID_HOST10 |  | constant 0x2a |
+| | | | | MMU_ENG_ID_HOST11 |  | constant 0x2b |
+| | | | | MMU_ENG_ID_HOST12 |  | constant 0x2c |
+| | | | | MMU_ENG_ID_HOST13 |  | constant 0x2d |
+| | | | | MMU_ENG_ID_HOST14 |  | constant 0x2e |
+| | | | | MMU_ENG_ID_HOST15 |  | constant 0x2f |
+| | | | | MMU_ENG_ID_HOST16 |  | constant 0x30 |
+| | | | | MMU_ENG_ID_HOST17 |  | constant 0x31 |
+| | | | | MMU_ENG_ID_HOST18 |  | constant 0x32 |
+| | | | | MMU_ENG_ID_HOST19 |  | constant 0x33 |
+| | | | | MMU_ENG_ID_HOST20 |  | constant 0x34 |
+| | | | | MMU_ENG_ID_HOST21 |  | constant 0x35 |
+| | | | | MMU_ENG_ID_HOST22 |  | constant 0x36 |
+| | | | | MMU_ENG_ID_HOST23 |  | constant 0x37 |
+| | | | | MMU_ENG_ID_HOST24 |  | constant 0x38 |
+| | | | | MMU_ENG_ID_HOST25 |  | constant 0x39 |
+| | | | | MMU_ENG_ID_HOST26 |  | constant 0x3a |
+| | | | | MMU_ENG_ID_HOST27 |  | constant 0x3b |
+| | | | | MMU_ENG_ID_HOST28 |  | constant 0x3c |
+| | | | | MMU_ENG_ID_HOST29 |  | constant 0x3d |
+| | | | | MMU_ENG_ID_HOST30 |  | constant 0x3e |
+| | | | | MMU_ENG_ID_HOST31 |  | constant 0x3f |
+| | | | | MMU_ENG_ID_BAR1_FN0 |  | constant 0x80 |
+| | | | | MMU_ENG_ID_BAR1_FN1 |  | constant 0x81 |
+| | | | | MMU_ENG_ID_BAR1_FN2 |  | constant 0x82 |
+| | | | | MMU_ENG_ID_BAR1_FN3 |  | constant 0x83 |
+| | | | | MMU_ENG_ID_BAR1_FN4 |  | constant 0x84 |
+| | | | | MMU_ENG_ID_BAR1_FN5 |  | constant 0x85 |
+| | | | | MMU_ENG_ID_BAR1_FN6 |  | constant 0x86 |
+| | | | | MMU_ENG_ID_BAR1_FN7 |  | constant 0x87 |
+| | | | | MMU_ENG_ID_BAR1_FN8 |  | constant 0x88 |
+| | | | | MMU_ENG_ID_BAR1_FN9 |  | constant 0x89 |
+| | | | | MMU_ENG_ID_BAR1_FN10 |  | constant 0x8a |
+| | | | | MMU_ENG_ID_BAR1_FN11 |  | constant 0x8b |
+| | | | | MMU_ENG_ID_BAR1_FN12 |  | constant 0x8c |
+| | | | | MMU_ENG_ID_BAR1_FN13 |  | constant 0x8d |
+| | | | | MMU_ENG_ID_BAR1_FN14 |  | constant 0x8e |
+| | | | | MMU_ENG_ID_BAR1_FN15 |  | constant 0x8f |
+| | | | | MMU_ENG_ID_BAR1_FN16 |  | constant 0x90 |
+| | | | | MMU_ENG_ID_BAR1_FN17 |  | constant 0x91 |
+| | | | | MMU_ENG_ID_BAR1_FN18 |  | constant 0x92 |
+| | | | | MMU_ENG_ID_BAR1_FN19 |  | constant 0x93 |
+| | | | | MMU_ENG_ID_BAR1_FN20 |  | constant 0x94 |
+| | | | | MMU_ENG_ID_BAR1_FN21 |  | constant 0x95 |
+| | | | | MMU_ENG_ID_BAR1_FN22 |  | constant 0x96 |
+| | | | | MMU_ENG_ID_BAR1_FN23 |  | constant 0x97 |
+| | | | | MMU_ENG_ID_BAR1_FN24 |  | constant 0x98 |
+| | | | | MMU_ENG_ID_BAR1_FN25 |  | constant 0x99 |
+| | | | | MMU_ENG_ID_BAR1_FN26 |  | constant 0x9a |
+| | | | | MMU_ENG_ID_BAR1_FN27 |  | constant 0x9b |
+| | | | | MMU_ENG_ID_BAR1_FN28 |  | constant 0x9c |
+| | | | | MMU_ENG_ID_BAR1_FN29 |  | constant 0x9d |
+| | | | | MMU_ENG_ID_BAR1_FN30 |  | constant 0x9e |
+| | | | | MMU_ENG_ID_BAR1_FN31 |  | constant 0x9f |
+| | | | | MMU_ENG_ID_BAR1_FN32 |  | constant 0xa0 |
+| | | | | MMU_ENG_ID_BAR1_FN33 |  | constant 0xa1 |
+| | | | | MMU_ENG_ID_BAR1_FN34 |  | constant 0xa2 |
+| | | | | MMU_ENG_ID_BAR1_FN35 |  | constant 0xa3 |
+| | | | | MMU_ENG_ID_BAR1_FN36 |  | constant 0xa4 |
+| | | | | MMU_ENG_ID_BAR1_FN37 |  | constant 0xa5 |
+| | | | | MMU_ENG_ID_BAR1_FN38 |  | constant 0xa6 |
+| | | | | MMU_ENG_ID_BAR1_FN39 |  | constant 0xa7 |
+| | | | | MMU_ENG_ID_BAR1_FN40 |  | constant 0xa8 |
+| | | | | MMU_ENG_ID_BAR1_FN41 |  | constant 0xa9 |
+| | | | | MMU_ENG_ID_BAR1_FN42 |  | constant 0xaa |
+| | | | | MMU_ENG_ID_BAR1_FN43 |  | constant 0xab |
+| | | | | MMU_ENG_ID_BAR1_FN44 |  | constant 0xac |
+| | | | | MMU_ENG_ID_BAR1_FN45 |  | constant 0xad |
+| | | | | MMU_ENG_ID_BAR1_FN46 |  | constant 0xae |
+| | | | | MMU_ENG_ID_BAR1_FN47 |  | constant 0xaf |
+| | | | | MMU_ENG_ID_BAR1_FN48 |  | constant 0xb0 |
+| | | | | MMU_ENG_ID_BAR1_FN49 |  | constant 0xb1 |
+| | | | | MMU_ENG_ID_BAR1_FN50 |  | constant 0xb2 |
+| | | | | MMU_ENG_ID_BAR1_FN51 |  | constant 0xb3 |
+| | | | | MMU_ENG_ID_BAR1_FN52 |  | constant 0xb4 |
+| | | | | MMU_ENG_ID_BAR1_FN53 |  | constant 0xb5 |
+| | | | | MMU_ENG_ID_BAR1_FN54 |  | constant 0xb6 |
+| | | | | MMU_ENG_ID_BAR1_FN55 |  | constant 0xb7 |
+| | | | | MMU_ENG_ID_BAR1_FN56 |  | constant 0xb8 |
+| | | | | MMU_ENG_ID_BAR1_FN57 |  | constant 0xb9 |
+| | | | | MMU_ENG_ID_BAR1_FN58 |  | constant 0xba |
+| | | | | MMU_ENG_ID_BAR1_FN59 |  | constant 0xbb |
+| | | | | MMU_ENG_ID_BAR1_FN60 |  | constant 0xbc |
+| | | | | MMU_ENG_ID_BAR1_FN61 |  | constant 0xbd |
+| | | | | MMU_ENG_ID_BAR1_FN62 |  | constant 0xbe |
+| | | | | MMU_ENG_ID_BAR1_FN63 |  | constant 0xbf |
+| | | | | MMU_ENG_ID_BAR2_FN0 |  | constant 0xc0 |
+| | | | | MMU_ENG_ID_BAR2_FN1 |  | constant 0xc1 |
+| | | | | MMU_ENG_ID_BAR2_FN2 |  | constant 0xc2 |
+| | | | | MMU_ENG_ID_BAR2_FN3 |  | constant 0xc3 |
+| | | | | MMU_ENG_ID_BAR2_FN4 |  | constant 0xc4 |
+| | | | | MMU_ENG_ID_BAR2_FN5 |  | constant 0xc5 |
+| | | | | MMU_ENG_ID_BAR2_FN6 |  | constant 0xc6 |
+| | | | | MMU_ENG_ID_BAR2_FN7 |  | constant 0xc7 |
+| | | | | MMU_ENG_ID_BAR2_FN8 |  | constant 0xc8 |
+| | | | | MMU_ENG_ID_BAR2_FN9 |  | constant 0xc9 |
+| | | | | MMU_ENG_ID_BAR2_FN10 |  | constant 0xca |
+| | | | | MMU_ENG_ID_BAR2_FN11 |  | constant 0xcb |
+| | | | | MMU_ENG_ID_BAR2_FN12 |  | constant 0xcc |
+| | | | | MMU_ENG_ID_BAR2_FN13 |  | constant 0xcd |
+| | | | | MMU_ENG_ID_BAR2_FN14 |  | constant 0xce |
+| | | | | MMU_ENG_ID_BAR2_FN15 |  | constant 0xcf |
+| | | | | MMU_ENG_ID_BAR2_FN16 |  | constant 0xd0 |
+| | | | | MMU_ENG_ID_BAR2_FN17 |  | constant 0xd1 |
+| | | | | MMU_ENG_ID_BAR2_FN18 |  | constant 0xd2 |
+| | | | | MMU_ENG_ID_BAR2_FN19 |  | constant 0xd3 |
+| | | | | MMU_ENG_ID_BAR2_FN20 |  | constant 0xd4 |
+| | | | | MMU_ENG_ID_BAR2_FN21 |  | constant 0xd5 |
+| | | | | MMU_ENG_ID_BAR2_FN22 |  | constant 0xd6 |
+| | | | | MMU_ENG_ID_BAR2_FN23 |  | constant 0xd7 |
+| | | | | MMU_ENG_ID_BAR2_FN24 |  | constant 0xd8 |
+| | | | | MMU_ENG_ID_BAR2_FN25 |  | constant 0xd9 |
+| | | | | MMU_ENG_ID_BAR2_FN26 |  | constant 0xda |
+| | | | | MMU_ENG_ID_BAR2_FN27 |  | constant 0xdb |
+| | | | | MMU_ENG_ID_BAR2_FN28 |  | constant 0xdc |
+| | | | | MMU_ENG_ID_BAR2_FN29 |  | constant 0xdd |
+| | | | | MMU_ENG_ID_BAR2_FN30 |  | constant 0xde |
+| | | | | MMU_ENG_ID_BAR2_FN31 |  | constant 0xdf |
+| | | | | MMU_ENG_ID_BAR2_FN32 |  | constant 0xe0 |
+| | | | | MMU_ENG_ID_BAR2_FN33 |  | constant 0xe1 |
+| | | | | MMU_ENG_ID_BAR2_FN34 |  | constant 0xe2 |
+| | | | | MMU_ENG_ID_BAR2_FN35 |  | constant 0xe3 |
+| | | | | MMU_ENG_ID_BAR2_FN36 |  | constant 0xe4 |
+| | | | | MMU_ENG_ID_BAR2_FN37 |  | constant 0xe5 |
+| | | | | MMU_ENG_ID_BAR2_FN38 |  | constant 0xe6 |
+| | | | | MMU_ENG_ID_BAR2_FN39 |  | constant 0xe7 |
+| | | | | MMU_ENG_ID_BAR2_FN40 |  | constant 0xe8 |
+| | | | | MMU_ENG_ID_BAR2_FN41 |  | constant 0xe9 |
+| | | | | MMU_ENG_ID_BAR2_FN42 |  | constant 0xea |
+| | | | | MMU_ENG_ID_BAR2_FN43 |  | constant 0xeb |
+| | | | | MMU_ENG_ID_BAR2_FN44 |  | constant 0xec |
+| | | | | MMU_ENG_ID_BAR2_FN45 |  | constant 0xed |
+| | | | | MMU_ENG_ID_BAR2_FN46 |  | constant 0xee |
+| | | | | MMU_ENG_ID_BAR2_FN47 |  | constant 0xef |
+| | | | | MMU_ENG_ID_BAR2_FN48 |  | constant 0xf0 |
+| | | | | MMU_ENG_ID_BAR2_FN49 |  | constant 0xf1 |
+| | | | | MMU_ENG_ID_BAR2_FN50 |  | constant 0xf2 |
+| | | | | MMU_ENG_ID_BAR2_FN51 |  | constant 0xf3 |
+| | | | | MMU_ENG_ID_BAR2_FN52 |  | constant 0xf4 |
+| | | | | MMU_ENG_ID_BAR2_FN53 |  | constant 0xf5 |
+| | | | | MMU_ENG_ID_BAR2_FN54 |  | constant 0xf6 |
+| | | | | MMU_ENG_ID_BAR2_FN55 |  | constant 0xf7 |
+| | | | | MMU_ENG_ID_BAR2_FN56 |  | constant 0xf8 |
+| | | | | MMU_ENG_ID_BAR2_FN57 |  | constant 0xf9 |
+| | | | | MMU_ENG_ID_BAR2_FN58 |  | constant 0xfa |
+| | | | | MMU_ENG_ID_BAR2_FN59 |  | constant 0xfb |
+| | | | | MMU_ENG_ID_BAR2_FN60 |  | constant 0xfc |
+| | | | | MMU_ENG_ID_BAR2_FN61 |  | constant 0xfd |
+| | | | | MMU_ENG_ID_BAR2_FN62 |  | constant 0xfe |
+| | | | | MMU_ENG_ID_BAR2_FN63 |  | constant 0xff |
+| | | | 4:0 | FAULT_TYPE |  | [16 values](#ga100-nv_pfault_fault_type) |
+| | | | 14:8 | CLIENT |  | [217 values](#ga100-nv_pfault_client) |
+| | | | 19:16 | ACCESS_TYPE |  | [14 values](#ga100-nv_pfault_access_type) |
+| | | | 20 | MMU_CLIENT_TYPE |  | GPC=0, HUB=1 |
+| | | | 28:24 | GPC_ID |  |  |
+| | | | 29 | PROTECTED_MODE |  |  |
+| | | | 30 | REPLAYABLE_FAULT_EN |  |  |
+| | | | 31 | VALID |  |  |
 
 #### ga100 NV_PFAULT_FAULT_TYPE
 
@@ -1220,241 +1229,241 @@ GH100 renumbers part of these lists; use the table of the chip being driven.
 | Offset | Register / structure | Access | Bits | Field | Access | Values |
 |---|---|---|---|---|---|---|
 | (structure) | NV_PFAULT | `----G` | | | | |
-| | | | | MMU_ENG_ID_GRAPHICS | `` | constant 0x180 |
-| | | | | MMU_ENG_ID_DISPLAY | `` | constant 1 |
-| | | | | MMU_ENG_ID_GSP | `` | constant 2 |
-| | | | | MMU_ENG_ID_IFB | `` | constant 0x37 |
-| | | | | MMU_ENG_ID_FLA | `` | constant 4 |
-| | | | | MMU_ENG_ID_BAR1 | `` | constant 0x100 |
-| | | | | MMU_ENG_ID_BAR2 | `` | constant 0x140 |
-| | | | | MMU_ENG_ID_SEC | `` | constant 6 |
-| | | | | MMU_ENG_ID_FSP | `` | constant 7 |
-| | | | | MMU_ENG_ID_PERF | `` | constant 0xa |
-| | | | | MMU_ENG_ID_PERF0 | `` | constant 0xa |
-| | | | | MMU_ENG_ID_PERF1 | `` | constant 0xb |
-| | | | | MMU_ENG_ID_PERF2 | `` | constant 0xc |
-| | | | | MMU_ENG_ID_PERF3 | `` | constant 0xd |
-| | | | | MMU_ENG_ID_PERF4 | `` | constant 0xe |
-| | | | | MMU_ENG_ID_PERF5 | `` | constant 0xf |
-| | | | | MMU_ENG_ID_PERF6 | `` | constant 0x10 |
-| | | | | MMU_ENG_ID_PERF7 | `` | constant 0x11 |
-| | | | | MMU_ENG_ID_PERF8 | `` | constant 0x12 |
-| | | | | MMU_ENG_ID_NVDEC | `` | constant 0x13 |
-| | | | | MMU_ENG_ID_NVDEC0 | `` | constant 0x13 |
-| | | | | MMU_ENG_ID_NVDEC1 | `` | constant 0x14 |
-| | | | | MMU_ENG_ID_NVDEC2 | `` | constant 0x15 |
-| | | | | MMU_ENG_ID_NVDEC3 | `` | constant 0x16 |
-| | | | | MMU_ENG_ID_NVDEC4 | `` | constant 0x17 |
-| | | | | MMU_ENG_ID_NVDEC5 | `` | constant 0x18 |
-| | | | | MMU_ENG_ID_NVDEC6 | `` | constant 0x19 |
-| | | | | MMU_ENG_ID_NVDEC7 | `` | constant 0x1a |
-| | | | | MMU_ENG_ID_NVJPG0 | `` | constant 0x1b |
-| | | | | MMU_ENG_ID_NVJPG1 | `` | constant 0x1c |
-| | | | | MMU_ENG_ID_NVJPG2 | `` | constant 0x1d |
-| | | | | MMU_ENG_ID_NVJPG3 | `` | constant 0x1e |
-| | | | | MMU_ENG_ID_NVJPG4 | `` | constant 0x1f |
-| | | | | MMU_ENG_ID_NVJPG5 | `` | constant 0x20 |
-| | | | | MMU_ENG_ID_NVJPG6 | `` | constant 0x21 |
-| | | | | MMU_ENG_ID_NVJPG7 | `` | constant 0x22 |
-| | | | | MMU_ENG_ID_GRCOPY | `` | constant 0x2b |
-| | | | | MMU_ENG_ID_CE0 | `` | constant 0x2b |
-| | | | | MMU_ENG_ID_CE1 | `` | constant 0x2c |
-| | | | | MMU_ENG_ID_CE2 | `` | constant 0x2d |
-| | | | | MMU_ENG_ID_CE3 | `` | constant 0x2e |
-| | | | | MMU_ENG_ID_CE4 | `` | constant 0x2f |
-| | | | | MMU_ENG_ID_CE5 | `` | constant 0x30 |
-| | | | | MMU_ENG_ID_CE6 | `` | constant 0x31 |
-| | | | | MMU_ENG_ID_CE7 | `` | constant 0x32 |
-| | | | | MMU_ENG_ID_CE8 | `` | constant 0x33 |
-| | | | | MMU_ENG_ID_CE9 | `` | constant 0x34 |
-| | | | | MMU_ENG_ID_PWR_PMU | `` | constant 5 |
-| | | | | MMU_ENG_ID_PTP | `` | constant 3 |
-| | | | | MMU_ENG_ID_NVENC0 | `` | constant 0x23 |
-| | | | | MMU_ENG_ID_NVENC1 | `` | constant 0x24 |
-| | | | | MMU_ENG_ID_NVENC2 | `` | constant 0x25 |
-| | | | | MMU_ENG_ID_OFA0 | `` | constant 0x35 |
-| | | | | MMU_ENG_ID_PHYSICAL | `` | constant 0x38 |
-| | | | | MMU_ENG_ID_HOST0 | `` | constant 0x40 |
-| | | | | MMU_ENG_ID_HOST1 | `` | constant 0x41 |
-| | | | | MMU_ENG_ID_HOST2 | `` | constant 0x42 |
-| | | | | MMU_ENG_ID_HOST3 | `` | constant 0x43 |
-| | | | | MMU_ENG_ID_HOST4 | `` | constant 0x44 |
-| | | | | MMU_ENG_ID_HOST5 | `` | constant 0x45 |
-| | | | | MMU_ENG_ID_HOST6 | `` | constant 0x46 |
-| | | | | MMU_ENG_ID_HOST7 | `` | constant 0x47 |
-| | | | | MMU_ENG_ID_HOST8 | `` | constant 0x48 |
-| | | | | MMU_ENG_ID_HOST9 | `` | constant 0x49 |
-| | | | | MMU_ENG_ID_HOST10 | `` | constant 0x4a |
-| | | | | MMU_ENG_ID_HOST11 | `` | constant 0x4b |
-| | | | | MMU_ENG_ID_HOST12 | `` | constant 0x4c |
-| | | | | MMU_ENG_ID_HOST13 | `` | constant 0x4d |
-| | | | | MMU_ENG_ID_HOST14 | `` | constant 0x4e |
-| | | | | MMU_ENG_ID_HOST15 | `` | constant 0x4f |
-| | | | | MMU_ENG_ID_HOST16 | `` | constant 0x50 |
-| | | | | MMU_ENG_ID_HOST17 | `` | constant 0x51 |
-| | | | | MMU_ENG_ID_HOST18 | `` | constant 0x52 |
-| | | | | MMU_ENG_ID_HOST19 | `` | constant 0x53 |
-| | | | | MMU_ENG_ID_HOST20 | `` | constant 0x54 |
-| | | | | MMU_ENG_ID_HOST21 | `` | constant 0x55 |
-| | | | | MMU_ENG_ID_HOST22 | `` | constant 0x56 |
-| | | | | MMU_ENG_ID_HOST23 | `` | constant 0x57 |
-| | | | | MMU_ENG_ID_HOST24 | `` | constant 0x58 |
-| | | | | MMU_ENG_ID_HOST25 | `` | constant 0x59 |
-| | | | | MMU_ENG_ID_HOST26 | `` | constant 0x5a |
-| | | | | MMU_ENG_ID_HOST27 | `` | constant 0x5b |
-| | | | | MMU_ENG_ID_HOST28 | `` | constant 0x5c |
-| | | | | MMU_ENG_ID_HOST29 | `` | constant 0x5d |
-| | | | | MMU_ENG_ID_HOST30 | `` | constant 0x5e |
-| | | | | MMU_ENG_ID_HOST31 | `` | constant 0x5f |
-| | | | | MMU_ENG_ID_HOST32 | `` | constant 0x60 |
-| | | | | MMU_ENG_ID_HOST33 | `` | constant 0x61 |
-| | | | | MMU_ENG_ID_HOST34 | `` | constant 0x62 |
-| | | | | MMU_ENG_ID_HOST35 | `` | constant 0x63 |
-| | | | | MMU_ENG_ID_HOST36 | `` | constant 0x64 |
-| | | | | MMU_ENG_ID_HOST37 | `` | constant 0x65 |
-| | | | | MMU_ENG_ID_HOST38 | `` | constant 0x66 |
-| | | | | MMU_ENG_ID_HOST39 | `` | constant 0x67 |
-| | | | | MMU_ENG_ID_HOST40 | `` | constant 0x68 |
-| | | | | MMU_ENG_ID_HOST41 | `` | constant 0x69 |
-| | | | | MMU_ENG_ID_HOST42 | `` | constant 0x6a |
-| | | | | MMU_ENG_ID_HOST43 | `` | constant 0x6b |
-| | | | | MMU_ENG_ID_HOST44 | `` | constant 0x6c |
-| | | | | MMU_ENG_ID_BAR1_FN0 | `` | constant 0x100 |
-| | | | | MMU_ENG_ID_BAR1_FN1 | `` | constant 0x101 |
-| | | | | MMU_ENG_ID_BAR1_FN2 | `` | constant 0x102 |
-| | | | | MMU_ENG_ID_BAR1_FN3 | `` | constant 0x103 |
-| | | | | MMU_ENG_ID_BAR1_FN4 | `` | constant 0x104 |
-| | | | | MMU_ENG_ID_BAR1_FN5 | `` | constant 0x105 |
-| | | | | MMU_ENG_ID_BAR1_FN6 | `` | constant 0x106 |
-| | | | | MMU_ENG_ID_BAR1_FN7 | `` | constant 0x107 |
-| | | | | MMU_ENG_ID_BAR1_FN8 | `` | constant 0x108 |
-| | | | | MMU_ENG_ID_BAR1_FN9 | `` | constant 0x109 |
-| | | | | MMU_ENG_ID_BAR1_FN10 | `` | constant 0x10a |
-| | | | | MMU_ENG_ID_BAR1_FN11 | `` | constant 0x10b |
-| | | | | MMU_ENG_ID_BAR1_FN12 | `` | constant 0x10c |
-| | | | | MMU_ENG_ID_BAR1_FN13 | `` | constant 0x10d |
-| | | | | MMU_ENG_ID_BAR1_FN14 | `` | constant 0x10e |
-| | | | | MMU_ENG_ID_BAR1_FN15 | `` | constant 0x10f |
-| | | | | MMU_ENG_ID_BAR1_FN16 | `` | constant 0x110 |
-| | | | | MMU_ENG_ID_BAR1_FN17 | `` | constant 0x111 |
-| | | | | MMU_ENG_ID_BAR1_FN18 | `` | constant 0x112 |
-| | | | | MMU_ENG_ID_BAR1_FN19 | `` | constant 0x113 |
-| | | | | MMU_ENG_ID_BAR1_FN20 | `` | constant 0x114 |
-| | | | | MMU_ENG_ID_BAR1_FN21 | `` | constant 0x115 |
-| | | | | MMU_ENG_ID_BAR1_FN22 | `` | constant 0x116 |
-| | | | | MMU_ENG_ID_BAR1_FN23 | `` | constant 0x117 |
-| | | | | MMU_ENG_ID_BAR1_FN24 | `` | constant 0x118 |
-| | | | | MMU_ENG_ID_BAR1_FN25 | `` | constant 0x119 |
-| | | | | MMU_ENG_ID_BAR1_FN26 | `` | constant 0x11a |
-| | | | | MMU_ENG_ID_BAR1_FN27 | `` | constant 0x11b |
-| | | | | MMU_ENG_ID_BAR1_FN28 | `` | constant 0x11c |
-| | | | | MMU_ENG_ID_BAR1_FN29 | `` | constant 0x11d |
-| | | | | MMU_ENG_ID_BAR1_FN30 | `` | constant 0x11e |
-| | | | | MMU_ENG_ID_BAR1_FN31 | `` | constant 0x11f |
-| | | | | MMU_ENG_ID_BAR1_FN32 | `` | constant 0x120 |
-| | | | | MMU_ENG_ID_BAR1_FN33 | `` | constant 0x121 |
-| | | | | MMU_ENG_ID_BAR1_FN34 | `` | constant 0x122 |
-| | | | | MMU_ENG_ID_BAR1_FN35 | `` | constant 0x123 |
-| | | | | MMU_ENG_ID_BAR1_FN36 | `` | constant 0x124 |
-| | | | | MMU_ENG_ID_BAR1_FN37 | `` | constant 0x125 |
-| | | | | MMU_ENG_ID_BAR1_FN38 | `` | constant 0x126 |
-| | | | | MMU_ENG_ID_BAR1_FN39 | `` | constant 0x127 |
-| | | | | MMU_ENG_ID_BAR1_FN40 | `` | constant 0x128 |
-| | | | | MMU_ENG_ID_BAR1_FN41 | `` | constant 0x129 |
-| | | | | MMU_ENG_ID_BAR1_FN42 | `` | constant 0x12a |
-| | | | | MMU_ENG_ID_BAR1_FN43 | `` | constant 0x12b |
-| | | | | MMU_ENG_ID_BAR1_FN44 | `` | constant 0x12c |
-| | | | | MMU_ENG_ID_BAR1_FN45 | `` | constant 0x12d |
-| | | | | MMU_ENG_ID_BAR1_FN46 | `` | constant 0x12e |
-| | | | | MMU_ENG_ID_BAR1_FN47 | `` | constant 0x12f |
-| | | | | MMU_ENG_ID_BAR1_FN48 | `` | constant 0x130 |
-| | | | | MMU_ENG_ID_BAR1_FN49 | `` | constant 0x131 |
-| | | | | MMU_ENG_ID_BAR1_FN50 | `` | constant 0x132 |
-| | | | | MMU_ENG_ID_BAR1_FN51 | `` | constant 0x133 |
-| | | | | MMU_ENG_ID_BAR1_FN52 | `` | constant 0x134 |
-| | | | | MMU_ENG_ID_BAR1_FN53 | `` | constant 0x135 |
-| | | | | MMU_ENG_ID_BAR1_FN54 | `` | constant 0x136 |
-| | | | | MMU_ENG_ID_BAR1_FN55 | `` | constant 0x137 |
-| | | | | MMU_ENG_ID_BAR1_FN56 | `` | constant 0x138 |
-| | | | | MMU_ENG_ID_BAR1_FN57 | `` | constant 0x139 |
-| | | | | MMU_ENG_ID_BAR1_FN58 | `` | constant 0x13a |
-| | | | | MMU_ENG_ID_BAR1_FN59 | `` | constant 0x13b |
-| | | | | MMU_ENG_ID_BAR1_FN60 | `` | constant 0x13c |
-| | | | | MMU_ENG_ID_BAR1_FN61 | `` | constant 0x13d |
-| | | | | MMU_ENG_ID_BAR1_FN62 | `` | constant 0x13e |
-| | | | | MMU_ENG_ID_BAR1_FN63 | `` | constant 0x13f |
-| | | | | MMU_ENG_ID_BAR2_FN0 | `` | constant 0x140 |
-| | | | | MMU_ENG_ID_BAR2_FN1 | `` | constant 0x141 |
-| | | | | MMU_ENG_ID_BAR2_FN2 | `` | constant 0x142 |
-| | | | | MMU_ENG_ID_BAR2_FN3 | `` | constant 0x143 |
-| | | | | MMU_ENG_ID_BAR2_FN4 | `` | constant 0x144 |
-| | | | | MMU_ENG_ID_BAR2_FN5 | `` | constant 0x145 |
-| | | | | MMU_ENG_ID_BAR2_FN6 | `` | constant 0x146 |
-| | | | | MMU_ENG_ID_BAR2_FN7 | `` | constant 0x147 |
-| | | | | MMU_ENG_ID_BAR2_FN8 | `` | constant 0x148 |
-| | | | | MMU_ENG_ID_BAR2_FN9 | `` | constant 0x149 |
-| | | | | MMU_ENG_ID_BAR2_FN10 | `` | constant 0x14a |
-| | | | | MMU_ENG_ID_BAR2_FN11 | `` | constant 0x14b |
-| | | | | MMU_ENG_ID_BAR2_FN12 | `` | constant 0x14c |
-| | | | | MMU_ENG_ID_BAR2_FN13 | `` | constant 0x14d |
-| | | | | MMU_ENG_ID_BAR2_FN14 | `` | constant 0x14e |
-| | | | | MMU_ENG_ID_BAR2_FN15 | `` | constant 0x14f |
-| | | | | MMU_ENG_ID_BAR2_FN16 | `` | constant 0x150 |
-| | | | | MMU_ENG_ID_BAR2_FN17 | `` | constant 0x151 |
-| | | | | MMU_ENG_ID_BAR2_FN18 | `` | constant 0x152 |
-| | | | | MMU_ENG_ID_BAR2_FN19 | `` | constant 0x153 |
-| | | | | MMU_ENG_ID_BAR2_FN20 | `` | constant 0x154 |
-| | | | | MMU_ENG_ID_BAR2_FN21 | `` | constant 0x155 |
-| | | | | MMU_ENG_ID_BAR2_FN22 | `` | constant 0x156 |
-| | | | | MMU_ENG_ID_BAR2_FN23 | `` | constant 0x157 |
-| | | | | MMU_ENG_ID_BAR2_FN24 | `` | constant 0x158 |
-| | | | | MMU_ENG_ID_BAR2_FN25 | `` | constant 0x159 |
-| | | | | MMU_ENG_ID_BAR2_FN26 | `` | constant 0x15a |
-| | | | | MMU_ENG_ID_BAR2_FN27 | `` | constant 0x15b |
-| | | | | MMU_ENG_ID_BAR2_FN28 | `` | constant 0x15c |
-| | | | | MMU_ENG_ID_BAR2_FN29 | `` | constant 0x15d |
-| | | | | MMU_ENG_ID_BAR2_FN30 | `` | constant 0x15e |
-| | | | | MMU_ENG_ID_BAR2_FN31 | `` | constant 0x15f |
-| | | | | MMU_ENG_ID_BAR2_FN32 | `` | constant 0x160 |
-| | | | | MMU_ENG_ID_BAR2_FN33 | `` | constant 0x161 |
-| | | | | MMU_ENG_ID_BAR2_FN34 | `` | constant 0x162 |
-| | | | | MMU_ENG_ID_BAR2_FN35 | `` | constant 0x163 |
-| | | | | MMU_ENG_ID_BAR2_FN36 | `` | constant 0x164 |
-| | | | | MMU_ENG_ID_BAR2_FN37 | `` | constant 0x165 |
-| | | | | MMU_ENG_ID_BAR2_FN38 | `` | constant 0x166 |
-| | | | | MMU_ENG_ID_BAR2_FN39 | `` | constant 0x167 |
-| | | | | MMU_ENG_ID_BAR2_FN40 | `` | constant 0x168 |
-| | | | | MMU_ENG_ID_BAR2_FN41 | `` | constant 0x169 |
-| | | | | MMU_ENG_ID_BAR2_FN42 | `` | constant 0x16a |
-| | | | | MMU_ENG_ID_BAR2_FN43 | `` | constant 0x16b |
-| | | | | MMU_ENG_ID_BAR2_FN44 | `` | constant 0x16c |
-| | | | | MMU_ENG_ID_BAR2_FN45 | `` | constant 0x16d |
-| | | | | MMU_ENG_ID_BAR2_FN46 | `` | constant 0x16e |
-| | | | | MMU_ENG_ID_BAR2_FN47 | `` | constant 0x16f |
-| | | | | MMU_ENG_ID_BAR2_FN48 | `` | constant 0x170 |
-| | | | | MMU_ENG_ID_BAR2_FN49 | `` | constant 0x171 |
-| | | | | MMU_ENG_ID_BAR2_FN50 | `` | constant 0x172 |
-| | | | | MMU_ENG_ID_BAR2_FN51 | `` | constant 0x173 |
-| | | | | MMU_ENG_ID_BAR2_FN52 | `` | constant 0x174 |
-| | | | | MMU_ENG_ID_BAR2_FN53 | `` | constant 0x175 |
-| | | | | MMU_ENG_ID_BAR2_FN54 | `` | constant 0x176 |
-| | | | | MMU_ENG_ID_BAR2_FN55 | `` | constant 0x177 |
-| | | | | MMU_ENG_ID_BAR2_FN56 | `` | constant 0x178 |
-| | | | | MMU_ENG_ID_BAR2_FN57 | `` | constant 0x179 |
-| | | | | MMU_ENG_ID_BAR2_FN58 | `` | constant 0x17a |
-| | | | | MMU_ENG_ID_BAR2_FN59 | `` | constant 0x17b |
-| | | | | MMU_ENG_ID_BAR2_FN60 | `` | constant 0x17c |
-| | | | | MMU_ENG_ID_BAR2_FN61 | `` | constant 0x17d |
-| | | | | MMU_ENG_ID_BAR2_FN62 | `` | constant 0x17e |
-| | | | | MMU_ENG_ID_BAR2_FN63 | `` | constant 0x17f |
-| | | | 4:0 | FAULT_TYPE | `` | [16 values](#gh100-nv_pfault_fault_type) |
-| | | | 14:8 | CLIENT | `` | [212 values](#gh100-nv_pfault_client) |
-| | | | 19:16 | ACCESS_TYPE | `` | [14 values](#gh100-nv_pfault_access_type) |
-| | | | 20 | MMU_CLIENT_TYPE | `` | GPC=0, HUB=1 |
-| | | | 28:24 | GPC_ID | `` |  |
-| | | | 29 | PROTECTED_MODE | `` |  |
-| | | | 30 | REPLAYABLE_FAULT_EN | `` |  |
-| | | | 31 | VALID | `` |  |
+| | | | | MMU_ENG_ID_GRAPHICS |  | constant 0x180 |
+| | | | | MMU_ENG_ID_DISPLAY |  | constant 1 |
+| | | | | MMU_ENG_ID_GSP |  | constant 2 |
+| | | | | MMU_ENG_ID_IFB |  | constant 0x37 |
+| | | | | MMU_ENG_ID_FLA |  | constant 4 |
+| | | | | MMU_ENG_ID_BAR1 |  | constant 0x100 |
+| | | | | MMU_ENG_ID_BAR2 |  | constant 0x140 |
+| | | | | MMU_ENG_ID_SEC |  | constant 6 |
+| | | | | MMU_ENG_ID_FSP |  | constant 7 |
+| | | | | MMU_ENG_ID_PERF |  | constant 0xa |
+| | | | | MMU_ENG_ID_PERF0 |  | constant 0xa |
+| | | | | MMU_ENG_ID_PERF1 |  | constant 0xb |
+| | | | | MMU_ENG_ID_PERF2 |  | constant 0xc |
+| | | | | MMU_ENG_ID_PERF3 |  | constant 0xd |
+| | | | | MMU_ENG_ID_PERF4 |  | constant 0xe |
+| | | | | MMU_ENG_ID_PERF5 |  | constant 0xf |
+| | | | | MMU_ENG_ID_PERF6 |  | constant 0x10 |
+| | | | | MMU_ENG_ID_PERF7 |  | constant 0x11 |
+| | | | | MMU_ENG_ID_PERF8 |  | constant 0x12 |
+| | | | | MMU_ENG_ID_NVDEC |  | constant 0x13 |
+| | | | | MMU_ENG_ID_NVDEC0 |  | constant 0x13 |
+| | | | | MMU_ENG_ID_NVDEC1 |  | constant 0x14 |
+| | | | | MMU_ENG_ID_NVDEC2 |  | constant 0x15 |
+| | | | | MMU_ENG_ID_NVDEC3 |  | constant 0x16 |
+| | | | | MMU_ENG_ID_NVDEC4 |  | constant 0x17 |
+| | | | | MMU_ENG_ID_NVDEC5 |  | constant 0x18 |
+| | | | | MMU_ENG_ID_NVDEC6 |  | constant 0x19 |
+| | | | | MMU_ENG_ID_NVDEC7 |  | constant 0x1a |
+| | | | | MMU_ENG_ID_NVJPG0 |  | constant 0x1b |
+| | | | | MMU_ENG_ID_NVJPG1 |  | constant 0x1c |
+| | | | | MMU_ENG_ID_NVJPG2 |  | constant 0x1d |
+| | | | | MMU_ENG_ID_NVJPG3 |  | constant 0x1e |
+| | | | | MMU_ENG_ID_NVJPG4 |  | constant 0x1f |
+| | | | | MMU_ENG_ID_NVJPG5 |  | constant 0x20 |
+| | | | | MMU_ENG_ID_NVJPG6 |  | constant 0x21 |
+| | | | | MMU_ENG_ID_NVJPG7 |  | constant 0x22 |
+| | | | | MMU_ENG_ID_GRCOPY |  | constant 0x2b |
+| | | | | MMU_ENG_ID_CE0 |  | constant 0x2b |
+| | | | | MMU_ENG_ID_CE1 |  | constant 0x2c |
+| | | | | MMU_ENG_ID_CE2 |  | constant 0x2d |
+| | | | | MMU_ENG_ID_CE3 |  | constant 0x2e |
+| | | | | MMU_ENG_ID_CE4 |  | constant 0x2f |
+| | | | | MMU_ENG_ID_CE5 |  | constant 0x30 |
+| | | | | MMU_ENG_ID_CE6 |  | constant 0x31 |
+| | | | | MMU_ENG_ID_CE7 |  | constant 0x32 |
+| | | | | MMU_ENG_ID_CE8 |  | constant 0x33 |
+| | | | | MMU_ENG_ID_CE9 |  | constant 0x34 |
+| | | | | MMU_ENG_ID_PWR_PMU |  | constant 5 |
+| | | | | MMU_ENG_ID_PTP |  | constant 3 |
+| | | | | MMU_ENG_ID_NVENC0 |  | constant 0x23 |
+| | | | | MMU_ENG_ID_NVENC1 |  | constant 0x24 |
+| | | | | MMU_ENG_ID_NVENC2 |  | constant 0x25 |
+| | | | | MMU_ENG_ID_OFA0 |  | constant 0x35 |
+| | | | | MMU_ENG_ID_PHYSICAL |  | constant 0x38 |
+| | | | | MMU_ENG_ID_HOST0 |  | constant 0x40 |
+| | | | | MMU_ENG_ID_HOST1 |  | constant 0x41 |
+| | | | | MMU_ENG_ID_HOST2 |  | constant 0x42 |
+| | | | | MMU_ENG_ID_HOST3 |  | constant 0x43 |
+| | | | | MMU_ENG_ID_HOST4 |  | constant 0x44 |
+| | | | | MMU_ENG_ID_HOST5 |  | constant 0x45 |
+| | | | | MMU_ENG_ID_HOST6 |  | constant 0x46 |
+| | | | | MMU_ENG_ID_HOST7 |  | constant 0x47 |
+| | | | | MMU_ENG_ID_HOST8 |  | constant 0x48 |
+| | | | | MMU_ENG_ID_HOST9 |  | constant 0x49 |
+| | | | | MMU_ENG_ID_HOST10 |  | constant 0x4a |
+| | | | | MMU_ENG_ID_HOST11 |  | constant 0x4b |
+| | | | | MMU_ENG_ID_HOST12 |  | constant 0x4c |
+| | | | | MMU_ENG_ID_HOST13 |  | constant 0x4d |
+| | | | | MMU_ENG_ID_HOST14 |  | constant 0x4e |
+| | | | | MMU_ENG_ID_HOST15 |  | constant 0x4f |
+| | | | | MMU_ENG_ID_HOST16 |  | constant 0x50 |
+| | | | | MMU_ENG_ID_HOST17 |  | constant 0x51 |
+| | | | | MMU_ENG_ID_HOST18 |  | constant 0x52 |
+| | | | | MMU_ENG_ID_HOST19 |  | constant 0x53 |
+| | | | | MMU_ENG_ID_HOST20 |  | constant 0x54 |
+| | | | | MMU_ENG_ID_HOST21 |  | constant 0x55 |
+| | | | | MMU_ENG_ID_HOST22 |  | constant 0x56 |
+| | | | | MMU_ENG_ID_HOST23 |  | constant 0x57 |
+| | | | | MMU_ENG_ID_HOST24 |  | constant 0x58 |
+| | | | | MMU_ENG_ID_HOST25 |  | constant 0x59 |
+| | | | | MMU_ENG_ID_HOST26 |  | constant 0x5a |
+| | | | | MMU_ENG_ID_HOST27 |  | constant 0x5b |
+| | | | | MMU_ENG_ID_HOST28 |  | constant 0x5c |
+| | | | | MMU_ENG_ID_HOST29 |  | constant 0x5d |
+| | | | | MMU_ENG_ID_HOST30 |  | constant 0x5e |
+| | | | | MMU_ENG_ID_HOST31 |  | constant 0x5f |
+| | | | | MMU_ENG_ID_HOST32 |  | constant 0x60 |
+| | | | | MMU_ENG_ID_HOST33 |  | constant 0x61 |
+| | | | | MMU_ENG_ID_HOST34 |  | constant 0x62 |
+| | | | | MMU_ENG_ID_HOST35 |  | constant 0x63 |
+| | | | | MMU_ENG_ID_HOST36 |  | constant 0x64 |
+| | | | | MMU_ENG_ID_HOST37 |  | constant 0x65 |
+| | | | | MMU_ENG_ID_HOST38 |  | constant 0x66 |
+| | | | | MMU_ENG_ID_HOST39 |  | constant 0x67 |
+| | | | | MMU_ENG_ID_HOST40 |  | constant 0x68 |
+| | | | | MMU_ENG_ID_HOST41 |  | constant 0x69 |
+| | | | | MMU_ENG_ID_HOST42 |  | constant 0x6a |
+| | | | | MMU_ENG_ID_HOST43 |  | constant 0x6b |
+| | | | | MMU_ENG_ID_HOST44 |  | constant 0x6c |
+| | | | | MMU_ENG_ID_BAR1_FN0 |  | constant 0x100 |
+| | | | | MMU_ENG_ID_BAR1_FN1 |  | constant 0x101 |
+| | | | | MMU_ENG_ID_BAR1_FN2 |  | constant 0x102 |
+| | | | | MMU_ENG_ID_BAR1_FN3 |  | constant 0x103 |
+| | | | | MMU_ENG_ID_BAR1_FN4 |  | constant 0x104 |
+| | | | | MMU_ENG_ID_BAR1_FN5 |  | constant 0x105 |
+| | | | | MMU_ENG_ID_BAR1_FN6 |  | constant 0x106 |
+| | | | | MMU_ENG_ID_BAR1_FN7 |  | constant 0x107 |
+| | | | | MMU_ENG_ID_BAR1_FN8 |  | constant 0x108 |
+| | | | | MMU_ENG_ID_BAR1_FN9 |  | constant 0x109 |
+| | | | | MMU_ENG_ID_BAR1_FN10 |  | constant 0x10a |
+| | | | | MMU_ENG_ID_BAR1_FN11 |  | constant 0x10b |
+| | | | | MMU_ENG_ID_BAR1_FN12 |  | constant 0x10c |
+| | | | | MMU_ENG_ID_BAR1_FN13 |  | constant 0x10d |
+| | | | | MMU_ENG_ID_BAR1_FN14 |  | constant 0x10e |
+| | | | | MMU_ENG_ID_BAR1_FN15 |  | constant 0x10f |
+| | | | | MMU_ENG_ID_BAR1_FN16 |  | constant 0x110 |
+| | | | | MMU_ENG_ID_BAR1_FN17 |  | constant 0x111 |
+| | | | | MMU_ENG_ID_BAR1_FN18 |  | constant 0x112 |
+| | | | | MMU_ENG_ID_BAR1_FN19 |  | constant 0x113 |
+| | | | | MMU_ENG_ID_BAR1_FN20 |  | constant 0x114 |
+| | | | | MMU_ENG_ID_BAR1_FN21 |  | constant 0x115 |
+| | | | | MMU_ENG_ID_BAR1_FN22 |  | constant 0x116 |
+| | | | | MMU_ENG_ID_BAR1_FN23 |  | constant 0x117 |
+| | | | | MMU_ENG_ID_BAR1_FN24 |  | constant 0x118 |
+| | | | | MMU_ENG_ID_BAR1_FN25 |  | constant 0x119 |
+| | | | | MMU_ENG_ID_BAR1_FN26 |  | constant 0x11a |
+| | | | | MMU_ENG_ID_BAR1_FN27 |  | constant 0x11b |
+| | | | | MMU_ENG_ID_BAR1_FN28 |  | constant 0x11c |
+| | | | | MMU_ENG_ID_BAR1_FN29 |  | constant 0x11d |
+| | | | | MMU_ENG_ID_BAR1_FN30 |  | constant 0x11e |
+| | | | | MMU_ENG_ID_BAR1_FN31 |  | constant 0x11f |
+| | | | | MMU_ENG_ID_BAR1_FN32 |  | constant 0x120 |
+| | | | | MMU_ENG_ID_BAR1_FN33 |  | constant 0x121 |
+| | | | | MMU_ENG_ID_BAR1_FN34 |  | constant 0x122 |
+| | | | | MMU_ENG_ID_BAR1_FN35 |  | constant 0x123 |
+| | | | | MMU_ENG_ID_BAR1_FN36 |  | constant 0x124 |
+| | | | | MMU_ENG_ID_BAR1_FN37 |  | constant 0x125 |
+| | | | | MMU_ENG_ID_BAR1_FN38 |  | constant 0x126 |
+| | | | | MMU_ENG_ID_BAR1_FN39 |  | constant 0x127 |
+| | | | | MMU_ENG_ID_BAR1_FN40 |  | constant 0x128 |
+| | | | | MMU_ENG_ID_BAR1_FN41 |  | constant 0x129 |
+| | | | | MMU_ENG_ID_BAR1_FN42 |  | constant 0x12a |
+| | | | | MMU_ENG_ID_BAR1_FN43 |  | constant 0x12b |
+| | | | | MMU_ENG_ID_BAR1_FN44 |  | constant 0x12c |
+| | | | | MMU_ENG_ID_BAR1_FN45 |  | constant 0x12d |
+| | | | | MMU_ENG_ID_BAR1_FN46 |  | constant 0x12e |
+| | | | | MMU_ENG_ID_BAR1_FN47 |  | constant 0x12f |
+| | | | | MMU_ENG_ID_BAR1_FN48 |  | constant 0x130 |
+| | | | | MMU_ENG_ID_BAR1_FN49 |  | constant 0x131 |
+| | | | | MMU_ENG_ID_BAR1_FN50 |  | constant 0x132 |
+| | | | | MMU_ENG_ID_BAR1_FN51 |  | constant 0x133 |
+| | | | | MMU_ENG_ID_BAR1_FN52 |  | constant 0x134 |
+| | | | | MMU_ENG_ID_BAR1_FN53 |  | constant 0x135 |
+| | | | | MMU_ENG_ID_BAR1_FN54 |  | constant 0x136 |
+| | | | | MMU_ENG_ID_BAR1_FN55 |  | constant 0x137 |
+| | | | | MMU_ENG_ID_BAR1_FN56 |  | constant 0x138 |
+| | | | | MMU_ENG_ID_BAR1_FN57 |  | constant 0x139 |
+| | | | | MMU_ENG_ID_BAR1_FN58 |  | constant 0x13a |
+| | | | | MMU_ENG_ID_BAR1_FN59 |  | constant 0x13b |
+| | | | | MMU_ENG_ID_BAR1_FN60 |  | constant 0x13c |
+| | | | | MMU_ENG_ID_BAR1_FN61 |  | constant 0x13d |
+| | | | | MMU_ENG_ID_BAR1_FN62 |  | constant 0x13e |
+| | | | | MMU_ENG_ID_BAR1_FN63 |  | constant 0x13f |
+| | | | | MMU_ENG_ID_BAR2_FN0 |  | constant 0x140 |
+| | | | | MMU_ENG_ID_BAR2_FN1 |  | constant 0x141 |
+| | | | | MMU_ENG_ID_BAR2_FN2 |  | constant 0x142 |
+| | | | | MMU_ENG_ID_BAR2_FN3 |  | constant 0x143 |
+| | | | | MMU_ENG_ID_BAR2_FN4 |  | constant 0x144 |
+| | | | | MMU_ENG_ID_BAR2_FN5 |  | constant 0x145 |
+| | | | | MMU_ENG_ID_BAR2_FN6 |  | constant 0x146 |
+| | | | | MMU_ENG_ID_BAR2_FN7 |  | constant 0x147 |
+| | | | | MMU_ENG_ID_BAR2_FN8 |  | constant 0x148 |
+| | | | | MMU_ENG_ID_BAR2_FN9 |  | constant 0x149 |
+| | | | | MMU_ENG_ID_BAR2_FN10 |  | constant 0x14a |
+| | | | | MMU_ENG_ID_BAR2_FN11 |  | constant 0x14b |
+| | | | | MMU_ENG_ID_BAR2_FN12 |  | constant 0x14c |
+| | | | | MMU_ENG_ID_BAR2_FN13 |  | constant 0x14d |
+| | | | | MMU_ENG_ID_BAR2_FN14 |  | constant 0x14e |
+| | | | | MMU_ENG_ID_BAR2_FN15 |  | constant 0x14f |
+| | | | | MMU_ENG_ID_BAR2_FN16 |  | constant 0x150 |
+| | | | | MMU_ENG_ID_BAR2_FN17 |  | constant 0x151 |
+| | | | | MMU_ENG_ID_BAR2_FN18 |  | constant 0x152 |
+| | | | | MMU_ENG_ID_BAR2_FN19 |  | constant 0x153 |
+| | | | | MMU_ENG_ID_BAR2_FN20 |  | constant 0x154 |
+| | | | | MMU_ENG_ID_BAR2_FN21 |  | constant 0x155 |
+| | | | | MMU_ENG_ID_BAR2_FN22 |  | constant 0x156 |
+| | | | | MMU_ENG_ID_BAR2_FN23 |  | constant 0x157 |
+| | | | | MMU_ENG_ID_BAR2_FN24 |  | constant 0x158 |
+| | | | | MMU_ENG_ID_BAR2_FN25 |  | constant 0x159 |
+| | | | | MMU_ENG_ID_BAR2_FN26 |  | constant 0x15a |
+| | | | | MMU_ENG_ID_BAR2_FN27 |  | constant 0x15b |
+| | | | | MMU_ENG_ID_BAR2_FN28 |  | constant 0x15c |
+| | | | | MMU_ENG_ID_BAR2_FN29 |  | constant 0x15d |
+| | | | | MMU_ENG_ID_BAR2_FN30 |  | constant 0x15e |
+| | | | | MMU_ENG_ID_BAR2_FN31 |  | constant 0x15f |
+| | | | | MMU_ENG_ID_BAR2_FN32 |  | constant 0x160 |
+| | | | | MMU_ENG_ID_BAR2_FN33 |  | constant 0x161 |
+| | | | | MMU_ENG_ID_BAR2_FN34 |  | constant 0x162 |
+| | | | | MMU_ENG_ID_BAR2_FN35 |  | constant 0x163 |
+| | | | | MMU_ENG_ID_BAR2_FN36 |  | constant 0x164 |
+| | | | | MMU_ENG_ID_BAR2_FN37 |  | constant 0x165 |
+| | | | | MMU_ENG_ID_BAR2_FN38 |  | constant 0x166 |
+| | | | | MMU_ENG_ID_BAR2_FN39 |  | constant 0x167 |
+| | | | | MMU_ENG_ID_BAR2_FN40 |  | constant 0x168 |
+| | | | | MMU_ENG_ID_BAR2_FN41 |  | constant 0x169 |
+| | | | | MMU_ENG_ID_BAR2_FN42 |  | constant 0x16a |
+| | | | | MMU_ENG_ID_BAR2_FN43 |  | constant 0x16b |
+| | | | | MMU_ENG_ID_BAR2_FN44 |  | constant 0x16c |
+| | | | | MMU_ENG_ID_BAR2_FN45 |  | constant 0x16d |
+| | | | | MMU_ENG_ID_BAR2_FN46 |  | constant 0x16e |
+| | | | | MMU_ENG_ID_BAR2_FN47 |  | constant 0x16f |
+| | | | | MMU_ENG_ID_BAR2_FN48 |  | constant 0x170 |
+| | | | | MMU_ENG_ID_BAR2_FN49 |  | constant 0x171 |
+| | | | | MMU_ENG_ID_BAR2_FN50 |  | constant 0x172 |
+| | | | | MMU_ENG_ID_BAR2_FN51 |  | constant 0x173 |
+| | | | | MMU_ENG_ID_BAR2_FN52 |  | constant 0x174 |
+| | | | | MMU_ENG_ID_BAR2_FN53 |  | constant 0x175 |
+| | | | | MMU_ENG_ID_BAR2_FN54 |  | constant 0x176 |
+| | | | | MMU_ENG_ID_BAR2_FN55 |  | constant 0x177 |
+| | | | | MMU_ENG_ID_BAR2_FN56 |  | constant 0x178 |
+| | | | | MMU_ENG_ID_BAR2_FN57 |  | constant 0x179 |
+| | | | | MMU_ENG_ID_BAR2_FN58 |  | constant 0x17a |
+| | | | | MMU_ENG_ID_BAR2_FN59 |  | constant 0x17b |
+| | | | | MMU_ENG_ID_BAR2_FN60 |  | constant 0x17c |
+| | | | | MMU_ENG_ID_BAR2_FN61 |  | constant 0x17d |
+| | | | | MMU_ENG_ID_BAR2_FN62 |  | constant 0x17e |
+| | | | | MMU_ENG_ID_BAR2_FN63 |  | constant 0x17f |
+| | | | 4:0 | FAULT_TYPE |  | [16 values](#gh100-nv_pfault_fault_type) |
+| | | | 14:8 | CLIENT |  | [212 values](#gh100-nv_pfault_client) |
+| | | | 19:16 | ACCESS_TYPE |  | [14 values](#gh100-nv_pfault_access_type) |
+| | | | 20 | MMU_CLIENT_TYPE |  | GPC=0, HUB=1 |
+| | | | 28:24 | GPC_ID |  |  |
+| | | | 29 | PROTECTED_MODE |  |  |
+| | | | 30 | REPLAYABLE_FAULT_EN |  |  |
+| | | | 31 | VALID |  |  |
 
 #### gh100 NV_PFAULT_FAULT_TYPE
 

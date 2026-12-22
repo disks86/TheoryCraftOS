@@ -835,7 +835,7 @@ GMEM alignment of the render area 16 x 4 pixels; number of SP cores = num_ccu.
 ### Raw "magic" register values
 
 User-mode drivers write these registers once per command stream (non-context registers, written with plain
-CP_TYPE4 writes before any draw state). Meaning of most of these bits is not documented (unverified); the values
+CP_TYPE4 writes before any draw state). No source names most of these bits (the named ones are in AdrenoA6xx.md 11.1; open gap in its section 19); the values
 match what the proprietary driver writes. Fields Mesa adjusts at run time: TPL1_DBG_ECO_CNTL.
 LINEAR_MIPMAP_FALLBACK_IN_BLOCKS, TPL1_DBG_ECO_CNTL1.TP_UBWC_FLAG_HINT, SP_CHICKEN_BITS.EOLM_ENABLE (all left
 clear on A6xx except where the value below sets them).

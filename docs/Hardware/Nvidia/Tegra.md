@@ -19,8 +19,9 @@ Tegra-specific parts. See [NVE0Kepler.md](NVE0Kepler.md) for the Kepler graphics
 for Maxwell and Pascal (GM20B, GP10B), [MemoryAndFifo.md](MemoryAndFifo.md) for the GPU MMU, channels and FIFO,
 [Falcon.md](Falcon.md) for the Falcon micro-controller (VIC, NVDEC, NVJPG, and the GPU's FECS, GPCCS and PMU),
 [ShaderIsa.md](ShaderIsa.md) for the shader instruction sets, [DisplayEvo.md](DisplayEvo.md) for the discrete-GPU display engine
-(the Tegra display is a different design), [GspRm.md](GspRm.md) (not used by any Tegra GPU) and [VideoBios.md](VideoBios.md)
-(Tegra has no VBIOS).
+(the Tegra display up to Tegra194 is a different design; Tegra234 and Tegra264 use that engine through the DCE, see
+[Tegra.Display234.md](Tegra.Display234.md)), [GspRm.md](GspRm.md) (used by the Tegra264 GPU and, for its RPC format, by the
+Tegra234/264 display) and [VideoBios.md](VideoBios.md) (Tegra has no VBIOS).
 
 Companion files:
 
@@ -28,6 +29,22 @@ Companion files:
   DPAUX blocks (generated from the register headers).
 - [Tegra.Tables.md](Tegra.Tables.md): per-chip constant tables (SOR HDMI and DP drive settings, HDMI TMDS settings, display
   controller features and format lists, the window scaler coefficients, the default output LUT and the host1x stream-ID tables).
+- [Tegra.Gr2dGr3d.md](Tegra.Gr2dGr3d.md): the gr2d register set and operations, the gr3d register database, the vertex,
+  linker and fragment shader encodings (from the grate reverse-engineering project and the opentegra X driver).
+- [Tegra.VideoEngines.md](Tegra.VideoEngines.md): how jobs are sent to VIC, NVDEC, NVJPG and NVENC, their method tables, the
+  VIC 3.0-4.2 and 5.x configuration structures and the NVDEC and NVJPG picture-setup structures, with every field's offset
+  (generated from NVIDIA's published class headers and the libdrm Tegra tests), and every interrupt and error code those headers
+  define.
+- [Tegra.Nvenc.md](Tegra.Nvenc.md): the NVENC driver structures (H.264, H.265, VP8, VP9 and AV1 picture set-up, rate control,
+  status and statistics) and the magic value of each interface revision (generated from open-gpu-doc `nvenc_drv.h`).
+- [Tegra.IntegratedGpus.md](Tegra.IntegratedGpus.md): the Tegra194 (GV11B), Tegra234 (GA10B) and Tegra264 (GB10B) integrated
+  GPUs: device-tree resources, power, clocks and static power gating, power-on order, priv ring, interrupt trees, memory path
+  (NVLINK, atomics, compression), syncpoint shim, clock gating, firmware and RISC-V secure boot (from NVIDIA's nvgpu driver).
+- [Tegra.IntegratedGpuRegisters.md](Tegra.IntegratedGpuRegisters.md): every register, field and value of the GV11B and GA10B
+  hardware headers, their clock-gating production lists, the published GB10B registers and the DCE registers (generated).
+- [Tegra.Display234.md](Tegra.Display234.md): the Tegra234/Tegra264 display: NVDisplay driven by OpenRM through the Display
+  Controller Engine (DCE): SoC resources, chip identification and classes, the DCE boot, admin and IVC protocol, the RPCs and
+  events, interrupts, memory and bandwidth.
 
 ## 1. Scope and identification
 
@@ -42,9 +59,9 @@ Companion files:
 | Tegra132 | Tegra K1 (64-bit, Denver) | HW04 | as Tegra124 | | as Tegra124 | GK20A |
 | Tegra210 | Tegra X1 | HW05 | 2 DCs, SOR (DP), SOR1 (HDMI/DP), DSI (x2..4) | | VIC 0x21, NVDEC 0x21, NVJPG 0x21 | GM20B |
 | Tegra186 | Tegra X2 (Parker) | HW06 | display hub, 3 heads, 6 windows, SOR0-1 | | VIC 0x18, NVDEC 0x18 | GP10B |
-| Tegra194 | Xavier | HW07 | display hub, 3 heads, 6 windows, SOR0-3 | | VIC 0x19, NVDEC 0x19 | (Volta, not in nouveau) |
-| Tegra234 | Orin | HW08 | (not in the Tegra DRM driver) | | VIC 0x23, NVDEC 0x23 (RISC-V) | (Ampere, not in nouveau) |
-| Tegra264 | Thor | HW10 | (not in the Tegra DRM driver) | | VIC 0x264 (RISC-V) | (not in nouveau) |
+| Tegra194 | Xavier | HW07 | display hub, 3 heads, 6 windows, SOR0-3 | | VIC 0x19, NVDEC 0x19 | GV11B (Volta; nvgpu, Tegra.IntegratedGpus.md) |
+| Tegra234 | Orin | HW08 | NVDisplay v04_02 through the DCE (Tegra.Display234.md) | | VIC 0x23, NVDEC 0x23 (RISC-V) | GA10B (Ampere; nvgpu) |
+| Tegra264 | Thor | HW10 | NVDisplay v05_01 through the DCE (Tegra.Display234.md) | | VIC 0x264 (RISC-V) | GB10B (Blackwell; PCI function, OpenRM) |
 
 The "version" numbers are the values that the Linux driver reports to user space through CHANNEL_OPEN (section 17). The host1x
 hardware revisions are named HW01 to HW10 after the Linux register header directories (`host1x0N`).
@@ -53,19 +70,23 @@ hardware revisions are named HW01 to HW10 after the Linux register header direct
 
 - None of these blocks has a PCI ID. They are platform devices found through the device tree by compatible string. The display and
   host1x compatibles are `nvidia,tegraXXX-host1x`, `-dc`, `-display` (Tegra186/194 hub), `-hdmi`, `-dsi`, `-sor`, `-sor1` (Tegra210),
-  `-dpaux`, `-gr2d`, `-gr3d`, `-vic`, `-nvdec`, `-nvjpg`, `-mipi`. The GPUs are `nvidia,gk20a`, `nvidia,gm20b` and `nvidia,gp10b`.
+  `-dpaux`, `-gr2d`, `-gr3d`, `-vic`, `-nvdec`, `-nvjpg`, `-mipi`. The GPUs are `nvidia,gk20a`, `nvidia,gm20b`, `nvidia,gp10b`,
+  `nvidia,gv11b` and `nvidia,ga10b`; the Tegra234/264 display is `nvidia,tegra234-display` / `nvidia,tegra264-display` with its
+  DCE `nvidia,tegra234-dce` / `nvidia,tegra264-dce`. The Tegra264 GPU is a PCI function (10de:2b00 or 10de:3400).
 - The integrated GPU has the usual NVIDIA BOOT_0 register at BAR0 offset 0 (see [NVE0Kepler.md](NVE0Kepler.md)); nouveau reads the
-  chipset from it: 0xea = GK20A, 0x12b = GM20B, 0x13b = GP10B.
+  chipset from it: 0xea = GK20A, 0x12b = GM20B, 0x13b = GP10B. NVIDIA's drivers read 0x15B = GV11B, 0x17B = GA10B and
+  architecture 0x1A implementation 0xB = GB10B ([Tegra.IntegratedGpus.md](Tegra.IntegratedGpus.md) section 2).
 - The Falcon engines identify themselves through the firmware image (section 8); the hardware version is a per-compatible constant.
 - The GPU speedo value and speedo id, which select the voltage tables (section 15), come from the SoC fuses (`tegra_sku_info`).
 
 ### 1.3 Not covered
 
-- Tegra194+ GPUs (Volta and later integrated GPUs) and the Tegra234/264 display: no driver in the reference trees.
 - NVENC, OFA, the camera (VI/CSI/ISP) engines and the audio (HDA) controller itself; only their host1x class IDs and MLOCK
   registers are listed.
-- HDCP: the SOR and HDMI register maps define HDCP registers, but no reference driver programs them.
-- LVDS output through the SOR on Tegra124 is declared but not implemented by the reference driver (section 19).
+- HDCP 2.x, and HDCP 1.x on Tegra186 and later, where the keys and the enable go through a trusted-OS application and the TSEC
+  firmware that the host operating system cannot drive itself (section 12.13). HDCP 1.x on the Tegra20-124 HDMI block and the
+  Tegra124/210 SOR is covered in section 12.13 from NVIDIA's downstream kernel.
+- The analogue meaning of the SOR PLL fields (currents, voltages, loop filter values); only their names and positions are known.
 
 ## 2. Sources
 
@@ -117,6 +138,59 @@ Mesa:
 - `mesa/src/gallium/drivers/tegra/tegra_screen.c`, `tegra_context.c`, `tegra_resource.h`: the gallium "tegra" driver (a wrapper
   around nouveau for scanout).
 - `mesa/src/gallium/winsys/tegra/drm/tegra_drm_winsys.c`.
+
+Other sources (each fact taken from one of them names it where it is used):
+
+- **NVIDIA downstream kernel 4.9** (L4T), cloned as `oe4t-linux-tegra-4.9` (OE4T/linux-tegra-4.9, commit 30a11c94, 2024-02-14):
+  `nvidia/drivers/video/tegra/host/host1x/hw_host1x0{1,2,3,4}_uclass.h`, `hw_host1x{5,6}_uclass.h`, `hw_host1x0*_sync.h`,
+  `hw_host1x0{2,4}_channel.h`, `hw_host1x{5,6}_channel.h` (CHANNELCTRL, gather filter, MLOCK_TIMEOUT),
+  `host1x_syncpt.c`, `host1x_channel_t186.c`, `t186/hardware_t186.h`, `t194/hardware_t194.h` (host methods, MLOCK owner registers,
+  MLOCK IDs); `nvidia/drivers/video/tegra/dc/dc.c`, `dc_reg.h`, `dc_priv.h`, `window.c` (interrupt set-up, window header),
+  `sor_regs.h`, `sor_regs_t19x.h`, `sor_t19x.c`, `sor.c`, `dp.c` (SOR PLL and pad fields, DP MISC1 override, DP watermark), `dsi.c`, `dc.h` (DSI formats and clocks),
+  `hdmi_reg.h`, `hdmihdcp.c` (HDMI block, HDCP), `nvdisp/hw_win_nvdisp.h`, `nvdisp/nvdisp_win.c` (nvdisplay window);
+  `nvidia/drivers/soc/tegra/fuse/kfuse.c` (KFUSE).
+- **NVIDIA out-of-tree modules** for Linux 6.x (L4T r36+), cloned as `oe4t-linux-nv-oot` (OE4T/linux-nv-oot, commit 6e071c06,
+  2025-11-25): `drivers/gpu/host1x/hw/hw_host1x08_common.h`, `cdma_hw.c`; `drivers/gpu/drm/tegra/nvdec.c`, `nvenc.c`, `nvjpg.c`,
+  `ofa.c`, `vic.c`, `vic.h`, `riscv.c`, `util.c` (engine power gating, actmon and stream-ID set-up).
+- **Android Tegra kernel**, `android.googlesource.com/kernel/tegra`, commit a075f8ab, `drivers/video/tegra/dc/lvds.c`, `sor.c`,
+  `sor_regs.h` (Tegra124 LVDS through the SOR).
+- **nvgpu** (NVIDIA downstream GPU driver, commit 7fbefcbf, 2023-11-10): `drivers/gpu/nvgpu/gp10b/pmu_gp10b.c`,
+  `include/nvgpu/pmuif/gpmuif_acr.h`, `common/ltc/ltc_gp10b.c`, `include/nvgpu/hw/gp10b/hw_ltc_gp10b.h`, `gk20a/pmu_gk20a.c`,
+  `include/nvgpu/hw/gk20a/hw_pwr_gk20a.h`, `common/pmu/pmu_perfmon.c`.
+- **NVIDIA open-gpu-doc** (commit 9fdf5c40, 2026-06-09): `classes/video/clc5b0.h` (NVDEC), `clceb6.h` and `vic_ceb6_types.h`
+  (VIC 5.1), `cle7d0.h` (NVJPG), `clc5b7.h` and `nvenc_drv.h` (NVENC), `nvdec_drv.h`, `nvjpg_drv.h`.
+- **NVIDIA open-gpu-kernel-modules**: `src/common/inc/swref/published/hopper/gh100/dev_riscv_pri.h` (RISC-V BCR registers).
+- **NVIDIA host1x application note** (download.nvidia.com/tegra-public-appnotes/host1x.html, revision 1 of 2013-01-10): syncpoint conditions.
+- **grate** (github.com/grate-driver/grate, commit ce8c4d2c): `docs/*.md` (command stream, gr3d units, vertex and fragment shader
+  ISA, linker), `include/tgr_3d.xml.h` (gr3d register database), `src/libhost1x/host1x-gr2d.c`.
+- **xf86-video-opentegra** (github.com/grate-driver/xf86-video-opentegra, commit 9be4b4aa): `src/exa/copy_2d.c`, `solid_2d.c`,
+  `exa.h` (gr2d programming).
+- **vaapi-tegra-driver** (Mikko Perttunen, commit 49a56d39): `engine_headers/vic04.h`, `nvdec.h`, `engines/vic.cpp`,
+  `engines/nvdec.cpp` (VIC 4.x and NVDEC programming on Tegra210/186/194).
+- **host1x uapi-test** (Mikko Perttunen, commit ad8a69e2, 2026-03-30): `src/soc.rs`, `src/tests/vic.rs`, `src/tests/nvdec.rs`
+  (VIC 4.x and 5.1 clear, NVDEC MPEG-2 decode, condition shift per SoC).
+- **libdrm** (freedesktop.org, commit 92e145c): `tegra/channel.c` (condition shift per engine version) and `tests/tegra/`
+  (`vic30.h`-`vic42.h` VIC 3.0-4.2 configuration structures and methods, NVIDIA copyright; `vic*.c` clear, blit and flip tests).
+- Patch description and review on the linux-kernel and dri-devel lists: "gpu: host1x: Enable gather filter" (Mikko Perttunen,
+  2017; versions 1-3, lkml.iu.edu hypermail 1708.2 and 1709.3).
+- **linux-firmware** `nvidia/tegra*/` and `WHENCE`: which engine images exist per SoC (containers inspected only); `nvidia/gv11b/`
+  (file names only).
+- **nvgpu rel-36** (OE4T/linux-nvgpu branch rel-36, commit a4145c7b, 2025-09-23), cloned as `oe4t-linux-nvgpu-r36`: the GV11B and
+  GA10B driver (`drivers/gpu/nvgpu/os/linux/platform_gv11b_tegra.c`, `platform_ga10b_tegra.c`, `module.c`, `nvhost_host1x.c`;
+  `common/init/nvgpu_init.c`; `hal/init/hal_gv11b.c`, `hal_ga10b.c`; `hal/mc/mc_intr_ga10b_fusa.c`; `hal/fb/`, `hal/cbc/`,
+  `hal/mssnvlink/`, `hal/sync/`; `common/acr/`, `common/riscv/riscv.c`; `include/nvgpu/hw/gv11b/`, `hw/ga10b/`;
+  `hal/power_features/cg/*_gating_reglist.c`). Used in [Tegra.IntegratedGpus.md](Tegra.IntegratedGpus.md) and
+  [Tegra.IntegratedGpuRegisters.md](Tegra.IntegratedGpuRegisters.md).
+- **NVIDIA out-of-tree modules r38.4** (OE4T/linux-nv-oot branch l4t/l4t-r38.4, commit 33227347, 2025-12-10), cloned as
+  `oe4t-linux-nv-oot-r38`: the DCE driver `drivers/platform/tegra/dce/` and its interface headers, `include/linux/platform/tegra/dce/`.
+  Used in [Tegra.Display234.md](Tegra.Display234.md).
+- **L4T device trees**: OE4T/t23x-public-dts (commit 652190df, 2025-12-04; `nv-soc/tegra234-soc-overlay.dtsi`,
+  `tegra234-soc-display-overlay.dtsi`) and OE4T/t264-public-dts (l4t/l4t-r38.2.1, commit 33278109, 2025-08-08): the
+  Tegra234/264 GPU, display and DCE nodes.
+- **NVIDIA open-gpu-kernel-modules 620.85.02** (commit f6913565, 2026-12-01), the Tegra parts: `kernel-open/nvidia/nv-platform.c`,
+  `nv-platform-pm.c`, `nv-clk.c`, `nv-imp.c`, `nv-ipc-soc.c`, `nv-tegra-clk.c`; `src/nvidia/src/kernel/gpu/dce_client/`;
+  `src/nvidia/inc/kernel/vgpu/rpc_global_enums.h`; `src/nvidia-modeset/src/nvkms*.c`; the published `blackwell/gb10b/` and
+  `disp/v04_02`, `v05_01` headers. Used in Tegra.IntegratedGpus.md (Tegra264) and Tegra.Display234.md.
 
 ## 3. Hardware overview
 
@@ -173,6 +247,10 @@ MMIO aperture that the CPU may write directly, and the engines that execute work
 - **Outputs**: RGB (parallel, on the DC's own pins), HDMI block (Tegra20-124, a SOR-like TMDS encoder of its own), DSI controllers
   (MIPI DSI video and command mode, one or two gangs), SOR (serial output resource: DP, eDP, HDMI; Tegra124 SOR has LVDS),
   DPAUX for SOR's AUX channel and its own pad mux (AUX or I2C).
+- **Tegra234 and Tegra264**: the discrete GPUs' NVDisplay engine (IP v04_02 and v05_01), programmed by a resource manager that
+  runs on the Display Controller Engine (DCE), a Cortex-R5 in the SoC; the CPU talks to it through IVC queues and HSP
+  mailboxes. The whole design is in [Tegra.Display234.md](Tegra.Display234.md); this document's display sections stop at
+  Tegra194.
 
 ### 3.5 Integrated GPUs
 
@@ -182,6 +260,11 @@ MMIO aperture that the CPU may write directly, and the engines that execute work
 - BAR0 (registers) and BAR1 (aperture) are plain MMIO resources. There is one "stall" interrupt line. The GPU uses only system memory,
   through the SoC memory controller; when the SMMU is used, the GPU sets a high address bit in the page table entries to send the
   access through it (section 9.4).
+- GV11B (Tegra194): one GPC, four TPCs (Volta, 8 SMs), one FBP. GA10B (Tegra234): two GPCs of four TPCs (Ampere, 16 SMs), two
+  FBPs. Both reach memory through NVLINK-attached memory-controller clients that bypass the SMMU, use physical addresses in the
+  GPU page tables, and boot their GR firmware through ACR secure boot (GV11B on the PMU Falcon, GA10B as RISC-V images on the
+  GSP). GA10B has four interrupt lines, one per interrupt subtree. GB10B (Tegra264) is a PCI function driven through the GSP.
+  All three are described in [Tegra.IntegratedGpus.md](Tegra.IntegratedGpus.md).
 
 ## 4. Bus resources
 
@@ -253,6 +336,9 @@ The SOR registers a `sorN_pad_clkout` clock provider (the pad output clock) when
   NA-mode PLL), "pwr" (PMU clock, set to 204 MHz).
 - Supply "vdd" (GK20A, GM20B; not GP10B, where the power domain handles it).
 - DMA mask: `iommu_bit` bits: 34 on GK20A and GM20B, 36 on GP10B.
+- GV11B and GA10B resources (BAR0, BAR1, the "stall"/"nonstall" lines, the BPMP clocks, the GPU power domain and the NVLINK
+  interconnect paths): [Tegra.IntegratedGpus.md](Tegra.IntegratedGpus.md) section 3. The Tegra234/264 display and DCE
+  resources: [Tegra.Display234.md](Tegra.Display234.md) section 3.
 
 ## 5. Register reference
 
@@ -355,8 +441,23 @@ SYNCPT_PROT_EN.CH_EN turns on the per-syncpoint channel protection that SYNCPT_C
 increment only the syncpoints assigned to it. The driver sets it at init when it owns the hypervisor aperture (section 7.1).
 
 HW08 common region MLOCK registers, one per engine: OFA 0x4050, NVJPG1 0x4070, VIC 0x4078, NVENC 0x407c, NVDEC 0x4080, NVJPG 0x4084.
-HW10: VIC 0x4060. The timeout path releases a hung engine's MLOCK by writing **0** to its register (`cdma_hw.c`). The meaning of
-the other bits is not given in the sources (unverified).
+HW10: VIC 0x4060. The timeout path releases a hung engine's MLOCK by writing **0** to its register (`cdma_hw.c`; NVIDIA's
+out-of-tree `oe4t-linux-nv-oot/drivers/gpu/host1x/hw/cdma_hw.c` does the same and adds the OFA and NVJPG1 offsets). Neither header
+(`hw_host1x08_common.h` in mainline or in nv-oot) defines a field inside these registers, and no driver reads them, so the content
+of a read (owner channel, locked flag) is unknown; only "write 0 releases" is documented.
+
+Other common-region registers (nv-oot `hw_host1x08_common.h`): INTR_CPU0_MASK 0x04, THOST_INTRSTATUS 0x1c, THOST_INTRMASK 0x30,
+THOST_GLOBAL_INTRMASK 0x44. The per-engine activity-monitor interrupt bits in THOST_INTRSTATUS and THOST_INTRMASK are NVENC 2, VIC 3,
+NVDEC 4, NVJPG 5, NVJPG1 6, OFA 7.
+
+MLOCK owner on HW01-HW04 (NVIDIA downstream `hw_host1x01_sync.h`, `hw_host1x04_sync.h`, `host1x_syncpt.c`): MLOCK(n) at sync
+offset 0x2c0 + 4n reads **0** when the read has just acquired the lock (non-zero: someone else holds it) and a write of 0 releases
+it; MLOCK_OWNER(n) at 0x340 + 4n has CH_OWNS bit 0, CPU_OWNS bit 1 and the owning channel in bits 11:8. MLOCK numbers on
+HW06/HW07 (downstream `t186/hardware_t186.h`, `t194/hardware_t194.h`): 24 MLOCKs on Tegra186 and 32 on Tegra194; NVCSI 7, ISP 8,
+VI 16, VIC 17, NVENC 18, NVDEC 19, NVJPG 20, TSEC 21, TSECB 22, and on Tegra194 NVENC1 29 and NVDEC1 31. The downstream Tegra186
+driver also programs a per-channel MLOCK timeout: host1x clock in kHz times 16 ms (times a per-engine factor) into the channel
+register MLOCK_TIMEOUT (channel offset 0x88), after writing 1 to the channel INTRMASK (0x80) (`host1x_channel_t186.c`,
+`hw_host1x6_channel.h`; only when it owns the engines).
 
 ### 5.3 Host class methods (class 0x01)
 
@@ -366,16 +467,43 @@ the other bits is not given in the sources (unverified).
 | WAIT_SYNCPT | 0x08 | INDX bits 31:24, THRESH bits 23:0 |
 | WAIT_SYNCPT_BASE | 0x09 | INDX 31:24, BASE_INDX 23:16, OFFSET 15:0 |
 | LOAD_SYNCPT_BASE | 0x0b | BASE_INDX 31:24, VALUE 23:0 |
-| INCR_SYNCPT_BASE | (unverified) | BASE_INDX 31:24, OFFSET 23:0. The headers give the fields but not the method offset |
-| INDOFF | 0x2d | indirect access: INDBE (byte enables) 31:28, AUTOINC 27, INDMODID (module ID) 25:18, INDROFFSET (word offset) 17:2, RWN bit 0 (1 = read) |
+| INCR_SYNCPT_BASE | 0x0c | BASE_INDX 31:24, OFFSET 23:0: adds OFFSET to syncpoint base BASE_INDX (HW01-HW05; NVIDIA downstream `hw_host1x01_uclass.h` and `hw_host1x04_uclass.h`, grate `include/tgr_3d.xml.h`; the HW06 downstream header no longer lists it) |
+| INDOFF2 | 0x2c | second indirect-offset method (grate `tgr_3d.xml.h`; no field layout is published) |
+| INDOFF | 0x2d | indirect access: INDBE (byte enables) 31:28, AUTOINC 27, INDMODID (module ID) 25:18, INDROFFSET (word offset) 17:2, RWN bit 0 (1 = read). Downstream `hw_host1x01_uclass.h` adds SPOOL bit 26, a frame-buffer form with INDOFFSET in bits 25:2, and ACCTYPE bit 1 (0 = register access through INDMODID/INDROFFSET, 1 = memory access through INDOFFSET) |
+| INDDATA | 0x2e | data word for the indirect access set up by INDOFF (downstream `hw_host1x01_uclass.h`) |
 | LOAD_SYNCPT_PAYLOAD_32 | 0x4e | 32-bit payload for the next WAIT_SYNCPT_32 (HW02+; not in the HW01 header) |
 | WAIT_SYNCPT_32 | 0x50 | syncpoint index; waits until the syncpoint reaches the 32-bit payload (HW02+) |
 
-The firewalls (section 10.7) treat host-class word offset **0x2b** as an address register, not INDOFF (0x2d). The headers do not
-name 0x2b (unverified; it is probably the indirect-access memory-address method).
+INDMODID values for INDOFF register access (downstream `hw_host1x01_uclass.h`, Tegra20/30 module numbering): host1x 0, MPE 1, VI 2,
+EPP 3, ISP 4, gr2d 5, gr3d 6, display 8, display B 9, HDMI 10, TVO 11, DSI 12, DSI B 16.
 
-INCR_SYNCPT condition: the HW06+ submit path uses condition 4 ("operation done" of the engine selected by the preceding
-SETCLASS); the meaning of the other condition codes is not given by the reference sources (unverified).
+The firewalls (section 10.7) treat host-class word offset **0x2b** as an address register, not INDOFF (0x2d). No header (mainline,
+downstream HW01-HW06, grate) names a host-class method 0x2b: the downstream lists jump from 0x0c to INDOFF at 0x2d, and grate's
+list from 0x0c to INDOFF2 at 0x2c. Word 0x2b is, however, the
+gr2d destination base address register DSTBA ([Tegra.Gr2dGr3d.md](Tegra.Gr2dGr3d.md)), and both firewalls are entered from the gr2d
+and gr3d clients, so the host-class check probably duplicates the gr2d rule by mistake. Treating it as an address register is safe
+either way (it only adds a relocation check).
+
+INCR_SYNCPT conditions (downstream `hw_host1x01_uclass.h` and `hw_host1x6_uclass.h`; grate `tgr_3d.xml.h`; meanings from NVIDIA's
+public host1x application note, section "Syncpoints"):
+
+| COND | Name | Increment happens when |
+|---|---|---|
+| 0 | IMMEDIATE | the method is processed |
+| 1 | OP_DONE | every operation the engine was given before this method has completed |
+| 2 | RD_DONE | the engine has finished reading the buffers of the previous operations (they may be reused) |
+| 3 | REG_WR_SAFE | further register writes to the engine can be accepted without stalling |
+| 4 | (no name) | used twice by the mainline (and nv-oot) HW06+ submit path, `channel_hw.c`: after entering the engine class with an invalid stream ID and before switching to the real stream ID, and after the job's gathers and before releasing the MLOCK; both times followed by a host WAIT on that increment |
+
+The condition field is 8 bits wide at bit 8 on HW01-HW05 and at bit 10 on HW06 and later (the host1x uapi-test `src/soc.rs` picks
+shift 10 whenever the SoC has more than 255 syncpoints; libdrm's `tegra/channel.c`, commit 92e145c, uses shift 8 for engine
+versions 0x20, 0x30, 0x35, 0x40 and 0x21 and shift 10 for 0x18 and 0x19). grate's `tgr_3d.xml.h` gives the field as only 3 bits (mask 0x700, bits 10:8) on Tegra20/30; the
+NVIDIA headers give 8 bits; values 0-4 fit either. Condition 4 is not named in any header. The only description is mainline's
+comment beside both uses in `channel_hw.c`: the increment is there to make sure the engine is idle (before the stream ID changes,
+and before the MLOCK is released), which suggests "engine idle" as opposed to condition 1's "operations done"; that reading is an
+inference. The vaapi-tegra-driver (`engines/nvdec.cpp`, commit 49a56d3) and the uapi-test (`src/tests/vic.rs` and `nvdec.rs`,
+commit ad8a69e) end their VIC and NVDEC jobs with condition 1 from user space; the uapi-test's SoC table covers chip IDs 0x20 to
+0x26 (Tegra20 to Tegra264), the vaapi driver Tegra210 and later; neither records a hardware result.
 
 Class IDs (`include/linux/host1x.h`): HOST1X 0x01, NVJPG1 0x07, NVENC 0x21, NVENC1 0x22, GR2D 0x51, GR2D_SB 0x52, VIC 0x5D, GR3D 0x60,
 NVJPG 0xC0, NVDEC 0xF0, NVDEC1 0xF5, OFA 0xF8.
@@ -398,7 +526,12 @@ Full tables: [Tegra.DisplayRegisters.md](Tegra.DisplayRegisters.md), section "Di
 0xa00 + 0x200 x window index on the legacy controller (window A = 0, B = 1, C = 2; the cursor plane of Tegra20-114 is window C) and
 0xa00 + 0x300 x window index on nvdisplay (windows 0-5, through the hub; any head's DC aperture reaches every window). On the legacy
 controller the same registers are also reachable at their logical offsets after selecting the window in DC_CMD_DISPLAY_WINDOW_HEADER
-(WINDOW_A/B/C_SELECT) (unverified: the reference driver only uses the per-window apertures).
+(0x042). NVIDIA's downstream driver uses only this form (`oe4t-linux-tegra-4.9/nvidia/drivers/video/tegra/dc/window.c`,
+`dc_priv.h`): it writes `WINDOW_A_SELECT << index` to 0x042 and then writes DC_WIN_* and DC_WINBUF_* at their logical word offsets.
+Select bits (downstream `dc_reg.h`): WINDOW_A_SELECT bit 4, B bit 5, C bit 6, D bit 7, H bit 8 (windows D and H exist on Tegra114
+and Tegra124 downstream configurations). The matching DC_CMD_STATE_CONTROL bits for the extra windows are WIN_D_ACT_REQ bit 4,
+WIN_H_ACT_REQ bit 5, WIN_D_UPDATE bit 12, WIN_H_UPDATE bit 13 (downstream `dc_reg.h`). Mainline uses only the per-window apertures;
+both forms reach the same registers.
 
 **Double buffering.** Most DC registers are "assembly" registers: a write goes to a shadow copy, which becomes "active" when the
 matching ACT_REQ bit of DC_CMD_STATE_CONTROL is honoured at the next frame start. DC_CMD_STATE_ACCESS selects which copy is read:
@@ -411,9 +544,26 @@ DC_CMD_STATE_CONTROL bits: GENERAL_ACT_REQ 0, WIN_A/B/C_ACT_REQ 1-3 (nvdisplay: 
 Interrupt bits (shared by DC_CMD_INT_STATUS, MASK, ENABLE, TYPE and POLARITY; the generated table lists them under POLARITY):
 CTXSW 0, FRAME_END 1, VBLANK 2, V_PULSE3 4, V_PULSE2 5, REGION_CRC 6, REG_TMOUT 7, WIN_A_UF 8, WIN_B_UF 9, WIN_C_UF 10, MSF 12,
 WIN_A_OF 14, WIN_B_OF 15, WIN_C_OF 16, HEAD_UF 23 (nvdisplay), SD3_BUCKET_WALK_DONE 24, DSC_OBUF_UF 26, DSC_RBUF_UF 27, DSC_BBUF_UF 28,
-DSC_TO_UF 29 (`dc.h`). STATUS is write-1-to-clear. ENABLE turns the source on, MASK routes
-it to the interrupt line, TYPE selects edge (1) or level (0) and POLARITY selects the active level/edge (unverified semantics of TYPE
-and POLARITY; the reference driver sets both to the same underflow/overflow masks).
+DSC_TO_UF 29 (`dc.h`). NVIDIA's downstream `dc_reg.h` names more bits: H_BLANK 3, SPI_BUSY 7, SSF 13, GPIO_0/1/2 18-20,
+HC_UF 23 (cursor underflow on the legacy controller), WIN_D_UF 24 (SMARTDIM on nvdisplay) and WIN_T_UF 25.
+
+STATUS is write-1-to-clear. ENABLE turns the source on and MASK routes it to the interrupt line. TYPE and POLARITY take one bit
+per source with the same layout. Neither mainline nor the downstream header defines what their two values mean (edge or level,
+high or low): the headers give the field names only. What the drivers write:
+
+- mainline (`dc.c`), legacy controller: TYPE = POLARITY = the window A-C underflow and overflow bits;
+- mainline, nvdisplay: TYPE = the four DSC underflow bits (DSC_TO_UF, DSC_BBUF_UF, DSC_RBUF_UF, DSC_OBUF_UF); POLARITY = those
+  four plus SD3_BUCKET_WALK_DONE, HEAD_UF, MSF, REG_TMOUT, REGION_CRC, V_PULSE2, V_PULSE3, VBLANK and FRAME_END;
+- downstream Tegra210 `tegra_dc_init` (`oe4t-linux-tegra-4.9/nvidia/drivers/video/tegra/dc/dc.c`): TYPE = 0x00004700 (bits 8, 9,
+  10 and 14: windows A-C underflow and window A overflow); POLARITY = windows A-C overflow, windows A-C underflow, WIN_D_UF,
+  WIN_T_UF and HC_UF; then MEM_HIGH_PRIORITY = 0x00202020 and MEM_HIGH_PRIORITY_TIMER = 0x00010101; ENABLE = FRAME_END |
+  V_BLANK | every underflow bit (plus MSF in one-shot mode); MASK = every underflow bit; STATE_ACCESS = WRITE_MUX_ASSEMBLY |
+  READ_MUX_ASSEMBLY.
+
+Copy the values of the driver for the same controller (downstream on Tegra20-210, mainline on nvdisplay). On the legacy controller
+both drivers give the underflow sources TYPE = 1 and POLARITY = 1 and leave frame end and blanking at 0; mainline on nvdisplay sets
+POLARITY = 1 for frame end and blanking too but TYPE = 1 only for the DSC underflows. So the meaning of either value cannot be
+derived from the drivers alone; section 19 lists the hardware test.
 
 ### 5.5 SOR
 
@@ -426,16 +576,76 @@ Tegra194 except for these registers, which move:
 | PLL0..PLL3 | 0x17-0x1a | 0x163-0x166 | 0x169-0x16c |
 | DP_PADCTL0 / DP_PADCTL2 | 0x5c / 0x73 | 0x168 / 0x16a | 0x16e / 0x16f |
 
-Each HEAD_STATEn register has one copy per head (`+pipe`, word stride 1).
+Each HEAD_STATEn register has one copy per head (`+pipe`, word stride 1). Downstream (`sor_regs.h`, `sor_regs_t19x.h`) names the
+pad-control words DP_PADCTL(i) = base + i (base 0x5c, 0x168, 0x16e) and adds PLL4 right after PLL3 (0x167 on Tegra186, 0x16d on
+Tegra194; on Tegra194 bit 0 is MACROPLL_LOCK_READY). Mainline's DP_PADCTL2 is base + 2 on Tegra186 (0x16a) but base + 1 on
+Tegra194 (0x16f); the two sources disagree on which word that is for Tegra194, and mainline is the one this document follows.
 
 SOR_DP_PADCTL0 lane bits:
 
-- PD_TXD: named bits PD_TXD_2 = bit 0, PD_TXD_1 = bit 1, PD_TXD_0 = bit 2, PD_TXD_3 = bit 3. The driver also uses a numbered
-  form PD_TXD(x) = bit x, indexed by the physical pad lane from lane_map, which ignores that scrambled naming. The name says
-  "power down TX lane", but the lane sequencer code **sets** these bits for the lanes in use before a power-up sequence and clears
-  them all before a power-down (section 12.11). Their true polarity is unverified.
+- PD_TXD: named bits PD_TXD_2 = bit 0, PD_TXD_1 = bit 1, PD_TXD_0 = bit 2, PD_TXD_3 = bit 3. The polarity is inverted relative
+  to the name: NVIDIA's downstream `sor_regs.h` defines each PD_TXD_n with YES = 0 (lane powered down) and NO = 1, so **1 = lane
+  powered**. That is why the lane sequencer code sets the bits of the lanes in use before a power-up sequence and clears them all
+  before a power-down (section 12.11).
+- Named versus numbered bits: the driver also uses a numbered form PD_TXD(x) = bit x, indexed by the physical pad lane from
+  lane_map. The downstream driver (`sor.c`, `tegra_sor_get_pd_tx_bitmap`) instead sets the **named** bit PD_TXD_{xbar[i]} for each
+  logical lane i. Both give the same bits: on the chips whose lane map is 2, 1, 0, 3 the named bit k sits at bit lane_map[k], and
+  on Tegra210 (identity lane map) the crossbar default 2, 1, 0, 3 does the same remapping. The named order therefore encodes the
+  pad-to-lane wiring of the default crossbar.
 - CM_TXD(n) = bit 4+n: lane precharge (common-mode).
-- TX_PU (pull-up) and PAD_CAL_PD are in the table.
+- Downstream `sor_regs.h` names the rest of DP_PADCTL0: SPARE bits 31:25, VCO_2X bit 24, PAD_CAL_PD bit 23 (1 = calibration
+  power-down), TX_PU_ENABLE bit 22, REG_CTRL bits 21:20, VCMMODE bits 19:16 (0 tristate, 1 test mux, 2 weak pull-down, 4 strong
+  pull-down), TX_PU value bits 15:8 (the downstream driver uses 0x10 for RBR/HBR and 0x20 for HBR2). It names bits 7:4 COMODE_TXD
+  with the same crossed order as PD_TXD (bit 4 pairs with DP lane 2, bit 5 with lane 1, bit 6 with lane 0, bit 7 with lane 3).
+  DP_PADCTL0 is at 0x16e on Tegra194 (downstream `sor_regs_t19x.h`, as mainline).
+
+SOR PLL fields (downstream `sor_regs.h`; Tegra124/210 offsets, Tegra186+ as in the table above; Tegra.DisplayRegisters.md has the
+mainline names):
+
+| Register | Bits | Field | Values |
+|---|---|---|---|
+| PLL0 | 27:24 | ICHPMP (charge pump current) | |
+| PLL0 | 19:16 | FILTER (loop filter) | |
+| PLL0 | 13:12 | TXREG_LEVEL | V25 0, V15 1, V35 2, V45 3 |
+| PLL0 | 11:8 | VCOCAP | |
+| PLL0 | 7:6 | PLLREG_LEVEL | as TXREG_LEVEL |
+| PLL0 | 5 | PULLDOWN | 1 = enable |
+| PLL0 | 4 | RESISTORSEL | 0 = internal, 1 = external |
+| PLL0 | 2 | VCOPD | 1 = VCO powered down |
+| PLL0 | 0 | PWR | 1 = PLL off |
+| PLL1 | 29 | COHERENTMODE | |
+| PLL1 | 25:24 | LVDSCM | |
+| PLL1 | 23:20 | LOADADJ | |
+| PLL1 | 15 | TERM_COMPOUT (read-only) | termination comparator output |
+| PLL1 | 12:9 | TMDS_TERMADJ | OHM500 = 8 |
+| PLL1 | 8 | TMDS_TERM | 1 = termination on |
+| PLL1 | 4:0 | TMDS_IOCURRENT | |
+| PLL2 | 31:28 | MDIV | |
+| PLL2 | 27:26 | CLKGEN_MODE | LVDS 0, DP_TMDS 1 |
+| PLL2 | 25 | AUX9 (LVDSEN) | 0 = allow, 1 = override |
+| PLL2 | 24 | AUX8 (SEQ_PLLCAPPD_ENFORCE) | |
+| PLL2 | 23 | AUX7 (PORT_POWERDOWN) | |
+| PLL2 | 22 | AUX6 (BANDGAP_POWERDOWN) | |
+| PLL2 | 19 | AUX3 (ROTATE) | |
+| PLL2 | 18 | AUX2 | 0 = override power-down, 1 = allow power-down |
+| PLL2 | 17 | AUX1 (SEQ_PLLCAPPD) | 0 = allow, 1 = override |
+| PLL2 | 16 | AUX0 (SEQ_PLL_PULLDOWN) | 0 = allow, 1 = override |
+| PLL2 | 15:8 | NDIV | |
+| PLL2 | 7:4 | PDIV (the header also defines PDIV_MODE with mask bits 5:4 but a shift constant of 2; the driver uses only PDIV) | |
+| PLL2 | 0 | DCIR_PLL_RESET | 0 = override, 1 = allow |
+| PLL3 | 31:28 | BG_TEMP_COEFF | |
+| PLL3 | 27:24 | BG_VREF_LEVEL | |
+| PLL3 | 14 | PLL_BYPASS | 1 = enable |
+| PLL3 | 13 | PLLVDD_MODE | 0 = 1.8 V, 1 = 3.3 V |
+| PLL4 (0x167 on Tegra186, 0x16d on Tegra194 per downstream `sor_regs_t19x.h`) | 21 | LOCKDET | the HDMI 2.0 path polls it for 1 |
+
+Other downstream names: DP_MISC1_OVERRIDE at 0x16d on Tegra186 and 0x173 on Tegra194 (`sor_regs_t19x.h`): ENABLE bit 0,
+CNTL_TRIGGER bit 31 (write 1, reads 0 when done); DP_MISC1_BIT6 the next word (0x16e / 0x174), value 1 sets MISC1 bit 6. The
+downstream `dp.c` uses them to signal colorimetry through a VSC SDP: poll CNTL_TRIGGER for 0 (100 us steps), write 1 to
+DP_MISC1_BIT6, write CNTL_TRIGGER | ENABLE, then enable the generic infoframe in DP_AUDIO_CTRL; to undo, write CNTL_TRIGGER alone.
+CSTM (0x1b) has ROTDAT 30:28, ROTCLK 27:24, PLLDIV 21, LVDS_EN 16, LINKACTB 15, LINKACTA 14. The analogue meaning of the numeric fields (current per ICHPMP step, filter values, regulator voltages
+of the level codes beyond their names) is not given by any source; program them only with the values the sequences in sections
+12.11 and 12.14 use.
 
 Per-SoC SOR constants:
 
@@ -521,7 +731,36 @@ RISC-V boot-ROM registers (NVDEC on Tegra234, `riscv.c`):
 | 0x4670 / 0x4674 | BCR_DMAADDR_PKCPARAM_LO / HI | manifest address >> 8 |
 | 0x4678 / 0x467c | BCR_DMAADDR_FMCCODE_LO / HI | code address >> 8 |
 | 0x4680 / 0x4684 | BCR_DMAADDR_FMCDATA_LO / HI | data address >> 8 |
-| 0x4694 | RISCV_BCR_DMACFG_SEC | GSCID from bit 16 (the macro does not mask it; width unverified); the driver writes 1 |
+| 0x4694 | RISCV_BCR_DMACFG_SEC | GSCID from bit 16; the driver writes 1 |
+
+The GSCID field width is not published: mainline and NVIDIA's nv-oot `riscv.c` shift without a mask, and the published RISC-V
+register manual for the same boot-ROM block (open-gpu-kernel-modules `hopper/gh100/dev_riscv_pri.h`) defines BCR_DMACFG,
+the PKCPARAM, FMCCODE and FMCDATA address pairs (high halves 12 bits wide, bits 11:0) and BCR_DMACFG's POINTER_WALKING bit 28,
+but not DMACFG_SEC. Writing only the value 1 (as both drivers do) needs no width.
+
+Engine power, clock gating and activity monitor registers (NVIDIA nv-oot `drivers/gpu/drm/tegra/nvdec.c`, `vic.h`, `nvenc.c`,
+`nvjpg.c`, `ofa.c`; mainline does not program them):
+
+| Engine | TFBIF_TRANSCFG | ACTMON_ACTIVE_MASK | ACTMON_ACTIVE_BORPS | ACTMON_ACTIVE_WEIGHT |
+|---|---|---|---|---|
+| VIC | 0x2044 | 0x204c | 0x2050 | 0x2054 |
+| NVDEC | 0x2c44 | 0x2c4c | 0x2c50 | 0x2c54 |
+| NVENC | 0x1844 | 0x184c | 0x1850 | 0x1854 |
+| NVJPG | 0x1444 | 0x144c | 0x1450 | 0x1454 |
+| OFA | 0x1444 | 0x144c | 0x1450 | 0x1454 |
+
+ACTIVE_MASK bits: STARVED 0, STALLED 1, DELAYED 2 (the driver sets all three); ACTIVE_BORPS: ACTIVE bit 7. WEIGHT takes the
+activity-monitor weight that host1x's actmon computes from the engine clock rate. On the RISC-V NVDEC (Tegra234) these registers
+are owned by the firmware: the driver sends them as firmware methods through UCLASS_METHOD_OFFSET/DATA instead, with method
+words 0xC9 (weight), 0xCA (mask) and 0xCB (BORPS).
+
+NVDEC on Tegra234 (nv-oot `nvdec.c`): power gating PG 0x2314 (DEEP_ELPG_EN bit 18; the driver writes PG1 0x2318 = 0xff00a725,
+then PG = DEEP_ELPG_EN | 9 << 20 | 2 << 27), clock gating CG2..CG12 at 0x2328, 0x232c, 0x2950-0x2970 with the values 0x00000000,
+0xfc800000, 0xffffffc0, 0x00000040, 0x04004000, 0xfc000000, 0x00000000, 0x80000000, 0xfffffb00, 0xfff80000, 0xffffff80 in that
+order, CG_SLCG_CTRL 0x297c (clear IDLE_SLCG_DIS bit 9), RISCV_CG 0x4398 (SLCG bit 0, CORE_SLCG bit 1, both set). OFA on Tegra234
+needs its safety RAM initialised before boot: write 1 to SAFETY_RAM_INIT_REQ 0x3320 and poll SAFETY_RAM_INIT_DONE 0x3324 for 1
+(nv-oot `ofa.c`). TRANSCFG is written as ATT(1, SID_FALCON) | ATT(0, SID_HW), and THI_STREAMID0 gets the engine's own stream ID
+(nv-oot `util.c`, as mainline).
 
 ### 5.9 Integrated GPU registers
 
@@ -782,7 +1021,9 @@ privring interrupt: if 0x120058 & 7, re-run init. Then 0x12004c |= 2 and poll 0x
 mc: GP10B init writes 0x000200 = 0xffffffff (enable every unit) and 0x00020c = 0xffffffff (enable every ELPG unit).
 
 ltc: GP10B init writes 0x17e27c, 0x17e000 and 0x100800 with the number of LTCs, and 0x160000 = stream ID << 2 (the L2's SMMU stream
-ID; unverified meaning of the shift).
+ID). NVIDIA's nvgpu names the register LTC_LTCA_G_AXI_PCTRL (`include/nvgpu/hw/gp10b/hw_ltc_gp10b.h`) with an 8-bit USER_SID
+field in bits 9:2, and writes the GPU's stream ID there at L2 init (`common/ltc/ltc_gp10b.c`): it is the stream ID that the L2
+puts on its AXI requests to memory, so the shift is the field position. Mask the ID to 8 bits.
 
 fault: GP10B has one replayable fault buffer of 32-byte entries (class MAXWELL_FAULT_BUFFER_A).
 
@@ -901,8 +1142,11 @@ PMU message protocol (GM20B/GP10B, through the PMU queues):
    high priority), 1 = LPQ (command, low priority), 4 = MSGQ (messages to the host).
 2. The host sends ACR (unit 0x0a) INIT_WPR_REGION (command 0x00) {region_id = 1, wpr_offset = 0}; the reply carries error_code.
 3. For each LS Falcon to reset and boot: BOOTSTRAP_FALCON (command 0x01) {flags = 0 (reset), falcon_id}, 1 s timeout per reply.
-   GP10B: BOOTSTRAP_MULTIPLE_FALCONS (command 0x03) {flags, falcon_mask, use_va_mask, wpr_lo, wpr_hi}; the reference passes
-   wpr_lo/hi = 0 (unverified).
+   GP10B: BOOTSTRAP_MULTIPLE_FALCONS (command 0x03) {u8 cmd_type, u32 flags, u32 falcon_mask, u32 use_va_mask, u64 wpr virtual
+   base (lo, hi)}. The WPR virtual base is used only for the falcons whose bit is set in use_va_mask. NVIDIA's nvgpu sends the
+   same command with use_va_mask = 0 and the WPR base 0 (`gp10b/pmu_gp10b.c`, `gp10b_pmu_load_multiple_falcons`; layout in
+   `include/nvgpu/pmuif/gpmuif_acr.h`), and flags 0 (RESET_YES; 1 = RESET_NO), so zero is the documented value. It sends the
+   command only after the PMU has acknowledged INIT_WPR_REGION.
 
 GK20A has no PMU firmware; its PMU is used only for the idle counters (section 15.6).
 
@@ -1083,8 +1327,19 @@ the job's syncpoint to the channel (SYNCPT_CH_APP).
 
 ### 10.7 Gather filter and firewall
 
-- **Gather filter** (HW04+, a hardware feature): with the channel's KERNEL_FILTER_GBUFFER bit set, command words fetched from gathers
-  may not contain privileged opcodes; the exact set of filtered opcodes is not in the reference sources (unverified).
+- **Gather filter** (a hardware feature): with the channel's KERNEL_FILTER_GBUFFER bit set, command words fetched from gathers
+  may not use the opcodes that are meant only for the kernel's push buffer. Control bits: HW04 channel register CHANNELCTRL
+  (0x98) bit 2, KERNEL_FILTER_GBUFFER (downstream `hw_host1x04_channel.h`; HW02 has CHANNELCTRL at the same offset without that
+  field); HW05/HW06 a bitmap with one bit per channel at 0x2020 (downstream `hw_host1x5_channel.h`, `hw_host1x6_channel.h`, the
+  same register as the hypervisor CH_KERNEL_FILTER_GBUFFER of section 5.2). The patch that enabled it ("gpu:
+  host1x: Enable gather filter", 2017, Tegra124 and later; dri-devel/lkml thread of August-September 2017) describes it as
+  blocking kernel-reserved commands in gathers. In its review the Tegra TRM was quoted as saying that a filtered command raises
+  an "invalid Gbuffer command" interrupt; the author answered that this interrupt is **disabled by default** and that a job
+  stopped by the filter is caught by the normal job timeout (so mainline handles no such interrupt). Which opcodes count as
+  kernel-only is not written down in any available source. From what the kernel push buffer uses and user gathers never need,
+  the candidates are SETSTRMID and SETAPPID, ACQUIRE/RELEASE_MLOCK (EXTEND), GATHER, RESTART and the wide forms (an inference).
+  The software firewalls (below) do not reject exactly this set: the host1x firewall rejects GATHER, RESTART, the wide forms and
+  SETSTRMID but passes EXTEND; the Tegra DRM firewall rejects all of them. Section 19 lists the test that would settle it.
 - There are two software firewalls, and they differ:
   - **host1x firewall** (`host1x/job.c`, Kconfig TEGRA_HOST1X_FIREWALL, default on): used for every legacy SUBMIT job (the
     new CHANNEL_SUBMIT path skips it), with or without an IOMMU. It copies the gathers into a kernel buffer and checks every
@@ -1111,20 +1366,33 @@ the job's syncpoint to the channel (SYNCPT_CH_APP).
 
 Address registers (word offsets in class GR2D/GR2D_SB; a value written there is a memory address and needs a relocation):
 UA 0x1a, VA 0x1b, PAT 0x26, DSTA 0x2b, DSTB 0x2c, DSTC 0x2d, SRCA 0x31, SRCB 0x32, PATBASE 0x47, SRC_SB 0x48, DSTA_SB 0x49,
-DSTB_SB 0x4a, UA_SB 0x4b, VA_SB 0x4c. The class has 0x4d registers. The full 2D method set (raster operations, formats, strides)
-is not in the reference sources: user space (for example the opentegra projects) programs it directly (section 19).
+DSTB_SB 0x4a, UA_SB 0x4b, VA_SB 0x4c. The class has 0x4d registers.
+
+The register set, the operation trigger, solid fill, copy with raster operation and direction, rotation, and the stretch-blit
+(SB) class with its scaler and colour conversion are described in [Tegra.Gr2dGr3d.md](Tegra.Gr2dGr3d.md), from the grate and
+opentegra projects. Note the naming difference: grate and opentegra call 0x2b DSTBA and 0x31 SRCBA, mainline DSTA and SRCA.
 
 ### 11.2 gr3d (Tegra20-114)
 
 Address registers: IDX_ATTRIBUTE(n) = 0x100 + 2n (n = 0..15, attribute base addresses), INDEX_BASE 0x121, QR ZTAG 0x415, CTAG
 0x417, CZ 0x419, TEX_ADDR(n) = 0x710 + n (16), DW_MEMORY_OUTPUT_ADDRESS 0x904, SURFADDR(n) = 0xe00 + n (16 render targets),
 SPILLSURFADDR 0xe2a, SURFOVERADDR(n) = 0xe30 + n (16), SAMP01(n) = 0xe50 + n (16), SAMP23(n) = 0xe60 + n (16). The class has 0xe88
-registers. The pipeline state and shader formats of the ULP GeForce are not in the reference sources (section 19).
+registers.
+
+The pipeline state (vertex fetch, draw, viewport, depth/stencil, textures, render targets) and the shader formats (the vertex
+processor ISA, the vertex-to-fragment linker program, and the PSEQ, MFU, TEX, ALU and DW fragment streams with their FP20 and FX10
+number formats) are described in [Tegra.Gr2dGr3d.md](Tegra.Gr2dGr3d.md), from the grate project's reverse-engineered register
+database and documents. Those descriptions are reverse-engineered; the open questions they carry are listed there and in
+section 19.
 
 ### 11.3 VIC, NVDEC, NVJPG
 
-These engines take firmware-defined methods through host1x class writes (the class method offsets go to UCLASS_METHOD_OFFSET/DATA in
-the engine). The method sets (VIC config structures, NVDEC picture setup) are not defined in the reference trees.
+These engines take firmware-defined methods through host1x class writes: user space writes the method's byte offset >> 2 to the
+engine's UCLASS_METHOD_OFFSET (class word 0x10) and the value to UCLASS_METHOD_DATA (0x11), normally with one INCR of count 2.
+Buffer addresses are written as IOVA >> 8 (the relocation shift is 8). The method sets, the order of a job, and the VIC
+configuration and NVDEC/NVJPG picture-setup structures (every field with its offset) are in
+[Tegra.VideoEngines.md](Tegra.VideoEngines.md), from NVIDIA's published class headers (open-gpu-doc) checked against the programs
+that run them on Tegra (vaapi-tegra-driver, host1x uapi-test), and the VIC 3.0-4.2 structures from libdrm's Tegra tests.
 
 ### 11.4 Integrated GPU graphics
 
@@ -1173,6 +1441,9 @@ FIFO: GK20A uses a GK104/GK110-style FIFO (KEPLER_CHANNEL_GPFIFO_A); GM20B GM200
 0x1 (GP10B).
 
 ## 12. Display
+
+This section covers the display of Tegra20 to Tegra194. The Tegra234 and Tegra264 display (NVDisplay through the DCE) is in
+[Tegra.Display234.md](Tegra.Display234.md).
 
 ### 12.1 Planes and formats
 
@@ -1263,8 +1534,11 @@ After assignment (section 7.3):
 1. DC_WIN_CORE_ACT_CONTROL = VCOUNTER (latch on the vertical counter).
 2. Blend registers as 12.3 (new).
 3. Scaler taps: read DC_WINC_PRECOMP_WGRP_PIPE_CAPC: if min(src.w, dst.w) < MAX_PIXELS_5TAP444, 5 taps; otherwise read PIPE_CAPE and
-   compare with MAX_PIXELS_2TAP444 for 2 taps. The reference driver then writes HORIZONTAL_TAPS_5 | VERTICAL_TAPS_5 to
-   DC_WIN_WINDOWGROUP_SET_CONTROL_INPUT_SCALER unconditionally (the capability check has no effect; see section 16).
+   compare with MAX_PIXELS_2TAP444 for 2 taps; above both limits, reject the plane. Write the result to
+   DC_WIN_WINDOWGROUP_SET_CONTROL_INPUT_SCALER (0x70e): 5 taps = H_TAPS_5 (0x20) | V_TAPS_5 (0x4), 2 taps = H_TAPS_2 (0x8) |
+   V_TAPS_2 (0x1) (NVIDIA downstream `nvdisp/hw_win_nvdisp.h`, `nvdisp_win.c`; downstream writes the register only when at least
+   one direction scales). The reference driver writes the 5-tap value
+   unconditionally (section 16).
 4. Horizontal scaling (src.w != dst.w): incr = ((src.w << 24) + dst.w / 2) / dst.w with bit 0 cleared (NFB = 24 fractional bits);
    DC_WIN_SET_INPUT_SCALER_HPHASE_INCR = incr; H_START_PHASE = (1 << 23) + incr / 2. Otherwise set INPUT_SCALER_HBYPASS.
    Vertical the same with VPHASE_INCR, V_START_PHASE, VBYPASS. Write the bypass bits to DC_WIN_WINDOWGROUP_SET_INPUT_SCALER_USAGE.
@@ -1276,7 +1550,8 @@ After assignment (section 7.3):
    (pitch >> 6). Planar: START_ADDR_HI_U/START_ADDR_U, _V, DC_WIN_PLANAR_STORAGE_UV = PITCH_U | PITCH_V; otherwise those are 0.
 9. DC_WIN_SET_PARAMS = CLAMP_BEFORE_BLEND | INPUT_RANGE_FULL, plus for YUV DEGAMMA_YUV8_10 (below 12 bits) or DEGAMMA_YUV12 and
    COLOR_SPACE_YUV_2020; for non-indexed RGB DEGAMMA_SRGB.
-10. DC_WINBUF_CROPPED_POINT = OFFSET_X(src.y) | OFFSET_Y(src.x) (sic: the reference swaps the names; see section 16).
+10. DC_WINBUF_CROPPED_POINT (0x806) = src.y << 16 | src.x (horizontal offset in bits 15:0, vertical in 31:16, per NVIDIA's
+    downstream header). The reference writes the two the other way round (section 16).
 11. DC_WINBUF_SURFACE_KIND as legacy (pitch writes BLOCK_HEIGHT(0) | PITCH).
 12. DC_WIN_WINDOW_SET_CONTROL: clear CONTROL_CSC_ENABLE.
 
@@ -1330,6 +1605,13 @@ Enable:
 
 Disable (in this order): SELECT(6..0) = 0; DATA(3..0) = 0xaaaaaaaa; POLARITY(3..0) = 0; OUTPUT_ENABLE(3) = 0x55555555, (2) =
 0x55555555, (1) = 0x55150005, (0) = 0x55555555; commit.
+
+More pin-control names from NVIDIA's downstream `dc_reg.h`: POLARITY1 has LSC0_OUTPUT_POLARITY_LOW at bit 24 (the 0x01000000
+written above), LVS bit 28 and LHS bit 30; POLARITY3 has LSPI_OUTPUT_POLARITY_LOW bit 8, and bit 8 of the matching OUTPUT_ENABLE
+word controls the LSPI pin; DC_COM_PIN_INPUT_ENABLE0..3 are at 0x30e-0x311 (LSPI input enable bit 8) and PIN_INPUT_DATA0/1 at
+0x312/0x313; PIN_OUTPUT_SELECT1 bit 28 selects LVS and bit 30 LHS as outputs; PIN_OUTPUT_SELECT5 bits 6:4 choose the LM1 pin's
+function (M1 0, LD21 2, PM1 3); DC_COM_PIN_MISC_CONTROL is 0x31b. The per-pin select codes of the other pins are not defined
+in any available header (section 19).
 
 ### 12.8 HDMI (Tegra20-124)
 
@@ -1408,22 +1690,35 @@ Disable: clear HDMI_ENABLE and commit; disable infoframes and audio; INT_ENABLE 
 
 ### 12.9 DSI
 
-Pixel formats, as the reference maps them (MIPI_DSI_FMT_* to bytes per pixel as mul/div, and the DSI_CONTROL FORMAT code):
+Pixel formats. DSI_CONTROL FORMAT (bits 13:12) codes, from NVIDIA's downstream driver (`dc.h` format enum, `dsi.c` bytes-per-pixel
+and data-type tables), which agrees with the MIPI DSI data types:
 
-| Linux format | mul/div | FORMAT code |
-|---|---|---|
-| RGB888 | 3/1 | 24P (3) |
-| RGB666_PACKED | 3/1 | 18P (2) |
-| RGB666 | 9/4 (18 bits per pixel, 2.25 bytes) | 18NP (1) |
-| RGB565 | 2/1 | 16P (0) |
+| FORMAT code | Downstream name | Pixel stream | Bytes per pixel (mul/div) | Pixel packet data type | Linux format |
+|---|---|---|---|---|---|
+| 0 | 16BIT_P | RGB565 | 2/1 | 0x0E | MIPI_DSI_FMT_RGB565 |
+| 1 | 18BIT_P | RGB666 packed, 18 bits per pixel | 9/4 | 0x1E | MIPI_DSI_FMT_RGB666_PACKED |
+| 2 | 18BIT_NP | RGB666 loosely packed, 24 bits per pixel | 3/1 | 0x2E | MIPI_DSI_FMT_RGB666 |
+| 3 | 24BIT_P | RGB888 | 3/1 | 0x3E | MIPI_DSI_FMT_RGB888 |
 
-The two RGB666 rows look swapped. In Linux, RGB666 is the 18-bit **packed** format (2.25 bytes) and RGB666_PACKED is the loosely
-packed one (3 bytes). The ratio column follows that meaning, but the FORMAT column does the opposite: it gives RGB666 the
-"non-packed" code 18NP. Copy the reference only after the meaning of 18NP and 18P is confirmed (unverified).
+In Linux (`include/drm/drm_mipi_dsi.h`, `mipi_dsi_pixel_format_to_bpp`), MIPI_DSI_FMT_RGB666 is the loosely packed 24-bit format
+and MIPI_DSI_FMT_RGB666_PACKED the 18-bit packed one. The mainline Tegra driver gets this wrong twice (section 16): its header
+names code 1 "18NP" and code 2 "18P" (the reverse of the downstream names), and it maps RGB666 to code 1 with 9/4 and
+RGB666_PACKED to code 2 with 3/1, which is consistent with the hardware's meaning of the codes but swapped with respect to the Linux
+formats. It also always puts data type 0x3E (24-bit) in the pixel packets of the video-mode sequences, where the downstream driver
+uses the format's own type. Use the table above: the code, the ratio and the data type of a row go together.
 
 Clocks: byte clock bclk = pclk x mul / (div x lanes); PLL_D rate plld = ceil(bclk x 8) rounded to MHz; bit period = round(1e9 /
 plld) ns. The DC parent clock is plld / 2 with shift divider scdiv = 8 x mul / (div x lanes) - 2 (see section 16 for why this
 gives the right pixel clock).
+
+Why plld / 2: the clock framework's PLL_D output "pll_d_out0" is a fixed divide-by-2 of PLL_D (`linux/drivers/clk/tegra/
+clk-tegra20.c` and `clk-tegra114.c`), and the D-PHY high-speed clock lane runs at PLL_D / 2 with data on both edges (DDR), so
+PLL_D itself runs at the per-lane bit rate and pll_d_out0 is the bit clock divided by 2 (NVIDIA downstream `dsi.c` states that the
+HS clock is PLL_D / 2). The DC's shift-clock divider counts in half steps: pclk = DC clock x 2 / (n + 2). The downstream driver
+computes the register as (real divider - 1) x 2 with real divider = 8 x mul / (2 x div x lanes) relative to pll_d_out0, which is
+the same number as mainline's 8 x mul / (div x lanes) - 2. Its Tegra210 clock set-up likewise asks for a base PLL rate of
+pclk x shift_mul x 2 / shift_div, the bit rate. So nothing is "halved to make it work": the DC is fed from the ÷2 tap and the
+divider formula accounts for it.
 
 D-PHY timing (ns, p = bit period in ns): clkpost = 70 + 52p, clkpre = 8, clkprepare = 65, clksettle = 95, clktrail = 80, clkzero =
 260, hsexit = 120, hsprepare = 65 + 5p, hszero = 145 + 5p, hssettle = 85 + 6p, hsskip = 40, hstrail = max(32p, 60 + 16p), init = 100000,
@@ -1441,7 +1736,8 @@ Register encoding with field(v, hwinc) = (round(v / byte period) - hwinc) & 0xff
 Packet sequence (DSI_PKT_SEQ_0_LO + i, i = 0..11, 12 words): a word holds up to three packets: PKT_ID0(id) = (id & 0x3f) << 3 |
 bit 9, PKT_LEN0(len) = len & 7; PKT_ID1 = (id & 0x3f) << 13 | bit 19, PKT_LEN1 = (len & 7) << 10; PKT_ID2 = (id & 0x3f) << 23 |
 bit 29, PKT_LEN2 = (len & 7) << 20; PKT_LP = bit 30 (go to low power after). The LEN values index the DSI_PKT_LEN registers. Data
-types: VSS 0x01, VSE 0x11, HSS 0x21, HSE 0x31, EOT 0x08, BLANKING 0x19, PIXEL24 (packed 24-bit) 0x3e, DCS_LONG_WRITE 0x39.
+types: VSS 0x01, VSE 0x11, HSS 0x21, HSE 0x31, EOT 0x08, BLANKING 0x19, pixel stream (0x0e, 0x1e, 0x2e or 0x3e by format, table
+above; the reference always uses 0x3e), DCS_LONG_WRITE 0x39. In the table below "PIXEL" stands for the format's pixel data type.
 
 | Word | Sync pulse mode | Sync event mode | Command mode |
 |---|---|---|---|
@@ -1449,9 +1745,9 @@ types: VSS 0x01, VSE 0x11, HSS 0x21, HSE 0x31, EOT 0x08, BLANKING 0x19, PIXEL24 
 | 1, 3, 5, 9 | 0 | 0 | 0 |
 | 2 | VSE(0), BLANK(1), HSE(0), LP | HSS(0), EOT(7), LP | 0 |
 | 4, 8 | HSS(0), BLANK(1), HSE(0), LP | HSS(0), EOT(7), LP | 0 |
-| 6 | HSS(0), BLANK(1), HSE(0) | HSS(0), BLANK(2), PIXEL24(3) | DCS_LONG_WRITE(3), LP |
-| 7, 11 | BLANK(2), PIXEL24(3), BLANK(4) | BLANK(4) | 0 |
-| 10 | HSS(0), BLANK(1), HSE(0) | HSS(0), BLANK(2), PIXEL24(3) | DCS_LONG_WRITE(5), LP |
+| 6 | HSS(0), BLANK(1), HSE(0) | HSS(0), BLANK(2), PIXEL(3) | DCS_LONG_WRITE(3), LP |
+| 7, 11 | BLANK(2), PIXEL(3), BLANK(4) | BLANK(4) | 0 |
+| 10 | HSS(0), BLANK(1), HSE(0) | HSS(0), BLANK(2), PIXEL(3) | DCS_LONG_WRITE(5), LP |
 
 Configuration (video and command mode):
 
@@ -1519,7 +1815,9 @@ SOR (and HDMI block) infoframe registers hold a header word followed by payload 
   follow the header in order: subpack k low register (header + 1 + 2k) = bytes 0..3 of the subpack as a little-endian word, high
   register (header + 2 + 2k) = bytes 4..6 (the top byte 0).
 - Disable: clear SINGLE, OTHER and ENABLE in the infoframe's CTRL register. Enable: SOR: CTRL |= CHECKSUM_ENABLE | ENABLE (the
-  hardware computes the checksum); HDMI block (Tegra20-124): CTRL |= ENABLE.
+  hardware computes the checksum; CHECKSUM_ENABLE is bit 9); HDMI block (Tegra20-124): CTRL |= ENABLE. The HDMI block's infoframe
+  CTRL registers have only ENABLE (bit 0), OTHER (bit 4) and SINGLE (bit 8) and no checksum control (NVIDIA downstream
+  `dc/hdmi_reg.h`), so software must write the checksum byte itself there, as both the mainline and downstream drivers do.
 - SOR registers: AVI header 0x0a1 (CTRL 0x09f), audio header 0x09c (CTRL 0x09a), VSI header 0x125 (CTRL 0x123). Only the AVI, audio
   and vendor-specific types have registers.
 
@@ -1687,9 +1985,9 @@ OWNER in STATE1 and update; safe clock; power down; pad off; disable DPAUX.
 4. Lane power-down: clear PD_TXD_0..3 in DP_PADCTL0, then SOR_LANE_SEQ_CTL = TRIGGER | SEQUENCE_UP | POWER_STATE_DOWN. Poll until
    TRIGGER clears (every 25-100 µs, 250 ms).
 5. Lane power-up: in DP_PADCTL0 **set** PD_TXD(lane_map[i]) for each lane i in use and clear it for the unused ones. Then
-   LANE_SEQ_CTL = TRIGGER | SEQUENCE_DOWN | POWER_STATE_UP; poll TRIGGER clear (every 250-1000 µs, 250 ms). Despite the name,
-   the driver uses PD_TXD as "this lane takes part in the sequence": set = powered up by the sequencer (unverified against
-   documentation).
+   LANE_SEQ_CTL = TRIGGER | SEQUENCE_DOWN | POWER_STATE_UP; poll TRIGGER clear (every 250-1000 µs, 250 ms). PD_TXD = 1 means
+   "lane powered" (NVIDIA's downstream `sor_regs.h` encodes PD_TXD_n YES, power down, as 0; section 5.5). The downstream
+   sequencer also writes a DELAY of 15 for LVDS and 5 for DP into LANE_SEQ_CTL with the trigger.
 6. Precharge: set CM_TXD(lane_map[i]) for the lanes in use (clear the others); wait 15-100 µs; clear CM_TXD_0..3.
 7. DPCD: LINK_BW_SET = bandwidth code and LANE_COUNT_SET = lanes | ENHANCED_FRAME_EN (one 2-byte write);
    MAIN_LINK_CHANNEL_CODING_SET = 8b/10b if supported, else 0; on eDP with alternate scrambler reset, EDP_CONFIGURATION_SET =
@@ -1779,6 +2077,144 @@ Connector type: no AUX channel: HDMI (TMDS; LVDS on Tegra124 SOR is not implemen
 - Probe: deassert "dpaux"; set the parent clock to 270 MHz; enable "vdd" if present; I2C mode.
 - Suspend: assert reset, wait 1-2 ms, clocks off. Resume: clocks on, wait 1-2 ms, deassert, wait 1-2 ms.
 
+### 12.13 HDCP 1.x
+
+Mainline Linux does not implement HDCP on Tegra. This section comes from NVIDIA's downstream kernel
+(`oe4t-linux-tegra-4.9/nvidia/drivers/video/tegra/dc/hdmi_reg.h`, `sor_regs.h`, `hdmihdcp.c`, and
+`nvidia/drivers/soc/tegra/fuse/kfuse.c`). It covers HDCP 1.x transmitters on the Tegra20-124 HDMI block and on the SOR of
+Tegra124/210, where the host loads the keys itself. On Tegra186 and later (nvdisplay) the downstream driver loads the keys and
+enables encryption through a trusted-OS application, and checks V' and the revocation list (SRM) through the TSEC firmware; the
+host cannot do those steps, so HDCP is out of scope there (section 1.3). HDCP 2.2 also needs TSEC and is out of scope.
+
+**Registers.** Word offsets. The HDMI block and the SOR have the same register set at different offsets:
+
+| Register | HDMI block | SOR (TMDS) | SOR (DP) | Contents |
+|---|---|---|---|---|
+| AN_MSB / AN_LSB | 0x04 / 0x05 | 0x80 / 0x81 | 0x75 / 0x76 | the 64-bit An generated by the transmitter |
+| CN_MSB / CN_LSB | 0x06 / 0x07 | 0x82 / 0x83 | | |
+| AKSV_MSB / AKSV_LSB | 0x08 / 0x09 | 0x84 / 0x85 | 0x77 / 0x78 | the transmitter KSV (40 bits) |
+| BKSV_MSB / BKSV_LSB | 0x0a / 0x0b | 0x86 / 0x87 | 0x79 / 0x7a | the receiver KSV; MSB bit 31 = REPEATER |
+| CKSV_MSB / CKSV_LSB | 0x0c / 0x0d | 0x88 / 0x89 | | |
+| DKSV_MSB / DKSV_LSB | 0x0e / 0x0f | 0x8a / 0x8b | | |
+| CTRL | 0x10 | 0x8c | 0x7b | control and status, below |
+| CMODE | 0x11 | 0x8d | | READ_S 1, READ_M 2 (bits 1:0); TMDS0_LINK0 bit 4 |
+| MPRIME_MSB / LSB | 0x12 / 0x13 | 0x8e / 0x8f | | M0 for the repeater check |
+| SPRIME_MSB / LSB2 / LSB1 | 0x14 / 0x15 / 0x16 | 0x90 / 0x91 / 0x92 | | S'; MSB bit 6 = STATUS_CS |
+| RI | 0x17 | 0x93 | 0x7c | the transmitter's Ri (16 bits) |
+| CS_MSB / CS_LSB | 0x18 / 0x19 | 0x94 / 0x95 | | |
+| CYA | | | 0x7f | |
+| KEY_CTRL | 0x9a | 0xea | | LOCAL_KEYS 0, AUTOINC 1, WRITE16 4, PKEY_RELOAD_TRIGGER 5, PKEY_LOADED 6 |
+| KEY_DEBUG0..2 | 0x9b-0x9d | 0xeb-0xed | | |
+| KEY_HDCP_KEY_0..3 | 0x9e-0xa1 | 0xee-0xf1 | | key data, four words at a time |
+| KEY_HDCP_KEY_TRIG | 0xa2 | 0xf2 | | LOAD_HDCP_KEY bit 8 |
+| KEY_SKEY_INDEX | 0xa3 | 0xf3 | | |
+
+CTRL bits: RUN 0, CRYPT_ENABLED 1, ONEONE_ENABLED 3, AN_VALID 8, R0_VALID 9, SPRIME_VALID 10, MPRIME_VALID 11, SROM_ERR 13.
+
+**KFUSE** (the fuse block that holds the HDCP device keys, `kfuse.c`): PD 0x24 (bit 0, 1 = powered down), STATE 0x80 (DONE bit 16,
+CRCPASS bit 17), KEYADDR 0x88 (AUTOINC bit 16), KEYS 0x8c, CG1 0x90 (sensing enable on some SoCs). The key data is 144 words.
+Read them: enable the KFUSE clock; PD = 0; wait 2 µs; KEYADDR = AUTOINC; poll STATE.DONE every 10 ms, at most 50 times; fail
+unless CRCPASS; read 144 words from KEYS; PD = 1.
+
+**Key load** (`hdmihdcp.c`, `load_kfuse`):
+
+1. KEY_CTRL = LOCAL_KEYS; then set PKEY_RELOAD_TRIGGER | LOCAL_KEYS.
+2. Poll PKEY_LOADED (up to 100 tries, 1-2 µs apart).
+3. KEY_SKEY_INDEX = 0.
+4. Wait for KEY_DEBUG0 bit 0 to clear (up to 6 tries, 1 ms apart).
+5. For each group of four words of the KFUSE data: write KEY_HDCP_KEY_0..3; KEY_HDCP_KEY_TRIG = 0x100; KEY_CTRL = LOCAL_KEYS |
+   WRITE16 (plus AUTOINC after the first group); poll KEY_CTRL until bit 4 clears.
+
+**Authentication** (transmitter side of HDCP 1.4, downstream Tegra124/210 flow). DDC address 0x74 (8-bit form) is the receiver's
+HDCP port; its registers are defined by the HDCP 1.4 specification:
+
+1. Write BKSV = 0 with the REPEATER bit as the receiver reports it (BCAPS bit 6).
+2. Load the keys (above); wait 20-25 ms.
+3. CTRL |= RUN. Poll for AN_VALID or SROM_ERR (13 polls, 10-15 µs apart); SROM_ERR means the keys did not load. Sleep 25 ms.
+4. Read AKSV and AN. AKSV must have exactly 20 bits set.
+5. Over DDC: write Ainfo (offset 0x15) with the 1.1 features bit if the receiver's BCAPS advertises them, An (0x18, 8 bytes) and
+   Aksv (0x10, 5 bytes); read Bksv (0x00, 5 bytes) and check it has 20 bits set.
+6. Write BKSV to the transmitter; poll CTRL.R0_VALID; wait 100 ms.
+7. Compare R0: read Ri' (0x08, 2 bytes) from the receiver and RI from the transmitter; retry up to 3 times. A value of 0 is a
+   failure.
+8. CTRL |= CRYPT_ENABLED, plus ONEONE_ENABLED when the receiver supports HDCP 1.1 features.
+9. Repeater: poll BCAPS (0x40) for the KSV-list-ready bit, read BSTATUS (0x41), the KSV FIFO (0x43, 5 bytes per device) and V'
+   (0x20, five 4-byte words). The transmitter computes M0 for the SHA-1 check: set CMODE = READ_M and poll CTRL.MPRIME_VALID,
+   then read MPRIME. The S' check uses CMODE = READ_S and SPRIME_VALID.
+10. While the link is up, re-check Ri every 1.5 s; after a failure, retry from step 1 after 1 s. To stop, CTRL = 0.
+
+The SHA-1 of the KSV list with M0 and the revocation (SRM) check are the transmitter software's job (HDCP 1.4 specification).
+
+**DisplayPort HDCP 1.x on the SOR** (downstream `hdcp/dphdcp.c`, DPCD offsets from downstream `dc/dp.h`, which are the DisplayPort
+HDCP 1.3 addresses). The transmitter side uses the SOR (DP) registers of the table above and the same key load; the receiver is
+reached over AUX instead of DDC: Bksv 0x68000 (5 bytes), R0' 0x68005 (2 bytes), Aksv 0x68007 (5), An 0x6800c (8), V' 0x68014 (20),
+Bcaps 0x68028 (bit 0 HDCP capable, bit 1 repeater), Bstatus 0x68029 (bit 0 ready, bit 1 R0' available, bit 2 link integrity
+failure, bit 3 re-authentication request), Binfo 0x6802a (2 bytes; bit 7 too many devices, bit 11 too deep a cascade), KSV FIFO
+0x6802c, Ainfo 0x6803b. The sequence on Tegra210 (no trusted OS):
+
+1. Read Bcaps. DP_HDCP BKSV = 0 with the REPEATER bit from Bcaps; load the keys; wait 20-25 ms.
+2. DP_HDCP_CTRL |= RUN; poll for AN_VALID or SROM_ERR as for HDMI; wait 25 ms; read AKSV (20 bits set) and AN.
+3. Write An and Aksv over AUX, then read Bksv (20 bits set).
+4. Write BKSV to the transmitter; poll R0_VALID; wait 100 ms (R0' must not be read sooner after Aksv is written).
+5. Without a repeater: compare DP_HDCP_RI with R0' up to 3 times; then DP_HDCP_CTRL |= CRYPT_ENABLED (there is no 1.1 mode on DP).
+6. Wait 100 ms, read Bstatus; for a repeater wait for READY (the sink raises CP_IRQ, bit 2 of the DPCD device service IRQ vector,
+   at DPCD 0x201, which the driver clears by writing 4), then read Binfo, the KSV FIFO in 15-byte AUX reads and V', and check them as for HDMI.
+
+The HDCP 2.2 DPCD block at 0x69000 that the same file uses goes through the trusted OS and TSEC and is out of scope.
+
+### 12.14 LVDS through the SOR (Tegra124)
+
+Mainline declares LVDS support for the Tegra124/132 SOR but has no LVDS code. The Android Tegra kernel
+(`android.googlesource.com/kernel/tegra`, commit a075f8ab, `drivers/video/tegra/dc/lvds.c` and `sor.c`) drives it; field names
+are from the downstream `sor_regs.h`.
+
+SOR_LVDS register (word 0x1c):
+
+| Bits | Field | Meaning |
+|---|---|---|
+| 30:28 | ROTDAT | data rotation |
+| 27:24 | ROTCLK | clock rotation |
+| 21 | PLLDIV | 0 = divide by 7 |
+| 19 | BALANCED | |
+| 18 | NEW_MODE | |
+| 17 | DUP_SYNC | |
+| 16 | LVDS_EN | |
+| 15 | LINKACTB | link B active |
+| 14 | LINKACTA | link A active |
+| 13:12 | MODE | 0 = LVDS |
+| 11 | UPPER | |
+| 9 / 8 | PD_TXCB / PD_TXCA | clock lane of link B / A: 1 = disabled |
+| 7:4 | PD_TXDB_3..0 | data lanes of link B: 0 = enabled, 1 = disabled |
+| 3:0 | PD_TXDA_3..0 | data lanes of link A |
+
+Other values: STATE1 PROTOCOL (bits 11:8) LVDS_CUSTOM = 0; CLK_CNTRL DP_LINK_SPEED field (from bit 2) = 7 for LVDS; SEQ_INST
+LANE_SEQ_RUN bit 18 and HALT bit 15; DP_SPARE SEQ_ENABLE bit 0, PANEL_INTERNAL bit 1, SOR_CLK_SEL bit 2 (1 = macro clock, 0 =
+safe clock).
+
+Enable:
+
+1. Start the DC on this head with WRITE_MUX_ACTIVE: DISP_TIMING_OPTIONS = VSYNC_H_POSITION(1), DISPLAY_COMMAND = C_DISPLAY.
+2. Configure the SOR head state with protocol LVDS_CUSTOM. CSTM: ROTCLK = 2, LVDS_EN. Backlight PWM 1024/1024.
+3. DC STATE_CONTROL = 0x9f00 then 0x9f (update then activate the general, window and cursor state).
+4. DC_CMD_DISPLAY_POWER_CONTROL = PW0..PW4 | PM0 | PM1; DC_DISP_DISP_WIN_OPTIONS = SOR_ENABLE.
+5. PLL3 PLLVDD_MODE = 1.8 V.
+6. PLL1 = TERM_COMPOUT | TMDS_TERM.
+7. PLL2: SEQ_PLLCAPPD override set, SEQ_PLLCAPPD_ENFORCE cleared.
+8. SOR_LVDS = LINKACTA | UPPER | PD_TXCB | PD_TXDB_0..3 (link B off), data lanes A0-A2 enabled; A3 also enabled except on 18-bit
+   panels that do not use the fourth pair.
+9. LANE_DRIVE_CURRENT = 0x40404040.
+10. Pad power-up: (a) PLL2 PORT_POWERDOWN | BANDGAP_POWERDOWN | SEQ_PLLCAPPD_ENFORCE set; PLL0 PWR off and VCOPD set; DP_PADCTL0
+    PAD_CAL_PD set. (b) Release the pad's I/O deep power-down; wait at least 5 µs. (c) Clear BANDGAP_POWERDOWN; wait at least 20 µs.
+    (d) PLL0 PWR on, VCOPD cleared; clear SEQ_PLLCAPPD_ENFORCE; wait 200 µs. (e) Clear PORT_POWERDOWN.
+11. SEQ_INST(0) = LANE_SEQ_RUN | HALT; DP_SPARE = SEQ_ENABLE | PANEL_INTERNAL | SOR_CLK_SEL macro.
+12. Lane sequencer power-up (TRIGGER | SEQUENCE_DOWN | POWER_STATE_UP, DELAY 15); link speed 7.
+13. Attach: STATE1 head ownership (SUBOWNER both) and update; SUPER_STATE1 = SLEEP | SAFE | ATTACHED and super-update; poll
+    TEST.ATTACHED; then the NORMAL mode, then AWAKE (the same attach sequence as section 12.11).
+14. CLK_CNTRL = SINGLE_PCLK | link speed 7; select the SOR clock (1); power state PU (SOR_PWR); poll SOR_PWR MODE = NORMAL.
+
+The DC clock parent is set to the pixel clock (no shift divider). Disable: switch to the safe clock, power the SOR down, turn the
+clock off and assert the reset.
+
 ## 13. Video and other engines
 
 - **VIC** (all chips from Tegra124): Falcon (RISC-V on Tegra264) compositor; see 7.5 and 8. Context isolation (per-process stream
@@ -1786,10 +2222,24 @@ Connector type: no AUX channel: HDMI (TMDS; LVDS on Tegra124 SOR is not implemen
   0xa5a5a5a5). Engine stream-ID register offset 0x30 (THI_STREAMID0) for the SETSTRMID opcode.
 - **NVDEC** (Tegra210+): Falcon (RISC-V on Tegra234). Stream-ID register offset as VIC. TRANSCFG at 0x2c44.
 - **NVJPG** (Tegra210): Falcon; clock only (no reset); no context isolation; no stream-ID offset.
+- **NVENC** (Tegra210, 186, 194, 234), **OFA** (Tegra234), **NVJPG1** (Tegra234): Falcon engines that mainline does not drive.
+  NVIDIA's nv-oot drivers (`nvenc.c`, `ofa.c`, `nvjpg.c`) boot them exactly like VIC/NVDEC on Falcon: TRANSCFG and
+  THI_STREAMID0 (where stream IDs are supported, Tegra186+), Falcon boot from `nvidia/tegraNNN/nvenc.bin`, `ofa.bin`,
+  `nvjpg.bin` (all present in linux-firmware for the chips listed in section 8.1), wait for idle. OFA first needs its safety RAM
+  initialised (section 5.8). Reported versions: 0x21, 0x18, 0x19, 0x23.
 - **gr2d/gr3d**: section 11.
 
-The engines are opened through CHANNEL_OPEN with their class (section 17). Their method interfaces beyond boot are firmware ABI and are
-not in the reference trees.
+The engines are opened through CHANNEL_OPEN with their class (section 17). Their method interfaces (the firmware ABI) are in
+[Tegra.VideoEngines.md](Tegra.VideoEngines.md): VIC 4.x (Tegra186-234) and VIC 5.1 (Tegra264) configuration structures, NVDEC
+decode for MPEG-1/2, MPEG-4, VC-1, H.264, HEVC, VP8, VP9 and AV1 picture set-up, NVJPG decode, and the NVENC class C5B7 methods.
+The NVENC driver structures (`nvenc_drv.h` in open-gpu-doc: picture set-up, rate control and statistics for H.264, H.265, VP8, VP9
+and AV1, and the per-revision magic value) are in [Tegra.Nvenc.md](Tegra.Nvenc.md); no program drives NVENC on Tegra, so which
+revision a Tegra firmware implements is open (section 19).
+
+**Firmware for the Tegra234 RISC-V NVDEC.** linux-firmware has no `nvidia/tegra234/nvdec.bin` (its Tegra234 directory holds
+nvenc, nvjpg, ofa and vic). The boot loader places the NVDEC firmware in memory-controller carveout 1, and both mainline and
+nv-oot (`nvdec.c`) read the carveout base from the memory controller and boot the boot-loader and OS images from fixed descriptor offsets in
+it (section 8.4). The image itself comes from NVIDIA's L4T boot-loader package; its container format is not published.
 
 ## 14. Interrupts
 
@@ -1828,6 +2278,8 @@ not in the reference trees.
 ### 14.3 Integrated GPU
 
 One "stall" line for the whole GPU (the PMC/MC interrupt tree of the discrete chips). GK20A/GM20B privring: 0x120058 (section 7.8).
+GV11B adds a "nonstall" line; GA10B has three stalling lines and one non-stalling line, one per subtree of its vector interrupt
+tree ([Tegra.IntegratedGpus.md](Tegra.IntegratedGpus.md) section 7).
 
 ## 15. Power, clocks, thermal, reset
 
@@ -1986,6 +2438,27 @@ nouveau's GK20A PMU support samples the PMU idle counters: counter 0 (total) wit
 same counters every 50 ms with an "on demand" policy: up threshold 45 %, down differential 5 %; utilisation normalised to 1000
 (overflow counts as 1000); the target state is the first performance state at or above the requested frequency.
 
+NVIDIA's nvgpu programs and reads the same counters the same way, which confirms their meaning (`gk20a/pmu_gk20a.c`
+`gk20a_pmu_init_perfmon_counter`, `common/pmu/pmu_perfmon.c`, register layout in `include/nvgpu/hw/gk20a/hw_pwr_gk20a.h`; GM20B and
+GP10B use the same functions):
+
+| Register | Offset | Fields |
+|---|---|---|
+| PWR_PMU_IDLE_MASK(i) | 0x10a504 + 16i | GR bit 0, CE_2 bit 21: the units whose busy signal counter i counts |
+| PWR_PMU_IDLE_COUNT(i) | 0x10a508 + 16i | VALUE bits 30:0; writing RESET (bit 31) clears the counter |
+| PWR_PMU_IDLE_CTRL(i) | 0x10a50c + 16i | VALUE bits 1:0 (BUSY 2 = count cycles when a masked unit is busy, ALWAYS 3 = count every cycle), FILTER bit 2 (0 = disabled) |
+| PWR_PMU_IDLE_THRESHOLD(i) | 0x10a8a0 + 4i | VALUE bits 30:0 |
+| PWR_PMU_IDLE_INTR | 0x10a9e8 | EN bit 0 |
+| PWR_PMU_IDLE_INTR_STATUS | 0x10a9ec | INTR bit 0 (set when counter 0 passes its threshold; write 1 to clear) |
+| PWR_PMU_IDLE_MASK_1(i) | 0x10aa34 + 8i | second mask word |
+| PWR_PMU_IDLE_MASK_SUPP(i), MASK_1_SUPP(i), CTRL_SUPP(i) | 0x10a9f0 + 8i, 0x10a9f4 + 8i, 0x10aa30 + 8i | the power-gating engine's copies |
+
+nvgpu's assignment: counter 3 = GR | CE2 busy (with MASK_1 copied from MASK_1_SUPP(0)), counter 6 = always (these two feed the
+PMU firmware's perfmon), counters 1 and 2 = busy and always for raw readings, counters 4 and 0 = busy and always for the host's
+load estimate, with IDLE_INTR disabled and threshold 0x7fffffff on counter 0. Load in 1/1000 = busy(4) x 1000 / total(0), 1000 if
+total is 0 or busy > total; both counters are reset after each reading and the interrupt status is cleared if set. All counters
+use the BUSY or ALWAYS mode with the filter disabled.
+
 ### 15.6 Display clocks and power
 
 - DC power partitions DIS/DISB (Tegra114-210), handled through the PMC "powergate" sequence.
@@ -2011,14 +2484,21 @@ same counters every 50 ms with an "on demand" policy: up threshold 45 %, down di
   otherwise the panel initialisation commands are not sent correctly.
 - **DSI clock**: the DC clock is set to plld / 2 and the shift divider to 8 x mul / (div x lanes) - 2, which with the shift-divider
   formula pclk = DC clock x 2 / (divider + 2) yields pclk = plld x div x lanes / (8 x mul), the pixel rate matching the bit clock.
+  plld / 2 is the fixed ÷2 output pll_d_out0, and PLL_D runs at the per-lane bit rate (section 12.9).
 - **Legacy window filters**: Tegra20 window A has no filters; Tegra20 window C has no vertical filter (`has_win_a_without_filters`,
   `has_win_c_without_vert_filter`). Tegra20/30 window B's vertical filter uses a separate memory client
   (`has_win_b_vfilter_mem_client`) whose bandwidth must be requested.
 - **Tiled bandwidth**: Tegra30/114 need twice the memory bandwidth for tiled planes (`plane_tiled_memory_bandwidth_x2`).
 - **X formats on legacy blending chips** are programmed as their alpha twins (section 12.1).
-- **nvdisplay scaler taps**: the reference computes 2 or 5 taps from PIPE_CAPC/CAPE but always writes 5 taps.
-- **nvdisplay CROPPED_POINT**: the reference writes src.y into OFFSET_X and src.x into OFFSET_Y. Whether the hardware fields are
-  misnamed in the header or the driver is wrong is not established (unverified); with zero offsets it makes no difference.
+- **nvdisplay scaler taps**: the reference computes 2 or 5 taps from PIPE_CAPC/CAPE but always writes 5 taps. NVIDIA's downstream
+  driver (`nvdisp/nvdisp_win.c`, `nvdisp/hw_win_nvdisp.h`) uses the capability: 5 taps (H_TAPS_5 = 0x20, V_TAPS_5 = 0x4 in
+  register 0x70e) when the scaled width is below PIPE_CAPC's 5-tap 4:4:4 maximum, 2 taps (H_TAPS_2 = 0x8, V_TAPS_2 = 0x1) when it is
+  below PIPE_CAPE's 2-tap 4:4:4 maximum, and otherwise rejects the configuration. Follow the downstream rule: 5 taps beyond the
+  CAPC limit exceed the line buffer.
+- **nvdisplay CROPPED_POINT**: the reference writes src.y into OFFSET_X (bits 15:0) and src.x into OFFSET_Y (bits 31:16). The
+  downstream header defines CROPPED_POINT (0x806) with H_OFFSET in bits 15:0 and V_OFFSET in bits 31:16, and the downstream driver
+  writes the horizontal offset to bits 15:0, so the mainline driver is wrong. Write x to 15:0 and y to 31:16. With zero offsets
+  the two agree, which is why the bug is invisible in normal use.
 - **SOR lane polling**: the LANE_SEQ_CTL polls in the HDMI enable have no timeout in the reference; add one.
 - **SOR HDMI input range**: ARM_VIDEO_RANGE_LIMITED is set for modes below 75 MHz (HDMI block: FULL for 720x480/576 and LIMITED
   otherwise); these follow the reference, not the CEA rules for the AVI quantisation range.
@@ -2035,11 +2515,17 @@ same counters every 50 ms with an "on demand" policy: up threshold 45 %, down di
   and never with fewer lanes. A link with a bad lane therefore fails.
 - **DSI generic read responses**: the host-transfer path decodes only DCS short read responses (0x21/0x22), not generic ones
   (0x11/0x12), which fail with -EPROTO.
-- **DSI RGB666 naming**: the reference maps RGB666 to 9/4 bytes per pixel and FORMAT 18NP, and RGB666_PACKED to 3 bytes and 18P,
-  which is inconsistent with the names (section 12.9).
+- **DSI RGB666 formats**: the reference treats Linux's RGB666 (loosely packed, 24 bits) as the packed 18-bit stream (code 1,
+  9/4 bytes) and RGB666_PACKED as the loosely packed one (code 2, 3 bytes), names code 1 "18NP" and code 2 "18P" (both the reverse
+  of NVIDIA's names), and always sends pixel data type 0x3E. Use the corrected table in section 12.9.
 - **HDMI block DISP_SIGNAL_OPTIONS0**: written as a whole (= H_PULSE2_ENABLE), clearing any other signal options.
-- **DP watermark cap**: the second watermark limit, hdisplay x bpp x lanes x 8, is far above 30 and never binds; it probably was meant
-  as a different bound (unverified).
+- **DP watermark**: the reference computes the watermark as (ratio x tu x (f - ratio) / f + error) / f + bpp / 8 + 2, caps it
+  at 30, and also caps it at hdisplay x bpp x lanes x 8, which never binds. NVIDIA's downstream `dp.c` uses
+  (ratio x tu x (f - ratio) / f + error) / f + bpp / 4 - 1, and its second cap is the number of symbols per line,
+  hactive x bpp / (8 x lanes) (a division, not a product); when either cap is exceeded it clamps to the cap and returns false, but both callers (`dp.c`) ignore that result, so in effect it
+  clamps too.
+  The mainline second cap is a bug (multiplication in place of division). Mainline and downstream also differ in the constant
+  terms; the hblank and vblank symbol formulas are the same. Use the downstream formula, which is the one NVIDIA ships.
 - **GK20A PMU**: no firmware; only the idle counters are used.
 - **GM20B GPC MMU**: without ACR (secure boot), 0x100ce4 must accept 0xffffffff; if it does not read back, the GR init fails.
 - **GP10B**: `GP100MmuLayout` must stay on for the GP10B MMU.
@@ -2140,37 +2626,95 @@ platform driver binds by compatible string instead of PCI ID.
     instance memory in system memory with the IOMMU address bit, privring init, GR init with netlist files (GK20A) or ACR secure boot
     (GM20B, GP10B), then the shared Kepler/Maxwell/Pascal engine code.
 12. User interface: GEM, channel and syncpoint ioctls with their exact layouts; modifiers.
+13. Tegra194/234 integrated GPU: the bring-up, interrupt, memory and firmware checklist of
+    [Tegra.IntegratedGpus.md](Tegra.IntegratedGpus.md) section 15; Tegra264 GPU through the GSP path.
+14. Tegra234/264 display: the DCE bootstrap and the RM-over-DCE checklist of [Tegra.Display234.md](Tegra.Display234.md)
+    section 12.
 
 ## 19. Open gaps
 
-- No real-hardware verification: everything here comes from the reference driver sources; nothing was run on a Tegra board.
-- gr2d and gr3d method sets (beyond the address register lists), the ULP GeForce shader format and the VIC/NVDEC/NVJPG firmware
-  method interfaces are not in the reference trees.
-- INCR_SYNCPT condition codes other than 4, and the exact opcode set blocked by the hardware gather filter (unverified).
-- Semantics of DC_CMD_INT_TYPE and INT_POLARITY (edge/level, polarity) are inferred (unverified).
-- Access to legacy window registers at their logical offsets through DC_CMD_DISPLAY_WINDOW_HEADER (unverified; the reference uses
-  only the per-window apertures).
-- The second DP watermark cap (hdisplay x bpp x lanes x 8) looks unintended (unverified).
-- HDCP (SOR and HDMI register sets exist) is not covered; LVDS through the Tegra124 SOR is declared but not implemented by the reference.
-- SOR PLL0-PLL3 field layouts are taken only from the generated register table; their analogue meaning is not documented.
-- The nvdisplay CROPPED_POINT offset order (src.y in OFFSET_X) and the always-5-tap scaler write (unverified hardware intent).
-- Why the DSI path halves PLL_D for the DC and halves the shift divider to match. The reference says only that the display does
-  not work properly otherwise, and suggests the PLLs perhaps cannot reach the higher frequency. The hardware reason is
-  unverified.
-- The real polarity of the SOR DP_PADCTL0 PD_TXD bits. The lane sequencer code sets them for the lanes in use, despite the
-  "power down" name. Also why the named bits (PD_TXD_0 = bit 2, PD_TXD_2 = bit 0) differ from the numbered form PD_TXD(x) = bit x.
-- The correct FORMAT codes for the two DSI RGB666 variants (18NP vs 18P), since the reference's mapping contradicts the names.
-- The method offset of the host class INCR_SYNCPT_BASE, and the name of host-class offset 0x2b, which the firewalls treat as an
-  address register.
-- What the HW08/HW10 common-region MLOCK registers hold beyond "write 0 releases" (owner fields, enable bits).
-- Generic DSI short read responses (0x11/0x12) and the DP AUX read interval are handled wrongly by the reference (section 16). The
-  corrected behaviour described here follows the MIPI DSI and DisplayPort specifications and has not been tested on hardware.
-- Whether the HDMI block (Tegra20-124) needs CHECKSUM_ENABLE like the SOR: the reference sets only ENABLE there and writes the
-  checksum byte itself (unverified).
-- GP10B BOOTSTRAP_MULTIPLE_FALCONS is sent with wpr_lo/wpr_hi = 0 (unverified whether the PMU needs the real WPR address).
-- GP10B L2 stream-ID register 0x160000 shift (stream ID << 2) meaning (unverified).
-- nouveau's GK20A devfreq/PMU counter semantics are only partly confirmed.
-- The NVDEC firmware for Tegra234 is supplied by the boot loader (carveout), so its format and name are not in the reference.
-- Tegra264 VIC configuration beyond its version, RISC-V boot and TRANSCFG offset; the Tegra234/264 display and the Tegra194+ GPUs.
-- The HDMI block register fields for HDCP, the SOR LVDS registers and the DC pin multiplexing beyond the RGB tables.
+Each entry says what is unknown, what was searched, and what would settle it, and is labelled with its kind: **needs a hardware
+test** (the sources record what to do; only a run can confirm it), **no public source** (nothing public answers it), **not needed
+by a driver** (hardware-internal; a driver works without it, as the entry explains) or **not attempted** (outside this document).
+Nothing in this document has been run on a Tegra board; everything comes from source code (mainline, NVIDIA's downstream and
+out-of-tree drivers, the reverse-engineering projects) and published headers.
+
+- **INCR_SYNCPT condition 4** (needs a hardware test). Conditions 0-3 are named in NVIDIA's headers and the host1x application
+  note; 4 is named nowhere (searched: mainline and downstream HW01-HW08 uclass headers, nv-oot, grate, the appnote). Section 5.3
+  records how mainline uses it (twice per job, each time followed by a host wait, described as "engine idle"); copy that use.
+  Settle it by ending a long VIC job with condition 1 and another with 4 and reading the syncpoint and FALCON_IDLESTATE when each
+  increment lands.
+- **Gather filter opcode set** (no public source). The enabling registers, the "invalid Gbuffer command" interrupt (disabled by
+  default) and the timeout handling are known (section 10.7); the list of filtered opcodes is not (searched: mainline, downstream
+  4.9 and nv-oot host1x headers and code, the enabling patch and its review). A driver does not depend on it while it keeps its
+  own software firewall on. To find it: enable the filter on one channel and submit a gather with one of each opcode 0x0-0xf
+  (and each EXTEND sub-op), noting which stop the channel.
+- **DC_CMD_INT_TYPE and INT_POLARITY values** (needs a hardware test). Field layout known; the meaning of 0 and 1 is not
+  documented (searched: mainline `dc.h`, downstream `dc_reg.h` and `dc.c`). Section 5.4 records the values each driver writes;
+  copy those of the driver for the same controller. Settle it by toggling each bit for FRAME_END and a forced window underflow
+  and watching how often INT_STATUS sets and whether the interrupt line stays asserted.
+- **Host-class method 0x2b** (not needed by a driver). No header names it (searched: mainline and downstream HW01-HW06 uclass
+  headers, grate). Only the firewall refers to it, and treating it as an address register costs nothing (section 5.3).
+- **HW08/HW10 common-region MLOCK register contents on read** (not needed by a driver). Only "write 0 releases" is documented
+  (searched: mainline and nv-oot `hw_host1x08_common.h` and `cdma_hw.c`); the drivers only ever write 0 there, after a timeout.
+- **RISCV_BCR_DMACFG_SEC GSCID width** (not needed by a driver). Shift known (16), mask unknown (searched: mainline and nv-oot
+  `riscv.c`, open-gpu-kernel-modules `dev_riscv_pri.h`). Both drivers write only the value 1, which needs no width.
+- **SOR PLL analogue meaning** (not needed by a driver). Field names and positions are known (section 5.5); what each ICHPMP,
+  FILTER, VCOCAP, LOADADJ or BG_* step means electrically is in no source used here (searched: mainline, downstream `sor_regs.h`
+  and `sor.c`, the Android Tegra kernel). A driver programs only the values the sequences in sections 12.11 and 12.14 use.
+- **DC pin output select codes** beyond the RGB tables and the few named downstream (section 12.7) (no public source; searched:
+  mainline `dc.h`, downstream `dc_reg.h`). Only needed for a panel wired differently from the RGB tables.
+- **HDCP on Tegra186 and later, and HDCP 2.2** (no public source). The downstream driver hands the keys, encryption enable, V'
+  and SRM checks to a trusted-OS application and the TSEC firmware, whose interfaces are not published in a usable form
+  (searched: downstream `hdmihdcp.c`, `dphdcp.c`, `nvhdcp_hdcp22_methods.c`). HDCP 1.x on HDMI and DP for Tegra124/210 is in
+  section 12.13.
+- **Tegra234 NVDEC firmware image** (no public source). The engine is booted from a boot-loader carveout (section 8.4, section
+  13); the image container that the boot loader puts there and where L4T stores it are not published (searched: linux-firmware,
+  mainline, nv-oot). Settle it by dumping carveout 1 on a Tegra234 board and comparing it with the descriptor offsets.
+- **NVENC and NVJPG class revisions on Tegra** (no public source; needs a hardware test to settle). The desktop interfaces are
+  published and reproduced (NVENC C5B7 methods and NVJPG E7D0 in Tegra.VideoEngines.md, the `nvenc_drv.h` structures and the
+  per-revision magic values in [Tegra.Nvenc.md](Tegra.Nvenc.md)), but no open program drives either engine through host1x and
+  nothing states which revision each Tegra firmware implements (searched: mainline, nv-oot `nvenc.c` and `nvjpg.c`,
+  vaapi-tegra-driver, uapi-test, libdrm). Settle it by submitting a minimal NVJPG decode (one baseline JPEG, E7D0 methods) and an
+  NVENC job with each magic value on Tegra210 and Tegra234 and checking the status structure.
+- **gr3d and gr2d unknowns** (no public source). NVIDIA never published the ULP GeForce interface. grate leaves these undecoded
+  (searched: grate `docs/`, `include/tgr_3d.xml.h`, opentegra): most of the PSEQ, TEX and DW instruction words, MFU bits 31:28
+  and several multiplier register codes, vertex opcodes TXL, BRA and CLA and 28-31 and scalar opcodes 17-18, the linker's point
+  and "constant across" bits, the GSHIM and PIPEALIAS units, the gr2d registers that mainline names DSTB, DSTC, SRCB and PATBASE,
+  and CONTROLMAIN bits 27 and 28. The programs grate and opentegra run work without them. Each needs a register-poke experiment
+  on a Tegra20/30 board as grate did (render a known primitive, flip the bit, diff the output).
+- **Tegra194 and later integrated GPUs, remaining unknowns.** The bring-up is written up in
+  [Tegra.IntegratedGpus.md](Tegra.IntegratedGpus.md). Its section 16 lists what remains: who resets the GPU and the GB10B
+  identity of the Tegra264 GPU (needs a hardware test); the GM20B/GP10B/GV11B `fuse-overrides` ids, the GA10B encrypted
+  firmware format and the chip behind PCI device 0x3400 (no public source); the GA10B `reg` 2 page and the erratum causes (not
+  needed by a driver); the step-by-step zero-FB GSP boot of the Tegra264 GPU (not attempted).
+- **Tegra234/264 display, remaining unknowns.** The design and the CPU-to-DCE protocol are written up in
+  [Tegra.Display234.md](Tegra.Display234.md). Its section 13 lists what no source answers: the DCE firmware's internal handling
+  of the RPCs, which boot stage loads the DCE firmware, the register detail of IP v04_02 and the Tegra264 "vdisp" block (no
+  public source), and the DCE error codes (not needed by a driver).
 - [MaxwellPascal.md](MaxwellPascal.md) and [MemoryAndFifo.md](MemoryAndFifo.md) are referenced for the shared GPU parts.
+
+### Needs a hardware test
+
+Documented by a source, or derived from a specification, but never run in this form:
+
+- DSI generic short read responses 0x11/0x12 decoded like 0x21/0x22 (MIPI DSI specification; section 12.9).
+- The DP AUX read interval from TRAINING_AUX_RD_INTERVAL (DisplayPort specification; section 16).
+- The corrected DSI RGB666 code, ratio and pixel data type on an 18-bit panel, in both packed and loosely packed forms
+  (section 12.9).
+- The corrected nvdisplay CROPPED_POINT order with non-zero source offsets, and the 2-tap scaler path on Tegra186/194 (section
+  12.4).
+- The downstream DP watermark formula in place of mainline's (section 16).
+- DC_CMD_DISPLAY_WINDOW_HEADER access to window registers on Tegra20-210 (downstream-only path; section 5.4).
+- The HDCP 1.x flow on the Tegra124 HDMI block and the Tegra210 SOR, over HDMI and DisplayPort (downstream-only; section 12.13).
+- The SOR DP_MISC1 override (colorimetry through the VSC SDP) on Tegra186/194 (downstream-only; section 5.5).
+- LVDS through the Tegra124 SOR (Android-kernel-only; section 12.14).
+- NVDEC codecs other than MPEG-2 and H.264 (the only ones a Tegra program has exercised) with the open-gpu-doc structures, and
+  VIC 5.x beyond a clear ([Tegra.VideoEngines.md](Tegra.VideoEngines.md)).
+- The gr2d stretch-blit (SB) path and the gr3d programming in [Tegra.Gr2dGr3d.md](Tegra.Gr2dGr3d.md) on Tegra114 (grate tested
+  mainly on Tegra20/30).
+- The GK20A PMU idle-counter assignment from nvgpu on GM20B/GP10B when the PMU firmware also uses counters 3 and 6 (section 15.5).
+- The GV11B/GA10B bring-up, the GA10B interrupt subtree wiring and the MRQ_STRAP static power gating
+  ([Tegra.IntegratedGpus.md](Tegra.IntegratedGpus.md) section 16).
+- The DCE bootstrap, DCE_RM_INIT and an NVKMS mode set on Tegra234, and the Tegra264 HSP offsets
+  ([Tegra.Display234.md](Tegra.Display234.md) section 13).

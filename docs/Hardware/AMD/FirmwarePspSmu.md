@@ -13,6 +13,14 @@ Companion files:
   table, power-source and workload numbers).
 - [FirmwarePspSmu.Enums.md](FirmwarePspSmu.Enums.md): PSP command and firmware-type numbers, bootloader commands, container
   descriptor types, driver microcode IDs, RLC autoload IDs and trusted-application interfaces.
+- SMU table layouts (power-play, metrics, overdrive, activity-monitor, watermark, DPM-clock, I2C, ECC tables and the SMC RAM
+  tables of SMU 7/8), with every offset and size taken from the compiler, and the per-interface constants:
+  [FirmwarePspSmu.TablesSmu7.md](FirmwarePspSmu.TablesSmu7.md) (Topaz, Tonga, Fiji, Polaris, VegaM, Carrizo/Stoney),
+  [FirmwarePspSmu.TablesSmu9to12.md](FirmwarePspSmu.TablesSmu9to12.md) (Vega 10/12/20, Raven, Navi 1x/2x, Arcturus, Van Gogh,
+  Cyan Skillfish, Renoir), [FirmwarePspSmu.TablesSmu13.md](FirmwarePspSmu.TablesSmu13.md) and
+  [FirmwarePspSmu.TablesSmu14Smu15.md](FirmwarePspSmu.TablesSmu14Smu15.md).
+- [FirmwarePspSmu.Mp15Registers.md](FirmwarePspSmu.Mp15Registers.md): every MP0 (MPASP) and MP1 register of MP 15.0.0, 15.0.3 and
+  15.0.8 with segment, offset and fields.
 
 Related documents: [AmdgpuCore.md](AmdgpuCore.md) (device bring-up, IP discovery, register access, reset selection),
 [AtomBios.md](AtomBios.md) (the VBIOS power-play table and boot values), the family documents
@@ -170,8 +178,24 @@ Linux (commit 21eda3ea, 7.4-rc7), `drivers/gpu/drm/amd/`:
 - `pm/powerplay/smumgr/smu7_smumgr.c`, `polaris10_smumgr.c`, `smu8_smumgr.c`, `smu9_smumgr.c`, `smu10_smumgr.c`,
   `vega10_smumgr.c`, `vega20_smumgr.c`; `pm/powerplay/hwmgr/smu_helper.c`, `smu7_thermal.c`, `vega10_thermal.c`;
   `pm/powerplay/inc/smu7*.h`, `smu8.h`, `smu_ucode_xfer_cz.h`.
-- `include/amd_shared.h`, `include/asic_reg/mp/*`, `include/asic_reg/thm/*`, `include/asic_reg/smu/smu_7_1_3_*`,
-  `smu_8_0_d.h`, `include/asic_reg/gc/gc_9_0_*`, `include/*_ip_offset.h`.
+- `include/amd_shared.h`, `include/asic_reg/mp/*` (the MP 15.0.x companion is generated from `mp_15_0_{0,3,8}_offset.h` and
+  `_sh_mask.h`), `include/asic_reg/thm/*`, `include/asic_reg/smu/smu_7_1_3_*`, `smu_7_0_0_d.h`, `smu_7_0_0_sh_mask.h`,
+  `smu_8_0_d.h`, `include/asic_reg/pwr/pwr_10_0_*`, `include/asic_reg/gc/gc_9_0_*`, `include/*_ip_offset.h`.
+- Table layouts: `pm/swsmu/inc/pmfw_if/*_driver_if*.h`, `*_pmfw.h`, `smu_v15_0_0_metrics.h`; `pm/powerplay/inc/smu7{1..5}.h`,
+  `smu7{1..5}_discrete.h`, `smu8.h`, `smu8_fusion.h`, `smu9.h`, `smu9_driver_if.h`, `vega12/smu9_driver_if.h`, `smu10.h`,
+  `smu10_driver_if.h`, `smu11_driver_if.h`. They were compiled with GCC 14 (x86-64, `-g`) and the layouts read back from the DWARF
+  debug information by a script; the `SMU_TABLE_INIT` lists of every `swsmu/*/*_ppt.c` give the buffers.
+- Overdrive and workload: the `*_od_edit_dpm_table`, `*_set_default_od_settings`, `*_set_power_profile_mode(_coeff)` functions of
+  every `swsmu/*/*_ppt.c`, `smu13/smu_v13_0.c`, `smu14/smu_v14_0.c`, `smu15/smu_v15_0.c`, `smu11/navi10_ppt.h`.
+- Powerplay start: `pm/powerplay/smumgr/vega12_smumgr.c`, `vega20_smumgr.c`, `smu9_smumgr.c`, `hwmgr/vega10_hwmgr.c`,
+  `vega12_hwmgr.c`, `vega20_hwmgr.c`, `smu10_hwmgr.c`.
+- Sea Islands APU DPM: `pm/legacy-dpm/kv_dpm.c`, `kv_dpm.h`, `kv_smc.c`, `ppsmc.h`.
+
+Other sources (not Mesa or Linux):
+
+- linux-firmware (`amdgpu/psp_13_0_*_sos*.bin`, `psp_14_0_*_sos*.bin`, `psp_13_0_4_toc.bin`, `psp_13_0_11_toc.bin`): the PSP
+  container headers and descriptor arrays were read with a script (headers only, images not executed) to see which bootloader
+  images each chip's published firmware carries (section 7.2).
 
 Mesa does not talk to the PSP or SMU; it only reads firmware versions through the kernel interface (section 17).
 
@@ -288,7 +312,14 @@ moves it:
 | C2PMSG_127 | PSP to host | RAS capability: bits 23:0 enabled RAS blocks, bit 24 poison mode supported (13.0.6 class dGPU, 15.0.8) |
 
 MP0 15.0.8 software interrupt to the host: `MPASP_SMN_IH_SW_INT` (segment 1, offset 0x141; ID bits 7:0, VALID bit 8) and
-`MPASP_SMN_IH_SW_INT_CTRL` (offset 0x142; INT_MASK bit 0, INT_ACK bit 8).
+`MPASP_SMN_IH_SW_INT_CTRL` (offset 0x142; INT_MASK bit 0, INT_ACK bit 8). MP 15.0.0 has the same pair at segment 0, offsets
+0x141/0x142, but the driver does not use the PSP interrupt there.
+
+The registers above are the only MP0 15.0.x registers the driver touches. The register headers define more (the whole
+`MPASP_SMN_C2PMSG_n` and `MPASP_PCRUn_MPASP_C2PMSG_n` arrays, the MP1 `C2PMSG`, `FIRMWARE_FLAGS`, `PUB_CTRL` and scratch
+registers, and on 15.0.8 the RAS, IFoE and IO microcontroller firmware flags); all of them, with segments, offsets and fields, are
+in [FirmwarePspSmu.Mp15Registers.md](FirmwarePspSmu.Mp15Registers.md). For the `C2PMSG` words the meaning is set by the firmware
+protocol (sections 6 and 8); the headers name no other use.
 
 ### 5.2 SMU (MP1) mailbox
 
@@ -393,7 +424,7 @@ THM 10.0 (Raven) has only the temperature and interrupt registers plus `CG_MULT_
 | THM_THERMAL_INT_CTRL | DIG_THERM_INTH 7:0, DIG_THERM_INTL 15:8, TEMP_THRESHOLD 23:16, THERM_INTH_MASK 24, THERM_INTL_MASK 25, THERM_TRIGGER_MASK 26, THERM_PROCHOT_MASK 27, THERM_IH_HW_ENA 28, MAX_IH_CREDIT 31:29 |
 | CG_MULT_THERMAL_STATUS | ASIC_MAX_TEMP 8:0, CTF_TEMP 17:9 (degrees C; bit 9 of the field set = below range on SMU 7) |
 | CG_FDO_CTRL0 | FDO_STATIC_DUTY 7:0, FAN_SPINUP_DUTY 15:8, FDO_PWM_MANUAL 16, FDO_PWM_HYSTER 22:17, FDO_PWM_RAMP_EN 23, FDO_PWM_RAMP 31:24 |
-| CG_FDO_CTRL1 | FMAX_DUTY100 7:0, FMIN_DUTY 15:8, M 23:16; TACH_IN_MAX 31:24 on THM 13.0.2/14.0.2 only (THM 9.0: 29:24 reserved; SMU 7: FDO_PWRDNB bit 30) |
+| CG_FDO_CTRL1 | FMAX_DUTY100 7:0, FMIN_DUTY 15:8, M 23:16; TACH_IN_MAX 31:24 on THM 13.0.2/14.0.2. THM 9.0: bits 29:24 reserved, 31:30 not listed; SMU 7: bits 29:24 reserved, FDO_PWRDNB bit 30, bit 31 not listed; the THM 11.0.2 header lists only FMAX_DUTY100. The driver reads only FMAX_DUTY100 (section 15.5) and never writes this register. |
 | CG_THERMAL_STATUS | FDO_PWM_DUTY 16:9 (current duty, read back for the PWM value) |
 | CG_FDO_CTRL2 | TMIN 7:0, FAN_SPINUP_TIME 10:8, FDO_PWM_MODE 13:11 (1 = static duty, 5 = static RPM), TMIN_HYSTER 16:14, TMAX 24:17, TACH_PWM_RESP_RATE 31:25 |
 | CG_TACH_CTRL | EDGE_PER_REV 2:0, TARGET_PERIOD 31:3 |
@@ -589,9 +620,13 @@ Write `C2PMSG_53` = parameter, `C2PMSG_75` = message, `C2PMSG_54` = 0. No respon
 
 ### 6.7 Older mailboxes
 
-- **Powerplay SMU 9 / 10 (Vega 10/12/20, Raven).** Same registers as swsmu (C2PMSG_66 message, C2PMSG_82 argument, C2PMSG_90
-  response; or 101/102/103 in one-VF mode). Sequence: wait for response non-zero, write response = 0, write argument, write
-  message, wait for response non-zero; 1 = OK, anything else is logged (the driver does not fail the call).
+- **Powerplay SMU 9 / 10 / 11 (Vega 10/12/20, Raven).** Same registers as swsmu (C2PMSG_66 message, C2PMSG_82 argument, C2PMSG_90
+  response; the Vega 10/12 manager uses 101/102/103 in one-VF mode, the Raven and Vega 20 managers have no one-VF path). Sequence:
+  wait for response non-zero, write response = 0, write argument, write message, wait for response non-zero; the result is read back
+  from C2PMSG_82. Response 1 = OK. What happens otherwise differs: the Vega 10/12 manager (`smu9_smumgr`) logs any response other
+  than 1 and reports success; the Raven manager (`smu10_smumgr`) logs only a timeout (response still 0) and also reports success;
+  the Vega 20 manager logs any response other than 1 and fails the call with an I/O error. A new driver should treat any response
+  other than 1 as a failure, as Vega 20 and swsmu do.
 - **SMU 7 (CI, VI dGPU).** Wait for `SMC_RESP_0.SMC_RESP` != 0; write `SMC_MSG_ARG_0` (if there is an argument); write
   `SMC_RESP_0` = 0; write `SMC_MESSAGE_0` = message; wait for `SMC_RESP` != 0; 1 = OK, 0xFE = not supported, 0xFFFF = device gone,
   other = failure. The result is read from `SMC_MSG_ARG_0`.
@@ -615,7 +650,28 @@ and SMU-internal memory:
 4. The metrics table is re-read at most once per millisecond unless forced.
 
 Table IDs per chip: [FirmwarePspSmu.SwsmuMaps.md](FirmwarePspSmu.SwsmuMaps.md). Table layouts are firmware-interface structures
-(`smu*_driver_if*.h`) and change with every PMFW interface version; the driver checks the interface version (section 7.3).
+(`smu*_driver_if*.h`) and change with every PMFW interface version; the driver checks the interface version (section 7.3). The
+layouts of every interface the driver knows, with field offsets, array sizes and the table numbers, are in the table companions
+(SMU 7.0, Sea Islands: [SouthernSeaIslands.Smc.md](SouthernSeaIslands.Smc.md) sections 3 and 4; SMU 7.1 to 7.5 and 8:
+[FirmwarePspSmu.TablesSmu7.md](FirmwarePspSmu.TablesSmu7.md); SMU 9 to 12:
+[FirmwarePspSmu.TablesSmu9to12.md](FirmwarePspSmu.TablesSmu9to12.md); SMU 13:
+[FirmwarePspSmu.TablesSmu13.md](FirmwarePspSmu.TablesSmu13.md); SMU 14 and 15:
+[FirmwarePspSmu.TablesSmu14Smu15.md](FirmwarePspSmu.TablesSmu14Smu15.md)). Each swsmu back end's table list (table, size,
+memory domain it accepts) is given there at the start of its header section.
+
+Buffer rules common to all swsmu back ends: the size of a table is its structure size (for `*External_t` structures, the
+internal structure plus the padding the firmware writes past it); the combo power-play table (13.0.0, 13.0.7, 14.0.2) is 0x4000
+bytes. The tables do not get buffers of their own: the driver allocates **one** driver-table buffer, page aligned, as large as
+the largest table (the tool table excluded from the size). It goes in VRAM if any table of the chip, the tool table included,
+accepts only VRAM, otherwise in VRAM or GTT. In practice that leaves GTT possible only on the 13.0.6-class APU, which has no tool
+table: every other back end, 15.0.8 and the 13.0.6-class dGPUs included, has at least one VRAM-only table (on those two, the tool
+table). Its address is sent with `SetDriverDramAddrHigh/Low`, and
+every transfer copies through it. `PMSTATUSLOG` (the tool table) has a separate buffer of `SMU11_TOOL_SIZE` /
+`SMU13_TOOL_SIZE` / `SMU14_TOOL_SIZE` / `SMU15_TOOL_SIZE` = 0x19000 bytes whose address goes to `SetToolsDramAddrHigh/Low`.
+
+The activity-monitor table is one table per workload profile: the transfer argument's high 16 bits select the workload bit
+(`WORKLOAD_PPLIB_*_BIT` of the interface header), for example `(WORKLOAD_PPLIB_CUSTOM_BIT << 16) | TABLE_ACTIVITY_MONITOR_COEFF`
+(section 15.3.1). Vega 20 (powerplay) uses the same encoding.
 
 ### 6.9 SMC RAM access (SMU 7)
 
@@ -651,9 +707,24 @@ At hardware init (and resume):
    reset only stops the existing ring (section 6.3) and keeps its memory.
 3. Bootloader stages (bare metal only), each only if its image is present in the container and the PSP variant supports it, in
    this order: key database (KDB), security patch level table (SPL), system driver (SYS), SoC driver, interface driver, debug
-   driver, RAS driver, IP key manager, SPDM driver, sOS (section 6.2). v13 and v13.0.4 hand the KDB image descriptor to the SPL
-   stage (the SPL size and address are taken from the KDB fields); v14 passes the SPL descriptor. This looks like a source defect;
-   a new driver should pass the SPL image.
+   driver, RAS driver, IP key manager, SPDM driver, sOS (section 6.2). The SPL stage runs only when the container has an SPL
+   image (descriptor type 5). v14 and v15.0.3 then send the SPL image with command 0x10000000. v13 and v13.0.4 send the **KDB**
+   image (its address and size) with the SPL command instead. What the published firmware carries (linux-firmware, container
+   headers read by script):
+
+   | Container | KDB (type 3) | SPL (type 5) | Effect of the v13 behaviour |
+   |---|---|---|---|
+   | `psp_13_0_0_sos.bin`, `_sos_kicker.bin` (Navi 31) | 5888 / 6560 bytes | 672 bytes, version 0x010031C0 | the 672-byte SPL table is never sent; the KDB is sent twice (KDB command, then SPL command) |
+   | `psp_13_0_7_sos.bin` (Navi 33) | 4880 bytes | 672 bytes, version 0x010033C0 | as for 13.0.0 |
+   | `psp_13_0_6/10/12/14/15_sos.bin` | present | absent | SPL stage skipped; no effect |
+   | 13.0.4 / 13.0.11 / other v13 APUs | no `_sos` file (only `_toc` and `_ta`) | — | no bootloader stages run; no effect |
+   | `psp_14_0_2/3_sos.bin` (v14) | 6816 bytes | 832 bytes (versions 0x01003B00 / 0x01003A00) | correct SPL image sent |
+
+   So the difference matters only for MP0 13.0.0 and 13.0.7. Mainline Linux brings these chips up with the KDB-as-SPL behaviour,
+   and the v13 bootloader wait after each command fails the load unless `C2PMSG_35` reads exactly 0x80000000; so on a cold boot
+   (sOS not yet alive) the PSP evidently answers success to it, but whether it then applies a security patch level is not
+   visible. A new driver should send the SPL image, as v14 does, and fall back to the mainline behaviour only if the PSP rejects
+   it (section 19, hardware test).
 4. Enable the PSP interrupt (15.0.8: section 14.3).
 5. Create the KM ring (section 6.3).
 6. Firmware reservation query, skipped during a reset or resume (14.0.2 with sOS >= 0x3B0E0D, 14.0.3 with sOS >= 0x3A0E14): ring
@@ -747,9 +818,10 @@ redone.
 6. Read the soft-register base: dword at SMC 0x20000 + 0x30 (firmware header field `SoftRegisters`). The DPM table base is at
    header offset 0x34.
 7. Load the CP/RLC/SDMA images through the SMC ([VolcanicIslandsPolaris.md](VolcanicIslandsPolaris.md) section 8.3). The
-   `UcodeLoadStatus` soft register is at soft-register base + 0x68 (Topaz, SMU 7.1) or + 0x6C (Tonga, Fiji, Polaris, VegaM)
-   (offsets computed from the naturally aligned SMU71..SMU75 soft-register structures, and recomputed independently by the checker;
-   the driver itself names the field, not the offset).
+   `UcodeLoadStatus` soft register is at soft-register base + 0x68 (Topaz, `SMU71_SoftRegisters`) or + 0x6C (Tonga
+   `SMU72_SoftRegisters`, Fiji `SMU73_`, Polaris `SMU74_`, VegaM `SMU75_`). The driver names the field, not the offset; the
+   offsets were read from the compiled headers (the full soft-register layouts are in
+   [FirmwarePspSmu.TablesSmu7.md](FirmwarePspSmu.TablesSmu7.md)).
 
 SMU 7 firmware header (at SMC 0x20000, big-endian dwords): Digest[5] (0x00), Version (0x14), HeaderSize (0x18), Flags (0x1C),
 EntryPoint (0x20), CodeSize (0x24), ImageSize (0x28), Rtos (0x2C), SoftRegisters (0x30), DpmTable (0x34), FanTable (0x38),
@@ -766,11 +838,98 @@ The SMU is started by the system BIOS. The driver:
 
 ### 7.6 Vega 10/12/20 and Raven (powerplay)
 
-The PSP loads the SMU image (Vega 10/12/20) or the SMU is part of the APU firmware (Raven). The driver checks the PMFW is up
-(firmware flags, section 5.2), reads the version, verifies the interface version, sets the tool-table address, allocates the
-tables and transfers them with the protocol of section 6.8. Feature enable uses `EnableSmuFeatures` / `DisableSmuFeatures` with a
-32-bit mask (Vega 10). Vega 20 starts through the same mailbox; its details follow the swsmu flow and are not repeated
-(not checked in detail; see section 19).
+The PSP loads the SMU image (Vega 10/12/20) or the SMU is part of the APU firmware (Raven). Mailbox: section 6.7. Table
+layouts: [FirmwarePspSmu.TablesSmu9to12.md](FirmwarePspSmu.TablesSmu9to12.md) (`smu9_driver_if.h` for Vega 10,
+`vega12/smu9_driver_if.h` for Vega 12, `smu11_driver_if.h` for Vega 20, `smu10.h` / `smu10_driver_if.h` for Raven).
+
+**Table numbers** (the low 16 bits of a `TransferTableSmu2Dram` / `TransferTableDram2Smu` argument):
+
+| ID | Vega 10 | Vega 12 | Vega 20 | Raven (`smu10.h`) |
+|---|---|---|---|---|
+| 0 | PPTABLE | PPTABLE | PPTABLE | BIOS_IF |
+| 1 | WATERMARKS | WATERMARKS | WATERMARKS | WATERMARKS |
+| 2 | AVFS | AVFS | AVFS | CUSTOM_DPM |
+| 3 | AVFS_PSM_DEBUG | AVFS_PSM_DEBUG | AVFS_PSM_DEBUG | PMSTATUSLOG |
+| 4 | AVFS_FUSE_OVERRIDE | AVFS_FUSE_OVERRIDE | AVFS_FUSE_OVERRIDE | DPMCLOCKS |
+| 5 | PMSTATUSLOG | PMSTATUSLOG | PMSTATUSLOG | MOMENTARY_PM |
+| 6 | — | SMU_METRICS | SMU_METRICS | — |
+| 7 | — | DRIVER_SMU_CONFIG | DRIVER_SMU_CONFIG | — |
+| 8 | — | ACTIVITY_MONITOR_COEFF | ACTIVITY_MONITOR_COEFF | — |
+| 9 | — | OVERDRIVE | OVERDRIVE | — |
+
+Buffers the driver allocates (each its own page-aligned VRAM buffer; unlike swsmu every table has its own buffer and the
+transfer sends `SetDriverDramAddrHigh` / `Low` with **that** table's address before every `TransferTable*` message):
+
+- Vega 10: PPTABLE, WATERMARKS, AVFS, PMSTATUSLOG (0x19000 bytes), AVFS_FUSE_OVERRIDE.
+- Vega 12: PPTABLE, WATERMARKS, PMSTATUSLOG (0x19000), AVFS_FUSE_OVERRIDE, OVERDRIVE, SMU_METRICS.
+- Vega 20: PPTABLE, WATERMARKS, PMSTATUSLOG (0x19000), OVERDRIVE, SMU_METRICS, ACTIVITY_MONITOR_COEFF (no AVFS_FUSE_OVERRIDE
+  buffer, unlike Vega 12); its transfers put the workload bit in bits 31:16 (section 6.8).
+- Raven: WATERMARKS and DPMCLOCKS (VRAM or GTT).
+
+The Vega tool buffer's address goes to `SetToolsDramAddrHigh` / `Low` once at start.
+
+**Start (all four):**
+
+1. Check the PMFW runs: MP1 firmware flags bit 0 (`INTERRUPTS_ENABLED`) must be set, else fail the start. Vega 10/12 read
+   SMN 0x03B00000 | 0x3010028, Vega 20 reads SMN 0x03B00000 | 0x3010024 (the MP1 9.0 / 11.0 firmware-flags addresses). Raven
+   does not check.
+2. Vega 10: `GetDriverIfVersion` must return `SMU9_DRIVER_IF_VERSION` 0xE, except on device 0x687F revisions 0xC0, 0xC1 and 0xC3,
+   where the check is skipped. Vega 12 (0x10) and Vega 20 do not check. Raven: `GetDriverIfVersion` must return 0x6 or 0x7.
+3. Vega 10/12/20: set the tool-table address. Raven has no tool table.
+4. Raven (done before its step 2 check): `GetSmuVersion`; the firmware version is the result >> 8. On Raven 1 (not Raven 2 /
+   Picasso) with firmware < 0x1E45, GFXOFF must stay off.
+5. Vega 20: `GetSmuVersion` (raw, for example 0x282100 = 40.33). Below 0x282100 the ECC feature is disallowed; DF C-state control
+   (`DFCstateControl`) needs >= 0x283200; firmware 0x282E00 is the only one whose metrics table carries the average socket power.
+
+**Vega 10 enable sequence:** `ConfigureTelemetry` (VBIOS telemetry value), build the voltage tables, init the SMC table (DPM
+levels for graphics, memory, SoC, display, VCE, UVD, link; ULV; clock stretcher; AVFS parameters and the fuse override;
+`SetFloorSocVoltage` when the boot state locks the SoC voltage; `SetMinDeepSleepDcefclk`; upload PPTABLE; enable AVFS and ACG),
+thermal protection, VR hot, deep-sleep master switch, start DPM (`EnableSmuFeatures` with the 32-bit mask of every supported
+feature; then LED display, `SetFloorSocVoltage` 0 to release the lock, ACDC, and `DisableSmuFeatures` for link DPM if PCIe DPM is
+off), DIDT, power containment, power-control level, ULV.
+
+**Vega 12 enable sequence:**
+
+1. `NumOfDisplays` 0.
+2. `SetAllowedFeaturesMaskHigh`, then `Low` (64-bit allowed mask).
+3. Init the SMC table: `SetMinDeepSleepDcefclk` (boot DCEF clock / 100), upload PPTABLE.
+4. `RunAcgBtc`.
+5. `EnableAllSmuFeatures`, then read the enabled mask back (`GetEnabledSmuFeaturesHigh/Low`).
+6. PCIe override (as Vega 20 step 6).
+7. With power containment: `OverDriveSetPercentage` with the TDP adjustment.
+8. For each clock, `GetMaxDpmFreq` and `GetMinDpmFreq` with `clock id << 16` to learn the range.
+9. Default DPM tables from the boot values / 100.
+
+**Vega 20 enable sequence:**
+
+1. `NumOfDisplays` 0.
+2. `SetAllowedFeaturesMaskHigh`, then `Low`.
+3. Init the SMC table: `SetMinDeepSleepDcefclk` (boot DCEF clock / 100), upload PPTABLE.
+4. `RunBtc`, then `RunAfllBtc`.
+5. `EnableAllSmuFeatures`, read the enabled mask back.
+6. `OverridePcieParameters` with `(level << 16) | (gen << 8) | width` (gen 0..3 = Gen1..Gen4, width 1..6 = x1, x2, x4, x8, x12,
+   x16), sent only for the levels the platform cap lowered. If PCIe DPM is disabled every level gets the maximum and the link DPM
+   feature is disabled.
+7. `SetUclkFastSwitch` 1 if UCLK DPM is enabled.
+8. `SetFclkGfxClkRatio` (the driver's default argument is 0).
+9. Mark UVD and VCE as power gated (driver state only, no message).
+10. Default DPM tables.
+11. Maximum sustainable clocks: start from the boot UCLK, SOCCLK and DCEFCLK / 100; for each clock whose DPM feature is enabled
+    (UCLK, SOCCLK; DCEFCLK together with DISPCLK, PHYCLK and PIXCLK) ask `GetDcModeMaxDpmFreq` with `clock id << 16`, and if that
+    returns 0 `GetMaxDpmFreq` with the same argument; cap UCLK at SOCCLK.
+12. With power containment: `OverDriveSetPercentage` with the TDP adjustment (as Vega 12 step 7).
+13. Read the OVERDRIVE table, check it against the OD8 capabilities of the PPTable, upload it.
+14. `GetPptLimit` with `POWER_SOURCE_AC << 16`.
+
+**Raven run time:**
+
+- Back-end init: read DPMCLOCKS, `GetMinGfxclkFrequency`, `GetMaxGfxclkFrequency`.
+- ASIC setup: `SetGfxCGPG` 1 if graphics power gating is supported.
+- DPM enable does nothing at first start; on resume it restores `SetHardMinGfxClk` and `SetSoftMaxGfxClk`.
+- GFXOFF: `EnableGfxOff` / `DisableGfxOff`. After disabling, poll `PWR_MISC_CNTL_STATUS` (PWR segment 0, offset 0x183) until
+  bits 2:1 (`PWR_GFXOFF_STATUS`) read 2.
+- Other messages: `SetDisplayCount`, `SetMinDeepSleepDcefclk`, `PowerUpVcn` / `PowerDownVcn` (argument 0),
+  `PowerUpSdma` / `PowerDownSdma`, `PowerGateMmHub`, `ActiveProcessNotify(1 << workload)`.
 
 ---
 
@@ -1150,8 +1309,10 @@ GFX_PERF_CLK 33 (bit numbers).
 Power-gating support flags: GFX_PG 0, GFX_SMG 1, GFX_DMG 2, UVD 3, VCE 4, CP 5, GDS 6, RLC_SMU_HS 7, SDMA 8, ACP 9, SAMU 10,
 GFX_QUICK_MG 11, GFX_PIPELINE 12, MMHUB 13, VCN 14, VCN_DPG 15, ATHUB 16, JPEG 17, IH_SRAM_PG 18, JPEG_DPG 19.
 
-The register-level gating sequences are per block and per generation; they are in the family documents (for example
-[VolcanicIslandsPolaris.md](VolcanicIslandsPolaris.md) section 15 and [Navi4x.md](Navi4x.md) section 15).
+The register-level gating sequences are per block and per generation; they are in the family documents:
+[SouthernSeaIslands.md](SouthernSeaIslands.md) 15.1 to 15.3, [VolcanicIslandsPolaris.md](VolcanicIslandsPolaris.md) 15.2 to
+15.4, [Vega.md](Vega.md) 15.2 and 15.3, [Navi1x.md](Navi1x.md) 15.3 and 15.4, [Navi2x.md](Navi2x.md) 15.3 and 15.4,
+[Navi3x.md](Navi3x.md) 15.3, [Navi4x.md](Navi4x.md) 15.1 and 15.2.
 
 ### 15.2 SMU features
 
@@ -1181,7 +1342,228 @@ The PMFW has a 64-bit feature mask; bit numbers are chip-specific ([FirmwarePspS
 
 When a clock's DPM feature is off, the boot frequency from the VBIOS (in 10 kHz units, divided by 100) is reported instead. Clock
 IDs, power-source and workload indices: [FirmwarePspSmu.SwsmuMaps.md](FirmwarePspSmu.SwsmuMaps.md). SMU 7 DPM is programmed through
-the DPM table in SMC RAM plus level-mask messages; see [VolcanicIslandsPolaris.md](VolcanicIslandsPolaris.md) section 15.
+the DPM table in SMC RAM plus level-mask messages; see [VolcanicIslandsPolaris.md](VolcanicIslandsPolaris.md) section 15. The
+APU back ends use their own messages for clock limits (15.3.2), and overdrive and workload profiles differ per back end (15.3.1).
+
+#### 15.3.1 Workload profiles and overdrive per back end
+
+**Workload profile.** The driver maps each generic profile (bootup default, 3D fullscreen, power saving, video, VR, compute,
+custom, window 3D) to the chip's workload bit ([FirmwarePspSmu.SwsmuMaps.md](FirmwarePspSmu.SwsmuMaps.md)); the back-end mask is
+the OR of `1 << bit` over the requested profiles.
+
+- dGPUs (Navi 1x, Sienna Cichlid class, Arcturus, 13.0.0, 13.0.7, 14.0.2): send `SetWorkloadMask` with the back-end mask. Arcturus
+  refuses the custom profile on SMU firmware < 0x360D00 (the other profiles are accepted).
+- 13.0.0 with the compute profile: also set the power-saving bit when MP1 13.0.0 firmware is 0x004E6601 or >= 0x004E7300, or MP1
+  13.0.10 firmware is >= 0x00504500.
+- 14.0.2: with the compute profile, deep sleep is turned off (`DeepSleep` feature control); turned back on otherwise.
+- APUs (Renoir, Van Gogh, Raven/smu10): send `ActiveProcessNotify` with the back-end mask. smu10 disallows GFXOFF around a change
+  to a non-zero workload.
+
+**Custom profile coefficients.** For the custom profile the driver edits the activity-monitor table of the custom workload:
+
+1. Read the table with `TransferTableSmu2Dram`, argument `(WORKLOAD_PPLIB_CUSTOM_BIT << 16) | TABLE_ACTIVITY_MONITOR_COEFF`.
+2. Write the user's values into the fields below for the selected clock.
+3. Write the table back with `TransferTableDram2Smu` and the same argument.
+4. Send `SetWorkloadMask` with the mask that includes the custom bit.
+
+The user input per clock is a list whose first value says whether that clock's parameters are given; the rest go in order into
+the activity-monitor fields of that clock (field names as in the table structures of the table companions, prefixed by the clock,
+for example `Gfx_FPS`):
+
+| Back end | Values per clock | Clocks | Fields after the "given" flag, in order |
+|---|---|---|---|
+| Navi 1x | 10 | Gfx, Soc, Mem | FPS, MinFreqStep, MinActiveFreqType, MinActiveFreq, BoosterFreqType, BoosterFreq, PD_Data_limit_c, PD_Data_error_coeff, PD_Data_error_rate_coeff |
+| Sienna Cichlid class | 10 | Gfx, Fclk, Mem | as Navi 1x |
+| Arcturus | 10 | Gfx, Mem (UCLK) | FPS, UseRlcBusy, MinActiveFreqType, MinActiveFreq, BoosterFreqType, BoosterFreq, PD_Data_limit_c, PD_Data_error_coeff, PD_Data_error_rate_coeff |
+| 13.0.0, 14.0.2 | 9 | Gfx, Fclk | FPS, MinActiveFreqType, MinActiveFreq, BoosterFreqType, BoosterFreq, PD_Data_limit_c, PD_Data_error_coeff, PD_Data_error_rate_coeff |
+| 13.0.7 | 8 | Gfx, Fclk | ActiveHystLimit, IdleHystLimit, FPS, MinActiveFreqType, BoosterFreqType, MinActiveFreq, BoosterFreq |
+
+**Overdrive, Navi 1x and Sienna Cichlid class.** The overdrive table (`TABLE_OVERDRIVE`) is read at init (not on resume) into a
+boot copy and a user copy.
+
+- Edits: graphics clock minimum and maximum (`GfxclkFmin`, `GfxclkFmax`), memory maximum (`UclkFmax`); each checked against the
+  PPTable OD limits.
+- Navi 1x also has a three-point voltage curve: `GfxclkFreq1..3` and `GfxclkVolt1..3`; the voltage field holds mV × 4. With no
+  user voltage the driver asks the firmware for the default: `GetVoltageByDpm` with `(PPCLK_GFXCLK << 16) | MHz`.
+- Sienna Cichlid class adds `UclkFmin` and `VddGfxOffset` (signed 16-bit mV); on 11.0.7 the offset needs SMU firmware
+  >= 0x003A2900.
+- Commit: upload the table with `TransferTableDram2Smu` only if it differs from what was last sent.
+
+**Overdrive, 13.0.0, 13.0.7, 14.0.2.** The overdrive table starts with a `FeatureCtrlMask`; the firmware applies only the parts
+whose bit is set. Bits on 13.0.0/13.0.7: GFX_VF_CURVE 0, PPT 2, FAN_CURVE 3, GFXCLK 7, UCLK 8, ZERO_FAN 9, TEMPERATURE 10; 14.0.2
+uses the `PP_OD_FEATURE_*_BIT` numbers of its own header (table companion).
+
+1. Init: read the table into the boot copy and the user copy, with the mask cleared.
+2. Limits: from the PPTable, `SkuTable.OverDriveLimitsMin` and `OverDriveLimitsBasicMax`. A feature is offered when its bit is set
+   in `OverDriveLimitsBasicMax.FeatureCtrlMask`; the fan curve also needs non-zero temperature and PWM limits.
+3. Commit: build the mask as the OR of the mask last committed and the bits each edit since then set (every edit sets the bit of its
+   feature), keep only the features offered (step 2), then clear the bit of each feature whose fields equal the boot copy (GFXCLK:
+   `GfxclkFmin`/`Fmax`; UCLK: `UclkFmin`/`Fmax`; GFX_VF_CURVE: `VoltageOffsetPerZoneBoundary`; FAN_CURVE and ZERO_FAN: their fan
+   fields; PPT: cleared when `Ppt` is 0). Upload when the bytes from `VoltageOffsetPerZoneBoundary` to the end differ from what was
+   sent, or the mask changed. Then clear `FeatureCtrlMask` in both local copies.
+4. Resume: upload the user copy again.
+
+**Overdrive, APUs.** No table; the commit sends clock limits:
+
+- Renoir, Van Gogh, Yellow Carp, 13.0.4, 13.0.5, 14.0.0, Raven: `SetHardMinGfxClk` (minimum MHz), then `SetSoftMaxGfxClk`
+  (maximum MHz). 15.0.0 uses `SetSoftMinGfxclk` for the minimum.
+- Van Gogh also sets per-core CPU limits with `SetSoftMinCclk` / `SetSoftMaxCclk`, argument `(core << 20) | MHz`, on firmware
+  >= 0x43F1B00, and only in the manual performance level.
+- Cyan Skillfish: `RequestGfxclk` (MHz, 1000 to 2000). Voltage: `ForceGfxVid` with VID = (1550 - mV) × 160 / 1000 for 700 to
+  1129 mV; the special value 5118 means "no override" and sends `UnforceGfxVid`.
+- Aldebaran: the common soft range (`SetSoftMinByFreq` / `SetSoftMaxByFreq`, `(clock id << 16) | MHz`).
+- 13.0.6 class and 15.0.8: `SetSoftMinGfxclk` / `SetSoftMaxGfxClk`, plus maximum UCLK and FCLK.
+
+#### 15.3.2 APU clock-limit messages
+
+The APU back ends do not use `SetSoftMinByFreq` / `SetSoftMaxByFreq`. Per clock (argument = MHz unless noted):
+
+| Back end | GFXCLK min / max | FCLK min / max | SOCCLK min / max | VCLK, DCLK min / max |
+|---|---|---|---|---|
+| Renoir | `SetHardMinGfxClk` / `SetSoftMaxGfxClk` | `SetHardMinFclkByFreq` / `SetSoftMaxFclkByFreq` (also for MCLK and UCLK) | `SetHardMinSocclkByFreq` / `SetSoftMaxSocclkByFreq` | VCLK only: `SetHardMinVcn` / `SetSoftMaxVcn`, MHz unshifted (no DCLK limit) |
+| Van Gogh | `SetHardMinGfxClk` / `SetSoftMaxGfxClk` | `SetHardMinFclkByFreq` / `SetSoftMaxFclkByFreq` | `SetHardMinSocclkByFreq` / `SetSoftMaxSocclkByFreq` | `SetHardMinVcn` / `SetSoftMaxVcn`: VCLK as MHz << 16, DCLK as MHz |
+| Yellow Carp, 13.0.4 | `SetHardMinGfxClk` / `SetSoftMaxGfxClk` | `SetHardMinFclkByFreq` / `SetSoftMaxFclkByFreq` | `SetHardMinSocclkByFreq` / `SetSoftMaxSocclkByFreq` | `SetHardMinVcn` / `SetSoftMaxVcn`: VCLK as MHz << 16, DCLK as MHz |
+| 13.0.5 | `SetHardMinGfxClk` / `SetSoftMaxGfxClk` | — | — | as Yellow Carp |
+| 14.0.0 | `SetSoftMinGfxclk` / `SetSoftMaxGfxClk` | `SetHardMinFclkByFreq` / `SetSoftMaxFclkByFreq` | `SetHardMinSocclkByFreq` / `SetSoftMaxSocclkByFreq` | instance 0: `SetHardMinVcn0` / `SetSoftMaxVcn0`; instance 1: `...Vcn1`; ISP: `SetHardMinIspiclkByFreq`, `SetHardMinIspxclkByFreq` (min only) |
+| 15.0.0 | `SetSoftMinGfxclk` / `SetSoftMaxGfxClk` | `SetSoftMinFclk` / `SetSoftMaxFclkByFreq` | `SetSoftMinSocclkByFreq` / `SetSoftMaxSocclkByFreq` | `SetSoftMinVcn` / `SetSoftMaxVcn` |
+
+14.0.0 and 15.0.0 send VCLK and DCLK limits unshifted, both through the same message pair. 14.0.0 skips a message
+whose value is 0; the others always send minimum then maximum. Message numbers per chip:
+[FirmwarePspSmu.SmuMessages.md](FirmwarePspSmu.SmuMessages.md).
+
+#### 15.3.3 Kaveri, Kabini, Mullins (legacy DPM, SMU 7 fusion)
+
+These APUs use the SMU 7 big-endian SMC RAM (`SMU7_Fusion_DpmTable`, 788 bytes, and the fusion `SMU7_SoftRegisters`, from
+`smu7_fusion.h`; their layouts are in [SouthernSeaIslands.Smc.md](SouthernSeaIslands.Smc.md) section 4, and the graphics-level
+computation also in [SouthernSeaIslands.Dpm.md](SouthernSeaIslands.Dpm.md) section 3) and the legacy message set.
+
+**Access** (registers in the SMU 7.0.0 block, `smu_7_0_0_d.h`):
+
+| Register | MMIO dword | Use |
+|---|---|---|
+| `SMC_IND_INDEX_0` / `SMC_IND_DATA_0` | 0x80 / 0x81 | SMC RAM and SMC-space register access (index = byte address) |
+| `SMC_IND_ACCESS_CNTL` | 0x90 | bit 0 `AUTO_INCREMENT_IND_0` |
+| `SMC_MESSAGE_0` | 0x94 | message |
+| `SMC_RESP_0` | 0x95 | response |
+| `SMC_MSG_ARG_0` | 0xA4 | argument |
+
+SMC-space registers used: `SMC_SYSCON_MSG_ARG_0` 0x80000068 (result of a query message), `GENERAL_PWRMGT` 0xC0200000 (bit 0
+`GLOBAL_PWRMGT_EN`), `SCLK_PWRMGT_CNTL` 0xC0200008 (bit 4 `RESET_BUSY_CNT`, bit 5 `RESET_SCLK_CNT`, bit 21 `DYNAMIC_PM_EN`),
+`TARGET_AND_CURRENT_PROFILE_INDEX` 0xC0200014 (bits 20:16 current SCLK level), `SMU_VOLTAGE_STATUS` 0xC0200094 (bits 8:1 current
+voltage level), `CG_FREQ_TRAN_VOTING_0` 0xC02001A8, `CG_THERMAL_INT_CTRL` 0xC2100028 (bits 7:0 `DIG_THERM_INTH`, 15:8
+`DIG_THERM_INTL`), `NB_DPM_CONFIG_1` 0x3F9E8 (bits 7:0 `Dpm0PgNbPsLo`, 15:8 `Dpm0PgNbPsHi`, 23:16 `DpmXNbPsLo`, 31:24 `DpmXNbPsHi`).
+
+**Message:** write the argument to `SMC_MSG_ARG_0` (for messages with one), write the message to `SMC_MESSAGE_0` (no wait and no
+response clear first), poll `SMC_RESP_0` every 1 µs until non-zero; 0xFF and 0xFE are failures, 1 is OK (the driver treats any other
+value, a timeout's 0 included, as success; a new driver should not). SMC RAM is accessed one dword at a time with
+`AUTO_INCREMENT_IND_0` cleared, at dword-aligned addresses only. The enabled SCLK level mask is the result of
+`SCLKDPM_GetEnabledMask` read from `SMC_SYSCON_MSG_ARG_0`.
+
+**SMC RAM copy:** big-endian; the RAM ends at 0x40000. Unaligned starts and ends are handled by read-modify-write of the
+containing dword. The firmware header is at 0x20000 (as SMU 7, section 7.4): read `DpmTable` (offset 0x34) and `SoftRegisters`
+(0x30).
+
+Message numbers (`legacy-dpm/ppsmc.h`):
+
+| Message | Number | Message | Number |
+|---|---|---|---|
+| DPM_ForceState | 0x104 | SCLKDPM_SetEnabledMask | 0x145 |
+| VCEPowerOFF / ON | 0x10E / 0x10F | DPM_Enable / Disable | 0x14E / 0x14F |
+| EnableBAPM / DisableBAPM | 0x120 / 0x121 | UVDDPM_Enable / Disable | 0x154 / 0x155 |
+| UVDDPM_SetEnabledMask | 0x12D | SAMUDPM_Enable / Disable | 0x156 / 0x157 |
+| VCEDPM_SetEnabledMask | 0x12E | ACPDPM_Enable / Disable | 0x158 / 0x159 |
+| ACPDPM_SetEnabledMask | 0x12F | VCEDPM_Enable / Disable | 0x15A / 0x15B |
+| SAMUDPM_SetEnabledMask | 0x130 | SCLKDPM_GetEnabledMask | 0x162 |
+| ACPPowerOFF / ON | 0x137 / 0x138 | SCLKDPM_FreezeLevel / UnfreezeLevel | 0x189 / 0x18A |
+| SAMPowerOFF / ON | 0x139 / 0x13A | NoForcedLevel | 0x41 |
+| NBDPM_Enable / Disable | 0x140 / 0x141 | EnableCac / DisableCac | 0x53 / 0x54 |
+| UVDPowerOFF / ON | 0x60 / 0x61 | EnableULV / DisableULV | 0x62 / 0x63 |
+
+**Platform data** (VBIOS `IntegratedSystemInfo`, content revision 8 required): boot SCLK, boot UMA clock, boot NB voltage index,
+HTC temperature limit (0 means 203) and hysteresis (0 means 5), NB DPM enabled = `ulSystemConfig` bit 3, the four NB p-state memory
+and N clocks, DFS bypass allowed (`ulGPUCapInfo` flag), the available SCLK list (SCLK-to-voltage map and 2-bit to 7-bit VID map).
+VID to mV: 6200 - 25 × VID (7-bit). A 2-bit VID becomes 7-bit through the VDDC-on-SCLK dependency table entry of that index (last
+entry if beyond), or, without that table, through the VID map. The UVD/VCE/SAMU/ACP dependency tables carry voltage indices and
+are converted to voltages the same way at init.
+
+**Defaults:** activity threshold 30 for each of the five levels, voltage drop 0, thermal range 90 to 120 °C, deep-sleep and
+spread-spectrum divider index 5 for every power-play level when SCLK deep sleep is supported.
+
+**Enable sequence:**
+
+1. Read the firmware header (`DpmTable`, `SoftRegisters`).
+2. Graphics levels: for each VDDC-on-SCLK dependency entry (stop at the first above the high-voltage limit, if one is set):
+   `SclkFrequency` (10 kHz, big-endian), `SclkDid` = the post divider the VBIOS computes for that clock, `MinVddNb` (mV of the
+   entry's voltage index), `AT` = activity threshold, `VoltageDownH` = voltage drop (0), `EnabledForThrottle` = 1, and with DFS
+   bypass `ClkBypassCntl` (below). Then clear `EnabledForActivity` on every level and set it only on the boot level (the highest
+   level whose clock equals the VBIOS boot SCLK, else level 0). Upload `GraphicsLevel[]` and `GraphicsDpmLevelCount`.
+3. DFS bypass code (only when the VBIOS allows DFS bypass, else 0), for a clock within 2 MHz of one of these values (else 0):
+   graphics levels 400 → 3, 300 → 2, 266 → 7, 200 → 6, 100 → 8; UVD (VCLK and DCLK), VCE and SAMU levels 400 → 3, 300 → 2,
+   200 → 7, 150 → 6, 100 → 8. ACP levels have no bypass field.
+4. UVD, VCE, SAMU, ACP levels from their dependency tables (frequency, minimum voltage, bypass, VBIOS post divider; UVD has VCLK
+   and DCLK with their dividers), each with its level count and interval 1. UVD, VCE and SAMU levels stop at the first entry above
+   the high-voltage limit (if one is set); ACP takes every entry.
+5. `CG_FREQ_TRAN_VOTING_0` = 0x3FFFC100 (enable voting clients).
+6. `SCLK_PWRMGT_CNTL`: clear `RESET_SCLK_CNT` and `RESET_BUSY_CNT`, set `DYNAMIC_PM_EN`.
+7. In the DPM table: `GraphicsThermThrottleEnable` = 1, `GraphicsVoltageChangeEnable` = 1, `GraphicsInterval` = 1,
+   `GraphicsBootLevel` = boot level.
+8. `EnableULV`.
+9. `GENERAL_PWRMGT.GLOBAL_PWRMGT_EN` = 1, then `DPM_Enable`.
+10. DIDT: set or clear bit 0 (`DIDT_CTRL_EN`) of `DIDT_SQ_CTRL0`, `DIDT_DB_CTRL0`, `DIDT_TD_CTRL0`, `DIDT_TCP_CTRL0` (DIDT space)
+    for the ramping capabilities present; the driver leaves them off by default. Then `EnableCac`.
+11. ACP boot level 0xFF (unforced); `DisableBAPM`.
+12. Thermal interrupt range: `DIG_THERM_INTH` = 49 + high °C, `DIG_THERM_INTL` = 49 + low °C.
+
+Temperature: SMC register 0xC0300E0C / 8 - 49 °C.
+
+**Changing the power state:**
+
+1. BAPM: `EnableBAPM` on AC, `DisableBAPM` on battery.
+2. Level rules: if VCE is active, raise every level to at least the VCE state's SCLK; minimum SCLK 100 MHz (10000 in 10 kHz); with
+   the stable-power-state capability use 75 % of the maximum SCLK rounded down to a dependency entry; levels above the high-voltage
+   limit are capped.
+3. Valid range: lowest valid = the first graphics level whose clock is ≥ the state's lowest clock (or the last level);
+   highest valid = the last level whose clock is ≤ the state's highest clock (or level 0). If lowest > highest, both become
+   whichever of the two is closer to the request. With DFS bypass, write the boot level's `ClkBypassCntl` (or 0 when not needed)
+   into that level in SMC RAM.
+4. Deep-sleep divider per valid level (`DeepSleepDivId`): 0 without SCLK deep sleep or when SCLK < 10000; otherwise the largest
+   i ≤ 5 with SCLK >> i ≥ 10000 (10 kHz units; the 800 floor is below it).
+5. Per valid level: `GnbSlow` = 1, `ForceNbPs1` = 0, `UpH` = 0, `DisplayWatermark` = 1 on the highest valid level only.
+   - Kabini/Mullins with NB DPM: if "force high" (maximum memory clock ≥ NB p-state 3 memory clock, three or more displays, or
+     video active) `GnbSlow` = 0 on every valid level; otherwise `GnbSlow` = 0 on levels 1 to 4, and on battery `ForceNbPs1` = 1
+     on level 0.
+   - Kaveri with NB DPM on battery: on the lowest valid level `UpH` = 0x28, `GnbSlow` = 0, and `ForceNbPs1` = 1 if more than one
+     level is valid.
+6. State NB p-state indices (Kaveri only, written to `NB_DPM_CONFIG_1` when NB DPM is enabled): Dpm0PgNbPsLo / Hi / DpmXNbPsLo /
+   Hi = 3, 0, 3, 0; with NB DPM, Lo = 2 if "force high" (as above, or NB PS3 disabled on battery) else 3, and Hi = 2.
+7. Kabini / Mullins: force the lowest level (`SCLKDPM_GetEnabledMask`, then `DPM_ForceState` with the lowest set bit), set
+   `EnabledForActivity` on the valid levels, upload the levels, `NoForcedLevel`, `SCLKDPM_SetEnabledMask` (bits lowest..highest
+   valid), force lowest again, `NoForcedLevel`.
+8. Kaveri: `SCLKDPM_FreezeLevel`, upload the levels, write `NB_DPM_CONFIG_1`, `SCLKDPM_UnfreezeLevel`,
+   `SCLKDPM_SetEnabledMask`.
+9. VCE: when VCE starts, write `VceBootLevel` (lowest VCE level whose clock is ≥ the requested one; last level with the stable
+   power state) to SMC RAM, `VCEDPM_SetEnabledMask` with 1 << level when the stable power state is used, `VCEDPM_Enable`; when VCE
+   stops, `VCEDPM_Disable`.
+10. Kaveri: ACP boot level update (`ACPDPM_SetEnabledMask` with 1 << level when it changed, not with the stable power state).
+11. With the low-SCLK notification capability, write `LowSclkInterruptT` (big-endian) to the DPM table.
+12. `NBDPM_Enable` (Kaveri and Mullins; once, if NB DPM is enabled by policy).
+
+**Engine power gating:** `UVDPowerOFF` / `ON`, `VCEPowerOFF` / `ON`, `SAMPowerOFF` / `ON`, `ACPPowerOFF` / `ON` (ACP not on
+Kabini or Mullins). Ungate order: power message ON (when that block's power gating is supported), DPM update, then the engine's
+own ungating; gate order: engine gated, `*DPM_Disable`, power message OFF. UVD DPM update: boot level = last UVD level, written
+to `UvdBootLevel`; `UVDDPM_SetEnabledMask` with 0x1F, or 1 << boot level when UVD DPM is not supported or the stable power state
+is used; then `UVDDPM_Enable`. SAMU and ACP: write the boot level into `SamuBootLevel` / `AcpBootLevel` of the DPM table (SMC RAM),
+`*_SetEnabledMask` with 1 << boot level when the stable power state is used, then `*_Enable`; the reverse with `*_Disable` before
+gating.
+
+**Disable sequence:** `DisableBAPM`; on Mullins `NBDPM_Disable`; ungate ACP, SAMU, VCE, UVD; `DisableCac`; DIDT off;
+`CG_FREQ_TRAN_VOTING_0` = 0; `DPM_Disable`; `DisableULV`; set `RESET_SCLK_CNT` and `RESET_BUSY_CNT` in `SCLK_PWRMGT_CNTL`.
+
+Southern Islands DPM (`si_dpm.c`) belongs to the family document: the start-up order is in
+[SouthernSeaIslands.md](SouthernSeaIslands.md) section 15.4, the SISLANDS SMC state-table, MC-register, CAC and fan-table layouts
+and the SI message numbers in [SouthernSeaIslands.Smc.md](SouthernSeaIslands.Smc.md) sections 1 and 2, and the per-level
+conversion, arbiter timing, SPLL table and ULV in [SouthernSeaIslands.Dpm.md](SouthernSeaIslands.Dpm.md) section 1. What that
+document does not yet compute (the MC register table contents, CAC and leakage tables, DTE, TDP limits) is listed in section 19.
 
 ### 15.4 Temperature
 
@@ -1203,6 +1585,7 @@ the DPM table in SMC RAM plus level-mask messages; see [VolcanicIslandsPolaris.m
 - Read RPM (SMU 11): 2500 * 60 * 10000 / `CG_TACH_STATUS` (0 if the status is 0). From Sienna Cichlid on, fan readings come from
   the metrics table.
 - Before Sienna Cichlid, 0 RPM is not reliably visible in the registers; the driver reports 0 if the user set 0.
+- `CG_FDO_CTRL1` is only read (FMAX_DUTY100); the upper byte is undefined on THM 9.0 and 11.0.2 (section 5.5, section 19).
 
 ### 15.6 GFXOFF
 
@@ -1269,7 +1652,13 @@ the RLC state (Van Gogh) and stop the RLC on GC >= 9.4.2, except on APUs with an
 | 13.0.2 REG_LIST returns 0xFFFF0002 | already loaded, not an error |
 | MP1 11 before Sienna Cichlid | 0 RPM read-back unreliable |
 | MP1 13.0.6 class after a fatal RAS error | only RAS-priority SMU messages |
-| v13 / v13.0.4 SPL stage | uses the KDB descriptor (source observation, section 7.2) |
+| v13 / v13.0.4 SPL stage | the driver sends the KDB image under the SPL command; with published firmware this matters only for MP0 13.0.0 and 13.0.7, whose containers carry a separate 672-byte SPL image (section 7.2) |
+| Raven 1 SMU firmware < 0x1E45 | GFXOFF disabled (section 7.6) |
+| Vega 10 0x687F rev C0/C1/C3 | driver-interface version not checked (section 7.6) |
+| Vega 20 SMU firmware < 0x282100 | ECC feature disallowed; DF C-state control needs >= 0x283200 |
+| Sienna Cichlid class, MP1 11.0.7 | overdrive `VddGfxOffset` needs SMU firmware >= 0x003A2900 (15.3.1) |
+| Arcturus SMU firmware < 0x360D00 | custom power profile refused (15.3.1) |
+| 13.0.0 compute profile | power-saving workload bit added on PMFW 0x004E6601, >= 0x004E7300 (13.0.0) or >= 0x00504500 (13.0.10) (15.3.1) |
 | PSP v3.1 SMU reload | the SMU image is not reloaded while MP1 firmware flags (SMN 0x03B00000 \| 0x3010028) bit 0 is set |
 | PSP v3.1 IH | VMC and UMC interrupts rerouted to IH ring 1 through the PSP before each ring create (section 6.3) |
 | MP0 11.0.2 / 11.0.4 reset with RAS | `PrepareMp1ForUnload` before the SMU image is reloaded |
@@ -1306,31 +1695,45 @@ For reference when designing our own interface:
 5. **TMR and IP firmware.** LOAD_TOC and TMR allocation; on centralised-PMFW chips the SMU image before SETUP_TMR, otherwise
    SETUP_TMR then the SMU image; then the graphics images in microcode-ID order (7.2); check that the CP and RLC un-halt and run.
 6. **SMU mailbox.** `GetSmuVersion`, `GetDriverIfVersion`; refuse to continue on an interface mismatch.
-7. **Tables.** Driver table address, power-play table upload, read the metrics table (temperature, clocks).
+7. **Tables.** Driver table address, power-play table upload, read the metrics table (temperature, clocks). Take the structure
+   layouts for the PMFW interface version the firmware reports from the table companions (6.8) and check the size of each buffer
+   against them.
 8. **Features.** Allowed mask, enable all, read back the enabled mask.
 9. **Thermal and fan.** Program THM interrupts, read temperature; manual fan PWM and back to automatic.
-10. **DPM controls.** Soft min/max for graphics and memory clocks; confirm in metrics.
+10. **DPM controls.** Soft min/max for graphics and memory clocks (APUs: 15.3.2); confirm in metrics. Then a workload profile and,
+    where offered, an overdrive edit (15.3.1); read the table back.
 11. **GFXOFF.** Allow, then disallow around register access; check engines stay responsive.
 12. **Suspend/resume, BACO, reset.** Suspend order (15.10), resume (7.2 again), BACO enter/exit, mode-1/mode-2 reset.
-13. **Older generations.** SMU 7: SMC upload and start (7.4), TOC load, `UcodeLoadStatus`. SMU 8: job list (8.6.2).
+13. **Older generations.** SMU 7: SMC upload and start (7.4), TOC load, `UcodeLoadStatus`. SMU 8: job list (8.6.2). Vega/Raven
+    powerplay: 7.6. Kaveri/Kabini/Mullins: 15.3.3.
 
 ---
 
 ## 19. Open gaps
 
-- Per-chip SMU table layouts (power-play, metrics, overdrive, activity monitor) are not documented here; they are versioned
-  firmware-interface structures in `pm/swsmu/inc/pmfw_if/` and need a generated companion.
-- The swsmu overdrive and workload (custom profile coefficient) sequences of each back end are only summarised (15.3); the common
-  DPM, power-limit, PCIe override and workload-mask argument layouts were checked for SMU 11, 13 and 14 only, not for every
-  chip-specific back end (Van Gogh, Renoir, Yellow Carp, the SMU 14/15 APUs override some of them).
-- MP0 15.0.x registers other than those listed in 5.1 are not documented (the driver uses only those).
-- The SMU 7 `UcodeLoadStatus` offsets are computed from the soft-register structures, not read from a constant (the computation
-  was repeated independently and agrees).
-- The v13 / v13.0.4 SPL-stage descriptor (7.2) is a source observation; which image the firmware really expects there was not
-  confirmed.
-- The meaning of the `CG_FDO_CTRL1` bits 31:24 on THM 9.0 and 11.0.2 (reserved in the headers) is unknown.
-- Powerplay Vega 12/20 and Raven start sequences are summarised, not detailed (7.6); SMU 10 (Raven) specifics such as
-  `smu10_smumgr` table IDs are not covered.
-- Legacy-DPM (SI, KV) DPM state programming is covered only by reference to [SouthernSeaIslands.md](SouthernSeaIslands.md).
-- Gating register sequences are left to the family documents.
-- Nothing in this document has been checked on hardware.
+- **Southern Islands DPM computations not yet written out (not attempted in this document).** The SI DPM state-table layouts, SI
+  messages, start-up order, per-level conversion, arbiter timing, SPLL table and ULV are covered by the family document
+  ([SouthernSeaIslands.md](SouthernSeaIslands.md) 15.4, [SouthernSeaIslands.Smc.md](SouthernSeaIslands.Smc.md),
+  [SouthernSeaIslands.Dpm.md](SouthernSeaIslands.Dpm.md)). Not covered anywhere yet: how `si_dpm.c` fills the MC register table
+  (`si_initialize_mc_reg_table`), the CAC and leakage tables and the leakage patching of the dependency tables, DTE, and the TDP
+  and power-containment limits (`si_populate_smc_tdp_limits`). The Linux source answers them; they belong in
+  [SouthernSeaIslands.Dpm.md](SouthernSeaIslands.Dpm.md), whose own section 19 lists them. A DPM driver for Tahiti, Pitcairn,
+  Cape Verde, Oland or Hainan needs them; without DPM those chips run at the boot clocks.
+- **`CG_FDO_CTRL1` bits 31:24 on THM 9.0 and THM 11.0.2 (not needed by a driver).** THM 13.0.2 and 14.0.2 name them
+  `TACH_IN_MAX`; the THM 9.0 header marks 29:24 reserved and does not list 31:30; the THM 11.0.2 header lists only
+  `FMAX_DUTY100`. No driver writes this register or reads anything but `FMAX_DUTY100` (searched: all of
+  `linux/drivers/gpu/drm/amd`, mesa, mesa-amber, libdrm, igt, xf86-video-amdgpu, xf86-video-ati, envytools), so a driver works
+  without knowing them: read `FMAX_DUTY100` and leave the rest of the register as the firmware set it. If the meaning is ever
+  wanted: on a Vega 10 or Vega 20 with the fan in static-RPM mode, write 0x00..0xFF to bits 31:24, read them back and watch
+  `CG_TACH_STATUS` and the fan, with a Navi 31 (THM 13.0.2) as reference.
+
+### Needs a hardware test
+
+- **SPL stage on MP0 13.0.0 / 13.0.7 (section 7.2).** Documented: the v14 driver sends the type-5 SPL image with bootloader command
+  0x10000000; the mainline v13 driver sends the KDB image with that command and stops the load unless `C2PMSG_35` then reads
+  0x80000000, so on the chips mainline supports the PSP evidently accepts it. Test on Navi 31 and Navi 33 at a cold boot
+  (`C2PMSG_81` = 0, sOS not alive): run the bootloader once with the 672-byte type-5 image for the SPL stage and once with the KDB
+  image; compare `C2PMSG_35` after the stage, whether the sOS starts (`C2PMSG_81` != 0), and the sOS version and any SPL value the
+  sOS reports.
+- **Everything else.** Nothing in this document has been checked on hardware; the sequences and layouts are those of the Linux
+  driver and the published firmware containers.

@@ -10,6 +10,7 @@ path, and the shader instruction set. Long tables are in companion files:
 | [AdrenoA2xx.Commands.md](AdrenoA2xx.Commands.md) | Type-3 opcodes valid on A2xx, VGT event numbers, draw initiator, packet payload layouts |
 | [AdrenoA2xx.Isa.md](AdrenoA2xx.Isa.md) | Shader encoding: CF, ALU and fetch instruction bit layouts, all opcodes with operations |
 | [AdrenoA2xx.PerfCounters.md](AdrenoA2xx.PerfCounters.md) | Performance counter groups, their select/LO/HI registers and every countable |
+| [AdrenoA2xx.ContextSwitch.md](AdrenoA2xx.ContextSwitch.md) | Saving and restoring context registers, constants, the instruction store and GMEM (vendor KGSL method, CP shadowing) |
 
 Related shared documents: [AdrenoCommandStream.md](AdrenoCommandStream.md) (PM4 packet framing common to all Adreno
 generations), [AdrenoA3xx.md](AdrenoA3xx.md) (the next generation, which keeps the AXXX CP register block),
@@ -20,25 +21,48 @@ generations), [AdrenoA3xx.md](AdrenoA3xx.md) (the next generation, which keeps t
 
 ### Chips
 
-| Name | Family | Chip ID | GPU_ID (revn) | GMEM | Firmware (PM4 / PFP) | Typical SoC | Source of the entry |
-|---|---|---|---|---|---|---|---|
-| A200 | Yamato, A20x (ADRENO_2XX_GEN1) | 0x02000000 | 200 | 256 KiB | `yamato_pm4.fw` / `yamato_pfp.fw` | i.MX53 (`amd,imageon-200.0`); Qualcomm parts (unverified) | Linux, Mesa |
-| A201 | Yamato, A20x | 0x02000001 | 201 | 128 KiB | `yamato_pm4.fw` / `yamato_pfp.fw` | i.MX51 (`amd,imageon-200.1`) | Linux, Mesa |
-| A205 | Yamato, A20x | 0x020005ff (Mesa; the patch byte 0xff matches any patch level) | 205 | 256 KiB | not listed (unverified) | not named in the sources (unverified) | Mesa only |
-| A220 | Leia, A22x (ADRENO_2XX_GEN2) | 0x02020000 | 220 | 512 KiB | `leia_pm4_470.fw` / `leia_pfp_470.fw` | not named in the sources (unverified) | Linux, Mesa |
-| A225 | Leia, A22x | 0x02020506 (Linux, exact match) | 225 | 512 KiB | `a225_pm4.fw` / `a225_pfp.fw` | MSM8960 v3 | Linux, Mesa |
+| Name | Family | Chip ID | GPU_ID (revn) | GMEM | Instruction store | Firmware (PM4 / PFP) | Typical SoC | Source of the entry |
+|---|---|---|---|---|---|---|---|---|
+| A200 | Yamato, A20x (ADRENO_2XX_GEN1) | 0x02000000 | 200 | 256 KiB | 512 instructions | `yamato_pm4.fw` / `yamato_pfp.fw` | i.MX53 (`amd,imageon-200.0`); Qualcomm SoCs not identified (see below) | Linux, Mesa, KGSL |
+| A201 | Yamato, A20x | 0x02000001 | 201 | 128 KiB | 512 | `yamato_pm4.fw` / `yamato_pfp.fw` | i.MX51 (`amd,imageon-200.1`) | Linux, Mesa |
+| A203 | Yamato, A20x | KGSL (core 0, major 1, minor 1) | 203 | 256 KiB | 512 | `yamato_pm4.fw` / `yamato_pfp.fw` | not identified (see below) | KGSL only |
+| A205 | Yamato, A20x | 0x020005ff (Mesa; the patch byte 0xff matches any patch level); KGSL (core 0, major 1, minor 0) | 205 | 256 KiB | 512 | `yamato_pm4.fw` / `yamato_pfp.fw` (KGSL) | not identified (see below) | Mesa, KGSL |
+| A220 | Leia, A22x (ADRENO_2XX_GEN2) | 0x02020000; KGSL (core 2, major 1) | 220 | 512 KiB | 512 | `leia_pm4_470.fw` / `leia_pfp_470.fw` | MSM8x60 is an A22x core per KGSL; A220 by elimination (A225 is MSM8960) | Linux, Mesa, KGSL |
+| A225 | Leia, A22x | 0x02020506 (Linux, exact match); KGSL (core 2, major 2) | 225 | 512 KiB | 1536 | `a225_pm4.fw` / `a225_pfp.fw`; MSM8960 v2 (patch 5): `a225p5_pm4.fw` / `a225_pfp.fw` | MSM8960 | Linux, Mesa, KGSL |
 
 Mesa's own table writes the A200, A220 and A225 chip IDs as 0x020000ff, 0x020200ff and 0x020205ff (patch byte 0xff = any
-patch level); only the A201 entry carries an exact ID.
+patch level); only the A201 entry carries an exact ID. KGSL entries are from msm-3.4 KGSL `adreno.c` (gpulist); KGSL
+matches core, major and minor and ignores patch except for A225 patch 5. Every KGSL entry uses a pixel-shader start of 384
+instructions (A225: 768) and 3 dwords per instruction.
 
-- The chip ID is `core << 24 | major << 16 | minor << 8 | patch`. The GPU has no register that reports it to the driver;
-  it comes from the device tree (below). "A20x" means GPU_ID 200-209 (Mesa's test; Linux uses the GEN1 family of the
-  matched entry, i.e. A200/A201) and "A22x" everything else in this generation; most differences in this document are A20x
+KGSL's chip ID uses a different numbering from the "XYZ.W" device-tree scheme: core, major, minor and patch for its
+table are A200 = (0, 2, x, x), A203 = (0, 1, 1, x), A205 = (0, 1, 0, x), A220 = (2, 1, x, x), A225 = (2, 2, x, x). Mainline
+A225 0x02020506 corresponds to the KGSL fields 2.2.0.6 after KGSL's board file forced them (below). A20x is "GPU_ID <= 209"
+in KGSL too; A22x is A220 or A225.
+
+SoCs (msm-3.4 `arch/arm/mach-msm/devices-*.c`, `board-8960.c` and KGSL `a2xx_getchipid`): KGSL reads the chip ID from the
+GPU at run time on every A2xx SoC except MSM8960, so the board files do not name a core. What they do fix: MSM8x60 is an
+A22x core (KGSL forces core = 2 there, see the ID read below); MSM8960 v3 is forced to 2.2.0.6 (A225), MSM8960 v2 reads
+patch 5 and gets the special firmware, and MSM8960AB is forced to an A3xx ID. QSD8x50, MSM7x27, MSM7x27A/7x25A, MSM8625 and
+MSM7x30 also have a KGSL 3D core with the register windows listed in Section 4, but nothing in the sources read says
+which A2xx model each one carries (Open gaps).
+
+- The chip ID is `core << 24 | major << 16 | minor << 8 | patch`. Mainline takes it from the device tree (below); KGSL
+  reads it from the GPU when the board does not supply it (below). "A20x" means GPU_ID 200-209 (Mesa's test; Linux uses
+  the GEN1 family of the matched entry, i.e. A200/A201) and "A22x" everything else in this generation; most differences in this document are A20x
   versus A22x. Mesa picks the A22x primitive table (which adds LINELOOP) for GPU_ID 220 and above.
-- Linux matches the chip ID exactly, so it drives only the four IDs above. MSM8960 v2 silicon (A225 patch level other than 6)
-  needed different firmware and is not supported. A205 has no Linux entry (unverified whether the Linux code would work on it).
-- `RBBM_PERIPHID1/2` (0x03f9/0x03fa) and `RBBM_PATCH_RELEASE` (0x0001) exist, but no driver reads them for identification;
-  their contents are not documented (unverified).
+- Linux matches the chip ID exactly, so it drives only the four IDs above. MSM8960 v2 silicon (A225 patch level 5) needs
+  `a225p5_pm4.fw`, which KGSL loads and mainline does not list. A203 and A205 have no Linux entry. KGSL drives A203 and A205
+  with exactly the same code, firmware and constants as A200 (they differ only in the chip ID), so a driver for A200 covers
+  them; this has not been run on those chips for this document.
+- Reading the ID from the GPU (KGSL `a2xx_getchipid`, used when the board gives no ID):
+  - core = `RBBM_PERIPHID1` (0x03f9) bits 3:0 (0 for A20x, 2 for A22x),
+  - major = `RBBM_PERIPHID2` (0x03fa) bits 7:4,
+  - minor = `RBBM_PATCH_RELEASE` (0x0001) bits 7:0, patch = `RBBM_PATCH_RELEASE` bits 23:16,
+  - chip ID = core << 24 | major << 16 | minor << 8 | patch.
+  Known wrong readings, corrected in software: MSM8x60 reads core 0 (force 2); QSD8x50 reads patch 0 (force 1); MSM8625
+  reads minor 0 (force 1); MSM8960 v3 reads patch 5 like v2, so its board file supplies 2.2.0.6 explicitly. The other bits
+  of these registers are not described in any source read.
 
 ### Device-tree identification
 
@@ -47,7 +71,7 @@ patch level); only the A201 entry carries an exact ID.
 | Compatible | `amd,imageon-200.0` (A200, i.MX53), `amd,imageon-200.1` (A201, i.MX51), followed by `amd,imageon`; Qualcomm parts use `qcom,adreno-XYZ.W` plus `qcom,adreno`. The binding pattern for the AMD names is `amd,imageon-200.[0-1]`. |
 | Chip ID from the compatible | `XYZ.W` gives rev = XYZ; core = rev / 100, major = (rev % 100) / 10, minor = rev % 10, patch = W. `qcom,adreno-%08x` (a literal chip ID) and a legacy `qcom,chipid` property are also accepted. |
 | reg | One MMIO range; reg-name `kgsl_3d0_reg_memory` (Linux maps it by that name). i.MX5x: 0x30000000, size 0x20000. |
-| interrupts | One line; interrupt-name `kgsl_3d0_irq`. i.MX5x: interrupt 12. |
+| interrupts | One line; interrupt-name `kgsl_3d0_irq`. i.MX5x: interrupt 12 on the TZIC (one interrupt cell, no trigger flags). |
 | clocks | `core_clk` (core) and `mem_iface_clk` (memory interface) on i.MX5x. Linux enables every listed clock; it sets the frequency on the clock named `core`, or on the legacy name `core_clk` when no `core` clock exists. |
 
 ## 2. Sources
@@ -72,7 +96,28 @@ All facts come from these reference trees (read-only, not copied):
   - `drivers/gpu/drm/msm/registers/adreno/a2xx.xml` (identical to Mesa's except the dimension variants of texture dword 2).
   - `Documentation/devicetree/bindings/display/msm/gpu.yaml`, `arch/arm/boot/dts/nxp/imx/imx51.dtsi`, `imx53.dtsi`.
 
+- msm-3.4 KGSL, the vendor driver (`github.com/CyanogenMod/android_kernel_google_msm`, commit 1eec0b48, 2016;
+  `/home/cschaefer/Documents/GitHub/reference/msm-3.4-kgsl`):
+  - `drivers/gpu/msm/adreno.c` (chip table, chip-ID read, init, idle), `adreno_a2xx.c` (start, interrupts, context
+    switch, register dump lists), `adreno_ringbuffer.c/.h` (ring, ME_INIT, protected mode, submission, IB checker),
+    `adreno_drawctxt.c/.h`, `adreno_pm4types.h` (opcodes, packet headers), `a2xx_reg.h` (register fields KGSL uses),
+    `kgsl_gpummu.c/.h`, `kgsl_mmu.c/.h`, `kgsl.h` (GPU MMU), `adreno_a2xx_snapshot.c` (debug state dump), `kgsl.c`
+    (IRQ request), `Kconfig`.
+  - `arch/arm/mach-msm/devices-*.c`, `board-8960.c`, `include/mach/irqs-*.h` (SoC register windows, IRQs, clocks).
+  Facts from this tree are marked "KGSL" in the text.
+- Xenia, an Xbox 360 emulator (`github.com/xenia-project/xenia`, commit 95a5c3ee, 2026;
+  `/home/cschaefer/Documents/GitHub/reference/xenia`): `src/xenia/gpu/ucode.h` (shader ISA semantics), `xenos.h` (PM4
+  opcodes, fetch and memory-export constants), `registers.h`, `register_table.inc`, `shader_interpreter.cc`,
+  `texture_address.h`, `texture_util.h`, `command_processor.cc`. Xenos is the AMD R400-family GPU of the Xbox 360, the same
+  design that became Yamato/A2xx; Xenia's descriptions come from the XNA Game Studio tools and documentation, the R400
+  sequencer and ALU exhibits of IPR2015-00325, and tests (some on Adreno 200 phones). Facts from this tree are marked
+  "Xenia/Xenos" and apply to A2xx only where the two designs agree; disagreements with Mesa are stated.
+- linux-firmware (`/home/cschaefer/Documents/GitHub/reference/linux-firmware`, `qcom/`): the six A2xx microcode files were
+  inspected as data (sizes, header words; Section 8).
+
 No public hardware manual exists. Names such as `UNKNOWN_2010` or `A220_RB_LRZ_VSC_CONTROL` are reverse-engineered labels.
+The AMD header Xenia cites (`yamato_registers.h`, from the Freescale i.MX5 AMD GPU driver) was not found in any tree or by a
+web search for it.
 
 ## 3. Hardware overview
 
@@ -116,21 +161,26 @@ Key facts:
 |---|---|
 | 0x0000-0x03ff | RBBM, MH (0x0040-0x0047 MMU), CP microcode ports (0x00c0/0x00c1 PFP), CP ring and control (0x01c0-0x01ff), RBBM status and interrupts (0x0390-0x03ff) |
 | 0x0440-0x047f | CP performance counters, indirect-buffer state, `CP_STAT` |
-| 0x0578-0x0587 | CP scratch registers 0-7 (0x0578-0x057f); 0x0580-0x0587 appear only in the Linux dump lists, contents unknown **(unverified)** |
+| 0x0578-0x0587 | CP scratch registers 0-7 (0x0578-0x057f). 0x0580-0x0587 appear in the Linux and KGSL dump lists (KGSL dumps 0x0578-0x0587 as one range) but no source names them; contents unknown |
 | 0x05c0-0x05d0 | `RBBM_STATUS` (0x05d0) |
 | 0x0600-0x0614 | ME event registers |
 | 0x0a40-0x0a54 | MH arbiter, interrupts, MH performance counters, client interface |
 | 0x0c00-0x0fff | VSC, VGT, PA, SQ, SX, TC/TP and RB global registers and their performance counters |
 | 0x2000-0x23ff | Context registers (RB, PA, VGT, SQ draw state). Written through `CP_SET_CONSTANT` type 4 |
-| 0x2400-0x27ff | Appears in the Linux register dump lists as a copy of 0x2000-0x23ff, believed to be the second context bank **(unverified)** |
-| 0x4000-0x47ff | `SQ_CONSTANT_0`: ALU constant file (4 dwords per vec4) |
-| 0x4800-0x48ff | `SQ_FETCH_0`: texture and vertex fetch constants |
-| 0x4900-0x4907 | `SQ_CF_BOOLEANS`: boolean constants (bits) |
-| 0x4908-... | `SQ_CF_LOOP`: loop constants |
+| 0x2400-0x27ff | Listed in the Linux and KGSL register dump lists (all three chips) with exactly the ranges of 0x2000-0x23ff offset by 0x400, so it mirrors the context registers; the drivers only read it in hang dumps. Whether it is a second context (the CP_ME_INIT "maximum contexts" field is 1 in every driver) or a read-only view is not described (Open gaps) |
+| 0x4000-0x47ff | `SQ_CONSTANT_0`: ALU constant file, 2048 dwords = 512 vec4 (KGSL saves exactly 2048; Xenia has 512 float constants) |
+| 0x4800-0x48bf | `SQ_FETCH_0`: 192 dwords = 32 fetch constant slots of 6 dwords (KGSL saves 192; the fetch instructions' 5-bit index) |
+| 0x4900-0x4907 | `SQ_CF_BOOLEANS`: 256 boolean constants, one bit each, 8 dwords (KGSL, Xenia) |
+| 0x4908-0x4927 | `SQ_CF_LOOP`: 32 loop constants, one dword each (Xenia; the CF loop_id field is 5 bits). KGSL saves 56 dwords from 0x4908 (to 0x493f); see [AdrenoA2xx.ContextSwitch.md](AdrenoA2xx.ContextSwitch.md) |
+| 0x5000-0x55ff (A20x, A220), 0x5000-0x61ff (A225) | Instruction store read window used by KGSL hang dumps: register 0x5000 + i reads dword i of the instruction store (3 dwords x istore size). KGSL reads it only after a hang, because reading it while the GPU runs can hang the GPU |
 
-  The sizes of the last four windows are inferred from the constant usage below **(unverified)**.
-- Interrupts: one line (the trigger type is not stated in the sources **(unverified)**). Causes are aggregated in
-  `MASTER_INT_SIGNAL` (Section 14).
+- Interrupts: one line, level-triggered active high (KGSL requests it with `IRQF_TRIGGER_HIGH`; the i.MX5 device trees give
+  no trigger flags because the TZIC has a one-cell binding). Causes are aggregated in `MASTER_INT_SIGNAL` (Section 14).
+- Register windows on Qualcomm SoCs (msm-3.4 board files; size 128 KiB unless noted): QSD8x50, MSM7x27, MSM7x27A/7x25A,
+  MSM8625: 0xa0000000, IRQ `INT_GRAPHICS` (20 on the VIC; GIC SPI 20 on MSM8625); MSM7x30: 0xa3500000, IRQ `INT_GRP_3D`
+  (64 + 19); MSM8x60 and MSM8960: 0x04300000, IRQ `GFX3D_IRQ` (GIC SPI 80). (The 64 KiB window plus a separate shader-memory
+  window in the same file belong to MSM8960AB, whose GPU is an A3xx.) MSM7x30 and
+  MSM8x60 also have a separate Z180 2D core (0xa3900000 and 0x04100000), not part of this device.
 - DMA: the GPU masters the bus only through the MH, using GPU virtual addresses translated by the MH MMU (Section 9).
 - No PCI configuration; this is a platform device.
 
@@ -143,20 +193,21 @@ clear register.
 
 | Offset | Register | Access | Driver use |
 |---|---|---|---|
-| 0x0001 | RBBM_PATCH_RELEASE | R | Not used |
-| 0x003b | RBBM_CNTL | W | 0x00004442 at init (kgsl uses 0x0000ffff on A20x). Field meaning unknown |
+| 0x0001 | RBBM_PATCH_RELEASE | R | Minor revision [7:0], patch [23:16] (KGSL chip-ID read, Section 1) |
+| 0x003b | RBBM_CNTL | W | 0x00004442 at init (mainline, KGSL A22x); KGSL writes 0x0000ffff on A20x to raise the number of clocks the RBBM waits before it de-asserts its register-clock-active signal. Other fields not described |
 | 0x003c | RBBM_SOFT_RESET | W/R | 0xffffffff then 0 at init; 1, read back, 0 on recovery |
 | 0x0040 | MH_MMU_CONFIG | W | MMU enable and per-client translation behaviour |
 | 0x0041 | MH_MMU_VA_RANGE | W | VA_BASE [31:12] (the base address itself, low 12 bits zero) and NUM_64KB_REGIONS [11:0] |
 | 0x0042 | MH_MMU_PT_BASE | W | Physical address of the page table |
-| 0x0043 | MH_MMU_PAGE_FAULT | R | Faulting address/info, read in the MH interrupt |
+| 0x0043 | MH_MMU_PAGE_FAULT | R | Read in the MH interrupt: faulting page address [31:12], bit 1 = write (0 = read), AXI ID [7:4] (KGSL) |
 | 0x0044 | MH_MMU_TRAN_ERROR | W | Physical address of a 32-byte scratch area used for faulting translations |
 | 0x0045 | MH_MMU_INVALIDATE | W | Bit 0 invalidate all, bit 1 invalidate TC; write 3 after every page-table change |
 | 0x0046/0x0047 | MH_MMU_MPU_BASE / MH_MMU_MPU_END | W | Physical range the GPU may access; Linux writes 0 and 0xfffff000 |
 | 0x00c0/0x00c1 | CP_PFP_UCODE_ADDR / CP_PFP_UCODE_DATA | W | PFP microcode upload port (address auto-increments) |
 | 0x01c0 | CP_RB_BASE | W | Ring buffer GPU address |
 | 0x01c1 | CP_RB_CNTL | W | Ring size and flags |
-| 0x01c3 | CP_RB_RPTR_ADDR | W | Memory address for read-pointer write-back (not used by Linux: `NO_UPDATE`) |
+| 0x01c3 | CP_RB_RPTR_ADDR | W | Memory address for read-pointer write-back (not used by Linux or KGSL: `NO_UPDATE`) |
+| 0x01c6/0x01c7/0x01c8 | CP_RB_WPTR_DELAY / CP_RB_RPTR_WR / CP_RB_WPTR_BASE | - | Present (KGSL header); not written by either driver |
 | 0x01c4 | CP_RB_RPTR | R | Current read pointer in dwords |
 | 0x01c5 | CP_RB_WPTR | W | Write pointer in dwords; writing it kicks the CP |
 | 0x01d5 | CP_QUEUE_THRESHOLDS | W | 0x000C0804 |
@@ -166,9 +217,15 @@ clear register.
 | 0x01f6 | CP_ME_CNTL | W | Bit 28 HALT; bit 29 BUSY (read) |
 | 0x01f8 | CP_ME_RAM_WADDR | W | ME microcode upload address |
 | 0x01fa | CP_ME_RAM_DATA | W | ME microcode upload data (auto-increments) |
-| 0x01fc | CP_DEBUG | W | 0x02000000 (MIU_128BIT_WRITE_ENABLE) before the ME upload |
-| 0x039b | RBBM_DEBUG | W | 0x00080000 at init (the vendor driver does not set it); meaning unknown |
+| 0x01dc | SCRATCH_UMSK | W | Bits 7:0 select which scratch registers the CP also writes to memory; SWAP [17:16]. KGSL writes 1 (scratch 0 = timestamp) |
+| 0x01dd | SCRATCH_ADDR | W | Memory address for the scratch-register copies (KGSL: its memstore) |
+| 0x01fc | CP_DEBUG | W | 0x02000000 (MIU_128BIT_WRITE_ENABLE) before the ME upload (mainline); KGSL writes 0x0a000000 (also DYNAMIC_CLK_DISABLE, bit 27) |
+| 0x01fd-0x01ff | CP_CSQ_RB_STAT / CP_CSQ_IB1_STAT / CP_CSQ_IB2_STAT | R | Command-queue status, dumped on hangs |
+| 0x0395/0x0397/0x0398 | RBBM_PERFCOUNTER1_SELECT / _LO / _HI | W/R | KGSL measures GPU busy cycles with select 1 (needs `RBBM_PM_OVERRIDE2` bit 6 DEBUG_PERF_SCLK set) |
+| 0x039b | RBBM_DEBUG | W | 0x00080000 at init (mainline and KGSL both write it); field meaning not described in any source |
+| 0x03a0/0x03a1 | RBBM_DEBUG_OUT / RBBM_DEBUG_CNTL | R/W | Debug bus: write a selector to CNTL, read OUT (selectors used by KGSL snapshots: Section 15) |
 | 0x039c/0x039d | RBBM_PM_OVERRIDE1/2 | W | Clock-gating overrides per block (a set bit keeps that clock running) |
+| 0x03b3 | RBBM_READ_ERROR | R | After RDERR: byte address of the bad read [16:2], bit 30 requester (1 host CPU, 0 CP), bit 31 error valid (KGSL) |
 | 0x03b4 | RBBM_INT_CNTL | W | RBBM interrupt enables |
 | 0x03b5 | RBBM_INT_STATUS | R | RBBM interrupt causes |
 | 0x03b6 | RBBM_INT_ACK | W | Clear RBBM causes |
@@ -182,22 +239,28 @@ clear register.
 | 0x0a42 | MH_INTERRUPT_MASK | W | MH interrupt enables |
 | 0x0a43 | MH_INTERRUPT_STATUS | R | MH interrupt causes |
 | 0x0a44 | MH_INTERRUPT_CLEAR | W | Clear MH causes |
-| 0x0a54 | MH_CLNT_INTF_CTRL_CONFIG1 | W | 0x00032f07 on A22x only; meaning unknown |
-| 0x0d01 | SQ_FLOW_CONTROL | W | 0x18000000 on A225 only; meaning unknown |
+| 0x0a45 | MH_AXI_ERROR | R | AXI error information, read on AXI read/write error interrupts (KGSL logs it) |
+| 0x0a4e/0x0a4f | MH_DEBUG_CTRL / MH_DEBUG_DATA | W/R | Write 44 to CTRL, read DATA = GPU virtual address of the failed AXI access; write 45, read the physical address (KGSL) |
+| 0x0a50 | MH_AXI_HALT_CONTROL | W | Present (KGSL header); not used |
+| 0x0a54 | MH_CLNT_INTF_CTRL_CONFIG1 | W | 0x00032f07 on A22x only, in both mainline and KGSL (KGSL zeroes its value on A20x, stating that these registers do not exist on the older cores, and skips the write): removes the 1 KiB boundary check of the Z470 core's memory interface, which hangs the GPU otherwise (per KGSL the fix fails if the GPU uses both the EBI and SMI memories). Individual fields not described |
+| 0x0a55 | MH_CLNT_INTF_CTRL_CONFIG2 | W | KGSL writes it only when its configuration gives a non-zero value (the default is 0, so it is not written); not used by mainline |
+| 0x0d00 | SQ_GPR_MANAGEMENT | W | REG_DYNAMIC 0, REG_SIZE_PIX [10:4], REG_SIZE_VTX [18:12]; KGSL's initial value for a context is 0x00040400 (static split, 64 pixel and 64 vertex registers) |
+| 0x0d01 | SQ_FLOW_CONTROL | W | 0x18000000 on A225 only: enables the large (1536-instruction) instruction store (KGSL). Individual fields not described |
 | 0x0d02 | SQ_INST_STORE_MANAGMENT | W | INST_BASE_PIX [11:0], INST_BASE_VTX [27:16]: split of the instruction store |
-| 0x0d34 | SQ_INT_CNTL | W | 0 (shader interrupts unused) |
+| 0x0d34 | SQ_INT_CNTL | W | 0 (shader interrupts unused). Bits: 0 PS_WATCHDOG, 1 VS_WATCHDOG (KGSL) |
+| 0x0d35/0x0d36 | SQ_INT_STATUS / SQ_INT_ACK | R/W | Same bits |
 | 0x0e00 | TC_CNTL_STATUS | W | Bit 0 L2_INVALIDATE: invalidate the texture cache |
-| 0x0e1e | TP0_CHICKEN | W | 2 (Mesa); meaning unknown |
+| 0x0e1e | TP0_CHICKEN | W | 2 (Mesa). KGSL keeps it per context and forces it to 0 while it copies GMEM with its own shaders ([AdrenoA2xx.ContextSwitch.md](AdrenoA2xx.ContextSwitch.md)). Bit meanings not described |
 | 0x0f01 | RB_BC_CONTROL | W | RB back-end control (A20x value in Section 7) |
-| 0x0f02 | RB_EDRAM_INFO | W | GMEM size code: log2(GMEM size / 16 KiB), i.e. 3 = 128 KiB, 4 = 256 KiB, 5 = 512 KiB |
+| 0x0f02 | RB_EDRAM_INFO | W | EDRAM_SIZE [3:0] = log2(GMEM size / 16 KiB) (3 = 128 KiB, 4 = 256 KiB, 5 = 512 KiB); EDRAM_MAPPING_MODE [5:4] (0 = EDRAM_MAP_UPPER); EDRAM_RANGE [31:14] = GMEM base address >> 14, the base being aligned to the GMEM size (KGSL; mainline writes only the size, i.e. base 0) |
 | 0x21f6/0x21f7 | SQ_PS_PROGRAM / SQ_VS_PROGRAM | W | Program base/size registers; written 0 at init (fields in the companion) |
 
 Field details for the most important control registers (all from the database):
 
 - `CP_RB_CNTL`: BUFSZ [5:0] = log2(ring size in 8-byte units); BLKSZ [13:8] = log2(read-pointer update block in 8-byte
   units); BUF_SWAP [17:16]; POLL_EN [20]; NO_UPDATE [27] (do not write the read pointer to memory); RPTR_WR_EN [31].
-- `CP_INT_CNTL`/`CP_INT_STATUS`/`CP_INT_ACK` bits: 19 SW_INT, 23 T0_PACKET_IN_IB (by its name, a forbidden type-0 packet in an
-  indirect buffer; exact trigger unverified, see Section 10), 24 OPCODE_ERROR, 25 PROTECTED_MODE_ERROR (forbidden
+- `CP_INT_CNTL`/`CP_INT_STATUS`/`CP_INT_ACK` bits: 19 SW_INT, 23 T0_PACKET_IN_IB (a type-0 packet in an indirect buffer that
+  protected mode does not allow, Section 10), 24 OPCODE_ERROR, 25 PROTECTED_MODE_ERROR (forbidden
   register write), 26 RESERVED_BIT_ERROR, 27 IB_ERROR, 29 IB2_INT, 30 IB1_INT, 31 RB_INT (raised by `CP_INTERRUPT` with 0x80000000).
 - `RBBM_INT_CNTL` bits: 0 RDERR (read of an invalid register), 1 DISPLAY_UPDATE, 19 GUI_IDLE.
 - `MASTER_INT_SIGNAL` bits: 5 MH, 26 SQ, 30 CP, 31 RBBM.
@@ -207,7 +270,11 @@ Field details for the most important control registers (all from the database):
   SQ_CNTX17_BUSY 27, SQ_CNTX0_BUSY 28, RB_CNTX_BUSY 30, GUI_ACTIVE 31.
 - `MH_MMU_CONFIG`: MMU_ENABLE 0, SPLIT_MODE_ENABLE 1, then a 2-bit behaviour field per client: RB_W [5:4], CP_W [7:6],
   CP_R0..R4 [9:8]..[17:16], VGT_R0 [19:18], VGT_R1 [21:20], TC_R [23:22], PA_W [25:24]. Values: 0 BEH_NEVR (never
-  translate), 1 BEH_TRAN_RNG (translate addresses inside the VA range), 2 BEH_TRAN_FLT (meaning unverified).
+  translate), 1 BEH_TRAN_RNG (translate addresses inside the VA range), 2 BEH_TRAN_FLT. KGSL programs every client with 2
+  when its "force the GPU MMU to page fault for unmapped regions" option is on (the default), and with 1 otherwise, so 2
+  is the mode in which an access outside the VA range or to an invalid entry raises MMU_PAGE_FAULT instead of being
+  passed through or redirected; mainline uses 1. The exact difference for out-of-range addresses is a hardware test
+  (Open gaps).
 - `MH_ARBITER_CONFIG`: SAME_PAGE_LIMIT [5:0], SAME_PAGE_GRANULARITY 6, L1_ARB_ENABLE 7, L1_ARB_HOLD_ENABLE 8, L2_ARB_CONTROL 9,
   PAGE_SIZE [12:10], TC_REORDER_ENABLE 13, TC_ARB_HOLD_ENABLE 14, IN_FLIGHT_LIMIT_ENABLE 15, IN_FLIGHT_LIMIT [21:16], client
   enables CP 22, VGT 23, TC 24, RB 25, PA 26.
@@ -218,14 +285,21 @@ Field details for the most important control registers (all from the database):
 - `RB_COPY_CONTROL`: COPY_SAMPLE_SELECT [2:0], DEPTH_CLEAR_ENABLE 3, CLEAR_MASK [7:4]. `RB_COPY_DEST_OFFSET`: X [12:0],
   Y [25:13]. `CLEAR_COLOR` (0x220b): RED [7:0], GREEN [15:8], BLUE [23:16], ALPHA [31:24].
 - `VGT_CURRENT_BIN_ID_MIN/MAX` (0x2207/0x2203): COLUMN [2:0], ROW [5:3], GUARD_BAND_MASK [8:6].
-- `SQ_VS_CONST`/`SQ_PS_CONST`: BASE [8:0], SIZE [20:12], both in vec4 constants. `SQ_PS_PROGRAM`/`SQ_VS_PROGRAM`:
-  BASE [11:0], SIZE [23:12].
+- `SQ_VS_CONST`/`SQ_PS_CONST`: BASE [8:0], SIZE [20:12], both in vec4 constants. Xenia/Xenos treats SIZE as the highest
+  constant index the stage may address (count minus 1; reads above it return 0); Mesa writes the count (0x100 for 256
+  constants, 0xe0 for 224). Both work as long as the stage does not read past its range; Mesa's values allow one
+  constant more than intended under Xenia's reading. `SQ_PS_PROGRAM`/`SQ_VS_PROGRAM`: BASE [11:0], SIZE [23:12].
+- `SQ_INST_STORE_MANAGMENT`: INST_BASE_PIX [11:0], INST_BASE_VTX [27:16] in instructions; KGSL writes the pixel start alone
+  (vertex base 0).
 
 ## 6. Access patterns
 
 - Plain 32-bit MMIO. No indexed register windows except the microcode ports (`CP_ME_RAM_WADDR`/`DATA`,
   `CP_PFP_UCODE_ADDR`/`DATA`), whose address auto-increments on each data write, and the debug pair
-  `CP_STATE_DEBUG_INDEX`/`DATA` (0x01ec/0x01ed, unused).
+  `CP_STATE_DEBUG_INDEX`/`DATA` (0x01ec/0x01ed; KGSL hang snapshots read indices 0-0x14), the ME status window
+  (`CP_ME_CNTL` index / `CP_ME_STATUS` 0x01f7, KGSL reads 44 entries from index 64), `CP_ME_RAM_RADDR` (0x01f9, microcode
+  read-back), the RBBM debug bus (`RBBM_DEBUG_CNTL`/`RBBM_DEBUG_OUT`) and the instruction-store read window at 0x5000.
+  All of these are for post-mortem dumps only.
 - Context registers (0x2000-0x23ff) and the constant files are normally written from the command stream with
   `CP_SET_CONSTANT`, so that the CP orders them with draws. A direct MMIO write to them races with the GPU and is only safe
   while the GPU is idle.
@@ -258,10 +332,17 @@ Hardware init sequence (Linux; values exact):
 
 1. `CP_ME_CNTL` = 0x10000000 (HALT). Halting before the microcode upload avoids upload problems on A20x.
 2. `RBBM_PM_OVERRIDE1` = 0xfffffffe, `RBBM_PM_OVERRIDE2` = 0xffffffff (keep the block clocks on during reset).
-3. `RBBM_SOFT_RESET` = 0xffffffff; wait 30 ms; `RBBM_SOFT_RESET` = 0. (The vendor driver writes 0x00000001 instead of
-   0xffffffff after the first reset on A22x.)
-4. A225 only: `SQ_FLOW_CONTROL` = 0x18000000.
-5. `RBBM_CNTL` = 0x00004442.
+3. `RBBM_SOFT_RESET` = 0xffffffff; wait 30 ms; `RBBM_SOFT_RESET` = 0. (KGSL writes 0x00000001 instead of 0xffffffff on
+   every reset of an A22x after the first one since boot.)
+4. A225 only: `SQ_FLOW_CONTROL` = 0x18000000 (enables the 1536-instruction store; without it the A225 microcode's
+   instruction-store sizes in step 28 do not match the hardware).
+5. `RBBM_CNTL` = 0x00004442 (KGSL: 0x0000ffff on A20x, a longer register-clock hold time).
+5a. KGSL orders the start differently: before the reset of step 3 it programs the MH (`MH_MMU_CONFIG` = 0, the MPU
+   registers, `MH_ARBITER_CONFIG`, and on A22x `MH_CLNT_INTF_CTRL_CONFIG1`) and then the MMU (`MH_MMU_CONFIG`,
+   `MH_INTERRUPT_MASK`, `MH_MMU_TRAN_ERROR`, `MH_MMU_PT_BASE`, `MH_MMU_VA_RANGE`, invalidate), and only then runs steps
+   1-5 and 13-20 (msm-3.4 `adreno.c` `adreno_start`, `kgsl_mmu.c` `kgsl_mh_start`, `kgsl_gpummu.c`). Its working order
+   implies that the all-ones `RBBM_SOFT_RESET` does not clear the MH and MMU registers; mainline programs them after the
+   reset, which is safe either way.
 6. `MH_MMU_MPU_BASE` = 0x00000000; `MH_MMU_MPU_END` = 0xfffff000.
 7. `MH_MMU_CONFIG` = 0x01555551: MMU_ENABLE and BEH_TRAN_RNG (1) for all eleven clients.
 8. `MH_MMU_VA_RANGE` = 0x01000fff: VA base 0x01000000 (16 MiB), 0xfff regions of 64 KiB, so the GPU VA window is
@@ -271,20 +352,30 @@ Hardware init sequence (Linux; values exact):
 10. `MH_MMU_INVALIDATE` = 0x00000003.
 11. `MH_ARBITER_CONFIG` = 0x07c8e590: SAME_PAGE_LIMIT 16, L1_ARB_ENABLE, L1_ARB_HOLD_ENABLE, PAGE_SIZE 1, TC_REORDER_ENABLE,
     TC_ARB_HOLD_ENABLE, IN_FLIGHT_LIMIT_ENABLE, IN_FLIGHT_LIMIT 8, and the CP, VGT, TC, RB, PA client enables.
-12. A22x only: `MH_CLNT_INTF_CTRL_CONFIG1` = 0x00032f07.
+12. A22x only: `MH_CLNT_INTF_CTRL_CONFIG1` = 0x00032f07 (KGSL also limits it to A22x; see Section 5).
+    KGSL's arbiter value differs from mainline only in IN_FLIGHT_LIMIT_ENABLE (bit 15), which KGSL leaves clear:
+    0x07c86590 versus 0x07c8e590. Both work in their drivers; which is better is a hardware question (Open gaps).
 13. `SQ_VS_PROGRAM` = 0; `SQ_PS_PROGRAM` = 0.
-14. `RBBM_PM_OVERRIDE1` = 0; `RBBM_PM_OVERRIDE2` = 0 (clock gating on again; the vendor values may be 0x200 on MSM8960 and
-    0x80 or 0x1a0 on A22x **(unverified)**).
+14. `RBBM_PM_OVERRIDE1` = 0; `RBBM_PM_OVERRIDE2` = 0 (clock gating on again). KGSL instead leaves some clocks forced on:
+    `RBBM_PM_OVERRIDE1` = 0x00000200 (SX_SCLK) on MSM8960, else 0; `RBBM_PM_OVERRIDE2` = 0x00000080 (PERM_SCLK) on A22x,
+    else 0. The sources give no reason; a driver for MSM8960 should follow KGSL.
 15. `RBBM_DEBUG` = 0x00080000.
-16. `RBBM_INT_CNTL` = 0x00000001 (RDERR).
+16. `RBBM_INT_CNTL` = 0x00000001 (RDERR). (KGSL writes 0 to `RBBM_INT_CNTL`, `CP_INT_CNTL` and `SQ_INT_CNTL` here and
+    enables the same masks later, when it turns the interrupt on.)
 17. `CP_INT_CNTL` = 0xcf800000 (T0_PACKET_IN_IB, OPCODE_ERROR, PROTECTED_MODE_ERROR, RESERVED_BIT_ERROR, IB_ERROR, IB1_INT,
     RB_INT).
 18. `SQ_INT_CNTL` = 0.
 19. `MH_INTERRUPT_MASK` = 0x00000007.
-20. `RB_EDRAM_INFO` = 3, 4 or 5 for 128, 256 or 512 KiB of GMEM (the value i with 16 KiB << i = GMEM size).
+20. `RB_EDRAM_INFO` = 3, 4 or 5 for 128, 256 or 512 KiB of GMEM (the value i with 16 KiB << i = GMEM size). KGSL builds
+    the same value with EDRAM_MAPPING_MODE 0 and EDRAM_RANGE = GMEM base >> 14 (base 0 on every A2xx), so the two agree.
+    KGSL then writes `CP_DEBUG` = 0x0a000000 here, before the microcode load.
 21. Software ring state: read pointer 0, write pointer 0; clear memptrs.
 22. `CP_RB_CNTL` = 0x0800020c: BUFSZ 12 (32 KiB / 8 = 4096 = 2^12), BLKSZ 2 (32 bytes / 8 = 4 = 2^2), NO_UPDATE.
 23. `CP_RB_BASE` = ring GPU address.
+23a. KGSL also: `CP_RB_CNTL` = log2(ring size / 8) | NO_UPDATE (BLKSZ 0); `CP_INT_ACK` = 0xffffffff (clear stale causes);
+    `SCRATCH_ADDR` = a word of its memstore and `SCRATCH_UMSK` = 1, so the CP would mirror every write of `CP_SCRATCH_REG0`
+    to that word (the msm-3.4 version programs this but writes its timestamps with `CP_MEM_WRITE` and `CP_EVENT_WRITE`
+    instead, Section 10). KGSL does not write `CP_QUEUE_THRESHOLDS` on A2xx (step 26 is mainline only).
 24. ME microcode: if dword 1 of the PM4 file is 0, the firmware is the legacy kind without protected-mode support; disable
     protection (step 28 dword 15 and step 29). `CP_DEBUG` = 0x02000000. `CP_ME_RAM_WADDR` = 0. Write dwords 1 to n-1 of the file to
     `CP_ME_RAM_DATA` in order (dword 0 is not uploaded).
@@ -306,11 +397,11 @@ Hardware init sequence (Linux; values exact):
 | 8 | 0x0280 | `PA_SU_POINT_SIZE` - 0x2000 |
 | 9 | 0x0300 | `PA_SC_LINE_CNTL` - 0x2000 |
 | 10 | 0x0380 | `PA_SU_POLY_OFFSET_FRONT_SCALE` - 0x2000 |
-| 11 | 0x80000180 (A220, A20x) or 0x80000300 (A225) | Vertex and pixel shader start addresses in the instruction store, in instructions (3 dwords each); the low field is the pixel-shader start, as in `SQ_INST_STORE_MANAGMENT` **(field split unverified)** |
+| 11 | 0x80000180 (A220, A20x) or 0x80000300 (A225) | Instruction store layout, same encoding as `CP_SET_SHADER_BASES`: bits 31:29 = log2(store size in instructions) - 5, bits 27:16 = vertex shader start, bits 11:0 = pixel shader start (both in instructions of 3 dwords). A20x/A220: size 512 (code 4), pixel start 384. A225: the microcode multiplies the size by 3, so KGSL encodes 1536 / 3 = 512 (code 4) and pixel start 768 (KGSL `adreno_encode_istore_size`) |
 | 12 | 1 | Maximum contexts |
 | 13 | 0 | Write-confirm interval; the CP waits interval x 16 clocks between polls |
 | 14 | 0 | NQ and external memory swap |
-| 15 | 0x200001f2, or 0 without protection | Protected-mode error checking; 0x1f2 is the offset of `CP_INT_CNTL` |
+| 15 | 0x200001f2, or 0 without protection | Protected-mode error checking. KGSL describes this value as checking register writes below 0x800 and notes the limit must drop to 0x7c8 if `CP_INTERRUPT` is used; 0x1f2 is also the offset of `CP_INT_CNTL`. KGSL writes 0 when it uses an IOMMU (not on A2xx). Section 10 discusses what is actually protected |
 | 16 | 0 | Header dumping off, dump address |
 | 17 | 0 | Header dump size |
 
@@ -344,8 +435,12 @@ exact, `SET_CONSTANT reg` means `CP_SET_CONSTANT` type 4 for that register):
 13. `SQ_INST_STORE_MANAGMENT` = 0x00000180 (type-0 write); `CP_INVALIDATE_STATE` 0x00000300; `CP_SET_SHADER_BASES`
     0x80000180.
 14. `CP_SET_CONSTANT` with header 0x00000000 (ALU constants, offset 0) and 12 dwords: absolute constants C0 = (0, 0, 0, 0),
-    C1 = (20000.0, 1.0, 0.5, 0.0), C2 = (2.0, 0.75, 0.375, 0.25). Their purpose is unknown **(unverified)**; the A20x binning
-    shader reads C1.
+    C1 = (20000.0, 1.0, 0.5, 0.0), C2 = (2.0, 0.75, 0.375, 0.25). They are absolute constants 0-2, below both stages'
+    ranges (step 4), so no shader reads them through the normal stage-relative numbering. The only known reader is the
+    A20x binning shader, which uses C1.wyww = (0, 1, 0, 0): the "0100" literal of the Xenos memory-export address idiom
+    (`eA = index x (0, 1, 0, 0) + stream constant` puts the element index in Y; Xenia/Xenos, `xenos.h`). The other values
+    (20000, 0.5, C0, C2) are not read by any open-source code, and Mesa itself marks the packet as not understood. Writing
+    them is harmless; leaving them out is untested.
 15. `RB_COLOR_MASK` = all four write bits; `RB_BLEND_RED/GREEN/BLUE/ALPHA` = 0, 0, 0, 0xff.
 16. `PA_CL_VTE_CNTL` = VTX_W0_FMT | all six VPORT_*_ENA bits.
 
@@ -355,13 +450,33 @@ exact, `SET_CONSTANT reg` means `CP_SET_CONSTANT` type 4 for that register):
   tries `qcom/<name>` (direct load), then `<name>` (legacy location, direct load), then `qcom/<name>` through the user-mode
   helper; the first location that works is remembered and used for later files.
 - Format: little-endian array of 32-bit words, no container.
-  - PM4 file: word 0 is not uploaded (believed to be a header/size word **(unverified)**). Word 1 is a version: 0x20xxxx for
-    A200, 0x220xxx for A220, 0x225xxx for A225 in new files, 0 in old files. Old files lack protected-mode support. Words 1 to
-    n-1 are the microcode.
-  - PFP file: word 0 is not uploaded; word 5 is reported as the version. Words 1 to n-1 are the microcode.
+  - PM4 file: word 0 is not uploaded. In all three PM4 files in linux-firmware word 0 is 0, so it carries no size or
+    checksum; KGSL treats the file as one leading dword plus a whole number of 3-dword instructions and rejects a file
+    whose size is not 4 mod 12 bytes. ME instructions are 3 dwords wide. Word 1 is a version (and is also uploaded as the first microcode
+    dword): 0x20xxxx for A200, 0x220xxx for A220, 0x225xxx for A225 in new files, 0 in old files. Old files lack
+    protected-mode support. Words 1 to n-1 are the microcode.
+  - PFP file: word 0 is not uploaded (0 in all files); word 5 is reported as the version. Words 1 to n-1 are the
+    microcode; PFP instructions are one dword wide.
+  - The linux-firmware files (inspected as data, `qcom/`):
+
+| File | Bytes | Dwords | Word 0 | Version word | sha256 (first 8 hex digits) |
+|---|---|---|---|---|---|
+| `yamato_pm4.fw` | 9220 | 2305 = 1 + 768 x 3 | 0 | word 1 = 0x00000000 (legacy, no protected mode) | 46fd3fd5 |
+| `leia_pm4_470.fw` | 9220 | 2305 | 0 | word 1 = 0x00220014 | d99151ad |
+| `a225_pm4.fw` | 9220 | 2305 | 0 | word 1 = 0x00225011 | b35674bf |
+| `yamato_pfp.fw` | 1156 | 289 = 1 + 288 | 0 | word 5 = 0x00800001 (an instruction, not a version: the old PFP has none) | 192186e1 |
+| `leia_pfp_470.fw` | 1156 | 289 | 0 | word 5 = 0x00220006 | cb7274d7 |
+| `a225_pfp.fw` | 1156 | 289 | 0 | word 5 = 0x00225002 | a3f169a7 |
+
+  So the ME microcode RAM holds 768 instructions and the PFP RAM 288. `a225p5_pm4.fw` (MSM8960 v2) is not in
+  linux-firmware. KGSL enables its IOMMU CPU/GPU "sync lock" (the `CP_TEST_TWO_MEMS`/`CP_WAIT_FOR_ME` sequence used when
+  it switches SoC-IOMMU page tables, Section 9) only on A225 with PM4 version >= 0x225011 and PFP version >= 0x225002 (the
+  files above meet both); the other A2xx entries have no such version.
+- Write-back check: `CP_ME_RAM_RADDR` (0x01f9) sets a read address for `CP_ME_RAM_DATA`; KGSL uses it only in dumps.
 - Load procedure: steps 24-27 of Section 7, with the ME halted. The upload ports have no completion handshake.
 - If the PM4 version word is 0: skip `CP_SET_PROTECTED_MODE` and write 0 in `CP_ME_INIT` dword 15.
-- MSM8960 v2 (A225 at a patch level other than 6) needs different microcode, not available to Linux.
+- MSM8960 v2 (A225 patch level 5) needs `a225p5_pm4.fw` with the normal `a225_pfp.fw` (KGSL); the file is not in
+  linux-firmware.
 - No signature, no secure boot, no separate GMU or SQE firmware on this generation.
 
 ## 9. Memory management
@@ -380,13 +495,44 @@ A single-level page table that translates one window of GPU virtual addresses fo
 | Index | (VA - 0x01000000) / 4096 |
 | Invalidate | `MH_MMU_INVALIDATE` = 3 (ALL and TC) after any change; no wait is needed by the Linux driver |
 
-- Map: for each 4 KiB page write `phys | 1 (if writable) | 2 (if readable)`. Unmap: write 0. Then invalidate.
-- A translation miss or a permission failure raises `MH_INTERRUPT_STATUS.MMU_PAGE_FAULT`; `MH_MMU_PAGE_FAULT` holds fault
-  information (its field layout is not documented **(unverified)**). Writes of faulting accesses are believed to go to the
-  `TRAN_ERROR` area **(unverified)**.
-- There is one table for the whole GPU: no per-process address spaces and no table switching from the command stream (Linux
-  keeps a single shared VM for all processes on A2xx).
-- The MPU (`MH_MMU_MPU_BASE`/`END`) bounds physical accesses; Linux opens it to the whole 32-bit range.
+- Map: for each 4 KiB page write `phys | 1 (if writable) | 2 (if readable)`. Unmap: write 0. Then invalidate. KGSL writes
+  bit 2 (it calls it DIRTY) alone when it unmaps, instead of 0; with read and write clear, the entry is invalid either way.
+- A translation miss or a permission failure raises `MH_INTERRUPT_STATUS.MMU_PAGE_FAULT` (in BEH_TRAN_FLT mode, Section 5).
+  `MH_MMU_PAGE_FAULT` then holds: bits 31:12 the faulting virtual page, bit 1 = 1 for a write and 0 for a read, bits 7:4 the
+  AXI ID of the client (KGSL `kgsl_gpummu_pagefault`). KGSL only logs it (once per page if configured) and clears the
+  interrupt; the faulting access does not stop the GPU.
+- `MH_MMU_TRAN_ERROR` points to a 32-byte, 32-byte-aligned scratch area that the MMU uses to complete transactions that
+  fault, so that a faulting client still finishes its burst (KGSL).
+  KGSL places it 32 bytes into a page it keeps for this purpose; mainline places it after the table. Faulting writes
+  therefore land in that area and faulting reads return its contents.
+- KGSL parameters, for comparison: VA base 0x10000000 (0x00400000 when it records command streams for its simulator), VA
+  size up to 256 MiB - 64 KiB in 64 KiB units (configurable, default 0x0fff0000), MMU_CONFIG behaviour 2 for every client
+  with its page-fault option on (default) or 1 otherwise. Mainline's base 0x01000000 and size 0xfff x 64 KiB are within the
+  same limits: the register takes any 4 KiB-aligned base and up to 0xfff regions.
+- Page-table switching. Mainline keeps a single shared table. The hardware does support switching tables from the command
+  stream, which KGSL does for per-process tables (msm-3.4 `adreno_ringbuffer.c`, `kgsl_gpummu.c`), with protected mode off
+  around it because the MMU registers are protected:
+  1. `CP_SET_PROTECTED_MODE` [0]; `CP_WAIT_FOR_IDLE` [0].
+  2. Type 0 `MH_MMU_PT_BASE` = new table; type 0 `MH_MMU_INVALIDATE` = 3.
+  3. A20x only, a workaround for the VGT holding stale translations: `CP_SET_CONSTANT` `PA_SU_SC_MODE_CNTL` = 0;
+     `CP_SET_BIN_BASE_OFFSET` [address of a dummy buffer]; two `CP_DRAW_INDX_BIN` [0, 0x0003c004, 0, 3, dummy address, 6]
+     (a 3-index triangle list reading three zero indices); `CP_WAIT_FOR_IDLE`.
+  4. `CP_INVALIDATE_STATE` [0x7fff]; `CP_SET_PROTECTED_MODE` [1].
+  Without a switch, KGSL still flushes the TLB on A20x for every submission (a fix for a GPU freeze), with steps 1, 2
+  (INVALIDATE only) and 4. With the GPU idle the same can be done by MMIO: wait for idle, write `MH_MMU_PT_BASE` and
+  `MH_MMU_INVALIDATE` = 3.
+- TLB flush filtering (KGSL): it skips the invalidate after a map when every page it maps lies in a group of 8 entries
+  ("super PTE") that was not unmapped since the last flush. This is a software optimisation and implies the TLB caches
+  invalid entries only per 8-entry group; a driver can always invalidate.
+- The MPU (`MH_MMU_MPU_BASE`/`END`) bounds the addresses the GPU may access; Linux opens it to the whole 32-bit range
+  (base 0, end 0xfffff000). KGSL's default is the same, but in the msm-3.4 version its page-table setup then lowers the
+  range to end at its last global mapping (the MMU scratch buffer), so `MH_MMU_MPU_END` = that buffer's GPU address +
+  size; KGSL's comment ties this to protecting the IOMMU registers it maps. Whether the MPU compares addresses before or
+  after MH MMU translation is not described; follow mainline and leave it fully open.
+- SoC IOMMU: KGSL uses the SoC's IOMMU instead of the MH MMU whenever the platform has one (MSM8960 lists one IOMMU
+  context set for the 3D core), and then writes 0 in `CP_ME_INIT` dword 15 (no protected mode), because switching IOMMU
+  context banks from the ring needs register writes protection would block. With the IOMMU the GPU's addresses are
+  translated outside the GPU and `MH_MMU_CONFIG` stays 0. Mainline uses the MH MMU on every A2xx.
 - All GPU addresses in packets, fetch constants and registers are 32-bit virtual addresses inside the window.
 
 ### GMEM
@@ -404,11 +550,29 @@ A single-level page table that translates one window of GPU virtual addresses fo
 - Level size: pitch x rows rounded up to 4096 bytes; levels are consecutive; within a level, depth slices and array layers
   follow each other at the level size.
 - The texture constant gives the level 0 address in `BASE_ADDRESS` and the level 1 address in `MIP_ADDRESS` (both 4 KiB
-  aligned); the hardware derives the other levels with the rules above **(the derivation is unverified; Mesa only follows it)**.
+  aligned); the hardware derives the other levels. Mesa's rules above match the Xenos rules Xenia documents
+  (`texture_util.h`): the base level uses the pitch from the constant and height aligned to 32 blocks; mip levels use
+  max(next_power_of_two(size) >> level, 1) aligned to 32 blocks (the constant's pitch is ignored for them); every level and
+  array slice starts on a 4 KiB boundary; 3D slices inside a level are not 4 KiB aligned. Xenos additionally packs the
+  smallest levels into one "packed mip tail" when `SQ_TEX_5.PACKED_MIPS` (bit 11) is set, starting at the level where
+  min(width, height) <= 16; Mesa never sets that bit, so with it clear every level has its own storage as described. The
+  match between Xenos and A2xx has not been tested on hardware (Open gaps).
 - A tiled layout exists (`SQ_TEX_0.TILED`, `RB_COLOR_INFO.LINEAR` = 0, `RB_COPY_DEST_INFO.LINEAR` = 0). By default Mesa
   keeps every surface linear; only with its experimental tiling debug option does it tile render-target-capable resources
-  (never cube maps or 3D textures). The tile address mapping is not described anywhere **(unverified)**, so a new driver
-  should use linear surfaces (`SQ_TEX_0.TILED` = 0, LINEAR = 1 in `RB_COLOR_INFO` and `RB_COPY_DEST_INFO`).
+  (never cube maps or 3D textures). A new driver should use linear surfaces (`SQ_TEX_0.TILED` = 0, LINEAR = 1 in
+  `RB_COLOR_INFO` and `RB_COPY_DEST_INFO`).
+- Tiled address (Xenia/Xenos `texture_address.h`, which Xenia uses for Xbox 360 textures; not tested on A2xx). Coordinates
+  x, y (and z) are in blocks (texels, or 4x4 blocks for compressed formats), b = log2(bytes per block), the pitch is
+  aligned to 32 blocks. For 2D:
+  - macro-tile part: outer = ((y >> 5) x (pitch >> 5) + (x >> 5)) << 6; inner = ((y >> 1) & 7) << 3 | (x & 7);
+    t = (outer | inner) << b;
+  - bank = (y >> 4) & 1; pipe = ((x >> 3) & 3) XOR (((y >> 3) & 1) << 1);
+  - byte offset = (t & 0xf) | ((t >> 4) & 1) << 5 | ((t >> 5) & 7) << 8 | (t >> 8) << 12 | (y & 1) << 4 | pipe << 6 |
+    bank << 11.
+  For 3D, with the height also aligned to 32: outer = (((z >> 2) x (height >> 4) + (y >> 4)) x (pitch >> 5) + (x >> 5)) << 7;
+  inner = (z & 3) << 5 | ((y >> 1) & 3) << 3 | (x & 7); bank = ((y >> 3) XOR (z >> 2)) & 1; pipe = ((x >> 3) & 3) XOR
+  (bank << 1); the byte offset is assembled the same way. Tiled surfaces occupy whole 32 x 32 (2D) or 32 x 32 x 4 (3D)
+  macro tiles.
 - Pitch formulas (bytes, cpp = bytes per block): pitch0 = align(width_in_blocks x cpp, 32 x cpp). Level n > 0:
   next_power_of_two(align(max(pitch0 >> n, 1), 32 x cpp)). Rows of level n: align(max(height_in_blocks >> n, 1), 32), then
   rounded up to a power of two for n > 0. Level size = align(pitch x rows, 4096); level n starts at the sum of the earlier
@@ -421,20 +585,42 @@ General PM4 framing is in [AdrenoCommandStream.md](AdrenoCommandStream.md); the 
 
 - Packet headers:
   - Type 0 (register write): `(count - 1) << 16 | register`, register in bits 14:0, count in bits 29:16 (14 bits); followed by
-    count values written to consecutive registers.
+    count values written to consecutive registers. Bit 15 set writes all count values to the same register (KGSL
+    `cp_type0_packet_for_sameregister`).
   - Type 2: exactly 0x80000000, a one-dword NOP.
-  - Type 3: `0xc0000000 | (count - 1) << 16 | opcode << 8`, count field in bits 29:16. Drivers write bits 7:0 and 15 as 0;
-    Mesa's decoder treats a header with any of bits 1-7 or 15 set as not a type-3 packet (bit 0 is not checked; its meaning,
-    if any, is unverified). Count is the number of payload dwords.
-  - Type 1 (0x40000000) is defined but not used.
+  - Type 3: `0xc0000000 | (count - 1) << 16 | opcode << 8`, count field in bits 29:16. Bits 7:1 and 15 are reserved and
+    must be 0 (KGSL and Mesa both reject such headers; the CP's RESERVED_BIT_ERROR interrupt is named for this case). Bit 0 marks a predicated packet
+    (KGSL `cp_predicated_type3_packet`); neither driver emits one, and the predicate source on A2xx is not described.
+    Count is the number of payload dwords.
+  - Type 1 (0x40000000): two register writes in one header, first register in bits 10:0 and second register from bit 12
+    (KGSL builds it as `reg1 << 12 | reg0`), followed by the two values. Neither driver uses it.
 - Ring buffer: 32 KiB, BUFSZ 12, BLKSZ 2. Pointers are in dwords and wrap at 8192.
 - Indirect buffers: `CP_INDIRECT_BUFFER_PFD` (0x37) [address, size in dwords]. Linux follows each with a type-2 NOP. A second
   level (IB2) is available from inside an IB1 (`CP_INDIRECT_BUFFER` 0x3f or `_PFD`).
-- Protected mode: Mesa's user IBs contain type-0 writes (`RB_BC_CONTROL`, `CP_PERFMON_CNTL`, `RBBM_PM_OVERRIDE1/2`,
-  `TP0_CHICKEN`, `SQ_INST_STORE_MANAGMENT`, `TC_CNTL_STATUS`) and run with protection enabled and the T0_PACKET_IN_IB and
-  PROTECTED_MODE_ERROR interrupts unmasked, so those registers are writable from an IB. Which registers protection guards
-  (presumably described by `CP_ME_INIT` dword 15, which names `CP_INT_CNTL`) and exactly when T0_PACKET_IN_IB is raised are
-  **unverified**.
+- Protected mode: enabled by `CP_ME_INIT` dword 15 and switched with `CP_SET_PROTECTED_MODE` [1 on, 0 off]. With it on,
+  a type-0 write to a protected register raises PROTECTED_MODE_ERROR (T0_PACKET_IN_IB is the variant for a type-0 packet
+  inside an indirect buffer, by its name); KGSL treats both as fatal and stops taking interrupts until recovery. Whether
+  the offending write is dropped is not described. The evidence on what is protected:
+  - KGSL describes 0x200001f2 as checking writes to registers below 0x800 (below 0x7c8 if `CP_INTERRUPT` is used).
+  - KGSL turns protection off around everything it emits that touches the MMU (`MH_MMU_*`, 0x40-0x45), around its GMEM
+    copy and shader save IBs, and around its A225 dummy draw.
+  - Writes from IBs that run with protection on in shipping drivers: Mesa writes `RB_BC_CONTROL` (0xf01), `CP_PERFMON_CNTL`
+    (0x444), `RBBM_PM_OVERRIDE1/2` (0x39c/0x39d), `TP0_CHICKEN` (0xe1e), `SQ_INST_STORE_MANAGMENT` (0xd02), `TC_CNTL_STATUS`
+    (0xe00); KGSL's context-switch IBs that run with protection on write `CP_SCRATCH_REG2` (0x57a, fixup IB),
+    `SQ_GPR_MANAGEMENT` (0xd00), `TP0_CHICKEN` (0xe1e), on A22x 0x0c01-0x0c1d (register restore IB) and
+    `SQ_INST_STORE_MANAGMENT` (0xd02, shader restore IB) (msm-3.4 `adreno_a2xx.c`; ContextSwitch companion).
+  - KGSL's debug IB checker (an option, off by default) rejects user type-0 writes to registers below 0x192 or reaching
+    0x8000, and rejects `CP_ME_INIT` and `CP_SET_PROTECTED_MODE` in user IBs.
+  The writes at 0x39c-0xf01 contradict a plain "below 0x800" rule, so the protected set is narrower than KGSL's comment
+  says; a set covering the RBBM/MH/CP control registers up to 0x1f2 (`CP_INT_CNTL`) fits every observation. A driver
+  should assume 0x000-0x1ff is protected and keep everything else writable; the exact boundary is a hardware test
+  (Open gaps).
+- KGSL submission sequence, for comparison (msm-3.4 `adreno_ringbuffer.c` `adreno_ringbuffer_addcmds`): optional page-table
+  switch (Section 9); `CP_NOP` [0x2eedface] marker; `CP_MEM_WRITE` [start-of-pipe timestamp address in its memstore,
+  timestamp]; the user IBs as `CP_INDIRECT_BUFFER_PFD`; on A2xx always a `CP_WAIT_FOR_IDLE` after the user IBs (an MMU page
+  fault was seen when buffers were freed before the GPU finished with them); `CP_EVENT_WRITE` [CACHE_FLUSH_TS, end-of-pipe
+  timestamp address, timestamp]; for a user context a further `CP_MEM_WRITE` of the global timestamp; on A20x a further
+  `CP_EVENT_WRITE` [CACHE_FLUSH]; `CP_INTERRUPT` [0x80000000]. Its ring is 32 KiB like mainline's.
 - Linux submission sequence for one job:
   1. For each user command buffer: `CP_INDIRECT_BUFFER_PFD` [GPU address, size in dwords], then 0x80000000. Context-restore
      buffers are only executed after a context switch; "IB target" buffers are not executed (they are reached from other IBs).
@@ -452,18 +638,23 @@ General PM4 framing is in [AdrenoCommandStream.md](AdrenoCommandStream.md); the 
 |---|---|---|---|
 | 0 | ALU constants | dword in the constant file | 0x4000 + offset; shader constant Cn of a stage is at offset (stage base + n) x 4, e.g. VS C65 = 0x184, PS C0 = 0x480, PS C64 = 0x580 |
 | 1 | Fetch constants | dword | 0x4800 + offset; texture constant t at 6 x t; vertex fetch constant slot s, sub-slot k (0-2) at 6 x s + 2 x k |
-| 2 | Boolean constants | dword | 0x4900 + offset **(unverified)** |
-| 3 | Loop constants | dword | 0x4908 + offset **(unverified)** |
+| 2 | Boolean constants | dword (32 booleans each) | 0x4900 + offset (KGSL restores all 8 dwords this way; Xenia uses the same base) |
+| 3 | Loop constants | dword (one loop constant each) | 0x4908 + offset (KGSL, Xenia) |
 | 4 | Context registers | register - 0x2000 | register |
 
-  With type 4 and bit 31 set in dword 0, the decoder treats the value as dword 2 plus the contents of the register named in
-  dword 1 **(semantics unverified; no driver uses it)**.
+  The offset field is 11 bits (Xenia masks 0x7ff); the type is bits 23:16. With type 4 and bit 31 set in dword 0, Mesa's
+  decoder treats the value as dword 2 plus the contents of the register named in dword 1. No driver, KGSL included, and no
+  emulator implements that form, so its semantics remain undocumented; do not set bit 31.
 - `CP_LOAD_CONSTANT_CONTEXT` (0x2e) [memory base address, `type << 16 | offset` as above, count]: loads count dwords into that
   location from memory. The source dword is read at base + 4 x offset, i.e. the memory is treated as an image of the target
   space. Mesa relies on this: with offset 0x0f (`PA_SC_SCREEN_SCISSOR_BR`) the value comes from byte 60 of the given buffer.
-- Shader upload: `CP_IM_LOAD_IMMEDIATE` (0x2b) [stage (0 = vertex, 1 = pixel), start << 16 | size in dwords, then the program
-  dwords]. Mesa always uses start 0. The instruction store is split by `CP_SET_SHADER_BASES`/`SQ_INST_STORE_MANAGMENT`
-  (pixel programs start at instruction 0x180 in Mesa's split).
+  Bit 24 of dword 1 additionally makes the CP mirror later `CP_SET_CONSTANT` writes into the image ("shadowing"), the base
+  must then be 8 KiB aligned, a count of 0 turns shadowing off, and for registers the packet takes a list of
+  (`CP_REG(start)`, count) pairs: see [AdrenoA2xx.ContextSwitch.md](AdrenoA2xx.ContextSwitch.md).
+- Shader upload: `CP_IM_LOAD_IMMEDIATE` (0x2b) [stage (0 = vertex, 1 = pixel, 2 = shared), start << 16 | size in dwords,
+  then the program dwords]. Mesa always uses start 0. The instruction store is split by `CP_SET_SHADER_BASES`/
+  `SQ_INST_STORE_MANAGMENT` (pixel programs start at instruction 0x180 in Mesa's split). `CP_IM_LOAD` (0x27) loads from
+  memory and `CP_IM_STORE` (0x2c) saves to memory (ContextSwitch companion, Section 7).
 - Draws, binning-specific packets and all other packets: [AdrenoA2xx.Commands.md](AdrenoA2xx.Commands.md) and Section 11.
 - Each Mesa draw is followed by 12 `CP_EVENT_WRITE` [CACHE_FLUSH (6)] packets (one-dword form).
 
@@ -498,13 +689,22 @@ General PM4 framing is in [AdrenoCommandStream.md](AdrenoCommandStream.md); the 
   each counter's select register, then `CP_REG_TO_MEM` [counter LO register | ACCUMULATE (bit 31), start address]; after
   it, `CP_WAIT_FOR_IDLE` and the same `CP_REG_TO_MEM` to an end address. The result is end - start (only the low 32 bits
   are read; the counters are wider). Registers and countables are in [AdrenoA2xx.PerfCounters.md](AdrenoA2xx.PerfCounters.md).
-- Occlusion queries are not implemented by Mesa on A2xx; the use of `RB_SAMPLE_COUNT_CTL` (0x2324, no fields in the
-  database) and `CP_VIZ_QUERY` is **unverified**.
+- Occlusion queries are not implemented by Mesa or used by KGSL. The Xenos mechanism (Xenia, `xenos.h`,
+  `command_processor.cc`, `register_table.inc`): `RB_SAMPLE_COUNT_CTL` (0x2324) and `RB_SAMPLE_COUNT_ADDR` (0x2325, a GPU
+  address); `CP_EVENT_WRITE_ZPD` (0x5b) with the ZPASS_DONE event at the start and end of the query makes the RB write a
+  sample-count record to that address: eight 32-bit counters, Total, ZFail, ZPass and StencilFail, each as an A/B pair
+  (the Xbox 360 driver writes 0xfffffeed into ZPass A/B at the end and waits for them to change). `RB_BC_CONTROL` bit 16
+  (DISABLE_SAMPLE_COUNTERS) exists in the A2xx database. The record layout and the meaning of the `RB_SAMPLE_COUNT_CTL`
+  bits on A2xx are a hardware test (Open gaps). `CP_VIZ_QUERY` (0x23) and `PA_SC_VIZ_QUERY` (VIZ_QUERY_ENA bit 0,
+  VIZ_QUERY_ID [5:1]) with `PA_SC_VIZ_QUERY_STATUS` (0x0c44) form a separate visibility query whose result is a per-ID
+  visible bit, used by the draw initiator's VIS_CULL field; no driver uses it either.
 
 ### Vertex input
 
 - Vertex fetch constants: two dwords per stream; dword 0 = buffer GPU address | 3 (TYPE = VALID_BUFFER in bits 1:0), dword 1
-  = buffer size in bytes. Three streams share one 6-dword fetch constant slot (sub-slots 0-2).
+  = buffer size in bytes. Xenia/Xenos gives the exact layout of dword 1 as ENDIAN [1:0] and SIZE in dwords [25:2], which
+  equals the byte size for a 4-byte-multiple size with no endian swap, as Mesa and KGSL write it (so sizes must be multiples
+  of 4). Three streams share one 6-dword fetch constant slot (sub-slots 0-2).
 - Mesa places vertex streams at fetch constant slot 20 and up (stream i at slot 20 + i / 3, sub-slot i % 3; header offset
   0x78) and its internal clear/blit vertex buffer at slot 26 (offset 0x9c).
 - Format, stride, offset, signedness and swizzle are in the shader's vertex fetch instruction, not in the constant
@@ -513,8 +713,13 @@ General PM4 framing is in [AdrenoCommandStream.md](AdrenoCommandStream.md); the 
   swizzle XY01 (0xb08).
 - Three-component 8-, 16- and 32-bit integer/normalized and 16-bit float formats have no surface format of their own; vertex
   fetch uses the four-component format (`FMT_8_8_8_8`, `FMT_16_16_16_16`, `FMT_32_32_32_32`, `FMT_16_16_16_16_FLOAT`) and
-  the destination swizzle ignores the fourth channel (whether the extra component read can fault at the end of a buffer is
-  unverified). `FMT_32_32_32_FLOAT` exists and is the only non-power-of-two-sized format Mesa allows for textures.
+  the destination swizzle ignores the fourth channel. The fetch therefore reads the full four-component element, so the
+  last vertex reads up to 1, 2 or 4 bytes (8-, 16-, 32-bit) beyond the attribute. Vertex fetch constants carry the buffer
+  size (dword 1). Xenia's emulation reads only the dwords that the used components need and returns 0 for dwords outside
+  the constant's range, but that is emulator behaviour, not a documented hardware rule; whether A2xx bounds-checks or
+  over-reads (and could fault on an unmapped next page) is a hardware test. Give vertex buffers that slack (Mesa's
+  buffers are page-rounded, which hides it). `FMT_32_32_32_FLOAT` exists and is the only non-power-of-two-sized format Mesa allows for
+  textures.
 - Per-format fetch fields (vertex fetch instruction, or texture constant dwords 0 and 3): the sign field is SIGNED for
   signed and 16.16 fixed-point data, else UNSIGNED; the number format is INT (unnormalized) for non-normalized integer data,
   else FRAC; EXP_ADJUST = -16 for 16.16 fixed-point data (it scales the integer by 2^-16), else 0.
@@ -579,20 +784,33 @@ Depth formats (`RB_DEPTH_INFO.DEPTH_FORMAT`): DEPTHX_16 for 16-bit depth, DEPTHX
 
 ### Shaders and program state
 
-- `SQ_PROGRAM_CNTL`: VS_REGS [7:0] and PS_REGS [15:8] = highest general register used (0x80 means none); VS_RESOURCE 16,
+- `SQ_PROGRAM_CNTL`: VS_REGS [7:0] and PS_REGS [15:8] = highest general register used (0x80 means none, per Mesa's
+  database). Xenia/Xenos gives these fields as 6 bits (register count minus 1, bits 7:6 unused) and says games never set
+  bit 7; both readings give the same value for a shader that uses registers, and Mesa's 0x80 for "none" is untested
+  under Xenia's reading (Open gaps). VS_RESOURCE 16,
   PS_RESOURCE 17, PARAM_GEN 18 (generate the "param" input: screen position, point coordinate, facing), GEN_INDEX_PIX 19,
   VS_EXPORT_COUNT [23:20] = number of VS parameter exports minus 1, VS_EXPORT_MODE [26:24] (0 position only, 2
   POSITION_2_VECTORS_SPRITE when the VS writes point size), PS_EXPORT_MODE [30:27] (Mesa uses 2), GEN_INDEX_VTX 31 (set for
   programs without a pixel shader).
-- `SQ_CONTEXT_MISC`: SC_SAMPLE_CNTL = CENTERS_ONLY, PARAM_GEN_POS [15:8] = register number of the generated param input
-  (= number of interpolated inputs), SC_OUTPUT_SCREEN_XY 1 (needed for position and facing).
+- `SQ_CONTEXT_MISC`: INST_PRED_OPTIMIZE 0, SC_OUTPUT_SCREEN_XY 1 (needed for position and facing), SC_SAMPLE_CNTL [3:2]
+  (0 centroids only, 1 centres only, 2 both; Mesa uses centres only), PARAM_GEN_POS [15:8] = register number of the
+  generated param input (= number of interpolated inputs; at most 15), PERFCOUNTER_REF 16, YIELD_OPTIMIZE 17,
+  TX_CACHE_SEL 18 (field list from Xenia/Xenos `registers.h`, matching Mesa's database).
+- `SQ_INTERPOLATOR_CNTL`: PARAM_SHADE [15:0] (one bit per interpolator; meaning not given by any source, the name suggests
+  flat versus smooth shading), SAMPLING_PATTERN [31:16] (one bit per interpolator, 0 centroid, 1 centre, used when
+  SC_SAMPLE_CNTL = both; Xenia/Xenos). Mesa writes 0xffffffff.
 - Registers: 64 general registers (6-bit register numbers), each a vec4 of 32-bit floats.
 - Vertex shader inputs: R0.x holds the vertex index; vertex fetches read their index from it.
-- Pixel shader inputs: R0..R(n-1) hold the n interpolated parameters; R(n) is the param input when PARAM_GEN is set; its
-  |x| and |y| are the window position (Mesa reads them with the absolute-value modifier; the sign bits are believed to carry
-  facing and point-sprite information **(unverified)**).
-- Exports: VS 62 = position, 63 = point size/second position vector, 0-31 = parameters (Mesa uses at most 16), 32/33 =
-  memory export pair; PS 0 = colour.
+- Pixel shader inputs: R0..R(n-1) hold the n interpolated parameters; R(n) is the param input when PARAM_GEN is set
+  (PARAM_GEN_POS selects n). Xenia/Xenos documents its contents, partly confirmed on Adreno 200 phones: |x| and |y| = window
+  position in whole pixels (no +0.5 centre offset; a driver adds 0.5 and the tile origin itself for gl_FragCoord); |z| and
+  |w| = point-sprite coordinate (s, t), t = 0 at the top; sign of x set = back-facing; sign of y set = the primitive is a
+  point; sign of z set = the primitive is a line. Mesa's use of |x| and |y| agrees.
+- Exports: VS 0-15 = interpolated parameters (Mesa uses at most 16), 62 = position, 63 = (point size, edge flag, kill
+  vertex flag) in x, y, z; PS 0-3 = colour render targets (A2xx has one), 61 = depth; 32 = eA (memory export address),
+  33-37 = eM0-eM4 (memory export data) (Xenia/Xenos; Mesa uses 0-15, 32, 33, 62, 63 and PS 0). An export with both write
+  masks set writes the constant 1 to that component, and with scalar_dest_rel set and both masks clear writes 0 (Isa
+  companion).
 - Constant files: see Section 7 step 4. Shader constant numbers are relative to the stage base, except in the A20x binning
   memory export described below.
 
@@ -615,8 +833,9 @@ Depth formats (`RB_DEPTH_INFO.DEPTH_FORMAT`): DEPTHX_16 for 16-bit depth, DEPTHX
 - `PA_SU_VTX_CNTL`: PIX_CENTER (OGL or D3D half-pixel convention), QUANT_MODE = ONE_SIXTEENTH.
 - Depth/stencil: `RB_DEPTHCONTROL` (STENCIL_ENABLE 0, Z_ENABLE 1, Z_WRITE_ENABLE 2, EARLY_Z_ENABLE 3, ZFUNC [6:4],
   BACKFACE_ENABLE 7, front stencil func/ops [19:8], back [31:20]). Clear EARLY_Z when the pixel shader can kill pixels or alpha
-  test is on. `RB_STENCILREFMASK` and `_BF`: REF [7:0], MASK [15:8], WRITEMASK [23:16]; Mesa sets bits 31:24 to 0xff
-  **(meaning unverified)**. `RB_ALPHA_REF` is a float.
+  test is on. `RB_STENCILREFMASK` and `_BF`: REF [7:0], MASK [15:8], WRITEMASK [23:16]; Mesa sets bits 31:24 to 0xff. No
+  source names bits 31:24 (Xenia's register layout stops at bit 23 too), so they are best written as Mesa does; their
+  effect is a hardware test. `RB_ALPHA_REF` is a float.
 - `RB_COLORCONTROL`: ALPHA_FUNC [2:0], ALPHA_TEST 3, BLEND_DISABLE 5, ROP_CODE [11:8] (GL logic op number; 12 = copy),
   DITHER_MODE [13:12], DITHER_TYPE [15:14].
 - `RB_BLEND_CONTROL`: colour and alpha source/destination factors and combine functions (0 ADD, 1 SRC - DST, 2 MIN, 3 MAX,
@@ -733,22 +952,41 @@ pipes.
    (row, column) = (row / 6) x ceil(nx / 6) + column / 6, and the number of pipes is ceil(nx / 6) x ceil(ny / 6) (Mesa
    binds at most 8). Pipe p's origin is (6 x (p mod ceil(nx / 6)), 6 x (p / ceil(nx / 6))) in tiles. Tile n within a pipe
    is encoded as ((row % 6 + 1) << 3) | (column % 6 + 1), which matches the ROW [5:3] and COLUMN [2:0] fields of
-   `VGT_CURRENT_BIN_ID_MIN/MAX`. The data byte is "8 x 8 x 4" (bin
-   position of the vertex, with values 0 and 7 meaning outside the centre 6 x 6) **(byte layout beyond this unverified)**.
+   `VGT_CURRENT_BIN_ID_MIN/MAX`. The data byte is what the export-33 instruction below writes: the vertex's window
+   position mapped so that each eighth of [0, 1] is one tile column (x) or row (y) of the pipe, with 0 and 7 meaning
+   outside the pipe's centre 6 x 6. Mesa's comment calls it "8 x 8 x 4"; that would be column in 3 bits, row in 3 bits and
+   2 bits from z, but how the export packs the four float components into one byte depends on the memory-export format
+   field (step 4), which is not decoded for A2xx (Open gaps). A driver that copies Mesa's constants produces the byte the
+   hardware expects without knowing the packing.
 2. Binning shader: the normal VS with all non-position outputs removed, plus, for each of the 8 pipes, two memory exports:
-   - export 32 (address): `C1.wyww x (C64.x + R2.x) + C(3 + i)`, written by an ALU instruction with `relative_addr` = 1. With
-     that bit the constants are absolute (C1 is absolute constant 1 = (20000, 1, 0.5, 0) from the restore sequence, so the
-     result is (0, index, 0, 0) + stream constant) **(the meaning of relative_addr here is inferred)**.
+   - export 32 (address): `C1.wyww x (C64.x + R2.x) + C(3 + i)`, written by an ALU instruction with `relative_addr`
+     (bit 61) = 1. This is the Xenos memory-export address idiom (`eA = index x (0, 1, 0, 0) + stream constant`, Xenia
+     `xenos.h`). Mesa's working binning (Mesa reads C1 and C(3 + i) as absolute constants 1 and 3-10, which is where its
+     restore sequence and step 4 put them) shows that on A20x this export ignores the stage's constant base. Xenia's
+     description of bit 61 is different: it selects the address register a0 instead of the loop index aL for constants
+     whose relative flag (bits 62/63) is set, and has no effect otherwise. The two readings agree only if exports to eA
+     always address constants absolutely; Mesa's own comment calls its use of the bit a hack whose full effect is unknown.
+     Follow Mesa (set bit 61 on the eA instruction, use absolute constant numbers); the general rule is a hardware test.
    - export 33 (data): `C(68 + 2i) x wincoord + C(67 + 2i)` with wincoord = C66 x (position x 1 / max(position.w, 0)) + C65
      (VS-relative constants; C65 = viewport translate (x, y, z, 0), C66 = viewport scale (x, y, z, 0)).
-   R2.x is a per-vertex index provided by the hardware **(unverified)**; VS C64.x = number of vertices emitted by earlier
+   R2.x is not written by the shader before this point, so it is a register the hardware preloads; Mesa treats it as the
+   vertex's index within the draw. (A normal vertex shader receives the vertex index in R0.x; why the binning variant
+   reads R2.x is not explained in any source and is a hardware test.) VS C64.x = number of vertices emitted by earlier
    draws of the frame (a float), so each vertex of the frame gets its own byte in the stream.
 3. The CF program ends with 8 ALLOC MEMORY/EXEC pairs; for p pipes in use, change the opcode of CF instruction 2 x (p - 1),
    counted from the first export EXEC, from EXEC to EXEC_END.
 4. Constants for the binning pass:
    - `CP_SET_CONSTANT` header 0x0000000c (absolute constants C3 onward), 4 dwords per pipe: [(stream address >> 2) |
      0x40000000, 0, 0x4b00d000, 0x4b000000 | stream size], stream size = vertex count aligned to 64 Ki (one byte per vertex).
-     Dwords 2 and 3 are float encodings whose meaning is unknown **(unverified)**.
+     This is a memory-export stream constant. Its Xenos layout (Xenia `xenos.h`): X = base address in dwords [29:0] with
+     0b01 in [31:30] (so the float is normalised and not flushed); Y = 2^23 (0x4b000000) so that adding a whole index
+     leaves the index in the mantissa; Z = endian [2:0], format [13:8], number format [18:16], red/blue swap 19, and
+     0x4b0 in [31:20]; W = element count [22:0] with 0x96 in [31:23] (= 0x4b000000 | count). Mesa's X and W match that
+     layout exactly. Mesa's Y is 0 instead of 2^23, and its Z = 0x4b00d000 decodes as format 16 (`k_10_11_11` in Xenia's
+     `ColorFormat`, a 32-bit format) with bits 15:14 set, which is not an 8-bit format. Xenos drops an export whose index is negative, above the count, or
+     whose float exponent is not 23, and does not keep the address across ALLOC or serialise boundaries. So either A2xx
+     encodes Y and Z differently from Xenos, or the index Mesa computes already carries the 2^23 bias (which R2.x would
+     explain). Use Mesa's values; the A2xx meaning of Y and Z is a hardware test.
    - `CP_SET_CONSTANT` header 0x0000018c (VS C67 onward), 8 floats per pipe: (off_x, off_y, 0.5, 0), (mul_x, mul_y, 0, 0),
      where mul = 1 / (bin size x 8), off = -pipe origin in tiles / 8 + 0.125 - mul x area origin, all multiplied by 256/255.
      The result maps window coordinates so that each 1/8 of [0, 1] is one tile column/row of the pipe, the centre six
@@ -769,8 +1007,16 @@ pipes.
    position, because the window offset moved the tile to the origin.
 
 On A22x Mesa does not use hardware binning; draws carry VIS_CULL = IGNORE_VISIBILITY. The A22x visibility-stream registers
-(`A220_VSC_BIN_SIZE`, `VSC_PIPE[0-7]`, `A220_RB_LRZ_VSC_CONTROL`) and `CP_SET_BIN*` packets exist but their use is
-**unverified**.
+(`A220_VSC_BIN_SIZE` 0x0c01, `VSC_PIPE_CONFIG/DATA_ADDRESS/DATA_LENGTH` for 8 pipes up to 0x0c1d, `A220_RB_LRZ_VSC_CONTROL`
+0x2209) and the binning packets exist. What is known about their use: KGSL saves and restores 0x0c01-0x0c1d with every
+context, so user-mode drivers did program them on A22x; `CP_SET_BIN_DATA` (0x2f) sets the A22x binning data and
+size addresses (KGSL allows it in user IBs and calls it the "A2x" binning configuration); `CP_SET_BIN_MASK` (0x50) and
+`CP_SET_BIN_SELECT` (0x51) set 64-bit bin mask and select registers in the PFP, and `CP_DRAW_INDX_BIN`/`CP_DRAW_INDX_2_BIN`
+draw against them (Xenia's Xbox 360 command processor implements mask and select the same way: a draw is skipped when
+mask AND select is zero). Mesa writes `A220_RB_LRZ_VSC_CONTROL` = 0x84 around A22x clears and 0 in KGSL's GMEM copies,
+which suggests bit 2 and bit 7 relate to the visibility stream and LRZ during clears. The visibility stream format and the
+programming sequence of A22x binning are not described in any source (Open gaps); a driver can render A22x without
+binning as Mesa does.
 
 ### Shader instruction set
 
@@ -782,7 +1028,9 @@ The encoding is summarised here; bit layouts and all opcodes are in [AdrenoA2xx.
   instruction kind changes between ALU, vertex fetch and texture fetch, and sets the wait bit on the first slot after the
   change. The last EXEC is EXEC_END. The CF count is padded to even with a NOP CF; exec addresses count slots from the start
   of the program.
-- Mesa's limit is 384 slots (CF slots + instructions); the EXEC address field is 9 bits.
+- Mesa's limit is 384 slots (CF slots + instructions), the size of the vertex part of the store in its split. Mesa's
+  EXEC address field is 9 bits plus 3 reserved bits; Xenia/Xenos uses all 12 bits as the address, which is needed for
+  the 1536-instruction A225 store.
 - Exports are preceded by an ALLOC CF: buffer 1 position (size = 1 if a second position vector such as point size is written,
   else 0), 2 parameters (VS size = parameters - 1) or pixel colour (PS), 3 memory (one ALLOC per export-32/33 pair). A vertex
   shader without parameter outputs still needs an ALLOC of buffer 2.
@@ -796,13 +1044,29 @@ The encoding is summarised here; bit layouts and all opcodes are in [AdrenoA2xx.
 - Texture fetch with explicit LOD or bias: precede it with TEX_SET_TEX_LOD (dst swizzle 0xfff) and set `use_reg_lod`; pixel
   shaders set `use_comp_lod` for computed LOD. Rectangle textures set `tx_coord_denorm`; 3D textures set dimension 3D; cube
   maps compute the face with CUBEv (src1 = coord.zzxy, src2 = coord.yxzz), then coordinates xy / |z| + 1.5 and fetch with
-  (x, y, face) **(the +1.5 bias is as Mesa does it)**.
+  (x, y, face). The +1.5 bias is the documented Xenos sequence (Xenia `ucode.h`): CUBEv returns (t, s, 2 x major axis,
+  face), the shader multiplies t and s by 1 / |2 x major axis| and adds 1.5, giving coordinates in [1, 2) that the cube fetch
+  expects.
 - Vertex fetch: `must_be_one` = 1; Mesa sets reserved fields to 3 (bits 29:27) and 0 (bit 30 of dword 1) for the first fetch of
-  a program and to 2 and 1 for the others (meaning unknown).
+  a program and to 2 and 1 for the others. Xenia/Xenos names them: bits 29:27 = prefetch count minus 1, bit 62 = "mini
+  fetch" (reuse the address computed by the previous full fetch, reading further dwords of the same vertex; its
+  constant index, source register and stride are ignored). Mesa sets bit 62 on every vertex fetch except the program's
+  first, even when the fetches use different fetch constants (each attribute has its own stream in Mesa), and Mesa's
+  multi-attribute drawing works; so on A2xx bit 62 cannot simply mean "mini fetch", or the hardware still honours the
+  constant index. Follow Mesa's values; the meaning on A2xx is a hardware test. Xenia also gives the vertex fetch stride
+  (bits 71:64) and offset (bits 94:72, signed) in dwords, while Mesa writes them in bytes (`src_stride`, `src_offset`),
+  which is what works on A2xx; the units differ between the two designs or Xenia is wrong.
 
 ### Compute
 
-No compute path is used by the open drivers. `CP_RUN_OPENCL` and SQ memory export exist **(unverified)**.
+No compute path is used by the open drivers. What exists:
+
+- Memory export from shaders (eA/eM0-4 exports, Section 11 Shaders and the A20x binning above) is the only way a shader
+  writes memory; Xenos software uses vertex shaders over point primitives as "compute" with it (Xenia). Mesa's binning pass
+  proves it works on A20x.
+- Opcode 0x31 is `CP_RUN_OPENCL` in Mesa's database and `CP_EXEC_CL` in KGSL's opcode list, so the vendor OpenCL stack had a
+  dispatch packet; KGSL does not allow it in user IBs on A2xx and no source gives its payload. The vendor OpenCL on A2xx is
+  not documented; a driver should build compute on vertex-shader memory export.
 
 ## 12. Display
 
@@ -819,11 +1083,19 @@ None in this GPU. (i.MX5 parts also have a separate 2D core; it is not part of t
 One interrupt line. Handler:
 
 1. Read `MASTER_INT_SIGNAL`.
-2. If bit 5 (MH): read `MH_INTERRUPT_STATUS`; for MMU_PAGE_FAULT also read `MH_MMU_PAGE_FAULT`; report; write the status
-   value to `MH_INTERRUPT_CLEAR`.
-3. If bit 30 (CP): read `CP_INT_STATUS`; RB_INT (bit 31) is the normal completion interrupt, any other bit is an error
-   (opcode, protection, reserved bit, IB error, type-0 in IB); write the status value to `CP_INT_ACK`.
-4. If bit 31 (RBBM): read `RBBM_INT_STATUS` (RDERR = a bad register read); write it to `RBBM_INT_ACK`.
+2. If bit 5 (MH): read `MH_INTERRUPT_STATUS`. For AXI_READ_ERROR or AXI_WRITE_ERROR read `MH_AXI_ERROR`, then write 44 to
+   `MH_DEBUG_CTRL` and read `MH_DEBUG_DATA` (GPU virtual address of the failed access), write 45 and read it again (physical
+   address). For MMU_PAGE_FAULT read `MH_MMU_PAGE_FAULT` (Section 5 fields). Report; write the handled status bits to
+   `MH_INTERRUPT_CLEAR`.
+3. If bit 30 (CP): read `CP_INT_STATUS`. It can transiently read 0 while `MASTER_INT_SIGNAL.CP` is still set; KGSL re-reads
+   both up to 10 times until the status is non-zero, and if it stays 0 it acknowledges nothing (the interrupt fires again)
+   and checks progress from its scheduler. RB_INT (bit 31) and IB1_INT (bit 30) are completion interrupts; T0_PACKET_IN_IB,
+   OPCODE_ERROR, PROTECTED_MODE_ERROR, RESERVED_BIT_ERROR and IB_ERROR are fatal: KGSL logs them and masks the GPU interrupt
+   so that it does not storm, leaving recovery to the hang check. Write only the known bits (`CP_INT_CNTL` mask) to
+   `CP_INT_ACK`.
+4. If bit 31 (RBBM): read `RBBM_INT_STATUS`. For RDERR read `RBBM_READ_ERROR`: dword address = bits 16:2 >> 2, requester
+   bit 30 (1 = CPU, 0 = CP), valid bit 31. A host-side RDERR on `CP_INT_STATUS` itself happens often (the read in step 3)
+   and is harmless; anything else is a driver bug. Write the status to `RBBM_INT_ACK`.
 5. Bit 26 (SQ) is not enabled (`SQ_INT_CNTL` = 0).
 6. Process completed fences (read the fence word from memory).
 
@@ -832,14 +1104,25 @@ Enabled sources after init: RBBM RDERR; CP 0xcf800000; MH 0x7.
 ## 15. Power, clocks, thermal, reset
 
 - Clocks: the core clock (`core` or `core_clk`) and, on i.MX5, the memory-interface clock (`mem_iface_clk`). Linux takes the
-  frequency table from the device-tree OPP table; without one it uses 200 MHz for A2xx.
+  frequency table from the device-tree OPP table; without one it uses 200 MHz for A2xx. KGSL board-file frequency tables
+  (msm-3.4 `devices-*.c`): MSM7x27A class 245.76 / 192 / 133.33 MHz (MSM8625 up to 320 MHz, MSM7x25A 133.33 / 96 MHz);
+  MSM7x30 245.76 / 192 MHz; MSM8x60 266.667 / 228.571 / 200 / 177.778 / 27 MHz; MSM8960 (A225) 400 / 300 / 200 / 128 / 27 MHz
+  (v1: 320 / 266.667 MHz); QSD8x50 and MSM7x27 let the clock driver choose (frequency 0) and only set a bus vote. KGSL
+  clocks per SoC: core, interface (AHB) and memory clocks, gated together.
 - No GMU, no on-GPU power controller, no thermal sensors. Power rails and gating belong to the SoC.
 - Block clock gating is automatic; `RBBM_PM_OVERRIDE1/2` force block clocks on (needed during reset and for perf counters).
 - Runtime idle: Linux suspends the GPU after 66 ms without work and runs the full init (Section 7) on resume.
 - Soft reset: `RBBM_SOFT_RESET` (a bit per block; all ones resets everything). Init uses 0xffffffff, 30 ms, 0.
+- Debug state for hang dumps (KGSL snapshot): `CP_STATE_DEBUG_INDEX`/`DATA` indices 0-0x14; the ME status window (index 64,
+  44 entries); `RBBM_DEBUG_CNTL` selectors 0x1b00 + i (SX, 0x1b entries), 0x1628 (CP, 32 reads), 0x1600 + i (MIU, 16
+  entries); the SQ, PA_SU, PC and RB debug pairs (`PA_SU_DEBUG_CNTL/DATA` 0x0c80/0x0c81, `PC_DEBUG_CNTL/DATA`
+  0x0c38/0x0c39, `RB_DEBUG_CNTL/DATA` 0x0f26/0x0f27, SQ debug registers 0x0d05 and 0x0dae-0x0dc1, `SQ_DEBUG_MISC_0/1`
+  0x2309/0x230a), a second copy of the SQ and RB debug registers at offset + 0x1000, and, only when hung, the instruction
+  store through 0x5000 + i. These are read-only and safe only with the GPU idle or hung.
 - Hang recovery: read and log `CP_SCRATCH_REG0..7`; optionally dump the register ranges in the Registers companion;
   `RBBM_SOFT_RESET` = 1, read it back, write 0; then power-cycle (suspend/resume) and run the full init again; resubmit the
-  jobs after the hanging one.
+  jobs after the hanging one. KGSL recovers the same way (soft reset then full start), using reset value 1 on A22x after the
+  first boot (Section 7, step 3).
 
 ## 16. Quirks and workarounds
 
@@ -854,13 +1137,21 @@ Enabled sources after init: RBBM RDERR; CP 0xcf800000; MH 0x7.
 | A20x | gl_FragCoord does not include the tile offset | Add PS C64 = tile origin |
 | A22x | Register `UNKNOWN_2010` | Write 0 after each draw |
 | A22x | Resolve | `CP_WAIT_FOR_IDLE` and `VGT_MAX_VTX_INDX` = 3 before the resolve draw; `VGT_VERTEX_REUSE_BLOCK_CNTL` = 0x28f during clears/resolves, 0x3b otherwise |
-| A225 | Shader base split differs | `CP_ME_INIT` dword 11 = 0x80000300 (kernel); Mesa still programs 0x80000180 with `CP_SET_SHADER_BASES` **(conflict unverified)** |
-| A225 | | `SQ_FLOW_CONTROL` = 0x18000000 at init |
-| A225 (MSM8960 v2) | Needs different microcode | Not supported |
+| A225 | Shader base split differs | `CP_ME_INIT` dword 11 = 0x80000300 (kernel: 1536-instruction store, pixel start 768). Mesa then sends `CP_SET_SHADER_BASES` 0x80000180 and `SQ_INST_STORE_MANAGMENT` 0x180 in every command buffer, which re-splits the store with the pixel start at 384. Both drivers work, which suggests that the packet replaces the ME_INIT split for later draws (KGSL itself re-sends `CP_SET_SHADER_BASES` at context switches); that the later packet wins is a hardware test |
+| A225 | Large instruction store | `SQ_FLOW_CONTROL` = 0x18000000 at init |
+| A225 (MSM8960 v2) | Needs different microcode | `a225p5_pm4.fw` (KGSL); not in linux-firmware, not supported by mainline |
+| A225 | PC cache only flushed by draws; many idles without draws hang | Dummy draw after 50 context switches without one (ContextSwitch companion) |
+| A20x, A220 | CP waits forever if a shader-space-reuse event is dropped | `CP_SET_SHADER_BASES` at every context switch (ContextSwitch companion) |
+| A20x | Stale translations in the VGT after a TLB flush; "target freeze" | Dummy `CP_DRAW_INDX_BIN` pair after a page-table switch; invalidate the TLB on every submission (KGSL calls the failure a target freeze; Section 9) |
+| A20x | GPU hang otherwise | `RBBM_CNTL` = 0x0000ffff (KGSL) |
+| All | Reading SQ boolean constants while the SQ is busy hangs the CP | `CP_WAIT_FOR_IDLE` before `CP_REG_TO_MEM` of them |
+| All | MMU fault when buffers are freed early | `CP_WAIT_FOR_IDLE` after the user IBs (KGSL) |
+| Z470 (A22x) | 1 KiB boundary check hangs the GPU | `MH_CLNT_INTF_CTRL_CONFIG1` = 0x00032f07 (A22x only; the register is absent on A20x per KGSL) |
+| All | `CP_INT_STATUS` may read 0 while the CP interrupt is pending | Re-read up to 10 times (Section 14) |
 | All | Legacy microcode without protected mode (PM4 word 1 = 0) | Do not enable protected mode |
 | All | Early Z with pixel kill | Clear `RB_DEPTHCONTROL.EARLY_Z_ENABLE` when the PS kills or alpha test is on |
 | All | Polygon offset | Scale factor x 2 (empirical) |
-| All | Explicit-LOD fetch with min = NEAREST and mag = LINEAR | The hardware switches between magnification and minification at LOD 0; GL wants 0.5 for this filter pair, so Mesa rewrites the LOD in the shader **(hardware rule inferred from the workaround)** |
+| All | Explicit-LOD fetch with min = NEAREST and mag = LINEAR | The hardware switches between magnification and minification at LOD 0; GL wants 0.5 for this filter pair, so Mesa rewrites the LOD in the shader. The LOD-0 switch point is inferred from Mesa's workaround; no source states it, and it is listed for a hardware test |
 | All | Draw count | At most 32766 vertices per draw in Mesa; split larger draws |
 | All | No MSAA, one render target; of the 3-component formats only 32_32_32_FLOAT can be a texture | Feature limits (as Mesa exposes them) |
 | A20x | Fast clear in the MSAA "lines" mode cannot clear only depth or only stencil of a 24/8 buffer | Use the normal clear for those cases |
@@ -880,7 +1171,9 @@ The Linux MSM DRM interface (shared with later Adreno; see [AdrenoCommandStream.
   interrupt (Section 10).
 - Protected mode is meant to stop user command buffers from writing privileged registers; Mesa's command buffers still use
   type-0 writes for the registers listed in Section 10, which therefore must stay writable. Context registers are written
-  through `CP_SET_CONSTANT`. The exact protected set is **unverified**.
+  through `CP_SET_CONSTANT`. Section 10 collects the evidence on the protected range; the exact boundary is a hardware test.
+- KGSL's interface (for reference only; not the Linux DRM ABI): per-context timestamps written by the CP to a shared
+  "memstore", optional per-process page tables, and kernel-side context switching (ContextSwitch companion).
 - User mode reads GPU state such as query results by asking the CP to copy registers to memory (`CP_REG_TO_MEM`, with
   ACCUMULATE for perf counters; Mesa uses `CP_SCRATCH_REG4` as a query base register).
 
@@ -890,11 +1183,14 @@ The Linux MSM DRM interface (shared with later Adreno; see [AdrenoCommandStream.
    flags); map the register range; get the IRQ and clocks.
 2. Load `*_pm4.fw` and `*_pfp.fw`; note whether PM4 word 1 is 0 (no protected mode).
 3. Allocate the page table (262080 + 32 bytes, contiguous, zeroed); implement map/unmap of 4 KiB pages and the invalidate.
+   For per-process address spaces, also implement the in-ring page-table switch of Section 9 (with the A20x VGT
+   workaround).
 4. Allocate and map the 32 KiB ring and the memptrs buffer.
 5. Implement the init sequence of Section 7 and the idle wait; check that `CP_ME_INIT` completes.
 6. Implement the interrupt handler (Section 14) and fence processing.
 7. Implement job submission (Section 10) and the hang check and recovery (Sections 6 and 15).
-8. Implement runtime suspend/resume (re-run init on resume).
+8. Implement runtime suspend/resume (re-run init on resume). Optionally, for GPU state that persists per process, add
+   the context save/restore of [AdrenoA2xx.ContextSwitch.md](AdrenoA2xx.ContextSwitch.md).
 9. User mode (or an in-kernel renderer): restore sequence, GMEM tiling, resolves, clears, the A20x draw workaround, shader
    assembly per [AdrenoA2xx.Isa.md](AdrenoA2xx.Isa.md), fetch-constant setup and shader fetch patching.
 10. Optional: A20x hardware binning; performance counters ([AdrenoA2xx.PerfCounters.md](AdrenoA2xx.PerfCounters.md)).
@@ -903,28 +1199,68 @@ The Linux MSM DRM interface (shared with later Adreno; see [AdrenoCommandStream.
 
 ## 19. Open gaps
 
-- Field meanings and reset values of many registers are not documented: `RBBM_CNTL`, `RBBM_DEBUG`,
-  `MH_CLNT_INTF_CTRL_CONFIG1`, `SQ_FLOW_CONTROL`, `TP0_CHICKEN`, `UNKNOWN_2010`, `A220_RB_LRZ_VSC_CONTROL`,
-  `MH_MMU_PAGE_FAULT`, `RBBM_PERIPHID1/2`, `RBBM_PATCH_RELEASE`. Register access types are inferred from driver use.
-- A205: no Linux support, no known firmware names; its chip ID patch level is not known.
-- Firmware header word 0 meaning; the exact split encoded in `CP_ME_INIT` dword 11 and `CP_SET_SHADER_BASES`; the
-  A225 kernel/Mesa disagreement on the shader base.
-- The 13-dword constant block (C0-C2) in the restore sequence and the 0x4b00d000/0x4b000000 words of the binning
-  memory-export constants.
-- The meaning of `relative_addr` on the export-32 instruction, the source of VS R2.x in the binning shader, and the exact
-  bin-data byte format.
-- The tiled surface address layout; the hardware rule for mip addresses beyond level 1.
-- Sizes of the boolean and loop constant windows and the semantics of `CP_SET_CONSTANT` with bit 31 set.
-- A22x visibility-stream hardware (`VSC_*`, `CP_SET_BIN*`, `CP_DRAW_INDX_2_BIN`), A22x hardware binning.
-- Semantics of many ALU opcodes that no driver emits (MUL_CONST_*, *_FF, *_CLAMP, KILL* vector forms, MAX4, DST, MOVA,
-  PRED_SET_CLR/RESTORE) and of LOOP_START/LOOP_END and the COND_EXEC_PRED_CLEAN variants.
-- Whether the second context-register bank (0x2400-0x27ff) is real; `MH_MMU_CONFIG` BEH_TRAN_FLT behaviour.
-- MSAA, compute (`CP_RUN_OPENCL`), and the A22x hardware fast-clear paths beyond what Mesa uses.
-- Which Qualcomm SoCs carry A200, A205 and A220 (the sources name only i.MX51/i.MX53 and MSM8960 v3).
-- The registers at 0x0580-0x0587 in the Linux dump lists; the trigger type of the GPU interrupt line.
-- The protected register set and the exact condition for T0_PACKET_IN_IB; bit 0 of a type-3 header.
-- The ALLOC size field for memory exports (Isa companion), and whether a 4-component fetch used for 3-component vertex data
-  can read past the end of the buffer.
-- Occlusion queries (`RB_SAMPLE_COUNT_CTL`, `CP_VIZ_QUERY`): no driver implements them.
-- Mesa tiles surfaces only behind a debug option, so the tiled layout has never been exercised by default.
-- Everything here comes from open-source drivers; nothing was checked on hardware for this document.
+Searched for every item below: Mesa and Linux (all A2xx files), msm-3.4 KGSL (driver, headers, board files), Xenia
+(Xenos registers, ISA, command processor, texture and memory-export code), the linux-firmware microcode files, and web
+searches for the AMD `yamato_registers.h` header and the Imageon/Z430 register documentation (nothing public found).
+
+Unknown in every source:
+
+- Field meanings of `RBBM_CNTL` beyond KGSL's one-line description, `RBBM_DEBUG` (0x00080000), the individual fields of
+  `MH_CLNT_INTF_CTRL_CONFIG1` (0x00032f07) and `SQ_FLOW_CONTROL` (0x18000000), `TP0_CHICKEN` (0 and 2 are the only values
+  used), `UNKNOWN_2010` (written 0 after A22x draws), `A220_RB_LRZ_VSC_CONTROL` (0x84 during A22x clears), the other bits of
+  `RBBM_PERIPHID1/2` and `RBBM_PATCH_RELEASE`, `RB_STENCILREFMASK` bits 31:24, `RB_SAMPLE_COUNT_CTL`, `SQ_INTERPOLATOR_CNTL.PARAM_SHADE`, the source of
+  `RBBM_INT_CNTL.DISPLAY_UPDATE`. Register access types and reset values are inferred from driver use. Settling these needs
+  the AMD register header or a register-by-register experiment (write, read back, observe rendering). A driver does not
+  need them: it writes the documented values (Sections 5 and 7) and never interprets the fields.
+- Which A20x model (A200, A203, A205) each Qualcomm SoC carries: the board files read the ID from the hardware at run time.
+  Read `RBBM_PERIPHID1/2` and `RBBM_PATCH_RELEASE` on each SoC.
+- The A22x binning path: the visibility-stream format, the meaning of `A220_VSC_*` and `VSC_PIPE*` fields, the payloads of
+  `CP_SET_BIN_DATA`, `CP_SET_BIN_MASK`/`SELECT` and `CP_DRAW_INDX_2_BIN` on A22x. No open driver uses it; the vendor user-mode
+  driver is closed. Capturing a vendor command stream on an A220/A225 would settle it.
+- Bit 0 (predicate) of type-3 headers: what predicate it tests on A2xx.
+- `CP_SET_CONSTANT` with bit 31 set (register-relative value); no implementation anywhere.
+- `CP_RUN_OPENCL`/`CP_EXEC_CL` (0x31) payload and the vendor OpenCL path.
+- MSAA beyond the fast-clear trick: resolve of multisampled GMEM to memory, `RB_COPY_CONTROL.COPY_SAMPLE_SELECT`, sample
+  positions; no driver exposes MSAA. Xenia documents Xenos MSAA, which was not checked against A2xx here.
+- Whether 0x2400-0x27ff is a second context-register bank or a read-only mirror, and what the dumped registers
+  0x0580-0x0587 are.
+- What the 24 dwords after the 32 loop constants (0x4928-0x493f, saved by KGSL) hold.
+- The meaning of the 0x4b00d000 (Z) and 0 (Y) words of Mesa's memory-export stream constant on A2xx, the exact packing of
+  the binning byte, and why the binning shader reads R2.x (the Xenos layout predicts different Y and Z values; Section 11).
+- Whether ALU bit 61 (`relative_addr`) means "absolute constants" (Mesa) or "a0-relative" (Xenia) on A2xx, outside the
+  binning export.
+- ALU dword 0 bit 7: Mesa names it `low_precision_16b_fp`, Xenia `abs_constants` (absolute value applied to constant
+  operands); Mesa never sets it.
+- Vertex fetch bit 62 and stride/offset units: Xenia's "mini fetch" and dword units disagree with Mesa's working use
+  (Section 11).
+
+Needs a hardware test (documented or derived expected behaviour, never run on A2xx for this document):
+
+- Protected register range: with protection on (dword 15 = 0x200001f2), write from an IB to a harmless register below
+  0x1f2 (for example `CP_RB_WPTR_DELAY` 0x1c6), to 0x200-0x3ff (`RBBM_PM_OVERRIDE1` 0x39c) and to 0x7c8-0x7ff; expected
+  per Section 10: a fault only for the first. Also check whether the protected write is dropped and which of
+  T0_PACKET_IN_IB and PROTECTED_MODE_ERROR is raised from the ring and from an IB.
+- `MH_MMU_CONFIG` behaviour 2 (BEH_TRAN_FLT) versus 1: access an address outside the VA range and an unmapped page in each
+  mode; expected: mode 2 raises MMU_PAGE_FAULT with `MH_MMU_PAGE_FAULT` as in Section 5 and completes the access through
+  the `TRAN_ERROR` area; mode 1 passes out-of-range addresses through untranslated.
+- MH state across `RBBM_SOFT_RESET` = 0xffffffff (KGSL programs the MH and MMU before the reset, Section 7 step 5a): read
+  the MH registers back after the reset; and whether the MPU bounds pre- or post-translation addresses (Section 9).
+- `MH_ARBITER_CONFIG` with and without IN_FLIGHT_LIMIT_ENABLE (0x07c8e590 mainline, 0x07c86590 KGSL): both should work;
+  compare throughput.
+- Xenos-derived facts to confirm on A2xx: the tiled address formula (render tiled with `RB_COPY_DEST_INFO.LINEAR` = 0, read
+  back, compare with Section 9); mip addresses beyond level 1 and the packed mip tail (`SQ_TEX_5` bit 11); the param-input
+  sign bits (draw back-facing triangles, points and lines and export the param register); the occlusion sample-count
+  record written by `CP_EVENT_WRITE_ZPD` with `RB_SAMPLE_COUNT_ADDR`; the ALU and CF semantics listed in the Isa companion
+  (each from Xenia; run each opcode on known inputs and compare); `SQ_PROGRAM_CNTL` register counts (Mesa's 0x80 "no
+  registers" against Xenia's count-minus-1 reading) and `SQ_VS_CONST/SQ_PS_CONST` SIZE as count or count minus 1.
+- Vertex fetch of a 4-component format for 3-component data at the very end of a buffer whose next page is unmapped:
+  expected either zeros (Xenia's emulation) or an MMU fault.
+- The LOD-0 magnification/minification switch behind Mesa's NEAREST/LINEAR explicit-LOD workaround.
+- A225 shader-store split: after `CP_ME_INIT` dword 11 = 0x80000300, send `CP_SET_SHADER_BASES` 0x80000180 and load a
+  pixel shader at 384; expected: it runs (the later packet sets the split).
+- A203 and A205 with the A200 code path (KGSL treats them identically).
+- `CP_LOAD_CONSTANT_CONTEXT` shadowing on the linux-firmware microcode (ContextSwitch companion): set up shadowing, write
+  constants with `CP_SET_CONSTANT`, check the memory image.
+- Omitting the C0-C2 constant block of the restore sequence (expected harmless unless a shader uses absolute constants).
+- Everything else in this document: it comes from source code (Mesa, Linux, KGSL, Xenia), not from tests run for this
+  document. QEMU has no A2xx model, so all of it needs an i.MX51/i.MX53 or a Qualcomm board with an A2xx.

@@ -4,7 +4,7 @@ This document describes the ninth generation of the AMD graphics core ("GC 9.x",
 the discrete Vega 10, Vega 12 and Vega 20 chips, the Raven family of APUs (Raven, Picasso, Raven2 and its derivatives), the Renoir
 family of APUs (Renoir, Cezanne / Green Sardine, Lucienne), and the compute-only accelerators Arcturus (Instinct MI100) and
 Aldebaran (Instinct MI200). GC 9.4.3 and later (Aqua Vanjaram, Instinct MI300) shares the instruction set level but not the
-partitioned multi-die organisation; it is only summarised here.
+partitioned multi-die organisation; its partitioning, per-XCC access and doorbells are summarised in section 1.5.
 
 GFX9 is the first generation built on the SOC15 register layout (each IP block has its own base address table), the first with the
 two-hub virtual memory system (GFXHUB in the graphics core, MMHUB for everything else), the first with four-level page tables and
@@ -28,7 +28,7 @@ The parts shared with other amdgpu-era chips are in their own documents and are 
 - [VolcanicIslandsPolaris.md](VolcanicIslandsPolaris.md) (GFX8, the predecessor) and [Navi1x.md](Navi1x.md) (GFX10, the successor)
   for comparison.
 
-Long lists are in four companion files generated from the reference headers:
+Long lists are in six companion files generated from the reference headers:
 
 - [Vega.Registers.md](Vega.Registers.md): the 1652 graphics-core registers of GFX9 that user-mode drivers know (privileged, config,
   SH, context and user-config ranges), every bit field and enumerated value, plus the registers that GC 9.4.3 changes.
@@ -38,6 +38,9 @@ Long lists are in four companion files generated from the reference headers:
   clear-state context register defaults.
 - [Vega.Structures.md](Vega.Structures.md): the compute queue descriptor (`v9_mqd`, 512 dwords) and its allocation wrapper, the SDMA queue
   descriptor, and the constant-engine / draw-engine preemption state and metadata layouts.
+- [Vega.SwizzleEquations.md](Vega.SwizzleEquations.md): the data swizzle equations of every swizzle mode and the DCC, HTILE and CMASK
+  metadata equations, per chip configuration (11.6, 11.7).
+- [Vega.Ras.md](Vega.Ras.md): the GFX, UTC and MMHUB EDC counter registers and fields of Vega 20, Arcturus and Aldebaran (15.8).
 
 ## 1. Scope and identification
 
@@ -96,13 +99,13 @@ the IP versions and base addresses are fixed per chip. Renoir and Green Sardine 
 |---|---|---|---|---|---|---|---|---|
 | GC | 9.0.1 | 9.2.1 | 9.4.0 | 9.1.0 | 9.2.2 | 9.3.0 | 9.4.1 | 9.4.2 |
 | SDMA | 4.0.0 x2 | 4.0.1 x2 | 4.2.0 x2 | 4.1.0 x1 | 4.1.1 x1 | 4.1.2 x1 | 4.2.2 x8 | 4.4.0 x5 |
-| MMHUB | 9.0.0 | 9.3.0 | 9.4.0 | 9.1.0 | 9.2.0 | (discovery) | 9.4.1 | 9.4.2 |
-| ATHUB | 9.0.0 | 9.3.0 | 9.4.0 | 9.1.0 | 9.2.0 | (discovery) | 9.4.1 | 9.4.2 |
-| OSSSYS (IH) | 4.0.0 | 4.0.1 | 4.2.0 | 4.1.0 | 4.1.1 | 4.3.0 (unverified) | 4.2.1 | 4.4.0 |
-| HDP | 4.0.0 | 4.0.1 | 4.2.0 | 4.1.0 | 4.1.1 | (discovery) | 4.2.1 | 4.4.0 |
-| NBIO | 6.1.0 | 6.2.0 | 7.4.0 | 7.0.0 | 7.0.1 | 7.0.x (unverified) | 7.4.1 | 7.4.4 |
-| DF | 2.1.0 | 2.5.0 | 3.6.0 | 2.1.0 | 2.1.1 | (discovery) | 3.6.1 | 3.6.2 |
-| UMC | 6.0.0 x4 | 6.1.0 x4 | 6.1.1 x8 | 7.0.0 x2 | 7.5.0 x2 | (discovery) | 6.1.2 x8 | 6.7.0 x4 |
+| MMHUB | 9.0.0 | 9.3.0 | 9.4.0 | 9.1.0 | 9.2.0 | 1.5.0 (derived) | 9.4.1 | 9.4.2 |
+| ATHUB | 9.0.0 | 9.3.0 | 9.4.0 | 9.1.0 | 9.2.0 | 1.5.0 (derived) | 9.4.1 | 9.4.2 |
+| OSSSYS (IH) | 4.0.0 | 4.0.1 | 4.2.0 | 4.1.0 | 4.1.1 | 4.3.0 (derived) | 4.2.1 | 4.4.0 |
+| HDP | 4.0.0 | 4.0.1 | 4.2.0 | 4.1.0 | 4.1.1 | 4.1.2 (derived) | 4.2.1 | 4.4.0 |
+| NBIO | 6.1.0 | 6.2.0 | 7.4.0 | 7.0.0 | 7.0.1 | 2.5.0 (derived) | 7.4.1 | 7.4.4 |
+| DF | 2.1.0 | 2.5.0 | 3.6.0 | 2.1.0 | 2.1.1 | (discovery; a DF 1.7-driver version) | 3.6.1 | 3.6.2 |
+| UMC | 6.0.0 x4 | 6.1.0 x4 | 6.1.1 x8 | 7.0.0 x2 | 7.5.0 x2 | (discovery; no UMC driver) | 6.1.2 x8 | 6.7.0 x4 |
 | MP0 (PSP) | 9.0.0 | 9.0.0 | 11.0.2 | 10.0.0 | 10.0.1 | 12.0.0 / 12.0.1 | 11.0.4 | 13.0.2 |
 | MP1 (SMU) | 9.0.0 | 9.0.0 | 11.0.2 | 10.0.0 | 10.0.1 | 12.0.0 / 12.0.1 | 11.0.2 | 13.0.2 |
 | THM / SMUIO | 9.0.0 / 9.0.0 | 9.0.0 / 9.0.1 | 11.0.2 / 11.0.2 | 10.0.0 / 10.0.0 | 10.1.0 / 10.0.1 | (discovery) | 11.0.3 / 11.0.3 | 13.0.2 / 13.0.2 |
@@ -112,6 +115,26 @@ the IP versions and base addresses are fixed per chip. Renoir and Green Sardine 
 
 Raven-family APUs have one SDMA engine; Vega 10/12/20 have two. Arcturus has eight SDMA engines (two in the first register segment,
 six in a second segment). Aldebaran has five per die.
+
+The IP discovery images that linux-firmware ships for Vega 10, Vega 12, Vega 20, Raven, Picasso, Raven2, Arcturus and Aldebaran
+(`amdgpu/<chip>_ip_discovery.bin`, parsed with the layout of Linux `include/discovery.h`: binary signature 0x28211407, IP table
+signature 0x53445049 "IPDS", per-die lists of 8-byte IP entries {hardware ID u16, instance u8, base-address count u8, major, minor,
+revision, harvest nibble} each followed by its 32-bit segment bases) list exactly the versions of this table for GC, SDMA, MMHUB,
+ATHUB, OSSSYS, HDP, NBIF, DF, MP0, MP1, SMUIO, THM, UMC (Vega 20, Arcturus, Aldebaran), the display (DCI 12.x, DMU 1.0.x) and video
+(UVD/VCE; VCN appears under the UVD hardware ID). The Vega 10, Vega 12, Raven and Picasso images carry no UMC entry and no image
+carries an ISP entry; the UMC versions there and ISP 2.0 come from the driver's fixed per-chip tables. Picasso's image is identical
+in versions to Raven's.
+
+Renoir and Green Sardine have no discovery image in linux-firmware, so the "derived" versions above come from the driver's
+per-version dispatch lists, by elimination (Linux `amdgpu_discovery.c`, `gmc_v9_0.c`, `nbio_v7_0.c`, `soc15.c`, `amdgpu_ucode.c`):
+NBIO 2.5.0 is the only NBIO version handled by the NBIO 7.0 code that no other chip uses, and the NBIO 7.0 init clears bit 23 of the
+`RCC_DEV0_EPF6_STRAP4` strap only for it; OSSSYS 4.3.0 is the only Vega 10 IH-driver version without another owner; HDP 4.1.2 and
+SDMA 4.1.2 likewise (the SDMA firmware names for 4.1.2 are `renoir_sdma` / `green_sardine_sdma`); MMHUB 1.5.0 is the version the
+GMC 9 code gives the Renoir MMHUB client-ID table (MMHUB 2.4.0, which shares that table, also appears in the GFX10 GMC and belongs to
+a GFX10 APU); ATHUB 1.5.0 is the version the ATHUB 1.0 clock-gating code lists beside Raven's. The DF version is one of those the DF
+1.7 code accepts (2.1.0, 2.1.1, 2.5.0, 3.5.1, 3.5.2), exactly which is not determinable from the driver; no UMC 6/7 RAS code runs on
+Renoir. A driver does not need either value: every DF version the table may hold selects the same DF 1.7 programming, and Renoir
+has no UMC programming at all. The Renoir segment bases are in 4.2.
 
 ### 1.4 What differs between the chips
 
@@ -133,9 +156,62 @@ CU counts here are typical product values; a driver reads the active CU masks (1
   (MFMA) instructions, 8 SDMA engines, two MMHUB instances (MMHUB0 and MMHUB1), VCN 2.5 x2, XGMI up to 8 nodes, KFD VMIDs start at 3.
 - **Aldebaran** (GC 9.4.2): compute only, two graphics dies per package (each a separate PCI function), typically 110 CUs per die, wave
   "fault cleaner" shader, watchdog, power-brake sequence, packed FP32, 48-bit DMA mask, XGMI up to 16 nodes, KFD VMIDs start at 3.
-- **GC 9.4.3 and later** (MI300): several XCDs (accelerated compute dies) and AIDs (active interposer dies), each XCD with its own copy
-  of the GC registers, compute partitions and memory partitions. Its register map differs (see Vega.Registers.md, last part); it is out
-  of scope except where noted (unverified throughout).
+- **GC 9.4.3, 9.4.4 and 9.5.0** (MI300 family): several XCDs (accelerated compute dies, one GC instance "XCC" each) on AIDs (active
+  interposer dies), each XCC with its own copy of the GC registers, compute partitions and memory partitions. Its register map differs
+  (see Vega.Registers.md, last part); section 1.5 covers partitioning, per-XCC register access and the doorbell layout, and
+  [Vega.Mi300.md](Vega.Mi300.md) the bring-up (per-XCC RLC/KIQ/MEC, GFXHUB 1.2, MMHUB 1.8, SDMA 4.4.2, the IH, the NBIO 7.9 doorbell
+  routing, memory ranges and MTYPE rules), with its registers in [Vega.Mi300Registers.md](Vega.Mi300Registers.md). The rest of this
+  document describes GC 9.0-9.4.2 only.
+
+### 1.5 GC 9.4.3 / 9.4.4 / 9.5.0 (MI300 family): XCCs, AIDs and partitions
+
+Source: Linux `aqua_vanjaram.c`, `amdgpu_xcp.c`, `gfx_v9_4_3.c`, `nbio_v7_9.c`, `amdgpu_doorbell.h`, the `gc_9_4_3` and `nbio_7_9`
+register headers.
+
+- **Instances.** The IP discovery table lists one GC instance per XCC, one SDMA instance per engine, one VCN/JPEG instance per AID,
+  and per-AID NBIO, MMHUB and SMUIO instances. The driver builds masks of the present XCCs (`xcc_mask`), SDMA engines and VCNs and
+  numbers them logically from 0 in mask order (lowest set bit first); a register access to "XCC n" goes to the physical instance at
+  the n-th set bit (`GET_INST`), using that instance's segment bases from the discovery table. Every per-queue, per-SE and per-VMID
+  register is therefore programmed once per XCC.
+- **AIDs.** Four SDMA engines per AID: the SDMA mask is walked in groups of 4 bits; AID 0 is always present, and AID i (i >= 1) is
+  present when its group is 0xF, 0x3 or 0xC. One VCN and one JPEG instance per AID; harvest information is not used, instances are
+  addressed by logical ID. NBIO init writes `XCC_DOORBELL_FENCE` (NBIO 7.9) = 0xFF & ~xcc_mask on AID 0, sets its SHUB_SLV_MODE bit
+  on every other AID, writes `BIFC_GFX_INT_MONITOR_MASK` = 0x7FF, and (bare metal) clears BACO_EN and BACO_DUMMY_EN in each AID's
+  `BIF_BX0_BACO_CNTL`. The MMIO remap hole is at byte 0x1A000 (pages of 4 KiB; otherwise the HDP flush register is used).
+- **Compute partitions (XCP).** The XCCs are split into equal groups: SPX = 1 partition of all XCCs, DPX = 2, TPX = 3, QPX = 4, CPX =
+  one per XCC (driver enum 0 to 4). The current mode: `BIF_BX_PF0_PARTITION_COMPUTE_STATUS` (NBIO 0x0163) PARTITION_MODE bits 7:4,
+  which holds that enum value; the driver also derives it from `CP_HYP_XCP_CTL` (GC 0x5828) NUM_XCC_IN_XCP bits 6:3 of XCC 0 (XCCs
+  per partition; 1 means CPX) and warns if the two differ. Supported modes: `BIF_BX_PF0_PARTITION_COMPUTE_CAP` bits 0-4 (SPX, DPX,
+  TPX, QPX, CPX support), CPX_AVAILABILITY bits 17:10. A mode is valid only if the memory mode is compatible and SPX: any XCC count;
+  DPX: XCC count divisible by 4; TPX: divisible by 3; QPX: at least 2 XCCs per partition; CPX: more than one XCC.
+- **Switching** is done by the PSP when a PSP is present; otherwise each XCC i is written `CP_HYP_XCP_CTL` = NUM_XCC_IN_XCP (bits
+  6:3) = XCCs per partition, VIRTUAL_XCC_ID (bits 2:0) = i mod XCCs per partition. The PSP request is a ring command (FirmwarePspSmu.md
+  6.4) with command ID `GFX_CMD_ID_SRIOV_SPATIAL_PART` = 0x27 and a 4-dword body {mode, override_ips, override_xcds_avail,
+  override_this_aid}: mode = the number of partitions (XCC count / XCCs per partition); the driver leaves the three override words 0
+  (the command buffer is cleared before use). A VF never sends it (the host owns partitioning). Source: Linux `psp_gfx_if.h`,
+  `amdgpu_psp.c` (`psp_spatial_partition`), `gfx_v9_4_3.c`.
+  Each partition gets ceil(SDMA engines / partitions) SDMA engines and ceil(VCNs / partitions) VCNs (VCNs shared when there are more
+  partitions than VCNs). "Auto" picks SPX for 1 memory partition, CPX when memory partitions = XCCs, CPX (TPX on APUs) when memory
+  partitions = XCCs / 2, DPX for 2 memory partitions on a discrete part.
+- **Memory partitions (NPS).** `BIF_BX_PF0_PARTITION_MEM_STATUS` (0x0164): NPS_MODE bits 11:4 one-hot (bit 0 of the field = NPS1, bit
+  1 = NPS2, bit 3 = NPS4, ...; mode = position of the lowest set bit + 1), CHANGE_STATUE bits 3:0 (0x8 = a mode switch was requested
+  and needs a reset). `BIF_BX_PF0_PARTITION_MEM_CAP` (0x0162): NPS1 bit 0, NPS2 bit 1, NPS3 bit 2, NPS4 bit 3, NPS6 bit 5, NPS8 bit
+  7. Compatible compute modes: SPX with NPS1; DPX with NPS1/NPS2; TPX with NPS1/NPS4; QPX and CPX with NPS1/NPS4 (and NPS2 on GC
+  9.5.0). A partition's memory range = (first XCC / XCCs per partition) / partitions per memory range, except on the APU in native
+  mode, where it is taken from the ACPI NUMA information of the first XCC.
+- **Interrupts.** An IH node ID maps to logical XCC = (number of present XCCs among physical XCCs 0..node/2) - 1.
+- **Doorbells (layout 1, 64-bit units).** KIQ 0x000, HIQ 0x001, DIQ 0x002, MEC rings 0x008-0x00F, user queues 0x010-0x01F; this block
+  of 0x20 repeats per XCC (XCC n adds n x 0x20). SDMA engines from 0x100, each owning 10 (a range of 20 dwords), up to 0x19F; IH
+  0x1A0; VCN 0x1B0-0x1E8; maximum assignment 0x1E8.
+- **GPU clock** (GC 9.4.3): write `RLC_CAPTURE_GPU_CLOCK_COUNT` = 1 on XCC 0, then read `RLC_GPU_CLOCK_COUNT_LSB`/`MSB` there.
+- **Golden settings** (GC 9.4.3, bare metal only; a VF skips them): there is no golden table. On every XCC the driver writes
+  `GB_ADDR_CONFIG` (GC index 0x063E) = 0x2A114042 and sets `TCP_UTCL1_CNTL2` (0x12B6) SPARE (bits 7:0) = 1, keeping the other fields.
+  The same `GB_ADDR_CONFIG` value is used as the configuration (no register read).
+- **Register offsets inside packets** (WRITE_DATA, WAIT_REG_MEM and the like emitted on an XCC's own rings): the CP of each XCC sees
+  its own GC registers at the XCC-local offset, so a register whose offset, masked to its low 16 bits, falls in 0x2000-0x33FF or
+  0xA000-0xFFFF (the two GC apertures) is emitted as that low-16-bit value; any other register keeps its full offset.
+- **Cleaner shader / fault cleaner**: the Aldebaran fault-cleaner dispatch of 15.4 is also run on each XCC of GC 9.4.3, 9.4.4 and
+  9.5.0, with their own dispatch register table.
 
 ## 2. Sources
 
@@ -173,6 +249,32 @@ Mesa (commit 3a97c26), `src/amd/`:
 - `common/ac_cmdbuf.c`: graphics and compute preamble state.
 - `registers/gfx9.json`, `registers/gfx940.json`: the register database (source of Vega.Registers.md).
 - `gallium/drivers/radeonsi/gfx/si_state_shaders.cpp`: merged-stage shader registers.
+- `common/ac_nir_surface.c`: shader-side metadata address assembly; `common/amdgpu_devices.c`: recorded register values of real
+  boards (used for the Vega 20 and Renoir `GB_ADDR_CONFIG` in Vega.SwizzleEquations.md).
+
+Added when the open gaps were closed (Linux paths as above):
+
+- MI300 family: `amdgpu/aqua_vanjaram.c`, `amdgpu/amdgpu_xcp.c`, `amdgpu/gfx_v9_4_3.c`, `amdgpu/nbio_v7_9.c`, `amdgpu/amdgpu_doorbell.h`
+  (layout 1), `include/asic_reg/nbio/nbio_7_9_*.h`.
+- MI300 bring-up (Vega.Mi300.md, which lists them in full): `amdgpu/gfxhub_v1_2.c`, `amdgpu/mmhub_v1_8.c`, `amdgpu/sdma_v4_4_2.c`,
+  `amdgpu/vega20_ih.c`, `amdgpu/amdgpu_gfx.c`, `amdgpu/amdgpu_gmc.c`, `amdgpu/amdgpu_vm.c`, `amdgpu/amdgpu_vm_cpu.c`,
+  `amdgpu/amdgpu_vm_sdma.c`, `amdgpu/amdgpu_irq.c`/`.h`, `amdkfd/kfd_svm.c`, `amdkfd/kfd_device.c`, `amdkfd/kfd_priv.h`,
+  `pm/swsmu/smu13/smu_v13_0_6_ppt.c`, `include/discovery.h`, and the register headers `gc/gc_9_4_3_*.h`, `mmhub/mmhub_1_8_0_*.h`,
+  `sdma/sdma_4_4_2_*.h`, `oss/osssys_4_4_2_*.h`; the register table Vega.Mi300Registers.md is generated from these headers.
+- Renoir: `include/renoir_ip_offset.h`; `amdgpu/nbio_v7_0.c`, `amdgpu/amdgpu_ucode.c` for the derived IP versions.
+- SR-IOV: `amdgpu/amdgpu_virt.c`/`.h` (RLCG protocol), `amdgpu/mmsch_v1_0.h`, `amdgpu/amdgpu_psp.c`/`.h`, `amdgpu/psp_gfx_if.h`
+  (PROG_REG), `amdgpu/amdgpu_reg_access.c`.
+- SR-IOV KFD writes: `amdgpu/amdgpu_amdkfd_gfx_v9.c`. MI300 partition switch: `amdgpu/psp_gfx_if.h` (`GFX_CMD_ID_SRIOV_SPATIAL_PART`).
+- RAS: `amdgpu/amdgpu_xgmi.c`, `include/asic_reg/xgmi/xgmi_4_0_0_*.h`, `include/asic_reg/wafl/wafl2_4_0_0_smn.h`, `amdgpu/amdgpu_umc.c`/`.h`, `include/asic_reg/umc/umc_6_1_*.h`,
+  `umc_6_7_0_*.h`, `include/asic_reg/rsmu/rsmu_0_0_2_*.h`, `include/asic_reg/nbio/nbio_7_4_0_smn.h`,
+  `pm/swsmu/inc/pmfw_if/smu13_driver_if_aldebaran.h`, `amdgpu/gfx_v9_4_2_cleaner_shader.asm`.
+- GFXOFF: `pm/powerplay/inc/vega10_ppsmc.h`, `vega12_ppsmc.h`, `vega20_ppsmc.h`, `smu11_driver_if.h`,
+  `pm/swsmu/inc/pmfw_if/aldebaran_ppsmc.h`.
+- linux-firmware `amdgpu/<chip>_ip_discovery.bin` for Vega 10, Vega 12, Vega 20, Raven, Picasso, Raven2, Arcturus and Aldebaran: the
+  IP discovery images, parsed with a script that reads only the table headers and IP entries (never executed or loaded); used to
+  confirm the IP versions and segment bases of 1.3 and 4.2.
+- LLVM `llvm-mc` (disassembler, GFX9/GFX90A targets) run on the shader dword arrays of `gfx_v9_0.c` and `gfx_v9_4_2.c` to describe
+  the EDC shaders in 15.8.
 
 ## 3. Hardware overview
 
@@ -197,7 +299,8 @@ Mesa (commit 3a97c26), `src/amd/`:
 ```
 
 - **Graphics core (GC)**: command processor with a graphics pipe (prefetch parser PFP, micro engine ME, constant engine CE) and two
-  compute micro engines (MEC1 with 4 pipes x 8 queues, MEC2 with 4 pipes x 8 queues; MEC2 is not used by the kernel on most parts), the
+  compute micro engines (MEC1 with 4 pipes x 8 queues, MEC2 with 4 pipes x 8 queues; the kernel puts its compute rings on MEC1 and
+  only the KIQ on MEC2, see 10.1), the
   RLC (run-list controller, which does power gating, save/restore and safe mode), shader engines with compute units (wave64, 4 SIMD16
   per CU, 64 KiB LDS per CU, scalar cache), render backends (RB) and the L2 cache (TCC). Arcturus and Aldebaran have no graphics pipe.
 - **GFXHUB**: the GC's translation unit (UTCL2), 16 VMIDs, 18 invalidation engines. Programmed through GC registers.
@@ -242,7 +345,7 @@ Base addresses for the chips in this document (dword units; the same values are 
 | OSSSYS | 0x10A0 | |
 | NBIO | 0x0000, 0x0014, 0x0D20, 0x10400 | |
 | MP0 | 0x16000 | |
-| MP1 | 0x16200 | Vega 20: 0x16000 |
+| MP1 | 0x16000 | all chips (see the note below) |
 | SMUIO | 0x16800 | |
 | PWR | 0x16A00 | |
 | THM | 0x16600 | |
@@ -255,7 +358,43 @@ Arcturus (`arct_ip_offset.h`) keeps the first-segment bases above for GC, ATHUB,
 0x12520; the GC 9.4.1 and OSSSYS 4.2 register headers only use the segments shared with Vega 20); UMC is at 0x132C0, 0x14000, 0x425800.
 
 Arcturus and Aldebaran have their own fixed base tables (`arct_ip_offset.h`, `aldebaran_ip_offset.h`); the driver reads their
-discovery table only to publish it in sysfs. Renoir and Green Sardine take their bases from the discovery table.
+discovery table only to publish it in sysfs. Renoir and Green Sardine take their bases from the discovery table; the bases the
+discovery table is expected to hold are those of Linux `include/renoir_ip_offset.h` (dword units, instance 0 unless stated):
+
+| Block | Segment bases |
+|---|---|
+| GC | 0x2000, 0xA000, 0x02402C00 |
+| SDMA0 | 0x1260, 0x0240A800 |
+| MMHUB | 0x1A000, 0x02408800 |
+| ATHUB | 0x0C20, 0x02408C00 |
+| HDP | 0x0F20, 0x0240A400 |
+| OSSSYS | 0x10A0, 0x0240A000 |
+| NBIF0 | 0x0000, 0x0014, 0x0D20, 0x10400, 0x0241B000 |
+| MP0 | 0x16000, 0x0243FC00, 0xDC0000, 0xE00000, 0xE40000 |
+| MP1 | 0x16000, 0x02400400, 0xE80000, 0xEC0000, 0xF00000 |
+| SMUIO | 0x16800, 0x16A00, 0x02401000, 0x00440000 |
+| THM | 0x16600, 0x02400C00 |
+| CLK | 0x16C00, 0x16E00, 0x17000, 0x17E00 |
+| FUSE | 0x17400, 0x02401400 |
+| DF | 0x7000, 0x0240B800 |
+| UMC | 0x14000, 0x02425800 (instance 1: 0x54000, 0x02425C00) |
+| UVD (VCN 2.2) | 0x7800, 0x7E00, 0x02403000 |
+| DMU (DCN 2.1) | 0x0012, 0x00C0, 0x34C0, 0x9000, 0x02403C00 |
+| DIO | 0x02404000 |
+| ACP | 0x02403800, 0x00480000 |
+| HDA | 0x02404800, 0x004C0000 |
+| ISP | 0x18000, 0x0240B000 |
+| IOHC0 | 0x10000, 0x02406000, 0x04EC0000 |
+| PCIE0 | 0x02411800, 0x04440000 |
+| USB0 | 0x0242A800, 0x05B00000 |
+
+The segment-0 bases of GC, SDMA0, MMHUB, ATHUB, HDP, OSSSYS, NBIO, MP0, MP1, SMUIO, THM, DF and UVD equal Raven's (and Raven's
+discovery image lists the same values).
+
+MP1 note: the base structure the driver uses (`MP1_BASE` in `vega10_ip_offset.h`, also used for Raven) holds 0x16000, and the Vega 10,
+Vega 12, Vega 20 and Raven discovery images list MP1 at 0x16000; the per-segment `MP1_BASE__INST0_SEG0` constant in the same header
+(and in `renoir_ip_offset.h`) says 0x16200. The SMU mailbox registers are therefore at MP1 0x16000 + their index (an earlier edition
+of this table gave 0x16200 for Vega 10/12/Raven, which matches only that constant).
 
 Aldebaran base table (dword units), from `aldebaran_reg_init.c` / `aldebaran_ip_offset.h`:
 
@@ -313,7 +452,7 @@ Vega 20, Arcturus, Aldebaran:
 | 0x100, 0x10A, 0x114, 0x11E, 0x128, 0x132, 0x13C, 0x146 | SDMA engines 0-7 (each owns 10 indices) |
 | 0x178 | IH (ring 0; rings 1, 2 and the retry CAM follow) |
 | 0x188-0x18F | VCN / UVD (0x188-0x18B) and VCE (0x18C-0x18F) ring pairs |
-| 0x190 / 0x197 / 0x1D0 | second-XCC KIQ / MEC, second-AID SDMA (GC 9.4.3) |
+| 0x190 / 0x197 / 0x1D0 | entries named for a second XCC's KIQ / MEC rings and a second AID's SDMA (0x1D0-0x1F7); GC 9.4.3 itself uses doorbell layout 1 (1.5) |
 
 The maximum assignment is 0x1F7. The SDMA doorbell range size is 20 dwords per engine.
 
@@ -506,7 +645,27 @@ Under SR-IOV with exclusive access, writes to a group of GC registers must go th
 plain MMIO; on bare metal the same writes are plain MMIO. The GFX9 bring-up routes these writes through that path: CP_ME_CNTL,
 CP_MEC_CNTL, SH_MEM_CONFIG, SH_MEM_BASES, GRBM_CNTL, every CP_HQD_* / CP_MQD_* register written during KIQ setup (10.6),
 RLC_CP_SCHEDULERS, and RLC_CSIB_ADDR_LO/HI/LENGTH. GRBM_GFX_CNTL and GRBM_GFX_INDEX writes are shadowed in SCRATCH_REG2 and
-SCRATCH_REG3. Which registers a hypervisor actually traps is host policy (unverified).
+SCRATCH_REG3.
+
+The full list of GC registers the GFX9 VF writes through the RLCG path (Linux `gfx_v9_0.c`, `gfxhub_v1_0.c`,
+`amdgpu_amdkfd_gfx_v9.c` for the KFD queue, SH_MEM and TCP_WATCH writes, `soc15_common.h` `*_RLC` macros): CP_ME_CNTL, CP_MEC_CNTL, CP_MQD_BASE_ADDR/_HI, CP_MQD_CONTROL, every CP_HQD_* written during queue setup or teardown
+(including CP_HQD_DEQUEUE_REQUEST, CP_HQD_ACTIVE, CP_HQD_PQ_DOORBELL_CONTROL, CP_HQD_PQ_RPTR/WPTR and the EOP/IB registers),
+RLC_CP_SCHEDULERS, RLC_CSIB_ADDR_LO/HI and RLC_CSIB_LENGTH, SH_MEM_CONFIG and SH_MEM_BASES, SQ_IND_INDEX, TCP_WATCH0-3_ADDR_H/L and
+_CNTL, GRBM_GFX_INDEX, GRBM_GFX_CNTL and GRBM_CNTL, the GFXHUB aperture and L2 registers MC_VM_AGP_BASE/BOT/TOP,
+MC_VM_SYSTEM_APERTURE_LOW_ADDR, MC_VM_MX_L1_TLB_CNTL and VM_L2_CNTL to VM_L2_CNTL4, and the four golden-table registers of 6.5.
+
+Protocol (`amdgpu_virt_rlcg_reg_rw`): the guest writes the value to SCRATCH_REG0, then the register's dword offset ORed with a flag
+in bits 31:28 to SCRATCH_REG1 (0x8 = the legacy GC write path used on GFX9, 0x0 = write, 0x1 = read, 0x2 = MMHUB write on later
+parts), then writes 1 to RLC_SPARE_INT to interrupt the RLC. It polls SCRATCH_REG1 until bits 19:0 are cleared (up to 50000 polls
+10 microseconds apart). If bits 27:24 are set the RLC refused the access: 0x4 in bits 27:24 (0x4000000) = the VF is gated
+(VFGATE disabled), 0x2 (0x2000000) = wrong operation type, 0x1 (0x1000000) = register not in the allowed range. For a read the
+value is then taken from SCRATCH_REG0. GRBM_GFX_CNTL and GRBM_GFX_INDEX never go through SCRATCH_REG0/1: their value is written to
+SCRATCH_REG2 / SCRATCH_REG3, and on the legacy GFX9 path also written directly to the register. The GFX9 path is used only for
+writes (reads stay plain MMIO) made while the VF has full access, on registers the driver flags as "RLC"; the debugfs register writer
+additionally routes GRBM_GFX_INDEX and SQ_IND_INDEX through it (the GFX9 "RLCG access range" list holds exactly these two). The driver
+decodes the error bits of SCRATCH_REG1 only when the host has reported indirect GC or MMHUB register access in its capabilities; in
+every other case it treats a non-zero error field like a timeout. Which register ranges the RLC firmware itself accepts is decided by
+that firmware and the host (see 19, hardware tests).
 
 ### 6.3 RLC safe mode
 
@@ -528,9 +687,15 @@ Calls nest: count them and send the enter/exit messages only at the outermost le
 - `GB_ADDR_CONFIG` and `DB_DEBUG2` are returned from cached values, not read live.
 - The GFXHUB `VM_L2_PROTECTION_FAULT_STATUS` and the invalidation request register need a dummy read of the same register before the
   real read/after the write on GC below 9.4.2 (9.6, 9.7): the UTCL2 can return stale data otherwise.
-- The GPU clock counter: write 1 to `RLC_CAPTURE_GPU_CLOCK_COUNT`, then read LSB and MSB. On Vega 10 under SR-IOV the clock is read
-  through the KIQ (a COPY_DATA with source "GPU clock count", 10.7). On Raven/Renoir APUs with GFXOFF enabled, GFXOFF is disabled around
-  the read (unverified for the exact registers used; some parts read the SMUIO `GOLDEN_TSC` counter instead).
+- The GPU clock counter (`gfx_v9_0_get_gpu_clock_counter`, `gfx_v9_4_3.c`):
+  - GC 9.3.0 (Renoir) reads the SMUIO always-on counter instead, at 100 MHz: `GOLDEN_TSC_COUNT_UPPER` (SMUIO segment 1, index 0x25)
+    then `GOLDEN_TSC_COUNT_LOWER` (index 0x26) then UPPER again; if the two UPPER reads differ, LOWER is read once more and the
+    second UPPER value is used. No GFXOFF handling is needed because the counter is outside GC.
+  - All other GC 9 parts: disallow GFXOFF (the SMU leaves GC powered while the count is taken), take the GPU clock lock, write 1 to
+    `RLC_CAPTURE_GPU_CLOCK_COUNT`, read `RLC_GPU_CLOCK_COUNT_LSB` then `_MSB`, release, allow GFXOFF again.
+  - GC 9.0.1 under SR-IOV at run time: read through the KIQ with a COPY_DATA whose source select is 9 (GPU clock count) and
+    destination select 5 (memory), with COUNT_SEL (bit 16, 64-bit) and WR_CONFIRM (bit 20) set (10.7).
+  - GC 9.4.3: the RLC capture on logical XCC 0 (1.5).
 
 ### 6.5 Golden register programming
 
@@ -573,7 +738,7 @@ the hardware needs; error handling is "stop and report".
      the value changed.
    - NBIO 7.0 (Raven family, Renoir): nothing for these chips (the one strap change in that function is for NBIO 2.5.0).
    - NBIO 7.4.4 (Aldebaran, not a VF): clear `BACO_CNTL.BACO_DUMMY_EN` and `BACO_CNTL.BACO_EN` if either is set.
-   - NBIO 7.4.0/7.4.1: see [AmdgpuCore.md](AmdgpuCore.md) for the NBIO 7.4 register details.
+   - NBIO 7.4.0/7.4.1 (Vega 20, Arcturus): no init register writes (the full NBIO 7.4 register set the driver uses is in 7.1a).
    SMN registers are reached through the PCIE index/data pair `PCIE_INDEX2`/`PCIE_DATA2` (NBIO segment 0, indices 0x0E/0x0F).
 2. Remap the HDP flush registers into the "KFD" hole of the MMIO space so that user mode can trigger an HDP flush (not on a VF):
    `REMAP_HDP_MEM_FLUSH_CNTL` (NBIO segment 2, index 0x12D) = remap offset + 0, `REMAP_HDP_REG_FLUSH_CNTL` (index 0x12E) = remap
@@ -592,6 +757,45 @@ the hardware needs; error handling is "stop and report".
    (index 0xF4) and `_HIGH` (0xF3) = the doorbell BAR's bus address, and `DOORBELL_SELFRING_GPA_APER_CNTL` (0xF5) = EN (bit 0) |
    MODE (bit 1), SIZE (bits from 8) = 0 (NBIO 6.1 prefixes the names with `BIF_BX_PF0_`). NBIO 7.0 (Raven family, Renoir) has no
    self-ring setup. Disabling writes 0 to the CNTL register; this happens in fini and suspend.
+
+### 7.1a NBIO 7.4 registers (Vega 20, Arcturus, Aldebaran)
+
+Source: Linux `nbio_v7_4.c`, `nbio_7_4_offset.h`, `nbio_7_4_sh_mask.h`, `nbio_7_4_0_smn.h`. Indices are NBIO segment 2 (base 0x0D20)
+unless an SMN address is given; Aldebaran moves a few registers, shown as "Ald".
+
+| Register | Index | Use |
+|---|---|---|
+| RCC_DEV0_EPF0_STRAP0 | 0x011 (Ald 0x015) | revision ID = bits 27:24 (STRAP_ATI_REV_ID) |
+| RCC_CONFIG_MEMSIZE | 0x0C3 | VRAM size in MiB, read at init |
+| RCC_DOORBELL_APER_EN | 0x0C0 | bit 0 enables the doorbell BAR |
+| INTERRUPT_CNTL / INTERRUPT_CNTL2 | 0x0F1 / 0x0F2 | IH setup: CNTL2 = dummy page address >> 8; in CNTL clear IH_DUMMY_RD_OVERRIDE (bit 0) and IH_REQ_NONSNOOP_EN (bit 3) |
+| DOORBELL_SELFRING_GPA_APER_BASE_HIGH / LOW / CNTL | 0x0F3 / 0x0F4 / 0x0F5 | self-ring aperture (7.1 step 6) |
+| BIF_DOORBELL_INT_CNTL | 0x0FD (Ald 0x0FE) | DOORBELL_INTERRUPT_DISABLE bit 24 (cleared to enable doorbell interrupts); RAS_CNTLR_INTERRUPT_STATUS bit 1 / CLEAR bit 17 / DISABLE bit 25; RAS_ATHUB_ERR_EVENT_INTERRUPT_STATUS bit 2 / CLEAR bit 18 / DISABLE bit 26 |
+| BIF_FB_EN | 0x0FF | FB_READ_EN bit 0, FB_WRITE_EN bit 1; 0x3 enables CPU access to VRAM, 0 disables it |
+| BIF_INTR_CNTL | 0x100 (Ald 0x101) | RAS_INTR_VEC_SEL bit 0 = 0 selects vector 1 (bare metal) |
+| GPU_HDP_FLUSH_REQ / DONE | 0x106 / 0x107 | HDP flush request/acknowledge; bits CP0-CP9 = 0-9, SDMA0 = 10, SDMA1 = 11; bits 12-20 are reserved for firmware and must not be used |
+| BACO_CNTL | 0x10B | BACO_EN bit 0, BACO_DUMMY_EN bit 2 (Aldebaran init clears both) |
+| REMAP_HDP_MEM_FLUSH_CNTL / REG_FLUSH_CNTL | 0x12D / 0x12E | user-visible HDP flush remap (7.1 step 2) |
+| BIF_SDMA0 / SDMA1_DOORBELL_RANGE | 0x1D0 / 0x1D1 | engines 2-7 at 0x1D0 + engine + 4; Aldebaran engine 4 at 0x1D0 + 9 |
+| BIF_IH_DOORBELL_RANGE | 0x1D2 | SIZE 8 |
+| BIF_MMSCH0_DOORBELL_RANGE / MMSCH1 | 0x1D3 / 0x1DC (Ald 0x1D8) | VCN instance 0/1 doorbells, SIZE 8; OFFSET bits 11:2, SIZE bits 20:16 |
+| PCIE_INDEX2 / PCIE_DATA2 | segment 0, 0x00E / 0x00F | SMN index/data pair |
+
+PCIE_BIF RAS (bare metal, `query_ras_error_count`; the RAS interrupts are not delivered through the IV ring because the BIF ring is
+disabled for a hardware bug, so the driver polls the status bits from its interrupt path):
+
+1. Read `RAS_GLOBAL_STATUS_LO` (SMN 0x13A20020; Aldebaran 0x13B20020): ParityErrCorr bit 0, ParityErrNonFatal bit 1, ParityErrFatal
+   bit 2. Read `PARITY_ERROR_STATUS_UNCORR_GRP2` (SMN 0x13A20030; Aldebaran 0x13B20030).
+2. Count one correctable error if bit 0 is set and one uncorrectable error if bit 2 is set.
+3. If any of the three bits is set: read `BIFL_RAS_CENTRAL_STATUS` (SMN 0x10139040); write the global status value back to clear it;
+   if fatal, write the parity status back as well; if BIFL_RasContller_Intr_Recv (bit 30) is set, write the central status back and
+   set SMI_EOI (bit 0) in `IOHC_INTERRUPT_EOI` (SMN 0x13A10120).
+4. Interrupt handling without the BIF ring: if `BIF_DOORBELL_INT_CNTL` RAS_CNTLR_INTERRUPT_STATUS is set, set its CLEAR bit, run the
+   count above, then enter the global RAS handler (a fatal error); the ATHUB error-event status bit is cleared the same way and also
+   goes to the global handler.
+   The interrupts are registered as BIF-client source IDs (`NBIF_7_4__SRCID__RAS_CONTROLLER_INTERRUPT`,
+   `__ERREVENT_ATHUB_INTERRUPT`; the values are in [AmdgpuCore.IrqSources.md](AmdgpuCore.IrqSources.md)). Enabling them is done by the
+   PSP bootloader when RAS is enabled; the driver only sets RAS_INTR_VEC_SEL.
 
 Common hw_fini and suspend disable the doorbell aperture and the self-ring aperture. Common resume first resets the ASIC if a
 suspend to RAM was aborted (the system came back without passing through firmware), then repeats hw_init.
@@ -632,6 +836,12 @@ The PSP loads the SMU firmware (discrete parts) and then every microcode image o
 SMU firmware is part of the platform BIOS. After PSP firmware load, the SMU is started (FirmwarePspSmu.md sections 7.3 and 7.6).
 Direct (non-PSP) loading of GC, SDMA and video microcode is possible on Vega 10 only and only for debugging; the steps are given
 below so that a driver can fall back to them.
+
+Aldebaran's SMU 13.0.2 interface is documented in the firmware companions: its message IDs (`aldebaran_ppsmc.h`) in
+[FirmwarePspSmu.SmuMessages.md](FirmwarePspSmu.SmuMessages.md), the driver tables (PPTable, metrics, ECC info, I2C) in
+[FirmwarePspSmu.TablesSmu13.md](FirmwarePspSmu.TablesSmu13.md), and the driver's message, clock, feature and table maps of
+`aldebaran_ppt.c` in [FirmwarePspSmu.SwsmuMaps.md](FirmwarePspSmu.SwsmuMaps.md). The GC-relevant uses are the ECC table (9.8), the
+GFXOFF messages (15.5), mode 1 / mode 2 reset (15.6) and the XGMI / DF C-state controls around RAS injection (9.2).
 
 ### 7.5 Graphics core
 
@@ -872,6 +1082,36 @@ Maximum hive size: Vega 20 4, Arcturus 8, Aldebaran 16 nodes. fb_start and fb_en
 an XGMI hive (more than one physical node) needs an extra heavyweight (type 2) TLB flush issued before the requested one, for both
 the per-VMID flush and the PASID flush (9.6).
 
+The hive sizes are the largest physical node IDs the GFXHUB 1.1 code accepts (3, 7, 15). The generic XGMI code separately limits a hive
+to `AMDGPU_MAX_XGMI_DEVICE_PER_HIVE` = 4 devices for its per-hive bookkeeping on these chips. Link power states sent to the SMU:
+XGMI_STATE_DISABLE 0xD1, XGMI_STATE_LS0 0x81.
+
+XGMI / WAFL link RAS (Linux `amdgpu_xgmi.c`, `xgmi_4_0_0_smn.h`/`_sh_mask.h`, `wafl/wafl2_4_0_0_smn.h`). The PCS error status registers are read over SMN; only
+uncorrectable errors are counted:
+
+| Chip | XGMI PCS status (SMN) | WAFL PCS status (SMN) | Non-correctable mask |
+|---|---|---|---|
+| Vega 20 | 0x11AF0210, +0x100000 | 0x11CF0210, +0x100000 | not used |
+| Arcturus | 0x11AF0210 + 0, 0x100000, 0x500000, 0x600000, 0x700000, 0x800000 | as Vega 20 | not used |
+| Aldebaran (XGMI 6.1.0, "XGMI3X16") | 0x11A0020C + n x 0x100000, n = 0..7 | 0x12200210, +0x100000 | XGMI 0x11A00218 + n x 0x100000; WAFL 0x12200218, +0x100000 |
+
+Status bits, GOPX16/GOPX1 layout (Vega 20, Arcturus, and the WAFL links of all three): DataLossErr 0, TrainingErr 1, CRCErr 5,
+BERExceededErr 6, TxMetaDataErr 7, ReplayBufParityErr 8, DataParityErr 9, ReplayFifoOverflowErr 10, ReplayFifoUnderflowErr 11,
+ElasticFifoOverflowErr 12, DeskewErr 13, DataStartupLimitErr 15, FCInitTimeoutErr 16, RecoveryTimeoutErr 17, ReadySerialTimeoutErr
+18, ReadySerialAttemptErr 19, RecoveryAttemptErr 20, RecoveryRelockAttemptErr 21; ClearBERAccum 23 and BERAccumulator 31:24 are not
+error flags.
+
+Status bits, XGMI3X16 layout (Aldebaran XGMI links): DataLossErr 0, TrainingErr 1, FlowCtrlAckErr 2, RxFifoUnderflowErr 3,
+RxFifoOverflowErr 4, CRCErr 5, BERExceededErr 6, TxVcidDataErr 7, ReplayBufParityErr 8, DataParityErr 9, ReplayFifoOverflowErr 10,
+ReplayFifoUnderflowErr 11, ElasticFifoOverflowErr 12, DeskewErr 13, FlowCtrlCRCErr 14, DataStartupLimitErr 15, FCInitTimeoutErr 16,
+RecoveryTimeoutErr 17, ReadySerialTimeoutErr 18, ReadySerialAttemptErr 19, RecoveryAttemptErr 20, RecoveryRelockAttemptErr 21,
+ReplayAttemptErr 22, SyncHdrErr 23, TxReplayTimeoutErr 24, RxReplayTimeoutErr 25, LinkSubTxTimeoutErr 26, LinkSubRxTimeoutErr 27,
+RxCMDPktErr 28.
+
+Query: for each status register that reads non-zero, on Aldebaran first remove the bits set in its non-correctable mask register, then
+add one uncorrectable error per listed bit that is set. Reset: write 0xFFFFFFFF and then 0 to each status register. Error injection
+goes through the PSP RAS TA; the driver disallows DF C-states and XGMI link power-down around it.
+
 ### 9.3 Page-table geometry and VMIDs
 
 | GC | VM size | Levels (PDB2, PDB1, PDB0, PTB) | Block size | Translate-further |
@@ -898,7 +1138,9 @@ The PTE/PDE bit layout of GC 9 is in AmdgpuCore.md 9.4. GC 9 specifics:
 
 - MTYPE is bits 58:57: NC 0, WC/RW 1, CC 2, UC 3.
 - A PRT mapping sets PRT (bit 51) and clears VALID.
-- Bit 52 (named "T" in some sources; meaning unverified) and bit 53 (SW, available to software) are not used by the driver on GC 9.
+- Bits 52 and 53 are not used by the driver on GC 9: neither Linux `amdgpu_vm.h` nor Mesa defines a flag at bit 52 (the flags it
+  defines are PRT 51, PDE-as-PTE 54, LOG 55, TF 56, MTYPE 58:57 for GC 9). Their hardware meaning is not documented in any source
+  read (section 19). A driver does not need them: write them as 0, as Linux does for every mapping.
 
 MTYPE choice for a user mapping:
 
@@ -908,7 +1150,11 @@ MTYPE choice for a user mapping:
     local VRAM is also SNOOPED.
   - VRAM of another GPU in the hive: UC if uncached or coherent, else NC; SNOOPED when in the same hive.
   - System memory: UC if uncached or coherent, else NC; always SNOOPED.
-- GC 9.4.3 and later choose per NUMA node and partition (not covered).
+- GC 9.4.3, 9.4.4 and 9.5.0 choose by memory partition and NUMA node: local memory (VRAM of the VM's own memory partition, or
+  system memory on a single-node APU) gets the "local" MTYPE (RW by default, NC or CC by option), extended-coherent mappings CC or
+  UC, other VRAM NC (SVM ranges: UC across PCIe on 9.4.3/9.4.4), and system memory UC on a 9.4.3/9.4.4 dGPU, else NC; an APU with several NUMA
+  nodes then upgrades pages on the partition's own node page by page. The full tables for buffer mappings and SVM ranges are in
+  Vega.Mi300.md 9.2-9.4.
 
 ### 9.5 Hub programming (GFXHUB 1.0/1.1, MMHUB 1.0, 9.4)
 
@@ -956,6 +1202,19 @@ redirect faulting accesses to the dummy page), CRASH_ON_NO_RETRY_FAULT and CRASH
 The GFXHUB copy of these registers is in the GC block (GFXHUB 1.0 on most chips, 1.1 on Vega 20/Arcturus/Aldebaran which adds the XGMI
 registers); the MMHUB copy is in MMHUB (`mmhub_1_0`; for Arcturus the driver's `mmhub_v9_4` code with two instances whose registers
 are 0x3000 dwords apart; for Aldebaran the `mmhub_v1_7` code).
+
+MMHUB 1.7 (Aldebaran, MMHUB base 0x1A000, Linux `mmhub_v1_7.c`) follows the same steps with these differences:
+
+- The PDB0 path of steps 1 and 2 is used when the GPU is attached to the CPU over XGMI (XGMI 6.1.0 with the connected-to-CPU bit
+  reported by SMUIO): context 0 START = fb_start, and the apertures are disabled with the values listed in step 2.
+- `VM_L2_PROTECTION_FAULT_CNTL2` (index 0xB88 in segment 0): only ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY (bit 18) = 1.
+- Snoop override for the SDMA client: in each of the five `DAGBn_WRCLI_GPU_SNOOP_OVERRIDE` registers (DAGB0 index 0x5E, stride 0x80
+  per DAGB) and the matching `_VALUE` registers (0x5F) set bit 15, so SDMA writes snoop the CPU caches.
+- `VM_L2_CNTL4` (0xB97): VMC_TAP_PDE_REQUEST_PHYSICAL (bit 6) and VMC_TAP_PTE_REQUEST_PHYSICAL (bit 7) = 1 when attached to the
+  CPU, else 0.
+- 15 user VM contexts and 18 invalidation engines as on the other hubs (range LO 0xFFFFFFFF, HI 0x1F); `MC_VM_MX_L1_TLB_CNTL` with
+  ATC_EN 1 and MTYPE UC.
+- Its EDC counters and error-status registers (MMEA0-MMEA5) are listed in [Vega.Ras.md](Vega.Ras.md).
 
 ### 9.6 TLB invalidation
 
@@ -1013,8 +1272,79 @@ PASID.
 
 ### 9.8 UMC and RAS
 
-Vega 20, Arcturus and Aldebaran support RAS (ECC with error counters per UMC channel, poison). The UMC register lists and error count
-procedure are versioned (UMC 6.1, 6.7); they are not reproduced here (open gap). Memory type and width come from the VBIOS
+Vega 20, Arcturus and Aldebaran support RAS (ECC with error counters per UMC channel, poison). Source: Linux `umc_v6_1.c`,
+`umc_v6_7.c`, `amdgpu_umc.c`/`.h`, `gmc_v9_0.c`, the `umc_6_1_1`, `umc_6_1_2`, `umc_6_7_0` and `rsmu_0_0_2` register headers,
+`aldebaran_ppt.c`.
+
+Geometry and addressing. All UMC registers are reached through the SMN index/data pair (`RREG32_PCIE`/`RREG64_PCIE` at byte address
+4 x dword address); channel register offset = channel_offset x channel + 0x40000 x UMC instance (dwords, added to the UMC segment
+base):
+
+| | UMC 6.1.1 (Vega 20) | UMC 6.1.2 (Arcturus) | UMC 6.7.0 (Aldebaran) |
+|---|---|---|---|
+| UMC instances x channels | 8 x 4 = 32 | 8 x 4 = 32 | 4 x 8 = 32 per die |
+| channel_offset (dwords) | 0x800 | 0x400 | 0x400; the 32 channels are addressed as 8 groups of 4: index = umc x 8 + ch, register UMC = index / 4, channel = index mod 4 |
+| EccErrCntSel / EccErrCnt | 0x360 / 0x361 | 0x360 / 0x361 | 0x328 / 0x329 |
+| MCUMC_STATUST0 / ADDRT0 (64-bit) | 0x3C2 / 0x3C4 | 0x3C2 / 0x3C4 | 0x3C2 / 0x3C4; also MISC0T0 0x3C6, IPIDT0 0x3CA, SYNDT0 0x3CC (logged only) |
+| EccCtrl | | | 0x053: UCFatalEn bit 8 |
+
+Fields: `EccErrCntSel` EccErrCntCsSel bits 3:0 (chip select 0 or 1), EccErrInt bits 13:12, EccErrCntEn bit 15; `EccErrCnt` count
+bits 15:0. `MCUMC_STATUST0`: ErrorCode 15:0, ErrorCodeExt 21:16, ErrCoreId 37:32, Scrub 40, Poison 43, Deferred 44, UECC 45, CECC
+46, Transparent 52, SyndV 53, TCC 55, ErrCoreIdVal 56, PCC 57, AddrV 58, MiscV 59, En 60, UC 61, Overflow 62, Val 63. `MCUMC_ADDRT0`:
+ErrorAddr 55:0, LSB 61:56 (number of low address bits that are not valid) on UMC 6.1; the UMC 6.7 header has no LSB field (bits
+63:56 reserved) and the UMC 6.7 code uses ErrorAddr as is.
+
+Vega 20 / Arcturus RSMU index mode: `RSMU_UMC_INDEX_REGISTER_NBIF_VG20_GPU` (RSMU dword 0x0D91, via SMN) bit 31 RSMU_UMC_INDEX_MODE_EN.
+If it is set, clear it before touching UMC registers and set it again afterwards. On Arcturus the driver also disallows DF C-states
+(SMU message) for the duration of a query.
+
+Counter initialisation (per channel): select chip select 0 (EccErrCntCsSel = 0) with EccErrInt = 1 (UMC 6.1), write EccErrCnt = 0
+(the "initial" value, max 0xFFFF minus threshold 0xFFFF), select chip select 1, write 0 again.
+
+Query (per channel):
+
+1. Correctable: for chip select 0 and 1, select it and add EccErrCnt minus the initial value (0). UMC 6.1 also adds 1 if STATUST0 has
+   ErrorCodeExt = 6, Val = 1 and CECC = 1 (an SRAM correctable error); UMC 6.7 adds 1 if Val = 1 and CECC = 1.
+2. Uncorrectable: add 1 if Val = 1 and any of Deferred, UECC, PCC, UC or TCC is 1.
+3. After all channels: reset the counters as in initialisation.
+4. Error address (bad-page retirement): if STATUST0 is non-zero and Val = 1 and UECC = 1, read ADDRT0, take ErrorAddr (UMC 6.1 also
+   clears the low LSB bits), build the physical address and record it; then write STATUST0 = 0 (also when no record buffer exists).
+
+Address conversion (channel index from the tables below, err = the UMC-normalised address):
+
+- UMC 6.1: physical address = ((err & ~0xFF) << 5) | (channel index << 8) | (err & 0xFF) (8 KiB blocks interleaved over 32 channels
+  of 256 bytes).
+- UMC 6.7: the same, then bit 12 is replaced by (channel index >> 4) XOR PA bit 20 (if the DF 64 KiB hash is on) XOR PA bit 25 (if the
+  2 MiB hash is on) XOR PA bit 34 (if the 1 GiB hash is on). One error retires 16 pages: bits 19:17 (column C2-C4) cleared and then set
+  to each of 0-7, each also with bit 34 (row R14) flipped.
+
+Channel index tables (row = UMC instance, column = channel):
+
+| UMC | UMC 6.1 (Vega 20, Arcturus) | UMC 6.7 die 0 (first) | UMC 6.7 die 1 (second) |
+|---|---|---|---|
+| 0 | 2, 18, 11, 27 | 19, 11, 15, 7, 3, 27, 31, 23 | 28, 20, 24, 16, 12, 4, 8, 0 |
+| 1 | 4, 20, 13, 29 | 9, 1, 5, 29, 25, 17, 21, 13 | 6, 30, 2, 26, 22, 14, 18, 10 |
+| 2 | 1, 17, 8, 24 | 28, 20, 24, 16, 12, 4, 8, 0 | 19, 11, 15, 7, 3, 27, 31, 23 |
+| 3 | 7, 23, 14, 30 | 6, 30, 2, 26, 22, 14, 18, 10 | 9, 1, 5, 29, 25, 17, 21, 13 |
+| 4 | 10, 26, 3, 19 | | |
+| 5 | 12, 28, 5, 21 | | |
+| 6 | 9, 25, 0, 16 | | |
+| 7 | 15, 31, 6, 22 | | |
+
+UMC 6.7 picks the second table when bit 0 of the SMUIO die ID is 1. It is used only when the GPU is not attached to the CPU over XGMI
+(on a CPU-attached part the errors are handled by the CPU's MCA).
+
+Firmware query path (Aldebaran): when the SMU firmware is 0x00442A00 or newer, the driver reads the SMU ECC table (`TABLE_ECCINFO` = 7)
+instead of the registers: 32 entries of {mca_umc_status u64, mca_umc_addr u64, ce_count_lo_chip u16, ce_count_hi_chip u16, padding
+u32}; from 0x00443700 (version 2) each entry adds mca_ceumc_addr u64 (the address of the last correctable error). Counting uses the
+same STATUS rules; only the version-2 table yields correctable-error addresses.
+
+Poison mode (UMC 6.7): poison consumption is enabled when `EccCtrl.UCFatalEn` of UMC 0 channel 0 is 0.
+
+The GC, MMHUB and UTC EDC counters are in [Vega.Ras.md](Vega.Ras.md) (section 15.8 here), the XGMI/WAFL PCS counters in 9.2, the
+PCIE_BIF counters in 7.1a.
+
+Memory type and width come from the VBIOS
 integrated-system or VRAM-info table. When the VBIOS gives no width, width = HBM channel count (from the data fabric) x 128 bits (x 64
 on an APU). A Vega 10 VF cannot read the table and assumes 2048 bits.
 
@@ -1046,15 +1376,18 @@ driver emits and the hardware rules behind it.
 |---|---|---|---|
 | gfx | graphics pipe 0 (ME 0, pipe 0) | gfx_ring0 << 1 | only one graphics ring; none on Arcturus and Aldebaran |
 | comp_1.p.q | MEC1 pipe p queue q (HQD) | (mec_ring0 + i) << 1 | up to 8 kernel compute rings; 4 KiB EOP buffer each (EOP area = rings x 4 KiB) |
-| kiq | an MEC queue chosen by the driver | kiq << 1 | kernel interface queue: maps/unmaps queues, register access under SR-IOV |
+| kiq | MEC2 pipe 1 queue 0 (see below) | kiq << 1 | kernel interface queue: maps/unmaps queues, register access under SR-IOV |
 | sdma<i> | SDMA engine "gfx" queue | sdma_engine[i] << 1 | |
 | sdma<i> page | SDMA engine "page" queue | 10.12 | used for page-table updates and paging |
 
 Ring sizes are a driver choice (power of two; the CP needs at least 4 KiB).
 
-The kernel uses MEC1 only (num_mec = 1), except on GC 9.4.2 where num_mec = 2 (unverified use of the second MEC by the kernel). Each
-MEC has 4 pipes x 8 queues. Queues are spread over pipes so that consecutive rings land on different pipes. The KFD owns the remaining
-MEC queues and the whole of MEC2.
+Every GC 9 part in this document has two MECs (num_mec = 2 for 9.0.1, 9.1.0, 9.2.1, 9.2.2, 9.3.0, 9.4.0, 9.4.1 and 9.4.2; also 9.4.3
+per XCC), each with 4 pipes x 8 queues (Linux `gfx_v9_0.c` sw_init, `amdgpu_gfx.c`). The kernel's compute rings all sit on MEC1:
+ring i uses pipe i mod 4, queue (i / 4) mod 8, for up to 8 rings, so consecutive rings land on different pipes; ring 0 is the
+high-priority queue when there is more than one. The KIQ takes the highest-numbered free queue that has queue number 0 and is not on
+MEC2 pipes 2 or 3 (those cause problems, and the power-gating CGPG commands work only on queue 0): in practice MEC2 pipe 1 queue 0.
+The KFD gets every other queue of MEC1 and MEC2.
 
 Write pointers are 64-bit dword counters. The graphics ring read pointer is 32 bits from the write-back slot; compute and SDMA read
 pointers are 64-bit write-back values. Ring wrap: the ring size is a power of two and the pointer is masked by (size in dwords - 1).
@@ -1277,9 +1610,22 @@ Vega.Structures.md):
 
 ### 10.10 Cleaner shader
 
-A small shader that clears LDS, VGPRs and SGPRs between processes. Its address >> 8 is given to the MEC in SET_RESOURCES (10.6); a
-job that needs isolation emits RUN_CLEANER_SHADER(_9_0) before its IBs. The shader binary for GC 9 is common to 9.0.1-9.4.2 (the
-"9.4.2" image, 90 dwords; the GC 9.0 array in the same Linux header is empty). The binary is not reproduced here (19).
+A small shader that clears LDS, VGPRs and SGPRs between processes (Linux `gfx_v9_0.c`, `gfx_v9_0_cleaner_shader.h`,
+`gfx_v9_4_2_cleaner_shader.asm`, `soc15d.h`). Its address >> 8 is given to the MEC in SET_RESOURCES (10.6, dwords 4 and 5); a job
+that needs isolation emits a two-dword packet before its IBs: PM4 type 3 opcode 0xD7 (`RUN_CLEANER_SHADER_9_0`) on GC 9.0.1-9.3.0,
+opcode 0xD2 (`RUN_CLEANER_SHADER`) on GC 9.4.2, with one reserved body dword of 0. The firmware dispatches the shader itself.
+
+- **Image.** One binary, the "9.4.2" image of 76 dwords (wave64, CS), serves 9.0.1, 9.1.0, 9.2.1, 9.2.2, 9.3.0, 9.4.0 and 9.4.2; the
+  GC 9.0 array in the same header is empty. GC 9.4.1 (Arcturus) has no cleaner shader.
+- **Firmware gates.** Enabled only with ME >= 167, PFP >= 196 and MEC >= 474 (GC 9.0.1-9.4.0, 9.1.0, 9.2.2, 9.3.0), or MEC >= 88
+  (GC 9.4.2). With older firmware the packet must not be emitted.
+- **Behaviour.** The firmware sets user SGPR 0 to 1 for the waves that are to clear VGPRs and LDS (it programs `COMPUTE_USER_DATA_3`).
+  Such a wave: waits on a barrier; clears v0-v127 eight at a time through VGPR indexing; if it is the first wave of its work-group
+  (bit 31 of s1, the TG_SIZE first-wave flag, since only `COMPUTE_PGM_RSRC2.TG_SIZE_EN` is set) it writes zeros over the 64 KiB LDS
+  (each of the 64 lanes writes 4 x 8 bytes per step, 64 steps of 1 KiB); then it clears s0-s95 four at a time with relative moves
+  from m0 = 0x5C down, flat_scratch, VCC and ttmp0-ttmp15, and ends. Any other wave halts itself (s_sethalt 1), clears s0-s95 the same
+  way and flat_scratch, writes 0xEE to VCC and ends.
+- The binary is not reproduced here; it is in Linux `gfx_v9_0_cleaner_shader.h` (`gfx_9_4_2_cleaner_shader_hex`).
 
 ### 10.11 SDMA queues
 
@@ -1405,8 +1751,10 @@ D1K << (a + (c != 0 ? 1 : 0)).
 6. Major mode of the mip chain: let w0, h0, d0 = mip 0 size in blocks. Y-major if w0 < h0, X-major otherwise; for thick surfaces Y-major
    additionally needs h0 >= d0 and X-major w0 >= d0, and if neither holds the chain is Z-major.
 7. Mip-chain padding: Y-major: mip-chain pitch = pitch + (RoundHalf(w0) blocks, plus 1 if that is 1 and more than 2 mips lie outside
-   the tail) x block width; X-major: mip-chain height = height + the same rule applied to h0 x block height. RoundHalf(x) = (x + 1) / 2
-   for x > 1, else 1 (unverified edge rule for x = 0). If even mip 0 is in the tail, the pitch and height become the tail dimensions.
+   the tail) x block width; X-major: mip-chain height = height + the same rule applied to h0 x block height. RoundHalf(x) =
+   (x >> 1) + (x & 1), i.e. (x + 1) / 2 rounded down, so RoundHalf(1) = 1; addrlib asserts x != 0 and never calls it with 0, because a
+   dimension in blocks is at least 1 (Mesa `addrcommon.h`). If even mip 0 is in the tail, the pitch and height become the tail
+   dimensions.
 8. "epitch" (the pitch field of descriptors and of `CB_MRTn_EPITCH`, `DB_Z_INFO2`) = mip-chain height - 1 when the chain is X-major or
    entirely in the tail, otherwise mip-chain pitch - 1. Linear surfaces with mips use the height form.
 9. Position of mip m (in blocks), starting at (0, 0, 0) with (w, h, d) = mip 0 size in blocks, for i = 1..m: if i is 1 or 3, move
@@ -1489,7 +1837,9 @@ address / `CB_COLORn_BASE` as "tile swizzle"):
 
 The bit-level "equations" (which address bit takes which x/y/z/sample bit, with XOR terms) that Mesa uses for compute-shader copies are
 derived from the same rules. A 2D equation exists when the element is smaller than 16 bytes or the mode is neither R nor Z; a 3D
-equation exists when the mode is neither R nor a 256-byte mode. They are not tabulated here (open gap).
+equation exists when the mode is neither R nor a 256-byte mode. They are tabulated per chip configuration in
+[Vega.SwizzleEquations.md](Vega.SwizzleEquations.md) section 3 (every mode and element size; the non-XOR modes are the same on
+all chips, the XOR modes depend on the pipe, SE and bank counts of `GB_ADDR_CONFIG`).
 
 ### 11.7 Metadata: DCC, HTILE, CMASK, FMASK
 
@@ -1499,12 +1849,23 @@ GFX9 metadata is addressed with its own equations that depend on whether the met
 - Number of pipes for metadata addressing = min(log2 pipes + log2 SEs, 5) when pipe aligned (capped at block bits - 8 for XOR modes),
   else 0.
 - HTILE: 8x8 pixels per 4-byte entry; DCC: 1 byte per 256 bytes of color (per compressed block).
-- The DCC key layout and the RB/pipe equations (GenMetaEquation) are not reproduced here (open gap; see Mesa `ac_surface.c` and the
-  address library).
-- Display (scanout) DCC on GFX9 APUs: the display reads DCC that is neither RB- nor pipe-aligned. An APU with a single RB renders
-  such unaligned DCC directly; an APU with more than 4 CUs renders aligned DCC and keeps a second, displayable copy that a compute pass
-  "retiles" into the unaligned layout (Mesa's policy; whether the 1-RB / 4-CU limits are hardware rules is unverified). Constant-encode
-  DCC is available on Raven2 and Renoir only.
+- The metadata equations (the address library's GenMetaEquation: which metadata nibble holds the key of which pixel, with the pipe
+  and RB XOR terms) are tabulated in [Vega.SwizzleEquations.md](Vega.SwizzleEquations.md) section 4 for each chip: DCC for 2D 64KB_*_X
+  surfaces (1-16 byte elements, 1-8 samples, aligned and unaligned, with and without mips), DCC for thick 3D surfaces, HTILE for
+  64KB_Z_X depth (2- and 4-byte depth) and CMASK. The byte address of a key = (nibble address >> 1) XOR ((pipe-bank XOR of the data
+  surface & (2^metadata pipe bits - 1)) << 8), which is how Mesa's shader-side address calculation (`ac_nir_surface.c`) assembles it.
+  Mesa uses only the DCC and CMASK equations (CMASK always pipe- and RB-aligned; FMASK is a swizzled data surface addressed with the
+  data equations when MSAA is used).
+- Display (scanout) DCC on GFX9 APUs: the display engine (DCN 1.0/2.1) reads only DCC that is neither RB- nor pipe-aligned, written
+  with INDEPENDENT_64B_BLOCKS = 1 and MAX_COMPRESSED_BLOCK_SIZE = 64 bytes; Mesa allows it only for 4-byte elements (16- and 64-bit
+  formats are excluded as untested, not as a hardware limit). Mesa's policy (`ac_gpu_info.c`, `ac_surface.c`): an APU with a single RB
+  (`max_render_backends` = 1) renders such unaligned DCC directly; any other APU renders aligned DCC and, when it has more
+  than 4 CUs, keeps a second displayable copy that a compute pass "retiles" into the unaligned layout (with 4 CUs or fewer, displayable
+  DCC is not used, for power). The 4-CU limit is a performance choice, not a hardware rule. Whether the hardware can render unaligned
+  DCC correctly with more than one RB is not stated in any source; Mesa never does it (section 19, hardware tests). The modifier
+  encoding of these layouts is the `AMD_FMT_MOD` DCC / DCC_RETILE / PIPE_XOR_BITS / BANK_XOR_BITS fields of Linux `drm_fourcc.h`.
+  Constant-encode DCC is available on Raven2 and Renoir only (Mesa enables it for APUs newer than Raven, or Raven with external
+  revision 0x81 or later, i.e. Raven2).
 - Image descriptor metadata fields: word 5 `META_DATA_ADDRESS` [24:17] = metadata address bits 47:40, `META_PIPE_ALIGNED`,
   `META_RB_ALIGNED`; word 6 `COMPRESSION_EN` = 1, `ALPHA_IS_ON_MSB`; word 7 = metadata address >> 8.
 - Depth with TC-compatible HTILE and stencil: the stencil view of Z24S8 or Z32S8 uses data format S8_32; of Z16S8 uses S8_16.
@@ -1700,11 +2061,86 @@ Disable context switching (`AUTO_CTXSW_ENABLE` = 0), disable the queues (`RB_ENA
 
 UVD 7 has a harvesting fuse `UVD_PG0_CC_UVD_HARVESTING.UVD_DISABLE` (bit 1) per instance. Under SR-IOV UVD and VCE expose 1 encode
 ring (VCE) and 1 encode ring (UVD) instead of 3 and 2. The SR-IOV multimedia scheduler (MMSCH 1.0) initialises UVD/VCE on Vega 10 VFs
-(open gap: MMSCH descriptor table not covered).
+from a descriptor table the VF writes into memory (13.2a).
+
+### 13.2a MMSCH 1.0 descriptor table (Vega 10 VF)
+
+Source: Linux `mmsch_v1_0.h`, `uvd_v7_0.c` (`uvd_v7_0_sriov_start`, `_mmsch_start`), `vce_v4_0.c` (`vce_v4_0_sriov_start`,
+`_mmsch_start`), the `uvd_7_0` and `vce_4_0` register headers.
+
+Table layout (one buffer, little-endian dwords):
+
+- Header, 8 dwords: version (1), header_size in dwords (8), VCE init status, UVD init status, VCE table offset, VCE table size, UVD
+  table offset, UVD table size (offsets and sizes in dwords from the start of the buffer). The engine whose table is built first starts
+  right after the header; the second starts at the end of the first.
+- Commands: a header dword with the register dword offset in bits 27:0 and the command type in bits 31:28, followed by:
+
+| Type | Name | Body |
+|---|---|---|
+| 0 | direct write | value |
+| 2 | direct poll | mask, wait value (poll until (register & mask) = wait value) |
+| 3 | direct read-modify-write | data, mask (in that order in memory) |
+| 8 | indirect write | value; the header holds the register offset in bits 19:0 and an index space in bits 27:20 (not used by GFX9) |
+| 0xF | end | none |
+
+  For the read-modify-write, the masks the driver passes are the bits to keep (for example mask = ~DYN_CLOCK_MODE with data 0 to clear
+  that bit, mask = ~STALL_ARB_UMC with data = STALL_ARB_UMC to set it), so the intended result is (old & mask) | data.
+- Start: write the table's bus address to `VCE_MMSCH_VF_CTX_ADDR_LO/HI` (VCE dword 0x10CC/0x10CD), clear VF_CTX_VMID (bits 3:0) of
+  `VCE_MMSCH_VF_VMID` (0x10CB; VMID 0), write the total size in dwords (header + VCE + UVD tables) to `VCE_MMSCH_VF_CTX_SIZE` (0x10CE),
+  write 0 to `VCE_MMSCH_VF_MAILBOX_RESP` (0x10D3), zero the UVD encode-ring doorbell and write pointer, write 0x10000001 to
+  `VCE_MMSCH_VF_MAILBOX_HOST` (0x10D2), then poll RESP until (RESP & 0x10000002) = 0x10000002, 1000 times 10 microseconds apart.
+
+UVD 7.0 table, per unharvested instance (registers of that instance; `fw` = firmware size + 4 rounded up to a GPU page):
+
+1. RMW `UVD_STATUS` mask 0xFFFFFFFF data 0x4.
+2. Cache windows: PSP-loaded firmware: `UVD_LMI_VCPU_CACHE_64BIT_BAR_LOW/HIGH` = the firmware's TMR address, `UVD_VCPU_CACHE_OFFSET0` =
+   0 (instance 0's register), window offset 0; otherwise BAR = the UVD buffer address, OFFSET0 = 256 >> 3, window offset = fw.
+   `UVD_VCPU_CACHE_SIZE0` = fw; `CACHE1_64BIT_BAR` = buffer + offset, `OFFSET1` = 1 << 21, `SIZE1` = 256 KiB (heap); `CACHE2_64BIT_BAR`
+   = buffer + offset + 256 KiB, `OFFSET2` = 2 << 21, `SIZE2` = 200 KiB + 40 x 50 KiB (stack plus 40 sessions); `UVD_GP_SCRATCH4` = the
+   maximum number of sessions.
+3. RMW `UVD_CGC_CTRL` keep ~bit 0, data 0 (dynamic clock mode off); RMW `UVD_MASTINT_EN` keep ~bit 1, data 0; RMW `UVD_LMI_CTRL2`
+   keep ~bit 8, data bit 8 (stall the UMC arbiter).
+4. Write `UVD_SOFT_RESET` = 0x20EF (RBC, LBSI, LMI, VCPU, CSM, CXW, TAP, LMI_UMC); write `UVD_LMI_CTRL` = 0x302340 (write-clean timer
+   0x40 and enable, request mode, data coherency, VCPU data coherency, bit 20); write `UVD_SOFT_RESET` = 0x8 (all but VCPU out of
+   reset); write `UVD_VCPU_CNTL` = 0x200 (CLK_EN).
+5. RMW `UVD_MASTINT_EN` keep ~0x6, data 0x6 (VCPU and SYS interrupts on); RMW `UVD_STATUS` keep ~0x4, data 0.
+6. Write `UVD_RBC_RB_CNTL` = RB_BUFSZ (bits 4:0) = log2(ring bytes) | RB_NO_FETCH (bit 16); write `UVD_RB_BASE_LO/HI` = encode ring 0
+   address, `UVD_RB_SIZE` = ring bytes / 4.
+7. Write `UVD_SOFT_RESET` = 0 (boot the VCPU); RMW `UVD_LMI_CTRL2` keep ~bit 8, data 0; poll `UVD_STATUS` mask 0x2 value 0x2.
+8. End command; UVD table size = dwords written.
+
+VCE 4.0 table:
+
+1. Write `VCE_RB_BASE_LO/HI` = ring 0 address, `VCE_RB_SIZE` = ring bytes / 4.
+2. Write `VCE_LMI_CTRL` = 0x398000; RMW `VCE_LMI_CACHE_CTRL` keep ~bit 0, data 0; write `VCE_LMI_SWAP_CNTL`, `_SWAP_CNTL1` and
+   `VCE_LMI_VM_CTRL` = 0.
+3. Window 0: PSP-loaded: `VCE_LMI_VCPU_CACHE_40BIT_BAR0` = TMR address >> 8, `_64BIT_BAR0` = (TMR address >> 40) & 0xFF,
+   `VCE_VCPU_CACHE_OFFSET0` = 0; otherwise the VCE buffer address the same way and OFFSET0 = 256 (bits 27:24 cleared). BAR1 and BAR2 =
+   the VCE buffer address in the same two forms. `SIZE0` = 384 KiB; offset = 0 (PSP) or 256 + 384 KiB; `OFFSET1` = offset | 1 << 24,
+   `SIZE1` = 64 KiB (stack); offset += 64 KiB; `OFFSET2` = offset | 2 << 24, `SIZE2` = 16 KiB x 16 handles + 52 KiB = 308 KiB.
+4. RMW `VCE_LMI_CTRL2` keep ~bit 8, data 0; RMW `VCE_SYS_INT_EN` mask 0x8 data 0x8 (trap interrupt).
+5. RMW `VCE_STATUS` mask JOB_BUSY (bit 0), data ~JOB_BUSY; RMW `VCE_VCPU_CNTL` keep ~0x200001, data CLK_EN (bit 0); RMW
+   `VCE_SOFT_RESET` keep ~ECPU_SOFT_RESET (bit 0), data 0.
+6. Poll `VCE_STATUS` mask 0x2 value 0x2 (firmware loaded); RMW `VCE_STATUS` keep ~bit 0, data 0 (clear busy). End command.
+
+Note on step 5: with the (old & mask) | data reading, the first VCE_STATUS entry keeps bit 0 and sets every other bit, which is the
+mirror image of the bare-metal start (which sets JOB_BUSY); either the MMSCH applies the two words the other way round for this entry
+or the entry is ineffective. The bare-metal sequences are in [VideoCodecs.md](VideoCodecs.md). Settling this needs a Vega 10 VF
+(section 19).
+
+PSP register programming under SR-IOV (Linux `amdgpu_psp.c`, `psp_gfx_if.h`, `vega10_ih.c`, `vega20_ih.c`): a VF cannot write some
+registers directly and asks the PSP with `GFX_CMD_ID_PROG_REG` (0x0B), whose command body is {register value u32, register ID u32}.
+IDs: 0 = `IH_RB_CNTL`, 1 = `IH_RB_CNTL_RING1`, 2 = `IH_RB_CNTL_RING2`, 25 = `MMHUB MC_VM_MX_L1_TLB_CNTL`. The OSSSYS 4.x IH code uses it
+for every `IH_RB_CNTL*` write on a VF (on Vega 20 class parts only when the host reports that IH registers are indirect), including
+the WPTR_OVERFLOW_CLEAR 0-then-1 pulse.
 
 ### 13.3 ISP (Raven)
 
-Raven family APUs have an image signal processor (ISP 2.0) that the kernel does not drive (open gap).
+Raven family APUs have an image signal processor; the driver's fixed IP table gives it version 2.0.0 on Raven, Picasso and Raven2
+(Linux `amdgpu_discovery.c`). Renoir reads its version from the on-chip discovery table (not available in any source), and its base
+table places the ISP at segments 0x18000 and 0x0240B000 (4.2). No source read
+describes its registers or programming model: Linux drives only ISP 4.1.x (`isp_v4_1_0.c`, `isp_v4_1_1.c`, later APUs) and has no
+ISP 2.0 code, Mesa has none, and the Raven discovery images carry no ISP entry. It stays an open gap (section 19).
 
 ## 14. Interrupts
 
@@ -1940,23 +2376,48 @@ Enable or disable with `RLC_LB_CNTL.LOAD_BALANCE_ENABLE`.
 
 ### 15.4 Aldebaran specifics
 
-- **Power brake** (bare metal, after CP resume): with full broadcast in `GRBM_GFX_INDEX`, write `GC_THROTTLE_CTRL` = PATTERN_MODE 1 (other
-  fields 0), `GC_THROTTLE_CTRL1` = PWRBRK_STALL_EN 1, then through the GC CAC indirect pair write `PWRBRK_STALL_PATTERN_CTRL` =
-  PWRBRK_END_STEP 0x12 (`GC_CAC_IND_INDEX` = the register's indirect index, `GC_CAC_IND_DATA` = value).
-- **SQ watchdog**: `SQ_TIMEOUT_CONFIG` on each SE: TIMEOUT_FATAL_DISABLE (when the watchdog should only report), PERIOD_SEL 1 to 0x23.
-  Timeout status is read per CU through wave registers (open gap).
+Source: Linux `gfx_v9_4_2.c` and the `gc_9_4_2` register headers (GC segment 0 indices).
+
+- **Power brake** (bare metal, after CP resume): with full broadcast in `GRBM_GFX_INDEX`, write `GC_THROTTLE_CTRL` (0x129B) =
+  PATTERN_MODE (bit 3) 1, other fields 0; `GC_THROTTLE_CTRL1` (0x1292) = PWRBRK_STALL_EN (bit 20) 1; then through the GC CAC indirect
+  pair write `PWRBRK_STALL_PATTERN_CTRL` (indirect index 0x143) = PWRBRK_END_STEP (bits 19:15) 0x12 (`GC_CAC_IND_INDEX` 0x129C =
+  0x143, `GC_CAC_IND_DATA` 0x129D = value).
+- **SQ config**: with MEC firmware 98 or newer, set `SQ_CONFIG1` (0x37A) DISABLE_XNACK_CHECK_IN_RETRY_DISABLE (bit 12).
+- **SQ watchdog** (enabled at late init after the EDC initialisation): `SQ_TIMEOUT_CONFIG` (0x30B) = PERIOD_SEL (bits 5:0) |
+  TIMEOUT_FATAL_DISABLE (bit 6), written once per SE (SE selected, SH and instance broadcast). With TIMEOUT_FATAL_DISABLE = 1 the
+  watchdog only reports and PERIOD_SEL must be 1 to 0x23 (0x23 is used if out of range); with it 0 a timeout is fatal (a RAS event).
+  Reporting: for every SE, SH and CU, select it in `GRBM_GFX_INDEX` and read `SQ_TIMEOUT_STATUS` (0x30C); if it is non-zero, the driver
+  walks i = 0 to 31 and, for each i where (i << 1) & status is non-zero, takes SIMD = i / waves-per-SIMD and wave = i mod waves-per-SIMD
+  and dumps that wave; it writes 0 to the status of every CU it visits, non-zero or not, to clear it. The `gc_9_4_2` (and
+  `gc_9_4_3`) header gives the register a single field, WAVE_TIMEOUT, bits 31:0, which suggests one bit per wave slot; the driver's
+  test (i << 1) & status does not look at single bits, so which bit belongs to which SIMD and wave is not settled by any source (see
+  section 19).
+- **Wave register reads** for that dump: write `SQ_IND_INDEX` (0x378; through the RLC path under SR-IOV) = WAVE_ID (bits 3:0) | SIMD_ID
+  (bits 5:4) | FORCE_READ (bit 13) | INDEX (bits 31:16) = the wave register, then read `SQ_IND_DATA` (0x379). Other fields: THREAD_ID
+  11:6, AUTO_INCR 12, READ_TIMEOUT 14, UNINDEXED 15. Wave register indices: STATUS 0x12, IB_STS 0x17, PC_LO/HI 0x18/0x19, INST_DW0/1
+  0x1A/0x1B, EXEC_LO/HI 0x27E/0x27F.
 - **Debug traps**: for each KFD VMID, `SPI_GDBG_PER_VMID_CNTL` (selected through `GRBM_GFX_CNTL`) = TRAP_EN 1, EXCP_EN 0, EXCP_REPLACE 0;
   `SPI_GDBG_TRAP_DATA0/1` = 0. Older GC 9: `SPI_GDBG_TRAP_CONFIG` = VMID_SEL mask of KFD VMIDs | TRAP_EN; `SPI_GDBG_TRAP_MASK`,
   `SPI_GDBG_TRAP_DATA0/1` = 0.
-- **EDC/GPR initialisation**: at late init, when RAS is supported for GFX, compute shaders write every VGPR and SGPR once so that the
-  ECC state starts clean (GC 9.x with GFX RAS: one VGPR shader and SGPR shaders dispatched over SEs x CUs; Aldebaran has its own
-  variant with VGPR, 112/96/64-SGPR shaders and a "fault cleaner" shader). A GDS clear (DMA_DATA fill of the GDS) runs first when GDS
-  exists. The shader binaries and dispatch parameters are in the source (open gap).
+- **EDC/GPR initialisation**: at late init, when RAS is supported for GFX, compute shaders write every VGPR, SGPR and LDS location once
+  so that the ECC state starts clean. The full procedure for all GC 9 RAS parts is in 15.8.
 
 ### 15.5 GFXOFF
 
 GFXOFF powers the whole graphics core down when idle. The driver uses it on the Raven family and Renoir, and lets the SMU handle it on
-Vega 12; on the other GC 9 chips GFXOFF is not part of the power-gating set (unverified whether their SMU firmware supports it).
+Vega 12; on the other GC 9 chips GFXOFF is not part of the power-gating set. What the SMU interfaces show for those (Linux
+`powerplay`, `swsmu`):
+
+| Chip | SMU interface | Driver use |
+|---|---|---|
+| Vega 10 (SMU 9) | no GFXOFF feature bit or message in `vega10_ppsmc.h` | none |
+| Vega 12 (SMU 9, `vega12_ppsmc.h`) | feature bit 26 (FEATURE_GFXOFF_BIT), messages AllowGfxOff 0x51 / DisallowGfxOff 0x52 | sent only when the GFXOFF feature mask is set |
+| Vega 20 (SMU 11.0.2) | the same feature bit 26 and messages 0x51 / 0x52 | the powerplay code names the feature and marks it driver-controlled, but never allows it; GC 9.4.0 has no GFXOFF in its power-gating flags |
+| Arcturus (SMU 11.0.2) | no GFXOFF feature in its interface | none (no graphics pipe) |
+| Aldebaran (SMU 13.0.2) | messages EnterGfxoff 0x36 / ExitGfxoff 0x37 | mapped but never sent |
+
+So the Vega 20 and Aldebaran firmware interfaces define GFXOFF control, but whether the firmware honours it on those chips has never
+been exercised by a driver (section 19).
 Requirements and quirks on GC 9.1.0/9.2.2: see 8.3 (RLC firmware), and these boards always have GFXOFF disabled (PCI vendor:device,
 subsystem vendor:device, revision):
 
@@ -2016,6 +2477,65 @@ THM 9 (Vega 10/12) and THM 11 (Vega 20, Arcturus) raise source 0/1 on temperatur
 (DIG_THERM_INTH / DIG_THERM_INTL); the current temperature comes from the THM status register or the SMU metrics table (register names
 per THM version in FirmwarePspSmu.md 5.5). Fan control and thresholds: FirmwarePspSmu.md 15.4-15.5.
 
+### 15.8 GFX RAS: EDC initialisation, error counters, fault cleaner
+
+Source: Linux `gfx_v9_0.c` (`gfx_v9_0_ecc_late_init`, `_do_edc_gds_workarounds`, `_do_edc_gpr_workarounds`, the EDC counter tables
+and query), `gfx_v9_4.c` (Arcturus), `gfx_v9_4_2.c` (Aldebaran), `gfx_v9_4_3.c`. Applies to Vega 20, Arcturus and Aldebaran when RAS
+is enabled for the GFX block (the other chips have no GFX RAS). The register and field lists of every counter are generated into
+[Vega.Ras.md](Vega.Ras.md).
+
+**GDS clear** (cold boot only, not on resume, when the chip has GDS): write `GDS_VMID0_BASE` = 0 and `GDS_VMID0_SIZE` = GDS size, then
+on compute ring 0 emit DMA_DATA (count 5) with CP_SYNC, DST_SEL 1 (GDS), SRC_SEL 2 (immediate data, value 0), ENGINE 0, addresses 0,
+and the byte count = GDS size with RAW_WAIT; wait until the ring's read pointer reaches the write pointer; write `GDS_VMID0_SIZE` = 0.
+The CP firmware of several boards does not update the read pointer when this runs during resume, hence cold boot only.
+
+**GPR initialisation, GC 9.4.0 and 9.4.1** (skipped when compute ring 0 is not ready). One IB holds three dispatches followed by the two
+shaders (each 256-byte aligned). Each dispatch: SET_SH_REG of the register list below (only the first SEs + 6 entries: the six fixed
+registers and one STATIC_THREAD_MGMT per SE), SET_SH_REG `COMPUTE_PGM_LO/HI` = shader address >> 8, DISPATCH_DIRECT (x, 1, 1, initiator
+COMPUTE_SHADER_EN), then EVENT_WRITE type 7 index 4 (CS partial flush). N = SEs x CUs per SH x SHs per SE.
+
+| Dispatch | Shader | NUM_THREAD X/Y/Z | PGM_RSRC1 | PGM_RSRC2 | STATIC_THREAD_MGMT_SEn | x |
+|---|---|---|---|---|---|---|
+| VGPR | VGPR shader (38 dwords; Arcturus 548) | 64 / 4 / 1 | 0x3F (Arcturus 0xBF) | 0x400000 (64 KiB LDS) | 0xFFFFFFFF | 2 N |
+| SGPR 1 | SGPR shader (14 dwords) | 64 / 8 / 1 | 0x240 (80 SGPRs) | 0 | 0x000000FF | N / 2 x 5 |
+| SGPR 2 | same shader | 64 / 8 / 1 | 0x240 | 0 | 0x0000FF00 | N / 2 x 5 |
+
+`COMPUTE_RESOURCE_LIMITS` = 0 in all three. What the shaders do (disassembled for this document from the binary arrays in
+`gfx_v9_0.c`; the binaries are not reproduced): the VGPR shader zeroes v0-v255 through VGPR indexing, eight registers per loop step
+from 248 down, then each wave zeroes its share of LDS with 64-bit pair stores (the lane address is lane x 8 plus a per-wave offset from
+the hardware wave ID); the Arcturus variant first writes 0 to all 256 accumulation registers (a0-a255). The SGPR shader zeroes the
+SGPRs five at a time with relative moves, counting m0 down from 95.
+
+**GPR initialisation, GC 9.4.2 (Aldebaran)**. Skipped during a GPU reset. A write-back buffer of 1 + SEs x 16 x 4 x 10 dwords (one per
+possible SE, CU, SIMD, wave slot) is used to make sure every SIMD gets waves. `run_shader` is as above plus SET_SH_REG
+`COMPUTE_USER_DATA_0..2` = write-back address low, high and a pattern, and dispatches x workgroups. Each shader computes its slot =
+SE (HW_ID bits 15:13) x 640 + CU (bits 11:8) x 40 + SIMD (bits 5:4) x 10 + wave (bits 3:0), stores the pattern at dword slot + 1, spins
+(with s_sleep) until dword 0 holds 0xDEADBEAF, then increments the pattern, stores it, waits on a barrier and zeroes its registers.
+C = number of active CUs.
+
+| Step | Shader | Ring | NUM_THREAD Y | PGM_RSRC1 / RSRC2 / RSRC3 | x | Wait for |
+|---|---|---|---|---|---|---|
+| 1 | 112-SGPR (133 dwords): zeroes m0, VCC, flat_scratch, xnack_mask, exec and s8-s101 (the 96- and 64-SGPR variants: s8-s89, s8-s57) | compute 0 | 8 | 0x340 / 0x6 / 0 | C | waves 0-1 of every SIMD (mask 0b11): C x 4 x 2 slots holding pattern 1 |
+| 2 | 96-SGPR (121 dwords) | compute 1 | 12 | 0x2C0 / 0x6 / 0 | 2 C | waves 2-7 (mask 0b11111100): C x 4 x 6 slots holding 5 |
+| - | write 0xDEADBEAF to dword 0, wait for both fences | | | | | |
+| 3 | 64-SGPR (89 dwords) | compute 0 | 16 | 0x1C0 / 0x6 / 0 | C | waves 0-3 (mask 0b1111): C x 4 x 4 slots holding 0xA; then release |
+| 4 | VGPR (565 dwords): reports its slot, waits on a barrier, zeroes a0-a255, v0-v255 and the LDS | compute 0 | 4 | 0xBF / 0x400006 / 0x3F (accumulation offset 256) | C | wave 0 (mask 0b1): C x 4 slots |
+
+All use NUM_THREAD_X 64, Z 1, RESOURCE_LIMITS 0 and STATIC_THREAD_MGMT_SEn = 0xFFFFFFFF. The wait polls the buffer up to 2000 times
+1 ms apart; if not all waves report, the driver logs the slot map and releases the waves anyway.
+
+**Fault cleaner** (Aldebaran and GC 9.4.3/9.4.4/9.5.0; requested by the KFD to clear fault state; refused when kernel queues are
+disabled): a 6-dword shader that counts s0 down from 0x1000 and ends, dispatched on each XCC's first compute ring with x = C x 4 x 10
+(one wave per slot), NUM_THREAD 64 / 1 / 1, pattern 0xA. Registers on Aldebaran: PGM_RSRC1 0xAF0000, RSRC2 0xC8, RSRC3 0xEA4FAC; on
+GC 9.4.3+: RSRC1 0xAF0000, RSRC2 0xC0, RSRC3 0, and four STATIC_THREAD_MGMT registers.
+
+**Counter query, Vega 20 / Arcturus / Aldebaran.** For each counter register, each SE j and each instance k listed for it in
+Vega.Ras.md: select SE j, SH 0, instance k in `GRBM_GFX_INDEX`, read the register, and for every SEC/DED (or SED) field of that register
+add the field value to the correctable/uncorrectable total; restore full broadcast (0xE0000000). Then read the UTC (VML2, walker,
+UTCL2, ATC L2) counters through their index/count register pairs, and on Aldebaran the error-status registers. The counters clear on
+read (Vega 20, Arcturus); Aldebaran clears them by writing 0 (the procedure per chip is in Vega.Ras.md). MMHUB counters are in the
+same companion; UMC in 9.8, XGMI in 9.2, PCIE_BIF in 7.1a.
+
 ## 16. Quirks and workarounds
 
 | Quirk | Chips | Handling |
@@ -2064,44 +2584,85 @@ GFX9-specific values:
 - The CU bitmap reported to user space is [SE][SH] with the Arcturus remap of 11.8; the always-on CU mask is reported as well.
 - GDS, GWS and OA sizes: 11.8.
 
+
 ## 18. Implementation checklist
 
-1. Identify the chip (1.1, 1.2) and its IP versions and register bases (1.3, 4.2); for Renoir parse the IP discovery table.
+1. Identify the chip (1.1, 1.2) and its IP versions and register bases (1.3, 4.2); for Renoir parse the IP discovery table and check
+   it against the expected Renoir bases of 4.2.
 2. Map BAR5 (registers) and BAR2 (doorbells); size VRAM (9.1); reserve the VBIOS frame buffer (9.9).
-3. NBIO common init: HDP remap, doorbell aperture, SDMA doorbell ranges (7.1).
-4. GMC: golden registers, VGA disable, HDP init, fault defaults, VMID 0 flush, GART enable on GFXHUB then MMHUB(s) (7.2, 9.5).
-5. IH: rings, NBIO IH doorbell range, enable (14.2).
+3. NBIO common init: HDP remap, doorbell aperture, SDMA doorbell ranges (7.1; NBIO 7.4 registers and PCIE_BIF RAS in 7.1a).
+4. GMC: golden registers, VGA disable, HDP init, fault defaults, VMID 0 flush, GART enable on GFXHUB then MMHUB(s) (7.2, 9.5; MMHUB
+   1.7 differences for Aldebaran in 9.5).
+5. IH: rings, NBIO IH doorbell range, enable (14.2); on a VF write `IH_RB_CNTL*` through PSP PROG_REG (13.2a).
 6. PSP: start (discrete) and load the SMU image, then every engine image in order (8.2). Start the SMU (FirmwarePspSmu.md).
-7. GFX: cleaner shader, golden registers, constants (SH_MEM per VMID, GDS clear, RB/CU masks), TCP hash, RLC resume (CSB, SRM list on
-   RLC v2.1, power gating, LBPW), CP resume (KIQ, graphics ring + preamble, kernel compute queues), ring tests, interrupts (7.5-7.9).
+7. GFX: cleaner shader (10.10, only with the firmware versions listed there), golden registers, constants (SH_MEM per VMID, RB/CU
+   masks), TCP hash, RLC resume (CSB, SRM list on RLC v2.1, power gating, LBPW), CP resume (KIQ on MEC2 pipe 1 queue 0, graphics ring +
+   preamble, kernel compute queues on MEC1), ring tests, interrupts (7.5-7.9, 10.1). On a VF route the RLCG-protected writes (6.2).
 8. SDMA: golden registers, un-halt, context switch, gfx and page queues, UTC L1, ring tests (13.1).
-9. Enable clock gating and power gating per chip (15.2, 15.3); allow GFXOFF on APUs (15.5).
-10. Implement job submission: memory sync, VM flush with semaphore, IBs, fences, HDP flush, preemption metadata (10.7, 10.9).
-11. Implement fault handling, TLB flush by PASID, retry faults (9.6, 9.7).
-12. Implement reset: soft reset, per-queue reset, mode 1 / mode 2 / BACO per 15.6.
-13. Expose the user interface values (17); implement the swizzle and mip layout (11.3-11.6) for any CPU-side tiling or for the
-    display path.
-14. Display (DCE 12 / DCN 1.0 / DCN 2.1) and video per their documents.
+9. Video: bare metal per VideoCodecs.md; on a Vega 10 VF build the MMSCH table and start it (13.2a).
+10. Enable clock gating and power gating per chip (15.2, 15.3); allow GFXOFF on APUs (15.5).
+11. RAS chips (Vega 20, Arcturus, Aldebaran): GDS clear and GPR initialisation at late init, SQ watchdog on Aldebaran (15.4, 15.8);
+    UMC counter init and query (9.8); XGMI/WAFL PCS (9.2); GFX/MMHUB counters (Vega.Ras.md); PCIE_BIF (7.1a).
+12. Implement job submission: memory sync, VM flush with semaphore, IBs, fences, HDP flush, preemption metadata (10.7, 10.9).
+13. Implement fault handling, TLB flush by PASID, retry faults (9.6, 9.7).
+14. Implement reset: soft reset, per-queue reset, mode 1 / mode 2 / BACO per 15.6.
+15. Expose the user interface values (17); implement the swizzle and mip layout (11.3-11.6, equations in Vega.SwizzleEquations.md)
+    for any CPU-side tiling or for the display path; displayable DCC per 11.7.
+16. Display (DCE 12 / DCN 1.0 / DCN 2.1) and video per their documents.
+17. GC 9.4.3 and later: per-XCC programming, partitions and doorbell layout 1 (1.5), then the bring-up of Vega.Mi300.md (init order
+    3, hubs 4-5, IH 6, doorbell routing and SDMA 7, per-XCC GC 8, MTYPE 9) before reusing anything else here.
 
 ## 19. Open gaps
 
-- GC 9.4.3 / 9.4.4 / 9.5.0 (MI300 family): partitions, XCD/AID layout, per-XCC register access and memory partitions are not covered.
-- Aldebaran: MMHUB 1.7, UMC 6.7 RAS, XGMI 6.1, SMU 13.0.2 details, the SQ watchdog status decoding, EDC/GPR initialisation shaders
-  and dispatch parameters, the fault-cleaner shader.
-- Arcturus: RAS (gfx_v9_4) counters.
-- Renoir and Green Sardine: exact IP versions of MMHUB, ATHUB, OSSSYS, HDP, NBIO, DF, UMC (taken from the discovery table at run time;
-  OSSSYS 4.3.0 and NBIO 7.0.x in 1.3 are inferred from the driver's version lists, not from a discovery table).
-- DCC, HTILE, CMASK and FMASK addressing equations (RB/pipe equations, DCC key layout) and the bit-level swizzle equation tables
-  (11.6, 11.7) are described only in outline.
-- The cleaner shader binary (10.10): 90 dwords, in the Linux source as the GC 9.4.2 cleaner-shader array of
-  `gfx_v9_0_cleaner_shader.h`; not reproduced here (it is a code blob). Its source-level behaviour is not documented.
-- The EDC/GPR initialisation shaders and their dispatch register settings (15.4) are in `gfx_v9_0.c` and `gfx_v9_4_2.c`; not
-  reproduced.
-- PTE bit 52 naming and use on GC 9 (the Linux VM headers define no flag at bits 52 or 53).
-- SR-IOV: the MMSCH 1.0 initialisation table for UVD/VCE, the PSP register-programming IDs for IH under SR-IOV, the exact list of
-  RLCG-protected registers.
-- NBIO 7.4 init details beyond what AmdgpuCore.md gives (this document covers 6.1, 7.0 and Aldebaran's 7.4.4).
-- UMC 6.x RAS register lists and error-counting procedure.
-- The exact GPU clock read path on APUs with GFXOFF.
-- The ISP 2.0 block on Raven-family APUs.
-- Nothing in this document was checked on hardware.
+
+Each remaining gap is listed under the reason it is still open.
+
+Needs a hardware test (the documented behaviour is recorded above; only a run on a real board can confirm it):
+
+- **SQ_TIMEOUT_STATUS bit layout (Aldebaran, 15.4).** The header gives one 32-bit WAVE_TIMEOUT field; the driver's test
+  (i << 1) & status does not pick single bits. Searched: `gfx_v9_4_2.c`, `gc_9_4_2_sh_mask.h`, `gc_9_4_3_sh_mask.h`, Mesa `src/amd`,
+  igt-gpu-tools. Experiment: with the watchdog in report-only mode (TIMEOUT_FATAL_DISABLE = 1, short PERIOD_SEL), launch one
+  never-ending wave on a known SIMD and slot and read the status register of its CU.
+- RLCG register access on a Vega 10 / Vega 20 VF (6.2): that the RLC firmware accepts every register of the list and reports
+  0x1000000 (not in range) for others.
+- MMSCH 1.0 table (13.2a): the read-modify-write combination rule ((old & mask) | data) and the VCE_STATUS entry whose words look
+  swapped compared with bare metal; run on a Vega 10 VF and read back UVD_STATUS / VCE_STATUS after init.
+- GFXOFF on Vega 20 (AllowGfxOff 0x51) and Aldebaran (EnterGfxoff 0x36): the SMU interfaces define the messages, but no driver ever
+  sends them; check `PWR_MISC_CNTL_STATUS` / SMUIO GFXOFF status after sending them on an idle GPU.
+- Rendering unaligned (non-RB-, non-pipe-aligned) DCC on a GFX9 APU with more than one RB (11.7): Mesa never does it; render a test
+  pattern with unaligned DCC and compare with an uncompressed render.
+- The swizzle and metadata equations of Vega.SwizzleEquations.md were checked only against the address library's own algorithm
+  (3840 configurations, no mismatch) and the worked examples of 11.6; a CPU-side readback of GPU-written surfaces on each chip would
+  confirm them. Boards with harvested SEs or RBs (Vega 20, Renoir) need their own `GB_ADDR_CONFIG` read and the tables regenerated.
+- Fault cleaner and GPR initialisation on partially harvested Aldebaran boards (15.8): the driver itself notes the algorithm does not
+  work for every CU configuration (it is skipped during reset).
+- Nothing in this document or its companions was checked on hardware.
+
+No public source:
+
+- **ISP 2.0 (Raven family).** No register header, driver or specification for ISP 2.0 is available (Linux drives only ISP 4.1.x;
+  Mesa has none; the discovery images carry no ISP entry). The version and segment bases are in 13.3. The graphics, compute, display
+  and video paths do not use it; only a camera driver would. Experiment: none possible without documentation; reading the ISP
+  segment (0x18000 / 0x0240B000 on Renoir) on hardware would only show reset values.
+
+Hardware internals a driver does not need (stated where they occur):
+
+- **PTE bits 52 and 53 (9.4).** Neither Linux nor Mesa defines them on GC 9 and no public specification read here names them; Linux
+  writes them as 0 for every mapping, and so should any driver. Searched: `amdgpu_vm.h`, `gmc_v9_0.c`, Mesa `src/amd`.
+- **Renoir / Green Sardine DF and UMC versions (1.3).** No discovery image for these chips is in linux-firmware; every DF version the
+  driver accepts for them selects the same DF 1.7 code, and Renoir has no UMC programming, so a driver works without the exact
+  values (it reads them from the on-chip discovery table anyway). Searched: `amdgpu_discovery.c`, `df_v1_7.c`, `gmc_v9_0.c`,
+  linux-firmware `amdgpu/`.
+- **OSSSYS (IH) instances on MI300 AIDs 1-3 (Vega.Mi300.md 6.1).** Linux programs only OSSSYS instance 0 on AID 0, and interrupts of
+  every die reach it tagged with their node ID, so a driver works with that one IH. Whether the other AIDs have their own IH block,
+  and the absolute segment bases of every MI300 instance, are not known: no MI300 discovery image is published and Linux has no
+  `*_ip_offset.h` for the family. Searched: `vega20_ih.c`, `aqua_vanjaram.c`, `amdgpu_discovery.c`, the OSSSYS instance uses in
+  `drivers/gpu/drm/amd/amdgpu`, linux-firmware `amdgpu/`. Experiment: dump the IP discovery table of a real MI300 and list its
+  OSSSYS instances and bases.
+
+Covered by another document:
+
+- SMU 13.0.6 / 13.0.12 / 13.0.14 (MI300 class): messages in [FirmwarePspSmu.SmuMessages.md](FirmwarePspSmu.SmuMessages.md)
+  (`smu_v13_0_6_ppsmc.h`), driver tables in [FirmwarePspSmu.TablesSmu13.md](FirmwarePspSmu.TablesSmu13.md), maps in
+  [FirmwarePspSmu.SwsmuMaps.md](FirmwarePspSmu.SwsmuMaps.md), bring-up in [FirmwarePspSmu.md](FirmwarePspSmu.md).
+

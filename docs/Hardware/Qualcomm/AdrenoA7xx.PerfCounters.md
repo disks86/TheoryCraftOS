@@ -1055,13 +1055,20 @@ Used by: UFC, BV_UFC.
 
 ## a7xx_gbif_perfcounter_select
 
-Not used by any group above: neither open driver programs the GBIF counters. The database defines 81 values (0 to 80); the
+Not used by any group above: neither Mesa nor mainline Linux programs the GBIF counters; Qualcomm's KGSL does. The database defines 81 values (0 to 80); the
 60 values named A7XX_PERF_GBIF_RESERVED_n are omitted here. Registers (A6XX-A7XX layout, `a6xx.xml`): GBIF_PERF_PWR_CNT_EN 0x03cc0,
 GBIF_PERF_PWR_CNT_CLR 0x03cc1, GBIF_PERF_CNT_SEL 0x03cc2, GBIF_PERF_PWR_CNT_SEL 0x03cc3, four performance counters
 GBIF_PERF_CNT_LOW0..3 0x03cc4..0x03cc7 with GBIF_PERF_CNT_HIGH0..3 0x03cc8..0x03ccb (low and high are not adjacent, unlike the
-RBBM counters), and three power counters GBIF_PWR_CNT_LOW0..2 0x03ccc..0x03cce, GBIF_PWR_CNT_HIGH0..2 0x03ccf..0x03cd1. How
-the four countables are packed into GBIF_PERF_CNT_SEL and the meaning of the enable and clear bits are not in the database
-(unverified; see Open gaps in the main document).
+RBBM counters), and three power counters GBIF_PWR_CNT_LOW0..2 0x03ccc..0x03cce, GBIF_PWR_CNT_HIGH0..2 0x03ccf..0x03cd1. Programming
+(KGSL `adreno_gen7_perfcounter.c`, graphics-kernel `gfx-kernel.lnx.16.0.r15-rel` 7f4e7b27; not in the database):
+
+1. Performance counter i (0 to 3): countable (at most 0xff) in GBIF_PERF_CNT_SEL bits 8i+7:8i.
+2. Power counter i (0 to 2): countable in GBIF_PERF_PWR_CNT_SEL bits 8i+7:8i (the power countables are not named in the
+   database).
+3. Clear: set the counter's bit in GBIF_PERF_PWR_CNT_CLR, then clear it again (write 1, then 0). Bit i is performance counter i,
+   bit 16+i is power counter i.
+4. Enable: set the same bit in GBIF_PERF_PWR_CNT_EN.
+5. The count is the 64-bit value HIGHi:LOWi.
 
 | Value | Countable |
 |---|---|
