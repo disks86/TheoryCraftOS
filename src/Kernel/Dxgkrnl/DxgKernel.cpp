@@ -2393,7 +2393,7 @@ NtStatus Kernel::escape(ProcessId pid, Handle device, ConstByteView request, Byt
                           for (graphics::BlendState& t : desc.target_blend) t.constant[c] = constant[c];
                         }
                         // (and, after that, tagged parts in any order, each at most once: a tag, the count of the words that follow, the words)
-                        bool seen_raster = false, seen_step_rates = false, seen_lines = false, seen_forced = false, seen_gl = false;
+                        bool seen_raster = false, seen_step_rates = false, seen_lines = false, seen_forced = false, seen_gl = false, seen_gl_bias = false;
                         while (!in.at_end()) {
                           const uint32_t tag = in.le32(), words = in.le32();
                           if (!in.ok()) [[unlikely]] return status::kInvalidParameter;
@@ -2432,6 +2432,16 @@ NtStatus Kernel::escape(ProcessId pid, Handle device, ConstByteView request, Byt
                             desc.points = points;
                             desc.separate_back_fill = back != 0;
                             desc.back_fill_mode = static_cast<graphics::FillMode>(back_mode);
+                            continue;
+                          }
+                          if (tag == kPipelineGlBiasTag) {
+                            // kPipelineGlBiasTag: OpenGL polygon offset (modes, units and factor as float bits)
+                            const uint32_t modes = in.le32(), units = in.le32(), factor = in.le32();
+                            if (seen_gl_bias || words != kPipelineGlBiasWords || !in.ok() || (modes & ~7u) != 0) [[unlikely]] return status::kInvalidParameter;
+                            seen_gl_bias = true;
+                            desc.depth_bias_modes = static_cast<uint8_t>(modes);
+                            __builtin_memcpy(&desc.depth_bias_units, &units, 4);
+                            __builtin_memcpy(&desc.depth_bias_factor, &factor, 4);
                             continue;
                           }
                           if (tag == kPipelineStepRateTag) {

@@ -14166,6 +14166,17 @@ void test_gl_rasterizer_state() {
         {kPipelineGlRasterTag, 8, 0, 1, four, one, big, 0, 1, 3},     // back fill mode 3
     };
     for (const std::vector<uint32_t>& b : bad) CHECK(request(b) == status::kInvalidParameter);
+    // ('GLB1': OpenGL polygon offset modes, units and factor; bad counts, modes, NaN values and the part twice)
+    const uint32_t unit = __builtin_bit_cast(uint32_t, 1.5f), factor = __builtin_bit_cast(uint32_t, -0.5f);
+    const std::vector<uint32_t> bias = {kPipelineGlBiasTag, kPipelineGlBiasWords, 7, unit, factor};
+    CHECK(request(bias) == status::kSuccess);
+    CHECK(request({kPipelineGlBiasTag, kPipelineGlBiasWords, 0, 0, 0}) == status::kSuccess);
+    CHECK(request({kPipelineGlBiasTag, 4, 7, unit, factor, 0}) == status::kInvalidParameter);
+    CHECK(request({kPipelineGlBiasTag, kPipelineGlBiasWords, 8, unit, factor}) == status::kInvalidParameter);
+    CHECK(request({kPipelineGlBiasTag, kPipelineGlBiasWords, 1, nan, factor}) == status::kInvalidParameter);
+    std::vector<uint32_t> bias_twice = bias;
+    bias_twice.insert(bias_twice.end(), bias.begin(), bias.end());
+    CHECK(request(bias_twice) == status::kInvalidParameter);
     // (bit flips: a request is taken or refused as invalid, never anything else - and the kernel stays sound, which the sanitizers watch)
     uint32_t taken = 0, refused = 0;
     for (size_t word = 0; word < part.size(); ++word)

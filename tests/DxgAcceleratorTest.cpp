@@ -379,6 +379,7 @@ void test_transfers() {
         const char* arrays_why = nullptr;
         const char* patch_each_why = nullptr;
         const char* tess_geometry_why = nullptr;
+        const char* polygon_offset_why = nullptr;
       } seen;
       const uint32_t wrong = webgl::run_accel_conformance(a, acc, [](void* c, const webgl::AccelSceneResult& r) {
         Seen* s = static_cast<Seen*>(c);
@@ -399,6 +400,7 @@ void test_transfers() {
           if (strstr(r.name, "tessellation: arrays per control point")) s->arrays_why = r.why;
           if (strstr(r.name, "tessellation: levels and a patch vector written by each invocation")) s->patch_each_why = r.why;
           if (strstr(r.name, "tessellation and geometry together")) s->tess_geometry_why = r.why;
+          if (strcmp(r.name, "polygon offset") == 0) s->polygon_offset_why = r.why;
         }
       }, &seen);
       CHECK(wrong == 0);
@@ -409,6 +411,7 @@ void test_transfers() {
       CHECK(seen.arrays_why && strcmp(seen.arrays_why, "a control shader reading output registers across invocations after barrier() is not supported") == 0);
       CHECK(seen.patch_each_why && strcmp(seen.patch_each_why, "patch outputs written by control shader invocations are not supported") == 0);
       CHECK(seen.tess_geometry_why && strcmp(seen.tess_geometry_why, "geometry after tessellation is not supported by the device") == 0);
+      CHECK(seen.polygon_offset_why == nullptr);
       printf("DxgAccelerator: %d conformance scene(s), %d on the CPU, %u wrong\n", seen.scenes, seen.not_taken, wrong);
       CHECK(webgl::accelerator() == nullptr);
     }

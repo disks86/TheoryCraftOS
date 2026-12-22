@@ -4101,8 +4101,10 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
   if (static_cast<uint32_t>(back.compare) > 7 || static_cast<uint32_t>(back.fail_op) > 7 || static_cast<uint32_t>(back.depth_fail_op) > 7 || static_cast<uint32_t>(back.pass_op) > 7) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
   const graphics::DepthBias& bias = d.depth_bias;
   if ((bias.unorm_bits != 0 && bias.unorm_bits != 16 && bias.unorm_bits != 24) || bias.constant != bias.constant || bias.slope != bias.slope || bias.clamp != bias.clamp) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
+  if ((d.depth_bias_modes & ~7u) != 0 || !(d.depth_bias_units >= -1e6f && d.depth_bias_units <= 1e6f) || !(d.depth_bias_factor >= -1e6f && d.depth_bias_factor <= 1e6f)) [[unlikely]]
+    return pipeline_refused(status::kInvalidParameter, __LINE__);
   const bool back_fill = d.separate_back_fill && d.back_fill_mode != d.fill_mode;   // (the back faces filled apart from the front ones)
-  const bool raster_state = d.fill_mode != graphics::FillMode::Solid || back_fill || bias.enabled() || !d.depth_clip || d.separate_back_stencil;
+  const bool raster_state = d.fill_mode != graphics::FillMode::Solid || back_fill || bias.enabled() || d.depth_bias_modes != 0 || !d.depth_clip || d.separate_back_stencil;
   if (raster_state && !(caps_.features2 & graphics::kFeature2RasterizerState)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   // (OpenGL's rasterizer state: a point fill or the back faces' own fill mode, flat varyings from the last vertex, sized points - a size and range that are numbers in 0 ..
   // kMaxPointSize, the least not above the greatest)
@@ -4203,6 +4205,9 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
   pd.color_target_count = d.color_target_count;
   pd.fill_mode = d.fill_mode;
   pd.depth_bias = d.depth_bias;
+  pd.depth_bias_modes = d.depth_bias_modes;
+  pd.depth_bias_units = d.depth_bias_units;
+  pd.depth_bias_slope = d.depth_bias_factor;
   pd.depth_clip = d.depth_clip;
   pd.separate_back_stencil = d.separate_back_stencil;
   pd.back_stencil = d.back_stencil;

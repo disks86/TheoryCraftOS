@@ -291,7 +291,8 @@ accumulation images are named allocations of the surface's accelerator target (`
   with them the first time it is drawn with clip planes on.
 - State the device has goes with the draw: blend factors and equations, the colour mask and the depth function (`AccelState::custom_blend`), culling, scissor and
   viewport, lines and points one pixel wide, each draw buffer's own blending and mask (`glBlendFunci`, `glColorMaski`, `glEnablei`: `AccelState::per_target`, the
-  device's independent blend), `glPolygonOffset` (`AccelState::depth_bias_*`, virgl's rasterizer offset), instanced draws (`gl_InstanceID` is the INSTANCEID
+  device's independent blend), `glPolygonOffset` (`AccelState::depth_bias_*`, the device's polygon offset for triangles, lines or points: virgl's rasterizer
+  offset, or the Dxgkrnl pipeline's `depth_bias_modes` / `depth_bias_units` / `depth_bias_factor`), instanced draws (`gl_InstanceID` is the INSTANCEID
   system value; attributes with a divisor go after the vertices, one value per instance: `AccelState::instanced`), the stencil test on framebuffer objects
   and on the default framebuffer when it has a stencil plane (`GlSurface` uses a D24S8 target; stencil clears and transfers use the device's stencil copy),
   alpha test (a fragment `KILL_IF` against the constant row `kTgsiAlphaRef`), logic ops (`AccelState::logic_op_enable` / `logic_op`, replacing blending),

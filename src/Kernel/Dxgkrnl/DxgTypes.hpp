@@ -434,6 +434,10 @@ constexpr uint32_t kPipelineForcedSamplesWords = 1;
 // part's, which takes 2 (FillMode::Point, kFeature3PolygonModes) as well.
 constexpr uint32_t kPipelineGlRasterTag = 0x31524C47;   // 'GLR1'
 constexpr uint32_t kPipelineGlRasterWords = 8;
+// ... and OpenGL's polygon offset (PipelineDesc::depth_bias_modes, depth_bias_units, depth_bias_factor), 3 words: the primitive modes the offset applies to (bit 0 triangles,
+// bit 1 lines, bit 2 points: glPolygonOffset), the units and the factor (floats' bits; kFeature2RasterizerState when any mode is set).
+constexpr uint32_t kPipelineGlBiasTag = 0x31424C47;   // 'GLB1'
+constexpr uint32_t kPipelineGlBiasWords = 3;
 // The escape CreatePipeline's flags word: 1 depth test, 2 depth write, 4 alpha blend, 8 the fragment shader stands in for none (PipelineDesc::stand_in_fragment).
 constexpr uint32_t kPipelineFlagStandInFragment = 8;
 
@@ -488,6 +492,8 @@ struct PipelineDesc {
   graphics::PointState points;
   bool separate_back_fill = false;
   graphics::FillMode back_fill_mode = graphics::FillMode::Solid;
+  uint8_t depth_bias_modes = 0;   // glPolygonOffset: bit 0 triangles, bit 1 lines, bit 2 points (GraphicsPipelineDesc::depth_bias_modes)
+  float depth_bias_units = 0, depth_bias_factor = 0;
 };
 
 // --- Presenting -----------------------------------------------------------------------

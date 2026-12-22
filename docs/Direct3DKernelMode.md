@@ -1251,6 +1251,11 @@ sized points (0, 1), the point size, the least and the greatest (floats' bits), 
 (0 .. 2). 'RST1''s fill mode takes 2 as well. A part with a count other than 8, cut short, given twice or with a value out of range (a NaN or a size outside 0 ..
 `kMaxPointSize`, the least above the greatest) is `kInvalidParameter`; a pipeline that needs a feature its device does not have is `kNotSupported`.
 
+OpenGL's polygon offset (`glPolygonOffset`: `GraphicsPipelineDesc::depth_bias_modes`, `depth_bias_units`, `depth_bias_slope`) goes in the tagged part
+**`kPipelineGlBiasTag` ('GLB1', 0x31424C47, `kPipelineGlBiasWords` 3)**: the modes (bit 0 triangles, 1 lines, 2 points), the units and the factor (floats' bits); needs
+`kFeature2RasterizerState` when any mode is set. The kernel copies `PipelineDesc::depth_bias_modes` / `depth_bias_units` / `depth_bias_factor` into the device pipeline; the
+CPU renderer applies them in `raster_triangle`, `draw_line`, `draw_point` and `point_fill`, virgl and Venus use their rasterizer's polygon offset.
+
 Tests: `DxgkrnlTest`'s `test_gl_rasterizer_state` (flat varyings first and last for lists, strips, fans, lines and line strips; points of one pixel without sized points, from
 the shader, from the pipeline, clamped up, down and to at least 1; the sprite coordinates at both origins; the point fill with and without culling, the back faces filled
 apart and the other way round, sized points of a point fill; Direct3D 9 `oPts` and `PSIZE`; the TGSI; bad values and a device without the bits; the 'GLR1' part, cut short,

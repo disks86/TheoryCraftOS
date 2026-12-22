@@ -608,7 +608,7 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   l.mip_images = caps.mipmaps;
   l.instancing = (f & graphics::kFeatureInstancing) && caps.max_vertex_buffers >= 2;
   l.independent_blend = (f & graphics::kFeatureIndependentBlend) && l.blend_state;
-  l.depth_bias = false;
+  l.depth_bias = (f2 & graphics::kFeature2RasterizerState) != 0;
   l.layered_textures = (f & graphics::kFeatureTextureKinds) != 0;
   l.stencil = caps.stencil;
   l.logic_ops = (f2 & graphics::kFeature2LogicOps) != 0;
@@ -1787,7 +1787,10 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
     d.stencil.write_mask = s.stencil_write_mask;
   }
   if (s.depth_bias_modes) {
-    if (!limits_.depth_bias || !finite_within(bias_slope, 1e6f) || !finite_within(bias_units, 1e6f)) return 0;
+    if (!limits_.depth_bias || (s.depth_bias_modes & ~7u) != 0 || !finite_within(bias_slope, 1e6f) || !finite_within(bias_units, 1e6f)) return 0;
+    d.depth_bias_modes = s.depth_bias_modes;
+    d.depth_bias_units = bias_units;
+    d.depth_bias_factor = bias_slope;
   }
   dxgk::Handle made = 0;
   if (kernel_.create_pipeline(p.pid, p.device, d, &made) != dxgk::status::kSuccess || !made) return 0;
@@ -1837,7 +1840,7 @@ bool DxgAccelerator::draw_checks(const Program& p, const webgl::AccelState& s, C
   if (s.custom_blend && !limits_.blend_state) return false;
   if (s.per_target && !limits_.independent_blend) return false;
   if (s.clip_mask && !limits_.clip_distances) return false;
-  if (s.depth_bias_modes && !limits_.depth_bias) return false;
+  if (s.depth_bias_modes && (!limits_.depth_bias || (s.depth_bias_modes & ~7u) != 0)) return false;
   if (s.stencil_test && !limits_.stencil) return false;
   if (s.logic_op_enable && (!limits_.logic_ops || s.logic_op >= 16)) return false;
   if (s.line_mode > 3 || (s.line_mode != 0 && !limits_.line_modes)) return false;

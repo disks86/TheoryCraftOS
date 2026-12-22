@@ -1664,6 +1664,15 @@ struct LineQuad {
   bool front;
 };
 
+// OpenGL's polygon offset (glPolygonOffset): when `mode_bit` names the primitive, the depth bias of its units and factor.
+float polygon_offset_bias(const GraphicsPipelineDesc& pd, uint32_t mode_bit, float max_slope, float max_z) {
+  if ((pd.depth_bias_modes & mode_bit) == 0) return 0.0f;
+  DepthBias b;
+  b.constant = pd.depth_bias_units;
+  b.slope = pd.depth_bias_slope;
+  return depth_bias_value(b, max_slope, max_z);
+}
+
 // `outline` says which edges of the triangle are edges of the primitive (bit 0 a-b, bit 1 b-c, bit 2 c-a): what a wireframe fill draws.
 void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVertex& b, const ScreenVertex& c, uint8_t outline, const LineQuad* line = nullptr) {
   const GraphicsPipelineDesc& pd = s.pipeline->desc();
@@ -1674,18 +1683,19 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
   if (!line && pd.cull_mode == CullMode::Back && !front) return;
   if (!line && pd.cull_mode == CullMode::Front && front) return;
 
-  // The depth bias of the triangle: from the slope of its plane of window depths and its largest depth.
+  // (the fill mode of the triangle's facing: point fills were drawn by draw_triangle - point_fill -, from the polygon before it was split into these)
+  const FillMode fill = line ? FillMode::Solid : !front && pd.separate_back_fill ? pd.back_fill_mode : pd.fill_mode;
+  if (fill == FillMode::Point) return;
+  // The depth bias of the triangle: from the slope of its plane of window depths and its largest depth (Direct3D's DepthBias, or OpenGL's polygon offset for its mode).
   float bias = line ? line->bias : 0.0f;
-  if (!line && pd.depth_bias.enabled()) {
+  const uint32_t mode_bit = fill == FillMode::Wireframe ? 2u : 1u;
+  if (!line && (pd.depth_bias.enabled() || (pd.depth_bias_modes & mode_bit))) {
     const float dzdx = ((b.z - a.z) * (c.y - a.y) - (c.z - a.z) * (b.y - a.y)) / area, dzdy = ((c.z - a.z) * (b.x - a.x) - (b.z - a.z) * (c.x - a.x)) / area;
     const float sx = dzdx < 0 ? -dzdx : dzdx, sy = dzdy < 0 ? -dzdy : dzdy;
     float max_z = a.z > b.z ? a.z : b.z;
     if (c.z > max_z) max_z = c.z;
-    bias = depth_bias_value(pd.depth_bias, sx > sy ? sx : sy, max_z);
+    bias = pd.depth_bias.enabled() ? depth_bias_value(pd.depth_bias, sx > sy ? sx : sy, max_z) : polygon_offset_bias(pd, mode_bit, sx > sy ? sx : sy, max_z);
   }
-  // (the fill mode of the triangle's facing: point fills were drawn by draw_triangle - point_fill -, from the polygon before it was split into these)
-  const FillMode fill = line ? FillMode::Solid : !front && pd.separate_back_fill ? pd.back_fill_mode : pd.fill_mode;
-  if (fill == FillMode::Point) return;
   if (fill == FillMode::Wireframe) {
     if (outline & 1) raster_line(s, a, b, bias, front);
     if (outline & 2) raster_line(s, b, c, bias, front);
@@ -2381,12 +2391,13 @@ void draw_point(const DrawState& s, const ClipVertex& a) {
   s.flat_varyings = a.varying;
   s.primitive_rate = a.shading_rate;
   const float size = s.pipeline->point_size(a.point_size);
+  const float bias = polygon_offset_bias(s.pipeline->desc(), 4u, 0.0f, v.z);
   if (size > 0.0f) {
     if (a.position.x < -a.position.w || a.position.x > a.position.w || a.position.y < -a.position.w || a.position.y > a.position.w) return;
-    return raster_point(s, v, size, true, 0.0f);
+    return raster_point(s, v, size, true, bias);
   }
   const int32_t x = static_cast<int32_t>(v.x < 0 ? v.x - 1 : v.x), y = static_cast<int32_t>(v.y < 0 ? v.y - 1 : v.y);   // (floor, as far as the pixel it falls in goes)
-  fragment_at(s, x, y, v.z, v.inv_w, v.varying);
+  fragment_at(s, x, y, v.z + bias, v.inv_w, v.varying);
 }
 
 // A line one pixel wide: a step per pixel along the longer axis, the other coordinate and the varyings interpolated (perspective-correct) along it.
@@ -2413,7 +2424,18 @@ void draw_line(const DrawState& s, const ClipVertex& a, const ClipVertex& b) {
   ScreenVertex sp = to_screen(s, p, varyings), sq = to_screen(s, q, varyings);
   sp.bary_lin = linear_barycentrics(p.bary, a.position.w, b.position.w, 1.0f);
   sq.bary_lin = linear_barycentrics(q.bary, a.position.w, b.position.w, 1.0f);
-  raster_line(s, sp, sq, 0.0f, true);
+  float bias = 0.0f;
+  if (s.pipeline->desc().depth_bias_modes & 2u) {
+    const float dx = sq.x - sp.x, dy = sq.y - sp.y, dz = sq.z - sp.z;
+    float slope = 0.0f;
+    if (dx != 0.0f) slope = dz / dx < 0 ? -dz / dx : dz / dx;
+    if (dy != 0.0f) {
+      const float sy = dz / dy < 0 ? -dz / dy : dz / dy;
+      if (sy > slope) slope = sy;
+    }
+    bias = polygon_offset_bias(s.pipeline->desc(), 2u, slope, sp.z > sq.z ? sp.z : sq.z);
+  }
+  raster_line(s, sp, sq, bias, true);
 }
 
 // A quadrilateral line (LineMode::QuadrilateralWide, Narrow): the rectangle `width` pixels wide whose middle line runs from v0 to v1, as two triangles (the samples, or the pixel centres,
@@ -2524,7 +2546,7 @@ bool point_fill(const DrawState& s, const ScreenVertex* sv, const ClipVertex* po
   if ((pd.cull_mode == CullMode::Back && !front) || (pd.cull_mode == CullMode::Front && front)) return true;
   // (the triangle's depth bias, from the plane of its first three corners)
   float bias = 0.0f;
-  if (pd.depth_bias.enabled()) {
+  if (pd.depth_bias.enabled() || (pd.depth_bias_modes & 4u)) {
     const ScreenVertex &a = sv[0], &b = sv[1], &c = sv[2];
     const float tri = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
     if (tri != 0) {
@@ -2532,7 +2554,7 @@ bool point_fill(const DrawState& s, const ScreenVertex* sv, const ClipVertex* po
       const float ax = dzdx < 0 ? -dzdx : dzdx, ay = dzdy < 0 ? -dzdy : dzdy;
       float max_z = a.z > b.z ? a.z : b.z;
       max_z = c.z > max_z ? c.z : max_z;
-      bias = depth_bias_value(pd.depth_bias, ax > ay ? ax : ay, max_z);
+      bias = pd.depth_bias.enabled() ? depth_bias_value(pd.depth_bias, ax > ay ? ax : ay, max_z) : polygon_offset_bias(pd, 4u, ax > ay ? ax : ay, max_z);
     }
   }
   for (uint32_t i = 0; i < n; ++i) {
