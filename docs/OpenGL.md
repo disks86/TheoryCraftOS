@@ -45,7 +45,8 @@ What it reports: `GL_VERSION` "3.3.0 Compatibility Profile", `GL_SHADING_LANGUAG
 Texture units: 16 for every stage (`GL_MAX_TEXTURE_IMAGE_UNITS`, vertex and combined alike), all a program's. `glDrawPixels` borrows the last two for its
 own quad and puts back what they held. The GL 3.0-3.2 commands a 3.3 renderer looks up by name are all there: `glBindFragDataLocation` (a shader's
 `layout(location)` first, then the bound colour, then the lowest free colours for the rest), the integer texture-parameter and vertex-attribute queries,
-conditional rendering (the draws are made: the same picture, more work), `glSampleMaski` / `glGetMultisamplefv` (one sample, at the centre),
+conditional rendering (the draws and clears between glBeginConditionalRender and glEndConditionalRender are discarded while the occlusion query's result is 0
+or false), `glSampleMaski` / `glGetMultisamplefv` (one sample, at the centre),
 `glTexImage2D/3DMultisample` (the storage of one sample a texel: a framebuffer can render into one) and `glTexBuffer` (kept and reported). Sampling a
 multisample or buffer texture (`sampler2DMS`, `samplerBuffer`) is not in GLSL yet. Unigine Heaven's GL renderer looks up all of these.
 
@@ -306,7 +307,11 @@ accumulation images are named allocations of the surface's accelerator target (`
   depth clamp (`AccelLimits::depth_clamp`, `AccelState::depth_clamp`: `GL_DEPTH_CLAMP` turns off near/far clipping on the device), fragment
   `gl_PrimitiveID` (`PRIM_ID` input), and occlusion queries (`GL_SAMPLES_PASSED`, `GL_ANY_SAMPLES_PASSED`, `GL_ANY_SAMPLES_PASSED_CONSERVATIVE`:
   `AccelLimits::occlusion_queries`, `IAccelerator::begin_query` / `end_query` / `query_result`; DxgAccelerator records Dxgkrnl `BeginQuery` / `EndQuery`
-  commands into the stream, splitting an open query across a flush with `kQueryAccumulate`, and combines its count with samples from any CPU draw).
+  commands into the stream, splitting an open query across a flush with `kQueryAccumulate`, and combines its count with samples from any CPU draw),
+  and conditional rendering (`AccelLimits::conditional_render`, `IAccelerator::begin_conditional_render` / `end_conditional_render`: DxgAccelerator writes
+  Dxgkrnl `SetPredication` commands that reference the query-result allocation, so the kernel leaves the predicated draws and clears out when the result is zero
+  or false, and counts results a stream or an earlier stream left pending before it reads the value; GlContext also evaluates the condition for clears and CPU
+  draws so the CPU image state stays exact).
   What it has not (vertex streams, primitive and time queries, integer or signed textures ...) keeps the draw on the CPU.
 - Framebuffer objects draw on the device too (`GlAccel.cpp`). Every texture and renderbuffer image can have a copy on the device (`Image::hw`, an
   `AccelImage`: `IAccelerator::create_image` of RGBA8, sRGB RGBA8, RGBA32F or depth), which draws render into (`draw_images`, up to 8 colour images, fragment

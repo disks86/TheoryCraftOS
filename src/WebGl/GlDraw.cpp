@@ -743,6 +743,9 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
     }
   }
 
+  // Conditional rendering that runs on the device leaves the draw to the stream predicate (Dxgkrnl evaluates the query result). Without one
+  // (the CPU, or a query whose samples came from CPU draws) the result is evaluated here and a false condition discards the draw.
+  if (conditional_render_active() && !conditional_on_device_ && conditional_discard()) return true;
   // The 3D hardware takes the draw. With an accelerator installed a refusal is final: the accelerator moves the context to the CPU-renderer
   // adapter (DxgAccelerator::ensure_fallback) and tries again; there is no per-draw CPU rasterizer fallback any more. Selection and transform
   // feedback still run the stage machines on the CPU, and the host tests keep the CPU path as their reference (TCOS_TEST_GL_CPU_REFERENCE).
@@ -750,6 +753,7 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
   bool cpu_draw = false;
   if (!desktop.primitive_sink && (mode <= 6 || p->has_extra())) {
     if (hw_draw(*p, target, mode, first, count, index_type, idx, indexed, instances)) return true;
+    if (conditional_render_active() && conditional_discard()) return true;
     cpu_draw = true;      // (the host tests compare against the CPU reference)
     if (!cpu_draw) {
       set_error(INVALID_OPERATION);
@@ -758,6 +762,7 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
     hw_textures_changed();      // (the CPU draws: into images that may be textures)
     if (target.is_default) hw_cpu_write("a draw into the default framebuffer on the CPU");
   } else {
+    if (conditional_render_active() && conditional_discard()) return true;
     cpu_draw = true;
     if (!cpu_draw) {
       ++hw_stats_.cpu_draws;
@@ -779,9 +784,11 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
   const bool capture_draw = tf_active_ || rasterizer_discard_;
   if (!desktop.primitive_sink && !capture_draw && (mode <= 6 || p->has_extra())) {
     if (hw_draw(*p, target, mode, first, count, index_type, idx, indexed, instances)) return true;
+    if (conditional_render_active() && conditional_discard()) return true;
     set_error(INVALID_OPERATION);
     return false;
   }
+  if (conditional_render_active() && conditional_discard()) return true;
   if (desktop.primitive_sink) {
     if (target.is_default) hw_cpu_write("a draw in selection or feedback mode");
     hw_textures_changed();
@@ -1007,6 +1014,7 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
   bool ok = true;
   // Geometry and tessellation stages, adjacency and patches: GlStages.cpp.
   if (p->has_extra() || mode >= 0xA) {
+    if (conditional_render_active() && conditional_discard()) return true;
     ok = draw_through_stages(*p, mode, count, instances, first, idx, index_type, indexed, restart_ok, restart_val, run_vertex, shade_vertex, emit_triangle, emit_line, rs, pipe, tf);
     if (pipe.occlusion) {
       if (pipe.occlusion->target == 0x8914) pipe.occlusion->result += pipe.samples;
@@ -1171,6 +1179,8 @@ void GlContext::clear(uint32_t mask) {
   Target t;
   resolve_target(draw_fb_, true, &t, 0, false);
   if (!t.ok) return;
+  // A clear discarded by conditional rendering changes nothing (the CPU's pending clears that hw_apply_pending_clears replays ran before it).
+  if (!hw_clearing_cpu_ && conditional_render_active() && conditional_discard()) return;
   int32_t x0 = 0, y0 = 0, x1 = static_cast<int32_t>(t.w), y1 = static_cast<int32_t>(t.h);
   if (scissor_test_) {
     const int32_t k = static_cast<int32_t>(t.ss);
@@ -1273,6 +1283,7 @@ void GlContext::clear_buffer(uint32_t buffer, int32_t drawbuffer, const uint32_t
   Target t;
   resolve_target(draw_fb_, true, &t);
   if (!t.ok) return;
+  if (conditional_render_active() && conditional_discard()) return;
   if (t.is_default) hw_cpu_write();
   int32_t x0 = 0, y0 = 0, x1 = static_cast<int32_t>(t.w), y1 = static_cast<int32_t>(t.h);
   if (scissor_test_) {

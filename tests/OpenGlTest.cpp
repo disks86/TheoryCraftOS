@@ -887,7 +887,7 @@ static void test_gl3_commands() {
   glClear(GL_COLOR_BUFFER_BIT);
   glEnableVertexAttribArray(0);
   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
-  // conditional rendering: drawn (the same picture as skipping an occluded draw would give); nested and unmatched calls are errors
+  // conditional rendering: a query with no samples discards the draw, one that passed draws it; nested, unmatched and bad arguments are errors
   GLuint query = 0;
   glGenQueries(1, &query);
   glBeginQuery(0x8914 /* GL_SAMPLES_PASSED */, query);
@@ -901,6 +901,15 @@ static void test_gl3_commands() {
   CHECK(glGetError() == GL_INVALID_OPERATION);
   glBeginConditionalRender(12345, GL_QUERY_WAIT);
   CHECK(glGetError() == GL_INVALID_VALUE);
+  glBeginConditionalRender(query, 0x1234);
+  CHECK(glGetError() == GL_INVALID_ENUM);
+  CHECK(near(pixel(30, 30), 0, 0, 0));
+  glBeginQuery(0x8914, query);
+  glDrawArrays(GL_TRIANGLES, 0, 6);
+  glEndQuery(0x8914);
+  glBeginConditionalRender(query, GL_QUERY_WAIT);
+  glDrawArrays(GL_TRIANGLES, 0, 6);
+  glEndConditionalRender();
   glDisableVertexAttribArray(0);
   CHECK(near(pixel(30, 30), 0, 0, 255));
   glUseProgram(0);

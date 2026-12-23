@@ -279,6 +279,7 @@ class Adapter::StreamRunner {
   // (a refusal's line from kDeviceLineBase on is the device's: IGraphicsDevice::last_submit_failure plus this)
   static constexpr uint32_t kDeviceLineBase = 1000000;
   bool skip_draw_ = false;   // (fit_textures: the draw or dispatch being checked is left out)
+  bool skip_ = false;        // (SetPredication: the rendering commands are left out for the query's result)
   static constexpr uint32_t kPipelineStatistics1Values = graphics::kPipelineStatisticCount + 3;   // (and the amplification and mesh shader invocations and mesh primitives: none)
   static constexpr uint32_t kMaxStreamQueryValues = kPipelineStatistics1Values;
   static_assert(kMaxStreamQueryValues == sizeof(StreamQuery::sums) / sizeof(StreamQuery::sums[0]), "StreamQuery::sums holds every value");
@@ -736,6 +737,7 @@ class Adapter::StreamRunner {
       case Op::GenerateMipmaps: return generate_mipmaps(p);
       case Op::BeginQuery: return begin_query(p);
       case Op::EndQuery: return end_query(p);
+      case Op::SetPredication: return set_predication(p);
       case Op::BindUav: return bind_uav(p);
       case Op::BindConstantBuffer: return bind_constant_buffer(p);
       case Op::SetStreamOutput: return set_stream_output(p);
@@ -836,6 +838,41 @@ class Adapter::StreamRunner {
     return status::kSuccess;
   }
 
+  // SetPredication [allocation_index (kNoAllocation: none), offset, flags]: whether the rendering commands that follow are left out, from the 64-bit
+  // value of a query result buffer. A query of this stream that ended before it is counted and written first (flush), as is an earlier stream's pending
+  // result; a query still open on those bytes is refused.
+  NtStatus set_predication(ByteReader& p) {
+    const uint32_t index = p.le32(), offset = p.le32(), flags = p.le32();
+    if (!exact(p) || in_pass_ || (flags & ~kPredicationInverted)) return kBad;
+    if (index == kNoAllocation) {
+      if (offset || flags) return kBad;
+      skip_ = false;
+      return status::kSuccess;
+    }
+    if (!(adapter_.caps_.features & graphics::kFeatureOcclusionQueries)) return kBad;
+    Allocation* a = alloc(index);
+    if (!a || !a->is_query_result() || offset % 8 || offset > a->desc().size || a->desc().size - offset < 8) return kBad;
+    for (const StreamQuery& q : queries_.view()) {
+      if (!q.open || q.allocation != a) continue;
+      const uint64_t bytes = uint64_t{query_values(q.kind)} * 8;
+      if (offset < q.offset + bytes && q.offset < offset + 8) return kBad;
+    }
+    if (!exec_) {   // (checked; the result is read when the stream runs)
+      skip_ = false;
+      return status::kSuccess;
+    }
+    NtStatus s = flush();   // (results of this stream's queries ended before here are written now)
+    if (s != status::kSuccess) [[unlikely]] return s;
+    if (a->results_pending()) adapter_.complete_pending_results(*a, offset, 8);
+    ConstByteView value;
+    if (!a->backing().try_subview(offset, 8, &value)) [[unlikely]] return device_state_failure(__LINE__);
+    ByteReader r(value);
+    const uint64_t result = r.le64();
+    if (!r.ok()) [[unlikely]] return device_state_failure(__LINE__);
+    skip_ = (flags & kPredicationInverted) ? result != 0 : result == 0;
+    return status::kSuccess;
+  }
+
   NtStatus begin_pass(ByteReader& p) {
     const uint32_t color_index = p.le32(), depth_index = p.le32(), flags = p.le32();
     graphics::Vec4 clear;
@@ -932,11 +969,11 @@ class Adapter::StreamRunner {
     pass.color = color->image();
     pass.depth = depth ? depth->image() : nullptr;
     // (a pass opened again after a split - split_pass - keeps what was drawn into its targets)
-    pass.clear_color = !replaying_ && (flags & kPassClearColor) != 0;
+    pass.clear_color = !replaying_ && !skip_ && (flags & kPassClearColor) != 0;
     pass.clear_color_value = clear;
-    pass.clear_depth = !replaying_ && (flags & kPassClearDepth) != 0;
+    pass.clear_depth = !replaying_ && !skip_ && (flags & kPassClearDepth) != 0;
     pass.clear_depth_value = clear_depth;
-    pass.clear_stencil = !replaying_ && (flags & kPassClearStencil) != 0;
+    pass.clear_stencil = !replaying_ && !skip_ && (flags & kPassClearStencil) != 0;
     pass.clear_stencil_value = static_cast<uint8_t>(clear_stencil);
     for (uint32_t n = 0; n < extra_count; ++n) pass.extra_colors[n] = extras[n]->image();
     for (uint32_t n = 0; n <= graphics::kMaxColorTargets; ++n) pass.first_layer[n] = first_layer[n], pass.layer_count[n] = layer_count[n], pass.level[n] = level[n];
@@ -1006,6 +1043,7 @@ class Adapter::StreamRunner {
     if (!plain && !(adapter_.caps_.features & graphics::kFeatureResolveModes) && !(colour_extreme && (adapter_.caps_.features2 & graphics::kFeature2ColorResolveModes))) return kBad;
     unbind_textures_of(to);
     if (!exec_) return status::kSuccess;
+    if (skip_) return status::kSuccess;
     NtStatus s = resident(*to);
     if (s == status::kSuccess) s = resident(*from);
     if (s == status::kSuccess) s = ensure_cb();
@@ -1031,6 +1069,7 @@ class Adapter::StreamRunner {
       return refuse(__LINE__);
     unbind_textures_of(to);
     if (!exec_) return status::kSuccess;
+    if (skip_) return status::kSuccess;
     NtStatus s = resident(*to);
     if (s == status::kSuccess) s = resident(*from);
     if (s == status::kSuccess) s = ensure_cb();
@@ -1150,7 +1189,7 @@ class Adapter::StreamRunner {
     }
     if (!images_fit(*compute_)) [[unlikely]] return refuse(__LINE__);   // (the storage images it declares: bound, and of what it declared)
     if (both_planes(compute_->texture_mask())) [[unlikely]] return refuse(__LINE__);   // (a depth buffer's two planes at once)
-    if (x == 0 || y == 0 || z == 0 || !exec_) return status::kSuccess;
+    if (x == 0 || y == 0 || z == 0 || !exec_ || skip_) return status::kSuccess;
     const NtStatus s = ensure_cb();
     if (s != status::kSuccess) [[unlikely]] return s;
     align_planes(compute_->texture_mask(), graphics::kMaxTextureUnits);
@@ -1556,6 +1595,7 @@ class Adapter::StreamRunner {
     }
     if (count == 0) return status::kSuccess;
     if (!exec_) return status::kSuccess;
+    if (skip_) return status::kSuccess;
 
     if (indexed && vertices && pipeline_->per_vertex_slots() && !(adapter_.caps_.features3 & graphics::kFeature3BoundedVertexReads)) {
       // The index values: every vertex the draw can reach must be inside the vertex buffers. (The lowest and highest index of the run, scanned once for each
@@ -1761,6 +1801,7 @@ class Adapter::StreamRunner {
                        dst->layers() == 1 && src->layers() == 1;
     if (!plain && !(adapter_.caps_.features2 & graphics::kFeature2MipmappedLayers) && (is_compressed(sf) || dst->mip_levels() != 1 || src->mip_levels() != 1)) return kBad;
     if (!exec_) return status::kSuccess;
+    if (skip_) return status::kSuccess;
     // On the device, where it can copy between the two as they are (IImage::copies_from): recorded in its place, with nothing read back or uploaded and no
     // wait. Only images the device alone has to be right about - not a heap's memory seen through two allocations, a mirror, a reserved texture, or a
     // staging copy the CPU reads next.
@@ -1909,6 +1950,7 @@ class Adapter::StreamRunner {
     if (uint64_t{doff} + bytes > dst->desc().size || uint64_t{soff} + bytes > src->desc().size) return kBad;
     if (dst == src && doff < soff + uint64_t{bytes} && soff < doff + uint64_t{bytes}) return kBad;
     if (!exec_) return status::kSuccess;
+    if (skip_) return status::kSuccess;
     if (src->results_pending()) adapter_.complete_pending_results(*src, soff, bytes);   // (an earlier stream's results that the copy reads)
     // (... and those it writes over: older bytes must not land on newer ones. Results left pending elsewhere in the destination stay pending: a program
     // resolves list after list into one read-back buffer, each into bytes of its own, and must not wait for the list before at every one)
@@ -1956,6 +1998,7 @@ class Adapter::StreamRunner {
     if (first > reserved->tile_count() || count > reserved->tile_count() - first || uint64_t{count} * kTileBytes > buffer->desc().size || offset > buffer->desc().size - uint64_t{count} * kTileBytes)
       return kBad;
     if (!exec_) return status::kSuccess;
+    if (skip_) return status::kSuccess;
     NtStatus s = flush();
     if (s != status::kSuccess) [[unlikely]] return s;
     if (!mm_.copy_tiles(*reserved, first, count, *buffer, offset, direction == 1)) [[unlikely]] return status::kInvalidDeviceState;
@@ -2001,6 +2044,7 @@ class Adapter::StreamRunner {
     uint64_t level_offset = 0, level_bytes = 0;
     if (!image->subresource_range(level, layer, &level_offset, &level_bytes)) [[unlikely]] return refuse(__LINE__);
     if (!exec_) return status::kSuccess;
+    if (skip_) return status::kSuccess;
     // What was recorded runs first when it could see the copy: it uses the image, whose new contents go to the device when the image is next used, before the
     // recorded commands run; or the newest of either is the GPU's, or to come from it. A buffer's bytes into an image that nothing recorded uses - a program
     // filling its textures between draws, a layer of an array at a time - are copied in the backing as the stream stands, as copy_buffer does.
@@ -2771,6 +2815,7 @@ class Adapter::StreamRunner {
     if (!a || !a->is_image() || !(a->desc().flags & kAllocTexture) || a->mip_levels() < 2 || is_compressed(a->desc().format) || is_integer(a->desc().format) || a->desc().samples != 1) return kBad;
     if (!(adapter_.caps_.features2 & graphics::kFeature2MipmappedLayers) && (a->layers() != 1 || is_wide(a->desc().format))) return kBad;
     if (!exec_) return status::kSuccess;
+    if (skip_) return status::kSuccess;
     NtStatus s = flush();
     if (s != status::kSuccess) [[unlikely]] return s;
     if (!mm_.read_back(*a) || !generate_levels_cpu(*a)) [[unlikely]] return status::kInvalidDeviceState;

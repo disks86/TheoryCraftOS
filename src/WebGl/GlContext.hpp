@@ -614,6 +614,7 @@ struct QueryObj {
   IAccelerator* fence_owner = nullptr;
   uint32_t accel_query = 0;      // the device's occlusion query (IAccelerator::begin_query), when it runs there
   IAccelerator* accel_query_owner = nullptr;
+  bool deleted = false;          // deleted while active or used for conditional rendering: freed when neither
 };
 
 struct TransformFeedbackObj {
@@ -1015,6 +1016,10 @@ class GlContext final : public shader::ITextureHost {
   void query_counter(uint32_t id, uint32_t target);
   bool query_result(uint32_t id, uint32_t pname, uint64_t* out);
   uint32_t current_query(uint32_t target, uint32_t index = 0) const;
+  // Conditional rendering (GL 3.0): rendering commands between begin and end are discarded when the occlusion query's result is 0 or false.
+  void begin_conditional_render(uint32_t id, uint32_t mode);
+  void end_conditional_render();
+  bool conditional_render_active() const { return conditional_query_ != 0; }
 
   // --- misc queries
   bool get_integer(uint32_t pname, double* out, uint32_t* count);   // numeric parameters (arrays up to 4)
@@ -1047,6 +1052,9 @@ class GlContext final : public shader::ITextureHost {
   Vao* current_vao_ptr() { return vao_at(vao_id_); }
   SamplerObj* sampler_at(uint32_t id) { return id && id <= objects_->samplers.count() ? objects_->samplers[id - 1].get() : nullptr; }
   QueryObj* query_at(uint32_t id) { return id && id <= queries_.count() ? queries_[id - 1].get() : nullptr; }
+  void release_query(uint32_t id);
+  // Whether the active conditional rendering discards the next rendering command (evaluates the query's result on the CPU if not known yet).
+  bool conditional_discard();
 
   Image* texture_image(Texture* t, uint32_t target, int32_t level);   // the image for a (face) target and level, or null
   Image* make_texture_image(Texture* t, uint32_t target, int32_t level);
@@ -1177,6 +1185,11 @@ class GlContext final : public shader::ITextureHost {
   uint32_t program_ = 0, vao_id_ = 0, tf_bound_ = 0;
   uint32_t query_active_[4] = {0, 0, 0, 0};
   uint32_t prim_queries_[2][4] = {};      // the GL_PRIMITIVES_GENERATED [0] and GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN [1] query of each vertex stream
+  uint32_t conditional_query_ = 0;        // the query object of the active conditional rendering (0: none)
+  uint32_t conditional_mode_ = 0;
+  IAccelerator* conditional_accel_ = nullptr;   // the accelerator whose stream is predicated
+  bool conditional_on_device_ = false;    // draws and clears are predicated on the device (Dxgkrnl evaluates the result)
+  bool conditional_known_ = false, conditional_pass_ = true;   // the result, once evaluated on the CPU
 
   // state
   bool blend_ = false, cull_ = false, depth_test_ = false, stencil_test_ = false, scissor_test_ = false, offset_fill_ = false, dither_ = true, rasterizer_discard_ = false;

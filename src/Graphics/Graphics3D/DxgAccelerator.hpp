@@ -188,6 +188,10 @@ class DxgAccelerator final : public webgl::IAccelerator {
   Buffer* buffer_at(uint32_t handle);
   Fence* fence_at(uint32_t handle);
   Query* query_at(uint32_t handle);
+  bool begin_conditional_render(uint32_t query, bool inverted);
+  void end_conditional_render();
+  bool apply_predicate();
+  void set_operation_predicate(uint32_t query, bool inverted) { operation_predicate_ = query; operation_predicate_inverted_ = inverted; }
   uint32_t add_buffer(UniquePointer<Buffer>&& b);
   uint32_t add_fence(UniquePointer<Fence>&& f);
   uint32_t add_query(UniquePointer<Query>&& q);
@@ -205,6 +209,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
   dxgk::Handle make_image(webgl::AccelFormat format, uint32_t w, uint32_t h, uint32_t layers, webgl::AccelKind kind, uint32_t levels, uint64_t flags);
   bool flush_stream();
   bool ensure_stream_room(uint32_t allocations, uint64_t bytes);
+  void reset_stream_predicate() { stream_predicate_ = 0; stream_predicate_inverted_ = false; stream_predicate_written_ = false; }
   bool present_surface_locked(uint32_t surface, uint64_t window, dxgk::ProcessId* out_pid, dxgk::Handle* out_source, dxgk::Handle* out_fence);
   void signal_target_fence(Target& t);
   uint32_t add_texture(UniquePointer<Texture>&& t);
@@ -257,6 +262,10 @@ class DxgAccelerator final : public webgl::IAccelerator {
   dxgk::Handle vertex_handle_ = 0;
   uint64_t vertex_capacity_ = 0;
   dxgk::CommandWriter stream_;
+  uint32_t operation_predicate_ = 0;   // (the query whose result predicates the operation being recorded)
+  bool operation_predicate_inverted_ = false;
+  uint32_t stream_predicate_ = 0;      // (the predicate last written into stream_)
+  bool stream_predicate_inverted_ = false, stream_predicate_written_ = false;
   AllocList stream_allocs_;
   dxgk::Handle stream_owned_[40] = {};
   uint32_t stream_owned_count_ = 0;

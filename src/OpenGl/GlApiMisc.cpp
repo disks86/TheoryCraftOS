@@ -751,18 +751,18 @@ void GlApi::glDeleteQueries(GLsizei n, UserPtr ids) {
   }
 }
 uint64_t GlApi::glIsQuery(GLuint id) { return id && query_names_.object(id) != 0; }
-// Conditional rendering (GL 3.0): the draws between Begin and End are made whatever the query found. That is what the NO_WAIT modes allow when the result
-// is not there yet; for the WAIT modes it draws what would have been skipped - more work, the same picture, since a query's draws are the ones that would
-// not be seen (an occlusion test). The errors are GL's.
+// Conditional rendering (GL 3.0): the draws and clears between Begin and End are discarded when the occlusion query's result is 0 or false. The context
+// predicates them on the device (a Dxgkrnl stream predicate) or skips them on the CPU; the errors are GL's.
 void GlApi::glBeginConditionalRender(GLuint id, GLenum mode) {
-  if (conditional_render_) { error(GL_INVALID_OPERATION); return; }
+  if (gl_.conditional_render_active()) { error(GL_INVALID_OPERATION); return; }
   if (mode != GL_QUERY_WAIT && mode != GL_QUERY_NO_WAIT && mode != GL_QUERY_BY_REGION_WAIT && mode != GL_QUERY_BY_REGION_NO_WAIT) { error(GL_INVALID_ENUM); return; }
-  if (id == 0 || !glIsQuery(id)) { error(GL_INVALID_VALUE); return; }
-  conditional_render_ = true;
+  const uint32_t object = id && query_names_.known(id) ? query_names_.object(id) : 0;
+  if (!object) { error(GL_INVALID_VALUE); return; }
+  gl_.begin_conditional_render(object, mode);
 }
 void GlApi::glEndConditionalRender() {
-  if (!conditional_render_) { error(GL_INVALID_OPERATION); return; }
-  conditional_render_ = false;
+  if (!gl_.conditional_render_active()) { error(GL_INVALID_OPERATION); return; }
+  gl_.end_conditional_render();
 }
 
 // Multisampling state (GL 3.2): one sample per pixel here, at the pixel's centre; the mask word is kept (GL_MAX_SAMPLE_MASK_WORDS is 1).

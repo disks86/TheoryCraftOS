@@ -174,6 +174,80 @@ void test_occlusion_queries() {
   }
 }
 
+// Conditional rendering through DxgAccelerator and Dxgkrnl: a predicate references the query-result buffer, so the kernel leaves the draws and clears out when the
+// device query's result is 0. A stream flush inside conditional rendering re-emits the predicate in the next stream.
+void test_conditional_render() {
+  HostAllocator a;
+  {
+    FakeScreen screen(8, 6);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok() && acc.limits().occlusion_queries && acc.limits().conditional_render);
+      if (!acc.ok()) return;
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, true, 32, 32, attrs);
+        gl.desktop.active = true;
+        const char* vs = "#version 150\nin vec2 pos; void main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n";
+        const char* fs = "#version 150\nout vec4 o; void main(){ o = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+        const uint32_t p = make_program(gl, vs, fs);
+        gl.use_program(p);
+        const float v[] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+        const uint32_t buf = gl.create_buffer();
+        gl.bind_buffer(0x8892, buf);
+        gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(v), sizeof v), 0, 0x88E4);
+        const int32_t pl = gl.get_attrib_location(p, "pos");
+        CHECK(pl >= 0);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 8, 0, false);
+        const uint32_t q = gl.create_query();
+        CHECK(q != 0);
+        // A query with zero samples: the conditional clear and both draws are skipped, though a readback flushes the stream between the draws.
+        gl.begin_query(0x8914, q);
+        gl.end_query(0x8914);
+        gl.clear_color(0, 0, 1, 1);
+        gl.clear(0x4000);
+        gl.begin_conditional_render(q, 0x8E13);      // GL_QUERY_WAIT
+        gl.clear_color(1, 0, 0, 1);
+        gl.clear(0x4000);
+        gl.draw_arrays(4, 0, 6, 1);
+        uint8_t probe[4] = {};
+        gl.read_pixels(0, 0, 1, 1, 0x1908, 0x1401, ByteView(probe, 4));
+        gl.draw_arrays(4, 0, 6, 1);
+        gl.end_conditional_render();
+        CHECK(pixel(gl, 16, 16) == 0xFF0000FFu);
+        CHECK(gl.hardware_stats().cpu_draws == 0);
+        // A query that passed samples: the predicated clear and draw execute, across a readback flush between them.
+        gl.begin_query(0x8914, q);
+        gl.draw_arrays(4, 0, 6, 1);
+        gl.end_query(0x8914);
+        gl.clear_color(0, 0, 1, 1);
+        gl.clear(0x4000);
+        gl.begin_conditional_render(q, 0x8E13);
+        gl.clear_color(0, 1, 0, 1);
+        gl.clear(0x4000);
+        gl.read_pixels(0, 0, 1, 1, 0x1908, 0x1401, ByteView(probe, 4));
+        gl.draw_arrays(4, 0, 6, 1);
+        gl.end_conditional_render();
+        CHECK(pixel(gl, 16, 16) == 0xFFFF0000u);
+        gl.delete_object('q', q);
+        CHECK(gl.get_error() == 0);
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+}
+
 // Phase 7: a pipeline refused by the hardware adapter moves the context to the CPU-renderer adapter; its objects are copied once and the reason is logged.
 void test_cpu_adapter_fallback() {
   HostAllocator a;
@@ -971,6 +1045,7 @@ void test_bound_contexts_multithreaded() {
 
 int main() {
   test_occlusion_queries();
+  test_conditional_render();
   test_cpu_adapter_fallback();
   test_hull_refusal_logging();
   test_kernel_client_binding();

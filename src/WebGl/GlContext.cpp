@@ -270,13 +270,12 @@ void GlContext::delete_object(uint32_t kind, uint32_t id) {
     case 'q':
       if (id <= queries_.count() && queries_[id - 1]) {
         QueryObj& q = *queries_[id - 1];
-        if (q.fence && q.fence_owner) q.fence_owner->destroy_fence(q.fence);
-        q.fence = 0;
-        q.fence_owner = nullptr;
-        if (q.accel_query && q.accel_query_owner) q.accel_query_owner->destroy_query(q.accel_query);
-        q.accel_query = 0;
-        q.accel_query_owner = nullptr;
-        queries_[id - 1].reset();
+        // (an active query object, or one whose result conditional rendering uses, is freed after it is no longer in use)
+        if (q.active || conditional_query_ == id) {
+          q.deleted = true;
+          break;
+        }
+        release_query(id);
       }
       break;
     case 'x': if (id <= tfs_.count()) tfs_[id - 1].reset(); if (tf_bound_ == id) tf_bound_ = 0; break;
@@ -1302,15 +1301,29 @@ void GlContext::begin_query(uint32_t target, uint32_t id, uint32_t index) {
   q->target = target;
   q->active = true;
   q->ended = false;
+  q->deleted = false;
   q->result = 0;
   q->start = target == 0x88BF ? now_ns() : 0;      // GL_TIME_ELAPSED
   active = id;
+}
+
+void GlContext::release_query(uint32_t id) {
+  QueryObj* q = query_at(id);
+  if (!q) return;
+  if (q->fence && q->fence_owner) q->fence_owner->destroy_fence(q->fence);
+  q->fence = 0;
+  q->fence_owner = nullptr;
+  if (q->accel_query && q->accel_query_owner) q->accel_query_owner->destroy_query(q->accel_query);
+  q->accel_query = 0;
+  q->accel_query_owner = nullptr;
+  queries_[id - 1].reset();
 }
 
 void GlContext::end_query(uint32_t target, uint32_t index) {
   if (!known_query_target(target)) { set_error(INVALID_ENUM); return; }
   if (index >= 4 || (index && !primitive_query(target))) { set_error(INVALID_VALUE); return; }
   uint32_t& active = primitive_query(target) ? prim_queries_[target == 0x8C88][index] : query_active_[query_slot(target)];
+  const uint32_t id_of_active = active;
   QueryObj* q = query_at(active);
   if (!q || q->target != target) { set_error(INVALID_OPERATION); return; }
   q->active = false;
@@ -1327,6 +1340,7 @@ void GlContext::end_query(uint32_t target, uint32_t index) {
     q->fence_owner = nullptr;
   }
   active = 0;
+  if (q->deleted) release_query(id_of_active);
 }
 
 void GlContext::query_counter(uint32_t id, uint32_t target) {
@@ -1383,6 +1397,62 @@ bool GlContext::query_result(uint32_t id, uint32_t pname, uint64_t* out) {
 uint32_t GlContext::current_query(uint32_t target, uint32_t index) const {
   if (index >= 4) return 0;
   return primitive_query(target) ? prim_queries_[target == 0x8C88][index] : query_active_[query_slot(target)];
+}
+
+void GlContext::begin_conditional_render(uint32_t id, uint32_t mode) {
+  if (conditional_query_) { set_error(INVALID_OPERATION); return; }
+  if (mode != 0x8E13 && mode != 0x8E14 && mode != 0x8E15 && mode != 0x8E16) {      // GL_QUERY_WAIT / _NO_WAIT / _BY_REGION_WAIT / _BY_REGION_NO_WAIT
+    set_error(INVALID_ENUM);
+    return;
+  }
+  QueryObj* q = query_at(id);
+  if (!q) { set_error(INVALID_VALUE); return; }
+  if (q->target != 0x8914 && q->target != 0x8C2F && q->target != 0x8D6A) { set_error(INVALID_OPERATION); return; }   // GL_SAMPLES_PASSED, GL_ANY_SAMPLES_PASSED (conservative)
+  if (q->active) { set_error(INVALID_OPERATION); return; }
+  conditional_query_ = id;
+  conditional_mode_ = mode;
+  conditional_on_device_ = false;
+  conditional_accel_ = nullptr;
+  conditional_known_ = false;
+  conditional_pass_ = true;
+  // Samples from CPU draws make a query passed already (their result is added to the device's).
+  if (q->result != 0) {
+    conditional_known_ = true;
+    conditional_pass_ = true;
+    return;
+  }
+  IAccelerator* owner = q->accel_query_owner;
+  if (owner && q->accel_query && owner->limits().conditional_render && owner->begin_conditional_render(q->accel_query, false)) {
+    conditional_on_device_ = true;
+    conditional_accel_ = owner;
+  }
+}
+
+void GlContext::end_conditional_render() {
+  if (!conditional_query_) { set_error(INVALID_OPERATION); return; }
+  if (conditional_on_device_ && conditional_accel_) conditional_accel_->end_conditional_render();
+  const uint32_t id = conditional_query_;
+  conditional_query_ = 0;
+  conditional_mode_ = 0;
+  conditional_on_device_ = false;
+  conditional_accel_ = nullptr;
+  conditional_known_ = false;
+  conditional_pass_ = true;
+  QueryObj* q = query_at(id);
+  if (q && q->deleted && !q->active) release_query(id);
+}
+
+// Evaluates the condition on the CPU (waiting for the result if needed). The device predicate path keeps its result for the stream; a clear or a CPU draw
+// asks here, and a query result that is already read is reused.
+bool GlContext::conditional_discard() {
+  if (!conditional_query_) return false;
+  if (!conditional_known_) {
+    uint64_t value = 0;
+    if (!query_result(conditional_query_, 0x8866, &value)) value = 0;
+    conditional_pass_ = value != 0;
+    conditional_known_ = true;
+  }
+  return !conditional_pass_;
 }
 
 // --- Parameters ---------------------------------------------------------------------------------------------------------------------------------------------

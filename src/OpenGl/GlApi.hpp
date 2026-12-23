@@ -285,7 +285,6 @@ class GlApi {
   void client_state(uint32_t array, bool on);
   bool list_expand_draw(uint32_t op, ConstByteView command);
   uint32_t user_program_ = 0;      // the engine's id of the program glUseProgram chose
-  bool conditional_render_ = false;      // between glBeginConditionalRender and glEndConditionalRender (drawing is not skipped: see GlApiMisc.cpp)
   uint32_t sample_mask_ = ~0u;           // glSampleMaski word 0 (kept and reported; there is no multisampled drawing)
   bool coherent_maps_ = false;
   void sync_coherent_maps();

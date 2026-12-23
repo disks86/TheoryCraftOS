@@ -4703,6 +4703,82 @@ void test_occlusion_queries() {
     CHECK(query_count(e, results, 7) == 512);
   }
 
+  // Predication: SetPredication leaves out the draws and clears that follow while the result buffer's value there is 0; a result the stream ended
+  // with pending is counted before it is read, and clearing the predication lets the commands run again.
+  {
+    auto clear_color = [&](graphics::Vec4 color, uint32_t flags) {
+      CommandWriter c(e.allocator);
+      c.begin_pass(0, 2, flags, color, 1, 0);
+      c.end_pass();
+      return c.ok() && e.render(c, {rt, rt2, ds, vb, far_vb, results}) == status::kSuccess;
+    };
+    CHECK(clear_color({0, 0, 1, 1}, kPassClearColor | kPassClearDepth));      // (blue, depth 1)
+    // A query that counts the green triangle (256 samples): its depth 0.5, colour green.
+    CommandWriter w(e.allocator);
+    w.begin_pass(0, 2, 0, {0, 0, 0, 0}, 1, 0);
+    w.bind_pipeline(pipe);
+    w.push_constants(floats(identity, 16));
+    w.bind_vertex_buffer(3);
+    w.begin_query(5, 0);
+    w.draw(3);
+    w.end_query();
+    w.end_pass();
+    CHECK(w.ok() && e.render(w, {rt, rt2, ds, vb, far_vb, results}) == status::kSuccess);
+    CHECK(query_count(e, results, 0) == 256);
+    // Predicate on the nonzero result: the draw executes (equal depth 0.5 passes).
+    CHECK(e.clear(rt, {0, 0, 1, 1}) == status::kSuccess);      // (colour blue, depth stays 0.5)
+    CommandWriter yes(e.allocator);
+    yes.set_predication(5, 0);
+    yes.begin_pass(0, 2, 0, {0, 0, 0, 0}, 1, 0);
+    yes.bind_pipeline(pipe);
+    yes.push_constants(floats(identity, 16));
+    yes.bind_vertex_buffer(3);
+    yes.draw(3);
+    yes.end_pass();
+    CHECK(yes.ok() && e.render(yes, {rt, rt2, ds, vb, far_vb, results}) == status::kSuccess);
+    CHECK(close8(e.pixel(rt, 8, 8) & 0xFF, 0) && close8(e.pixel(rt, 8, 8) >> 8 & 0xFF, 255) && close8(e.pixel(rt, 8, 8) >> 16 & 0xFF, 0));
+    // Predicate on a zero result (offset 8): the clear to red and the draw are both left out, and a query over the skipped draw counts 0.
+    CommandWriter no(e.allocator);
+    no.begin_query(5, 8);
+    no.end_query();
+    no.set_predication(5, 8);
+    no.begin_pass(0, 2, kPassClearColor, {1, 0, 0, 1}, 1, 0);
+    no.bind_pipeline(pipe);
+    no.push_constants(floats(identity, 16));
+    no.bind_vertex_buffer(3);
+    no.begin_query(5, 16);
+    no.draw(3);
+    no.end_query();
+    no.end_pass();
+    CHECK(no.ok() && e.render(no, {rt, rt2, ds, vb, far_vb, results}) == status::kSuccess);
+    CHECK(query_count(e, results, 1) == 0 && query_count(e, results, 2) == 0);
+    CHECK(close8(e.pixel(rt, 8, 8) & 0xFF, 0) && close8(e.pixel(rt, 8, 8) >> 8 & 0xFF, 255) && close8(e.pixel(rt, 8, 8) >> 16 & 0xFF, 0));
+    // A result the query's stream left pending (offset 24): the next stream's predicate completes it before reading.
+    CommandWriter pending(e.allocator);
+    pending.begin_pass(0, 2, 0, {0, 0, 0, 0}, 1, 0);
+    pending.bind_pipeline(pipe);
+    pending.push_constants(floats(identity, 16));
+    pending.bind_vertex_buffer(3);
+    pending.begin_query(5, 24);
+    pending.draw(3);
+    pending.end_query();
+    pending.end_pass();
+    CHECK(pending.ok() && e.render(pending, {rt, rt2, ds, vb, far_vb, results}) == status::kSuccess);
+    CommandWriter read(e.allocator);
+    read.set_predication(5, 24);
+    read.begin_pass(0, kNoAllocation, kPassClearColor, {1, 0, 0, 1}, 1, 0);
+    read.end_pass();
+    CHECK(read.ok() && e.render(read, {rt, rt2, ds, vb, far_vb, results}) == status::kSuccess);
+    CHECK(close8(e.pixel(rt, 8, 8) & 0xFF, 0) && close8(e.pixel(rt, 8, 8) >> 8 & 0xFF, 0) && close8(e.pixel(rt, 8, 8) >> 16 & 0xFF, 255));
+    // Clearing the predication: commands run again.
+    CommandWriter none(e.allocator);
+    none.set_predication(kNoAllocation);
+    none.begin_pass(0, kNoAllocation, kPassClearColor, {0, 1, 0, 1}, 1, 0);
+    none.end_pass();
+    CHECK(none.ok() && e.render(none, {rt, rt2, ds, vb, far_vb, results}) == status::kSuccess);
+    CHECK(close8(e.pixel(rt, 8, 8) & 0xFF, 0) && close8(e.pixel(rt, 8, 8) >> 8 & 0xFF, 255) && close8(e.pixel(rt, 8, 8) >> 16 & 0xFF, 0));
+  }
+
   {
     FakeScreen screen(8, 6);
     graphics::SoftwareDevice inner(e.allocator, &screen);
@@ -4793,6 +4869,13 @@ void test_occlusion_queries() {
   CHECK(refused([&](CommandWriter& c) { c.begin_pass(0, kNoAllocation, 0, {}, 1, 0); c.begin_query(3, 0); c.end_query(); c.end_pass(); }));       // a vertex buffer
   CHECK(refused([&](CommandWriter& c) { c.begin_pass(0, kNoAllocation, 0, {}, 1, 0); c.begin_query(0, 0); c.end_query(); c.end_pass(); }));       // an image
   CHECK(refused([&](CommandWriter& c) { c.begin_pass(0, kNoAllocation, 0, {}, 1, 0); c.begin_query(9, 0); c.end_query(); c.end_pass(); }));       // no such allocation
+  CHECK(refused([&](CommandWriter& c) { c.set_predication(3, 0, 0); }));                                               // a predicate on a vertex buffer
+  CHECK(refused([&](CommandWriter& c) { c.set_predication(5, 4, 0); }));                                               // offset not a multiple of 8
+  CHECK(refused([&](CommandWriter& c) { c.set_predication(5, 64, 0); }));                                              // past the result buffer
+  CHECK(refused([&](CommandWriter& c) { c.set_predication(5, 0, 2); }));                                               // flags it does not have
+  CHECK(refused([&](CommandWriter& c) { c.begin_query(5, 0); c.set_predication(5, 0); c.end_query(); }));               // a query still open on those bytes
+  CHECK(refused([&](CommandWriter& c) { c.begin_pass(0, kNoAllocation, 0, {}, 1, 0); c.set_predication(5, 0); c.end_pass(); }));   // inside a pass
+  CHECK(refused([&](CommandWriter& c) { c.set_predication(kNoAllocation, 4, 0); }));                                   // clearing with an offset
   // The limit: kMaxOcclusionQueries queries are fine, one more is not.
   {
     CommandWriter c(e.allocator);

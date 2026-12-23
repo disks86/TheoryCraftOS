@@ -88,6 +88,7 @@ struct AccelLimits {
   bool separate_fill_modes = false;   // AccelState::separate_fill (front and back fill modes apart)
   bool blend_constant = false;    // AccelState::blend_constant with the constant BlendFactor values
   bool occlusion_queries = false; // begin_query/end_query/query_result: occlusion queries drawn on the device
+  bool conditional_render = false; // begin_conditional_render/end_conditional_render: draws and clears follow a device query's result
   // write_image / read_image of Depth and DepthStencil images, and write_depth / read_depth of a target: the device's depth (and stencil) can be written and read,
   // so a draw the CPU makes in between does not leave the device's depth out of date
   bool depth_transfer = false;
@@ -299,6 +300,13 @@ class IAccelerator {
     return false;
   }
   virtual void destroy_query(uint32_t query) { (void)query; }
+  // Conditional rendering (AccelLimits::conditional_render): from now until end_conditional_render, draws and clears the device records
+  // are left out when `query`'s result is 0 (1 when `inverted`: the GL modes pass on a nonzero or true result).
+  virtual bool begin_conditional_render(uint32_t query, bool inverted = false) {
+    (void)query, (void)inverted;
+    return false;
+  }
+  virtual void end_conditional_render() {}
 
   // Compiles a TGSI vertex/fragment pair: `attributes` float4 inputs (IN[0..]), `varyings` float4 outputs, and `textures` 2D samplers (SAMP[0..] of the fragment
   // shader, at most limits().textures). 0: the device cannot run it.

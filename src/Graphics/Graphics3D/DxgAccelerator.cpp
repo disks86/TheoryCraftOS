@@ -119,6 +119,21 @@ class DxgAccelerator::Bound final : public webgl::IAccelerator {
     return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.query_result(query, value); });
   }
   void destroy_query(uint32_t query) override { core_.with_binding(binding_, [&](DxgAccelerator& c) { c.destroy_query(query); }); }
+  bool begin_conditional_render(uint32_t query, bool inverted) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) {
+      if (!c.begin_conditional_render(query, inverted)) return false;
+      conditional_query_ = query;
+      conditional_inverted_ = inverted;
+      return true;
+    });
+  }
+  void end_conditional_render() override {
+    core_.with_binding(binding_, [&](DxgAccelerator& c) {
+      c.operation_predicate_ = 0;
+    });
+    conditional_query_ = 0;
+    conditional_inverted_ = false;
+  }
   uint32_t create_program(const char* vs, const char* fs, uint32_t a, uint32_t v, uint32_t t) override {
     return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_program(vs, fs, a, v, t); });
   }
@@ -164,10 +179,16 @@ class DxgAccelerator::Bound final : public webgl::IAccelerator {
   }
   bool wait_fence_gpu(uint32_t f) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.wait_fence_gpu(f); }); }
   bool clear(uint32_t t, bool color, const float rgba[4], bool depth, float d) override {
-    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.clear(t, color, rgba, depth, d); });
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) {
+      c.set_operation_predicate(conditional_query_, conditional_inverted_);
+      return c.clear(t, color, rgba, depth, d);
+    });
   }
   bool draw(uint32_t t, uint32_t p, const webgl::AccelState& s, ConstByteView v, uint32_t n, ConstByteView k) override {
-    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.draw(t, p, s, v, n, k); });
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) {
+      c.set_operation_predicate(conditional_query_, conditional_inverted_);
+      return c.draw(t, p, s, v, n, k);
+    });
   }
   bool read_color(uint32_t t, ByteView rgba) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.read_color(t, rgba); }); }
   bool write_color(uint32_t t, ConstByteView rgba) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.write_color(t, rgba); }); }
@@ -193,10 +214,16 @@ class DxgAccelerator::Bound final : public webgl::IAccelerator {
     return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.write_level(t, l, layer, d); });
   }
   bool clear_images(const webgl::AccelAttachments& a, bool color, const float rgba[4], bool depth, float d) override {
-    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.clear_images(a, color, rgba, depth, d); });
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) {
+      c.set_operation_predicate(conditional_query_, conditional_inverted_);
+      return c.clear_images(a, color, rgba, depth, d);
+    });
   }
   bool draw_images(const webgl::AccelAttachments& a, uint32_t p, const webgl::AccelState& s, ConstByteView v, uint32_t n, ConstByteView k) override {
-    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.draw_images(a, p, s, v, n, k); });
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) {
+      c.set_operation_predicate(conditional_query_, conditional_inverted_);
+      return c.draw_images(a, p, s, v, n, k);
+    });
   }
   const char* last_failure() const override { return core_.last_failure(); }
   uint32_t last_failure_stage() const override { return core_.last_failure_stage(); }
@@ -213,6 +240,8 @@ class DxgAccelerator::Bound final : public webgl::IAccelerator {
   friend class DxgAccelerator;
   DxgAccelerator& core_;
   Binding binding_;
+  uint32_t conditional_query_ = 0;
+  bool conditional_inverted_ = false;
 };
 
 DxgAccelerator::DxgAccelerator(dxgk::Kernel& kernel, uint32_t adapter_index, allocators::IAllocator& allocator)
@@ -581,6 +610,7 @@ bool DxgAccelerator::flush_stream() {
     for (uint32_t i = 0; i < stream_owned_count_; ++i) kernel_.destroy_allocation(active_.pid, stream_owned_[i]);
     stream_owned_count_ = 0;
     stream_.clear();
+    reset_stream_predicate();
     stream_allocs_.count = 0;
     active_ = saved;
     return failed("out of memory for the command stream");
@@ -600,6 +630,7 @@ bool DxgAccelerator::flush_stream() {
     for (uint32_t i = 0; i < stream_owned_count_; ++i) kernel_.destroy_allocation(active_.pid, stream_owned_[i]);
     stream_owned_count_ = 0;
     stream_.clear();
+    reset_stream_predicate();
     stream_allocs_.count = 0;
     active_ = saved;
     return failed("out of memory for the command stream");
@@ -610,6 +641,7 @@ bool DxgAccelerator::flush_stream() {
   for (uint32_t i = 0; i < stream_owned_count_; ++i) kernel_.destroy_allocation(active_.pid, stream_owned_[i]);
   stream_owned_count_ = 0;
   stream_.clear();
+  reset_stream_predicate();
   stream_allocs_.count = 0;
   active_ = saved;
   if (st != dxgk::status::kSuccess) return failed("the kernel refused the recorded stream");
@@ -629,8 +661,8 @@ bool DxgAccelerator::ensure_stream_room(uint32_t allocations, uint64_t bytes) {
   }
   const auto room = [&]() {
     const uint32_t pending = count_open(false), closing = count_open(true);
-    return stream_.ok() && stream_allocs_.count + allocations + pending <= 40 && stream_owned_count_ + 1 < 40 &&
-           stream_.view().size() + bytes + uint64_t{pending + closing} * 16 <= (512u << 10);
+    return stream_.ok() && stream_allocs_.count + allocations + pending + 1 <= 40 && stream_owned_count_ + 1 < 40 &&
+           stream_.view().size() + bytes + 64 + uint64_t{pending + closing} * 16 <= (512u << 10);
   };
   if (!room()) {
     if (!flush_stream()) return false;
@@ -697,6 +729,7 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   l.separate_fill_modes = (caps.features3 & graphics::kFeature3SeparateFillModes) != 0;
   l.blend_constant = l.blend_state && caps.blend_constant;
   l.occlusion_queries = (f & graphics::kFeatureOcclusionQueries) != 0;
+  l.conditional_render = l.occlusion_queries;
   l.depth_clamp = (f2 & graphics::kFeature2RasterizerState) != 0;
   l.depth_transfer = false;
   l.sampler_state = (f & graphics::kFeatureAddressModes) && (f2 & graphics::kFeature2SamplerState) && (f2 & graphics::kFeature2SeparateFilters);
@@ -789,6 +822,36 @@ void DxgAccelerator::destroy_buffer(uint32_t handle) {
   // (dxgk keeps the allocation alive until queued submissions that name it have run)
   if (b->alloc) kernel_.destroy_allocation(b->pid, b->alloc);
   buffers_[handle - 1].reset();
+}
+
+bool DxgAccelerator::begin_conditional_render(uint32_t handle, bool inverted) {
+  Query* q = query_at(handle);
+  (void)inverted;
+  if (!ok_ || !limits_.conditional_render || !q || q->open || !q->started) return false;
+  return q->pid == active_.pid && q->device == active_.device && q->context == active_.context;
+}
+
+// Writes the stream's predication if it is not what the operation being recorded needs. The stream starts without one, and a new stream after a
+// flush needs it again: the caller has made room (ensure_stream_room counts one allocation and a packet for it).
+bool DxgAccelerator::apply_predicate() {
+  const uint32_t handle = operation_predicate_;
+  const bool inverted = operation_predicate_inverted_;
+  if (!stream_predicate_written_ && handle == 0) return true;
+  if (stream_predicate_written_ && stream_predicate_ == handle && stream_predicate_inverted_ == inverted) return true;
+  if (handle == 0) {
+    stream_.clear_predication();
+  } else {
+    Query* q = query_at(handle);
+    if (!q || q->open || !q->started) return failed("a query the device cannot predicate on");
+    const uint32_t slot = stream_allocs_.add(q->alloc);
+    if (slot == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+    stream_.set_predication(slot, 0, inverted ? dxgk::kPredicationInverted : 0u);
+  }
+  if (!stream_.ok()) return failed("out of memory for the command stream");
+  stream_predicate_ = handle;
+  stream_predicate_inverted_ = inverted;
+  stream_predicate_written_ = true;
+  return true;
 }
 
 dxgk::Handle DxgAccelerator::create_allocation(const dxgk::AllocationDesc& desc) {
@@ -1442,9 +1505,17 @@ void DxgAccelerator::destroy_query(uint32_t handle) {
     } else {
       q->open = false;
     }
+  } else {
+    // (a predicated stream may still name the result allocation: send it before the allocation goes)
+    (void)flush_stream();
   }
   if (q->alloc) kernel_.destroy_allocation(q->pid, q->alloc);
   queries_[handle - 1].reset();
+}
+
+void DxgAccelerator::end_conditional_render() {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  operation_predicate_ = 0;
 }
 
 uint32_t DxgAccelerator::create_fence() {
@@ -1726,6 +1797,7 @@ bool DxgAccelerator::clear_stencil(uint32_t handle, int32_t value, uint8_t write
   if (write_mask != 255) return failed("a partial stencil clear");
   if (!t->depth || !limits_.stencil || t->depth_desc.format != dxgk::Format::D24S8) return false;
   if (!ensure_stream_room(2, 64)) return false;
+  if (!apply_predicate()) return false;
   const uint32_t ci = stream_allocs_.add(t->color);
   const uint32_t di = stream_allocs_.add(t->depth);
   if (ci == 0xFFFFFFFFu || di == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
@@ -2046,6 +2118,7 @@ bool DxgAccelerator::clear(uint32_t handle, bool color, const float rgba[4], boo
   if (!(cd >= 0.0f)) cd = 0.0f;
   if (cd > 1.0f) cd = 1.0f;
   if (!ensure_stream_room(2, 64)) return false;
+  if (!apply_predicate()) return false;
   const uint32_t ci = stream_allocs_.add(t->color);
   const uint32_t di = t->depth ? stream_allocs_.add(t->depth) : dxgk::kNoAllocation;
   if (ci == 0xFFFFFFFFu || (t->depth && di == 0xFFFFFFFFu)) return failed("out of memory for the allocation list");
@@ -2107,6 +2180,7 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
   }
   const uint32_t need_allocs = (state.use_streams ? state.streams.buffer_count + (stream_ib != 0xFFFFFFFFu ? 1 : 0) : 1) + p->textures + 8;
   if (!ensure_stream_room(need_allocs, vertices.size() + constants.size() + 512)) return false;
+  if (!apply_predicate()) return false;
   const uint32_t ci = stream_allocs_.add(color0);
   if (ci == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   uint32_t ei[3] = {};
@@ -2286,6 +2360,7 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
     colors[0] = b;
   }
   if (!ensure_stream_room(5, 96)) return false;
+  if (!apply_predicate()) return false;
   const uint32_t ci = stream_allocs_.add(colors[0]);
   if (ci == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   uint32_t ei[3] = {};

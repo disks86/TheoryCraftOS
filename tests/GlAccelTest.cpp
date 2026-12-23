@@ -2437,6 +2437,88 @@ static void test_occlusion_queries() {
   CHECK(a.live == 0);
 }
 
+// Conditional rendering: draws and clears between Begin and End are discarded when the occlusion query's result is 0 or false; device draws are predicated
+// through the accelerator and skipped without executing, CPU paths skip them too.
+static void test_conditional_render() {
+  TestAllocator a;
+  const uint64_t kPixels = 32 * 32;
+  const char* vs = "#version 150\nin vec2 pos; void main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n";
+  const char* fs = "#version 150\nout vec4 o; void main(){ o = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+  for (int device = 1; device >= 0; --device) {
+    TgsiAccel ref;
+    set_accelerator(device ? &ref : nullptr);
+    {
+      GlContext gl(a, true, 32, 32, noaa());
+      gl.desktop.active = true;
+      const uint32_t p = make_program(gl, vs, fs);
+      gl.use_program(p);
+      const float v[] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+      const uint32_t buf = gl.create_buffer();
+      gl.bind_buffer(0x8892, buf);
+      gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(v), sizeof v), 0, 0x88E4);
+      const int32_t pl = gl.get_attrib_location(p, "pos");
+      CHECK(pl >= 0);
+      gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+      gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 8, 0, false);
+      const uint32_t q = gl.create_query(), q2 = gl.create_query();
+      CHECK(q != 0 && q2 != 0);
+      // A query that passed no samples: the conditional clear and draws are discarded (the draw even across a readback/flush).
+      gl.begin_query(0x8914, q);
+      gl.end_query(0x8914);
+      gl.clear_color(0, 0, 1, 1);
+      gl.clear(0x4000);
+      gl.begin_conditional_render(q, 0x8E13);      // GL_QUERY_WAIT
+      gl.clear_color(1, 0, 0, 1);
+      gl.clear(0x4000);
+      gl.draw_arrays(4, 0, 6, 1);
+      uint8_t probe[4] = {};
+      gl.read_pixels(0, 0, 1, 1, 0x1908, 0x1401, ByteView(probe, 4));
+      gl.draw_arrays(4, 0, 6, 1);
+      gl.begin_query(0x8914, q2);
+      gl.draw_arrays(4, 0, 6, 1);
+      gl.end_query(0x8914);
+      gl.end_conditional_render();
+      CHECK(pixel(gl, 16, 16) == 0xFF0000FFu);
+      uint64_t counted = 1;
+      CHECK(gl.query_result(q2, 0x8866, &counted) && counted == 0);
+      // A query that passed samples: the clear and draw run.
+      gl.begin_query(0x8914, q);
+      gl.draw_arrays(4, 0, 6, 1);
+      gl.end_query(0x8914);
+      uint64_t result = 0;
+      CHECK(gl.query_result(q, 0x8866, &result) && result == kPixels);
+      gl.clear_color(0, 0, 1, 1);
+      gl.clear(0x4000);
+      gl.begin_conditional_render(q, 0x8E13);
+      gl.clear_color(0, 1, 0, 1);
+      gl.clear(0x4000);
+      gl.draw_arrays(4, 0, 6, 1);
+      gl.end_conditional_render();
+      CHECK(pixel(gl, 16, 16) == 0xFFFF0000u);
+      CHECK(gl.get_error() == 0);
+      // Errors: a bad mode, an id that is no query object, nesting, an unmatched end, and a query that is not an occlusion query.
+      gl.begin_conditional_render(q, 0x1234);
+      CHECK(gl.get_error() == 0x500);      // GL_INVALID_ENUM
+      gl.begin_conditional_render(9999, 0x8E13);
+      CHECK(gl.get_error() == 0x501);      // GL_INVALID_VALUE
+      gl.begin_conditional_render(q, 0x8E13);
+      gl.begin_conditional_render(q, 0x8E13);
+      CHECK(gl.get_error() == 0x502);      // GL_INVALID_OPERATION
+      gl.end_conditional_render();
+      gl.end_conditional_render();
+      CHECK(gl.get_error() == 0x502);
+      gl.begin_query(0x88BF, q);      // GL_TIME_ELAPSED
+      gl.end_query(0x88BF);
+      gl.begin_conditional_render(q, 0x8E13);
+      CHECK(gl.get_error() == 0x502);
+      gl.delete_object('q', q);
+      gl.delete_object('q', q2);
+    }
+    set_accelerator(nullptr);
+  }
+  CHECK(a.live == 0);
+}
+
 // The newly supported GPU draw states: alpha test, logic ops, point sizes and sprites, flat first vertex, fragment gl_PrimitiveID, wide lines and multisampled framebuffer objects.
 // Each runs on the TGSI reference device and on the CPU rasterizer and must give the same picture.
 static void test_device_draw_states() {
@@ -2809,6 +2891,7 @@ int main() {
   test_webgpu_texture();
   test_webgpu_refusals();
   test_occlusion_queries();
+  test_conditional_render();
   test_device_draw_states();
   test_device_new_states();
   if (g_failed) { printf("%d checks failed\n", g_failed); return 1; }

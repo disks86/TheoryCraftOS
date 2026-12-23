@@ -176,6 +176,11 @@
 //                    passthrough, passthrough, none)
 //   EndQuery         [allocation_index, offset]   (ends the open query that writes there - with no words, the one begun last that is still open -; what it counted since its BeginQuery (for an
 //                    occlusion query the fragments that passed the depth and stencil tests: a little-endian 64-bit number a value) is written there once the stream has run)
+//   SetPredication   allocation_index (kNoAllocation: none), offset, flags   (outside a pass, the adapter's kFeatureOcclusionQueries for a predicate: the draws, dispatches, pass
+//                    clears, copies and resolves that follow are left out while the 64-bit value at `offset` of the kAllocQueryResult buffer is 0 - flags bit 0, kPredicationInverted,
+//                    while it is not 0; offset a multiple of 8 with room for the value, and no query of the stream that writes those bytes may still be open. A query of the stream that
+//                    already ended is counted and written first. kNoAllocation, with offset and flags 0: the commands that follow are not predicated. The stream starts without one, and a
+//                    predicate does not carry over to the next stream; state-setting commands and BeginQuery/EndQuery are never left out)
 #pragma once
 #include "Kernel/Dxgkrnl/DxgTypes.hpp"
 #include <initializer_list>
@@ -187,6 +192,7 @@ namespace dxgk {
 constexpr uint32_t kQueryKindPipelineStatistics1 = 12;   // D3D12_QUERY_DATA_PIPELINE_STATISTICS1 (14 values)
 constexpr uint32_t kQueryKindSoStatistics = 13;          // D3D12_QUERY_DATA_SO_STATISTICS (2 values: written, needed)
 constexpr uint32_t kQueryAccumulate = 1u << 16;
+constexpr uint32_t kPredicationInverted = 1u;   // SetPredication's flag: leave commands out while the result is not 0 (else while it is 0)
 constexpr uint32_t kNoVertexBuffer = 0xFFFFFFFFu;   // BindVertexBuffer's allocation index for a slot with no buffer (kFeature3NullVertexBuffers)
 
 enum class Op : uint16_t {
@@ -235,6 +241,7 @@ enum class Op : uint16_t {
   SetShadingRate = 59,
   CopyTiles = 48,    // (numbered apart from the ones other work is adding)
   BindConstantBuffer = 64,   // (the bound constant buffers, numbered apart as well)
+  SetPredication = 65,
 };
 constexpr uint32_t kMaxViewInstances = 4;   // D3D12_MAX_VIEW_INSTANCE_COUNT
 constexpr uint32_t kResolveCopySamples = 16;   // ResolveRegion's mode word for a copy of samples (past the graphics::ResolveMode values)
@@ -417,6 +424,10 @@ class CommandWriter {
   // Ends the query begun last that is still open, or the open one that writes at `offset` of `allocation`.
   void end_query() { packet(Op::EndQuery, {}); }
   void end_query(uint32_t allocation, uint32_t offset) { packet(Op::EndQuery, {allocation, offset}); }
+  // The draws, dispatches, clears, copies and resolves that follow are left out while the query result buffer's value at `offset` is 0 (with
+  // kPredicationInverted: while it is not 0). kNoAllocation: no predication.
+  void set_predication(uint32_t allocation, uint32_t offset = 0, uint32_t flags = 0) { packet(Op::SetPredication, {allocation, offset, flags}); }
+  void clear_predication() { packet(Op::SetPredication, {kNoAllocation, 0, 0}); }
   // Stream output buffer `slot` (below kMaxStreamOutputBuffers) is the kAllocStreamOutput allocation, written from `offset` (a multiple of 4; the draws that follow append); kNoAllocation unbinds it.
   // (`offset` kStreamOutputAppendOffset: where the last stream output into the buffer ended)
   void set_stream_output(uint32_t slot, uint32_t allocation, uint32_t offset = 0) { packet(Op::SetStreamOutput, {slot, allocation, offset}); }

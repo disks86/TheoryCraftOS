@@ -68,6 +68,7 @@ struct TgsiAccel : IAccelerator {
   std::vector<Query> queries;
   std::vector<uint32_t> open_queries;
   bool query_support = true;   // (false: a device without occlusion queries)
+  bool conditional_active = false, conditional_inverted = false, conditional_pass = true;
   const char* name() const override { return "tgsi reference"; }
   bool stages = true;   // (false: a device without geometry and tessellation stages)
   AccelLimits limits() const override {
@@ -90,6 +91,7 @@ struct TgsiAccel : IAccelerator {
     l.separate_fill_modes = true;
     l.blend_constant = true;
     l.occlusion_queries = query_support;
+    l.conditional_render = query_support;
     l.depth_clamp = true;
     l.depth_transfer = depth_transfer;
     l.layered_depth = depth_transfer;      // (create_image_layers: depth arrays, a layer drawn into at a time)
@@ -384,6 +386,7 @@ struct TgsiAccel : IAccelerator {
   bool clear_images(const AccelAttachments& a, bool color, const float rgba[4], bool depth, float d) override {
     Surfaces s;
     if (!surfaces(a, &s)) return false;
+    if (predicated_out()) return true;
     ++image_clears;
     for (uint64_t i = 0; i < uint64_t{s.w} * s.h; ++i) {
       if (color)
@@ -404,6 +407,7 @@ struct TgsiAccel : IAccelerator {
     for (uint32_t k = 0; k < st.texture_count; ++k)
       for (uint32_t i = 0; i < a.color_count; ++i)
         if (st.textures[k] == a.colors[i] || (a.depth && st.textures[k] == a.depth)) return false;
+    if (predicated_out()) return true;
     ++image_draws;
     last_image_mask = st.custom_blend ? st.color_mask : 15;
     return render(s, program, st, vertices, count, constants);
@@ -435,6 +439,7 @@ struct TgsiAccel : IAccelerator {
   }
   void destroy_target(uint32_t) override {}
   bool clear(uint32_t t, bool color, const float rgba[4], bool depth, float d) override {
+    if (predicated_out()) return true;
     Tgt& g = tgts.at(t - 1);
     for (uint64_t i = 0; i < uint64_t{g.w} * g.h; ++i) {
       if (color)
@@ -976,7 +981,17 @@ struct TgsiAccel : IAccelerator {
     }
     return true;
   }
+  bool predicated_out() const { return conditional_active && (conditional_inverted ? conditional_pass : !conditional_pass); }
+  bool begin_conditional_render(uint32_t query, bool inverted) override {
+    if (!query_support || !query || query > queries.size() || queries[query - 1].open) return false;
+    conditional_active = true;
+    conditional_inverted = inverted;
+    conditional_pass = queries[query - 1].result != 0;
+    return true;
+  }
+  void end_conditional_render() override { conditional_active = false; }
   bool draw(uint32_t target, uint32_t program, const AccelState& st, ConstByteView vertices, uint32_t count, ConstByteView constants) override {
+    if (predicated_out()) return true;
     Tgt& tg = tgts.at(target - 1);
     Surfaces s;
     s.w = tg.w;
