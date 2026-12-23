@@ -100,6 +100,8 @@ struct AccelLimits {
   bool resident_buffers = false;   // create_buffer / write_buffer / destroy_buffer and AccelState::use_streams (GL buffers used in place)
   uint32_t vertex_buffers = 1;     // vertex buffer slots (AccelStreams)
   bool depth_clamp = false;        // AccelState::depth_clamp (GL_DEPTH_CLAMP: no near/far clipping, depths clamped to the view depth range)
+  bool stream_output = false;      // create_buffer kAccelBufferStreamOutput, AccelStages stream output entries and AccelState::stream_output
+  bool statistics_queries = false; // begin_stream_query/end_query/query_result: stream output primitive queries on the device
 };
 
 constexpr uint32_t kAccelMaxStreamBuffers = 8;
@@ -155,6 +157,15 @@ struct AccelAttachments {
 
 // The stages of a program between the vertex and the fragment shader (create_program_stages), as TGSI text, and what the device must know of them. The numbers are the
 // device's: graphics::GeometryPrimitive, GeometryTopology, TessDomain, TessPartitioning and TessOutput (IGraphicsDevice.hpp).
+constexpr uint32_t kAccelMaxStreamOutputBuffers = 4;
+constexpr uint32_t kAccelMaxStreamOutputEntries = 16;
+// Flags of create_buffer: bit 0 vertex, bit 1 index, bit 3 stream output (graphics::kAllocStreamOutput).
+constexpr uint32_t kAccelBufferStreamOutput = 8;
+// What one stream output entry writes: output 0 is the position (Device StreamOutputEntry), else varyings[output - 1] of the pipeline's last pre-raster stage.
+struct AccelStreamOutputEntry {
+  uint8_t stream = 0, buffer = 0, output = 0, start_component = 0, component_count = 0;
+};
+
 struct AccelStages {
   const char* gs = nullptr;    // a geometry shader, or nullptr
   uint8_t gs_input = 2, gs_output = 2;   // GeometryPrimitive (2 triangles), GeometryTopology (2 a triangle strip)
@@ -164,6 +175,11 @@ struct AccelStages {
   uint32_t patch_vertices = 0;   // the vertices of a patch the draws make (the control shader's input), and of the control shader's output patch
   uint32_t tcs_vertices = 0;
   uint8_t tess_domain = 1, tess_partitioning = 0, tess_output = 1;   // TessDomain (1 triangles), TessPartitioning (0 integer), TessOutput (1 counter-clockwise triangles)
+  // Stream output (AccelLimits::stream_output): the entries of every draw of the program that sets AccelState::stream_output, and the bytes per record of
+  // each buffer. The device writes the entries of one buffer one after another from the start of the record (no gaps).
+  uint32_t stream_output_count = 0;
+  AccelStreamOutputEntry stream_output[kAccelMaxStreamOutputEntries];
+  uint32_t stream_output_stride[kAccelMaxStreamOutputBuffers] = {};
 };
 
 struct AccelState {
@@ -239,6 +255,16 @@ struct AccelState {
   // AccelLimits::resident_buffers: the draw reads AccelStreams (vertex_count, vertices and the per-attribute layout come from `streams`).
   bool use_streams = false;
   AccelStreams streams;
+  bool stream_output = false;
+  // AccelLimits::stream_output: the draw runs the program's stream output entries, with `stream_output_buffers[b]` bound to buffer b (the allocation of
+  // a GL buffer with create_buffer flag kAccelBufferStreamOutput). rasterizer_discard is GL_RASTERIZER_DISCARD: primitives are not rasterized.
+  struct StreamOutputBinding {
+    uint32_t buffer = 0;
+    uint64_t offset = 0, end = 0;   // absolute bytes of the buffer allocation: where this draw starts, and where it stops
+  };
+  StreamOutputBinding stream_output_buffers[kAccelMaxStreamOutputBuffers];
+  uint32_t stream_output_count = 0;
+  bool rasterizer_discard = false;
 };
 
 // The images of a window's default framebuffer (GlSurface): colour front and back, depth-stencil and accumulation allocations (DxgAccelerator only).
@@ -300,6 +326,12 @@ class IAccelerator {
     return false;
   }
   virtual void destroy_query(uint32_t query) { (void)query; }
+  // Stream output primitive queries (AccelLimits::statistics_queries): like begin_query, counting the primitives the draws write to stream `stream`
+  // (`written`) or all primitives they generate (else). The result is read and ended like an occlusion query's.
+  virtual uint32_t begin_stream_query(bool written, uint32_t stream) {
+    (void)written, (void)stream;
+    return 0;
+  }
   // Conditional rendering (AccelLimits::conditional_render): from now until end_conditional_render, draws and clears the device records
   // are left out when `query`'s result is 0 (1 when `inverted`: the GL modes pass on a nonzero or true result).
   virtual bool begin_conditional_render(uint32_t query, bool inverted = false) {
@@ -313,7 +345,7 @@ class IAccelerator {
   virtual uint32_t create_program(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures) = 0;
   // The same with geometry or tessellation stages (`varyings`: the fragment shader's inputs). The default takes only programs without them.
   virtual uint32_t create_program_stages(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures, const AccelStages& stages) {
-    if (stages.gs || stages.tcs || stages.tes) return 0;
+    if (stages.gs || stages.tcs || stages.tes || stages.stream_output_count) return 0;
     return create_program(vs_tgsi, fs_tgsi, attributes, varyings, textures);
   }
   virtual void destroy_program(uint32_t program) = 0;
@@ -417,13 +449,23 @@ class IAccelerator {
   }
   // Submits the draws and clears the device recorded since the last flush (glFlush, a result needed, a swap).
   virtual void flush() {}
-  // AccelLimits::resident_buffers: device allocations for GL buffer objects (flags bit 0 vertex, bit 1 index). 0: the device cannot.
+  // AccelLimits::resident_buffers: device allocations for GL buffer objects (flags bit 0 vertex, bit 1 index, bit 3 stream output). 0: the device cannot.
   virtual uint32_t create_buffer(uint64_t size, uint32_t flags) {
     (void)size, (void)flags;
     return 0;
   }
   virtual bool write_buffer(uint32_t buffer, uint64_t offset, ConstByteView data) {
     (void)buffer, (void)offset, (void)data;
+    return false;
+  }
+  // Copies bytes of a device buffer back to `data` (after flush: what the device wrote).
+  virtual bool read_buffer(uint32_t buffer, uint64_t offset, ByteView data) {
+    (void)buffer, (void)offset, (void)data;
+    return false;
+  }
+  // Where the last stream output bound to `buffer` ended, in bytes of the allocation (AccelState::stream_output_buffers).
+  virtual bool stream_output_position(uint32_t buffer, uint64_t* offset) {
+    (void)buffer, (void)offset;
     return false;
   }
   virtual void destroy_buffer(uint32_t buffer) { (void)buffer; }

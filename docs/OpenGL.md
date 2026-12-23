@@ -430,6 +430,11 @@ The desktop's 3D Test can draw its cube through the kernel GL path (the command 
   `GL_PRIMITIVES_GENERATED` and `GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN`, per stream (`glBeginQueryIndexed`). A geometry shader's `EmitStreamVertex(n)` on streams 1..3
   makes a point for those buffers and queries only (several streams need `points` output; only stream 0 is rasterized). Transform feedback objects keep their
   bindings, and they can be paused and drawn from (`glDrawTransformFeedbackStream`). WebGL 2 has the same objects, pause/resume and `getTransformFeedbackVarying`.
+  On the 3D device (DxgAccelerator and Dxgkrnl) capture draws run as stream output: the translator adds a raw output link for each captured value and maps
+  contiguous record components to device stream output entries; the draw writes the device buffer and reads the written bytes back into the GL buffer. A layout
+  with gaps (`gl_SkipComponents`, or `xfb_offset` gaps), streams other than 0, more than 16 entries, or a stride above 2048 bytes falls back to the CPU path.
+  The primitive queries `GL_PRIMITIVES_GENERATED` and `GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN` use the device's stream queries while the capture draw runs on
+  the device; a primitive query without a capture draw stays on the CPU.
 - `gl_PrimitiveID` in a fragment shader with no geometry stage: the draw counts its primitives per instance (`FragmentPipeline::next_primitive`), a quad drawn as two
   triangles counting once (`DesktopState::primitive_id_divisor`), a polygon as one, and a tessellated patch's primitives taking the patch's number.
 - A `gl_PerVertex` redeclaration's array sizes (`float gl_ClipDistance[2];`) are what `.length()` says (`Global::declared_length`); the built-in keeps its slots.

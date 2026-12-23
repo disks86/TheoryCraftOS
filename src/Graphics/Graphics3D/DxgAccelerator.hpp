@@ -32,6 +32,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
   bool ensure_fallback(const char* reason) override { return ensure_fallback_for(active_, reason); }
   const char* fallback_reason() const override { return fallback_reason_; }
   uint32_t begin_query(bool predicate) override;
+  uint32_t begin_stream_query(bool written, uint32_t stream) override;
   bool end_query(uint32_t query) override;
   bool query_result(uint32_t query, uint64_t* value) override;
   void destroy_query(uint32_t query) override;
@@ -80,6 +81,8 @@ class DxgAccelerator final : public webgl::IAccelerator {
   void flush() override;
   uint32_t create_buffer(uint64_t size, uint32_t flags) override;
   bool write_buffer(uint32_t buffer, uint64_t offset, ConstByteView data) override;
+  bool read_buffer(uint32_t buffer, uint64_t offset, ByteView data) override;
+  bool stream_output_position(uint32_t buffer, uint64_t* offset) override;
   void destroy_buffer(uint32_t buffer) override;
 
  private:
@@ -131,6 +134,9 @@ class DxgAccelerator final : public webgl::IAccelerator {
     uint32_t gs_max_vertices = 0, gs_invocations = 1;
     uint8_t gs_input = 2, gs_output = 2;
     uint8_t tess_domain = 1, tess_partitioning = 0, tess_output = 1;
+    uint32_t stream_output_count = 0;
+    webgl::AccelStreamOutputEntry stream_output[webgl::kAccelMaxStreamOutputEntries];
+    uint32_t stream_output_stride[webgl::kAccelMaxStreamOutputBuffers] = {};
     String vs_tgsi, fs_tgsi, gs_tgsi, tcs_tgsi, tes_tgsi;   // (the source, to compile again on the CPU-renderer adapter)
     List<Variant> variants;
     explicit Program(allocators::IAllocator& a) : vs_tgsi(a), fs_tgsi(a), gs_tgsi(a), tcs_tgsi(a), tes_tgsi(a), variants(a) {}
@@ -158,7 +164,8 @@ class DxgAccelerator final : public webgl::IAccelerator {
     dxgk::ProcessId pid = 0;
     dxgk::Handle device = 0, context = 0;
     uint32_t stream_slot = 0xFFFFFFFFu;
-    bool predicate = false, open = false, in_stream = false, started = false;
+    uint32_t kind = 0, stream = 0;      // (the device query's kind word: occlusion count or predicate, or a stream output statistic)
+    bool open = false, in_stream = false, started = false;
   };
   struct AllocList {
     dxgk::Handle handles[40] = {};

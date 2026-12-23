@@ -1517,6 +1517,13 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc, bool stipple) {
     if (!outputs.push_back(TgsiOutput{o.slot, o.location})) [[unlikely]] return false;
   }
   stages.outputs = outputs.view();
+  List<TgsiCapture> captures(a_);
+  for (const TfPiece& piece : p.tf_plan) {
+    TgsiCapture cap{piece.src, piece.count, piece.binding, piece.offset, piece.stream};
+    if (!captures.push_back(cap)) [[unlikely]] return false;
+  }
+  stages.captures = captures.view();
+  for (uint32_t b = 0; b < 4; ++b) stages.stream_output_stride[b] = p.tf_stride[b];
   stages.gs = p.extra[kStageGeometry] ? p.extra[kStageGeometry]->module.get() : nullptr;
   stages.tcs = p.extra[kStageTessControl] ? p.extra[kStageTessControl]->module.get() : nullptr;
   stages.tes = tess ? p.extra[kStageTessEval]->module.get() : nullptr;
@@ -1576,6 +1583,16 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc, bool stipple) {
   as.tess_domain = t->tess_domain;
   as.tess_partitioning = t->tess_partitioning;
   as.tess_output = t->tess_output;
+  if (t->stream_output.count() > kAccelMaxStreamOutputEntries) {
+    p.accel_why = "too many transform feedback entries";
+    return false;
+  }
+  as.stream_output_count = static_cast<uint32_t>(t->stream_output.count());
+  for (uint64_t k = 0; k < t->stream_output.count(); ++k) {
+    const TgsiStreamOutput& e = t->stream_output[k];
+    as.stream_output[k] = AccelStreamOutputEntry{e.stream, e.buffer, e.output, e.start_component, e.component_count};
+  }
+  for (uint32_t b = 0; b < kAccelMaxStreamOutputBuffers; ++b) as.stream_output_stride[b] = t->stream_output_stride[b];
   p.accel_program = acc.create_program_stages(t->vs.c_str(), t->fs.c_str(), static_cast<uint32_t>(t->attributes.count()), t->varyings, static_cast<uint32_t>(t->samplers.count()), as);
   if (p.accel_program) {
     p.accel_alpha_row = -1;
@@ -1822,14 +1839,21 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     if (desktop.active && (desktop.point_size != 1.0f || desktop.point_sprite || desktop.point_atten[1] != 0 || desktop.point_atten[2] != 0) && !limits.point_size)
       return no("a point size");
   }
-  if (tf_active_ || rasterizer_discard_) return no("transform feedback or rasterizer discard");
+  if ((tf_active_ || rasterizer_discard_) && !limits.stream_output) return no("transform feedback or rasterizer discard");
   if (desktop.active && desktop.clip_mask && (!limits.clip_distances || !desktop.clip_indexed || (desktop.clip_mask & ~0xFFu))) return no("clip planes");
   for (uint32_t slot = 0; slot < 3; ++slot) {
     if (!query_active_[slot]) continue;
     const QueryObj* q = query_at(query_active_[slot]);
     if (!q || !q->accel_query || !q->accel_query_owner) return no("an occlusion query");
   }
-  for (uint32_t q : prim_queries_[0]) if (q) return no("a primitive query");      // (primitives generated: counted on the CPU)
+  for (uint32_t q : prim_queries_[0]) if (q) {
+    const QueryObj* qo = query_at(q);
+    if (!qo || !qo->accel_query || !qo->accel_query_owner) return no("a primitive query");
+  }
+  for (uint32_t q : prim_queries_[1]) if (q) {
+    const QueryObj* qo = query_at(q);
+    if (!qo || !qo->accel_query || !qo->accel_query_owner) return no("a primitive query");
+  }
   if (desktop.active) {
     const int32_t pid = p.fsm->find_global("gl_PrimitiveID");
     const bool pid_used = pid >= 0 && p.fsm->globals[static_cast<uint64_t>(pid)]->referenced;
@@ -2642,6 +2666,90 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     st.streams = streams;
   }
   if (!kept_device && !use_streams) ++hw_stats_.vertex_sends;
+  // Transform feedback and rasterizer discard through the device's stream output. The device writes entries one after another from the start of each record
+  // with no destination offsets, so layouts with gaps are refused (the caller falls back); the GL bindings' offsets and ends become the stream output range.
+  uint32_t tf_used = 0, tf_handle[4] = {}, tf_stride[4] = {}, tf_stream[4] = {};
+  Buffer* tf_buf[4] = {};
+  uint64_t tf_start[4] = {}, tf_end[4] = {};
+  bool tf_draw = false;
+  if (tf_active_ || rasterizer_discard_) {
+    if (!tf_active_ || p.tf_plan.empty() || t.stream_output.count() == 0) return no("transform feedback without stream outputs");
+    uint32_t next[4] = {0, 0, 0, 0};
+    for (const TgsiStreamOutput& e : t.stream_output) {
+      if (e.buffer >= 4 || e.stream != 0) return no("a transform feedback output the device cannot take");
+      if (e.record_offset != next[e.buffer]) return no("a transform feedback layout the device cannot take");      // (a gap in a record)
+      next[e.buffer] += uint32_t{e.component_count} * 4;
+    }
+    for (uint32_t b = 0; b < 4; ++b) {
+      tf_stride[b] = t.stream_output_stride[b];
+      if (!next[b]) continue;
+      if (tf_stride[b] < next[b] || tf_stride[b] % 4 || tf_stride[b] > 2048) return no("a transform feedback stride the device cannot take");
+      const BufferBinding& bb = tf_bindings_[b];
+      Buffer* buf = buffer_at(bb.buffer);
+      if (!buf) return no("a transform feedback buffer that is not bound");
+      if (bb.offset % 4) return no("a transform feedback buffer offset the device cannot take");
+      uint64_t end = buf->data.size();
+      if (bb.size && bb.offset <= end && bb.size < end - bb.offset) end = bb.offset + bb.size;
+      if (bb.offset > end || tf_pos_[b] > end - bb.offset) return no("a transform feedback buffer range the device cannot take");
+      end &= ~uint64_t{3};
+      const uint64_t start = bb.offset + tf_pos_[b];
+      if (start > end) return no("a transform feedback buffer range the device cannot take");
+      for (uint32_t c = 0; c < b; ++c)
+        if (tf_buf[c] == buf) return no("one buffer in two transform feedback bindings");
+      uint32_t handle = 0;
+      if (!hw_buffer(*buf, *acc, kAccelBufferStreamOutput, &handle)) return no("a transform feedback buffer on the device");
+      tf_buf[b] = buf;
+      tf_handle[b] = handle;
+      tf_start[b] = start;
+      tf_end[b] = end;
+      for (const TgsiStreamOutput& e : t.stream_output)
+        if (e.buffer == b) {
+          tf_stream[b] = e.stream;
+          break;
+        }
+      tf_used |= 1u << b;
+    }
+    tf_draw = true;
+    st.stream_output = true;
+    st.rasterizer_discard = rasterizer_discard_;
+    st.stream_output_count = 4;
+    for (uint32_t b = 0; b < 4; ++b) {
+      st.stream_output_buffers[b] = AccelState::StreamOutputBinding{};
+      if (tf_used >> b & 1) st.stream_output_buffers[b] = AccelState::StreamOutputBinding{tf_handle[b], tf_start[b], tf_end[b]};
+    }
+  }
+  for (uint32_t row = 0; row < 2; ++row)
+    for (uint32_t q : prim_queries_[row]) {
+      if (!q) continue;
+      const QueryObj* qo = query_at(q);
+      if (!qo || !qo->accel_query || !qo->accel_query_owner) return no("a primitive query");
+      if (!tf_draw) return no("a primitive query outside transform feedback");
+    }
+  // After the device draw: the bytes each binding wrote, into the GL buffer, and the positions and vertices captured.
+  const auto tf_sync = [&]() -> bool {
+    if (!tf_draw) return true;
+    uint32_t counted = 0;
+    for (uint32_t b = 0; b < 4; ++b) {
+      if (!(tf_used >> b & 1)) continue;
+      uint64_t filled = tf_start[b];
+      if (!acc->stream_output_position(tf_handle[b], &filled) || filled < tf_start[b] || filled > tf_end[b]) return false;
+      const uint64_t bytes = filled - tf_start[b];
+      Buffer* buf = tf_buf[b];
+      if (bytes) {
+        if (tf_start[b] > buf->data.size() || bytes > buf->data.size() - tf_start[b]) return false;
+        ByteView all = buf->writable().writable_view();
+        if (!acc->read_buffer(tf_handle[b], tf_start[b], all.subview(tf_start[b], bytes))) return false;
+        buf->hw_stamp = buf->stamp;      // (the CPU copy is the device's now: no upload at the next use)
+      }
+      tf_pos_[b] += bytes;
+      const uint32_t stream = tf_stream[b] & 3;
+      if (!(counted & (1u << stream)) && tf_stride[b]) {
+        counted |= 1u << stream;
+        current_tf()->vertices[stream] += bytes / tf_stride[b];
+      }
+    }
+    return true;
+  };
   if (fbo) {
     // (a draw that samples one of its own images is the CPU's: the device refuses it, and nothing is drawn)
     for (uint32_t k = 0; k < st.texture_count; ++k) {
@@ -2650,6 +2758,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       if (dcopy && st.textures[k] == att.depth) return no("a texture the draw also renders into");
     }
     if (!acc->draw_images(att, p.accel_program, st, vertex_data, static_cast<uint32_t>(drawn_vertices), constants.view())) return no(acc->last_failure() ? acc->last_failure() : "the device failed the draw");
+    if (!tf_sync()) return no("the stream output results");
     for (uint32_t i = 0; i < att.color_count; ++i) copies[i]->set_ahead(true);
     if (dcopy && (st.depth_write || stencil_writes)) {
       dcopy->set_ahead(true);
@@ -2665,6 +2774,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     hw_valid_ = false;   // the device may have drawn part of it: the caller reads the picture back and goes on on the CPU
     return no(acc->last_failure() ? acc->last_failure() : "the device failed the draw");
   }
+  if (!tf_sync()) return no("the stream output results");
   hw_ahead_ = true;
   if (st.depth_write || stencil_writes) hw_depth_ahead_ = true;
   all_dirty_ = true;

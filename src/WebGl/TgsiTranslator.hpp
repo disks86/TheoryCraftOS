@@ -131,11 +131,20 @@ struct TgsiBackColor {
 
 // The stages of a desktop GL program between its vertex and fragment shaders (nullptr: not there), and the patch size its draws use (GL_PATCH_VERTICES: what the
 // control stage takes, or the evaluation stage without one).
+// One captured output (transform feedback): floats src .. src + count - 1 of the last pre-raster stage's private region, written into `binding` at
+// byte `offset` of each record of `stream`.
+struct TgsiCapture {
+  uint32_t src = 0, count = 0;
+  uint32_t binding = 0, offset = 0, stream = 0;
+};
+
 struct TgsiStages {
   const shader::Module* gs = nullptr;
   const shader::Module* tcs = nullptr;
   const shader::Module* tes = nullptr;
   uint32_t patch_vertices = 0;
+  ArrayView<const TgsiCapture> captures;
+  uint32_t stream_output_stride[4] = {};
   // The last stage before the rasterizer puts out eight clip distances (CLIPDIST[0], CLIPDIST[1]), as the CPU path has them: its gl_ClipDistance, or the user planes
   // against its gl_ClipVertex, or (compatibility) its gl_Position; +1 (inside) when it has none of them.
   bool clip = false;
@@ -150,13 +159,21 @@ struct TgsiStages {
   ArrayView<const TgsiOutput> outputs;
 };
 
+// A stream output entry of the device's pipeline, and where its components sit in the record (for checking that the device's contiguous writes match).
+struct TgsiStreamOutput {
+  uint8_t stream = 0, buffer = 0, output = 0, start_component = 0, component_count = 0;
+  uint32_t record_offset = 0;
+};
+
 struct TgsiProgram {
-  explicit TgsiProgram(allocators::IAllocator& a) : vs(a), fs(a), gs(a), tcs(a), tes(a), constants(a), attributes(a), samplers(a) {}
+  explicit TgsiProgram(allocators::IAllocator& a) : vs(a), fs(a), gs(a), tcs(a), tes(a), constants(a), attributes(a), samplers(a), stream_output(a) {}
   String vs, fs;
   String gs, tcs, tes;              // the other stages (empty: not there); a program with an evaluation stage always has a control one (made when the GLSL has none)
   List<TgsiConstant> constants;
   List<TgsiAttribute> attributes;   // IN[i] of the vertex shader is attributes[i]
   List<TgsiSampler> samplers;       // SAMP[i] of the fragment shader (WGSL: textureSample)
+  List<TgsiStreamOutput> stream_output;   // the entries of a captured program (empty: no transform feedback outputs)
+  uint32_t stream_output_stride[4] = {};
   uint32_t const_rows = 0;
   uint32_t varyings = 0;
   bool uses_frag_coord = false;   // the fragment shader reads gl_FragCoord (in the device's pixels: the target must not be supersampled)

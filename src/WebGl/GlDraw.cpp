@@ -747,8 +747,8 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
   // (the CPU, or a query whose samples came from CPU draws) the result is evaluated here and a false condition discards the draw.
   if (conditional_render_active() && !conditional_on_device_ && conditional_discard()) return true;
   // The 3D hardware takes the draw. With an accelerator installed a refusal is final: the accelerator moves the context to the CPU-renderer
-  // adapter (DxgAccelerator::ensure_fallback) and tries again; there is no per-draw CPU rasterizer fallback any more. Selection and transform
-  // feedback still run the stage machines on the CPU, and the host tests keep the CPU path as their reference (TCOS_TEST_GL_CPU_REFERENCE).
+  // adapter (DxgAccelerator::ensure_fallback) and tries again; there is no per-draw CPU rasterizer fallback any more. Selection still runs the stage
+  // machines on the CPU, and the host tests keep the CPU path as their reference (TCOS_TEST_GL_CPU_REFERENCE).
 #ifdef TCOS_TEST_GL_CPU_REFERENCE
   bool cpu_draw = false;
   if (!desktop.primitive_sink && (mode <= 6 || p->has_extra())) {
@@ -780,9 +780,8 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
   }
   hw_sync_for_cpu_draw(target);
 #else
-  // The hardware takes ordinary draws. Transform feedback capture and selection/feedback run the shader machines on the CPU without a rasterizer.
-  const bool capture_draw = tf_active_ || rasterizer_discard_;
-  if (!desktop.primitive_sink && !capture_draw && (mode <= 6 || p->has_extra())) {
+  // The hardware takes ordinary draws, and transform feedback capture and rasterizer discard through its stream output.
+  if (!desktop.primitive_sink && (mode <= 6 || p->has_extra())) {
     if (hw_draw(*p, target, mode, first, count, index_type, idx, indexed, instances)) return true;
     if (conditional_render_active() && conditional_discard()) return true;
     set_error(INVALID_OPERATION);
@@ -793,8 +792,6 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
     if (target.is_default) hw_cpu_write("a draw in selection or feedback mode");
     hw_textures_changed();
     hw_stats_.refused("selection or feedback");
-  } else if (capture_draw) {
-    hw_stats_.refused(tf_active_ ? "transform feedback capture" : "rasterizer discard");
   } else {
     hw_stats_.refused("adjacency or patches without a geometry or tessellation stage");
     set_error(INVALID_OPERATION);

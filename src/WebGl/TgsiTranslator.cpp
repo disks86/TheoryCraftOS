@@ -157,7 +157,13 @@ struct Spot {
 };
 Spot spot_of(const IoLink& l, uint32_t k) { return l.pack > 1 ? Spot{l.base + k / l.pack, (k % l.pack) * (4u / l.pack)} : Spot{l.base + k, 0}; }
 struct Boundary {
-  explicit Boundary(allocators::IAllocator& a) : links(a) {}
+  explicit Boundary(allocators::IAllocator& a) : captures(a), links(a) {}
+  struct Capture {
+    uint32_t src = 0, count = 0, binding = 0, offset = 0, stream = 0;
+    int32_t gi = -1;
+    uint32_t link_index = 0;
+  };
+  List<Capture> captures;   // (transform feedback outputs, after the fragment shader's own links)
   struct BackSel {
     int32_t front_in_gi = -1, back_out_gi = -1;
   };
@@ -5420,8 +5426,128 @@ bool final_boundary(Shared& sh, const Module& last, const Module& fs, Boundary& 
     if (b.registers > sh.limits.varyings) [[unlikely]] return refuse(sh, "too many varyings");
     if (!b.links.push_back(l)) [[unlikely]] return refuse(sh, "out of memory");
   }
+  // Transform feedback captures: every captured output has a link (a non-saturating one, so the raw value is what the stream output sees) even when the fragment
+  // shader does not read it. The entries the device writes are made after packing, when the columns' registers and channels are known.
+  for (const TgsiCapture& c : sh.stages.captures) {
+    if (!c.count) continue;
+    if (c.stream >= 4 || c.binding >= 4) [[unlikely]] return refuse(sh, "a transform feedback output the device cannot take");
+    int32_t gi = -1;
+    for (uint64_t k = last.globals.count(); k > 0 && gi < 0; --k) {
+      const Global& g = *last.globals[k - 1];
+      const bool output = g.kind == GlobalKind::Out ||
+                          (g.kind == GlobalKind::Builtin && (g.builtin == kBvPosition || g.builtin == kBvPointSize || g.builtin == kBvClipDistance)) ||
+                          (g.kind == GlobalKind::Private && g.name.view().equals("gl_ClipVertex"));
+      if (!output) continue;
+      const uint32_t n = last.slots_of(g.type);
+      if (c.src >= g.slot && c.src <= g.slot + n && c.count <= g.slot + n - c.src) gi = static_cast<int32_t>(k - 1);
+    }
+    if (gi < 0) [[unlikely]] return refuse(sh, "a transform feedback output the stage does not declare");
+    const Global& g = *last.globals[static_cast<uint64_t>(gi)];
+    const uint32_t regs = varying_registers(last, g.type, 0);
+    if (!regs || g.type.array > 32) [[unlikely]] return refuse(sh, "a varying the device cannot take");
+    uint32_t link = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < b.links.count(); ++i)
+      if (b.links[i].out_gi == gi && !b.links[i].patch && !b.links[i].saturate) link = i;
+    if (link == 0xFFFFFFFFu) {
+      IoLink l;
+      l.out_gi = gi;
+      l.in_gi = -1;
+      l.base = b.registers;
+      l.regs = l.columns = regs;
+      const Type et = g.type.element();
+      l.rows = static_cast<uint8_t>(et.base != Base::Struct && et.rows <= 2 ? et.rows : 0);
+      l.flat = false;
+      l.saturate = false;
+      b.registers += l.regs;
+      link = static_cast<uint32_t>(b.links.count());
+      if (!b.links.push_back(l)) [[unlikely]] return refuse(sh, "out of memory");
+    }
+    Boundary::Capture cap;
+    cap.src = c.src;
+    cap.count = c.count;
+    cap.binding = c.binding;
+    cap.offset = c.offset;
+    cap.stream = c.stream;
+    cap.gi = gi;
+    cap.link_index = link;
+    if (!b.captures.push_back(cap)) [[unlikely]] return refuse(sh, "out of memory");
+  }
   if (b.registers > sh.limits.varyings) pack_links(b);
-  return b.registers <= sh.limits.varyings || refuse(sh, "too many varyings");
+  if (b.registers > sh.limits.varyings) return refuse(sh, "too many varyings");
+  // The stream output entries: each captured float is in a generic output (OUT[1 + the link's register], channel start) at a byte of the record.
+  struct Col {
+    uint32_t slot;
+    uint8_t rows;
+  };
+  struct FlatCols {
+    const Module& m;
+    List<Col> cols;
+    explicit FlatCols(const Module& mod, allocators::IAllocator& a) : m(mod), cols(a) {}
+    bool add(const Type& t, uint32_t base, uint32_t depth) {
+      if (depth > 8) return false;
+      if (t.array) {
+        const Type et = t.element();
+        const uint32_t stride = m.slots_of(et);
+        for (uint32_t e = 0; e < t.array; ++e)
+          if (!add(et, base + e * stride, depth + 1)) return false;
+        return true;
+      }
+      if (t.base == Base::Struct) {
+        const StructDef* sd = m.struct_of(t);
+        if (!sd) return false;
+        for (const Field& f : sd->fields)
+          if (!add(f.type, base + f.offset, depth + 1)) return false;
+        return true;
+      }
+      if (t.rows < 1 || t.rows > 4 || t.cols < 1 || t.cols > 4) return false;
+      for (uint32_t c = 0; c < t.cols; ++c)
+        if (!cols.push_back(Col{base + c * t.rows, t.rows})) return false;
+      return true;
+    }
+  };
+  for (const Boundary::Capture& cap : b.captures) {
+    if (cap.link_index >= b.links.count()) [[unlikely]] return refuse(sh, "a transform feedback output the device cannot take");
+    const IoLink& l = b.links[cap.link_index];
+    const Global& g = *last.globals[static_cast<uint64_t>(cap.gi)];
+    FlatCols fc(last, sh.out->vs.allocator());
+    if (!fc.add(g.type, g.slot, 0)) [[unlikely]] return refuse(sh, "a varying the device cannot take");
+    if (fc.cols.count() != l.columns) [[unlikely]] return refuse(sh, "a varying the device cannot take");
+    uint32_t at = cap.offset;
+    uint32_t made = 0;
+    for (uint32_t k = 0; k < fc.cols.count(); ++k) {
+      const uint32_t start = fc.cols[k].slot, rows = fc.cols[k].rows;
+      if (cap.src >= start + rows || cap.src + cap.count <= start) continue;
+      const uint32_t lo = cap.src > start ? cap.src : start;
+      const uint32_t hi = cap.src + cap.count < start + rows ? cap.src + cap.count : start + rows;
+      const Spot sp = spot_of(l, k);
+      const uint32_t comp = lo - start, n = hi - lo;
+      if (sp.chan + comp + n > 4 || 1 + sp.reg > kTgsiMaxVaryings) [[unlikely]] return refuse(sh, "a transform feedback output the device cannot take");
+      TgsiStreamOutput e;
+      e.stream = static_cast<uint8_t>(cap.stream);
+      e.buffer = static_cast<uint8_t>(cap.binding);
+      e.output = static_cast<uint8_t>(1 + sp.reg);
+      e.start_component = static_cast<uint8_t>(sp.chan + comp);
+      e.component_count = static_cast<uint8_t>(n);
+      e.record_offset = at;
+      if (made && sh.out->stream_output.count()) {
+        TgsiStreamOutput& prev = sh.out->stream_output[sh.out->stream_output.count() - 1];
+        if (prev.stream == e.stream && prev.buffer == e.buffer && prev.output == e.output && prev.start_component + prev.component_count == e.start_component &&
+            prev.record_offset + uint32_t{prev.component_count} * 4 == e.record_offset) {
+          prev.component_count = static_cast<uint8_t>(prev.component_count + e.component_count);
+          at += n * 4;
+          ++made;
+          continue;
+        }
+      }
+      if (!sh.out->stream_output.push_back(e)) [[unlikely]] return refuse(sh, "out of memory");
+      if (sh.out->stream_output.count() > 16) [[unlikely]] return refuse(sh, "too many transform feedback entries");
+      at += n * 4;
+      ++made;
+    }
+    if (!made) [[unlikely]] return refuse(sh, "a transform feedback output the device cannot take");
+  }
+  for (uint32_t k = 0; k < 4; ++k) sh.out->stream_output_stride[k] = sh.stages.stream_output_stride[k];
+  return true;
 }
 
 // The interface between two stages that are not the fragment shader's: what the consumer reads, matched by name to what the producer writes (gl_in[].x is the
@@ -5613,6 +5739,8 @@ bool translate_program_to_tgsi(allocators::IAllocator& a, const Module& vs, cons
   out->varyings = 0;
   out->uses_frag_coord = false;
   out->no_color = false;
+  out->stream_output.clear();
+  for (uint32_t& s : out->stream_output_stride) s = 0;
   Shared sh(out, links, limits);
   sh.stages = stages;
   bool ok = vs.stage == Stage::Vertex && fs.stage == Stage::Fragment && links.size() <= Shared::kMaxLinks;

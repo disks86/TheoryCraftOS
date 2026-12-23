@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <atomic>
+#include <cmath>
 #include <thread>
 #include <vector>
 #include "Graphics/Graphics3D/DxgAccelerator.hpp"
@@ -246,6 +247,158 @@ void test_conditional_render() {
       webgl::set_accelerator(nullptr);
     }
   }
+}
+
+// Transform feedback on the device: stream output records, append with pause/resume, the primitive queries, rasterizer discard and conditional rendering.
+void test_transform_feedback() {
+  HostAllocator a;
+  {
+    FakeScreen screen(8, 6);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok() && acc.limits().stream_output && acc.limits().statistics_queries);
+      if (!acc.ok()) return;
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, true, 32, 32, attrs);
+        CHECK(gl.valid());
+        gl.desktop.active = true;
+        const char* vs = "#version 150\nin vec2 pos; in vec4 col; out vec4 v; out float id;\n"
+                         "void main(){ v = col; id = float(gl_VertexID) + 0.5; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+        const char* fs = "#version 150\nin vec4 v; in float id; out vec4 o;\nvoid main(){ o = v + vec4(id * 0.0); }\n";
+        const uint32_t v = gl.create_shader(0x8B31), f = gl.create_shader(0x8B30), p = gl.create_program();
+        gl.shader_source(v, vs);
+        gl.compile_shader(v);
+        gl.shader_source(f, fs);
+        gl.compile_shader(f);
+        gl.attach_shader(p, v);
+        gl.attach_shader(p, f);
+        const StringView names[] = {"gl_Position", "v", "id"};
+        gl.transform_feedback_varyings(p, ArrayView<const StringView>(names, 3), 0x8C8C);
+        gl.link_program(p);
+        double linked = 0;
+        gl.program_status(p, 0x8B82, &linked);
+        CHECK(linked != 0);
+        gl.use_program(p);
+        const float verts[] = {-1, -1, 1, 0, 0, 1, 1, -1, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1};
+        const uint32_t vb = gl.create_buffer();
+        gl.bind_buffer(0x8892, vb);
+        gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(verts), sizeof verts), 0, 0x88E4);
+        const int32_t pl = gl.get_attrib_location(p, "pos"), cl = gl.get_attrib_location(p, "col");
+        CHECK(pl >= 0 && cl >= 0);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 24, 0, false);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(cl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(cl), 4, 0x1406, false, 24, 8, false);
+        const uint32_t tf = gl.create_buffer();
+        gl.bind_buffer(0x8C8E, tf);
+        gl.buffer_data(0x8C8E, ConstByteView(), 512, 0x88E8);
+        gl.bind_buffer_range(0x8C8E, 0, tf, 0, 512);
+        const uint32_t qg = gl.create_query(), qw = gl.create_query(), qz = gl.create_query();
+        CHECK(qg && qw && qz);
+        float out[128] = {};
+        auto get_capture = [&](uint32_t bytes) {
+          gl.bind_buffer(0x8C8E, tf);
+          return gl.get_buffer_sub_data(0x8C8E, 0, ByteView(reinterpret_cast<uint8_t*>(out), bytes));
+        };
+        const auto close = [](float got, float want) { return std::fabs(got - want) < 1e-5f; };
+        gl.clear_color(0, 0, 1, 1);
+        gl.clear(0x4000);
+        // Rasterizer discard: the draw captures, but nothing reaches the colour image.
+        gl.enable(0x8C89, true);
+        gl.begin_transform_feedback(4);
+        gl.begin_query(0x8C87, qg);
+        gl.begin_query(0x8C88, qw);
+        gl.draw_arrays(4, 0, 3, 1);
+        gl.end_query(0x8C88);
+        gl.end_query(0x8C87);
+        CHECK(gl.get_error() == 0);
+        CHECK(pixel(gl, 16, 16) == 0xFF0000FFu);
+        CHECK(get_capture(108));
+        // The raw shader-written clip position, not the device's converted position (z would be 0.5 there).
+        CHECK(close(out[0], -1) && close(out[1], -1) && close(out[2], 0) && close(out[3], 1));
+        CHECK(close(out[4], 1) && close(out[5], 0) && close(out[6], 0) && close(out[7], 1) && close(out[8], 0.5f));
+        CHECK(close(out[9], 1) && close(out[10], -1) && close(out[11], 0) && close(out[12], 1));
+        CHECK(close(out[13], 0) && close(out[14], 1) && close(out[15], 0) && close(out[16], 1) && close(out[17], 1.5f));
+        CHECK(close(out[18], 1) && close(out[19], 1) && close(out[20], 0) && close(out[21], 1));
+        CHECK(close(out[22], 0) && close(out[23], 0) && close(out[24], 1) && close(out[25], 1) && close(out[26], 2.5f));
+        uint64_t result = 0;
+        CHECK(gl.query_result(qw, 0x8866, &result) && result == 1);
+        CHECK(gl.query_result(qg, 0x8866, &result) && result == 1);
+        CHECK(gl.hardware_stats().cpu_draws == 0);
+        // Pause and resume: the next draw is rasterized and appends after the first primitive.
+        gl.enable(0x8C89, false);
+        gl.pause_transform_feedback();
+        gl.resume_transform_feedback();
+        gl.begin_query(0x8C87, qg);
+        gl.begin_query(0x8C88, qw);
+        gl.draw_arrays(4, 0, 3, 1);
+        gl.end_query(0x8C88);
+        gl.end_query(0x8C87);
+        CHECK(get_capture(216));
+        CHECK(close(out[27], -1) && close(out[28], -1) && close(out[35], 0.5f));
+        result = 0;
+        CHECK(gl.query_result(qw, 0x8866, &result) && result == 1);
+        CHECK(gl.query_result(qg, 0x8866, &result) && result == 1);
+        // Overflow: a primitive that does not fit before the binding's end is not written, nor counted as written.
+        gl.pause_transform_feedback();
+        gl.bind_buffer_range(0x8C8E, 0, tf, 0, 216);
+        gl.resume_transform_feedback();
+        gl.begin_query(0x8C87, qg);
+        gl.begin_query(0x8C88, qw);
+        gl.draw_arrays(4, 0, 3, 1);
+        gl.end_query(0x8C88);
+        gl.end_query(0x8C87);
+        gl.end_transform_feedback();
+        CHECK(get_capture(512));
+        bool untouched = true;
+        for (int i = 54; i < 128; ++i) untouched = untouched && out[i] == 0;
+        CHECK(untouched);
+        result = 7;
+        CHECK(gl.query_result(qw, 0x8866, &result) && result == 0);
+        CHECK(gl.query_result(qg, 0x8866, &result) && result == 1);
+        // Conditional rendering: a device predicate that fails leaves the stream output buffers as they were.
+        const uint32_t tf2 = gl.create_buffer();
+        gl.bind_buffer(0x8C8E, tf2);
+        gl.buffer_data(0x8C8E, ConstByteView(), 256, 0x88E8);
+        gl.bind_buffer_range(0x8C8E, 0, tf2, 0, 256);
+        gl.begin_query(0x8914, qz);
+        gl.end_query(0x8914);
+        gl.clear_color(0, 1, 0, 1);
+        gl.clear(0x4000);
+        gl.begin_conditional_render(qz, 0x8E13);
+        gl.begin_query(0x8C88, qw);
+        gl.begin_transform_feedback(4);
+        gl.draw_arrays(4, 0, 3, 1);
+        gl.end_transform_feedback();
+        gl.end_query(0x8C88);
+        gl.end_conditional_render();
+        CHECK(pixel(gl, 16, 16) == 0xFF00FF00u);
+        result = 7;
+        CHECK(gl.query_result(qw, 0x8866, &result) && result == 0);
+        uint8_t capture2[256] = {};
+        gl.bind_buffer(0x8C8E, tf2);
+        CHECK(gl.get_buffer_sub_data(0x8C8E, 0, ByteView(capture2, sizeof capture2)));
+        bool zero = true;
+        for (uint8_t b : capture2) zero = zero && b == 0;
+        CHECK(zero);
+        CHECK(gl.hardware_stats().cpu_draws == 0);
+        CHECK(gl.get_error() == 0);
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
 }
 
 // Phase 7: a pipeline refused by the hardware adapter moves the context to the CPU-renderer adapter; its objects are copied once and the reason is logged.
@@ -1046,6 +1199,7 @@ void test_bound_contexts_multithreaded() {
 int main() {
   test_occlusion_queries();
   test_conditional_render();
+  test_transform_feedback();
   test_cpu_adapter_fallback();
   test_hull_refusal_logging();
   test_kernel_client_binding();

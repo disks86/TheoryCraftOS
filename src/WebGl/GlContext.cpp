@@ -1296,6 +1296,9 @@ void GlContext::begin_query(uint32_t target, uint32_t id, uint32_t index) {
     if (occlusion && acc->limits().occlusion_queries) {
       q->accel_query = acc->begin_query(target != 0x8914);
       if (q->accel_query) q->accel_query_owner = acc;
+    } else if (primitive_query(target) && acc->limits().statistics_queries) {
+      q->accel_query = acc->begin_stream_query(target == 0x8C88, index);
+      if (q->accel_query) q->accel_query_owner = acc;
     }
   }
   q->target = target;
@@ -1381,8 +1384,8 @@ bool GlContext::query_result(uint32_t id, uint32_t pname, uint64_t* out) {
     }
     uint64_t device = 0;
     if (q->accel_query && q->accel_query_owner && q->accel_query_owner->query_result(q->accel_query, &device)) {
-      // (a draw that ran on the CPU added its samples to result: combine them with the device's count)
-      if (q->target == 0x8914) *out = device + q->result;
+      // (a draw that ran on the CPU added its count to result: combine it with the device's)
+      if (primitive_query(q->target) || q->target == 0x8914) *out = device + q->result;
       else *out = (device || q->result) ? 1 : 0;
     } else {
       *out = q->result;
