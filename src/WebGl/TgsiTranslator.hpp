@@ -201,7 +201,7 @@ bool translate_to_tgsi(allocators::IAllocator& a, const shader::Module& vs, cons
 // vertex) and PATCH (per patch) registers, the positions as POSITION and the tessellation levels as TESSOUTER / TESSINNER; the clip space conversion is the last
 // stage's. In the geometry stage EmitVertex() writes the outputs and EMITs, EndPrimitive() is ENDPRIM. A control stage's invocation writes its own control
 // point's outputs at the end (an output of another invocation must not be read: such a shader is refused, as are reads of the patch outputs), and its patch outputs
-// when it has written them. Not taken: several vertex streams, gl_Layer / gl_ViewportIndex, the built-in inputs and outputs other than gl_Position, arrays of
+// when it has written them. Not taken: gl_Layer / gl_ViewportIndex, the built-in inputs and outputs other than gl_Position, arrays of
 // arrays per vertex, and anything the vertex and fragment translation refuses.
 bool translate_program_to_tgsi(allocators::IAllocator& a, const shader::Module& vs, const shader::Module& fs, const TgsiStages& stages, ArrayView<const TgsiLink> links,
                                TgsiProgram* out, const char** why = nullptr, const TgsiLimits& limits = TgsiLimits());

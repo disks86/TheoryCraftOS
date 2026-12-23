@@ -40,7 +40,8 @@ constexpr uint32_t kDclDdx = 11, kDclDdy = 12, kDclSincos = 77, kDclDiscard = 13
 constexpr uint32_t kDclLoop = 48, kDclEndloop = 22, kDclBreak = 2, kDclContinue = 7, kDclRet = 62, kDclSample = 69, kDclSampleL = 72, kDclSampleB = 74;
 constexpr uint32_t kDclLd = 45, kDclResource = 88, kDclConstantBuffer = 89, kDclInput = 95, kDclInputSgv = 96, kDclInputSiv = 97, kDclInputPs = 98;
 constexpr uint32_t kDclInputPsSgv = 99, kDclInputPsSiv = 100, kDclOutput = 101, kDclOutputSiv = 103, kDclTemps = 104;
-constexpr uint32_t kDclEmit = 19, kDclCut = 9, kDclInputPrimitive = 93, kDclOutputTopology = 92, kDclMaxOutputVertices = 94;
+constexpr uint32_t kDclEmit = 19, kDclCut = 9, kDclInputPrimitive = 93, kDclOutputTopology = 92, kDclMaxOutputVertices = 94, kDclStream = 143;
+constexpr uint32_t kDclEmitStream = 117, kDclCutStream = 118, kOpStream = 16;
 constexpr uint32_t kDclGsInstanceCount = 206, kDclHsDecls = 113, kDclHsControlPointPhase = 114, kDclHsForkPhase = 115;
 constexpr uint32_t kDclInputControlPointCount = 147, kDclOutputControlPointCount = 148, kDclTessDomain = 149, kDclTessPartitioning = 150;
 constexpr uint32_t kDclTessOutputPrimitive = 151, kDclHsMaxTessFactor = 152;
@@ -159,6 +160,25 @@ class Converter {
     } else {
       return fail("a stage input or output the DXBC translator does not support");
     }
+    return true;
+  }
+
+  // The stream immediate of EMIT / ENDPRIM: a float 0..3 (the GL translator) or an unsigned word 0..3.
+  bool stream_of(const Instruction& ins, uint32_t* out) {
+    if (ins.src_count < 1 || ins.src[0].file != File::Imm || ins.src[0].index.value < 0 ||
+        static_cast<uint64_t>(ins.src[0].index.value) >= p_.immediates.count())
+      return fail("a geometry shader output stream");
+    const Operand& o = ins.src[0];
+    const Immediate& im = p_.immediates[static_cast<uint64_t>(o.index.value)];
+    const uint32_t bits = im.bits[o.swizzle[0] & 3];
+    if (im.type == ImmType::Flt32) {
+      const float f = __builtin_bit_cast(float, bits);
+      if (!(f >= 0.0f && f <= 3.0f) || f != static_cast<float>(static_cast<uint32_t>(f))) return fail("a geometry shader output stream");
+      *out = static_cast<uint32_t>(f);
+      return true;
+    }
+    if (bits > 3) return fail("a geometry shader output stream");
+    *out = bits;
     return true;
   }
 
@@ -350,6 +370,16 @@ class Converter {
       geometryMaxVertices_ = p_.get(Property::GsMaxOutputVertices);
       geometryInvocations_ = p_.has(Property::GsInvocations) ? p_.get(Property::GsInvocations) : 1;
       if (geometryInvocations_ == 0 || geometryInvocations_ > 32) return fail("the geometry invocations");
+      for (const Instruction& ins : p_.instructions.view()) {
+        if (ins.op != Op::Emit && ins.op != Op::EndPrim) continue;
+        uint32_t stream = 0;
+        if (!stream_of(ins, &stream)) return false;
+        if (stream > 0) {
+          usesStreams_ = true;
+          if (stream > maxStream_) maxStream_ = stream;
+        }
+      }
+      if (usesStreams_ && geometryTopology_ != 1) return fail("a geometry shader with several output streams must put out points");
     }
     if (hull_) {
       hullInputPoints_ = limits_.patch_vertices ? limits_.patch_vertices : 3;
@@ -591,6 +621,12 @@ class Converter {
       put(geometryMaxVertices_);
       begin_decl(kDclGsInstanceCount | (2u << 24));
       put(geometryInvocations_);
+      if (usesStreams_) {
+        for (uint32_t stream = 0; stream <= maxStream_; ++stream) {
+          begin_decl(kDclStream | (3u << 24));
+          decl_operand_dims1(kOpStream, stream);
+        }
+      }
       for (const Declaration& d : p_.declarations.view()) {
         if (d.file == File::In) {
           if (d.two_dimensional) {
@@ -1268,12 +1304,17 @@ class Converter {
     if (ins.op == Op::Cont) { begin(kDclContinue); end(); return true; }
     if (ins.op == Op::Emit || ins.op == Op::EndPrim) {
       if (!geometry_) return fail("EMIT or ENDPRIM outside a geometry shader");
-      if (ins.src_count < 1 || ins.src[0].file != File::Imm) return fail("a geometry shader output stream");
-      const uint64_t im = static_cast<uint64_t>(ins.src[0].index.value);
-      if (im >= p_.immediates.count() || p_.immediates[im].bits[0] != 0 || p_.immediates[im].bits[1] != 0 || p_.immediates[im].bits[2] != 0 || p_.immediates[im].bits[3] != 0)
-        return fail("geometry shader output streams are not supported");
-      begin(ins.op == Op::Emit ? kDclEmit : kDclCut);
-      end();
+      uint32_t stream = 0;
+      if (!stream_of(ins, &stream)) return false;
+      if (usesStreams_) {
+        begin(ins.op == Op::Emit ? kDclEmitStream : kDclCutStream);
+        cput((kOpStream << 12) | (1u << 20) | 2);
+        cput(stream);
+        end();
+      } else {
+        begin(ins.op == Op::Emit ? kDclEmit : kDclCut);
+        end();
+      }
       return true;
     }
     if (ins.op == Op::Barrier) {
@@ -2058,6 +2099,8 @@ class Converter {
   bool tessFactorIsOuter_[8] = {};
   uint32_t tessFactorCount_ = 0, tessOuterCount_ = 0, tessInnerCount_ = 0;
   uint32_t geometryVertices_ = 0, geometryPrimitive_ = 0, geometryTopology_ = 0, geometryMaxVertices_ = 0, geometryInvocations_ = 1;
+  bool usesStreams_ = false;
+  uint32_t maxStream_ = 0;
   uint32_t sysPrimReg_ = kNoReg;
   uint32_t fragmentDepthReg_ = kNoReg;
   uint32_t start_ = 0, token_ = 0;

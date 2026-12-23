@@ -467,6 +467,111 @@ void test_transform_feedback() {
   CHECK(a.live == 0);
 }
 
+// Geometry shader vertex streams through the translator, Dxgkrnl and the software device: stream 0 and stream 1 capture to separate buffers, the
+// per-stream queries count them, and only stream 0 feeds the rasterizer.
+void test_geometry_streams() {
+  HostAllocator a;
+  {
+    FakeScreen screen(8, 6);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok() && acc.limits().stream_output && acc.limits().statistics_queries);
+      if (!acc.ok()) return;
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, true, 16, 16, attrs);
+        CHECK(gl.valid());
+        gl.desktop.active = true;
+        const char* vs = "#version 400\nin vec2 pos; out vec4 v;\n"
+                         "void main(){ v = vec4(pos * 0.5 + 0.5, 0.0, 1.0); gl_Position = vec4(pos, 0.0, 1.0); }\n";
+        const char* fs = "#version 400\nin vec4 g; out vec4 o;\nvoid main(){ o = g; }\n";
+        const char* gs = "#version 400\nlayout(points) in; layout(points, max_vertices = 2) out;\nin vec4 v[]; out vec4 g;\n"
+                         "layout(stream = 1) out vec4 s;\n"
+                         "void main(){ gl_Position = gl_in[0].gl_Position; g = v[0]; EmitStreamVertex(0); gl_Position = gl_in[0].gl_Position;\n"
+                         "  s = vec4(v[0].x + 2.0, v[0].y + 3.0, v[0].z + 4.0, v[0].w + 5.0); EmitStreamVertex(1); }\n";
+        const uint32_t v = gl.create_shader(0x8B31), f = gl.create_shader(0x8B30), g = gl.create_shader(0x8DD9), p = gl.create_program();
+        gl.shader_source(v, vs);
+        gl.compile_shader(v);
+        gl.shader_source(f, fs);
+        gl.compile_shader(f);
+        gl.shader_source(g, gs);
+        gl.compile_shader(g);
+        gl.attach_shader(p, v);
+        gl.attach_shader(p, f);
+        gl.attach_shader(p, g);
+        const StringView names[] = {"g", "s"};
+        gl.transform_feedback_varyings(p, ArrayView<const StringView>(names, 2), 0x8C8D);
+        gl.link_program(p);
+        double linked = 0;
+        gl.program_status(p, 0x8B82, &linked);
+        if (!linked) printf("link: %.*s\n", static_cast<int>(gl.program_log(p).size()), gl.program_log(p).data());
+        CHECK(linked != 0);
+        if (!linked) { webgl::set_accelerator(nullptr); return; }
+        gl.use_program(p);
+        const float verts[] = {0.0f, 0.0f};
+        const uint32_t vb = gl.create_buffer();
+        gl.bind_buffer(0x8892, vb);
+        gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(verts), sizeof verts), 0, 0x88E4);
+        const int32_t pl = gl.get_attrib_location(p, "pos");
+        CHECK(pl >= 0);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 8, 0, false);
+        const uint32_t b0 = gl.create_buffer(), b1 = gl.create_buffer();
+        gl.bind_buffer(0x8C8E, b0);
+        gl.buffer_data(0x8C8E, ConstByteView(), 64, 0x88E8);
+        gl.bind_buffer(0x8C8E, b1);
+        gl.buffer_data(0x8C8E, ConstByteView(), 64, 0x88E8);
+        gl.bind_buffer_range(0x8C8E, 0, b0, 0, 64);
+        gl.bind_buffer_range(0x8C8E, 1, b1, 0, 64);
+        const uint32_t qg = gl.create_query(), qw0 = gl.create_query(), qw1 = gl.create_query();
+        gl.enable(0x8C89, true);
+        gl.begin_transform_feedback(0);
+        gl.begin_query(0x8C87, qg, 1);
+        gl.begin_query(0x8C88, qw0, 0);
+        gl.begin_query(0x8C88, qw1, 1);
+        gl.draw_arrays(0, 0, 1, 1);
+        gl.end_query(0x8C88, 1);
+        gl.end_query(0x8C88, 0);
+        gl.end_query(0x8C87, 1);
+        gl.end_transform_feedback();
+        CHECK(gl.get_error() == 0);
+        CHECK(gl.hardware_stats().gpu_draws == 1 && gl.hardware_stats().cpu_draws == 0);
+        float out0[16] = {}, out1[16] = {};
+        gl.bind_buffer(0x8C8E, b0);
+        CHECK(gl.get_buffer_sub_data(0x8C8E, 0, ByteView(reinterpret_cast<uint8_t*>(out0), sizeof out0)));
+        gl.bind_buffer(0x8C8E, b1);
+        CHECK(gl.get_buffer_sub_data(0x8C8E, 0, ByteView(reinterpret_cast<uint8_t*>(out1), sizeof out1)));
+        const auto close = [](float got, float want) { return std::fabs(got - want) < 1e-5f; };
+        CHECK(close(out0[0], 0.5f) && close(out0[1], 0.5f) && close(out0[2], 0.0f) && close(out0[3], 1.0f));
+        CHECK(close(out1[0], 2.5f) && close(out1[1], 3.5f) && close(out1[2], 4.0f) && close(out1[3], 6.0f));
+        bool rest_zero = true;
+        for (int i = 4; i < 16; ++i) rest_zero = rest_zero && out0[i] == 0.0f && out1[i] == 0.0f;
+        CHECK(rest_zero);
+        uint64_t result = 0;
+        CHECK(gl.query_result(qw0, 0x8866, &result) && result == 1);
+        CHECK(gl.query_result(qw1, 0x8866, &result) && result == 1);
+        CHECK(gl.query_result(qg, 0x8866, &result) && result == 1);
+        uint64_t vertices = 0;
+        CHECK(gl.transform_feedback_vertices(0, 0, &vertices) && vertices == 1);
+        vertices = 0;
+        CHECK(gl.transform_feedback_vertices(0, 1, &vertices) && vertices == 1);
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 // Phase 7: a pipeline refused by the hardware adapter moves the context to the CPU-renderer adapter; its objects are copied once and the reason is logged.
 void test_cpu_adapter_fallback() {
   HostAllocator a;
@@ -1267,6 +1372,7 @@ int main() {
   test_conditional_render();
   test_time_queries();
   test_transform_feedback();
+  test_geometry_streams();
   test_cpu_adapter_fallback();
   test_hull_refusal_logging();
   test_kernel_client_binding();

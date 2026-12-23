@@ -230,7 +230,7 @@ accumulation images are named allocations of the surface's accelerator target (`
   `i * inner + j` is decomposed again for a control stage's own point (`x[gl_InvocationID][j]`, `j` a variable too). `gl_in[].X` of any other built-in or
   compatibility varying (`gl_ClipVertex`, `gl_FrontColor`, `gl_TexCoord[]`: `tcos_*`) is the stage before's `X`. A per-vertex input holds only the vertices of
   the primitive or patch (a control stage's `gl_in[]` is `gl_MaxPatchVertices` long). Structures per vertex or per control point (`out S s;` into a geometry
-  stage, `out S ts[]` of a control stage) take a register per column of each member, unpacked. Refused and left to the CPU: vertex streams; `gl_ViewportIndex`;
+  stage, `out S ts[]` of a control stage) take a register per column of each member, unpacked. Refused and left to the CPU: `gl_ViewportIndex`;
   flat varyings with `GL_FIRST_VERTEX_CONVENTION`.
 - Varying packing: when a boundary's links take more registers than the device has, the links of scalars and vec2 share registers (four scalars or two vec2 to
   one, `IoLink::pack`, `spot_of`), written and read at their channels. Between the control and the evaluation stage the device has more room
@@ -315,7 +315,7 @@ accumulation images are named allocations of the surface's accelerator target (`
   and time queries (`GL_TIME_ELAPSED` and `GL_TIMESTAMP` through `glQueryCounter`: `AccelLimits::time_queries`, `IAccelerator::begin_time_query` / `end_query` /
   `query_result`; DxgAccelerator records a device `Timestamp` query at the start and end of an elapsed query and one at a counter, in nanoseconds, or GlContext
   uses the host clock when the device has no timestamp queries).
-  What it has not (vertex streams, primitive and time queries outside the cases above, integer or signed textures ...) keeps the draw on the CPU.
+  What it has not (primitive and time queries outside the cases above, integer or signed textures ...) keeps the draw on the CPU.
 - Framebuffer objects draw on the device too (`GlAccel.cpp`). Every texture and renderbuffer image can have a copy on the device (`Image::hw`, an
   `AccelImage`: `IAccelerator::create_image` of RGBA8, sRGB RGBA8, RGBA32F or depth), which draws render into (`draw_images`, up to 8 colour images, fragment
   output n to draw buffer n: the translator puts out `COLOR[n]` by the program's output locations, `TgsiStages::outputs`) and later draws sample - a texture a
@@ -435,7 +435,8 @@ The desktop's 3D Test can draw its cube through the kernel GL path (the command 
   bindings, and they can be paused and drawn from (`glDrawTransformFeedbackStream`). WebGL 2 has the same objects, pause/resume and `getTransformFeedbackVarying`.
   On the 3D device (DxgAccelerator and Dxgkrnl) capture draws run as stream output: the translator adds a raw output link for each captured value and maps
   contiguous record components to device stream output entries; the draw writes the device buffer and reads the written bytes back into the GL buffer. A layout
-  with gaps (`gl_SkipComponents`, or `xfb_offset` gaps), streams other than 0, more than 16 entries, or a stride above 2048 bytes falls back to the CPU path.
+  with gaps (`gl_SkipComponents`, or `xfb_offset` gaps), more than 16 entries, or a stride above 2048 bytes falls back to the CPU path. Each buffer takes one stream (0..3):
+  the translator emits the geometry shader's `EMIT` / `ENDPRIM` stream, DXBC declares `dcl_stream` and uses `emit_stream` / `cut_stream`, and the device's stream output and queries count each stream.
   The primitive queries `GL_PRIMITIVES_GENERATED` and `GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN` use the device's stream queries while the capture draw runs on
   the device; a primitive query without a capture draw stays on the CPU.
 - `gl_PrimitiveID` in a fragment shader with no geometry stage: the draw counts its primitives per instance (`FragmentPipeline::next_primitive`), a quad drawn as two
@@ -460,7 +461,7 @@ The desktop's 3D Test can draw its cube through the kernel GL path (the command 
   layouts are reported as `Block.member`; `sampler2DMS` and `samplerBuffer` (the textures can be made, not sampled).
 - Clip distances (`gl_ClipDistance` with `GL_CLIP_DISTANCEi`, a compatibility shader's `gl_ClipVertex` against the user planes, or `gl_Position` when it writes neither) are
   tested per fragment, as interpolated varyings, like the fixed-function clip planes; a primitive is not cut geometrically.
-- The 3D hardware takes only part of GL (see "The 3D hardware"): the translator has no vertex streams, structure varyings between the extra stages, samplers in
+- The 3D hardware takes only part of GL (see "The 3D hardware"): the translator has no structure varyings between the extra stages, samplers in
   structures, `~` of unsigned integers, shifts past 23 bits, texture kinds other than 1D / 2D / rectangle, vertex-shader textures, recursion, `continue`
   inside a `switch` or 4 x 4 `inverse`; no mipmaps of 3D, cube or array textures there, no shadow lookups of them; for layouts the adapter's vertex fetch
   cannot express (integer-converted, BGRA, client arrays,

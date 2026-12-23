@@ -2177,12 +2177,17 @@ static void test_stage_programs() {
     gl.clear(0x4000);      // (the refused draw left the device picture behind the CPU's)
     gl.draw_arrays(4, 0, 6, 1);
     CHECK(gl.get_error() == 0 && gl.hardware_stats().gpu_draws == 4);
+    // Vertex streams: the device takes a geometry shader with outputs on several streams.
+    use(make_stage_program(gl, vs, nullptr, nullptr,
+                           "#version 400 core\nlayout(points) in; layout(points, max_vertices = 2) out;\nin vec4 v[]; out vec4 g; layout(stream = 1) out vec4 s;\nvoid main(){ gl_Position = gl_in[0].gl_Position; g = v[0]; EmitVertex(); s = v[0]; EmitStreamVertex(1); }\n",
+                           fs));
+    const uint64_t before_streams = gl.hardware_stats().gpu_draws;
+    gl.draw_arrays(0, 0, 6, 1);
+    CHECK(gl.get_error() == 0 && gl.hardware_stats().gpu_draws == before_streams + 1);
     // what the translation refuses
     const struct { const char* tcs; const char* tes; const char* gs; uint32_t mode; const char* why; } refused[] = {
         {nullptr, nullptr, "#version 400 core\nlayout(triangles) in; layout(triangle_strip, max_vertices = 3) out;\nin vec4 v[]; out vec4 g;\nvoid main(){ for (int i = 0; i < 3; ++i) { gl_Position = gl_in[i].gl_Position; g = v[i]; gl_ViewportIndex = 0; EmitVertex(); } }\n",
          4, "gl_ViewportIndex"},
-        {nullptr, nullptr, "#version 400 core\nlayout(points) in; layout(points, max_vertices = 2) out;\nin vec4 v[]; out vec4 g; layout(stream = 1) out vec4 s;\nvoid main(){ gl_Position = gl_in[0].gl_Position; g = v[0]; EmitVertex(); s = v[0]; EmitStreamVertex(1); }\n",
-         0, "vertex streams"},
     };
     for (const auto& c : refused) {
       use(make_stage_program(gl, vs, c.tcs, c.tes, c.gs, fs));

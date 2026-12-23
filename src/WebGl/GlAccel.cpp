@@ -2676,7 +2676,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     if (!tf_active_ || p.tf_plan.empty() || t.stream_output.count() == 0) return no("transform feedback without stream outputs");
     uint32_t next[4] = {0, 0, 0, 0};
     for (const TgsiStreamOutput& e : t.stream_output) {
-      if (e.buffer >= 4 || e.stream != 0) return no("a transform feedback output the device cannot take");
+      if (e.buffer >= 4 || e.stream >= 4) return no("a transform feedback output the device cannot take");
       if (e.record_offset != next[e.buffer]) return no("a transform feedback layout the device cannot take");      // (a gap in a record)
       next[e.buffer] += uint32_t{e.component_count} * 4;
     }

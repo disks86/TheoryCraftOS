@@ -520,7 +520,7 @@ void GlContext::link_program(uint32_t id) {
     const shader::Global* match = nullptr;
     for (uint64_t k = 0; k < lm.globals.count(); ++k) {
       const shader::Global& vg = *lm.globals[k];
-      if (vg.kind == GlobalKind::Out && vg.builtin == shader::kBvNone && vg.name.view().equals(fg.name.view())) { match = &vg; break; }
+      if (vg.kind == GlobalKind::Out && vg.builtin == shader::kBvNone && vg.stream == 0 && vg.name.view().equals(fg.name.view())) { match = &vg; break; }
     }
     if (!match || (desktop.active && !match->referenced)) {
       // Desktop GL: a varying the fragment stage reads must be written by the vertex stage (the compatibility ones, tcos_*, may be left unwritten).
@@ -562,7 +562,7 @@ void GlContext::link_program(uint32_t id) {
   if (desktop.active) {
     for (uint64_t k = lm.globals.count(); k > 0; --k) {
       const shader::Global& g = *lm.globals[k - 1];
-      const bool distance = g.name.view().equals("gl_ClipDistance") && (g.kind == GlobalKind::Out || (g.kind == GlobalKind::Builtin && g.builtin == shader::kBvClipDistance));
+      const bool distance = g.name.view().equals("gl_ClipDistance") && g.stream == 0 && (g.kind == GlobalKind::Out || (g.kind == GlobalKind::Builtin && g.builtin == shader::kBvClipDistance));
       if (distance && g.referenced && g.type.array) {
         p->clip_distance_slot = static_cast<int32_t>(g.slot);
         p->clip_count = g.type.array < 8 ? g.type.array : 8;

@@ -1960,21 +1960,32 @@ bool Gen::call_args(const Node& n, Val* args, uint32_t max, uint32_t* count) {
 bool Gen::builtin(const Node& n, Val* out) {
   switch (static_cast<BuiltinFn>(n.ival)) {
     case BuiltinFn::EmitVertex:
-    case BuiltinFn::EndPrimitive: {      // (stream 0: the x of an immediate zero)
-      const bool emit = static_cast<BuiltinFn>(n.ival) == BuiltinFn::EmitVertex;
+    case BuiltinFn::EndPrimitive:
+    case BuiltinFn::EmitStreamVertex:
+    case BuiltinFn::EndStreamPrimitive: {
+      const BuiltinFn fn = static_cast<BuiltinFn>(n.ival);
+      const bool emit = fn == BuiltinFn::EmitVertex || fn == BuiltinFn::EmitStreamVertex;
+      const bool streamed = fn == BuiltinFn::EmitStreamVertex || fn == BuiltinFn::EndStreamPrimitive;
       if (stage_ != kStGeometry) [[unlikely]] return fail("EmitVertex() or EndPrimitive() outside a geometry shader");
+      int32_t stream = 0;
+      if (streamed) {
+        if (n.count != 1) [[unlikely]] return fail("EmitStreamVertex() or EndStreamPrimitive() with other arguments");
+        Val sv;
+        if (!eval(m_.kids[static_cast<uint64_t>(n.first)], &sv) || !sv.is_int || sv.kind || sv.cols != 1 || sv.rows != 1)
+          [[unlikely]] return fail("a vertex stream that is not a constant");
+        if (sv.ival < 0 || sv.ival > 3) [[unlikely]] return fail("a vertex stream past the fourth");
+        stream = sv.ival;
+      }
       if (emit && !write_vertex_outputs()) [[unlikely]] return false;
-      Oper zero;
-      if (!scalar_imm(0.0f, &zero)) return false;
+      Oper stream_imm;
+      if (!scalar_imm(static_cast<float>(stream), &stream_imm)) return false;
       begin_inst(emit ? "EMIT" : "ENDPRIM");
       body.push_back(' ');
-      put_oper(component(zero, 0));
+      put_oper(component(stream_imm, 0));
       end_inst();
       *out = Val();
       return true;
     }
-    case BuiltinFn::EmitStreamVertex:
-    case BuiltinFn::EndStreamPrimitive: return fail("vertex streams");
     case BuiltinFn::Barrier:
       // (a control stage's invocations put out what they wrote, then wait for each other: what they read of each other after it is in the output registers)
       if (stage_ != kStControl) [[unlikely]] return fail("barrier()");
@@ -5750,9 +5761,9 @@ bool translate_program_to_tgsi(allocators::IAllocator& a, const Module& vs, cons
     ok = false;
     sh.why = "unsupported stage";
   }
-  if (ok && stages.gs && (stages.gs->gs_streams || stages.gs->gs_max_vertices <= 0)) {
+  if (ok && stages.gs && stages.gs->gs_max_vertices <= 0) {
     ok = false;
-    sh.why = stages.gs->gs_streams ? "vertex streams" : "a geometry shader that emits nothing";
+    sh.why = "a geometry shader that emits nothing";
   }
   sh.eval_vertices = stages.tcs ? (stages.tcs->tcs_vertices > 0 ? static_cast<uint32_t>(stages.tcs->tcs_vertices) : 0) : stages.patch_vertices;
   if (ok && stages.tes && (stages.patch_vertices < 1 || stages.patch_vertices > kMaxArray || sh.eval_vertices < 1 || sh.eval_vertices > kMaxArray)) {
