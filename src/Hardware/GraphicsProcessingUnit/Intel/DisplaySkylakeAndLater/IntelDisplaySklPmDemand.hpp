@@ -34,7 +34,7 @@
 
 namespace hardware::intel_display_skl {
 
-enum class PmDemandStatus : uint8_t {
+enum class [[nodiscard]] PmDemandStatus : uint8_t {
   Ok,
   NotSupported,        // below version 14
   Busy,                // the previous request did not finish within 10 ms

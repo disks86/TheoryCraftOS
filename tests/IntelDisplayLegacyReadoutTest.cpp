@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <random>
 #include "FakeIntelDisplayLegacyRig.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyDdi.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyDpPort.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyHdmi.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyReadout.hpp"
@@ -352,6 +353,52 @@ static void test_cpt_dp() {
   CHECK(read_pipe(io, 0, ReadoutClocks{120000, 0, 0}, &r) == DisplayStatus::Ok && !r.fitter.enabled);
 }
 
+// Ironlake PCH DisplayPort port B on transcoder A: the CPU M/N are the FDI link's (here at a 2.16 GHz FDI clock), so the pixel clock
+// comes from the PCH transcoder's link M/N against the PCH PLL's link rate.
+static void test_ilk_pch_dp() {
+  Rig rig(Platform::Ironlake, Pch::IbexPeak);
+  const DisplayIo& io = rig.io;
+  const DisplayMode mode = mode_1080p();
+  write_timings(io, 0, 0, encode_timings(Platform::Ironlake, mode, false));
+  io.write(reg::kTransconf, reg::kTransconfEnable, 0);
+  const Optional<PllDividers> d = dp_fixed_pll(Platform::Ironlake, 270000, 120000);
+  CHECK(d.has_value());
+  if (!d.has_value()) return;
+  DpllConfig config;
+  config.output = PllOutput::DisplayPort;
+  const Optional<DpllRegisters> dpll = encode_dpll(rig.chip, *d, config);
+  CHECK(dpll.has_value());
+  if (!dpll.has_value()) return;
+  io.write(reg::kPchFp0, dpll->fp0, 0);
+  io.write(reg::kPchDpll, dpll->dpll, 0);
+  const Optional<reg::Reg> dpb = dp_port_register(rig.chip, 1);
+  CHECK(dpb.has_value());
+  if (!dpb.has_value()) return;
+  io.write(dpb.value(), reg::kDpPortEn);   // pipe select 0: transcoder A
+  const Optional<LinkMN> fdi = compute_link_mn(24, 4, 148500, 216000);
+  const Optional<LinkMN> dp = compute_link_mn(24, 4, 148500, 270000);
+  CHECK(fdi.has_value() && dp.has_value());
+  if (!fdi.has_value() || !dp.has_value()) return;
+  io.write(reg::kPipeDataM1, data_m_register(*fdi), 0);
+  io.write(reg::kPipeDataN1, fdi->data_n, 0);
+  io.write(reg::kPipeLinkM1, fdi->link_m, 0);
+  io.write(reg::kPipeLinkN1, fdi->link_n, 0);
+  io.write(reg::kPchTransDataM1, data_m_register(*dp), 0);
+  io.write(reg::kPchTransDataN1, dp->data_n, 0);
+  io.write(reg::kPchTransLinkM1, dp->link_m, 0);
+  io.write(reg::kPchTransLinkN1, dp->link_n, 0);
+  PipeReadout r;
+  CHECK(read_pipe(io, 0, ReadoutClocks{120000, 0, 0}, &r) == DisplayStatus::Ok);
+  CHECK(r.active && r.dp && r.outputs == kOutputDpB && r.clock.source == ClockSource::PchDpll && r.clock.port_clock_khz == 270000);
+  CHECK(r.has_mn && r.mn.link_m == fdi->link_m);   // the CPU M/N read back are the FDI link's
+  CHECK(fuzzy_clock_match(r.mode.clock_khz, 148500));
+  // The FDI ratio against the DP link rate would have been 25% off.
+  CHECK(!fuzzy_clock_match(static_cast<uint32_t>(uint64_t{270000} * fdi->link_m / fdi->link_n), 148500));
+  // A PCH M/N of zero gives no pixel clock rather than a wrong one.
+  io.write(reg::kPchTransLinkN1, 0, 0);
+  CHECK(read_pipe(io, 0, ReadoutClocks{120000, 0, 0}, &r) == DisplayStatus::Ok && r.mode.clock_khz == 0);
+}
+
 // Valleyview: the DPIO dividers over the IOSF sideband.
 static void test_vlv_dpio() {
   Rig rig(Platform::Valleyview);
@@ -444,15 +491,15 @@ static void test_hsw_ddi() {
   io.write(reg::kSpllCtl, reg::kSpllPllEnable | reg::kSpllFreq1350MHz);
   io.write(reg::kPortClkSel, reg::kPortClkSelSpll, 1);
   CHECK(read_pipe(io, 0, ReadoutClocks{}, &r) == DisplayStatus::Ok && r.clock.source == ClockSource::Spll &&
-        r.clock.port_clock_khz == 135000);
+        r.clock.port_clock_khz == 270000);   // the 2.7 Gbit/s FDI link
   // PORT_CLK_SEL none.
   io.write(reg::kPortClkSel, reg::kPortClkSelNone, 1);
   CHECK(read_pipe(io, 0, ReadoutClocks{}, &r) == DisplayStatus::Ok && r.clock.source == ClockSource::None);
 
-  // The eDP transcoder on pipe B, DP SST on DDI A at 270 MHz.
+  // The eDP transcoder on pipe B, DP SST on DDI A at 2.7 Gbit/s (the LCPLL 1350 MHz tap).
   io.write(reg::kTransDdiFuncCtl, reg::kTransDdiFuncEnable | reg::kTransDdiPortMask.place(0) | reg::kTransDdiModeSelectDpSst |
                                       reg::kTransDdiEdpInputBOnoff, kTranscoderEdp);
-  io.write(reg::kPortClkSel, reg::kPortClkSelLcpll2700, 0);
+  io.write(reg::kPortClkSel, reg::kPortClkSelLcpll1350, 0);
   io.write(reg::kTransconf, reg::kTransconfEnable, kTranscoderEdp);
   const Optional<LinkMN> mn = compute_link_mn(24, 4, 148500, 270000);
   CHECK(mn.has_value());
@@ -467,6 +514,12 @@ static void test_hsw_ddi() {
   CHECK(e.transcoder == kTranscoderEdp && e.active && e.bpc == 8 && e.outputs == kOutputDdiA && e.dp && e.has_mn);
   CHECK(e.clock.source == ClockSource::Lcpll && e.clock.port_clock_khz == 270000);
   CHECK(fuzzy_clock_match(e.mode.clock_khz, 148500) && same_mode(e.mode, mode_1080p()));
+  // The other taps: 1.62 and 5.4 Gbit/s.
+  io.write(reg::kPortClkSel, reg::kPortClkSelLcpll810, 0);
+  CHECK(read_pipe(io, 1, ReadoutClocks{}, &e) == DisplayStatus::Ok && e.clock.port_clock_khz == 162000);
+  io.write(reg::kPortClkSel, reg::kPortClkSelLcpll2700, 0);
+  CHECK(read_pipe(io, 1, ReadoutClocks{}, &e) == DisplayStatus::Ok && e.clock.port_clock_khz == 540000);
+  CHECK(ddi_dp_port_clock(162000).value_or(0) == reg::kPortClkSelLcpll810 && ddi_dp_port_clock(540000).value_or(0) == reg::kPortClkSelLcpll2700);
   // Pipe A no longer sees the eDP transcoder.
   CHECK(read_pipe(io, 0, ReadoutClocks{}, &r) == DisplayStatus::Ok && r.transcoder == 0);
 }
@@ -517,6 +570,7 @@ int main() {
   test_snb_pch_hdmi();
   test_snb_cpu_edp();
   test_cpt_dp();
+  test_ilk_pch_dp();
   test_vlv_dpio();
   test_chv_dpio();
   test_hsw_ddi();

@@ -95,6 +95,7 @@ class IntelDisplayLegacyBacklight {
   PciAddress device_;
   BacklightSetup setup_;
   bool ready_ = false;
+  bool granularity16_ = false;   // Haswell/Broadwell: SOUTH_CHICKEN2 LPT_PWM_GRANULARITY when setup() ran (12.17)
   uint32_t period_ = 0;
   uint32_t max_ = 0;
 };

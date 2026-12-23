@@ -101,6 +101,12 @@ struct DeviceInfoFlags {
 };
 uint64_t device_info_ids_flags(const DeviceInfoFlags& flags);
 
+// Entity slots of a context per IP type (an IB's `ring` must be below it; CS, INFO HW_IP_INFO's available rings): GFX 1, COMPUTE 4,
+// DMA 2, the others 1; 0 for a number that is no IP type.
+uint32_t cs_entities_per_ip(uint32_t hw_ip);
+// The IBs one job of an IP type may have (CS; INFO MAX_IBS): GFX 192 (at least 192 for old RADV), COMPUTE 125, VCN_JPEG 16, others 49.
+uint32_t cs_max_ibs(uint32_t hw_ip);
+
 // INFO READ_MMR_REG: up to 128 consecutive registers from the per-SoC allow list, optionally on one shader engine (bits 7:0 of
 // `instance`) and array (bits 15:8); a field with every bit set broadcasts. The SE must be below 4 and the array below 2 otherwise.
 inline constexpr uint32_t kReadMmrMaxCount = 128;

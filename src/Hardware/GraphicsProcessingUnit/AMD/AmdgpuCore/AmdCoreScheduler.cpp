@@ -86,6 +86,23 @@ void AmdCoreScheduler::set_priority(Entity* entity, SchedPriority priority) {
   entity->priority_ = priority;
 }
 
+bool AmdCoreScheduler::entity_idle(const Entity* entity) const {
+  if (entity == nullptr) [[unlikely]] return true;
+  kernel::ScopedMutex guard(lock_);
+  return entity->outstanding_ == 0;
+}
+
+void AmdCoreScheduler::set_wake(ISchedulerWake* wake) { __atomic_store_n(&wake_, wake, __ATOMIC_RELEASE); }
+
+void SchedDependencyWaiter::fence_signaled(int) {
+  if (scheduler_ != nullptr) scheduler_->dependency_signalled();
+}
+
+void AmdCoreScheduler::dependency_signalled() {
+  ISchedulerWake* wake = __atomic_load_n(&wake_, __ATOMIC_ACQUIRE);
+  if (wake != nullptr) wake->wake(*this);
+}
+
 void AmdCoreScheduler::destroy_entity(Entity* entity, uint64_t wait_us) {
   if (entity == nullptr) [[unlikely]] return;
   const uint64_t start = time_.now_us();
@@ -115,6 +132,9 @@ void AmdCoreScheduler::destroy_entity(Entity* entity, uint64_t wait_us) {
     append_pending_locked(job);
   }
   entity->destroying_ = true;
+  // The context may be freed as soon as this returns; the jobs still in flight keep only its guilt.
+  if (entity->context_ != nullptr) entity->orphan_guilty_ = entity->context_->guilty();
+  entity->context_ = nullptr;
   if (entity->outstanding_ == 0) {
     (void)entities_.erase(entity);
     return;
@@ -137,7 +157,7 @@ int AmdCoreScheduler::error_of(const Entity* entity, uint64_t fence) const {
 int AmdCoreScheduler::push(Entity* entity, uint64_t job, ArrayView<const SchedDependency> dependencies, uint64_t* fence) {
   if (entity == nullptr) [[unlikely]] return kEinval;
   for (const SchedDependency& dependency : dependencies)
-    if (dependency.timeline == nullptr) [[unlikely]] return kEinval;
+    if (dependency.timeline == nullptr && !dependency.fence) [[unlikely]] return kEinval;
   kernel::ScopedMutex guard(lock_);
   if (dead_) [[unlikely]] return kEnodev;
   if (entity->closing_) [[unlikely]] return kEsrch;
@@ -186,10 +206,31 @@ void AmdCoreScheduler::append_pending_locked(SchedJob* job) {
   pending_tail_ = job;
 }
 
-bool AmdCoreScheduler::ready_locked(const SchedJob& job) const {
-  for (const SchedDependency& dependency : job.dependencies)
-    if (!dependency.timeline->finished(dependency.value)) return false;
+bool AmdCoreScheduler::ready_locked(SchedJob& job) {
+  for (const SchedDependency& dependency : job.dependencies) {
+    if (dependency.timeline != nullptr) {
+      if (!dependency.timeline->finished(dependency.value)) return false;
+      continue;
+    }
+    AmdCoreFence* fence = dependency.fence.get();
+    if (fence->signaled()) continue;
+    // Watch this fence (one at a time: the first unsignalled one); a fence that signalled meanwhile is passed over.
+    if (job.waiter.watched_ != fence) {
+      unwatch_locked(job);
+      job.waiter.scheduler_ = this;
+      if (!fence->add_callback(job.waiter)) continue;
+      job.waiter.watched_ = fence;
+    }
+    return false;
+  }
+  unwatch_locked(job);
   return true;
+}
+
+void AmdCoreScheduler::unwatch_locked(SchedJob& job) {
+  if (job.waiter.watched_ == nullptr) return;
+  (void)job.waiter.watched_->remove_callback(job.waiter);
+  job.waiter.watched_ = nullptr;
 }
 
 SchedJob* AmdCoreScheduler::pick_locked() {
@@ -216,8 +257,7 @@ void AmdCoreScheduler::emit_locked() {
   while (in_flight_ < config_.hw_submissions) {
     SchedJob* job = pick_locked();
     if (job == nullptr) return;
-    const SchedContext* context = job->entity->context_;
-    const bool cancelled = (context != nullptr && context->guilty()) || job->vram_lost_counter != ring_.vram_lost_counter();
+    const bool cancelled = guilty_locked(*job->entity) || job->vram_lost_counter != ring_.vram_lost_counter();
     const Optional<uint64_t> sequence = ring_.emit(job->cookie, cancelled);
     if (!sequence) return;   // no room on the ring now: tried again on the next run()
     rr_last_[static_cast<uint32_t>(job->entity->priority_)] = job->entity->id_;   // (only once it really went to the ring)
@@ -229,6 +269,10 @@ void AmdCoreScheduler::emit_locked() {
     append_pending_locked(job);
     if (in_flight_ == 1) arm_locked();
   }
+}
+
+bool AmdCoreScheduler::guilty_locked(const Entity& entity) const {
+  return entity.context_ != nullptr ? entity.context_->guilty() : entity.orphan_guilty_;
 }
 
 // --- completion -------------------------------------------------------------------------------------------------------------------------
@@ -245,6 +289,7 @@ void AmdCoreScheduler::finish_locked(SchedJob* job, int error) {
   --entity->outstanding_;
   if (job == guilty_job_) guilty_job_ = nullptr;
   ring_.finished(job->cookie, error);
+  unwatch_locked(*job);   // (the callback is not running once this returns)
   (void)jobs_.erase(job);
   erase_entity_if_idle_locked(entity);
 }
@@ -381,8 +426,7 @@ void AmdCoreScheduler::restart(bool resubmit) {
       finish_early_locked(job, guilty_error_);
       continue;
     }
-    const SchedContext* context = job->entity->context_;
-    const bool cancelled = (context != nullptr && context->guilty()) || job->vram_lost_counter != lost;
+    const bool cancelled = guilty_locked(*job->entity) || job->vram_lost_counter != lost;
     const Optional<uint64_t> sequence = ring_.emit(job->cookie, cancelled);
     if (!sequence) [[unlikely]] {
       finish_early_locked(job, kEcanceled);

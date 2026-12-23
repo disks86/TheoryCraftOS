@@ -53,6 +53,7 @@ struct LayoutCaps {
   bool fast_clear = false;           // FAST_CLEAR
   uint32_t pixel_pipes = 1;
 };
+// From the 3D view when the core has a vendor-database entry (what the 3D blocks use), else from the feature registers.
 LayoutCaps layout_caps(const VivGcIdentity& identity);
 
 inline constexpr uint32_t kTileSize = 4;          // pixels per side of a tile

@@ -82,6 +82,9 @@ static void test_sdm845_values() {
   CHECK(c.find_intf_for(IntfType::Dsi, 1) == c.find_intf(2));
   CHECK(c.find_intf_for(IntfType::Dp, 0) == c.find_intf(0));
   CHECK(c.find_intf_for(IntfType::Hdmi, 0) == nullptr);
+  // The HDMI INTF (no controller index in the catalog) is found by type alone on the SoCs that have one.
+  const Catalog* m8998 = find_catalog_by_soc("msm8998");
+  CHECK(m8998 && m8998->find_intf_for(IntfType::Hdmi, kNoController) == m8998->find_intf(3) && m8998->find_intf_for(IntfType::Hdmi, 0) == m8998->find_intf(3));
   CHECK(c.find_intf_for(IntfType::Dsi, kNoController) == nullptr);
   CHECK(c.wb.size() == 0 && c.merge_3d.size() == 0 && c.cwb.size() == 0);
   CHECK(c.cdm.base == 0x79200 && c.cdm.len == 0x224);

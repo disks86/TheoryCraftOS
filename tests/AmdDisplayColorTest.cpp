@@ -268,9 +268,9 @@ void test_pwl_dcn30() {
   CHECK(rig.writes(g.lut_data, 1) == 257);
   const std::vector<uint64_t> data = rig.mmio.writes_to(rig.at(g.lut_data, 1));
   CHECK(data.size() == 257 && rig.take(g.data, data[128]) == p.data[0][128] && rig.take(g.data, data[256]) == p.data[0][256]);
-  // Bank B registers: start, slope, end, regions, at the layout distances.
-  CHECK(rig.take(g.start_x, rig.laid(g.start, 1, kAmdPwlBank + 2)) == p.start_x[2]);
-  CHECK(rig.take(g.slope, rig.laid(g.start, 1, kAmdPwlBank + kAmdPwlStartSlope)) == p.start_slope[0]);
+  // Bank B registers: start, slope, end, regions, at the layout distances; the registers run B, G, R (program red, green, blue).
+  CHECK(rig.take(g.start_x, rig.laid(g.start, 1, kAmdPwlBank + 2)) == p.start_x[0]);
+  CHECK(rig.take(g.slope, rig.laid(g.start, 1, kAmdPwlBank + kAmdPwlStartSlope)) == p.start_slope[2]);
   const uint64_t end1 = rig.laid(g.start, 1, kAmdPwlBank + kAmdPwlEnd1 + kAmdPwlEndStride);
   const uint64_t end2 = rig.laid(g.start, 1, kAmdPwlBank + kAmdPwlEnd2 + kAmdPwlEndStride);
   if (rig.has(g.end1_x)) CHECK(rig.take(g.end1_x, end1) == p.end_x[1]);
@@ -299,6 +299,19 @@ void test_pwl_dcn30() {
   std::vector<uint32_t> masks;
   for (const uint64_t w : rig.mmio.writes_to(rig.at(b.lut_control))) masks.push_back(rig.take(b.color_mask, w));
   CHECK(masks.size() >= 4 && masks[masks.size() - 3] == 4 && masks[masks.size() - 2] == 2 && masks.back() == 1);
+  // Per-channel registers run B, G, R: red (program channel 0) lands in the _R register, blue in _B.
+  AmdDisplayPwlProgram rgb = p;
+  rgb.start_x[0] = 0x100; rgb.start_x[1] = 0x200; rgb.start_x[2] = 0x300;
+  rgb.end_base[0] = 0x111; rgb.end_base[2] = 0x333;
+  CHECK(rig.color.program_pwl(AmdDisplayPwlBlock::Blndgam, 0, rgb) == S::Ok);
+  const uint32_t rgb_bank = rig.get(b.select, 0) * kAmdPwlBank;
+  CHECK(rig.take(b.start_x, rig.laid(b.start, 0, rgb_bank)) == 0x300 && rig.take(b.start_x, rig.laid(b.start, 0, rgb_bank + 1)) == 0x200 &&
+        rig.take(b.start_x, rig.laid(b.start, 0, rgb_bank + 2)) == 0x100);
+  if (rig.has(b.end1_base)) {
+    CHECK(rig.take(b.end1_base, rig.laid(b.start, 0, rgb_bank + kAmdPwlEnd1)) == 0x333);
+    CHECK(rig.take(b.end1_base, rig.laid(b.start, 0, rgb_bank + kAmdPwlEnd1 + 2 * kAmdPwlEndStride)) == 0x111);
+  }
+  if (rig.has(b.end2_base)) CHECK(rig.take(b.end2_base, rig.laid(b.start, 0, rgb_bank + kAmdPwlEnd2)) == 0x333);
 
   // The MPCC output gamma has the same shape.
   const AmdDisplayPwlBlockRegs& o = kAmdDisplayPwlBlocks[uint32_t(AmdDisplayPwlBlock::Ogam)];
@@ -344,7 +357,7 @@ void test_shaper() {
   CHECK(rig.get(d.mode) == 2 && rig.get(d.write_sel) == 1 && rig.get(d.mask) == 7 && rig.writes(d.lut_data) == 3 * 194);
   const std::vector<uint64_t> data = rig.mmio.writes_to(rig.at(d.lut_data));
   CHECK(rig.take(d.data, data[3 * 176]) == p.data[0][176] && rig.take(d.data, data[3 * 176 + 2]) == p.data[2][176]);
-  CHECK(rig.take(d.start_x, rig.laid(d.start, 0, kAmdShaperBank)) == p.start_x[0]);
+  CHECK(rig.take(d.start_x, rig.laid(d.start, 0, kAmdShaperBank)) == p.start_x[2]);   // _B first
   CHECK(rig.take(d.end_base, rig.laid(d.start, 0, kAmdShaperBank + kAmdShaperEnd + 1)) == 0x3FFF);
   const uint64_t pair6 = rig.laid(d.start, 0, kAmdShaperBank + kAmdShaperRegion + 6);
   CHECK(rig.take(d.region0_offset, pair6) == 192 && rig.take(d.region0_segments, pair6) == 1 && rig.take(d.region1_segments, pair6) == 0);

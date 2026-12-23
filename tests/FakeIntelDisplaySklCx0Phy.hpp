@@ -28,6 +28,7 @@
 //   - C20 SRAM: the word is stored when its low data byte (0xC04) is written; a read loads 0xC09/0xC08 when the low read-address byte
 //     (0xC06) is written.
 //   - A P2P write (bit 24) behaves like a committed write and its acknowledge appears in the normal status register.
+//   - Version 35 (LT PHY) has no C20 SRAM: its bytes at 0xC02-0xC09 are plain registers.
 #pragma once
 #include <stdint.h>
 #include <map>
@@ -54,6 +55,7 @@ class FakeIntelDisplaySklCx0Phy {
   uint8_t version;
   std::vector<Transaction> log;
   uint32_t fail_count = 0;          // the next fail_count transactions fail with `failure`
+  uint32_t fail_skip = 0;           // ... after this many more have succeeded
   Failure failure = Failure::None;
   bool stuck_reset = false;
   uint32_t resets = 0;
@@ -99,7 +101,9 @@ class FakeIntelDisplaySklCx0Phy {
     const uint8_t data = uint8_t(v >> 16);
     log.push_back({port, lane, command, p2p, address, data});
     Failure f = Failure::None;
-    if (fail_count) {
+    if (fail_skip) {
+      --fail_skip;
+    } else if (fail_count) {
       --fail_count;
       f = failure;
     }
@@ -118,7 +122,7 @@ class FakeIntelDisplaySklCx0Phy {
     if (command != Bus::kCommandWriteCommitted && command != Bus::kCommandWriteUncommitted) return;
     if (!error) {
       file[address] = data;
-      c20_side_effects(port, lane, address);
+      if (version < 35) c20_side_effects(port, lane, address);   // the LT PHY has no C20 SRAM: 0xC02-0xC09 are its own registers
     }
     if (command == Bus::kCommandWriteCommitted) respond(status, f == Failure::WrongResponse ? Bus::kResponseReadAck : Bus::kResponseWriteAck, 0, error);
     else if (error) r.poke(status, Bus::kErrorSet);

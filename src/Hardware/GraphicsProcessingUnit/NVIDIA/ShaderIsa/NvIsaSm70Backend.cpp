@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Backend.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaDecoder.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaFraming.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaInterface.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaPlacement.hpp"
@@ -774,6 +775,12 @@ ShaderError place_code(const Generation& gen, const List<HwInst>& hw, const List
       if (block >= block_starts.count()) [[unlikely]] return *message = "a branch to an unknown block", ShaderError::BadArgument;
       const uint64_t target = uint64_t{block_starts[block]} * 16u;
       if (!set_branch_offset(bits, gen, h->branch_kind, k * 16u, target)) [[unlikely]] return *message = "a branch offset out of range", ShaderError::TooLarge;
+    }
+    // E12: every instruction must decode, through the decoder built from the document's tables, with every bit it sets read.
+    const uint32_t check[4] = {bits.word32(0), bits.word32(1), bits.word32(2), bits.word32(3)};
+    Decoded decoded;
+    if (sm70_decode(ArrayView<const uint32_t>(check, 4), gen, &decoded) != DecodeStatus::Ok || (decoded.unused[0] | decoded.unused[1]) != 0) [[unlikely]] {
+      return *message = "an instruction the decoder does not accept", ShaderError::BadArgument;
     }
     const uint64_t words[2] = {bits.low(), bits.high()};
     if (!gpu::shader_append_words(code, ArrayView<const uint64_t>(words, 2))) [[unlikely]] return *message = "out of memory", ShaderError::OutOfMemory;

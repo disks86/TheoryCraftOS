@@ -63,10 +63,10 @@ enum class MemTemporal : uint8_t { Regular, NonTemporal, HighTemporal, LastUse }
 // The bits of the access on `target`; empty when the target cannot express it: a coherent scalar load on GFX6/7 (SMEM has no glc before
 // GFX8), a last-use hint on a store or a high-temporal/last-use hint on an atomic on GFX12+ (5.7 defines none), or MemAccess::ScalarLoad
 // with a hint other than Regular before GFX12 (SMEM has no slc).
-Optional<CachePolicy> cache_policy(const IsaTarget& target, MemAccess access, MemScope scope, MemTemporal temporal = MemTemporal::Regular);
+[[nodiscard]] Optional<CachePolicy> cache_policy(const IsaTarget& target, MemAccess access, MemScope scope, MemTemporal temporal = MemTemporal::Regular);
 
 // GFX12.5 prefetches (s_prefetch_*, global_prefetch / flat_prefetch): th = the hint, scope as given. Empty before GFX12.5.
-Optional<CachePolicy> prefetch_policy(const IsaTarget& target, PrefetchHint hint, MemScope scope);
+[[nodiscard]] Optional<CachePolicy> prefetch_policy(const IsaTarget& target, PrefetchHint hint, MemScope scope);
 
 // GFX6: 8- and 16-bit stores need glc set (5.7, a hardware quirk). Returns `policy` with glc set when the target needs it.
 CachePolicy narrow_store_policy(const IsaTarget& target, CachePolicy policy);

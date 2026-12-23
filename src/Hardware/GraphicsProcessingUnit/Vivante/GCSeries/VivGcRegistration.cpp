@@ -23,14 +23,18 @@
 // in this driver (one ring, MMU context and event set per core), so no node needs another one to start.
 //
 // What an instance offers upward: probe(), the IGpuProbe of the core (its identity; it has no memory of its own and no temperature
-// sensor). The 3D device (graphics_device()) is not there yet: see the status file.
+// sensor), and on a core with a 3D pipe shader_backend(), the TGSI compiler for the core's identity (VivGcShaderBackend.hpp), and
+// graphics_device(), the core's IGraphicsDevice (VivGcGraphicsDevice.hpp) - except on AArch64, where the interface header cannot be built
+// with the kernel's flags yet (status file, integration request R4).
 //
 // A watchdog thread calls VivGcGpu::poll() every kWatchdogUs, so that the hang check (500 ms) and the runtime autosuspend (200 ms) run
 // although no caller waits; where no thread can be started they run from the device's own calls (submit, wait, poll), as before.
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcGpu.hpp"
+#include "Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcRegisters.hpp"
+#include "Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcShaderBackend.hpp"
 #include "Kernel/Sync.hpp"
 #include "Kernel/Thread.hpp"
 #include "Utility/FixedString.hpp"
@@ -134,6 +138,17 @@ class VivGcDriver final : public driver::IDriverInstance {
       release_pipe();
       return false;
     }
+    // The shader compiler for this core's identity; a core without a 3D pipe (2D or VG only) has none. Without memory for it the core
+    // still runs (2D, jobs), it only offers no compiler.
+    const VivGc3dCaps caps = gc3d_caps(gpu_.identity());
+    if (caps.has(MesaFeature::Pipe3d)) backend_ = UniquePointer<VivGcShaderBackend>::make(*services_.allocator, *services_.allocator, caps);
+#if defined(VIV_GC_GRAPHICS_DEVICE)
+    // The 3D device over the compiler; a core where it cannot be made (no memory, no 3D pipe) still offers the rest.
+    if (backend_ && backend_->ready()) {
+      graphics_ = UniquePointer<VivGcGraphicsDevice>::make(*services_.allocator, *services_.allocator, gpu_, *backend_);
+      if (graphics_ && !graphics_->initialize()) [[unlikely]] graphics_ = UniquePointer<VivGcGraphicsDevice>();
+    }
+#endif
     started_ = true;
     watch_stop_.reset();
     watchdog_ = kernel::spawn(&watchdog_main, this, "vivante-gc-watch");
@@ -149,6 +164,10 @@ class VivGcDriver final : public driver::IDriverInstance {
     }
     if (!started_) return;
     started_ = false;
+#if defined(VIV_GC_GRAPHICS_DEVICE)
+    graphics_ = UniquePointer<VivGcGraphicsDevice>();   // (its memory is unmapped from the core, which is still running)
+#endif
+    backend_ = UniquePointer<VivGcShaderBackend>();
     release_pipe();
     gpu_.stop();
     power_ = UniquePointer<VivGcPower>();
@@ -172,6 +191,10 @@ class VivGcDriver final : public driver::IDriverInstance {
   }
 
   IGpuProbe* probe() override { return started_ ? &probe_ : nullptr; }
+  gpu::IShaderBackend* shader_backend() override { return started_ && backend_ && backend_->ready() ? backend_.get() : nullptr; }
+#if defined(VIV_GC_GRAPHICS_DEVICE)
+  graphics::IGraphicsDevice* graphics_device() override { return started_ && graphics_ ? graphics_.get() : nullptr; }
+#endif
 
  private:
   bool fail(const char* why) {
@@ -218,6 +241,10 @@ class VivGcDriver final : public driver::IDriverInstance {
   UniquePointer<VivGcPower> power_;   // (declared before the core, which uses it until it has stopped)
   VivGcGpu gpu_;
   VivGcProbe probe_;
+  UniquePointer<VivGcShaderBackend> backend_;
+#if defined(VIV_GC_GRAPHICS_DEVICE)
+  UniquePointer<VivGcGraphicsDevice> graphics_;   // (declared after the compiler it uses)
+#endif
   kernel::Event watch_stop_;
   kernel::Thread* watchdog_ = nullptr;
   FixedString<64> name_;

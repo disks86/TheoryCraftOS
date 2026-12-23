@@ -58,8 +58,14 @@ class IntelDisplayLegacyGmbus final : public II2cBus {
   // The same transfer with the reason of a failure.
   [[nodiscard]] I2cResult transfer_result(ArrayView<Message> messages);
 
+  // The IVCH DVO chip's register read (section 12.13.3), always bit-banged: start, the address with the read bit, the register byte
+  // sent without a new start, then out.size() bytes read without a new start, stop. NoDevice when a byte is not acknowledged.
+  [[nodiscard]] I2cResult read_after_register(uint8_t address, uint8_t reg, ByteView out);
+
   // Whether the bus now bit-bangs (i830, or after a GMBUS timeout).
   [[nodiscard]] bool bit_banging() const { return force_bit_; }
+  // Forces bit-banging on (DVO chip probing, section 12.13.3) or lets GMBUS run again (never on i830, which has no GMBUS).
+  void set_bit_banging(bool on) { force_bit_ = on || io_.platform() == Platform::I830; }
   GmbusPin pin() const { return pin_; }
 
  private:

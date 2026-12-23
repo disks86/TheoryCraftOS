@@ -113,6 +113,27 @@ struct AmdDisplayPwlProgram {
 [[nodiscard]] AmdDisplayStatus amd_display_build_pwl(const AmdDisplayColorCurve& curve, AmdDisplayPwlEndSlope end_slope,
                                                      AmdDisplayPwlProgram* out);
 
+// The custom float of 11.2 for a signed value (24.40): the magnitude as amd_display_custom_float, the sign in the bit above the exponent.
+[[nodiscard]] bool amd_display_custom_float_signed(int64_t value, uint32_t exponent_bits, uint32_t mantissa_bits, uint32_t* out);
+// The points of the DCN 1.0/2.x RAM curves: 6-bit exponent, 12-bit mantissa and a sign above them (19 bits, the LUT_DATA width).
+inline constexpr uint32_t kAmdLegacyPwlPointBits = kAmdPwlExponentBits + kAmdPwlMantissaBits + 1;
+
+// The hardware form of a RAM curve with the DCN 1.0/2.x register shape (DGAM, RGAM, the DCN 2 blend gamma and MPCC output gamma; 11.2):
+// `points` entries per channel, each a base value and the delta to the next point (the last to the end value), both signed custom floats.
+// Start x, start slope 6+12 bits; end x, end y and end slope 6+10 bits (the END_CNTL fields are 16 bits wide on these versions).
+struct AmdDisplayLegacyPwlProgram {
+  AmdDisplayPwlLayout layout = AmdDisplayPwlLayout::Output32x8;
+  uint16_t points = 0;
+  uint8_t regions = 0;                                // the layout's region count (DGAM holds 16, the others 34)
+  uint16_t region_offset[kAmdPwlMaxRegions] = {};
+  uint8_t region_segments[kAmdPwlMaxRegions] = {};
+  uint32_t start_x[3] = {}, start_slope[3] = {}, end_x[3] = {}, end_base[3] = {}, end_slope[3] = {};
+  uint32_t base[3][kAmdPwlMaxPoints] = {};
+  uint32_t delta[3][kAmdPwlMaxPoints] = {};
+};
+[[nodiscard]] AmdDisplayStatus amd_display_build_legacy_pwl(const AmdDisplayColorCurve& curve, AmdDisplayPwlEndSlope end_slope,
+                                                            AmdDisplayLegacyPwlProgram* out);
+
 // The hardware form of a shaper (Sequences 4.3): one word per point and channel, (delta & 0x3FF) << 14 | base, base U0.14 and delta the
 // step to the next point in the same units (clamped to 0..0x3FF); the end y in U0.14.
 struct AmdDisplayShaperProgram {

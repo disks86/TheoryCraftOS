@@ -91,7 +91,7 @@ struct CdclkPipeLoad {
 [[nodiscard]] bool cdclk_has_crawl(const DisplayInfo& info);
 [[nodiscard]] bool cdclk_has_squash(const DisplayInfo& info);
 
-enum class CdclkStatus : uint8_t { Ok, NotInTable, PllTimeout, PcodeFailed, PmDemand, DeviceNotAnswering };
+enum class [[nodiscard]] CdclkStatus : uint8_t { Ok, NotInTable, PllTimeout, PcodeFailed, PmDemand, DeviceNotAnswering };
 const char* cdclk_status_name(CdclkStatus status);
 
 class ICdclkHooks {

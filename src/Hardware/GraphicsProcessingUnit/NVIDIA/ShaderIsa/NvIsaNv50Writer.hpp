@@ -161,7 +161,7 @@ class Encoding {
   // the immediate) or Form_MUL (Enc::Short: 6-bit slots 0 and 1) instruction, with setSrcFileBits, setSrc and setAReg16. `count` is the
   // number of sources; `scale1` / `scale2` the element size of a c[] source 1 / 2 (2 for a 16-bit operand, 4 for 32-bit); `pair` 2 for
   // 64-bit operands (registers only). Modifier bits are the operation's.
-  Nv50Status sources(const Nv50Instr& i, Writer& w, Enc enc, uint32_t count, uint32_t scale1, uint32_t scale2, uint32_t pair = 1) const;
+  [[nodiscard]] Nv50Status sources(const Nv50Instr& i, Writer& w, Enc enc, uint32_t count, uint32_t scale1, uint32_t scale2, uint32_t pair = 1) const;
 
  private:
   const Nv50Encoder& encoder_;

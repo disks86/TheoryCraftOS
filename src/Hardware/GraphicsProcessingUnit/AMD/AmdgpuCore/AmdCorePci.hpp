@@ -126,7 +126,7 @@ struct BarResizeResult {
 };
 
 // The size index (0 = 1 MiB) of the smallest Resizable BAR size of at least `bytes`, or empty when `bytes` is 0 or above 8 EiB.
-Optional<uint32_t> rebar_size_index(uint64_t bytes);
+[[nodiscard]] Optional<uint32_t> rebar_size_index(uint64_t bytes);
 constexpr uint64_t rebar_size_bytes(uint32_t index) { return (1ull << 20) << index; }
 
 class AmdCorePciFunction {
@@ -144,7 +144,7 @@ class AmdCorePciFunction {
 
   // The offset of the PCI Express capability, 0 when there is none; the function's device/port type.
   uint16_t pcie_capability() const;
-  Optional<pcicfg::PortType> port_type() const;
+  [[nodiscard]] Optional<pcicfg::PortType> port_type() const;
   // An extended capability (offset 0x100 and up) by ID, 0 when absent or when the extended space cannot be read.
   uint16_t extended_capability(uint16_t id) const;
 
@@ -158,7 +158,7 @@ class AmdCorePciFunction {
   // 4.1: BAR 0 resized in place (the base unchanged) with memory decoding off around the change.
   [[nodiscard]] BarResizeResult resize_frame_buffer_bar(const BarResizeRequest& request);
   // The current size of BAR 0 from the Resizable BAR control, or empty without the capability.
-  Optional<uint64_t> rebar_size() const;
+  [[nodiscard]] Optional<uint64_t> rebar_size() const;
 
   // 15.3: save and restore the configuration space (the 256-byte header and capability area and the Resizable BAR controls).
   [[nodiscard]] bool save_config();
@@ -175,7 +175,7 @@ class AmdCorePciFunction {
   void write(uint16_t offset, uint32_t value) const { bus_.write32(address_, offset, value); }
   uint32_t read_at(PciAddress at, uint16_t offset) const { return bus_.read32(at, offset); }
   [[nodiscard]] bool set_command_bits(uint32_t bits, bool enabled);
-  Optional<PciAddress> parent_bridge(PciAddress child) const;
+  [[nodiscard]] Optional<PciAddress> parent_bridge(PciAddress child) const;
   uint16_t rebar_control_offset(uint32_t bar) const;
   [[nodiscard]] bool fits_in_place(uint64_t base, uint64_t old_bytes, uint64_t new_bytes) const;
   // Writes `saved` back where the function's current value differs; the status halves of the registers listed are written as zero.

@@ -178,7 +178,7 @@ void test_skylake_pw2_get_put() {
   // A second user of another domain on the same wells: nothing written.
   CHECK(rig.wells.get(Domain::AudioMmio) == PowerWellStatus::Ok);
   CHECK(rig.hw.r.write_count() == 1);
-  rig.wells.put(Domain::AudioMmio);
+  CHECK(rig.wells.put(Domain::AudioMmio) == PowerWellStatus::Ok);
   CHECK(rig.hw.r.write_count() == 1);
   CHECK(rig.wells.put(Domain::PipeB) == PowerWellStatus::Ok);
   CHECK(rig.hooks.reset == std::vector<uint8_t>{0x6});

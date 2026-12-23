@@ -71,7 +71,7 @@ struct SuspendOptions {
   bool dc9_allowed = true;    // DC9 may be used for this suspend
 };
 
-enum class SuspendStatus : uint8_t { Ok, WrongState, Core, Dc9, PowerWells, Outputs, C10Pll, DeviceNotAnswering };
+enum class [[nodiscard]] SuspendStatus : uint8_t { Ok, WrongState, Core, Dc9, PowerWells, Outputs, C10Pll, DeviceNotAnswering };
 const char* suspend_status_name(SuspendStatus status);
 
 struct SuspendParts {

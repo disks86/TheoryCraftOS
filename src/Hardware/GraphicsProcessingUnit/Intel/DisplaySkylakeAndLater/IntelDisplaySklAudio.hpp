@@ -64,7 +64,7 @@ struct AudioStream {
 [[nodiscard]] int64_t audio_hblank_early_prog(const AudioStream& s);
 [[nodiscard]] uint32_t audio_samples_room(const AudioStream& s);
 
-enum class AudioStatus : uint8_t { Ok, NoSuchTranscoder, BadStream, DeviceNotAnswering };
+enum class [[nodiscard]] AudioStatus : uint8_t { Ok, NoSuchTranscoder, BadStream, DeviceNotAnswering };
 const char* audio_status_name(AudioStatus status);
 
 class IntelDisplaySklAudio {

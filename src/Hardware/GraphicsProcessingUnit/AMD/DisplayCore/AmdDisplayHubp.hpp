@@ -53,6 +53,11 @@ struct AmdDisplayDcc {
   bool enable = false;
   bool independent_64b = false;   // DCN 1/2: PRIMARY_SURFACE_DCC_IND_64B_BLK
   uint32_t ind_blk = 0, ind_blk_c = 0;   // DCN 3+: 0 unconstrained, 1 64 B, 2 128 B, 3 64 B without 128 B compressed lines
+  // How the GFX block compressed the surface (9.3's scan-out rules on DCN 1/2): independent 128-byte blocks and the largest compressed
+  // block in bytes (64, 128 or 256), and the surface size (0: the viewport's).
+  bool independent_128b = false;
+  uint32_t max_compressed_block = 64;
+  uint32_t surface_width = 0, surface_height = 0;
 };
 struct AmdDisplayRect {
   uint32_t x = 0, y = 0, width = 0, height = 0;
@@ -100,10 +105,17 @@ struct AmdDisplayCursor {
 // 9.4 MALL use of one pipe.
 enum class AmdDisplayMallUse : uint8_t { None = 0, SubViewport = 1, StaticScreen = 2 };
 
+// 9.3 / section 16: whether a DCC surface can be scanned out as it is (otherwise the GFX block makes a displayable copy). Every DCN:
+// 32 bits per pixel only. DCN 1.x and DCN 2.1 (GFX9 parts): independent 64-byte blocks and a 64-byte largest compressed block. DCN 2.0,
+// 2.0.1 and DCN 3.0 and later (GFX10 and later): the same above 2560 pixels in either direction (independent 64-byte blocks: IND_64B_BLK
+// on DCN 2, IND_BLK 1 or 3 from DCN 3); Navi 1x (DCN 2.0, 2.0.1) never with independent 128-byte blocks. NotSupported when the rules
+// refuse it, Ok without DCC.
+[[nodiscard]] AmdDisplayStatus amd_display_dcc_displayable(AmdDisplayVersion version, const AmdDisplaySurface& surface);
+
 class AmdDisplayHubp {
  public:
   AmdDisplayHubp(AmdDisplayRegisterMap& registers, driver::ITimeSource& time, AmdDisplayVersion version)
-      : registers_(registers), time_(time), group_(amd_dcn_group(version)) {}
+      : registers_(registers), time_(time), version_(version), group_(amd_dcn_group(version)) {}
 
   // 12.4 step 1 (the HUBP's part): HUBP_CLOCK_ENABLE.
   [[nodiscard]] AmdDisplayStatus set_clock(uint32_t pipe, bool on);
@@ -163,6 +175,7 @@ class AmdDisplayHubp {
 
   AmdDisplayRegisterMap& registers_;
   driver::ITimeSource& time_;
+  AmdDisplayVersion version_;
   AmdDcnGroup group_;
 };
 

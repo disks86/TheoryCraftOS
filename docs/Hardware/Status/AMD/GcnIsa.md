@@ -185,7 +185,9 @@ Upper interface
 
 Wrap-up
 
-- [x] C58 Every open gap of section 19 and every assumption recorded below with its cause; integration requests written (R1-R3)
+- [x] C58 Every open gap of section 19 and every assumption recorded below with its cause; integration requests written (R1-R4)
+- [x] C59 Concurrency: several threads using the unit at once (AmdIsaThreadTest), also run under TSan (contract 7.3); every function
+  that returns an `Optional` or a `bool` result is `[[nodiscard]]`
 
 ## Parts
 
@@ -212,7 +214,7 @@ Wrap-up
 | 9, 5.9.7 apertures, SH_MEM_BASES / SH_MEM_CONFIG, private addresses | `AmdIsaApertures.hpp/.cpp` | AmdIsaAddressTest | complete (C51) except GFX13 and GFX6-8 SH_MEM_CONFIG (open gaps) |
 | 14, 15 SQ interrupts, SQ_CMD | `AmdIsaSq.hpp/.cpp` | AmdIsaFirmwareTest | complete (C52, C53); gfx942/gfx950 interrupts and GFX11.7 SQ_CMD not given |
 | 6.5, 5.9.1, 5.9.3 scratch, GFX12.5 and GFX13 buffer descriptors | `AmdIsaDescriptors.hpp/.cpp` | AmdIsaAddressTest | complete (C54) |
-| Upper interface: `IShaderBackend` (DriverArchitecture.md 4.4) | `AmdIsaShaderBackend.hpp/.cpp` | AmdIsaBackendTest | complete: GFX8 and GFX11/11.5 through the existing compilers on x86-64 (C55), GFX6-12 through the unit's compiler (C56); GFX12.5, GFX13 and CDNA refused |
+| Upper interface: `IShaderBackend` (DriverArchitecture.md 4.4) | `AmdIsaShaderBackend.hpp/.cpp` | AmdIsaBackendTest, AmdIsaThreadTest (concurrent use) | complete: GFX8 and GFX11/11.5 through the existing compilers on x86-64 (C55), GFX6-12 through the unit's compiler (C56); GFX12.5, GFX13 and CDNA refused |
 | 5, 6.3, 6.4, 7, 11.2, 11.5, 11.6, 16 TGSI compiler (VS/PS, legacy and NGG ABIs), wait and hazard passes on its code | `AmdIsaTgsiCompiler.hpp/.cpp` | AmdIsaCompilerTest | complete (C56, C57) for the stages of the parsed TGSI form |
 
 ## Never run on hardware
@@ -356,6 +358,19 @@ and, for GFX8 and GFX11, against LLVM's encodings through the existing encoders;
 - Without it: AmdIsaCompilerTest runs that case on the RDNA3 emulator only (the `no_gfx8_run` flag), and checks the GFX8 code with the
   decoder.
 
+### R4: a soft-float LoongArch triple, so the loongarch64 compile has no ABI warning
+- File: cmake/toolchain-loongarch64-uefi.cmake (`set(TRIPLE loongarch64-unknown-elf)`), and wherever scripts/driver-unit-check.sh takes
+  its loongarch64 target from
+- Change: use a triple whose environment implies LP64S, for example `loongarch64-unknown-elfsf` (or `loongarch64-unknown-linux-gnusf`),
+  matching the `-mabi=lp64s -mfpu=none` that cmake/loongarch64.cmake passes.
+- Why: with `loongarch64-unknown-elf` the triple implies LP64D, so clang's backend prints "triple-implied ABI conflicts with provided
+  target-abi 'lp64s'" twice for every translation unit (42 lines for this unit's 21 sources). Checked on 2026-12-22 with this host's
+  clang: a one-line source compiled with `--target=loongarch64-unknown-elf -march=loongarch64 -mabi=lp64s -mfpu=none` prints the warning
+  twice, and with `--target=loongarch64-unknown-elfsf` or `loongarch64-unknown-linux-gnusf` prints nothing and exits 0. The warning is
+  printed by the backend, not by a `-W` diagnostic, so no flag or pragma in a source file can silence it.
+- Without it: every unit (not only this one) shows these warnings on loongarch64; the code generated is the same (the backend already
+  uses the provided LP64S ABI). The unit's sources add no warnings of their own on any architecture.
+
 ## How to check
 
 ```
@@ -365,8 +380,18 @@ python3 -I src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/generate_opcodes.py   
 python3 -I src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/generate_registers.py   # regenerate the shader register tables
 ```
 
-Tests: AmdIsaOpcodeTest, AmdIsaOperandTest, AmdIsaAssemblerTest, AmdIsaControlTest, AmdIsaMemoryTest, AmdIsaDecoderTest, AmdIsaScheduleTest, AmdIsaControlFlowTest, AmdIsaBinaryTest, AmdIsaRegisterTest, AmdIsaShaderStateTest, AmdIsaFirmwareTest, AmdIsaAddressTest, AmdIsaBackendTest, AmdIsaCompilerTest (single-threaded: the unit keeps no shared state, and the shader backend keeps none between calls).
+Tests: AmdIsaOpcodeTest, AmdIsaOperandTest, AmdIsaAssemblerTest, AmdIsaControlTest, AmdIsaMemoryTest, AmdIsaDecoderTest, AmdIsaScheduleTest, AmdIsaControlFlowTest, AmdIsaBinaryTest, AmdIsaRegisterTest, AmdIsaShaderStateTest, AmdIsaFirmwareTest, AmdIsaAddressTest, AmdIsaBackendTest, AmdIsaCompilerTest, AmdIsaThreadTest.
+
+The unit keeps no shared mutable state (no statics, no caches; `AmdIsaShaderBackend::compile` is const and keeps nothing between calls).
+AmdIsaThreadTest (tests/HostThreads.cpp, -pthread) has six threads share one backend per level (GFX8 and GFX11 through the old
+compilers, GFX10.3 and GFX12 through the unit's compiler) and compile, assemble and validate at the same time, each result compared with
+the one computed before the threads started. It passes under ASan/UBSan in the check script and, built by hand with
+`-fsanitize=thread` instead of `address,undefined` (same sources and flags otherwise, output in build/hosttmp/AmdIsa/tsan), with no
+ThreadSanitizer report (2026-12-22). That TSan build at -O1 prints three GCC -Wmaybe-uninitialized notes inside
+`src/Utility/Optional.hpp` (copying an empty `Optional<uint8_t>` of `SqInterrupt`): they come from the shared header's copy of empty
+storage, not from a read of it, and do not appear with the kernel or ASan flags.
 
 The loongarch64 compile prints two toolchain warnings per source ("triple-implied ABI conflicts with provided target-abi 'lp64s'") that
-come from the kernel's flags for that architecture (`cmake/loongarch64.cmake`), not from the unit's code; the other three
-architectures compile with no warnings.
+come from the kernel's flags for that architecture (`-mabi=lp64s` in `cmake/loongarch64.cmake` against the LP64D-implying triple
+`loongarch64-unknown-elf` in `cmake/toolchain-loongarch64-uefi.cmake`), not from the unit's code; integration request R4 gives the
+checked fix. The other three architectures compile with no warnings.

@@ -87,11 +87,13 @@ CommitError CommitPath::wait_for(IrqIndex irq, uint32_t seen, uint32_t timeout_u
   return CommitError::Timeout;
 }
 
-CommitError CommitPath::commit() {
+CommitError CommitPath::commit() { return commit(nullptr, nullptr); }
+
+CommitError CommitPath::commit(AfterFlush after_flush, void* context) {
   if (!started_) [[unlikely]] return CommitError::NotStarted;
   switch (mode_) {
     case CommitMode::Video:
-      return commit_video();
+      return commit_video(after_flush, context);
     case CommitMode::Writeback:
       return commit_writeback();
     case CommitMode::Command:
@@ -102,9 +104,10 @@ CommitError CommitPath::commit() {
   return wait_frame_done();
 }
 
-CommitError CommitPath::commit_video() {
+CommitError CommitPath::commit_video(AfterFlush after_flush, void* context) {
   const uint32_t seen = events_.count(irq_.vsync);
   ctl_.trigger_flush();
+  if (after_flush) after_flush(context);
   const CommitError error = wait_for(irq_.vsync, seen, kFrameTimeoutUs);
   if (error != CommitError::None) [[unlikely]] return error;
   const uint32_t flush = ctl_.read_flush();

@@ -136,6 +136,54 @@ void test_program_dcn2() {
   CHECK(rig.hubp.program(0, 0, bad) == S::BadArgument);
   // A pipe the version does not have.
   CHECK(rig.hubp.program(40, 0, plane(F::Argb8888)) == S::MissingRegister);
+
+  // 9.3 / section 16 scan-out DCC on Navi 1x: never independent 128-byte blocks; above 2560 pixels independent 64-byte blocks with a
+  // 64-byte largest block; 32 bits per pixel only. Refused before anything is written.
+  AmdDisplaySurface d = plane(F::Argb8888);
+  d.dcc.enable = true;
+  CHECK(amd_display_dcc_displayable(AmdDisplayVersion::Dcn20, d) == S::Ok);
+  d.dcc.independent_128b = true;
+  rig.mmio.clear_log();
+  CHECK(rig.hubp.program(0, 0, d) == S::NotSupported && rig.mmio.writes().empty());
+  d.dcc.independent_128b = false;
+  d.dcc.surface_width = 3840;
+  CHECK(rig.hubp.program(0, 0, d) == S::NotSupported && rig.mmio.writes().empty());
+  d.dcc.independent_64b = true;
+  CHECK(amd_display_dcc_displayable(AmdDisplayVersion::Dcn20, d) == S::Ok);
+  d.dcc.max_compressed_block = 128;
+  CHECK(amd_display_dcc_displayable(AmdDisplayVersion::Dcn20, d) == S::NotSupported);
+  d.dcc.max_compressed_block = 64;
+  d.dcc.surface_width = 0;
+  d.viewport.height = 2561;
+  d.dcc.independent_64b = false;
+  CHECK(amd_display_dcc_displayable(AmdDisplayVersion::Dcn20, d) == S::NotSupported);
+  // GFX9 parts (DCN 1.x, DCN 2.1 Renoir): independent 64-byte blocks at every size; 128-byte blocks are not a GFX9 setting.
+  AmdDisplaySurface g = plane(F::Argb8888);
+  g.dcc.enable = true;
+  CHECK(amd_display_dcc_displayable(AmdDisplayVersion::Dcn10, g) == S::NotSupported);
+  CHECK(amd_display_dcc_displayable(AmdDisplayVersion::Dcn21, g) == S::NotSupported);
+  g.dcc.independent_64b = true;
+  CHECK(amd_display_dcc_displayable(AmdDisplayVersion::Dcn10, g) == S::Ok && amd_display_dcc_displayable(AmdDisplayVersion::Dcn21, g) == S::Ok);
+  // GFX10.3 and later (DCN 3+): above 2560 pixels IND_BLK 1 or 3 with a 64-byte largest block; 128-byte blocks are fine below that.
+  AmdDisplaySurface n = plane(F::Argb8888);
+  n.dcc.enable = true;
+  n.dcc.ind_blk = 2;
+  n.dcc.independent_128b = true;
+  CHECK(amd_display_dcc_displayable(AmdDisplayVersion::Dcn30, n) == S::Ok);
+  n.dcc.surface_width = 3840;
+  CHECK(amd_display_dcc_displayable(AmdDisplayVersion::Dcn30, n) == S::NotSupported);
+  n.dcc.ind_blk = 3;
+  CHECK(amd_display_dcc_displayable(AmdDisplayVersion::Dcn32, n) == S::Ok);
+  n.dcc.ind_blk = 1;
+  CHECK(amd_display_dcc_displayable(AmdDisplayVersion::Dcn401, n) == S::Ok);
+  n.dcc.independent_64b = true;   // the DCN 1/2 setting does not count from DCN 3
+  n.dcc.ind_blk = 0;
+  CHECK(amd_display_dcc_displayable(AmdDisplayVersion::Dcn35, n) == S::NotSupported);
+  // 64 bits per pixel: never displayable with DCC; without DCC every surface is.
+  g.format = F::Argb16161616Float;
+  CHECK(amd_display_dcc_displayable(AmdDisplayVersion::Dcn30, g) == S::NotSupported);
+  g.dcc.enable = false;
+  CHECK(amd_display_dcc_displayable(AmdDisplayVersion::Dcn10, g) == S::Ok);
 }
 
 void test_program_dcn3_and_dcn4() {

@@ -27,6 +27,7 @@
 #include <vector>
 #include "FakeDriverTime.hpp"
 #include "FakeIntelDisplaySklCore.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklBxtDsiRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklDcStates.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPhyRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklRegisters.hpp"
@@ -393,10 +394,80 @@ void test_pll_routing() {
   }
 }
 
+// The DSI outputs (12.15): the two DSI transcoders of version 11+, the MIPI ports of Broxton/Gemini Lake.
+void test_dsi_takeover() {
+  {
+    Rig rig(info_for(0x8A52, 11, 24000));
+    CHECK(rig.pll.init());
+    // DSI 0 and DSI 1 (dual link) driving pipe B: 4 lanes, video sync pulse, RGB888, 1920x1080 of 2200x1125.
+    for (uint8_t d = 0; d < 2; ++d) {
+      const uint8_t t = uint8_t(kTranscoderDsi0 + d);
+      rig.r.poke(trans_reg(treg::kDdiFuncCtl, t), (1u << 31) | 0x5000u | (3u << 1));
+      rig.r.poke(trans_reg(treg::kTransconf, t), 1u << 31);
+      rig.r.poke(0x6B030u + 0x800u * d, (3u << 28) | (3u << 16));
+      rig.r.poke(trans_reg(treg::kHtotal, t), (2199u << 16) | 1919u);
+      rig.r.poke(trans_reg(treg::kVtotal, t), (1124u << 16) | 1079u);
+    }
+    IntelDisplaySklTakeover takeover(rig.r, rig.info, rig.parts());
+    FirmwareState state;
+    CHECK(takeover.read(&state) == TakeoverStatus::Ok);
+    const FirmwareDsi& d = state.dsi;
+    CHECK(d.running && d.ports == 3 && d.pipe == 1 && d.lanes == 4 && !d.command_mode && d.pixel_format == 3);
+    CHECK(d.hactive == 1920 && d.vactive == 1080 && d.vtotal == 1125 && d.timings.htotal == ((2199u << 16) | 1919u));
+    CHECK(state.pipe[1].active && state.pipe[1].transcoder == kTranscoderDsi0 && state.active_pipes() == 0x2);
+    ModesetConfig config;
+    CHECK(!takeover.modeset_config(state, 1, &config));   // the DSI unit's disable
+    // Command mode (TE gate) on DSI 1 alone; TRANSCONF off on DSI 0.
+    rig.r.poke(trans_reg(treg::kTransconf, kTranscoderDsi0), 0);
+    rig.r.poke(0x6B830u, (1u << 28) | (3u << 16));
+    CHECK(takeover.read(&state) == TakeoverStatus::Ok && state.dsi.running && state.dsi.ports == 2 && state.dsi.command_mode);
+    CHECK(state.pipe[1].transcoder == kTranscoderDsi1);
+    rig.r.poke(trans_reg(treg::kDdiFuncCtl, kTranscoderDsi1), 0);
+    CHECK(takeover.read(&state) == TakeoverStatus::Ok && !state.dsi.running && state.active_pipes() == 0);
+    rig.r.set_dead(true);
+    CHECK(takeover.read(&state) != TakeoverStatus::Ok);
+  }
+  {
+    using namespace bxtdsi;
+    Rig rig(info_for(0x5A84, 9, 19200));
+    // Port A video, RGB888 on 4 lanes, pipe C; the PLL locked at ratio 93.
+    rig.r.poke(0x46080, (1u << 31) | (1u << 30));
+    rig.r.poke(0x161000, 93u | (1u << 8));
+    rig.r.poke(MipiDeviceReady(0), 1);
+    rig.r.poke(BxtMipiPortCtrl(0), kDpiEnable.mask());
+    rig.r.poke(MipiDsiFuncPrg(0), 4u | (4u << 7));
+    rig.r.poke(MipiCtrl(0), 2u << 7);
+    rig.r.poke(BxtMipiTransHactive(0), 1920);
+    rig.r.poke(BxtMipiTransVactive(0), 1080);
+    rig.r.poke(BxtMipiTransVtotal(0), 1124);
+    IntelDisplaySklTakeover takeover(rig.r, rig.info, rig.parts());
+    FirmwareState state;
+    CHECK(takeover.read(&state) == TakeoverStatus::Ok);
+    const FirmwareDsi& d = state.dsi;
+    CHECK(d.running && d.ports == 1 && d.pipe == 2 && d.lanes == 4 && !d.command_mode && d.pixel_format == 4);
+    CHECK(d.hactive == 1920 && d.vactive == 1080 && d.vtotal == 1125 && d.link_khz == 892800 && d.pixel_clock_khz == 148800);
+    CHECK(state.pipe[2].active && state.pipe[2].transcoder == kTranscoderDsi0);
+    // An unlocked PLL: no link clock. A port that is ready but neither scanning out nor in command mode is not running.
+    rig.r.poke(0x46080, 0);
+    CHECK(takeover.read(&state) == TakeoverStatus::Ok && state.dsi.running && state.dsi.link_khz == 0 && state.dsi.pixel_clock_khz == 0);
+    rig.r.poke(BxtMipiPortCtrl(0), 0);
+    CHECK(takeover.read(&state) == TakeoverStatus::Ok && !state.dsi.running && !state.pipe[2].active);
+    // Port C in command mode (8-bit width, no video format), 2 lanes, pipe A.
+    rig.r.poke(MipiDeviceReady(1), 1);
+    rig.r.poke(MipiDsiFuncPrg(1), 2u | (3u << 13));
+    rig.r.poke(MipiCtrl(1), 0);
+    CHECK(takeover.read(&state) == TakeoverStatus::Ok && state.dsi.running && state.dsi.ports == 2 && state.dsi.command_mode);
+    CHECK(state.dsi.lanes == 2 && state.pipe[0].active && state.pipe[0].transcoder == kTranscoderDsi1);
+    rig.r.set_dead(true);
+    CHECK(takeover.read(&state) == TakeoverStatus::DeviceNotAnswering);
+  }
+}
+
 }  // namespace
 
 int main() {
   test_icelake_takeover();
+  test_dsi_takeover();
   test_keep_failures();
   test_decode();
   test_joiners();

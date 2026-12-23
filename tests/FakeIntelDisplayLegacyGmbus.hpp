@@ -31,6 +31,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdlib.h>
+#include <map>
 #include <vector>
 #include "Allocators/IAllocator.hpp"
 #include "FakeIntelDisplayLegacyRig.hpp"
@@ -60,6 +61,13 @@ class FakeDdcDevices {
   uint32_t nak_address_times = 0;   // the next N address bytes are not acknowledged (a busy device)
   uint32_t starts = 0, stops = 0;
   std::vector<uint8_t> segments_written;
+  // An IVCH DVO chip (DisplayLegacy.md 12.13.3) at `ivch_address`: 16-bit registers, written [reg, low, high]; read with the address
+  // and the read bit, then the register byte from the host, then the value's bytes (low first) from the chip.
+  bool ivch_present = false;
+  uint8_t ivch_address = 0x02;
+  std::map<uint8_t, uint16_t> ivch;
+
+  [[nodiscard]] bool register_after_read() const { return ivch_present && address_ == ivch_address; }
 
   void start() {
     ++starts;
@@ -74,6 +82,11 @@ class FakeDdcDevices {
   bool address(uint8_t byte) {
     const uint8_t a = byte >> 1;
     reading_ = byte & 1u;
+    if (ivch_present && a == ivch_address) {
+      address_ = a;
+      ivch_count_ = 0;
+      return true;
+    }
     const bool known = present && (a == kEdid || (a == kSegment && has_segment && !reading_));
     if (!known) return false;
     if (nak_address_times > 0) {
@@ -85,6 +98,20 @@ class FakeDdcDevices {
   }
   // A byte the host writes; true if acknowledged.
   bool write(uint8_t byte) {
+    if (ivch_present && address_ == ivch_address) {
+      if (reading_ || ivch_count_ == 0) {
+        ivch_reg_ = byte;
+        ivch_byte_ = 0;
+      } else if (ivch_count_ == 1) {
+        ivch[ivch_reg_] = static_cast<uint16_t>((ivch[ivch_reg_] & 0xFF00u) | byte);
+      } else if (ivch_count_ == 2) {
+        ivch[ivch_reg_] = static_cast<uint16_t>((ivch[ivch_reg_] & 0x00FFu) | (uint16_t{byte} << 8));
+      } else {
+        return false;
+      }
+      ++ivch_count_;
+      return true;
+    }
     if (address_ == kSegment) {
       segment_ = byte;
       segments_written.push_back(byte);
@@ -97,6 +124,10 @@ class FakeDdcDevices {
     return false;
   }
   uint8_t read() {
+    if (ivch_present && address_ == ivch_address) {
+      const uint16_t value = ivch.count(ivch_reg_) ? ivch[ivch_reg_] : 0;
+      return static_cast<uint8_t>(ivch_byte_++ == 0 ? value : value >> 8);
+    }
     const uint32_t at = static_cast<uint32_t>(segment_) * 256u + offset_;
     offset_ = static_cast<uint8_t>(offset_ + 1);
     return at < edid.size() ? edid[at] : 0xFF;
@@ -106,6 +137,9 @@ class FakeDdcDevices {
   int address_ = -1;
   bool reading_ = false;
   uint8_t segment_ = 0;
+  uint8_t ivch_reg_ = 0;
+  uint32_t ivch_byte_ = 0;
+  uint32_t ivch_count_ = 0;
   uint8_t offset_ = 0;
 };
 
@@ -311,8 +345,10 @@ class FakeDdcLines {
             ack = devices_.address(shift_);
             reading_ = shift_ & 1u;
             address_phase_ = false;
+            register_first_ = reading_ && devices_.register_after_read();
           } else {
             ack = devices_.write(shift_);
+            register_first_ = false;
           }
           bits_ = 0;
           shift_ = 0;
@@ -326,7 +362,7 @@ class FakeDdcLines {
         break;
       case State::AckOut:
         dev_sda_low_ = false;
-        if (reading_) {
+        if (reading_ && !register_first_) {
           load_byte();
         } else {
           state_ = State::Receive;
@@ -366,6 +402,7 @@ class FakeDdcLines {
   uint8_t shift_ = 0, byte_ = 0;
   uint32_t bits_ = 0;
   bool address_phase_ = false, reading_ = false, host_acked_ = false;
+  bool register_first_ = false;   // an IVCH read: the host sends the register byte before the chip sends
 };
 
 }  // namespace intel_display_legacy_test

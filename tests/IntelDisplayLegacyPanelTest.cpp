@@ -297,6 +297,14 @@ static void test_backlight_sequences() {
     CHECK(bl.enable(7500) == DisplayStatus::Ok);
     CHECK(same_writes(display_writes(rig.mmio), {{0xC8254, 0x1D4C0000}, {0xC8250, 0x40000000}, {0xC8250, 0xC0000000}, {0xC8254, 0x1D4C1D4C}}));
     CHECK(rig.mmio.writes_to(0x48250).empty());
+    // A register loss (S3) clears the granularity bit: the next enable writes it back before the period it was computed with.
+    rig.mmio.poke(0xC2004, 0x1);
+    rig.mmio.poke(0xC8250, 0);
+    rig.mmio.poke(0xC8254, 0);
+    rig.mmio.clear_log();
+    CHECK(bl.enable(7500) == DisplayStatus::Ok);
+    CHECK(same_writes(display_writes(rig.mmio),
+                      {{0xC2004, 0x21}, {0xC8254, 0x1D4C0000}, {0xC8250, 0x40000000}, {0xC8250, 0xC0000000}, {0xC8254, 0x1D4C1D4C}}));
     Rig ivb(Platform::IvyBridge, Pch::CougarPoint);
     IntelDisplayLegacyBacklight no_edp(ivb.io, nullptr, {0, 2, 0});
     CHECK(no_edp.setup(s) == DisplayStatus::InvalidArgument);

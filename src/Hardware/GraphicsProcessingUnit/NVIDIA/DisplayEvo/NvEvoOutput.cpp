@@ -305,8 +305,9 @@ NvEvoStatus NvEvoOutputs::sor_clock(uint32_t sor, uint8_t protocol, uint8_t link
     return NvEvoStatus::Ok;
   }
   if (chip_.display >= NvEvoDisplayImpl::Ga102) {
+    // 12.6.2: 0x00ec04 takes div2, which is 1 for a dual link as well as for high-speed TMDS.
     bar0_.write32(0x00ec08u + sor * 0x10u, 0);
-    bar0_.write32(0x00ec04u + sor * 0x10u, high_speed ? 1u : 0u);
+    bar0_.write32(0x00ec04u + sor * 0x10u, dual || high_speed ? 1u : 0u);
     return NvEvoStatus::Ok;
   }
   if (tmds) bar0_.update32(gf119_sor_clk(sor), 0x007c0000u, (high_speed ? 0x14u : 0x0au) << 18);

@@ -23,8 +23,9 @@
 // gamut remap), their memory power, the MCM location and the RMCM attachment. Each LUT and matrix has two banks; the bank not in use is
 // written and then selected, so the change takes effect at the next update without tearing.
 //
-// The DCN 1.0 and 2.x RAM curves (DGAM, RGAM, the older blend gamma and MPC output gamma registers) are not here yet; DCN 1.0's output
-// CSC set B and mode values are a gap (status file). No state is kept: each block instance must have one caller at a time.
+// The DCN 1.0 and 2.x RAM curves (DGAM, RGAM, the older blend gamma and MPC output gamma registers) are in AmdDisplayLegacyColor; their
+// matrices (input CSC with COMA as set B on DCN 1.0, gamut remap, DCN 1.0 output CSC) are here. No state is kept: each block instance must
+// have one caller at a time.
 #pragma once
 #include <stdint.h>
 #include "Hardware/Driver/RegisterSpace.hpp"
@@ -41,6 +42,8 @@ enum class AmdDisplayShaperBlock : uint8_t { Dpp, Mcm, Rmcm };
 enum class AmdDisplay3dLutBlock : uint8_t { Dpp, Mcm, Rmcm };
 enum class AmdDisplayMatrixBlock : uint8_t {
   DppGamutRemap, DppPostCsc, DppIcsc, CnvcPreCsc, MpcGamutRemap, MpcOcsc, McmFirstGamutRemap, McmSecondGamutRemap, RmcmGamutRemap,
+  DwbGamutRemap,   // the writeback's gamut remap (DCN 3.0 and later, Sequences 4.7; instance 0)
+  DppOcsc,         // the DPP output CSC of DCN 1.0 (11.2): set A CM_OCSC, set B CM_COMB, modes 4 and 5
 };
 // A memory a LUT lives in (memory power, Sequences 4.1).
 enum class AmdDisplayLutMemory : uint8_t { Gamcor, Blndgam, DppShaper, Dpp3dlut, Ogam, McmShaper, Mcm3dlut, Mcm1dlut, RmcmShaper, Rmcm3dlut };

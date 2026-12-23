@@ -23,6 +23,7 @@
 #pragma once
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyIo.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyTiming.hpp"
 
 namespace hardware::intel_display_legacy {
 
@@ -37,5 +38,10 @@ inline constexpr uint64_t kFramePollUs = 100;
 // nothing is waited for (a stopped pipe has no vblank, and what the wait would separate takes effect at once). WrongPlatform without the
 // counter, InvalidArgument for a pipe the chip lacks, Timeout when the counter stands still (the pipe is not running after all).
 [[nodiscard]] DisplayStatus wait_frames(const DisplayIo& io, uint8_t pipe, uint32_t frames, bool pipe_running = true);
+
+// Waits for `count` vblanks of a running `pipe` on any platform: by the frame counter where the platform has PIPE_FRMCOUNT_G4X, else
+// from the scan line (PIPEDSL, section 6.1): leave the vertical blank of `mode` (the mode the pipe runs), then reach its start again.
+// InvalidArgument for a pipe the chip lacks; Timeout when the counter or the scan line stands still for kFrameTimeoutUs.
+[[nodiscard]] DisplayStatus wait_vblanks(const DisplayIo& io, uint8_t pipe, const DisplayMode& mode, uint32_t count);
 
 }  // namespace hardware::intel_display_legacy

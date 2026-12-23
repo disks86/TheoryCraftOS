@@ -302,6 +302,19 @@ void test_select_source() {
     CHECK(plan.vbios_pixel_clock && plan.vbios_clock_100hz == 1'485'000 && rig.mmio.write_count() == 0);
     CHECK(rig.clocks.select_source(0, Sig::HdmiFrl, 1'485'000, 8, E::Rgb, 600'000, dtb, &plan) == S::NotSupported);
     CHECK(rig.clocks.select_source(0, Sig::HdmiTmds, 1'485'000, 9, E::Rgb, 600'000, dtb, &plan) == S::BadArgument);
+    // DCE 11.2 keeps spread spectrum on (section 16 names DCE <= 11.0 only).
+    CHECK(rig.clocks.select_source(0, Sig::Dvi, 1'485'000, 8, E::Rgb, 600'000, dtb, &plan) == S::Ok && !plan.spread_spectrum_off_first);
+  }
+  {
+    // DCE 10 (Tonga): spread spectrum off before a non-DP PLL is programmed, left alone for DP and eDP.
+    Rig rig(tonga());
+    CHECK(rig.clocks.select_source(0, Sig::HdmiTmds, 1'485'000, 8, E::Rgb, 600'000, dtb, &plan) == S::Ok);
+    CHECK(plan.vbios_pixel_clock && plan.spread_spectrum_off_first);
+    CHECK(rig.clocks.select_source(0, Sig::Dvi, 1'485'000, 8, E::Rgb, 600'000, dtb, &plan) == S::Ok && plan.spread_spectrum_off_first);
+    CHECK(rig.clocks.select_source(0, Sig::DisplayPort, 1'485'000, 8, E::Rgb, 600'000, dtb, &plan) == S::Ok && !plan.spread_spectrum_off_first);
+    CHECK(rig.clocks.select_source(0, Sig::Edp, 1'485'000, 8, E::Rgb, 600'000, dtb, &plan) == S::Ok && !plan.spread_spectrum_off_first);
+    CHECK(amd_display_dce_up_to_110(AmdDisplayVersion::Dce60) && amd_display_dce_up_to_110(AmdDisplayVersion::Dce110));
+    CHECK(!amd_display_dce_up_to_110(AmdDisplayVersion::Dce112) && !amd_display_dce_up_to_110(AmdDisplayVersion::Dcn10));
   }
   {
     Rig rig(ip(3, 0, 0));

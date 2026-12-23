@@ -109,7 +109,7 @@ class AmdCoreUserqTable {
   [[nodiscard]] int insert(uint32_t doorbell, uint32_t queue_id);
   // True when the doorbell was there (and its queue ID was `queue_id`).
   bool erase(uint32_t doorbell, uint32_t queue_id);
-  Optional<uint32_t> find(uint32_t doorbell) const;
+  [[nodiscard]] Optional<uint32_t> find(uint32_t doorbell) const;
   uint32_t size() const { return __atomic_load_n(&count_, __ATOMIC_ACQUIRE); }
 
  private:

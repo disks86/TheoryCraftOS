@@ -76,7 +76,7 @@ struct SgprLayout {
   uint8_t user_base = 0;          // the first user SGPR: s0, or s8 on the merged stages
   uint8_t total = 0;              // SGPRs the hardware initialises
   // The SGPR holding `value`, if the layout has it.
-  Optional<uint8_t> find(SysSgpr value) const;
+  [[nodiscard]] Optional<uint8_t> find(SysSgpr value) const;
 };
 // NotOnLevel for a stage the level does not have (and for GFX12.5 graphics), NotAllowed for options that do not apply to the stage or
 // level, TooMany for more user SGPRs than the stage takes.
@@ -130,17 +130,17 @@ struct VgprLayout {
 };
 // The VGPRs of `stage` from `base` (11.2). On GFX9+ merged stages the vertex part follows the HS inputs (v2) or the GS inputs (v5; v3 on
 // GFX12, after its three GS VGPRs). Empty for a stage the level does not have.
-Optional<VgprLayout> launch_vgprs(const IsaTarget& target, VgprStage stage, const VgprOptions& options);
+[[nodiscard]] Optional<VgprLayout> launch_vgprs(const IsaTarget& target, VgprStage stage, const VgprOptions& options);
 // The first VGPR of the LS inputs in a merged HS wave: v2, or v0 when the wave's HS thread count is 0 (the hardware bug of 16).
 constexpr uint8_t merged_hs_ls_vgpr_base(uint32_t hs_threads) { return hs_threads == 0 ? 0 : 2; }
 
 // Whether compute work-item IDs come packed in v0 (gfx90a, gfx942, gfx950, GFX11 and later), else in v0, v1, v2 (7, 11.2).
-bool packed_work_item_ids(const IsaTarget& target);
+[[nodiscard]] bool packed_work_item_ids(const IsaTarget& target);
 struct WorkItemId {
   uint16_t x = 0, y = 0, z = 0;
 };
 // X [9:0], Y [19:10], Z [29:20]; empty for a component above 1023.
-Optional<uint32_t> pack_work_item_id(const WorkItemId& id);
+[[nodiscard]] Optional<uint32_t> pack_work_item_id(const WorkItemId& id);
 constexpr WorkItemId unpack_work_item_id(uint32_t v) {
   return WorkItemId{static_cast<uint16_t>(v & 0x3FFu), static_cast<uint16_t>((v >> 10) & 0x3FFu), static_cast<uint16_t>((v >> 20) & 0x3FFu)};
 }
@@ -154,7 +154,7 @@ struct MergedWaveInfo {
   uint8_t wave_index = 0;    // wave index in the group [27:24]
   uint8_t waves = 0;         // waves in the group [31:28]
 };
-Optional<uint32_t> pack_merged_wave_info(const MergedWaveInfo& info);   // empty when a field does not fit
+[[nodiscard]] Optional<uint32_t> pack_merged_wave_info(const MergedWaveInfo& info);   // empty when a field does not fit
 constexpr MergedWaveInfo unpack_merged_wave_info(uint32_t v) {
   return MergedWaveInfo{static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v >> 16), static_cast<uint8_t>((v >> 24) & 0xFu),
                         static_cast<uint8_t>(v >> 28)};
@@ -165,7 +165,7 @@ struct GsTgInfo {
   uint16_t vertices = 0;          // [20:12]
   uint16_t primitives = 0;        // [30:22]
 };
-Optional<uint32_t> pack_gs_tg_info(const GsTgInfo& info);
+[[nodiscard]] Optional<uint32_t> pack_gs_tg_info(const GsTgInfo& info);
 constexpr GsTgInfo unpack_gs_tg_info(uint32_t v) {
   return GsTgInfo{static_cast<uint16_t>(v & 0xFFFu), static_cast<uint16_t>((v >> 12) & 0x1FFu), static_cast<uint16_t>((v >> 22) & 0x1FFu)};
 }
@@ -176,11 +176,11 @@ struct ThreadGroupInfo {
   uint8_t waves = 0;
   uint8_t wave_id = 0;
 };
-Optional<uint32_t> pack_thread_group_info(const IsaTarget& target, const ThreadGroupInfo& info);
+[[nodiscard]] Optional<uint32_t> pack_thread_group_info(const IsaTarget& target, const ThreadGroupInfo& info);
 ThreadGroupInfo unpack_thread_group_info(const IsaTarget& target, uint32_t value);
 
 // gs_attr_offset (GFX11+): the attribute ring offset in 512-byte units in [14:0]; mesh shaders get the Z workgroup ID in [31:16].
-Optional<uint32_t> pack_gs_attr_offset(uint32_t offset_bytes, uint16_t mesh_workgroup_z);
+[[nodiscard]] Optional<uint32_t> pack_gs_attr_offset(uint32_t offset_bytes, uint16_t mesh_workgroup_z);
 constexpr uint32_t gs_attr_offset_bytes(uint32_t v) { return (v & 0x7FFFu) * 512u; }
 constexpr uint32_t tcs_wave_id(uint32_t v) { return v & 7u; }   // GFX11 [2:0]
 // prim_mask: the parameter base for M0; bit 31 set when the barycentric optimisation is active.
@@ -193,7 +193,7 @@ struct PopsCollision {
   uint8_t packer = 0;             // [28] on GFX9, [29:28] on GFX10/10.3
   bool overlapped = false;        // [31]
 };
-Optional<PopsCollision> decode_pops_collision(const IsaTarget& target, uint32_t value);
+[[nodiscard]] Optional<PopsCollision> decode_pops_collision(const IsaTarget& target, uint32_t value);
 
 // The GS input vertex offsets (11.2): GFX9 to GFX11 two 16-bit offsets per VGPR (even vertex low); GFX12 three 8-bit indices per VGPR
 // at [7:0], [16:9], [25:18], v0 also carrying the invocation ID in [31:27]. GFX6 to GFX8 have one offset per VGPR (no packing).
@@ -203,7 +203,7 @@ struct GsVertexOffsets {
   uint8_t edge_flags = 0;         // GFX9-11 non-passthrough NGG: bits 8-10 of the invocation ID VGPR, as bits 0-2
 };
 // Decodes the three offset VGPRs (GFX9-11: v0, v1, v4; GFX12: v0, v2 with v[2] unused) and the invocation ID VGPR (GFX9-11: v3).
-Optional<GsVertexOffsets> decode_gs_vertex_offsets(const IsaTarget& target, const uint32_t (&vgprs)[3], uint32_t invocation_vgpr);
+[[nodiscard]] Optional<GsVertexOffsets> decode_gs_vertex_offsets(const IsaTarget& target, const uint32_t (&vgprs)[3], uint32_t invocation_vgpr);
 // The VGPR values the hardware passes for those offsets (for building inputs in an emulator and for tests): GFX9-11 fill the three
 // offset VGPRs, GFX12 two (vgprs[2] is 0) with the invocation ID in v0. False for an offset that does not fit (16 bits on GFX9-11, 8
 // bits on GFX12, invocation ID 5 bits) and for another level.
@@ -222,8 +222,8 @@ struct NggPrimitive {
   bool edge[3] = {};
   bool null = false;
 };
-Optional<uint32_t> ngg_prim_export(const IsaTarget& target, const NggPrimitive& primitive);
-Optional<NggPrimitive> decode_ngg_prim_export(const IsaTarget& target, uint32_t value);
+[[nodiscard]] Optional<uint32_t> ngg_prim_export(const IsaTarget& target, const NggPrimitive& primitive);
+[[nodiscard]] Optional<NggPrimitive> decode_ngg_prim_export(const IsaTarget& target, uint32_t value);
 
 // The counts the first wave of an NGG group sends with GS_ALLOC_REQ (11.6). Both must be 0 when either is; on GFX10 a group with 0
 // primitives can hang, so it allocates 1 vertex and 1 primitive and exports a degenerate triangle (indices 0, 0, 0) with a NaN position
@@ -233,12 +233,12 @@ struct NggAllocation {
   bool degenerate = false;
   uint32_t m0 = 0;              // the GS_ALLOC_REQ M0 value
 };
-Optional<NggAllocation> ngg_allocation(const IsaTarget& target, uint32_t vertices, uint32_t primitives);
+[[nodiscard]] Optional<NggAllocation> ngg_allocation(const IsaTarget& target, uint32_t vertices, uint32_t primitives);
 inline constexpr uint32_t kNggWorkaroundPositionNan = 0x7FC00000u;   // the quiet NaN written to the workaround's position
 
 // The most primitives per NGG subgroup: GFX11 limits PRIM_GRP_SIZE to 252 (performance), GFX12 to 256; GFX10/10.3 take the NGG
 // workgroup limit (256). Empty for levels without NGG data (before GFX10, GFX11.7, GFX12.5, GFX13).
-Optional<uint32_t> ngg_max_primitives(const IsaTarget& target);
+[[nodiscard]] Optional<uint32_t> ngg_max_primitives(const IsaTarget& target);
 
 // Workgroup size rules (11.7): compute 1 to 1024 threads, NGG up to 256 (Mesa's clamp); wave32 only from GFX10.
 enum class WorkgroupKind : uint8_t { Compute, Ngg };

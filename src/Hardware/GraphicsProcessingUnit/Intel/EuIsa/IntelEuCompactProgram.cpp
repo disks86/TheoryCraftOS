@@ -159,6 +159,9 @@ CompactProgramStatus compact_program(const DeviceTraits& device, ArrayView<const
             moved = true;
           }
         }
+        // A branch whose instructions are all native already is too far only if the layout it was measured with is current: an earlier
+        // branch of this round may have turned one of them native after the positions were taken, and the next round measures again.
+        if (!moved && changed) continue;
         if (!moved) {
           out.failed_index = i;
           return CompactProgramStatus::OffsetTooFar;

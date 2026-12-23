@@ -37,7 +37,7 @@ void jnop(DwordWriter& w) {
 }
 uint32_t gpcom(const DecodeRingRegs& r, DecodeCommand command) {
   uint32_t value = 0;
-  (void)gpcom_value(r.vcn_commands, command, &value);   // every caller passes a command that exists for the ring
+  (void)gpcom_value(r, command, &value);   // every caller passes a command that exists for the ring
   return value;
 }
 
@@ -93,6 +93,7 @@ bool decode_ring_regs(VcnModel vcn, uint32_t base1, DecodeRingRegs* out) {
                          base1 + reg::vcn10::kUvdLmiRbcIbVmid.dword,         base1 + reg::vcn10::kUvdLmiRbcIb64bitBarLow.dword,
                          base1 + reg::vcn10::kUvdLmiRbcIb64bitBarHigh.dword, base1 + reg::vcn10::kUvdRbcIbSize.dword,
                          true,                                               true};
+      r.kmd_command = false;   // vcn_v1_0: VCN_DEC_CMD_* << 1 without VCN_DEC_KMD_CMD
       break;
     case VcnModel::Vcn20: {
       namespace l = reg::local::vcn_v2_0;
@@ -133,6 +134,13 @@ bool gpcom_value(bool vcn, DecodeCommand command, uint32_t* out) {
   }
   if (index >= sizeof(kUvd) / sizeof(kUvd[0])) [[unlikely]] return false;
   *out = kUvd[index];
+  return true;
+}
+
+bool gpcom_value(const DecodeRingRegs& r, DecodeCommand command, uint32_t* out) {
+  uint32_t value = 0;
+  if (!gpcom_value(r.vcn_commands, command, &value)) [[unlikely]] return false;
+  *out = r.vcn_commands && !r.kmd_command ? value & ~kVcnDecKmdCmd : value;
   return true;
 }
 

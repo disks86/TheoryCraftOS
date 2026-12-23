@@ -69,6 +69,19 @@ const char* layout_status_name(LayoutStatus status) {
 
 LayoutCaps layout_caps(const VivGcIdentity& identity) {
   LayoutCaps caps;
+  const VivGc3dView& view = identity.view;
+  if (view.vendor_entry != nullptr) {
+    // A core in the vendor database: the same facts the 3D view (and so the PE, the RS, the BLT and the sampler) works from, which can
+    // differ from the feature registers (the database's pixel pipe count of a GC2000 is 2 where HI_CHIP_SPECS reports 1).
+    caps.blt = view.has(MesaFeature::BltEngine);
+    caps.texture_halign = view.has(MesaFeature::TextureHalign);
+    caps.super_tiled = view.has(MesaFeature::SuperTiled);
+    caps.supertiled_texture = view.has(MesaFeature::SupertiledTexture);
+    caps.single_buffer = view.has(MesaFeature::SingleBuffer);
+    caps.fast_clear = view.has(MesaFeature::FastClear) && !identity.fast_clear_disabled_by_window;
+    caps.pixel_pipes = view.pixel_pipes == 0 ? 1 : view.pixel_pipes;
+    return caps;
+  }
   caps.blt = identity.has_blt_engine();
   caps.texture_halign = identity.has(kMinor1_TextureHalign);
   caps.super_tiled = identity.has(kMinor0_SuperTiled);

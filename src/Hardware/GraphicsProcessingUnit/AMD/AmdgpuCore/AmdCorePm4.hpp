@@ -36,7 +36,7 @@ namespace hardware::amd_core {
 
 // The command-processor generation, from the GC major version (9, 10, 11, 12). Absent for anything else.
 enum class CpGeneration : uint8_t { kGfx9, kGfx10, kGfx11, kGfx12 };
-Optional<CpGeneration> cp_generation(IpVersion gc);
+[[nodiscard]] Optional<CpGeneration> cp_generation(IpVersion gc);
 
 namespace pm4 {
 // 10.3: the header types.
@@ -153,7 +153,7 @@ class AmdCorePm4Writer {
   // RELEASE_MEM: the ring fence of 10.5 (flags kFenceFlag*). A 64-bit value needs an 8-byte aligned address, a 32-bit one 4 bytes.
   void release_mem(uint64_t address, uint64_t sequence, uint32_t flags);
   // The control word of an INDIRECT_BUFFER (absent on bad options or an IB of 2^20 words or more).
-  Optional<uint32_t> ib_control(uint32_t size_words, const IbOptions& options) const;
+  [[nodiscard]] Optional<uint32_t> ib_control(uint32_t size_words, const IbOptions& options) const;
   void indirect_buffer(uint64_t address, uint32_t size_words, const IbOptions& options);
   // CONTEXT_CONTROL of 10.4 step 5.
   void context_control(bool context_switch);
@@ -163,7 +163,7 @@ class AmdCorePm4Writer {
   void pfp_sync_me();
   void switch_buffer();
   // COND_EXEC on `address` (8-byte aligned slot) with a skip count to be patched: returns the position of the count word, or absent.
-  Optional<uint32_t> cond_exec(uint64_t address, bool userq_overrule = false);
+  [[nodiscard]] Optional<uint32_t> cond_exec(uint64_t address, bool userq_overrule = false);
   // Writes the skip count of a COND_EXEC: the words from after its count word to the current position (wrapping in a ring).
   void patch_cond_exec(uint32_t count_position);
 

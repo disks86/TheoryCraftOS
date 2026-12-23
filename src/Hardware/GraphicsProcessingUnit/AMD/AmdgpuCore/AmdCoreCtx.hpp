@@ -91,7 +91,7 @@ class AmdCoreStablePstate {
   [[nodiscard]] int set(uint64_t key, uint32_t pstate, uint32_t* saved);
   // The end of the context: if it holds the device, its saved level is put back and the device released.
   void release(uint64_t key, uint32_t saved);
-  Optional<uint64_t> holder() const;
+  [[nodiscard]] Optional<uint64_t> holder() const;
 
  private:
   [[nodiscard]] int set_locked(uint64_t key, uint32_t pstate, uint32_t* saved);
@@ -142,7 +142,7 @@ class AmdCoreCtxManager {
 
   // The scheduler state of a context (for CS: valid until FREE_CTX of that ID); nullptr for an unknown ID.
   SchedContext* sched_context(uint32_t ctx_id);
-  Optional<AmdCtxInfo> info(uint32_t ctx_id) const;
+  [[nodiscard]] Optional<AmdCtxInfo> info(uint32_t ctx_id) const;
   uint32_t count() const;
 
  private:
@@ -161,7 +161,7 @@ class AmdCoreCtxManager {
   };
   Ctx* find(uint32_t id);
   const Ctx* find(uint32_t id) const;
-  Optional<uint32_t> free_id() const;
+  [[nodiscard]] Optional<uint32_t> free_id() const;
   void destroy(Ctx* ctx);
   void set_override(Ctx& ctx, int32_t priority);
   [[nodiscard]] int alloc(int32_t priority, bool privileged, uint32_t* id);

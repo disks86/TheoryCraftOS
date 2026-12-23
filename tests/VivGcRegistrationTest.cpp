@@ -30,7 +30,9 @@
 #include <vector>
 #include "FakePlatformBus.hpp"
 #include "FakeVivGcBoard.hpp"
+#include "Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcGraphicsDevice.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
+#include "Hardware/GraphicsProcessingUnit/Common/ShaderBackend.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Kernel/Thread.hpp"
 
@@ -135,6 +137,24 @@ void test_lifecycle(bool threads) {
     CHECK(probe && std::string(probe->name()) == "Vivante GC2000 r5108" && std::string(probe->status()) == "identified");
     CHECK(probe && probe->start() && probe->resume() && probe->vram_bytes() == 0 && probe->temperature_millicelsius() == -1);
     CHECK(instance && !instance->display() && !instance->neural_processing_unit());
+    // The shader compiler for the identity: vertex and fragment programs.
+    gpu::IShaderBackend* backend = instance ? instance->shader_backend() : nullptr;
+    CHECK(backend && backend->supports(gpu::ShaderBackendStage::Vertex) && backend->supports(gpu::ShaderBackendStage::Fragment) &&
+          !backend->supports(gpu::ShaderBackendStage::Compute));
+    if (backend) {
+      gpu::ShaderBinary bin(rig.board.arena);
+      gpu::ShaderSource src;
+      src.text = StringView("VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nDCL CONST[0]\nMUL OUT[0], IN[0], CONST[0]\nEND\n");
+      CHECK(backend->compile(src, {}, bin) == gpu::ShaderError::None && bin.code.size() == 16 && bin.metadata.uniform_count == 4);
+    }
+    // The 3D device over the core (not on AArch64 kernels, whose general-registers-only build cannot hold IGraphicsDevice's floats).
+    graphics::IGraphicsDevice* device = instance ? instance->graphics_device() : nullptr;
+    CHECK(device && device->info().accelerated && device->info().limits.color_targets == 1);
+    if (device) {
+      graphics::IBuffer* buffer = device->create_buffer(64, graphics::kBufferVertex);
+      CHECK(buffer && buffer->size() == 64);
+      device->destroy_buffer(buffer);
+    }
     // The core runs jobs by its pipe number; the FE model executes them from the ring.
     VivGcGpu* gpu = viv_gc_core(0);
     rig.board.gpu = gpu;
@@ -156,6 +176,9 @@ void test_lifecycle(bool threads) {
     CHECK(host.count() == 1 && instance && std::string(instance->status()) == running_text("interrupts, pipe 0", threads));
     if (gpu) CHECK(submit(*gpu, 0x33, &fence) == SubmitStatus::Done && gpu->wait(fence, 1'000'000) == FenceStatus::Done);
     CHECK(rig.board.markers().back() == 0x33);
+    // A stopped instance offers nothing (stop_all() then destroys it).
+    if (instance) instance->stop();
+    CHECK(instance && !instance->shader_backend() && !instance->probe());
     host.stop_all();
     CHECK(!viv_gc_core(0));
     CHECK(!rig.board.lines.attached(FakeVivGcBoard::kLine));

@@ -37,12 +37,7 @@ constexpr driver::RegisterField kTransClkSelField{29, 3};   // TRANS_CLK_SEL(tra
   }
 }
 
-// TRANSCONF off and its state bit clear (section 12.8 disable).
-DisplayStatus transcoder_off(const DisplayIo& io, uint8_t transcoder) {
-  io.modify(reg::kTransconf, reg::kTransconfEnable, 0, transcoder);
-  const bool off = io.wait(reg::kTransconf, reg::kTransconfStateEnable, 0, kTranscoderOffTimeoutUs, 1000, transcoder);
-  return off ? DisplayStatus::Ok : DisplayStatus::Timeout;
-}
+DisplayStatus transcoder_off(const DisplayIo& io, uint8_t transcoder) { return ddi_transcoder_off(io, transcoder); }
 
 // The transcoders a platform has, with the eDP transcoder as 3.
 [[nodiscard]] bool valid_transcoder(const DisplayIo& io, uint8_t transcoder) {
@@ -54,6 +49,13 @@ void keep_first(DisplayStatus* result, DisplayStatus s) {
 }
 
 }  // namespace
+
+// TRANSCONF off and its state bit clear (section 12.8 disable).
+DisplayStatus ddi_transcoder_off(const DisplayIo& io, uint8_t transcoder) {
+  io.modify(reg::kTransconf, reg::kTransconfEnable, 0, transcoder);
+  const bool off = io.wait(reg::kTransconf, reg::kTransconfStateEnable, 0, kTranscoderOffTimeoutUs, 1000, transcoder);
+  return off ? DisplayStatus::Ok : DisplayStatus::Timeout;
+}
 
 Optional<uint8_t> ddi_dp_level(const DpDrive& d) {
   // Levels 0 to 9 of section 12.8: 0/0 0/1 0/2 0/3 1/0 1/1 1/2 2/0 2/1 3/0 (swing/pre-emphasis).

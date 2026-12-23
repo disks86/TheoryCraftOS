@@ -118,7 +118,7 @@ struct TimingRegisters {
   bool write_vsyncshift = false, write_mult = false, write_scl = false, write_min_hblank = false, write_frame_start_delay = false;
 };
 
-enum class TimingStatus : uint8_t {
+enum class [[nodiscard]] TimingStatus : uint8_t {
   Ok,
   BadMode,            // zero sizes, totals not above the active area, sync or blank outside the total, a value above 16 bits
   NoInterlace,        // version 35 has no interlace
@@ -197,7 +197,7 @@ struct JoinerPlan {
 [[nodiscard]] JoinerPlan plan_joiner(const DisplayInfo& info, const JoinerRequest& request);
 
 // ------------------------------------------------------------------ the transcoder
-enum class TranscoderStatus : uint8_t {
+enum class [[nodiscard]] TranscoderStatus : uint8_t {
   Ok,
   NoSuchPipe,
   NoSuchTranscoder,
@@ -281,7 +281,7 @@ class IModesetSteps {
   ~IModesetSteps() = default;
 };
 
-enum class ModesetStatus : uint8_t { Ok, PipeDmc, PrePll, Pll, PortPreEnable, Dsc, Joiner, Pipe, Transcoder, PipeSetup, PortEnable };
+enum class [[nodiscard]] ModesetStatus : uint8_t { Ok, PipeDmc, PrePll, Pll, PortPreEnable, Dsc, Joiner, Pipe, Transcoder, PipeSetup, PortEnable };
 const char* modeset_status_name(ModesetStatus status);
 
 struct ModesetConfig {

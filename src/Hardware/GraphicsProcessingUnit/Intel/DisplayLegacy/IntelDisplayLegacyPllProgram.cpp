@@ -120,6 +120,20 @@ Optional<uint8_t> PchPllPool::reserve(Pch pch, uint8_t transcoder, const DpllReg
   return chosen;
 }
 
+bool PchPllPool::adopt(Pch pch, uint8_t transcoder, uint8_t pll, const DpllRegisters& values) {
+  if (transcoder >= kTranscoders || pll >= kPlls || (pch != Pch::IbexPeak && pch != Pch::CougarPoint)) [[unlikely]] return false;
+  if (pch == Pch::IbexPeak && pll != transcoder) [[unlikely]] return false;
+  if (of_transcoder_[transcoder] >= 0) [[unlikely]] return false;
+  Slot& slot = slots_[pll];
+  if (slot.users != 0 && (slot.values.fp0 != values.fp0 || slot.values.fp1 != values.fp1 || slot.values.dpll != values.dpll)) [[unlikely]] {
+    return false;
+  }
+  if (slot.users == 0) slot.values = values;
+  slot.users = static_cast<uint8_t>(slot.users | (1u << transcoder));
+  of_transcoder_[transcoder] = static_cast<int8_t>(pll);
+  return true;
+}
+
 bool PchPllPool::release(uint8_t transcoder) {
   if (transcoder >= kTranscoders || of_transcoder_[transcoder] < 0) return false;
   Slot& slot = slots_[of_transcoder_[transcoder]];

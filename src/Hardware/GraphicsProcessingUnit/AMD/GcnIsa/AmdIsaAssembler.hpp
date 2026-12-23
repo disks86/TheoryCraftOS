@@ -106,7 +106,7 @@ inline constexpr uint16_t kRowBcast15 = 0x142, kRowBcast31 = 0x143;             
 constexpr uint16_t row_share(uint32_t n) { return static_cast<uint16_t>(0x150 + (n & 15)); }         // GFX10+
 constexpr uint16_t row_xmask(uint32_t n) { return static_cast<uint16_t>(0x160 + (n & 15)); }         // GFX10+
 // Whether `ctrl` is a defined control value on the target.
-bool valid(const IsaTarget& target, uint16_t ctrl);
+[[nodiscard]] bool valid(const IsaTarget& target, uint16_t ctrl);
 }  // namespace dpp
 
 // A VOP3 opcode: a VOP3-only instruction, or a VOP1/VOP2/VOPC/VINTRP instruction promoted to VOP3 (5.2.3).

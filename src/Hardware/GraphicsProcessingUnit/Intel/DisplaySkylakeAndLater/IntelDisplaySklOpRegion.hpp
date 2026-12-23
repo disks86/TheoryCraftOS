@@ -59,7 +59,7 @@ class IntelDisplaySklPciConfig final : public driver::IRegisterSpace {
   PciAddress address_;
 };
 
-enum class OpRegionStatus : uint8_t {
+enum class [[nodiscard]] OpRegionStatus : uint8_t {
   Ok,
   NoOpRegion,        // ASLS 0, or the space is smaller than 8 KiB
   BadSignature,

@@ -27,6 +27,7 @@
 #include <vector>
 #include "FakeDriverTime.hpp"
 #include "FakePlatformBus.hpp"
+#include "FakeQcomDisplayHdmiDdcBus.hpp"
 #include "FakeResourceControl.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayHdmiDdc.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayHdmiEdpRegisters.hpp"
@@ -41,91 +42,10 @@ using drivertest::RegisterModel;
 using hardware::driver::PlatformDevice;
 using hardware::driver::PlatformReferenceKind;
 namespace r = hdmi_reg::hdmi;
+using DdcBus = drivertest::FakeQcomDisplayHdmiDdcBus;
 
 static int g_failed = 0;
 #define CHECK(...) do { if (!(__VA_ARGS__)) { printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); __atomic_fetch_add(&g_failed, 1, __ATOMIC_RELAXED); } } while (0)
-
-// The DDC side of the HDMI block, written from 13.3 and the index bookkeeping of the reference driver: the bytes written through
-// DDC_DATA (address bytes and write data, in order) feed the transactions; GO lays the FIFO out as address byte, write data or read
-// data per transaction (so the read data of transaction i starts one entry after its address byte) against an EDID-like device at
-// 0x50 with a segment pointer at 0x30, then raises SW_DONE_INT (when SW_DONE_MASK is set) and NACKn for an absent address. A read
-// after an index write with RW gives one dummy word first.
-struct DdcBus {
-  RegisterModel& regs;
-  std::vector<uint8_t> edid;          // 128 * blocks bytes
-  uint8_t fifo[256] = {};
-  std::vector<uint8_t> stream;        // what the driver wrote since the last index write
-  uint32_t index = 0;
-  uint32_t int_ctrl = 0;
-  bool respond = true;                // raise SW_DONE after GO
-  bool stuck = false;                 // SW_DONE_INT that an acknowledge does not clear
-  bool dummy = false;                 // the next DDC_DATA read is the pipeline's dummy
-  uint32_t gos = 0;
-  std::vector<uint32_t> nack_addresses;
-
-  explicit DdcBus(RegisterModel& m) : regs(m) {
-    regs.define(r::kDdcData).on_write([this](uint64_t v) {
-      if (v & r::kDdcDataIndexWrite) index = (v & r::kDdcDataIndexMask) >> r::kDdcDataIndexShift;
-      if (v & r::kDdcDataDataRw) {
-        dummy = true;
-      } else {
-        if ((v & r::kDdcDataIndexWrite) && index == 0) stream.clear();
-        stream.push_back(static_cast<uint8_t>((v & r::kDdcDataDataMask) >> r::kDdcDataDataShift));
-        ++index;
-      }
-    }).on_read([this](uint64_t) -> uint64_t {
-      if (dummy) {
-        dummy = false;
-        return 0x5a00;
-      }
-      const uint32_t i = index++ & 0xff;
-      return (uint64_t{fifo[i]} << r::kDdcDataDataShift) | (uint64_t{i} << r::kDdcDataIndexShift);
-    });
-    regs.define(r::kDdcIntCtrl).on_write([this](uint64_t v) {
-      if (v & r::kDdcIntCtrlSwDoneAck) int_ctrl &= ~r::kDdcIntCtrlSwDoneInt;
-      int_ctrl = (int_ctrl & r::kDdcIntCtrlSwDoneInt) | (v & r::kDdcIntCtrlSwDoneMask);
-    }).on_read([this](uint64_t) -> uint64_t { return int_ctrl | (stuck ? r::kDdcIntCtrlSwDoneInt : 0u); });
-    regs.define(r::kDdcCtrl).on_write([this](uint64_t v) {
-      if (v & r::kDdcCtrlGo) go((v & r::kDdcCtrlTransactionCntMask) >> r::kDdcCtrlTransactionCntShift);
-    });
-  }
-
-  void go(uint32_t last) {
-    ++gos;
-    uint32_t status = 0, at = 0, in = 0, segment = 0, offset = 0;
-    auto next = [&]() -> uint8_t { return in < stream.size() ? stream[in++] : 0; };
-    for (uint32_t t = 0; t <= last; ++t) {
-      const uint32_t tr = static_cast<uint32_t>(regs.peek(r::kI2cTransactionReg + 4 * t));
-      const uint32_t count = (tr & r::kI2cTransactionRegCntMask) >> r::kI2cTransactionRegCntShift;
-      const bool read = (tr & r::kI2cTransactionRegRw) != 0;
-      const uint8_t address_byte = next();
-      fifo[at++ & 0xff] = address_byte;
-      const uint32_t address = address_byte >> 1;
-      bool present = address == 0x50 || address == 0x30;
-      for (uint32_t a : nack_addresses) present &= a != address;
-      if (!present) {
-        status |= r::kDdcSwStatusNack0 << t;
-        break;
-      }
-      if (read) {
-        for (uint32_t i = 0; i < count; ++i) {
-          const uint64_t byte = uint64_t{segment} * 256 + offset + i;
-          fifo[at++ & 0xff] = byte < edid.size() ? edid[byte] : 0xff;
-        }
-        offset += count;
-      } else {
-        for (uint32_t i = 0; i < count; ++i) {
-          const uint8_t byte = next();
-          if (i == 0 && address == 0x30) segment = byte;
-          if (i == 0 && address == 0x50) offset = byte;
-          fifo[at++ & 0xff] = byte;
-        }
-      }
-    }
-    regs.poke(r::kDdcSwStatus, status);
-    if (respond && (int_ctrl & r::kDdcIntCtrlSwDoneMask)) int_ctrl |= r::kDdcIntCtrlSwDoneInt;
-  }
-};
 
 static PlatformDevice make_hdmi(bool family_8960) {
   PlatformDevice d = FakePlatformBus::make("hdmi-tx@fd922100", family_8960 ? "qcom,hdmi-tx-8960" : "qcom,hdmi-tx-8974");

@@ -48,7 +48,7 @@ struct WaitcntMax {
 WaitcntMax waitcnt_max(const IsaTarget& target);
 // The s_waitcnt immediate for vm/exp/lgkm (kNoWait: the field's maximum) on GFX6 to GFX11.x, with the unused bits set as 5.4 asks.
 // Empty when a count is above its field or the level has no s_waitcnt.
-Optional<uint16_t> waitcnt_imm(const IsaTarget& target, uint8_t vm, uint8_t exp, uint8_t lgkm);
+[[nodiscard]] Optional<uint16_t> waitcnt_imm(const IsaTarget& target, uint8_t vm, uint8_t exp, uint8_t lgkm);
 // The counts an s_waitcnt immediate waits for (a field at its maximum comes back as kNoWait).
 WaitCounts decode_waitcnt(const IsaTarget& target, uint16_t imm);
 
@@ -62,7 +62,7 @@ struct DepCtr {
   uint8_t va_vdst = 0xF, va_sdst = 7, va_ssrc = 1, hold_cnt = 1, vm_vsrc = 7, va_vcc = 1, sa_sdst = 1;
 };
 // The immediate (bits 6:5 set, as ACO encodes them); empty when a field is out of range.
-Optional<uint16_t> depctr_imm(const DepCtr& fields);
+[[nodiscard]] Optional<uint16_t> depctr_imm(const DepCtr& fields);
 DepCtr decode_depctr(uint16_t imm);
 
 // s_delay_alu (GFX11+): id0 [3:0], skip [6:4], id1 [10:7].
@@ -70,7 +70,7 @@ enum class DelayId : uint8_t {
   None = 0, Valu1 = 1, Valu2 = 2, Valu3 = 3, Valu4 = 4, Trans1 = 5, Trans2 = 6, Trans3 = 7, FmaAccumulation = 8, SaluCycle1 = 9,
   SaluCycle2 = 10, SaluCycle3 = 11,
 };
-Optional<uint16_t> delay_alu_imm(DelayId id0, uint32_t skip = 0, DelayId id1 = DelayId::None);
+[[nodiscard]] Optional<uint16_t> delay_alu_imm(DelayId id0, uint32_t skip = 0, DelayId id1 = DelayId::None);
 
 // s_nop: n + 1 wait states, n 0-15 per instruction. Emits as many s_nop as `wait_states` needs.
 void emit_nops(AmdIsaAssembler& code, uint32_t wait_states);
@@ -94,29 +94,29 @@ enum class Message : uint8_t {
   Sysmsg = 15,
 };
 // The level's name for `id` is what the caller means: Message::Gs and Message::HsTessfactor are both 2, and the level decides.
-bool message_exists(const IsaTarget& target, uint32_t id);
+[[nodiscard]] bool message_exists(const IsaTarget& target, uint32_t id);
 
 enum class GsOp : uint8_t { Nop = 0, Cut = 1, Emit = 2, EmitCut = 3 };
 enum class SysmsgOp : uint8_t { EccErrInterrupt = 1, RegRd = 2, HostTrapAck = 3, TtracePc = 4 };
 // The s_sendmsg immediate for a message without operation; empty for an ID the level lacks.
-Optional<uint16_t> sendmsg_imm(const IsaTarget& target, uint32_t id);
+[[nodiscard]] Optional<uint16_t> sendmsg_imm(const IsaTarget& target, uint32_t id);
 // A GS message (GFX6 to GFX10.3): op [5:4], stream [9:8]. GS_DONE takes GsOp::Nop only.
-Optional<uint16_t> sendmsg_gs_imm(const IsaTarget& target, uint32_t id, GsOp op, uint32_t stream);
+[[nodiscard]] Optional<uint16_t> sendmsg_gs_imm(const IsaTarget& target, uint32_t id, GsOp op, uint32_t stream);
 // SYSMSG with its operation [6:4] (HOST_TRAP_ACK GFX6 to GFX8 only).
-Optional<uint16_t> sendmsg_sys_imm(const IsaTarget& target, SysmsgOp op);
+[[nodiscard]] Optional<uint16_t> sendmsg_sys_imm(const IsaTarget& target, SysmsgOp op);
 // M0 of GS_ALLOC_REQ: vertex count [10:0], primitive count [22:12]. Empty for counts beyond 2047.
-Optional<uint32_t> gs_alloc_req_m0(uint32_t vertices, uint32_t primitives);
+[[nodiscard]] Optional<uint32_t> gs_alloc_req_m0(uint32_t vertices, uint32_t primitives);
 
 // s_sendmsg_rtn (GFX11+): the immediate is 128 + the message.
 enum class MessageRtn : uint8_t {
   GetDoorbell = 128, GetDdid = 129, GetTma = 130, GetRealtime = 131, SaveWave = 132, GetTba = 133, GetTbaToPc = 134, GetSeAidId = 135,
   GetClusterBarrierState = 136, SaveWaveHasTdm = 152,
 };
-Optional<uint16_t> sendmsg_rtn_imm(const IsaTarget& target, MessageRtn message);
+[[nodiscard]] Optional<uint16_t> sendmsg_rtn_imm(const IsaTarget& target, MessageRtn message);
 
 // s_wait_event: wait (or not) for the export-ready event. GFX11 has the inverted DONT_WAIT_EXPORT_READY in bit 0, GFX12+ EXPORT_READY
 // in bit 1. Empty before GFX11 and on GFX12.5 (no exports).
-Optional<uint16_t> wait_event_imm(const IsaTarget& target, bool wait_export_ready);
+[[nodiscard]] Optional<uint16_t> wait_event_imm(const IsaTarget& target, bool wait_export_ready);
 
 // ---------------------------------------------------------------- hardware registers (5.6, 5.9.5)
 
@@ -130,10 +130,10 @@ inline constexpr uint8_t kDvgprAllocLo = 31, kDvgprAllocHi = 32, kXnackStatePriv
 }  // namespace hwreg
 
 // Whether hardware register `id` is defined on the level (the table of 5.6 and 5.9.7). Register 4 on GFX11 is not (5.6).
-bool hwreg_exists(const IsaTarget& target, uint32_t id);
+[[nodiscard]] bool hwreg_exists(const IsaTarget& target, uint32_t id);
 // The SOPK immediate (size - 1) << 11 | offset << 6 | id for the bit field [offset, offset + size) of register `id`; empty when the
 // field leaves the 32-bit register, size is 0, or the register does not exist on the level.
-Optional<uint16_t> hwreg_imm(const IsaTarget& target, uint32_t id, uint32_t offset = 0, uint32_t size = 32);
+[[nodiscard]] Optional<uint16_t> hwreg_imm(const IsaTarget& target, uint32_t id, uint32_t offset = 0, uint32_t size = 32);
 struct HwregField {
   uint8_t id, offset, size;
 };

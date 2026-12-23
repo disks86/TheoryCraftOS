@@ -97,6 +97,7 @@ DisplayStatus IntelDisplayLegacyBacklight::setup(const BacklightSetup& s) {
   const Optional<uint32_t> period = backlight_period(io_.chip(), clock, s.pwm_hz);
   if (!period) [[unlikely]] return DisplayStatus::InvalidArgument;
   setup_ = s;
+  granularity16_ = granularity;
   period_ = *period;
   // In combination mode the period field holds max / 255.
   max_ = s.combination ? period_ * 255u : period_;
@@ -201,6 +202,11 @@ DisplayStatus IntelDisplayLegacyBacklight::enable(uint32_t level) {
       break;
     }
     case Group::HswBdw: {
+      // The period was computed with the SOUTH_CHICKEN2 granularity read at setup(); a register loss (S3, reset) puts the bit back
+      // to its reset value, so it is written again before the period (only when it differs: no needless write).
+      const uint32_t chicken = io_.read(reg::kSouthChicken2);
+      const uint32_t wanted = granularity16_ ? (chicken | reg::kLptPwmGranularity) : (chicken & ~reg::kLptPwmGranularity);
+      if (wanted != chicken) io_.write(reg::kSouthChicken2, wanted);
       io_.write(reg::kBlcPwmPchCtl2, period_ << 16);
       const uint32_t pch1 = reg::kBlmPchOverrideEnable | (setup_.active_low ? reg::kBlmPchPolarity : 0u);
       io_.write(reg::kBlcPwmPchCtl1, pch1);

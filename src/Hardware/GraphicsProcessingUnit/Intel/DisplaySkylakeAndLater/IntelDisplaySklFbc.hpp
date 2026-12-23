@@ -110,7 +110,7 @@ struct FbcSysCache {
   uint8_t owner = kNone;   // under `mutex`
 };
 
-enum class FbcStatus : uint8_t { Ok, Refused, NoStolenMemory, UnderrunBlocked, DeviceNotAnswering };
+enum class [[nodiscard]] FbcStatus : uint8_t { Ok, Refused, NoStolenMemory, UnderrunBlocked, DeviceNotAnswering };
 const char* fbc_status_name(FbcStatus status);
 
 class IntelDisplaySklFbc {

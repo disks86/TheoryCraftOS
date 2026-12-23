@@ -35,7 +35,7 @@
 
 namespace hardware::intel_display_skl {
 
-enum class GmbusStatus : uint8_t {
+enum class [[nodiscard]] GmbusStatus : uint8_t {
   Ok,
   NoPin,              // the pin pair does not exist on this PCH
   PowerFailed,        // the GMBUS power domain could not be taken (step 1)

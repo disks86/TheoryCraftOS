@@ -393,6 +393,16 @@ AmdDisplayStatus AmdDisplayPixelClock::program_dcn401_dto(uint32_t otg, AmdDispl
   return amd_update(registers_, R::OtgPixelRateCntl, otg, {{Fd::OtgPixelRateCntl_DpDto0Enable, 1}, {Fd::OtgPixelRateCntl_Pipe0DtoSrcSel, 1}});
 }
 
+bool amd_display_dce_up_to_110(AmdDisplayVersion version) {
+  using V = AmdDisplayVersion;
+  switch (version) {
+    case V::Dce60: case V::Dce61: case V::Dce64: case V::Dce80: case V::Dce81: case V::Dce83: case V::Dce100: case V::Dce110:
+      return true;
+    default:
+      return false;
+  }
+}
+
 AmdDisplayStatus AmdDisplayPixelClock::select_source(uint32_t otg, AmdDisplayClockSignal signal, uint32_t pixel_clock_100hz, uint32_t bpc,
                                                      AmdPixelEncoding encoding, uint32_t dprefclk_khz, const AmdDtbclkDtoRequest& dtbclk,
                                                      AmdPixelClockPlan* plan) {
@@ -405,6 +415,8 @@ AmdDisplayStatus AmdDisplayPixelClock::select_source(uint32_t otg, AmdDisplayClo
   if (group == AmdDcnGroup::None || group == AmdDcnGroup::Dcn1 || group == AmdDcnGroup::Dcn2) {
     if (signal == Sig::DisplayPort128b132b || signal == Sig::HdmiFrl) [[unlikely]] return S::NotSupported;
     plan->vbios_pixel_clock = true;
+    const bool dp = signal == Sig::DisplayPort || signal == Sig::Edp;
+    plan->spread_spectrum_off_first = !dp && amd_display_dce_up_to_110(version_);
     if (tmds) return amd_display_pll_requested_clock(signal, pixel_clock_100hz, bpc, encoding, 0, &plan->vbios_clock_100hz) ? S::Ok : S::BadArgument;
     plan->vbios_clock_100hz = pixel_clock_100hz;
     return S::Ok;

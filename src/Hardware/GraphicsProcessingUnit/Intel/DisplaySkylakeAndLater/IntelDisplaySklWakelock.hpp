@@ -43,7 +43,7 @@ namespace hardware::intel_display_skl {
 
 // What DC_STATE_EN allows, as far as the wakelock cares.
 enum class WakelockDcMode : uint8_t { None, Dc5Dc6, Dc3co };
-enum class WakelockStatus : uint8_t { Ok, AckTimeout, ReleaseTimeout, DeviceNotAnswering };
+enum class [[nodiscard]] WakelockStatus : uint8_t { Ok, AckTimeout, ReleaseTimeout, DeviceNotAnswering };
 const char* wakelock_status_name(WakelockStatus status);
 
 // The mode a DC_STATE_EN value enables ([1:0]: 1 DC5, 2 DC6, 3 DC3CO).

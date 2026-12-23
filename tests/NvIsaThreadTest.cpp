@@ -17,8 +17,9 @@
  */
 
 // Threaded host test of the NvIsa unit (DriverArchitecture.md 7.3, concurrency). The unit keeps no shared state: every compile, encode and
-// scheduling call works on the caller's objects and allocator. This test holds it to that: one shared NvIsaSm70Backend per generation (compile
-// is const) is used by eight threads at once, each compiling the same programs many times and comparing every byte of the code and every
+// scheduling call works on the caller's objects and allocator. This test holds it to that: one shared backend per generation (compile is
+// const; NvIsaSm70Backend, NvIsaPreVoltaBackend and NvIsaNv50Backend, so every encoder, decoder and scheduler is reached) is used by eight
+// threads at once, each compiling the same programs many times and comparing every byte of the code and every
 // metadata word with a reference compiled on the main thread before the threads start. A difference, a failed compile, or a data race (run
 // once under -fsanitize=thread) fails the test.
 #include <stdio.h>
@@ -28,6 +29,8 @@
 #include <vector>
 #include "DmaArena.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Backend.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaPreVoltaBackend.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Backend.hpp"
 
 using namespace hardware::nv_isa;
@@ -83,10 +86,11 @@ struct Program {
   gpu::ShaderBackendStage stage;
 };
 const Program kPrograms[] = {{kVertex, gpu::ShaderBackendStage::Vertex}, {kPixel, gpu::ShaderBackendStage::Fragment}};
-constexpr uint32_t kChipsets[] = {0x140, 0x162, 0x172, 0x192, 0x1b0};   // SM 7.0, 7.5, 8.6, 8.9 (uniform datapath), 12.0
+// SM 7.0, 7.5, 8.6, 8.9 (uniform datapath), 12.0; SM 2.0, 3.0, 3.5, 5.0, 6.1; NV50 G84 and GT215.
+constexpr uint32_t kChipsets[] = {0x140, 0x162, 0x172, 0x192, 0x1b0, 0x0c0, 0x0e4, 0x0f0, 0x117, 0x134, 0x084, 0x0a3};
 constexpr uint32_t kThreads = 8, kRounds = 12;
 
-bool compile(const NvIsaSm70Backend& backend, const Program& program, gpu::ShaderBinary& out) {
+bool compile(const gpu::IShaderBackend& backend, const Program& program, gpu::ShaderBinary& out) {
   gpu::ShaderSource source;
   source.stage = program.stage;
   source.text = StringView(program.text);
@@ -107,16 +111,26 @@ void test_shared_backends() {
   const uint32_t chips = sizeof(kChipsets) / sizeof(kChipsets[0]);
   const uint32_t programs = sizeof(kPrograms) / sizeof(kPrograms[0]);
   std::vector<Generation> generations(chips);
-  std::deque<NvIsaSm70Backend> backends;   // (neither type moves: a deque builds them in place)
+  // (the backends do not move: deques build them in place)
+  std::deque<NvIsaSm70Backend> sm70;
+  std::deque<NvIsaPreVoltaBackend> pre_volta;
+  std::deque<NvIsaNv50Backend> nv50;
+  std::vector<const gpu::IShaderBackend*> backends(chips);
   for (uint32_t c = 0; c < chips; ++c) {
     CHECK(generation_for_chipset(kChipsets[c], &generations[c]));
-    backends.emplace_back(g_arena, generations[c]);
+    if (generations[c].encoder == Encoder::Sm70) {
+      backends[c] = &sm70.emplace_back(g_arena, generations[c]);
+    } else if (generations[c].encoder == Encoder::Nv50) {
+      backends[c] = &nv50.emplace_back(g_arena, generations[c]);
+    } else {
+      backends[c] = &pre_volta.emplace_back(g_arena, generations[c]);
+    }
   }
   std::deque<gpu::ShaderBinary> references;
   for (uint32_t c = 0; c < chips; ++c) {
     for (uint32_t p = 0; p < programs; ++p) {
       references.emplace_back(g_arena);
-      CHECK(compile(backends[c], kPrograms[p], references.back()));
+      CHECK(compile(*backends[c], kPrograms[p], references.back()));
       CHECK(references.back().code.size() > 0);
     }
   }
@@ -132,7 +146,7 @@ void test_shared_backends() {
         for (uint32_t k = 0; k < chips * programs; ++k) {
           const uint32_t index = (k + t * 3 + round) % (chips * programs);   // threads start at different programs and chips
           gpu::ShaderBinary binary(g_arena);
-          if (!compile(backends[index / programs], kPrograms[index % programs], binary)) {
+          if (!compile(*backends[index / programs], kPrograms[index % programs], binary)) {
             failures.fetch_add(1, std::memory_order_relaxed);
             continue;
           }

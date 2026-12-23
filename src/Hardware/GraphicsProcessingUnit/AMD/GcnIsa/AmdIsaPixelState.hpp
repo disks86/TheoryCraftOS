@@ -65,7 +65,7 @@ struct PsInputs {
   uint32_t ena = 0;
   uint32_t addr = 0;
 };
-Optional<PsInputs> ps_inputs_for(const IsaTarget& target, uint32_t used);
+[[nodiscard]] Optional<PsInputs> ps_inputs_for(const IsaTarget& target, uint32_t used);
 
 // Checks a pair the compiler chose: ENA within ADDR, the requirements above met by ENA, no bits above 15.
 [[nodiscard]] ProgramStatus check_ps_inputs(const IsaTarget& target, const PsInputs& inputs);
@@ -92,10 +92,10 @@ constexpr PsFixedPosition decode_ps_fixed_position(uint32_t value) {
   return PsFixedPosition{static_cast<uint16_t>(value), static_cast<uint16_t>(value >> 16)};
 }
 // The front-face float input: greater than zero means front facing (11.2). Takes the raw bits.
-bool ps_front_facing(uint32_t float_bits);
+[[nodiscard]] bool ps_front_facing(uint32_t float_bits);
 
 // ps_iter_mask for per-sample shading: 1 sample 0xFF, 2 0x55, 4 0x11, 8 0x01. Empty for other counts.
-Optional<uint8_t> ps_iter_mask(uint32_t samples);
+[[nodiscard]] Optional<uint8_t> ps_iter_mask(uint32_t samples);
 
 // ---------------------------------------------------------------- outputs (11.5)
 
@@ -137,7 +137,7 @@ struct PsExportNeeds {
 // The export such a shader must end with: on GFX6 to GFX9 always a NULL export (target 9, no channels, done and vm); on GFX10 and
 // GFX10.3 a NULL export only when a need above applies; on GFX11+ an MRT0 export with no channels instead (there is no NULL target).
 // Empty when no export is needed (including when the shader has colour or depth outputs: their last export carries done).
-Optional<ExportArgs> empty_ps_export(const IsaTarget& target, const PsExportNeeds& needs);
+[[nodiscard]] Optional<ExportArgs> empty_ps_export(const IsaTarget& target, const PsExportNeeds& needs);
 
 // SPI_PS_INPUT_CNTL_n: where input n comes from.
 struct PsInputControl {

@@ -82,11 +82,11 @@ MemFamily mem_family(GfxLevel level);
 const char* level_name(GfxLevel level);   // "GFX10.3"
 
 // A target for the chip (GFX6 to GFX8 and the GFX11 chips named above), with its level and quirks. Unknown: an empty Optional.
-Optional<IsaTarget> target_for_chip(Chip chip);
+[[nodiscard]] Optional<IsaTarget> target_for_chip(Chip chip);
 // A target for a GC IP version from the IP discovery table (GFX9 and later; section 1): 9.x GFX9, 10.1 GFX10, 10.3 GFX10.3, 11.0 GFX11,
 // 11.5 GFX11.5, 11.7 GFX11.7, 12.0 GFX12, 12.1 GFX12.5, 13.x GFX13. Empty for a version the document does not map (including the CDNA
 // GC IP versions, which the document does not give: construct those targets with `cdna` directly).
-Optional<IsaTarget> target_for_gc_ip(uint32_t major, uint32_t minor, uint32_t revision);
+[[nodiscard]] Optional<IsaTarget> target_for_gc_ip(uint32_t major, uint32_t minor, uint32_t revision);
 // A CDNA target (GFX9 encoding plus the matrix instructions).
 IsaTarget cdna_target(Cdna cdna);
 

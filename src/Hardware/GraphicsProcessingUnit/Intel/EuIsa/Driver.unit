@@ -36,6 +36,7 @@ source: IntelEuWorkarounds.cpp
 source: IntelEuAssembler.cpp
 source: IntelEuKernelImage.cpp
 source: IntelEuShaderBackend.cpp
+source: IntelEuShaderVec4.cpp
 
 test: IntelEuTablesTest tests/IntelEuTablesTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
 test: IntelEuEncodingTest tests/IntelEuEncodingTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp

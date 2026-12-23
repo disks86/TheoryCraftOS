@@ -288,7 +288,12 @@ void test_gen4() {
   c.reads_source_depth = true;
   c.line_aa = LineAntialiasing::Sometimes;
   const Gen4FragmentPayload f = gen4_fragment_payload(Generation::Gen4, c).value();
-  CHECK(f.source_depth == B(2, 2) && f.aa_dest_stencil == B(4, 1) && f.dest_depth == B(5, 2) && f.runtime_aa_select);
+  // The register holds the destination stencil (0x2a): it is always sent, no run-time choice.
+  CHECK(f.source_depth == B(2, 2) && f.aa_dest_stencil == B(4, 1) && f.dest_depth == B(5, 2) && !f.runtime_aa_select);
+  Gen4FragmentRequest so;
+  so.line_aa = LineAntialiasing::Sometimes;   // 0x00: no stencil in the payload, so r1.6 bit 26 decides
+  const Gen4FragmentPayload sa = gen4_fragment_payload(Generation::Gen5, so).value();
+  CHECK(sa.aa_dest_stencil == B(2, 1) && sa.runtime_aa_select && sa.total == 3);
   Gen4FragmentRequest l;
   l.line_aa = LineAntialiasing::Always;
   const Gen4FragmentPayload h = gen4_fragment_payload(Generation::G45, l).value();
@@ -297,6 +302,7 @@ void test_gen4() {
   l.line_aa = static_cast<LineAntialiasing>(3);
   CHECK(!gen4_fragment_payload(Generation::Gen5, l).has_value());
   CHECK(kGen4LineAaBit.mask() == 1u << 26 && kGen4LineAaBit.reg == 1 && kGen4LineAaBit.dword == 6);
+  CHECK(kGen4BackFacingBit.mask() == 1u << 31 && kGen4BackFacingBit.reg == 1 && kGen4BackFacingBit.dword == 6);
 }
 
 }  // namespace

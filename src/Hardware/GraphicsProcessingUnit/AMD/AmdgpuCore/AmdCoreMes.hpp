@@ -42,7 +42,7 @@ namespace hardware::amd_core {
 // --- generations and gates (10.9) --------------------------------------------------------------------------------------------------------
 enum class MesGeneration : uint8_t { kMes11, kMes12, kMes12_1 };
 // GC 11.x: MES 11 (API v11); GC 12.0.x: MES 12; GC 12.1.x: MES 12 with the GC 12.1 rules (both API v12). Absent before GC 11 and after 12.
-Optional<MesGeneration> mes_generation(IpVersion gc);
+[[nodiscard]] Optional<MesGeneration> mes_generation(IpVersion gc);
 const mes::MesLayout& mes_layout(MesGeneration generation);
 
 struct MesFeatures {
@@ -76,7 +76,7 @@ MesPipe mes_pipe_for(MesCommand command, bool unified);
 // --- SET_HW_RESOURCES and its helpers ---------------------------------------------------------------------------------------------------
 // HQDs the MES may use on a pipe: every queue except the first ceil(kernel_rings / pipes), which the kernel keeps (Navi3x.md 10.2). Absent
 // for zero pipes or more than 32 queues per pipe.
-Optional<uint32_t> mes_hqd_mask(uint32_t queues_per_pipe, uint32_t kernel_rings, uint32_t pipes);
+[[nodiscard]] Optional<uint32_t> mes_hqd_mask(uint32_t queues_per_pipe, uint32_t kernel_rings, uint32_t pipes);
 inline constexpr uint32_t kMesSdmaHqdMask = 0xFC;   // SDMA queues 2 to 7 (0 and 1 are the kernel's)
 // The aggregated doorbell of a priority level (0 low .. 4 real-time): the MES doorbell page's first slot + 2 * level.
 constexpr uint32_t mes_aggregated_doorbell(uint32_t page_first_slot, uint32_t level) { return page_first_slot + 2 * level; }
@@ -124,14 +124,14 @@ bool mes_sends_hw_resources_1(MesGeneration generation, MesPipe pipe, uint32_t s
 // Cooperative mode (GC 12.1 with more than one XCC in SPX, DPX or QPX) and the master XCC of a partition.
 enum class XccPartition : uint8_t { kSpx, kDpx, kTpx, kQpx, kCpx };
 bool mes_cooperative_mode(MesGeneration generation, uint32_t num_xcc, XccPartition mode);
-Optional<uint32_t> mes_master_xcc(XccPartition mode, uint32_t xcc, uint32_t num_xcc);
+[[nodiscard]] Optional<uint32_t> mes_master_xcc(XccPartition mode, uint32_t xcc, uint32_t num_xcc);
 
 // Per-queue and per-process memory (10.9).
 inline constexpr uint32_t kMesContextBytes = 4096;          // gang context, process context
 inline constexpr uint32_t kMesMaxProcessIndices = 128;      // firmware that keeps contexts itself
 inline constexpr uint32_t kMesMaxGangIndices = 512;
 // (mqd_size + 32) rounded up to a page; absent on overflow.
-Optional<uint32_t> mes_mqd_buffer_bytes(uint32_t mqd_size);
+[[nodiscard]] Optional<uint32_t> mes_mqd_buffer_bytes(uint32_t mqd_size);
 
 // 10.11 user-queue priority (flags bits 1:0: normal-low, low, normal-high, high) as a MES level (normal, low, medium, high).
 uint32_t mes_priority_of_user_queue(const mes::MesLayout& layout, uint32_t flags);

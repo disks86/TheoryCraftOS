@@ -461,7 +461,7 @@ void helpers() {
   CHECK(nv_evo_connector_type(dcb(dcb_type::kLvds, 1, 0, 0)) == ConnectorType::Internal);
   CHECK(nv_evo_connector_type(dcb(dcb_type::kTv, 1, 0, 0)) == ConnectorType::Composite);
   CHECK(nv_evo_connector_type(dcb(dcb_type::kUnused, 1, 0, 0)) == ConnectorType::Unknown);
-  CHECK(strcmp(nv_evo_display_error_name(NvEvoDisplayError::NoLitHead), "the VBIOS lit no head") == 0);
+  CHECK(strcmp(nv_evo_display_error_name(NvEvoDisplayError::NoLitHead), "no head is lit") == 0);
   // DVI-I: a CRT and a TMDS entry on one connector are one DVI connector, read through the TMDS entry's bus.
   Rig rig(0xd9);
   rig.bios.dcb_ = {dcb(dcb_type::kCrt, 1, 0, 0), dcb(dcb_type::kTmds, 1, 0, 0), dcb(dcb_type::kTmds, 2, 1, 1), dcb(dcb_type::kTmds, 4, 2, 2)};

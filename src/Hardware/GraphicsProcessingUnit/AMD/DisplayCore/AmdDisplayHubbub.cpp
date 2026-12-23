@@ -47,7 +47,9 @@ uint32_t amd_display_watermark_value(uint32_t ns, uint32_t refclk_khz, uint32_t 
 AmdDisplayStatus AmdDisplayHubbub::reference_clock(uint32_t dccg_reference_khz, uint32_t* dchub_reference_khz) {
   if (group_ == G::None) [[unlikely]] return S::NotSupported;
   uint32_t refclk_en = 0, enabled = 0, refdiv = 0;
-  if (!registers_.read_field(Fd::RefclkCntl_RefclkClockEn, 0, &refclk_en)) [[unlikely]] return S::MissingRegister;
+  // REFCLK_CNTL is gone from the DCN 3.1+ companions: there the DCCG reference has no other source to check.
+  if (registers_.has(R::RefclkCntl, 0) && !registers_.read_field(Fd::RefclkCntl_RefclkClockEn, 0, &refclk_en)) [[unlikely]]
+    return S::MissingRegister;
   if (!registers_.read_field(Fd::DchubbubGlobalTimerCntl_DchubbubGlobalTimerEnable, 0, &enabled)) [[unlikely]] return S::MissingRegister;
   if (!registers_.read_field(Fd::DchubbubGlobalTimerCntl_DchubbubGlobalTimerRefdiv, 0, &refdiv)) [[unlikely]] return S::MissingRegister;
   if (refclk_en != 0 || enabled == 0) [[unlikely]] return S::Failed;

@@ -219,7 +219,7 @@ enum class MailboxEvent : uint8_t {
   kTextMessage = 255,
 };
 // The event a request waits for (6.7 table); empty when no reply is expected. RAS_POISON waits only when its DW1 is non-zero.
-Optional<MailboxEvent> mailbox_expected_event(MailboxRequest request, uint32_t dw1);
+[[nodiscard]] Optional<MailboxEvent> mailbox_expected_event(MailboxRequest request, uint32_t dw1);
 // A request code the table lists.
 bool mailbox_request_known(uint32_t code);
 

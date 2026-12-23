@@ -134,7 +134,7 @@ struct DsbStartOptions {
   bool skip_waits = false;        // DSB_CHICKEN [23]
 };
 
-enum class DsbStatus : uint8_t {
+enum class [[nodiscard]] DsbStatus : uint8_t {
   Ok, Unsupported, BadEngine, NotFinished, Busy, Timeout, PollError, ResponseTimeout, GttFault, AtsFault, DeviceNotAnswering,
 };
 const char* dsb_status_name(DsbStatus status);

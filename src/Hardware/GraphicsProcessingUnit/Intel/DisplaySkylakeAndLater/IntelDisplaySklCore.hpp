@@ -52,7 +52,7 @@
 
 namespace hardware::intel_display_skl {
 
-enum class CoreStatus : uint8_t {
+enum class [[nodiscard]] CoreStatus : uint8_t {
   Ok,
   DcState,             // step 1 (or uninit): DC_STATE_EN did not take 0
   PowerWell,           // a well of step 5 (or the DC-off domain) did not come on / go off

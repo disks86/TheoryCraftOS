@@ -193,6 +193,7 @@ void sor_power_and_clock() {
   CHECK(ga.sor_clock(3, sor_protocol::kTmdsA, 1, 594000) == NvEvoStatus::Ok);
   CHECK(bar.wrote_in_order({{0xec38, 0}, {0xec34, 1}}));
   CHECK(ga.sor_clock(3, sor_protocol::kTmdsA, 1, 148500) == NvEvoStatus::Ok && bar.peek(0xec34) == 0);
+  CHECK(ga.sor_clock(3, sor_protocol::kTmdsDual, 3, 200000) == NvEvoStatus::Ok && bar.peek(0xec34) == 1);   // dual link: div2 = 1
   NvEvoOutputs gsp(bar, time, chip(0x162), true);
   CHECK(gsp.sor_clock(0, sor_protocol::kTmdsA, 1, 148500) == NvEvoStatus::GspOwned && gsp.sor_power(0, true) == NvEvoStatus::GspOwned);
   NvEvoOutputs nv04(bar, time, chip(0x20));

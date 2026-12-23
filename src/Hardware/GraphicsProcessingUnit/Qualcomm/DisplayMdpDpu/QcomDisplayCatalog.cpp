@@ -46,6 +46,12 @@ const WbConfig* Catalog::find_wb(uint8_t id) const { return id == kNoBlock ? nul
 const CwbConfig* Catalog::find_cwb(uint8_t id) const { return id == kNoBlock ? nullptr : find_by_id(cwb, id); }
 
 const IntfConfig* Catalog::find_intf_for(IntfType type, uint8_t controller) const {
+  // HDMI: one transmitter per SoC, whose INTF carries no controller index (kNoController in the catalog): matched by type alone.
+  if (type == IntfType::Hdmi) {
+    for (const IntfConfig& block : intf)
+      if (block.type == IntfType::Hdmi) return &block;
+    return nullptr;
+  }
   if (controller == kNoController) [[unlikely]] return nullptr;
   for (const IntfConfig& block : intf) {
     if (block.type == type && block.controller == controller) return &block;

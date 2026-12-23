@@ -65,7 +65,7 @@ const char* reg_field_name(RegField field);
 
 // The generation group of the database for a target: GFX6 to GFX12 (CDNA: GFX9). GFX8 maps to the GFX8 group (GFX8.1 is identical in
 // every register listed). Empty for GFX11.7, GFX12.5 and GFX13, which the database does not cover.
-Optional<RegLevel> register_level(const IsaTarget& target);
+[[nodiscard]] Optional<RegLevel> register_level(const IsaTarget& target);
 
 // The variant of `reg` that applies to `level`; nullptr when the register does not exist there.
 const RegVariant* find_register(ShaderReg reg, RegLevel level);
@@ -74,7 +74,7 @@ ArrayView<const RegFieldDef> register_fields(const RegVariant& variant);
 const RegFieldDef* find_field(const RegVariant& variant, RegField field);
 // The enumerated values the companion lists for a field (empty when it lists none), and the number of a value by its name.
 ArrayView<const RegValueDef> field_values(const RegFieldDef& field);
-Optional<uint32_t> field_value_by_name(const RegFieldDef& field, const char* name);
+[[nodiscard]] Optional<uint32_t> field_value_by_name(const RegFieldDef& field, const char* name);
 
 // Every variant, for dumps and for the tests.
 ArrayView<const RegVariant> all_register_variants();
@@ -100,12 +100,12 @@ class RegisterBuilder {
   // The whole register (only for registers without fields).
   RegisterBuilder& set_raw(uint32_t value);
 
-  bool has(RegField field) const;
+  [[nodiscard]] bool has(RegField field) const;
   uint8_t width(RegField field) const;   // 0 when absent
   RegStatus status() const { return status_; }
   RegField failed_field() const { return failed_field_; }
   const RegVariant* variant() const { return variant_; }
-  Optional<uint32_t> value() const;
+  [[nodiscard]] Optional<uint32_t> value() const;
   uint32_t address() const { return variant_ ? variant_->address : 0; }
 
  private:
@@ -117,7 +117,7 @@ class RegisterBuilder {
 };
 
 // Reads a field from a register value. Empty when the level's layout lacks the register or the field.
-Optional<uint32_t> get_field(ShaderReg reg, RegLevel level, uint32_t value, RegField field);
+[[nodiscard]] Optional<uint32_t> get_field(ShaderReg reg, RegLevel level, uint32_t value, RegField field);
 
 // One register write: the byte address in its space and the value.
 struct RegWrite {

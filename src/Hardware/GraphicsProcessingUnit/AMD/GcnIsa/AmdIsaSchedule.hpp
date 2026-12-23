@@ -219,7 +219,7 @@ void emit_hazard_fix(AmdIsaAssembler& code, const HazardFix& fix);
 [[nodiscard]] SchedStatus fix_branch_offset_bug(const IsaTarget& target, ArrayView<const uint32_t> code, List<uint32_t>& out);
 
 // GFX11.5 export priority (section 16): NGG and pixel shader waves raise their priority at the start and drop it around the last export.
-bool export_priority_required(const IsaTarget& target);
+[[nodiscard]] bool export_priority_required(const IsaTarget& target);
 // s_setprio 2, at the start of the program.
 void emit_export_priority_prologue(AmdIsaAssembler& code);
 // After the last export: s_setprio 0, s_waitcnt expcnt(0), two s_nop, s_setprio 2.

@@ -36,7 +36,7 @@
 namespace hardware::intel_display_skl {
 
 // The mailbox's error codes (MAILBOX [7:0] after completion, version 7+ encoding), plus the driver's own outcomes.
-enum class PcodeStatus : uint8_t {
+enum class [[nodiscard]] PcodeStatus : uint8_t {
   Ok,
   Busy,                 // READY was set before the request: someone else's transaction is running (step 1)
   TimedOut,             // READY did not clear in time (step 4)

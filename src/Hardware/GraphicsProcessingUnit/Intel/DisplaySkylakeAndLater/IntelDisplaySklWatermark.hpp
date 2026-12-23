@@ -40,7 +40,7 @@
 
 namespace hardware::intel_display_skl {
 
-enum class WmStatus : uint8_t {
+enum class [[nodiscard]] WmStatus : uint8_t {
   Ok,
   InvalidPlane,      // a plane's parameters cannot be computed (zero rate or width, an 8-byte format rotated by 90/270, ...)
   VblankTooShort,    // not even level 0 fits into the vblank with the pipe's prefill (12.9.3 "vblank check")

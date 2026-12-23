@@ -54,7 +54,7 @@ class AmdCoreSoftIhRing {
   static constexpr uint32_t kEntries = kIhSoftRingBytes / kIvBytes;   // 512
   // False when full (the entry is not stored).
   [[nodiscard]] bool push(const IvEntry& iv);
-  Optional<IvEntry> pop();
+  [[nodiscard]] Optional<IvEntry> pop();
   uint32_t size() const;
 
  private:
@@ -236,7 +236,7 @@ class ISvmPlatform {
 };
 
 // Step 5: where the page should live, or absent when the access is refused.
-Optional<uint32_t> svm_best_location(const SvmRangeInfo& range, uint32_t gpu, bool apu_prefers_gtt, ISvmPlatform& platform);
+[[nodiscard]] Optional<uint32_t> svm_best_location(const SvmRangeInfo& range, uint32_t gpu, bool apu_prefers_gtt, ISvmPlatform& platform);
 // Step 6: the aligned block around `page` (2^granularity pages), clipped to the range.
 void svm_fault_block(const SvmRangeInfo& range, uint64_t page, uint64_t* first, uint64_t* last);
 

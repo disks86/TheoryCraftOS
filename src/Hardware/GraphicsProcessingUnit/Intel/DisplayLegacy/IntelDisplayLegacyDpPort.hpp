@@ -183,7 +183,7 @@ class IntelDisplayLegacyDpPort final : public IDpSource {
   // panel off.
   [[nodiscard]] DisplayStatus disable(IDpcdAux* aux, const DpPanel& panel, bool* sink_powered_down = nullptr);
   // Post-disable: DP_PORT_EN cleared, the Ibex Peak pipe B workaround, the panel power-down delay (eDP), port A's eDP PLL off,
-  // Cherryview's data lane reset asserted.
+  // Cherryview's data lane reset asserted, Valleyview's PHY lanes back in reset (PCS_DW0, PCS_DW1).
   [[nodiscard]] DisplayStatus post_disable(const DpPanel& panel);
 
   // IDpSource, called by DpLinkTrainer::train.

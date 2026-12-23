@@ -41,6 +41,7 @@ enum class DisplayStatus : uint8_t {
   Refused,           // the document forbids the operation on this platform (the i830 pipes and PLLs stay on)
   DeviceGone,        // the device read all-ones
   LinkFailed,        // an AUX (DPCD) access to the sink failed
+  NotAvailable,      // a provider outside the display engine that the step needs (SoC I2C, PMIC, GPIO community, PWM) was not given
 };
 
 [[nodiscard]] constexpr const char* display_status_name(DisplayStatus status) {
@@ -55,6 +56,7 @@ enum class DisplayStatus : uint8_t {
     case DisplayStatus::Refused: return "refused";
     case DisplayStatus::DeviceGone: return "device gone";
     case DisplayStatus::LinkFailed: return "link failed";
+    case DisplayStatus::NotAvailable: return "not available";
   }
   return "unknown";
 }

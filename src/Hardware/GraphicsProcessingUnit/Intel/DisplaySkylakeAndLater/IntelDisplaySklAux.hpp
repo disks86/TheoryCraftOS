@@ -40,7 +40,7 @@
 
 namespace hardware::intel_display_skl {
 
-enum class AuxStatus : uint8_t {
+enum class [[nodiscard]] AuxStatus : uint8_t {
   Ok,
   NoChannel,          // the channel does not exist on this version
   PowerFailed,        // the hooks could not power the channel (step 1)

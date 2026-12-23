@@ -39,7 +39,6 @@
 
 using namespace hardware::amd_core;
 using namespace hardware::amd_core::userq;
-using hardware::driver::FenceStatus;
 using amdcoretest::FakeAmdCoreMes;
 
 static int g_failed = 0;
@@ -72,6 +71,15 @@ struct Platform final : IUserqPlatform {
     if (it == user.end() || it->second.size() < out.size()) return false;
     for (size_t i = 0; i < out.size(); ++i) out[i] = it->second[i];
     return true;
+  }
+  int read_wptr(uint64_t wptr_va, uint64_t* value) override {
+    if (wptr_read_error != 0) return wptr_read_error;
+    auto it = user.find(wptr_va);
+    if (it == user.end() || it->second.size() < 8) return -22;   // no buffer mapped there
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= uint64_t{it->second[i]} << (8 * i);
+    *value = v;
+    return 0;
   }
   bool pin_doorbell(uint32_t handle, uint64_t* bytes, uint32_t* first) override {
     if (handle != kDoorbellHandle) return false;
@@ -124,7 +132,7 @@ struct Platform final : IUserqPlatform {
   uint32_t mqd_sizes[3] = {2048, 2048, 1024};
   std::map<uint64_t, std::vector<uint8_t>> user;
   uint64_t doorbell_bytes = 4096;
-  int pins = 0, resets = 0, gtt_calls = 0, fail_gtt_at = 0, wptr_error = 0, mqd_error = 0;
+  int pins = 0, resets = 0, gtt_calls = 0, fail_gtt_at = 0, wptr_error = 0, mqd_error = 0, wptr_read_error = 0;
   std::string fail;
   uint64_t next_gtt = 0x4000'0000, next_wptr = 0;
   std::map<uint64_t, std::unique_ptr<std::vector<uint8_t>>> gtt;
@@ -144,6 +152,7 @@ struct Mes final : IUserqMes {
     last_remove_type = type;
     last_ci = ci;
     last_gi = gi;
+    if (remove_fail_at >= 0 && removed.size() == static_cast<size_t>(remove_fail_at) + 1) return kEtimedout;
     return remove_error;
   }
   bool context_indices() const override { return indices; }
@@ -153,6 +162,7 @@ struct Mes final : IUserqMes {
   bool last_ci = false, indices = false;
   uint32_t last_gi = 0;
   int add_error = 0, remove_error = 0;
+  int remove_fail_at = -1;   // the removal with this index (0-based, over the whole run) fails with ETIMEDOUT
 };
 
 struct Rig {
@@ -465,27 +475,31 @@ void test_fences_and_watchdog() {
   const AmdCoreUserqQueue* q = r.manager->queue(id);
   const uint32_t doorbell = q->doorbell_index();
   const uint32_t slot = q->fence_slot().index;
-  // USERQ_SIGNAL: the write pointer from the write-pointer page.
-  uint64_t fence = 0, target = 0;
-  CHECK(r.manager->signal(id, &fence, &target) == kEfault);   // the page cannot be read yet
+  const AmdUserqSlotRef slot_ref = q->fence_slot_ref();
+  CHECK(slot_ref && slot_ref->va() == q->fence_slot().va && slot_ref->context() != 0);
+  // USERQ_SIGNAL: the write pointer read through the VM.
+  AmdFenceRef f1, f2, f3, f4;
+  uint64_t target = 0;
+  CHECK(r.manager->signal(id, &f1, &target) == kEinval && !f1);   // nothing mapped at the write pointer yet
+  r.platform.wptr_read_error = -14;
+  CHECK(r.manager->signal(id, &f1, &target) == -14);
+  r.platform.wptr_read_error = 0;
+  CHECK(!r.manager->last_fence(id));
   r.platform.write_user64(0x30'0008, 100);
-  CHECK(r.manager->signal(id, &fence, &target) == 0 && fence == 1 && target == 100);
+  CHECK(r.manager->signal(id, &f1, &target) == 0 && f1 && target == 100);
   r.platform.write_user64(0x30'0008, 260);
-  CHECK(r.manager->signal(id, &fence, &target) == 0 && fence == 2 && target == 260);
-  CHECK(r.manager->signal(9, &fence, &target) == kEnoent);
+  CHECK(r.manager->signal(id, &f2, &target) == 0 && f2 && target == 260 && f2.get() != f1.get());
+  CHECK(r.manager->signal(9, &f3, &target) == kEnoent && !f3);
   CHECK(q->watchdog().armed() && q->watchdog().highest_target() == 260);
-  // USERQ_WAIT's pair.
-  uint64_t va = 0, value = 0;
-  CHECK(r.manager->wait_info(id, 2, &va, &value) == 0 && va == q->fence_slot().va && value == 260);
-  CHECK(r.manager->wait_info(id, 3, &va, &value) == kEinval && r.manager->wait_info(id, 0, &va, &value) == kEinval);
-  CHECK(r.manager->wait_info(5, 1, &va, &value) == kEnoent);
-  hardware::driver::FenceTimeline* t = r.manager->fences(id);
-  CHECK(t != nullptr && !t->finished(1) && r.manager->fences(5) == nullptr);
+  CHECK(r.manager->last_fence(id).get() == f2.get() && !r.manager->last_fence(9));
+  // Each fence carries the queue's slot and its value (what USERQ_WAIT hands out).
+  CHECK(f1->user_queue_slot().get() == slot_ref.get() && f1->user_queue_value() == 100);
+  CHECK(f2->user_queue_slot().get() == slot_ref.get() && f2->user_queue_value() == 260);
+  CHECK(!f1->signaled() && !f2->signaled());
   // The CP reaches 150: fence 1 signals on the end-of-pipe interrupt.
   r.seq_memory[slot] = 150;
-  CHECK(r.device->on_end_of_pipe(doorbell) == 1 && t->wait(1, 0) == FenceStatus::Done && !t->finished(2));
+  CHECK(r.device->on_end_of_pipe(doorbell) == 1 && f1->signaled() && f1->error() == 0 && !f2->signaled());
   CHECK(r.device->on_end_of_pipe(doorbell + 2) == 0);   // another doorbell
-  CHECK(r.manager->wait_info(id, 1, &va, &value) == 0 && value == 150);   // signalled: the slot's value
   // No progress for the compute time-out (5 ms): the watchdog names the queue.
   uint32_t hung[4] = {};
   CHECK(r.device->expired(ArrayView<uint32_t>(hung, 4)) == 0);
@@ -493,20 +507,26 @@ void test_fences_and_watchdog() {
   CHECK(r.device->expired(ArrayView<uint32_t>(hung, 4)) == 1 && hung[0] == q->global_id());
   // Progress without an interrupt counts too.
   r.seq_memory[slot] = 260;
-  CHECK(r.device->expired(ArrayView<uint32_t>(hung, 4)) == 0 && t->finished(2) && !q->watchdog().armed());
+  CHECK(r.device->expired(ArrayView<uint32_t>(hung, 4)) == 0 && f2->signaled() && !q->watchdog().armed());
   // A reset interrupt arms it again.
   CHECK(r.device->on_reset_interrupt(doorbell) && q->watchdog().armed() && !r.device->on_reset_interrupt(1));
   r.time.advance(5000);
   CHECK(r.device->expired(ArrayView<uint32_t>(hung, 4)) == 1);
   // A fence already reached when it is made signals at once.
-  CHECK(r.manager->signal(id, &fence, &target) == 0 && fence == 3 && t->finished(3));
+  CHECK(r.manager->signal(id, &f3, &target) == 0 && f3->signaled());
 
-  // FREE waits for the last fence up to the time-out, then fails the rest.
+  // FREE waits for the last fence up to the time-out, then fails the rest with ECANCELED.
   r.platform.write_user64(0x30'0008, 1000);
-  CHECK(r.manager->signal(id, &fence, &target) == 0 && fence == 4);
+  CHECK(r.manager->signal(id, &f4, &target) == 0 && !f4->signaled());
   const uint64_t before = r.time.total_delay_us();
   CHECK(r.manager->free(id) == 0);
-  CHECK(r.time.total_delay_us() - before == 5000 && t->wait(4, 0) == FenceStatus::Failed);
+  CHECK(r.time.total_delay_us() - before == 5000 && f4->signaled() && f4->error() == kEcanceled);
+  // The fences still name the slot: it stays taken until the last of them is gone.
+  CHECK(r.seq->used() == 1);
+  f1 = f2 = f3 = nullptr;
+  CHECK(r.seq->used() == 1);
+  f4 = nullptr;
+  CHECK(r.seq->used() == 1);   // (slot_ref above)
 }
 
 void test_free_wait_succeeds() {
@@ -514,10 +534,55 @@ void test_free_wait_succeeds() {
   uint32_t id = 0;
   CHECK(r.manager->create(r.compute(), false, &id) == 0);
   r.platform.write_user64(0x30'0008, 64);
-  uint64_t fence = 0, target = 0;
-  CHECK(r.manager->signal(id, &fence, &target) == 0);
-  r.seq_memory[r.manager->queue(id)->fence_slot().index] = 64;
-  CHECK(r.manager->free(id) == 0 && r.time.total_delay_us() == 0 && r.all_released());
+  {
+    AmdFenceRef fence;
+    uint64_t target = 0;
+    CHECK(r.manager->signal(id, &fence, &target) == 0);
+    r.seq_memory[r.manager->queue(id)->fence_slot().index] = 64;
+    CHECK(r.manager->free(id) == 0 && r.time.total_delay_us() == 0 && fence->signaled() && fence->error() == 0);
+  }
+  CHECK(r.all_released());
+}
+
+// Slots held for USERQ_WAIT: kept until a later fence of the waiting queue has signalled, or the queue is freed; the slot of a freed
+// queue is not reused while a waiter holds it.
+void test_held_slots() {
+  Rig r;
+  uint32_t a = 0, b = 0;
+  CHECK(r.manager->create(r.compute(2), false, &a) == 0 && r.manager->create(r.compute(4), false, &b) == 0);
+  const uint32_t slot_a = r.manager->queue(a)->fence_slot().index;
+  const uint32_t slot_b = r.manager->queue(b)->fence_slot().index;
+  r.platform.write_user64(0x30'0008, 40);
+  AmdFenceRef fa;
+  uint64_t target = 0;
+  CHECK(r.manager->signal(a, &fa, &target) == 0);
+  // B waits for A's fence: B holds A's slot (once, however often it is given), unknown queues are EINVAL.
+  {
+    const AmdUserqSlotRef slots[3] = {fa->user_queue_slot(), fa->user_queue_slot(), nullptr};
+    CHECK(r.manager->hold(b, ArrayView<const AmdUserqSlotRef>(slots, 3)) == 0 && r.manager->held(b) == 1);
+    CHECK(r.manager->hold(77, ArrayView<const AmdUserqSlotRef>(slots, 1)) == kEinval && r.manager->held(77) == 0);
+  }
+  CHECK(r.manager->exists(b) && !r.manager->exists(77) && !r.manager->exists(0));
+  // A is freed (its fence failed), and the test lets go of the fence: B still holds the slot, so it is not handed out again.
+  CHECK(r.manager->free(a) == 0 && fa->error() == kEcanceled);
+  fa = nullptr;
+  CHECK(r.seq->used() == 2);
+  uint32_t c = 0;
+  CHECK(r.manager->create(r.compute(6), false, &c) == 0 && r.manager->queue(c)->fence_slot().index != slot_a);
+  // B signals at 90; the held slot goes once B's slot reaches 90 (B is past its wait then), not before.
+  r.platform.write_user64(0x30'0008, 90);
+  AmdFenceRef fb;
+  CHECK(r.manager->signal(b, &fb, &target) == 0 && r.manager->held(b) == 1);
+  r.seq_memory[slot_b] = 89;
+  CHECK(r.device->on_end_of_pipe(r.manager->queue(b)->doorbell_index()) == 0 && r.manager->held(b) == 1);
+  r.seq_memory[slot_b] = 90;
+  CHECK(r.device->on_end_of_pipe(r.manager->queue(b)->doorbell_index()) == 1 && r.manager->held(b) == 0);
+  CHECK(r.seq->used() == 2);   // A's slot went back with B's hold on it
+  fb = nullptr;
+  // A slot held after the last signal stays until the queue is freed.
+  const AmdUserqSlotRef c_slot[1] = {r.manager->queue(c)->fence_slot_ref()};
+  CHECK(r.manager->hold(b, ArrayView<const AmdUserqSlotRef>(c_slot, 1)) == 0 && r.manager->held(b) == 1);
+  CHECK(r.manager->free(b) == 0 && r.manager->free(c) == 0 && r.seq->used() == 1);   // c_slot still names C's slot
 }
 
 // --- AmdCoreMesUserq against the MES model --------------------------------------------------------------------------------------------
@@ -580,6 +645,47 @@ void test_mes_adapter() {
 
 }  // namespace
 
+// The queues come off the MES while the process's memory is evicted, and go back afterwards with the same ADD_QUEUE request.
+void test_suspend_resume() {
+  Rig r;
+  uint32_t a = 0, b = 0, c = 0;
+  CHECK(r.manager->create(r.compute(2), false, &a) == 0 && r.manager->create(r.compute(3), false, &b) == 0);
+  CHECK(r.mes.added.size() == 2 && !r.manager->suspended());
+  CHECK(r.manager->suspend() == 0 && r.manager->suspended() && r.mes.removed.size() == 2);
+  CHECK(r.manager->suspend() == 0 && r.mes.removed.size() == 2);   // nested: nothing more to take off
+  // A queue created while suspended is not added until the resume.
+  CHECK(r.manager->create(r.compute(4), false, &c) == 0 && r.mes.added.size() == 2);
+  r.manager->resume();
+  CHECK(r.manager->suspended() && r.mes.added.size() == 2);       // still one suspension left
+  r.manager->resume();
+  CHECK(!r.manager->suspended() && r.mes.added.size() == 5);
+  // The same requests as the first ADD_QUEUEs (the doorbells and MQDs of the queues).
+  std::set<uint32_t> doorbells;
+  for (size_t i = 2; i < 5; ++i) doorbells.insert(r.mes.added[i].doorbell_offset);
+  CHECK(doorbells.size() == 3 && doorbells.count(r.mes.added[0].doorbell_offset) && doorbells.count(r.mes.added[1].doorbell_offset));
+  CHECK(r.mes.added[2].mqd_address == r.mes.added[0].mqd_address || r.mes.added[2].mqd_address == r.mes.added[1].mqd_address);
+  r.manager->resume();   // unbalanced: nothing happens
+  CHECK(r.mes.added.size() == 5 && r.platform.resets == 0);
+  // A removal the MES refuses: the queues already taken off go back, the error is returned and a reset asked for.
+  r.mes.remove_fail_at = static_cast<int>(r.mes.removed.size()) + 1;   // the second of this call
+  CHECK(r.manager->suspend() == kEtimedout && !r.manager->suspended());
+  CHECK(r.mes.added.size() == 6 && r.platform.resets == 1);
+  r.mes.remove_fail_at = -1;
+  // A queue that cannot be added again asks for a reset and stays off (its free does not remove it again).
+  CHECK(r.manager->suspend() == 0);
+  const size_t removed = r.mes.removed.size();
+  r.mes.add_error = kEtimedout;
+  r.manager->resume();
+  CHECK(r.platform.resets >= 2);
+  r.mes.add_error = 0;
+  // Freed while suspended: no removal (the queue is off already), everything released.
+  CHECK(r.manager->suspend() == 0);
+  const size_t before = r.mes.removed.size();
+  CHECK(r.manager->free(a) == 0 && r.manager->free(b) == 0 && r.manager->free(c) == 0 && r.mes.removed.size() == before);
+  r.manager->resume();
+  CHECK(r.all_released() && removed <= r.mes.removed.size());
+}
+
 int main() {
   test_seq64();
   test_create_compute();
@@ -588,7 +694,9 @@ int main() {
   test_context_indices_and_remove_failure();
   test_fences_and_watchdog();
   test_free_wait_succeeds();
+  test_held_slots();
   test_mes_adapter();
+  test_suspend_resume();
   if (g_failed) {
     printf("AmdCoreUserqManagerTest: %d failed\n", g_failed);
     return 1;

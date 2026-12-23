@@ -128,9 +128,9 @@ class AmdCoreKfdTopology {
   uint32_t generation() const;
   uint32_t node_count() const;
   // The gpu_id of node `index` (0 for a CPU node); empty past the end.
-  Optional<uint32_t> node_gpu_id(uint32_t index) const;
+  [[nodiscard]] Optional<uint32_t> node_gpu_id(uint32_t index) const;
   // The node index of a GPU; empty when unknown.
-  Optional<uint32_t> node_of(uint32_t gpu_id) const;
+  [[nodiscard]] Optional<uint32_t> node_of(uint32_t gpu_id) const;
 
  private:
   mutable kernel::Mutex lock_;

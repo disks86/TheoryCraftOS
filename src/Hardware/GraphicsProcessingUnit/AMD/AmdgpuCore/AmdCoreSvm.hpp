@@ -129,7 +129,7 @@ class AmdCoreSvmRanges {
   void set_skip_recovery(uint64_t range_id, bool skip);
 
   uint64_t count() const;
-  Optional<SvmRange> range_at(uint64_t page) const;
+  [[nodiscard]] Optional<SvmRange> range_at(uint64_t page) const;
 
  private:
   int gpu_index(uint32_t gpu_id) const;

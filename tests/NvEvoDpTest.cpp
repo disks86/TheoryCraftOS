@@ -514,6 +514,8 @@ void train_failures() {
     rig.sink.fail_write_at_ = 0xffffffffu;
     rig.sink.fail_read_at_ = 0x202;
     CHECK(rig.trainer.train(caps, rig.request(dp_bw::kHbr2, 4), r) == NvEvoStatus::BusError);
+    // A status read failing mid clock recovery leaves no training pattern on the SOR or in the sink's TRAINING_PATTERN_SET.
+    CHECK(rig.bar.peek(0x61c110) == 0x10101010u && !rig.sink.writes_to(0x102).empty() && rig.sink.writes_to(0x102).back() == Bytes::value_type{0x00});
     rig.sink.fail_read_at_ = 0xffffffffu;
     rig.bios.fail_script_ = NvEvoDpScript::AfterTraining;
     rig.bios.dp_script_status_ = NvEvoStatus::Timeout;

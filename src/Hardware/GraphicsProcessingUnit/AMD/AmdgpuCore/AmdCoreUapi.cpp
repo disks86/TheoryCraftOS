@@ -176,4 +176,17 @@ int read_mmr_run(const ReadMmrRequest& request, IReadMmrSource& source, uint32_t
   return 0;
 }
 
+uint32_t cs_entities_per_ip(uint32_t hw_ip) {
+  constexpr uint32_t kSlots[uapi::drm::kAmdgpuHwIpNum] = {1, 4, 2, 1, 1, 1, 1, 1, 1, 1};
+  return hw_ip < uapi::drm::kAmdgpuHwIpNum ? kSlots[hw_ip] : 0;
+}
+
+uint32_t cs_max_ibs(uint32_t hw_ip) {
+  // (by the IP type's number, which the kernel takes as its ring type: the two enumerations agree)
+  if (hw_ip == uapi::drm::kAmdgpuHwIpGfx) return 192;
+  if (hw_ip == uapi::drm::kAmdgpuHwIpCompute) return 125;
+  if (hw_ip == uapi::drm::kAmdgpuHwIpVcnJpeg) return 16;
+  return 49;
+}
+
 }  // namespace hardware::amd_core

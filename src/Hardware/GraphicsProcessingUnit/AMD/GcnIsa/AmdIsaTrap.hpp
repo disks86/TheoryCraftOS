@@ -73,7 +73,7 @@ struct CwsrTrapArea {
   uint64_t tba = 0, tma = 0, size = 0;
 };
 // Empty for a page size that is not a power of two of at least 4096, a base not aligned to it, or an area that passes 2^48.
-Optional<CwsrTrapArea> cwsr_trap_area(uint64_t base, uint64_t page_size);
+[[nodiscard]] Optional<CwsrTrapArea> cwsr_trap_area(uint64_t base, uint64_t page_size);
 
 // Reads TMA into the SGPR pair s[sdst], s[sdst + 1]:
 //   GFX6 to GFX8   s_mov_b64 s[sdst:sdst+1], tma               (TMA is an SGPR-visible operand, 110/111)
@@ -93,7 +93,7 @@ struct TrapEntry {
   uint64_t faulting_pc = 0;   // PC - pc_rewind * 4 (48-bit wrap)
 };
 // Empty on GFX12.5 and GFX13 (the document gives the layout for GFX6 to GFX11.x and GFX12 only).
-Optional<TrapEntry> decode_trap_entry(const IsaTarget& target, uint32_t ttmp0, uint32_t ttmp1);
+[[nodiscard]] Optional<TrapEntry> decode_trap_entry(const IsaTarget& target, uint32_t ttmp0, uint32_t ttmp1);
 
 // ---------------------------------------------------------------- 8.3 RADV's debug trap handler dump
 
@@ -131,19 +131,19 @@ inline constexpr uint32_t kBytes = kLds + kLdsDwords * 4;               // the w
 class TrapDumpView {
  public:
   // `tma_area` starts at TMA. Empty when it is shorter than 16 + trap_dump::kBytes or the level has no handler layout.
-  static Optional<TrapDumpView> parse(const IsaTarget& target, ConstByteView tma_area);
+  [[nodiscard]] static Optional<TrapDumpView> parse(const IsaTarget& target, ConstByteView tma_area);
 
   uint32_t descriptor_word(uint32_t i) const;   // the dump's buffer descriptor at TMA + 0 (i < 4; 0 otherwise)
   uint32_t ttmp0() const { return dword(trap_dump::kTtmp0); }
   uint32_t ttmp1() const { return dword(trap_dump::kTtmp1); }
   // The register's dword; empty when the level's order has no such register.
-  Optional<uint32_t> hw_register(TrapDumpReg reg) const;
+  [[nodiscard]] Optional<uint32_t> hw_register(TrapDumpReg reg) const;
   uint32_t m0() const { return dword(trap_dump::kM0); }
   uint64_t exec() const { return dword(trap_dump::kExecLo) | static_cast<uint64_t>(dword(trap_dump::kExecHi)) << 32; }
-  Optional<uint32_t> sgpr(uint32_t index) const;
-  Optional<uint32_t> vgpr(uint32_t index, uint32_t lane) const;
-  Optional<uint32_t> saved_vgpr(uint32_t index, uint32_t lane) const;   // the handler's two temporaries (index 0, 1)
-  Optional<uint32_t> lds_dword(uint32_t index) const;
+  [[nodiscard]] Optional<uint32_t> sgpr(uint32_t index) const;
+  [[nodiscard]] Optional<uint32_t> vgpr(uint32_t index, uint32_t lane) const;
+  [[nodiscard]] Optional<uint32_t> saved_vgpr(uint32_t index, uint32_t lane) const;   // the handler's two temporaries (index 0, 1)
+  [[nodiscard]] Optional<uint32_t> lds_dword(uint32_t index) const;
   // TTMP0/TTMP1 decoded (8.2).
   Optional<TrapEntry> entry() const { return decode_trap_entry(target_, ttmp0(), ttmp1()); }
 

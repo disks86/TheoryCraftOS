@@ -37,7 +37,7 @@
 
 namespace hardware::intel_display_skl {
 
-enum class MemoryStatus : uint8_t {
+enum class [[nodiscard]] MemoryStatus : uint8_t {
   Ok,
   NotSupported,        // the part has no such information (DG2's DRAM, QGV points below version 11)
   PcodeFailed,         // a pcode read failed; pcode_status() says how

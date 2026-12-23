@@ -123,7 +123,7 @@ struct ColorPlan {
 inline constexpr uint32_t kMultiSegmentPoints = 8 * 128 * 256 + 1;
 inline constexpr uint32_t kLut3dEntries = 17 * 17 * 17;
 
-enum class ColorStatus : uint8_t { Ok, BadSize, NoSuchUnit, Busy };
+enum class [[nodiscard]] ColorStatus : uint8_t { Ok, BadSize, NoSuchUnit, Busy };
 
 class IntelDisplaySklColor {
  public:

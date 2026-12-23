@@ -21,6 +21,7 @@
 // Ampere, Hopper and Blackwell A and B. Expected words are worked out by hand from the tables; every refusal path is tried.
 #include <stdio.h>
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.hpp"
+#include "FakeNvIsaDecodeCheck.hpp"
 
 using namespace hardware::nv_isa;
 
@@ -64,6 +65,8 @@ static InstructionBits ok(const Generation& g, const Op& op, int line) {
     printf("FAILED line %d: control fields written\n", line);
     ++g_failed;
   }
+  // Every encoded instruction must decode by the document's tables alone (NvIsaDecoder), with no bit outside them.
+  if (status == Sm70Status::Ok && !nvisa_test::decodes_cleanly(g, out, line)) ++g_failed;
   return out;
 }
 #define OK(g, op) ok(g, op, __LINE__)

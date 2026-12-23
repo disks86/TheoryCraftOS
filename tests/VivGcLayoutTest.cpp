@@ -373,6 +373,22 @@ void test_caps_from_identity() {
   id.pixel_pipes = 0;
   caps = layout_caps(id);
   CHECK(!caps.fast_clear && caps.pixel_pipes == 1);
+  // A core in the vendor database: the 3D view's facts win over the registers (GC2000: two pixel pipes the registers do not report).
+  const VendorDatabaseEntry entry{};
+  id.view.vendor_entry = &entry;
+  id.view.pixel_pipes = 2;
+  id.view.features = MesaFeatureSet{};
+  id.view.features.set(MesaFeature::SuperTiled);
+  id.view.features.set(MesaFeature::SingleBuffer);
+  id.view.features.set(MesaFeature::FastClear);
+  id.pixel_pipes = 1;
+  id.fast_clear_disabled_by_window = false;
+  caps = layout_caps(id);
+  CHECK(caps.pixel_pipes == 2 && caps.single_buffer && caps.super_tiled && caps.fast_clear && !caps.blt && !caps.texture_halign);
+  id.view.pixel_pipes = 0;
+  id.view.features = MesaFeatureSet{};
+  caps = layout_caps(id);
+  CHECK(caps.pixel_pipes == 1 && !caps.single_buffer && !caps.super_tiled && !caps.fast_clear);
   for (const LayoutStatus s : {LayoutStatus::Done, LayoutStatus::BadSize, LayoutStatus::BadFormat, LayoutStatus::BadSamples,
                                LayoutStatus::BadLevels, LayoutStatus::BadTiling, LayoutStatus::TooLarge})
     CHECK(layout_status_name(s)[0] != 0);

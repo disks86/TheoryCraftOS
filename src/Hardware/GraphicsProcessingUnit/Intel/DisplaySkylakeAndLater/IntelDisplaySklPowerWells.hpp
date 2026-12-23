@@ -48,7 +48,7 @@
 
 namespace hardware::intel_display_skl {
 
-enum class PowerWellStatus : uint8_t {
+enum class [[nodiscard]] PowerWellStatus : uint8_t {
   Ok,
   Timeout,             // the state bit (or status, or fuse distribution) did not follow in time
   FuseTimeout,         // a power gate's fuse distribution did not finish

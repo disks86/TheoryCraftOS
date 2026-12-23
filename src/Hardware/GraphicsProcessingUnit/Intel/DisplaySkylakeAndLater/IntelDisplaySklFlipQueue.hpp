@@ -89,7 +89,7 @@ struct FlipQueueEntry {
   bool need_push = false, block_push = false;   // version 30+
 };
 
-enum class FlipQueueStatus : uint8_t { Ok, Unsupported, NotEnabled, BadTiming, Full, BadEntry, PreemptTimeout, NoDmc, DeviceNotAnswering };
+enum class [[nodiscard]] FlipQueueStatus : uint8_t { Ok, Unsupported, NotEnabled, BadTiming, Full, BadEntry, PreemptTimeout, NoDmc, DeviceNotAnswering };
 const char* flip_queue_status_name(FlipQueueStatus status);
 
 struct FlipQueueInterrupt {

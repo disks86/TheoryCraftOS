@@ -34,12 +34,12 @@ namespace hardware::amd_isa {
 uint32_t scratch_wave_granule(const IsaTarget& target);
 
 // Bytes of scratch one wave needs for `per_lane_bytes` per lane (64 or 32 lanes). Empty on overflow of 32 bits.
-Optional<uint32_t> scratch_bytes_per_wave(uint32_t per_lane_bytes, bool wave32);
+[[nodiscard]] Optional<uint32_t> scratch_bytes_per_wave(uint32_t per_lane_bytes, bool wave32);
 
 // WAVESIZE for a per-wave size: the size in granules, rounded up, then ORed with 1 so the count is odd (6.5: spreads waves over the
 // memory channels). 0 stays 0. Empty when the count does not fit the level's WAVESIZE field (13 bits to GFX10.3, 15 on GFX11/11.5, 18
 // on GFX12 and GFX12.5 compute) or the level has no layout.
-Optional<uint32_t> tmpring_wavesize(const IsaTarget& target, uint32_t bytes_per_wave);
+[[nodiscard]] Optional<uint32_t> tmpring_wavesize(const IsaTarget& target, uint32_t bytes_per_wave);
 
 // The shader-array topology the scratch ring is sized from.
 struct ScratchTopology {
@@ -49,11 +49,11 @@ struct ScratchTopology {
 };
 // WAVES for the ring: max(32 * CUs per SA * SAs per SE * SEs, 32), divided by the number of shader engines on GFX11+ (where WAVES
 // counts per engine). Empty for a zero count or a result above the 12-bit field.
-Optional<uint32_t> scratch_ring_waves(const IsaTarget& target, const ScratchTopology& topology);
+[[nodiscard]] Optional<uint32_t> scratch_ring_waves(const IsaTarget& target, const ScratchTopology& topology);
 
 // The ring's total size in bytes for `waves` (as WAVES counts them) of `bytes_per_wave`, the way the driver allocates the buffer: the
 // WAVESIZE granules times the granule, times the waves, times the engines on GFX11+. Empty on overflow.
-Optional<uint64_t> scratch_ring_bytes(const IsaTarget& target, uint32_t waves, uint32_t wavesize_field, uint32_t ses);
+[[nodiscard]] Optional<uint64_t> scratch_ring_bytes(const IsaTarget& target, uint32_t waves, uint32_t wavesize_field, uint32_t ses);
 
 // SPI_TMPRING_SIZE (graphics, 0x286E8) or COMPUTE_TMPRING_SIZE (0xB860) for `waves` and `bytes_per_wave`.
 [[nodiscard]] ProgramStatus build_tmpring_size(const IsaTarget& target, bool compute, uint32_t waves, uint32_t bytes_per_wave, RegWrite* out,
@@ -61,7 +61,7 @@ Optional<uint64_t> scratch_ring_bytes(const IsaTarget& target, uint32_t waves, u
 
 // A TMPRING_SIZE value may only grow while waves use the ring (11.4): true when `next` keeps WAVESIZE and WAVES at least as large as
 // `current`, so it can be written without draining the GPU. Empty when the level has no layout.
-Optional<bool> tmpring_can_update_in_place(const IsaTarget& target, bool compute, uint32_t current, uint32_t next);
+[[nodiscard]] Optional<bool> tmpring_can_update_in_place(const IsaTarget& target, bool compute, uint32_t current, uint32_t next);
 
 // The scratch base registers of GFX11+ (6.5): graphics writes the two registers after SPI_TMPRING_SIZE (0x286EC, 0x286F0), compute
 // COMPUTE_DISPATCH_SCRATCH_BASE_LO/HI (0xB840, 0xB844), with address >> 8 and address >> 40.
@@ -88,13 +88,13 @@ const char* flat_scratch_kind_name(FlatScratchKind kind);
 
 // The first SGPR of the flat-scratch-init pair of the offset kind: n - 4 on GFX7, n - 6 on GFX8, for an allocation of n SGPRs. Empty for
 // the other kinds and for an allocation too small to hold the pair.
-Optional<uint32_t> flat_scratch_init_sgpr(const IsaTarget& target, uint32_t allocated_sgprs);
+[[nodiscard]] Optional<uint32_t> flat_scratch_init_sgpr(const IsaTarget& target, uint32_t allocated_sgprs);
 
 // The values of the offset kind: hi = offset >> 8 (the offset must be a multiple of 256 and below 2^40), lo = the per-lane size.
 struct FlatScratchValues {
   uint32_t lo = 0, hi = 0;
 };
-Optional<FlatScratchValues> flat_scratch_offset_values(uint64_t offset_from_aperture, uint32_t per_lane_bytes);
+[[nodiscard]] Optional<FlatScratchValues> flat_scratch_offset_values(uint64_t offset_from_aperture, uint32_t per_lane_bytes);
 
 // The SGPRs the prologue reads.
 struct FlatScratchInitRegs {

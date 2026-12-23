@@ -52,8 +52,17 @@ mode) so the first commit starts no supervisor; for that the armed head and OR w
 (`NvEvoDisplayDevice`: W4, a `FramebufferGpu` and `IMonitorSource`): connectors from the DCB (or RM's displays), EDID over the DDC pins
 or I2C over AUX (`NvEvoDdcEdidSource`), the takeover commit, modes as scaler sizes of the lit raster, layouts, refresh; and the GSP-RM
 boundary (`NvEvoGsp`: W5): the RM bring-up order of GspRm.md 12.2, the channel push-buffer and object parameters of both RM versions,
-user channel IDs and areas, the PUT kept over a free, the display RAMHT with NVIDIA's hash, and RM's displays as outputs and EDIDs. A
-full modeset (an output the VBIOS left dark, a new raster) is W6. See the checklist for what is open. A review pass made a channel start that times out undo itself (CTRL enable bits and the channel's exception interrupt) and a failed RM bring-up free the display common object and drop the displays it had listed.
+user channel IDs and areas, the PUT kept over a free, the display RAMHT with NVIDIA's hash, and RM's displays as outputs and EDIDs. The
+next pass added full mode sets (W6, `NvEvoModeset`, `NvEvoRmOutput`): the EDID's detailed timings and the ELD, the attach and detach
+core methods, an output engine interface with the host's engine (OR choice and GM200 routing, OR power, panel power, DP training with
+the SST values, HDMI with infoframes and scrambling, HDA audio, backlight, and its release) and RM's (DFP_ASSIGN_SOR, AUX and DP_CTRL
+with the LTTPR walk, DP_CONFIG_STREAM, HDMI and audio controls), and the display device driving them: an output the VBIOS left dark
+lit on a free head, a raster or refresh changed to another EDID timing, a head turned off when a layout leaves it out, each as a
+detach commit and an attach commit whose supervisor stages run from the polled interrupt work while the commit waits. See the
+checklist for what is open. A review pass made a channel start that times out undo itself (CTRL enable bits and the channel's exception interrupt) and a failed RM bring-up free the display common object and drop the displays it had listed. A second review pass made the GA102+ SOR clock write div2 = 1
+for a dual link as well as for high-speed TMDS (12.6.2; it was written for high speed only), and made a DP training that fails on an
+AUX or register error mid-hop take the training pattern off the SOR and the hop before it returns (it left TPS1 to TPS4 with scrambling
+disabled on the link); NvEvoOutputTest and NvEvoDpTest check both.
 
 ## Checklist
 
@@ -264,12 +273,19 @@ Derived from section 18 of the document and from every other section, in bring-u
 - [x] W5 the GSP-RM boundary (3.3; GspRm.md 12): every register-level part answers GspOwned (earlier passes), the host sees vblank only
   (NvEvoInterrupt), and `NvEvoGsp` does what stays the host's: the RM bring-up order, channels through RM, the display RAMHT, the
   displays as outputs and EDIDs for the display device (`INvEvoRmDisplay` is the family unit's, encoded with the GspRm unit)
-- [ ] W6 a full modeset from the display device: light an output the VBIOS left dark and change a head's raster or refresh (the core
-  methods of K1, I4, I5, J1 to J5 in one commit with the supervisor of H4 to H6 run from the deferred interrupt, DP training of L4 before
-  it, the panel power and backlight); under GSP-RM the same through RM's controls of GspRm.md 12.4 (DFP_ASSIGN_SOR, DP_CTRL with the LTTPR
-  walk, DP_CONFIG_STREAM, the HDMI and audio controls). The building blocks exist and are tested; the orchestration in
-  `NvEvoDisplayDevice::set_mode` for a raster that differs from the lit one, its tests against the engine and supervisor models, and
-  the RM path are not written yet
+- [x] W6 a full modeset from the display device (`NvEvoModeset`, `NvEvoRmOutput`, `NvEvoDisplayDevice` with an `INvEvoOutputEngine`):
+  an output the VBIOS left dark is lit on a free head (OR chosen by `nv_evo_choose_sor` / the GM200 routing, OR power, LVDS/eDP panel
+  power, DP training of L4 before the commit with the SST values and the link handed to the supervisor's stage 2.2, HDMI with AVI
+  infoframe and GM200+ scrambling before the protocol, HDA plug with an ELD built from the EDID and the backlight after it); a head's
+  raster or refresh is changed to one of the monitor's EDID timings (`set_display_mode`, `set_mode`, `set_refresh`, `apply_layout`); a
+  head no longer used is turned off (OR owner none, audio and HDMI off, DP script 4, OR powered down, panel off). Each is a detach commit
+  then an attach commit (10.3 order: planes and OR owner cleared, then ORs attached, rasters, surfaces or windows, the core UPDATE with
+  its notifier), and while the commit waits for the notifier its time source polls `NvEvoIrq`, whose deferred work runs the supervisor
+  stages 1, 2.0 to 2.2 and 3 (`NvEvoSuperSink`). Under GSP-RM `NvEvoRmOutputEngine` does the same through RM (DFP_ASSIGN_SOR with the
+  other heads' SORs excluded, the sink's DPCD over DP_AUXCH_CTRL, DP_CTRL from the farthest LTTPR down to the sink, 3 tries each, the
+  next link configuration when one fails, DP_GET_CAPS and DP_CONFIG_STREAM, SET_HDMI_ENABLE with the AVI infoframe in the SOR's
+  registers, SET_ELD_AUDIO_CAPS and SET_AUDIO_ENABLE); the new `INvEvoRmDisplay` calls are in R4. Tested in NvEvoModesetTest (an EVO2
+  supervisor and notifier model on GF119, the engine on GF119 and GM204, GV100 lit from nothing) and NvEvoRmOutputTest
 
 ## Existing code (gap list)
 
@@ -333,8 +349,10 @@ helpers (`IDpcdAux`, `Dpcd`, `HdmiInfoframe`, `Edid`). Once a family unit drives
 | 12.19 VRR: rules, stall lock, display rate, min frame idle, media raster, RELEASE_ELV, Adaptive-Sync SDP, VTEM | `NvEvoVrr.hpp/.cpp` | NvEvoVrrTest | complete for V3 |
 | 15 DPMS (NV50+), suspend and resume | `NvEvoPower.hpp/.cpp` | NvEvoPowerTest (engine model, DP trainer, backlight, panel power) | complete for W1, W2 |
 | 7.5 step 7, 12.3.6, 12.7.3 VBIOS takeover: boot state, mode from the raster, DP link read back, restating methods | `NvEvoTakeover.hpp/.cpp` | NvEvoTakeoverTest (G94, GF119, GV100, TU102, GA102 and AD102 register models; NV04 and failure paths) | complete for W3 |
-| 4.2 of the contract: the display object (`FramebufferGpu`, `IMonitorSource`), connectors, EDID over DDC and AUX, takeover commit, scaler modes, layouts | `NvEvoDisplayDevice.hpp/.cpp` | NvEvoDisplayDeviceTest (FakeNvEvoDisplay with a core notifier model, the I2C wire model) | complete for W4; full modeset is W6 |
-| 3.3, GspRm.md 12.2 to 12.4: RM bring-up, channels through RM, user areas, display RAMHT, RM displays as outputs and EDIDs | `NvEvoGsp.hpp/.cpp` (`INvEvoRmDisplay` implemented by the family unit) | NvEvoGspTest (a recording RM double; the display device on RM; a failed bring-up frees the common object and keeps no displays) | complete for W5; RM modeset is W6 |
+| 4.2 of the contract: the display object (`FramebufferGpu`, `IMonitorSource`), connectors, EDID over DDC and AUX, takeover commit, scaler modes, layouts, full mode sets through an output engine | `NvEvoDisplayDevice.hpp/.cpp` | NvEvoDisplayDeviceTest (FakeNvEvoDisplay with a core notifier model, the I2C wire model), NvEvoModesetTest, NvEvoRmOutputTest | complete (W4, W6) |
+| 10.3, 12.3 to 12.9, 12.12, 15: EDID timings and ELD, attach/detach methods, the boot route, the output engine interface and the host's engine, the CCB link provider | `NvEvoModeset.hpp/.cpp` | NvEvoModesetTest (EDID truncation and every bit flip; the engine on GF119 and GM204; the device with an EVO2 supervisor model; GV100 from dark) | complete (W6) |
+| 3.3, GspRm.md 12.2 to 12.4: RM bring-up, channels through RM, user areas, display RAMHT, RM displays as outputs and EDIDs | `NvEvoGsp.hpp/.cpp` (`INvEvoRmDisplay` implemented by the family unit) | NvEvoGspTest (a recording RM double; the display device on RM; a failed bring-up frees the common object and keeps no displays) | complete (W5) |
+| GspRm.md 12.4: the mode set through RM (SOR assignment, AUX, link training with the LTTPR walk, stream, HDMI, audio) | `NvEvoRmOutput.hpp/.cpp` | NvEvoRmOutputTest (an RM double answering AUX from `FakeNvEvoDpSink`; the device on AD102) | complete (W6) |
 | the SCDC sink model (registers, FLT_UPDATE, per-rate lane request scripts, FRL_START) | `tests/FakeNvEvoScdc.hpp` | NvEvoScdcTest | - |
 | the ANX9805 model (three register blocks, DDC reads, AUX against a DPCD and an EDID EEPROM, training) | `tests/FakeNvEvoAnx9805.hpp` | NvEvoAnx9805Test | - |
 | the display engine model | `tests/FakeNvEvoDisplay.hpp` | NvEvoEngineTest | - |
@@ -364,7 +382,7 @@ reaches it until a family unit includes it (wave 2) and the integrator lists bot
 | NVDisplay init sets the head bits of SYS_CAP (`0x640000` bit h) as 5.10 describes; 7.4 lists only the SOR bits | Document 7.4 and 5.10 differ; 5.10's layout is followed |
 | EVO1 channel error and awaken interrupts exist only for channels 0 to 4 (`0x610020` bits 20:16 and 4:0); the PIO channels (5 to 8) get none | Document 5.4 and 14.2 |
 | EVO1 interrupt service writes the VBIOS release bit (8) of `0x610024` back with the other bits | Document 14.2 lists no acknowledge for it; 5.4 says to write the bits back |
-| The loongarch64 compile prints "warning: triple-implied ABI conflicts with provided target-abi 'lp64s', using target-abi" twice per source (74 for the 37 sources of this unit) | `cmake/` flags of `build-loongarch64`; the warning comes from the compiler driver over the build's flags, not from the unit's code. x86_64, aarch64 and riscv64 compile with 0 warnings |
+| The loongarch64 compile prints "warning: triple-implied ABI conflicts with provided target-abi 'lp64s', using target-abi" twice per source (78 for the 39 sources of this unit) | `cmake/` flags of `build-loongarch64`; the warning comes from the compiler driver over the build's flags, not from the unit's code. x86_64, aarch64 and riscv64 compile with 0 warnings |
 | Writeback (12.16) | Document 12.16 and section 19 "No public source": no class, method set or notifier is published |
 | The display engine model is a second reading of the document, not hardware | No NVIDIA GPU or QEMU model available |
 | The I2C slave model and the AUX channel model were written by the same agent as the driver code, from the document; they are not an independent reading | Contract 7.2 asks for an independent model for large parts; none was available in this pass. Their assumptions are listed at the top of each file |
@@ -473,9 +491,16 @@ reaches it until a family unit includes it (wave 2) and the integrator lists bot
 | An interlaced mode the VBIOS left is read as progressive | 12.3.6 gives the raster words and clock but no structure bit; the takeover restates the armed raster words unchanged, so only VERT_BLANK2 and the STRUCTURE bit of an interlaced boot mode would be rewritten (VBIOS boot modes are progressive in practice) |
 | The armed polarities of an EVO1 DAC are not restated | 12.3.6 gives the DAC's SET_CONTROL word; its polarities are in DAC_SET_POLARITY, whose armed copy the document does not locate |
 | The polarity and CRC-mode bits of the armed words are decoded with the method layouts (SOR/PIOR_SET_CONTROL bits 12 to 14 on EVO1, HEAD_SET_CONTROL_OUTPUT_RESOURCE on 907d and NVDisplay) | 12.3.6 names only the head mask, protocol and depth fields; the rest is read on the strength of those fields matching the method layout bit for bit (the armed state is the method state). Hardware test: compare the armed words with the VBIOS's methods on one EVO1 and one NVDisplay board |
-| Under GSP-RM the display device has connectors and EDIDs but shows nothing | RM owns the heads and the boot state (3.3); showing a picture needs RM's modeset controls (W6). The mapping of RM's connector location to a connector index is taken as is (GspRm.md 12.2 step 8 gives "connector type and location" without their codes) |
+| Under GSP-RM the display device shows a picture only with an `NvEvoRmOutputEngine` | RM owns the heads and the boot state (3.3); without the engine there is nothing to take over. The mapping of RM's connector location to a connector index is taken as is (GspRm.md 12.2 step 8 gives "connector type and location" without their codes) |
+| Full mode sets use only the monitor's detailed timings (EDID base block and CTA DTDs); interlaced and stereo timings are left out; established, standard and CTA VIC timings are offered only as scaler sizes | the document's raster programming (12.2) is for progressive modes taken over or given as full timings; a VIC or standard timing has no sync widths in the EDID (a CVT/DMT/CTA timing generator is shared work, not in this unit) |
+| The ELD is built in the HDA ELD version 2 layout (header, CEA revision, name, SAD count, connection type, speakers, manufacturer and product, the monitor name and the SADs) | DisplayEvo.md 12.9 says only "the ELD"; the layout is the HDA specification's. Port ID, latency fields and the HDMI/DP audio sync delay are 0. Check against a real codec: the HDA unit reads it through its pin's ELD data |
+| Under GSP-RM the AUX size field, the DP_CTRL reply data and the DFP_ASSIGN_SOR reply list are decoded by the implementer of `INvEvoRmDisplay` | GspRm.md gives the controls and the bit fields but not how `size` counts bytes or where in `sorAssignListWithTag` the display's SOR is; the interface takes plain byte counts and the SOR index |
+| Under GSP-RM an eDP panel's power and backlight are RM's (the RM backlight controls are not driven by the engine) | GspRm.md 12.4 lists GET/SET_BACKLIGHT_BRIGHTNESS; the device has no backlight interface upward yet (IMonitorSource has none) |
+| External DP outputs (an ANX9805 behind a PIOR) and TV/SDI outputs cannot be lit by a mode set (Unsupported / BadArgument) | the ANX9805 trains through its own I2C registers (`NvEvoAnx9805`, T); its use from the engine needs the encoder's I2C port, which the DCB entry gives but no family unit wires yet. TV and SDI have no OR protocol on chip (12.4.2) |
+| A mode set that fails after its detach commit leaves the changed heads off (the failure is reported) | 10.3 detaches before attaching; restoring the old configuration would need a third commit with the old link trained again. The desktop sees the failure and asks again |
+| The DP link of a mode set is trained once; a sink's later IRQ_HPD link loss is not retrained by the device | the retraining belongs to the hot plug path (O, 12.13), whose events go to the family unit's sink; the family unit calls `set_display_mode` again |
 | A failed RM bring-up frees the display common object but not the hot-plug / DP IRQ event objects of step 9 when only the root display object (step 10) fails | `INvEvoRmDisplay` has no call that frees them (GspRm.md 14.3 allocates them under the subdevice); the family unit frees the RM client at teardown, which drops them |
-| `INvEvoRmDisplay` is implemented by no one yet | the family unit encodes the RM controls with the GspRm unit (same wave); integration request R4 |
+| `INvEvoRmDisplay` is implemented by no one yet | the family unit encodes the RM controls with the GspRm unit (same wave); integration request R4 (with the output control calls added for W6) |
 
 ## Integration requests
 
@@ -496,7 +521,9 @@ reaches it until a family unit includes it (wave 2) and the integrator lists bot
 ### R3: two new `INvEvoBios` methods for the NV04-style display
 - File: the family units (or the VideoBios unit) that implement `hardware::nv_evo::INvEvoBios` (`NvEvoBios.hpp`, this unit's interface).
 - Change: implement `vpll_limits(head, NvEvoPllLimits&)` (the VBIOS PLL limits of VPLL1/VPLL2, VideoBios.md "PLL limits") and
-  `tv_dac_load_value()` (the TV-DAC test value of the DAC load table, VideoBios.md "DAC load detection"; 0 when absent).
+  `tv_dac_load_value()` (the TV-DAC test value of the DAC load table, VideoBios.md "DAC load detection"; 0 when absent). Also fill the
+  new `NvEvoDcbOutput::edp` field: true for a DP entry whose connector table entry is type 0x47 (embedded DisplayPort, VideoBios.md
+  connector types), so that a mode set keeps the pad's own SOR for the panel and powers it first (12.4.3, 12.6.4).
 - Why: the NV11 VPLL check (7.1 step 3, errata 16) and the NV17+ TV load detection (12.1.8) need them.
 - Without it: an implementer of the interface no longer compiles; none exists outside this unit's test fake yet.
 
@@ -504,8 +531,13 @@ reaches it until a family unit includes it (wave 2) and the integrator lists bot
 - File: the wave 2 family units (NV50Tesla, NVC0Fermi, NVE0Kepler, MaxwellPascal, TuringAndLater).
 - Change: after the engine init and the core init methods (7.5 steps 1 to 6), read `nv_evo_read_boot_state`, create an
   `NvEvoDisplayDevice` over the core channel, the window channels, the sync buffer and a BAR1-mapped VRAM range, and offer it through
-  `IDriverInstance::display()`. TuringAndLater under GSP-RM: implement `INvEvoRmDisplay` with the GspRm unit's controls and hand an
-  `NvEvoRmDisplay` to the device as its output list and EDID source.
+  `IDriverInstance::display()`. For full mode sets give the device an output engine: when the host owns the display an
+  `NvEvoOutputEngine` over `NvEvoOutputs`, the `NvEvoSuperStage`, `NvEvoCcbLinks`, the GPIO (panel power) and the `NvEvoIrq` whose
+  `NvEvoSuperSink` runs the supervisor. TuringAndLater under GSP-RM: implement `INvEvoRmDisplay` with the GspRm unit's controls,
+  including the output control calls (`dfp_assign_sor` = DFP_ASSIGN_SOR 0x731152, `dp_aux` = DP_AUXCH_CTRL 0x731341, `dp_ctrl` =
+  DP_CTRL 0x731343, `dp_caps` = DP_GET_CAPS 0x731369, `dp_config_stream` = DP_CONFIG_STREAM 0x731362, `hdmi_enable` =
+  SPECIFIC_SET_HDMI_ENABLE 0x730273, `eld_audio_caps` = DFP_SET_ELD_AUDIO_CAPS 0x731144, `audio_enable` = DFP_SET_AUDIO_ENABLE 0x731150),
+  and hand an `NvEvoRmDisplay` to the device as its output list and EDID source, with an `NvEvoRmOutputEngine` as its engine.
 - Why: the unit is a library; only a family unit owns BAR0, VRAM and the RM client.
 - Without it: no NVIDIA display reaches the desktop through this unit (the pre-unit `NvidiaSecondaryGpu` keeps doing it, R1).
 
@@ -526,8 +558,11 @@ through a pumped `NvEvoIrq`), NvEvoHeadTest, NvEvoDpTest (against `FakeNvEvoDpSi
 NvEvoPlaneTest, NvEvoCommitTest, NvEvoHdmiTest, NvEvoScdcTest (against `FakeNvEvoScdc`), NvEvoCrcTest, NvEvoAnx9805Test (against
 `FakeNvEvoAnx9805`), NvEvoNv04Test and NvEvoNv04VideoTest (against `FakeNvEvoNv04`), NvEvoDscTest, NvEvoVrrTest (with `FakeNvEvoDpSink`)
 NvEvoPowerTest (against `FakeNvEvoDisplay`, `FakeNvEvoDpSink` and `FakeNvEvoBios`), NvEvoTakeoverTest, NvEvoDisplayDeviceTest (against
-`FakeNvEvoDisplay` and the I2C wire of `FakeNvEvoI2c`; links `FramebufferGpu`, `Font8x16`, `Monitor/Edid` and `src/Kernel/Sync.cpp`) and
-NvEvoGspTest (a recording RM double).
+`FakeNvEvoDisplay` and the I2C wire of `FakeNvEvoI2c`; links `FramebufferGpu`, `Font8x16`, `Monitor/Edid` and `src/Kernel/Sync.cpp`),
+NvEvoGspTest (a recording RM double), NvEvoModesetTest (EDID timings and ELD with truncation and every single-bit flip, the attach and
+detach methods, the host engine on GF119 and GM204, the display device with an EVO2 supervisor and notifier model, GV100 lit from
+nothing; against `FakeNvEvoDisplay`, `FakeNvEvoDpSink` and `FakeNvEvoBios`) and NvEvoRmOutputTest (an RM double answering AUX from
+`FakeNvEvoDpSink`; the display device on AD102). The last four also link `AMD/HdmiInfoframe`.
 
 To run the threaded test under TSan:
 

@@ -26,7 +26,10 @@
 #include <stdlib.h>
 #include <atomic>
 #include <functional>
+#include <chrono>
+#include <condition_variable>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -210,7 +213,7 @@ void test_basic_flow() {
   uint64_t fence = 0;
   CHECK(r.sched.push(nullptr, 1, {}, &fence) == kEinval);
   auto* e2 = r.sched.create_entity(SchedPriority::kNormal, nullptr);
-  SchedDependency bad{nullptr, 1};
+  SchedDependency bad{nullptr, 1, AmdFenceRef()};
   CHECK(r.sched.push(e2, 1, ArrayView<const SchedDependency>(&bad, 1), &fence) == kEinval);
 }
 
@@ -285,7 +288,7 @@ void test_dependencies_and_room() {
   const uint64_t dep = other.create();
   auto* a = r.sched.create_entity(SchedPriority::kNormal, nullptr);
   auto* b = r.sched.create_entity(SchedPriority::kNormal, nullptr);
-  r.push(a, 1, {SchedDependency{&other, dep}});
+  r.push(a, 1, {SchedDependency{&other, dep, AmdFenceRef()}});
   r.push(a, 2);    // behind job 1 on the same entity
   r.push(b, 3);    // independent
   CHECK(r.ring.emitted.size() == 1 && r.ring.emitted[0].job == 3);
@@ -293,7 +296,7 @@ void test_dependencies_and_room() {
   r.sched.run();
   CHECK(r.ring.emitted.size() == 3 && r.ring.emitted[1].job == 1 && r.ring.emitted[2].job == 2 && !r.ring.emitted[1].cancelled);
   // A dependency on the job's own entity timeline (a previous job).
-  const uint64_t f4 = r.push(b, 4, {SchedDependency{&r.sched.timeline(a), 2}});
+  const uint64_t f4 = r.push(b, 4, {SchedDependency{&r.sched.timeline(a), 2, AmdFenceRef()}});
   CHECK(r.ring.emitted.size() == 3);
   r.ring.complete_all();
   r.sched.run();
@@ -311,6 +314,159 @@ void test_dependencies_and_room() {
   r.ring.room_left = -1;
   r.sched.run();
   CHECK(r.sched.queued() == 0 && r.ring.emitted.back().job == 5);
+}
+
+// A dependency on another ring's fence: the fence's callback wakes the scheduler's owner (ISchedulerWake), whose run() emits the job;
+// the callback goes with the job (finished, killed, or the dependency passed over).
+struct CountingWake final : ISchedulerWake {
+  void wake(AmdCoreScheduler& s) override {
+    ++calls;
+    last = &s;
+  }
+  std::atomic<int> calls{0};
+  AmdCoreScheduler* last = nullptr;
+};
+
+void test_dependency_wake() {
+  Rig r(cfg(4));
+  CountingWake wake;
+  r.sched.set_wake(&wake);
+  AmdFenceRef other = AmdFenceRef::make(r.alloc);
+  AmdFenceRef second = AmdFenceRef::make(r.alloc);
+  auto* a = r.sched.create_entity(SchedPriority::kNormal, nullptr);
+  r.push(a, 1, {SchedDependency{nullptr, 0, other}, SchedDependency{nullptr, 0, second}});
+  CHECK(r.ring.emitted.empty() && wake.calls == 0);
+  // The first unsignalled fence is watched; its signal wakes the owner once.
+  other->signal(-5);
+  CHECK(wake.calls == 1 && wake.last == &r.sched);
+  r.sched.run();   // now watching the second
+  CHECK(r.ring.emitted.empty());
+  second->signal(0);
+  CHECK(wake.calls == 2);
+  r.sched.run();
+  CHECK(r.ring.emitted.size() == 1 && r.ring.emitted[0].job == 1 && !r.ring.emitted[0].cancelled);
+  // A job that leaves while still waiting takes its callback with it: a later signal wakes nobody.
+  AmdFenceRef never = AmdFenceRef::make(r.alloc);
+  auto* b = r.sched.create_entity(SchedPriority::kNormal, nullptr);
+  r.push(b, 2, {SchedDependency{nullptr, 0, never}});
+  r.sched.destroy_entity(b, 0);   // killed with ESRCH
+  r.ring.complete_all();
+  r.sched.run();
+  CHECK(r.ring.error_of(2) == kEsrch);
+  const int before = wake.calls;
+  never->signal(0);
+  CHECK(wake.calls == before);
+  // Without a wake hook the job still runs at the next run().
+  r.sched.set_wake(nullptr);
+  AmdFenceRef late = AmdFenceRef::make(r.alloc);
+  r.push(a, 3, {SchedDependency{nullptr, 0, late}});
+  late->signal(0);
+  CHECK(wake.calls == before);
+  r.sched.run();
+  CHECK(r.ring.emitted.back().job == 3);
+  // A killed scheduler drops the callbacks of its queued jobs.
+  r.sched.set_wake(&wake);
+  AmdFenceRef dropped = AmdFenceRef::make(r.alloc);
+  r.push(a, 4, {SchedDependency{nullptr, 0, dropped}});
+  r.sched.kill(kEnodev);
+  CHECK(r.ring.error_of(4) == kEnodev);
+  dropped->signal(0);
+  CHECK(wake.calls == before);
+}
+
+// Another thread signals the fence and the wake runs the scheduler from a third thread (the scheduler thread's shape).
+void test_dependency_wake_threads() {
+  struct ThreadWake final : ISchedulerWake {
+    void wake(AmdCoreScheduler&) override {
+      {
+        std::lock_guard<std::mutex> g(m);
+        pending = true;
+      }
+      cv.notify_all();
+    }
+    std::mutex m;
+    std::condition_variable cv;
+    bool pending = false;
+  };
+  for (int round = 0; round < 20; ++round) {
+    Rig r(cfg(64));
+    ThreadWake wake;
+    r.sched.set_wake(&wake);
+    std::vector<AmdFenceRef> deps;
+    for (int i = 0; i < 16; ++i) deps.push_back(AmdFenceRef::make(r.alloc));
+    std::vector<AmdCoreScheduler::Entity*> entities;
+    for (int i = 0; i < 16; ++i) entities.push_back(r.sched.create_entity(SchedPriority::kNormal, nullptr));
+    for (int i = 0; i < 16; ++i) r.push(entities[static_cast<size_t>(i)], static_cast<uint64_t>(i + 1), {SchedDependency{nullptr, 0, deps[static_cast<size_t>(i)]}});
+    std::atomic<bool> stop{false};
+    std::thread runner([&] {
+      while (!stop) {
+        std::unique_lock<std::mutex> g(wake.m);
+        wake.cv.wait_for(g, std::chrono::milliseconds(50), [&] { return wake.pending; });
+        wake.pending = false;
+        g.unlock();
+        r.sched.run();
+      }
+    });
+    std::thread signaller([&] {
+      for (int i = 15; i >= 0; --i) deps[static_cast<size_t>(i)]->signal(0);
+    });
+    signaller.join();
+    for (int spin = 0; spin < 2000 && r.sched.queued() != 0; ++spin) std::this_thread::sleep_for(std::chrono::microseconds(500));
+    stop = true;
+    runner.join();
+    CHECK(r.sched.queued() == 0 && r.ring.emitted.size() == 16);
+  }
+}
+
+// A context freed while its jobs are in flight: the entity lets go of it in destroy_entity(), so the time-out and the recovery hooks
+// never read it again; its guilt at that moment still cancels the jobs on a resubmit.
+void test_context_freed_in_flight() {
+  {
+    Rig r(cfg(2, 1000));
+    auto ctx = std::make_unique<SchedContext>(0, false);
+    auto* e = r.sched.create_entity(SchedPriority::kNormal, ctx.get());
+    r.push(e, 1);
+    r.sched.destroy_entity(e, 0);   // job 1 stays in flight
+    ctx.reset();                    // the context's owner frees it (ASan sees any later read)
+    r.time.advance(1000);
+    CHECK(r.sched.check_timeout() && r.handler.calls == 1 && r.handler.last_job == 1 && r.handler.last_context == nullptr);
+    CHECK(!r.sched.mark_guilty());   // nobody to blame
+    r.sched.stop();
+    r.sched.restart(true);
+    CHECK(r.ring.emitted.size() == 2 && !r.ring.emitted[1].cancelled);
+    r.ring.complete_all();
+    r.sched.run();
+    CHECK(r.ring.error_of(1) == 0 && r.sched.entities() == 0);
+  }
+  {
+    // Guilty before it was freed: the resubmission is cancelled.
+    Rig r(cfg(2, 1000));
+    auto ctx = std::make_unique<SchedContext>(0, false);
+    auto* e = r.sched.create_entity(SchedPriority::kNormal, ctx.get());
+    r.push(e, 1);
+    r.sched.stop();
+    CHECK(r.sched.mark_guilty() && ctx->guilty());
+    r.sched.destroy_entity(e, 0);
+    ctx.reset();
+    r.sched.restart(true);
+    CHECK(r.ring.emitted.size() == 2 && r.ring.emitted[1].cancelled);
+    r.ring.complete_all();
+    r.sched.run();
+    CHECK(r.ring.error_of(1) == kEcanceled);
+  }
+  // entity_idle: nothing queued and nothing on the ring.
+  Rig r(cfg(1));
+  auto* e = r.sched.create_entity(SchedPriority::kNormal, nullptr);
+  CHECK(r.sched.entity_idle(e));
+  r.push(e, 1);
+  r.push(e, 2);
+  CHECK(!r.sched.entity_idle(e));
+  r.ring.complete_all();
+  r.sched.run();
+  CHECK(!r.sched.entity_idle(e));   // job 2 went to the ring
+  r.ring.complete_all();
+  r.sched.run();
+  CHECK(r.sched.entity_idle(e) && r.sched.entity_idle(nullptr));
 }
 
 void test_timeout_and_rearm() {
@@ -575,7 +731,7 @@ void test_out_of_memory() {
   uint64_t fence = 0;
   CHECK(r.sched.push(e, 1, {}, &fence) == kEnomem);
   FenceTimeline t;
-  SchedDependency d{&t, 1};
+  SchedDependency d{&t, 1, AmdFenceRef()};
   r.alloc.fail_after = 1;
   CHECK(r.sched.push(e, 1, ArrayView<const SchedDependency>(&d, 1), &fence) == kEnomem);
   r.alloc.fail_after = -1;
@@ -767,6 +923,9 @@ int main() {
   test_basic_flow();
   test_order_and_policies();
   test_dependencies_and_room();
+  test_dependency_wake();
+  test_dependency_wake_threads();
+  test_context_freed_in_flight();
   test_timeout_and_rearm();
   test_guilty_and_resubmit();
   test_soft_recovery_and_queue_reset();

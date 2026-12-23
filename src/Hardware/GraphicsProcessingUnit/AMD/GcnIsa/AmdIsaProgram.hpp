@@ -37,10 +37,10 @@ const char* hw_stage_name(HwStage stage);
 
 // The register layout that binds `stage` on the target: the database level, or GFX12 for GFX12.5 compute (5.9.9). Empty for GFX11.7 and
 // GFX13 and for GFX12.5 graphics.
-Optional<RegLevel> layout_level(const IsaTarget& target, HwStage stage);
+[[nodiscard]] Optional<RegLevel> layout_level(const IsaTarget& target, HwStage stage);
 
 // Whether the level has the stage (ngg: the GS stage in NGG mode, GFX10+; GFX11+ has only NGG).
-bool stage_exists(const IsaTarget& target, HwStage stage, bool ngg);
+[[nodiscard]] bool stage_exists(const IsaTarget& target, HwStage stage, bool ngg);
 // GFX9+: the GS and HS stages are merged.
 constexpr bool merged_stages(const IsaTarget& target) { return at_least(target, GfxLevel::Gfx9); }
 
@@ -125,7 +125,7 @@ struct ProgramRegisters {
   uint8_t count = 0;
   ArrayView<const RegWrite> view() const { return ArrayView<const RegWrite>(writes, count); }
   // The value written to `reg`, if it is in the set.
-  Optional<uint32_t> find(ShaderReg reg) const;
+  [[nodiscard]] Optional<uint32_t> find(ShaderReg reg) const;
 };
 
 // Builds the registers of `program` placed at `address`. PGM_HI is written only when write_pgm_hi is set (10.1: a driver either keeps
@@ -138,25 +138,25 @@ struct StageRegisters {
   Optional<ShaderReg> pgm_lo, pgm_hi, rsrc1, rsrc2, rsrc3, rsrc4;
   Optional<ShaderReg> user_data;      // the first USER_DATA register (the others follow at 4-byte steps)
 };
-Optional<StageRegisters> stage_registers(const IsaTarget& target, HwStage stage);
+[[nodiscard]] Optional<StageRegisters> stage_registers(const IsaTarget& target, HwStage stage);
 
 // PGM_LO and PGM_HI values for an address (10.1): address >> 8 and address >> 40. Empty when misaligned or above 48 bits.
 struct ProgramAddress {
   uint32_t lo = 0;
   uint32_t hi = 0;
 };
-Optional<ProgramAddress> program_address(uint64_t address);
+[[nodiscard]] Optional<ProgramAddress> program_address(uint64_t address);
 
 // The user-data register of user SGPR `index` of the stage (byte address). Empty when the stage does not exist or the index is above
 // the stage's user SGPR limit.
-Optional<uint32_t> user_data_address(const IsaTarget& target, HwStage stage, uint32_t index);
+[[nodiscard]] Optional<uint32_t> user_data_address(const IsaTarget& target, HwStage stage, uint32_t index);
 
 // The register pair the hardware loads s0/s1 of a merged stage from (section 7): USER_DATA_ADDR_LO/HI_GS or _HS on GFX9 to GFX10.3,
 // SPI_SHADER_PGM_LO/HI_GS or _HS on GFX11 and GFX12. Empty for other stages and levels.
 struct RegisterPair {
   uint32_t lo = 0, hi = 0;
 };
-Optional<RegisterPair> merged_pointer_registers(const IsaTarget& target, HwStage stage);
+[[nodiscard]] Optional<RegisterPair> merged_pointer_registers(const IsaTarget& target, HwStage stage);
 // The values for that pair: the low and high halves of the 64-bit pointer.
 constexpr RegWrite pointer_low(const RegisterPair& pair, uint64_t pointer) { return RegWrite{pair.lo, static_cast<uint32_t>(pointer), ShaderReg{}}; }
 constexpr RegWrite pointer_high(const RegisterPair& pair, uint64_t pointer) {
@@ -169,12 +169,12 @@ uint32_t max_user_sgprs(const IsaTarget& target, HwStage stage);
 
 // RSRC1.VGPRS for a VGPR count: (VGPRs - 1) / 4 in wave64, / 8 in wave32 (GFX10+), / 16 in wave32 on GFX12.5 (5.9.1).
 uint32_t rsrc1_vgpr_granule(const IsaTarget& target, bool wave32);
-Optional<uint32_t> rsrc1_vgprs(const IsaTarget& target, bool wave32, uint32_t vgprs);
+[[nodiscard]] Optional<uint32_t> rsrc1_vgprs(const IsaTarget& target, bool wave32, uint32_t vgprs);
 // RSRC1.SGPRS (GFX6-9): (SGPRs - 1) / 8 with the used SGPRs plus RADV's five reserved ones (2 ring-offset, 3 scratch-offset and VCC),
 // at most the wave's maximum; the fixed maximum (96) with the Tonga/Iceland SGPR init bug. 0 from GFX10 (fixed allocation).
-Optional<uint32_t> rsrc1_sgprs(const IsaTarget& target, uint32_t sgprs);
+[[nodiscard]] Optional<uint32_t> rsrc1_sgprs(const IsaTarget& target, uint32_t sgprs);
 // RSRC2.LDS_SIZE (or EXTRA_LDS_SIZE for PS): bytes rounded up to the allocation granule, in the stage's LDS_SIZE units (11.3, 5.9.1).
-Optional<uint32_t> lds_size_field(const IsaTarget& target, HwStage stage, uint32_t bytes);
+[[nodiscard]] Optional<uint32_t> lds_size_field(const IsaTarget& target, HwStage stage, uint32_t bytes);
 
 // ---------------------------------------------------------------- VGPR_COMP_CNT choices (11.3, RADV)
 
@@ -186,7 +186,7 @@ struct VertexInputsUsed {
 };
 // VGPR_COMP_CNT of a legacy VS (GFX6-GFX10.3), an LS or ES (GFX6-8) and of the vertex part of the merged HS (LS_VGPR_COMP_CNT) and
 // GS/NGG (ES_VGPR_COMP_CNT) stages. Empty for a stage or level the document gives no choice for.
-Optional<uint8_t> vertex_vgpr_comp_cnt(const IsaTarget& target, HwStage stage, VertexSource source, const VertexInputsUsed& used);
+[[nodiscard]] Optional<uint8_t> vertex_vgpr_comp_cnt(const IsaTarget& target, HwStage stage, VertexSource source, const VertexInputsUsed& used);
 // GS_VGPR_COMP_CNT (GFX9 to GFX12): GFX9-11 3 for the invocation ID, 2 for the primitive ID, 1 for vertex offsets 2/3, else 0; GFX12 2
 // for primitives of 4 or more vertices, 1 for the primitive ID, else 0; mesh shaders 0.
 struct GsInputsUsed {
@@ -196,6 +196,6 @@ struct GsInputsUsed {
   bool four_or_more_vertices = false;   // GFX12 (vertex offsets 3-5 in v2)
   bool mesh = false;
 };
-Optional<uint8_t> gs_vgpr_comp_cnt(const IsaTarget& target, const GsInputsUsed& used);
+[[nodiscard]] Optional<uint8_t> gs_vgpr_comp_cnt(const IsaTarget& target, const GsInputsUsed& used);
 
 }  // namespace hardware::amd_isa

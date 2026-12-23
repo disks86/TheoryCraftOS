@@ -76,6 +76,7 @@ struct NvEvoDcbOutput {
   uint8_t link = 0;             // SOR sublink mask: 1 = A, 2 = B, 3 = both (dual link); 0 when the entry has none
   uint8_t ext_encoder = 0;      // word 1 bits 15:8 when location != 0 (0x0d / 0x0e: ANX9805)
   bool hdmi_allowed = false;    // DFP word 1 bit 17
+  bool edp = false;             // DP: the connector table entry is eDP (connector type 0x47): an internal panel (12.4.3, 12.6.4)
   uint8_t dp_max_bw = 0;        // DP: link-rate code 0x06, 0x0a, 0x14 or 0x1e
   uint8_t dp_max_lanes = 0;     // DP: 1, 2 or 4
   uint32_t crt_max_khz = 0;     // CRT: maximum pixel clock (0 = no limit given)

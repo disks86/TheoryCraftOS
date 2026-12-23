@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklTakeover.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklBxtDsiRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklRegisters.hpp"
 
 namespace hardware::intel_display_skl {
@@ -68,7 +69,7 @@ DdiFunction decode_ddi_func_ctl(const DisplayInfo& info, uint8_t transcoder, uin
   f.bpc = kBpc[(value >> 20) & 0x7u];
   f.vsync_high = (value >> 17) & 1u;
   f.hsync_high = (value >> 16) & 1u;
-  if (transcoder == kTranscoderEdp) f.edp_pipe = kEdpPipe[(value >> 12) & 0x7u];
+  if (transcoder == kTranscoderEdp || transcoder == kTranscoderDsi0 || transcoder == kTranscoderDsi1) f.edp_pipe = kEdpPipe[(value >> 12) & 0x7u];
   if (info.version >= 12 && (f.mode == DdiMode::DpMst || f.mode == DdiMode::Dp128b132b)) f.mst_master = uint8_t((value >> 10) & 0x3u);
   if (f.dp() || (f.mode == DdiMode::Hdmi && info.version >= 14)) f.lanes = uint8_t(((value >> 1) & 0x7u) + 1u);
   return f;
@@ -152,6 +153,72 @@ TakeoverStatus IntelDisplaySklTakeover::read_port(uint8_t port, FirmwareState* s
   return TakeoverStatus::Ok;
 }
 
+TakeoverStatus IntelDisplaySklTakeover::read_dsi(FirmwareDsi* out) {
+  *out = FirmwareDsi();
+  if (info_.platform == Platform::Broxton || info_.platform == Platform::GeminiLake) return read_bxt_dsi(out);
+  if (info_.version < 11) return TakeoverStatus::Ok;
+  // DSI_TRANS_FUNC_CONF (12.15.1): operating mode [29:28] (0/1 command mode), pixel format [18:16].
+  constexpr uint32_t kTransFuncConf = 0x6B030, kDsiStride = 0x800;
+  for (uint8_t d = 0; d < 2; ++d) {
+    const uint8_t t = uint8_t(kTranscoderDsi0 + d);
+    if (!info_.has_transcoder(t)) continue;
+    const uint32_t func = r_.read32(trans_reg(treg::kDdiFuncCtl, t));
+    if (func == kAllOnes) [[unlikely]] return TakeoverStatus::DeviceNotAnswering;
+    const DdiFunction f = decode_ddi_func_ctl(info_, t, func);
+    if (!f.enabled || !parts_.transcoder.enabled(t)) continue;
+    const uint32_t conf = r_.read32(kTransFuncConf + kDsiStride * d);
+    if (conf == kAllOnes) [[unlikely]] return TakeoverStatus::DeviceNotAnswering;
+    if (!out->running) {
+      out->running = true;
+      out->pipe = f.edp_pipe;
+      out->lanes = uint8_t(((func >> 1) & 0x7u) + 1u);
+      out->command_mode = ((conf >> 28) & 0x3u) < 2;
+      out->pixel_format = uint8_t((conf >> 16) & 0x7u);
+      if (parts_.transcoder.read_timings(t, &out->timings) != TranscoderStatus::Ok) [[unlikely]] return TakeoverStatus::DeviceNotAnswering;
+      out->hactive = (out->timings.htotal & 0xFFFFu) + 1u;
+      out->vactive = (out->timings.vtotal & 0xFFFFu) + 1u;
+      out->vtotal = ((out->timings.vtotal >> 16) & 0xFFFFu) + 1u;
+    }
+    out->ports = uint8_t(out->ports | 1u << d);
+  }
+  return TakeoverStatus::Ok;
+}
+
+TakeoverStatus IntelDisplaySklTakeover::read_bxt_dsi(FirmwareDsi* out) {
+  using namespace bxtdsi;
+  constexpr uint32_t kDsiPllCtl = 0x161000, kDsiPllEnable = 0x46080, kPllLocked = 1u << 30, kRefKhz = 19200;
+  const uint32_t pll = r_.read32(kDsiPllEnable);
+  if (pll == kAllOnes) [[unlikely]] return TakeoverStatus::DeviceNotAnswering;
+  for (uint8_t p = 0; p < 2; ++p) {
+    const uint32_t ready = r_.read32(MipiDeviceReady(p));
+    const uint32_t port = r_.read32(BxtMipiPortCtrl(p));
+    const uint32_t func = r_.read32(MipiDsiFuncPrg(p));
+    if (ready == kAllOnes || port == kAllOnes || func == kAllOnes) [[unlikely]] return TakeoverStatus::DeviceNotAnswering;
+    // A running port is ready and either scans out (DPI enabled, video mode) or is set up for command mode (a command width).
+    const bool command = (func & kCmdModeDataWidthMask.mask()) != 0 && (func & kVidModeFormatMask.mask()) == 0;
+    if (!(ready & kDeviceReady.mask()) || (!(port & kDpiEnable.mask()) && !command)) continue;
+    if (!out->running) {
+      out->running = true;
+      out->pipe = uint8_t(kBxtPipeSelectMask.take(r_.read32(MipiCtrl(p))));
+      out->lanes = uint8_t(kDataLanesPrgRegMask.take(func));
+      out->command_mode = command;
+      out->pixel_format = uint8_t(kVidModeFormatMask.take(func));
+      out->hactive = r_.read32(BxtMipiTransHactive(p));
+      out->vactive = r_.read32(BxtMipiTransVactive(p));
+      out->vtotal = r_.read32(BxtMipiTransVtotal(p)) + 1u;
+    }
+    out->ports = uint8_t(out->ports | 1u << p);
+  }
+  if (!out->running) return TakeoverStatus::Ok;
+  out->pll_ctl = r_.read32(kDsiPllCtl);
+  if (pll & kPllLocked) out->link_khz = (out->pll_ctl & 0xFFu) * kRefKhz / 2;
+  // Bits per pixel of the video formats: 1 RGB565, 2 RGB666 packed, 3 RGB666 loose, 4 RGB888.
+  constexpr uint8_t kBpp[16] = {0, 16, 18, 24, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  const uint32_t bpp = kBpp[out->pixel_format & 0xFu];
+  if (bpp != 0 && out->lanes != 0) out->pixel_clock_khz = uint32_t((uint64_t{out->link_khz} * out->lanes + bpp / 2) / bpp);
+  return TakeoverStatus::Ok;
+}
+
 TakeoverStatus IntelDisplaySklTakeover::read(FirmwareState* out) {
   *out = FirmwareState();
   // 15.1: the firmware's power requests become the driver's, so nothing it left on goes off under the reads below.
@@ -178,6 +245,13 @@ TakeoverStatus IntelDisplaySklTakeover::read(FirmwareState* out) {
     fp.transcoder = t;
     const TakeoverStatus status = read_port(ft.function.port, out);
     if (status != TakeoverStatus::Ok) [[unlikely]] return status;
+  }
+  const TakeoverStatus dsi = read_dsi(&out->dsi);
+  if (dsi != TakeoverStatus::Ok) [[unlikely]] return dsi;
+  if (out->dsi.running && out->dsi.pipe < 4 && info_.has_pipe(out->dsi.pipe) && !out->pipe[out->dsi.pipe].active) {
+    FirmwarePipe& fp = out->pipe[out->dsi.pipe];
+    fp.active = true;
+    fp.transcoder = uint8_t((out->dsi.ports & 1u) ? kTranscoderDsi0 : kTranscoderDsi1);
   }
   // The secondaries of a joined set run with their primary's transcoder.
   for (uint8_t p = 0; p < 4; ++p) {
@@ -218,6 +292,8 @@ TakeoverStatus IntelDisplaySklTakeover::keep(const FirmwareState& state) {
 bool IntelDisplaySklTakeover::modeset_config(const FirmwareState& state, uint8_t pipe, ModesetConfig* out) const {
   if (pipe >= 4 || !state.pipe[pipe].active) [[unlikely]] return false;
   const FirmwarePipe& fp = state.pipe[pipe];
+  // A DSI pipe is stopped by the DSI unit's disable (12.15), not by the order of 12.1.3.
+  if (fp.transcoder >= kTakeoverTranscoders) [[unlikely]] return false;
   if (fp.joiner == JoinerRole::UncompressedSecondary || fp.joiner == JoinerRole::BigSecondary || fp.joiner == JoinerRole::UltraSecondary) [[unlikely]] {
     return false;
   }

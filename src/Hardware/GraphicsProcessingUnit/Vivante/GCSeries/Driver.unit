@@ -27,6 +27,8 @@ source: VivGcResolve.cpp
 source: VivGcSampler.cpp
 source: VivGc2d.cpp
 source: VivGcIsa.cpp
+source: VivGcShaderBackend.cpp
+source: VivGcGraphicsDevice.cpp
 
 test: VivGcIdentifyTest tests/VivGcIdentifyTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcIdentify.cpp
 test: VivGcHardwareTest tests/VivGcHardwareTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcIdentify.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcHardware.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcPower.cpp
@@ -47,10 +49,12 @@ test: VivGcResolveTest tests/VivGcResolveTest.cpp tests/KernelStubs.cpp src/Hard
 test: VivGcSamplerTest tests/VivGcSamplerTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcSampler.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp
 test: VivGc2dTest tests/VivGc2dTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGc2d.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp
 test: VivGcIsaTest tests/VivGcIsaTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcIsa.cpp
-test: VivGcGpuTest tests/VivGcGpuTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver
-test: VivGcVgTest tests/VivGcVgTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver
-test: VivGcGpuThreadTest tests/VivGcGpuThreadTest.cpp tests/HostThreads.cpp @unit @driver -pthread
-test: VivGcUapiTest tests/VivGcUapiTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver
-test: VivGcUapiThreadTest tests/VivGcUapiThreadTest.cpp tests/HostThreads.cpp @unit @driver -pthread
-test: VivGcRegistrationTest tests/VivGcRegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver
-test: VivGcRegistrationThreadTest tests/VivGcRegistrationTest.cpp tests/HostThreads.cpp @unit @driver -pthread
+test: VivGcShaderBackendTest tests/VivGcShaderBackendTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcShaderBackend.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcIsa.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcShader.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: VivGcGpuTest tests/VivGcGpuTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: VivGcVgTest tests/VivGcVgTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: VivGcGpuThreadTest tests/VivGcGpuThreadTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: VivGcUapiTest tests/VivGcUapiTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: VivGcUapiThreadTest tests/VivGcUapiThreadTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: VivGcRegistrationTest tests/VivGcRegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: VivGcRegistrationThreadTest tests/VivGcRegistrationTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: VivGcGraphicsDeviceTest tests/VivGcGraphicsDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp

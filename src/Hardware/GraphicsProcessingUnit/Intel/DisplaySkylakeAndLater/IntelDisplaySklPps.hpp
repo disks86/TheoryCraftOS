@@ -45,7 +45,7 @@ struct PpsDelays {
   }
 };
 
-enum class PpsStatus : uint8_t {
+enum class [[nodiscard]] PpsStatus : uint8_t {
   Ok,
   NoInstance,          // this PCH has no such PPS instance
   Timeout,             // PP_STATUS never reached the wanted state (5 s)

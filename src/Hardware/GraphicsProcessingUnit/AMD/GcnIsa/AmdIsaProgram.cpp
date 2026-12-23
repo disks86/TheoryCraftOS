@@ -277,8 +277,13 @@ ProgramStatus build_program_registers(const IsaTarget& t, const ShaderProgram& p
   Builder b{error};
   uint8_t n = 0;
   bool fifo_placed = false, lds_group_placed = false;
+  bool push_failed = false;
   auto push = [&](ShaderReg reg, uint32_t value) {
     const RegVariant* v = find_register(reg, *level);
+    if (v == nullptr || n >= sizeof(out->writes) / sizeof(out->writes[0])) [[unlikely]] {
+      push_failed = true;   // a register the stage table names but the level's database lacks, or more writes than the result holds
+      return;
+    }
     out->writes[n++] = RegWrite{v->address, value, reg};
   };
 
@@ -441,6 +446,10 @@ ProgramStatus build_program_registers(const IsaTarget& t, const ShaderProgram& p
     } else if (p.late_alloc != 0) [[unlikely]] {
       return ProgramStatus::NotOnLevel;
     }
+  }
+  if (push_failed) [[unlikely]] {
+    *out = ProgramRegisters();
+    return ProgramStatus::NotOnLevel;
   }
   out->count = n;
   return ProgramStatus::Ok;

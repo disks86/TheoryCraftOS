@@ -948,12 +948,18 @@ bool Compiler::layout() {
     vo.hw = ngg_vs ? HwStage::Gs : HwStage::Vs;
     vo.ngg = ngg_vs;
     // (the whole row of the stage: the largest VGPR_COMP_CNT it takes; the program states the one it needs in vgpr_comp_cnt)
-    Optional<VgprLayout> lv;
-    for (uint32_t cnt = 4; cnt-- > 0 && !lv.has_value();) {
+    VgprLayout layout;
+    bool have_layout = false;
+    for (uint32_t cnt = 4; cnt-- > 0 && !have_layout;) {
       vo.comp_cnt = static_cast<uint8_t>(cnt);
-      lv = launch_vgprs(t_, VgprStage::Vertex, vo);
+      const Optional<VgprLayout> row = launch_vgprs(t_, VgprStage::Vertex, vo);
+      if (row.has_value()) {
+        layout = *row;
+        have_layout = true;
+      }
     }
-    if (!lv.has_value()) [[unlikely]] return unsupported("the level has no vertex stage for this ABI");
+    if (!have_layout) [[unlikely]] return unsupported("the level has no vertex stage for this ABI");
+    const VgprLayout* lv = &layout;
     bool found_vertex = false, found_instance = false;
     uint32_t last = 0;
     for (uint32_t k = 0; k < lv->count && k < 8; ++k) {

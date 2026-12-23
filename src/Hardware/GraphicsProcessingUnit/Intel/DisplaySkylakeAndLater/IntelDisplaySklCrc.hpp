@@ -34,7 +34,7 @@ enum class CrcSource : uint8_t { Plane1, Plane2, Plane3, Plane4, Plane5, Plane6,
 // The PIPE_CRC_CTL [30:28] code (plane 1 0, 2 2, 3 6, 4 7, 5 5, 6 3, 7 1, pipe output 4).
 [[nodiscard]] uint32_t crc_source_code(CrcSource source);
 
-enum class CrcStatus : uint8_t { Ok, NoSuchPipe, NoSuchPlane, DeviceNotAnswering };
+enum class [[nodiscard]] CrcStatus : uint8_t { Ok, NoSuchPipe, NoSuchPlane, DeviceNotAnswering };
 const char* crc_status_name(CrcStatus status);
 
 class IntelDisplaySklCrc {
@@ -70,7 +70,7 @@ struct VgaAccess {
   bool legacy_io_owned = false;                           // discrete: the VGA arbiter / bridge gave the GPU the legacy range
 };
 
-enum class VgaStatus : uint8_t {
+enum class [[nodiscard]] VgaStatus : uint8_t {
   Ok,                // blanked through the sequencer and disabled
   DecodeOff,         // VGA_DISABLE set in the host bridge: only CPU_VGACNTRL written
   NoLegacyIo,        // the I/O range is not reachable: only CPU_VGACNTRL written

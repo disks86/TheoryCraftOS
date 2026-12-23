@@ -32,8 +32,8 @@
 //   device (NvEvoDisplayDevice).
 //
 // INvEvoRmDisplay is the family unit's: it encodes each call as the RM control or allocation GspRm.md names (the structure layouts of
-// both RM versions are in GspRm.R535Structures.md and GspRm.R570Structures.md) and decodes the reply. The modeset through RM (SOR
-// assignment, DP link training, stream configuration, HDMI and audio controls of 12.4) is W6 in the status file.
+// both RM versions are in GspRm.R535Structures.md and GspRm.R570Structures.md) and decodes the reply. The mode set through RM (SOR
+// assignment, DP link training, stream configuration, HDMI and audio controls of 12.4) is NvEvoRmOutputEngine (NvEvoRmOutput.hpp).
 //
 // Locking: NvEvoRmDisplay is used by the display's owner from one thread (RM calls sleep); NvEvoRmRamht is not shared.
 #pragma once
@@ -154,6 +154,46 @@ struct NvEvoRmConnector {
   uint32_t location = 0;    // which connector of the board (displays on one connector share it)
 };
 
+// ---- Output control (GspRm.md 12.4; the bit fields from GspRm.Constants.md) ----
+
+// NV0073_CTRL_CMD_DP_AUXCH_CTRL `cmd`: REQ_TYPE 1:0, I2C_MOT bit 2, TYPE bit 3 (1 native AUX, 0 I2C over AUX). The reply types are the
+// AUX channel's (DisplayEvo.md 12.11.2): 0 ACK, 1 NACK, 2 DEFER, 4 I2C NACK, 8 I2C DEFER.
+namespace rm_aux {
+inline constexpr uint32_t kWrite = 0, kRead = 1, kWriteStatus = 2, kMot = 1u << 2, kNative = 1u << 3;
+inline constexpr uint32_t kReplyAck = 0, kReplyNack = 1, kReplyDefer = 2, kReplyI2cNack = 4, kReplyI2cDefer = 8;
+inline constexpr uint32_t kMaxBytes = 16;   // NV0073_CTRL_DP_AUXCH_MAX_DATA_SIZE
+inline constexpr uint32_t kTries = 3;       // 12.4: a deferred transfer is tried up to 3 times
+}  // namespace rm_aux
+// NV0073_CTRL_CMD_DP_CTRL `cmd` bits.
+namespace rm_dp_cmd {
+inline constexpr uint32_t kSetLaneCount = 1u << 0, kSetLinkBw = 1u << 1, kDisableDownspread = 1u << 2, kMultiStream = 1u << 4,
+                          kEnhancedFraming = 1u << 7, kPostLtAdjGranted = 1u << 10, kTrainPhyRepeater = 1u << 13, kFallbackConfig = 1u << 14,
+                          kEnableFec = 1u << 15, kDisableLinkConfig = 1u << 31;
+inline constexpr uint32_t kTries = 3;       // 12.4: each training is tried 3 times
+}  // namespace rm_dp_cmd
+// NV0073_CTRL_CMD_DP_CTRL `data`: SET_LANE_COUNT 4:0, SET_LINK_BW 15:8 (the DPCD rate code), SET_ENHANCED_FRAMING bit 18, TARGET 22:19 (0
+// the sink, 1 + n PHY repeater n).
+constexpr uint32_t nv_evo_rm_dp_data(uint32_t lanes, uint32_t bw, bool enhanced_framing, uint32_t target) {
+  return (lanes & 0x1fu) | (bw & 0xffu) << 8 | uint32_t{enhanced_framing} << 18 | (target & 0xfu) << 19;
+}
+struct NvEvoRmDpCtrl {
+  uint32_t cmd = 0;
+  uint32_t data = 0;            // in: the request; out: what RM set
+  uint32_t err = 0;             // out: non-zero when the training failed
+  uint32_t retry_time_ms = 0;
+};
+// NV0073_CTRL_CMD_DP_CONFIG_STREAM of a single stream (bMST 0, the SST fields).
+struct NvEvoRmDpStream {
+  uint32_t head = 0;
+  uint32_t sor = 0;
+  uint32_t link = 0;            // dpLink: 0 sublink A, 1 sublink B
+  uint32_t h_blank_symbols = 0;
+  uint32_t v_blank_symbols = 0;
+  bool enhanced_framing = false;
+  uint32_t tu_size = 64;
+  uint32_t watermark = 0;
+};
+
 class INvEvoRmDisplay {
  public:
   // NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM: the instance memory (FBMEM, write-combined).
@@ -182,6 +222,26 @@ class INvEvoRmDisplay {
   [[nodiscard]] virtual NvEvoStatus connect_state(uint32_t mask, uint32_t& connected) = 0;
   // NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2: the bytes copied into `out` (0: none).
   virtual uint32_t edid(uint32_t display, ByteView out) = 0;
+
+  // --- Output control (12.4)
+  // NV0073_CTRL_CMD_DFP_ASSIGN_SOR for `display`: `exclude_mask` the SORs in use by other heads (sorExcludeMask), `audio` the audio flag
+  // (FLAGS_AUDIO_OPTIMAL); `sor` the SOR the reply's sorAssignListWithTag gives the display.
+  [[nodiscard]] virtual NvEvoStatus dfp_assign_sor(uint32_t display, uint32_t exclude_mask, bool audio, uint32_t& sor) = 0;
+  // NV0073_CTRL_CMD_DP_AUXCH_CTRL, one transfer of at most 16 bytes: `size` the bytes asked for (in) and moved (out), `data` the bytes
+  // (written from, read into), `reply` the reply type. The implementer encodes the size as RM wants it.
+  [[nodiscard]] virtual NvEvoStatus dp_aux(uint32_t display, uint32_t cmd, uint32_t address, ByteView data, uint32_t& size, uint32_t& reply) = 0;
+  // NV0073_CTRL_CMD_DP_CTRL: link training of `display` (`io.err`, `io.data` from the reply).
+  [[nodiscard]] virtual NvEvoStatus dp_ctrl(uint32_t display, NvEvoRmDpCtrl& io) = 0;
+  // NV0073_CTRL_CMD_DP_GET_CAPS of SOR `sor`: bHasIncreasedWatermarkLimits.
+  [[nodiscard]] virtual NvEvoStatus dp_caps(uint32_t sor, bool& increased_watermark) = 0;
+  // NV0073_CTRL_CMD_DP_CONFIG_STREAM (SST).
+  [[nodiscard]] virtual NvEvoStatus dp_config_stream(const NvEvoRmDpStream& stream) = 0;
+  // NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_ENABLE.
+  [[nodiscard]] virtual NvEvoStatus hdmi_enable(uint32_t display, bool enable) = 0;
+  // NV0073_CTRL_CMD_DFP_SET_ELD_AUDIO_CAPS: the ELD (at most 96 bytes), CTRL_PD (`present`) and CTRL_ELDV (`eld` not empty).
+  [[nodiscard]] virtual NvEvoStatus eld_audio_caps(uint32_t display, ConstByteView eld, bool present) = 0;
+  // NV0073_CTRL_CMD_DFP_SET_AUDIO_ENABLE.
+  [[nodiscard]] virtual NvEvoStatus audio_enable(uint32_t display, bool enable) = 0;
 
  protected:
   INvEvoRmDisplay() = default;

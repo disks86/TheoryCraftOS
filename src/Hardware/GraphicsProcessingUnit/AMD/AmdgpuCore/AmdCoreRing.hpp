@@ -104,7 +104,7 @@ struct RingDefaults {
 };
 RingDefaults ring_defaults(RingType type);
 // 10.1: roundup_pow2(max_dw_per_submission * 4 * hw_submissions) bytes, in words. Absent on zero or overflow (above 2^31 bytes).
-Optional<uint32_t> ring_size_words(uint32_t max_dw_per_submission, uint32_t hw_submissions);
+[[nodiscard]] Optional<uint32_t> ring_size_words(uint32_t max_dw_per_submission, uint32_t hw_submissions);
 
 struct RingConfig {
   RingType type = RingType::kGfx;
@@ -192,7 +192,7 @@ struct JobTimeouts {
 };
 inline constexpr uint32_t kDefaultJobTimeoutMs = 2000;
 inline constexpr uint32_t kFenceFallbackPollMs = 500;
-Optional<uint32_t> job_timeout_ms(const JobTimeouts& timeouts, RingType type);
+[[nodiscard]] Optional<uint32_t> job_timeout_ms(const JobTimeouts& timeouts, RingType type);
 
 // 10.6: the fence sequence of one ring. Sequence numbers are 64-bit here; the engine writes their low 32 bits to the ring's fence slot.
 // At most 2 * hw_submissions jobs are in flight (the slot of `seq & (2 * hw_submissions - 1)` must be free again).
@@ -203,7 +203,7 @@ class AmdCoreFences {
   bool valid() const { return slots_ != 0; }
 
   // The next sequence number for a job, or absent when its slot is still held by an unfinished job (the caller waits and retries).
-  Optional<uint64_t> next();
+  [[nodiscard]] Optional<uint64_t> next();
   // Reads the fence slot and signals every job up to the value found (the end-of-pipe interrupt's thread half, or the 500 ms timer).
   // Returns the last signalled sequence number.
   uint64_t process();

@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyVblank.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyRegisters.hpp"
 
 namespace hardware::intel_display_legacy {
 
@@ -40,6 +41,35 @@ DisplayStatus wait_frames(const DisplayIo& io, uint8_t pipe, uint32_t frames, bo
       if (io.time().now_us() >= deadline) [[unlikely]] return DisplayStatus::Timeout;
       io.delay_us(kFramePollUs);
     }
+  }
+  return DisplayStatus::Ok;
+}
+
+namespace {
+
+constexpr uint64_t kScanlinePollUs = 10;
+
+// Polls PIPEDSL until the line is (or is not) below `start`, bounded by kFrameTimeoutUs.
+[[nodiscard]] bool wait_scanline_side(const DisplayIo& io, uint8_t pipe, uint32_t start, bool below) {
+  const uint64_t begin = io.time().now_us();
+  for (;;) {
+    const uint32_t line = reg::kPipedslLineMask.take(io.read(reg::kPipedsl, pipe));
+    if ((line < start) == below) return true;
+    if (io.time().now_us() - begin >= kFrameTimeoutUs) [[unlikely]] return false;
+    io.delay_us(kScanlinePollUs);
+  }
+}
+
+}  // namespace
+
+DisplayStatus wait_vblanks(const DisplayIo& io, uint8_t pipe, const DisplayMode& mode, uint32_t count) {
+  if (pipe >= io.map().pipes()) [[unlikely]] return DisplayStatus::InvalidArgument;
+  if (has_g4x_frame_counter(io.platform())) return wait_frames(io, pipe, count, true);
+  // The line the vertical blank starts on as PIPEDSL counts it (field lines when interlaced).
+  const uint32_t blank = mode.vblank_start != 0 ? mode.vblank_start : mode.vdisplay;
+  const uint32_t start = mode.interlace ? (blank + 1) / 2 : blank;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!wait_scanline_side(io, pipe, start, true) || !wait_scanline_side(io, pipe, start, false)) [[unlikely]] return DisplayStatus::Timeout;
   }
   return DisplayStatus::Ok;
 }

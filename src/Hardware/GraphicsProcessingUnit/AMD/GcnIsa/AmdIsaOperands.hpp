@@ -114,11 +114,11 @@ constexpr uint32_t vgpr_msb(const Operand& operand) { return operand.kind == Ope
 enum class OperandSize : uint8_t { Bits16, Bits32, Bits64 };
 // The inline constant whose value is `bits` for an operand of `size` read as a float or integer instruction operand: integers -16..64
 // sign-extended to the size, then the float constants in the size's format, then 1/(2*pi) from GFX8 on. Empty when none is.
-Optional<Operand> inline_constant(const IsaTarget& target, uint64_t bits, OperandSize size, bool float_operand);
+[[nodiscard]] Optional<Operand> inline_constant(const IsaTarget& target, uint64_t bits, OperandSize size, bool float_operand);
 // The smallest source for `bits`: an inline constant, else a 32-bit literal, else (GFX12.5, GFX13, 64-bit operands of non-VOP3 formats)
 // a 64-bit literal. A 64-bit float whose low 32 bits are zero takes a 32-bit literal (the high half); a 64-bit integer that is a sign- or
 // zero-extended 32-bit value takes a 32-bit literal. Empty when only a 64-bit literal would do and the target or format has none.
-Optional<Operand> constant_operand(const IsaTarget& target, uint64_t bits, OperandSize size, bool float_operand, bool allow_literal64);
+[[nodiscard]] Optional<Operand> constant_operand(const IsaTarget& target, uint64_t bits, OperandSize size, bool float_operand, bool allow_literal64);
 
 // Packed 16-bit operands (VOP3P, GFX9+; 5.3). An inline constant supplies one 32-bit value and opsel/opsel_hi pick the half each lane
 // half reads.
@@ -129,7 +129,7 @@ struct PackedConstant {
 };
 // The inline constant that gives the packed pair `bits` (low half [15:0], high half [31:16]) to an instruction of `type`; empty when none
 // does. `vop2_fmac` is the VOP2 v_pk_fmac_f16 of GFX11+, which receives an f16 constant in both halves and has no opsel.
-Optional<PackedConstant> packed_constant(const IsaTarget& target, uint32_t bits, PackedType type, bool vop2_fmac = false);
+[[nodiscard]] Optional<PackedConstant> packed_constant(const IsaTarget& target, uint32_t bits, PackedType type, bool vop2_fmac = false);
 
 // The bit patterns of the float inline constants (index as InlineFloat; 8 is 1/(2*pi)).
 uint64_t inline_float_bits(uint32_t which, OperandSize size);

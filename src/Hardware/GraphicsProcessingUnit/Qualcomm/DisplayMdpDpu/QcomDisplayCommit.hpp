@@ -87,6 +87,10 @@ class CommitPath {
   //  - command: wait for the previous frame's done if one is still pending, flush, START, wait for the CTL start, then for done;
   //  - writeback: flush, START, wait for WB done.
   [[nodiscard]] CommitError commit();
+  // Video mode with a step between the flush and the wait: the first frame of a display path turns the INTF timing engine on there, so
+  // that the engine starts with the flushed configuration (the vsync it then raises completes the commit). Other modes ignore the step.
+  using AfterFlush = void (*)(void* context);
+  [[nodiscard]] CommitError commit(AfterFlush after_flush, void* context);
 
   // Command mode in two halves, so that the caller can prepare the next frame while one is sent: start_frame() waits for a frame
   // still pending, flushes, writes START and waits for the CTL start interrupt; wait_frame_done() waits for its PINGPONG done.
@@ -98,7 +102,7 @@ class CommitPath {
   // Waits until the counter of `irq` differs from `seen`.
   [[nodiscard]] CommitError wait_for(IrqIndex irq, uint32_t seen, uint32_t timeout_us);
   void poll_once();
-  [[nodiscard]] CommitError commit_video();
+  [[nodiscard]] CommitError commit_video(AfterFlush after_flush, void* context);
   [[nodiscard]] CommitError commit_writeback();
 
   DpuInterrupts& irqs_;

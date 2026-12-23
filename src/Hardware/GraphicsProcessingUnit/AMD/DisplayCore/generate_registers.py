@@ -266,6 +266,32 @@ REGISTERS = [
     ('CursorHotSpot', 'CURSOR{n}_CURSOR_HOT_SPOT|CURSOR0_{n}_CURSOR_HOT_SPOT|CURSOR{n}_0_CURSOR_HOT_SPOT~HUBP{n}_DCHUBP_CNTL'),
     ('CursorDstOffset', 'CURSOR{n}_CURSOR_DST_OFFSET|CURSOR0_{n}_CURSOR_DST_OFFSET|CURSOR{n}_0_CURSOR_DST_OFFSET~HUBP{n}_DCHUBP_CNTL'),
     ('CursorSettings', 'HUBPREQ{n}_CURSOR_SETTINGS|HUBPREQ{n}_CURSOR_SETTINS'),
+    # Per-pipe DLG/TTU timing and request sizes (11.6): the values the bandwidth model computes for each pipe
+    ('DlgBlankOffset0', 'HUBPREQ{n}_BLANK_OFFSET_0'),
+    ('DlgBlankOffset1', 'HUBPREQ{n}_BLANK_OFFSET_1'),
+    ('DlgDstDimensions', 'HUBPREQ{n}_DST_DIMENSIONS'),
+    ('DlgDstAfterScaler', 'HUBPREQ{n}_DST_AFTER_SCALER'),
+    ('DlgPrefetchSettings', 'HUBPREQ{n}_PREFETCH_SETTINGS|HUBPREQ{n}_PREFETCH_SETTINS'),
+    ('DlgPrefetchSettingsC', 'HUBPREQ{n}_PREFETCH_SETTINGS_C|HUBPREQ{n}_PREFETCH_SETTINS_C'),
+    ('DlgPerLineDeliveryPre', 'HUBPREQ{n}_PER_LINE_DELIVERY_PRE'),
+    ('DlgPerLineDelivery', 'HUBPREQ{n}_PER_LINE_DELIVERY'),
+    ('DlgRefFreqToPixFreq', 'HUBPREQ{n}_REF_FREQ_TO_PIX_FREQ'),
+    ('DlgDstYDeltaDrqLimit', 'HUBPREQ{n}_DST_Y_DELTA_DRQ_LIMIT'),
+    ('TtuQosWm', 'HUBPREQ{n}_DCN_TTU_QOS_WM'),
+    ('TtuGlobalCntl', 'HUBPREQ{n}_DCN_GLOBAL_TTU_CNTL'),
+    ('TtuSurf0Cntl0', 'HUBPREQ{n}_DCN_SURF0_TTU_CNTL0'),
+    ('TtuSurf0Cntl1', 'HUBPREQ{n}_DCN_SURF0_TTU_CNTL1'),
+    ('TtuSurf1Cntl0', 'HUBPREQ{n}_DCN_SURF1_TTU_CNTL0'),
+    ('TtuSurf1Cntl1', 'HUBPREQ{n}_DCN_SURF1_TTU_CNTL1'),
+    ('TtuCur0Cntl0', 'HUBPREQ{n}_DCN_CUR0_TTU_CNTL0'),
+    ('TtuCur0Cntl1', 'HUBPREQ{n}_DCN_CUR0_TTU_CNTL1'),
+    ('TtuCur1Cntl0', 'HUBPREQ{n}_DCN_CUR1_TTU_CNTL0'),
+    ('TtuCur1Cntl1', 'HUBPREQ{n}_DCN_CUR1_TTU_CNTL1'),
+    ('DchubpReqSizeConfig', 'HUBP{n}_DCHUBP_REQ_SIZE_CONFIG'),
+    ('DchubpReqSizeConfigC', 'HUBP{n}_DCHUBP_REQ_SIZE_CONFIG_C'),
+] + [('DlgVblankParameters%d' % k, 'HUBPREQ{n}_VBLANK_PARAMETERS_%d' % k) for k in range(7)] + [
+] + [('DlgFlipParameters%d' % k, 'HUBPREQ{n}_FLIP_PARAMETERS_%d' % k) for k in range(7)] + [
+] + [('DlgNomParameters%d' % k, 'HUBPREQ{n}_NOM_PARAMETERS_%d' % k) for k in range(8)] + [
     # DCHUBBUB arbiter and watermarks (11.6, 15.4); {L} is the watermark set A..D (instances 0..3)
     ('DchubbubArbDfReqOutstand', 'DCHUBBUB_ARB_DF_REQ_OUTSTAND'),
     ('DchubbubWmDataUrgency', 'DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_{L}'),
@@ -444,6 +470,12 @@ REGISTERS = [
     ('CrtcDoubleBufferControl', 'CRTC{n}_CRTC_DOUBLE_BUFFER_CONTROL'),
     ('CrtcMasterUpdateMode', 'CRTC{n}_CRTC_MASTER_UPDATE_MODE'),
     ('CrtcMasterUpdateLock', 'CRTC{n}_CRTC_MASTER_UPDATE_LOCK'),
+    # DCE 7.1 steps 2 and 3: the pre-fetch unit (DCE 11.x) and the underlay clock (DCE 11.0)
+    ('DvmmPteReq', 'DVMM_PTE_REQ'),
+    ('UnpDvmmPteControl', 'UNP_DVMM_PTE_CONTROL'),
+    ('DcfevClockControl', 'DCFEV_CLOCK_CONTROL'),
+    # DCN 7.2 step 12: the DIO memories powered down when unused
+    ('DioMemPwrCtrl', 'DIO_MEM_PWR_CTRL'),
     ('GrphEnable', 'DCP{n}_GRPH_ENABLE'),
     ('GrphControl', 'DCP{n}_GRPH_CONTROL'),
     ('GrphPrimarySurfaceAddress', 'DCP{n}_GRPH_PRIMARY_SURFACE_ADDRESS'),
@@ -451,6 +483,17 @@ REGISTERS = [
     ('GrphPitch', 'DCP{n}_GRPH_PITCH'),
     ('GrphUpdate', 'DCP{n}_GRPH_UPDATE'),
     ('GrphFlipControl', 'DCP{n}_GRPH_FLIP_CONTROL'),
+    # DCE surface set-up and stereo flips (12.2.6, 9.3 DCE) and the CRTC count control the driver writes after the VBIOS timing
+    ('GrphSwapCntl', 'DCP{n}_GRPH_SWAP_CNTL'),
+    ('GrphSecondarySurfaceAddress', 'DCP{n}_GRPH_SECONDARY_SURFACE_ADDRESS'),
+    ('GrphSecondarySurfaceAddressHigh', 'DCP{n}_GRPH_SECONDARY_SURFACE_ADDRESS_HIGH'),
+    ('GrphXStart', 'DCP{n}_GRPH_X_START'),
+    ('GrphYStart', 'DCP{n}_GRPH_Y_START'),
+    ('GrphXEnd', 'DCP{n}_GRPH_X_END'),
+    ('GrphYEnd', 'DCP{n}_GRPH_Y_END'),
+    ('PrescaleGrphControl', 'DCP{n}_PRESCALE_GRPH_CONTROL'),
+    ('HwRotation', 'DCP{n}_HW_ROTATION'),
+    ('CrtcCountControl', 'CRTC{n}_CRTC_COUNT_CONTROL'),
     # DCE interrupts (DisplayCore.md 14)
     ('CrtcInterruptControl', 'CRTC{n}_CRTC_INTERRUPT_CONTROL'),
     ('CrtcVUpdateIntStatus', 'CRTC{n}_CRTC_V_UPDATE_INT_STATUS'),
@@ -513,6 +556,43 @@ REGISTERS = [
     ('DpDphySym32TpSqPulse', 'DP_DPHY_SYM32{n}_DP_DPHY_SYM32_TP_SQ_PULSE'),
     ('DpDphySym32TpCustom0', 'DP_DPHY_SYM32{n}_DP_DPHY_SYM32_TP_CUSTOM0'),
     ('RdpcsPhyCntl6', 'RDPCSTX{n}_RDPCSTX_PHY_CNTL6|RDPCSPIPE{n}_RDPCSPIPE_PHY_CNTL6'),
+    # HPO HDMI FRL (DisplayCore.md 12.13, Sequences.md 2): one link and one stream encoder, not instanced. The generic packet line
+    # registers are spelled with {n} (instance 0, 2, ..) up to slot 9 and with the numbers written out above (DCN 6.0: all of them).
+    ('HdmiLinkEncControl', 'HDMI_LINK_ENC_CONTROL'),
+    ('HdmiLinkEncClkCtrl', 'HDMI_LINK_ENC_CLK_CTRL'),
+    ('HdmiFrlEncConfig', 'HDMI_FRL_ENC_CONFIG'),
+    ('HdmiFrlEncConfig2', 'HDMI_FRL_ENC_CONFIG{n}@2|HDMI_FRL_ENC_CONFIG2'),
+    ('HdmiFrlEncMemCtrl', 'HDMI_FRL_ENC_MEM_CTRL'),
+    ('HdmiStreamEncClockControl', 'HDMI_STREAM_ENC_CLOCK_CONTROL'),
+    ('HdmiStreamEncInputMuxControl', 'HDMI_STREAM_ENC_INPUT_MUX_CONTROL'),
+    ('HdmiStreamEncAudioControl', 'HDMI_STREAM_ENC_AUDIO_CONTROL'),
+    ('HdmiStreamEncRampFifo0', 'HDMI_STREAM_ENC_CLOCK_RAMP_ADJUSTER_FIFO_STATUS_CONTROL0'),
+    ('HdmiStreamEncRampFifo2', 'HDMI_STREAM_ENC_CLOCK_RAMP_ADJUSTER_FIFO_STATUS_CONTROL2'),
+    ('HdmiTbEncControl', 'HDMI_TB_ENC_CONTROL'),
+    ('HdmiTbEncPixelFormat', 'HDMI_TB_ENC_PIXEL_FORMAT'),
+    ('HdmiTbEncPacketControl', 'HDMI_TB_ENC_PACKET_CONTROL'),
+    ('HdmiTbEncAcrPacketControl', 'HDMI_TB_ENC_ACR_PACKET_CONTROL'),
+    ('HdmiTbEncVbiPacketControl1', 'HDMI_TB_ENC_VBI_PACKET_CONTROL1'),
+    ('HdmiTbEncGcControl', 'HDMI_TB_ENC_GC_CONTROL'),
+    ('HdmiTbEncGenericPacketControl0', 'HDMI_TB_ENC_GENERIC_PACKET_CONTROL0'),
+    ('HdmiTbEncGenericPacketControl1', 'HDMI_TB_ENC_GENERIC_PACKET_CONTROL1'),
+    ('HdmiTbEncGenericPacket01Line', 'HDMI_TB_ENC_GENERIC_PACKET{n}_1_LINE@0|HDMI_TB_ENC_GENERIC_PACKET0_1_LINE'),
+    ('HdmiTbEncGenericPacket23Line', 'HDMI_TB_ENC_GENERIC_PACKET{n}_3_LINE@2|HDMI_TB_ENC_GENERIC_PACKET2_3_LINE'),
+    ('HdmiTbEncGenericPacket45Line', 'HDMI_TB_ENC_GENERIC_PACKET{n}_5_LINE@4|HDMI_TB_ENC_GENERIC_PACKET4_5_LINE'),
+    ('HdmiTbEncGenericPacket67Line', 'HDMI_TB_ENC_GENERIC_PACKET{n}_7_LINE@6|HDMI_TB_ENC_GENERIC_PACKET6_7_LINE'),
+    ('HdmiTbEncGenericPacket89Line', 'HDMI_TB_ENC_GENERIC_PACKET{n}_9_LINE@8|HDMI_TB_ENC_GENERIC_PACKET8_9_LINE'),
+    ('HdmiTbEncGenericPacket1011Line', 'HDMI_TB_ENC_GENERIC_PACKET10_11_LINE'),
+    ('HdmiTbEncGenericPacket1213Line', 'HDMI_TB_ENC_GENERIC_PACKET12_13_LINE'),
+    ('HdmiTbEncGenericPacket14Line', 'HDMI_TB_ENC_GENERIC_PACKET14_LINE'),
+    ('HdmiTbEncDbControl', 'HDMI_TB_ENC_DB_CONTROL'),
+    ('HdmiTbEncAcrCts', 'HDMI_TB_ENC_ACR_{n}_0'),
+    ('HdmiTbEncAcrN', 'HDMI_TB_ENC_ACR_{n}_1'),
+    ('HdmiTbEncMetadataPacketControl', 'HDMI_TB_ENC_METADATA_PACKET_CONTROL'),
+    ('HdmiTbEncHActiveBlank', 'HDMI_TB_ENC_H_ACTIVE_BLANK'),
+    ('HdmiTbEncHcActiveBlank', 'HDMI_TB_ENC_HC_ACTIVE_BLANK'),
+    ('HdmiTbEncCrcCntl', 'HDMI_TB_ENC_CRC_CNTL'),
+    ('HdmiTbEncMode', 'HDMI_TB_ENC_MODE'),
+    ('DmeControl', 'DME{n}_DME_CONTROL'),
 ]
 
 # HPO register groups the companions list only in part (DCN 6.0 lists them in full): (anchor C++ register's companion name, the
@@ -561,12 +641,32 @@ MATRIX_BLOCKS = [   # (C++ prefix, mode register, set A first register, set B fi
      'MPCC_MCM{n}_MPC_MCM_SECOND_GAMUT_REMAP_C11_C12_B', 'MPCC_MCM{n}_MPCC_MCM_SECOND_GAMUT_REMAP_COEF_FORMAT'),
     ('RmcmGamutRemap', 'MPC_RMCM{n}_MPC_RMCM_GAMUT_REMAP_MODE', 'MPC_RMCM{n}_MPC_RMCM_GAMUT_REMAP_C11_C12_A',
      'MPC_RMCM{n}_MPC_RMCM_GAMUT_REMAP_C11_C12_B', 'MPC_RMCM{n}_MPC_RMCM_GAMUT_REMAP_COEF_FORMAT'),
+    ('DwbGamutRemap', 'DWB_GAMUT_REMAP_MODE', 'DWB_GAMUT_REMAPA_C11_C12', 'DWB_GAMUT_REMAPB_C11_C12', 'DWB_GAMUT_REMAP_COEF_FORMAT'),
+    # DCN 1.0 output CSC (11.2): set A is CM_OCSC_C*, set B CM_COMB_C*
+    ('DppOcsc', 'CM{n}_CM_OCSC_CONTROL', 'CM{n}_CM_OCSC_C11_C12', 'CM{n}_CM_COMB_C11_C12', None),
 ]
+# DCN 1.0 has no CM_ICSC_B_*: its input CSC's second set is CM_COMA_C* (11.2).
+MATRIX_B_ALTERNATIVES = {'CM{n}_CM_ICSC_B_C11_C12': 'CM{n}_CM_COMA_C11_C12'}
+# The DCN 1.0 and 2.x register shape of the RAM curves (DisplayCore.md 11.2): a LUT_WRITE_EN_MASK (MPCC_OGAM_LUT_RAM_CONTROL) register with
+# the write mask and the bank written, SLOPE_CNTL where DCN 3 has START_SLOPE_CNTL, no START_BASE_CNTL, END_CNTL1/2 right after the slopes
+# and the region pairs after them. (C++ prefix, companion prefix, mode register suffix, write register suffix, region pairs.) The
+# registers DCN 3 shares by name (Blndgam/Ogam LUT_INDEX, LUT_DATA, START_CNTL_B, END_CNTL1/2_B, REGION_0_1) are the PWL_BLOCKS ones.
+LEGACY_PWL_BLOCKS = [
+    ('Dgam', 'CM{n}_CM_DGAM_', 'CONTROL', 'LUT_WRITE_EN_MASK', 8),
+    ('Rgam', 'CM{n}_CM_RGAM_', 'CONTROL', 'LUT_WRITE_EN_MASK', 17),
+    ('Blndgam', 'CM{n}_CM_BLNDGAM_', None, 'LUT_WRITE_EN_MASK', 17),
+    ('Ogam', 'MPCC_OGAM{n}_MPCC_OGAM_', 'MODE', 'LUT_RAM_CONTROL', 17),
+]
+LEGACY_PWL_LAYOUT = {'START_CNTL': (0, 1), 'SLOPE_CNTL': (3, 1), 'END_CNTL1': (6, 2), 'END_CNTL2': (7, 2), 'REGION': 12}
 # Bank layouts in dwords from RAMA_START_CNTL_B. Channels B, G, R follow each other (END_CNTL1/2 interleave, so their channel stride is
 # 2); REGION_{2k}_{2k+1} is REGION_0_1 + k for k = 0..16; bank B is bank A + the bank size.
 PWL_LAYOUT = {'START_CNTL': (0, 1), 'START_SLOPE_CNTL': (3, 1), 'START_BASE_CNTL': (6, 1), 'END_CNTL1': (9, 2), 'END_CNTL2': (10, 2),
               'OFFSET': (15, 1), 'REGION': 18, 'BANK': 35}
 SHAPER_LAYOUT = {'START_CNTL': (0, 1), 'END_CNTL': (3, 1), 'REGION': 6, 'BANK': 23}
+# The DWB output gamma (Sequences 4.7): the DCN 3 PWL shape except that START_BASE_CNTL and START_SLOPE_CNTL alternate per channel.
+DWB_PWL_PREFIX = 'DWB_OGAM_'
+DWB_PWL_LAYOUT = {'START_CNTL': (0, 1), 'START_BASE_CNTL': (3, 2), 'START_SLOPE_CNTL': (4, 2), 'END_CNTL1': (9, 2), 'END_CNTL2': (10, 2),
+                  'OFFSET': (15, 1), 'REGION': 18, 'BANK': 35}
 MATRIX_REGISTERS = ['C11_C12', 'C13_C14', 'C21_C22', 'C23_C24', 'C31_C32', 'C33_C34']
 
 for _cpp, _p in PWL_BLOCKS:
@@ -583,7 +683,21 @@ for _cpp, _p in LUT3D_BLOCKS:
                   (_cpp + 'ReadWriteControl', _p + 'READ_WRITE_CONTROL')]
     if _cpp != 'Dpp3dlut':   # fast load (DCN 4.0.1 and later) is an MPC feature
         REGISTERS += [(_cpp + 'FastLoadSelect', _p + 'FAST_LOAD_SELECT'), (_cpp + 'FastLoadStatus', _p + 'FAST_LOAD_STATUS')]
+for _cpp, _p, _mode, _write, _pairs in LEGACY_PWL_BLOCKS:
+    if _mode:
+        REGISTERS.append((_cpp + ('Control' if _mode == 'CONTROL' else 'Mode'), _p + _mode))
+    REGISTERS += [(_cpp + 'LutWriteEnMask' if _write == 'LUT_WRITE_EN_MASK' else _cpp + 'LutRamControl', _p + _write),
+                  (_cpp + 'SlopeCntl', _p + 'RAMA_SLOPE_CNTL_B')]
+    if _cpp in ('Dgam', 'Rgam'):
+        REGISTERS += [(_cpp + 'LutIndex', _p + 'LUT_INDEX'), (_cpp + 'LutData', _p + 'LUT_DATA'), (_cpp + 'StartCntl', _p + 'RAMA_START_CNTL_B'),
+                      (_cpp + 'EndCntl1', _p + 'RAMA_END_CNTL1_B'), (_cpp + 'EndCntl2', _p + 'RAMA_END_CNTL2_B'),
+                      (_cpp + 'Region', _p + 'RAMA_REGION_0_1')]
+REGISTERS += [('IgamLutRwControl', 'CM{n}_CM_IGAM_LUT_RW_CONTROL'),
+              # DCN 1.0 bias and scale (11.2)
+              ('CmBnsValuesR', 'CM{n}_CM_BNS_VALUES_R'), ('CmBnsValuesG', 'CM{n}_CM_BNS_VALUES_G'), ('CmBnsValuesB', 'CM{n}_CM_BNS_VALUES_B')]
 for _cpp, _mode, _a, _b, _format in MATRIX_BLOCKS:
+    if _b in MATRIX_B_ALTERNATIVES:
+        _b = _b + '|' + MATRIX_B_ALTERNATIVES[_b]
     REGISTERS += [(_cpp + 'Mode', _mode), (_cpp + 'CoefA', _a), (_cpp + 'CoefB', _b)]
     if _format:
         REGISTERS.append((_cpp + 'CoefFormat', _format))
@@ -606,6 +720,82 @@ REGISTERS += [
     ('Hubp3dlutDlgParam', 'CURSOR0_{n}_HUBP_3DLUT_DLG_PARAM|CURSOR{n}_0_HUBP_3DLUT_DLG_PARAM~HUBP{n}_DCHUBP_CNTL'),
     ('Hubp3dlutFlConfig', 'HUBP{n}_3DLUT_FL_CONFIG'),
     ('Hubp3dlutFlBiasScale', 'HUBP{n}_3DLUT_FL_BIAS_SCALE'),
+]
+
+# Display writeback (DisplayCore.md 13.1, Sequences.md 3 and 4.7). Every chip has one DWB and one MCIF_WB (Tables section 1), so they
+# are instance 0; the four MCIF_WB buffers are the instances 1..4 of the buffer registers (DCN 2.x writes the buffer number into the
+# register name of MCIF_WB instance 0, DCN 3.0 and later list them as instances 1..4). DWB_OGAM is listed in full by every companion
+# that has it; its bank layout (DWB_PWL_LAYOUT) is checked by check_color_layouts like the other curves.
+REGISTERS += [
+    ('OptcDwbSourceSelect', 'DWB_SOURCE_SELECT'),
+    ('MpcDwbMux', 'MPC_DWB{n}_MUX'),
+    # DCN 2.x converter (CNV) and writeback scaler (WBSCL)
+    ('WbEnable', 'WB_ENABLE'),
+    ('CnvMode', 'CNV_MODE'),
+    ('CnvWindowStart', 'CNV_WINDOW_START'),
+    ('CnvWindowSize', 'CNV_WINDOW_SIZE'),
+    ('CnvUpdate', 'CNV_UPDATE'),
+    ('CnvSourceSize', 'CNV_SOURCE_SIZE'),
+    ('WbSoftReset', 'WB_SOFT_RESET'),
+    ('WbWarmUpModeCtl1', 'WB_WARM_UP_MODE_CTL1'),
+    ('WbsclCoefRamSelect', 'WBSCL_COEF_RAM_SELECT'),
+    ('WbsclCoefRamTapData', 'WBSCL_COEF_RAM_TAP_DATA'),
+    ('WbsclMode', 'WBSCL_MODE'),
+    ('WbsclTapControl', 'WBSCL_TAP_CONTROL'),
+    ('WbsclDestSize', 'WBSCL_DEST_SIZE'),
+    ('WbsclHorzFilterScaleRatio', 'WBSCL_HORZ_FILTER_SCALE_RATIO'),
+    ('WbsclHorzFilterInitYRgb', 'WBSCL_HORZ_FILTER_INIT_Y_RGB'),
+    ('WbsclHorzFilterInitCbcr', 'WBSCL_HORZ_FILTER_INIT_CBCR'),
+    ('WbsclVertFilterScaleRatio', 'WBSCL_VERT_FILTER_SCALE_RATIO'),
+    ('WbsclVertFilterInitYRgb', 'WBSCL_VERT_FILTER_INIT_Y_RGB'),
+    ('WbsclVertFilterInitCbcr', 'WBSCL_VERT_FILTER_INIT_CBCR'),
+    ('WbsclRoundOffset', 'WBSCL_ROUND_OFFSET'),
+    ('WbsclClampYRgb', 'WBSCL_CLAMP_Y_RGB'),
+    ('WbsclClampCbcr', 'WBSCL_CLAMP_CBCR'),
+    ('WbsclOutsidePixStrategy', 'WBSCL_OUTSIDE_PIX_STRATEGY'),
+    # DCN 3.0 and later: frame capture (FC), denormalisation and the DWBCP colour blocks
+    ('DwbEnableClkCtrl', 'DWB_ENABLE_CLK_CTRL'),
+    ('FcModeCtrl', 'FC_MODE_CTRL'),
+    ('FcFlowCtrl', 'FC_FLOW_CTRL'),
+    ('FcWindowStart', 'FC_WINDOW_START'),
+    ('FcWindowSize', 'FC_WINDOW_SIZE'),
+    ('FcSourceSize', 'FC_SOURCE_SIZE'),
+    ('DwbUpdateCtrl', 'DWB_UPDATE_CTRL'),
+    ('DwbOutCtrl', 'DWB_OUT_CTRL'),
+    ('DwbHdrMultCoef', 'DWB_HDR_MULT_COEF'),
+    ('DwbOgamControl', 'DWB_OGAM_CONTROL'),
+    ('DwbOgamLutIndex', 'DWB_OGAM_LUT_INDEX'),
+    ('DwbOgamLutData', 'DWB_OGAM_LUT_DATA'),
+    ('DwbOgamLutControl', 'DWB_OGAM_LUT_CONTROL'),
+    ('DwbOgamStartCntl', 'DWB_OGAM_RAMA_START_CNTL_B'),
+    ('DwbOgamStartSlopeCntl', 'DWB_OGAM_RAMA_START_SLOPE_CNTL_B'),
+    ('DwbOgamEndCntl1', 'DWB_OGAM_RAMA_END_CNTL1_B'),
+    ('DwbOgamEndCntl2', 'DWB_OGAM_RAMA_END_CNTL2_B'),
+    ('DwbOgamRegion', 'DWB_OGAM_RAMA_REGION_0_1|DWB_OGAM_RAMA_REGION_{n}_1@0'),
+    # MMHUBBUB / MCIF_WB
+    ('McifWbBufmgrSwControl', 'MCIF_WB{n}_MCIF_WB_BUFMGR_SW_CONTROL|MCIF_WB_BUFMGR_SW_CONTROL'),
+    ('McifWbBufmgrVceControl', 'MCIF_WB{n}_MCIF_WB_BUFMGR_VCE_CONTROL|MCIF_WB_BUFMGR_VCE_CONTROL'),
+    ('McifWbBufPitch', 'MCIF_WB{n}_MCIF_WB_BUF_PITCH|MCIF_WB_BUF_PITCH'),
+    ('McifWbBufLumaSize', 'MCIF_WB{n}_MCIF_WB_BUF_LUMA_SIZE|MCIF_WB_BUF_LUMA_SIZE'),
+    ('McifWbBufChromaSize', 'MCIF_WB{n}_MCIF_WB_BUF_CHROMA_SIZE|MCIF_WB_BUF_CHROMA_SIZE'),
+    ('McifWbArbitrationControl', 'MCIF_WB{n}_MCIF_WB_ARBITRATION_CONTROL|MCIF_WB_ARBITRATION_CONTROL'),
+    ('McifWbSclkChange', 'MCIF_WB{n}_MCIF_WB_SCLK_CHANGE|MCIF_WB_SCLK_CHANGE'),
+    ('McifWbWatermark', 'MCIF_WB{n}_MCIF_WB_WATERMARK|MCIF_WB_WATERMARK'),
+    ('McifWbNbPstateControl', 'MCIF_WB{n}_MCIF_WB_NB_PSTATE_CONTROL|MCIF_WB_NB_PSTATE_CONTROL'),
+    ('McifWbNbPstateLatencyWatermark', 'MCIF_WB{n}_MCIF_WB_NB_PSTATE_LATENCY_WATERMARK|MCIF_WB_NB_PSTATE_LATENCY_WATERMARK'),
+    ('McifWbWarmUpCntl', 'MCIF_WB{n}_MCIF_WB_WARM_UP_CNTL|MCIF_WB_WARM_UP_CNTL'),
+    ('McifWbMultiLevelQosCtrl', 'MCIF_WB{n}_MULTI_LEVEL_QOS_CTRL|MULTI_LEVEL_QOS_CTRL'),
+    ('McifWbDramSpeedChangeDurationVbi', 'MCIF_WB_DRAM_SPEED_CHANGE_DURATION_VBI'),
+    ('McifWbBufAddrY', 'MCIF_WB{n}_MCIF_WB_BUF_{k}_ADDR_Y@0|MCIF_WB_BUF_{n}_ADDR_Y'),
+    ('McifWbBufAddrC', 'MCIF_WB{n}_MCIF_WB_BUF_{k}_ADDR_C@0|MCIF_WB_BUF_{n}_ADDR_C'),
+    ('McifWbBufAddrYHigh', 'MCIF_WB{n}_MCIF_WB_BUF_{k}_ADDR_Y_HIGH@0|MCIF_WB_BUF_{n}_ADDR_Y_HIGH'),
+    ('McifWbBufAddrCHigh', 'MCIF_WB{n}_MCIF_WB_BUF_{k}_ADDR_C_HIGH@0|MCIF_WB_BUF_{n}_ADDR_C_HIGH'),
+    ('McifWbBufAddrYOffset', 'MCIF_WB{n}_MCIF_WB_BUF_{k}_ADDR_Y_OFFSET@0'),
+    ('McifWbBufAddrCOffset', 'MCIF_WB{n}_MCIF_WB_BUF_{k}_ADDR_C_OFFSET@0'),
+    ('MmhubbubWarmupControlStatus', 'MMHUBBUB_WARMUP_CONTROL_STATUS'),
+    ('MmhubbubWarmupBaseAddrLow', 'MMHUBBUB_WARMUP_BASE_ADDR_LOW'),
+    ('MmhubbubWarmupBaseAddrHigh', 'MMHUBBUB_WARMUP_BASE_ADDR_HIGH'),
+    ('MmhubbubWarmupAddrRegion', 'MMHUBBUB_WARMUP_ADDR_REGION'),
 ]
 
 # Field spellings that differ between versions for one register: (regex, replacement) applied to the normalized companion name.
@@ -769,7 +959,7 @@ def check_color_layouts(tables):
     set's C11_C12), in the same segment, with the same field positions; returns how many listed registers were checked."""
     checked = 0
     channel = {'B': 0, 'G': 1, 'R': 2}
-    groups = [(p, PWL_LAYOUT) for _, p in PWL_BLOCKS] + [(p, SHAPER_LAYOUT) for _, p in SHAPER_BLOCKS]
+    groups = [(p, PWL_LAYOUT) for _, p in PWL_BLOCKS] + [(p, SHAPER_LAYOUT) for _, p in SHAPER_BLOCKS] + [(DWB_PWL_PREFIX, DWB_PWL_LAYOUT)]
     for t in TABLES:
         table = tables[t]
         for prefix, layout in groups:
@@ -803,8 +993,37 @@ def check_color_layouts(tables):
                         return sorted(bits for bits in r.fields.values())
                     assert shape(reg) == shape(model), (t, name)
                 checked += 1
+        for _, prefix, _mode, _write, pairs in LEGACY_PWL_BLOCKS:
+            anchor = table.get(prefix + 'RAMA_START_CNTL_B')
+            if anchor is None or prefix + 'RAMA_SLOPE_CNTL_B' not in table:
+                continue   # not the DCN 1/2 shape on this version
+            layout = LEGACY_PWL_LAYOUT
+            regex = re.compile('^' + re.escape(prefix) + r'RAM([AB])_(?:(%s)_([BGR])|REGION_(\d+)_(\d+))$' %
+                               '|'.join(k for k in layout if k != 'REGION'))
+            for name, reg in table.items():
+                m = regex.match(name)
+                if not m:
+                    continue
+                bank = ord(m.group(1)) - ord('A')
+                if m.group(2):
+                    start, stride = layout[m.group(2)]
+                    delta = start + stride * channel[m.group(3)]
+                    model = table.get(prefix + 'RAMA_%s_B' % m.group(2))
+                else:
+                    lo, hi = int(m.group(4)), int(m.group(5))
+                    assert hi == lo + 1 and lo % 2 == 0 and lo // 2 < pairs, (t, name)
+                    delta = layout['REGION'] + lo // 2
+                    model = table.get(prefix + 'RAMA_REGION_0_1')
+                delta += bank * (layout['REGION'] + pairs)
+                for number, (seg, dword) in reg.instances.items():
+                    aseg, adword = anchor.instances[number]
+                    assert seg == aseg and dword == adword + delta, (t, name, number, dword, adword, delta)
+                if model is not None:
+                    assert sorted(reg.fields.values()) == sorted(model.fields.values()), (t, name)
+                checked += 1
         for _, _mode, a, b, _format in MATRIX_BLOCKS:
-            for first in (a, b):
+            alternatives = [a, b] + ([MATRIX_B_ALTERNATIVES[b]] if b in MATRIX_B_ALTERNATIVES else [])
+            for first in alternatives:
                 if first not in table:
                     continue
                 stem = first[:-len('C11_C12')] if first.endswith('C11_C12') else first[:-len('C11_C12_A')]
@@ -890,6 +1109,20 @@ def emit_color_descriptors(fields):
          'inline constexpr uint32_t kAmdShaperEnd = %d, kAmdShaperRegion = %d, kAmdShaperBank = %d;' % (SHAPER_LAYOUT['END_CNTL'][0],
                                                                                                     SHAPER_LAYOUT['REGION'], SHAPER_LAYOUT['BANK']),
          'inline constexpr uint32_t kAmdColorRegionPairs = 17;   // REGION_0_1 .. REGION_32_33',
+         '// The DWB output gamma bank (DWB_OGAM_RAMA_START_CNTL_B first): START_BASE and START_SLOPE alternate per channel.',
+         'inline constexpr uint32_t kAmdDwbOgamStartBase = %d, kAmdDwbOgamStartSlope = %d, kAmdDwbOgamStartStride = %d;' %
+         (DWB_PWL_LAYOUT['START_BASE_CNTL'][0], DWB_PWL_LAYOUT['START_SLOPE_CNTL'][0], DWB_PWL_LAYOUT['START_SLOPE_CNTL'][1]),
+         'inline constexpr uint32_t kAmdDwbOgamEnd1 = %d, kAmdDwbOgamEnd2 = %d, kAmdDwbOgamEndStride = %d;' %
+         (DWB_PWL_LAYOUT['END_CNTL1'][0], DWB_PWL_LAYOUT['END_CNTL2'][0], DWB_PWL_LAYOUT['END_CNTL1'][1]),
+         'inline constexpr uint32_t kAmdDwbOgamRegion = %d, kAmdDwbOgamBank = %d;' % (DWB_PWL_LAYOUT['REGION'], DWB_PWL_LAYOUT['BANK']),
+         '// The DCN 1.0/2.x RAM curve bank (DGAM, RGAM, DCN 2 BLNDGAM and MPCC OGAM): START_CNTL, SLOPE_CNTL, END_CNTL1/2 interleaved, the',
+         '// region pairs; bank B follows bank A. DGAM has 8 region pairs (16 regions), the others 17.',
+         'inline constexpr uint32_t kAmdLegacyPwlSlope = %d, kAmdLegacyPwlEnd1 = %d, kAmdLegacyPwlEnd2 = %d, kAmdLegacyPwlEndStride = %d;' %
+         (LEGACY_PWL_LAYOUT['SLOPE_CNTL'][0], LEGACY_PWL_LAYOUT['END_CNTL1'][0], LEGACY_PWL_LAYOUT['END_CNTL2'][0],
+          LEGACY_PWL_LAYOUT['END_CNTL1'][1]),
+         'inline constexpr uint32_t kAmdLegacyPwlRegion = %d;' % LEGACY_PWL_LAYOUT['REGION'],
+         'inline constexpr uint32_t kAmdLegacyPwlPairs[%d] = {%s};   // Dgam, Rgam, Blndgam, Ogam' %
+         (len(LEGACY_PWL_BLOCKS), ', '.join(str(b[4]) for b in LEGACY_PWL_BLOCKS)),
          '',
          'struct AmdDisplayPwlBlockRegs {',
          '  AmdDisplayReg control, lut_control, lut_index, lut_data, start, start_slope, end1, end2, region;',

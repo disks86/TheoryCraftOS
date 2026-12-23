@@ -218,9 +218,9 @@ class Nv50Encoder {
   bool d3d10_1() const { return generation_.sm == 12; }         // GT21x (chipset 0xa3-0xaf)
 
  private:
-  Nv50Status encode_alu(const Nv50Instr& instr, Nv50Encoded* out) const;
-  Nv50Status encode_memory(const Nv50Instr& instr, Nv50Encoded* out) const;
-  Nv50Status encode_control(const Nv50Instr& instr, Nv50Encoded* out) const;
+  [[nodiscard]] Nv50Status encode_alu(const Nv50Instr& instr, Nv50Encoded* out) const;
+  [[nodiscard]] Nv50Status encode_memory(const Nv50Instr& instr, Nv50Encoded* out) const;
+  [[nodiscard]] Nv50Status encode_control(const Nv50Instr& instr, Nv50Encoded* out) const;
 
   Generation generation_;
   Nv50ProgramType type_;

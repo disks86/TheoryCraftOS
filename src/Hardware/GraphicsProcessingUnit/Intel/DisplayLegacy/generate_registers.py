@@ -1240,6 +1240,31 @@ def generate_vbt():
                             'vbt', body), len(consts.order), struct_count, field_count
 
 
+def generate_dsi():
+    """The DSI PLL M-divider LFSR codes of section 12.22 (the table after "9-bit LFSR code"), index M - 62."""
+    text = read_doc('DisplayLegacy.md')
+    start = text.index('9-bit LFSR code')
+    body = text[start:text.index('6. Resulting pixel clock', start)]
+    codes = []
+    first = None
+    for row in table_rows(body):
+        low, high = [int(x) for x in re.match(r'^(\d+) to (\d+)$', row[0]).groups()]
+        values = [int(v) for v in row[1].split(',')]
+        assert len(values) == high - low + 1, row
+        if first is None:
+            first = low
+        assert low == first + len(codes), row
+        codes += values
+    assert first == 62 and len(codes) == 39 and all(0 < c < 512 for c in codes) and len(set(codes)) == len(codes)
+    out = ['// The DSI PLL M divider as a 9-bit LFSR code (DisplayLegacy.md section 12.22, DSI PLL step 5), index M - kLfsrFirstM.',
+           'inline constexpr uint32_t kLfsrFirstM = %d;' % first,
+           'inline constexpr uint16_t kLfsr[%d] = {' % len(codes)]
+    for i in range(0, len(codes), 10):
+        out.append('    ' + ', '.join(str(c) for c in codes[i:i + 10]) + ',')
+    out += ['};', '']
+    return companion_header(['The DSI PLL tables of DisplayLegacy.md section 12.22.'], 'dsi_tables', out), len(codes)
+
+
 def write_companions():
     vbt, vbt_consts, vbt_structs, vbt_fields = generate_vbt()
     open(os.path.join(here, 'IntelDisplayLegacyVbtTables.hpp'), 'w', encoding='utf-8').write(vbt)
@@ -1255,6 +1280,9 @@ def write_companions():
     audio, audio_clocks, audio_n = generate_audio()
     open(os.path.join(here, 'IntelDisplayLegacyAudioTables.hpp'), 'w', encoding='utf-8').write(audio)
     print('IntelDisplayLegacyAudioTables.hpp: %d pixel clocks, %d N values' % (audio_clocks, audio_n))
+    dsi, dsi_codes = generate_dsi()
+    open(os.path.join(here, 'IntelDisplayLegacyDsiTables.hpp'), 'w', encoding='utf-8').write(dsi)
+    print('IntelDisplayLegacyDsiTables.hpp: %d LFSR codes' % dsi_codes)
     print('IntelDisplayLegacySdvoTables.hpp: %d constants, %d layouts; IntelDisplayLegacyTvTables.hpp: %d modes' % (sdvo_consts, sdvo_layouts, tv_modes))
 
 

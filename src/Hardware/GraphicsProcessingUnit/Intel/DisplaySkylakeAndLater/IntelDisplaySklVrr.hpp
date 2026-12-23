@@ -111,7 +111,7 @@ struct VrrTimingRegisters {
 [[nodiscard]] VrrTimingRegisters vrr_timing_registers(const DisplayInfo& info, uint32_t set_context_latency, uint32_t vmin, uint32_t vmax,
                                                       uint32_t flipline);
 
-enum class VrrStatus : uint8_t {
+enum class [[nodiscard]] VrrStatus : uint8_t {
   Ok,
   NoVrr,               // version below 11
   NoSuchTranscoder,
@@ -217,7 +217,7 @@ struct CmtgState {
   bool a_enabled = false, b_enabled = false, a_secondary = false, b_secondary = false;
 };
 
-enum class CmtgStatus : uint8_t {
+enum class [[nodiscard]] CmtgStatus : uint8_t {
   Ok,
   NotPresent,
   NeedsModeset,     // sanitize below 20: a transcoder follows a CMTG; only a full mode set can turn it off (nothing was written)

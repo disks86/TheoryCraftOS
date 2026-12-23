@@ -28,6 +28,10 @@
 // ENODATA (stopped by soft recovery), ETIME (its queue was reset), ESRCH (its entity was destroyed before it ran) or ENODEV (the
 // device was lost).
 //
+// A queued job whose dependency is another piece of work's AmdCoreFence (a job of another ring, a sync object) registers a callback on
+// that fence: when it signals, ISchedulerWake::wake() tells the scheduler's owner to call run(), so the job does not wait for an
+// unrelated completion or the poll. (A dependency on a FenceTimeline has no callback; it is seen at the next run().)
+//
 // Locking: one kernel::Mutex guards the scheduler; every public call takes it, so pushes, run(), check_timeout() and the recovery
 // hooks may come from any thread (not from an interrupt handler: the completion interrupt wakes the scheduler thread, which calls
 // run()). ISchedulerRing is called with the lock held and must not call back into the scheduler; ISchedulerTimeout is called without
@@ -37,6 +41,7 @@
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/Driver/Fence.hpp"
 #include "Hardware/Driver/RegisterSpace.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreFence.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.hpp"
 #include "Kernel/Sync.hpp"
 #include "ObjectContainer/Hive.hpp"
@@ -59,7 +64,7 @@ enum class SchedPolicy : uint8_t { kFifo, kRoundRobin };
 
 // AMDGPU_CTX_PRIORITY_* (17.1 CTX and SCHED) as a run queue: UNSET and NORMAL normal, VERY_LOW and LOW low, HIGH and VERY_HIGH high.
 // Absent for any other value (EINVAL).
-Optional<SchedPriority> sched_priority_of_ctx(int32_t ctx_priority);
+[[nodiscard]] Optional<SchedPriority> sched_priority_of_ctx(int32_t ctx_priority);
 // A priority above NORMAL needs CAP_SYS_NICE or the DRM master: 0, kEacces, or kEinval for a value that is not a priority.
 [[nodiscard]] int sched_check_ctx_priority(int32_t ctx_priority, bool privileged);
 
@@ -80,10 +85,13 @@ class SchedContext {
   bool kernel_;
 };
 
-// A job waits until each of these has finished (done or failed: a failed dependency does not cancel the job).
+// A job waits until each of these has finished (done or failed: a failed dependency does not cancel the job): a number on a
+// timeline that outlives the job, or a shared fence (a job of another context or device, a sync object's fence), held until the
+// job leaves the scheduler.
 struct SchedDependency {
   const driver::FenceTimeline* timeline = nullptr;
   uint64_t value = 0;
+  AmdFenceRef fence;   // used when `timeline` is null
 };
 
 // The ring as the scheduler drives it. Called with the scheduler's lock held: must not call back into the scheduler.
@@ -110,10 +118,34 @@ class ISchedulerRing {
 class AmdCoreScheduler;
 struct SchedJob;
 
+// Told that a fence a queued job waits for has signalled: the owner should call run() soon (from its scheduler thread). Called from
+// the signalling thread with that fence's lock held, and perhaps with another scheduler's lock held: it must not call into any
+// scheduler or fence, and must not block.
+class ISchedulerWake {
+ public:
+  virtual void wake(AmdCoreScheduler& scheduler) = 0;
+
+ protected:
+  constexpr ISchedulerWake() = default;
+  ~ISchedulerWake() = default;
+};
+
+// The callback a queued job registers on the fence it waits for.
+class SchedDependencyWaiter final : public AmdFenceCallback {
+ public:
+  void fence_signaled(int error) override;
+
+ private:
+  friend class AmdCoreScheduler;
+  AmdCoreScheduler* scheduler_ = nullptr;
+  AmdCoreFence* watched_ = nullptr;   // the fence it was registered with (kept alive by the job's dependency list)
+};
+
 // One context's queue on one ring. Opaque to callers: they hold the pointer create_entity() returned.
 class SchedEntity {
  public:
   SchedEntity(uint32_t id, SchedPriority priority, SchedContext* context) : id_(id), priority_(priority), context_(context) {}
+  ~SchedEntity() = default;
   SchedEntity(const SchedEntity&) = delete;
   SchedEntity& operator=(const SchedEntity&) = delete;
 
@@ -122,7 +154,8 @@ class SchedEntity {
   static constexpr uint32_t kRememberedErrors = 32;
   uint32_t id_;
   SchedPriority priority_;
-  SchedContext* context_;
+  SchedContext* context_;      // null once destroy_entity() ran: the context may be freed while jobs are still in flight
+  bool orphan_guilty_ = false; // the context's guilt when it let go of the entity (its jobs in flight stay cancelled on a resubmit)
   SchedJob* head_ = nullptr;   // queued jobs, oldest first
   SchedJob* tail_ = nullptr;
   uint32_t queued_ = 0;
@@ -146,6 +179,7 @@ struct SchedJob {
   uint64_t stamp = 0;          // push order (FIFO policy)
   uint64_t hw_sequence = 0;    // the ring's fence, once emitted
   List<SchedDependency> dependencies;
+  SchedDependencyWaiter waiter;  // on the first unsignalled dependency fence while the job heads its entity's queue
   SchedJob* next = nullptr;    // the entity's queue, then the pending list
   uint32_t vram_lost_counter = 0;
   int error = 0;
@@ -160,7 +194,9 @@ enum class TimeoutOutcome : uint8_t {
 // The time-out handler (10.6 to 15.2). Called without the scheduler's lock: it calls stop(), mark_guilty(), restart() or kill().
 class ISchedulerTimeout {
  public:
-  // `job` is the oldest job in flight on `scheduler`'s ring; `context` its context (may be null).
+  // `job` is the oldest job in flight on `scheduler`'s ring; `context` its context (null for kernel work and for a context that has
+  // already let go of its entity). It names the context only: the context's owner may free it during the call, so it is compared,
+  // never dereferenced (blame goes through mark_guilty(), which reads it under the scheduler's lock).
   [[nodiscard]] virtual TimeoutOutcome timed_out(AmdCoreScheduler& scheduler, uint64_t job, const SchedContext* context) = 0;
 
  protected:
@@ -197,10 +233,14 @@ class AmdCoreScheduler {
   void destroy_entity(Entity* entity, uint64_t wait_us);
   // The SCHED ioctl's override: the entity's next jobs are taken from the run queue of `priority`.
   void set_priority(Entity* entity, SchedPriority priority);
+  // Whether the entity has nothing queued and nothing on the ring (it may then move to another scheduler: CS load balancing).
+  bool entity_idle(const Entity* entity) const;
+  // Who is told when a dependency fence of a queued job signals (null: nobody; run() then sees it at the next call).
+  void set_wake(ISchedulerWake* wake);
 
   // Queues `job` (an opaque value passed back to the ring) after `dependencies`. `fence` gets the job's number on the entity's
   // timeline. 0, kEnomem, kEsrch (the entity is being destroyed), kEnodev (the scheduler is dead), kEinval (a null entity or
-  // dependency timeline).
+  // dependency without a timeline or a fence).
   [[nodiscard]] int push(Entity* entity, uint64_t job, ArrayView<const SchedDependency> dependencies, uint64_t* fence);
   driver::FenceTimeline& timeline(Entity* entity);
   // The error of a finished job on the entity, while it is among the entity's last 32 (0 also when unknown).
@@ -215,7 +255,7 @@ class AmdCoreScheduler {
   // ENODEV). True when the handler ran.
   bool check_timeout();
   // The deadline of the oldest job in flight (absent: none in flight, no time-out, or stopped).
-  Optional<uint64_t> deadline_us() const;
+  [[nodiscard]] Optional<uint64_t> deadline_us() const;
 
   // --- recovery hooks (15.2, 15.4).
   // No more emission and no time-out checks; jobs in flight are kept.
@@ -242,7 +282,11 @@ class AmdCoreScheduler {
   void retire_locked();
   void emit_locked();
   SchedJob* pick_locked();
-  bool ready_locked(const SchedJob& job) const;
+  bool ready_locked(SchedJob& job);
+  void unwatch_locked(SchedJob& job);
+  bool guilty_locked(const Entity& entity) const;
+  void dependency_signalled();
+  friend class SchedDependencyWaiter;
   void finish_locked(SchedJob* job, int error);
   void arm_locked();
   void retire_and_emit_locked();
@@ -255,6 +299,7 @@ class AmdCoreScheduler {
   allocators::IAllocator& allocator_;
   ISchedulerRing& ring_;
   ISchedulerTimeout* timeout_;
+  ISchedulerWake* wake_ = nullptr;   // (read by fence callbacks without the lock: atomic)
   driver::ITimeSource& time_;
   Config config_;
   mutable kernel::Mutex lock_;

@@ -31,6 +31,19 @@ constexpr uint64_t kLastFencePollUs = 1000;
 constexpr uint64_t kCompactAfter = 64;
 constexpr uint32_t kMaxGlobalId = 0x7FFF'FFFEu;   // the doorbell table takes IDs below 2^31 - 1
 
+// A queue's seq64 slot as its fences and waiters share it: given back to the area when the last reference goes.
+class SeqSlot final : public AmdUserqFenceSlot {
+ public:
+  SeqSlot(AmdCoreSeq64& seq64, uint32_t index, uint64_t context, uint64_t va) : AmdUserqFenceSlot(context, va), seq64_(seq64), index_(index) {}
+  ~SeqSlot() { seq64_.free(index_); }
+  SeqSlot(const SeqSlot&) = delete;
+  SeqSlot& operator=(const SeqSlot&) = delete;
+
+ private:
+  AmdCoreSeq64& seq64_;
+  uint32_t index_;
+};
+
 MesQueueType mes_type_of(uint32_t ip_type) {
   switch (ip_type) {
     case kIpGfx: return MesQueueType::kGfx;
@@ -244,7 +257,11 @@ int AmdCoreUserqManager::create(const UserqIn& in, bool privileged, uint32_t* qu
   const Optional<AmdCoreSeq64::Slot> slot = device_.seq64().allocate();
   if (!slot) [[unlikely]] return fail(kEnospc);
   q.slot_ = *slot;
-  q.has_slot_ = true;
+  q.slot_ref_ = AmdUserqSlotRef::make_as<SeqSlot>(allocator_, device_.seq64(), slot->index, device_.new_context(), slot->va);
+  if (!q.slot_ref_) [[unlikely]] {
+    device_.seq64().free(slot->index);
+    return fail(kEnomem);
+  }
 
   // The ring and the pointers must be backed by mappings of the process VM.
   IUserqAddressSpace& vm = platform_.address_space();
@@ -342,9 +359,15 @@ int AmdCoreUserqManager::create(const UserqIn& in, bool privileged, uint32_t* qu
   add.context_indices = indices;
   add.process_index = process_index_;
   add.gang_index = q.gang_index_;
-  const int added = mes_.add_queue(add, in.flags);
-  if (added != 0) [[unlikely]] return fail(added);
-  q.added_ = true;
+  q.add_ = add;
+  q.add_flags_ = in.flags;
+  if (suspends_ != 0) {
+    q.suspended_ = true;   // the process's memory is moving: added when it is resumed
+  } else {
+    const int added = mes_.add_queue(add, in.flags);
+    if (added != 0) [[unlikely]] return fail(added);
+    q.added_ = true;
+  }
 
   // The queue ID.
   const Optional<uint32_t> id = allocate_id_locked();
@@ -363,6 +386,53 @@ int AmdCoreUserqManager::remove_locked(AmdCoreUserqQueue& queue) {
   return removed;
 }
 
+int AmdCoreUserqManager::suspend() {
+  kernel::ScopedMutex guard(lock_);
+  if (suspends_ != 0) {
+    ++suspends_;
+    return 0;
+  }
+  for (AmdCoreUserqQueue& q : queues_) {
+    if (!q.added_) continue;
+    const int removed = remove_locked(q);
+    if (removed != 0) [[unlikely]] {
+      // Put back what this call took off; the failing queue is left to the reset remove_locked() asked for.
+      for (AmdCoreUserqQueue& back : queues_) {
+        if (!back.suspended_) continue;
+        back.suspended_ = false;
+        if (mes_.add_queue(back.add_, back.add_flags_) == 0) {
+          back.added_ = true;
+        } else {
+          platform_.request_reset();
+        }
+      }
+      return removed;
+    }
+    q.suspended_ = true;
+  }
+  suspends_ = 1;
+  return 0;
+}
+
+void AmdCoreUserqManager::resume() {
+  kernel::ScopedMutex guard(lock_);
+  if (suspends_ == 0 || --suspends_ != 0) return;
+  for (AmdCoreUserqQueue& q : queues_) {
+    if (!q.suspended_) continue;
+    q.suspended_ = false;
+    if (mes_.add_queue(q.add_, q.add_flags_) == 0) {
+      q.added_ = true;
+    } else {
+      platform_.request_reset();   // it cannot run again without the recovery
+    }
+  }
+}
+
+bool AmdCoreUserqManager::suspended() const {
+  kernel::ScopedMutex guard(lock_);
+  return suspends_ != 0;
+}
+
 void AmdCoreUserqManager::release_locked(AmdCoreUserqQueue& queue) {
   if (queue.registered_) {
     device_.remove(queue);
@@ -372,6 +442,8 @@ void AmdCoreUserqManager::release_locked(AmdCoreUserqQueue& queue) {
   {
     kernel::ScopedMutex queue_guard(queue.lock_);
     fail_fences_locked(queue);
+    queue.held_.clear();
+    queue.last_fence_ = nullptr;
   }
   if (queue.has_gang_index_) {
     device_.context_indices().free_gang(queue.gang_index_);
@@ -393,10 +465,8 @@ void AmdCoreUserqManager::release_locked(AmdCoreUserqQueue& queue) {
     platform_.unpin_doorbell(queue.doorbell_handle_);
     queue.pinned_ = false;
   }
-  if (queue.has_slot_) {
-    device_.seq64().free(queue.slot_.index);
-    queue.has_slot_ = false;
-  }
+  // The slot goes back to the area when the queue's last fence and its last waiter let go of it too.
+  queue.slot_ref_ = nullptr;
 }
 
 void AmdCoreUserqManager::wait_last_fence(AmdCoreUserqQueue& queue) {
@@ -439,7 +509,7 @@ uint32_t AmdCoreUserqManager::process_fences_locked(AmdCoreUserqQueue& queue, ui
   while (queue.pending_head_ < queue.pending_.count()) {
     const AmdCoreUserqQueue::Pending& next = queue.pending_[queue.pending_head_];
     if (!userq_fence_signaled(slot_value, next.target)) break;
-    queue.timeline_.signal(next.fence);
+    next.fence->signal(0);
     ++queue.pending_head_;
     ++signalled;
   }
@@ -453,32 +523,52 @@ uint32_t AmdCoreUserqManager::process_fences_locked(AmdCoreUserqQueue& queue, ui
     while (queue.pending_.count() > live) (void)queue.pending_.remove_at(queue.pending_.count() - 1);
     queue.pending_head_ = 0;
   }
+  release_held_locked(queue, slot_value);
   const bool moved = slot_value != queue.last_slot_;
   queue.last_slot_ = slot_value;
   if (queue.watchdog_.armed() && (interrupt || moved)) (void)queue.watchdog_.on_fence_interrupt(slot_value, now_us);
   return signalled;
 }
 
+void AmdCoreUserqManager::release_held_locked(AmdCoreUserqQueue& queue, uint64_t slot_value) {
+  uint64_t kept = 0;
+  const ArrayView<AmdCoreUserqQueue::Held> all = queue.held_.view();
+  for (uint64_t i = 0; i < all.size(); ++i) {
+    if (all[i].covered && userq_fence_signaled(slot_value, all[i].until)) continue;
+    if (kept != i) all[kept] = all[i];
+    ++kept;
+  }
+  while (queue.held_.count() > kept) (void)queue.held_.remove_at(queue.held_.count() - 1);
+}
+
 void AmdCoreUserqManager::fail_fences_locked(AmdCoreUserqQueue& queue) {
-  for (uint64_t i = queue.pending_head_; i < queue.pending_.count(); ++i) queue.timeline_.signal(queue.pending_[i].fence, true);
+  for (uint64_t i = queue.pending_head_; i < queue.pending_.count(); ++i) queue.pending_[i].fence->signal(kEcanceled);
   queue.pending_.clear();
   queue.pending_head_ = 0;
 }
 
-int AmdCoreUserqManager::signal(uint32_t queue_id, uint64_t* fence, uint64_t* target) {
+int AmdCoreUserqManager::signal(uint32_t queue_id, AmdFenceRef* fence, uint64_t* target) {
   kernel::ScopedMutex guard(lock_);
   AmdCoreUserqQueue* queue = find_locked(queue_id);
   if (queue == nullptr) [[unlikely]] return kEnoent;
-  uint8_t bytes[8] = {};
-  if (!platform_.copy_from_user(queue->wptr_va_, ByteView(bytes, sizeof(bytes)))) [[unlikely]] return kEfault;
-  ByteReader reader{ConstByteView(bytes, sizeof(bytes))};
-  const uint64_t wptr = reader.le64();
+  uint64_t wptr = 0;
+  const int read = platform_.read_wptr(queue->wptr_va_, &wptr);
+  if (read != 0) [[unlikely]] return read;
+  AmdFenceRef created = AmdFenceRef::make(allocator_);
+  if (!created) [[unlikely]] return kEnomem;
+  created->set_user_queue(queue->slot_ref_, wptr);
   kernel::ScopedMutex queue_guard(queue->lock_);
   AmdCoreUserqQueue::Pending pending;
+  pending.fence = created;
   pending.target = wptr;
-  pending.fence = queue->timeline_.last_created() + 1;
-  if (!queue->pending_.push_back(pending)) [[unlikely]] return kEnomem;
-  const uint64_t created = queue->timeline_.create();   // (== pending.fence: creation is serialized by the queue's lock)
+  if (!queue->pending_.push_back(static_cast<AmdCoreUserqQueue::Pending&&>(pending))) [[unlikely]] return kEnomem;
+  queue->last_fence_ = created;
+  // The slots held for earlier waits: the queue is past those waits once this fence signals.
+  for (AmdCoreUserqQueue::Held& held : queue->held_.view()) {
+    if (held.covered) continue;
+    held.covered = true;
+    held.until = wptr;
+  }
   const uint64_t now = device_.time().now_us();
   (void)queue->watchdog_.request(wptr, now);
   (void)process_fences_locked(*queue, device_.seq64().read(queue->slot_.index), now, false);
@@ -487,29 +577,43 @@ int AmdCoreUserqManager::signal(uint32_t queue_id, uint64_t* fence, uint64_t* ta
   return 0;
 }
 
-int AmdCoreUserqManager::wait_info(uint32_t queue_id, uint64_t fence, uint64_t* slot_va, uint64_t* value) {
+bool AmdCoreUserqManager::exists(uint32_t queue_id) {
+  kernel::ScopedMutex guard(lock_);
+  return find_locked(queue_id) != nullptr;
+}
+
+int AmdCoreUserqManager::hold(uint32_t queue_id, ArrayView<const AmdUserqSlotRef> slots) {
   kernel::ScopedMutex guard(lock_);
   AmdCoreUserqQueue* queue = find_locked(queue_id);
-  if (queue == nullptr) [[unlikely]] return kEnoent;
+  if (queue == nullptr) [[unlikely]] return kEinval;
   kernel::ScopedMutex queue_guard(queue->lock_);
-  if (fence == 0 || fence > queue->timeline_.last_created()) [[unlikely]] return kEinval;
-  // A pending fence waits for its target; a signalled one for what the slot already holds (it is at or past the target).
-  uint64_t wanted = device_.seq64().read(queue->slot_.index);
-  for (uint64_t i = queue->pending_head_; i < queue->pending_.count(); ++i) {
-    if (queue->pending_[i].fence == fence) {
-      wanted = queue->pending_[i].target;
-      break;
-    }
+  for (const AmdUserqSlotRef& slot : slots) {
+    if (!slot) [[unlikely]] continue;
+    // One entry per slot until the next USERQ_SIGNAL covers it.
+    bool present = false;
+    for (const AmdCoreUserqQueue::Held& held : queue->held_.view()) present |= !held.covered && held.slot.get() == slot.get();
+    if (present) continue;
+    AmdCoreUserqQueue::Held added;
+    added.slot = slot;
+    if (!queue->held_.push_back(static_cast<AmdCoreUserqQueue::Held&&>(added))) [[unlikely]] return kEnomem;
   }
-  if (slot_va != nullptr) *slot_va = queue->slot_.va;
-  if (value != nullptr) *value = wanted;
   return 0;
 }
 
-driver::FenceTimeline* AmdCoreUserqManager::fences(uint32_t queue_id) {
+uint32_t AmdCoreUserqManager::held(uint32_t queue_id) {
   kernel::ScopedMutex guard(lock_);
   AmdCoreUserqQueue* queue = find_locked(queue_id);
-  return queue != nullptr ? &queue->timeline_ : nullptr;
+  if (queue == nullptr) return 0;
+  kernel::ScopedMutex queue_guard(queue->lock_);
+  return static_cast<uint32_t>(queue->held_.count());
+}
+
+AmdFenceRef AmdCoreUserqManager::last_fence(uint32_t queue_id) {
+  kernel::ScopedMutex guard(lock_);
+  AmdCoreUserqQueue* queue = find_locked(queue_id);
+  if (queue == nullptr) return nullptr;
+  kernel::ScopedMutex queue_guard(queue->lock_);
+  return queue->last_fence_;
 }
 
 const AmdCoreUserqQueue* AmdCoreUserqManager::queue(uint32_t queue_id) {

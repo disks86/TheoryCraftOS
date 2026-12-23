@@ -521,6 +521,11 @@ DisplayStatus IntelDisplayLegacyDpPort::post_disable(const DpPanel& panel) {
     const DisplayStatus s = chv_data_lane_soft_reset(io_, port_, settings_.lanes, true);
     if (result == DisplayStatus::Ok) result = s;
   }
+  // Valleyview: the PHY lanes back to reset (section 12.21 "On disable").
+  if (layout_ == DpPortLayout::Vlv && prepared_) {
+    const DisplayStatus s = vlv_phy_post_disable(io_, port_);
+    if (result == DisplayStatus::Ok) result = s;
+  }
   return result;
 }
 

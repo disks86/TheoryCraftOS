@@ -22,6 +22,7 @@
 // row's field); every refusal path is tried, and a refused encode leaves the output untouched.
 #include <stdio.h>
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Encoder.hpp"
+#include "FakeNvIsaDecodeCheck.hpp"
 
 using namespace hardware::nv_isa;
 
@@ -54,6 +55,8 @@ static uint64_t ok(const Generation& g, const Op& op, int line) {
     printf("FAILED line %d: encode returned %s\n", line, sm70_status_name(status));
     ++g_failed;
   }
+  // Every encoded instruction must decode by the document's tables alone (NvIsaDecoder), with no bit outside them.
+  if (status == Sm50Status::Ok && !nvisa_test::decodes_cleanly(g, out, line)) ++g_failed;
   return out.low();
 }
 #define OK(g, op) ok(g, op, __LINE__)

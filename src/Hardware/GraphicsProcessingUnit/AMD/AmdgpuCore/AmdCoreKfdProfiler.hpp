@@ -79,7 +79,7 @@ class AmdCoreKfdProfiler {
 
   // A new queue's MQD turns the counters on (compute_perfcount_enable) while a process holds the device.
   bool perfcount_forced() const;
-  Optional<uint64_t> owner() const;
+  [[nodiscard]] Optional<uint64_t> owner() const;
   uint32_t ptl_disable_count() const;
   // The profiler's bit of the PTL disable bitmap.
   bool ptl_disabled_by_profiler() const;

@@ -127,6 +127,17 @@ struct VbtEdp {
   uint8_t msa_timing_delay = 0;
 };
 
+// Block 9 (PSR) for the panel (Haswell/Broadwell VBTs: the wake-up times are the value x 100 us).
+struct VbtPsr {
+  bool present = false;       // block 9 exists
+  bool full_link = false;     // keep the main link on (link standby)
+  bool require_aux_to_wakeup = false;
+  uint8_t idle_frames = 0;    // 0-15
+  uint8_t lines_to_wait = 0;
+  uint32_t tp1_wakeup_us = 0;
+  uint32_t tp2_tp3_wakeup_us = 0;
+};
+
 struct VbtPanel {
   uint8_t type = 0;            // the panel index 0-15 that applies
   bool type_from_pnp = false;  // chosen by matching the EDID's PnP ID
@@ -166,6 +177,7 @@ struct VbtInfo {
   VbtPanel panel;
   VbtEdp edp;
   VbtBacklight backlight;
+  VbtPsr psr;
 
   [[nodiscard]] ArrayView<const VbtChild> child_view() const { return ArrayView<const VbtChild>(children, child_count); }
 };

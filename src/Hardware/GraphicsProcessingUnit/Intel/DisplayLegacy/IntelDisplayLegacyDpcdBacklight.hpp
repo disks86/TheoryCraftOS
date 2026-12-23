@@ -112,7 +112,7 @@ class IntelDisplayLegacyDpcdBacklight {
 
  private:
   bool needs_pwm() const { return !caps_.aux_enable && !caps_.luminance_set; }
-  DisplayStatus write_level(uint32_t level);
+  [[nodiscard]] DisplayStatus write_level(uint32_t level);
 
   IDpcdAux& aux_;
   IntelDisplayLegacyBacklight* pwm_;

@@ -81,7 +81,7 @@ AtomicsLinkFlags atomics_link_flags(const AtomicsDevice& device, bool atomics_su
 bool compute_needs_atomics(const AtomicsDevice& device);
 // The MEC firmware version from which compute works without atomics, or empty when no version does (CIK/VI, GC 11 F32 firmware, GC 13
 // and later, and the versions that never needed atomics).
-Optional<uint32_t> mec_atomics_free_version(IpVersion gc, bool rs64_firmware);
+[[nodiscard]] Optional<uint32_t> mec_atomics_free_version(IpVersion gc, bool rs64_firmware);
 // Whether the device is offered to the compute stack (4.3, last item).
 bool compute_offered(const AtomicsDevice& device, bool atomics_supported, uint32_t mec_firmware_version, bool rs64_firmware);
 
@@ -93,7 +93,7 @@ enum class GartPlacement : uint8_t { kHigh, kLow, kBestFit };
 GartPlacement gart_placement(GmcGeneration generation);
 // The default GART size before the SMU's private buffer is added (1 GiB on the scan-out-from-GART APUs, else 512 MiB); empty on GMC 6 to 8,
 // whose default the per-generation documents give.
-Optional<uint64_t> default_gart_bytes(GmcGeneration generation, IpVersion gc);
+[[nodiscard]] Optional<uint64_t> default_gart_bytes(GmcGeneration generation, IpVersion gc);
 
 struct McLayoutInput {
   GmcGeneration generation = GmcGeneration::kUnknown;
@@ -148,7 +148,7 @@ constexpr uint64_t user_visible_vram(uint64_t vram_bytes) { return vram_bytes > 
 constexpr uint64_t va_hole_start(uint8_t va_bits) { return uint64_t{1} << (va_bits - 1); }
 constexpr uint64_t va_hole_end(uint8_t va_bits) { return ~uint64_t{0} << (va_bits - 1); }
 // The address the page table indexes (upper half folded down), or empty for an address in the hole.
-Optional<uint64_t> va_fold(uint64_t address, uint8_t va_bits);
+[[nodiscard]] Optional<uint64_t> va_fold(uint64_t address, uint8_t va_bits);
 // The canonical (sign-extended) form of a folded address.
 constexpr uint64_t va_canonical(uint64_t folded, uint8_t va_bits) {
   const uint64_t top = uint64_t{1} << (va_bits - 1);
@@ -218,9 +218,9 @@ inline constexpr uint64_t kPdeAddressMask = 0x0000FFFFFFFFFFC0ull;   // PDE bits
 enum class Mtype : uint8_t { kNc, kWc, kCc, kRw, kUc };
 // The MTYPE field of a generation, or empty when the generation has no such value (WC/CC on GC 12, RW outside GC 9 and GC 12.1, any
 // MTYPE on GMC 6 to 8 whose per-generation documents give it).
-Optional<uint64_t> mtype_bits(GmcGeneration generation, Mtype mtype);
+[[nodiscard]] Optional<uint64_t> mtype_bits(GmcGeneration generation, Mtype mtype);
 // The MTYPE a field holds (the inverse of mtype_bits), or empty for a reserved value.
-Optional<Mtype> mtype_of(GmcGeneration generation, uint64_t entry);
+[[nodiscard]] Optional<Mtype> mtype_of(GmcGeneration generation, uint64_t entry);
 
 // What a mapping asks for, and what the buffer is.
 struct MappingFlags {
@@ -282,10 +282,10 @@ uint32_t bfs_shift(GmcGeneration generation);
 // --- E5: PRT, no-retry and retry-resolution entries (9.5) -----------------------------------------------------------------------------
 // A null-PRT page: PRT | SNOOPED | LOG | SYSTEM with VALID clear (GC 12: PRT | SNOOPED | SYSTEM | IS_PTE). Empty before GC 9 (PRT works
 // through VM_PRT_CNTL there).
-Optional<uint64_t> prt_entry(GmcGeneration generation);
+[[nodiscard]] Optional<uint64_t> prt_entry(GmcGeneration generation);
 // The entry that fails an access fast while retry faults are on (a leaf PTE with address 0): VALID | SYSTEM | PRT on GC 9 and 11, SYSTEM |
 // SNOOPED on GC 12, no flag at all on GC 10. Empty on GMC 6 to 8 (their marker bit is the per-generation documents').
-Optional<uint64_t> no_retry_entry(GmcGeneration generation);
+[[nodiscard]] Optional<uint64_t> no_retry_entry(GmcGeneration generation);
 // The single 4 KiB entry written to resolve a retry fault: the no-retry entry for a compute process; for a graphics process the dummy page
 // with VALID | SNOOPED | SYSTEM | EXECUTABLE | READABLE | WRITEABLE when "never stop on faults" is set, else address 0 with VALID |
 // SNOOPED | SYSTEM (silent retry). GC 12 leaf entries also get IS_PTE.

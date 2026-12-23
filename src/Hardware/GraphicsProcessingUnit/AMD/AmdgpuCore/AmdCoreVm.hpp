@@ -93,7 +93,7 @@ class AmdCoreVm {
   // `large`: PDB0 large pages (va, physical and bytes multiples of the PDB0 span).
   [[nodiscard]] VmError map(uint64_t va, uint64_t physical, uint64_t bytes, uint64_t flags, bool large = false);
   [[nodiscard]] bool unmap(uint64_t va, uint64_t bytes);
-  Optional<uint64_t> translate(uint64_t va) const;
+  [[nodiscard]] Optional<uint64_t> translate(uint64_t va) const;
   [[nodiscard]] bool entry_for(uint64_t va, uint64_t* entry, uint32_t* level) const;
   const driver::PageTableBuilder& builder() const { return builder_; }
 

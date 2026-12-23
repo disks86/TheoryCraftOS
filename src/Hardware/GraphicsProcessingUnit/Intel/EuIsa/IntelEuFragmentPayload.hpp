@@ -136,7 +136,7 @@ struct Gen4FragmentPayload {
   PayloadBlock header, subspans, source_depth, aa_dest_stencil, dest_depth, constants, setup;
   uint16_t total = 0;
   bool source_depth_to_rt = false;   // the render target write carries the interpolated depth
-  bool runtime_aa_select = false;    // line antialiasing only sometimes on: r1.6 bit 26 says whether to send the AA register
+  bool runtime_aa_select = false;    // line antialiasing only sometimes on and no stencil in the register: r1.6 bit 26 says whether to send it
   constexpr bool operator==(const Gen4FragmentPayload&) const = default;
 };
 // Gen4, G45, Gen5. r0, r1 (the subspan register; the pixel mask in the low word of r1.7), [source depth: 2 registers], [antialias alpha /
@@ -144,5 +144,10 @@ struct Gen4FragmentPayload {
 [[nodiscard]] Optional<Gen4FragmentPayload> gen4_fragment_payload(Generation g, const Gen4FragmentRequest& r);
 // r1.6 bit 26: line antialiasing is on for this primitive.
 inline constexpr PayloadField kGen4LineAaBit{1, 6, 26, 1};
+// r1.6 bit 31: the primitive is back facing. Not in the document (section 19); from the reference compiler, Mesa `emit_frontfacing_interpolation`.
+inline constexpr PayloadField kGen4BackFacingBit{1, 6, 31, 1};
+// r1.0 and r1.1: the window X and Y (floats) the plane equations of the setup data are relative to; a pixel's deltas are its position
+// minus these. Not in the document (section 19); from Mesa `emit_interpolation_setup_gfx4`.
+inline constexpr uint8_t kGen4PlaneStartXByte = 0, kGen4PlaneStartYByte = 4;
 
 }  // namespace hardware::intel_eu

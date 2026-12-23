@@ -80,6 +80,8 @@ struct DdiFunction {
 };
 // TRANS_DDI_FUNC_CTL with the enable bit; empty for a bpc, port, lane count or eDP input the register cannot hold.
 [[nodiscard]] Optional<uint32_t> trans_ddi_func_ctl(uint8_t transcoder, const DdiFunction& function);
+// TRANSCONF_ENABLE cleared and up to 100 ms for its state bit (Timeout otherwise).
+[[nodiscard]] DisplayStatus ddi_transcoder_off(const DisplayIo& io, uint8_t transcoder);
 // TRANS_MSA_MISC: synchronous clock, the bpc code (6 bpc 0, 8 bpc 1, 10 bpc 2, 12 bpc 3), CEA range.
 [[nodiscard]] Optional<uint32_t> trans_msa_misc(uint32_t bpc, bool limited_range);
 

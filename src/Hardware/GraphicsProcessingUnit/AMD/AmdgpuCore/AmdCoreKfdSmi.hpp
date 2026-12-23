@@ -95,7 +95,7 @@ class AmdCoreKfdSmi {
   [[nodiscard]] int64_t read(uint64_t client, ByteView out);
   // poll(): bytes are waiting.
   bool readable(uint64_t client) const;
-  Optional<uint64_t> mask(uint64_t client) const;
+  [[nodiscard]] Optional<uint64_t> mask(uint64_t client) const;
   uint32_t client_count() const;
 
   // The events (17.2.7). GPU pre-reset counts the reset (the number both lines print).

@@ -117,7 +117,7 @@ struct PlaneState {
   uint64_t clear_color = 0;               // the converted clear colour (_CC modifiers)
 };
 
-enum class PlaneStatus : uint8_t {
+enum class [[nodiscard]] PlaneStatus : uint8_t {
   Ok,
   NoSuchPlane,
   BadFormat,          // the plane of this version does not take the format

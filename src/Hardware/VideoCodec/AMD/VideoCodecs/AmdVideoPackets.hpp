@@ -70,6 +70,9 @@ struct DecodeRingRegs {
   bool has_ib_vmid = false;   // UVD 5.0 writes no IB VMID
   bool vcn_commands = false;  // GPCOM values are VCN_DEC_KMD_CMD | (cmd << 1), and submissions are wrapped in packet start / end
   bool ib_base32 = false;     // UVD 3.1/4.2: the IB is UVD_RBC_IB_BASE (32 bits, 64-byte aligned) and UVD_RBC_IB_SIZE; no BAR high, no VMID
+  // With vcn_commands: whether the GPCOM values carry VCN_DEC_KMD_CMD. VCN 2.0 and later do; VCN 1.0 writes the bare cmd << 1 (status file,
+  // open gaps: the document's 10.2 names only the KMD form).
+  bool kmd_command = true;
 };
 // UVD 5.0 and 6.x (MMIO dwords), UVD 7 and VCN 1.0 (segment-1 base `base1` + offset), VCN 2.0, VCN 2.5/2.6/3.x (internal offsets).
 // UVD 3.1/4.2 (MMIO dwords) have no 64-bit IB BAR, no IB VMID and no GP_SCRATCH8 (no register wait).
@@ -80,6 +83,8 @@ inline constexpr uint32_t kVcnDecKmdCmd = 0x80000000u;
 enum class DecodeCommand : uint8_t { Fence, Trap, WriteReg, RegWait, PacketStart, PacketEnd };
 // The GPCOM value of a command (UVD: 0, 2, 8, 0xC; VCN: KMD | (0, 1, 4, 6, 0xa, 0xb) << 1). PacketStart/End exist on VCN only (false on UVD).
 [[nodiscard]] bool gpcom_value(bool vcn, DecodeCommand command, uint32_t* out);
+// The value of a command on the ring `r` describes (UVD, VCN 1.0 without the KMD bit, VCN 2.0+ with it).
+[[nodiscard]] bool gpcom_value(const DecodeRingRegs& r, DecodeCommand command, uint32_t* out);
 
 void decode_begin(DwordWriter& w, const DecodeRingRegs& r);   // VCN only: DATA0 = 0, CMD = packet start
 void decode_end(DwordWriter& w, const DecodeRingRegs& r);     // VCN only: CMD = packet end

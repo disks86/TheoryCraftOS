@@ -132,7 +132,7 @@ struct DisplayInfo {
   constexpr bool at_least(uint8_t major, uint8_t minor = 0) const { return version > major || (version == major && release >= minor); }
 };
 
-enum class IdentifyStatus : uint8_t {
+enum class [[nodiscard]] IdentifyStatus : uint8_t {
   Ok,
   UnknownDevice,          // the PCI ID is not in 1.2
   UnknownDisplayVersion,  // GMD_ID_DISPLAY names a (version, release) pair 1.3 does not know

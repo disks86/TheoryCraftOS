@@ -285,6 +285,62 @@ NvEvoStatus NvEvoDpSor::vcpi(uint32_t head, uint32_t start_slot, uint32_t slot_c
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // Capabilities
 
+NvEvoStatus nv_evo_dp_link_configs(const NvEvoDpSinkCaps& caps, uint32_t dcb_max_bw, uint32_t dcb_max_lanes, uint32_t pixel_khz, uint32_t sink_max_bpc,
+                                   NvEvoDpLinkChoice (&out)[kNvEvoDpMaxLinkChoices], uint32_t& count, uint32_t& bpc) {
+  count = 0;
+  bpc = 0;
+  if (pixel_khz == 0) [[unlikely]] return NvEvoStatus::BadArgument;
+  // The fastest the link can go: the sink, the DCB entry and, with LTTPRs, the repeaters (0xf0001 rate, 0xf0004 lanes).
+  uint32_t max_bw = caps.max_bw();
+  uint32_t max_lanes = caps.max_lanes();
+  const auto limit = [](uint32_t& v, uint32_t l) { v = l != 0 && l < v ? l : v; };
+  limit(max_bw, dcb_max_bw);
+  limit(max_lanes, dcb_max_lanes);
+  if (caps.lttprs != 0) {
+    limit(max_bw, caps.lttpr[1]);
+    limit(max_lanes, caps.lttpr[4] & 0x1fu);
+  }
+  static constexpr uint8_t kRates[4] = {dp_bw::kHbr3, dp_bw::kHbr2, dp_bw::kHbr, dp_bw::kRbr};
+  static constexpr uint8_t kLanes[3] = {4, 2, 1};
+  uint32_t top_bw = 0, top_lanes = 0;
+  for (uint8_t b : kRates) {
+    if (b <= max_bw) {
+      top_bw = b;
+      break;
+    }
+  }
+  for (uint8_t l : kLanes) {
+    if (l <= max_lanes) {
+      top_lanes = l;
+      break;
+    }
+  }
+  if (top_bw == 0 || top_lanes == 0) [[unlikely]] return NvEvoStatus::NoSpace;
+  if (const NvEvoStatus s = nv_evo_dp_choose_bpc(pixel_khz, sink_max_bpc, top_lanes, top_bw, bpc); s != NvEvoStatus::Ok) [[unlikely]] return s;
+  const uint64_t needed = uint64_t{pixel_khz} * bpc * 3u / 8u;
+  // Configurations from the most bandwidth down (more lanes first on a tie), skipping those that do not carry the mode (12.7.4 step 8).
+  uint32_t n = 0;
+  for (uint8_t b : kRates) {
+    for (uint8_t l : kLanes) {
+      if (b > top_bw || l > top_lanes || uint64_t{l} * b * 27000u < needed) continue;
+      out[n++] = NvEvoDpLinkChoice{b, l};
+    }
+  }
+  for (uint32_t i = 1; i < n; ++i) {   // insertion sort by bandwidth, then lanes (12 entries at most)
+    const NvEvoDpLinkChoice c = out[i];
+    uint32_t j = i;
+    while (j > 0 && (uint32_t{out[j - 1].bw} * out[j - 1].lanes < uint32_t{c.bw} * c.lanes ||
+                     (uint32_t{out[j - 1].bw} * out[j - 1].lanes == uint32_t{c.bw} * c.lanes && out[j - 1].lanes < c.lanes))) {
+      out[j] = out[j - 1];
+      --j;
+    }
+    out[j] = c;
+  }
+  if (n == 0) [[unlikely]] return NvEvoStatus::NoSpace;
+  count = n;
+  return NvEvoStatus::Ok;
+}
+
 NvEvoStatus nv_evo_dp_read_caps(IDpcdAux& aux, bool lttpr_training, NvEvoDpSinkCaps& out) {
   out = NvEvoDpSinkCaps{};
   if (!aux.dpcd_read(0x000, ByteView(out.dpcd, sizeof out.dpcd))) [[unlikely]] return NvEvoStatus::BusError;
@@ -499,9 +555,14 @@ NvEvoStatus NvEvoDpTrainer::train(const NvEvoDpSinkCaps& caps, const NvEvoDpTrai
   for (uint32_t i = 0; i <= c.lttprs; ++i) {
     const uint32_t hop = c.lttprs - i;
     bool cr = false, eq = false;
-    if (const NvEvoStatus s = train_cr(c, r, hop, result, cr); s != NvEvoStatus::Ok) [[unlikely]] return s;
-    if (cr) {
-      if (const NvEvoStatus s = train_eq(c, r, hop, result, eq); s != NvEvoStatus::Ok) [[unlikely]] return s;
+    NvEvoStatus phase = train_cr(c, r, hop, result, cr);
+    if (phase == NvEvoStatus::Ok && cr) phase = train_eq(c, r, hop, result, eq);
+    if (phase != NvEvoStatus::Ok) [[unlikely]] {
+      // A failed AUX or register access mid-training: take the training pattern off the SOR and (if it still answers) the hop, so the
+      // link is not left sending TPS1 to TPS4 with scrambling disabled.
+      (void)set_pattern(r, hop, dp_pattern::kOff);
+      result.failed_hop = hop;
+      return phase;
     }
     if (const NvEvoStatus s = set_pattern(r, hop, dp_pattern::kOff); s != NvEvoStatus::Ok) [[unlikely]] return s;
     result.cr_done = cr;
@@ -541,60 +602,12 @@ NvEvoStatus NvEvoDpTrainer::enable(const NvEvoDpEnableRequest& q, NvEvoPanelPowe
   }
   if (const NvEvoStatus s = nv_evo_dp_read_caps(aux_, sor_.chip().tps4, result.caps); s != NvEvoStatus::Ok) [[unlikely]] return s;
   const NvEvoDpSinkCaps& caps = result.caps;
-  // The fastest the link can go: the sink, the DCB entry and, with LTTPRs, the repeaters (0xf0001 rate, 0xf0004 lanes).
-  uint32_t max_bw = caps.max_bw();
-  uint32_t max_lanes = caps.max_lanes();
-  const auto limit = [](uint32_t& v, uint32_t l) { v = l != 0 && l < v ? l : v; };
-  limit(max_bw, q.dcb_max_bw);
-  limit(max_lanes, q.dcb_max_lanes);
-  if (caps.lttprs != 0) {
-    limit(max_bw, caps.lttpr[1]);
-    limit(max_lanes, caps.lttpr[4] & 0x1fu);
-  }
-  static constexpr uint8_t kRates[4] = {dp_bw::kHbr3, dp_bw::kHbr2, dp_bw::kHbr, dp_bw::kRbr};
-  static constexpr uint8_t kLanes[3] = {4, 2, 1};
-  uint32_t top_bw = 0, top_lanes = 0;
-  for (uint8_t b : kRates) {
-    if (b <= max_bw) {
-      top_bw = b;
-      break;
-    }
-  }
-  for (uint8_t l : kLanes) {
-    if (l <= max_lanes) {
-      top_lanes = l;
-      break;
-    }
-  }
-  if (top_bw == 0 || top_lanes == 0) [[unlikely]] return NvEvoStatus::NoSpace;
-  uint32_t bpc = 0;
-  if (const NvEvoStatus s = nv_evo_dp_choose_bpc(q.pixel_khz, q.sink_max_bpc, top_lanes, top_bw, bpc); s != NvEvoStatus::Ok) [[unlikely]] {
+  NvEvoDpLinkChoice configs[kNvEvoDpMaxLinkChoices];
+  uint32_t n = 0, bpc = 0;
+  if (const NvEvoStatus s = nv_evo_dp_link_configs(caps, q.dcb_max_bw, q.dcb_max_lanes, q.pixel_khz, q.sink_max_bpc, configs, n, bpc);
+      s != NvEvoStatus::Ok) [[unlikely]] {
     return s;
   }
-  const uint64_t needed = uint64_t{q.pixel_khz} * bpc * 3u / 8u;
-  // Configurations from the most bandwidth down (more lanes first on a tie), skipping those that do not carry the mode (12.7.4 step 8).
-  struct Config {
-    uint8_t bw, lanes;
-  };
-  Config configs[12];
-  uint32_t n = 0;
-  for (uint8_t b : kRates) {
-    for (uint8_t l : kLanes) {
-      if (b > top_bw || l > top_lanes || uint64_t{l} * b * 27000u < needed) continue;
-      configs[n++] = Config{b, l};
-    }
-  }
-  for (uint32_t i = 1; i < n; ++i) {   // insertion sort by bandwidth, then lanes (12 entries at most)
-    const Config c = configs[i];
-    uint32_t j = i;
-    while (j > 0 && (uint32_t{configs[j - 1].bw} * configs[j - 1].lanes < uint32_t{c.bw} * c.lanes ||
-                     (uint32_t{configs[j - 1].bw} * configs[j - 1].lanes == uint32_t{c.bw} * c.lanes && configs[j - 1].lanes < c.lanes))) {
-      configs[j] = configs[j - 1];
-      --j;
-    }
-    configs[j] = c;
-  }
-  if (n == 0) [[unlikely]] return NvEvoStatus::NoSpace;
   NvEvoStatus last = NvEvoStatus::TrainingFailed;
   for (uint32_t i = 0; i < n; ++i) {
     NvEvoDpTrainRequest r;

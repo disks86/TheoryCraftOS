@@ -32,6 +32,7 @@
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayCommit.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDsiHost.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDsiRegisters.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayInstanceSupport.hpp"
 #include "RegisterModel.hpp"
 
 using namespace hardware::qcom_display;
@@ -167,11 +168,59 @@ void test_dsi_threads() {
   CHECK((regs.peek(intr) & irq::kMaskCmdDmaDone) == 0);
 }
 
+// The instances' RoutineGate: four "interrupt" threads enter and touch the (modelled) registers while the main thread suspends and
+// resumes 200 times; no routine may be inside while the blocks are powered off, and every routine that entered left.
+void test_routine_gate_threads() {
+  RoutineGate gate;
+  RealTime time;
+  std::atomic<bool> powered{true}, stop{false};
+  std::atomic<uint32_t> entered{0}, refused{0}, violations{0};
+  gate.open();
+  std::vector<std::thread> routines;
+  for (int t = 0; t < 4; ++t) {
+    routines.emplace_back([&] {
+      while (!stop.load(std::memory_order_acquire)) {
+        const RoutineGuard guard(gate);
+        if (!guard.entered()) {
+          refused.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+        entered.fetch_add(1, std::memory_order_relaxed);
+        for (int i = 0; i < 4; ++i) {
+          if (!powered.load(std::memory_order_acquire)) violations.fetch_add(1, std::memory_order_relaxed);
+          std::this_thread::yield();
+        }
+      }
+    });
+  }
+  for (int cycle = 0; cycle < 200; ++cycle) {
+    nap(50);
+    gate.close(time);
+    CHECK(!gate.is_open());   // (inside() may count a refused routine for an instant: only an admitted one touches registers)
+    powered.store(false, std::memory_order_release);
+    nap(20);
+    powered.store(true, std::memory_order_release);
+    gate.open();
+  }
+  stop.store(true, std::memory_order_release);
+  for (std::thread& routine : routines) routine.join();
+  CHECK(violations.load() == 0);
+  CHECK(entered.load() > 0 && refused.load() > 0);
+  CHECK(gate.inside() == 0);
+  // A closed gate stays closed for a routine that comes later.
+  gate.close(time);
+  {
+    const RoutineGuard guard(gate);
+    CHECK(!guard.entered() && gate.inside() == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
   test_commit_threads();
   test_dsi_threads();
+  test_routine_gate_threads();
   if (g_failed.load()) { printf("QcomDisplayThreadsTest: %d failed\n", g_failed.load()); return 1; }
   printf("QcomDisplayThreadsTest: all passed\n");
   return 0;

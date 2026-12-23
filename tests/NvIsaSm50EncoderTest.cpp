@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaFraming.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Encoder.hpp"
+#include "FakeNvIsaDecodeCheck.hpp"
 
 using namespace hardware::nv_isa;
 
@@ -56,6 +57,8 @@ static uint64_t ok(const Generation& g, const Op& op, int line) {
     printf("FAILED line %d: encode returned %s\n", line, sm70_status_name(status));
     ++g_failed;
   }
+  // Every encoded instruction must decode by the document's tables alone (NvIsaDecoder), with no bit outside them.
+  if (status == Sm50Status::Ok && !nvisa_test::decodes_cleanly(g, out, line)) ++g_failed;
   if (out.bits() != 64) {
     printf("FAILED line %d: not a 64-bit instruction\n", line);
     ++g_failed;

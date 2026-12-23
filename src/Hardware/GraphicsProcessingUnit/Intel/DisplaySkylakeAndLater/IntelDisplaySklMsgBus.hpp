@@ -35,7 +35,7 @@
 
 namespace hardware::intel_display_skl {
 
-enum class MsgBusStatus : uint8_t {
+enum class [[nodiscard]] MsgBusStatus : uint8_t {
   Ok,
   InvalidPort,          // no message bus for this port / lane on this version
   PendingTimeout,       // TRANSACTION_PENDING (or P2P pending) did not clear in 1 ms (step 1, or after a write)

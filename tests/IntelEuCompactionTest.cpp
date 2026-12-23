@@ -585,6 +585,59 @@ void test_programs(drivertest::DmaArena& arena) {
   }
 }
 
+// Nested IF/ELSE of every small shape, with bodies that mix MOVs, which compact, and ADDs with an immediate, which stay native on G45
+// and Gen5 and compact or not by the tables later. On G45, where branches
+// count 16-byte units, making one branch's targets native moves the instructions another branch of the same round has already been
+// measured against; such a branch must be measured again in the next round, not refused as too far.
+void test_program_layouts(drivertest::DmaArena& arena) {
+  for (Generation g : kCompacting) {
+    const DeviceTraits d = default_device_traits(g);
+    uint32_t failures = 0;
+    for (uint32_t shape = 0; shape < 256 && failures < 3; ++shape) {
+      const uint32_t len[4] = {shape & 3u, (shape >> 2) & 3u, (shape >> 4) & 3u, (shape >> 6) & 3u};
+      List<Instruction> code(arena);
+      uint16_t r = 10;
+      auto body = [&](uint32_t count) {
+        for (uint32_t k = 0; k < count; ++k, r = static_cast<uint16_t>(r + 2)) {
+          const bool native = ((k + r) & 1u) != 0;
+          CHECK(code.push_back(native ? two(Mnemonic::Add, grf_dst(r, 0, Type::D), grf(static_cast<uint16_t>(r + 1), 0, Type::D),
+                                            immediate(Type::D, 9))
+                                      : filler(g, r)));
+        }
+      };
+      // a; if { b; if { c } else { d } } else { c } ; d
+      body(len[0]);
+      CHECK(code.push_back(br(Mnemonic::If, true)));
+      body(len[1]);
+      CHECK(code.push_back(br(Mnemonic::If, true)));
+      body(len[2]);
+      CHECK(code.push_back(br(Mnemonic::Else)));
+      body(len[3]);
+      CHECK(code.push_back(br(Mnemonic::Endif)));
+      CHECK(code.push_back(br(Mnemonic::Else)));
+      body(len[2]);
+      CHECK(code.push_back(br(Mnemonic::Endif)));
+      body(len[3]);
+      List<Instruction> linked(arena);
+      List<uint32_t> index(arena);
+      if (link_control_flow(d, code.view(), arena, linked, index) != FlowStatus::Ok) {
+        CHECK(false);
+        ++failures;
+        continue;
+      }
+      CompactedProgram p(arena);
+      const CompactProgramStatus s = compact_program(d, linked.view(), p);
+      if (s != CompactProgramStatus::Ok) {
+        printf("  %s shape %u: %s at %u\n", generation_info(g).name, shape, compact_program_status_name(s), p.failed_index);
+        CHECK(false);
+        ++failures;
+        continue;
+      }
+      check_program(d, linked.view(), p, false);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -596,6 +649,7 @@ int main() {
   test_refusals();
   test_random();
   test_programs(arena);
+  test_program_layouts(arena);
   if (g_failed) {
     printf("IntelEuCompactionTest: %d failed\n", g_failed);
     return 1;

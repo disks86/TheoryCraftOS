@@ -157,6 +157,25 @@ AmdDisplayStatus AmdDisplayHubp::set_tiling(uint32_t pipe, const AmdDisplayTilin
   return write_tiling(pipe, plan);
 }
 
+AmdDisplayStatus amd_display_dcc_displayable(AmdDisplayVersion version, const AmdDisplaySurface& s) {
+  if (!s.dcc.enable) return S::Ok;
+  if (amd_display_format_info(s.format).bytes_per_pixel != 4) [[unlikely]] return S::NotSupported;
+  const AmdDcnGroup group = amd_dcn_group(version);
+  if (group == AmdDcnGroup::None) return S::Ok;   // DCE scans DCC out through the GRPH block, not here
+  constexpr uint32_t kLargeSurface = 2560;
+  const uint32_t width = s.dcc.surface_width != 0 ? s.dcc.surface_width : s.viewport.width;
+  const uint32_t height = s.dcc.surface_height != 0 ? s.dcc.surface_height : s.viewport.height;
+  // GFX9 parts: DCN 1.x and DCN 2.1 (Renoir). DCN 1/2 say "independent 64-byte blocks" with IND_64B_BLK; DCN 3+ with IND_BLK 1 or 3.
+  const bool gfx9 = group == AmdDcnGroup::Dcn1 || version == AmdDisplayVersion::Dcn21;
+  const bool dcn12 = group == AmdDcnGroup::Dcn1 || group == AmdDcnGroup::Dcn2;
+  const bool independent_64b = dcn12 ? s.dcc.independent_64b : (s.dcc.ind_blk == 1) | (s.dcc.ind_blk == 3);
+  const bool small_blocks = independent_64b & (s.dcc.max_compressed_block == 64);
+  if ((gfx9 | (width > kLargeSurface) | (height > kLargeSurface)) & !small_blocks) [[unlikely]] return S::NotSupported;
+  const bool navi1x = group == AmdDcnGroup::Dcn2 && !gfx9;
+  if (navi1x && s.dcc.independent_128b) [[unlikely]] return S::NotSupported;
+  return S::Ok;
+}
+
 AmdDisplayStatus AmdDisplayHubp::program(uint32_t pipe, uint32_t otg, const AmdDisplaySurface& s) {
   if (group_ == G::None) [[unlikely]] return S::NotSupported;
   const AmdDisplayFormatInfo info = amd_display_format_info(s.format);
@@ -169,6 +188,7 @@ AmdDisplayStatus AmdDisplayHubp::program(uint32_t pipe, uint32_t otg, const AmdD
   if (!dcn3 && (s.dcc.ind_blk != 0 || s.dcc.ind_blk_c != 0)) [[unlikely]] return S::NotSupported;
   if (dcn3 && s.dcc.independent_64b) [[unlikely]] return S::NotSupported;
   if (s.dcc.ind_blk > 3 || s.dcc.ind_blk_c > 3) [[unlikely]] return S::BadArgument;
+  if (amd_display_dcc_displayable(version_, s) != S::Ok) [[unlikely]] return S::NotSupported;
   TilingPlan tiling;
   S status = plan_tiling(s.tiling, &tiling);
   if (status != S::Ok) [[unlikely]] return status;

@@ -214,9 +214,9 @@ class AmdCoreKfdProcess {
   void set_debug_trap_enabled(bool enabled);
 
   // The memory manager's object of a handle (empty when unknown).
-  Optional<uint64_t> memory_of(uint64_t handle) const;
+  [[nodiscard]] Optional<uint64_t> memory_of(uint64_t handle) const;
   uint64_t memory_count() const;
-  Optional<KfdProcessGpuState> gpu_state(uint32_t gpu_id) const;
+  [[nodiscard]] Optional<KfdProcessGpuState> gpu_state(uint32_t gpu_id) const;
 
  private:
   struct Gpu {
@@ -228,7 +228,7 @@ class AmdCoreKfdProcess {
   Gpu* gpu(uint32_t gpu_id);
   const Gpu* gpu(uint32_t gpu_id) const;
   [[nodiscard]] int bind(Gpu& gpu);
-  Optional<uint32_t> new_index(Gpu& gpu) const;
+  [[nodiscard]] Optional<uint32_t> new_index(Gpu& gpu) const;
   // The caller's 32-bit array at `address` (EFAULT, ENOMEM).
   [[nodiscard]] int copy_words(uint64_t address, uint32_t count, ByteBuffer& out);
 

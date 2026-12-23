@@ -67,7 +67,7 @@ enum class DramType : uint8_t { Unknown, Ddr3, Ddr4, Ddr5, Lpddr3, Lpddr4, Lpddr
 // The page mask of the BW buddy table for a memory configuration; 0 when the table has no entry (the buddy is then disabled).
 [[nodiscard]] uint32_t dbuf_bw_buddy_page_mask(const DisplayInfo& info, DramType type, uint8_t channels);
 
-enum class DbufStatus : uint8_t { Ok, PowerTimeout, NotSupported, OutOfRange, DeviceNotAnswering };
+enum class [[nodiscard]] DbufStatus : uint8_t { Ok, PowerTimeout, NotSupported, OutOfRange, DeviceNotAnswering };
 const char* dbuf_status_name(DbufStatus status);
 
 class IntelDisplaySklDbuf {

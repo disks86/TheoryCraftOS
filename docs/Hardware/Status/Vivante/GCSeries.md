@@ -5,7 +5,7 @@ is written from [docs/Hardware/Vivante/GCSeries.md](../../Vivante/GCSeries.md) a
 `GCSeries.Registers2D.md`, `GCSeries.Features.md`, `GCSeries.Formats.md`, `GCSeries.Isa.md`). It is a wave 1 unit although it is a
 device family, because the Vivante VIP NPU unit (wave 2) is built on its command stream, MMU and events. **It has never run on hardware
 or in an emulator** (QEMU has no Vivante model); everything is validated against host register and device models written from the
-document. This file is in progress (latest: the independent review after the workflow's implementation pass 6; its numbering restarted twice, so earlier passes counted differently). The checklist below is the plan; ticked items are implemented
+document. This file is in progress (latest: pass 2 of the second workflow, which did K17; the numbering restarted twice, so earlier passes counted differently). The checklist below is the plan; ticked items are implemented
 and tested.
 
 ## Checklist
@@ -130,7 +130,12 @@ the document's behaviour and covered by a host test; `[ ]` = remaining; `[gap]` 
 - [x] K14a. Shader ISA encoder and decoder (`VivGcIsa`): every form of the opcode table driven by the generated format tables (OPC,
   OPCODE_BIT6, extended sub-opcodes, fixed patterns, every field with its width, fields a format lacks refused), operand helpers
   (destination, sources, the four immediate kinds), strict decoding (first matching form, no stray bits).
-- [ ] K14b. TGSI backend (`IShaderBackend`) over K14a: instruction selection, register allocation, linkage metadata.
+- [x] K14b. TGSI backend (`VivGcShaderBackend`, `IShaderBackend`) over K14a: instruction selection for every TGSI operation of the
+  shared parser (float ALU, comparisons, transcendentals, IF/ELSE/UIF, KILL/KILL_IF, TEX/TXB/TXL, the HALTI2 integer set), lowerings for
+  cores without SIGN/FLOOR/CEIL, SQRT/SIN/COS or integer modifiers, the fast transcendentals, 20-bit immediates (HALTI2+) or literal
+  uniform rows, the one-uniform limit, linear-scan register allocation within `register_max` with the inputs where the hardware puts
+  them, the z fix, the instruction / uniform / attribute / output / varying / sampler limits of the identity, linkage metadata and
+  `link_shader_interfaces` into `VivGcShader`'s link interfaces; `shader_backend()` on the instance.
 - [x] K15. YUV tiler (`VivGcResolve`): NV12 to YUYV through the RS or the BLT, with the prepare step.
 - [x] K16. 2D engine (`VivGc2d`): capabilities from the feature words, the DE_FORMAT table, the clear of section 13 (state by state,
   runs of 256 rectangles, the zero writes after each DRAW_2D, the PE2D flush), pattern fills (solid, 8x8 monochrome, memory),
@@ -139,11 +144,19 @@ the document's behaviour and covered by a host test; `[ ]` = remaining; `[gap]` 
   packing; every rectangle and plane checked against its surface.
 - [gap] K16b. Filter blits (HOR/VER/ONE_PASS_FILTER_BLT), multi-source blits and the LINE command: see Open gaps (the sequences are in no
   source).
-- [ ] K17. `graphics::IGraphicsDevice` over the above.
+- [x] K17. `graphics::IGraphicsDevice` over the above (`VivGcGraphicsDevice`): buffers and images in the core's address space (CPU
+  views of tiled and split images through the layout's texel addresses), shader modules through `VivGcShaderBackend`, pipelines linked
+  with `link_shader_interfaces` (code in states or in memory as `choose_shader_placement` says), command buffers recorded by
+  `graphics::CommandRecorder` and run as 3D jobs on the kernel ring (clears through the RS or the BLT, per-draw state deltas, samplers or
+  HALTI5 descriptors, passes cut into several jobs, the MMUv1 stream check), `DeviceInfo` (triangles, lines, points, blend state; one
+  colour target, one vertex buffer, eight texture units, 128 bytes of push constants), `present()` to a display set by the integrator
+  (R6), and `graphics_device()` from `VivGcRegistration.cpp`. Built for RISC-V and the host; on AArch64 the file is empty until R4. What
+  it does not offer is refused with `GdFailure::Unsupported` and listed in Open gaps.
 
 ### L. Registration and upper interfaces
 - [x] L1. `VivGcRegistration.cpp`: `vivante,gc` devicetree match, factory, instance (start/stop/suspend/resume, status texts).
-- [x] L2. `IGpuProbe` offered (identification).
+- [x] L2. `IGpuProbe` offered (identification); `shader_backend()` (K14b) and `graphics_device()` (K17, not on AArch64: R4) on cores
+  with a 3D pipe.
 - [x] L3. Board harness test through `DriverHost` (device model of HI/PM/MC/MMU/FE executing the ring).
 
 ### Not applicable
@@ -169,7 +182,7 @@ the document's behaviour and covered by a host test; `[ ]` = remaining; `[gap]` 
 | 13 GC355 VG cores driven through FE20 (END-mode jobs, stop interrupt, VG reset, stream check) | `VivGcGpu.hpp/.cpp`, `check_fe20_stream` in `VivGcFrontEnds` | VivGcVgTest (the board's FE20 model runs the jobs; stream check with truncations and every single-bit flip), VivGcGpuThreadTest (VG runs with four submitting threads, with and without the interrupt line; also clean under TSan), VivGcUapiTest (exec state VG) | complete against the FE20 model; never run on a GC355 |
 | 14, 15 the device: start/stop, submission, 30 events, 4 jobs in flight, fences, hang check, recovery, MMU fault recovery, runtime and system PM, thermal throttle | `VivGcGpu.hpp/.cpp` | VivGcGpuTest (pumped), VivGcGpuThreadTest (threads; also clean under TSan) | complete against the board model |
 | 10 fence out and WAIT_FENCE, asynchronous BLT FE, multi-channel FE; 13 GC355 FE20 encoding, VG reset, start and MMU | `VivGcFrontEnds.hpp/.cpp`, ring options in `VivGcRing` | VivGcFrontEndsTest (FE model executes the fences, the BLT buffers and the MCFE buffers; register model for every register sequence; every refusal) | complete as components; the core uses only the interrupt part of the async BLT FE (Open gaps) |
-| 11 image layouts and modifiers | `VivGcLayout.hpp/.cpp` | VivGcLayoutTest (the document's tile numbering and 0x1C00 example, bijection over tiles and super-tiles, every single-bit flip of each modifier) | complete |
+| 11 image layouts and modifiers | `VivGcLayout.hpp/.cpp` | VivGcLayoutTest (the document's tile numbering and 0x1C00 example, bijection over tiles and super-tiles, every single-bit flip of each modifier; layout caps from the 3D view on cores in the vendor database, as the PE uses) | complete |
 | integer single-precision arithmetic for state values (the kernels have no FPU code: AArch64 `-mgeneral-regs-only`, RV64 without F) | `VivGcFloat.hpp` | VivGc3dTest (edge cases, 200000 random operations against the host FPU, round to nearest even) | complete for add, sub, mul, power-of-two scale, integer conversion, 16.16 fixed point, compare |
 | 11 context initialisation per HALTI level, state-change flushes and stalls, flush for resolve, RA/BLT stall, vertex streams (legacy, multi-stream, NFE with divisors), vertex elements (legacy runs, HALTI5 generic attributes), index buffers, vertex reuse, draw command choice (instanced, indexed, plain), vertex/instance id, viewport, scissor and clipping, rasterizer (cull, fill, line width, point size, depth bias), caps from the identity | `VivGc3d.hpp/.cpp` | VivGc3dTest (streams executed by the FE model: exact states, stall/semaphore pairing, every refusal) | complete |
 | 11 shader placement per core class (separate, unified states, icache states, icache memory, HALTI5), code loading with steering, uniforms (pre-HALTI1, HALTI1-4, HALTI5), prefetch, HALTI5 USC budget and output buffering, pre-HALTI5 load balancing, linking (VS inputs/outputs, varyings, PS inputs/outputs, MSAA input, saturate, RT count) | `VivGcShader.hpp/.cpp` | VivGcShaderTest (every placement row, chunked loads of 1200 words, the formulas worked by hand, both link layouts, refusals) | complete (the shader compiler that produces the code is K14b) |
@@ -183,7 +196,10 @@ the document's behaviour and covered by a host test; `[ ]` = remaining; `[gap]` 
 | FE device model (section 10) | `tests/FakeVivGcFe.hpp` | VivGcMmuTest, VivGcRingTest, VivGcGpuTest | written from the document's command table; assumptions listed at its top. Reads memory with acquire loads like a device |
 | 15 performance counters: domains, signals, PM_QUERY lists, per-pipe sums, cycle counters of GC880/GC2000/GC2100, request checks, PRE/POST sampling at the sync points with module clock gating off and on | `VivGcPerf.hpp/.cpp` (used by `VivGcGpu` at the ring's sync points) | VivGcPerfTest (exact register writes; every single-bit flip of a valid request), VivGcUapiTest (requests through a submission) | complete against the register model |
 | 17 kernel-to-user interface: GET_PARAM, GEM_NEW/INFO/close, GEM_USERPTR, CPU_PREP/FINI, GEM_SUBMIT with every check, relocations, softpin, PMRs, implicit synchronisation between cores, WAIT_FENCE, GEM_WAIT, PM_QUERY_DOM/SIG, the errno values | `VivGcUapi.hpp/.cpp` (`VivGcDevice`, one per open file of a future render node), scattered page lists in `VivGcMmu` (`map_list`, `map_list_at`) | VivGcUapiTest (pumped; allocation failure at every index), VivGcUapiThreadTest (threads, two cores; also clean under TSan), VivGcMmuTest (page lists) | complete as an in-kernel interface; FENCE_FD_IN/OUT refused (Open gaps); no render node yet (R2) |
-| registration: `vivante,gc` devicetree nodes, one instance per core, pipe numbers 0..3 in bind order, watchdog thread (hang check, autosuspend), start/stop/suspend/resume with status texts, `IGpuProbe` | `VivGcRegistration.cpp` | VivGcRegistrationTest (KernelStubs: no thread) and VivGcRegistrationThreadTest (HostThreads; also clean under TSan), through `DriverHost` on a platform bus with the board model; start() failing at every step | complete against the board model; no `graphics_device()` yet (K17) |
+| 11 shader compiler: TGSI to the GC ISA (selection, lowerings, immediates and literal rows, one-uniform limit, register allocation, limits of the identity, linkage metadata, the link interfaces of `VivGcShader`) | `VivGcShaderBackend.hpp/.cpp` | VivGcShaderBackendTest (programs for five core classes run on the shader-thread model `tests/FakeVivGcShaderCore.hpp` and compared with the host's arithmetic: 54 float programs, 36 integer programs, control flow, fragment inputs and kills, textures and sampler numbering, vertex/instance id, z fix, register pressure, literal packing, the one-uniform limit, a vertex/fragment pair linked into `emit_shader_link` and run; every instruction decoded strictly; every refusal; allocation failure at every index; every truncation and 13 character changes at every position; six threads compiling at once, also clean under TSan) | complete against the shader model; the ISA facts the document leaves open are in Open gaps |
+| shader-thread model (section 11 instruction set) | `tests/FakeVivGcShaderCore.hpp` | VivGcShaderBackendTest | written from the document's bit positions (it does not use `VivGcIsa`); assumptions listed at its top |
+| 11 the 3D device: `graphics::IGraphicsDevice` over the state programming (buffers, tiled images and their CPU views, shader modules, pipelines, command buffers into ring jobs, clears, draws, samplers and descriptors, job splitting, MMUv1 stream check, DeviceInfo, present) | `VivGcGraphicsDevice.hpp/.cpp` (empty on AArch64: R4) | VivGcGraphicsDeviceTest (GC2000 MMUv1 RS/TE, GC3000 r5514 MMUv2 with an instruction cache, GC7000 r6214 HALTI5 BLT/descriptors; every job executed by the FE model with no violation; render target, depth, vertex and index stream, shader code, uniforms with the push constants, sampler LOD addresses or descriptor contents, clear values and engines checked against the resources' GPU addresses; code in memory for a 600-instruction shader; a 2000-draw pass cut into several jobs; the CPU's view of tiled images at the layout's texel address; every refusal: images, modules, pipelines, draws outside a pass or past their buffers, unbound textures, a target sampled in its own pass, instancing, unsupported commands, mismatched pass sizes, a hung job) | complete against the board model (the pixels a draw produces are not modelled: the FE model runs the states, not the rasteriser) |
+| registration: `vivante,gc` devicetree nodes, one instance per core, pipe numbers 0..3 in bind order, watchdog thread (hang check, autosuspend), start/stop/suspend/resume with status texts, `IGpuProbe`, `shader_backend()` and `graphics_device()` (cores with a 3D pipe) | `VivGcRegistration.cpp` | VivGcRegistrationTest (KernelStubs: no thread) and VivGcRegistrationThreadTest (HostThreads; also clean under TSan), through `DriverHost` on a platform bus with the board model; start() failing at every step; a program compiled through the instance's backend; a buffer made through the instance's 3D device | complete against the board model |
 | board model (HI, PM, MC, MMU enables, FE stepping on every driver wait, FE20 of VG cores, interrupt line, SoC clocks) | `tests/FakeVivGcBoard.hpp` | VivGcGpuTest, VivGcGpuThreadTest, VivGcVgTest, VivGcUapiTest | assumptions listed at its top |
 
 ## Never run on hardware
@@ -195,7 +211,19 @@ the AArch64 and RISC-V kernels (devicetree `vivante,gc`).
 
 | Gap | Cause |
 |---|---|
-| Everything not ticked in the checklist above | Not implemented yet: in section K the TGSI backend (K14b) and `IGraphicsDevice` (K17), which needs K14b for its shader modules. The workflow's six passes ended before them |
+| The 3D device's depth range: the viewport goes to the core in gallium's half-z form (scale_z = max - min, translate_z = min) | Section 11 does not say whether the PE takes z in -1..1 or 0..1 on cores without the vertex shader's z fix; the device relies on the conversion Mesa's etnaviv relies on (the core's own on most cores, the backend's z fix on vs_needs_z_div cores). Needs a hardware test |
+| The 3D device's front face: Vulkan counter-clockwise (judged with y down) is given as gallium front_ccw = false | No source states how PA_CONFIG's cull mode reads the winding relative to the viewport's y flip; this is the reading of the sign of the device's y scale (negative). Needs a hardware test |
+| The 3D device clears a D32Float target (stored as S8_UINT_Z24_UNORM) with depth in bits 31:8 and stencil 0 in bits 7:0 | The format table names the depth format but no source in the document shows the RS / BLT clear value layout for it; this is the layout of the Z24S8 format the PE writes. Needs a hardware test |
+| The 3D device offers only kFeatureLines and kFeatureBlendState: one colour target, one vertex buffer (no per-instance attributes), no instancing, stencil, multisampling, mip levels, arrays, cube maps, storage images, sampled depth, queries, compute, copies or resolves through the interface; a target that is also sampled on a two-pipe core without SINGLE_BUFFER is refused | Each is refused (`GdFailure::Unsupported`, or a null object) rather than half-done. The state code for most of them exists (K1-K16); the interface side (more targets, MSAA resolves through the RS/BLT, TS fast clears, mipmaps through GEN_MIPMAPS, instanced draws) is the next work on this device. A split render target cannot be sampled (the sampler does not read split layouts) and needs an RS/BLT copy into a texture, which is not written yet |
+| The 3D device's draws are checked as states only | The board model executes the job's command stream and checks it, but no model rasterises: the pixels a draw would produce are never compared. The state values are checked against the resources' addresses and the push constants |
+| Facts of the shader instruction set that the document leaves open, taken from Mesa's etnaviv compiler (`etnaviv_compiler_nir_emit.c`, `etnaviv_compiler_nir.c`, `etnaviv_asm.c`): SELECT.cond gives src1 when (src0 cond src1) holds, else src2 (so MIN is SELECT.GT a, b, a and MAX SELECT.LT); CMP.cond gives src2 when the condition holds, else 0 (masks with src2 = -1); SET.cond gives 1.0 or 0.0; the scalar instructions (RCP, RSQ, EXP, LOG, SQRT, SIN, COS, IMULLO0, IMULHI0) read one component and are given a broadcast swizzle; EXP and LOG are base 2; SIN/COS take the angle in units of pi/2 on SQRT_TRIG cores, and in units of pi with RMODE 1 and a result split over .x and .y (multiplied) with the fast transcendentals, LOG the same split; TEXLDB/TEXLDL take the bias / LOD in the coordinate's .w; the fragment position arrives in t0 and varying n in t(n + 1); the front-facing flag is internal register i0, non-zero for front faces (turned into TGSI's +1 / -1 with SELECT.NZ at every use); BRANCH.NOT with type u32 is taken on zero, BRANCH_BINARY.EQ against 0.0 for TGSI IF; TEXKILL.LZ kills on a negative component; F2I's type is the result's and I2F's the source's, F2I truncates; LSHIFT/RSHIFT take the value in src0 and the count in src2, RSHIFT s32 is arithmetic; integer instructions only on HALTI2 and later; uniforms are UNIFORM_0 with the row in the 9-bit register field; vertex samplers start at 8 (TE) or 16 (NTE) unless the samplers are unified or the core is HALTI5; the HALTI5 vertex / instance id are .x / .y of the register after the attributes | Read from the reference to fill holes in the document; never checked on a core. The shader model of the test makes the same assumptions (listed at its top), so the test checks the compiler against them, not against a core |
+| The vertex shader of the cores that need the z fix (`vs_needs_z_div`: model below 0x1000 except GC880) ends with z = (z + w) / 2 | Section 16 says the shader "divides z by w" on those cores; this form (the GL [-w, w] depth range mapped onto [0, w]) is the open driver's, which the wording does not pin down |
+| SIN/COS on cores without SQRT_TRIG are a parabola with one refinement step (error below 0.0025 over a period, checked against the host's sinf/cosf); FLOOR, CEIL, SIGN, TRUNC and ROUND without SIGN_FLOOR_CEIL come from FRC and SELECT; SQRT without SQRT_TRIG is RCP(RSQ(x)); DIV is RCP then MUL per component; integer negation and absolute value of a register are NOT + 1 and IABS into a scratch register | Lowerings of this unit (no hardware fact needed); the precision of the hardware's own RCP/RSQ/EXP/LOG/FRC is not documented, so these inherit it |
+| Shift counts are masked with 31 before LSHIFT/RSHIFT | The document does not say what the shifter does with a count above 31; TGSI defines the count modulo 32 |
+| A fragment shader that writes depth (`ShaderOptions::write_depth` or a POSITION output), other fragment outputs than COLOR, the vertex or instance id before HALTI5, integer instructions before HALTI2, and compute or the other stages are refused (`Unsupported` / `BadArgument`) | No source gives the state that takes a shader's depth or the id delivery before HALTI5; the cores before HALTI2 have no integer ALU; general compute is K13 |
+| The texture target declared with SVIEW does not change the texture instruction | The sampler state gives the dimensionality (section 11 "Textures"); the open driver's TEXLD likewise carries none. A 1D or cube coordinate is passed as written |
+| Register allocation is one linear scan over the program in order, an interval from the first to the last appearance of a value; a register freed at an instruction is reused only from the next one | IF/ELSE without loops makes the interval exact enough; the conservative reuse can cost a register in a program that is at the `register_max` limit |
+| Without an instruction cache (and before HALTI5) a program longer than `instruction_count` is refused; with one, only `ShaderOptions::max_code_bytes` limits it | Section 11 "Shader placement": the instruction memory holds `instruction_count` instructions for both stages; which split the link chooses is `VivGcShader`'s, which refuses a pair that does not fit |
 | Facts of the RS and BLT that section 11 leaves open, taken from Mesa's etnaviv driver (`etnaviv_rs.c`, `etnaviv_blt.c`): the order of the states; on dual-pipe cores every pipe's address is the image base except pipe 1 of a split layout, and the pipe's part of the window comes from RS_PIPE_OFFSET; dual-pipe mode needs more than one pipe and no SINGLE_BUFFER; RS_SINGLE_BUFFER is written only on SINGLE_BUFFER cores or with DOWNSAMPLE_ONE_SAMPLE; a 32-bit or smaller RS clear takes FILL_VALUE(0); the BLT stride is the pixel-row stride (no x 4); an uncompressed BLT image carries COMPRESSION_FORMAT 0xF (NONE); the 2-bit SWIZ fields of the BLT image config words take the low bits of the swizzle | Read from the reference to fill holes in the document; never checked on a core |
 | The BLT copy and mipmap paths set 64BPP_FORMAT in the image config words of 8-byte images | Section 11 lists 64BPP_FORMAT (8-byte texels) among the config fields of both images; Mesa sets it on the destination only for clears and on the source only for copies. This unit follows the document; to check on a BLT core |
 | A copy into a TS-enabled destination is refused, and the generated mip levels have no valid TS | Section 11: no source shows whether the BLT keeps a destination TS coherent (an open gap of the document) |
@@ -287,23 +315,58 @@ the AArch64 and RISC-V kernels (devicetree `vivante,gc`).
 - Why: Mesa's etnaviv driver (and the VIP NPU's user space) reach the GPU only through this node.
 - Without it: the interface is complete and tested in the kernel (VivGcUapiTest, VivGcUapiThreadTest) but no Linux program can open it.
 
+### R3: the TGSI parser in the RISC-V kernel image
+- File: cmake/riscv64.cmake (the kernel's source list)
+- Change: add `src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp` and `src/Emulation/SoftFloat.cpp`, as cmake/aarch64.cmake
+  lines 80-81 have them.
+- Why: `VivGcShaderBackend::compile` parses TGSI text with the shared parser (`gpu::shader_parsed_source`), and the unit is built for
+  RISC-V.
+- Without it: the unit compiles for RISC-V (the unit check) but the RISC-V kernel image would not link with the unit's sources in it.
+
+### R4: `IGraphicsDevice.hpp` usable by AArch64 kernel code
+- File: src/Graphics/Graphics3D/IGraphicsDevice.hpp (or the AArch64 compile flags of the files that implement it)
+- Change: either give the interface's float parameters and fields (sampler LODs, viewport, depth bias, clear values) a form that does not
+  need the FP registers in the AAPCS ABI (IEEE bit patterns in `uint32_t`, as the units' state code carries them), or build the files
+  that implement `IGraphicsDevice` without `-mgeneral-regs-only` in a context where the kernel saves the FP registers.
+- Why: with the AArch64 kernel flags clang refuses the header ("'min_lod' requires 'float' type support, but ABI 'aapcs' does not
+  support it"); the GC cores are mostly in AArch64 SoCs (i.MX6/8). K17 needs it.
+- Without it: the device (K17) can be built for RISC-V and the host only; on AArch64 `graphics_device()` stays null.
+
+### R5: the TGSI parser's out-of-memory report for immediates
+- File: src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp (`parse_tgsi`, the `IMM[` branch)
+- Change: report a failed `out->immediates.push_back(imm)` as "out of memory", as the instruction list does, instead of "malformed IMM".
+- Why: a backend tells an allocation failure from a bad program by that text (`ShaderError::OutOfMemory` versus `Parse`).
+- Without it: `VivGcShaderBackend` maps "out of memory" to `OutOfMemory`, but a failed immediate allocation reaches the caller as a
+  parse error; VivGcShaderBackendTest accepts `Parse` for allocation failures during parsing only.
+
+### R6: the display a Vivante 3D device presents to
+- File: the integrator's display wiring (the SoC's display-controller unit, e.g. the i.MX DCSS / LCDIF / DPU units, or `SystemGraphics`)
+- Change: after the display controller of the same SoC has started, call `VivGcGraphicsDevice::set_display(display)` with its
+  `hardware::IGraphicsProcessingUnit` (reach the device through the instance's `graphics_device()` and a `static_cast` to
+  `hardware::viv_gc::VivGcGraphicsDevice`, which is the only implementation this unit returns), and clear it before that display stops.
+- Why: the GC cores have no display controller (section 12); present() copies the image to the display that scans out.
+- Without it: `present()` returns false (no display), which VivGcGraphicsDeviceTest covers; rendering into images and reading them back
+  works.
+
 ## How to check
 
-Latest result (2026-12-22, review after pass 6): `driver-unit-check: VivGc passed`: aarch64 and riscv64 compile 23 sources with 0 warnings; VivGcIdentifyTest,
+Latest result (2026-12-23, independent review after pass 2 of the second workflow: `--clean` run, 628 register offsets of the Registers
+companion compared with the generated header, `VivGcGraphicsDevice::initialize()` now unmaps the dummy target when the descriptor pool
+cannot be allocated): `driver-unit-check: VivGc passed`: aarch64 and riscv64 compile 25 sources with 0 warnings; VivGcIdentifyTest,
 VivGcHardwareTest, VivGcCommandsTest, VivGcCommandAreaTest, VivGcMmuTest, VivGcRingTest, VivGcFrontEndsTest, VivGcLayoutTest, VivGcInterruptTest, VivGcTablesTest,
-VivGcPerfTest, VivGc3dTest, VivGcShaderTest, VivGcPixelTest, VivGcTileStatusTest, VivGcResolveTest, VivGcSamplerTest, VivGc2dTest, VivGcIsaTest, VivGcGpuTest, VivGcVgTest, VivGcGpuThreadTest, VivGcUapiTest,
-VivGcUapiThreadTest, VivGcRegistrationTest and VivGcRegistrationThreadTest pass under ASan/UBSan. The threaded tests are VivGcGpuThreadTest (four submitting threads, a thread polling
+VivGcPerfTest, VivGc3dTest, VivGcShaderTest, VivGcPixelTest, VivGcTileStatusTest, VivGcResolveTest, VivGcSamplerTest, VivGc2dTest, VivGcIsaTest, VivGcShaderBackendTest, VivGcGpuTest, VivGcVgTest, VivGcGpuThreadTest, VivGcUapiTest,
+VivGcUapiThreadTest, VivGcRegistrationTest, VivGcRegistrationThreadTest and VivGcGraphicsDeviceTest pass under ASan/UBSan. The threaded tests are VivGcGpuThreadTest (four submitting threads, a thread polling
 and changing the throttle step, deferred work in its own thread, with and without the interrupt line, on a 3D core and on a GC355 VG core
 whose FE20 jobs run one at a time), VivGcUapiThreadTest (four threads
 on two cores through one `VivGcDevice`, a shared buffer, closes while busy, a polling and querying thread) and
-VivGcRegistrationThreadTest (deferred work and the watchdog thread); each was also built with `-fsanitize=thread` and ran clean three
-times (VivGcGpuThreadTest in pass 3 and again with its VG runs in the review after pass 6, VivGcUapiThreadTest again in that review, VivGcRegistrationThreadTest in pass 4), with this command (the test's file and name substituted):
+VivGcRegistrationThreadTest (deferred work and the watchdog thread), and VivGcShaderBackendTest (six threads compiling with one backend); each was also built with `-fsanitize=thread` and ran clean three
+times (VivGcGpuThreadTest in pass 3 and again with its VG runs in the review after pass 6, VivGcUapiThreadTest again in that review, VivGcRegistrationThreadTest in pass 4 and again with the shader backend in pass 1 of the second workflow, VivGcShaderBackendTest then too), with this command (the test's file and name substituted):
 
 ```
 U=src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries
 g++ -std=c++20 -O1 -g -fsanitize=thread -Wno-tsan -pthread -I src -I tests tests/VivGcGpuThreadTest.cpp tests/HostThreads.cpp \
   $(sed -n "s|^source: |$U/|p" $U/Driver.unit) src/Hardware/Driver/{Fdt,FdtPlatformBus,PageTableBuilder,DriverRegistry}.cpp \
-  -o build/hosttmp/VivGc/tsan/VivGcGpuThreadTest
+  src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -o build/hosttmp/VivGc/tsan/VivGcGpuThreadTest
 ```
 
 The generated headers are rebuilt with `python3 -I src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/generate_registers.py`.

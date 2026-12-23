@@ -58,6 +58,9 @@ class PchPllPool {
   // or a free one. Empty when none is left, when the transcoder holds a PLL with other values (release() it first), on Ibex Peak when
   // the transcoder's own PLL is taken by different values, or for a transcoder or PCH that has no PLL. `first_user` (if given) says whether the PLL must be programmed and enabled.
   [[nodiscard]] Optional<uint8_t> reserve(Pch pch, uint8_t transcoder, const DpllRegisters& values, bool* first_user = nullptr);
+  // Records that `transcoder` runs on PLL `pll` with `values` (a PLL the firmware already runs, taken over in the mode set). False when
+  // the transcoder already holds a PLL, the PLL runs other values for another transcoder, or Ibex Peak would cross the fixed pairing.
+  [[nodiscard]] bool adopt(Pch pch, uint8_t transcoder, uint8_t pll, const DpllRegisters& values);
   // Gives up the transcoder's PLL. True if that was the PLL's last user (it must then be disabled).
   [[nodiscard]] bool release(uint8_t transcoder);
   [[nodiscard]] Optional<uint8_t> pll_of(uint8_t transcoder) const;

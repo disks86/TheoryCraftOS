@@ -45,6 +45,15 @@ void fill_regions(const AmdDisplayPwlLayoutInfo& info, uint16_t* offsets, uint8_
   }
 }
 
+// The end slope in 24.40: 0, or for PQ (1 - y) / (125 - x) (0 when x >= 125 or y >= 1).
+uint64_t end_slope_value(AmdDisplayPwlEndSlope rule, uint64_t end_x, uint64_t y_end) {
+  if (rule != AmdDisplayPwlEndSlope::Pq || end_x >= kPqPeak || y_end >= kAmdColorOne) return 0;
+  // Numerator below 2^40 shifted to 2^60, denominator in 24.20; 64-bit division.
+  const uint64_t numerator = (kAmdColorOne - y_end) << 20;
+  const uint64_t denominator = (kPqPeak - end_x) >> 20;
+  return denominator == 0 ? 0 : numerator / denominator;
+}
+
 }  // namespace
 
 AmdDisplayPwlLayout amd_display_layout_for(AmdDisplayTransfer transfer, AmdDisplayCurveDirection direction) {
@@ -179,13 +188,7 @@ AmdDisplayStatus amd_display_build_pwl(const AmdDisplayColorCurve& curve, AmdDis
         !amd_display_custom_float(y_end, 0, kAmdPwlExponentBits, kAmdPwlMantissaBits, &out->end_base[c])) [[unlikely]] {
       return AmdDisplayStatus::BadArgument;
     }
-    uint64_t slope = 0;
-    if (end_slope == AmdDisplayPwlEndSlope::Pq && end_x_value < kPqPeak && y_end < kAmdColorOne) {
-      // (1 - y) / (125 - x) in 24.40: numerator below 2^40 shifted to 2^60, denominator in 24.20; 64-bit division.
-      const uint64_t numerator = (kAmdColorOne - y_end) << 20;
-      const uint64_t denominator = (kPqPeak - end_x_value) >> 20;
-      slope = denominator == 0 ? 0 : numerator / denominator;
-    }
+    const uint64_t slope = end_slope_value(end_slope, end_x_value, y_end);
     if (!amd_display_custom_float(slope, 0, kAmdPwlExponentBits, kAmdPwlEndMantissaBits, &out->end_slope[c])) [[unlikely]] {
       return AmdDisplayStatus::BadArgument;
     }
@@ -200,6 +203,58 @@ AmdDisplayStatus amd_display_build_pwl(const AmdDisplayColorCurve& curve, AmdDis
   equal &= (out->start_slope[0] == out->start_slope[1]) & (out->start_slope[1] == out->start_slope[2]);
   equal &= (out->end_base[0] == out->end_base[1]) & (out->end_base[1] == out->end_base[2]);
   out->channels_equal = equal;
+  return AmdDisplayStatus::Ok;
+}
+
+bool amd_display_custom_float_signed(int64_t value, uint32_t exponent_bits, uint32_t mantissa_bits, uint32_t* out) {
+  const bool negative = value < 0;
+  // |value| of a 24.40 difference: both operands are below 2^47, so the negation cannot overflow.
+  const uint64_t magnitude = negative ? uint64_t(0) - uint64_t(value) : uint64_t(value);
+  uint32_t code = 0;
+  if (!amd_display_custom_float(magnitude, 0, exponent_bits, mantissa_bits, &code)) [[unlikely]] return false;
+  // A magnitude that rounds to zero carries no sign (the hardware's zero is all zero bits).
+  const uint32_t sign = uint32_t(negative & (code != 0)) << (exponent_bits + mantissa_bits);
+  *out = sign | code;
+  return true;
+}
+
+AmdDisplayStatus amd_display_build_legacy_pwl(const AmdDisplayColorCurve& curve, AmdDisplayPwlEndSlope end_slope,
+                                              AmdDisplayLegacyPwlProgram* out) {
+  const AmdDisplayPwlLayoutInfo* info = layout_info(curve.layout);
+  if (info == nullptr || curve.points != info->points || info->points > kAmdPwlMaxPoints) [[unlikely]] return AmdDisplayStatus::BadArgument;
+  out->layout = curve.layout;
+  out->points = info->points;
+  out->regions = info->regions;
+  fill_regions(*info, out->region_offset, out->region_segments);
+  const int32_t first = info->first_exponent;
+  const int32_t last = first + int32_t(info->regions);
+  uint32_t start_x = 0, end_x = 0;
+  if (!amd_display_custom_float(power_of_two(0), first, kAmdPwlExponentBits, kAmdPwlMantissaBits, &start_x) ||
+      !amd_display_custom_float(power_of_two(0), last, kAmdPwlExponentBits, kAmdPwlEndMantissaBits, &end_x)) [[unlikely]] {
+    return AmdDisplayStatus::BadArgument;
+  }
+  const uint64_t end_x_value = power_of_two(last);
+  for (uint32_t c = 0; c < 3; ++c) {
+    const uint64_t y_end = curve.y[c][info->points];
+    out->start_x[c] = start_x;
+    out->end_x[c] = end_x;
+    // Start slope y0 / x0 with x0 = 2^first; end y and end slope in the 10-bit mantissa form of END_CNTL2.
+    if (!amd_display_custom_float(curve.y[c][0], -first, kAmdPwlExponentBits, kAmdPwlMantissaBits, &out->start_slope[c]) ||
+        !amd_display_custom_float(y_end, 0, kAmdPwlExponentBits, kAmdPwlEndMantissaBits, &out->end_base[c]) ||
+        !amd_display_custom_float(end_slope_value(end_slope, end_x_value, y_end), 0, kAmdPwlExponentBits, kAmdPwlEndMantissaBits,
+                                  &out->end_slope[c])) [[unlikely]] {
+      return AmdDisplayStatus::BadArgument;
+    }
+    for (uint32_t i = 0; i < info->points; ++i) {
+      const uint64_t y = curve.y[c][i];
+      // Values stay below 2^47 (the layouts end at 2^7), so the difference fits a signed 64-bit value.
+      const int64_t step = int64_t(curve.y[c][i + 1]) - int64_t(y);
+      if (!amd_display_custom_float_signed(int64_t(y), kAmdPwlExponentBits, kAmdPwlMantissaBits, &out->base[c][i]) ||
+          !amd_display_custom_float_signed(step, kAmdPwlExponentBits, kAmdPwlMantissaBits, &out->delta[c][i])) [[unlikely]] {
+        return AmdDisplayStatus::BadArgument;
+      }
+    }
+  }
   return AmdDisplayStatus::Ok;
 }
 

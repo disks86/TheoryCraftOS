@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+# TheoryCraftOS - a minimal UEFI operating system.
+# Copyright (C) 2026 Christopher Schaefer
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+# Writes AmdDisplayFrlTables.cpp from the HDMI FRL tables of the display documents: the FRL rate table of DisplayCore.Sequences.md
+# section 2.2 (rate code, Gb/s per lane, lanes, character clock) and the FRL audio clock regeneration table of DisplayCore.Dcn60.md
+# section 14.3 (N and CTS per character clock, both spellings of each clock). The five rows Sequences.md 2.5 lists are checked against
+# the same rows of Dcn60.md, and every row against the ACR relation CTS = clock x N / (128 x audio rate). Run from anywhere:
+#   python3 -I src/Hardware/GraphicsProcessingUnit/AMD/DisplayCore/generate_frl_tables.py
+import os
+import re
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, '..', '..', '..', '..', '..'))
+SEQUENCES = os.path.join(REPO, 'docs', 'Hardware', 'AMD', 'DisplayCore.Sequences.md')
+DCN60 = os.path.join(REPO, 'docs', 'Hardware', 'AMD', 'DisplayCore.Dcn60.md')
+
+LICENSE = '''/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+'''
+
+
+def section(lines, heading):
+    start = lines.index(heading)
+    out = []
+    for line in lines[start + 1:]:
+        if line.startswith('#'):
+            break
+        out.append(line)
+    return out
+
+
+def rates():
+    lines = open(SEQUENCES, encoding='utf-8').read().splitlines()
+    rows = []
+    for line in section(lines, '### 2.2 Rates'):
+        m = re.match(r'^\| (\d+) \| (\d+) Gb/s \| (\d) \| (\d+) \|$', line.strip())
+        if m:
+            rows.append(tuple(int(g) for g in m.groups()))
+    assert [r[0] for r in rows] == list(range(1, 10)), rows
+    return rows
+
+
+def sequences_acr():
+    lines = open(SEQUENCES, encoding='utf-8').read().splitlines()
+    rows = []
+    for line in section(lines, '### 2.5 Stream encoder'):
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        if len(cells) == 7 and all(re.match(r'^\d+$', c) for c in cells):
+            rows.append(tuple(int(c) for c in cells))
+    assert len(rows) == 5, rows
+    return rows
+
+
+def dcn60_acr():
+    lines = open(DCN60, encoding='utf-8').read().splitlines()
+    rows = []
+    for line in section(lines, '### 14.3 HPO HDMI FRL'):
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        if len(cells) == 7:
+            m = re.match(r'^(\d+) / (\d+)$', cells[0])
+            if m and all(re.match(r'^\d+$', c) for c in cells[1:]):
+                rows.append((int(m.group(1)), int(m.group(2))) + tuple(int(c) for c in cells[1:]))
+    assert len(rows) == 8, rows
+    return rows
+
+
+def main():
+    rate_rows = rates()
+    acr = dcn60_acr()
+    # The rows of Sequences.md 2.5 are the first five of Dcn60.md 14.3, keyed by the clock both list.
+    for row in sequences_acr():
+        match = [a for a in acr if row[0] in a[:2]]
+        assert len(match) == 1 and match[0][2:] == row[1:], (row, match)
+    for a in acr:
+        assert a[0] < a[1] and a[1] - a[0] <= 2, a
+        for clock in a[:2]:
+            for (n, cts), rate in zip(((a[2], a[3]), (a[4], a[5]), (a[6], a[7])), (32000, 44100, 48000)):
+                assert 0 < n < (1 << 20) and 0 < cts < (1 << 20), a
+                exact = clock * 1000 * n / (128 * rate)
+                assert abs(exact - cts) / cts < 1e-5, (a, clock, rate, exact)
+    # Every character clock of the rate table has an ACR row.
+    for r in rate_rows:
+        assert any(r[3] in a[:2] for a in acr), r
+    out = [LICENSE,
+           '// Generated by generate_frl_tables.py from docs/Hardware/AMD/DisplayCore.Sequences.md section 2.2 and',
+           '// docs/Hardware/AMD/DisplayCore.Dcn60.md section 14.3. Do not edit.',
+           '#include "Hardware/GraphicsProcessingUnit/AMD/DisplayCore/AmdDisplayHpoFrl.hpp"',
+           '',
+           'namespace hardware::amd_display {',
+           '',
+           'const AmdDisplayFrlRate kAmdDisplayFrlRates[%d] = {' % len(rate_rows)]
+    for code, gbps, lanes, khz in rate_rows:
+        out.append('    {%d, %d, %d, %d},' % (code, gbps, lanes, khz))
+    out += ['};', 'const uint32_t kAmdDisplayFrlRateCount = %d;' % len(rate_rows), '',
+            'const AmdDisplayFrlAcrRow kAmdDisplayFrlAcr[%d] = {' % len(acr)]
+    for a in acr:
+        out.append('    {%d, %d, {%d, %d, %d, %d, %d, %d}},' % a)
+    out += ['};', 'const uint32_t kAmdDisplayFrlAcrCount = %d;' % len(acr), '', '}  // namespace hardware::amd_display', '']
+    open(os.path.join(HERE, 'AmdDisplayFrlTables.cpp'), 'w').write('\n'.join(out))
+    print('FRL tables: %d rates, %d ACR rows' % (len(rate_rows), len(acr)))
+
+
+if __name__ == '__main__':
+    main()

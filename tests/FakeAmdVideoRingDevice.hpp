@@ -107,7 +107,7 @@ class FakeAmdVideoRingDevice {
         last_ib = (uint64_t{ib_high} << 32) | ib_low;
       } else if (reg == decode_.cmd) {
         uint32_t fence = 0;
-        (void)gpcom_value(decode_.vcn_commands, DecodeCommand::Fence, &fence);
+        (void)gpcom_value(decode_, DecodeCommand::Fence, &fence);
         if (value == fence) write_memory((uint64_t{data1 & 0xFF} << 32) | data0, context);
       } else if (test_packet_reg != 0 && reg == test_packet_reg) {
         mmio_.poke(test_mmio_offset, value);

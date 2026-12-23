@@ -37,7 +37,7 @@
 
 namespace hardware::intel_display_skl {
 
-enum class BandwidthStatus : uint8_t {
+enum class [[nodiscard]] BandwidthStatus : uint8_t {
   Ok,
   NotSupported,      // no QGV points on this version (9/10), or SAGV control without SAGV (Broxton, Gemini Lake)
   Unlimited,         // build_bw_table(): the memory type or the points are not in the tables; the bandwidth is not limited

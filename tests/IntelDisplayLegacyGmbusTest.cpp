@@ -268,11 +268,48 @@ static void test_bit_banging() {
   }
 }
 
+// The IVCH DVO chip (section 12.13.3) on the SSC pin of an i85x: probing forces bit-banging; its 16-bit registers are written with an
+// ordinary 3-byte message and read with the address and read bit, the register byte, then the two bytes, with no start in between.
+static void test_ivch_reads() {
+  Rig rig(Platform::I85x, Pch::None, true);
+  FakeDdcDevices ddc;
+  ddc.present = false;
+  ddc.ivch_present = true;
+  ddc.ivch[0x00] = 0x0002;
+  ddc.ivch[0x20] = 0x0400;
+  FakeDdcLines lines(rig, ddc, 1);
+  IntelDisplayLegacyGmbus bus(rig.io, GmbusPin::Ssc);
+  CHECK(!bus.bit_banging());
+  bus.set_bit_banging(true);
+  CHECK(bus.bit_banging());
+  uint8_t value[2] = {};
+  CHECK(bus.read_after_register(0x02, 0x20, ByteView(value, 2)) == I2cResult::Ok && value[0] == 0x00 && value[1] == 0x04);
+  CHECK(lines.starts == 1 && lines.stops == 1);   // one start: no repeated start between the register and the data
+  uint8_t write[3] = {0x40, 0x34, 0x12};
+  Message m{0x02, false, ByteView(write, 3)};
+  CHECK(bus.transfer(messages(&m, 1)) && ddc.ivch[0x40] == 0x1234);
+  CHECK(bus.read_after_register(0x02, 0x40, ByteView(value, 2)) == I2cResult::Ok && value[0] == 0x34 && value[1] == 0x12);
+  CHECK(rig.mmio.writes_to(0x5100).empty() && rig.mmio.writes_to(0x5104).empty());   // GMBUS never used
+  CHECK(bus.read_after_register(0x03, 0x00, ByteView(value, 2)) == I2cResult::NoDevice);
+  CHECK(bus.read_after_register(0x02, 0x00, ByteView()) == I2cResult::BadMessage);
+  CHECK(bus.read_after_register(0x80, 0x00, ByteView(value, 2)) == I2cResult::BadMessage);
+  bus.set_bit_banging(false);
+  CHECK(!bus.bit_banging());
+  Rig old(Platform::I830, Pch::None, true);
+  IntelDisplayLegacyGmbus gpio_only(old.io, GmbusPin::Ssc);
+  gpio_only.set_bit_banging(false);
+  CHECK(gpio_only.bit_banging());   // i830 has no GMBUS
+  Rig hsw(Platform::Haswell, Pch::LynxPointH);
+  IntelDisplayLegacyGmbus none(hsw.io, GmbusPin::Ssc);
+  CHECK(none.read_after_register(0x02, 0x00, ByteView(value, 2)) == I2cResult::NoPin);
+}
+
 int main() {
   test_pins();
   test_gmbus_edid();
   test_gmbus_failures();
   test_bit_banging();
+  test_ivch_reads();
   if (g_failed) {
     printf("IntelDisplayLegacyGmbusTest: %d FAILED\n", g_failed);
     return 1;

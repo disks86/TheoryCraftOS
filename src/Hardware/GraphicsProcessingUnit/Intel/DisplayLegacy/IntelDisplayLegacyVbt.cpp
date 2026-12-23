@@ -567,6 +567,22 @@ VbtStatus Vbt::parse(const Chip& chip, ConstByteView edid_pnp, VbtInfo* out) con
     edp.msa_timing_delay = static_cast<uint8_t>(vbt_panel_bits(vbt_field(block, ed::kSdrrsMsaTimingDelay), panel, 2));
   }
 
+  // PSR (block 9, section 12.23): the panel's entry; before BDB 205 (and on every platform of this unit) the wake-up times count in
+  // 100 us steps.
+  if (!find_block(vbt::kBdbPsr, &block)) [[unlikely]] return VbtStatus::BadBlock;
+  if (!block.empty()) {
+    namespace pt = vbt::psr_table;
+    VbtPsr& psr = info.psr;
+    psr.present = true;
+    const ConstByteView entry = vbt_field_bytes(block, vbt::bdb_psr::kPsrTable, panel);
+    psr.full_link = vbt_field(entry, pt::kFullLink) != 0;
+    psr.require_aux_to_wakeup = vbt_field(entry, pt::kRequireAuxToWakeup) != 0;
+    psr.idle_frames = static_cast<uint8_t>(vbt_field(entry, pt::kIdleFrames));
+    psr.lines_to_wait = static_cast<uint8_t>(vbt_field(entry, pt::kLinesToWait));
+    psr.tp1_wakeup_us = vbt_field(entry, pt::kTp1WakeupTime) * 100;
+    psr.tp2_tp3_wakeup_us = vbt_field(entry, pt::kTp2Tp3WakeupTime) * 100;
+  }
+
   *out = info;
   return VbtStatus::Ok;
 }

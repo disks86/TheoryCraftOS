@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaFraming.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.hpp"
+#include "FakeNvIsaDecodeCheck.hpp"
 
 using namespace hardware::nv_isa;
 
@@ -63,6 +64,8 @@ static InstructionBits ok(const Generation& g, const Op& op, int line) {
     printf("FAILED line %d: a field was written twice\n", line);
     ++g_failed;
   }
+  // Every encoded instruction must decode by the document's tables alone (NvIsaDecoder), with no bit outside them.
+  if (status == Sm70Status::Ok && !nvisa_test::decodes_cleanly(g, out, line)) ++g_failed;
   return out;
 }
 #define OK(g, op) ok(g, op, __LINE__)

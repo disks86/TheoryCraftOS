@@ -146,7 +146,7 @@ struct TgsiCompileResult {
 
 // Whether the compiler serves `target`: GFX6 to GFX12 graphics levels (not GFX12.5, which has no graphics, 5.9.1; not GFX13, whose
 // launch state the document does not give, status file; not CDNA).
-bool tgsi_compiler_serves(const IsaTarget& target);
+[[nodiscard]] bool tgsi_compiler_serves(const IsaTarget& target);
 TgsiAbi tgsi_abi_for(const IsaTarget& target);
 
 // Compiles `shader` for `target` into `code` (cleared first; the program ends with s_endpgm). Reentrant.

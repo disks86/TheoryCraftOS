@@ -81,6 +81,6 @@ struct Gfx13BufferArgs {
 [[nodiscard]] DescriptorStatus gfx13_buffer_descriptor(const IsaTarget& target, const Gfx13BufferArgs& args, BufferDescriptor* out);
 
 // NumRecords of a GFX12.5 or GFX13 descriptor (the 45-bit split both share). Empty on other levels.
-Optional<uint64_t> buffer_num_records_45(const IsaTarget& target, const BufferDescriptor& descriptor);
+[[nodiscard]] Optional<uint64_t> buffer_num_records_45(const IsaTarget& target, const BufferDescriptor& descriptor);
 
 }  // namespace hardware::amd_isa

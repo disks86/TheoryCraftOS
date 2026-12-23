@@ -53,7 +53,7 @@ inline constexpr uint32_t kGcpColorIndication = 1u << 2, kGcpDefaultPhase = 1u <
 // header + payload sum to 0 mod 256), 5.. the payload. False when it does not fit `out` (at least 5 + payload bytes).
 [[nodiscard]] bool pack_hdmi_infoframe(uint8_t type, uint8_t version, ConstByteView payload, ByteView out, uint32_t* length);
 
-enum class DipStatus : uint8_t { Ok, NoSuchTranscoder, NotOnThisVersion, TooLong, DeviceNotAnswering };
+enum class [[nodiscard]] DipStatus : uint8_t { Ok, NoSuchTranscoder, NotOnThisVersion, TooLong, DeviceNotAnswering };
 const char* dip_status_name(DipStatus status);
 
 class IntelDisplaySklDip {

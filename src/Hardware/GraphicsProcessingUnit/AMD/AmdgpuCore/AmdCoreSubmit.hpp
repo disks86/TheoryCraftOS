@@ -52,8 +52,8 @@ bool hdp_flush_needed(const HdpPlatform& platform);
 bool hdp_has_read_cache_invalidate(IpVersion hdp);
 // The bit of a ring's engine in GPU_HDP_FLUSH_REQ/DONE: GFX (ME 0) CP0 << pipe, compute ME 1 CP2 << pipe, ME 2 CP6 << pipe; SDMA n bit
 // 10 + n. Absent for an engine without a bit.
-Optional<uint32_t> hdp_flush_bit_cp(uint32_t me, uint32_t pipe);
-Optional<uint32_t> hdp_flush_bit_sdma(uint32_t instance);
+[[nodiscard]] Optional<uint32_t> hdp_flush_bit_cp(uint32_t me, uint32_t pipe);
+[[nodiscard]] Optional<uint32_t> hdp_flush_bit_sdma(uint32_t instance);
 
 // The registers the HDP code uses, as absolute dword indices (resolved from the discovery bases by the caller).
 struct HdpRegisters {

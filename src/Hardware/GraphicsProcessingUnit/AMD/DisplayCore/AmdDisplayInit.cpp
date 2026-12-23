@@ -134,7 +134,9 @@ AmdDisplayStatus AmdDisplayInit::blank_running_otg(uint32_t otg, const AmdDispla
 
 AmdDisplayStatus AmdDisplayInit::gate(PgBlock block, uint32_t instance, bool* gated) {
   *gated = false;
-  if (amd_display_pg_domain(version_, block, instance) < 0) return S::Ok;   // no domain on this version
+  const int32_t domain = amd_display_pg_domain(version_, block, instance);
+  // No domain on this version, or one its companion does not list (DCN 2.1 has no DSC domains 16..21: "where present", 7.2 step 7).
+  if (domain < 0 || !registers_.has(R::DomainPgConfig, uint32_t(domain))) return S::Ok;
   const S status = from_clock(clocks_.power_gate_block(block, instance, true));
   *gated = status == S::Ok;
   return status;

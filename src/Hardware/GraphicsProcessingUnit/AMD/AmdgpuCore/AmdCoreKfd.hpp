@@ -53,7 +53,7 @@ struct KfdGpuIdentity {
 uint32_t kfd_gpu_id_hash(const KfdGpuIdentity& gpu);
 // The gpu_id: the hash, with 0 replaced by 1 and a value in `in_use` replaced by the next one (wrapping past 0xFFFF to 1). Empty
 // only when every non-zero 16-bit value is in use.
-Optional<uint32_t> kfd_assign_gpu_id(uint32_t hash, ArrayView<const uint32_t> in_use);
+[[nodiscard]] Optional<uint32_t> kfd_assign_gpu_id(uint32_t hash, ArrayView<const uint32_t> in_use);
 
 // --- node sizes (17.2.4) -------------------------------------------------------------------------------------------------------------
 struct KfdNodeShape {
@@ -72,7 +72,7 @@ struct KfdNodeSizes {
   uint32_t debug_memory_bytes = 0;
 };
 // Empty for a version the formulas of 17.2.4 do not cover (above 120501) or a malformed shape (no arrays per engine).
-Optional<KfdNodeSizes> kfd_node_sizes(const KfdNodeShape& node);
+[[nodiscard]] Optional<KfdNodeSizes> kfd_node_sizes(const KfdNodeShape& node);
 // The node's EOP buffer size: 4096 bytes, 0x8000 on Tonga.
 constexpr uint32_t kfd_eop_bytes(bool tonga) { return tonga ? 0x8000u : 4096u; }
 
@@ -300,7 +300,7 @@ class AmdCoreKfdEvents {
     bool auto_reset = false, signaled = false;
     uint64_t age = 0;
   };
-  Optional<State> state(uint32_t event_id) const;
+  [[nodiscard]] Optional<State> state(uint32_t event_id) const;
 
  private:
   struct Event {

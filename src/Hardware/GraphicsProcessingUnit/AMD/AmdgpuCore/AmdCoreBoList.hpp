@@ -83,6 +83,10 @@ class AmdCoreBoList {
   // Builds a list from the caller's entries (`info`: count * 8 bytes). 0, kEnoent, kEperm or kEnomem.
   [[nodiscard]] static int create(allocators::IAllocator& allocator, IAmdBoFile& file, ConstByteView info,
                                   SharedPointer<AmdCoreBoList>* out);
+  // Builds a list from a struct drm_amdgpu_bo_list_in (BO_LIST's CREATE/UPDATE and CS's BO_HANDLES chunk): more than 128 Ki entries
+  // or an entry size other than 8 EINVAL, an unreadable array EFAULT, then create().
+  [[nodiscard]] static int create_from_user(allocators::IAllocator& allocator, IAmdBoFile& file, ConstByteView list_in,
+                                            SharedPointer<AmdCoreBoList>* out);
 
   ArrayView<const AmdBoListEntry> entries() const { return entries_.view(); }
   // Entries from here on are user-pointer buffers.

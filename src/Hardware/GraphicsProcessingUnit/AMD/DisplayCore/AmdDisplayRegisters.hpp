@@ -287,6 +287,50 @@ enum class AmdDisplayReg : uint16_t {
   CursorHotSpot,   // CURSOR{n}_CURSOR_HOT_SPOT|CURSOR0_{n}_CURSOR_HOT_SPOT|CURSOR{n}_0_CURSOR_HOT_SPOT~HUBP{n}_DCHUBP_CNTL
   CursorDstOffset,   // CURSOR{n}_CURSOR_DST_OFFSET|CURSOR0_{n}_CURSOR_DST_OFFSET|CURSOR{n}_0_CURSOR_DST_OFFSET~HUBP{n}_DCHUBP_CNTL
   CursorSettings,   // HUBPREQ{n}_CURSOR_SETTINGS|HUBPREQ{n}_CURSOR_SETTINS
+  DlgBlankOffset0,   // HUBPREQ{n}_BLANK_OFFSET_0
+  DlgBlankOffset1,   // HUBPREQ{n}_BLANK_OFFSET_1
+  DlgDstDimensions,   // HUBPREQ{n}_DST_DIMENSIONS
+  DlgDstAfterScaler,   // HUBPREQ{n}_DST_AFTER_SCALER
+  DlgPrefetchSettings,   // HUBPREQ{n}_PREFETCH_SETTINGS|HUBPREQ{n}_PREFETCH_SETTINS
+  DlgPrefetchSettingsC,   // HUBPREQ{n}_PREFETCH_SETTINGS_C|HUBPREQ{n}_PREFETCH_SETTINS_C
+  DlgPerLineDeliveryPre,   // HUBPREQ{n}_PER_LINE_DELIVERY_PRE
+  DlgPerLineDelivery,   // HUBPREQ{n}_PER_LINE_DELIVERY
+  DlgRefFreqToPixFreq,   // HUBPREQ{n}_REF_FREQ_TO_PIX_FREQ
+  DlgDstYDeltaDrqLimit,   // HUBPREQ{n}_DST_Y_DELTA_DRQ_LIMIT
+  TtuQosWm,   // HUBPREQ{n}_DCN_TTU_QOS_WM
+  TtuGlobalCntl,   // HUBPREQ{n}_DCN_GLOBAL_TTU_CNTL
+  TtuSurf0Cntl0,   // HUBPREQ{n}_DCN_SURF0_TTU_CNTL0
+  TtuSurf0Cntl1,   // HUBPREQ{n}_DCN_SURF0_TTU_CNTL1
+  TtuSurf1Cntl0,   // HUBPREQ{n}_DCN_SURF1_TTU_CNTL0
+  TtuSurf1Cntl1,   // HUBPREQ{n}_DCN_SURF1_TTU_CNTL1
+  TtuCur0Cntl0,   // HUBPREQ{n}_DCN_CUR0_TTU_CNTL0
+  TtuCur0Cntl1,   // HUBPREQ{n}_DCN_CUR0_TTU_CNTL1
+  TtuCur1Cntl0,   // HUBPREQ{n}_DCN_CUR1_TTU_CNTL0
+  TtuCur1Cntl1,   // HUBPREQ{n}_DCN_CUR1_TTU_CNTL1
+  DchubpReqSizeConfig,   // HUBP{n}_DCHUBP_REQ_SIZE_CONFIG
+  DchubpReqSizeConfigC,   // HUBP{n}_DCHUBP_REQ_SIZE_CONFIG_C
+  DlgVblankParameters0,   // HUBPREQ{n}_VBLANK_PARAMETERS_0
+  DlgVblankParameters1,   // HUBPREQ{n}_VBLANK_PARAMETERS_1
+  DlgVblankParameters2,   // HUBPREQ{n}_VBLANK_PARAMETERS_2
+  DlgVblankParameters3,   // HUBPREQ{n}_VBLANK_PARAMETERS_3
+  DlgVblankParameters4,   // HUBPREQ{n}_VBLANK_PARAMETERS_4
+  DlgVblankParameters5,   // HUBPREQ{n}_VBLANK_PARAMETERS_5
+  DlgVblankParameters6,   // HUBPREQ{n}_VBLANK_PARAMETERS_6
+  DlgFlipParameters0,   // HUBPREQ{n}_FLIP_PARAMETERS_0
+  DlgFlipParameters1,   // HUBPREQ{n}_FLIP_PARAMETERS_1
+  DlgFlipParameters2,   // HUBPREQ{n}_FLIP_PARAMETERS_2
+  DlgFlipParameters3,   // HUBPREQ{n}_FLIP_PARAMETERS_3
+  DlgFlipParameters4,   // HUBPREQ{n}_FLIP_PARAMETERS_4
+  DlgFlipParameters5,   // HUBPREQ{n}_FLIP_PARAMETERS_5
+  DlgFlipParameters6,   // HUBPREQ{n}_FLIP_PARAMETERS_6
+  DlgNomParameters0,   // HUBPREQ{n}_NOM_PARAMETERS_0
+  DlgNomParameters1,   // HUBPREQ{n}_NOM_PARAMETERS_1
+  DlgNomParameters2,   // HUBPREQ{n}_NOM_PARAMETERS_2
+  DlgNomParameters3,   // HUBPREQ{n}_NOM_PARAMETERS_3
+  DlgNomParameters4,   // HUBPREQ{n}_NOM_PARAMETERS_4
+  DlgNomParameters5,   // HUBPREQ{n}_NOM_PARAMETERS_5
+  DlgNomParameters6,   // HUBPREQ{n}_NOM_PARAMETERS_6
+  DlgNomParameters7,   // HUBPREQ{n}_NOM_PARAMETERS_7
   DchubbubArbDfReqOutstand,   // DCHUBBUB_ARB_DF_REQ_OUTSTAND
   DchubbubWmDataUrgency,   // DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_{L}
   DchubbubWmPteMetaUrgency,   // DCHUBBUB_ARB_PTE_META_URGENCY_WATERMARK_{L}
@@ -494,6 +538,10 @@ enum class AmdDisplayReg : uint16_t {
   CrtcDoubleBufferControl,   // CRTC{n}_CRTC_DOUBLE_BUFFER_CONTROL
   CrtcMasterUpdateMode,   // CRTC{n}_CRTC_MASTER_UPDATE_MODE
   CrtcMasterUpdateLock,   // CRTC{n}_CRTC_MASTER_UPDATE_LOCK
+  DvmmPteReq,   // DVMM_PTE_REQ
+  UnpDvmmPteControl,   // UNP_DVMM_PTE_CONTROL
+  DcfevClockControl,   // DCFEV_CLOCK_CONTROL
+  DioMemPwrCtrl,   // DIO_MEM_PWR_CTRL
   GrphEnable,   // DCP{n}_GRPH_ENABLE
   GrphControl,   // DCP{n}_GRPH_CONTROL
   GrphPrimarySurfaceAddress,   // DCP{n}_GRPH_PRIMARY_SURFACE_ADDRESS
@@ -501,6 +549,16 @@ enum class AmdDisplayReg : uint16_t {
   GrphPitch,   // DCP{n}_GRPH_PITCH
   GrphUpdate,   // DCP{n}_GRPH_UPDATE
   GrphFlipControl,   // DCP{n}_GRPH_FLIP_CONTROL
+  GrphSwapCntl,   // DCP{n}_GRPH_SWAP_CNTL
+  GrphSecondarySurfaceAddress,   // DCP{n}_GRPH_SECONDARY_SURFACE_ADDRESS
+  GrphSecondarySurfaceAddressHigh,   // DCP{n}_GRPH_SECONDARY_SURFACE_ADDRESS_HIGH
+  GrphXStart,   // DCP{n}_GRPH_X_START
+  GrphYStart,   // DCP{n}_GRPH_Y_START
+  GrphXEnd,   // DCP{n}_GRPH_X_END
+  GrphYEnd,   // DCP{n}_GRPH_Y_END
+  PrescaleGrphControl,   // DCP{n}_PRESCALE_GRPH_CONTROL
+  HwRotation,   // DCP{n}_HW_ROTATION
+  CrtcCountControl,   // CRTC{n}_CRTC_COUNT_CONTROL
   CrtcInterruptControl,   // CRTC{n}_CRTC_INTERRUPT_CONTROL
   CrtcVUpdateIntStatus,   // CRTC{n}_CRTC_V_UPDATE_INT_STATUS
   CrtcVerticalInterrupt0Control,   // CRTC{n}_CRTC_VERTICAL_INTERRUPT0_CONTROL
@@ -561,6 +619,41 @@ enum class AmdDisplayReg : uint16_t {
   DpDphySym32TpSqPulse,   // DP_DPHY_SYM32{n}_DP_DPHY_SYM32_TP_SQ_PULSE
   DpDphySym32TpCustom0,   // DP_DPHY_SYM32{n}_DP_DPHY_SYM32_TP_CUSTOM0
   RdpcsPhyCntl6,   // RDPCSTX{n}_RDPCSTX_PHY_CNTL6|RDPCSPIPE{n}_RDPCSPIPE_PHY_CNTL6
+  HdmiLinkEncControl,   // HDMI_LINK_ENC_CONTROL
+  HdmiLinkEncClkCtrl,   // HDMI_LINK_ENC_CLK_CTRL
+  HdmiFrlEncConfig,   // HDMI_FRL_ENC_CONFIG
+  HdmiFrlEncConfig2,   // HDMI_FRL_ENC_CONFIG{n}@2|HDMI_FRL_ENC_CONFIG2
+  HdmiFrlEncMemCtrl,   // HDMI_FRL_ENC_MEM_CTRL
+  HdmiStreamEncClockControl,   // HDMI_STREAM_ENC_CLOCK_CONTROL
+  HdmiStreamEncInputMuxControl,   // HDMI_STREAM_ENC_INPUT_MUX_CONTROL
+  HdmiStreamEncAudioControl,   // HDMI_STREAM_ENC_AUDIO_CONTROL
+  HdmiStreamEncRampFifo0,   // HDMI_STREAM_ENC_CLOCK_RAMP_ADJUSTER_FIFO_STATUS_CONTROL0
+  HdmiStreamEncRampFifo2,   // HDMI_STREAM_ENC_CLOCK_RAMP_ADJUSTER_FIFO_STATUS_CONTROL2
+  HdmiTbEncControl,   // HDMI_TB_ENC_CONTROL
+  HdmiTbEncPixelFormat,   // HDMI_TB_ENC_PIXEL_FORMAT
+  HdmiTbEncPacketControl,   // HDMI_TB_ENC_PACKET_CONTROL
+  HdmiTbEncAcrPacketControl,   // HDMI_TB_ENC_ACR_PACKET_CONTROL
+  HdmiTbEncVbiPacketControl1,   // HDMI_TB_ENC_VBI_PACKET_CONTROL1
+  HdmiTbEncGcControl,   // HDMI_TB_ENC_GC_CONTROL
+  HdmiTbEncGenericPacketControl0,   // HDMI_TB_ENC_GENERIC_PACKET_CONTROL0
+  HdmiTbEncGenericPacketControl1,   // HDMI_TB_ENC_GENERIC_PACKET_CONTROL1
+  HdmiTbEncGenericPacket01Line,   // HDMI_TB_ENC_GENERIC_PACKET{n}_1_LINE@0|HDMI_TB_ENC_GENERIC_PACKET0_1_LINE
+  HdmiTbEncGenericPacket23Line,   // HDMI_TB_ENC_GENERIC_PACKET{n}_3_LINE@2|HDMI_TB_ENC_GENERIC_PACKET2_3_LINE
+  HdmiTbEncGenericPacket45Line,   // HDMI_TB_ENC_GENERIC_PACKET{n}_5_LINE@4|HDMI_TB_ENC_GENERIC_PACKET4_5_LINE
+  HdmiTbEncGenericPacket67Line,   // HDMI_TB_ENC_GENERIC_PACKET{n}_7_LINE@6|HDMI_TB_ENC_GENERIC_PACKET6_7_LINE
+  HdmiTbEncGenericPacket89Line,   // HDMI_TB_ENC_GENERIC_PACKET{n}_9_LINE@8|HDMI_TB_ENC_GENERIC_PACKET8_9_LINE
+  HdmiTbEncGenericPacket1011Line,   // HDMI_TB_ENC_GENERIC_PACKET10_11_LINE
+  HdmiTbEncGenericPacket1213Line,   // HDMI_TB_ENC_GENERIC_PACKET12_13_LINE
+  HdmiTbEncGenericPacket14Line,   // HDMI_TB_ENC_GENERIC_PACKET14_LINE
+  HdmiTbEncDbControl,   // HDMI_TB_ENC_DB_CONTROL
+  HdmiTbEncAcrCts,   // HDMI_TB_ENC_ACR_{n}_0
+  HdmiTbEncAcrN,   // HDMI_TB_ENC_ACR_{n}_1
+  HdmiTbEncMetadataPacketControl,   // HDMI_TB_ENC_METADATA_PACKET_CONTROL
+  HdmiTbEncHActiveBlank,   // HDMI_TB_ENC_H_ACTIVE_BLANK
+  HdmiTbEncHcActiveBlank,   // HDMI_TB_ENC_HC_ACTIVE_BLANK
+  HdmiTbEncCrcCntl,   // HDMI_TB_ENC_CRC_CNTL
+  HdmiTbEncMode,   // HDMI_TB_ENC_MODE
+  DmeControl,   // DME{n}_DME_CONTROL
   GamcorControl,   // CM{n}_CM_GAMCOR_CONTROL
   GamcorLutControl,   // CM{n}_CM_GAMCOR_LUT_CONTROL
   GamcorLutIndex,   // CM{n}_CM_GAMCOR_LUT_INDEX
@@ -637,6 +730,33 @@ enum class AmdDisplayReg : uint16_t {
   Rmcm3dlutReadWriteControl,   // MPC_RMCM{n}_MPC_RMCM_3DLUT_READ_WRITE_CONTROL
   Rmcm3dlutFastLoadSelect,   // MPC_RMCM{n}_MPC_RMCM_3DLUT_FAST_LOAD_SELECT
   Rmcm3dlutFastLoadStatus,   // MPC_RMCM{n}_MPC_RMCM_3DLUT_FAST_LOAD_STATUS
+  DgamControl,   // CM{n}_CM_DGAM_CONTROL
+  DgamLutWriteEnMask,   // CM{n}_CM_DGAM_LUT_WRITE_EN_MASK
+  DgamSlopeCntl,   // CM{n}_CM_DGAM_RAMA_SLOPE_CNTL_B
+  DgamLutIndex,   // CM{n}_CM_DGAM_LUT_INDEX
+  DgamLutData,   // CM{n}_CM_DGAM_LUT_DATA
+  DgamStartCntl,   // CM{n}_CM_DGAM_RAMA_START_CNTL_B
+  DgamEndCntl1,   // CM{n}_CM_DGAM_RAMA_END_CNTL1_B
+  DgamEndCntl2,   // CM{n}_CM_DGAM_RAMA_END_CNTL2_B
+  DgamRegion,   // CM{n}_CM_DGAM_RAMA_REGION_0_1
+  RgamControl,   // CM{n}_CM_RGAM_CONTROL
+  RgamLutWriteEnMask,   // CM{n}_CM_RGAM_LUT_WRITE_EN_MASK
+  RgamSlopeCntl,   // CM{n}_CM_RGAM_RAMA_SLOPE_CNTL_B
+  RgamLutIndex,   // CM{n}_CM_RGAM_LUT_INDEX
+  RgamLutData,   // CM{n}_CM_RGAM_LUT_DATA
+  RgamStartCntl,   // CM{n}_CM_RGAM_RAMA_START_CNTL_B
+  RgamEndCntl1,   // CM{n}_CM_RGAM_RAMA_END_CNTL1_B
+  RgamEndCntl2,   // CM{n}_CM_RGAM_RAMA_END_CNTL2_B
+  RgamRegion,   // CM{n}_CM_RGAM_RAMA_REGION_0_1
+  BlndgamLutWriteEnMask,   // CM{n}_CM_BLNDGAM_LUT_WRITE_EN_MASK
+  BlndgamSlopeCntl,   // CM{n}_CM_BLNDGAM_RAMA_SLOPE_CNTL_B
+  OgamMode,   // MPCC_OGAM{n}_MPCC_OGAM_MODE
+  OgamLutRamControl,   // MPCC_OGAM{n}_MPCC_OGAM_LUT_RAM_CONTROL
+  OgamSlopeCntl,   // MPCC_OGAM{n}_MPCC_OGAM_RAMA_SLOPE_CNTL_B
+  IgamLutRwControl,   // CM{n}_CM_IGAM_LUT_RW_CONTROL
+  CmBnsValuesR,   // CM{n}_CM_BNS_VALUES_R
+  CmBnsValuesG,   // CM{n}_CM_BNS_VALUES_G
+  CmBnsValuesB,   // CM{n}_CM_BNS_VALUES_B
   DppGamutRemapMode,   // CM{n}_CM_GAMUT_REMAP_CONTROL
   DppGamutRemapCoefA,   // CM{n}_CM_GAMUT_REMAP_C11_C12
   DppGamutRemapCoefB,   // CM{n}_CM_GAMUT_REMAP_B_C11_C12
@@ -645,7 +765,7 @@ enum class AmdDisplayReg : uint16_t {
   DppPostCscCoefB,   // CM{n}_CM_POST_CSC_B_C11_C12
   DppIcscMode,   // CM{n}_CM_ICSC_CONTROL
   DppIcscCoefA,   // CM{n}_CM_ICSC_C11_C12
-  DppIcscCoefB,   // CM{n}_CM_ICSC_B_C11_C12
+  DppIcscCoefB,   // CM{n}_CM_ICSC_B_C11_C12|CM{n}_CM_COMA_C11_C12
   CnvcPreCscMode,   // CNVC_CFG{n}_PRE_CSC_MODE
   CnvcPreCscCoefA,   // CNVC_CFG{n}_PRE_CSC_C11_C12
   CnvcPreCscCoefB,   // CNVC_CFG{n}_PRE_CSC_B_C11_C12
@@ -668,6 +788,13 @@ enum class AmdDisplayReg : uint16_t {
   RmcmGamutRemapCoefA,   // MPC_RMCM{n}_MPC_RMCM_GAMUT_REMAP_C11_C12_A
   RmcmGamutRemapCoefB,   // MPC_RMCM{n}_MPC_RMCM_GAMUT_REMAP_C11_C12_B
   RmcmGamutRemapCoefFormat,   // MPC_RMCM{n}_MPC_RMCM_GAMUT_REMAP_COEF_FORMAT
+  DwbGamutRemapMode,   // DWB_GAMUT_REMAP_MODE
+  DwbGamutRemapCoefA,   // DWB_GAMUT_REMAPA_C11_C12
+  DwbGamutRemapCoefB,   // DWB_GAMUT_REMAPB_C11_C12
+  DwbGamutRemapCoefFormat,   // DWB_GAMUT_REMAP_COEF_FORMAT
+  DppOcscMode,   // CM{n}_CM_OCSC_CONTROL
+  DppOcscCoefA,   // CM{n}_CM_OCSC_C11_C12
+  DppOcscCoefB,   // CM{n}_CM_COMB_C11_C12
   MpcOutCscCoefFormat,   // MPC_OUT_CSC_COEF_FORMAT
   CmControl,   // CM{n}_CM_CONTROL
   CmMemPwrCtrl,   // CM{n}_CM_MEM_PWR_CTRL
@@ -685,6 +812,72 @@ enum class AmdDisplayReg : uint16_t {
   Hubp3dlutDlgParam,   // CURSOR0_{n}_HUBP_3DLUT_DLG_PARAM|CURSOR{n}_0_HUBP_3DLUT_DLG_PARAM~HUBP{n}_DCHUBP_CNTL
   Hubp3dlutFlConfig,   // HUBP{n}_3DLUT_FL_CONFIG
   Hubp3dlutFlBiasScale,   // HUBP{n}_3DLUT_FL_BIAS_SCALE
+  OptcDwbSourceSelect,   // DWB_SOURCE_SELECT
+  MpcDwbMux,   // MPC_DWB{n}_MUX
+  WbEnable,   // WB_ENABLE
+  CnvMode,   // CNV_MODE
+  CnvWindowStart,   // CNV_WINDOW_START
+  CnvWindowSize,   // CNV_WINDOW_SIZE
+  CnvUpdate,   // CNV_UPDATE
+  CnvSourceSize,   // CNV_SOURCE_SIZE
+  WbSoftReset,   // WB_SOFT_RESET
+  WbWarmUpModeCtl1,   // WB_WARM_UP_MODE_CTL1
+  WbsclCoefRamSelect,   // WBSCL_COEF_RAM_SELECT
+  WbsclCoefRamTapData,   // WBSCL_COEF_RAM_TAP_DATA
+  WbsclMode,   // WBSCL_MODE
+  WbsclTapControl,   // WBSCL_TAP_CONTROL
+  WbsclDestSize,   // WBSCL_DEST_SIZE
+  WbsclHorzFilterScaleRatio,   // WBSCL_HORZ_FILTER_SCALE_RATIO
+  WbsclHorzFilterInitYRgb,   // WBSCL_HORZ_FILTER_INIT_Y_RGB
+  WbsclHorzFilterInitCbcr,   // WBSCL_HORZ_FILTER_INIT_CBCR
+  WbsclVertFilterScaleRatio,   // WBSCL_VERT_FILTER_SCALE_RATIO
+  WbsclVertFilterInitYRgb,   // WBSCL_VERT_FILTER_INIT_Y_RGB
+  WbsclVertFilterInitCbcr,   // WBSCL_VERT_FILTER_INIT_CBCR
+  WbsclRoundOffset,   // WBSCL_ROUND_OFFSET
+  WbsclClampYRgb,   // WBSCL_CLAMP_Y_RGB
+  WbsclClampCbcr,   // WBSCL_CLAMP_CBCR
+  WbsclOutsidePixStrategy,   // WBSCL_OUTSIDE_PIX_STRATEGY
+  DwbEnableClkCtrl,   // DWB_ENABLE_CLK_CTRL
+  FcModeCtrl,   // FC_MODE_CTRL
+  FcFlowCtrl,   // FC_FLOW_CTRL
+  FcWindowStart,   // FC_WINDOW_START
+  FcWindowSize,   // FC_WINDOW_SIZE
+  FcSourceSize,   // FC_SOURCE_SIZE
+  DwbUpdateCtrl,   // DWB_UPDATE_CTRL
+  DwbOutCtrl,   // DWB_OUT_CTRL
+  DwbHdrMultCoef,   // DWB_HDR_MULT_COEF
+  DwbOgamControl,   // DWB_OGAM_CONTROL
+  DwbOgamLutIndex,   // DWB_OGAM_LUT_INDEX
+  DwbOgamLutData,   // DWB_OGAM_LUT_DATA
+  DwbOgamLutControl,   // DWB_OGAM_LUT_CONTROL
+  DwbOgamStartCntl,   // DWB_OGAM_RAMA_START_CNTL_B
+  DwbOgamStartSlopeCntl,   // DWB_OGAM_RAMA_START_SLOPE_CNTL_B
+  DwbOgamEndCntl1,   // DWB_OGAM_RAMA_END_CNTL1_B
+  DwbOgamEndCntl2,   // DWB_OGAM_RAMA_END_CNTL2_B
+  DwbOgamRegion,   // DWB_OGAM_RAMA_REGION_0_1|DWB_OGAM_RAMA_REGION_{n}_1@0
+  McifWbBufmgrSwControl,   // MCIF_WB{n}_MCIF_WB_BUFMGR_SW_CONTROL|MCIF_WB_BUFMGR_SW_CONTROL
+  McifWbBufmgrVceControl,   // MCIF_WB{n}_MCIF_WB_BUFMGR_VCE_CONTROL|MCIF_WB_BUFMGR_VCE_CONTROL
+  McifWbBufPitch,   // MCIF_WB{n}_MCIF_WB_BUF_PITCH|MCIF_WB_BUF_PITCH
+  McifWbBufLumaSize,   // MCIF_WB{n}_MCIF_WB_BUF_LUMA_SIZE|MCIF_WB_BUF_LUMA_SIZE
+  McifWbBufChromaSize,   // MCIF_WB{n}_MCIF_WB_BUF_CHROMA_SIZE|MCIF_WB_BUF_CHROMA_SIZE
+  McifWbArbitrationControl,   // MCIF_WB{n}_MCIF_WB_ARBITRATION_CONTROL|MCIF_WB_ARBITRATION_CONTROL
+  McifWbSclkChange,   // MCIF_WB{n}_MCIF_WB_SCLK_CHANGE|MCIF_WB_SCLK_CHANGE
+  McifWbWatermark,   // MCIF_WB{n}_MCIF_WB_WATERMARK|MCIF_WB_WATERMARK
+  McifWbNbPstateControl,   // MCIF_WB{n}_MCIF_WB_NB_PSTATE_CONTROL|MCIF_WB_NB_PSTATE_CONTROL
+  McifWbNbPstateLatencyWatermark,   // MCIF_WB{n}_MCIF_WB_NB_PSTATE_LATENCY_WATERMARK|MCIF_WB_NB_PSTATE_LATENCY_WATERMARK
+  McifWbWarmUpCntl,   // MCIF_WB{n}_MCIF_WB_WARM_UP_CNTL|MCIF_WB_WARM_UP_CNTL
+  McifWbMultiLevelQosCtrl,   // MCIF_WB{n}_MULTI_LEVEL_QOS_CTRL|MULTI_LEVEL_QOS_CTRL
+  McifWbDramSpeedChangeDurationVbi,   // MCIF_WB_DRAM_SPEED_CHANGE_DURATION_VBI
+  McifWbBufAddrY,   // MCIF_WB{n}_MCIF_WB_BUF_{k}_ADDR_Y@0|MCIF_WB_BUF_{n}_ADDR_Y
+  McifWbBufAddrC,   // MCIF_WB{n}_MCIF_WB_BUF_{k}_ADDR_C@0|MCIF_WB_BUF_{n}_ADDR_C
+  McifWbBufAddrYHigh,   // MCIF_WB{n}_MCIF_WB_BUF_{k}_ADDR_Y_HIGH@0|MCIF_WB_BUF_{n}_ADDR_Y_HIGH
+  McifWbBufAddrCHigh,   // MCIF_WB{n}_MCIF_WB_BUF_{k}_ADDR_C_HIGH@0|MCIF_WB_BUF_{n}_ADDR_C_HIGH
+  McifWbBufAddrYOffset,   // MCIF_WB{n}_MCIF_WB_BUF_{k}_ADDR_Y_OFFSET@0
+  McifWbBufAddrCOffset,   // MCIF_WB{n}_MCIF_WB_BUF_{k}_ADDR_C_OFFSET@0
+  MmhubbubWarmupControlStatus,   // MMHUBBUB_WARMUP_CONTROL_STATUS
+  MmhubbubWarmupBaseAddrLow,   // MMHUBBUB_WARMUP_BASE_ADDR_LOW
+  MmhubbubWarmupBaseAddrHigh,   // MMHUBBUB_WARMUP_BASE_ADDR_HIGH
+  MmhubbubWarmupAddrRegion,   // MMHUBBUB_WARMUP_ADDR_REGION
   Count,
 };
 
@@ -1720,6 +1913,98 @@ enum class AmdDisplayField : uint16_t {
   CursorSettings_Cursor1ChunkHdlAdjust,
   CursorSettings_Cursor1DstYOffset,
   CursorSettings_ForceCursorToDispPref,
+  DlgBlankOffset0_DlgVBlankEnd,
+  DlgBlankOffset0_RefcycHBlankEnd,
+  DlgBlankOffset1_MinDstYNextStart,
+  DlgDstDimensions_RefcycPerHtotal,
+  DlgDstAfterScaler_DstYAfterScaler,
+  DlgDstAfterScaler_RefcycXAfterScaler,
+  DlgPrefetchSettings_DstYPrefetch,
+  DlgPrefetchSettings_ForceDispPrefToVblank,
+  DlgPrefetchSettings_VratioPrefetch,
+  DlgPrefetchSettingsC_VratioPrefetchC,
+  DlgPerLineDeliveryPre_RefcycPerLineDeliveryPreC,
+  DlgPerLineDeliveryPre_RefcycPerLineDeliveryPreL,
+  DlgPerLineDelivery_RefcycPerLineDeliveryC,
+  DlgPerLineDelivery_RefcycPerLineDeliveryL,
+  DlgRefFreqToPixFreq_RefFreqToPixFreq,
+  DlgDstYDeltaDrqLimit_DstYDeltaDrqLimit,
+  TtuQosWm_QosLevelHighWm,
+  TtuQosWm_QosLevelLowWm,
+  TtuGlobalCntl_ForceUrgentFlip,
+  TtuGlobalCntl_ForceUrgentVmPrefetch,
+  TtuGlobalCntl_IncludeGlobalPrefetch,
+  TtuGlobalCntl_MinTtuVblank,
+  TtuGlobalCntl_PipeInFlushUrgent,
+  TtuGlobalCntl_PrqMrqFlushUrgent,
+  TtuGlobalCntl_QosLevelFlip,
+  TtuGlobalCntl_RowTtuMode,
+  TtuGlobalCntl_SelTtuFracUrgBwProgStrategy,
+  TtuSurf0Cntl0_QosLevelFixed,
+  TtuSurf0Cntl0_QosRampDisable,
+  TtuSurf0Cntl0_RefcycPerReqDelivery,
+  TtuSurf0Cntl0_UrgentForceEn,
+  TtuSurf0Cntl0_UrgentForceValue,
+  TtuSurf0Cntl1_RefcycPerReqDeliveryPre,
+  TtuSurf1Cntl0_QosLevelFixed,
+  TtuSurf1Cntl0_QosRampDisable,
+  TtuSurf1Cntl0_RefcycPerReqDelivery,
+  TtuSurf1Cntl0_UrgentForceEn,
+  TtuSurf1Cntl0_UrgentForceValue,
+  TtuSurf1Cntl1_RefcycPerReqDeliveryPre,
+  TtuCur0Cntl0_QosLevelFixed,
+  TtuCur0Cntl0_QosRampDisable,
+  TtuCur0Cntl0_RefcycPerReqDelivery,
+  TtuCur0Cntl0_UrgentForceEn,
+  TtuCur0Cntl0_UrgentForceValue,
+  TtuCur0Cntl1_RefcycPerReqDeliveryPre,
+  TtuCur1Cntl0_QosLevelFixed,
+  TtuCur1Cntl0_QosRampDisable,
+  TtuCur1Cntl0_RefcycPerReqDelivery,
+  TtuCur1Cntl0_UrgentForceEn,
+  TtuCur1Cntl0_UrgentForceValue,
+  TtuCur1Cntl1_RefcycPerReqDeliveryPre,
+  DchubpReqSizeConfig_ChunkSize,
+  DchubpReqSizeConfig_DpteGroupSize,
+  DchubpReqSizeConfig_MetaChunkSize,
+  DchubpReqSizeConfig_MinChunkSize,
+  DchubpReqSizeConfig_MinMetaChunkSize,
+  DchubpReqSizeConfig_MpteGroupSize,
+  DchubpReqSizeConfig_PteRowHeightLinear,
+  DchubpReqSizeConfig_SwathHeight,
+  DchubpReqSizeConfig_VmGroupSize,
+  DchubpReqSizeConfigC_ChunkSizeC,
+  DchubpReqSizeConfigC_DpteGroupSizeC,
+  DchubpReqSizeConfigC_MetaChunkSizeC,
+  DchubpReqSizeConfigC_MinChunkSizeC,
+  DchubpReqSizeConfigC_MinMetaChunkSizeC,
+  DchubpReqSizeConfigC_MpteGroupSizeC,
+  DchubpReqSizeConfigC_PteRowHeightLinearC,
+  DchubpReqSizeConfigC_SwathHeightC,
+  DlgVblankParameters0_DstYPerRowVblank,
+  DlgVblankParameters0_DstYPerVmVblank,
+  DlgVblankParameters1_RefcycPerPteGroupVblankL,
+  DlgVblankParameters2_RefcycPerPteGroupVblankC,
+  DlgVblankParameters3_RefcycPerMetaChunkVblankL,
+  DlgVblankParameters4_RefcycPerMetaChunkVblankC,
+  DlgVblankParameters5_RefcycPerVmGroupVblank,
+  DlgVblankParameters6_RefcycPerVmReqVblank,
+  DlgFlipParameters0_DstYPerRowFlip,
+  DlgFlipParameters0_DstYPerVmFlip,
+  DlgFlipParameters1_RefcycPerPteGroupFlipL,
+  DlgFlipParameters2_RefcycPerMetaChunkFlipL,
+  DlgFlipParameters3_RefcycPerVmGroupFlip,
+  DlgFlipParameters4_RefcycPerVmReqFlip,
+  DlgFlipParameters5_RefcycPerPteGroupFlipC,
+  DlgFlipParameters6_RefcycPerMetaChunkFlipC,
+  DlgNomParameters0_DstYPerPteRowNomL,
+  DlgNomParameters1_RefcycPerPteGroupNomL,
+  DlgNomParameters2_DstYPerPteRowNomC,
+  DlgNomParameters3_RefcycPerPteGroupNomC,
+  DlgNomParameters4_DstYPerMetaRowNomL,
+  DlgNomParameters5_RefcycPerMetaChunkNomL,
+  DlgNomParameters6_DstYPerMetaRowNomC,
+  DlgNomParameters7_RefcycPerMetaChunkNomC,
   DchubbubArbDfReqOutstand_DchubbubArbMaxReqOutstand,
   DchubbubArbDfReqOutstand_DchubbubArbMinReqOutstand,
   DchubbubArbDfReqOutstand_DchubbubArbMinReqOutstandCommitThreshold,
@@ -2847,6 +3132,46 @@ enum class AmdDisplayField : uint16_t {
   CrtcMasterUpdateLock_GslControlMasterUpdateLock,
   CrtcMasterUpdateLock_MasterUpdateLock,
   CrtcMasterUpdateLock_UnderflowUpdateLock,
+  DvmmPteReq_HflipPtereqPerChunkInt,
+  DvmmPteReq_HflipPtereqPerChunkMultiplier,
+  DvmmPteReq_MaxPtereqToIssue,
+  UnpDvmmPteControl_DvmmMinPteBeforeFlip,
+  UnpDvmmPteControl_DvmmPageHeight,
+  UnpDvmmPteControl_DvmmPageWidth,
+  UnpDvmmPteControl_DvmmPteBufferMode0,
+  UnpDvmmPteControl_DvmmPteBufferMode1,
+  UnpDvmmPteControl_DvmmUseSinglePte,
+  DcfevClockControl_DcfevClockEnable,
+  DcfevClockControl_DcfevTestClkSel,
+  DcfevClockControl_DispclkGColManGateDisable,
+  DcfevClockControl_DispclkGCrtcGateDisable,
+  DcfevClockControl_DispclkGPsclvGateDisable,
+  DcfevClockControl_DispclkGSclvGateDisable,
+  DcfevClockControl_DispclkGUnpGateDisable,
+  DcfevClockControl_DispclkRDcfevGateDisable,
+  DioMemPwrCtrl_DpaLightSleepDis,
+  DioMemPwrCtrl_DpbLightSleepDis,
+  DioMemPwrCtrl_DpcLightSleepDis,
+  DioMemPwrCtrl_DpdLightSleepDis,
+  DioMemPwrCtrl_DpeLightSleepDis,
+  DioMemPwrCtrl_DpfLightSleepDis,
+  DioMemPwrCtrl_DpgLightSleepDis,
+  DioMemPwrCtrl_Hdmi0MemPwrDis,
+  DioMemPwrCtrl_Hdmi0MemPwrForce,
+  DioMemPwrCtrl_Hdmi1MemPwrDis,
+  DioMemPwrCtrl_Hdmi1MemPwrForce,
+  DioMemPwrCtrl_Hdmi2MemPwrDis,
+  DioMemPwrCtrl_Hdmi2MemPwrForce,
+  DioMemPwrCtrl_Hdmi3MemPwrDis,
+  DioMemPwrCtrl_Hdmi3MemPwrForce,
+  DioMemPwrCtrl_Hdmi4MemPwrDis,
+  DioMemPwrCtrl_Hdmi4MemPwrForce,
+  DioMemPwrCtrl_Hdmi5MemPwrDis,
+  DioMemPwrCtrl_Hdmi5MemPwrForce,
+  DioMemPwrCtrl_Hdmi6MemPwrDis,
+  DioMemPwrCtrl_Hdmi6MemPwrForce,
+  DioMemPwrCtrl_I2cLightSleepDis,
+  DioMemPwrCtrl_I2cLightSleepForce,
   GrphEnable_GrphEnable,
   GrphEnable_GrphKeyerAlphaSel,
   GrphControl_GrphAddressTranslationEnable,
@@ -2888,6 +3213,26 @@ enum class AmdDisplayField : uint16_t {
   GrphFlipControl_GrphSurfaceUpdateImmediateEn,
   GrphFlipControl_GrphSurfaceUpdatePendingMode,
   GrphFlipControl_GrphXdmaSuperAaEn,
+  GrphSwapCntl_GrphAlphaCrossbar,
+  GrphSwapCntl_GrphBlueCrossbar,
+  GrphSwapCntl_GrphEndianSwap,
+  GrphSwapCntl_GrphGreenCrossbar,
+  GrphSwapCntl_GrphRedCrossbar,
+  GrphSecondarySurfaceAddress_GrphSecondaryDfqEnable,
+  GrphSecondarySurfaceAddress_GrphSecondarySurfaceAddress,
+  GrphSecondarySurfaceAddressHigh_GrphSecondarySurfaceAddressHigh,
+  GrphXStart_GrphXStart,
+  GrphYStart_GrphYStart,
+  GrphXEnd_GrphXEnd,
+  GrphYEnd_GrphYEnd,
+  PrescaleGrphControl_GrphPrescaleBSign,
+  PrescaleGrphControl_GrphPrescaleBypass,
+  PrescaleGrphControl_GrphPrescaleGSign,
+  PrescaleGrphControl_GrphPrescaleRSign,
+  PrescaleGrphControl_GrphPrescaleSelect,
+  HwRotation_GrphRotationAngle,
+  CrtcCountControl_CrtcHorzCountBy2En,
+  CrtcCountControl_CrtcHorzRepetitionCount,
   CrtcInterruptControl_CrtcForceCountNowIntMsk,
   CrtcInterruptControl_CrtcForceCountNowIntType,
   CrtcInterruptControl_CrtcForceVsyncNextLineIntMsk,
@@ -3147,6 +3492,211 @@ enum class AmdDisplayField : uint16_t {
   RdpcsPhyCntl6_RdpcsPhyDpaltDisable,
   RdpcsPhyCntl6_RdpcsPhyDpaltDisableAck,
   RdpcsPhyCntl6_RdpcsPhyDpaltDp4,
+  HdmiLinkEncControl_HdmiLinkEncEnable,
+  HdmiLinkEncControl_HdmiLinkEncSoftReset,
+  HdmiLinkEncClkCtrl_HdmiLinkEncClockEn,
+  HdmiLinkEncClkCtrl_HdmiLinkEncClockOnHdmicharclk,
+  HdmiFrlEncConfig_HdmiLinkLane0TrainingPattern,
+  HdmiFrlEncConfig_HdmiLinkLane1TrainingPattern,
+  HdmiFrlEncConfig_HdmiLinkLane2TrainingPattern,
+  HdmiFrlEncConfig_HdmiLinkLane3TrainingPattern,
+  HdmiFrlEncConfig_HdmiLinkLaneCount,
+  HdmiFrlEncConfig_HdmiLinkScramblerDisable,
+  HdmiFrlEncConfig_HdmiLinkTrainingEnable,
+  HdmiFrlEncConfig2_HdmiFrlHdmistreamclkDbSel,
+  HdmiFrlEncConfig2_HdmiLinkJitterCalEn,
+  HdmiFrlEncConfig2_HdmiLinkJitterExceedStatus,
+  HdmiFrlEncConfig2_HdmiLinkJitterThreshold,
+  HdmiFrlEncConfig2_HdmiLinkMaxJitterValue,
+  HdmiFrlEncConfig2_HdmiLinkMaxJitterValueReset,
+  HdmiFrlEncConfig2_HdmiLinkMeterBufferOverflowStatus,
+  HdmiFrlEncConfig2_HdmiLinkRcCompressDisable,
+  HdmiFrlEncMemCtrl_MeterbufferMemDefaultMemLowPowerState,
+  HdmiFrlEncMemCtrl_MeterbufferMemPwrDis,
+  HdmiFrlEncMemCtrl_MeterbufferMemPwrForce,
+  HdmiFrlEncMemCtrl_MeterbufferMemPwrState,
+  HdmiStreamEncClockControl_HdmiStreamEncApgClockOnHdmistreamclk,
+  HdmiStreamEncClockControl_HdmiStreamEncApgClockOnSocclk,
+  HdmiStreamEncClockControl_HdmiStreamEncClockEn,
+  HdmiStreamEncClockControl_HdmiStreamEncClockOnDispclk,
+  HdmiStreamEncClockControl_HdmiStreamEncClockOnHdmistreamclk,
+  HdmiStreamEncClockControl_HdmiStreamEncClockOnSocclk,
+  HdmiStreamEncInputMuxControl_HdmiStreamEncInputMuxSourceSel,
+  HdmiStreamEncAudioControl_HdmiStreamEncApgClockEn,
+  HdmiStreamEncAudioControl_HdmiStreamEncInputMuxAudioStreamSourceSel,
+  HdmiStreamEncRampFifo0_FifoCompressedPixelFormat,
+  HdmiStreamEncRampFifo0_FifoDscMode,
+  HdmiStreamEncRampFifo0_FifoEnable,
+  HdmiStreamEncRampFifo0_FifoError,
+  HdmiStreamEncRampFifo0_FifoOdmCombineMode,
+  HdmiStreamEncRampFifo0_FifoPixelEncoding,
+  HdmiStreamEncRampFifo0_FifoPixelEncodingType,
+  HdmiStreamEncRampFifo0_FifoReset,
+  HdmiStreamEncRampFifo0_FifoResetDone,
+  HdmiStreamEncRampFifo0_FifoUncompressedPixelFormat,
+  HdmiStreamEncRampFifo0_FifoVideoStreamActive,
+  HdmiStreamEncRampFifo2_FifoDbDisable,
+  HdmiStreamEncRampFifo2_FifoDbPending,
+  HdmiStreamEncRampFifo2_FifoReadClockSrc,
+  HdmiStreamEncRampFifo2_FifoReadStartLevel,
+  HdmiTbEncControl_HdmiReset,
+  HdmiTbEncControl_HdmiResetDone,
+  HdmiTbEncControl_HdmiTbEncEn,
+  HdmiTbEncPixelFormat_HdmiDeepColorDepth,
+  HdmiTbEncPixelFormat_HdmiDeepColorEnable,
+  HdmiTbEncPixelFormat_HdmiDscMode,
+  HdmiTbEncPixelFormat_HdmiPixelEncoding,
+  HdmiTbEncPacketControl_HdmiAcrAutoSendOverflow,
+  HdmiTbEncPacketControl_HdmiMaxIslandsPerLine,
+  HdmiTbEncPacketControl_HdmiMaxPacketsPerLine,
+  HdmiTbEncPacketControl_HdmiTbEncPacketErrorClear,
+  HdmiTbEncAcrPacketControl_HdmiAcrAudioPriority,
+  HdmiTbEncAcrPacketControl_HdmiAcrAutoSend,
+  HdmiTbEncAcrPacketControl_HdmiAcrCont,
+  HdmiTbEncAcrPacketControl_HdmiAcrNMultiple,
+  HdmiTbEncAcrPacketControl_HdmiAcrSelect,
+  HdmiTbEncAcrPacketControl_HdmiAcrSend,
+  HdmiTbEncAcrPacketControl_HdmiAcrSource,
+  HdmiTbEncVbiPacketControl1_HdmiAcpLineReference,
+  HdmiTbEncVbiPacketControl1_HdmiAcpSend,
+  HdmiTbEncVbiPacketControl1_HdmiAudioInfoCont,
+  HdmiTbEncVbiPacketControl1_HdmiAudioInfoLine,
+  HdmiTbEncVbiPacketControl1_HdmiAudioInfoLineReference,
+  HdmiTbEncVbiPacketControl1_HdmiAudioInfoSend,
+  HdmiTbEncVbiPacketControl1_HdmiGcCont,
+  HdmiTbEncVbiPacketControl1_HdmiGcSend,
+  HdmiTbEncVbiPacketControl1_HdmiIsrcCont,
+  HdmiTbEncVbiPacketControl1_HdmiIsrcLineReference,
+  HdmiTbEncVbiPacketControl1_HdmiIsrcSend,
+  HdmiTbEncGcControl_HdmiActiveAvmute,
+  HdmiTbEncGcControl_HdmiDefaultPhase,
+  HdmiTbEncGcControl_HdmiGcAvmute,
+  HdmiTbEncGcControl_HdmiGcAvmuteCont,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric0Cont,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric0LineReference,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric0LockEn,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric0Send,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric1Cont,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric1LineReference,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric1LockEn,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric1Send,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric2Cont,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric2LineReference,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric2LockEn,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric2Send,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric3Cont,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric3LineReference,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric3LockEn,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric3Send,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric4Cont,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric4LineReference,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric4LockEn,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric4Send,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric5Cont,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric5LineReference,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric5LockEn,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric5Send,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric6Cont,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric6LineReference,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric6LockEn,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric6Send,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric7Cont,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric7LineReference,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric7LockEn,
+  HdmiTbEncGenericPacketControl0_HdmiGeneric7Send,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric10Cont,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric10LineReference,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric10LockEn,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric10Send,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric11Cont,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric11LineReference,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric11LockEn,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric11Send,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric12Cont,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric12LineReference,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric12LockEn,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric12Send,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric13Cont,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric13LineReference,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric13LockEn,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric13Send,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric14Cont,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric14LineReference,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric14LockEn,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric14Send,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric8Cont,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric8LineReference,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric8LockEn,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric8Send,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric9Cont,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric9LineReference,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric9LockEn,
+  HdmiTbEncGenericPacketControl1_HdmiGeneric9Send,
+  HdmiTbEncGenericPacket01Line_HdmiGeneric0Emp,
+  HdmiTbEncGenericPacket01Line_HdmiGeneric0Line,
+  HdmiTbEncGenericPacket01Line_HdmiGeneric1Emp,
+  HdmiTbEncGenericPacket01Line_HdmiGeneric1Line,
+  HdmiTbEncGenericPacket23Line_HdmiGeneric2Emp,
+  HdmiTbEncGenericPacket23Line_HdmiGeneric2Line,
+  HdmiTbEncGenericPacket23Line_HdmiGeneric3Emp,
+  HdmiTbEncGenericPacket23Line_HdmiGeneric3Line,
+  HdmiTbEncGenericPacket45Line_HdmiGeneric4Emp,
+  HdmiTbEncGenericPacket45Line_HdmiGeneric4Line,
+  HdmiTbEncGenericPacket45Line_HdmiGeneric5Emp,
+  HdmiTbEncGenericPacket45Line_HdmiGeneric5Line,
+  HdmiTbEncGenericPacket67Line_HdmiGeneric6Emp,
+  HdmiTbEncGenericPacket67Line_HdmiGeneric6Line,
+  HdmiTbEncGenericPacket67Line_HdmiGeneric7Emp,
+  HdmiTbEncGenericPacket67Line_HdmiGeneric7Line,
+  HdmiTbEncGenericPacket89Line_HdmiGeneric8Emp,
+  HdmiTbEncGenericPacket89Line_HdmiGeneric8Line,
+  HdmiTbEncGenericPacket89Line_HdmiGeneric9Emp,
+  HdmiTbEncGenericPacket89Line_HdmiGeneric9Line,
+  HdmiTbEncGenericPacket1011Line_HdmiGeneric10Emp,
+  HdmiTbEncGenericPacket1011Line_HdmiGeneric10Line,
+  HdmiTbEncGenericPacket1011Line_HdmiGeneric11Emp,
+  HdmiTbEncGenericPacket1011Line_HdmiGeneric11Line,
+  HdmiTbEncGenericPacket1213Line_HdmiGeneric12Emp,
+  HdmiTbEncGenericPacket1213Line_HdmiGeneric12Line,
+  HdmiTbEncGenericPacket1213Line_HdmiGeneric13Emp,
+  HdmiTbEncGenericPacket1213Line_HdmiGeneric13Line,
+  HdmiTbEncGenericPacket14Line_HdmiGeneric14Emp,
+  HdmiTbEncGenericPacket14Line_HdmiGeneric14Line,
+  HdmiTbEncDbControl_HdmiDbDisable,
+  HdmiTbEncDbControl_HdmiDbPending,
+  HdmiTbEncDbControl_VupdateDbPending,
+  HdmiTbEncAcrCts_HdmiAcrCts32,
+  HdmiTbEncAcrCts_HdmiAcrCts44,
+  HdmiTbEncAcrCts_HdmiAcrCts48,
+  HdmiTbEncAcrN_HdmiAcrN32,
+  HdmiTbEncAcrN_HdmiAcrN44,
+  HdmiTbEncAcrN_HdmiAcrN48,
+  HdmiTbEncMetadataPacketControl_HdmiMetadataPacketEnable,
+  HdmiTbEncMetadataPacketControl_HdmiMetadataPacketLine,
+  HdmiTbEncMetadataPacketControl_HdmiMetadataPacketLineReference,
+  HdmiTbEncMetadataPacketControl_HdmiMetadataPacketMissed,
+  HdmiTbEncHActiveBlank_HdmiHActive,
+  HdmiTbEncHActiveBlank_HdmiHBlank,
+  HdmiTbEncHcActiveBlank_HdmiHcActive,
+  HdmiTbEncHcActiveBlank_HdmiHcBlank,
+  HdmiTbEncCrcCntl_HdmiCrcContEn,
+  HdmiTbEncCrcCntl_HdmiCrcEn,
+  HdmiTbEncCrcCntl_HdmiCrcInterlaceEn,
+  HdmiTbEncCrcCntl_HdmiCrcInterlaceMode,
+  HdmiTbEncCrcCntl_HdmiCrcSrcSel,
+  HdmiTbEncCrcCntl_HdmiCrcType,
+  HdmiTbEncMode_HdmiBorrowMode,
+  HdmiTbEncMode_HdmiSkipFirstHblank,
+  DmeControl_MetadataDbDisable,
+  DmeControl_MetadataDbPending,
+  DmeControl_MetadataDbTaken,
+  DmeControl_MetadataDbTakenClr,
+  DmeControl_MetadataEngineEn,
+  DmeControl_MetadataEngineEnStatus,
+  DmeControl_MetadataHubpRequestorId,
+  DmeControl_MetadataStreamType,
+  DmeControl_MetadataTransmissionMissed,
+  DmeControl_MetadataTransmissionMissedClr,
   GamcorControl_CmGamcorMode,
   GamcorControl_CmGamcorModeCurrent,
   GamcorControl_CmGamcorPwlDisable,
@@ -3325,6 +3875,59 @@ enum class AmdDisplayField : uint16_t {
   Rmcm3dlutFastLoadStatus_MpcRmcm3dlutFlDone,
   Rmcm3dlutFastLoadStatus_MpcRmcm3dlutFlHardUnderflow,
   Rmcm3dlutFastLoadStatus_MpcRmcm3dlutFlSoftUnderflow,
+  DgamControl_CmDgamLutMode,
+  DgamLutWriteEnMask_CmDgamConfigStatus,
+  DgamLutWriteEnMask_CmDgamLutWriteEnMask,
+  DgamLutWriteEnMask_CmDgamLutWriteSel,
+  DgamLutWriteEnMask_CmDgamWriteLutBaseOnly,
+  DgamSlopeCntl_CmDgamRamaExpRegionLinearSlopeB,
+  DgamLutIndex_CmDgamLutIndex,
+  DgamLutData_CmDgamLutData,
+  DgamStartCntl_CmDgamRamaExpRegionStartB,
+  DgamStartCntl_CmDgamRamaExpRegionStartSegmentB,
+  DgamEndCntl1_CmDgamRamaExpRegionEndB,
+  DgamEndCntl2_CmDgamRamaExpRegionEndBaseB,
+  DgamEndCntl2_CmDgamRamaExpRegionEndSlopeB,
+  DgamRegion_CmDgamRamaExpRegion0LutOffset,
+  DgamRegion_CmDgamRamaExpRegion0NumSegments,
+  DgamRegion_CmDgamRamaExpRegion1LutOffset,
+  DgamRegion_CmDgamRamaExpRegion1NumSegments,
+  RgamControl_CmRgamLutMode,
+  RgamLutWriteEnMask_CmRgamConfigStatus,
+  RgamLutWriteEnMask_CmRgamLutWriteEnMask,
+  RgamLutWriteEnMask_CmRgamLutWriteSel,
+  RgamSlopeCntl_CmRgamRamaExpRegionLinearSlopeB,
+  RgamLutIndex_CmRgamLutIndex,
+  RgamLutData_CmRgamLutData,
+  RgamStartCntl_CmRgamRamaExpRegionStartB,
+  RgamStartCntl_CmRgamRamaExpRegionStartSegmentB,
+  RgamEndCntl1_CmRgamRamaExpRegionEndB,
+  RgamEndCntl2_CmRgamRamaExpRegionEndBaseB,
+  RgamEndCntl2_CmRgamRamaExpRegionEndSlopeB,
+  RgamRegion_CmRgamRamaExpRegion0LutOffset,
+  RgamRegion_CmRgamRamaExpRegion0NumSegments,
+  RgamRegion_CmRgamRamaExpRegion1LutOffset,
+  RgamRegion_CmRgamRamaExpRegion1NumSegments,
+  BlndgamLutWriteEnMask_CmBlndgamConfigStatus,
+  BlndgamLutWriteEnMask_CmBlndgamLutWriteEnMask,
+  BlndgamLutWriteEnMask_CmBlndgamLutWriteSel,
+  BlndgamSlopeCntl_CmBlndgamRamaExpRegionLinearSlopeB,
+  OgamMode_MpccOgamMode,
+  OgamLutRamControl_MpccOgamConfigStatus,
+  OgamLutRamControl_MpccOgamLutRamSel,
+  OgamLutRamControl_MpccOgamLutWriteEnMask,
+  OgamSlopeCntl_MpccOgamRamaExpRegionLinearSlopeB,
+  IgamLutRwControl_CmIgamDgamConfigStatus,
+  IgamLutRwControl_CmIgamLutHostEn,
+  IgamLutRwControl_CmIgamLutRwMode,
+  IgamLutRwControl_CmIgamLutSel,
+  IgamLutRwControl_CmIgamLutWriteEnMask,
+  CmBnsValuesR_CmBnsBiasR,
+  CmBnsValuesR_CmBnsScaleR,
+  CmBnsValuesG_CmBnsBiasG,
+  CmBnsValuesG_CmBnsScaleG,
+  CmBnsValuesB_CmBnsBiasB,
+  CmBnsValuesB_CmBnsScaleB,
   DppGamutRemapMode_CmGamutRemapMode,
   DppGamutRemapMode_CmGamutRemapModeCurrent,
   DppGamutRemapCoefA_CmGamutRemapC11,
@@ -3340,6 +3943,8 @@ enum class AmdDisplayField : uint16_t {
   DppIcscMode_CmIcscMode,
   DppIcscCoefA_CmIcscC11,
   DppIcscCoefA_CmIcscC12,
+  DppIcscCoefB_CmComaC11,
+  DppIcscCoefB_CmComaC12,
   DppIcscCoefB_CmIcscBC11,
   DppIcscCoefB_CmIcscBC12,
   CnvcPreCscMode_PreCscMode,
@@ -3382,6 +3987,18 @@ enum class AmdDisplayField : uint16_t {
   RmcmGamutRemapCoefB_MpcRmcmGamutRemapC11B,
   RmcmGamutRemapCoefB_MpcRmcmGamutRemapC12B,
   RmcmGamutRemapCoefFormat_MpcRmcmGamutRemapCoefFormat,
+  DwbGamutRemapMode_DwbGamutRemapMode,
+  DwbGamutRemapMode_DwbGamutRemapModeCurrent,
+  DwbGamutRemapCoefA_DwbGamutRemapaC11,
+  DwbGamutRemapCoefA_DwbGamutRemapaC12,
+  DwbGamutRemapCoefB_DwbGamutRemapbC11,
+  DwbGamutRemapCoefB_DwbGamutRemapbC12,
+  DwbGamutRemapCoefFormat_DwbGamutRemapCoefFormat,
+  DppOcscMode_CmOcscMode,
+  DppOcscCoefA_CmOcscC11,
+  DppOcscCoefA_CmOcscC12,
+  DppOcscCoefB_CmCombC11,
+  DppOcscCoefB_CmCombC12,
   MpcOutCscCoefFormat_MpcOcsc0CoefFormat,
   MpcOutCscCoefFormat_MpcOcsc1CoefFormat,
   MpcOutCscCoefFormat_MpcOcsc2CoefFormat,
@@ -3459,12 +4076,203 @@ enum class AmdDisplayField : uint16_t {
   Hubp3dlutFlConfig_HubpN3dlutFlMode,
   Hubp3dlutFlBiasScale_HubpN3dlutFlBias,
   Hubp3dlutFlBiasScale_HubpN3dlutFlScale,
+  OptcDwbSourceSelect_OptcDwb0SourceSelect,
+  OptcDwbSourceSelect_OptcDwb1SourceSelect,
+  OptcDwbSourceSelect_OptcDwb2SourceSelect,
+  MpcDwbMux_MpcDwbNMux,
+  MpcDwbMux_MpcDwbNMuxStatus,
+  WbEnable_WbEnable,
+  CnvMode_CnvEyeSelection,
+  CnvMode_CnvFrameCaptureEn,
+  CnvMode_CnvFrameCaptureEnCurrent,
+  CnvMode_CnvFrameCaptureRate,
+  CnvMode_CnvFrameCount,
+  CnvMode_CnvFrameEn,
+  CnvMode_CnvInputPipeSelect,
+  CnvMode_CnvInputSrcSelect,
+  CnvMode_CnvInterlacedFieldOrder,
+  CnvMode_CnvInterlacedMode,
+  CnvMode_CnvNewContent,
+  CnvMode_CnvOutBpc,
+  CnvMode_CnvStereoEyeOrder,
+  CnvMode_CnvStereoPolarity,
+  CnvMode_CnvStereoSplit,
+  CnvMode_CnvStereoType,
+  CnvMode_CnvWindowCropEn,
+  CnvMode_CnvWindowEn,
+  CnvWindowStart_CnvWindowStartX,
+  CnvWindowStart_CnvWindowStartY,
+  CnvWindowSize_CnvWindowHeight,
+  CnvWindowSize_CnvWindowWidth,
+  CnvUpdate_CnvUpdateLock,
+  CnvUpdate_CnvUpdatePending,
+  CnvUpdate_CnvUpdateTaken,
+  CnvSourceSize_CnvSourceHeight,
+  CnvSourceSize_CnvSourceWidth,
+  WbSoftReset_WbSoftReset,
+  WbWarmUpModeCtl1_GmcWarmUpEnable,
+  WbWarmUpModeCtl1_HeightWarmup,
+  WbWarmUpModeCtl1_WidthWarmup,
+  WbsclCoefRamSelect_WbsclCoefRamFilterType,
+  WbsclCoefRamSelect_WbsclCoefRamPhase,
+  WbsclCoefRamSelect_WbsclCoefRamTapPairIdx,
+  WbsclCoefRamTapData_WbsclCoefRamEvenTapCoef,
+  WbsclCoefRamTapData_WbsclCoefRamEvenTapCoefEn,
+  WbsclCoefRamTapData_WbsclCoefRamOddTapCoef,
+  WbsclCoefRamTapData_WbsclCoefRamOddTapCoefEn,
+  WbsclMode_WbsclMode,
+  WbsclMode_WbsclOutBitDepth,
+  WbsclTapControl_WbsclHNumOfTapsCbcr,
+  WbsclTapControl_WbsclHNumOfTapsYRgb,
+  WbsclTapControl_WbsclVNumOfTapsCbcr,
+  WbsclTapControl_WbsclVNumOfTapsYRgb,
+  WbsclDestSize_WbsclDestHeight,
+  WbsclDestSize_WbsclDestWidth,
+  WbsclHorzFilterScaleRatio_WbsclHScaleRatio,
+  WbsclHorzFilterInitYRgb_WbsclHInitFracYRgb,
+  WbsclHorzFilterInitYRgb_WbsclHInitIntYRgb,
+  WbsclHorzFilterInitCbcr_WbsclHInitFracCbcr,
+  WbsclHorzFilterInitCbcr_WbsclHInitIntCbcr,
+  WbsclVertFilterScaleRatio_WbsclVScaleRatio,
+  WbsclVertFilterInitYRgb_WbsclVInitFracYRgb,
+  WbsclVertFilterInitYRgb_WbsclVInitIntYRgb,
+  WbsclVertFilterInitCbcr_WbsclVInitFracCbcr,
+  WbsclVertFilterInitCbcr_WbsclVInitIntCbcr,
+  WbsclRoundOffset_WbsclRoundOffsetCbcr,
+  WbsclRoundOffset_WbsclRoundOffsetYRgb,
+  WbsclClampYRgb_WbsclClampLowerYRgb,
+  WbsclClampYRgb_WbsclClampUpperYRgb,
+  WbsclClampCbcr_WbsclClampLowerCbcr,
+  WbsclClampCbcr_WbsclClampUpperCbcr,
+  WbsclOutsidePixStrategy_WbsclBlackColorBCb,
+  WbsclOutsidePixStrategy_WbsclBlackColorGY,
+  WbsclOutsidePixStrategy_WbsclBlackColorRCr,
+  WbsclOutsidePixStrategy_WbsclOutsidePixStrategy,
+  DwbEnableClkCtrl_DispclkGDwbGateDis,
+  DwbEnableClkCtrl_DispclkRDwbGateDis,
+  DwbEnableClkCtrl_DwbEnable,
+  DwbEnableClkCtrl_DwbFgcgRepDis,
+  DwbEnableClkCtrl_DwbTestClkSel,
+  FcModeCtrl_FcEyeSelection,
+  FcModeCtrl_FcFrameCaptureEn,
+  FcModeCtrl_FcFrameCaptureEnCurrent,
+  FcModeCtrl_FcFrameCaptureRate,
+  FcModeCtrl_FcNewContent,
+  FcModeCtrl_FcStereoEyePolarity,
+  FcModeCtrl_FcWindowCropEn,
+  FcFlowCtrl_FcFirstPixelDelayCount,
+  FcWindowStart_FcWindowStartX,
+  FcWindowStart_FcWindowStartY,
+  FcWindowSize_FcWindowHeight,
+  FcWindowSize_FcWindowWidth,
+  FcSourceSize_FcSourceHeight,
+  FcSourceSize_FcSourceWidth,
+  DwbUpdateCtrl_DwbUpdateLock,
+  DwbUpdateCtrl_DwbUpdatePending,
+  DwbOutCtrl_OutDenorm,
+  DwbOutCtrl_OutFormat,
+  DwbOutCtrl_OutMax,
+  DwbOutCtrl_OutMin,
+  DwbHdrMultCoef_DwbHdrMultCoef,
+  DwbOgamControl_DwbOgamMode,
+  DwbOgamControl_DwbOgamModeCurrent,
+  DwbOgamControl_DwbOgamPwlDisable,
+  DwbOgamControl_DwbOgamSelect,
+  DwbOgamControl_DwbOgamSelectCurrent,
+  DwbOgamLutIndex_DwbOgamLutIndex,
+  DwbOgamLutData_DwbOgamLutData,
+  DwbOgamLutControl_DwbOgamLutConfigMode,
+  DwbOgamLutControl_DwbOgamLutHostSel,
+  DwbOgamLutControl_DwbOgamLutReadColorSel,
+  DwbOgamLutControl_DwbOgamLutReadDbg,
+  DwbOgamLutControl_DwbOgamLutWriteColorMask,
+  DwbOgamStartCntl_DwbOgamRamaExpRegionStartB,
+  DwbOgamStartCntl_DwbOgamRamaExpRegionStartSegmentB,
+  DwbOgamStartSlopeCntl_DwbOgamRamaExpRegionStartSlopeB,
+  DwbOgamEndCntl1_DwbOgamRamaExpRegionEndBaseB,
+  DwbOgamEndCntl2_DwbOgamRamaExpRegionEndB,
+  DwbOgamEndCntl2_DwbOgamRamaExpRegionEndSlopeB,
+  DwbOgamRegion_DwbOgamRamaExpRegion0LutOffset,
+  DwbOgamRegion_DwbOgamRamaExpRegion0NumSegments,
+  DwbOgamRegion_DwbOgamRamaExpRegion1LutOffset,
+  DwbOgamRegion_DwbOgamRamaExpRegion1NumSegments,
+  McifWbBufmgrSwControl_McifWbBufAddrFenceEn,
+  McifWbBufmgrSwControl_McifWbBufDualsizeReq,
+  McifWbBufmgrSwControl_McifWbBufmgrEnable,
+  McifWbBufmgrSwControl_McifWbBufmgrSwIntAck,
+  McifWbBufmgrSwControl_McifWbBufmgrSwIntEn,
+  McifWbBufmgrSwControl_McifWbBufmgrSwLock,
+  McifWbBufmgrSwControl_McifWbBufmgrSwOverrunIntEn,
+  McifWbBufmgrSwControl_McifWbBufmgrSwSliceIntEn,
+  McifWbBufmgrSwControl_McifWbPVmid,
+  McifWbBufmgrVceControl_McifWbBufmgrSliceSize,
+  McifWbBufmgrVceControl_McifWbBufmgrVceIntAck,
+  McifWbBufmgrVceControl_McifWbBufmgrVceIntEn,
+  McifWbBufmgrVceControl_McifWbBufmgrVceLock,
+  McifWbBufmgrVceControl_McifWbBufmgrVceLockIgnore,
+  McifWbBufmgrVceControl_McifWbBufmgrVceSliceIntEn,
+  McifWbBufPitch_McifWbBufChromaPitch,
+  McifWbBufPitch_McifWbBufLumaPitch,
+  McifWbBufLumaSize_McifWbBufLumaSize,
+  McifWbBufChromaSize_McifWbBufChromaSize,
+  McifWbArbitrationControl_McifWbClientArbitrationSlice,
+  McifWbArbitrationControl_McifWbTimePerPixel,
+  McifWbSclkChange_McifWbCliWatermarkMask,
+  McifWbSclkChange_WmChangeAckForceOn,
+  McifWbWatermark_McifWbCliWatermark,
+  McifWbWatermark_McifWbCliWatermarkMask,
+  McifWbNbPstateControl_NbPstateAllowForUrgent,
+  McifWbNbPstateControl_NbPstateChangeForceOn,
+  McifWbNbPstateControl_NbPstateChangeUrgentDuringRequest,
+  McifWbNbPstateControl_NbPstateChangeWatermarkMask,
+  McifWbNbPstateLatencyWatermark_NbPstateChangeRefreshWatermark,
+  McifWbNbPstateLatencyWatermark_NbPstateChangeWatermarkMask,
+  McifWbNbPstateLatencyWatermark_NbPstateChangeWatermarkType,
+  McifWbWarmUpCntl_McifWbPitchSizeWarmup,
+  McifWbMultiLevelQosCtrl_MaxScaledTimeToUrgent,
+  McifWbDramSpeedChangeDurationVbi_McifWbDramSpeedChangeDurationVbi,
+  McifWbBufAddrY_McifWbBuf1AddrY,
+  McifWbBufAddrY_McifWbBuf2AddrY,
+  McifWbBufAddrY_McifWbBuf3AddrY,
+  McifWbBufAddrY_McifWbBuf4AddrY,
+  McifWbBufAddrY_McifWbBufNAddrY,
+  McifWbBufAddrC_McifWbBuf1AddrC,
+  McifWbBufAddrC_McifWbBuf2AddrC,
+  McifWbBufAddrC_McifWbBuf3AddrC,
+  McifWbBufAddrC_McifWbBuf4AddrC,
+  McifWbBufAddrC_McifWbBufNAddrC,
+  McifWbBufAddrYHigh_McifWbBuf1AddrYHigh,
+  McifWbBufAddrYHigh_McifWbBuf2AddrYHigh,
+  McifWbBufAddrYHigh_McifWbBuf3AddrYHigh,
+  McifWbBufAddrYHigh_McifWbBuf4AddrYHigh,
+  McifWbBufAddrYHigh_McifWbBufNAddrYHigh,
+  McifWbBufAddrCHigh_McifWbBuf1AddrCHigh,
+  McifWbBufAddrCHigh_McifWbBuf2AddrCHigh,
+  McifWbBufAddrCHigh_McifWbBuf3AddrCHigh,
+  McifWbBufAddrCHigh_McifWbBuf4AddrCHigh,
+  McifWbBufAddrCHigh_McifWbBufNAddrCHigh,
+  McifWbBufAddrYOffset_McifWbBuf1AddrYOffset,
+  McifWbBufAddrYOffset_McifWbBuf2AddrYOffset,
+  McifWbBufAddrYOffset_McifWbBuf3AddrYOffset,
+  McifWbBufAddrYOffset_McifWbBuf4AddrYOffset,
+  McifWbBufAddrCOffset_McifWbBuf1AddrCOffset,
+  McifWbBufAddrCOffset_McifWbBuf2AddrCOffset,
+  McifWbBufAddrCOffset_McifWbBuf3AddrCOffset,
+  McifWbBufAddrCOffset_McifWbBuf4AddrCOffset,
+  MmhubbubWarmupControlStatus_MmhubbubWarmupEn,
+  MmhubbubWarmupControlStatus_MmhubbubWarmupIncAddr,
+  MmhubbubWarmupControlStatus_MmhubbubWarmupSwIntAck,
+  MmhubbubWarmupControlStatus_MmhubbubWarmupSwIntEn,
+  MmhubbubWarmupControlStatus_MmhubbubWarmupSwIntStatus,
+  MmhubbubWarmupBaseAddrLow_MmhubbubWarmupBaseAddrLow,
+  MmhubbubWarmupBaseAddrHigh_MmhubbubWarmupBaseAddrHigh,
+  MmhubbubWarmupAddrRegion_MmhubbubWarmupAddrRegion,
   Count,
 };
 
 inline constexpr uint32_t kAmdDisplayTableCount = 27;
-inline constexpr uint32_t kAmdDisplayRegisterCount = 607;
-inline constexpr uint32_t kAmdDisplayFieldCount = 2770;
+inline constexpr uint32_t kAmdDisplayRegisterCount = 800;
+inline constexpr uint32_t kAmdDisplayFieldCount = 3385;
 static_assert(uint32_t(AmdDisplayRegisterTable::Count) == kAmdDisplayTableCount);
 static_assert(uint32_t(AmdDisplayReg::Count) == kAmdDisplayRegisterCount);
 static_assert(uint32_t(AmdDisplayField::Count) == kAmdDisplayFieldCount);
@@ -3512,6 +4320,15 @@ inline constexpr uint32_t kAmdPwlStartSlope = 3, kAmdPwlStartBase = 6, kAmdPwlEn
 inline constexpr uint32_t kAmdPwlOffset = 15, kAmdPwlRegion = 18, kAmdPwlBank = 35;
 inline constexpr uint32_t kAmdShaperEnd = 3, kAmdShaperRegion = 6, kAmdShaperBank = 23;
 inline constexpr uint32_t kAmdColorRegionPairs = 17;   // REGION_0_1 .. REGION_32_33
+// The DWB output gamma bank (DWB_OGAM_RAMA_START_CNTL_B first): START_BASE and START_SLOPE alternate per channel.
+inline constexpr uint32_t kAmdDwbOgamStartBase = 3, kAmdDwbOgamStartSlope = 4, kAmdDwbOgamStartStride = 2;
+inline constexpr uint32_t kAmdDwbOgamEnd1 = 9, kAmdDwbOgamEnd2 = 10, kAmdDwbOgamEndStride = 2;
+inline constexpr uint32_t kAmdDwbOgamRegion = 18, kAmdDwbOgamBank = 35;
+// The DCN 1.0/2.x RAM curve bank (DGAM, RGAM, DCN 2 BLNDGAM and MPCC OGAM): START_CNTL, SLOPE_CNTL, END_CNTL1/2 interleaved, the
+// region pairs; bank B follows bank A. DGAM has 8 region pairs (16 regions), the others 17.
+inline constexpr uint32_t kAmdLegacyPwlSlope = 3, kAmdLegacyPwlEnd1 = 6, kAmdLegacyPwlEnd2 = 7, kAmdLegacyPwlEndStride = 2;
+inline constexpr uint32_t kAmdLegacyPwlRegion = 12;
+inline constexpr uint32_t kAmdLegacyPwlPairs[4] = {8, 17, 17, 17};   // Dgam, Rgam, Blndgam, Ogam
 
 struct AmdDisplayPwlBlockRegs {
   AmdDisplayReg control, lut_control, lut_index, lut_data, start, start_slope, end1, end2, region;
@@ -3535,7 +4352,7 @@ struct AmdDisplayMatrixBlockRegs {
   AmdDisplayField mode, mode_current, coef_format;
 };
 inline constexpr uint32_t kAmdDisplayPwlBlockCount = 4, kAmdDisplayShaperBlockCount = 3, kAmdDisplay3dLutBlockCount = 3;
-inline constexpr uint32_t kAmdDisplayMatrixBlockCount = 9;
+inline constexpr uint32_t kAmdDisplayMatrixBlockCount = 11;
 // In the order of AmdDisplayPwlBlock, AmdDisplayShaperBlock, AmdDisplay3dLutBlock and AmdDisplayMatrixBlock (AmdDisplayColor.hpp).
 extern const AmdDisplayPwlBlockRegs kAmdDisplayPwlBlocks[kAmdDisplayPwlBlockCount];
 extern const AmdDisplayShaperBlockRegs kAmdDisplayShaperBlocks[kAmdDisplayShaperBlockCount];

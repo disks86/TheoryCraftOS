@@ -124,6 +124,23 @@ struct FakeRm final : INvEvoRmDisplay {
     out.first(n).copy_from(ConstByteView(edid_bytes.data(), n));
     return static_cast<uint32_t>(edid_bytes.size());
   }
+  // Output control is exercised by NvEvoRmOutputTest; here every call is only recorded.
+  NvEvoStatus dfp_assign_sor(uint32_t display, uint32_t exclude, bool audio, uint32_t& sor) override {
+    sor = 0;
+    char b[64];
+    snprintf(b, sizeof(b), "assign %x %x %d", display, exclude, audio);
+    return call(b);
+  }
+  NvEvoStatus dp_aux(uint32_t, uint32_t, uint32_t, ByteView, uint32_t&, uint32_t&) override { return call("aux"); }
+  NvEvoStatus dp_ctrl(uint32_t, NvEvoRmDpCtrl&) override { return call("dp ctrl"); }
+  NvEvoStatus dp_caps(uint32_t, bool& increased) override {
+    increased = false;
+    return call("dp caps");
+  }
+  NvEvoStatus dp_config_stream(const NvEvoRmDpStream&) override { return call("stream"); }
+  NvEvoStatus hdmi_enable(uint32_t, bool) override { return call("hdmi"); }
+  NvEvoStatus eld_audio_caps(uint32_t, ConstByteView, bool) override { return call("eld"); }
+  NvEvoStatus audio_enable(uint32_t, bool) override { return call("audio"); }
 };
 
 void channels() {

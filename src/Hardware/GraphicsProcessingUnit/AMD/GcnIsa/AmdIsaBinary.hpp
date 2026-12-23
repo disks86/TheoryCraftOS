@@ -112,7 +112,7 @@ struct RelocValues {
 // align(size + 3 lines, line): lines of 64 bytes, 128 from GFX11; no prefetch distance before GFX10.
 uint32_t upload_size(const IsaTarget& target, uint32_t code_and_data_bytes);
 // INST_PREF_SIZE (GFX11+): ceil(code bytes / 128), at most 63 on GFX11.x, 128 from GFX12. Empty before GFX11.
-Optional<uint32_t> inst_pref_size(const IsaTarget& target, uint32_t code_bytes);
+[[nodiscard]] Optional<uint32_t> inst_pref_size(const IsaTarget& target, uint32_t code_bytes);
 // The scratch bytes per wave as the binary records it: rounded up to 1024 bytes (256 from GFX11).
 uint32_t scratch_bytes_rounded(const IsaTarget& target, uint32_t bytes_per_wave);
 

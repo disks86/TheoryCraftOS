@@ -60,7 +60,7 @@ struct ScalerUse {
   ScalerFilter filter = ScalerFilter::Medium;
 };
 
-enum class ScalerStatus : uint8_t {
+enum class [[nodiscard]] ScalerStatus : uint8_t {
   Ok,
   NoSuchScaler,
   SourceTooSmall, SourceTooLarge,

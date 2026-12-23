@@ -188,6 +188,19 @@ struct NvEvoDpTrainResult {
   uint8_t lane_set[4] = {};      // the last TRAINING_LANEx_SET values
 };
 
+// The link configurations of 12.7.4 step 8 that carry a mode: the limits of the sink, the DCB entry (0 = none) and the LTTPRs, the bpc
+// chosen for the fastest of them (nv_evo_dp_choose_bpc), then every rate and lane count that carries pixel_khz at that bpc, from the most
+// bandwidth down (more lanes first on a tie). NoSpace when none does; BadArgument for a zero clock or a sink below 6 bpc. Shared by the
+// host's enable and the GSP-RM engine, which hands each configuration to RM's link training in turn.
+struct NvEvoDpLinkChoice {
+  uint8_t bw = 0;
+  uint8_t lanes = 0;
+};
+inline constexpr uint32_t kNvEvoDpMaxLinkChoices = 12;
+[[nodiscard]] NvEvoStatus nv_evo_dp_link_configs(const NvEvoDpSinkCaps& caps, uint32_t dcb_max_bw, uint32_t dcb_max_lanes, uint32_t pixel_khz,
+                                                 uint32_t sink_max_bpc, NvEvoDpLinkChoice (&out)[kNvEvoDpMaxLinkChoices], uint32_t& count,
+                                                 uint32_t& bpc);
+
 // The enable of 12.7.5: what the output can do and what the mode needs.
 struct NvEvoDpEnableRequest {
   NvEvoDpOutputKey key;

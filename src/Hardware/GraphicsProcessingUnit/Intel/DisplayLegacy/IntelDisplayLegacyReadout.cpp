@@ -231,15 +231,17 @@ DisplayStatus read_dpio(const DisplayIo& io, uint8_t pipe, const ReadoutClocks& 
 void read_ddi_clock(const DisplayIo& io, uint8_t port, ClockReadout* clock) {
   const uint32_t select = io.read(reg::kPortClkSel, port) & (7u << 29);
   switch (select) {
-    case reg::kPortClkSelLcpll2700: clock->source = ClockSource::Lcpll; clock->port_clock_khz = 270000; return;
-    case reg::kPortClkSelLcpll1350: clock->source = ClockSource::Lcpll; clock->port_clock_khz = 135000; return;
-    case reg::kPortClkSelLcpll810: clock->source = ClockSource::Lcpll; clock->port_clock_khz = 81000; return;
+    // The taps are the DDI bit clock, which runs at half the link bit rate (both edges): 1350 MHz carries a 2.7 Gbit/s link, whose
+    // symbol clock (the unit's link rate, as ddi_dp_port_clock() takes it) is 270000 kHz.
+    case reg::kPortClkSelLcpll2700: clock->source = ClockSource::Lcpll; clock->port_clock_khz = 540000; return;
+    case reg::kPortClkSelLcpll1350: clock->source = ClockSource::Lcpll; clock->port_clock_khz = 270000; return;
+    case reg::kPortClkSelLcpll810: clock->source = ClockSource::Lcpll; clock->port_clock_khz = 162000; return;
     case reg::kPortClkSelSpll: {
       const uint32_t spll = io.read(reg::kSpllCtl);
       if (!(spll & reg::kSpllPllEnable)) return;
       clock->source = ClockSource::Spll;
       const uint32_t freq = spll & reg::kSpllFreqMask.mask();
-      clock->port_clock_khz = freq == reg::kSpllFreq810MHz ? 81000 : freq == reg::kSpllFreq1350MHz ? 135000 : freq == reg::kSpllFreq2700MHz ? 270000 : 0;
+      clock->port_clock_khz = freq == reg::kSpllFreq810MHz ? 162000 : freq == reg::kSpllFreq1350MHz ? 270000 : freq == reg::kSpllFreq2700MHz ? 540000 : 0;
       return;
     }
     case reg::kPortClkSelWrpll1:
@@ -331,6 +333,8 @@ DisplayStatus read_pipe(const DisplayIo& io, uint8_t pipe, const ReadoutClocks& 
   if (is_ddi(p)) {
     // Port E (FDI to the PCH VGA DAC) is clocked like the others through PORT_CLK_SEL(E).
     if (scan.ddi_port >= 0) read_ddi_clock(io, static_cast<uint8_t>(scan.ddi_port), &clock);
+    // The HDMI pixel multiplier: TRANS_MULT (multiplier - 1) of the transcoder; the eDP transcoder has none.
+    if (scan.ddi_port >= 0 && !scan.ddi_dp && t != kTranscoderEdp) clock.pixel_multiplier = (io.read(reg::kTransMult, t) & 7) + 1;
   } else if (is_vlv_or_chv(p)) {
     const uint32_t dpll = io.read(reg::kDpll, pipe);
     if (dpll & reg::kDpllVcoEnable) {
@@ -387,11 +391,19 @@ DisplayStatus read_pipe(const DisplayIo& io, uint8_t pipe, const ReadoutClocks& 
     r.mn = {((data_m >> 25) & 0x3F) + 1, data_m & 0xFFFFFF, io.read(reg::kPipeDataN1, t) & 0xFFFFFF, io.read(reg::kPipeLinkM1, t) & 0xFFFFFF,
             io.read(reg::kPipeLinkN1, t) & 0xFFFFFF};
   }
-  // The pixel clock: DP from the link M/N and the link clock; the others from the dot clock and the multiplier.
-  if (scan.dp && r.has_mn && r.mn.link_n != 0 && clock.port_clock_khz != 0) {
+  // The pixel clock: DP from the link M/N and the link clock (a PCH DisplayPort port of Ironlake to Ivy Bridge from the PCH
+  // transcoder's M/N against the PCH PLL's link rate: the CPU M/N there are the FDI link's); the Haswell/Broadwell VGA output from the
+  // FDI M/N against the FDI link clock of the SPLL; the others from the dot clock and the multiplier.
+  if (scan.dp && pch_output && clock.port_clock_khz != 0) {
+    const uint32_t link_m = io.read(reg::kPchTransLinkM1, pipe) & 0xFFFFFF;
+    const uint32_t link_n = io.read(reg::kPchTransLinkN1, pipe) & 0xFFFFFF;
+    if (link_n != 0) r.mode.clock_khz = static_cast<uint32_t>(static_cast<uint64_t>(clock.port_clock_khz) * link_m / link_n);
+  } else if ((scan.dp || fdi_crt) && r.has_mn && r.mn.link_n != 0 && clock.port_clock_khz != 0) {
     r.mode.clock_khz = static_cast<uint32_t>(static_cast<uint64_t>(clock.port_clock_khz) * r.mn.link_m / r.mn.link_n);
   } else if (!scan.dp && clock.port_clock_khz != 0 && clock.pixel_multiplier != 0) {
     r.mode.clock_khz = clock.port_clock_khz / clock.pixel_multiplier;
+    // HDMI deep colour on a DDI port: the TMDS clock is 1.5 times the pixel clock at 12 bpc.
+    if (is_ddi(p) && scan.ddi_port >= 0 && r.bpc == 12) r.mode.clock_khz = static_cast<uint32_t>(uint64_t{r.mode.clock_khz} * 2 / 3);
   }
 
   // Primary plane: plane `pipe`, except on Gen2/Gen3 where either plane may feed either pipe (DISP_PIPE_SEL).

@@ -87,6 +87,17 @@ struct IrMachine {
     if (ulp > 0) return static_cast<double>(r) >= exact ? r : nextafterf(r, INFINITY);
     return static_cast<double>(r) <= exact ? r : nextafterf(r, -INFINITY);
   }
+  static uint32_t half(uint32_t v, uint32_t high) { return high != 0 ? v >> 16 : v & 0xffffu; }
+  static bool cube(uint8_t target) {
+    return static_cast<IrTexTarget>(target) == IrTexTarget::Cube || static_cast<IrTexTarget>(target) == IrTexTarget::ArrayCube;
+  }
+  // A cube lookup reads the direction scaled to a largest magnitude of 1: the hardware after NV50 does it itself, an NV50 program does it
+  // with FMUL by RCP(max |c|) before TEX (the in-place form already holds the scaled direction). The texel stands for the direction so.
+  static void normalise(float* c) {
+    const float r = 1.0f / fmaxf(fabsf(c[0]), fmaxf(fabsf(c[1]), fabsf(c[2])));
+    c[0] *= r;
+    c[1] *= r;
+  }
   static uint32_t sat(uint32_t bits) {
     const float v = f(bits);
     if (!(v > 0.0f)) return 0;
@@ -192,7 +203,10 @@ struct IrMachine {
           break;
         case IrOp::Sel: r = ((preds[pslot(x.pred)] != 0) != x.pred_invert) ? ia : ib; break;
         case IrOp::IAdd: r = ia + ib + (x.src[2].kind == IrOperand::Kind::None ? 0 : ic); break;
-        case IrOp::IMul: r = ia * ib; break;
+        case IrOp::IMul:
+          // NV50 (sub 0x80): the 16 x 16 product of the halves (bit 0: source 0's high half, bit 1: source 1's).
+          r = (x.sub & 0x80) != 0 ? half(ia, x.sub & 1) * half(ib, x.sub & 2) : ia * ib;
+          break;
         case IrOp::IMulWide: {
           const uint64_t p = static_cast<uint64_t>(ia) * ib;
           write(x.dst, 0, static_cast<uint32_t>(p));
@@ -200,7 +214,7 @@ struct IrMachine {
           has = false;
           break;
         }
-        case IrOp::IMad: r = ia * ib + ic; break;
+        case IrOp::IMad: r = (x.sub & 0x80) != 0 ? half(ia, x.sub & 1) * half(ib, x.sub & 2) + ic : ia * ib + ic; break;
         case IrOp::IMin: r = x.is_signed ? (static_cast<int32_t>(ia) < static_cast<int32_t>(ib) ? ia : ib) : (ia < ib ? ia : ib); break;
         case IrOp::IMax: r = x.is_signed ? (static_cast<int32_t>(ia) > static_cast<int32_t>(ib) ? ia : ib) : (ia > ib ? ia : ib); break;
         case IrOp::IAbs: r = static_cast<int32_t>(ia) < 0 ? 0u - ia : ia; break;
@@ -217,7 +231,11 @@ struct IrMachine {
         case IrOp::LoadAttr: r = attributes[(x.addr / 4) & 255]; break;
         case IrOp::Interp:
           r = attributes[(x.addr / 4) & 255];
-          if (ipa_pass && x.sub == static_cast<uint8_t>(IrInterp::Perspective)) r = u(f(r) * f(attributes[0x7c / 4]));
+          if (ipa_pass && x.sub == static_cast<uint8_t>(IrInterp::Perspective)) {
+            r = u(f(r) * f(attributes[0x7c / 4]));
+            // Before SM 7.0: IPA's multiply-by-w mode with w in source 0.
+            if (x.src[0].is_value()) r = u(f(r) * f(a));
+          }
           break;
         case IrOp::StoreAttr:
           stored[(x.addr / 4) & 255] = ia;
@@ -244,6 +262,7 @@ struct IrMachine {
             if (array) c[coords - 1] = static_cast<float>(regs[slot(v0, 0)]);
             const uint8_t lod_kind = x.tex_lod & 0x7f;
             const float lod = (x.tex_lod & 0x80) != 0 || lod_kind == 0 ? 0.0f : f(regs[slot(v1, 1)]);
+            if (cube(x.tex_target)) normalise(c);
             write(x.dst, 0, u(c[0] + static_cast<float>(regs[slot(v1, 0)])));
             write(x.dst, 1, u(coords > 1 ? c[1] : 0.0f));
             write(x.dst, 2, u(lod));
@@ -251,8 +270,46 @@ struct IrMachine {
             has = false;
             break;
           }
+          if (x.sub == 2 || x.sub == 3) {   // SM 3.x (handle first) / SM 2.x stream: [handle], [layer], coordinates, [lod] over two vectors
+            const IrTexTarget t = static_cast<IrTexTarget>(x.tex_target);
+            const bool array = t == IrTexTarget::Array1D || t == IrTexTarget::Array2D || t == IrTexTarget::ArrayCube;
+            const bool handle = x.sub == 2;
+            const uint32_t coords = x.tex_coords;
+            auto at = [&](uint32_t k) { return k < 4 ? regs[slot(x.src[0].value, k)] : regs[slot(x.src[1].value, k - 4)]; };
+            uint32_t k = 0;
+            const float sampler = handle ? static_cast<float>(at(k++)) : static_cast<float>(x.sampler);
+            float c[4] = {0, 0, 0, 0};
+            if (array) c[coords - 1] = static_cast<float>(at(k++));
+            for (uint32_t j = 0; j + (array ? 1 : 0) < coords; ++j) c[j] = f(at(k++));
+            const uint8_t lod_kind = x.tex_lod & 0x7f;
+            const float lod = (x.tex_lod & 0x80) != 0 || lod_kind == 0 ? 0.0f : f(at(k++));
+            if (cube(x.tex_target)) normalise(c);
+            write(x.dst, 0, u(c[0] + sampler));
+            write(x.dst, 1, u(coords > 1 ? c[1] : 0.0f));
+            write(x.dst, 2, u(lod));
+            write(x.dst, 3, u(static_cast<float>(coords)));
+            has = false;
+            break;
+          }
+          if (x.sub == 4) {   // kNv50TexInPlace: the destination holds the coordinates (cube already normalised), the layer, the lod
+            const IrTexTarget t = static_cast<IrTexTarget>(x.tex_target);
+            const bool array = t == IrTexTarget::Array1D || t == IrTexTarget::Array2D || t == IrTexTarget::ArrayCube;
+            const uint32_t coords = x.tex_coords;
+            float c[4] = {0, 0, 0, 0};
+            for (uint32_t k = 0; k < coords; ++k) c[k] = f(regs[slot(x.dst, k)]);
+            if (array) c[coords - 1] = static_cast<float>(regs[slot(x.dst, coords - 1)]);
+            const float lod = (x.tex_lod & 0x7f) == 0 ? 0.0f : f(regs[slot(x.dst, coords)]);
+            write(x.dst, 0, u(c[0] + static_cast<float>(x.sampler)));
+            write(x.dst, 1, u(coords > 1 ? c[1] : 0.0f));
+            write(x.dst, 2, u(lod));
+            write(x.dst, 3, u(static_cast<float>(coords)));
+            has = false;
+            break;
+          }
           // The texel: (first coordinate + sampler, second coordinate, the lod operand, coordinate count).
-          const float s0 = f(read(x.src[0], true)), s1 = x.tex_coords > 1 ? f(read(x.src[1], true)) : 0.0f;
+          float c[3] = {f(read(x.src[0], true)), x.tex_coords > 1 ? f(read(x.src[1], true)) : 0.0f, x.tex_coords > 2 ? f(read(x.src[2], true)) : 0.0f};
+          if (cube(x.tex_target)) normalise(c);
+          const float s0 = c[0], s1 = c[1];
           const float lod = x.tex_lod != 0 ? f(read(x.src[4], true)) : 0.0f;
           write(x.dst, 0, u(s0 + static_cast<float>(x.sampler)));
           write(x.dst, 1, u(s1));

@@ -29,8 +29,12 @@
 //                           modeset_config():  the ModesetConfig of a firmware pipe, for IntelDisplaySklModeset::disable (the order
 //                           of 12.1.3 / 12.5.1), when the mode is not kept.
 //
-// The DSI transcoders (12.15) are not read here: their function register is the DSI unit's (F17 in the status file). Version 14+
-// PLLs are inside the C10/C20/LT PHYs (12.6.5, 12.6.6): there the port's PLL is reported as unknown (pll = -1).
+// The DSI outputs (12.15) are read too: on version 11+ the two DSI transcoders (TRANS_DDI_FUNC_CTL with its input pipe and width,
+// TRANSCONF, the timings, DSI_TRANS_FUNC_CONF), on Broxton/Gemini Lake the MIPI ports A and C (the DSI PLL and its link clock, device
+// ready, the DPI enable, the pipe select, the lanes and format, the transcoder sizes). A pipe a DSI output drives is active with
+// transcoder kTranscoderDsi0 (port A / DSI 0) or kTranscoderDsi1 (port C / DSI 1); its disable is the DSI unit's
+// (IntelDisplaySklDsi / IntelDisplaySklBxtDsi), so modeset_config() refuses it. Version 14+ PLLs are inside the C10/C20/LT PHYs
+// (12.6.5, 12.6.6): there the port's PLL is reported as unknown (pll = -1).
 //
 // Not synchronised: runs once at load, before outputs are registered.
 #pragma once
@@ -101,6 +105,21 @@ struct FirmwarePort {
   PllHwState state;
 };
 
+// A DSI output the firmware left running.
+struct FirmwareDsi {
+  bool running = false;
+  uint8_t ports = 0;               // 11+: bit 0 DSI 0 (port A), bit 1 DSI 1 (port B); Broxton/Gemini Lake: bit 0 port A, bit 1 port C
+  uint8_t pipe = kNoPipeAssigned;
+  uint8_t lanes = 0;
+  bool command_mode = false;
+  uint8_t pixel_format = 0;        // 11+: DSI_TRANS_FUNC_CONF [17:16] (6 compressed in [18:16]); BXT: MIPI_DSI_FUNC_PRG [10:7]
+  uint32_t hactive = 0, vactive = 0, vtotal = 0;
+  TimingRegisters timings;         // 11+: the DSI transcoder's timings
+  uint32_t pll_ctl = 0;            // BXT/GLK: BXT_DSI_PLL_CTL
+  uint32_t link_khz = 0;           // BXT/GLK: ratio x 19.2 MHz / 2 (0 when the PLL is not locked)
+  uint32_t pixel_clock_khz = 0;    // BXT/GLK: link x lanes / bpp (video mode, uncompressed formats)
+};
+
 struct FirmwareState {
   bool cdclk_known = false;
   CdclkConfig cdclk;
@@ -109,13 +128,14 @@ struct FirmwareState {
   FirmwarePipe pipe[4];
   uint32_t ports = 0;
   FirmwarePort port[kPortCount];
+  FirmwareDsi dsi;
   // The port entry of a port, or null.
   const FirmwarePort* find_port(uint8_t port_index) const;
   // Pipes a running transcoder drives.
   uint8_t active_pipes() const;
 };
 
-enum class TakeoverStatus : uint8_t { Ok, DeviceNotAnswering, Conflict, PllFailed };
+enum class [[nodiscard]] TakeoverStatus : uint8_t { Ok, DeviceNotAnswering, Conflict, PllFailed };
 const char* takeover_status_name(TakeoverStatus status);
 
 // What the take-over reads through. The PLL manager, the CD clock and the power wells may be null where the caller has none (the
@@ -146,6 +166,8 @@ class IntelDisplaySklTakeover {
   [[nodiscard]] TakeoverStatus read_transcoder(uint8_t t, FirmwareTranscoder* out);
   void read_pipe(uint8_t pipe, FirmwarePipe* out);
   [[nodiscard]] TakeoverStatus read_port(uint8_t port, FirmwareState* state);
+  [[nodiscard]] TakeoverStatus read_dsi(FirmwareDsi* out);
+  [[nodiscard]] TakeoverStatus read_bxt_dsi(FirmwareDsi* out);
 
   driver::IRegisterSpace& r_;
   DisplayInfo info_;

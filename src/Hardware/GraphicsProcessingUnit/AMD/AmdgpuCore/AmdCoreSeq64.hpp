@@ -51,7 +51,7 @@ class AmdCoreSeq64 {
 
   bool valid() const { return valid_; }
   // The lowest free slot, zeroed; absent when every slot is taken (ENOSPC) or the area is not valid.
-  Optional<Slot> allocate();
+  [[nodiscard]] Optional<Slot> allocate();
   // Gives a slot back; an index that is not allocated is ignored.
   void free(uint32_t index);
   uint32_t used() const;

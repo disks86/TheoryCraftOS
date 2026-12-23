@@ -31,6 +31,7 @@ constexpr uint32_t kRamMode = 2;          // CONTROL.MODE of a RAM curve
 constexpr uint32_t kAllChannels = 7;      // LUT_WRITE_COLOR_MASK / WRITE_EN_MASK: blue, green, red
 constexpr uint32_t kMaxLut3dEntries = 17u * 17u * 17u;
 constexpr uint32_t kLowPowerMode = 3;     // the *_MEM_LOW_PWR_MODE value of Sequences 4.5
+constexpr uint32_t kOcscFirstMode = 4;    // DCN 1.0 CM_OCSC_MODE: 4 = CM_OCSC coefficients, 5 = CM_COMB (status file: from the reference)
 
 struct MemoryFields {
   F force, dis, state;
@@ -49,6 +50,8 @@ constexpr MemoryFields kMemories[] = {
     {F::RmcmMemPwrCtrl_MpcRmcm3dlutMemPwrForce, F::RmcmMemPwrCtrl_MpcRmcm3dlutMemPwrDis, F::RmcmMemPwrCtrl_MpcRmcm3dlutMemPwrState},
 };
 static_assert(sizeof(kMemories) / sizeof(kMemories[0]) == uint32_t(AmdDisplayLutMemory::Rmcm3dlut) + 1);
+// AmdDisplayMatrixBlock follows MATRIX_BLOCKS of generate_registers.py; DppOcsc is its last row.
+static_assert(uint32_t(AmdDisplayMatrixBlock::DppOcsc) + 1 == kAmdDisplayMatrixBlockCount);
 
 constexpr AmdDisplayLutMemory kPwlMemory[] = {AmdDisplayLutMemory::Gamcor, AmdDisplayLutMemory::Blndgam, AmdDisplayLutMemory::Ogam,
                                               AmdDisplayLutMemory::Mcm1dlut};
@@ -60,6 +63,9 @@ constexpr AmdDisplayLutMemory k3dLutMemory[] = {AmdDisplayLutMemory::Dpp3dlut, A
 constexpr F kOcscFormat[] = {F::MpcOutCscCoefFormat_MpcOcsc0CoefFormat, F::MpcOutCscCoefFormat_MpcOcsc1CoefFormat,
                              F::MpcOutCscCoefFormat_MpcOcsc2CoefFormat, F::MpcOutCscCoefFormat_MpcOcsc3CoefFormat,
                              F::MpcOutCscCoefFormat_MpcOcsc4CoefFormat, F::MpcOutCscCoefFormat_MpcOcsc5CoefFormat};
+
+// The curve programs hold red, green, blue (AmdDisplayColorCurve's order); the per-channel registers of a bank run B, G, R.
+constexpr uint32_t kRegisterChannel[3] = {2, 1, 0};
 
 // The unit-wide "this version has the register at all" test that separates NotSupported from a bad instance.
 bool version_has(const AmdDisplayRegisterMap& map, R reg) { return uint32_t(reg) < kAmdDisplayRegisterCount && map.instance_count(reg) > 0; }
@@ -186,10 +192,11 @@ AmdDisplayStatus AmdDisplayColor::load_pwl(AmdDisplayPwlBlock block, uint32_t in
   const uint32_t bank_dwords = next * kAmdPwlBank;
   for (uint32_t c = 0; c < 3 && status == S::Ok; ++c) {
     const AmdFieldValue start[] = {{d.start_x, program.start_x[c]}, {d.start_segment, 0}};
-    status = write_fields(d.start, instance, bank_dwords + c, d.start, start, 2);
+    const uint32_t channel = kRegisterChannel[c];
+    status = write_fields(d.start, instance, bank_dwords + channel, d.start, start, 2);
     if (status == S::Ok) {
       const AmdFieldValue slope[] = {{d.slope, program.start_slope[c]}};
-      status = write_fields(d.start, instance, bank_dwords + kAmdPwlStartSlope + c, d.start_slope, slope, 1);
+      status = write_fields(d.start, instance, bank_dwords + kAmdPwlStartSlope + channel, d.start_slope, slope, 1);
     }
     // END_CNTL1 and END_CNTL2 carry end x, end y and end slope; which one holds which differs by version, so each register gets the
     // fields it has, and each value must land in one of them.
@@ -205,7 +212,7 @@ AmdDisplayStatus AmdDisplayColor::load_pwl(AmdDisplayPwlBlock block, uint32_t in
         placed[k] = true;
       }
       if (count == 0) continue;
-      const uint32_t dwords = bank_dwords + (r == 0 ? kAmdPwlEnd1 : kAmdPwlEnd2) + c * kAmdPwlEndStride;
+      const uint32_t dwords = bank_dwords + (r == 0 ? kAmdPwlEnd1 : kAmdPwlEnd2) + channel * kAmdPwlEndStride;
       status = write_fields(d.start, instance, dwords, r == 0 ? d.end1 : d.end2, values, count);
     }
     if (status == S::Ok && !(placed[0] & placed[1] & placed[2])) [[unlikely]] status = S::MissingRegister;
@@ -286,10 +293,11 @@ AmdDisplayStatus AmdDisplayColor::load_shaper(AmdDisplayShaperBlock block, uint3
   const uint32_t bank_dwords = next * kAmdShaperBank;
   for (uint32_t c = 0; c < 3 && status == S::Ok; ++c) {
     const AmdFieldValue start[] = {{d.start_x, program.start_x[c]}, {d.start_segment, 0}};
-    status = write_fields(d.start, instance, bank_dwords + c, d.start, start, 2);
+    const uint32_t channel = kRegisterChannel[c];
+    status = write_fields(d.start, instance, bank_dwords + channel, d.start, start, 2);
     if (status == S::Ok) {
       const AmdFieldValue end[] = {{d.end_x, program.end_x[c]}, {d.end_base, program.end_base[c]}};
-      status = write_fields(d.start, instance, bank_dwords + kAmdShaperEnd + c, d.end, end, 2);
+      status = write_fields(d.start, instance, bank_dwords + kAmdShaperEnd + channel, d.end, end, 2);
     }
   }
   for (uint32_t k = 0; k < kAmdColorRegionPairs && status == S::Ok; ++k) {
@@ -550,14 +558,16 @@ AmdDisplayStatus AmdDisplayColor::program_matrix(AmdDisplayMatrixBlock block, ui
   const AmdDisplayMatrixBlockRegs& d = kAmdDisplayMatrixBlocks[uint32_t(block)];
   if (!version_has(map_, d.mode_reg) || !version_has(map_, d.coef_a) || !has(d.mode)) [[unlikely]] return S::NotSupported;
   if (!map_.has(d.coef_a, instance) || !map_.has(d.mode_reg, instance)) [[unlikely]] return S::MissingRegister;
+  // DCN 1.0's output CSC selects its sets with modes 4 (CM_OCSC) and 5 (CM_COMB); every other block with 1 (A) and 2 (B).
+  const uint32_t first_mode = block == AmdDisplayMatrixBlock::DppOcsc ? kOcscFirstMode : 1u;
   uint32_t set = 0;
   if (map_.has(d.coef_b, instance)) {
     uint32_t current = 0;
     if (!map_.read_field(has(d.mode_current) ? d.mode_current : d.mode, instance, &current)) [[unlikely]] return S::MissingRegister;
-    set = current == 1 ? 1u : 0u;   // 1 = set A in use: write B; bypass or B in use: write A
+    set = current == first_mode ? 1u : 0u;   // set A in use: write B; bypass or B in use: write A
   }
   const bool dpp_cm = block == AmdDisplayMatrixBlock::DppGamutRemap || block == AmdDisplayMatrixBlock::DppPostCsc ||
-                      block == AmdDisplayMatrixBlock::DppIcsc;
+                      block == AmdDisplayMatrixBlock::DppIcsc || block == AmdDisplayMatrixBlock::DppOcsc;
   AmdDisplayStatus status = dpp_cm ? enable_dpp_cm(instance) : S::Ok;
   // Coefficient format 0 = S2.13 (the format of the matrix; the document gives the coefficients as S2.13).
   if (status == S::Ok && d.coef_format_reg != R::Count && has(d.coef_format)) status = amd_update_field(map_, d.coef_format, instance, 0);
@@ -572,8 +582,8 @@ AmdDisplayStatus AmdDisplayColor::program_matrix(AmdDisplayMatrixBlock block, ui
     const uint32_t word = uint32_t(uint16_t(matrix.c[2 * k])) | (uint32_t(uint16_t(matrix.c[2 * k + 1])) << 16);
     if (!map_.write_laid_out(first, instance, k, word)) [[unlikely]] return S::MissingRegister;
   }
-  if (!amd_fits(map_, d.mode, set + 1)) [[unlikely]] return S::MissingRegister;
-  return amd_update_field(map_, d.mode, instance, set + 1);
+  if (!amd_fits(map_, d.mode, set + first_mode)) [[unlikely]] return S::MissingRegister;
+  return amd_update_field(map_, d.mode, instance, set + first_mode);
 }
 
 AmdDisplayStatus AmdDisplayColor::bypass_matrix(AmdDisplayMatrixBlock block, uint32_t instance) {

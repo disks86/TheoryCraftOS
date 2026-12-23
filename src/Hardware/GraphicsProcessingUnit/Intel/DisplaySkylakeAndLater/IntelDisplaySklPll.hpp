@@ -33,7 +33,7 @@ namespace hardware::intel_display_skl {
 
 enum class PllKind : uint8_t { SklDpll0, SklDpll, BxtPort, Combo, Tbt, Mg, Dekel, Snps };
 
-enum class PllStatus : uint8_t {
+enum class [[nodiscard]] PllStatus : uint8_t {
   Ok,
   InvalidArgument,   // a port or transcoder the part does not have, or a PLL index out of range
   Unsupported,       // no state for this clock on this PLL

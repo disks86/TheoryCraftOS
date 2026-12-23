@@ -1,6 +1,8 @@
 # The Qualcomm display subsystem: MDSS wrapper and DPU (docs/Hardware/Qualcomm/DisplayMdpDpu.md;
-# state: docs/Hardware/Status/Qualcomm/DisplayMdpDpu.md). A library so far: no registration until the device glue exists.
+# state: docs/Hardware/Status/Qualcomm/DisplayMdpDpu.md). Matches the MDSS node (DPU), the MDP5 MDSS and the MDP4 node, and drives one
+# DisplayPort, eDP or HDMI output.
 name: QcomDisplay
+register: hardware::qcom_display::register_qcom_display
 arch: aarch64
 
 source: QcomDisplayCatalog.cpp
@@ -42,12 +44,27 @@ source: QcomDisplayDpTraining.cpp
 source: QcomDisplayDpLink.cpp
 source: QcomDisplayDpAudio.cpp
 source: QcomDisplayDpMst.cpp
+source: QcomDisplayDpMstStreams.cpp
 source: QcomDisplayDpPhy.cpp
 source: QcomDisplayEdpPhy.cpp
 source: QcomDisplayHdmiDdc.cpp
 source: QcomDisplayDpDsc.cpp
 source: QcomDisplayHdmi.cpp
 source: QcomDisplayHdmiHdcp.cpp
+source: QcomDisplayHdmiPhy.cpp
+source: QcomDisplayDpu.cpp
+source: QcomDisplayMdp5.cpp
+source: QcomDisplayMdp4.cpp
+source: QcomDisplayMdp5Scanout.cpp
+source: QcomDisplayMdp4Scanout.cpp
+source: QcomDisplayHdmiConnector.cpp
+source: QcomDisplayModes.cpp
+source: QcomDisplayScanout.cpp
+source: QcomDisplayDpOutput.cpp
+source: QcomDisplayHdmiOutput.cpp
+source: QcomDisplayDevice.cpp
+source: QcomDisplayRegistration.cpp
+source: QcomDisplayMdpInstance.cpp
 
 test: QcomDisplayCatalogTest tests/QcomDisplayCatalogTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayCatalog.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayInterrupts.cpp
 test: QcomDisplayMdssTest tests/QcomDisplayMdssTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayCatalog.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayMdss.cpp
@@ -82,10 +99,23 @@ test: QcomDisplayDpTuTest tests/QcomDisplayDpTuTest.cpp tests/KernelStubs.cpp sr
 test: QcomDisplayDpLinkTest tests/QcomDisplayDpLinkTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpController.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpTraining.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpTu.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpMvid.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpLink.cpp
 test: QcomDisplayDpAudioTest tests/QcomDisplayDpAudioTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpAudio.cpp
 test: QcomDisplayDpMstTest tests/QcomDisplayDpMstTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpMst.cpp
+test: QcomDisplayDpMstStreamsTest tests/QcomDisplayDpMstStreamsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpMst.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpMstStreams.cpp
 test: QcomDisplayDpPhyTest tests/QcomDisplayDpPhyTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpPhy.cpp
 test: QcomDisplayEdpPhyTest tests/QcomDisplayEdpPhyTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpPhy.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayEdpPhy.cpp
 test: QcomDisplayHdmiDdcTest tests/QcomDisplayHdmiDdcTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpPhy.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayHdmiDdc.cpp
 test: QcomDisplayDpDscTest tests/QcomDisplayDpDscTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpDsc.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpAudio.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpTu.cpp
 test: QcomDisplayHdmiTest tests/QcomDisplayHdmiTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayHdmi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
 test: QcomDisplayHdmiHdcpTest tests/QcomDisplayHdmiHdcpTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayHdmiHdcp.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayHdmiDdc.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpPhy.cpp
+test: QcomDisplayHdmiPhyTest tests/QcomDisplayHdmiPhyTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayHdmiPhy.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpPhy.cpp
+test: QcomDisplayDpuTest tests/QcomDisplayDpuTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayCatalog.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayMdss.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayMdssPower.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayTop.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayVbif.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayInterrupts.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpu.cpp
+test: QcomDisplayMdp5Test tests/QcomDisplayMdp5Test.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayMdp5.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayLm.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayTearCheck.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayCatalog.cpp
+test: QcomDisplayMdp4Test tests/QcomDisplayMdp4Test.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayMdp4.cpp
 test: QcomDisplayThreadsTest tests/QcomDisplayThreadsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayCatalog.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayInterrupts.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayCtl.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayCommit.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDsiConfig.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDsiPacket.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDsiHost.cpp -pthread
+test: QcomDisplayMdp5ScanoutTest tests/QcomDisplayMdp5ScanoutTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayMdp5Scanout.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayMdp5.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayLm.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayTearCheck.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayCatalog.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayFormats.cpp
+test: QcomDisplayMdp4ScanoutTest tests/QcomDisplayMdp4ScanoutTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayMdp4Scanout.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayMdp4.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayFormats.cpp
+test: QcomDisplayScanoutTest tests/QcomDisplayScanoutTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayCatalog.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayInterrupts.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayCtl.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayCommit.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayTop.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayVbif.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayResources.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplaySspp.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayLm.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayPingpong.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayIntf.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayFormats.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayPerf.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayScanout.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayScaler.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayCsc.cpp
+test: QcomDisplayModesTest tests/QcomDisplayModesTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayModes.cpp
+test: QcomDisplayDeviceTest tests/QcomDisplayDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/Monitor/Edid.cpp
+test: QcomDisplayHdmiOutputTest tests/QcomDisplayHdmiOutputTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/Monitor/Edid.cpp
+test: QcomDisplayRegistrationTest tests/QcomDisplayRegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/Monitor/Edid.cpp
+test: QcomDisplayMdpBoardTest tests/QcomDisplayMdpBoardTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/Monitor/Edid.cpp

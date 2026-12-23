@@ -534,7 +534,8 @@ PhyKind port_phy_kind(const DisplayInfo& info, uint8_t port) {
   if (info.version == 9) return PhyKind::SkylakeDdi;
   if (info.platform == P::Dg2) return PhyKind::Synopsys;
   if (info.version >= 35) return PhyKind::Lt;   // 12.6.6: the LT PHY on all DDI ports
-  if (info.version >= 14) return port >= kPortTc1 || phy_is_type_c(info, phy) ? PhyKind::C20 : PhyKind::C10;
+  // 12.6.5: Battlemage has C20 PHYs on every port, port A included.
+  if (info.version >= 14) return port >= kPortTc1 || phy_is_type_c(info, phy) || info.platform == P::Battlemage ? PhyKind::C20 : PhyKind::C10;
   if (phy_is_combo(info, phy)) return PhyKind::Combo;
   if (phy_is_type_c(info, phy)) return info.version == 11 ? PhyKind::Mg : PhyKind::Dekel;
   return PhyKind::None;

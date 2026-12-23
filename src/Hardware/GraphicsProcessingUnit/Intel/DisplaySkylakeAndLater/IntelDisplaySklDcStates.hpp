@@ -39,7 +39,7 @@
 
 namespace hardware::intel_display_skl {
 
-enum class DcStatus : uint8_t {
+enum class [[nodiscard]] DcStatus : uint8_t {
   Ok,
   NotSupported,        // the platform's register may not hold that state (15.2 table), or DC3CO below version 35
   DmcNotLoaded,        // DC5/DC6/DC3CO need the DMC program (8.4)

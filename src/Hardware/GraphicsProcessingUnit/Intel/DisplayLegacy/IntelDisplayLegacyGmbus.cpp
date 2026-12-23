@@ -292,4 +292,20 @@ I2cResult IntelDisplayLegacyGmbus::bit_transfer(ArrayView<Message> messages) {
   return result;
 }
 
+I2cResult IntelDisplayLegacyGmbus::read_after_register(uint8_t address, uint8_t reg, ByteView out) {
+  if (!present_) [[unlikely]] return I2cResult::NoPin;
+  if (out.empty() || address > 0x7F) [[unlikely]] return I2cResult::BadMessage;
+  stretched_ = false;
+  I2cResult result = I2cResult::Ok;
+  start();
+  if (!send_byte(static_cast<uint8_t>((address << 1) | 1u)) || !send_byte(reg)) [[unlikely]] {
+    result = stretched_ ? I2cResult::Timeout : I2cResult::NoDevice;
+  } else {
+    for (uint64_t i = 0; i < out.size() && !stretched_; ++i) out[i] = receive_byte(i + 1 < out.size());
+  }
+  stop();
+  if (stretched_) [[unlikely]] result = I2cResult::Timeout;
+  return result;
+}
+
 }  // namespace hardware::intel_display_legacy

@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 #include "DmaArena.hpp"
+#include "FakeNvIsaDecodeCheck.hpp"
 #include "FakeNvIsaIrMachine.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.hpp"
@@ -449,6 +450,15 @@ void compile(Compile& c, const Generation& g, const char* text, gpu::ShaderBacke
   source.stage = stage;
   source.text = StringView(text);
   c.error = backend.compile(source, options, c.binary);
+  // Every compiled program must validate with the table-built decoder (NvIsaDecoder: SM 5.x/6.x and SM 7.0+), which works from the document's
+  // tables and not from the unit's encoders.
+  if (c.error == gpu::ShaderError::None) {
+    ShaderInfo info;
+    if (!unpack_shader_info(ArrayView<const uint32_t>(c.binary.metadata.target, gpu::ShaderMetadata::kTargetWords), &info) ||
+        !nvisa_test::program_validates(g, c.binary.code.view(), info.header_bytes, __LINE__)) {
+      ++g_failed;
+    }
+  }
   if (c.error != gpu::ShaderError::None && c.error != gpu::ShaderError::OutOfMemory)
     printf("  compile: %s (%s, line %u)\n", gpu::shader_error_name(c.error), c.binary.message, c.binary.line);
 }

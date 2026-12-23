@@ -37,8 +37,33 @@ ioctls UPDATE/DESTROY_QUEUE, SET_CU_MASK, GET_QUEUE_WAVE_STATE, ALLOC_QUEUE_GWS)
 Pass 10 added the SMI events of 17.2.7 (`AmdCoreKfdSmi`: every event line, the clients with their masks, who sees what, the
 8192-byte buffers, SMI_EVENTS), PROFILER (`AmdCoreKfdProfiler`: the device lock, the counters, PTL), and the render-node ioctls that
 need no submission path: CTX, SCHED and PROC_OPTIONS (`AmdCoreCtx`) and BO_LIST (`AmdCoreBoList`).
-Still open: the render-node ioctls that need the GEM, CS and fence layers, the dma-buf ioctls, RUNTIME_ENABLE, DBG_TRAP and
-CRIU_OP of 17.2.7, and the ioctl plumbing; the checklist below lists it in bring-up order. **Nothing has run on hardware or in QEMU.** The tests compare the code with models written
+Pass 11 added the GEM layer of 17.1 and 9 (`AmdCoreGem`: buffer objects with their placement in visible/invisible VRAM, GTT, CPU,
+GDS/GWS/OA, doorbells and pinned user memory, the clear and wipe, moves with their data, mmap offsets and the CPU fault path, release
+after the reservation's fences; `AmdCoreGemFile`: handles, the VM mapping tree with MAP/UNMAP/CLEAR/REPLACE and the PTEs it writes,
+and GEM_CREATE, GEM_MMAP, GEM_USERPTR, GEM_VA, GEM_METADATA, GEM_OP, GEM_WAIT_IDLE, GEM_LIST_HANDLES) and the fences and reservations
+it needs (`AmdCoreFence`).
+Pass 12 added command submission from user space (`AmdCoreCs`: CS with its chunks, gangs, dependencies, sync objects, user fence,
+implicit synchronization and the job frames, WAIT_CS, WAIT_FENCES, FENCE_TO_HANDLE) and the kernel-queue VMID manager of 9.8 with the
+VM ioctl (`AmdCoreVmid`).
+Pass 13 added the whole INFO ioctl (`AmdCoreInfo`: every query of Uapi.md, with the device's state behind `IAmdInfoDevice`) and
+UALINK_HANDLE (`AmdCoreUalink`), fence callbacks and a wait for the first of several fences (`AmdCoreFence`), the scheduler's wake-up
+when a dependency fence signals and its release of a freed context's pointer, and CS load balancing with SCHED's move of COMPUTE
+entities to the high-priority pipes.
+Pass 14 added the sync-object and reservation parts of USERQ_SIGNAL and USERQ_WAIT (`AmdCoreUserqSync`): the user-queue fences are
+now `AmdCoreFence`s that carry their fence slot (shared, so a slot is not reused while a fence or a waiting queue still names it) and
+value, published in buffer reservations and sync objects, and WAIT's count and (slot address, value) modes with the slots the waiting
+queue keeps.
+Pass 15 added the debugger interface of 17.2.7 (`AmdCoreKfdDebug`): RUNTIME_ENABLE and all fifteen DBG_TRAP operations, the
+exception records of the process, its GPUs and queues, and the interrupt path to the runtime or the debugger, written against the
+interfaces the GFX family units and the system's ptrace layer will implement.
+Pass 16 added buffer eviction (`AmdCoreGem`): when VRAM or GTT is full, the least recently validated buffers move out (VRAM to GTT,
+else system memory; GTT to system memory; DISCARDABLE buffers lose their memory), after their fences, with their owner file locked
+(try-lock only), its user queues suspended (`AmdCoreUserqManager::suspend/resume`) and its page tables rewritten before any other
+buffer gets the memory; buffers come back when there is room; submissions hold their buffers until their fences are on them; pins;
+the NUM_EVICTIONS, NUM_BYTES_MOVED and NUM_VRAM_CPU_PAGE_FAULTS counters.
+Still open, all outside the unit's reach (see the open gaps): the dma-buf ioctls and CRIU_OP of 17.2.7 (the system's dma-buf layer
+and the GFX family units' queue checkpoints), the ioctl plumbing into the device files, and registration with a device bring-up (the
+GFX family units of wave 2); the checklist below lists it in bring-up order. **Nothing has run on hardware or in QEMU.** The tests compare the code with models written
 from the same document, so they prove agreement with the document, not with silicon.
 
 ## Parts
@@ -71,7 +96,7 @@ from the same document, so they prove agreement with the document, not with sili
 | 7.1 step 13 delayed IB tests, 15.4 step 9 | `AmdCoreIbTests.hpp/.cpp` | AmdCoreIbTestsTest | complete against the host models |
 | 7.2 getting the binary: forced and per-chip files, fixed table, VRAM/system-memory read, RAS hint | `AmdCoreDiscoveryLoad.hpp/.cpp` | AmdCoreDiscoveryLoadTest | complete against the host models |
 | 10.11 user queues: request checks, MQD input, ranges, doorbell table, fences and watchdog | `AmdCoreUserQueue.hpp/.cpp` | AmdCoreUserQueueTest | complete against the host models |
-| 9.10 seq64 area, 10.11 CREATE/FREE sequence, USERQ_SIGNAL fences, USERQ_WAIT pairs, end-of-pipe and watchdog routing, MES adapter | `AmdCoreSeq64.hpp/.cpp`, `AmdCoreUserqManager.hpp/.cpp` | AmdCoreUserqManagerTest | complete against the host models (F11) |
+| 9.10 seq64 area, 10.11 CREATE/FREE sequence, USERQ_SIGNAL fences, USERQ_WAIT pairs, end-of-pipe and watchdog routing, MES adapter, suspend/resume around evictions | `AmdCoreSeq64.hpp/.cpp`, `AmdCoreUserqManager.hpp/.cpp` | AmdCoreUserqManagerTest | complete against the host models (F11) |
 | 9.12 demand paging: soft IH ring, retry-fault filter, steps 1 to 5, SVM restore of one page | `AmdCoreFaultPath.hpp/.cpp` | AmdCoreFaultPathTest | complete against the host models (E14) |
 | 10.6 job scheduler, 15.2 time-out handler | `AmdCoreScheduler.hpp/.cpp`, `AmdCoreJobTimeout` in `AmdCoreRecovery.hpp/.cpp` | AmdCoreSchedulerTest | complete against the host models (F6) |
 | Uapi.md, Kfd.md: constants, enumerations, ioctl codes, every argument structure | `AmdCoreUapiTables.hpp` (generated by `generate_uapi.py`) | AmdCoreUapiTest | complete against the host models |
@@ -81,11 +106,19 @@ from the same document, so they prove agreement with the document, not with sili
 | 17.2.2 topology: every sysfs file's text, added capability bits and I/O-link flags, node name, node list with gpu_id and generation_id | `AmdCoreKfdTopology.hpp/.cpp` | AmdCoreKfdTopologyTest | complete against the host models (J5 part) |
 | 17.2.7 SMI_EVENTS: event lines (KFD_EVENT_FMT_*), clients, masks, visibility, buffers | `AmdCoreKfdSmi.hpp/.cpp` | AmdCoreKfdSmiTest | complete against the host models (J5 part) |
 | 17.2.7 PROFILER: VERSION, PMC lock and counters, PTL_CONTROL, process end | `AmdCoreKfdProfiler.hpp/.cpp` | AmdCoreKfdProfilerTest | complete against the host models (J5 part) |
+| 17.2.7 debugger: RUNTIME_ENABLE, DBG_TRAP (15 operations), exception records, watch points per GPU, interrupt path | `AmdCoreKfdDebug.hpp/.cpp` | AmdCoreKfdDebugTest | complete against the host models (J5 part); the platform (`IKfdDebugPlatform`), user memory, files and ptrace targets are interfaces nothing implements yet |
 | 17.1 CTX (alloc, free, QUERY_STATE/2, stable power state), SCHED, PROC_OPTIONS | `AmdCoreCtx.hpp/.cpp` | AmdCoreCtxTest | complete against the host models (J4 part) |
 | 17.1 BO_LIST (create, update, destroy, order, GDS/GWS/OA) | `AmdCoreBoList.hpp/.cpp` | AmdCoreBoListTest | complete against the host models (J4 part) |
-| upper interface: render node and `/dev/kfd` ioctls | `AmdCoreUapi`, `AmdCoreKfd*`, `AmdCoreCtx`, `AmdCoreBoList`, `AmdCoreUserqManager`, `AmdCoreSvm` | the tests above | partial: GEM, CS, WAIT_*, INFO (other than READ_MMR_REG), VM, dma-buf, RUNTIME_ENABLE, DBG_TRAP, CRIU_OP open (J4, J5); no device-file hookup (J3) |
+| 17.1 GEM_CREATE, GEM_MMAP, GEM_USERPTR, GEM_VA, GEM_METADATA, GEM_OP, GEM_WAIT_IDLE, GEM_LIST_HANDLES; 9.1/9.4/9.5/9.10 placement, mappings and PTEs | `AmdCoreGem.hpp/.cpp`, `AmdCoreGemFile.cpp`, `AmdCoreFence.hpp/.cpp` | AmdCoreGemTest | complete against the host models (J4 part), with eviction, pins and submission holds (pass 16); no dma-buf import (open gap R7) |
+| 17.1 CS, WAIT_CS, WAIT_FENCES, FENCE_TO_HANDLE; 10.4 job frames | `AmdCoreCs.hpp/.cpp` | AmdCoreCsTest | complete against the host models (J4 part); sync objects through `IAmdSyncObjects` (R6) |
+| 9.8 kernel-queue VMID manager, 17.1 VM (RESERVE/UNRESERVE_VMID) | `AmdCoreVmid.hpp/.cpp` | AmdCoreVmidTest | complete against the host models |
+| 17.1 INFO: every query (ACCEL_WORKING to UQ_FW_AREAS), DEV_INFO's derived fields, the copy rules | `AmdCoreInfo.hpp/.cpp` | AmdCoreInfoTest | complete against the host models (J4 part); the device's state through `IAmdInfoDevice` (K2) |
+| 17.1 UALINK_HANDLE | `AmdCoreUalink.hpp/.cpp` | AmdCoreUalinkTest | the ioctl complete; the UALink fabric manager is an open gap |
+| 10.11/17.1 USERQ_SIGNAL and USERQ_WAIT: sync objects, buffer reservations, count mode, (slot address, value) pairs, held slots | `AmdCoreUserqSync.hpp/.cpp`, the user-queue fences in `AmdCoreUserqManager` and `AmdCoreFence` | AmdCoreUserqSyncTest, AmdCoreUserqManagerTest | complete against the host models (J4 part); sync objects through `IAmdSyncObjects` (R6) |
+| fences: callbacks, wait for all, wait for the first | `AmdCoreFence.hpp/.cpp` | AmdCoreFenceTest (and the GEM, CS, VMID tests) | complete against the host models |
+| upper interface: render node and `/dev/kfd` ioctls | `AmdCoreUapi`, `AmdCoreKfd*`, `AmdCoreCtx`, `AmdCoreBoList`, `AmdCoreGem`, `AmdCoreCs`, `AmdCoreInfo`, `AmdCoreUalink`, `AmdCoreUserqManager`, `AmdCoreUserqSync`, `AmdCoreSvm` | the tests above | complete inside the unit; dma-buf and CRIU_OP (J5, R7 and the GFX family units) and the device-file hookup (J3) are open gaps outside it |
 | registration | none (`Driver.unit` has no register function) | - | open: no device bring-up to register (K2) |
-| test models | `tests/FakeAmdCoreDiscovery.hpp` (discovery binaries), `tests/FakeAmdCoreDevice.hpp` (register BAR with PCIE/SMN and MM_INDEX/VRAM), `tests/FakeAmdCoreCp.hpp` (a PM4/SDMA engine that runs rings and IBs against a GPU address map), `tests/FakeAmdCoreMes.hpp` (a MES that runs frames from a ring, with api_status offsets typed by hand from Mes.md) | - | - |
+| test models | `tests/FakeAmdCoreDiscovery.hpp` (discovery binaries), `tests/FakeAmdCoreDevice.hpp` (register BAR with PCIE/SMN and MM_INDEX/VRAM), `tests/FakeAmdCoreCp.hpp` (a PM4/SDMA engine that runs rings and IBs against a GPU address map), `tests/FakeAmdCoreMes.hpp` (a MES that runs frames from a ring, with api_status offsets typed by hand from Mes.md), `tests/FakeAmdCoreGem.hpp` (VRAM with a copy engine, a process's user memory and pinnable pages, sync objects) | - | - |
 
 ## Checklist
 
@@ -194,7 +227,8 @@ Bring-up order of section 18. `[x]` done and tested on the host, `[ ]` open, `[g
       and shared engines, the ring flush (PM4 with PFP_SYNC_ME and the PASID LUT write, SDMA with the invalidation packet), the PASID
       flush (INVALIDATE_TLBS through the KIQ) and the KIQ write-then-wait. Pass 5: the MES write-then-wait (MISC WAIT_REG_MEM with
       the request and ACK registers) and the MES INV_TLBS (MES 12; MES 11 has none and returns unsupported).
-- [x] E10 VMIDs (9.8): partition, first KFD VMID, MMHUB pool.
+- [x] E10 VMIDs (9.8): partition, first KFD VMID, MMHUB pool; the kernel-queue VMID manager (`AmdCoreVmidManager`, pass 12: LRU,
+      idle and busy VMIDs, per-ring fairness, reuse and flush rules, the reserved VMID, the flush plan; AmdCoreVmidTest).
 - [x] E11 Fault decode (9.9): the hub fault status decode and clear (dummy read on GFXHUB), GFXHUB 3.0 client names, client ID
       tables, the IV payload (address, access bits, retry flag or GC 12.1 source, CAM index) and the retry-fault filter (256 entries,
       5000 ticks, across the timestamp wrap).
@@ -261,7 +295,8 @@ Bring-up order of section 18. `[x]` done and tested on the host, `[ ]` open, `[g
       returned and a reset requested), the kernel fences of USERQ_SIGNAL (the write pointer read from user memory), the
       (slot address, value) pair of USERQ_WAIT, the end-of-pipe interrupt and reset interrupt routed by doorbell, the watchdog listing
       hung queues, and `AmdCoreMesUserq` (ADD/REMOVE through `AmdCoreMes`, MES status as errno) against `FakeAmdCoreMes`. The ioctl
-      argument handling of USERQ_SIGNAL/WAIT (sync-object handles, buffer reservations, the 64-bit point arrays) is part of J4.
+      argument handling of USERQ_SIGNAL/WAIT (sync-object handles, buffer reservations, the 64-bit point arrays) is J4's (pass 14,
+      `AmdCoreUserqSync`).
 - [x] F12 Doorbell layout (4.4): fixed assignments of the legacy, Vega 10, Vega 20, Navi 10, layout-1 and SOC v1.0 tables, slot and byte
       offsets, SDMA per-engine values, kernel area with the MES page, IH doorbells of 14.3.
 
@@ -316,7 +351,7 @@ Bring-up order of section 18. `[x]` done and tested on the host, `[ ]` open, `[g
 - [ ] J3 The ioctl plumbing into the system's device-file layer: `/dev/kfd` (minor 0, ENODEV for others, EPERM for 32-bit callers,
       one process per thread group, EBADF from another one) and the render node, through the plans of J1/J2. Needs the device-file
       layer: an integration request once a device bring-up (K2) exists.
-- [ ] J4 The render-node ioctls (17.1). Done (pass 10): CTX in `AmdCoreCtxManager` (garbage priorities as NORMAL, flags EINVAL on
+- [x] J4 The render-node ioctls (17.1). Done (pass 10): CTX in `AmdCoreCtxManager` (garbage priorities as NORMAL, flags EINVAL on
       every op but SET_STABLE_PSTATE, EACCES above NORMAL without CAP_SYS_NICE or the DRM master, the lowest free ID from 1 with
       out.alloc.ctx_id written also on failure, FREE tearing the context's scheduler entities down first, QUERY_STATE's NO/UNKNOWN reset
       since the last query, QUERY_STATE2's RESET, VRAMLOST (the VM generation: VRAM-lost counter << 32 plus the page-table generation),
@@ -329,14 +364,120 @@ Bring-up order of section 18. `[x]` done and tested on the host, `[ ]` open, `[g
       buffers last given first, GDS/GWS/OA and the total size, CREATE with the lowest free handle, UPDATE with ENOENT and the old list
       alive while a submission holds it, DESTROY of unknown handles, the cleared argument; tested with out of memory at every
       allocation, bit flips of the entries and from 4 threads).
-      Open: GEM_CREATE/MMAP/USERPTR/VA/METADATA/OP/WAIT_IDLE/LIST_HANDLES (they need the GEM object and TTM-like placement layer of the
-      memory manager, which does not exist for this unit), CS (chunks, gang submit, IBs inside VM mappings and below the ring's IB
-      limit, IB flags: it needs GEM_VA's mapping tree and the sync-object layer), WAIT_CS/WAIT_FENCES/FENCE_TO_HANDLE (sync objects and
-      sync files), the INFO queries other than READ_MMR_REG (they read the GEM and firmware state of the device bring-up, K2), VM
-      (RESERVE/UNRESERVE_VMID: needs the kernel-queue VMID manager that CS grabs VMIDs from), the sync-object and reservation parts of
-      USERQ_SIGNAL/WAIT, and UALINK_HANDLE. F6 and F11 are done: CS jobs go to `AmdCoreScheduler::push`, its contexts come from
-      `AmdCoreCtxManager::sched_context`, its buffers from `AmdCoreBoListManager::get`, USERQ goes to `AmdCoreUserqManager::ioctl`.
-- [ ] J5 The rest of 17.2. Done (pass 8): SVM (17.2.6) in `AmdCoreSvmRanges`: the ioctl's argument checks (page-aligned non-zero
+      Done (pass 11): GEM in `AmdCoreGemDevice`/`AmdCoreGemFile` (`AmdCoreGem.hpp`): GEM_CREATE (settable flags, the domain mask
+      without MMIO_REMAP, one special domain alone, ENCRYPTED only with TMZ, VRAM_CLEARED always, GDS/GWS/OA with NO_CPU_ACCESS and
+      never VM_ALWAYS_VALID, sizes in pages or in units << 12, the size limit against GTT or VRAM, GTT allowed for non-discardable
+      VRAM-only buffers, WIPE_ON_RELEASE, USWC dropped where unsupported, CPU_ACCESS_REQUIRED as a hint dropped after placement, the
+      retry without CPU_ACCESS_REQUIRED and then in VRAM | GTT, the cleared argument); placement in visible VRAM for CPU-accessible
+      buffers and above it for NO_CPU_ACCESS ones, GTT and CPU in 2 MiB DMA blocks, GDS/GWS/OA at validation, doorbells; GEM_MMAP
+      (EPERM for user memory and NO_CPU_ACCESS) with the offset space from 4 GiB, `mmap`/`cpu_fault` with the move out of invisible
+      VRAM (to visible VRAM, else GTT) and its data; GEM_USERPTR (EINVAL, EFAULT, EINVAL, EACCES in the reference's order; GTT only;
+      VALIDATE pins at once, otherwise at the first commit; ANONONLY; read-only PTEs; unpinned, dirty for writable memory, on release);
+      GEM_VA (reserved bottom, VA hole and fold, the reserved top, the flag rules with PRT, op range, DELAY_UPDATE with an output
+      sync object, the input sync objects waited for, the output point signalled; MAP with overlap refusal, UNMAP by exact start and
+      buffer, CLEAR and REPLACE splitting neighbours with the offset carried; the PTEs per generation through `user_pte_flags`:
+      READ/WRITE/EXECUTE, MTYPE with NC for types a generation lacks, COHERENT/UNCACHED as UC, NOALLOC dropped where refused, the
+      GC 9.4.x locality resolver, PRT entries, TMZ, GC 12 DCC, SYSTEM/SNOOPED for system memory and USWC; freed ranges cleared at the
+      next update; failed writes left pending for the next commit); GEM_METADATA (256 bytes, the CZ tile-split rule, size 0 clears,
+      other ops do nothing); GEM_OP (padding, GET_GEM_CREATE_INFO, SET_PLACEMENT with the move at the next validation, GET_MAPPING_INFO
+      written-then-pending with the count, INT_MAX room limit and EFAULT); GEM_WAIT_IDLE (absolute time-out, INT64_MAX and beyond as no
+      limit, READ usage, status 1 when busy); GEM_LIST_HANDLES (count only when the room is short); the file is the `IAmdBoFile` of
+      BO_LIST. Tested with every flag bit and domain mix, PTEs read back from the page tables of GC 9.4, 10.1, 10.3, 11 and 12,
+      out of memory at every allocation, 3000 bit-flipped GEM_VA calls against the tree's invariants, and 4 threads on two files.
+      Done (pass 12): CS in `AmdCoreCsFile` (`AmdCoreCs.hpp`): RAS fatal (EHWPOISON) and a stopped device (EBUSY) first, flags,
+      runtime wake, the context, the chunk array and every chunk header and data copy (EFAULT kept in the reference's order behind
+      earlier chunks' EINVAL), sizes against INT_MAX, IB chunks (IP type, instance 0, the entity slots per IP: GFX 1, COMPUTE 4, DMA 2,
+      others 1; the IP's rings at the context's hardware priority, least-busy ring), gangs of at most 4 entities with the leader last and
+      no gangs under SR-IOV, IB counts per IP (192/125/16/49), the user fence (one 4 KiB GTT buffer, offset room for 8 bytes, no user
+      memory, its GART address), BO_HANDLES or a list handle (not both), dependencies (finished and scheduled; ~0, 0 and old numbers,
+      EINVAL for a number not handed out), sync objects in and out (binary and timeline; out objects must exist; one output kind),
+      the GFX shadow chunk (flags, addresses), pass 2 (CE refused unless allowed, one preemptible IB per CE/DE on GFX, the IB packet
+      limit 0xFFFFF dwords for GFX/COMPUTE/DMA/VPE else 0x7FFFF0, rings closed to user submission, rings without user fences, the
+      preamble with PRESENT_FIRST once per context), the context's VM generation (ECANCELED), the list's buffers validated with
+      GDS/GWS/OA partitions, each IB inside one buffer mapping of the VM (17.1), a reserved VMID refused in a gang without concurrent
+      flushes, implicit synchronization (other owners' fences, kernel fences only for EXPLICIT_SYNC buffers), the 32-fence window
+      per entity (waiting for the 32nd older one), the sequence number, the leader writing and the members reading the reservations,
+      the output sync objects; an entity whose last job failed refuses more work with its error; freed contexts. Jobs go to
+      `AmdCoreScheduler::push` (dependencies as fences, `SchedDependency::fence`) and are held in `AmdCoreCsJobs` (a `Hive`), whose
+      `prepare` grabs the VMID and builds the frame of 10.4 (`AmdCsEmission`: VMID, flush plan, PASID, pipeline and memory sync,
+      GDS reset, preamble, shadow, IBs with their options, the user fence) for the ring. WAIT_CS (instance and ring rules, ~0 as the
+      newest, out-of-window numbers as done, absolute time-out, status 1 while busy, the job's error), WAIT_FENCES (all and any,
+      first_signaled, EFAULT), FENCE_TO_HANDLE (what 0/1/2 through the platform's export, EINVAL otherwise). The kernel-queue VMID
+      manager (9.8, `AmdCoreVmidManager`) and VM (RESERVE/UNRESERVE_VMID with ENOENT for another VM, flags EINVAL) are in
+      `AmdCoreVmid`. Tested with real schedulers, GEM file, BO lists and contexts behind a ring model, every error path, out of memory
+      at every allocation, 1500 bit-flipped submissions and 4 threads submitting while another completes.
+      Done (pass 13): INFO in `amd_info_ioctl` (`AmdCoreInfo.hpp`): return_size or return_pointer 0 EINVAL first, the answer built
+      whole and min(return_size, its size) copied (EFAULT), unknown queries EINVAL; ACCEL_WORKING; CRTC_FROM_ID (EINVAL for an unknown
+      object); HW_IP_INFO (instance, the IP type to block mapping with JPEG falling back to VCN, zeros for an absent or invalid block,
+      block and discovery versions (0 before Vega 10), available_rings capped at the entity slots, user-queue slots, IB alignments per
+      type); HW_IP_COUNT (block valid, the per-block counts, a compute partition's instance masks with its error and EINVAL for the
+      other blocks); TIMESTAMP; FW_VERSION (ip_instance, every firmware type, MEC 0/1, SDMA below the instances, the six TA indices, the
+      MES version word split, the types without a feature version); the counters and usages; GDS_CONFIG; VRAM_GTT and MEMORY (pinned
+      memory, the 8 MiB the VMs reserve, 3/4 max_allocation, saturating instead of wrapping); READ_MMR_REG with runtime PM, the reset
+      domain and GFXOFF bracket; DEV_INFO (clocks from DPM or the defaults in kHz, RB pipes, ids_flags with gang submit off under
+      SR-IOV and passthrough over VF, the VA layout with the reserved bottom and top, the 40-bit cap for VCE firmware before 53.45, the
+      48- and 57-bit holes, alignment and GART page from the CPU page, fragment size, the CU bitmaps, tile steering from Navi, PCIe
+      generation and lanes from the CAIL masks, cache sizes, shadow sizes only while CP GFX shadowing is on, the user-queue IP mask);
+      VCE_CLOCK_TABLE; VBIOS SIZE/IMAGE/INFO; NUM_HANDLES (ENODATA from Polaris 10); SENSOR (ENOENT without DPM, every sensor's unit,
+      the average-power fallback); VRAM_LOST_COUNTER; RAS_ENABLED_FEATURES; VIDEO_CAPS; MAX_IBS; GPUVM_FAULT; UQ_FW_AREAS (EOPNOTSUPP,
+      and the reference's unreported copy failure). `cs_entities_per_ip`/`cs_max_ibs` moved to `AmdCoreUapi` for it. UALINK_HANDLE in
+      `amd_ualink_handle_ioctl` (`AmdCoreUalink.hpp`): EOPNOTSUPP without an active UALink accelerator, the inputs latched before the
+      aliased outputs are written, EXPORT and IMPORT through `IAmdUalinkManager`, nothing written on an error, EINVAL for other
+      operations. Tested with every query against a device model, truncated answers, every bit of each query's request flipped and
+      20000 random requests (PM and register brackets always balanced).
+      Done (pass 13), from the review items: `AmdCoreFence` callbacks (`AmdFenceCallback`: run once under the fence's lock, removal
+      waits for a running one) and `amd_wait_any`, which WAIT_FENCES now uses instead of 1 ms slices; the scheduler registers a callback
+      on the first unsignalled dependency fence of each queue head and tells its owner through `ISchedulerWake` (the callback leaves
+      with the job: finished, killed or destroyed); `destroy_entity` lets go of the context (keeping only its guilt for a resubmission),
+      so a context freed with jobs in flight is never read again (the time-out handler gets null); CS load balancing: an idle entity
+      moves to the least busy ring of its level at its next IB chunk (not for UVD, UVD_ENC, VCN_DEC, VCN_ENC), and a COMPUTE entity's
+      level follows SCHED's override (moved at its next idle submission). Tested with threads signalling while a scheduler thread runs
+      on wake-ups, freed contexts under ASan, and TSan.
+      Done (pass 14): USERQ_SIGNAL and USERQ_WAIT in `AmdCoreUserqSync` (`AmdCoreUserqSync.hpp`). The user-queue kernel fences are
+      `AmdCoreFence`s carrying their slot (`AmdUserqFenceSlot`: a fence context per queue and the slot's VA, shared by the queue, its
+      fences and the queues told to poll it; the seq64 slot returns to the area with the last reference) and value (the write pointer);
+      a freed queue fails its pending fences with ECANCELED. SIGNAL: ENOTSUPP (524) without user queues, at most 65536 read and 65536
+      write buffer handles (EINVAL) before any copy, the sync-object handles and (only when the pointer is not 0) points copied
+      (EFAULT; a count of 0 never copies), every sync object must exist (ENOENT, also without a sync-object layer), the read then the
+      write buffers copied and looked up (EFAULT, ENOENT), the queue (ENOENT), its write pointer read through the buffer the VM maps
+      there (`IUserqPlatform::read_wptr`: EINVAL with nothing mapped), the fence added to the read buffers as READ and to the write
+      buffers as WRITE (kernel-owned, so CS's implicit synchronization waits for it even with EXPLICIT_SYNC), and each sync object
+      given a timeline point (point not 0) or a new fence. WAIT: the same count and handle rules, the sync-object, timeline-handle and
+      timeline-point arrays copied, the buffers looked up; num_fences 0 counts one per timeline point and per sync object (each waited
+      for until it has a fence: `IAmdSyncObjects::find_fence_for_submit`, ETIME after 5 s, ERESTARTSYS) plus the unsignalled fences a
+      read of the read buffers and a write of the write buffers wait for, capped at 65535, without looking at the waiting queue;
+      otherwise the fences gathered in that order into room for num_fences (later ones waited for at once), the user-queue fences cut
+      to the newest of each queue and ordered by queue (dma_fence_dedup_array's order), the waiting queue looked up (EINVAL) before any
+      wait, every other fence waited for interruptibly (`IAmdUserqSyncPlatform::wait_interruptible`), the pairs written with
+      num_fences set to their count (EFAULT when the copy fails, nothing copied for 0), and the slots kept by the waiting queue until a
+      later fence of its own has signalled or it is freed (`AmdCoreUserqManager::hold`). Tested against real user queues, a real GEM
+      file and a timeline sync-object model: every errno in order, the reservations and sync objects after SIGNAL, both WAIT modes
+      with dedup, order, room overflow, interruption and the 65535 cap (65536 handles each way), the held slots and the slot not
+      reused while held, 3000 bit-flipped arguments, and two signalling, two waiting and one completing thread.
+      Done (pass 16): eviction (`AmdCoreGemDevice::evict_one`, TTM's role in the reference): a placement in VRAM or GTT that finds no
+      room evicts the least recently validated buffer of that pool (LRU stamps set at creation, validation and pinning; for
+      CPU_ACCESS_REQUIRED and a CPU fault, only buffers in visible VRAM) and tries again, for the preferred domains first and then
+      the allowed ones, as amdgpu_bo_create/amdgpu_cs_bo_validate do; VRAM goes to GTT, else system memory, GTT to system memory
+      (no longer counted against the GTT size: `cpu_used()`), a DISCARDABLE buffer leaving VRAM is wiped and loses its memory (placed
+      again, cleared, at its next validation). Never evicted: pinned buffers (`AmdCoreGemFile::pin/unpin`, nesting, into the first
+      pin's domain; EPERM for user memory, EINVAL for no domain), buffers a submission holds from their validation until its fences
+      are on them (CS holds every list buffer and the user fence, also released on failure), user memory, VM_ALWAYS_VALID buffers,
+      and the buffer being placed. The victim's owner file is try-locked under the device's lock (an evictor never waits for another
+      file, so two evicting files cannot deadlock; a file going away detaches first), a reference is taken from the file's handles,
+      mappings or held buffers, the file's render-node user queues are suspended (`IAmdGemFilePlatform::suspend_user_queues`, backed
+      by `AmdCoreUserqManager::suspend/resume`: MES REMOVE_QUEUE of every mapped queue and ADD_QUEUE of the same request afterwards,
+      nesting, queues created meanwhile added only at the resume, failures undone with a reset request; a file whose queues cannot
+      stop keeps its buffer and another victim is chosen), the move waits for the victim's fences, copies its data and takes its CPU
+      mappings down, and the file's page tables are rewritten (or cleared) and its TLB flushed before the file is let go. An evicted
+      buffer goes back to its preferred domain at its next validation when there is room, without evicting for it. A pinned buffer
+      in invisible VRAM refuses a CPU fault (EFAULT, SIGBUS for the process). Counters for INFO: evictions, bytes moved, CPU faults
+      that moved a buffer out of invisible VRAM. Tested: LRU order, the data and PTEs after eviction and return, no return without
+      room, holds, pins and their errors, the wait for a running fence, the visible-only eviction of a CPU fault, discard and
+      re-clear, GTT to system memory and back, another file's buffer with its page tables, a file whose lock is held (not waited
+      for) or whose queues cannot stop, a closed file, suspend/resume of user queues with every failure, CS releasing its holds on
+      success and failure, and four threads on two files over-committing VRAM (ASan/UBSan and TSan clean).
+      USERQ goes to `AmdCoreUserqManager::ioctl`.
+- [x] J5 The rest of 17.2. Done (pass 8): SVM (17.2.6) in `AmdCoreSvmRanges`: the ioctl's argument checks (page-aligned non-zero
       start and size, the attributes inside the copied buffer, the op), SET_ATTR (attribute checks first with EINVAL, the CPU range
       with EFAULT, ranges split at both ends and gaps filled with default ranges, every attribute in order, PREFETCH_LOC migrating at
       once, mapping up front without XNACK or with GPU_ALWAYS_MAPPED, lost access unmapped, the list never left half changed on
@@ -378,10 +519,37 @@ Bring-up order of section 18. `[x]` done and tested on the host, `[ ]` open, `[g
       unlock, `perfcount_forced()` for new MQDs; PTL_CONTROL: EOPNOTSUPP without PTL, one request per process and GPU, the PSP called
       on the first request and the last release, a failed disable undone, a failed re-enable kept for a live process and given up by an
       ending one; the end of the holder; ENOMEM; four processes racing).
-      Open: the dma-buf ioctls (GET_DMABUF_INFO, IMPORT_DMABUF, EXPORT_DMABUF: they need the system's dma-buf and file-descriptor
-      layer), RUNTIME_ENABLE and DBG_TRAP (they need ptrace attachment, the trap handler's TMA and the queue suspend/resume of the HWS,
-      which belongs with the GFX family units' process queue manager), and CRIU_OP (it checkpoints the HWS queues and MQDs of the same
-      layer and needs the GEM and dma-buf layers).
+      Done (pass 15) in `AmdCoreKfdDebug`: RUNTIME_ENABLE (EINVAL for a short argument, EBUSY when enabled, the MES SET_SHADER_DEBUGGER
+      with the SQ trap off on GC 11.0.0-11.0.3 before EEXIST for a process with queues, TTMP setup on per-VMID GPUs, the restore of the
+      trap registers with GFXOFF held off on GC 10.1.1/10.1.10, activation of a waiting debug session, EC_PROCESS_RUNTIME raised and
+      the call waiting with the process lock released until the debugger answers, EINTR with the retry that only waits again;
+      disable: the session deactivated, the per-VMID trap disabled and the run list refreshed, the error of the last refresh
+      returned); DBG_TRAP (the reference's check order: non-primary EOPNOTSUPP, NO_HWS EINVAL, ESRCH, the target created only by ENABLE
+      of a ptrace child, target non-primary EOPNOTSUPP, EPERM unless the caller traces the lead thread or is the session's debugger,
+      EINVAL with no session, EPERM for the runtime operations without an enabled runtime, ENODEV for a watch GPU not of the process,
+      the target reference given back on every path) and every operation: ENABLE (EALREADY with the runtime size, ENODEV before GC 9,
+      EBUSY for GWS on GPUs without the support, EBADF, the runtime information copied in at most the caller's room with EFAULT undoing
+      everything, the previous debugger kept on failure, immediate or deferred activation: per-VMID trap with TMA flag, debug VMID
+      reservation, trap registers, the CWSR workaround on every queue of GC 11.0.0-11.0.3, the MES; ENABLED_BUSY/ENABLED_ERROR with
+      the GPUs done unwound), DISABLE (watch points, launch mode, the suspended queues resumed, statuses cleaned, interrupts drained,
+      the file and session released), SEND_RUNTIME_EVENT (EC_PROCESS_RUNTIME releasing the runtime, queue codes to the context save
+      area's error word and event, the saved VM fault data evicted and signalled, ENODEV), SET_EXCEPTIONS_ENABLED (wake-up for pending
+      subscribed events), SET_WAVE_LAUNCH_OVERRIDE (EINVAL, EACCES with the supported mask, per-GPU writes and run list),
+      SET_WAVE_LAUNCH_MODE, SUSPEND/RESUME_QUEUES (1024 IDs, INVALID and ERROR bits, cleared exceptions, HWS run list with the grace
+      period and HDP flush, MES removal with the fence, the wave-state copy of every compute queue, EBUSY for queues being destroyed,
+      resume of all without an array), SET/CLEAR_NODE_ADDRESS_WATCH (four watch points shared by the processes of a GPU, ENOMEM with
+      ID 0xFFFFFFFF, EINVAL for one not owned, HWS unmap around the writes per XCC, MES), SET_FLAGS (EACCES for unsupported precise
+      flags with the old flags returned, rewind on a failed refresh), QUERY_DEBUG_EVENT (newest queue first, then devices, then the
+      process; EAGAIN), QUERY_EXCEPTION_INFO (fault data or runtime information, the full size returned, ENODATA, EINVAL, EFAULT),
+      GET_QUEUE_SNAPSHOT and GET_DEVICE_SNAPSHOT (entry-size cut, the total count, clearing, EINVAL, EFAULT). The interrupt path
+      (`raise_from_interrupt`) records for the debugger or, with no debugger and an enabled runtime, writes the save area's error word
+      and sets its event, or evicts the process and signals a VM fault. Tested against a recording platform model: every errno in order,
+      the activation failures and their unwind, the runtime wait released from another thread, the suspend/resume bits, watch-point
+      sharing between two processes, both snapshots, allocation failure, 4000 bit-flipped requests, and two interrupt threads with a
+      queue thread against the debugger's ioctls (ASan/UBSan and TSan clean).
+      Open gaps (outside the unit, see the table): the dma-buf ioctls (GET_DMABUF_INFO, IMPORT_DMABUF, EXPORT_DMABUF: they need the
+      system's dma-buf and file-descriptor layer, R7), and CRIU_OP (it checkpoints the HWS queues and MQDs of the GFX family units and
+      needs the dma-buf layer for the buffers).
 
 ### K. Plumbing
 
@@ -403,10 +571,21 @@ Nothing in this unit has run on an AMD GPU or under QEMU (QEMU has no amdgpu mod
 | Gap | Cause |
 |---|---|
 | J3: `/dev/kfd` and the render node are not hooked into the system's device-file layer (minor 0, ENODEV, EPERM for 32-bit callers, one process per thread group, EBADF from another process); the plans of J1/J2 are ready for it | Needs the device-file layer and a device bring-up (K2) outside the unit; integration requests R3 and R4 cover the sysfs and SMI files |
-| J4: GEM_CREATE, GEM_MMAP, GEM_USERPTR, GEM_VA, GEM_METADATA, GEM_OP, GEM_WAIT_IDLE, GEM_LIST_HANDLES are not implemented | No GEM buffer-object and placement (VRAM/GTT/domains, eviction, mmap offsets) layer exists; it is implementable inside the unit over `DmaMemory` and `PageTableBuilder` and is the next piece of work |
-| J4: CS (chunks, gang submit, IBs inside VM mappings, IB flags), WAIT_CS, WAIT_FENCES, FENCE_TO_HANDLE, VM RESERVE/UNRESERVE_VMID, UALINK_HANDLE, the sync-object and reservation parts of USERQ_SIGNAL/WAIT | Need GEM_VA's mapping tree (above), a kernel-queue VMID manager and the system's sync-object/sync-file layer (the last is outside the unit) |
-| J4: the INFO queries other than READ_MMR_REG | Read device, firmware and GEM state that only the device bring-up (K2) and GEM provide |
-| J5: GET_DMABUF_INFO, IMPORT_DMABUF, EXPORT_DMABUF, RUNTIME_ENABLE, DBG_TRAP, CRIU_OP | Need the system's dma-buf/file-descriptor layer, ptrace attachment, and the HWS queue suspend/resume and MQD checkpoints of the GFX family units (wave 2) |
+| J4 GEM: buffers are never imported, so LIST_HANDLES's IS_IMPORT is always 0 and SET_PLACEMENT's "imported VRAM" refusal cannot happen; GEM_VA's input and output sync objects work only through `IAmdSyncObjects` (ENOENT for every handle without it) | Needs the system's dma-buf/file-descriptor layer (R7) and sync-object layer (R6), both outside the unit |
+| J4 GEM: user memory is pinned at validation instead of being tracked by an MMU notifier (HMM), so the process's later changes to those pages are not followed; eviction answers only the unit's own allocations (the system memory manager cannot yet ask the GPU to give memory back) | The notifier needs the system's address-space change hooks, and a shrinker the system memory manager's reclaim hook (both outside the unit) |
+| Eviction (pass 16), readings where the document is silent (it leaves memory management to the reference's TTM): LRU by last validation; VRAM-only buffers whose create fell back to GTT are not "evicted"; an evicted buffer returns only when there is room (the reference may evict others for it, throttled by a bytes-moved budget); VM_ALWAYS_VALID buffers are never evicted (the reference evicts them after the whole VM's fences); KFD memory is not in this pool (`IKfdProcessPlatform`), so KFD eviction fences and the restore worker are not needed here; a user queue is re-added with its first ADD_QUEUE request (skip_process_ctx_clear as given then) | The document gives no memory-manager rules; to confirm against real programs |
+| J4 GEM: GEM_MMAP's offsets are not yet served by the render node's `mmap` (`AmdCoreGemFile::mmap`/`cpu_fault` are ready for it) | Needs the device-file layer (J3, R8) |
+| J4 USERQ_SIGNAL/WAIT: sync objects work only through `IAmdSyncObjects` (ENOENT for every handle without it); a sync object holds single fences, so a timeline point is not unwrapped into the fences of a chain or array | Needs the system's sync-object layer (R6), which also owns fence containers |
+| USERQ_SIGNAL/WAIT (pass 14), facts taken from the reference driver where the document gives only the ioctls' purpose: the check order and errnos (ENOTSUPP 524, the 65536-handle limits, EFAULT/ENOENT order, EINVAL for an unmapped write pointer, EINVAL for an unknown waiting queue checked after the gathering), the READ/WRITE usages, WAIT_FOR_SUBMIT's 5 s, the 65535 cap, waiting for fences beyond the room, the newest-per-queue order, the waiting queue keeping the slots until its next fence. Readings of the unit: the count includes only unsignalled buffer fences (the reservations drop signalled ones; the reference counts what is still listed), an out-of-memory while publishing SIGNAL's fence leaves it in the buffers already given it (the reference reserves the slots first), and signalled fences are not waited for again | Facts the document leaves open (to confirm against real programs: Mesa's user-queue path) |
+| J4 CS: sync-object chunks and FENCE_TO_HANDLE's handles and sync files go through `IAmdSyncObjects` and `IAmdCsFilePlatform::export_fence`; without R6 every sync-object handle is ENOENT (input) or EINVAL (output) | Needs the system's sync-object/sync-file layer (R6) |
+| J4 CS: the jobs of a gang are not forced to start together (no gang switch on the hardware); user memory is pinned at validation, so the reference's EAGAIN restart after an MMU-notifier invalidation does not happen | The gang switch needs the GFX family units' ring code (wave 2); the notifier needs the system's address-space change hooks (outside the unit). (Load balancing, SCHED's COMPUTE move and the multi-fence wait were done in pass 13.) |
+| Scheduler: a dependency on a `driver::FenceTimeline` (rather than an `AmdCoreFence`) has no wake-up callback and is seen at the scheduler's next `run()` (its own completions, a push, the poll) | `FenceTimeline` is the shared driver layer's (src/Hardware/Driver, not this unit's); CS uses `AmdCoreFence` dependencies, which wake the scheduler. (The freed-context pointer was fixed in pass 13.) |
+| CS (pass 12), facts taken from the reference driver where the document names the ioctl but not its rules: the check order and errnos of passes 1 and 2 (EHWPOISON, EBUSY, the chunk copies' EFAULT, INT_MAX/4 chunk sizes, the entity counts per IP, the gang size 4, the IB-count table, the IB packet-size limits, CE and the one-preemptible-IB rule, the user-fence buffer rules, ECANCELED for a stale VM generation), the 32-fence window, WAIT_CS's status sense (1 = busy) against WAIT_FENCES's (1 = signalled), FENCE_TO_HANDLE's three kinds, implicit sync by owner and EXPLICIT_SYNC, the leader writing and members reading the reservations, the preamble status bits; the VMID manager's rules (LRU, idle choice, per-ring fairness fence, same-ring users idle after emission without concurrent flushes, reuse and flush conditions, the reserved VMID and its starvation guard, the flush plan's reset counter, PASID mapping, GDS switch and SPM) and VM's ENOENT. Readings of the unit: the IB mapping check applies to every ring (the document's 17.1 wording; the reference checks only rings that parse IBs). | The document names the interface but not its rules: taken from the reference driver / Linux UAPI; to confirm against real programs |
+| J4 INFO: the answers come from `IAmdInfoDevice`, which nothing implements yet (its NUM_EVICTIONS, NUM_BYTES_MOVED and NUM_VRAM_CPU_PAGE_FAULTS counters are to be read from `AmdCoreGemDevice::evictions/bytes_moved/vram_cpu_page_faults`; the render-node file glue also backs `IAmdGemFilePlatform::suspend_user_queues/resume_user_queues` with the file's `AmdCoreUserqManager`) | The device bring-up (K2) owns that state (GFX configuration, firmware versions, power manager, VBIOS, codecs); the query rules are complete and tested |
+| J4 UALINK_HANDLE: no `IAmdUalinkManager` exists, so every call is EOPNOTSUPP, as the reference answers on a device without an active UALink accelerator | The UALink IP block exists only on accelerators built into a UALink pod (PSP UAL interface, HELLO/NPA fabric protocol, NPA VM); none is available here and the document describes only the ioctl |
+| J5: GET_DMABUF_INFO, IMPORT_DMABUF, EXPORT_DMABUF, CRIU_OP | Need the system's dma-buf/file-descriptor layer and the HWS queue and MQD checkpoints of the GFX family units (wave 2) |
+| J5 debugger: `IKfdDebugPlatform` (trap and watch registers, TMA flag, debug VMID, run list, queue suspend/resume, MES, wave-state copy, VM-fault eviction, poll notice), `IKfdDebugTargets` (ptrace attachment, the KFD process of a pid) and `IKfdUserMemory`/`IKfdDebugFiles` have no implementation; the GPUs are not yet hooked to `AmdCoreKfdProcess` | The registers and the HWS process queue manager belong to the GFX family units (wave 2); ptrace and file descriptors to the system's process layer; the hookup to the device file to J3 |
+| Debugger (pass 15), facts taken from the reference driver where the document names the interface but not its rules: the DBG_TRAP check order and errnos, the runtime-only operations (4 to 10), ENABLE's target creation only for a ptrace child, the version rules (per-VMID trap on GC 9.4.2/9.4.3/9.4.4/9.5.0 and 11+, no RLC restore on GC 10.1.1/10.1.10, the CWSR workaround on 11.0.0-11.0.3, GWS with the debugger from MEC2 firmware 0x81B6 on GC 9.0.1, 0x1B6 on 9.2.1, 0x30 on 9.4.1, never on 9.4.0 and 11.0.0-11.0.3), the INVALID/ERROR bits and suspend/resume semantics, the snapshot and query orders, the runtime wait with the retry flag, the save-area error word at CSA header 0x18 and event at 0x20, the 1024-queue limit, ENODATA. Divergences on purpose: a failed ENABLE restores the previous debugger (the reference leaves it set); a session's end frees the saved VM fault data; fault data over 32 bytes is not saved; the retry flag is cleared when no debugger is attached. Taken as the reference has it: the launch mode is cut to 8 bits (0x103 is DEBUG); a failed run-list update after an address-watch write frees the watch point but reports success; a suspend error other than EBUSY leaves the queue marked suspended. | The document names the interface but not its rules: taken from the reference driver / Linux UAPI; to confirm against real programs (ROCgdb) |
 | K2: no `AmdCoreRegistration.cpp`; the unit is not registered (contract 8.5) | There is no device bring-up yet: the per-generation blocks (GFX family units, wave 2) plug into `AmdCoreBringUp`; registering now would claim devices the unit cannot drive |
 | K3: no device model runs the real COMMON/GMC/IH blocks through the bring-up sequencer; the sequencer is tested against block models | The per-generation block implementations belong to the GFX family units |
 | Nothing has run on an AMD GPU or under QEMU; every test compares the code with models written from the same document | QEMU has no amdgpu model; the hardware run needs the bring-up (K2) |
@@ -474,6 +653,7 @@ Nothing in this unit has run on an AMD GPU or under QEMU (QEMU has no amdgpu mod
 | The configuration restore writes back the 256-byte header and capability area where values differ (not the extended space other than the Resizable BAR controls); AER, ATS and the other extended capabilities are not restored. | PCI configuration (A9), facts from the PCI Express base specification and the reference driver where the document leaves them open |
 | SVM (J5), facts from the reference where the document leaves them open: the errnos (EPERM for a process with SVM disabled, EFAULT for a CPU range that is not fully mapped, EBUSY and EPERM for SET_XNACK_MODE), the default range attributes (flags HOST_ACCESS and COHERENT, access for every supported GPU when XNACK is on), granularity clamped to 0x3F, GET ignoring holes between ranges, the per-GPU XNACK rule (per-process choice on GC 9.4.2, 9.4.3, 9.4.4, 9.5.0; never from GC 10.1.1; otherwise the boot-time retry setting; disabling always allowed). Unmapping GPUs that lost access on SET is this unit's reading of the document; the reference's exact mapping set with XNACK and GPU_ALWAYS_MAPPED (access plus in-place) is taken as written. | The document names the interface but not its rules: taken from the reference driver / Linux UAPI; to confirm against real programs |
 | Facts of pass 10 taken from the Linux UAPI and the reference driver, where the document names the interface but not its rules: the KFD_EVENT_FMT_* field layouts of every SMI event (UAPI header), the 8192-byte client buffer, whole-line drop, the 95-byte cut, EFAULT for a short mask write, EAGAIN for an empty read, the 15- and 63-character name limits; the PROFILER rules (CAP_PERFMON, lock values, EALREADY/EBUSY, the PTL reference count and its failure handling, perfcount_enable == 1); the CTX rules (garbage priorities as NORMAL, EACCES above NORMAL, the lowest free ID from 1, QUERY_STATE's UNKNOWN_RESET, QUERY_STATE2's flag sources, the stable-pstate holder and its restore); SCHED's check order and DRM_MASTER; PROC_OPTIONS's single op; BO_LIST's limits (128 Ki entries, priority 32), order and errno. Divergences on purpose: the SMI ALL_PROCESS bit is required for a privileged client to see other processes' events, as the document and the UAPI comment say (the reference lets any privileged client see them); BO_LIST keeps equal priorities in the caller's order (the reference's heap sort leaves it unspecified). | The document names the interface but not its rules: taken from the reference driver / Linux UAPI; to confirm against real programs |
+| GEM (pass 11), facts taken from the reference driver where the document gives the ioctls only by name: the check order and errnos of every GEM ioctl listed under J4; the settable-flag mask 0x1F6CF; the domain rules; GDS/GWS/OA sizes and alignments in units << 12 (GDS rounded to 4 units); the size limit (smaller than GTT when GTT is allowed, else smaller than VRAM); GTT allowed for non-discardable VRAM-only buffers; VRAM always cleared and wiped on release; the create retry; the reserved VA bottom (64 KiB) and top (64 KiB + 2 MiB + 2 MiB); the valid and PRT VA flag sets; amdgpu_vm_verify_parameters; CLEAR's split of neighbours; GET_MAPPING_INFO's order and INT_MAX/32 limit; WAIT_IDLE's absolute time-out and READ usage; METADATA's 256 bytes and Carrizo tile-split rule; the mmap offset space from 4 GiB. Readings of the unit: size 0 is EINVAL; any alignment (not only powers of two) is honoured; CPU-accessible VRAM goes to the visible part first and falls back to invisible VRAM, NO_CPU_ACCESS VRAM prefers the invisible part; GDS/GWS/OA and CPU-domain mappings write no PTEs (a GPU access faults); a page-table write that fails in GEM_VA is not reported (as in the reference) and stays pending until the next commit; the VM-update fence handed to an output sync object is already signalled (updates are CPU writes plus a synchronous TLB flush); a buffer's CPU fault in invisible VRAM moves it to visible VRAM, else GTT. | The document names the interface but not its rules: taken from the reference driver / Linux UAPI; to confirm against real programs |
 | The gaps of section 19 of the document (RCC_HW_DEBUG fields, GC 12 PTE/PDE bits, MES contexts, DMA width, PRT behaviour) apply. | Marked as open in the hardware document itself |
 
 
@@ -507,6 +687,28 @@ Nothing in this unit has run on an AMD GPU or under QEMU (QEMU has no amdgpu mod
 - Why: two parsers of the same binary disagree on harvested and version-4 parts.
 - Without it: both work as before; the unit does not change the video file.
 
+### R6: a sync-object and sync-file layer
+- File: the system's DRM-style sync objects (none exist yet), next to the device-file layer
+- Change: per-file sync-object handles (binary and timeline) with find/replace/add-point of a fence, and an adapter implementing
+  `IAmdSyncObjects` of `AmdCoreGem.hpp` over `AmdCoreFence`; `IAmdCsFilePlatform::export_fence` turning a fence into a sync
+  object, a sync-object file descriptor or a sync file (FENCE_TO_HANDLE).
+- Why: GEM_VA's input and output sync objects, CS's syncobj chunks, WAIT_FENCES, FENCE_TO_HANDLE and USERQ_SIGNAL/WAIT use them.
+- Without it: `IAmdGemFilePlatform::sync_objects()` returns null and every sync-object handle is ENOENT (AmdCoreGemTest covers both).
+
+### R7: dma-buf export and import
+- File: the system's file-descriptor layer
+- Change: a dma-buf file type whose attach/map hands out the segments of an `AmdCoreGemObject` (`segments()`), and an import path
+  that looks a dma-buf up by descriptor.
+- Why: PRIME (GET_DMABUF_INFO, IMPORT/EXPORT_DMABUF), LIST_HANDLES's IS_IMPORT and SET_PLACEMENT's refusal for imported VRAM.
+- Without it: buffers live only inside the file that made them.
+
+### R8: GEM mmap and faults through the render node
+- File: the device-file layer (with J3)
+- Change: the render node's `mmap` calls `AmdCoreGemFile::mmap(offset, bytes, ...)` and its page faults call `cpu_fault`, mapping the
+  returned bus page write-combined or uncached as `CpuPage` says; `IAmdGemDevicePlatform::unmap_cpu` zaps those mappings.
+- Why: GEM_MMAP's offsets must be mappable by the process.
+- Without it: the offsets are handed out and resolved (AmdCoreGemTest), but no process can map them.
+
 ## How to check
 
 ```
@@ -519,14 +721,23 @@ scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore 
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore --no-compile --test AmdCoreMesTest   # one test
 ```
 
-Tests (32, all in `Driver.unit`): AmdCoreIdentifyTest, AmdCoreDiscoveryTest, AmdCoreMemoryTest, AmdCorePacketTest, AmdCoreBringUpTest,
-AmdCoreUapiTest and AmdCorePciTest run on one thread. The other 25 (AmdCoreRegistersTest, AmdCoreVmHubTest, AmdCoreVmTest,
-AmdCoreRingTest, AmdCoreIhTest, AmdCoreSriovTest, AmdCoreFirmwareTest, AmdCoreResetTest, AmdCoreNbioTest, AmdCoreRecoveryTest,
-AmdCoreMesTest, AmdCoreIbTestsTest, AmdCoreDiscoveryLoadTest, AmdCoreUserQueueTest, AmdCoreKfdTest, AmdCoreSchedulerTest,
-AmdCoreUserqManagerTest, AmdCoreFaultPathTest, AmdCoreSvmTest, AmdCoreKfdProcessTest, AmdCoreKfdTopologyTest, AmdCoreKfdSmiTest,
-AmdCoreKfdProfilerTest, AmdCoreCtxTest, AmdCoreBoListTest) use threads and were also built with `-fsanitize=thread` (the manifest's
-sources with `g++ -std=c++20 -O1 -g -fsanitize=thread -I src -I tests`, output under `build/hosttmp/AmdCore/tsan/`) and pass clean;
+Tests (40, all in `Driver.unit`): AmdCoreIdentifyTest, AmdCoreDiscoveryTest, AmdCoreMemoryTest, AmdCorePacketTest, AmdCoreBringUpTest,
+AmdCoreUapiTest, AmdCorePciTest, AmdCoreInfoTest and AmdCoreUalinkTest run on one thread. The other 31 (AmdCoreRegistersTest,
+AmdCoreVmHubTest, AmdCoreVmTest, AmdCoreRingTest, AmdCoreIhTest, AmdCoreSriovTest, AmdCoreFirmwareTest, AmdCoreResetTest,
+AmdCoreNbioTest, AmdCoreRecoveryTest, AmdCoreMesTest, AmdCoreIbTestsTest, AmdCoreDiscoveryLoadTest, AmdCoreUserQueueTest,
+AmdCoreKfdTest, AmdCoreSchedulerTest, AmdCoreUserqManagerTest, AmdCoreFaultPathTest, AmdCoreSvmTest, AmdCoreKfdProcessTest,
+AmdCoreKfdTopologyTest, AmdCoreKfdSmiTest, AmdCoreKfdProfilerTest, AmdCoreCtxTest, AmdCoreBoListTest, AmdCoreGemTest, AmdCoreVmidTest,
+AmdCoreCsTest, AmdCoreFenceTest, AmdCoreUserqSyncTest, AmdCoreKfdDebugTest) use threads and were also built with `-fsanitize=thread` (the manifest's
+sources with `g++ -std=c++20 -O1 -g -fsanitize=thread -I src -I tests`, output under `build/hosttmp/AmdCore/tsan/`) and pass clean
+(pass 13 re-ran AmdCoreFenceTest, AmdCoreSchedulerTest and AmdCoreCsTest under TSan after the fence callbacks went in; pass 14
+ran AmdCoreUserqSyncTest and AmdCoreUserqManagerTest under TSan; pass 15 AmdCoreKfdDebugTest; pass 16 AmdCoreGemTest, AmdCoreCsTest
+and AmdCoreUserqManagerTest after the eviction went in);
 the review pass fixed a race in `tests/FakeAmdCoreMes.hpp` (the model wrote fence words non-atomically while the driver polled them).
+The independent review after pass 16 re-ran the check with `--clean` (all 40 tests pass; 0 warnings on x86_64, aarch64 and riscv64,
+only the loongarch64 toolchain notices of the open-gaps table), rebuilt AmdCoreGemTest, AmdCoreUserqManagerTest and
+AmdCoreSchedulerTest under TSan from the current sources (clean, output under `build/hosttmp/AmdCore/tsan-review/`), checked about 70
+register offsets, signatures, packet words and limits of sections 5.2, 5.3, 6.1-6.5, 7.2, 10.1-10.5 and 14.2-14.3 against the code
+(all agree), and marked every `Optional`-returning function of the unit's headers `[[nodiscard]]`.
 
 On real hardware look first at the bring-up result of `AmdCoreBringUp::init` (the failing stage and block) and at the discovery error
 name (`discovery_error_name`) once K2 exists.

@@ -89,6 +89,21 @@ int AmdCoreBoList::create(allocators::IAllocator& allocator, IAmdBoFile& file, C
   return 0;
 }
 
+int AmdCoreBoList::create_from_user(allocators::IAllocator& allocator, IAmdBoFile& file, ConstByteView list_in,
+                                    SharedPointer<AmdCoreBoList>* out) {
+  namespace f = d::drm_amdgpu_bo_list_in;
+  if (list_in.size() < f::kSize) [[unlikely]] return kEinval;
+  const uint32_t number = static_cast<uint32_t>(uapi_get(list_in, f::bo_number).value_or(0));
+  if (number > kBoListMaxEntries) [[unlikely]] return kEinval;
+  if (uapi_get(list_in, f::bo_info_size).value_or(0) != kEntryBytes) [[unlikely]] return kEinval;
+  ByteBuffer info(allocator);
+  if (!info.put_zeros(uint64_t{number} * kEntryBytes)) [[unlikely]] return kEnomem;
+  if (number != 0 && !file.copy_from_user(uapi_get(list_in, f::bo_info_ptr).value_or(0), info.writable_view())) [[unlikely]] {
+    return kEfault;
+  }
+  return create(allocator, file, info.view(), out);
+}
+
 // --- handles -------------------------------------------------------------------------------------------------------------------------
 
 AmdCoreBoListManager::Slot* AmdCoreBoListManager::find(uint32_t handle) {
@@ -113,15 +128,7 @@ int AmdCoreBoListManager::ioctl(ByteView args) {
   SharedPointer<AmdCoreBoList> list;
 
   if (op == d::kAmdgpuBoListOpCreate || op == d::kAmdgpuBoListOpUpdate) {
-    const uint32_t number = static_cast<uint32_t>(uapi_get(args, f::in_bo_number).value_or(0));
-    if (number > kBoListMaxEntries) [[unlikely]] return kEinval;
-    if (uapi_get(args, f::in_bo_info_size).value_or(0) != kEntryBytes) [[unlikely]] return kEinval;
-    ByteBuffer info(allocator_);
-    if (!info.put_zeros(uint64_t{number} * kEntryBytes)) [[unlikely]] return kEnomem;
-    if (number != 0 && !file_.copy_from_user(uapi_get(args, f::in_bo_info_ptr).value_or(0), info.writable_view())) [[unlikely]] {
-      return kEfault;
-    }
-    const int r = AmdCoreBoList::create(allocator_, file_, info.view(), &list);
+    const int r = AmdCoreBoList::create_from_user(allocator_, file_, uapi_bytes(args, f::in), &list);
     if (r != 0) [[unlikely]] return r;
   } else if (op != d::kAmdgpuBoListOpDestroy) [[unlikely]] {
     return kEinval;

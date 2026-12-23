@@ -111,7 +111,12 @@ struct AmdDtbclkRate {
 struct AmdPixelClockPlan {
   bool vbios_pixel_clock = false;   // SetPixelClock must still program the PLL / DTO
   uint32_t vbios_clock_100hz = 0;   // the clock to ask for (DCN 3.0 TMDS: adjusted for deep colour)
+  // DCE 6 to 11.0 with a non-DP signal: turn spread spectrum off on the PLL before SetPixelClock programs it (12.7 step 3, section 16).
+  bool spread_spectrum_off_first = false;
 };
+
+// DCE 6.0 to 11.0 (the "DCE <= 11.0" of 12.7 and section 16).
+[[nodiscard]] bool amd_display_dce_up_to_110(AmdDisplayVersion version);
 
 class AmdDisplayPixelClock {
  public:

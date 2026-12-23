@@ -236,7 +236,8 @@ Optional<InstructionSequence> interpolate_code(const DeviceTraits& device, const
     Operand acc = dst;
     acc.region = kRowRegion;
     mad.src[0] = step == 0 ? setup_scalar(setup, b.constant) : acc;
-    mad.src[1] = grf(static_cast<uint16_t>(bary_register + step), 0, Type::F, kRowRegion);
+    // Xe3P source 1 is a full vector <1;1,0> or a scalar (11.2.2): the same row of floats.
+    mad.src[1] = grf(static_cast<uint16_t>(bary_register + step), 0, Type::F, g >= Generation::Xe3P ? Region{1, 1, 0} : kRowRegion);
     mad.src[2] = setup_scalar(setup, step == 0 ? b.delta1 : b.delta2);
     if (!s.push(if_encodable(device, mad))) [[unlikely]]
       return {};
@@ -286,7 +287,9 @@ Optional<Gen4FragmentPayload> gen4_fragment_payload(Generation g, const Gen4Frag
     return {};
   p.total = total.value();
   p.source_depth_to_rt = iz.source_depth_to_rt || stats_depth;
-  p.runtime_aa_select = r.line_aa == LineAntialiasing::Sometimes;
+  // The register is sent unconditionally when it holds the destination stencil; only a register that is there for line antialiasing alone
+  // is chosen at run time (r1.6 bit 26). The document does not name the stencil case; the reference compiler (Mesa) decides so.
+  p.runtime_aa_select = r.line_aa == LineAntialiasing::Sometimes && !iz.dest_stencil_in_payload;
   return p;
 }
 

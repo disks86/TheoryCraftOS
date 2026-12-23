@@ -35,7 +35,7 @@ namespace hardware::amd_core {
 
 enum class SdmaVersion : uint8_t { k2_4, k3_0, k4, k5, k6, k7_1 };
 // The packet table of an SDMA IP version: 2.4, 3.x, 4.x, 5.x, 6.x and 7.0 (one table), 7.1. Absent for others.
-Optional<SdmaVersion> sdma_version(IpVersion sdma);
+[[nodiscard]] Optional<SdmaVersion> sdma_version(IpVersion sdma);
 const packet::SdmaLayout& sdma_layout(SdmaVersion version);
 
 // POLL_REGMEM compare functions (the same encoding as PM4's WAIT_REG_MEM).

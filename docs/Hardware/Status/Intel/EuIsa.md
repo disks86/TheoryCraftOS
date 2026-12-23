@@ -3,12 +3,12 @@
 The unit `src/Hardware/GraphicsProcessingUnit/Intel/EuIsa` (manifest `Driver.unit`, name `IntelEu`, namespace `hardware::intel_eu`) is a
 library unit: it has no device of its own and therefore no `register` line. The Intel family units of wave 2 (Gen4Gen5 to Xe2Xe3) link it
 (`needs:`) and call it to encode, decode, compact, validate and schedule EU instructions, to build the shared-function messages and to lay
-out thread payloads, and, for Gen8 to Gen12.5, through its shader back end `IntelEuShaderBackend` (`hardware::gpu::IShaderBackend`). It is built into every kernel image
+out thread payloads, and, for Gen4 to Xe3P, through its shader back end `IntelEuShaderBackend` (`hardware::gpu::IShaderBackend`). It is built into every kernel image
 (`arch: all`). It is written from [docs/Hardware/Intel/ExecutionUnitIsa.md](../../Intel/ExecutionUnitIsa.md) and its companions
 (Encoding, Opcodes, Compaction, Media, Vme). **Nothing of it has run on hardware**: what the tests prove is that the bits agree with the
 document and its generated tables.
 
-State: implementation pass 9 done (the workflow's pass 6), then an independent review pass. Identification, the generated tables, the bit encoding of every generation from Gen4 to Xe3P
+State: implementation pass 11 done (the workflow's pass 6, then an independent review pass, then passes 2 and 3 of the second round). Identification, the generated tables, the bit encoding of every generation from Gen4 to Xe3P
 including every SEND form (SEND, SENDC, SENDS, SENDSC, SENDG, SENDGC, register and immediate descriptors) and every branch form (Gen4/5
 jump and pop counts, Gen6 jump counts, JIP/UIP, JMPI, CALL, CALLA, RET, BRD, BRC, GOTO, JOIN), the r0 header helpers, the whole software
 scoreboard (field, pipes, the pass), the validator of sections 6, 11.3 to 11.5 and 11.10.1, and the structured control-flow linker with
@@ -21,9 +21,10 @@ generated IZ table, compute, task, mesh, bindless, the VUE header), the Gen4/5 a
 sequences, and instruction compaction of every generation from G45 (expansion, compaction with its immediate, canonicalisation and
 refusal rules, three sources and DPAS, whole kernels with branch fix-up and padding) are implemented and tested, and so are the section 16 workarounds
 with the platform table, the kernel binary rules and the kernel builder and assembler (labels, fix-ups, workarounds, scoreboard,
-compaction, relocations). The shader back end (K2a) compiles TGSI vertex and fragment programs for Gen8, Gen9, Gen11, Gen12 and Gen12.5
-and is tested against an independently written EU model (K3a); the back ends of Gen4/5, Gen6 to Gen7.5 and Xe2 and later (K2b to K2d)
-and the parts of the 18.12 test order that TGSI cannot express (K3b) remain. The checklist below
+compaction, relocations). The shader back end (K2a, K2b, K2c, K2d1, K2d2) compiles TGSI vertex and fragment programs for Gen4 to
+Xe3P, fragment kernels at SIMD8, SIMD16 or SIMD32 (not SIMD32 before Gen7), vertex kernels of Gen4 to Gen7.5 as 4x2 Align16 kernels,
+with values that do not fit the register file spilled to scratch space, and is tested against an independently written EU model (K3a,
+K3b); the loops and compute parts of the 18.12 test order wait for the TGSI parser (K3c, integration request R2). The checklist below
 is the plan; ticked items are implemented and tested. Notes after an unticked item say what of it already exists.
 
 ## Checklist
@@ -169,19 +170,119 @@ fully implemented and covered by a host test.
   render target index through a register extended descriptor); assembly through `assemble` (workarounds, flow, scoreboard,
   compaction on or off), `validate_program`, the metadata and the 22 target words of `shader_target`. Failures are reported, never
   hidden: Parse with the line, Unsupported (partial programs, KILL or TXB in a vertex shader, saturate on integers, fragment outputs
-  other than COLOR and POSITION, COLOR above 7, POSITION.xy on Gen12.5, TXB/TXL on cube arrays), TooLarge (no spilling), OutOfMemory.
-- [ ] K2b. Back end for Gen6 to Gen7.5 (vec4 vertex kernels, MRF payloads on Gen6, Align16 three sources). `supports()` is false there.
-- [ ] K2c. Back end for Xe2 and later (64-byte registers, SIMD16 minimum, LSC URB writes). `supports()` is false there.
-- [ ] K2d. Back end for Gen4 and Gen5 (the math shared function, MRF payloads, IZ-table payloads). `supports()` is false there.
+  other than COLOR and POSITION, COLOR above 7, POSITION.xy on Gen12.5, TXB/TXL on cube arrays), TooLarge, OutOfMemory. Since K2c and
+  K3b the same code generator covers every width and generation from Gen8 (below).
+- [x] K2b. Back end for Gen6, Gen7 and Gen7.5 (`IntelEuShaderVec4.cpp` for vertex kernels, the scalar generator for fragment kernels;
+  shared helpers in `IntelEuShaderBackendInternal.hpp`). Vertex (11.12.8): 4x2 threads, two vertices, one GRF per TGSI register (vertex
+  0 in DW0 to DW3, vertex 1 in DW4 to DW7), Align16 SIMD8 instructions with TGSI swizzles and write masks (6.2), DP2/DP3/DP4 and the
+  cross product through swizzles; payload r0, constants from r1 (vertical stride 0 so both vertices read the row), one register per
+  vertex element; MATH and the dword multiply (and UMUL_HI's 16 x 16 halves) in Align1 on whole registers after the swizzled sources
+  are copied (11.5: Gen6 MATH takes Align1 GRF operands of stride 1 only); immediates built per component with masked MOVs; IF on .x
+  replicated into each vertex's four channels; texture fetches as SIMD8 sample_l messages whose parameter registers carry each vertex's
+  coordinate in its four channels (Gen6: u, v, r, the fourth slot, LOD; Gen7: LOD, u, v, r), the four response registers gathered back
+  with write masks; the VUE (Gen6 header in slot 0 with the point size in W, the position in slot 1) in interleaved block URB writes
+  (11.11.4, even data counts padded, global offset = slot / 2, Gen7 header DW5 bits 15:8 set, the last write "complete" with EOT), at
+  most 14 data registers per message on Gen7 (in r113 to r127) and 10 in m2 to m11 on Gen6; spills one register per value to scratch:
+  scratch block messages on Gen7/7.5 (11.11.6), OWord block read/write of two OWords to the stateless surface 255 through the render
+  cache with a copy of r0 (offset in OWords in DW2) on Gen6 (11.11.10). Fragment: the scalar generator on Gen6 builds every message
+  payload in the message registers (sampler and render target from m1, scratch in m13 to m15), maps channel offsets to compression
+  control (16 wide = compressed, channels 8 to 15 = second half), refuses SIMD32 (compression control cannot name channels 16 to 31),
+  has one flag register (the workarounds get no scratch flag) and lays the sampler payload out as Gen5/6 does (u, v, r, fourth slot, LOD
+  or bias; cube arrays refused: Sandy Bridge has none); MATH is split to 8 channels on Gen6 and Gen7; before Gen8 a kernel without colour
+  outputs writes binding table entry 0, there being no null render target bit. Gen6 IF/ELSE carry jump counts (the ELSE's to the ENDIF),
+  Gen7 JIP/UIP, through the linker. IntelEuShaderBackendTest runs the whole K3a/K3b order on Sandy Bridge (SIMD8, SIMD16), Ivy Bridge
+  and Haswell (SIMD8, SIMD16, SIMD32), compaction on and off, against the EU model extended with Align16 operands and DP2/3/4, MRF
+  m0 to m15, Gen6 compression control, Gen6 MATH limits, the interleaved block URB write of both generations, the Gen6/Gen7 sampler and
+  render target descriptor positions and both scratch forms; the vertex spill case keeps 110 vec4 temporaries live.
+- [x] K2c. Back end for Xe2, Xe3 and Xe3P (same files): 64-byte registers (a value of SIMD16 is one register, four vec4 constant rows a
+  register), SIMD16 vertex kernels and SIMD16 or SIMD32 fragment kernels (SIMD8 refused, it does not exist there); the VUE written with
+  one LSC store per slot to the URB SFID (11.11.4: A32 flat, D32, vector 4, the handles as addresses, the slot in the base offset, the
+  last with EOT); the Xe2 fragment payload of 11.12.6 through `fragment_payload` (subspan fields in the upper half of r0/r1: back-facing
+  DW9 bit 11, pixel mask DW15; barycentrics per 16 channels; the packed 12-byte setup data) with MAD interpolation; the Xe2 render
+  target SIMD16/SIMD32 subtypes and extended descriptor (source depth bit 13, index from bit 21) through `build_render_target_write`;
+  the Xe2 sampler SIMD modes (1 = SIMD16, 2 = SIMD32); the 32x32 dword multiply in place of the W regions that Wa_16012383669 restricts
+  on Xe2 (UMUL_HI); no FDIV/POW (lowered as on Gen12.5). Xe3 and Xe3P kernels use the device's register count (256 by default, at
+  least 128): the temporaries and the EOT payload sit in its last registers, and the target word `kRegistersUsed` tells the family unit
+  the count to program. Xe3P uses SEND/SENDC, which it keeps (11.10.1); a contiguous row region <W;W,1> in source 1 is written as the
+  full-vector <1;1,0> that Xe3P encodes with one bit (11.2.2), and comparisons write a destination of the sources' type, since there the
+  destination type selects the execution type. Ray tracing, the per-polygon and coarse-pixel payload parts are outside what TGSI
+  programs use.
+- [x] K2d1. Vertex back end for Gen4, G45 and Gen5 (`IntelEuShaderVec4.cpp`, the 4x2 generator of K2b with a Gen4/5 path;
+  `supports(Vertex)` is true there, `shader_backend_supports(g, stage)` answers per stage). Payloads in the message registers m1 upward,
+  named by the SEND's base MRF, with a null source 0, or r0 as source 0 where the header is a copy of r0 (the implied move: URB writes,
+  the Gen4/G45 sampler header); at least one constant register pushed (11.12.8 rule 2, `kConstantRegisters` is never 0 there); RCP, RSQ,
+  SQRT, EX2, LG2, SIN, COS and POW through the math shared function (SFID 1, operand by implied move into m11, POW's second operand in
+  m12), DIV as a reciprocal and a multiplication (no FDIV in the function); MAX/MIN and the integer forms as CMP and a predicated SEL (no
+  condition modifier on SEL before Gen6); TRUNC and ROUND as RNDZ/RNDE with the round-increment condition R and a predicated ADD of 1.0;
+  comparisons through the flag (MOV 0, predicated MOV of 1.0 or all ones); IF, ELSE and ENDIF with mask control disabled (the linker
+  adds thread control "switch", jump and pop counts, IFF); vertex fetches as SIMD16 sample_lod messages with a header on Gen4 and G45
+  (channels 0 to 7 used, parameters and results two registers apart) and as SIMD8 sample_l with the Gen5/6 layout on Gen5; the Gen4/5
+  VUE: slot 0 the header (W = the point width as fixed point, size x 2^11 converted to unsigned and masked to bits 18:8; on Gen4 bit 6
+  and a zeroed NDC position where the clip-space W is negative), slot 1 the NDC position (x/w, y/w, z/w, 1/w with 1/w from the math
+  function), slot 2 the position, the other outputs from slot 3 (`ShaderLink::location`); interleaved block URB writes of at most eight
+  data registers (global offsets stay whole rows), odd counts allowed, complete and EOT on the last; spills by OWord blocks to the
+  stateless surface 255 (header m13, data m14, offset in bytes), each write with the commit, whose response register the kernel reads at
+  once so that a later fill cannot pass the store. IntelEuShaderBackendTest runs on 965, G45 and Ironlake (compaction on and off) the
+  vertex copy, the 77 ALU cases, the vertex texture fetch, a vertex program with divergent nested IF/ELSE/IFF, rounding at halves,
+  MAX/MIN, the header and NDC cases (point width 300 wrapping, negative W on Gen4 and not on G45/Gen5, no PSIZE, a position with .z
+  unwritten), the math SEND count and forms, a VUE of 11 slots in two messages, and the 110-temporary spill program, on the EU model
+  extended with the Gen4/5 rules listed under Parts.
+- [x] K2d2. Fragment back end for Gen4, G45 and Gen5, from the scalar generator at SIMD8 or SIMD16 (SIMD32 refused: compression
+  control names channels 0 to 15 only). The pipeline state the payload depends on comes in through `ShaderBackendConfig::gen4_fragment`
+  (`Gen4FragmentState`: alpha test, depth write and test, stencil write and test, line antialiasing off/sometimes/always, statistics);
+  with the program's kill and computed depth it gives the IZ index and `gen4_fragment_payload` the layout (11.12.9); target words
+  `kIzIndex`, `kAaStencilRegister`, `kDestinationDepth` and `kSourceDepthToTarget` tell the family unit what the kernel was built for.
+  The setup data start with the VUE position (setup input 0, its .w the 1/W plane), the program's inputs follow (ShaderLink::location
+  = setup input = VUE slot - 2). The prologue builds the pixel deltas (the 11.12.5 pixel positions minus the plane origin r1.0/r1.1)
+  per 8 channels and 1 / (the interpolated 1/W) with the math shared function; inputs are interpolated with PLN (G45, Gen5) or LINE and
+  MAC through the accumulator (Gen4) and multiplied by it; flat inputs are the constant term; POSITION.xy the pixel centres, .z the
+  payload's source depth, .w the interpolated 1/W; FACE r1.6 bit 31. The Gen4/5 rules of the vertex path apply: message registers
+  (payloads from m1, null source 0 and base MRF; math in m11/m12, scratch in m13 to m15), the math shared function per SIMD8 half (the
+  second half with compression "second half"), DIV as a product with the reciprocal, CMP and a predicated SEL for MAX/MIN, comparisons
+  and KILL_IF through the flag or bit 0, RNDZ/RNDE with R and a predicated ADD, IF/ELSE/ENDIF NoMask, scratch OWord blocks with the
+  write commit. Textures: Gen5 as Gen6 (u, v, r, slot, LOD/bias); Gen4/G45 with the header from r0 and the Gen4 types, SIMD8 sample
+  for TEX in a SIMD8 kernel and SIMD16 sample_l/sample_b messages (channels 8 to 15 off) for TXL/TXB. The render target write (11.11.3):
+  the data port write SEND per target, header r0 by the implied move and r1 (the live-pixel mask in r0.0's low word when the kernel
+  discards), the AA alpha / destination stencil register, the colours (SIMD16 interleaved R, G, B, A of channels 0 to 7, then 8 to 15),
+  the computed or passed-through source depth, the destination depth; every operand is read (fills included) before the first message
+  register is written, since the payload can reach m15. With line antialiasing "sometimes" and no stencil in the register, AND.nz of
+  r1.6 bit 26 and a predicated JMPI choose between two complete write sequences (the JMPI is placed with a builder label). Also fixed
+  here: `compact_program` refused a branch as too far when an earlier branch of the same round had made its instructions native after
+  the layout was measured (it showed on G45 with a long IF/ELSE); the branch now waits for the next round's layout.
+  IntelEuCompactionTest (`test_program_layouts`) compacts 256 nested IF/ELSE shapes with mixed compactable and native bodies on every
+  compacting generation; without the fix G45 fails on the first shapes.
+  IntelEuShaderBackendTest runs on 965, G45 and Ironlake at SIMD8 and SIMD16 (compaction on and off) the fragment cases of K3a (constant
+  colour, interpolation with POSITION and FACE, the five texture forms, KILL_IF/KILL inside IF and NaN, nested IF/ELSE, three render
+  targets with computed depth, a gap target, the null target), the 77 ALU cases as fragment kernels with flat inputs, the 40-temporary
+  fragment spill program, and nine depth/stencil/alpha/statistics/line-antialiasing states with three programs each (source depth read,
+  kill, kill with computed depth), both values of r1.6 bit 26: the payload layout, IZ index, LINE/PLN choice, the JMPI and every value
+  of the write (colours, source depth passed through or computed, AA register, destination depth). The EU model gained LINE and MAC
+  with the accumulator, JMPI, and the Gen4/5 render target write (message type 4 of the data port write, header pixel mask, interleaved
+  colours, AA and depth registers by the windower's state), and the Gen4 SIMD16 sample_b form.
 - [x] K3a. Test order of 18.12 for the K2a generations against an independently written EU model (`tests/FakeIntelEuShaderMachine.hpp`,
   IntelEuShaderBackendTest): Broadwell, Cherryview, Skylake, Broxton, Ice Lake, Tiger Lake, DG2 and Meteor Lake, each with compaction
   on and off; the binary decoded again (compacted words expanded) and run with payloads laid out from the document by the test: vertex
   copy to the URB, constant colour with EOT, interpolation, sampler messages, discard, nested IF/ELSE with divergent channels, 77 ALU
   cases against a host reference, several render targets, depth, the null target, the target words, every failure path and every
   out-of-memory point.
-- [ ] K3b. The rest of the 18.12 order: loops, SIMD16 and SIMD32 variants, compute with a barrier, scratch spills. TGSI as TgsiParse
-  reads it has no loops and no compute stage, the K2a back end is SIMD8 only and does not spill (TooLarge); they follow K2b to K2d and
-  the integration request below.
+- [x] K3b. SIMD16 and SIMD32 variants and scratch spills of the 18.12 order. The back end takes `ShaderBackendConfig::fragment_simd`
+  (8, 16 or 32; 0 = SIMD8 before Xe2, SIMD16 from Xe2). A value is 1, 2 or 4 registers (SIMD x 4 bytes / register size); an instruction
+  whose operands would span more than two registers (SIMD32 before Xe2) is split into two SIMD16 halves with channel offsets 0 and 16
+  (6.1 rule 6, 6.3); SIMD32 before Xe2 sends two SIMD16 sampler messages and two SIMD16 render target writes per target (slot groups 0
+  and 1, 11.11.3 rule 3; "last render target" on both halves of the last target, EOT on the final message); the payload of each
+  16-channel half (second subspan register r2, barycentrics, depth and W per half; pixel positions per 8 channels; back-facing and the
+  pixel mask per half; the live-pixel flag f1 as two words for SIMD32). Spills: the linear scan takes, when no register unit is free,
+  the value whose interval ends last to scratch space (target words `kScratchBytes` and `kSpilledValues` give the per-thread scratch
+  size); it is filled into a temporary before every use and before every write (so a partial or predicated write keeps the other
+  channels) and stored after the write, by the scratch block messages on Gen8 (header r0, offset in 32-byte units, 11.11.6), OWord block
+  messages to binding table index 253 with a scratch header on Gen9 to Gen12.0, and transposed LSC D32 loads and stores with the scratch
+  surface from r0.5 in a0.2 on Gen12.5 and later (11.11.5; ExBSO and the instruction's source 1 length from Xe2). On Tiger Lake-family
+  parts (Wa_1407528679) a SIMD32 kernel that discards has no free flag for the workaround's live-channel mask: f1 is saved to a register
+  around each scratch SEND. IntelEuShaderBackendTest runs every K3a case on 22 targets (Gen8 to Xe3P, SIMD8/16/32, compaction on and
+  off), plus a vertex program with 60 live temporaries and a fragment program with 40 live temporaries, a divergent IF and a KILL_IF
+  that spill on every target with 128 registers; the EU model keeps the scratch space as memory and checks each message form.
+- [ ] K3c. Loops and compute with a barrier from the 18.12 order. TGSI as TgsiParse reads it has no loops and no compute stage
+  (integration request R2, outside the unit); the allocator then has to extend live ranges over loop bodies (and spill slots with them).
 
 ### Sections without content
 
@@ -228,7 +329,7 @@ by G8, G9 and J2.
 | 16 | `IntelEuWorkarounds.hpp/.cpp`, platforms in `IntelEuGeneration.hpp/.cpp`, scoreboard options in `IntelEuScoreboardPass.cpp` | IntelEuWorkaroundTest | platform lists, program pass, scoreboard options, compiler decisions, Wa_1805992985 |
 | 10 | `IntelEuKernelImage.hpp/.cpp` | IntelEuAssemblerTest | entries on 64-byte boundaries, relocations, prefetch padding, patching |
 | contract 4.4 (builder) | `IntelEuAssembler.hpp/.cpp`, `keep_native` and `native_within_line` in `IntelEuCompactProgram.cpp` | IntelEuAssemblerTest | labels, fix-ups, assembly pipeline, relocations |
-| contract 4.4 (shader back end), 11.11.2 to 11.11.4, 11.12.1, 11.12.5 | `IntelEuShaderBackend.hpp/.cpp`; model `tests/FakeIntelEuShaderMachine.hpp` | IntelEuShaderBackendTest | complete against the EU model for Gen8 to Gen12.5 (vertex and fragment, metadata and target words, concurrent compiles from four threads); Gen4 to Gen7.5 and Xe2 and later missing (K2b to K2d) |
+| contract 4.4 (shader back end), 11.11.2 to 11.11.6, 11.11.10, 11.12.1, 11.12.5, 11.12.6, 11.12.8, 11.12.9 | `IntelEuShaderBackend.hpp/.cpp`, `IntelEuShaderVec4.cpp`, `IntelEuShaderBackendInternal.hpp`; model `tests/FakeIntelEuShaderMachine.hpp` | IntelEuShaderBackendTest | complete against the EU model for Gen6 to Xe3P (vertex: SIMD8/16, 4x2 before Gen8; fragment SIMD8/16/32; scratch spills, metadata and target words, concurrent compiles from four threads) and for Gen4 to Gen5 vertex (K2d1) and fragment (K2d2, SIMD8/16) kernels. The EU model's Gen4/5 rules: LINE and MAC with the accumulator, JMPI, the render target write of the data port (header pixel mask, interleaved SIMD16 colours, AA and depth registers), MRF payloads with the base MRF and implied move, the Gen4/G45 descriptor lengths, the IF/IFF/ELSE/ENDIF mask stacks of 11.6.2 (refusing them without NoMask and thread switch), the math SFID, SEL without a condition, RNDE/RNDZ with the R condition, MATH refused, the URB write without the even rule and with an r0 header, the data port scratch blocks with commit, the Gen4/G45 sampler type fields, the G45 NENOP filler |
 | registration | none: a library unit (`Driver.unit` has no `register` line) | - | the family units link it with `needs: IntelEu` |
 
 Structural decisions. The unit is a library: it owns no device and no state shared between calls, so every function is reentrant and
@@ -354,14 +455,35 @@ scoreboard or a message descriptor here).
 | Workarounds: Wa_1407528679 | Applied to NoMask SENDs inside control flow (the only NoMask instructions whose effect leaves the thread); NoMask ALU instructions are left alone. |
 | Workarounds: mesh rows | Wa_18019110168 and Wa_16020916187 are given as predicates for the mesh compiler of the family units; the unit has no mesh stage of its own (TGSI has none). |
 | Workarounds: Xe2 native line rule | `native_within_line` is an option of `compact_program`, off by default: the document states it as a recommendation. |
-| Fragment: Gen4 interpolation | Original Gen4 has no PLN (the document gives PLN from G45): refused. |
-| Shader back end: generations | Gen8 to Gen12.5 only (K2b to K2d). Gen10 has no generation of its own in the unit. |
+| Shader back end: generations | Vertex and fragment Gen4 to Xe3P. Gen10 has no generation of its own in the unit. |
+| Shader back end: loops and compute (K3c) | TgsiParse, outside the unit, reads no loops and no compute stage (integration request R2), so the 18.12 loop and barrier cases cannot be written; the register allocator would then have to extend live ranges over loop bodies. |
+| Gen4/5 fragment: plane origin | The pixel deltas are the pixel positions minus r1.0 (X) and r1.1 (Y) read as floats (`kGen4PlaneStartXByte`, `kGen4PlaneStartYByte`). 11.12.9 names r1 the subspan register but not these fields; taken from the reference compiler (Mesa `emit_interpolation_setup_gfx4`). The EU model and the test use the same reading, so only hardware can confirm it. |
+| Gen4/5 fragment: back facing | FACE reads r1.6 bit 31 (`kGen4BackFacingBit`); not in the document, from Mesa `emit_frontfacing_interpolation`. |
+| Gen4/5 fragment: perspective protocol | The setup data of input 0 are the VUE position with 1/W in .w (the SF kernel's layout, 11.12.10), the attribute planes are of attribute/W, and the kernel multiplies by 1 / (the interpolated 1/W); POSITION.w is that interpolated 1/W. The document gives the SF kernel's output but not what the fragment kernel must do with it; this is the reading the reference compiler implements. The setup layout per input is taken as the PLN operand layout (Cx, Cy, unused, C0) of 11.12.5. |
+| Gen4/5 fragment: LINE and the accumulator | Gen4 has no accumulator write control bit (the Encoding companion gives it from Gen6); LINE into null then MAC relies on Gen4/5 arithmetic writing the accumulator implicitly, which 6.6 does not state. From the reference compiler, which emits the same pair; the EU model writes the accumulator on LINE and MAC only. |
+| Gen4/5 fragment: the AA register with line antialiasing "sometimes" | Sent unconditionally when the IZ entry puts the destination stencil in it; otherwise r1.6 bit 26 chooses at run time. The document gives the bit but not the stencil case; the reference compiler decides so. |
+| Gen4/5 fragment: header pixel mask of a kernel that does not discard | The kernel leaves r0.0's low word as dispatched; what the windower puts there is not in the document. The EU model takes the write's pixels as the execution mask AND that word, and the test dispatches 0xFFFF there. |
+| Gen4/5 fragment: render target selection | Gen4/5 have no render target index: each colour target is its binding table entry (and the blend state follows it); `render_target_header_code` refuses an index other than 0 there. |
+| Shader back end: Gen4/G45 vertex texture fetch | The Gen4 sampler table has no SIMD8 sample_l and the document gives no SIMD4x2 payload: a 4x2 thread sends a SIMD16 sample_lod message (header, u, v, r, LOD, two registers each) of which channels 0 to 7 are its two vertices and 8 to 15 are disabled. Correct by the Gen4 SIMD16 layout of 11.11.2; Mesa uses SIMD4x2 messages there. The EU model takes the Gen4 message's width from the SEND's execution size (the type field has no SIMD mode), an assumption. |
+| Shader back end: Gen4/5 RNDZ and RNDE | 11.4 says the "R" condition marks the channels that need the follow-up ADD of 1.0, not what the instruction writes before it: the EU model writes the rounded-down value and flags where the exact result is one more, which makes RNDZ + ADD and RNDE + ADD exact. If the hardware writes something else the TRUNC/ROUND results are off by one at the flagged channels; the ROUND/TRUNC test at halves would show it on hardware first. |
+| Shader back end: Gen4/5 comparisons | SEQ, SLT and the integer comparisons are built from the flag (a MOV of 0 and a predicated MOV of 1.0 or all ones), not from CMP's destination, because Mesa treats only bit 0 of a Gen4/5 CMP destination as defined while the document gives all ones or zero: the flag is right under either reading. |
+| Shader back end: Gen4/5 VUE header | No user clip flags (TGSI as parsed has no clip distances); the point width is converted with a float-to-unsigned MOV after MUL by 2048, so a negative size gives the converted value of the MOV (11.4) masked, which the document leaves undefined (`vue_point_width_fixed` is empty there). The negative-W fix-up applies on Gen4 only, as 11.12.8 says ("parts with the negative-1/W bug"), not on G45. |
+| Shader back end: Gen4/5 scratch commit | A spill store asks for the write commit (11.11.10) and the kernel reads its response register with a one-channel MOV to null straight after, so that the dependency stalls the thread until the commit returns; the document says the commit is needed but not how a kernel waits, and this follows the general rule that reading a SEND's response waits for it. |
+| Shader back end: 4x2 vertex texture fetches | The document gives no SIMD4x2 sampler payload, only SIMD8 and SIMD16 (11.11.2): a vertex kernel before Gen8 sends a SIMD8 message whose channels 0 to 3 carry vertex 0's coordinate and 4 to 7 vertex 1's, and takes R, G, B, A of each vertex from its own channels of the four response registers. Correct by the document's SIMD8 layout; Mesa uses the SIMD4x2 form instead. |
+| Shader back end: 4x2 URB writes | The vertex's URB entry is named by the copy of r0 in the message header (11.12.8 says r0 carries the handles; the field positions are not given). The "used" bit of the Gen6 descriptor (11.11.4) is left clear: the document gives no meaning for it, and FF_SYNC is documented with it clear. The EU model takes the two halves of the thread as the two vertices' entries. |
+| Shader back end: no null render target before Gen8 | A fragment kernel without colour outputs writes binding table entry 0 (target word `kRenderTargetMask` 0); the family unit must bind a null surface there. |
+| Shader back end: 4x2 MAD and LRP | Lowered to MUL and ADD (two roundings) rather than the Align16 three-source MAD; the Gen8 and later scalar generator's MAD is fused. The ALU tests compare with a tolerance and pass; a program depending on the single rounding sees a different last bit. |
+| Shader back end: Gen6 SIMD32 fragment kernels | Refused (Unsupported): Gen6 names the channels of an instruction only by compression control, channels 0 to 15 (5.5). |
+| Shader back end: Xe2 vertex width | SIMD16 vertex kernels from Xe2: the document gives the SIMD8 vertex payload (11.12.1) and says SIMD16 is the minimum dispatch with 64-byte registers; the vertex width is resolved from Mesa (`brw_compile_vs`: dispatch width 16 from version 20). Not checked on hardware. |
+| Shader back end: scratch header before LSC | Gen9 to Gen12.0 spill through OWord block messages to binding table index 253 whose header is zero except DW2 = offset in OWords, DW3 = r0.3 bits 3:0 and DW5 = r0.5 bits 31:10. The document lists the OWord block messages and index 253 for scratch, but not the header beyond DW2: the rest is resolved from Mesa (`brw_reg_allocate.cpp`, `generate_scratch_header`). The Gen8 scratch block messages need no such choice (header r0). |
+| Shader back end: LSC scratch offsets | The transposed LSC scratch messages take the address in bytes (slot x value size), as Mesa's spill code does; the document's one sentence on Gen12.5 scratch says "offsets in dwords". Resolved from the reference; check on hardware first if spilled values come back wrong. |
+| Shader back end: SIMD32 discard and spills on Tiger Lake-family parts | The live-pixel flag f1 is copied to a register and back around each scratch SEND so that Wa_1407528679 can build its mask in f1; correct by the model, never run on hardware. Mesa instead drops SIMD32 kernels that spill. |
 | Shader back end: array index of 1D and 2D array textures | Sent in the slot after the last coordinate (v for 1D arrays, r for 2D arrays) and in ai for cube arrays, as Mesa does; the payload table names the slots without saying which carries the layer. TXB and TXL on cube arrays need a fifth parameter TGSI's four components cannot hold: refused. |
 | Shader back end: POSITION.w | Delivered as 1 / (source W), the reciprocal of what the payload holds (Mesa's gl_FragCoord.w); POSITION.xy on Gen12.5 is refused because `pixel_position_code` is (see the fragment gap above). |
 | Shader back end: VERTEXID and INSTANCEID | Taken from one SGV element after the attributes, component 0 and component 1; the target words tell the pipeline state (3DSTATE_VF_SGVS) which. |
-| Shader back end: KILL | A live-pixel flag (f0.1, from the dispatch mask in r1 DW7) cleared by the discards; the render target writes are predicated on it, or carry it as the header's pixel mask. A thread whose pixels are all killed still sends its writes, predicated off, and ends through the EOT of the last one, which is taken to be honoured when every channel is predicated off. |
+| Shader back end: KILL | A live-pixel flag (f0.1 for SIMD8 and SIMD16, f1.0 as two words for SIMD32, from the dispatch mask of each half's subspan register) cleared by the discards; the render target writes are predicated on it, or carry it as the header's pixel mask. A thread whose pixels are all killed still sends its writes, predicated off, and ends through the EOT of the last one, which is taken to be honoured when every channel is predicated off. |
 | Shader back end: Gen11 render target index | Bits 15:12 of the extended descriptor, which the immediate SENDS form cannot hold (bits 31:16 and the length only): written to a0.2 with the SFID in bits 3:0 and sent as SENDS with a register extended descriptor. Not checked on hardware. |
-| Shader back end: no spilling | A program whose live values exceed r2 to r107 (after the payload) is refused with TooLarge. |
+| Shader back end: spill cost | A spilled value is filled before every access and stored after every write, with no reuse of a fill between instructions and no rematerialisation; the choice of what to spill is the longest remaining interval. Correct, not tuned (no hardware to measure on). |
 | EU model of the back-end test: three-source Align1 width | The decoded operands carry a vertical and a horizontal stride but no width: the model takes vstride / hstride, a scalar per row when hstride is 0 and one row when vstride is 0 (source 2 has only hstride). The document gives the stride codes, not how the width follows. |
 | EU model of the back-end test: conditions and predication | A condition modifier writes the flag bits of enabled channels only, a predicated SEND's EOT still ends the thread, and the fake sampler returns its first four parameters; assumptions of the model, as Mesa relies on them. |
 
@@ -381,7 +503,7 @@ scoreboard or a message descriptor here).
 - File: src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.hpp/.cpp
 - Change: parse BGNLOOP, ENDLOOP, BRK and CONT into `gcn::TgsiShader` (with their nesting, as IF/ELSE/ENDIF are), and a COMP processor
   with its block size property and BARRIER.
-- Why: section 18.12's test order (loops, compute with a barrier: checklist K3b) cannot be expressed in the parsed form.
+- Why: section 18.12's test order (loops, compute with a barrier: checklist K3c) cannot be expressed in the parsed form.
 - Without it: vertex and fragment programs without loops compile; a program with loops or a compute stage is refused by the parser.
   The back end's register allocator assumes loop-free live ranges and must extend them over loop bodies when R2 lands.
 
@@ -395,16 +517,18 @@ scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/EuIsa --c
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/EuIsa --no-compile --test IntelEuShaderBackendTest   # one test
 ```
 
-Threads: only IntelEuShaderBackendTest runs threads (four threads compiling through one shared back end on every K2a platform and
+Threads: only IntelEuShaderBackendTest runs threads (four threads compiling through one shared back end on every target of the test and
 comparing with a lone compile); it was also built with `-fsanitize=thread` (flags of tests/run_host_tests.sh without ASan/UBSan, output
-under build/hosttmp/IntelEuTsan) and passed with no report. The other tests are single-threaded: the unit has no shared state.
+under build/hosttmp/IntelEuTsan, `TSAN_OPTIONS=halt_on_error=1`) and passed with no report on all 30 targets (Gen6 to Xe3P, the 4x2
+vertex generator included) in pass 10, and again with the Gen4/5 fragment kernels (K2d2) in the review after pass 11. The other tests are single-threaded: the unit has no shared state.
 
-Twenty-four host tests (`IntelEuShaderBackendTest`: TGSI programs compiled for eight platforms of Gen8 to Gen12.5 with compaction on
+Twenty-four host tests (`IntelEuShaderBackendTest`: TGSI programs compiled for 30 targets from Sandy Bridge to Xe3P (SIMD8/16/32, 4x2 vertex kernels before Gen8) and vertex programs for 965, G45 and Ironlake, with compaction on
 and off, decoded and run on an independent EU model against host references, the metadata and target words, every failure and
 out-of-memory path; `IntelEuWorkaroundTest`: platform lists of every row on 21 platforms and four steppings, each program rewrite and its refusals, the multiply lowerings run on an EU model; `IntelEuAssemblerTest`: kernels with structured flow, JMPI, GOTO/JOIN, HALT and relocations assembled for seven generations and decoded again, builder and assembler refusals, the kernel binary; `IntelEuFixedFunctionTest`: the Gen4 to Gen6 fixed-function kernels' fields, layouts and message sequences;
 `IntelEuCompactionTest`: hand-built compacted words of Gen9, Gen12 and Xe2 against companion rows, round trips of moves, arithmetic,
 immediates and three sources on all 13 compacting generations, every 12-bit immediate of every type, canonicalisation, refusals, 20000
-random words per generation with bit flips, whole kernels with structured branches on every generation, G45 NENOPs, padding): `IntelEuTablesTest` (generated tables against facts written out by hand from the document, generations, types,
+random words per generation with bit flips, whole kernels with structured branches on every generation, 256 nested IF/ELSE layouts per
+generation, G45 NENOPs, padding): `IntelEuTablesTest` (generated tables against facts written out by hand from the document, generations, types,
 immediates, control codes), `IntelEuEncodingTest` (field positions per family, the golden Gen9 kernel with its two SENDS, refusals,
 random round trips on all 14 generations, hostile words and bit flips), `IntelEuSendTest` (SEND field positions of every layout,
 6000 random sends per generation with bit flips, descriptors, `build_send`, end-of-thread messages, r0 header helpers),

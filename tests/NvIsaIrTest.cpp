@@ -406,7 +406,8 @@ void test_textures() {
   r.input(kGen0 + 0, 0.5f);
   r.input(kGen0 + 12, 3.0f);
   CHECK(r.run());
-  CHECK(r.pix(0) == 3.0f && r.pix(4) == 3.0f && r.pix(8) == 2.5f && r.pix(12) == 3.0f);
+  // The cube lookup sees the direction (0.5, 0, 0) scaled to a largest magnitude of 1 (the model's rule): 1.0 + sampler 2.
+  CHECK(r.pix(0) == 3.0f && r.pix(4) == 3.0f && r.pix(8) == 3.0f && r.pix(12) == 3.0f);
   CHECK(c.program.samplers_used == 0x7);
   uint32_t lods = 0;
   for (const IrInst& x : c.program.code)

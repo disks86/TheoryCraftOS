@@ -75,9 +75,9 @@ struct SqInterrupt {
 
 // Decodes ctx0/ctx1 for the level: GFX9 (gfx908, gfx90a), GFX10/10.3, GFX11 to GFX12, GFX12.5. Empty on GFX6 to GFX8, GFX13, and gfx942 /
 // gfx950 (GC 9.4.3 and later use another interrupt class the document does not cover).
-Optional<SqInterrupt> decode_sq_interrupt(const IsaTarget& target, uint32_t ctx0, uint32_t ctx1);
+[[nodiscard]] Optional<SqInterrupt> decode_sq_interrupt(const IsaTarget& target, uint32_t ctx0, uint32_t ctx1);
 // GFX10/10.3: the error code of a CP bad-opcode report, ctx0 [25:10]. Empty on other levels.
-Optional<uint16_t> sq_cp_bad_opcode_code(const IsaTarget& target, uint32_t ctx0);
+[[nodiscard]] Optional<uint16_t> sq_cp_bad_opcode_code(const IsaTarget& target, uint32_t ctx0);
 
 // What amdkfd does with an interrupt (section 14, "Handling order").
 enum class SqIntAction : uint8_t {
@@ -125,7 +125,7 @@ struct SqCmdWrite {
 // [21:20], QUEUE_ID [26:24], VM_ID [31:28]. GFX10 to GFX12.5 offset 0x111B base 0, CMD [3:0], WAVE_ID [20:16], no SIMD_ID.
 [[nodiscard]] SqCmdStatus encode_sq_cmd(const IsaTarget& target, const SqCommand& command, SqCmdWrite* out);
 // The fields of an SQ_CMD value. Empty where the level has no layout or CMD holds a value the level does not define.
-Optional<SqCommand> decode_sq_cmd(const IsaTarget& target, uint32_t value);
+[[nodiscard]] Optional<SqCommand> decode_sq_cmd(const IsaTarget& target, uint32_t value);
 
 // Kill every wave of `vmid`: CMD = KILL, MODE = broadcast, CHECK_VMID = 1. This is amdgpu's soft recovery on GFX9, written under the RLC
 // safe mode; from GFX10 amdgpu does not use it (only amdkfd writes SQ_CMD), but the command has the same fields.

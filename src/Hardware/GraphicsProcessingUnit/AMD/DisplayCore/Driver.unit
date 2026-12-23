@@ -38,10 +38,23 @@ source: AmdDisplayAudio.cpp
 source: AmdDisplayColorCurveTables.cpp
 source: AmdDisplayColorCurve.cpp
 source: AmdDisplayColor.cpp
+source: AmdDisplayLegacyColor.cpp
 source: AmdDisplayHpoDp.cpp
 source: AmdDisplayDpTraining.cpp
 source: AmdDisplayLttpr.cpp
 source: AmdDisplayIps.cpp
+source: AmdDisplayPsrCommands.cpp
+source: AmdDisplayPsr.cpp
+source: AmdDisplayStream.cpp
+source: AmdDisplayBringUp.cpp
+source: AmdDisplayDwb.cpp
+source: AmdDisplayFrlTables.cpp
+source: AmdDisplayHpoFrl.cpp
+source: AmdDisplayFrlTraining.cpp
+source: AmdDisplayDml.cpp
+source: AmdDisplayFams2.cpp
+source: AmdDisplayDlg.cpp
+source: AmdDisplayDceScanout.cpp
 
 test: AmdDisplayVersionTest tests/AmdDisplayVersionTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
 test: AmdDisplayDmubTest tests/AmdDisplayDmubTest.cpp tests/HostThreads.cpp @unit -pthread
@@ -66,3 +79,13 @@ test: AmdDisplayHpoDpTest tests/AmdDisplayHpoDpTest.cpp tests/KernelStubs.cpp sr
 test: AmdDisplayDpTrainingTest tests/AmdDisplayDpTrainingTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
 test: AmdDisplayLttprTest tests/AmdDisplayLttprTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
 test: AmdDisplayIpsTest tests/AmdDisplayIpsTest.cpp tests/HostThreads.cpp @unit -pthread
+test: AmdDisplayPsrTest tests/AmdDisplayPsrTest.cpp tests/HostThreads.cpp @unit -pthread
+test: AmdDisplayStreamTest tests/AmdDisplayStreamTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayBringUpTest tests/AmdDisplayBringUpTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayDwbTest tests/AmdDisplayDwbTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayHpoFrlTest tests/AmdDisplayHpoFrlTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayLegacyColorTest tests/AmdDisplayLegacyColorTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayDmlTest tests/AmdDisplayDmlTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayFams2Test tests/AmdDisplayFams2Test.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayDlgTest tests/AmdDisplayDlgTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayDceScanoutTest tests/AmdDisplayDceScanoutTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit

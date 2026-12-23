@@ -26,6 +26,8 @@
 //    DPCD array (native) or the I2C devices (0x50 EDID with the offset pointer, 0x30 segment pointer), and raises the interrupt.
 //  - The reply FIFO: AUX_DATA = INDEX_WRITE | READ restarts it; the first read is the reply command byte, data byte i reads with
 //    index i in [23:16]; past the end of a (possibly short) reply the index no longer matches.
+//  - With `native` set, native AUX requests go to that IDpcdAux (a training sink) instead of the local DPCD array; a refused request is
+//    a NACK. End-to-end tests join this AUX model to tests/FakeQcomDisplayDpLinkSink.hpp that way.
 //  - Scripted misbehaviour per request: NACK, NACK_DEFER, WRONG_ADDR, hardware time-out, I2C NACK / DEFER (with or without DONE), a PHY
 //    AUX error, no interrupt at all, or a short reply.
 // Assumptions where the document is silent: the reply command byte is 0 (ACK); bytes past the reply read as index 0xff.
@@ -34,6 +36,7 @@
 #include <deque>
 #include <string>
 #include <vector>
+#include "Hardware/GraphicsProcessingUnit/AMD/Dpcd.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpController.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/DisplayMdpDpu/QcomDisplayDpRegisters.hpp"
 #include "RegisterModel.hpp"
@@ -67,6 +70,7 @@ class FakeQcomDisplayDpSink {
   uint32_t mask1 = 0, mask2 = 0;
   bool phy_cleared_sequence_ok = true;   // every PHY clear was 0x1f, 0x9f, 0
   uint32_t phy_clears = 0;
+  hardware::IDpcdAux* native = nullptr;   // where native requests go (null: the `dpcd` array)
 
   explicit FakeQcomDisplayDpSink(EventLog* log = nullptr) : ahb("ahb", 0x100, log), aux("aux", 0x100, log) {
     namespace r = hardware::qcom_display::dp_reg::dp_controller;
@@ -153,7 +157,17 @@ class FakeQcomDisplayDpSink {
       case Misbehave::Nack: return interrupt(st::kNackDefer);
       default: break;
     }
-    if (!q.i2c) {
+    if (!q.i2c && native) {
+      if (q.read) {
+        reply_.resize(q.length);
+        if (!native->dpcd_read(q.address, ByteView(reply_.data(), reply_.size()))) {
+          reply_.clear();
+          return interrupt(st::kNackDefer);
+        }
+      } else if (!native->dpcd_write(q.address, ConstByteView(q.data.data(), q.data.size()))) {
+        return interrupt(st::kNackDefer);
+      }
+    } else if (!q.i2c) {
       if (q.read) {
         for (uint32_t i = 0; i < q.length && q.address + i < dpcd.size(); ++i) reply_.push_back(dpcd[q.address + i]);
       } else {
