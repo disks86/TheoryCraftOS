@@ -295,6 +295,12 @@ struct ModesetConfig {
   bool dp = false;
   DpMn m_n, m_n2;
   bool has_m_n2 = false;
+  // eDP MSO (12.5.2, 12.10.4): the panel takes `mso_links` segments (2 or 4; 0 = no splitter) side by side, each overlapping its
+  // neighbour by `mso_overlap` pixels. The transcoder runs the timing of one segment (`segment`); `mode` stays the whole picture the
+  // pipe, its planes, watermarks and CD clock see.
+  uint8_t mso_links = 0, mso_overlap = 0;
+  ModeTiming segment;
+  const ModeTiming& transcoder_timing() const { return mso_links > 1 ? segment : mode; }
 };
 
 class IntelDisplaySklModeset {

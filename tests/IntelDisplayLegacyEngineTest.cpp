@@ -321,6 +321,37 @@ static void test_bring_up() {
     const uint32_t status = rig.boxes.iosf(0x04, 0x61);
     CHECK(((status >> 6) & 3u) == 0 && ((status >> 10) & 3u) == 0);   // display (3) and DPIO common BC (5) on
     CHECK((rig.mmio.peek(0x182110) & reg::kDpioCmnrst) != 0);
+
+    // Section 7.5, change_cdclk: a DSI pipe needs 320000 on Valleyview. The Punit's DSPFREQSTAT is made to follow DSPFREQGUAR (the rig's
+    // Punit model keeps it); the guarantee level 2, BISOC 12 and the PFI credits are written and the clock recorded.
+    rig.boxes.on_iosf_write([&rig](uint8_t unit, uint32_t address, uint32_t value) {
+      if (unit == 0x04 && address == 0x36) rig.boxes.set_iosf(0x04, 0x36, (value & 0x3FFFFFFFu) | ((value >> 14) & 3u) << 30);
+    });
+    PipeDemand dsi;
+    dsi.pixel_rate_khz = 150000;
+    dsi.dsi = true;
+    CHECK(engine.change_cdclk(ArrayView<const PipeDemand>(&dsi, 1)) == DisplayStatus::Ok && engine.clocks().cdclk_khz == 320000);
+    CHECK(((rig.boxes.iosf(0x04, 0x36) >> 14) & 3u) == 2 && (rig.boxes.iosf(0x03, 0x11) & 0x7Fu) == 12);
+    CHECK(!rig.mmio.writes_to(rig.io.address(reg::kGciControl)).empty());
+    // Already there: nothing is sent.
+    const size_t requests = rig.boxes.iosf_requests().size();
+    CHECK(engine.change_cdclk(ArrayView<const PipeDemand>(&dsi, 1)) == DisplayStatus::Ok && rig.boxes.iosf_requests().size() == requests);
+    // More than the maximum (400000): refused, the clock unchanged.
+    PipeDemand big;
+    big.pixel_rate_khz = 400000;
+    CHECK(engine.change_cdclk(ArrayView<const PipeDemand>(&big, 1)) == DisplayStatus::InvalidArgument && engine.clocks().cdclk_khz == 320000);
+    // 400000 needs the CCK divider, which nothing confirms without a model (and the Punit hook is gone): Timeout, the old value kept.
+    rig.boxes.on_iosf_write([](uint8_t, uint32_t, uint32_t) {});
+    PipeDemand fast;
+    fast.pixel_rate_khz = 340000;   // over 320000 * 0.9: 400000
+    CHECK(engine.change_cdclk(ArrayView<const PipeDemand>(&fast, 1)) == DisplayStatus::Timeout && engine.clocks().cdclk_khz == 320000);
+  }
+  {  // change_cdclk where the CDCLK cannot change, and before initialize().
+    Rig rig(Platform::IvyBridge, Pch::CougarPoint);
+    rig.mmio.poke(0xC6204, 125);
+    IntelDisplayLegacyEngine engine(rig.io, {});
+    CHECK(engine.change_cdclk({}) == DisplayStatus::WrongState);
+    CHECK(engine.initialize() == DisplayStatus::Ok && engine.change_cdclk({}) == DisplayStatus::WrongPlatform);
   }
   {  // Valleyview: the DPIO common well never comes on: Timeout and the display well gated again.
     Rig rig(Platform::Valleyview);

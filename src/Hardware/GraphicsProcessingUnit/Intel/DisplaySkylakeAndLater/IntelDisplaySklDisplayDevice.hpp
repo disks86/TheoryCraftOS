@@ -26,14 +26,18 @@
 //   latencies (12.9.2, 12.9.4), the raw clock, the panel power sequencers and the backlight (12.16.4, 12.16.5), the Type-C read-out
 //   (12.7), the firmware read-out of 7.2 with its PLLs kept (Cx0/LT PLL read-outs on 14+), the interrupts and hot-plug (14.1, 14.3);
 // - connectors from the VBT children (one per DDI: eDP, DP (DP++ kept as a TMDS fallback), HDMI, DVI), their EDID over the AUX channel
-//   (I2C over AUX) for DP and eDP, over GMBUS for HDMI/DVI and DP++ TMDS sinks, with the shared EDID reader (AMD/I2cEdid);
+//   (I2C over AUX) for DP and eDP, over GMBUS for HDMI/DVI and DP++ TMDS sinks, with the shared EDID reader (AMD/I2cEdid); an HDMI
+//   connector behind an LSPCON (12.5.7) is probed and switched to PCON mode at detection, driven as DP, and switched back to PCON
+//   after a resume;
 // - the pipe the firmware lit keeps its mode: its plane is pointed at the handed-in surface (IntelDisplaySklOutput::adopt);
 // - mode sets at an EDID (or, for eDP, the VBT's) timing through IntelDisplaySklOutput (12.1.3): one display (set_mode,
 //   set_display_mode) or a layout of several, one pipe each (apply_layout);
 // - suspend and resume through IntelDisplaySklSuspend (15.3) with the outputs saved and restored, and the display's interrupt routine
 //   on the family unit's shared line (thread half in service());
 // - FBC on the shown plane when the family unit hands in stolen memory (12.16.3): every present() nukes the compressed copy (the CPU
-//   draws into the front buffer, which the hardware tracking does not see), and take_over_for_panic() turns it off.
+//   draws into the front buffer, which the hardware tracking does not see), and take_over_for_panic() turns it off;
+// - self refresh (12.11) on the lit outputs: present() hands the dirty rectangle to each one (selective fetch on 12+, else the
+//   front-buffer flush).
 //
 // Several monitors: apply_layout() puts one rectangle of the picture on each pipe (fb_x/fb_y of the plan), the whole set lit together
 // (status file for what the layout commit does not use). Locking: a kernel::Mutex around every
@@ -71,7 +75,7 @@
 namespace hardware::intel_display_skl {
 
 inline constexpr uint32_t kSklEdidBytes = 512;          // the base block and three extensions (what i2c_edid::read takes)
-inline constexpr uint32_t kSklConnectorTimings = 16;    // the detailed timings kept per monitor
+inline constexpr uint32_t kSklConnectorTimings = 32;    // the timings kept per monitor (DTDs, DisplayID, CTA formats)
 inline constexpr uint32_t kSklMaxModes = 24;
 
 enum class SklDisplayError : uint8_t {
@@ -165,7 +169,18 @@ class IntelDisplaySklDisplayDevice final : public FramebufferGpu,
   const SklConnector* connector(uint32_t index) const { return index < connector_count_ ? &connectors_[index].c : nullptr; }
   const IntelDisplaySklVbt& vbt() const { return vbt_; }
   bool fbc_enabled() const { return fbc_on_; }
+  // FIFO underruns reported on a pipe (15.6: at most one per mode set; reporting is masked after the first).
+  uint32_t underruns(uint8_t pipe) const { return suspend_.underruns(pipe); }
   bool hotplug_polling() const { return polling_; }
+  // The connector's self-refresh data as detection read it.
+  const SklPsrPlan* psr_plan(uint32_t index) const { return index < connector_count_ ? &connectors_[index].psr : nullptr; }
+  // The LSPCON of a connector (12.5.7): the last probe or resume, and the chip (null: none, or not found yet).
+  LspconStatus lspcon_status(uint32_t index) const {
+    return index < connector_count_ ? connectors_[index].lspcon_status : LspconStatus::NotLspcon;
+  }
+  const IntelDisplaySklLspcon* lspcon(uint32_t index) const {
+    return index < connector_count_ && connectors_[index].lspcon.has_value() ? &*connectors_[index].lspcon : nullptr;
+  }
   uint32_t hotplug_events() const { return hotplug_events_; }
 
  private:
@@ -180,9 +195,13 @@ class IntelDisplaySklDisplayDevice final : public FramebufferGpu,
     SklHdmiSink hdmi;
     DpSinkCaps sink;
     bool sink_valid = false;
+    SklPlanExtras extras;                      // the DP sink's FEC and DSC (read with the receiver capabilities)
+    SklPsrPlan psr;                            // the sink's PSR / Panel Replay capabilities and the VBT's PSR data (12.11)
     SklOutputKind drive = SklOutputKind::Dp;   // what a mode set sends (a DP++ port with a TMDS sink: HDMI or DVI)
     Optional<IntelDisplaySklAuxChannel> aux;
     Optional<IntelDisplaySklGmbusBus> ddc;
+    Optional<IntelDisplaySklLspcon> lspcon;    // the LSPCON of the port (12.5.7), probed at the first detection that reaches it
+    LspconStatus lspcon_status = LspconStatus::NotProbed;
   };
   // What suspend saved of an output, for the restore.
   struct Saved {
@@ -201,7 +220,9 @@ class IntelDisplaySklDisplayDevice final : public FramebufferGpu,
   bool tc_port_legacy(uint8_t tc_port) override { return typec_.legacy(tc_port); }
   // --- IDcStateHooks
   bool verify_after_dc_exit() override;
-  void psr_dc_possible(bool possible) override { (void)possible; }   // no PSR session is run by this device
+  // The idle frames of 12.11.3 are at least 6 whatever DC state is allowed, and DC3CO (idle frames 0) is never selected by this
+  // device (15.2): nothing in a running PSR session depends on the change.
+  void psr_dc_possible(bool possible) override { (void)possible; }
   void pps_reset_all() override;
   void pps_unlock() override;
   // --- ICdclkHooks
@@ -251,7 +272,9 @@ class IntelDisplaySklDisplayDevice final : public FramebufferGpu,
   void gmbus() override {   // GMBUS is polled too
     if (config_.events != nullptr) config_.events->gmbus();
   }
+  // Kept for service(), which hands it to the output on that transcoder under the device's lock (an error ends its self refresh).
   void psr(uint8_t transcoder, uint32_t iir) override {
+    if (transcoder < 8) __atomic_fetch_or(&psr_pending_[transcoder], iir, __ATOMIC_RELAXED);
     if (config_.events != nullptr) config_.events->psr(transcoder, iir);
   }
   void opregion_request() override {
@@ -279,17 +302,44 @@ class IntelDisplaySklDisplayDevice final : public FramebufferGpu,
   [[nodiscard]] bool detect(uint32_t index);   // true when anything changed
   void build_modes();
   [[nodiscard]] bool take_over_firmware();
-  [[nodiscard]] bool plan_from_firmware(uint8_t pipe, uint32_t* connector, SklOutputPlan* out);
+  // What a firmware pipe runs (7.2), for the choice between keeping and switching it off.
+  struct FirmwareKind {
+    bool adoptable = false;      // kept with its mode (adopt()); otherwise switched off (retire())
+    bool mst = false;            // an MST stream (12.5.5)
+    uint8_t master = 0;          // its master transcoder
+    bool keep_port = false;      // another MST stream of its port is switched off after it
+  };
+  // The plan of a lit firmware pipe (a joined set's primary for the whole set). False when the pipe is not one this device can
+  // switch off either (a joined set's secondary, DSI, a reserved mode).
+  [[nodiscard]] bool plan_from_firmware(uint8_t pipe, uint32_t* connector, SklOutputPlan* out, FirmwareKind* kind);
   [[nodiscard]] bool scanout_for(uint32_t width, uint32_t height, uint32_t* pitch);
+  // Whether the timing has a plan on this device (from pipe A; a joined set takes the pipes after it).
+  [[nodiscard]] bool drivable(const Connector& k, const SklEdidTiming& t) const;
   [[nodiscard]] bool choose_timing(uint32_t index, uint32_t width, uint32_t height, uint32_t refresh_millihz, SklEdidTiming* out) const;
   [[nodiscard]] bool show(uint32_t index, const SklEdidTiming& timing);
   void stop_all();
   // Lights `count` outputs (plans with their pipes, the connector of each) as one set: the CD clock and the DBUF split for all of them
   // first. `all_or_nothing`: a failing pipe switches off the others too; otherwise the rest stay lit. False when any failed.
   [[nodiscard]] bool light(const uint32_t* connectors, SklOutputPlan* plans, uint32_t count, bool all_or_nothing);
+  // Self refresh (12.11) on every lit output that can have it, once the whole set runs; the count present() looks at.
+  void start_psr_all();
+  void psr_count();
+  // 15.6: FIFO underrun reporting on for `pipes` after their mode set (the debug registers cleared first), off for pipes about to
+  // stop (a pipe being switched off must not report the underrun its shutdown causes).
+  void underruns_on(uint8_t pipes);
+  void underruns_off(uint8_t pipes);
   void dbuf_settled();
   void mbus_unjoin(uint8_t running_pipe);
+  // 12.9.5 with no pipe running: the MBUS joined when the set to light is one pipe A or B (13+ except DG2), un-joined otherwise, and on
+  // 20+ the MDCLK/CDCLK ratio fields for the new state. Returns the joined state the commit's DBUF ranges use.
+  [[nodiscard]] bool mbus_for(uint8_t set);
+  void mdclk_ratio(bool joined);
   [[nodiscard]] SklOutputLinks links_of(Connector& k);
+  [[nodiscard]] SklPlanExtras extras_of(const Connector& k) const;
+  void detect_mso(Connector& k);
+  // The plan of `k` for `t` on the first pipe at or after `first` that carries it (version 11 has no DSC engine for transcoder A, so a
+  // compressed stream starts on pipe B; a joined set needs the pipes after its own). The first pipe's status when none does.
+  [[nodiscard]] OutputStatus plan_on(const Connector& k, const SklEdidTiming& t, uint8_t first, SklOutputPlan* out) const;
   void update_fbc();
   void fbc_off();
   [[nodiscard]] uint8_t active_pipes() const;
@@ -332,6 +382,7 @@ class IntelDisplaySklDisplayDevice final : public FramebufferGpu,
   IntelDisplaySklSignalLevels levels_;
   IntelDisplaySklHdmi hdmi_;
   IntelDisplaySklDip dip_;
+  IntelDisplaySklDsc dsc_;
   IntelDisplaySklCx0Phy cx0_;
   IntelDisplaySklLtPhy lt_;
   IntelDisplaySklTypeCPowerWells tc_power_;
@@ -359,10 +410,14 @@ class IntelDisplaySklDisplayDevice final : public FramebufferGpu,
   uint32_t rawclk_khz_ = 0;
   CdclkConfig cdclk_expected_;     // what the CD clock was last programmed to (checked after a DC5/DC6 exit)
   uint8_t dbuf_expected_ = 0;
+  bool mbus_joined_ = false;       // 12.9.5: the device joined the MBUS for the one pipe A or B it lit
   Saved saved_[4];
   bool started_ = false, taken_over_ = false, irq_attached_ = false, polling_ = false, fbc_on_ = false;
   uint32_t aux_dc_blocks_ = 0;
   uint32_t hotplug_pending_ = 0;   // pins seen by hotplug() and not yet looked at (atomic)
+  uint32_t hotplug_short_ = 0;     // of those, the short pulses (IRQ_HPD; atomic)
+  uint32_t psr_pending_[8] = {};   // PSR interrupt bits per transcoder not yet handed to the output (atomic)
+  uint32_t psr_outputs_ = 0;       // outputs running self refresh (atomic: present() reads it without the lock)
   uint32_t hotplug_events_ = 0;
   uint8_t fbc_pipe_ = 0xFF;
   const char* panel_word_ = "not lit";

@@ -531,8 +531,86 @@ static void test_failures() {
   }
 }
 
+// REMOTE_I2C_READ (DisplayPort 1.2 sideband): the request body, the reply's parse with truncation and bit flips, the port-level read
+// through the hub model and the II2cBus adapter the EDID reader uses.
+static void test_remote_i2c() {
+  const uint8_t offset = 0x80, segment = 1;
+  const MstI2cWrite writes[2] = {{0x30, ConstByteView(&segment, 1)}, {0x50, ConstByteView(&offset, 1)}};
+  uint8_t body[64] = {};
+  const Optional<uint32_t> length = remote_i2c_read_request_body(8, ArrayView<const MstI2cWrite>(writes, 2), 0x50, 128, ByteView(body, sizeof body));
+  CHECK(length.has_value() && length.value() == 12);
+  const uint8_t expect[12] = {0x22, 0x82, 0x30, 1, 1, 0x10, 0x50, 1, 0x80, 0x10, 0x50, 128};
+  bool same = length.has_value();
+  for (uint32_t i = 0; same && i < 12; ++i) same = body[i] == expect[i];
+  CHECK(same);
+  // Fields that do not fit.
+  CHECK(!remote_i2c_read_request_body(16, ArrayView<const MstI2cWrite>(writes, 2), 0x50, 128, ByteView(body, sizeof body)).has_value());
+  CHECK(!remote_i2c_read_request_body(1, ArrayView<const MstI2cWrite>(writes, 2), 0x80, 128, ByteView(body, sizeof body)).has_value());
+  CHECK(!remote_i2c_read_request_body(1, ArrayView<const MstI2cWrite>(writes, 2), 0x50, 0, ByteView(body, sizeof body)).has_value());
+  CHECK(!remote_i2c_read_request_body(1, ArrayView<const MstI2cWrite>(writes, 2), 0x50, 256, ByteView(body, sizeof body)).has_value());
+  const MstI2cWrite four[4] = {writes[0], writes[1], writes[0], writes[1]};
+  CHECK(!remote_i2c_read_request_body(1, ArrayView<const MstI2cWrite>(four, 4), 0x50, 128, ByteView(body, sizeof body)).has_value());
+  const MstI2cWrite empty[1] = {{0x50, ConstByteView{}}};
+  CHECK(!remote_i2c_read_request_body(1, ArrayView<const MstI2cWrite>(empty, 1), 0x50, 128, ByteView(body, sizeof body)).has_value());
+  CHECK(!remote_i2c_read_request_body(1, ArrayView<const MstI2cWrite>(writes, 2), 0x50, 128, ByteView(body, 8)).has_value());   // short out
+
+  // The reply: port, count, bytes; every truncation fails, and a count flipped above the data fails.
+  const uint8_t reply[6] = {0x08, 4, 0xDE, 0xAD, 0xBE, 0xEF};
+  MstRemoteI2cReply parsed;
+  CHECK(parse_remote_i2c_read_reply(ConstByteView(reply, 6), &parsed) && parsed.port == 8 && parsed.bytes.size() == 4 && parsed.bytes[3] == 0xEF);
+  for (uint32_t n = 0; n < 6; ++n) CHECK(!parse_remote_i2c_read_reply(ConstByteView(reply, n), &parsed));
+  for (uint32_t bit = 0; bit < 48; ++bit) {
+    uint8_t flipped[6];
+    for (uint32_t i = 0; i < 6; ++i) flipped[i] = reply[i];
+    flipped[bit / 8] = static_cast<uint8_t>(flipped[bit / 8] ^ (1u << (bit % 8)));
+    MstRemoteI2cReply r;
+    const bool ok = parse_remote_i2c_read_reply(ConstByteView(flipped, 6), &r);
+    // A count above 4 runs past the data; any other flip parses into a view inside the buffer.
+    CHECK(ok == (flipped[1] <= 4));
+    if (ok) CHECK(r.bytes.size() == flipped[1] && r.port == (flipped[0] & 0x0F));
+  }
+
+  // Through the hub: the monitor of port 1 answers, port 3 (unplugged) and port 2 without a monitor are refused with a NAK.
+  Rig rig(Platform::Haswell, Pch::LynxPointH);
+  FakeMstBranch hub;
+  Model model(rig, hub);
+  std::vector<uint8_t> edid(256, 0);
+  for (uint32_t i = 0; i < 256; ++i) edid[i] = static_cast<uint8_t>(i ^ 0x5A);
+  hub.edids[1] = edid;
+  IntelDisplayLegacyDdiMst mst(rig.io, hub, hub.link.caps(), hbr2x4(), port_b());
+  uint8_t out[128] = {};
+  CHECK(mst.remote_i2c_read(1, ArrayView<const MstI2cWrite>(writes + 1, 1), 0x50, ByteView(out, sizeof out)) == DisplayStatus::WrongState);
+  CHECK(mst.link_address(nullptr) == DisplayStatus::WrongState);
+  CHECK(mst.probe(nullptr) == DisplayStatus::Ok && mst.probed());
+  CHECK(mst.remote_i2c_read(1, ArrayView<const MstI2cWrite>(writes + 1, 1), 0x50, ByteView(out, sizeof out)) == DisplayStatus::Ok);
+  CHECK(out[0] == (0x80 ^ 0x5A) && out[127] == (0xFF ^ 0x5A));
+  CHECK(mst.remote_i2c_read(3, ArrayView<const MstI2cWrite>(writes + 1, 1), 0x50, ByteView(out, sizeof out)) == DisplayStatus::NotAvailable);
+  CHECK(mst.remote_i2c_read(2, ArrayView<const MstI2cWrite>(writes + 1, 1), 0x50, ByteView(out, sizeof out)) == DisplayStatus::NotAvailable);
+  hub.i2c_wrong_port = true;
+  CHECK(mst.remote_i2c_read(1, ArrayView<const MstI2cWrite>(writes + 1, 1), 0x50, ByteView(out, sizeof out)) == DisplayStatus::InvalidArgument);
+  hub.i2c_wrong_port = false;
+  hub.i2c_short = true;
+  CHECK(mst.remote_i2c_read(1, ArrayView<const MstI2cWrite>(writes + 1, 1), 0x50, ByteView(out, sizeof out)) == DisplayStatus::InvalidArgument);
+  hub.i2c_short = false;
+  // The EDID reader over the adapter: the whole EDID of port 1.
+  IntelDisplayLegacyMstRemoteI2c bus(mst, 1);
+  uint8_t base = 0;
+  II2cBus::Message messages[2] = {{0x50, false, ByteView(&base, 1)}, {0x50, true, ByteView(out, sizeof out)}};
+  CHECK(bus.transfer(ArrayView<II2cBus::Message>(messages, 2)) && out[0] == 0x5A && bus.last_status() == DisplayStatus::Ok);
+  II2cBus::Message alone[1] = {{0x50, false, ByteView(&base, 1)}};   // no read at the end
+  CHECK(!bus.transfer(ArrayView<II2cBus::Message>(alone, 1)) && bus.last_status() == DisplayStatus::InvalidArgument);
+  // LINK_ADDRESS again: port 8 pulled out.
+  for (FakeMstBranch::Port& p : hub.ports) {
+    if (p.number == 8) p.plugged = false;
+  }
+  MstLinkAddress topology;
+  CHECK(mst.link_address(&topology) == DisplayStatus::Ok && topology.port_count == 5 && !topology.ports[4].plugged);
+  CHECK(mst.stop() == DisplayStatus::Ok && !mst.probed());
+}
+
 int main() {
   test_codec();
+  test_remote_i2c();
   test_replies();
   test_bandwidth();
   test_two_streams();

@@ -26,6 +26,7 @@
 #include <deque>
 #include <map>
 #include <vector>
+#include "Hardware/GraphicsProcessingUnit/AMD/Dpcd.hpp"
 #include "RegisterModel.hpp"
 
 namespace intel_display_legacy_test {
@@ -51,6 +52,9 @@ class FakeAuxSink {
     for (uint32_t i = 0; i < times; ++i) faults_.push_back(fault);
   }
   void clear_faults() { faults_.clear(); }
+  // Native AUX reads and writes go to `sink` instead of this model's DPCD (an MST branch model, for example); a refused access is
+  // answered with a native NACK. I2C over AUX stays with this model.
+  void set_forward(hardware::IDpcdAux* sink) { forward_ = sink; }
   void set_dpcd(uint32_t address, std::initializer_list<uint8_t> bytes) {
     for (uint8_t b : bytes) dpcd_.at(address++) = b;
   }
@@ -122,6 +126,15 @@ class FakeAuxSink {
     if (fault == Fault::NativeDefer) return {0x20};
     if (fault == Fault::NativeNack) return {0x10};
     const bool native = (r.request & 0x8) != 0;
+    if (native && forward_ != nullptr) {
+      if (r.request == 0x9) {
+        std::vector<uint8_t> reply(1u + r.length, 0);
+        if (!forward_->dpcd_read(r.address, ByteView(reply.data() + 1, r.length))) return {0x10};
+        return reply;
+      }
+      if (!forward_->dpcd_write(r.address, ConstByteView(r.data.data(), r.data.size()))) return {0x10};
+      return {0x00};
+    }
     if (native) {
       if (r.request == 0x9) {
         std::vector<uint8_t> reply{0x00};
@@ -184,6 +197,7 @@ class FakeAuxSink {
   uint32_t transactions_ = 0;
   bool i2c_open_ = false;
   bool stuck_ = false;
+  hardware::IDpcdAux* forward_ = nullptr;
 };
 
 }  // namespace intel_display_legacy_test

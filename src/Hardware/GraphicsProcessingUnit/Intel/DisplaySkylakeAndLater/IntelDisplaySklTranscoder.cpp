@@ -526,7 +526,7 @@ ModesetStatus IntelDisplaySklModeset::enable(const ModesetConfig& c) {
     }
   }
   // Step 4: the transcoder belongs to the primary pipe.
-  if (t_.write_transcoder(c.transcoder, c.mode, c.options, c.dp ? &c.m_n : nullptr, c.dp && c.has_m_n2 ? &c.m_n2 : nullptr) != TranscoderStatus::Ok)
+  if (t_.write_transcoder(c.transcoder, c.transcoder_timing(), c.options, c.dp ? &c.m_n : nullptr, c.dp && c.has_m_n2 ? &c.m_n2 : nullptr) != TranscoderStatus::Ok)
       [[unlikely]] {
     undo(c, done);
     return ModesetStatus::Transcoder;

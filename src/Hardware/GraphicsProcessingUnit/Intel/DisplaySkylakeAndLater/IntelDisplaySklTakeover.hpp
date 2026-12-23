@@ -98,6 +98,8 @@ struct FirmwarePipe {
   uint32_t src_width = 0, src_height = 0;   // PIPESRC + 1
   JoinerRole joiner = JoinerRole::None;
   uint8_t joined_pipes = 1;        // a primary's set: 2 or 4
+  uint8_t mso_links = 0;           // ICL_PIPE_DSS_CTL1 splitter on: 2 or 4 eDP MSO segments (0: off)
+  uint8_t mso_overlap = 0;         // its overlap pixels [19:16]
   uint8_t planes = 0;
   FirmwarePipePlane plane[kTakeoverMaxPlanes];
 };

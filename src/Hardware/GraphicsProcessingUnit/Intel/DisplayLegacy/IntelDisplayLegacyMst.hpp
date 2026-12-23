@@ -41,6 +41,7 @@
 #include <stdint.h>
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Dpcd.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/I2cEdid.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyDdi.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyModeSet.hpp"
 #include "Utility/ArrayView.hpp"
@@ -63,7 +64,9 @@ inline constexpr uint8_t kTableUpdated = 0x01, kActHandled = 0x02;
 inline constexpr uint8_t kDownReplyReady = 0x10;              // ESI0 bit 4 DOWN_REP_MSG_RDY (write 1 to clear)
 inline constexpr uint32_t kWindowBytes = 48;                  // one message transaction: header and body chunk
 inline constexpr uint32_t kMaxBodyBytes = 512;                // an assembled reply body (LINK_ADDRESS of 15 ports is 347)
-inline constexpr uint8_t kRequestLinkAddress = 0x01, kRequestAllocatePayload = 0x11;
+inline constexpr uint8_t kRequestLinkAddress = 0x01, kRequestAllocatePayload = 0x11, kRequestRemoteI2cRead = 0x22;
+inline constexpr uint32_t kMaxI2cWrites = 3;                  // REMOTE_I2C_READ: the write count is a two-bit field
+inline constexpr uint32_t kMaxI2cReadBytes = 255;             // and the read length one byte
 inline constexpr uint32_t kSlotsPerMtp = 64;                  // slot 0 carries the MTP header (8b/10b)
 inline constexpr uint32_t kMaxStreams = 3;                    // one per pipe on Haswell/Broadwell
 inline constexpr uint32_t kMaxPorts = 16;                     // ports of one branch (4-bit port numbers)
@@ -106,6 +109,25 @@ struct SidebandHeader {
 // no SDP streams. Empty when a field does not fit or `out` is short.
 [[nodiscard]] Optional<uint32_t> link_address_request_body(ByteView out);
 [[nodiscard]] Optional<uint32_t> allocate_payload_request_body(uint8_t port, uint8_t vcpi, uint16_t pbn, ByteView out);
+
+// REMOTE_I2C_READ (DisplayPort 1.2 standard, the I2C bus of the device behind a branch output port): the write transactions before
+// the read (the EDID offset and the E-DDC segment pointer), each followed by a repeated start, then one read.
+struct MstI2cWrite {
+  uint8_t address = 0;           // 7 bits
+  ConstByteView bytes;           // 1 to 255 bytes
+};
+// Body: the request identifier; port 7:4 and the write count 1:0; per write the address (6:0), its length, the bytes and a byte with
+// no-stop (bit 4: a repeated start follows) and the transaction delay 3:0 (0); then the read address and the read length. Empty when
+// a field does not fit (port above 15, more than three writes, an empty or longer write, a read of 0 bytes, an address above 0x7F) or
+// `out` is short.
+[[nodiscard]] Optional<uint32_t> remote_i2c_read_request_body(uint8_t port, ArrayView<const MstI2cWrite> writes, uint8_t read_address,
+                                                              uint32_t read_bytes, ByteView out);
+struct MstRemoteI2cReply {
+  uint8_t port = 0;
+  ConstByteView bytes;           // a view into the reply's data
+};
+// The ACK data of REMOTE_I2C_READ: port 3:0, the byte count, the bytes. False when the reply is shorter than its count.
+[[nodiscard]] bool parse_remote_i2c_read_reply(ConstByteView data, MstRemoteI2cReply* reply);
 
 // Collects the transactions of one reply (SOMT first, EOMT last, one sequence number) into one body without the chunk CRCs.
 class SidebandReplyAssembler {
@@ -209,6 +231,16 @@ class IntelDisplayLegacyDdiMst {
   [[nodiscard]] DisplayStatus probe(MstLinkAddress* topology);
   // MST mode off in the sink (MSTM_CTRL 0). WrongState while a stream runs.
   [[nodiscard]] DisplayStatus stop();
+  // Whether the last probe() succeeded and stop() has not been called since: the sink runs in MST mode.
+  [[nodiscard]] bool probed() const { return probed_; }
+  // LINK_ADDRESS of the first branch again (the plug state of its ports), with the streams left as they are. WrongState before a
+  // successful probe(); LinkFailed for a NAK or a reply that does not parse; the channel's errors otherwise.
+  [[nodiscard]] DisplayStatus link_address(MstLinkAddress* topology);
+  // REMOTE_I2C_READ on the I2C bus behind branch output port `port`: `writes` (each followed by a repeated start), then a read of
+  // out.size() bytes (1 to 255) from `read_address`. Ok with `out` filled; NotAvailable for a NAK (nothing answers on that bus);
+  // InvalidArgument for a request that does not fit, or a reply for another port or with another byte count; WrongState before
+  // probe(); the channel's errors otherwise.
+  [[nodiscard]] DisplayStatus remote_i2c_read(uint8_t port, ArrayView<const MstI2cWrite> writes, uint8_t read_address, ByteView out);
 
   // Section 12.24 per-stream enable, steps 1 to 3: the first stream brings the port up (SET_POWER D0, MSTM_CTRL again, the DDI port
   // enable of 12.8 with DP_TP_CTL in MST mode and link training), then the stream's slots go into the sink's payload table (part 1:
@@ -274,6 +306,21 @@ class IntelDisplayLegacyDdiMst {
   MstSidebandChannel channel_;
   Stream streams_[mst::kMaxStreams];   // in payload order: streams_[0] starts at slot 1
   uint32_t count_ = 0;
+  bool probed_ = false;
+};
+
+// The I2C bus of the monitor behind a branch output port as an II2cBus (for the EDID reader): the messages of one transfer become one
+// REMOTE_I2C_READ, so a transfer must be up to three writes followed by one read of at most 255 bytes; anything else is refused.
+class IntelDisplayLegacyMstRemoteI2c final : public II2cBus {
+ public:
+  IntelDisplayLegacyMstRemoteI2c(IntelDisplayLegacyDdiMst& mst, uint8_t port) : mst_(mst), port_(port) {}
+  bool transfer(ArrayView<Message> messages) override;
+  [[nodiscard]] DisplayStatus last_status() const { return status_; }
+
+ private:
+  IntelDisplayLegacyDdiMst& mst_;
+  uint8_t port_;
+  DisplayStatus status_ = DisplayStatus::Ok;
 };
 
 // A stream on an MST port as an encoder of the Haswell/Broadwell mode set. `branch_port`: the branch device's output port the

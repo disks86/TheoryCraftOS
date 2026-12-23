@@ -133,6 +133,38 @@ Optional<uint32_t> allocate_payload_request_body(uint8_t port, uint8_t vcpi, uin
   return 5u;
 }
 
+Optional<uint32_t> remote_i2c_read_request_body(uint8_t port, ArrayView<const MstI2cWrite> writes, uint8_t read_address,
+                                                uint32_t read_bytes, ByteView out) {
+  if (port > 15 || writes.size() > mst::kMaxI2cWrites || read_address > 0x7F || read_bytes == 0 || read_bytes > mst::kMaxI2cReadBytes) [[unlikely]] {
+    return {};
+  }
+  ByteWriter writer(out);
+  writer.u8(mst::kRequestRemoteI2cRead);
+  writer.u8(static_cast<uint8_t>(port << 4 | writes.size()));
+  for (const MstI2cWrite& w : writes) {
+    if (w.address > 0x7F || w.bytes.size() == 0 || w.bytes.size() > 0xFF) [[unlikely]] return {};
+    writer.u8(w.address);
+    writer.u8(static_cast<uint8_t>(w.bytes.size()));
+    writer.bytes(w.bytes);
+    writer.u8(0x10);   // no stop: a repeated start follows; no delay
+  }
+  writer.u8(read_address);
+  writer.u8(static_cast<uint8_t>(read_bytes));
+  if (!writer.ok()) [[unlikely]] return {};
+  return static_cast<uint32_t>(writer.position());
+}
+
+bool parse_remote_i2c_read_reply(ConstByteView data, MstRemoteI2cReply* reply) {
+  ByteReader in(data);
+  MstRemoteI2cReply r;
+  r.port = static_cast<uint8_t>(in.u8() & 0x0F);
+  const uint8_t count = in.u8();
+  r.bytes = in.take(count);
+  if (!in.ok()) [[unlikely]] return false;
+  *reply = r;
+  return true;
+}
+
 SidebandReplyAssembler::Step SidebandReplyAssembler::add(ConstByteView data) {
   SidebandHeader h;
   uint32_t n = 0;
@@ -323,7 +355,57 @@ uint32_t IntelDisplayLegacyDdiMst::status_payload_mapping(uint32_t vc) const {
 
 DisplayStatus IntelDisplayLegacyDdiMst::set_mst_mode(bool on) {
   const uint8_t value = on ? static_cast<uint8_t>(mst::kMstEnable | mst::kUpstreamIsSource) : uint8_t{0};
+  if (!on) probed_ = false;
   return aux_.dpcd_write(mst::kMstmCtrl, ConstByteView(&value, 1)) ? DisplayStatus::Ok : DisplayStatus::LinkFailed;
+}
+
+DisplayStatus IntelDisplayLegacyDdiMst::link_address(MstLinkAddress* topology) {
+  if (!probed_) [[unlikely]] return DisplayStatus::WrongState;
+  uint8_t body[1] = {mst::kRequestLinkAddress};
+  SidebandReply reply;
+  const DisplayStatus status = channel_.transact(SidebandHeader{}, ConstByteView(body, 1), &reply);
+  if (status != DisplayStatus::Ok) [[unlikely]] return status;
+  MstLinkAddress parsed;
+  if (reply.nak || !parse_link_address_reply(reply.data, &parsed)) [[unlikely]] return DisplayStatus::LinkFailed;
+  if (topology) *topology = parsed;
+  return DisplayStatus::Ok;
+}
+
+DisplayStatus IntelDisplayLegacyDdiMst::remote_i2c_read(uint8_t port, ArrayView<const MstI2cWrite> writes, uint8_t read_address,
+                                                        ByteView out) {
+  if (!probed_) [[unlikely]] return DisplayStatus::WrongState;
+  uint8_t body[mst::kWindowBytes] = {};
+  const Optional<uint32_t> length =
+      remote_i2c_read_request_body(port, writes, read_address, static_cast<uint32_t>(out.size() < 0x100 ? out.size() : 0x100),
+                                   ByteView(body, sizeof(body)));
+  if (!length.has_value()) [[unlikely]] return DisplayStatus::InvalidArgument;
+  SidebandReply reply;
+  const DisplayStatus status = channel_.transact(SidebandHeader{}, ConstByteView(body, length.value()), &reply);
+  if (status != DisplayStatus::Ok) [[unlikely]] return status;
+  if (reply.nak) return DisplayStatus::NotAvailable;   // nothing acknowledged on that bus (no monitor, or no EDID)
+  MstRemoteI2cReply parsed;
+  if (!parse_remote_i2c_read_reply(reply.data, &parsed) || parsed.port != port || parsed.bytes.size() != out.size()) [[unlikely]] {
+    return DisplayStatus::InvalidArgument;
+  }
+  out.copy_from(parsed.bytes);
+  return DisplayStatus::Ok;
+}
+
+bool IntelDisplayLegacyMstRemoteI2c::transfer(ArrayView<Message> messages) {
+  // Up to three writes, then exactly one read: the shape of REMOTE_I2C_READ (the EDID reader's offset, segment pointer and read).
+  status_ = DisplayStatus::InvalidArgument;
+  if (messages.size() < 1 || messages.size() > mst::kMaxI2cWrites + 1) [[unlikely]] return false;
+  const Message& read = messages[messages.size() - 1];
+  if (!read.read || read.data.size() == 0 || read.data.size() > mst::kMaxI2cReadBytes) [[unlikely]] return false;
+  MstI2cWrite writes[mst::kMaxI2cWrites];
+  const uint32_t write_count = static_cast<uint32_t>(messages.size() - 1);
+  for (uint32_t i = 0; i < write_count; ++i) {
+    if (messages[i].read) [[unlikely]] return false;
+    writes[i].address = messages[i].address;
+    writes[i].bytes = ConstByteView(messages[i].data.data(), messages[i].data.size());
+  }
+  status_ = mst_.remote_i2c_read(port_, ArrayView<const MstI2cWrite>(writes, write_count), read.address, read.data);
+  return status_ == DisplayStatus::Ok;
 }
 
 DisplayStatus IntelDisplayLegacyDdiMst::wait_sink(uint8_t bits) {
@@ -391,6 +473,7 @@ DisplayStatus IntelDisplayLegacyDdiMst::probe(MstLinkAddress* topology) {
     if (status == DisplayStatus::Ok && topology) *topology = parsed;
   }
   if (status != DisplayStatus::Ok) [[unlikely]] (void)set_mst_mode(false);
+  probed_ = status == DisplayStatus::Ok;
   return status;
 }
 

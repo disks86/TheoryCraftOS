@@ -18,7 +18,7 @@
 
 // The display object the Intel family units of Gen2 to Gen8 offer upward (docs/Hardware/DriverArchitecture.md 4.2;
 // docs/Hardware/Intel/DisplayLegacy.md sections 7, 8, 9, 12, 14, 15.7): a linear XRGB8888 framebuffer in the GGTT shown on one pipe
-// (FramebufferGpu), and the connectors of the board with their monitors (IMonitorSource).
+// (FramebufferGpu) on one or more pipes, and the connectors of the board with their monitors (IMonitorSource).
 //
 // initialize() is the whole bring-up of section 7.1:
 //   steps 3 to 8   IntelDisplayLegacyEngine (power wells, clock gating, CDCLK and raw clock, PCH reference clocks, VGA plane off);
@@ -32,8 +32,12 @@
 //   step 10        the display interrupts installed and the hotplug pins of the connectors enabled;
 //   step 11        the watermarks and the first mode through the platform's mode-set sequence (IntelDisplayLegacyPipes).
 //
-// One display at a time: the primary connector is the one the firmware lit, else the built-in panel, else the first connected monitor.
-// set_display_mode() moves the picture to another connector. apply_layout() of several monitors is not offered.
+// The primary connector is the one the firmware lit, else the built-in panel, else the first connected monitor. set_display_mode()
+// moves the picture to one other connector alone. apply_layout() shows a picture of several monitors, one pipe each (up to the
+// platform's pipes): the picture is one framebuffer of the desktop's size, and each pipe's primary plane scans its rectangle out of
+// it (the plane offset of section 9). Outputs bound to a pipe (GMCH LVDS on B, the Valleyview eDP sequencer's pipe, a DSI port's
+// pipe) take theirs first, the others the lowest free pipe whose plan accepts the mode; a layout that cannot be lit is undone and the
+// heads shown before are lit again.
 //
 // Outputs driven here: analog VGA (GMCH, PCH, Valleyview/Cherryview, the Lynx Point DAC through FDI), HDMI/DVI (G4x, PCH,
 // Valleyview/Cherryview ports, DDI), DisplayPort SST (G4x, PCH, Valleyview/Cherryview ports, DDI), eDP on the CPU port A of Ironlake
@@ -45,8 +49,13 @@
 // the chip of the probe table, kept on bit-banging; a TMDS chip's monitor detected by the chip and its EDID on GMBUS_PIN_DPC, polled;
 // an LVDS chip's panel always there, at the mode the firmware drove through the port, or at the modes the chip takes) and the
 // integrated TV encoder of the mobile Gen3/Gen4 parts (section 12.13.4: load detection on a free pipe, the standard of the
-// configuration or set_tv_standard(), the source sizes the standard's plan scales, each its own pipe mode). The other kinds of the
-// output list (SDVO TV outputs, DSI, MST streams) are listed as connectors but reported disconnected (see the status file). An SDVO
+// configuration or set_tv_standard(), the source sizes the standard's plan scales, each its own pipe mode), the MIPI DSI panel of
+// Valleyview/Cherryview (section 12.22: block 52 of DisplayDeviceConfig::vbt_image for its configuration, block 53 for its power
+// sequences, the VBT panel mode at the DSI PLL's pipe clock, CDCLK 320000 on Valleyview, the backlight of 12.22.3 through the providers
+// of the configuration), and DisplayPort MST on DDI B to D of Haswell/Broadwell (section 12.24: a sink with MSTM_CAP is probed in MST
+// mode at its highest link, each output port of the first branch device becomes a connector "DP-n-port" whose monitor's EDID comes
+// over REMOTE_I2C_READ, and each lit one is a stream with its own transcoder and payload on the shared link; the port's own connector
+// then reports nothing). SDVO TV outputs are listed as connectors but reported disconnected (see the status file). An SDVO
 // chip's TMDS outputs that support it signal attach changes on the port's SDVO hotplug pin (SET_ACTIVE_HOT_PLUG, sections 12.13 and
 // 12.18; not on i945G/GM); other SDVO outputs, DVO and TV monitors are found by polling (refresh_connectors).
 //
@@ -76,11 +85,13 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyBacklight.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyBrightness.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyDpcdBacklight.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyDsi.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyDvo.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyEncoders.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyEngine.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyGmbus.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyLvds.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyMst.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyOutputs.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyPipes.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyPps.hpp"
@@ -134,6 +145,18 @@ struct DisplayDeviceConfig {
   const tables::PineviewLatency* pineview_latency = nullptr;   // Pineview CxSR (none: off)
   bool vtd = false;                              // an IOMMU translates display reads (the alignment rule of section 9)
   TvStandard tv_standard = TvStandard::NtscM;    // the integrated TV encoder's standard (12.13.4: not detectable; set_tv_standard())
+  // The MIPI DSI panel of Valleyview/Cherryview (12.22): the VBT image `vbt` was parsed from, for its blocks 52 (the panel's DSI
+  // configuration) and 53 (the panel's power sequences); empty: a DSI output is listed but not driven. Then the providers outside
+  // the display engine the sequences and the backlight use, each optional: the SoC I2C controllers (I2C elements), the PMIC
+  // (panel power and backlight GPIOs, the PMIC PWM), the SoC GPIO communities (GPIO elements, the SoC board GPIOs) and the LPSS PWM
+  // (with `time`). A sequence element whose provider is missing fails alone (NotAvailable; the sequence and the mode set go on, as the
+  // reference does); a backlight whose PWM is missing leaves the panel without brightness control. The image and the providers must
+  // outlive the device.
+  ConstByteView vbt_image;
+  IDsiI2c* dsi_i2c = nullptr;
+  IDsiPmic* dsi_pmic = nullptr;
+  DsiGpioCommunities dsi_gpio;
+  driver::IRegisterSpace* lpss_pwm = nullptr;
   const char* name = "Intel display";
 };
 
@@ -183,6 +206,15 @@ class IntelDisplayLegacyDisplayDevice final : public FramebufferGpu, public IMon
   bool can_set_refresh(uint32_t connector) const override;
   bool set_refresh(uint32_t connector, uint32_t refresh_millihz) override;
   bool set_display_mode(uint32_t connector, uint32_t width, uint32_t height) override;
+  // Several monitors (one per pipe) showing rectangles of one picture: each primary plane fetches the shared scan-out at the
+  // rectangle's offset with the picture's stride. True on chips with more than one pipe.
+  bool supports_multiple_displays() const override { return pipes_.pipe_count() > 1; }
+  // Every placement is checked first (a connected monitor, each connector once, a rectangle inside the picture at a size the monitor
+  // has, no more monitors than pipes, scan-out memory for the picture); then every pipe goes dark and the monitors are lit, the ones
+  // that must run on a given pipe (an LVDS panel on GMCH, the Valleyview/Cherryview eDP panel, a DSI port) first, each other one on
+  // the lowest free pipe whose plan accepts it. When one cannot be lit the pipes that were lit before are lit again as they were
+  // (nothing changes) and false is returned (last_error()). The first placement becomes the primary.
+  bool apply_layout(const ScanoutPlacement* placements, uint32_t count, uint32_t desktop_width, uint32_t desktop_height) override;
 
   // --- For the family unit
   // Section 15.7. The picture comes back on resume with the mode it had.
@@ -217,6 +249,13 @@ class IntelDisplayLegacyDisplayDevice final : public FramebufferGpu, public IMon
   [[nodiscard]] IntelDisplayLegacyPipes& pipes() { return pipes_; }
   [[nodiscard]] DisplayInterrupts& interrupts() { return irq_; }
   [[nodiscard]] bool connected(uint32_t connector) const { return connector < connector_count_ && connectors_[connector].connected; }
+  // The connector `pipe` shows (empty: the pipe is dark), and the corner of the picture's rectangle it shows.
+  [[nodiscard]] Optional<uint32_t> pipe_connector(uint8_t pipe) const {
+    return pipe < kMaxPipes && heads_[pipe].lit ? Optional<uint32_t>(heads_[pipe].connector) : Optional<uint32_t>{};
+  }
+  [[nodiscard]] uint32_t pipe_x(uint8_t pipe) const { return pipe < kMaxPipes ? heads_[pipe].x : 0; }
+  [[nodiscard]] uint32_t pipe_y(uint8_t pipe) const { return pipe < kMaxPipes ? heads_[pipe].y : 0; }
+  [[nodiscard]] uint32_t displays_lit() const { return lit_heads(); }
   // The panel's brightness (see the file comment); nullptr before initialize() and when the board has no panel backlight to adjust.
   [[nodiscard]] hardware::IBacklight* backlight();
   // Whether the panel's brightness goes through the DPCD (12.17.1) rather than the PWM, and the level range and level in use.
@@ -233,6 +272,14 @@ class IntelDisplayLegacyDisplayDevice final : public FramebufferGpu, public IMon
   [[nodiscard]] uint32_t psr_forced_exits() const { return psr_exits_; }
   // The DVO chip the probe found (nullptr: none, or not a DVO platform).
   [[nodiscard]] const DvoDeviceSpec* dvo_spec() const { return dvo_devices_.has_value() ? dvo_devices_->spec() : nullptr; }
+  // DSI (12.22): how block 52 and block 53 parsed (NoDsiChild / NoBlock without a DSI panel), the configuration in use, the backlight
+  // control the VBT names and whether its PWM provider is there.
+  [[nodiscard]] DsiConfigStatus dsi_config_status() const { return dsi_config_status_; }
+  [[nodiscard]] DsiSequencesStatus dsi_sequences_status() const { return dsi_sequences_status_; }
+  [[nodiscard]] const DsiConfig* dsi_config() const { return dsi_ready_ ? &dsi_config_ : nullptr; }
+  [[nodiscard]] Optional<DsiBacklightKind> dsi_backlight_kind_in_use() const {
+    return dsi_backlight_.has_value() ? Optional<DsiBacklightKind>(dsi_backlight_kind_) : Optional<DsiBacklightKind>{};
+  }
 
  private:
   // The IBacklight face of the device (a separate object: IBacklight is an IHardware of its own).
@@ -279,6 +326,7 @@ class IntelDisplayLegacyDisplayDevice final : public FramebufferGpu, public IMon
     Optional<IntelDisplayLegacySdvoEncoder> sdvo;
     Optional<IntelDisplayLegacyDvoEncoder> dvo;
     Optional<IntelDisplayLegacyTvEncoder> tv;
+    Optional<IntelDisplayLegacyDsi> dsi;
     // DVO (section 12.13.3): the chip the probe found on this port, and the panel mode an LVDS chip's firmware drove.
     IDvoChip* dvo_chip = nullptr;
     Optional<intel_display_legacy::DisplayMode> dvo_fixed;
@@ -297,7 +345,17 @@ class IntelDisplayLegacyDisplayDevice final : public FramebufferGpu, public IMon
     uint32_t sdvo_clock_min_khz = 0, sdvo_clock_max_khz = 0;
     uint8_t avi[17] = {};
     InfoframeSet frames;
+    // MST (12.24): a stream connector's parent (the DisplayPort connector of the port) and the branch device's output port it shows;
+    // its encoder and the I2C bus behind the branch port (its EDID).
+    uint32_t mst_parent = kNoParent;
+    uint8_t branch_port = 0;
+    Optional<IntelDisplayLegacyDdiMstEncoder> mst_encoder;
+    Optional<IntelDisplayLegacyMstRemoteI2c> remote_ddc;
+    // The parent: its port in MST mode, and the branch device's ports from the last LINK_ADDRESS.
+    Optional<IntelDisplayLegacyDdiMst> mst;
+    MstLinkAddress topology;
   };
+  static constexpr uint32_t kNoParent = 0xFFFFFFFFu;
 
   // A mode the pipe should run for a connector, with the plane on the scan-out buffer.
   struct Request {
@@ -305,6 +363,15 @@ class IntelDisplayLegacyDisplayDevice final : public FramebufferGpu, public IMon
     uint8_t pipe = 0;
     intel_display_legacy::DisplayMode mode;
     uint32_t bpc = 8;
+  };
+
+  // A pipe that shows a monitor: the connector, the mode it runs and the top-left corner of the rectangle of the picture it shows.
+  struct Head {
+    bool lit = false;
+    uint32_t connector = 0;
+    intel_display_legacy::DisplayMode mode;
+    uint32_t bpc = 8;
+    uint16_t x = 0, y = 0;
   };
 
   void build_connectors();
@@ -349,8 +416,22 @@ class IntelDisplayLegacyDisplayDevice final : public FramebufferGpu, public IMon
   [[nodiscard]] PipeTarget target_of(const Request& request, const ScanoutMemory& scanout, uint32_t stride) const;
   [[nodiscard]] ReadoutClocks readout_clocks() const;
   [[nodiscard]] bool scanout_for(uint32_t width, uint32_t height, ScanoutMemory* out, uint32_t* stride);
-  // Lights `request` (taking over the firmware's pipe when `take_over`), points the framebuffer at it. Records the errors.
+  // Lights `request` alone (taking over the firmware's pipe when `take_over`): every other pipe goes dark, the scan-out holds the mode's
+  // size and the framebuffer is pointed at it. Records the errors.
   [[nodiscard]] bool light(const Request& request, bool take_over);
+  // One pipe of the picture in scanout_ / stride_ at (x, y); the other pipes are left as they are. Records the head and the errors.
+  [[nodiscard]] bool light_head(const Request& request, bool take_over, uint16_t x, uint16_t y);
+  // The head of `pipe` off (the DPCD backlight first when it shows the panel). The caller turns PSR off before.
+  void dark_head(uint8_t pipe);
+  void dark_all();
+  // The head of `pipe` again at `mode` (the same size: a refresh change or a retrain), at the same place of the picture.
+  [[nodiscard]] bool relight_head(uint8_t pipe, const intel_display_legacy::DisplayMode& mode);
+  // The pipe an output must run on (12.16 eDP sequencer, GMCH LVDS, DSI port), empty when any pipe will do.
+  [[nodiscard]] Optional<uint8_t> required_pipe(const Connector& c) const;
+  // The pipe whose head shows `connector` (empty: not lit).
+  [[nodiscard]] Optional<uint8_t> head_of(uint32_t connector) const;
+  [[nodiscard]] bool primary_lit() const { return heads_[pipe_].lit && heads_[pipe_].connector == primary_; }
+  [[nodiscard]] uint32_t lit_heads() const;
   void build_desktop_modes();
   [[nodiscard]] Optional<uint32_t> choose_primary(const PipeReadout* firmware, uint8_t firmware_count, uint8_t* firmware_pipe) const;
   [[nodiscard]] int32_t find_mode(const Connector& c, uint32_t width, uint32_t height, uint32_t refresh_millihz) const;
@@ -370,6 +451,31 @@ class IntelDisplayLegacyDisplayDevice final : public FramebufferGpu, public IMon
   // panel lit.
   void psr_off();
   void psr_on();
+  // The pipe that shows the eDP panel of DDI A (empty: none lit).
+  [[nodiscard]] Optional<uint8_t> psr_head() const;
+  // MST (12.24): whether the connector is a stream of a branch device's port.
+  [[nodiscard]] static bool is_mst_stream(const Connector& c) { return c.mst_parent != kNoParent; }
+  // A DisplayPort connector of DDI B to D whose sink has MSTM_CAP: the port in MST mode (probe, or LINK_ADDRESS again while streams
+  // run), a stream connector for each output port of the branch (kept once made, so the indices stay). False when the sink is not
+  // an MST branch or the probe failed (the port is then driven as SST).
+  [[nodiscard]] bool detect_mst_port(Connector& c);
+  void add_mst_streams(uint32_t parent);
+  void detect_mst_stream(Connector& c);
+  // Short pulse on an MST port whose link lost lock: every stream of the port dark, then lit again (the first retrains the link).
+  void retrain_mst_port(uint32_t parent);
+  // DSI (12.22): the pipe the panel's port runs on (port A: pipe A, port C: pipe B; a dual link either, empty).
+  [[nodiscard]] Optional<uint8_t> dsi_required_pipe(const Connector& c) const;
+  // Block 52 and block 53 of config.vbt_image for the DSI output, the sequence runner and the backlight providers (before
+  // setup_panel(), whose display PWM a DSI panel may use).
+  void setup_dsi();
+  // After setup_panel(): the panel's backlight by the VBT's control type (12.22.3), when its provider is there.
+  void setup_dsi_backlight();
+  // The DSI plan of `mode` on `pipe` (empty when the device has no DSI configuration or the plan refuses it).
+  [[nodiscard]] Optional<DsiPlan> dsi_plan_for(const intel_display_legacy::DisplayMode& mode, uint8_t pipe) const;
+  // The pipe the firmware shows the DSI panel on (a port of it device-ready); empty: the firmware left it dark.
+  [[nodiscard]] Optional<uint8_t> dsi_firmware_pipe(const PipeReadout* firmware, uint8_t firmware_count) const;
+  // Valleyview with a DSI panel lit: CDCLK at least 320000 (7.5), raised before the panel's mode set.
+  [[nodiscard]] DisplayStatus raise_cdclk_for_dsi(uint8_t pipe, const intel_display_legacy::DisplayMode& pipe_mode);
 
   DisplayDeviceConfig config_;
   VbtInfo vbt_;
@@ -397,6 +503,20 @@ class IntelDisplayLegacyDisplayDevice final : public FramebufferGpu, public IMon
   Optional<IntelDisplayLegacyGmbusDvoBus> dvo_dpb_bus_, dvo_ssc_bus_;
   Optional<IntelDisplayLegacyDvoDevices> dvo_devices_;
   bool dvo_probed_ = false;
+  // DSI (12.22): the configuration of block 52, the sequences of block 53 (views into config.vbt_image) and their runner; the
+  // backlight with its PWM provider or DCS packets.
+  DsiConfig dsi_config_;
+  bool dsi_ready_ = false;
+  DsiConfigStatus dsi_config_status_ = DsiConfigStatus::NoDsiChild;
+  DsiSequences dsi_sequences_;
+  DsiSequencesStatus dsi_sequences_status_ = DsiSequencesStatus::NoBlock;
+  Optional<DsiSequenceRunner> dsi_runner_;
+  Optional<DsiPacketFifo> dsi_fifo_;
+  Optional<DsiPmicPwm> dsi_pmic_pwm_;
+  Optional<DsiLpssPwm> dsi_lpss_pwm_;
+  Optional<DsiDcsBacklight> dsi_dcs_;
+  Optional<DsiPanelBacklight> dsi_backlight_;
+  DsiBacklightKind dsi_backlight_kind_ = DsiBacklightKind::DisplayPwm;
   // The integrated TV encoder (one per chip) and its standard.
   Optional<IntelDisplayLegacyTv> tv_;
   TvStandard tv_standard_ = TvStandard::NtscM;
@@ -408,7 +528,7 @@ class IntelDisplayLegacyDisplayDevice final : public FramebufferGpu, public IMon
   OutputList outputs_;
   Connector connectors_[kMaxOutputs];
   uint32_t connector_count_ = 0;
-  kernel::Mutex mutex_;
+  mutable kernel::Mutex mutex_;        // every public entry point, the const readers included
 
   bool initialized_ = false;
   bool installed_ = false;
@@ -417,8 +537,11 @@ class IntelDisplayLegacyDisplayDevice final : public FramebufferGpu, public IMon
   DisplayStatus mode_set_status_ = DisplayStatus::Ok;
   PipePlanCheck plan_check_ = PipePlanCheck::Ok;
   uint32_t primary_ = 0;
-  uint8_t pipe_ = 0;
-  bool lit_ = false;
+  uint8_t pipe_ = 0;                    // the primary's pipe
+  Head heads_[kMaxPipes];               // index: the pipe
+  ScanoutMemory scanout_;               // what the heads show, at stride_
+  uint32_t stride_ = 0;
+  bool layout_ = false;                 // apply_layout() set the picture
   bool taken_over_ = false;
   uint32_t takeover_mismatch_ = 0;
   intel_display_legacy::DisplayMode output_mode_;

@@ -18,6 +18,7 @@
 
 
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyEngine.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyCdclk.hpp"
 
 namespace hardware::intel_display_legacy {
 
@@ -110,6 +111,20 @@ void IntelDisplayLegacyEngine::power_down() {
     (void)chv_phy_common_disable(io_, 0, *config_.chv_phy);
     (void)vlv_display_well_disable(io_, config_.power_hooks);
   }
+}
+
+DisplayStatus IntelDisplayLegacyEngine::change_cdclk(ArrayView<const PipeDemand> pipes) {
+  if (!initialized_) [[unlikely]] return DisplayStatus::WrongState;
+  const Platform p = io_.platform();
+  if (p != Platform::Broadwell && !is_vlv_or_chv(p)) [[unlikely]] return DisplayStatus::WrongPlatform;
+  const uint32_t limit = max_cdclk(io_.chip(), fuses_, clocks_.cdclk_khz);
+  const Optional<CdclkChoice> choice = choose_cdclk(p, pipes, clocks_.vco_khz, limit);
+  if (!choice.has_value()) [[unlikely]] return DisplayStatus::InvalidArgument;
+  if (choice->cdclk == clocks_.cdclk_khz) return DisplayStatus::Ok;
+  const DisplayStatus status = set_cdclk(io_, choice.value(), clocks_.vco_khz);
+  if (status != DisplayStatus::Ok) [[unlikely]] return status;
+  clocks_.cdclk_khz = choice->cdclk;
+  return DisplayStatus::Ok;
 }
 
 DisplayStatus IntelDisplayLegacyEngine::read_clocks() {

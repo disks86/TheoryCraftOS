@@ -18,6 +18,7 @@
 
 
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklConnectors.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklCtaVics.hpp"
 
 namespace hardware::intel_display_skl {
 
@@ -25,7 +26,8 @@ namespace {
 
 constexpr uint32_t kEdidBlock = 128, kDtdBytes = 18;
 constexpr uint32_t kBaseDescriptors = 54;   // the four 18-byte descriptors of block 0
-constexpr uint8_t kCtaTag = 0x02;
+constexpr uint8_t kCtaTag = 0x02, kDisplayIdTag = 0x70;
+constexpr uint32_t kDisplayIdHeader = 4, kDisplayIdTimingBytes = 20;
 
 void append_number(char (&out)[16], const char* stem, uint32_t number) {
   uint32_t n = 0;
@@ -112,7 +114,12 @@ uint32_t skl_build_connectors(const DisplayInfo& info, PchType pch, ArrayView<co
     } else {
       continue;   // analog or an unknown device type: nothing a DDI drives
     }
-    k.type = k.kind == SklOutputKind::Edp ? ConnectorType::Internal
+    // 12.5.7: an LSPCON sits between the DDI and an HDMI connector. The DDI runs DisplayPort to the chip (no TMDS of its own), the
+    // connector is an HDMI one.
+    const bool lspcon = c.lspcon && !c.is_edp() && (c.is_dp() || c.is_hdmi());
+    if (lspcon) k.kind = SklOutputKind::Dp, k.dual_mode = false;
+    k.type = lspcon ? ConnectorType::Hdmi
+             : k.kind == SklOutputKind::Edp ? ConnectorType::Internal
              : k.kind == SklOutputKind::Dp ? ConnectorType::DisplayPort
              : k.kind == SklOutputKind::Hdmi ? ConnectorType::Hdmi
                                              : ConnectorType::Dvi;
@@ -124,9 +131,9 @@ uint32_t skl_build_connectors(const DisplayInfo& info, PchType pch, ArrayView<co
     k.dp_max_lanes = c.dp_max_lanes == 0 ? 4 : c.dp_max_lanes;
     k.dp_max_rate_khz = c.dp_max_link_rate_khz;
     k.hdmi_max_tmds_khz = c.hdmi_max_tmds_khz;
-    k.lspcon = c.lspcon;
-    const uint32_t kind_index = uint32_t(k.kind);
-    append_number(k.name, skl_output_kind_name(k.kind), ++per_kind[kind_index]);
+    k.lspcon = lspcon;
+    const SklOutputKind named = lspcon ? SklOutputKind::Hdmi : k.kind;   // "HDMI-n" for the connector behind an LSPCON
+    append_number(k.name, skl_output_kind_name(named), ++per_kind[uint32_t(named)]);
     used_ports |= 1u << c.port;
     out[count++] = k;
   }
@@ -149,21 +156,142 @@ ModeTiming skl_mode_from_dtd(const VbtPanelTiming& t) {
   return m;
 }
 
+bool skl_cta_vic_timing(uint8_t vic, SklEdidTiming* out) {
+  const uint8_t index = cta::kVicFormat[vic];
+  if (index >= cta::kFormatCount) return false;   // reserved, interlaced or not a VIC
+  const cta::CtaFormat& f = cta::kFormats[index];
+  ModeTiming m;
+  m.clock_khz = f.clock_khz;
+  m.hdisplay = f.hactive, m.hblank_start = f.hactive, m.hblank_end = f.htotal, m.htotal = f.htotal;
+  m.hsync_start = uint32_t{f.hactive} + f.hfront, m.hsync_end = m.hsync_start + f.hsync;
+  m.vdisplay = f.vactive, m.vblank_start = f.vactive, m.vblank_end = f.vtotal, m.vtotal = f.vtotal;
+  m.vsync_start = uint32_t{f.vactive} + f.vfront, m.vsync_end = m.vsync_start + f.vsync;
+  out->mode = m;
+  out->hsync_high = f.hsync_high;
+  out->vsync_high = f.vsync_high;
+  out->source = SklTimingSource::Vic;
+  out->vic = vic;
+  return true;
+}
+
+bool skl_displayid_timing(ConstByteView d, bool type7, uint8_t block_revision, SklEdidTiming* out, bool* preferred) {
+  *preferred = false;
+  if (d.size() < kDisplayIdTimingBytes) [[unlikely]] return false;
+  const uint8_t flags = d[3];
+  if ((flags & 0x10u) != 0) return false;               // interlaced
+  if (((flags >> 5) & 3u) == 1u) return false;          // stereo only (2: mono or stereo, the viewer's choice)
+  auto field = [&](uint32_t at) { return uint32_t{d[at]} | uint32_t{d[at + 1]} << 8; };
+  const uint32_t clock = (uint32_t{d[0]} | uint32_t{d[1]} << 8 | uint32_t{d[2]} << 16) + 1u;   // at most 2^24: no overflow below
+  const uint32_t hactive = field(4) + 1u, hblank = field(6) + 1u, hfront = (field(8) & 0x7FFFu) + 1u, hsync = field(10) + 1u;
+  const uint32_t vactive = field(12) + 1u, vblank = field(14) + 1u, vfront = (field(16) & 0x7FFFu) + 1u, vsync = field(18) + 1u;
+  // Sync inside the blanking: front porch plus sync no longer than the blank.
+  if (hfront + hsync > hblank || vfront + vsync > vblank) [[unlikely]] return false;
+  ModeTiming m;
+  m.clock_khz = type7 ? clock : clock * 10u;
+  m.hdisplay = hactive, m.hblank_start = hactive, m.htotal = hactive + hblank, m.hblank_end = m.htotal;
+  m.hsync_start = hactive + hfront, m.hsync_end = m.hsync_start + hsync;
+  m.vdisplay = vactive, m.vblank_start = vactive, m.vtotal = vactive + vblank, m.vblank_end = m.vtotal;
+  m.vsync_start = vactive + vfront, m.vsync_end = m.vsync_start + vsync;
+  out->mode = m;
+  out->hsync_high = (d[9] & 0x80u) != 0;
+  out->vsync_high = (d[17] & 0x80u) != 0;
+  out->source = SklTimingSource::DisplayId;
+  out->vic = 0;
+  *preferred = (flags & 0x80u) != 0 && (!type7 || (block_revision & 7u) < 2u);
+  return true;
+}
+
+namespace {
+
+// The list being built: equal timings are listed once, the capacity is never passed.
+struct TimingList {
+  ArrayView<SklEdidTiming> out;
+  uint32_t count = 0;
+  uint32_t preferred = 0xFFFFFFFFu;
+  uint32_t native_vic = 0xFFFFFFFFu;
+  // Adds `t`; returns its index (also when it was listed before), or 0xFFFFFFFF when the list is full.
+  uint32_t add(const SklEdidTiming& t) {
+    for (uint32_t i = 0; i < count; ++i) {
+      if (out[i].mode == t.mode && out[i].hsync_high == t.hsync_high && out[i].vsync_high == t.vsync_high) return i;
+    }
+    if (count >= out.size()) return 0xFFFFFFFFu;
+    out[count] = t;
+    return count++;
+  }
+};
+
+// The video data blocks of a CTA-861 data block collection (a CTA extension's bytes 4 to its DTD offset, or a DisplayID CTA block's
+// payload): each short video descriptor names a VIC; 129-192 are VICs 1-64 marked native.
+void cta_video_blocks(ConstByteView collection, TimingList& list) {
+  for (uint32_t at = 0; at < collection.size();) {
+    const uint8_t header = collection[at];
+    const uint32_t length = header & 0x1Fu;
+    if (length > collection.size() - at - 1) break;   // a block that runs past the collection: stop
+    if ((header >> 5) == 2u) {                         // video data block
+      for (const uint8_t svd : collection.subview(at + 1, length)) {
+        const bool native = uint32_t(svd - 129u) < 64u;
+        SklEdidTiming t;
+        if (!skl_cta_vic_timing(native ? uint8_t(svd & 0x7Fu) : svd, &t)) continue;
+        const uint32_t index = list.add(t);
+        if (native && index != 0xFFFFFFFFu && list.native_vic == 0xFFFFFFFFu) list.native_vic = index;
+      }
+    }
+    at += 1 + length;
+  }
+}
+
+// A DisplayID section in an EDID extension block (tag 0x70): the header at byte 1 (version, payload bytes, product type, extension
+// count), the data blocks from byte 5 (tag, revision, payload bytes, payload), then the section checksum. Type I timings (tag 0x03)
+// in version 1.x, type VII (tag 0x22) in version 2.x, 20 bytes each; the CTA DisplayID block (tag 0x81) carries CTA data blocks.
+void displayid_section(ConstByteView block, TimingList& list, uint32_t* preferred_displayid) {
+  const uint8_t version = block[1];
+  const uint32_t bytes = block[2];
+  // Header, payload and the section checksum from byte 1, all before the EDID checksum (byte 127).
+  if (bytes > kEdidBlock - 2 - kDisplayIdHeader - 1) [[unlikely]] return;
+  uint8_t sum = 0;
+  for (const uint8_t b : block.subview(1, kDisplayIdHeader + bytes + 1)) sum = uint8_t(sum + b);
+  if (sum != 0) [[unlikely]] return;
+  const uint32_t major = version >> 4;
+  if (major != 1 && major != 2) [[unlikely]] return;
+  const ConstByteView payload = block.subview(1 + kDisplayIdHeader, bytes);
+  for (uint32_t at = 0; at + 3 <= payload.size();) {
+    const uint8_t tag = payload[at], revision = payload[at + 1];
+    const uint32_t length = payload[at + 2];
+    if (length > payload.size() - at - 3) break;
+    const ConstByteView body = payload.subview(at + 3, length);
+    const bool type1 = major == 1 && tag == 0x03, type7 = major == 2 && tag == 0x22;
+    if ((type1 || type7) && length % kDisplayIdTimingBytes == 0) {
+      for (uint32_t d = 0; d < length; d += kDisplayIdTimingBytes) {
+        SklEdidTiming t;
+        bool marked = false;
+        if (!skl_displayid_timing(body.subview(d, kDisplayIdTimingBytes), type7, revision, &t, &marked)) continue;
+        const uint32_t index = list.add(t);
+        if (marked && index != 0xFFFFFFFFu && *preferred_displayid == 0xFFFFFFFFu) *preferred_displayid = index;
+      }
+    } else if (major == 2 && tag == 0x81) {
+      cta_video_blocks(body, list);
+    }
+    at += 3 + length;
+  }
+}
+
+}  // namespace
+
 uint32_t skl_edid_timings(ConstByteView edid, ArrayView<SklEdidTiming> out, uint32_t* preferred) {
   *preferred = 0xFFFFFFFFu;
-  uint32_t count = 0;
   if (edid.size() < kEdidBlock) [[unlikely]] return 0;
-  auto add = [&](ConstByteView d) {
+  TimingList list{out};
+  auto add_dtd = [&](ConstByteView d) -> uint32_t {
     SklEdidTiming m;
-    if (count < out.size() && descriptor_timing(d, &m)) out[count++] = m;
+    return descriptor_timing(d, &m) ? list.add(m) : 0xFFFFFFFFu;
   };
   const bool first_is_preferred = edid[18] > 1 || edid[19] >= 3 || (edid[24] & 0x02u) != 0;   // EDID 1.3+: always
   for (uint32_t i = 0; i < 4; ++i) {
-    const uint32_t before = count;
-    add(edid.subview(kBaseDescriptors + i * kDtdBytes, kDtdBytes));
-    if (i == 0 && count > before && first_is_preferred) *preferred = 0;
+    const uint32_t index = add_dtd(edid.subview(kBaseDescriptors + i * kDtdBytes, kDtdBytes));
+    if (i == 0 && index != 0xFFFFFFFFu && first_is_preferred) list.preferred = index;
   }
   const uint32_t blocks = edid.size() / kEdidBlock;
+  // DTDs of the CTA extensions first, then DisplayID, then the VICs (in that order, so a list that fills up keeps the exact timings).
   for (uint32_t b = 1; b < blocks; ++b) {
     const ConstByteView block = edid.subview(b * kEdidBlock, kEdidBlock);
     if (block[0] != kCtaTag) continue;
@@ -172,10 +300,85 @@ uint32_t skl_edid_timings(ConstByteView edid, ArrayView<SklEdidTiming> out, uint
     for (uint32_t at = start; at + kDtdBytes <= kEdidBlock - 1; at += kDtdBytes) {
       const ConstByteView d = block.subview(at, kDtdBytes);
       if (d[0] == 0 && d[1] == 0) break;   // the padding after the last DTD
-      add(d);
+      (void)add_dtd(d);
     }
   }
-  return count;
+  uint32_t preferred_displayid = 0xFFFFFFFFu;
+  for (uint32_t b = 1; b < blocks; ++b) {
+    const ConstByteView block = edid.subview(b * kEdidBlock, kEdidBlock);
+    if (block[0] == kDisplayIdTag) displayid_section(block, list, &preferred_displayid);
+  }
+  for (uint32_t b = 1; b < blocks; ++b) {
+    const ConstByteView block = edid.subview(b * kEdidBlock, kEdidBlock);
+    if (block[0] != kCtaTag || block[1] < 3) continue;   // data blocks from CTA revision 3
+    const uint32_t end = block[2] == 0 ? 4u : block[2];   // the data block collection runs from byte 4 to the DTD offset
+    if (end < 4 || end > kEdidBlock - 1) [[unlikely]] continue;
+    cta_video_blocks(block.subview(4, end - 4), list);
+  }
+  // The DisplayID CTA blocks (2.x tag 0x81) were read with their section, before the extension VICs.
+  *preferred = list.preferred != 0xFFFFFFFFu ? list.preferred : preferred_displayid != 0xFFFFFFFFu ? preferred_displayid : list.native_vic;
+  return list.count;
+}
+
+SklEdidMso skl_edid_mso(ConstByteView edid) {
+  SklEdidMso mso;
+  const uint32_t blocks = edid.size() / kEdidBlock;
+  for (uint32_t b = 1; b < blocks; ++b) {
+    const ConstByteView block = edid.subview(b * kEdidBlock, kEdidBlock);
+    if (block[0] != kDisplayIdTag || (block[1] >> 4) != 2u) continue;
+    const uint32_t bytes = block[2];
+    if (bytes > kEdidBlock - 2 - kDisplayIdHeader - 1) [[unlikely]] continue;
+    uint8_t sum = 0;
+    for (const uint8_t v : block.subview(1, kDisplayIdHeader + bytes + 1)) sum = uint8_t(sum + v);
+    if (sum != 0) [[unlikely]] continue;
+    const ConstByteView payload = block.subview(1 + kDisplayIdHeader, bytes);
+    for (uint32_t at = 0; at + 3 <= payload.size();) {
+      const uint32_t length = payload[at + 2];
+      if (length > payload.size() - at - 3) break;
+      const ConstByteView body = payload.subview(at + 3, length);
+      // Tag 0x7E: vendor specific; the VESA one carries OUI, data structure type, then the MSO byte.
+      if (payload[at] == 0x7E && length >= 5 && body[0] == 0x3A && body[1] == 0x02 && body[2] == 0x92) {
+        const uint8_t mode = uint8_t((body[4] >> 5) & 3u);
+        const uint8_t overlap = uint8_t(body[4] & 0x0Fu);
+        mso.streams = mode == 1 ? 2 : mode == 2 ? 4 : 0;   // 3 is reserved: no MSO
+        mso.overlap = mso.streams == 0 ? 0 : overlap > 8 ? uint8_t(8) : overlap;
+        return mso;
+      }
+      at += 3 + length;
+    }
+  }
+  return mso;
+}
+
+bool skl_mso_full_timing(const ModeTiming& seg, uint8_t links, uint8_t overlap, ModeTiming* full) {
+  if (links < 2) [[unlikely]] return false;
+  const uint32_t* fields[] = {&seg.hdisplay, &seg.hblank_start, &seg.hblank_end, &seg.hsync_start, &seg.hsync_end, &seg.htotal};
+  for (const uint32_t* f : fields) {
+    if (*f < overlap || *f - overlap > 0xFFFFu) [[unlikely]] return false;   // the transcoder fields are 16 bits wide at most
+  }
+  if (seg.clock_khz > 0xFFFFFFFFu / links) [[unlikely]] return false;
+  ModeTiming m = seg;
+  m.hdisplay = (seg.hdisplay - overlap) * links, m.hblank_start = (seg.hblank_start - overlap) * links;
+  m.hblank_end = (seg.hblank_end - overlap) * links, m.hsync_start = (seg.hsync_start - overlap) * links;
+  m.hsync_end = (seg.hsync_end - overlap) * links, m.htotal = (seg.htotal - overlap) * links;
+  m.clock_khz = seg.clock_khz * links;
+  *full = m;
+  return true;
+}
+
+bool skl_mso_segment_timing(const ModeTiming& full, uint8_t links, uint8_t overlap, ModeTiming* seg) {
+  if (links < 2) [[unlikely]] return false;
+  const uint32_t fields[] = {full.hdisplay, full.hblank_start, full.hblank_end, full.hsync_start, full.hsync_end, full.htotal, full.clock_khz};
+  for (const uint32_t f : fields) {
+    if (f % links != 0) [[unlikely]] return false;
+  }
+  ModeTiming m = full;
+  m.hdisplay = full.hdisplay / links + overlap, m.hblank_start = full.hblank_start / links + overlap;
+  m.hblank_end = full.hblank_end / links + overlap, m.hsync_start = full.hsync_start / links + overlap;
+  m.hsync_end = full.hsync_end / links + overlap, m.htotal = full.htotal / links + overlap;
+  m.clock_khz = full.clock_khz / links;
+  *seg = m;
+  return true;
 }
 
 SklHdmiSink skl_edid_hdmi(ConstByteView edid) {

@@ -28,8 +28,10 @@
 //   - PP_STATUS: the panel power sequencer finishes at once (on, in the on-idle state, or off);
 //   - GMBUS with one monitor per pin (FakeGmbus of FakeIntelDisplaySklDdc.hpp);
 //   - AUX A with an eDP panel behind it (FakeAuxSink): its DPCD, the EDID over I2C-over-AUX, and link training that completes at once
-//     (clock recovery on pattern 1, equalisation, symbol lock and inter-lane alignment on patterns 2-4), unless `never_trains`.
-// Plus EDIDs with real detailed timings: 1080p60 (and 720p60 in a CTA block with an HDMI vendor block).
+//     (clock recovery on pattern 1, equalisation, symbol lock and inter-lane alignment on patterns 2-4), unless `never_trains`;
+//   - AUX B with an external DisplayPort 1.4 monitor (HBR3 x4), trained the same way.
+// Plus EDIDs with real detailed timings: 1080p60 (and 720p60 in a CTA block with an HDMI vendor block), and DisplayID sections
+// (add_displayid, did_timing) for the timings a DTD cannot carry.
 #pragma once
 #include <stdint.h>
 #include <vector>
@@ -53,6 +55,7 @@ class FakeIntelDisplaySklStolen final : public IFbcStolenMemory {
   bool refuse = false;
   uint64_t stolen_size() const override { return size; }
   bool allocate(uint64_t bytes, uint64_t alignment, uint64_t end, uint64_t* offset) override {
+    if (live == 0) next = 1ull << 20;   // everything was released: start over (a bump allocator would run out after many mode sets)
     const uint64_t at = (next + alignment - 1) & ~(alignment - 1);
     if (refuse || at + bytes > end || at + bytes > size) return false;
     *offset = at;
@@ -130,6 +133,45 @@ inline std::vector<uint8_t> monitor_edid(bool hdmi) {
   return e;
 }
 
+// A DisplayID detailed timing (type I: clock in 10 kHz, type VII: kHz); every field minus one, polarity in bit 15.
+inline std::vector<uint8_t> did_timing(uint32_t clock, uint8_t flags, uint32_t ha, uint32_t hb, uint32_t hf, uint32_t hs, uint32_t va,
+                                       uint32_t vb, uint32_t vf, uint32_t vs, bool hpos = true, bool vpos = false) {
+  std::vector<uint8_t> d;
+  const uint32_t c = clock - 1;
+  d.push_back(uint8_t(c)), d.push_back(uint8_t(c >> 8)), d.push_back(uint8_t(c >> 16)), d.push_back(flags);
+  auto put = [&](uint32_t v) { d.push_back(uint8_t(v)), d.push_back(uint8_t(v >> 8)); };
+  put(ha - 1), put(hb - 1), put((hf - 1) | (hpos ? 0x8000u : 0u)), put(hs - 1);
+  put(va - 1), put(vb - 1), put((vf - 1) | (vpos ? 0x8000u : 0u)), put(vs - 1);
+  return d;
+}
+
+// One data block of a DisplayID section: tag, revision, payload.
+struct DidBlock {
+  uint8_t tag, revision;
+  std::vector<uint8_t> payload;
+};
+// Appends an EDID extension block (tag 0x70) holding one DisplayID section of structure `version` with these data blocks, with the
+// section checksum; the base block's extension count and both EDID checksums are updated.
+inline void add_displayid(std::vector<uint8_t>& e, uint8_t version, const std::vector<DidBlock>& blocks) {
+  const size_t at = e.size();
+  e.resize(at + 128, 0);
+  uint8_t* x = &e[at];
+  x[0] = 0x70, x[1] = version, x[3] = 0, x[4] = 0;
+  size_t n = 5;
+  for (const DidBlock& b : blocks) {
+    x[n] = b.tag, x[n + 1] = b.revision, x[n + 2] = uint8_t(b.payload.size());
+    for (size_t i = 0; i < b.payload.size(); ++i) x[n + 3 + i] = b.payload[i];
+    n += 3 + b.payload.size();
+  }
+  x[2] = uint8_t(n - 5);
+  uint8_t sum = 0;
+  for (size_t i = 1; i < n; ++i) sum = uint8_t(sum + x[i]);
+  x[n] = uint8_t(0 - sum);
+  e[126] = uint8_t(e[126] + 1);
+  edid_checksum(e, 0);
+  edid_checksum(e, at / 128);
+}
+
 // The register side of an Ice Lake/Tiger Lake class display around the core model.
 struct FakeIntelDisplaySklDevice {
   static constexpr uint32_t kEnable = 1u << 31, kLock = 1u << 30, kPowerEnable = 1u << 27, kPowerState = 1u << 26, kIdle = 1u << 7;
@@ -137,6 +179,7 @@ struct FakeIntelDisplaySklDevice {
   RegisterModel& r = core.r;
   ddcfake::FakeGmbus gmbus{r};
   ddcfake::FakeAuxSink aux_a{r, 0x64010};
+  ddcfake::FakeAuxSink aux_b{r, 0x64110};
   bool buffer_stuck = false, pipe_frozen = false, never_trains = false;
   uint32_t frame[4] = {};
 
@@ -173,6 +216,19 @@ struct FakeIntelDisplaySklDevice {
       const uint8_t lane = never_trains || pattern == 0 ? 0 : pattern == 1 ? 0x1 : 0x7;
       aux_a.dpcd[0x202] = aux_a.dpcd[0x203] = uint8_t(lane | lane << 4);
       aux_a.dpcd[0x204] = !never_trains && pattern > 1 ? 0x01 : 0x00;
+    };
+  }
+  // An external DisplayPort 1.4 monitor on AUX B: HBR3 x4 with enhanced framing, TPS3 and TPS4, the EDID over I2C-over-AUX.
+  void dp_monitor(std::vector<uint8_t> edid) {
+    auto& d = aux_b.dpcd;
+    d[0x000] = 0x14, d[0x001] = 0x1E, d[0x002] = 0x84 | 0x40, d[0x003] = 0x81;
+    aux_b.i2c.add_edid(std::move(edid));
+    aux_b.on_transfer = [this] {
+      auto& c = aux_b.dpcd;
+      const uint8_t pattern = c[0x102] & 0x0F;
+      const uint8_t lane = never_trains || pattern == 0 ? 0 : pattern == 1 ? 0x1 : 0x7;
+      c[0x202] = c[0x203] = uint8_t(lane | lane << 4);
+      c[0x204] = !never_trains && pattern > 1 ? 0x01 : 0x00;
     };
   }
   void pll_follows(uint32_t offset) {

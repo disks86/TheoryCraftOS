@@ -31,7 +31,12 @@
 //     down; VC id 0 / start 0 / 63 slots clears the table. Any table write sets "table updated"; writing bit 0 of 0x2C0 clears bits 0
 //     and 1. "ACT handled" is set when the source sends an ACT (act()) after an update.
 //   - ALLOCATE_PAYLOAD to an output port with a plugged peer is acknowledged with the requested PBN; PBN 0 frees the VC id.
-// Switches: not_mst, table_never_updates, act_never_handled, nak_allocate, no_reply, corrupt_reply, wrong_reply_vcpi.
+//   - REMOTE_I2C_READ (0x22): body port 7:4 / write count 1:0, per write address, length, bytes and a no-stop/delay byte, then the read
+//     address and length. The monitor behind a port (`edids`) answers at 0x50 with an offset pointer (a write to 0x50) and the E-DDC
+//     segment pointer (a write to 0x30); the ACK carries port, count and the bytes (0xFF past the EDID's end). A port without a
+//     monitor, or a read of another address, is answered with a NAK.
+// Switches: not_mst, table_never_updates, act_never_handled, nak_allocate, no_reply, corrupt_reply, wrong_reply_vcpi, i2c_wrong_port,
+// i2c_short.
 #pragma once
 #include <stdint.h>
 #include <map>
@@ -69,6 +74,9 @@ class FakeMstBranch final : public hardware::IDpcdAux {
   bool no_reply = false;
   bool corrupt_reply = false;
   bool wrong_reply_vcpi = false;
+  bool i2c_wrong_port = false;   // REMOTE_I2C_READ replies name another port
+  bool i2c_short = false;        // REMOTE_I2C_READ replies carry one byte less than asked
+  std::map<uint8_t, std::vector<uint8_t>> edids;   // the EDID of the monitor behind each output port
 
   // The source sent an ACT (the register model calls this when DP_TP_STATUS reports ACT sent).
   void act() {
@@ -99,7 +107,7 @@ class FakeMstBranch final : public hardware::IDpcdAux {
   const std::map<uint8_t, uint16_t>& allocations() const { return allocations_; }
   int acts() const { return acts_; }
   int requests() const { return requests_; }
-  std::vector<std::string> log;   // "table v s n", "act", "alloc p v pbn", "link_address"
+  std::vector<std::string> log;   // "table v s n", "act", "alloc p v pbn", "link_address", "i2c p segment offset n"
 
   // Independent CRCs (direct form).
   static uint8_t crc4(const std::vector<uint8_t>& nibbles) {
@@ -253,6 +261,45 @@ class FakeMstBranch final : public hardware::IDpcdAux {
         else allocations_[vcpi] = pbn;
         const uint8_t answered = wrong_reply_vcpi ? static_cast<uint8_t>(vcpi + 1) : vcpi;
         reply = {0x11, static_cast<uint8_t>(port << 4), answered, static_cast<uint8_t>(pbn >> 8), static_cast<uint8_t>(pbn)};
+      }
+    } else if (req[0] == 0x22 && req.size() >= 4) {
+      const uint8_t port = req[1] >> 4, writes = req[1] & 3;
+      size_t at = 2;
+      uint8_t segment = 0, offset = 0;
+      bool bad = false;
+      for (uint8_t w = 0; w < writes && !bad; ++w) {
+        if (at + 2 > req.size()) {
+          bad = true;
+          break;
+        }
+        const uint8_t address = req[at] & 0x7F, n = req[at + 1];
+        if (at + 3 + n > req.size() || n == 0) {
+          bad = true;
+          break;
+        }
+        if (address == 0x30) segment = req[at + 2];
+        else if (address == 0x50) offset = req[at + 2];
+        else bad = true;
+        at += 3u + n;
+      }
+      const uint8_t read_address = at + 1 < req.size() ? req[at] & 0x7F : 0;
+      const uint8_t n = at + 1 < req.size() ? req[at + 1] : 0;
+      log.push_back("i2c " + std::to_string(port) + " " + std::to_string(segment) + " " + std::to_string(offset) + " " + std::to_string(n));
+      auto monitor = edids.find(port);
+      bool plugged = false;
+      for (const Port& p : ports) plugged = plugged || (!p.input && p.number == port && p.plugged);
+      if (bad || at + 1 >= req.size() || read_address != 0x50 || monitor == edids.end() || !plugged) {
+        reply = {0xA2};
+        for (int i = 0; i < 16; ++i) reply.push_back(0);
+        reply.push_back(0x04);   // a reason code
+        reply.push_back(0);
+      } else {
+        const uint8_t count = i2c_short ? static_cast<uint8_t>(n - 1) : n;
+        reply = {0x22, static_cast<uint8_t>(i2c_wrong_port ? (port + 1) & 0xF : port), count};
+        for (uint32_t i = 0; i < count; ++i) {
+          const size_t byte = size_t{segment} * 256u + offset + i;
+          reply.push_back(byte < monitor->second.size() ? monitor->second[byte] : 0xFF);
+        }
       }
     } else {
       reply = {static_cast<uint8_t>(0x80 | req[0])};

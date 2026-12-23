@@ -8,7 +8,7 @@ yet (the family units bind the PCI function and hand the display its register sp
 listed in `Units.list`. **Nothing in it has run on hardware**: QEMU emulates no Intel display engine, and everything is tested on the
 host against register models written from the document.
 
-State: implementation pass 16 done (pass 6 of the third series of 6). The checklist below is the plan; ticked items are implemented and tested. Pass 1 finished
+State: implementation pass 21 done (wave 1c, pass 4; pass 16 ended the third series of 6). The checklist below is the plan; ticked items are implemented and tested. Pass 1 finished
 section A (registers, identification), the pcode mailbox (B1, B2) and the DMC and VBT parts of section C (C1-C7). Pass 2 finished
 section B (message bus, Dekel window, DMC wakelock) and section C (finding the VBT, the OpRegion with SWSCI, per-panel VBT data).
 Pass 3 added the power wells (D1), DC states (D2), the CD clock with the raw clock (D4), DBUF/MBUS (D5) and PM demand (D6).
@@ -127,6 +127,90 @@ mode entry could keep a stale timing of an earlier mode list. The interrupt even
 Still open after this review (not gaps with an outside cause; listed in the open gaps): the device object does not choose UHBR, MST,
 DSC, the joiners, VRR, PSR/Panel Replay, HDCP or LSPCON for a monitor, and lists no MIPI DSI panel as a connector, although each of
 those layers is implemented and tested on its own.
+Pass 18 (wave 1c, pass 1): the device's commit now chooses DSC, the big and ultra joiners, uncompressed joining and 128b/132b UHBR
+links. The plan moved to `IntelDisplaySklOutputPlan.cpp` (`skl_output_plan` with `SklPlanExtras`: the sink's FEC and DSC capabilities
+read once per connector with `skl_read_plan_extras`, Thunderbolt mode, the VBT's eDP DSC and joiner permissions): an uncompressed link
+is used when one fits (the lowest 8b/10b, then the UHBR rates source and sink share, `skl_source_uhbr_rates` per PHY), else DSC on
+the widest link (the engines of the transcoder, FEC on external 8b/10b, the slice count of 12.10, the highest bpp the sink, the joiner,
+the 72-bit interface and the CD clock allow), with 2 or 4 pipes when one pipe's width or rate is too much (12.9.5 / 12.10 joiner rules;
+`plan_on` tries the next pipes for a transcoder without an engine). The commit (`IntelDisplaySklOutput`) powers and programs every pipe
+of a joined set (planes showing their slice, watermarks and DBUF per pipe, DSS_CTL joiner bits through `IntelDisplaySklModeset`), the
+DSC engines and their power domain, the sink's DSC enable (DPCD 0x160, undone on failure and on disable), the PPS (DIP or SDP), the
+128b/132b DDI mode with its MST master, VC payload and ACT, and FEC. On version 13+ (not DG2) a single pipe A or B now runs with the
+MBUS joined (MBUS_CTL join, 1x4 hashing, joined DBOX credits and slice table, the 20+ MDCLK ratio fields), and a joined bus is
+un-joined before any other set (the take-over of a joined pipe un-joins after its DBUF update). Tests: IntelDisplaySklOutputPlanTest
+(new: source rates, uncompressed and UHBR plans, DSC plans and every refusal, eDP DSC, the big joiner, reading the extras with every
+truncation and bit flip) and in IntelDisplaySklDisplayDeviceTest an ICL eDP panel on two HBR2 lanes lit with DSC (engines, PPS,
+sink enable, release and a failed training undo it) and an Alder Lake-P device that joins the MBUS for pipe A, keeps it over
+suspend/resume and un-joins it on take-over. The unit check passes (69 sources, 0 warnings, 61 tests).
+Pass 19 (wave 1c, pass 2): the device's commit now runs self refresh (12.11) on an eDP panel and on a DisplayPort sink with Panel
+Replay. The connector's PSR plan (`SklPsrPlan`: the sink's capabilities read at detect with `read_psr_sink_caps`, the VBT's block 9 and
+44 values for the panel) goes with the output plan; `IntelDisplaySklOutput::start_psr` (after the light, and after a take-over for the
+adopted pipes) makes the decision with the commit's facts (guard band, set-context latency, watermark levels, no VRR/CRC/HDCP/DC3CO),
+writes the VSC SDP (`skl_psr_vsc_header`), enables PSR1, PSR2 with hardware tracking or Panel Replay through `IntelDisplaySklPsr` with
+the DG2 Synopsys lane-power hooks, and `alpm_configure` writes the 20+ AUX-less `PORT_ALPM_CTL`/`PORT_ALPM_LFPS_CTL`. Every disable,
+suspend and panel release stops it first; flips wait for the PSR update window; `present()` sends the front-buffer flush
+(`CURSURFLIVE`); PHY transactions and CD clock changes pause and resume it; the PSR error interrupt and the sink's IRQ_HPD errors (the
+eDP hot-plug pin is now enabled for its short pulses) keep it off until the next light. The take-over now also switches off what it
+cannot keep (7.2): a big or ultra joined set (every pipe with its power domain, DSC engines and DSS_CTL joiner bits), a 128b/132b
+stream (VC payload) and MST streams (12.5.5: `VC_PAYLOAD_ALLOC` and ACT on the master's `DP_TP_CTL`, the port kept up until its last
+stream, then the sink's payload table cleared and the link taken down with MST off), before the rest is adopted with the DBUF of the
+set that stays; a retired port without an AUX channel is still switched off on the source side (`retire()` had skipped the DP link
+teardown for every firmware DP port: fixed). Tests (IntelDisplaySklDisplayDeviceTest): PSR1 on an ICL eDP panel (registers, sink
+configuration, VSC, front-buffer flush, release and light again, error interrupt), PSR2 with hardware tracking (IRQ_HPD link CRC
+error, suspend/resume), the refusals (no VBT PSR, no sink PSR, a NACK on the sink enable undone), the take-over of an MST stream next to
+an adopted HDMI pipe, and of an Alder Lake-P big-joiner set. The unit check passes (69 sources, 0 warnings, 61 tests).
+Pass 20 (wave 1c, pass 3): PSR2 and Panel Replay selective fetch (12.11.4) are driven from `present()`: the device hands FramebufferGpu's
+dirty rectangle to each output (`IntelDisplaySklOutput::present_damage`), which maps it into the pipe, computes the SU area
+(`compute_su_area`: Y granularity or DSC slice height, the pipe scaler and version 30 external Panel Replay cases), waits for the
+update window, writes `PSR2_MAN_TRK_CTL`, the early-transport registers and plane 1's SEL_FETCH registers, and arms them with the
+plane's surface write (20+: the `TRANS_PUSH` frame change); a full update is programmed before the enable (12.11.3) and on every flip,
+and stopping self refresh clears every plane's selective-fetch enable. The commit now asks for selective fetch on 12+ (PSR2 on 12-13
+no longer needs hardware tracking, Panel Replay gets SU from 14) and SU early transport on 20+. LSPCON (12.5.7) is driven: a VBT child
+with the flag becomes an HDMI connector ("HDMI-n") driven as DP; detection probes the chip once (ID, PCON mode, vendor OUI) before
+reading the EDID and DPCD over AUX; the plan applies the HDMI sink's TMDS limits (340 MHz without SCDC, the HF-VSDB maximum, HDMI 2.0's
+600 MHz, the VBT cap) and refuses DSC and 128b/132b towards the chip; the commit writes the AVI infoframe through the chip's MCA or
+Parade window (a failure undoes the mode set) instead of the DIP slot; resume waits for the port's live state and switches the chip
+back to PCON. Tests: IntelDisplaySklDisplayDeviceTest (ADL-P eDP PSR2 with selective fetch: the full update before the enable, SU
+areas of drawn lines, nothing sent when nothing was drawn, release and relight, the error that keeps it off; an MCA LSPCON from LS
+mode to a lit HDMI monitor, suspend/resume with the chip back in LS mode, a resume whose live state never comes; an unknown vendor, a
+chip that answers only later, a Parade chip that stays busy and then takes the frame, the board without the flag),
+IntelDisplaySklOutputPlanTest (the LSPCON limits) and IntelDisplaySklConnectorsTest (LSPCON children). The unit check passes (69 sources, 0
+warnings, 61 tests).
+Pass 21 (wave 1c, pass 4): EDID timings beyond the DTDs. `skl_edid_timings` now also takes the timings of DisplayID sections in EDID
+extension blocks (tag 0x70; type I timings in 1.x, type VII in 2.x, the CTA DisplayID block 0x81) and the CTA-861 short video
+descriptors of CTA revision 3+ data block collections (`skl_cta_vic_timing` on a table generated by `generate_cta_vics.py` into
+`IntelDisplaySklCtaVics.hpp`: 129 progressive VICs, native-VIC bytes 129-192 understood), in that order after the DTDs, de-duplicated,
+with the preferred timing the first DTD on EDID 1.3+, else the first DisplayID timing marked preferred, else the first native VIC.
+The device offers only timings a plan can drive (`drivable`: a mode a monitor names but the source cannot reach is not listed, and
+the preferred timing falls back to a drivable one of the same size). eDP MSO (12.5.2) is driven: an eDP 1.4+ panel on version 12+
+whose DPCD 0x7A4 names 2 or 4 links (even, no more than its lanes) is split; the overlap comes from the EDID's VESA DisplayID block
+(`skl_edid_mso`); the EDID's segment timings become the whole picture (`skl_mso_full_timing`); the plan runs the transcoder on one
+segment (`ModesetConfig::segment`, `transcoder_timing()`), every lane, uncompressed, never joined, on the pipes `mso_allowed` names,
+with link M/N from the segment clock and data M times the links; `IntelDisplaySklOutput::mso_configure` writes the splitter of
+`ICL_PIPE_DSS_CTL1` (cleared when the link goes down or a commit fails); Wa_14014971492 starts the PSR2 SU area at line 0; a firmware
+split is read by the take-over and switched off for a mode set of ours. Tests: IntelDisplaySklConnectorsTest (VIC values by hand,
+reserved and interlaced codes, the video data block rules, DisplayID type I/VII by hand, both preferred rules, bad checksums, version
+and tag mismatches, odd lengths, blocks past their section, capacity, the MSO block and the segment/full timings, every truncation and
+bit flip), IntelDisplaySklDisplayDeviceTest (4K60 HDMI 2.0 from a VIC with scrambling, 120 Hz refused, HDMI 1.4 without 4K; a DisplayID
+5K DP monitor on HBR3 through suspend/resume and refused on HBR2; an 8K VIC with DSC, FEC and the big joiner on pipes B+C and refused
+without FEC; an ADL-P MSO panel with PSR2 selective fetch from line 0, release, relight, suspend/resume, a failed training and the
+take-over; four refused splits and a four-link panel without an overlap block). The unit check passes (69 sources, 0 warnings, 61
+tests).
+Review after pass 21: the unit check passes with --clean; the seven generators reproduce their headers byte for byte; all 284 register
+rows of the Registers companion match the generated offsets (checked with a one-off script), and the hand-written MSO, DSS_CTL1,
+pcode, CTA VIC and DisplayID facts match the document or the recorded gaps. Two defects in the device object were fixed. (1) 15.6 was
+not wired into `IntelDisplaySklDisplayDevice`: no pipe ever had FIFO underrun reporting on (`IntelDisplaySklInterrupts` starts with
+it off and nothing called `set_underrun_reporting`), so an underrun was never reported and FBC never reacted to one. The device now
+turns reporting on for the pipes of every commit once they run (`light()`, and the adopted pipes after the take-over's postinstall)
+and off for a pipe before it is switched off (`stop_all`, `disable_outputs`, `release_panel`), so a mode set re-arms it after the
+first underrun masked it. (2) `fifo_underrun()` runs in `service()` before the device lock is taken and used `fbc_` while a commit on
+another thread could be replacing it in `update_fbc()`; it now takes the device lock (order device lock, then the FBC instance lock,
+as the commit). Tests: `test_fifo_underrun` in IntelDisplaySklDisplayDeviceTest (IMR bit 31 open after the light, the report, FBC off,
+a second underrun not reported, re-armed by the next mode set and after suspend/resume) and the new IntelDisplaySklDisplayDeviceThreadsTest
+(a commit thread switching modes, an interrupt thread raising underruns through the line and `service()`, a thread re-reading the
+connectors and the EDID; run under ThreadSanitizer as well, clean). The device test's stolen-memory fake reuses its space once
+everything is released (a bump allocator ran out after many mode sets).
 
 ## Checklist
 
@@ -234,7 +318,8 @@ remaining, `[gap]` recorded under Open gaps with its cause.
 
 - [x] G1 Suspend, resume and runtime suspend (15.3), DC9.
 - [x] G2 FIFO underrun reporting and recovery, display reset (15.6). Reporting (mask after the first underrun, version 35 debug
-  registers, re-enable after a mode set) is in `IntelDisplaySklInterrupts`; FBC off on underrun and the display reset in `IntelDisplaySklSuspend`.
+  registers, re-enable after a mode set) is in `IntelDisplaySklInterrupts`; FBC off on underrun and the display reset in `IntelDisplaySklSuspend`;
+  the device arms reporting after each commit and masks it before a pipe stops (review after pass 21).
 
 ### H. Upper interface and registration (contract 3.14, 4.2)
 
@@ -330,8 +415,8 @@ remaining, `[gap]` recorded under Open gaps with its cause.
 | Section 17 kernel-to-user items | `IntelDisplaySklUserApi.hpp/.cpp` | IntelDisplaySklUserApiTest, IntelDisplaySklCrcThreadsTest | complete: sprite colour key (flag rules, overlay-only, plane-2 destination key from version 9, KEYVAL/KEYMAX/KEYMSK with the plane alpha), the obsolete GET, the pipe of a CRTC, CRC capture (source names, the two dropped results, ring with overflow count, open/close/busy, dead device); the errno values are Linux's |
 | 7.2 firmware take-over | `IntelDisplaySklTakeover.hpp/.cpp` | IntelDisplaySklTakeoverTest | complete for every transcoder (on 14+ the port's PLL read from its C10/C20 or LT PHY, off, unknown without the PHY layer, a dead device), DSI included (DSI0/DSI1 on 11+ with dual link and command mode, MIPI ports A/C with the DSI PLL on Broxton/Gemini Lake): TRANS_DDI_FUNC_CTL decode per version (port, mode, bpc, sync, eDP input, MST master, lanes), the CD clock, DBUF slices, the pipes with their source, joiner role (DSS_CTL1), planes and DBUF ranges, the ports with their PLL (DPLL_CTRL2, Broxton/DG2 port PLLs, DPCLKA, DDI_CLK_SEL with TC gates and TBT clock), the BIOS well requests taken over first, `keep()` with conflict check and roll-back, the mode-set configuration for the first commit |
 | 15.3 suspend, resume, runtime PM; 15.6 underrun reaction, display reset | `IntelDisplaySklSuspend.hpp/.cpp` | IntelDisplaySklSuspendTest | complete over `ISuspendHooks` for the output-level steps: the order of outputs, work flush, interrupts, Type-C early disconnect; the S0ix path that keeps the core with the DMC; uninit and DC9 (version 11+ and Broxton/Gemini Lake, with the PPS reset/unlock) with Wa_14010685332 around it; resume with the workaround bit and DC9 cleared, well sanitize, core init with the DMC reload, interrupts with the live-state check, outputs; runtime PM with hot-plug polling unless PME, the OpRegion state, DC6/DC5 allowed again; FBC off on an underrun; the display reset with clock gating and Wa_14022081154; every failure and wrong-state call |
-| Contract 4.2 upper interface (`FramebufferGpu`, `IMonitorSource`, `IPanelOutput`, the `ISuspendHooks` implementation) | `IntelDisplaySklDeviceHost.hpp`, `IntelDisplaySklDisplayDevice.hpp/.cpp` | IntelDisplaySklDisplayDeviceTest | complete against an Ice Lake model; a layout of an eDP panel and an HDMI monitor on one 3840 x 1080 desktop (pipes A and B, PLANE_OFFSET, S1/S2 powered with their DBUF ranges, DBOX credits, every refusal, suspend/resume with the same split, a failed layout, back to one monitor with S2 released) and the take-over of both pipes; (`tests/FakeIntelDisplaySklDevice.hpp`: the core model, PLLs that lock, DDI buffers leaving idle, TRANSCONF state, a running pipe, the PPS, GMBUS with a monitor per pin, AUX A with an eDP panel that trains): cold start on an HDMI monitor at its preferred timing with the plane on the host's surface and the buffer cleared, the connector list, EDIDs and modes, mode changes and refusals, the firmware's mode kept (no mode set, the plane moved), a firmware pipe on an unknown port switched off, FBC with `present()`, suspend and resume onto a moved surface, hot-plug polling without an interrupt line, the eDP panel lit, released and lit again, a link that never trains, a buffer stuck idle, no monitor, no or misaligned scan-out memory, a broken VBT |
-| Connectors, EDID reading, the commit of one output | `IntelDisplaySklConnectors.hpp/.cpp`, `IntelDisplaySklOutput.hpp/.cpp` | IntelDisplaySklConnectorsTest, IntelDisplaySklDisplayDeviceTest | complete: connectors per VBT child, default pins, EDID timings and vendor blocks with every truncation and every single-bit flip, the plans (TMDS limits, scrambling, the lowest DP link, the eDP rate table, transcoder EDP below 12) |
+| Contract 4.2 upper interface (`FramebufferGpu`, `IMonitorSource`, `IPanelOutput`, the `ISuspendHooks` implementation) | `IntelDisplaySklDeviceHost.hpp`, `IntelDisplaySklDisplayDevice.hpp/.cpp` | IntelDisplaySklDisplayDeviceTest, IntelDisplaySklDisplayDeviceThreadsTest | complete against an Ice Lake model (FIFO underrun reporting per commit, from three threads in the threads test); a layout of an eDP panel and an HDMI monitor on one 3840 x 1080 desktop (pipes A and B, PLANE_OFFSET, S1/S2 powered with their DBUF ranges, DBOX credits, every refusal, suspend/resume with the same split, a failed layout, back to one monitor with S2 released) and the take-over of both pipes; external monitors from CTA VICs (4K60 HDMI 2.0 with scrambling, an 8K DP monitor with DSC, FEC and the big joiner) and DisplayID (5K on HBR3), an ADL-P eDP MSO panel with PSR2; (`tests/FakeIntelDisplaySklDevice.hpp`: the core model, PLLs that lock, DDI buffers leaving idle, TRANSCONF state, a running pipe, the PPS, GMBUS with a monitor per pin, AUX A with an eDP panel that trains): cold start on an HDMI monitor at its preferred timing with the plane on the host's surface and the buffer cleared, the connector list, EDIDs and modes, mode changes and refusals, the firmware's mode kept (no mode set, the plane moved), a firmware pipe on an unknown port switched off, FBC with `present()`, suspend and resume onto a moved surface, hot-plug polling without an interrupt line, the eDP panel lit, released and lit again, a link that never trains, a buffer stuck idle, no monitor, no or misaligned scan-out memory, a broken VBT |
+| Connectors, EDID reading, the plan and the commit of one output | `IntelDisplaySklConnectors.hpp/.cpp`, `IntelDisplaySklOutput.hpp/.cpp`, `IntelDisplaySklOutputPlan.cpp` | IntelDisplaySklConnectorsTest, IntelDisplaySklOutputPlanTest, IntelDisplaySklDisplayDeviceTest | complete for SST: connectors per VBT child, default pins, EDID timings (DTDs, DisplayID type I/VII, CTA VICs from `generate_cta_vics.py`) and vendor blocks (HDMI, the VESA MSO block) with every truncation and every single-bit flip, the plans (TMDS limits, scrambling, the lowest DP link, the eDP rate table, transcoder EDP below 12, UHBR, DSC, the joiners, PSR/Panel Replay) and the commit of each, self refresh with selective fetch from `present()` damage and LSPCON ports included, and the retirement of firmware joined sets, 128b/132b and MST streams, eDP MSO (splitter, segment timing, M/N, Wa_14014971492, take-over); MST, VRR and HDCP in the commit are open gaps |
 | Contract 3.14 registration | none | none | not written (H3, gap: the wave 2 Intel family units bind the PCI function) |
 
 The unit takes every register through `driver::IRegisterSpace` and every wait through `driver::ITimeSource`; the existing display code
@@ -457,10 +542,17 @@ they and this unit are listed in `Units.list`.
 | DPT: the PTE encoding comes from the family unit (`IDptPages`, MemoryAndSubmission document) | 9.3 leaves the GGTT/PTE format to the memory unit |
 | H3 registration: no `register` line, no `IntelDisplaySklRegistration.cpp` | The unit binds no PCI function: the wave 2 Intel family units find it, implement `IIntelDisplaySklHost` (scan-out memory in the GGTT, stolen memory, the interrupt line) and construct and register `IntelDisplaySklDisplayDevice` (contract 3.14) |
 | Layout (`apply_layout`): monitors are given pipes A, B, C, D in placement order; a layout is lit with every pipe off first (no seamless change of a running pipe); FBC runs only on a pipe that shows the picture from its top-left corner; the take-over keeps every lit pipe that can be adopted, all showing the framebuffer from its top-left corner (the firmware's per-pipe offsets are not read back); `set_mode`/`set_display_mode` go back to one monitor | 12.1.3 and 12.9.5 allow changing pipes one by one with the update order of 12.9.5; lighting the set from dark pipes satisfies that order trivially. The CD clock is raised once for the set while no pipe runs (`skl_layout_cdclk`) |
-| MBUS: the device always runs the buses un-joined (12.9.5 joining for a single pipe A or B on 13+ is not used), and un-joins a bus the firmware joined; the un-join path and the slice power of version 12+ are not exercised by the device test (Ice Lake model, version 11) but by the code paths of IntelDisplaySklDbufTest | Joining is an optimisation for one pipe; the device model is Ice Lake |
+| MBUS: the joined bus serves no pipe (pipe select "none") after the device's own mode set, as 12.9.5 says for a pipe that has a mode set; it is not switched to the pipe afterwards | 12.9.5 names the pipe only when it stays active without a mode set, which the device's commits never do (every commit sets the mode) |
 | The device lists no MIPI DSI connector: a laptop whose built-in panel is DSI (VBT child of the MIPI type; Broxton/Gemini Lake and 11+ tablets) gets no panel output from `IntelDisplaySklDisplayDevice`, although `IntelDisplaySklDsi` / `IntelDisplaySklBxtDsi` implement 12.15 | Not written yet: the device's commit (`IntelDisplaySklOutput`) drives DDI ports only |
 | `IntelDisplaySklDeviceConfig::events` forwarding is not exercised by the device test | The device model has no pipe or south interrupt registers; the events themselves are tested in IntelDisplaySklInterruptTest |
-| The device's commit drives 8b/10b DP SST only: no UHBR, MST, DSC, joiner, VRR, PSR, HDCP or LSPCON in `IntelDisplaySklOutput` (the layers are here and tested); a firmware pipe running MST, 128b/132b or a joiner, or whose port clock the take-over could not read, is left as the firmware set it (it is neither adopted nor switched off) | Not a gap of the document's layers (each is implemented and tested in its own file); the device object does not yet choose them for a monitor that needs them (a mode above HBR3 x4, an MST hub, a panel with PSR). A monitor whose mode needs them is refused with `LinkTooSlow` / `BadMode`, never shown wrongly |
+| The device's commit does not choose MST, VRR or HDCP (`IDdiHooks::vrr` is still empty in `IntelDisplaySklOutput`; the layers are implemented and tested in their own files); a firmware DSI pipe is left as the firmware set it | Not written yet (pass 18 did DSC, joiners and UHBR, pass 19 PSR and the take-over, pass 20 selective fetch and LSPCON, pass 21 the EDID timings and eDP MSO). MST in the commit needs the DisplayPort sideband messages (topology, ALLOCATE_PAYLOAD), which the document does not describe (see the MST row below). A monitor whose mode needs MST is refused with `LinkTooSlow` / `BadMode`, never shown wrongly; without VRR/HDCP the picture is shown at a fixed rate and without content protection. The upper interfaces (`IMonitorSource`, `IGraphicsProcessingUnit`) have no request for adaptive sync or content protection, so VRR and HDCP in the device need one of those first (an integration request once the OS has such a request) |
+| No device test drives a UHBR (128b/132b) external monitor: the plan tests and the take-over tests cover UHBR, and the device test drives a joined 8K monitor on 8b/10b | `FakeIntelDisplaySklDevice` models an Ice Lake/Tiger Lake class display; UHBR needs a C20 (14+) or Synopsys (DG2) PHY model, PM demand and the version 14+ power wells in it |
+| EDID: the CTA-861 VIC table (`generate_cta_vics.py`) is written from the CTA-861 standard's format list; its 129 progressive codes were checked value by value against the reference's table (no difference). Interlaced VICs (5, 6, 7, 10, 11, 20-22, 25, 26, 39, 40, 44, 45, 46, 50, 51, 54, 55, 58, 59) and the pixel-repeated 1440-wide ones are left out, because the device drives progressive timings only; VIC 0, 128, 254, 255 are reserved; a VDB in a CTA block of revision below 3 is ignored | The document names VICs without the table; the standard's table is not in the repository |
+| EDID: the DisplayID layout (section header version/bytes/product/extension count, block tag/revision/length, the section checksum over header and payload), the type I (tag 0x03, 1.x, 10 kHz) and type VII (tag 0x22, 2.x, kHz) 20-byte descriptors with every field stored minus one and polarity in bit 15 of the offset fields, flags byte bit 7 preferred (type VII revision 2+: 4:2:0 instead, so no preferred bit), bit 4 interlaced (skipped), bits 6:5 = 1 stereo only (skipped), and the CTA DisplayID block 0x81 | Not in the document; taken from the VESA DisplayID 1.3/2.0 layouts as the reference's parser reads them |
+| eDP MSO: the link count from DPCD 0x7A4 [2:0] (eDP 1.4+, DPCD 0x700 >= 3), refused when odd or above the panel's lanes; the overlap from the DisplayID 2.x VESA vendor block (tag 0x7E, OUI 3A-02-92, byte 4 [6:5] mode and [3:0] overlap, above 8 limited to 8; no block: overlap 0); the EDID and VBT timings describe one segment (full = (segment - overlap) x links for every horizontal field, clock x links); link M/N from the segment clock with data M times the links; MSO only uncompressed (no DSC across the splitter) and on all of the panel's lanes; a firmware split is never adopted (switched off and set again) | 12.5.2 and 12.10.4 give the splitter register and the allowed pipes only; the DPCD field, the EDID block, the segment arithmetic and the M/N scaling are the eDP standard's and the reference's. Never run on an MSO panel |
+| PSR in the device: the VSC SDP header bytes (HB0 0, HB1 7, PSR1 revision 2 length 8, PSR2 revision 4 length 0x0E, Panel Replay revision 6 length 0x10) are the DisplayPort/eDP standards' (checked against the Linux driver); PSR is not started on a joined set of pipes; the 20+ paths through the device (AUX-less ALPM, Panel Replay, SU early transport, the `TRANS_PUSH` frame change of `present_damage`) are tested in IntelDisplaySklPsrTest / IntelDisplaySklSelFetchTest only: `FakeIntelDisplaySklDevice` models an Ice Lake/Tiger Lake class display and has no C10/C20 PHY, PM demand or version 20 power wells to light an eDP panel on version 20 | 12.11 names the SDP without its header and does not say how PSR and the joiner combine |
+| Take-over of MST streams: the sink's payload table is cleared with one ALLOCATE (VC id 0, slot 0, 63 slots), the DisplayPort standard's "clear the table" request; branch devices further down are not told (no sideband messages, as for MST in the commit) | 12.5.5 gives the per-stream order only |
+| Joined pipes: each pipe of a joined set is given the pixel rate clock / pipes and htotal / pipes for its watermarks and CD clock need; DSC always uses the widest link of the plan's list (not the lowest that fits the compressed rate); a 128b/132b SST stream's time slots are the MST PBN computation (`dp_mst_slots`) | 12.9.3 and 12.10 give the per-pipe rules without the joined-set split; the document does not order DSC links |
 | The device needs `DisplayInfo::reference_khz` filled in (the DSSM strap, read by the family unit's identify of 1.2-1.4); the device does not read it itself | Identification belongs to the family unit, which already reads the strap for `base_capabilities` |
 | Without a VBT the defaults of 8.6.6 name no DDC pin: the device uses the pin pair wired to the port per the 12.16.1 table (`skl_default_gmbus_pin`) | The document gives the pins per platform, not per default child |
 | Hot-plug through the interrupt line is wired (`IDisplayInterruptSink::hotplug` records the pins, `service()` re-reads those connectors) but the device test drives only the polling path; the interrupt path itself is tested in IntelDisplaySklInterruptTest | The device model has no south display interrupt registers |
@@ -488,6 +580,8 @@ they and this unit are listed in `Units.list`.
 | Backlight: DCS reads go through `IntelDisplaySklDsiHost` on version 11+ and `IntelDisplaySklBxtDsiHost` on Broxton/Gemini Lake | Both hosts implement `IDsiDcs` |
 | DSC on DSI: the transcoder side (compressed pixel format, timings scaled by compressed/uncompressed bpp, the PPS written through `IDsiHooks::write_dsc_pps` after the panel's init sequence) is in `IntelDisplaySklDsi`; the horizontal scaling rounds each count up | 12.15.1 gives the scaling without its rounding |
 | HDMI: the scrambling status is polled for 200 ms every 10 ms and a sink that does not report it gives `ScramblingNotLive` with the port left enabled; SCDC is cleared on disable; the Type-C DP mode for TMDS uses four lanes | 12.5.6 says "poll the sink's scrambling status" without a time; the disable step follows the reference |
+| Selective fetch in the device: the plane's SU area is re-armed by writing `PLANE_SURF` back with its own value after the SEL_FETCH and `PSR2_MAN_TRK_CTL` writes (and on 20+ the `TRANS_PUSH` send); a `present()` with no dirty rectangle sends nothing, as on the other FramebufferGpu devices (drawing that bypasses FramebufferGpu is not seen) | 12.11.4 says the registers are written per commit and armed, not which write arms a front-buffer update without a flip; the plane's surface write is the arming write of 9.2 |
+| LSPCON in the device: the flag is honoured on any version the VBT sets it (the document names Gen9 boards); the AVI infoframe is the HDMI port's RGB one (default quantisation, VIC 0); the chip's HDR capability is not used (the device sends no HDR metadata); a chip that cannot be probed leaves the connector disconnected (probed again at the next look) | 12.5.7 does not restrict the flag to a version; the device drives 8 bpc RGB only |
 | LSPCON: the expected-mode wait at probe uses the 400 ms settle time (the vendor is known only after the OUI read); a failed hot-plug wait on resume returns `HotplugTimeout` instead of continuing; the Parade token byte is 1 | 12.5.7 gives the order; the token value is "non-zero" |
 | Suspend: the output-level steps (atomic commits, hot-plug live-state check, Type-C early disconnect, OpRegion state, the C10 PLL enable/disable of Wa_14022081154) are calls through `ISuspendHooks`, implemented by `IntelDisplaySklDisplayDevice` (H1f); DC9 is also cleared on a resume this driver did not suspend (firmware may leave it set) | 15.3 / 15.6 describe steps that belong to layers above the core |
 
@@ -545,8 +639,11 @@ IntelDisplaySklHdmiTest (with LSPCON), IntelDisplaySklBxtPhyTest, IntelDisplaySk
 IntelDisplaySklSnpsPhyTest, IntelDisplaySklTypeCTest, IntelDisplaySklTypeCThreadsTest (four ICL ports connecting, setting lanes and
 disconnecting from four threads while a fifth reads the live status; the shared FIA registers stay exact), IntelDisplaySklDscTest, IntelDisplaySklAuxBacklightTest, IntelDisplaySklPsrTest, IntelDisplaySklPsrThreadsTest (commit, interrupt,
 front-buffer and update-wait threads: after an error report PSR stays off until the commit enables again), IntelDisplaySklSelFetchTest, IntelDisplaySklHdcpTest, IntelDisplaySklHdcp2Test, IntelDisplaySklDsiTest, IntelDisplaySklBxtDsiTest,
-IntelDisplaySklUserApiTest, IntelDisplaySklConnectorsTest (every truncation and single-bit flip of a two-block EDID),
-IntelDisplaySklDisplayDeviceTest (the device object on the Ice Lake model), IntelDisplaySklCrcThreadsTest (a producer and a reader per pipe and a thread closing and reopening one
+IntelDisplaySklUserApiTest, IntelDisplaySklConnectorsTest (every truncation and single-bit flip of a two-block EDID, of a four-block
+EDID with DisplayID 1.3 and 2.0 sections, and of the MSO block),
+IntelDisplaySklDisplayDeviceTest (the device object on the Ice Lake model), IntelDisplaySklDisplayDeviceThreadsTest (mode sets,
+FIFO underruns through the interrupt line and `service()`, and connector re-reads from three threads; also run under
+ThreadSanitizer in `build/hosttmp/IntelDisplaySkl/tsan`, clean), IntelDisplaySklCrcThreadsTest (a producer and a reader per pipe and a thread closing and reopening one
 capture: entries arrive in order, none lost beyond the drop count; also run under ThreadSanitizer, clean). The review after pass 16 also ran IntelDisplaySklPcodeThreadsTest, IntelDisplaySklInterruptThreadsTest,
 IntelDisplaySklDdcThreadsTest, IntelDisplaySklPllThreadsTest, IntelDisplaySklTypeCThreadsTest and IntelDisplaySklPsrThreadsTest under
 ThreadSanitizer (`-fsanitize=thread`, the flags of `tests/run_host_tests.sh` otherwise, in `build/hosttmp/sklrev/tsan`): all clean. The DMC and VBT tests
@@ -555,5 +652,6 @@ every single-bit flip.
 
 The register headers are regenerated (byte-identical) with `python3 -I generate_registers.py` in the unit folder, and the power-well
 tables with `python3 -I generate_power_wells.py`, the PLL tables with `python3 -I generate_pll_tables.py`, the buffer translation
-tables with `python3 -I generate_buffer_translations.py`, the DSC rate-control tables with `python3 -I generate_dsc_tables.py`, and the Broxton MIPI registers with
-`python3 -I generate_dsi_registers.py`.
+tables with `python3 -I generate_buffer_translations.py`, the DSC rate-control tables with `python3 -I generate_dsc_tables.py`, the Broxton MIPI registers with
+`python3 -I generate_dsi_registers.py`, and the CTA-861 VIC table with `python3 -I generate_cta_vics.py` (it checks every format's
+porches and refresh rate before writing).

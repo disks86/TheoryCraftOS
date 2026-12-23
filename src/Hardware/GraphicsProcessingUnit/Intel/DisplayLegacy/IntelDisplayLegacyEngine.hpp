@@ -119,6 +119,11 @@ class IntelDisplayLegacyEngine {
   [[nodiscard]] bool initialized() const { return initialized_; }
   [[nodiscard]] bool suspended() const { return suspended_; }
   [[nodiscard]] const EngineClocks& clocks() const { return clocks_; }
+  // Section 7.5: raises or lowers the CDCLK to the choice for `pipes` (choose_cdclk at the platform's maximum) on Broadwell,
+  // Valleyview and Cherryview, and records it in clocks(). Ok without a change when the CDCLK already runs at the choice;
+  // WrongPlatform where the CDCLK cannot change; InvalidArgument when the pipes need more than the maximum; WrongState before
+  // initialize(); set_cdclk's statuses otherwise (the old value stays in clocks()).
+  [[nodiscard]] DisplayStatus change_cdclk(ArrayView<const PipeDemand> pipes);
   [[nodiscard]] const Fuses& fuses() const { return fuses_; }
   [[nodiscard]] const DisplayIo& io() const { return io_; }
 

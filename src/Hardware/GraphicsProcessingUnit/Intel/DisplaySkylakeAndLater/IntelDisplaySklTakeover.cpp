@@ -111,6 +111,8 @@ void IntelDisplaySklTakeover::read_pipe(uint8_t pipe, FirmwarePipe* out) {
   if (info_.version >= 12) {
     const uint32_t dss = r_.read32(reg::IclPipeDssCtl1(pipe));
     if (dss != kAllOnes) {
+      // 12.10.4: bit 31 splitter (eDP MSO), [26:25] 0 two segments, 1 four, [19:16] overlap.
+      if (dss & (1u << 31)) out->mso_links = ((dss >> 25) & 3u) == 1u ? 4 : 2, out->mso_overlap = uint8_t((dss >> 16) & 0xFu);
       if (dss & kUncompressedPrimary) out->joiner = JoinerRole::UncompressedPrimary, out->joined_pipes = 2;
       else if (dss & kUncompressedSecondary) out->joiner = JoinerRole::UncompressedSecondary;
       else if ((dss & kBigJoiner) && (dss & kUltraJoiner)) {

@@ -21,6 +21,8 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/I2cEdid.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyCrt.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyRegisters.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacySidebandRegisters.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy/IntelDisplayLegacyVbtTables.hpp"
 #include "Hardware/Monitor/Edid.hpp"
 #include "Utility/ByteBuffer.hpp"
 
@@ -80,8 +82,14 @@ void set_name(char (&out)[N], const char* prefix, char suffix) {
 // the platform's sequence without building or touching the real output. Its steps refuse: it is never handed to a sequence.
 class PlanProbe final : public IModeSetEncoder {
  public:
-  PlanProbe(uint32_t outputs, PllOutput pll, Optional<DpLinkConfig> link, Optional<uint8_t> dp_port, bool enhanced, bool sdvo)
-      : outputs_(outputs), pll_(pll), link_(link), dp_port_(dp_port), enhanced_(enhanced), sdvo_(sdvo) {}
+  PlanProbe(uint32_t outputs, PllOutput pll, Optional<DpLinkConfig> link, Optional<uint8_t> dp_port, bool enhanced, bool sdvo,
+            bool mst = false)
+      : outputs_(outputs), pll_(pll), link_(link), dp_port_(dp_port), enhanced_(enhanced), sdvo_(sdvo), mst_(mst) {}
+  // An MST stream: the slots of IntelDisplayLegacyDdiMstEncoder (the PBN of the mode on the port's link).
+  Optional<uint32_t> dp_mst_slots(const DisplayMode& mode, uint32_t bpc) const override {
+    if (!mst_ || !link_.has_value()) return {};
+    return mst_slots(mst_pbn(mode.clock_khz, bpc * 3), link_->rate_khz, link_->lanes);
+  }
   bool sdvo_timing() const override { return sdvo_; }
   uint32_t outputs() const override { return outputs_; }
   PllOutput pll_output() const override { return pll_; }
@@ -100,6 +108,7 @@ class PlanProbe final : public IModeSetEncoder {
   Optional<uint8_t> dp_port_;
   bool enhanced_;
   bool sdvo_;
+  bool mst_;
 };
 
 PllOutput pll_output_of(OutputKind kind) {
@@ -162,7 +171,7 @@ IntelDisplayLegacyDisplayDevice::~IntelDisplayLegacyDisplayDevice() {
 // --- Bring-up
 
 bool IntelDisplayLegacyDisplayDevice::is_panel(const Connector& c) const {
-  return c.info.kind == OutputKind::Lvds || c.info.kind == OutputKind::Edp || dvo_lvds(c) ||
+  return c.info.kind == OutputKind::Lvds || c.info.kind == OutputKind::Edp || c.info.kind == OutputKind::Dsi || dvo_lvds(c) ||
          (c.info.kind == OutputKind::Sdvo && sdvo_output_kind(c.sdvo_output) == SdvoOutputKind::Lvds);
 }
 
@@ -232,9 +241,20 @@ void IntelDisplayLegacyDisplayDevice::build_connectors() {
         c.driven = pipes_.gmch() != nullptr && tv_->probe(vbt_tv_present(vbt_), &present) == DisplayStatus::Ok && present;
         break;
       }
-      case OutputKind::Dsi: c.type = ConnectorType::Internal; set_name(c.name, "DSI", suffix); break;
+      case OutputKind::Dsi: {
+        c.type = ConnectorType::Internal;
+        set_name(c.name, "DSI", suffix);
+        // Section 12.22: the panel of block 52, on the output of its first port (a dual link's second port is part of the same panel).
+        const uint8_t bit = info.port == 0 ? kDsiPortA : kDsiPortC;
+        const uint8_t first = (dsi_config_.ports & kDsiPortA) ? kDsiPortA : kDsiPortC;
+        c.driven = dsi_ready_ && bit == first;
+        break;
+      }
     }
-    if (!c.driven || info.kind == OutputKind::Sdvo || info.kind == OutputKind::Dvo || info.kind == OutputKind::Tv) continue;
+    if (!c.driven || info.kind == OutputKind::Sdvo || info.kind == OutputKind::Dvo || info.kind == OutputKind::Tv ||
+        info.kind == OutputKind::Dsi) {
+      continue;
+    }
     if (info.ddc_pin != 0 && gmbus_pin_present(chip, static_cast<GmbusPin>(info.ddc_pin))) {
       c.ddc.emplace(io_, static_cast<GmbusPin>(info.ddc_pin));
     }
@@ -507,13 +527,13 @@ bool IntelDisplayLegacyDisplayDevice::set_tv_standard(TvStandard standard) {
   for (uint32_t i = 0; i < connector_count_; ++i) {
     Connector& c = connectors_[i];
     if (c.info.kind != OutputKind::Tv || !c.driven) continue;
-    const bool on_screen = lit_ && i == primary_;
-    if (!on_screen) {
+    const Optional<uint8_t> head = head_of(i);
+    if (!head.has_value()) {
       (void)detect(c);
       continue;
     }
     // The TV on the screen: its modes in the new standard (the connector load detection found stays), then the same size again.
-    const uint32_t width = output_mode_.hdisplay, height = output_mode_.vdisplay;
+    const uint32_t width = heads_[head.value()].mode.hdisplay, height = heads_[head.value()].mode.vdisplay;
     collect_modes(c);
     if (c.mode_count == 0) [[unlikely]] {
       c.connected = false;
@@ -521,6 +541,18 @@ bool IntelDisplayLegacyDisplayDevice::set_tv_standard(TvStandard standard) {
       return false;
     }
     const int32_t m = find_mode(c, width, height, 0);
+    if (layout_) {
+      // In a layout the TV keeps its rectangle: the same size or nothing (its pipe goes dark).
+      if (m < 0) [[unlikely]] {
+        psr_off();
+        dark_head(head.value());
+        psr_on();
+        error_ = LegacyDisplayError::NoMode;
+        return false;
+      }
+      if (!relight_head(head.value(), c.modes[m])) [[unlikely]] return false;
+      continue;
+    }
     Request request;
     request.connector = i;
     request.pipe = pipe_for(c);
@@ -602,11 +634,19 @@ DisplayStatus IntelDisplayLegacyDisplayDevice::setup_panel() {
   // Section 7.1 step 7: the panel power sequencer (one on these parts' panel paths, Valleyview/Cherryview the one bound to the eDP
   // port) and the backlight PWM.
   const Platform p = io_.platform();
-  if (!outputs_.has(OutputKind::Lvds) && !outputs_.has(OutputKind::Edp)) return DisplayStatus::Ok;
+  const bool lvds_or_edp = outputs_.has(OutputKind::Lvds) || outputs_.has(OutputKind::Edp);
+  // A DSI panel whose VBT names the display PWM (12.22.3): the Valleyview/Cherryview PWM of the panel's pipe, no sequencer (the panel's
+  // power comes from its sequences and GPIOs).
+  const bool dsi_pwm = !lvds_or_edp && dsi_ready_ &&
+                       dsi_backlight_kind(vbt_.bdb_version, vbt_.backlight.control_type) == DsiBacklightKind::DisplayPwm;
+  if (!lvds_or_edp && !dsi_pwm) return DisplayStatus::Ok;
   DisplayStatus status = DisplayStatus::Ok;
   uint8_t pipe = 0;
   uint8_t transcoder = 0;
-  if (is_vlv_or_chv(p)) {
+  if (dsi_pwm) {
+    pipe = dsi_config_.ports == kDsiPortC ? 1 : 0;
+    transcoder = pipe;
+  } else if (is_vlv_or_chv(p)) {
     panel_status_ = setup_vlv_edp_pps(&pipe);
     if (panel_status_ != DisplayStatus::Ok) [[unlikely]] return DisplayStatus::Ok;   // recorded; the eDP connector is not driven
     transcoder = pipe;
@@ -672,13 +712,15 @@ bool IntelDisplayLegacyDisplayDevice::initialize() {
     return false;
   }
   outputs_ = enumerate_outputs(chip, fused_capabilities(chip, engine_->fuses()), engine_->fuses(), read_port_straps(io_), vbt_);
-  // Step 7, then step 9's outputs with their buses.
+  // Step 7, then step 9's outputs with their buses (the DSI panel's VBT blocks first: its backlight may use the display PWM).
+  setup_dsi();
   const DisplayStatus panel = setup_panel();
   if (panel != DisplayStatus::Ok) [[unlikely]] {
     engine_status_ = panel;
     error_ = LegacyDisplayError::Engine;
     return false;
   }
+  setup_dsi_backlight();
   engine_->save_panel_registers();
   build_connectors();
   IntelDisplayLegacyCrtDetect crt(io_);
@@ -690,6 +732,8 @@ bool IntelDisplayLegacyDisplayDevice::initialize() {
     const uint32_t current = dpcd_backlight_->current_level();
     const bool usable = !dpcd_backlight_->driven_by_pin() && current != 0 && current >= range.min && current <= range.max;
     brightness_level_ = usable ? current : range.max;
+  } else if (dsi_backlight_.has_value()) {
+    brightness_level_ = dsi_backlight_->max_level();
   } else if (backlight_ready_) {
     brightness_level_ = backlight_->max_level();
   }
@@ -702,6 +746,9 @@ bool IntelDisplayLegacyDisplayDevice::initialize() {
     PipeReadout r;
     if (read_pipe(io_, pipe, clocks, &r) == DisplayStatus::Ok) firmware[firmware_count++] = r;
   }
+  // Section 12.22: the panel's board GPIOs taken over in the state the firmware left (the panel on when a port of it is device-ready).
+  if (dsi_runner_.has_value()) (void)dsi_runner_->take_over(dsi_firmware_pipe(firmware, firmware_count).has_value());   // the power-on
+                                                                                                                        // sequence sets them again
   uint8_t firmware_pipe = 0xFF;
   const Optional<uint32_t> primary = choose_primary(firmware, firmware_count, &firmware_pipe);
   // Step 10: interrupts and hotplug (before the mode set, whose vblank events need them installed).
@@ -726,7 +773,16 @@ bool IntelDisplayLegacyDisplayDevice::initialize() {
     // Fastboot: the mode the firmware runs on the connector, on its pipe.
     for (uint8_t i = 0; i < firmware_count; ++i) {
       const PipeReadout& r = firmware[i];
-      if (r.pipe != firmware_pipe || r.mode.clock_khz == 0) continue;
+      if (r.pipe != firmware_pipe) continue;
+      if (c.info.kind == OutputKind::Dsi) {
+        // Section 12.22: a DSI pipe is never adopted (the readout sees neither the port nor the DSI PLL, and gives the pipe mode, not
+        // the panel's): the take-over runs the output's disable steps on the firmware's pipe and lights the panel mode there.
+        if (!dsi_plan_for(c.modes[c.preferred], r.pipe).has_value()) break;
+        request.pipe = r.pipe;
+        keep = true;
+        break;
+      }
+      if (r.mode.clock_khz == 0) continue;
       // A TV pipe runs the plan of a source mode, an SDVO panel's pipe the chip's input timing: the readout gives back neither output
       // mode (12.13.2, 12.13.4), so they are lit again from their own modes.
       if (c.info.kind == OutputKind::Tv || (c.info.kind == OutputKind::Sdvo && sdvo_output_kind(c.sdvo_output) == SdvoOutputKind::Lvds)) break;
@@ -775,15 +831,21 @@ Optional<uint32_t> IntelDisplayLegacyDisplayDevice::choose_primary(const PipeRea
   // A plain index with a "none" value rather than an Optional: GCC's -Wmaybe-uninitialized misreads the Optional's storage here.
   constexpr uint32_t kNoConnector = 0xFFFFFFFFu;
   uint32_t lit = kNoConnector;
+  // The readout does not see DSI ports: a DSI panel is the firmware's when a port of it is device-ready (on that pipe).
+  const Optional<uint8_t> dsi_pipe = dsi_firmware_pipe(firmware, firmware_count);
   for (uint8_t i = 0; i < firmware_count; ++i) {
     const PipeReadout& r = firmware[i];
-    if (!r.active || r.outputs == 0) continue;
+    const bool dsi_here = dsi_pipe.has_value() && dsi_pipe.value() == r.pipe;
+    if (!r.active || (r.outputs == 0 && !dsi_here)) continue;
     for (uint32_t k = 0; k < connector_count_; ++k) {
       const Connector& c = connectors_[k];
-      if (!c.driven || !c.connected || c.mode_count == 0 || !(r.outputs & c.info.output_bit)) continue;
+      const bool shown = c.info.kind == OutputKind::Dsi ? dsi_here : (r.outputs & c.info.output_bit) != 0;
+      if (!c.driven || !c.connected || c.mode_count == 0 || !shown || is_mst_stream(c)) continue;
       const bool dp_kind = c.info.kind == OutputKind::DisplayPort || c.info.kind == OutputKind::Edp;
       if (is_ddi(io_.platform()) && c.info.kind != OutputKind::Vga && dp_kind != r.dp) continue;   // DP and HDMI share a DDI bit
-      if (lit == kNoConnector || (is_panel(c) && !is_panel(connectors_[lit]))) {
+      // A panel before other monitors, and a lit DSI panel before every other output: it must go through its own take-over.
+      const bool dsi_first = c.info.kind == OutputKind::Dsi && lit != kNoConnector && connectors_[lit].info.kind != OutputKind::Dsi;
+      if (lit == kNoConnector || (is_panel(c) && !is_panel(connectors_[lit])) || dsi_first) {
         lit = k;
         *firmware_pipe = r.pipe;
       }
@@ -841,13 +903,22 @@ bool IntelDisplayLegacyDisplayDevice::detect(Connector& c) {
       break;
     case OutputKind::DisplayPort:
     case OutputKind::Edp: {
+      if (is_mst_stream(c)) {
+        detect_mst_stream(c);
+        break;
+      }
       Dpcd::Capabilities caps;
       if (c.aux.has_value() && Dpcd::read_capabilities(c.aux.value(), c.info.kind == OutputKind::Edp, &caps) && caps.valid &&
           caps.revision != 0 && caps.max_lanes != 0) {
         c.caps = caps;
+        // A branch device: its monitors are the stream connectors; the port's own connector shows nothing.
+        if (detect_mst_port(c)) break;
         c.connected = true;
         read_edid_over(c, c.aux.value());
         if (c.info.kind == OutputKind::Edp) setup_dpcd_backlight(c);
+      } else if (c.mst.has_value() && c.mst->streams() == 0) {
+        // The branch device went away with no stream on it: its stream connectors report nothing from now on.
+        c.mst.reset();
       }
       break;
     }
@@ -857,6 +928,10 @@ bool IntelDisplayLegacyDisplayDevice::detect(Connector& c) {
     case OutputKind::Lvds:
       // The panel is there whenever the board has it (the strap and the VBT said so); its EDID, when it has one, on the panel pin.
       if (c.ddc.has_value()) read_edid_over(c, c.ddc.value());
+      c.connected = true;
+      break;
+    case OutputKind::Dsi:
+      // Section 12.22: the panel of block 52 is there whenever it is driven (a DSI panel has no EDID; its mode is the VBT's).
       c.connected = true;
       break;
     default: break;
@@ -903,7 +978,7 @@ void IntelDisplayLegacyDisplayDevice::collect_modes(Connector& c) {
     for (const DmtMode& d : kDmtModes) add_mode(c, dmt_mode(d), false);
     return;
   }
-  if (c.info.kind == OutputKind::Lvds || c.info.kind == OutputKind::Edp) {
+  if (c.info.kind == OutputKind::Lvds || c.info.kind == OutputKind::Edp || c.info.kind == OutputKind::Dsi) {
     // A panel runs its fixed mode (section 8: the VBT's), else the first detailed timing of its EDID, else what the firmware lit.
     if (vbt_.panel.has_mode) add_mode(c, vbt_.panel.fixed_mode, true);
   }
@@ -946,12 +1021,12 @@ void IntelDisplayLegacyDisplayDevice::collect_modes(Connector& c) {
 uint8_t IntelDisplayLegacyDisplayDevice::pipe_for(const Connector& c) const {
   // LVDS on pipe B on the GMCH parts (Gen2/Gen3 only have the panel fitter there, section 5.5); the Valleyview/Cherryview eDP panel on
   // the pipe of its power sequencer (section 12.16); everything else on pipe A.
-  if (c.info.kind == OutputKind::Lvds && is_gmch(io_.platform()) && pipes_.pipe_count() > 1) return 1;
-  if (c.info.kind == OutputKind::Edp && vlv_pps_pipe_.has_value()) return vlv_pps_pipe_.value();
-  return 0;
+  const Optional<uint8_t> fixed = required_pipe(c);
+  return fixed.has_value() ? fixed.value() : 0;
 }
 
 uint32_t IntelDisplayLegacyDisplayDevice::bpc_for(const Connector& c) const {
+  if (c.info.kind == OutputKind::Dsi) return dsi_config_.format == DsiPixelFormat::Rgb888 ? 8 : 6;   // the plan's pipe_bpc
   if (c.info.kind == OutputKind::Edp && vbt_.edp.bpp == 18) return 6;
   return 8;
 }
@@ -973,6 +1048,37 @@ Optional<DpLinkConfig> IntelDisplayLegacyDisplayDevice::link_for(const Connector
 bool IntelDisplayLegacyDisplayDevice::mode_drivable(const Connector& c, uint8_t pipe, const LegacyMode& mode) const {
   const Chip& chip = io_.chip();
   const uint32_t bpc = bpc_for(c);
+  if (is_mst_stream(c)) {
+    // Section 12.24: the port's trained link, the slots the mode needs on it (at most 63), the stream's own transcoder.
+    const Connector& parent = connectors_[c.mst_parent];
+    if (!parent.mst.has_value() || !parent.mst->probed() || mode.interlace) return false;
+    const DpLinkConfig link = parent.mst->link();
+    if (!mst_slots(mst_pbn(mode.clock_khz, bpc * 3), link.rate_khz, link.lanes).has_value()) return false;
+    const PlanProbe probe(kOutputDdiA << c.info.port, PllOutput::DisplayPort, link, Optional<uint8_t>(c.info.port), true, false, true);
+    Request r;
+    r.connector = static_cast<uint32_t>(&c - connectors_);
+    r.pipe = pipe;
+    r.mode = mode;
+    r.bpc = bpc;
+    PipeTarget target = target_of(r, ScanoutMemory{}, 0);
+    target.has_plane = false;
+    return pipes_.check(target, probe) == PipePlanCheck::Ok;
+  }
+  if (c.info.kind == OutputKind::Dsi) {
+    // Section 12.22: the DSI plan of the panel mode on the pipe (link clock, DSI PLL, D-PHY), then the pipe at the plan's pipe mode.
+    const Optional<DsiPlan> plan = dsi_plan_for(mode, pipe);
+    if (!plan.has_value()) return false;
+    const uint32_t outputs = ((plan->config.ports & kDsiPortA) ? kOutputDsiA : 0u) | ((plan->config.ports & kDsiPortC) ? kOutputDsiC : 0u);
+    const PlanProbe probe(outputs, PllOutput::Dsi, {}, {}, false, false);
+    Request r;
+    r.connector = static_cast<uint32_t>(&c - connectors_);
+    r.pipe = pipe;
+    r.mode = plan->pipe_mode;
+    r.bpc = plan->pipe_bpc;
+    PipeTarget target = target_of(r, ScanoutMemory{}, 0);
+    target.has_plane = false;
+    return pipes_.check(target, probe) == PipePlanCheck::Ok;
+  }
   switch (c.info.kind) {
     case OutputKind::Vga:
       if (crt_mode_valid(chip, mode.clock_khz, mode.hdisplay, bpc) != CrtModeCheck::Ok) return false;
@@ -1020,6 +1126,120 @@ uint8_t IntelDisplayLegacyDisplayDevice::hotplug_pin(const Connector& c) const {
       return static_cast<uint8_t>(c.info.port == 1 ? kHotplugSdvoB : kHotplugSdvoC);
     default: return kHotplugPins;   // panels do not hotplug; the rest are not driven
   }
+}
+
+// --- DisplayPort MST (12.24)
+
+bool IntelDisplayLegacyDisplayDevice::detect_mst_port(Connector& c) {
+  // Ports B to D of Haswell/Broadwell only (A is eDP, E is FDI); the sink says it is a branch in MSTM_CAP (probe() reads it).
+  const uint32_t index = static_cast<uint32_t>(&c - connectors_);
+  const bool port_ok = c.info.kind == OutputKind::DisplayPort && is_ddi(io_.platform()) && c.info.port >= kPortB && c.info.port <= kPortD;
+  if (!port_ok || !c.aux.has_value() || c.caps.revision < 0x12) {
+    c.mst.reset();
+    return false;
+  }
+  DisplayStatus status = DisplayStatus::Ok;
+  if (c.mst.has_value() && c.mst->streams() != 0) {
+    // Streams run: the branch's ports are looked at again, the port and its link stay as they are.
+    status = c.mst->link_address(&c.topology);
+  } else {
+    // The port's link for every stream: all the sink's lanes at its highest rate up to the DDI limit of 5.4 Gbit/s (12.8).
+    DpLinkConfig link;
+    link.lanes = c.caps.max_lanes;
+    const uint32_t rate = uint32_t{c.caps.max_link_rate_code} * 27000u;
+    link.rate_khz = rate < 540000u ? rate : 540000u;
+    DdiDpSettings settings;
+    settings.port = c.info.port;
+    settings.lanes = link.lanes;
+    settings.enhanced_framing = true;
+    settings.reversal = c.info.lane_reversal;
+    settings.a_4_lanes = engine_->fuses().ddi_a_4_lanes;
+    c.mst.reset();
+    c.mst.emplace(io_, c.aux.value(), c.caps, link, settings);
+    status = c.mst->probe(&c.topology);
+  }
+  if (status != DisplayStatus::Ok) {
+    // NotAvailable: an SST sink, the ordinary case. Any other failure: driven as SST (the reference falls back the same way).
+    // A LINK_ADDRESS that fails while streams run leaves the lit streams as they are (the output on the screen is not probed
+    // again); the others report nothing until the hub answers.
+    if (c.mst->streams() == 0) c.mst.reset();
+    for (uint32_t k = 0; k < connector_count_; ++k) {
+      if (connectors_[k].mst_parent == index && !head_of(k).has_value()) connectors_[k].connected = false;
+    }
+    return c.mst.has_value();
+  }
+  add_mst_streams(index);
+  return true;
+}
+
+void IntelDisplayLegacyDisplayDevice::add_mst_streams(uint32_t parent) {
+  // One connector per output port of the branch, named after the port's connector and the branch port ("DP-1-8"), appended to the
+  // list (the stream connectors are detected after their parent in every walk over the list). No room left: the port is not offered.
+  const Connector& p = connectors_[parent];
+  for (uint32_t i = 0; i < p.topology.port_count && i < mst::kMaxPorts; ++i) {
+    const MstPort& port = p.topology.ports[i];
+    if (port.input) continue;
+    bool known = false;
+    for (uint32_t k = 0; k < connector_count_ && !known; ++k) {
+      known = connectors_[k].mst_parent == parent && connectors_[k].branch_port == port.number;
+    }
+    if (known || connector_count_ >= kMaxOutputs) continue;
+    Connector& c = connectors_[connector_count_];
+    c.info = p.info;
+    c.info.ddc_pin = 0;
+    c.type = ConnectorType::DisplayPort;
+    c.driven = true;
+    c.mst_parent = parent;
+    c.branch_port = port.number;
+    uint32_t n = 0;
+    for (; p.name[n] != 0 && n + 4 < sizeof c.name; ++n) c.name[n] = p.name[n];
+    c.name[n++] = '-';
+    if (port.number >= 10) c.name[n++] = static_cast<char>('0' + port.number / 10);
+    c.name[n++] = static_cast<char>('0' + port.number % 10);
+    c.name[n] = 0;
+    ++connector_count_;   // counted once it is whole (connector_count() reads it without the lock)
+  }
+}
+
+void IntelDisplayLegacyDisplayDevice::detect_mst_stream(Connector& c) {
+  // The branch port's peer from the last LINK_ADDRESS: a plugged SST sink or legacy converter is a monitor; a branch behind it is not
+  // offered (only the first branch is addressed: status file). The monitor's EDID comes over REMOTE_I2C_READ; without one, the DMT
+  // modes.
+  Connector& parent = connectors_[c.mst_parent];
+  if (!parent.mst.has_value() || !parent.mst->probed()) return;
+  const MstPort* port = nullptr;
+  for (uint32_t i = 0; i < parent.topology.port_count && i < mst::kMaxPorts; ++i) {
+    const MstPort& p = parent.topology.ports[i];
+    if (!p.input && p.number == c.branch_port) port = &p;
+  }
+  if (port == nullptr || !port->plugged || (port->peer != MstPeer::SstSink && port->peer != MstPeer::LegacyConverter)) return;
+  c.remote_ddc.reset();
+  read_edid_over(c, c.remote_ddc.emplace(parent.mst.value(), c.branch_port));
+  c.connected = true;
+}
+
+void IntelDisplayLegacyDisplayDevice::retrain_mst_port(uint32_t parent) {
+  Request requests[kMaxPipes];
+  Head shown[kMaxPipes];
+  uint32_t count = 0;
+  psr_off();
+  for (uint8_t pipe = 0; pipe < kMaxPipes; ++pipe) {
+    const Head& h = heads_[pipe];
+    if (!h.lit || h.connector >= connector_count_ || connectors_[h.connector].mst_parent != parent) continue;
+    shown[count] = h;
+    requests[count].connector = h.connector;
+    requests[count].pipe = pipe;
+    requests[count].mode = h.mode;
+    requests[count].bpc = h.bpc;
+    ++count;
+  }
+  for (uint32_t i = 0; i < count; ++i) dark_head(requests[i].pipe);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (light_head(requests[i], false, shown[i].x, shown[i].y) && requests[i].pipe == pipe_) output_mode_ = requests[i].mode;
+  }
+  restore_brightness();
+  psr_on();
+  mark_all_dirty();
 }
 
 // --- Mode set
@@ -1089,10 +1309,17 @@ IModeSetEncoder* IntelDisplayLegacyDisplayDevice::make_encoder(Connector& c, con
   c.sdvo.reset();
   c.dvo.reset();
   c.tv.reset();
+  c.mst_encoder.reset();
+  c.dsi.reset();
   if (!c.driven) [[unlikely]] return nullptr;
+  if (is_mst_stream(c)) {
+    Connector& parent = connectors_[c.mst_parent];
+    if (!parent.mst.has_value() || !parent.mst->probed()) [[unlikely]] return nullptr;
+    return &c.mst_encoder.emplace(parent.mst.value(), c.branch_port);
+  }
   const uint32_t level = brightness_level_;
   IntelDisplayLegacyBacklight* backlight = backlight_ready_ ? &backlight_.value() : nullptr;
-  encoder_without_pwm_ = false;
+  if (is_panel(c)) encoder_without_pwm_ = false;   // the panel's encoder decides it; another monitor's leaves it as it is
   switch (c.info.kind) {
     case OutputKind::Vga:
       if (ddi) return &c.hsw_crt.emplace(io_, vbt_.fdi_rx_polarity_inverted);
@@ -1182,12 +1409,24 @@ IModeSetEncoder* IntelDisplayLegacyDisplayDevice::make_encoder(Connector& c, con
       if (!plan.has_value()) [[unlikely]] return nullptr;
       return &c.tv.emplace(tv_.value(), plan.value());
     }
+    case OutputKind::Dsi: {
+      // Section 12.22: the plan of the panel mode on the pipe, the VBT sequences (none without block 53) and the panel's backlight at
+      // the kept level (the output turns it on after the panel and off before it).
+      const Optional<DsiPlan> plan = dsi_plan_for(request.mode, request.pipe);
+      if (!plan.has_value()) [[unlikely]] return nullptr;
+      DsiOutputSetup setup;
+      setup.sequences = dsi_runner_.has_value() ? &dsi_runner_.value() : nullptr;
+      if (dsi_backlight_.has_value()) {
+        (void)dsi_backlight_->set_level(level);   // off: only kept (Ok)
+        setup.backlight = &dsi_backlight_.value();
+      }
+      return &c.dsi.emplace(io_, plan.value(), setup);
+    }
     default: return nullptr;
   }
 }
 
 bool IntelDisplayLegacyDisplayDevice::light(const Request& request, bool take_over) {
-  Connector& c = connectors_[request.connector];
   ScanoutMemory memory;
   uint32_t stride = 0;
   if (!scanout_for(request.mode.hdisplay, request.mode.vdisplay, &memory, &stride)) [[unlikely]] {
@@ -1195,20 +1434,49 @@ bool IntelDisplayLegacyDisplayDevice::light(const Request& request, bool take_ov
     return false;
   }
   psr_off();
-  if (lit_) {
-    // The previous picture's pipe goes off first (one display at a time); its status does not stop the new mode set.
-    if (panel_lit()) dpcd_backlight_off();
-    mode_set_status_ = pipes_.disable(pipe_);
-    irq_.set_scanline_counter(pipe_, false);
-    lit_ = false;
-  }
+  // The pictures shown before go off first (one display); their status does not stop the new mode set.
+  dark_all();
+  scanout_ = memory;
+  stride_ = stride;
+  layout_ = false;
+  if (!light_head(request, take_over, 0, 0)) [[unlikely]] return false;
+  primary_ = request.connector;
+  pipe_ = request.pipe;
+  output_mode_ = request.mode;
+  restore_brightness();
+  psr_on();
+  set_framebuffer(memory.cpu.first(uint64_t{stride} * request.mode.vdisplay), request.mode.hdisplay, request.mode.vdisplay, stride, true);
+  mark_all_dirty();
+  error_ = LegacyDisplayError::None;
+  return true;
+}
+
+bool IntelDisplayLegacyDisplayDevice::light_head(const Request& request, bool take_over, uint16_t x, uint16_t y) {
+  Connector& c = connectors_[request.connector];
   IModeSetEncoder* encoder = make_encoder(c, request);
   if (!encoder) [[unlikely]] {
     error_ = LegacyDisplayError::ModeSet;
     mode_set_status_ = DisplayStatus::InvalidArgument;
     return false;
   }
-  PipeTarget target = target_of(request, memory, stride);
+  if (c.dsi.has_value()) {
+    // Section 7.5: a Valleyview DSI panel needs CDCLK 320000 or more, raised before the target takes its clock.
+    const DisplayStatus raised = raise_cdclk_for_dsi(request.pipe, c.dsi->plan().pipe_mode);
+    if (raised != DisplayStatus::Ok) [[unlikely]] {
+      error_ = LegacyDisplayError::ModeSet;
+      mode_set_status_ = raised;
+      return false;
+    }
+  }
+  PipeTarget target = target_of(request, scanout_, stride_);
+  target.plane.src_x = x;
+  target.plane.src_y = y;
+  if (c.dsi.has_value()) {
+    // The pipe runs the plan's pipe mode (the panel mode at the DSI PLL's pipe clock) at the plan's depth.
+    target.mode = c.dsi->plan().pipe_mode;
+    target.bpc = c.dsi->plan().pipe_bpc;
+    target.dither = target.bpc < 8;
+  }
   if (c.info.kind == OutputKind::Sdvo && sdvo_output_kind(c.sdvo_output) == SdvoOutputKind::Lvds) {
     // Section 12.13.2 steps 1 and 2 (the panel path takes the same steps): the chip's preferred input timing for the panel mode is the
     // pipe mode, at the multiplier of its clock. The plane shows the panel's size, so the chip must keep the active size.
@@ -1229,8 +1497,9 @@ bool IntelDisplayLegacyDisplayDevice::light(const Request& request, bool take_ov
                                    : pipes_.enable(target, *encoder, {}, &plan_check_);
   taken_over_ = take_over && status == DisplayStatus::Ok && result.adopted;
   takeover_mismatch_ = take_over ? result.mismatch : 0;
-  // Section 12.7 step 6: a DisplayPort link that did not train is tried again at the next lower link the sink still carries the mode on.
-  const bool dp_kind = c.info.kind == OutputKind::DisplayPort || c.info.kind == OutputKind::Edp;
+  // Section 12.7 step 6: a DisplayPort link that did not train is tried again at the next lower link the sink still carries the mode on
+  // (an MST stream rides the link its port trained once: it has no fallback of its own).
+  const bool dp_kind = (c.info.kind == OutputKind::DisplayPort || c.info.kind == OutputKind::Edp) && !is_mst_stream(c);
   for (uint32_t attempt = 0; status == DisplayStatus::LinkFailed && dp_kind && attempt < 4; ++attempt) {
     const Optional<DpLinkConfig> failed = encoder->dp_link();
     if (!failed.has_value()) break;
@@ -1253,16 +1522,317 @@ bool IntelDisplayLegacyDisplayDevice::light(const Request& request, bool take_ov
     error_ = LegacyDisplayError::ModeSet;
     return false;
   }
-  lit_ = true;
-  pipe_ = request.pipe;
+  Head& head = heads_[request.pipe];
+  head.lit = true;
+  head.connector = request.connector;
+  head.mode = request.mode;
+  head.bpc = request.bpc;
+  head.x = x;
+  head.y = y;
   // Section 12.13.4: the i965GM pixel counter is unusable under the TV encoder; timestamps and frame counts come from the scan line.
   irq_.set_scanline_counter(request.pipe, c.info.kind == OutputKind::Tv && tv_needs_scanline_counter(io_.platform()));
-  primary_ = request.connector;
-  output_mode_ = request.mode;
+  return true;
+}
+
+void IntelDisplayLegacyDisplayDevice::dark_head(uint8_t pipe) {
+  if (pipe >= kMaxPipes || !heads_[pipe].lit) return;
+  Head& head = heads_[pipe];
+  if (head.connector < connector_count_ && is_panel(connectors_[head.connector])) dpcd_backlight_off();
+  mode_set_status_ = pipes_.disable(pipe);
+  irq_.set_scanline_counter(pipe, false);
+  head.lit = false;
+}
+
+void IntelDisplayLegacyDisplayDevice::dark_all() {
+  for (uint8_t pipe = 0; pipe < kMaxPipes; ++pipe) dark_head(pipe);
+}
+
+bool IntelDisplayLegacyDisplayDevice::relight_head(uint8_t pipe, const LegacyMode& mode) {
+  if (pipe >= kMaxPipes || !heads_[pipe].lit) [[unlikely]] return false;
+  const Head head = heads_[pipe];
+  psr_off();
+  dark_head(pipe);
+  Request request;
+  request.connector = head.connector;
+  request.pipe = pipe;
+  request.mode = mode;
+  request.bpc = head.bpc;
+  const bool ok = light_head(request, false, head.x, head.y);
+  if (ok && pipe == pipe_) output_mode_ = mode;
   restore_brightness();
   psr_on();
-  set_framebuffer(memory.cpu.first(uint64_t{stride} * request.mode.vdisplay), request.mode.hdisplay, request.mode.vdisplay, stride, true);
   mark_all_dirty();
+  if (ok) error_ = LegacyDisplayError::None;
+  return ok;
+}
+
+Optional<uint8_t> IntelDisplayLegacyDisplayDevice::required_pipe(const Connector& c) const {
+  if (c.info.kind == OutputKind::Lvds && is_gmch(io_.platform()) && pipes_.pipe_count() > 1) return uint8_t{1};
+  if (c.info.kind == OutputKind::Edp && vlv_pps_pipe_.has_value()) return vlv_pps_pipe_.value();
+  return dsi_required_pipe(c);
+}
+
+Optional<uint8_t> IntelDisplayLegacyDisplayDevice::dsi_required_pipe(const Connector& c) const {
+  // Section 12.22 (plan_dsi): port A drives pipe A's picture, port C pipe B's; a dual link runs on either.
+  if (c.info.kind != OutputKind::Dsi || !dsi_ready_) return {};
+  if (dsi_config_.ports == kDsiPortA) return uint8_t{0};
+  if (dsi_config_.ports == kDsiPortC) return uint8_t{1};
+  return {};
+}
+
+Optional<DsiPlan> IntelDisplayLegacyDisplayDevice::dsi_plan_for(const LegacyMode& mode, uint8_t pipe) const {
+  if (!dsi_ready_) return {};
+  return plan_dsi(io_.chip(), dsi_config_, mode, pipe);
+}
+
+Optional<uint8_t> IntelDisplayLegacyDisplayDevice::dsi_firmware_pipe(const PipeReadout* firmware, uint8_t firmware_count) const {
+  // A port of the panel left device-ready by the firmware: the panel is on, on the pipe its port drives (a dual link: the active one
+  // of pipes A and B that the readout sees no other output on).
+  if (!dsi_ready_) return {};
+  bool ready = false;
+  for (uint8_t port = 0; port < 2; ++port) {
+    if (dsi_config_.ports & (1u << port)) ready = ready || (io_.read(dsi::kMipiDeviceReady, port) & dsi::kDeviceReady) != 0;
+  }
+  if (!ready) return {};
+  const Optional<uint8_t> fixed = dsi_config_.ports == kDsiPortA ? Optional<uint8_t>(uint8_t{0})
+                                  : dsi_config_.ports == kDsiPortC ? Optional<uint8_t>(uint8_t{1})
+                                                                   : Optional<uint8_t>{};
+  if (fixed.has_value()) return fixed;
+  for (uint8_t i = 0; i < firmware_count; ++i) {
+    if (firmware[i].active && firmware[i].pipe < 2 && firmware[i].outputs == 0) return firmware[i].pipe;
+  }
+  return {};
+}
+
+DisplayStatus IntelDisplayLegacyDisplayDevice::raise_cdclk_for_dsi(uint8_t pipe, const LegacyMode& pipe_mode) {
+  if (io_.platform() != Platform::Valleyview || engine_->clocks().cdclk_khz >= 320000) return DisplayStatus::Ok;
+  // The pipes that stay lit keep their own minimum (choose_cdclk takes the largest); the CDCLK only goes up here.
+  PipeDemand demands[kMaxPipes];
+  uint32_t count = 0;
+  for (uint8_t p = 0; p < kMaxPipes; ++p) {
+    const Head& h = heads_[p];
+    if (!h.lit || p == pipe || h.connector >= connector_count_) continue;
+    demands[count].pixel_rate_khz = h.mode.clock_khz;
+    demands[count].dsi = connectors_[h.connector].info.kind == OutputKind::Dsi;
+    ++count;
+  }
+  demands[count].pixel_rate_khz = pipe_mode.clock_khz;
+  demands[count].dsi = true;
+  ++count;
+  return engine_->change_cdclk(ArrayView<const PipeDemand>(demands, count));
+}
+
+void IntelDisplayLegacyDisplayDevice::setup_dsi() {
+  // Section 12.22 and 8: block 52 for the DSI child's panel, block 53 for its sequences (the Valleyview/Cherryview fix-up applied).
+  dsi_ready_ = false;
+  dsi_runner_.reset();
+  dsi_config_status_ = DsiConfigStatus::NoDsiChild;
+  dsi_sequences_status_ = DsiSequencesStatus::NoBlock;
+  if (!is_vlv_or_chv(io_.platform()) || !outputs_.has(OutputKind::Dsi)) return;
+  Vbt vbt;
+  if (config_.vbt_image.size() == 0 || Vbt::open(config_.vbt_image, &vbt) != VbtStatus::Ok) [[unlikely]] {
+    dsi_config_status_ = DsiConfigStatus::BadVbt;
+    return;
+  }
+  dsi_config_status_ = parse_dsi_config(vbt, vbt_, &dsi_config_);
+  if (dsi_config_status_ != DsiConfigStatus::Ok) [[unlikely]] return;
+  ConstByteView block;
+  if (!vbt.find_block(static_cast<uint8_t>(vbt::kBdbMipiSequence), &block)) [[unlikely]] {
+    dsi_config_status_ = DsiConfigStatus::BadVbt;
+    return;
+  }
+  dsi_sequences_status_ = DsiSequences::parse(block, vbt_.panel.type, &dsi_sequences_);
+  if (dsi_sequences_status_ == DsiSequencesStatus::Ok) {
+    (void)dsi_sequences_.fixup(!dsi_config_.command_mode);   // true when it split the init-OTP sequence
+    DsiSequenceSetup setup;
+    setup.ports = dsi_config_.ports;
+    setup.board = dsi_config_.board;
+    setup.i2c = config_.dsi_i2c;
+    setup.pmic = config_.dsi_pmic;
+    setup.gpio = config_.dsi_gpio;
+    dsi_runner_.emplace(io_, dsi_sequences_, setup);
+  } else if (dsi_sequences_status_ != DsiSequencesStatus::NoBlock) [[unlikely]] {
+    return;   // sequences that do not parse cannot power the panel: it is not driven
+  }
+  dsi_ready_ = true;
+}
+
+void IntelDisplayLegacyDisplayDevice::setup_dsi_backlight() {
+  // Section 12.22.3: the control type of block 43 picks the PMIC PWM, the LPSS PWM, DCS brightness or the display PWM.
+  dsi_backlight_.reset();
+  if (!dsi_ready_) return;
+  dsi_backlight_kind_ = dsi_backlight_kind(vbt_.bdb_version, vbt_.backlight.control_type);
+  DsiPanelBacklightSetup setup;
+  setup.kind = dsi_backlight_kind_;
+  setup.pwm_hz = vbt_.backlight.pwm_hz != 0 ? vbt_.backlight.pwm_hz : kDefaultPwmHz;
+  setup.active_low = vbt_.backlight.active_low;
+  setup.min_level_255 = vbt_.backlight.min_level;
+  switch (dsi_backlight_kind_) {
+    case DsiBacklightKind::PmicPwm:
+      if (config_.dsi_pmic == nullptr) return;   // no PMIC: the panel lights without brightness control
+      setup.pmic = &dsi_pmic_pwm_.emplace(*config_.dsi_pmic);
+      break;
+    case DsiBacklightKind::LpssPwm:
+      if (config_.lpss_pwm == nullptr || config_.time == nullptr) return;
+      setup.lpss = &dsi_lpss_pwm_.emplace(*config_.lpss_pwm, *config_.time, io_.platform());
+      break;
+    case DsiBacklightKind::Dcs:
+      setup.dcs = &dsi_dcs_.emplace(dsi_fifo_.emplace(io_), dsi_config_.dcs_backlight_ports, dsi_config_.dcs_cabc_ports,
+                                    dsi_config_.dcs_precision_bits);
+      break;
+    case DsiBacklightKind::DisplayPwm:
+      // The PWM setup_panel() prepared on the panel's pipe (none: an LVDS or eDP panel owns it, or the VBT names no PWM).
+      if (!backlight_ready_ || outputs_.has(OutputKind::Lvds) || outputs_.has(OutputKind::Edp)) return;
+      setup.display = &backlight_.value();
+      break;
+  }
+  dsi_backlight_.emplace(setup);
+  if (dsi_backlight_->max_level() <= dsi_backlight_->min_level()) [[unlikely]] dsi_backlight_.reset();
+}
+
+Optional<uint8_t> IntelDisplayLegacyDisplayDevice::head_of(uint32_t connector) const {
+  for (uint8_t pipe = 0; pipe < kMaxPipes; ++pipe) {
+    if (heads_[pipe].lit && heads_[pipe].connector == connector) return pipe;
+  }
+  return {};
+}
+
+uint32_t IntelDisplayLegacyDisplayDevice::lit_heads() const {
+  uint32_t n = 0;
+  for (const Head& head : heads_) n += head.lit;
+  return n;
+}
+
+bool IntelDisplayLegacyDisplayDevice::apply_layout(const ScanoutPlacement* placements, uint32_t count, uint32_t desktop_width,
+                                                   uint32_t desktop_height) {
+  kernel::ScopedMutex lock(mutex_);
+  if (!initialized_ || placements == nullptr || count == 0 || count > pipes_.pipe_count() || count > kMaxPipes) [[unlikely]] {
+    error_ = LegacyDisplayError::NoMode;
+    return false;
+  }
+  if (desktop_width == 0 || desktop_height == 0 || desktop_width > 0xFFFF || desktop_height > 0xFFFF) [[unlikely]] {
+    error_ = LegacyDisplayError::NoMode;
+    return false;
+  }
+  // Every placement checked before anything changes.
+  Request requests[kMaxPipes];
+  for (uint32_t i = 0; i < count; ++i) {
+    const ScanoutPlacement& p = placements[i];
+    if (p.connector >= connector_count_ || !connectors_[p.connector].connected || !connectors_[p.connector].driven) [[unlikely]] {
+      error_ = LegacyDisplayError::NoDisplay;
+      return false;
+    }
+    for (uint32_t j = 0; j < i; ++j) {
+      if (placements[j].connector == p.connector) [[unlikely]] {
+        error_ = LegacyDisplayError::NoMode;
+        return false;
+      }
+    }
+    if (p.width == 0 || p.height == 0 || p.x >= desktop_width || p.y >= desktop_height || p.width > desktop_width - p.x ||
+        p.height > desktop_height - p.y) [[unlikely]] {
+      error_ = LegacyDisplayError::NoMode;
+      return false;
+    }
+    const Connector& c = connectors_[p.connector];
+    const int32_t m = find_mode(c, p.width, p.height, 0);
+    if (m < 0) [[unlikely]] {
+      error_ = LegacyDisplayError::NoMode;
+      return false;
+    }
+    requests[i].connector = p.connector;
+    requests[i].mode = c.modes[m];
+    requests[i].bpc = bpc_for(c);
+  }
+  // Two outputs that must run on the same pipe cannot be shown together.
+  for (uint32_t i = 0; i < count; ++i) {
+    const Optional<uint8_t> a = required_pipe(connectors_[requests[i].connector]);
+    for (uint32_t j = 0; a.has_value() && j < i; ++j) {
+      const Optional<uint8_t> b = required_pipe(connectors_[requests[j].connector]);
+      if (b.has_value() && b.value() == a.value()) [[unlikely]] {
+        error_ = LegacyDisplayError::ModeSet;
+        return false;
+      }
+    }
+  }
+  ScanoutMemory memory;
+  uint32_t stride = 0;
+  if (!scanout_for(desktop_width, desktop_height, &memory, &stride)) [[unlikely]] {
+    error_ = LegacyDisplayError::NoScanout;
+    return false;
+  }
+  // What runs now, to light again when the new layout cannot be ("nothing changes").
+  Head old_heads[kMaxPipes];
+  for (uint8_t pipe = 0; pipe < kMaxPipes; ++pipe) old_heads[pipe] = heads_[pipe];
+  const ScanoutMemory old_scanout = scanout_;
+  const uint32_t old_stride = stride_;
+  const bool old_layout = layout_;
+  const uint32_t old_width = width(), old_height = height();
+  psr_off();
+  dark_all();
+  scanout_ = memory;
+  stride_ = stride;
+  // The outputs bound to a pipe first, then the others on the lowest free pipe whose plan takes them (the plan sees the pipes already
+  // lit: the PCH PLLs and FDI lanes they hold).
+  bool ok = true;
+  uint32_t used = 0;
+  for (uint32_t pass = 0; pass < 2 && ok; ++pass) {
+    for (uint32_t i = 0; i < count && ok; ++i) {
+      Request& r = requests[i];
+      const Connector& c = connectors_[r.connector];
+      const Optional<uint8_t> fixed = required_pipe(c);
+      if (fixed.has_value() != (pass == 0)) continue;
+      bool lit = false;
+      for (uint8_t pipe = 0; pipe < pipes_.pipe_count() && !lit; ++pipe) {
+        if ((used & (1u << pipe)) != 0 || (fixed.has_value() && fixed.value() != pipe)) continue;
+        if (!fixed.has_value() && !mode_drivable(c, pipe, r.mode)) continue;
+        r.pipe = pipe;
+        lit = light_head(r, false, static_cast<uint16_t>(placements[i].x), static_cast<uint16_t>(placements[i].y));
+        if (lit) used |= 1u << pipe;
+      }
+      if (!lit) [[unlikely]] {
+        if (error_ == LegacyDisplayError::None) error_ = LegacyDisplayError::ModeSet;
+        ok = false;
+      }
+    }
+  }
+  if (!ok) [[unlikely]] {
+    const LegacyDisplayError error = error_;
+    const DisplayStatus status = mode_set_status_;
+    const PipePlanCheck check = plan_check_;
+    psr_off();
+    dark_all();
+    scanout_ = old_scanout;
+    stride_ = old_stride;
+    layout_ = old_layout;
+    for (uint8_t pipe = 0; pipe < kMaxPipes; ++pipe) {
+      const Head& h = old_heads[pipe];
+      if (!h.lit) continue;
+      Request r;
+      r.connector = h.connector;
+      r.pipe = pipe;
+      r.mode = h.mode;
+      r.bpc = h.bpc;
+      (void)light_head(r, false, h.x, h.y);   // best effort: what was shown before
+    }
+    restore_brightness();
+    psr_on();
+    if (old_width != 0) set_framebuffer(old_scanout.cpu.first(uint64_t{old_stride} * old_height), old_width, old_height, old_stride, true);
+    mark_all_dirty();
+    error_ = error;
+    mode_set_status_ = status;
+    plan_check_ = check;
+    return false;
+  }
+  primary_ = requests[0].connector;
+  pipe_ = requests[0].pipe;
+  output_mode_ = requests[0].mode;
+  layout_ = true;
+  restore_brightness();
+  psr_on();
+  set_framebuffer(memory.cpu.first(uint64_t{stride} * desktop_height), desktop_width, desktop_height, stride, true);
+  clear(0);
+  mark_all_dirty();
+  build_desktop_modes();
   error_ = LegacyDisplayError::None;
   return true;
 }
@@ -1293,8 +1863,22 @@ void IntelDisplayLegacyDisplayDevice::build_desktop_modes() {
   if (c.mode_count != 0) add(c.modes[c.preferred]);
   for (uint32_t i = 0; i < c.mode_count; ++i) add(c.modes[i]);
   add(output_mode_);
+  uint32_t shown_width = output_mode_.hdisplay, shown_height = output_mode_.vdisplay;
+  if (layout_) {
+    // The picture of a layout is a size of its own (set_mode() of another size goes back to the primary alone).
+    shown_width = width();
+    shown_height = height();
+    bool have = false;
+    for (uint32_t i = 0; i < mode_count_; ++i) have |= desktop_modes_[i].width == shown_width && desktop_modes_[i].height == shown_height;
+    if (!have) {
+      if (mode_count_ >= kLegacyMaxModes) mode_count_ = kLegacyMaxModes - 1;   // the last size gives way to the picture's
+      desktop_modes_[mode_count_] = hardware::DisplayMode{shown_width, shown_height};
+      desktop_refresh_[mode_count_] = 0;
+      ++mode_count_;
+    }
+  }
   for (uint32_t i = 0; i < mode_count_; ++i) {
-    if (desktop_modes_[i].width == output_mode_.hdisplay && desktop_modes_[i].height == output_mode_.vdisplay) current_mode_ = i;
+    if (desktop_modes_[i].width == shown_width && desktop_modes_[i].height == shown_height) current_mode_ = i;
   }
 }
 
@@ -1320,6 +1904,7 @@ int32_t IntelDisplayLegacyDisplayDevice::find_mode(const Connector& c, uint32_t 
 }
 
 bool IntelDisplayLegacyDisplayDevice::mode_info(uint32_t index, hardware::DisplayMode* out) const {
+  kernel::ScopedMutex lock(mutex_);
   if (index >= mode_count_ || !out) [[unlikely]] return false;
   *out = desktop_modes_[index];
   return true;
@@ -1328,6 +1913,7 @@ bool IntelDisplayLegacyDisplayDevice::mode_info(uint32_t index, hardware::Displa
 bool IntelDisplayLegacyDisplayDevice::set_mode(uint32_t index) {
   kernel::ScopedMutex lock(mutex_);
   if (!initialized_ || index >= mode_count_) [[unlikely]] return false;
+  if (layout_ && desktop_modes_[index].width == width() && desktop_modes_[index].height == height()) return true;   // the layout's picture
   const Connector& c = connectors_[primary_];
   const int32_t m = find_mode(c, desktop_modes_[index].width, desktop_modes_[index].height, 0);
   Request request;
@@ -1347,6 +1933,7 @@ bool IntelDisplayLegacyDisplayDevice::set_mode(uint32_t index) {
 // --- IMonitorSource
 
 bool IntelDisplayLegacyDisplayDevice::connector_info(uint32_t connector, ConnectorInfo* out) const {
+  kernel::ScopedMutex lock(mutex_);   // refresh_connectors() and service() rewrite the connectors
   if (connector >= connector_count_ || !out) [[unlikely]] return false;
   const Connector& c = connectors_[connector];
   ConnectorInfo info;
@@ -1378,18 +1965,20 @@ bool IntelDisplayLegacyDisplayDevice::refresh_connectors() {
   for (uint32_t i = 0; i < connector_count_; ++i) {
     Connector& c = connectors_[i];
     // The panel and the output on the screen are not probed again (a probe of a lit VGA DAC or panel AUX disturbs the picture).
-    if (is_panel(c) || (lit_ && i == primary_)) continue;
+    if (is_panel(c) || head_of(i).has_value()) continue;
     if (detect(c)) changed = true;
   }
   return changed;
 }
 
 bool IntelDisplayLegacyDisplayDevice::mode_available(uint32_t connector, uint32_t width, uint32_t height) const {
+  kernel::ScopedMutex lock(mutex_);
   if (connector >= connector_count_) return false;
   return find_mode(connectors_[connector], width, height, 0) >= 0;
 }
 
 uint32_t IntelDisplayLegacyDisplayDevice::device_modes(uint32_t connector, MonitorMode* out, uint32_t capacity) const {
+  kernel::ScopedMutex lock(mutex_);
   if (connector >= connector_count_ || !out) return 0;
   const Connector& c = connectors_[connector];
   uint32_t n = 0;
@@ -1406,26 +1995,29 @@ uint32_t IntelDisplayLegacyDisplayDevice::device_modes(uint32_t connector, Monit
 }
 
 bool IntelDisplayLegacyDisplayDevice::can_set_refresh(uint32_t connector) const {
-  if (connector >= connector_count_ || connector != primary_ || !lit_) return false;
+  kernel::ScopedMutex lock(mutex_);
+  if (connector >= connector_count_) return false;
+  const Optional<uint8_t> head = head_of(connector);
+  if (!head.has_value()) return false;
   const Connector& c = connectors_[connector];
+  const LegacyMode& shown = heads_[head.value()].mode;
   uint32_t same = 0;
-  for (uint32_t i = 0; i < c.mode_count; ++i) same += c.modes[i].hdisplay == output_mode_.hdisplay && c.modes[i].vdisplay == output_mode_.vdisplay;
+  for (uint32_t i = 0; i < c.mode_count; ++i) same += c.modes[i].hdisplay == shown.hdisplay && c.modes[i].vdisplay == shown.vdisplay;
   return same > 1;
 }
 
 bool IntelDisplayLegacyDisplayDevice::set_refresh(uint32_t connector, uint32_t refresh_millihz) {
   kernel::ScopedMutex lock(mutex_);
-  if (!initialized_ || connector != primary_ || refresh_millihz == 0) [[unlikely]] return false;
+  if (!initialized_ || connector >= connector_count_ || refresh_millihz == 0) [[unlikely]] return false;
+  const Optional<uint8_t> head = head_of(connector);
+  if (!head.has_value()) [[unlikely]] return false;
   const Connector& c = connectors_[connector];
-  const int32_t m = find_mode(c, output_mode_.hdisplay, output_mode_.vdisplay, refresh_millihz);
+  const LegacyMode shown = heads_[head.value()].mode;
+  const int32_t m = find_mode(c, shown.hdisplay, shown.vdisplay, refresh_millihz);
   if (m < 0) [[unlikely]] return false;
-  if (same_timing(c.modes[m], output_mode_)) return true;
-  Request request;
-  request.connector = connector;
-  request.pipe = pipe_;
-  request.bpc = bpc_for(c);
-  request.mode = c.modes[m];
-  return light(request, false);
+  if (same_timing(c.modes[m], shown)) return true;
+  // The same size at another refresh: the picture and the other monitors stay as they are.
+  return relight_head(head.value(), c.modes[m]);
 }
 
 bool IntelDisplayLegacyDisplayDevice::set_display_mode(uint32_t connector, uint32_t width, uint32_t height) {
@@ -1466,7 +2058,7 @@ DisplayStatus IntelDisplayLegacyDisplayDevice::resume() {
   if (!initialized_) [[unlikely]] return DisplayStatus::WrongState;
   engine_status_ = engine_->resume();
   installed_ = engine_->initialized() && !engine_->suspended();
-  lit_ = pipes_.pipe_in_use(pipe_);
+  for (uint8_t pipe = 0; pipe < kMaxPipes; ++pipe) heads_[pipe].lit = heads_[pipe].lit && pipes_.pipe_in_use(pipe);
   if (engine_status_ != DisplayStatus::Ok) [[unlikely]] {
     error_ = LegacyDisplayError::Suspend;
     return engine_status_;
@@ -1489,7 +2081,7 @@ DisplayStatus IntelDisplayLegacyDisplayDevice::recover_after_reset(DisplayReset 
   // The reset lost the PSR state with the rest of the display (15.6): the object forgets it, the sink is told on the way.
   psr_off();
   engine_status_ = engine_->recover_after_reset(reset);
-  lit_ = pipes_.pipe_in_use(pipe_);
+  for (uint8_t pipe = 0; pipe < kMaxPipes; ++pipe) heads_[pipe].lit = heads_[pipe].lit && pipes_.pipe_in_use(pipe);
   if (engine_status_ != DisplayStatus::Ok) [[unlikely]] {
     error_ = LegacyDisplayError::Suspend;
     return engine_status_;
@@ -1533,6 +2125,9 @@ BrightnessRange IntelDisplayLegacyDisplayDevice::brightness_range() const {
   if (dpcd_backlight_.has_value()) {
     range.min = dpcd_backlight_->min_level();
     range.max = dpcd_backlight_->max_level();
+  } else if (dsi_backlight_.has_value()) {
+    range.min = dsi_backlight_->min_level();
+    range.max = dsi_backlight_->max_level();
   } else if (backlight_ready_) {
     range = pwm_brightness_range(backlight_->max_level(), vbt_.backlight.min_level);
   }
@@ -1540,11 +2135,14 @@ BrightnessRange IntelDisplayLegacyDisplayDevice::brightness_range() const {
 }
 
 bool IntelDisplayLegacyDisplayDevice::brightness_available() const {
-  return initialized_ && (dpcd_backlight_.has_value() || backlight_ready_) && brightness_range().adjustable();
+  return initialized_ && (dpcd_backlight_.has_value() || dsi_backlight_.has_value() || backlight_ready_) && brightness_range().adjustable();
 }
 
 bool IntelDisplayLegacyDisplayDevice::panel_lit() const {
-  return lit_ && primary_ < connector_count_ && is_panel(connectors_[primary_]);
+  for (const Head& head : heads_) {
+    if (head.lit && head.connector < connector_count_ && is_panel(connectors_[head.connector])) return true;
+  }
+  return false;
 }
 
 hardware::IBacklight* IntelDisplayLegacyDisplayDevice::backlight() {
@@ -1564,7 +2162,9 @@ bool IntelDisplayLegacyDisplayDevice::set_brightness_percent(uint8_t percent) {
   if (!brightness_available()) [[unlikely]] return false;
   const uint32_t level = intel_display_legacy::brightness_level(brightness_range(), percent);
   if (panel_lit()) {
-    const DisplayStatus status = dpcd_backlight_.has_value() ? dpcd_backlight_->set_level(level) : backlight_->set_level(level);
+    const DisplayStatus status = dpcd_backlight_.has_value() ? dpcd_backlight_->set_level(level)
+                                 : dsi_backlight_.has_value() ? dsi_backlight_->set_level(level)
+                                                              : backlight_->set_level(level);
     if (status != DisplayStatus::Ok) [[unlikely]] return false;
   }
   // While the panel is dark the level waits for the next time it lights (restore_brightness, make_encoder).
@@ -1574,6 +2174,11 @@ bool IntelDisplayLegacyDisplayDevice::set_brightness_percent(uint8_t percent) {
 
 void IntelDisplayLegacyDisplayDevice::restore_brightness() {
   if (!panel_lit()) return;
+  if (dsi_backlight_.has_value()) {
+    // The DSI output turned the backlight on at the kept level after the panel; a level set since is applied here.
+    (void)dsi_backlight_->set_level(brightness_level_);   // a PWM provider that fails keeps the panel at its old level
+    return;
+  }
   if (dpcd_backlight_.has_value()) {
     if (dpcd_backlight_->enable(brightness_level_) == DisplayStatus::Ok) return;
     // The DPCD backlight did not come on: the panel's PWM takes over at the same percentage (12.17).
@@ -1602,17 +2207,27 @@ void IntelDisplayLegacyDisplayDevice::psr_off() {
   psr_->before_link_training();
 }
 
+Optional<uint8_t> IntelDisplayLegacyDisplayDevice::psr_head() const {
+  // The pipe that shows the eDP panel of DDI A (PSR's only place, 12.23).
+  for (uint8_t pipe = 0; pipe < kMaxPipes; ++pipe) {
+    const Head& head = heads_[pipe];
+    if (!head.lit || head.connector >= connector_count_) continue;
+    const Connector& c = connectors_[head.connector];
+    if (c.info.kind == OutputKind::Edp && is_ddi(io_.platform()) && c.info.port == 0 && c.aux.has_value()) return pipe;
+  }
+  return {};
+}
+
 void IntelDisplayLegacyDisplayDevice::psr_on() {
-  if (!lit_ || primary_ >= connector_count_) return;
-  Connector& c = connectors_[primary_];
-  const bool edp_a = c.info.kind == OutputKind::Edp && is_ddi(io_.platform()) && c.info.port == 0 && c.aux.has_value();
   if (psr_.has_value()) psr_->after_transcoder_enable();
-  if (!edp_a) return;
+  const Optional<uint8_t> pipe = psr_head();
+  if (!pipe.has_value()) return;
+  Connector& c = connectors_[heads_[pipe.value()].connector];
   PsrSink sink;
   if (!read_psr_sink(c.aux.value(), c.caps, &sink) || sink.version == 0) return;
   PsrRequest request;
   request.ddi_port = 0;
-  request.mode = output_mode_;
+  request.mode = heads_[pipe.value()].mode;
   request.haswell_ult = io_.chip().ult;
   request.settings = psr_settings_from_vbt(vbt_.psr);
   request.sink = sink;
@@ -1627,7 +2242,8 @@ void IntelDisplayLegacyDisplayDevice::present() {
   uint32_t x = 0, y = 0, w = 0, h = 0;
   if (!take_dirty(&x, &y, &w, &h)) return;
   // Section 12.23: the hardware does not see CPU writes to the front buffer; a CURSURFLIVE write makes the panel leave self refresh.
-  if (psr_.has_value() && psr_->enabled() && psr_->force_exit(pipe_) == DisplayStatus::Ok) ++psr_exits_;
+  const Optional<uint8_t> pipe = psr_head();
+  if (pipe.has_value() && psr_.has_value() && psr_->enabled() && psr_->force_exit(pipe.value()) == DisplayStatus::Ok) ++psr_exits_;
 }
 
 bool IntelDisplayLegacyDisplayDevice::handle_interrupt() { return irq_.handle(); }
@@ -1646,18 +2262,21 @@ bool IntelDisplayLegacyDisplayDevice::service() {
       continue;
     }
     // A short pulse (IRQ_HPD) on the DisplayPort sink on the screen: section 12.18, retrain when the link lost lock.
-    if ((events.hotplug_short & (1u << pin)) && lit_ && i == primary_ && c.aux.has_value()) {
+    // A short pulse on an MST port: the link under its streams (the sideband replies are polled, up requests are not enabled).
+    if ((events.hotplug_short & (1u << pin)) && c.mst.has_value() && c.mst->streams() != 0 && c.aux.has_value()) {
+      Dpcd::LinkStatus link;
+      if (Dpcd::read_link_status(c.aux.value(), &link) && !link.channel_eq_ok(c.mst->link().lanes)) retrain_mst_port(i);
+      continue;
+    }
+    const Optional<uint8_t> head = head_of(i);
+    if ((events.hotplug_short & (1u << pin)) && head.has_value() && c.aux.has_value()) {
       Dpcd::LinkStatus link;
       if (!Dpcd::read_link_status(c.aux.value(), &link)) continue;
       uint32_t lanes = 4;
-      if (const Optional<DpLinkConfig> l = pipes_.encoder(pipe_) ? pipes_.encoder(pipe_)->dp_link() : Optional<DpLinkConfig>{}; l.has_value()) lanes = l->lanes;
+      IModeSetEncoder* encoder = pipes_.encoder(head.value());
+      if (const Optional<DpLinkConfig> l = encoder ? encoder->dp_link() : Optional<DpLinkConfig>{}; l.has_value()) lanes = l->lanes;
       if (link.channel_eq_ok(lanes)) continue;
-      Request request;
-      request.connector = i;
-      request.pipe = pipe_;
-      request.bpc = bpc_for(c);
-      request.mode = output_mode_;
-      (void)light(request, false);
+      (void)relight_head(head.value(), heads_[head.value()].mode);
     }
   }
   return changed;
