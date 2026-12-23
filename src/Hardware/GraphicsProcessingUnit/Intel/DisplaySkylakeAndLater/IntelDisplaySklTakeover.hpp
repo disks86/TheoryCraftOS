@@ -1,0 +1,155 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// Taking over the firmware's (GOP/VBIOS) configuration at driver load (docs/Hardware/Intel/DisplaySkylakeAndLater.md 7.2, 7.3 step 5):
+//
+//   decode_ddi_func_ctl     TRANS_DDI_FUNC_CTL of 12.5.1 per version: port ([30:28] on 9-11, [30:27] = port + 1 on 12+), mode, bpc,
+//                           sync polarity, EDP input (the pipe of transcoder EDP), MST transport select, port width
+//   IntelDisplaySklTakeover read():  the power well BIOS requests moved to the driver registers (15.1), the CD clock (12.8), every
+//                           pipe transcoder and transcoder EDP (enable, function, timings, DP M/N, the pipe it drives), each pipe's
+//                           source size, joiner role, planes (with their DBUF allocation, PLANE_BUF_CFG) and the DBUF slices, and
+//                           for each port in use the PLL the hardware routes to it with its read-out state.
+//                           keep():  adopts those PLLs for their ports (IntelDisplaySklPll::adopt), so the mode stays as it is and is
+//                           released by the normal disable later.
+//                           modeset_config():  the ModesetConfig of a firmware pipe, for IntelDisplaySklModeset::disable (the order
+//                           of 12.1.3 / 12.5.1), when the mode is not kept.
+//
+// The DSI transcoders (12.15) are not read here: their function register is the DSI unit's (F17 in the status file). Version 14+
+// PLLs are inside the C10/C20/LT PHYs (12.6.5, 12.6.6): there the port's PLL is reported as unknown (pll = -1).
+//
+// Not synchronised: runs once at load, before outputs are registered.
+#pragma once
+#include <stdint.h>
+#include "Hardware/Driver/RegisterSpace.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklCdclk.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklDbuf.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPlane.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPlatform.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPll.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPowerWells.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklTranscoder.hpp"
+
+namespace hardware::intel_display_skl {
+
+enum class DdiMode : uint8_t { Hdmi = 0, Dvi = 1, DpSst = 2, DpMst = 3, Dp128b132b = 4, Reserved = 0xFF };
+const char* ddi_mode_name(DdiMode mode);
+
+inline constexpr uint8_t kNoPort = 0xFF;
+inline constexpr uint8_t kNoPipeAssigned = 0xFF;
+inline constexpr uint32_t kTakeoverTranscoders = 5;   // A-D and EDP
+inline constexpr uint32_t kTakeoverMaxPlanes = 8;     // universal planes per pipe, cursor excluded
+
+struct DdiFunction {
+  bool enabled = false;
+  uint8_t port = kNoPort;          // port index (kPortA ...), kNoPort when the field selects none
+  DdiMode mode = DdiMode::Hdmi;
+  uint8_t bpc = 8;                 // 6, 8, 10, 12; 0 for a reserved code
+  bool hsync_high = false, vsync_high = false;
+  uint8_t edp_pipe = kNoPipeAssigned;    // transcoder EDP: the pipe its EDP input selects
+  uint8_t mst_master = 0;          // version 12+ MST / 128b/132b: the master transcoder
+  uint8_t lanes = 0;               // DP (and HDMI on 14+): port width + 1
+  bool dp() const { return mode == DdiMode::DpSst || mode == DdiMode::DpMst || mode == DdiMode::Dp128b132b; }
+};
+[[nodiscard]] DdiFunction decode_ddi_func_ctl(const DisplayInfo& info, uint8_t transcoder, uint32_t value);
+
+struct FirmwareTranscoder {
+  bool present = false;            // the part has the transcoder
+  bool running = false;            // TRANS_DDI_FUNC_CTL and TRANSCONF enabled
+  uint32_t ddi_func_ctl = 0;
+  DdiFunction function;
+  uint8_t pipe = kNoPipeAssigned;
+  TimingRegisters timings;
+  DpMn m_n;
+};
+
+enum class JoinerRole : uint8_t { None, UncompressedPrimary, UncompressedSecondary, BigPrimary, BigSecondary, UltraPrimary, UltraSecondary };
+
+struct FirmwarePipePlane {
+  FirmwarePlane plane;
+  uint16_t buf_start = 0, buf_end = 0;   // PLANE_BUF_CFG (DBUF blocks)
+};
+
+struct FirmwarePipe {
+  bool active = false;             // a running transcoder drives it
+  uint8_t transcoder = 0;
+  uint32_t src_width = 0, src_height = 0;   // PIPESRC + 1
+  JoinerRole joiner = JoinerRole::None;
+  uint8_t joined_pipes = 1;        // a primary's set: 2 or 4
+  uint8_t planes = 0;
+  FirmwarePipePlane plane[kTakeoverMaxPlanes];
+};
+
+struct FirmwarePort {
+  uint8_t port = kNoPort;
+  int pll = -1;                    // index in IntelDisplaySklPll, -1 unknown or not routed
+  bool pll_enabled = false;
+  PllHwState state;
+};
+
+struct FirmwareState {
+  bool cdclk_known = false;
+  CdclkConfig cdclk;
+  uint8_t dbuf_slices = 0;
+  FirmwareTranscoder transcoder[kTakeoverTranscoders];
+  FirmwarePipe pipe[4];
+  uint32_t ports = 0;
+  FirmwarePort port[kPortCount];
+  // The port entry of a port, or null.
+  const FirmwarePort* find_port(uint8_t port_index) const;
+  // Pipes a running transcoder drives.
+  uint8_t active_pipes() const;
+};
+
+enum class TakeoverStatus : uint8_t { Ok, DeviceNotAnswering, Conflict, PllFailed };
+const char* takeover_status_name(TakeoverStatus status);
+
+// What the take-over reads through. The PLL manager, the CD clock and the power wells may be null where the caller has none (the
+// matching parts of the state stay unknown / untouched).
+struct TakeoverParts {
+  IntelDisplaySklTranscoder& transcoder;
+  IntelDisplaySklPlane& planes;
+  IntelDisplaySklDbuf& dbuf;
+  IntelDisplaySklCdclk* cdclk = nullptr;
+  IntelDisplaySklPll* pll = nullptr;
+  IntelDisplaySklPowerWells* wells = nullptr;
+};
+
+class IntelDisplaySklTakeover {
+ public:
+  IntelDisplaySklTakeover(driver::IRegisterSpace& registers, const DisplayInfo& info, const TakeoverParts& parts)
+      : r_(registers), info_(info), parts_(parts) {}
+
+  [[nodiscard]] TakeoverStatus read(FirmwareState* out);
+  // Adopts the routed PLL of every port in `state` (Conflict when two ports' PLL states disagree, PllFailed when the PLL manager
+  // refuses). On a failure what this call adopted is disowned again (the PLLs keep running).
+  [[nodiscard]] TakeoverStatus keep(const FirmwareState& state);
+  // The configuration IntelDisplaySklModeset::disable needs for firmware pipe `pipe` (a primary of a joined set covers its set).
+  // False for a pipe that is not active or is a joiner secondary.
+  [[nodiscard]] bool modeset_config(const FirmwareState& state, uint8_t pipe, ModesetConfig* out) const;
+
+ private:
+  [[nodiscard]] TakeoverStatus read_transcoder(uint8_t t, FirmwareTranscoder* out);
+  void read_pipe(uint8_t pipe, FirmwarePipe* out);
+  [[nodiscard]] TakeoverStatus read_port(uint8_t port, FirmwareState* state);
+
+  driver::IRegisterSpace& r_;
+  DisplayInfo info_;
+  TakeoverParts parts_;
+};
+
+}  // namespace hardware::intel_display_skl

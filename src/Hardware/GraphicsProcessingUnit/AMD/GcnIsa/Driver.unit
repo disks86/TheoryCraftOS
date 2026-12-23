@@ -1,0 +1,43 @@
+# The AMD GCN/RDNA shader instruction set, GFX6 to GFX13 (docs/Hardware/AMD/GcnShaderIsa.md; state: docs/Hardware/Status/AMD/GcnIsa.md).
+# A library unit: the AMD device-family units link it; it registers no driver. Tests that link the whole unit (@unit) also link the
+# GFX8 and GFX11 compilers the shader backend adapts (AmdIsaShaderBackend.cpp).
+name: AmdIsa
+arch: all
+
+source: AmdIsaGeneration.cpp
+source: AmdIsaOperands.cpp
+source: AmdIsaAssembler.cpp
+source: AmdIsaControl.cpp
+source: AmdIsaCachePolicy.cpp
+source: AmdIsaMemory.cpp
+source: AmdIsaDecoder.cpp
+source: AmdIsaSchedule.cpp
+source: AmdIsaControlFlow.cpp
+source: AmdIsaBinary.cpp
+source: AmdIsaRegisters.cpp
+source: AmdIsaProgram.cpp
+source: AmdIsaScratch.cpp
+source: AmdIsaPixelState.cpp
+source: AmdIsaLaunchState.cpp
+source: AmdIsaTrap.cpp
+source: AmdIsaApertures.cpp
+source: AmdIsaSq.cpp
+source: AmdIsaDescriptors.cpp
+source: AmdIsaTgsiCompiler.cpp
+source: AmdIsaShaderBackend.cpp
+
+test: AmdIsaOpcodeTest tests/AmdIsaOpcodeTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaGeneration.cpp
+test: AmdIsaOperandTest tests/AmdIsaOperandTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaOperands.cpp
+test: AmdIsaAssemblerTest tests/AmdIsaAssemblerTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnIsa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp src/Emulation/SoftFloat.cpp src/Math/FloatMath.cpp
+test: AmdIsaControlTest tests/AmdIsaControlTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnIsa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp src/Emulation/SoftFloat.cpp src/Math/FloatMath.cpp
+test: AmdIsaMemoryTest tests/AmdIsaMemoryTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnIsa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp src/Emulation/SoftFloat.cpp src/Math/FloatMath.cpp
+test: AmdIsaDecoderTest tests/AmdIsaDecoderTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnIsa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp src/Emulation/SoftFloat.cpp src/Math/FloatMath.cpp
+test: AmdIsaScheduleTest tests/AmdIsaScheduleTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnIsa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp src/Emulation/SoftFloat.cpp src/Math/FloatMath.cpp
+test: AmdIsaControlFlowTest tests/AmdIsaControlFlowTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnIsa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp src/Emulation/SoftFloat.cpp src/Math/FloatMath.cpp
+test: AmdIsaBinaryTest tests/AmdIsaBinaryTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnIsa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp src/Emulation/SoftFloat.cpp src/Math/FloatMath.cpp
+test: AmdIsaRegisterTest tests/AmdIsaRegisterTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnIsa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp src/Emulation/SoftFloat.cpp src/Math/FloatMath.cpp
+test: AmdIsaShaderStateTest tests/AmdIsaShaderStateTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnIsa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp src/Emulation/SoftFloat.cpp src/Math/FloatMath.cpp
+test: AmdIsaFirmwareTest tests/AmdIsaFirmwareTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnIsa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp src/Emulation/SoftFloat.cpp src/Math/FloatMath.cpp
+test: AmdIsaAddressTest tests/AmdIsaAddressTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnIsa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp src/Emulation/SoftFloat.cpp src/Math/FloatMath.cpp
+test: AmdIsaBackendTest tests/AmdIsaBackendTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnIsa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp src/Emulation/SoftFloat.cpp src/Math/FloatMath.cpp
+test: AmdIsaCompilerTest tests/AmdIsaCompilerTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnIsa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp src/Emulation/SoftFloat.cpp src/Math/FloatMath.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnEmu.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Emu.cpp

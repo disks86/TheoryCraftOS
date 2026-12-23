@@ -1,0 +1,76 @@
+# The common code of AMD GPUs from SI to GC 12 (docs/Hardware/AMD/AmdgpuCore.md; state: docs/Hardware/Status/AMD/AmdgpuCore.md).
+# No register function yet: the unit has no device bring-up to register (see the status file).
+name: AmdCore
+arch: all
+
+source: AmdCoreIdentify.cpp
+source: AmdCoreDiscovery.cpp
+source: AmdCoreRegisters.cpp
+source: AmdCoreDoorbells.cpp
+source: AmdCoreMemory.cpp
+source: AmdCoreVmHub.cpp
+source: AmdCoreVm.cpp
+source: AmdCorePm4.cpp
+source: AmdCoreSdma.cpp
+source: AmdCoreRing.cpp
+source: AmdCoreSubmit.cpp
+source: AmdCoreKiq.cpp
+source: AmdCoreMes.cpp
+source: AmdCoreIbTests.cpp
+source: AmdCoreDiscoveryLoad.cpp
+source: AmdCoreUserQueue.cpp
+source: AmdCoreSeq64.cpp
+source: AmdCoreUserqManager.cpp
+source: AmdCoreIh.cpp
+source: AmdCoreFaultPath.cpp
+source: AmdCoreSriov.cpp
+source: AmdCoreFirmware.cpp
+source: AmdCoreReset.cpp
+source: AmdCoreBlocks.cpp
+source: AmdCoreNbio.cpp
+source: AmdCoreBringUp.cpp
+source: AmdCoreRecovery.cpp
+source: AmdCoreScheduler.cpp
+source: AmdCoreUapi.cpp
+source: AmdCoreKfd.cpp
+source: AmdCorePci.cpp
+source: AmdCoreSvm.cpp
+source: AmdCoreKfdProcess.cpp
+source: AmdCoreKfdTopology.cpp
+source: AmdCoreKfdSmi.cpp
+source: AmdCoreKfdProfiler.cpp
+source: AmdCoreCtx.cpp
+source: AmdCoreBoList.cpp
+
+test: AmdCoreIdentifyTest tests/AmdCoreIdentifyTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreDoorbells.cpp
+test: AmdCoreDiscoveryTest tests/AmdCoreDiscoveryTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreDiscovery.cpp
+test: AmdCoreRegistersTest tests/AmdCoreRegistersTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp -pthread
+test: AmdCoreMemoryTest tests/AmdCoreMemoryTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMemory.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp
+test: AmdCoreVmHubTest tests/AmdCoreVmHubTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreVmHub.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMemory.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp -pthread
+test: AmdCoreVmTest tests/AmdCoreVmTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreVm.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMemory.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AmdCorePacketTest tests/AmdCorePacketTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePm4.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSdma.cpp
+test: AmdCoreRingTest tests/AmdCoreRingTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSubmit.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreKiq.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePm4.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSdma.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreVmHub.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMemory.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp -pthread
+test: AmdCoreIhTest tests/AmdCoreIhTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIh.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp -pthread
+test: AmdCoreSriovTest tests/AmdCoreSriovTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSriov.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp -pthread
+test: AmdCoreFirmwareTest tests/AmdCoreFirmwareTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreFirmware.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp -pthread
+test: AmdCoreResetTest tests/AmdCoreResetTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreReset.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp -pthread
+test: AmdCoreNbioTest tests/AmdCoreNbioTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreNbio.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreBlocks.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreDiscovery.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp -pthread
+test: AmdCoreBringUpTest tests/AmdCoreBringUpTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreBringUp.cpp
+test: AmdCoreRecoveryTest tests/AmdCoreRecoveryTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRecovery.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreScheduler.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreBringUp.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreReset.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp -pthread
+test: AmdCoreMesTest tests/AmdCoreMesTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMes.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp -pthread
+test: AmdCoreIbTestsTest tests/AmdCoreIbTestsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIbTests.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSubmit.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePm4.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSdma.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreVmHub.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMemory.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp -pthread
+test: AmdCoreDiscoveryLoadTest tests/AmdCoreDiscoveryLoadTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreDiscoveryLoad.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreDiscovery.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp -pthread
+test: AmdCoreUserQueueTest tests/AmdCoreUserQueueTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreUserQueue.cpp -pthread
+test: AmdCoreUapiTest tests/AmdCoreUapiTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreUapi.cpp
+test: AmdCoreKfdTest tests/AmdCoreKfdTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreKfd.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreUapi.cpp -pthread
+test: AmdCoreSchedulerTest tests/AmdCoreSchedulerTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreScheduler.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRecovery.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreBringUp.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreReset.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp -pthread
+test: AmdCoreUserqManagerTest tests/AmdCoreUserqManagerTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreUserqManager.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSeq64.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreUserQueue.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMes.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreVm.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMemory.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AmdCoreFaultPathTest tests/AmdCoreFaultPathTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreFaultPath.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIh.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp -pthread
+test: AmdCorePciTest tests/AmdCorePciTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePci.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMemory.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp
+test: AmdCoreSvmTest tests/AmdCoreSvmTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSvm.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreUapi.cpp -pthread
+test: AmdCoreKfdProcessTest tests/AmdCoreKfdProcessTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreKfdProcess.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreKfd.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreUapi.cpp -pthread
+test: AmdCoreKfdTopologyTest tests/AmdCoreKfdTopologyTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreKfdTopology.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreKfd.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreUapi.cpp -pthread
+test: AmdCoreKfdSmiTest tests/AmdCoreKfdSmiTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreKfdSmi.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreUapi.cpp -pthread
+test: AmdCoreKfdProfilerTest tests/AmdCoreKfdProfilerTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreKfdProfiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreUapi.cpp -pthread
+test: AmdCoreCtxTest tests/AmdCoreCtxTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreCtx.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreScheduler.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRecovery.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreBringUp.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreReset.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreUapi.cpp -pthread
+test: AmdCoreBoListTest tests/AmdCoreBoListTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreBoList.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreUapi.cpp -pthread

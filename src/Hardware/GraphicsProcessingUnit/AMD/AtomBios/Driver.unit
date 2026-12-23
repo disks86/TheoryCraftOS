@@ -1,0 +1,49 @@
+# The AMD ATOM video BIOS: image, interpreter and tables (docs/Hardware/AMD/AtomBios.md; state: docs/Hardware/Status/AMD/AtomBios.md).
+# A library unit: no device of its own, so no register line. The AMD family units (RadeonKmsCore, AmdgpuCore, DisplayCore, ...) link it.
+name: AmdAtom
+arch: all
+
+source: AmdAtomImage.cpp
+source: AmdAtomInterpreter.cpp
+source: AmdAtomPost.cpp
+source: AmdAtomFetch.cpp
+source: AmdAtomFirmwareInfo.cpp
+source: AmdAtomMemoryInfo.cpp
+source: AmdAtomDisplayObjects.cpp
+source: AmdAtomGfxInfo.cpp
+source: AmdAtomSpreadSpectrum.cpp
+source: AmdAtomVoltage.cpp
+source: AmdAtomPowerPlay.cpp
+source: AmdAtomPowerCommands.cpp
+source: AmdAtomChannel.cpp
+source: AmdAtomBoardConnectors.cpp
+source: AmdAtomDisplayInfo.cpp
+source: AmdAtomPanel.cpp
+source: AmdAtomCrtc.cpp
+source: AmdAtomEncoder.cpp
+source: AmdAtomPixelClock.cpp
+source: AmdAtomDpLink.cpp
+source: AmdAtomDceInfo.cpp
+source: AmdAtomIntegratedInfo.cpp
+source: AmdAtomScan.cpp
+
+test: AmdAtomImageTest tests/AmdAtomImageTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.cpp
+test: AmdAtomInterpreterTest tests/AmdAtomInterpreterTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdAtomPostTest tests/AmdAtomPostTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdAtomThreadsTest tests/AmdAtomThreadsTest.cpp tests/HostThreads.cpp @unit -pthread
+test: AmdAtomFetchTest tests/AmdAtomFetchTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFetch.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.cpp
+test: AmdAtomDataTablesTest tests/AmdAtomDataTablesTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFirmwareInfo.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomMemoryInfo.cpp
+test: AmdAtomDisplayObjectsTest tests/AmdAtomDisplayObjectsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomDisplayObjects.cpp
+test: AmdAtomPowerTablesTest tests/AmdAtomPowerTablesTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFirmwareInfo.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomGfxInfo.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomSpreadSpectrum.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomVoltage.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomPowerPlay.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomInterpreter.cpp src/Kernel/Sync.cpp
+test: AmdAtomPowerCommandsTest tests/AmdAtomPowerCommandsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdAtomChannelTest tests/AmdAtomChannelTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdAtomBoardConnectorsTest tests/AmdAtomBoardConnectorsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomDisplayObjects.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomBoardConnectors.cpp
+test: AmdAtomDisplayInfoTest tests/AmdAtomDisplayInfoTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomDisplayInfo.cpp
+test: AmdAtomPanelTest tests/AmdAtomPanelTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdAtomCrtcTest tests/AmdAtomCrtcTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdAtomEncoderTest tests/AmdAtomEncoderTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdAtomPixelClockTest tests/AmdAtomPixelClockTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdAtomDpLinkTest tests/AmdAtomDpLinkTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdAtomDceInfoTest tests/AmdAtomDceInfoTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdAtomIntegratedInfoTest tests/AmdAtomIntegratedInfoTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdAtomScanTest tests/AmdAtomScanTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomScan.cpp

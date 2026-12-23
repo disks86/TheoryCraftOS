@@ -1,0 +1,69 @@
+# The NVIDIA shader instruction sets, NV50 to Blackwell (docs/Hardware/Nvidia/ShaderIsa.md; state: docs/Hardware/Status/Nvidia/ShaderIsa.md).
+# A library unit: the NVIDIA family units link it (needs: this folder); it registers no driver.
+name: NvIsa
+arch: all
+
+source: NvIsaGeneration.cpp
+source: NvIsaSystemRegisters.cpp
+source: NvIsaFraming.cpp
+source: NvIsaProgramHeader.cpp
+source: NvIsaSmErrors.cpp
+source: NvIsaSm70Encoder.cpp
+source: NvIsaSm70Memory.cpp
+source: NvIsaSm70Texture.cpp
+source: NvIsaInterface.cpp
+source: NvIsaPlacement.cpp
+source: NvIsaShaderInfo.cpp
+source: NvIsaLatency.cpp
+source: NvIsaScheduler.cpp
+source: NvIsaNv50Layout.cpp
+source: NvIsaSm50Encoder.cpp
+source: NvIsaSm50Control.cpp
+source: NvIsaSm50Memory.cpp
+source: NvIsaSm50Texture.cpp
+source: NvIsaSm32Encoder.cpp
+source: NvIsaSm32Moves.cpp
+source: NvIsaSm32Memory.cpp
+source: NvIsaSm32Texture.cpp
+source: NvIsaSm32Control.cpp
+source: NvIsaSm20Encoder.cpp
+source: NvIsaSm20Moves.cpp
+source: NvIsaSm20Memory.cpp
+source: NvIsaSm20Texture.cpp
+source: NvIsaSm20Control.cpp
+source: NvIsaNv50Encoder.cpp
+source: NvIsaNv50Memory.cpp
+source: NvIsaNv50Control.cpp
+source: NvIsaNv50Decoder.cpp
+source: NvIsaIr.cpp
+source: NvIsaSm70Backend.cpp
+
+test: NvIsaGenerationTest tests/NvIsaGenerationTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSystemRegisters.cpp
+test: NvIsaFramingTest tests/NvIsaFramingTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaFraming.cpp
+test: NvIsaProgramHeaderTest tests/NvIsaProgramHeaderTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaProgramHeader.cpp
+test: NvIsaSmErrorsTest tests/NvIsaSmErrorsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSmErrors.cpp
+test: NvIsaSm70TableTest tests/NvIsaSm70TableTest.cpp tests/KernelStubs.cpp
+test: NvIsaSm70EncoderTest tests/NvIsaSm70EncoderTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaFraming.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Memory.cpp
+test: NvIsaSm70TextureTest tests/NvIsaSm70TextureTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaFraming.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Memory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Texture.cpp
+test: NvIsaInterfaceTest tests/NvIsaInterfaceTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaProgramHeader.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaInterface.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaPlacement.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaShaderInfo.cpp
+test: NvIsaLatencyTest tests/NvIsaLatencyTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaLatency.cpp
+test: NvIsaSchedulerTest tests/NvIsaSchedulerTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaFraming.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaLatency.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaScheduler.cpp
+test: NvIsaNv50LayoutTest tests/NvIsaNv50LayoutTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Layout.cpp
+test: NvIsaSm50EncoderTest tests/NvIsaSm50EncoderTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaFraming.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Control.cpp
+test: NvIsaSm50MemoryTest tests/NvIsaSm50MemoryTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Memory.cpp
+test: NvIsaSm50TextureTest tests/NvIsaSm50TextureTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Texture.cpp
+test: NvIsaSm32EncoderTest tests/NvIsaSm32EncoderTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm32Encoder.cpp
+test: NvIsaSm32MovesTest tests/NvIsaSm32MovesTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm32Moves.cpp
+test: NvIsaSm32MemoryTest tests/NvIsaSm32MemoryTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm32Memory.cpp
+test: NvIsaSm32TextureTest tests/NvIsaSm32TextureTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm32Texture.cpp
+test: NvIsaSm32ControlTest tests/NvIsaSm32ControlTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm32Control.cpp
+test: NvIsaSm20EncoderTest tests/NvIsaSm20EncoderTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm20Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm20Moves.cpp
+test: NvIsaSm20MemoryTest tests/NvIsaSm20MemoryTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm20Memory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm20Texture.cpp
+test: NvIsaSm20ControlTest tests/NvIsaSm20ControlTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm20Control.cpp
+test: NvIsaNv50EncoderTest tests/NvIsaNv50EncoderTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSystemRegisters.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Memory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Control.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Decoder.cpp
+test: NvIsaNv50MemoryTest tests/NvIsaNv50MemoryTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSystemRegisters.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Memory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Control.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Decoder.cpp
+test: NvIsaNv50DecoderTest tests/NvIsaNv50DecoderTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSystemRegisters.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Memory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Control.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Decoder.cpp
+test: NvIsaNv50ControlTest tests/NvIsaNv50ControlTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSystemRegisters.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Memory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Control.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Decoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaNv50Layout.cpp
+test: NvIsaIrTest tests/NvIsaIrTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaIr.cpp
+test: NvIsaSm70BackendTest tests/NvIsaSm70BackendTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaIr.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Backend.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Memory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Texture.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaScheduler.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaLatency.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaFraming.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaProgramHeader.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaShaderInfo.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaPlacement.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaInterface.cpp
+test: NvIsaThreadTest tests/NvIsaThreadTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaIr.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Backend.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Encoder.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Memory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaSm70Texture.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaScheduler.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaLatency.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaFraming.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaProgramHeader.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaShaderInfo.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaPlacement.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/ShaderIsa/NvIsaInterface.cpp -pthread

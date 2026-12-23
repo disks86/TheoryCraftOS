@@ -1,0 +1,68 @@
+# The AMD display engine, DCE 6 to DCN 6.0 (docs/Hardware/AMD/DisplayCore.md; state: docs/Hardware/Status/AMD/DisplayCore.md).
+# A library: the GPU family units bind the PCI device and drive the display through it, so it registers no driver of its own.
+name: AmdDisplay
+arch: all
+
+source: AmdDisplayRegisterTables.cpp
+source: AmdDisplayVersion.cpp
+source: AmdDisplayRegisterMap.cpp
+source: AmdDisplayDmubImage.cpp
+source: AmdDisplayDmub.cpp
+source: AmdDisplayClocks.cpp
+source: AmdDisplayOtg.cpp
+source: AmdDisplayOpp.cpp
+source: AmdDisplayMpc.cpp
+source: AmdDisplayHpd.cpp
+source: AmdDisplayAux.cpp
+source: AmdDisplayDmubCommands.cpp
+source: AmdDisplayProbe.cpp
+source: AmdDisplayScalerTables.cpp
+source: AmdDisplayHubp.cpp
+source: AmdDisplayDpp.cpp
+source: AmdDisplayHubbub.cpp
+source: AmdDisplayInit.cpp
+source: AmdDisplayInterruptTables.cpp
+source: AmdDisplayInterrupts.cpp
+source: AmdDisplaySmuMessages.cpp
+source: AmdDisplayClockRequests.cpp
+source: AmdDisplayDsc.cpp
+source: AmdDisplayDmcu.cpp
+source: AmdDisplayClockTables.cpp
+source: AmdDisplayPixelClock.cpp
+source: AmdDisplayLinkEncoder.cpp
+source: AmdDisplayStreamEncoder.cpp
+source: AmdDisplayPanel.cpp
+source: AmdDisplayPanelCommands.cpp
+source: AmdDisplayAudioTables.cpp
+source: AmdDisplayAudio.cpp
+source: AmdDisplayColorCurveTables.cpp
+source: AmdDisplayColorCurve.cpp
+source: AmdDisplayColor.cpp
+source: AmdDisplayHpoDp.cpp
+source: AmdDisplayDpTraining.cpp
+source: AmdDisplayLttpr.cpp
+source: AmdDisplayIps.cpp
+
+test: AmdDisplayVersionTest tests/AmdDisplayVersionTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayDmubTest tests/AmdDisplayDmubTest.cpp tests/HostThreads.cpp @unit -pthread
+test: AmdDisplayClocksTest tests/AmdDisplayClocksTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayOtgTest tests/AmdDisplayOtgTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayOppMpcTest tests/AmdDisplayOppMpcTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayAuxHpdTest tests/AmdDisplayAuxHpdTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayDmubCommandsTest tests/AmdDisplayDmubCommandsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayHubpTest tests/AmdDisplayHubpTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayDppTest tests/AmdDisplayDppTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayHubbubInitTest tests/AmdDisplayHubbubInitTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayInterruptsTest tests/AmdDisplayInterruptsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayClockRequestsTest tests/AmdDisplayClockRequestsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayDscTest tests/AmdDisplayDscTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayDmcuTest tests/AmdDisplayDmcuTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayPixelClockTest tests/AmdDisplayPixelClockTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayEncoderTest tests/AmdDisplayEncoderTest.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayPanelTest tests/AmdDisplayPanelTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayAudioTest tests/AmdDisplayAudioTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayColorTest tests/AmdDisplayColorTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayHpoDpTest tests/AmdDisplayHpoDpTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayDpTrainingTest tests/AmdDisplayDpTrainingTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayLttprTest tests/AmdDisplayLttprTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayIpsTest tests/AmdDisplayIpsTest.cpp tests/HostThreads.cpp @unit -pthread

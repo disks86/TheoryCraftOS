@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+# TheoryCraftOS - a minimal UEFI x86_64 operating system.
+# Copyright (C) 2026 Christopher Schaefer
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+# Writes IntelUcSriovTables.hpp beside this file from docs/Hardware/Intel/GuCHuC.SrIov.md: the run-time register lists of section 4.4 (one
+# list per graphics IP row, "the X list plus ..." rows expanded) and the VF configuration KLV table of section 3.2 (key, length range). Run:
+#   python3 -I src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/generate_sriov.py
+# Change the document and generate again; do not edit the header.
+import os
+import re
+
+here = os.path.dirname(os.path.abspath(__file__))
+repo = os.path.abspath(os.path.join(here, '..', '..', '..', '..', '..'))
+md = open(os.path.join(repo, 'docs/Hardware/Intel/GuCHuC.SrIov.md'), encoding='utf-8').read()
+
+LICENSE = '''/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */'''
+
+
+def section(heading):
+    lines = md.splitlines()
+    out = []
+    inside = False
+    for line in lines:
+        if line.startswith('#'):
+            if inside:
+                break
+            inside = line.lstrip('#').strip().startswith(heading)
+            continue
+        if inside:
+            out.append(line)
+    if not out:
+        raise SystemExit('section %s not found' % heading)
+    return out
+
+
+def rows(lines):
+    result = []
+    for line in lines:
+        if not line.startswith('|') or set(line.replace('|', '').strip()) <= set('-: '):
+            continue
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        result.append(cells)
+    return result[1:]   # (the header row)
+
+
+def ip_range(cell):
+    """'12.00 (Tiger Lake class)' -> (1200, 1200); '12.70 .. 12.74' -> (1270, 1274); '20.xx' -> (2000, 2099)."""
+    m = re.match(r'(\d+)\.(\d\d|xx)(?:\s*\.\.\s*(\d+)\.(\d\d))?', cell)
+    if not m:
+        raise SystemExit('bad IP cell: ' + cell)
+    major = int(m.group(1))
+    if m.group(2) == 'xx':
+        return major * 100, major * 100 + 99
+    first = major * 100 + int(m.group(2))
+    last = int(m.group(3)) * 100 + int(m.group(4)) if m.group(3) else first
+    return first, last
+
+
+def runtime_lists():
+    lists = []
+    by_name = {}
+    for cells in rows(section('4.4 Run-time registers')):
+        first, last = ip_range(cells[0])
+        text = cells[1]
+        offsets = []
+        base = re.match(r'the (\S+) list plus', text)
+        if base:
+            name = base.group(1)
+            if name not in by_name:
+                raise SystemExit('unknown list ' + name)
+            offsets = list(by_name[name])
+            text = text[base.end():]
+        offsets += [int(x, 16) for x in re.findall(r'`(0x[0-9a-fA-F]+)`', text)]
+        if len(set(offsets)) != len(offsets):
+            raise SystemExit('duplicate offset in row ' + cells[0])
+        key = cells[0].split()[0]
+        by_name[key] = offsets
+        lists.append((first, last, offsets))
+    return lists
+
+
+def vf_config_klvs():
+    out = []
+    for cells in rows(section('3.2 VF configuration KLVs')):
+        key = int(re.search(r'`(0x[0-9A-Fa-f]+)`', cells[0]).group(1), 16)
+        name = re.sub(r'`[^`]*`', '', cells[0]).strip()
+        length = cells[1]
+        m = re.match(r'(\d+)(?:\.\.(\d+))?$', length)
+        if not m:
+            raise SystemExit('bad length ' + length)
+        lo = int(m.group(1))
+        hi = int(m.group(2)) if m.group(2) else lo
+        out.append((key, lo, hi, name))
+    return out
+
+
+def main():
+    lists = runtime_lists()
+    klvs = vf_config_klvs()
+    o = [LICENSE, '',
+         '// SR-IOV tables of docs/Hardware/Intel/GuCHuC.SrIov.md, generated by generate_sriov.py beside this file: do not edit.',
+         '//   - kUcRuntimeLists: section 4.4, the registers a PF serves to its VFs through VF2PF_QUERY_RUNTIME, per graphics IP range',
+         '//     (inclusive), in the order the document lists them (the order of the indices a VF pages through).',
+         '//   - kUcVfConfigKlvs: section 3.2, every VF configuration KLV key with its value length in dwords (min..max).',
+         '#pragma once', '#include <stdint.h>', '', 'namespace hardware::intel_uc::sriov {', '']
+    o.append('struct UcRuntimeList {')
+    o.append('  uint16_t first_ip, last_ip;   // graphics IP x 100, inclusive')
+    o.append('  uint8_t count;')
+    o.append('  uint32_t offsets[%d];' % max(len(l[2]) for l in lists))
+    o.append('};')
+    o.append('')
+    o.append('inline constexpr UcRuntimeList kUcRuntimeLists[] = {')
+    for first, last, offsets in lists:
+        o.append('    {%d, %d, %d, {%s}},' % (first, last, len(offsets), ', '.join('0x%04x' % x for x in offsets)))
+    o.append('};')
+    o.append('')
+    o.append('struct UcVfConfigKlv {')
+    o.append('  uint16_t key;')
+    o.append('  uint8_t min_dwords, max_dwords;')
+    o.append('};')
+    o.append('')
+    o.append('inline constexpr UcVfConfigKlv kUcVfConfigKlvs[] = {')
+    for key, lo, hi, name in klvs:
+        o.append('    {0x%04X, %d, %d},   // %s' % (key, lo, hi, name))
+    o.append('};')
+    o.append('')
+    o.append('}  // namespace hardware::intel_uc::sriov')
+    o.append('')
+    with open(os.path.join(here, 'IntelUcSriovTables.hpp'), 'w', encoding='utf-8') as f:
+        f.write('\n'.join(o))
+
+
+main()

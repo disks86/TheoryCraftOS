@@ -1,0 +1,63 @@
+# The Intel EU instruction set, Gen4 to Xe3P (docs/Hardware/Intel/ExecutionUnitIsa.md; state: docs/Hardware/Status/Intel/EuIsa.md).
+# A library unit: no device of its own, so no register function. The Intel family units link it through `needs: IntelEu`.
+name: IntelEu
+arch: all
+
+source: IntelEuGeneration.cpp
+source: IntelEuTypes.cpp
+source: IntelEuInstruction.cpp
+source: IntelEuEncodeLegacy.cpp
+source: IntelEuEncodePreXe.cpp
+source: IntelEuEncodeXe.cpp
+source: IntelEuSend.cpp
+source: IntelEuScoreboard.cpp
+source: IntelEuScoreboardPass.cpp
+source: IntelEuValidate.cpp
+source: IntelEuFlow.cpp
+source: IntelEuMessageCode.cpp
+source: IntelEuSampler.cpp
+source: IntelEuRenderTarget.cpp
+source: IntelEuLsc.cpp
+source: IntelEuUrb.cpp
+source: IntelEuDataPort.cpp
+source: IntelEuGateway.cpp
+source: IntelEuInterpolator.cpp
+source: IntelEuRayTracing.cpp
+source: IntelEuLegacyMessages.cpp
+source: IntelEuMedia.cpp
+source: IntelEuLoopFilter.cpp
+source: IntelEuVme.cpp
+source: IntelEuPayload.cpp
+source: IntelEuFragmentPayload.cpp
+source: IntelEuFixedFunction.cpp
+source: IntelEuCompaction.cpp
+source: IntelEuCompactProgram.cpp
+source: IntelEuWorkarounds.cpp
+source: IntelEuAssembler.cpp
+source: IntelEuKernelImage.cpp
+source: IntelEuShaderBackend.cpp
+
+test: IntelEuTablesTest tests/IntelEuTablesTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuEncodingTest tests/IntelEuEncodingTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuSendTest tests/IntelEuSendTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuScoreboardTest tests/IntelEuScoreboardTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuScoreboardPassTest tests/IntelEuScoreboardPassTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuValidateTest tests/IntelEuValidateTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuFlowTest tests/IntelEuFlowTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuSamplerTest tests/IntelEuSamplerTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuRenderTargetTest tests/IntelEuRenderTargetTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuLscTest tests/IntelEuLscTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuUrbTest tests/IntelEuUrbTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuDataPortTest tests/IntelEuDataPortTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuSharedFunctionTest tests/IntelEuSharedFunctionTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuLegacyMessageTest tests/IntelEuLegacyMessageTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuMediaTest tests/IntelEuMediaTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuLoopFilterTest tests/IntelEuLoopFilterTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuVmeTest tests/IntelEuVmeTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuPayloadTest tests/IntelEuPayloadTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuFragmentPayloadTest tests/IntelEuFragmentPayloadTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuFixedFunctionTest tests/IntelEuFixedFunctionTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuCompactionTest tests/IntelEuCompactionTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuWorkaroundTest tests/IntelEuWorkaroundTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuAssemblerTest tests/IntelEuAssemblerTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: IntelEuShaderBackendTest tests/IntelEuShaderBackendTest.cpp tests/KernelStubs.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp

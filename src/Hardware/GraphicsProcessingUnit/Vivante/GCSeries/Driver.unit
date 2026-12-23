@@ -1,0 +1,56 @@
+# Vivante GC series GPUs (docs/Hardware/Vivante/GCSeries.md; state: docs/Hardware/Status/Vivante/GCSeries.md).
+# A wave 1 unit: the Vivante VIP NPU unit is built on its command stream, MMU and events. Devicetree "vivante,gc" only (AArch64, RISC-V).
+name: VivGc
+register: hardware::viv_gc::register_viv_gc
+arch: aarch64 riscv64
+
+source: VivGcIdentify.cpp
+source: VivGcPower.cpp
+source: VivGcHardware.cpp
+source: VivGcCommands.cpp
+source: VivGcCommandArea.cpp
+source: VivGcMmu.cpp
+source: VivGcRing.cpp
+source: VivGcFrontEnds.cpp
+source: VivGcLayout.cpp
+source: VivGcInterrupt.cpp
+source: VivGcDump.cpp
+source: VivGcPerf.cpp
+source: VivGcGpu.cpp
+source: VivGcUapi.cpp
+source: VivGcRegistration.cpp
+source: VivGc3d.cpp
+source: VivGcShader.cpp
+source: VivGcPixel.cpp
+source: VivGcTileStatus.cpp
+source: VivGcResolve.cpp
+source: VivGcSampler.cpp
+source: VivGc2d.cpp
+source: VivGcIsa.cpp
+
+test: VivGcIdentifyTest tests/VivGcIdentifyTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcIdentify.cpp
+test: VivGcHardwareTest tests/VivGcHardwareTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcIdentify.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcHardware.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcPower.cpp
+test: VivGcCommandsTest tests/VivGcCommandsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp
+test: VivGcCommandAreaTest tests/VivGcCommandAreaTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommandArea.cpp
+test: VivGcMmuTest tests/VivGcMmuTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcIdentify.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcHardware.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcMmu.cpp src/Hardware/Driver/PageTableBuilder.cpp
+test: VivGcRingTest tests/VivGcRingTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcIdentify.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcHardware.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommandArea.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcMmu.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcRing.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcFrontEnds.cpp src/Hardware/Driver/PageTableBuilder.cpp
+test: VivGcFrontEndsTest tests/VivGcFrontEndsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcIdentify.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcHardware.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommandArea.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcMmu.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcRing.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcFrontEnds.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcInterrupt.cpp src/Hardware/Driver/PageTableBuilder.cpp
+test: VivGcLayoutTest tests/VivGcLayoutTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcLayout.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcIdentify.cpp
+test: VivGcInterruptTest tests/VivGcInterruptTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcInterrupt.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcIdentify.cpp
+test: VivGcTablesTest tests/VivGcTablesTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcIdentify.cpp
+test: VivGcPerfTest tests/VivGcPerfTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcPerf.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcHardware.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcIdentify.cpp
+test: VivGc3dTest tests/VivGc3dTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGc3d.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp
+test: VivGcShaderTest tests/VivGcShaderTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcShader.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp
+test: VivGcPixelTest tests/VivGcPixelTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcPixel.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp
+test: VivGcTileStatusTest tests/VivGcTileStatusTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcTileStatus.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp
+test: VivGcResolveTest tests/VivGcResolveTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcResolve.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGc3d.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp
+test: VivGcSamplerTest tests/VivGcSamplerTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcSampler.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp
+test: VivGc2dTest tests/VivGc2dTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGc2d.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp
+test: VivGcIsaTest tests/VivGcIsaTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcIsa.cpp
+test: VivGcGpuTest tests/VivGcGpuTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver
+test: VivGcVgTest tests/VivGcVgTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver
+test: VivGcGpuThreadTest tests/VivGcGpuThreadTest.cpp tests/HostThreads.cpp @unit @driver -pthread
+test: VivGcUapiTest tests/VivGcUapiTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver
+test: VivGcUapiThreadTest tests/VivGcUapiThreadTest.cpp tests/HostThreads.cpp @unit @driver -pthread
+test: VivGcRegistrationTest tests/VivGcRegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver
+test: VivGcRegistrationThreadTest tests/VivGcRegistrationTest.cpp tests/HostThreads.cpp @unit @driver -pthread

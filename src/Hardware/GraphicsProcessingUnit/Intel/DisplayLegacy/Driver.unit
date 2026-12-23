@@ -1,0 +1,78 @@
+# The Intel legacy display engine, Gen2 to Gen8 (docs/Hardware/Intel/DisplayLegacy.md; state: docs/Hardware/Status/Intel/DisplayLegacy.md).
+# A library for the Intel family units (no registration of its own yet: see the status file).
+name: IntelDisplayLegacy
+arch: x86_64
+
+source: IntelDisplayLegacyPlatform.cpp
+source: IntelDisplayLegacyRegisterMap.cpp
+source: IntelDisplayLegacySideband.cpp
+source: IntelDisplayLegacyClocks.cpp
+source: IntelDisplayLegacyPll.cpp
+source: IntelDisplayLegacyTiming.cpp
+source: IntelDisplayLegacyPllProgram.cpp
+source: IntelDisplayLegacyRefClock.cpp
+source: IntelDisplayLegacyInit.cpp
+source: IntelDisplayLegacyPower.cpp
+source: IntelDisplayLegacyPlane.cpp
+source: IntelDisplayLegacyPanelFitter.cpp
+source: IntelDisplayLegacyColor.cpp
+source: IntelDisplayLegacyGmbus.cpp
+source: IntelDisplayLegacyPps.cpp
+source: IntelDisplayLegacyBacklight.cpp
+source: IntelDisplayLegacyCdclk.cpp
+source: IntelDisplayLegacyWatermarks.cpp
+source: IntelDisplayLegacySprite.cpp
+source: IntelDisplayLegacyOverlay.cpp
+source: IntelDisplayLegacyInterrupts.cpp
+source: IntelDisplayLegacyVlvWatermarks.cpp
+source: IntelDisplayLegacyAux.cpp
+source: IntelDisplayLegacyDpcdBacklight.cpp
+source: IntelDisplayLegacyDpio.cpp
+source: IntelDisplayLegacyDpPort.cpp
+source: IntelDisplayLegacyDdi.cpp
+source: IntelDisplayLegacyFdi.cpp
+source: IntelDisplayLegacyCrt.cpp
+source: IntelDisplayLegacyHdmi.cpp
+source: IntelDisplayLegacyLvds.cpp
+source: IntelDisplayLegacyVblank.cpp
+source: IntelDisplayLegacyIps.cpp
+source: IntelDisplayLegacyPc8.cpp
+source: IntelDisplayLegacyAudio.cpp
+source: IntelDisplayLegacyFbc.cpp
+source: IntelDisplayLegacyVbt.cpp
+source: IntelDisplayLegacyReadout.cpp
+
+test: IntelDisplayLegacyPlatformTest tests/IntelDisplayLegacyPlatformTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacySidebandTest tests/IntelDisplayLegacySidebandTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyClocksTest tests/IntelDisplayLegacyClocksTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyPllTest tests/IntelDisplayLegacyPllTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyTimingTest tests/IntelDisplayLegacyTimingTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyPllProgramTest tests/IntelDisplayLegacyPllProgramTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyRefClockTest tests/IntelDisplayLegacyRefClockTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyInitTest tests/IntelDisplayLegacyInitTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyPowerTest tests/IntelDisplayLegacyPowerTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyPlaneTest tests/IntelDisplayLegacyPlaneTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyColorTest tests/IntelDisplayLegacyColorTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyGmbusTest tests/IntelDisplayLegacyGmbusTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyPanelTest tests/IntelDisplayLegacyPanelTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyCompanionTablesTest tests/IntelDisplayLegacyCompanionTablesTest.cpp
+test: IntelDisplayLegacyCdclkTest tests/IntelDisplayLegacyCdclkTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyWatermarksTest tests/IntelDisplayLegacyWatermarksTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacySpriteTest tests/IntelDisplayLegacySpriteTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyOverlayTest tests/IntelDisplayLegacyOverlayTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyInterruptsTest tests/IntelDisplayLegacyInterruptsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyVlvWatermarksTest tests/IntelDisplayLegacyVlvWatermarksTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyAuxTest tests/IntelDisplayLegacyAuxTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyDpcdBacklightTest tests/IntelDisplayLegacyDpcdBacklightTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyDpioTest tests/IntelDisplayLegacyDpioTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyDpPortTest tests/IntelDisplayLegacyDpPortTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyDdiTest tests/IntelDisplayLegacyDdiTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyFdiTest tests/IntelDisplayLegacyFdiTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyCrtTest tests/IntelDisplayLegacyCrtTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyHdmiTest tests/IntelDisplayLegacyHdmiTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Math/FloatMath.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp @unit -pthread
+test: IntelDisplayLegacyLvdsTest tests/IntelDisplayLegacyLvdsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyPowerFeaturesTest tests/IntelDisplayLegacyPowerFeaturesTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyAudioTest tests/IntelDisplayLegacyAudioTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyFbcTest tests/IntelDisplayLegacyFbcTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyVbtTest tests/IntelDisplayLegacyVbtTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Math/FloatMath.cpp @unit -pthread
+test: IntelDisplayLegacyReadoutTest tests/IntelDisplayLegacyReadoutTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Math/FloatMath.cpp @unit -pthread

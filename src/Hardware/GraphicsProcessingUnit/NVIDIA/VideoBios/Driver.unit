@@ -1,0 +1,43 @@
+# The NVIDIA video BIOS: image chain, directories, tables, init scripts and the firmware it carries (docs/Hardware/Nvidia/VideoBios.md
+# and its companions; state: docs/Hardware/Status/Nvidia/VideoBios.md). A library unit: the NVIDIA family units, DisplayEvo, Falcon and
+# GspRm read the VBIOS through it; it registers no driver of its own.
+name: NvVbios
+arch: all
+
+source: NvVbiosRom.cpp
+source: NvVbiosDirectory.cpp
+source: NvVbiosPerf.cpp
+source: NvVbiosPower.cpp
+source: NvVbiosTokens.cpp
+source: NvVbiosDcb.cpp
+source: NvVbiosDcbTables.cpp
+source: NvVbiosMxm.cpp
+source: NvVbiosGpio.cpp
+source: NvVbiosI2c.cpp
+source: NvVbiosPll.cpp
+source: NvVbiosVga.cpp
+source: NvVbiosBoot.cpp
+source: NvVbiosShadow.cpp
+source: NvVbiosDisplayTables.cpp
+source: NvVbiosPanel.cpp
+source: NvVbiosFirmware.cpp
+source: NvVbiosMemory.cpp
+source: NvVbiosPstate.cpp
+source: NvVbiosScript.cpp
+
+test: NvVbiosRomTest tests/NvVbiosRomTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp
+test: NvVbiosPerfTest tests/NvVbiosPerfTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPerf.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPower.cpp
+test: NvVbiosTokensTest tests/NvVbiosTokensTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosTokens.cpp
+test: NvVbiosDcbTest tests/NvVbiosDcbTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPerf.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcb.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcbTables.cpp
+test: NvVbiosMxmTest tests/NvVbiosMxmTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPerf.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcb.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcbTables.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosMxm.cpp
+test: NvVbiosGpioTest tests/NvVbiosGpioTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPerf.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcb.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcbTables.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosGpio.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosI2c.cpp
+test: NvVbiosPllTest tests/NvVbiosPllTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPerf.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPll.cpp
+test: NvVbiosShadowTest tests/NvVbiosShadowTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosShadow.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosBoot.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosVga.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp
+test: NvVbiosBootTest tests/NvVbiosBootTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosBoot.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosVga.cpp
+test: NvVbiosDisplayTablesTest tests/NvVbiosDisplayTablesTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPerf.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcb.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDisplayTables.cpp
+test: NvVbiosPanelTest tests/NvVbiosPanelTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPerf.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcb.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosVga.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPanel.cpp
+test: NvVbiosFirmwareTest tests/NvVbiosFirmwareTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosTokens.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPerf.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosFirmware.cpp
+test: NvVbiosMemoryTest tests/NvVbiosMemoryTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPerf.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosMemory.cpp
+test: NvVbiosPstateTest tests/NvVbiosPstateTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPerf.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPower.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPstate.cpp
+test: NvVbiosScriptTest tests/NvVbiosScriptTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosRom.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPerf.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosTokens.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcb.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcbTables.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosGpio.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosI2c.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPll.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosVga.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosBoot.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDisplayTables.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPanel.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosMemory.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosScript.cpp
+test: NvVbiosThreadsTest tests/NvVbiosThreadsTest.cpp tests/HostThreads.cpp @unit -pthread

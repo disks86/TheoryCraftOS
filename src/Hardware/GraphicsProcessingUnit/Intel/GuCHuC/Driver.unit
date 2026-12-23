@@ -1,0 +1,71 @@
+# The GuC, HuC and GSC microcontrollers of Intel GTs (docs/Hardware/Intel/GuCHuC.md; state: docs/Hardware/Status/Intel/GuCHuC.md).
+# A library unit: the Intel family units and MemoryAndSubmission drive it; it registers nothing itself.
+name: IntelUc
+arch: x86_64 aarch64
+
+source: IntelUcPlatform.cpp
+source: IntelUcFirmwareImage.cpp
+source: IntelUcFirmwareTable.cpp
+source: IntelUcWopcm.cpp
+source: IntelUcBootParams.cpp
+source: IntelUcLoader.cpp
+source: IntelUcMmio.cpp
+source: IntelUcCt.cpp
+source: IntelUcInterrupts.cpp
+source: IntelUcWorkarounds.cpp
+source: IntelUcHwconfig.cpp
+source: IntelUcFeatures.cpp
+source: IntelUcFirmware.cpp
+source: IntelUcFrequency.cpp
+source: IntelUcAds.cpp
+source: IntelUcSubmission.cpp
+source: IntelUcTlb.cpp
+source: IntelUcPageFault.cpp
+source: IntelUcSlpc.cpp
+source: IntelUcActivity.cpp
+source: IntelUcLog.cpp
+source: IntelUcGsc.cpp
+source: IntelUcHuc.cpp
+source: IntelUcG2g.cpp
+source: IntelUcGuc.cpp
+source: IntelUcPxp.cpp
+source: IntelUcHdcp.cpp
+source: IntelUcLateBind.cpp
+source: IntelUcSysctrl.cpp
+source: IntelUcRelay.cpp
+source: IntelUcVf.cpp
+source: IntelUcPf.cpp
+source: IntelUcPfControl.cpp
+source: IntelUcMemirq.cpp
+source: IntelUcLmtt.cpp
+source: IntelUcPfMigration.cpp
+
+test: IntelUcAbiTest tests/IntelUcAbiTest.cpp
+test: IntelUcFirmwareImageTest tests/IntelUcFirmwareImageTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareImage.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareTable.cpp -pthread
+test: IntelUcWopcmTest tests/IntelUcWopcmTest.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcWopcm.cpp
+test: IntelUcBootTest tests/IntelUcBootTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareImage.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcWopcm.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcBootParams.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcLoader.cpp -pthread
+test: IntelUcMmioTest tests/IntelUcMmioTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp -pthread
+test: IntelUcCtTest tests/IntelUcCtTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp -pthread
+test: IntelUcInterruptTest tests/IntelUcInterruptTest.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcInterrupts.cpp
+test: IntelUcWorkaroundTest tests/IntelUcWorkaroundTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcWorkarounds.cpp
+test: IntelUcHwconfigTest tests/IntelUcHwconfigTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcHwconfig.cpp -pthread
+test: IntelUcFeaturesTest tests/IntelUcFeaturesTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFeatures.cpp -pthread
+test: IntelUcFirmwareTest tests/IntelUcFirmwareTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareImage.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareTable.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmware.cpp
+test: IntelUcFrequencyTest tests/IntelUcFrequencyTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareImage.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcWopcm.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcBootParams.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcLoader.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcWorkarounds.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFrequency.cpp -pthread
+test: IntelUcAdsTest tests/IntelUcAdsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcWorkarounds.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFeatures.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcAds.cpp -pthread
+test: IntelUcSubmissionTest tests/IntelUcSubmissionTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcSubmission.cpp -pthread
+test: IntelUcMemoryTest tests/IntelUcMemoryTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcTlb.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPageFault.cpp -pthread
+test: IntelUcSlpcTest tests/IntelUcSlpcTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareImage.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcWopcm.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcBootParams.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcLoader.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcWorkarounds.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFrequency.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcSlpc.cpp -pthread
+test: IntelUcActivityTest tests/IntelUcActivityTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcActivity.cpp -pthread
+test: IntelUcLogTest tests/IntelUcLogTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcBootParams.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcLog.cpp -pthread
+test: IntelUcGscTest tests/IntelUcGscTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareImage.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareTable.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmware.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcGsc.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcHuc.cpp -pthread
+test: IntelUcG2gTest tests/IntelUcG2gTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcG2g.cpp -pthread
+test: IntelUcGucTest tests/IntelUcGucTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareImage.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareTable.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmware.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcWopcm.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcBootParams.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcLoader.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcInterrupts.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcWorkarounds.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcHwconfig.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFeatures.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFrequency.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcAds.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcSlpc.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcActivity.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcLog.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcGsc.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcHuc.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcGuc.cpp -pthread
+test: IntelUcPxpTest tests/IntelUcPxpTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareImage.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareTable.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmware.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcGsc.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPxp.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcHdcp.cpp -pthread
+test: IntelUcLateBindTest tests/IntelUcLateBindTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareImage.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcLateBind.cpp -pthread
+test: IntelUcSysctrlTest tests/IntelUcSysctrlTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcGsc.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmware.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareImage.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareTable.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcSysctrl.cpp -pthread
+test: IntelUcSriovTest tests/IntelUcSriovTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcRelay.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMemirq.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcVf.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPf.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareImage.cpp -pthread
+test: IntelUcPfControlTest tests/IntelUcPfControlTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPfControl.cpp -pthread
+test: IntelUcMemirqTest tests/IntelUcMemirqTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcRelay.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMemirq.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcVf.cpp -pthread
+test: IntelUcLmttTest tests/IntelUcLmttTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcLmtt.cpp -pthread
+test: IntelUcPfMigrationTest tests/IntelUcPfMigrationTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcMmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcCt.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPfControl.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPfMigration.cpp -pthread

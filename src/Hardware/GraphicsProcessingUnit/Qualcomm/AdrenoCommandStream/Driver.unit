@@ -1,0 +1,31 @@
+# The Adreno command processor, all generations: PM4 framing, the ring, CP initialisation, firmware images, the GPU SMMU, submission
+# (docs/Hardware/Qualcomm/AdrenoCommandStream.md; state: docs/Hardware/Status/Qualcomm/AdrenoCommandStream.md).
+# A library unit: the Adreno family units link it through `needs:` and it registers no driver of its own.
+name: AdrenoCs
+arch: aarch64
+
+source: AdrenoCsGeneration.cpp
+source: AdrenoCsPm4.cpp
+source: AdrenoCsWriter.cpp
+source: AdrenoCsWalker.cpp
+source: AdrenoCsRing.cpp
+source: AdrenoCsFirmware.cpp
+source: AdrenoCsInit.cpp
+source: AdrenoCsCp.cpp
+source: AdrenoCsSmmu.cpp
+source: AdrenoCsSubmit.cpp
+source: AdrenoCsState.cpp
+source: AdrenoCsFault.cpp
+source: AdrenoCsUapi.cpp
+
+test: AdrenoCsPm4Test tests/AdrenoCsPm4Test.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/Driver/PageTableBuilder.cpp @unit
+test: AdrenoCsWalkerTest tests/AdrenoCsWalkerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/Driver/PageTableBuilder.cpp @unit
+test: AdrenoCsRingTest tests/AdrenoCsRingTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/Driver/PageTableBuilder.cpp @unit
+test: AdrenoCsFirmwareTest tests/AdrenoCsFirmwareTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/Driver/PageTableBuilder.cpp @unit
+test: AdrenoCsInitTest tests/AdrenoCsInitTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/Driver/PageTableBuilder.cpp @unit
+test: AdrenoCsCpTest tests/AdrenoCsCpTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/Driver/PageTableBuilder.cpp @unit
+test: AdrenoCsSmmuTest tests/AdrenoCsSmmuTest.cpp tests/HostThreads.cpp src/Hardware/Driver/PageTableBuilder.cpp @unit -pthread
+test: AdrenoCsSubmitTest tests/AdrenoCsSubmitTest.cpp tests/HostThreads.cpp src/Hardware/Driver/PageTableBuilder.cpp @unit -pthread
+test: AdrenoCsStateTest tests/AdrenoCsStateTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/Driver/PageTableBuilder.cpp @unit
+test: AdrenoCsFaultTest tests/AdrenoCsFaultTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/Driver/PageTableBuilder.cpp @unit
+test: AdrenoCsUapiTest tests/AdrenoCsUapiTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/Driver/PageTableBuilder.cpp @unit

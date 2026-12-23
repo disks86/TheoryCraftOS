@@ -1,0 +1,94 @@
+# Radeon KMS core: what R100 to Sea Islands share (docs/Hardware/AMD/RadeonKmsCore.md; state: docs/Hardware/Status/AMD/RadeonKmsCore.md).
+# A library unit: the family units of wave 2 (R300, R600R700, EvergreenNorthernIslands, SouthernSeaIslands) register the PCI devices.
+name: AmdRadeon
+arch: x86_64 aarch64 riscv64
+
+source: AmdRadeonFamily.cpp
+source: AmdRadeonRegisterAccess.cpp
+source: AmdRadeonBios.cpp
+source: AmdRadeonFirmware.cpp
+source: AmdRadeonMemory.cpp
+source: AmdRadeonRing.cpp
+source: AmdRadeonPll.cpp
+source: AmdRadeonCs.cpp
+source: AmdRadeonVm.cpp
+source: AmdRadeonSubmit.cpp
+source: AmdRadeonScratch.cpp
+source: AmdRadeonIrq.cpp
+source: AmdRadeonInfo.cpp
+source: AmdRadeonCombios.cpp
+source: AmdRadeonCombiosScripts.cpp
+source: AmdRadeonLegacyCrtc.cpp
+source: AmdRadeonLegacyEncoders.cpp
+source: AmdRadeonLegacyTv.cpp
+source: AmdRadeonI2c.cpp
+source: AmdRadeonCursor.cpp
+source: AmdRadeonDp.cpp
+source: AmdRadeonScanout.cpp
+source: AmdRadeonPllChoice.cpp
+source: AmdRadeonLegacyClocks.cpp
+source: AmdRadeonScaling.cpp
+source: AmdRadeonPmProfile.cpp
+source: AmdRadeonUvd.cpp
+source: AmdRadeonUvdCs.cpp
+source: AmdRadeonUvdDpm.cpp
+source: AmdRadeonVce.cpp
+source: AmdRadeonVceCs.cpp
+source: AmdRadeonAgp.cpp
+source: AmdRadeonPowerCycle.cpp
+source: AmdRadeonPmChange.cpp
+source: AmdRadeonAcpi.cpp
+source: AmdRadeonDpTrain.cpp
+source: AmdRadeonAtomCall.cpp
+source: AmdRadeonAtomCrtc.cpp
+source: AmdRadeonAtomEncoder.cpp
+source: AmdRadeonBacklight.cpp
+source: AmdRadeonAtomI2c.cpp
+source: AmdRadeonAtomPll.cpp
+source: AmdRadeonGem.cpp
+source: AmdRadeonAudio.cpp
+source: AmdRadeonConnector.cpp
+
+test: AmdRadeonFamilyTest tests/AmdRadeonFamilyTest.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp
+test: AmdRadeonRegisterAccessTest tests/AmdRadeonRegisterAccessTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp -pthread
+test: AmdRadeonBiosTest tests/AmdRadeonBiosTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonBios.cpp -pthread
+test: AmdRadeonFirmwareTest tests/AmdRadeonFirmwareTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFirmware.cpp -pthread
+test: AmdRadeonMemoryTest tests/AmdRadeonMemoryTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonMemory.cpp -pthread
+test: AmdRadeonRingTest tests/AmdRadeonRingTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRing.cpp -pthread
+test: AmdRadeonPllTest tests/AmdRadeonPllTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonPll.cpp -pthread
+test: AmdRadeonCsTest tests/AmdRadeonCsTest.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonCs.cpp tests/HostThreads.cpp -pthread
+test: AmdRadeonVmTest tests/AmdRadeonVmTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonMemory.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonVm.cpp -pthread
+test: AmdRadeonSubmitTest tests/AmdRadeonSubmitTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonVm.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonSubmit.cpp -pthread
+test: AmdRadeonScratchTest tests/AmdRadeonScratchTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonBios.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonScratch.cpp -pthread
+test: AmdRadeonIrqTest tests/AmdRadeonIrqTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonIrq.cpp -pthread
+test: AmdRadeonInfoTest tests/AmdRadeonInfoTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonCs.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonInfo.cpp -pthread
+test: AmdRadeonCombiosTest tests/AmdRadeonCombiosTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonPll.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonCombios.cpp -pthread
+test: AmdRadeonCombiosScriptsTest tests/AmdRadeonCombiosScriptsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonPll.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonCombios.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonCombiosScripts.cpp -pthread
+test: AmdRadeonLegacyCrtcTest tests/AmdRadeonLegacyCrtcTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonPll.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonLegacyCrtc.cpp -pthread
+test: AmdRadeonLegacyEncodersTest tests/AmdRadeonLegacyEncodersTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonBios.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonScratch.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonPll.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonCombios.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonCombiosScripts.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonLegacyEncoders.cpp -pthread
+test: AmdRadeonLegacyTvTest tests/AmdRadeonLegacyTvTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonPll.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonLegacyCrtc.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonLegacyTv.cpp -pthread
+test: AmdRadeonI2cTest tests/AmdRadeonI2cTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonBios.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonScratch.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonPll.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonCombios.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonCombiosScripts.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonI2c.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomI2c.cpp -pthread
+test: AmdRadeonCursorTest tests/AmdRadeonCursorTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonCursor.cpp -pthread
+test: AmdRadeonDpTest tests/AmdRadeonDpTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonDp.cpp -pthread
+test: AmdRadeonScanoutTest tests/AmdRadeonScanoutTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonScanout.cpp -pthread
+test: AmdRadeonPllChoiceTest tests/AmdRadeonPllChoiceTest.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonPllChoice.cpp
+test: AmdRadeonLegacyClocksTest tests/AmdRadeonLegacyClocksTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonLegacyClocks.cpp -pthread
+test: AmdRadeonScalingTest tests/AmdRadeonScalingTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonScaling.cpp -pthread
+test: AmdRadeonPmProfileTest tests/AmdRadeonPmProfileTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonPmProfile.cpp -pthread
+test: AmdRadeonUvdTest tests/AmdRadeonUvdTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonVm.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonSubmit.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonCs.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonUvd.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonUvdCs.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonUvdDpm.cpp -pthread
+test: AmdRadeonUvdCsTest tests/AmdRadeonUvdCsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonVm.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonSubmit.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonCs.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonUvd.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonUvdCs.cpp -pthread
+test: AmdRadeonVceTest tests/AmdRadeonVceTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonVm.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonSubmit.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonVce.cpp -pthread
+test: AmdRadeonVceCsTest tests/AmdRadeonVceCsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonVm.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonSubmit.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonVce.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonVceCs.cpp -pthread
+test: AmdRadeonAgpTest tests/AmdRadeonAgpTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonAgp.cpp -pthread
+test: AmdRadeonPowerCycleTest tests/AmdRadeonPowerCycleTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonBios.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonVm.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonSubmit.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonVce.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonVceCs.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonPowerCycle.cpp -pthread
+test: AmdRadeonPmChangeTest tests/AmdRadeonPmChangeTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonPmProfile.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonPmChange.cpp -pthread
+test: AmdRadeonAcpiTest tests/AmdRadeonAcpiTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonAcpi.cpp -pthread
+test: AmdRadeonDpTrainTest tests/AmdRadeonDpTrainTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.cpp src/Hardware/GraphicsProcessingUnit/AMD/Dpcd.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonDpTrain.cpp -pthread
+test: AmdRadeonAtomCallTest tests/AmdRadeonAtomCallTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonAtomCall.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonAtomI2c.cpp -pthread
+test: AmdRadeonAtomCrtcTest tests/AmdRadeonAtomCrtcTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonAtomCall.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonAtomCrtc.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp -pthread
+test: AmdRadeonAtomEncoderTest tests/AmdRadeonAtomEncoderTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonAtomCall.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonAtomCrtc.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonAtomEncoder.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonBios.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonScratch.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonScaling.cpp -pthread
+test: AmdRadeonBacklightTest tests/AmdRadeonBacklightTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonBacklight.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonBios.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonScratch.cpp -pthread
+test: AmdRadeonAtomPllTest tests/AmdRadeonAtomPllTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonAtomCall.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonAtomPll.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonPll.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonPllChoice.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp -pthread
+test: AmdRadeonGemTest tests/AmdRadeonGemTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonGem.cpp -pthread
+test: AmdRadeonAudioTest tests/AmdRadeonAudioTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonAudio.cpp -pthread
+test: AmdRadeonConnectorTest tests/AmdRadeonConnectorTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonConnector.cpp -pthread

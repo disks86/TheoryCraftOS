@@ -1,0 +1,51 @@
+# AMD GPU firmware, PSP and SMU (docs/Hardware/AMD/FirmwarePspSmu.md; state: docs/Hardware/Status/AMD/FirmwarePspSmu.md).
+# A library unit: the AMD family units use it; it registers no driver of its own.
+name: AmdFw
+arch: all
+
+source: AmdFwIdentify.cpp
+source: AmdFwHeader.cpp
+source: AmdFwSmu.cpp
+source: AmdFwPsp.cpp
+source: AmdFwPspLoad.cpp
+source: AmdFwRuntimeDb.cpp
+source: AmdFwSmc.cpp
+source: AmdFwSmu8.cpp
+source: AmdFwAutoload.cpp
+source: AmdFwThermal.cpp
+source: AmdFwSmuControl.cpp
+source: AmdFwSmuPower.cpp
+source: AmdFwSmuTables.cpp
+source: AmdFwSmuStart.cpp
+source: AmdFwFan.cpp
+source: AmdFwSmuOverdrive.cpp
+source: AmdFwPowerplay.cpp
+source: AmdFwGc9Load.cpp
+source: AmdFwKvDpm.cpp
+source: AmdFwSmuMetrics.cpp
+source: AmdFwTrustedApps.cpp
+source: AmdFwMemTraining.cpp
+
+test: AmdFwIdentifyTest tests/AmdFwIdentifyTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp
+test: AmdFwHeaderTest tests/AmdFwHeaderTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwHeader.cpp
+test: AmdFwSmuTest tests/AmdFwSmuTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwPspTest tests/AmdFwPspTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwPsp.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwPspServicesTest tests/AmdFwPspServicesTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwPsp.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwSmcTest tests/AmdFwSmcTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmc.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwSmu8Test tests/AmdFwSmu8Test.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu8.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwAutoloadTest tests/AmdFwAutoloadTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwAutoload.cpp
+test: AmdFwThermalTest tests/AmdFwThermalTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwThermal.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmc.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwSmuControlTest tests/AmdFwSmuControlTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuControl.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwSmuPowerTest tests/AmdFwSmuPowerTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuPower.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuControl.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwThermal.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmc.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwSmuTablesTest tests/AmdFwSmuTablesTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuTables.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuControl.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwFanTest tests/AmdFwFanTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwFan.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuMetrics.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuTables.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwThermal.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmc.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuControl.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwPspLoadTest tests/AmdFwPspLoadTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwPspLoad.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwPsp.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwRuntimeDbTest tests/AmdFwRuntimeDbTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwRuntimeDb.cpp
+test: AmdFwSmuStartTest tests/AmdFwSmuStartTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuStart.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuTables.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuControl.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwThermal.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmc.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwSmuOverdriveTest tests/AmdFwSmuOverdriveTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuOverdrive.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuTables.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuControl.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwPowerplayTest tests/AmdFwPowerplayTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwPowerplay.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuTables.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwGc9LoadTest tests/AmdFwGc9LoadTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwGc9Load.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwHeader.cpp
+test: AmdFwKvDpmTest tests/AmdFwKvDpmTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwKvDpm.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmc.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwSmuMetricsTest tests/AmdFwSmuMetricsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuMetrics.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmuTables.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwSmu.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwTrustedAppsTest tests/AmdFwTrustedAppsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwTrustedApps.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwPsp.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread
+test: AmdFwMemTrainingTest tests/AmdFwMemTrainingTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwMemTraining.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwPsp.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwIdentify.cpp -pthread

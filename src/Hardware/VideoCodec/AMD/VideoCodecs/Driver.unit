@@ -1,0 +1,61 @@
+# The AMD video engines UVD, VCE, VCN and JPEG (docs/Hardware/AMD/VideoCodecs.md; state: docs/Hardware/Status/AMD/VideoCodecs.md).
+# A library unit: the engines sit in the GPU's register BAR and are built by the AMD family units, so there is no register line.
+name: AmdVideo
+arch: all
+
+source: AmdVideoCatalog.cpp
+source: AmdVideoFirmware.cpp
+source: AmdVideoMemory.cpp
+source: AmdVideoPackets.cpp
+source: AmdVideoSurfaces.cpp
+source: AmdVideoShared.cpp
+source: AmdVideoChecker.cpp
+source: AmdVideoEngine.cpp
+source: AmdVideoUvd.cpp
+source: AmdVideoVce.cpp
+source: AmdVideoVcn.cpp
+source: AmdVideoJpeg.cpp
+source: AmdVideoDpg.cpp
+source: AmdVideoInterrupt.cpp
+source: AmdVideoJpegCores.cpp
+source: AmdVideoJpeg10Ring.cpp
+source: AmdVideoDecodePackage.cpp
+source: AmdVideoTestIbs.cpp
+source: AmdVideoVcn4.cpp
+source: AmdVideoUvd7.cpp
+source: AmdVideoMmsch.cpp
+source: AmdVideoVcn403.cpp
+source: AmdVideoVcn25.cpp
+source: AmdVideoRing.cpp
+source: AmdVideoSuspend.cpp
+source: AmdVideoPower.cpp
+source: AmdVideoReset.cpp
+source: AmdVideoEncodePackets.cpp
+source: AmdVideoEncodeTasks.cpp
+
+test: AmdVideoRegistersTest tests/AmdVideoRegistersTest.cpp
+test: AmdVideoCatalogTest tests/AmdVideoCatalogTest.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp
+test: AmdVideoFirmwareTest tests/AmdVideoFirmwareTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoFirmware.cpp
+test: AmdVideoMemoryTest tests/AmdVideoMemoryTest.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp
+test: AmdVideoPacketsTest tests/AmdVideoPacketsTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoPackets.cpp
+test: AmdVideoSurfacesTest tests/AmdVideoSurfacesTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoSurfaces.cpp
+test: AmdVideoSharedTest tests/AmdVideoSharedTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoShared.cpp
+test: AmdVideoCheckerTest tests/AmdVideoCheckerTest.cpp tests/HostThreads.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoChecker.cpp -pthread
+test: AmdVideoUvdTest tests/AmdVideoUvdTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoUvd.cpp
+test: AmdVideoVceTest tests/AmdVideoVceTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVce.cpp
+test: AmdVideoVcnTest tests/AmdVideoVcnTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoShared.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoDpg.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn.cpp
+test: AmdVideoJpegTest tests/AmdVideoJpegTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoShared.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoDpg.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoJpeg.cpp
+test: AmdVideoDpgTest tests/AmdVideoDpgTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoShared.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoDpg.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn.cpp
+test: AmdVideoInterruptTest tests/AmdVideoInterruptTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoInterrupt.cpp
+test: AmdVideoJpegCoresTest tests/AmdVideoJpegCoresTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoShared.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoDpg.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoJpegCores.cpp
+test: AmdVideoJpeg10RingTest tests/AmdVideoJpeg10RingTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoPackets.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoJpeg10Ring.cpp
+test: AmdVideoTestIbsTest tests/AmdVideoTestIbsTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoPackets.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoDecodePackage.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoTestIbs.cpp
+test: AmdVideoVcn4Test tests/AmdVideoVcn4Test.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoShared.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoDpg.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn4.cpp
+test: AmdVideoUvd7Test tests/AmdVideoUvd7Test.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoUvd7.cpp
+test: AmdVideoMmschTest tests/AmdVideoMmschTest.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMmsch.cpp
+test: AmdVideoVcn403Test tests/AmdVideoVcn403Test.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoShared.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoDpg.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn403.cpp
+test: AmdVideoVcn25Test tests/AmdVideoVcn25Test.cpp tests/KernelStubs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoShared.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoDpg.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn25.cpp
+test: AmdVideoRingTest tests/AmdVideoRingTest.cpp tests/HostThreads.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoShared.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoDpg.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoPackets.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoJpeg10Ring.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn25.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoRing.cpp -pthread
+test: AmdVideoPowerTest tests/AmdVideoPowerTest.cpp tests/HostThreads.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoShared.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoDpg.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoPackets.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoJpeg10Ring.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn25.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoRing.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoSuspend.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoPower.cpp -pthread
+test: AmdVideoResetTest tests/AmdVideoResetTest.cpp tests/HostThreads.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoShared.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEngine.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoDpg.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoPackets.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoJpeg10Ring.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcn25.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoRing.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoReset.cpp -pthread
+test: AmdVideoEncodeTasksTest tests/AmdVideoEncodeTasksTest.cpp tests/HostThreads.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoPackets.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoDecodePackage.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoTestIbs.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoMemory.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoChecker.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEncodePackets.cpp src/Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEncodeTasks.cpp -pthread

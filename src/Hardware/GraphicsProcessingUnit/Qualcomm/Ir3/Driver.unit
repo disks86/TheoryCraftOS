@@ -1,0 +1,34 @@
+# The Adreno A3xx-A8xx shader instruction set, ir3 (docs/Hardware/Qualcomm/Ir3ShaderIsa.md; state: docs/Hardware/Status/Qualcomm/Ir3.md).
+# A library unit: the Adreno device-family units (A3xx to A8xx) link it; it registers no driver.
+name: AdrenoIr3
+arch: all
+
+source: AdrenoIr3Chip.cpp
+source: AdrenoIr3Isa.cpp
+source: AdrenoIr3Layout.cpp
+source: AdrenoIr3Hazards.cpp
+source: AdrenoIr3Operands.cpp
+source: AdrenoIr3Registers.cpp
+source: AdrenoIr3Program.cpp
+source: AdrenoIr3Constants.cpp
+source: AdrenoIr3Linkage.cpp
+source: AdrenoIr3Builder.cpp
+source: AdrenoIr3Disasm.cpp
+source: AdrenoIr3Legalize.cpp
+source: AdrenoIr3RegAlloc.cpp
+source: AdrenoIr3Compiler.cpp
+
+test: AdrenoIr3ChipTest tests/AdrenoIr3ChipTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Chip.cpp
+test: AdrenoIr3EncodingTest tests/AdrenoIr3EncodingTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Isa.cpp
+test: AdrenoIr3LayoutTest tests/AdrenoIr3LayoutTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Chip.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Layout.cpp
+test: AdrenoIr3HazardsTest tests/AdrenoIr3HazardsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Chip.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Isa.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Hazards.cpp
+test: AdrenoIr3OperandsTest tests/AdrenoIr3OperandsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Chip.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Isa.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Operands.cpp
+test: AdrenoIr3RegistersTest tests/AdrenoIr3RegistersTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Chip.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Isa.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Operands.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Registers.cpp
+test: AdrenoIr3ProgramTest tests/AdrenoIr3ProgramTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Chip.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Layout.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Program.cpp
+test: AdrenoIr3ConstantsTest tests/AdrenoIr3ConstantsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Chip.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Layout.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Program.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Constants.cpp
+test: AdrenoIr3LinkageTest tests/AdrenoIr3LinkageTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Chip.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Layout.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Program.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Linkage.cpp
+test: AdrenoIr3BuilderTest tests/AdrenoIr3BuilderTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Chip.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Isa.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Operands.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Hazards.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Builder.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Disasm.cpp
+test: AdrenoIr3LegalizeTest tests/AdrenoIr3LegalizeTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Chip.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Isa.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Operands.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Hazards.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Builder.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Disasm.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Legalize.cpp
+test: AdrenoIr3RegAllocTest tests/AdrenoIr3RegAllocTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Chip.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Isa.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Operands.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Registers.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3RegAlloc.cpp
+test: AdrenoIr3CompilerTest tests/AdrenoIr3CompilerTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Chip.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Isa.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Operands.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Hazards.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Builder.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Disasm.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Legalize.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Registers.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3RegAlloc.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Layout.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Program.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Constants.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Compiler.cpp
+test: AdrenoIr3ThreadsTest tests/AdrenoIr3ThreadsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Chip.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Isa.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Operands.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Hazards.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Builder.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Disasm.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Legalize.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Registers.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3RegAlloc.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Layout.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Program.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Constants.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Compiler.cpp -pthread
