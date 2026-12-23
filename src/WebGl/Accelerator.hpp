@@ -102,6 +102,7 @@ struct AccelLimits {
   bool depth_clamp = false;        // AccelState::depth_clamp (GL_DEPTH_CLAMP: no near/far clipping, depths clamped to the view depth range)
   bool stream_output = false;      // create_buffer kAccelBufferStreamOutput, AccelStages stream output entries and AccelState::stream_output
   bool statistics_queries = false; // begin_stream_query/end_query/query_result: stream output primitive queries on the device
+  bool time_queries = false;      // begin_time_query/end_query/query_result: GL_TIME_ELAPSED and GL_TIMESTAMP on the device
 };
 
 constexpr uint32_t kAccelMaxStreamBuffers = 8;
@@ -330,6 +331,12 @@ class IAccelerator {
   // (`written`) or all primitives they generate (else). The result is read and ended like an occlusion query's.
   virtual uint32_t begin_stream_query(bool written, uint32_t stream) {
     (void)written, (void)stream;
+    return 0;
+  }
+  // Time queries (AccelLimits::time_queries): begins a query of the device's clock in nanoseconds, ended and read like an occlusion query's.
+  // `elapsed`: the result is the time from begin to end; otherwise the time the query ends (GL_TIMESTAMP, ended right away). 0: not supported.
+  virtual uint32_t begin_time_query(bool elapsed) {
+    (void)elapsed;
     return 0;
   }
   // Conditional rendering (AccelLimits::conditional_render): from now until end_conditional_render, draws and clears the device records

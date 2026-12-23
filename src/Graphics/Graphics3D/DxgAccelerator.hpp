@@ -33,6 +33,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
   const char* fallback_reason() const override { return fallback_reason_; }
   uint32_t begin_query(bool predicate) override;
   uint32_t begin_stream_query(bool written, uint32_t stream) override;
+  uint32_t begin_time_query(bool elapsed) override;
   bool end_query(uint32_t query) override;
   bool query_result(uint32_t query, uint64_t* value) override;
   void destroy_query(uint32_t query) override;
@@ -161,11 +162,13 @@ class DxgAccelerator final : public webgl::IAccelerator {
   };
   struct Query {
     dxgk::Handle alloc = 0;
+    dxgk::Handle end_alloc = 0;      // (a time query's end timestamp: elapsed only)
     dxgk::ProcessId pid = 0;
     dxgk::Handle device = 0, context = 0;
     uint32_t stream_slot = 0xFFFFFFFFu;
     uint32_t kind = 0, stream = 0;      // (the device query's kind word: occlusion count or predicate, or a stream output statistic)
     bool open = false, in_stream = false, started = false;
+    bool time = false, elapsed = false;      // (a timestamp query: one marker at end, or at begin and end)
   };
   struct AllocList {
     dxgk::Handle handles[40] = {};

@@ -311,8 +311,11 @@ accumulation images are named allocations of the surface's accelerator target (`
   and conditional rendering (`AccelLimits::conditional_render`, `IAccelerator::begin_conditional_render` / `end_conditional_render`: DxgAccelerator writes
   Dxgkrnl `SetPredication` commands that reference the query-result allocation, so the kernel leaves the predicated draws and clears out when the result is zero
   or false, and counts results a stream or an earlier stream left pending before it reads the value; GlContext also evaluates the condition for clears and CPU
-  draws so the CPU image state stays exact).
-  What it has not (vertex streams, primitive and time queries, integer or signed textures ...) keeps the draw on the CPU.
+  draws so the CPU image state stays exact),
+  and time queries (`GL_TIME_ELAPSED` and `GL_TIMESTAMP` through `glQueryCounter`: `AccelLimits::time_queries`, `IAccelerator::begin_time_query` / `end_query` /
+  `query_result`; DxgAccelerator records a device `Timestamp` query at the start and end of an elapsed query and one at a counter, in nanoseconds, or GlContext
+  uses the host clock when the device has no timestamp queries).
+  What it has not (vertex streams, primitive and time queries outside the cases above, integer or signed textures ...) keeps the draw on the CPU.
 - Framebuffer objects draw on the device too (`GlAccel.cpp`). Every texture and renderbuffer image can have a copy on the device (`Image::hw`, an
   `AccelImage`: `IAccelerator::create_image` of RGBA8, sRGB RGBA8, RGBA32F or depth), which draws render into (`draw_images`, up to 8 colour images, fragment
   output n to draw buffer n: the translator puts out `COLOR[n]` by the program's output locations, `TgsiStages::outputs`) and later draws sample - a texture a

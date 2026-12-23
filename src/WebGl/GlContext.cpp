@@ -1299,6 +1299,9 @@ void GlContext::begin_query(uint32_t target, uint32_t id, uint32_t index) {
     } else if (primitive_query(target) && acc->limits().statistics_queries) {
       q->accel_query = acc->begin_stream_query(target == 0x8C88, index);
       if (q->accel_query) q->accel_query_owner = acc;
+    } else if (target == 0x88BF && acc->limits().time_queries) {
+      q->accel_query = acc->begin_time_query(true);
+      if (q->accel_query) q->accel_query_owner = acc;
     }
   }
   q->target = target;
@@ -1354,15 +1357,27 @@ void GlContext::query_counter(uint32_t id, uint32_t target) {
   if (q->fence && q->fence_owner) q->fence_owner->destroy_fence(q->fence);
   q->fence = 0;
   q->fence_owner = nullptr;
+  if (q->accel_query && q->accel_query_owner) q->accel_query_owner->destroy_query(q->accel_query);
+  q->accel_query = 0;
+  q->accel_query_owner = nullptr;
   if (IAccelerator* acc = hw_accelerator()) {
     q->fence = acc->create_fence();
-    if (q->fence) {
-      q->fence_owner = acc;
-      if (!acc->signal_fence(q->fence)) {
-        acc->destroy_fence(q->fence);
-        q->fence = 0;
-        q->fence_owner = nullptr;
+    if (q->fence) q->fence_owner = acc;
+    if (acc->limits().time_queries) {
+      q->accel_query = acc->begin_time_query(false);
+      if (q->accel_query) {
+        q->accel_query_owner = acc;
+        if (!acc->end_query(q->accel_query)) {
+          acc->destroy_query(q->accel_query);
+          q->accel_query = 0;
+          q->accel_query_owner = nullptr;
+        }
       }
+    }
+    if (q->fence && !acc->signal_fence(q->fence)) {
+      acc->destroy_fence(q->fence);
+      q->fence = 0;
+      q->fence_owner = nullptr;
     }
   }
   q->target = target;
@@ -1385,7 +1400,8 @@ bool GlContext::query_result(uint32_t id, uint32_t pname, uint64_t* out) {
     uint64_t device = 0;
     if (q->accel_query && q->accel_query_owner && q->accel_query_owner->query_result(q->accel_query, &device)) {
       // (a draw that ran on the CPU added its count to result: combine it with the device's)
-      if (primitive_query(q->target) || q->target == 0x8914) *out = device + q->result;
+      if (q->target == 0x88BF || q->target == 0x8E28) *out = device;
+      else if (primitive_query(q->target) || q->target == 0x8914) *out = device + q->result;
       else *out = (device || q->result) ? 1 : 0;
     } else {
       *out = q->result;

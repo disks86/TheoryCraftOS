@@ -249,6 +249,72 @@ void test_conditional_render() {
   }
 }
 
+// Time queries on the device: GL_TIME_ELAPSED across a stream flush, and GL_TIMESTAMP counters from the device's clock.
+void test_time_queries() {
+  HostAllocator a;
+  {
+    FakeScreen screen(8, 6);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok() && acc.limits().time_queries);
+      if (!acc.ok()) return;
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, true, 32, 32, attrs);
+        gl.desktop.active = true;
+        const char* vs = "#version 150\nin vec2 pos; void main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n";
+        const char* fs = "#version 150\nout vec4 o; void main(){ o = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+        const uint32_t p = make_program(gl, vs, fs);
+        gl.use_program(p);
+        const float v[] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+        const uint32_t buf = gl.create_buffer();
+        gl.bind_buffer(0x8892, buf);
+        gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(v), sizeof v), 0, 0x88E4);
+        const int32_t pl = gl.get_attrib_location(p, "pos");
+        CHECK(pl >= 0);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 8, 0, false);
+        const uint32_t q = gl.create_query();
+        CHECK(q != 0);
+        gl.begin_query(0x88BF, q);      // GL_TIME_ELAPSED
+        gl.draw_arrays(4, 0, 6, 1);
+        uint8_t probe[4] = {};
+        gl.read_pixels(0, 0, 1, 1, 0x1908, 0x1401, ByteView(probe, 4));      // (flushes the start marker's stream while the query is open)
+        gl.draw_arrays(4, 0, 6, 1);
+        gl.end_query(0x88BF);
+        uint64_t elapsed = 0;
+        CHECK(gl.query_result(q, 0x8866, &elapsed));
+        CHECK(elapsed == 1000);      // (the software device advances its clock 1000 ns for each timestamp)
+        CHECK(gl.hardware_stats().cpu_draws == 0);
+        uint64_t t0 = 0, t1 = 0;
+        gl.query_counter(q, 0x8E28);      // GL_TIMESTAMP
+        CHECK(gl.query_result(q, 0x8866, &t0));
+        gl.draw_arrays(4, 0, 6, 1);
+        gl.query_counter(q, 0x8E28);
+        CHECK(gl.query_result(q, 0x8866, &t1));
+        CHECK(t0 > 0 && t1 > t0);
+        gl.query_counter(q, 0x8E28);
+        uint64_t available = 0;
+        CHECK(gl.query_result(q, 0x8867, &available) && available == 1);
+        gl.delete_object('q', q);
+        CHECK(gl.get_error() == 0);
+        CHECK(gl.hardware_stats().cpu_draws == 0);
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+}
+
 // Transform feedback on the device: stream output records, append with pause/resume, the primitive queries, rasterizer discard and conditional rendering.
 void test_transform_feedback() {
   HostAllocator a;
@@ -1199,6 +1265,7 @@ void test_bound_contexts_multithreaded() {
 int main() {
   test_occlusion_queries();
   test_conditional_render();
+  test_time_queries();
   test_transform_feedback();
   test_cpu_adapter_fallback();
   test_hull_refusal_logging();
