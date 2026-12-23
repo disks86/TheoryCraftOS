@@ -583,6 +583,24 @@ VbtStatus Vbt::parse(const Chip& chip, ConstByteView edid_pnp, VbtInfo* out) con
     psr.tp2_tp3_wakeup_us = vbt_field(entry, pt::kTp2Tp3WakeupTime) * 100;
   }
 
+  // The SDVO LVDS panel (blocks 22 and 23): the DTD block 22's panel type selects among block 23's four; a type past them, a short
+  // block or a DTD without a size gives no mode.
+  ConstByteView sdvo_options, sdvo_dtds;
+  if (!find_block(vbt::kBdbSdvoLvdsOptions, &sdvo_options) || !find_block(vbt::kBdbSdvoLvdsDtd, &sdvo_dtds)) [[unlikely]] {
+    return VbtStatus::BadBlock;
+  }
+  if (!sdvo_options.empty() && !sdvo_dtds.empty()) {
+    const uint32_t type = vbt_field(sdvo_options, vbt::bdb_sdvo_lvds_options::kPanelType);
+    info.sdvo_panel.panel_type = static_cast<uint8_t>(type);
+    const ConstByteView dtd = vbt_field_bytes(sdvo_dtds, vbt::bdb_sdvo_lvds_dtd::kDtd, type);
+    if (dtd.size() == vbt::bdb_sdvo_lvds_dtd::kDtd.stride) {
+      if (const Optional<DisplayMode> mode = vbt_decode_dtd(dtd, nullptr, nullptr); mode.has_value()) {
+        info.sdvo_panel.has_mode = true;
+        info.sdvo_panel.fixed_mode = mode.value();
+      }
+    }
+  }
+
   *out = info;
   return VbtStatus::Ok;
 }

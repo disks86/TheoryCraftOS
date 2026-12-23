@@ -21,17 +21,20 @@
 // DBUF allocation) is read back field by field, kept (the PLLs adopted, then released as a normal disable would) and turned into the
 // configuration of a disable. TRANS_DDI_FUNC_CTL decoding per version (port fields, modes, bpc, EDP input, MST master, widths), the
 // joiner roles, the PLL routing read-back for every PLL family (Skylake DPLL_CTRL2, Broxton, DG2, combo DPCLKA with DG1's second
-// register, MG/Dekel, Thunderbolt with each port's rate), adopt/disown, conflicts and a dead device.
+// register, MG/Dekel, Thunderbolt with each port's rate), adopt/disown, conflicts and a dead device. Version 14: the PLL inside the
+// C10 PHY read through the message bus (FakeIntelDisplaySklCx0Phy.hpp) as the port's PLL and link rate, off, and a dead device.
 #include <stdint.h>
 #include <stdio.h>
 #include <vector>
 #include "FakeDriverTime.hpp"
 #include "FakeIntelDisplaySklCore.hpp"
+#include "FakeIntelDisplaySklCx0Phy.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklBxtDsiRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklDcStates.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPhyRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklTakeover.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklCx0Phy.hpp"
 #include "RegisterModel.hpp"
 
 using namespace hardware::intel_display_skl;
@@ -463,10 +466,87 @@ void test_dsi_takeover() {
   }
 }
 
+// Meteor Lake: the C10 PHY of port A, its buffer and clock registers answering as the PHY does (reset and power-state updates
+// complete, PLL and reference clock requests acknowledged).
+struct MtlRig {
+  RegisterModel r{"mtl", 0x200000};
+  FakeDriverTime time;
+  DisplayInfo info = info_for(0x7D41, 14, 38400);
+  drivertest::FakeIntelDisplaySklCx0Phy phy{r, 14};
+  IntelDisplaySklMsgBus bus{r, time, 14};
+  IntelDisplaySklCx0Phy cx0{r, time, info, bus};
+  IntelDisplaySklDbuf dbuf{r, time, info};
+  IntelDisplaySklTranscoder transcoder{r, time, info};
+  IntelDisplaySklPlane planes{r, info, PchType::Mtl};
+  MtlRig() {
+    for (const uint8_t port : {uint8_t(0), uint8_t(1)}) {
+      r.poke(IntelDisplaySklCx0Phy::buf_ctl1(14, port), 1u << 24);   // SOC_PHY_READY
+      const uint32_t ctl2 = IntelDisplaySklCx0Phy::buf_ctl2(14, port), clk = IntelDisplaySklCx0Phy::clock_ctl(14, port);
+      r.define(ctl2).on_write([this, ctl2](uint64_t raw) {
+        uint32_t v = uint32_t(raw);
+        v = (v & ~(3u << 28)) | ((v >> 31) & 1u) << 29 | ((v >> 30) & 1u) << 28;   // reset status follows the request
+        r.poke(ctl2, v & ~(3u << 24));                                             // power-state updates complete
+      });
+      r.define(clk).on_write([this, clk](uint64_t raw) {
+        uint32_t v = uint32_t(raw) & ~(1u << 30 | 1u << 26 | 1u << 28 | 1u << 24 | 1u << 18);
+        for (uint32_t lane = 0; lane < 2; ++lane) {
+          if (v & (1u << (31 - 4 * lane))) v |= 1u << (30 - 4 * lane);
+          if (v & (1u << (29 - 4 * lane))) v |= 1u << (28 - 4 * lane);
+        }
+        if (v & (1u << 19)) v |= 1u << 18;
+        r.poke(clk, v);
+      });
+    }
+  }
+  TakeoverParts parts() { return TakeoverParts{transcoder, planes, dbuf, nullptr, nullptr, nullptr, &cx0, nullptr}; }
+  // Transcoder A running DP SST on port A, 4 lanes.
+  void transcoder_a() {
+    // Port select [30:27] = port A + 1, mode [26:24] 2 (DP SST), 8 bpc, port width [3:1] 3 (4 lanes).
+    r.poke(reg::TransDdiFuncCtl(0), kEnable | (1u << 27) | (2u << 24) | (3u << 1));
+    r.poke(reg::Transconf(0), kEnable | (1u << 30));
+    r.poke(reg::TransHtotal(0), (2199u << 16) | 1919u);
+    r.poke(reg::Pipesrc(0), (1919u << 16) | 1079u);
+  }
+};
+
+void test_version14_phy_pll() {
+  MtlRig rig;
+  Cx0PortConfig config;
+  config.port = kPortA, config.output = PllOutput::Dp, config.port_clock = 270000, config.lanes = 4;
+  Cx0PllState state;
+  CHECK(c10_state(PllOutput::Dp, 270000, &state.c10));
+  CHECK(rig.cx0.enable_pll(config, state) == Cx0Status::Ok);
+  rig.transcoder_a();
+  IntelDisplaySklTakeover takeover(rig.r, rig.info, rig.parts());
+  FirmwareState fw;
+  CHECK(takeover.read(&fw) == TakeoverStatus::Ok);
+  const FirmwarePort* a = fw.find_port(kPortA);
+  CHECK(a != nullptr && a->phy == PhyPll::Cx0 && a->pll_enabled && a->port_clock == 270000 && a->pll < 0);
+  CHECK(a != nullptr && !a->cx0.thunderbolt && a->cx0.valfreq == 270000);
+  CHECK(fw.active_pipes() == 1);
+  // keep(): nothing for the PLL manager to adopt on 14+.
+  CHECK(takeover.keep(fw) == TakeoverStatus::Ok);
+  // The PLL off: known, not running, no link rate.
+  CHECK(rig.cx0.disable_pll(kPortA, PllOutput::Dp) == Cx0Status::Ok);
+  CHECK(takeover.read(&fw) == TakeoverStatus::Ok);
+  a = fw.find_port(kPortA);
+  CHECK(a != nullptr && a->phy == PhyPll::Cx0 && !a->pll_enabled && a->port_clock == 0);
+  // Without the PHY layer the PLL stays unknown.
+  IntelDisplaySklTakeover blind(rig.r, rig.info, TakeoverParts{rig.transcoder, rig.planes, rig.dbuf});
+  CHECK(blind.read(&fw) == TakeoverStatus::Ok);
+  a = fw.find_port(kPortA);
+  CHECK(a != nullptr && a->phy == PhyPll::None && a->port_clock == 0);
+  // A lost device: the PHY's rate register reads all ones.
+  rig.r.poke(IntelDisplaySklCx0Phy::clock_ctl(14, kPortA) + 0, 0xFFFFFFFFu);
+  rig.r.poke(0x64030, 0xFFFFFFFFu);
+  CHECK(takeover.read(&fw) == TakeoverStatus::DeviceNotAnswering);
+}
+
 }  // namespace
 
 int main() {
   test_icelake_takeover();
+  test_version14_phy_pll();
   test_dsi_takeover();
   test_keep_failures();
   test_decode();

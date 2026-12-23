@@ -89,13 +89,14 @@ UniquePointer<T> prepared(allocators::IAllocator& allocator, const AmdUvd6AvcDec
 }  // namespace
 
 AmdVideoUvdCodecDevice::AmdVideoUvdCodecDevice(allocators::IAllocator& allocator, driver::ITimeSource& time)
-    : SoftwareVideoCodec(allocator, /*hardware_engine=*/true), allocator_(allocator), time_(time), encode_(allocator, time) {
+    : SoftwareVideoCodec(allocator, /*hardware_engine=*/true), allocator_(allocator), time_(time), encode_(allocator, time), uvd_enc_(allocator, time) {
   refresh_summary("decode engine not set up");
 }
 
 AmdVideoUvdCodecDevice::~AmdVideoUvdCodecDevice() {
   disable_decode();
   disable_encode();
+  disable_uvd_encode();
 }
 
 void AmdVideoUvdCodecDevice::refresh_summary(const char* note) {
@@ -117,6 +118,10 @@ void AmdVideoUvdCodecDevice::refresh_summary(const char* note) {
     if (hevc10_ready_) summary_.append(" (H.265 Main 10)");
     if (vc1_interlaced_ready_) summary_.append(" (VC-1 interlaced)");
   }
+  if (uvd_enc_.configured()) {
+    summary_.append("; UVD-ENC: ");
+    summary_.append(uvd_enc_.status());
+  }
   const IpVersion vce = encode_.version();
   if (!vce.present()) return;
   summary_.append("; VCE ");
@@ -125,6 +130,11 @@ void AmdVideoUvdCodecDevice::refresh_summary(const char* note) {
   summary_.append_uint(vce.minor);
   summary_.append(": ");
   summary_.append(encode_.status());
+}
+
+void AmdVideoUvdCodecDevice::refresh_encode_codecs() {
+  const uint32_t codecs = (encode_.ready() ? codec_mask(VideoCodec::H264) : 0u) | (uvd_enc_.ready() ? codec_mask(VideoCodec::Hevc) : 0u);
+  __atomic_store_n(&info_.accelerated_encode_codecs, codecs, __ATOMIC_RELEASE);
 }
 
 bool AmdVideoUvdCodecDevice::decode_running() const { return ring_ && !ring_->wedged(); }
@@ -414,22 +424,39 @@ UniquePointer<IVideoDecoder> AmdVideoUvdCodecDevice::create_decoder(const Decode
 
 EncodeEnable AmdVideoUvdCodecDevice::enable_encode(const AmdVideoVceEncodeConfig& config) {
   kernel::ScopedMutex guard(mutex_);
-  __atomic_store_n(&info_.accelerated_encode_codecs, 0u, __ATOMIC_RELEASE);
+  __atomic_and_fetch(&info_.accelerated_encode_codecs, ~codec_mask(VideoCodec::H264), __ATOMIC_ACQ_REL);
   const EncodeEnable result = encode_.enable(config);
-  if (result == EncodeEnable::Enabled) __atomic_store_n(&info_.accelerated_encode_codecs, codec_mask(VideoCodec::H264), __ATOMIC_RELEASE);
+  refresh_encode_codecs();
   refresh_summary(decode_note_);
   return result;
 }
 
 void AmdVideoUvdCodecDevice::disable_encode() {
   kernel::ScopedMutex guard(mutex_);
-  __atomic_store_n(&info_.accelerated_encode_codecs, 0u, __ATOMIC_RELEASE);
   encode_.disable();
+  refresh_encode_codecs();
+  refresh_summary(decode_note_);
+}
+
+EncodeEnable AmdVideoUvdCodecDevice::enable_uvd_encode(const AmdVideoUvdEncConfig& config) {
+  kernel::ScopedMutex guard(mutex_);
+  __atomic_and_fetch(&info_.accelerated_encode_codecs, ~codec_mask(VideoCodec::Hevc), __ATOMIC_ACQ_REL);
+  const EncodeEnable result = uvd_enc_.enable(config);
+  refresh_encode_codecs();
+  refresh_summary(decode_note_);
+  return result;
+}
+
+void AmdVideoUvdCodecDevice::disable_uvd_encode() {
+  kernel::ScopedMutex guard(mutex_);
+  uvd_enc_.disable();
+  refresh_encode_codecs();
   refresh_summary(decode_note_);
 }
 
 UniquePointer<IVideoEncoder> AmdVideoUvdCodecDevice::create_encoder(const EncoderConfig& config) {
-  UniquePointer<IVideoEncoder> session = encode_.create_encoder(config);
+  // H.264 on VCE, H.265 on UVD-ENC; each engine refuses the other codec.
+  UniquePointer<IVideoEncoder> session = config.codec == VideoCodec::Hevc ? uvd_enc_.create_encoder(config) : encode_.create_encoder(config);
   if (session) return session;
   return SoftwareVideoCodec::create_encoder(config);
 }

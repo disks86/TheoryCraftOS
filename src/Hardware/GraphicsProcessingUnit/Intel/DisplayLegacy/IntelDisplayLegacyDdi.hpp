@@ -99,6 +99,9 @@ struct DdiDpSettings {
   bool vsync_high = false;
   bool limited_range = false;
   bool edp_pipe_a_onoff = false;
+  // DisplayPort MST (section 12.24, ports B to D): DP_TP_CTL in MST mode from the start of training; TRANS_CLK_SEL and TRANS_MSA_MISC
+  // are then each stream's (IntelDisplayLegacyDdiMst), not written by pre_enable, and the port is taken down by disable_port().
+  bool mst = false;
 };
 
 class IntelDisplayLegacyDdiDp final : public IDpSource {
@@ -121,6 +124,10 @@ class IntelDisplayLegacyDdiDp final : public IDpSource {
   // fitter off, SET_POWER D3 (with `aux`), TRANS_CLK_SEL 0, the buffer and DP_TP_CTL off, DDI_BUF_IS_IDLE, eDP panel off, PORT_CLK_SEL
   // none. Every step runs; the first failure is returned. The DP link needs no PLL of its own (LCPLL taps).
   [[nodiscard]] DisplayStatus disable(IDpcdAux* aux, const DpPanel& panel, bool* sink_powered_down = nullptr);
+  // The port alone, after its last MST stream is gone (section 12.24 "the last stream then disables the port as for SST"): SET_POWER
+  // D3 (with `aux`), the buffer and DP_TP_CTL off, DDI_BUF_IS_IDLE, PORT_CLK_SEL none. Every step runs; the first failure is returned.
+  [[nodiscard]] DisplayStatus disable_port(IDpcdAux* aux, bool* sink_powered_down = nullptr);
+  [[nodiscard]] bool ready() const { return ready_; }
 
   // IDpSource, called by DpLinkTrainer::train.
   bool start_training() override;

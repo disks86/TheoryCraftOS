@@ -34,14 +34,19 @@
 // ready, the DPI enable, the pipe select, the lanes and format, the transcoder sizes). A pipe a DSI output drives is active with
 // transcoder kTranscoderDsi0 (port A / DSI 0) or kTranscoderDsi1 (port C / DSI 1); its disable is the DSI unit's
 // (IntelDisplaySklDsi / IntelDisplaySklBxtDsi), so modeset_config() refuses it. Version 14+ PLLs are inside the C10/C20/LT PHYs
-// (12.6.5, 12.6.6): there the port's PLL is reported as unknown (pll = -1).
+// (12.6.5, 12.6.6): there the PLL manager has none (pll = -1) and the read-out of the port's PHY is taken instead (FirmwarePort::phy,
+// cx0 / lt, with the link rate in port_clock) when the parts include the PHY layers; keep() then has nothing to adopt for it (the PHY
+// sequences need no bookkeeping beyond the lane ownership, IntelDisplaySklCx0Phy::set_port_mode, which the owner of the port sets).
 //
 // Not synchronised: runs once at load, before outputs are registered.
 #pragma once
 #include <stdint.h>
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklCdclk.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklCx0Phy.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklDbuf.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklDdi.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklLtPhy.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPlane.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPlatform.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPll.hpp"
@@ -50,10 +55,9 @@
 
 namespace hardware::intel_display_skl {
 
-enum class DdiMode : uint8_t { Hdmi = 0, Dvi = 1, DpSst = 2, DpMst = 3, Dp128b132b = 4, Reserved = 0xFF };
+// DdiMode is IntelDisplaySklDdi.hpp's (Reserved marks a code the field does not define); kNoPort is IntelDisplaySklPlatform.hpp's.
 const char* ddi_mode_name(DdiMode mode);
 
-inline constexpr uint8_t kNoPort = 0xFF;
 inline constexpr uint8_t kNoPipeAssigned = 0xFF;
 inline constexpr uint32_t kTakeoverTranscoders = 5;   // A-D and EDP
 inline constexpr uint32_t kTakeoverMaxPlanes = 8;     // universal planes per pipe, cursor excluded
@@ -98,11 +102,20 @@ struct FirmwarePipe {
   FirmwarePipePlane plane[kTakeoverMaxPlanes];
 };
 
+// Version 14+: the PLL inside the port's PHY (12.6.5, 12.6.6) as its read-out found it.
+enum class PhyPll : uint8_t { None, Cx0, Lt };
+
 struct FirmwarePort {
   uint8_t port = kNoPort;
-  int pll = -1;                    // index in IntelDisplaySklPll, -1 unknown or not routed
+  int pll = -1;                    // index in IntelDisplaySklPll, -1 unknown or not routed (always -1 on 14+)
   bool pll_enabled = false;
   PllHwState state;
+  // 14+: which PHY read-out is valid (None: the parts had no PHY layer for the port, or the port is not a message-bus PHY).
+  PhyPll phy = PhyPll::None;
+  Cx0PllReadout cx0;               // phy == Cx0 (C10 or C20; a TBT clock included)
+  IntelDisplaySklLtPhy::Readout lt;   // phy == Lt
+  // The link rate the port runs (kHz): the PLL manager's read-out below 14, the PHY's on 14+; 0 when not known or not running.
+  uint32_t port_clock = 0;
 };
 
 // A DSI output the firmware left running.
@@ -147,6 +160,9 @@ struct TakeoverParts {
   IntelDisplaySklCdclk* cdclk = nullptr;
   IntelDisplaySklPll* pll = nullptr;
   IntelDisplaySklPowerWells* wells = nullptr;
+  // Version 14+: the PHY layers whose read-out gives a port's PLL (C10/C20 on 14-30, LT on 35). Null: left unknown.
+  IntelDisplaySklCx0Phy* cx0 = nullptr;
+  IntelDisplaySklLtPhy* lt = nullptr;
 };
 
 class IntelDisplaySklTakeover {
@@ -166,6 +182,7 @@ class IntelDisplaySklTakeover {
   [[nodiscard]] TakeoverStatus read_transcoder(uint8_t t, FirmwareTranscoder* out);
   void read_pipe(uint8_t pipe, FirmwarePipe* out);
   [[nodiscard]] TakeoverStatus read_port(uint8_t port, FirmwareState* state);
+  [[nodiscard]] TakeoverStatus read_phy_pll(FirmwarePort* fp);
   [[nodiscard]] TakeoverStatus read_dsi(FirmwareDsi* out);
   [[nodiscard]] TakeoverStatus read_bxt_dsi(FirmwareDsi* out);
 

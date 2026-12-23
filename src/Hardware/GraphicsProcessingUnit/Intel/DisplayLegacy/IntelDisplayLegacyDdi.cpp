@@ -182,7 +182,8 @@ DisplayStatus IntelDisplayLegacyDdiDp::pre_enable(IDpcdAux& aux, const Dpcd::Cap
   const bool port_a = s.port == kPortA;
   const bool shape_ok = s.port < kDdiPorts && valid_lanes(s.lanes) && valid_transcoder(io_, s.transcoder) && s.pipe < io_.map().pipes() &&
                         port_a == (s.transcoder == kTranscoderEdp) && (!port_a || s.lanes < 4 || s.a_4_lanes) &&
-                        (s.port != kPortE || (!s.a_4_lanes && s.lanes <= 2)) && link.lanes == s.lanes;
+                        (s.port != kPortE || (!s.a_4_lanes && s.lanes <= 2)) && link.lanes == s.lanes &&
+                        (!s.mst || (s.port >= kPortB && s.port <= kPortD));   // MST: ports B to D only (12.24)
   const Optional<uint32_t> clock = ddi_dp_port_clock(link.rate_khz);
   const Optional<uint32_t> msa = trans_msa_misc(s.bpc, s.limited_range);
   const ArrayView<const tables::DdiBufferTranslation> table = ddi_dp_translations(io_.platform(), s.edp_low_swing && port_a);
@@ -216,7 +217,11 @@ DisplayStatus IntelDisplayLegacyDdiDp::pre_enable(IDpcdAux& aux, const Dpcd::Cap
     teardown(panel);
     return DisplayStatus::LinkFailed;
   }
-  // 8. and 9.
+  // 8. and 9. (MST: per stream.)
+  if (s.mst) {
+    ready_ = true;
+    return DisplayStatus::Ok;
+  }
   if (s.transcoder != kTranscoderEdp) io_.write(reg::kTransClkSel, kTransClkSelField.place(s.port + 1u), s.transcoder);
   io_.write(reg::kTransMsaMisc, *msa, s.transcoder);
   ready_ = true;
@@ -295,11 +300,34 @@ DisplayStatus IntelDisplayLegacyDdiDp::disable(IDpcdAux* aux, const DpPanel& pan
   return result;
 }
 
+DisplayStatus IntelDisplayLegacyDdiDp::disable_port(IDpcdAux* aux, bool* sink_powered_down) {
+  if (!is_ddi(io_.platform())) [[unlikely]] return DisplayStatus::WrongPlatform;
+  const uint8_t port = settings_.port;
+  DisplayStatus result = DisplayStatus::Ok;
+  bool told = false;
+  if (aux) {
+    const uint8_t d3 = Dpcd::kPowerD3;
+    told = aux->dpcd_write(Dpcd::kSetPower, ConstByteView(&d3, 1));
+  }
+  if (sink_powered_down) *sink_powered_down = told;
+  buffer_ = io_.read(reg::kDdiBufCtl, port) & ~reg::kDdiBufCtlEnable;
+  io_.write(reg::kDdiBufCtl, buffer_, port);
+  tp_ = 0;
+  io_.write(reg::kDpTpCtl, 0, port);
+  if (!io_.wait(reg::kDdiBufCtl, reg::kDdiBufIsIdle, reg::kDdiBufIsIdle, kDdiBufferIdleTimeoutUs, 100, port)) [[unlikely]] {
+    keep_first(&result, DisplayStatus::Timeout);
+  }
+  io_.write(reg::kPortClkSel, reg::kPortClkSelNone, port);
+  ready_ = false;
+  return result;
+}
+
 // --- IDpSource
 
 bool IntelDisplayLegacyDdiDp::start_training() {
-  tp_ = reg::kDpTpCtlEnable | reg::kDpTpCtlLinkTrainPat1 | reg::kDpTpCtlModeSst |
-        (settings_.enhanced_framing ? reg::kDpTpCtlEnhancedFrameEnable : 0u);
+  // MST mode is selected before training (section 12.24); an MST link always uses enhanced framing (the DisplayPort standard).
+  tp_ = reg::kDpTpCtlEnable | reg::kDpTpCtlLinkTrainPat1 | (settings_.mst ? reg::kDpTpCtlModeMst : reg::kDpTpCtlModeSst) |
+        (settings_.enhanced_framing || settings_.mst ? reg::kDpTpCtlEnhancedFrameEnable : 0u);
   io_.write(reg::kDpTpCtl, tp_, settings_.port);
   io_.post(reg::kDpTpCtl, settings_.port);
   buffer_ |= reg::kDdiBufCtlEnable;

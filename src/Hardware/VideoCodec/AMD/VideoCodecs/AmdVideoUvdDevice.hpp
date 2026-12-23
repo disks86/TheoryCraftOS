@@ -33,6 +33,8 @@
 //   is open (between the self-tests, and in create_decoder()), and only the codec or stream concerned stays on the CPU.
 // - H.264 encoding runs on the chip's VCE engine once enable_encode() has passed its self-test (AmdVideoVceEncodeEngine: the existing
 //   AmdVce3Encoder sessions over AmdVideoVceEncodeBridge on the VCE ring of the unit).
+// - H.265 encoding runs on the UVD-ENC encoder of UVD 6.3 / 7 (Polaris 10/11/12 and VegaM with firmware 1.130.16 or newer, the Vegas)
+//   once enable_uvd_encode() has passed its self-test (AmdVideoUvdEncEngine, AmdVideoUvdEncSession.hpp).
 // - Every other session (the codecs the engine does not take, a stream a session refuses, a second session while one holds the engine's
 //   work memory, the other encoders) runs on the CPU through SoftwareVideoCodec.
 //
@@ -40,8 +42,9 @@
 // out in physical mode). Whether the UVD 3.1 / 4.2 firmware takes those messages is what their self-tests decide (status file, open gaps).
 //
 // Order: the family unit starts the instance and attaches its decode ring, then calls enable_decode(); it starts the VCE instance and
-// attaches its ring 0, then calls enable_encode(). Before it stops, suspends or resets an engine it closes every session made here and
-// calls disable_decode() or disable_encode() (shutdown() does both).
+// attaches its ring 0, then calls enable_encode(); on a chip with UVD-ENC it attaches the instance's UVD-ENC ring 0 and calls
+// enable_uvd_encode(). Before it stops, suspends or resets an engine it closes every session made here and
+// calls disable_decode(), disable_encode() or disable_uvd_encode() (shutdown() does all three).
 //
 // Thread safety: create_decoder() and the enable/disable calls take the device's kernel::Mutex; a session made here is used by one thread
 // at a time (IVideoDecoder's rule), and only one session holds the engine at a time (AmdVcnWorkMemory's lease).
@@ -55,6 +58,7 @@
 #include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.hpp"
 #include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCodecDevice.hpp"
 #include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoUvdBridge.hpp"
+#include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoUvdEncSession.hpp"
 #include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVceEncode.hpp"
 #include "Hardware/VideoCodec/Software/SoftwareVideoCodec.hpp"
 #include "Kernel/Sync.hpp"
@@ -108,12 +112,19 @@ class AmdVideoUvdCodecDevice final : public SoftwareVideoCodec {
   void disable_encode();
   const AmdVideoVceEncodeEngine& encode_engine() const { return encode_; }
 
+  // Sets up H.265 encoding on the UVD-ENC encoder and runs its self-test (AmdVideoUvdEncEngine::enable).
+  [[nodiscard]] EncodeEnable enable_uvd_encode(const AmdVideoUvdEncConfig& config);
+  // H.265 encoding goes to the CPU again. Every H.265 session made by create_encoder() on the engine must be closed first.
+  void disable_uvd_encode();
+  const AmdVideoUvdEncEngine& uvd_encode_engine() const { return uvd_enc_; }
+
   UniquePointer<IVideoDecoder> create_decoder(const DecoderConfig& config) override;
   UniquePointer<IVideoEncoder> create_encoder(const EncoderConfig& config) override;
   const char* name() const override { return "AMD video engine (UVD)"; }
   void shutdown() override {
     disable_decode();
     disable_encode();
+    disable_uvd_encode();
   }
   const char* engine_summary() const override { return summary_.c_str(); }
 
@@ -131,6 +142,7 @@ class AmdVideoUvdCodecDevice final : public SoftwareVideoCodec {
   UniquePointer<IVideoDecoder> engine_session(const DecoderConfig& config);
   void tear_down();
   void refresh_summary(const char* note);
+  void refresh_encode_codecs();
 
   allocators::IAllocator& allocator_;
   driver::ITimeSource& time_;
@@ -147,6 +159,7 @@ class AmdVideoUvdCodecDevice final : public SoftwareVideoCodec {
   UvdModel model_ = UvdModel::None;
   IpVersion uvd_;
   AmdVideoVceEncodeEngine encode_;
+  AmdVideoUvdEncEngine uvd_enc_;
   const char* decode_note_ = "";   // the decode part of the summary (mutex_)
   FixedString<255> summary_;
 };

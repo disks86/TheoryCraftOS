@@ -22,7 +22,8 @@
 // margins); every pre-enable value of NTSC-M composite on i915GM and 720p component on GM45; the write order of pre-enable (filter
 // control before the window size, the 206 filter dwords, TV_DAC then TV_CTL), enable after a vblank, disable; presence (fuse, VBT, the
 // DAC bit); load detection with a DAC sense model for every connector (GM45 without the sense controls) and the TV hotplug pin taken out
-// meanwhile; the encoder in the GMCH mode set (the PLL at the TV clock, the readout finds the TV) and the temporary detection pipe.
+// meanwhile; the encoder in the GMCH mode set (the PLL at the TV clock, the readout finds the TV) and the temporary detection pipe (never
+// one a previous driver still runs).
 #include <stdint.h>
 #include <stdio.h>
 #include <memory>
@@ -455,6 +456,21 @@ static void test_mode_set() {
     const int64_t error = int64_t{pipe_plan->port_clock_khz} - 108000;
     CHECK(error * 200 <= 108000 && -error * 200 <= 108000);
     IntelDisplayLegacyGmchModeSet ms(rig.io, {});
+    // A pipe a previous driver still runs (TRANSCONF A enabled, not the mode set's) is not borrowed: detection lights pipe B.
+    rig.mmio.poke(0x70008, 0x80000000u | (gm45 ? 0x40000000u : 0u));
+    dac.attached = tv::kTvdacBSense | tv::kTvdacCSense;
+    {
+      Optional<TvConnector> seen;
+      rig.mmio.clear_log();
+      CHECK(detect_tv_connector(ms, encoder, nullptr, &seen) == DisplayStatus::Ok && seen && seen.value() == TvConnector::Composite);
+      CHECK(!rig.mmio.writes_to(0x71008).empty() && (rig.mmio.peek(0x71008) & 0x80000000u) == 0);
+      CHECK((rig.mmio.peek(0x70008) & 0x80000000u) != 0);
+      // Both pipes run under the previous driver: nowhere to detect.
+      rig.mmio.poke(0x71008, 0x80000000u | (gm45 ? 0x40000000u : 0u));
+      CHECK(detect_tv_connector(ms, encoder, nullptr, &seen) == DisplayStatus::WrongState && !seen);
+      rig.mmio.poke(0x71008, 0);
+    }
+    rig.mmio.poke(0x70008, 0);
     // No pipe drives the TV yet: detection lights pipe A with the plan for the duration.
     dac.attached = tv::kTvdacASense;
     Optional<TvConnector> found;

@@ -147,6 +147,7 @@ class IntelDisplayLegacyTv {
   // The chip has the encoder (the mobile Gen3/Gen4 parts of the section).
   [[nodiscard]] bool exists() const;
   [[nodiscard]] const Chip& chip() const { return io_.chip(); }
+  [[nodiscard]] const DisplayIo& io() const { return io_; }
 
   // Presence (section 12.13.4): false when TV_CTL's fuse state reads disabled, when the VBT has no TV (`vbt_tv`), or when
   // TVDAC_STATE_CHG_EN does not follow a set and a clear (TV_DAC restored afterwards). WrongPlatform without the encoder.
@@ -200,9 +201,9 @@ class IntelDisplayLegacyTvEncoder final : public IModeSetEncoder {
 // On i965GM the pipe's pixel counter is unusable while the TV encoder drives it: vblank timestamps come from the scan line counter.
 [[nodiscard]] bool tv_needs_scanline_counter(Platform platform);
 
-// Load detection through the mode set: on the pipe that drives `encoder` when there is one, else on a free pipe lit with the encoder's
-// plan for the duration (switched off again). WrongState when every pipe is in use by other outputs; the plan's refusal as
-// InvalidArgument.
+// Load detection through the mode set: on the pipe that drives `encoder` when there is one, else on a free pipe (not in use by the mode
+// set and with its transcoder off) lit with the encoder's plan for the duration (switched off again). WrongState when no pipe is free;
+// the plan's refusal as InvalidArgument.
 [[nodiscard]] DisplayStatus detect_tv_connector(IntelDisplayLegacyGmchModeSet& mode_set, IntelDisplayLegacyTvEncoder& encoder,
                                                 DisplayInterrupts* interrupts, Optional<TvConnector>* connector);
 

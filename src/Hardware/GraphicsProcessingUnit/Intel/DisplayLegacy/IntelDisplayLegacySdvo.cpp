@@ -101,6 +101,16 @@ SdvoCaps sdvo_caps_from_reply(ConstByteView reply) {
   return c;
 }
 
+Optional<SdvoInterruptEvents> sdvo_interrupt_events_from_reply(ConstByteView reply) {
+  namespace l = sdvo::layout_get_interrupt_event_source_response;
+  if (reply.size() < l::kSize) [[unlikely]] return {};
+  SdvoInterruptEvents e;
+  e.outputs = static_cast<uint16_t>(byte_field_get(reply, l::kInterruptStatus));
+  e.ambient_light = byte_field_get(reply, l::kAmbientLightInterrupt) != 0;
+  e.hdmi_audio_encrypt_change = byte_field_get(reply, l::kHdmiAudioEncryptChange) != 0;
+  return e;
+}
+
 SdvoOutputKind sdvo_output_kind(uint16_t output) {
   if (output == 0 || (output & (output - 1)) != 0) [[unlikely]] return SdvoOutputKind::None;
   constexpr uint16_t kTmds = sdvo::kOutputTmds0 | sdvo::kOutputTmds1;
@@ -345,6 +355,19 @@ SdvoResult IntelDisplayLegacySdvoChip::get_caps(SdvoCaps* caps) {
 SdvoResult IntelDisplayLegacySdvoChip::get_attached_displays(uint16_t* outputs) { return query_u16(sdvo::kCmdGetAttachedDisplays, outputs); }
 SdvoResult IntelDisplayLegacySdvoChip::get_active_outputs(uint16_t* outputs) { return query_u16(sdvo::kCmdGetActiveOutputs, outputs); }
 SdvoResult IntelDisplayLegacySdvoChip::set_active_outputs(uint16_t outputs) { return command_u16(sdvo::kCmdSetActiveOutputs, outputs); }
+SdvoResult IntelDisplayLegacySdvoChip::get_hot_plug_support(uint16_t* outputs) { return query_u16(sdvo::kCmdGetHotPlugSupport, outputs); }
+SdvoResult IntelDisplayLegacySdvoChip::set_active_hot_plug(uint16_t outputs) { return command_u16(sdvo::kCmdSetActiveHotPlug, outputs); }
+SdvoResult IntelDisplayLegacySdvoChip::get_active_hot_plug(uint16_t* outputs) { return query_u16(sdvo::kCmdGetActiveHotPlug, outputs); }
+
+SdvoResult IntelDisplayLegacySdvoChip::get_interrupt_event_source(SdvoInterruptEvents* events) {
+  uint8_t reply[sdvo::layout_get_interrupt_event_source_response::kSize] = {};
+  const SdvoResult r = command(sdvo::kCmdGetInterruptEventSource, ConstByteView(), ByteView(reply));
+  if (r != SdvoResult::Ok) [[unlikely]] return r;
+  const Optional<SdvoInterruptEvents> e = sdvo_interrupt_events_from_reply(ConstByteView(reply));
+  if (!e.has_value()) [[unlikely]] return SdvoResult::BadReply;
+  *events = e.value();
+  return SdvoResult::Ok;
+}
 
 SdvoResult IntelDisplayLegacySdvoChip::get_clock_range(uint8_t opcode, uint32_t* min_khz, uint32_t* max_khz) {
   uint8_t reply[sdvo::layout_pixel_clock_range::kSize] = {};

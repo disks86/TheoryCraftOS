@@ -485,6 +485,45 @@ void test_alternate_helpers() {
   CHECK(!amd_fams2_svp_copy_addresses(1ull << 48, ArrayView<const uint32_t>(sizes, 1), ArrayView<uint32_t>(addresses, 3)));
 }
 
+void test_flip() {
+  uint8_t cmd[64];
+  for (uint8_t& b : cmd) b = 0xCC;
+  AmdFams2Flip f;
+  f.immediate = true;
+  f.otg = 3;
+  f.pipe_mask = 0x0C;
+  f.surface = 0x0000'BEEF'1234'5000ull;
+  f.surface_c = 0x0000'0001'0000'0100ull;
+  f.meta = 0x0000'FFFF'FFFF'FF00ull;
+  f.meta_c = 0x0000'0000'8000'0000ull;
+  CHECK(dmub_build_fams2_flip(ByteView(cmd, 64), f));
+  const ConstByteView c(cmd, 64);
+  CHECK(cmd[0] == 76 && cmd[1] == 6 && cmd[2] == 0 && cmd[3] == 28);
+  CHECK(cmd[4] == 1 && cmd[5] == 3 && cmd[6] == 0x0C && cmd[7] == 0);
+  CHECK(le32(c, 8) == 0x12345000 && le32(c, 12) == 0x00000100 && le32(c, 16) == 0xFFFFFF00 && le32(c, 20) == 0x80000000);
+  CHECK(le16(c, 24) == 0xBEEF && le16(c, 26) == 0x0001 && le16(c, 28) == 0xFFFF && le16(c, 30) == 0x0000);
+  bool rest_zero = true;
+  for (int i = 32; i < 64; ++i) rest_zero &= cmd[i] == 0;
+  CHECK(rest_zero);
+  f.immediate = false;
+  CHECK(dmub_build_fams2_flip(ByteView(cmd, 64), f) && cmd[4] == 0);
+  // refusals: the slot keeps what it had
+  for (uint8_t& b : cmd) b = 0xCC;
+  AmdFams2Flip bad = f;
+  bad.otg = 6;
+  CHECK(!dmub_build_fams2_flip(ByteView(cmd, 64), bad));
+  bad = f;
+  bad.pipe_mask = 0;
+  CHECK(!dmub_build_fams2_flip(ByteView(cmd, 64), bad));
+  bad.pipe_mask = 0x40;
+  CHECK(!dmub_build_fams2_flip(ByteView(cmd, 64), bad));
+  bad = f;
+  bad.meta_c = 1ull << 48;
+  CHECK(!dmub_build_fams2_flip(ByteView(cmd, 64), bad));
+  CHECK(!dmub_build_fams2_flip(ByteView(cmd, 31), f));
+  CHECK(cmd[0] == 0xCC && cmd[63] == 0xCC);
+}
+
 }  // namespace
 
 int main() {
@@ -495,6 +534,7 @@ int main() {
   test_config_and_encoding();
   test_alternate_state();
   test_alternate_helpers();
+  test_flip();
   if (g_failed != 0) {
     printf("AmdDisplayFams2Test: %d failed\n", g_failed);
     return 1;

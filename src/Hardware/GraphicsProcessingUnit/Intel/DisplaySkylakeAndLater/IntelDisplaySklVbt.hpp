@@ -58,7 +58,6 @@ inline constexpr uint8_t kBdbGeneralFeatures = 1, kBdbGeneralDefinitions = 2, kB
 inline constexpr uint16_t kDeviceTypeDisplayPort = 1u << 2, kDeviceTypeTmds = 1u << 4, kDeviceTypeMipi = 1u << 10,
                           kDeviceTypeNotHdmi = 1u << 11, kDeviceTypeInternal = 1u << 12, kDeviceTypeAnalog = 1u << 0;
 inline constexpr uint16_t kDeviceHandleLfp1 = 0x0008, kDeviceHandleLfp2 = 0x0080;
-inline constexpr uint8_t kNoPort = 0xFF;
 
 // One output of the child device table, with the platform mappings of 8.6.4 applied. Fields the BDB version does not have read as 0
 // (or as their documented default: 4 lanes, no rate cap).

@@ -1279,9 +1279,33 @@ DisplayStatus DisplayInterrupts::set_hotplug_pins(uint16_t pins) {
 
 // --- counters ---------------------------------------------------------------------------------------------------------------------
 
+void DisplayInterrupts::set_scanline_counter(uint8_t pipe, bool on) {
+  if (pipe >= pipes_ || pipe >= kMaxPipes) [[unlikely]] return;
+  const uint32_t bit = 1u << pipe;
+  if (on) __atomic_fetch_or(&scanline_pipes_, bit, __ATOMIC_RELEASE);
+  else __atomic_fetch_and(&scanline_pipes_, ~bit, __ATOMIC_RELEASE);
+}
+
+bool DisplayInterrupts::uses_scanline_counter(uint8_t pipe) const {
+  return pipe < kMaxPipes && (__atomic_load_n(&scanline_pipes_, __ATOMIC_ACQUIRE) & (1u << pipe)) != 0;
+}
+
+DisplayStatus DisplayInterrupts::scanout_line(uint8_t pipe, uint32_t htotal, uint32_t* line) const {
+  if (line == nullptr || pipe >= pipes_ || pipe >= kMaxPipes) [[unlikely]] return DisplayStatus::InvalidArgument;
+  // The pixel counter exists on the parts with the split 24-bit frame counter (Gen3, i965); G4x and later count lines in PIPEDSL.
+  const bool pixel_counter = caps_.frame_counter && !caps_.frame_counter_32bit && !uses_scanline_counter(pipe);
+  if (!pixel_counter) {
+    *line = scanline(pipe);
+    return DisplayStatus::Ok;
+  }
+  if (htotal == 0) [[unlikely]] return DisplayStatus::InvalidArgument;
+  *line = reg::kPipePixelMask.take(io_.read(reg::kPipeframepixel, pipe)) / htotal;
+  return DisplayStatus::Ok;
+}
+
 FrameCounter DisplayInterrupts::frame_counter(uint8_t pipe) const {
   FrameCounter c;
-  if (!caps_.frame_counter) {
+  if (!caps_.frame_counter || uses_scanline_counter(pipe)) {
     c.value = vblank_count(pipe);
     c.bits = 32;
     c.software = true;

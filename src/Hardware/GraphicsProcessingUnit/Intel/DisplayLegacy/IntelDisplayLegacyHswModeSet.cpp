@@ -108,8 +108,14 @@ Optional<HswPipePlan> plan_hsw_pipe(const Chip& chip, const HswPipeRequest& requ
     if (static_cast<uint64_t>(mode.clock_khz) * bpp > static_cast<uint64_t>(l.rate_khz) * l.lanes * 8) [[unlikely]] {
       return fail(PipePlanCheck::BadLink);
     }
-    const Optional<LinkMN> mn = compute_link_mn(bpp, l.lanes, mode.clock_khz, l.rate_khz);
+    Optional<LinkMN> mn = compute_link_mn(bpp, l.lanes, mode.clock_khz, l.rate_khz);
     if (!mn.has_value()) [[unlikely]] return fail(PipePlanCheck::BadLink);
+    // MST (section 12.24): the stream's M/N with TU = its time slots (1 to 63; slot 0 carries the MTP header). Not on the eDP
+    // transcoder (MST is not offered on eDP or port A).
+    if (const Optional<uint32_t> slots = encoder.dp_mst_slots(mode, request.bpc); slots.has_value()) {
+      if (slots.value() == 0 || slots.value() >= 64 || request.transcoder == kTranscoderEdp) [[unlikely]] return fail(PipePlanCheck::BadLink);
+      mn.value().tu = slots.value();
+    }
     plan.pll = HswPortPll::Lcpll;
     plan.port_clock_khz = l.rate_khz;
     plan.has_mn = true;
@@ -544,6 +550,17 @@ DisplayStatus IntelDisplayLegacyHswModeSet::switch_off_firmware(const PipeReadou
     note(first, spll_disable(io_));
   }
   return first;
+}
+
+DisplayStatus IntelDisplayLegacyHswModeSet::switch_off_firmware_pipe(uint8_t pipe, const ReadoutClocks& clocks) {
+  if (!is_ddi(io_.platform())) [[unlikely]] return DisplayStatus::WrongPlatform;
+  if (pipe >= pipe_count_) [[unlikely]] return DisplayStatus::InvalidArgument;
+  if (pipes_[pipe].in_use) [[unlikely]] return DisplayStatus::WrongState;
+  PipeReadout firmware;
+  const DisplayStatus status = read_pipe(io_, pipe, clocks, &firmware);
+  if (status != DisplayStatus::Ok) [[unlikely]] return status;
+  if (!(firmware.active || firmware.clock.source != ClockSource::None)) return DisplayStatus::Ok;
+  return switch_off_firmware(firmware);
 }
 
 DisplayStatus IntelDisplayLegacyHswModeSet::take_over(const HswPipePlan& plan, IModeSetEncoder& encoder, const ReadoutClocks& clocks,

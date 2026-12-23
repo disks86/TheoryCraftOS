@@ -16,7 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// H.264 and H.265 encode sessions on a VCN encoder (docs/Hardware/AMD/VideoCodecs.md 1.3, 8.3, 9.3, 10.5 to 10.7, 18 item 11;
+// H.264, H.265 and AV1 encode sessions on a VCN encoder (docs/Hardware/AMD/VideoCodecs.md 1.3, 8.3, 9.3, 10.5 to 10.7, 18 item 11;
 // VideoCodecs.EncodeCommands.md parts 2 and 3), written over the task builder of AmdVideoVcnEncode (U1), for AmdVideoCodecDevice.
 //
 // A session (AmdVideoVcnEncoder) owns the engine's encode work memory while it is open: the session buffer (128 KiB), the
@@ -44,6 +44,17 @@
 // - Output: on an IDR picture the parameter sets the session writes (AmdVideoH264Headers: SPS and PPS; AmdVideoHevcHeaders: VPS, SPS and
 //   PPS), then the slice NAL unit the engine wrote, whose size the feedback gives (dword 6 - dword 8, read by read_vcn_encode_feedback).
 //   The slice header is the 10.6 template.
+// - AV1 (VCN 4 and later only): the session init carries the AV1 standard (and on VCN 4.0.2 / 4.0.5 / 4.0.6 WA_flags 1, 11.1); each
+//   picture task carries the AV1 spec misc (no palette, quarter-sample vectors, CDEF off, CDF updates on, the tile count on VCN 4), on
+//   VCN 5 the tile configuration (the uniform layout with the fewest tiles, size bytes 4, the default context-update tile) and the AV1
+//   encode params (ref_frames[] naming the reference's slot, the list-0 entry, the order hint), the bitstream instructions of
+//   AmdVideoAv1Headers, and the CDF default table packet: use_cdf_default 1 (every frame is coded with primary_ref_frame
+//   PRIMARY_REF_NONE) and the address of the session's 22 528-byte CDF buffer, which holds the firmware's default table (handed over in
+//   AmdVideoVcnEncodeTarget::av1_default_cdf) and which the engine reads and writes. Each reconstructed-picture slot names its CDF frame
+//   context and CDEF context (9.3, in the DPB before VCN 5, in the slot's metadata block on VCN 5) and the context the super-block
+//   intermediate context. Key frames (every `keyframe_interval` pictures) refresh every reference slot; an inter frame refers to the frame
+//   before it through all seven references (slot 0, the one inter frames refresh). The quantiser is an AV1 qindex (1 .. 255). Output:
+//   a temporal delimiter, the sequence header on a key frame, then the frame OBU the engine wrote.
 //
 // A task whose job the ring refused, or whose feedback is unusable, fails that picture (Invalid; the next picture is an IDR); a job that
 // never finished marks the session wedged: every later picture is Invalid, and the engine takes no new session until it is enabled again.
@@ -62,6 +73,7 @@
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/RegisterMapper.hpp"
 #include "Hardware/VideoCodec/AMD/AmdVcnWorkMemory.hpp"
+#include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoAv1Headers.hpp"
 #include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoCatalog.hpp"
 #include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoEncodeSelfTest.hpp"
 #include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoH264Headers.hpp"
@@ -87,6 +99,9 @@ struct AmdVideoVcnEncodeTarget {
   bool signature = false;                  // VCN 4+: the unified IB carries the signature packet
   uint64_t job_timeout_us = AmdVideoRing::kJobTimeoutUs;
   bool* wedged = nullptr;                  // optional: set (atomically) when a job of the session never finished
+  // AV1: the firmware's default CDF table (kEncodeAv1CdfBytes), copied into the session's CDF buffer. The hardware document does not
+  // transcribe it (status file, open gaps): without it no AV1 session is made.
+  ConstByteView av1_default_cdf;
 };
 
 class AmdVideoVcnEncoder final : public IVideoEncoder {
@@ -106,8 +121,9 @@ class AmdVideoVcnEncoder final : public IVideoEncoder {
   AmdVideoVcnEncoder(const AmdVideoVcnEncoder&) = delete;
   AmdVideoVcnEncoder& operator=(const AmdVideoVcnEncoder&) = delete;
 
-  // Checks the configuration (H.264 or H.265; even sizes the session can align, H.265 at least 16 x 16; I420, NV12 or BGRA input; a
-  // frame rate), takes the work memory's lease and lays out the buffers. False: refused, nothing held.
+  // Checks the configuration (H.264, H.265, or AV1 on VCN 4+ with the default CDF table; even sizes the session can align, H.265 and
+  // AV1 at least 16 x 16; I420, NV12 or BGRA input; a frame rate), takes the work memory's lease and lays out the buffers. False:
+  // refused, nothing held.
   [[nodiscard]] bool prepare();
 
   VideoCodec codec() const override { return config_.codec; }
@@ -136,12 +152,15 @@ class AmdVideoVcnEncoder final : public IVideoEncoder {
   void close_session();
   // Writes the task in scratch_->ib (its first `dwords`) to the IB and runs it. False: refused, or the job did not finish (then wedged_).
   [[nodiscard]] bool run_task(uint32_t dwords);
-  void pack_input();
+  // The frame in yuv_ written to the input surface; false when the staging buffer could not be allocated (nothing written).
+  [[nodiscard]] bool pack_input();
   // The picture task's packets into scratch_ (False: a slice header value out of range). `since` is the picture's place since the IDR.
   [[nodiscard]] bool fill_picture(bool idr, uint32_t slot, uint32_t qp, uint32_t since);
   [[nodiscard]] bool fill_h264(bool idr, uint32_t since);
   [[nodiscard]] bool fill_hevc(bool idr, uint32_t since);
+  [[nodiscard]] bool fill_av1(bool idr, uint32_t since);
   bool hevc() const { return config_.codec == VideoCodec::Hevc; }
+  bool av1() const { return config_.codec == VideoCodec::Av1; }
   void fill_layer(encode::VcnEncLayer& layer, uint32_t qp) const;
   encode::VcnEncTaskHeader task_header();
 
@@ -151,18 +170,21 @@ class AmdVideoVcnEncoder final : public IVideoEncoder {
   encode::VcnEncStream stream_;
   encode::H264StreamParams headers_;
   encode::HevcStreamParams hevc_headers_;
+  encode::Av1StreamParams av1_headers_;
+  encode::Av1TileLayout av1_tiles_;
   EncodeSessionSize size_;
   EncodeDpbLayout dpb_;
   uint32_t input_pitch_ = 0;
   uint64_t input_chroma_ = 0;
   uint32_t bitstream_bytes_ = 0;
-  AmdVcnWorkMemory::Piece session_, dpb_piece_, metadata_, input_, bitstream_, feedback_, ib_;
+  AmdVcnWorkMemory::Piece session_, dpb_piece_, metadata_, input_, bitstream_, feedback_, ib_, cdf_;
   bool leased_ = false, open_ = false, wedged_ = false;
   VideoFrameBuffer yuv_;
   UniquePointer<Scratch> scratch_;
   ByteBuffer scratch_buffer_, out_;
   static constexpr uint32_t kParameterSetBytes =
       encode::kH264MaxParameterSetBytes > encode::kHevcMaxParameterSetBytes ? encode::kH264MaxParameterSetBytes : encode::kHevcMaxParameterSetBytes;
+  static_assert(encode::kAv1MaxStreamHeaderBytes <= kParameterSetBytes);
   uint8_t parameter_sets_[kParameterSetBytes] = {};
   uint32_t parameter_set_bytes_ = 0;
 
@@ -190,6 +212,9 @@ struct AmdVideoVcnEncodeConfig {
   IRegisterMapper* mapper = nullptr;
   uint64_t work_gpu = 0, work_physical = 0, work_bytes = 0;
   uint64_t job_timeout_us = AmdVideoRing::kJobTimeoutUs;
+  // AV1 (VCN 4+): the firmware's default CDF table, kEncodeAv1CdfBytes (see AmdVideoVcnEncodeTarget). Empty: AV1 stays on the CPU.
+  // The engine keeps a copy.
+  ConstByteView av1_default_cdf;
 };
 
 class AmdVideoVcnEncodeEngine {
@@ -211,7 +236,7 @@ class AmdVideoVcnEncodeEngine {
   uint32_t open_sessions() const { return __atomic_load_n(&open_sessions_, __ATOMIC_ACQUIRE); }
   const char* status() const { return __atomic_load_n(&status_, __ATOMIC_ACQUIRE); }
 
-  // The codecs whose self-test passed (codec_mask bits: H.264, H.265); 0 when the engine is not ready.
+  // The codecs whose self-test passed (codec_mask bits: H.264, H.265, AV1); 0 when the engine is not ready.
   uint32_t codecs() const { return __atomic_load_n(&codecs_, __ATOMIC_ACQUIRE); }
 
   // A session on the engine, or none: not ready, wedged, the work memory taken by another session, a codec that is not ready, a picture
@@ -231,7 +256,8 @@ class AmdVideoVcnEncodeEngine {
   kernel::Mutex mutex_;
   AmdVideoVcnEncodeConfig config_;
   AmdVcnWorkMemory work_;
-  CodecCap caps_h264_, caps_hevc_;
+  CodecCap caps_h264_, caps_hevc_, caps_av1_;
+  ByteBuffer av1_cdf_;           // the copy of AmdVideoVcnEncodeConfig::av1_default_cdf
   uint32_t codecs_ = 0;          // atomic
   uint32_t open_sessions_ = 0;   // atomic
   bool ready_ = false;           // atomic

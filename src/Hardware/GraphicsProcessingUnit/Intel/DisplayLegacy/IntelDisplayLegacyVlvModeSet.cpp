@@ -508,6 +508,17 @@ DisplayStatus IntelDisplayLegacyVlvModeSet::switch_off_firmware(const PipeReadou
   return first;
 }
 
+DisplayStatus IntelDisplayLegacyVlvModeSet::switch_off_firmware_pipe(uint8_t pipe, const ReadoutClocks& clocks) {
+  if (!is_vlv_or_chv(io_.platform())) [[unlikely]] return DisplayStatus::WrongPlatform;
+  if (pipe >= pipe_count_) [[unlikely]] return DisplayStatus::InvalidArgument;
+  if (pipes_[pipe].in_use) [[unlikely]] return DisplayStatus::WrongState;
+  PipeReadout firmware;
+  const DisplayStatus status = read_pipe(io_, pipe, clocks, &firmware);
+  if (status != DisplayStatus::Ok) [[unlikely]] return status;
+  if (!(firmware.active || firmware.clock.source != ClockSource::None)) return DisplayStatus::Ok;
+  return switch_off_firmware(firmware);
+}
+
 DisplayStatus IntelDisplayLegacyVlvModeSet::take_over(const VlvPipePlan& plan, IModeSetEncoder& encoder, const ReadoutClocks& clocks,
                                                       TakeoverResult* result, ArrayView<const Rgb16> gamma) {
   if (!is_vlv_or_chv(io_.platform())) [[unlikely]] return DisplayStatus::WrongPlatform;

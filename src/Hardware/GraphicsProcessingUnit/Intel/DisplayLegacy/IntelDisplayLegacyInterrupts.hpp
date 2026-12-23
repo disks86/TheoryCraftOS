@@ -215,8 +215,17 @@ class DisplayInterrupts {
   [[nodiscard]] DisplayStatus set_hotplug_pins(uint16_t pins);
   uint16_t hotplug_pins() const { return __atomic_load_n(&hotplug_pins_, __ATOMIC_ACQUIRE); }
 
-  // Section 14.5.
+  // Section 14.5. On a pipe set_scanline_counter() marked, the counted vblank interrupts (software).
   [[nodiscard]] FrameCounter frame_counter(uint8_t pipe) const;
+  // Section 12.13.4: on i965GM the pipe's pixel counter (PIPEFRAMEPIXEL 23:0, and with it the low byte of the Gen3/i965 frame counter)
+  // is unusable while the TV encoder drives the pipe; the mode set marks such a pipe (tv_needs_scanline_counter()) and clears the mark
+  // when the TV leaves it. Pipes the chip lacks are ignored.
+  void set_scanline_counter(uint8_t pipe, bool on);
+  [[nodiscard]] bool uses_scanline_counter(uint8_t pipe) const;
+  // The line `pipe` scans now, for vblank timestamps: on Gen3 and i965 (not G4x) from the pixel counter, PIPEFRAMEPIXEL 23:0 divided by
+  // the mode's `htotal`, except on a pipe marked by set_scanline_counter(); everywhere else, and on such a pipe, PIPEDSL 19:0.
+  // InvalidArgument for a pipe the chip lacks, or an htotal of 0 where the pixel counter is used.
+  [[nodiscard]] DisplayStatus scanout_line(uint8_t pipe, uint32_t htotal, uint32_t* line) const;
   // PIPEDSL: the current scan line (19:0) and, from G4x, the field (bit 31).
   [[nodiscard]] uint32_t scanline(uint8_t pipe) const;
   // PIPEDSL bit 31 (G4x and later; WrongPlatform before).
@@ -295,6 +304,7 @@ class DisplayInterrupts {
   uint32_t port_a_hotplug_ctl_ = 0;            // DIGITAL_PORT_HOTPLUG_CNTRL configuration (status bits 0)
   uint32_t pch_hotplug_ctl_ = 0;               // PCH_PORT_HOTPLUG configuration (status bits 0)
   uint16_t hotplug_pins_ = 0;
+  uint32_t scanline_pipes_ = 0;                // bit per pipe: set_scanline_counter()
   bool parked_ = false;                        // section 15.5: masks held at the package C8 values
 };
 

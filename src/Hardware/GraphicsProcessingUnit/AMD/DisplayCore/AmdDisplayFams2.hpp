@@ -248,6 +248,16 @@ struct AmdFams2DrrUpdate {
   uint8_t otg = 0;
 };
 [[nodiscard]] bool dmub_build_fams2_drr_update(ByteView command64, const AmdFams2DrrUpdate& update);
+// Sequences 6.3, at run time: the flip pass-through FAMS2_FLIP (dmub_rb_cmd_fams2_flip: dmub_fams2_flip_info {is_immediate, OTG, pipe
+// mask, dmub_flip_addr_info with the luma/chroma surface and metadata addresses split into the low 32 and high 16 bits}). False for a
+// short slot, an OTG above 5, an empty pipe mask or one with pipes above 5, or an address that does not fit 48 bits.
+inline constexpr uint8_t kDmubFams2Flip = 6;
+struct AmdFams2Flip {
+  bool immediate = false;
+  uint8_t otg = 0, pipe_mask = 0;
+  uint64_t surface = 0, surface_c = 0, meta = 0, meta_c = 0;   // GPU addresses
+};
+[[nodiscard]] bool dmub_build_fams2_flip(ByteView command64, const AmdFams2Flip& flip);
 
 // 9.5: the DML tiling of a plane and the SW_* code the ALTERNATE sub-state carries (quirk 7: linear maps to 256B_R_2D, GFX11 64KB_R_X to
 // 64KB_D_X).

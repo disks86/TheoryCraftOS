@@ -536,6 +536,29 @@ bool dmub_build_fams2_drr_update(ByteView command64, const AmdFams2DrrUpdate& u)
   return true;
 }
 
+bool dmub_build_fams2_flip(ByteView command64, const AmdFams2Flip& f) {
+  constexpr uint8_t kPipes = 0x3F;   // six pipes
+  const bool addresses_ok = ((f.surface | f.surface_c | f.meta | f.meta_c) >> 48) == 0;
+  if (command64.size() < kDmubCommandBytes || f.otg > 5 || f.pipe_mask == 0 || (f.pipe_mask & ~kPipes) != 0 || !addresses_ok) [[unlikely]]
+    return false;
+  command64.fill(0);
+  constexpr uint32_t kPayload = 28;   // dmub_fams2_flip_info
+  put32(command64, 0, dmub_command_header(kDmubCmdFwAssistedMclkSwitch, kDmubFams2Flip, kPayload));
+  command64[4] = f.immediate ? 1 : 0;
+  command64[5] = f.otg;
+  command64[6] = f.pipe_mask;
+  // dmub_flip_addr_info: the four low words, then the four high halves.
+  put32(command64, 8, uint32_t(f.surface));
+  put32(command64, 12, uint32_t(f.surface_c));
+  put32(command64, 16, uint32_t(f.meta));
+  put32(command64, 20, uint32_t(f.meta_c));
+  put16(command64, 24, uint32_t(f.surface >> 32));
+  put16(command64, 26, uint32_t(f.surface_c >> 32));
+  put16(command64, 28, uint32_t(f.meta >> 32));
+  put16(command64, 30, uint32_t(f.meta_c >> 32));
+  return true;
+}
+
 // ---------------------------------------------------------------------------------------------------------------- 9.5
 
 uint8_t amd_fams2_swizzle_code(AmdFams2DmlTiling tiling) {

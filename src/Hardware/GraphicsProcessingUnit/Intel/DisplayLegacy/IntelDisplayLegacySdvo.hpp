@@ -125,6 +125,15 @@ struct SdvoCaps {
 };
 [[nodiscard]] SdvoCaps sdvo_caps_from_reply(ConstByteView reply);
 
+// GET_INTERRUPT_EVENT_SOURCE (intel_sdvo_get_interrupt_event_source_response, DisplayLegacy.Sdvo.md section 7).
+struct SdvoInterruptEvents {
+  uint16_t outputs = 0;              // interrupt_status: the SDVO_OUTPUT_* outputs whose attach state changed
+  bool ambient_light = false;
+  bool hdmi_audio_encrypt_change = false;
+};
+// Empty for a reply shorter than the layout's 3 bytes.
+[[nodiscard]] Optional<SdvoInterruptEvents> sdvo_interrupt_events_from_reply(ConstByteView reply);
+
 // The kind of an SDVO_OUTPUT_* bit.
 enum class SdvoOutputKind : uint8_t { None, Tmds, Rgb, Tv, Lvds };
 [[nodiscard]] SdvoOutputKind sdvo_output_kind(uint16_t output);
@@ -199,6 +208,12 @@ class IntelDisplayLegacySdvoChip {
   [[nodiscard]] SdvoResult get_attached_displays(uint16_t* outputs);
   [[nodiscard]] SdvoResult get_active_outputs(uint16_t* outputs);
   [[nodiscard]] SdvoResult set_active_outputs(uint16_t outputs);
+  // Hotplug (Tables.md table 4, opcodes 0x0C to 0x0F): the outputs whose attach changes the chip can signal on the SDVO interrupt
+  // line, the outputs set to signal them (two bytes of SDVO_OUTPUT_* flags each way), and the event source of the last interrupt.
+  [[nodiscard]] SdvoResult get_hot_plug_support(uint16_t* outputs);
+  [[nodiscard]] SdvoResult set_active_hot_plug(uint16_t outputs);
+  [[nodiscard]] SdvoResult get_active_hot_plug(uint16_t* outputs);
+  [[nodiscard]] SdvoResult get_interrupt_event_source(SdvoInterruptEvents* events);
   // The input (or output) pixel clock range in kHz.
   [[nodiscard]] SdvoResult get_input_pixel_clock_range(uint32_t* min_khz, uint32_t* max_khz);
   [[nodiscard]] SdvoResult get_output_pixel_clock_range(uint32_t* min_khz, uint32_t* max_khz);

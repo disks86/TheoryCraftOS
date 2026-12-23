@@ -23,6 +23,7 @@
 #pragma once
 #include <stdint.h>
 #include <atomic>
+#include <functional>
 #include <vector>
 #include "Hardware/GraphicsProcessingUnit/AMD/DisplayCore/AmdDisplayRegisterMap.hpp"
 #include "RegisterModel.hpp"
@@ -104,6 +105,9 @@ class FakeAmdDisplayDmub {
   std::vector<uint32_t> inbox0_words;
   uint8_t* mailbox = nullptr;    // the CPU view of the mailbox window, once known (to write replies)
   uint32_t reply_marker = 0;     // non-zero: written into byte 60..63 of every consumed command (the firmware's reply)
+  // Called with each consumed 64-byte command in the mailbox (once known), in order, before the read pointer moves: a test plays the
+  // firmware's answer there (the reply fields of the slot, outbox1 notifications).
+  std::function<void(uint8_t* slot)> on_command;
 
   FakeAmdDisplayDmub(RegisterModel& mmio, hardware::amd_display::AmdDisplayRegisterMap& map) : mmio_(mmio), map_(map) {}
 
@@ -151,6 +155,9 @@ class FakeAmdDisplayDmub {
         return;
       }
       if (!consume) return;
+      if (mailbox != nullptr && on_command) {
+        for (uint32_t at = uint32_t(mmio_.peek(rptr)) & 8191; at != (uint32_t(value) & 8191); at = (at + 64) & 8191) on_command(mailbox + at);
+      }
       if (mailbox != nullptr && reply_marker != 0) {
         const uint32_t last = uint32_t((value + 8192 - 64) & 8191);
         for (int i = 0; i < 4; ++i) mailbox[last + 60 + i] = uint8_t(reply_marker >> (8 * i));

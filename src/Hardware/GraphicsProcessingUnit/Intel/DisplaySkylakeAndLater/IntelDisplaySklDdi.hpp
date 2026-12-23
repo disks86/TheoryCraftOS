@@ -67,7 +67,8 @@ struct DdiPortConfig {
 // 0x200 x (index - 3), A/B taking index 7/8). 0xFFFFFFFF for a port without one.
 [[nodiscard]] uint32_t port_buf_ctl1_offset(uint8_t version, uint8_t port);
 
-enum class DdiMode : uint8_t { Hdmi = 0, Dvi = 1, DpSst = 2, DpMst = 3, Dp128b132b = 4 };
+// TRANS_DDI_FUNC_CTL [26:24]; Reserved is what the take-over reports for a code the field does not define (never written).
+enum class DdiMode : uint8_t { Hdmi = 0, Dvi = 1, DpSst = 2, DpMst = 3, Dp128b132b = 4, Reserved = 0xFF };
 struct TransDdiConfig {
   uint8_t transcoder = kTranscoderA;
   uint8_t port = kPortA;

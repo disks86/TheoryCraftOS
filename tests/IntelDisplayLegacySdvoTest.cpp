@@ -342,6 +342,48 @@ static void test_queries() {
   CHECK(chip.preferred_input_timing(request, &p) == SdvoResult::Pending);
 }
 
+// Hotplug commands (Tables.md table 4, opcodes 0x0C to 0x0F) and the interrupt event source reply (Sdvo.md section 7).
+static void test_hotplug_commands() {
+  FakeDriverTime time;
+  FakeSdvoChip fake(0x70);
+  IntelDisplayLegacySdvoChip chip(fake, time, sdvo::kAddressPortB);
+  fake.hotplug_support = static_cast<uint16_t>(sdvo::kOutputTmds0 | sdvo::kOutputTmds1);
+  uint16_t outputs = 0;
+  CHECK(chip.get_hot_plug_support(&outputs) == SdvoResult::Ok && outputs == (sdvo::kOutputTmds0 | sdvo::kOutputTmds1));
+  CHECK(chip.set_active_hot_plug(sdvo::kOutputTmds1) == SdvoResult::Ok && fake.hotplug_active == sdvo::kOutputTmds1);
+  CHECK(fake.log.back().opcode == sdvo::kCmdSetActiveHotPlug && fake.log.back().args.size() == 2 && fake.log.back().args[0] == 0x00 &&
+        fake.log.back().args[1] == static_cast<uint8_t>(sdvo::kOutputTmds1 >> 8));
+  CHECK(chip.get_active_hot_plug(&outputs) == SdvoResult::Ok && outputs == sdvo::kOutputTmds1);
+  fake.interrupt_outputs = sdvo::kOutputTmds0;
+  fake.interrupt_flags = 2;
+  SdvoInterruptEvents events;
+  CHECK(chip.get_interrupt_event_source(&events) == SdvoResult::Ok && events.outputs == sdvo::kOutputTmds0 && !events.ambient_light &&
+        events.hdmi_audio_encrypt_change);
+  // A chip that does not know the command: NotSupported, nothing changed.
+  fake.unsupported.insert(static_cast<uint8_t>(sdvo::kCmdGetHotPlugSupport));
+  outputs = 0x1234;
+  CHECK(chip.get_hot_plug_support(&outputs) == SdvoResult::NotSupported && outputs == 0x1234);
+  fake.forced_status[sdvo::kCmdGetInterruptEventSource] = 2;
+  SdvoInterruptEvents untouched;
+  untouched.outputs = 0x55;
+  CHECK(chip.get_interrupt_event_source(&untouched) == SdvoResult::NotSupported && untouched.outputs == 0x55);
+  // The reply decoder: every truncation refused, every single-bit flip lands in exactly one field.
+  const uint8_t reply[3] = {0x01, 0x40, 0x01};
+  for (uint32_t n = 0; n < 3; ++n) CHECK(!sdvo_interrupt_events_from_reply(ConstByteView(reply).first(n)).has_value());
+  const Optional<SdvoInterruptEvents> base = sdvo_interrupt_events_from_reply(ConstByteView(reply));
+  CHECK(base.has_value() && base->outputs == 0x4001 && base->ambient_light && !base->hdmi_audio_encrypt_change);
+  for (uint32_t bit = 0; bit < 24; ++bit) {
+    uint8_t flipped[3] = {reply[0], reply[1], reply[2]};
+    flipped[bit / 8] = static_cast<uint8_t>(flipped[bit / 8] ^ (1u << (bit % 8)));
+    const Optional<SdvoInterruptEvents> e = sdvo_interrupt_events_from_reply(ConstByteView(flipped));
+    CHECK(e.has_value());
+    if (!e) continue;
+    const uint32_t changed = (e->outputs != base->outputs) + (e->ambient_light != base->ambient_light) +
+                             (e->hdmi_audio_encrypt_change != base->hdmi_audio_encrypt_change);
+    CHECK(changed == (bit < 18 ? 1u : 0u));   // bits 7:2 of byte 2 are padding
+  }
+}
+
 static void test_hbuf() {
   FakeDriverTime time;
   FakeSdvoChip fake;
@@ -855,6 +897,7 @@ int main() {
   test_dtd();
   test_protocol();
   test_queries();
+  test_hotplug_commands();
   test_hbuf();
   test_ddc();
   test_port_values();

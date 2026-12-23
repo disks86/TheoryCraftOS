@@ -19,6 +19,7 @@
 #include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoVcnSession.hpp"
 #include "Hardware/VideoCodec/AMD/VideoCodecs/AmdVideoDecodeBridge.hpp"
 #include "Hardware/VideoCodec/ColorConvert.hpp"
+#include "Hardware/VideoCodec/Software/Av1.hpp"
 #include "Hardware/VideoCodec/Software/H264.hpp"
 #include "Hardware/VideoCodec/Software/H265.hpp"
 
@@ -29,12 +30,23 @@ using namespace encode;
 namespace {
 
 constexpr uint32_t kMaxQuantiser = 51;
+constexpr uint32_t kAv1MaxQuantiser = 255;     // AV1 rate control works in qindex (0 .. 255)
+constexpr uint32_t kAv1PQuantiserStep = 8;     // AV1 inter frames: this much coarser than key frames
 
 // quality 1 .. 100 -> QP 51 .. 15 (the VCE sessions' mapping).
 uint32_t quantiser_for(uint32_t quality) {
   const uint32_t q = quality < 1 ? 1 : (quality > 100 ? 100 : quality);
   return 51 - q * 36 / 100;
 }
+
+// AV1: quality 1 .. 100 -> qindex 250 .. 4 (qindex 0 would be lossless, which the firmware is not asked for).
+uint32_t av1_quantiser_for(uint32_t quality) {
+  const uint32_t q = quality < 1 ? 1 : (quality > 100 ? 100 : quality);
+  return 4 + (100 - q) * 246 / 99;
+}
+
+// VCN 4.0.2, 4.0.5 and 4.0.6 take session-init WA_flags 1 for AV1 (11.1).
+bool av1_workaround(IpVersion vcn) { return vcn.major == 4 && vcn.minor == 0 && (vcn.revision == 2 || vcn.revision == 5 || vcn.revision == 6); }
 
 }  // namespace
 
@@ -43,6 +55,8 @@ struct AmdVideoVcnEncoder::Scratch {
   VcnEncPicture picture;
   VcnEncH264 h264;
   VcnEncHevc hevc;
+  VcnEncAv1 av1;
+  uint32_t av1_instructions[kAv1MaxInstructionDwords];
   VcnEncCtx context;
   VcnEncCtxOverride context_override;
   VcnEncLayer layer[1];
@@ -63,8 +77,8 @@ AmdVideoVcnEncoder::~AmdVideoVcnEncoder() {
 
 bool AmdVideoVcnEncoder::prepare() {
   if (leased_) [[unlikely]] return false;
-  if ((config_.codec != VideoCodec::H264 && config_.codec != VideoCodec::Hevc) || !target_.ring || !target_.time || !target_.memory ||
-      !target_.memory->configured()) {
+  if ((config_.codec != VideoCodec::H264 && config_.codec != VideoCodec::Hevc && config_.codec != VideoCodec::Av1) || !target_.ring ||
+      !target_.time || !target_.memory || !target_.memory->configured()) {
     return false;
   }
   if (target_.ring->flavor() != RingFlavor::VcnEncode || target_.interface_version == 0) [[unlikely]] return false;
@@ -73,10 +87,27 @@ bool AmdVideoVcnEncoder::prepare() {
   if (config_.fps_numerator == 0 || config_.fps_denominator == 0) return false;
   VcnEncodeGeneration generation;
   if (!vcn_encode_generation(vcn_model(target_.vcn), &generation)) [[unlikely]] return false;
-  const EncodeCodec codec = hevc() ? EncodeCodec::Hevc : EncodeCodec::H264;
+  const bool five = generation >= VcnEncodeGeneration::Vcn5;
+  if (av1()) {
+    // AV1 encoding starts with VCN 4 and needs the firmware's default CDF table.
+    if (generation < VcnEncodeGeneration::Vcn4 || target_.av1_default_cdf.size() != kEncodeAv1CdfBytes) return false;
+    if (config_.width < 16 || config_.height < 16) return false;
+  }
+  const EncodeCodec codec = av1() ? EncodeCodec::Av1 : (hevc() ? EncodeCodec::Hevc : EncodeCodec::H264);
   if (!encode_session_size(EncodeEngine::Vcn, codec, target_.vcn, config_.width, config_.height, &size_)) return false;
 
-  if (hevc()) {
+  if (av1()) {
+    av1_headers_.width = config_.width;
+    av1_headers_.height = config_.height;
+    av1_headers_.coded_width = size_.width;
+    av1_headers_.coded_height = size_.height;
+    av1_headers_.level_idx = av1_level(size_.width, size_.height, config_.fps_numerator, config_.fps_denominator);
+    av1_headers_.enable_cdef = false;
+    if (!av1_tile_layout(size_.width, size_.height, &av1_tiles_)) [[unlikely]] return false;
+    // The VCN 5 tile configuration packet holds at most two tile columns and sixteen rows.
+    if (five && (av1_tiles_.cols > kRencodeAv1TileConfigMaxNumCols || av1_tiles_.rows > kRencodeAv1TileConfigMaxNumRows)) return false;
+    if (!write_av1_stream_headers(av1_headers_, true, ByteView(parameter_sets_), &parameter_set_bytes_)) [[unlikely]] return false;
+  } else if (hevc()) {
     hevc_headers_.width = config_.width;
     hevc_headers_.height = config_.height;
     hevc_headers_.aligned_width = size_.width;
@@ -105,11 +136,16 @@ bool AmdVideoVcnEncoder::prepare() {
   if (!encode_dpb_layout(dpb, &dpb_)) return false;
 
   stream_.context.generation = generation;
-  stream_.context.standard = hevc() ? kRencodeEncodeStandardHevc : kRencodeEncodeStandardH264;
+  stream_.context.standard = av1() ? kRencodeEncodeStandardAv1 : (hevc() ? kRencodeEncodeStandardHevc : kRencodeEncodeStandardH264);
   stream_.rc_form = VcnRcPerPicForm::Legacy;
   stream_.signature = target_.signature;
-  qp_i_ = quantiser_for(config_.quality);
-  qp_p_ = qp_i_ + kPQuantiserStep < kMaxQuantiser ? qp_i_ + kPQuantiserStep : kMaxQuantiser;
+  if (av1()) {
+    qp_i_ = av1_quantiser_for(config_.quality);
+    qp_p_ = qp_i_ + kAv1PQuantiserStep < kAv1MaxQuantiser ? qp_i_ + kAv1PQuantiserStep : kAv1MaxQuantiser;
+  } else {
+    qp_i_ = quantiser_for(config_.quality);
+    qp_p_ = qp_i_ + kPQuantiserStep < kMaxQuantiser ? qp_i_ + kPQuantiserStep : kMaxQuantiser;
+  }
 
   // 9.3: the input picture as NV12 with the pitch aligned to 256 bytes and the aligned height; chroma after the luma plane.
   input_pitch_ = static_cast<uint32_t>(align_up(size_.width, kEncodeBufferAlignment));
@@ -130,7 +166,8 @@ bool AmdVideoVcnEncoder::prepare() {
             memory.allocate(input_bytes, page, &input_) && memory.allocate(bitstream_bytes_, page, &bitstream_) &&
             memory.allocate(kFeedbackBytes, page, &feedback_) && memory.allocate(uint64_t{kIbDwords} * 4, page, &ib_);
   if (ok && dpb_.metadata_bytes != 0) ok = memory.allocate(dpb_.metadata_bytes, page, &metadata_);
-  const AmdVcnWorkMemory::Piece* const pieces[] = {&session_, &dpb_piece_, &input_, &bitstream_, &feedback_, &ib_, &metadata_};
+  if (ok && av1()) ok = memory.allocate(kEncodeAv1CdfBytes, page, &cdf_);
+  const AmdVcnWorkMemory::Piece* const pieces[] = {&session_, &dpb_piece_, &input_, &bitstream_, &feedback_, &ib_, &metadata_, &cdf_};
   for (const AmdVcnWorkMemory::Piece* piece : pieces) ok = ok && (piece->gpu_address >> 48) == 0;
   if (!ok) [[unlikely]] {
     memory.reset();
@@ -142,6 +179,8 @@ bool AmdVideoVcnEncoder::prepare() {
   for (const AmdVcnWorkMemory::Piece* piece : pieces) {
     if (piece->valid()) mmio_fill(piece->cpu, 0, piece->bytes, 0);
   }
+  // AV1: the CDF buffer starts as the firmware's default table (the engine reads it whenever use_cdf_default is set).
+  if (av1()) mmio_write_bytes(cdf_.cpu, 0, target_.av1_default_cdf);
   return true;
 }
 
@@ -156,17 +195,18 @@ VcnEncTaskHeader AmdVideoVcnEncoder::task_header() {
 
 void AmdVideoVcnEncoder::fill_layer(VcnEncLayer& layer, uint32_t qp) const {
   layer = VcnEncLayer();
-  // Rate control NONE: the frame rate, no bit rates; the quantisers come with the per-picture packet.
+  // Rate control NONE: the frame rate, no bit rates; the quantisers come with the per-picture packet (AV1: in qindex).
+  const uint32_t max_qp = av1() ? kAv1MaxQuantiser : kMaxQuantiser;
   layer.rc_layer_init.frame_rate_num = config_.fps_numerator;
   layer.rc_layer_init.frame_rate_den = config_.fps_denominator;
   VcnEncRcPerPic& pic = layer.rc_per_pic;
   pic.qp_obs = qp;   // VCN 1-4: the quantiser of the picture this packet goes with
   pic.min_qp_app_obs = 0;
-  pic.max_qp_app_obs = kMaxQuantiser;
+  pic.max_qp_app_obs = max_qp;
   pic.qp_i = qp_i_;  // VCN 5: the quantisers of every picture type
   pic.qp_p = qp_p_;
   pic.qp_b = qp_p_;
-  pic.max_qp_i = pic.max_qp_p = pic.max_qp_b = kMaxQuantiser;
+  pic.max_qp_i = pic.max_qp_p = pic.max_qp_b = max_qp;
 }
 
 bool AmdVideoVcnEncoder::run_task(uint32_t dwords) {
@@ -199,6 +239,7 @@ bool AmdVideoVcnEncoder::open_session() {
   begin.session_init.padding_width = size_.width - config_.width;
   begin.session_init.padding_height = size_.height - config_.height;
   begin.session_init.pre_encode_mode = kRencodePreencodeModeNone;
+  begin.session_init.wa_flags = av1() && av1_workaround(target_.vcn) ? 1 : 0;
   begin.layer_control.max_num_temporal_layers = 1;
   begin.layer_control.num_temporal_layers = 1;
   begin.rc_session_init.rate_control_method = kRencodeRateControlMethodNone;
@@ -222,13 +263,13 @@ void AmdVideoVcnEncoder::close_session() {
   (void)run_task(static_cast<uint32_t>(w.position()));
 }
 
-void AmdVideoVcnEncoder::pack_input() {
+bool AmdVideoVcnEncoder::pack_input() {
   // Limited range, as the stream says nothing of its range (decoders take video as limited); the padding repeats the last row and
   // column so that the engine codes no edge.
   const uint32_t width = config_.width, height = config_.height;
   const uint64_t bytes = input_chroma_ + uint64_t{input_pitch_} * (size_.height / 2);
   scratch_buffer_.clear();
-  if (!scratch_buffer_.put_zeros(bytes)) [[unlikely]] return;
+  if (!scratch_buffer_.put_zeros(bytes)) [[unlikely]] return false;
   ByteView out = scratch_buffer_.writable_view();
   const ConstByteView y = yuv_.plane(0), u = yuv_.plane(1), v = yuv_.plane(2);
   for (uint32_t row = 0; row < size_.height; ++row) {
@@ -251,6 +292,7 @@ void AmdVideoVcnEncoder::pack_input() {
     }
   }
   mmio_write_bytes(input_.cpu, 0, ConstByteView(out));
+  return true;
 }
 
 bool AmdVideoVcnEncoder::fill_h264(bool idr, uint32_t since) {
@@ -332,6 +374,63 @@ bool AmdVideoVcnEncoder::fill_hevc(bool idr, uint32_t since) {
   return hevc_slice_header(slice, &scratch_->picture.slice_header);
 }
 
+bool AmdVideoVcnEncoder::fill_av1(bool idr, uint32_t since) {
+  VcnEncAv1& a = scratch_->av1;
+  a = VcnEncAv1();
+  const bool five = stream_.context.generation >= VcnEncodeGeneration::Vcn5;
+  a.spec_misc.palette_mode_enable = 0;
+  a.spec_misc.mv_precision = kRencodeAv1MvPrecisionDisallowHighPrecision;   // quarter-sample vectors (allow_high_precision_mv 0)
+  a.spec_misc.cdef_mode = kRencodeAv1CdefModeDisable;                        // (the sequence header has enable_cdef 0)
+  a.spec_misc.disable_cdf_update = 0;
+  a.spec_misc.disable_frame_end_update_cdf = 1;   // no frame loads them: every frame starts from the default CDFs
+  a.spec_misc.num_of_tiles = av1_tiles_.count();  // (VCN 4: the firmware writes tile_info)
+  a.spec_misc.disallow_skip_mode = 1;              // (VCN 5) single-reference frames: skip_mode_present is never coded
+  if (five) {
+    // The uniform layout the instructions' tile_info() describes: every column but the last col_width_sb superblocks wide, and so on.
+    VcnEncTileConfigAv1& t = a.tile_config;
+    t.num_tile_cols = av1_tiles_.cols;
+    t.num_tile_rows = av1_tiles_.rows;
+    for (uint32_t i = 0; i < av1_tiles_.cols; ++i) {
+      const uint32_t start = i * av1_tiles_.col_width_sb;
+      t.tile_widths[i] = i + 1 < av1_tiles_.cols ? av1_tiles_.col_width_sb : av1_tiles_.sb_cols - start;
+    }
+    for (uint32_t i = 0; i < av1_tiles_.rows; ++i) {
+      const uint32_t start = i * av1_tiles_.row_height_sb;
+      t.tile_height[i] = i + 1 < av1_tiles_.rows ? av1_tiles_.row_height_sb : av1_tiles_.sb_rows - start;
+    }
+    t.num_tile_groups = 1;
+    t.tile_groups_start[0] = 0;
+    t.tile_groups_end[0] = av1_tiles_.count() - 1;
+    t.context_update_tile_id_mode = kRencodeAv1ContextUpdateTileIdModeDefault;
+    t.context_update_tile_id = 0;
+    t.tile_size_bytes_minus_1 = 3;
+    // The references: all seven name the reference's slot; list 0's entry is LAST (index 0).
+    for (uint32_t& ref : a.params.ref_frames) ref = idr ? kNoReference : reference_.slot;
+    a.params.lsm_reference_frame_index_0 = idr ? kNoReference : 0;
+    a.params.lsm_reference_frame_index_1 = kNoReference;
+    a.params.cur_order_hint = since & ((1u << kAv1OrderHintBits) - 1);
+  }
+  a.cdf.use_cdf_default = 1;   // primary_ref_frame is PRIMARY_REF_NONE on every frame
+  a.cdf.cdf_address = cdf_.gpu_address;
+
+  Av1FrameParams f;
+  f.generation = five ? VcnEncodeGeneration::Vcn5 : VcnEncodeGeneration::Vcn4;
+  f.key = idr;
+  f.order_hint = since;
+  f.refresh_frame_flags = 0x01;   // inter frames refresh slot 0, which the next frame refers to
+  for (uint8_t& idx : f.ref_frame_idx) idx = 0;
+  f.disable_cdf_update = a.spec_misc.disable_cdf_update != 0;
+  f.disable_frame_end_update_cdf = a.spec_misc.disable_frame_end_update_cdf != 0;
+  f.frame_obu = true;
+  f.tiles = av1_tiles_;
+  f.tile_size_bytes_minus_1 = 3;
+  uint32_t dwords = 0;
+  if (!av1_frame_instructions(av1_headers_, f, ArrayView<uint32_t>(scratch_->av1_instructions), &dwords)) [[unlikely]] return false;
+  a.instructions.instructions = ArrayView<const uint32_t>(scratch_->av1_instructions).first(dwords);
+  scratch_->picture.av1 = &a;
+  return true;
+}
+
 bool AmdVideoVcnEncoder::fill_picture(bool idr, uint32_t slot, uint32_t qp, uint32_t since) {
   Scratch& s = *scratch_;
   const VcnEncodeGeneration gen = stream_.context.generation;
@@ -348,7 +447,8 @@ bool AmdVideoVcnEncoder::fill_picture(bool idr, uint32_t slot, uint32_t qp, uint
   p.num_temporal_layers = 1;
   p.temporal_layer_index = 0;
   p.quality = VcnEncQualityParams();   // no VBAQ, no scene-change detection, no two-pass search-centre map
-  if (!(hevc() ? fill_hevc(idr, since) : fill_h264(idr, since))) [[unlikely]] return false;
+  const bool codec_filled = av1() ? fill_av1(idr, since) : (hevc() ? fill_hevc(idr, since) : fill_h264(idr, since));
+  if (!codec_filled) [[unlikely]] return false;
 
   p.params.pic_type = idr ? kRencodePictureTypeI : kRencodePictureTypeP;
   p.params.allowed_max_bitstream_size = bitstream_bytes_;
@@ -381,9 +481,13 @@ bool AmdVideoVcnEncoder::fill_picture(bool idr, uint32_t slot, uint32_t qp, uint
     c.reconstructed_pictures_frame_context_buffer_offset[i] = static_cast<uint32_t>(pic.metadata);
     c.reconstructed_pictures_h264_colloc_buffer_offset[i] = dpb_.has_colocated ? static_cast<uint32_t>(pic.colocated) : kRencodeInvalidColocOffset;
     c.reconstructed_pictures_encode_metadata_offset[i] = 0;   // the 1024 bytes at the start of the picture's metadata block
+    // AV1: the picture's CDF frame context and CDEF context (9.3: in the DPB before VCN 5, relative to the metadata block on VCN 5).
+    c.reconstructed_pictures_av1_av1_cdf_frame_context_offset[i] = av1() ? static_cast<uint32_t>(pic.av1_cdf) : 0;
+    c.reconstructed_pictures_av1_av1_cdef_algorithm_context_offset[i] = av1() ? static_cast<uint32_t>(pic.av1_cdef) : 0;
     o.reconstructed_pictures_luma_offset[i] = static_cast<uint32_t>(pic.luma);
     o.reconstructed_pictures_chroma_offset[i] = static_cast<uint32_t>(pic.chroma);
   }
+  c.av1_av1_sdb_intermediate_context_offset = av1() && dpb_.has_sdb ? static_cast<uint32_t>(dpb_.sdb) : 0;
   p.context = &c;
   if (five) {
     c.metadata_address = metadata_.gpu_address;
@@ -444,7 +548,10 @@ SubmitResult AmdVideoVcnEncoder::submit(const VideoFrame& frame) {
   const uint32_t qp = idr ? qp_i_ : qp_p_;
   const bool rc_change = stream_.context.generation < VcnEncodeGeneration::Vcn5 && qp != sent_qp_;
 
-  pack_input();
+  if (!pack_input()) [[unlikely]] {
+    ++stats_.errors;
+    return SubmitResult::Invalid;
+  }
   mmio_fill(feedback_.cpu, 0, kFeedbackBytes, 0);
   DwordWriter w{ArrayView<uint32_t>(scratch_->ib)};
   const bool built = fill_picture(idr, slot, qp, since) && vcn_encode_picture_task(w, stream_, scratch_->picture) == EncodeStatus::Ok;
@@ -470,7 +577,15 @@ SubmitResult AmdVideoVcnEncoder::submit(const VideoFrame& frame) {
     return SubmitResult::Invalid;
   }
   out_.clear();
-  const uint64_t headers = idr ? parameter_set_bytes_ : 0;
+  // H.264 / H.265: the parameter sets before an IDR picture's slice. AV1: a temporal delimiter before every frame, the sequence header
+  // before a key frame.
+  uint32_t header_bytes = idr ? parameter_set_bytes_ : 0;
+  if (av1() && !write_av1_stream_headers(av1_headers_, idr, ByteView(parameter_sets_), &header_bytes)) [[unlikely]] {
+    force_idr_ = true;
+    ++stats_.errors;
+    return SubmitResult::Invalid;
+  }
+  const uint64_t headers = header_bytes;
   if (!out_.append(ConstByteView(parameter_sets_).first(headers)) || !out_.put_zeros(feedback.bitstream_bytes)) [[unlikely]] {
     force_idr_ = true;
     ++stats_.errors;
@@ -532,7 +647,7 @@ class AmdVideoVcnEncodeEngine::Session final : public IVideoEncoder {
 };
 
 AmdVideoVcnEncodeEngine::AmdVideoVcnEncodeEngine(allocators::IAllocator& allocator, driver::ITimeSource& time)
-    : allocator_(allocator), time_(time) {}
+    : allocator_(allocator), time_(time), av1_cdf_(allocator) {}
 
 AmdVideoVcnEncodeEngine::~AmdVideoVcnEncodeEngine() { disable(); }
 
@@ -540,11 +655,20 @@ namespace {
 
 uint32_t codec_bit(VideoCodec codec) { return codec_mask(codec); }
 
-const char* ready_status(uint32_t codecs) {
-  const uint32_t h264 = codec_bit(VideoCodec::H264), hevc = codec_bit(VideoCodec::Hevc);
-  if (codecs == (h264 | hevc)) return "H.264 and H.265 encode on the engine (self-tests passed)";
+// `codecs`: what passed; `av1_table`: the engine's capability table lists AV1 encode; `av1_cdf`: the default CDF table was handed over.
+const char* ready_status(uint32_t codecs, bool av1_table, bool av1_cdf) {
+  const uint32_t h264 = codec_bit(VideoCodec::H264), hevc = codec_bit(VideoCodec::Hevc), av1 = codec_bit(VideoCodec::Av1);
+  if (codecs == (h264 | hevc | av1)) return "H.264, H.265 and AV1 encode on the engine (self-tests passed)";
+  if (codecs == (h264 | hevc)) {
+    if (av1_table && !av1_cdf) return "H.264 and H.265 encode on the engine (self-tests passed; AV1 on the CPU: no default CDF table)";
+    if (av1_table) return "H.264 and H.265 encode on the engine (self-tests passed; the AV1 self-test failed)";
+    return "H.264 and H.265 encode on the engine (self-tests passed)";
+  }
   if (codecs == h264) return "H.264 encode on the engine (self-test passed; no H.265 encode)";
-  return "H.265 encode on the engine (self-test passed; H.264 on the CPU)";
+  if (codecs == hevc) return "H.265 encode on the engine (self-test passed; H.264 on the CPU)";
+  if (codecs == av1) return "AV1 encode on the engine (self-test passed; H.264 and H.265 on the CPU)";
+  if ((codecs & av1) != 0) return "AV1 and one of H.264 / H.265 encode on the engine (self-tests passed)";
+  return "encode on the engine (self-tests passed)";
 }
 
 }  // namespace
@@ -557,6 +681,8 @@ void AmdVideoVcnEncodeEngine::tear_down() {
   work_ = AmdVcnWorkMemory();
   caps_h264_ = CodecCap();
   caps_hevc_ = CodecCap();
+  caps_av1_ = CodecCap();
+  av1_cdf_.clear();
   config_ = AmdVideoVcnEncodeConfig();
 }
 
@@ -577,6 +703,7 @@ AmdVideoVcnEncodeTarget AmdVideoVcnEncodeEngine::target() {
   t.signature = config_.signature;
   t.job_timeout_us = config_.job_timeout_us;
   t.wedged = &wedged_;
+  t.av1_default_cdf = av1_cdf_.view();
   return t;
 }
 
@@ -585,15 +712,34 @@ namespace {
 // The CPU decoder of a self-test, by codec.
 class SelfTestDecoder {
  public:
-  SelfTestDecoder(allocators::IAllocator& allocator, VideoCodec codec) : codec_(codec), h264_(allocator), hevc_(allocator) {}
-  bool decode(ConstByteView data, int64_t pts) { return codec_ == VideoCodec::Hevc ? hevc_.decode(data, pts) : h264_.decode(data, pts); }
-  bool receive(VideoFrame* out) { return codec_ == VideoCodec::Hevc ? hevc_.receive(out) : h264_.receive(out); }
-  void flush() { codec_ == VideoCodec::Hevc ? hevc_.flush() : h264_.flush(); }
+  SelfTestDecoder(allocators::IAllocator& allocator, VideoCodec codec) : codec_(codec), h264_(allocator), hevc_(allocator), av1_(allocator) {}
+  bool decode(ConstByteView data, int64_t pts) {
+    switch (codec_) {
+      case VideoCodec::Hevc: return hevc_.decode(data, pts);
+      case VideoCodec::Av1: return av1_.decode(data, pts);
+      default: return h264_.decode(data, pts);
+    }
+  }
+  bool receive(VideoFrame* out) {
+    switch (codec_) {
+      case VideoCodec::Hevc: return hevc_.receive(out);
+      case VideoCodec::Av1: return av1_.receive(out);
+      default: return h264_.receive(out);
+    }
+  }
+  void flush() {
+    switch (codec_) {
+      case VideoCodec::Hevc: hevc_.flush(); break;
+      case VideoCodec::Av1: av1_.flush(); break;
+      default: h264_.flush(); break;
+    }
+  }
 
  private:
   VideoCodec codec_;
   H264Decoder h264_;
   H265Decoder hevc_;
+  Av1Decoder av1_;
 };
 
 }  // namespace
@@ -652,7 +798,10 @@ EncodeEnable AmdVideoVcnEncodeEngine::enable(const AmdVideoVcnEncodeConfig& conf
     return EncodeEnable::BadConfig;
   }
   const bool table_h264 = caps.encode[CapsCodec::Avc].valid, table_hevc = caps.encode[CapsCodec::Hevc].valid;
-  if (!table_h264 && !table_hevc) {
+  // AV1 needs VCN 4 or later (the table says so) and the firmware's default CDF table, which the configuration must carry.
+  const bool table_av1 = caps.encode[CapsCodec::Av1].valid && generation >= VcnEncodeGeneration::Vcn4;
+  const bool av1_cdf = config.av1_default_cdf.size() == kEncodeAv1CdfBytes;
+  if (!table_h264 && !table_hevc && !(table_av1 && av1_cdf)) {
     set_status("the engine encodes nothing a session here runs");
     return EncodeEnable::NoEncode;
   }
@@ -661,16 +810,24 @@ EncodeEnable AmdVideoVcnEncodeEngine::enable(const AmdVideoVcnEncodeConfig& conf
     set_status("no work memory for encoding");
     return EncodeEnable::BadConfig;
   }
+  if (table_av1 && av1_cdf && !av1_cdf_.append(config.av1_default_cdf)) [[unlikely]] {
+    tear_down();
+    set_status("no memory for the AV1 default CDF table");
+    return EncodeEnable::BadConfig;
+  }
   config_ = config;
+  config_.av1_default_cdf = ConstByteView();   // (the engine's copy is the one sessions use)
   caps_h264_ = caps.encode[CapsCodec::Avc];
   caps_hevc_ = caps.encode[CapsCodec::Hevc];
+  caps_av1_ = caps.encode[CapsCodec::Av1];
   __atomic_store_n(&set_up_, true, __ATOMIC_RELEASE);
 
-  // H.264 first, then H.265; a self-test job that never finished ends the whole engine.
+  // H.264 first, then H.265, then AV1; a self-test job that never finished ends the whole engine.
   uint32_t codecs = 0;
-  const VideoCodec order[] = {VideoCodec::H264, VideoCodec::Hevc};
+  const VideoCodec order[] = {VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1};
   for (const VideoCodec codec : order) {
-    if (!(codec == VideoCodec::H264 ? table_h264 : table_hevc)) continue;
+    const bool listed = codec == VideoCodec::H264 ? table_h264 : (codec == VideoCodec::Hevc ? table_hevc : table_av1 && av1_cdf);
+    if (!listed) continue;
     switch (self_test(codec)) {
       case TestOutcome::Passed: codecs |= codec_bit(codec); break;
       case TestOutcome::Failed: break;
@@ -687,7 +844,7 @@ EncodeEnable AmdVideoVcnEncodeEngine::enable(const AmdVideoVcnEncodeConfig& conf
   }
   __atomic_store_n(&codecs_, codecs, __ATOMIC_RELEASE);
   __atomic_store_n(&ready_, true, __ATOMIC_RELEASE);
-  set_status(ready_status(codecs));
+  set_status(ready_status(codecs, table_av1, av1_cdf));
   return EncodeEnable::Enabled;
 }
 
@@ -695,7 +852,7 @@ UniquePointer<IVideoEncoder> AmdVideoVcnEncodeEngine::create_encoder(const Encod
   kernel::ScopedMutex guard(mutex_);
   if (!ready() || !running() || (codecs() & codec_bit(config.codec)) == 0) return UniquePointer<IVideoEncoder>();
   // 1.3: the table's largest picture for the codec.
-  const CodecCap& caps = config.codec == VideoCodec::Hevc ? caps_hevc_ : caps_h264_;
+  const CodecCap& caps = config.codec == VideoCodec::Hevc ? caps_hevc_ : (config.codec == VideoCodec::Av1 ? caps_av1_ : caps_h264_);
   if (config.width > caps.max_width || config.height > caps.max_height) return UniquePointer<IVideoEncoder>();
   if (caps.max_pixels_per_frame != 0 && uint64_t{config.width} * config.height > caps.max_pixels_per_frame) return UniquePointer<IVideoEncoder>();
   UniquePointer<AmdVideoVcnEncoder> session = UniquePointer<AmdVideoVcnEncoder>::make(allocator_, allocator_, target(), config);

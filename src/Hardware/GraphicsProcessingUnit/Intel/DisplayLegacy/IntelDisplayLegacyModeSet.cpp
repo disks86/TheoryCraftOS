@@ -578,6 +578,18 @@ DisplayStatus IntelDisplayLegacyGmchModeSet::switch_off_firmware(const PipeReado
   return first;
 }
 
+DisplayStatus IntelDisplayLegacyGmchModeSet::switch_off_firmware_pipe(uint8_t pipe, const ReadoutClocks& clocks) {
+  if (!gmch_mode_set_platform(io_.platform())) [[unlikely]] return DisplayStatus::WrongPlatform;
+  if (pipe >= pipe_count_) [[unlikely]] return DisplayStatus::InvalidArgument;
+  if (pipes_[pipe].in_use) [[unlikely]] return DisplayStatus::WrongState;
+  if (pipes_[pipe].dummy) return DisplayStatus::Ok;   // i830: our own dummy mode runs there
+  PipeReadout firmware;
+  const DisplayStatus status = read_pipe(io_, pipe, clocks, &firmware);
+  if (status != DisplayStatus::Ok) [[unlikely]] return status;
+  if (!(firmware.active)) return DisplayStatus::Ok;
+  return switch_off_firmware(firmware);
+}
+
 DisplayStatus IntelDisplayLegacyGmchModeSet::take_over(const GmchPipePlan& plan, IModeSetEncoder& encoder, const ReadoutClocks& clocks,
                                                        TakeoverResult* result, ArrayView<const Rgb16> gamma) {
   if (!gmch_mode_set_platform(io_.platform())) [[unlikely]] return DisplayStatus::WrongPlatform;

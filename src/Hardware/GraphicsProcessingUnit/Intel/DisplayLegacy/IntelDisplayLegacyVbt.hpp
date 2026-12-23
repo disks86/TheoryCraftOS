@@ -150,6 +150,13 @@ struct VbtPanel {
   uint8_t drrs = 0;            // block 40: 0 static, 2 seamless, other none
 };
 
+// The panel behind an SDVO LVDS output (blocks 22 and 23): block 22's panel type selects one of block 23's four DTDs.
+struct VbtSdvoPanel {
+  uint8_t panel_type = 0;
+  bool has_mode = false;
+  DisplayMode fixed_mode;
+};
+
 struct VbtInfo {
   uint16_t bdb_version = 0;
   bool from_vbt = false;       // false: the defaults (no VBT)
@@ -178,6 +185,7 @@ struct VbtInfo {
   VbtEdp edp;
   VbtBacklight backlight;
   VbtPsr psr;
+  VbtSdvoPanel sdvo_panel;
 
   [[nodiscard]] ArrayView<const VbtChild> child_view() const { return ArrayView<const VbtChild>(children, child_count); }
 };

@@ -7,15 +7,21 @@ family units of wave 2 (Gen3, Gen4Gen5, Gen6SandyBridge, Gen7IvyBridgeHaswell, G
 `register` line yet (see "Structural decisions"). **It has never run on hardware**; everything is checked against register models
 written from the same document.
 
-State: after implementation pass 16 (the display engine object with suspend/resume and reset recovery, O1 and O2; see "Decisions
-taken in pass 16"). The ticked items are implemented and pass their host tests (`driver-unit-check.sh` passes with no warnings: 53
-sources, 46 tests). Independent reviews (2026-12-22, before pass 15; 2026-12-23, after pass 16): check re-run with
+State: after implementation pass 21 (the SDVO hotplug interrupt and eDP on Valleyview/Cherryview of P2; see "Decisions taken in pass
+21"). The ticked items are implemented and pass their host tests (`driver-unit-check.sh` passes with no warnings: 58 sources, 52 tests). Independent reviews (2026-12-22, before pass 15; 2026-12-23, after pass 16): check re-run with
 `--clean` (no warnings), the two threaded tests built with `-fsanitize=thread` and clean, register offsets and fields (PPS, backlight,
 pipe, PLL, DDI, FDI, GMBUS, FBC, IPS, interrupt and VGA registers, about 100 values), PLL limit tables, PPS, backlight and the 7.1/15.7
 engine sequences spot-checked against the document. The 2026-12-23 review fixed one defect: on Haswell/Broadwell the backlight period
 is computed with the `SOUTH_CHICKEN2` `LPT_PWM_GRANULARITY` bit read at setup, but enable never wrote the bit, so after a register loss
-(S3) the PWM ran 8 times slower than set; `enable()` now writes the bit back (IntelDisplayLegacyPanelTest). The unit is **not complete**: the unticked items below (MST and the upper interface P2 to P4; P1 is partly done) are
-implementable from the document and still missing.
+(S3) the PWM ran 8 times slower than set; `enable()` now writes the bit back (IntelDisplayLegacyPanelTest). A third review after
+pass 21 (2026-12-23) re-ran the check with `--clean` (58 sources, 0 warnings, 52 tests), re-ran both threaded tests under TSan (clean),
+spot-checked the PPS, backlight, interrupt (GMCH, SDE IBX/CPT, Broadwell groups), DDI/LCPLL/SPLL/WRPLL, register-base and PLL limit
+values against the document (all matched), and removed a `-Wmaybe-uninitialized` warning that the TSan build raised in
+`choose_primary`. The unit is **not
+complete**: P2 drives VGA, HDMI/DVI, DisplayPort SST, eDP (CPU port A, DDI A with PSR on Haswell/Broadwell, DP port B/C of
+Valleyview/Cherryview), LVDS, the SDVO TMDS (with its hotplug interrupt), RGB and LVDS outputs, DVO and the integrated TV encoder, with
+the panel brightness; the DSI connector, MST streams as connectors and more than one display at a time are implementable from the
+document and still missing (the SDVO TV timings are an open gap).
 
 ## Checklist
 
@@ -185,7 +191,8 @@ Derived from section 18 of the document and from every other section, in bring-u
 ### M. Haswell/Broadwell extras (12.23 to 12.26)
 
 - [x] M1 PSR (12.23)
-- [ ] M2 DP MST (12.24)
+- [x] M2 DP MST (12.24): `IntelDisplayLegacyDdiMst` (source side of 12.24 and the sink side of DisplaySkylakeAndLater.md
+      12.5.5), up to three streams on DDI B to D, the `IntelDisplayLegacyDdiMstEncoder` for the Haswell/Broadwell mode set
 - [x] M3 HD audio: G4x, IBX/CPT/VLV, Haswell/Broadwell, ELD buffer (12.25); the IBX/CPT/VLV hardware ELD buffer is an open gap
 - [gap] M4 HDCP (12.26): no public source (document section 19)
 
@@ -205,13 +212,55 @@ Derived from section 18 of the document and from every other section, in bring-u
 
 ### P. Upper interface and registration
 
-- [ ] P1 Display engine object for the family units (the interface they drive). Done: `IntelDisplayLegacyEngine` with section 7.1
-      steps 3 to 8, the clocks and fuses, the panel register save, the power lifecycle over `IPipeLifecycle`. Missing: output
-      enumeration from the VBT and the fuses, choosing and owning the platform's mode-set object and encoders, the takeover at load
-      (steps 9 to 11) driven from the engine
-- [ ] P2 `IGraphicsProcessingUnit` (via `FramebufferGpu`) and `IMonitorSource`
-- [ ] P3 Registration decision and `IntelDisplayLegacyRegistration.cpp` if the unit registers by itself
-- [ ] P4 Device model of the display engine for end-to-end tests (`tests/FakeIntelDisplayLegacy*.hpp`)
+- [x] P1 Display engine object for the family units (the interface they drive): `IntelDisplayLegacyEngine` with section 7.1
+      steps 3 to 8, the clocks and fuses, the panel register save, the power lifecycle over `IPipeLifecycle`; output enumeration
+      from the capabilities, fuses, port straps and VBT child devices (`IntelDisplayLegacyOutputs`, pass 17); the platform's mode-set
+      object chosen and owned by `IntelDisplayLegacyPipes` (GMCH, PCH, Valleyview/Cherryview, Haswell/Broadwell) with one
+      `PipeTarget` for all four, the plan check without touching hardware, and `switch_off_firmware_pipe` (step 9 for a pipe that is
+      not kept) on every mode set; steps 9 to 11 (encoders built from the output list, firmware pipes taken over or switched off,
+      interrupts and hotplug, the first watermarks and mode) driven by `IntelDisplayLegacyDisplayDevice::initialize` (pass 18)
+- [ ] P2 `IGraphicsProcessingUnit` (via `FramebufferGpu`) and `IMonitorSource`. Done (pass 18): `IntelDisplayLegacyDisplayDevice`
+      with the family unit's scan-out memory (`IIntelDisplayLegacyHost`), VGA (hotplug force detect where the platform has it, else
+      DDC), HDMI/DVI (EDID over GMBUS, the AVI infoframe for an HDMI sink), DisplayPort SST (DPCD and EDID over AUX, the source rate
+      limit, the fallback links of 12.7 step 6, IRQ_HPD retrain), eDP on the CPU port A and DDI A (PPS from the VBT and the
+      registers, backlight), LVDS (the firmware PPS values, pipe B on GMCH, dual channel); modes from the EDID detailed timings (base
+      and CTA blocks), the VBT panel mode and DMT 640x480/800x600/1024x768 for a monitor without EDID, each checked against the
+      platform plan; the fastboot takeover; set_mode, set_display_mode, set_refresh, refresh_connectors, hotplug service, suspend,
+      resume, reset recovery. Done (pass 19): the panel brightness as an `IBacklight` (`backlight()`): the PWM of 12.17 with the VBT
+      minimum as the floor of 0 %, the DPCD backlight of 12.17.1 for an eDP panel whose VBT names the VESA interface or an eDP 1.5
+      sink (luminance mode with the EDID's HDR static metadata range, `IntelDisplayLegacyBrightness`), the PWM fallback when the DPCD
+      backlight is unusable or fails to enable, the level kept across mode sets, moves to another output, suspend, resume and reset;
+      LVDS end to end on GM45 (pipe B, the firmware's PPS delays, the Gen4 PWM); the SDVO TMDS (DVI/HDMI with HDMI encode and the
+      AVI infoframe) and RGB outputs on the GMCH and PCH SDVO ports (the chip on the bit-banged control pin at the VBT's or the port's
+      address, GET_ATTACHED_DISPLAYS, the EDID through the chip's DDC switch on the VBT's or the guessed bus, modes inside the chip's
+      input clock range with the pixel multiplier). Done (pass 20): the DVO connectors on i830 to i865 (the chip of the probe
+      table on DPB or SSC, a TMDS chip polled with the monitor's EDID on `GMBUS_PIN_DPC`, an LVDS chip at the firmware's mode or the
+      DMT modes, the chip's mode check); the TV connector on i915GM to GM45 (load detection on a free pipe, composite/S-video/component,
+      the source sizes that fit the standard with the preferred one inside the default margins, the standard chosen by configuration
+      or `set_tv_standard`); the i965GM TV pipe's vblank timestamps from the pixel counter and the software vblank count
+      (`DisplayInterrupts::set_scanline_counter`, `scanout_line`); the SDVO LVDS output (the VBT's blocks 22 and 23 mode, else the
+      EDID behind the chip; the pipe at the chip's preferred input timing); PSR on the Haswell/Broadwell eDP panel of DDI A (enabled
+      after the panel lights, off around every mode set, suspend and reset with the link-training workaround, a forced exit at
+      `present()` after drawing). Done (pass 21): the SDVO hotplug interrupt (GET_HOT_PLUG_SUPPORT, SET_ACTIVE_HOT_PLUG for the TMDS
+      outputs, the port's SDVO pin of 12.18 enabled, re-detection from `service()`, set again after resume and reset; polled where
+      the chip or the platform has none); eDP on Valleyview/Cherryview (12.16: the sequencer of the firmware's pipe, the one it
+      bound or pipe A's, delays and port select programmed and kicked before the detection's AUX, the panel always on that
+      sequencer's pipe, kicked again after resume and reset while dark, the Valleyview/Cherryview PWM of that pipe). Missing: the SDVO
+      TV output (timings: open gap), the DSI connector, MST streams as connectors, more than one display at a time
+      (`supports_multiple_displays` is false)
+- [x] P3 Registration decision: the unit does not register. The wave 2 family units own the PCI function (GT and display); a
+      second registration for the same device IDs would compete with them in the registry, and a low-priority fallback adds nothing
+      the generic UEFI framebuffer does not already give before a family unit loads. A family unit creates an
+      `IntelDisplayLegacyDisplayDevice` with its `IIntelDisplayLegacyHost` and lends it as its `IGraphicsProcessingUnit`. No
+      `IntelDisplayLegacyRegistration.cpp`
+- [x] P4 Device model of the display engine for end-to-end tests: `tests/FakeIntelDisplayLegacyMachine.hpp` (straps, clocks, power
+      well 2, the LPT-H mPHY handshake, TRANSCONF/PCH TRANSCONF state, scan line and frame counter, the FDI receiver lock, DDI buffer
+      idle and FDI auto-train, CRT detect, PPS, GMBUS with one monitor per pin, DP sinks on the AUX channels, the scan-out host),
+      used by IntelDisplayLegacyDisplayDeviceTest on G45, GM45, Ivy Bridge and Haswell; since pass 19 also the GM45 HPLL VCO byte
+      register, I2C device models on a pin's GPIO pair (`attach_i2c`: the pin-level slave of `FakeIntelDisplayLegacyGmbus.hpp` in front
+      of `I2cLineBridge`, which turns the bytes of one start-to-stop into one `II2cBus` transfer; reads are answered 128 bytes ahead,
+      an assumption stated in the file) carrying the SDVO chip of `FakeIntelDisplayLegacySdvo.hpp`. LVDS runs end to end on GM45. The
+      other platforms are covered by the per-sequence rigs
 
 ## Parts
 
@@ -245,7 +294,9 @@ Derived from section 18 of the document and from every other section, in bring-u
 | 5.3 sprites (G4x DVS, Ironlake/Sandy Bridge DVS, Ivy Bridge to Broadwell SPR, Valleyview/Cherryview SP), 9 sprite alignment | `IntelDisplayLegacySprite.hpp/.cpp` | IntelDisplayLegacySpriteTest | complete against the register model |
 | 12.21 Valleyview/Cherryview DPIO PHY: port-to-channel map, Valleyview pre-PLL/pre-encoder/disable and DP signal levels, Cherryview CL2 override, lane power gating, clock distribution, used clock channel, data lane soft reset, lane stagger and UPAR, signal levels, lane-ready wait | `IntelDisplayLegacyDpio.hpp/.cpp` | IntelDisplayLegacyDpioTest (IOSF DPIO model) | complete (Valleyview HDMI levels from 12.12, lane 3 `TX_DW4` written after the group value) |
 | 12.6 DP port per platform (G4x, IBX, CPT, CPU port A on Ironlake/Sandy Bridge/Ivy Bridge, Valleyview/Cherryview), port A level codes, `TRANS_DP_CTL`, CPU eDP PLL; 12.7 link training through `DpLinkTrainer`, fallback link; 12.16 Valleyview/Cherryview PPS kick and PPS allocation | `IntelDisplayLegacyDpPort.hpp/.cpp` | IntelDisplayLegacyDpPortTest (DP sink with a training model in `tests/FakeIntelDisplayLegacyDpSink.hpp`, which locks only on the pattern and levels the port registers really carry) | complete; trainer limits are listed in "Open gaps" |
-| 12.8 DDI: level numbering, buffer translations, `PORT_CLK_SEL`, `DP_TP_CTL`, `TRANS_CLK_SEL`, `TRANS_DDI_FUNC_CTL`, `TRANS_MSA_MISC`; DP/eDP pre-enable, enable, disable; HDMI/DVI port enable/disable | `IntelDisplayLegacyDdi.hpp/.cpp` | IntelDisplayLegacyDdiTest (DDI buffer, `DP_TP_STATUS`, `TRANSCONF` models, the same DP sink) | complete; HDMI infoframes are in `IntelDisplayLegacyHdmi`, FDI on port E in `IntelDisplayLegacyFdi`, MST is M2 |
+| 12.24 DP MST on Haswell/Broadwell: `DP_TP_CTL` MST mode and force ACT, `DP_TP_STATUS` ACT sent and the status fields, `TRANS_DDI_FUNC_CTL` MST mode and `DP_VC_PAYLOAD_ALLOC`, `TRANS_CLK_SEL` per stream, M/N with the slot count as TU; the sink side (`MSTM_CAP`/`MSTM_CTRL`, payload table 0x1C0-0x1C2, 0x2C0 updated and ACT handled), the DP 1.2 sideband (header CRC4, body CRC8, RAD, chunked replies over `DOWN_REP` and ESI0), `LINK_ADDRESS`, `ALLOCATE_PAYLOAD`, PBN and slots | `IntelDisplayLegacyMst.hpp/.cpp`; `DdiDpSettings::mst` and `disable_port` in `IntelDisplayLegacyDdi`; `IModeSetEncoder::dp_mst_slots` | IntelDisplayLegacyMstTest (`tests/FakeIntelDisplayLegacyMstBranch.hpp`: a branch device with its own sideband codec, payload table and ACT; `DP_TP_STATUS` ACT model; two streams through the Haswell mode set; truncation and every single-bit flip of the replies) | complete against the models; never against an MST hub |
+| 1.3, 1.5, 8 output enumeration: port straps (`DP_DETECTED`, `SDVO_DETECTED`, HDMI detected, `LVDS_DETECTED`) and the list from capabilities, fuses and VBT children | `IntelDisplayLegacyOutputs.hpp/.cpp` | IntelDisplayLegacyOutputsTest (i830, i965G, GM45, Sandy Bridge, Valleyview, Haswell) | complete; building encoders from it is the rest of P1 |
+| 12.8 DDI: level numbering, buffer translations, `PORT_CLK_SEL`, `DP_TP_CTL`, `TRANS_CLK_SEL`, `TRANS_DDI_FUNC_CTL`, `TRANS_MSA_MISC`; DP/eDP pre-enable, enable, disable; HDMI/DVI port enable/disable | `IntelDisplayLegacyDdi.hpp/.cpp` | IntelDisplayLegacyDdiTest (DDI buffer, `DP_TP_STATUS`, `TRANSCONF` models, the same DP sink) | complete; HDMI infoframes are in `IntelDisplayLegacyHdmi`, FDI on port E in `IntelDisplayLegacyFdi`, MST in `IntelDisplayLegacyMst` |
 | 12.10 FDI PLLs, Ironlake/Sandy Bridge/Ivy Bridge manual training, normal and disable, Ivy Bridge bifurcation, Haswell/Broadwell auto training on DDI E; PCH transcoder timing copy, M/N, enable/disable (IBX, CPT); Lynx Point transcoder with iCLKIP | `IntelDisplayLegacyFdi.hpp/.cpp` | IntelDisplayLegacyFdiTest (FDI receiver model that locks only on the trained pattern and a good enough vswing code, DDI E and `DP_TP_STATUS` model, PCH `TRANSCONF` model) | complete |
 | 12.11 analog VGA: `ADPA` per platform, clock and mode limits, DPMS, PCH/Valleyview hotplug trigger, GMCH force detect, Gen2/Gen3 load detection | `IntelDisplayLegacyCrt.hpp/.cpp` | IntelDisplayLegacyCrtTest (ADPA trigger model, `PORT_HOTPLUG` model, scan-line counter and VGA sense model) | complete |
 | 12.12 HDMI/DVI ports (G4x, IBX, CPT, Valleyview, Cherryview) and the infoframe units (G4x shared, IBX/CPT/VLV per transcoder, Haswell/Broadwell per type), GCP | `IntelDisplayLegacyHdmi.hpp/.cpp` | IntelDisplayLegacyHdmiTest (real AVI packet from `AMD/HdmiInfoframe`, DPIO model) | complete |
@@ -262,11 +313,14 @@ Derived from section 18 of the document and from every other section, in bring-u
 | 12.3 Ironlake to Ivy Bridge mode set: the plan (TRANSCONF fields, FDI lanes and M/N, PCH PLL, PCH DP M/N, Cougar Point TRANS_DP_CTL, CPU eDP, fitter, plane), enable and disable with the FDI and PCH ordering, Cougar Point PLL sharing, Ivy Bridge FDI B/C lanes, CPU and PCH underrun masking, ILK watermarks, the takeover | `IntelDisplayLegacyPchModeSet.hpp/.cpp`; `PchPllPool::adopt` in `IntelDisplayLegacyPllProgram` | IntelDisplayLegacyPchModeSetTest (FDI receiver lock model, TRANSCONF and PCH_TRANSCONF state models; Ironlake/Ibex Peak, Sandy Bridge and Ivy Bridge/Cougar Point rigs) | complete |
 | 12.1 Gen2 to Gen4 mode set: the pipe plan (TRANSCONF, double wide, PLL, G4x DP M/N, fitter, plane, watermarks), enable and disable in the document's order, the i830 dummy pipes, the fastboot takeover, the temporary pipe for CRT load detection, CxSR around watermark changes, underrun masking | `IntelDisplayLegacyModeSet.hpp/.cpp`; the encoder adapters for CRT, LVDS, HDMI and DP in `IntelDisplayLegacyEncoders.hpp/.cpp` | IntelDisplayLegacyModeSetTest (TRANSCONF state, scan line and frame counter models; G45, GM45, i945G, i915G, i85x, i830 rigs; a recording encoder that fails on request) | complete for the CRT, LVDS, HDMI, DP, SDVO, DVO and TV outputs (the TV encoder in `IntelDisplayLegacyTv`) |
 | 12.2 Valleyview/Cherryview mode set: the plan (TRANSCONF, DPIO dividers, DPLL/DPLL_MD, DP M/N, fitter, plane, watermark pipe), enable and disable with the PHY steps before and after the PLL, Cherryview pipe B blending and the CL2 override, VLV watermarks with the overflow refusal, the takeover | `IntelDisplayLegacyVlvModeSet.hpp/.cpp`; the PHY steps of the HDMI and DP adapters in `IntelDisplayLegacyEncoders.hpp/.cpp`; the PHY reset on DP post-disable in `IntelDisplayLegacyDpPort` | IntelDisplayLegacyVlvModeSetTest (TRANSCONF state, frame counter, DPLL lock and Punit DDR ACK models; Valleyview and Cherryview rigs; a recording encoder) | complete for HDMI, DP, VGA and DSI (the DSI encoder in `IntelDisplayLegacyDsi`) |
-| 12.4 Haswell/Broadwell mode set: the plan (TRANSCONF interlace/YUV/dither, Broadwell PIPE_MISC, TRANS_MULT, CHICKEN_TRANS frame start delay, LCPLL/WRPLL/SPLL, DP and FDI M/N, fitter, WM_LINETIME, plane), enable and disable in the order of 12.4, the two WRPLLs shared by clock, the SPLL for VGA, the Haswell workaround-pipe wait, ILK watermarks, the takeover | `IntelDisplayLegacyHswModeSet.hpp/.cpp`; the DDI DP, DDI HDMI and Lynx Point VGA adapters in `IntelDisplayLegacyEncoders.hpp/.cpp` | IntelDisplayLegacyHswModeSetTest (TRANSCONF/PCH_TRANSCONF state, DDI buffer idle, FDI auto-train and frame counter models; Haswell and Broadwell rigs; a DP sink) | complete; MST is M2 |
+| 12.4 Haswell/Broadwell mode set: the plan (TRANSCONF interlace/YUV/dither, Broadwell PIPE_MISC, TRANS_MULT, CHICKEN_TRANS frame start delay, LCPLL/WRPLL/SPLL, DP and FDI M/N, fitter, WM_LINETIME, plane), enable and disable in the order of 12.4, the two WRPLLs shared by clock, the SPLL for VGA, the Haswell workaround-pipe wait, ILK watermarks, the takeover | `IntelDisplayLegacyHswModeSet.hpp/.cpp`; the DDI DP, DDI HDMI and Lynx Point VGA adapters in `IntelDisplayLegacyEncoders.hpp/.cpp` | IntelDisplayLegacyHswModeSetTest (TRANSCONF/PCH_TRANSCONF state, DDI buffer idle, FDI auto-train and frame counter models; Haswell and Broadwell rigs; a DP sink) | complete; MST through `IntelDisplayLegacyDdiMstEncoder` |
 | 12.13.4 TV encoder: the 15 TV standards (the Gen3 refusal of 1080p@50/60), the 1 Hz refresh rule, the native pipe timing, margins and the vertical filter bypass (margin split, the interlaced half-clock pipe), the scaling to the source, the PLL at the TV clock; every pre-enable value (TV_CTL with the saved bits, timing, subcarrier, colour, knobs, levels, filter control, window, the 206 filter dwords); presence (fuses, VBT, the DAC bit); enable after a vblank, disable; load detection with the TV hotplug pin out of the way; the encoder in the GMCH mode set and a temporary detection pipe | `IntelDisplayLegacyTv.hpp/.cpp` (tables in `IntelDisplayLegacyTvTables.hpp`, generated); `GmchPipeRequest::port_clock_khz` and `IntelDisplayLegacyGmchModeSet::encoder()` in `IntelDisplayLegacyModeSet` | IntelDisplayLegacyTvTest (values worked out by hand for NTSC-M on i915GM, 720p component and PAL-N on GM45; a TV DAC sense model; GMCH mode set on i945GM and GM45 with the readout) | complete |
 | 12.23 PSR (Haswell/Broadwell): the sink read (version, setup time, sync latency), the availability rules, SRD_CTL (idle frames, maximum sleep, link entry time, link standby, TP times with workaround 0479, TPS3, CRC), SRD_DEBUG, DP_PSR_EN_CFG, the exit AUX message and control fields, EDP_PSR_IMR, the VSC DIP, the chicken bits, forced exit, deactivate/activate with the idle wait, disable, the link-training maximum-sleep workaround, the PSR interrupt, state and residency; the VBT PSR block | `IntelDisplayLegacyPsr.hpp/.cpp`; `VbtPsr` in `IntelDisplayLegacyVbt` | IntelDisplayLegacyPsrTest (a DP sink behind AUX A, Haswell and Broadwell register models, the VBT builder with truncations) | complete; FBC host/render tracking before the enable is the family unit's (12.20) |
 | 12.22 MIPI DSI (Valleyview/Cherryview): the link clock (dual link halves, front/back overlap, burst ratio), the DSI PLL search, LFSR codes (generated), control and divider values, enable/disable over CCK and the readback; the D-PHY counts and every controller register of the prepare step; the plan (port to pipe, the pipe mode at the PLL's clock, 6 or 8 bpc); the enable and disable steps (power cycle wait, PLL, DPO gate, FLISDSI compensation, ULPS and the PHY latch, TURN_ON/SHUTDOWN, port enable with dual-link and dithering bits, AFE latch wait, panel power off); block 52 read into a configuration | `IntelDisplayLegacyDsi.hpp/.cpp`, `IntelDisplayLegacyDsiPll.hpp/.cpp`, `IntelDisplayLegacyDsiTables.hpp` (generated by `generate_registers.py`); `PllOutput::Dsi` in `IntelDisplayLegacyVlvModeSet` | IntelDisplayLegacyDsiTest (`tests/FakeIntelDisplayLegacyDsi.hpp`: a DSI controller with the generic FIFO, special packets, the CCK PLL lock and a panel that answers DCS reads; values worked out by hand; the mode set and takeover with the real encoder), IntelDisplayLegacyVlvModeSetTest | complete; the SPI element and command-mode frame transfer are open gaps |
 | 12.22.1 to 12.22.4 VBT MIPI sequences (versions 1 to 3, panel entries, fix-up, every element), the GPIO element (Valleyview north core, the four Cherryview communities, locked and Hi-Z pads), the PMIC and I2C elements, the board GPIOs around power and backlight, the generic packet FIFO (long/short packets, reads, empty waits, special packets), the backlights (Crystal Cove PMIC PWM, LPSS PWM, DCS with CABC and 8/16-bit precision) | `IntelDisplayLegacyDsiSequence.hpp/.cpp`, `IntelDisplayLegacyDsiFifo.hpp/.cpp`, `IntelDisplayLegacyDsiBacklight.hpp/.cpp` | IntelDisplayLegacyDsiSequenceTest (VBT builder for blocks 52 and 43, hand-built block 53 in all versions, truncation at every length and random bit flips run through the runner, GPIO community memory, PMIC and I2C fakes), IntelDisplayLegacyDsiBacklightTest (PMIC and LPSS PWM fakes, the DSI controller for DCS) | complete; the I2C controller, PMIC, GPIO community mappings and the LPSS PWM register come from providers of the family unit (see "Integration requests") |
+| 7.1 steps 9 to 11, the platform mode set chosen and owned, the firmware pipes switched off | `IntelDisplayLegacyPipes.hpp/.cpp`; `switch_off_firmware_pipe` in the four mode sets | IntelDisplayLegacyDisplayDeviceTest | complete |
+| P2 upper interface: `IGraphicsProcessingUnit` and `IMonitorSource` for VGA, HDMI/DVI, DP SST, eDP (with PSR; Valleyview/Cherryview with the 12.16 sequencer binding), LVDS, SDVO TMDS (hotplug interrupt)/RGB/LVDS, DVO, TV; the panel brightness (`IBacklight`) | `IntelDisplayLegacyDisplayDevice.hpp/.cpp`; the SDVO hotplug commands in `IntelDisplayLegacySdvo` | IntelDisplayLegacyDisplayDeviceVlvTest (Valleyview eDP on port C: sequencer A programmed and kicked before the AUX, the panel lit with the PWM of pipe A, resume lit and dark with the kick again, a move to HDMI B and back; the firmware's binding of sequencer B and a port the firmware left on pipe B, both on pipe B; a kick whose PLL never locks), IntelDisplayLegacySdvoTest (the four hotplug commands, the event source reply with every truncation and bit flip), IntelDisplayLegacyDisplayDeviceTest (G45 SDVO hotplug: the TMDS output set active, the pin enabled, unplug and replug through the interrupt and `service()`, set again after resume; a chip without the commands and i945G polled), IntelDisplayLegacyDisplayDeviceOutputsTest (i830 SiI164 TMDS with EDIDs on pins 4 and 2, polling and a failing chip; i85x CH7017 LVDS with the firmware's mode taken over; no DVO chip; TV on GM45, i965GM and i945GM: composite, S-video on pipe B while VGA uses A, component 720p, PAL, refused standards, the i965GM scan-line mark, a fused-off encoder; PSR on a Haswell eDP panel with forced exits, a move to DP and back, suspend and resume, a sink without PSR; i945GM SDVO LVDS at the VBT's mode, a chip that changes the size, a panel without a mode), IntelDisplayLegacyDisplayDeviceTest (`tests/FakeIntelDisplayLegacyMachine.hpp`: G45 VGA and HDMI with the mode list, moving the picture, unplugging, suspend/resume, fastboot takeover and a firmware pipe switched off; Ivy Bridge eDP on CPU port A and HDMI B through FDI with the PWM brightness (VBT minimum, clamping, suspend/resume, a level set while dark); an eDP panel with the VESA DPCD backlight (bit count for the VBT frequency, 16-bit levels, an AUX NACK refused, off and on with the panel) and one without a usable VESA interface (PWM fallback); GM45 LVDS end to end with the Gen4 PWM; G45 SDVO with an HDMI monitor (HDMI encode, AVI infoframe), an analog monitor on the RGB output (2x clock, polled away and back) and a dead chip; Haswell DP on DDI B; no configuration, no PCH, a dead raw clock, no monitor, no scan-out, a too small or misaligned buffer, a DP sink that never trains) | partial (see P2) |
+| 12.17, 12.17.1 brightness mapping: the PWM range with the VBT minimum, percent to level and back, the CTA-861 luminance codes, the HDR static metadata block of the EDID | `IntelDisplayLegacyBrightness.hpp/.cpp` | IntelDisplayLegacyBrightnessTest (values worked out by hand; every truncation and every single-bit flip of the CTA extension) | complete |
 | 7.1 bring-up steps 3 to 8, 14.1 GT reset, 15.6 function-level reset, 15.7 suspend/resume | `IntelDisplayLegacyEngine.hpp/.cpp`; `IPipeLifecycle` and `KeptPipes` in `IntelDisplayLegacyModeSet.hpp`, implemented by the GMCH, PCH, Valleyview/Cherryview and Haswell/Broadwell mode sets | IntelDisplayLegacyEngineTest (bring-up on Ivy Bridge, G45, i945G, Haswell ULT, Valleyview with every failure: frozen power well, dead raw clock, no bus, no sideband, a stuck Punit well, Cherryview without the PHY copy; a real i965G GMCH mode set with two pipes through suspend, a register reset and resume; a GT reset on i965G and G45; the state rules and a failing bring-up on resume and after a reset with a recording mode set; a dead device), the lifecycle cases in IntelDisplayLegacyModeSetTest (i830 dummy pipes), IntelDisplayLegacyPchModeSetTest (shared PCH PLL), IntelDisplayLegacyVlvModeSetTest (real HDMI encoder, PHY lanes), IntelDisplayLegacyHswModeSetTest (shared WRPLL, SPLL) | complete; power wells are not switched off before S3 (see pass 16) |
 | 12.20 FBC: family, plane blockers, CFB size and limit, placement, activate/deactivate/nuke for the three register families | `IntelDisplayLegacyFbc.hpp/.cpp` | IntelDisplayLegacyFbcTest | complete; CFB allocation, fence choice and front-buffer tracking are the family unit's |
 
@@ -315,12 +369,23 @@ the document.
 | PSR VSC SDP contents (12.23) | The document says the eDP transcoder's VSC DIP is written for PSR but not with what; the unit sends the DisplayPort standard's PSR1 VSC header with zero data bytes. Needs a PSR panel on Haswell/Broadwell. |
 | Valleyview SoC PWM pin mux for the LPSS backlight (12.22.3) | The reference switches the `pwm0` pad group of the south-core community to its PWM function before an LPSS PWM backlight is used; the document does not describe it. The unit drives the LPSS PWM register through the provider and expects the pin mux to be set (by the firmware, or by the provider that maps the PWM). Needs a Valleyview tablet with an LPSS backlight. |
 | DSI on hardware (12.22) | The DSI controller, FLISDSI and CCK models are written from the same document; no DSI panel has been driven. The D-PHY counts follow the document's formulas, including the term that mixes `ths_trail` in nanoseconds into a UI sum, as the document writes it. |
+| DP 1.2 sideband message format (12.24) | The document (and DisplaySkylakeAndLater.md 12.5.5) names `ALLOCATE_PAYLOAD` and the DPCD registers but not the sideband header, CRCs or message bodies. They were written from the DisplayPort 1.2 standard's message layout (header LCT/LCR/RAD/broadcast/path/length, SOMT/EOMT/sequence, CRC4 polynomial 0x13 over the header nibbles, CRC8 polynomial 0x1D5 (x^8 + x^7 + x^6 + x^4 + x^2 + 1) over each chunk's body, `LINK_ADDRESS` 0x01 and `ALLOCATE_PAYLOAD` 0x11 bodies and replies). The branch model in the test has its own codec written separately, but both come from the same reading; needs an MST hub. Only the first branch (LCT 1) is addressed: a stream behind a second branch device is not offered. |
+| MST timeouts (12.24) | The document gives no times. The unit waits 1 ms for ACT sent (then forces ACT once), 3 s for the sink's table-updated and ACT-handled bits, 4 s for a sideband reply, polling every 1 ms. Needs an MST hub. |
+| SDVO TV outputs (12.13.2) | The document gives the TV format and SDTV resolution commands but not the output timings (DTDs) to send for each format and resolution, nor how to choose the pipe mode from them; the unit reports an SDVO chip's TV output as not connected. Needs an SDVO TV chip or a document revision with the timings. |
 | 16-bit FBC formats on Ironlake to Broadwell (12.20) | The document says "RGB565 and XRGB1555 also on Gen3/4"; the reference driver allows 16 bpp on every part except Gen2 and G4x (with at least the 2x limit). The unit follows the reference driver and refuses both 16-bit formats on G4x, which offers only the 1x limit. |
 
 ## Facts settled from the reference driver
 
 The document leaves these open or ambiguous; each was settled from the Linux i915 sources (read only, no code taken) and is noted in a
 comment where it is used.
+
+Pass 21 (SDVO hotplug):
+
+| Topic | Fact |
+|---|---|
+| SDVO hotplug commands | GET_HOT_PLUG_SUPPORT and GET_ACTIVE_HOT_PLUG reply, SET_ACTIVE_HOT_PLUG takes, two bytes of SDVO_OUTPUT_* flags (the document gives only the opcodes). |
+| Which SDVO outputs signal hotplug | Only TMDS outputs are set active; RGB, LVDS and TV outputs are polled. |
+| i945G/GM | The SDVO hotplug pin is not used (an erratum: noise from the VGA output raises false events); the chips are not asked. |
 
 Pass 10 (VBT, OpRegion, readout):
 
@@ -364,6 +429,15 @@ Pass 10 (VBT, OpRegion, readout):
 | CRT load detection (12.11) | Gen3 always forces the border colour and samples `0x3C2` bit 4 once after the next vblank found from the scan line; Gen2 samples the middle of the larger border over one line and calls it present above 3/4 (`intel_crt_load_detect`). |
 | Infoframe port select (12.12) | Written on G4x, Ibex Peak and Valleyview/Cherryview, not on Cougar Point, whose units belong to the transcoder (`g4x/ibx/cpt/vlv_set_infoframes`). |
 | GMBUS idle timeout after the stop (12.15) | Reported as a timeout without falling back to bit-banging; only a timeout during a message switches the bus (`do_gmbus_xfer`). |
+
+Pass 19 (display device):
+
+| Fact | Settlement |
+|---|---|
+| SDVO control bus (12.13) | The reference driver bit-bangs the SDVO control pin (`intel_sdvo_select_i2c_bus` forces bit-banging: its GMBUS transfers to SDVO chips failed); the unit does the same. It also keeps the protocol's separate `[register, value]` writes from being merged into a GMBUS index cycle (12.15 step 2). The control pin is the VBT's `i2c_pin` when it names a pin the platform has, else pin 5. |
+| SDVO DDC bus (12.13) | With a VBT SDVO mapping: `1 << (ddc_pin >> 4)` (DDC1 to DDC3); without one: one bit per output the chip has, `1 << min(outputs, 3)` (`intel_sdvo_select_ddc_bus`, `intel_sdvo_guess_ddc_bus`). |
+| SDVO detection (12.13) | `GET_ATTACHED_DISPLAYS` masked with the chip's output flags; a TMDS output counts as connected only with an EDID (`intel_sdvo_detect`). |
+| eDP luminance range (12.17.1 step 2) | The EDID's luminance data are the HDR static metadata block (CTA-861 extended tag 6): maximum `50 * 2^(CV/32)` nits, minimum `max * (CV/255)^2 / 100` (`drm_calculate_luminance_range`, CTA-861-G 7.5.13). A maximum code of 0 is taken as no range (the unit's choice). |
 
 ### Decisions taken in pass 2
 
@@ -639,15 +713,124 @@ output are 7:0 (interrupt/wake configuration 3:0 and RX/TX inversion 7:4); the `
 - On a failed `initialize()` the engine withdraws its power-well requests (Haswell well 2, the Valleyview DPIO and display wells, the
   Cherryview PHYs) as the contract asks of a failed `start()`.
 
+### Decisions taken in pass 17 (DP MST, output enumeration)
+
+- MST belongs to one DDI port (B to D; A has no MST and E is FDI): `IntelDisplayLegacyDdiMst` owns the `IntelDisplayLegacyDdi` of the
+  port and trains the link once, in MST mode (`DP_TP_CTL` mode MST and enhanced framing, set before training), when the first stream
+  comes up; the link's `TRANS_CLK_SEL` and MSA are written per stream, not by the port. The last stream down puts the sink in D3 and
+  turns the port off (`disable_port`).
+- Probe: `MSTM_CAP` bit 0 (else `NotAvailable`), sink to D0, `MSTM_CTRL` = MST_EN | UPSTREAM_IS_SRC (no UP_REQ_EN: the unit does not
+  handle up requests, so the branch must not send them), the whole payload table cleared (0x1C0-0x1C2 = 0, 0, 63) and its updated bit
+  waited for, then `LINK_ADDRESS` to the first branch for its output ports. A failed probe writes `MSTM_CTRL` 0 again.
+- Part 1 (before the transcoder runs): the sink's payload table entry `{VCPI, start slot, slots}`, with VCPI = transcoder + 1 and the
+  start slot after the slots already used (slot 0 is the MTP header, so 63 slots in all). Part 2 (after ACT): `ALLOCATE_PAYLOAD` to the
+  branch port with that VCPI and the PBN; a reply with another VCPI, another port or less PBN than asked is a failure. A stream that
+  fails after part 1 is taken down again through the full disable path (`ALLOCATE_PAYLOAD` 0 only when part 2 succeeded).
+- ACT: `DP_TP_STATUS` ACT sent is cleared (write 1) before `DP_VC_PAYLOAD_ALLOC` changes; if it is not set within 1 ms the unit sets
+  `DP_TP_CTL` force ACT once and waits again; then it waits for the sink's ACT-handled bit (0x2C0 bit 1) and clears it.
+- Disable: transcoder off, `ALLOCATE_PAYLOAD` 0, `DP_VC_PAYLOAD_ALLOC` off and the ACT dance, table entry with 0 slots (the sink and
+  the model compact the later entries; the unit moves its own start slots down to match), `TRANS_DDI_FUNC_CTL` off, fitter off,
+  `TRANS_CLK_SEL` none.
+- The mode set takes the slot count as the M/N TU field (`IModeSetEncoder::dp_mst_slots`); the eDP transcoder cannot carry an MST
+  stream (refused as `BadLink`). PBN is ceil(clock * bpp * 64 * 1006 / (8 * 54 * 1000000)), PBN per slot is link rate * lanes / 54000,
+  slots = ceil(PBN / PBN per slot).
+- Outputs: the rules are in the comment at the top of `IntelDisplayLegacyOutputs.hpp`. On DDI ports without a VBT child both DP and HDMI
+  are listed (a dual-mode connector), with a child only the kinds its type has. An integrated TV child does not count as an LFP. The
+  list holds at most 16 outputs.
+
+### Decisions taken in pass 18 (pipes, display device, device model)
+
+- `IntelDisplayLegacyPipes` picks the mode-set family from the chip: Valleyview/Cherryview, then DDI (Haswell/Broadwell), then
+  Ironlake to Ivy Bridge with an Ibex Peak or Cougar Point PCH, else GMCH (Gen2 to G4x). A PCH platform without a detected PCH has
+  no sequence (`valid()` false; the device reports `BadConfig`). On the PCH platforms the FDI lanes already in use on pipes B and C
+  are filled into each plan from the mode set, so the Ivy Bridge bifurcation rule sees the other pipe.
+- `switch_off_firmware_pipe` reads the pipe back (7.8) and switches off what is lit with the same steps as the takeover's mismatch
+  path; a pipe this driver uses is refused (`WrongState`), the i830 dummy pipe is left running.
+- The display device drives one display at a time. The primary is the connected connector the firmware lit (a panel first), else the
+  panel, else the first connected monitor. When the firmware's mode on that connector passes the plan check, the pipe is taken over
+  with that mode and its bpc; every other lit pipe is switched off before the mode set.
+- The PCH reference clock inputs of 7.4 need the outputs, so the device reads the fuses and straps and enumerates the outputs before
+  the engine is built, and enumerates again after the bring-up (the power well is on then).
+- The scan-out is linear XRGB8888, the stride rounded up to 64 bytes (9), the surface at the plane's alignment for the platform
+  and the VT-d setting; the family unit's memory must hold height times stride, else `NoScanout` and nothing is lit.
+- DP: the sink's maximum rate is clamped to the source limit (2.7 Gbit/s before DDI, 5.4 Gbit/s on DDI) before
+  `DpLinkConfig::choose`; on `LinkFailed` the device tries up to four smaller links from `dp_fallback_link`. eDP rate tables
+  (`DP_LINK_RATE_SET`) are not used: these sources have no such register.
+- Detection: VGA by the force detect where the platform has one (an EDID also counts), else by DDC; HDMI by its EDID; DP by a valid
+  DPCD (revision and lanes non-zero); LVDS and eDP always (the strap and VBT said they are there). The panel and the output on the
+  screen are not probed again by `refresh_connectors` (a probe disturbs a lit DAC or panel).
+- Modes: the EDID detailed timings of the base block (the first is preferred) and the CTA extensions, the VBT fixed mode for a panel,
+  and the DMT modes 640x480, 800x600 and 1024x768 at 60 Hz (VESA DMT) when the EDID names them in its established timings or there is
+  no EDID. Each mode is kept only if the platform plan accepts it on the connector's pipe (a probe encoder answers the plan's
+  questions and refuses every step).
+- The device model (`tests/FakeIntelDisplayLegacyMachine.hpp`) lists its assumptions at the top: every waited-for status follows its
+  request at once, no PLL lock model is needed by the G45, Ivy Bridge and Haswell paths it runs, reads past an EDID return 0xFF.
+
+### Decisions taken in pass 19 (brightness, LVDS, SDVO)
+
+- Brightness is offered as a separate `hardware::IBacklight` object owned by the device (`backlight()`; IBacklight is an IHardware of
+  its own). 0 % is the VBT's minimum brightness (block 43, of 255), so the slider never turns the panel dark; the backlight goes off
+  with the panel only. A level set while the panel is dark (the picture on another output) is kept and used at the next mode set.
+- The panel starts at the maximum level (the PWM) or at the DPCD's current level when the panel reports one in DPCD mode.
+- The DPCD backlight is set up once, at the eDP panel's first detection, when `try_vesa_backlight` says so; it is dropped for the PWM
+  when `init` refuses, when the panel needs the GPU PWM and the board set none up, or when it has no range. With it the eDP encoder
+  gets no PWM (`DpPanel::backlight` null) and the device enables the DPCD backlight after the mode set and disables it before the
+  panel goes dark; a failed enable switches to the PWM at the same percentage.
+- SDVO: TMDS outputs before RGB outputs when a chip reports both attached; TV outputs of SDVO chips are not offered yet (the
+  connector reports disconnected for them; LVDS since pass 20). Interlaced modes are not offered through SDVO. SDVO connectors have no hotplug pin here:
+  `refresh_connectors` polls them like every other connector not on the screen (since pass 21 the TMDS outputs also have their pin).
+
+### Decisions taken in pass 21 (SDVO hotplug, Valleyview/Cherryview eDP)
+
+- SDVO hotplug: after the chip's capabilities are first read, GET_HOT_PLUG_SUPPORT is asked and the TMDS outputs among the answer are
+  set with SET_ACTIVE_HOT_PLUG; the connector's pin is then `kHotplugSdvoB`/`C` (PORT_HOTPLUG_EN bits 26/25, or the SDEIIR SDVO B bit
+  on Ibex Peak/Cougar Point) and joins the enabled pins (also when the chip first answers after the bring-up). A long pulse re-detects
+  the connector through GET_ATTACHED_DISPLAYS as a poll does. The chip loses the setting with its power: it is sent again after
+  `resume()` and `recover_after_reset()`; a chip that refuses then is polled. GET_INTERRUPT_EVENT_SOURCE is implemented and tested
+  but not read on an event (the reference driver does not either; reading it is not needed to re-arm the pin in the document). The
+  connectors stay in `refresh_connectors()` polling as well, so a missed event is caught at the next poll.
+- Valleyview/Cherryview eDP: the sequencer is chosen at bring-up step 7 in this order: the pipe of the port when the firmware left it
+  enabled (no kick then: it is latched), the sequencer whose port select already names the port, else pipe A's (one eDP port per
+  board, so no other port holds a sequencer). The eDP connector always runs on that pipe (`pipe_for`), so the binding never has to
+  move at a mode set, and the fastboot takeover keeps a firmware pipe only when it is that pipe. A kick that fails (its temporary PLL
+  does not lock) leaves the eDP connector undriven (`panel_status()`), the other outputs go on. After a resume or reset the engine
+  writes the delays and port select back; a dark eDP port is kicked again (a failure is the resume's status), a lit one latched the
+  sequencer when the mode set turned it on.
+
+### Decisions taken in pass 20 (DVO, TV, SDVO LVDS, PSR)
+
+- DVO: one chip per board, the first answer of the probe table on DPB and then SSC (12.13.3); its control pin stays bit-banged. DVO
+  connectors are named by port letter (`DVO-A` to `DVO-C`). A TMDS chip reports the receiver; the modes come from the monitor's EDID on
+  `GMBUS_PIN_DPC` (connected only with an EDID). An LVDS chip runs the firmware's mode (`dvo_firmware_mode`) when it reads one, else
+  the DMT modes; it is a panel (no PWM of its own here).
+- TV: detection needs a pipe that is neither used by this driver nor running (a firmware pipe is never borrowed); with both pipes busy
+  the TV keeps its last state. The offered modes are the source sizes 640x480, 800x600, 1024x768, 1280x720 and 1920x1080 that the
+  standard's plan accepts; the preferred one is the largest that fits inside the default margins. The standard comes from
+  `DisplayDeviceConfig::tv_standard` (NTSC-M) or `set_tv_standard`, which re-lights a TV on the screen. A TV pipe is not taken over by
+  fastboot (the readout cannot give back the source mode).
+- i965GM TV: the pipe is marked while the TV drives it; its vblank timestamps use the pixel counter divided by the horizontal total and
+  the frame counter is the software vblank count.
+- SDVO LVDS: the panel's mode from VBT blocks 22 and 23 (block 22's panel type picks one of the four DTDs), else the EDID behind the
+  chip. The pipe runs the chip's preferred input timing (12.13.2 steps 1 and 2); a chip that proposes another active size is refused
+  (`InvalidArgument`), since the plane shows the panel's size. Not taken over by fastboot.
+- PSR: only on the eDP panel of DDI A on Haswell/Broadwell, when the sink reports PSR and `plan_psr` accepts the mode with the VBT's
+  settings; the error interrupt stays masked (a PSR error only costs power). Disabled before every mode set, suspend and reset
+  recovery (best effort: a stuck idle wait does not stop the mode set) with the maximum-sleep workaround armed, re-enabled after the
+  panel lights. Front-buffer flushing: `present()` (the `IGraphicsProcessingUnit` hook) forces an exit through `CURSURFLIVE` when the
+  framebuffer was drawn into since the last call; a client that draws without calling `present()` sees the panel's stale picture
+  until the next exit event.
+- Fixed in pass 20: `mode_drivable` passed connector 0 to `target_of` for every connector (the plan check used the wrong output
+  kind for all but the first connector).
+
 ## Integration requests
 
 ### R1: build the unit into the x86-64 kernel
 - File: src/Hardware/Driver/Units.list
 - Change: add the line `src/Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy` (after the AMD display units whose `Dpcd.cpp`, `DpLinkTrain.cpp`,
-  `I2cEdid.cpp` and `HdmiInfoframe.cpp` it uses, and before the wave 2 Intel family units that include it), through
+  `I2cEdid.cpp` and `HdmiInfoframe.cpp`, and the `FramebufferGpu.cpp`, `Font8x16.cpp` and `Monitor/Edid.cpp` it uses (all already in the kernel), and before the wave 2 Intel family units that include it), through
   `scripts/driver-unit-integrate.sh src/Hardware/GraphicsProcessingUnit/Intel/DisplayLegacy --apply`.
 - Why: the kernel does not compile or link the unit yet.
-- Without it: the unit is checked only by `driver-unit-check.sh` (kernel flags, all 46 host tests).
+- Without it: the unit is checked only by `driver-unit-check.sh` (kernel flags, all 52 host tests).
 
 ### R2: a C6 hold for Valleyview/Cherryview Punit sideband requests
 - File: the CPU idle / power-management layer (a new provider class implementing `hardware::intel_display_legacy::ICStateGuard` from
@@ -721,13 +904,18 @@ packet), IntelDisplayLegacyLvdsTest, IntelDisplayLegacyPowerFeaturesTest (vblank
 IntelDisplayLegacyFbcTest, IntelDisplayLegacyVbtTest, IntelDisplayLegacyReadoutTest, IntelDisplayLegacyModeSetTest, IntelDisplayLegacyPchModeSetTest,
 IntelDisplayLegacyVlvModeSetTest, IntelDisplayLegacyHswModeSetTest, IntelDisplayLegacySdvoTest, IntelDisplayLegacyDvoTest,
 IntelDisplayLegacyTvTest, IntelDisplayLegacyPsrTest, IntelDisplayLegacyDsiTest, IntelDisplayLegacyDsiSequenceTest (truncation and
-bit flips), IntelDisplayLegacyDsiBacklightTest, IntelDisplayLegacyEngineTest. The two threaded tests
+bit flips), IntelDisplayLegacyDsiBacklightTest, IntelDisplayLegacyEngineTest, IntelDisplayLegacyMstTest (truncation and bit flips of the
+sideband replies), IntelDisplayLegacyOutputsTest, IntelDisplayLegacyDisplayDeviceTest (the device model of
+`tests/FakeIntelDisplayLegacyMachine.hpp`), IntelDisplayLegacyDisplayDeviceOutputsTest, IntelDisplayLegacyDisplayDeviceVlvTest
+(Valleyview eDP on the same machine with its own Punit, CCK, pipe, PLL lock and second-sequencer models). The two threaded tests
 (IntelDisplayLegacySidebandTest, IntelDisplayLegacyInterruptsTest) were also built with `-fsanitize=thread` (the source and flag lines of
 `scripts/driver_units.py test-command <test> --unit <folder>`, output in `build/hosttmp/`) and pass with no report (reviews of
 2026-12-22 and 2026-12-23). Every
-test line names `AMD/Dpcd.cpp` and `AMD/DpLinkTrain.cpp` (already in the kernel) because the DP port sources use them. The
+test line names `AMD/Dpcd.cpp` and `AMD/DpLinkTrain.cpp` (already in the kernel) because the DP port sources use them, and
+`FramebufferGpu.cpp`, `Font8x16.cpp`, `Monitor/Edid.cpp`, `AMD/HdmiInfoframe.cpp` and `AMD/I2cEdid.cpp` because the display device is
+part of `@unit`. The
 sequence tests share the rig of `tests/FakeIntelDisplayLegacyRig.hpp` (register model, mailboxes, Punit model).
 
-On real hardware: the unit has no registration and prints no boot-log line of its own (P1 to P3); a family unit that uses it should
+On real hardware: the unit has no registration and prints no boot-log line of its own (P3); a family unit that uses it should
 log the platform and PCH from `IntelDisplayLegacyPlatform`, the CDCLK readout, the VBT status (`vbt_status_name`) and the
 `compare_readout` result of the firmware's pipe first, as those are the parts every later step depends on.

@@ -618,6 +618,60 @@ static void test_dtd_and_generic() {
   CHECK(v.parse(chip_of(Platform::Broadwell, Pch::LynxPointLp), {}, &info) == VbtStatus::Ok && !info.panel.has_mode);
 }
 
+// The SDVO LVDS panel (blocks 22 and 23): block 22's panel type picks one of block 23's four DTDs; a type past them, a block 23 cut
+// short before the chosen DTD, a missing block 22 or an empty DTD give no mode.
+static void test_sdvo_panel() {
+  VbtBlock options{22, {}};
+  options.grow(22);
+  options.put8(2, 2);
+  VbtBlock dtds{23, {}};
+  dtds.grow(72);
+  for (uint32_t i = 0; i < 4; ++i) put_dtd(dtds, 18 * i, 7100 + 100 * i, 1024 + 128 * i);
+  const Chip chip = chip_of(Platform::I945GM, Pch::None);
+  Vbt v;
+  VbtInfo info;
+  std::vector<uint8_t> image = build_vbt(160, {options, dtds});
+  CHECK(Vbt::open(view(image), &v) == VbtStatus::Ok && v.parse(chip, {}, &info) == VbtStatus::Ok);
+  CHECK(info.sdvo_panel.panel_type == 2 && info.sdvo_panel.has_mode);
+  CHECK(info.sdvo_panel.fixed_mode.hdisplay == 1280 && info.sdvo_panel.fixed_mode.clock_khz == 73000 &&
+        info.sdvo_panel.fixed_mode.vdisplay == 800);
+  // Panel type 3: the last DTD.
+  options.put8(2, 3);
+  image = build_vbt(160, {options, dtds});
+  CHECK(Vbt::open(view(image), &v) == VbtStatus::Ok && v.parse(chip, {}, &info) == VbtStatus::Ok);
+  CHECK(info.sdvo_panel.has_mode && info.sdvo_panel.fixed_mode.hdisplay == 1408);
+  // A type past the four DTDs.
+  options.put8(2, 4);
+  image = build_vbt(160, {options, dtds});
+  CHECK(Vbt::open(view(image), &v) == VbtStatus::Ok && v.parse(chip, {}, &info) == VbtStatus::Ok);
+  CHECK(info.sdvo_panel.panel_type == 4 && !info.sdvo_panel.has_mode);
+  // Block 23 cut in the middle of the chosen DTD.
+  options.put8(2, 2);
+  VbtBlock short_dtds = dtds;
+  short_dtds.data.resize(18 * 2 + 10);
+  image = build_vbt(160, {options, short_dtds});
+  CHECK(Vbt::open(view(image), &v) == VbtStatus::Ok && v.parse(chip, {}, &info) == VbtStatus::Ok && !info.sdvo_panel.has_mode);
+  // Without block 22, and with an empty DTD.
+  image = build_vbt(160, {dtds});
+  CHECK(Vbt::open(view(image), &v) == VbtStatus::Ok && v.parse(chip, {}, &info) == VbtStatus::Ok && !info.sdvo_panel.has_mode);
+  VbtBlock blank{23, {}};
+  blank.grow(72);
+  image = build_vbt(160, {options, blank});
+  CHECK(Vbt::open(view(image), &v) == VbtStatus::Ok && v.parse(chip, {}, &info) == VbtStatus::Ok && !info.sdvo_panel.has_mode);
+  // Every single-bit flip of the two blocks parses without a fault (the DTD may change, never past the block).
+  image = build_vbt(160, {options, dtds});
+  const size_t start = image.size() - (3 + 72) - (3 + 22);
+  for (size_t at = start; at < image.size(); ++at) {
+    for (uint32_t bit = 0; bit < 8; ++bit) {
+      std::vector<uint8_t> flipped = image;
+      flipped[at] = static_cast<uint8_t>(flipped[at] ^ (1u << bit));
+      Vbt fv;
+      VbtInfo fi;
+      if (Vbt::open(view(flipped), &fv) == VbtStatus::Ok) (void)fv.parse(chip, {}, &fi);
+    }
+  }
+}
+
 static void test_backlight_and_edp() {
   Vbt v;
   VbtInfo info;
@@ -884,6 +938,7 @@ int main() {
   test_lfp_pointers();
   test_dtd_and_generic();
   test_backlight_and_edp();
+  test_sdvo_panel();
   test_truncation_and_flips();
   test_opregion();
   if (g_failed) {

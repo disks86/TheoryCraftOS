@@ -631,6 +631,17 @@ DisplayStatus IntelDisplayLegacyPchModeSet::switch_off_firmware(const PipeReadou
   return first;
 }
 
+DisplayStatus IntelDisplayLegacyPchModeSet::switch_off_firmware_pipe(uint8_t pipe, const ReadoutClocks& clocks) {
+  if (!pch_mode_set_chip(io_.chip())) [[unlikely]] return DisplayStatus::WrongPlatform;
+  if (pipe >= pipe_count_) [[unlikely]] return DisplayStatus::InvalidArgument;
+  if (pipes_[pipe].in_use) [[unlikely]] return DisplayStatus::WrongState;
+  PipeReadout firmware;
+  const DisplayStatus status = read_pipe(io_, pipe, clocks, &firmware);
+  if (status != DisplayStatus::Ok) [[unlikely]] return status;
+  if (!(firmware.active || firmware.clock.source != ClockSource::None)) return DisplayStatus::Ok;
+  return switch_off_firmware(firmware);
+}
+
 DisplayStatus IntelDisplayLegacyPchModeSet::take_over(const PchPipePlan& plan, IModeSetEncoder& encoder, const ReadoutClocks& clocks,
                                                       TakeoverResult* result, ArrayView<const Rgb16> gamma) {
   if (!pch_mode_set_chip(io_.chip())) [[unlikely]] return DisplayStatus::WrongPlatform;

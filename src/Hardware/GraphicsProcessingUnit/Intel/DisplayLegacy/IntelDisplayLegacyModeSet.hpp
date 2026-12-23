@@ -78,6 +78,9 @@ class IModeSetEncoder {
   // The DisplayPort port number (0 A to 3 D) and whether the sink takes enhanced framing (Cougar Point TRANS_DP_CTL, section 12.6).
   [[nodiscard]] virtual Optional<uint8_t> dp_port() const { return {}; }
   [[nodiscard]] virtual bool dp_enhanced_framing() const { return false; }
+  // DisplayPort MST (Haswell/Broadwell, section 12.24): the time slots the stream takes for `mode` at `bpc`; empty for SST and every
+  // other output. The sequence then writes the stream's M/N with TU = the slot count (DisplaySkylakeAndLater.md 12.5.5).
+  [[nodiscard]] virtual Optional<uint32_t> dp_mst_slots(const DisplayMode&, uint32_t /*bpc*/) const { return {}; }
   // Before the PLL is enabled (Valleyview/Cherryview: the port register without its enable bit and the PHY steps of section 12.21;
   // nothing on the other platforms' ports).
   [[nodiscard]] virtual DisplayStatus pre_pll_enable(const EncoderContext&) { return DisplayStatus::Ok; }
@@ -271,6 +274,9 @@ class IntelDisplayLegacyGmchModeSet final : public IPipeLifecycle {
   // the pipe is switched off and the plan is set with enable_pipe(). `clocks` are the PLL references for the readout.
   [[nodiscard]] DisplayStatus take_over(const GmchPipePlan& plan, IModeSetEncoder& encoder, const ReadoutClocks& clocks,
                                         TakeoverResult* result = nullptr, ArrayView<const Rgb16> gamma = {});
+  // Section 7.1 step 9 for a pipe the caller does not keep: whatever the firmware lit on `pipe` (read as section 7.8 reads it) is
+  // switched off as take_over() switches off a mismatching pipe. Ok when nothing runs there; WrongState for a pipe in use by this object.
+  [[nodiscard]] DisplayStatus switch_off_firmware_pipe(uint8_t pipe, const ReadoutClocks& clocks);
   // Section 12.11 load detection on a part without CRT hotplug. When a pipe of this object already drives `crt` it is used; otherwise
   // a free pipe is lit with the 640x480 mode through `crt` for the detection and switched off again afterwards. WrongState when every
   // pipe is in use by other outputs.

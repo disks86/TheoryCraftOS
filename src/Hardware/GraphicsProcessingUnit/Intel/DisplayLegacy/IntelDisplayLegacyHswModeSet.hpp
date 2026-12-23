@@ -123,6 +123,9 @@ class IntelDisplayLegacyHswModeSet final : public IPipeLifecycle {
   // when nothing else uses it) and sets the plan.
   [[nodiscard]] DisplayStatus take_over(const HswPipePlan& plan, IModeSetEncoder& encoder, const ReadoutClocks& clocks,
                                         TakeoverResult* result = nullptr, ArrayView<const Rgb16> gamma = {});
+  // Section 7.1 step 9 for a pipe the caller does not keep: whatever the firmware lit on `pipe` (read as section 7.8 reads it) is
+  // switched off as take_over() switches off a mismatching pipe. Ok when nothing runs there; WrongState for a pipe in use by this object.
+  [[nodiscard]] DisplayStatus switch_off_firmware_pipe(uint8_t pipe, const ReadoutClocks& clocks);
   [[nodiscard]] DisplayStatus update_watermarks();
   [[nodiscard]] DisplayStatus set_plane_watermark_state(uint8_t pipe, const WmPlane& sprite, const WmPlane& cursor);
 

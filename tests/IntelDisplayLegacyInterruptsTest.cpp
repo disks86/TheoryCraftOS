@@ -543,6 +543,28 @@ static void test_counters() {
   CHECK(g.flip_done(1, 0x40000, &done) == DisplayStatus::Ok && done);
   CHECK(g.flip_done(1, 0x80000, &done) == DisplayStatus::Ok && !done);
   CHECK(g.flip_done(2, 0, &done) == DisplayStatus::InvalidArgument);
+  // The line for timestamps (12.13.4, 14.5): G4x from PIPEDSL; i965GM from the pixel counter (23:0 / htotal), from PIPEDSL once the TV
+  // encoder drives the pipe (and the frame count is the counted vblanks then).
+  uint32_t line = 0;
+  CHECK(g.scanout_line(1, 0, &line) == DisplayStatus::Ok && line == 0x123);
+  CHECK(g.scanout_line(2, 1000, &line) == DisplayStatus::InvalidArgument && g.scanout_line(0, 1000, nullptr) == DisplayStatus::InvalidArgument);
+  Rig gm(Platform::I965GM, Pch::None, true);
+  gm.mmio.poke(0x70044, 0x05000000u | (1000u * 300u + 17u));
+  gm.mmio.poke(0x70040, 0x0002);
+  gm.mmio.poke(0x70000, 42);
+  DisplayInterrupts t(gm.io, {});
+  CHECK(!t.uses_scanline_counter(0));
+  CHECK(t.scanout_line(0, 1000, &line) == DisplayStatus::Ok && line == 300);
+  CHECK(t.scanout_line(0, 0, &line) == DisplayStatus::InvalidArgument);
+  CHECK(t.frame_counter(0).value == 0x0205u && !t.frame_counter(0).software);
+  t.set_scanline_counter(0, true);
+  CHECK(t.uses_scanline_counter(0) && !t.uses_scanline_counter(1));
+  CHECK(t.scanout_line(0, 0, &line) == DisplayStatus::Ok && line == 42);
+  CHECK(t.frame_counter(0).software && t.frame_counter(0).value == t.vblank_count(0));
+  t.set_scanline_counter(5, true);   // no such pipe: ignored
+  CHECK(!t.uses_scanline_counter(5));
+  t.set_scanline_counter(0, false);
+  CHECK(!t.uses_scanline_counter(0) && t.scanout_line(0, 1000, &line) == DisplayStatus::Ok && line == 300);
   // Valleyview: the pipe block moves with DB.
   Rig vlv(Platform::Valleyview);
   vlv.mmio.poke(0x1F0040, 77);

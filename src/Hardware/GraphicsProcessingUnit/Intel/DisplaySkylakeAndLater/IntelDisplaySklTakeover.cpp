@@ -139,7 +139,8 @@ TakeoverStatus IntelDisplaySklTakeover::read_port(uint8_t port, FirmwareState* s
   if (port == kNoPort || state->find_port(port) || state->ports >= kPortCount) return TakeoverStatus::Ok;
   FirmwarePort& fp = state->port[state->ports++];
   fp.port = port;
-  if (!parts_.pll || info_.version >= 14) return TakeoverStatus::Ok;   // 14+: the PLL is the PHY's (unknown here)
+  if (info_.version >= 14) return read_phy_pll(&fp);   // 14+: the PLL is the PHY's (12.6.5, 12.6.6)
+  if (!parts_.pll) return TakeoverStatus::Ok;
   int index = -1;
   const PllStatus routed = parts_.pll->read_routing(port, &index);
   if (routed == PllStatus::DeviceLost) [[unlikely]] return TakeoverStatus::DeviceNotAnswering;
@@ -150,6 +151,33 @@ TakeoverStatus IntelDisplaySklTakeover::read_port(uint8_t port, FirmwareState* s
   if (read != PllStatus::Ok) return TakeoverStatus::Ok;   // a state the read-out cannot express: left unknown
   fp.pll = index;
   fp.pll_enabled = enabled;
+  fp.port_clock = enabled ? fp.state.port_clock : 0;
+  return TakeoverStatus::Ok;
+}
+
+TakeoverStatus IntelDisplaySklTakeover::read_phy_pll(FirmwarePort* fp) {
+  // A message-bus failure leaves the port's PLL unknown (the mode is then not kept); an all-ones MMIO read is a lost device.
+  if (parts_.lt && parts_.lt->is_lt(fp->port)) {
+    IntelDisplaySklLtPhy::Readout lt;
+    const Cx0Status s = parts_.lt->readout(fp->port, &lt);
+    if (lt.valfreq == kAllOnes) [[unlikely]] return TakeoverStatus::DeviceNotAnswering;
+    if (s != Cx0Status::Ok) [[unlikely]] return TakeoverStatus::Ok;
+    fp->phy = PhyPll::Lt;
+    fp->lt = lt;
+    fp->pll_enabled = lt.pll_enabled;
+    fp->port_clock = lt.pll_enabled ? lt.port_clock : 0;
+    return TakeoverStatus::Ok;
+  }
+  if (parts_.cx0 && parts_.cx0->is_cx0(fp->port)) {
+    Cx0PllReadout cx0;
+    const Cx0Status s = parts_.cx0->readout(fp->port, &cx0);
+    if (cx0.valfreq == kAllOnes) [[unlikely]] return TakeoverStatus::DeviceNotAnswering;
+    if (s != Cx0Status::Ok) [[unlikely]] return TakeoverStatus::Ok;
+    fp->phy = PhyPll::Cx0;
+    fp->cx0 = cx0;
+    fp->pll_enabled = cx0.pll_enabled || (cx0.thunderbolt && cx0.port_clock != 0);
+    fp->port_clock = fp->pll_enabled ? cx0.port_clock : 0;
+  }
   return TakeoverStatus::Ok;
 }
 

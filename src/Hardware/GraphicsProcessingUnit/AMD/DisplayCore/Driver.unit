@@ -55,6 +55,8 @@ source: AmdDisplayDml.cpp
 source: AmdDisplayFams2.cpp
 source: AmdDisplayDlg.cpp
 source: AmdDisplayDceScanout.cpp
+source: AmdDisplayFams.cpp
+source: AmdDisplayDpia.cpp
 
 test: AmdDisplayVersionTest tests/AmdDisplayVersionTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
 test: AmdDisplayDmubTest tests/AmdDisplayDmubTest.cpp tests/HostThreads.cpp @unit -pthread
@@ -89,3 +91,5 @@ test: AmdDisplayDmlTest tests/AmdDisplayDmlTest.cpp tests/KernelStubs.cpp src/Ke
 test: AmdDisplayFams2Test tests/AmdDisplayFams2Test.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
 test: AmdDisplayDlgTest tests/AmdDisplayDlgTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
 test: AmdDisplayDceScanoutTest tests/AmdDisplayDceScanoutTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayFamsTest tests/AmdDisplayFamsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit
+test: AmdDisplayDpiaTest tests/AmdDisplayDpiaTest.cpp tests/HostThreads.cpp @unit -pthread

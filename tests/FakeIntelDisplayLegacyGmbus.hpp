@@ -26,7 +26,8 @@
 //   data may move, HW_WAIT_PHASE once the byte count is done, SATOER for a NAK and ACTIVE until the stop. `hang` makes the engine
 //   never become ready (the fallback case).
 // - FakeDdcLines: the GPIO register of the pin pair as two open-drain lines (wired AND of the host and the device) and a pin-level
-//   I2C slave in front of FakeDdcDevices: start and stop detection, bits sampled on the rising clock edge, the device changing the
+//   I2C slave in front of FakeDdcDevices (or any ILineDevice): start and stop detection, bits sampled on the rising clock edge, the
+//   device changing the
 //   data line after the falling edge, acknowledges. `stretch` makes the device hold the clock low.
 #pragma once
 #include <stdint.h>
@@ -51,7 +52,24 @@ struct HostAllocator final : allocators::IAllocator {
   void deallocate(void* p) override { free(p); }
 };
 
-class FakeDdcDevices {
+// The byte-level side of a device behind the pin-level slave (FakeDdcLines).
+class ILineDevice {
+ public:
+  virtual void start() = 0;
+  virtual void stop() = 0;
+  // The address byte (7-bit address << 1 | read); true if a device acknowledges it.
+  virtual bool address(uint8_t byte) = 0;
+  // A byte the host writes; true if acknowledged.
+  virtual bool write(uint8_t byte) = 0;
+  virtual uint8_t read() = 0;
+  // An IVCH-style read: the host sends a register byte after the address with the read bit.
+  [[nodiscard]] virtual bool register_after_read() const { return false; }
+
+ protected:
+  ~ILineDevice() = default;
+};
+
+class FakeDdcDevices final : public ILineDevice {
  public:
   static constexpr uint8_t kEdid = 0x50, kSegment = 0x30;
 
@@ -67,19 +85,19 @@ class FakeDdcDevices {
   uint8_t ivch_address = 0x02;
   std::map<uint8_t, uint16_t> ivch;
 
-  [[nodiscard]] bool register_after_read() const { return ivch_present && address_ == ivch_address; }
+  [[nodiscard]] bool register_after_read() const override { return ivch_present && address_ == ivch_address; }
 
-  void start() {
+  void start() override {
     ++starts;
     address_ = -1;
   }
-  void stop() {
+  void stop() override {
     ++stops;
     segment_ = 0;
     address_ = -1;
   }
   // The address byte (7-bit address << 1 | read); true if a device acknowledges it.
-  bool address(uint8_t byte) {
+  bool address(uint8_t byte) override {
     const uint8_t a = byte >> 1;
     reading_ = byte & 1u;
     if (ivch_present && a == ivch_address) {
@@ -97,7 +115,7 @@ class FakeDdcDevices {
     return true;
   }
   // A byte the host writes; true if acknowledged.
-  bool write(uint8_t byte) {
+  bool write(uint8_t byte) override {
     if (ivch_present && address_ == ivch_address) {
       if (reading_ || ivch_count_ == 0) {
         ivch_reg_ = byte;
@@ -123,7 +141,7 @@ class FakeDdcDevices {
     }
     return false;
   }
-  uint8_t read() {
+  uint8_t read() override {
     if (ivch_present && address_ == ivch_address) {
       const uint16_t value = ivch.count(ivch_reg_) ? ivch[ivch_reg_] : 0;
       return static_cast<uint8_t>(ivch_byte_++ == 0 ? value : value >> 8);
@@ -270,7 +288,7 @@ class FakeGmbus {
 
 class FakeDdcLines {
  public:
-  FakeDdcLines(Rig& rig, FakeDdcDevices& devices, uint32_t gpio) : rig_(rig), devices_(devices) {
+  FakeDdcLines(Rig& rig, ILineDevice& devices, uint32_t gpio) : rig_(rig), devices_(devices) {
     offset_ = rig.io.map().address(dl::reg::kGpio, gpio);
     rig.mmio.define(offset_)
         .on_write([this](uint64_t v) { written(static_cast<uint32_t>(v)); })
@@ -394,7 +412,7 @@ class FakeDdcLines {
   }
 
   Rig& rig_;
-  FakeDdcDevices& devices_;
+  ILineDevice& devices_;
   uint64_t offset_ = 0;
   uint32_t keep_ = 0;
   bool host_scl_low_ = false, host_sda_low_ = false, dev_sda_low_ = false;

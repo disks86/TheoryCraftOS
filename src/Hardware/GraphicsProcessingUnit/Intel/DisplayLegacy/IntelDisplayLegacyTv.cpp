@@ -496,9 +496,11 @@ DisplayStatus detect_tv_connector(IntelDisplayLegacyGmchModeSet& mode_set, Intel
   for (uint8_t pipe = 0; pipe < pipes; ++pipe) {
     if (mode_set.encoder(pipe) == &encoder) return encoder.tv().detect(pipe, mode_set.plan(pipe)->request.mode, interrupts, connector);
   }
+  // A free pipe: one the mode set does not use and whose transcoder is off (a pipe a previous driver still runs is not borrowed).
   uint8_t free = pipes;
+  const DisplayIo& io = encoder.tv().io();
   for (uint8_t pipe = 0; pipe < pipes && free == pipes; ++pipe) {
-    if (!mode_set.pipe_in_use(pipe)) free = pipe;
+    if (!mode_set.pipe_in_use(pipe) && (io.read(reg::kTransconf, pipe) & reg::kTransconfEnable) == 0) free = pipe;
   }
   if (free == pipes) [[unlikely]] return DisplayStatus::WrongState;
   const Optional<GmchPipePlan> plan = plan_gmch_pipe(encoder.tv().chip(), gmch_tv_request(encoder.plan(), free), encoder);

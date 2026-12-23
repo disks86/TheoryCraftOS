@@ -31,7 +31,7 @@
 //   rate control per picture: qp 2 (VCN 1-4), qp_i 2 and qp_p 3 (VCN 5); bitstream: address 3, 4, size 5, offset 6; feedback: address 3, 4.
 // Every number here is written out from the document, independently of the code under test.
 //
-// The stand-in firmware codes the session's standard (session init dword 2: 1 H.264, 0 H.265).
+// The stand-in firmware codes the session's standard (session init dword 2: 1 H.264, 0 H.265, 2 AV1 from VCN 4).
 //
 // H.264 (CAVLC) is coded as an encoder that only knows two macroblock types: a P picture's macroblock that equals the
 // same macroblock of the reference picture (the reconstruction in the reference slot) is skipped, every other macroblock is I_PCM (its
@@ -52,6 +52,36 @@
 // SLICE_SEGMENT and DEPENDENT_SLICE_END (the first segment), se(QP - 26) for SLICE_QP_DELTA; then byte_alignment() and the slice data.
 // The reconstruction (before the in-loop filters) goes into the reconstructed slot; a decoder's pictures are within a small error of the
 // source (its deblocking smooths the 8 x 8 edges).
+//
+// AV1 (VCN 4 and 5; VideoCodecs.EncodeCommands.md parts 1 and 3) reads these packets besides the common ones: spec misc AV1 (0x00300001:
+// palette 2, mv precision 3, cdef mode 4, disable_cdf_update 5 (VCN 5: 40), disable_frame_end_update_cdf 6 (41), VCN 4 num_of_tiles 7), the bitstream
+// instructions (VCN 4 0x00300002, VCN 5 0x00300003), the CDF default table (0x19: use_cdf_default 2, the buffer address lo 3 / hi 4 on VCN
+// 4, hi 3 / lo 4 on VCN 5), on VCN 5 the tile configuration (0x00300002: columns 2, rows 3, widths 4.., heights 6.., groups 22, starts 23..,
+// ends 55.., mode 87, tile id 88, size bytes 89) and the AV1 encode params (0x00300004: ref_frames 2..8, lsm index 9, 10, order hint 11);
+// the reconstructed-picture slots' CDF / CDEF context offsets are context dwords 10 + 4i / 11 + 4i (VCN 4) and 17 + 15i / 18 + 15i (VCN 5).
+// The instruction stream is [size][instruction] (COPY: [size][1][bits][the bits, MSB first]; OBU_START: [12][2][start type]) up to END.
+// It is played the way the firmware does: COPY bits go into the open OBU, OBU_START opens one, OBU_SIZE ends its header (which must be
+// whole bytes), OBU_END writes the header, the leb128 size and the payload (a frame header OBU gets its trailing bits), and each syntax
+// group the firmware owns is written where its instruction stands, from what the stand-in coder chose: tile_info() (VCN 4: uniform, the
+// fewest tiles; VCN 5 writes context_update_tile_id only), quantization_params() (VCN 4) or base_q_idx (VCN 5) from the per-picture
+// quantiser, delta_q_present 0, no delta_lf, loop filter levels 0 with sharpness 0 and no deltas, no CDEF (the sequence has none),
+// tx_mode_select 0, allow_high_precision_mv from the mv precision, the interpolation filter EIGHTTAP (is_filter_switchable 0), and at
+// TILE_GROUP_OBU byte_alignment(), tile_start_and_end_present_flag 0 when there are several tiles, byte_alignment() and the tiles, each but
+// the last after its tile_size_minus_1 in four little-endian bytes. The tiles are coded by the CPU's Av1PictureEncoder for the frame the
+// header the session wrote describes (frame type, order hint, refresh flags and ref_frame_idx are read back from its bits and checked
+// against the packets), with the reference slot's reconstruction in every slot ref_frame_idx names; its reconstruction goes into the
+// reconstructed slot. A decoder reproduces the stand-in coder's reconstruction exactly.
+//
+// Generation kUvdEnc (0) models the UVD-ENC encoder of UVD 6.3 / 7 instead (VideoCodecs.md 10.5 and 10.6, VideoCodecs.EncodeCommands.md
+// parts 1 to 3, radeon_uvd_enc.c): the ring's IB_VM 0x102 (vmid, lo, hi, dwords), FENCE 3 (lo, hi, sequence) and TRAP 4; the packets
+// RENC_UVD_IB_PARAM_* (session info: 0 at 2, version 3, address hi, lo 4, 5; task info: total size 2; session init: aligned width 2,
+// height 3, padding 4, 5, pre-encode 6, 7; slice header: template 2..17, then 16 pairs (instruction, bits) from dword 18 with the
+// RENC_UVD_HEADER_INSTRUCTION_* ids END 0, DEPENDENT_SLICE_END 1, COPY 2, FIRST_SLICE 3, SLICE_SEGMENT 4, SLICE_QP_DELTA 5; encode params:
+// picture type 2, luma hi, lo 4, 5, chroma 6, 7, pitches 8, 9, reference 12, reconstructed 13; context: address hi, lo 2, 3, luma pitch 6,
+// chroma pitch 7, count 8, slot i luma / chroma offsets 9 + 2i, 10 + 2i (149 dwords); rate control per picture: qp 2; bitstream: address 3,
+// 4, size 5, offset 6; feedback: address 3, 4) and the operations RENC_UVD_IB_OP_* 0x08000001 .. 0x08000008. The session's standard is
+// H.265 (UVD-ENC codes nothing else), coded as above; the feedback is radeon_uvd_enc_feedback_t (status 0 at dword 3, has_bitstream 1 at 4,
+// the offset at 5, the size at 6, extra_bytes 0 at 9).
 #pragma once
 #include <stdint.h>
 #include <string.h>
@@ -60,6 +90,7 @@
 #include <map>
 #include <vector>
 #include "Hardware/Driver/DmaMemory.hpp"
+#include "Hardware/VideoCodec/Software/Av1PictureEncoder.hpp"
 #include "Hardware/VideoCodec/Software/H265Cabac.hpp"
 #include "RegisterModel.hpp"
 
@@ -85,16 +116,34 @@ class FakeAmdVideoVcnEncodeEngine {
                             kOpInitRc = 0x01000004, kOpInitRcVbv = 0x01000005, kH264SliceControl = 0x00200001, kH264SpecMisc = 0x00200002,
                             kH264EncodeParams = 0x00200003, kH264Deblocking = 0x00200004, kHevcSliceControl = 0x00100001,
                             kHevcSpecMisc = 0x00100002, kHevcDeblocking = 0x00100003, kV5HevcEncodeParams = 0x00100004;
-  static constexpr uint32_t kStandardHevc = 0, kStandardH264 = 1;
+  static constexpr uint32_t kStandardHevc = 0, kStandardH264 = 1, kStandardAv1 = 2;
+  static constexpr uint32_t kAv1SpecMisc = 0x00300001, kV4Av1Instructions = 0x00300002, kV5Av1TileConfig = 0x00300002,
+                            kV5Av1Instructions = 0x00300003, kV5Av1EncodeParams = 0x00300004, kCdfDefaultTable = 0x19;
+  static constexpr uint32_t kAv1CdfBytes = 22528;
+  static constexpr int kUvdEnc = 0;   // the generation of the UVD-ENC model
+  static constexpr uint32_t kUvdSessionInfo = 1, kUvdTaskInfo = 2, kUvdSessionInit = 3, kUvdLayerControl = 4, kUvdLayerSelect = 5,
+                            kUvdSliceControl = 6, kUvdSpecMisc = 7, kUvdRcSessionInit = 8, kUvdRcLayerInit = 9, kUvdRcPerPic = 0xA,
+                            kUvdSliceHeader = 0xB, kUvdEncodeParams = 0xC, kUvdQuality = 0xD, kUvdDeblocking = 0xE, kUvdIntraRefresh = 0xF,
+                            kUvdCtx = 0x10, kUvdBitstream = 0x11, kUvdFeedback = 0x12, kUvdOpInit = 0x08000001, kUvdOpClose = 0x08000002,
+                            kUvdOpEncode = 0x08000003, kUvdOpInitRc = 0x08000004, kUvdOpInitRcVbv = 0x08000005;
+  bool uvd_failed_status = false;   // UVD-ENC: the feedback reports a status other than 0
 
   struct Encode {
     uint32_t pic_type = 0, reference = 0, reconstructed = 0, qp = 0;
     uint32_t standard = 0;
     uint32_t skipped = 0, pcm = 0, intra = 0, bytes = 0;
-    std::vector<uint8_t> luma;   // H.265: the reconstructed luma (aligned width x height, before the in-loop filters)
+    std::vector<uint8_t> luma;   // H.265, AV1: the reconstructed luma (aligned width x height; H.265 before the in-loop filters)
+    // AV1: what the frame header said, the OBUs written (types), the tiles, the reconstructed slot's context offsets, the CDF packet.
+    uint32_t frame_type = 0, order_hint = 0, refresh = 0, ref_frame_idx[7] = {};
+    std::vector<uint32_t> obu_types;
+    uint32_t tiles = 0, instructions = 0;
+    uint32_t cdf_offset = 0, cdef_offset = 0, sdb_offset = 0;
+    bool use_cdf_default = false, cdf_matches = false;
+    uint32_t base_q_idx = 0, mv_precision = 0;
   };
   struct Session {
-    uint32_t width = 0, height = 0, standard = 0;
+    uint32_t width = 0, height = 0, standard = 0, wa_flags = 0;
+    std::map<uint32_t, uint32_t> order_hints;   // AV1: reconstructed slot -> its order hint
   };
 
   FakeAmdVideoVcnEncodeEngine(RegisterModel& mmio, uint64_t rptr_offset, int generation, const uint32_t* ring_words, uint32_t ring_dwords)
@@ -110,6 +159,9 @@ class FakeAmdVideoVcnEncodeEngine {
   std::vector<Encode> encoded;                          // every encode, in order
   std::map<uint64_t, Session> sessions;                 // session address -> aligned width, height, standard
   std::function<uint8_t*(uint64_t address, uint64_t bytes)> memory;
+  allocators::IAllocator* allocator = nullptr;   // AV1: for the stand-in coder
+  std::vector<uint8_t> expected_cdf;                       // AV1: what the CDF buffer must hold (empty: not checked)
+  std::vector<int> problem_lines;                          // AV1: where each problem was found (this file's lines, for diagnostics)
 
   void kick(uint32_t wptr) {
     if (stalled) return;
@@ -125,7 +177,9 @@ class FakeAmdVideoVcnEncodeEngine {
         case 0x0: i += 1; break;
         case 0x1: ++ends; i += 1; break;
         case 0x4: ++traps; i += 1; break;
-        case 0x2: {
+        case 0x2:
+        case 0x102: {
+          if ((words[i] == 0x102) != (generation_ == kUvdEnc)) ++unknown;   // VCN: IB 2; UVD-ENC: IB_VM 0x102
           const uint64_t address = (uint64_t{at(words, i + 3)} << 32) | at(words, i + 2);
           if (at(words, i + 1) != 0) ++unknown;   // the sessions run their IBs in VMID 0
           run_ib(address, at(words, i + 4));
@@ -153,6 +207,7 @@ class FakeAmdVideoVcnEncodeEngine {
   struct Task {
     uint64_t session = 0;
     std::vector<uint32_t> session_init, slice_header, enc_params, h264_params, hevc_params, ctx, ctx_override, bitstream, feedback, rc_per_pic;
+    std::vector<uint32_t> av1_spec_misc, av1_instructions, av1_tile_config, av1_params, av1_cdf;
     bool init = false;
   };
 
@@ -182,7 +237,97 @@ class FakeAmdVideoVcnEncodeEngine {
     run_task(std::vector<uint32_t>(ib.begin() + static_cast<long>(i), ib.end()));
   }
 
+  // UVD-ENC: the task in the UVD packets, turned into the VCN 1-3 layout the coder reads.
+  void run_task_uvd(const std::vector<uint32_t>& t) {
+    Task task;
+    std::vector<uint32_t> packets;
+    size_t task_start = 0;
+    uint32_t task_bytes = 0;
+    for (size_t i = 0; i < t.size();) {
+      const uint32_t size = t[i];
+      if (size < 8 || size % 4 != 0 || i + size / 4 > t.size()) {
+        ++unknown;
+        return;
+      }
+      const std::vector<uint32_t> p(t.begin() + static_cast<long>(i), t.begin() + static_cast<long>(i + size / 4));
+      const uint32_t pid = p[1];
+      packets.push_back(pid);
+      if (pid == kUvdSessionInfo) {
+        if (size != 0x18 || at(p, 2) != 0 || at(p, 3) != 0x00010001u) ++problems;
+        task.session = address(p, 4);
+      } else if (pid == kUvdTaskInfo) {
+        task_start = i;
+        task_bytes = at(p, 2);
+      } else if (pid == kUvdOpInit) {
+        task.init = true;
+      } else if (pid == kUvdOpClose) {
+        ++closes;
+        if (sessions.erase(task.session) == 0) ++problems;
+      } else if (pid == kUvdOpEncode) {
+        encode(task);
+      } else if (pid == kUvdOpInitRc || pid == kUvdOpInitRcVbv) {
+        ++rc_inits;
+      } else if (pid >= 0x08000006 && pid <= 0x08000008) {
+        // the preset
+      } else if (pid == kUvdSessionInit) {
+        if (size != 32) ++problems;
+        task.session_init = {32, 0, kStandardHevc, at(p, 2), at(p, 3), at(p, 4), at(p, 5)};
+      } else if (pid == kUvdSliceHeader) {
+        if (size != 200) ++problems;
+        static constexpr uint32_t kVcnIds[] = {0, 0x00010000, 1, 0x00010001, 0x00010002, 0x00010003};
+        task.slice_header.assign(50, 0);
+        for (uint32_t k = 0; k < 18; ++k) task.slice_header[k] = at(p, k);
+        for (uint32_t j = 0; j < 16; ++j) {
+          const uint32_t instruction = at(p, 18 + 2 * j);
+          task.slice_header[18 + 2 * j] = instruction < 6 ? kVcnIds[instruction] : 0xDEAD0000u + instruction;
+          task.slice_header[19 + 2 * j] = at(p, 19 + 2 * j);
+        }
+      } else if (pid == kUvdEncodeParams) {
+        if (size != 56) ++problems;
+        task.enc_params = {56, 0, at(p, 2), at(p, 3), at(p, 4), at(p, 5), at(p, 6), at(p, 7), at(p, 8), at(p, 9), at(p, 10), at(p, 12), at(p, 13)};
+      } else if (pid == kUvdCtx) {
+        if (size != 149 * 4 || at(p, 4) != 0) ++problems;
+        task.ctx.assign(8 + 2 * 34, 0);
+        task.ctx[2] = at(p, 2);
+        task.ctx[3] = at(p, 3);
+        task.ctx[5] = at(p, 6);
+        task.ctx[6] = at(p, 7);
+        task.ctx[7] = at(p, 8);
+        for (uint32_t k = 0; k < 2 * 34; ++k) task.ctx[8 + k] = at(p, 9 + k);
+      } else if (pid == kUvdBitstream) {
+        task.bitstream = p;
+      } else if (pid == kUvdFeedback) {
+        task.feedback = p;
+      } else if (pid == kUvdRcPerPic) {
+        task.rc_per_pic = p;
+        ++rc_per_pic_packets;
+        last_qp_ = at(p, 2);
+      } else if (pid == kUvdLayerControl || pid == kUvdLayerSelect || pid == kUvdSliceControl || pid == kUvdSpecMisc ||
+                 pid == kUvdRcSessionInit || pid == kUvdRcLayerInit || pid == kUvdQuality || pid == kUvdDeblocking || pid == kUvdIntraRefresh) {
+        // read, not modelled
+      } else {
+        ++unknown;
+      }
+      i += size / 4;
+    }
+    if (task_bytes != (t.size() - task_start) * 4) ++unknown;
+    task_packets.push_back(packets);
+    if (task.init) {
+      ++inits;
+      if (task.session_init.size() < 7) ++problems;
+      Session s;
+      s.width = at(task.session_init, 3);
+      s.height = at(task.session_init, 4);
+      s.standard = kStandardHevc;
+      sessions[task.session] = s;
+    }
+  }
+
   void run_task(const std::vector<uint32_t>& t) {
+    if (generation_ == kUvdEnc) {
+      run_task_uvd(t);
+      return;
+    }
     const Ids id = ids(generation_);
     Task task;
     std::vector<uint32_t> packets;
@@ -214,6 +359,18 @@ class FakeAmdVideoVcnEncodeEngine {
         ++rc_inits;
       } else if (pid >= 0x01000006 && pid <= 0x01000009) {
         // the preset
+      } else if (generation_ >= 4 && pid == kAv1SpecMisc) {
+        task.av1_spec_misc = p;
+      } else if (generation_ == 4 && pid == kV4Av1Instructions) {
+        task.av1_instructions = p;
+      } else if (generation_ >= 5 && pid == kV5Av1TileConfig) {
+        task.av1_tile_config = p;
+      } else if (generation_ >= 5 && pid == kV5Av1Instructions) {
+        task.av1_instructions = p;
+      } else if (generation_ >= 5 && pid == kV5Av1EncodeParams) {
+        task.av1_params = p;
+      } else if (generation_ >= 4 && pid == kCdfDefaultTable) {
+        task.av1_cdf = p;
       } else if (pid == id.session_init) {
         task.session_init = p;
       } else if (pid == id.slice_header) {
@@ -258,8 +415,14 @@ class FakeAmdVideoVcnEncodeEngine {
     if (task.init) {
       ++inits;
       const uint32_t standard = at(task.session_init, 2);
-      if (task.session_init.size() < 7 || (standard != kStandardH264 && standard != kStandardHevc)) ++problems;
-      sessions[task.session] = Session{at(task.session_init, 3), at(task.session_init, 4), standard};
+      if (task.session_init.size() < 7 || (standard != kStandardH264 && standard != kStandardHevc && !(standard == kStandardAv1 && generation_ >= 4)))
+        ++problems;
+      Session s;
+      s.width = at(task.session_init, 3);
+      s.height = at(task.session_init, 4);
+      s.standard = standard;
+      s.wa_flags = generation_ == 4 ? at(task.session_init, 11) : 0;
+      sessions[task.session] = s;
     }
   }
 
@@ -822,6 +985,10 @@ class FakeAmdVideoVcnEncodeEngine {
   void encode(const Task& task) {
     ++encodes;
     const auto session = sessions.find(task.session);
+    if (session != sessions.end() && session->second.standard == kStandardAv1) {
+      encode_av1(task, session->second);
+      return;
+    }
     const bool hevc = session != sessions.end() && session->second.standard == kStandardHevc;
     if (session == sessions.end() || task.enc_params.empty() || task.ctx.empty() || task.slice_header.size() != 50 || task.bitstream.empty() ||
         task.feedback.empty() ||
@@ -993,9 +1160,418 @@ class FakeAmdVideoVcnEncodeEngine {
     finish(task, out, bits);
   }
 
+  // --- AV1
+
+  void problem(int line) {
+    ++problems;
+    problem_lines.push_back(line);
+  }
+
+  // The tile geometry of AV1 5.9.15 for a frame (superblocks of 64), written out from the specification.
+  struct Av1Geometry {
+    uint32_t sb_cols = 0, sb_rows = 0, min_log2_cols = 0, max_log2_cols = 0, max_log2_rows = 0, min_log2_tiles = 0;
+    static uint32_t tile_log2(uint32_t block, uint32_t target) {
+      uint32_t k = 0;
+      while ((uint64_t{block} << k) < target) ++k;
+      return k;
+    }
+    Av1Geometry(uint32_t w, uint32_t h) {
+      const uint32_t mi_cols = 2 * ((w + 7) >> 3), mi_rows = 2 * ((h + 7) >> 3);
+      sb_cols = (mi_cols + 15) >> 4;
+      sb_rows = (mi_rows + 15) >> 4;
+      max_log2_cols = tile_log2(1, sb_cols < 64 ? sb_cols : 64);
+      max_log2_rows = tile_log2(1, sb_rows < 64 ? sb_rows : 64);
+      min_log2_cols = tile_log2(64, sb_cols);   // MAX_TILE_WIDTH 4096 / 64
+      const uint32_t area = tile_log2(2304, sb_cols * sb_rows);   // MAX_TILE_AREA 4096 * 2304 / 64^2
+      min_log2_tiles = min_log2_cols > area ? min_log2_cols : area;
+    }
+  };
+
+  // One instruction of the bitstream-instruction packet.
+  struct Instruction {
+    uint32_t type = 0, start_type = 0;
+    std::vector<uint8_t> bits;   // COPY: one entry a bit
+  };
+
+  // Splits the packet into instructions (false: a malformed stream).
+  static bool parse_instructions(const std::vector<uint32_t>& p, std::vector<Instruction>* out) {
+    size_t i = 2;
+    while (i < p.size()) {
+      const uint32_t size = p[i], type = at(p, i + 1);
+      if (size < 8 || size % 4 != 0 || i + size / 4 > p.size()) return false;
+      Instruction ins;
+      ins.type = type;
+      if (type == 1) {
+        const uint32_t n = at(p, i + 2);
+        if (n == 0 || size != 12 + (n + 31) / 32 * 4) return false;
+        for (uint32_t k = 0; k < n; ++k) ins.bits.push_back(static_cast<uint8_t>((p[i + 3 + k / 32] >> (31 - k % 32)) & 1));
+      } else if (type == 2) {
+        if (size != 12) return false;
+        ins.start_type = at(p, i + 2);
+      } else if (size != 8) {
+        return false;
+      }
+      out->push_back(ins);
+      i += size / 4;
+      if (type == 0) return i == p.size();
+    }
+    return false;   // no END
+  }
+
+  // Reads the copied bits in order (the frame header fields the session wrote).
+  struct CopyReader {
+    const std::vector<uint8_t>& bits;
+    size_t pos = 0;
+    bool overrun = false;
+    uint32_t u(uint32_t n) {
+      uint32_t v = 0;
+      for (uint32_t k = 0; k < n; ++k) {
+        if (pos >= bits.size()) { overrun = true; return 0; }
+        v = (v << 1) | bits[pos++];
+      }
+      return v;
+    }
+  };
+
+  void encode_av1(const Task& task, Session& session) {
+    const bool five = generation_ >= 5;
+    if (!allocator || task.enc_params.empty() || task.ctx.empty() || task.bitstream.empty() || task.feedback.empty() ||
+        !task.slice_header.empty() || !task.h264_params.empty() || !task.hevc_params.empty() ||
+        task.av1_spec_misc.size() != (five ? 50u : 12u) || task.av1_instructions.size() < 3 || task.av1_cdf.size() != 5 ||
+        (five && (task.ctx_override.empty() || task.av1_tile_config.size() != 90 || task.av1_params.size() != 12))) {
+      problem(__LINE__);
+      return;
+    }
+    const uint32_t width = session.width, height = session.height;
+    const std::vector<uint32_t>& e = task.enc_params;
+    const std::vector<uint32_t>& m = task.av1_spec_misc;
+    // disable_cdf_update and disable_frame_end_update_cdf: dwords 5, 6 (VCN 4), 40, 41 (VCN 5, after the CDEF strengths).
+    const uint32_t cdf_update_at = five ? 40 : 5;
+    Encode out;
+    out.standard = kStandardAv1;
+    out.pic_type = at(e, 2);
+    const bool p_picture = out.pic_type == 1;
+    if (five) {
+      out.reconstructed = at(e, 11);
+      const std::vector<uint32_t>& a = task.av1_params;
+      out.reference = p_picture ? at(a, 2) : 0xFFFFFFFFu;
+      for (uint32_t k = 0; k < 7; ++k)
+        if (at(a, 2 + k) != (p_picture ? out.reference : 0xFFFFFFFFu)) problem(__LINE__);
+      if (at(a, 9) != (p_picture ? 0u : 0xFFFFFFFFu) || at(a, 10) != 0xFFFFFFFFu) problem(__LINE__);
+    } else {
+      out.reference = at(e, 11);
+      out.reconstructed = at(e, 12);
+    }
+    out.qp = five ? (p_picture ? last_qp_p_ : last_qp_i_) : last_qp_;
+    out.base_q_idx = out.qp;
+    out.mv_precision = at(m, 3);
+    if (at(m, 2) != 0 || at(m, 4) != 0 || (out.mv_precision != 0 && out.mv_precision != 0x10) || out.qp == 0 || out.qp > 255) {
+      problem(__LINE__);   // palette, CDEF or a precision the stand-in coder does not model
+      return;
+    }
+
+    // The CDF default table: the session's buffer of 22 528 bytes.
+    const std::vector<uint32_t>& c = task.av1_cdf;
+    out.use_cdf_default = at(c, 2) == 1;
+    const uint64_t cdf_address = five ? address(c, 3) : (uint64_t{at(c, 4)} << 32) | at(c, 3);
+    const uint8_t* cdf = memory(cdf_address, kAv1CdfBytes);
+    if (!cdf) {
+      problem(__LINE__);
+      return;
+    }
+    out.cdf_matches = expected_cdf.size() == kAv1CdfBytes && memcmp(cdf, expected_cdf.data(), kAv1CdfBytes) == 0;
+
+    // Surfaces (as for H.264 and H.265).
+    const uint32_t luma_pitch = at(e, 8), chroma_pitch = at(e, 9);
+    const uint8_t* in_y = memory(address(e, 4), uint64_t{luma_pitch} * height);
+    const uint8_t* in_c = memory(address(e, 6), uint64_t{chroma_pitch} * (height / 2));
+    const uint64_t ctx = address(task.ctx, 2);
+    const uint32_t count = five ? at(task.ctx, 4) : at(task.ctx, 7);
+    const uint32_t rec_pitch = five ? at(task.ctx, 7) : at(task.ctx, 5), rec_cpitch = five ? at(task.ctx, 10) : at(task.ctx, 6);
+    if (!in_y || !in_c || out.reconstructed >= count || (p_picture && out.reference >= count) || rec_pitch < width ||
+        rec_cpitch < width / (five ? 2 : 1)) {
+      problem(__LINE__);
+      return;
+    }
+    auto slot_offsets = [&](uint32_t slot, uint64_t* luma, uint64_t* chroma) {
+      if (five) {
+        *luma = at(task.ctx_override, 2 + 3 * slot);
+        *chroma = at(task.ctx_override, 3 + 3 * slot);
+      } else {
+        *luma = at(task.ctx, 8 + 4 * slot);
+        *chroma = at(task.ctx, 9 + 4 * slot);
+      }
+    };
+    out.cdf_offset = five ? at(task.ctx, 17 + 15 * out.reconstructed) : at(task.ctx, 10 + 4 * out.reconstructed);
+    out.cdef_offset = five ? at(task.ctx, 18 + 15 * out.reconstructed) : at(task.ctx, 11 + 4 * out.reconstructed);
+    out.sdb_offset = task.ctx.back();
+    uint64_t rl = 0, rc = 0, fl = 0, fc = 0;
+    slot_offsets(out.reconstructed, &rl, &rc);
+    if (p_picture) slot_offsets(out.reference, &fl, &fc);
+    const uint32_t rec_crow = five ? rec_cpitch * 2 : rec_cpitch;
+    uint8_t* rec_y = memory(ctx + rl, uint64_t{rec_pitch} * height);
+    uint8_t* rec_c = memory(ctx + rc, uint64_t{rec_crow} * (height / 2));
+    const uint8_t* ref_y = p_picture ? memory(ctx + fl, uint64_t{rec_pitch} * height) : nullptr;
+    const uint8_t* ref_c = p_picture ? memory(ctx + fc, uint64_t{rec_crow} * (height / 2)) : nullptr;
+    if (!rec_y || !rec_c || (p_picture && (!ref_y || !ref_c))) {
+      problem(__LINE__);
+      return;
+    }
+
+    // The instructions, and the frame header fields of the first OBU's first copy after OBU_SIZE.
+    std::vector<Instruction> ins;
+    if (!parse_instructions(task.av1_instructions, &ins)) {
+      ++unknown;
+      return;
+    }
+    out.instructions = static_cast<uint32_t>(ins.size());
+    const std::vector<uint8_t>* header_bits = nullptr;
+    for (size_t k = 0; k + 1 < ins.size(); ++k)
+      if (ins[k].type == 3 && ins[k + 1].type == 1) {
+        header_bits = &ins[k + 1].bits;
+        break;
+      }
+    if (!header_bits) {
+      problem(__LINE__);
+      return;
+    }
+    CopyReader h{*header_bits};
+    const uint32_t show_existing = h.u(1);
+    out.frame_type = h.u(2);
+    const uint32_t show_frame = h.u(1);
+    const uint32_t error_resilient = out.frame_type == 0 ? 1 : h.u(1);
+    const uint32_t disable_cdf_update = h.u(1);
+    const uint32_t size_override = h.u(1);
+    out.order_hint = h.u(8);
+    uint32_t primary_ref_frame = 7;
+    out.refresh = 0xFF;
+    if (out.frame_type != 0) {
+      primary_ref_frame = h.u(3);
+      out.refresh = h.u(8);
+      if (h.u(1) != 0) problem(__LINE__);   // frame_refs_short_signaling
+      for (uint32_t& idx : out.ref_frame_idx) idx = h.u(3);
+    }
+    if (h.overrun || show_existing != 0 || show_frame != 1 || error_resilient != (out.frame_type == 0 ? 1u : 0u) || size_override != 0 ||
+        primary_ref_frame != 7 || out.frame_type != (p_picture ? 1u : 0u) || disable_cdf_update != at(m, cdf_update_at)) {
+      problem(__LINE__);
+      return;
+    }
+    if (five && at(task.av1_params, 11) != out.order_hint) problem(__LINE__);
+
+    // The planes in 16 bits: the source (NV12 input), the reference, the reconstruction.
+    const uint32_t cw = (width + 1) / 2, ch = (height + 1) / 2;
+    std::vector<uint16_t> sy(uint64_t{width} * height), su(uint64_t{cw} * ch), sv(su.size());
+    std::vector<uint16_t> fy(sy.size()), fu(su.size()), fv(su.size()), ry(sy.size()), ru(su.size()), rv(su.size());
+    for (uint32_t y = 0; y < height; ++y)
+      for (uint32_t x = 0; x < width; ++x) {
+        sy[uint64_t{y} * width + x] = in_y[uint64_t{y} * luma_pitch + x];
+        if (p_picture) fy[uint64_t{y} * width + x] = ref_y[uint64_t{y} * rec_pitch + x];
+      }
+    for (uint32_t y = 0; y < ch; ++y)
+      for (uint32_t x = 0; x < cw; ++x) {
+        su[uint64_t{y} * cw + x] = in_c[uint64_t{y} * chroma_pitch + 2 * x];
+        sv[uint64_t{y} * cw + x] = in_c[uint64_t{y} * chroma_pitch + 2 * x + 1];
+        if (p_picture) {
+          fu[uint64_t{y} * cw + x] = ref_c[uint64_t{y} * rec_crow + 2 * x];
+          fv[uint64_t{y} * cw + x] = ref_c[uint64_t{y} * rec_crow + 2 * x + 1];
+        }
+      }
+    using namespace hardware;
+    Av1EncPicture pic;
+    pic.seq.width = width;
+    pic.seq.height = height;
+    pic.seq.order_hint_bits = 8;
+    pic.type = p_picture ? Av1EncFrameType::Inter : Av1EncFrameType::Key;
+    pic.disable_cdf_update = disable_cdf_update != 0;
+    pic.disable_frame_end_update_cdf = at(m, cdf_update_at + 1) != 0;
+    pic.allow_high_precision_mv = out.mv_precision == 0;
+    pic.order_hint = out.order_hint;
+    pic.refresh_frame_flags = static_cast<uint8_t>(out.refresh);
+    pic.base_q_idx = static_cast<uint8_t>(out.qp);
+    const EncPlanes16 reference{ArrayView<const uint16_t>(fy.data(), fy.size()), ArrayView<const uint16_t>(fu.data(), fu.size()),
+                                ArrayView<const uint16_t>(fv.data(), fv.size()), width, height};
+    if (p_picture) {
+      const auto hint = session.order_hints.find(out.reference);
+      for (uint32_t k = 0; k < 7; ++k) {
+        pic.ref_frame_idx[k] = static_cast<uint8_t>(out.ref_frame_idx[k]);
+        Av1EncReference& slot = pic.slots[out.ref_frame_idx[k] & 7];
+        slot.valid = true;
+        slot.picture = reference;
+        slot.order_hint = hint != session.order_hints.end() ? hint->second : 0;
+        slot.frame_type = Av1EncFrameType::Inter;
+      }
+    }
+    if (!Av1PictureEncoder::tile_layout(width, height, &pic.tiles)) {
+      problem(__LINE__);
+      return;
+    }
+    out.tiles = pic.tiles.cols * pic.tiles.rows;
+    if (five) {
+      const std::vector<uint32_t>& t = task.av1_tile_config;
+      bool same = at(t, 2) == pic.tiles.cols && at(t, 3) == pic.tiles.rows && at(t, 22) == 1 && at(t, 23) == 0 && at(t, 55) == out.tiles - 1 &&
+                  at(t, 87) == 2 && at(t, 88) == 0 && at(t, 89) == 3;
+      for (uint32_t k = 0; k < pic.tiles.cols && k < 2; ++k) same = same && at(t, 4 + k) == pic.tiles.col_width_sb[k];
+      for (uint32_t k = 0; k < pic.tiles.rows && k < 16; ++k) same = same && at(t, 6 + k) == pic.tiles.row_height_sb[k];
+      if (!same) problem(__LINE__);
+    } else if (at(m, 7) != out.tiles) {
+      problem(__LINE__);
+    }
+    const EncPlanes16 source{ArrayView<const uint16_t>(sy.data(), sy.size()), ArrayView<const uint16_t>(su.data(), su.size()),
+                             ArrayView<const uint16_t>(sv.data(), sv.size()), width, height};
+    const EncWritablePlanes16 recon{ArrayView<uint16_t>(ry.data(), ry.size()), ArrayView<uint16_t>(ru.data(), ru.size()),
+                                    ArrayView<uint16_t>(rv.data(), rv.size()), width, height};
+    Av1PictureEncoder coder(*allocator);
+    ByteBuffer tile_data(*allocator);
+    List<Av1EncTile> tiles(*allocator);
+    Av1EncPostEncode post;
+    EncStatistics statistics;
+    if (coder.encode(pic, source, recon, &tile_data, &tiles, &post, &statistics) != Av1EncResult::Ok || post.primary_ref_frame != 7 ||
+        tiles.count() != out.tiles) {
+      problem(__LINE__);
+      return;
+    }
+    out.intra = static_cast<uint32_t>(statistics.intra);
+    out.skipped = static_cast<uint32_t>(statistics.skipped);
+    const Av1Geometry g(width, height);
+
+    // Plays the instructions.
+    std::vector<uint8_t> stream;
+    Bits obu_header, payload;
+    uint32_t header_bit_count = 0, obu_type = 0;
+    bool open = false, in_payload = false;
+    auto put_bits = [&](uint32_t value, uint32_t n) {
+      Bits& b = in_payload ? payload : obu_header;
+      b.put(value, n);
+      if (!in_payload) header_bit_count += n;
+    };
+    for (const Instruction& i : ins) {
+      if (i.type != 2 && i.type != 0 && !open) {
+        problem(__LINE__);
+        return;
+      }
+      switch (i.type) {
+        case 0: break;                                                       // END
+        case 1:                                                              // COPY
+          for (uint8_t b : i.bits) put_bits(b, 1);
+          break;
+        case 2:                                                              // OBU_START
+          if (open || i.start_type < 1 || i.start_type > 3) { problem(__LINE__); return; }
+          open = true;
+          in_payload = false;
+          obu_header = Bits();
+          payload = Bits();
+          header_bit_count = 0;
+          break;
+        case 3:                                                              // OBU_SIZE
+          if (in_payload || header_bit_count != 8) { problem(__LINE__); return; }
+          obu_type = (obu_header.bytes[0] >> 3) & 0xF;
+          if ((obu_header.bytes[0] & 0x87) != 0x02) problem(__LINE__);         // forbidden bit, extension flag, has_size_field 1, reserved
+          in_payload = true;
+          break;
+        case 4: {                                                            // OBU_END
+          if (!in_payload) { problem(__LINE__); return; }
+          if (obu_type == 3) {                                               // a frame header OBU: trailing_bits()
+            payload.bit(1);
+            payload.align_zero();
+          }
+          if (!payload.aligned()) { problem(__LINE__); return; }
+          stream.insert(stream.end(), obu_header.bytes.begin(), obu_header.bytes.end());
+          uint64_t size = payload.bytes.size();
+          do {
+            stream.push_back(static_cast<uint8_t>((size & 0x7F) | (size >= 0x80 ? 0x80 : 0)));
+            size >>= 7;
+          } while (size != 0);
+          stream.insert(stream.end(), payload.bytes.begin(), payload.bytes.end());
+          out.obu_types.push_back(obu_type);
+          open = false;
+          in_payload = false;
+          break;
+        }
+        case 5:                                                              // ALLOW_HIGH_PRECISION_MV
+          put_bits(pic.allow_high_precision_mv ? 1 : 0, 1);
+          break;
+        case 6:                                                              // DELTA_LF_PARAMS
+          if (post.delta_q_present) put_bits(0, 1);                        // delta_lf_present
+          break;
+        case 7:                                                              // READ_INTERPOLATION_FILTER
+          put_bits(0, 1);                                                    // is_filter_switchable
+          put_bits(0, 2);                                                    // EIGHTTAP
+          break;
+        case 8:                                                              // LOOP_FILTER_PARAMS
+          put_bits(0, 6);
+          put_bits(0, 6);
+          put_bits(0, 3);                                                    // sharpness
+          put_bits(0, 1);                                                    // loop_filter_delta_enabled
+          break;
+        case 9:
+          if (five) {                                                        // CONTEXT_UPDATE_TILE_ID
+            put_bits(post.tiles.context_update_tile_id, post.tiles.cols_log2 + post.tiles.rows_log2);
+          } else {                                                           // TILE_INFO
+            put_bits(1, 1);                                                  // uniform_tile_spacing_flag
+            for (uint32_t k = g.min_log2_cols; k < post.tiles.cols_log2; ++k) put_bits(1, 1);
+            if (post.tiles.cols_log2 < g.max_log2_cols) put_bits(0, 1);
+            const uint32_t min_rows = g.min_log2_tiles > post.tiles.cols_log2 ? g.min_log2_tiles - post.tiles.cols_log2 : 0;
+            for (uint32_t k = min_rows; k < post.tiles.rows_log2; ++k) put_bits(1, 1);
+            if (post.tiles.rows_log2 < g.max_log2_rows) put_bits(0, 1);
+            if (post.tiles.cols_log2 + post.tiles.rows_log2 > 0) {
+              put_bits(post.tiles.context_update_tile_id, post.tiles.cols_log2 + post.tiles.rows_log2);
+              put_bits(3, 2);                                                // tile_size_bytes_minus_1
+            }
+          }
+          break;
+        case 0xA:
+          put_bits(post.base_q_idx, 8);                                      // base_q_idx
+          if (!five) put_bits(0, 4);                                         // (VCN 4) the three delta_coded 0, using_qmatrix 0
+          break;
+        case 0xB:                                                            // DELTA_Q_PARAMS
+          if (post.base_q_idx != 0) {
+            put_bits(post.delta_q_present ? 1 : 0, 1);
+            if (post.delta_q_present) put_bits(post.delta_q_res, 2);
+          }
+          break;
+        case 0xC: break;                                                     // CDEF_PARAMS (enable_cdef 0)
+        case 0xD:                                                            // READ_TX_MODE
+          put_bits(0, 1);                                                    // tx_mode_select: TX_MODE_LARGEST
+          break;
+        case 0xE: {                                                          // TILE_GROUP_OBU
+          if (!in_payload) { problem(__LINE__); return; }
+          payload.align_zero();
+          if (out.tiles > 1) payload.bit(0);                                 // tile_start_and_end_present_flag
+          payload.align_zero();
+          const ConstByteView data = tile_data.view();
+          for (uint64_t k = 0; k < tiles.count(); ++k) {
+            const Av1EncTile& tile = tiles[k];
+            if (tile.size == 0 || tile.offset + tile.size > data.size()) { problem(__LINE__); return; }
+            if (k + 1 < tiles.count()) {
+              const uint32_t minus1 = static_cast<uint32_t>(tile.size - 1);
+              for (uint32_t byte = 0; byte < 4; ++byte) payload.put((minus1 >> (8 * byte)) & 0xFF, 8);
+            }
+            for (uint64_t b = 0; b < tile.size; ++b) payload.put(data[tile.offset + b], 8);
+          }
+          break;
+        }
+        default:
+          ++unknown;
+          return;
+      }
+    }
+    if (open) problem(__LINE__);
+
+    // The reconstruction into the reconstructed slot (NV12), its order hint for the frames that refer to it.
+    for (uint32_t y = 0; y < height; ++y)
+      for (uint32_t x = 0; x < width; ++x) rec_y[uint64_t{y} * rec_pitch + x] = static_cast<uint8_t>(ry[uint64_t{y} * width + x]);
+    for (uint32_t y = 0; y < ch; ++y)
+      for (uint32_t x = 0; x < cw; ++x) {
+        rec_c[uint64_t{y} * rec_crow + 2 * x] = static_cast<uint8_t>(ru[uint64_t{y} * cw + x]);
+        rec_c[uint64_t{y} * rec_crow + 2 * x + 1] = static_cast<uint8_t>(rv[uint64_t{y} * cw + x]);
+      }
+    session.order_hints[out.reconstructed] = out.order_hint;
+    out.luma.assign(ry.begin(), ry.end());
+    output(task, out, stream);
+  }
+
   // The NAL unit with emulation prevention into the bitstream buffer, and the feedback.
   void finish(const Task& task, Encode& out, const Bits& bits) {
-
     std::vector<uint8_t> nal = {0, 0, 0, 1};
     uint32_t zeros = 0;
     for (size_t k = 0; k < bits.bytes.size(); ++k) {
@@ -1007,6 +1583,11 @@ class FakeAmdVideoVcnEncodeEngine {
       nal.push_back(b);
       zeros = k > 0 && b == 0 ? zeros + 1 : 0;
     }
+    output(task, out, nal);
+  }
+
+  // The coded bytes into the bitstream buffer, and the feedback.
+  void output(const Task& task, Encode& out, const std::vector<uint8_t>& nal) {
     const uint32_t buffer_size = at(task.bitstream, 5), offset = at(task.bitstream, 6);
     uint8_t* bs = memory(address(task.bitstream, 3), buffer_size);
     uint8_t* fb = memory(address(task.feedback, 3), 36);
@@ -1020,6 +1601,22 @@ class FakeAmdVideoVcnEncodeEngine {
     }
     memcpy(bs + offset, nal.data(), nal.size());
     out.bytes = static_cast<uint32_t>(nal.size());
+    if (generation_ == kUvdEnc) {
+      // radeon_uvd_enc_feedback_t (40 bytes).
+      uint8_t* fb40 = memory(address(task.feedback, 3), 40);
+      if (!fb40) {
+        ++problems;
+        return;
+      }
+      uint32_t words[10] = {};
+      words[3] = uvd_failed_status ? 1u : 0u;
+      words[4] = 1;
+      words[5] = offset;
+      words[6] = corrupt_feedback ? buffer_size + 1 : out.bytes;
+      memcpy(fb40, words, sizeof(words));
+      encoded.push_back(out);
+      return;
+    }
     uint32_t words[9] = {};
     words[1] = 1;
     words[6] = out.bytes;

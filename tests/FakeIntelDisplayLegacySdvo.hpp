@@ -60,6 +60,11 @@ class FakeSdvoChip final : public hardware::II2cBus {
   std::map<uint8_t, uint8_t> forced_status;   // opcode -> a status to answer instead of running it
   uint8_t caps[8] = {0x04, 0x11, 0x02, 1, 3, 1, 0, 0};
   uint16_t attached = 0;
+  // Hotplug (opcodes 0x0C to 0x0F): the outputs the chip can signal, those set to signal, and the last interrupt's event source.
+  uint16_t hotplug_support = 0;
+  uint16_t hotplug_active = 0;
+  uint16_t interrupt_outputs = 0;
+  uint8_t interrupt_flags = 0;   // bit 0 ambient light, bit 1 HDMI audio encryption change
   bool input0_trained = true;
   uint8_t colorimetry_caps = 0x03;       // RGB256 | RGB220
   uint8_t preferred[16] = {};            // the DTD of GET_PREFERRED_INPUT_TIMING_PART1/2
@@ -169,9 +174,10 @@ class FakeSdvoChip final : public hardware::II2cBus {
   // The argument count of each opcode the unit sends (DisplayLegacy.Sdvo.md); -1: not modelled.
   static int expected_args(uint8_t op) {
     switch (op) {
+      case 0x0C: case 0x0E: case 0x0F:
       case 0x02: case 0x03: case 0x04: case 0x0B: case 0x1D: case 0x1E: case 0x1F: case 0x20: case 0x12: case 0x13: case 0x18: case 0x19:
       case 0x1B: case 0x1C: case 0x27: case 0x28: case 0x9D: case 0x8D: case 0x92: case 0x95: case 0x99: return 0;
-      case 0x05: case 0x11: case 0x93: return 2;
+      case 0x05: case 0x0D: case 0x11: case 0x93: return 2;
       case 0x07: return 4;
       case 0x10: case 0x21: case 0x7A: case 0x9F: case 0x8E: case 0x8B: case 0x91: case 0x9A: return 1;
       case 0x14: case 0x15: case 0x16: case 0x17: case 0x98: return 8;
@@ -221,6 +227,10 @@ class FakeSdvoChip final : public hardware::II2cBus {
       case 0x05: active = u16(0); break;
       case 0x07: in_out_map[0] = u16(0); in_out_map[1] = u16(2); break;
       case 0x0B: reply({static_cast<uint8_t>(attached), static_cast<uint8_t>(attached >> 8)}); break;
+      case 0x0C: reply({static_cast<uint8_t>(hotplug_support), static_cast<uint8_t>(hotplug_support >> 8)}); break;
+      case 0x0D: hotplug_active = u16(0); break;
+      case 0x0E: reply({static_cast<uint8_t>(hotplug_active), static_cast<uint8_t>(hotplug_active >> 8)}); break;
+      case 0x0F: reply({static_cast<uint8_t>(interrupt_outputs), static_cast<uint8_t>(interrupt_outputs >> 8), interrupt_flags}); break;
       case 0x10: target_input = args[0]; break;
       case 0x11: target_output = u16(0); break;
       case 0x14: input_timings.assign(args.begin(), args.end()); break;

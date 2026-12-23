@@ -93,6 +93,7 @@ enum Pipe : uint8_t { kPipeA = 0, kPipeB = 1, kPipeC = 2, kPipeD = 3 };
 enum Transcoder : uint8_t { kTranscoderA = 0, kTranscoderB = 1, kTranscoderC = 2, kTranscoderD = 3, kTranscoderEdp = 4, kTranscoderDsi0 = 5, kTranscoderDsi1 = 6 };
 // Ports A = 0 ... I = 8; TC1 = 3 ... TC6 = 8; on version 13+ PORT_D_XELPD = 7, PORT_E_XELPD = 8.
 enum Port : uint8_t { kPortA = 0, kPortB, kPortC, kPortD, kPortE, kPortF, kPortG, kPortH, kPortI, kPortCount };
+inline constexpr uint8_t kNoPort = 0xFF;   // no DDI (a VBT child without one, a transcoder that selects none)
 inline constexpr uint8_t kPortTc1 = 3;
 inline constexpr uint8_t kPortDXelpd = 7, kPortEXelpd = 8;
 enum Phy : uint8_t { kPhyA = 0, kPhyB, kPhyC, kPhyD, kPhyE, kPhyF, kPhyG, kPhyH, kPhyI, kPhyNone = 0xFF };
