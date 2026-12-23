@@ -72,6 +72,22 @@ class IIntelDisplaySklHost {
   ~IIntelDisplaySklHost() = default;
 };
 
+// The board side of a MIPI DSI panel's VBT sequences (8.6.7 block 53) that the display engine does not reach: a SoC GPIO through the
+// platform's GPIO controller (every GPIO element on Broxton/Gemini Lake; on version 11+ a GPIO number the display does not drive
+// natively, numbers 10 and up), one write on a board I2C controller (the VBT's bus number is an ACPI-described controller, not GMBUS),
+// and a PMIC register read-modify-write. The Intel family unit implements it with the platform's GPIO, I2C and PMIC drivers. Each
+// returns false when the request could not be carried out; the panel sequence then fails and the panel is not lit.
+class IIntelDisplaySklPanelBus {
+ public:
+  [[nodiscard]] virtual bool gpio(uint8_t index, uint8_t number, bool level) = 0;
+  [[nodiscard]] virtual bool i2c_write(uint8_t bus, uint16_t address, uint8_t reg, ConstByteView payload) = 0;
+  [[nodiscard]] virtual bool pmic_update(uint16_t address, uint32_t reg, uint32_t value, uint32_t mask) = 0;
+
+ protected:
+  IIntelDisplaySklPanelBus() = default;
+  ~IIntelDisplaySklPanelBus() = default;
+};
+
 // Everything a display device is built from. The pointers must outlive the device; the views are copied by the parts that keep them
 // (the VBT and the DMC image are copied at start()).
 struct IntelDisplaySklDeviceConfig {
@@ -86,6 +102,7 @@ struct IntelDisplaySklDeviceConfig {
   IntelDisplaySklOpRegion* opregion = nullptr;   // the ACPI OpRegion of 8.6.5 (null: none, as on discrete parts)
   VgaAccess vga;                                 // for the legacy VGA plane (12.16.9)
   bool s0ix = false;                             // the platform suspends to idle (15.3)
+  IIntelDisplaySklPanelBus* panel_bus = nullptr; // a DSI panel's board GPIO / I2C / PMIC elements (null: those elements fail)
   const char* name = "Intel display";
   // Receives, from the interrupts' thread half, every event the device itself does not act on: vblank, flip done, DSB done, pipe CRC
   // (IntelDisplaySklUserApi::on_crc_done), plane faults, pipe DMC, PSR, OpRegion requests, PM demand, register time-outs, DBUF

@@ -29,6 +29,9 @@
 //   (I2C over AUX) for DP and eDP, over GMBUS for HDMI/DVI and DP++ TMDS sinks, with the shared EDID reader (AMD/I2cEdid); an HDMI
 //   connector behind an LSPCON (12.5.7) is probed and switched to PCON mode at detection, driven as DP, and switched back to PCON
 //   after a resume;
+// - the built-in MIPI DSI panel of a VBT MIPI child (12.15, versions 11-13 and Broxton/Gemini Lake) as connector "DSI-1": its timing
+//   from VBT block 42, lit and stopped through IntelDisplaySklDsiPanel (the DSI enable/disable orders, the panel's VBT sequences, DSC
+//   from block 56, the backlight over DCS or the PWM) in the same commits as the DDI outputs; a DSI pipe the firmware lit is adopted;
 // - the pipe the firmware lit keeps its mode: its plane is pointed at the handed-in surface (IntelDisplaySklOutput::adopt);
 // - mode sets at an EDID (or, for eDP, the VBT's) timing through IntelDisplaySklOutput (12.1.3): one display (set_mode,
 //   set_display_mode) or a layout of several, one pipe each (apply_layout);
@@ -41,7 +44,10 @@
 //
 // Several monitors: apply_layout() puts one rectangle of the picture on each pipe (fb_x/fb_y of the plan), the whole set lit together
 // (status file for what the layout commit does not use). Locking: a kernel::Mutex around every
-// commit, connector look and suspend/resume step. Drawing (FramebufferGpu) is not locked: its callers serialise drawing.
+// commit, connector look and suspend/resume step, and around present() (the dirty rectangle, the FBC nuke, the self-refresh damage),
+// so a present() on another thread waits for a mode set and the reverse. Drawing (FramebufferGpu) is not locked: its callers
+// serialise drawing with mode sets. After take_over_for_panic() present() only tries the lock: the panic path may run while a stopped
+// core holds it, and FBC is off by then.
 #pragma once
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/AMD/I2cEdid.hpp"
@@ -54,6 +60,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklDcStates.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklDekel.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklDeviceHost.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklDsiPanel.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklDram.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklFbc.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklGmbus.hpp"
@@ -124,6 +131,8 @@ class IntelDisplaySklDisplayDevice final : public FramebufferGpu,
   IMonitorSource* monitor_source() override { return this; }
   void present() override;
   void take_over_for_panic() override;
+  // The DSI panel, for tests and the user interface (null when the VBT names none).
+  IntelDisplaySklDsiPanel* dsi_panel() { return dsi_.has_value() ? &*dsi_ : nullptr; }
 
   // --- IMonitorSource
   uint32_t connector_count() const override { return connector_count_; }
@@ -343,7 +352,20 @@ class IntelDisplaySklDisplayDevice final : public FramebufferGpu,
   void update_fbc();
   void fbc_off();
   [[nodiscard]] uint8_t active_pipes() const;
+  // A pipe lit by a DDI output or by the DSI panel, the plan it runs, and switching it off whichever drives it.
+  [[nodiscard]] bool lit(uint8_t pipe) const;
+  [[nodiscard]] const SklOutputPlan& lit_plan(uint8_t pipe) const;
+  void stop_pipe(uint8_t pipe);
+  [[nodiscard]] OutputStatus enable_on(const SklOutputPlan& plan, Connector& k, uint8_t others, const SklPipeWidths& widths);
+  // The DSI panel of 12.15 (VBT MIPI child), built at start-up when the VBT names one the part can drive.
+  void start_dsi_panel();
+  // The firmware's DSI pipe (7.2) adopted with the panel's own plan; false when it cannot be.
+  [[nodiscard]] bool adopt_firmware_dsi(uint8_t remaining, uint32_t width, uint32_t height, uint32_t pitch, const SklPipeWidths& widths);
+  // present() with the device's lock held: the dirty rectangle, the FBC nuke, the self-refresh damage.
+  void present_locked();
   [[nodiscard]] uint32_t edp_connector() const;
+  // The built-in panel: eDP, else the DSI panel.
+  [[nodiscard]] uint32_t panel_connector() const;
   [[nodiscard]] IntelDisplaySklPps* pps_of(const SklConnector& c);
   [[nodiscard]] InterruptConfig interrupt_config() const;
   [[nodiscard]] uint32_t hotplug_pins() const;
@@ -392,6 +414,8 @@ class IntelDisplaySklDisplayDevice final : public FramebufferGpu,
   IntelDisplaySklVblank vblank_;
   Optional<IntelDisplaySklBacklight> backlight_;
   Optional<IntelDisplaySklFbc> fbc_;
+  Optional<IntelDisplaySklDsiPanel> dsi_;
+  uint32_t dsi_connector_ = ~0u;
   WmContext wm_;
   kernel::Mutex mutex_;
   Optional<IntelDisplaySklOutput> outputs_[4];
@@ -417,7 +441,8 @@ class IntelDisplaySklDisplayDevice final : public FramebufferGpu,
   uint32_t hotplug_pending_ = 0;   // pins seen by hotplug() and not yet looked at (atomic)
   uint32_t hotplug_short_ = 0;     // of those, the short pulses (IRQ_HPD; atomic)
   uint32_t psr_pending_[8] = {};   // PSR interrupt bits per transcoder not yet handed to the output (atomic)
-  uint32_t psr_outputs_ = 0;       // outputs running self refresh (atomic: present() reads it without the lock)
+  uint32_t psr_outputs_ = 0;       // outputs running self refresh (under the lock)
+  bool panic_ = false;             // take_over_for_panic() ran (atomic): present() only tries the lock from then on
   uint32_t hotplug_events_ = 0;
   uint8_t fbc_pipe_ = 0xFF;
   const char* panel_word_ = "not lit";

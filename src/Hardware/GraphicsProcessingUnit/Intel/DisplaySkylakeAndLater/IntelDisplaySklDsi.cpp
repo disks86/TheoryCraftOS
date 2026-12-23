@@ -650,7 +650,8 @@ DsiStatus IntelDisplaySklDsi::enable(const DsiOutput& o) {
   // 16. Dual link: port sync and the splitter.
   if (o.config.dual_link != 0) {
     each([&](uint8_t d) { r_.set_bits32(trans_reg(treg::kDdiFuncCtl + 4, uint8_t(kTranscoderDsi0 + d)), kFuncCtl2PortSync); });
-    r_.write32(dual.dss_ctl1_reg, dual.dss_ctl1);
+    // A read-modify-write: the small joiner bit of DSC (written before, 12.10.4) stays.
+    r_.update32(dual.dss_ctl1_reg, kDssSplitterEnable | kDssInterleave | 0xFu << kDssOverlapShift | kDssDepthMask, dual.dss_ctl1);
     if (o.config.dual_link == 1) r_.update32(dual.dss_ctl2_reg, kDssDepthMask, dual.dss_ctl2);
   }
   // 17. TRANS_DDI_FUNC_CTL: width, input pipe, enable; the link must come ready.

@@ -178,6 +178,11 @@ class IntelDisplaySklBxtDsi {
   [[nodiscard]] DsiStatus enable(const BxtDsiOutput& output);
   // The reverse, after the caller stopped the pipe and planes. Every step runs; the first failure is returned.
   [[nodiscard]] DsiStatus disable(const BxtDsiOutput& output);
+  // An output the firmware left running (7.2) is this one's from now on (packets to its ports, the next disable() runs in full).
+  void adopt(const BxtDsiOutput& output) {
+    host_.set_active(output.ports);
+    on_ = true;
+  }
   bool enabled() const { return on_; }
   // Gemini Lake: whether the last enable found the ports cold (DEVICE_READY clear) and prepared them before device ready.
   bool last_cold_boot() const { return cold_; }

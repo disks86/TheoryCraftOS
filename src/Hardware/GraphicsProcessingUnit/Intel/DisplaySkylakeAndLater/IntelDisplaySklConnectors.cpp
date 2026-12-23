@@ -69,6 +69,7 @@ const char* skl_output_kind_name(SklOutputKind kind) {
     case SklOutputKind::Dp: return "DP";
     case SklOutputKind::Hdmi: return "HDMI";
     case SklOutputKind::Dvi: return "DVI";
+    case SklOutputKind::Dsi: return "DSI";
   }
   return "?";
 }
@@ -96,7 +97,7 @@ uint8_t skl_default_gmbus_pin(const DisplayInfo& info, PchType pch, uint8_t port
 uint32_t skl_build_connectors(const DisplayInfo& info, PchType pch, ArrayView<const VbtChild> children, ArrayView<SklConnector> out) {
   uint32_t count = 0;
   uint32_t used_ports = 0;
-  uint32_t per_kind[4] = {};
+  uint32_t per_kind[5] = {};
   for (uint32_t i = 0; i < children.size() && count < out.size(); ++i) {
     const VbtChild& c = children[i];
     if (c.dsi || c.port == kNoPort || !info.has_port(c.port)) continue;
@@ -138,6 +139,28 @@ uint32_t skl_build_connectors(const DisplayInfo& info, PchType pch, ArrayView<co
     out[count++] = k;
   }
   return count;
+}
+
+bool skl_build_dsi_connector(const DisplayInfo& info, ArrayView<const VbtChild> children, SklConnector* out) {
+  const bool dsi_part = (info.version >= 11 && info.version <= 13) || info.platform == Platform::Broxton || info.platform == Platform::GeminiLake;
+  if (!dsi_part) return false;
+  for (uint32_t i = 0; i < children.size(); ++i) {
+    const VbtChild& c = children[i];
+    if (!c.dsi || c.port == kNoPort || !info.has_port(c.port)) continue;
+    SklConnector k;
+    k.child = uint8_t(i);
+    k.port = c.port;
+    k.kind = SklOutputKind::Dsi;
+    k.type = ConnectorType::Internal;
+    k.aux_channel = kNoPort;
+    k.gmbus_pin = 0;
+    k.hpd_pin = kHpdNone;
+    k.tc = 0xFF;
+    append_number(k.name, skl_output_kind_name(SklOutputKind::Dsi), 1);
+    *out = k;
+    return true;
+  }
+  return false;
 }
 
 uint32_t skl_refresh_millihz(const ModeTiming& m) {

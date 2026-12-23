@@ -51,7 +51,8 @@ struct FakeBxtDsiPacket {
 
 class FakeIntelDisplaySklBxtDsi {
  public:
-  RegisterModel r{"mipi", 0x200000};
+  RegisterModel own{"mipi", 0x200000};
+  RegisterModel& r;
   FakeDriverTime time;
   bool pll_stuck = false, io_dead = false, fifo_full = false, panel_silent = false, dpi_silent = false, drain_stuck = false;
   bool afe_stuck_on = false, afe_never = false;
@@ -59,7 +60,9 @@ class FakeIntelDisplaySklBxtDsi {
   std::vector<FakeBxtDsiPacket> sent;
   std::vector<std::string> events;
 
-  FakeIntelDisplaySklBxtDsi() {
+  FakeIntelDisplaySklBxtDsi() : FakeIntelDisplaySklBxtDsi(own) {}
+  // On another register model (a whole display's, for the device tests).
+  explicit FakeIntelDisplaySklBxtDsi(RegisterModel& model) : r(model) {
     using namespace hardware::intel_display_skl::bxtdsi;
     r.define(kDsiPllEnable).on_write([this](uint64_t v) {
       if (pll_stuck) return;

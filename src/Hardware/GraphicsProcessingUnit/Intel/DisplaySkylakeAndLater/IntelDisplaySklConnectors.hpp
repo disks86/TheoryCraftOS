@@ -48,7 +48,8 @@ namespace hardware::intel_display_skl {
 
 inline constexpr uint32_t kSklMaxConnectors = 16;
 
-enum class SklOutputKind : uint8_t { Edp, Dp, Hdmi, Dvi };
+// Dsi: the built-in MIPI DSI panel of a VBT MIPI child (12.15), driven by IntelDisplaySklDsiPanel and never by a DDI commit.
+enum class SklOutputKind : uint8_t { Edp, Dp, Hdmi, Dvi, Dsi };
 const char* skl_output_kind_name(SklOutputKind kind);
 
 struct SklConnector {
@@ -76,6 +77,10 @@ struct SklConnector {
 [[nodiscard]] uint8_t skl_default_gmbus_pin(const DisplayInfo& info, PchType pch, uint8_t port);
 
 [[nodiscard]] uint32_t skl_build_connectors(const DisplayInfo& info, PchType pch, ArrayView<const VbtChild> children, ArrayView<SklConnector> out);
+// The built-in MIPI DSI panel (8.6.4, 12.15): the first MIPI child whose DSI port the part has (version 11+: MIPI A port A, MIPI C port
+// B; Broxton/Gemini Lake: MIPI A port A, MIPI C port C; DSI exists on versions 11-13 and on Broxton/Gemini Lake only). Kind Dsi, type
+// Internal, name "DSI-1", no AUX channel, DDC pin or hot-plug pin. False when there is none.
+[[nodiscard]] bool skl_build_dsi_connector(const DisplayInfo& info, ArrayView<const VbtChild> children, SklConnector* out);
 
 // The refresh rate of a timing in thousandths of a hertz (0 for a timing without totals or clock).
 [[nodiscard]] uint32_t skl_refresh_millihz(const ModeTiming& mode);

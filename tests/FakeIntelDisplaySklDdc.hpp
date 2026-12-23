@@ -144,6 +144,8 @@ struct FakeAuxSink {
   bool mutex_enabled = false, mutex_ours = false, mutex_other = false;
   uint32_t mutex_takes = 0, mutex_releases = 0;
   std::function<void()> on_transfer;   // runs inside each transfer (e.g. to check the power hooks)
+  // Version 35 (15.1): DP_AUX_CH_CTL's AUX power status [18] reads as the power request [19].
+  bool power_follows_request = false;
 
   FakeAuxSink(drivertest::RegisterModel& model, uint32_t ctl_offset) : r(model), ctl(ctl_offset) {
     r.define(ctl)
@@ -151,7 +153,10 @@ struct FakeAuxSink {
         .on_write([this](uint64_t v) {
           if (v & kSendBusy) run(uint32_t(v));
         })
-        .on_read([this](uint64_t v) -> uint64_t { return stuck ? v | kSendBusy : v; });
+        .on_read([this](uint64_t v) -> uint64_t {
+          if (power_follows_request) v = (v & ~uint64_t(1u << 18)) | ((v >> 1) & (1u << 18));
+          return stuck ? v | kSendBusy : v;
+        });
     for (uint32_t i = 0; i < 5; ++i) r.define(ctl + 4 + 4 * i);
     r.define(ctl + 0x1C)
         .on_read([this](uint64_t) -> uint64_t {

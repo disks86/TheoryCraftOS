@@ -289,6 +289,12 @@ class IntelDisplaySklDsi {
   [[nodiscard]] DsiStatus enable(const DsiOutput& output);
   // Steps 1-10.
   [[nodiscard]] DsiStatus disable(const DsiOutput& output);
+  // An output the firmware left running (7.2) is this one's from now on: packets go to its ports and the next disable() runs the
+  // whole order of 12.15.1.
+  void adopt(const DsiOutput& output) {
+    host_.set_active(output.ports);
+    on_ = true;
+  }
   bool enabled() const { return on_; }
 
  private:

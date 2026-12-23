@@ -17,13 +17,15 @@
  */
 
 
-// IntelDisplaySklDisplayDevice from three threads at once (docs/Hardware/Intel/DisplaySkylakeAndLater.md 14.1, 15.6, 12.16.3), on the
+// IntelDisplaySklDisplayDevice from four threads at once (docs/Hardware/Intel/DisplaySkylakeAndLater.md 14.1, 15.6, 12.16.3), on the
 // Ice Lake model of FakeIntelDisplaySklDevice.hpp with real threads (tests/HostThreads.cpp):
 //   - a commit thread switching the HDMI monitor between its two modes (each mode set replaces the FBC instance and re-arms the
 //     pipe's underrun reporting);
 //   - an interrupt thread raising FIFO underruns on pipe A, running the fast routine (the interrupt line) and the thread half
 //     (service(), which hands the underrun to FBC);
-//   - a monitor thread re-reading the connectors and the EDID.
+//   - a monitor thread re-reading the connectors and the EDID;
+//   - a present thread calling present() (the FBC nuke under the device lock while the commit thread replaces FBC and the
+//     framebuffer).
 // Nothing may crash or race (also run under ThreadSanitizer); afterwards the device is consistent: one CFB at most, FBC on, the
 // underrun reporting of the last mode set open, and one more underrun reported exactly once.
 #include <stdint.h>
@@ -128,9 +130,18 @@ void test_commit_interrupts_and_detection() {
       CHECK(dev.read_edid(0, ByteView(edid, sizeof(edid))) == 256);
     }
   });
+  std::atomic<uint32_t> presents{0};
+  std::thread presenter([&] {
+    while (!done.load()) {
+      dev.present();
+      presents.fetch_add(1);
+    }
+  });
   commit.join();
   interrupts.join();
   monitor.join();
+  presenter.join();
+  CHECK(presents.load() != 0);
   CHECK(commits.load() == 60 && failures.load() == 0);
   CHECK(fired.load() != 0);
   // Every underrun the device took was reported once per arming: never more reports than mode sets (plus the first light).

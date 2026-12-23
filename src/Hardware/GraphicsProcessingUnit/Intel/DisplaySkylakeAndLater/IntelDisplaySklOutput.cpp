@@ -55,6 +55,7 @@ DdiOutput ddi_output(SklOutputKind kind) {
     case SklOutputKind::Dp: return DdiOutput::Dp;
     case SklOutputKind::Hdmi: return DdiOutput::Hdmi;
     case SklOutputKind::Dvi: return DdiOutput::Dvi;
+    case SklOutputKind::Dsi: break;   // never a DDI commit's (IntelDisplaySklDsiPanel)
   }
   return DdiOutput::Dp;
 }
@@ -154,6 +155,7 @@ PllOutput IntelDisplaySklOutput::pll_output() const {
     case SklOutputKind::Dp: return PllOutput::Dp;
     case SklOutputKind::Hdmi:
     case SklOutputKind::Dvi: return PllOutput::Hdmi;
+    case SklOutputKind::Dsi: return PllOutput::Dsi;
   }
   return PllOutput::Dp;
 }

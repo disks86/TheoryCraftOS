@@ -129,7 +129,10 @@ IntelDisplaySklDisplayDevice::~IntelDisplaySklDisplayDevice() {
 void IntelDisplaySklDisplayDevice::start_panels() {
   // 8.6.5 / 8.6.7: the panel type, its block 27/40/42/43 data (the PPS delays, the backlight).
   const uint32_t edp = edp_connector();
-  if (edp == kNoConnector) return;
+  if (edp == kNoConnector) {
+    start_dsi_panel();
+    return;
+  }
   PanelTypeInputs inputs;
   inputs.second_panel = false;
   const PanelTypeResult type = select_panel_type(vbt_, inputs);
@@ -148,6 +151,46 @@ void IntelDisplaySklDisplayDevice::start_panels() {
   backlight_.emplace(r_, info_, pch_, bl, rawclk_khz_);
   if (!backlight_->setup()) backlight_.reset();   // no controller, or a PWM the clock cannot make: the panel runs without one
   for (Optional<IntelDisplaySklOutput>& output : outputs_) output->set_panel(pps, backlight_.has_value() ? &*backlight_ : nullptr);
+}
+
+void IntelDisplaySklDisplayDevice::start_dsi_panel() {
+  if (dsi_connector_ >= connector_count_) return;
+  Connector& k = connectors_[dsi_connector_];
+  // 8.6.7: the panel type (block 40 or the OpRegion), block 42's timing and block 43's backlight, block 52's MIPI configuration and
+  // block 53's sequences for that panel; block 56's DSC entry of the child.
+  PanelTypeInputs inputs;
+  inputs.second_panel = false;
+  const PanelTypeResult type = select_panel_type(vbt_, inputs);
+  panel_valid_ = vbt_parse_panel(vbt_, info_, type.type, &panel_);
+  SklDsiPanelVbt v;
+  if (!panel_valid_ || !panel_.has_timing || !vbt_mipi_config(vbt_, type.type, &v.mipi) ||
+      !vbt_mipi_sequences(vbt_, info_, type.type, &v.sequences)) [[unlikely]] {
+    panel_word_ = "the VBT does not describe the DSI panel";
+    return;   // the connector stays, with no timing: it shows as disconnected
+  }
+  v.mode = skl_mode_from_dtd(panel_.timing);
+  v.hsync_high = panel_.timing.hsync_positive;
+  v.vsync_high = panel_.timing.vsync_positive;
+  const ArrayView<const VbtChild> children = vbt_.children();
+  if (k.c.child < children.size()) v.dsc = vbt_dsc_params(vbt_, children[k.c.child], &v.dsc_params);
+  v.dcs_backlight = panel_.backlight_control_type == uint8_t(VbtBacklightControl::DsiDcs);
+  v.backlight_precision_bits = panel_.backlight_precision_bits;
+  // The PWM controller unless the backlight goes over DCS (12.16.5).
+  if (!v.dcs_backlight) {
+    BacklightConfig bl;
+    bl.controller = panel_.backlight_controller;
+    bl.pwm_hz = panel_.backlight_pwm_hz;
+    bl.active_low = panel_.backlight_active_low;
+    bl.min_brightness = panel_.backlight_min_brightness;
+    backlight_.emplace(r_, info_, pch_, bl, rawclk_khz_);
+    if (!backlight_->setup()) backlight_.reset();
+  }
+  IntelDisplaySklDsiPanel::Parts parts{r_, time_, info_, wells_, transcoder_, planes_, pll_, combo_, cdclk_, dbuf_, wm_};
+  parts.dmc = &dmc_;
+  parts.dsc = dsc_supported(info_) ? &dsc_ : nullptr;
+  parts.backlight = backlight_.has_value() ? &*backlight_ : nullptr;
+  parts.bus = config_.panel_bus;
+  dsi_.emplace(parts, k.c, v);
 }
 
 bool IntelDisplaySklDisplayDevice::initialize() {
@@ -250,8 +293,26 @@ void IntelDisplaySklDisplayDevice::find_connectors() {
   const uint32_t n = skl_build_connectors(info_, pch_, vbt_.children(), ArrayView<SklConnector>(built, kSklMaxConnectors));
   // eDP first: it is the primary display of a laptop.
   connector_count_ = 0;
+  dsi_connector_ = kNoConnector;
+  SklConnector dsi;
+  const bool has_dsi = skl_build_dsi_connector(info_, vbt_.children(), &dsi);
   for (uint32_t pass = 0; pass < 2; ++pass) {
-    for (uint32_t i = 0; i < n; ++i) {
+    // The DSI panel after an eDP one (a board has one built-in panel; two are both listed, eDP first).
+    if (pass == 1 && has_dsi && connector_count_ < kSklMaxConnectors) {
+      Connector& k = connectors_[connector_count_];
+      k.aux.reset();
+      k.ddc.reset();
+      k.lspcon.reset();
+      k.connected = false;
+      k.edid_bytes = 0;
+      k.timing_count = 0;
+      k.preferred = 0xFFFFFFFFu;
+      k.sink_valid = false;
+      k.c = dsi;
+      k.drive = SklOutputKind::Dsi;
+      dsi_connector_ = connector_count_++;
+    }
+    for (uint32_t i = 0; i < n && connector_count_ < kSklMaxConnectors; ++i) {
       if ((built[i].kind == SklOutputKind::Edp) != (pass == 0)) continue;
       Connector& k = connectors_[connector_count_++];
       k.aux.reset();
@@ -281,6 +342,26 @@ bool IntelDisplaySklDisplayDevice::detect(uint32_t index) {
   Connector& k = connectors_[index];
   const bool was = k.connected;
   const uint32_t old_bytes = k.edid_bytes;
+  if (k.c.kind == SklOutputKind::Dsi) {
+    // A DSI panel has no EDID and no hot-plug: the VBT's timing (8.6.7), present when the VBT describes the panel.
+    k.edid_bytes = 0;
+    k.timing_count = 0;
+    k.preferred = 0xFFFFFFFFu;
+    k.hdmi = SklHdmiSink{};
+    k.sink_valid = false;
+    k.extras = SklPlanExtras{};
+    k.psr = SklPsrPlan{};   // 12.11.1: no self refresh on DSI
+    k.drive = SklOutputKind::Dsi;
+    if (dsi_.has_value()) {
+      k.timings[0].mode = dsi_->vbt().mode;
+      k.timings[0].hsync_high = dsi_->vbt().hsync_high;
+      k.timings[0].vsync_high = dsi_->vbt().vsync_high;
+      k.timing_count = 1;
+      k.preferred = 0;
+    }
+    k.connected = k.timing_count != 0;
+    return was != k.connected;
+  }
   ByteBuffer edid(*config_.allocator);
   bool got = false;
   SklOutputKind drive = k.c.kind;
@@ -474,7 +555,8 @@ bool IntelDisplaySklDisplayDevice::take_over_firmware() {
   if (lit == 0) return true;
   // Every lit pipe's plan first. A pipe that cannot be kept (a joined set, MST, 128b/132b, an unknown clock, a port no connector
   // names) is switched off before anything is adopted, so that the adopted pipes' DBUF ranges are their share of the set that stays
-  // (12.9.5). A pipe without any plan (DSI, a reserved mode) runs on as the firmware set it and keeps a share by its source width.
+  // (12.9.5). The DSI pipe is adopted by the DSI panel when the VBT describes the panel the firmware lit; a pipe without any plan
+  // (a DSI pipe the VBT does not describe, a reserved mode) runs on as the firmware set it and keeps a share by its source width.
   SklOutputPlan plans[4];
   uint32_t indices[4] = {kNoConnector, kNoConnector, kNoConnector, kNoConnector};
   FirmwareKind kinds[4];
@@ -519,6 +601,12 @@ bool IntelDisplaySklDisplayDevice::take_over_firmware() {
     widths.w[pipe] = uint16_t(w == 0 ? 1u : w > 0xFFFFu ? 0xFFFFu : w);
   }
   uint8_t adopted = 0;
+  // The firmware's DSI pipe: the panel's own plan (its VBT timing) with this framebuffer.
+  if (adopt_firmware_dsi(remaining, width, height, pitch, widths)) {
+    adopted = uint8_t(adopted | (1u << firmware_.dsi.pipe));
+    output_connector_[firmware_.dsi.pipe] = dsi_connector_;
+    primary_ = dsi_connector_;
+  }
   for (uint8_t pipe = 0; pipe < 4; ++pipe) {
     if (!planned[pipe] || !kinds[pipe].adoptable) continue;
     SklOutputPlan& plan = plans[pipe];
@@ -529,7 +617,7 @@ bool IntelDisplaySklDisplayDevice::take_over_firmware() {
     const OutputStatus s = outputs_[pipe]->adopt(plan, links_of(connectors_[index]), tc_held, uint8_t(remaining & ~(1u << pipe)), widths);
     if (s == OutputStatus::Ok) {
       output_connector_[pipe] = index;
-      if (adopted == 0) primary_ = index;
+      if (adopted == 0) primary_ = index;   // the built-in DSI panel, when adopted, stays the primary
       adopted = uint8_t(adopted | (1u << pipe));
       continue;
     }
@@ -544,6 +632,23 @@ bool IntelDisplaySklDisplayDevice::take_over_firmware() {
   clear(0);
   taken_over_ = true;
   update_fbc();
+  return true;
+}
+
+bool IntelDisplaySklDisplayDevice::adopt_firmware_dsi(uint8_t remaining, uint32_t width, uint32_t height, uint32_t pitch,
+                                                      const SklPipeWidths& widths) {
+  const FirmwareDsi& fd = firmware_.dsi;
+  if (!fd.running || fd.pipe >= 4 || ((remaining >> fd.pipe) & 1u) == 0 || !dsi_.has_value() || dsi_connector_ >= connector_count_) return false;
+  // The ports the firmware runs must be the panel's (a VBT that names another panel than the one lit is not adopted).
+  if (fd.ports != dsi_->ports()) [[unlikely]] return false;
+  SklOutputPlan plan;
+  output_status_ = dsi_->plan(fd.pipe, dsi_->vbt().mode, dsi_->vbt().hsync_high, dsi_->vbt().vsync_high, &plan);
+  if (output_status_ != OutputStatus::Ok) [[unlikely]] return false;
+  plan.surface = scanout_.ggtt;
+  plan.fb_width = width, plan.fb_height = height, plan.pitch = pitch;
+  output_status_ = dsi_->adopt(plan, uint8_t(remaining & ~(1u << fd.pipe)), widths);
+  if (output_status_ != OutputStatus::Ok) [[unlikely]] return false;
+  connectors_[dsi_connector_].connected = true;
   return true;
 }
 
@@ -569,6 +674,17 @@ SklPlanExtras IntelDisplaySklDisplayDevice::extras_of(const Connector& k) const 
 OutputStatus IntelDisplaySklDisplayDevice::plan_on(const Connector& k, const SklEdidTiming& t, uint8_t first, SklOutputPlan* out) const {
   OutputStatus first_status = OutputStatus::NoTranscoder;
   bool tried = false;
+  if (k.c.kind == SklOutputKind::Dsi) {
+    if (!dsi_.has_value()) [[unlikely]] return OutputStatus::BadMode;
+    for (uint8_t pipe = first; pipe < 4; ++pipe) {
+      if (!info_.has_pipe(pipe)) continue;
+      const OutputStatus s = dsi_->plan(pipe, t.mode, t.hsync_high, t.vsync_high, out);
+      if (s == OutputStatus::Ok) return s;
+      if (!tried) first_status = s;
+      tried = true;
+    }
+    return first_status;
+  }
   const SklPlanExtras extras = extras_of(k);
   for (uint8_t pipe = first; pipe < 4; ++pipe) {
     if (!info_.has_pipe(pipe)) continue;
@@ -638,8 +754,32 @@ bool IntelDisplaySklDisplayDevice::choose_timing(uint32_t index, uint32_t width,
 
 uint8_t IntelDisplaySklDisplayDevice::active_pipes() const {
   uint8_t pipes = 0;
-  for (uint8_t pipe = 0; pipe < 4; ++pipe) pipes = uint8_t(pipes | (outputs_[pipe]->active() ? outputs_[pipe]->plan().pipe_mask() : 0u));
+  for (uint8_t pipe = 0; pipe < 4; ++pipe) pipes = uint8_t(pipes | (lit(pipe) ? lit_plan(pipe).pipe_mask() : 0u));
   return uint8_t(pipes & 0xFu);
+}
+
+bool IntelDisplaySklDisplayDevice::lit(uint8_t pipe) const {
+  if (pipe >= 4) [[unlikely]] return false;
+  return outputs_[pipe]->active() || (dsi_.has_value() && dsi_->active() && dsi_->plan().pipe == pipe);
+}
+
+const SklOutputPlan& IntelDisplaySklDisplayDevice::lit_plan(uint8_t pipe) const {
+  if (pipe < 4 && !outputs_[pipe]->active() && dsi_.has_value() && dsi_->active() && dsi_->plan().pipe == pipe) return dsi_->plan();
+  return outputs_[pipe < 4 ? pipe : 0]->plan();
+}
+
+void IntelDisplaySklDisplayDevice::stop_pipe(uint8_t pipe) {
+  if (pipe >= 4) [[unlikely]] return;
+  if (outputs_[pipe]->active()) outputs_[pipe]->disable();
+  if (dsi_.has_value() && dsi_->active() && dsi_->plan().pipe == pipe) dsi_->disable();
+}
+
+OutputStatus IntelDisplaySklDisplayDevice::enable_on(const SklOutputPlan& plan, Connector& k, uint8_t others, const SklPipeWidths& widths) {
+  if (plan.drive == SklOutputKind::Dsi) {
+    if (!dsi_.has_value()) [[unlikely]] return OutputStatus::BadMode;
+    return dsi_->enable(plan, others, widths);
+  }
+  return outputs_[plan.pipe]->enable(plan, links_of(k), others, widths);
 }
 
 void IntelDisplaySklDisplayDevice::underruns_on(uint8_t pipes) {
@@ -658,7 +798,7 @@ void IntelDisplaySklDisplayDevice::stop_all() {
   underruns_off(active_pipes());
   fbc_off();
   for (uint8_t pipe = 0; pipe < 4; ++pipe) {
-    if (outputs_[pipe]->active()) outputs_[pipe]->disable();
+    stop_pipe(pipe);
     output_connector_[pipe] = kNoConnector;
   }
   taken_over_ = false;
@@ -721,7 +861,7 @@ bool IntelDisplaySklDisplayDevice::light(const uint32_t* connectors, SklOutputPl
   for (uint32_t i = 0; i < count; ++i) {
     const uint8_t pipe = plans[i].pipe;
     Connector& k = connectors_[connectors[i]];
-    const OutputStatus status = outputs_[pipe]->enable(plans[i], links_of(k), uint8_t(set & ~plans[i].pipe_mask()), widths);
+    const OutputStatus status = enable_on(plans[i], k, uint8_t(set & ~plans[i].pipe_mask()), widths);
     if (status != OutputStatus::Ok) [[unlikely]] {
       output_status_ = status;
       ok = false;
@@ -734,7 +874,7 @@ bool IntelDisplaySklDisplayDevice::light(const uint32_t* connectors, SklOutputPl
   if (!ok && all_or_nothing) [[unlikely]] {
     for (uint32_t i = 0; i < count; ++i) {
       const uint8_t pipe = plans[i].pipe;
-      if (outputs_[pipe]->active()) outputs_[pipe]->disable();
+      stop_pipe(pipe);
       output_connector_[pipe] = kNoConnector;
     }
   }
@@ -757,7 +897,7 @@ void IntelDisplaySklDisplayDevice::start_psr_all() {
 void IntelDisplaySklDisplayDevice::psr_count() {
   uint32_t n = 0;
   for (const Optional<IntelDisplaySklOutput>& output : outputs_) n += output->psr_enabled() ? 1u : 0u;
-  __atomic_store_n(&psr_outputs_, n, __ATOMIC_RELAXED);
+  psr_outputs_ = n;
 }
 
 bool IntelDisplaySklDisplayDevice::show(uint32_t index, const SklEdidTiming& timing) {
@@ -828,9 +968,9 @@ bool IntelDisplaySklDisplayDevice::apply_layout(const ScanoutPlacement* placemen
   SklOutputPlan old_plans[4];
   uint32_t old_count = 0;
   for (uint8_t p = 0; p < 4; ++p) {
-    if (!outputs_[p]->active() || output_connector_[p] == kNoConnector) continue;
+    if (!lit(p) || output_connector_[p] == kNoConnector) continue;
     old_connectors[old_count] = output_connector_[p];
-    old_plans[old_count++] = outputs_[p]->plan();
+    old_plans[old_count++] = lit_plan(p);
   }
   const uint32_t old_width = width(), old_height = height(), old_pitch = pitch_bytes();
   const bool old_taken = taken_over_;
@@ -892,12 +1032,12 @@ void IntelDisplaySklDisplayDevice::build_modes() {
     mode_timings_[mode_count_] = SklEdidTiming{};
     uint32_t pipe_shown = 4u;
     for (uint8_t p = 0; p < 4; ++p) {
-      if (output_connector_[p] == primary_ && outputs_[p]->active() && active_pipes() == outputs_[p]->plan().pipe_mask()) pipe_shown = p;
+      if (output_connector_[p] == primary_ && lit(p) && active_pipes() == lit_plan(p).pipe_mask()) pipe_shown = p;
     }
-    if (pipe_shown < 4 && outputs_[pipe_shown]->active()) {
-      mode_timings_[mode_count_].mode = outputs_[pipe_shown]->plan().modeset.mode;
-      mode_timings_[mode_count_].hsync_high = outputs_[pipe_shown]->plan().hsync_high;
-      mode_timings_[mode_count_].vsync_high = outputs_[pipe_shown]->plan().vsync_high;
+    if (pipe_shown < 4 && lit(pipe_shown)) {
+      mode_timings_[mode_count_].mode = lit_plan(pipe_shown).modeset.mode;
+      mode_timings_[mode_count_].hsync_high = lit_plan(pipe_shown).hsync_high;
+      mode_timings_[mode_count_].vsync_high = lit_plan(pipe_shown).vsync_high;
     }
     current_mode_ = mode_count_++;
   }
@@ -920,7 +1060,7 @@ bool IntelDisplaySklDisplayDevice::set_mode(uint32_t index) {
 }
 
 uint32_t IntelDisplaySklDisplayDevice::pipe_connector(uint8_t pipe) const {
-  return pipe < 4 && outputs_[pipe]->active() ? output_connector_[pipe] : kNoConnector;
+  return pipe < 4 && lit(pipe) ? output_connector_[pipe] : kNoConnector;
 }
 
 // ------------------------------------------------------------------ IMonitorSource
@@ -1012,11 +1152,11 @@ void IntelDisplaySklDisplayDevice::update_fbc() {
   if (stolen == nullptr) return;
   uint8_t pipe = 0xFF;
   for (uint8_t p = 0; p < 4 && pipe == 0xFF; ++p)
-    if (outputs_[p]->active() && ((info_.fbc_mask >> p) & 1u) && outputs_[p]->plan().fb_x == 0 && outputs_[p]->plan().fb_y == 0 &&
-        outputs_[p]->plan().pipes() == 1)   // a joined set's planes each show a slice: FBC compresses one whole plane
+    if (lit(p) && ((info_.fbc_mask >> p) & 1u) && lit_plan(p).fb_x == 0 && lit_plan(p).fb_y == 0 &&
+        lit_plan(p).pipes() == 1)   // a joined set's planes each show a slice: FBC compresses one whole plane
       pipe = p;
   if (pipe == 0xFF) return;
-  const SklOutputPlan& plan = outputs_[pipe]->plan();
+  const SklOutputPlan& plan = lit_plan(pipe);
   fbc_.emplace(r_, info_, *stolen, pipe, nullptr);
   FbcPlane fp;
   fp.pipe = pipe;
@@ -1041,17 +1181,29 @@ void IntelDisplaySklDisplayDevice::fbc_off() {
 }
 
 void IntelDisplaySklDisplayDevice::present() {
+  // Under the device's lock: the dirty rectangle (a mode set replaces the framebuffer under it), FBC and the outputs change only
+  // under it. After a panic take-over a stopped core may hold the lock: then nothing is done rather than waiting for ever.
+  if (__atomic_load_n(&panic_, __ATOMIC_ACQUIRE)) {
+    if (!mutex_.try_lock()) return;
+    present_locked();
+    mutex_.unlock();
+    return;
+  }
+  kernel::ScopedMutex lock(mutex_);
+  present_locked();
+}
+
+void IntelDisplaySklDisplayDevice::present_locked() {
   uint32_t x = 0, y = 0, w = 0, h = 0;
   if (!take_dirty(&x, &y, &w, &h)) return;
   // The CPU wrote the front buffer behind the hardware's back: the compressed copy must be rebuilt (only the dirty lines on 30+).
-  if (fbc_on_) {
+  if (fbc_on_ && fbc_.has_value()) {
     if (info_.version >= 30) fbc_->set_dirty_rect(y, y + h);
     fbc_->nuke();
   }
   // A panel in self refresh shows its own copy until it is told to update: the lines of the dirty rectangle with selective fetch
-  // (12.11.4), else the front-buffer flush (12.11.3). The outputs change only under the lock.
-  if (__atomic_load_n(&psr_outputs_, __ATOMIC_RELAXED) != 0) {
-    kernel::ScopedMutex lock(mutex_);
+  // (12.11.4), else the front-buffer flush (12.11.3).
+  if (psr_outputs_ != 0) {
     for (Optional<IntelDisplaySklOutput>& output : outputs_) {
       if (output->active()) output->present_damage(x, y, w, h);
     }
@@ -1059,8 +1211,12 @@ void IntelDisplaySklDisplayDevice::present() {
 }
 
 void IntelDisplaySklDisplayDevice::take_over_for_panic() {
-  // No locks: the panic path draws into the front buffer, which FBC would keep showing stale.
+  // No locks: the other cores are stopped and one may hold the device's lock. present() only tries the lock from now on; FBC is
+  // switched off (the panic path draws into the front buffer, which FBC would keep showing stale). The flags are written while no
+  // other core runs: a core stopped inside a commit holds the lock, so present() does not read them then.
+  __atomic_store_n(&panic_, true, __ATOMIC_RELEASE);
   if (fbc_.has_value()) (void)fbc_->deactivate();
+  fbc_on_ = false;
 }
 
 // ------------------------------------------------------------------ IPanelOutput
@@ -1071,19 +1227,24 @@ uint32_t IntelDisplaySklDisplayDevice::edp_connector() const {
   return kNoConnector;
 }
 
+uint32_t IntelDisplaySklDisplayDevice::panel_connector() const {
+  const uint32_t edp = edp_connector();
+  return edp != kNoConnector ? edp : dsi_connector_ < connector_count_ ? dsi_connector_ : kNoConnector;
+}
+
 IntelDisplaySklPps* IntelDisplaySklDisplayDevice::pps_of(const SklConnector& c) {
   // A second eDP panel on port B uses the second sequencer (12.16.4).
   if (c.port == kPortB && pps1_.exists()) return &pps1_;
   return pps0_.exists() ? &pps0_ : nullptr;
 }
 
-bool IntelDisplaySklDisplayDevice::has_panel_output() const { return edp_connector() != kNoConnector; }
+bool IntelDisplaySklDisplayDevice::has_panel_output() const { return panel_connector() != kNoConnector; }
 
 bool IntelDisplaySklDisplayDevice::panel_lit() const {
-  const uint32_t edp = edp_connector();
+  const uint32_t edp = panel_connector();
   if (edp == kNoConnector) return false;
   for (uint8_t pipe = 0; pipe < 4; ++pipe)
-    if (outputs_[pipe]->active() && output_connector_[pipe] == edp) return true;
+    if (lit(pipe) && output_connector_[pipe] == edp) return true;
   return false;
 }
 
@@ -1095,13 +1256,13 @@ bool IntelDisplaySklDisplayDevice::can_light_panel() const {
 
 PanelLightStatus IntelDisplaySklDisplayDevice::light_panel() {
   kernel::ScopedMutex lock(mutex_);
-  const uint32_t edp = edp_connector();
+  const uint32_t edp = panel_connector();
   if (edp == kNoConnector) {
     panel_word_ = "no built-in panel output";
     return PanelLightStatus::NoPanel;
   }
   for (uint8_t pipe = 0; pipe < 4; ++pipe) {
-    if (outputs_[pipe]->active() && output_connector_[pipe] == edp) {
+    if (lit(pipe) && output_connector_[pipe] == edp) {
       panel_word_ = "lit";
       return PanelLightStatus::Ok;
     }
@@ -1112,8 +1273,9 @@ PanelLightStatus IntelDisplaySklDisplayDevice::light_panel() {
   }
   (void)detect(edp);   // AUX powers the panel's VDD for the EDID read (aux_begin)
   const Connector& k = connectors_[edp];
+  const bool dsi = k.c.kind == SklOutputKind::Dsi;
   if (k.timing_count == 0) [[unlikely]] {
-    panel_word_ = "the panel gave no EDID";
+    panel_word_ = dsi ? "the VBT gave no panel timing" : "the panel gave no EDID";
     return PanelLightStatus::NoEdid;
   }
   const SklEdidTiming& t = k.timings[k.preferred < k.timing_count ? k.preferred : 0];
@@ -1122,6 +1284,11 @@ PanelLightStatus IntelDisplaySklDisplayDevice::light_panel() {
     if (output_status_ == OutputStatus::LinkTooSlow || output_status_ == OutputStatus::BadMode) {
       panel_word_ = "no mode of the panel fits the output";
       return PanelLightStatus::NoMode;
+    }
+    if (dsi) {
+      // 12.15: the panel's power sequences or the DSI link (the engine's status says which step).
+      panel_word_ = dsi_.has_value() && dsi_->failed_step() == DsiPanelStep::Engine ? "the DSI panel did not start" : "the mode set failed";
+      return dsi_.has_value() && dsi_->failed_step() == DsiPanelStep::Engine ? PanelLightStatus::PowerFailed : PanelLightStatus::ModeSet;
     }
     if (o.dp_status() == DpPortStatus::PanelPower) {
       panel_word_ = "the panel's power did not come on";
@@ -1142,12 +1309,12 @@ PanelLightStatus IntelDisplaySklDisplayDevice::light_panel() {
 
 void IntelDisplaySklDisplayDevice::release_panel() {
   kernel::ScopedMutex lock(mutex_);
-  const uint32_t edp = edp_connector();
+  const uint32_t edp = panel_connector();
   for (uint8_t pipe = 0; pipe < 4; ++pipe) {
-    if (!outputs_[pipe]->active() || output_connector_[pipe] != edp) continue;
-    underruns_off(outputs_[pipe]->plan().pipe_mask());
+    if (!lit(pipe) || output_connector_[pipe] != edp) continue;
+    underruns_off(lit_plan(pipe).pipe_mask());
     if (fbc_pipe_ == pipe) fbc_off();
-    outputs_[pipe]->disable();   // self refresh, backlight off, transcoder, link, panel power off with its delays (12.16.4)
+    stop_pipe(pipe);   // self refresh, backlight off, transcoder, link, panel power off with its delays (12.16.4, 12.15)
     output_connector_[pipe] = kNoConnector;
     panel_word_ = "released";
   }
@@ -1184,11 +1351,11 @@ void IntelDisplaySklDisplayDevice::disable_outputs() {
   fbc_off();
   for (uint8_t pipe = 0; pipe < 4; ++pipe) {
     Saved& s = saved_[pipe];
-    s.active = outputs_[pipe]->active();
+    s.active = lit(pipe);
     if (!s.active) continue;
     s.connector = output_connector_[pipe];
-    s.plan = outputs_[pipe]->plan();
-    outputs_[pipe]->disable();
+    s.plan = lit_plan(pipe);
+    stop_pipe(pipe);
   }
   psr_count();
 }
@@ -1257,7 +1424,7 @@ void IntelDisplaySklDisplayDevice::type_c_early_disconnect() {
   for (uint8_t tc = 0; tc < typec_.tc_count(); ++tc) {
     bool in_use = false;
     for (uint8_t pipe = 0; pipe < 4; ++pipe)
-      in_use |= outputs_[pipe]->active() && outputs_[pipe]->plan().connector.tc == tc;
+      in_use |= lit(pipe) && lit_plan(pipe).connector.tc == tc;
     if (!in_use && typec_.mode(tc) != TcMode::Disconnected) (void)typec_.disconnect(tc);
   }
 }
@@ -1295,7 +1462,12 @@ bool IntelDisplaySklDisplayDevice::c10_pll_sanitize() {
 
 // ------------------------------------------------------------------ interrupts
 
-InterruptConfig IntelDisplaySklDisplayDevice::interrupt_config() const { return InterruptConfig{}; }   // no DSI command-mode panel here
+InterruptConfig IntelDisplaySklDisplayDevice::interrupt_config() const {
+  // 14.1: the tearing-effect interrupts of a command-mode DSI panel on 11-13 (the frame updates follow TE).
+  InterruptConfig config;
+  config.dsi_te = dsi_.has_value() && dsi_->command_mode() && info_.version >= 11 && info_.version <= 13;
+  return config;
+}
 
 uint32_t IntelDisplaySklDisplayDevice::hotplug_pins() const {
   uint32_t pins = 0;
