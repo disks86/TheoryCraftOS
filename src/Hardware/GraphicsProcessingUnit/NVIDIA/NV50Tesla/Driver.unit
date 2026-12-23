@@ -1,0 +1,53 @@
+# NVIDIA NV50 family (Tesla: G80 to MCP89, docs/Hardware/Nvidia/NV50Tesla.md; state: docs/Hardware/Status/Nvidia/NV50Tesla.md).
+# Memory, BARs, the MMU, PFIFO, RAMHT, channels and fault decode come from MemoryAndFifo; this unit adds the NV50-specific bring-up:
+# identification, PMC/PBUS/PTIMER, the top-level interrupt dispatch, PGRAPH with its context program, and the surface layout arithmetic.
+# Generated headers: Nv50Tables.hpp (generate_tables.py: the document's chip, DATA_ERROR and PCI id tables) and Nv50CtxprogBlocks.hpp
+# (generate_ctxprog.py: the listing of NV50Tesla.Context.md) and Nv50Methods.hpp (generate_methods.py: NV50Tesla.Methods.md and
+# .Formats.md). The VideoBios unit supplies the posted test and the init scripts.
+name: Nv50
+register: hardware::nv_nv50::register_nv50
+arch: all
+needs: src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo
+needs: src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios
+needs: src/Hardware/GraphicsProcessingUnit/NVIDIA/Falcon
+
+source: Nv50Chip.cpp
+source: Nv50Timer.cpp
+source: Nv50Pmc.cpp
+source: Nv50Gr.cpp
+source: Nv50Ctxprog.cpp
+source: Nv50Tiling.cpp
+source: Nv50Fb.cpp
+source: Nv50Instmem.cpp
+source: Nv50Fifo.cpp
+source: Nv50Pci.cpp
+source: Nv50Hwsq.cpp
+source: Nv50Clock.cpp
+source: Nv50Therm.cpp
+source: Nv50Vbios.cpp
+source: Nv50Media.cpp
+source: Nv50MethodTable.cpp
+source: Nv50Falcon.cpp
+source: Nv50CopyEngine.cpp
+source: Nv50Device.cpp
+source: Nv50Registration.cpp
+
+test: Nv50ChipTest tests/Nv50ChipTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.cpp
+test: Nv50TimerTest tests/Nv50TimerTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Timer.cpp
+test: Nv50PmcTest tests/Nv50PmcTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Pmc.cpp
+test: Nv50GrTest tests/Nv50GrTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Gr.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoMmu.cpp
+test: Nv50CtxprogTest tests/Nv50CtxprogTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Ctxprog.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Gr.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoMmu.cpp
+test: Nv50TilingTest tests/Nv50TilingTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Tiling.cpp
+test: Nv50InstmemTest tests/Nv50InstmemTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Instmem.cpp @needs
+test: Nv50FbTest tests/Nv50FbTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Fb.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.cpp @needs
+test: Nv50FifoTest tests/Nv50FifoTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Fifo.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Instmem.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Gr.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.cpp @needs
+test: Nv50DeviceTest tests/Nv50DeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp @unit @needs @driver
+test: Nv50RegistrationTest tests/Nv50RegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp @unit @needs @driver
+test: Nv50PciTest tests/Nv50PciTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Pci.cpp src/Hardware/Bus/Pci/PciMsi.cpp
+test: Nv50VbiosTest tests/Nv50VbiosTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Vbios.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.cpp @needs
+test: Nv50ClockTest tests/Nv50ClockTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Clock.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Hwsq.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.cpp
+test: Nv50ThermTest tests/Nv50ThermTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Therm.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.cpp @needs
+test: Nv50MediaTest tests/Nv50MediaTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Media.cpp
+test: Nv50MethodTableTest tests/Nv50MethodTableTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50MethodTable.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.cpp
+test: Nv50CopyEngineTest tests/Nv50CopyEngineTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50CopyEngine.cpp
+test: Nv50ThreadTest tests/Nv50ThreadTest.cpp tests/HostThreads.cpp src/Hardware/Bus/Pci/PciMsi.cpp @unit @needs @driver -pthread

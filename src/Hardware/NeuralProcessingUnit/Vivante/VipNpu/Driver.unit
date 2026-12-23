@@ -1,0 +1,36 @@
+# Vivante / VeriSilicon VIP NPUs (docs/Hardware/Vivante/VipNpu.md; state: docs/Hardware/Status/Vivante/VipNpu.md).
+# A wave 2 unit on the GC series unit (its host interface, MMU, ring, events and power), for the devicetree images it is built for.
+name: VivVip
+register: hardware::viv_vip::register_viv_vip
+arch: aarch64 riscv64
+needs: src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries
+
+source: VivVipChips.cpp
+source: VivVipDescriptor.cpp
+source: VivVipStream.cpp
+source: VivVipQuant.cpp
+source: VivVipLut.cpp
+source: VivVipCoefficients.cpp
+source: VivVipTiling.cpp
+source: VivVipLowering.cpp
+source: VivVipTp.cpp
+source: VivVipCompile.cpp
+source: VivVipFlopReset.cpp
+source: VivVipDevice.cpp
+source: VivVipNpu.cpp
+source: VivVipRegistration.cpp
+
+test: VivVipChipsTest tests/VivVipChipsTest.cpp tests/KernelStubs.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipChips.cpp
+test: VivVipDescriptorTest tests/VivVipDescriptorTest.cpp tests/KernelStubs.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipDescriptor.cpp
+test: VivVipStreamTest tests/VivVipStreamTest.cpp tests/KernelStubs.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipStream.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipChips.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp
+test: VivVipQuantTest tests/VivVipQuantTest.cpp tests/KernelStubs.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipQuant.cpp src/Emulation/SoftFloat.cpp
+test: VivVipLutTest tests/VivVipLutTest.cpp tests/KernelStubs.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipLut.cpp src/Emulation/SoftFloat.cpp
+test: VivVipCoefficientsTest tests/VivVipCoefficientsTest.cpp tests/KernelStubs.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipCoefficients.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipTiling.cpp
+test: VivVipTilingTest tests/VivVipTilingTest.cpp tests/KernelStubs.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipTiling.cpp
+test: VivVipLoweringTest tests/VivVipLoweringTest.cpp tests/KernelStubs.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipLowering.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipCoefficients.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipTiling.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipDescriptor.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipQuant.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipChips.cpp src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp src/Emulation/SoftFloat.cpp
+test: VivVipTpTest tests/VivVipTpTest.cpp tests/KernelStubs.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipTp.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipDescriptor.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipLut.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipStream.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipChips.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp src/Emulation/SoftFloat.cpp
+test: VivVipCompileTest tests/VivVipCompileTest.cpp tests/KernelStubs.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipCompile.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipTp.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipLowering.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipCoefficients.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipTiling.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipDescriptor.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipQuant.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipLut.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipStream.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipChips.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp src/Emulation/SoftFloat.cpp
+test: VivVipFlopResetTest tests/VivVipFlopResetTest.cpp tests/KernelStubs.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipFlopReset.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipDescriptor.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipStream.cpp src/Hardware/NeuralProcessingUnit/Vivante/VipNpu/VivVipChips.cpp src/Hardware/GraphicsProcessingUnit/Vivante/GCSeries/VivGcCommands.cpp
+test: VivVipDeviceTest tests/VivVipDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp
+test: VivVipRegistrationTest tests/VivVipRegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp
+test: VivVipRegistrationThreadTest tests/VivVipRegistrationTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp -pthread

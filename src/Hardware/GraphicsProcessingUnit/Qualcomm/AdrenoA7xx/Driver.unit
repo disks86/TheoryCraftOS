@@ -1,0 +1,43 @@
+# The Adreno A7xx GPUs: A702, A722, A730, A740, X1-45, X1-85, A750 (docs/Hardware/Qualcomm/AdrenoA7xx.md;
+# state: docs/Hardware/Status/Qualcomm/AdrenoA7xx.md). Built on the AdrenoCommandStream and AdrenoGmu library units.
+name: AdrenoA7xx
+register: hardware::adreno_a7xx::register_adreno_a7xx
+arch: aarch64
+needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream
+needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu
+needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3
+
+source: AdrenoA7xxCatalog.cpp
+source: AdrenoA7xxAperture.cpp
+source: AdrenoA7xxUbwc.cpp
+source: AdrenoA7xxInterrupts.cpp
+source: AdrenoA7xxHwInit.cpp
+source: AdrenoA7xxCp.cpp
+source: AdrenoA7xxSubmit.cpp
+source: AdrenoA7xxCounters.cpp
+source: AdrenoA7xxBoard.cpp
+source: AdrenoA7xxMemory.cpp
+source: AdrenoA7xxParams.cpp
+source: AdrenoA7xxGmu.cpp
+source: AdrenoA7xxDebug.cpp
+source: AdrenoA7xxStreams.cpp
+source: AdrenoA7xxDevice.cpp
+source: AdrenoA7xxRegistration.cpp
+
+test: AdrenoA7xxCatalogTest tests/AdrenoA7xxCatalogTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxUbwcTest tests/AdrenoA7xxUbwcTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxHwInitTest tests/AdrenoA7xxHwInitTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxInterruptsTest tests/AdrenoA7xxInterruptsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxCpTest tests/AdrenoA7xxCpTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxSubmitTest tests/AdrenoA7xxSubmitTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxCountersTest tests/AdrenoA7xxCountersTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxFirmwareTest tests/AdrenoA7xxFirmwareTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxBoardTest tests/AdrenoA7xxBoardTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxMemoryTest tests/AdrenoA7xxMemoryTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: AdrenoA7xxParamsTest tests/AdrenoA7xxParamsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxGmuTest tests/AdrenoA7xxGmuTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxDebugTest tests/AdrenoA7xxDebugTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxDeviceTest tests/AdrenoA7xxDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxDeviceThreadsTest tests/AdrenoA7xxDeviceThreadsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: AdrenoA7xxRegistrationTest tests/AdrenoA7xxRegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxStreamsTest tests/AdrenoA7xxStreamsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp

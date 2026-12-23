@@ -1,0 +1,665 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklGt.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklContextBatches.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklMocs.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklPci.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklSubmission.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemCommands.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemWellHold.hpp"
+
+namespace hardware::intel_skl {
+
+using intel_mem::CacheLevel;
+using intel_mem::MemStatus;
+
+namespace {
+
+// The CPU's view of a DMA buffer as dwords. Safe: DmaBuffer memory is at least cache-line aligned (page aligned here), its size a
+// multiple of that alignment, and the view lives no longer than the buffer it is taken from (members of the same object).
+ArrayView<uint32_t> dwords_of(const driver::DmaBuffer& buffer) {
+  return ArrayView<uint32_t>(reinterpret_cast<uint32_t*>(buffer.view().data()), static_cast<uint32_t>(buffer.size() / 4));
+}
+
+constexpr Engine kEngines[] = {Engine::Rcs0, Engine::Bcs0, Engine::Vcs0, Engine::Vcs1, Engine::Vecs0};
+
+constexpr uint32_t index_of(Engine engine) { return static_cast<uint32_t>(engine); }
+
+MemStatus from_forcewake(intel_mem::ForcewakeStatus status) {
+  switch (status) {
+    case intel_mem::ForcewakeStatus::Ok: return MemStatus::Ok;
+    case intel_mem::ForcewakeStatus::Timeout: return MemStatus::NoWake;
+    case intel_mem::ForcewakeStatus::Dead: return MemStatus::Dead;
+    case intel_mem::ForcewakeStatus::NoDomain: return MemStatus::Invalid;
+  }
+  return MemStatus::Invalid;
+}
+
+}  // namespace
+
+const char* skl_gt_step_name(SklGtStep step) {
+  switch (step) {
+    case SklGtStep::None: return "none";
+    case SklGtStep::Sanitize: return "forcewake";
+    case SklGtStep::Reset: return "GT reset";
+    case SklGtStep::Topology: return "fuses";
+    case SklGtStep::Clocks: return "timestamp clock";
+    case SklGtStep::Memory: return "GGTT and stolen memory";
+    case SklGtStep::Buffers: return "buffers";
+    case SklGtStep::BringUp: return "GT bring-up";
+    case SklGtStep::Rc6: return "RC6";
+    case SklGtStep::Interrupts: return "interrupts";
+    case SklGtStep::Rps: return "RPS";
+    case SklGtStep::KernelContexts: return "kernel contexts";
+    case SklGtStep::Running: return "running";
+  }
+  return "?";
+}
+
+IntelSklGt::IntelSklGt(const IntelSklGtResources& resources, const IntelSklGtOptions& options)
+    : identity_(resources.identity), device_(resources.identity.mem_device()), resources_(resources), options_(options) {}
+
+bool IntelSklGt::kernel_context(Engine e, KernelContextView* out) const {
+  const KernelContext* kc = contexts_[index_of(e)].get();
+  if (!kc || !out) return false;
+  out->image = dwords_of(kc->image.memory);
+  out->ring = dwords_of(kc->ring.memory);
+  out->image_ggtt = kc->image.ggtt;
+  out->ring_ggtt = kc->ring.ggtt;
+  out->tail = kc->tail;
+  return true;
+}
+
+MemStatus IntelSklGt::fail(SklGtStep step, MemStatus status) {
+  failed_step_ = step;
+  failed_status_ = status;
+  teardown();
+  return status;
+}
+
+// ---------------------------------------------------------------- buffers
+
+MemStatus IntelSklGt::allocate(GpuBuffer& buffer, uint64_t bytes, CacheLevel cache) {
+  if (!buffer.memory.allocate(*resources_.allocator, bytes, kPage)) [[unlikely]] return MemStatus::OutOfMemory;
+  // Section 4 step 1: the GPU addresses 39 bits.
+  if (!dma_reachable(buffer.memory.bus(), buffer.memory.size())) [[unlikely]] {
+    buffer.memory.release();
+    return MemStatus::OutOfMemory;
+  }
+  intel_mem::GgttPlacement placement;
+  placement.cache = cache;
+  MemStatus st = ggtt_->allocate(buffer.memory.size(), placement, &buffer.ggtt);
+  if (st != MemStatus::Ok) [[unlikely]] {
+    buffer.memory.release();
+    return st;
+  }
+  st = ggtt_->bind_contiguous(buffer.ggtt, buffer.memory.bus(), buffer.memory.size(), cache);
+  if (st != MemStatus::Ok) [[unlikely]] {
+    (void)ggtt_->release(buffer.ggtt);   // the range was never bound: nothing to point back at scratch
+    buffer.memory.release();
+    return st;
+  }
+  buffer.bound = true;
+  return MemStatus::Ok;
+}
+
+// The entries go back to scratch before the memory is freed, so a GPU access after this cannot reach memory that is reused.
+void IntelSklGt::release(GpuBuffer& buffer) {
+  if (buffer.bound && ggtt_) {
+    (void)ggtt_->unbind(buffer.ggtt, buffer.memory.size());   // best effort: the device may be gone
+    (void)ggtt_->release(buffer.ggtt);
+  }
+  buffer.bound = false;
+  buffer.ggtt = 0;
+  buffer.memory.release();
+}
+
+// ---------------------------------------------------------------- start
+
+MemStatus IntelSklGt::prepare() {
+  allocators::IAllocator& a = *resources_.allocator;
+  intel_mem::IntelMemForcewake::Config fw;
+  fw.device = device_;
+  forcewake_ = UniquePointer<intel_mem::IntelMemForcewake>::make(a, *resources_.bar0, *resources_.time, fw);
+  if (!forcewake_) [[unlikely]] return MemStatus::OutOfMemory;
+  uncore_ = UniquePointer<intel_mem::IntelMemUncore>::make(a, *resources_.bar0, *resources_.time, *forcewake_, device_);
+  pcode_ = UniquePointer<intel_mem::IntelMemPcode>::make(a, *resources_.bar0, *resources_.time, device_);
+  split_ = UniquePointer<IntelSklBar0>::make(a, *resources_.bar0);
+  if (!uncore_ || !pcode_ || !split_) [[unlikely]] return MemStatus::OutOfMemory;
+  tlb_ = UniquePointer<intel_mem::IntelMemTlb>::make(a, *uncore_);
+  if (!tlb_) [[unlikely]] return MemStatus::OutOfMemory;
+  ggtt_ = UniquePointer<intel_mem::IntelMemGgtt>::make(a, split_->gtt(), *uncore_, *tlb_, a);
+  golden_ = UniquePointer<intel_mem::IntelMemGoldenContext>::make(a, a);
+  if (!ggtt_ || !golden_) [[unlikely]] return MemStatus::OutOfMemory;
+  return MemStatus::Ok;
+}
+
+// Steps 2 to 4, every well held.
+MemStatus IntelSklGt::early_steps(SklGtStep* step) {
+  intel_mem::IntelMemWellHold hold(*forcewake_);
+  *step = SklGtStep::Sanitize;
+  if (hold.status() != MemStatus::Ok) [[unlikely]] return hold.status();
+  // Step 2: the GT's state is unknown (the firmware may have run its engines). The engines the family can have are stopped first.
+  MemStatus st = MemStatus::Ok;
+  if (options_.reset_at_start) {
+    *step = SklGtStep::Reset;
+    IntelSklReset reset(*uncore_, features_of(identity_).engines);
+    st = reset.reset_gt();
+    if (st != MemStatus::Ok) [[unlikely]] return st;
+  }
+  // Step 3.
+  *step = SklGtStep::Topology;
+  st = read_topology(*uncore_, identity_, &topology_);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  *step = SklGtStep::Clocks;
+  st = read_timestamp_clock(*uncore_, identity_, &timestamp_);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  if (!timestamp_.clock.valid()) [[unlikely]] return MemStatus::Invalid;
+  // Step 4: sizes from the configuration space.
+  *step = SklGtStep::Memory;
+  return read_memory_layout(identity_, *uncore_, *resources_.config, &layout_);
+}
+
+MemStatus IntelSklGt::start(driver::IInterruptLines* lines, IIntelSklMessageTarget* target) {
+  if (state_ != State::Stopped) [[unlikely]] return MemStatus::Busy;
+  failed_step_ = SklGtStep::None;
+  mem_step_ = intel_mem::GtStep::None;
+  failed_status_ = MemStatus::Ok;
+  if (!resources_.bar0 || !resources_.time || !resources_.allocator || !resources_.config) [[unlikely]] return MemStatus::BadArgument;
+  if (!IntelSklBar0::splittable(*resources_.bar0) || !identity_.mem_device().valid()) [[unlikely]] return MemStatus::BadArgument;
+  lines_ = lines;
+  target_ = target;
+  MemStatus st = prepare();
+  if (st != MemStatus::Ok) [[unlikely]] return fail(SklGtStep::Buffers, st);
+
+  allocators::IAllocator& a = *resources_.allocator;
+  // Step 1: firmware's forcewake requests cleared.
+  st = from_forcewake(forcewake_->reset());
+  if (st != MemStatus::Ok) [[unlikely]] return fail(SklGtStep::Sanitize, st);
+  if (!uncore_->start()) [[unlikely]] return fail(SklGtStep::Sanitize, MemStatus::Dead);
+  SklGtStep step = SklGtStep::None;
+  st = early_steps(&step);   // steps 2 to 4 with every well held (released before teardown can run)
+  if (st != MemStatus::Ok) [[unlikely]] return fail(step, st);
+  if (!scratch_.memory.allocate(a, kPage, kPage)) [[unlikely]] return fail(SklGtStep::Buffers, MemStatus::OutOfMemory);
+  if (!dma_reachable(scratch_.memory.bus(), kPage)) [[unlikely]] return fail(SklGtStep::Buffers, MemStatus::OutOfMemory);
+  scratch_.memory.clean();
+  IntelSklGgttOptions options;
+  options.scratch_bus = scratch_.memory.bus();
+  options.aperture_bytes = resources_.aperture_bytes;
+  options.framebuffer_start = resources_.framebuffer_start;
+  options.framebuffer_bytes = resources_.framebuffer_bytes;
+  // IntelMemGgtt keeps the first two pages for itself (error capture) and refuses a preserved range over them, but the firmware's
+  // framebuffer usually starts at GGTT 0. Keep what lies above them; the first 8 KiB of the image (its top rows) then scan scratch
+  // until the display driver takes the plane over (status file: integration request to IntelMemGgtt).
+  constexpr uint64_t kGgttLowReserve = 2 * kPage;
+  if (options.framebuffer_bytes != 0 && options.framebuffer_start < kGgttLowReserve) {
+    const uint64_t cut = kGgttLowReserve - options.framebuffer_start;
+    options.framebuffer_bytes = options.framebuffer_bytes > cut ? options.framebuffer_bytes - cut : 0;
+    options.framebuffer_start = options.framebuffer_bytes != 0 ? kGgttLowReserve : 0;
+  }
+  st = ggtt_config(identity_, layout_, options, &ggtt_config_);
+  if (st != MemStatus::Ok) [[unlikely]] return fail(SklGtStep::Memory, st);
+
+  // The lists and parts that need the topology.
+  gt_list_ = IntelSklWaList{};
+  clock_gating_workarounds(identity_, gt_list_);
+  gt_workarounds(identity_, topology_, gt_list_);
+  if (!gt_list_.ok()) [[unlikely]] return fail(SklGtStep::BringUp, MemStatus::Invalid);
+  reset_ = UniquePointer<IntelSklReset>::make(a, *uncore_, topology_.engines);
+  interrupts_ = UniquePointer<IntelSklInterrupts>::make(a, *uncore_, topology_.engines);
+  IntelSklRc6Config rc6;
+  rc6.engines = topology_.engines;
+  rc6.reserved_base = layout_.reserved_base;
+  rc6.reserved_size = layout_.reserved_bytes;
+  rc6_ = UniquePointer<IntelSklRc6>::make(a, *uncore_, identity_, rc6);
+  if (!reset_ || !interrupts_ || !rc6_) [[unlikely]] return fail(SklGtStep::Buffers, MemStatus::OutOfMemory);
+  rps_ = UniquePointer<IntelSklRps>::make(a, *uncore_, identity_.big_core() ? pcode_.get() : nullptr, &interrupts_->core(), identity_,
+                                          timestamp_.clock);
+  if (!rps_) [[unlikely]] return fail(SklGtStep::Buffers, MemStatus::OutOfMemory);
+
+  // Steps 5 to 10 through the shared order. RC6, RPS and the interrupts are this unit's (status file: R1 and the RPS/RC6 rows).
+  intel_mem::IntelMemGtParts parts;
+  parts.uncore = uncore_.get();
+  parts.ggtt = ggtt_.get();
+  gt_ = UniquePointer<intel_mem::IntelMemGt>::make(a, device_, parts, static_cast<intel_mem::IIntelMemGtHooks&>(*this));
+  if (!gt_) [[unlikely]] return fail(SklGtStep::Buffers, MemStatus::OutOfMemory);
+  intel_mem::IntelMemGtConfig config;
+  config.stolen.device = resources_.config;
+  config.stolen.aperture_bytes = resources_.aperture_bytes;
+  config.ggtt = ggtt_config_;
+  config.engines = engine_set_of(topology_.engines);
+  config.uses_64k_pages = true;   // IntelSklAddressSpace maps 64 KiB pages (9.2)
+  st = gt_->initialize(config);
+  if (st != MemStatus::Ok) [[unlikely]] {
+    mem_step_ = gt_->failed_step();
+    // An allocation of the hooks reports itself as its GT step; say Buffers where memory ran out.
+    return fail(st == MemStatus::OutOfMemory ? SklGtStep::Buffers : SklGtStep::BringUp, st);
+  }
+  st = power_up();
+  if (st != MemStatus::Ok) [[unlikely]] return st;   // power_up() failed through fail()
+  state_ = State::Running;
+  failed_step_ = SklGtStep::None;
+  return MemStatus::Ok;
+}
+
+// Steps 11 and 12 (and after resume and reset). On failure everything is torn down.
+MemStatus IntelSklGt::power_up() {
+  SklGtStep step = SklGtStep::None;
+  const MemStatus st = power_up_held(&step);
+  if (st != MemStatus::Ok) [[unlikely]] return fail(step, st);
+  return MemStatus::Ok;
+}
+
+MemStatus IntelSklGt::power_up_held(SklGtStep* step) {
+  intel_mem::IntelMemWellHold hold(*forcewake_);
+  *step = SklGtStep::Rc6;
+  if (hold.status() != MemStatus::Ok) [[unlikely]] return hold.status();
+  rc6_on_ = false;
+  rps_on_ = false;
+  MemStatus st = rc6_->enable();
+  // NotReady: an LP part whose firmware did not set RC6 up (15.2): the GT runs without it.
+  if (st == MemStatus::Ok) rc6_on_ = true;
+  else if (st != MemStatus::NotReady) [[unlikely]] return st;
+  *step = SklGtStep::Interrupts;
+  st = interrupts_->install(lines_, target_, this);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  *step = SklGtStep::Rps;
+  st = rps_->read_limits();
+  if (st == MemStatus::Ok) st = rps_->enable();
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  rps_on_ = true;
+  if (identity_.big_core()) return rps_->ring_frequencies();
+  return MemStatus::Ok;
+}
+
+void IntelSklGt::power_down() {
+  if (interrupts_) interrupts_->uninstall();
+  if (rps_ && rps_on_) (void)rps_->disable();   // best effort: the device may be why we are here
+  if (rc6_ && rc6_on_) (void)rc6_->disable();
+  rps_on_ = false;
+  rc6_on_ = false;
+}
+
+void IntelSklGt::teardown() {
+  power_down();
+  if (gt_ && gt_->running()) (void)gt_->stop();
+  for (UniquePointer<KernelContext>& kc : contexts_) {
+    if (!kc) continue;
+    release(kc->ring);
+    release(kc->image);
+    kc.reset();
+  }
+  release(golden_batch_);
+  release(indirect_);
+  vm_.reset();
+  for (uint32_t i = 0; i < kEngineCount; ++i) {
+    engines_[i].reset();
+    release(status_pages_[i]);
+  }
+  gt_.reset();
+  rps_.reset();
+  rc6_.reset();
+  interrupts_.reset();
+  reset_.reset();
+  golden_.reset();
+  ggtt_.reset();
+  tlb_.reset();
+  split_.reset();
+  pcode_.reset();
+  uncore_.reset();
+  forcewake_.reset();
+  scratch_.memory.release();
+  indirect_bytes_ = 0;
+  state_ = State::Stopped;
+}
+
+void IntelSklGt::stop() {
+  if (!forcewake_) {
+    state_ = State::Stopped;
+    return;
+  }
+  teardown();
+}
+
+// ---------------------------------------------------------------- hooks
+
+// Section 8: execlist rendering needs no firmware; the GuC and HuC are not loaded on Gen9 (15.9; status file I7).
+MemStatus IntelSklGt::load_firmware(bool resume) {
+  (void)resume;
+  return MemStatus::Ok;
+}
+
+// Steps 6 to 8: clock gating, the GT workarounds and the MOCS tables, by MMIO.
+MemStatus IntelSklGt::program_gt() {
+  MemStatus st = intel_skl::apply_workarounds(*uncore_, gt_list_);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  return program_mocs(*uncore_, identity_, topology_.engines);
+}
+
+MemStatus IntelSklGt::start_engine_objects() {
+  for (Engine e : kEngines) {
+    if ((topology_.engines & engine_bit(e)) == 0) continue;
+    const MemStatus st = engines_[index_of(e)]->start();
+    if (st != MemStatus::Ok) [[unlikely]] return st;
+  }
+  return MemStatus::Ok;
+}
+
+// Steps 6 to 9.
+MemStatus IntelSklGt::start_engines(bool resume) {
+  MemStatus st = program_gt();
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  if (!resume && !engines_[index_of(Engine::Rcs0)]) {
+    for (Engine e : kEngines) {
+      if ((topology_.engines & engine_bit(e)) == 0) continue;
+      GpuBuffer& page = status_pages_[index_of(e)];
+      st = allocate(page, kPage, CacheLevel::Cached);
+      if (st != MemStatus::Ok) [[unlikely]] return st;
+      engines_[index_of(e)] =
+          UniquePointer<IntelSklEngine>::make(*resources_.allocator, *uncore_, identity_, e, dwords_of(page.memory), page.ggtt);
+      if (!engines_[index_of(e)]) [[unlikely]] return MemStatus::OutOfMemory;
+    }
+  }
+  return start_engine_objects();
+}
+
+// 6.2: what was programmed by MMIO, read back.
+MemStatus IntelSklGt::apply_workarounds(bool resume) {
+  (void)resume;
+  MemStatus st = verify_workarounds(*uncore_, gt_list_);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  st = verify_pat(*uncore_, identity_);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  return verify_walker_workarounds(*uncore_, identity_, true, false);
+}
+
+MemStatus IntelSklGt::create_kernel_context(Engine engine) {
+  UniquePointer<KernelContext>& slot = contexts_[index_of(engine)];
+  slot = UniquePointer<KernelContext>::make(*resources_.allocator, device_);
+  if (!slot) [[unlikely]] return MemStatus::OutOfMemory;
+  KernelContext& kc = *slot;
+  MemStatus st = allocate(kc.image, uint64_t{context_pages(identity_, engine)} * kPage, CacheLevel::Cached);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  st = allocate(kc.ring, kKernelRingBytes, CacheLevel::Cached);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  IntelSklContextConfig config;
+  config.engine = engine;
+  config.image_ggtt = kc.image.ggtt;
+  config.ring_ggtt = kc.ring.ggtt;
+  config.ring_size = kKernelRingBytes;
+  config.pml4 = vm_->pml4();
+  if (engine == Engine::Rcs0) {
+    config.indirect_batch_ggtt = indirect_.ggtt;
+    config.indirect_batch_bytes = indirect_bytes_;
+  }
+  intel_mem::ContextSetup setup;
+  st = gen9_context_setup(identity_, topology_, config, &setup);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  st = kc.context.create(setup, dwords_of(kc.image.memory));
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  kc.software_id = index_of(engine) + 1;   // unique per engine; the tag of its events
+  kc.tail = 0;
+  return MemStatus::Ok;
+}
+
+// Submits an engine's kernel context and waits until it is switched out completed (the interrupts are not installed while this runs, so
+// this is the only reader of the status buffer).
+MemStatus IntelSklGt::run_kernel_context(Engine engine, bool force_restore) {
+  KernelContext* kc = contexts_[index_of(engine)].get();
+  IntelSklEngine* e = engines_[index_of(engine)].get();
+  if (!kc || !e) [[unlikely]] return MemStatus::NotReady;
+  bool force = false;
+  MemStatus st = kc->context.set_tail(kc->tail, &force);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  kc->ring.memory.clean();
+  kc->image.memory.clean();
+  Gen9DescriptorConfig dc;
+  dc.image_ggtt = kc->image.ggtt;
+  dc.software_id = kc->software_id;
+  dc.force_restore = force || force_restore;
+  uint64_t descriptor = 0;
+  st = gen9_descriptor(identity_, dc, &descriptor);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  const intel_mem::ExeclistElement element[1] = {{descriptor, kc->software_id}};
+  st = e->execlists().submit(ArrayView<const intel_mem::ExeclistElement>(element));
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  driver::ITimeSource& time = *resources_.time;
+  const uint64_t deadline = time.now_us() + options_.context_timeout_us;
+  for (;;) {
+    intel_mem::ExeclistEvent events[intel_mem::IntelMemExeclistEngine::kMaxEvents];
+    uint32_t count = 0;
+    st = e->execlists().process_csb(ArrayView<intel_mem::ExeclistEvent>(events), &count);
+    if (st != MemStatus::Ok) [[unlikely]] return st;
+    bool done = false;
+    for (uint32_t i = 0; i < count; ++i) {
+      done |= events[i].kind == intel_mem::ExeclistEventKind::SwitchedOut && events[i].tag == kc->software_id && events[i].completed;
+    }
+    if (done) {
+      __atomic_fetch_add(&completions_[index_of(engine)], 1, __ATOMIC_ACQ_REL);
+      kc->image.memory.invalidate();
+      return MemStatus::Ok;
+    }
+    if (time.now_us() >= deadline) [[unlikely]] return MemStatus::Timeout;
+    time.delay_us(options_.poll_interval_us);
+  }
+}
+
+// Step 10.
+MemStatus IntelSklGt::create_golden_contexts() {
+  allocators::IAllocator& a = *resources_.allocator;
+  vm_ = UniquePointer<IntelSklAddressSpace>::make(a, identity_, a);
+  if (!vm_) [[unlikely]] return MemStatus::OutOfMemory;
+  MemStatus st = vm_->initialize();
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  const intel_mem::IntelMemCommands commands(device_);
+
+  // 10.4: the render engine's indirect-context batch; L3SQCREG4 is saved to the page's last dword (beyond the 63 lines a batch may take).
+  st = allocate(indirect_, kPage, CacheLevel::Cached);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  IndirectBatchConfig indirect;
+  indirect.l3sqcreg4_scratch = indirect_.ggtt + kPage - 4;
+  indirect.pooled_eu = topology_.pooled_eu;
+  st = build_indirect_batch(commands, dwords_of(indirect_.memory).first(kPage / 4 - 16), indirect, &indirect_bytes_);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  indirect_.memory.clean();
+
+  for (Engine e : kEngines) {
+    if ((topology_.engines & engine_bit(e)) == 0) continue;
+    st = create_kernel_context(e);
+    if (st != MemStatus::Ok) [[unlikely]] return st;
+  }
+
+  // 7.4: the golden batch, in the GGTT and at the same address in the kernel address space (its state bases point into it).
+  GoldenBatchLayout layout;
+  uint64_t bytes = 2 * kPage;
+  for (uint32_t attempt = 0; attempt < 2; ++attempt) {
+    release(golden_batch_);
+    st = allocate(golden_batch_, bytes, CacheLevel::Cached);
+    if (st != MemStatus::Ok) [[unlikely]] return st;
+    st = build_golden_batch(commands, dwords_of(golden_batch_.memory), golden_batch_.ggtt, topology_.pooled_eu, &layout);
+    if (st != MemStatus::NoSpace || layout.total_bytes <= bytes) break;
+    bytes = (uint64_t{layout.total_bytes} + kPage - 1) & ~uint64_t{kPage - 1};
+  }
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  golden_batch_.memory.clean();
+  st = vm_->map(golden_batch_.ggtt, golden_batch_.memory.bus(), golden_batch_.memory.size(), ObjectKind::Default);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+
+  // The render kernel context's ring: the context workaround list (16.2), the golden batch, padding to a qword tail.
+  KernelContext& render = *contexts_[index_of(Engine::Rcs0)];
+  IntelSklWaList context_list;
+  context_workarounds(identity_, topology_, context_list);
+  intel_mem::IntelMemCommandWriter w(dwords_of(render.ring.memory));
+  st = emit_context_workarounds(commands, w, context_list);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  st = emit_golden_start(commands, w, golden_batch_.ggtt, layout);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  if (!w.pad_to(2)) [[unlikely]] return MemStatus::NoSpace;
+  render.tail = static_cast<uint32_t>(w.count() * 4);
+  st = run_kernel_context(Engine::Rcs0, false);
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  return golden_->capture(render.context);
+}
+
+// Undo of steps 9 and 10 (also before suspend): every engine's streamer stopped (STOP_RING, MODE_IDLE awaited with the timeouts of 15.6
+// step 1). An engine that does not idle is left stopping; nothing more is submitted to it.
+void IntelSklGt::stop_engines() {
+  if (!uncore_) return;
+  for (Engine e : kEngines) {
+    if (!engines_[index_of(e)]) continue;
+    const uint32_t mi_mode = engine_info(e).base + kMiMode;
+    if (!uncore_->write32(mi_mode, reset::kMiModeStop)) [[unlikely]] continue;
+    bool dead = false;
+    auto idle = [&] {
+      uint32_t mode = 0;
+      if (!uncore_->read32(mi_mode, &mode)) return false;
+      dead = mode == 0xFFFFFFFFu;
+      return dead || (mode & reset::kModeIdle) != 0;
+    };
+    (void)driver::IRegisterSpace::poll(*resources_.time, reset::kStopTimeoutUs, reset::kStopPollUs, idle);
+  }
+}
+
+// ---------------------------------------------------------------- interrupt listener (thread half)
+
+void IntelSklGt::on_engine_events(Engine engine, uint16_t events) {
+  if ((events & intel_mem::kEventContextSwitch) == 0) return;
+  IntelSklEngine* e = engines_[index_of(engine)].get();
+  if (!e) [[unlikely]] return;
+  intel_mem::ExeclistEvent list[intel_mem::IntelMemExeclistEngine::kMaxEvents];
+  uint32_t count = 0;
+  if (e->execlists().process_csb(ArrayView<intel_mem::ExeclistEvent>(list), &count) != MemStatus::Ok) [[unlikely]] return;
+  uint64_t done = 0;
+  for (uint32_t i = 0; i < count; ++i) done += list[i].kind == intel_mem::ExeclistEventKind::SwitchedOut && list[i].completed;
+  if (done) __atomic_fetch_add(&completions_[index_of(engine)], done, __ATOMIC_ACQ_REL);
+}
+
+// 14 and 15.6: an instruction error means the running context hung; the engine is reset and started again. When that fails the engine
+// is marked lost (the device instance escalates to reset_gt()).
+void IntelSklGt::on_engine_error(Engine engine, uint32_t eir, bool hang) {
+  (void)eir;
+  if (!hang) return;
+  IntelSklEngine* e = engines_[index_of(engine)].get();
+  if (!e || !reset_) [[unlikely]] return;
+  MemStatus st = reset_->reset_engine(engine);
+  if (st == MemStatus::Ok) st = reset_->restart_engine(*e);
+  if (st != MemStatus::Ok) [[unlikely]] {
+    __atomic_fetch_or(&lost_engines_, uint32_t{engine_bit(engine)}, __ATOMIC_ACQ_REL);
+    return;
+  }
+  __atomic_fetch_add(&engine_resets_, 1u, __ATOMIC_ACQ_REL);
+}
+
+void IntelSklGt::on_pm_events(uint16_t events) {
+  if (!rps_ || !rps_on_) return;
+  // A failed frequency write leaves the previous request in place; the next event tries again.
+  (void)rps_->on_events(events);
+}
+
+void IntelSklGt::poll() {
+  if (interrupts_ && interrupts_->installed()) interrupts_->poll();
+}
+
+// ---------------------------------------------------------------- suspend, resume, reset
+
+// Waits until nothing is on an engine any more (its status buffer says the last context switched out), up to the context timeout.
+void IntelSklGt::drain_engine(Engine engine) {
+  IntelSklEngine* e = engines_[index_of(engine)].get();
+  if (!e) return;
+  driver::ITimeSource& time = *resources_.time;
+  const uint64_t deadline = time.now_us() + options_.context_timeout_us;
+  while (e->execlists().pending()) {
+    intel_mem::ExeclistEvent events[intel_mem::IntelMemExeclistEngine::kMaxEvents];
+    uint32_t count = 0;
+    if (e->execlists().process_csb(ArrayView<intel_mem::ExeclistEvent>(events), &count) != MemStatus::Ok) [[unlikely]] return;
+    if (!e->execlists().pending() || time.now_us() >= deadline) return;
+    time.delay_us(options_.poll_interval_us);
+  }
+}
+
+MemStatus IntelSklGt::suspend() {
+  if (state_ != State::Running) [[unlikely]] return MemStatus::NotReady;
+  // The thread half stops first: from here on this is the only user of the status buffers.
+  if (interrupts_) interrupts_->uninstall();
+  for (Engine e : kEngines) drain_engine(e);
+  power_down();
+  const MemStatus st = gt_->suspend();
+  state_ = State::Suspended;
+  return st;
+}
+
+// 7.5: the ring registers come back by loading a context on each engine, the render engine's first.
+MemStatus IntelSklGt::load_kernel_contexts() {
+  intel_mem::IntelMemWellHold hold(*forcewake_);
+  if (hold.status() != MemStatus::Ok) [[unlikely]] return hold.status();
+  for (Engine e : kEngines) {
+    if (!contexts_[index_of(e)]) continue;
+    const MemStatus st = run_kernel_context(e, true);
+    if (st != MemStatus::Ok) [[unlikely]] return st;
+  }
+  return MemStatus::Ok;
+}
+
+MemStatus IntelSklGt::resume() {
+  if (state_ != State::Suspended) [[unlikely]] return MemStatus::NotReady;
+  failed_step_ = SklGtStep::None;
+  MemStatus st = gt_->resume();
+  if (st != MemStatus::Ok) [[unlikely]] {
+    mem_step_ = gt_->failed_step();
+    return fail(SklGtStep::BringUp, st);
+  }
+  st = load_kernel_contexts();
+  if (st != MemStatus::Ok) [[unlikely]] return fail(SklGtStep::KernelContexts, st);
+  st = power_up();
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  state_ = State::Running;
+  return MemStatus::Ok;
+}
+
+// 15.6, then 7.5 "after a GT reset": steps 5 to 9 (the GGTT survives), every well held.
+MemStatus IntelSklGt::reprogram_after_reset(SklGtStep* step) {
+  intel_mem::IntelMemWellHold hold(*forcewake_);
+  *step = SklGtStep::Reset;
+  if (hold.status() != MemStatus::Ok) [[unlikely]] return hold.status();
+  MemStatus st = reset_->reset_gt();
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  *step = SklGtStep::BringUp;
+  st = program_pat(*uncore_, identity_);
+  if (st == MemStatus::Ok) st = apply_walker_workarounds(*uncore_, identity_, true, false);
+  if (st == MemStatus::Ok) st = start_engines(true);
+  if (st == MemStatus::Ok) st = apply_workarounds(true);
+  return st;
+}
+
+MemStatus IntelSklGt::reset_gt() {
+  if (state_ != State::Running) [[unlikely]] return MemStatus::NotReady;
+  failed_step_ = SklGtStep::None;
+  power_down();
+  SklGtStep step = SklGtStep::None;
+  MemStatus st = reprogram_after_reset(&step);
+  if (st != MemStatus::Ok) [[unlikely]] return fail(step, st);
+  st = load_kernel_contexts();
+  if (st != MemStatus::Ok) [[unlikely]] return fail(SklGtStep::KernelContexts, st);
+  st = power_up();
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  __atomic_store_n(&lost_engines_, 0u, __ATOMIC_RELEASE);
+  return MemStatus::Ok;
+}
+
+}  // namespace hardware::intel_skl

@@ -1,0 +1,661 @@
+#!/usr/bin/env python3
+# Writes the generated headers of the Navi2x unit from the companions of docs/Hardware/AMD/Navi2x.md. Run from anywhere:
+#   python3 -I src/Hardware/GraphicsProcessingUnit/AMD/Navi2x/generate_tables.py
+#
+#   AmdNavi2xSdmaPackets.hpp  the SDMA opcodes, GCR bits, packet layouts (2.1, 2.2) and SDMA MQD words (3.2) of Navi2x.Packets.md
+#   AmdNavi2xCpPackets.hpp    the PM4 type-3 opcodes (1) and the graphics and compute MQD words (3.1, 3.3) of Navi2x.Packets.md
+#   AmdNavi2xRegisters.hpp  every register of Navi2x.KernelRegisters.md (ten blocks), with segment, index, MMIO byte offset and fields
+#   AmdNavi2xTables.hpp     the PCI IDs of Navi2x.md 1.1, the product names of Navi2x.ProductNames.md, the golden tables of
+#                           Navi2x.GoldenRegisters.md, the clear-state extents and the cleaner shader of Navi2x.ClearState.md
+#
+# The tables are parsed strictly: a row that does not have the documented shape stops the script, so a change of the documents cannot be
+# dropped silently. Do not edit the generated files: change the document and run this again.
+import os
+import re
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+repo = os.path.abspath(os.path.join(here, '..', '..', '..', '..', '..'))
+docs = os.path.join(repo, 'docs', 'Hardware', 'AMD')
+
+
+def read(name):
+    with open(os.path.join(docs, name), encoding='utf-8') as f:
+        return f.read()
+
+
+LICENSE = '''/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */'''
+
+
+def pascal(name):
+    parts = re.split(r'[^A-Za-z0-9]+', name)
+    return ''.join(p[:1].upper() + p[1:].lower() for p in parts if p)
+
+
+def fail(message):
+    sys.stderr.write('generate_tables.py: ' + message + '\n')
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# Kernel registers
+# ---------------------------------------------------------------------------------------------------------------------------------------
+SECTIONS = [
+    ('1. GC block', 'gc'),
+    ('2. GFXHUB 2.1', 'gfxhub'),
+    ('3. MMHUB 2.1', 'mmhub21'),
+    ('4. MMHUB 2.3', 'mmhub23'),
+    ('5. SDMA 5.2', 'sdma'),
+    ('6. Interrupt handler', 'oss'),
+    ('7. HDP 5.0', 'hdp'),
+    ('8. ATHUB 2.1', 'athub'),
+    ('9. SMUIO', 'smuio'),
+    ('10. NBIO 2.3', 'nbio'),
+]
+ROW = re.compile(r'^\| (0x[0-9A-Fa-f]+) \| (\d) \| (0x[0-9a-fA-F]+) \| `(\w+)`( \(([^)]*)\))? \| (.*) \|$')
+MOVED = re.compile(r'GFX10\.1 index; on GFX10\.3 seg (\d) (0x[0-9a-fA-F]+) = (0x[0-9A-Fa-f]+)$')
+FIELD = re.compile(r'^(\w+) \[(\d+)(?::(\d+))?\]$')
+
+
+def parse_fields(text, where):
+    fields = []
+    seen = {}
+    text = text.strip()
+    if not text:
+        return fields
+    for part in text.split(';'):
+        m = FIELD.match(part.strip())
+        if not m:
+            fail('%s: bad field "%s"' % (where, part))
+        hi = int(m.group(2))
+        lo = int(m.group(3)) if m.group(3) else hi
+        if lo > hi or hi > 31:
+            fail('%s: bad bit range in "%s"' % (where, part))
+        name = m.group(1)
+        key = pascal(name)
+        if key in seen:
+            if seen[key] != (lo, hi):
+                fail('%s: field %s listed twice with different bits' % (where, name))
+            continue
+        seen[key] = (lo, hi)
+        if name.upper().startswith(('RESERVED', 'UNUSED', 'RSVD')):
+            continue
+        fields.append((key, lo, hi - lo + 1))
+    return fields
+
+
+def kernel_registers():
+    md = read('Navi2x.KernelRegisters.md')
+    blocks = {ns: [] for _, ns in SECTIONS}
+    bases = {}
+    current = None
+    for line in md.splitlines():
+        if line.startswith('## '):
+            current = None
+            for prefix, ns in SECTIONS:
+                if line[3:].startswith(prefix):
+                    current = ns
+            continue
+        if current and 'Segment bases used:' in line and current not in bases:
+            bases[current] = [(int(s), int(v, 16)) for s, v in re.findall(r'seg (\d) = (0x[0-9A-Fa-f]+)', line)]
+            continue
+        if not current or not line.startswith('| 0x'):
+            continue
+        m = ROW.match(line)
+        if not m:
+            fail('KernelRegisters: bad row: ' + line[:120])
+        mmio, seg, index, name, note, fields = int(m.group(1), 16), int(m.group(2)), int(m.group(3), 16), m.group(4), m.group(6), m.group(7)
+        if note:
+            if 'GFX10.1 only' in note:
+                continue                      # absent on GFX10.3: never generated, so it cannot be written by mistake
+            mm = MOVED.match(note)
+            if not mm:
+                fail('KernelRegisters: unknown note on %s: %s' % (name, note))
+            seg, index, mmio = int(mm.group(1)), int(mm.group(2), 16), int(mm.group(3), 16)
+        blocks[current].append((name, seg, index, mmio, parse_fields(fields, name)))
+    for _, ns in SECTIONS:
+        if not blocks[ns]:
+            fail('KernelRegisters: section %s is empty' % ns)
+        if ns not in bases:
+            fail('KernelRegisters: section %s has no segment bases' % ns)
+    return blocks, bases
+
+
+def emit_registers(blocks, bases):
+    out = [LICENSE, '',
+           '// The registers the kernel side touches on GC 10.3 (docs/Hardware/AMD/Navi2x.KernelRegisters.md), per IP block. Generated by',
+           '// generate_tables.py beside this file: change the document and generate again; do not edit this file.',
+           '//',
+           '// Every register is a `Reg`: its segment and dword index inside the block, and the MMIO byte offset in the register BAR computed with',
+           '// the segment bases printed at the head of the block (kBases), which are those of every GFX10.3 chip with a base header (Navi2x.md',
+           '// 4.2). A chip whose bases differ (GC 10.3.6, GC 10.3.7: no header, bases from the IP discovery table) addresses a register through',
+           '// AmdNavi2xBases::word(), which adds the index to the discovered base. Rows the companion marks "GFX10.1 index" are generated at',
+           '// their GFX10.3 location; rows marked "GFX10.1 only" are left out. A field is a driver::RegisterField {shift, bits}; fields named',
+           '// RESERVED or UNUSED are left out.',
+           '#pragma once',
+           '#include <stdint.h>',
+           '#include "Hardware/Driver/RegisterSpace.hpp"',
+           '',
+           'namespace hardware::amd_navi2x::reg {',
+           '',
+           'using Field = driver::RegisterField;',
+           '',
+           '// One register: segment, dword index inside the segment, and MMIO byte offset with the default bases of its block.',
+           'struct Reg {',
+           '  uint8_t segment;',
+           '  uint32_t index;',
+           '  uint32_t mmio;',
+           '  constexpr uint32_t word() const { return mmio / 4; }',
+           '};',
+           '']
+    total = 0
+    for _, ns in SECTIONS:
+        out.append('namespace %s {' % ns)
+        b = bases[ns]
+        out.append('// Segment bases (dword indices) the byte offsets of this block were computed with.')
+        out.append('inline constexpr uint32_t kBases[] = {%s};' % ', '.join('0x%X' % v for _, v in sorted(b)))
+        names = {}
+        for name, seg, index, mmio, fields in blocks[ns]:
+            key = pascal(name)
+            if key in names:
+                if names[key] != (seg, index, mmio):
+                    fail('KernelRegisters: %s::%s listed twice at different places' % (ns, name))
+                continue
+            names[key] = (seg, index, mmio)
+            foreign = name.startswith('MP0_') or name.startswith('GOLDEN_TSC')   # SMUIO and MP0 rows listed in the GC block
+            if not foreign and seg < len(b) and b[seg][0] == seg and (b[seg][1] + index) * 4 != mmio:
+                fail('KernelRegisters: %s::%s byte offset 0x%X does not match base 0x%X + index 0x%X' % (ns, name, mmio, b[seg][1], index))
+            out.append('inline constexpr Reg k%s{%d, 0x%04X, 0x%05X};' % (key, seg, index, mmio))
+            for fkey, shift, bits in fields:
+                if bits == 32:
+                    continue
+                out.append('inline constexpr Field k%s_%s{%d, %d};' % (key, fkey, shift, bits))
+            total += 1
+        out.append('}  // namespace %s' % ns)
+        out.append('')
+    out.append('inline constexpr uint32_t kGeneratedRegisterCount = %d;' % total)
+    out += ['', '}  // namespace hardware::amd_navi2x::reg', '']
+    return '\n'.join(out), total
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# PCI IDs (Navi2x.md 1.1) and product names
+# ---------------------------------------------------------------------------------------------------------------------------------------
+CHIP_ROWS = [('Navi 21', 'kNavi21'), ('Navi 22', 'kNavi22'), ('Navi 23', 'kNavi23'), ('Navi 24', 'kNavi24'), ('Van Gogh', 'kVanGogh'),
+             ('Rembrandt', 'kRembrandt'), ('Raphael', 'kRaphael'), ('Mendocino', 'kMendocino')]
+
+
+def pci_ids():
+    md = read('Navi2x.md')
+    start = md.index('### 1.1 Chips covered')
+    end = md.index('### 1.2')
+    fixed, seen = [], []
+    for line in md[start:end].splitlines():
+        if line.startswith('| Chip | Device'):
+            break                                     # the second table (values read from real chips) lists no new IDs
+        if not line.startswith('| ') or line.startswith('| Chip') or line.startswith('|---'):
+            continue
+        cells = [c.strip() for c in line.strip('|').split('|')]
+        chip = None
+        for label, enum in CHIP_ROWS:
+            if cells[0].startswith(label):
+                chip = enum
+        if chip is None:
+            continue
+        ids = [int(x, 16) for x in re.findall(r'`(0x[0-9A-Fa-f]{4})`', cells[1])]
+        if not ids:
+            fail('Navi2x.md 1.1: no IDs for ' + cells[0])
+        if cells[1].startswith('matched through'):
+            seen += [(i, chip) for i in ids]          # seen in practice: the chip is identified through discovery
+        else:
+            fixed += [(i, chip) for i in ids]
+    if len(fixed) != 42:
+        fail('Navi2x.md 1.1: expected 42 listed IDs, found %d' % len(fixed))
+    return sorted(fixed), sorted(seen)
+
+
+def product_names():
+    md = read('Navi2x.ProductNames.md')
+    rows, chip = [], None
+    for line in md.splitlines():
+        if line.startswith('## '):
+            chip = None
+            for label, enum in CHIP_ROWS:
+                if line[3:].startswith(label):
+                    chip = enum
+            if line[3:].startswith('Not confirmed'):
+                chip = 'kUnknown'
+            continue
+        m = re.match(r'^\| `(0x[0-9A-Fa-f]{4})` \| `(0x[0-9A-Fa-f]{2})` \| (.+) \|$', line)
+        if m:
+            if chip is None:
+                fail('ProductNames: row outside a chip section: ' + line)
+            if '"' in m.group(3) or '\\' in m.group(3):
+                fail('ProductNames: unexpected character in ' + m.group(3))
+            rows.append((int(m.group(1), 16), int(m.group(2), 16), m.group(3).strip(), chip))
+    if len(rows) < 50:
+        fail('ProductNames: only %d rows' % len(rows))
+    return sorted(rows)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# Golden registers
+# ---------------------------------------------------------------------------------------------------------------------------------------
+GOLDEN_SECTIONS = [('GC 10.3.0 (Navi 21 / Sienna Cichlid), part 1', 'kGc1030'), ('GC 10.3.0 (Navi 21 / Sienna Cichlid), part 2', 'kGc1030Part2'),
+                   ('GC 10.3.2', 'kGc1032'), ('GC 10.3.1', 'kGc1031'), ('GC 10.3.3', 'kGc1033'), ('GC 10.3.4', 'kGc1034'),
+                   ('GC 10.3.5', 'kGc1035'), ('GC 10.3.6', 'kGc1036'), ('GC 10.3.7', 'kGc1037')]
+# Registers that Navi1x.md 7.4 says are written in RLC safe mode (Navi2x.md 7.4: "the rule is the one of GFX10").
+SAFE_MODE_NAMES = {'PA_SC_BINNER_EVENT_CNTL_3', 'PA_SC_ENHANCE', 'PA_SC_ENHANCE_1', 'SH_MEM_CONFIG'}
+
+
+def golden():
+    md = read('Navi2x.GoldenRegisters.md')
+    tables, current, declared = {}, None, {}
+    for line in md.splitlines():
+        if line.startswith('## '):
+            current = None
+            for title, key in GOLDEN_SECTIONS:
+                if line[3:].startswith(title):
+                    current = key
+                    tables[key] = []
+            continue
+        if current is None:
+            continue
+        m = re.match(r'^(\d+) entries \(`(\w+)`\)\.$', line)
+        if m:
+            declared[current] = (int(m.group(1)), m.group(2))
+            continue
+        if not line.startswith('| ') or line.startswith('| #') or line.startswith('|---'):
+            continue
+        m = re.match(r'^\| (\d+) \| (0x[0-9A-Fa-f]+) \| (\d) \| (0x[0-9a-fA-F]+) \| `(\w+)` \| (0x[0-9A-Fa-f]{8}) \| (0x[0-9A-Fa-f]{8}) \| (.*) \|$', line)
+        if not m:
+            fail('GoldenRegisters: bad row: ' + line)
+        mmio, seg, index = int(m.group(2), 16), int(m.group(3)), int(m.group(4), 16)
+        base = 0x1260 if seg == 0 else 0xA000
+        if seg > 1 or (base + index) * 4 != mmio:
+            fail('GoldenRegisters: byte offset of %s does not match its segment and index' % m.group(5))
+        name = m.group(5)
+        alt = m.group(8).strip().strip('`')
+        plain = re.sub(r'_(Sienna_Cichlid|Vangogh|gc_10_3|GC_10_3_6)$', '', name)
+        safe = plain in SAFE_MODE_NAMES or (alt and alt in SAFE_MODE_NAMES)
+        tables[current].append((mmio, int(m.group(6), 16), int(m.group(7), 16), safe, name))
+        if int(m.group(1)) != len(tables[current]):
+            fail('GoldenRegisters: row numbers of %s are not consecutive' % current)
+    for title, key in GOLDEN_SECTIONS:
+        if key not in tables or key not in declared:
+            fail('GoldenRegisters: section "%s" missing' % title)
+        if declared[key][0] != len(tables[key]):
+            fail('GoldenRegisters: %s declares %d entries, has %d' % (key, declared[key][0], len(tables[key])))
+    return tables, declared
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# Clear state and cleaner shader
+# ---------------------------------------------------------------------------------------------------------------------------------------
+def clear_state():
+    md = read('Navi2x.ClearState.md')
+    extents = []
+    for m in re.finditer(r'^\| (\d) \| (0x[0-9A-F]{4}) \| (0x[0-9A-F]{5}) \| (\d+) \|$', md, re.M):
+        first, count = int(m.group(2), 16), int(m.group(4))
+        if first * 4 != int(m.group(3), 16) or int(m.group(1)) != len(extents) + 1:
+            fail('ClearState: bad extent row ' + m.group(0))
+        extents.append((first, count))
+    if len(extents) != 8:
+        fail('ClearState: expected 8 extents, found %d' % len(extents))
+    values = {}
+    for m in re.finditer(r'^\| (0x[0-9A-F]{5}) \| (0x[0-9A-F]{4}) \| `(\w+)` \| (0x[0-9A-F]{8}) \|$', md, re.M):
+        reg = int(m.group(2), 16)
+        if reg * 4 != int(m.group(1), 16) or reg in values:
+            fail('ClearState: bad value row ' + m.group(0))
+        values[reg] = int(m.group(4), 16)
+    flat = []
+    for first, count in extents:
+        for reg in range(first, first + count):
+            flat.append(values.pop(reg, 0))
+    if values:
+        fail('ClearState: values outside every extent: ' + ', '.join('0x%X' % r for r in values))
+    total = re.search(r'Total: (\d+) register values, (\d+) words', md)
+    if not total or int(total.group(1)) != len(flat) or int(total.group(2)) != len(flat) + 2 * len(extents):
+        fail('ClearState: totals do not match the extents')
+    m = re.search(r'## 2\. Cleaner shader \(GFX10\.3\)\n\n(\d+) words \((\d+) bytes\)', md)
+    if not m:
+        fail('ClearState: cleaner shader header missing')
+    words = {}
+    start = md.index('## 2. Cleaner shader')
+    for row in md[start:].splitlines():
+        for w, v in re.findall(r'\| (\d+) \| (0x[0-9A-F]{8}) ', row + ' '):
+            words[int(w)] = int(v, 16)
+    if sorted(words) != list(range(int(m.group(1)))) or int(m.group(2)) != 4 * len(words):
+        fail('ClearState: cleaner shader words are not 0..%s' % m.group(1))
+    return extents, flat, [words[i] for i in range(len(words))]
+
+
+def emit_tables(fixed, seen, products, tables, declared, extents, flat, cleaner):
+    out = [LICENSE, '',
+           '// The tables of docs/Hardware/AMD/Navi2x.md and its companions that are data rather than registers: the PCI IDs of section 1.1, the',
+           '// product names (Navi2x.ProductNames.md), the golden register tables (Navi2x.GoldenRegisters.md), the clear-state context values and',
+           '// the cleaner shader (Navi2x.ClearState.md). Generated by generate_tables.py beside this file; do not edit this file.',
+           '#pragma once',
+           '#include <stdint.h>',
+           '',
+           'namespace hardware::amd_navi2x {',
+           '',
+           '// The chips of Navi2x.md section 1.1, in the order of that table.',
+           'enum class Chip : uint8_t { kUnknown, kNavi21, kNavi22, kNavi23, kNavi24, kVanGogh, kRembrandt, kRaphael, kMendocino };',
+           '',
+           'struct PciId {',
+           '  uint16_t device;',
+           '  Chip chip;',
+           '};',
+           '// The device IDs listed for the four discrete chips and Rembrandt, sorted.',
+           'inline constexpr PciId kPciIds[] = {']
+    for i in range(0, len(fixed), 4):
+        out.append('    ' + ' '.join('{0x%04X, Chip::%s},' % (d, c) for d, c in fixed[i:i + 4]))
+    out += ['};', 'inline constexpr uint32_t kPciIdCount = %d;' % len(fixed),
+            '// Device IDs seen in practice for the chips the reference matches through the display class and the discovery table only.',
+            'inline constexpr PciId kSeenPciIds[] = {']
+    out.append('    ' + ' '.join('{0x%04X, Chip::%s},' % (d, c) for d, c in seen))
+    out += ['};', 'inline constexpr uint32_t kSeenPciIdCount = %d;' % len(seen), '',
+            'struct ProductName {',
+            '  uint16_t device;',
+            '  uint8_t revision;',
+            '  Chip chip;            // the chip section of the companion (kUnknown: "not confirmed by any source")',
+            '  const char* name;',
+            '};',
+            '// libdrm\'s names by (device, revision), sorted.',
+            'inline constexpr ProductName kProductNames[] = {']
+    for d, r, n, c in products:
+        out.append('    {0x%04X, 0x%02X, Chip::%s, "%s"},' % (d, r, c, n))
+    out += ['};', 'inline constexpr uint32_t kProductNameCount = %d;' % len(products), '',
+            '// One golden entry (Navi2x.md 7.4): with and_mask 0xFFFFFFFF the value is written, otherwise read-modify-written as',
+            '// (read & ~and_mask) | (or_value & and_mask). `rlc_safe_mode`: one of the registers the GFX10 rule writes inside RLC safe mode.',
+            'struct GoldenEntry {',
+            '  uint32_t mmio;',
+            '  uint32_t and_mask;',
+            '  uint32_t or_value;',
+            '  bool rlc_safe_mode;',
+            '};',
+            '']
+    for title, key in GOLDEN_SECTIONS:
+        rows = tables[key]
+        out.append('// %s: `%s`, %d entries.' % (title, declared[key][1], len(rows)))
+        if not rows:
+            out.append('inline constexpr const GoldenEntry* k%sGolden = nullptr;' % key[1:])
+        else:
+            out.append('inline constexpr GoldenEntry k%sGolden[] = {' % key[1:])
+            for mmio, andm, orv, safe, name in rows:
+                out.append('    {0x%05X, 0x%08X, 0x%08X, %s},   // %s' % (mmio, andm, orv, 'true' if safe else 'false', name))
+            out.append('};')
+        out.append('inline constexpr uint32_t k%sGoldenCount = %d;' % (key[1:], len(rows)))
+        out.append('inline constexpr const char* k%sGoldenName = "%s";' % (key[1:], declared[key][1]))
+        out.append('')
+    out += ['// The clear-state extents (Navi2x.ClearState.md section 1): context register number of the first register, and the count.',
+            'struct ClearStateExtent {',
+            '  uint32_t first;',
+            '  uint32_t count;',
+            '};',
+            'inline constexpr ClearStateExtent kClearStateExtents[] = {']
+    out.append('    ' + ' '.join('{0x%04X, %d},' % e for e in extents))
+    out += ['};', 'inline constexpr uint32_t kClearStateExtentCount = %d;' % len(extents),
+            '// Every register value of the extents in order (zeros included), %d words.' % len(flat),
+            'inline constexpr uint32_t kClearStateValues[] = {']
+    for i in range(0, len(flat), 8):
+        out.append('    ' + ' '.join('0x%08X,' % v for v in flat[i:i + 8]))
+    out += ['};', 'inline constexpr uint32_t kClearStateValueCount = %d;' % len(flat), '',
+            '// The cleaner shader of GFX10.3 (Navi2x.ClearState.md section 2), little-endian machine words.',
+            'inline constexpr uint32_t kCleanerShader[] = {']
+    for i in range(0, len(cleaner), 6):
+        out.append('    ' + ' '.join('0x%08X,' % v for v in cleaner[i:i + 6]))
+    out += ['};', 'inline constexpr uint32_t kCleanerShaderWords = %d;' % len(cleaner), '',
+            '}  // namespace hardware::amd_navi2x', '']
+    return '\n'.join(out)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# SDMA packets (Navi2x.Packets.md sections 2.1, 2.2) and the SDMA MQD (section 3.2)
+# ---------------------------------------------------------------------------------------------------------------------------------------
+OPCODE_ROW = re.compile(r'^\| `(\w+)` \| (\d+) \|$')
+GCR_ROW = re.compile(r'^\| `SDMA_GCR_(\w+)` \| (?:bit (\d+)|\[(\d+):(\d+)\]) \|$')
+LAYOUT_ROW = re.compile(r'^\| `(\w+)` \| (\d+) \| (\w+) \| \[(\d+)(?::(\d+))?\] \|$')
+MQD_ROW = re.compile(r'^\| (\d+) \| (0x[0-9A-Fa-f]+) \| `(\w+)` \|$')
+
+
+def section_lines(text, start, end):
+    begin = text.find(start)
+    if begin < 0:
+        fail('Navi2x.Packets.md: section "%s" not found' % start)
+    stop = text.find(end, begin + len(start))
+    if stop < 0:
+        fail('Navi2x.Packets.md: section "%s" not found' % end)
+    return text[begin:stop].splitlines()
+
+
+def table_rows(lines):
+    rows = [l for l in lines if l.startswith('| ') and not l.startswith('|---')]
+    return rows[1:] if rows else rows   # the first row is the heading
+
+
+def sdma_packets():
+    text = read('Navi2x.Packets.md')
+    opcodes, gcr = [], []
+    for line in table_rows(section_lines(text, '### 2.1 Opcodes and sub-opcodes', 'Cache-control request bits')):
+        m = OPCODE_ROW.match(line)
+        if not m:
+            fail('Navi2x.Packets.md 2.1: bad row: ' + line)
+        opcodes.append((m.group(1), int(m.group(2))))
+    for line in table_rows(section_lines(text, 'Cache-control request bits', '### 2.2 Packet layouts')):
+        m = GCR_ROW.match(line)
+        if not m:
+            fail('Navi2x.Packets.md 2.1 GCR: bad row: ' + line)
+        if m.group(2) is not None:
+            gcr.append((m.group(1), int(m.group(2)), 1))
+        else:
+            hi, lo = int(m.group(3)), int(m.group(4))
+            gcr.append((m.group(1), lo, hi - lo + 1))
+    packets = {}
+    order = []
+    for line in table_rows(section_lines(text, '### 2.2 Packet layouts', '## 3. Queue descriptors')):
+        m = LAYOUT_ROW.match(line)
+        if not m:
+            fail('Navi2x.Packets.md 2.2: bad row: ' + line)
+        name, word, field = m.group(1), int(m.group(2)), m.group(3)
+        hi = int(m.group(4))
+        lo = int(m.group(5)) if m.group(5) is not None else hi
+        if lo > hi or hi > 31:
+            fail('Navi2x.Packets.md 2.2: bad bits: ' + line)
+        if name not in packets:
+            packets[name] = []
+            order.append(name)
+        packets[name].append((word, field, lo, hi - lo + 1))
+    mqd = []
+    for line in table_rows(section_lines(text, '### 3.2 SDMA queue MQD', '### 3.3 Compute queue MQD')):
+        m = MQD_ROW.match(line)
+        if not m:
+            fail('Navi2x.Packets.md 3.2: bad row: ' + line)
+        word, offset = int(m.group(1)), int(m.group(2), 16)
+        if offset != word * 4:
+            fail('Navi2x.Packets.md 3.2: offset does not match word: ' + line)
+        mqd.append((word, m.group(3)))
+    if len(opcodes) < 40 or len(gcr) != 15 or len(order) < 40 or len(mqd) != 44:
+        fail('Navi2x.Packets.md: unexpected counts (opcodes %d, gcr %d, packets %d, mqd %d)' % (len(opcodes), len(gcr), len(order), len(mqd)))
+    return opcodes, gcr, packets, order, mqd
+
+
+def emit_sdma(opcodes, gcr, packets, order, mqd):
+    out = [LICENSE, '',
+           '// The SDMA 5.x packets of GC 10.3 (docs/Hardware/AMD/Navi2x.Packets.md sections 2.1 and 2.2) and the word layout of the SDMA queue',
+           '// MQD (section 3.2). Generated by generate_tables.py beside this file: change the document and generate again; do not edit this file.',
+           '//',
+           '// A packet field is a PacketField {dword, shift, bits}: the word of the packet (0 is the header) and the bit range in it. The',
+           '// SDMA 5.2 cache-policy fields and the wider 5.2 count fields are not in the companion; they are in AmdNavi2xSdmaWriter.hpp, from',
+           '// Navi2x.md 10.3.',
+           '#pragma once',
+           '#include <stdint.h>',
+           '',
+           'namespace hardware::amd_navi2x::sdma_packet {',
+           '',
+           'struct PacketField {',
+           '  uint8_t dword;',
+           '  uint8_t shift;',
+           '  uint8_t bits;',
+           '  constexpr uint32_t mask() const { return bits >= 32 ? 0xFFFFFFFFu : ((1u << bits) - 1u) << shift; }',
+           '  constexpr uint32_t max() const { return bits >= 32 ? 0xFFFFFFFFu : (1u << bits) - 1u; }',
+           '  constexpr bool fits(uint64_t value) const { return value <= max(); }',
+           '  constexpr uint32_t place(uint32_t value) const { return (value << shift) & mask(); }',
+           '};',
+           '',
+           '// 2.1: opcodes and sub-opcodes.']
+    for name, value in opcodes:
+        out.append('inline constexpr uint8_t k%s = %d;' % (pascal(name), value))
+    out += ['', '// 2.1: the bits of the 19-bit gcr_control value of GCR_REQ (dword 0 means "inside the control value").']
+    for name, shift, bits in gcr:
+        out.append('inline constexpr PacketField kGcr%s{0, %d, %d};' % (pascal(name), shift, bits))
+    out += ['']
+    total = 0
+    for name in order:
+        fields = packets[name]
+        words = max(w for w, _, _, _ in fields) + 1
+        ns = name.lower()
+        out.append('namespace %s {' % ns)
+        out.append('inline constexpr uint32_t kWords = %d;   // up to and including the last listed word' % words)
+        seen = set()
+        for word, field, shift, bits in fields:
+            ident = 'k' + pascal(field)
+            if ident in seen:
+                fail('Navi2x.Packets.md 2.2: field %s listed twice in %s' % (field, name))
+            seen.add(ident)
+            out.append('inline constexpr PacketField %s{%d, %d, %d};' % (ident, word, shift, bits))
+            total += 1
+        out.append('}  // namespace %s' % ns)
+    out += ['', 'inline constexpr uint32_t kGeneratedPacketCount = %d;' % len(order),
+            'inline constexpr uint32_t kGeneratedFieldCount = %d;' % total, '',
+            '// 3.2: the SDMA queue MQD, word indices. Words not listed are reserved (zero).', 'namespace mqd {',
+            'inline constexpr uint32_t kWords = 130;']
+    for word, name in mqd:
+        out.append('inline constexpr uint32_t k%s = %d;' % (pascal(name), word))
+    out += ['}  // namespace mqd', '', '}  // namespace hardware::amd_navi2x::sdma_packet', '']
+    return '\n'.join(out), total
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# PM4 opcodes (Navi2x.Packets.md section 1), graphics and compute MQDs (sections 3.1, 3.3)
+# ---------------------------------------------------------------------------------------------------------------------------------------
+PM4_ROW = re.compile(r'^\| (0x[0-9A-Fa-f]+) \| `(\w+)` \| (.*?) ?\|$')
+
+
+def mqd_words(text, start, end, where):
+    words = []
+    for line in table_rows(section_lines(text, start, end)):
+        m = MQD_ROW.match(line)
+        if not m:
+            fail('Navi2x.Packets.md %s: bad row: %s' % (where, line))
+        word, offset = int(m.group(1)), int(m.group(2), 16)
+        if offset != word * 4 or word >= 512:
+            fail('Navi2x.Packets.md %s: offset does not match word: %s' % (where, line))
+        if words and word <= words[-1][0]:
+            fail('Navi2x.Packets.md %s: words out of order: %s' % (where, line))
+        words.append((word, m.group(3)))
+    return words
+
+
+def cp_packets():
+    text = read('Navi2x.Packets.md')
+    opcodes = []
+    for line in table_rows(section_lines(text, '## 1. PM4 type-3 packets', '## 2. SDMA 5.x packets')):
+        m = PM4_ROW.match(line)
+        if not m:
+            fail('Navi2x.Packets.md 1: bad row: ' + line)
+        value, name = int(m.group(1), 16), m.group(2)
+        # The *_START / *_END rows are the register-space bounds of the SET_*_REG packets (dword indices), not opcodes.
+        if (name.endswith('_START') or name.endswith('_END')) and value > 0xFF:
+            opcodes.append((name, value, True))
+            continue
+        if value > 0xFF:
+            fail('Navi2x.Packets.md 1: opcode above 0xFF: ' + line)
+        opcodes.append((name, value, False))
+    gfx = mqd_words(text, '### 3.1 Graphics queue MQD', '### 3.2 SDMA queue MQD', '3.1')
+    compute = mqd_words(text, '### 3.3 Compute queue MQD', '### 3.4 Constant-engine', '3.3')
+    if len(opcodes) < 120 or len(gfx) < 100 or len(compute) < 150:
+        fail('Navi2x.Packets.md: unexpected counts (opcodes %d, gfx MQD %d, compute MQD %d)' % (len(opcodes), len(gfx), len(compute)))
+    return opcodes, gfx, compute
+
+
+def emit_cp(opcodes, gfx, compute):
+    out = [LICENSE, '',
+           '// The PM4 type-3 opcodes of the GFX10.3 command processor (docs/Hardware/AMD/Navi2x.Packets.md section 1) and the word layouts of the',
+           '// graphics and compute queue MQDs (sections 3.1 and 3.3). Generated by generate_tables.py beside this file: change the document and',
+           '// generate again; do not edit this file. The payload words of the packets the kernel writes are those of Navi1x.md 10.4 and 10.5.',
+           '#pragma once',
+           '#include <stdint.h>',
+           '',
+           'namespace hardware::amd_navi2x::cp_packet {',
+           '',
+           '// 1: opcodes (several names share an opcode).']
+    seen = set()
+    for name, value, bound in opcodes:
+        ident = 'k' + pascal(name)
+        if ident in seen:
+            fail('Navi2x.Packets.md 1: %s listed twice' % name)
+        seen.add(ident)
+        if bound:
+            out.append('inline constexpr uint32_t %s = 0x%X;   // register-space bound (dword index)' % (ident, value))
+        else:
+            out.append('inline constexpr uint8_t %s = 0x%02X;' % (ident, value))
+    out += ['', 'inline constexpr uint32_t kMqdWords = 512;', '']
+    for ns, words in (('gfx_mqd', gfx), ('compute_mqd', compute)):
+        out.append('// %s: word indices; words not listed are reserved (zero).' % ('3.1 graphics queue MQD' if ns == 'gfx_mqd' else '3.3 compute queue MQD'))
+        out.append('namespace %s {' % ns)
+        names = set()
+        for word, name in words:
+            ident = 'k' + pascal(name)
+            if ident in names:
+                fail('Navi2x.Packets.md %s: %s listed twice' % (ns, name))
+            names.add(ident)
+            out.append('inline constexpr uint32_t %s = %d;' % (ident, word))
+        out.append('inline constexpr uint32_t kGeneratedWordCount = %d;' % len(words))
+        out.append('}  // namespace %s' % ns)
+        out.append('')
+    out += ['}  // namespace hardware::amd_navi2x::cp_packet', '']
+    return '\n'.join(out)
+
+
+def main():
+    opcodes_cp, gfx_mqd, compute_mqd = cp_packets()
+    with open(os.path.join(here, 'AmdNavi2xCpPackets.hpp'), 'w', encoding='utf-8') as f:
+        f.write(emit_cp(opcodes_cp, gfx_mqd, compute_mqd))
+    print('PM4 opcodes %d, graphics MQD words %d, compute MQD words %d' % (len(opcodes_cp), len(gfx_mqd), len(compute_mqd)))
+    opcodes, gcr, packets, order, mqd = sdma_packets()
+    sdma_text, sdma_fields = emit_sdma(opcodes, gcr, packets, order, mqd)
+    with open(os.path.join(here, 'AmdNavi2xSdmaPackets.hpp'), 'w', encoding='utf-8') as f:
+        f.write(sdma_text)
+    print('SDMA packets %d (%d fields), opcodes %d, MQD words %d' % (len(order), sdma_fields, len(opcodes), len(mqd)))
+    blocks, bases = kernel_registers()
+    text, total = emit_registers(blocks, bases)
+    with open(os.path.join(here, 'AmdNavi2xRegisters.hpp'), 'w', encoding='utf-8') as f:
+        f.write(text)
+    fixed, seen = pci_ids()
+    tables, declared = golden()
+    extents, flat, cleaner = clear_state()
+    with open(os.path.join(here, 'AmdNavi2xTables.hpp'), 'w', encoding='utf-8') as f:
+        f.write(emit_tables(fixed, seen, product_names(), tables, declared, extents, flat, cleaner))
+    print('registers %d, PCI IDs %d (+%d seen), golden tables %d, clear-state values %d, cleaner words %d'
+          % (total, len(fixed), len(seen), len(tables), len(flat), len(cleaner)))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,43 @@
+# The Adreno A3xx GPUs (A305, A305B, A306, A306A, A320, A330) of the APQ8064, MSM8226, MSM8916, MSM8917 and MSM8974 SoCs
+# (docs/Hardware/Qualcomm/AdrenoA3xx.md; state: docs/Hardware/Status/Qualcomm/AdrenoA3xx.md).
+name: AdrenoA3xx
+register: hardware::adreno_a3xx::register_adreno_a3xx
+arch: aarch64
+needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream
+needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3
+
+source: AdrenoA3xxCatalog.cpp
+source: AdrenoA3xxFirmware.cpp
+source: AdrenoA3xxInit.cpp
+source: AdrenoA3xxPower.cpp
+source: AdrenoA3xxHang.cpp
+source: AdrenoA3xxGpu.cpp
+source: AdrenoA3xxRegistration.cpp
+source: AdrenoA3xxParams.cpp
+source: AdrenoA3xxOcmem.cpp
+source: AdrenoA3xxMemory.cpp
+source: AdrenoA3xxLayout.cpp
+source: AdrenoA3xxState.cpp
+source: AdrenoA3xxBins.cpp
+source: AdrenoA3xxFormats.cpp
+source: AdrenoA3xxProgram.cpp
+source: AdrenoA3xxRaster.cpp
+source: AdrenoA3xxTexture.cpp
+source: AdrenoA3xxQuery.cpp
+source: AdrenoA3xxGmem.cpp
+source: AdrenoA3xxGraphicsDevice.cpp
+
+test: AdrenoA3xxCatalogTest tests/AdrenoA3xxCatalogTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA3xxInitTest tests/AdrenoA3xxInitTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA3xxGpuTest tests/AdrenoA3xxGpuTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA3xxGpuThreadTest tests/AdrenoA3xxGpuThreadTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver -pthread
+test: AdrenoA3xxRegistrationTest tests/AdrenoA3xxRegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA3xxParamsTest tests/AdrenoA3xxParamsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA3xxOcmemTest tests/AdrenoA3xxOcmemTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA3xxLayoutTest tests/AdrenoA3xxLayoutTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA3xxStateTest tests/AdrenoA3xxStateTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA3xxProgramTest tests/AdrenoA3xxProgramTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA3xxRasterTest tests/AdrenoA3xxRasterTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA3xxTextureTest tests/AdrenoA3xxTextureTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA3xxGmemTest tests/AdrenoA3xxGmemTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA3xxGraphicsDeviceTest tests/AdrenoA3xxGraphicsDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver

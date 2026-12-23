@@ -1,0 +1,51 @@
+# The Apple AGX GPU of the M1 and M2 families (docs/Hardware/Apple/Agx.md; state: docs/Hardware/Status/Apple/Agx.md).
+# Not registered yet: the firmware bring-up is built bottom-up (see the status file's checklist).
+name: Agx
+arch: aarch64
+
+source: AgxChip.cpp
+source: AgxIdentity.cpp
+source: AgxMailbox.cpp
+source: AgxRtkit.cpp
+source: AgxUat.cpp
+source: AgxHeap.cpp
+source: AgxFirmwareSpace.cpp
+source: AgxVm.cpp
+source: AgxEvent.cpp
+source: AgxChannel.cpp
+source: AgxBinding.cpp
+source: AgxCacheFlush.cpp
+source: AgxPower.cpp
+source: AgxInitData.cpp
+source: AgxMessages.cpp
+source: AgxGpu.cpp
+source: AgxWorkQueue.cpp
+source: AgxMicrosequence.cpp
+source: AgxJob.cpp
+source: AgxCompute.cpp
+source: AgxTiling.cpp
+source: AgxTilerHeap.cpp
+source: AgxRender.cpp
+source: AgxSubmit.cpp
+source: AgxRecovery.cpp
+
+test: AgxChipTest tests/AgxChipTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChip.cpp
+test: AgxIdentityTest tests/AgxIdentityTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChip.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxIdentity.cpp
+test: AgxMailboxTest tests/AgxMailboxTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxMailbox.cpp -pthread
+test: AgxRtkitTest tests/AgxRtkitTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxMailbox.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxRtkit.cpp -pthread
+test: AgxUatTest tests/AgxUatTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxUat.cpp -pthread
+test: AgxMemoryTest tests/AgxMemoryTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxUat.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxHeap.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxFirmwareSpace.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxVm.cpp -pthread
+test: AgxChannelTest tests/AgxChannelTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChannel.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxEvent.cpp -pthread
+test: AgxMailboxPumpTest tests/AgxMailboxPumpTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxMailbox.cpp
+test: AgxBindingTest tests/AgxBindingTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxBinding.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChip.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxIdentity.cpp src/Hardware/Driver/Fdt.cpp src/Hardware/Driver/FdtPlatformBus.cpp
+test: AgxLayoutTest tests/AgxLayoutTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChip.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxIdentity.cpp
+test: AgxCacheFlushTest tests/AgxCacheFlushTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxCacheFlush.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChannel.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxUat.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxHeap.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxFirmwareSpace.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxVm.cpp -pthread
+test: AgxInitDataTest tests/AgxInitDataTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/Fdt.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChip.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxIdentity.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxPower.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxInitData.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxUat.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxHeap.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxFirmwareSpace.cpp
+test: AgxGpuTest tests/AgxGpuTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Emulation/SoftFloat.cpp src/Hardware/Driver/Fdt.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxGpu.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxMessages.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxMailbox.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxRtkit.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxUat.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxHeap.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxFirmwareSpace.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxInitData.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxPower.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChip.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxIdentity.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxEvent.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChannel.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxCacheFlush.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxWorkQueue.cpp
+test: AgxWorkQueueTest tests/AgxWorkQueueTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxWorkQueue.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxEvent.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChannel.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxUat.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxHeap.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxFirmwareSpace.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxIdentity.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChip.cpp -pthread
+test: AgxMicrosequenceTest tests/AgxMicrosequenceTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxMicrosequence.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxJob.cpp
+test: AgxComputeTest tests/AgxComputeTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxCompute.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxMicrosequence.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxJob.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxWorkQueue.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxEvent.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChannel.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxUat.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxHeap.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxFirmwareSpace.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxVm.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxIdentity.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChip.cpp -pthread
+test: AgxTilerHeapTest tests/AgxTilerHeapTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxTilerHeap.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxTiling.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxUat.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxHeap.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxFirmwareSpace.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxVm.cpp -pthread
+test: AgxRenderTest tests/AgxRenderTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxRender.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxTilerHeap.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxTiling.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxMicrosequence.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxJob.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxWorkQueue.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxEvent.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChannel.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxUat.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxHeap.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxFirmwareSpace.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxVm.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxIdentity.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChip.cpp -pthread
+test: AgxSubmitTest tests/AgxSubmitTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxSubmit.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxRender.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxCompute.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxTilerHeap.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxTiling.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxMicrosequence.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxJob.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxWorkQueue.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxEvent.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChannel.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxUat.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxHeap.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxFirmwareSpace.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxVm.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxIdentity.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChip.cpp -pthread
+test: AgxRecoveryTest tests/AgxRecoveryTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxRecovery.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxMessages.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxTilerHeap.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxTiling.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxMicrosequence.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxJob.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxWorkQueue.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxEvent.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChannel.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxUat.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxHeap.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxFirmwareSpace.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxVm.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxIdentity.cpp src/Hardware/GraphicsProcessingUnit/Apple/Agx/AgxChip.cpp -pthread

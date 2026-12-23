@@ -1,0 +1,297 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// Host test of the GFX8 surface-layout rules (docs/Hardware/AMD/VolcanicIslandsPolaris.md 9.7, field encodings of SouthernSeaIslands.md
+// 9.8): tile-mode words of the generated tables decoded field by field, macro-tile sizes, the macro-tile mode index (depth, sample split,
+// row clamp, FMASK, PRT), DCC sizing with the MSAA split, the MSAA DCC padding, Fiji's pipe workaround, the metadata alignment and the
+// texture-compatible nibble address, all worked out by hand from the document's steps; every refusal of an out-of-range input.
+#include <stdio.h>
+#include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisSurface.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisTables.hpp"
+
+using namespace hardware::amd_polaris;
+
+static int g_failed = 0;
+#define CHECK(...) do { if (!(__VA_ARGS__)) { printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); ++g_failed; } } while (0)
+#define CHECK_EQ(a, b) do { const unsigned long long va = (a), vb = (b); if (va != vb) { printf("FAILED line %d: %s = 0x%llx, expected 0x%llx\n", __LINE__, #a, va, vb); ++g_failed; } } while (0)
+
+namespace {
+
+void test_decode() {
+  // Polaris 10 index 10: 0x02000310 = 2D thin1, P8_32x32_16x16, display, sample split 2.
+  const TileMode display = decode_tile_mode(tables::kTilePolaris10.tile[10]);
+  CHECK(display.array_mode == ArrayMode::Tiled2dThin1);
+  CHECK_EQ(display.pipe_config, 12);
+  CHECK_EQ(display.pipes, 8);
+  CHECK(display.micro_tile_mode == MicroTileMode::Display);
+  CHECK_EQ(display.sample_split, 2);
+  CHECK_EQ(display.tile_split_bytes, 64);
+  // Index 0 and 1: depth entries, tile split 64 and 128.
+  const TileMode depth0 = decode_tile_mode(tables::kTilePolaris10.tile[0]);
+  CHECK(depth0.micro_tile_mode == MicroTileMode::Depth);
+  CHECK_EQ(depth0.tile_split_bytes, 64);
+  CHECK_EQ(decode_tile_mode(tables::kTilePolaris10.tile[1]).tile_split_bytes, 128);
+  // The pipe configurations of 9.7 per chip group.
+  CHECK_EQ(decode_tile_mode(tables::kTileTopaz.tile[0]).pipes, 2);
+  CHECK_EQ(decode_tile_mode(tables::kTilePolaris11.tile[0]).pipe_config, 5);
+  CHECK_EQ(decode_tile_mode(tables::kTilePolaris11.tile[0]).pipes, 4);
+  CHECK_EQ(decode_tile_mode(tables::kTileFijiVegaM.tile[0]).pipe_config, 17);
+  CHECK_EQ(decode_tile_mode(tables::kTileFijiVegaM.tile[0]).pipes, 16);
+  CHECK_EQ(pipes_of_config(1), 0);
+  CHECK_EQ(pipes_of_config(15), 0);
+  CHECK_EQ(pipes_of_config(31), 0);
+  CHECK_EQ(pipes_of_config(200), 0);
+  CHECK(array_mode_thickness(ArrayMode::Tiled2dThick) == 4);
+  CHECK(array_mode_thickness(ArrayMode::Tiled3dXthick) == 8);
+  CHECK(array_mode_thickness(ArrayMode::Prt2dTiledThin1) == 1);
+  CHECK(array_mode_prt(ArrayMode::PrtTiledThin1) && array_mode_prt(ArrayMode::Prt3dTiledThick) && !array_mode_prt(ArrayMode::Tiled3dThin1));
+  CHECK(!array_mode_macro_tiled(ArrayMode::Tiled1dThick) && array_mode_macro_tiled(ArrayMode::Tiled2dThin1));
+
+  // Macro word 0xD4: bank width 1, height 2, aspect 2, 16 banks.
+  const MacroTileMode macro = decode_macro_tile_mode(0xD4);
+  CHECK_EQ(macro.bank_width, 1);
+  CHECK_EQ(macro.bank_height, 2);
+  CHECK_EQ(macro.macro_aspect, 2);
+  CHECK_EQ(macro.banks, 16);
+  const Optional<MacroTileSize> size = macro_tile_size(macro, 8);
+  CHECK(size.has_value());
+  if (size) {
+    CHECK_EQ(size->width, 8 * 1 * 8 * 2);
+    CHECK_EQ(size->height, 8 * 2 * 16 / 2);
+  }
+  CHECK(!macro_tile_size(macro, 0).has_value());
+  CHECK(!macro_tile_size(MacroTileMode{1, 1, 8, 0}, 2).has_value());
+}
+
+void test_macro_index() {
+  const TileMode display = decode_tile_mode(tables::kTilePolaris10.tile[10]);
+  MacroIndexInput in{32, 1, false, 2048};
+  // tile_bytes_1x 256; split max(256, 2 * 256) = 512; tile bytes min(512, 256) = 256: index 2.
+  CHECK_EQ(macro_tile_mode_index(display, in).value_or(99), 2);
+  in.samples = 4;   // min(512, 1024) = 512: index 3
+  CHECK_EQ(macro_tile_mode_index(display, in).value_or(99), 3);
+  CHECK_EQ(macro_tile_bytes(display, in).value_or(0), 512);
+  in.fmask = true;  // FMASK without the sample factor: 256
+  CHECK_EQ(macro_tile_mode_index(display, in).value_or(99), 2);
+  // Depth entry: tile split 64 bytes from TILE_SPLIT, at least 64: index 0.
+  CHECK_EQ(macro_tile_mode_index(decode_tile_mode(tables::kTilePolaris10.tile[0]), MacroIndexInput{32, 1, false, 2048}).value_or(99), 0);
+  // 8-bit single-sample: tile_bytes_1x 64, split 256, tile bytes 64: index 0.
+  CHECK_EQ(macro_tile_mode_index(display, MacroIndexInput{8, 1, false, 2048}).value_or(99), 0);
+  // Row clamp: 128 bpp, 8 samples, sample split 8: split 8192 clamped to 1024, index 4.
+  const TileMode wide = decode_tile_mode((4u << 2) | (12u << 6) | (3u << 25));
+  CHECK_EQ(macro_tile_mode_index(wide, MacroIndexInput{128, 8, false, 1024}).value_or(99), 4);
+  // PRT adds 8.
+  const TileMode prt = decode_tile_mode((6u << 2) | (12u << 6) | (1u << 25));
+  CHECK_EQ(macro_tile_mode_index(prt, MacroIndexInput{32, 1, false, 2048}).value_or(99), 10);
+  // Thick: tile_bytes_1x = 32 * 64 * 4 / 8 = 1024 > split 512 (sample split 1, 1024)? split = max(256, 1024) = 1024: index 4.
+  const TileMode thick = decode_tile_mode((7u << 2) | (12u << 6) | (4u << 22));
+  CHECK_EQ(macro_tile_mode_index(thick, MacroIndexInput{32, 1, false, 4096}).value_or(99), 4);
+  // Refusals.
+  CHECK(!macro_tile_mode_index(decode_tile_mode(tables::kTilePolaris10.tile[8]), MacroIndexInput{32, 1, false, 2048}).has_value());
+  CHECK(!macro_tile_mode_index(display, MacroIndexInput{0, 1, false, 2048}).has_value());
+  CHECK(!macro_tile_mode_index(display, MacroIndexInput{256, 1, false, 2048}).has_value());
+  CHECK(!macro_tile_mode_index(display, MacroIndexInput{32, 0, false, 2048}).has_value());
+  CHECK(!macro_tile_mode_index(display, MacroIndexInput{32, 32, false, 2048}).has_value());
+  CHECK(!macro_tile_mode_index(display, MacroIndexInput{32, 1, false, 0}).has_value());
+  // A PRT index past 15 is refused: PRT 3D thick, 128 bpp, 16 samples, sample split 8, row 65536 => 32768 tile bytes, log2 9 + 8.
+  const TileMode prt_wide = decode_tile_mode((15u << 2) | (12u << 6) | (3u << 25));
+  CHECK(!macro_tile_mode_index(prt_wide, MacroIndexInput{128, 16, false, 65536}).has_value());
+}
+
+void test_dcc() {
+  DccInput in;
+  in.surface_bytes = 1u << 20;
+  in.macro_tiled = true;
+  in.banks = 16;
+  in.pipes = 8;
+  in.pipe_interleave_bytes = 256;
+  in.bits_per_element = 32;
+  // 4096 DCC bytes, not a multiple of 16 * 8 * 256: rounded to pipes * interleave (already), levels not compressible.
+  Optional<DccInfo> info = dcc_info(in);
+  CHECK(info.has_value());
+  if (info) {
+    CHECK_EQ(info->dcc_bytes, 4096);
+    CHECK_EQ(info->base_alignment, 32768);
+    CHECK(!info->levels_compressible);
+    CHECK_EQ(info->fast_clear_bytes, 4096);
+  }
+  in.surface_bytes = (1u << 20) + 256 * 100;   // 4196 bytes -> rounded up to 6144
+  info = dcc_info(in);
+  CHECK(info.has_value() && info->dcc_bytes == 6144 && !info->levels_compressible);
+  in.surface_bytes = 8u << 20;   // 32768: aligned
+  info = dcc_info(in);
+  CHECK(info.has_value() && info->dcc_bytes == 32768 && info->levels_compressible);
+  // MSAA split: 8 samples, 32 bpp, TILE_SPLIT 512 -> 2 samples per split; share 32768 * 2 / 8 = 8192, a multiple of 2048.
+  in.samples = 8;
+  in.tile_split_bytes = 512;
+  CHECK_EQ(samples_per_split(512, 32), 2);
+  info = dcc_info(in);
+  CHECK(info.has_value() && info->fast_clear_bytes == 8192);
+  // Share 4096 * 2 / 8 = 1024, not a multiple of 2048: no fast clear.
+  in.surface_bytes = 1u << 20;
+  info = dcc_info(in);
+  CHECK(info.has_value() && info->fast_clear_bytes == 0);
+  // Not split (TILE_SPLIT holds every sample): the whole size.
+  in.tile_split_bytes = 4096;
+  info = dcc_info(in);
+  CHECK(info.has_value() && info->fast_clear_bytes == info->dcc_bytes);
+  // Refusals.
+  DccInput bad = in;
+  bad.macro_tiled = false;
+  CHECK(!dcc_info(bad).has_value());
+  bad = in;
+  bad.banks = 12;
+  CHECK(!dcc_info(bad).has_value());
+  bad = in;
+  bad.pipes = 0;
+  CHECK(!dcc_info(bad).has_value());
+  bad = in;
+  bad.surface_bytes = 0;
+  CHECK(!dcc_info(bad).has_value());
+  bad = in;
+  bad.samples = 0;
+  CHECK(!dcc_info(bad).has_value());
+  CHECK_EQ(samples_per_split(512, 0), 0);
+}
+
+void test_padding_and_workarounds() {
+  DccPadInput in;
+  in.pitch = 1000;
+  in.height = 64;
+  in.pitch_alignment = 8;
+  in.bits_per_element = 32;
+  in.samples = 4;
+  in.samples_per_split = 2;
+  in.pipes = 8;
+  in.pipe_interleave_bytes = 256;
+  in.dcc_compatible = in.macro_tiled = in.base_level = true;
+  // pitch * 64 * 32 * 2 bits must be a multiple of 8 * 256 * 256 bytes: pitch a multiple of 1024.
+  CHECK_EQ(dcc_padded_pitch(in).value_or(0), 1024);
+  in.pitch = 1024;
+  CHECK_EQ(dcc_padded_pitch(in).value_or(0), 1024);
+  // The rule does not apply: one split, not the base level, not DCC-compatible.
+  DccPadInput other = in;
+  other.pitch = 1000;
+  other.samples_per_split = 4;
+  CHECK_EQ(dcc_padded_pitch(other).value_or(0), 1000);
+  other.samples_per_split = 2;
+  other.base_level = false;
+  CHECK_EQ(dcc_padded_pitch(other).value_or(0), 1000);
+  other.base_level = true;
+  other.dcc_compatible = false;
+  CHECK_EQ(dcc_padded_pitch(other).value_or(0), 1000);
+  // Unreachable (odd pitch, even alignment) and invalid inputs are refused.
+  other = in;
+  other.pitch = 1;
+  other.pitch_alignment = 2;
+  CHECK(!dcc_padded_pitch(other).has_value());
+  other = in;
+  other.pitch_alignment = 0;
+  CHECK(!dcc_padded_pitch(other).has_value());
+  other = in;
+  other.height = 0xFFFFFFFF;
+  other.pitch = 0xFFFFFF00;
+  CHECK(!dcc_padded_pitch(other).has_value());
+
+  // Fiji's workaround.
+  DccWorkaround w = fiji_dcc_pipe_workaround(Chip::Fiji, ArrayMode::PrtTiledThin1, true, false, 64);
+  CHECK(w.dcc_allowed && w.pitch_alignment == 256);
+  w = fiji_dcc_pipe_workaround(Chip::Fiji, ArrayMode::PrtTiledThin1, true, false, 512);
+  CHECK(w.dcc_allowed && w.pitch_alignment == 512);
+  w = fiji_dcc_pipe_workaround(Chip::Tonga, ArrayMode::PrtTiledThin1, true, false, 64);
+  CHECK(!w.dcc_allowed && w.pitch_alignment == 64);
+  w = fiji_dcc_pipe_workaround(Chip::Fiji, ArrayMode::Tiled2dThin1, true, false, 64);
+  CHECK(!w.dcc_allowed && w.pitch_alignment == 64);
+  w = fiji_dcc_pipe_workaround(Chip::Fiji, ArrayMode::PrtTiledThin1, false, false, 64);
+  CHECK(!w.dcc_allowed && w.pitch_alignment == 64);
+
+  // Metadata alignment.
+  CHECK_EQ(meta_base_alignment(2048, 16).value_or(0), 32768);
+  CHECK(!meta_base_alignment(~uint64_t{0}, 2).has_value());
+  CHECK(!meta_base_alignment(2048, 0).has_value());
+  uint32_t macro[16] = {};
+  macro[0] = 0xC0;   // 16 banks, not written
+  macro[1] = 0x80;   // 8 banks
+  macro[2] = 0x40;   // 4 banks
+  CHECK_EQ(largest_bank_count(macro, 0x6), 8);
+  CHECK_EQ(largest_bank_count(macro, 0x7), 16);
+  CHECK_EQ(largest_bank_count(macro, 0), 0);
+  CHECK(largest_bank_count(tables::kTilePolaris10.macro, tables::kTilePolaris10.macro_written) >= 2);
+}
+
+void test_nibble() {
+  NibbleInput in;
+  in.bits_per_element = 32;
+  in.samples_per_split = 1;
+  in.pipe_interleave_bytes = 256;
+  in.pipes = 8;
+  in.banks = 16;
+  // I 8, P 3, B 4. High part 5, bank 3, pipe 6, low 0x40.
+  in.data_address = (5ull << 15) | (3ull << 11) | (6ull << 8) | 0x40;
+  // index (0x540 / 256 = 5) with the bank at 0: 0x53; nibble 0x53 * 8 = 0x298; pipe at bit 9: 0x98 | 6 << 9 | 1 << 12.
+  CHECK_EQ(metadata_nibble_address(in).value_or(0), 0x1C98);
+  // Data base with low bits (cleared) changes nothing.
+  in.data_base = 0x7FFF;
+  CHECK_EQ(metadata_nibble_address(in).value_or(0), 0x1C98);
+  // Metadata base 0x10000: offset + 0x10000 * 64 -> high part 133: index 133 << 4 | 3 = 2131, nibble 0x4298 -> 0x21C98.
+  in.metadata_base = 0x10000 | 0x123;   // the low bits are cleared first
+  CHECK_EQ(metadata_nibble_address(in).value_or(0), 0x21C98);
+  // CMASK: 2 * 4 / 8 = 1 nibble per block: 0x53 -> 0x53 | 6 << 9.
+  in.metadata_base = 0;
+  in.kind = MetadataKind::Cmask;
+  CHECK_EQ(metadata_nibble_address(in).value_or(0), 0xC53);
+  // Four samples per split: the bank goes in at bit 2: (5 & 3) | 3 << 2 | (5 >> 2) << 6 = 77; HTILE nibble 616 = 0x268 -> 0x1C68.
+  in.kind = MetadataKind::Htile;
+  in.samples_per_split = 4;
+  CHECK_EQ(metadata_nibble_address(in).value_or(0), 0x1C68);
+  // Refusals.
+  NibbleInput bad = in;
+  bad.data_base = in.data_address + 0x100000;
+  CHECK(!metadata_nibble_address(bad).has_value());
+  bad = in;
+  bad.bits_per_element = 24;
+  CHECK(!metadata_nibble_address(bad).has_value());
+  bad = in;
+  bad.pipes = 3;
+  CHECK(!metadata_nibble_address(bad).has_value());
+  bad = in;
+  bad.banks = 0;
+  CHECK(!metadata_nibble_address(bad).has_value());
+  bad = in;
+  bad.metadata_base = 1ull << 62;
+  CHECK(!metadata_nibble_address(bad).has_value());
+  bad = in;
+  bad.data_address = ~uint64_t{0};
+  CHECK(!metadata_nibble_address(bad).has_value());
+}
+
+}  // namespace
+
+int main() {
+  test_decode();
+  test_macro_index();
+  test_dcc();
+  test_padding_and_workarounds();
+  test_nibble();
+  if (g_failed != 0) {
+    printf("AmdPolarisSurfaceTest: %d failed\n", g_failed);
+    return 1;
+  }
+  printf("AmdPolarisSurfaceTest: all passed\n");
+  return 0;
+}

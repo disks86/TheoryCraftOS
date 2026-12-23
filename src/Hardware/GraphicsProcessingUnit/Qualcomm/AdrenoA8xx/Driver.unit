@@ -1,0 +1,52 @@
+# The Adreno A8xx GPU family (A810, A830, A840, A845, A850, X2-85/X2-90; docs/Hardware/Qualcomm/AdrenoA8xx.md;
+# state: docs/Hardware/Status/Qualcomm/AdrenoA8xx.md). Built on the AdrenoGmu and AdrenoCommandStream library units.
+# The register and list headers are generated: python3 generate_registers.py (beside this file).
+name: AdrenoA8xx
+arch: aarch64
+register: hardware::adreno_a8xx::register_adreno_a8xx
+needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream
+needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu
+
+source: AdrenoA8xxCatalog.cpp
+source: AdrenoA8xxAperture.cpp
+source: AdrenoA8xxUbwc.cpp
+source: AdrenoA8xxHwInit.cpp
+source: AdrenoA8xxFirmware.cpp
+source: AdrenoA8xxPower.cpp
+source: AdrenoA8xxDebug.cpp
+source: AdrenoA8xxInterrupts.cpp
+source: AdrenoA8xxGpuMemory.cpp
+source: AdrenoA8xxBuffers.cpp
+source: AdrenoA8xxCp.cpp
+source: AdrenoA8xxZap.cpp
+source: AdrenoA8xxSubmit.cpp
+source: AdrenoA8xxUserInfo.cpp
+source: AdrenoA8xxDescriptors.cpp
+source: AdrenoA8xxFault.cpp
+source: AdrenoA8xxPackets.cpp
+source: AdrenoA8xxResources.cpp
+source: AdrenoA8xxBusy.cpp
+source: AdrenoA8xxPerfCounters.cpp
+source: AdrenoA8xxGmu.cpp
+source: AdrenoA8xxDevice.cpp
+source: AdrenoA8xxRegistration.cpp
+
+test: AdrenoA8xxCatalogTest tests/AdrenoA8xxCatalogTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxCatalog.cpp src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu/AdrenoGmuCatalog.cpp
+test: AdrenoA8xxApertureTest tests/AdrenoA8xxApertureTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxHwInitTest tests/AdrenoA8xxHwInitTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxFirmwareTest tests/AdrenoA8xxFirmwareTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxPowerTest tests/AdrenoA8xxPowerTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxInterruptsTest tests/AdrenoA8xxInterruptsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxCpTest tests/AdrenoA8xxCpTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxSubmitTest tests/AdrenoA8xxSubmitTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxUserInfoTest tests/AdrenoA8xxUserInfoTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxDescriptorsTest tests/AdrenoA8xxDescriptorsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxFaultTest tests/AdrenoA8xxFaultTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxPacketsTest tests/AdrenoA8xxPacketsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxResourcesTest tests/AdrenoA8xxResourcesTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxBusyTest tests/AdrenoA8xxBusyTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxPerfCountersTest tests/AdrenoA8xxPerfCountersTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxGmuTest tests/AdrenoA8xxGmuTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxDeviceTest tests/AdrenoA8xxDeviceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: AdrenoA8xxDevicePumpTest tests/AdrenoA8xxDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -DADRENO_A8XX_DEVICE_PUMP
+test: AdrenoA8xxRegistrationTest tests/AdrenoA8xxRegistrationTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Driver/PageTableBuilder.cpp -pthread

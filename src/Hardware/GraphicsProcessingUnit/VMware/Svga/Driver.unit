@@ -1,0 +1,58 @@
+# The VMware SVGA II / SVGA3 virtual GPU (docs/Hardware/VMware/Svga.md; state: docs/Hardware/Status/VMware/Svga.md).
+name: VmwSvga
+register: hardware::vmw_svga::register_vmw_svga
+arch: x86_64 aarch64
+
+source: VmwSvgaRegisterFile.cpp
+source: VmwSvgaPortSpace.cpp
+source: VmwSvgaIdentify.cpp
+source: VmwSvgaFifo.cpp
+source: VmwSvgaEnable.cpp
+source: VmwSvgaCommandStream.cpp
+source: VmwSvgaMob.cpp
+source: VmwSvgaSurfaceLayout.cpp
+source: VmwSvgaIrq.cpp
+source: VmwSvgaFences.cpp
+source: VmwSvgaCommandBuffers.cpp
+source: VmwSvgaGmr.cpp
+source: VmwSvgaMobs.cpp
+source: VmwSvgaDummyQuery.cpp
+source: VmwSvgaSurfaces.cpp
+source: VmwSvgaContexts.cpp
+source: VmwSvgaShaders.cpp
+source: VmwSvgaQueries.cpp
+source: VmwSvgaModes.cpp
+source: VmwSvgaLegacyDisplay.cpp
+source: VmwSvgaScreenObjects.cpp
+source: VmwSvgaScreenTargets.cpp
+source: VmwSvgaCursor.cpp
+source: VmwSvgaDisplay.cpp
+source: VmwSvgaOverlay.cpp
+source: VmwSvgaBackdoor.cpp
+source: VmwSvgaBackdoorHost.cpp
+source: VmwSvgaDevice.cpp
+source: VmwSvgaPci.cpp
+source: VmwSvgaRegistration.cpp
+
+test: VmwSvgaDefinitionsTest tests/VmwSvgaDefinitionsTest.cpp
+test: VmwSvgaIdentifyTest tests/VmwSvgaIdentifyTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaFifoTest tests/VmwSvgaFifoTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaEnableTest tests/VmwSvgaEnableTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaCommandStreamTest tests/VmwSvgaCommandStreamTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaMobTest tests/VmwSvgaMobTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaSurfaceLayoutTest tests/VmwSvgaSurfaceLayoutTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaIrqFenceTest tests/VmwSvgaIrqFenceTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaCommandBufferTest tests/VmwSvgaCommandBufferTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaGmrTest tests/VmwSvgaGmrTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaMobLifeTest tests/VmwSvgaMobLifeTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaSurfaceTest tests/VmwSvgaSurfaceTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvga3dTest tests/VmwSvga3dTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaLegacyDisplayTest tests/VmwSvgaLegacyDisplayTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaScreensTest tests/VmwSvgaScreensTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaDisplayTest tests/VmwSvgaDisplayTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaCursorTest tests/VmwSvgaCursorTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaDeviceTest tests/VmwSvgaDeviceTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaDevicePumpTest tests/VmwSvgaDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -DVMWSVGA_NO_THREADS
+test: VmwSvgaRegistrationTest tests/VmwSvgaRegistrationTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaOverlayTest tests/VmwSvgaOverlayTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaBackdoorTest tests/VmwSvgaBackdoorTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread

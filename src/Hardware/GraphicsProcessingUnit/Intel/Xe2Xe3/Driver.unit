@@ -1,0 +1,63 @@
+# Intel Xe2, Xe3 and Xe3P graphics: Lunar Lake, Battlemage, Panther Lake, Wildcat Lake, Nova Lake, Crescent Island
+# (docs/Hardware/Intel/Xe2Xe3.md; state: docs/Hardware/Status/Intel/Xe2Xe3.md).
+# The family unit over the wave 1 Intel libraries. No register line yet: the PCI registration comes with the GT bring-up (status file).
+# Generated headers: python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/generate_registers.py (IntelXe2Registers.hpp),
+#   python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/generate_cache_tables.py (IntelXe2CacheTables.hpp),
+#   python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/generate_commands.py (IntelXe2CommandTables.hpp),
+#   python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/generate_workarounds.py (IntelXe2WorkaroundTables.hpp)
+name: IntelXe2
+arch: x86_64 aarch64
+needs: src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission
+needs: src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC
+
+source: IntelXe2Platform.cpp
+source: IntelXe2Mmio.cpp
+source: IntelXe2Forcewake.cpp
+source: IntelXe2Pcode.cpp
+source: IntelXe2Topology.cpp
+source: IntelXe2Memory.cpp
+source: IntelXe2Steering.cpp
+source: IntelXe2RegisterList.cpp
+source: IntelXe2Cache.cpp
+source: IntelXe2Ggtt.cpp
+source: IntelXe2Commands.cpp
+source: IntelXe2Quirks.cpp
+source: IntelXe2EngineSetup.cpp
+source: IntelXe2GtSteps.cpp
+source: IntelXe2Flush.cpp
+source: IntelXe2PageReclaim.cpp
+source: IntelXe2PageTable.cpp
+source: IntelXe2AccessCounter.cpp
+source: IntelXe2Interrupts.cpp
+source: IntelXe2Workarounds.cpp
+source: IntelXe2Context.cpp
+source: IntelXe2Jobs.cpp
+source: IntelXe2Firmware.cpp
+source: IntelXe2HwError.cpp
+source: IntelXe2Power.cpp
+source: IntelXe2Nvm.cpp
+source: IntelXe2Survivability.cpp
+source: IntelXe2I2c.cpp
+source: IntelXe2Frequency.cpp
+
+test: IntelXe2PlatformTest tests/IntelXe2PlatformTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp
+test: IntelXe2MmioTest tests/IntelXe2MmioTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Forcewake.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemForcewake.cpp -pthread
+test: IntelXe2PcodeTest tests/IntelXe2PcodeTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Pcode.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp -pthread
+test: IntelXe2TopologyTest tests/IntelXe2TopologyTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Topology.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp
+test: IntelXe2MemoryTest tests/IntelXe2MemoryTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Memory.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp
+test: IntelXe2SteeringTest tests/IntelXe2SteeringTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Topology.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Steering.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2RegisterList.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp -pthread
+test: IntelXe2CacheTest tests/IntelXe2CacheTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Steering.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Cache.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp -pthread
+test: IntelXe2GgttTest tests/IntelXe2GgttTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Ggtt.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp -pthread
+test: IntelXe2CommandsTest tests/IntelXe2CommandsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Commands.cpp
+test: IntelXe2GtSetupTest tests/IntelXe2GtSetupTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Forcewake.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Topology.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Cache.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Steering.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Quirks.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2EngineSetup.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2GtSteps.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Flush.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemForcewake.cpp -pthread
+test: IntelXe2PageTableTest tests/IntelXe2PageTableTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Steering.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Cache.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2PageReclaim.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2PageTable.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2AccessCounter.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp -pthread
+test: IntelXe2InterruptsTest tests/IntelXe2InterruptsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Interrupts.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp -pthread
+test: IntelXe2WorkaroundsTest tests/IntelXe2WorkaroundsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Steering.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2RegisterList.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Topology.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Workarounds.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp -pthread
+test: IntelXe2ContextTest tests/IntelXe2ContextTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Topology.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Steering.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2RegisterList.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Commands.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Context.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Jobs.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp -pthread
+test: IntelXe2FirmwareTest tests/IntelXe2FirmwareTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Forcewake.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Pcode.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Steering.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Cache.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Quirks.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Firmware.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemForcewake.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcPlatform.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcWorkarounds.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcBootParams.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareTable.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcFirmwareImage.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcLoader.cpp src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcLateBind.cpp -pthread
+test: IntelXe2HwErrorTest tests/IntelXe2HwErrorTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2HwError.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp -pthread
+test: IntelXe2PowerTest tests/IntelXe2PowerTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Power.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp
+test: IntelXe2NvmTest tests/IntelXe2NvmTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Nvm.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp -pthread
+test: IntelXe2SurvivabilityTest tests/IntelXe2SurvivabilityTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Pcode.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Survivability.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp -pthread
+test: IntelXe2I2cTest tests/IntelXe2I2cTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Pcode.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Survivability.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2I2c.cpp src/Hardware/Bus/I2c/DesignWareI2c.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp -pthread
+test: IntelXe2FrequencyTest tests/IntelXe2FrequencyTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Platform.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Mmio.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Pcode.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Quirks.cpp src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Frequency.cpp src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.cpp -pthread

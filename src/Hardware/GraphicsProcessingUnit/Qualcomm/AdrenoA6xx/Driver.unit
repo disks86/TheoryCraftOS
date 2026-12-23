@@ -1,0 +1,54 @@
+# The Qualcomm Adreno A6xx GPU, A610 to A690 and A702/A704 (docs/Hardware/Qualcomm/AdrenoA6xx.md; state:
+# docs/Hardware/Status/Qualcomm/AdrenoA6xx.md). Built on the AdrenoCommandStream (CP, ring, submission) and AdrenoGmu (GMU, power, firmware) units.
+name: AdrenoA6xx
+register: hardware::adreno_a6xx::register_adreno_a6xx
+arch: aarch64
+needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream
+needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu
+
+source: AdrenoA6xxCatalog.cpp
+source: AdrenoA6xxUbwc.cpp
+source: AdrenoA6xxHwInit.cpp
+source: AdrenoA6xxProbe.cpp
+source: AdrenoA6xxMemory.cpp
+source: AdrenoA6xxFirmware.cpp
+source: AdrenoA6xxInterrupts.cpp
+source: AdrenoA6xxHang.cpp
+source: AdrenoA6xxGpu.cpp
+source: AdrenoA6xxPower.cpp
+source: AdrenoA6xxParams.cpp
+source: AdrenoA6xxRegistration.cpp
+source: AdrenoA6xxFormat.cpp
+source: AdrenoA6xxLayout.cpp
+source: AdrenoA6xxDescriptors.cpp
+source: AdrenoA6xxGmem.cpp
+source: AdrenoA6xxCommandStream.cpp
+source: AdrenoA6xxBlit.cpp
+source: AdrenoA6xxLrz.cpp
+source: AdrenoA6xxResolve.cpp
+source: AdrenoA6xxRenderPass.cpp
+source: AdrenoA6xxPerfCounters.cpp
+source: AdrenoA6xxSpeedBin.cpp
+
+test: AdrenoA6xxCatalogTest tests/AdrenoA6xxCatalogTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxUbwcTest tests/AdrenoA6xxUbwcTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxHwInitTest tests/AdrenoA6xxHwInitTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxProbeTest tests/AdrenoA6xxProbeTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxMemoryTest tests/AdrenoA6xxMemoryTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxInterruptsTest tests/AdrenoA6xxInterruptsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxGpuTest tests/AdrenoA6xxGpuTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxGpuThreadsTest tests/AdrenoA6xxGpuThreadsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: AdrenoA6xxPowerTest tests/AdrenoA6xxPowerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxParamsTest tests/AdrenoA6xxParamsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxRegistrationTest tests/AdrenoA6xxRegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxFormatTest tests/AdrenoA6xxFormatTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxLayoutTest tests/AdrenoA6xxLayoutTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxDescriptorsTest tests/AdrenoA6xxDescriptorsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxGmemTest tests/AdrenoA6xxGmemTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxCommandStreamTest tests/AdrenoA6xxCommandStreamTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxBlitTest tests/AdrenoA6xxBlitTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxLrzTest tests/AdrenoA6xxLrzTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxResolveTest tests/AdrenoA6xxResolveTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxRenderPassTest tests/AdrenoA6xxRenderPassTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxPerfCountersTest tests/AdrenoA6xxPerfCountersTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver
+test: AdrenoA6xxSpeedBinTest tests/AdrenoA6xxSpeedBinTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver

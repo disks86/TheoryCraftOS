@@ -1,0 +1,42 @@
+# The Mali Valhall job-manager GPUs, v9: G57, G68, G77, G78, G78AE (docs/Hardware/Arm/MaliValhallJm.md; state:
+# docs/Hardware/Status/Arm/MaliValhallJm.md). Tables generated from the documents by generate_tables.py.
+name: MaliValhallJm
+register: hardware::mali_valhall_jm::register_mali_valhall_jm
+arch: aarch64
+
+source: MaliValhallJmPack.cpp
+source: MaliValhallJmFormats.cpp
+source: MaliValhallJmCounters.cpp
+source: MaliValhallJmImageLayout.cpp
+source: MaliValhallJmShaderState.cpp
+source: MaliValhallJmTiler.cpp
+source: MaliValhallJmFramebuffer.cpp
+source: MaliValhallJmBlend.cpp
+source: MaliValhallJmTexture.cpp
+source: MaliValhallJmDraw.cpp
+source: MaliValhallJmFrameShaders.cpp
+source: MaliValhallJmModel.cpp
+source: MaliValhallJmGpuControl.cpp
+source: MaliValhallJmMmu.cpp
+source: MaliValhallJmChain.cpp
+source: MaliValhallJmJobManager.cpp
+source: MaliValhallJmDummyJob.cpp
+source: MaliValhallJmPlatform.cpp
+source: MaliValhallJmDevice.cpp
+source: MaliValhallJmRegistration.cpp
+
+test: MaliValhallJmPackTest tests/MaliValhallJmPackTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmPack.cpp
+test: MaliValhallJmFormatsTest tests/MaliValhallJmFormatsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmFormats.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmCounters.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmPack.cpp
+test: MaliValhallJmImageLayoutTest tests/MaliValhallJmImageLayoutTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmImageLayout.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmFormats.cpp
+test: MaliValhallJmModelTest tests/MaliValhallJmModelTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmModel.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmGpuControl.cpp
+test: MaliValhallJmGpuControlTest tests/MaliValhallJmGpuControlTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmModel.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmGpuControl.cpp -pthread
+test: MaliValhallJmMmuTest tests/MaliValhallJmMmuTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmMmu.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmModel.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: MaliValhallJmJobManagerTest tests/MaliValhallJmJobManagerTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmPack.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmChain.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmJobManager.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmMmu.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmModel.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmGpuControl.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: MaliValhallJmJobPumpTest tests/MaliValhallJmJobManagerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmPack.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmChain.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmJobManager.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmMmu.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmModel.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmGpuControl.cpp src/Hardware/Driver/PageTableBuilder.cpp -DMALI_JM_NO_THREADS
+test: MaliValhallJmDummyJobTest tests/MaliValhallJmDummyJobTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmPack.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmChain.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmDummyJob.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmMmu.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmModel.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmGpuControl.cpp src/Hardware/Driver/PageTableBuilder.cpp
+test: MaliValhallJmDeviceTest tests/MaliValhallJmDeviceTest.cpp tests/HostThreads.cpp @unit @driver -pthread
+test: MaliValhallJmDevicePumpTest tests/MaliValhallJmDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver -DMALI_JM_NO_THREADS
+test: MaliValhallJmShaderStateTest tests/MaliValhallJmShaderStateTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver -DMALI_JM_NO_THREADS
+test: MaliValhallJmRenderStateTest tests/MaliValhallJmRenderStateTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver -DMALI_JM_NO_THREADS
+test: MaliValhallJmTextureTest tests/MaliValhallJmTextureTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver -DMALI_JM_NO_THREADS
+test: MaliValhallJmDrawTest tests/MaliValhallJmDrawTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver -DMALI_JM_NO_THREADS

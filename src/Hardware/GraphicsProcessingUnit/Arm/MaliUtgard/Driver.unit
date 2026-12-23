@@ -1,0 +1,43 @@
+# Arm Mali Utgard GPUs: Mali-400, Mali-450, Mali-470 and Mali-300 (docs/Hardware/Arm/MaliUtgard.md; state: docs/Hardware/Status/Arm/MaliUtgard.md).
+name: MaliUtgard
+register: hardware::mali_utgard::register_mali_utgard
+arch: aarch64
+
+source: MaliUtgardLayout.cpp
+source: MaliUtgardPmu.cpp
+source: MaliUtgardL2Cache.cpp
+source: MaliUtgardMmu.cpp
+source: MaliUtgardAddressSpace.cpp
+source: MaliUtgardGp.cpp
+source: MaliUtgardPp.cpp
+source: MaliUtgardBroadcast.cpp
+source: MaliUtgardResources.cpp
+source: MaliUtgardMemory.cpp
+source: MaliUtgardDevice.cpp
+source: MaliUtgardTiling.cpp
+source: MaliUtgardCommands.cpp
+source: MaliUtgardPlbSets.cpp
+source: MaliUtgardSurface.cpp
+source: MaliUtgardDescriptors.cpp
+source: MaliUtgardPerfCounters.cpp
+source: MaliUtgardFrequency.cpp
+source: MaliUtgardGpIsa.cpp
+source: MaliUtgardPpIsa.cpp
+source: MaliUtgardPpCompiler.cpp
+source: MaliUtgardGpCompiler.cpp
+source: MaliUtgardRegistration.cpp
+
+test: MaliUtgardLayoutTest tests/MaliUtgardLayoutTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardLayout.cpp
+test: MaliUtgardUnitsTest tests/MaliUtgardUnitsTest.cpp tests/HostThreads.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp @driver src/Emulation/SoftFloat.cpp -pthread
+test: MaliUtgardProcessorTest tests/MaliUtgardProcessorTest.cpp tests/HostThreads.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp @driver src/Emulation/SoftFloat.cpp -pthread
+test: MaliUtgardDeviceTest tests/MaliUtgardDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp @driver src/Emulation/SoftFloat.cpp
+test: MaliUtgardDeviceThreadTest tests/MaliUtgardDeviceThreadTest.cpp tests/HostThreads.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp @driver src/Emulation/SoftFloat.cpp -pthread
+test: MaliUtgardCommandsTest tests/MaliUtgardCommandsTest.cpp tests/HostThreads.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp @driver src/Emulation/SoftFloat.cpp -pthread
+test: MaliUtgardDescriptorsTest tests/MaliUtgardDescriptorsTest.cpp tests/HostThreads.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp @driver src/Emulation/SoftFloat.cpp -pthread
+test: MaliUtgardCountersTest tests/MaliUtgardCountersTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp @driver src/Emulation/SoftFloat.cpp
+test: MaliUtgardFrequencyTest tests/MaliUtgardFrequencyTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp @driver src/Emulation/SoftFloat.cpp
+test: MaliUtgardRegistrationTest tests/MaliUtgardRegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp @driver src/Emulation/SoftFloat.cpp
+test: MaliUtgardGpIsaTest tests/MaliUtgardGpIsaTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardGpIsa.cpp
+test: MaliUtgardPpIsaTest tests/MaliUtgardPpIsaTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardPpIsa.cpp
+test: MaliUtgardPpCompilerTest tests/MaliUtgardPpCompilerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardPpIsa.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardPpCompiler.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardGpIsa.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardGpCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: MaliUtgardGpCompilerTest tests/MaliUtgardGpCompilerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardGpIsa.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardGpCompiler.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardPpIsa.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/MaliUtgardPpCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp

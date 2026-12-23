@@ -1,0 +1,44 @@
+# The Adreno A2xx GPU (A200, A201, A203, A205, A220, A225): identification, firmware, the MH MMU, initialisation, interrupts, submission and
+# recovery, runtime idle, the hang dump, per-process page tables, surface and GMEM layout, and the renderer's packets (docs/Hardware/Qualcomm/AdrenoA2xx.md and its companions; state: docs/Hardware/Status/Qualcomm/AdrenoA2xx.md).
+# The shader backend (AdrenoA2xxCompiler) parses TGSI with the shared parser (AMD/Gcn/TgsiParse.cpp, part of the AArch64 kernel), so every test links it.
+# Built on the AdrenoCommandStream unit (PM4 framing, the ring, the upload ports), which is AArch64 only, so this unit is too.
+name: AdrenoA2xx
+register: hardware::adreno_a2xx::register_adreno_a2xx
+arch: aarch64
+needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream
+
+source: AdrenoA2xxChip.cpp
+source: AdrenoA2xxFirmware.cpp
+source: AdrenoA2xxMmu.cpp
+source: AdrenoA2xxLayout.cpp
+source: AdrenoA2xxPackets.cpp
+source: AdrenoA2xxIsa.cpp
+source: AdrenoA2xxFormats.cpp
+source: AdrenoA2xxInternal.cpp
+source: AdrenoA2xxClear.cpp
+source: AdrenoA2xxTiling.cpp
+source: AdrenoA2xxDraw.cpp
+source: AdrenoA2xxBinning.cpp
+source: AdrenoA2xxCompiler.cpp
+source: AdrenoA2xxSnapshot.cpp
+source: AdrenoA2xxGpu.cpp
+source: AdrenoA2xxGraphicsDevice.cpp
+source: AdrenoA2xxRegistration.cpp
+
+test: AdrenoA2xxChipTest tests/AdrenoA2xxChipTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxFirmwareTest tests/AdrenoA2xxFirmwareTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxMmuTest tests/AdrenoA2xxMmuTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver -pthread
+test: AdrenoA2xxGpuTest tests/AdrenoA2xxGpuTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxLayoutTest tests/AdrenoA2xxLayoutTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxPacketsTest tests/AdrenoA2xxPacketsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxIsaTest tests/AdrenoA2xxIsaTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxFormatsTest tests/AdrenoA2xxFormatsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxClearTest tests/AdrenoA2xxClearTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxSnapshotTest tests/AdrenoA2xxSnapshotTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxGpuPowerTest tests/AdrenoA2xxGpuPowerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxRegistrationTest tests/AdrenoA2xxRegistrationTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver -pthread
+test: AdrenoA2xxTilingTest tests/AdrenoA2xxTilingTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxDrawTest tests/AdrenoA2xxDrawTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxCompilerTest tests/AdrenoA2xxCompilerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxGraphicsDeviceTest tests/AdrenoA2xxGraphicsDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver
+test: AdrenoA2xxBinningTest tests/AdrenoA2xxBinningTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp @unit @needs @driver

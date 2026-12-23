@@ -1,0 +1,59 @@
+# Intel Gen6 Sandy Bridge (docs/Hardware/Intel/Gen6SandyBridge.md; state: docs/Hardware/Status/Intel/Gen6SandyBridge.md).
+# Builds on IntelMem (memory and submission); the display is DisplayLegacy's, the shader ISA ExecutionUnitIsa's.
+# Generated headers: python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/generate_tables.py
+name: IntelGen6
+arch: x86_64
+needs: src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission
+register: hardware::intel_gen6::register_intel_gen6
+
+source: IntelGen6Device.cpp
+source: IntelGen6Setup.cpp
+source: IntelGen6Commands.cpp
+source: IntelGen6Layout.cpp
+source: IntelGen6Engine.cpp
+source: IntelGen6Power.cpp
+source: IntelGen6Interrupts.cpp
+source: IntelGen6Reset.cpp
+source: IntelGen6Rps.cpp
+source: IntelGen6Gt.cpp
+source: IntelGen6Semaphores.cpp
+source: IntelGen6Context.cpp
+source: IntelGen6Requests.cpp
+source: IntelGen6Blitter.cpp
+source: IntelGen6Oa.cpp
+source: IntelGen6I915.cpp
+source: IntelGen6Pci.cpp
+source: IntelGen6Instance.cpp
+source: IntelGen6Registration.cpp
+source: IntelGen6Render.cpp
+source: IntelGen6Draw.cpp
+source: IntelGen6Surface.cpp
+source: IntelGen6Vertex.cpp
+source: IntelGen6Depth.cpp
+source: IntelGen6Blit3d.cpp
+source: IntelGen6Media.cpp
+
+test: IntelGen6TablesTest tests/IntelGen6TablesTest.cpp tests/KernelStubs.cpp
+test: IntelGen6DeviceTest tests/IntelGen6DeviceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6SetupTest tests/IntelGen6SetupTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6CommandsTest tests/IntelGen6CommandsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6LayoutTest tests/IntelGen6LayoutTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6EngineTest tests/IntelGen6EngineTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6PowerTest tests/IntelGen6PowerTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6InterruptsTest tests/IntelGen6InterruptsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6ResetTest tests/IntelGen6ResetTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6RpsTest tests/IntelGen6RpsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6GtTest tests/IntelGen6GtTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6ContextTest tests/IntelGen6ContextTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6RequestsTest tests/IntelGen6RequestsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6BlitterTest tests/IntelGen6BlitterTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6OaTest tests/IntelGen6OaTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6I915Test tests/IntelGen6I915Test.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6InstanceTest tests/IntelGen6InstanceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6RenderTest tests/IntelGen6RenderTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6DrawTest tests/IntelGen6DrawTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6SurfaceTest tests/IntelGen6SurfaceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6VertexTest tests/IntelGen6VertexTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6DepthTest tests/IntelGen6DepthTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6Blit3dTest tests/IntelGen6Blit3dTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelGen6MediaTest tests/IntelGen6MediaTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread

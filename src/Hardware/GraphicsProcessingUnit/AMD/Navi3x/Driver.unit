@@ -1,0 +1,44 @@
+# AMD Navi 3x and the GFX11 / GFX11.5 / GFX11.7 APUs (docs/Hardware/AMD/Navi3x.md; state: docs/Hardware/Status/AMD/Navi3x.md).
+# No register function yet: the device bring-up is not complete (see the status file's checklist).
+name: AmdNavi3x
+arch: all
+
+needs: src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore
+needs: src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu
+
+source: AmdNavi3xChip.cpp
+source: AmdNavi3xFirmware.cpp
+source: AmdNavi3xGc.cpp
+source: AmdNavi3xFirmwareLoad.cpp
+source: AmdNavi3xPci.cpp
+source: AmdNavi3xNbio.cpp
+source: AmdNavi3xRlc.cpp
+source: AmdNavi3xMqd.cpp
+source: AmdNavi3xHub.cpp
+source: AmdNavi3xSdma.cpp
+source: AmdNavi3xSubmit.cpp
+source: AmdNavi3xClock.cpp
+source: AmdNavi3xQueues.cpp
+source: AmdNavi3xIh.cpp
+source: AmdNavi3xIrq.cpp
+source: AmdNavi3xPower.cpp
+source: AmdNavi3xSurface.cpp
+source: AmdNavi3xState.cpp
+
+test: AmdNavi3xChipTest tests/AmdNavi3xChipTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xChip.cpp
+test: AmdNavi3xFirmwareTest tests/AmdNavi3xFirmwareTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xFirmware.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwHeader.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreFirmware.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp -pthread
+test: AmdNavi3xGcTest tests/AmdNavi3xGcTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xGc.cpp
+test: AmdNavi3xFirmwareLoadTest tests/AmdNavi3xFirmwareLoadTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xFirmwareLoad.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xGc.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwAutoload.cpp
+test: AmdNavi3xPciTest tests/AmdNavi3xPciTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xPci.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreDoorbells.cpp
+test: AmdNavi3xNbioTest tests/AmdNavi3xNbioTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xNbio.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePm4.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSdma.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.cpp -pthread
+test: AmdNavi3xRlcTest tests/AmdNavi3xRlcTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xRlc.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xGc.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xFirmwareLoad.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwAutoload.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePm4.cpp
+test: AmdNavi3xMqdTest tests/AmdNavi3xMqdTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xMqd.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xGc.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xFirmwareLoad.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwAutoload.cpp
+test: AmdNavi3xHubTest tests/AmdNavi3xHubTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xHub.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMemory.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePm4.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSdma.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp -pthread
+test: AmdNavi3xSdmaTest tests/AmdNavi3xSdmaTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xSdma.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xGc.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xFirmwareLoad.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwAutoload.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSdma.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp -pthread
+test: AmdNavi3xSubmitTest tests/AmdNavi3xSubmitTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xSubmit.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xHub.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xGc.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xFirmwareLoad.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwAutoload.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePm4.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSdma.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMemory.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp -pthread
+test: AmdNavi3xClockTest tests/AmdNavi3xClockTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xClock.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xGc.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xFirmwareLoad.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwAutoload.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp -pthread
+test: AmdNavi3xQueuesTest tests/AmdNavi3xQueuesTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xQueues.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMes.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreKiq.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePm4.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp -pthread
+test: AmdNavi3xIhTest tests/AmdNavi3xIhTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xIh.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xIrq.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xNbio.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xGc.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xFirmwareLoad.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwAutoload.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIh.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePm4.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSdma.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.cpp -pthread
+test: AmdNavi3xPowerTest tests/AmdNavi3xPowerTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xPower.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xRlc.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xGc.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xFirmwareLoad.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwAutoload.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePm4.cpp
+test: AmdNavi3xSurfaceTest tests/AmdNavi3xSurfaceTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xSurface.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xChip.cpp
+test: AmdNavi3xStateTest tests/AmdNavi3xStateTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xState.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xSurface.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi3x/AmdNavi3xGc.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePm4.cpp

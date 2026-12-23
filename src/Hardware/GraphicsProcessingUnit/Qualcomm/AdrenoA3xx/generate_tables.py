@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+# Writes the generated headers of the Adreno A3xx unit from the companions of docs/Hardware/Qualcomm/AdrenoA3xx.md:
+#   AdrenoA3xxRegisters.hpp   from AdrenoA3xx.Registers.md  (every register, array, bit field, descriptor field and enum)
+#   AdrenoA3xxPackets.hpp     from AdrenoA3xx.Commands.md   (the type-3 opcodes and events valid on A3xx, payload fields, enums)
+#   AdrenoA3xxFormatTable.hpp from AdrenoA3xx.Formats.md    (API format to vertex / texture / render-target format and swap)
+# Run from anywhere:  python3 -I src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA3xx/generate_tables.py
+# Do not edit the generated files: change the document and generate again.
+import os
+import re
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, '..', '..', '..', '..', '..'))
+DOCS = os.path.join(REPO, 'docs', 'Hardware', 'Qualcomm')
+
+LICENSE = '''/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */'''
+
+
+def pascal(name):
+    parts = [p for p in re.split(r'[^A-Za-z0-9]+', name) if p]
+    out = ''
+    for p in parts:
+        out += p[0].upper() + p[1:].lower()
+    return out
+
+
+def read(name):
+    with open(os.path.join(DOCS, name)) as f:
+        return f.read().splitlines()
+
+
+def bits(text):
+    m = re.match(r'^(\d+)(?::(\d+))?$', text.strip())
+    assert m, text
+    hi = int(m.group(1))
+    lo = int(m.group(2)) if m.group(2) else hi
+    assert hi >= lo
+    return lo, hi - lo + 1
+
+
+def parse_enum_rows(lines, start):
+    values = []
+    i = start
+    while i < len(lines) and not lines[i].startswith('#'):
+        m = re.match(r'^\| (\d+) \(0x[0-9a-f]+\) \| (\w+) \|$', lines[i])
+        if m:
+            values.append((int(m.group(1)), m.group(2)))
+        i += 1
+    return values
+
+
+def emit_enum(out, name, values):
+    out.append('namespace %s {' % name)
+    seen = set()
+    for value, vname in values:
+        ident = 'k' + pascal(vname)
+        if ident in seen:   # (two database names for one value are both kept; a repeated name is dropped)
+            continue
+        seen.add(ident)
+        out.append('inline constexpr uint32_t %s = 0x%x;' % (ident, value))
+    out.append('}  // namespace %s' % name)
+
+
+# --- Registers ---------------------------------------------------------------------------------------------------------------------------
+def registers():
+    lines = read('AdrenoA3xx.Registers.md')
+    regs = []        # (domain, offset, name, array)
+    fields = {}      # register section title -> list of (lo, width, name, shift)
+    enums = []
+    section = None
+    title = None
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith('## '):
+            section = line[3:]
+            title = None
+        elif line.startswith('#### '):
+            title = line[5:].strip()
+            fields[title] = []
+        elif line.startswith('### ') and section and section.startswith('5.'):
+            enums.append((line[4:].strip(), parse_enum_rows(lines, i + 1)))
+        m = re.match(r'^\| (0x[0-9a-f]{4}) \| 0x[0-9a-f]{5} \| ([A-Z0-9_\[\]n.]+) \| 32 \| ([^|]*)\|', line)
+        if m and section and (section.startswith('1.') or section.startswith('2.')):
+            array = None
+            a = re.match(r'\s*(\w+): base (0x[0-9a-f]+), (\d+) entries, stride (\d+)', m.group(3))
+            if a:
+                array = (a.group(1), int(a.group(2), 16), int(a.group(3)), int(a.group(4)))
+            regs.append((section[:2], int(m.group(1), 16), m.group(2), array))
+        f = re.match(r'^\| (\d+(?::\d+)?) \| (\w+) \| ([^|]*)\| ([^|]*)\|$', line)
+        if f and title is not None:
+            lo, width = bits(f.group(1))
+            shift = None
+            s = re.search(r'value >> (\d+)', f.group(4))
+            if s:
+                shift = int(s.group(1))
+            fields[title].append((lo, width, f.group(2), shift))
+        i += 1
+    assert len(regs) == 443, len(regs)   # (449 table rows, less the 6 descriptor dwords)
+
+    out = [LICENSE, '',
+           '// Every register of the Adreno A3xx (the A3XX and AXXX domains), its bit fields, the texture sampler and view descriptors, and the A3xx',
+           '// enums of docs/Hardware/Qualcomm/AdrenoA3xx.Registers.md. GENERATED by generate_tables.py beside this file: do not edit.',
+           '//',
+           '// Offsets are DWORD offsets (the byte address in the register window is offset * 4: reg_byte()). An array register is an Array with',
+           '// at(n) = base + n * stride; callers keep n below count. A field whose value is stored shifted has a <Field>Shift constant.',
+           '#pragma once',
+           '#include <stdint.h>',
+           '#include "Hardware/Driver/RegisterSpace.hpp"',
+           '',
+           'namespace hardware::adreno_a3xx {',
+           '',
+           'namespace reg {',
+           '',
+           'using Field = driver::RegisterField;',
+           'struct Array {',
+           '  uint32_t base, stride, count;',
+           '  constexpr uint32_t at(uint32_t n) const { return base + n * stride; }',
+           '};',
+           '// The byte offset of a dword register.',
+           'constexpr uint64_t byte(uint32_t dword_offset) { return uint64_t{dword_offset} * 4; }',
+           '']
+    names = set()
+    for domain, offset, name, array in regs:
+        if array:
+            # RB_MRT[n].CONTROL -> kRbMrtControl, an Array whose base is this register's own offset.
+            ident = 'k' + pascal(name.replace('[n]', ''))
+            if name.endswith('[n].REG'):
+                ident = 'k' + pascal(array[0])
+            out.append('inline constexpr Array %s{0x%04x, %d, %d};' % (ident, offset, array[3], array[2]))
+        else:
+            ident = 'k' + pascal(name)
+            out.append('inline constexpr uint32_t %s = 0x%04x;' % (ident, offset))
+        assert ident not in names, ident
+        names.add(ident)
+        key = None
+        for t in fields:
+            if t.startswith(name + ' (') and t.endswith('(0x%04x)' % offset):
+                key = t
+        if key:
+            seen = set()
+            for lo, width, fname, shift in fields[key]:
+                if fname.startswith('UNK') and fname[3:].isdigit():
+                    continue
+                fid = '%s_%s' % (ident, pascal(fname))
+                if fid in seen:
+                    continue
+                seen.add(fid)
+                out.append('inline constexpr Field %s{%d, %d};' % (fid, lo, width))
+                if shift is not None:
+                    out.append('inline constexpr uint32_t %sShift = %d;' % (fid, shift))
+    out += ['', '// The texture sampler (2 dwords) and view (4 dwords) descriptors.']
+    for t, fl in fields.items():
+        m = re.match(r'^(A3XX_TEX_SAMP|A3XX_TEX_CONST) dword (\d)', t)
+        if not m:
+            continue
+        prefix = 'k' + ('TexSamp' if m.group(1) == 'A3XX_TEX_SAMP' else 'TexConst') + m.group(2)
+        for lo, width, fname, shift in fl:
+            out.append('inline constexpr Field %s_%s{%d, %d};' % (prefix, pascal(fname), lo, width))
+            if shift is not None:
+                out.append('inline constexpr uint32_t %s_%sShift = %d;' % (prefix, pascal(fname), shift))
+    out += ['', 'inline constexpr uint32_t kRegisterCount = %d;' % len(regs), '', '}  // namespace reg', '', 'namespace enums {', '']
+    for ename, values in enums:
+        emit_enum(out, ename, values)
+        out.append('')
+    out += ['}  // namespace enums', '', '}  // namespace hardware::adreno_a3xx', '']
+    write('AdrenoA3xxRegisters.hpp', out)
+    return regs
+
+
+# --- Packets -----------------------------------------------------------------------------------------------------------------------------
+def packets():
+    lines = read('AdrenoA3xx.Commands.md')
+    opcodes, events, enums, payloads = [], [], [], {}
+    section = sub = None
+    for i, line in enumerate(lines):
+        if line.startswith('## '):
+            section = line[3:]
+            sub = None
+            continue
+        if line.startswith('### '):
+            sub = line[4:].strip()
+            if section.startswith('3.') or section.startswith('5.') or (section.startswith('4.') and not sub.startswith('CP_')):
+                enums.append((sub, parse_enum_rows(lines, i + 1)))
+            elif section.startswith('4.'):
+                payloads[sub] = []
+            continue
+        if section and section.startswith('1.'):
+            m = re.match(r'^\| (0x[0-9a-f]{2}) \| (\w+) \|$', line)
+            if m:
+                opcodes.append((int(m.group(1), 16), m.group(2)))
+        if section and section.startswith('2.'):
+            m = re.match(r'^\| (0x[0-9a-f]{2}) \| (\w+) \|$', line)
+            if m:
+                events.append((int(m.group(1), 16), m.group(2)))
+        if section and section.startswith('4.') and sub in payloads:
+            m = re.match(r'^\| (\d+) \| \w+ \| (\d+(?::\d+)?) \| (\w*) ?\|', line)
+            if m and m.group(3):
+                lo, width = bits(m.group(2))
+                payloads[sub].append((int(m.group(1)), lo, width, m.group(3)))
+                continue
+            if m:
+                continue   # a reserved row of the dword / name / bits / field table
+            m = re.match(r'^\| (\d+) \| (\d+(?::\d+)?) \| (\w+) \| ', line)   # the A3xx CP_EVENT_WRITE table (dword / bits / field)
+            if m:
+                lo, width = bits(m.group(2))
+                payloads[sub].append((int(m.group(1)), lo, width, m.group(3)))
+    assert len(opcodes) == 53, len(opcodes)
+    assert len(events) == 19, len(events)
+    out = [LICENSE, '',
+           '// The PM4 opcodes and events valid on A3xx, the payload fields of the packets an A3xx driver uses and the enums they reference, from',
+           '// docs/Hardware/Qualcomm/AdrenoA3xx.Commands.md. GENERATED by generate_tables.py beside this file: do not edit.',
+           '#pragma once',
+           '#include <stdint.h>',
+           '#include "Hardware/Driver/RegisterSpace.hpp"',
+           '',
+           'namespace hardware::adreno_a3xx::pkt {',
+           '',
+           'using Field = driver::RegisterField;',
+           '',
+           '// Type-3 opcodes valid on A3xx (two database names share 0x4a: both are listed).',
+           'struct Opcode {',
+           '  uint8_t value;',
+           '  const char* name;',
+           '};',
+           'inline constexpr Opcode kOpcodes[] = {']
+    for value, name in opcodes:
+        out.append('    {0x%02x, "%s"},' % (value, name))
+    out += ['};', 'inline constexpr uint32_t kOpcodeCount = %d;' % len(opcodes), '']
+    seen = set()
+    for value, name in opcodes:
+        ident = 'kOp' + pascal(name[3:] if name.startswith('CP_') else name)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        out.append('inline constexpr uint8_t %s = 0x%02x;' % (ident, value))
+    out += ['', '// Events (CP_EVENT_WRITE EVENT field) valid on A3xx.', 'struct Event {', '  uint8_t value;', '  const char* name;', '};',
+            'inline constexpr Event kEvents[] = {']
+    for value, name in events:
+        out.append('    {0x%02x, "%s"},' % (value, name))
+    out += ['};', 'inline constexpr uint32_t kEventCount = %d;' % len(events), '']
+    for value, name in events:
+        out.append('inline constexpr uint8_t kEvent%s = 0x%02x;' % (pascal(name), value))
+    out += ['', '// Payload fields: k<Packet>_<Dword>_<Field>.']
+    for packet, fl in payloads.items():
+        for dword, lo, width, fname in fl:
+            out.append('inline constexpr Field k%s_%d_%s{%d, %d};' % (pascal(packet[3:]), dword, pascal(fname), lo, width))
+    out += ['', '}  // namespace hardware::adreno_a3xx::pkt', '', 'namespace hardware::adreno_a3xx::pkt_enums {', '']
+    for ename, values in enums:
+        emit_enum(out, ename, values)
+        out.append('')
+    out += ['}  // namespace hardware::adreno_a3xx::pkt_enums', '']
+    write('AdrenoA3xxPackets.hpp', out)
+
+
+# --- Formats -----------------------------------------------------------------------------------------------------------------------------
+# Besides the four columns of the table, every row gets the properties its API name spells out (the Gallium-style name lists the
+# channels from the lowest bits up, so the first channel is the one a texture fetch returns in X): bytes per pixel or block, block size,
+# number kind, channel count, the narrowest channel, alpha, the texture swizzle that gives the API channels (Formats.md: "compose the
+# format's own channel mapping with the view swizzle"), and from the two smaller tables the FS output format and the depth format.
+KINDS = ['UNORM', 'SNORM', 'UINT', 'SINT', 'USCALED', 'SSCALED', 'FLOAT', 'FIXED', 'SRGB']
+SWIZ = {'X': 0, 'Y': 1, 'Z': 2, 'W': 3, '0': 4, '1': 5}
+COMPRESSED = {  # name: (block bytes, channels)
+    'ETC1_RGB8': (8, 'RGB'), 'ETC2_RGB8': (8, 'RGB'), 'ETC2_SRGB8': (8, 'RGB'), 'ETC2_RGB8A1': (8, 'RGBA'), 'ETC2_SRGB8A1': (8, 'RGBA'),
+    'ETC2_RGBA8': (16, 'RGBA'), 'ETC2_SRGBA8': (16, 'RGBA'), 'ETC2_R11_UNORM': (8, 'R'), 'ETC2_R11_SNORM': (8, 'R'),
+    'ETC2_RG11_UNORM': (16, 'RG'), 'ETC2_RG11_SNORM': (16, 'RG'), 'DXT1_RGB': (8, 'RGB'), 'DXT1_SRGB': (8, 'RGB'), 'DXT1_RGBA': (8, 'RGBA'),
+    'DXT1_SRGBA': (8, 'RGBA'), 'DXT3_RGBA': (16, 'RGBA'), 'DXT3_SRGBA': (16, 'RGBA'), 'DXT5_RGBA': (16, 'RGBA'), 'DXT5_SRGBA': (16, 'RGBA'),
+    'ATC_RGB': (8, 'RGB'), 'ATC_RGBA_EXPLICIT': (16, 'RGBA'), 'ATC_RGBA_INTERPOLATED': (16, 'RGBA'),
+}
+
+
+def derive(name):
+    """(bytes, block, kind, channels, min_bits, alpha, alpha_only, swizzle, stencil) from the API name."""
+    if name in COMPRESSED:
+        size, chans = COMPRESSED[name]
+        kind = 'SRGB' if 'SRGB' in name else 'SNORM' if 'SNORM' in name else 'UNORM'
+        swz = [chans.index(c) if c in chans else None for c in 'RGBA']
+        return (size, 4, kind, len(chans), 0, 'A' in chans, False, swizzle_of(swz, 'RGBA'), False)
+    if name in ('Z24_UNORM_S8_UINT', 'Z32_FLOAT_S8X24_UINT'):
+        bits = 32 if name.startswith('Z24') else 64
+        return (bits // 8, 1, 'DEPTH', 2, 8, False, False, swizzle_of([0, None, None, None], 'RGBA'), True)
+    m = re.match(r'^((?:[RGBALIXZSE]\d+)+)_([A-Z]+)$', name)
+    assert m, name
+    chans = re.findall(r'([RGBALIXZSE])(\d+)', m.group(1))
+    kind = m.group(2)
+    assert kind in KINDS, name
+    letters = [c for c, _ in chans]
+    total = sum(int(b) for _, b in chans)
+    assert total % 8 == 0, name
+    real = [(c, int(b)) for c, b in chans if c not in 'XE']
+    if letters[0] in 'ZS':
+        kind = 'DEPTH' if letters[0] == 'Z' else kind
+        swz = [0, None, None, None]
+    elif 'L' in letters or 'I' in letters:
+        src = letters.index('L') if 'L' in letters else letters.index('I')
+        a = letters.index('A') if 'A' in letters else (src if 'I' in letters else None)
+        swz = [src, src, src, a]
+    else:
+        swz = [letters.index(c) if c in letters else None for c in 'RGBA']
+    alpha = 'A' in letters or 'I' in letters
+    alpha_only = letters == ['A']
+    return (total // 8, 1, kind, len(real), min(b for _, b in real), alpha, alpha_only, swizzle_of(swz, 'RGBA'), letters[0] == 'S')
+
+
+def swizzle_of(sources, order):
+    # Missing colour channels read 0, a missing alpha 1 (ZERO = 4, ONE = 5).
+    out = 0
+    for i, src in enumerate(sources):
+        v = (5 if i == 3 else 4) if src is None else src
+        out |= v << (3 * i)
+    return out
+
+
+def formats():
+    lines = read('AdrenoA3xx.Formats.md')
+    rows = []
+    for line in lines:
+        m = re.match(r'^\| ([a-z0-9 -]+) \| ([A-Z0-9_]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \| ([^|]+) \|$', line)
+        if not m or m.group(1) == 'Group':
+            continue
+        def value(text):
+            text = text.strip()
+            if text == '-':
+                return None
+            v = re.match(r'^(\w+) \((\d+)\)$', text)
+            assert v, text
+            return int(v.group(2))
+        rows.append((m.group(1), m.group(2), value(m.group(3)), value(m.group(4)), value(m.group(5)), value(m.group(6))))
+    assert len(rows) == 188, len(rows)
+    names = [r[1] for r in rows]
+    assert len(names) == len(set(names))
+    color_of = {r[1]: r[4] for r in rows}
+
+    # "Fragment shader output format": the sentence names its exceptions; check that it still says what this rule encodes.
+    text = ' '.join(lines)
+    para = text[text.index('## Fragment shader output format'):text.index('## Depth formats')]
+    for needed in ('every sRGB format', 'R16_FLOAT', 'R16G16_FLOAT', 'R11G11B10_FLOAT', 'use RB_R16G16B16A16_FLOAT', 'L8_UNORM uses RB_R8G8B8A8_UNORM'):
+        assert needed in para, needed
+    wide = color_of['R16G16B16A16_FLOAT']
+    rgba8 = color_of['R8G8B8A8_UNORM']
+
+    def fs_output(name, kind, color):
+        if color is None:
+            return None
+        if kind == 'SRGB' or name in ('R16_FLOAT', 'R16G16_FLOAT', 'R11G11B10_FLOAT'):
+            return wide
+        if name == 'L8_UNORM':
+            return rgba8
+        return color
+
+    # "Depth formats": API names (several per row) to DEPTHX_* and the GMEM restore view.
+    depth = {}
+    restore = {}
+    for line in lines:
+        m = re.match(r'^\| ([A-Z0-9_, ]+?)(?: \(separate stencil\))? \| ([^|]+) \| ([^|]+) \|$', line)
+        if not m or m.group(1) == 'API format':
+            continue
+        v = re.match(r'^DEPTHX_\w+ \((\d+)\)$', m.group(2).strip())
+        view = re.match(r'^([A-Z0-9_]+)', m.group(3).strip())
+        for api in [n.strip() for n in m.group(1).split(',')]:
+            if api not in color_of:
+                continue  # X8Z24_UNORM, S8_UINT_Z24_UNORM: not rows of the main table
+            depth[api] = int(v.group(1)) if v else None
+            restore[api] = view.group(1) if view and view.group(1) in color_of else None
+    assert depth.get('Z16_UNORM') == 0 and depth.get('Z24X8_UNORM') == 1 and depth.get('Z32_FLOAT') == 2, depth
+    assert 'S8_UINT' in restore and restore['S8_UINT'] == 'R8_UNORM', restore
+
+    out = [LICENSE, '',
+           '// The A3xx format table of docs/Hardware/Qualcomm/AdrenoA3xx.Formats.md: per API format the vertex fetch format (a3xx_vtx_fmt), the',
+           '// texture format (a3xx_tex_fmt), the render-target format (a3xx_color_fmt) and the swap (a3xx_color_swap); the FS output format',
+           '// (SP_FS_IMAGE_OUTPUT.MRTFORMAT, with the exceptions of the "Fragment shader output format" paragraph), the depth format',
+           '// (adreno_rb_depth_format) and GMEM restore view of the depth table, and what the API name spells out: bytes per pixel (per 4x4',
+           '// block for compressed formats), the number kind, channels, the narrowest channel in bits, alpha, and the texture swizzle (3 bits per',
+           '// API channel R, G, B, A: a3xx_tex_swiz of the fetched component, ZERO 4, ONE 5) that maps the fetched components to the API channels.',
+           '// GENERATED by generate_tables.py beside this file: do not edit. kNone marks a unit that cannot use the format.',
+           '#pragma once',
+           '#include <stdint.h>',
+           '',
+           'namespace hardware::adreno_a3xx::fmt {',
+           '',
+           'inline constexpr uint8_t kNone = 0xff;',
+           '',
+           'enum class Format : uint16_t {']
+    for name in names:
+        out.append('  %s,' % pascal(name))
+    out += ['  Count,', '};', '',
+            'enum class Kind : uint8_t { %s };' % ', '.join(pascal(k) for k in KINDS + ['DEPTH']), '',
+            'struct FormatRow {',
+            '  Format format;',
+            '  const char* name;',
+            '  const char* group;',
+            '  uint8_t vertex, texture, color, swap;',
+            '  uint8_t fs_output;     // SP_FS_IMAGE_OUTPUT.MRTFORMAT (kNone: not renderable)',
+            '  uint8_t depth;         // adreno_rb_depth_format (kNone: not a depth format)',
+            '  Format restore;        // the colour view a GMEM restore samples it through (Count: none, or the depth-writing shader)',
+            '  uint8_t bytes;         // per pixel, or per block',
+            '  uint8_t block;         // 1, or 4 for 4x4 compressed blocks',
+            '  Kind kind;',
+            '  uint8_t channels;      // real channels (X padding and the shared exponent not counted)',
+            '  uint8_t min_bits;      // the narrowest real channel (0 for compressed formats)',
+            '  bool alpha;            // has an alpha channel (intensity counts)',
+            '  bool alpha_only;       // A8-style: the render target stores alpha as red (16)',
+            '  bool stencil;          // has stencil bits',
+            '  uint16_t swizzle;      // texture swizzle, 3 bits per API channel',
+            '};',
+            'inline constexpr FormatRow kFormats[] = {']
+    for group, name, vtx, tex, color, swap in rows:
+        def show(v):
+            return 'kNone' if v is None else str(v)
+        size, block, kind, chans, min_bits, alpha, alpha_only, swz, stencil = derive(name)
+        rv = restore.get(name)
+        out.append('    {Format::%s, "%s", "%s", %s, %s, %s, %s, %s, %s, Format::%s, %d, %d, Kind::%s, %d, %d, %s, %s, %s, 0x%03x},' % (
+            pascal(name), name, group, show(vtx), show(tex), show(color), show(swap), show(fs_output(name, kind, color)),
+            show(depth.get(name)), pascal(rv) if rv else 'Count', size, block, pascal(kind), chans, min_bits,
+            'true' if alpha else 'false', 'true' if alpha_only else 'false', 'true' if stencil else 'false', swz))
+    out += ['};', 'inline constexpr uint32_t kFormatCount = %d;' % len(rows),
+            'static_assert(sizeof(kFormats) / sizeof(kFormats[0]) == static_cast<uint32_t>(Format::Count));', '',
+            '}  // namespace hardware::adreno_a3xx::fmt', '']
+    write('AdrenoA3xxFormatTable.hpp', out)
+
+
+def write(name, lines):
+    with open(os.path.join(HERE, name), 'w') as f:
+        f.write('\n'.join(lines))
+
+
+registers()
+packets()
+formats()

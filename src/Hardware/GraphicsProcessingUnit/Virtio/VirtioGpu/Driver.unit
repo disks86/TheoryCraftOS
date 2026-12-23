@@ -1,0 +1,41 @@
+# virtio-gpu, the paravirtual GPU (docs/Hardware/Virtual/VirtioGpu.md; state: docs/Hardware/Status/Virtual/VirtioGpu.md).
+name: Vgpu
+register: hardware::virtio_gpu::register_virtio_gpu
+arch: all
+
+source: VgpuTransport.cpp
+source: VgpuMessages.cpp
+source: VgpuVirtqueue.cpp
+source: VgpuControl.cpp
+source: VgpuDevice.cpp
+source: VgpuResources.cpp
+source: VgpuModes.cpp
+source: VgpuCapsets.cpp
+source: VgpuCapsetLayouts.cpp
+source: VgpuVirglStream.cpp
+source: VgpuContexts.cpp
+source: VgpuBlobs.cpp
+source: VgpuHostMemory.cpp
+source: VgpuNativeRequests.cpp
+source: VgpuNative.cpp
+source: VgpuVenusEncoding.cpp
+source: VgpuVenus.cpp
+source: VgpuCursor.cpp
+source: VgpuDisplay.cpp
+source: VgpuRegistration.cpp
+test: VgpuDeviceTest tests/VgpuDeviceTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp -pthread
+test: VgpuControlTest tests/VgpuControlTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp -pthread
+test: VgpuDevicePumpTest tests/VgpuDevicePumpTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp
+test: VgpuRegistrationTest tests/VgpuRegistrationTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp -pthread
+test: VgpuResourcesTest tests/VgpuResourcesTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp -pthread
+test: VgpuModesTest tests/VgpuModesTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/VgpuModes.cpp src/Hardware/Monitor/Edid.cpp
+test: VgpuDisplayTest tests/VgpuDisplayTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp
+test: VgpuCapsetsTest tests/VgpuCapsetsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp
+test: VgpuMsixTest tests/VgpuMsixTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp -pthread
+test: VgpuContextsTest tests/VgpuContextsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp
+test: VgpuBlobsTest tests/VgpuBlobsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp
+test: VgpuCapsetLayoutsTest tests/VgpuCapsetLayoutsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp
+test: VgpuVirglStreamTest tests/VgpuVirglStreamTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp
+test: VgpuNativeTest tests/VgpuNativeTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp
+test: VgpuVenusTest tests/VgpuVenusTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp
+test: VgpuVenusThreadsTest tests/VgpuVenusThreadsTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/Monitor/Edid.cpp -pthread

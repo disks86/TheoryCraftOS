@@ -1,0 +1,50 @@
+# NVIDIA Tegra graphics: host1x, its engines, the display and the integrated GPUs (docs/Hardware/Nvidia/Tegra.md; state:
+# docs/Hardware/Status/Nvidia/Tegra.md). Every Tegra this unit covers is an Arm SoC described by a devicetree.
+name: NvTegra
+register: hardware::nv_tegra::register_nv_tegra
+arch: aarch64
+
+source: NvTegraSoc.cpp
+source: NvTegraPushBuffer.cpp
+source: NvTegraSyncpoints.cpp
+source: NvTegraFirewall.cpp
+source: NvTegraChannel.cpp
+source: NvTegraHost1x.cpp
+source: NvTegraModifiers.cpp
+source: NvTegraUapi.cpp
+source: NvTegraGem.cpp
+source: NvTegraDrm.cpp
+source: NvTegraFalconImage.cpp
+source: NvTegraFalcon.cpp
+source: NvTegraEngine.cpp
+source: NvTegraDcMath.cpp
+source: NvTegraDc.cpp
+source: NvTegraDisplayHub.cpp
+source: NvTegraRgb.cpp
+source: NvTegraInfoframe.cpp
+source: NvTegraHdmi.cpp
+source: NvTegraMipi.cpp
+source: NvTegraDpaux.cpp
+source: NvTegraDsi.cpp
+source: NvTegraSorMath.cpp
+source: NvTegraRegistration.cpp
+
+test: NvTegraSyncpointTest tests/NvTegraSyncpointTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraSubmitTest tests/NvTegraSubmitTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraFirewallTest tests/NvTegraFirewallTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraFirewall.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraSoc.cpp
+test: NvTegraHost1xTest tests/NvTegraHost1xTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp -pthread
+test: NvTegraHost1xPumpTest tests/NvTegraHost1xPumpTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraDebugTest tests/NvTegraDebugTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraDrmTest tests/NvTegraDrmTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraFalconImageTest tests/NvTegraFalconImageTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraFalconImage.cpp
+test: NvTegraEngineTest tests/NvTegraEngineTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraEngineRegistrationTest tests/NvTegraEngineRegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraEngineThreadsTest tests/NvTegraEngineThreadsTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp -pthread
+test: NvTegraDcTest tests/NvTegraDcTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraDisplayHubTest tests/NvTegraDisplayHubTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraDcThreadsTest tests/NvTegraDcThreadsTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp -pthread
+test: NvTegraHdmiTest tests/NvTegraHdmiTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraMipiTest tests/NvTegraMipiTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraDpauxTest tests/NvTegraDpauxTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraDsiTest tests/NvTegraDsiTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvTegraSorMathTest tests/NvTegraSorMathTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp

@@ -1,0 +1,48 @@
+# Intel Gen11 graphics: Ice Lake, Elkhart Lake, Jasper Lake (docs/Hardware/Intel/Gen11IceLake.md;
+# state: docs/Hardware/Status/Intel/Gen11IceLake.md). Built on MemoryAndSubmission (intel_mem).
+# Generated headers: python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Gen11IceLake/generate_registers.py
+#                    python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Gen11IceLake/generate_commands.py
+#                    python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Gen11IceLake/generate_register_access.py
+name: IntelIcl
+register: hardware::intel_icl::register_intel_icl
+arch: x86_64
+needs: src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission
+
+source: IntelIclDevice.cpp
+source: IntelIclTopology.cpp
+source: IntelIclWorkarounds.cpp
+source: IntelIclMemory.cpp
+source: IntelIclPcode.cpp
+source: IntelIclInterrupts.cpp
+source: IntelIclPower.cpp
+source: IntelIclEngine.cpp
+source: IntelIclReset.cpp
+source: IntelIclScheduler.cpp
+source: IntelIclPci.cpp
+source: IntelIclGt.cpp
+source: IntelIclInstance.cpp
+source: IntelIclRegistration.cpp
+source: IntelIclBlitter.cpp
+source: IntelIclRenderState.cpp
+source: IntelIclI915.cpp
+source: IntelIclVideo.cpp
+source: IntelIclOa.cpp
+
+test: IntelIclDeviceTest tests/IntelIclDeviceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclTopologyTest tests/IntelIclTopologyTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclWorkaroundsTest tests/IntelIclWorkaroundsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclMemoryTest tests/IntelIclMemoryTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclInterruptsTest tests/IntelIclInterruptsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclPowerTest tests/IntelIclPowerTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclEngineTest tests/IntelIclEngineTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclResetTest tests/IntelIclResetTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclSchedulerTest tests/IntelIclSchedulerTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclGtTest tests/IntelIclGtTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclInstanceTest tests/IntelIclInstanceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclCommandsTest tests/IntelIclCommandsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclBlitterTest tests/IntelIclBlitterTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclRenderStateTest tests/IntelIclRenderStateTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclI915Test tests/IntelIclI915Test.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclRegisterAccessTest tests/IntelIclRegisterAccessTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclVideoTest tests/IntelIclVideoTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: IntelIclOaTest tests/IntelIclOaTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread

@@ -1,0 +1,344 @@
+# PowerVR Rogue GPU (Imagination): state of the driver unit
+
+The unit `src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue` (manifest `Driver.unit`, name `PvrRogue`, built for AArch64 and
+RISC-V, the two architectures of the SoCs with a Rogue core) is written from
+[docs/Hardware/Imagination/PowerVrRogue.md](../../Imagination/PowerVrRogue.md) and its companions. **It has never run on hardware.** It is
+registered as `pvr-rogue` (`register: hardware::pvr_rogue::register_pvr_rogue`, kind `Gpu`) for the devicetree compatibles
+`thead,th1520-gpu`, `img,img-rogue` and `img,img-axe`. Upward it offers `probe()` (identification); there is no `graphics_device()` yet,
+because the user-mode half of section 11 is only partly written: the control streams, the PPP state block and the render-target
+sizing exist and are tested, the PDS programs and USC code do not. The device instance brings the core up, keeps
+its firmware running, powers it down when idle and recovers it. User VM contexts, client CCBs, contexts with their timelines, the kernel
+streams, free lists (answered on the FWCCB by the device), HWRT data sets, job submission (fences, job commands, updates, KICK and the
+combined kick), the device's object list (hard-reset steps 4 and 8, CLEANUP retried from the housekeeping, jobs holding the core powered)
+and the DEV_QUERY equivalents exist and are tested (checklist below). What exists: the generated register map and firmware-interface layouts, identification,
+the firmware file and device information, the loaders and boot data of all three firmware processors, the image objects with their saved
+copies, the GPU MMU, the firmware heap and the kernel VM context, the start and stop sequences, the init structures, the kernel and firmware
+CCBs, the MMU flush with its recovery, the interrupt sources with the deferred work, the bus resources, runtime PM with the POW handshakes,
+system suspend and resume, the watchdog, soft and hard reset and the lost device, each tested against register, memory, firmware and board
+models written from the same document. On AArch64 and RISC-V the kernel has no firmware source yet (no file system), so `start()` fails
+there with `no firmware: powervr/rogue_<B.V.N.C>_v1.fw` after reading the BVNC, and leaves the core powered off.
+
+## Checklist
+
+In bring-up order, from section 18 of the document and the sections it points to. `[x]` done and tested on the host, `[ ]` open,
+`[gap]` cannot be done here (cause given).
+
+### Identification and resources (sections 1, 4, 5)
+
+- [x] Register map generated from `PowerVrRogue.Registers.md` (393 registers, 76 loose constants, 64-bit fields) by
+      `generate_registers.py` into `PvrRogueRegisters.hpp`.
+- [x] BVNC: packing, PBVNC read at 0x20, the older CORE_REVISION / CORE_ID form; the supported list (33.15.11.3, 36.52.104.182,
+      36.53.104.796); firmware file name `powervr/rogue_B.V.N.C_v1.fw`.
+- [x] Device-tree match (`thead,th1520-gpu`, `img,img-rogue`, `img,img-axe`: the three strings the Linux driver matches; every SoC node of
+      section 1 lists one of them after its SoC and core-model strings), register window 0 (at least 64 KiB), interrupt 0, clocks `core` /
+      `sys` / `mem`, the reset line with the 1 us hold, power domains (none, one as named, a..e in order; more than five or wrong names
+      refused) (`PvrRoguePower`); probe refuses a BVNC outside the supported list unless `experimental` is set (`PvrRogueDevice::start`).
+- [x] Registration (`PvrRogueRegistration.cpp`: `DriverDescription`, the factory, `IDriverInstance` with start / stop / suspend / resume)
+      and the status strings (`running: BVNC 36.53.104.796, RISC-V firmware 1.1, interrupts`, `no firmware: <file>`, `unsupported core:
+      BVNC ...`, `no power: ... (<step>: <status>)`, `bad firmware: <file>: <rule>`, `device lost`, ...).
+
+### Firmware file and device information (section 8)
+
+- [x] File header in the last 4 KiB: info version 3, header length 48, at most 8 layout entries of 24 bytes, BVNC match,
+      OPEN_SOURCE flag, major version 1; device-information size inside the file.
+- [x] Layout table: types and ids checked, allocation size not zero and not wrapping, entry inside its object, object sizes per
+      type, firmware address to object offset (`locate`).
+- [x] Device-information block: four counts, BRN / ERN / feature masks, values per valued feature; unknown bits counted;
+      missing values refused; output kept on failure.
+- [x] The 71 features, 12 BRNs and 8 ERNs; firmware-processor choice (META, then MIPS, then RISC-V); CDM user-mode queue,
+      FBCDC ZLS setup; the quirks and enhancements reported to user space (must-have first).
+- [x] Runtime information of section 17 (common store partition and allocation sizes, max coefficients, CDM local memory,
+      free-list minimum / maximum pages), negative results refused.
+
+### Firmware images and boot data (section 8)
+
+- [x] ELF32 loader (MIPS, RISC-V): PT_LOAD segments copied through the layout, zeroed up to `p_memsz`.
+- [x] META LDR stream: LOADMEM (level-2 blocks), ZEROMEM (coremem data skipped), CONFIG (WRITE only), comments, START_THREADS
+      ignored, LOADCORE / LOADMMREG refused, chain length bounded.
+- [x] META boot-configuration list at code + 512: JTAG thread, segment 1, CONFIG writes, cache setup, terminators, coremem pair.
+- [x] RISC-V boot data (0x28 bytes at the private-data entry).
+- [x] MIPS boot data (stack, register base, four page-table pages, log2 page size, page count) and the MIPS firmware page table.
+- [x] Image objects (`PvrRogueFwImage`, probe step 9): code at heap offset 0, the MIPS data object at `base_addr & (heap_size - 1)` of
+      MIPS_PRIVATE_DATA, the coremem objects; contents built in saved copies, copied in, copied in again at a hard reset; the start
+      configuration from them (RISC-V code / data GPU addresses, MIPS boot code / boot data / exception code physical addresses).
+
+### Memory (sections 6, 9)
+
+- [x] GPU MMU entries (PC 32-bit, PD and PT 64-bit), address space with map / unmap / translate, the MMUCACHE flags each change
+      needs, every map failure (range, already mapped, memory running out) leaving nothing behind.
+- [x] Heap table (GENERAL .. TRANSFER_FRAG) and heap lookup.
+- [x] Firmware heap layout per processor (32 MiB META / RISC-V, 16 MiB MIPS with 1 MiB reserved, config area at the top 192 KiB),
+      firmware addresses (cached / uncached per processor), GPU address of a heap offset.
+- [x] Firmware heap allocator (`PvrRogueFirmwareHeap`: a `RangeAllocator` over the general part, fixed placements for the code
+      object, the MIPS data object and the config area) and the kernel VM context mapping the firmware objects (MIPS: the MIPS page
+      table); every firmware page PM/META protected, uncached objects with SLC bypass; MMUCACHE flags per change (full flush on MIPS).
+- [x] User VM contexts (`PvrRogueVmContext`, `PvrRogueBuffer`): page tables, the firmware memory context, BO flags and their PTE bits
+      (SLC bypass, PM/META protect, user-mappable), `VM_MAP` / `VM_UNMAP` validation against the heaps (RGNHDR only on BRN63142), the
+      MMUCACHE flush through `IMmuFlusher` (the device), BO references held until the flush, a failed flush reported as `Lost`.
+
+### Start and stop (sections 6, 7)
+
+- [x] META slave port (read, write, core-register write with at most 1000 DREADY reads).
+- [x] Start sequence for META, MIPS and RISC-V: soft-reset steps with fence reads, SYS_BUS_SECURE, SOFT_RESET2, PBE2 mask, SLC
+      control, remap regions / MIPS wrapper and remaps (BRN63553), garten, AXI, catalogue bases, META slave boot.
+- [x] DDK additions where the device information says they apply: SLC bypass for an 8 KiB SLC, safety events on ECC RAM cores,
+      SLC_STATUS2 with four banks (switchable).
+- [x] Stop sequence steps 1 to 7 with every poll's timeout and the LAYOUT_MARS / XT_TOP / XE memory variants.
+- [x] Firmware interface header generated from `PowerVrRogue.FirmwareInterface.md` by `generate_fwif.py` (113 structures, 659
+      members, `PvrRogueFwif.hpp`); the command, flag and init values of the prose in `PvrRogueFwProtocol.hpp`.
+- [x] Init structures (`PvrRogueFwInit`): connection control, OSINIT and SYSINIT at config area + 0 / 64 / 128 KiB, SYSDATA, OSDATA,
+      runtime config, power sync, HWR info, MMU sync, GPU utilisation, trace control and its two buffers, fault page; the hard-reset
+      re-initialisation that keeps the trace objects.
+- [x] KCCB (128 x 88 bytes, return slots, publication order, busy after 1 s and 10 tries), FWCCB (32 x 88 bytes) drain with the
+      magic check; wait for `firmware_started` (5 s) (`PvrRogueFwRuntime`).
+
+### Interrupts (section 14)
+
+- [x] Firmware interrupt pending / clear (META `MSLVIRQSTATUS` = 0xFFFFFFFB, MIPS wrapper, RISC-V `IRQ_OS0` with read-back), safety
+      events (bounded loop), the fast routine (`PvrRogueFwRuntime::on_interrupt`), the clear before the line is requested, the poll
+      hook every wait calls (no line, no thread).
+- [x] Deferred work (`driver::DeferredWork`, FWCCB drain: REQUEST_GPU_RESTART, CONTEXT_RESET_NOTIFICATION counted, the rest counted) and
+      the line attach after the boot and the clear; detached whenever the core is unpowered or being reset; polled when `attach()` fails.
+- [x] MMU cache flush command (`flush_mmu`: flags, sync word, 1 s), nothing sent before the firmware runs.
+- [x] A failed flush leads to a hard reset and a second flush, whose failure loses the device (`PvrRogueDevice::flush_mmu`).
+
+### Submission (section 10)
+
+- [x] Client CCBs (`PvrRogueCccb`: 32 KiB ring, 40-byte headers, PADDING at the wrap, free space, half-ring job limit, nothing written
+      on NoSpace), contexts (`PvrRogueContext`: render, compute, transfer; common contexts per DM, priorities, save areas, static state),
+      the kernel streams (`PvrRogueStream`, tables generated by `generate_streams.py` from `PowerVrRogue.KernelStreams.md`: main and
+      extension parts, valid masks, uAPI quirks, must-have masks).
+- [x] Per-queue timelines and fences (`driver::FenceTimeline`, 32-bit firmware view, completion by signed difference; pending fences
+      failed when a context is released).
+- [x] Free lists (`PvrRogueFreeList`): validation, fill from the top, ready pages, firmware object, grow (FWCCB FREELIST_GROW answered
+      by the device through `PvrRogueFreeListRegistry`), reconstruction (FREELISTS_RECONSTRUCTION, HWRT data reset), CLEANUP with the
+      FWCCB drained between the two tries; HWRT data sets (`PvrRogueHwrtSet`): tiles, macrotiles, TE / ISP / PPP values, sample
+      positions, TE_AA per ISP_SAMPLES_PER_PIXEL, the render-target arrays, the local list minimum, CLEANUP HWRTDATA.
+- [x] Job submission (`PvrRogueJob`, `submit_jobs`): type against context, uAPI flags mapped to firmware flags (a table per type;
+      PARTIAL_RENDER selects FRAG_PR), HWRT data set and index for geometry and fragment only, the command built from the stream with
+      frame_num 0, the flags and hwrt_data_fw_addr; geometry/fragment pairing (same context, same RT data) with the fragment's wait on the
+      geometry job, `partial_render_geom_frag_fence` = (geometry timeline, seqno - 1) and one COMBINED_GEOM_FRAG_KICK (no cleanup control
+      for a paired FRAG_PR); FENCE_PR with the unsignalled dependencies on other queues (64 UFOs per command); the job command with both
+      job references; the timeline UPDATE; a barrier; KICK with the common context, write offset, wrap mask and the HWRT data's
+      cleanup_state. All jobs are checked and built, the queues locked in address order and the room for every job (padding included)
+      checked before anything is written; a KICK the KCCB does not take takes its job back. Tested against the firmware model, which now
+      runs the kicked client CCBs (fences wait, jobs recorded, updates written, the completion interrupt raised) (PvrRogueJobTest).
+- [x] Cleanup commands with busy retry on destruction (`PvrRogueObjects`, through `PvrRogueDevice::destroy_*`): a destroyed context, HWRT
+      set or free list waits until no job and no other object holds it, then the housekeeping sends CLEANUP; CLEANUP_BUSY (or a full
+      KCCB) leaves it for the next run; a free list is cleaned while still in the registry (a pending grow is answered between its two
+      tries) and only after every HWRT set holding it is gone; an unpowered core is powered for a CLEANUP that can go
+      (PvrRogueDeviceTest, PvrRogueDeviceThreadTest).
+- [x] Jobs through the device (`PvrRogueDevice::submit`): the core powered, the device's job IDs, each job's context, HWRT set and the
+      contexts it waits on held until its sequence number signals (read on every firmware interrupt by the deferred work, and by the
+      housekeeping); no autosuspend while a job is in flight.
+
+### Power and recovery (section 15)
+
+- [x] `POW` force-idle and off with the power-sync handshake and the DDK's `pow_state` checks (FORCED_IDLE refusals retried for 1 s,
+      HOST_TIMEOUT after an unanswered power sync, OFF refused answered with CANCEL_FORCED_IDLE); runtime suspend after 50 ms when
+      `pow_state` is IDLE and the KCCB empty; power-on with the boot wait and the watchdog; system suspend and resume.
+- [x] Watchdog every 500 ms (stall count 2 makes a hard reset; HEALTH_CHECK when nothing waits, the DDK's rule); soft reset (on
+      REQUEST_GPU_RESTART; a failed step becomes a hard reset); hard reset steps 1 to 9: completions read one last time after the stop,
+      step 4 writes the free lists, every context (CCCBs empty, timelines at the last issued number) and HWRT set again, step 8 restarts
+      the queues (contexts with jobs pending faulted, each pending fence failed); device lost (line off, power off, every fence failed,
+      every later request fails).
+
+### Upper interface (sections 11, 17)
+
+- [x] Device queries (`PvrRogueQuery`): GPU_INFO (packed BVNC, phantoms), RUNTIME_INFO / QUIRKS / ENHANCEMENTS (from the device
+      information), HEAP_INFO (RGNHDR sized only on BRN63142, the CPU page size) and STATIC_DATA_AREAS as `drm_pvr_obj_array` elements with
+      the stride rules (PvrRogueQueryTest); the `IGpuProbe` offered through `probe()` (core model and BVNC as its name, no own memory, no
+      sensor) (PvrRogueDeviceTest, registry path).
+- [ ] The graphics-device interface (`graphics_device()`, `graphics::IGraphicsDevice`): needs the user-mode side below (PDS programs and a
+      USC shader backend) before a draw can run.
+- [x] User-mode side, control-stream word layouts: `PvrRogueCsb.hpp` generated by `generate_csb.py` from the vdm, cdm, ppp and pds
+      sections of `PowerVrRogue.ControlStream.md` (70 word groups, 265 fields; `cr` constants), packed through `PvrRogueCsbPack.hpp`
+      (width, MAX_SIZE, units, defaults, address alignment, the 40-bit range, the low / high halves of split addresses, fields across two
+      dwords) (PvrRogueControlStreamTest).
+- [x] User-mode side, VDM control stream (`PvrRogueControlStream`): PPP_STATE0/1, PDS_STATE0..2, VDM_STATE0..5 (the words of the set
+      presence bits only), INDEX_LIST0..9 (indexed, instanced with the count minus one, offset, start, indirect, split, patches,
+      degenerate culling only on cores that have it), STREAM_LINK with and without return, STREAM_RETURN, STREAM_TERMINATE; the writer
+      over a chain of GPU buffers (link to a new buffer when a block does not fit, the link plus the 64-byte guard reserved at every
+      buffer's end and never written past, a failed allocation leaves the stream as it was) (PvrRogueControlStreamTest).
+- [x] User-mode side, CDM control stream: KERNEL0..11 (direct with workgroup counts minus one, indirect, global offsets, workgroup sizes
+      minus one, 32 instances as 0), its link and terminate, through the same writer (PvrRogueControlStreamTest, a random stream walked
+      back through its links).
+- [x] User-mode side, PPP state block (`PvrRoguePppState`): STATE_HEADER with every pres_* bit, the 18 groups in the document's order,
+      view_port_count as count minus one, the 31-dword limit, ISPCTL requires the front ISPA; viewport transform words (a0, m0, a1, m1,
+      a2, m2) and Mesa's WCLAMP, computed with integer binary32 arithmetic (`PvrRogueFloat`: add, sub, half, div, ratio, integer, one
+      rounding to nearest even, denormals, infinities, NaNs) checked bit for bit against the host's float arithmetic (PvrRoguePppStateTest).
+- [x] User-mode side, render-target sizing (`PvrRogueRenderTarget`): samples per axis, macrotiles, virtual heap table and render-target
+      caches (BRN48545), tail-pointer cache with its stride, MMU list, macrotile array, region headers (stride and per-layer size), the
+      CREATE_HWRT_DATASET `rgn_header_size`, and the six ISP merge values (ERN42307, not on ROGUEXE cores with 16-pixel tiles) bit for bit
+      against float (PvrRogueRenderTargetTest).
+- [ ] User-mode side, PDS programs (kick_usc, pixel_event, pixel_event_eor, compute, vertex and the data-upload programs of section 11):
+      the instruction words are in `PowerVrRogue.PdsIsa.md`, but its DOUT packing row gives two different source layouts (see open
+      gaps) and the data-segment layout of each program is not described; not started.
+- [ ] User-mode side, USC code (an `IShaderBackend` for `PowerVrRogue.UscIsa.md` / `UscSemantics.md`): not started.
+- [ ] Volcanic cores (`PowerVrRogue.Volcanic.md`): a separate register map and sequences; after the Rogue path works.
+
+### Hardware (section 19, "Needs a hardware test")
+
+- [gap] Every item of the document's hardware-test list: no Rogue core is reachable from this environment (no QEMU machine models one,
+  and the hardware-in-the-loop machine is an x86 Framework Desktop). The unit is validated against the register, firmware and board
+  models only (see "Never run on hardware").
+
+## Parts
+
+| Section of the document | File | Host test | State |
+|---|---|---|---|
+| 5 registers | `PvrRogueRegisters.hpp` (generated by `generate_registers.py`) | all | complete |
+| 1 identification, 8 device information, 17 runtime information | `PvrRogueDeviceInfo.hpp/.cpp` | PvrRogueDeviceInfoTest | complete |
+| 8 file layout, ELF, LDR, boot-configuration list, RISC-V and MIPS boot data | `PvrRogueFirmware.hpp/.cpp` | PvrRogueFirmwareTest | complete |
+| 6 firmware addresses, 9 MMU, heaps, firmware memory, MIPS page table | `PvrRogueMmu.hpp/.cpp` | PvrRogueMmuTest | complete for 4 KiB pages |
+| 6 META slave port, 7 start and stop | `PvrRogueStartStop.hpp/.cpp` | PvrRogueStartStopTest | complete against the register model |
+| FirmwareInterface companion | `PvrRogueFwif.hpp` (generated by `generate_fwif.py`) | PvrRogueFirmwareMemoryTest (sizes the prose states) | complete |
+| 6, 9 firmware heap, firmware objects, kernel VM context | `PvrRogueFirmwareMemory.hpp/.cpp` | PvrRogueFirmwareMemoryTest | complete |
+| 8 init structures, KCCB / FWCCB objects | `PvrRogueFwInit.hpp/.cpp`, `PvrRogueFwProtocol.hpp/.cpp` | PvrRogueFwRuntimeTest | complete against the firmware model |
+| 6 KCCB protocol, 8 FWCCB, 9 MMU flush, 14 interrupts | `PvrRogueFwRuntime.hpp/.cpp`, `PvrRogueInterrupts.hpp/.cpp` | PvrRogueFwRuntimeTest, PvrRogueFwRuntimeThreadTest | complete against the firmware model (the hard reset after a failed flush is in `PvrRogueDevice`) |
+| 7 probe step 9, 8 "Loading the image" | `PvrRogueFwImage.hpp/.cpp` | PvrRogueDeviceTest | complete against the board model |
+| 4 bus resources | `PvrRoguePower.hpp/.cpp` | PvrRoguePowerTest, PvrRogueDeviceTest | complete against FakeResourceControl |
+| 7 probe, 9 flush recovery, 14 deferred work, 15 power, watchdog, recovery | `PvrRogueDevice.hpp/.cpp` | PvrRogueDeviceTest, PvrRogueDeviceThreadTest | complete against the board model |
+| 9 user VM contexts, 17 VM_MAP / VM_UNMAP | `PvrRogueVmContext.hpp/.cpp`, `PvrRogueStatus.hpp` | PvrRogueVmContextTest | complete for 4 KiB pages |
+| KernelStreams companion, 10 stream processing | `PvrRogueStreams.hpp` (generated by `generate_streams.py`), `PvrRogueStream.hpp/.cpp` | PvrRogueStreamTest | complete |
+| 10 client CCBs, contexts, save areas, timelines | `PvrRogueCccb.hpp/.cpp`, `PvrRogueContext.hpp/.cpp` | PvrRogueContextTest | complete against the firmware model |
+| 10 free lists, HWRT data sets; 11 FWCCB free-list commands | `PvrRogueFreeList.hpp/.cpp`, `PvrRogueHwrt.hpp/.cpp`, `PvrRogueFreeListRegistry.hpp/.cpp` | PvrRogueFreeListTest, PvrRogueDeviceTest | complete against the firmware model |
+| registration | `PvrRogueRegistration.cpp` | PvrRogueDeviceTest (through `DriverHost`) | complete |
+| 10 submitting one job, 17 job flags and pairing | `PvrRogueJob.hpp/.cpp` | PvrRogueJobTest | complete against the firmware model |
+| 10 destruction rules, 15 hard-reset steps 4 and 8, jobs in flight | `PvrRogueObjects.hpp/.cpp`, `PvrRogueDevice` (create / destroy / submit) | PvrRogueDeviceTest, PvrRogueDeviceThreadTest | complete against the board model |
+| 9 heaps and static data areas, 17 DEV_QUERY, contract 4.1 probe | `PvrRogueQuery.hpp/.cpp` | PvrRogueQueryTest, PvrRogueDeviceTest | complete |
+| upper interface (section 4 of the contract) | `PvrRogueQuery.hpp` (probe) | PvrRogueDeviceTest | `probe()` done; no `graphics_device()` yet |
+| ControlStream companion (vdm, cdm, ppp, pds; cr constants) | `PvrRogueCsb.hpp` (generated by `generate_csb.py`), `PvrRogueCsbPack.hpp` | PvrRogueControlStreamTest | complete for these sections |
+| 11 VDM and CDM control streams | `PvrRogueControlStream.hpp/.cpp` | PvrRogueControlStreamTest | complete (tessellation, geometry shaders and CDM event objects refused: no word layout) |
+| 11 PPP state block, viewport transform | `PvrRoguePppState.hpp/.cpp`, `PvrRogueFloat.hpp/.cpp` | PvrRoguePppStateTest | complete |
+| 11 render target data | `PvrRogueRenderTarget.hpp/.cpp` | PvrRogueRenderTargetTest | complete |
+| 11 PDS programs, USC code | - | - | not started |
+| command streams written as user space writes them (for the tests) | `tests/FakePvrRogueStreamBuilder.hpp` | (PvrRogueJobTest, the device tests) | - |
+| firmware files built for the tests | `tests/FakePvrRogueFirmware.hpp` | (used by the tests above) | - |
+| the board (register bank, firmware model tied to the start sequence, devicetree node, resources, interrupt line) | `tests/FakePvrRogueBoard.hpp` | (used by the device tests) | - |
+| firmware model (memory through the page tables, KCCB execution, FWCCB, interrupt and safety registers) | `tests/FakePvrRogueFwProcessor.hpp`, `tests/FakePvrRogueFwBench.hpp` | (used by the runtime tests) | - |
+
+## Never run on hardware
+
+Nothing of this unit has run on a Rogue core. The document's own list ("Needs a hardware test", section 19) applies in full; for the
+parts written so far, items 1 (the three cores boot), 2 (64-bit writes), 4 (RISC-V reset addresses), 5 (META slave boot) and 9 (META
+and older cores) are the ones that matter. The board model (`tests/FakePvrRogueBoard.hpp`) and the firmware model validate the driver
+against the document, not against hardware: the firmware model boots when the start sequence releases it and answers POW requests at
+once. No QEMU machine has a Rogue core. The AArch64 and RISC-V kernels reach the unit through `arch::driver_units_bringup` once the
+integrator lists it in `Units.list`; there is no firmware source on those images yet, so the instance stops at `no firmware`.
+
+## Open gaps
+
+Each row: what is not done, assumed or decided, and why (cause and what the unit does instead).
+
+| Gap | Cause |
+|---|---|
+| Single 64-bit register writes. | The unit writes 64-bit registers (SOFT_RESET, BIF_CAT_BASE0, the remap registers) with one 64-bit access, as Linux does on a 64-bit host; the DDK writes two halves (hardware test item 2). |
+| RISC-V reset addresses. | `FWCORE_RESET_ADDR`, `FWCORE_WRAPPER_NMI_ADDR` and `FWCORE_DMI_DMCONTROL` are not written, as in Linux (hardware test item 4). |
+| MIPS on a 32-bit bus | is refused (`BadConfig`), as in Linux; the DDK's trampoline for it is not implemented (no core of the supported list needs it). |
+| RASCAL + dust mask | of the second soft-reset step: built from the SOFT_RESET field names (RASCAL_CORE bit 31 and DUST_A..H), not from a value the document states. |
+| MIPS reserved 1 MiB | of the 16 MiB heap is placed below the config area at the top of the heap (the document gives the size, not the place). |
+| requires_fb_cdc_zls_setup | needs FBCDC_ALGORITHM present and below 3, or FB_CDC_V4 (the document's condition, read with "present"). |
+| LDR CONFIG data | must be a whole number of 12-byte entries; anything else is refused as a malformed image. |
+| Layout ids from 15 up | are refused: section 8 lists ids 0..14. |
+| DDK-only quirks | (BRN42321, BRN60084, BRN61450, BRN68186) are not in the firmware file's device information, so the unit cannot see them; a table generated from `PowerVrRogue.DdkCores.md` would be needed, and those cores are not in the supported list. |
+| GPU-utilisation idle state | `last_word` = 0: the document says "idle state" without its value; 0 is Linux's `PVR_FWIF_GPU_UTIL_STATE_IDLE` (`pvr_rogue_fwif_common.h`), looked up there as a fact. |
+| Trace buffer host pointer | `tracebuf[i].trace_buffer` (a host pointer field) is left 0; only `trace_buffer_fw_addr` is set. |
+| SYSDATA DISABLE_DM_OVERLAP | is set when `SLC_SIZE_IN_KILOBYTES` is below 4, an absent feature counting as 0. |
+| coremem data store | only its `fw_addr` is written (as section 8 says); `dev_addr` stays 0. |
+| KCCB return-slot reuse | a waiter that is slower than 128 later commands could see its slot zeroed by a later sender and time out; the document gives no sequence number to tell them apart. |
+| Interrupt routine bounds | the firmware interrupt is acknowledged at most 8 times and the safety loop runs at most 16 passes per call of the routine, so that a device answering all-ones (a status read with bits outside the valid mask is ignored) cannot hold the core. |
+| ThreadSanitizer | PvrRogueFwRuntimeThreadTest built with `-fsanitize=thread` passes and reports 3 races, all on memory shared with the (modelled) firmware: the return-slot word, an FWCCB slot copy and the model's own write. They are plain loads and stores ordered by the protocol's barriers, as the document prescribes; TSan does not model `atomic_thread_fence` (it warns so). |
+| Experimental cores and `gpuid` | Linux's module parameters `exp_hw_support` and `gpuid` have no counterpart in this OS (no driver parameters); `PvrRogueDeviceConfig::experimental` exists and is tested (a META core), but the registration always passes false, so only the three supported BVNCs start. The `gpuid` override is not implemented. |
+| TH1520 power sequencer | Linux drives `thead,th1520-gpu` through a power-sequencer provider (`gpu-power`); this OS has none, so the unit switches the node's own clocks (`core`, `mem`, `sys`), its one power domain and its reset through `IResourceControl`, as for the manual binding. Whether the TH1520 sequencer does more than that is not in the document. |
+| No resource control on these SoCs yet | no Support unit provides clocks and power domains for the TI, T-Head or SpacemiT SoCs. Without `services.resources` the unit takes the core as powered by the firmware (status `power left to the firmware`) and reads the `core` rate from the clock provider's `clock-frequency` (a fixed clock); a rate it cannot find fails the start (`core clock rate unknown`). Runtime PM then still stops the firmware with POW but cannot cut the power. |
+| Reset asserted at configure | the reset line is asserted once before the first power-on, so that the first deassert follows the 32-cycle hold with the clocks running (the firmware may have left it released). The document gives the order, not this first assert. |
+| `firmware_started` cleared before every start | the objects keep their contents across a power cycle, so the host zeroes the flag before each start to make the 5 s wait meaningful; the document says only that the firmware sets it. |
+| Image objects uncached | the code, data and coremem objects are mapped device-uncached with PM/META protect, like every other object; section 6 states the cache attribute for interface objects only. |
+| MIPS data object placement with `alloc_offset` | the data object is placed so that the MIPS_PRIVATE_DATA entry (which lies `alloc_offset` bytes into it) sits at `base_addr & (heap_size - 1)`; with `alloc_offset` 0 this is the document's rule as written. |
+| Runtime suspend sends the forced OFF | both runtime and system suspend send FORCED_IDLE then OFF with `forced` = 1 (section 15's main sequence, which Linux follows). The DDK's active-PM variant (`forced` = 0 without the idle request) is not used. |
+| Interrupt counters before stop | the DDK waits until "the firmware's interrupt counters show no interrupt still in flight"; the document does not say against what `osdata.interrupt_count` is compared, so this wait is not done (Linux does not do it either). |
+| Hard reset when the stop times out | the document says any failed step of a hard reset loses the device, so a stop sequence that times out on a hung core (an idle poll never satisfied) declares the device lost instead of cutting the power regardless. |
+| HEALTH_CHECK not waited for | the watchdog sends it and looks at `kccb_cmds_executed` on its next run, as Linux does. |
+| ByteBuffer keeps its storage | until destroyed: the firmware file and the saved image copies are therefore held through `UniquePointer<ByteBuffer>` so that they are really freed (a `ByteBuffer::release()` would be simpler; not requested). |
+| ThreadSanitizer, device | PvrRogueDeviceThreadTest built with `-fsanitize=thread` passes and reports 2 races, both on FWCCB memory shared between the firmware model (main thread) and the drain on the deferred-work thread: plain loads and stores ordered by the protocol's fences, which TSan does not model. |
+| Only 4 KiB GPU pages | are mapped (the CPU page size of every port); 16 KiB .. 2 MiB page sizes of the PD entry are encoded but not used. |
+| Stream extension headers | (looked up in Linux `pvr_stream.c`): bytes after the last extension header are ignored and the same header type may appear twice; the document does not say either. |
+| VM_UNMAP | needs the exact range of one mapping (else NotFound), as Linux; **VM_MAP over a mapped range** is refused (`Exists`) where Linux replaces the old mapping. |
+| Fragment save area | the firmware-interface table types it `u32[]` while the prose says 64-bit; 8 bytes per pipe (the larger reading) are allocated. |
+| HWRT state HWR = 9 and HAS_LAST_GEOM = bit 2 | are not in the document's tables; the values are Linux's `pvr_rogue_fwif.h`. |
+| Free-list validation order and the BO checks | (PM_FW_PROTECT required, user-mappable refused, the BO holding max_pages * 4 bytes) follow Linux `pvr_free_list.c`; the document gives the rules, not the order or the error for each. |
+| Free-list growth past max_pages | is not described: a grow request when the list is full adds nothing and replies delta 0. |
+| FREELIST_GROW for an unknown ID | gets no reply (there is no firmware address to put in it); it is counted in `free_list_failures`. The reconstruction reply lists only the IDs that named a list. |
+| High priority needs privilege | this OS has no CAP_SYS_NICE; the caller of `PvrRogueContext::create` passes `privileged`. |
+| HWRT sizes outside the register fields | (TE_SCREEN, TE_MTILE, ISP_MTILE_SIZE, PPP_SCREEN) are refused as Invalid; the document gives the arithmetic, not the limits. |
+| ISP_SAMPLES_PER_PIXEL | other than 1, 2 or 4 and SIMPLE_PARAMETER_FORMAT_VERSION other than 2 are refused. |
+| A failed dependency counts as satisfied | a job waiting on a fence that failed (its job abandoned at a reset) is not refused; the failed queue's timeline was set past it at the restart (section 15 step 8, "so other queues waiting on it do not hang"). Linux would propagate the error through its dma_fence; this OS has no such object here. |
+| Dependencies on the job's own queue | add no UFO (the queue runs in order); dependencies on a number the queue never issued are refused (Invalid). A dependency on a job of the same submission can be expressed only through the geometry/fragment pairing. |
+| Pairing needs the same RT data index | as well as the same HWRT data set: the document says "the same context and HWRT data". |
+| Partial submission | Invalid, Faulted, NoSpace and NoMemory are found before anything is written; a KICK the kernel CCB does not take (full for 1 s: Busy; the firmware not running: Lost) takes that job back (CCCB offset and sequence number) and returns how many jobs before it went. The document does not describe a KCCB failure during submission. |
+| Faulted contexts | answer `GpuStatus::Faulted` (EIO) to every later submission; the document says only that "their later submissions fail". |
+| Only the last 32 failed fences | are remembered by `driver::FenceTimeline`; after a reset with more jobs pending, the older ones answer Done to a later wait (the shared layer's limit, contract 3.12). Each pending fence is now failed one by one (before this pass only the last one was, and the earlier ones answered Done). |
+| No job timeout on the host | `max_deadline_ms` (30 s) is given to the firmware; a hung job is caught by the watchdog's stall count (hard reset), not by a per-job timer (Linux has its scheduler's timeout; the document gives no host-side job timeout). |
+| System suspend with jobs in flight | sends FORCED_IDLE and OFF as for an idle core; the firmware keeps the client CCBs in memory and the jobs go on after resume. The document does not say whether suspend should wait for the queues to drain. |
+| A CLEANUP that times out | is tried again on every housekeeping run, as a busy one is; the object's memory stays allocated until the firmware answers, a hard reset (which rewrites it and leaves it for the next try) or the device is lost (then it is freed without CLEANUP). |
+| Objects alive at stop() | their firmware memory goes with the heap; an owner still holding one holds an empty object (`ready()` false). VM contexts are not on the device's list (their owner destroys them). |
+| HEAP_INFO flags | are 0 (the document defines no flag); a HEAP_INFO / STATIC_DATA_AREAS request whose count is smaller than the device's is refused (Invalid): the document gives the stride rules, not the count rule. |
+| Probe sensors | no temperature (`-1`): section 15 leaves thermal control to the SoC. |
+| Facts of the user-mode side that the document leaves open | , taken from Mesa (`src/imagination/vulkan`, read only to settle them): the reserved end of a control-stream buffer is the STREAM_LINK (2 dwords) plus `GUARD_SIZE_DEFAULT` bytes; the CDM workgroup counts, workgroup sizes and the VDM instance count are stored minus one, and 32 instances per task as 0; the CDM words follow in the order KERNEL0..2, then 3..5 or (indirect) 6..7, then 8, then 9..11 with global offsets; `view_port_count` holds the count minus one; `tiles_per_mtile` = mtile_x1 * samples in x; region headers are counted over `mtiles * tiles_per_mtile` (the document's "tiles_x"); the tail-pointer stride is in 4 KiB pages and 0 for one layer; the region-header stride times the layers is the per-RT-data size; the `rgn_header_size` passed to CREATE_HWRT_DATASET is the per-macrotile region size (a header count with the simple format, else dwords); the ISP merge scale factor is 16.0f. |
+| INDEX_LIST start_present | is taken to cover INDEX_LIST5 (start index) and INDEX_LIST6 (start instance), from the word order; Mesa never sets it, so neither source confirms it. Index addresses must be aligned to the index size, and a patch list needs a patch count (rules of the API, not stated by the document). |
+| VDM tessellation and geometry state | (`ds_present`, `gs_present`, `hs_present` and their words) and **CDM event objects** have no word layout in the document: the encoders return `Unsupported`. |
+| VDM_DEGENERATE_CULLING | is not in the firmware's device-information block (a Mesa core-table feature), so the caller says whether the core has it; likewise **ERN42307** for the ISP merge values. |
+| The simple internal parameter format at a version other than 2 | (macrotiles 1 per axis in the document) is refused: section 10 says the version must be 2 and no listed core has another. |
+| PDS DOUT packing | `PowerVrRogue.PdsIsa.md` lists, for `dout`, both `24:18 src[2], 17:10 src[1], 9:3 src[0]` and `23:16 src[1], 14:8 src[0]` (the second matching the DOUT field table); which one the hardware decodes needs settling before PDS programs are written. |
+| PDS programs (section 11) | Not started: kick_usc, pixel_event, pixel_event_eor, compute, vertex and the data-upload programs. `PowerVrRogue.PdsIsa.md` gives two source layouts for `dout` (above) and the document does not give each program's data-segment layout. Implementable once the layout is settled; nothing in the unit emits PDS code yet. |
+| USC code (section 11, `UscIsa`, `UscSemantics`) | Not started: no `IShaderBackend` (contract 4.4) for the Rogue USC, so no shader can be compiled. Implementable from the companions. |
+| `graphics_device()` (contract 4.3) | Not offered: a draw needs the PDS programs and USC code above. The kernel half it would sit on (VM contexts, contexts, free lists, HWRT sets, job submission) is done and tested. |
+| Volcanic cores (`PowerVrRogue.Volcanic.md`, `VolcanicRegisters`, `VolcanicFirmwareInterface`, `VolcanicCores`, `ControlStreamVolcanic`) | Not started: a separate register map, firmware file, start and stop sequences, MMU and interrupts. No Volcanic core is in Linux's supported list and no Volcanic firmware image is published (the document's own section 19), so nothing could boot one; the code would still be implementable against a model. Volcanic BVNCs are refused as unsupported cores. |
+| Firmware services Linux does not use (`PowerVrRogue.FirmwareServices.md`: on-demand ZS/PR buffers, SLCFLUSHINVAL, register-configuration lists, core clock change and time correlation, multicore registers, HWPerf, virtualisation) | Not implemented. The unit drives the firmware as Linux does: `pr_buffer_fw_addr` 0, `reg_cfg_fw_addr` 0, `hw_perf_filter` 0, no time-correlation entries, no clock change (no DVFS, section 15), OS ID 0 only. The FWCCB ZSBUFFER_BACKING / UNBACKING requests cannot arrive (no PR buffer exists) and are counted with the other unhandled commands. The document says none of these services has been tried against the linux-firmware images (hardware-test item 7). |
+| LOGTYPE_UPDATE | `make_log_type_command()` builds it, but nothing sends it: the trace log type is fixed at init (no debug interface in this OS to change it at run time). |
+| Hardware-test list (section 19) | No Rogue core is reachable here: no QEMU machine models one and the hardware-in-the-loop machine is an x86 Framework Desktop. Every item stays untested. |
+
+## Integration requests
+
+### R1: a per-level entry width in `driver::PageTableBuilder`
+- File: src/Hardware/Driver/PageTableBuilder.hpp (`PageTableShape`, `PageTableBuilder`)
+- Change: replace `uint8_t entry_bytes` by `uint8_t entry_bytes[kMaxLevels]` (one width per level, 4 or 8), and make
+  `table_bytes(level)` and the entry loads and stores of `PageTableBuilder` use `entry_bytes[level]`.
+- Why: the Rogue MMU has 32-bit page-catalogue entries and 64-bit directory and table entries (section 9); the shared builder has one
+  width for every level.
+- Without it: the unit keeps its own walker, `PvrRogueAddressSpace` (PvrRogueMmuTest, PvrRogueVmContextTest); nothing is missing.
+
+### R2: a 64-bit `driver::RegisterField`
+- File: src/Hardware/Driver/RegisterSpace.hpp (`RegisterField`)
+- Change: add `struct RegisterField64 { uint8_t shift; uint8_t bits; constexpr uint64_t mask() const; constexpr uint64_t
+  place(uint64_t) const; constexpr uint64_t take(uint64_t) const; }` (mask defined for `bits` up to 64 and `shift` up to 63).
+- Why: `RegisterField::mask()` is 32-bit and undefined for shifts of 32 and more; many Rogue registers are 64-bit with fields above bit
+  31 (`SOFT_RESET`, `MIPS_WRAPPER_CONFIG`, `FWCORE_ADDR_REMAP_CONFIG`, `AXI_ACE_LITE_CONFIGURATION`).
+- Without it: `generate_registers.py` emits the unit's own `reg::Field` with 64-bit masks; nothing is missing.
+
+## How to check
+
+```
+python3 -I src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/generate_registers.py
+python3 -I src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/generate_fwif.py
+python3 -I src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/generate_streams.py
+python3 -I src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/generate_csb.py
+scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue --clean
+```
+
+The first regenerates `PvrRogueRegisters.hpp` (it must not change; `generate_fwif.py` likewise regenerates `PvrRogueFwif.hpp`); the
+`generate_streams.py` regenerates `PvrRogueStreams.hpp`, `generate_csb.py` `PvrRogueCsb.hpp`); the last compiles the unit for AArch64 and RISC-V with no warnings
+(27 sources) and runs PvrRogueDeviceInfoTest, PvrRogueFirmwareTest, PvrRogueMmuTest, PvrRogueStartStopTest, PvrRogueFirmwareMemoryTest,
+PvrRogueFwRuntimeTest, PvrRogueDeviceTest, PvrRogueVmContextTest, PvrRogueStreamTest, PvrRogueContextTest, PvrRogueFreeListTest,
+PvrRogueJobTest, PvrRogueQueryTest, PvrRogueControlStreamTest, PvrRoguePppStateTest and PvrRogueRenderTargetTest (no
+threads: `KernelStubs.cpp` and `Sync.cpp`), PvrRoguePowerTest, and PvrRogueFwRuntimeThreadTest and PvrRogueDeviceThreadTest (real threads, both
+also run under `-fsanitize=thread`, see the open gaps) with ASan and UBSan.
+One test: `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue --test PvrRogueDeviceTest`.
+
+Last run (`--clean`): `compile aarch64: ok (27 sources, 0 warnings)`, `compile riscv64: ok (27 sources, 0 warnings)`, all nineteen tests
+passed. PvrRogueDeviceThreadTest under `-fsanitize=thread` (now with two threads submitting jobs that wait on each other): passes, the same
+2 reports on FWCCB memory shared with the firmware model as before, none in the new code.
+
+On real hardware look first at the boot-log line of the instance: `running: BVNC <B.V.N.C>, <processor> firmware <major>.<minor>,
+interrupts|polled`, or the failure text naming the step (`no power: ... (clock_enable core: ...)`, `firmware did not boot`, ...).

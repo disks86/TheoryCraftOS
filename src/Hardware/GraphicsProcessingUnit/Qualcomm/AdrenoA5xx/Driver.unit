@@ -1,0 +1,58 @@
+# Qualcomm Adreno 5xx (A505 to A540): identification, power, init, GPMU, CP, submission, interrupts, recovery, registration, parameters, scaling,
+# rendering and compute command streams, shader program state through the ir3 unit
+# (docs/Hardware/Qualcomm/AdrenoA5xx.md; state: docs/Hardware/Status/Qualcomm/AdrenoA5xx.md).
+name: AdrenoA5xx
+register: hardware::adreno_a5xx::register_adreno_a5xx
+arch: aarch64
+needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream
+needs: src/Hardware/GraphicsProcessingUnit/Qualcomm/Ir3
+
+source: AdrenoA5xxChip.cpp
+source: AdrenoA5xxHwInit.cpp
+source: AdrenoA5xxGpmu.cpp
+source: AdrenoA5xxInterrupts.cpp
+source: AdrenoA5xxLayout.cpp
+source: AdrenoA5xxMemory.cpp
+source: AdrenoA5xxCrashDump.cpp
+source: AdrenoA5xxPower.cpp
+source: AdrenoA5xxFirmware.cpp
+source: AdrenoA5xxRings.cpp
+source: AdrenoA5xxCp.cpp
+source: AdrenoA5xxAddressSpace.cpp
+source: AdrenoA5xxSubmit.cpp
+source: AdrenoA5xxHang.cpp
+source: AdrenoA5xxZap.cpp
+source: AdrenoA5xxDevice.cpp
+source: AdrenoA5xxFrequency.cpp
+source: AdrenoA5xxParams.cpp
+source: AdrenoA5xxRegistration.cpp
+source: AdrenoA5xxRender.cpp
+source: AdrenoA5xxDescriptors.cpp
+source: AdrenoA5xxDraw.cpp
+source: AdrenoA5xxPipelineState.cpp
+source: AdrenoA5xxQuery.cpp
+source: AdrenoA5xxProgram.cpp
+
+test: AdrenoA5xxChipTest tests/AdrenoA5xxChipTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxHwInitTest tests/AdrenoA5xxHwInitTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxGpmuTest tests/AdrenoA5xxGpmuTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxInterruptsTest tests/AdrenoA5xxInterruptsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxLayoutTest tests/AdrenoA5xxLayoutTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxCrashDumpTest tests/AdrenoA5xxCrashDumpTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxPowerTest tests/AdrenoA5xxPowerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxFirmwareTest tests/AdrenoA5xxFirmwareTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxRingsTest tests/AdrenoA5xxRingsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxCpTest tests/AdrenoA5xxCpTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxAddressSpaceTest tests/AdrenoA5xxAddressSpaceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxSubmitTest tests/AdrenoA5xxSubmitTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxHangTest tests/AdrenoA5xxHangTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxZapTest tests/AdrenoA5xxZapTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxDeviceTest tests/AdrenoA5xxDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxRegistrationTest tests/AdrenoA5xxRegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxFrequencyTest tests/AdrenoA5xxFrequencyTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxRenderTest tests/AdrenoA5xxRenderTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxDescriptorsTest tests/AdrenoA5xxDescriptorsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxDrawTest tests/AdrenoA5xxDrawTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxPipelineStateTest tests/AdrenoA5xxPipelineStateTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxProgramTest tests/AdrenoA5xxProgramTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA5xxDeviceThreadsTest tests/AdrenoA5xxDeviceThreadsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread

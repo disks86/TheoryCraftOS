@@ -1,0 +1,53 @@
+# The PowerVR Rogue GPU (docs/Hardware/Imagination/PowerVrRogue.md; state: docs/Hardware/Status/Imagination/PowerVrRogue.md).
+# The SoCs with a Rogue core are AArch64 (TI AM62, J721S2, AM62P/J722S, MediaTek MT8173, Renesas R-Car) and RISC-V (T-Head TH1520, SpacemiT K1/K3).
+name: PvrRogue
+register: hardware::pvr_rogue::register_pvr_rogue
+arch: aarch64 riscv64
+
+source: PvrRogueDeviceInfo.cpp
+source: PvrRogueFirmware.cpp
+source: PvrRogueMmu.cpp
+source: PvrRogueStartStop.cpp
+source: PvrRogueFirmwareMemory.cpp
+source: PvrRogueFwProtocol.cpp
+source: PvrRogueFwInit.cpp
+source: PvrRogueInterrupts.cpp
+source: PvrRogueFwRuntime.cpp
+source: PvrRogueFwImage.cpp
+source: PvrRoguePower.cpp
+source: PvrRogueVmContext.cpp
+source: PvrRogueStream.cpp
+source: PvrRogueCccb.cpp
+source: PvrRogueContext.cpp
+source: PvrRogueFreeList.cpp
+source: PvrRogueFreeListRegistry.cpp
+source: PvrRogueHwrt.cpp
+source: PvrRogueJob.cpp
+source: PvrRogueObjects.cpp
+source: PvrRogueQuery.cpp
+source: PvrRogueDevice.cpp
+source: PvrRogueRegistration.cpp
+source: PvrRogueControlStream.cpp
+source: PvrRogueFloat.cpp
+source: PvrRoguePppState.cpp
+source: PvrRogueRenderTarget.cpp
+
+test: PvrRogueDeviceInfoTest tests/PvrRogueDeviceInfoTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp
+test: PvrRogueFirmwareTest tests/PvrRogueFirmwareTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFirmware.cpp
+test: PvrRogueMmuTest tests/PvrRogueMmuTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueMmu.cpp
+test: PvrRogueStartStopTest tests/PvrRogueStartStopTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueStartStop.cpp
+test: PvrRogueFirmwareMemoryTest tests/PvrRogueFirmwareMemoryTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueMmu.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFirmwareMemory.cpp
+test: PvrRogueFwRuntimeTest tests/PvrRogueFwRuntimeTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueMmu.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFirmwareMemory.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwProtocol.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwInit.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueInterrupts.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwRuntime.cpp
+test: PvrRogueFwRuntimeThreadTest tests/PvrRogueFwRuntimeThreadTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueMmu.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFirmwareMemory.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwProtocol.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwInit.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueInterrupts.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwRuntime.cpp -pthread
+test: PvrRogueDeviceTest tests/PvrRogueDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver
+test: PvrRoguePowerTest tests/PvrRoguePowerTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRoguePower.cpp
+test: PvrRogueDeviceThreadTest tests/PvrRogueDeviceThreadTest.cpp tests/HostThreads.cpp @unit @driver -pthread
+test: PvrRogueVmContextTest tests/PvrRogueVmContextTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueMmu.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFirmwareMemory.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueVmContext.cpp
+test: PvrRogueStreamTest tests/PvrRogueStreamTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueStream.cpp
+test: PvrRogueContextTest tests/PvrRogueContextTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueMmu.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFirmwareMemory.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwProtocol.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwInit.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueInterrupts.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwRuntime.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueVmContext.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueStream.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueCccb.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueContext.cpp
+test: PvrRogueFreeListTest tests/PvrRogueFreeListTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueMmu.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFirmwareMemory.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwProtocol.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwInit.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueInterrupts.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwRuntime.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueVmContext.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFreeList.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFreeListRegistry.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueHwrt.cpp
+test: PvrRogueJobTest tests/PvrRogueJobTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueMmu.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFirmwareMemory.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwProtocol.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwInit.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueInterrupts.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwRuntime.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueVmContext.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueStream.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueCccb.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueContext.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFreeList.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueHwrt.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueJob.cpp
+test: PvrRogueQueryTest tests/PvrRogueQueryTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver
+test: PvrRogueControlStreamTest tests/PvrRogueControlStreamTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueControlStream.cpp
+test: PvrRoguePppStateTest tests/PvrRoguePppStateTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueControlStream.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFloat.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRoguePppState.cpp
+test: PvrRogueRenderTargetTest tests/PvrRogueRenderTargetTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueDeviceInfo.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFloat.cpp src/Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueRenderTarget.cpp

@@ -1,0 +1,29 @@
+# The Arm Ethos-U55/U65/U85 NPU (docs/Hardware/Arm/EthosU.md; state: docs/Hardware/Status/Arm/EthosU.md).
+name: EthosU
+register: hardware::ethos_u::register_ethos_u
+arch: aarch64
+
+source: EthosUIdentity.cpp
+source: EthosUPmu.cpp
+source: EthosUMemory.cpp
+source: EthosUCore.cpp
+source: EthosUStream.cpp
+source: EthosUDevice.cpp
+source: EthosUScale.cpp
+source: EthosUFeatureMap.cpp
+source: EthosUWeights.cpp
+source: EthosUBlock.cpp
+source: EthosULut.cpp
+source: EthosUCompiler.cpp
+source: EthosUNpu.cpp
+source: EthosURegistration.cpp
+
+test: EthosUCoreTest tests/EthosUCoreTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp src/Emulation/SoftFloat.cpp -pthread
+test: EthosUStreamTest tests/EthosUStreamTest.cpp src/Hardware/NeuralProcessingUnit/Arm/EthosU/EthosUStream.cpp src/Hardware/NeuralProcessingUnit/Arm/EthosU/EthosUCore.cpp src/Hardware/NeuralProcessingUnit/Arm/EthosU/EthosUIdentity.cpp src/Hardware/NeuralProcessingUnit/Arm/EthosU/EthosUPmu.cpp src/Hardware/NeuralProcessingUnit/Arm/EthosU/EthosUMemory.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp
+test: EthosUMemoryTest tests/EthosUMemoryTest.cpp src/Hardware/NeuralProcessingUnit/Arm/EthosU/EthosUMemory.cpp src/Hardware/NeuralProcessingUnit/Arm/EthosU/EthosUCore.cpp src/Hardware/NeuralProcessingUnit/Arm/EthosU/EthosUIdentity.cpp src/Hardware/NeuralProcessingUnit/Arm/EthosU/EthosUPmu.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp
+test: EthosUDeviceTest tests/EthosUDeviceTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp src/Emulation/SoftFloat.cpp -pthread
+test: EthosUDevicePumpTest tests/EthosUDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp src/Emulation/SoftFloat.cpp -DETHOSU_DEVICE_PUMP
+test: EthosUCompilerTest tests/EthosUCompilerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp src/Emulation/SoftFloat.cpp
+test: EthosUNpuTest tests/EthosUNpuTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp src/Emulation/SoftFloat.cpp -pthread
+test: EthosURegistrationTest tests/EthosURegistrationTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp src/Emulation/SoftFloat.cpp -pthread
+test: EthosULutTest tests/EthosULutTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp src/Emulation/SoftFloat.cpp

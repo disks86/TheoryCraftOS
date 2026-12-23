@@ -1,0 +1,49 @@
+# Intel Xe-HPG / Xe-LPG graphics: DG2 (Arc Alchemist), ATS-M, Meteor Lake, Arrow Lake (docs/Hardware/Intel/XeHPG.md;
+# state: docs/Hardware/Status/Intel/XeHPG.md).
+# Generated headers: python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_registers.py (IntelXeHpgRegisters.hpp),
+#                    python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_workarounds.py (IntelXeHpgWorkaroundTables.hpp),
+#                    python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_commands.py (IntelXeHpgCommandTables.hpp),
+#                    python3 -I src/Hardware/GraphicsProcessingUnit/Intel/XeHPG/generate_surfaces.py (IntelXeHpgSurfaceTables.hpp)
+name: IntelXeHpg
+arch: all
+needs: src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission
+
+source: IntelXeHpgPlatform.cpp
+source: IntelXeHpgTopology.cpp
+source: IntelXeHpgGu.cpp
+source: IntelXeHpgMemory.cpp
+source: IntelXeHpgMocs.cpp
+source: IntelXeHpgEngines.cpp
+source: IntelXeHpgWorkarounds.cpp
+source: IntelXeHpgBlit.cpp
+source: IntelXeHpgAuxTable.cpp
+source: IntelXeHpgGtt.cpp
+source: IntelXeHpgPci.cpp
+source: IntelXeHpgLocalMemory.cpp
+source: IntelXeHpgInterrupts.cpp
+source: IntelXeHpgPower.cpp
+source: IntelXeHpgReset.cpp
+source: IntelXeHpgSubmission.cpp
+source: IntelXeHpgDefaultContext.cpp
+source: IntelXeHpgRenderState.cpp
+source: IntelXeHpgSurface.cpp
+
+test: IntelXeHpgPlatformTest tests/IntelXeHpgPlatformTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgTopologyTest tests/IntelXeHpgTopologyTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgGuTest tests/IntelXeHpgGuTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgMemoryTest tests/IntelXeHpgMemoryTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgMocsTest tests/IntelXeHpgMocsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgWorkaroundsTest tests/IntelXeHpgWorkaroundsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgEnginesTest tests/IntelXeHpgEnginesTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgBlitTest tests/IntelXeHpgBlitTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgAuxTableTest tests/IntelXeHpgAuxTableTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgGttTest tests/IntelXeHpgGttTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgPciTest tests/IntelXeHpgPciTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgLocalMemoryTest tests/IntelXeHpgLocalMemoryTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgInterruptsTest tests/IntelXeHpgInterruptsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgPowerTest tests/IntelXeHpgPowerTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgResetTest tests/IntelXeHpgResetTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgSubmissionTest tests/IntelXeHpgSubmissionTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgDefaultContextTest tests/IntelXeHpgDefaultContextTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgRenderStateTest tests/IntelXeHpgRenderStateTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeHpgSurfaceTest tests/IntelXeHpgSurfaceTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread

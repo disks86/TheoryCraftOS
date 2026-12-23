@@ -1,0 +1,46 @@
+# Arm Mali Valhall CSF GPUs, arch v10 to v14 (docs/Hardware/Arm/MaliValhallCsf.md; state: docs/Hardware/Status/Arm/MaliValhallCsf.md).
+name: MaliCsf
+register: hardware::mali_csf::register_mali_csf
+arch: aarch64
+
+source: MaliCsfGpuId.cpp
+source: MaliCsfGpuControl.cpp
+source: MaliCsfPwr.cpp
+source: MaliCsfMmu.cpp
+source: MaliCsfFirmware.cpp
+source: MaliCsfRing.cpp
+source: MaliCsfPowerOps.cpp
+source: MaliCsfAsPool.cpp
+source: MaliCsfLoader.cpp
+source: MaliCsfInterface.cpp
+source: MaliCsfMcu.cpp
+source: MaliCsfPlatform.cpp
+source: MaliCsfCsg.cpp
+source: MaliCsfHeap.cpp
+source: MaliCsfScheduler.cpp
+source: MaliCsfInterrupts.cpp
+source: MaliCsfCounters.cpp
+source: MaliCsfDvfs.cpp
+source: MaliCsfDevice.cpp
+source: MaliCsfPanthor.cpp
+source: MaliCsfRegistration.cpp
+
+test: MaliCsfGpuIdTest tests/MaliCsfGpuIdTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuId.cpp
+test: MaliCsfGpuTest tests/MaliCsfGpuTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuId.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuControl.cpp
+test: MaliCsfPwrTest tests/MaliCsfPwrTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfPwr.cpp
+test: MaliCsfMmuTest tests/MaliCsfMmuTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuId.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuControl.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfMmu.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: MaliCsfFirmwareTest tests/MaliCsfFirmwareTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfFirmware.cpp
+test: MaliCsfRingTest tests/MaliCsfRingTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfRing.cpp
+test: MaliCsfAsPoolTest tests/MaliCsfAsPoolTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuId.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuControl.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfPwr.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfMmu.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfAsPool.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfPowerOps.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: MaliCsfLoaderTest tests/MaliCsfLoaderTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuId.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuControl.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfMmu.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfFirmware.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfLoader.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfInterface.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: MaliCsfMcuTest tests/MaliCsfMcuTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuId.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuControl.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfPwr.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfMmu.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfFirmware.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfLoader.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfInterface.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfPowerOps.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfMcu.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: MaliCsfPlatformTest tests/MaliCsfPlatformTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfPlatform.cpp
+test: MaliCsfCsgTest tests/MaliCsfCsgTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfInterface.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfCsg.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfRing.cpp
+test: MaliCsfHeapTest tests/MaliCsfHeapTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuId.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuControl.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfMmu.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfHeap.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfCsg.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfInterface.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: MaliCsfSchedulerTest tests/MaliCsfSchedulerTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfInterface.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfCsg.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfRing.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfScheduler.cpp -pthread
+test: MaliCsfInterruptsTest tests/MaliCsfInterruptsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfInterrupts.cpp -pthread
+test: MaliCsfCountersTest tests/MaliCsfCountersTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuId.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGpuControl.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfMmu.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfInterface.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfCounters.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: MaliCsfDvfsTest tests/MaliCsfDvfsTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfDvfs.cpp -pthread
+test: MaliCsfDeviceTest tests/MaliCsfDeviceTest.cpp tests/HostThreads.cpp @unit @driver -pthread
+test: MaliCsfRegistrationTest tests/MaliCsfRegistrationTest.cpp tests/HostThreads.cpp @unit @driver -pthread
+test: MaliCsfPanthorTest tests/MaliCsfPanthorTest.cpp tests/HostThreads.cpp @unit @driver -pthread

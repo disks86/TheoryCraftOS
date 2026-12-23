@@ -1,0 +1,287 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// One NV50-family GPU brought up and kept running (docs/Hardware/Nvidia/NV50Tesla.md 7.1, 14, 15.5): the start sequence in the order of
+// 7.1 over the parts of this unit, the interrupt service of 14.1 (a lock-free fast routine and one deferred pass that calls every unit's
+// handler), channel fault recovery (15.5), PGRAPH reset and re-initialisation (15.5, F6 of the status file) and the channel calls the
+// layers above use.
+//
+// Start (7.1): 1 identify (1.2, with the unit fuses of step 4), 2 the VBIOS shadow (Nv50Vbios, C1), 3 devinit (the posted test, the
+// boot and output scripts when needed, the GPIO reset: nv50_devinit, C2), 5-6 PMC
+// and PBUS, 7 PTIMER, 8 PFB with the flush page, 9-10 instance memory and the BARs, 11 PFIFO, 12 PGRAPH with the context program, then
+// the media engines (PMPEG 13.2 and PCRYPT 13.4, which need no microcode; the falcon engines of 8.2 whose images the owner has: MSVLD,
+// MSPDEC, MSPPP, SEC, PCE0). One whose start fails, or that has no images, is held in reset and left out. The engines this unit does
+// not drive yet (the xtensa engines PVP and PBSP, the PMU; status file H3, I3) are held in reset after step 5, so they can neither
+// interrupt nor touch memory, and the display is left as the VBIOS set it (J1). A media engine's context is attached to a channel when
+// its first object of that engine's class is created (10.8). Step 13 (arming) is
+// enable_interrupts(), called by the owner once its interrupt line (if any) is attached. A start that fails at any step undoes the
+// earlier ones (instance memory freed, the BARs disabled, INTR_EN_0 = 0) and names the step.
+//
+// Interrupts (14.1). interrupt() is the fast routine: INTR_EN_0 = 0 (read back), INTR_0 read; with nothing pending on a shared line it
+// re-arms and says "not mine"; otherwise it signals the deferred pass. The pass, under the device lock: every handler whose bit is set
+// (the PFB fault check first when any VM-client bit is set; PFIFO with 0x2500 saved, written 0 and restored around nvmf_nv04_pfifo_intr;
+// PGRAPH; PBUS; PTIMER; GPIO), INTR_0 read again, then INTR_EN_0 = 1 and the MSI re-arm (the BAR0 mirror or the configuration space,
+// section 4). A unit whose bit is still pending after kStormPasses passes in a row is masked: PGRAPH is reset and re-initialised, an
+// engine with PMC.ENABLE bits is held in reset, anything else (PFIFO, the display, PBUS, ...) makes the device stop arming and poll.
+// Without an interrupt line the device polls: a thread every kPollIntervalUs, or poll() when no thread can be started.
+//
+// Faults. An MMU fault (14.4) and a DMA_PUSHER error (14.2) stop the channel they name (Nv50Fifo::fault_channel): its work is lost and
+// it stays faulted until it is closed. PGRAPH traps and DATA_ERRORs are counted against their channel and reported (14.3 step 4).
+//
+// Locking: one kernel::Mutex for everything below the device (instance memory, PFIFO, PGRAPH); the fast routine takes none and touches
+// only INTR_EN_0, INTR_0 and atomics. Lock order: the device mutex, then nothing (the parts take no lock of their own).
+#pragma once
+#include <stdint.h>
+#include "Allocators/IAllocator.hpp"
+#include "Hardware/Driver/DmaMemory.hpp"
+#include "Hardware/Driver/InterruptLines.hpp"
+#include "Hardware/Driver/RegisterSpace.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoChip.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoFault.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoInterrupt.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Chip.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Ctxprog.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Falcon.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Fb.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Fifo.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Gr.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Instmem.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Media.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Pci.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Pmc.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Vbios.hpp"
+#include "Kernel/Sync.hpp"
+#include "Kernel/Thread.hpp"
+#include "ObjectContainer/List.hpp"
+#include "Utility/UniquePointer.hpp"
+
+namespace hardware::nv_nv50 {
+
+enum class Nv50StartStep : uint8_t {
+  None,
+  Identify,     // 7.1 step 1 (1.2): not an NV50-family chip, or the device does not answer
+  Post,         // steps 2-3: the board needs a POST and its VBIOS could not be read or its scripts failed
+  Pmc,          // steps 5-6
+  Timer,        // step 7
+  Fb,           // step 8 (or the flush page could not be allocated)
+  Instmem,      // steps 9-10
+  Fifo,         // step 11
+  Graph,        // step 12: the context program or PGRAPH init
+  Done,
+};
+const char* nv50_start_step_name(Nv50StartStep step);
+
+struct Nv50DeviceConfig {
+  uint16_t pci_device_id = 0;
+  uint64_t bar1_bytes = 0;      // the PCI sizes of BAR1 and BAR3 (section 4)
+  uint64_t bar3_bytes = 0;
+  uint64_t instmem_bytes = 0;   // 0: nv50_instmem_default_bytes(bar3_bytes)
+  bool cpu_big_endian = false;
+  uint16_t subsystem_vendor = 0, subsystem_device = 0;   // PCI 0x2c (the DCB quirks of the VideoBios unit)
+  Nv50VbiosSources vbios;       // copies of the VBIOS other layers have (the PRAMIN copy and the PROM are always tried)
+  bool force_post = false;      // run the VBIOS init scripts even on a board that looks posted (resume after a suspend, 15.5)
+  Nv50FalconFirmware falcons;   // the falcon engines' images (8.2); an engine without them is held in reset
+};
+
+// What the interrupt service has seen since start().
+struct Nv50InterruptStats {
+  uint64_t fast_calls = 0;        // interrupt() calls
+  uint64_t not_mine = 0;          // of those, with nothing pending
+  uint64_t passes = 0;            // deferred or polled passes
+  uint64_t fifo = 0, graph = 0, bus = 0, timer_alarms = 0, gpio = 0, fb_faults = 0;
+  uint64_t unclaimed = 0;         // passes that found an INTR_0 bit no handler of this unit took
+  uint32_t last_unclaimed = 0;    // those bits, the last time
+  uint64_t channel_faults = 0;    // channels stopped by fault recovery
+  uint64_t dma_pusher = 0, cache_errors_dropped = 0, non_stall = 0;
+  uint64_t graph_traps = 0, graph_data_errors = 0, graph_resets = 0;
+  uint64_t mmio_faults = 0;
+  uint64_t mpeg = 0, mpeg_binds = 0, mpeg_errors = 0;          // PMPEG interrupts (13.2), first binds answered, error reports
+  uint64_t crypt = 0, crypt_queries = 0, crypt_errors = 0;     // PCRYPT interrupts (13.4), QUERY events, error reports
+  uint64_t falcon = 0, falcon_method_errors = 0, falcon_queries = 0, falcon_halts = 0;   // falcon engines (13.5)
+  uint32_t masked_bits = 0;       // INTR_0 bits masked after a storm
+  uint32_t gpio_rising = 0, gpio_falling = 0;   // lines seen to change, ORed
+  bool device_lost = false;       // INTR_0 read all-ones
+};
+
+class Nv50Device {
+ public:
+  static constexpr uint32_t kStormPasses = 16;
+  static constexpr uint64_t kPollIntervalUs = 1000;
+
+  Nv50Device(allocators::IAllocator& allocator, driver::IRegisterSpace& bar0, driver::ITimeSource& time, INv50VramWindows& windows);
+  ~Nv50Device() { stop(); }
+  Nv50Device(const Nv50Device&) = delete;
+  Nv50Device& operator=(const Nv50Device&) = delete;
+
+  // 7.1 steps 1-12. False: failed_step() says where; everything done before it is undone.
+  [[nodiscard]] bool start(const Nv50DeviceConfig& config);
+  // Step 13: unit interrupts are on since their init; INTR_EN_0 = 1 now. `messages`: the MSI target when an MSI line is attached (the
+  // device then re-arms it after every pass); null: no interrupt line, the device polls.
+  void enable_interrupts(INv50MessageTarget* messages);
+  // Disarms (INTR_EN_0 = 0), ends the deferred work and the poll thread, closes every channel, stops PFIFO and instance memory.
+  void stop();
+  bool running() const { return running_; }
+  Nv50StartStep failed_step() const { return failed_step_; }
+  const char* status() const { return __atomic_load_n(&status_, __ATOMIC_ACQUIRE); }
+
+  // The fast routine (InterruptLines.hpp): lock-free.
+  bool interrupt();
+  static bool interrupt_entry(void* self) { return static_cast<Nv50Device*>(self)->interrupt(); }
+  // Without a thread: runs a signalled deferred pass, or a polled pass when the device polls. True if a pass ran.
+  bool poll();
+  bool polling() const { return polling_; }
+  bool threaded() const { return deferred_.threaded() || poll_thread_ != nullptr; }
+
+  // ---- Channels for the layers above (10.3, 10.8, 9.2) ----
+  // A channel with its PGRAPH context (the initial values of the context program written into it, F3).
+  [[nodiscard]] Nv50FifoStatus open_channel(uint32_t* id);
+  [[nodiscard]] Nv50FifoStatus start_channel(uint32_t id, uint64_t ib_va, uint32_t ib_entries);
+  [[nodiscard]] Nv50FifoStatus close_channel(uint32_t id);
+  [[nodiscard]] Nv50FifoStatus kick(uint32_t id, uint32_t ib_put);
+  [[nodiscard]] Nv50FifoStatus create_object(uint32_t id, uint32_t handle, uint16_t cls);
+  // A mapping in the channel's VM. A PGRAPH that never goes idle for the TLB flush (9.3) is taken as hung: it is reset and initialised
+  // again (recover_graph) and the flush repeated.
+  [[nodiscard]] Nv50FifoStatus map(uint32_t id, const nv_memfifo::NvMemFifoMapRequest& request);
+  [[nodiscard]] Nv50FifoStatus unmap(uint32_t id, uint64_t va, uint64_t bytes);
+  bool channel_faulted(uint32_t id);
+  // Whether the channel's PGRAPH context was lost to a PGRAPH reset since it was opened (it starts again from the initial values).
+  bool graph_context_lost(uint32_t id);
+  // Channel errors reported by PGRAPH (traps, DATA_ERROR, the reported INTR bits of 14.3 step 4) since it was opened.
+  uint32_t graph_errors(uint32_t id);
+  // Errors PCRYPT reported against the channel (13.4: INVALID_STATE, ILLEGAL_MTHD, ILLEGAL_CLASS, FAULT) since it was opened. PMPEG's
+  // reports carry no channel (13.2) and are only counted in stats().
+  uint32_t media_errors(uint32_t id);
+
+  // ---- Recovery (15.5) ----
+  // PGRAPH reset through PMC.ENABLE, the whole of 7.4 again (the context program uploaded), and every channel's PGRAPH context set back
+  // to the initial values (its saved state is lost). For a hang the owner's watchdog detects, and called by the device itself.
+  [[nodiscard]] Nv50GrStatus recover_graph();
+
+  // ---- What the device is ----
+  const Nv50Chip& chip() const { return chip_; }
+  const Nv50Identity& identity() const { return identity_; }
+  const Nv50FbState& fb() const { return fb_; }
+  Nv50EngineSet active_engines() const { return active_; }
+  // The VBIOS read at start (C1; not loaded when no source gave one) and what devinit did (C2). Valid while running.
+  const Nv50Vbios& vbios() const { return vbios_; }
+  Nv50VbiosStatus vbios_status() const { return vbios_status_; }
+  const Nv50DevinitReport& devinit() const { return devinit_; }
+  // I5: PTHERM. Why the sensor is not usable (Ok when it is) and the temperature, the fan duty and the tachometer, under the device lock.
+  Nv50ThermStatus thermal_status() const { return therm_status_; }
+  [[nodiscard]] Nv50ThermStatus temperature(int32_t* celsius);
+  [[nodiscard]] Nv50ThermStatus set_fan_percent(uint32_t percent);
+  [[nodiscard]] Nv50ThermStatus fan_percent(uint32_t* percent);
+  [[nodiscard]] Nv50ThermStatus fan_pulses(uint32_t* pulses);
+  // The thermal state (alarms crossed, interrupt counts), a copy taken under the device lock.
+  Nv50ThermState thermal_state();
+  // I1: the current clocks (15.1/15.3) from the clock tree.
+  [[nodiscard]] bool clocks(Nv50Clocks* out);
+  uint32_t context_image_bytes() const { return ctxprog_.image_words * 4; }
+  // A copy of the counters (taken under the device lock).
+  Nv50InterruptStats stats();
+  // The last PGRAPH interrupt and MMU fault the service read (under the device lock).
+  Nv50GrInterrupt last_graph_interrupt();
+  nv_memfifo::NvMemFifoNv50Trap last_vm_trap();
+  // The state of a falcon engine (8.2: absent, no firmware, failed, running, halted), under the device lock.
+  Nv50FalconState falcon_state(Nv50Engine engine);
+  // The last PMPEG, PCRYPT and falcon interrupts the service read (under the device lock).
+  Nv50FalconInterrupt last_falcon_interrupt();
+  Nv50MpegInterrupt last_mpeg_interrupt();
+  Nv50CryptInterrupt last_crypt_interrupt();
+  // For tests and the owner's diagnostics; valid while running. The caller holds no reference past stop().
+  Nv50Fifo* fifo() { return fifo_.get(); }
+  Nv50Instmem* instmem() { return instmem_.get(); }
+
+ private:
+  [[nodiscard]] bool fail(Nv50StartStep step, const char* text);
+  [[nodiscard]] bool bring_up(const Nv50DeviceConfig& config);
+  void undo();
+  void service_locked(bool rearm);
+  void fb_fault_locked();
+  void fifo_locked();
+  void graph_locked();
+  void media_start(const Nv50DeviceConfig& config);
+  void falcon_locked(Nv50Engine engine);
+  uint32_t handled_bits() const;
+  void media_stop();
+  void mpeg_locked();
+  void crypt_locked();
+  void drop_engines_locked(Nv50EngineSet engines);
+  [[nodiscard]] Nv50FifoStatus attach_media_context(uint32_t id, const Nv50ClassInfo& info, bool* attached);
+  void storm_check_locked(uint32_t still_pending);
+  void mask_bit_locked(uint32_t bit);
+  void rearm_locked();
+  [[nodiscard]] Nv50GrStatus recover_graph_locked();
+  [[nodiscard]] bool write_initial_context(const Nv50Object& image);
+  void set_status(const char* text) { __atomic_store_n(&status_, text, __ATOMIC_RELEASE); }
+  static void deferred_entry(void* self);
+  static void poll_main(void* self);
+
+  allocators::IAllocator& allocator_;
+  driver::IRegisterSpace& bar0_;
+  driver::ITimeSource& time_;
+  INv50VramWindows& windows_;
+  kernel::Mutex mutex_;
+
+  Nv50Chip chip_;
+  Nv50Identity identity_;
+  Nv50Vbios vbios_;
+  Nv50VbiosStatus vbios_status_ = Nv50VbiosStatus::NoImage;
+  Nv50DevinitReport devinit_;
+  Nv50Therm therm_;
+  Nv50ThermStatus therm_status_ = Nv50ThermStatus::NoSensor;
+  bool therm_started_ = false;
+  nv_memfifo::NvMemFifoChip memfifo_;
+  Nv50EngineSet active_ = 0;     // the engines this unit drives and has started
+  bool gddr5_ = false;
+  driver::DmaBuffer flush_page_;
+  Nv50FbState fb_;
+  UniquePointer<Nv50Instmem> instmem_;
+  UniquePointer<Nv50Fifo> fifo_;
+  UniquePointer<Nv50Falcons> falcons_;
+  Nv50Ctxprog ctxprog_;
+  List<uint32_t> initial_image_;
+
+  // Interrupt state.
+  INv50MessageTarget* messages_ = nullptr;
+  bool armed_ = false;
+  bool polling_ = false;
+  driver::DeferredWork deferred_;
+  kernel::Thread* poll_thread_ = nullptr;
+  bool poll_stop_ = false;       // atomics: read by the poll thread
+  uint64_t fast_calls_ = 0;      // atomics: counted by the fast routine
+  uint64_t not_mine_ = 0;
+  bool touched_ = false;         // PMC was written: stop() and undo() disarm
+  uint8_t storm_[32] = {};
+  Nv50InterruptStats stats_;
+  Nv50GrInterrupt graph_report_;
+  nv_memfifo::NvMemFifoPfifoReport fifo_report_;
+  nv_memfifo::NvMemFifoNv50Trap vm_trap_;
+  uint32_t graph_errors_[kNv50Channels] = {};
+  uint32_t media_errors_[kNv50Channels] = {};
+  Nv50MpegInterrupt mpeg_report_;
+  Nv50CryptInterrupt crypt_report_;
+  Nv50FalconInterrupt falcon_report_;
+  uint64_t context_lost_[2] = {};
+
+  bool running_ = false;
+  Nv50StartStep failed_step_ = Nv50StartStep::None;
+  const char* status_ = "not started";
+};
+
+}  // namespace hardware::nv_nv50

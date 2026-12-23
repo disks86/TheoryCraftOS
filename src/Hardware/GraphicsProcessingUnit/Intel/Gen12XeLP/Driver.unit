@@ -1,0 +1,60 @@
+# Intel Gen12 Xe-LP graphics: Tiger Lake, Rocket Lake, DG1, Alder Lake, Raptor Lake (docs/Hardware/Intel/Gen12XeLP.md;
+# state: docs/Hardware/Status/Intel/Gen12XeLP.md). Built on MemoryAndSubmission (intel_mem) and GuCHuC (intel_uc).
+# Generated headers: python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/generate_tables.py
+# The architectures are those of the GuCHuC unit it needs (DG1 is a PCI card, but its GuC submission needs that unit).
+name: IntelXeLp
+register: hardware::intel_xelp::register_intel_xelp
+arch: x86_64 aarch64
+needs: src/Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission
+needs: src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC
+
+source: IntelXeLpPlatform.cpp
+source: IntelXeLpTopology.cpp
+source: IntelXeLpMocs.cpp
+source: IntelXeLpWorkarounds.cpp
+source: IntelXeLpMemory.cpp
+source: IntelXeLpPcode.cpp
+source: IntelXeLpCommands.cpp
+source: IntelXeLpAuxTable.cpp
+source: IntelXeLpEngine.cpp
+source: IntelXeLpInterrupts.cpp
+source: IntelXeLpPower.cpp
+source: IntelXeLpReset.cpp
+source: IntelXeLpRender.cpp
+source: IntelXeLpSurface.cpp
+source: IntelXeLpVirtualization.cpp
+source: IntelXeLpRps.cpp
+source: IntelXeLpPipeline.cpp
+source: IntelXeLpSurfaceState.cpp
+source: IntelXeLpBlitter.cpp
+source: IntelXeLpI915.cpp
+source: IntelXeLpOa.cpp
+source: IntelXeLpGt.cpp
+source: IntelXeLpSecurity.cpp
+source: IntelXeLpInstance.cpp
+source: IntelXeLpRegistration.cpp
+
+test: IntelXeLpPlatformTest tests/IntelXeLpPlatformTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpTopologyTest tests/IntelXeLpTopologyTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpMocsTest tests/IntelXeLpMocsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpWorkaroundsTest tests/IntelXeLpWorkaroundsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpMemoryTest tests/IntelXeLpMemoryTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpPcodeTest tests/IntelXeLpPcodeTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpCommandsTest tests/IntelXeLpCommandsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpAuxTableTest tests/IntelXeLpAuxTableTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpEngineTest tests/IntelXeLpEngineTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpInterruptsTest tests/IntelXeLpInterruptsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpPowerTest tests/IntelXeLpPowerTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpResetTest tests/IntelXeLpResetTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpRenderTest tests/IntelXeLpRenderTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpSurfaceTest tests/IntelXeLpSurfaceTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpVirtualizationTest tests/IntelXeLpVirtualizationTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpRpsTest tests/IntelXeLpRpsTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpPipelineTest tests/IntelXeLpPipelineTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpSurfaceStateTest tests/IntelXeLpSurfaceStateTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpBlitterTest tests/IntelXeLpBlitterTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpI915Test tests/IntelXeLpI915Test.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpOaTest tests/IntelXeLpOaTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpGtTest tests/IntelXeLpGtTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpRegistrationTest tests/IntelXeLpRegistrationTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpSecurityTest tests/IntelXeLpSecurityTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread

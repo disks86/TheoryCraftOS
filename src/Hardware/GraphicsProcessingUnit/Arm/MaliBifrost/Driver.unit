@@ -1,0 +1,54 @@
+# Arm Mali Bifrost GPUs, job manager interface: G71, G72 (v6), G31, G51, G52, G76 (v7) (docs/Hardware/Arm/MaliBifrost.md;
+# state: docs/Hardware/Status/Arm/MaliBifrost.md).
+name: MaliBifrost
+register: hardware::mali_bifrost::register_mali_bifrost
+arch: aarch64
+needs: src/Hardware/GraphicsProcessingUnit/Arm/MaliIsa
+
+source: MaliBifrostModel.cpp
+source: MaliBifrostProperties.cpp
+source: MaliBifrostGpuControl.cpp
+source: MaliBifrostMmu.cpp
+source: MaliBifrostDescriptorPack.cpp
+source: MaliBifrostJobs.cpp
+source: MaliBifrostDispatch.cpp
+source: MaliBifrostTiler.cpp
+source: MaliBifrostTilerJobs.cpp
+source: MaliBifrostFormats.cpp
+source: MaliBifrostImageLayout.cpp
+source: MaliBifrostAttributes.cpp
+source: MaliBifrostTexture.cpp
+source: MaliBifrostBlend.cpp
+source: MaliBifrostClear.cpp
+source: MaliBifrostFramebuffer.cpp
+source: MaliBifrostRendererState.cpp
+source: MaliBifrostShader.cpp
+source: MaliBifrostPass.cpp
+source: MaliBifrostGraphicsDevice.cpp
+source: MaliBifrostCounters.cpp
+source: MaliBifrostCrashDump.cpp
+source: MaliBifrostVm.cpp
+source: MaliBifrostAddressSpaces.cpp
+source: MaliBifrostJobSlots.cpp
+source: MaliBifrostDevice.cpp
+source: MaliBifrostPlatform.cpp
+source: MaliBifrostRegistration.cpp
+
+test: MaliBifrostModelTest tests/MaliBifrostModelTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: MaliBifrostGpuControlTest tests/MaliBifrostGpuControlTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: MaliBifrostMmuTest tests/MaliBifrostMmuTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: MaliBifrostDescriptorTest tests/MaliBifrostDescriptorTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: MaliBifrostDispatchTest tests/MaliBifrostDispatchTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostDescriptorPack.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostDispatch.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostTiler.cpp
+test: MaliBifrostVmTest tests/MaliBifrostVmTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: MaliBifrostDeviceTest tests/MaliBifrostDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: MaliBifrostDeviceThreadTest tests/MaliBifrostDeviceThreadTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
+test: MaliBifrostCountersTest tests/MaliBifrostCountersTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: MaliBifrostCrashDumpTest tests/MaliBifrostCrashDumpTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: MaliBifrostPlatformTest tests/MaliBifrostPlatformTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: MaliBifrostFormatsTest tests/MaliBifrostFormatsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostDescriptorPack.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostFormats.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostImageLayout.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostTexture.cpp
+test: MaliBifrostBlendTest tests/MaliBifrostBlendTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostDescriptorPack.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostFormats.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostBlend.cpp
+test: MaliBifrostAttributesTest tests/MaliBifrostAttributesTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostDescriptorPack.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostFormats.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostAttributes.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostDispatch.cpp
+test: MaliBifrostTilerJobsTest tests/MaliBifrostTilerJobsTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostDescriptorPack.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostJobs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostDispatch.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostTilerJobs.cpp
+test: MaliBifrostFramebufferTest tests/MaliBifrostFramebufferTest.cpp tests/KernelStubs.cpp src/Emulation/SoftFloat.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostDescriptorPack.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostJobs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostDispatch.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostTilerJobs.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostFormats.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostImageLayout.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostClear.cpp src/Hardware/GraphicsProcessingUnit/Arm/MaliBifrost/MaliBifrostFramebuffer.cpp
+test: MaliBifrostRendererStateTest tests/MaliBifrostRendererStateTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: MaliBifrostGraphicsDeviceTest tests/MaliBifrostGraphicsDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
