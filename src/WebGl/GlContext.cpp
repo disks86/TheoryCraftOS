@@ -383,6 +383,19 @@ void GlContext::buffer_data(uint32_t target, ConstByteView data, uint64_t size, 
   b->usage = usage;
 }
 
+bool GlContext::buffer_resize(Buffer& b, uint64_t size) {
+  if (!budget_allows(size, b.data.size())) return false;
+  const uint64_t held = objects_->budget.bytes, old = b.data.size();
+  const uint64_t kept = held > old ? held - old : 0;
+  b.writable().clear();
+  if (size && !b.writable().put_zeros(size)) {
+    objects_->budget.bytes = kept;
+    return false;
+  }
+  objects_->budget.bytes = kept + size;
+  return true;
+}
+
 void GlContext::buffer_sub_data(uint32_t target, uint64_t offset, ConstByteView data) {
   Buffer* b = buffer_at(bound_buffer(target));
   if (!b) { set_error(INVALID_OPERATION); return; }

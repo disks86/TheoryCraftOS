@@ -709,6 +709,9 @@ struct DesktopState {
   uint32_t ff_1d_mask = 0, ff_rect_mask = 0;   // texture units whose sampler2D reaches the unit's 1D (rectangle) texture: fixed-function programs
 };
 
+// The bytes of one texel of a buffer texture internal format (0: not one a buffer texture takes).
+uint32_t buffer_texel_bytes(uint32_t internal_format);
+
 // --- The context ---------------------------------------------------------------------------------------------------------------------------------------
 
 class GlContext final : public shader::ITextureHost {
@@ -832,6 +835,7 @@ class GlContext final : public shader::ITextureHost {
   void bind_buffer(uint32_t target, uint32_t id);
   void bind_buffer_range(uint32_t target, uint32_t index, uint32_t id, uint64_t offset, uint64_t size);
   void buffer_data(uint32_t target, ConstByteView data, uint64_t size, uint32_t usage);
+  bool buffer_resize(Buffer& b, uint64_t size);   // (the share group's memory budget: replaces the buffer's bytes)
   void buffer_sub_data(uint32_t target, uint64_t offset, ConstByteView data);
   bool get_buffer_sub_data(uint32_t target, uint64_t offset, ByteView out);
   void copy_buffer_sub_data(uint32_t read_target, uint32_t write_target, uint64_t ro, uint64_t wo, uint64_t size);
@@ -1063,6 +1067,7 @@ class GlContext final : public shader::ITextureHost {
   static uint32_t face_index(uint32_t target);
   bool texture_complete(const Texture& t, const SamplerObj& s, bool* is_cube) const;
   void sample_texture(const Texture& t, const SamplerObj& s, const shader::SampleRequest& rq, uint32_t out[4]) const;
+  void sample_buffer(const Texture& t, const shader::SampleRequest& rq, uint32_t out[4]) const;
   void depth_texture_mode(const Texture& t, const shader::SampleRequest& rq, uint32_t out[4]) const;
 
   // render targets

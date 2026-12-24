@@ -199,6 +199,9 @@ const TypeName kTypes[] = {
     {"usampler2DMS", Base::Sampler, 1, 1, kDimMultisampled, false, Base::Uint},
     {"sampler2DMSArray", Base::Sampler, 1, 1, kDimMultisampledArray, false, Base::Float}, {"isampler2DMSArray", Base::Sampler, 1, 1, kDimMultisampledArray, false, Base::Int},
     {"usampler2DMSArray", Base::Sampler, 1, 1, kDimMultisampledArray, false, Base::Uint},
+    // GLSL 1.40 (ARB_texture_buffer_object): texelFetch(s, int) and textureSize(s)
+    {"samplerBuffer", Base::Sampler, 1, 1, kDimBuffer, false, Base::Float}, {"isamplerBuffer", Base::Sampler, 1, 1, kDimBuffer, false, Base::Int},
+    {"usamplerBuffer", Base::Sampler, 1, 1, kDimBuffer, false, Base::Uint},
 };
 
 struct BuiltinName {
@@ -650,6 +653,11 @@ class Parser {
       if (m_.desktop) {
         const int32_t g = new_global("gl_PrimitiveID", i1, GlobalKind::Private, false);      // (from the geometry stage, else the draw counts primitives: FragmentPipeline)
         if (g >= 0) m_.globals[static_cast<uint64_t>(g)]->is_read_only = true;
+        // GL_ARB_fragment_layer_viewport: read-only inputs, from the geometry stage (else zero)
+        const int32_t gl_layer = new_global("gl_Layer", i1, GlobalKind::Private, false);
+        if (gl_layer >= 0) m_.globals[static_cast<uint64_t>(gl_layer)]->is_read_only = true;
+        const int32_t gl_viewport = new_global("gl_ViewportIndex", i1, GlobalKind::Private, false);
+        if (gl_viewport >= 0) m_.globals[static_cast<uint64_t>(gl_viewport)]->is_read_only = true;
         Type clip = f1;
         clip.array = 8;
         add_builtin("gl_ClipDistance", clip, GlobalKind::In, kBvClipDistance);

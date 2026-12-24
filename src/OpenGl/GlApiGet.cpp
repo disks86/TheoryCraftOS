@@ -33,6 +33,7 @@ const char* const kExtensions[] = {
     "GL_ARB_copy_buffer", "GL_ARB_draw_elements_base_vertex", "GL_ARB_draw_instanced", "GL_ARB_instanced_arrays", "GL_ARB_base_instance", "GL_ARB_sampler_objects", "GL_ARB_buffer_storage", "GL_ARB_texture_storage",
     "GL_ARB_uniform_buffer_object", "GL_ARB_program_interface_query", "GL_ARB_tessellation_shader", "GL_ARB_texture_non_power_of_two", "GL_ARB_texture_rectangle", "GL_ARB_texture_compression", "GL_ARB_texture_float", "GL_ARB_texture_rg", "GL_ARB_half_float_pixel", "GL_ARB_half_float_vertex",
     "GL_ARB_seamless_cube_map", "GL_ARB_explicit_attrib_location", "GL_ARB_provoking_vertex", "GL_ARB_draw_buffers", "GL_ARB_draw_buffers_blend", "GL_ARB_blend_func_extended",
+    "GL_ARB_fragment_layer_viewport", "GL_ARB_texture_buffer_object", "GL_ARB_texture_buffer_object_rgb32",
     "GL_EXT_abgr", "GL_EXT_bgra", "GL_EXT_blend_color", "GL_EXT_blend_minmax", "GL_EXT_blend_subtract", "GL_EXT_blend_func_separate", "GL_EXT_draw_range_elements", "GL_EXT_multi_draw_arrays", "GL_EXT_packed_pixels",
     "GL_EXT_packed_depth_stencil", "GL_EXT_rescale_normal", "GL_EXT_secondary_color", "GL_EXT_separate_specular_color", "GL_EXT_stencil_wrap", "GL_EXT_texture_edge_clamp", "GL_EXT_texture3D", "GL_EXT_texture_env_add", "GL_EXT_texture_env_combine",
     "GL_EXT_texture_filter_anisotropic", "GL_EXT_texture_compression_s3tc", "GL_EXT_texture_sRGB", "GL_EXT_framebuffer_object", "GL_EXT_framebuffer_blit", "GL_EXT_vertex_array", "GL_EXT_fog_coord", "GL_EXT_polygon_offset", "GL_EXT_texture_object",

@@ -80,9 +80,8 @@ void GlApi::buffer_data_named(uint32_t object, int64_t size, UserPtr data, uint3
   if (!b) { error(GL_INVALID_OPERATION); return; }
   if (b->immutable) { error(GL_INVALID_OPERATION); return; }
   unmap_engine_buffer(object, false);
+  if (!gl_.buffer_resize(*b, static_cast<uint64_t>(size))) { error(GL_OUT_OF_MEMORY); return; }
   b->usage = usage;
-  b->writable().clear();
-  if (!b->writable().put_zeros(static_cast<uint64_t>(size))) { error(GL_OUT_OF_MEMORY); return; }
   if (!data.null() && size && !read_client(data, b->writable().writable_view())) error(GL_INVALID_VALUE);
 }
 
@@ -96,10 +95,9 @@ void GlApi::buffer_storage_named(uint32_t object, int64_t size, UserPtr data, ui
   if (size <= 0) { error(GL_INVALID_VALUE); return; }
   webgl::Buffer* b = gl_.buffer_at(object);
   if (!b || b->immutable) { error(GL_INVALID_OPERATION); return; }
+  if (!gl_.buffer_resize(*b, static_cast<uint64_t>(size))) { error(GL_OUT_OF_MEMORY); return; }
   b->immutable = true;
   b->storage_flags = flags;
-  b->writable().clear();
-  if (!b->writable().put_zeros(static_cast<uint64_t>(size))) { error(GL_OUT_OF_MEMORY); return; }
   if (!data.null() && !read_client(data, b->writable().writable_view())) error(GL_INVALID_VALUE);
 }
 void GlApi::glBufferStorage(GLenum target, GLsizeiptr size, UserPtr data, GLbitfield flags) { buffer_storage_named(gl_.bound_buffer(target), size, data, flags); }

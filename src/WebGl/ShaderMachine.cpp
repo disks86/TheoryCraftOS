@@ -977,7 +977,7 @@ bool Interp::tex_call(const Node& node, Ref* out) {
   };
   uint32_t dims;   // spatial components of the coordinate
   switch (tt.dim) {
-    case kDim1D: case kDim1DArray: dims = 1; break;
+    case kDim1D: case kDim1DArray: case kDimBuffer: dims = 1; break;
     case kDim3D: case kDimCube: case kDimCubeArray: dims = 3; break;
     default: dims = 2; break;
   }

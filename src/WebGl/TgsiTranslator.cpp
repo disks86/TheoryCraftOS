@@ -1367,6 +1367,8 @@ bool Gen::global_val(uint64_t gi, Val* out) {
     case GlobalKind::Out:
     case GlobalKind::Private: {
       if (g.kind == GlobalKind::Builtin && fs_ && (g.builtin == kBvFragCoord || g.builtin == kBvFrontFacing || g.builtin == kBvPointCoord)) return frag_input(g.builtin, out);
+      if (fs_ && g.kind == GlobalKind::Private && g.is_read_only && (g.name.view().equals("gl_Layer") || g.name.view().equals("gl_ViewportIndex")))
+        return fail(g.name.view().equals("gl_Layer") ? "gl_Layer in a fragment shader" : "gl_ViewportIndex in a fragment shader");
       if (fs_ && g.kind == GlobalKind::Private && g.is_read_only && g.name.view().equals("gl_PrimitiveID")) {
         if (prim_id_in < 0) {
           uint32_t n = 0;

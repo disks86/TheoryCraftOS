@@ -400,6 +400,24 @@ static void test_compressed_anisotropy_multisample() {
   uint8_t back[32] = {};
   glGetCompressedTexImage(GL_TEXTURE_2D, 0, back);
   CHECK(glGetError() == GL_NO_ERROR && memcmp(back, blocks, sizeof blocks) == 0);
+  // the pixel pack buffer path: the blocks go to the buffer at the offset
+  GLuint pbo = 0;
+  glGenBuffers(1, &pbo);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+  glBufferData(GL_PIXEL_PACK_BUFFER, 64, nullptr, 0x88E1 /* GL_STREAM_READ */);
+  glGetCompressedTexImage(GL_TEXTURE_2D, 0, reinterpret_cast<void*>(static_cast<uintptr_t>(8)));
+  CHECK(glGetError() == GL_NO_ERROR);
+  uint8_t packed[40] = {};
+  glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, 40, packed);
+  CHECK(memcmp(packed + 8, blocks, sizeof blocks) == 0);
+  // a pack buffer too small for the blocks, a bad level, and an uncompressed texture are errors
+  glBufferData(GL_PIXEL_PACK_BUFFER, 16, nullptr, 0x88E1 /* GL_STREAM_READ */);
+  glGetCompressedTexImage(GL_TEXTURE_2D, 0, nullptr);
+  CHECK(glGetError() == GL_INVALID_OPERATION);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+  glDeleteBuffers(1, &pbo);
+  glGetCompressedTexImage(GL_TEXTURE_2D, -2, back);
+  CHECK(glGetError() == GL_INVALID_VALUE);
   glEnable(GL_TEXTURE_2D);
   glColor3f(1, 1, 1);
   const auto quad = [] {
@@ -456,6 +474,29 @@ static void test_compressed_anisotropy_multisample() {
   glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, 0.5f);
   CHECK(glGetError() == GL_INVALID_VALUE);
   glDeleteTextures(1, &tex);
+  // compressed cube faces: each face keeps and returns its own blocks
+  GLuint cube = 0;
+  glGenTextures(1, &cube);
+  glBindTexture(GL_TEXTURE_CUBE_MAP, cube);
+  glCompressedTexImage2D(GL_TEXTURE_CUBE_MAP_NEGATIVE_Z, 0, 0x83F1, 8, 8, 0, sizeof blocks, blocks);
+  CHECK(glGetError() == GL_NO_ERROR);
+  uint8_t blue_blocks[32];
+  for (int k = 0; k < 4; ++k) memcpy(blue_blocks + k * 8, blue, 8);
+  glCompressedTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X, 0, 0x83F1, 8, 8, 0, sizeof blue_blocks, blue_blocks);
+  uint8_t face_back[32] = {};
+  glGetCompressedTexImage(GL_TEXTURE_CUBE_MAP_NEGATIVE_Z, 0, face_back);
+  CHECK(glGetError() == GL_NO_ERROR && memcmp(face_back, blocks, sizeof blocks) == 0);
+  glGetCompressedTexImage(GL_TEXTURE_CUBE_MAP_POSITIVE_X, 0, face_back);
+  CHECK(memcmp(face_back, blue_blocks, sizeof blue_blocks) == 0);
+  glDeleteTextures(1, &cube);
+  // an uncompressed level has no blocks to give
+  GLuint plain = 0;
+  glGenTextures(1, &plain);
+  glBindTexture(GL_TEXTURE_2D, plain);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  glGetCompressedTexImage(GL_TEXTURE_2D, 0, back);
+  CHECK(glGetError() == GL_INVALID_OPERATION);
+  glDeleteTextures(1, &plain);
   // a multisample texture drawn into (green), then read by texelFetch of sample 0 through a sampler2DMS; textureSize gives its size
   GLuint ms = 0, fb = 0;
   glGenTextures(1, &ms);
@@ -2192,6 +2233,247 @@ static void test_layered_rendering() {
   CHECK(glGetError() == GL_NO_ERROR);
 }
 
+// Buffer textures sampled by texelFetch / textureSize (float, normalised, half, packed and integer formats, out of range, live buffer updates),
+// GL_ARB_fragment_layer_viewport (a fragment shader reads gl_Layer and gl_ViewportIndex from the geometry stage, else zero), and
+// sampler2DMSArray / isampler2DMS.
+static void test_buffer_textures_and_fragment_layer() {
+  Fixture f;
+  const char* const vs = "#version 330\nlayout(location=0) in vec2 pos;\nvoid main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n";
+  const auto draw_fullscreen = [&](GLuint p) {
+    const GLint loc = glGetAttribLocation(p, "pos");
+    const float quad[] = {-1, -1, 1, -1, -1, 1, 1, -1, 1, 1, -1, 1};
+    glEnableVertexAttribArray(static_cast<GLuint>(loc));
+    glVertexAttribPointer(static_cast<GLuint>(loc), 2, GL_FLOAT, GL_FALSE, 0, quad);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisableVertexAttribArray(static_cast<GLuint>(loc));
+  };
+  GLuint buf = 0, tex = 0;
+  glGenBuffers(1, &buf);
+  glGenTextures(1, &tex);
+  glBindBuffer(GL_TEXTURE_BUFFER, buf);
+  glBindTexture(GL_TEXTURE_BUFFER, tex);
+  const auto draw_buffer_fs = [&](const char* fs) {
+    const GLuint p = build(vs, fs);
+    CHECK(p != 0);
+    if (!p) return;
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "b"), 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    draw_fullscreen(p);
+    glUseProgram(0);
+    glDeleteProgram(p);
+  };
+  const auto clear = [&] { glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); };
+  // RGBA32F: size, texelFetch of each texel, out of range (positive and negative), and a buffer rewritten after glTexBuffer
+  float rgba[16] = {1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0.5f, 0.25f, 0.0f, 1.0f};
+  glBufferData(GL_TEXTURE_BUFFER, sizeof rgba, rgba, GL_STATIC_DRAW);
+  glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, buf);
+  CHECK(glGetError() == GL_NO_ERROR);
+  const char* const fs_rgba32f =
+      "#version 330\nuniform samplerBuffer b;\nout vec4 c;\n"
+      "void main(){ int n = textureSize(b); int i = int(gl_FragCoord.x / 8.0); vec4 t = texelFetch(b, i);\n"
+      "  if (n != 4) { c = vec4(1.0, 0.0, 1.0, 1.0); return; }\n"
+      "  if (i == 4) t = texelFetch(b, 99);\n"
+      "  if (i == 5) t = texelFetch(b, -1);\n"
+      "  c = t; }\n";
+  clear();
+  draw_buffer_fs(fs_rgba32f);
+  CHECK(near(pixel(4, 8), 255, 0, 0) && near(pixel(12, 8), 0, 255, 0) && near(pixel(20, 8), 0, 0, 255));
+  CHECK(near(pixel(28, 8), 128, 64, 0) && near(pixel(36, 8), 0, 0, 0) && pixel(36, 8).a == 255);
+  CHECK(near(pixel(44, 8), 0, 0, 0) && pixel(44, 8).a == 255);
+  const float yellow[16] = {1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1};
+  glBufferData(GL_TEXTURE_BUFFER, sizeof yellow, yellow, GL_STATIC_DRAW);
+  clear();
+  draw_buffer_fs(fs_rgba32f);
+  CHECK(near(pixel(4, 8), 255, 255, 0) && near(pixel(12, 8), 255, 255, 0));
+  // R32F: the missing components are (0, 0, 1)
+  const float r32[2] = {0.25f, 0.75f};
+  glBufferData(GL_TEXTURE_BUFFER, sizeof r32, r32, GL_STATIC_DRAW);
+  glTexBuffer(GL_TEXTURE_BUFFER, GL_R32F, buf);
+  clear();
+  draw_buffer_fs("#version 330\nuniform samplerBuffer b;\nout vec4 c;\nvoid main(){ c = texelFetch(b, gl_FragCoord.x < 32.0 ? 0 : 1); }\n");
+  CHECK(near(pixel(8, 8), 64, 0, 0) && pixel(8, 8).a == 255 && near(pixel(40, 8), 191, 0, 0) && pixel(40, 8).a == 255);
+  // RGBA8: unsigned normalised bytes
+  const uint8_t rgba8[8] = {255, 128, 0, 255, 0, 255, 0, 128};
+  glBufferData(GL_TEXTURE_BUFFER, sizeof rgba8, rgba8, GL_STATIC_DRAW);
+  glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA8, buf);
+  clear();
+  draw_buffer_fs("#version 330\nuniform samplerBuffer b;\nout vec4 c;\nvoid main(){ c = texelFetch(b, gl_FragCoord.x < 32.0 ? 0 : 1); }\n");
+  CHECK(near(pixel(8, 8), 255, 128, 0) && pixel(8, 8).a == 255 && near(pixel(40, 8), 0, 255, 0) && pixel(40, 8).a == 128);
+  // RGBA16F: half floats (0.5, 1.0, 0.25, 1.0)
+  const uint8_t rgba16f[8] = {0x00, 0x38, 0x00, 0x3C, 0x00, 0x34, 0x00, 0x3C};
+  glBufferData(GL_TEXTURE_BUFFER, sizeof rgba16f, rgba16f, GL_STATIC_DRAW);
+  glTexBuffer(GL_TEXTURE_BUFFER, 0x881A /* GL_RGBA16F */, buf);
+  clear();
+  draw_buffer_fs("#version 330\nuniform samplerBuffer b;\nout vec4 c;\nvoid main(){ c = texelFetch(b, 0); }\n");
+  CHECK(near(pixel(8, 8), 128, 255, 64) && pixel(8, 8).a == 255);
+  // R11F_G11F_B10F: packed floats (1.0, 0.5, 0.25)
+  const uint32_t r11 = 0x3C0u | (0x380u << 11) | (0x1A0u << 22);
+  glBufferData(GL_TEXTURE_BUFFER, sizeof r11, &r11, GL_STATIC_DRAW);
+  glTexBuffer(GL_TEXTURE_BUFFER, 0x8C3A /* GL_R11F_G11F_B10F */, buf);
+  clear();
+  draw_buffer_fs("#version 330\nuniform samplerBuffer b;\nout vec4 c;\nvoid main(){ c = texelFetch(b, 0); }\n");
+  CHECK(near(pixel(8, 8), 255, 128, 64) && pixel(8, 8).a == 255);
+  // isamplerBuffer: raw signed integers, expansion to (r, g, b, 1)
+  const int32_t ivals[4] = {-5, 300, -70000, 42};
+  glBufferData(GL_TEXTURE_BUFFER, sizeof ivals, ivals, GL_STATIC_DRAW);
+  glTexBuffer(GL_TEXTURE_BUFFER, 0x8D82 /* GL_RGBA32I */, buf);
+  clear();
+  draw_buffer_fs("#version 330\nuniform isamplerBuffer b;\nout vec4 c;\nvoid main(){ ivec4 t = texelFetch(b, 0);\n"
+                 "  c = (textureSize(b) == 1 && t == ivec4(-5, 300, -70000, 42)) ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(1.0, 0.0, 1.0, 1.0); }\n");
+  CHECK(near(pixel(8, 8), 255, 0, 0));
+  // usamplerBuffer of GL_R8UI: unsigned bytes, raw
+  const uint8_t u8[2] = {200, 7};
+  glBufferData(GL_TEXTURE_BUFFER, sizeof u8, u8, GL_STATIC_DRAW);
+  glTexBuffer(GL_TEXTURE_BUFFER, 0x8232 /* GL_R8UI */, buf);
+  clear();
+  draw_buffer_fs("#version 330\nuniform usamplerBuffer b;\nout vec4 c;\nvoid main(){ uvec4 t = texelFetch(b, 1);\n"
+                 "  c = (textureSize(b) == 2 && t == uvec4(7, 0, 0, 1)) ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(1.0, 0.0, 1.0, 1.0); }\n");
+  CHECK(near(pixel(8, 8), 255, 0, 0));
+  // a format a buffer texture does not take is an invalid enum; no buffer: empty, texelFetch gives (0, 0, 0, 1)
+  glTexBuffer(GL_TEXTURE_BUFFER, GL_RG, buf);
+  CHECK(glGetError() == GL_INVALID_ENUM);
+  glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, 0);
+  CHECK(glGetError() == GL_NO_ERROR);
+  GLint size = -1;
+  glGetTexLevelParameteriv(GL_TEXTURE_BUFFER, 0, GL_TEXTURE_BUFFER_SIZE, &size);
+  CHECK(size == 0);
+  clear();
+  draw_buffer_fs("#version 330\nuniform samplerBuffer b;\nout vec4 c;\nvoid main(){ c = texelFetch(b, 0); }\n");
+  CHECK(near(pixel(8, 8), 0, 0, 0) && pixel(8, 8).a == 255);
+  glBindBuffer(GL_TEXTURE_BUFFER, 0);
+  glBindTexture(GL_TEXTURE_BUFFER, 0);
+  glDeleteTextures(1, &tex);
+  glDeleteBuffers(1, &buf);
+  CHECK(glGetError() == GL_NO_ERROR);
+
+  // GL_ARB_fragment_layer_viewport: the geometry stage's gl_Layer (which layer it draws to) and gl_ViewportIndex reach the fragment shader
+  GLuint array_tex = 0, fb = 0, read_fb = 0;
+  glGenTextures(1, &array_tex);
+  glBindTexture(GL_TEXTURE_2D_ARRAY, array_tex);
+  glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 16, 16, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  glGenFramebuffers(1, &fb);
+  glGenFramebuffers(1, &read_fb);
+  glBindFramebuffer(GL_FRAMEBUFFER, fb);
+  glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, array_tex, 0);
+  CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+  glViewport(0, 0, 16, 16);
+  glClearColor(0, 0, 0, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  const GLuint lp = build_stages(
+      "#version 150\nvoid main(){ gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }\n", nullptr, nullptr,
+      "#version 150\nlayout(triangles) in;\nlayout(triangle_strip, max_vertices = 3) out;\nuniform int layer_value;\n"
+      "void main(){ gl_Layer = layer_value; gl_ViewportIndex = 3;\n"
+      "  for (int i = 0; i < 3; ++i) { gl_Position = gl_in[i].gl_Position; EmitVertex(); } EndPrimitive(); }\n",
+      "#version 150\nout vec4 c;\nvoid main(){ c = vec4(gl_Layer == 0 ? 1.0 : 0.0, gl_ViewportIndex == 3 ? 1.0 : 0.0, gl_Layer == 1 ? 1.0 : 0.0, 1.0); }\n");
+  CHECK(lp != 0);
+  if (lp) {
+    glUseProgram(lp);
+    glUniform1i(glGetUniformLocation(lp, "layer_value"), 0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glUniform1i(glGetUniformLocation(lp, "layer_value"), 1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    const auto layer_pixel = [&](GLint layer) {
+      glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fb);
+      glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, array_tex, 0, layer);
+      const Pixel px = pixel(8, 8);
+      glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+      return px;
+    };
+    CHECK(near(layer_pixel(0), 255, 255, 0) && near(layer_pixel(1), 0, 255, 255));
+    CHECK(glGetError() == GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(lp);
+  }
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glDeleteFramebuffers(1, &fb);
+  glDeleteFramebuffers(1, &read_fb);
+  glDeleteTextures(1, &array_tex);
+  // without a geometry stage both read zero
+  glViewport(0, 0, W, H);
+  glClearColor(0, 0, 0, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  const GLuint np = build("#version 150\nvoid main(){ gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }\n",
+                          "#version 150\nout vec4 c;\nvoid main(){ c = (gl_Layer == 0 && gl_ViewportIndex == 0) ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(1.0, 0.0, 1.0, 1.0); }\n");
+  CHECK(np != 0);
+  if (np) {
+    glUseProgram(np);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK(near(pixel(32, 32), 255, 0, 0));
+    glUseProgram(0);
+    glDeleteProgram(np);
+  }
+  // sampler2DMSArray: a layered multisample texture, read with ivec3(x, y, layer) and a sample; sample 0 is the texel, another is zero
+  GLuint msarr = 0, mfb = 0;
+  glGenTextures(1, &msarr);
+  glBindTexture(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, msarr);
+  glTexImage3DMultisample(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, 4, GL_RGBA8, 16, 16, 2, GL_TRUE);
+  CHECK(glGetError() == GL_NO_ERROR);
+  glGenFramebuffers(1, &mfb);
+  glBindFramebuffer(GL_FRAMEBUFFER, mfb);
+  glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, msarr, 0);
+  CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+  glViewport(0, 0, 16, 16);
+  glClearColor(0, 1, 0, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glViewport(0, 0, W, H);
+  clear();
+  const GLuint msp = build(vs, "#version 150\nuniform sampler2DMSArray b;\nout vec4 c;\n"
+                              "void main(){ ivec3 sz = textureSize(b); ivec2 xy = ivec2(mod(gl_FragCoord.x, 16.0), mod(gl_FragCoord.y, 16.0));\n"
+                              "  vec4 a = texelFetch(b, ivec3(xy, gl_FragCoord.x < 32.0 ? 0 : 1), 0); vec4 z = texelFetch(b, ivec3(xy, 0), 1);\n"
+                              "  c = (sz == ivec3(16, 16, 2) && a == vec4(0.0, 1.0, 0.0, 1.0) && z == vec4(0.0, 0.0, 0.0, 0.0)) ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(1.0, 0.0, 1.0, 1.0); }\n");
+  CHECK(msp != 0);
+  if (msp) {
+    glUseProgram(msp);
+    glUniform1i(glGetUniformLocation(msp, "b"), 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, msarr);
+    draw_fullscreen(msp);
+    CHECK(near(pixel(5, 5), 255, 0, 0) && near(pixel(50, 50), 255, 0, 0));
+    glUseProgram(0);
+    glDeleteProgram(msp);
+  }
+  glDeleteFramebuffers(1, &mfb);
+  glDeleteTextures(1, &msarr);
+  // isampler2DMS: raw integer texels from a multisample colour buffer
+  GLuint msi = 0, mfi = 0;
+  glGenTextures(1, &msi);
+  glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msi);
+  glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, 0x8D82 /* GL_RGBA32I */, 8, 8, GL_TRUE);
+  CHECK(glGetError() == GL_NO_ERROR);
+  glGenFramebuffers(1, &mfi);
+  glBindFramebuffer(GL_FRAMEBUFFER, mfi);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, msi, 0);
+  CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+  const GLint ivals4[4] = {7, -9, 100, 1};
+  glClearBufferiv(GL_COLOR, 0, ivals4);
+  CHECK(glGetError() == GL_NO_ERROR);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  clear();
+  const GLuint mip = build(vs, "#version 150\nuniform isampler2DMS b;\nout vec4 c;\n"
+                              "void main(){ ivec4 t = texelFetch(b, ivec2(mod(gl_FragCoord.x, 8.0), mod(gl_FragCoord.y, 8.0)), 0);\n"
+                              "  c = (textureSize(b) == ivec2(8, 8) && t == ivec4(7, -9, 100, 1)) ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(1.0, 0.0, 1.0, 1.0); }\n");
+  CHECK(mip != 0);
+  if (mip) {
+    glUseProgram(mip);
+    glUniform1i(glGetUniformLocation(mip, "b"), 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msi);
+    draw_fullscreen(mip);
+    CHECK(near(pixel(20, 20), 255, 0, 0));
+    glUseProgram(0);
+    glDeleteProgram(mip);
+  }
+  glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, 0);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, 0);
+  glDeleteFramebuffers(1, &mfi);
+  glDeleteTextures(1, &msi);
+  CHECK(glGetError() == GL_NO_ERROR);
+}
+
 // The 3D hardware path for window surfaces, with an accelerator that takes everything and "draws" a recognisable colour: fixed-function and GLSL draws go to it, the
 // picture comes back at a read of the pixels and at a swap (through GlService), and each context tells why a draw stayed on the CPU.
 struct AcceptingAccel : webgl::IAccelerator {
@@ -2307,15 +2589,15 @@ static void test_hardware_path() {
     CHECK(acc.draws == 1 && st.gpu_draws == 1 && st.cpu_draws == 0);
     CHECK(near(pixel(5, 5), 10, 200, 30) && acc.reads == 1);      // (the device's picture)
     // a draw the device cannot take: the CPU draws over the device's picture, which it read back first
-    glEnable(GL_POLYGON_STIPPLE);
+    glEnable(GL_COLOR_LOGIC_OP);
     glBegin(GL_TRIANGLES);
     glVertex2f(0, 0);
     glVertex2f(64, 0);
     glVertex2f(0, 64);
     glEnd();
-    glDisable(GL_POLYGON_STIPPLE);
+    glDisable(GL_COLOR_LOGIC_OP);
     gl_stream_flush();
-    CHECK(st.cpu_draws == 1 && strcmp(st.last_refusal, "polygon stipple") == 0);
+    CHECK(st.cpu_draws == 1 && strcmp(st.last_refusal, "a logic op") == 0);
     // a GLSL program
     glClear(GL_COLOR_BUFFER_BIT);
     const GLuint p = build("#version 130\nin vec2 pos;\nvoid main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n", "#version 130\nuniform vec4 c;\nvoid main(){ gl_FragColor = c; }\n");
@@ -3464,6 +3746,7 @@ int main(int argc, char** argv) {
   test_primitive_id_and_lengths();
   test_program_resources();
   test_layered_rendering();
+  test_buffer_textures_and_fragment_layer();
   test_hardware_path();
   test_texture_changes_reach_the_device();
   test_byte_pixels();

@@ -932,6 +932,7 @@ bool GlContext::hw_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handl
   // on the CPU: Unigine Heaven's 2048-wide loading picture took 4 s a frame there)
   constexpr uint32_t kMaxSide = 8192;
   if (unit >= kMaxTextureUnits) return no("a texture unit past the last");
+  if (ts.dim == shader::kDimBuffer) return no("a buffer texture");
   if (ts.dim == shader::kDim2DArray && ts.shadow) return hw_shadow_array(ts, unit, handle, sampler, params, why);
   if (ts.dim == shader::kDim3D || ts.dim == shader::kDimCube || ts.dim == shader::kDim2DArray || ts.dim == shader::kDimMultisampledArray)
     return hw_layered_texture(ts, unit, handle, sampler, why);
@@ -1081,6 +1082,7 @@ bool GlContext::hw_plan_constants(ProgramObj& p) {
 
 bool GlContext::hw_texture_kept(const TgsiSampler& ts, uint32_t unit, uint32_t* handle, AccelSampler* sampler, float params[16], const char** why) {
   if (!hw_textures_followed_ || unit >= kMaxTextureUnits) return hw_texture(ts, unit, handle, sampler, params, why);
+  if (ts.dim == shader::kDimBuffer) { *why = "a buffer texture"; return false; }
   // (the texture the sampler reads: the unit's of its kind, as hw_texture and the functions it goes to take it)
   const TextureUnit& u = units_[unit];
   uint32_t name;

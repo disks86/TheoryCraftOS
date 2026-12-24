@@ -594,16 +594,20 @@ void GlContext::link_program(uint32_t id) {
     }
   }
   // gl_PrimitiveID: what the geometry stage writes, to the fragment stage (flat).
+  // GL_ARB_fragment_layer_viewport: the geometry stage's gl_Layer and gl_ViewportIndex are fragment inputs too.
   if (p->extra[kStageGeometry]) {
-    const int32_t fgi = fm.find_global("gl_PrimitiveID"), lgi = lm.find_global("gl_PrimitiveID");
-    if (fgi >= 0 && lgi >= 0 && fm.globals[static_cast<uint64_t>(fgi)]->referenced && offset < gpu::kMaxVarying) {
-      VaryingLink l;
-      l.vs_slot = lm.globals[static_cast<uint64_t>(lgi)]->slot;
-      l.fs_slot = fm.globals[static_cast<uint64_t>(fgi)]->slot;
-      l.count = 1;
-      l.flat = true;
-      l.var_offset = offset++;
-      p->links.push_back(l);
+    const char* const builtins[] = {"gl_PrimitiveID", "gl_Layer", "gl_ViewportIndex"};
+    for (const char* name : builtins) {
+      const int32_t fgi = fm.find_global(name), lgi = lm.find_global(name);
+      if (fgi >= 0 && lgi >= 0 && fm.globals[static_cast<uint64_t>(fgi)]->referenced && lm.globals[static_cast<uint64_t>(lgi)]->referenced && offset < gpu::kMaxVarying) {
+        VaryingLink l;
+        l.vs_slot = lm.globals[static_cast<uint64_t>(lgi)]->slot;
+        l.fs_slot = fm.globals[static_cast<uint64_t>(fgi)]->slot;
+        l.count = 1;
+        l.flat = true;
+        l.var_offset = offset++;
+        p->links.push_back(l);
+      }
     }
   }
   p->nvar = offset;

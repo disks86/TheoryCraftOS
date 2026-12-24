@@ -47,8 +47,9 @@ own quad and puts back what they held. The GL 3.0-3.2 commands a 3.3 renderer lo
 `layout(location)` first, then the bound colour, then the lowest free colours for the rest), the integer texture-parameter and vertex-attribute queries,
 conditional rendering (the draws and clears between glBeginConditionalRender and glEndConditionalRender are discarded while the occlusion query's result is 0
 or false), `glSampleMaski` / `glGetMultisamplefv` (one sample, at the centre),
-`glTexImage2D/3DMultisample` (the storage of one sample a texel: a framebuffer can render into one) and `glTexBuffer` (kept and reported). Sampling a
-multisample or buffer texture (`sampler2DMS`, `samplerBuffer`) is not in GLSL yet. Unigine Heaven's GL renderer looks up all of these.
+`glTexImage2D/3DMultisample` (the storage of one sample a texel: a framebuffer can render into one), `glTexBuffer` and GLSL `sampler2DMS`/`sampler2DMSArray`, `samplerBuffer`
+(read by `texelFetch` and `textureSize`) and `GL_ARB_fragment_layer_viewport` (a fragment shader reads `gl_Layer` and `gl_ViewportIndex`, passed from the geometry shader).
+Compressed images stay as their blocks and `glGetCompressedTexImage` returns them (to client memory or a pixel pack buffer). Unigine Heaven's GL renderer looks up all of these.
 
 ## Submissions and the dxg-worker
 
@@ -455,9 +456,9 @@ The desktop's 3D Test can draw its cube through the kernel GL path (the command 
 - OpenGL does not go through the kernel Direct3D layer: it has its own entry points, CPU rasterizer and TGSI-only accelerator on the display GPU. The plan to
   move it onto Dxgkrnl is [OpenGLOnDxgkrnl.md](OpenGLOnDxgkrnl.md).
 
-- GLSL: doubles (so none in transform feedback either), compute shaders, subroutines, SSBOs/images, implicit conversions beyond prototypes; `gl_Layer` and
-  `gl_ViewportIndex` read by a fragment shader (`GL_ARB_fragment_layer_viewport`), viewport arrays, layered 1D array textures; unnamed blocks' members captured by xfb
-  layouts are reported as `Block.member`; `sampler2DMS` and `samplerBuffer` (the textures can be made, not sampled).
+- GLSL: doubles (so none in transform feedback either), compute shaders, subroutines, SSBOs/images, implicit conversions beyond prototypes; viewport arrays,
+  layered 1D array textures; unnamed blocks' members captured by xfb layouts are reported as `Block.member`. `gl_Layer` / `gl_ViewportIndex` read by a fragment
+  shader run on the CPU (the TGSI translator has no system input for them), and `samplerBuffer` draws do too.
 - Clip distances (`gl_ClipDistance` with `GL_CLIP_DISTANCEi`, a compatibility shader's `gl_ClipVertex` against the user planes, or `gl_Position` when it writes neither) are
   tested per fragment, as interpolated varyings, like the fixed-function clip planes; a primitive is not cut geometrically.
 - The 3D hardware takes only part of GL (see "The 3D hardware"): the translator has no structure varyings between the extra stages, samplers in
@@ -467,5 +468,5 @@ The desktop's 3D Test can draw its cube through the kernel GL path (the command 
   quads/polygons, selection/feedback) vertices are still assembled on the CPU and kept; the picture is read
   back at each swap (no zero-copy present into the window). Only virgl takes TGSI today (the AMD GCN compiler takes a subset).
 - No `KHR_debug` callbacks (a kernel cannot call into the program), no multisampling, `wglUseFontOutlines`, overlay planes, `wglCopyContext`, GL 4.x beyond the few 4.3/4.5
-  queries programs call unconditionally, compressed images are not kept as blocks (`glGetCompressedTexImage` fails).
+  queries programs call unconditionally.
 - Wine's test still fails on rendering into DIBs (bitmap formats' read-back of GDI contents), some pixel-format choice details, and object-name expectations after sharing.

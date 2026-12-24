@@ -588,8 +588,8 @@ void GlApi::glGetTexParameterIuiv(GLenum target, GLenum pname, UserPtr params) {
 }
 
 // Multisample textures (GL 3.2): the storage of one sample per texel - this GL draws without multisampling (GL_MAX_SAMPLES is what renderbuffers keep) - so a
-// framebuffer can have one attached and a program that only writes to it works. Sampling one (sampler2DMS) is not in GLSL here yet. Unlike glTexStorage the
-// texture may be specified again.
+// framebuffer can have one attached and a program that only writes to it works. Read by texelFetch of sampler2DMS / sampler2DMSArray (sample 0 is the texel).
+// Unlike glTexStorage the texture may be specified again.
 void GlApi::tex_image_multisample(uint32_t target, int32_t samples, uint32_t internal, int32_t w, int32_t h, int32_t d) {
   if (target != GL_TEXTURE_2D_MULTISAMPLE && target != GL_TEXTURE_2D_MULTISAMPLE_ARRAY) { error(GL_INVALID_ENUM); return; }
   if (samples < 0 || w < 0 || h < 0 || d < 0) { error(GL_INVALID_VALUE); return; }
@@ -612,10 +612,11 @@ void GlApi::glTexImage3DMultisample(GLenum target, GLsizei samples, GLenum inter
   tex_image_multisample(target, samples, internalformat, width, height, depth);
 }
 
-// Buffer textures (GL 3.1): the texture bound to GL_TEXTURE_BUFFER takes its texels from a buffer object (0: none). Kept and reported (GL_TEXTURE_BUFFER_*);
-// sampling one (samplerBuffer) is not in GLSL here yet.
+// Buffer textures (GL 3.1): the texture bound to GL_TEXTURE_BUFFER takes its texels from a buffer object (0: none). Kept and reported (GL_TEXTURE_BUFFER_*),
+// and sampled through samplerBuffer / isamplerBuffer / usamplerBuffer in GLSL (GlSamplerHost.cpp decodes the texels).
 void GlApi::glTexBuffer(GLenum target, GLenum internalformat, GLuint buffer) {
   if (target != GL_TEXTURE_BUFFER) { error(GL_INVALID_ENUM); return; }
+  if (webgl::buffer_texel_bytes(internalformat) == 0) { error(GL_INVALID_ENUM); return; }
   uint32_t face;
   webgl::Texture* t = texture_for_target(target, &face);
   if (!t) { error(GL_INVALID_OPERATION); return; }
