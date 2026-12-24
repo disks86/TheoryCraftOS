@@ -852,6 +852,7 @@ class GlContext final : public shader::ITextureHost {
   // --- textures
   void active_texture(uint32_t unit);
   void bind_texture(uint32_t target, uint32_t id);
+  void tex_buffer(uint32_t internal_format, uint32_t buffer);
   void bind_sampler(uint32_t unit, uint32_t id);
   struct Unpack {
     uint32_t alignment = 4, row_length = 0, image_height = 0, skip_pixels = 0, skip_rows = 0, skip_images = 0;
@@ -1297,6 +1298,7 @@ class GlContext final : public shader::ITextureHost {
   // (hw_texture, or what it answered before for the same texture read the same way: Texture::hw_resolved)
   bool hw_plan_constants(ProgramObj& p);
   bool hw_texture_kept(const TgsiSampler& sampler_info, uint32_t unit, uint32_t* handle, AccelSampler* sampler, float params[16], const char** why);
+  bool hw_texel_buffer(const TgsiSampler& sampler_info, uint32_t unit, AccelTexelBuffer* out, AccelSampler* sampler, float params[16], const char** why);
   bool hw_textures_followed_ = false;      // (set_texture_changes_followed)
   bool hw_texture_unkept_ = false;         // (hw_texture's answer is a texture of hw_textures_, which another lookup there may replace: not kept)
   void hw_forget_texture(uint32_t name);

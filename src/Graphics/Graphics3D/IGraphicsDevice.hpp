@@ -975,6 +975,9 @@ struct ShaderModuleDesc {
   // The text is the GL translator's (src/WebGl/TgsiTranslator.cpp): its images are GL's rows bottom first, so TGSI's DDY runs up them, and a flat varying takes the
   // primitive's last vertex (GL's provoking vertex). The Direct3D layer's texts run down and take the first. virgl's GL host does both by itself; a Vulkan device must be told.
   bool tgsi_gl = false;
+  // A module whose texture units are known from its DXBC declarations: bit u of texture_unit_mask is a unit read as a texture (not a texel buffer).
+  uint32_t texture_unit_mask = 0;
+  bool texture_unit_mask_known = false;
   // A fragment shader whose accesses to storage buffers and images are rasterizer ordered (kFeature3RasterizerOrderedViews; a device without it refuses the module).
   bool rasterizer_ordered = false;
   TgsiBindings tgsi_bindings;   // (the storage the text names, and where the device binds it)

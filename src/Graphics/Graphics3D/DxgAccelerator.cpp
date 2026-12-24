@@ -2,6 +2,7 @@
 #include <cstring>
 #include "Graphics/Graphics3D/DxgAccelerator.hpp"
 #include "Graphics/Graphics3D/Mipmaps.hpp"
+#include "Graphics/Graphics3D/TexelBuffer.hpp"
 #include "Graphics/WidePixels.hpp"
 #include "Kernel/Dxgkrnl/CommandStream.hpp"
 #include "Utility/ByteBuffer.hpp"
@@ -595,7 +596,9 @@ bool DxgAccelerator::migrate_binding(const Binding& old, const Binding& now, con
     Buffer* b = bp.get();
     if (!b || b->pid != old.pid || b->device != old.device) continue;
     dxgk::AllocationDesc d;
-    d.flags = ((b->flags & 1) ? dxgk::kAllocVertexBuffer : 0) | ((b->flags & 2) ? dxgk::kAllocIndexBuffer : 0);
+    d.flags = ((b->flags & 1) ? dxgk::kAllocVertexBuffer : 0) | ((b->flags & 2) ? dxgk::kAllocIndexBuffer : 0) |
+              ((b->flags & webgl::kAccelBufferStreamOutput) ? dxgk::kAllocStreamOutput : 0) |
+              ((b->flags & webgl::kAccelBufferTexelBuffer) ? static_cast<uint32_t>(dxgk::kAllocUnorderedAccess) : 0);
     d.size = b->size;
     const dxgk::Handle made = migrate_alloc(old.pid, b->alloc, d);
     if (!made) return false;
@@ -816,6 +819,7 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   l.multisample_textures = l.multisample && (caps.features3 & graphics::kFeature3MultisampleLoads) != 0;
   l.multisample_arrays = l.multisample_textures && (caps.features3 & graphics::kFeature3MultisampleArrays) != 0;
   l.multisample_depth_textures = l.multisample && (caps.features3 & graphics::kFeature3MultisampleDepthLoads) != 0;
+  l.texel_buffers = l.resident_buffers && (f & graphics::kFeatureCompute) != 0 && (f2 & graphics::kFeature2TexelBuffers) != 0 && (f2 & graphics::kFeature2StorageImagesInDraws) != 0;
   l.vertex_buffers = caps.max_vertex_buffers < webgl::kAccelMaxStreamBuffers ? caps.max_vertex_buffers : webgl::kAccelMaxStreamBuffers;
   if (l.vertex_buffers == 0) l.vertex_buffers = 1;
   return l;
@@ -855,12 +859,14 @@ uint32_t DxgAccelerator::add_buffer(UniquePointer<Buffer>&& b) {
 }
 
 uint32_t DxgAccelerator::create_buffer(uint64_t size, uint32_t flags) {
-  if (!ok_ || !size || !(flags & (3u | webgl::kAccelBufferStreamOutput)) || (flags & ~15u)) return 0;
+  if (!ok_ || !size || !(flags & (3u | webgl::kAccelBufferStreamOutput | webgl::kAccelBufferTexelBuffer)) || (flags & ~31u)) return 0;
   if ((flags & webgl::kAccelBufferStreamOutput) && !limits_.stream_output) return 0;
+  if ((flags & webgl::kAccelBufferTexelBuffer) && !limits_.texel_buffers) return 0;
   kernel::ScopedRecursiveMutex guard(lock_);
   dxgk::AllocationDesc desc;
   desc.flags = ((flags & 1) ? dxgk::kAllocVertexBuffer : 0) | ((flags & 2) ? dxgk::kAllocIndexBuffer : 0) |
-               ((flags & webgl::kAccelBufferStreamOutput) ? static_cast<uint32_t>(dxgk::kAllocStreamOutput) : 0);
+               ((flags & webgl::kAccelBufferStreamOutput) ? static_cast<uint32_t>(dxgk::kAllocStreamOutput) : 0) |
+               ((flags & webgl::kAccelBufferTexelBuffer) ? static_cast<uint32_t>(dxgk::kAllocUnorderedAccess) : 0);
   desc.size = (size + 15) & ~uint64_t{15};
   const dxgk::Handle alloc = create_allocation(desc);
   if (!alloc) return 0;
@@ -2515,7 +2521,22 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
   if (!draw_checks(*p, state, vertices, vertex_count, constants)) return failed("a draw the device has not");
   if (state.texture_count != p->textures) return failed("a texture count the program has not");
   Texture* textures[webgl::kAccelMaxTextures] = {};
+  webgl::AccelTexelBuffer texel[webgl::kAccelMaxTextures] = {};
+  graphics::TexelFormat texel_format[webgl::kAccelMaxTextures] = {};
   for (uint32_t i = 0; i < p->textures; ++i) {
+    if ((state.texture_buffer_mask >> i) & 1) {
+      const webgl::AccelTexelBuffer& tb = state.texel_buffers[i];
+      const graphics::TexelFormat format = static_cast<graphics::TexelFormat>(tb.format);
+      Buffer* buf = buffer_at(tb.buffer);
+      const uint32_t bytes = graphics::texel_bytes(format);
+      if (!limits_.texel_buffers || !buf || !owned(buf->pid, buf->device) || !(buf->flags & webgl::kAccelBufferTexelBuffer)) return failed("a texel buffer that is not there");
+      if (!graphics::texel_format_valid(format) || !bytes || !tb.elements || tb.offset % bytes || tb.offset > buf->size ||
+          uint64_t{tb.elements} > (buf->size - tb.offset) / bytes)
+        return failed("a texel buffer range the device cannot take");
+      texel[i] = tb;
+      texel_format[i] = format;
+      continue;
+    }
     Texture* tx = texture_at(state.textures[i]);
     if (!tx || !owned(tx->pid, tx->device) || (is_depth_format(tx->format) && !limits_.sampled_depth)) return failed("a texture that is not there");
     if (tx->samples > 1 && (!limits_.multisample_textures || (is_depth_format(tx->format) && !limits_.multisample_depth_textures))) return failed("a multisampled texture the device cannot read");
@@ -2650,6 +2671,14 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
   }
   if (constants.size()) w.push_constants(constants);
   for (uint32_t i = 0; i < p->textures; ++i) {
+    if ((state.texture_buffer_mask >> i) & 1) {
+      Buffer* buf = buffer_at(texel[i].buffer);
+      const uint32_t ti = stream_allocs_.add(buf->alloc);
+      if (ti == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+      const uint32_t bytes = graphics::texel_bytes(texel_format[i]);
+      w.bind_texel_buffer(graphics::kTexelBufferSlotBase + i, ti, static_cast<uint32_t>(texel[i].offset / bytes), texel[i].elements, texel_format[i]);
+      continue;
+    }
     const webgl::AccelSampler& as = state.samplers[i];
     graphics::SamplerDesc sampler;
     sampler.filter = as.linear ? graphics::Filter::Linear : graphics::Filter::Nearest;

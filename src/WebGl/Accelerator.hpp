@@ -112,6 +112,8 @@ struct AccelLimits {
   // arrays of them, depth images). Draws into them use AccelState::multisample and their samples resolve to single-sample images (resolve_image).
   uint32_t multisample = 0;
   bool multisample_textures = false, multisample_arrays = false, multisample_depth_textures = false;
+  // Sampler buffer textures (AccelState::texture_buffer_mask / texel_buffers): buffers created with kAccelBufferTexelBuffer.
+  bool texel_buffers = false;
 };
 
 constexpr uint32_t kAccelMaxStreamBuffers = 8;
@@ -176,8 +178,15 @@ struct AccelAttachments {
 // device's: graphics::GeometryPrimitive, GeometryTopology, TessDomain, TessPartitioning and TessOutput (IGraphicsDevice.hpp).
 constexpr uint32_t kAccelMaxStreamOutputBuffers = 4;
 constexpr uint32_t kAccelMaxStreamOutputEntries = 16;
-// Flags of create_buffer: bit 0 vertex, bit 1 index, bit 3 stream output (graphics::kAllocStreamOutput).
+// Flags of create_buffer: bit 0 vertex, bit 1 index, bit 3 stream output (graphics::kAllocStreamOutput), bit 4 texel buffer (read by a samplerBuffer).
 constexpr uint32_t kAccelBufferStreamOutput = 8;
+constexpr uint32_t kAccelBufferTexelBuffer = 16;
+// A buffer sampled as a texel buffer: `buffer` (a kAccelBufferTexelBuffer handle) from byte `offset`, `elements` texels of `format` (graphics::TexelFormat).
+struct AccelTexelBuffer {
+  uint32_t buffer = 0;
+  uint64_t offset = 0;
+  uint32_t elements = 0, format = 0;
+};
 // What one stream output entry writes: output 0 is the position (Device StreamOutputEntry), else varyings[output - 1] of the pipeline's last pre-raster stage.
 struct AccelStreamOutputEntry {
   uint8_t stream = 0, buffer = 0, output = 0, start_component = 0, component_count = 0;
@@ -235,6 +244,9 @@ struct AccelState {
   uint32_t texture_count = 0;
   uint32_t textures[kAccelMaxTextures] = {};
   AccelSampler samplers[kAccelMaxTextures] = {};
+  // AccelLimits::texel_buffers: bit k of texture_buffer_mask is a unit read as a buffer texture, with its AccelTexelBuffer in texel_buffers[k].
+  uint32_t texture_buffer_mask = 0;
+  AccelTexelBuffer texel_buffers[kAccelMaxTextures] = {};
   // AccelLimits::instancing: the instances of the draw (each runs the vertices again), and the attributes (bit i: IN[i]) that step per instance instead - those take
   // their values from the vertex data after the per-vertex ones: instances x the per-instance attributes, float4 each, in IN[] order.
   uint32_t instances = 1;

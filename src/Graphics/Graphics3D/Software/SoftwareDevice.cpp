@@ -3673,8 +3673,20 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
         const GraphicsPipelineDesc& pd = s.pipeline->desc();
         if (pd.stencil.enable && (!s.depth || s.depth->stencil().empty())) return false;   // (a stencil test with no stencil plane to test)
         // Every texture the pipeline samples is bound, and none of them is the image being drawn into.
-        // (a unit may show other levels or layers of a target than those the pass draws into)
+        // (a unit may show other levels or layers of a target than those the pass draws into; units a DXBC shader declares only as texel buffers are not textures)
+        uint32_t texture_required = pd.texture_count >= 32 ? ~0u : (1u << pd.texture_count) - 1;
+        const IShaderModule* texture_stages[] = {pd.vertex_shader, pd.fragment_shader, pd.geometry_shader, pd.hull_shader, pd.domain_shader};
+        bool texture_mask_complete = true;
+        uint32_t texture_mask = 0;
+        for (const IShaderModule* module : texture_stages) {
+          if (!module) continue;
+          const ShaderModuleDesc& md = static_cast<const SoftwareShaderModule*>(module)->desc();
+          if (!md.texture_unit_mask_known) { texture_mask_complete = false; break; }
+          texture_mask |= md.texture_unit_mask & texture_required;
+        }
+        if (texture_mask_complete) texture_required = texture_mask;
         for (uint32_t unit = 0; unit < pd.texture_count; ++unit) {
+          if (!((texture_required >> unit) & 1)) continue;
           if (!s.textures.image(unit)) return false;
           for (uint32_t n = 0; n <= kMaxColorTargets; ++n) {
             const SoftwareImage* target = n == kMaxColorTargets ? s.depth : n == 0 ? s.color : s.extra_colors[n - 1];

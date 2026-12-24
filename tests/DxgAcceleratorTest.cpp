@@ -1704,6 +1704,118 @@ void test_multisample_framebuffer() {
   CHECK(a.live == 0);
 }
 
+// samplerBuffer draws and fragment gl_Layer / gl_ViewportIndex reads through DxgAccelerator and its adapter: the buffer becomes a typed buffer view on
+// the device (the software device checks the shader only wants texel buffers, not sampled textures), and the geometry stage's layer/viewport reach the
+// fragment shader. No draw may fall back to the CPU.
+void test_buffer_textures_and_fragment_layer() {
+  HostAllocator a;
+  {
+    FakeScreen screen(16, 16);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok());
+      if (!acc.ok()) return;       // (no adapter: nothing else to check)
+      CHECK(acc.limits().texel_buffers);
+      if (!acc.limits().texel_buffers) return;
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, true, 16, 16, attrs);
+        CHECK(gl.valid());
+        if (!gl.valid()) return;
+        gl.desktop.active = true;
+        const char* vs = "#version 150\nin vec2 pos; void main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n";
+        const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+        const auto bind_quad = [&](uint32_t p) {
+          gl.use_program(p);
+          const uint32_t vb = gl.create_buffer();
+          gl.bind_buffer(0x8892, vb);
+          gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(quad), sizeof quad), 0, 0x88E4);
+          const int32_t loc = gl.get_attrib_location(p, "pos");
+          CHECK(loc >= 0);
+          if (loc >= 0) {
+            gl.enable_vertex_attrib(static_cast<uint32_t>(loc), true);
+            gl.vertex_attrib_pointer(static_cast<uint32_t>(loc), 2, 0x1406, false, 8, 0, false);
+          }
+        };
+        const auto draw = [&]() { gl.draw_arrays(5, 0, 4, 1); };
+        const auto pixel = [&](int x, int y) {
+          uint8_t px[4] = {};
+          gl.read_pixels(x, y, 1, 1, 0x1908, 0x1401, ByteView(px, 4));
+          return (uint32_t(px[3]) << 24) | (uint32_t(px[0]) << 16) | (uint32_t(px[1]) << 8) | px[2];
+        };
+
+        const uint32_t pf = make_program(gl, vs, "#version 150\nuniform samplerBuffer b; out vec4 o;\n"
+                                                 "void main(){ if (textureSize(b) != 4) { o = vec4(1.0, 0.0, 1.0, 1.0); return; } o = texelFetch(b, int(gl_FragCoord.x / 4.0)); }\n");
+        CHECK(pf != 0);
+        bind_quad(pf);
+        const uint32_t buf = gl.create_buffer();
+        gl.bind_buffer(0x8C2A, buf);
+        float data[16] = {1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0.5f, 0.25f, 0, 1};
+        gl.buffer_data(0x8C2A, ConstByteView(reinterpret_cast<const uint8_t*>(data), sizeof data), 0, 0x88E4);
+        const uint32_t tex = gl.create_texture();
+        gl.bind_texture(0x8C2A, tex);
+        gl.tex_buffer(0x8814, buf);   // GL_RGBA32F
+        const uint32_t unit = 0;
+        gl.uniform(gl.get_uniform_location(pf, "b"), 'i', 1, 1, 1, &unit);
+        gl.active_texture(0x84C0);
+        gl.bind_texture(0x8C2A, tex);
+        gl.viewport(0, 0, 16, 16);
+        gl.clear_color(0, 0, 0, 1);
+        gl.clear(0x4000);
+        draw();
+        CHECK(pixel(2, 8) == 0xFFFF0000u && pixel(6, 8) == 0xFF00FF00u && pixel(10, 8) == 0xFF0000FFu && pixel(14, 8) == 0xFF804000u);
+        const float yellow[16] = {1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1};
+        gl.buffer_data(0x8C2A, ConstByteView(reinterpret_cast<const uint8_t*>(yellow), sizeof yellow), 0, 0x88E4);
+        gl.clear(0x4000);
+        draw();
+        CHECK(pixel(2, 8) == 0xFFFFFF00u);
+
+        const char* gs = "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 3) out;\n"
+                         "uniform int layer_value; uniform int viewport_value;\n"
+                         "void main(){ gl_Layer = layer_value; gl_ViewportIndex = viewport_value; for (int i = 0; i < 3; ++i) { gl_Position = gl_in[i].gl_Position; EmitVertex(); } EndPrimitive(); }\n";
+        const char* fs = "#version 150\nout vec4 o;\nvoid main(){ o = vec4(float(gl_Layer) / 4.0, float(gl_ViewportIndex) / 4.0, 1.0, 1.0); }\n";
+        const uint32_t v = gl.create_shader(0x8B31), g = gl.create_shader(0x8DD9), f = gl.create_shader(0x8B30), pl = gl.create_program();
+        gl.shader_source(v, vs);
+        gl.compile_shader(v);
+        gl.shader_source(g, gs);
+        gl.compile_shader(g);
+        gl.shader_source(f, fs);
+        gl.compile_shader(f);
+        gl.attach_shader(pl, v);
+        gl.attach_shader(pl, g);
+        gl.attach_shader(pl, f);
+        gl.link_program(pl);
+        double linked = 0;
+        gl.program_status(pl, 0x8B82, &linked);
+        if (!linked) printf("link: %.*s\n", static_cast<int>(gl.program_log(pl).size()), gl.program_log(pl).data());
+        CHECK(linked != 0);
+        if (!linked) { webgl::set_accelerator(nullptr); return; }
+        bind_quad(pl);
+        const uint32_t layer = 2, viewport = 1;
+        gl.uniform(gl.get_uniform_location(pl, "layer_value"), 'i', 1, 1, 1, &layer);
+        gl.uniform(gl.get_uniform_location(pl, "viewport_value"), 'i', 1, 1, 1, &viewport);
+        gl.clear(0x4000);
+        draw();
+        CHECK(pixel(8, 8) == 0xFF8040FFu);
+        CHECK(gl.get_error() == 0);
+        CHECK(gl.hardware_stats().gpu_draws == 3 && gl.hardware_stats().cpu_draws == 0);
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 // Phase 5 concurrency: two GL contexts bound to two transport dxgk devices use one DxgAccelerator from two threads; their resources and submissions stay apart.
 void test_bound_contexts_multithreaded() {
   HostAllocator a;
@@ -1793,6 +1905,7 @@ int main() {
   test_surface_fence_and_binding();
   test_presentation();
   test_multisample_framebuffer();
+  test_buffer_textures_and_fragment_layer();
   test_bound_contexts_multithreaded();
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);

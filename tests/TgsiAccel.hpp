@@ -29,6 +29,7 @@
 #include "WebGl/GpuDevice.hpp"
 #include "WebGl/Raster.hpp"
 #include "Graphics/Graphics3D/Software/Tessellator.hpp"
+#include "Graphics/Graphics3D/TexelBuffer.hpp"
 #include "Graphics/BlockCompression.hpp"
 #include "TgsiMachine.hpp"
 #include "WebGl/DxbcTranslator.hpp"
@@ -59,10 +60,12 @@ struct TgsiAccel : IAccelerator {
   // A texture or a device image (create_image: renderable unless mipmapped; a Depth image keeps its depth in `f`, one float per texel). Mipmapped images keep level 0 only.
   struct Tex { uint32_t w = 0, h = 0; std::vector<uint8_t> rgba; std::vector<float> f; bool floats = false; bool image = false, depth = false; uint32_t levels = 1; uint32_t layers = 0; AccelKind kind = AccelKind::Volume; std::vector<uint8_t> stencil; uint8_t blocks = 0; uint32_t samples = 1; };
   struct Tgt { uint32_t w = 0, h = 0; std::vector<uint8_t> rgba; std::vector<float> depth; std::vector<uint8_t> stencil; };
+  struct Buf { std::vector<uint8_t> bytes; uint32_t flags = 0; bool alive = false; };
   struct Surfaces;
   std::vector<Prog> progs;
   std::vector<Tex> texs;
   std::vector<Tgt> tgts;
+  std::vector<Buf> bufs;
   int draws = 0, refused = 0;
   struct Query { bool predicate = false, open = false; uint64_t samples = 0, result = 0; };
   std::vector<Query> queries;
@@ -101,6 +104,7 @@ struct TgsiAccel : IAccelerator {
     l.multisample_textures = multisample != 0;
     l.multisample_arrays = multisample != 0;
     l.multisample_depth_textures = multisample != 0;
+    l.texel_buffers = true;
     return l;
   }
   uint32_t images = 4;   // (0: a device without device images)
@@ -499,6 +503,34 @@ struct TgsiAccel : IAccelerator {
     memcpy(x.f.data(), v.data(), v.size());
     return true;
   }
+  uint32_t create_buffer(uint64_t size, uint32_t flags) override {
+    if (!size || !flags || size > 0xFFFFFFFFu) return 0;
+    Buf b;
+    b.bytes.assign(size, 0);
+    b.flags = flags;
+    b.alive = true;
+    bufs.push_back(std::move(b));
+    return static_cast<uint32_t>(bufs.size());
+  }
+  bool write_buffer(uint32_t handle, uint64_t offset, ConstByteView data) override {
+    if (!handle || handle > bufs.size() || !bufs[handle - 1].alive) return false;
+    Buf& b = bufs[handle - 1];
+    if (offset > b.bytes.size() || data.size() > b.bytes.size() - offset) return false;
+    if (data.size()) memcpy(b.bytes.data() + offset, data.data(), data.size());
+    return true;
+  }
+  bool read_buffer(uint32_t handle, uint64_t offset, ByteView data) override {
+    if (!handle || handle > bufs.size() || !bufs[handle - 1].alive) return false;
+    const Buf& b = bufs[handle - 1];
+    if (offset > b.bytes.size() || data.size() > b.bytes.size() - offset) return false;
+    if (data.size()) memcpy(data.data(), b.bytes.data() + offset, data.size());
+    return true;
+  }
+  void destroy_buffer(uint32_t handle) override {
+    if (!handle || handle > bufs.size()) return;
+    bufs[handle - 1].alive = false;
+    bufs[handle - 1].bytes.clear();
+  }
   uint32_t create_target(uint32_t w, uint32_t h) override {
     tgts.push_back(Tgt{w, h, std::vector<uint8_t>(uint64_t{w} * h * 4), std::vector<float>(uint64_t{w} * h, 1.0f), std::vector<uint8_t>(uint64_t{w} * h)});
     return static_cast<uint32_t>(tgts.size());
@@ -515,6 +547,48 @@ struct TgsiAccel : IAccelerator {
     return true;
   }
   static uint8_t to8(float v) { return !(v > 0) ? 0 : (v >= 1 ? 255 : static_cast<uint8_t>(v * 255.0f + 0.5f)); }
+  struct Storage final : graphics::IStorageImages {
+    const TgsiAccel* acc = nullptr;
+    const AccelState* st = nullptr;
+    bool view(uint32_t slot, const AccelTexelBuffer** out, const Buf** buf, graphics::TexelFormat* format, uint32_t* bytes) const {
+      if (!st || slot < graphics::kTexelBufferSlotBase) return false;
+      const uint32_t unit = slot - graphics::kTexelBufferSlotBase;
+      if (unit >= kAccelMaxTextures || !((st->texture_buffer_mask >> unit) & 1)) return false;
+      const AccelTexelBuffer& tb = st->texel_buffers[unit];
+      if (!tb.buffer || tb.buffer > acc->bufs.size() || !acc->bufs[tb.buffer - 1].alive) return false;
+      const graphics::TexelFormat f = static_cast<graphics::TexelFormat>(tb.format);
+      const uint32_t n = graphics::texel_bytes(f);
+      if (!graphics::texel_format_valid(f) || !n) return false;
+      if (out) *out = &tb;
+      if (buf) *buf = &acc->bufs[tb.buffer - 1];
+      if (format) *format = f;
+      if (bytes) *bytes = n;
+      return true;
+    }
+    bool size(uint32_t slot, uint32_t* width, uint32_t* height, uint32_t* layers) const override {
+      const AccelTexelBuffer* tb = nullptr;
+      if (!view(slot, &tb, nullptr, nullptr, nullptr)) return false;
+      if (width) *width = tb->elements;
+      if (height) *height = 1;
+      if (layers) *layers = 1;
+      return true;
+    }
+    graphics::Vec4 load(uint32_t slot, uint32_t x, uint32_t, uint32_t) const override {
+      const AccelTexelBuffer* tb = nullptr;
+      const Buf* b = nullptr;
+      graphics::TexelFormat f = graphics::TexelFormat::Undefined;
+      uint32_t bytes = 0;
+      if (!view(slot, &tb, &b, &f, &bytes) || x >= tb->elements) return {0, 0, 0, 0};
+      const uint64_t at = tb->offset + uint64_t{x} * bytes;
+      if (at > b->bytes.size() || bytes > b->bytes.size() - at) return {0, 0, 0, 0};
+      return graphics::decode_texel(f, ConstByteView(b->bytes.data() + at, bytes));
+    }
+    void store(uint32_t, uint32_t, uint32_t, uint32_t, graphics::Vec4) const override {}
+    bool atomic(uint32_t, uint32_t, uint32_t, uint32_t, graphics::ImageAtomic, uint32_t, uint32_t, uint32_t* old) const override {
+      if (old) *old = 0;
+      return false;
+    }
+  };
   struct Sampling final : graphics::ITextureSet {
     const TgsiAccel* acc = nullptr;
     const AccelState* st = nullptr;
@@ -554,6 +628,14 @@ struct TgsiAccel : IAccelerator {
       return r;
     }
     bool size(uint32_t unit, uint32_t level, uint32_t* width, uint32_t* height, uint32_t* levels) const override {
+      if (st && unit < kAccelMaxTextures && ((st->texture_buffer_mask >> unit) & 1)) {
+        if (level != 0) return false;
+        const AccelTexelBuffer& tb = st->texel_buffers[unit];
+        if (width) *width = tb.elements;
+        if (height) *height = 1;
+        if (levels) *levels = 1;
+        return true;
+      }
       const Tex& t = acc->texs.at(st->textures[unit] - 1);
       if (level >= t.levels) return false;
       *width = t.w / (t.samples > 1 ? 2u : 1u);
@@ -578,6 +660,17 @@ struct TgsiAccel : IAccelerator {
     }
     // (TXF: a texel of level 0 - the one level kept here -; outside it, or another level, transparent black)
     graphics::Vec4 fetch(uint32_t unit, int32_t x, int32_t y, uint32_t level) const override {
+      if (st && unit < kAccelMaxTextures && ((st->texture_buffer_mask >> unit) & 1)) {
+        const AccelTexelBuffer& tb = st->texel_buffers[unit];
+        if (y != 0 || level != 0 || x < 0 || static_cast<uint32_t>(x) >= tb.elements) return {0, 0, 0, 0};
+        if (!tb.buffer || tb.buffer > acc->bufs.size() || !acc->bufs[tb.buffer - 1].alive) return {0, 0, 0, 0};
+        const graphics::TexelFormat f = static_cast<graphics::TexelFormat>(tb.format);
+        const uint32_t bytes = graphics::texel_bytes(f);
+        const Buf& b = acc->bufs[tb.buffer - 1];
+        const uint64_t at = tb.offset + static_cast<uint64_t>(x) * bytes;
+        if (!graphics::texel_format_valid(f) || !bytes || at > b.bytes.size() || bytes > b.bytes.size() - at) return {0, 0, 0, 0};
+        return graphics::decode_texel(f, ConstByteView(b.bytes.data() + at, bytes));
+      }
       const Tex& t = acc->texs.at(st->textures[unit] - 1);
       if (level != 0 || x < 0 || y < 0 || x >= static_cast<int32_t>(t.w) || y >= static_cast<int32_t>(t.h)) return {0, 0, 0, 0};
       float r[4];
@@ -630,6 +723,7 @@ struct TgsiAccel : IAccelerator {
     uint32_t primitive_id = 0;
     Sampling sampling;
     bool ok = true;
+    Storage storage;
     float dxbc_colors[8][4] = {};
     float dxbc_depth = 0.0f;
     struct QuadUser { Pixels* self; const gpu::Fragment* f; uint32_t own; };
@@ -663,6 +757,9 @@ struct TgsiAccel : IAccelerator {
         context.quad_corner = user.own;
       }
       graphics::Vec4 color[graphics::kMaxColorTargets] = {};
+      storage.acc = this->acc;
+      storage.st = st;
+      context.images = &storage;
       context.depth_out = &dxbc_depth;
       if (!p->fsProgram->run_fragment_ex(varyings, context, reinterpret_cast<const uint8_t*>(constants), &sampling, color)) return false;   // (discarded, or out of memory)
       for (uint32_t c = 0; c < graphics::kMaxColorTargets; ++c) {

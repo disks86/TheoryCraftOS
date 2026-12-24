@@ -321,7 +321,8 @@ class Converter {
         ResourceDecl r;
         r.unit = d.first;
         r.ret = d.return_type == ReturnType::Uint ? 4 : d.return_type == ReturnType::Sint ? 3 : 5;
-        if (d.target == Target::T3D) r.dim = 5;
+        if (d.target == Target::Buffer) r.dim = 1;
+        else if (d.target == Target::T3D) r.dim = 5;
         else if (d.target == Target::Cube || d.target == Target::ShadowCube) r.dim = 6;
         else if (d.target == Target::T2DArray || d.target == Target::Shadow2DArray) r.dim = 8;
         else if (d.target == Target::T1D || d.target == Target::T2D || d.target == Target::Shadow1D || d.target == Target::Shadow2D || d.target == Target::None) r.dim = 3;
@@ -442,7 +443,7 @@ class Converter {
         if (!found) {
           ResourceDecl r;
           r.unit = unit;
-          r.dim = ins.target == Target::T3D ? 5 : (ins.target == Target::Cube ? 6 : (ins.target == Target::T2DArray ? 8 : 3));
+          r.dim = ins.target == Target::Buffer ? 1 : ins.target == Target::T3D ? 5 : (ins.target == Target::Cube ? 6 : (ins.target == Target::T2DArray ? 8 : 3));
           if (!resources_.push_back(r)) return fail("out of memory");
         }
       }

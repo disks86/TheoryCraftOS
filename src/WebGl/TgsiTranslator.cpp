@@ -703,6 +703,7 @@ class Gen {
   int32_t position_in = -1, face_in = -1;   // a fragment shader's gl_FragCoord / gl_FrontFacing inputs
   int32_t point_coord_in = -1, prim_id_in = -1;   // a fragment shader's gl_PointCoord / gl_PrimitiveID inputs
   uint32_t point_size_out = 0xFFFFFFFFu;     // a stage's gl_PointSize output register (after the varyings and clip distances)
+  uint32_t layer_out = 0xFFFFFFFFu, viewport_out = 0xFFFFFFFFu;   // a geometry stage's gl_Layer / gl_ViewportIndex output registers
   int32_t primitive_in = -1;                 // a geometry shader's gl_PrimitiveIDIn input
   bool clip_out = false;                     // the stage writes CLIPDIST[0], CLIPDIST[1] after its varyings
   bool depth_out = false;                    // a fragment shader writes gl_FragDepth (OUT[color_outs], POSITION: its z)
@@ -1367,8 +1368,24 @@ bool Gen::global_val(uint64_t gi, Val* out) {
     case GlobalKind::Out:
     case GlobalKind::Private: {
       if (g.kind == GlobalKind::Builtin && fs_ && (g.builtin == kBvFragCoord || g.builtin == kBvFrontFacing || g.builtin == kBvPointCoord)) return frag_input(g.builtin, out);
-      if (fs_ && g.kind == GlobalKind::Private && g.is_read_only && (g.name.view().equals("gl_Layer") || g.name.view().equals("gl_ViewportIndex")))
-        return fail(g.name.view().equals("gl_Layer") ? "gl_Layer in a fragment shader" : "gl_ViewportIndex in a fragment shader");
+      if (fs_ && g.kind == GlobalKind::Private && g.is_read_only && (g.name.view().equals("gl_Layer") || g.name.view().equals("gl_ViewportIndex"))) {
+        // The geometry stage's gl_Layer / gl_ViewportIndex, a flat varying the fragment stage reads as an integer.
+        const IoLink* ll = in_ ? in_->by_in(static_cast<int32_t>(gi)) : nullptr;
+        *out = Val();
+        out->rows = 1;
+        out->cols = 1;
+        out->kind = 0;
+        out->num = kNumInt;
+        if (!ll) {
+          Oper z;
+          if (!int_scalar_imm(0, &z)) return false;
+          out->c[0] = z;
+          return true;
+        }
+        const Spot sp = spot_of(*ll, 0);
+        out->c[0] = at_channel('I', static_cast<uint16_t>(sp.reg), sp.chan, 1);
+        return true;
+      }
       if (fs_ && g.kind == GlobalKind::Private && g.is_read_only && g.name.view().equals("gl_PrimitiveID")) {
         if (prim_id_in < 0) {
           uint32_t n = 0;
@@ -1409,7 +1426,6 @@ bool Gen::global_val(uint64_t gi, Val* out) {
       if (stage_ == kStControl && g.kind == GlobalKind::Out && g.per_vertex) [[unlikely]] return fail("a control stage output of another invocation, or all of them");
       if (stage_ == kStControl && g.kind == GlobalKind::Out && g.patch) return patch_read(gi, out);
       if (entry_ < 0 && g.kind == GlobalKind::Private && g.is_read_only && (gi >= stage_vars_.count() || !stage_vars_[gi].ready)) [[unlikely]] return fail("a system value the device does not give");
-      if (g.kind == GlobalKind::Out && g.name.view().equals("gl_ViewportIndex")) [[unlikely]] return fail("gl_ViewportIndex");
       Var v;
       if (!global_var(gi, &v)) return false;
       val_of(v, out);
@@ -3268,7 +3284,7 @@ bool Gen::tex_call(const Node& n, Val* out) {
       return fail("a texture the device cannot take");
   } else if (!eval(sampler_id, &sv) || sv.kind != 5 || sv.ival < 0 || (sv.stexel != Base::Float && sv.stexel != Base::Int && sv.stexel != Base::Uint) ||
              (sv.sdim != kDim2D && sv.sdim != kDim1D && sv.sdim != kDimRect && sv.sdim != kDim3D && sv.sdim != kDimCube && sv.sdim != kDim2DArray &&
-              sv.sdim != kDimMultisampled && sv.sdim != kDimMultisampledArray)) [[unlikely]] {
+              sv.sdim != kDimMultisampled && sv.sdim != kDimMultisampledArray && sv.sdim != kDimBuffer)) [[unlikely]] {
     return fail("a sampler the device cannot take");
   }
   const Base texel = wgsl ? Base::Float : sv.stexel;
@@ -3278,6 +3294,8 @@ bool Gen::tex_call(const Node& n, Val* out) {
   // (a 3D, cube or array texture: three coordinates, no comparison, no size row)
   const bool volume = dim == kDim3D || dim == kDimCube || dim == kDim2DArray || dim == kDimMultisampledArray;
   const bool multisampled = dim == kDimMultisampled || dim == kDimMultisampledArray;
+  const bool buffer = dim == kDimBuffer;
+  if (buffer && (shadow || legacy || (!fetch && !size_query))) [[unlikely]] return fail("a sampler buffer lookup the device cannot take");
   // (but a comparison with a 2D array of depths - sampler2DArrayShadow, the shadow maps of a cascade -: s, t, the layer, then the reference)
   const bool shadow_array = shadow && dim == kDim2DArray && !legacy && !size_query;
   if (volume && (shadow || size_query || legacy) && !shadow_array) [[unlikely]] return fail("a lookup of a 3D, cube or array texture the device cannot take");
@@ -3310,7 +3328,7 @@ bool Gen::tex_call(const Node& n, Val* out) {
     if (!p.samplers.push_back(ts)) [[unlikely]] return fail("out of memory");
   }
   if (fetch) p.samplers[index].fetch = true;
-  if ((shadow || dim == kDimRect || size_query) && p.samplers[index].params < 0) {      // (its rows: see TgsiSampler; a sampler first used another way gets them now)
+  if ((shadow || dim == kDimRect || dim == kDimBuffer || size_query) && p.samplers[index].params < 0) {      // (its rows: see TgsiSampler; a sampler first used another way gets them now)
     if (p.const_rows + 4 > sh_.limits.const_rows) [[unlikely]] return fail("too many uniforms");
     p.samplers[index].params = static_cast<int32_t>(p.const_rows);
     for (uint32_t r = 0; r < 4; ++r)
@@ -3319,8 +3337,8 @@ bool Gen::tex_call(const Node& n, Val* out) {
   }
   if (index + 1 > samplers_used) samplers_used = index + 1;      // (the stage declares SAMP[0 .. samplers_used - 1])
   const TgsiSampler ts = p.samplers[index];
-  if (size_query) {      // ivec2(w, h) (int for 1D), from the size row (the device's floats, as raw integer bits)
-    const uint32_t rows = dim == kDim1D ? 1 : 2;
+  if (size_query) {      // ivec2(w, h) (int for 1D; a buffer's element count), from the size row (the device's floats, as raw integer bits)
+    const uint32_t rows = dim == kDim1D || dim == kDimBuffer ? 1 : 2;
     if (!new_val(rows, 1, out)) return false;
     out->num = kNumInt;
     const Oper src = filled('C', static_cast<uint16_t>(ts.params + 1), rows);
@@ -3336,7 +3354,7 @@ bool Gen::tex_call(const Node& n, Val* out) {
       if (!to_float(coord)) return false;
     }
     if (coord.kind || coord.cols != 1) [[unlikely]] return fail("a texture coordinate the device cannot take");
-    const uint32_t want = dim == kDim1D ? 1u : (volume ? 3u : 2u);
+    const uint32_t want = dim == kDim1D || dim == kDimBuffer ? 1u : (volume ? 3u : 2u);
     if (coord.rows != want) [[unlikely]] return fail("a texture coordinate the device cannot take");
     Val icoord = coord;
     if (icoord.num != kNumInt && icoord.num != kNumUint) {
@@ -3368,7 +3386,7 @@ bool Gen::tex_call(const Node& n, Val* out) {
     if (!new_temp(&at) || !int_scalar_imm(0, &zero)) return false;
     const Oper cx = component(icoord.c[0], 0);
     inst("MOV", at, "x", &cx);
-    if (dim == kDim1D) {
+    if (dim == kDim1D || dim == kDimBuffer) {
       inst("MOV", at, "y", &zero);
     } else {
       const Oper cy = component(icoord.c[0], 1);
@@ -3393,7 +3411,7 @@ bool Gen::tex_call(const Node& n, Val* out) {
     body.append_uint(index);
     body.append("], ");
     body.append(multisampled ? (dim == kDimMultisampledArray ? "2D_ARRAY_MSAA" : "2D_MSAA")
-                            : dim == kDim3D ? "3D" : dim == kDim2DArray ? "2D_ARRAY" : "2D");
+                            : dim == kDimBuffer ? "BUFFER" : dim == kDim3D ? "3D" : dim == kDim2DArray ? "2D_ARRAY" : "2D");
     end_inst();
     return true;
   }
@@ -5344,6 +5362,22 @@ bool Gen::write_vertex_outputs() {
     point_size_out = reg;
     out_mov(reg, "x", component(filled('T', v.temp[0], 1), 0));
   }
+  // gl_Layer / gl_ViewportIndex (geometry stage outputs): LAYER and VIEWPORT_INDEX after the point size.
+  uint32_t next = 1 + out_->registers + (last_ && sh_.stages.clip ? 2 : 0) + (point_size_out != 0xFFFFFFFFu ? 1u : 0u);
+  for (uint64_t k = m_.globals.count(); k > 0; --k) {
+    const Global& g = *m_.globals[k - 1];
+    if (g.kind != GlobalKind::Out || !g.referenced) continue;
+    const bool layer = g.name.view().equals("gl_Layer");
+    const bool viewport = g.name.view().equals("gl_ViewportIndex");
+    if (!layer && !viewport) continue;
+    Var v;
+    if (!global_var(k - 1, &v) || v.count || v.is_struct) [[unlikely]] return fail(layer ? "a layer output the device cannot take" : "a viewport index output the device cannot take");
+    if (next >= 32) [[unlikely]] return fail("too many outputs");
+    const uint32_t reg = next++;
+    if (layer) layer_out = reg;
+    else viewport_out = reg;
+    out_mov(reg, "x", component(filled('T', v.temp[0], 1), 0));
+  }
   return true;
 }
 
@@ -5628,6 +5662,8 @@ void stage_header(String& out, const Gen& g, const Shared& sh) {
   if (g.clip_out)
     for (uint32_t i = 0; i < 2; ++i) put_decl(out, "OUT", false, 1 + out_regs + i, "CLIPDIST", static_cast<int32_t>(i));
   if (g.point_size_out != 0xFFFFFFFFu) put_decl(out, "OUT", false, g.point_size_out, "PSIZE");
+  if (g.layer_out != 0xFFFFFFFFu) put_decl(out, "OUT", false, g.layer_out, "LAYER");
+  if (g.viewport_out != 0xFFFFFFFFu) put_decl(out, "OUT", false, g.viewport_out, "VIEWPORT_INDEX");
   if (control && ob) {
     for (uint32_t i = 0; i < ob->patch_registers; ++i) put_decl(out, "OUT", false, 1 + out_regs + i, "PATCH", static_cast<int32_t>(i));
     put_decl(out, "OUT", false, 1 + out_regs + ob->patch_registers, "TESSOUTER");
@@ -5709,6 +5745,8 @@ bool assemble(String& out, const Gen& g, const Shared& sh, uint32_t attributes, 
     if (g.clip_out)
       for (uint32_t i = 0; i < 2; ++i) put_decl(out, "OUT", false, 1 + varyings + i, "CLIPDIST", static_cast<int32_t>(i));
     if (g.point_size_out != 0xFFFFFFFFu) put_decl(out, "OUT", false, g.point_size_out, "PSIZE");
+    if (g.layer_out != 0xFFFFFFFFu) put_decl(out, "OUT", false, g.layer_out, "LAYER");
+    if (g.viewport_out != 0xFFFFFFFFu) put_decl(out, "OUT", false, g.viewport_out, "VIEWPORT_INDEX");
   }
   for (uint32_t i = 0; i < g.nsv; ++i) {
     out.append("DCL SV[");
@@ -5728,7 +5766,7 @@ bool assemble(String& out, const Gen& g, const Shared& sh, uint32_t attributes, 
     const shader::Base texel = i < sh.out->samplers.count() ? sh.out->samplers[i].texel : Base::Float;
     const char* const type = texel == Base::Int ? "SINT" : texel == Base::Uint ? "UINT" : "FLOAT";
     // (a multisampled texture is a 2D_MSAA texture, or a 2D_ARRAY_MSAA one, on the device)
-    out.append(dim == kDim3D ? "], 3D, " : dim == kDimCube ? "], CUBE, " : dim == kDim2DArray ? "], 2D_ARRAY, "
+    out.append(dim == kDimBuffer ? "], BUFFER, " : dim == kDim3D ? "], 3D, " : dim == kDimCube ? "], CUBE, " : dim == kDim2DArray ? "], 2D_ARRAY, "
                  : dim == kDimMultisampled ? "], 2D_MSAA, " : dim == kDimMultisampledArray ? "], 2D_ARRAY_MSAA, " : "], 2D, ");
     out.append(type);
     out.push_back('\n');
@@ -5855,7 +5893,10 @@ bool final_boundary(Shared& sh, const Module& last, const Module& fs, Boundary& 
     }
     for (uint64_t gi = 0; gi < fs.globals.count(); ++gi) {
       const Global& c = *fs.globals[gi];
-      if (c.kind == GlobalKind::In && c.builtin == kBvNone && c.slot == link.fs_slot) l.in_gi = static_cast<int32_t>(gi);
+      if (((c.kind == GlobalKind::In && c.builtin == kBvNone) ||
+           (c.kind == GlobalKind::Private && c.is_read_only && (c.name.view().equals("gl_Layer") || c.name.view().equals("gl_ViewportIndex")))) &&
+          c.slot == link.fs_slot)
+        l.in_gi = static_cast<int32_t>(gi);
     }
     if (l.out_gi < 0) [[unlikely]] return refuse(sh, "a varying the vertex shader does not declare");
     const Global& g = *last.globals[static_cast<uint64_t>(l.out_gi)];

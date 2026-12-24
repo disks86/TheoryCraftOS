@@ -491,6 +491,18 @@ uint32_t* GlContext::bound_texture_slot(uint32_t target) {
   return nullptr;
 }
 
+void GlContext::tex_buffer(uint32_t internal_format, uint32_t buffer) {
+  if (buffer_texel_bytes(internal_format) == 0) { set_error(INVALID_ENUM); return; }
+  Texture* t = texture_at(units_[active_unit_].buffer);
+  if (!t) { set_error(INVALID_OPERATION); return; }
+  Buffer* b = buffer_at(buffer);
+  if (buffer && !b) { set_error(INVALID_OPERATION); return; }
+  t->buffer = b ? buffer : 0;
+  t->buffer_format = b ? internal_format : 0;
+  t->buffer_offset = 0;
+  t->buffer_size = b ? b->data.size() : 0;
+}
+
 Texture* GlContext::bound_texture_for(uint32_t target, uint32_t* face, bool pixels) {
   uint32_t* slot = bound_texture_slot(target);
   if (!slot) { set_error(INVALID_ENUM); return nullptr; }

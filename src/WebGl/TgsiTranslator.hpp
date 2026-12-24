@@ -100,7 +100,7 @@ struct TgsiSampler {
   uint32_t slot;
   uint32_t sampler_slot;
   bool wgsl;
-  uint8_t dim = 0;       // shader::kDim2D, kDim1D or kDimRect
+  uint8_t dim = 0;       // shader::kDim2D, kDim1D, kDimRect ... or kDimBuffer (a samplerBuffer: SVIEW[i], BUFFER)
   // A depth comparison (a shadow sampler): the device texture is a float one with the texture's depth in R, read with nearest filtering. The comparison is the
   // shader's, by the four CONST rows from `params` (TgsiConstant stage kTgsiSamplerParams): (weight of reference < depth, of ==, of >, 1 for linear filtering - four
   // taps then), (w, h, 1 / w, 1 / h), and the vec4 that shadow1D / shadow2D give, r * row 2 + row 3 (GL_DEPTH_TEXTURE_MODE).
@@ -204,8 +204,9 @@ bool translate_to_tgsi(allocators::IAllocator& a, const shader::Module& vs, cons
 // vertex) and PATCH (per patch) registers, the positions as POSITION and the tessellation levels as TESSOUTER / TESSINNER; the clip space conversion is the last
 // stage's. In the geometry stage EmitVertex() writes the outputs and EMITs, EndPrimitive() is ENDPRIM. A control stage's invocation writes its own control
 // point's outputs at the end (an output of another invocation must not be read: such a shader is refused, as are reads of the patch outputs), and its patch outputs
-// when it has written them. Not taken: gl_Layer / gl_ViewportIndex, the built-in inputs and outputs other than gl_Position, arrays of
-// arrays per vertex, and anything the vertex and fragment translation refuses.
+// when it has written them. A geometry stage's gl_Layer / gl_ViewportIndex outputs are LAYER / VIEWPORT_INDEX outputs, and a fragment stage
+// reads its linked gl_Layer / gl_ViewportIndex as a flat vary. Not taken: the built-in inputs and outputs other than gl_Position, gl_Layer
+// and gl_ViewportIndex, arrays of arrays per vertex, and anything the vertex and fragment translation refuses.
 bool translate_program_to_tgsi(allocators::IAllocator& a, const shader::Module& vs, const shader::Module& fs, const TgsiStages& stages, ArrayView<const TgsiLink> links,
                                TgsiProgram* out, const char** why = nullptr, const TgsiLimits& limits = TgsiLimits());
 

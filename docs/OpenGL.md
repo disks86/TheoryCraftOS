@@ -237,8 +237,9 @@ accumulation images are named allocations of the surface's accelerator target (`
   `i * inner + j` is decomposed again for a control stage's own point (`x[gl_InvocationID][j]`, `j` a variable too). `gl_in[].X` of any other built-in or
   compatibility varying (`gl_ClipVertex`, `gl_FrontColor`, `gl_TexCoord[]`: `tcos_*`) is the stage before's `X`. A per-vertex input holds only the vertices of
   the primitive or patch (a control stage's `gl_in[]` is `gl_MaxPatchVertices` long). Structures per vertex or per control point (`out S s;` into a geometry
-  stage, `out S ts[]` of a control stage) take a register per column of each member, unpacked. Refused and left to the CPU: `gl_ViewportIndex`;
-  flat varyings with `GL_FIRST_VERTEX_CONVENTION`.
+  stage, `out S ts[]` of a control stage) take a register per column of each member, unpacked. The geometry stage's `gl_Layer` and
+  `gl_ViewportIndex` outputs become TGSI `LAYER` / `VIEWPORT_INDEX` outputs, and the fragment stage reads them as flat linked varyings. Refused and left to
+  the CPU: flat varyings with `GL_FIRST_VERTEX_CONVENTION`.
 - Varying packing: when a boundary's links take more registers than the device has, the links of scalars and vec2 share registers (four scalars or two vec2 to
   one, `IoLink::pack`, `spot_of`), written and read at their channels. Between the control and the evaluation stage the device has more room
   (`DeviceLimits::control_varyings`, 30 on a GL 4 virgl host). Structure varyings to the fragment shader take a register per column of each member.
@@ -464,9 +465,10 @@ The desktop's 3D Test can draw its cube through the kernel GL path (the command 
   draw (no ring allocation yet).
 
 - GLSL: doubles (so none in transform feedback either), compute shaders, subroutines, SSBOs/images, implicit conversions beyond prototypes; viewport arrays,
-  layered 1D array textures; unnamed blocks' members captured by xfb layouts are reported as `Block.member`. Fragment `gl_Layer` / `gl_ViewportIndex` reads and
-  `samplerBuffer` draws work on the host-test CPU reference only: the TGSI/DXBC device translator refuses them (the fragment stage has no system input for them
-  there, and buffer textures are not translated), so on a Dxgkrnl adapter they are an open gap.
+  layered 1D array textures; unnamed blocks' members captured by xfb layouts are reported as `Block.member`. Fragment `gl_Layer` / `gl_ViewportIndex` reads are
+  passed from the geometry stage as flat varyings (the TGSI/DXBC device path links them and declares the outputs), and `samplerBuffer` draws translate to typed buffer
+  views (`SVIEW, BUFFER` / DXBC `dcl_resource_buffer`) on devices with `kFeature2TexelBuffers` and `kFeature2StorageImagesInDraws`; formats the device path has no
+  typed view for, or devices without those features, stay on the CPU.
 - Clip distances (`gl_ClipDistance` with `GL_CLIP_DISTANCEi`, a compatibility shader's `gl_ClipVertex` against the user planes, or `gl_Position` when it writes neither) are
   tested per fragment, as interpolated varyings, like the fixed-function clip planes; a primitive is not cut geometrically.
 - The device path takes only part of GL (see "The 3D hardware"): the translator has no samplers in structures, texture kinds other than 1D / 2D / rectangle in some

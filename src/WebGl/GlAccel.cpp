@@ -31,10 +31,56 @@
 #include "Utility/ByteStream.hpp"
 #include "WebGl/GlAssemble.hpp"
 #include "WebGl/GlCompressed.hpp"
+#include "Graphics/Graphics3D/TexelBuffer.hpp"
 
 namespace webgl {
 
 namespace {
+// The device's texel format of a GL buffer texture's sized internal format (Undefined: not one the device path takes).
+graphics::TexelFormat buffer_texel_format(uint32_t internal) {
+  switch (internal) {
+    case 0x8229: return graphics::TexelFormat::R8Unorm;
+    case 0x8F94: return graphics::TexelFormat::R8Snorm;
+    case 0x8232: return graphics::TexelFormat::R8Uint;
+    case 0x8231: return graphics::TexelFormat::R8Sint;
+    case 0x822A: return graphics::TexelFormat::R16Unorm;
+    case 0x8F98: return graphics::TexelFormat::R16Snorm;
+    case 0x8234: return graphics::TexelFormat::R16Uint;
+    case 0x8233: return graphics::TexelFormat::R16Sint;
+    case 0x822D: return graphics::TexelFormat::R16Float;
+    case 0x822E: return graphics::TexelFormat::R32Float;
+    case 0x8236: return graphics::TexelFormat::R32Uint;
+    case 0x8235: return graphics::TexelFormat::R32Sint;
+    case 0x822B: return graphics::TexelFormat::R8G8Unorm;
+    case 0x8F95: return graphics::TexelFormat::R8G8Snorm;
+    case 0x8238: return graphics::TexelFormat::R8G8Uint;
+    case 0x8237: return graphics::TexelFormat::R8G8Sint;
+    case 0x822C: return graphics::TexelFormat::R16G16Unorm;
+    case 0x8F99: return graphics::TexelFormat::R16G16Snorm;
+    case 0x823A: return graphics::TexelFormat::R16G16Uint;
+    case 0x8239: return graphics::TexelFormat::R16G16Sint;
+    case 0x822F: return graphics::TexelFormat::R16G16Float;
+    case 0x8230: return graphics::TexelFormat::R32G32Float;
+    case 0x823C: return graphics::TexelFormat::R32G32Uint;
+    case 0x823B: return graphics::TexelFormat::R32G32Sint;
+    case 0x8058: return graphics::TexelFormat::R8G8B8A8Unorm;
+    case 0x8F97: return graphics::TexelFormat::R8G8B8A8Snorm;
+    case 0x8D7C: return graphics::TexelFormat::R8G8B8A8Uint;
+    case 0x8D8E: return graphics::TexelFormat::R8G8B8A8Sint;
+    case 0x805B: return graphics::TexelFormat::R16G16B16A16Unorm;
+    case 0x8F9B: return graphics::TexelFormat::R16G16B16A16Snorm;
+    case 0x8D76: return graphics::TexelFormat::R16G16B16A16Uint;
+    case 0x8D88: return graphics::TexelFormat::R16G16B16A16Sint;
+    case 0x881A: return graphics::TexelFormat::R16G16B16A16Float;
+    case 0x8814: return graphics::TexelFormat::R32G32B32A32Float;
+    case 0x8D70: return graphics::TexelFormat::R32G32B32A32Uint;
+    case 0x8D82: return graphics::TexelFormat::R32G32B32A32Sint;
+    case 0x8815: return graphics::TexelFormat::R32G32B32Float;
+    case 0x8D71: return graphics::TexelFormat::R32G32B32Uint;
+    case 0x8D83: return graphics::TexelFormat::R32G32B32Sint;
+    default: return graphics::TexelFormat::Undefined;
+  }
+}
 // GL's blend factors and equations as the device's (graphics::BlendFactor / BlendOp numbers); a constant colour has no device factor
 bool factor(uint32_t f, uint8_t* out) {
   switch (f) {
@@ -1231,6 +1277,39 @@ bool GlContext::hw_texture_kept(const TgsiSampler& ts, uint32_t unit, uint32_t* 
   r.sampler = *sampler;
   if (with_params)
     for (uint32_t i = 0; i < 16; ++i) r.params[i] = params[i];
+  return true;
+}
+
+bool GlContext::hw_texel_buffer(const TgsiSampler& ts, uint32_t unit, AccelTexelBuffer* out, AccelSampler* sampler, float params[16], const char** why) {
+  const auto no = [why](const char* reason) { *why = reason; return false; };
+  if (unit >= kMaxTextureUnits) return no("a texture unit past the last");
+  Texture* t = texture_at(units_[unit].buffer);
+  if (!t || t->target != 0x8C2A || !t->buffer) return no("an incomplete buffer texture");
+  Buffer* b = buffer_at(t->buffer);
+  if (!b) return no("an incomplete buffer texture");
+  const graphics::TexelFormat format = buffer_texel_format(t->buffer_format);
+  const uint32_t bytes = graphics::texel_bytes(format);
+  if (!graphics::texel_format_valid(format) || !bytes) return no("a buffer texture format the device cannot take");
+  IAccelerator* acc = hw_accelerator();
+  if (!acc) return no("no accelerator");
+  if (!acc->limits().texel_buffers) return no("a buffer texture on a device without them");
+  const uint64_t size = b->data.size();
+  if (t->buffer_offset % bytes || t->buffer_offset > size) return no("a buffer texture range the device cannot take");
+  const uint64_t count = (size - t->buffer_offset) / bytes;
+  if (!count || count > 0xFFFFFFFFu) return no("a buffer texture range the device cannot take");
+  uint32_t handle = 0;
+  if (!hw_buffer(*b, *acc, kAccelBufferTexelBuffer, &handle)) return no("a buffer texture the device cannot make");
+  *sampler = AccelSampler();
+  sampler->linear = sampler->repeat_s = sampler->repeat_t = false;
+  sampler->mip = 0;
+  if (ts.params >= 0) {
+    for (uint32_t i = 0; i < 16; ++i) params[i] = 0;
+    params[4] = static_cast<float>(count);
+  }
+  out->buffer = handle;
+  out->offset = t->buffer_offset;
+  out->elements = static_cast<uint32_t>(count);
+  out->format = static_cast<uint32_t>(format);
   return true;
 }
 
@@ -2656,8 +2735,19 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   for (uint32_t k = 0; k < st.texture_count; ++k) {
     float params[16];
     const char* texture_why = "a texture the device cannot sample";
-    if (t.samplers[k].slot >= p.fs_shared.count() || !hw_texture_kept(t.samplers[k], p.fs_shared[t.samplers[k].slot], &st.textures[k], &st.samplers[k], params, &texture_why))
-      return no(texture_why);
+    bool sampled;
+    if (t.samplers[k].dim == shader::kDimBuffer) {
+      AccelTexelBuffer tb;
+      sampled = hw_texel_buffer(t.samplers[k], static_cast<uint32_t>(t.samplers[k].slot < p.fs_shared.count() ? p.fs_shared[t.samplers[k].slot] : 0), &tb, &st.samplers[k], params, &texture_why);
+      if (sampled) {
+        st.texture_buffer_mask |= 1u << k;
+        st.texel_buffers[k] = tb;
+      }
+    } else {
+      if (t.samplers[k].slot >= p.fs_shared.count()) return no(texture_why);
+      sampled = hw_texture_kept(t.samplers[k], static_cast<uint32_t>(p.fs_shared[t.samplers[k].slot]), &st.textures[k], &st.samplers[k], params, &texture_why);
+    }
+    if (!sampled) return no(texture_why);
     if (t.samplers[k].params < 0) continue;
     const uint64_t at = uint64_t{static_cast<uint32_t>(t.samplers[k].params)} * 16;      // (its rows: after the uniforms were packed)
     if (at + sizeof params > constants.size()) return no("a texture the device cannot sample");

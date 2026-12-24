@@ -2183,19 +2183,6 @@ static void test_stage_programs() {
     const uint64_t before_streams = gl.hardware_stats().gpu_draws;
     gl.draw_arrays(0, 0, 6, 1);
     CHECK(gl.get_error() == 0 && gl.hardware_stats().gpu_draws == before_streams + 1);
-    // what the translation refuses
-    const struct { const char* tcs; const char* tes; const char* gs; uint32_t mode; const char* why; } refused[] = {
-        {nullptr, nullptr, "#version 400 core\nlayout(triangles) in; layout(triangle_strip, max_vertices = 3) out;\nin vec4 v[]; out vec4 g;\nvoid main(){ for (int i = 0; i < 3; ++i) { gl_Position = gl_in[i].gl_Position; g = v[i]; gl_ViewportIndex = 0; EmitVertex(); } }\n",
-         4, "gl_ViewportIndex"},
-    };
-    for (const auto& c : refused) {
-      use(make_stage_program(gl, vs, c.tcs, c.tes, c.gs, fs));
-      const uint64_t before = gl.hardware_stats().gpu_draws;
-      gl.draw_arrays(c.mode, 0, 6, 1);
-      const char* why = gl.hardware_stats().last_refusal;
-      if (!why || !strstr(why, c.why)) printf("refusal: %s (wanted %s)\n", why ? why : "-", c.why);
-      CHECK(gl.get_error() == 0 && gl.hardware_stats().gpu_draws == before && why && strstr(why, c.why));
-    }
   }
   {
     // a device without the stages: the CPU draws
@@ -2852,6 +2839,117 @@ static void test_device_new_states() {
   CHECK(a.live == 0);
 }
 
+// samplerBuffer draws and fragment gl_Layer / gl_ViewportIndex reads on the device (both the reference TGSI and the DXBC path).
+static void test_buffer_textures_and_fragment_layer() {
+  TestAllocator a;
+  uint32_t cpu[8] = {}, gpu[2][8] = {};
+  const auto run = [&](TgsiAccel* ref, uint32_t out[8]) {
+    set_accelerator(ref);
+    {
+      GlContext gl(a, true, 32, 32, noaa());
+      gl.desktop.active = true;
+      gl.clear_color(0, 0, 0, 1);
+      gl.clear(0x4000);
+      static const char* kBufVs = "#version 150 core\nin vec3 pos; out vec2 uv; void main(){ uv = pos.xy * 0.5 + 0.5; gl_Position = vec4(pos, 1.0); }\n";
+      // RGBA32F buffer texture: texelFetch and textureSize
+      static const char* kFloatFs = "#version 150 core\nuniform samplerBuffer b; in vec2 uv; out vec4 c;\n"
+                                    "void main(){ int i = int(gl_FragCoord.x / 8.0); if (textureSize(b) != 4) { c = vec4(1.0, 0.0, 1.0, 1.0); return; } c = texelFetch(b, i); }\n";
+      const uint32_t pf = make_program(gl, kBufVs, kFloatFs);
+      gl.use_program(pf);
+      quad_buffer(gl, pf, 0.0f);
+      const uint32_t buf = gl.create_buffer();
+      gl.bind_buffer(0x8C2A, buf);
+      float data[16] = {1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1, 0.5f, 0.25f, 0, 1};
+      gl.buffer_data(0x8C2A, ConstByteView(reinterpret_cast<const uint8_t*>(data), sizeof data), 0, 0x88E4);
+      const uint32_t tex = gl.create_texture();
+      gl.bind_texture(0x8C2A, tex);
+      gl.tex_buffer(0x8814, buf);   // GL_RGBA32F
+      const uint32_t unit = 0;
+      gl.uniform(gl.get_uniform_location(pf, "b"), 'i', 1, 1, 1, &unit);
+      gl.active_texture(0x84C0);
+      gl.bind_texture(0x8C2A, tex);
+      gl.draw_arrays(4, 0, 6, 1);
+      out[0] = pixel(gl, 4, 8);
+      out[1] = pixel(gl, 12, 8);
+      out[2] = pixel(gl, 20, 8);
+      out[3] = pixel(gl, 28, 8);
+      if (ref) CHECK(gl.hardware_stats().gpu_draws == 1 && ref->refused == 0);
+      // the buffer changes: the device reads the new contents
+      const float yellow[16] = {1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1};
+      gl.buffer_data(0x8C2A, ConstByteView(reinterpret_cast<const uint8_t*>(yellow), sizeof yellow), 0, 0x88E4);
+      gl.clear(0x4000);
+      gl.draw_arrays(4, 0, 6, 1);
+      out[4] = pixel(gl, 4, 8);
+      if (ref) CHECK(gl.hardware_stats().gpu_draws == 2 && ref->refused == 0);
+      // RGBA32I buffer texture with an isamplerBuffer
+      const int32_t ivals[4] = {-5, 300, -70000, 42};
+      gl.buffer_data(0x8C2A, ConstByteView(reinterpret_cast<const uint8_t*>(ivals), sizeof ivals), 0, 0x88E4);
+      gl.tex_buffer(0x8D82, buf);   // GL_RGBA32I
+      static const char* kIntFs = "#version 150 core\nuniform isamplerBuffer b; in vec2 uv; out vec4 c;\n"
+                                 "void main(){ ivec4 v = texelFetch(b, 0); c = (textureSize(b) == 1 && v == ivec4(-5, 300, -70000, 42)) ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(1.0, 0.0, 1.0, 1.0); }\n";
+      const uint32_t pi = make_program(gl, kBufVs, kIntFs);
+      gl.use_program(pi);
+      quad_buffer(gl, pi, 0.0f);
+      gl.uniform(gl.get_uniform_location(pi, "b"), 'i', 1, 1, 1, &unit);
+      gl.bind_texture(0x8C2A, tex);
+      gl.clear(0x4000);
+      gl.draw_arrays(4, 0, 6, 1);
+      out[5] = pixel(gl, 8, 8);
+      if (ref) CHECK(gl.hardware_stats().gpu_draws == 3 && ref->refused == 0);
+      // R32F: the missing components are (0, 0, 1)
+      const float r32[1] = {0.25f};
+      gl.buffer_data(0x8C2A, ConstByteView(reinterpret_cast<const uint8_t*>(r32), sizeof r32), 0, 0x88E4);
+      gl.tex_buffer(0x822E, buf);   // GL_R32F
+      static const char* kR32Fs = "#version 150 core\nuniform samplerBuffer b; out vec4 c; void main(){ c = texelFetch(b, 0); }\n";
+      const uint32_t pr = make_program(gl, kBufVs, kR32Fs);
+      gl.use_program(pr);
+      quad_buffer(gl, pr, 0.0f);
+      gl.uniform(gl.get_uniform_location(pr, "b"), 'i', 1, 1, 1, &unit);
+      gl.bind_texture(0x8C2A, tex);
+      gl.clear(0x4000);
+      gl.draw_arrays(4, 0, 6, 1);
+      out[6] = pixel(gl, 8, 8);
+      if (ref) CHECK(gl.hardware_stats().gpu_draws == 4 && ref->refused == 0);
+      // geometry shader gl_Layer / gl_ViewportIndex read by the fragment shader
+      static const char* kLayerVs = "#version 150 core\nin vec2 pos; void main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n";
+      static const char* kLayerGs = "#version 150 core\nlayout(triangles) in; layout(triangle_strip, max_vertices = 3) out;\nuniform int layer_value; uniform int viewport_value;\n"
+                                    "void main(){ gl_Layer = layer_value; gl_ViewportIndex = viewport_value; for (int i = 0; i < 3; ++i) { gl_Position = gl_in[i].gl_Position; EmitVertex(); } EndPrimitive(); }\n";
+      static const char* kLayerFs = "#version 150 core\nout vec4 c; void main(){ c = vec4(float(gl_Layer) / 4.0, float(gl_ViewportIndex) / 4.0, 1.0, 1.0); }\n";
+      const uint32_t pl = make_stage_program(gl, kLayerVs, nullptr, nullptr, kLayerGs, kLayerFs);
+      gl.use_program(pl);
+      const float v[] = {-1, -1, 1, -1, -1, 1, 1, -1, 1, 1, -1, 1};
+      const uint32_t qb = gl.create_buffer();
+      gl.bind_buffer(0x8892, qb);
+      gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(v), sizeof v), 0, 0x88E4);
+      const int32_t l = gl.get_attrib_location(pl, "pos");
+      gl.enable_vertex_attrib(static_cast<uint32_t>(l), true);
+      gl.vertex_attrib_pointer(static_cast<uint32_t>(l), 2, 0x1406, false, 8, 0, false);
+      const uint32_t layer = 2, viewport = 1;
+      gl.uniform(gl.get_uniform_location(pl, "layer_value"), 'i', 1, 1, 1, &layer);
+      gl.uniform(gl.get_uniform_location(pl, "viewport_value"), 'i', 1, 1, 1, &viewport);
+      gl.clear(0x4000);
+      gl.draw_arrays(4, 0, 6, 1);
+      out[7] = pixel(gl, 16, 16);
+      if (ref) CHECK(gl.hardware_stats().gpu_draws == 5 && ref->refused == 0);
+    }
+    set_accelerator(nullptr);
+  };
+  run(nullptr, cpu);
+  for (int dxbc = 0; dxbc <= 1; ++dxbc) {
+    TgsiAccel ref;
+    ref.dxbc = dxbc != 0;
+    run(&ref, gpu[dxbc]);
+  }
+  CHECK(cpu[0] == 0xFFFF0000u && cpu[1] == 0xFF00FF00u && cpu[2] == 0xFF0000FFu && cpu[3] == 0xFF804000u);
+  CHECK(cpu[4] == 0xFFFFFF00u && cpu[5] == 0xFF00FF00u && cpu[6] == 0xFF400000u && cpu[7] == 0xFF8040FFu);
+  for (int dxbc = 0; dxbc <= 1; ++dxbc)
+    for (int i = 0; i < 8; ++i) {
+      if (cpu[i] != gpu[dxbc][i]) printf("buffer/layer dxbc %d pixel %d: cpu %08x device %08x\n", dxbc, i, cpu[i], gpu[dxbc][i]);
+      CHECK(cpu[i] == gpu[dxbc][i]);
+    }
+  CHECK(a.live == 0);
+}
+
 int main() {
   test_translate_overloads();
   test_bound_fragment_outputs();
@@ -2898,6 +2996,7 @@ int main() {
   test_conditional_render();
   test_device_draw_states();
   test_device_new_states();
+  test_buffer_textures_and_fragment_layer();
   if (g_failed) { printf("%d checks failed\n", g_failed); return 1; }
   printf("gl accel tests passed\n");
   return 0;

@@ -3977,6 +3977,8 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
         md.tgsi = text_pointer(shader->text_);
       }
       md.stage = stage;
+      md.texture_unit_mask = program->texture_unit_mask();
+      md.texture_unit_mask_known = desc.kind == ShaderKind::Dxbc;
       md.writes_point_size = program->writes_point_size();   // (kFeature3PointSize, checked above)
       md.rasterizer_ordered = (program->required_features3() & graphics::kFeature3RasterizerOrderedViews) != 0;   // (its UAVs are rasterizer ordered: the device orders them)
       // The devices without a shader compiler: SVGA3D takes the (rewritten) Direct3D 9 tokens, Intel Gen9 runs a vertex function and one of two fixed pixel kernels.
