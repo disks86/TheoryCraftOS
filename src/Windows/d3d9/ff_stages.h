@@ -34,7 +34,9 @@
  * The bump environment operations (D3DTOP_BUMPENVMAP, BUMPENVMAPLUMINANCE: colour operations only) sample their stage's texture as du, dv (and a
  * luminance) and move the coordinates the next stage samples at by the stage's matrix times (du, dv): u + M00 du + M10 dv, v + M01 du + M11 dv; the
  * luminance one then scales what the next stage sampled by saturate(l * scale + offset). The colour such a stage passes on is the current one.
- * Not there: D3DTOP_PREMODULATE, which is the first argument (no hardware of Direct3D 9 has it: the caps say so). */
+ *
+ * D3DTOP_PREMODULATE (colour or alpha half) passes on its first argument; a texture in the stage after it makes every D3DTA_CURRENT that stage
+ * reads multiplied by its own texture (its `premul_colour` / `premul_alpha` flag, set by ffs_normalize). */
 #ifndef TCOS_FF_STAGES_H
 #define TCOS_FF_STAGES_H
 
@@ -66,6 +68,9 @@ typedef struct FfsStage {
                                          * D3DTOP_BUMPENVMAP, 2 BUMPENVMAPLUMINANCE; the stage samples */
   uint8_t dimension;                    /* the kind of the stage's texture: FFS_TEXTURE_2D, _CUBE (sampled by the direction x y z) or _VOLUME (x y z);
                                          * 0 where the stage does not sample (ffs_normalize) */
+  uint8_t premul_colour;                /* (ffs_normalize says) the stage before did D3DTOP_PREMODULATE as its colour operation: D3DTA_CURRENT in
+                                         * this stage's colour half is multiplied by this stage's texture */
+  uint8_t premul_alpha;                 /* ... or as its alpha operation: the same in this stage's alpha half */
 } FfsStage;
 enum { FFS_TEXTURE_2D = 0, FFS_TEXTURE_CUBE = 1, FFS_TEXTURE_VOLUME = 2 };
 /* All of a pixel shader made here: two shaders of the same key are the same shader. */
@@ -97,13 +102,13 @@ static int ffs_reads_texture(unsigned op, const uint8_t arg[3]) {
  * operation may stay (the colour half of a stage with a texture and a stage after it). */
 static void ffs_normalize_half(uint8_t *op, uint8_t arg[3], int textured, int bump) {
   unsigned used;
-  if (*op == FFS_PREMODULATE) *op = FFS_SELECTARG1;
   if ((*op == FFS_BUMPENVMAP || *op == FFS_BUMPENVMAPLUMINANCE) && bump && textured) {
     arg[0] = arg[1] = arg[2] = 0;
     return;
   }
   if (*op <= FFS_DISABLE || *op > FFS_LERP || *op == FFS_BUMPENVMAP || *op == FFS_BUMPENVMAPLUMINANCE || (!textured && ffs_reads_texture(*op, arg))) {
-    *op = FFS_SELECTARG1;
+    /* (PREMODULATE stays as it is: the stage after it has to see it, and without a texture it passes on the current colour) */
+    if (*op != FFS_PREMODULATE) *op = FFS_SELECTARG1;
     arg[1] = FFS_CURRENT;
   }
   used = ffs_arguments(*op);
@@ -115,15 +120,17 @@ static void ffs_normalize_half(uint8_t *op, uint8_t arg[3], int textured, int bu
     }
   }
 }
+static int ffs_half_reads(unsigned op, const uint8_t arg[3], unsigned what);
 /* Makes the key of what a program set: `key` comes with the operations, arguments and `to_temp` of all the stages and with `specular`, as the
  * states have them (their low eight bits), and `textured` has bit n where stage n has a texture. The stages end at the first whose colour operation
  * is D3DTOP_DISABLE. */
 static void ffs_normalize(FfsKey *key, unsigned textured) {
-  unsigned count = 0;
+  unsigned count = 0, previous_colour = 0, previous_alpha = 0;
   key->specular = key->specular ? 1 : 0;
   while (count < FFS_STAGES && key->stage[count].colour_op != FFS_DISABLE && key->stage[count].colour_op != 0 && key->stage[count].colour_op <= FFS_LERP) {
     FfsStage *s = &key->stage[count];
     const int has = (int)(textured >> count & 1);
+    const unsigned raw_colour = s->colour_op, raw_alpha = s->alpha_op;
     /* (a bump environment stage moves the next stage's coordinates: there must be one, which does something) */
     const int next = count + 1 < FFS_STAGES && key->stage[count + 1].colour_op != FFS_DISABLE && key->stage[count + 1].colour_op != 0 &&
                      key->stage[count + 1].colour_op <= FFS_LERP;
@@ -132,8 +139,17 @@ static void ffs_normalize(FfsKey *key, unsigned textured) {
     s->to_temp = s->to_temp ? 1 : 0;
     s->kill = (uint8_t)(s->kill && has);
     s->bump = (uint8_t)(s->colour_op == FFS_BUMPENVMAP ? 1 : s->colour_op == FFS_BUMPENVMAPLUMINANCE ? 2 : 0);
-    s->sample = (uint8_t)(s->kill || s->bump || ffs_reads_texture(s->colour_op, s->colour_arg) || ffs_reads_texture(s->alpha_op, s->alpha_arg));
+    /* (a PREMODULATE before this stage multiplies the D3DTA_CURRENT this stage reads by this stage's texture, which it samples for that even when
+     * no argument of its own reads the texture; without a texture there is nothing to multiply and nothing to put in the key) */
+    const int premul_colour = previous_colour == FFS_PREMODULATE && has && ffs_half_reads(s->colour_op, s->colour_arg, FFS_CURRENT);
+    const int premul_alpha = previous_alpha == FFS_PREMODULATE && has && ffs_half_reads(s->alpha_op, s->alpha_arg, FFS_CURRENT);
+    s->premul_colour = (uint8_t)premul_colour;
+    s->premul_alpha = (uint8_t)premul_alpha;
+    s->sample = (uint8_t)(s->kill || s->bump || premul_colour || premul_alpha || ffs_reads_texture(s->colour_op, s->colour_arg) ||
+                          ffs_reads_texture(s->alpha_op, s->alpha_arg));
     if (!s->sample || s->dimension > FFS_TEXTURE_VOLUME) s->dimension = FFS_TEXTURE_2D;
+    previous_colour = raw_colour;
+    previous_alpha = raw_alpha;
     ++count;
   }
   key->stages = (uint8_t)count;
@@ -183,7 +199,7 @@ static void ffs_instruction(FfsWriter *w, unsigned op, unsigned number, unsigned
   if (sources > 2) ffs_put(w, ffs_source_token(c));
 }
 /* Argument `n` of a stage as something an instruction reads; `alpha`: for the alpha's half, where it is the fourth number of what is named. */
-static FfsSource ffs_argument(FfsWriter *w, unsigned stage, unsigned arg, unsigned n, int alpha) {
+static FfsSource ffs_argument(FfsWriter *w, unsigned stage, unsigned arg, unsigned n, int alpha, int premultiply) {
   FfsSource s;
   switch (arg & FFS_SELECT) {
     case FFS_DIFFUSE: s = ffs_source(FFS_T_INPUT, 0, FFS_XYZW); break;
@@ -192,7 +208,12 @@ static FfsSource ffs_argument(FfsWriter *w, unsigned stage, unsigned arg, unsign
     case FFS_SPECULAR: s = ffs_source(FFS_T_INPUT, 1, FFS_XYZW); break;
     case FFS_TEMP: s = ffs_temp(FFS_R_TEMP); break;
     case FFS_CONSTANT: s = ffs_source(FFS_T_CONST, 2 + stage, FFS_XYZW); break;
-    default: s = ffs_temp(FFS_R_CURRENT); break;
+    default:
+      if (premultiply) {      /* (a PREMODULATE before this stage: current * this stage's texture) */
+        ffs_instruction(w, FFS_I_MUL, FFS_R_ARGUMENT + n, 0xF, 0, 2, ffs_temp(FFS_R_CURRENT), ffs_temp(FFS_R_TEXEL), ffs_temp(FFS_R_CURRENT));
+        s = ffs_temp(FFS_R_ARGUMENT + n);
+      } else s = ffs_temp(FFS_R_CURRENT);
+      break;
   }
   if (alpha || (arg & FFS_ALPHAREPLICATE)) s.swizzle = FFS_WWWW;
   if (arg & FFS_COMPLEMENT) {
@@ -202,12 +223,12 @@ static FfsSource ffs_argument(FfsWriter *w, unsigned stage, unsigned arg, unsign
   return s;
 }
 /* One half of a stage: the operation on its arguments, into the components `mask` of the result register. */
-static void ffs_half(FfsWriter *w, unsigned stage, unsigned op, const uint8_t arg[3], unsigned mask, int alpha) {
+static void ffs_half(FfsWriter *w, unsigned stage, unsigned op, const uint8_t arg[3], unsigned mask, int alpha, int premultiply) {
   const unsigned used = ffs_arguments(op), d = FFS_R_RESULT, t = FFS_R_SCRATCH;
   const FfsSource none = ffs_number(FFS_ZERO), half = ffs_number(FFS_HALF), one = ffs_number(FFS_ONE), four = ffs_number(FFS_FOUR), scratch = ffs_temp(t);
-  const FfsSource a0 = (used & 1u) ? ffs_argument(w, stage, arg[0], 0, alpha) : none;
-  const FfsSource a1 = (used & 2u) ? ffs_argument(w, stage, arg[1], 1, alpha) : none;
-  const FfsSource a2 = (used & 4u) ? ffs_argument(w, stage, arg[2], 2, alpha) : none;
+  const FfsSource a0 = (used & 1u) ? ffs_argument(w, stage, arg[0], 0, alpha, premultiply) : none;
+  const FfsSource a1 = (used & 2u) ? ffs_argument(w, stage, arg[1], 1, alpha, premultiply) : none;
+  const FfsSource a2 = (used & 4u) ? ffs_argument(w, stage, arg[2], 2, alpha, premultiply) : none;
   switch (op) {
     case FFS_SELECTARG2: ffs_instruction(w, FFS_I_MOV, d, mask, 0, 1, a2, none, none); break;
     case FFS_MODULATE: ffs_instruction(w, FFS_I_MUL, d, mask, 0, 2, a1, a2, none); break;
@@ -334,8 +355,8 @@ static size_t ffs_tokens(const FfsKey *key, uint32_t *out, size_t capacity) {
       ffs_put(w, FFS_I_TEXKILL | (1u << 24));
       ffs_put(w, ffs_register(FFS_T_TEMP, FFS_R_SCRATCH) | (0xFu << 16));
     }
-    ffs_half(w, n, s->colour_op, s->colour_arg, 0x7, 0);
-    ffs_half(w, n, s->alpha_op, s->alpha_arg, 0x8, 1);
+    ffs_half(w, n, s->colour_op, s->colour_arg, 0x7, 0, s->premul_colour);
+    ffs_half(w, n, s->alpha_op, s->alpha_arg, 0x8, 1, s->premul_alpha);
     ffs_instruction(w, FFS_I_MOV, s->to_temp ? FFS_R_TEMP : FFS_R_CURRENT, 0xF, 1, 1, ffs_temp(FFS_R_RESULT), none, none);      /* (a stage's result is clamped) */
   }
   if (key->specular) ffs_instruction(w, FFS_I_ADD, FFS_R_CURRENT, 0x7, 0, 2, ffs_temp(FFS_R_CURRENT), ffs_source(FFS_T_INPUT, 1, FFS_XYZW), none);

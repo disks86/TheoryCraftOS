@@ -174,8 +174,8 @@ VKAPI void VKAPI_CALL vkCmdBindDescriptorSets(VkCommandBuffer b, VkPipelineBindP
   c->a = first, c->n = count, c->b = ndyn, c->d = point == VK_PIPELINE_BIND_POINT_COMPUTE ? BP_COMPUTE : BP_GRAPHICS;
   c->p = keep(b, NULL, sizeof(void *) * count + sizeof(uint32_t) * ndyn);
   if (!c->p) return;
-  memcpy(c->p, sets, sizeof(void *) * count);
-  memcpy((uint8_t *)c->p + sizeof(void *) * count, dyn, sizeof(uint32_t) * ndyn);
+  if (count) memcpy(c->p, sets, sizeof(void *) * count);
+  if (ndyn) memcpy((uint8_t *)c->p + sizeof(void *) * count, dyn, sizeof(uint32_t) * ndyn);
 }
 VKAPI void VKAPI_CALL vkCmdPushConstants(VkCommandBuffer b, VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset, uint32_t size, const void *values) {
   (void)layout, (void)stages;
@@ -624,8 +624,15 @@ static void bind_textures(Exec *x, Pipe *p) {
     image_sync_up(img);
     int idx = alloc_index(x, img->alloc);
     if (idx < 0) continue;
-    uint32_t payload[9] = {u, (uint32_t)idx, smp->filter, smp->addr_u, smp->addr_v, smp->mip_filter, fbits(smp->lod_bias), fbits(smp->min_lod), fbits(smp->max_lod)};
-    packet(x, OP_BIND_TEXTURE, payload, 9);
+    if (smp->max_anisotropy > 1) {
+      /* (the 20-word form: with the whole view and the sampler's anisotropy; kFeature2SamplerState, which vkCreateSampler required) */
+      uint32_t payload[20] = {u, (uint32_t)idx, smp->filter, smp->addr_u, smp->addr_v, smp->mip_filter, fbits(smp->lod_bias), fbits(smp->min_lod), fbits(smp->max_lod),
+                              0, 0, 0, 0, 0, smp->max_anisotropy, 0, 0, 0, 0, 0};
+      packet(x, OP_BIND_TEXTURE, payload, 20);
+    } else {
+      uint32_t payload[9] = {u, (uint32_t)idx, smp->filter, smp->addr_u, smp->addr_v, smp->mip_filter, fbits(smp->lod_bias), fbits(smp->min_lod), fbits(smp->max_lod)};
+      packet(x, OP_BIND_TEXTURE, payload, 9);
+    }
   }
 }
 

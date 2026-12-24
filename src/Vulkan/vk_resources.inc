@@ -357,13 +357,23 @@ VKAPI void VKAPI_CALL vkDestroyBufferView(VkDevice device, VkBufferView view, co
 static uint32_t address_mode(VkSamplerAddressMode m) { return m == VK_SAMPLER_ADDRESS_MODE_REPEAT || m == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT ? 0 : 1; }
 
 VKAPI VkResult VKAPI_CALL vkCreateSampler(VkDevice device, const VkSamplerCreateInfo *ci, const VkAllocationCallbacks *alloc, VkSampler *out) {
-  (void)device, (void)alloc;
+  (void)alloc;
+  Device *d = (Device *)device;
+  uint32_t anisotropy = 1;
+  if (ci->anisotropyEnable) {
+    if (!(d->pd->caps.features2 & FEAT2_SAMPLER_STATE)) return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!(ci->maxAnisotropy >= 1.0f && ci->maxAnisotropy <= 16.0f)) return VK_ERROR_INITIALIZATION_FAILED;
+    anisotropy = (uint32_t)(ci->maxAnisotropy + 0.5f);   /* (a whole number of taps, at least 1 and at most graphics::kMaxAnisotropy) */
+    if (anisotropy < 1) anisotropy = 1;
+    if (anisotropy > 16) anisotropy = 16;
+  }
   Sampler *s = vk_alloc(sizeof(Sampler));
   if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
   s->filter = ci->magFilter == VK_FILTER_LINEAR ? 1 : 0;
   s->mip_filter = ci->maxLod <= 0.0f ? 0 : ci->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR ? 2 : 1;
   s->addr_u = address_mode(ci->addressModeU), s->addr_v = address_mode(ci->addressModeV);
   s->lod_bias = ci->mipLodBias, s->min_lod = ci->minLod, s->max_lod = ci->maxLod;
+  s->max_anisotropy = anisotropy;
   *out = (VkSampler)s;
   return VK_SUCCESS;
 }

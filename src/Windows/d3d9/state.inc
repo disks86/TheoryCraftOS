@@ -691,6 +691,7 @@ static HRESULT shader_make_ex(Dev *d, const DWORD *code, BOOL vertex, int implic
       s->int_register = translated->int_register;
       s->registers = translated->constant_registers;
       s->major = translated->major;
+      s->minor = translated->minor;
       s->state = translated->state_register;
       s->fill = translated->fill_register;
       s->bump = translated->bump_register;

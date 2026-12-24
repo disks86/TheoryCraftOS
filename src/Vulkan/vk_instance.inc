@@ -164,7 +164,7 @@ static void load_adapters(Instance *in) {
     pd->adapter = get32(infos + i * 20, 0);
     memcpy(&pd->luid, infos + i * 20 + 4, 8);
     uint8_t query[24];
-    uint8_t blob[128];
+    uint8_t blob[512];
     memset(query, 0, sizeof query);
     memset(blob, 0, sizeof blob);
     put32(query, 0, pd->adapter);
@@ -172,9 +172,13 @@ static void load_adapters(Instance *in) {
     put64(query, 8, (uint64_t)(uintptr_t)blob);
     put32(query, 16, sizeof blob);
     if (!STATUS_OK(kmt(TCOS_DXG_QUERY_ADAPTER_INFO, query))) {
-      put32(query, 16, 96);   /* (a kernel that has the capabilities blob without its tail) */
-      if (!STATUS_OK(kmt(TCOS_DXG_QUERY_ADAPTER_INFO, query))) continue;
+      put32(query, 16, 128);   /* (a kernel that has the capabilities blob without its tail) */
+      if (!STATUS_OK(kmt(TCOS_DXG_QUERY_ADAPTER_INFO, query))) {
+        put32(query, 16, 96);   /* (a kernel that has the capabilities blob without its tail) */
+        if (!STATUS_OK(kmt(TCOS_DXG_QUERY_ADAPTER_INFO, query))) continue;
+      }
     }
+    const uint32_t queried = get32(query, 16);
     uint32_t *w = (uint32_t *)blob;
     pd->caps.max_texture_dimension = w[0], pd->caps.max_vertex_attributes = w[1], pd->caps.max_varyings = w[2], pd->caps.max_texture_units = w[3];
     pd->caps.max_push_constant_bytes = w[4], pd->caps.max_vertex_stride = w[5], pd->caps.flags = w[6], pd->caps.features = w[7];
@@ -184,7 +188,12 @@ static void load_adapters(Instance *in) {
     pd->caps.device_kind = w[27];
     pd->caps.vendor_id = w[28] ? w[28] : 0x10005;
     pd->caps.device_id = w[29];
-    if (get32(query, 16) >= 124) pd->caps.features2 = w[30];
+    if (queried >= 124) pd->caps.features2 = w[30];
+    /* (after features2 the format table: its first format number and its length, then kCapsFormatWords words of format capabilities, then features3 and features4) */
+    if (queried >= 400 && w[31] == 64 && w[32] > 0 && w[32] <= 64) {
+      pd->caps.features3 = w[97];
+      pd->caps.features4 = w[98];
+    }
     uint8_t seg[24];
     memset(query, 0, sizeof query);
     memset(seg, 0, sizeof seg);
@@ -288,7 +297,7 @@ VKAPI void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physical, V
   l->maxDescriptorSetStorageBuffersDynamic = storage ? 4 : 0;
   l->maxDrawIndexedIndexValue = 0xFFFFFFFFu;
   l->maxDrawIndirectCount = 1;
-  l->maxSamplerLodBias = 2.0f, l->maxSamplerAnisotropy = 1.0f;
+  l->maxSamplerLodBias = 2.0f, l->maxSamplerAnisotropy = (c->features2 & FEAT2_SAMPLER_STATE) ? 16.0f : 1.0f;
   l->maxViewports = (c->features2 & FEAT2_VIEWPORTS) ? 16 : 1;
   l->maxViewportDimensions[0] = l->maxViewportDimensions[1] = dim;
   l->viewportBoundsRange[0] = -2.0f * dim, l->viewportBoundsRange[1] = 2.0f * dim - 1;
@@ -322,9 +331,11 @@ VKAPI void VKAPI_CALL vkGetPhysicalDeviceFeatures(VkPhysicalDevice physical, VkP
   memset(f, 0, sizeof *f);
   f->independentBlend = (pd->caps.features & FEAT_INDEPENDENT_BLEND) != 0;
   f->imageCubeArray = (pd->caps.features & FEAT_TEXTURE_KINDS) != 0;   /* (cubes are 2D arrays: vkCreateImage) */
-  f->fillModeNonSolid = VK_FALSE;
-  f->depthClamp = VK_FALSE;
-  f->samplerAnisotropy = VK_FALSE;
+  const bool rasterizer_state = (pd->caps.features2 & FEAT2_RASTERIZER_STATE) != 0;
+  /* (fillModeNonSolid covers both line and point fills: the device has line with kFeature2RasterizerState and point with kFeature3PolygonModes) */
+  f->fillModeNonSolid = rasterizer_state && (pd->caps.features3 & FEAT3_POLYGON_MODES) != 0;
+  f->depthClamp = rasterizer_state;
+  f->samplerAnisotropy = (pd->caps.features2 & FEAT2_SAMPLER_STATE) != 0;
   f->fragmentStoresAndAtomics = (pd->caps.features & FEAT_FRAGMENT_STORES) != 0;
   f->vertexPipelineStoresAndAtomics = (pd->caps.features & FEAT_VERTEX_STORES) != 0;
   f->largePoints = VK_FALSE;

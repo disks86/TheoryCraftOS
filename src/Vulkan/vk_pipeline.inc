@@ -334,8 +334,34 @@ static VkResult create_one_pipeline(Device *d, const VkGraphicsPipelineCreateInf
   const VkPipelineRasterizationStateCreateInfo *rs = ci->pRasterizationState;
   const VkPipelineDepthStencilStateCreateInfo *ds = ci->pDepthStencilState;
   const VkPipelineColorBlendStateCreateInfo *cb = ci->pColorBlendState;
-  if (rs->cullMode == VK_CULL_MODE_FRONT_AND_BACK || rs->polygonMode != VK_POLYGON_MODE_FILL || rs->depthClampEnable) {
-    why = "front-and-back culling, wireframe or depth clamping";
+  if (rs->cullMode == VK_CULL_MODE_FRONT_AND_BACK) {
+    why = "front-and-back culling";
+    result = VK_ERROR_FEATURE_NOT_PRESENT;
+    goto fail;
+  }
+  const bool has_rasterizer_state = (caps->features2 & FEAT2_RASTERIZER_STATE) != 0;
+  uint32_t fill = 0;   /* graphics::FillMode: 0 solid, 1 wireframe, 2 point */
+  if (rs->polygonMode == VK_POLYGON_MODE_LINE) {
+    if (!has_rasterizer_state) {
+      why = "wireframe";
+      result = VK_ERROR_FEATURE_NOT_PRESENT;
+      goto fail;
+    }
+    fill = 1;
+  } else if (rs->polygonMode == VK_POLYGON_MODE_POINT) {
+    if (!has_rasterizer_state || !(caps->features3 & FEAT3_POLYGON_MODES)) {
+      why = "point polygon mode";
+      result = VK_ERROR_FEATURE_NOT_PRESENT;
+      goto fail;
+    }
+    fill = 2;
+  } else if (rs->polygonMode != VK_POLYGON_MODE_FILL) {
+    why = "an unknown polygon mode";
+    result = VK_ERROR_INITIALIZATION_FAILED;
+    goto fail;
+  }
+  if (rs->depthClampEnable && !has_rasterizer_state) {
+    why = "depth clamping";
     result = VK_ERROR_FEATURE_NOT_PRESENT;
     goto fail;
   }
@@ -471,17 +497,17 @@ static VkResult create_one_pipeline(Device *d, const VkGraphicsPipelineCreateInf
       }
       n = put_words(words, n, fbits(v));
     }
-    const bool need_raster = rs->depthBiasEnable || stencil || p->dyn_depth_bias || p->dyn_stencil_compare || p->dyn_stencil_write || p->dyn_stencil_ref;
+    const bool need_raster = rs->depthBiasEnable || stencil || fill != 0 || rs->depthClampEnable || p->dyn_depth_bias || p->dyn_stencil_compare || p->dyn_stencil_write || p->dyn_stencil_ref;
     if (need_raster) {
-      if (!(caps->features2 & FEAT2_RASTERIZER_STATE)) {
+      if (!has_rasterizer_state) {
         why = "depth bias or stencil state";
         result = VK_ERROR_FEATURE_NOT_PRESENT;
         goto fail;
       }
       n = put_words(words, n, 0x31545352u);   /* kPipelineRasterTag ('RST1') */
       n = put_words(words, n, 16);
-      n = put_words(words, n, 0);   /* fill mode solid */
-      n = put_words(words, n, 1);   /* depth clip */
+      n = put_words(words, n, fill);   /* fill mode: solid, wireframe or point */
+      n = put_words(words, n, rs->depthClampEnable ? 0 : 1);   /* depth clip (off: depth clamped to the range) */
       p->off_bias_constant = n, n = put_words(words, n, fbits(rs->depthBiasEnable ? rs->depthBiasConstantFactor : 0.0f));
       p->off_bias_slope = n, n = put_words(words, n, fbits(rs->depthBiasEnable ? rs->depthBiasSlopeFactor : 0.0f));
       p->off_bias_clamp = n, n = put_words(words, n, fbits(rs->depthBiasEnable ? rs->depthBiasClamp : 0.0f));
@@ -514,6 +540,14 @@ fail:
   if (why) trace(why);
   for (uint32_t s = 0; s < 2; ++s)
     if (stages[s].m) spv_close(stages[s].m);
+  if (p->vs) {
+    uint32_t req[2] = {3, p->vs};   /* DestroyShader */
+    kmt_escape(d, req, 8);
+  }
+  if (p->fs) {
+    uint32_t req[2] = {3, p->fs};   /* DestroyShader */
+    kmt_escape(d, req, 8);
+  }
   vk_free(p);
   return result;
 }

@@ -316,7 +316,8 @@ static DXGI_FORMAT native_format(BYTE type) {
   }
 }
 static UINT depth_samplers(const Dev *d, const Shader *ps);
-static const BYTE *pixel_shader_code(const Shader *shader, UINT mask, UINT *bytes, UINT *id);
+static UINT projected_samplers(const Dev *d, const Shader *ps);
+static const BYTE *pixel_shader_code(const Shader *shader, UINT mask, UINT projected, UINT *bytes, UINT *id);
 static DWORD pipeline_hash(const Pipeline *key) {
   const BYTE *p = (const BYTE *)key;
   DWORD h = 2166136261u;
@@ -354,7 +355,7 @@ static ID3D12PipelineState *pipeline_get(Dev *d, const Shader *vs, const Shader 
   }
   key.vs = vs ? vs->c.id : 0;
   UINT ps_bytes = 0, ps_id = 0;
-  const BYTE *ps_code = pixel_shader_code(ps, depth_samplers(d, ps), &ps_bytes, &ps_id);
+  const BYTE *ps_code = pixel_shader_code(ps, depth_samplers(d, ps), projected_samplers(d, ps), &ps_bytes, &ps_id);
   if (!ps_code) return NULL;
   key.ps = ps_id;
   key.sets = vs ? 0 : coordinate_sets(ps);
@@ -848,16 +849,30 @@ static UINT depth_samplers(const Dev *d, const Shader *ps) {
   }
   return mask;
 }
-/* The translation of a pixel shader for depth textures on the samplers of `mask` (0: the shader as it was made), and its number; NULL when it cannot be made. */
-static const BYTE *pixel_shader_code(const Shader *shader, UINT mask, UINT *bytes, UINT *id) {
+/* The stages of a pixel shader 1.1 to 1.3 whose coordinates are projected (D3DTTFF_PROJECTED on the stage): their lookups divide by the fourth
+ * number (sm_to_dxbc.h). 0 for every other shader. */
+static UINT projected_samplers(const Dev *d, const Shader *ps) {
+  UINT mask = 0;
+  if (ps->major != 1 || ps->minor > 3) return 0;
+  for (UINT i = 0; i < ps->sampler_count && i < 6; ++i)
+    if ((ps->samplers_read >> i & 1) && (d->state.stage[i][D3DTSS_TEXTURETRANSFORMFLAGS] & D3DTTFF_PROJECTED)) mask |= 1u << i;
+  return mask;
+}
+/* The translation of a pixel shader for depth textures on the samplers of `mask` and projected coordinates on the stages of `projected` (both 0: the shader as
+ * it was made), and its number; NULL when it cannot be made. */
+static const BYTE *pixel_shader_code(const Shader *shader, UINT mask, UINT projected, UINT *bytes, UINT *id) {
   Shader *ps = (Shader *)shader;      /* (the translations kept are the shader's own) */
-  if (!mask) { *bytes = ps->dxbc_bytes; *id = ps->c.id; return ps->dxbc; }
+  if (!mask && !projected) { *bytes = ps->dxbc_bytes; *id = ps->c.id; return ps->dxbc; }
   for (UINT i = 0; i < ps->depth_count; ++i)
-    if (ps->depth[i].mask == mask) { *bytes = ps->depth[i].bytes; *id = ps->depth[i].id; return ps->depth[i].dxbc; }
+    if (ps->depth[i].mask == mask && ps->depth[i].projected == projected) {
+      *bytes = ps->depth[i].bytes;
+      *id = ps->depth[i].id;
+      return ps->depth[i].dxbc;
+    }
   SmShader *translated = mem_alloc(sizeof *translated);
   SmContext *context = mem_alloc(sizeof *context);
   BYTE *code = NULL;
-  if (translated && context && sm_translate_depth((const uint32_t *)ps->code, ps->code_bytes / 4, translated, context, mask) == SM_OK &&
+  if (translated && context && sm_translate_variants((const uint32_t *)ps->code, ps->code_bytes / 4, translated, context, mask, projected) == SM_OK &&
       translated->constant_registers == ps->registers && translated->fill_register == ps->fill && translated->state_register == ps->state) {
     code = mem_alloc(translated->dxbc_size);
     if (code) {
@@ -870,6 +885,7 @@ static const BYTE *pixel_shader_code(const Shader *shader, UINT mask, UINT *byte
       }
       const UINT at = ps->depth_count++;
       ps->depth[at].mask = mask;
+      ps->depth[at].projected = projected;
       ps->depth[at].id = (UINT)InterlockedIncrement(&g_next_id);
       ps->depth[at].bytes = (UINT)translated->dxbc_size;
       ps->depth[at].dxbc = code;

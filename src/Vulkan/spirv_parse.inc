@@ -22,6 +22,224 @@ static Val *new_val(Mod *m, uint32_t type, uint32_t nleaf) {
   return v;
 }
 
+/* ---- OpSpecConstantOp: evaluated here, at translation time, from the constants and the specialization values (the translator's model: the result is a constant) ---- */
+static uint32_t spec_comp(const Leaf *l, uint32_t c) {
+  if (l->op.file != OF_IMM) return 0;
+  if (l->n <= 1) return l->op.imm[l->op.swz[0]];
+  if (c >= l->n) c = l->n - 1;
+  return l->op.imm[l->op.swz[c]];
+}
+static int spec_bool(uint32_t bits) { return bits != 0; }
+static uint32_t spec_bool_bits(int v) { return v ? 0xFFFFFFFFu : 0u; }
+static uint32_t spec_int_op(uint32_t op, uint32_t a, uint32_t b) {
+  switch (op) {
+    case OpSNegate: return 0u - a;
+    case OpNot: return ~a;
+    case OpIAdd: return a + b;
+    case OpISub: return a - b;
+    case OpIMul: return a * b;
+    case OpUDiv: return b ? a / b : 0u;
+    case OpSDiv: {
+      const int32_t x = (int32_t)a, y = (int32_t)b;
+      if (!y || (x == (int32_t)0x80000000u && y == -1)) return 0u;   /* (undefined in SPIR-V; no trap) */
+      return (uint32_t)(x / y);
+    }
+    case OpUMod: return b ? a % b : 0u;
+    case OpSRem: {
+      const int32_t x = (int32_t)a, y = (int32_t)b;
+      if (!y || (x == (int32_t)0x80000000u && y == -1)) return 0u;
+      return (uint32_t)(x % y);
+    }
+    case OpSMod: {
+      const int32_t x = (int32_t)a, y = (int32_t)b;
+      if (!y || (x == (int32_t)0x80000000u && y == -1)) return 0u;
+      int32_t r = x % y;
+      if (r != 0 && ((r < 0) != (y < 0))) r += y;
+      return (uint32_t)r;
+    }
+    case OpShiftRightLogical: return a >> (b & 31u);
+    case OpShiftRightArithmetic: return (uint32_t)((int32_t)a >> (b & 31u));
+    case OpShiftLeftLogical: return a << (b & 31u);
+    case OpBitwiseOr: return a | b;
+    case OpBitwiseXor: return a ^ b;
+    case OpBitwiseAnd: return a & b;
+    case OpLogicalOr: return spec_bool_bits(spec_bool(a) || spec_bool(b));
+    case OpLogicalAnd: return spec_bool_bits(spec_bool(a) && spec_bool(b));
+    case OpLogicalEqual: return spec_bool_bits(spec_bool(a) == spec_bool(b));
+    case OpLogicalNotEqual: return spec_bool_bits(spec_bool(a) != spec_bool(b));
+    case OpIEqual: return spec_bool_bits(a == b);
+    case OpINotEqual: return spec_bool_bits(a != b);
+    case OpULessThan: return spec_bool_bits(a < b);
+    case OpULessThanEqual: return spec_bool_bits(a <= b);
+    case OpUGreaterThan: return spec_bool_bits(a > b);
+    case OpUGreaterThanEqual: return spec_bool_bits(a >= b);
+    case OpSLessThan: return spec_bool_bits((int32_t)a < (int32_t)b);
+    case OpSLessThanEqual: return spec_bool_bits((int32_t)a <= (int32_t)b);
+    case OpSGreaterThan: return spec_bool_bits((int32_t)a > (int32_t)b);
+    case OpSGreaterThanEqual: return spec_bool_bits((int32_t)a >= (int32_t)b);
+    default: return a;
+  }
+}
+static int spec_unary_op(uint32_t op) {
+  switch (op) {
+    case OpSNegate: case OpNot: case OpLogicalNot: case OpSConvert: case OpUConvert: case OpFConvert: case OpQuantizeToF16: return 1;
+    default: return 0;
+  }
+}
+static int walk_path(Mod *m, uint32_t tid, const uint32_t *idx, uint32_t n, uint32_t *leaf0, int *comp, uint32_t *out_type);
+static Val *val_of(Mod *m, uint32_t id);
+static int spec_is_int_op(uint32_t op) {
+  switch (op) {
+    case OpSNegate: case OpNot: case OpIAdd: case OpISub: case OpIMul: case OpUDiv: case OpSDiv: case OpUMod: case OpSRem: case OpSMod: case OpShiftRightLogical:
+    case OpShiftRightArithmetic: case OpShiftLeftLogical: case OpBitwiseOr: case OpBitwiseXor: case OpBitwiseAnd: case OpLogicalOr: case OpLogicalAnd: case OpLogicalEqual:
+    case OpLogicalNotEqual: case OpIEqual: case OpINotEqual: case OpULessThan: case OpULessThanEqual: case OpUGreaterThan: case OpUGreaterThanEqual: case OpSLessThan:
+    case OpSLessThanEqual: case OpSGreaterThan: case OpSGreaterThanEqual:
+      return 1;
+    default: return 0;
+  }
+}
+static uint32_t spec_half_round(uint32_t u) {
+  const uint32_t sign = u & 0x80000000u;
+  const uint32_t exp = (u >> 23) & 0xFFu;
+  const uint32_t mant = u & 0x7FFFFFu;
+  if (exp == 0xFFu) return mant ? (sign | 0x7FC00000u) : u;   /* (NaN: a NaN; infinity: itself) */
+  if (exp == 0 && mant == 0) return sign;
+  int32_t e = (int32_t)exp - 127 + 15;
+  if (e >= 31) return sign | 0x7F800000u;                     /* (too large: an infinity) */
+  if (e <= 0) return sign;                                    /* (too small: signed zero, as the spec says) */
+  uint32_t low = mant >> 13, rest = mant & 0x1FFFu;
+  if (rest > 0x1000u || (rest == 0x1000u && (low & 1u))) ++low;
+  uint32_t h = (sign ? 0x8000u : 0u) | ((uint32_t)e << 10) | low;
+  uint32_t he = (h >> 10) & 0x1Fu, hm = h & 0x3FFu;
+  if (he >= 31) return (h & 0x8000u ? 0x80000000u : 0u) | 0x7F800000u;
+  return (h & 0x8000u ? 0x80000000u : 0u) | ((he + 112u) << 23) | (hm << 13);
+}
+
+static int make_spec_constant_op(Mod *m, uint32_t off, uint32_t type, uint32_t id, Val *v) {
+  const uint32_t len = LEN(off), op = len > 3 ? m->w[off + 3] : 0;
+  const uint32_t no = len > 4 ? len - 4 : 0;   /* (operand words after the opcode) */
+  Type *rt = get_type(m, type);
+  if (!rt) return sp_fail(m, "OpSpecConstantOp of an unknown type");
+  /* Composite operations over constants. */
+  if (op == OpVectorShuffle) {
+    if (no < 2) return sp_fail(m, "OpSpecConstantOp VectorShuffle with too few operands");
+    Val *a = val_of(m, m->w[off + 4]), *b = val_of(m, m->w[off + 5]);
+    if (!a || !b) return 1;
+    if (a->nleaf != 1 || b->nleaf != 1 || rt->kind != T_VEC) return sp_fail(m, "OpSpecConstantOp VectorShuffle shape");
+    uint32_t n = rt->count;
+    if (n < 2 || n > 4 || no - 2 < n) return sp_fail(m, "OpSpecConstantOp VectorShuffle shape");
+    uint32_t vals[4] = {0, 0, 0, 0};
+    for (uint32_t c = 0; c < n; ++c) {
+      const uint32_t sel = m->w[off + 6 + c];
+      if (sel == 0xFFFFFFFFu) vals[c] = 0;
+      else if (sel < a->leaf[0].n) vals[c] = spec_comp(&a->leaf[0], sel);
+      else if (sel - a->leaf[0].n < b->leaf[0].n) vals[c] = spec_comp(&b->leaf[0], sel - a->leaf[0].n);
+      else return sp_fail(m, "OpSpecConstantOp VectorShuffle component out of range");
+    }
+    imm_leaf(&v->leaf[0], (sp_u8)n, get_type(m, rt->elem)->cls, vals[0], vals[1], vals[2], vals[3]);
+    return 0;
+  }
+  if (op == OpCompositeExtract || op == OpCompositeInsert) {
+    const int insert = op == OpCompositeInsert;
+    if (no < (uint32_t)(insert ? 2 : 1)) return sp_fail(m, "OpSpecConstantOp composite operation with too few operands");
+    Val *obj = insert ? val_of(m, m->w[off + 4]) : 0;
+    Val *c = val_of(m, m->w[off + (insert ? 5 : 4)]);
+    if (!c || (insert && !obj)) return 1;
+    const uint32_t first = off + (insert ? 6 : 5), nidx = no - (insert ? 2u : 1u);
+    for (uint32_t i = 0; i < c->nleaf; ++i)
+      if (c->leaf[i].op.file != OF_IMM) return sp_fail(m, "OpSpecConstantOp composite operand that is not a constant");
+    uint32_t leaf0 = 0, out_type = 0;
+    int comp = -1;
+    if (walk_path(m, c->type, &m->w[first], nidx, &leaf0, &comp, &out_type)) return 1;
+    if (!insert) {
+      if (comp >= 0) {
+        if (leaf0 >= c->nleaf) return sp_fail(m, "OpSpecConstantOp CompositeExtract shape");
+        const uint32_t bits = spec_comp(&c->leaf[leaf0], (uint32_t)comp);
+        Type *et = rt->kind == T_VEC ? get_type(m, rt->elem) : rt;
+        imm_leaf(&v->leaf[0], 1, et ? et->cls : CLS_I, bits, 0, 0, 0);
+      } else {
+        if (rt->kind == T_VEC) {
+          if (leaf0 >= c->nleaf) return sp_fail(m, "OpSpecConstantOp CompositeExtract shape");
+          v->leaf[0] = c->leaf[leaf0];
+          v->leaf[0].n = (sp_u8)rt->count;
+          v->leaf[0].op.ncomp = (sp_u8)rt->count;
+          v->leaf[0].cls = get_type(m, rt->elem)->cls;
+        } else {
+          if (leaf0 + v->nleaf > c->nleaf) return sp_fail(m, "OpSpecConstantOp CompositeExtract shape");
+          for (uint32_t i = 0; i < v->nleaf; ++i) v->leaf[i] = c->leaf[leaf0 + i];
+        }
+      }
+      return 0;
+    }
+    /* insert: the composite with the object at the path */
+    if (v->nleaf != c->nleaf) return sp_fail(m, "OpSpecConstantOp CompositeInsert shape");
+    for (uint32_t i = 0; i < c->nleaf; ++i) v->leaf[i] = c->leaf[i];
+    for (uint32_t i = 0; i < obj->nleaf; ++i)
+      if (obj->leaf[i].op.file != OF_IMM) return sp_fail(m, "OpSpecConstantOp composite operand that is not a constant");
+    if (comp >= 0) {
+      if (leaf0 >= v->nleaf) return sp_fail(m, "OpSpecConstantOp CompositeInsert shape");
+      uint32_t vals[4];
+      const sp_u8 n = v->leaf[leaf0].n;
+      for (uint32_t k = 0; k < 4; ++k) vals[k] = spec_comp(&v->leaf[leaf0], k < (uint32_t)n ? k : (uint32_t)n - 1);
+      if ((uint32_t)comp < n) vals[comp] = spec_comp(&obj->leaf[0], 0);
+      imm_leaf(&v->leaf[leaf0], n, v->leaf[leaf0].cls, vals[0], vals[1], vals[2], vals[3]);
+    } else {
+      if (leaf0 + obj->nleaf > v->nleaf) return sp_fail(m, "OpSpecConstantOp CompositeInsert shape");
+      for (uint32_t i = 0; i < obj->nleaf; ++i) v->leaf[leaf0 + i] = obj->leaf[i];
+    }
+    return 0;
+  }
+  if (op == OpSelect) {
+    if (no < 3) return sp_fail(m, "OpSpecConstantOp Select with too few operands");
+    Val *c = val_of(m, m->w[off + 4]), *a = val_of(m, m->w[off + 5]), *b = val_of(m, m->w[off + 6]);
+    if (!c || !a || !b) return 1;
+    for (uint32_t i = 0; i < a->nleaf; ++i)
+      if (a->leaf[i].op.file != OF_IMM || c->leaf[i < c->nleaf ? i : 0].op.file != OF_IMM) return sp_fail(m, "OpSpecConstantOp Select operand that is not a constant");
+    Leaf shape[SP_MAX_ID_LEAVES];
+    uint32_t count = 0;
+    if (leaves_of(m, type, shape, &count, SP_MAX_ID_LEAVES) || count != a->nleaf || count != b->nleaf) return sp_fail(m, "OpSpecConstantOp Select shape");
+    for (uint32_t i = 0; i < count; ++i) {
+      const Leaf *cl = c->nleaf == 1 ? &c->leaf[0] : &c->leaf[i < c->nleaf ? i : 0];
+      const Leaf *al = &a->leaf[i], *bl = &b->leaf[i];
+      if (al->op.file != OF_IMM || bl->op.file != OF_IMM) return sp_fail(m, "OpSpecConstantOp Select operand that is not a constant");
+      uint32_t vals[4] = {0, 0, 0, 0};
+      for (uint32_t k = 0; k < shape[i].n; ++k) vals[k] = spec_bool(spec_comp(cl, cl->n == 1 ? 0 : k)) ? spec_comp(al, k) : spec_comp(bl, k);
+      imm_leaf(&v->leaf[i], shape[i].n, shape[i].cls, vals[0], vals[1], vals[2], vals[3]);
+    }
+    return 0;
+  }
+  if (!spec_is_int_op(op) && op != OpLogicalNot && op != OpSConvert && op != OpUConvert && op != OpFConvert && op != OpQuantizeToF16)
+    return sp_fail2(m, "unsupported OpSpecConstantOp opcode", op);
+  const int one_operand = spec_unary_op(op);
+  if (no < (uint32_t)(one_operand ? 1 : 2)) return sp_fail(m, "OpSpecConstantOp with too few operands");
+  Val *a = val_of(m, m->w[off + 4]), *b = one_operand ? 0 : val_of(m, m->w[off + 5]);
+  if (!a || (!one_operand && !b)) return 1;
+  for (uint32_t i = 0; i < a->nleaf; ++i)
+    if (a->leaf[i].op.file != OF_IMM) return sp_fail(m, "OpSpecConstantOp operand that is not a constant");
+  if (b) for (uint32_t i = 0; i < b->nleaf; ++i)
+    if (b->leaf[i].op.file != OF_IMM) return sp_fail(m, "OpSpecConstantOp operand that is not a constant");
+  Leaf shape[SP_MAX_ID_LEAVES];
+  uint32_t count = 0;
+  if (leaves_of(m, type, shape, &count, SP_MAX_ID_LEAVES)) return 1;
+  if (count != v->nleaf) return sp_fail(m, "OpSpecConstantOp shape");
+  for (uint32_t i = 0; i < count; ++i) {
+    const Leaf *al = &a->leaf[i < a->nleaf ? i : 0];
+    const Leaf *bl = b ? &b->leaf[i < b->nleaf ? i : 0] : 0;
+    if (al->n != shape[i].n && !(al->n == 1)) return sp_fail(m, "OpSpecConstantOp operand shape");
+    if (bl && bl->n != shape[i].n && !(bl->n == 1)) return sp_fail(m, "OpSpecConstantOp operand shape");
+    uint32_t vals[4] = {0, 0, 0, 0};
+    for (uint32_t k = 0; k < shape[i].n; ++k) {
+      const uint32_t av = spec_comp(al, k), bv = bl ? spec_comp(bl, k) : 0;
+      if (op == OpLogicalNot) vals[k] = spec_bool_bits(!spec_bool(av));
+      else if (op == OpSConvert || op == OpUConvert || op == OpFConvert) vals[k] = av;
+      else if (op == OpQuantizeToF16) vals[k] = spec_half_round(av);
+      else vals[k] = spec_int_op(op, av, bv);
+    }
+    imm_leaf(&v->leaf[i], shape[i].n, shape[i].cls, vals[0], vals[1], vals[2], vals[3]);
+  }
+  return 0;
+}
+
 static int spec_value(Mod *m, uint32_t id, uint32_t *value) {
   uint32_t spec = 0;
   if (!deco_find(m, id, 0xFFFFFFFFu, DecoSpecId, &spec)) return 0;
@@ -52,6 +270,8 @@ static int make_constant(Mod *m, uint32_t off) {
     uint32_t value = len > 3 ? m->w[off + 3] : 0, sv;
     if (op == OpSpecConstant && spec_value(m, id, &sv)) value = sv;
     imm_leaf(&v->leaf[0], 1, t->cls, value, 0, 0, 0);
+  } else if (op == OpSpecConstantOp) {
+    if (make_spec_constant_op(m, off, type, id, v)) return 1;
   } else if (op == OpConstantNull) {
     Leaf shape[SP_MAX_ID_LEAVES];
     uint32_t count = 0;
@@ -388,11 +608,9 @@ int spv_reflect(SpvModule *m, uint32_t stage, const char *entry_name, const uint
         if ((op >= OpTypeVoid && op <= OpTypeSampledImage) || op == OpTypeArray || op == OpTypeRuntimeArray || op == OpTypeStruct || op == OpTypePointer || op == OpTypeFunction) {
           if (make_type(m, off)) return 1;
           if (m->w[off + 1] < m->bound) m->inst[m->w[off + 1]] = off;
-        } else if ((op >= OpConstantTrue && op <= OpConstantNull && op != 45) || (op >= OpSpecConstantTrue && op <= OpSpecConstantComposite)) {
+        } else if ((op >= OpConstantTrue && op <= OpConstantNull && op != 45) || (op >= OpSpecConstantTrue && op <= OpSpecConstantOp)) {
           if (make_constant(m, off)) return 1;
           if (m->w[off + 2] < m->bound) m->inst[m->w[off + 2]] = off;
-        } else if (op == OpSpecConstantOp) {
-          return sp_fail(m, "OpSpecConstantOp");
         } else if (op == OpVariable) {
           if (m->w[off + 2] < m->bound) m->inst[m->w[off + 2]] = off;
         } else if (op == OpFunction) {

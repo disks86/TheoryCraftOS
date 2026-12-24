@@ -269,7 +269,7 @@ typedef struct Shader {
   int ints;                      /* it reads integer constants (the counts of its loops): 16 registers from `int_register` on */
   UINT int_register;
   UINT registers;                /* all it takes of a draw's block */
-  UINT major;                    /* its shader model */
+  UINT major, minor;             /* its shader model */
   UINT state;                    /* the first of its state registers (a pixel shader's alpha test and fog, a vertex shader's half pixel: sm_to_dxbc.h) */
   UINT fill;                     /* a pixel shader: the first of its fill registers, one a sampler up to sampler_count (what a texture's format has not reads 1) */
   UINT sampler_count;            /* a pixel shader: the highest sampler it reads, and one */
@@ -281,7 +281,7 @@ typedef struct Shader {
   UINT samplers_read;            /* a pixel shader: the samplers it reads, a bit each */
   /* a pixel shader translated again for draws with depth textures on some of its samplers (`mask`: which; their lookups compare - sm_translate_depth):
    * made when a draw first comes with that mask, each with a number of its own for the pipelines' keys */
-  struct { UINT mask, id, bytes; BYTE *dxbc; } depth[DEPTH_VARIANTS];
+  struct { UINT mask, projected, id, bytes; BYTE *dxbc; } depth[DEPTH_VARIANTS];
   UINT depth_count;
 } Shader;
 

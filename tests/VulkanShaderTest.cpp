@@ -302,7 +302,8 @@ void test_fuzz() {
   uint32_t translated = 0, refused = 0;
   uint32_t seed = 12345;
   auto next = [&]() { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
-  for (const char* name : {"basic.vert.spv", "basic.frag.spv", "math.frag.spv", "cs_add.comp.spv", "cs_shared_opt.comp.spv", "vk_ssbo.vert.spv", "cs_dyn_opt.comp.spv", "vk_cube_opt.frag.spv"}) {
+  for (const char* name : {"basic.vert.spv", "basic.frag.spv", "math.frag.spv", "cs_add.comp.spv", "cs_shared_opt.comp.spv", "vk_ssbo.vert.spv", "cs_dyn_opt.comp.spv", "vk_cube_opt.frag.spv",
+                           "vk_feat_rowmajor.comp.spv", "vk_feat_specop.comp.spv", "vk_feat_arraylen.comp.spv", "vk_feat_cmpexch.comp.spv"}) {
     const std::vector<uint32_t> words = read_spirv(name);
     const uint32_t stage = strstr(name, ".vert") ? SPV_STAGE_VERTEX : strstr(name, ".comp") ? SPV_STAGE_COMPUTE : SPV_STAGE_FRAGMENT;
     for (uint32_t cut = 5; cut < words.size(); cut += 7) {
@@ -774,6 +775,179 @@ void test_vertex_storage() {
   CHECK(io.position.x == 3.0f && io.position.y == 6.0f && io.position.z == 0.5f && io.position.w == 1.0f);
 }
 
+// Row-major matrices in a push constant block and a storage buffer: whole-matrix loads, constant and dynamic column/component access, matrix * vector, and
+// the layout of the memory (rows one MatrixStride apart, columns contiguous inside a row).
+void test_feature_rowmajor() {
+  HostAllocator allocator;
+  Translated t = translate(read_spirv("vk_feat_rowmajor.comp.spv"), SPV_STAGE_COMPUTE);
+  if (!t.ok) printf("  vk_feat_rowmajor: %s\n", t.error.c_str());
+  CHECK(t.ok);
+  if (!t.ok) return;
+  CHECK(t.cb_vec4.size() == 1 && t.cb_vec4[0] == 4);
+  CHECK(t.storage_slot[0] == 0);
+  NtStatus s = 0;
+  UniquePointer<D3d9Program> p = compile(allocator, t, &s);
+  if (s != status::kSuccess) printf("  vk_feat_rowmajor: the kernel refused the DXBC (0x%x)\n", s);
+  CHECK(s == status::kSuccess && p);
+  if (!p) return;
+  std::vector<uint8_t> pc(64, 0), buf(64 + 2 * 16 * 4, 0);
+  // push constant mat2x3 (2 columns, 3 rows), row-major, MatrixStride 16: M[row][col] = 1 + 2 * row + col
+  for (uint32_t r = 0; r < 3; ++r)
+    for (uint32_t c = 0; c < 2; ++c) {
+      const float v = 1.0f + 2.0f * static_cast<float>(r) + static_cast<float>(c);
+      put_floats(pc, r * 16 + c * 4, &v, 1);
+    }
+  const float tail = 0.5f;
+  put_floats(pc, 48, &tail, 1);
+  // storage buffer mat3 (3 columns, 3 rows), row-major, MatrixStride 16: M[row][col] = 10 + 3 * row + col
+  for (uint32_t r = 0; r < 3; ++r)
+    for (uint32_t c = 0; c < 3; ++c) {
+      const float v = 10.0f + 3.0f * static_cast<float>(r) + static_cast<float>(c);
+      put_floats(buf, r * 16 + c * 4, &v, 1);
+    }
+  const float btail = 0.25f;
+  put_floats(buf, 48 + 4, &btail, 1);
+  std::vector<uint8_t>* buffers[graphics::kMaxStorageBuffers] = {};
+  buffers[t.storage_slot[0]] = &buf;
+  dispatch(*p, 2, buffers, pc.data());
+  for (uint32_t g = 0; g < 2; ++g) {
+    const float expected[16] = {210.0f, 430.0f, 650.0f, 0.5f, 2.0f, 5.0f, 80.0f, 101.0f, 122.0f, 16.0f + static_cast<float>(g),
+                                10.0f + 3.0f * static_cast<float>(g), 17.0f, 10.0f, 0.25f, 1.0f + static_cast<float>(g), 5.0f + static_cast<float>(g)};
+    for (uint32_t i = 0; i < 16; ++i) {
+      const float got = get_float(buf, 64 + (g * 16 + i) * 4);
+      if (fabsf(got - expected[i]) > 1e-4f) {
+        printf("  vk_feat_rowmajor group %u out[%u] = %g, expected %g\n", g, i, got, expected[i]);
+        CHECK(fabsf(got - expected[i]) <= 1e-4f);
+      }
+    }
+  }
+}
+
+static uint32_t half_round(uint32_t u) {
+  const uint32_t sign = u & 0x80000000u, exp = (u >> 23) & 0xFFu, mant = u & 0x7FFFFFu;
+  if (exp == 0xFFu) return mant ? (sign | 0x7FC00000u) : u;
+  if (exp == 0 && mant == 0) return sign;
+  const int32_t e = static_cast<int32_t>(exp) - 127 + 15;
+  if (e >= 31) return sign | 0x7F800000u;
+  if (e <= 0) return sign;
+  uint32_t low = mant >> 13, rest = mant & 0x1FFFu;
+  if (rest > 0x1000u || (rest == 0x1000u && (low & 1u))) ++low;
+  const uint32_t h = (sign ? 0x8000u : 0u) | (static_cast<uint32_t>(e) << 10) | low;
+  const uint32_t he = (h >> 10) & 0x1Fu, hm = h & 0x3FFu;
+  if (he >= 31) return (h & 0x8000u ? 0x80000000u : 0u) | 0x7F800000u;
+  return (h & 0x8000u ? 0x80000000u : 0u) | ((he + 112u) << 23) | (hm << 13);
+}
+
+// OpSpecConstantOp: every operation the Shader capability allows for it, with the default values and with specialization values supplied.
+void test_feature_spec_constant_op() {
+  HostAllocator allocator;
+  struct Case {
+    const char* label;
+    uint32_t A, B;
+    int32_t SA, SB;
+    bool T, F;
+    uint32_t FC;
+  };
+  const Case cases[] = {{"defaults", 17, 5, -7, 3, true, false, 0x3F800001u}, {"overrides", 9, 4, -9, -4, false, true, 0x3FC00001u}};
+  for (const Case& c : cases) {
+    const uint32_t spec_ids[7] = {0, 1, 2, 3, 4, 5, 6};
+    const uint32_t spec_values[7] = {c.A, c.B, static_cast<uint32_t>(c.SA), static_cast<uint32_t>(c.SB), c.T ? 1u : 0u, c.F ? 1u : 0u, c.FC};
+    Translated t;
+    UniquePointer<D3d9Program> p = strcmp(c.label, "defaults") == 0 ? compile_compute(allocator, "vk_feat_specop.comp.spv", &t)
+                                                                     : compile_compute(allocator, "vk_feat_specop.comp.spv", &t, spec_ids, spec_values, 7);
+    if (!p) continue;
+    std::vector<uint8_t> buf(36 * 4, 0), constants(16, 0);
+    std::vector<uint8_t>* buffers[graphics::kMaxStorageBuffers] = {};
+    buffers[t.storage_slot[0]] = &buf;
+    dispatch(*p, 1, buffers, constants.data());
+    std::vector<uint32_t> want(36, 0);
+    const uint32_t A = c.A, B = c.B;
+    const int32_t SA = c.SA, SB = c.SB;
+    const bool T = c.T, F = c.F;
+    auto sel = [](bool b) { return b ? 1u : 0u; };
+    want[0] = A, want[1] = B, want[2] = A + B, want[3] = A - B, want[4] = A * B, want[5] = A / B, want[6] = A % B;
+    want[7] = static_cast<uint32_t>(SA / SB), want[8] = static_cast<uint32_t>(SA % SB);
+    {
+      int32_t r = SA % SB;
+      if (r != 0 && ((r < 0) != (SB < 0))) r += SB;
+      want[9] = static_cast<uint32_t>(r);
+    }
+    want[10] = A >> (2 & 31), want[11] = static_cast<uint32_t>(SA >> 1), want[12] = B << 3;
+    want[13] = A | B, want[14] = A ^ B, want[15] = A & B, want[16] = ~A, want[17] = 0u - static_cast<uint32_t>(SA);
+    want[18] = sel(A == B), want[19] = sel(SA < SB), want[20] = sel(A > B), want[21] = sel(!T), want[22] = sel(T && T), want[23] = sel(T || F), want[24] = sel(!F);
+    want[25] = T ? A : B, want[26] = !T ? A : B;
+    want[27] = A, want[28] = A, want[29] = B, want[30] = A, want[31] = 99;
+    want[32] = A, want[33] = static_cast<uint32_t>(SA), want[34] = c.FC, want[35] = half_round(c.FC);
+    for (uint32_t i = 0; i < 36; ++i) {
+      const uint32_t got = get_u32(buf, i * 4);
+      if (got != want[i]) {
+        printf("  vk_feat_specop %s slot %u = 0x%08x, expected 0x%08x\n", c.label, i, got, want[i]);
+        CHECK(got == want[i]);
+      }
+    }
+  }
+}
+
+// OpArrayLength of a storage buffer's runtime array: the bytes of the bound buffer less the array's offset, divided by its element's stride;
+// tested with float and vec2 elements and different buffer sizes, including reading elements at the end the length names.
+void test_feature_array_length() {
+  HostAllocator allocator;
+  Translated t;
+  UniquePointer<D3d9Program> p = compile_compute(allocator, "vk_feat_arraylen.comp.spv", &t);
+  if (!p) return;
+  CHECK(t.storage_slot[0] == graphics::kMaxUavBuffers && t.storage_slot[1] == graphics::kMaxUavBuffers + 1 && t.storage_slot[2] == 0);
+  const uint32_t counts[3][2] = {{5, 3}, {1, 1}, {12, 4}};
+  for (const auto& cm : counts) {
+    const uint32_t n = cm[0], m = cm[1];
+    std::vector<uint8_t> in1(4 + 4 * n, 0), in2(8 + 8 * m, 0), out(24, 0);
+    put_u32(in1, 0, 0xDEADBEEFu);
+    for (uint32_t i = 0; i < n; ++i) {
+      const float f = 1.5f + 0.5f * static_cast<float>(i);
+      put_floats(in1, 4 + 4 * i, &f, 1);
+    }
+    put_u32(in2, 0, 77);
+    for (uint32_t j = 0; j < m; ++j) {
+      const float x = 1.0f + 2.0f * static_cast<float>(j), y = 2.0f + 2.0f * static_cast<float>(j);
+      put_floats(in2, 8 + 8 * j, &x, 1);
+      put_floats(in2, 8 + 8 * j + 4, &y, 1);
+    }
+    std::vector<uint8_t>* buffers[graphics::kMaxStorageBuffers] = {};
+    buffers[t.storage_slot[0]] = &in1, buffers[t.storage_slot[1]] = &in2, buffers[t.storage_slot[2]] = &out;
+    std::vector<uint8_t> constants(16, 0);
+    dispatch(*p, 1, buffers, constants.data());
+    CHECK(get_u32(out, 0) == n);
+    CHECK(get_u32(out, 12) == m);
+    CHECK(fabsf(get_float(out, 4) - 1.5f) < 1e-6f);
+    CHECK(fabsf(get_float(out, 8) - (1.5f + 0.5f * static_cast<float>(n - 1))) < 1e-6f);
+    CHECK(fabsf(get_float(out, 16) - (1.0f + 2.0f * static_cast<float>(m - 1))) < 1e-6f);
+    CHECK(fabsf(get_float(out, 20) - (2.0f + 2.0f * static_cast<float>(m - 1))) < 1e-6f);
+    if (get_u32(out, 0) != n || get_u32(out, 12) != m) printf("  vk_feat_arraylen n=%u m=%u: got count %u n2 %u\n", n, m, get_u32(out, 0), get_u32(out, 12));
+  }
+}
+
+// OpAtomicCompareExchange (and the weak form) on a storage buffer and Workgroup memory.
+void test_feature_atomic_compare_exchange() {
+  HostAllocator allocator;
+  Translated t;
+  UniquePointer<D3d9Program> p = compile_compute(allocator, "vk_feat_cmpexch.comp.spv", &t);
+  if (!p) return;
+  CHECK(t.storage_slot[0] == 0);
+  std::vector<uint8_t> buf(36, 0), constants(16, 0);
+  put_u32(buf, 0, 5);
+  for (uint32_t i = 0; i < 8; ++i) put_u32(buf, 4 + 4 * i, 0xFFFFFFFFu);
+  std::vector<uint8_t>* buffers[graphics::kMaxStorageBuffers] = {};
+  buffers[t.storage_slot[0]] = &buf;
+  dispatch(*p, 1, buffers, constants.data());
+  CHECK(static_cast<int32_t>(get_u32(buf, 0)) == 11);
+  CHECK(static_cast<int32_t>(get_u32(buf, 4)) == 5);
+  CHECK(static_cast<int32_t>(get_u32(buf, 8)) == 9);
+  CHECK(static_cast<int32_t>(get_u32(buf, 12)) == 9);
+  CHECK(static_cast<int32_t>(get_u32(buf, 20)) == 0);
+  CHECK(static_cast<int32_t>(get_u32(buf, 24)) == 11);
+  CHECK(static_cast<int32_t>(get_u32(buf, 28)) == 42);
+  CHECK(static_cast<int32_t>(get_u32(buf, 16)) == -1 && static_cast<int32_t>(get_u32(buf, 32)) == -1);
+}
+
 // Things the translator names as not taken must say so.
 void test_refusals() {
   const std::vector<uint32_t> words = read_spirv("basic.frag.spv");
@@ -806,6 +980,11 @@ int main() {
   test_textures_outside_pixels();
   test_many_inputs();
   test_vertex_storage();
+  printf("features\n");
+  test_feature_rowmajor();
+  test_feature_spec_constant_op();
+  test_feature_array_length();
+  test_feature_atomic_compare_exchange();
   printf("refusals\n");
   test_refusals();
   printf("fuzz\n");

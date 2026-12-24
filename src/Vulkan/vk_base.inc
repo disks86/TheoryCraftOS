@@ -40,9 +40,11 @@ typedef struct Caps {
 enum { CAP_ACCELERATED = 1, CAP_STENCIL = 2, CAP_MIPMAPS = 4, CAP_TEXTURES = 8, CAP_PROGRAMMABLE_VERTEX = 16, CAP_PROGRAMMABLE_PIXEL = 32, CAP_BLEND_CONSTANT = 64 };
 /* graphics::DeviceFeature2 bits (src/Graphics/Graphics3D/IGraphicsDevice.hpp) */
 enum {
-  FEAT2_LAYERED_TARGETS = 1u << 1, FEAT2_DEPTH_TEXTURES = 1u << 2, FEAT2_RASTERIZER_STATE = 1u << 7, FEAT2_VIEWPORTS = 1u << 12,
-  FEAT2_MIPMAPPED_LAYERS = 1u << 23, FEAT2_DEPTH_COPIES = 1u << 24, FEAT2_SAMPLE_COPIES = 1u << 29, FEAT2_DEPTH_BOUNDS = 1u << 30
+  FEAT2_LAYERED_TARGETS = 1u << 1, FEAT2_DEPTH_TEXTURES = 1u << 2, FEAT2_RASTERIZER_STATE = 1u << 7, FEAT2_SAMPLER_STATE = 1u << 11,
+  FEAT2_VIEWPORTS = 1u << 12, FEAT2_MIPMAPPED_LAYERS = 1u << 23, FEAT2_DEPTH_COPIES = 1u << 24, FEAT2_SAMPLE_COPIES = 1u << 29, FEAT2_DEPTH_BOUNDS = 1u << 30
 };
+/* graphics::DeviceFeature3 bits */
+enum { FEAT3_SEPARATE_FILL_MODES = 1u << 28, FEAT3_PROVOKING_VERTEX_LAST = 1u << 29, FEAT3_POINT_SIZE = 1u << 30, FEAT3_POLYGON_MODES = 1u << 31 };
 /* graphics::DeviceFeature bits (src/Graphics/Graphics3D/IGraphicsDevice.hpp) */
 enum {
   FEAT_BLEND_STATE = 1u << 0, FEAT_TEXEL_ACCESS = 1u << 1, FEAT_SYSTEM_INPUTS = 1u << 2, FEAT_INSTANCING = 1u << 3, FEAT_LINES = 1u << 4, FEAT_MULTIPLE_TARGETS = 1u << 5, FEAT_FLOAT_FORMATS = 1u << 6,
@@ -160,6 +162,7 @@ typedef struct View {
 typedef struct Sampler {
   uint32_t filter, mip_filter, addr_u, addr_v;
   float lod_bias, min_lod, max_lod;
+  uint32_t max_anisotropy;   /* 1 .. 16 (graphics::kMaxAnisotropy); above 1 with linear filtering */
 } Sampler;
 
 typedef struct Shader {

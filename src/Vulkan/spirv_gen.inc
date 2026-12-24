@@ -272,7 +272,39 @@ typedef struct CbRead {
   uint32_t res;
   uint32_t dyn_on, dyn_reg, dyn_comp;
   uint32_t mstride;
+  sp_u8 mrow;                  /* row-major matrix (or a vector column of one) */
 } CbRead;
+
+/* One scalar component of a uniform block at `offset` bytes. */
+static int cb_scalar(Mod *m, const CbRead *rd, uint32_t offset, sp_u8 cls, Leaf *out) {
+  uint32_t comp = (offset % 16) / 4;
+  if (offset % 4 || comp + 1 > 4) return sp_fail(m, "a uniform member straddles two 16 byte registers");
+  Leaf l;
+  sp_zero(&l, sizeof l);
+  l.op.file = OF_CB;
+  l.op.idx = m->res[rd->res].slot;
+  l.op.idx2 = offset / 16;
+  l.op.ncomp = 1;
+  for (uint32_t i = 0; i < 4; ++i) l.op.swz[i] = (sp_u8)comp;
+  if (rd->dyn_on) l.op.rel = 1, l.op.rel_reg = rd->dyn_reg, l.op.rel_comp = (sp_u8)rd->dyn_comp;
+  l.n = 1, l.cls = cls;
+  *out = l;
+  return 0;
+}
+
+/* A vector leaf assembled from scalar uniform reads at offsets `offset + r * stride`. */
+static int cb_strided_vec(Mod *m, const CbRead *rd, uint32_t offset, uint32_t stride, uint32_t n, sp_u8 cls, Leaf *out) {
+  if (n < 1 || n > 4) return sp_fail(m, "uniform vector shape");
+  Leaf parts[4];
+  const Leaf *ptrs[4];
+  sp_u8 comps[4];
+  for (uint32_t r = 0; r < n; ++r) {
+    if (cb_scalar(m, rd, offset + r * stride, cls, &parts[r])) return 1;
+    ptrs[r] = &parts[r], comps[r] = 0;
+  }
+  *out = gather(m, ptrs, comps, (int)n, cls);
+  return 0;
+}
 
 static int cb_leaves(Mod *m, const CbRead *rd, uint32_t tid, uint32_t offset, Leaf *out, uint32_t *k) {
   Type *t = get_type(m, tid);
@@ -280,11 +312,17 @@ static int cb_leaves(Mod *m, const CbRead *rd, uint32_t tid, uint32_t offset, Le
   switch (t->kind) {
     case T_BOOL: case T_INT: case T_FLOAT: case T_VEC: {
       uint32_t n = t->kind == T_VEC ? t->count : 1;
+      Type *e = t->kind == T_VEC ? get_type(m, t->elem) : t;
+      if (rd->mrow && t->kind == T_VEC) {   /* a column of a row-major matrix: one component per row */
+        uint32_t stride = rd->mstride ? rd->mstride : 4 * n;
+        if (cb_strided_vec(m, rd, offset, stride, n, e->cls, &out[*k])) return 1;
+        ++*k;
+        return 0;
+      }
       uint32_t comp = (offset % 16) / 4;
       if (offset % 4 || comp + n > 4) return sp_fail(m, "a uniform member straddles two 16 byte registers");
       Leaf l;
       sp_zero(&l, sizeof l);
-      Type *e = t->kind == T_VEC ? get_type(m, t->elem) : t;
       l.op.file = OF_CB;
       l.op.idx = m->res[rd->res].slot;
       l.op.idx2 = offset / 16;
@@ -296,23 +334,36 @@ static int cb_leaves(Mod *m, const CbRead *rd, uint32_t tid, uint32_t offset, Le
       return 0;
     }
     case T_MAT:
+      if (rd->mrow) {   /* rows are one MatrixStride apart; column c has its components at row r * stride + c * 4 */
+        Type *col = get_type(m, t->elem);
+        uint32_t rows = col ? col->count : 0;
+        uint32_t stride = rd->mstride ? rd->mstride : 16;
+        for (uint32_t c = 0; c < t->count; ++c) {
+          if (cb_strided_vec(m, rd, offset + c * 4, stride, rows, CLS_F, &out[*k])) return 1;
+          ++*k;
+        }
+        return 0;
+      }
       for (uint32_t c = 0; c < t->count; ++c)
         if (cb_leaves(m, rd, t->elem, offset + c * rd->mstride, out, k)) return 1;
       return 0;
     case T_ARRAY: {
       uint32_t stride = 0;
-      if (!deco_find(m, tid, 0xFFFFFFFFu, DecoArrayStride, &stride)) stride = block_bytes(m, t->elem, 0, 0), stride = (stride + 15) & ~15u;
+      if (!deco_find(m, tid, 0xFFFFFFFFu, DecoArrayStride, &stride)) {
+        stride = block_bytes_ex(m, t->elem, 0, 0, rd->mrow, rd->mstride);
+        stride = (stride + 15) & ~15u;
+      }
       for (uint32_t i = 0; i < t->count; ++i)
         if (cb_leaves(m, rd, t->elem, offset + i * stride, out, k)) return 1;
       return 0;
     }
     case T_STRUCT:
       for (uint32_t i = 0; i < t->nmem; ++i) {
-        uint32_t off = 0, ms = 16;
+        uint32_t off = 0, ms = 0;
         deco_find(m, tid, i, DecoOffset, &off);
-        if (deco_find(m, tid, i, DecoRowMajor, 0)) return sp_fail(m, "row-major matrices in uniform blocks");
         CbRead inner = *rd;
-        inner.mstride = deco_find(m, tid, i, DecoMatrixStride, &ms) ? ms : rd->mstride;
+        inner.mrow = deco_find(m, tid, i, DecoRowMajor, 0) ? 1 : 0;
+        inner.mstride = deco_find(m, tid, i, DecoMatrixStride, &ms) ? ms : (inner.mrow ? 16 : rd->mstride);
         if (cb_leaves(m, &inner, t->mem[i], offset + off, out, k)) return 1;
       }
       return 0;
@@ -393,8 +444,21 @@ static void mem_store_leaf(Mod *m, const Val *p, uint32_t offset, const Leaf *v)
   add_src(i, &value, value.n);
 }
 
-/* Loads (store == 0) or stores the leaves of a value of type `tid` at `offset`; `mstride` the MatrixStride in force (0: none). */
-static int mem_walk(Mod *m, const Val *p, uint32_t tid, uint32_t offset, uint32_t mstride, Leaf *leaves, uint32_t *k, uint32_t cap, int store) {
+/* A vector of memory at `offset` whose components are `stride` bytes apart (a column of a row-major matrix). */
+static Leaf mem_load_strided_vec(Mod *m, const Val *p, uint32_t offset, uint32_t stride, uint32_t n, sp_u8 cls) {
+  Leaf parts[4];
+  const Leaf *ptrs[4];
+  sp_u8 comps[4];
+  for (uint32_t r = 0; r < n; ++r) {
+    parts[r] = mem_load_leaf(m, p, offset + r * stride, 1, cls);
+    ptrs[r] = &parts[r], comps[r] = 0;
+  }
+  return gather(m, ptrs, comps, (int)n, cls);
+}
+
+/* Loads (store == 0) or stores the leaves of a value of type `tid` at `offset`; `mstride` the MatrixStride in force (0: none); rowmajor: the matrix
+ * (or a vector column of one) is stored row by row, the rows `mstride` bytes apart. */
+static int mem_walk(Mod *m, const Val *p, uint32_t tid, uint32_t offset, uint32_t mstride, int rowmajor, Leaf *leaves, uint32_t *k, uint32_t cap, int store) {
   Type *t = get_type(m, tid);
   if (!t) return sp_fail(m, "memory of an unknown type");
   switch (t->kind) {
@@ -402,30 +466,61 @@ static int mem_walk(Mod *m, const Val *p, uint32_t tid, uint32_t offset, uint32_
       if (*k >= cap) return sp_fail(m, "memory access shape");
       sp_u8 n = (sp_u8)(t->kind == T_VEC ? t->count : 1);
       sp_u8 cls = t->kind == T_VEC ? get_type(m, t->elem)->cls : t->cls;
+      if (rowmajor && t->kind == T_VEC) {
+        uint32_t stride = mstride ? mstride : 4 * n;
+        if (store) {
+          for (uint32_t r = 0; r < n; ++r) {
+            Leaf comp = component_of(&leaves[*k], (int)r);
+            mem_store_leaf(m, p, offset + r * stride, &comp);
+          }
+        } else {
+          leaves[*k] = mem_load_strided_vec(m, p, offset, stride, n, cls);
+        }
+        ++*k;
+        return 0;
+      }
       if (store) mem_store_leaf(m, p, offset, &leaves[*k]);
       else leaves[*k] = mem_load_leaf(m, p, offset, n, cls);
       ++*k;
       return 0;
     }
     case T_MAT: {
+      if (rowmajor) {
+        Type *col = get_type(m, t->elem);
+        uint32_t rows = col ? col->count : 0;
+        uint32_t stride = mstride ? mstride : 4 * t->count;
+        for (uint32_t c = 0; c < t->count; ++c) {
+          if (*k >= cap) return sp_fail(m, "memory access shape");
+          if (store) {
+            for (uint32_t r = 0; r < rows; ++r) {
+              Leaf comp = component_of(&leaves[*k], (int)r);
+              mem_store_leaf(m, p, offset + r * stride + c * 4, &comp);
+            }
+          } else {
+            leaves[*k] = mem_load_strided_vec(m, p, offset + c * 4, stride, rows, CLS_F);
+          }
+          ++*k;
+        }
+        return 0;
+      }
       uint32_t stride = mem_column_stride(m, tid, mstride);
       for (uint32_t c = 0; c < t->count; ++c)
-        if (mem_walk(m, p, t->elem, offset + c * stride, 0, leaves, k, cap, store)) return 1;
+        if (mem_walk(m, p, t->elem, offset + c * stride, 0, 0, leaves, k, cap, store)) return 1;
       return 0;
     }
     case T_ARRAY: {
       if (t->count == 0) return sp_fail(m, "a load or store of a whole runtime array");
-      uint32_t stride = mem_array_stride(m, tid);
+      uint32_t stride = mem_array_stride_ex(m, tid, rowmajor, mstride);
       for (uint32_t i = 0; i < t->count; ++i)
-        if (mem_walk(m, p, t->elem, offset + i * stride, mstride, leaves, k, cap, store)) return 1;
+        if (mem_walk(m, p, t->elem, offset + i * stride, mstride, rowmajor, leaves, k, cap, store)) return 1;
       return 0;
     }
     case T_STRUCT:
       for (uint32_t i = 0; i < t->nmem; ++i) {
         uint32_t ms = 0;
-        if (deco_find(m, tid, i, DecoRowMajor, 0)) return sp_fail(m, "row-major matrices in storage buffers");
+        int rm = deco_find(m, tid, i, DecoRowMajor, 0) ? 1 : 0;
         deco_find(m, tid, i, DecoMatrixStride, &ms);
-        if (mem_walk(m, p, t->mem[i], offset + mem_member_offset(m, tid, i), ms, leaves, k, cap, store)) return 1;
+        if (mem_walk(m, p, t->mem[i], offset + mem_member_offset(m, tid, i), ms, rm, leaves, k, cap, store)) return 1;
       }
       return 0;
     default:
@@ -506,16 +601,20 @@ static int do_access_chain(Mod *m, uint32_t off) {
       switch (t->kind) {
         case T_STRUCT: {
           if (!is_const || index >= t->nmem) return sp_fail(m, "dynamic struct index");
-          if (deco_find(m, cur, index, DecoRowMajor, 0)) return sp_fail(m, "row-major matrices in storage buffers");
           uint32_t ms = 0;
+          r->mrow = deco_find(m, cur, index, DecoRowMajor, 0) ? 1 : 0;
           r->mstride = deco_find(m, cur, index, DecoMatrixStride, &ms) ? ms : 0;
           r->byte_off += mem_member_offset(m, cur, index);
           cur = t->mem[index];
           continue;
         }
-        case T_ARRAY: stride = mem_array_stride(m, cur); break;
-        case T_MAT: stride = mem_column_stride(m, cur, r->mstride); r->mstride = 0; break;
-        case T_VEC: stride = 4; break;
+        case T_ARRAY: stride = mem_array_stride_ex(m, cur, r->mrow, r->mstride); break;
+        case T_MAT:
+          /* row-major: the columns of a row are 4 bytes apart; column-major: MatrixStride apart */
+          stride = r->mrow ? 4 : mem_column_stride(m, cur, r->mstride);
+          if (!r->mrow) r->mstride = 0;
+          break;
+        case T_VEC: stride = r->mrow ? (r->mstride ? r->mstride : 4 * t->count) : 4; r->mrow = 0; break;
         default: return sp_fail(m, "bad access chain");
       }
       if (is_const) {
@@ -532,17 +631,18 @@ static int do_access_chain(Mod *m, uint32_t off) {
       switch (t->kind) {
         case T_STRUCT: {
           if (!is_const || index >= t->nmem) return sp_fail(m, "dynamic struct index");
-          uint32_t o = 0, ms;
+          uint32_t o = 0, ms = 0;
           deco_find(m, cur, index, DecoOffset, &o);
-          if (deco_find(m, cur, index, DecoRowMajor, 0)) return sp_fail(m, "row-major matrices in uniform blocks");
+          r->mrow = deco_find(m, cur, index, DecoRowMajor, 0) ? 1 : 0;
           if (deco_find(m, cur, index, DecoMatrixStride, &ms)) r->mstride = ms;
+          else if (r->mrow) r->mstride = 16;
           r->byte_off += o;
           cur = t->mem[index];
           break;
         }
         case T_ARRAY: {
           uint32_t stride = 0;
-          if (!deco_find(m, cur, 0xFFFFFFFFu, DecoArrayStride, &stride)) stride = (block_bytes(m, t->elem, 0, 0) + 15) & ~15u;
+          if (!deco_find(m, cur, 0xFFFFFFFFu, DecoArrayStride, &stride)) stride = (block_bytes_ex(m, t->elem, 0, 0, r->mrow, r->mstride) + 15) & ~15u;
           if (is_const) {
             r->byte_off += index * stride;
           } else {
@@ -575,13 +675,23 @@ static int do_access_chain(Mod *m, uint32_t off) {
           break;
         }
         case T_MAT:
-          if (!is_const) return sp_fail(m, "dynamic matrix column index");
-          r->byte_off += index * r->mstride;
+          if (!is_const) {
+            if (!r->mrow) return sp_fail(m, "dynamic matrix column index");
+            if (r->rcol_dyn) return sp_fail(m, "a dynamic column index after another");
+            Val *iv = val_of(m, m->w[off + k]);
+            if (!iv) return 1;
+            Leaf ix = as_temp(m, &iv->leaf[0]);
+            r->rcol_dyn = 1, r->rcol_reg = ix.op.idx, r->rcol_comp = ix.op.swz[0], r->rcol_n = t->count;
+            cur = t->elem;
+            break;
+          }
+          r->byte_off += index * (r->mrow ? 4 : r->mstride);
           cur = t->elem;
           break;
         case T_VEC:
           if (!is_const) return sp_fail(m, "dynamic vector component index");
-          r->byte_off += index * 4;
+          r->byte_off += index * (r->mrow ? r->mstride : 4);
+          r->mrow = 0;
           cur = t->elem;
           break;
         default: return sp_fail(m, "bad access chain");
@@ -720,12 +830,33 @@ static int do_load(Mod *m, uint32_t off) {
   if (!r) return 1;
   if (p->is_mem) {
     uint32_t k = 0;
-    if (mem_walk(m, p, rtype, p->byte_off, p->mstride, r->leaf, &k, r->nleaf, 0)) return 1;
+    if (mem_walk(m, p, rtype, p->byte_off, p->mstride, p->mrow, r->leaf, &k, r->nleaf, 0)) return 1;
     return k == r->nleaf ? 0 : sp_fail(m, "memory load shape");
   }
   if (p->is_cb) {
+    if (p->rcol_dyn) {   /* (a column of a row-major matrix picked when used: select the column from the constants) */
+      Type *rt = get_type(m, rtype);
+      if (!rt || r->nleaf != 1 || p->rcol_n < 2 || p->rcol_n > 4) return sp_fail(m, "dynamic column of a row-major matrix");
+      CbRead rd;
+      rd.res = p->var, rd.dyn_on = p->dyn_on, rd.dyn_reg = p->dyn_reg, rd.dyn_comp = p->dyn_comp, rd.mstride = p->mstride, rd.mrow = 0;
+      Leaf cands[4];
+      const uint32_t stride = p->mstride ? p->mstride : 16;
+      if (rt->kind == T_VEC) {
+        sp_u8 cls = get_type(m, rt->elem)->cls;
+        for (uint32_t c = 0; c < p->rcol_n; ++c)
+          if (cb_strided_vec(m, &rd, p->byte_off + c * 4, stride, rt->count, cls, &cands[c])) return 1;
+      } else if (rt->kind == T_INT || rt->kind == T_FLOAT || rt->kind == T_BOOL) {
+        for (uint32_t c = 0; c < p->rcol_n; ++c)
+          if (cb_scalar(m, &rd, p->byte_off + c * 4, rt->cls, &cands[c])) return 1;
+      } else {
+        return sp_fail(m, "a dynamic column of a row-major matrix loaded as a composite");
+      }
+      Leaf ix = index_leaf(p->rcol_reg, p->rcol_comp);
+      r->leaf[0] = select_leaf(m, cands, p->rcol_n, &ix);
+      return 0;
+    }
     CbRead rd;
-    rd.res = p->var, rd.dyn_on = p->dyn_on, rd.dyn_reg = p->dyn_reg, rd.dyn_comp = p->dyn_comp, rd.mstride = p->mstride;
+    rd.res = p->var, rd.dyn_on = p->dyn_on, rd.dyn_reg = p->dyn_reg, rd.dyn_comp = p->dyn_comp, rd.mstride = p->mstride, rd.mrow = p->mrow;
     uint32_t k = 0;
     Leaf tmp[SP_MAX_ID_LEAVES];
     if (cb_leaves(m, &rd, rtype, p->byte_off, tmp, &k)) return 1;
@@ -779,7 +910,7 @@ static int do_store(Mod *m, uint32_t ptr_id, uint32_t value_id) {
   if (p->is_cb) return sp_fail(m, "store to a uniform block");
   if (p->is_mem) {
     uint32_t k = 0;
-    if (mem_walk(m, p, p->type, p->byte_off, p->mstride, v->leaf, &k, v->nleaf, 1)) return 1;
+    if (mem_walk(m, p, p->type, p->byte_off, p->mstride, p->mrow, v->leaf, &k, v->nleaf, 1)) return 1;
     return k == v->nleaf ? 0 : sp_fail(m, "memory store shape");
   }
   Val *var = m->vals[p->var];
@@ -1655,7 +1786,8 @@ static int do_atomic(Mod *m, uint32_t off) {
   if (p->mem_file == OF_RES) return sp_fail(m, "an atomic on a storage buffer the pipeline reads only");
   if (p->byte_off % 4) return sp_fail(m, "memory that is not 4-byte aligned");
   uint16_t dop;
-  Leaf value = imm_u(1, 1, rt->cls);
+  Leaf value = imm_u(1, 1, rt->cls), compare = imm_u(0, 1, rt->cls);
+  const int compare_exchange = op == OpAtomicCompareExchange || op == OpAtomicCompareExchangeWeak;
   switch (op) {
     case OpAtomicIIncrement: dop = D_IMM_ATOMIC_IADD; break;
     case OpAtomicIDecrement: dop = D_IMM_ATOMIC_IADD, value = imm_u(0xFFFFFFFFu, 1, rt->cls); break;
@@ -1664,13 +1796,21 @@ static int do_atomic(Mod *m, uint32_t off) {
     case OpAtomicOr: dop = D_IMM_ATOMIC_OR; break;
     case OpAtomicXor: dop = D_IMM_ATOMIC_XOR; break;
     case OpAtomicExchange: dop = D_IMM_ATOMIC_EXCH; break;
+    case OpAtomicCompareExchange: case OpAtomicCompareExchangeWeak: dop = D_IMM_ATOMIC_CMP_EXCH; break;
     case OpAtomicSMax: dop = D_IMM_ATOMIC_IMAX; break;
     case OpAtomicSMin: dop = D_IMM_ATOMIC_IMIN; break;
     case OpAtomicUMax: dop = D_IMM_ATOMIC_UMAX; break;
     case OpAtomicUMin: dop = D_IMM_ATOMIC_UMIN; break;
-    default: return sp_fail(m, "compare-exchange atomics");
+    default: return sp_fail(m, "unsupported atomic operation");
   }
-  if (op != OpAtomicIIncrement && op != OpAtomicIDecrement) {
+  if (compare_exchange) {
+    /* (opaque operands: Pointer, Memory, Equal semantics, Unequal semantics, Value, Comparator) */
+    if (LEN(off) < 9) return sp_fail(m, "compare-exchange atomic with too few operands");
+    Val *v = val_of(m, m->w[off + 7]), *c = val_of(m, m->w[off + 8]);
+    if (!v || !c) return 1;
+    value = v->leaf[0], compare = c->leaf[0];
+  } else if (op != OpAtomicIIncrement && op != OpAtomicIDecrement) {
+    if (LEN(off) < 7) return sp_fail(m, "atomic with too few operands");
     Val *v = val_of(m, m->w[off + 6]);
     if (!v) return 1;
     value = v->leaf[0];
@@ -1684,8 +1824,56 @@ static int do_atomic(Mod *m, uint32_t off) {
   i->dst[1].mask = 1;
   i->ndst = 2;
   add_src(i, &addr, 1);
+  if (compare_exchange) add_src(i, &compare, 1);   /* (DXBC's imm_atomic_cmp_exch: the compare value before the value) */
   add_src(i, &value, 1);
   r->leaf[0] = result;
+  return 0;
+}
+
+/* OpArrayLength: the number of elements of the runtime array that is member `Array member` of the storage buffer's structure: (buffer bytes - the member's
+ * offset) / the element's stride, from the kernel's bufinfo. */
+static int do_array_length(Mod *m, uint32_t off) {
+  uint32_t rtype = m->w[off + 1], id = m->w[off + 2];
+  if (LEN(off) < 5) return sp_fail(m, "OpArrayLength with too few operands");
+  Val *p = val_of(m, m->w[off + 3]);
+  if (!p) return 1;
+  const uint32_t member = m->w[off + 4];
+  if (!p->is_mem || p->res_array || p->mem_file == OF_TGSM) return sp_fail(m, "OpArrayLength of something that is not a storage buffer");
+  if (p->dyn_on) return sp_fail(m, "OpArrayLength through a dynamic pointer");
+  Type *st = get_type(m, p->type);
+  if (!st || st->kind != T_STRUCT || member >= st->nmem) return sp_fail(m, "OpArrayLength of a structure without that member");
+  Type *at = get_type(m, st->mem[member]);
+  if (!at || at->kind != T_ARRAY || at->count != 0) return sp_fail(m, "OpArrayLength of a member that is not a runtime array");
+  uint32_t stride = 0;
+  if (!deco_find(m, st->mem[member], 0xFFFFFFFFu, DecoArrayStride, &stride)) stride = mem_size_ex(m, at->elem, 0, 0, 0, 0);
+  if (stride == 0) return sp_fail(m, "OpArrayLength of an array whose element has no size");
+  Type *rt = get_type(m, rtype);
+  if (!rt || rt->kind != T_INT) return sp_fail(m, "OpArrayLength of a result type that is not a 32-bit integer");
+  Val *r = result_val(m, rtype, id);
+  if (!r) return 1;
+  Leaf info = temp_leaf(m, 1, CLS_U, 0);
+  SpIns *bi = emit_ins(m, D_BUFINFO);
+  bi->dst[0] = dst_temp(&info);
+  bi->ndst = 1;
+  bi->src[bi->nsrc++] = mem_op(m, p);
+  uint32_t base = p->byte_off + mem_member_offset(m, p->type, member);
+  Leaf bytes = info;
+  if (base) {
+    Leaf neg = imm_u(0u - base, 1, CLS_U);
+    bytes = alu(m, D_IADD, 1, CLS_U, &info, &neg, 0);
+  }
+  Leaf count = bytes;
+  if (stride != 1) {
+    Leaf q = temp_leaf(m, 1, CLS_U, 0), rem = temp_leaf(m, 1, CLS_U, 0);
+    Leaf sv = imm_u(stride, 1, CLS_U);
+    SpIns *d = emit_ins(m, D_UDIV);
+    d->dst[0] = dst_temp(&q), d->dst[1] = dst_temp(&rem), d->ndst = 2;
+    add_src(d, &bytes, 1);
+    add_src(d, &sv, 1);
+    count = q;
+  }
+  count.cls = rt->cls;
+  r->leaf[0] = count;
   return 0;
 }
 
@@ -1855,7 +2043,7 @@ static int gen_instruction(Mod *m, uint32_t off) {
     case OpAtomicIAdd: case OpAtomicISub: case OpAtomicSMin: case OpAtomicUMin: case OpAtomicSMax: case OpAtomicUMax: case OpAtomicAnd: case OpAtomicOr: case OpAtomicXor:
       return do_atomic(m, off);
     case OpControlBarrier: case OpMemoryBarrier: return do_barrier(m, off);
-    case OpArrayLength: return sp_fail(m, "OpArrayLength (the length of a runtime array)");
+    case OpArrayLength: return do_array_length(m, off);
     case OpFMod: return do_fmod(m, off, 0);
     case OpFRem: return do_fmod(m, off, 1);
     case OpAny: return do_any_all(m, off, 0);

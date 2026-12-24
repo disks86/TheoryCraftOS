@@ -32,6 +32,7 @@ static uint32_t g_stream_len;
 static uint32_t g_last_pipe[512];
 static uint32_t g_last_pipe_words;
 static uint32_t g_pipe_creates;
+static int g_strip_caps;
 static int g_failed;
 #define CHECK(...) do { if (!(__VA_ARGS__)) { printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); ++g_failed; } } while (0)
 #define F32_BITS(x) ({ union { float f; uint32_t u; } _v; _v.f = (x); _v.u; })
@@ -99,9 +100,9 @@ static KmtStatus kmt(uint32_t service, void *params) {
       uint32_t size = fake_ld32(a + 16);
       if (!data) return -1;
       if (type == 0) {
-        uint8_t blob[128];
+        uint8_t blob[512];
         memset(blob, 0, sizeof blob);
-        uint32_t words[31];
+        uint32_t words[99];
         memset(words, 0, sizeof words);
         words[0] = 4096, words[1] = 16, words[2] = 16, words[3] = 16, words[4] = 4096, words[5] = 256;
         words[6] = CAP_ACCELERATED | CAP_STENCIL | CAP_MIPMAPS | CAP_TEXTURES | CAP_PROGRAMMABLE_VERTEX | CAP_PROGRAMMABLE_PIXEL | CAP_BLEND_CONSTANT;
@@ -112,8 +113,12 @@ static KmtStatus kmt(uint32_t service, void *params) {
         words[27] = 0;
         words[28] = 0x10005;
         words[29] = 2;
-        words[30] = FEAT2_LAYERED_TARGETS | FEAT2_DEPTH_TEXTURES | FEAT2_RASTERIZER_STATE | FEAT2_VIEWPORTS | FEAT2_MIPMAPPED_LAYERS | FEAT2_DEPTH_COPIES |
-                    FEAT2_SAMPLE_COPIES | FEAT2_DEPTH_BOUNDS;
+        words[30] = g_strip_caps ? 0 : (FEAT2_LAYERED_TARGETS | FEAT2_DEPTH_TEXTURES | FEAT2_RASTERIZER_STATE | FEAT2_SAMPLER_STATE | FEAT2_VIEWPORTS | FEAT2_MIPMAPPED_LAYERS |
+                                                   FEAT2_DEPTH_COPIES | FEAT2_SAMPLE_COPIES | FEAT2_DEPTH_BOUNDS);
+        /* after features2: the format table's first number and length, 64 words of format capabilities, then features3 and features4 */
+        words[31] = 64, words[32] = 48;
+        words[97] = g_strip_caps ? 0 : (FEAT3_SEPARATE_FILL_MODES | FEAT3_PROVOKING_VERTEX_LAST | FEAT3_POINT_SIZE | FEAT3_POLYGON_MODES);
+        words[98] = 0;
         memcpy(blob, words, sizeof words);
         uint32_t n = size < sizeof blob ? size : (uint32_t)sizeof blob;
         memcpy(data, blob, n);
@@ -296,6 +301,11 @@ static void test_caps_and_errors(void) {
   CHECK(f.multiViewport == VK_TRUE);
   CHECK(f.depthBounds == VK_TRUE);
   CHECK(f.wideLines == VK_FALSE);
+  /* (the fake adapter has kFeature2RasterizerState, kFeature3PolygonModes and kFeature2SamplerState) */
+  CHECK(f.fillModeNonSolid == VK_TRUE);
+  CHECK(f.depthClamp == VK_TRUE);
+  CHECK(f.samplerAnisotropy == VK_TRUE);
+  CHECK(props.limits.maxSamplerAnisotropy == 16.0f);
 
   VkCommandPool pool;
   VkCommandPoolCreateInfo pci;
@@ -755,6 +765,388 @@ static void test_clear_attachments_and_dynamic(void) {
   destroy_image(color_img);
 }
 
+/* Pipeline state that reaches the kernel: polygon mode, depth clamp and sampler anisotropy. */
+static void test_polygon_clamp_and_anisotropy(void) {
+  /* shaders: vk_tri.vert (a uniform block at binding 0) and vk_tex.frag (a combined image sampler at binding 1) */
+  FILE *fv = fopen("tests/data/spirv/vk_tri.vert.spv", "rb"), *ff = fopen("tests/data/spirv/vk_tex.frag.spv", "rb");
+  CHECK(fv && ff);
+  if (!fv || !ff) return;
+  fseek(fv, 0, SEEK_END);
+  long vsz = ftell(fv);
+  fseek(fv, 0, SEEK_SET);
+  uint32_t *vs = malloc((size_t)vsz);
+  CHECK(fread(vs, 1, (size_t)vsz, fv) == (size_t)vsz);
+  fclose(fv);
+  fseek(ff, 0, SEEK_END);
+  long fsz = ftell(ff);
+  fseek(ff, 0, SEEK_SET);
+  uint32_t *fs = malloc((size_t)fsz);
+  CHECK(fread(fs, 1, (size_t)fsz, ff) == (size_t)fsz);
+  fclose(ff);
+  VkShaderModuleCreateInfo smci;
+  memset(&smci, 0, sizeof smci);
+  smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+  smci.codeSize = (size_t)vsz, smci.pCode = vs;
+  VkShaderModule vsm;
+  CHECK(vkCreateShaderModule(g_device, &smci, NULL, &vsm) == VK_SUCCESS);
+  smci.codeSize = (size_t)fsz, smci.pCode = fs;
+  VkShaderModule fsm;
+  CHECK(vkCreateShaderModule(g_device, &smci, NULL, &fsm) == VK_SUCCESS);
+  free(vs), free(fs);
+
+  /* render pass and 4x4 colour target */
+  VkImage color_img;
+  CHECK(make_linear_image(4, 4, 1, 1, VK_SAMPLE_COUNT_1_BIT, &color_img) == VK_SUCCESS);
+  VkImageViewCreateInfo vci;
+  memset(&vci, 0, sizeof vci);
+  vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  vci.image = color_img, vci.viewType = VK_IMAGE_VIEW_TYPE_2D, vci.format = VK_FORMAT_B8G8R8A8_UNORM;
+  vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  vci.subresourceRange.levelCount = 1, vci.subresourceRange.layerCount = 1;
+  VkImageView view;
+  CHECK(vkCreateImageView(g_device, &vci, NULL, &view) == VK_SUCCESS);
+  VkAttachmentDescription att;
+  memset(&att, 0, sizeof att);
+  att.format = VK_FORMAT_B8G8R8A8_UNORM, att.samples = VK_SAMPLE_COUNT_1_BIT;
+  att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  VkAttachmentReference cref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+  VkSubpassDescription sub;
+  memset(&sub, 0, sizeof sub);
+  sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, sub.colorAttachmentCount = 1, sub.pColorAttachments = &cref;
+  VkRenderPassCreateInfo rpci;
+  memset(&rpci, 0, sizeof rpci);
+  rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+  rpci.attachmentCount = 1, rpci.pAttachments = &att, rpci.subpassCount = 1, rpci.pSubpasses = &sub;
+  VkRenderPass pass;
+  CHECK(vkCreateRenderPass(g_device, &rpci, NULL, &pass) == VK_SUCCESS);
+  VkFramebufferCreateInfo fbci;
+  memset(&fbci, 0, sizeof fbci);
+  fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+  fbci.renderPass = pass, fbci.attachmentCount = 1, fbci.pAttachments = &view, fbci.width = 4, fbci.height = 4, fbci.layers = 1;
+  VkFramebuffer fb;
+  CHECK(vkCreateFramebuffer(g_device, &fbci, NULL, &fb) == VK_SUCCESS);
+
+  /* descriptor set layout: binding 0 a uniform block (the vertex shader), binding 1 a combined image sampler (the fragment shader) */
+  VkDescriptorSetLayoutBinding bindings[2];
+  memset(bindings, 0, sizeof bindings);
+  bindings[0].binding = 0, bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, bindings[0].descriptorCount = 1, bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+  bindings[1].binding = 1, bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, bindings[1].descriptorCount = 1, bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  VkDescriptorSetLayoutCreateInfo dslci;
+  memset(&dslci, 0, sizeof dslci);
+  dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+  dslci.bindingCount = 2, dslci.pBindings = bindings;
+  VkDescriptorSetLayout dsl;
+  CHECK(vkCreateDescriptorSetLayout(g_device, &dslci, NULL, &dsl) == VK_SUCCESS);
+  VkPipelineLayoutCreateInfo plci;
+  memset(&plci, 0, sizeof plci);
+  plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
+  VkPipelineLayout layout;
+  CHECK(vkCreatePipelineLayout(g_device, &plci, NULL, &layout) == VK_SUCCESS);
+
+  /* a sampler with anisotropy: 8 taps, linear filtering */
+  VkSamplerCreateInfo sci;
+  memset(&sci, 0, sizeof sci);
+  sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+  sci.magFilter = VK_FILTER_LINEAR, sci.minFilter = VK_FILTER_LINEAR, sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+  sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  sci.maxLod = 0.0f;
+  sci.anisotropyEnable = VK_TRUE, sci.maxAnisotropy = 8.0f;
+  VkSampler aniso;
+  CHECK(vkCreateSampler(g_device, &sci, NULL, &aniso) == VK_SUCCESS);
+  /* a sampler with anisotropy beyond VK_MAX_ANISOTROPY (16) is refused */
+  VkSamplerCreateInfo bad_sci = sci;
+  bad_sci.maxAnisotropy = 32.0f;
+  VkSampler bad_sampler = VK_NULL_HANDLE;
+  CHECK(vkCreateSampler(g_device, &bad_sci, NULL, &bad_sampler) != VK_SUCCESS);
+  /* without anisotropy the sampler is plain */
+  VkSamplerCreateInfo plain_sci = sci;
+  plain_sci.anisotropyEnable = VK_FALSE;
+  plain_sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR, plain_sci.maxLod = 4.0f;
+  VkSampler plain;
+  CHECK(vkCreateSampler(g_device, &plain_sci, NULL, &plain) == VK_SUCCESS);
+
+  VkImage tex_img;
+  CHECK(make_linear_image(4, 4, 1, 1, VK_SAMPLE_COUNT_1_BIT, &tex_img) == VK_SUCCESS);
+  VkImageViewCreateInfo tvci;
+  memset(&tvci, 0, sizeof tvci);
+  tvci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  tvci.image = tex_img, tvci.viewType = VK_IMAGE_VIEW_TYPE_2D, tvci.format = VK_FORMAT_B8G8R8A8_UNORM;
+  tvci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, tvci.subresourceRange.levelCount = 1, tvci.subresourceRange.layerCount = 1;
+  VkImageView tex_view;
+  CHECK(vkCreateImageView(g_device, &tvci, NULL, &tex_view) == VK_SUCCESS);
+  VkDescriptorPoolCreateInfo dpci;
+  memset(&dpci, 0, sizeof dpci);
+  dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+  dpci.maxSets = 2;
+  VkDescriptorPool dpool;
+  CHECK(vkCreateDescriptorPool(g_device, &dpci, NULL, &dpool) == VK_SUCCESS);
+  VkDescriptorSetAllocateInfo dsai;
+  memset(&dsai, 0, sizeof dsai);
+  dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  dsai.descriptorPool = dpool, dsai.descriptorSetCount = 1, dsai.pSetLayouts = &dsl;
+  VkDescriptorSet set;
+  CHECK(vkAllocateDescriptorSets(g_device, &dsai, &set) == VK_SUCCESS);
+  VkDescriptorImageInfo ii;
+  memset(&ii, 0, sizeof ii);
+  ii.sampler = aniso, ii.imageView = tex_view, ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  VkWriteDescriptorSet write;
+  memset(&write, 0, sizeof write);
+  write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  write.dstSet = set, write.dstBinding = 1, write.descriptorCount = 1, write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, write.pImageInfo = &ii;
+  vkUpdateDescriptorSets(g_device, 1, &write, 0, NULL);
+
+  VkPipelineShaderStageCreateInfo stages[2];
+  memset(stages, 0, sizeof stages);
+  stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].module = vsm, stages[0].pName = "main";
+  stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, stages[1].module = fsm, stages[1].pName = "main";
+  VkVertexInputBindingDescription vbd = {0, 5 * 4, VK_VERTEX_INPUT_RATE_VERTEX};
+  VkVertexInputAttributeDescription vat[2];
+  memset(vat, 0, sizeof vat);
+  vat[0].location = 0, vat[0].format = VK_FORMAT_R32G32_SFLOAT, vat[0].offset = 0;
+  vat[1].location = 1, vat[1].format = VK_FORMAT_R32G32B32_SFLOAT, vat[1].offset = 8;
+  VkPipelineVertexInputStateCreateInfo vi;
+  memset(&vi, 0, sizeof vi);
+  vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+  vi.vertexBindingDescriptionCount = 1, vi.pVertexBindingDescriptions = &vbd;
+  vi.vertexAttributeDescriptionCount = 2, vi.pVertexAttributeDescriptions = vat;
+  VkPipelineInputAssemblyStateCreateInfo ia;
+  memset(&ia, 0, sizeof ia);
+  ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+  ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  VkPipelineRasterizationStateCreateInfo rs;
+  memset(&rs, 0, sizeof rs);
+  rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+  rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = VK_CULL_MODE_NONE, rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, rs.lineWidth = 1.0f;
+  VkPipelineMultisampleStateCreateInfo ms;
+  memset(&ms, 0, sizeof ms);
+  ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+  ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+  VkPipelineColorBlendAttachmentState ba;
+  memset(&ba, 0, sizeof ba);
+  ba.colorWriteMask = 0xF;
+  VkPipelineColorBlendStateCreateInfo cbs;
+  memset(&cbs, 0, sizeof cbs);
+  cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+  cbs.attachmentCount = 1, cbs.pAttachments = &ba;
+  VkGraphicsPipelineCreateInfo gpci;
+  memset(&gpci, 0, sizeof gpci);
+  gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+  gpci.stageCount = 2, gpci.pStages = stages;
+  gpci.pVertexInputState = &vi, gpci.pInputAssemblyState = &ia, gpci.pRasterizationState = &rs, gpci.pMultisampleState = &ms, gpci.pColorBlendState = &cbs;
+  gpci.layout = layout, gpci.renderPass = pass, gpci.subpass = 0;
+
+  /* wireframe + depth clamp: RST1 fill mode 1 (Wireframe), depth clip 0 */
+  VkPipeline line_pipe, point_pipe;
+  rs.polygonMode = VK_POLYGON_MODE_LINE, rs.depthClampEnable = VK_TRUE;
+  CHECK(vkCreateGraphicsPipelines(g_device, VK_NULL_HANDLE, 1, &gpci, NULL, &line_pipe) == VK_SUCCESS);
+  Pipe *lp = (Pipe *)line_pipe;
+  CHECK(g_last_pipe[lp->off_blend_constants + 4] == 0x31545352u);   /* kPipelineRasterTag 'RST1' */
+  CHECK(g_last_pipe[lp->off_blend_constants + 5] == 16);
+  CHECK(g_last_pipe[lp->off_blend_constants + 6] == 1);              /* FillMode::Wireframe */
+  CHECK(g_last_pipe[lp->off_blend_constants + 7] == 0);              /* depth clip off */
+  /* point fill, depth clip on */
+  rs.polygonMode = VK_POLYGON_MODE_POINT, rs.depthClampEnable = VK_FALSE;
+  CHECK(vkCreateGraphicsPipelines(g_device, VK_NULL_HANDLE, 1, &gpci, NULL, &point_pipe) == VK_SUCCESS);
+  Pipe *pp = (Pipe *)point_pipe;
+  CHECK(g_last_pipe[pp->off_blend_constants + 6] == 2);              /* FillMode::Point */
+  CHECK(g_last_pipe[pp->off_blend_constants + 7] == 1);              /* depth clip on */
+
+  /* draw with the anisotropic sampler: BindTexture has the 20-word form with anisotropy at word 14 */
+  VkPipeline fill_pipe;
+  rs.polygonMode = VK_POLYGON_MODE_FILL, rs.depthClampEnable = VK_FALSE;
+  CHECK(vkCreateGraphicsPipelines(g_device, VK_NULL_HANDLE, 1, &gpci, NULL, &fill_pipe) == VK_SUCCESS);
+  VkCommandPool pool;
+  VkCommandPoolCreateInfo pci;
+  memset(&pci, 0, sizeof pci);
+  pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  CHECK(vkCreateCommandPool(g_device, &pci, NULL, &pool) == VK_SUCCESS);
+  VkCommandBuffer cb;
+  VkCommandBufferAllocateInfo ai;
+  memset(&ai, 0, sizeof ai);
+  ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  ai.commandPool = pool, ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ai.commandBufferCount = 1;
+  CHECK(vkAllocateCommandBuffers(g_device, &ai, &cb) == VK_SUCCESS);
+  VkRenderPassBeginInfo rbi;
+  memset(&rbi, 0, sizeof rbi);
+  rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+  rbi.renderPass = pass, rbi.framebuffer = fb, rbi.renderArea.extent.width = 4, rbi.renderArea.extent.height = 4;
+  cmd_begin(cb);
+  vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+  vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, fill_pipe);
+  vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
+  vkCmdDraw(cb, 3, 1, 0, 0);
+  vkCmdEndRenderPass(cb);
+  submit_cb(cb);
+  bool saw_aniso = false;
+  uint32_t off = 0;
+  while (off + 4 <= g_stream_len) {
+    uint32_t h = fake_ld32(g_stream + off), words = h >> 16, op = h & 0xFFFF;
+    if (!words || off + words * 4 > g_stream_len) break;
+    const uint32_t *pl = (const uint32_t *)(g_stream + off + 4);
+    if (op == OP_BIND_TEXTURE && words == 1 + 20) {
+      /* payload: unit, alloc, filter, addr_u, addr_v, mip, bias, min_lod, max_lod, view, base, levels, layer, layers, anisotropy, custom, rgba x4 */
+      if (pl[0] == 0 && pl[2] == 1 && pl[14] == 8 && pl[15] == 0) saw_aniso = true;
+    }
+    off += words * 4;
+  }
+  CHECK(saw_aniso);
+
+  /* the plain sampler does not send the anisotropy words */
+  ii.sampler = plain;
+  vkUpdateDescriptorSets(g_device, 1, &write, 0, NULL);
+  cmd_begin(cb);
+  vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+  vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, fill_pipe);
+  vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
+  vkCmdDraw(cb, 3, 1, 0, 0);
+  vkCmdEndRenderPass(cb);
+  submit_cb(cb);
+  bool saw_plain = false, saw_extra = false;
+  off = 0;
+  while (off + 4 <= g_stream_len) {
+    uint32_t h = fake_ld32(g_stream + off), words = h >> 16, op = h & 0xFFFF;
+    if (!words || off + words * 4 > g_stream_len) break;
+    const uint32_t *pl = (const uint32_t *)(g_stream + off + 4);
+    if (op == OP_BIND_TEXTURE) {
+      if (words == 1 + 9 && pl[2] == 1) saw_plain = true;
+      if (words == 1 + 20) saw_extra = true;
+    }
+    off += words * 4;
+  }
+  CHECK(saw_plain && !saw_extra);
+
+  vkDestroyCommandPool(g_device, pool, NULL);
+  vkDestroyPipeline(g_device, line_pipe, NULL);
+  vkDestroyPipeline(g_device, point_pipe, NULL);
+  vkDestroyPipeline(g_device, fill_pipe, NULL);
+  vkDestroySampler(g_device, aniso, NULL);
+  vkDestroySampler(g_device, plain, NULL);
+  vkDestroyDescriptorPool(g_device, dpool, NULL);
+  vkDestroyDescriptorSetLayout(g_device, dsl, NULL);
+  vkDestroyPipelineLayout(g_device, layout, NULL);
+  vkDestroyFramebuffer(g_device, fb, NULL);
+  vkDestroyRenderPass(g_device, pass, NULL);
+  vkDestroyImageView(g_device, view, NULL);
+  vkDestroyImageView(g_device, tex_view, NULL);
+  destroy_image(color_img);
+  destroy_image(tex_img);
+  vkDestroyShaderModule(g_device, vsm, NULL);
+  vkDestroyShaderModule(g_device, fsm, NULL);
+}
+
+/* An adapter without rasterizer state or sampler state refuses the pipelines and samplers that need them. */
+static void test_unavailable_state_refused(void) {
+  g_strip_caps = 1;
+  VkApplicationInfo app;
+  memset(&app, 0, sizeof app);
+  app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, app.apiVersion = VK_API_VERSION_1_0;
+  VkInstanceCreateInfo ici;
+  memset(&ici, 0, sizeof ici);
+  ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, ici.pApplicationInfo = &app;
+  VkInstance inst;
+  CHECK(vkCreateInstance(&ici, NULL, &inst) == VK_SUCCESS);
+  uint32_t n = 1;
+  VkPhysicalDevice pd;
+  CHECK(vkEnumeratePhysicalDevices(inst, &n, &pd) == VK_SUCCESS && n == 1);
+  VkPhysicalDeviceProperties props;
+  vkGetPhysicalDeviceProperties(pd, &props);
+  CHECK(props.limits.maxSamplerAnisotropy == 1.0f);
+  VkPhysicalDeviceFeatures f;
+  vkGetPhysicalDeviceFeatures(pd, &f);
+  CHECK(f.fillModeNonSolid == VK_FALSE && f.depthClamp == VK_FALSE && f.samplerAnisotropy == VK_FALSE);
+  float prio = 1.0f;
+  VkDeviceQueueCreateInfo qci;
+  memset(&qci, 0, sizeof qci);
+  qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, qci.queueCount = 1, qci.pQueuePriorities = &prio;
+  VkDeviceCreateInfo dci;
+  memset(&dci, 0, sizeof dci);
+  dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, dci.queueCreateInfoCount = 1, dci.pQueueCreateInfos = &qci;
+  VkDevice dev;
+  CHECK(vkCreateDevice(pd, &dci, NULL, &dev) == VK_SUCCESS);
+
+  VkSamplerCreateInfo sci;
+  memset(&sci, 0, sizeof sci);
+  sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+  sci.magFilter = VK_FILTER_LINEAR, sci.minFilter = VK_FILTER_LINEAR, sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  sci.maxLod = 1.0f, sci.anisotropyEnable = VK_TRUE, sci.maxAnisotropy = 4.0f;
+  VkSampler sampler = VK_NULL_HANDLE;
+  CHECK(vkCreateSampler(dev, &sci, NULL, &sampler) == VK_ERROR_FEATURE_NOT_PRESENT && sampler == VK_NULL_HANDLE);
+
+  FILE *fv = fopen("tests/data/spirv/basic.vert.spv", "rb"), *ff = fopen("tests/data/spirv/basic.frag.spv", "rb");
+  CHECK(fv && ff);
+  if (!fv || !ff) {
+    g_strip_caps = 0;
+    return;
+  }
+  fseek(fv, 0, SEEK_END);
+  long vsz = ftell(fv);
+  fseek(fv, 0, SEEK_SET);
+  uint32_t *vs = malloc((size_t)vsz);
+  CHECK(fread(vs, 1, (size_t)vsz, fv) == (size_t)vsz);
+  fclose(fv);
+  fseek(ff, 0, SEEK_END);
+  long fsz = ftell(ff);
+  fseek(ff, 0, SEEK_SET);
+  uint32_t *fs = malloc((size_t)fsz);
+  CHECK(fread(fs, 1, (size_t)fsz, ff) == (size_t)fsz);
+  fclose(ff);
+  VkShaderModuleCreateInfo smci;
+  memset(&smci, 0, sizeof smci);
+  smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+  smci.codeSize = (size_t)vsz, smci.pCode = vs;
+  VkShaderModule vsm;
+  CHECK(vkCreateShaderModule(dev, &smci, NULL, &vsm) == VK_SUCCESS);
+  smci.codeSize = (size_t)fsz, smci.pCode = fs;
+  VkShaderModule fsm;
+  CHECK(vkCreateShaderModule(dev, &smci, NULL, &fsm) == VK_SUCCESS);
+  free(vs), free(fs);
+  VkPipelineLayoutCreateInfo plci;
+  memset(&plci, 0, sizeof plci);
+  plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  VkPipelineLayout layout;
+  CHECK(vkCreatePipelineLayout(dev, &plci, NULL, &layout) == VK_SUCCESS);
+  VkPipelineShaderStageCreateInfo stages[2];
+  memset(stages, 0, sizeof stages);
+  stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].module = vsm, stages[0].pName = "main";
+  stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, stages[1].module = fsm, stages[1].pName = "main";
+  VkPipelineVertexInputStateCreateInfo vi;
+  memset(&vi, 0, sizeof vi);
+  vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+  VkPipelineInputAssemblyStateCreateInfo ia;
+  memset(&ia, 0, sizeof ia);
+  ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+  ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  VkPipelineRasterizationStateCreateInfo rs;
+  memset(&rs, 0, sizeof rs);
+  rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+  rs.polygonMode = VK_POLYGON_MODE_LINE, rs.cullMode = VK_CULL_MODE_NONE, rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, rs.lineWidth = 1.0f;
+  VkGraphicsPipelineCreateInfo gpci;
+  memset(&gpci, 0, sizeof gpci);
+  gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+  gpci.stageCount = 2, gpci.pStages = stages, gpci.pVertexInputState = &vi, gpci.pInputAssemblyState = &ia, gpci.pRasterizationState = &rs;
+  gpci.layout = layout;
+  VkPipeline pipe = VK_NULL_HANDLE;
+  CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipe) == VK_ERROR_FEATURE_NOT_PRESENT && pipe == VK_NULL_HANDLE);
+  rs.polygonMode = VK_POLYGON_MODE_FILL, rs.depthClampEnable = VK_TRUE;
+  CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipe) == VK_ERROR_FEATURE_NOT_PRESENT && pipe == VK_NULL_HANDLE);
+  rs.depthClampEnable = VK_FALSE;
+  CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipe) == VK_SUCCESS);
+  vkDestroyPipeline(dev, pipe, NULL);
+  vkDestroyPipelineLayout(dev, layout, NULL);
+  vkDestroyShaderModule(dev, vsm, NULL);
+  vkDestroyShaderModule(dev, fsm, NULL);
+  vkDestroyDevice(dev, NULL);
+  vkDestroyInstance(inst, NULL);
+  g_strip_caps = 0;
+}
+
 int main(void) {
   setbuf(stdout, NULL);
   VkApplicationInfo app;
@@ -785,6 +1177,8 @@ int main(void) {
   test_events();
   test_clear_blit_resolve();
   test_clear_attachments_and_dynamic();
+  test_polygon_clamp_and_anisotropy();
+  test_unavailable_state_refused();
 
   vkDestroyDevice(g_device, NULL);
   vkDestroyInstance(inst, NULL);

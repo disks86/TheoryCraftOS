@@ -531,6 +531,80 @@ void test_bump(HostAllocator& allocator) {
   CHECK(colour_is(run_bump(allocator, f.end(), matrix3, luminance), c0[0] + m3[0] * c1[0] + m3[2] * c1[1], c0[1] + m3[1] * c1[0] + m3[3] * c1[1], cv(0, 2), cv(0, 3)));
 }
 
+// Projected texture coordinates of pixel shaders 1.1 to 1.3 (D3DTTFF_PROJECTED): the coordinate is divided by its fourth number where the stage is
+// sampled; 1.4 ignores the flag (it divides with a source modifier). The textures here give back where they are looked up.
+void test_ps1_projection(HostAllocator& allocator) {
+  const float* c1 = kIn[3];      // TEXCOORD1: 1.5, 0.2, -0.3, 0.9 (its fourth number is the divisor)
+  auto run = [&](const Tokens& tokens, unsigned projected) {
+    Result r = {};
+    if (sm_translate_variants(tokens.data(), tokens.size(), &g_shader, &g_context, 0, projected) != SM_OK) return r;
+    UniquePointer<D3d9Program> program = compile_translated(allocator, g_shader);
+    if (!program) return r;
+    static uint8_t constants[8192];
+    memset(constants, 0, sizeof constants);
+    for (unsigned n = 0; n < g_shader.float_registers; ++n)
+      for (unsigned k = 0; k < 4; ++k) { const float v = constant_value(n, k); memcpy(constants + n * 16 + k * 4, &v, 4); }
+    put_state(constants);
+    graphics::Vec4 in[16] = {};
+    for (unsigned i = 0; i < 4; ++i) in[i] = {kIn[i][0], kIn[i][1], kIn[i][2], kIn[i][3]};
+    in[4] = {kMore[0][0], kMore[0][1], kMore[0][2], kMore[0][3]};
+    in[5] = {kMore[1][0], kMore[1][1], kMore[1][2], kMore[1][3]};
+    graphics::Vec4 colours[graphics::kMaxColorTargets] = {};
+    EchoTextures textures;
+    graphics::FragmentContext context;
+    r.alive = program->run_fragment_ex(in, context, constants, &textures, &colours[0]);
+    const float c[4] = {colours[0].x, colours[0].y, colours[0].z, colours[0].w};
+    memcpy(r.colour, c, sizeof c);
+    r.ok = true;
+    return r;
+  };
+  // tex t1; mov r0, t1: the colour is the texture's texel (u, v, 0.375, 1)
+  Asm a(false, 1, 3);
+  a.ins(66, {dst(kAddr, 1)}).ins(1, {dst(kTemp, 0), src(kAddr, 1)});
+  CHECK(colour_is(run(a.end(), 0), c1[0], c1[1], 0.375f, 1.0f));
+  CHECK(colour_is(run(a.end(), 2), c1[0] / c1[3], c1[1] / c1[3], 0.375f, 1.0f));
+  CHECK(colour_is(run(a.end(), 1), c1[0], c1[1], 0.375f, 1.0f));      // (stage 0 is not the projected one)
+  // texbem t1, t0 moves the projected coordinate by stage 1's matrix times t0's texel; the divided coordinates are used where it samples
+  {
+    float matrix[6][4] = {}, luminance[6][2] = {};
+    const float m[4] = {0.5f, -0.25f, 1.0f, 2.0f};
+    memcpy(matrix[1], m, sizeof m);
+    Asm b(false, 1, 3);
+    b.ins(66, {dst(kAddr, 0)}).ins(67, {dst(kAddr, 1), src(kAddr, 0)}).ins(1, {dst(kTemp, 0), src(kAddr, 1)});
+    Result r = {};
+    const Tokens tokens = b.end();
+    if (sm_translate_variants(tokens.data(), tokens.size(), &g_shader, &g_context, 0, 2) != SM_OK) { CHECK(0 && "texbem with projection translates"); return; }
+    UniquePointer<D3d9Program> program = compile_translated(allocator, g_shader);
+    CHECK(program != nullptr);
+    if (!program) return;
+    static uint8_t constants[8192];
+    memset(constants, 0, sizeof constants);
+    for (unsigned n = 0; n < g_shader.float_registers; ++n)
+      for (unsigned k = 0; k < 4; ++k) { const float v = constant_value(n, k); memcpy(constants + n * 16 + k * 4, &v, 4); }
+    put_state(constants);
+    memcpy(constants + (g_shader.bump_register + 2) * 16, matrix[1], 16);
+    memcpy(constants + (g_shader.bump_register + 3) * 16, luminance[1], 8);
+    graphics::Vec4 in[16] = {};
+    for (unsigned i = 0; i < 4; ++i) in[i] = {kIn[i][0], kIn[i][1], kIn[i][2], kIn[i][3]};
+    in[4] = {kMore[0][0], kMore[0][1], kMore[0][2], kMore[0][3]};
+    in[5] = {kMore[1][0], kMore[1][1], kMore[1][2], kMore[1][3]};
+    graphics::Vec4 colours[graphics::kMaxColorTargets] = {};
+    EchoTextures textures;
+    graphics::FragmentContext context;
+    r.alive = program->run_fragment_ex(in, context, constants, &textures, &colours[0]);
+    const float c[4] = {colours[0].x, colours[0].y, colours[0].z, colours[0].w};
+    memcpy(r.colour, c, sizeof c);
+    r.ok = true;
+    const float* c0 = kIn[2];
+    const float u = c1[0] / c1[3], v = c1[1] / c1[3];
+    CHECK(colour_is(r, u + m[0] * c0[0] + m[2] * c0[1], v + m[1] * c0[0] + m[3] * c0[1], 0.375f, 1.0f));
+  }
+  // ps_1_4 ignores D3DTTFF_PROJECTED: texld r1, t1; mov r0, r1 samples at the coordinates as they are
+  Asm c(false, 1, 4);
+  c.ins(66, {dst(kTemp, 1), src(kAddr, 1)}).ins(1, {dst(kTemp, 0), src(kTemp, 1)});
+  CHECK(colour_is(run(c.end(), 2), c1[0], c1[1], 0.375f, 1.0f));
+}
+
 // What a pixel shader's end does by its state registers: the alpha test and fog. (The depth of the pixel is 0 here.)
 void test_pixel_state(HostAllocator& allocator) {
   const float *v0 = kIn[0], *v1 = kIn[1];
@@ -1220,6 +1294,7 @@ int main() {
   test_instructions(allocator);
   test_pixel_shaders_1(allocator);
   test_bump(allocator);
+  test_ps1_projection(allocator);
   test_pixel_state(allocator);
   test_refusals();
   test_loops_and_lookups(allocator, &shaders);

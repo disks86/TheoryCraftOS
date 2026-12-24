@@ -46,9 +46,14 @@ static DXGI_FORMAT dxt_dxgi(D3DFORMAT format) {
 /* The bytes of a row of a level `w` pixels wide as the program has it (a row of blocks of a compressed format), and the rows of a level `h` high. */
 /* The packed YUV formats (YUY2, UYVY: two pixels in four bytes): resources of the scratch pool only, which the device never draws or samples (CheckDeviceFormat refuses them). */
 static BOOL format_is_yuv(D3DFORMAT format) { return format == D3DFMT_YUY2 || format == D3DFMT_UYVY; }
+/* The shadow-map depth formats of Direct3D 9 (FOURCC): INTZ 32-bit depth, DF24 24-bit depth and DF16 16-bit depth. A texture of one is made with
+ * D3DUSAGE_DEPTHSTENCIL and sampled with comparison, as a depth texture of any other depth format is (docs/Direct3D9.md). */
+#define TCOS_D3DFMT_INTZ MAKEFOURCC('I', 'N', 'T', 'Z')
+#define TCOS_D3DFMT_DF24 MAKEFOURCC('D', 'F', '2', '4')
+#define TCOS_D3DFMT_DF16 MAKEFOURCC('D', 'F', '1', '6')
 static BOOL format_is_depth(D3DFORMAT format);
 /* The bytes of a depth buffer's pixel as a lock gives it (the 16-bit formats 2, the others 4). */
-static UINT depth_bytes(D3DFORMAT format) { return format == D3DFMT_D16 || format == D3DFMT_D16_LOCKABLE || format == D3DFMT_D15S1 ? 2 : 4; }
+static UINT depth_bytes(D3DFORMAT format) { return format == D3DFMT_D16 || format == D3DFMT_D16_LOCKABLE || format == D3DFMT_D15S1 || format == TCOS_D3DFMT_DF16 ? 2 : 4; }
 static UINT format_pitch(D3DFORMAT format, UINT w) {
   if (format_is_depth(format)) return w * depth_bytes(format);
   return dxt_block(format) ? (w + 3) / 4 * dxt_block(format) : format_is_yuv(format) ? (w + 1) / 2 * 4 : w * format_bytes(format);
@@ -56,7 +61,8 @@ static UINT format_pitch(D3DFORMAT format, UINT w) {
 static UINT format_rows(D3DFORMAT format, UINT h) { return dxt_block(format) ? (h + 3) / 4 : h; }
 static BOOL format_is_depth(D3DFORMAT format) {
   return format == D3DFMT_D16 || format == D3DFMT_D24S8 || format == D3DFMT_D24X8 || format == D3DFMT_D32 || format == D3DFMT_D16_LOCKABLE || format == D3DFMT_D24X4S4 ||
-         format == D3DFMT_D15S1 || format == D3DFMT_D24FS8 || format == D3DFMT_D32F_LOCKABLE || format == D3DFMT_D32_LOCKABLE;
+         format == D3DFMT_D15S1 || format == D3DFMT_D24FS8 || format == D3DFMT_D32F_LOCKABLE || format == D3DFMT_D32_LOCKABLE || format == TCOS_D3DFMT_INTZ ||
+         format == TCOS_D3DFMT_DF24 || format == TCOS_D3DFMT_DF16;
 }
 /* A depth format with stencil bits. */
 static BOOL format_has_stencil(D3DFORMAT format) { return format == D3DFMT_D24S8 || format == D3DFMT_D24X4S4 || format == D3DFMT_D15S1 || format == D3DFMT_D24FS8; }
@@ -64,8 +70,10 @@ static BOOL format_has_stencil(D3DFORMAT format) { return format == D3DFMT_D24S8
 static BOOL format_depth_lockable(D3DFORMAT format) { return format == D3DFMT_D16_LOCKABLE || format == D3DFMT_D32F_LOCKABLE || format == D3DFMT_D32_LOCKABLE; }
 /* The Direct3D 12 format of a depth buffer of a format: the 24-bit ones and those with stencil are D24S8, the others 32-bit float. */
 static DXGI_FORMAT depth_dxgi(D3DFORMAT format) {
-  return format == D3DFMT_D24S8 || format == D3DFMT_D24X8 || format == D3DFMT_D24X4S4 || format == D3DFMT_D15S1 || format == D3DFMT_D24FS8 ? DXGI_FORMAT_D24_UNORM_S8_UINT
-                                                                                                                                         : DXGI_FORMAT_D32_FLOAT;
+  /* (the kernel keeps every depth as a float; the 24-bit depth formats and those with stencil, DF24 among them, are D24S8) */
+  return format == D3DFMT_D24S8 || format == D3DFMT_D24X8 || format == D3DFMT_D24X4S4 || format == D3DFMT_D15S1 || format == D3DFMT_D24FS8 || format == TCOS_D3DFMT_DF24
+             ? DXGI_FORMAT_D24_UNORM_S8_UINT
+             : DXGI_FORMAT_D32_FLOAT;
 }
 /* The formats whose Direct3D 12 texture is of their own pixels (floats, 16 and 10 bits a channel), not B8G8R8A8: its format, and the bytes of a pixel there. */
 static DXGI_FORMAT wide_dxgi(D3DFORMAT format) {

@@ -34,6 +34,7 @@
  *               the pixel's depth - z, or the w the projection gave it - which the shader reads as its position (input register 16).
  *   samplers    s<n> is texture t<n> with sampler s<n>: two-dimensional, a cube (dcl_cube: TextureCube, sampled by direction) or a volume (dcl_volume:
  *               Texture3D), as the shader declares it (`sampler_kind`). A pixel shader 1.x names no samplers: its stage n is that pair, two-dimensional.
+ *               A pixel shader 1.1 to 1.3 with projected coordinates (D3DTTFF_PROJECTED) divides them by their fourth number where it samples.
  *
  * Pixel shaders 1.x are another instruction set over the same tokens: the texture registers t<n> are filled by instructions that sample stage n at
  * the texture coordinates n (or at something worked out of them), sources have modifiers that are arithmetic (_bias, _bx2, 1 - x, _x2, _dz, _dw),
@@ -187,6 +188,7 @@ typedef struct DxOperand { uint32_t w[8]; unsigned n; } DxOperand;
 typedef struct SmContext {
   SmShader *out;
   unsigned depth_mask;                  /* the samplers whose texture is a depth texture (sm_translate_depth): their lookups compare */
+  unsigned projected_mask;              /* a pixel shader 1.1 to 1.3: the stages whose coordinates are divided by their fourth number (D3DTTFF_PROJECTED) */
   uint32_t code[SM_CODE_WORDS];
   unsigned words;
   int failed;                           /* the code did not fit */
@@ -956,10 +958,17 @@ static void sm_sample_depth(SmContext *c, DxOperand d, unsigned saturate, unsign
 
 /* ---- pixel shaders 1.x ----------------------------------------------------------------------------------------------------------------------------------- */
 
-/* The texture coordinates n as the vertex shader gave them. */
+/* The texture coordinates n as the vertex shader gave them. Projected coordinates (D3DTTFF_PROJECTED, a pixel shader 1.1 to 1.3) are divided by their
+ * fourth number here, as the rasterizer delivers them: every instruction that reads the stage's coordinates sees the divided ones. */
 static int sm_ps1_coordinates(SmContext *c, unsigned n, unsigned swizzle, DxOperand *o) {
   if (n >= 6) return SM_INVALID;
   c->out->varying_mask |= 1u << (SM_SLOT_TEXCOORD + n);
+  if (c->out->minor < 4 && (c->projected_mask >> n & 1)) {
+    sm_emit2(c, DXO_MOV, 0, sm_scratch(3, 0xF), dx_src(DXT_INPUT, SM_SLOT_TEXCOORD + n, DX_SWIZZLE_XYZW, 0));
+    sm_emit3(c, DXO_DIV, 0, sm_scratch(3, 0x7), sm_scratch_source(3), dx_temp(DX_TEMP_SCRATCH + 3, SM_SWIZZLE_OF(3)));
+    *o = dx_temp(DX_TEMP_SCRATCH + 3, swizzle);
+    return SM_OK;
+  }
   *o = dx_src(DXT_INPUT, SM_SLOT_TEXCOORD + n, swizzle, 0);
   return SM_OK;
 }
@@ -1367,17 +1376,22 @@ static unsigned sm_parameters_v1(unsigned op) {
 }
 
 /* Translates the shader at `tokens` (at most `available` tokens of it are there). SM_OK and *out filled in, or why not. */
-static int sm_translate_depth(const uint32_t *tokens, size_t available, SmShader *out, SmContext *c, unsigned depth_mask);
-static int sm_translate(const uint32_t *tokens, size_t available, SmShader *out, SmContext *c) { return sm_translate_depth(tokens, available, out, c, 0); }
-/* The same for a pixel shader whose samplers of `depth_mask` (bit n: sampler n, two-dimensional) have a depth texture: their lookups compare (sm_sample_depth).
- * Everything else of the translation - the registers, the slots - is as without. */
+static int sm_translate_variants(const uint32_t *tokens, size_t available, SmShader *out, SmContext *c, unsigned depth_mask, unsigned projected_mask);
 static int sm_translate_depth(const uint32_t *tokens, size_t available, SmShader *out, SmContext *c, unsigned depth_mask) {
+  return sm_translate_variants(tokens, available, out, c, depth_mask, 0);
+}
+static int sm_translate(const uint32_t *tokens, size_t available, SmShader *out, SmContext *c) { return sm_translate_depth(tokens, available, out, c, 0); }
+/* The same for a pixel shader whose samplers of `depth_mask` (bit n: sampler n, two-dimensional) have a depth texture: their lookups compare (sm_sample_depth)
+ * - and, for a pixel shader 1.1 to 1.3, whose stages of `projected_mask` have projected coordinates (D3DTTFF_PROJECTED: sm_ps1_sample divides them).
+ * Everything else of the translation - the registers, the slots - is as without. */
+static int sm_translate_variants(const uint32_t *tokens, size_t available, SmShader *out, SmContext *c, unsigned depth_mask, unsigned projected_mask) {
   size_t at = 1;
   int ended = 0;
   memset(out, 0, sizeof *out);
   memset(c, 0, sizeof *c);
   c->out = out;
   c->depth_mask = depth_mask;
+  c->projected_mask = projected_mask;
   memset(c->slot_of_register, 255, sizeof c->slot_of_register);
   if (!tokens || available < 2) return SM_INVALID;
   if ((tokens[0] >> 16) == 0xFFFE) out->vertex = 1;

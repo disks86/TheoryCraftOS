@@ -168,6 +168,30 @@ static int near(unsigned got, unsigned want) {
   return 1;
 }
 
+/* Draws the triangle with a pipeline and the depth in `z` of the push constant's fifth word, clears blue first and reads the picture back. */
+static void draw_and_read(Rig *r, VkRenderPass pass, VkFramebuffer framebuffer, VkPipelineLayout layout, VkPipeline pipeline, VkImage target, VkBuffer vertex, const float *push,
+                          float z, VkBuffer readback) {
+  float p[5] = {push[0], push[1], push[2], push[3], z};
+  begin(r);
+  VkClearValue clear;
+  zero(&clear, sizeof clear);
+  clear.color.float32[2] = 1.0f, clear.color.float32[3] = 1.0f;
+  VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+  rb.renderPass = pass, rb.framebuffer = framebuffer, rb.renderArea.extent.width = W, rb.renderArea.extent.height = H, rb.clearValueCount = 1, rb.pClearValues = &clear;
+  vkCmdBeginRenderPass(r->cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+  vkCmdBindPipeline(r->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+  VkDeviceSize offset = 0;
+  vkCmdBindVertexBuffers(r->cb, 0, 1, &vertex, &offset);
+  vkCmdPushConstants(r->cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof p, p);
+  vkCmdDraw(r->cb, 3, 1, 0, 0);
+  vkCmdEndRenderPass(r->cb);
+  VkBufferImageCopy copy;
+  zero(&copy, sizeof copy);
+  copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, copy.imageSubresource.layerCount = 1, copy.imageExtent.width = W, copy.imageExtent.height = H, copy.imageExtent.depth = 1;
+  vkCmdCopyImageToBuffer(r->cb, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
+  submit_and_wait(r);
+}
+
 /* A green triangle over the middle of a blue picture (push constants move it), read back. Pixels are R, G, B, A in memory (R8G8B8A8). */
 static void test_triangle(Rig *r) {
   VkImageCreateInfo ic = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -277,6 +301,41 @@ static void test_triangle(Rig *r) {
     out_x(px[(H / 2) * W + W / 2 + W / 8]);
     out("\n");
   }
+
+  /* polygon mode LINE: only the triangle's edges are drawn */
+  VkPipelineRasterizationStateCreateInfo rs2 = rs;
+  rs2.polygonMode = VK_POLYGON_MODE_LINE, rs2.depthClampEnable = VK_FALSE;
+  VkGraphicsPipelineCreateInfo gp2 = gp;
+  gp2.pRasterizationState = &rs2;
+  VkPipeline line_pipeline = VK_NULL_HANDLE;
+  check(vkCreateGraphicsPipelines(r->dev, VK_NULL_HANDLE, 1, &gp2, NULL, &line_pipeline) == VK_SUCCESS, "vkCreateGraphicsPipelines (wireframe)");
+  draw_and_read(r, pass, framebuffer, layout, line_pipeline, target, vertex, push, push[4], readback);
+  check(near(px[(H / 2) * W + W / 2 + W / 8], 0xFFFF0000u), "wireframe leaves the middle clear");
+  unsigned wireframe_green = 0;
+  for (unsigned i = 0; i < W * H; ++i)
+    if (near(px[i], green)) ++wireframe_green;
+  check(wireframe_green > 20 && wireframe_green < W * H / 4, "wireframe draws the edges");
+  vkDestroyPipeline(r->dev, line_pipeline, NULL);
+
+  /* polygon mode POINT and depth clamp: a depth above 1 is clipped without the clamp, drawn clamped with it */
+  rs2.polygonMode = VK_POLYGON_MODE_POINT, rs2.depthClampEnable = VK_FALSE;
+  VkPipeline point_pipeline = VK_NULL_HANDLE;
+  check(vkCreateGraphicsPipelines(r->dev, VK_NULL_HANDLE, 1, &gp2, NULL, &point_pipeline) == VK_SUCCESS, "vkCreateGraphicsPipelines (points)");
+  draw_and_read(r, pass, framebuffer, layout, point_pipeline, target, vertex, push, 2.0f, readback);
+  unsigned clipped_green = 0;
+  for (unsigned i = 0; i < W * H; ++i)
+    if (near(px[i], green)) ++clipped_green;
+  check(clipped_green == 0, "depth outside the clip volume without depth clamp is not drawn");
+  vkDestroyPipeline(r->dev, point_pipeline, NULL);
+  rs2.depthClampEnable = VK_TRUE;
+  VkPipeline clamp_pipeline = VK_NULL_HANDLE;
+  check(vkCreateGraphicsPipelines(r->dev, VK_NULL_HANDLE, 1, &gp2, NULL, &clamp_pipeline) == VK_SUCCESS, "vkCreateGraphicsPipelines (point fill, depth clamp)");
+  draw_and_read(r, pass, framebuffer, layout, clamp_pipeline, target, vertex, push, 2.0f, readback);
+  unsigned clamped_green = 0;
+  for (unsigned i = 0; i < W * H; ++i)
+    if (near(px[i], green)) ++clamped_green;
+  check(clamped_green > 0 && clamped_green <= 16, "depth clamp draws the point fill of the clamped triangle");
+  vkDestroyPipeline(r->dev, clamp_pipeline, NULL);
 
   vkDestroyPipeline(r->dev, pipeline, NULL);
   vkDestroyShaderModule(r->dev, vs, NULL);
@@ -431,6 +490,9 @@ static void test_device(VkInstance instance, VkPhysicalDevice pd, unsigned numbe
   check(VK_API_VERSION_MAJOR(props.apiVersion) == 1, "Vulkan 1.x");
   VkPhysicalDeviceFeatures features;
   vkGetPhysicalDeviceFeatures(pd, &features);
+  /* (the adapter of tests/linux_vulkan.sh is the CPU renderer, which has rasterizer state, point fill and anisotropic samplers) */
+  check(features.fillModeNonSolid && features.depthClamp && features.samplerAnisotropy, "polygon modes, depth clamp and sampler anisotropy");
+  check(props.limits.maxSamplerAnisotropy >= 16.0f, "maxSamplerAnisotropy 16");
   vkGetPhysicalDeviceMemoryProperties(pd, &r->mem);
   uint32_t families = 0;
   vkGetPhysicalDeviceQueueFamilyProperties(pd, &families, NULL);

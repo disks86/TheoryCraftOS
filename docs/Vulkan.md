@@ -127,9 +127,11 @@ kernel's Venus device (`TCOS_VULKAN_BACKEND=dxg`), and on virgl when the device 
 * **Dynamic indices into registers** (a local array `a[i]`, a vector's `v[i]`, nested and struct-member arrays): a load is a chain of comparisons and `movc` over the places the
   indices may pick (at most 256), a store writes each of them under its comparison.
 * **Memory in shaders** (storage buffers, `Workgroup` variables) is addressed by bytes: an access chain is a constant offset plus an integer for its dynamic indices, a load `ld_raw`, a
-  store `store_raw`, atomics `imm_atomic_*` (add, sub, and, or, xor, min, max, exchange, increment, decrement; not compare-exchange, which the kernel has not). The layout is the module's
-  (`Offset`, `ArrayStride`, `MatrixStride`: std430 or std140); `Workgroup` variables have none, so they are laid out one after the other in the group-shared memory `g0` (32 KiB).
+  store `store_raw`, atomics `imm_atomic_*` (add, sub, and, or, xor, min, max, exchange, increment, decrement, compare-exchange). The layout is the module's
+  (`Offset`, `ArrayStride`, `MatrixStride`: std430 or std140, row-major matrices too); `Workgroup` variables have none, so they are laid out one after the other in the group-shared memory `g0` (32 KiB).
   A boolean in memory is a 32-bit word. `barrier()` is `sync_g_t` (the kernel then runs the group a whole group at a time, at most 256 threads).
+* **Specialization and constants**: `OpSpecConstantOp` evaluates every operation the Shader capability has, from the default values or the values
+  `vkCreate*Pipelines` supplies. `OpArrayLength` reads the runtime array's length from the storage buffer binding's size.
 * **Compute pipelines** (`vkCreateComputePipelines`, the adapter's `kFeatureCompute`): the shader is a `cs_5_0` DXBC compute shader with `dcl_thread_group` from `LocalSize`,
   `LocalSizeId` or the specialised `WorkgroupSize`; `gl_GlobalInvocationID`, `gl_WorkGroupID`, `gl_LocalInvocationID` and `gl_LocalInvocationIndex` are the system values
   `vThreadID`, `vThreadGroupID`, `vThreadIDInGroup`, `vThreadIDInGroupFlattened`. Queue family 0 has `VK_QUEUE_COMPUTE_BIT` on an adapter with compute. Graphics and compute have
@@ -168,9 +170,8 @@ The desktop's 3D Test can draw its cube through the Vulkan path (SPIR-V translat
 
 Geometry and tessellation shaders, storage images, texel buffers, occlusion and pipeline statistics queries (timestamps are done: the CPU's clock when the commands before them
 have run), indirect draws, sparse resources, input attachments, a second queue family, depth/stencil
-images that are also sampled (the kernel's depth images have no CPU view), blend constants, wireframe, depth clamp, anisotropy, specialization of `OpSpecConstantOp`, row-major
-matrices in shaders, `OpArrayLength` (the length of a runtime array),
-`gl_NumWorkGroups`, compare-exchange atomics, more than 4 written and 4 read-only storage buffers a pipeline, arrays of storage buffers indexed dynamically, Vulkan 1.1 and later
+images that are also sampled (the kernel's depth images have no CPU view),
+`gl_NumWorkGroups`, more than 4 written and 4 read-only storage buffers a pipeline, arrays of storage buffers indexed dynamically, Vulkan 1.1 and later
 (`vkEnumerateInstanceVersion` says 1.0). A draw that writes a storage buffer another draw of the same pass reads from mapped memory may see the old contents (the copy back is when
 the pass's stream has run). Kernel limits Godot's renderers run into next: arrays and cubes
 have one mip level, an 8-bit colour format and cannot be drawn into, and uniform data is the push constant block (`maxUniformBufferRange` 4096, below Vulkan's 16384). A window is not composed: a swapchain flips the whole display. The exports of the core that are not implemented are linked in as functions

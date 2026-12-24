@@ -34,8 +34,9 @@
  *    ld_raw, a store store_raw, an atomic imm_atomic_*. All the Workgroup variables of a compute shader share the group-shared memory g0, one after the other.
  *  - A dynamic index into something held in registers (a local array, a vector's component) is a chain of comparisons and movc over the elements: a load picks, a store writes
  *    each element under its comparison.
- * Not taken (spv_error says which): double precision, 64-bit integers, storage images and texel buffers, compare-exchange atomics, the length of a runtime array, tessellation /
- * geometry stages, more than four dynamic indices into registers (or 256 places they may pick), row-major matrices, subgroup operations, OpSpecConstantOp. */
+ * Not taken (spv_error says which): double precision, 64-bit integers, storage images and texel buffers, tessellation / geometry stages, more than four dynamic indices into registers (or
+ * 256 places they may pick), subgroup operations, gl_NumWorkGroups (the kernel's ComputeContext has no work group count). Row-major matrices, compare-exchange atomics,
+ * OpArrayLength and OpSpecConstantOp are taken. */
 #include "spirv.h"
 
 typedef unsigned long long sp_u64;
@@ -60,7 +61,7 @@ enum {
   OpCompositeConstruct, OpCompositeExtract, OpCompositeInsert, OpCopyObject, OpTranspose, OpSampledImage = 86, OpImageSampleImplicitLod, OpImageSampleExplicitLod, OpImageSampleDrefImplicitLod,
   OpImageSampleDrefExplicitLod, OpImageSampleProjImplicitLod, OpImageSampleProjExplicitLod, OpImageSampleProjDrefImplicitLod, OpImageSampleProjDrefExplicitLod, OpImageFetch, OpImageGather,
   OpImageDrefGather, OpImageRead, OpImageWrite, OpImage, OpImageQueryFormat, OpImageQueryOrder, OpImageQuerySizeLod, OpImageQuerySize, OpImageQueryLod, OpImageQueryLevels, OpImageQuerySamples,
-  OpConvertFToU = 109, OpConvertFToS, OpConvertSToF, OpConvertUToF, OpUConvert, OpSConvert, OpFConvert, OpBitcast = 124, OpSNegate = 126, OpFNegate, OpIAdd, OpFAdd, OpISub, OpFSub, OpIMul, OpFMul,
+  OpConvertFToU = 109, OpConvertFToS, OpConvertSToF, OpConvertUToF, OpUConvert, OpSConvert, OpFConvert, OpQuantizeToF16, OpBitcast = 124, OpSNegate = 126, OpFNegate, OpIAdd, OpFAdd, OpISub, OpFSub, OpIMul, OpFMul,
   OpUDiv, OpSDiv, OpFDiv, OpUMod, OpSRem, OpSMod, OpFRem, OpFMod, OpVectorTimesScalar, OpMatrixTimesScalar, OpVectorTimesMatrix, OpMatrixTimesVector, OpMatrixTimesMatrix, OpOuterProduct, OpDot,
   OpAny = 154, OpAll, OpIsNan, OpIsInf, OpLogicalEqual = 164, OpLogicalNotEqual, OpLogicalOr, OpLogicalAnd, OpLogicalNot, OpSelect, OpIEqual, OpINotEqual, OpUGreaterThan, OpSGreaterThan,
   OpUGreaterThanEqual, OpSGreaterThanEqual, OpULessThan, OpSLessThan, OpULessThanEqual, OpSLessThanEqual, OpFOrdEqual, OpFUnordEqual, OpFOrdNotEqual, OpFUnordNotEqual, OpFOrdLessThan,
@@ -88,8 +89,8 @@ enum {
   D_SAMPLE_B = 74, D_SQRT = 75, D_SINCOS = 77, D_UDIV = 78, D_ULT = 79, D_UGE = 80, D_UMUL = 81, D_UMAX = 83, D_UMIN = 84, D_USHR = 85, D_UTOF = 86, D_XOR = 87, D_DDX = 11, D_DDY = 12,
   D_DCL_RESOURCE = 88, D_DCL_CB = 89, D_DCL_SAMPLER = 90, D_DCL_INPUT = 95, D_DCL_INPUT_SGV = 96, D_DCL_INPUT_PS = 98, D_DCL_INPUT_PS_SIV = 100, D_DCL_OUTPUT = 101, D_DCL_OUTPUT_SIV = 103,
   D_DCL_TEMPS = 104, D_DCL_GLOBAL_FLAGS = 106, D_DCL_THREAD_GROUP = 155, D_DCL_UAV_RAW = 157, D_DCL_TGSM_RAW = 159, D_DCL_RESOURCE_RAW = 161, D_LD_RAW = 165, D_STORE_RAW = 166,
-  D_IMM_ATOMIC_IADD = 180, D_IMM_ATOMIC_AND, D_IMM_ATOMIC_OR, D_IMM_ATOMIC_XOR, D_IMM_ATOMIC_EXCH, D_IMM_ATOMIC_CMP_EXCH, D_IMM_ATOMIC_IMAX, D_IMM_ATOMIC_IMIN, D_IMM_ATOMIC_UMAX,
-  D_IMM_ATOMIC_UMIN, D_SYNC = 190
+  D_BUFINFO = 121, D_IMM_ATOMIC_IADD = 180, D_IMM_ATOMIC_AND, D_IMM_ATOMIC_OR, D_IMM_ATOMIC_XOR, D_IMM_ATOMIC_EXCH, D_IMM_ATOMIC_CMP_EXCH, D_IMM_ATOMIC_IMAX, D_IMM_ATOMIC_IMIN,
+  D_IMM_ATOMIC_UMAX, D_IMM_ATOMIC_UMIN, D_SYNC = 190
 };
 
 /* ---- the operand and instruction lists ------------------------------------------------------------------------------------------------------------------------------- */
@@ -132,6 +133,8 @@ typedef struct Val {
   uint32_t byte_off;                      /* constant buffer: the offset in the block */
   uint32_t mstride;                       /* constant buffer: the MatrixStride in force */
   uint32_t dyn_reg, dyn_on, dyn_comp;     /* constant buffer: a dynamic register offset (integer in a virtual temporary); memory: a dynamic byte offset; registers: a dynamic element */
+  uint32_t rcol_reg, rcol_comp, rcol_n;   /* constant buffer: the column picked from a row-major matrix by a dynamic index (a selected column, not an offset) */
+  sp_u8 rcol_dyn;
   /* registers with dynamic indices: up to four, each `rcnt` elements of `rstr` leaves; the indices make one flat number in dyn_reg (the first the most significant digit), and
    * candidate f's leaves start at leaf0 + the sum of its digits times their strides. rcount: the candidates (the product of the counts). */
   uint32_t rdims, rcnt[4], rstr[4], rcount;
@@ -139,7 +142,7 @@ typedef struct Val {
   uint32_t image_res, image_unit_off;     /* an image / sampler / sampled image: the resource and the element */
   uint32_t sampler_res;
   /* a pointer into memory (a storage buffer or Workgroup memory): byte_off and the dynamic offset dyn_* are in bytes */
-  sp_u8 is_mem, mem_file, res_array, pad2;   /* mem_file: OF_UAV, OF_RES (read only) or OF_TGSM; res_array: the next index picks the buffer of an array of storage buffers */
+  sp_u8 is_mem, mem_file, res_array, mrow;   /* mem_file: OF_UAV, OF_RES (read only) or OF_TGSM; res_array: the next index picks the buffer of an array of storage buffers; mrow: a uniform / memory matrix (or a vector of one) is row-major */
   uint32_t mem_idx;                       /* the register: u# / t# / g# */
 } Val;
 
@@ -400,22 +403,37 @@ static int type_nleaf(Mod *m, uint32_t tid) {
   return n;
 }
 
-/* The byte size of a type in a block (std140 / std430 as the decorations say). */
-static uint32_t block_bytes(Mod *m, uint32_t tid, uint32_t owner, uint32_t member) {
+/* The layout of a structure member that is a matrix or an array of matrices: RowMajor (column, otherwise) and MatrixStride from the member's decorations. */
+static void matrix_layout(Mod *m, uint32_t owner, uint32_t member, uint32_t tid, int *rowmajor, uint32_t *mstride) {
+  *rowmajor = 0, *mstride = 0;
+  if (owner) {
+    if (deco_find(m, owner, member, DecoRowMajor, 0)) *rowmajor = 1;
+    deco_find(m, owner, member, DecoMatrixStride, mstride);
+  } else if (tid && deco_find(m, tid, 0xFFFFFFFFu, DecoRowMajor, 0)) {
+    *rowmajor = 1;
+  }
+}
+
+/* The byte size of a type in a block (std140 / std430 as the decorations say). A row-major matrix has its rows one MatrixStride apart; a column-major one its columns. */
+static uint32_t block_bytes_ex(Mod *m, uint32_t tid, uint32_t owner, uint32_t member, int rowmajor, uint32_t mstride) {
   Type *t = get_type(m, tid);
   if (!t) return 0;
   switch (t->kind) {
     case T_BOOL: case T_INT: case T_FLOAT: return 4;
     case T_VEC: return 4 * t->count;
     case T_MAT: {
-      uint32_t stride = 16;
-      if (owner) deco_find(m, owner, member, DecoMatrixStride, &stride);
-      return stride * t->count;
+      uint32_t stride = mstride ? mstride : 16;
+      Type *col = get_type(m, t->elem);
+      uint32_t rows = col ? col->count : 0;
+      return (rowmajor ? rows : t->count) * stride;
     }
     case T_ARRAY: {
       uint32_t stride = 0;
       deco_find(m, tid, 0xFFFFFFFFu, DecoArrayStride, &stride);
-      if (!stride) stride = block_bytes(m, t->elem, 0, 0);
+      if (!stride) {
+        stride = block_bytes_ex(m, t->elem, owner, member, rowmajor, mstride);
+        stride = (stride + 15) & ~15u;
+      }
       return stride * t->count;
     }
     case T_STRUCT: {
@@ -423,7 +441,10 @@ static uint32_t block_bytes(Mod *m, uint32_t tid, uint32_t owner, uint32_t membe
       for (uint32_t i = 0; i < t->nmem; ++i) {
         uint32_t off = 0;
         deco_find(m, tid, i, DecoOffset, &off);
-        uint32_t size = block_bytes(m, t->mem[i], tid, i);
+        int rm = 0;
+        uint32_t ms = 0;
+        matrix_layout(m, tid, i, t->mem[i], &rm, &ms);
+        uint32_t size = block_bytes_ex(m, t->mem[i], tid, i, rm, ms);
         if (off + size > end) end = off + size;
       }
       return end;
@@ -431,16 +452,16 @@ static uint32_t block_bytes(Mod *m, uint32_t tid, uint32_t owner, uint32_t membe
     default: return 0;
   }
 }
+static uint32_t block_bytes(Mod *m, uint32_t tid, uint32_t owner, uint32_t member) {
+  int rowmajor = 0;
+  uint32_t mstride = 0;
+  matrix_layout(m, owner, member, tid, &rowmajor, &mstride);
+  return block_bytes_ex(m, tid, owner, member, rowmajor, mstride);
+}
 
 /* The layout of memory: what the decorations say (storage buffers), or, where there are none (Workgroup variables), the members one after the other, 4-byte scalars, arrays and
  * matrix columns as long as their elements. */
-static uint32_t mem_size(Mod *m, uint32_t tid, uint32_t owner, uint32_t member);
-static uint32_t mem_array_stride(Mod *m, uint32_t tid) {
-  Type *t = get_type(m, tid);
-  uint32_t stride = 0;
-  if (!t || deco_find(m, tid, 0xFFFFFFFFu, DecoArrayStride, &stride)) return stride;
-  return mem_size(m, t->elem, 0, 0);
-}
+static uint32_t mem_size_ex(Mod *m, uint32_t tid, uint32_t owner, uint32_t member, int rowmajor, uint32_t mstride);
 /* The stride of the columns of a matrix of type `tid` (0 from the caller: none was decorated). */
 static uint32_t mem_column_stride(Mod *m, uint32_t tid, uint32_t mstride) {
   Type *t = get_type(m, tid);
@@ -454,32 +475,55 @@ static uint32_t mem_member_offset(Mod *m, uint32_t tid, uint32_t index) {
   for (uint32_t i = 0; t && i < index && i < t->nmem; ++i) {
     uint32_t at = end;
     deco_find(m, tid, i, DecoOffset, &at);
-    end = at + mem_size(m, t->mem[i], tid, i);
+    int rm = 0;
+    uint32_t ms = 0;
+    matrix_layout(m, tid, i, t->mem[i], &rm, &ms);
+    end = at + mem_size_ex(m, t->mem[i], tid, i, rm, ms);
   }
   return end;
 }
-static uint32_t mem_size(Mod *m, uint32_t tid, uint32_t owner, uint32_t member) {
+static uint32_t mem_size_ex(Mod *m, uint32_t tid, uint32_t owner, uint32_t member, int rowmajor, uint32_t mstride) {
   Type *t = get_type(m, tid);
   if (!t) return 0;
   switch (t->kind) {
     case T_BOOL: case T_INT: case T_FLOAT: return 4;
     case T_VEC: return 4 * t->count;
     case T_MAT: {
-      uint32_t stride = 0;
-      if (owner) deco_find(m, owner, member, DecoMatrixStride, &stride);
-      return mem_column_stride(m, tid, stride) * t->count;
+      Type *col = get_type(m, t->elem);
+      uint32_t rows = col ? col->count : 0;
+      uint32_t stride = rowmajor ? (mstride ? mstride : 4 * t->count) : mem_column_stride(m, tid, mstride);
+      return (rowmajor ? rows : t->count) * stride;
     }
-    case T_ARRAY: return mem_array_stride(m, tid) * t->count;   /* (a runtime array: 0) */
+    case T_ARRAY: {
+      uint32_t stride = 0;
+      if (!deco_find(m, tid, 0xFFFFFFFFu, DecoArrayStride, &stride)) stride = mem_size_ex(m, t->elem, owner, member, rowmajor, mstride);
+      return stride * t->count;   /* (a runtime array: 0) */
+    }
     case T_STRUCT: {
       uint32_t end = 0;
       for (uint32_t i = 0; i < t->nmem; ++i) {
-        uint32_t e = mem_member_offset(m, tid, i) + mem_size(m, t->mem[i], tid, i);
+        int rm = 0;
+        uint32_t ms = 0;
+        matrix_layout(m, tid, i, t->mem[i], &rm, &ms);
+        uint32_t e = mem_member_offset(m, tid, i) + mem_size_ex(m, t->mem[i], tid, i, rm, ms);
         if (e > end) end = e;
       }
       return end;
     }
     default: return 0;
   }
+}
+static uint32_t mem_size(Mod *m, uint32_t tid, uint32_t owner, uint32_t member) {
+  int rowmajor = 0;
+  uint32_t mstride = 0;
+  matrix_layout(m, owner, member, tid, &rowmajor, &mstride);
+  return mem_size_ex(m, tid, owner, member, rowmajor, mstride);
+}
+static uint32_t mem_array_stride_ex(Mod *m, uint32_t tid, int rowmajor, uint32_t mstride) {
+  Type *t = get_type(m, tid);
+  uint32_t stride = 0;
+  if (!t || deco_find(m, tid, 0xFFFFFFFFu, DecoArrayStride, &stride)) return stride;
+  return mem_size_ex(m, t->elem, 0, 0, rowmajor, mstride);
 }
 
 #include "spirv_parse.inc"

@@ -91,7 +91,7 @@ struct Reference {
   Colour current, temp, texel;
   unsigned stage = 0;
 
-  Colour argument(unsigned arg, bool alpha) const {
+  Colour argument(unsigned arg, bool alpha, bool premultiply) const {
     Colour c;
     switch (arg & FFS_SELECT) {
       case FFS_DIFFUSE: c = in.diffuse; break;
@@ -100,15 +100,18 @@ struct Reference {
       case FFS_SPECULAR: c = in.specular; break;
       case FFS_TEMP: c = temp; break;
       case FFS_CONSTANT: c = in.constant[stage]; break;
-      default: c = current; break;
+      default:      // a PREMODULATE before this stage multiplies D3DTA_CURRENT by this stage's texture
+        c = current;
+        if (premultiply) for (int k = 0; k < 4; ++k) c.v[k] *= texel.v[k];
+        break;
     }
     if (alpha || (arg & FFS_ALPHAREPLICATE)) c = {{c.v[3], c.v[3], c.v[3], c.v[3]}};
     if (arg & FFS_COMPLEMENT) for (float& x : c.v) x = 1.0f - x;
     return c;
   }
   // One half of a stage: three numbers for the colour, or one for the alpha (then the arguments are alphas all through).
-  Colour half(unsigned op, const uint8_t arg[3], bool alpha) const {
-    const Colour a0 = argument(arg[0], alpha), a1 = argument(arg[1], alpha), a2 = argument(arg[2], alpha);
+  Colour half(unsigned op, const uint8_t arg[3], bool alpha, bool premultiply) const {
+    const Colour a0 = argument(arg[0], alpha, premultiply), a1 = argument(arg[1], alpha, premultiply), a2 = argument(arg[2], alpha, premultiply);
     Colour r = {};
     float dot = 0.0f;
     for (int k = 0; k < 3; ++k) dot += (a1.v[k] - 0.5f) * (a2.v[k] - 0.5f);
@@ -165,9 +168,9 @@ Colour reference(const FfsKey& key, const Inputs& in) {
       const float l = clamp01(bump.v[2] * in.luminance[n - 1].v[0] + in.luminance[n - 1].v[1]);
       for (float& x : r.texel.v) x *= l;
     }
-    Colour colour = r.half(s.colour_op, s.colour_arg, false);
+    Colour colour = r.half(s.colour_op, s.colour_arg, false, s.premul_colour != 0);
     if (s.bump) colour = r.current;      // (the colour such a stage passes on is the current one)
-    const Colour alpha = r.half(s.alpha_op, s.alpha_arg, true);
+    const Colour alpha = r.half(s.alpha_op, s.alpha_arg, true, s.premul_alpha != 0);
     const Colour result = {{clamp01(colour.v[0]), clamp01(colour.v[1]), clamp01(colour.v[2]), clamp01(alpha.v[3])}};
     (s.to_temp ? r.temp : r.current) = result;
   }
@@ -316,10 +319,11 @@ void test_written(HostAllocator& allocator) {
       set_stage(&key, 2, FFS_ADD, FFS_CURRENT, FFS_SPECULAR, op, first | (first & 2 ? FFS_COMPLEMENT : 0), FFS_TEXTURE);
       key.stage[2].alpha_arg[0] = FFS_CONSTANT;
       ffs_normalize(&key, 0x7);
-      // (D3DTOP_PREMODULATE is the first argument; the bump environment operations stay, for the colour: stage 2 has a texture to move)
-      const bool passes_on = op == FFS_PREMODULATE;
-      CHECK(key.stages == 3 && (passes_on ? key.stage[1].colour_op == FFS_SELECTARG1 : key.stage[1].colour_op == op));
+      // (D3DTOP_PREMODULATE passes on its first argument; the bump environment operations stay, for the colour: stage 2 has a texture to move)
+      CHECK(key.stages == 3 && key.stage[1].colour_op == op);
       CHECK(key.stage[1].bump == (op == FFS_BUMPENVMAP ? 1 : op == FFS_BUMPENVMAPLUMINANCE ? 2 : 0) && key.stage[1].sample);
+      CHECK(key.stage[2].premul_colour == (op == FFS_PREMODULATE ? 1 : 0) && key.stage[2].premul_alpha == 0 &&
+            (op != FFS_PREMODULATE || key.stage[2].sample));
       CHECK(key.stage[2].bump == 0 && (op != FFS_BUMPENVMAP && op != FFS_BUMPENVMAPLUMINANCE ? true : key.stage[2].alpha_op == FFS_SELECTARG1));
       const bool ok = agrees(allocator, key);
       if (!ok) printf("  operation %u, argument %u\n", op, first);
