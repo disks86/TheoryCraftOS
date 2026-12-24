@@ -216,6 +216,8 @@ typedef struct SmContext {
   int depth_written;                    /* a pixel shader writes SV_Depth */
   int labelled;                         /* a label has begun: the main program ends there */
   size_t main_end;                      /* where the main program's ret goes (sm_relocate_epilogue) */
+  int main_ret_set;                     /* the main program wrote an explicit ret before the first label */
+  size_t main_ret;                      /* ... at this word */
   unsigned relative_scratch;            /* the input-selection temporary for the sources of one instruction */
   unsigned pad_rows;                    /* a pixel shader 1.x: the rows texm3x2pad / texm3x3pad have left so far */
 } SmContext;
@@ -899,14 +901,22 @@ static int sm_instruction(SmContext *c, unsigned op, unsigned flags, const SmPar
     case SMO_LABEL:
       if (count != 1 || p[0].type != SMR_LABEL) return SM_INVALID;
       if (!c->labelled) {      /* (a label begins a subroutine; the main program ends before it) */
-        c->main_end = c->words;
-        sm_emit(c, DXO_RET, 0, NULL, 0);
+        if (c->main_ret_set && c->main_ret + 1 == c->words) {
+          c->main_end = c->main_ret;      /* (the main program already ends with its own ret) */
+        } else {
+          c->main_end = c->words;
+          sm_emit(c, DXO_RET, 0, NULL, 0);
+        }
         c->labelled = 1;
       }
       sm_emit1(c, DXO_LABEL, 0, dx_label_operand(p[0].number));
       return SM_OK;
     case SMO_RET:
       if (count != 0) return SM_INVALID;
+      if (!c->labelled) {      /* (an explicit ret of the main program, before the first label) */
+        c->main_ret_set = 1;
+        c->main_ret = c->words;
+      }
       sm_emit(c, DXO_RET, 0, NULL, 0);
       return SM_OK;
     case SMO_SETP: {

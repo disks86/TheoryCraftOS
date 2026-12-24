@@ -1077,6 +1077,29 @@ void test_shader_model_gaps(HostAllocator& allocator) {
     CHECK(r.ok && colour_is(r, kIn[1][0], kIn[1][1], kIn[1][2], kIn[1][3]));
     CHECK(near_value(r.position[0], kIn[0][0]) && near_value(r.position[1], -kIn[0][1]));      // (the epilogue runs before the main ret)
   }
+  // a vertex shader with a subroutine and an explicit main ret before the first label: the epilogue still runs before that ret
+  {
+    Asm a(true, 2, 0);
+    a.def(200, 0, 0, 0, 0);
+    a.ins(1, {dst(kTemp, 0), src(kConst, 200)}).ins(25, {src(kLabel, 0)});
+    a.ins(1, {dst(kRastOut, 0), src(kInput, 0)}).ins(1, {dst(kAttrOut, 0), src(kTemp, 0)});
+    a.ins(28, {});
+    a.ins(30, {src(kLabel, 0)}).ins(2, {dst(kTemp, 0), src(kTemp, 0), src(kInput, 1)}).ins(28, {});
+    const Result r = run_tokens(allocator, a.end());
+    CHECK(r.ok && colour_is(r, kIn[1][0], kIn[1][1], kIn[1][2], kIn[1][3]));
+    CHECK(near_value(r.position[0], kIn[0][0]) && near_value(r.position[1], -kIn[0][1]));      // (the epilogue runs before the main ret)
+  }
+  // a pixel shader with a subroutine and an explicit main ret before the first label: the colour out still runs before that ret
+  {
+    Asm a(false, 3, 0);
+    a.dcl(5, 0, reg(kInput, 0)).dcl(5, 1, reg(kInput, 1));
+    a.ins(1, {dst(kTemp, 0), src(kInput, 0)}).ins(25, {src(kLabel, 0)});
+    a.ins(1, {dst(kColorOut, 0), src(kTemp, 0)});
+    a.ins(28, {});
+    a.ins(30, {src(kLabel, 0)}).ins(2, {dst(kTemp, 0), src(kTemp, 0), src(kInput, 1)}).ins(28, {});
+    const Result r = run_tokens(allocator, a.end());
+    CHECK(r.ok && colour_is(r, kIn[2][0] + kIn[3][0], kIn[2][1] + kIn[3][1], kIn[2][2] + kIn[3][2], kIn[2][3] + kIn[3][3]));
+  }
   // callnz l0, b0: call when the bool is true
   {
     Asm a(true, 2, 0);
