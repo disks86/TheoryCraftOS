@@ -87,7 +87,8 @@ bool near_value(float a, float b) {
 
 // ---- the token streams written here --------------------------------------------------------------------------------------------------------------------
 
-constexpr uint32_t kTemp = 0, kInput = 1, kConst = 2, kAddr = 3, kRastOut = 4, kAttrOut = 5, kTexOut = 6, kColorOut = 8, kSampler = 10, kConstBool = 14;
+constexpr uint32_t kTemp = 0, kInput = 1, kConst = 2, kAddr = 3, kRastOut = 4, kAttrOut = 5, kTexOut = 6, kConstInt = 7, kColorOut = 8, kDepthOut = 9, kSampler = 10,
+                   kConstBool = 14, kLabel = 18, kPredicate = 19;
 constexpr uint32_t kXyzw = 0xE4;
 
 uint32_t reg(uint32_t type, uint32_t number) { return 0x80000000u | ((type & 7) << 28) | ((type & 0x18) << 8) | number; }
@@ -134,7 +135,7 @@ const float kMore[2][4] = {{0.5f, 0.25f, -1.0f, 1.0f}, {2.0f, 0.0f, 0.5f, 1.0f}}
 const float kFog = 0.25f;
 float constant_value(unsigned reg_number, unsigned component) { return 0.1f * static_cast<float>(reg_number + 1) + 0.37f * static_cast<float>(component) - 0.5f; }
 
-struct Result { float position[4]; float colour[4]; bool alive; bool ok; };
+struct Result { float position[4]; float colour[4]; float depth[4]; bool alive; bool ok; bool has_depth; };
 
 // The depth of the pixel a pixel shader runs for, and the 1 / w its position has.
 float g_depth = 0.0f, g_inverse_w = 0.0f;
@@ -179,6 +180,8 @@ Result run_tokens(HostAllocator& allocator, const Tokens& tokens, uint32_t bools
     graphics::Vec4 colours[graphics::kMaxColorTargets] = {};
     graphics::FragmentContext context;
     context.position = {32.5f, 16.5f, g_depth, g_inverse_w};
+    r.has_depth = program->writes_depth();
+    context.depth_out = &r.depth[0];
     r.alive = program->run_fragment_ex(in, context, constants, nullptr, &colours[0]);
     const float c[4] = {colours[0].x, colours[0].y, colours[0].z, colours[0].w};
     memcpy(r.colour, c, sizeof c);
@@ -430,8 +433,8 @@ void test_pixel_shaders_1(HostAllocator& allocator) {
   CHECK(status_of(4, [](Asm& a) { a.ins(67, {dst(kTemp, 1), src(kTemp, 0)}); }) != SM_OK);                                              // ... and is no 1.4 instruction
   CHECK(status_of(4, [](Asm& a) { a.ins(89, {dst(kTemp, 1, 0x7), src(kTemp, 0), src(kTemp, 2)}); }) == SM_INVALID);                  // bem writes .rg only
   CHECK(status_of(1, [](Asm& a) { a.ins(89, {dst(kTemp, 1, 0x3), src(kTemp, 0), src(kTemp, 2)}); }) != SM_OK);                       // ... and is 1.4's
-  CHECK(status_of(1, [](Asm& a) { a.ins(73, {dst(kAddr, 1), src(kAddr, 0)}).ins(73, {dst(kAddr, 2), src(kAddr, 0)}).ins(74, {dst(kAddr, 3), src(kAddr, 0)}); }) == SM_UNSUPPORTED);
-  CHECK(status_of(4, [](Asm& a) { a.ins(87, {dst(kTemp, 5)}); }) == SM_UNSUPPORTED);                                                // texdepth
+  CHECK(status_of(1, [](Asm& a) { a.ins(73, {dst(kAddr, 1), src(kAddr, 0)}).ins(73, {dst(kAddr, 2), src(kAddr, 0)}).ins(74, {dst(kAddr, 3), src(kAddr, 0)}); }) == SM_OK);
+  CHECK(status_of(4, [](Asm& a) { a.ins(87, {dst(kTemp, 5)}); }) == SM_OK);                                                        // texdepth
   CHECK(status_of(1, [](Asm& a) { a.ins(72, {dst(kAddr, 1), src(kAddr, 0)}); }) == SM_INVALID);                                       // texm3x2tex with no row before it
   CHECK(status_of(1, [](Asm& a) { a.ins(66, {dst(kAddr, 7)}); }) == SM_INVALID);                                                      // a stage that is not there
   CHECK(status_of(1, [](Asm& a) { a.ins(6, {dst(kTemp, 0), src(kInput, 0)}); }) == SM_UNSUPPORTED);                                   // rcp is no instruction of theirs
@@ -641,8 +644,8 @@ void test_refusals() {
     a.ins(27, {src(15, 0), src(7, 0)});      // loop aL, i0 with no endloop
     CHECK(status_of(a.end()) == SM_INVALID);
     Asm b(true, 2, 0);
-    b.ins(25, {src(18, 0)});                 // call l0: subroutines are not taken
-    CHECK(status_of(b.end()) == SM_UNSUPPORTED);
+    b.ins(25, {src(18, 0)}).ins(1, {dst(kRastOut, 0), src(kInput, 0)});      // call l0: a subroutine call is taken (the label is checked by the kernel's compiler)
+    CHECK(status_of(b.end()) == SM_OK);
     Asm e(true, 2, 0);
     e.ins(39, {});                           // endrep with no rep
     CHECK(status_of(e.end()) == SM_INVALID);
@@ -658,8 +661,9 @@ void test_refusals() {
     h.ins(1, {dst(kRastOut, 0), src(kInput, 0)});
     CHECK(status_of(h.end()) == SM_UNSUPPORTED);
     Asm v(true, 3, 0);
-    v.ins(95, {dst(kTemp, 0), src(kInput, 0), src(kSampler, 0)});      // texldl in a vertex shader: no vertex textures
-    CHECK(status_of(v.end()) == SM_UNSUPPORTED);
+    v.dcl(2u << 27, 0, reg(kSampler, 0));
+    v.ins(95, {dst(kTemp, 0), src(kInput, 0), src(kSampler, 0)}).ins(1, {dst(kRastOut, 0), src(kInput, 0)});      // texldl in a vertex shader 3.0: a vertex texture
+    CHECK(status_of(v.end()) == SM_OK && g_shader.sampler_kind[0] == SM_SAMPLER_2D);
     Asm l(false, 2, 0);
     l.dcl(2u << 27, 0, reg(kSampler, 0));
     l.ins(95, {dst(kTemp, 0), src(kAddr, 0), src(kSampler, 0)});       // texldl in a pixel shader 2.0: 3.0 has it
@@ -801,6 +805,8 @@ void test_fixtures(HostAllocator& allocator, std::vector<Tokens>* all) {
 struct HowTextures final : graphics::ITextureSet {
   graphics::Vec4 sample(uint32_t unit, float u, float v) const override { (void)unit; return {u, v, -1.0f, 1.0f}; }
   graphics::Vec4 sample_lod(uint32_t unit, float u, float v, float lod) const override { (void)unit; return {u, v, lod, 2.0f}; }
+  graphics::Vec4 sample_volume(uint32_t unit, float u, float v, float w) const override { (void)unit; return {u, v, w, 1.0f}; }
+  graphics::Vec4 sample_lod_volume(uint32_t unit, float u, float v, float w, float lod) const override { (void)unit; return {u, v, w, lod}; }
   float sample_compare(uint32_t unit, float u, float v, float w, float reference, bool level_zero) const override {
     (void)unit; (void)w;
     return u + v + reference + (level_zero ? 100.0f : 0.0f);
@@ -828,10 +834,18 @@ Result run_more(HostAllocator& allocator, const Tokens& tokens, unsigned depth_m
   put_state(constants);
   graphics::Vec4 in[16] = {};
   for (unsigned i = 0; i < 4; ++i) in[i] = {kIn[i][0], kIn[i][1], kIn[i][2], kIn[i][3]};
+  in[4] = {kMore[0][0], kMore[0][1], kMore[0][2], kMore[0][3]};
+  in[5] = {kMore[1][0], kMore[1][1], kMore[1][2], kMore[1][3]};
+  in[SM_SLOT_TEXCOORD + 8 - 1] = {kFog, 0, 0, 0};
+  HowTextures textures;
   if (g_shader.vertex) {
     graphics::ShaderIo io = {};
-    program->run_vertex(in, constants, &io);
+    graphics::VertexContext context;
+    context.textures = &textures;
+    program->run_vertex_ex(in, constants, context, &io);
+    const float p[4] = {io.position.x, io.position.y, io.position.z, io.position.w};
     const float c[4] = {io.varying[0].x, io.varying[0].y, io.varying[0].z, io.varying[0].w};
+    memcpy(r.position, p, sizeof p);
     memcpy(r.colour, c, sizeof c);
     r.alive = true;
   } else {
@@ -839,7 +853,8 @@ Result run_more(HostAllocator& allocator, const Tokens& tokens, unsigned depth_m
     graphics::FragmentContext context;
     context.position = {32.5f, 16.5f, 0.0f, 0.0f};
     context.front_facing = g_front;
-    HowTextures textures;
+    r.has_depth = program->writes_depth();
+    context.depth_out = &r.depth[0];
     r.alive = program->run_fragment_ex(in, context, constants, &textures, &colours[0]);
     const float c[4] = {colours[0].x, colours[0].y, colours[0].z, colours[0].w};
     memcpy(r.colour, c, sizeof c);
@@ -976,6 +991,171 @@ void test_loops_and_lookups(HostAllocator& allocator, std::vector<Tokens>* all) 
   }), 0.25f, 1.75f, 4, 4));      // (w adds 2 a round and stops above 3: two rounds)
 }
 
+void test_shader_model_gaps(HostAllocator& allocator) {
+  constexpr uint32_t kLoop = 15;
+  auto defi = [](Asm& a, uint32_t number, int32_t x, int32_t y, int32_t z) {
+    a.t.insert(a.t.end(), {48u | (5u << 24), dst(kConstInt, number), static_cast<uint32_t>(x), static_cast<uint32_t>(y), static_cast<uint32_t>(z), 0u});
+  };
+  auto defb = [](Asm& a, uint32_t number, uint32_t value) { a.t.insert(a.t.end(), {47u | (2u << 24), dst(kConstBool, number), value}); };
+
+  // a pixel shader 3.0 writes oDepth (SV_Depth)
+  {
+    Asm a(false, 3, 0);
+    a.dcl(5, 0, reg(kInput, 0)).dcl(0, 0, reg(kDepthOut, 0));
+    a.def(0, 0.25f, 0.5f, 0.75f, 1.0f);
+    a.ins(1, {dst(kDepthOut, 0, 0x1), src(kConst, 0, swz(0, 0, 0, 0))});
+    a.ins(1, {dst(kColorOut, 0), src(kInput, 0)});
+    const Result r = run_tokens(allocator, a.end());
+    CHECK(r.ok && g_context.depth_written && r.has_depth && near_value(r.depth[0], 0.25f));
+  }
+  // a pixel shader 1.4 writes the depth by texdepth r5: r5.r / r5.g, 1 when r5.g is 0, kept between 0 and 1
+  {
+    Asm a(false, 1, 4);
+    a.def(1, 0.25f, 2.0f, 0, 0).ins(1, {dst(kTemp, 5), src(kConst, 1)}).ins(87, {dst(kTemp, 5)}).ins(1, {dst(kTemp, 0), src(kInput, 0)});
+    Result r = run_tokens(allocator, a.end());
+    CHECK(r.ok && r.has_depth && near_value(r.depth[0], 0.125f));
+    Asm b(false, 1, 4);
+    b.def(1, 0.5f, 0.0f, 0, 0).ins(1, {dst(kTemp, 5), src(kConst, 1)}).ins(87, {dst(kTemp, 5)}).ins(1, {dst(kTemp, 0), src(kInput, 0)});
+    r = run_tokens(allocator, b.end());
+    CHECK(r.ok && r.has_depth && near_value(r.depth[0], 1.0f));
+    Asm c(false, 1, 4);
+    c.def(1, 4.0f, 2.0f, 0, 0).ins(1, {dst(kTemp, 5), src(kConst, 1)}).ins(87, {dst(kTemp, 5)}).ins(1, {dst(kTemp, 0), src(kInput, 0)});
+    r = run_tokens(allocator, c.end());
+    CHECK(r.ok && r.has_depth && near_value(r.depth[0], 1.0f));      // (kept between 0 and 1)
+  }
+  // a pixel shader 1.3 writes the depth by texm3x2depth: two rows from texture coordinates 1 and 2 dotted a constant (0, 1, 0), z / w = 0.2 / 0.25
+  {
+    Asm a(false, 1, 3);
+    a.def(0, 0, 1, 0, 0);
+    a.ins(71, {dst(kAddr, 1), src(kConst, 0)}).ins(84, {dst(kAddr, 2), src(kConst, 0)}).ins(1, {dst(kTemp, 0), src(kAddr, 2)});
+    const Result r = run_tokens(allocator, a.end());
+    CHECK(r.ok && r.has_depth && near_value(r.depth[0], 0.8f) && colour_is(r, 0.8f, 0.8f, 0.8f, 0.8f));
+  }
+  // a pixel shader 1.2 looks up a cube map by three rows (texm3x3tex): the direction is the rows, sampled through a cube sampler 3
+  {
+    Asm a(false, 1, 2);
+    a.def(0, 1, 1, 1, 0);
+    a.ins(73, {dst(kAddr, 1), src(kConst, 0)}).ins(73, {dst(kAddr, 2), src(kConst, 0)}).ins(74, {dst(kAddr, 3), src(kConst, 0)});
+    a.ins(1, {dst(kTemp, 0), src(kAddr, 3)});
+    const Result r = run_more(allocator, a.end());
+    CHECK(g_shader.sampler_kind[3] == SM_SAMPLER_CUBE && r.ok);
+    CHECK(colour_is(r, 1.4f, -0.25f, 2.5f, 1.0f));
+  }
+  // texm3x3spec: the rows are the normal N and a constant is the eye vector E; the cube direction is 2 (N.E)/(N.N) N - E
+  {
+    Asm a(false, 1, 3);
+    a.def(0, 0, 0, 1, 0).def(1, 1, 1, 1, 0);
+    a.ins(73, {dst(kAddr, 1), src(kConst, 1)}).ins(73, {dst(kAddr, 2), src(kConst, 1)}).ins(76, {dst(kAddr, 3), src(kConst, 1), src(kConst, 0)});
+    a.ins(1, {dst(kTemp, 0), src(kAddr, 3)});
+    const float n[3] = {1.4f, -0.25f, 2.5f}, e[3] = {0, 0, 1};
+    const float ne = n[0] * e[0] + n[1] * e[1] + n[2] * e[2], nn = n[0] * n[0] + n[1] * n[1] + n[2] * n[2], f = 2 * ne / nn;
+    const Result r = run_more(allocator, a.end());
+    CHECK(g_shader.sampler_kind[3] == SM_SAMPLER_CUBE && r.ok);
+    CHECK(colour_is(r, f * n[0] - e[0], f * n[1] - e[1], f * n[2] - e[2], 1.0f));
+  }
+  // texm3x3vspec: the same, with the eye vector from the fourth coordinates of stages 1, 2 and 3
+  {
+    Asm a(false, 1, 3);
+    a.def(1, 1, 1, 1, 0);
+    a.ins(73, {dst(kAddr, 1), src(kConst, 1)}).ins(73, {dst(kAddr, 2), src(kConst, 1)}).ins(77, {dst(kAddr, 3), src(kConst, 1)});
+    a.ins(1, {dst(kTemp, 0), src(kAddr, 3)});
+    const float n[3] = {1.4f, -0.25f, 2.5f}, e[3] = {kIn[3][3], kMore[0][3], kMore[1][3]};
+    const float ne = n[0] * e[0] + n[1] * e[1] + n[2] * e[2], nn = n[0] * n[0] + n[1] * n[1] + n[2] * n[2], f = 2 * ne / nn;
+    const Result r = run_more(allocator, a.end());
+    CHECK(g_shader.sampler_kind[3] == SM_SAMPLER_CUBE && r.ok);
+    CHECK(colour_is(r, f * n[0] - e[0], f * n[1] - e[1], f * n[2] - e[2], 1.0f));
+  }
+
+  // subroutines: call l0, label l0, ret; the main program ends before the subroutine
+  {
+    Asm a(true, 2, 0);
+    a.def(200, 0, 0, 0, 0);
+    a.ins(1, {dst(kTemp, 0), src(kConst, 200)}).ins(25, {src(kLabel, 0)});
+    a.ins(1, {dst(kRastOut, 0), src(kInput, 0)}).ins(1, {dst(kAttrOut, 0), src(kTemp, 0)});
+    a.ins(30, {src(kLabel, 0)}).ins(2, {dst(kTemp, 0), src(kTemp, 0), src(kInput, 1)}).ins(28, {});
+    Result r = run_tokens(allocator, a.end());
+    CHECK(r.ok && colour_is(r, kIn[1][0], kIn[1][1], kIn[1][2], kIn[1][3]));
+    CHECK(near_value(r.position[0], kIn[0][0]) && near_value(r.position[1], -kIn[0][1]));      // (the epilogue runs before the main ret)
+  }
+  // callnz l0, b0: call when the bool is true
+  {
+    Asm a(true, 2, 0);
+    defb(a, 0, 1);
+    a.def(200, 0, 0, 0, 0);
+    a.ins(1, {dst(kTemp, 0), src(kConst, 200)}).ins(26, {src(kLabel, 0), src(kConstBool, 0)});
+    a.ins(1, {dst(kRastOut, 0), src(kInput, 0)}).ins(1, {dst(kAttrOut, 0), src(kTemp, 0)});
+    a.ins(30, {src(kLabel, 0)}).ins(2, {dst(kTemp, 0), src(kTemp, 0), src(kInput, 1)}).ins(28, {});
+    Result r = run_tokens(allocator, a.end());
+    CHECK(r.ok && colour_is(r, kIn[1][0], kIn[1][1], kIn[1][2], kIn[1][3]));
+    Asm b(true, 2, 0);
+    defb(b, 0, 0);
+    b.def(200, 0, 0, 0, 0);
+    b.ins(1, {dst(kTemp, 0), src(kConst, 200)}).ins(26, {src(kLabel, 0), src(kConstBool, 0)});
+    b.ins(1, {dst(kRastOut, 0), src(kInput, 0)}).ins(1, {dst(kAttrOut, 0), src(kTemp, 0)});
+    b.ins(30, {src(kLabel, 0)}).ins(2, {dst(kTemp, 0), src(kTemp, 0), src(kInput, 1)}).ins(28, {});
+    r = run_tokens(allocator, b.end());
+    CHECK(r.ok && colour_is(r, 0, 0, 0, 0));
+  }
+  // predicates: setp p0, if p0 and callnz l0, p0
+  {
+    auto predicate_if = [&](float constant) {
+      Asm a(false, 3, 0);
+      a.dcl(5, 0, reg(kInput, 0)).dcl(5, 1, reg(kInput, 1));
+      a.def(0, constant, constant, constant, constant);
+      a.ins(94, {dst(kPredicate, 0), src(kInput, 0, swz(0, 0, 0, 0)), src(kConst, 0, swz(0, 0, 0, 0))}, 1 /* > */);
+      a.ins(1, {dst(kColorOut, 0), src(kInput, 1)}).ins(40, {src(kPredicate, 0)}).ins(1, {dst(kColorOut, 0), src(kInput, 0)}).ins(43, {});
+      return run_tokens(allocator, a.end());
+    };
+    CHECK(colour_is(predicate_if(0.0f), 0.125f, 0.875f, 0.0f, 1.0f));      // 0.125 > 0
+    CHECK(colour_is(predicate_if(1.0f), 1.5f, 0.2f, -0.3f, 0.9f));         // 0.125 > 1 is not so
+    Asm c(false, 3, 0);
+    c.dcl(5, 0, reg(kInput, 0)).def(0, 0, 0, 0, 0).def(1, 0.5f, 0.5f, 0.5f, 0.5f);
+    c.ins(1, {dst(kTemp, 0), src(kConst, 0)});
+    c.ins(94, {dst(kPredicate, 0), src(kInput, 0, swz(0, 0, 0, 0)), src(kConst, 0, swz(0, 0, 0, 0))}, 1 /* > */);
+    c.ins(26, {src(kLabel, 0), src(kPredicate, 0)}).ins(1, {dst(kColorOut, 0), src(kTemp, 0)});
+    c.ins(30, {src(kLabel, 0)}).ins(2, {dst(kTemp, 0), src(kTemp, 0), src(kConst, 1)}).ins(28, {});
+    const Result r = run_tokens(allocator, c.end());
+    CHECK(colour_is(r, 0.5f, 0.5f, 0.5f, 0.5f));
+  }
+  // breakp p0: leave a loop when the predicate is set
+  {
+    Asm a(false, 3, 0);
+    a.def(0, 2, 2, 2, 2).def(1, 0, 0, 0, 0).def(2, 1, 1, 1, 1);
+    defi(a, 0, 10, 0, 0);
+    a.ins(1, {dst(kTemp, 0), src(kConst, 1)});
+    a.ins(38, {src(kConstInt, 0)}).ins(2, {dst(kTemp, 0), src(kTemp, 0), src(kConst, 2)});
+    a.ins(94, {dst(kPredicate, 0), src(kTemp, 0, swz(0, 0, 0, 0)), src(kConst, 0, swz(0, 0, 0, 0))}, 3 /* >= */);
+    a.ins(96, {src(kPredicate, 0)}).ins(39, {}).ins(1, {dst(kColorOut, 0), src(kTemp, 0)});
+    CHECK(colour_is(run_tokens(allocator, a.end()), 2, 2, 2, 2));
+  }
+
+  // a vertex shader 3.0 samples a texture at a level it names (texldl)
+  {
+    Asm a(true, 3, 0);
+    a.dcl(2u << 27, 0, reg(kSampler, 0)).dcl(0, 0, reg(kTexOut, 0)).dcl(10, 0, reg(kTexOut, 1));
+    a.ins(95, {dst(kTemp, 0), src(kInput, 2), src(kSampler, 0)});
+    a.ins(1, {dst(kTexOut, 0), src(kInput, 0)}).ins(1, {dst(kTexOut, 1), src(kTemp, 0)});
+    const Result r = run_more(allocator, a.end());
+    CHECK(r.ok && g_shader.sampler_kind[0] == SM_SAMPLER_2D && g_shader.sampler_mask == 1);
+    CHECK(colour_is(r, 0.125f, 0.875f, 1.0f, 2.0f));
+    CHECK(near_value(r.position[0], kIn[0][0]) && near_value(r.position[1], -kIn[0][1]));
+  }
+  // a pixel shader 3.0 reads its inputs through aL (v[aL]): the two texture coordinate inputs are summed in a loop
+  {
+    Asm a(false, 3, 0);
+    a.dcl(5, 0, reg(kInput, 0)).dcl(5, 1, reg(kInput, 1));
+    a.def(0, 0, 0, 0, 0);
+    defi(a, 0, 2, 0, 1);
+    a.ins(1, {dst(kTemp, 0), src(kConst, 0)});
+    a.ins(27, {src(kLoop, 0), src(kConstInt, 0)});
+    a.t.insert(a.t.end(), {2u | (4u << 24), dst(kTemp, 0), src(kTemp, 0), src(kInput, 0) | 0x2000u, src(kLoop, 0)});
+    a.ins(29, {}).ins(1, {dst(kColorOut, 0), src(kTemp, 0)});
+    const Result r = run_tokens(allocator, a.end());
+    CHECK(r.ok && colour_is(r, kIn[2][0] + kIn[3][0], kIn[2][1] + kIn[3][1], kIn[2][2] + kIn[3][2], kIn[2][3] + kIn[3][3]));
+    CHECK((g_shader.varying_mask & ((1u << (SM_SLOT_TEXCOORD + 0)) | (1u << (SM_SLOT_TEXCOORD + 1)))) == ((1u << (SM_SLOT_TEXCOORD + 0)) | (1u << (SM_SLOT_TEXCOORD + 1))));
+  }
+}
+
 void test_damage(HostAllocator& allocator, const std::vector<Tokens>& shaders) {
   uint64_t truncated = 0, flipped = 0, taken = 0;
   for (const Tokens& whole : shaders) {
@@ -1020,6 +1200,7 @@ int main() {
   test_pixel_state(allocator);
   test_refusals();
   test_loops_and_lookups(allocator, &shaders);
+  test_shader_model_gaps(allocator);
   test_fixtures(allocator, &shaders);
   shaders.push_back(pixel_shader_1_sample());
   CHECK(sm_translate(shaders.back().data(), shaders.back().size(), &g_shader, &g_context) == SM_OK && g_shader.sampler_mask == 0x9);

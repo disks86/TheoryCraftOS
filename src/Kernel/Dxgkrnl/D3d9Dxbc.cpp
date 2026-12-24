@@ -2830,8 +2830,11 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       if (ins.dst.slot == kSlotPosition) writes_position = true;
     if (!writes_position) [[unlikely]] return status::kInvalidParameter;
   }
-  // (a vertex shader that reads textures is given them through its context: the function with system values)
-  if (vertex && program->uses_textures_) program->uses_system_values_ = true;
+  // (a vertex shader that reads textures is given them through its context: the function with system values, and texel access)
+  if (vertex && program->uses_textures_) {
+    program->uses_system_values_ = true;
+    program->uses_texel_access_ = true;
+  }
   // A shader that declares textures and reads none of them (d3d11.dll's specialisation for class instances that sample nothing leaves the declarations of
   // the others) takes no texture units: a pipeline gets the units its shaders read.
   if (!program->uses_textures_) program->texture_unit_mask_ = 0;

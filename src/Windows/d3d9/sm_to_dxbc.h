@@ -44,10 +44,10 @@
  *               highest whose bump environment matrix it uses: stage n's matrix (D3DTSS_BUMPENVMAT00, 01, 10, 11) at 2n, its luminance scale and
  *               offset (D3DTSS_BUMPENVLSCALE, BUMPENVLOFFSET) at 2n + 1 (`bump_stages` of them).
  *
- * Refused (SM_UNSUPPORTED): of pixel shaders 1.x the ones that look up a cube map
- * (texm3x3tex, texm3x3spec, texm3x3vspec) and the ones that write the depth (texdepth, texm3x2depth); subroutines and predicates (call, label, setp, breakp); loops nested
- * more than SM_LOOP_LEVELS deep; a pixel shader's inputs addressed through the loop counter; samplers of a kind other than 2D, cube and volume; the depth output; textures
- * in a vertex shader. A malformed shader - a token stream that ends early, a register that is not there - is SM_INVALID.
+ * Refused (SM_UNSUPPORTED): loops nested more than SM_LOOP_LEVELS deep; samplers of a kind other than 2D, cube and volume. A malformed shader - a token stream
+ * that ends early, a register that is not there - is SM_INVALID. Subroutines and predicates (call, callnz, label, ret, setp, if/breakp or callnz on p0), the depth
+ * output (oDepth, texdepth, texm3x2depth as SV_Depth), a vertex shader's textures (texldl in vs_3_0), a pixel shader's inputs addressed through the loop counter aL,
+ * and pixel shaders 1.x that look up a cube map (texm3x3tex, texm3x3spec, texm3x3vspec) are translated.
  *
  *   integers    a shader that reads integer constants of the device's (rep and loop with an i<n> it does not define itself) has them after the bools: 16 registers
  *               from `int_register` on, four integers each (`ints_used`).
@@ -154,7 +154,7 @@ typedef struct SmParam {
 
 /* ---- the Shader Model 4 side ------------------------------------------------------------------------------------------------------------------------- */
 
-enum { DXO_ADD = 0, DXO_AND = 1, DXO_BREAK = 2, DXO_BREAKC = 3, DXO_ENDLOOP = 22, DXO_IADD = 30, DXO_IGE = 33, DXO_IMIN = 37, DXO_IMAX = 36, DXO_LOOP = 48, DXO_SAMPLE_C_LZ = 71, DXO_SAMPLE_L = 72,
+enum { DXO_ADD = 0, DXO_AND = 1, DXO_BREAK = 2, DXO_BREAKC = 3, DXO_CALL = 4, DXO_ENDLOOP = 22, DXO_IADD = 30, DXO_IEQ = 32, DXO_IGE = 33, DXO_IMIN = 37, DXO_IMAX = 36, DXO_LABEL = 44, DXO_LOOP = 48, DXO_SAMPLE_C_LZ = 71, DXO_SAMPLE_L = 72,
        DXO_SAMPLE_D = 73, DXO_DERIV_RTX = 11, DXO_DERIV_RTY = 12, DXO_DISCARD = 13, DXO_DIV = 14, DXO_DP2 = 15, DXO_DP3 = 16, DXO_DP4 = 17, DXO_ELSE = 18, DXO_ENDIF = 21,
        DXO_EQ = 24, DXO_EXP = 25, DXO_FRC = 26, DXO_FTOI = 27, DXO_GE = 29, DXO_IF = 31, DXO_LOG = 47, DXO_LT = 49, DXO_MAD = 50, DXO_MIN = 51, DXO_MAX = 52, DXO_MOV = 54,
        DXO_MOVC = 55, DXO_MUL = 56, DXO_NE = 57, DXO_OR = 60, DXO_RET = 62, DXO_ROUND_NE = 64, DXO_ROUND_NI = 65, DXO_RSQ = 68, DXO_SAMPLE = 69, DXO_SAMPLE_C = 70, DXO_SAMPLE_B = 74, DXO_SINCOS = 77,
@@ -172,7 +172,10 @@ enum { DXT_TEMP = 0, DXT_INPUT = 1, DXT_OUTPUT = 2, DXT_IMMEDIATE = 4, DXT_SAMPL
 #define DX_TEMP_LOOP 42u                /* 42 .. 45: the loops open, outermost first - x what is left of the count, y the loop counter aL (integers) */
 #define DX_TEMP_VPOS 46u                /* a pixel shader 3.0's vPos */
 #define DX_TEMP_VFACE 47u               /* ... and vFace */
-#define DX_TEMPS 48u
+#define DX_TEMP_RELATIVE 48u            /* 48 .. 51: inputs picked by a relative address */
+#define DX_TEMP_PREDICATE 52u           /* the predicate register p0 */
+#define DX_TEMPS 53u
+#define DX_OUTPUT_DEPTH 4u              /* the output register of SV_Depth */
 #define DX_INPUT_POSITION 16u           /* a pixel shader's position, declared as such */
 #define DX_INPUT_FACE 17u               /* ... and whether the face is a front one */
 #define DX_TEMP_PS1_TEXTURE 8u          /* a pixel shader 1.1 to 1.3: 8 .. 13 are its t0 .. t5 */
@@ -210,6 +213,10 @@ typedef struct SmContext {
   uint8_t loop_kind[SM_LOOP_LEVELS], loop_constant[SM_LOOP_LEVELS];
   unsigned loop_depth;
   int position_read, face_read;         /* a pixel shader 3.0 declared vPos, vFace */
+  int depth_written;                    /* a pixel shader writes SV_Depth */
+  int labelled;                         /* a label has begun: the main program ends there */
+  size_t main_end;                      /* where the main program's ret goes (sm_relocate_epilogue) */
+  unsigned relative_scratch;            /* the input-selection temporary for the sources of one instruction */
   unsigned pad_rows;                    /* a pixel shader 1.x: the rows texm3x2pad / texm3x3pad have left so far */
 } SmContext;
 static void sm_sample_fill(SmContext *c, DxOperand d, unsigned saturate, unsigned n);
@@ -288,6 +295,13 @@ static DxOperand dx_immediate_bits(uint32_t bits) {
   o.n = 5;
   return o;
 }
+static DxOperand dx_label_operand(unsigned number) {
+  DxOperand o;
+  o.w[0] = 0x0010A000u;      /* (the label operand of call / label, as Direct3D 10's token format has it) */
+  o.w[1] = number;
+  o.n = 2;
+  return o;
+}
 
 /* ---- registers ---------------------------------------------------------------------------------------------------------------------------------------- */
 
@@ -318,6 +332,34 @@ static int sm_has_bools_ints(const SmShader *s) { return s->vertex || s->major =
 #define SM_TRY(x) do { const int sm_status_ = (x); if (sm_status_ != SM_OK) return sm_status_; } while (0)
 #define SM_SWIZZLE_OF(i) ((i) | (i) << 2 | (i) << 4 | (i) << 6)
 
+/* The value of a pixel shader's input picked by aL (base + the loop counter): the declared inputs are compared with the counter and selected into a temporary.
+ * `kind`: 0 a Shader Model 3 input register, 1 a texture coordinate register, 2 a colour register. */
+static int sm_relative_input(SmContext *c, const SmParam *p, unsigned modifier, unsigned kind, unsigned first, unsigned last, DxOperand *o) {
+  SmShader *s = c->out;
+  if (p->relative != 2) return SM_UNSUPPORTED;
+  unsigned level = c->loop_depth;
+  while (level && c->loop_kind[level - 1] != 1) --level;
+  if (!level) return SM_INVALID;
+  const unsigned temp = DX_TEMP_RELATIVE + (c->relative_scratch++ & 3u);
+  sm_emit2(c, DXO_MOV, 0, dx_dst(DXT_TEMP, temp, 0xF), dx_immediate(0, 0, 0, 0));
+  for (unsigned reg = first; reg < last && reg >= p->number; ++reg) {
+    unsigned slot;
+    if (kind == 0) {
+      slot = c->slot_of_register[reg];
+      if (slot == 255) continue;      /* (not declared) */
+      if (slot >= SM_SLOTS) return SM_UNSUPPORTED;
+    } else {
+      slot = (kind == 1 ? SM_SLOT_TEXCOORD : SM_SLOT_COLOR) + reg;
+    }
+    sm_emit3(c, DXO_IEQ, 0, dx_dst(DXT_TEMP, DX_TEMP_SCRATCH, 0x1), dx_scalar(DXT_TEMP, DX_TEMP_LOOP + level - 1, 1), dx_immediate_bits(reg - p->number));
+    s->varying_mask |= 1u << slot;
+    sm_emit4(c, DXO_MOVC, 0, dx_dst(DXT_TEMP, temp, 0xF), dx_src(DXT_TEMP, DX_TEMP_SCRATCH, 0, 0), dx_src(DXT_INPUT, slot, DX_SWIZZLE_XYZW, 0),
+             dx_temp(temp, DX_SWIZZLE_XYZW));
+  }
+  *o = dx_src(DXT_TEMP, temp, p->swizzle, modifier);
+  return SM_OK;
+}
+
 /* A source parameter as an operand; SM_OK, or why not. `negate`: with its sign turned (sub). */
 static int sm_source(SmContext *c, const SmParam *p, int negate, DxOperand *o) {
   SmShader *s = c->out;
@@ -331,6 +373,10 @@ static int sm_source(SmContext *c, const SmParam *p, int negate, DxOperand *o) {
       return SM_OK;
     case SMR_INPUT: {
       if (p->number >= 16) return SM_INVALID;
+      if (p->relative) {
+        if (s->vertex || s->major < 3) return SM_UNSUPPORTED;
+        return sm_relative_input(c, p, modifier, 0, 0, 16, o);
+      }
       unsigned reg = p->number;
       if (!s->vertex) {      /* v0 / v1 are the colours below Shader Model 3; a declared input from then on */
         const unsigned slot = s->major >= 3 ? c->slot_of_register[p->number] : SM_SLOT_COLOR + p->number;
@@ -343,6 +389,7 @@ static int sm_source(SmContext *c, const SmParam *p, int negate, DxOperand *o) {
     }
     case SMR_ADDR:      /* a pixel shader's t<n> (the same number as a vertex shader's a0, which is no source) */
       if (s->vertex || s->major >= 3 || p->number >= 8) return SM_INVALID;
+      if (p->relative) return s->major == 1 ? SM_INVALID : sm_relative_input(c, p, modifier, 1, 0, 8, o);
       if (s->major == 1 && s->minor < 4) {      /* (what an instruction put there, not the coordinates) */
         if (p->number >= 6) return SM_INVALID;
         *o = dx_src(DXT_TEMP, DX_TEMP_PS1_TEXTURE + p->number, p->swizzle, modifier);
@@ -449,6 +496,11 @@ static int sm_destination(SmContext *c, const SmParam *p, DxOperand *o) {
         return SM_OK;
       }
       *o = dx_dst(DXT_TEMP, DX_TEMP_COLOUR, p->mask);      /* (the end of the shader does the alpha test and fog, and writes it out) */
+      return SM_OK;
+    case SMR_DEPTHOUT:
+      if (s->vertex || s->major < 3 || p->number != 0) return SM_INVALID;
+      c->depth_written = 1;
+      *o = dx_dst(DXT_OUTPUT, DX_OUTPUT_DEPTH, p->mask);
       return SM_OK;
     default:
       return SM_UNSUPPORTED;
@@ -688,8 +740,14 @@ static int sm_instruction(SmContext *c, unsigned op, unsigned flags, const SmPar
       sm_emit3(c, DXO_DP2, 0, sm_scratch(0, 0x1), a, b);
       sm_emit3(c, DXO_ADD, saturate, d, dx_temp(DX_TEMP_SCRATCH, 0), e);
       return SM_OK;
-    case SMO_IF:      /* a bool constant: the shader's own, or one of the device's */
-      if (count != 1 || p[0].type != SMR_CONSTBOOL || p[0].number >= 16 || !sm_has_bools_ints(s)) return count == 1 && p[0].type == SMR_PREDICATE ? SM_UNSUPPORTED : SM_INVALID;
+    case SMO_IF:      /* a bool constant: the shader's own, or one of the device's; or the predicate */
+      if (count != 1) return SM_INVALID;
+      if (p[0].type == SMR_PREDICATE) {
+        if (p[0].number != 0) return SM_INVALID;
+        sm_emit1(c, DXO_IF, DX_NONZERO, dx_scalar(DXT_TEMP, DX_TEMP_PREDICATE, 0));
+        return SM_OK;
+      }
+      if (p[0].type != SMR_CONSTBOOL || p[0].number >= 16 || !sm_has_bools_ints(s)) return SM_INVALID;
       if (c->defb_set[p[0].number]) {
         sm_emit2(c, DXO_MOV, 0, sm_scratch(0, 0x1), dx_immediate_bits(c->defb_value[p[0].number] ? 0xFFFFFFFFu : 0u));
         sm_emit1(c, DXO_IF, DX_NONZERO, dx_scalar(DXT_TEMP, DX_TEMP_SCRATCH, 0));
@@ -732,8 +790,12 @@ static int sm_instruction(SmContext *c, unsigned op, unsigned flags, const SmPar
        * two more sources - the coordinate's change to the right and down - give */
       const int project = op == SMO_TEXLD && (flags & 1) != 0, bias = op == SMO_TEXLD && (flags & 2) != 0;
       DxOperand resource, sampler;
-      if (count != (op == SMO_TEXLDD ? 5u : 3u) || s->vertex || p[2].type != SMR_SAMPLER || p[2].number >= 16) return s->vertex && count >= 3 ? SM_UNSUPPORTED : SM_INVALID;
-      if (op != SMO_TEXLD && (s->major < 2 || (s->major == 2 && (s->minor == 0 || op == SMO_TEXLDL)))) return SM_INVALID;      /* (texldd: 2.x on; texldl: 3.0) */
+      if (count != (op == SMO_TEXLDD ? 5u : 3u) || p[2].type != SMR_SAMPLER || p[2].number >= 16) return SM_INVALID;
+      if (s->vertex) {
+        if (s->major < 3 || op != SMO_TEXLDL) return SM_INVALID;      /* (a vertex shader 3.0 has texldl, at a level it names) */
+      } else if (op != SMO_TEXLD && (s->major < 2 || (s->major == 2 && (s->minor == 0 || op == SMO_TEXLDL)))) {
+        return SM_INVALID;      /* (texldd: 2.x on; texldl: 3.0) */
+      }
       if (c->sampler_declared[p[2].number] < 2) return c->sampler_declared[p[2].number] ? SM_UNSUPPORTED : SM_INVALID;
       SM_TRY(sm_destination(c, &p[0], &d));
       SM_TRY(sm_source(c, &p[1], 0, &a));
@@ -808,8 +870,60 @@ static int sm_instruction(SmContext *c, unsigned op, unsigned flags, const SmPar
       sm_emit1(c, DXO_BREAKC, DX_NONZERO, dx_scalar(DXT_TEMP, DX_TEMP_SCRATCH, 0));
       return SM_OK;
     }
+    case SMO_CALL:
+      if (count != 1 || p[0].type != SMR_LABEL) return SM_INVALID;
+      sm_emit1(c, DXO_CALL, 0, dx_label_operand(p[0].number));
+      return SM_OK;
+    case SMO_CALLNZ: {      /* out of the conditional call when the bool or predicate holds */
+      if (count != 2 || p[0].type != SMR_LABEL) return SM_INVALID;
+      if (p[1].type == SMR_PREDICATE) {
+        if (p[1].number != 0) return SM_INVALID;
+        sm_emit1(c, DXO_IF, DX_NONZERO, dx_scalar(DXT_TEMP, DX_TEMP_PREDICATE, 0));
+      } else if (p[1].type == SMR_CONSTBOOL && p[1].number < 16 && sm_has_bools_ints(s)) {
+        if (c->defb_set[p[1].number]) {
+          sm_emit2(c, DXO_MOV, 0, sm_scratch(0, 0x1), dx_immediate_bits(c->defb_value[p[1].number] ? 0xFFFFFFFFu : 0u));
+        } else {
+          if (c->bool_words >= 64) return SM_UNSUPPORTED;
+          s->bools_used = 1;
+          sm_emit2(c, DXO_MOV, 0, sm_scratch(0, 0x1), dx_constant(p[1].number, 0, 0, 0, 0));
+          if (!c->failed) c->bool_word[c->bool_words++] = (uint16_t)(c->words - 1);
+        }
+        sm_emit1(c, DXO_IF, DX_NONZERO, dx_scalar(DXT_TEMP, DX_TEMP_SCRATCH, 0));
+      } else {
+        return SM_INVALID;
+      }
+      sm_emit1(c, DXO_CALL, 0, dx_label_operand(p[0].number));
+      sm_emit(c, DXO_ENDIF, 0, NULL, 0);
+      return SM_OK;
+    }
+    case SMO_LABEL:
+      if (count != 1 || p[0].type != SMR_LABEL) return SM_INVALID;
+      if (!c->labelled) {      /* (a label begins a subroutine; the main program ends before it) */
+        c->main_end = c->words;
+        sm_emit(c, DXO_RET, 0, NULL, 0);
+        c->labelled = 1;
+      }
+      sm_emit1(c, DXO_LABEL, 0, dx_label_operand(p[0].number));
+      return SM_OK;
+    case SMO_RET:
+      if (count != 0) return SM_INVALID;
+      sm_emit(c, DXO_RET, 0, NULL, 0);
+      return SM_OK;
+    case SMO_SETP: {
+      const unsigned comparison = flags & 7;
+      if (count != 3 || p[0].type != SMR_PREDICATE || p[0].number != 0 || comparison < 1 || comparison > 6) return SM_INVALID;
+      SM_TRY(sm_source(c, &p[1], 0, &a));
+      SM_TRY(sm_source(c, &p[2], 0, &b));
+      sm_compare(c, comparison, a, b);
+      sm_emit2(c, DXO_MOV, 0, dx_dst(DXT_TEMP, DX_TEMP_PREDICATE, 0x1), dx_src(DXT_TEMP, DX_TEMP_SCRATCH, SM_SWIZZLE_OF(0), 0));
+      return SM_OK;
+    }
+    case SMO_BREAKP:
+      if (count != 1 || p[0].type != SMR_PREDICATE || p[0].number != 0 || !c->loop_depth) return SM_INVALID;
+      sm_emit1(c, DXO_BREAKC, DX_NONZERO, dx_scalar(DXT_TEMP, DX_TEMP_PREDICATE, 0));
+      return SM_OK;
     default:
-      return SM_UNSUPPORTED;      /* subroutines and predicates */
+      return SM_UNSUPPORTED;
   }
 }
 
@@ -940,6 +1054,18 @@ static int sm_ps1_bump_move(SmContext *c, const SmParam *p, unsigned n) {
   return SM_OK;
 }
 
+/* The depth a pixel shader 1.x writes: r / g, with 1 when g is 0, kept between 0 and 1. It is left in scratch 2's four components. */
+static void sm_ps1_depth_value(SmContext *c, DxOperand r, DxOperand g) {
+  sm_emit3(c, DXO_EQ, 0, sm_scratch(0, 0x1), g, dx_immediate(0, 0, 0, 0));
+  sm_emit3(c, DXO_DIV, 0, sm_scratch(2, 0xF), r, g);
+  sm_emit4(c, DXO_MOVC, 0, sm_scratch(2, 0xF), dx_src(DXT_TEMP, DX_TEMP_SCRATCH, 0, 0), dx_immediate(1, 1, 1, 1), sm_scratch_source(2));
+  sm_emit2(c, DXO_MOV, DX_SATURATE, sm_scratch(2, 0xF), sm_scratch_source(2));
+}
+static void sm_ps1_depth_out(SmContext *c, DxOperand value) {
+  c->depth_written = 1;
+  sm_emit2(c, DXO_MOV, 0, dx_dst(DXT_OUTPUT, DX_OUTPUT_DEPTH, 0xF), value);
+}
+
 /* One instruction of a pixel shader 1.x: those that fill a texture register here, the arithmetic ones as in the later models. */
 static int sm_instruction_ps1(SmContext *c, unsigned op, SmParam *p, unsigned count) {
   SmShader *s = c->out;
@@ -1021,6 +1147,60 @@ static int sm_instruction_ps1(SmContext *c, unsigned op, SmParam *p, unsigned co
       sm_emit3(c, DXO_ADD, p[0].saturate ? DX_SATURATE : 0u, d, sm_scratch_source(1), a);
       return SM_OK;
     }
+    case SMO_TEXDEPTH:
+      if (old || count != 1 || p[0].type != SMR_TEMP || p[0].number != 5) return SM_INVALID;
+      sm_ps1_depth_value(c, dx_temp(5, SM_SWIZZLE_OF(0)), dx_temp(5, SM_SWIZZLE_OF(1)));
+      sm_ps1_depth_out(c, sm_scratch_source(2));
+      return SM_OK;
+    case SMO_TEXM3X2DEPTH:      /* the depth z / w from the two rows; t(m+1) holds it too */
+      if (!old || count != 2 || p[0].type != SMR_ADDR || c->pad_rows != 1) return SM_INVALID;
+      SM_TRY(sm_ps1_row(c, p, 1));
+      c->pad_rows = 0;
+      sm_ps1_depth_value(c, dx_temp(DX_TEMP_PS1_ROWS, SM_SWIZZLE_OF(0)), dx_temp(DX_TEMP_PS1_ROWS, SM_SWIZZLE_OF(1)));
+      sm_ps1_depth_out(c, sm_scratch_source(2));
+      SM_TRY(sm_destination(c, &p[0], &d));
+      sm_emit2(c, DXO_MOV, 0, d, sm_scratch_source(2));
+      return SM_OK;
+    case SMO_TEXM3X3TEX:      /* the three rows as the direction of a cube map lookup */
+      if (!old || count != 2 || p[0].type != SMR_ADDR || c->pad_rows != 2) return SM_INVALID;
+      SM_TRY(sm_ps1_row(c, p, 2));
+      c->pad_rows = 0;
+      c->out->sampler_kind[p[0].number] = SM_SAMPLER_CUBE;
+      SM_TRY(sm_destination(c, &p[0], &d));
+      return sm_ps1_sample(c, d, dx_temp(DX_TEMP_PS1_ROWS, DX_SWIZZLE_XYZW), p[0].number);
+    case SMO_TEXM3X3SPEC: case SMO_TEXM3X3VSPEC: {
+      /* the rows as a normal, reflected about the eye ray (a constant, or the fourth coordinates of the stages), then a cube map lookup */
+      if (!old || count != (op == SMO_TEXM3X3SPEC ? 3u : 2u) || p[0].type != SMR_ADDR || c->pad_rows != 2 || p[0].number < 2 || p[0].number >= 6) return SM_INVALID;
+      SM_TRY(sm_ps1_row(c, p, 2));
+      c->pad_rows = 0;
+      DxOperand eye, neg_eye;
+      if (op == SMO_TEXM3X3SPEC) {
+        SM_TRY(sm_source(c, &p[2], 0, &eye));
+        SM_TRY(sm_source(c, &p[2], 1, &neg_eye));
+      } else {
+        sm_emit2(c, DXO_MOV, 0, sm_scratch(2, 0xF), dx_immediate(0, 0, 0, 0));
+        for (unsigned k = 0; k < 3; ++k) {
+          DxOperand w;
+          SM_TRY(sm_ps1_coordinates(c, p[0].number - 2 + k, SM_SWIZZLE_OF(3), &w));
+          sm_emit2(c, DXO_MOV, 0, sm_scratch(2, 1u << k), w);
+        }
+        eye = sm_scratch_source(2);
+        neg_eye = dx_src(DXT_TEMP, DX_TEMP_SCRATCH + 2, DX_SWIZZLE_XYZW, 1);
+      }
+      const DxOperand normal = dx_temp(DX_TEMP_PS1_ROWS, DX_SWIZZLE_XYZW);
+      sm_emit3(c, DXO_DP3, 0, sm_scratch(0, 0x1), normal, eye);      /* N . E */
+      sm_emit3(c, DXO_DP3, 0, sm_scratch(0, 0x2), normal, normal);   /* N . N */
+      sm_emit3(c, DXO_EQ, 0, sm_scratch(0, 0x4), dx_src(DXT_TEMP, DX_TEMP_SCRATCH, SM_SWIZZLE_OF(1), 0), dx_immediate(0, 0, 0, 0));
+      sm_emit3(c, DXO_DIV, 0, sm_scratch(0, 0x8), dx_src(DXT_TEMP, DX_TEMP_SCRATCH, SM_SWIZZLE_OF(0), 0), dx_src(DXT_TEMP, DX_TEMP_SCRATCH, SM_SWIZZLE_OF(1), 0));
+      sm_emit4(c, DXO_MOVC, 0, sm_scratch(0, 0x8), dx_src(DXT_TEMP, DX_TEMP_SCRATCH, SM_SWIZZLE_OF(2), 0), dx_immediate(0, 0, 0, 0),
+               dx_src(DXT_TEMP, DX_TEMP_SCRATCH, SM_SWIZZLE_OF(3), 0));
+      sm_emit3(c, DXO_ADD, 0, sm_scratch(0, 0x8), dx_src(DXT_TEMP, DX_TEMP_SCRATCH, SM_SWIZZLE_OF(3), 0), dx_src(DXT_TEMP, DX_TEMP_SCRATCH, SM_SWIZZLE_OF(3), 0));
+      sm_emit3(c, DXO_MUL, 0, sm_scratch(1, 0x7), dx_src(DXT_TEMP, DX_TEMP_SCRATCH, SM_SWIZZLE_OF(3), 0), normal);      /* 2 (N.E)/(N.N) N */
+      sm_emit3(c, DXO_ADD, 0, sm_scratch(1, 0x7), sm_scratch_source(1), neg_eye);      /* ... - E */
+      c->out->sampler_kind[p[0].number] = SM_SAMPLER_CUBE;
+      SM_TRY(sm_destination(c, &p[0], &d));
+      return sm_ps1_sample(c, d, sm_scratch_source(1), p[0].number);
+    }
     case SMO_TEXM3X2PAD: case SMO_TEXM3X3PAD:
       if (!old || count != 2 || p[0].type != SMR_ADDR || c->pad_rows >= 2) return SM_INVALID;
       SM_TRY(sm_ps1_row(c, p, c->pad_rows));
@@ -1071,7 +1251,7 @@ static int sm_instruction_ps1(SmContext *c, unsigned op, SmParam *p, unsigned co
       return SM_OK;
     }
     default:
-      return SM_UNSUPPORTED;      /* texm3x3tex, texm3x3spec, texm3x3vspec; texdepth, texm3x2depth */
+      return SM_UNSUPPORTED;
   }
 }
 /* The parameters an instruction of a pixel shader 1.x has; 255 for one that is not one of theirs. */
@@ -1240,6 +1420,8 @@ static int sm_translate_depth(const uint32_t *tokens, size_t available, SmShader
       } else if ((type == SMR_INPUT && !out->vertex && out->major >= 3) || (type == SMR_OUTPUT && out->vertex && out->major >= 3)) {
         if (number >= 16) return SM_INVALID;
         c->slot_of_register[number] = (uint8_t)sm_slot_of_usage(usage_token & 0x1F, (usage_token >> 16) & 0xF);
+      } else if (type == SMR_DEPTHOUT && !out->vertex && out->major >= 3 && number == 0) {
+        /* (oDepth: the depth the pixel shader writes, SV_Depth) */
       } else if (type == SMR_INPUT || type == SMR_ADDR) {
         /* (a pixel shader below 3.0 declares its colours and texture coordinates: they are what their numbers say) */
       } else if (type == SMR_MISC && !out->vertex && out->major >= 3 && number <= 1) {
@@ -1284,7 +1466,7 @@ static int sm_translate_depth(const uint32_t *tokens, size_t available, SmShader
     {
       /* (if, ifc, texkill and the flow instructions have no destination; texkill's one register is read) */
       const int first_is_destination = !(op == SMO_IF || op == SMO_IFC || op == SMO_TEXKILL || op == SMO_ELSE || op == SMO_ENDIF || op == SMO_REP || op == SMO_ENDREP || op == SMO_LOOP ||
-                                         op == SMO_ENDLOOP || op == SMO_BREAK || op == SMO_BREAKC);
+                                         op == SMO_ENDLOOP || op == SMO_BREAK || op == SMO_BREAKC || op == SMO_CALL || op == SMO_CALLNZ || op == SMO_LABEL || op == SMO_RET || op == SMO_BREAKP);
       unsigned read = 0, kept = 0;
       while (read < count) {
         SmParam parameter;
@@ -1295,6 +1477,7 @@ static int sm_translate_depth(const uint32_t *tokens, size_t available, SmShader
         if (kept < 5) p[kept++] = parameter;
       }
       if (read != count) return SM_INVALID;
+      c->relative_scratch = 0;
       {
         const int status = !out->vertex && out->major == 1 ? sm_instruction_ps1(c, op, p, kept) : sm_instruction(c, op, (t >> 16) & 0xFF, p, kept);
         if (status != SM_OK) return status;
@@ -1306,6 +1489,7 @@ static int sm_translate_depth(const uint32_t *tokens, size_t available, SmShader
   /* (the state registers come after the floats, bools and ints, which are all known now - all the floats of a vertex shader that addresses them through a register) */
   out->int_register = (out->vertex && out->relative ? SM_RELATIVE_REGISTERS : out->float_registers) + (out->bools_used ? SM_BOOL_REGISTERS : 0u);
   out->state_register = out->int_register + (out->ints_used ? SM_INT_REGISTERS : 0u);
+  const size_t epilogue_start = c->words;
   if (!out->vertex) {
     sm_pixel_end(c, out->state_register);
     out->fill_register = out->state_register + SM_STATE_REGISTERS;
@@ -1316,8 +1500,34 @@ static int sm_translate_depth(const uint32_t *tokens, size_t available, SmShader
              dx_temp(DX_TEMP_POSITION, DX_SWIZZLE_XYZW));
     sm_emit2(c, DXO_MOV, 0, dx_dst(DXT_OUTPUT, SM_SLOT_POSITION, 0xC), dx_temp(DX_TEMP_POSITION, DX_SWIZZLE_XYZW));
   }
-  sm_emit(c, DXO_RET, 0, NULL, 0);
   if (c->failed) return SM_UNSUPPORTED;
+  if (c->labelled) {
+    /* the epilogue belongs before the main program's ret, ahead of the subroutines */
+    const size_t epilogue_words = c->words - epilogue_start;
+    const size_t tail = c->words;
+    const size_t middle = epilogue_start - c->main_end;
+    for (size_t i = 0; i < middle / 2; ++i) { const uint32_t x = c->code[c->main_end + i]; c->code[c->main_end + i] = c->code[c->main_end + middle - 1 - i]; c->code[c->main_end + middle - 1 - i] = x; }
+    for (size_t i = 0; i < epilogue_words / 2; ++i) { const uint32_t x = c->code[epilogue_start + i]; c->code[epilogue_start + i] = c->code[tail - 1 - i]; c->code[tail - 1 - i] = x; }
+    for (size_t i = 0; i < (middle + epilogue_words) / 2; ++i) { const uint32_t x = c->code[c->main_end + i]; c->code[c->main_end + i] = c->code[tail - 1 - i]; c->code[tail - 1 - i] = x; }
+    for (unsigned i = 0; i < c->bool_words; ++i) {
+      const size_t at = c->bool_word[i];
+      c->bool_word[i] = (uint16_t)(at < c->main_end ? at : at < epilogue_start ? at + epilogue_words : at >= epilogue_start ? c->main_end + at - epilogue_start : at);
+    }
+    for (unsigned i = 0; i < c->int_words; ++i) {
+      const size_t at = c->int_word[i];
+      c->int_word[i] = (uint16_t)(at < c->main_end ? at : at < epilogue_start ? at + epilogue_words : at >= epilogue_start ? c->main_end + at - epilogue_start : at);
+    }
+    for (unsigned i = 0; i < c->fill_words; ++i) {
+      const size_t at = c->fill_word[i];
+      c->fill_word[i] = (uint16_t)(at < c->main_end ? at : at < epilogue_start ? at + epilogue_words : at >= epilogue_start ? c->main_end + at - epilogue_start : at);
+    }
+    for (unsigned i = 0; i < c->bump_words; ++i) {
+      const size_t at = c->bump_word[i];
+      c->bump_word[i] = (uint16_t)(at < c->main_end ? at : at < epilogue_start ? at + epilogue_words : at >= epilogue_start ? c->main_end + at - epilogue_start : at);
+    }
+  } else {
+    sm_emit(c, DXO_RET, 0, NULL, 0);
+  }
   if (out->vertex && !(out->varying_mask & 1u)) return SM_INVALID;      /* (no position) */
 
   /* cb0: the floats, then the bools */
@@ -1341,12 +1551,12 @@ static int sm_translate_depth(const uint32_t *tokens, size_t available, SmShader
     size_t size = 32 + 12, chunk_at[3];
     uint32_t declarations[4 + 16 * 4 + 4 + 4 + 2];
     unsigned declaration_words = 0;
-    static const char position_name[] = "SV_Position", colour_name[] = "COLOR", coordinate_name[] = "TEXCOORD", target_name[] = "SV_Target", attribute_name[] = "ATTR";
+    static const char position_name[] = "SV_Position", colour_name[] = "COLOR", coordinate_name[] = "TEXCOORD", target_name[] = "SV_Target", attribute_name[] = "ATTR", depth_name[] = "SV_Depth";
     for (unsigned chunk = 0; chunk < 2; ++chunk) {      /* 0: the inputs, 1: the outputs */
       unsigned elements = 0, names_at, name_cursor;
       uint8_t *start;
       const int varyings = out->vertex ? chunk == 1 : chunk == 0;
-      struct { const char *name; unsigned index, reg; } element[20];
+      struct { const char *name; unsigned index, reg; } element[24];
       if (varyings) {
         for (unsigned slot = 0; slot < SM_SLOTS; ++slot) {
           if (!(out->varying_mask >> slot & 1) || (slot == SM_SLOT_POSITION && !out->vertex)) continue;
@@ -1367,6 +1577,11 @@ static int sm_translate_depth(const uint32_t *tokens, size_t available, SmShader
           element[elements].index = target;
           element[elements++].reg = target;
         }
+        if (c->depth_written) {
+          element[elements].name = depth_name;
+          element[elements].index = 0;
+          element[elements++].reg = DX_OUTPUT_DEPTH;
+        }
       }
       chunk_at[chunk] = size;
       start = b + size;
@@ -1381,7 +1596,7 @@ static int sm_translate_depth(const uint32_t *tokens, size_t available, SmShader
         while (element[i].name[length]) ++length;
         sm_put32(e, name_cursor);
         sm_put32(e + 4, element[i].index);
-        sm_put32(e + 8, element[i].name == position_name ? 1 : 0);      /* (the system value: the position) */
+        sm_put32(e + 8, element[i].name == position_name ? 1 : element[i].name == depth_name ? 65 : 0);      /* (the system value: the position, the depth) */
         sm_put32(e + 12, 3);                                            /* (floats) */
         sm_put32(e + 16, element[i].reg);
         sm_put32(e + 20, 0x0F0F);

@@ -81,8 +81,6 @@ DLL of the OS mingw has no 64-bit library of, `tests/d3d12_qemu.sh` with dlltool
 What Direct3D 9 here has not, Direct3D 8 has not either, and fails as Direct3D 9 fails:
 
 - palettes, `SetCursorProperties`, `ProcessVertices`, patches, `GetClipStatus` and the other methods Direct3D9.md lists as missing.
-- the gaps of Direct3D 9's translator for the shaders of Direct3D 8 (Direct3D9.md): pixel shaders 1.x with `texbem`, `texbeml`, `bem`,
-  `texm3x3tex`, `texm3x3spec`, `texm3x3vspec`, `texdepth` and `texm3x2depth` cannot be made.
 - `D3DRS_LINEPATTERN` and `D3DRS_ZVISIBLE` are kept and not drawn with (Direct3D 8 draws with neither).
 - Wine's visual.c (one program) stops the machine (a hang inside Direct3D 9 or below, not looked into); one program per test function runs
   them all (tests/windows/wine/README.md).

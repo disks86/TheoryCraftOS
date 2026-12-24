@@ -63,6 +63,11 @@ and two sets of texture coordinates. A shader the translator refuses cannot be m
 | loops | `rep i<n>` and `loop aL, i<n>` become a Shader Model 4 `loop` with a count (kept to 0 .. 255, as Direct3D 9 has it) and the counter `aL` in integer temporaries, up to four inside one another; `break` and `breakc` leave it. A vertex shader addresses its constants through `aL`. |
 | `texldl`, `texldd` | `sample_l` with the coordinate's fourth number as the level, `sample_d` with the two changes given; on a depth texture `sample_c_lz` and `sample_c`. |
 | `vPos`, `vFace` | of a pixel shader 3.0: the position input rounded down (Direct3D 9's pixels are at whole numbers), and 1 or -1 by the front-face input. |
+| subroutines and predicates | `call`, `label` and `ret` become Shader Model 4 `call`, `label` and `ret` (the kernel flattens them); `callnz` is an `if` around the call; `setp p0`, `if p0`, `breakp p0` and `callnz ... p0` use a predicate temporary. |
+| the depth a pixel shader writes | `oDepth` of a pixel shader 3.0 and `texdepth` / `texm3x2depth` of pixel shaders 1.x become `SV_Depth`. `texdepth r5` is r5.r / r5.g (1 when r5.g is 0), kept between 0 and 1. |
+| vertex textures | `texldl` of a vertex shader 3.0 samples the texture at the level it names (`sample_l`), through the vertex context's textures. |
+| inputs through `aL` | a pixel shader input addressed through the loop counter (`v[aL]`) compares the counter with the declared inputs and selects with `movc`. |
+| cube lookups of pixel shaders 1.x | `texm3x3tex` samples a cube at the three rows; `texm3x3spec` and `texm3x3vspec` reflect the normal about the eye vector (a constant, or the fourth coordinates of the stages) first. |
 | inputs of a vertex shader | one register of four floats for each `dcl`, named `ATTR<register>`. A draw finds the element of the vertex declaration (or of the FVF code) with the same usage and index and decodes it on the CPU, whatever its type; an input the vertices have not is 0, 0, 0, 1. |
 | what goes from the vertex to the pixel shader | by what it is, which is how the kernel joins the stages: the two colours, texture coordinates 0 to 7, fog, and normal, tangent, binormal and blend weight of Shader Model 3 as further texture coordinates. So either stage can be the fixed-function one, which writes and reads colour 0 and texture coordinates 0 and 1. |
 | samplers | textures `t<n>` with samplers `s<n>`: 2D, cube or volume as declared. The tables of a draw hold 2, 4, 8 or 16, by the highest sampler the pixel shader reads (a root signature for each size, made when first needed). |
@@ -76,12 +81,11 @@ pass no vertex shader, as in Direct3D 9.
 **Pixel shaders 1.x** are another instruction set over the same tokens. Their `r<n>` are temporaries; their texture registers `t<n>`
 (written, below 1.4) are temporaries of their own, filled by the instructions that sample: stage n is texture `t<n>` with sampler `s<n>`,
 at the texture coordinates n. `tex`, `texcoord`, `texkill`, `texreg2ar`, `texreg2gb`, `texreg2rgb`, `texm3x2pad` with `texm3x2tex`,
-`texm3x3pad` with `texm3x3`, `texdp3` and `texdp3tex` are there, and of 1.4 `texld`, `texcrd` and `phase`. A source's modifier (`_bias`,
-`_bx2`, `1 - x`, `_x2`, `_dz`, `_dw`) is worked out into a temporary before the instruction; a destination's factor (`_x2`, `_x4`, `_d2`)
-is a multiplication after it, and the saturation comes after that. The colour is what `r0` holds at the end. Refused: the bump
-environment instructions (`texbem`, `texbeml`, `bem`: they read a matrix of the texture stage), the ones that look up a cube map
-(`texm3x3tex`, `texm3x3spec`, `texm3x3vspec`) and the ones that write the depth (`texdepth`, `texm3x2depth`). Values are not kept
-between -1 and 1 (or -8 and 8) as the hardware of the time did.
+`texm3x3pad` with `texm3x3` (and with `texm3x3tex`, `texm3x3spec`, `texm3x3vspec`), `texm3x2depth`, `texdp3` and `texdp3tex` are there, and of
+1.4 `texld`, `texcrd`, `phase`, `texdepth` and `bem`; the bump environment instructions (`texbem`, `texbeml`, `bem`) read a matrix of the
+texture stage. A source's modifier (`_bias`, `_bx2`, `1 - x`, `_x2`, `_dz`, `_dw`) is worked out into a temporary before the instruction; a
+destination's factor (`_x2`, `_x4`, `_d2`) is a multiplication after it, and the saturation comes after that. The colour is what `r0` holds at
+the end. Values are not kept between -1 and 1 (or -8 and 8) as the hardware of the time did.
 
 **After a pixel shader.** Direct3D 9 does the alpha test and fog on what a pixel shader gives, so every translated pixel shader ends with
 them, steered by five registers of constants after the shader's own (`SM_STATE_*`), which a draw fills in from the render states: the
@@ -94,8 +98,7 @@ projection matrix is a perspective one (its fourth column is not 0 0 0 1), as Di
 projection divided, which is the depth in view space: fog by w. A draw says which by two weights among the registers.
 
 Samplers are declared as what the shader says (`dcl_2d`, `dcl_cube`, `dcl_volume`: `dcl_resource_texture2d / texturecube / texture3d`, `SmShader::sampler_kind`).
-Refused by the translator: subroutines (`call`, `label`), the predicate register (`setp`, `breakp`), loops more than four deep, a pixel
-shader's inputs addressed through `aL`, 1D samplers, textures in a vertex shader, a depth the pixel shader writes. A refusal is said once
+Refused by the translator: loops more than four deep and 1D samplers. A refusal is said once
 in the kernel's log ("dx: not implemented: d3d9: a pixel shader uses what the translator has not"): the program draws on with the
 fixed-function stage in that shader's place, which is how Unigine Heaven lost its sunlight before loops, `texldl` and `vPos` were there. The constants a version
 has are checked (a pixel shader 1.x has c0 .. c7, 2.0 c0 .. c31, 3.0 c0 .. c223, a vertex shader c0 .. c255; bools and integers from
@@ -108,8 +111,7 @@ in the program, in the kernel, on the device - and the kernel could not make rin
 
 ## What is not there
 
-- Of a program's shaders: what the translator refuses (above) - subroutines, predicates, vertex textures, the depth output, a pixel
-  shader's inputs through `aL`, and of pixel shaders 1.x the cube look-up instructions. Pixel shaders 1.1 - 1.3 do not
+- Of a program's shaders: what the translator refuses (above) - loops more than four deep and 1D samplers. Pixel shaders 1.1 - 1.3 do not
   divide their coordinates for `D3DTTFF_PROJECTED` (`tex`, `texbem`: a shader made for each set of the flags would be needed). The
   caps say 3.0 although not every 3.0 shader can be made.
 - Software vertex processing keeps the hardware's limits: 256 float constants for vertex shaders, not the 8192 of Direct3D 9's software
@@ -132,8 +134,8 @@ in the program, in the kernel, on the device - and the kernel could not make rin
 `tests/SmToDxbcTest.cpp` (host, ASan and UBSan): shaders a compiler made (`tests/data/d3d9`, `scripts/gen-d3d9-test-shaders.sh`) are
 translated, the kernel's compiler takes the result, and the program it makes gives the same numbers as the kernel's own compiler for
 Direct3D 9 bytecode makes of the same shader (and a cube and a volume sampler are declared as the kernel's `TextureCube` and `Texture3D`); shaders written token by token give the numbers worked out for each kind of instruction
-(constants through `a0`, bools, branches, `texkill`, the outputs of Shader Model 3, pixel shaders 1.x with their modifiers, factors, texbem, texbeml and bem,
-and texture registers, and the alpha test and fog at a pixel shader's end); what is refused; every shortened shader and 30000
+(constants through `a0`, bools, branches, subroutines and predicates, `texkill`, the outputs of Shader Model 3, the depth output, vertex textures, pixel shader inputs through `aL`,
+pixel shaders 1.x with their modifiers, factors, texbem, texbeml and bem, cube and depth lookups and texture registers, and the alpha test and fog at a pixel shader's end); what is refused; every shortened shader and 30000
 with a bit turned.
 
 `tests/FfLightingTest.cpp` (host, ASan and UBSan): the square root, cosine and power of `ff_lighting.h` against the host's, the matrix
