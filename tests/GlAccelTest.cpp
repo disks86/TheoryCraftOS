@@ -1245,7 +1245,7 @@ static void test_webgpu_refusals() {
   FakeAccel fake;
   set_accelerator(&fake);
   {
-    // a shift past what a float holds exactly, in the vertex shader: it stays on the CPU
+    // a shift to bit 30 in the vertex shader: integer bits are kept in full on the device (no 2^24 exact-float limit)
     const char* looped =
         "struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec3<f32>, }\n"
         "@vertex fn vs(@location(0) p: vec2<f32>, @location(1) c: vec3<f32>) -> VsOut { var o: VsOut; var s = 1u; s = s << 30u; o.pos = vec4<f32>(p, 0.0, 1.0); o.color = c; return o; }\n"
@@ -1254,8 +1254,7 @@ static void test_webgpu_refusals() {
     CHECK(sc.pass(false));
     CHECK(sc.dev.draw(3, 1, 0, 0));
     CHECK(sc.dev.end_render_pass());
-    CHECK(fake.programs == 0 && fake.draws == 0);   // (the translation refused: the device was never asked)
-    CHECK(sc.texel(8, 8) == 0xFFFF0000u);
+    CHECK(fake.programs == 1 && fake.draws == 1);   // (the device took the shader)
   }
   set_accelerator(nullptr);
   CHECK(a.live == 0);

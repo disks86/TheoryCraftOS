@@ -35,15 +35,9 @@ constexpr uint32_t kMaxCallDepth = 16;    // inlined calls inside each other
 constexpr uint8_t kPartialIndex = 0x80;
 const char* const kChan[4] = {"x", "y", "z", "w"};
 
-// What the floats of a value hold. Integers and booleans live in float registers as their values (exact below 2^24, which is what shaders count and index
-// with): the arithmetic is the float arithmetic, a division of integers is truncated, and a boolean is 0.0 or 1.0.
+// What the bits of a value hold. Integers are their raw 32-bit patterns in the registers, with the integer instructions on them; booleans are 0.0 or 1.0 as
+// float values (comparisons produce them normalized). Floats are their float values.
 enum : uint8_t { kNumFloat = 0, kNumInt = 1, kNumUint = 2, kNumBool = 3 };
-// Whether an integer (the bits of an int, or of a uint) is one of those exact values: a larger one would not wrap or compare as GLSL says, so the shader is the CPU's.
-bool exact_int(int32_t bits, bool is_unsigned) {
-  constexpr uint32_t kExact = 1u << 24;
-  if (is_unsigned) return static_cast<uint32_t>(bits) <= kExact;
-  return bits >= -static_cast<int32_t>(kExact) && bits <= static_cast<int32_t>(kExact);
-}
 uint8_t num_of(Base b) { return b == Base::Int ? kNumInt : (b == Base::Uint ? kNumUint : (b == Base::Bool ? kNumBool : kNumFloat)); }
 
 // A TGSI source operand: a register file and index, a swizzle, and a negate flag. 'T' temporary, 'I' input, 'C' constant, 'M' immediate.
@@ -59,7 +53,7 @@ struct Oper {
 struct Val {
   uint8_t cols = 1, rows = 1;
   Oper c[4];
-  bool is_int = false;   // an integer constant (ival), usable as a constant index; to_float() makes it a value
+  bool is_int = false;   // an integer constant (ival), usable as a constant index; to_float() makes it an immediate operand
   int32_t ival = 0;
   uint8_t kind = 0;    // 1: a structure (WGSL): its members are members_[first ...], of the structure type `sid`; 4: an array, elements elems_[first ...] (count)
                        // 5: a sampler, the uniform slot that holds its texture unit in ival (-1: not bound yet); its kind in sdim, sshadow, sfloat
@@ -422,6 +416,27 @@ class Gen {
     }
     return true;
   }
+  bool int_imm(const uint32_t bits[4], uint32_t rows, Oper* o) {
+    for (uint64_t i = 0; i < imms_.count(); ++i) {
+      bool same = true;
+      for (uint32_t k = 0; k < 4; ++k) same = same && __builtin_bit_cast(uint32_t, imms_[i].v[k]) == bits[k];
+      if (same) {
+        *o = filled('M', static_cast<uint16_t>(i), rows);
+        return true;
+      }
+    }
+    if (imms_.count() >= kMaxImms) [[unlikely]] return fail("too many constants");
+    Imm im;
+    for (uint32_t k = 0; k < 4; ++k) im.v[k] = __builtin_bit_cast(float, bits[k]);
+    im.bits = true;
+    if (!imms_.push_back(im)) [[unlikely]] return fail("out of memory");
+    *o = filled('M', static_cast<uint16_t>(imms_.count() - 1), rows);
+    return true;
+  }
+  bool int_scalar_imm(uint32_t bits, Oper* o) {
+    const uint32_t v[4] = {bits, 0, 0, 0};
+    return int_imm(v, 1, o);
+  }
   bool imm(const float v[4], uint32_t rows, Oper* o) {
     for (uint64_t i = 0; i < imms_.count(); ++i) {
       bool same = true;
@@ -573,6 +588,12 @@ class Gen {
   bool find_field(uint32_t sid, const Node& n, uint32_t* index);
   bool lv_from_val(const Val& v, LV* out);
   bool to_float(Val& v);
+  bool convert(const Val& in, uint8_t num, Val* out);
+  bool int_compare(const char* opc, const Val& a, const Val& b, Val* out);
+  bool int_neg(const Val& a, Val* out);
+  bool int_abs(const Val& a, Val* out);
+  bool int_select_mask(const Val& c, const Val& if_true, const Val& if_false, Val* out);
+  bool int_divmod(const Val& a, const Val& b, bool want_mod, bool b_positive, uint32_t b_bits, Val* out);
   bool run_entry();
   bool fill_input(int32_t location, int32_t builtin, bool flat, const Val& dst);
 
@@ -604,6 +625,7 @@ class Gen {
   bool assign_to(int32_t target, const Val& v);
   bool cond_store(const LV& l, const Val& v, const Oper& t);
   bool index_of(int32_t id, bool* constant, int32_t* k, Val* dynamic);
+  bool index_float(Val& v);
   bool clamp_index(const Val& idx, uint32_t count, Val* out);
   bool select(const Val& idx, ArrayView<const Val> items, Val* out);
   bool select_whole(const Type& t, const Val& idx, ArrayView<const Val> items, Val* out);   // ... of structures or arrays
@@ -638,7 +660,6 @@ class Gen {
   }
   bool flag_test(uint16_t flag, bool when_set);
   bool continue_stmt();
-  bool convert(const Val& in, uint8_t num, Val* out);
   bool atan2_of(const Val& y, const Val& x, Val* out);
   int32_t builtin_in_index(int32_t builtin);
   bool frag_input(int32_t builtin, Val* out);
@@ -968,15 +989,24 @@ bool Gen::array_address(const Val& index, uint32_t count, uint8_t cols) {
   Val ci, scaled;
   if (!clamp_index(index, count, &ci)) return false;
   scaled = ci;
+  const bool raw = ci.num == kNumInt || ci.num == kNumUint;
   if (cols > 1) {
     Oper m;
     Val mv;
-    if (!scalar_imm(static_cast<float>(cols), &m)) return false;
-    mv.c[0] = m;
-    if (!elementwise("MUL", ci, mv, &scaled)) return false;
+    if (raw) {
+      if (!int_scalar_imm(cols, &m)) return false;
+      mv.c[0] = m;
+      mv.num = ci.num;
+      if (!elementwise("UMUL", ci, mv, &scaled)) return false;
+      scaled.num = ci.num;
+    } else {
+      if (!scalar_imm(static_cast<float>(cols), &m)) return false;
+      mv.c[0] = m;
+      if (!elementwise("MUL", ci, mv, &scaled)) return false;
+    }
   }
   uses_addr = true;
-  begin_inst("ARL");
+  begin_inst(raw ? "UARL" : "ARL");
   body.append(" ADDR[0].x, ");
   put_oper(component(scaled.c[0], 0));
   end_inst();
@@ -1087,37 +1117,64 @@ bool Gen::lv_from_val(const Val& v, LV* out) {
   return true;
 }
 
-// An integer constant as a value in a register (an immediate); the value keeps saying it is an integer.
+// An integer constant as a value in a register: the raw bits of an int/uint, or the float value of a float-numbered constant (a conversion or increment).
 bool Gen::to_float(Val& v) {
   if (!v.is_int) return true;
-  if (!exact_int(v.ival, v.num == kNumUint)) [[unlikely]] return fail("an integer the device cannot hold exactly");
   Oper o;
-  const float f = v.num == kNumUint ? static_cast<float>(static_cast<uint32_t>(v.ival)) : static_cast<float>(v.ival);
-  if (!scalar_imm(f, &o)) return false;
+  if (v.num == kNumInt || v.num == kNumUint) {
+    if (!int_scalar_imm(static_cast<uint32_t>(v.ival), &o)) return false;
+  } else if (!scalar_imm(static_cast<float>(v.ival), &o)) {
+    return false;
+  }
   v.is_int = false;
   v.rows = v.cols = 1;
   v.c[0] = o;
   return true;
 }
 
-// A value made another kind of number (GLSL's constructors and conversions): to an integer, truncated; to a boolean, nonzero; from integers and booleans to float,
-// the same floats.
+// A value made another kind of number (GLSL's constructors and conversions): integer raw bits, truncated from a float; a boolean as 0.0/1.0; a float from
+// an integer by conversion. Int and uint have the same bit patterns, so a conversion between them changes only the kind.
 bool Gen::convert(const Val& in_v, uint8_t num, Val* out) {
   Val in = in_v;
   if (!to_float(in)) return false;
   if (in.kind) [[unlikely]] return fail("a conversion of a structure or array");
-  const bool to_int = num == kNumInt || num == kNumUint, to_bool = num == kNumBool;
-  if ((to_int && in.num != kNumFloat) || (to_bool && in.num == kNumBool) || (!to_int && !to_bool)) {
+  const bool to_int = num == kNumInt || num == kNumUint, to_bool = num == kNumBool, to_float_num = num == kNumFloat;
+  if (!to_int && !to_bool && !to_float_num) [[unlikely]] return fail("a conversion the device cannot take");
+  if (to_float_num && (in.num == kNumFloat || in.num == kNumBool)) {
+    *out = in;
+    out->num = num;
+    return true;
+  }
+  if (to_int && (in.num == kNumInt || in.num == kNumUint)) {
+    *out = in;
+    out->num = num;
+    return true;
+  }
+  if (to_bool && in.num == kNumBool) {
     *out = in;
     out->num = num;
     return true;
   }
   if (!new_val(in.rows, in.cols, out)) return false;
-  Oper zero;
-  if (to_bool && !scalar_imm(0.0f, &zero)) return false;
-  for (uint32_t c = 0; c < in.cols; ++c) {
-    if (to_int) inst_rows("TRUNC", out->c[c].idx, in.rows, &in.c[c]);
-    else inst_rows("SNE", out->c[c].idx, in.rows, &in.c[c], &zero);
+  if (to_int) {
+    for (uint32_t c = 0; c < in.cols; ++c) inst_rows(num == kNumUint ? "F2U" : "F2I", out->c[c].idx, in.rows, &in.c[c]);
+  } else if (to_float_num) {
+    for (uint32_t c = 0; c < in.cols; ++c) inst_rows(in.num == kNumUint ? "U2F" : "I2F", out->c[c].idx, in.rows, &in.c[c]);
+  } else {      // boolean: nonzero is 1.0, zero is 0.0 (a float source's SNE is normalized by the backends)
+    Oper zero;
+    const bool raw = in.num == kNumInt || in.num == kNumUint;
+    if (raw ? !int_scalar_imm(0, &zero) : !scalar_imm(0.0f, &zero)) return false;
+    Oper mask;
+    if (raw && !int_scalar_imm(0x3F800000u, &mask)) return false;
+    for (uint32_t c = 0; c < in.cols; ++c) {
+      if (!raw) {
+        inst_rows("SNE", out->c[c].idx, in.rows, &in.c[c], &zero);
+      } else {
+        inst_rows("USNE", out->c[c].idx, in.rows, &in.c[c], &zero);
+        const Oper raw_out = out->c[c];
+        inst_rows("AND", out->c[c].idx, in.rows, &raw_out, &mask);
+      }
+    }
   }
   out->num = num;
   return true;
@@ -1321,7 +1378,7 @@ bool Gen::global_val(uint64_t gi, Val* out) {
         uint16_t t;
         if (!new_temp(&t)) return false;
         const Oper in = filled('I', static_cast<uint16_t>(prim_id_in), 1);
-        inst("I2F", t, "x", &in);
+        inst("MOV", t, "x", &in);
         *out = Val();
         out->rows = 1;
         out->c[0] = filled('T', t, 1);
@@ -1384,20 +1441,17 @@ bool Gen::const_val(const Node& n, Val* out) {
   out->kind = 0;
   out->num = num_of(t.base);
   for (uint32_t c = 0; c < t.cols; ++c) {
+    if (integer) {
+      uint32_t b[4] = {0, 0, 0, 0};
+      for (uint32_t r = 0; r < t.rows; ++r) b[r] = m_.consts[base + c * t.rows + r];
+      if (!int_imm(b, t.rows, &out->c[c])) return false;
+      continue;
+    }
     float v[4] = {0, 0, 0, 0};
     for (uint32_t r = 0; r < t.rows; ++r) {
       const uint32_t bits = m_.consts[base + c * t.rows + r];
-      if (t.base == Base::Bool) {
-        v[r] = bits ? 1.0f : 0.0f;
-      } else if (t.base == Base::Int) {
-        if (!exact_int(static_cast<int32_t>(bits), false)) [[unlikely]] return fail("an integer the device cannot hold exactly");
-        v[r] = static_cast<float>(static_cast<int32_t>(bits));
-      } else if (t.base == Base::Uint) {
-        if (!exact_int(static_cast<int32_t>(bits), true)) [[unlikely]] return fail("an integer the device cannot hold exactly");
-        v[r] = static_cast<float>(bits);
-      } else {
-        __builtin_memcpy(&v[r], &bits, 4);
-      }
+      if (t.base == Base::Bool) v[r] = bits ? 1.0f : 0.0f;
+      else __builtin_memcpy(&v[r], &bits, 4);
     }
     if (!imm(v, t.rows, &out->c[c])) return false;
   }
@@ -1604,6 +1658,107 @@ bool Gen::elementwise(const char* opc, const Val& a, const Val& b, Val* out) {
   return true;
 }
 
+// Raw integer negation on the bits (also the wrapping negation of an unsigned value).
+bool Gen::int_neg(const Val& a, Val* out) {
+  if (a.is_int || a.kind || a.cols != 1) [[unlikely]] return fail("an integer negation of another shape");
+  if (!new_val(a.rows, 1, out)) return false;
+  for (uint32_t c = 0; c < a.cols; ++c) inst_rows("INEG", out->c[c].idx, a.rows, &a.c[c]);
+  out->num = a.num;
+  return true;
+}
+
+// UCMP(c, if_true, if_false) of scalar or vector raw-bit values: the true value where c is nonzero (0xFFFFFFFF).
+bool Gen::int_select_mask(const Val& c, const Val& if_true, const Val& if_false, Val* out) {
+  if (c.is_int || if_true.is_int || if_false.is_int || c.kind || if_true.kind || if_false.kind || c.cols != 1 || if_true.cols != 1 || if_false.cols != 1) [[unlikely]]
+    return fail("a conditional of other shapes");
+  const uint32_t rows = c.rows > if_true.rows ? (c.rows > if_false.rows ? c.rows : if_false.rows) : (if_true.rows > if_false.rows ? if_true.rows : if_false.rows);
+  if ((c.rows != 1 && c.rows != rows) || (if_true.rows != 1 && if_true.rows != rows) || (if_false.rows != 1 && if_false.rows != rows)) [[unlikely]]
+    return fail("a conditional of other shapes");
+  if (!new_val(rows, 1, out)) return false;
+  const Oper sc = rows == 1 ? component(c.c[0], 0) : c.c[0];
+  const Oper st = rows == 1 ? component(if_true.c[0], 0) : if_true.c[0];
+  const Oper sf = rows == 1 ? component(if_false.c[0], 0) : if_false.c[0];
+  inst_rows("UCMP", out->c[0].idx, rows, &sc, &st, &sf);
+  return true;
+}
+
+// An integer comparison of each component, as a boolean value (0.0 or 1.0 as float bits): the backend's mask (0xFFFFFFFF or 0) ANDed with 1.0's bits.
+bool Gen::int_compare(const char* opc, const Val& a, const Val& b, Val* out) {
+  if (!elementwise(opc, a, b, out)) return false;
+  Oper mask;
+  if (!int_scalar_imm(0x3F800000u, &mask)) return false;
+  for (uint32_t c = 0; c < out->cols; ++c) {
+    const Oper raw = out->c[c];
+    inst_rows("AND", out->c[c].idx, out->rows, &raw, &mask);
+  }
+  out->num = kNumBool;
+  return true;
+}
+
+// |x| of an integer, on the raw bits (the most negative int stays the most negative, as its wrapping negation is).
+bool Gen::int_abs(const Val& a, Val* out) {
+  if (a.is_int || a.kind || a.cols != 1) [[unlikely]] return fail("abs of another shape");
+  if (a.num == kNumUint) {
+    *out = a;
+    out->num = kNumUint;
+    return true;
+  }
+  if (a.num != kNumInt) [[unlikely]] return fail("abs of a non-integer");
+  bool direct = true;
+  for (uint32_t c = 0; c < a.cols; ++c) direct = direct && a.c[c].file != 'M';
+  if (direct) {      // IMAX(a, -a) with the source's integer negate modifier: one temporary
+    Val neg = a;
+    for (uint32_t c = 0; c < a.cols; ++c) neg.c[c].neg = !neg.c[c].neg;
+    if (!elementwise("IMAX", a, neg, out)) return false;
+    out->num = kNumInt;
+    return true;
+  }
+  Val neg;
+  if (!int_neg(a, &neg) || !elementwise("IMAX", a, neg, out)) return false;
+  out->num = kNumInt;
+  return true;
+}
+
+// Signed integer division or remainder from unsigned DIV/REM on the magnitudes: the result's sign is the XOR of the operands' signs (the dividend's for a remainder),
+// with the wrapping negation of the magnitude where it is negative. (No IDIV or IREM instruction is needed.)
+bool Gen::int_divmod(const Val& a, const Val& b, bool want_mod, bool b_positive, uint32_t b_bits, Val* out) {
+  if (a.is_int || b.is_int || a.kind || b.kind || a.cols != 1 || b.cols != 1) [[unlikely]] return fail("integer division of another shape");
+  if (a.rows != b.rows && a.rows != 1 && b.rows != 1) [[unlikely]] return fail("integer division of different shapes");
+  Oper zo;
+  if (!int_scalar_imm(0, &zo)) return false;
+  Val zero;
+  zero.c[0] = zo;
+  zero.num = kNumUint;
+  Val aa, bb, q;
+  if (!int_abs(a, &aa)) return false;
+  if (b_positive) {      // (a positive constant divisor: its magnitude is its own bits, and the result's sign is the dividend's)
+    Oper bo;
+    if (!int_scalar_imm(b_bits, &bo)) return false;
+    bb.c[0] = bo;
+    bb.num = kNumUint;
+  } else if (!int_abs(b, &bb)) {
+    return false;
+  }
+  if (!elementwise(want_mod ? "UMOD" : "UDIV", aa, bb, &q)) return false;
+  q.num = kNumUint;
+  Val neg_a;
+  if (!elementwise("ISLT", a, zero, &neg_a)) return false;
+  neg_a.num = kNumUint;
+  Val sign = neg_a;
+  if (!want_mod && !b_positive) {
+    Val neg_b;
+    if (!elementwise("ISLT", b, zero, &neg_b)) return false;
+    neg_b.num = kNumUint;
+    if (!elementwise("XOR", neg_a, neg_b, &sign)) return false;
+    sign.num = kNumUint;
+  }
+  Val neg_q, res;
+  if (!int_neg(q, &neg_q) || !int_select_mask(sign, neg_q, q, &res)) return false;
+  *out = res;
+  out->num = kNumInt;
+  return true;
+}
+
 // OP applied to each component separately, for TGSI's scalar instructions (RCP, SQRT, POW, ...): each reads x of its source and fills the channels written.
 bool Gen::per_component(const char* opc, const Val& a, const Val* b, Val* out) {
   if (a.is_int || (b && b->is_int) || a.cols != 1 || (b && b->cols != 1)) [[unlikely]] return fail("a scalar function of a matrix or integer");
@@ -1642,9 +1797,9 @@ bool Gen::dot(const Val& a, const Val& b, Val* out) {
 }
 
 bool Gen::binary(Op op, const Val& a_in, const Val& b_in, Val* out) {
+  const bool b_pos_int = b_in.is_int && (b_in.num == kNumInt || b_in.num == kNumUint) && b_in.ival > 0;
+  const uint32_t b_pos_bits = b_pos_int ? static_cast<uint32_t>(b_in.ival) : 0u;
   Val a = a_in, b = b_in;
-  const bool b_const = b.is_int;
-  const int32_t b_k = b.ival;
   if (!to_float(a) || !to_float(b)) return false;
   if ((op == Op::Eq || op == Op::Ne) && (a.kind || b.kind || a.cols > 1 || b.cols > 1)) {      // structures, arrays, matrices: equal when every part is
     Val eq;
@@ -1663,89 +1818,73 @@ bool Gen::binary(Op op, const Val& a_in, const Val& b_in, Val* out) {
   }
   if (a.kind || b.kind) [[unlikely]] return fail("arithmetic on a structure or array");
   // the kind of number of the result: that of both, a float with a float operand (desktop GL converts implicitly), unsigned for int with uint
-  const uint8_t rnum = a.num == b.num ? a.num : (a.num == kNumFloat || b.num == kNumFloat ? kNumFloat : kNumUint);
+  const uint8_t rnum = a.num == b.num ? a.num : (a.num == kNumFloat || b.num == kNumFloat ? static_cast<uint8_t>(kNumFloat) : static_cast<uint8_t>(kNumUint));
   const bool integer = rnum == kNumInt || rnum == kNumUint;
+  if (rnum == kNumFloat) {      // (a mixed integer and float expression: the integers as their float values)
+    if (a.num == kNumInt || a.num == kNumUint) {
+      Val f;
+      if (!convert(a, kNumFloat, &f)) return false;
+      a = f;
+    }
+    if (b.num == kNumInt || b.num == kNumUint) {
+      Val f;
+      if (!convert(b, kNumFloat, &f)) return false;
+      b = f;
+    }
+  }
   const auto with_num = [&](bool ok) {
     if (ok) out->num = rnum;
     return ok;
   };
   switch (op) {
     case Op::Add: case Op::Sub: {
-      if (rnum != kNumUint) return with_num(elementwise(op == Op::Add ? "ADD" : "SUB", a, b, out));
-      // uint wraps: on the integer bits, each side converted to the device's integers and back
-      const uint32_t rows = a.rows > b.rows ? a.rows : b.rows;
-      uint16_t ta, tb;
-      if (!new_temp(&ta) || !new_temp(&tb) || !new_val(rows, 1, out)) return false;
-      inst_rows("F2U", ta, a.rows, &a.c[0]);
-      inst_rows("F2U", tb, b.rows, &b.c[0]);
-      const Oper ia = filled('T', ta, a.rows);
-      Oper ib = filled('T', tb, b.rows);
-      if (op == Op::Sub) {
-        inst_rows("INEG", tb, b.rows, &ib);
-        ib = filled('T', tb, b.rows);
-      }
-      inst_rows("UADD", ta, rows, &ia, &ib);
-      const Oper r = filled('T', ta, rows);
-      inst_rows("U2F", out->c[0].idx, rows, &r);
-      out->num = rnum;
-      return true;
+      if (!integer) return with_num(elementwise(op == Op::Add ? "ADD" : "SUB", a, b, out));
+      if (op == Op::Add) return with_num(elementwise("UADD", a, b, out));
+      Val nb;
+      if (!int_neg(b, &nb)) return false;
+      return with_num(elementwise("UADD", a, nb, out));
     }
     case Op::Div: {
-      if (!integer) return elementwise("DIV", a, b, out);
-      Val q;      // (integer division truncates)
-      if (!elementwise("DIV", a, b, &q) || !new_val(q.rows, q.cols, out)) return false;
-      for (uint32_t c = 0; c < q.cols; ++c) inst_rows("TRUNC", out->c[c].idx, q.rows, &q.c[c]);
+      if (!integer) {
+        if (rnum != kNumFloat) [[unlikely]] return fail("division of booleans");
+        return with_num(elementwise("DIV", a, b, out));
+      }
+      if (rnum == kNumUint) return with_num(elementwise("UDIV", a, b, out));
+      if (!int_divmod(a, b, false, b_pos_int, b_pos_bits, out)) return false;
       out->num = rnum;
       return true;
     }
-    case Op::Mod: {      // a % b of integers: a - b * trunc(a / b)
+    case Op::Mod: {
       if (!integer) [[unlikely]] return fail("% of floats");
-      Val q, t, m;
-      if (!elementwise("DIV", a, b, &q) || !new_val(q.rows, q.cols, &t)) return false;
-      for (uint32_t c = 0; c < q.cols; ++c) inst_rows("TRUNC", t.c[c].idx, q.rows, &q.c[c]);
-      return elementwise("MUL", b, t, &m) && with_num(elementwise("SUB", a, m, out));
+      if (rnum == kNumUint) return with_num(elementwise("UMOD", a, b, out));
+      if (!int_divmod(a, b, true, b_pos_int, b_pos_bits, out)) return false;
+      out->num = rnum;
+      return true;
     }
-    case Op::Shl: case Op::Shr: {      // a multiplication or a division by 2^b (rounded down, as the arithmetic shift does); the result is the left operand's type
+    case Op::Shl: case Op::Shr: {      // on the integer bits, the count masked as the hardware does; the result is the left operand's type
       if (a.num != kNumInt && a.num != kNumUint) [[unlikely]] return fail("a shift the device cannot take");
-      Val kv;
-      if (b_const) {
-        if (b_k < 0 || b_k > 23) [[unlikely]] return fail("a shift the device cannot take");
-        Oper k;
-        if (!scalar_imm(static_cast<float>(1u << b_k), &k)) return false;
-        kv.c[0] = k;
-      } else if (!per_component("EX2", b, nullptr, &kv)) {
-        return false;
+      Val s = b;
+      if (s.num != kNumInt && s.num != kNumUint) {
+        Val u;
+        if (!convert(s, kNumUint, &u)) return false;
+        s = u;
       }
-      if (op == Op::Shl) {
-        if (!elementwise("MUL", a, kv, out)) return false;
-        out->num = a.num;
-        return true;
-      }
-      Val q;
-      if (!elementwise("DIV", a, kv, &q) || !new_val(q.rows, q.cols, out)) return false;
-      for (uint32_t c = 0; c < q.cols; ++c) inst_rows("FLR", out->c[c].idx, q.rows, &q.c[c]);
+      if (!elementwise(op == Op::Shl ? "SHL" : (a.num == kNumUint ? "USHR" : "ISHR"), a, s, out)) return false;
       out->num = a.num;
       return true;
     }
     case Op::And: case Op::Or: case Op::Xor: {
-      // on the integers' bits: each side converted to the device's integers, the operator, and back (the translation keeps integers as floats, exact below
-      // 2^24 - and so are the results of these on such values)
-      if (!integer || a.num != b.num || a.cols != 1 || b.cols != 1 || (a.rows != b.rows && a.rows != 1 && b.rows != 1)) [[unlikely]] return fail("bitwise integer operators");
-      const bool is_unsigned = rnum == kNumUint;
-      const uint32_t rows = a.rows > b.rows ? a.rows : b.rows;
-      uint16_t ta, tb;
-      if (!new_temp(&ta) || !new_temp(&tb) || !new_val(rows, 1, out)) return false;
-      inst_rows(is_unsigned ? "F2U" : "F2I", ta, a.rows, &a.c[0]);
-      inst_rows(is_unsigned ? "F2U" : "F2I", tb, b.rows, &b.c[0]);
-      const Oper ia = filled('T', ta, a.rows), ib = filled('T', tb, b.rows);
-      inst_rows(op == Op::And ? "AND" : (op == Op::Or ? "OR" : "XOR"), ta, rows, &ia, &ib);
-      const Oper r = filled('T', ta, rows);
-      inst_rows(is_unsigned ? "U2F" : "I2F", out->c[0].idx, rows, &r);
+      if (!integer || a.cols != 1 || b.cols != 1 || (a.rows != b.rows && a.rows != 1 && b.rows != 1)) [[unlikely]] return fail("bitwise integer operators");
+      if (!elementwise(op == Op::And ? "AND" : (op == Op::Or ? "OR" : "XOR"), a, b, out)) return false;
       out->num = rnum;
       return true;
     }
     case Op::Mul: {
-      if (a.cols == 1 && b.cols == 1) return elementwise("MUL", a, b, out);
+      if (integer) {
+        if (a.cols != 1 || b.cols != 1) [[unlikely]] return fail("integer matrix multiplication");
+        return with_num(elementwise("UMUL", a, b, out));
+      }
+      if (a.cols == 1 && b.cols == 1) return with_num(elementwise("MUL", a, b, out));
       if (a.cols > 1 && b.cols > 1) {   // matrix * matrix: each column of the right one through the left one
         if (b.rows != a.cols) [[unlikely]] return fail("matrix sizes do not match");
         if (!new_val(a.rows, b.cols, out)) return false;
@@ -1769,19 +1908,45 @@ bool Gen::binary(Op op, const Val& a_in, const Val& b_in, Val* out) {
       }
       return with_num(elementwise("MUL", a, b, out));   // matrix * scalar
     }
-    case Op::Eq: case Op::Ne:
+    case Op::Eq: case Op::Ne: case Op::Lt: case Op::Le: case Op::Gt: case Op::Ge: {
+      if (integer) {
+        if (a.cols == 1 && b.cols == 1 && a.rows == b.rows && a.rows > 1) {      // vectors: all components equal (any different), one boolean
+          Val e, d;
+          Oper n;
+          if (!int_compare("USNE", a, b, &e) || !dot(e, e, &d) || !scalar_imm(0.0f, &n)) return false;
+          Val z;
+          z.c[0] = n;
+          if (!elementwise(op == Op::Eq ? "SEQ" : "SNE", d, z, out)) return false;
+          out->num = kNumBool;
+          return true;
+        }
+        if (a.cols != 1 || b.cols != 1 || a.rows != 1 || b.rows != 1) [[unlikely]] return fail("a comparison of vectors");
+        const Val* x = &a;
+        const Val* y = &b;
+        const bool sgn = rnum == kNumInt;
+        const char* opc = "USEQ";
+        switch (op) {
+          case Op::Lt: opc = sgn ? "ISLT" : "USLT"; break;
+          case Op::Gt: x = &b; y = &a; opc = sgn ? "ISLT" : "USLT"; break;
+          case Op::Le: x = &b; y = &a; opc = sgn ? "ISGE" : "USGE"; break;
+          case Op::Ge: opc = sgn ? "ISGE" : "USGE"; break;
+          case Op::Ne: opc = "USNE"; break;
+          default: break;
+        }
+        if (!int_compare(opc, *x, *y, out)) return false;
+        out->num = kNumBool;
+        return true;
+      }
       if (a.cols == 1 && b.cols == 1 && a.rows == b.rows && a.rows > 1) {      // vectors: all components equal (any different), one boolean
         Val e, d;
         Oper n;
-        if (!elementwise(op == Op::Eq ? "SNE" : "SNE", a, b, &e) || !dot(e, e, &d) || !scalar_imm(0.0f, &n)) return false;
+        if (!elementwise("SNE", a, b, &e) || !dot(e, e, &d) || !scalar_imm(0.0f, &n)) return false;
         Val z;
         z.c[0] = n;
         if (!elementwise(op == Op::Eq ? "SEQ" : "SNE", d, z, out)) return false;
         out->num = kNumBool;
         return true;
       }
-      [[fallthrough]];
-    case Op::Lt: case Op::Le: case Op::Gt: case Op::Ge: {
       if (a.cols != 1 || b.cols != 1 || a.rows != 1 || b.rows != 1) [[unlikely]] return fail("a comparison of vectors");
       const Val* x = &a;
       const Val* y = &b;
@@ -1811,30 +1976,42 @@ bool Gen::pieces_to_vec(const Oper* comps, uint32_t count, uint32_t rows, Val* o
 }
 
 bool Gen::construct(const Node& n, Val* out) {
-  // integer and boolean vectors: built like float ones, then converted (truncated, or made 0 / 1) unless every argument already is one
+  // integer and boolean scalars and vectors: each argument converted to the target type's bits (truncated, or made 0 / 1), then put together
   const uint8_t num = num_of(n.type.base);
   if (num != kNumFloat && n.type.array == 0 && n.type.base != Base::Void) {
-    Node fn = n;
-    fn.type.base = Base::Float;
-    Val f;
-    if (!construct(fn, &f)) return false;
-    bool already = true;
-    for (int32_t i = 0; i < n.count && already; ++i) {
-      Val a;
-      const int32_t kid = m_.kids[static_cast<uint64_t>(n.first + i)];
-      // (an argument's kind of number: its node again - evaluating has no effects worth repeating only for these simple forms)
-      const NodeKind kk = m_.nodes[static_cast<uint64_t>(kid)].kind;
-      if (kk != NodeKind::Local && kk != NodeKind::Global && kk != NodeKind::Const) { already = false; break; }
-      if (!eval(kid, &a)) return false;
-      already = (num == kNumBool) ? a.num == kNumBool : a.num != kNumFloat;
+    if (n.type.cols != 1 || n.count < 1 || n.count > 16) [[unlikely]] return fail("a constructor the device cannot take");
+    Val args[16];
+    uint32_t total = 0;
+    Oper comps[16];
+    for (int32_t i = 0; i < n.count; ++i) {
+      Val a, c;
+      if (!eval(m_.kids[static_cast<uint64_t>(n.first + i)], &a) || !convert(a, num, &c)) return false;
+      if (c.kind || c.cols != 1) [[unlikely]] return fail("a constructor argument of another shape");
+      args[i] = c;
+      for (uint32_t r = 0; r < c.rows; ++r) {
+        if (total >= 16) [[unlikely]] return fail("too many components");
+        comps[total++] = component(c.c[0], r);
+      }
     }
-    if (already) {
-      *out = f;
+    const uint32_t rows = n.type.rows;
+    if (total == 1 && args[0].rows == 1) {   // one scalar fills every component: no instruction
+      out->rows = static_cast<uint8_t>(rows);
+      out->cols = 1;
+      out->is_int = false;
+      out->num = num;
+      out->c[0] = filled(args[0].c[0].file, args[0].c[0].idx, 1);
+      out->c[0].swz[0] = out->c[0].swz[1] = out->c[0].swz[2] = out->c[0].swz[3] = args[0].c[0].swz[0];
+      out->c[0].neg = args[0].c[0].neg;
+      return true;
+    }
+    if (n.count == 1 && args[0].cols == 1 && args[0].rows == rows) {
+      *out = args[0];
       out->num = num;
       return true;
     }
-    f.num = kNumFloat;
-    return convert(f, num, out);
+    if (!pieces_to_vec(comps, total, rows, out)) return false;
+    out->num = num;
+    return true;
   }
   Type t = n.type;
   if (t.base == Base::Void && t.array == 0) t.base = Base::Float;   // WGSL vec3(1.0, 2.0, 3.0): the element type is the arguments'
@@ -1875,6 +2052,11 @@ bool Gen::construct(const Node& n, Val* out) {
     Val& a = args[i];
     if (!eval(m_.kids[static_cast<uint64_t>(n.first + i)], &a) || !to_float(a)) return false;
     if (a.kind) [[unlikely]] return fail("a structure in a constructor");
+    if (a.num == kNumInt || a.num == kNumUint) {      // (a float constructor converts its integer arguments: vec4(i))
+      Val f;
+      if (!convert(a, kNumFloat, &f)) return false;
+      a = f;
+    }
     for (uint32_t c = 0; c < a.cols; ++c)
       for (uint32_t r = 0; r < a.rows; ++r) {
         if (total >= 16) [[unlikely]] return fail("too many components");
@@ -2015,6 +2197,20 @@ bool Gen::builtin(const Node& n, Val* out) {
   uint32_t argc;
   if (!call_args(n, a, 3, &argc)) return false;
   const BuiltinFn fn = static_cast<BuiltinFn>(n.ival);
+  // (the built-ins with integer overloads keep their raw integer arguments; the float-only ones take integer arguments as their float values)
+  const bool integer_fn = fn == BuiltinFn::Abs || fn == BuiltinFn::Sign || fn == BuiltinFn::Min || fn == BuiltinFn::Max || fn == BuiltinFn::Clamp ||
+                          fn == BuiltinFn::LessThan || fn == BuiltinFn::LessThanEqual || fn == BuiltinFn::GreaterThan || fn == BuiltinFn::GreaterThanEqual ||
+                          fn == BuiltinFn::Equal || fn == BuiltinFn::NotEqual || fn == BuiltinFn::Select;
+  const auto args_float = [&]() -> bool {
+    for (uint32_t i = 0; i < argc; ++i)
+      if (a[i].num == kNumInt || a[i].num == kNumUint) {
+        Val f;
+        if (!convert(a[i], kNumFloat, &f)) return false;
+        a[i] = f;
+      }
+    return true;
+  };
+  if (!integer_fn && !args_float()) return false;
   auto need = [&](uint32_t k) { return argc == k || fail("a built-in called with other arguments"); };
   // one-argument component-wise instructions read a single source
   auto simple1 = [&](const char* opc) {
@@ -2025,11 +2221,35 @@ bool Gen::builtin(const Node& n, Val* out) {
   };
   Oper k;
   switch (fn) {
-    case BuiltinFn::Abs: return simple1("ABS") && ((out->num = a[0].num), true);
+    case BuiltinFn::Abs:
+      if (!need(1)) return false;
+      if (a[0].num == kNumInt || a[0].num == kNumUint) return int_abs(a[0], out);
+      return simple1("ABS") && ((out->num = a[0].num), true);
     case BuiltinFn::Floor: return simple1("FLR");
     case BuiltinFn::Ceil: return simple1("CEIL");
     case BuiltinFn::Fract: return simple1("FRC");
-    case BuiltinFn::Sign: return simple1("SSG") && ((out->num = a[0].num), true);
+    case BuiltinFn::Sign: {
+      if (!need(1) || a[0].kind || a[0].cols != 1) return false;
+      if (a[0].num == kNumInt || a[0].num == kNumUint) {
+        const bool sgn = a[0].num == kNumInt;
+        Oper zero, one;
+        if (!int_scalar_imm(0, &zero) || !int_scalar_imm(1, &one)) return false;
+        Val zv, ov, nz, t;
+        zv.c[0] = zero;
+        ov.c[0] = one;
+        if (!elementwise("USNE", a[0], zv, &nz) || !elementwise("AND", nz, ov, &t)) return false;
+        if (!sgn) {
+          *out = t;
+          out->num = kNumUint;
+          return true;
+        }
+        Val neg;
+        if (!elementwise("ISLT", a[0], zv, &neg) || !elementwise("OR", t, neg, out)) return false;
+        out->num = kNumInt;
+        return true;
+      }
+      return simple1("SSG") && ((out->num = a[0].num), true);
+    }
     case BuiltinFn::Trunc: return simple1("TRUNC");
     case BuiltinFn::Round: case BuiltinFn::RoundEven: return simple1("ROUND");
     case BuiltinFn::Sqrt: return need(1) && per_component("SQRT", a[0], nullptr, out);
@@ -2053,8 +2273,29 @@ bool Gen::builtin(const Node& n, Val* out) {
       kv.c[0] = k;
       return elementwise("MUL", a[0], kv, out);
     }
-    case BuiltinFn::Min: return need(2) && elementwise("MIN", a[0], a[1], out) && ((out->num = a[0].num), true);
-    case BuiltinFn::Max: return need(2) && elementwise("MAX", a[0], a[1], out) && ((out->num = a[0].num), true);
+    case BuiltinFn::Min: case BuiltinFn::Max: {
+      if (!need(2)) return false;
+      const bool all_int = (a[0].num == kNumInt || a[0].num == kNumUint) && (a[1].num == kNumInt || a[1].num == kNumUint);
+      if (!all_int) {
+        Val x = a[0], y = a[1];
+        if (x.num == kNumInt || x.num == kNumUint || y.num == kNumInt || y.num == kNumUint) {
+          Val f;
+          if (x.num == kNumInt || x.num == kNumUint) {
+            if (!convert(x, kNumFloat, &f)) return false;
+            x = f;
+          }
+          if (y.num == kNumInt || y.num == kNumUint) {
+            if (!convert(y, kNumFloat, &f)) return false;
+            y = f;
+          }
+        }
+        return elementwise(fn == BuiltinFn::Min ? "MIN" : "MAX", x, y, out);
+      }
+      const bool uns = a[0].num == kNumUint || a[1].num == kNumUint;
+      if (!elementwise(fn == BuiltinFn::Min ? (uns ? "UMIN" : "IMIN") : (uns ? "UMAX" : "IMAX"), a[0], a[1], out)) return false;
+      out->num = uns ? kNumUint : kNumInt;
+      return true;
+    }
     case BuiltinFn::Step: return need(2) && elementwise("SGE", a[1], a[0], out);   // step(edge, x) = x >= edge
     case BuiltinFn::Mod: {   // x - y * floor(x / y)
       Val q, f, m;
@@ -2065,7 +2306,30 @@ bool Gen::builtin(const Node& n, Val* out) {
     }
     case BuiltinFn::Clamp: {
       Val t;
-      return need(3) && elementwise("MAX", a[0], a[1], &t) && elementwise("MIN", t, a[2], out) && ((out->num = a[0].num), true);
+      if (!need(3)) return false;
+      const bool all_int = (a[0].num == kNumInt || a[0].num == kNumUint) && (a[1].num == kNumInt || a[1].num == kNumUint) &&
+                           (a[2].num == kNumInt || a[2].num == kNumUint);
+      if (!all_int) {
+        Val x = a[0], lo = a[1], hi = a[2];
+        Val f;
+        if (x.num == kNumInt || x.num == kNumUint) {
+          if (!convert(x, kNumFloat, &f)) return false;
+          x = f;
+        }
+        if (lo.num == kNumInt || lo.num == kNumUint) {
+          if (!convert(lo, kNumFloat, &f)) return false;
+          lo = f;
+        }
+        if (hi.num == kNumInt || hi.num == kNumUint) {
+          if (!convert(hi, kNumFloat, &f)) return false;
+          hi = f;
+        }
+        return elementwise("MAX", x, lo, &t) && elementwise("MIN", t, hi, out);
+      }
+      const bool uns = a[0].num == kNumUint || a[1].num == kNumUint || a[2].num == kNumUint;
+      if (!elementwise(uns ? "UMAX" : "IMAX", a[0], a[1], &t) || !elementwise(uns ? "UMIN" : "IMIN", t, a[2], out)) return false;
+      out->num = uns ? kNumUint : kNumInt;
+      return true;
     }
     case BuiltinFn::Mix: {   // mix(x, y, a) = x * (1 - a) + y * a, which is LRP(a, y, x)
       if (!need(3) || a[0].cols != 1 || a[1].cols != 1 || a[0].rows != a[1].rows) [[unlikely]] return fail("mix of other shapes");
@@ -2107,11 +2371,29 @@ bool Gen::builtin(const Node& n, Val* out) {
     }
     case BuiltinFn::Select: {   // select(f, t, cond)
       if (!need(3) || a[2].rows != 1 || a[2].cols != 1 || a[0].cols != a[1].cols || a[0].rows != a[1].rows) [[unlikely]] return fail("select of other shapes");
-      if (!new_val(a[0].rows, a[0].cols, out)) return false;
-      Oper nc = component(a[2].c[0], 0);
+      Val c = a[2];
+      if (c.num != kNumBool) {
+        Val b;
+        if (!convert(c, kNumBool, &b)) return false;
+        c = b;
+      }
+      Val x = a[0], y = a[1];
+      if ((x.num == kNumFloat) != (y.num == kNumFloat)) {
+        Val f;
+        if (x.num == kNumInt || x.num == kNumUint) {
+          if (!convert(x, kNumFloat, &f)) return false;
+          x = f;
+        }
+        if (y.num == kNumInt || y.num == kNumUint) {
+          if (!convert(y, kNumFloat, &f)) return false;
+          y = f;
+        }
+      }
+      if (!new_val(x.rows, x.cols, out)) return false;
+      Oper nc = component(c.c[0], 0);
       nc.neg = !nc.neg;
-      for (uint32_t c = 0; c < a[0].cols; ++c) inst_rows("CMP", out->c[c].idx, a[0].rows, &nc, &a[1].c[c], &a[0].c[c]);
-      out->num = a[0].num;
+      for (uint32_t col = 0; col < x.cols; ++col) inst_rows("CMP", out->c[col].idx, x.rows, &nc, &y.c[col], &x.c[col]);
+      out->num = x.num;
       return true;
     }
     case BuiltinFn::Dot: return need(2) && dot(a[0], a[1], out);
@@ -2333,14 +2615,42 @@ bool Gen::builtin(const Node& n, Val* out) {
     }
     case BuiltinFn::LessThan: case BuiltinFn::LessThanEqual: case BuiltinFn::GreaterThan: case BuiltinFn::GreaterThanEqual: case BuiltinFn::Equal: case BuiltinFn::NotEqual: {
       if (!need(2) || a[0].cols != 1 || a[1].cols != 1 || a[0].rows != a[1].rows) [[unlikely]] return fail("a comparison of other shapes");
+      const bool all_int = (a[0].num == kNumInt || a[0].num == kNumUint) && (a[1].num == kNumInt || a[1].num == kNumUint);
+      if (all_int) {
+        const bool sgn = a[0].num == kNumInt && a[1].num == kNumInt;
+        const char* opc = "USEQ";
+        const Val* x = &a[0];
+        const Val* y = &a[1];
+        switch (fn) {
+          case BuiltinFn::LessThan: opc = sgn ? "ISLT" : "USLT"; break;
+          case BuiltinFn::LessThanEqual: x = &a[1]; y = &a[0]; opc = sgn ? "ISGE" : "USGE"; break;
+          case BuiltinFn::GreaterThan: x = &a[1]; y = &a[0]; opc = sgn ? "ISLT" : "USLT"; break;
+          case BuiltinFn::GreaterThanEqual: opc = sgn ? "ISGE" : "USGE"; break;
+          case BuiltinFn::Equal: opc = "USEQ"; break;
+          default: opc = "USNE"; break;
+        }
+        return int_compare(opc, *x, *y, out);
+      }
+      Val x = a[0], y = a[1];
+      if (x.num == kNumInt || x.num == kNumUint || y.num == kNumInt || y.num == kNumUint) {
+        Val f;
+        if (x.num == kNumInt || x.num == kNumUint) {
+          if (!convert(x, kNumFloat, &f)) return false;
+          x = f;
+        }
+        if (y.num == kNumInt || y.num == kNumUint) {
+          if (!convert(y, kNumFloat, &f)) return false;
+          y = f;
+        }
+      }
       bool ok;
       switch (fn) {
-        case BuiltinFn::LessThan: ok = elementwise("SLT", a[0], a[1], out); break;
-        case BuiltinFn::LessThanEqual: ok = elementwise("SGE", a[1], a[0], out); break;
-        case BuiltinFn::GreaterThan: ok = elementwise("SLT", a[1], a[0], out); break;
-        case BuiltinFn::GreaterThanEqual: ok = elementwise("SGE", a[0], a[1], out); break;
-        case BuiltinFn::Equal: ok = elementwise("SEQ", a[0], a[1], out); break;
-        default: ok = elementwise("SNE", a[0], a[1], out); break;
+        case BuiltinFn::LessThan: ok = elementwise("SLT", x, y, out); break;
+        case BuiltinFn::LessThanEqual: ok = elementwise("SGE", y, x, out); break;
+        case BuiltinFn::GreaterThan: ok = elementwise("SLT", y, x, out); break;
+        case BuiltinFn::GreaterThanEqual: ok = elementwise("SGE", x, y, out); break;
+        case BuiltinFn::Equal: ok = elementwise("SEQ", x, y, out); break;
+        default: ok = elementwise("SNE", x, y, out); break;
       }
       if (ok) out->num = kNumBool;
       return ok;
@@ -2359,11 +2669,18 @@ bool Gen::builtin(const Node& n, Val* out) {
       return true;
     }
     case BuiltinFn::Not: {
+      if (!need(1)) return false;
+      Val x = a[0];
+      if (x.num != kNumBool) {
+        Val b;
+        if (!convert(x, kNumBool, &b)) return false;
+        x = b;
+      }
       Oper zero;
-      if (!need(1) || !scalar_imm(0.0f, &zero)) return false;
+      if (!scalar_imm(0.0f, &zero)) return false;
       Val zv;
       zv.c[0] = zero;
-      if (!elementwise("SEQ", a[0], zv, out)) return false;
+      if (!elementwise("SEQ", x, zv, out)) return false;
       out->num = kNumBool;
       return true;
     }
@@ -2464,7 +2781,7 @@ bool Gen::eval(int32_t id, Val* out) {
       if (!eval(n.a, &a)) return false;
       if (a.is_int && (n.op == Op::Neg || n.op == Op::Plus)) {      // (a constant stays one)
         *out = a;
-        if (n.op == Op::Neg) out->ival = -a.ival;
+        if (n.op == Op::Neg) out->ival = static_cast<int32_t>(0u - static_cast<uint32_t>(a.ival));
         return true;
       }
       if (!to_float(a)) return false;
@@ -2474,27 +2791,31 @@ bool Gen::eval(int32_t id, Val* out) {
         return true;
       }
       if (n.op == Op::Neg) {
+        if (a.num == kNumInt || a.num == kNumUint) return int_neg(a, out);
+        if (a.num != kNumFloat) [[unlikely]] return fail("an operator the device cannot take");
         *out = a;
         for (uint32_t c = 0; c < a.cols; ++c) out->c[c].neg = !a.c[c].neg;
         return true;
       }
-      if (n.op == Op::BitNot) {      // ~x of a signed integer: -x - 1 (of an unsigned one the result is above what a float holds exactly)
-        if (a.num != kNumInt || a.cols != 1) [[unlikely]] return fail("bitwise integer operators");
-        Oper one;
-        Val ov, neg = a;
-        if (!scalar_imm(1.0f, &one)) return false;
-        ov.c[0] = one;
-        neg.c[0].neg = !neg.c[0].neg;
-        if (!elementwise("SUB", neg, ov, out)) return false;
-        out->num = kNumInt;
+      if (n.op == Op::BitNot) {
+        if ((a.num != kNumInt && a.num != kNumUint) || a.cols != 1) [[unlikely]] return fail("bitwise integer operators");
+        if (!new_val(a.rows, 1, out)) return false;
+        for (uint32_t c = 0; c < a.cols; ++c) inst_rows("NOT", out->c[c].idx, a.rows, &a.c[c]);
+        out->num = a.num;
         return true;
       }
       if (n.op == Op::Not) {
+        Val x = a;
+        if (x.num != kNumBool) {
+          Val b;
+          if (!convert(x, kNumBool, &b)) return false;
+          x = b;
+        }
         Oper zero;
         if (!scalar_imm(0.0f, &zero)) return false;
         Val z;
         z.c[0] = zero;
-        if (!elementwise("SEQ", a, z, out)) return false;
+        if (!elementwise("SEQ", x, z, out)) return false;
         out->num = kNumBool;
         return true;
       }
@@ -2509,6 +2830,11 @@ bool Gen::eval(int32_t id, Val* out) {
       if (n.op != Op::LogXor && has_effects(n.b)) {      // a && ++x: the right side runs only when the left one does not decide - IF a (ELSE) ... ENDIF
         if (!eval(n.a, &a) || !to_float(a)) return false;
         if (a.rows != 1 || a.cols != 1 || a.kind) [[unlikely]] return fail("a logical operator on vectors");
+        if (a.num != kNumBool) {
+          Val c;
+          if (!convert(a, kNumBool, &c)) return false;
+          a = c;
+        }
         Val res;
         if (!new_val(1, 1, &res)) return false;
         res.num = kNumBool;
@@ -2523,6 +2849,11 @@ bool Gen::eval(int32_t id, Val* out) {
         }
         if (!eval(n.b, &b) || !to_float(b)) return false;
         if (b.rows != 1 || b.cols != 1 || b.kind) [[unlikely]] return fail("a logical operator on vectors");
+        if (b.num != kNumBool) {
+          Val c;
+          if (!convert(b, kNumBool, &c)) return false;
+          b = c;
+        }
         inst_rows("MOV", res.c[0].idx, 1, &b.c[0]);
         begin_inst("ENDIF");
         end_inst();
@@ -2531,6 +2862,16 @@ bool Gen::eval(int32_t id, Val* out) {
       }
       if (!eval(n.a, &a) || !eval(n.b, &b) || !to_float(a) || !to_float(b)) return false;
       if (a.rows != 1 || a.cols != 1 || b.rows != 1 || b.cols != 1 || a.kind || b.kind) [[unlikely]] return fail("a logical operator on vectors");
+      if (a.num != kNumBool) {
+        Val c;
+        if (!convert(a, kNumBool, &c)) return false;
+        a = c;
+      }
+      if (b.num != kNumBool) {
+        Val c;
+        if (!convert(b, kNumBool, &c)) return false;
+        b = c;
+      }
       if (!elementwise(n.op == Op::LogAnd ? "MUL" : (n.op == Op::LogOr ? "MAX" : "SNE"), a, b, out)) return false;
       out->num = kNumBool;
       return true;
@@ -2583,6 +2924,11 @@ bool Gen::eval(int32_t id, Val* out) {
       if (has_effects(n.b) || has_effects(n.c)) {      // only the side taken runs (a call, an assignment): IF c ... ELSE ... ENDIF
         if (!eval(n.a, &c) || !to_float(c)) return false;
         if (c.kind || c.cols != 1 || c.rows != 1) [[unlikely]] return fail("a condition that is not a scalar");
+        if (c.num != kNumBool) {
+          Val b;
+          if (!convert(c, kNumBool, &b)) return false;
+          c = b;
+        }
         const bool value = !void_call(n.b);      // (b ? f() : g() of functions without a value: a statement)
         Val res;
         begin_inst("IF");
@@ -2600,6 +2946,11 @@ bool Gen::eval(int32_t id, Val* out) {
         if (!eval(n.c, &y) || !to_float(y)) return false;
         if (value) {
           if (y.kind || y.cols != x.cols || y.rows != x.rows) [[unlikely]] return fail("a conditional of other shapes");
+          if (y.num != x.num) {
+            Val v;
+            if (!convert(y, x.num, &v)) return false;
+            y = v;
+          }
           for (uint32_t k = 0; k < y.cols; ++k) inst_rows("MOV", res.c[k].idx, y.rows, &y.c[k]);
         }
         begin_inst("ENDIF");
@@ -2610,12 +2961,31 @@ bool Gen::eval(int32_t id, Val* out) {
       if (!eval(n.a, &c) || !eval(n.b, &x) || !eval(n.c, &y)) return false;
       if (!to_float(c) || !to_float(x) || !to_float(y)) return false;
       if (c.rows != 1 || c.cols != 1 || c.kind || x.kind || y.kind || x.cols != y.cols || x.rows != y.rows) [[unlikely]] return fail("a conditional of other shapes");
+      if (c.num != kNumBool) {
+        Val b;
+        if (!convert(c, kNumBool, &b)) return false;
+        c = b;
+      }
+      const uint8_t rnum = x.num == y.num ? x.num : (x.num == kNumFloat || y.num == kNumFloat ? static_cast<uint8_t>(kNumFloat) : (x.num == kNumUint || y.num == kNumUint ? static_cast<uint8_t>(kNumUint) : x.num));
+      if (rnum == kNumFloat) {
+        Val f;
+        if (x.num == kNumInt || x.num == kNumUint) {
+          if (!convert(x, kNumFloat, &f)) return false;
+          x = f;
+        }
+        if (y.num == kNumInt || y.num == kNumUint) {
+          if (!convert(y, kNumFloat, &f)) return false;
+          y = f;
+        }
+      } else if (x.num != y.num) {
+        y.num = x.num;
+      }
       if (!new_val(x.rows, x.cols, out)) return false;
       // CMP(-c, x, y): x where c is 1 (-c < 0), y where it is 0 - without arithmetic on the side not taken (an infinity there stays out)
       Oper nc = component(c.c[0], 0);
       nc.neg = !nc.neg;
       for (uint32_t col = 0; col < x.cols; ++col) inst_rows("CMP", out->c[col].idx, x.rows, &nc, &x.c[col], &y.c[col]);
-      out->num = x.num;
+      out->num = rnum;
       return true;
     }
     case NodeKind::Comma: {
@@ -2695,21 +3065,7 @@ bool Gen::eval(int32_t id, Val* out) {
             for (uint32_t c = 0; c < g.type.cols; ++c) out->c[c] = filled('C', static_cast<uint16_t>(row + static_cast<uint32_t>(k) * g.type.cols + c), g.type.rows);
             return true;
           }
-          Val ci, scaled;
-          if (!clamp_index(iv, g.type.array, &ci)) return false;
-          scaled = ci;
-          if (g.type.cols > 1) {
-            Oper m;
-            Val mv;
-            if (!scalar_imm(static_cast<float>(g.type.cols), &m)) return false;
-            mv.c[0] = m;
-            if (!elementwise("MUL", ci, mv, &scaled)) return false;
-          }
-          uses_addr = true;
-          begin_inst("ARL");
-          body.append(" ADDR[0].x, ");
-          put_oper(component(scaled.c[0], 0));
-          end_inst();
+          if (!array_address(iv, g.type.array, g.type.cols)) return false;
           for (uint32_t c = 0; c < g.type.cols; ++c) {
             uint16_t t;
             if (!new_temp(&t)) return false;
@@ -2961,55 +3317,76 @@ bool Gen::tex_call(const Node& n, Val* out) {
   }
   if (index + 1 > samplers_used) samplers_used = index + 1;      // (the stage declares SAMP[0 .. samplers_used - 1])
   const TgsiSampler ts = p.samplers[index];
-  if (size_query) {      // ivec2(w, h) (int for 1D), from the size row: exact float-encoded integers
-    *out = Val();
-    out->rows = dim == kDim1D ? 1 : 2;
+  if (size_query) {      // ivec2(w, h) (int for 1D), from the size row (the device's floats, as raw integer bits)
+    const uint32_t rows = dim == kDim1D ? 1 : 2;
+    if (!new_val(rows, 1, out)) return false;
     out->num = kNumInt;
-    out->c[0] = filled('C', static_cast<uint16_t>(ts.params + 1), out->rows);
+    const Oper src = filled('C', static_cast<uint16_t>(ts.params + 1), rows);
+    inst_rows("F2I", out->c[0].idx, rows, &src);
     return true;
   }
   if (fetch) {
     // TXF: the texel at integer coordinates (x; y but in 1D; the layer or slice third) of a level - w - of the texture; a multisampled texture's w is its sample, of
     // the one sample a texel the GL keeps (GL_MAX_COLOR_TEXTURE_SAMPLES): level 0 of the device's texture. Out of the image the device gives zero, as the CPU does.
     Val coord, lv;
-    if (!eval(coord_id, &coord) || !to_float(coord) || coord.kind || coord.cols != 1) [[unlikely]] return fail("a texture coordinate the device cannot take");
+    if (!eval(coord_id, &coord)) [[unlikely]] return fail("a texture coordinate the device cannot take");
+    if (coord.is_int) {
+      if (!to_float(coord)) return false;
+    }
+    if (coord.kind || coord.cols != 1) [[unlikely]] return fail("a texture coordinate the device cannot take");
     const uint32_t want = dim == kDim1D ? 1u : (volume ? 3u : 2u);
     if (coord.rows != want) [[unlikely]] return fail("a texture coordinate the device cannot take");
-    const int32_t lod_id = static_cast<uint64_t>(n.first) + 4 < m_.kids.count() ? m_.kids[static_cast<uint64_t>(n.first) + 4] : -1;
-    Oper level;
-    if (multisampled || lod_id < 0) {
-      if (!scalar_imm(0.0f, &level)) return false;
-    } else {
-      if (!eval(lod_id, &lv) || !to_float(lv) || lv.kind || lv.cols != 1) [[unlikely]] return fail("a texture level the device cannot take");
-      level = component(lv.c[0], 0);
+    Val icoord = coord;
+    if (icoord.num != kNumInt && icoord.num != kNumUint) {
+      Val ic;
+      if (!convert(icoord, kNumInt, &ic)) return false;
+      icoord = ic;
     }
-    uint16_t at, ati;
+    const int32_t lod_id = static_cast<uint64_t>(n.first) + 4 < m_.kids.count() ? m_.kids[static_cast<uint64_t>(n.first) + 4] : -1;
+    Val level;
+    if (multisampled || lod_id < 0) {
+      Oper z;
+      if (!int_scalar_imm(0, &z)) return false;
+      level.c[0] = z;
+    } else {
+      Val l;
+      if (!eval(lod_id, &l) || l.kind || l.cols != 1 || l.rows != 1) [[unlikely]] return fail("a texture level the device cannot take");
+      if (l.is_int) {
+        if (!to_float(l)) return false;
+      }
+      if (l.num != kNumInt && l.num != kNumUint) {
+        Val il;
+        if (!convert(l, kNumInt, &il)) return false;
+        l = il;
+      }
+      level = l;
+    }
+    uint16_t at;
     Oper zero;
-    if (!new_temp(&at) || !new_temp(&ati) || !scalar_imm(0.0f, &zero)) return false;
-    const Oper cx = component(coord.c[0], 0);
+    if (!new_temp(&at) || !int_scalar_imm(0, &zero)) return false;
+    const Oper cx = component(icoord.c[0], 0);
     inst("MOV", at, "x", &cx);
     if (dim == kDim1D) {
       inst("MOV", at, "y", &zero);
     } else {
-      const Oper cy = component(coord.c[0], 1);
+      const Oper cy = component(icoord.c[0], 1);
       inst("MOV", at, "y", &cy);
     }
     if (volume) {
-      const Oper cz = component(coord.c[0], 2);
+      const Oper cz = component(icoord.c[0], 2);
       inst("MOV", at, "z", &cz);
     } else {
       inst("MOV", at, "z", &zero);
     }
-    inst("MOV", at, "w", &level);
-    const Oper ato = filled('T', at, 4);
-    inst("F2I", ati, "xyzw", &ato);
+    const Oper level_op = component(level.c[0], 0);
+    inst("MOV", at, "w", &level_op);
     if (!new_val(4, 1, out)) return false;
     out->num = num_of(texel);
     begin_inst("TXF");
     body.append(" TEMP[");
     body.append_uint(out->c[0].idx);
     body.append("].xyzw, ");
-    put_oper(filled('T', ati, 4));
+    put_oper(filled('T', at, 4));
     body.append(", SAMP[");
     body.append_uint(index);
     body.append("], ");
@@ -3020,6 +3397,11 @@ bool Gen::tex_call(const Node& n, Val* out) {
   Val coord;
   if (!eval(coord_id, &coord) || !to_float(coord)) return false;
   if (coord.kind || coord.cols != 1) [[unlikely]] return fail("a texture coordinate the device cannot take");
+  if (coord.num == kNumInt || coord.num == kNumUint) {
+    Val f;
+    if (!convert(coord, kNumFloat, &f)) return false;
+    coord = f;
+  }
   // what the coordinate holds: s (and t but in 1D), the reference of a comparison in its third component, a projective lookup's q last
   const uint32_t nc = coord.rows;
   const uint32_t plain_count = volume ? 3u : (dim == kDim1D ? 1u : 2u);
@@ -3073,6 +3455,11 @@ bool Gen::tex_call(const Node& n, Val* out) {
   if (explicit_lod || bias) {
     Val lv;
     if (!eval(lod_id, &lv) || !to_float(lv) || lv.kind || lv.cols != 1) [[unlikely]] return fail("a texture level the device cannot take");
+    if (lv.num == kNumInt || lv.num == kNumUint) {
+      Val f;
+      if (!convert(lv, kNumFloat, &f)) return false;
+      lv = f;
+    }
     level = component(lv.c[0], 0);
   } else if (!fs_ && !scalar_imm(0.0f, &level)) {
     return false;
@@ -3208,11 +3595,31 @@ bool Gen::index_of(int32_t id, bool* constant, int32_t* k, Val* dynamic) {
   return true;
 }
 
-// An index kept inside an array of `count` (the CPU interpreter clamps them too).
+// A dynamic index as a float (for the paths that compare it with float element numbers): an integer index converted by I2F/U2F.
+bool Gen::index_float(Val& v) {
+  if (v.num == kNumFloat || v.num == kNumBool) return true;
+  Val f;
+  if (!convert(v, kNumFloat, &f)) return false;
+  v = f;
+  return true;
+}
+
+// An index kept inside an array of `count` (the CPU interpreter clamps them too). Raw integer indexes stay raw on the integer bits.
 bool Gen::clamp_index(const Val& idx, uint32_t count, Val* out) {
+  const bool raw = idx.num == kNumInt || idx.num == kNumUint;
   Oper zero, last;
-  if (!scalar_imm(0.0f, &zero) || !scalar_imm(static_cast<float>(count - 1), &last)) return false;
   Val zv, lv, t;
+  if (raw) {
+    if (!int_scalar_imm(0, &zero) || !int_scalar_imm(count - 1, &last)) return false;
+    zv.c[0] = zero;
+    lv.c[0] = last;
+    zv.num = lv.num = idx.num;
+    const bool uns = idx.num == kNumUint;
+    if (!elementwise(uns ? "UMAX" : "IMAX", idx, zv, &t) || !elementwise(uns ? "UMIN" : "IMIN", t, lv, out)) return false;
+    out->num = idx.num;
+    return true;
+  }
+  if (!scalar_imm(0.0f, &zero) || !scalar_imm(static_cast<float>(count - 1), &last)) return false;
   zv.c[0] = zero;
   lv.c[0] = last;
   return elementwise("MAX", idx, zv, &t) && elementwise("MIN", t, lv, out);
@@ -3267,12 +3674,14 @@ bool Gen::equal_whole(const Val& a, const Val& b, Val* out) {
 bool Gen::select_whole(const Type& t, const Val& idx, ArrayView<const Val> items, Val* out) {
   const uint32_t count = static_cast<uint32_t>(items.size());
   if (count == 0) [[unlikely]] return fail("an empty array");
+  Val fi = idx;
+  if (!index_float(fi)) return false;
   Var copy;
   LV cl;
   Val ci;
   if (!make_var(t, &copy)) return false;
   lv_of(copy, &cl);
-  if (!store(cl, items[0]) || !clamp_index(idx, count, &ci)) return false;
+  if (!store(cl, items[0]) || !clamp_index(fi, count, &ci)) return false;
   for (uint32_t e = 1; e < count; ++e) {
     Oper kv;
     uint16_t tt;
@@ -3289,8 +3698,10 @@ bool Gen::select_whole(const Type& t, const Val& idx, ArrayView<const Val> items
 bool Gen::select(const Val& idx, ArrayView<const Val> items, Val* out) {
   const uint32_t count = static_cast<uint32_t>(items.size());
   if (count == 0) [[unlikely]] return fail("an empty array");
+  Val fi = idx;
+  if (!index_float(fi)) return false;
   Val ci;
-  if (!clamp_index(idx, count, &ci)) return false;
+  if (!clamp_index(fi, count, &ci)) return false;
   const Val& first = items[0];
   if (!new_val(first.rows, first.cols, out)) return false;
   out->num = first.num;
@@ -3416,6 +3827,7 @@ bool Gen::places(int32_t id, List<Place>* out) {
     int32_t k;
     Val iv;
     if (!index_of(nd.b, &constant, &k, &iv)) return false;
+    if (!constant && !index_float(iv)) return false;
     for (const Place& bp : base) {
       const uint32_t count = bp.l.count ? bp.l.count : (bp.l.cols > 1 ? bp.l.cols : bp.l.n);
       LV el;
@@ -3595,8 +4007,10 @@ bool Gen::store_by_index(const LV& base, const Val& index, const Val& v_in) {
   }
   const Val& v = v_in;
   if (count < 1 || count > kMaxArray) [[unlikely]] return fail("an index the device cannot take");
+  Val fi = index;
+  if (!index_float(fi)) return false;
   Val ci;
-  if (!clamp_index(index, count, &ci)) return false;
+  if (!clamp_index(fi, count, &ci)) return false;
   for (uint32_t e = 0; e < count; ++e) {
     LV el;
     if (base.count) {
@@ -3779,12 +4193,14 @@ bool Gen::switch_stmt(const Node& n) {
   Val sel;
   if (!eval(n.a, &sel) || !to_float(sel)) return false;
   if (sel.kind || sel.cols != 1 || sel.rows != 1) [[unlikely]] return fail("a switch on a value that is not a scalar");
+  const bool int_sel = sel.num == kNumInt || sel.num == kNumUint;
   const bool fallthrough = (n.flags & 1) != 0;
   // which case matches (before the loop: a case value is a constant expression)
   uint16_t hit[64];
   uint16_t any;
-  Oper zero, one;
+  Oper zero, one, bool_one;
   if (n.count > 64 || !new_temp(&any) || !scalar_imm(0.0f, &zero) || !scalar_imm(1.0f, &one)) [[unlikely]] return fail("a switch the device cannot take");
+  if (int_sel && !int_scalar_imm(0x3F800000u, &bool_one)) return false;
   inst("MOV", any, "x", &zero);
   const Oper sx = component(sel.c[0], 0);
   for (int32_t i = 0; i < n.count; ++i) {
@@ -3796,7 +4212,20 @@ bool Gen::switch_stmt(const Node& n) {
       uint16_t t;
       if (!eval(m_.kids[static_cast<uint64_t>(cs.first + j)], &v) || !to_float(v) || !new_temp(&t)) return false;
       const Oper vx = component(v.c[0], 0);
-      inst("SEQ", t, "x", &sx, &vx);
+      if (int_sel) {
+        if (v.num != kNumInt && v.num != kNumUint) {
+          Val iv;
+          if (!convert(v, sel.num, &iv)) return false;
+          v = iv;
+        }
+        const Oper vv = component(v.c[0], 0);
+        const Oper tv = component(filled('T', t, 1), 0);
+        const Oper bo = component(bool_one, 0);
+        inst("USEQ", t, "x", &sx, &vv);
+        inst("AND", t, "x", &tv, &bo);
+      } else {
+        inst("SEQ", t, "x", &sx, &vx);
+      }
       const Oper tx = component(filled('T', t, 1), 0), hx = component(filled('T', hit[i], 1), 0), ax = component(filled('T', any, 1), 0);
       inst("MAX", hit[i], "x", &hx, &tx);
       inst("MAX", any, "x", &ax, &tx);
@@ -3907,6 +4336,11 @@ bool Gen::loop(const Node& n) {
     Val c;
     if (!eval(cond_id, &c) || !to_float(c)) return false;
     if (c.kind || c.cols != 1 || c.rows != 1) [[unlikely]] return fail("a condition that is not a scalar");
+    if (c.num != kNumBool) {
+      Val b;
+      if (!convert(c, kNumBool, &b)) return false;
+      c = b;
+    }
     uint16_t t;
     Oper zero;
     if (!new_temp(&t) || !scalar_imm(0.0f, &zero)) return false;
@@ -4078,6 +4512,11 @@ bool Gen::stmt(int32_t id, bool tail) {
       Val c;
       if (!eval(n.a, &c) || !to_float(c)) return false;
       if (c.kind || c.cols != 1 || c.rows != 1) [[unlikely]] return fail("a condition that is not a scalar");
+      if (c.num != kNumBool) {
+        Val b;
+        if (!convert(c, kNumBool, &b)) return false;
+        c = b;
+      }
       begin_inst("IF");
       body.push_back(' ');
       put_oper(component(c.c[0], 0));
@@ -4271,7 +4710,7 @@ bool Gen::run() {
     inst("MOV", fns_[0].flag, "x", &zero);
   }
   if (!vs_ && !fs_ && !stage_start()) return false;
-  if (vs_) {      // gl_InstanceID: the INSTANCEID system value, as a float in a temporary from the start (a read may be anywhere)
+  if (vs_) {      // gl_InstanceID: the INSTANCEID system value, as raw integer bits in a temporary from the start (a read may be anywhere)
     const int32_t ii = m_.find_builtin_global(kBvInstanceIndex);
     if (ii >= 0 && m_.globals[static_cast<uint64_t>(ii)]->referenced) {
       uint16_t t;
@@ -4279,7 +4718,7 @@ bool Gen::run() {
       if (!new_temp(&t)) return false;
       const uint32_t k = nsv++;
       sv_names[k] = "INSTANCEID";
-      begin_inst("I2F");
+      begin_inst("MOV");
       body.append(" TEMP[");
       body.append_uint(t);
       body.append("].x, SV[");
@@ -4566,12 +5005,12 @@ bool Gen::in2d(uint16_t temp, const char* mask, uint32_t vertex, uint32_t reg, c
   return true;
 }
 
-// A system value, SV[n] of `semantic`, into its variable (an integer one as its float value, as the translation keeps integers).
-bool Gen::system_value(const char* semantic, bool integer, uint32_t rows, const Var& v) {
+// A system value, SV[n] of `semantic`, into its variable (its integer bits as they are for an integer one).
+bool Gen::system_value(const char* semantic, bool, uint32_t rows, const Var& v) {
   if (nsv >= kMaxSystemValues || v.count || v.is_struct) [[unlikely]] return fail("a system value the device cannot take");
   const uint32_t k = nsv++;
   sv_names[k] = semantic;
-  begin_inst(integer ? "I2F" : "MOV");
+  begin_inst("MOV");
   body.append(" TEMP[");
   body.append_uint(v.temp[0]);
   body.append("].");
@@ -4687,7 +5126,7 @@ bool Gen::stage_start() {
     Var v;
     if (!global_var(static_cast<uint64_t>(pid), &v) || v.count || v.is_struct) [[unlikely]] return fail("gl_PrimitiveIDIn");
     primitive_in = static_cast<int32_t>(1 + (in_ ? in_->registers : 0));
-    begin_inst("I2F");
+    begin_inst("MOV");
     body.append(" TEMP[");
     body.append_uint(v.temp[0]);
     body.append("].x, IN[");
@@ -4700,7 +5139,7 @@ bool Gen::stage_start() {
   if (pv >= 0 && m_.globals[static_cast<uint64_t>(pv)]->referenced) {
     Var v;
     Oper k;
-    if (!global_var(static_cast<uint64_t>(pv), &v) || v.count || v.is_struct || !scalar_imm(static_cast<float>(nv), &k)) [[unlikely]] return fail("gl_PatchVerticesIn");
+    if (!global_var(static_cast<uint64_t>(pv), &v) || v.count || v.is_struct || !int_scalar_imm(nv, &k)) [[unlikely]] return fail("gl_PatchVerticesIn");
     inst("MOV", v.temp[0], "x", &k);
     stage_vars_[static_cast<uint64_t>(pv)].ready = true;
   }
@@ -4976,11 +5415,16 @@ bool Gen::control_end() {
     put_oper(to_channel(filled('T', temp, rows), chan));
     end_inst();
   };
+  Oper bool_one;
+  if (!int_scalar_imm(0x3F800000u, &bool_one)) return false;
   for (uint32_t cp = 0; cp < n; ++cp) {
     Oper k;
     uint16_t t;
-    if (!scalar_imm(static_cast<float>(cp), &k) || !new_temp(&t)) return false;
-    inst("SEQ", t, "x", &id, &k);
+    if (!int_scalar_imm(cp, &k) || !new_temp(&t)) return false;
+    const Oper tv = component(filled('T', t, 1), 0);
+    const Oper bo = component(bool_one, 0);
+    inst("USEQ", t, "x", &id, &k);
+    inst("AND", t, "x", &tv, &bo);
     if (!flag_test(t, true)) return false;
     if (pos_gi >= 0 && stage_vars_[static_cast<uint64_t>(pos_gi)].own.valid) out2d(cp, 0, 4, stage_vars_[static_cast<uint64_t>(pos_gi)].own.temp[0], 0);
     for (const IoLink& l : out_->links) {

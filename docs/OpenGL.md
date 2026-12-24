@@ -202,9 +202,8 @@ accumulation images are named allocations of the surface's accelerator target (`
 - The program's shaders become TGSI once (`translate_to_tgsi`, with the device's `AccelLimits`: virgl takes 256 constant rows, 16 attributes, 14 varyings and 16
   textures), including the generated fixed-function ones. The vertices are assembled on the CPU (the draw's modes, restart index and base vertex) and sent as one list.
 - What the translator takes: loops (`for`, `while`, `do`, with break and continue), `switch`, user functions (inlined at each call, in / out / inout parameters,
-  returns anywhere: a flag the statements after a return or continue are guarded by), integers and booleans (kept as float values, exact up to 2^24; integer
-  division truncates; shifts become multiplications; a shader with an integer constant beyond 2^24 is refused, and a draw whose integer uniforms or inputs go
-  beyond it is the CPU's, since neither would wrap or compare as GLSL says), `&&` and `||` whose right side has effects (an assignment, `++`, a call) run it only
+  returns anywhere: a flag the statements after a return or continue are guarded by), integers and booleans (integers as their raw 32-bit patterns in the registers,
+  with the integer instructions, so they wrap, compare, divide and shift over the full range; booleans as float 0.0 / 1.0), `&&` and `||` whose right side has effects (an assignment, `++`, a call) run it only
   under an IF on the left side, local arrays and uniform arrays indexed by variables (a chain of selects, and the address register),
   matrix and array varyings (a register per column), flat varyings (the last vertex, as virgl's rasterizer does; GL_FIRST_VERTEX_CONVENTION rotates the
   primitives), `gl_FragCoord`, `gl_FrontFacing`, `gl_FragData[0]`, discard, initialised globals, the trigonometric, hyperbolic, comparison and matrix built-ins
@@ -236,8 +235,7 @@ accumulation images are named allocations of the surface's accelerator target (`
   one, `IoLink::pack`, `spot_of`), written and read at their channels. Between the control and the evaluation stage the device has more room
   (`DeviceLimits::control_varyings`, 30 on a GL 4 virgl host). Structure varyings to the fragment shader take a register per column of each member.
 - Fragment derivatives are DDX and DDY; TGSI's DDY runs down the window (the upper-left origin, as virgl showed), so `dFdy` is its negation. `gl_FragDepth` is
-  the z of a POSITION output (on DXBC, `SV_Depth` in component x through `D3d9Program::writes_depth`; the software device clamps it to [0, 1] and runs the depth test after shading). `gl_VertexID` is an attribute the context fills with each vertex's number (`kTgsiVertexId`). Bitwise `&`, `|`, `^` go through the
-  device's integers (F2I / F2U and back; exact while the values stay below 2^24, as all the translation's integers), `~` of a signed integer is `-x - 1`. A
+  the z of a POSITION output (on DXBC, `SV_Depth` in component x through `D3d9Program::writes_depth`; the software device clamps it to [0, 1] and runs the depth test after shading). `gl_VertexID` is an attribute the context fills with each vertex's number (`kTgsiVertexId`, its bits). Bitwise `&`, `|`, `^` and `~` are the device's integer instructions on the raw bits. A
   uniform array the shader uses whole (passed to a function, compared, copied) is copied into a variable at the start; the item lists that index by a variable
   are on the heap, so arrays of up to 128 elements are taken.
 - Arrays of 32 plain values or more (not structures or samplers) are TGSI arrays: their temporaries are one range declared `DCL TEMP[a..b], ARRAY(n)`
@@ -315,10 +313,10 @@ accumulation images are named allocations of the surface's accelerator target (`
   and time queries (`GL_TIME_ELAPSED` and `GL_TIMESTAMP` through `glQueryCounter`: `AccelLimits::time_queries`, `IAccelerator::begin_time_query` / `end_query` /
   `query_result`; DxgAccelerator records a device `Timestamp` query at the start and end of an elapsed query and one at a counter, in nanoseconds, or GlContext
   uses the host clock when the device has no timestamp queries).
-  What it has not (primitive and time queries outside the cases above, integer values beyond 2^24, integer textures with filtering or swizzles ...) keeps the draw on the CPU.
+  What it has not (primitive and time queries outside the cases above, integer textures with filtering or swizzles ...) keeps the draw on the CPU.
 - Framebuffer objects draw on the device too (`GlAccel.cpp`). Every texture and renderbuffer image can have a copy on the device (`Image::hw`, an
   `AccelImage`: `IAccelerator::create_image` of RGBA8, sRGB RGBA8, RGBA32F or depth; signed-normalised and integer formats need
-  `AccelLimits::snorm_images` / `snorm_textures` and `integer_images` / `integer_textures`, with nearest filtering and values within 2^24), which draws render into (`draw_images`, up to 8 colour images, fragment
+  `AccelLimits::snorm_images` / `snorm_textures` and `integer_images` / `integer_textures`, with nearest filtering and the full 32-bit integer range), which draws render into (`draw_images`, up to 8 colour images, fragment
   output n to draw buffer n: the translator puts out `COLOR[n]` by the program's output locations, `TgsiStages::outputs`) and later draws sample - a texture a
   framebuffer object drew is read straight from the device. A copy is either the image's pixels at `Image::version()` (every write of the pixels changes the
   version; a copy that is behind is written up before a draw uses it) or *ahead*: the device drew into it since, and whatever on the CPU reads or writes the
@@ -463,7 +461,7 @@ The desktop's 3D Test can draw its cube through the kernel GL path (the command 
 - Clip distances (`gl_ClipDistance` with `GL_CLIP_DISTANCEi`, a compatibility shader's `gl_ClipVertex` against the user planes, or `gl_Position` when it writes neither) are
   tested per fragment, as interpolated varyings, like the fixed-function clip planes; a primitive is not cut geometrically.
 - The 3D hardware takes only part of GL (see "The 3D hardware"): the translator has no structure varyings between the extra stages, samplers in
-  structures, `~` of unsigned integers, shifts past 23 bits, texture kinds other than 1D / 2D / rectangle, vertex-shader textures, recursion, `continue`
+  structures, texture kinds other than 1D / 2D / rectangle, vertex-shader textures, recursion, `continue`
   inside a `switch` or 4 x 4 `inverse`; no mipmaps of 3D, cube or array textures there, no shadow lookups of them; for layouts the adapter's vertex fetch
   cannot express (integer-converted, BGRA, client arrays,
   quads/polygons, selection/feedback) vertices are still assembled on the CPU and kept; the picture is read

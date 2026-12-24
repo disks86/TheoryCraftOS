@@ -69,10 +69,6 @@ bool equation(uint32_t e, uint8_t* out) {
 inline float u2f(uint32_t u) { return __builtin_bit_cast(float, u); }
 inline uint32_t f2u(float f) { return __builtin_bit_cast(uint32_t, f); }
 
-// The device keeps integers as float values (TgsiTranslator.cpp): every integer of magnitude up to 2^24 is exact. A uniform or input beyond that would not compare or
-// wrap as GLSL says, so such a draw is the CPU's.
-constexpr uint32_t kExactInt = 1u << 24;
-inline bool exact_int(int32_t v) { return v >= -static_cast<int32_t>(kExactInt) && v <= static_cast<int32_t>(kExactInt); }
 constexpr uint32_t kMaxAccelVertices = 3u << 20;   // vertices of one draw the accelerated path assembles (more run on the CPU)
 
 // The device format of an image's pixels (the device's storage as its FormatInfo says). False: the device has no such image (or texture). `image` chooses
@@ -136,19 +132,6 @@ bool hw_accel_format(const FormatInfo& info, const AccelLimits& l, bool image, A
   }
 }
 
-// An integer image's texels as the device's float-valued shader model can hold them exactly (|v| <= 2^24).
-bool integer_texels_exact(const Image& im) {
-  if (im.info->store != Store::I32x4 && im.info->store != Store::U32x4) return true;
-  const uint64_t n = uint64_t{im.w} * im.h * im.d * 4;
-  const ConstByteView px = im.px.view();
-  if (px.size() != n * 4) return false;
-  const uint8_t* const p = px.data();
-  for (uint32_t i = 0; i < n; ++i) {
-    const uint32_t lane = uint32_t{p[i * 4]} | uint32_t{p[i * 4 + 1]} << 8 | uint32_t{p[i * 4 + 2]} << 16 | uint32_t{p[i * 4 + 3]} << 24;
-    if (im.info->store == Store::I32x4 ? !exact_int(static_cast<int32_t>(lane)) : lane > kExactInt) return false;
-  }
-  return true;
-}
 }  // namespace
 
 void GlContext::hw_forget_texture(uint32_t name) {
@@ -887,7 +870,6 @@ bool GlContext::hw_sampled_texture(Texture& t, uint8_t dim, bool mipmapped, uint
       const uint64_t slice_bytes = blocks != AccelBlocks::None ? compressed_size(*im.codec, im.w, im.h, 1) : uint64_t{im.w} * im.h * texel_bytes(im.info->store);
       const ConstByteView data = blocks != AccelBlocks::None ? im.blocks.view() : im.px.view();
       if (data.size() != slice_bytes * slices) return no("an incomplete texture");
-      if (blocks == AccelBlocks::None && !integer_texels_exact(im)) return no("an integer the device cannot hold exactly");
       for (uint32_t z = 0; z < slices; ++z)
         if (!acc->write_level(copy->handle, k, cube ? f : z, data.subview(z * slice_bytes, slice_bytes))) return no("the device refused a texture");
       seen = v;
@@ -1022,7 +1004,6 @@ bool GlContext::hw_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handl
   if (!ts.shadow && !depth_image) {
     // (its levels, or its blocks, as one device texture - unless a framebuffer object drew into its base level, whose device copy is then read as it is)
     // (texelFetch reads any level: all of them go to the device; a multisampled texture has one)
-    if (integer_image && !(im.hw && im.hw->ahead) && !integer_texels_exact(im)) return no("an integer the device cannot hold exactly");
     const bool all_levels = (mipmapped || ts.fetch) && !multisampled;
     if (!(im.hw && im.hw->ahead) && acc->limits().texture_levels && (all_levels || im.codec)) return hw_sampled_texture(*t, ts.dim, all_levels, handle, why);
     if (ts.fetch && !multisampled && !(im.hw && im.hw->ahead)) return no("a texel fetch on a device without levels of every texture");
@@ -2419,7 +2400,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       if (!attribs[k]) {
         if (t.attributes[k].slot != kTgsiVertexId) continue;      // (zeros)
         for (uint64_t e = 0; e < count_k; ++e) {
-          const uint32_t lanes[4] = {f2u(static_cast<float>(element(e))), 0, 0, 0};
+          const uint32_t lanes[4] = {element(e), 0, 0, 0};
           put(e, lanes);
         }
         continue;
@@ -2429,7 +2410,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       if (!at.enabled) {      // (the attribute's current value, for every element)
         uint32_t lanes[4];
         if (convert != kTgsiAsIs) {
-          for (int i = 0; i < 4; ++i) lanes[i] = f2u(static_cast<float>(at.cur_is_int ? at.cur_i[i] : static_cast<int32_t>(at.cur_f[i])));
+          for (int i = 0; i < 4; ++i) lanes[i] = at.cur_is_int ? static_cast<uint32_t>(at.cur_i[i]) : static_cast<uint32_t>(static_cast<int32_t>(at.cur_f[i]));
         } else {
           for (int i = 0; i < 4; ++i) lanes[i] = f2u(at.cur_is_int ? static_cast<float>(at.cur_i[i]) : at.cur_f[i]);
         }
@@ -2443,13 +2424,10 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       if (!b || at.offset + uint64_t{largest} * stride + esize > b->data.size()) return no("an attribute past its buffer");
       // (element `i` of the array: inside the buffer for every i up to `largest`, checked above)
       const uint8_t* const source = b->data.view().data() + at.offset;
-      if (convert != kTgsiAsIs) {      // an integer input: read as the CPU reads it (integers), sent as their float values
+      if (convert != kTgsiAsIs) {      // an integer input: read as the CPU reads it, sent as raw integer bits
         for (uint64_t e = 0; e < count_k; ++e) {
           uint32_t lanes[4];
           read_vertex_attrib_int(at, source + uint64_t{element(e)} * stride, lanes);
-          for (uint32_t l : lanes)
-            if (convert == kTgsiFromUint ? l > kExactInt : !exact_int(static_cast<int32_t>(l))) return no("an integer the device cannot hold exactly");
-          for (uint32_t& l : lanes) l = f2u(convert == kTgsiFromUint ? static_cast<float>(l) : static_cast<float>(static_cast<int32_t>(l)));
           put(e, lanes);
         }
         continue;
@@ -2545,19 +2523,8 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
         for (uint32_t i = 0; i < c.comps && i < 4; ++i) {
           if (c.slot + i >= shared.count()) continue;
           const uint32_t bits = shared[c.slot + i];
-          // (the device keeps integers and booleans as float values, exact up to 2^24: a larger integer draws on the CPU, which wraps as GLSL says)
-          switch (c.convert) {
-            case kTgsiFromInt:
-              if (!exact_int(static_cast<int32_t>(bits))) return no("an integer the device cannot hold exactly");
-              lanes[i] = f2u(static_cast<float>(static_cast<int32_t>(bits)));
-              break;
-            case kTgsiFromUint:
-              if (bits > kExactInt) return no("an integer the device cannot hold exactly");
-              lanes[i] = f2u(static_cast<float>(bits));
-              break;
-            case kTgsiFromBool: lanes[i] = f2u(bits ? 1.0f : 0.0f); break;
-            default: lanes[i] = bits; break;
-          }
+          // (integers as their raw bits; booleans as float 0.0 / 1.0)
+          lanes[i] = c.convert == kTgsiFromBool ? f2u(bits ? 1.0f : 0.0f) : bits;
           have[i] = true;
         }
       }

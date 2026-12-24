@@ -19,7 +19,7 @@
 // Turns a vertex and a fragment shader (GLSL ES 1.00/3.00 modules from Glsl.cpp), and the geometry and tessellation stages between them (desktop GLSL: see
 // translate_program_to_tgsi), into TGSI text for a 3D device that runs shaders itself (virgl).
 //
-// What is handled: float, integer and boolean scalars and vectors and float matrices (integers and booleans are kept as float values, exact below 2^24); arithmetic,
+// What is handled: float, integer and boolean scalars and vectors and float matrices (integers are raw 32-bit patterns in the registers; booleans are 0.0 / 1.0 as floats); arithmetic,
 // comparisons, `if`, `for` / `while` / `do` loops with break and continue, user functions (inlined at each call, with in / out / inout parameters and returns
 // anywhere), local arrays and uniform arrays indexed by constants or variables, discard, the common built-in functions; uniforms, attributes and (also flat)
 // varyings of those types, gl_FragCoord and gl_FrontFacing; and in a fragment shader texture2D()/texture() of a uniform sampler2D. Anything else (bitwise
@@ -68,7 +68,7 @@ struct TgsiLink {
   bool flat = false;       // not interpolated: the provoking (last) vertex's value
 };
 
-// How the values of a uniform or attribute become the floats the device's registers hold (integers and booleans are kept as float values on the device).
+// How the values of a uniform or attribute become the values the device's registers hold (integers as their raw bits; booleans as float 0.0 / 1.0).
 enum : uint8_t { kTgsiAsIs = 0, kTgsiFromInt = 1, kTgsiFromUint = 2, kTgsiFromBool = 3 };
 
 // Where a CONST row gets its values: `comps` floats from `slot` of the shared (uniform) region of a stage.
@@ -77,20 +77,20 @@ struct TgsiConstant {
   uint16_t row;
   uint8_t comps;
   uint32_t slot;
-  uint8_t convert = kTgsiAsIs;   // int, uint or bool bits made float values
+  uint8_t convert = kTgsiAsIs;   // int / uint raw bits, or bool bits made float 0.0 / 1.0
 };
 
 // Which vertex input a program attribute is: the private slot of the vertex shader's global (GLSL) or the shader location (WGSL), and its component count (the
 // input is always a vec4 on the device).
 // TgsiAttribute::slot of the input a program without attributes is given (the device draws with one at least): it reads nothing, and zeros are sent.
 constexpr uint32_t kTgsiNoAttribute = 0xFFFFFFFFu;
-// ... and of gl_VertexID: the draw's number of each vertex (the index with the base vertex, or first + i), as a float.
+// ... and of gl_VertexID: the draw's number of each vertex (the index with the base vertex, or first + i), as raw integer bits.
 constexpr uint32_t kTgsiVertexId = 0xFFFFFFFEu;
 
 struct TgsiAttribute {
   uint32_t slot;   // (the key)
   uint8_t comps;
-  uint8_t convert = kTgsiAsIs;   // an int / uint input: read as integers, sent as their float values
+  uint8_t convert = kTgsiAsIs;   // an int / uint input: read as integers, sent as raw bits
 };
 
 // What the fragment shader samples: SAMP[i] is samplers[i]. GLSL: a sampler1D / 2D / 2DRect uniform (or its shadow kind), and the texture unit it names is the value in `slot`

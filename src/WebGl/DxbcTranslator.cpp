@@ -100,7 +100,6 @@ class Converter {
     for (uint32_t& s : hull1dShadow_) s = kNoReg;
     for (uint32_t& s : patchSlot_) s = kNoReg;
     for (uint32_t& s : tessFactorSlot_) s = kNoReg;
-    for (uint8_t& r : outRet_) r = 5;
   }
 
   bool convert(ByteBuffer* out) {
@@ -270,8 +269,6 @@ class Converter {
             if (fragmentDepthReg_ != kNoReg && d.first == fragmentDepthReg_) return fail("two fragment outputs in one register");
             if (d.first >= limits_.colors || d.first >= 4) return fail("too many colour outputs");
             maxOut = d.first + 1 > maxOut ? d.first + 1 : maxOut;
-            const uint8_t ret = d.return_type == ReturnType::Uint ? 4 : d.return_type == ReturnType::Sint ? 3 : 5;
-            for (uint32_t reg = d.first; reg <= d.last && reg < 64; ++reg) outRet_[reg] = ret;
           } else if (d.semantic == Semantic::Position) {
             if (d.first != d.last || d.first >= 32) return fail("a fragment depth output the DXBC translator does not support");
             if (fragmentDepthReg_ != kNoReg) return fail("two fragment depth outputs");
@@ -1405,16 +1402,6 @@ class Converter {
     }
     uint8_t mask = d.mask ? d.mask : 0xF;
     if (fragment_ && d.file == File::Out && fragmentDepthReg_ != kNoReg && d.index.value == static_cast<int32_t>(fragmentDepthReg_)) mask = 1;
-    // A colour output the fragment shader declared as an integer: the value is numeric in a temporary, then converted to its integer bits in the output.
-    bool outConv = false;
-    uint32_t outReg = 0;
-    if (fragment_ && d.file == File::Out && dstOut && d.index.value >= 0 && d.index.value < 64 &&
-        !(fragmentDepthReg_ != kNoReg && d.index.value == static_cast<int32_t>(fragmentDepthReg_)) && outRet_[d.index.value] != 5) {
-      outConv = true;
-      outReg = static_cast<uint32_t>(d.index.value);
-      dstOut = false;
-      dstTemp = scr();
-    }
     ConvertCtx ctx;
     ctx.dstTemp = dstTemp;
     ctx.dstOut = dstOut;
@@ -1424,17 +1411,6 @@ class Converter {
     ctx.sat = ins.saturate;
     // Lower the main operation to dstTemp, then scatter an indirect destination.
     if (!emit_operation(ins, ctx)) return false;
-    if (outConv) {
-      Source value;
-      value.type = kOpTemp;
-      value.index = dstTemp;
-      memcpy(value.sw, kIdentity, 4);
-      ConvertCtx conv;
-      conv.dstTemp = outReg;
-      conv.dstOut = true;
-      conv.mask = mask;
-      if (!emit_op_direct(outRet_[outReg] == 3 ? kDclFtoI : kDclFtoU, conv, 1, &value)) return false;
-    }
     if (stagePositionWrite) {
       flip_output_y(dstTemp, mask);
       write_stage_output(0, dstTemp, mask);
@@ -1484,8 +1460,8 @@ class Converter {
         if (r.id == od.array) range = &r;
       if (!range) return fail("an indirect destination without its ARRAY declaration");
       uint32_t base = static_cast<uint32_t>(od.index.value);
+      uint32_t cond = scr();      // (one scratch temporary, rewritten for each element in turn)
       for (uint32_t t = range->first; t <= range->last; ++t) {
-        uint32_t cond = scr();
         begin(kDclIEq);
         wdst_temp(cond, 1);
         Source addr;
@@ -1972,12 +1948,6 @@ class Converter {
     }
   }
 
-  uint8_t resource_return(uint32_t unit) const {
-    for (const ResourceDecl& r : resources_.view())
-      if (r.unit == unit) return r.ret;
-    return 5;
-  }
-
   bool emit_texture(const Instruction& ins) {
     if (ins.dst_count < 1 || ins.src_count < 2) return fail("a malformed texture lookup");
     const Operand& d = ins.dst[0];
@@ -1988,57 +1958,22 @@ class Converter {
     Source coord;
     if (!prepare_source(ins.src[0], &coord)) return false;
     uint32_t unit = static_cast<uint32_t>(ins.src[1].index.value);
-    const uint8_t ret = resource_return(unit);
-    const bool convertTex = ret == 3 || ret == 4;   // (an integer texture view: raw integer bits, made numeric float values for the TGSI model)
-    const bool dstOutInt = dstOut && fragment_ && dst < 64 && outRet_[dst] != 5;
-    const bool chain = convertTex || dstOutInt;
-    const uint32_t lookupDst = chain ? scr() : dst;
-    const bool lookupOut = chain ? false : dstOut;
-    const auto finish = [&]() -> bool {
-      if (!chain) return true;
-      uint32_t numDst = lookupDst;
-      if (convertTex) {
-        Source raw;
-        raw.type = kOpTemp;
-        raw.index = lookupDst;
-        memcpy(raw.sw, kIdentity, 4);
-        const uint32_t convDst = dstOutInt ? scr() : dst;
-        ConvertCtx conv;
-        conv.dstTemp = convDst;
-        conv.dstOut = dstOutInt ? false : dstOut;
-        conv.mask = mask;
-        if (!emit_op_direct(ret == 3 ? kDclItoF : kDclUtoF, conv, 1, &raw)) return false;
-        numDst = convDst;
-      }
-      if (dstOutInt) {
-        Source num;
-        num.type = kOpTemp;
-        num.index = numDst;
-        memcpy(num.sw, kIdentity, 4);
-        ConvertCtx conv;
-        conv.dstTemp = dst;
-        conv.dstOut = true;
-        conv.mask = mask;
-        if (!emit_op_direct(outRet_[dst] == 3 ? kDclFtoI : kDclFtoU, conv, 1, &num)) return false;
-      }
-      return true;
-    };
     if (ins.op == Op::Txf) {
       begin(kDclLd);
-      wdst(lookupDst, lookupOut, mask);
+      wdst(dst, dstOut, mask);
       wsrc(coord);
       wresource(unit);
       end();
-      return finish();
+      return true;
     }
     if (ins.op == Op::Tex) {
       begin(kDclSample);
-      wdst(lookupDst, lookupOut, mask);
+      wdst(dst, dstOut, mask);
       wsrc(coord);
       wresource(unit);
       wsampler(unit);
       end();
-      return finish();
+      return true;
     }
     // TXL and TXB take the level or bias from the coordinate's w.
     Source level = coord;
@@ -2064,22 +1999,22 @@ class Converter {
       for (const ResourceDecl& r : resources_.view())
         if (r.unit == unit && r.dim != 3) return fail("texture bias on a non-2D texture");
       begin(kDclSampleB);
-      wdst(lookupDst, lookupOut, mask);
+      wdst(dst, dstOut, mask);
       wsrc(coord);
       wresource(unit);
       wsampler(unit);
       wsrc(level);
       end();
-      return finish();
+      return true;
     }
     begin(kDclSampleL);
-    wdst(lookupDst, lookupOut, mask);
+    wdst(dst, dstOut, mask);
     wsrc(coord);
     wresource(unit);
     wsampler(unit);
     wsrc(level);
     end();
-    return finish();
+    return true;
   }
 
   // --- declarations and container assembly --------------------------------------------------------------------------------------------------------------
@@ -2170,7 +2105,6 @@ class Converter {
   uint32_t maxStream_ = 0;
   uint32_t sysPrimReg_ = kNoReg;
   uint32_t fragmentDepthReg_ = kNoReg;
-  uint8_t outRet_[64];   // fragment colour output registers: 5 float, 4 uint, 3 sint
   uint32_t start_ = 0, token_ = 0;
 };
 

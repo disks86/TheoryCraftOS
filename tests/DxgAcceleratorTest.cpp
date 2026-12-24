@@ -1549,6 +1549,72 @@ void test_integer_and_snorm_formats() {
         read_sint8(spx);
         CHECK(spx[0] == -1 && spx[1] == 2 && spx[2] == -3 && spx[3] == 127);
 
+        // R32Uint and R32Sint sampling and integer fragment outputs for the full 32-bit range: values above 2^24 and the top bit stay on the device.
+        const auto read_uint32 = [&](uint32_t* out) { gl.read_pixels(0, 0, 1, 1, 0x8D94, 0x1405, ByteView(reinterpret_cast<uint8_t*>(out), 4)); };
+        const auto read_int32 = [&](uint32_t* out) { gl.read_pixels(0, 0, 1, 1, 0x8D94, 0x1404, ByteView(reinterpret_cast<uint8_t*>(out), 4)); };
+        const uint32_t wide_uint[16] = {0xFFFFFFFFu, 0x80000000u, 0x12345678u, 0xDEADBEEFu, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        const uint32_t wide_sint[16] = {0x80000000u, 0x7FFFFFFFu, 0xFFED2979u, 0xCAFEBABEu, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        {
+          // Unsigned R32UI source sampled with texelFetch and texture(), written to an R32UI render target.
+          const uint32_t src = gl.create_texture();
+          gl.active_texture(0x84C0);
+          gl.bind_texture(0x0DE1, src);
+          gl.tex_image(0x0DE1, 0, 0x8236, 4, 4, 1, 0, 0x8D94, 0x1405, ConstByteView(reinterpret_cast<const uint8_t*>(wide_uint), sizeof wide_uint), true, false);
+          gl.tex_parameter(0x0DE1, 0x2801, 0x2600);
+          gl.tex_parameter(0x0DE1, 0x2800, 0x2600);
+          const uint32_t dst = gl.create_texture();
+          gl.bind_texture(0x0DE1, dst);
+          gl.tex_image(0x0DE1, 0, 0x8236, 4, 4, 1, 0, 0x8D94, 0x1405, ConstByteView(), false, false);
+          gl.tex_parameter(0x0DE1, 0x2801, 0x2600);
+          gl.tex_parameter(0x0DE1, 0x2800, 0x2600);
+          make_fbo(dst);
+          gl.active_texture(0x84C0);
+          gl.bind_texture(0x0DE1, src);
+          bind_program("#version 150\nuniform usampler2D t; out uvec4 o; void main(){ uvec4 v = texelFetch(t, ivec2(0, 0), 0); o = v; }\n");
+          draw();
+          uint32_t got32 = 0;
+          read_uint32(&got32);
+          CHECK(got32 == 0xFFFFFFFFu);
+          bind_program("#version 150\nuniform usampler2D t; out uvec4 o; void main(){ uvec4 v = texture(t, vec2(0.375, 0.125)); o = v; }\n");
+          draw();
+          read_uint32(&got32);
+          CHECK(got32 == 0x80000000u);
+          bind_program("#version 150\nuniform usampler2D t; out uvec4 o; void main(){ uvec4 v = texelFetch(t, ivec2(2, 0), 0); o = uvec4(v.x + 1u, v.x >> 24, 0u, 1u); }\n");
+          draw();
+          read_uint32(&got32);
+          CHECK(got32 == 0x12345679u);
+        }
+        {
+          // Signed R32SI source sampled with texelFetch and texture(), written to an R32SI render target.
+          const uint32_t src = gl.create_texture();
+          gl.active_texture(0x84C0);
+          gl.bind_texture(0x0DE1, src);
+          gl.tex_image(0x0DE1, 0, 0x8235, 4, 4, 1, 0, 0x8D94, 0x1404, ConstByteView(reinterpret_cast<const uint8_t*>(wide_sint), sizeof wide_sint), true, false);
+          gl.tex_parameter(0x0DE1, 0x2801, 0x2600);
+          gl.tex_parameter(0x0DE1, 0x2800, 0x2600);
+          const uint32_t dst = gl.create_texture();
+          gl.bind_texture(0x0DE1, dst);
+          gl.tex_image(0x0DE1, 0, 0x8235, 4, 4, 1, 0, 0x8D94, 0x1404, ConstByteView(), false, false);
+          gl.tex_parameter(0x0DE1, 0x2801, 0x2600);
+          gl.tex_parameter(0x0DE1, 0x2800, 0x2600);
+          make_fbo(dst);
+          gl.active_texture(0x84C0);
+          gl.bind_texture(0x0DE1, src);
+          bind_program("#version 150\nuniform isampler2D t; out ivec4 o; void main(){ ivec4 v = texelFetch(t, ivec2(0, 0), 0); o = v; }\n");
+          draw();
+          uint32_t got32 = 0;
+          read_int32(&got32);
+          CHECK(got32 == 0x80000000u);
+          bind_program("#version 150\nuniform isampler2D t; out ivec4 o; void main(){ ivec4 v = texture(t, vec2(0.375, 0.125)); o = v; }\n");
+          draw();
+          read_int32(&got32);
+          CHECK(got32 == 0x7FFFFFFFu);
+          bind_program("#version 150\nuniform isampler2D t; out ivec4 o; void main(){ ivec4 v = texelFetch(t, ivec2(2, 0), 0); o = ivec4(v.x / 2, -v.x, v.x % 1000, 1); }\n");
+          draw();
+          read_int32(&got32);
+          CHECK(got32 == static_cast<uint32_t>(-1234567 / 2));
+        }
+
         CHECK(gl.hardware_stats().gpu_draws > 0);
         CHECK(gl.hardware_stats().cpu_draws == 0);
         CHECK(gl.get_error() == 0);
