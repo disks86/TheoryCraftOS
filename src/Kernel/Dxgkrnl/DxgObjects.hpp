@@ -79,6 +79,7 @@ class ShaderObject {
   uint32_t tess_output_points() const { return tess_output_points_; }
   graphics::TessDomain tess_domain() const { return tess_domain_; }
   graphics::TextureKind texture_kind(uint32_t unit) const { return unit < graphics::kMaxTextureUnits ? texture_kinds_[unit] : graphics::TextureKind::Texture2D; }
+  D3d9Program::ImageReturn texture_return(uint32_t unit) const { return unit < graphics::kMaxTextureUnits ? texture_returns_[unit] : D3d9Program::ImageReturn::Float; }
   // The texture register (t#) and the sampler register (s#) a DXBC shader reads through `unit` (D3d9Program::texture_register / sampler_register; the others: the unit's own).
   uint32_t unit_texture(uint32_t unit) const { return unit < graphics::kMaxTextureUnits ? unit_texture_[unit] : unit; }
   uint32_t unit_sampler(uint32_t unit) const { return unit < graphics::kMaxTextureUnits ? unit_sampler_[unit] : unit; }
@@ -96,6 +97,7 @@ class ShaderObject {
   ByteView text_;                 // the TGSI text the device may keep pointing at (NUL terminated)
   ArrayView<uint32_t> tokens_;    // the Direct3D 9 tokens
   graphics::TextureKind texture_kinds_[graphics::kMaxTextureUnits] = {};   // what a DXBC shader declared for its units
+  D3d9Program::ImageReturn texture_returns_[graphics::kMaxTextureUnits] = {};
   uint32_t texture_mask_ = 0;               // ... the units it reads (bit n: unit n)
   bool knows_textures_ = false;             // made from DXBC: texture_mask_ says all it reads
   uint32_t thread_group_[3] = {1, 1, 1};     // a compute shader's thread group
@@ -163,6 +165,7 @@ class PipelineObject {
   bool has_stream_output() const { return stream_output_buffers_ != 0; }
   // The kind of texture the shaders declared for a unit (2D when they do not say: only a DXBC program does).
   graphics::TextureKind texture_kind(uint32_t unit) const { return unit < graphics::kMaxTextureUnits ? texture_kinds_[unit] : graphics::TextureKind::Texture2D; }
+  D3d9Program::ImageReturn texture_return(uint32_t unit) const { return unit < graphics::kMaxTextureUnits ? texture_returns_[unit] : D3d9Program::ImageReturn::Float; }
   // The texture and sampler registers the shaders read through a unit (ShaderObject::unit_texture / unit_sampler, of the stage that reads it): what Direct3D 12's binding puts there.
   uint32_t unit_texture(uint32_t unit) const { return unit < graphics::kMaxTextureUnits ? unit_texture_[unit] : unit; }
   uint32_t unit_sampler(uint32_t unit) const { return unit < graphics::kMaxTextureUnits ? unit_sampler_[unit] : unit; }
@@ -191,6 +194,7 @@ class PipelineObject {
   bool fragment_stores_ = false, vertex_stores_ = false, geometry_stores_ = false, tessellation_stores_ = false;
   SharedPointer<ShaderObject> vertex_, fragment_;   // (kept alive for as long as the pipeline is)
   graphics::TextureKind texture_kinds_[graphics::kMaxTextureUnits] = {};
+  D3d9Program::ImageReturn texture_returns_[graphics::kMaxTextureUnits] = {};
   uint8_t unit_texture_[graphics::kMaxTextureUnits] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
   uint8_t unit_sampler_[graphics::kMaxTextureUnits] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
   uint32_t texture_mask_ = 0;   // a compute pipeline: the units its shader reads, which a dispatch needs bound

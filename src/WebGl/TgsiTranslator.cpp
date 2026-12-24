@@ -68,6 +68,7 @@ struct Val {
   uint16_t count = 0;
   uint8_t sdim = 0;
   bool sshadow = false, sfloat = false;
+  shader::Base stexel = shader::Base::Float;
 };
 
 // The reason for an assignment of `v` to `want` channels of another shape (as builtin_why: static strings).
@@ -97,6 +98,7 @@ struct Var {
   int32_t sslot = -1;
   uint8_t sdim = 0;
   bool sshadow = false, sfloat = false;
+  shader::Base stexel = shader::Base::Float;
 };
 
 // A sampler value of type `t` (or of its elements) read from uniform slot `slot`.
@@ -107,6 +109,7 @@ static void sampler_val(const Type& t, int32_t slot, Val* out) {
   out->sdim = t.dim;
   out->sshadow = t.shadow;
   out->sfloat = t.texel == Base::Float;
+  out->stexel = t.texel;
 }
 
 // A place that can be assigned to: channels of temporaries.
@@ -456,6 +459,7 @@ class Gen {
       out->sdim = v.sdim;
       out->sshadow = v.sshadow;
       out->sfloat = v.sfloat;
+      out->stexel = v.stexel;
       return;
     }
     if (v.is_struct || v.count) {
@@ -539,6 +543,7 @@ class Gen {
       v->sdim = t.dim;
       v->sshadow = t.shadow;
       v->sfloat = t.texel == Base::Float;
+      v->stexel = t.texel;
       return true;
     }
     if (!is_float_type(t)) [[unlikely]] return fail("a variable of a type the device cannot hold");
@@ -2903,11 +2908,12 @@ bool Gen::tex_call(const Node& n, Val* out) {
     if (g->kind != GlobalKind::Handle || g->type.base != Base::Texture || g->type.array || g->type.dim != kDim2D || g->type.shadow || g->type.texel != Base::Float ||
         s->kind != GlobalKind::Handle || s->type.base != Base::SamplerState || s->type.array) [[unlikely]]
       return fail("a texture the device cannot take");
-  } else if (!eval(sampler_id, &sv) || sv.kind != 5 || sv.ival < 0 || !sv.sfloat ||
+  } else if (!eval(sampler_id, &sv) || sv.kind != 5 || sv.ival < 0 || (sv.stexel != Base::Float && sv.stexel != Base::Int && sv.stexel != Base::Uint) ||
              (sv.sdim != kDim2D && sv.sdim != kDim1D && sv.sdim != kDimRect && sv.sdim != kDim3D && sv.sdim != kDimCube && sv.sdim != kDim2DArray &&
               sv.sdim != kDimMultisampled && sv.sdim != kDimMultisampledArray)) [[unlikely]] {
     return fail("a sampler the device cannot take");
   }
+  const Base texel = wgsl ? Base::Float : sv.stexel;
   const uint32_t slot = wgsl ? g->slot : static_cast<uint32_t>(sv.ival);
   const uint8_t dim = wgsl ? kDim2D : sv.sdim;
   const bool shadow = !wgsl && sv.sshadow;
@@ -2931,15 +2937,18 @@ bool Gen::tex_call(const Node& n, Val* out) {
     }
   }
   if (legacy && !shadow) [[unlikely]] return fail("a texture lookup the device cannot take");
+  if ((shadow || legacy) && texel != Base::Float) [[unlikely]] return fail("a shadow sampler of an integer texture");
   TgsiProgram& p = *sh_.out;
   const uint32_t sampler_slot = wgsl ? s->slot : 0;
   uint32_t index = 0;
-  while (index < p.samplers.count() && !(p.samplers[index].slot == slot && p.samplers[index].sampler_slot == sampler_slot && p.samplers[index].wgsl == wgsl)) ++index;
+  while (index < p.samplers.count() && !(p.samplers[index].slot == slot && p.samplers[index].sampler_slot == sampler_slot && p.samplers[index].wgsl == wgsl &&
+                                           p.samplers[index].texel == texel)) ++index;
   if (index == p.samplers.count()) {
     if (index >= sh_.limits.samplers) [[unlikely]] return fail("too many samplers");
     TgsiSampler ts{slot, sampler_slot, wgsl};
     ts.dim = dim;
     ts.shadow = shadow;
+    ts.texel = texel;
     if (!p.samplers.push_back(ts)) [[unlikely]] return fail("out of memory");
   }
   if (fetch) p.samplers[index].fetch = true;
@@ -2995,6 +3004,7 @@ bool Gen::tex_call(const Node& n, Val* out) {
     const Oper ato = filled('T', at, 4);
     inst("F2I", ati, "xyzw", &ato);
     if (!new_val(4, 1, out)) return false;
+    out->num = num_of(texel);
     begin_inst("TXF");
     body.append(" TEMP[");
     body.append_uint(out->c[0].idx);
@@ -3087,6 +3097,7 @@ bool Gen::tex_call(const Node& n, Val* out) {
   };
   if (!shadow) {
     if (!new_val(4, 1, out)) return false;
+    out->num = num_of(texel);
     tex(out->c[0].idx, uv);
     return true;
   }
@@ -4332,16 +4343,18 @@ bool Gen::run() {
   struct ColorOut {
     uint32_t location;
     uint16_t temp;
+    Base base;
   };
   ColorOut colors[kTgsiMaxColors];
   uint32_t ncolors = 0, highest = 0;
-  const auto add_color = [&](int32_t location, uint16_t temp) {
+  const auto add_color = [&](int32_t location, uint16_t temp, Base base) {
     // (a draw buffer the device does not have is not written)
     if (location < 0 || static_cast<uint32_t>(location) >= sh_.limits.colors || static_cast<uint32_t>(location) >= kTgsiMaxColors) return true;
     for (uint32_t k = 0; k < ncolors; ++k)
       if (colors[k].location == static_cast<uint32_t>(location)) [[unlikely]] return fail("two colour outputs for one draw buffer");
-    colors[ncolors++] = ColorOut{static_cast<uint32_t>(location), temp};
+    colors[ncolors++] = ColorOut{static_cast<uint32_t>(location), temp, base};
     if (static_cast<uint32_t>(location) + 1 > highest) highest = static_cast<uint32_t>(location) + 1;
+    sh_.out->color_kind[location] = base == Base::Int ? 1 : base == Base::Uint ? 2 : 0;
     return true;
   };
   const ArrayView<const TgsiOutput> outputs = sh_.stages.outputs;
@@ -4351,7 +4364,8 @@ bool Gen::run() {
     // (an output the shader never uses is not written: it may not even have a slot of its own)
     const bool modern = g.kind == GlobalKind::Out && g.builtin == kBvNone && g.referenced && (!outputs.empty() || (!g.type.array && g.location <= 0));
     if (!legacy && !modern) continue;
-    if (g.type.base != Base::Float || g.type.rows != 4 || g.type.cols != 1) [[unlikely]] return fail("a color output that is not a vec4");
+    if ((g.type.base != Base::Float && g.type.base != Base::Int && g.type.base != Base::Uint) || g.type.rows != 4 || g.type.cols != 1) [[unlikely]]
+      return fail("a color output that is not a vec4");
     Var v;
     if (!global_var(gi, &v) || v.is_struct) return false;
     // (gl_FragData and an array output: one draw buffer per element; without link information only the first output, to draw buffer 0, as before)
@@ -4367,7 +4381,7 @@ bool Gen::run() {
         for (const TgsiOutput& o : outputs)
           if (o.slot == slot) location = o.location;
       }
-      if (!add_color(location, c.temp[0])) return false;
+      if (!add_color(location, c.temp[0], g.type.base)) return false;
     }
     if (outputs.empty() && g.builtin != kBvFragData) break;
   }
@@ -5220,7 +5234,9 @@ bool assemble(String& out, const Gen& g, const Shared& sh, uint32_t attributes, 
         out.append_uint(k);
         out.push_back(']');
       }
-      out.push_back('\n');
+      if (sh.out->color_kind[k] == 1) out.append(", SINT\n");
+      else if (sh.out->color_kind[k] == 2) out.append(", UINT\n");
+      else out.push_back('\n');
     }
     if (g.depth_out) {
       out.append("DCL OUT[");
@@ -5262,8 +5278,12 @@ bool assemble(String& out, const Gen& g, const Shared& sh, uint32_t attributes, 
     out.append("]\nDCL SVIEW[");
     out.append_uint(i);
     const uint8_t dim = i < sh.out->samplers.count() ? sh.out->samplers[i].dim : kDim2D;
+    const shader::Base texel = i < sh.out->samplers.count() ? sh.out->samplers[i].texel : Base::Float;
+    const char* const type = texel == Base::Int ? "SINT" : texel == Base::Uint ? "UINT" : "FLOAT";
     // (a multisampled texture is one sample a texel here: a 2D texture, or a 2D array, on the device)
-    out.append(dim == kDim3D ? "], 3D, FLOAT\n" : dim == kDimCube ? "], CUBE, FLOAT\n" : (dim == kDim2DArray || dim == kDimMultisampledArray) ? "], 2D_ARRAY, FLOAT\n" : "], 2D, FLOAT\n");
+    out.append(dim == kDim3D ? "], 3D, " : dim == kDimCube ? "], CUBE, " : (dim == kDim2DArray || dim == kDimMultisampledArray) ? "], 2D_ARRAY, " : "], 2D, ");
+    out.append(type);
+    out.push_back('\n');
   }
   write_header_decl(out, "CONST", const_rows);
   if (g.uses_addr) out.append("DCL ADDR[0]\n");

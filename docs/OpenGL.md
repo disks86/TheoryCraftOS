@@ -315,9 +315,10 @@ accumulation images are named allocations of the surface's accelerator target (`
   and time queries (`GL_TIME_ELAPSED` and `GL_TIMESTAMP` through `glQueryCounter`: `AccelLimits::time_queries`, `IAccelerator::begin_time_query` / `end_query` /
   `query_result`; DxgAccelerator records a device `Timestamp` query at the start and end of an elapsed query and one at a counter, in nanoseconds, or GlContext
   uses the host clock when the device has no timestamp queries).
-  What it has not (primitive and time queries outside the cases above, integer or signed textures ...) keeps the draw on the CPU.
+  What it has not (primitive and time queries outside the cases above, integer values beyond 2^24, integer textures with filtering or swizzles ...) keeps the draw on the CPU.
 - Framebuffer objects draw on the device too (`GlAccel.cpp`). Every texture and renderbuffer image can have a copy on the device (`Image::hw`, an
-  `AccelImage`: `IAccelerator::create_image` of RGBA8, sRGB RGBA8, RGBA32F or depth), which draws render into (`draw_images`, up to 8 colour images, fragment
+  `AccelImage`: `IAccelerator::create_image` of RGBA8, sRGB RGBA8, RGBA32F or depth; signed-normalised and integer formats need
+  `AccelLimits::snorm_images` / `snorm_textures` and `integer_images` / `integer_textures`, with nearest filtering and values within 2^24), which draws render into (`draw_images`, up to 8 colour images, fragment
   output n to draw buffer n: the translator puts out `COLOR[n]` by the program's output locations, `TgsiStages::outputs`) and later draws sample - a texture a
   framebuffer object drew is read straight from the device. A copy is either the image's pixels at `Image::version()` (every write of the pixels changes the
   version; a copy that is behind is written up before a draw uses it) or *ahead*: the device drew into it since, and whatever on the CPU reads or writes the
@@ -329,7 +330,7 @@ accumulation images are named allocations of the surface's accelerator target (`
   (`DeviceLimits::sampled_depth`: a depth texture a draw rendered is the shadow or depth map the next draw reads). Multisampled framebuffer objects are
   supersampled images (`Image::ss == 2`); the device renders into their stored (double size) image and the CPU resolve averages the samples. Not taken:
   layered and 3D / array framebuffer images, images of different sizes, gaps between draw buffers, `gl_FragColor` into several draw buffers, 8-bit images
-  without alpha (their alpha must stay 1), integer and signed formats.
+  without alpha (their alpha must stay 1), integer targets from a float shader output (the output type must match the target).
 - Mipmapped textures are one device image with all their levels (`Texture::hw_mips`, `hw_mip_texture`; 8-bit RGBA), each level written up when its version
   changes; the filter within and between levels, LOD range and bias go with the sampler (`textureLod` is TXL, a bias TXB). Mirrored repeat is the device's too.
   3D, cube and 2D array textures are layered device textures (`IAccelerator::create_layered`, `Texture::hw_layers`, `hw_layered_texture`; 8-bit RGBA, their

@@ -3610,6 +3610,7 @@ NtStatus Translator::read_metadata() {
       if (const Meta* var = operand_of(node, 1); var && var->kind == MetaKind::Value && cls < 2) {
         const Type* ptr = m_.type_at(value_type(var->value));
         const Type* st = ptr && ptr->kind == TypeKind::Pointer ? m_.type_at(ptr->first) : nullptr;
+        if (st && st->kind == TypeKind::Array) st = m_.type_at(st->first);   // (an array of resources: its element's struct)
         if (st && st->kind == TypeKind::Struct && st->count >= 1 && st->first < m_.type_refs.count()) {
           uint32_t el = m_.type_refs[st->first];
           const Type* et = m_.type_at(el);

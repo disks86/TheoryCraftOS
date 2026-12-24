@@ -668,6 +668,16 @@ class Adapter::StreamRunner {
       if (!texture_bound_[u]) [[unlikely]] return refuse(__LINE__);
       const Allocation* a = texture_alloc_[u];
       const graphics::TextureKind declared = p.texture_kind(u);
+      const D3d9Program::ImageReturn want = p.texture_return(u);
+      const Format bound_format = a->desc().format;
+      // (D24S8's stencil plane is read as unsigned and its depth plane as float: both match the allocation's format)
+      const bool matches = want == D3d9Program::ImageReturn::Float ? !dxgk::is_integer(bound_format)
+          : want == D3d9Program::ImageReturn::Uint ? (dxgk::is_integer(bound_format) && !dxgk::is_signed_integer(bound_format)) || bound_format == Format::D24S8
+          : dxgk::is_integer(bound_format) && dxgk::is_signed_integer(bound_format);
+      if (!matches) {
+        skip_draw_ = true;
+        return status::kSuccess;   // (a texture that is not the value type the shader declared: this draw is left out)
+      }
       graphics::TextureView view = texture_view_[u];
       if (a->desc().samples > 1) {
         // (a multisampled image to a Texture2DMS or Texture2DMSArray unit: its view of one layer or of several - kFeature3MultisampleArrays -, a depth buffer's samples with
@@ -4015,6 +4025,7 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
       }
       for (uint32_t u = 0; u < graphics::kMaxTextureUnits; ++u) {
         shader->texture_kinds_[u] = program->texture_kind(u);
+        shader->texture_returns_[u] = program->texture_return(u);
         shader->unit_texture_[u] = static_cast<uint8_t>(program->texture_register(u));
         shader->unit_sampler_[u] = static_cast<uint8_t>(program->sampler_register(u));
       }
@@ -4294,7 +4305,8 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
     const ShaderObject* sampler = nullptr;   // ... and the first that samples through it
     for (const ShaderObject* stage : {vertex.get(), fragment.get(), geometry.get(), hull.get(), domain.get()}) {
       if (!stage || !((stage->texture_mask_ >> u) & 1)) continue;
-      if (reader && (reader->texture_kind(u) != stage->texture_kind(u) || reader->unit_texture_[u] != stage->unit_texture_[u])) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+      if (reader && (reader->texture_kind(u) != stage->texture_kind(u) || reader->texture_return(u) != stage->texture_return(u) || reader->unit_texture_[u] != stage->unit_texture_[u]))
+        [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
       if (!reader) reader = stage;
       if (!((stage->sampled_mask_ >> u) & 1)) continue;
       if (sampler && sampler->unit_sampler_[u] != stage->unit_sampler_[u]) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
@@ -4302,6 +4314,7 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
     }
     const ShaderObject& kind_of = reader ? *reader : *fragment;
     pipeline->texture_kinds_[u] = kind_of.texture_kind(u);
+    pipeline->texture_returns_[u] = kind_of.texture_return(u);
     pipeline->unit_texture_[u] = kind_of.unit_texture_[u];
     pipeline->unit_sampler_[u] = sampler ? sampler->unit_sampler_[u] : kind_of.unit_sampler_[u];
   }

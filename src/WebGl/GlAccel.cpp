@@ -74,6 +74,81 @@ inline uint32_t f2u(float f) { return __builtin_bit_cast(uint32_t, f); }
 constexpr uint32_t kExactInt = 1u << 24;
 inline bool exact_int(int32_t v) { return v >= -static_cast<int32_t>(kExactInt) && v <= static_cast<int32_t>(kExactInt); }
 constexpr uint32_t kMaxAccelVertices = 3u << 20;   // vertices of one draw the accelerated path assembles (more run on the CPU)
+
+// The device format of an image's pixels (the device's storage as its FormatInfo says). False: the device has no such image (or texture). `image` chooses
+// the image limits (AccelLimits::*_images) or the texture ones (AccelLimits::*_textures).
+bool hw_accel_format(const FormatInfo& info, const AccelLimits& l, bool image, AccelFormat* format) {
+  using WebGLStore = Store;
+  switch (info.store) {
+    case WebGLStore::U8x4:
+      if (info.is_signed) return false;
+      if (info.srgb) {
+        if (!l.srgb_images) return false;
+        *format = AccelFormat::Rgba8Srgb;
+        return true;
+      }
+      *format = AccelFormat::Rgba8;
+      return true;
+    case WebGLStore::F32x4:
+      if (info.is_signed) {
+        if (!(image ? l.snorm_images : l.snorm_textures)) return false;
+        switch (info.internal) {
+          case 0x8F94: *format = AccelFormat::R8Snorm; return true;
+          case 0x8F95: *format = AccelFormat::R8G8Snorm; return true;
+          case 0x8F96: case 0x8F97: *format = AccelFormat::Rgba8Snorm; return true;
+          case 0x8F98: *format = AccelFormat::R16Snorm; return true;
+          case 0x8F99: *format = AccelFormat::R16G16Snorm; return true;
+          case 0x8F9A: case 0x8F9B: *format = AccelFormat::Rgba16Snorm; return true;
+          default: return false;
+        }
+      }
+      if (!(image ? l.float_images : l.float_textures)) return false;
+      *format = AccelFormat::Rgba32F;
+      return true;
+    case WebGLStore::I32x4:
+    case WebGLStore::U32x4: {
+      if (!(image ? l.integer_images : l.integer_textures)) return false;
+      if ((info.internal == 0x8235 || info.internal == 0x8236) && !l.single_channel_formats) return false;
+      switch (info.internal) {
+        case 0x8231: *format = AccelFormat::R8Sint; return true;
+        case 0x8232: *format = AccelFormat::R8Uint; return true;
+        case 0x8233: *format = AccelFormat::R16Sint; return true;
+        case 0x8234: *format = AccelFormat::R16Uint; return true;
+        case 0x8235: *format = AccelFormat::R32Sint; return true;
+        case 0x8236: *format = AccelFormat::R32Uint; return true;
+        case 0x8237: *format = AccelFormat::R8G8Sint; return true;
+        case 0x8238: *format = AccelFormat::R8G8Uint; return true;
+        case 0x8239: *format = AccelFormat::R16G16Sint; return true;
+        case 0x823A: *format = AccelFormat::R16G16Uint; return true;
+        case 0x823B: *format = AccelFormat::R32G32Sint; return true;
+        case 0x823C: *format = AccelFormat::R32G32Uint; return true;
+        case 0x8D8F: case 0x8D8E: *format = AccelFormat::Rgba8Sint; return true;
+        case 0x8D89: case 0x8D88: *format = AccelFormat::Rgba16Sint; return true;
+        case 0x8D83: case 0x8D82: *format = AccelFormat::Rgba32Sint; return true;
+        case 0x8D7D: case 0x8D7C: *format = AccelFormat::Rgba8Uint; return true;
+        case 0x8D77: case 0x8D76: *format = AccelFormat::Rgba16Uint; return true;
+        case 0x8D71: case 0x8D70: *format = AccelFormat::Rgba32Uint; return true;
+        case 0x906F: *format = AccelFormat::R10G10B10A2Uint; return true;
+        default: return false;
+      }
+    }
+    default: return false;
+  }
+}
+
+// An integer image's texels as the device's float-valued shader model can hold them exactly (|v| <= 2^24).
+bool integer_texels_exact(const Image& im) {
+  if (im.info->store != Store::I32x4 && im.info->store != Store::U32x4) return true;
+  const uint64_t n = uint64_t{im.w} * im.h * im.d * 4;
+  const ConstByteView px = im.px.view();
+  if (px.size() != n * 4) return false;
+  const uint8_t* const p = px.data();
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint32_t lane = uint32_t{p[i * 4]} | uint32_t{p[i * 4 + 1]} << 8 | uint32_t{p[i * 4 + 2]} << 16 | uint32_t{p[i * 4 + 3]} << 24;
+    if (im.info->store == Store::I32x4 ? !exact_int(static_cast<int32_t>(lane)) : lane > kExactInt) return false;
+  }
+  return true;
+}
 }  // namespace
 
 void GlContext::hw_forget_texture(uint32_t name) {
@@ -87,28 +162,15 @@ void GlContext::hw_forget_texture(uint32_t name) {
 bool GlContext::hw_format(const Image& im, AccelFormat* format, const char** why) const {
   const IAccelerator* acc = hw_accelerator();
   const AccelLimits l = acc ? acc->limits() : AccelLimits();
-  switch (im.info->store) {
-    case Store::U8x4:
-      if (im.info->is_signed) break;
-      if (im.info->srgb) {
-        if (!l.srgb_images) break;
-        *format = AccelFormat::Rgba8Srgb;
-        return true;
-      }
-      *format = AccelFormat::Rgba8;
-      return true;
-    case Store::F32x4:
-      if (!l.float_images) break;
-      *format = AccelFormat::Rgba32F;
-      return true;
-    case Store::Depth:
-      *format = AccelFormat::Depth;
-      return true;
-    case Store::DepthStencil:      // (with its stencil plane on the device when the device has one: the stencil test is then the device's too)
-      *format = l.stencil ? AccelFormat::DepthStencil : AccelFormat::Depth;
-      return true;
-    default: break;
+  if (im.info->store == Store::Depth) {
+    *format = AccelFormat::Depth;
+    return true;
   }
+  if (im.info->store == Store::DepthStencil) {      // (with its stencil plane on the device when the device has one: the stencil test is then the device's too)
+    *format = l.stencil ? AccelFormat::DepthStencil : AccelFormat::Depth;
+    return true;
+  }
+  if (hw_accel_format(*im.info, l, true, format)) return true;
   *why = "an image format the device does not have";
   return false;
 }
@@ -491,8 +553,8 @@ bool GlContext::hw_layered_texture(const TgsiSampler& ts, uint32_t unit, uint32_
   Texture* t = name && name <= objects_->textures.count() ? objects_->textures[name - 1].get() : nullptr;
   const AccelKind kind = cube ? AccelKind::Cube : (volume ? AccelKind::Volume : AccelKind::Array);
   if (!t || t->target != target) {
-    if (!ts.shadow && (!t || t->target == 0) && hw_incomplete_texture(kind, handle, why)) return true;
-    return no("a texture of a kind the device cannot sample");
+    if (ts.texel == shader::Base::Float && !ts.shadow && (!t || t->target == 0) && hw_incomplete_texture(kind, handle, why)) return true;
+    return no(ts.texel == shader::Base::Float ? "a texture of a kind the device cannot sample" : "an incomplete integer texture");
   }
   if (acc->limits().texture_levels) {
     // (every level, format and sampler state the device has: hw_sampled_texture)
@@ -502,7 +564,10 @@ bool GlContext::hw_layered_texture(const TgsiSampler& ts, uint32_t unit, uint32_
     bool mipmapped;
     if (!hw_sampler_state(so, sampler, &mipmapped, why)) return false;
     bool is_cube;
-    if (!texture_complete(*t, so, &is_cube)) return hw_incomplete_texture(kind, handle, why);
+    if (!texture_complete(*t, so, &is_cube)) return ts.texel == shader::Base::Float ? hw_incomplete_texture(kind, handle, why) : no("an incomplete integer texture");
+    const int32_t base = t->base_level < 0 ? 0 : t->base_level;
+    const Image* b0 = base < static_cast<int32_t>(kMaxLevels) && static_cast<uint64_t>(base) < t->images.count() ? t->images[static_cast<uint64_t>(base)].get() : nullptr;
+    if (b0 && (b0->info->store == Store::I32x4 || b0->info->store == Store::U32x4)) sampler->linear = sampler->separate_mag = false, sampler->anisotropy = 1;
     return hw_sampled_texture(*t, ts.dim, (mipmapped || ts.fetch) && !ms_array, handle, why);
   }
   if (ms_array) return no("a multisampled array texture on a device without levels of every texture");
@@ -777,20 +842,7 @@ bool GlContext::hw_sampled_texture(Texture& t, uint8_t dim, bool mipmapped, uint
     for (uint32_t k = 0; k < levels && blocks != AccelBlocks::None; ++k)
       if (hw_blocks_of(*image_at(f, k)) != blocks) blocks = AccelBlocks::None;
   AccelFormat format = AccelFormat::Rgba8;
-  if (blocks == AccelBlocks::None) {
-    switch (b->info->store) {
-      case Store::U8x4:
-        if (b->info->is_signed) return no("a texture format the device cannot sample");
-        if (b->info->srgb && !l.srgb_images) return no("a texture format the device cannot sample");
-        format = b->info->srgb ? AccelFormat::Rgba8Srgb : AccelFormat::Rgba8;
-        break;
-      case Store::F32x4:
-        if (!l.float_textures) return no("a texture format the device cannot sample");
-        format = AccelFormat::Rgba32F;
-        break;
-      default: return no("a texture format the device cannot sample");
-    }
-  }
+  if (blocks == AccelBlocks::None && !hw_accel_format(*b->info, l, false, &format)) return no("a texture format the device cannot sample");
   AccelImage* copy = t.hw_mips.get();
   if (!copy || !copy->owner || !copy->owner->same_device(acc) || copy->format != format || copy->blocks != blocks || copy->kind != kind || copy->w != b->w || copy->h != b->h || copy->levels != levels ||
       copy->layers != layers || t.hw_mip_base != base) {
@@ -835,6 +887,7 @@ bool GlContext::hw_sampled_texture(Texture& t, uint8_t dim, bool mipmapped, uint
       const uint64_t slice_bytes = blocks != AccelBlocks::None ? compressed_size(*im.codec, im.w, im.h, 1) : uint64_t{im.w} * im.h * texel_bytes(im.info->store);
       const ConstByteView data = blocks != AccelBlocks::None ? im.blocks.view() : im.px.view();
       if (data.size() != slice_bytes * slices) return no("an incomplete texture");
+      if (blocks == AccelBlocks::None && !integer_texels_exact(im)) return no("an integer the device cannot hold exactly");
       for (uint32_t z = 0; z < slices; ++z)
         if (!acc->write_level(copy->handle, k, cube ? f : z, data.subview(z * slice_bytes, slice_bytes))) return no("the device refused a texture");
       seen = v;
@@ -907,8 +960,8 @@ bool GlContext::hw_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handl
   Texture* t = name && name <= objects_->textures.count() ? objects_->textures[name - 1].get() : nullptr;      // (no hw_sync_texture: the device reads its copies)
   if (!t || t->target != target) {
     // (no texture of the kind bound, or one never bound to a target: GL samples an incomplete texture, (0, 0, 0, 1))
-    if (!ts.shadow && (!t || t->target == 0) && hw_incomplete_texture(AccelKind::Plain, handle, why)) return true;
-    return no("a texture of a kind the device cannot sample");
+    if (ts.texel == shader::Base::Float && !ts.shadow && (!t || t->target == 0) && hw_incomplete_texture(AccelKind::Plain, handle, why)) return true;
+    return no(ts.texel == shader::Base::Float ? "a texture of a kind the device cannot sample" : "an incomplete integer texture");
   }
   const SamplerObj so = unit_sampler(u, *t);
   if (t->swizzle[0] != 0x1903 || t->swizzle[1] != 0x1904 || t->swizzle[2] != 0x1905 || t->swizzle[3] != 0x1906) return no("a texture swizzle");
@@ -924,14 +977,16 @@ bool GlContext::hw_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handl
   if (ts.shadow) sampler->linear = sampler->separate_mag = false;
   bool cube;
   if (!texture_complete(*t, so, &cube) || t->images.count() == 0) {
-    if (!ts.shadow && hw_incomplete_texture(AccelKind::Plain, handle, why)) return true;
-    return no("an incomplete texture");
+    if (ts.texel == shader::Base::Float && !ts.shadow && hw_incomplete_texture(AccelKind::Plain, handle, why)) return true;
+    return no(ts.texel == shader::Base::Float ? "an incomplete texture" : "an incomplete integer texture");
   }
   const int32_t base = t->base_level < 0 ? 0 : t->base_level;
   if (static_cast<uint64_t>(base) >= t->images.count() || !t->images[static_cast<uint64_t>(base)] || !t->images[static_cast<uint64_t>(base)]->defined()) return no("an incomplete texture");
   Image& im = *t->images[static_cast<uint64_t>(base)];
   if (im.w > kMaxSide || im.h > kMaxSide) return no("a texture larger than the device takes");
   if (im.d != 1 || im.ss != 1) return no("a layered or multisampled texture");
+  const bool integer_image = im.info->store == Store::I32x4 || im.info->store == Store::U32x4;
+  if (integer_image) sampler->linear = sampler->separate_mag = false, sampler->anisotropy = 1, sampler->mip = 0;
   IAccelerator* acc = hw_accelerator();
   if (!acc) return no("no accelerator");
   if (ts.params >= 0) {
@@ -967,6 +1022,7 @@ bool GlContext::hw_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handl
   if (!ts.shadow && !depth_image) {
     // (its levels, or its blocks, as one device texture - unless a framebuffer object drew into its base level, whose device copy is then read as it is)
     // (texelFetch reads any level: all of them go to the device; a multisampled texture has one)
+    if (integer_image && !(im.hw && im.hw->ahead) && !integer_texels_exact(im)) return no("an integer the device cannot hold exactly");
     const bool all_levels = (mipmapped || ts.fetch) && !multisampled;
     if (!(im.hw && im.hw->ahead) && acc->limits().texture_levels && (all_levels || im.codec)) return hw_sampled_texture(*t, ts.dim, all_levels, handle, why);
     if (ts.fetch && !multisampled && !(im.hw && im.hw->ahead)) return no("a texel fetch on a device without levels of every texture");
@@ -1514,7 +1570,7 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc, bool stipple) {
   List<TgsiOutput> outputs(a_);
   for (const ProgramObj::Output& o : p.outputs) {
     if (o.index != 0) return false;      // dual-source blending output: the CPU draws it
-    if (!outputs.push_back(TgsiOutput{o.slot, o.location})) [[unlikely]] return false;
+    if (!outputs.push_back(TgsiOutput{o.slot, o.location, o.type.base})) [[unlikely]] return false;
   }
   stages.outputs = outputs.view();
   List<TgsiCapture> captures(a_);
@@ -1923,6 +1979,10 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       AccelFormat f;
       if (!hw_format(im, &f, why)) return false;
       if (f == AccelFormat::Depth || f == AccelFormat::DepthStencil) return no("an image format the device does not have");
+      const uint8_t out_kind = i < kTgsiMaxColors ? t.color_kind[i] : 0;
+      const bool target_integer = im.info->store == Store::I32x4 || im.info->store == Store::U32x4;
+      if ((out_kind == 0 && target_integer) || (out_kind == 1 && im.info->store != Store::I32x4) || (out_kind == 2 && im.info->store != Store::U32x4))
+        return no("a fragment output type that does not match the target");
       if (channels_kept(im) != 15) return no("a colour image without alpha");      // (its alpha must stay 1: a mask per image the state here does not have yet)
       copies[i] = hw_image(im, f, why);
       if (!copies[i]) return false;

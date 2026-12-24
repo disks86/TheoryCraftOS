@@ -64,10 +64,10 @@ const FormatInfo kFormats[] = {
     {0x8814, Store::F32x4, RGBA, false, true, true, true, false},    // RGBA32F
     {0x8C3A, Store::F32x4, RGB, false, true, true, true, false},     // R11F_G11F_B10F
     {0x8C3D, Store::F32x4, RGB, false, false, true, true, false},    // RGB9_E5
-    {0x8F94, Store::F32x4, RED, false, false, true, true, true},     // R8_SNORM
-    {0x8F95, Store::F32x4, RG, false, false, true, true, true},
-    {0x8F96, Store::F32x4, RGB, false, false, true, true, true},
-    {0x8F97, Store::F32x4, RGBA, false, false, true, true, true},
+    {0x8F94, Store::F32x4, RED, false, true, true, true, true},     // R8_SNORM
+    {0x8F95, Store::F32x4, RG, false, true, true, true, true},
+    {0x8F96, Store::F32x4, RGB, false, true, true, true, true},
+    {0x8F97, Store::F32x4, RGBA, false, true, true, true, true},
     {0x8231, Store::I32x4, RED, false, true, false, false, true}, {0x8233, Store::I32x4, RED, false, true, false, false, true}, {0x8235, Store::I32x4, RED, false, true, false, false, true},
     {0x8237, Store::I32x4, RG, false, true, false, false, true}, {0x8239, Store::I32x4, RG, false, true, false, false, true}, {0x823B, Store::I32x4, RG, false, true, false, false, true},
     {0x8D8F, Store::I32x4, RGB, false, false, false, false, true}, {0x8D89, Store::I32x4, RGB, false, false, false, false, true}, {0x8D83, Store::I32x4, RGB, false, false, false, false, true},
@@ -91,7 +91,7 @@ const FormatInfo kFormats[] = {
     {0x804F, Store::U8x4, RGB, false, true, true, false, false}, {0x8050, Store::U8x4, RGB, false, true, true, false, false}, {0x8052, Store::F32x4, RGB, false, true, true, false, false}, {0x8053, Store::F32x4, RGB, false, true, true, false, false}, {0x8054, Store::F32x4, RGB, false, true, true, false, false},
     {0x8055, Store::U8x4, RGBA, false, true, true, false, false}, {0x805A, Store::F32x4, RGBA, false, true, true, false, false}, {0x805B, Store::F32x4, RGBA, false, true, true, false, false},
     {0x822A, Store::F32x4, RED, false, true, true, false, false}, {0x822C, Store::F32x4, RG, false, true, true, false, false},      // R16, RG16
-    {0x8F98, Store::F32x4, RED, false, false, true, true, true}, {0x8F99, Store::F32x4, RG, false, false, true, true, true}, {0x8F9A, Store::F32x4, RGB, false, false, true, true, true}, {0x8F9B, Store::F32x4, RGBA, false, false, true, true, true},      // R16_SNORM ...
+    {0x8F98, Store::F32x4, RED, false, true, true, true, true}, {0x8F99, Store::F32x4, RG, false, true, true, true, true}, {0x8F9A, Store::F32x4, RGB, false, true, true, true, true}, {0x8F9B, Store::F32x4, RGBA, false, true, true, true, true},      // R16_SNORM ...
     {0x8C40, Store::U8x4, RGB, true, false, true, false, false}, {0x8C42, Store::U8x4, RGBA, true, false, true, false, false},      // SRGB, SRGB_ALPHA
     {0x8C44, Store::U8x4, LUMA, true, false, true, false, false}, {0x8C45, Store::U8x4, LUMA, true, false, true, false, false}, {0x8C46, Store::U8x4, LUM, true, false, true, false, false}, {0x8C47, Store::U8x4, LUM, true, false, true, false, false},      // SLUMINANCE ...
     {0x906F, Store::U32x4, RGBA, false, true, false, false, false},      // RGB10_A2UI

@@ -149,6 +149,8 @@ class D3d9Program {
   uint32_t bound_constant_rows(uint32_t n) const { return n < graphics::kMaxBoundConstantBuffers ? bound_constant_rows_[n] : 0; }
   // What the pixel shader declared texture unit `unit` to be (a DXBC dcl_resource; the others: 2D). Binding another kind to the unit makes a draw wrong, so the kernel refuses it.
   graphics::TextureKind texture_kind(uint32_t unit) const { return unit < graphics::kMaxTextureUnits ? texture_kind_[unit] : graphics::TextureKind::Texture2D; }
+  // The value a DXBC dcl_resource declared the unit reads (Float when the shader does not say). Its bound allocation must have that kind of format.
+  ImageReturn texture_return(uint32_t unit) const { return unit < graphics::kMaxTextureUnits ? texture_return_[unit] : ImageReturn::Float; }
   // A pixel shader's inputs (graphics::ShaderModuleDesc::interpolation): how the varying of slot `slot` is interpolated (graphics::interpolation_word) and where the position is taken;
   // whether it runs for each sample (SV_SampleIndex, or an input at the sample) and writes SV_Coverage.
   uint8_t interpolation(uint32_t slot) const { return slot < graphics::kMaxVaryings ? interpolation_[slot] : 0; }
@@ -298,6 +300,7 @@ class D3d9Program {
   uint32_t layer_out(const float* layer, const float* viewport) const;   // (the layer of the registers' values; and the viewport: viewport_out)
   uint32_t viewport_out(const float* layer, const float* viewport) const;
   graphics::TextureKind texture_kind_[graphics::kMaxTextureUnits] = {};
+  ImageReturn texture_return_[graphics::kMaxTextureUnits] = {};
   uint8_t texture_samples_[graphics::kMaxTextureUnits] = {};   // the sample count a multisampled texture was declared with
   uint8_t interpolation_[graphics::kMaxVaryings] = {};   // (interpolation, position_location, sample_shading, writes_coverage, reads_rasterizer)
   uint8_t position_location_ = 0;

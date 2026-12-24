@@ -788,6 +788,91 @@ void test_transfers() {
         }
       }
 
+      // Signed-normalised and integer wide images: write, read and clear.
+      if (l.integer_images && l.snorm_images && l.single_channel_formats) {
+        const auto fbits = [](float v) { return __builtin_bit_cast(uint32_t, v); };
+        const auto put32 = [](uint8_t* p, uint32_t v) {
+          p[0] = static_cast<uint8_t>(v);
+          p[1] = static_cast<uint8_t>(v >> 8);
+          p[2] = static_cast<uint8_t>(v >> 16);
+          p[3] = static_cast<uint8_t>(v >> 24);
+        };
+        struct WideCase {
+          webgl::AccelFormat format;
+          uint32_t lanes[4];
+        };
+        const float snorm8 = 64.0f / 127.0f, snorm16 = 16384.0f / 32767.0f;
+        const WideCase cases[] = {
+            {webgl::AccelFormat::Rgba8Uint, {17, 200, 3, 255}},
+            {webgl::AccelFormat::R8Uint, {42, 0, 0, 1}},
+            {webgl::AccelFormat::R8Sint, {static_cast<uint32_t>(-5), 0, 0, 1}},
+            {webgl::AccelFormat::R8G8Uint, {5, 250, 0, 1}},
+            {webgl::AccelFormat::R8G8Sint, {static_cast<uint32_t>(-100), 120, 0, 1}},
+            {webgl::AccelFormat::Rgba8Sint, {static_cast<uint32_t>(-128), 127, static_cast<uint32_t>(-1), 0}},
+            {webgl::AccelFormat::R16Uint, {60000, 0, 0, 1}},
+            {webgl::AccelFormat::R16Sint, {static_cast<uint32_t>(-30000), 0, 0, 1}},
+            {webgl::AccelFormat::R16G16Uint, {50000, 65535, 0, 1}},
+            {webgl::AccelFormat::R16G16Sint, {static_cast<uint32_t>(-30000), 30000, 0, 1}},
+            {webgl::AccelFormat::Rgba16Uint, {1, 65535, 40000, 65000}},
+            {webgl::AccelFormat::Rgba16Sint, {static_cast<uint32_t>(-32768), 32767, static_cast<uint32_t>(-1), 0}},
+            {webgl::AccelFormat::R32Uint, {0x12345678u, 0, 0, 1}},
+            {webgl::AccelFormat::R32Sint, {static_cast<uint32_t>(-1234567), 0, 0, 1}},
+            {webgl::AccelFormat::R32G32Uint, {0x12345678u, 0x00ABCDEFu, 0, 1}},
+            {webgl::AccelFormat::R32G32Sint, {static_cast<uint32_t>(-100000), 200000, 0, 1}},
+            {webgl::AccelFormat::Rgba32Uint, {0x12345678u, 0x00ABCDEFu, 1, 0x7F7FFFFFu}},
+            {webgl::AccelFormat::Rgba32Sint, {static_cast<uint32_t>(-100000), 200000, static_cast<uint32_t>(-1), 0}},
+            {webgl::AccelFormat::R10G10B10A2Uint, {1023, 512, 7, 3}},
+            {webgl::AccelFormat::R8Snorm, {fbits(1.0f), 0, 0, fbits(1.0f)}},
+            {webgl::AccelFormat::R8G8Snorm, {fbits(snorm8), fbits(-snorm8), 0, fbits(1.0f)}},
+            {webgl::AccelFormat::Rgba8Snorm, {fbits(snorm8), fbits(-snorm8), fbits(1.0f), fbits(-1.0f)}},
+            {webgl::AccelFormat::R16Snorm, {fbits(snorm16), 0, 0, fbits(1.0f)}},
+            {webgl::AccelFormat::R16G16Snorm, {fbits(snorm16), fbits(-snorm16), 0, fbits(1.0f)}},
+            {webgl::AccelFormat::Rgba16Snorm, {fbits(snorm16), fbits(-snorm16), fbits(1.0f), fbits(-1.0f)}},
+        };
+        for (const WideCase& w : cases) {
+          const uint32_t image = acc.create_image(2, 2, w.format, 1);
+          CHECK(image != 0);
+          if (!image) continue;
+          uint8_t texels[2 * 2 * 16] = {};
+          for (uint32_t t = 0; t < 4; ++t)
+            for (uint32_t k = 0; k < 4; ++k) put32(texels + t * 16 + k * 4, w.lanes[k]);
+          CHECK(acc.write_image(image, 0, ConstByteView(texels, sizeof texels)));
+          uint8_t back[2 * 2 * 16] = {};
+          CHECK(acc.read_image(image, ByteView(back, sizeof back)));
+          CHECK(memcmp(texels, back, sizeof texels) == 0);
+          acc.destroy_texture(image);
+        }
+        struct ClearCase {
+          webgl::AccelFormat format;
+          float rgba[4];
+          uint32_t lanes[4];
+        };
+        const ClearCase clears[] = {
+            {webgl::AccelFormat::Rgba8Uint, {1, 2, 3, 4}, {1, 2, 3, 4}},
+            {webgl::AccelFormat::R8Uint, {42, 0, 0, 0}, {42, 0, 0, 1}},
+            {webgl::AccelFormat::R16G16Sint, {-30000, 30000, 0, 0}, {static_cast<uint32_t>(-30000), 30000, 0, 1}},
+            {webgl::AccelFormat::R32Uint, {123456, 0, 0, 0}, {123456, 0, 0, 1}},
+            {webgl::AccelFormat::R10G10B10A2Uint, {1023, 512, 7, 3}, {1023, 512, 7, 3}},
+            {webgl::AccelFormat::Rgba8Snorm, {-1.0f, 0.0f, 1.0f, snorm8}, {0xBF800000u, 0, 0x3F800000u, fbits(snorm8)}},
+        };
+        for (const ClearCase& c : clears) {
+          const uint32_t image = acc.create_image(2, 2, c.format, 1);
+          CHECK(image != 0);
+          if (!image) continue;
+          webgl::AccelAttachments att;
+          att.colors[0] = image;
+          att.color_count = 1;
+          CHECK(acc.clear_images(att, true, c.rgba, false, 1.0f));
+          uint8_t back[2 * 2 * 16] = {};
+          CHECK(acc.read_image(image, ByteView(back, sizeof back)));
+          uint8_t want[16] = {};
+          for (uint32_t k = 0; k < 4; ++k) put32(want + k * 4, c.lanes[k]);
+          CHECK(memcmp(back, want, sizeof want) == 0);
+          for (uint32_t t = 1; t < 4; ++t) CHECK(memcmp(back + t * 16, want, sizeof want) == 0);
+          acc.destroy_texture(image);
+        }
+      }
+
       // Float texture handle and writing through write_texture_float.
       if (l.float_textures) {
         const uint32_t ft = acc.create_texture_float(2, 2);
@@ -1293,6 +1378,188 @@ void test_presentation() {
   CHECK(a.live == 0);
 }
 
+// Integer and signed-normalised texture formats on the device: sampling (texelFetch and texture()), integer render targets with integer
+// fragment outputs, and signed-normalised render targets. Every draw and clear must stay on the device.
+void test_integer_and_snorm_formats() {
+  HostAllocator a;
+  {
+    FakeScreen screen(16, 16);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok());
+      if (!acc.ok()) return;       // (no adapter: nothing else to check)
+      const webgl::AccelLimits l = acc.limits();
+      CHECK(l.integer_images && l.integer_textures && l.snorm_images && l.snorm_textures && l.single_channel_formats);
+      if (!l.integer_images || !l.integer_textures || !l.snorm_images || !l.snorm_textures || !l.single_channel_formats) return;
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, true, 16, 16, attrs);
+        CHECK(gl.valid());
+        if (!gl.valid()) return;
+        gl.desktop.active = true;
+        const char* vs = "#version 150\nin vec2 pos; void main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n";
+        const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+        const auto bind_program = [&](const char* fs) {
+          const uint32_t p = make_program(gl, vs, fs);
+          double linked = 0;
+          gl.program_status(p, 0x8B82, &linked);
+          CHECK(linked != 0);
+          gl.use_program(p);
+          const uint32_t vb = gl.create_buffer();
+          gl.bind_buffer(0x8892, vb);
+          gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(quad), sizeof quad), 0, 0x88E4);
+          const int32_t loc = gl.get_attrib_location(p, "pos");
+          CHECK(loc >= 0);
+          if (loc >= 0) {
+            gl.enable_vertex_attrib(static_cast<uint32_t>(loc), true);
+            gl.vertex_attrib_pointer(static_cast<uint32_t>(loc), 2, 0x1406, false, 8, 0, false);
+          }
+          return p;
+        };
+        const auto draw = [&]() { gl.draw_arrays(5, 0, 4, 1); };
+        const auto make_fbo = [&](uint32_t tex) -> uint32_t {
+          const uint32_t fbo = gl.create_framebuffer();
+          gl.bind_framebuffer(0x8D40, fbo);
+          gl.framebuffer_texture(0x8D40, 0x8CE0, 0x0DE1, tex, 0, 0);
+          const uint32_t b = 0x8CE0;
+          gl.draw_buffers(ArrayView<const uint32_t>(&b, 1));
+          CHECK(gl.check_framebuffer_status(0x8D40) == 0x8CD5);
+          gl.viewport(0, 0, 4, 4);
+          return fbo;
+        };
+        const auto read_float = [&](float out[4]) { gl.read_pixels(0, 0, 1, 1, 0x1908, 0x1406, ByteView(reinterpret_cast<uint8_t*>(out), 16)); };
+        const auto read_uint8 = [&](uint8_t out[4]) { gl.read_pixels(0, 0, 1, 1, 0x8D99, 0x1401, ByteView(out, 4)); };
+        const auto read_sint8 = [&](int8_t out[4]) { gl.read_pixels(0, 0, 1, 1, 0x8D99, 0x1400, ByteView(reinterpret_cast<uint8_t*>(out), 4)); };
+
+        // Integer textures sampled to the default framebuffer (texelFetch) and to a float render target (texture()).
+        gl.viewport(0, 0, 16, 16);
+        const uint32_t uint_tex = gl.create_texture();
+        gl.bind_texture(0x0DE1, uint_tex);
+        const uint8_t uint_data[16] = {1, 2, 3, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120};
+        gl.tex_image(0x0DE1, 0, 0x8D7C, 2, 2, 1, 0, 0x8D99, 0x1401, ConstByteView(uint_data, sizeof uint_data), true, false);
+        gl.tex_parameter(0x0DE1, 0x2801, 0x2600);
+        gl.tex_parameter(0x0DE1, 0x2800, 0x2600);
+        bind_program("#version 150\nuniform usampler2D t; out vec4 o; void main(){ uvec4 v = texelFetch(t, ivec2(0, 0), 0);"
+                     " o = vec4(float(v.x) / 255.0, float(v.y) / 255.0, float(v.z) / 255.0, 1.0); }\n");
+        draw();
+        uint8_t px[4] = {};
+        gl.read_pixels(0, 8, 1, 1, 0x1908, 0x1401, ByteView(px, 4));
+        CHECK(px[0] == 1 && px[1] == 2 && px[2] == 3 && px[3] == 255);
+
+        const uint32_t float_tex = gl.create_texture();
+        gl.bind_texture(0x0DE1, float_tex);
+        gl.tex_image(0x0DE1, 0, 0x8814, 4, 4, 1, 0, 0x1908, 0x1406, ConstByteView(), false, false);
+        gl.tex_parameter(0x0DE1, 0x2801, 0x2600);
+        gl.tex_parameter(0x0DE1, 0x2800, 0x2600);
+        const uint32_t float_fbo = make_fbo(float_tex);
+        gl.active_texture(0x84C0);
+        gl.bind_texture(0x0DE1, uint_tex);
+        bind_program("#version 150\nuniform usampler2D t; out vec4 o; void main(){ uvec4 v = texture(t, vec2(0.25, 0.25)); o = vec4(v); }\n");
+        draw();
+        float got[4] = {};
+        read_float(got);
+        CHECK(got[0] == 1.0f && got[1] == 2.0f && got[2] == 3.0f && got[3] == 255.0f);
+
+        // Signed integer texture sampling.
+        const uint32_t sint_tex = gl.create_texture();
+        gl.bind_texture(0x0DE1, sint_tex);
+        const int8_t sint_data[16] = {-5, 7, -100, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        gl.tex_image(0x0DE1, 0, 0x8D8E, 2, 2, 1, 0, 0x8D99, 0x1400, ConstByteView(reinterpret_cast<const uint8_t*>(sint_data), sizeof sint_data), true, false);
+        gl.tex_parameter(0x0DE1, 0x2801, 0x2600);
+        gl.tex_parameter(0x0DE1, 0x2800, 0x2600);
+        gl.bind_framebuffer(0x8D40, float_fbo);
+        gl.viewport(0, 0, 4, 4);
+        gl.active_texture(0x84C0);
+        gl.bind_texture(0x0DE1, sint_tex);
+        bind_program("#version 150\nuniform isampler2D t; out vec4 o; void main(){ ivec4 v = texelFetch(t, ivec2(0, 0), 0); o = vec4(v); }\n");
+        draw();
+        read_float(got);
+        CHECK(got[0] == -5.0f && got[1] == 7.0f && got[2] == -100.0f && got[3] == 127.0f);
+
+        // Signed-normalised texture sampling.
+        const uint32_t snorm_tex = gl.create_texture();
+        gl.bind_texture(0x0DE1, snorm_tex);
+        const int8_t snorm_data[16] = {-127, 0, 127, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        gl.tex_image(0x0DE1, 0, 0x8F97, 2, 2, 1, 0, 0x1908, 0x1400, ConstByteView(reinterpret_cast<const uint8_t*>(snorm_data), sizeof snorm_data), true, false);
+        gl.tex_parameter(0x0DE1, 0x2801, 0x2600);
+        gl.tex_parameter(0x0DE1, 0x2800, 0x2600);
+        gl.active_texture(0x84C0);
+        gl.bind_texture(0x0DE1, snorm_tex);
+        bind_program("#version 150\nuniform sampler2D t; out vec4 o; void main(){ o = texelFetch(t, ivec2(0, 0), 0); }\n");
+        draw();
+        read_float(got);
+        CHECK(got[0] == -1.0f && got[1] == 0.0f && got[2] == 1.0f && got[3] == 64.0f / 127.0f);
+
+        // Signed-normalised render target: clear and draw.
+        const uint32_t snorm_target = gl.create_texture();
+        gl.bind_texture(0x0DE1, snorm_target);
+        gl.tex_image(0x0DE1, 0, 0x8F97, 4, 4, 1, 0, 0x1908, 0x1400, ConstByteView(), false, false);
+        gl.tex_parameter(0x0DE1, 0x2801, 0x2600);
+        gl.tex_parameter(0x0DE1, 0x2800, 0x2600);
+        const uint32_t snorm_fbo = make_fbo(snorm_target);
+        gl.clear_color(64.0f / 127.0f, -64.0f / 127.0f, 1.0f, -1.0f);
+        gl.clear(0x4000);
+        read_float(got);
+        CHECK(fabsf(got[0] - 64.0f / 127.0f) < 1e-6f && fabsf(got[1] + 64.0f / 127.0f) < 1e-6f && got[2] == 1.0f && got[3] == -1.0f);
+        bind_program("#version 150\nout vec4 o; void main(){ o = vec4(-64.0 / 127.0, 64.0 / 127.0, 0.0, 1.0); }\n");
+        draw();
+        read_float(got);
+        CHECK(fabsf(got[0] + 64.0f / 127.0f) < 1e-6f && fabsf(got[1] - 64.0f / 127.0f) < 1e-6f && got[2] == 0.0f && got[3] == 1.0f);
+
+        // Unsigned integer render target: clear and a uint fragment output.
+        const uint32_t uint_target = gl.create_texture();
+        gl.bind_texture(0x0DE1, uint_target);
+        gl.tex_image(0x0DE1, 0, 0x8D7C, 4, 4, 1, 0, 0x8D99, 0x1401, ConstByteView(), false, false);
+        gl.tex_parameter(0x0DE1, 0x2801, 0x2600);
+        gl.tex_parameter(0x0DE1, 0x2800, 0x2600);
+        make_fbo(uint_target);
+        gl.clear_color(17, 34, 51, 255);
+        gl.clear(0x4000);
+        read_uint8(px);
+        CHECK(px[0] == 17 && px[1] == 34 && px[2] == 51 && px[3] == 255);
+        bind_program("#version 150\nout uvec4 o; void main(){ o = uvec4(9u, 200u, 3u, 255u); }\n");
+        draw();
+        read_uint8(px);
+        CHECK(px[0] == 9 && px[1] == 200 && px[2] == 3 && px[3] == 255);
+
+        // Signed integer render target: clear and an int fragment output.
+        const uint32_t sint_target = gl.create_texture();
+        gl.bind_texture(0x0DE1, sint_target);
+        gl.tex_image(0x0DE1, 0, 0x8D8E, 4, 4, 1, 0, 0x8D99, 0x1400, ConstByteView(), false, false);
+        gl.tex_parameter(0x0DE1, 0x2801, 0x2600);
+        gl.tex_parameter(0x0DE1, 0x2800, 0x2600);
+        make_fbo(sint_target);
+        gl.clear_color(-5, 7, -100, 127);
+        gl.clear(0x4000);
+        int8_t spx[4] = {};
+        read_sint8(spx);
+        CHECK(spx[0] == -5 && spx[1] == 7 && spx[2] == -100 && spx[3] == 127);
+        bind_program("#version 150\nout ivec4 o; void main(){ o = ivec4(-1, 2, -3, 127); }\n");
+        draw();
+        read_sint8(spx);
+        CHECK(spx[0] == -1 && spx[1] == 2 && spx[2] == -3 && spx[3] == 127);
+
+        CHECK(gl.hardware_stats().gpu_draws > 0);
+        CHECK(gl.hardware_stats().cpu_draws == 0);
+        CHECK(gl.get_error() == 0);
+        gl.bind_framebuffer(0x8D40, 0);
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 // Phase 5 concurrency: two GL contexts bound to two transport dxgk devices use one DxgAccelerator from two threads; their resources and submissions stay apart.
 void test_bound_contexts_multithreaded() {
   HostAllocator a;
@@ -1377,6 +1644,7 @@ int main() {
   test_hull_refusal_logging();
   test_kernel_client_binding();
   test_transfers();
+  test_integer_and_snorm_formats();
   test_resident_streams();
   test_surface_fence_and_binding();
   test_presentation();

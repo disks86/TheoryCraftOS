@@ -69,6 +69,11 @@ struct AccelLimits {
   uint32_t image_colors = 0;      // colour images one draw_images may render into at once
   bool float_images = false;      // AccelFormat::Rgba16F / Rgba32F images
   bool srgb_images = false;       // AccelFormat::Rgba8Srgb images
+  bool snorm_images = false;      // signed normalised images (AccelFormat::*Snorm)
+  bool snorm_textures = false;    // signed normalised textures (AccelFormat::*Snorm)
+  bool integer_images = false;    // integer images (AccelFormat::*Uint / *Sint)
+  bool integer_textures = false;  // integer textures (AccelFormat::*Uint / *Sint)
+  bool single_channel_formats = false;   // AccelFormat::R32Uint / R32Sint
   bool sampled_depth = false;     // a Depth image can be sampled too (its depth in R)
   // create_image_layers: Depth images of several layers - drawn into and cleared a layer at a time (AccelAttachments::depth_layer), sampled as a 2D array
   // (the depth in R), read and written a layer at a time (read_image_layer / write_image_layer): the shadow maps of a cascade.
@@ -129,14 +134,21 @@ struct AccelStreams {
   int32_t vertex_offset = 0;
 };
 
-// The kinds of device image (create_image). Rgba8 (Srgb: sRGB encoded) has 8-bit channels; Rgba16F and Rgba32F floats; Depth a float depth image. Pixels go in and out
-// as w * h * 4 bytes R, G, B, A (Rgba8, Rgba8Srgb), w * h * 16 bytes of little-endian floats (Rgba16F, Rgba32F) - the row of t = 0 (window y 0) first.
-enum class AccelFormat : uint8_t { Rgba8, Rgba8Srgb, Rgba16F, Rgba32F, Depth, DepthStencil };   // (DepthStencil: AccelLimits::stencil, a depth image with an 8-bit stencil plane)
+// The kinds of device image (create_image). Rgba8 (Srgb: sRGB encoded) has 8-bit channels; Rgba16F and Rgba32F floats; *Snorm signed normalised channels;
+// *Uint and *Sint integer channels (in the shape they name: R8 / R8G8 / Rgba8, R16 / R16G16 / Rgba16, R32 / R32G32 / Rgba32, R10G10B10A2Uint); Depth a float
+// depth image. Pixels go in and out as w * h * 4 bytes R, G, B, A (Rgba8, Rgba8Srgb), or w * h * 16 bytes of four little-endian 32-bit lanes (Rgba16F,
+// Rgba32F: float bits; *Snorm: float bits; *Uint/*Sint: the integer bits), the row of t = 0 (window y 0) first.
+enum class AccelFormat : uint8_t {
+  Rgba8, Rgba8Srgb, Rgba16F, Rgba32F, Depth, DepthStencil,
+  R8Snorm, R8G8Snorm, Rgba8Snorm, R16Snorm, R16G16Snorm, Rgba16Snorm,
+  R8Uint, R8Sint, R8G8Uint, R8G8Sint, Rgba8Uint, Rgba8Sint, R16Uint, R16Sint, R16G16Uint, R16G16Sint, Rgba16Uint, Rgba16Sint,
+  R32Uint, R32Sint, R32G32Uint, R32G32Sint, Rgba32Uint, Rgba32Sint, R10G10B10A2Uint,
+};   // (DepthStencil: AccelLimits::stencil, a depth image with an 8-bit stencil plane)
 enum class AccelKind : uint8_t { Volume, Cube, Array, Plain };   // (create_layered; Plain: a 2D texture - create_texture_levels)
 // Block-compressed formats a device may sample as they are (IAccelerator::takes_blocks): S3TC/DXT1 (BC1) with alpha, DXT3, DXT5, RGTC1/2 unsigned and signed, BPTC.
 enum class AccelBlocks : uint8_t { None, Bc1, Bc1Srgb, Bc2, Bc2Srgb, Bc3, Bc3Srgb, Bc4U, Bc4S, Bc5U, Bc5S, Bc6U, Bc6S, Bc7, Bc7Srgb };
 // A sampled texture (create_texture_levels): `kind`, w x h, `layers` (a volume's slices at level 0, a cube's 6, an array's layers, 1 for Plain), `levels` levels, of
-// `format` (Rgba8, Rgba8Srgb, Rgba16F, Rgba32F) or, when `blocks` is not None, of those blocks.
+// `format` (Rgba8, Rgba8Srgb, Rgba16F, Rgba32F, *Snorm, *Uint, *Sint) or, when `blocks` is not None, of those blocks.
 struct AccelTextureDesc {
   uint32_t w = 0, h = 0, layers = 1, levels = 1;
   AccelKind kind = AccelKind::Plain;

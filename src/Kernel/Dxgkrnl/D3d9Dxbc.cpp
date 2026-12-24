@@ -1577,6 +1577,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       program->unit_texture_[u] = static_cast<uint8_t>(texture);
       program->unit_sampler_[u] = static_cast<uint8_t>(sampler);
       program->texture_kind_[u] = program->texture_kind_[texture];
+      program->texture_return_[u] = program->texture_return_[texture];
       program->texture_samples_[u] = program->texture_samples_[texture];
       if (one_d_units >> texture & 1) one_d_units |= 1u << u;
       *unit = u;
@@ -1852,21 +1853,31 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         if (v51) {
           // dcl_resource_texture2d t[ID][lower:upper], return type, space
           const uint32_t return_type = p.le32(), space = p.le32();
-          (void)return_type;
           if (!p.ok() || o.type != kOpResource || o.dims != 3) [[unlikely]] return status::kInvalidParameter;
           if (!resource_kind((token >> 11) & 0x1F, &kind) || o.index[0] >= 8 || o.index[1] != o.index[2] || o.index[1] >= graphics::kMaxTextureUnits || space != 0) [[unlikely]] return dxbc_refused(__LINE__);
           texture_register[o.index[0]] = static_cast<int32_t>(o.index[1]);
           if (((token >> 11) & 0x1F) == 2 || ((token >> 11) & 0x1F) == 7) one_d_units |= 1u << o.index[1];
           program->texture_unit_mask_ |= 1u << o.index[1];
           program->texture_kind_[o.index[1]] = kind;
+          const uint32_t rt = return_type & 0xF;
+          program->texture_return_[o.index[1]] = rt == 3 ? D3d9Program::ImageReturn::Sint : rt == 4 ? D3d9Program::ImageReturn::Uint : D3d9Program::ImageReturn::Float;
           program->texture_samples_[o.index[1]] = static_cast<uint8_t>((token >> 16) & 0x7F);
           if (graphics::is_multisampled_kind(kind)) program->extra_features3_ |= multisample_features(kind);
           continue;
         }
         if (o.type != kOpResource || o.dims != 1 || !resource_kind((token >> 11) & 0x1F, &kind) || o.index[0] >= graphics::kMaxTextureUnits) [[unlikely]] return dxbc_refused(__LINE__);   // two units
+        // (a return-type word after the operand: 5 float, 4 uint, 3 sint; absent in a program that does not give one - float)
+        uint32_t returns = 0;
+        bool has_returns = false;
+        if (!p.at_end()) {
+          returns = p.le32();
+          has_returns = p.ok();
+        }
         if (((token >> 11) & 0x1F) == 2 || ((token >> 11) & 0x1F) == 7) one_d_units |= 1u << o.index[0];
         program->texture_unit_mask_ |= 1u << o.index[0];
         program->texture_kind_[o.index[0]] = kind;
+        const uint32_t rt = returns & 0xF;
+        program->texture_return_[o.index[0]] = has_returns && rt == 3 ? D3d9Program::ImageReturn::Sint : has_returns && rt == 4 ? D3d9Program::ImageReturn::Uint : D3d9Program::ImageReturn::Float;
         program->texture_samples_[o.index[0]] = static_cast<uint8_t>((token >> 16) & 0x7F);
         if (graphics::is_multisampled_kind(kind)) program->extra_features3_ |= multisample_features(kind);
         continue;

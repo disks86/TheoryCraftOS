@@ -496,6 +496,9 @@ after_range:
     } else if (d.file == File::Sview && (w == StringView("UINT") || w == StringView("SINT") || w == StringView("UNORM") || w == StringView("SNORM"))) {
       d.return_type = w == StringView("UINT") ? ReturnType::Uint : w == StringView("SINT") ? ReturnType::Sint : w == StringView("UNORM") ? ReturnType::Unorm : ReturnType::Snorm;
       while (c.take(',')) c.word();
+    } else if (d.file == File::Out && (w == StringView("FLOAT") || w == StringView("UINT") || w == StringView("SINT"))) {
+      d.return_type = w == StringView("UINT") ? ReturnType::Uint : w == StringView("SINT") ? ReturnType::Sint : ReturnType::Float;
+      while (c.take(',')) c.word();
     } else if (d.file == File::Image && lookup(kFormats, w, &fmt)) {
       d.format = fmt.format;
     } else if (w == StringView("WR")) {

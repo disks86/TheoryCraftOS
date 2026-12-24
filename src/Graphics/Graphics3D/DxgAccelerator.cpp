@@ -2,6 +2,7 @@
 #include <cstring>
 #include "Graphics/Graphics3D/DxgAccelerator.hpp"
 #include "Graphics/Graphics3D/Mipmaps.hpp"
+#include "Graphics/WidePixels.hpp"
 #include "Kernel/Dxgkrnl/CommandStream.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "WebGl/DxbcTranslator.hpp"
@@ -13,10 +14,6 @@ namespace {
 bool finite_within(float v, float limit) { return v == v && v >= -limit && v <= limit; }
 
 inline uint32_t read_le32(const uint8_t* p) { return uint32_t{p[0]} | uint32_t{p[1]} << 8 | uint32_t{p[2]} << 16 | uint32_t{p[3]} << 24; }
-inline void write_le16(uint8_t* p, uint16_t v) {
-  p[0] = static_cast<uint8_t>(v);
-  p[1] = static_cast<uint8_t>(v >> 8);
-}
 inline void write_le32(uint8_t* p, uint32_t v) {
   p[0] = static_cast<uint8_t>(v);
   p[1] = static_cast<uint8_t>(v >> 8);
@@ -39,18 +36,6 @@ void copy_bgra_to_rgba(uint8_t* dst, const uint8_t* src, uint64_t texels) {
     dst[i * 4 + 1] = src[i * 4 + 1];
     dst[i * 4 + 2] = src[i * 4];
     dst[i * 4 + 3] = src[i * 4 + 3];
-  }
-}
-void copy_float_to_half(uint8_t* dst, const uint8_t* src, uint64_t texels) {
-  for (uint64_t i = 0; i < texels * 4; ++i) {
-    const float f = __builtin_bit_cast(float, read_le32(src + i * 4));
-    write_le16(dst + i * 2, graphics::float_to_half(f));
-  }
-}
-void copy_half_to_float(uint8_t* dst, const uint8_t* src, uint64_t texels) {
-  for (uint64_t i = 0; i < texels * 4; ++i) {
-    const uint16_t h = uint16_t{src[i * 2]} | uint16_t{src[i * 2 + 1]} << 8;
-    write_le32(dst + i * 4, __builtin_bit_cast(uint32_t, graphics::half_to_float(h)));
   }
 }
 
@@ -78,11 +63,76 @@ dxgk::Format dxg_format(webgl::AccelFormat f) {
     case AccelFormat::Rgba32F: return dxgk::Format::A32B32G32R32F;
     case AccelFormat::Depth: return dxgk::Format::D32Float;
     case AccelFormat::DepthStencil: return dxgk::Format::D24S8;
+    case AccelFormat::R8Snorm: return dxgk::Format::R8Snorm;
+    case AccelFormat::R8G8Snorm: return dxgk::Format::R8G8Snorm;
+    case AccelFormat::Rgba8Snorm: return dxgk::Format::R8G8B8A8Snorm;
+    case AccelFormat::R16Snorm: return dxgk::Format::R16Snorm;
+    case AccelFormat::R16G16Snorm: return dxgk::Format::R16G16Snorm;
+    case AccelFormat::Rgba16Snorm: return dxgk::Format::A16B16G16R16Snorm;
+    case AccelFormat::R8Uint: return dxgk::Format::R8Uint;
+    case AccelFormat::R8Sint: return dxgk::Format::R8Sint;
+    case AccelFormat::R8G8Uint: return dxgk::Format::R8G8Uint;
+    case AccelFormat::R8G8Sint: return dxgk::Format::R8G8Sint;
+    case AccelFormat::Rgba8Uint: return dxgk::Format::A8B8G8R8Uint;
+    case AccelFormat::Rgba8Sint: return dxgk::Format::R8G8B8A8Sint;
+    case AccelFormat::R16Uint: return dxgk::Format::R16Uint;
+    case AccelFormat::R16Sint: return dxgk::Format::R16Sint;
+    case AccelFormat::R16G16Uint: return dxgk::Format::R16G16Uint;
+    case AccelFormat::R16G16Sint: return dxgk::Format::R16G16Sint;
+    case AccelFormat::Rgba16Uint: return dxgk::Format::A16B16G16R16Uint;
+    case AccelFormat::Rgba16Sint: return dxgk::Format::A16B16G16R16Sint;
+    case AccelFormat::R32Uint: return dxgk::Format::R32Uint;
+    case AccelFormat::R32Sint: return dxgk::Format::R32Sint;
+    case AccelFormat::R32G32Uint: return dxgk::Format::R32G32Uint;
+    case AccelFormat::R32G32Sint: return dxgk::Format::R32G32Sint;
+    case AccelFormat::Rgba32Uint: return dxgk::Format::A32B32G32R32Uint;
+    case AccelFormat::Rgba32Sint: return dxgk::Format::A32B32G32R32Sint;
+    case AccelFormat::R10G10B10A2Uint: return dxgk::Format::R10G10B10A2Uint;
   }
   return dxgk::Format::Unknown;
 }
 bool is_float_format(webgl::AccelFormat f) { return f == webgl::AccelFormat::Rgba16F || f == webgl::AccelFormat::Rgba32F; }
 bool is_depth_format(webgl::AccelFormat f) { return f == webgl::AccelFormat::Depth || f == webgl::AccelFormat::DepthStencil; }
+bool is_snorm_format(webgl::AccelFormat f) {
+  using webgl::AccelFormat;
+  return f == AccelFormat::R8Snorm || f == AccelFormat::R8G8Snorm || f == AccelFormat::Rgba8Snorm || f == AccelFormat::R16Snorm || f == AccelFormat::R16G16Snorm ||
+         f == AccelFormat::Rgba16Snorm;
+}
+bool is_integer_format(webgl::AccelFormat f) { return dxgk::is_integer(dxg_format(f)); }
+// The device's memory format of a wide store (the same format Graphics/WidePixels.hpp names).
+graphics::Format store_format(webgl::AccelFormat f) {
+  using webgl::AccelFormat;
+  switch (f) {
+    case AccelFormat::Rgba16F: return graphics::Format::R16G16B16A16Float;
+    case AccelFormat::Rgba32F: return graphics::Format::R32G32B32A32Float;
+    case AccelFormat::R8Snorm: return graphics::Format::R8Snorm;
+    case AccelFormat::R8G8Snorm: return graphics::Format::R8G8Snorm;
+    case AccelFormat::Rgba8Snorm: return graphics::Format::R8G8B8A8Snorm;
+    case AccelFormat::R16Snorm: return graphics::Format::R16Snorm;
+    case AccelFormat::R16G16Snorm: return graphics::Format::R16G16Snorm;
+    case AccelFormat::Rgba16Snorm: return graphics::Format::R16G16B16A16Snorm;
+    case AccelFormat::R8Uint: return graphics::Format::R8Uint;
+    case AccelFormat::R8Sint: return graphics::Format::R8Sint;
+    case AccelFormat::R8G8Uint: return graphics::Format::R8G8Uint;
+    case AccelFormat::R8G8Sint: return graphics::Format::R8G8Sint;
+    case AccelFormat::Rgba8Uint: return graphics::Format::R8G8B8A8Uint;
+    case AccelFormat::Rgba8Sint: return graphics::Format::R8G8B8A8Sint;
+    case AccelFormat::R16Uint: return graphics::Format::R16Uint;
+    case AccelFormat::R16Sint: return graphics::Format::R16Sint;
+    case AccelFormat::R16G16Uint: return graphics::Format::R16G16Uint;
+    case AccelFormat::R16G16Sint: return graphics::Format::R16G16Sint;
+    case AccelFormat::Rgba16Uint: return graphics::Format::R16G16B16A16Uint;
+    case AccelFormat::Rgba16Sint: return graphics::Format::R16G16B16A16Sint;
+    case AccelFormat::R32Uint: return graphics::Format::R32Uint;
+    case AccelFormat::R32Sint: return graphics::Format::R32Sint;
+    case AccelFormat::R32G32Uint: return graphics::Format::R32G32Uint;
+    case AccelFormat::R32G32Sint: return graphics::Format::R32G32Sint;
+    case AccelFormat::Rgba32Uint: return graphics::Format::R32G32B32A32Uint;
+    case AccelFormat::Rgba32Sint: return graphics::Format::R32G32B32A32Sint;
+    case AccelFormat::R10G10B10A2Uint: return graphics::Format::R10G10B10A2Uint;
+    default: return graphics::Format::Undefined;
+  }
+}
 
 graphics::TextureKind dxg_kind(webgl::AccelKind kind) {
   using webgl::AccelKind;
@@ -724,6 +774,9 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   if (l.image_colors == 0) l.image_colors = 1;
   l.float_images = l.float_textures;
   l.srgb_images = (f & graphics::kFeatureSrgbFormats) != 0;
+  l.snorm_images = l.snorm_textures = (f & graphics::kFeatureSnormFormats) != 0;
+  l.integer_images = l.integer_textures = (f & graphics::kFeatureIntegerFormats) != 0;
+  l.single_channel_formats = (f2 & graphics::kFeature2SingleChannelFormats) != 0;
   l.sampled_depth = (f2 & graphics::kFeature2DepthTextures) != 0 && caps.textures;
   l.layered_depth = false;
   l.mip_images = caps.mipmaps;
@@ -1173,6 +1226,11 @@ uint32_t DxgAccelerator::create_image(uint32_t w, uint32_t h, webgl::AccelFormat
     if (!limits_.float_images) return 0;
   } else if (format == AccelFormat::Rgba8Srgb) {
     if (!limits_.srgb_images) return 0;
+  } else if (is_snorm_format(format)) {
+    if (!limits_.snorm_images) return 0;
+  } else if (is_integer_format(format)) {
+    if (!limits_.integer_images) return 0;
+    if ((format == AccelFormat::R32Uint || format == AccelFormat::R32Sint) && !limits_.single_channel_formats) return 0;
   } else if (format == AccelFormat::Depth) {
     if (levels != 1) return 0;
   } else if (format == AccelFormat::DepthStencil) {
@@ -1242,7 +1300,14 @@ uint32_t DxgAccelerator::create_texture_levels(const webgl::AccelTextureDesc& de
   using webgl::AccelFormat;
   if ((desc.format == AccelFormat::Rgba16F || desc.format == AccelFormat::Rgba32F) && !limits_.float_textures) return 0;
   if (desc.format == AccelFormat::Rgba8Srgb && !limits_.srgb_images) return 0;
-  if (desc.format != AccelFormat::Rgba8 && desc.format != AccelFormat::Rgba8Srgb && desc.format != AccelFormat::Rgba16F && desc.format != AccelFormat::Rgba32F) return 0;
+  if (is_snorm_format(desc.format) && !limits_.snorm_textures) return 0;
+  if (is_integer_format(desc.format)) {
+    if (!limits_.integer_textures) return 0;
+    if ((desc.format == AccelFormat::R32Uint || desc.format == AccelFormat::R32Sint) && !limits_.single_channel_formats) return 0;
+  }
+  if (desc.format != AccelFormat::Rgba8 && desc.format != AccelFormat::Rgba8Srgb && desc.format != AccelFormat::Rgba16F && desc.format != AccelFormat::Rgba32F && !is_snorm_format(desc.format) &&
+      !is_integer_format(desc.format))
+    return 0;
   kernel::ScopedRecursiveMutex guard(lock_);
   const dxgk::Handle alloc = make_image(desc.format, desc.w, desc.h, desc.layers, desc.kind, desc.levels, dxgk::kAllocTexture);
   if (!alloc) return 0;
@@ -1822,12 +1887,14 @@ bool DxgAccelerator::upload_level(Texture& t, uint32_t level, uint32_t layer, Co
   const uint32_t w = mip_extent(t.width, level), h = mip_extent(t.height, level);
   if (layer >= level_layer_count(t.kind, t.layers, level)) return false;
   const uint64_t texels = uint64_t{w} * h;
-  const bool floats = is_float_format(t.format);
-  const uint64_t in_texel = floats ? 16 : 4;
+  const bool narrow8 = t.format == webgl::AccelFormat::Rgba8 || t.format == webgl::AccelFormat::Rgba8Srgb;
+  const uint64_t in_texel = narrow8 ? 4 : 16;
   if (data.size() != texels * in_texel) return false;
+  const dxgk::Format dxf = dxg_format(t.format);
+  if (dxf == dxgk::Format::Unknown) return false;
   dxgk::LockResult lr;
   if (!owned(t.pid, t.device) || kernel_.lock(t.pid, t.alloc, discard ? dxgk::kLockDiscard : 0, level, &lr) != dxgk::status::kSuccess) return false;
-  const uint32_t out_texel = t.format == webgl::AccelFormat::Rgba16F ? 8 : t.format == webgl::AccelFormat::Rgba32F ? 16 : 4;
+  const uint32_t out_texel = dxgk::pixel_bytes(dxf);
   const uint64_t row_bytes = uint64_t{w} * out_texel;
   const uint64_t pitch = lr.pitch ? lr.pitch : row_bytes;
   const uint64_t offset = uint64_t{layer} * pitch * h;
@@ -1835,15 +1902,20 @@ bool DxgAccelerator::upload_level(Texture& t, uint32_t level, uint32_t layer, Co
   if (ok) {
     uint8_t* const base = lr.data.data() + offset;
     const uint8_t* const src = data.data();
+    const graphics::Format gf = store_format(t.format);
     for (uint32_t y = 0; y < h && ok; ++y) {
       uint8_t* const dst_row = base + uint64_t{y} * pitch;
       const uint8_t* const src_row = src + uint64_t{y} * w * in_texel;
-      if (t.format == webgl::AccelFormat::Rgba8 || t.format == webgl::AccelFormat::Rgba8Srgb) {
+      if (narrow8) {
         copy_rgba_to_bgra(dst_row, src_row, w);
-      } else if (t.format == webgl::AccelFormat::Rgba32F) {
-        for (uint64_t i = 0; i < row_bytes; ++i) dst_row[i] = src_row[i];
       } else {
-        copy_float_to_half(dst_row, src_row, w);
+        for (uint32_t x = 0; x < w; ++x) {
+          const uint8_t* const lane = src_row + uint64_t{x} * 16;
+          const graphics::Vec4 c{__builtin_bit_cast(float, read_le32(lane)), __builtin_bit_cast(float, read_le32(lane + 4)),
+                                 __builtin_bit_cast(float, read_le32(lane + 8)), __builtin_bit_cast(float, read_le32(lane + 12))};
+          ByteWriter writer{ByteView(dst_row + uint64_t{x} * out_texel, out_texel)};
+          graphics::encode_wide_pixel(gf, c, writer);
+        }
       }
     }
   }
@@ -1857,12 +1929,14 @@ bool DxgAccelerator::download_level(Texture& t, uint32_t level, uint32_t layer, 
   const uint32_t w = mip_extent(t.width, level), h = mip_extent(t.height, level);
   if (layer >= level_layer_count(t.kind, t.layers, level)) return false;
   const uint64_t texels = uint64_t{w} * h;
-  const bool floats = is_float_format(t.format);
-  const uint64_t out_texel = floats ? 16 : 4;
+  const bool narrow8 = t.format == webgl::AccelFormat::Rgba8 || t.format == webgl::AccelFormat::Rgba8Srgb;
+  const uint64_t out_texel = narrow8 ? 4 : 16;
   if (out.size() != texels * out_texel) return false;
+  const dxgk::Format dxf = dxg_format(t.format);
+  if (dxf == dxgk::Format::Unknown) return false;
   dxgk::LockResult lr;
   if (!owned(t.pid, t.device) || kernel_.lock(t.pid, t.alloc, dxgk::kLockReadOnly, level, &lr) != dxgk::status::kSuccess) return false;
-  const uint32_t in_texel = t.format == webgl::AccelFormat::Rgba16F ? 8 : t.format == webgl::AccelFormat::Rgba32F ? 16 : 4;
+  const uint32_t in_texel = dxgk::pixel_bytes(dxf);
   const uint64_t row_bytes = uint64_t{w} * in_texel;
   const uint64_t pitch = lr.pitch ? lr.pitch : row_bytes;
   const uint64_t offset = uint64_t{layer} * pitch * h;
@@ -1870,15 +1944,22 @@ bool DxgAccelerator::download_level(Texture& t, uint32_t level, uint32_t layer, 
   if (ok) {
     const uint8_t* const base = lr.data.data() + offset;
     uint8_t* const dst = out.data();
+    const graphics::Format gf = store_format(t.format);
     for (uint32_t y = 0; y < h && ok; ++y) {
       const uint8_t* const src_row = base + uint64_t{y} * pitch;
       uint8_t* const dst_row = dst + uint64_t{y} * w * out_texel;
-      if (t.format == webgl::AccelFormat::Rgba8 || t.format == webgl::AccelFormat::Rgba8Srgb) {
+      if (narrow8) {
         copy_bgra_to_rgba(dst_row, src_row, w);
-      } else if (t.format == webgl::AccelFormat::Rgba32F) {
-        for (uint64_t i = 0; i < row_bytes; ++i) dst_row[i] = src_row[i];
       } else {
-        copy_half_to_float(dst_row, src_row, w);
+        for (uint32_t x = 0; x < w; ++x) {
+          ByteReader reader{ConstByteView(src_row + uint64_t{x} * in_texel, in_texel)};
+          const graphics::Vec4 c = graphics::decode_wide_pixel(gf, reader);
+          uint8_t* const lane = dst_row + uint64_t{x} * 16;
+          write_le32(lane, __builtin_bit_cast(uint32_t, c.x));
+          write_le32(lane + 4, __builtin_bit_cast(uint32_t, c.y));
+          write_le32(lane + 8, __builtin_bit_cast(uint32_t, c.z));
+          write_le32(lane + 12, __builtin_bit_cast(uint32_t, c.w));
+        }
       }
     }
   }
@@ -2634,10 +2715,14 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
   if (cd > 1.0f) cd = 1.0f;
   const uint32_t flags =
       (clear_color ? dxgk::kPassClearColor : 0) | (clear_depth ? dxgk::kPassClearDepth : 0) | (clear_stencil ? dxgk::kPassClearStencil : 0);
+  graphics::Vec4 clear_value{clear_color ? rgba[0] : 0.0f, clear_color ? rgba[1] : 0.0f, clear_color ? rgba[2] : 0.0f, clear_color ? rgba[3] : 0.0f};
+  if (clear_color && dxgk::is_integer(color_format)) {
+    // (an integer target takes the clear colour as its integer bits, as the CPU does: truncate to a 32-bit integer and keep its bits)
+    const auto packed = [](float v) { return __builtin_bit_cast(float, static_cast<uint32_t>(static_cast<int32_t>(v))); };
+    clear_value = graphics::Vec4{packed(rgba[0]), packed(rgba[1]), packed(rgba[2]), packed(rgba[3])};
+  }
   dxgk::CommandWriter& wcmd = stream_;
-  begin_pass(wcmd, ci, ei, count, di, flags,
-             graphics::Vec4{clear_color ? rgba[0] : 0.0f, clear_color ? rgba[1] : 0.0f, clear_color ? rgba[2] : 0.0f, clear_color ? rgba[3] : 0.0f}, cd,
-             clear_stencil ? static_cast<uint32_t>(a.stencil_clear) : 0);
+  begin_pass(wcmd, ci, ei, count, di, flags, clear_value, cd, clear_stencil ? static_cast<uint32_t>(a.stencil_clear) : 0);
   wcmd.end_pass();
   if (!wcmd.ok()) return failed("out of memory for the command stream");
   return true;

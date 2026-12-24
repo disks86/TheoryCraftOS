@@ -115,6 +115,13 @@ constexpr bool is_integer(Format f) {
   }
 }
 constexpr bool is_single_channel(Format f) { return f == Format::R32Uint || f == Format::R32Sint || f == Format::R32Float; }
+constexpr bool is_signed_integer(Format f) {
+  switch (f) {
+    case Format::A32B32G32R32Sint: case Format::A16B16G16R16Sint: case Format::R32Sint: case Format::R8Sint: case Format::R8G8Sint: case Format::R8G8B8A8Sint:
+    case Format::R16Sint: case Format::R16G16Sint: case Format::R32G32Sint: case Format::R32G32B32Sint: return true;
+    default: return false;
+  }
+}
 // Formats that are read and written as Vec4s (no 32-bit words), one level.
 constexpr bool is_wide(Format f) { return is_float(f) || f == Format::A16B16G16R16 || f == Format::A16B16G16R16Snorm || f == Format::A2B10G10R10 || is_integer(f) || f == Format::R32Float || is_extra_wide(f); }
 constexpr bool is_color(Format f) { return f == Format::A8R8G8B8 || f == Format::X8R8G8B8 || f == Format::A8B8G8R8 || f == Format::X8B8G8R8 || is_srgb(f) || is_wide(f) || is_packed32(f); }

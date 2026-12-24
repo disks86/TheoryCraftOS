@@ -53,10 +53,11 @@ struct TgsiLimits {
   uint32_t colors = 1;             // the colour outputs a fragment shader may have (OUT[0 .. colors - 1], COLOR[n]: draw buffer n)
 };
 
-// A colour output of a fragment shader: its slot in the shader's private region and the draw buffer (location) the program's link gave it.
+// A colour output of a fragment shader: its slot in the shader's private region, the draw buffer (location) the program's link gave it, and its type.
 struct TgsiOutput {
   uint32_t slot = 0;
   int32_t location = 0;
+  shader::Base base = shader::Base::Float;
 };
 constexpr uint32_t kTgsiMaxColors = 8;
 
@@ -107,6 +108,7 @@ struct TgsiSampler {
   int32_t params = -1;   // the first of those rows, when the sampler has them (shadow, or a rectangle: row 1 turns texels into the device's coordinates)
   // texelFetch reads it (TXF of a level, a sample of a multisampled texture): the device's texture has all of the texture's levels, whatever its filter
   bool fetch = false;
+  shader::Base texel = shader::Base::Float;   // what a sample of the texture is: Float, Int or Uint
 };
 // TgsiConstant::stage of the samplers' rows (TgsiSampler::params): slot 4 i + r is row r of sampler i.
 constexpr uint8_t kTgsiSamplerParams = 7;
@@ -182,6 +184,7 @@ struct TgsiProgram {
   uint32_t fail_line = 0;
   uint8_t fail_stage = 0xFF;
   uint32_t color_outputs = 1;     // the fragment shader's colour outputs: OUT[0 .. color_outputs - 1] are COLOR[0 ..] (draw buffers 0 ..); gl_FragDepth comes after them
+  uint8_t color_kind[kTgsiMaxColors] = {};   // per draw buffer: 0 float, 1 int, 2 uint (the type of its COLOR output)
   uint32_t point_size_reg = 0xFFFFFFFFu;   // the last stage's gl_PointSize output register (0xFFFFFFFF: none)
   int32_t point_coord_in = -1;    // a fragment shader's gl_PointCoord input (PCOORD)
   int32_t prim_id_in = -1;        // a fragment shader's gl_PrimitiveID input (PRIM_ID)
