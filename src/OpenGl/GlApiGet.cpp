@@ -59,13 +59,13 @@ uint64_t GlApi::glGetString(GLenum name) {
   switch (name) {
     case GL_VENDOR: return client_string("TheoryCraftOS");
     case GL_RENDERER: {
-      // (with a 3D accelerator, the draws it can take run on it: GlAccel.cpp)
+      // (the Dxgkrnl adapter installed for GL: DxgAccelerator over the display GPU's adapter, or the CPU-renderer adapter)
       const webgl::IAccelerator* acc = gl_.hw_accelerator();
       if (!acc) return client_string("TheoryCraftOS kernel GL (software)");
       if (renderer_.empty()) {
         renderer_.assign("TheoryCraftOS kernel GL (");
         renderer_.append(acc->name());
-        renderer_.append(", the CPU for what it cannot draw)");
+        renderer_.append(")");
       }
       return client_string(renderer_.c_str());
     }

@@ -567,7 +567,7 @@ the kernel side of each can be tried and timed on the machine at hand:
 - **Vulkan**: the same driver the way vulkan-1.dll drives it: SPIR-V (`src/Desktop/CubeShaders`, compiled by `scripts/gen-cube-spirv.py`) translated to DXBC by the DLL's
   own translator (built into the kernel as `src/Desktop/CubeSpirvTranslator.c`), shaders and pipelines made through `Kernel::escape`.
 - **OpenGL**: the kernel's GL (`desktop::GlCubeRenderer`): the GL command stream opengl32.dll writes, run by `opengl::GlService` in a context and window surface of the
-  window's own process, the frame shown with a swap and read with `read_front`. It always draws on the CPU.
+  window's own process, the frame shown with a swap and read with `read_front`. Its draws go through the installed `graphics::DxgAccelerator` adapter, on the GPU when the adapter draws there and on the CPU-renderer adapter otherwise.
 
 `tests/run_host_tests.sh CubeRendererTest` checks that the three give the same picture on the software device. Every few seconds the window writes a `3D Test:` line
 (frames per second, average frame time, the device and the API) to the debug console.

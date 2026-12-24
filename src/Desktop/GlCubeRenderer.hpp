@@ -52,7 +52,7 @@ class GlCubeRenderer final : public ICubeRenderer {
   uint32_t height() const override { return height_; }
   // Whether the last frame's draws ran on the 3D hardware (the kernel GL's accelerator), and its name then.
   bool accelerated() const override { return accelerated_; }
-  const char* device_name() const override { return accelerated_ && accelerator_ ? accelerator_ : "kernel GL rasterizer"; }
+  const char* device_name() const override { return accelerated_ && accelerator_ ? accelerator_ : "kernel GL (CPU renderer)"; }
   bool texture_available() const override { return texture_available_; }
   bool last_textured() const override { return last_textured_; }
   bool render(float angle, bool textured, CubeFrameTimes* times, bool read_back) override;

@@ -2574,7 +2574,7 @@ static void test_hardware_path() {
   {
     Fixture f;
     const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
-    CHECK(renderer && strstr(renderer, "test gpu"));
+    CHECK(renderer && strcmp(renderer, "TheoryCraftOS kernel GL (test gpu)") == 0);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glColor3f(1, 0, 0);

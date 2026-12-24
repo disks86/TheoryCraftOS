@@ -7,8 +7,8 @@ a stream and hands it over. Windows programs use `opengl32.dll` (`src/Windows/op
 ```
 program ── opengl32.dll ─────────── gdi32 D3DKMT calls ──┐
            GlEntries.inc (generated)  (CreateContextVirtual ClientHint OpenGL,
-           + WGL (opengl32.c)         Escape, SubmitCommand, Present)├─ src/OpenGl/WindowsGl.cpp ── GlService ── GlApi ── webgl::GlContext ── rasterizer + shader interpreter
-program ── libEGL.so.1 ──────────── /dev/dxg TCOS_DXG_IOCTL_CALL ┘  (hooks + GL submitter)        (contexts,   (desktop GL,   (src/WebGl: objects, draws,
+           + WGL (opengl32.c)         Escape, SubmitCommand, Present)├─ src/OpenGl/WindowsGl.cpp ── GlService ── GlApi ── webgl::GlContext ── webgl::IAccelerator (DxgAccelerator) ── Dxgkrnl adapter (GPU or CPU renderer)
+program ── libEGL.so.1 ──────────── /dev/dxg TCOS_DXG_IOCTL_CALL ┘  (hooks + GL submitter)        (contexts,   (desktop GL,   (src/WebGl: objects, draws,   (DXBC, docs/OpenGLOnDxgkrnl.md)
            GlEntries.inc + EGL        (the same D3DKMT services)                                    surfaces)    fixed function, GLSL ES front end)
            (src/Linux/libegl)         (src/Process/DxgDevice.h)                                               OpenGL ES)
 ```
@@ -25,7 +25,7 @@ program ── libEGL.so.1 ──────────── /dev/dxg TCOS_DX
 | `src/OpenGl/FixedFunction.cpp` | The fixed-function pipeline as generated GLSL ES programs, one per state key (lights, texture environments and combiners, texgen, fog, clip planes, two-sided lighting, point attenuation, colour sum), cached per context. |
 | `src/OpenGl/GlslDesktop.cpp` | Desktop GLSL 1.10–3.30 to the GLSL ES dialects the front end compiles, compatibility built-ins (`gl_Vertex`, `gl_ModelViewProjectionMatrix`, `gl_TexCoord[]`, `ftransform()` ...) as declared variables the context fills. |
 | `src/OpenGl/GlSurface.*` | A window or bitmap drawable: front/back colour, depth/stencil, accumulation. |
-| `src/OpenGl/GlService.*` | All processes' contexts, share groups and surfaces; per-process lock; cleaned up at process exit. |
+| `src/OpenGl/GlService.*` | All processes' contexts, share groups and surfaces; per-process lock; cleaned up at process exit. It is the kernel side of the D3DKMT OpenGL escape and submission path. |
 | `src/OpenGl/WindowsGl.cpp` | Connects `GlService` to win32k's D3DKMT services and dxgkrnl: the ClientHint OpenGL context hooks, the GL escapes and presents, and the GL submitter the dxg-worker calls for queued streams. |
 | `src/OpenGl/GlTransport.h` | The shared wire layout of the GL transport: `TcosGlCreateData`, the GL escape operations and structures, and the fixed offsets of `D3DKMTSubmitCommand` and `D3DKMTPresent` for an OpenGL context (`opengl32.dll` and `libEGL` include it). |
 | `src/Windows/opengl32/opengl32.c` | WGL: contexts, `wglMakeCurrent` (windows and memory DCs), swaps and presenting, `wglShareLists`, `wglGetProcAddress`, `WGL_ARB_create_context(_profile)`, `WGL_ARB_pixel_format`, `WGL_ARB_extensions_string`, `WGL_ARB_make_current_read`, `WGL_EXT_swap_control`, font bitmaps. gdi32's `SwapBuffers` calls `wglSwapBuffers` when opengl32 is loaded. |
@@ -190,12 +190,19 @@ the one copy of the state in `libEGL.so.1`.
 
 ## The 3D hardware
 
-When the machine has a GPU whose 3D engine takes TGSI (in QEMU the Venus device - the host's Vulkan, which compiles the TGSI to SPIR-V, docs/Venus.md - or virgl
-without Venus; `webgl::IAccelerator`, installed by `main.cpp` as `graphics::DxgAccelerator` over a Dxgkrnl adapter), a context draws its window's default
-framebuffer there, the same way WebGL canvases do (`src/WebGl/GlAccel.cpp`, `DxbcTranslator.cpp`). On `DxgAccelerator` (phase 5 of docs/OpenGLOnDxgkrnl.md) GL buffer
-objects are device allocations bound in place by the draw (`AccelLimits::resident_buffers`, `AccelStreams`), textures and renderbuffers get their device allocation
-when their storage is defined, and draws are recorded in `dxgk::CommandWriter` streams, submitted on flush, a result needed, swap, or when full. Each
-draw is offered to the device and runs on the CPU rasterizer when the device cannot do it; the choice is per draw and never changes the result, only where the work runs.
+OpenGL draws go through the kernel Direct3D layer (`docs/OpenGLOnDxgkrnl.md`): `main.cpp` installs `graphics::DxgAccelerator`
+(`src/Graphics/Graphics3D/DxgAccelerator.cpp`) on a Dxgkrnl adapter - the display GPU's adapter when it has one, else the first adapter. Every draw, clear, copy and
+query is recorded into a `dxgk::CommandWriter` stream and run on a Dxgkrnl context of that adapter, on the GPU's device or on the CPU-renderer device. GLSL is translated
+to TGSI once (`GlAccel.cpp`, `TgsiTranslator.cpp`) and the TGSI text to DXBC (`DxbcTranslator.cpp`); Dxgkrnl turns the DXBC into the form each device takes (virgl's
+TGSI, Venus's SPIR-V, Direct3D 9 tokens, or native functions for the CPU renderer).
+
+On `DxgAccelerator` GL buffer objects are device allocations bound in place by the draw (`AccelLimits::resident_buffers`, `AccelStreams`), textures and renderbuffers
+get their device allocation when their storage is defined, and draws are recorded in `dxgk::CommandWriter` streams, submitted on flush, a result needed, swap, or when
+full. If the hardware adapter refuses a shader, stage or draw, `DxgAccelerator::ensure_fallback` moves that context once to the CPU-renderer adapter: it creates a
+Dxgkrnl device and OpenGL context there, copies the binding's targets, images, buffers, shaders and fences, logs the reason (`webgl::set_fallback_log`) and retries.
+On the CPU-renderer adapter there is no further fallback. The production build does not compile GL's CPU rasterizer: the host tests compile it only as their reference
+(`TCOS_TEST_GL_CPU_REFERENCE`) and compare it with the device.
+
 GL contexts are bound to the transport's `dxgk` device and context (`GlService::bind_context`), the default framebuffer's front/back colour, depth-stencil and
 accumulation images are named allocations of the surface's accelerator target (`IAccelerator::create_surface`), GL sync objects and queries are `dxgk` sync objects
 (fences), and deleted object handles are released through `dxgk` so queued work finishes; `process_exited` closes the process's `dxgk` devices.
@@ -314,7 +321,7 @@ accumulation images are named allocations of the surface's accelerator target (`
   and time queries (`GL_TIME_ELAPSED` and `GL_TIMESTAMP` through `glQueryCounter`: `AccelLimits::time_queries`, `IAccelerator::begin_time_query` / `end_query` /
   `query_result`; DxgAccelerator records a device `Timestamp` query at the start and end of an elapsed query and one at a counter, in nanoseconds, or GlContext
   uses the host clock when the device has no timestamp queries).
-  What it has not (primitive and time queries outside the cases above, integer textures with filtering or swizzles ...) keeps the draw on the CPU.
+  What it has not (primitive and time queries outside the cases above, integer textures with filtering or swizzles ...) refuses the draw; on a hardware adapter that moves the context once to the CPU-renderer adapter.
 - Framebuffer objects draw on the device too (`GlAccel.cpp`). Every texture and renderbuffer image can have a copy on the device (`Image::hw`, an
   `AccelImage`: `IAccelerator::create_image` of RGBA8, sRGB RGBA8, RGBA32F or depth; signed-normalised and integer formats need
   `AccelLimits::snorm_images` / `snorm_textures` and `integer_images` / `integer_textures`, with nearest filtering and the full 32-bit integer range), which draws render into (`draw_images`, up to 8 colour images, fragment
@@ -325,7 +332,7 @@ accumulation images are named allocations of the surface's accelerator target (`
   `texture_for_target` for glTexSubImage, glGenerateMipmap, glGetTexImage and the like, every draw the device refuses for all the share group's images:
   `hw_sync_images`). A whole clear of a framebuffer object is the device's (`hw_fbo_clear`; its stencil plane, which the device never uses, is cleared on the
   CPU). Depth cannot be read back from the device: after a device clear only, the CPU repeats the clear; after device draws, the CPU goes on with its older depth
-  and the device keeps its own until the CPU writes the image ("depth the device drew that the CPU then needed" in the statistics). virgl samples depth images
+  and the device keeps its own until the CPU writes the image ("depth the device drew that the CPU then needed" in the statistics). Devices with sampled depth sample depth images
   (`DeviceLimits::sampled_depth`: a depth texture a draw rendered is the shadow or depth map the next draw reads). Multisampled framebuffer objects are
   supersampled images (`Image::ss == 2`); the device renders into their stored (double size) image and the CPU resolve averages the samples. Not taken:
   layered and 3D / array framebuffer images, images of different sizes, gaps between draw buffers, `gl_FragColor` into several draw buffers, 8-bit images
@@ -336,14 +343,12 @@ accumulation images are named allocations of the surface's accelerator target (`
   base level only - a mipmapped filter reads it with the filter it has within a level), looked up with 3D, CUBE and 2D_ARRAY targets. A device without images
   (`AccelLimits::image_colors` 0) keeps the old per-context texture cache, which compares the texels at each use.
 - The picture stays on the device between draws. A clear of the whole window is done there only, and the CPU's depth and stencil clears wait until the CPU needs
-  them (`hw_fast_clear`, `hw_apply_pending_clears`). After the CPU drew (a draw the device could not take, or the first frame without a clear), the next draw
-  the device can take writes the CPU's picture up to it first (`IAccelerator::write_color`, `AccelLimits::color_upload`, `hw_upload`) and goes on there; the depth
-  stays behind, so draws with the depth test are the CPU's until a clear of the depth on the device (`hw_depth_stale_`, "the device depth is out of date"). The picture comes back to the window's image when something reads it: a swap or a front-buffer read
-  (`GlService::sync_hardware`), `glReadPixels`, a draw the device cannot take. A swap keeps the device target for the next frame, which starts again at its clear.
-- `GL_RENDERER` names the device. Each context counts its draws on the GPU and on the CPU, with why each refused one was refused (`GlContext::HardwareStats`;
+  them (`hw_fast_clear`, `hw_apply_pending_clears`). The picture comes back to the CPU image when something on the CPU reads it (`GlService::sync_hardware`,
+  `glReadPixels`, a framebuffer transfer, the host-test CPU reference); a device swap does not read it back when the window shows a picture or exports a dmabuf.
+  A swap keeps the device target for the next frame, which starts again at its clear.
+- `GL_RENDERER` names the installed adapter. Each context counts its device draws and its refused draws, with why each refusal happened (`GlContext::HardwareStats`;
   a refused built-in or assignment says which: "a built-in variable: gl_PointCoord", "assignment of a vec3 to 4 channels"); the kernel logs it every 30 frames
-  (`GlService::kReportFrames`) and when a context goes ("OpenGL: process N: 1 draws on the GPU, 9 on the CPU, 2 framebuffer object clears on the GPU" and a
-  line per reason).
+  (`GlService::kReportFrames`) and when a context goes ("OpenGL: process N: N draws on the device..." and a line per reason).
 
 ### What a draw costs
 
@@ -368,11 +373,9 @@ below, 5.4 µs after; 55 to 74 frames a second). Work whose answer is the same a
   floats taken as they are and follow each other in the words and in the rows are one copy (`hw_const_runs`: about a hundred constants of a Heaven program
   in a handful of copies).
 - **Compressed blocks.** Whether an RGB DXT1 image has a texel the device would show transparent is read from its blocks once per version of the image.
-- **Command buffers.** The accelerator records into one of up to four command buffers (`WebGlAccelerator::take_commands`). A device that goes on with
-  a submit after `submit()` returned (Venus: the submit is left running, its counts still to come) still has the buffer just submitted, and beginning that buffer again waits for it - the
-  thread that draws would run one after the other with the device's thread, not beside it, at every batch and at every frame shown. After a submit the
-  recording goes into a buffer the device is done with; only with all four at the device does a begin wait, which bounds how far ahead the recording
-  runs. (Heaven: 74 to 82 frames a second; showing a frame from 1.55 ms to 0.15 ms.)
+- **Command buffers.** The accelerator records into a `dxgk::CommandWriter` stream and `DxgAccelerator::flush_stream` submits it on the bound Dxgkrnl context
+  (`kernel_.render`); Dxgkrnl queues it as that context's work and the dxg-worker runs it. A stream is flushed when it is full, on `glFlush`/`glFinish`, before a
+  result is read, at a swap and when the bound context changes.
 
 - **Changing geometry and textures.** Timing every command on the worker showed that the many instanced draws were cheap (2.5 µs) and the time
   was in what a program changes every frame (Heaven: 82 to 108 frames a second):
@@ -380,15 +383,14 @@ below, 5.4 µs after; 55 to 74 frames a second). Work whose answer is the same a
     floats a texel and back: a 128 x 128 x 16 volume Heaven fills eleven times a second took 10.7 ms an upload, now under 1 ms.
   - *The same image again.* `glTexImage*` of the format and size an image already has keeps the storage and the device's copy (`texture_image`):
     giving the copy up waits for everything that still draws with it, and it was made anew at the next draw.
-  - *To the device.* A level of 32-bit texels is written behind the submits still running, without waiting for them (`VenusImage::write_behind`,
-    the staged writes buffers already had), and its bytes become the device's words a word at a time (`WebGlAccelerator::write_level`).
+  - *To the device.* A level or layer of a texture allocation is written through the Dxgkrnl allocation lock (`DxgAccelerator::upload_level`), converting
+    8-bit RGBA to the allocation's B, G, R, A memory order or encoding wide texels with `graphics::encode_wide_pixel`.
   - *Vertex data laid out anew.* The loops that turn an array into four floats a vertex copy a fixed number of bytes for each number of components,
     take a normalized byte's float from a table and a half float's bits inline, and choose between vertices and instances once a loop
     (`GlAccel.cpp`, `float_lanes`, `half_lanes`, `kByteFloats`); the bytes of a draw are hashed 32 at a time in four sums (`LayoutHash::bytes`).
 
-- **What a draw tells the device.** A draw records only the state that differs from the draw before it in its render pass - the pipeline, the
-  vertex buffers, each texture unit, the viewport, the scissor, the topology (`WebGlAccelerator::Sent`); a pass starts with nothing taken as set.
-  A recorded command is 456 bytes that the device's thread reads again: thirteen a draw became about five.
+- **What a draw tells the device.** A draw records a render pass around its pipeline, vertex and index buffers (when resident streams are used), pushed constants,
+  every texture unit with its sampler state, the viewport, the scissor and the topology, then the draw command (`DxgAccelerator::draw_pass`).
 - **Index ranges.** The least and largest index of a draw's indices are kept in a table of 8192 places, two for each question
   (`GlContext::index_range`); 1024 places were fewer than a scene's draws, and a draw that lost its place read its indices again every frame.
 - **Showing the frame.** A window's picture is copied into the screen by `FramebufferGpu::blit`, four pixels at a time (GCC vector types: SSE2 or
@@ -453,20 +455,24 @@ The desktop's 3D Test can draw its cube through the kernel GL path (the command 
 
 ## Not done
 
-- OpenGL does not go through the kernel Direct3D layer: it has its own entry points, CPU rasterizer and TGSI-only accelerator on the display GPU. The plan to
-  move it onto Dxgkrnl is [OpenGLOnDxgkrnl.md](OpenGLOnDxgkrnl.md).
+- OpenGL goes through the kernel Direct3D layer ([OpenGLOnDxgkrnl.md](OpenGLOnDxgkrnl.md)): Dxgkrnl contexts, allocations, command streams, presentation and the
+  CPU-renderer adapter fallback are built. What is not done from that plan is section 7: GL still reports version 3.3 and fixed limits and extension lists instead
+  of following each adapter's `AdapterCaps` and `DeviceFeature` bits. Client-memory arrays, quads and polygons still go into a fresh vertex allocation for each
+  draw (no ring allocation yet).
 
 - GLSL: doubles (so none in transform feedback either), compute shaders, subroutines, SSBOs/images, implicit conversions beyond prototypes; viewport arrays,
-  layered 1D array textures; unnamed blocks' members captured by xfb layouts are reported as `Block.member`. `gl_Layer` / `gl_ViewportIndex` read by a fragment
-  shader run on the CPU (the TGSI translator has no system input for them), and `samplerBuffer` draws do too.
+  layered 1D array textures; unnamed blocks' members captured by xfb layouts are reported as `Block.member`. Fragment `gl_Layer` / `gl_ViewportIndex` reads and
+  `samplerBuffer` draws work on the host-test CPU reference only: the TGSI/DXBC device translator refuses them (the fragment stage has no system input for them
+  there, and buffer textures are not translated), so on a Dxgkrnl adapter they are an open gap.
 - Clip distances (`gl_ClipDistance` with `GL_CLIP_DISTANCEi`, a compatibility shader's `gl_ClipVertex` against the user planes, or `gl_Position` when it writes neither) are
   tested per fragment, as interpolated varyings, like the fixed-function clip planes; a primitive is not cut geometrically.
-- The 3D hardware takes only part of GL (see "The 3D hardware"): the translator has no structure varyings between the extra stages, samplers in
-  structures, texture kinds other than 1D / 2D / rectangle, vertex-shader textures, recursion, `continue`
-  inside a `switch` or 4 x 4 `inverse`; no mipmaps of 3D, cube or array textures there, no shadow lookups of them; for layouts the adapter's vertex fetch
-  cannot express (integer-converted, BGRA, client arrays,
-  quads/polygons, selection/feedback) vertices are still assembled on the CPU and kept; the picture is read
-  back at each swap (no zero-copy present into the window). Only virgl takes TGSI today (the AMD GCN compiler takes a subset).
+- The device path takes only part of GL (see "The 3D hardware"): the translator has no samplers in structures, texture kinds other than 1D / 2D / rectangle in some
+  combinations, vertex-shader textures, recursion, `continue` inside a `switch` or 4 x 4 `inverse`; mipmaps of 3D, cube or array textures are limited to what the
+  adapter takes, and so are shadow lookups of them; for layouts the adapter's vertex fetch cannot express (integer-converted, BGRA, client arrays, quads/polygons)
+  vertices are still assembled on the CPU and sent to the device. Dxgkrnl adapters take DXBC converted by `DxbcTranslator.cpp` (from the GL translator's TGSI), which
+  Dxgkrnl's back ends turn into each device's form: virgl TGSI, Venus SPIR-V, SVGA3D tokens, and the CPU renderer's native functions. Intel Gen9 and V3D still take
+  only fixed shader kernels in Dxgkrnl, so GL on them uses the CPU-renderer adapter. Selection and feedback stay on the CPU; the picture is read back only for GDI
+  bitmaps, memory DCs and other windows that cannot show a device picture (desktop windows and Wayland/GBM surfaces present the device image without a CPU copy).
 - No `KHR_debug` callbacks (a kernel cannot call into the program), no multisampling, `wglUseFontOutlines`, overlay planes, `wglCopyContext`, GL 4.x beyond the few 4.3/4.5
   queries programs call unconditionally.
 - Wine's test still fails on rendering into DIBs (bitmap formats' read-back of GDI contents), some pixel-format choice details, and object-name expectations after sharing.

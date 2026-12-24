@@ -99,7 +99,7 @@ What the backend does:
 ## The kernel's 3D device on Venus
 
 Everything in the kernel that draws goes through one `graphics::IGraphicsDevice` per GPU (the render node, `src/Graphics/RenderNode.hpp`): the Direct3D layer
-(`src/Kernel/Dxgkrnl`, so Direct3D 9 / 10 / 11 / 12 and DXGI), OpenGL and WebGL / WebGPU (`WebGlAccelerator`, the GL translator's TGSI), the desktop's 2D renderer and
+(`src/Kernel/Dxgkrnl`, so Direct3D 9 / 10 / 11 / 12 and DXGI), OpenGL and WebGL / WebGPU (`DxgAccelerator`, whose DXBC shaders Dxgkrnl turns into each device's form: TGSI for virgl), the desktop's 2D renderer and
 compositor, the windows of Wayland and X11 clients, and the Vulkan driver's Direct3D backend. On QEMU's virtio-gpu that device is now **`VenusDevice`**
 (`src/Graphics/Graphics3D/Venus`) when the device offers Venus, and `VirglDevice` (virglrenderer's OpenGL, TGSI) when it does not.
 

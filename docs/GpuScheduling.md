@@ -27,8 +27,8 @@ and only sets its policy.
 - An **entity** is one queue of work that somebody else runs: a Direct3D context (Direct3D 8 to 12, Vulkan and the Linux libraries
   all reach the GPU through the Direct3D layer's contexts). The layer's worker thread asks the scheduler which entity goes next, runs
   one submission of it and reports what it cost.
-- The **gate** is for threads that call the device themselves: the desktop's renderer, OpenGL, WebGL, and the Direct3D worker while it
-  runs an entity's work. `ScheduledDevice` lets one thread into the device at a time, as the drivers need. When it leaves, the waiting
+- The **gate** is for threads that call the device themselves: the desktop's renderer and the Direct3D worker while it
+  runs an entity's work. OpenGL (and WebGL) draws reach the device as a Dxgkrnl context's command stream, run by the worker. `ScheduledDevice` lets one thread into the device at a time, as the drivers need. When it leaves, the waiting
   thread of the client the scheduler picks goes next, not the one that came first.
 
 Entities and the gate use the same accounts, so a process that has used a lot of the GPU through Direct3D is also behind at the gate.
@@ -208,5 +208,5 @@ each program's share of the GPU's time since the last update ("GPU %", from `Ker
 - Hardware mode ignores a context's weight priority (the queue's policy comes from the class alone).
 - A stream is still checked and queued under the layer's one lock. The lock is ordered by the scheduler now, but one caller at a time
   holds it, and a slice of a stream is not interrupted for a caller.
-- OpenGL from a program is charged to the program's process only when it draws on the program's own thread.
+- OpenGL work is a Dxgkrnl context's submission, so the worker runs and charges it to the program's process like Direct3D and Vulkan work.
 

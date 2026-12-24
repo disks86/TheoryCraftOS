@@ -1,6 +1,6 @@
 # Design: OpenGL through the kernel Direct3D layer
 
-Status: proposed (2026-12-18). Nothing here is built yet. [OpenGL.md](OpenGL.md) describes the system as it is today.
+Status: implemented (2026-12-24), except section 7 (limits, version and extensions that follow the adapter). Sections 1-6 and phase 7 are built, and [OpenGL.md](OpenGL.md) describes the system as it is today.
 
 ## Why
 
@@ -13,7 +13,7 @@ The intended graphics architecture works like this:
 
 Direct3D 8 to 12 and the main Vulkan path already work this way. OpenGL does not:
 
-| | Direct3D, Vulkan | OpenGL today |
+| | Direct3D, Vulkan | OpenGL before this work |
 |---|---|---|
 | Windows entry | `D3DKMT*` in gdi32, which becomes the `NtGdiDdDDI*` system calls | `NtTcosOpenGl` (service 509), private to TheoryCraftOS |
 | Linux entry | `/dev/dxg`, `TCOS_DXG_IOCTL_CALL` (the same services) | `/dev/dxg`, `TCOS_DXG_IOCTL_GL`, a separate request format |
@@ -23,8 +23,10 @@ Direct3D 8 to 12 and the main Vulkan path already work this way. OpenGL does not
 | Scheduling | each context is a GPU-scheduler entity, charged to its process | the device gate only; charged to the thread that draws |
 | Multi-GPU | every adapter, picked by LUID | the display GPU only |
 
-So on real Intel or AMD hardware, an OpenGL program draws on the CPU even when Direct3D on the same machine runs on the GPU. The system also has two
-CPU renderers, two shader paths, two schedulers and two ways of presenting to maintain.
+So on real Intel or AMD hardware, an OpenGL program drew on the CPU even when Direct3D on the same machine ran on the GPU. The system also had two
+CPU renderers, two shader paths, two schedulers and two ways of presenting to maintain. These are now replaced: OpenGL reaches Dxgkrnl through D3DKMT on Windows
+and `/dev/dxg` on Linux, submits GL command streams on Dxgkrnl contexts of any adapter, and uses `graphics::DxgAccelerator` over DXBC for shaders. A refused
+hardware pipeline moves the context once to the CPU-renderer adapter; the old GL rasterizer is compiled only as the host tests' reference.
 
 ## Goal
 
@@ -194,6 +196,9 @@ others where their hardware can). Each one is also something Direct3D 10/11/12 o
 - **Single-buffered drawables** present on `glFlush` / `glFinish`, as now.
 
 ### 7. GL limits and version follow the adapter
+
+**Not built yet (2026-12-24).** GL still reports version 3.3 and fixed limits and extension lists; `GL_RENDERER` names the installed adapter. The plan below
+is unchanged.
 
 `GlApiGet` reads the adapter's `AdapterCaps` and `DeviceFeature` bits:
 - `GL_MAX_TEXTURE_IMAGE_UNITS`, `GL_MAX_VERTEX_ATTRIBS`, `GL_MAX_VARYING_COMPONENTS`, uniform sizes, sample counts, formats.
