@@ -260,6 +260,12 @@ class DxgAccelerator::Bound final : public webgl::IAccelerator {
   uint32_t create_layered(uint32_t w, uint32_t h, uint32_t l, webgl::AccelKind k) override {
     return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_layered(w, h, l, k); });
   }
+  uint32_t create_image_samples(uint32_t w, uint32_t h, webgl::AccelFormat f, uint32_t s, uint32_t layers = 1) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_image_samples(w, h, f, s, layers); });
+  }
+  bool resolve_image(uint32_t destination, uint32_t source, uint32_t layer = 0) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.resolve_image(destination, source, layer); });
+  }
   bool write_layer(uint32_t t, uint32_t l, ConstByteView rgba) override {
     return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.write_layer(t, l, rgba); });
   }
@@ -559,6 +565,7 @@ bool DxgAccelerator::migrate_binding(const Binding& old, const Binding& now, con
     d.mip_levels = t->levels;
     d.kind = dxg_kind(t->accel_kind);
     d.layers = t->layers;
+    d.samples = t->samples;
     const dxgk::Handle made = migrate_alloc(old.pid, t->alloc, d);
     if (!made) return false;
     kernel_.destroy_allocation(old.pid, t->alloc);
@@ -805,6 +812,10 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   l.stream_output = (f & graphics::kFeatureStreamOutput) != 0;
   l.statistics_queries = l.stream_output && l.occlusion_queries && (f & graphics::kFeatureStatisticsQueries) != 0;
   l.time_queries = l.occlusion_queries && (f & graphics::kFeatureTimestampQueries) != 0;
+  l.multisample = (f & graphics::kFeatureMultisample) && (caps.sample_counts & (1u << 4)) ? 4 : 0;
+  l.multisample_textures = l.multisample && (caps.features3 & graphics::kFeature3MultisampleLoads) != 0;
+  l.multisample_arrays = l.multisample_textures && (caps.features3 & graphics::kFeature3MultisampleArrays) != 0;
+  l.multisample_depth_textures = l.multisample && (caps.features3 & graphics::kFeature3MultisampleDepthLoads) != 0;
   l.vertex_buffers = caps.max_vertex_buffers < webgl::kAccelMaxStreamBuffers ? caps.max_vertex_buffers : webgl::kAccelMaxStreamBuffers;
   if (l.vertex_buffers == 0) l.vertex_buffers = 1;
   return l;
@@ -1155,7 +1166,7 @@ void DxgAccelerator::destroy_program(uint32_t handle) {
   programs_[handle - 1].reset();
 }
 
-dxgk::Handle DxgAccelerator::make_image(webgl::AccelFormat format, uint32_t w, uint32_t h, uint32_t layers, webgl::AccelKind kind, uint32_t levels, uint64_t flags) {
+dxgk::Handle DxgAccelerator::make_image(webgl::AccelFormat format, uint32_t w, uint32_t h, uint32_t layers, webgl::AccelKind kind, uint32_t levels, uint64_t flags, uint32_t samples) {
   if (w == 0 || h == 0 || w > caps_.max_texture_dimension || h > caps_.max_texture_dimension || levels == 0 || levels > mip_level_limit({w, h})) return 0;
   dxgk::AllocationDesc desc;
   desc.flags = static_cast<uint32_t>(flags);
@@ -1165,7 +1176,65 @@ dxgk::Handle DxgAccelerator::make_image(webgl::AccelFormat format, uint32_t w, u
   desc.mip_levels = levels;
   desc.kind = dxg_kind(kind);
   desc.layers = layers;
+  desc.samples = samples;
   return create_allocation(desc);
+}
+
+uint32_t DxgAccelerator::create_image_samples(uint32_t w, uint32_t h, webgl::AccelFormat format, uint32_t samples, uint32_t layers) {
+  if (!ok_ || !limits_.multisample || samples < 2 || samples > limits_.multisample || w == 0 || h == 0 || w > caps_.max_texture_dimension || h > caps_.max_texture_dimension) return 0;
+  if (layers == 0 || layers > graphics::kMaxTextureLayers || (layers > 1 && !limits_.multisample_arrays)) return 0;
+  using webgl::AccelFormat;
+  bool depth = false;
+  if (format == AccelFormat::Rgba8) {
+  } else if (format == AccelFormat::Depth || format == AccelFormat::DepthStencil) {
+    if (layers > 1 && !limits_.multisample_arrays) return 0;
+    if (format == AccelFormat::DepthStencil && !limits_.stencil) return 0;
+    depth = true;
+  } else {
+    return 0;
+  }
+  const uint64_t flags = depth ? (uint64_t{dxgk::kAllocDepthStencil} | (limits_.multisample_depth_textures ? uint64_t{dxgk::kAllocTexture} : 0))
+                               : (uint64_t{dxgk::kAllocTexture} | uint64_t{dxgk::kAllocRenderTarget});
+  kernel::ScopedRecursiveMutex guard(lock_);
+  const dxgk::Handle alloc = make_image(format, w, h, layers, layers > 1 ? webgl::AccelKind::Array : webgl::AccelKind::Plain, 1, flags, samples);
+  if (!alloc) return 0;
+  UniquePointer<Texture> t = UniquePointer<Texture>::make(allocator_);
+  if (!t) {
+    kernel_.destroy_allocation(active_.pid, alloc);
+    return 0;
+  }
+  t->alloc = alloc;
+  t->pid = active_.pid;
+  t->device = active_.device;
+  t->width = w;
+  t->height = h;
+  t->levels = 1;
+  t->layers = layers;
+  t->format = format;
+  t->kind = layers > 1 ? graphics::TextureKind::Texture2DArray : graphics::TextureKind::Texture2D;
+  t->accel_kind = layers > 1 ? webgl::AccelKind::Array : webgl::AccelKind::Plain;
+  t->renderable = true;
+  t->samples = samples;
+  return add_texture(static_cast<UniquePointer<Texture>&&>(t));
+}
+
+bool DxgAccelerator::resolve_image(uint32_t destination, uint32_t source, uint32_t source_layer) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  if (!ok_) return failed("no adapter");
+  Texture* d = texture_at(destination);
+  Texture* s = texture_at(source);
+  if (!d || !s || !owned(d->pid, d->device) || !owned(s->pid, s->device)) return failed("no such image to resolve");
+  if (s->samples <= 1 || d->samples != 1 || d->format != s->format || d->width != s->width || d->height != s->height) return failed("a resolve of images that do not fit");
+  if (source_layer >= s->layers) return failed("a layer of the multisampled image that is not there");
+  if (is_depth_format(s->format) && !limits_.multisample_depth_textures) return failed("a multisampled depth resolve on a device without multisample depth");
+  if (!ensure_stream_room(2, 64)) return false;
+  const uint32_t di = stream_allocs_.add(d->alloc), si = stream_allocs_.add(s->alloc);
+  if (di == 0xFFFFFFFFu || si == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+  const uint32_t mode = is_depth_format(s->format) ? 1 : 0;
+  if (source_layer > 0) stream_.resolve_region_layer(di, si, mode, source_layer);
+  else stream_.resolve_region(di, si, mode);
+  if (!stream_.ok()) return failed("out of memory for the command stream");
+  return true;
 }
 
 uint32_t DxgAccelerator::create_texture(uint32_t w, uint32_t h) {
@@ -1989,7 +2058,7 @@ bool DxgAccelerator::write_image(uint32_t handle, uint32_t level, ConstByteView 
   kernel::ScopedRecursiveMutex guard(lock_);
   if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
-  if (!t || is_depth_format(t->format) || t->layers != 1 || t->kind != graphics::TextureKind::Texture2D) return false;
+  if (!t || t->samples != 1 || is_depth_format(t->format) || t->layers != 1 || t->kind != graphics::TextureKind::Texture2D) return false;
   if (level >= t->levels) return false;
   return upload_level(*t, level, 0, pixels, true);
 }
@@ -1998,7 +2067,7 @@ bool DxgAccelerator::read_image(uint32_t handle, ByteView pixels) {
   kernel::ScopedRecursiveMutex guard(lock_);
   if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
-  if (!t || is_depth_format(t->format) || t->layers != 1 || t->kind != graphics::TextureKind::Texture2D) return false;
+  if (!t || t->samples != 1 || is_depth_format(t->format) || t->layers != 1 || t->kind != graphics::TextureKind::Texture2D) return false;
   return download_level(*t, 0, 0, pixels);
 }
 
@@ -2196,8 +2265,9 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
   }
   const uint64_t key2 = uint64_t{s.instanced & 0xFFFF} | uint64_t{s.depth_bias_modes & 7u} << 16 | (s.per_target ? 1ull << 19 : 0) | stencil_key << 20 |
                          (s.stream_output ? 1ull << 60 : 0) | (s.rasterizer_discard ? 1ull << 61 : 0);
+  if (s.multisample && !limits_.multisample) return 0;
   uint64_t key3 = (s.logic_op_enable ? 1ull : 0ull) | (uint64_t{s.logic_op & 15} << 1) | (uint64_t{s.line_mode & 3} << 5) | (s.provoking_last ? 1ull << 7 : 0) |
-                  (s.points ? 1ull << 8 : 0) | (s.point_lower_left ? 1ull << 9 : 0) | (s.depth_clamp ? 1ull << 62 : 0);
+                  (s.points ? 1ull << 8 : 0) | (s.point_lower_left ? 1ull << 9 : 0) | (s.depth_clamp ? 1ull << 62 : 0) | (s.multisample ? 1ull << 63 : 0);
   key3 = (key3 ^ (uint64_t{__builtin_bit_cast(uint32_t, s.point_size)} << 10)) * 0x9E3779B97F4A7C15ull;
   key3 = (key3 ^ (uint64_t{__builtin_bit_cast(uint32_t, s.point_min)} << 20)) * 0xBF58476D1CE4E5B9ull;
   key3 = (key3 ^ (uint64_t{__builtin_bit_cast(uint32_t, s.point_max)} << 30)) * 0x94D049BB133111EBull;
@@ -2293,6 +2363,7 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
     d.points.lower_left = s.point_lower_left;
   }
   d.front_face = s.front_ccw ? graphics::FrontFace::Clockwise : graphics::FrontFace::CounterClockwise;
+  d.multisample = s.multisample;
   d.depth_test = s.depth_test;
   d.depth_write = s.depth_write;
   if (s.depth_clamp && !limits_.depth_clamp) return 0;
@@ -2436,15 +2507,18 @@ bool DxgAccelerator::clear(uint32_t handle, bool color, const float rgba[4], boo
 }
 
 bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_colors, uint32_t color_count, dxgk::Handle depth, uint32_t width, uint32_t height, uint32_t program_handle,
-                               const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) {
+                               const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants, uint32_t samples) {
   Program* p = program_at(program_handle);
   if (!p || !owned(p->pid, p->device)) return failed("no such program");
+  if (samples > 1 && (!limits_.multisample || !state.multisample)) return failed("a multisampled pass without multisampling");
+  if (samples == 1 && state.multisample) return failed("multisampling without a multisampled attachment");
   if (!draw_checks(*p, state, vertices, vertex_count, constants)) return failed("a draw the device has not");
   if (state.texture_count != p->textures) return failed("a texture count the program has not");
   Texture* textures[webgl::kAccelMaxTextures] = {};
   for (uint32_t i = 0; i < p->textures; ++i) {
     Texture* tx = texture_at(state.textures[i]);
     if (!tx || !owned(tx->pid, tx->device) || (is_depth_format(tx->format) && !limits_.sampled_depth)) return failed("a texture that is not there");
+    if (tx->samples > 1 && (!limits_.multisample_textures || (is_depth_format(tx->format) && !limits_.multisample_depth_textures))) return failed("a multisampled texture the device cannot read");
     if (tx->alloc == color0 || tx->alloc == depth) return failed("a texture the draw also renders into");
     for (uint32_t k = 0; k + 1 < color_count; ++k)
       if (tx->alloc == extra_colors[k]) return failed("a texture the draw also renders into");
@@ -2658,7 +2732,7 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
   if (a.color_count > 4 || a.color_count > webgl::kAccelMaxColors || a.color_count > limits_.image_colors)
     return failed("more colour images than the device draws into");
   if (a.depth_layer != 0) return failed("a layer of a depth image");
-  uint32_t w = 0, h = 0;
+  uint32_t w = 0, h = 0, samples = 0;
   dxgk::Format color_format = dxgk::Format::Unknown;
   dxgk::Handle colors[4] = {};
   for (uint32_t i = 0; i < a.color_count; ++i) {
@@ -2667,9 +2741,11 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
     if (i == 0) {
       w = t->width;
       h = t->height;
+      samples = t->samples;
       color_format = dxg_format(t->format);
     } else if (t->width != w || t->height != h) return failed("colour images of different sizes");
     else if (dxg_format(t->format) != color_format) return failed("colour images of different formats");
+    else if (t->samples != samples) return failed("images with different sample counts");
     colors[i] = t->alloc;
   }
   dxgk::Handle dep = 0;
@@ -2679,11 +2755,14 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
     if (w == 0) {
       w = t->width;
       h = t->height;
+      samples = t->samples;
     } else if (t->width != w || t->height != h)
       return failed("images of different sizes");
+    else if (t->samples != samples) return failed("images with different sample counts");
     dep = t->alloc;
   }
   if (w == 0) return failed("no image to clear");
+  if (samples > 1 && a.color_count == 0) return failed("a depth-only clear of a multisampled image");
   const bool clear_color = color && a.color_count > 0;
   const bool clear_depth = depth && dep != 0;
   const bool clear_stencil = dep != 0 && a.stencil_clear >= 0 && a.stencil_clear <= 255 && limits_.stencil;
@@ -2735,7 +2814,7 @@ bool DxgAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t prog
   if (a.color_count > 4 || a.color_count > webgl::kAccelMaxColors || a.color_count > limits_.image_colors)
     return failed("more colour images than the device draws into");
   if (a.depth_layer != 0) return failed("a layer of a depth image");
-  uint32_t w = 0, h = 0;
+  uint32_t w = 0, h = 0, samples = 0;
   dxgk::Format color_format = dxgk::Format::Unknown;
   dxgk::Handle colors[4] = {};
   for (uint32_t i = 0; i < a.color_count; ++i) {
@@ -2744,9 +2823,11 @@ bool DxgAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t prog
     if (i == 0) {
       w = t->width;
       h = t->height;
+      samples = t->samples;
       color_format = dxg_format(t->format);
     } else if (t->width != w || t->height != h) return failed("colour images of different sizes");
     else if (dxg_format(t->format) != color_format) return failed("colour images of different formats");
+    else if (t->samples != samples) return failed("images with different sample counts");
     colors[i] = t->alloc;
   }
   dxgk::Handle dep = 0;
@@ -2756,12 +2837,18 @@ bool DxgAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t prog
     if (w == 0) {
       w = t->width;
       h = t->height;
+      samples = t->samples;
     } else if (t->width != w || t->height != h)
       return failed("images of different sizes");
+    else if (t->samples != samples) return failed("images with different sample counts");
     dep = t->alloc;
   }
   if (w == 0) return failed("no image to draw into");
+  if (!samples) samples = 1;
+  if (samples > 1 && !state.multisample) return failed("a multisampled image drawn into without multisampling");
+  if (samples == 1 && state.multisample) return failed("multisampling without a multisampled attachment");
   if (a.color_count == 0) {
+    if (samples > 1) return failed("a depth-only draw into a multisampled image");
     if (!limits_.blend_state) return failed("a depth-only draw on a device without colour masks");
     const dxgk::Handle b = blank_for(w, h);
     if (!b) return failed("the device refused a blank colour image");
@@ -2777,9 +2864,9 @@ bool DxgAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t prog
     }
     masked.color_mask = 0;
     masked.per_target = false;
-    return draw_pass(colors[0], nullptr, 1, dep, w, h, program, masked, vertices, vertex_count, constants);
+    return draw_pass(colors[0], nullptr, 1, dep, w, h, program, masked, vertices, vertex_count, constants, samples);
   }
-  return draw_pass(colors[0], colors + 1, a.color_count, dep, w, h, program, state, vertices, vertex_count, constants);
+  return draw_pass(colors[0], colors + 1, a.color_count, dep, w, h, program, state, vertices, vertex_count, constants, samples);
 }
 
 }  // namespace graphics

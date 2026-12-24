@@ -103,7 +103,12 @@ void GlContext::fresh_drawing_buffer(uint32_t w, uint32_t h) {
   const uint32_t ss = attrs_.antialias && uint64_t{w} * h <= 2048ull * 2048 ? 2 : 1;
   dcolor_->allocate(find_format(0x8058), w * ss, h * ss, 1);
   dcolor_->ss = ss;
-  if (attrs_.depth || attrs_.stencil) { ddepth_->allocate(find_format(0x88F0), w * ss, h * ss, 1); ddepth_->ss = ss; }
+  dcolor_->samples = ss > 1 ? 4 : 1;
+  if (attrs_.depth || attrs_.stencil) {
+    ddepth_->allocate(find_format(0x88F0), w * ss, h * ss, 1);
+    ddepth_->ss = ss;
+    ddepth_->samples = ss > 1 ? 4 : 1;
+  }
   // a freshly sized drawing buffer is transparent black (or opaque black without alpha) and has a clear depth of 1
   if (dcolor_->defined() && !attrs_.alpha) {
     uint8_t* p = dcolor_->px.writable_view().data();
@@ -116,6 +121,30 @@ void GlContext::fresh_drawing_buffer(uint32_t w, uint32_t h) {
   }
   all_dirty_ = true;
   ++version_;
+}
+
+uint32_t GlContext::framebuffer_samples(uint32_t id) {
+  if (id == 0) return dcolor_->samples;
+  Framebuffer* fb = fb_at(id);
+  if (!fb) return 0;
+  auto samples_of = [&](const Attachment& at) -> uint32_t {
+    if (at.kind == 1) {
+      Texture* t = texture_at(at.id);
+      if (!t) return 0;
+      Image* im = texture_image(t, t->target == 0x9102 ? 0x9102 : t->target, at.level);
+      return im ? im->samples : 0;
+    }
+    if (at.kind == 2) {
+      Renderbuffer* rb = rb_at(at.id);
+      return rb ? rb->image.samples : 0;
+    }
+    return 0;
+  };
+  for (const auto& at : fb->color)
+    if (at.kind) return samples_of(at);
+  if (fb->depth.kind) return samples_of(fb->depth);
+  if (fb->stencil.kind) return samples_of(fb->stencil);
+  return 0;
 }
 
 uint32_t GlContext::get_error() {
@@ -658,6 +687,25 @@ void GlContext::tex_storage(uint32_t target, uint32_t levels, uint32_t internal,
   ++version_;
 }
 
+void GlContext::tex_storage_multisample(uint32_t target, uint32_t samples, uint32_t internal, uint32_t w, uint32_t h, uint32_t d) {
+  if (target != 0x9100 && target != 0x9102) { set_error(INVALID_ENUM); return; }
+  if (samples == 0 || samples > max_samples() || w == 0 || h == 0 || d == 0 || w > max_texture_size_ || h > max_texture_size_) { set_error(INVALID_VALUE); return; }
+  const FormatInfo* fi = find_format(internal);
+  if (!fi) { set_error(INVALID_ENUM); return; }
+  uint32_t face;
+  Texture* t = bound_texture_for(target, &face, false);
+  if (!t) return;
+  Image* im = make_texture_image(t, target, 0);
+  if (!im) { set_error(OUT_OF_MEMORY); return; }
+  const uint32_t wf = target == 0x9102 ? d : 1;
+  const uint64_t need = uint64_t{w} * h * wf * 4 * texel_bytes(fi->store);
+  if (!budget_allows(need, im->stored_bytes())) { set_error(OUT_OF_MEMORY); return; }
+  if (!im->allocate_ms(fi, w, h, wf, samples)) { set_error(OUT_OF_MEMORY); return; }
+  t->immutable = true;
+  t->immutable_levels = 0;
+  ++version_;
+}
+
 void GlContext::tex_parameter(uint32_t target, uint32_t pname, double value) {
   uint32_t* slot = bound_texture_slot(target);
   if (!slot || is_cube_face(target)) { set_error(INVALID_ENUM); return; }
@@ -717,8 +765,8 @@ bool GlContext::texture_level_info(uint32_t target, int32_t level, uint32_t* w, 
   if (!t) return false;
   Image* im = texture_image(t, target, level);
   if (!im) return false;
-  *w = im->w;
-  *h = im->h;
+  *w = im->w / im->ss;
+  *h = im->h / im->ss;
   *d = im->d;
   *internal = im->info->internal;
   return true;
@@ -807,14 +855,13 @@ void GlContext::renderbuffer_storage(uint32_t internal, uint32_t w, uint32_t h, 
   const FormatInfo* fi = find_format(internal);
   if (internal == 0x84F9) fi = find_format(0x88F0);
   if (!fi) { set_error(INVALID_ENUM); return; }
-  if (w > max_texture_size_ || h > max_texture_size_) { set_error(INVALID_VALUE); return; }
-  if (w == 0 || h == 0) { rb->image.release(); return; }
+  if (w > max_texture_size_ || h > max_texture_size_ || samples > max_samples()) { set_error(INVALID_VALUE); return; }
+  if (w == 0 || h == 0) { rb->image.release(); rb->samples = 0; return; }
   const uint32_t ss = samples > 1 ? 2 : 1;
   if (!budget_allows(uint64_t{w} * ss * h * ss * texel_bytes(fi->store), rb->image.stored_bytes())) { set_error(OUT_OF_MEMORY); return; }
-  if (!rb->image.allocate(fi, w * ss, h * ss, 1)) { set_error(OUT_OF_MEMORY); return; }
-  rb->image.ss = ss;
+  if (!rb->image.allocate_ms(fi, w, h, 1, samples)) { set_error(OUT_OF_MEMORY); return; }
   rb->internal = internal;
-  rb->samples = samples;
+  rb->samples = rb->image.samples;
   hw_resident_image(rb->image);
 }
 
@@ -825,7 +872,7 @@ bool GlContext::get_renderbuffer_parameter(uint32_t pname, double* out) {
     case 0x8D42: *out = rb->image.w / rb->image.ss; return true;
     case 0x8D43: *out = rb->image.h / rb->image.ss; return true;
     case 0x8D44: *out = rb->internal; return true;
-    case 0x8CAB: *out = rb->samples; return true;
+    case 0x8CAB: *out = rb->image.samples; return true;
     case 0x8D50: *out = rb->image.info && rb->image.info->base != 0x1902 && rb->image.info->base != 0x84F9 ? 8 : 0; return true;
     case 0x8D51: *out = rb->image.info && rb->image.info->base != 0x1902 && rb->image.info->base != 0x84F9 ? 8 : 0; return true;
     case 0x8D52: *out = rb->image.info && rb->image.info->base != 0x1902 && rb->image.info->base != 0x84F9 ? 8 : 0; return true;
@@ -1598,8 +1645,8 @@ bool GlContext::get_integer(uint32_t pname, double* o, uint32_t* count) {
     case 0x0D55: *o = attrs_.alpha ? 8 : 0; return true;
     case 0x0D56: *o = attrs_.depth ? 24 : 0; return true;
     case 0x0D57: *o = attrs_.stencil ? 8 : 0; return true;
-    case 0x80A9: *o = dcolor_->ss > 1 && draw_fb_ == 0 ? 4 : 0; return true;
-    case 0x80A8: *o = dcolor_->ss > 1 && draw_fb_ == 0 ? 1 : 0; return true;
+    case 0x80A9: *o = framebuffer_samples(draw_fb_); return true;
+    case 0x80A8: *o = framebuffer_samples(draw_fb_) > 1 ? 1 : 0; return true;
     case 0x80AA: *o = sc_value_; return true;
     case 0x80AB: *o = sc_invert_; return true;
     case 0x8192: case 0x8B8B: *o = 0x1100; return true;

@@ -458,7 +458,13 @@ class TgsiMachine {
       if (!need(4) || !textures) return false;
       const unsigned unit = static_cast<unsigned>(atoi(args[2].c_str() + 5));
       graphics::Vec4 t = {0, 0, 0, 0};
-      if (op == "TXF") t = textures->fetch(unit, __builtin_bit_cast(int32_t, a[0]), __builtin_bit_cast(int32_t, a[1]), __builtin_bit_cast(uint32_t, a[3]));
+      if (op == "TXF" && args.size() > 3 && (args[3] == "2D_MSAA" || args[3] == "2D_ARRAY_MSAA")) {
+        const bool array = args[3] == "2D_ARRAY_MSAA";
+        t = textures->fetch_sample(unit, __builtin_bit_cast(int32_t, a[0]), __builtin_bit_cast(int32_t, a[1]), array ? __builtin_bit_cast(uint32_t, a[2]) : 0u,
+                                   __builtin_bit_cast(uint32_t, a[3]));
+      } else if (op == "TXF") {
+        t = textures->fetch(unit, __builtin_bit_cast(int32_t, a[0]), __builtin_bit_cast(int32_t, a[1]), __builtin_bit_cast(uint32_t, a[3]));
+      }
       else if (op == "TXL" && args.size() > 3 && (args[3] == "3D" || args[3] == "CUBE" || args[3] == "2D_ARRAY")) t = textures->sample_lod_volume(unit, a[0], a[1], a[2], a[3]);
       else if (op == "TXL") t = textures->sample_lod(unit, a[0], a[1], a[3]);
       else {

@@ -298,6 +298,7 @@ struct SampleRequest {
   int32_t offset[3] = {0, 0, 0};
   int32_t icoord[4] = {0, 0, 0, 0};  // Fetch
   int32_t level = 0;                 // Fetch, Size
+  int32_t sample = 0;                // Fetch of a multisampled texture: the sample of the texel
   int32_t component = 0;             // Gather
   uint32_t value[4] = {0, 0, 0, 0};  // Store: the texel (raw lanes)
   bool legacy_vec4 = false;          // a shadow1D/shadow2D call: the host answers four lanes made from the comparison by the texture's GL_DEPTH_TEXTURE_MODE

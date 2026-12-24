@@ -982,8 +982,7 @@ bool Interp::tex_call(const Node& node, Ref* out) {
     default: dims = 2; break;
   }
   const bool layered = tt.dim == kDim2DArray || tt.dim == kDimCubeArray || tt.dim == kDim1DArray || tt.dim == kDimMultisampledArray;
-  // (a multisampled texture: texelFetch's third argument is the sample, not a level - the GL keeps one sample a texel, GL_MAX_COLOR_TEXTURE_SAMPLES: sample 0 is
-  // the texel, another reads as zero, which GL leaves undefined)
+  // (a multisampled texture: texelFetch's third argument is the sample of the texel, not a level)
   const bool multisampled = !wgsl && (tt.dim == kDimMultisampled || tt.dim == kDimMultisampledArray);
   if (op == TexOp::Size || op == TexOp::Levels || op == TexOp::Samples) {
     rq.mode = op == TexOp::Size ? SampleMode::Size : (op == TexOp::Levels ? SampleMode::Levels : SampleMode::Samples);
@@ -1007,14 +1006,8 @@ bool Interp::tex_call(const Node& node, Ref* out) {
     if (wgsl && have[3]) rq.icoord[dims] = icomp(kid[3], 0);   // array index
     if (have[4]) rq.level = icomp(kid[4], 0);
     if (multisampled) {
-      const int32_t sample = rq.level;
+      rq.sample = rq.level;
       rq.level = 0;
-      if (sample != 0) {
-        uint32_t* w;
-        if (!new_value(make_type(tt.texel, 4), out, &w)) return false;
-        for (uint32_t i = 0; i < 4; ++i) w[i] = 0;
-        return true;
-      }
     }
     if (have[7]) for (uint32_t i = 0; i < 3 && i < count_of(kid[7].t); ++i) rq.offset[i] = icomp(kid[7], i);
     if (op == TexOp::Store) {

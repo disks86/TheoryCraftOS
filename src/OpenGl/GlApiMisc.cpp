@@ -765,16 +765,20 @@ void GlApi::glEndConditionalRender() {
   gl_.end_conditional_render();
 }
 
-// Multisampling state (GL 3.2): one sample per pixel here, at the pixel's centre; the mask word is kept (GL_MAX_SAMPLE_MASK_WORDS is 1).
+// Multisampling state (GL 3.2): up to GL_MAX_SAMPLES (4) samples per pixel; a single-sample framebuffer reports one sample at the pixel's centre. The mask word is kept
+// (GL_MAX_SAMPLE_MASK_WORDS is 1).
 void GlApi::glSampleMaski(GLuint maskNumber, GLbitfield mask) {
   if (maskNumber != 0) { error(GL_INVALID_VALUE); return; }
   sample_mask_ = mask;
 }
 void GlApi::glGetMultisamplefv(GLenum pname, GLuint index, UserPtr val) {
   if (pname != GL_SAMPLE_POSITION) { error(GL_INVALID_ENUM); return; }
-  if (index != 0) { error(GL_INVALID_VALUE); return; }
+  const uint32_t n = gl_.framebuffer_samples(gl_.bound_framebuffer(GL_DRAW_FRAMEBUFFER));
+  const uint32_t count = n > 1 ? n : 1;
+  if (index >= count) { error(GL_INVALID_VALUE); return; }
+  static const float kPositions[4][2] = {{0.25f, 0.25f}, {0.75f, 0.25f}, {0.25f, 0.75f}, {0.75f, 0.75f}};
   const float centre[2] = {0.5f, 0.5f};
-  write_values(val, centre, 2);
+  write_values(val, n > 1 ? kPositions[index & 3] : centre, 2);
 }
 
 void GlApi::glBeginQuery(GLenum target, GLuint id) { glBeginQueryIndexed(target, 0, id); }

@@ -727,7 +727,11 @@ bool GlApi::framebuffer_parameter(uint32_t object, uint32_t pname, bool draw_rea
   switch (pname) {
     case GL_DOUBLEBUFFER: *out = object == 0 && surface_ && surface_->double_buffered(); return true;
     case GL_STEREO: *out = 0; return true;
-    case GL_SAMPLES: case GL_SAMPLE_BUFFERS: *out = 0; return true;
+    case GL_SAMPLES: case GL_SAMPLE_BUFFERS: {
+      const uint32_t n = gl_.framebuffer_samples(object);
+      *out = pname == GL_SAMPLES ? static_cast<int32_t>(n) : (n > 1 ? 1 : 0);
+      return true;
+    }
     case GL_IMPLEMENTATION_COLOR_READ_FORMAT: *out = GL_RGBA; return true;
     case GL_IMPLEMENTATION_COLOR_READ_TYPE: *out = GL_UNSIGNED_BYTE; return true;
     case GL_FRAMEBUFFER_DEFAULT_WIDTH: case GL_FRAMEBUFFER_DEFAULT_HEIGHT: case GL_FRAMEBUFFER_DEFAULT_LAYERS: case GL_FRAMEBUFFER_DEFAULT_SAMPLES:

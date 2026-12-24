@@ -163,7 +163,8 @@ bool GlApi::get_values(uint32_t pname, double* out, uint32_t* count, uint32_t* k
     case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: return one(webgl::kMaxTextureUnits);
     case GL_MAX_SAMPLE_MASK_WORDS: return one(1);
     case GL_SAMPLE_MASK_VALUE: return one(static_cast<int32_t>(sample_mask_));
-    case GL_MAX_COLOR_TEXTURE_SAMPLES: case GL_MAX_DEPTH_TEXTURE_SAMPLES: case GL_MAX_INTEGER_SAMPLES: return one(1);      // (a multisample texture keeps one sample)
+    case GL_MAX_COLOR_TEXTURE_SAMPLES: case GL_MAX_DEPTH_TEXTURE_SAMPLES: case GL_MAX_INTEGER_SAMPLES: return one(gl_.max_samples());
+    case 0x8D57: return one(gl_.max_samples());      // GL_MAX_SAMPLES
     case GL_MAX_TEXTURE_BUFFER_SIZE: return one(65536);      // (GL 3.1's least)
     case GL_MAX_TEXTURE_SIZE: return one(gl_.max_texture_size());
     case 0x84FF: return one(static_cast<int64_t>(webgl::kMaxAnisotropy));      // GL_MAX_TEXTURE_MAX_ANISOTROPY
@@ -220,7 +221,10 @@ bool GlApi::get_values(uint32_t pname, double* out, uint32_t* count, uint32_t* k
     case GL_DOUBLEBUFFER: return one(surface_ ? surface_->double_buffered() : 1);
     case GL_STEREO: return one(0);
     case GL_SUBPIXEL_BITS: return one(8);
-    case GL_SAMPLE_BUFFERS: case GL_SAMPLES: return one(0);
+    case GL_SAMPLE_BUFFERS: case GL_SAMPLES: {
+      const uint32_t n = gl_.framebuffer_samples(gl_.bound_framebuffer(GL_DRAW_FRAMEBUFFER));
+      return one(pname == GL_SAMPLES ? static_cast<int64_t>(n) : static_cast<int64_t>(n > 1 ? 1 : 0));
+    }
     case GL_NUM_COMPRESSED_TEXTURE_FORMATS: return one(0);
     case GL_COMPRESSED_TEXTURE_FORMATS: *count = 0; return true;
     case GL_TEXTURE_COMPRESSION_HINT: return one(fx_.hints[6]);

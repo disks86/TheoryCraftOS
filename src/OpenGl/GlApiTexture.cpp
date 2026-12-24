@@ -587,18 +587,18 @@ void GlApi::glGetTexParameterIuiv(GLenum target, GLenum pname, UserPtr params) {
   write_values(params, f, n);
 }
 
-// Multisample textures (GL 3.2): the storage of one sample per texel - this GL draws without multisampling (GL_MAX_SAMPLES is what renderbuffers keep) - so a
-// framebuffer can have one attached and a program that only writes to it works. Read by texelFetch of sampler2DMS / sampler2DMSArray (sample 0 is the texel).
-// Unlike glTexStorage the texture may be specified again.
+// Multisample textures (GL 3.2): the storage of `samples` samples a texel (up to GL_MAX_SAMPLES, kept as 4 when more than one; sample k is kept in the 2 x 2
+// supersampled image at subpixel (x * 2 + (k & 1), y * 2 + (k >> 1))). A framebuffer can render into them with multisampling, and texelFetch of sampler2DMS /
+// sampler2DMSArray reads a sample. Unlike glTexStorage the texture may be specified again.
 void GlApi::tex_image_multisample(uint32_t target, int32_t samples, uint32_t internal, int32_t w, int32_t h, int32_t d) {
   if (target != GL_TEXTURE_2D_MULTISAMPLE && target != GL_TEXTURE_2D_MULTISAMPLE_ARRAY) { error(GL_INVALID_ENUM); return; }
-  if (samples < 0 || w < 0 || h < 0 || d < 0) { error(GL_INVALID_VALUE); return; }
+  if (samples <= 0 || static_cast<uint32_t>(samples) > gl_.max_samples() || w < 0 || h < 0 || d < 0) { error(GL_INVALID_VALUE); return; }
   if (w == 0 || h == 0 || d == 0) return;
   uint32_t face;
   webgl::Texture* t = texture_for_target(target, &face);
   if (!t) { error(GL_INVALID_OPERATION); return; }
   if (t->immutable && t->immutable_levels == 0) t->immutable = false;      // (one this made before: it may be made again)
-  gl_.tex_storage(target, 1, internal, static_cast<uint32_t>(w), static_cast<uint32_t>(h), static_cast<uint32_t>(d));
+  gl_.tex_storage_multisample(target, static_cast<uint32_t>(samples), internal, static_cast<uint32_t>(w), static_cast<uint32_t>(h), static_cast<uint32_t>(d));
   t->immutable_levels = 0;
 }
 void GlApi::glTexImage2DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations) {
@@ -696,7 +696,7 @@ uint32_t GlApi::proxy_index(uint32_t target) {
 
 bool GlApi::tex_level_get(uint32_t target, int32_t level, uint32_t pname, double* out) {
   uint32_t real = 0;
-  uint32_t w = 0, h = 0, d = 0, internal = 0;
+  uint32_t w = 0, h = 0, d = 0, internal = 0, sample_count = 0;
   const webgl::FormatInfo* fi = nullptr;
   bool compressed = false;
   uint32_t compressed_internal = 0;
@@ -720,7 +720,8 @@ bool GlApi::tex_level_get(uint32_t target, int32_t level, uint32_t pname, double
     }
     const webgl::Image* im = gl_.texture_image(t, target, level);
     if (im && im->defined()) {
-      w = im->w; h = im->h; d = im->d;
+      w = im->w / im->ss; h = im->h / im->ss; d = im->d;
+      sample_count = im->samples > 1 ? im->samples : 0;
       fi = im->info;
       internal = im->requested_internal ? im->requested_internal : (im->compressed ? im->compressed : im->info->internal);
       compressed = im->compressed != 0;
@@ -756,7 +757,7 @@ bool GlApi::tex_level_get(uint32_t target, int32_t level, uint32_t pname, double
     case GL_TEXTURE_RED_TYPE: case GL_TEXTURE_GREEN_TYPE: case GL_TEXTURE_BLUE_TYPE: case GL_TEXTURE_ALPHA_TYPE: case GL_TEXTURE_LUMINANCE_TYPE: case GL_TEXTURE_INTENSITY_TYPE: case GL_TEXTURE_DEPTH_TYPE:
       *out = !fi ? GL_NONE : fi->store == webgl::Store::I32x4 ? GL_INT : fi->store == webgl::Store::U32x4 ? GL_UNSIGNED_INT : fi->is_float ? GL_FLOAT : fi->is_signed ? GL_SIGNED_NORMALIZED : GL_UNSIGNED_NORMALIZED;
       return true;
-    case GL_TEXTURE_SAMPLES: *out = 0; return true;
+    case GL_TEXTURE_SAMPLES: *out = sample_count; return true;
     case GL_TEXTURE_FIXED_SAMPLE_LOCATIONS: *out = 1; return true;
     case GL_TEXTURE_BUFFER_OFFSET: case GL_TEXTURE_BUFFER_SIZE: case GL_TEXTURE_BUFFER_DATA_STORE_BINDING: *out = 0; return true;
     default: error(GL_INVALID_ENUM); return false;

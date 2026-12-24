@@ -3328,8 +3328,8 @@ bool Gen::tex_call(const Node& n, Val* out) {
     return true;
   }
   if (fetch) {
-    // TXF: the texel at integer coordinates (x; y but in 1D; the layer or slice third) of a level - w - of the texture; a multisampled texture's w is its sample, of
-    // the one sample a texel the GL keeps (GL_MAX_COLOR_TEXTURE_SAMPLES): level 0 of the device's texture. Out of the image the device gives zero, as the CPU does.
+    // TXF: the texel at integer coordinates (x; y but in 1D; the layer or slice third) of a level - w - of the texture; a multisampled texture's w is the sample
+    // of the texel (2D_MSAA / 2D_ARRAY_MSAA). Out of the image the device gives zero, as the CPU does.
     Val coord, lv;
     if (!eval(coord_id, &coord)) [[unlikely]] return fail("a texture coordinate the device cannot take");
     if (coord.is_int) {
@@ -3346,13 +3346,13 @@ bool Gen::tex_call(const Node& n, Val* out) {
     }
     const int32_t lod_id = static_cast<uint64_t>(n.first) + 4 < m_.kids.count() ? m_.kids[static_cast<uint64_t>(n.first) + 4] : -1;
     Val level;
-    if (multisampled || lod_id < 0) {
+    if (lod_id < 0) {
       Oper z;
       if (!int_scalar_imm(0, &z)) return false;
       level.c[0] = z;
     } else {
       Val l;
-      if (!eval(lod_id, &l) || l.kind || l.cols != 1 || l.rows != 1) [[unlikely]] return fail("a texture level the device cannot take");
+      if (!eval(lod_id, &l) || l.kind || l.cols != 1 || l.rows != 1) [[unlikely]] return fail("a texture level or sample the device cannot take");
       if (l.is_int) {
         if (!to_float(l)) return false;
       }
@@ -3392,7 +3392,8 @@ bool Gen::tex_call(const Node& n, Val* out) {
     body.append(", SAMP[");
     body.append_uint(index);
     body.append("], ");
-    body.append(dim == kDim3D ? "3D" : (dim == kDim2DArray || dim == kDimMultisampledArray) ? "2D_ARRAY" : "2D");
+    body.append(multisampled ? (dim == kDimMultisampledArray ? "2D_ARRAY_MSAA" : "2D_MSAA")
+                            : dim == kDim3D ? "3D" : dim == kDim2DArray ? "2D_ARRAY" : "2D");
     end_inst();
     return true;
   }
@@ -5726,8 +5727,9 @@ bool assemble(String& out, const Gen& g, const Shared& sh, uint32_t attributes, 
     const uint8_t dim = i < sh.out->samplers.count() ? sh.out->samplers[i].dim : kDim2D;
     const shader::Base texel = i < sh.out->samplers.count() ? sh.out->samplers[i].texel : Base::Float;
     const char* const type = texel == Base::Int ? "SINT" : texel == Base::Uint ? "UINT" : "FLOAT";
-    // (a multisampled texture is one sample a texel here: a 2D texture, or a 2D array, on the device)
-    out.append(dim == kDim3D ? "], 3D, " : dim == kDimCube ? "], CUBE, " : (dim == kDim2DArray || dim == kDimMultisampledArray) ? "], 2D_ARRAY, " : "], 2D, ");
+    // (a multisampled texture is a 2D_MSAA texture, or a 2D_ARRAY_MSAA one, on the device)
+    out.append(dim == kDim3D ? "], 3D, " : dim == kDimCube ? "], CUBE, " : dim == kDim2DArray ? "], 2D_ARRAY, "
+                 : dim == kDimMultisampled ? "], 2D_MSAA, " : dim == kDimMultisampledArray ? "], 2D_ARRAY_MSAA, " : "], 2D, ");
     out.append(type);
     out.push_back('\n');
   }

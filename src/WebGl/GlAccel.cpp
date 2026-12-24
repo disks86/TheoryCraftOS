@@ -165,15 +165,26 @@ AccelImage* GlContext::hw_image(Image& im, AccelFormat format, const char** why)
     *why = "no accelerator";
     return nullptr;
   }
-  if (im.hw && im.hw->owner && im.hw->owner->same_device(acc) && im.hw->format == format && im.hw->w == im.w && im.hw->h == im.h && im.hw->levels == 1 && im.hw->layers == im.d) {
+  if (im.hw && im.hw->owner && im.hw->owner->same_device(acc) && im.hw->format == format && im.hw->w == im.w && im.hw->h == im.h && im.hw->levels == 1 && im.hw->layers == im.d &&
+      im.hw->samples == im.samples && (im.samples == 1 || im.hw->ahead || im.hw->synced == im.version())) {
     im.hw->owner = acc;
     return im.hw.get();
   }
   if (im.hw && im.hw->ahead) hw_sync_image(im);      // (a copy of another kind that is newer: its pixels come back before it goes)
   im.hw.reset();
+  const bool multisampled = im.samples > 1;
   // (several layers: a depth array - a cascade's shadow maps -, where the device draws into a layer of one and samples it: AccelLimits::layered_depth)
-  const bool layers = im.d > 1 && im.ss == 1 && format == AccelFormat::Depth && acc->limits().layered_depth;
-  if (im.d != 1 && !layers) {
+  const bool layers = !multisampled && im.d > 1 && im.ss == 1 && format == AccelFormat::Depth && acc->limits().layered_depth;
+  if (multisampled) {
+    if (acc->limits().multisample < im.samples) {
+      *why = "a multisampled image the device does not have";
+      return nullptr;
+    }
+    if (im.d > 1 && !acc->limits().multisample_arrays) {
+      *why = "a multisampled array the device does not have";
+      return nullptr;
+    }
+  } else if (im.d != 1 && !layers) {
     *why = "a layered or multisampled image";
     return nullptr;
   }
@@ -181,7 +192,8 @@ AccelImage* GlContext::hw_image(Image& im, AccelFormat format, const char** why)
     *why = "an image larger than the device takes";
     return nullptr;
   }
-  const uint32_t handle = layers ? acc->create_image_layers(im.w, im.h, im.d, format) : acc->create_image(im.w, im.h, format, 1);
+  const uint32_t sw = im.w / (im.ss ? im.ss : 1), sh = im.h / (im.ss ? im.ss : 1);
+  const uint32_t handle = multisampled ? acc->create_image_samples(sw, sh, format, im.samples, im.d) : layers ? acc->create_image_layers(im.w, im.h, im.d, format) : acc->create_image(im.w, im.h, format, 1);
   if (!handle) [[unlikely]] {
     *why = "the device refused an image";
     return nullptr;
@@ -198,6 +210,7 @@ AccelImage* GlContext::hw_image(Image& im, AccelFormat format, const char** why)
   im.hw->w = im.w;
   im.hw->h = im.h;
   im.hw->layers = im.d;
+  im.hw->samples = im.samples;
   im.hw->ahead_count = &objects_->hw_ahead;
   return im.hw.get();
 }
@@ -227,6 +240,7 @@ bool GlContext::hw_current(Image& im, AccelImage& copy) {
   }
   const uint64_t version = im.version();
   if (copy.synced == version) return true;
+  if (copy.samples > 1) return false;      // (a multisampled image cannot be written up: the CPU draws it, and its device copy is made again)
   // (a depth copy is written up only where the device takes depth: AccelLimits::depth_transfer)
   if ((copy.format == AccelFormat::Depth || copy.format == AccelFormat::DepthStencil) && !copy.owner->limits().depth_transfer) return false;
   const uint64_t bytes = uint64_t{im.w} * im.h * texel_bytes(im.info->store);
@@ -257,6 +271,63 @@ void GlContext::hw_sync_image(Image& im) {
     return;
   }
   copy.set_ahead(false);
+  if (copy.samples > 1) {      // (a multisampled device image: resolve it, then lay every sample of each pixel out as its resolved value)
+    if (depth_copy) {
+      const uint32_t depth = f2u(copy.cleared_value);
+      const bool stencil = copy.stencil_cleared >= 0 && im.info->store == Store::DepthStencil;
+      if (copy.depth_cleared || stencil)
+        for (uint32_t y = 0; y < im.h; ++y)
+          for (uint32_t x = 0; x < im.w; ++x) {
+            uint32_t raw[4];
+            read_texel(im, x, y, 0, raw);
+            if (copy.depth_cleared) raw[0] = depth;
+            if (stencil) raw[1] = static_cast<uint32_t>(copy.stencil_cleared);
+            write_texel(im, x, y, 0, raw);
+          }
+      copy.synced = im.version();
+      copy.cleared = copy.depth_cleared = false;
+      copy.stencil_cleared = -1;
+      return;
+    }
+    IAccelerator* acc = copy.owner;
+    const uint32_t lw = im.w / im.ss, lh = im.h / im.ss;
+    bool ok = true;
+    const uint32_t layer_bytes = uint64_t{lw} * lh * texel_bytes(im.info->store);
+    ByteBuffer resolved(a_);
+    for (uint32_t layer = 0; ok && layer < copy.layers; ++layer) {
+      const uint32_t dst_handle = acc->create_image(lw, lh, copy.format, 1);
+      if (!dst_handle) { ok = false; break; }
+      ok = acc->resolve_image(dst_handle, copy.handle, layer);
+      resolved.clear();
+      if (ok && (!resolved.put_zeros(layer_bytes) || !acc->read_image(dst_handle, resolved.writable_view()))) ok = false;
+      acc->destroy_texture(dst_handle);
+      if (!ok) break;
+      const uint8_t* src = resolved.view().data();
+      for (uint32_t y = 0; y < lh && ok; ++y)
+        for (uint32_t x = 0; x < lw && ok; ++x) {
+          uint32_t raw[4];
+          if (im.info->store == Store::U8x4) {
+            const uint8_t* p = src + (uint64_t{y} * lw + x) * 4;
+            for (int c = 0; c < 4; ++c) raw[c] = p[c];
+          } else if (im.info->store == Store::F32x4) {
+            __builtin_memcpy(raw, src + (uint64_t{y} * lw + x) * 16, 16);
+          } else {
+            __builtin_memcpy(raw, src + (uint64_t{y} * lw + x) * 4, 4);
+            raw[1] = raw[2] = raw[3] = 0;
+          }
+          for (uint32_t sy = 0; sy < im.ss; ++sy)
+            for (uint32_t sx = 0; sx < im.ss; ++sx) write_texel(im, x * im.ss + sx, y * im.ss + sy, layer, raw);
+        }
+    }
+    if (ok) {
+      copy.synced = im.version();
+      copy.cleared = false;
+    } else {
+      hw_stats_.note("a multisampled image the device would not resolve");
+      copy.synced = 0;
+    }
+    return;
+  }
   if (depth_copy && copy.cleared) {      // (only clears since: the CPU does them - the depth, the stencil plane)
     const uint32_t depth = f2u(copy.cleared_value);
     const bool stencil = copy.stencil_cleared >= 0 && im.info->store == Store::DepthStencil;
@@ -427,13 +498,14 @@ bool GlContext::hw_fbo_clear(uint32_t mask, const Target& t) {
   for (uint32_t i = 0; i < n; ++i) {
     copies[i]->set_ahead(true);
     copies[i]->cleared = false;
+    if (copies[i]->samples > 1) copies[i]->cpu_seen = t.color[i]->version();
   }
   if (dcopy) {
     // (a depth image the device has the only copy of: what the CPU would have, its clears, is remembered for hw_sync_image - after a device draw it is not
     // whole any more)
     const bool was_clears_only = !dcopy->ahead || dcopy->cleared;
     dcopy->set_ahead(true);
-    dcopy->cpu_seen = 0;
+    dcopy->cpu_seen = dcopy->samples > 1 ? t.depth->version() : 0;
     if (depth) {
       dcopy->depth_cleared = true;
       dcopy->cleared_value = d;
@@ -538,6 +610,35 @@ bool GlContext::hw_layered_texture(const TgsiSampler& ts, uint32_t unit, uint32_
   if (!t || t->target != target) {
     if (ts.texel == shader::Base::Float && !ts.shadow && (!t || t->target == 0) && hw_incomplete_texture(kind, handle, why)) return true;
     return no(ts.texel == shader::Base::Float ? "a texture of a kind the device cannot sample" : "an incomplete integer texture");
+  }
+  if (ms_array) {
+    const AccelLimits limits = acc->limits();
+    if (!limits.texture_levels || !limits.multisample_textures || !limits.multisample_arrays) return no("a multisampled array texture on a device without multisample loads");
+    const SamplerObj so = unit_sampler(u, *t);
+    if (t->swizzle[0] != 0x1903 || t->swizzle[1] != 0x1904 || t->swizzle[2] != 0x1905 || t->swizzle[3] != 0x1906) return no("a texture swizzle");
+    if (so.compare_mode != 0) return no("a texture comparison");
+    bool mipmapped;
+    if (!hw_sampler_state(so, sampler, &mipmapped, why)) return false;
+    sampler->linear = false;
+    bool is_cube;
+    if (!texture_complete(*t, so, &is_cube)) return no("an incomplete texture");
+    const int32_t base = t->base_level < 0 ? 0 : t->base_level;
+    if (base >= static_cast<int32_t>(kMaxLevels) || static_cast<uint64_t>(base) >= t->images.count() || !t->images[static_cast<uint64_t>(base)] || !t->images[static_cast<uint64_t>(base)]->defined())
+      return no("an incomplete texture");
+    Image& im = *t->images[static_cast<uint64_t>(base)];
+    if (im.ss != 2 || im.samples < 2 || im.d < 2 || im.w > 8192 || im.h > 8192) return no("a multisampled array of a shape the device does not have");
+    if (im.info->store == Store::Depth || im.info->store == Store::DepthStencil) {
+      if (!limits.multisample_depth_textures) return no("a multisampled depth texture on a device without multisample depth loads");
+    } else if (im.info->store != Store::U8x4 || im.info->srgb || im.info->is_signed) {
+      return no("a multisampled array of a format the device does not have");
+    }
+    AccelFormat f;
+    if (!hw_format(im, &f, why)) return false;
+    AccelImage* copy = hw_image(im, f, why);
+    if (!copy) return false;
+    if (!hw_current(im, *copy)) return no("the device refused an image");
+    *handle = copy->handle;
+    return true;
   }
   if (acc->limits().texture_levels) {
     // (every level, format and sampler state the device has: hw_sampled_texture)
@@ -937,7 +1038,7 @@ bool GlContext::hw_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handl
   if (ts.dim == shader::kDim3D || ts.dim == shader::kDimCube || ts.dim == shader::kDim2DArray || ts.dim == shader::kDimMultisampledArray)
     return hw_layered_texture(ts, unit, handle, sampler, why);
   const TextureUnit& u = units_[unit];
-  const bool multisampled = ts.dim == shader::kDimMultisampled;      // (one sample a texel: a 2D texture on the device, read by TXF)
+  const bool multisampled = ts.dim == shader::kDimMultisampled;      // (a 2D multisampled texture on the device, read by TXF of a sample)
   const uint32_t name = ts.dim == shader::kDim1D ? u.tex1d : (ts.dim == shader::kDimRect ? u.rect : multisampled ? u.ms2d : u.tex2d);
   const uint32_t target = ts.dim == shader::kDim1D ? 0x0DE0 : (ts.dim == shader::kDimRect ? 0x84F5 : multisampled ? 0x9100 : 0x0DE1);
   Texture* t = name && name <= objects_->textures.count() ? objects_->textures[name - 1].get() : nullptr;      // (no hw_sync_texture: the device reads its copies)
@@ -967,11 +1068,15 @@ bool GlContext::hw_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handl
   if (static_cast<uint64_t>(base) >= t->images.count() || !t->images[static_cast<uint64_t>(base)] || !t->images[static_cast<uint64_t>(base)]->defined()) return no("an incomplete texture");
   Image& im = *t->images[static_cast<uint64_t>(base)];
   if (im.w > kMaxSide || im.h > kMaxSide) return no("a texture larger than the device takes");
-  if (im.d != 1 || im.ss != 1) return no("a layered or multisampled texture");
+  const bool ms_image = im.samples > 1;
+  if (im.d != 1 || (!ms_image && im.ss != 1) || (ms_image && (!multisampled || im.ss != 2)))
+    return no("a layered or multisampled texture");
   const bool integer_image = im.info->store == Store::I32x4 || im.info->store == Store::U32x4;
   if (integer_image) sampler->linear = sampler->separate_mag = false, sampler->anisotropy = 1, sampler->mip = 0;
   IAccelerator* acc = hw_accelerator();
   if (!acc) return no("no accelerator");
+  if (ms_image && (!acc->limits().multisample_textures || acc->limits().multisample < im.samples)) return no("a multisampled texture on a device without multisample loads");
+  if (ms_image && (im.info->store == Store::Depth || im.info->store == Store::DepthStencil) && !acc->limits().multisample_depth_textures) return no("a multisampled depth texture on a device without multisample depth loads");
   if (ts.params >= 0) {
     for (uint32_t i = 0; i < 16; ++i) params[i] = 0;
     // row 0: the weights of reference < depth, ==, > (GL_TEXTURE_COMPARE_FUNC less the value of GL_NEVER is those three bits: LESS 1, EQUAL 2, LEQUAL 3 ... ALWAYS 7),
@@ -982,10 +1087,11 @@ bool GlContext::hw_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handl
     params[2] = bits & 4 ? 1.0f : 0.0f;
     params[3] = linear || (mipmapped && so.mag_filter == 0x2601) ? 1.0f : 0.0f;
     // row 1: the size
-    params[4] = static_cast<float>(im.w);
-    params[5] = static_cast<float>(im.h);
-    params[6] = 1.0f / static_cast<float>(im.w);
-    params[7] = 1.0f / static_cast<float>(im.h);
+    const uint32_t lw = im.w / im.ss, lh = im.h / im.ss;
+    params[4] = static_cast<float>(lw);
+    params[5] = static_cast<float>(lh);
+    params[6] = 1.0f / static_cast<float>(lw);
+    params[7] = 1.0f / static_cast<float>(lh);
     // rows 2 and 3: shadow1D / shadow2D's vec4 = r * row 2 + row 3 (GL_DEPTH_TEXTURE_MODE)
     const float m[4][8] = {{1, 1, 1, 0, 0, 0, 0, 1}, {1, 1, 1, 1, 0, 0, 0, 0}, {0, 0, 0, 1, 0, 0, 0, 0}, {1, 0, 0, 0, 0, 0, 0, 1}};
     const uint32_t mode = t->depth_mode == 0x8049 ? 1 : (t->depth_mode == 0x1906 ? 2 : (t->depth_mode == 0x1903 ? 3 : 0));
@@ -1848,11 +1954,13 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   if (!acc) return no("no accelerator");
   // The default framebuffer's picture (hw_target_), or a framebuffer object's images (their device copies, Image::hw).
   const bool fbo = !target.is_default;
+  const bool ms_fbo = fbo && target.ss > 1;
   if (!fbo && (draw_fb_ != 0 || !default_draw_back_ || target.color[0] != dcolor_ || target.color_count != 1 || !dcolor_->defined() || desktop.front_also))
     return no("not one default colour buffer");
   if (fbo) {
     if (acc->limits().image_colors == 0) return no("framebuffer objects on a device without images");
     if (target.layered) return no("a layered framebuffer object");
+    if (ms_fbo && acc->limits().multisample < 4) return no("a multisampled framebuffer object on a device without multisampling");
   }
   if (instances < 1) return no("instancing");
   if (instances != 1 && !acc->limits().instancing) return no("instancing");
@@ -1995,7 +2103,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     if (n == 0 && !custom) return no("a depth-only draw on a device without a colour mask");
   }
   if (t.no_color && !custom) return no("a fragment shader without a color output");      // (its draws mask every channel: the device's colour mask)
-  if (t.uses_frag_coord && target.ss != 1) return no("gl_FragCoord on an antialiased drawing buffer");
+  if (t.uses_frag_coord && target.ss != 1 && !ms_fbo) return no("gl_FragCoord on an antialiased drawing buffer");
   if (fbo && t.color_outputs > att.color_count && att.color_count) {}      // (outputs past the images: the device drops them, as GL does)
 
   // the attributes of the translated shader, in the order of its IN[] registers
@@ -2539,8 +2647,9 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     }
   }
 
-  const float ss = static_cast<float>(target.ss);
+  const float ss = ms_fbo ? 1.0f : static_cast<float>(target.ss);
   AccelState st;
+  st.multisample = ms_fbo;
   // the textures: each sampler uniform holds a texture unit
   st.texture_count = static_cast<uint32_t>(t.samplers.count());
   if (st.texture_count > kAccelMaxTextures) return no("too many textures");
@@ -2566,10 +2675,11 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   st.depth_far = depth_f_;
   st.scissor = scissor_test_;
   if (scissor_test_) {
-    st.sc_x = sc_[0] * static_cast<int32_t>(target.ss);
-    st.sc_y = sc_[1] * static_cast<int32_t>(target.ss);
-    st.sc_w = static_cast<uint32_t>(sc_[2]) * target.ss;
-    st.sc_h = static_cast<uint32_t>(sc_[3]) * target.ss;
+    const uint32_t sc_ss = ms_fbo ? 1u : target.ss;
+    st.sc_x = sc_[0] * static_cast<int32_t>(sc_ss);
+    st.sc_y = sc_[1] * static_cast<int32_t>(sc_ss);
+    st.sc_w = static_cast<uint32_t>(sc_[2]) * sc_ss;
+    st.sc_h = static_cast<uint32_t>(sc_[3]) * sc_ss;
   }
   st.cull = cull_ ? (cull_mode_ == 0x404 ? 1 : (cull_mode_ == 0x405 ? 2 : 3)) : 0;
   if (st.cull == 3 && !lines && !points) return true;   // both faces culled: nothing to draw
@@ -2788,10 +2898,14 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     }
     if (!acc->draw_images(att, p.accel_program, st, vertex_data, static_cast<uint32_t>(drawn_vertices), constants.view())) return no(acc->last_failure() ? acc->last_failure() : "the device failed the draw");
     if (!tf_sync()) return no("the stream output results");
-    for (uint32_t i = 0; i < att.color_count; ++i) copies[i]->set_ahead(true);
+    for (uint32_t i = 0; i < att.color_count; ++i) {
+      copies[i]->set_ahead(true);
+      if (copies[i]->samples > 1) copies[i]->cpu_seen = target.color[i]->version();
+    }
     if (dcopy && (st.depth_write || stencil_writes)) {
       dcopy->set_ahead(true);
       dcopy->cleared = false;
+      if (dcopy->samples > 1) dcopy->cpu_seen = target.depth->version();
     }
     ++version_;
     return true;

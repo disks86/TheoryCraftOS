@@ -285,6 +285,11 @@ static void test_multisample() {
     gl.bind_framebuffer(0x8D40, fbo);
     gl.framebuffer_renderbuffer(0x8D40, 0x8CE0, rb);
     CHECK(gl.check_framebuffer_status(0x8D40) == 0x8CD5);
+    CHECK(gl.framebuffer_samples(fbo) == 4);
+    {
+      double rbs = 0;
+      CHECK(gl.get_renderbuffer_parameter(0x8CAB, &rbs) && rbs == 4);
+    }
     gl.clear_color(0, 0, 0, 1);
     gl.clear(0x4000);
     const uint32_t prog = make_program(gl, "attribute vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }", "void main() { gl_FragColor = vec4(1.0); }");

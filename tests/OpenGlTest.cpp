@@ -2414,6 +2414,22 @@ static void test_buffer_textures_and_fragment_layer() {
   glBindFramebuffer(GL_FRAMEBUFFER, mfb);
   glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, msarr, 0);
   CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+  GLint fb_samples = 0, fb_buffers = 0, max_samples = 0;
+  glGetIntegerv(GL_SAMPLES, &fb_samples);
+  glGetIntegerv(GL_SAMPLE_BUFFERS, &fb_buffers);
+  glGetIntegerv(0x8D57 /* GL_MAX_SAMPLES */, &max_samples);
+  CHECK(fb_samples == 4 && fb_buffers == 1 && max_samples == 4);
+  glBindTexture(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, msarr);
+  GLint tex_samples = 0, tex_w = 0, tex_h = 0;
+  glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, 0, GL_TEXTURE_SAMPLES, &tex_samples);
+  glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, 0, GL_TEXTURE_WIDTH, &tex_w);
+  glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, 0, GL_TEXTURE_HEIGHT, &tex_h);
+  CHECK(tex_samples == 4 && tex_w == 16 && tex_h == 16);
+  float sample_pos[2] = {};
+  glGetMultisamplefv(GL_SAMPLE_POSITION, 1, sample_pos);
+  CHECK(sample_pos[0] == 0.75f && sample_pos[1] == 0.25f);
+  glGetMultisamplefv(GL_SAMPLE_POSITION, 4, sample_pos);
+  CHECK(glGetError() == GL_INVALID_VALUE);
   glViewport(0, 0, 16, 16);
   glClearColor(0, 1, 0, 1);
   glClear(GL_COLOR_BUFFER_BIT);
@@ -2423,7 +2439,7 @@ static void test_buffer_textures_and_fragment_layer() {
   const GLuint msp = build(vs, "#version 150\nuniform sampler2DMSArray b;\nout vec4 c;\n"
                               "void main(){ ivec3 sz = textureSize(b); ivec2 xy = ivec2(mod(gl_FragCoord.x, 16.0), mod(gl_FragCoord.y, 16.0));\n"
                               "  vec4 a = texelFetch(b, ivec3(xy, gl_FragCoord.x < 32.0 ? 0 : 1), 0); vec4 z = texelFetch(b, ivec3(xy, 0), 1);\n"
-                              "  c = (sz == ivec3(16, 16, 2) && a == vec4(0.0, 1.0, 0.0, 1.0) && z == vec4(0.0, 0.0, 0.0, 0.0)) ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(1.0, 0.0, 1.0, 1.0); }\n");
+                              "  c = (sz == ivec3(16, 16, 2) && a == vec4(0.0, 1.0, 0.0, 1.0) && z == vec4(0.0, 1.0, 0.0, 1.0)) ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(1.0, 0.0, 1.0, 1.0); }\n");
   CHECK(msp != 0);
   if (msp) {
     glUseProgram(msp);
@@ -2437,6 +2453,56 @@ static void test_buffer_textures_and_fragment_layer() {
   }
   glDeleteFramebuffers(1, &mfb);
   glDeleteTextures(1, &msarr);
+  // real per-sample coverage: a triangle that covers the left half of pixel (1, 1) of a 4 x 4 multisampled texture leaves samples 0 and 2 red and 1 and 3 black
+  GLuint mst = 0, mft = 0;
+  glGenTextures(1, &mst);
+  glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, mst);
+  glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, 4, 4, GL_TRUE);
+  glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 0, GL_RGBA8, 4, 4, GL_TRUE);
+  CHECK(glGetError() == GL_INVALID_VALUE);
+  glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 8, GL_RGBA8, 4, 4, GL_TRUE);
+  CHECK(glGetError() == GL_INVALID_VALUE);
+  glGenFramebuffers(1, &mft);
+  glBindFramebuffer(GL_FRAMEBUFFER, mft);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, mst, 0);
+  CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+  glViewport(0, 0, 4, 4);
+  glClearColor(0, 0, 0, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  const GLuint red = build(vs, "#version 150\nout vec4 c;\nvoid main(){ c = vec4(1.0, 0.0, 0.0, 1.0); }\n");
+  CHECK(red != 0);
+  if (red) {
+    glUseProgram(red);
+    const float half_left[] = {-1.0f, -1.0f, -0.25f, -1.0f, -0.25f, 1.0f, -1.0f, -1.0f, -0.25f, 1.0f, -1.0f, 1.0f};
+    const GLint pos = glGetAttribLocation(red, "pos");
+    glEnableVertexAttribArray(static_cast<GLuint>(pos));
+    glVertexAttribPointer(static_cast<GLuint>(pos), 2, GL_FLOAT, GL_FALSE, 0, half_left);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisableVertexAttribArray(static_cast<GLuint>(pos));
+    glUseProgram(0);
+    glDeleteProgram(red);
+  }
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glViewport(0, 0, W, H);
+  clear();
+  const GLuint msp4 = build(vs, "#version 150\nuniform sampler2DMS s;\nout vec4 c;\n"
+                                "void main(){ ivec4 p = ivec4(1, 1, 0, 1); vec4 a = texelFetch(s, ivec2(1, 1), 0); vec4 b = texelFetch(s, ivec2(1, 1), 1);\n"
+                                "  vec4 d = texelFetch(s, ivec2(1, 1), 2); vec4 e = texelFetch(s, ivec2(1, 1), 3);\n"
+                                "  c = (a == vec4(1.0, 0.0, 0.0, 1.0) && b == vec4(0.0, 0.0, 0.0, 1.0) && d == vec4(1.0, 0.0, 0.0, 1.0) && e == vec4(0.0, 0.0, 0.0, 1.0))\n"
+                                "      ? vec4(1.0, 0.0, 0.0, 1.0) : vec4(1.0, 0.0, 1.0, 1.0); }\n");
+  CHECK(msp4 != 0);
+  if (msp4) {
+    glUseProgram(msp4);
+    glUniform1i(glGetUniformLocation(msp4, "s"), 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, mst);
+    draw_fullscreen(msp4);
+    CHECK(near(pixel(10, 10), 255, 0, 0));
+    glUseProgram(0);
+    glDeleteProgram(msp4);
+  }
+  glDeleteFramebuffers(1, &mft);
+  glDeleteTextures(1, &mst);
   // isampler2DMS: raw integer texels from a multisample colour buffer
   GLuint msi = 0, mfi = 0;
   glGenTextures(1, &msi);

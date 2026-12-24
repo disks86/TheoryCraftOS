@@ -127,10 +127,15 @@ void sample_images(const SampleSource& t, const SamplerObj& s, const shader::Sam
     }
   }
   if (rq.mode == SampleMode::Levels) { out[0] = static_cast<uint32_t>(max_level - base + 1); return; }
+  if (rq.mode == SampleMode::Samples) {
+    out[0] = b0->samples;
+    return;
+  }
   if (rq.mode == SampleMode::Size) {
     const Image* im = image_at(0, base + (rq.level < 0 ? 0 : rq.level));
     if (!im) im = b0;
-    out[0] = im->w; out[1] = im->h; out[2] = im->d; out[3] = 0;
+    out[0] = im->w / im->ss; out[1] = im->h / im->ss; out[2] = im->d;
+    out[3] = 0;
     if (t.target == 0x8513) { out[2] = 0; }
     return;
   }
@@ -144,9 +149,13 @@ void sample_images(const SampleSource& t, const SamplerObj& s, const shader::Sam
     if (!im) return;
     int32_t x = rq.icoord[0] + rq.offset[0], y = rq.icoord[1] + rq.offset[1], z = rq.icoord[2] + rq.offset[2];
     if (t.target == 0x8C1A || t.target == 0x806F) {}
-    if (x < 0 || y < 0 || z < 0 || x >= static_cast<int32_t>(im->w) || y >= static_cast<int32_t>(im->h) || z >= static_cast<int32_t>(im->d)) return;   // out of range: zero
-    if (int_tex) { read_texel(*im, x, y, z, out); return; }
-    fetch_f(*im, x, y, z, result);
+    const int32_t sample = im->ss > 1 ? rq.sample : 0;
+    if (sample < 0 || static_cast<uint32_t>(sample) >= im->samples) return;
+    if (x < 0 || y < 0 || z < 0 || x >= static_cast<int32_t>(im->w / im->ss) || y >= static_cast<int32_t>(im->h / im->ss) || z >= static_cast<int32_t>(im->d)) return;   // out of range: zero
+    const int32_t sx = x * static_cast<int32_t>(im->ss) + (im->ss > 1 ? (sample & 1) : 0);
+    const int32_t sy = y * static_cast<int32_t>(im->ss) + (im->ss > 1 ? (sample >> 1) : 0);
+    if (int_tex) { read_texel(*im, sx, sy, z, out); return; }
+    fetch_f(*im, sx, sy, z, result);
     for (int i = 0; i < 4; ++i) out[i] = f2u(result[i]);
     return;
   }

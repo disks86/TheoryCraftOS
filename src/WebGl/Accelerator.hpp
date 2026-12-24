@@ -108,6 +108,10 @@ struct AccelLimits {
   bool stream_output = false;      // create_buffer kAccelBufferStreamOutput, AccelStages stream output entries and AccelState::stream_output
   bool statistics_queries = false; // begin_stream_query/end_query/query_result: stream output primitive queries on the device
   bool time_queries = false;      // begin_time_query/end_query/query_result: GL_TIME_ELAPSED and GL_TIMESTAMP on the device
+  // Multisampled images (create_image_samples): the largest sample count a pixel can have (0: none), and whether shaders can texelFetch their samples (and
+  // arrays of them, depth images). Draws into them use AccelState::multisample and their samples resolve to single-sample images (resolve_image).
+  uint32_t multisample = 0;
+  bool multisample_textures = false, multisample_arrays = false, multisample_depth_textures = false;
 };
 
 constexpr uint32_t kAccelMaxStreamBuffers = 8;
@@ -268,6 +272,8 @@ struct AccelState {
   // AccelLimits::resident_buffers: the draw reads AccelStreams (vertex_count, vertices and the per-attribute layout come from `streams`).
   bool use_streams = false;
   AccelStreams streams;
+  // A pass into multisampled images (AccelLimits::multisample): coverage per sample instead of one sample at the pixel's centre.
+  bool multisample = false;
   bool stream_output = false;
   // AccelLimits::stream_output: the draw runs the program's stream output entries, with `stream_output_buffers[b]` bound to buffer b (the allocation of
   // a GL buffer with create_buffer flag kAccelBufferStreamOutput). rasterizer_discard is GL_RASTERIZER_DISCARD: primitives are not rasterized.
@@ -530,6 +536,18 @@ class IAccelerator {
   virtual uint32_t create_image_layers(uint32_t w, uint32_t h, uint32_t layers, AccelFormat format) {
     (void)w, (void)h, (void)layers, (void)format;
     return 0;
+  }
+  // A multisampled image (AccelLimits::multisample): w x h pixels of `samples` samples each, `layers` layers (more than 1: AccelLimits::multisample_arrays),
+  // 8-bit colour or depth. Cannot be written or read texel by texel: draws and clears fill it, resolve_image turns it into a single-sample image. 0: the device cannot.
+  virtual uint32_t create_image_samples(uint32_t w, uint32_t h, AccelFormat format, uint32_t samples, uint32_t layers = 1) {
+    (void)w, (void)h, (void)format, (void)samples, (void)layers;
+    return 0;
+  }
+  // Resolves layer `source_layer` of a multisampled image into the single-sample image `destination` (same size and format, every sample averaged for colour; the
+  // sample 0 depth and stencil for depth). False: not done.
+  virtual bool resolve_image(uint32_t destination, uint32_t source, uint32_t source_layer = 0) {
+    (void)destination, (void)source, (void)source_layer;
+    return false;
   }
   // One layer of such an image to or from `pixels`: 4 bytes a texel, the depth as a little-endian float, rows as write_image has them.
   virtual bool write_image_layer(uint32_t image, uint32_t layer, ConstByteView pixels) {

@@ -1626,6 +1626,84 @@ void test_integer_and_snorm_formats() {
   CHECK(a.live == 0);
 }
 
+// A multisampled framebuffer object through the GL context and the Dxg accelerator: per-sample coverage on the device, resolved back for the CPU.
+void test_multisample_framebuffer() {
+  HostAllocator a;
+  {
+    FakeScreen screen(8, 6);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok());
+      if (!acc.ok()) return;
+      CHECK(acc.limits().multisample >= 4);
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, true, 4, 4, attrs);
+        gl.desktop.active = true;
+        CHECK(gl.valid());
+        const uint32_t ms = gl.create_texture(), fbo = gl.create_framebuffer();
+        gl.bind_texture(0x9100, ms);
+        gl.tex_storage_multisample(0x9100, 4, 0x8058, 4, 4, 1);
+        CHECK(gl.get_error() == 0);
+        gl.bind_framebuffer(0x8D40, fbo);
+        gl.framebuffer_texture(0x8D40, 0x8CE0, 0x9100, ms, 0, 0);
+        CHECK(gl.check_framebuffer_status(0x8D40) == 0x8CD5);
+        const uint32_t prog = make_program(gl, "#version 150\nin vec2 pos;\nvoid main() { gl_Position = vec4(pos, 0.0, 1.0); }\n",
+                                           "#version 150\nout vec4 o;\nvoid main() { o = vec4(1.0, 0.0, 0.0, 1.0); }\n");
+        CHECK(prog != 0);
+        gl.use_program(prog);
+        gl.viewport(0, 0, 4, 4);
+        gl.clear_color(0, 0, 0, 1);
+        gl.clear(0x4000);
+        const float verts[] = {-1.0f, -1.0f, -0.25f, -1.0f, -0.25f, 1.0f, -1.0f, -1.0f, -0.25f, 1.0f, -1.0f, 1.0f};
+        const uint32_t vb = gl.create_buffer();
+        gl.bind_buffer(0x8892, vb);
+        gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(verts), sizeof verts), 0, 0x88E4);
+        const int32_t pl = gl.get_attrib_location(prog, "pos");
+        CHECK(pl >= 0);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 8, 0, false);
+        gl.draw_arrays(4, 0, 6, 1);
+        CHECK(gl.get_error() == 0);
+        CHECK(gl.hardware_stats().gpu_draws > 0);
+        gl.bind_framebuffer(0x8CA8, fbo);
+        gl.bind_framebuffer(0x8CA9, 0);
+        gl.bind_framebuffer(0x8D40, 0);
+        gl.viewport(0, 0, 4, 4);
+        gl.clear_color(0, 1, 0, 1);
+        gl.clear(0x4000);
+        gl.bind_framebuffer(0x8CA8, fbo);
+        gl.bind_framebuffer(0x8CA9, 0);
+        gl.blit_framebuffer(0, 0, 4, 4, 0, 0, 4, 4, 0x4000, 0x2600);
+        CHECK(gl.get_error() == 0);
+        gl.bind_framebuffer(0x8D40, 0);
+        const auto read_pixel = [&](int x, int y, uint8_t* px) {
+          gl.read_pixels(x, y, 1, 1, 0x1908, 0x1401, ByteView(px, 4));
+        };
+        uint8_t inside[4] = {}, edge[4] = {}, outside[4] = {};
+        read_pixel(0, 1, inside);
+        read_pixel(1, 1, edge);
+        read_pixel(2, 1, outside);
+        CHECK(inside[0] == 255 && inside[1] == 0);
+        CHECK(edge[0] > 60 && edge[0] < 200 && edge[1] == 0);
+        CHECK(outside[0] == 0 && outside[1] == 0);
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 // Phase 5 concurrency: two GL contexts bound to two transport dxgk devices use one DxgAccelerator from two threads; their resources and submissions stay apart.
 void test_bound_contexts_multithreaded() {
   HostAllocator a;
@@ -1714,6 +1792,7 @@ int main() {
   test_resident_streams();
   test_surface_fence_and_binding();
   test_presentation();
+  test_multisample_framebuffer();
   test_bound_contexts_multithreaded();
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);

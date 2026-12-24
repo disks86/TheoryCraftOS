@@ -133,6 +133,8 @@ uint64_t Image::version() {
 }
 
 bool Image::allocate(const FormatInfo* fi, uint32_t width, uint32_t height, uint32_t depth) {
+  ss = 1;
+  samples = 1;
   const uint64_t n = uint64_t{width} * height * depth * texel_bytes(fi->store);
   if (n > (2048ull << 20)) return false;
   hw.reset();      // (new storage: the 3D hardware's copy, of the old, goes)
@@ -156,8 +158,18 @@ bool Image::allocate(const FormatInfo* fi, uint32_t width, uint32_t height, uint
   return true;
 }
 
+bool Image::allocate_ms(const FormatInfo* fi, uint32_t width, uint32_t height, uint32_t depth, uint32_t sample_count) {
+  if (sample_count <= 1) return allocate(fi, width, height, depth);
+  if (!allocate(fi, width * 2, height * 2, depth)) return false;
+  ss = 2;
+  samples = 4;
+  return true;
+}
+
 void Image::release() {
   hw.reset();
+  ss = 1;
+  samples = 1;
   changed_ = true;
   px.clear();
   blocks.clear();

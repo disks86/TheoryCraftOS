@@ -106,6 +106,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
     webgl::AccelFormat format = webgl::AccelFormat::Rgba8;
     bool renderable = false;
     bool sampled_levels = false;
+    uint32_t samples = 1;
   };
   struct Target {
     dxgk::Handle color = 0, depth = 0;
@@ -210,13 +211,15 @@ class DxgAccelerator final : public webgl::IAccelerator {
   void release_program(Program& p);
   bool draw_checks(const Program& p, const webgl::AccelState& s, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) const;
   bool draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_colors, uint32_t color_count, dxgk::Handle depth, uint32_t width, uint32_t height, uint32_t program,
-                 const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants);
+                 const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants, uint32_t samples = 1);
   dxgk::Handle pipeline_for(Program& p, const webgl::AccelState& s, uint32_t color_count);
   bool upload_level(Texture& t, uint32_t level, uint32_t layer, ConstByteView data, bool discard);
   bool download_level(Texture& t, uint32_t level, uint32_t layer, ByteView out);
   bool download_color(dxgk::Handle alloc, uint32_t w, uint32_t h, ByteView rgba);
   bool upload_color(dxgk::Handle alloc, uint32_t w, uint32_t h, ConstByteView rgba, bool discard);
-  dxgk::Handle make_image(webgl::AccelFormat format, uint32_t w, uint32_t h, uint32_t layers, webgl::AccelKind kind, uint32_t levels, uint64_t flags);
+  dxgk::Handle make_image(webgl::AccelFormat format, uint32_t w, uint32_t h, uint32_t layers, webgl::AccelKind kind, uint32_t levels, uint64_t flags, uint32_t samples = 1);
+  uint32_t create_image_samples(uint32_t w, uint32_t h, webgl::AccelFormat format, uint32_t samples, uint32_t layers);
+  bool resolve_image(uint32_t destination, uint32_t source, uint32_t source_layer);
   bool flush_stream();
   bool ensure_stream_room(uint32_t allocations, uint64_t bytes);
   void reset_stream_predicate() { stream_predicate_ = 0; stream_predicate_inverted_ = false; stream_predicate_written_ = false; }

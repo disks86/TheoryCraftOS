@@ -89,6 +89,7 @@ struct AccelImage {
   uint32_t layers = 1;
   AccelKind kind = AccelKind::Plain;
   AccelBlocks blocks = AccelBlocks::None;
+  uint32_t samples = 1;          // (a device image: samples a pixel, as created by create_image_samples)
   uint64_t synced = 0;           // the Image::version() the copy holds (0: none - the copy is out of date unless ahead)
   bool ahead = false;            // (set_ahead: the share group counts the images that are ahead, GlObjects::hw_ahead)
   int32_t* ahead_count = nullptr;
@@ -154,6 +155,7 @@ struct Image {
   uint32_t w = 0, h = 0, d = 1;   // (for a multisampled image these are the stored samples: ss x ss of them per pixel)
   uint32_t compressed = 0;        // the compressed format it was uploaded in (it is stored decoded), or 0
   uint32_t ss = 1;                // 2 for a 4-sample image, which is kept as a 2x supersampled image and averaged when resolved
+  uint32_t samples = 1;           // samples a pixel: 1, or 4 (the 2 x 2 grid of `ss`)
   uint32_t requested_internal = 0;   // desktop GL: the internal format as the program gave it (reads back through glGetTexLevelParameter)
   const FormatInfo* info = nullptr;
   ByteBuffer px;
@@ -169,6 +171,7 @@ struct Image {
   UniquePointer<AccelImage> hw;   // the 3D hardware's copy (GlAccel.cpp), or none
   const uint8_t* texel(uint32_t x, uint32_t y, uint32_t z) const { return px.view().data() + ((uint64_t{z} * h + y) * w + x) * texel_bytes(info->store); }
   bool allocate(const FormatInfo* fi, uint32_t width, uint32_t height, uint32_t depth);
+  bool allocate_ms(const FormatInfo* fi, uint32_t width, uint32_t height, uint32_t depth, uint32_t sample_count);
 
   // A block-compressed image (`compressed` names its format) keeps the blocks it came in: `blocks` (rows of blocks top to bottom - GL's order, the first row of
   // texels first - slice after slice), in `codec`'s format. They are the image while it is lazy (px not decoded: a CPU use decodes first, through
@@ -868,6 +871,7 @@ class GlContext final : public shader::ITextureHost {
   void compressed_tex_image(uint32_t target, int32_t level, uint32_t internal, uint32_t w, uint32_t h, uint32_t d, int32_t border, ConstByteView data, bool three_d);
   void compressed_tex_sub_image(uint32_t target, int32_t level, int32_t xo, int32_t yo, int32_t zo, uint32_t w, uint32_t h, uint32_t d, uint32_t format, ConstByteView data, bool three_d);
   void tex_storage(uint32_t target, uint32_t levels, uint32_t internal, uint32_t w, uint32_t h, uint32_t d);
+  void tex_storage_multisample(uint32_t target, uint32_t samples, uint32_t internal, uint32_t w, uint32_t h, uint32_t d);
   void copy_tex_image_2d(uint32_t target, int32_t level, uint32_t internal, int32_t x, int32_t y, uint32_t w, uint32_t h, int32_t border);
   void copy_tex_sub_image(uint32_t target, int32_t level, int32_t xo, int32_t yo, int32_t zo, int32_t x, int32_t y, uint32_t w, uint32_t h);
   void tex_parameter(uint32_t target, uint32_t pname, double value);
@@ -1031,6 +1035,7 @@ class GlContext final : public shader::ITextureHost {
   bool get_vertex_attrib(uint32_t index, uint32_t pname, double* out, uint32_t* count);
   bool sample_range(uint32_t kind, double* out);
   uint32_t max_samples() const { return 4; }
+  uint32_t framebuffer_samples(uint32_t id);
 
   // ITextureHost
   void sample(const shader::SampleRequest& rq, uint32_t out[4]) override;

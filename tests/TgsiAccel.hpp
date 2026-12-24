@@ -57,7 +57,7 @@ struct TgsiAccel : IAccelerator {
   Allocator dxbcAllocator;   // (lives longer than progs: the compiled DXBC programs hold it)
   bool dxbc = false;         // (true: compile and run the shaders as DXBC through D3d9Program)
   // A texture or a device image (create_image: renderable unless mipmapped; a Depth image keeps its depth in `f`, one float per texel). Mipmapped images keep level 0 only.
-  struct Tex { uint32_t w = 0, h = 0; std::vector<uint8_t> rgba; std::vector<float> f; bool floats = false; bool image = false, depth = false; uint32_t levels = 1; uint32_t layers = 0; AccelKind kind = AccelKind::Volume; std::vector<uint8_t> stencil; uint8_t blocks = 0; };
+  struct Tex { uint32_t w = 0, h = 0; std::vector<uint8_t> rgba; std::vector<float> f; bool floats = false; bool image = false, depth = false; uint32_t levels = 1; uint32_t layers = 0; AccelKind kind = AccelKind::Volume; std::vector<uint8_t> stencil; uint8_t blocks = 0; uint32_t samples = 1; };
   struct Tgt { uint32_t w = 0, h = 0; std::vector<uint8_t> rgba; std::vector<float> depth; std::vector<uint8_t> stencil; };
   struct Surfaces;
   std::vector<Prog> progs;
@@ -97,6 +97,10 @@ struct TgsiAccel : IAccelerator {
     l.layered_depth = depth_transfer;      // (create_image_layers: depth arrays, a layer drawn into at a time)
     l.texture_levels = texture_levels;
     l.sampler_state = sampler_state;
+    l.multisample = multisample;
+    l.multisample_textures = multisample != 0;
+    l.multisample_arrays = multisample != 0;
+    l.multisample_depth_textures = multisample != 0;
     return l;
   }
   uint32_t images = 4;   // (0: a device without device images)
@@ -106,6 +110,7 @@ struct TgsiAccel : IAccelerator {
   // (true: create_texture_levels / write_level, BC1-3 blocks taken as they are - kept decoded here; level 0 is what the tests sample)
   bool texture_levels = false;
   bool sampler_state = false;
+  uint32_t multisample = 4;   // (the largest sample count create_image_samples takes; 0: none)
   int level_writes = 0, block_writes = 0;
   bool takes_blocks(AccelBlocks b) const override { return texture_levels && (b == AccelBlocks::Bc1 || b == AccelBlocks::Bc2 || b == AccelBlocks::Bc3); }
   uint32_t create_texture_levels(const AccelTextureDesc& d) override {
@@ -289,6 +294,59 @@ struct TgsiAccel : IAccelerator {
     texs.push_back(t);
     return static_cast<uint32_t>(texs.size());
   }
+  uint32_t create_image_samples(uint32_t w, uint32_t h, AccelFormat f, uint32_t samples, uint32_t layers = 1) override {
+    if (!images || !multisample || samples < 2 || samples > multisample || w == 0 || h == 0 || layers == 0) return 0;
+    Tex t;
+    const uint32_t ss = 2;
+    t.w = w * ss;
+    t.h = h * ss;
+    t.image = true;
+    t.samples = samples <= 4 ? 4 : samples;
+    t.layers = layers > 1 ? layers : 0;
+    t.kind = layers > 1 ? AccelKind::Array : AccelKind::Volume;
+    t.depth = f == AccelFormat::Depth || f == AccelFormat::DepthStencil;
+    t.floats = !t.depth && (f == AccelFormat::Rgba16F || f == AccelFormat::Rgba32F);
+    const uint64_t n = uint64_t{t.w} * t.h * layers;
+    if (t.depth) t.f.assign(n, 1.0f);
+    else if (t.floats) t.f.assign(n * 4, 0.0f);
+    else t.rgba.assign(n * 4, 0);
+    if (f == AccelFormat::DepthStencil) t.stencil.assign(n, 0);
+    texs.push_back(t);
+    return static_cast<uint32_t>(texs.size());
+  }
+  bool resolve_image(uint32_t destination, uint32_t source, uint32_t source_layer = 0) override {
+    if (!source || source > texs.size() || !destination || destination > texs.size()) return false;
+    const Tex& s = texs[source - 1];
+    Tex& d = texs[destination - 1];
+    if (s.samples <= 1 || s.w != d.w * 2 || s.h != d.h * 2 || s.depth != d.depth) return false;
+    if (source_layer >= (s.layers ? s.layers : 1u)) return false;
+    const uint64_t in_layer = uint64_t{s.w} * s.h;
+    for (uint32_t y = 0; y < d.h; ++y)
+      for (uint32_t x = 0; x < d.w; ++x) {
+        const uint64_t o = uint64_t{y} * d.w + x;
+        if (s.depth) {
+          d.f[o] = s.f[uint64_t{source_layer} * in_layer + uint64_t{y * 2} * s.w + x * 2];
+          if (!s.stencil.empty() && d.stencil.size() == uint64_t{d.w} * d.h) d.stencil[o] = s.stencil[uint64_t{source_layer} * in_layer + uint64_t{y * 2} * s.w + x * 2];
+          continue;
+        }
+        if (s.floats) {
+          for (int k = 0; k < 4; ++k) {
+            float acc = 0;
+            for (uint32_t j = 0; j < 2; ++j)
+              for (uint32_t i = 0; i < 2; ++i) acc += s.f[(uint64_t{source_layer} * in_layer + uint64_t{y * 2 + j} * s.w + (x * 2 + i)) * 4 + k];
+            d.f[o * 4 + k] = acc * 0.25f;
+          }
+          continue;
+        }
+        for (int k = 0; k < 4; ++k) {
+          uint32_t acc = 0;
+          for (uint32_t j = 0; j < 2; ++j)
+            for (uint32_t i = 0; i < 2; ++i) acc += s.rgba[(uint64_t{source_layer} * in_layer + uint64_t{y * 2 + j} * s.w + (x * 2 + i)) * 4 + k];
+          d.rgba[o * 4 + k] = static_cast<uint8_t>((acc + 2) / 4);
+        }
+      }
+    return true;
+  }
   // A depth array: `layers` layers of floats in `f`, one after the other (a draw's depth is one of them: AccelAttachments::depth_layer; sampled as an array).
   uint32_t create_image_layers(uint32_t w, uint32_t h, uint32_t layers, AccelFormat f) override {
     if (!images || !depth_transfer || f != AccelFormat::Depth || w == 0 || h == 0 || layers == 0) return 0;
@@ -364,23 +422,25 @@ struct TgsiAccel : IAccelerator {
   // The images of `a` as a render target: false if they are not all images of one size.
   bool surfaces(const AccelAttachments& a, Surfaces* out) {
     out->n = a.color_count;
+    out->samples = 0;
     for (uint32_t i = 0; i < a.color_count; ++i) {
       if (!a.colors[i] || a.colors[i] > texs.size()) return false;
       Tex& t = texs[a.colors[i] - 1];
       if (!t.image || t.depth || t.levels != 1) return false;
-      if (i == 0) { out->w = t.w; out->h = t.h; }
-      if (t.w != out->w || t.h != out->h) return false;
+      if (i == 0) { out->w = t.w; out->h = t.h; out->samples = t.samples; }
+      if (t.w != out->w || t.h != out->h || t.samples != out->samples) return false;
       out->colors[i] = &t;
     }
     if (a.depth) {
       if (a.depth > texs.size() || !texs[a.depth - 1].depth) return false;
       Tex& d = texs[a.depth - 1];
-      if (a.color_count == 0) { out->w = d.w; out->h = d.h; }
-      if (d.w != out->w || d.h != out->h) return false;
+      if (a.color_count == 0) { out->w = d.w; out->h = d.h; out->samples = d.samples; }
+      if (d.w != out->w || d.h != out->h || d.samples != out->samples) return false;
       if (a.depth_layer >= (d.layers ? d.layers : 1u)) return false;
       out->depth = d.f.data() + uint64_t{d.w} * d.h * a.depth_layer;      // (the layer of a depth array the draw goes into)
-      out->stencil = d.stencil.empty() ? nullptr : d.stencil.data();
+      out->stencil = d.stencil.empty() ? nullptr : d.stencil.data() + uint64_t{d.w} * d.h * a.depth_layer;
     }
+    if (!out->samples) out->samples = 1;
     return out->w != 0;
   }
   bool clear_images(const AccelAttachments& a, bool color, const float rgba[4], bool depth, float d) override {
@@ -410,7 +470,13 @@ struct TgsiAccel : IAccelerator {
     if (predicated_out()) return true;
     ++image_draws;
     last_image_mask = st.custom_blend ? st.color_mask : 15;
-    return render(s, program, st, vertices, count, constants);
+    AccelState scaled = st;
+    if (s.samples > 1) {
+      scaled.multisample = true;
+      scaled.vp_x *= 2; scaled.vp_y *= 2; scaled.vp_w *= 2; scaled.vp_h *= 2;
+      if (scaled.scissor) { scaled.sc_x *= 2; scaled.sc_y *= 2; scaled.sc_w *= 2; scaled.sc_h *= 2; }
+    }
+    return render(s, program, scaled, vertices, count, constants);
   }
   uint32_t create_texture(uint32_t w, uint32_t h) override {
     texs.push_back(Tex{w, h, std::vector<uint8_t>(uint64_t{w} * h * 4)});
@@ -490,10 +556,25 @@ struct TgsiAccel : IAccelerator {
     bool size(uint32_t unit, uint32_t level, uint32_t* width, uint32_t* height, uint32_t* levels) const override {
       const Tex& t = acc->texs.at(st->textures[unit] - 1);
       if (level >= t.levels) return false;
-      *width = t.w;
-      *height = t.h;
+      *width = t.w / (t.samples > 1 ? 2u : 1u);
+      *height = t.h / (t.samples > 1 ? 2u : 1u);
       *levels = t.levels;
       return true;
+    }
+    uint32_t sample_count(uint32_t unit) const override {
+      const Tex& t = acc->texs.at(st->textures[unit] - 1);
+      return t.samples;
+    }
+    graphics::Vec4 fetch_sample(uint32_t unit, int32_t x, int32_t y, uint32_t layer, uint32_t sample) const override {
+      const Tex& t = acc->texs.at(st->textures[unit] - 1);
+      if (t.samples <= 1 || sample >= t.samples || layer >= (t.layers ? t.layers : 1u)) return {0, 0, 0, 0};
+      if (x < 0 || y < 0 || x >= static_cast<int32_t>(t.w / 2) || y >= static_cast<int32_t>(t.h / 2)) return {0, 0, 0, 0};
+      const int32_t sx = x * 2 + static_cast<int32_t>(sample & 1), sy = y * 2 + static_cast<int32_t>(sample >> 1);
+      const uint64_t at = (uint64_t{layer} * t.h + uint64_t(sy)) * t.w + uint64_t(sx);
+      if (t.depth) return {t.f[at], 0.0f, 0.0f, 1.0f};
+      float r[4];
+      for (int k = 0; k < 4; ++k) r[k] = t.floats ? t.f[at * 4 + k] : t.rgba[at * 4 + k] / 255.0f;
+      return {r[0], r[1], r[2], r[3]};
     }
     // (TXF: a texel of level 0 - the one level kept here -; outside it, or another level, transparent black)
     graphics::Vec4 fetch(uint32_t unit, int32_t x, int32_t y, uint32_t level) const override {
@@ -533,7 +614,7 @@ struct TgsiAccel : IAccelerator {
   };
   // What a draw writes: colour images (8-bit or floats) and a depth.
   struct Surfaces {
-    uint32_t w = 0, h = 0, n = 0;
+    uint32_t w = 0, h = 0, n = 0, samples = 1;
     Tex* colors[8] = {};
     uint8_t* rgba8 = nullptr;   // (the default target's single colour image)
     float* depth = nullptr;
@@ -561,14 +642,16 @@ struct TgsiAccel : IAccelerator {
       std::vector<float> tmp(n * 4 + 8);
       f->varyings_at(px, py, tmp.data(), static_cast<uint32_t>(tmp.size()));
       for (uint32_t i = 0; i < n; ++i) varyings[i] = {tmp[i * 4], tmp[i * 4 + 1], tmp[i * 4 + 2], tmp[i * 4 + 3]};
-      *position = {static_cast<float>(px) + 0.5f, static_cast<float>(py) + 0.5f, f->coord[2], f->coord[3]};
+      const float sden = q->self->t->samples > 1 ? 2.0f : 1.0f;
+      *position = {(static_cast<float>(px) + 0.5f) / sden, (static_cast<float>(py) + 0.5f) / sden, f->coord[2], f->coord[3]};
     }
     bool dxbc_fragment(const gpu::Fragment& f) {
       graphics::Vec4 varyings[graphics::kMaxVaryings] = {};
       for (uint32_t i = 0; i < p->varyings && i < graphics::kMaxVaryings; ++i)
         varyings[i] = {f.varyings[i * 4], f.varyings[i * 4 + 1], f.varyings[i * 4 + 2], f.varyings[i * 4 + 3]};
       graphics::FragmentContext context;
-      context.position = {static_cast<float>(f.x) + 0.5f, static_cast<float>(f.y) + 0.5f, f.coord[2], f.coord[3]};
+      const float sden = t->samples > 1 ? 2.0f : 1.0f;
+      context.position = {(static_cast<float>(f.x) + 0.5f) / sden, (static_cast<float>(f.y) + 0.5f) / sden, f.coord[2], f.coord[3]};
       context.front_facing = f.front;
       context.primitive_id = primitive_id;
       context.point_x = f.point_coord[0];

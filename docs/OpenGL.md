@@ -46,8 +46,8 @@ Texture units: 16 for every stage (`GL_MAX_TEXTURE_IMAGE_UNITS`, vertex and comb
 own quad and puts back what they held. The GL 3.0-3.2 commands a 3.3 renderer looks up by name are all there: `glBindFragDataLocation` (a shader's
 `layout(location)` first, then the bound colour, then the lowest free colours for the rest), the integer texture-parameter and vertex-attribute queries,
 conditional rendering (the draws and clears between glBeginConditionalRender and glEndConditionalRender are discarded while the occlusion query's result is 0
-or false), `glSampleMaski` / `glGetMultisamplefv` (one sample, at the centre),
-`glTexImage2D/3DMultisample` (the storage of one sample a texel: a framebuffer can render into one), `glTexBuffer` and GLSL `sampler2DMS`/`sampler2DMSArray`, `samplerBuffer`
+or false), `glSampleMaski` / `glGetMultisamplefv` (four samples a pixel, at (0.25, 0.25), (0.75, 0.25), (0.25, 0.75) and (0.75, 0.75); one at the centre for a single-sample framebuffer),
+`glTexImage2D/3DMultisample` and `glRenderbufferStorageMultisample` (up to `GL_MAX_SAMPLES` 4 samples a pixel, kept as a 2 x 2 supersampled image: per-sample coverage, resolve by averaging, `texelFetch` of a sample), `glTexBuffer` and GLSL `sampler2DMS`/`sampler2DMSArray`, `samplerBuffer`
 (read by `texelFetch` and `textureSize`) and `GL_ARB_fragment_layer_viewport` (a fragment shader reads `gl_Layer` and `gl_ViewportIndex`, passed from the geometry shader).
 Compressed images stay as their blocks and `glGetCompressedTexImage` returns them (to client memory or a pixel pack buffer). Unigine Heaven's GL renderer looks up all of these.
 
@@ -334,7 +334,10 @@ accumulation images are named allocations of the surface's accelerator target (`
   CPU). Depth cannot be read back from the device: after a device clear only, the CPU repeats the clear; after device draws, the CPU goes on with its older depth
   and the device keeps its own until the CPU writes the image ("depth the device drew that the CPU then needed" in the statistics). Devices with sampled depth sample depth images
   (`DeviceLimits::sampled_depth`: a depth texture a draw rendered is the shadow or depth map the next draw reads). Multisampled framebuffer objects are
-  supersampled images (`Image::ss == 2`); the device renders into their stored (double size) image and the CPU resolve averages the samples. Not taken:
+  images of four samples a pixel kept as supersampled images (`Image::ss == 2`, `Image::samples == 4`); the CPU rasterizes them at double size and averages
+  the samples. With `AccelLimits::multisample` the device allocates real multisampled images (`create_image_samples`, `AccelState::multisample`,
+  `PipelineDesc::multisample`) and resolves them (`resolve_image`), sampling their samples through `2D_MSAA` / `2D_ARRAY_MSAA` views when
+  `AccelLimits::multisample_textures` (and `multisample_arrays`, `multisample_depth_textures`) allow it. Not taken:
   layered and 3D / array framebuffer images, images of different sizes, gaps between draw buffers, `gl_FragColor` into several draw buffers, 8-bit images
   without alpha (their alpha must stay 1), integer targets from a float shader output (the output type must match the target).
 - Mipmapped textures are one device image with all their levels (`Texture::hw_mips`, `hw_mip_texture`; 8-bit RGBA), each level written up when its version
