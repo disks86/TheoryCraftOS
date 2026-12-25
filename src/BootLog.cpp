@@ -42,6 +42,7 @@ Style style_of(Level level) {
     case Level::Ok: return {"[ ok ] ", 0x60E060};
     case Level::Warning: return {"[warn] ", 0xF0D040};
     case Level::Fault: return {"[FAIL] ", 0xFF5050};
+    case Level::Diagnostic: return {"[info] ", 0};
     default: return {"[info] ", 0};
   }
 }
@@ -107,6 +108,7 @@ Entry& Entry::size(uint64_t bytes) {
 Entry::~Entry() {
   if (level_ == Level::Warning) ++g_warnings;
   if (level_ == Level::Fault) ++g_faults;
+  if (level_ == Level::Diagnostic) return;
   line_[length_] = 0;
   console::Guard guard;
   print(level_, line_);

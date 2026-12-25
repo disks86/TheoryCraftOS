@@ -24,13 +24,15 @@
 // attention before the desktop opens.
 //
 //   bootlog::Entry(bootlog::Level::Ok, "RAM").text("pool ").size(bytes);   // printed at the end of the statement
+// Diagnostic lines (self-test verdicts, register dumps, capability details) are collected by the code that
+// produces them but are not printed: the boot screen shows hardware, services, warnings and failures.
 #pragma once
 #include <stdint.h>
 #include "Utility/StringView.hpp"
 
 namespace bootlog {
 
-enum class Level : uint8_t { Info, Ok, Warning, Fault };
+enum class Level : uint8_t { Info, Ok, Warning, Fault, Diagnostic };
 
 class Entry {
  public:

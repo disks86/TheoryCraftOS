@@ -1454,7 +1454,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       }
       // Contexts of their own type (Venus: the host's Vulkan driver, reached through /dev/dri/renderD128 and NtTcosVirtGpu).
       if (virtio->capsets() & ~uint64_t{0x6}) {
-        Entry e(Level::Info, "GPU");
+        Entry e(Level::Diagnostic, "GPU");
         e.text("virtio-gpu capsets ").hex(virtio->capsets()).text(virtio->has_context_init() ? ", context types" : ", no context types").text(virtio->has_blob() ? ", blobs" : ", no blobs");
         e.text(", host-visible window ").dec(virtio->host_visible_size() >> 20).text(" MiB");
         if (virtio->has_capset(hardware::virtio_gpu::kCapsetVenus)) e.text(virtio->has_context_init() && virtio->has_blob() && virtio->host_visible_size() ? ": Venus (host Vulkan) available" : ": Venus needs context types, blobs and a host-visible window (QEMU: venus=on,blob=on,hostmem=)");
@@ -1596,24 +1596,24 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   desktop::install_linux_builtin_shell();      // (the Linux tree's /bin/sh: launcher scripts run by the OS's own shell)
   webgl::set_accelerator_log([](const char* why, uint32_t stage, uint32_t line, StringView text) {
     if (stage == ~0u)
-      Entry(Level::Info, "OpenGL").text("the device refused a program: ").text(why);
+      Entry(Level::Warning, "OpenGL").text("the device refused a program: ").text(why);
     else if (line == 0)
-      Entry(Level::Info, "OpenGL").text("the device refused a program: ").text(why).text(" (stage ").dec(stage).text(")");
+      Entry(Level::Warning, "OpenGL").text("the device refused a program: ").text(why).text(" (stage ").dec(stage).text(")");
     else
-      Entry(Level::Info, "OpenGL").text("the device refused a program: ").text(why).text(" (stage ").dec(stage).text(", line ").dec(line).text(")");
-    if (!text.empty()) Entry(Level::Info, "OpenGL").text("  ").text(text);
+      Entry(Level::Warning, "OpenGL").text("the device refused a program: ").text(why).text(" (stage ").dec(stage).text(", line ").dec(line).text(")");
+    if (!text.empty()) Entry(Level::Warning, "OpenGL").text("  ").text(text);
   });
   webgl::set_fallback_log([](uint64_t pid, const char* reason) {
-    Entry(Level::Info, "OpenGL").text("process ").dec(pid).text(": context moved to the CPU-renderer adapter because ").text(reason);
+    Entry(Level::Warning, "OpenGL").text("process ").dec(pid).text(": context moved to the CPU-renderer adapter because ").text(reason);
   });
   // (a desktop GL program's textures and buffers may take half of the machine's memory: a game's are far larger than a web page's)
   system_gl.set_memory_budget(ram.total_bytes() / 2);
   system_gl.set_report([](uint64_t pid, const webgl::GlContext::HardwareStats& stats, const char* what) {
-    Entry(Level::Info, "OpenGL").text("process ").dec(pid).text(": ").text(what).dec(stats.gpu_draws).text(" draws on the GPU, ").dec(stats.cpu_draws).text(" on the CPU, ").dec(stats.gpu_clears).text(" framebuffer object clears on the GPU");
+    Entry(Level::Diagnostic, "OpenGL").text("process ").dec(pid).text(": ").text(what).dec(stats.gpu_draws).text(" draws on the GPU, ").dec(stats.cpu_draws).text(" on the CPU, ").dec(stats.gpu_clears).text(" framebuffer object clears on the GPU");
     for (const auto& r : stats.reasons)      // (a line each: a log entry has a length)
-      if (r.why) Entry(Level::Info, "OpenGL").text("process ").dec(pid).text(": ").text(what).dec(r.count).text(" because of ").text(r.why);
+      if (r.why) Entry(Level::Diagnostic, "OpenGL").text("process ").dec(pid).text(": ").text(what).dec(r.count).text(" because of ").text(r.why);
   });
-  // What each accelerated GPU really does with Direct3D 9 / 10 / 11 programs, against the CPU renderer (dxgk::run_conformance): the verdicts are in the log.
+  // What each accelerated GPU really does with Direct3D 9 / 10 / 11 programs, against the CPU renderer (dxgk::run_conformance): only scenes that draw wrong are logged.
   // (on a thread with a real stack, like the OpenGL scenes below: the CPU renderer runs the scenes' shader programs, tens of KiB deep, and this function's own frame
   // leaves little of the firmware's boot stack. Past its end is the firmware's pool: a scene wrote over its protocol list, and the next firmware call faulted.)
   // (one adapter's scenes against the reference adapter's, a line each; also for the Strix Halo engine's adapter, made later in the boot)
@@ -1622,10 +1622,9 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   auto dxg_conformance = [&](uint32_t i, uint32_t reference) -> uint32_t {
       dxgk::Adapter* a = dxg_kernel.adapter(i);
       if (!a || !a->caps().accelerated) return kNotRun;
-      Entry(Level::Info, "Direct3D").text("conformance on ").text(a->caps().name);
       const uint32_t bad = dxgk::run_conformance(shared_allocator, dxg_kernel, i, reference, [](void*, const dxgk::SceneResult& r) {
         const bool wrong = r.verdict == dxgk::SceneVerdict::Differs || r.verdict == dxgk::SceneVerdict::Broken;
-        Entry e(wrong ? Level::Warning : r.verdict == dxgk::SceneVerdict::Refused ? Level::Info : Level::Ok, "Direct3D");
+        Entry e(wrong ? Level::Warning : Level::Diagnostic, "Direct3D");
         e.text(r.name).text(": ");
         switch (r.verdict) {
           case dxgk::SceneVerdict::Same: e.text("as the CPU renderer"); break;
@@ -1634,7 +1633,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           case dxgk::SceneVerdict::Broken: e.text("failed at ").text(r.step).text(", status ").hex(r.status); break;
         }
       }, nullptr);
-      Entry(bad ? Level::Warning : Level::Ok, "Direct3D").dec(bad).text(" conformance scene(s) wrong");
+      Entry(bad ? Level::Warning : Level::Diagnostic, "Direct3D").dec(bad).text(" conformance scene(s) wrong");
       return bad;
   };
   if (dxg_adapters > 1) kernel::run_on_large_stack([&] {
@@ -1662,11 +1661,11 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     }
     if (installed_accelerator) webgl::set_accelerator(installed_accelerator);
   }
-  // What the GL contexts' hardware path (GLSL -> TGSI) draws on this GPU, against their CPU rasterizer (webgl::run_accel_conformance): the verdicts are in the log.
+  // What the GL contexts' hardware path (GLSL -> TGSI) draws on this GPU, against their CPU rasterizer (webgl::run_accel_conformance): only scenes that draw wrong are logged.
   if (installed_accelerator) kernel::run_on_large_stack([&] {
     const uint32_t wrong = webgl::run_accel_conformance(shared_allocator, *installed_accelerator, [](void*, const webgl::AccelSceneResult& r) {
       const bool bad = r.verdict == webgl::AccelVerdict::Differs || r.verdict == webgl::AccelVerdict::Broken;
-      Entry e(bad ? Level::Warning : r.verdict == webgl::AccelVerdict::NotTaken ? Level::Info : Level::Ok, "OpenGL");
+      Entry e(bad ? Level::Warning : Level::Diagnostic, "OpenGL");
       e.text(r.name).text(": ");
       switch (r.verdict) {
         case webgl::AccelVerdict::Same: e.text("as the CPU renderer"); break;
@@ -1678,7 +1677,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         case webgl::AccelVerdict::Broken: e.text("failed"); break;
       }
     }, nullptr);
-    Entry(wrong ? Level::Warning : Level::Ok, "OpenGL").dec(wrong).text(" of ").dec(webgl::accel_scene_count()).text(" GPU conformance scene(s) wrong");
+    Entry(wrong ? Level::Warning : Level::Diagnostic, "OpenGL").dec(wrong).text(" of ").dec(webgl::accel_scene_count()).text(" GPU conformance scene(s) wrong");
   });
   if (gpu) {
     graphics::IRenderer2D* renderer = system_graphics.renderer_2d();
@@ -1690,15 +1689,15 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           .text(renderer->accelerated() ? " (GPU accelerated)" : " (software)");
       if (system_graphics.accelerated()) {
         const int groups = check_2d_groups(system_graphics.device(), shared_allocator);
-        Entry(groups > 0 ? Level::Ok : groups == 0 ? Level::Warning : Level::Info, "Graphics").text("2D offscreen groups: ").text(groups > 3 ? "ok (opacity, composite, blur and colour filters, rounded and mask clips, drop shadows)" : groups > 2 ? "ok (opacity, composite, blur and colour filters, rounded and mask clips)" : groups > 1 ? "ok (opacity, composite, blur and colour filters; clips approximated)" : groups > 0 ? "ok (opacity, composite; no filters on this device)" : groups == 0 ? "WRONG on this device" : "not supported by this device");
+        if (groups == 0) Entry(Level::Warning, "Graphics").text("2D offscreen groups: WRONG on this device");
       }
       if (system_graphics.accelerated()) {
         const int fills = check_2d_fills(system_graphics.device(), shared_allocator);
-        Entry(fills > 0 ? Level::Ok : Level::Warning, "Graphics").text("2D tiled pictures and conic gradients: ").text(fills > 0 ? "ok" : "WRONG on this device");
+        if (fills <= 0) Entry(Level::Warning, "Graphics").text("2D tiled pictures and conic gradients: WRONG on this device");
       }
       if (system_graphics.accelerated()) {
         const int glyphs = check_2d_glyphs(system_graphics.device(), shared_allocator);
-        Entry(glyphs > 0 ? Level::Ok : glyphs == 0 ? Level::Warning : Level::Info, "Graphics").text("2D glyph atlas: ").text(glyphs > 0 ? "ok (kept on the GPU, tinted by the GPU)" : glyphs == 0 ? "WRONG on this device" : "not supported by this device");
+        if (glyphs == 0) Entry(Level::Warning, "Graphics").text("2D glyph atlas: WRONG on this device");
       }
       if (!system_graphics.accelerated())
         Entry(system_gpu.virtio_gpu() || system_gpu.vmware_gpu() ? Level::Warning : Level::Info, "Graphics").text("no 3D acceleration: ").text(system_graphics.software_reason());
@@ -1930,25 +1929,25 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       else e.text("-");
     };
     {
-      Entry e(Level::Info, "GPU");
+      Entry e(Level::Diagnostic, "GPU");
       version(e, "blocks: GC ", soc.gc), version(e, ", PSP ", soc.psp), version(e, ", SMU ", soc.smu), version(e, ", SDMA ", soc.sdma);
       version(e, ", IH ", soc.ih), version(e, ", MMHUB ", soc.mmhub), version(e, ", DCN ", soc.dcn), version(e, ", NBIO ", soc.nbio);
     }
     {
-      Entry e(Level::Info, "GPU");
+      Entry e(Level::Diagnostic, "GPU");
       e.text("firmware:");
       reg(e, "PSP64", soc.psp_c2pmsg_64), reg(e, "PSP81", soc.psp_c2pmsg_81), reg(e, "PSP35", soc.psp_c2pmsg_35), reg(e, "SMU90", soc.smu_c2pmsg_90);
       reg(e, "FB", soc.fb_location_base), reg(e, "-", soc.fb_location_top), reg(e, "FBOFF", soc.fb_offset);
       reg(e, "AGP", soc.agp_base), reg(e, "BOT", soc.agp_bottom), reg(e, "TOP", soc.agp_top);
     }
     {
-      Entry e(Level::Info, "GPU");
+      Entry e(Level::Diagnostic, "GPU");
       e.text("engines:");
       reg(e, "GRBM", soc.grbm_status), reg(e, "GRBM2", soc.grbm_status2), reg(e, "CP", soc.cp_stat), reg(e, "ME", soc.cp_me_cntl);
       reg(e, "MEC", soc.cp_mec_rs64_cntl), reg(e, "MES", soc.cp_mes_cntl), reg(e, "RLC", soc.rlc_cntl), reg(e, "RLCST", soc.rlc_stat);
     }
     {
-      Entry e(Level::Info, "GPU");
+      Entry e(Level::Diagnostic, "GPU");
       e.text("engines:");
       reg(e, "IMU", soc.imu_core_ctrl), reg(e, "SDMA", soc.sdma0_f32_cntl), reg(e, "SDMARB", soc.sdma0_queue0_rb_cntl), reg(e, "IH", soc.ih_rb_cntl);
     }
@@ -1966,7 +1965,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       first = false;
     }
     if (info.hardware_engine && !info.accelerated) e.text(" (engine present, not driven yet)");
-    if (codec_device.engine_summary()[0]) Entry(Level::Info, "Video").text("  ").text(codec_device.engine_summary());
+    if (codec_device.engine_summary()[0]) Entry(Level::Diagnostic, "Video").text("  ").text(codec_device.engine_summary());
     // The engine probe may have read how much video memory the card has: give it to the display device of the same PCI function, for the computer manager.
     hardware::PciAddress engine_gpu{}, display_gpu{};
     if (gpu && codec_device.gpu_memory_bytes() && codec_device.gpu_location(&engine_gpu) && gpu->pci_location(&display_gpu) &&
@@ -3202,7 +3201,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           e.text(", ").dec(r.images).text(" images, SMU ").hex(r.smu_response).text(", RLC ").hex(r.bootload_status).text(", CP ").hex(r.cp_stat).text(", ").dec(r.microseconds / 1000).text(" ms");
           e.text("; window ").dec(gfx.window_offset >> 20).text("+").dec(gfx.window_bytes >> 20).text(" of ").dec(gfx.carve_out_bytes >> 20).text(" MiB");
           if (up) {
-            Entry im(gfx.images_bytes ? Level::Ok : Level::Warning, "GPU");
+            Entry im(gfx.images_bytes ? Level::Diagnostic : Level::Warning, "GPU");
             if (gfx.images_bytes) im.text("images in video memory: ").dec(gfx.images_offset >> 20).text("+").dec(gfx.images_bytes >> 20).text(" MiB of the carve-out, write-back (")
                                       .dec(hardware::SystemVideoCodecs::kImageProbeBytes >> 20).text(" MiB written and read in ").dec(gfx.images_probe_us).text(" us)");
             else im.text("images not in video memory: ").text(gfx.images_skipped).text(" (").dec(gfx.images_probe_us).text(" us)");
@@ -3215,23 +3214,23 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           h.text(" engine 17 ack ").hex(m.invalidate_ack);
         };
         if (r.step != hardware::AmdGfx11Device::Step::None && r.step != hardware::AmdGfx11Device::Step::Blocks) {
-          Entry m(Level::Info, "GPU");
+          Entry m(Level::Diagnostic, "GPU");
           m.text("PSP mailbox ").hex(r.psp_mailbox).text(", write pointer ").hex(r.psp_wptr);
           if (gfx.alias_checked) m.text("; window through BAR 0: ").dec(gfx.alias_cpu_to_bar).text("/1024 written, ").dec(gfx.alias_bar_to_cpu).text("/1024 read back");
           else m.text("; window not compared with BAR 0");
-          Entry h(Level::Info, "GPU");
+          Entry h(Level::Diagnostic, "GPU");
           hub(h, "memory hub before", r.hub_before);
-          Entry h2(Level::Info, "GPU");
+          Entry h2(Level::Diagnostic, "GPU");
           hub(h2, "memory hub after", r.hub_after);
         }
         // The graphics hub and the kernel's rings: each ring test, what its target held, and where the engine's pointers ended.
         if (r.step >= hardware::AmdGfx11Device::Step::GraphicsHub) {
-          Entry g(Level::Info, "GPU");
+          Entry g(Level::Diagnostic, "GPU");
           hub(g, "graphics hub before", r.gfxhub_before);
-          Entry g2(Level::Info, "GPU");
+          Entry g2(Level::Diagnostic, "GPU");
           hub(g2, "graphics hub after", r.gfxhub_after);
           auto ring = [&](const char* name, const hardware::AmdGfx11Rings::Status& s, bool reached, bool passed) {
-            Entry rl(passed ? Level::Ok : Level::Warning, "GPU");
+            Entry rl(passed ? Level::Diagnostic : Level::Warning, "GPU");
             rl.text(name);
             if (!reached) {
               rl.text(": not started");
@@ -3245,24 +3244,24 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           };
           // The command processor's state (amdgpu's gfx_v11_0 hang dump), whether or not the test passed.
           auto cp = [&](const hardware::AmdGfx11Rings::Status& s) {
-            Entry d(Level::Info, "GPU");
+            Entry d(Level::Diagnostic, "GPU");
             d.text("CP: started ").hex(s.cp_stat_started).text(" PFP ip ").hex(s.pfp_ip).text("/").hex(s.pfp_ip_later).text(" ME ip ").hex(s.me_ip);
             d.text(" stalled ").hex(s.stalled1).text(" ").hex(s.stalled2).text(" ").hex(s.stalled3).text(" busy ").hex(s.busy);
             d.text(" CPF ").hex(s.cpf_status).text(" ").hex(s.cpf_busy).text(" error ").hex(s.gfx_error).text(" UTCL1 ").hex(s.cpf_utcl1);
             d.text(" poll ").hex(s.poll_cntl).text(" headers ").hex(s.pfp_header).text(" ").hex(s.me_header).text(" doorbell ").hex(s.doorbell_control);
-            Entry d2(Level::Info, "GPU");
+            Entry d2(Level::Diagnostic, "GPU");
             d2.text("CP before the rings: CP_STAT ").hex(s.cp_stat_before).text(" CP_ME_CNTL ").hex(s.me_cntl_before).text("; ring 1 read pointer ").dec(s.ring1_rptr);
             d2.text("; gfx queues active ").hex(s.hqd_active);
           };
           // The MEC as the KIQ's test left it.
           auto mec = [&](const hardware::AmdGfx11Rings::Status& s) {
-            Entry d(Level::Info, "GPU");
+            Entry d(Level::Diagnostic, "GPU");
             d.text("MEC: ip ").hex(s.mec_ip).text(" header ").hex(s.mec_header).text(" CPC ").hex(s.cpc_status).text(" busy ").hex(s.cpc_busy);
             d.text(" stalled ").hex(s.cpc_stalled1).text(" CP_MEC_CNTL ").hex(s.mec_cntl).text(" poll ").hex(s.poll_cntl).text("; KIQ active ").hex(s.hqd_active);
             d.text(" doorbell ").hex(s.doorbell_control).text("; CP_STAT before ").hex(s.cp_stat_before).text(", once started ").hex(s.cp_stat_started);
           };
           using Step = hardware::AmdGfx11Device::Step;
-          Entry bases(Level::Info, "GPU");
+          Entry bases(Level::Diagnostic, "GPU");
           bases.text("graphics register bases ").hex(r.gc_base0).text(", ").hex(r.gc_base1).text("; clear state ").dec(hardware::AmdGfx11Rings::clear_state_dwords()).text(" dwords");
           // The MES: which KIQ ran (the MES's pipe 1, or the MEC's when the MES did not come up), and how far the scheduler got.
           if (r.mes_tried) {
@@ -3272,7 +3271,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
                                                         "SET_HW_RESOURCES", "SET_HW_RESOURCES_1", "QUERY_SCHEDULER_STATUS", "SET_RESOURCES", "done"};
             const auto& m = r.mes;
             const uint32_t at = static_cast<uint32_t>(m.step);
-            Entry me(r.mes_used ? Level::Ok : Level::Warning, "GPU");
+            Entry me(r.mes_used ? Level::Diagnostic : Level::Warning, "GPU");
             me.text(r.mes_used ? "MES: scheduling the kernel's queues, up in " : "MES: not used (failed at ").text(r.mes_used ? "" : at < 9 ? kMesSteps[at] : "?");
             if (!r.mes_used) me.text("; the MEC's KIQ instead), after ");
             me.dec(m.microseconds).text(" us; firmware ").hex(m.sched_version).text("/").hex(m.kiq_version).text(", CP_MES_CNTL ").hex(m.mes_cntl);
@@ -3286,7 +3285,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           ring("gfx ring 0", r.gfx, r.gfx_tested, r.gfx_tested && r.step != Step::GfxTest);
           if (r.step == Step::ComputeRing || r.compute_tested) {
             const auto& q = r.compute_load;
-            Entry cm(q.q_active & 1 ? Level::Info : Level::Warning, "GPU");
+            Entry cm(q.q_active & 1 ? Level::Diagnostic : Level::Warning, "GPU");
             cm.text(r.mes_used ? "compute queue (MEC 1 pipe 0, mapped by the MES): active " : "compute queue (MEC 1 pipe 0, loaded through its registers): active ").hex(q.q_active).text(" base ").hex(q.q_base);
             cm.text(" control ").hex(q.q_control).text(" MQD ").hex(q.q_mqd).text(" pointers ").dec(q.q_rptr).text("/").dec(q.q_wptr);
           }
@@ -3294,14 +3293,14 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           if (r.compute_tested) mec(r.compute);
           if (r.ib_tested) {
             const bool ok = r.ib.value == hardware::AmdGfx11Rings::kTestValue && r.ib.fence != 0;
-            Entry ib(ok ? Level::Ok : Level::Warning, "GPU");
+            Entry ib(ok ? Level::Diagnostic : Level::Warning, "GPU");
             ib.text("compute IB: ").text(ok ? "WRITE_DATA through an indirect buffer landed in " : "no answer after ").dec(r.ib.microseconds);
             ib.text(" us (target ").hex(r.ib.value).text(", fence ").dec(r.ib.fence).text(")");
           }
           if (r.dispatch_tested) {
             using R = hardware::AmdGfx11Rings;
             const bool ok = r.dispatch.mismatches == 0 && r.dispatch.fence != 0 && r.step != Step::Dispatch;
-            Entry dl(ok ? Level::Ok : Level::Warning, "GPU");
+            Entry dl(ok ? Level::Diagnostic : Level::Warning, "GPU");
             dl.text("compute dispatch: ").dec(R::kDispatchGroups * R::kDispatchThreads).text(" shader threads in ").dec(R::kDispatchGroups);
             dl.text(ok ? " workgroups wrote every value in " : " workgroups: ").dec(r.dispatch.microseconds).text(" us");
             if (!ok) dl.text(", ").dec(r.dispatch.mismatches).text(" wrong (first at ").dec(r.dispatch.first_mismatch).text("), out[0] ").hex(r.dispatch.value);
@@ -3318,7 +3317,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
             const uint32_t at = static_cast<uint32_t>(u.step);
             const bool ok = u.step == UserStep::Done;
             {
-              Entry uq(ok ? Level::Ok : Level::Warning, "GPU");
+              Entry uq(ok ? Level::Diagnostic : Level::Warning, "GPU");
               uq.text(ok ? "user queues: two processes' compute queues ran through the MES in " : "user queues: failed at ").text(ok ? "" : at < 14 ? kUserSteps[at] : "?");
               if (!ok) uq.text(" after ");
               uq.dec(u.microseconds).text(" us; ring tests ").dec(u.ring_us[0]).text("/").dec(u.ring_us[1]).text(" us (").hex(u.ring_value[0]).text("/");
@@ -3326,14 +3325,14 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
               uq.text(" wrong), TLB flush and remap ").dec(u.tlb_us).text(" us (").dec(u.tlb_mismatches).text(" wrong, ").dec(u.old_page_changed).text(" in the old page)");
             }
             {
-              Entry uf(ok ? Level::Info : Level::Warning, "GPU");
+              Entry uf(ok ? Level::Diagnostic : Level::Warning, "GPU");
               uf.text("user queues: fault record: status ").hex(u.fault_status).text(" VMID ").dec(u.fault_vmid).text(" page ").hex(u.fault_addr_hi);
               uf.text(":").hex(u.fault_addr_lo).text(", fence ").dec(u.fault_fence).text(" in ").dec(u.fault_us).text(" us; tables ").dec(u.tables[0]).text("/").dec(u.tables[1]);
               uf.text("; last MES status ").dec(u.mes.api_status).text(", TLB flush of VMIDs ").hex(u.flushed_vmids).text(" in ").dec(u.flush_us).text(" us; GRBM_STATUS ").hex(u.grbm_status);
               uf.text(", CP_STAT ").hex(u.cp_stat);
             }
             {
-              Entry ur(ok ? Level::Info : Level::Warning, "GPU");
+              Entry ur(ok ? Level::Diagnostic : Level::Warning, "GPU");
               ur.text("user queues: the faulting queue ").text(u.fault_fenced ? "reached its fence" : "stopped").text(u.reset ? ", reset in " : ", not reset");
               if (u.reset) ur.dec(u.reset_us).text(" us");
               ur.text(", removed in ").dec(u.remove_us[0]).text(" us; the other process after it ").dec(u.after_us).text(" us (").dec(u.after_mismatches);
@@ -3341,7 +3340,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
             }
             if (!ok) {
               {
-                Entry ud(Level::Info, "GPU");
+                Entry ud(Level::Diagnostic, "GPU");
                 ud.text("user queues: MQD active ").hex(u.mqd_active).text(" VMID ").hex(u.mqd_vmid).text(" rptr ").hex(u.mqd_rptr).text(" doorbell ").hex(u.mqd_doorbell);
                 ud.text("; written back rptr ").hex(u.rptr_written[0]).text("/").hex(u.rptr_written[1]).text(", wptr ").hex(u.wptr_written[0]).text("/").hex(u.wptr_written[1]);
                 ud.text("; VMID 8-15 tables");
@@ -3349,7 +3348,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
               }
               for (uint32_t i = 0; i < u.hqds; ++i) {
                 const auto& h = u.hqd[i];
-                Entry uh(Level::Info, "GPU");
+                Entry uh(Level::Diagnostic, "GPU");
                 uh.text("user queues: HQD pipe ").dec(h.pipe).text(" queue ").dec(h.queue).text(" VMID ").dec(h.vmid).text(" doorbell ").hex(h.doorbell);
                 uh.text(" control ").hex(h.control).text(" rptr ").hex(h.rptr).text(" wptr ").hex(h.wptr).text(" base ").hex(h.base_lo).text(" MQD ").hex(h.mqd_lo);
               }
@@ -3362,7 +3361,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
             const auto& d = r.draw;
             const uint32_t at = static_cast<uint32_t>(d.step);
             const bool ok = d.step == DrawStep::Done;
-            Entry dr(ok ? Level::Ok : Level::Warning, "GPU");
+            Entry dr(ok ? Level::Diagnostic : Level::Warning, "GPU");
             dr.text(ok ? "draw: a triangle through the NGG pipeline in " : "draw: failed at ").text(ok ? "" : at < 5 ? kDrawSteps[at] : "?");
             if (!ok) dr.text(" after ");
             dr.dec(d.microseconds).text(" us; ").dec(d.drawn).text(" pixels drawn, ").dec(d.inside).text(" inside, ").dec(d.wrong).text(" wrong");
@@ -3372,19 +3371,19 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           }
           if (r.draw_tried) {
             const auto& d = r.draw;
-            Entry ds(d.step == hardware::AmdGfx11Rings::DrawStep::Done ? Level::Info : Level::Warning, "GPU");
+            Entry ds(d.step == hardware::AmdGfx11Rings::DrawStep::Done ? Level::Diagnostic : Level::Warning, "GPU");
             ds.text("draw: pixel shader flag ").hex(d.ps_flag).text("; statistics PS ").dec(d.stats[0]).text(" clipper ").dec(d.stats[2]).text("/").dec(d.stats[1]);
             ds.text(" VS ").dec(d.stats[3]).text(" GS ").dec(d.stats[4]).text("/").dec(d.stats[5]).text(" assembled ").dec(d.stats[6]).text("/").dec(d.stats[7]);
           }
           if (r.draw_tried) {
             const auto& d = r.draw;
-            Entry dv(Level::Info, "GPU");
+            Entry dv(Level::Diagnostic, "GPU");
             dv.text("draw: vertex lanes (v5 v0 s2 s3)");
             for (const auto& lane : d.vs_lanes) dv.text(" ").hex(lane[0]).text(" ").hex(lane[1]).text(" ").hex(lane[2]).text(" ").hex(lane[3]).text(";");
           }
           if (r.step >= Step::GfxTest) cp(r.gfx);
           ring("SDMA 0 ring", r.sdma, r.sdma_tested, r.sdma_tested && r.sdma.value == hardware::AmdGfx11Rings::kTestValue);
-          Entry db(Level::Info, "GPU");
+          Entry db(Level::Diagnostic, "GPU");
           db.text(r.doorbells ? "doorbell page mapped; NBIO doorbell aperture " : "no doorbell page; NBIO doorbell aperture ").hex(r.nbio_doorbell_before).text(" -> ").hex(r.nbio_doorbell_after);
         }
       }
@@ -3403,21 +3402,21 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
             uint32_t wrong = kNotRun;
             const uint64_t engine_before = gfx11_node->gfx11_engine_draws();
             kernel::run_on_large_stack([&] { wrong = dxg_conformance(index, reference); });
-            Entry(Level::Info, "GPU").text("3D: the engine drew ").dec(gfx11_node->gfx11_engine_draws() - engine_before).text(" of the conformance draws, the CPU the rest");
+            Entry(Level::Diagnostic, "GPU").text("3D: the engine drew ").dec(gfx11_node->gfx11_engine_draws() - engine_before).text(" of the conformance draws, the CPU the rest");
             graphics::RenderNode::Gfx11InPlaceCheck in_place;
             kernel::run_on_large_stack([&] { in_place = gfx11_node->check_gfx11_in_place(); });
             if (in_place.ran) {
               const bool all = in_place.bgra_ok && in_place.rgba_ok && in_place.texture_ok && in_place.copied_ok && in_place.targets_in_place && in_place.textures_in_place;
-              Entry(all ? Level::Ok : Level::Warning, "GPU")
+              Entry(all ? Level::Diagnostic : Level::Warning, "GPU")
                   .text("3D: images in video memory: B8G8R8A8 ").text(in_place.bgra_ok ? "right" : "WRONG").text(", R8G8B8A8 ").text(in_place.rgba_ok ? "right" : "WRONG")
                   .text(", texture ").text(in_place.texture_ok ? "right" : "WRONG").text(" (").dec(in_place.texture_wrong).text(" texels wrong), copied target ")
                   .text(in_place.copied_ok ? "right" : "WRONG").text("; in place ").dec(in_place.targets_in_place).text(" targets, ").dec(in_place.textures_in_place)
                   .text(" textures, copied ").dec(in_place.targets_copied).text(" targets, ").dec(in_place.textures_copied).text(" textures");
-              Entry seen(Level::Info, "GPU");
+              Entry seen(Level::Diagnostic, "GPU");
               seen.text("3D: colour targets read back (want ff ff 80 40):");
               for (uint32_t k = 0; k < 4; ++k) seen.text(in_place.drew[k] ? " [" : " [not drawn ").hex(in_place.seen[k][0]).text(" ").hex(in_place.seen[k][1]).text(" ").hex(in_place.seen[k][2]).text("]");
               for (uint32_t k = 0; k < graphics::RenderNode::Gfx11InPlaceCheck::kMapCases; ++k) {
-                Entry map(Level::Info, "GPU");
+                Entry map(Level::Diagnostic, "GPU");
                 map.text("3D: coverage ").dec(k).text(in_place.mapped[k] ? ":" : ": not drawn");
                 for (uint32_t y = 0; y < 8 && in_place.mapped[k]; ++y) {
                   char row[18] = {' '};
@@ -3426,7 +3425,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
                   map.text(row);
                 }
               }
-              Entry(Level::Info, "GPU")
+              Entry(Level::Diagnostic, "GPU")
                   .text("3D: a draw into 1920 x 1080: ").dec(in_place.in_place_us).text(" us in video memory, ").dec(in_place.copied_us)
                   .text(" us copied (1900 x 1080: in ").dec(in_place.copy_in_us).text(" us, engine ").dec(in_place.engine_us).text(" us, out ").dec(in_place.copy_out_us).text(" us)");
             }

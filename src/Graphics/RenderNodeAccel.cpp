@@ -188,7 +188,7 @@ void RenderNode::build_venus(hardware::VirtioGpu& virtio, allocators::IAllocator
     else gpu.remove_resource_bytes(static_cast<uint64_t>(-bytes));
   };
   VenusDevice* device = new (memory) VenusDevice(allocator, virtio, account, &virtio);
-  bootlog::Entry e(bootlog::Level::Info, "GPU");
+  bootlog::Entry e(bootlog::Level::Diagnostic, "GPU");
   bool use = false;
   if (!device->initialize()) {
     e.text("Venus: the host's Vulkan device did not open; virgl");
