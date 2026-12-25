@@ -19,6 +19,7 @@
 // glGet*, glGetString, errors, and the parts of fixed-function state read back.
 #include "OpenGl/FixedFunction.hpp"
 #include "OpenGl/GlApi.hpp"
+#include "OpenGl/GlReport.hpp"
 #include "OpenGl/GlSurface.hpp"
 #include "OpenGl/generated/GlEnums.inc"
 #include "Kernel/Delay.hpp"
@@ -49,6 +50,39 @@ ArrayView<const char* const> extensions_of(bool es) {
   return es ? ArrayView<const char* const>(kEsExtensions, sizeof(kEsExtensions) / sizeof(kEsExtensions[0]))
             : ArrayView<const char* const>(kExtensions, sizeof(kExtensions) / sizeof(kExtensions[0]));
 }
+// An extension is listed only when every command and every state of it runs on the installed adapter: its condition is the capability flag the
+// accelerator's AdapterCaps and DeviceFeature bits give the report. Extensions the CPU and every accelerator share (fixed-function state, shader
+// objects, buffer objects) are always listed.
+bool extension_supported(const char* e, bool es, const GlReport& r) {
+  const StringView name(e);
+  const auto is = [&](const char* literal) { return name == StringView(literal); };
+  if (es) {
+    if (is("GL_EXT_texture_filter_anisotropic")) return r.sampler_state && r.max_anisotropy > 1;
+    if (is("GL_OES_depth_texture")) return r.float_formats;
+    if (is("GL_OES_packed_depth_stencil")) return r.stencil;
+    return true;
+  }
+  if (is("GL_ARB_multitexture")) return r.texture_units >= 2;
+  if (is("GL_ARB_texture_cube_map") || is("GL_ARB_seamless_cube_map") || is("GL_EXT_texture3D")) return r.layered_textures;
+  if (is("GL_ARB_depth_texture") || is("GL_ARB_shadow") || is("GL_ARB_texture_float")) return r.float_formats;
+  if (is("GL_ARB_point_parameters") || is("GL_ARB_point_sprite")) return r.point_size;
+  if (is("GL_ARB_occlusion_query") || is("GL_ARB_occlusion_query2")) return r.occlusion_queries;
+  if (is("GL_ARB_draw_instanced") || is("GL_ARB_instanced_arrays") || is("GL_ARB_base_instance")) return r.instancing;
+  if (is("GL_ARB_tessellation_shader")) return r.tessellation;
+  if (is("GL_ARB_texture_storage")) return r.texture_levels;
+  if (is("GL_ARB_uniform_buffer_object")) return r.constant_storage;
+  if (is("GL_ARB_provoking_vertex")) return r.provoking_last;
+  if (is("GL_ARB_draw_buffers")) return r.multiple_targets;
+  if (is("GL_ARB_draw_buffers_blend")) return r.independent_blend;
+  if (is("GL_ARB_fragment_layer_viewport")) return r.geometry && r.viewports;
+  if (is("GL_ARB_texture_buffer_object") || is("GL_ARB_texture_buffer_object_rgb32")) return r.texel_buffers;
+  if (is("GL_EXT_texture_filter_anisotropic")) return r.sampler_state && r.max_anisotropy > 1;
+  if (is("GL_EXT_texture_sRGB")) return r.srgb_formats;
+  if (is("GL_EXT_packed_depth_stencil")) return r.stencil;
+  return true;
+}
+const char* const kEsVersion = "OpenGL ES 3.0 TheoryCraftOS";
+const char* const kEsGlslVersion = "OpenGL ES GLSL ES 3.00";
 }  // namespace
 
 uint64_t GlApi::glGetError() {
@@ -69,19 +103,32 @@ uint64_t GlApi::glGetString(GLenum name) {
       }
       return client_string(renderer_.c_str());
     }
-    case GL_VERSION: return client_string(config_.es ? kEsVersionString : kVersionString);
-    case GL_SHADING_LANGUAGE_VERSION: return client_string(config_.es ? kEsGlslVersionString : kGlslVersionString);
+    case GL_VERSION: {
+      const GlReport r = gl_report(gl_.hw_accelerator());
+      return client_string(config_.es ? kEsVersion : desktop_version_string(r.major, r.minor));
+    }
+    case GL_SHADING_LANGUAGE_VERSION: {
+      const GlReport r = gl_report(gl_.hw_accelerator());
+      return client_string(config_.es ? kEsGlslVersion : desktop_glsl_version(r.major, r.minor));
+    }
     case GL_EXTENSIONS: {
       if (config_.core_profile) { error(GL_INVALID_ENUM); return 0; }
-      if (!extensions_address_) {
+      const GlReport report = gl_report(gl_.hw_accelerator());
+      const uint64_t key = report.extension_key();
+      if (!extensions_address_ || extensions_key_ != key) {
+        if (extensions_address_ && extensions_bytes_ && memory_) memory_->release(extensions_address_, extensions_bytes_);
+        extensions_address_ = 0;
+        extensions_bytes_ = 0;
+        extensions_key_ = key;
         String all(a_);
         for (const char* e : extensions_of(config_.es)) {
-          if (!real_extension(e)) continue;
+          if (!real_extension(e) || !extension_supported(e, config_.es, report)) continue;
           all.append(e);
           all.append(" ");
         }
         if (!memory_) return 0;
-        extensions_address_ = memory_->allocate(all.view().size() + 1);
+        extensions_bytes_ = all.view().size() + 1;
+        extensions_address_ = memory_->allocate(extensions_bytes_);
         if (extensions_address_) {
           memory_->write(extensions_address_, ConstByteView(reinterpret_cast<const uint8_t*>(all.c_str()), all.view().size() + 1));
         }
@@ -94,9 +141,10 @@ uint64_t GlApi::glGetString(GLenum name) {
 
 uint64_t GlApi::glGetStringi(GLenum name, GLuint index) {
   if (name != GL_EXTENSIONS) { error(GL_INVALID_ENUM); return 0; }
+  const GlReport report = gl_report(gl_.hw_accelerator());
   uint32_t at = 0;
   for (const char* e : extensions_of(config_.es)) {
-    if (!real_extension(e)) continue;
+    if (!real_extension(e) || !extension_supported(e, config_.es, report)) continue;
     if (at == index) return client_string(e);
     ++at;
   }
@@ -123,6 +171,7 @@ bool GlApi::get_values(uint32_t pname, double* out, uint32_t* count, uint32_t* k
   const auto one = [&](double v) { out[0] = v; return true; };
   const uint32_t unit = active_unit() < kMaxTexUnits ? active_unit() : 0;
   const uint32_t client_unit = client_active_unit_ < kMaxTexUnits ? client_active_unit_ : 0;
+  const GlReport report = gl_report(gl_.hw_accelerator());
   const webgl::Vao* vao = gl_.current_vao_ptr();
   const auto array_info = [&](uint32_t attr, uint32_t what) -> double {
     const webgl::VertexAttrib& at = vao->attribs[attr];
@@ -138,11 +187,15 @@ bool GlApi::get_values(uint32_t pname, double* out, uint32_t* count, uint32_t* k
   const webgl::TextureUnit& eu = gl_.units_[gl_.active_unit_];
   switch (pname) {
     // Limits and versions
-    case GL_MAJOR_VERSION: return one(config_.major);
-    case GL_MINOR_VERSION: return one(config_.minor);
+    case GL_MAJOR_VERSION: return one(config_.es ? 3 : report.major);
+    case GL_MINOR_VERSION: return one(config_.es ? 0 : report.minor);
     case GL_CONTEXT_FLAGS: return one((config_.forward_compatible ? GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT : 0) | (config_.debug ? GL_CONTEXT_FLAG_DEBUG_BIT : 0));
     case GL_CONTEXT_PROFILE_MASK: return one(config_.core_profile ? GL_CONTEXT_CORE_PROFILE_BIT : GL_CONTEXT_COMPATIBILITY_PROFILE_BIT);
-    case GL_NUM_EXTENSIONS: { uint32_t n = 0; for (const char* e : extensions_of(config_.es)) if (real_extension(e)) ++n; return one(n); }
+    case GL_NUM_EXTENSIONS: {
+      uint32_t n = 0;
+      for (const char* e : extensions_of(config_.es)) if (real_extension(e) && extension_supported(e, config_.es, report)) ++n;
+      return one(n);
+    }
     case GL_MAX_LIGHTS: return one(kMaxLights);
     case GL_MAX_CLIP_PLANES: return one(kMaxClipPlanes);
     case GL_MAX_MODELVIEW_STACK_DEPTH: return one(kModelviewDepth);
@@ -157,50 +210,49 @@ bool GlApi::get_values(uint32_t pname, double* out, uint32_t* count, uint32_t* k
     case GL_MAX_PIXEL_MAP_TABLE: return one(PixelMap::kMaxSize);
     case GL_MAX_TEXTURE_UNITS: return one(kMaxTexUnits);
     case GL_MAX_TEXTURE_COORDS: return one(kMaxTexUnits);
-    // All the units (16, what GL 3.3 asks for; Unigine's engine refuses fewer). glDrawPixels borrows the last two for its own quad and gives them
-    // back as they were (GlApiPixels.cpp), so a program may use them: they used to be kept back, which left 14.
-    case GL_MAX_TEXTURE_IMAGE_UNITS: case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS: return one(webgl::kMaxTextureUnits);
-    case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: return one(webgl::kMaxTextureUnits);
+    // The adapter's limits: the texture units, vertex attributes, varyings, uniform storage and sample counts its caps have.
+    case GL_MAX_TEXTURE_IMAGE_UNITS: case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS: return one(report.texture_units);
+    case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: return one(report.texture_units);
     case GL_MAX_SAMPLE_MASK_WORDS: return one(1);
     case GL_SAMPLE_MASK_VALUE: return one(static_cast<int32_t>(sample_mask_));
-    case GL_MAX_COLOR_TEXTURE_SAMPLES: case GL_MAX_DEPTH_TEXTURE_SAMPLES: case GL_MAX_INTEGER_SAMPLES: return one(gl_.max_samples());
-    case 0x8D57: return one(gl_.max_samples());      // GL_MAX_SAMPLES
-    case GL_MAX_TEXTURE_BUFFER_SIZE: return one(65536);      // (GL 3.1's least)
-    case GL_MAX_TEXTURE_SIZE: return one(gl_.max_texture_size());
-    case 0x84FF: return one(static_cast<int64_t>(webgl::kMaxAnisotropy));      // GL_MAX_TEXTURE_MAX_ANISOTROPY
-    case GL_MAX_RECTANGLE_TEXTURE_SIZE: return one(gl_.max_texture_size());
-    case GL_MAX_CUBE_MAP_TEXTURE_SIZE: return one(gl_.max_texture_size());
+    case GL_MAX_COLOR_TEXTURE_SAMPLES: case GL_MAX_DEPTH_TEXTURE_SAMPLES: case GL_MAX_INTEGER_SAMPLES: return one(report.max_samples);
+    case 0x8D57: return one(report.max_samples);      // GL_MAX_SAMPLES
+    case GL_MAX_TEXTURE_BUFFER_SIZE: return one(report.texture_buffer_size);
+    case GL_MAX_TEXTURE_SIZE: return one(report.texture_size);
+    case 0x84FF: return one(static_cast<int64_t>(report.max_anisotropy));      // GL_MAX_TEXTURE_MAX_ANISOTROPY
+    case GL_MAX_RECTANGLE_TEXTURE_SIZE: return one(report.texture_size);
+    case GL_MAX_CUBE_MAP_TEXTURE_SIZE: return one(report.texture_size);
     case GL_MAX_3D_TEXTURE_SIZE: return one(2048);
     case GL_MAX_ARRAY_TEXTURE_LAYERS: return one(2048);
     case GL_MAX_TEXTURE_LOD_BIAS: return one(16);
     case GL_MAX_ELEMENTS_VERTICES: case GL_MAX_ELEMENTS_INDICES: return one(1 << 24);
-    case GL_MAX_VIEWPORT_DIMS: out[0] = out[1] = 16384; *count = 2; return true;
-    case GL_MAX_RENDERBUFFER_SIZE: return one(gl_.max_texture_size());
-    case GL_MAX_COLOR_ATTACHMENTS: case GL_MAX_DRAW_BUFFERS: return one(webgl::kMaxDrawBuffers);
-    case GL_MAX_VARYING_COMPONENTS: return one(gpu::kMaxVarying);
-    case GL_MAX_VERTEX_UNIFORM_COMPONENTS: case GL_MAX_FRAGMENT_UNIFORM_COMPONENTS: return one(16384);
+    case GL_MAX_VIEWPORT_DIMS: out[0] = out[1] = report.texture_size; *count = 2; return true;
+    case GL_MAX_RENDERBUFFER_SIZE: return one(report.texture_size);
+    case GL_MAX_COLOR_ATTACHMENTS: case GL_MAX_DRAW_BUFFERS: return one(report.max_draw_buffers);
+    case GL_MAX_VARYING_COMPONENTS: return one(report.varying_components);
+    case GL_MAX_VERTEX_UNIFORM_COMPONENTS: case GL_MAX_FRAGMENT_UNIFORM_COMPONENTS: return one(report.uniform_components);
     // geometry and tessellation (the same values the GLSL front end gives the gl_Max* constants)
     case GL_MAX_GEOMETRY_INPUT_COMPONENTS: return one(64);
     case GL_MAX_GEOMETRY_OUTPUT_COMPONENTS: return one(128);
-    case GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS: return one(16);
+    case GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS: return one(report.texture_units);
     case GL_MAX_GEOMETRY_OUTPUT_VERTICES: return one(256);
     case GL_MAX_GEOMETRY_TOTAL_OUTPUT_COMPONENTS: return one(1024);
-    case GL_MAX_GEOMETRY_UNIFORM_COMPONENTS: return one(1024);
+    case GL_MAX_GEOMETRY_UNIFORM_COMPONENTS: return one(report.uniform_components);
     case GL_MAX_GEOMETRY_SHADER_INVOCATIONS: return one(32);
     case GL_MAX_PATCH_VERTICES: return one(32);
     case GL_MAX_TESS_GEN_LEVEL: return one(64);
     case GL_MAX_TESS_CONTROL_INPUT_COMPONENTS: case GL_MAX_TESS_CONTROL_OUTPUT_COMPONENTS: case GL_MAX_TESS_EVALUATION_INPUT_COMPONENTS:
     case GL_MAX_TESS_EVALUATION_OUTPUT_COMPONENTS: return one(128);
-    case GL_MAX_TESS_CONTROL_TEXTURE_IMAGE_UNITS: case GL_MAX_TESS_EVALUATION_TEXTURE_IMAGE_UNITS: return one(16);
-    case GL_MAX_TESS_CONTROL_UNIFORM_COMPONENTS: case GL_MAX_TESS_EVALUATION_UNIFORM_COMPONENTS: return one(1024);
+    case GL_MAX_TESS_CONTROL_TEXTURE_IMAGE_UNITS: case GL_MAX_TESS_EVALUATION_TEXTURE_IMAGE_UNITS: return one(report.texture_units);
+    case GL_MAX_TESS_CONTROL_UNIFORM_COMPONENTS: case GL_MAX_TESS_EVALUATION_UNIFORM_COMPONENTS: return one(report.uniform_components);
     case GL_MAX_TESS_CONTROL_TOTAL_OUTPUT_COMPONENTS: return one(4096);
     case GL_MAX_TESS_PATCH_COMPONENTS: return one(120);
     case GL_PATCH_VERTICES: return one(gl_.desktop.patch_vertices);
     case GL_PATCH_DEFAULT_OUTER_LEVEL: for (int i = 0; i < 4; ++i) out[i] = gl_.desktop.patch_outer[i]; *count = 4; *kind = 1; return true;
     case GL_PATCH_DEFAULT_INNER_LEVEL: for (int i = 0; i < 2; ++i) out[i] = gl_.desktop.patch_inner[i]; *count = 2; *kind = 1; return true;
-    case GL_MAX_VERTEX_ATTRIBS: return one(webgl::kMaxAttribs);
+    case GL_MAX_VERTEX_ATTRIBS: return one(report.vertex_attribs);
     case GL_MAX_UNIFORM_BUFFER_BINDINGS: return one(webgl::kMaxUniformBindings);
-    case GL_MAX_UNIFORM_BLOCK_SIZE: return one(1 << 24);
+    case GL_MAX_UNIFORM_BLOCK_SIZE: return one(report.uniform_block_size);
     case GL_MAX_COMBINED_UNIFORM_BLOCKS: case GL_MAX_VERTEX_UNIFORM_BLOCKS: case GL_MAX_FRAGMENT_UNIFORM_BLOCKS: return one(12);
     case GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT: return one(16);
     case GL_POINT_SIZE_RANGE: out[0] = 1; out[1] = 2047; *count = 2; return true;

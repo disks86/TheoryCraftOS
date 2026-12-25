@@ -197,8 +197,9 @@ others where their hardware can). Each one is also something Direct3D 10/11/12 o
 
 ### 7. GL limits and version follow the adapter
 
-**Not built yet (2026-12-24).** GL still reports version 3.3 and fixed limits and extension lists; `GL_RENDERER` names the installed adapter. The plan below
-is unchanged.
+**Implemented (2026-12-25).** `GlApiGet` reads the installed adapter's `AdapterCaps` and `DeviceFeature` bits through `IAccelerator::adapter_caps`
+(`DxgAccelerator` copies its `dxgk::AdapterCaps`; the open tests describe a fake adapter's caps), and `GlApiGet` reports the version, limits and
+extension list they give (the helper is `src/OpenGl/GlReport.hpp`). Without a described adapter the CPU renderer reports its full GL 3.3 capabilities.
 
 `GlApiGet` reads the adapter's `AdapterCaps` and `DeviceFeature` bits:
 - `GL_MAX_TEXTURE_IMAGE_UNITS`, `GL_MAX_VERTEX_ATTRIBS`, `GL_MAX_VARYING_COMPONENTS`, uniform sizes, sample counts, formats.

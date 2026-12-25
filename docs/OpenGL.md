@@ -39,8 +39,13 @@ more internal formats (luminance/intensity sizes, 16-bit, sRGB luminance), doubl
 Presenting: a swap copies the front buffer (rows flipped) under the GL lock and then, outside it, puts it in the window through win32k when the window is a desktop frame; otherwise
 opengl32.dll reads it back and draws it with `SetDIBitsToDevice` (also how memory-DC drawing reaches its bitmap). Single-buffered drawables show on `glFlush`/`glFinish`.
 
-What it reports: `GL_VERSION` "3.3.0 Compatibility Profile", `GL_SHADING_LANGUAGE_VERSION` 3.30, core profiles up to 3.3 with `wglCreateContextAttribsARB`. Every extension in
-`GL_EXTENSIONS` has all its commands (the generator checks; extensions it can only half cover lose their vendor-suffixed names so programs never find half an extension).
+What it reports: `GL_VERSION` up to "3.3.0 Compatibility Profile" (with the matching `GL_SHADING_LANGUAGE_VERSION`, down to 2.1 / GLSL 1.20), core profiles up to 3.3 with
+`wglCreateContextAttribsARB`, and limits (`GL_MAX_TEXTURE_IMAGE_UNITS`, `GL_MAX_VERTEX_ATTRIBS`, `GL_MAX_VARYING_COMPONENTS`, uniform sizes, sample counts, texture size,
+draw buffers) that follow the installed adapter's `AdapterCaps` and `DeviceFeature` bits (`DxgAccelerator::adapter_caps`; the CPU renderer reports its full GL 3.3
+capabilities). `GL_EXTENSIONS` lists an extension only when all its commands and state run on that adapter: fixed-function and buffer extensions on every adapter,
+capability-dependent ones (tessellation, instancing, texture buffers, layered textures, float/sRGB/integer formats, occlusion queries, uniform storage, ...) only with
+the feature they need. Every extension has all its commands (the generator checks; extensions it can only half cover lose their vendor-suffixed names so programs never
+find half an extension).
 
 Texture units: 16 for every stage (`GL_MAX_TEXTURE_IMAGE_UNITS`, vertex and combined alike), all a program's. `glDrawPixels` borrows the last two for its
 own quad and puts back what they held. The GL 3.0-3.2 commands a 3.3 renderer looks up by name are all there: `glBindFragDataLocation` (a shader's

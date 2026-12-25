@@ -29,6 +29,7 @@
 #include "OpenGl/GlSurface.hpp"
 #include "OpenGl/GlClient.h"
 #include "OpenGl/generated/GlEnums.inc"
+#include "Graphics/Graphics3D/IGraphicsDevice.hpp"
 #include "Kernel/Delay.hpp"
 
 using opengl::ContextConfig; using opengl::ContextRequest; using opengl::GlApi; using opengl::GlService; using opengl::GlStatus; using opengl::GlSurface; using opengl::IClientMemory; using opengl::ShareGroup; using opengl::SurfaceConfig; using opengl::SurfaceRequest;
@@ -2784,6 +2785,203 @@ static void test_hardware_path() {
   webgl::set_accelerator(nullptr);
 }
 
+// Section 7 of docs/OpenGLOnDxgkrnl.md: GL's version, limits and extensions follow the installed adapter's AdapterCaps and DeviceFeature bits;
+// without an accelerator the CPU renderer reports its full GL 3.3 capabilities.
+struct ReportAccel final : AcceptingAccel {
+  bool described = true;
+  webgl::AccelCaps caps;
+  bool adapter_caps(webgl::AccelCaps* out) const override {
+    if (!described) return false;
+    *out = caps;
+    return true;
+  }
+};
+
+static webgl::AccelCaps full_report_caps() {
+  webgl::AccelCaps c;
+  c.max_texture_dimension = 16384;
+  c.max_vertex_attributes = 16;
+  c.max_varyings = 16;
+  c.max_texture_units = 16;
+  c.max_color_targets = 8;
+  c.max_vertex_buffers = 8;
+  c.max_push_constant_bytes = 960 * 16;
+  c.sample_counts = (1u << 2) | (1u << 4) | (1u << 8);
+  c.mipmaps = true;
+  c.stencil = true;
+  c.accelerated = true;
+  c.features = graphics::kFeatureBlendState | graphics::kFeatureVertexFormats | graphics::kFeatureAddressModes | graphics::kFeatureClipDistances |
+               graphics::kFeatureTexelAccess | graphics::kFeatureSystemInputs | graphics::kFeatureInstancing | graphics::kFeatureLines |
+               graphics::kFeatureMultipleTargets | graphics::kFeatureFloatFormats | graphics::kFeatureOcclusionQueries | graphics::kFeatureStatisticsQueries |
+               graphics::kFeatureTimestampQueries | graphics::kFeatureDepthResolve | graphics::kFeatureResolveModes | graphics::kFeatureStreamOutput |
+               graphics::kFeatureTextureKinds | graphics::kFeatureIndependentBlend | graphics::kFeatureCompute | graphics::kFeatureMultisample |
+               graphics::kFeatureGeometryShaders | graphics::kFeatureSrgbFormats | graphics::kFeatureUnorm16Formats | graphics::kFeatureIntegerFormats |
+               graphics::kFeatureSnormFormats | graphics::kFeatureTessellation | graphics::kFeatureStorageInDraws | graphics::kFeatureFragmentStores |
+               graphics::kFeatureVertexStores | graphics::kFeatureGeometryStores | graphics::kFeatureTessellationStores;
+  c.features2 = graphics::kFeature2StorageImages | graphics::kFeature2StorageImagesInDraws | graphics::kFeature2LayeredTargets |
+                graphics::kFeature2SingleChannelFormats | graphics::kFeature2ConservativeRaster | graphics::kFeature2DepthTextures |
+                graphics::kFeature2DepthAndStencilPlanes | graphics::kFeature2TexelBuffers | graphics::kFeature2StorageImagesAllStages |
+                graphics::kFeature2MipmappedLayers | graphics::kFeature2RasterizerState | graphics::kFeature2DualSourceBlend | graphics::kFeature2LogicOps |
+                graphics::kFeature2SamplerState | graphics::kFeature2Viewports | graphics::kFeature2LayerFromAnyStage | graphics::kFeature2DepthCopies |
+                graphics::kFeature2TileResidency | graphics::kFeature2DepthBounds | graphics::kFeature2SamplePositions | graphics::kFeature2ViewInstancing |
+                graphics::kFeature2ShadingRate | graphics::kFeature2Barycentrics | graphics::kFeature2SampleCopies | graphics::kFeature2SeparateFilters |
+                graphics::kFeature2SamplerReductions | graphics::kFeature2UnnormalizedCoordinates | graphics::kFeature2LineModes;
+  c.features3 = graphics::kFeature3MultisampleLoads | graphics::kFeature3MultisampleArrays | graphics::kFeature3MultisampleDepthLoads |
+                graphics::kFeature3InterpolationModes | graphics::kFeature3SampleShading | graphics::kFeature3EvaluateAttributes |
+                graphics::kFeature3Coverage | graphics::kFeature3InnerCoverage | graphics::kFeature3ForcedSampleCount | graphics::kFeature3RasterizerOrderedViews |
+                graphics::kFeature3WaveOps | graphics::kFeature3WaveMatch | graphics::kFeature3NullVertexBuffers | graphics::kFeature3ZeroStride |
+                graphics::kFeature3ProvokingVertexLast | graphics::kFeature3PointSize | graphics::kFeature3PolygonModes | graphics::kFeature3SeparateFillModes |
+                graphics::kFeature3BoundConstantBuffers;
+  c.features4 = graphics::kFeature4CullDistances;
+  return c;
+}
+
+static void test_adapter_reporting() {
+  // No accelerator: the CPU renderer's full GL 3.3 capabilities.
+  {
+    Fixture f;
+    CHECK(strncmp(reinterpret_cast<const char*>(glGetString(GL_VERSION)), "3.3.0", 5) == 0);
+    CHECK(strcmp(reinterpret_cast<const char*>(glGetString(GL_SHADING_LANGUAGE_VERSION)), "3.30") == 0);
+    GLint v = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &v); CHECK(v == 3);
+    glGetIntegerv(GL_MINOR_VERSION, &v); CHECK(v == 3);
+    glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &v); CHECK(v == 16);
+    glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &v); CHECK(v == 16);
+    glGetIntegerv(GL_MAX_VARYING_COMPONENTS, &v); CHECK(v == 64);
+    glGetIntegerv(GL_MAX_VERTEX_UNIFORM_COMPONENTS, &v); CHECK(v == 960 * 4);
+    glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &v); CHECK(v == 960 * 16);
+    glGetIntegerv(0x8D57, &v); CHECK(v == 4);      // GL_MAX_SAMPLES
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &v); CHECK(v == 16384);
+    glGetIntegerv(GL_MAX_DRAW_BUFFERS, &v); CHECK(v == 8);
+    glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &v); CHECK(v == 65536);
+    const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    CHECK(ext && strstr(ext, "GL_ARB_tessellation_shader") && strstr(ext, "GL_ARB_fragment_layer_viewport") && strstr(ext, "GL_ARB_texture_buffer_object") &&
+          strstr(ext, "GL_ARB_uniform_buffer_object") && strstr(ext, "GL_EXT_texture_sRGB"));
+  }
+  // A described adapter: its limits, version and extensions.
+  ReportAccel acc;
+  webgl::set_accelerator(&acc);
+  acc.caps = full_report_caps();
+  acc.caps.max_texture_dimension = 8192;
+  acc.caps.max_vertex_attributes = 12;
+  acc.caps.max_varyings = 6;
+  acc.caps.max_texture_units = 8;
+  acc.caps.max_color_targets = 4;
+  acc.caps.max_vertex_buffers = 4;
+  acc.caps.max_push_constant_bytes = 4096;
+  acc.caps.sample_counts = 1u << 2;
+  {
+    Fixture f;
+    CHECK(strncmp(reinterpret_cast<const char*>(glGetString(GL_VERSION)), "3.3.0", 5) == 0);
+    GLint v = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &v); CHECK(v == 8);
+    glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &v); CHECK(v == 8);
+    glGetIntegerv(GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS, &v); CHECK(v == 8);
+    glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &v); CHECK(v == 12);
+    glGetIntegerv(GL_MAX_VARYING_COMPONENTS, &v); CHECK(v == 24);
+    glGetIntegerv(GL_MAX_VERTEX_UNIFORM_COMPONENTS, &v); CHECK(v == 1024);
+    glGetIntegerv(GL_MAX_FRAGMENT_UNIFORM_COMPONENTS, &v); CHECK(v == 1024);
+    glGetIntegerv(GL_MAX_GEOMETRY_UNIFORM_COMPONENTS, &v); CHECK(v == 1024);
+    glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &v); CHECK(v == 4096);
+    glGetIntegerv(0x8D57, &v); CHECK(v == 2);      // GL_MAX_SAMPLES
+    glGetIntegerv(GL_MAX_COLOR_TEXTURE_SAMPLES, &v); CHECK(v == 2);
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &v); CHECK(v == 8192);
+    glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &v); CHECK(v == 8192);
+    glGetIntegerv(GL_MAX_DRAW_BUFFERS, &v); CHECK(v == 4);
+    glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &v); CHECK(v == 4);
+    glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &v); CHECK(v == 65536);
+    glGetIntegerv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &v); CHECK(v == 16);
+    GLint count = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+    CHECK(count > 0);
+    bool found = false;
+    for (GLint i = 0; i < count; ++i) {
+      const char* e = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+      if (e && strcmp(e, "GL_ARB_fragment_layer_viewport") == 0) found = true;
+    }
+    CHECK(found);
+  }
+  // Instancing missing: GL 3.2 and no instancing extensions.
+  acc.caps = full_report_caps();
+  acc.caps.features &= ~graphics::kFeatureInstancing;
+  {
+    Fixture f;
+    CHECK(strncmp(reinterpret_cast<const char*>(glGetString(GL_VERSION)), "3.2.0", 5) == 0);
+    CHECK(strcmp(reinterpret_cast<const char*>(glGetString(GL_SHADING_LANGUAGE_VERSION)), "1.50") == 0);
+    const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    CHECK(ext && !strstr(ext, "GL_ARB_instanced_arrays") && !strstr(ext, "GL_ARB_draw_instanced") && !strstr(ext, "GL_ARB_base_instance"));
+    CHECK(ext && strstr(ext, "GL_ARB_fragment_layer_viewport"));
+  }
+  // Geometry shaders missing: GL 3.1.
+  acc.caps = full_report_caps();
+  acc.caps.features &= ~graphics::kFeatureGeometryShaders;
+  {
+    Fixture f;
+    CHECK(strncmp(reinterpret_cast<const char*>(glGetString(GL_VERSION)), "3.1.0", 5) == 0);
+    CHECK(strcmp(reinterpret_cast<const char*>(glGetString(GL_SHADING_LANGUAGE_VERSION)), "1.40") == 0);
+    const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    CHECK(ext && !strstr(ext, "GL_ARB_fragment_layer_viewport"));
+  }
+  // Constant storage missing (bound constant buffers or enough push constants): GL 3.0 and no uniform buffer extension.
+  acc.caps = full_report_caps();
+  acc.caps.features3 &= ~graphics::kFeature3BoundConstantBuffers;
+  {
+    Fixture f;
+    CHECK(strncmp(reinterpret_cast<const char*>(glGetString(GL_VERSION)), "3.0.0", 5) == 0);
+    CHECK(strcmp(reinterpret_cast<const char*>(glGetString(GL_SHADING_LANGUAGE_VERSION)), "1.30") == 0);
+    const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    CHECK(ext && !strstr(ext, "GL_ARB_uniform_buffer_object"));
+  }
+  acc.caps = full_report_caps();
+  acc.caps.max_push_constant_bytes = 128;
+  {
+    Fixture f;
+    CHECK(strncmp(reinterpret_cast<const char*>(glGetString(GL_VERSION)), "3.0.0", 5) == 0);
+    GLint v = 0;
+    glGetIntegerv(GL_MAX_VERTEX_UNIFORM_COMPONENTS, &v); CHECK(v == 32);
+    glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &v); CHECK(v == 128);
+  }
+  // sRGB formats missing: GL 2.1 and no sRGB extension.
+  acc.caps = full_report_caps();
+  acc.caps.features &= ~graphics::kFeatureSrgbFormats;
+  {
+    Fixture f;
+    CHECK(strncmp(reinterpret_cast<const char*>(glGetString(GL_VERSION)), "2.1.0", 5) == 0);
+    CHECK(strcmp(reinterpret_cast<const char*>(glGetString(GL_SHADING_LANGUAGE_VERSION)), "1.20") == 0);
+    const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    CHECK(ext && !strstr(ext, "GL_EXT_texture_sRGB"));
+  }
+  // Occlusion queries missing: GL 2.1.
+  acc.caps = full_report_caps();
+  acc.caps.features &= ~graphics::kFeatureOcclusionQueries;
+  {
+    Fixture f;
+    CHECK(strncmp(reinterpret_cast<const char*>(glGetString(GL_VERSION)), "2.1.0", 5) == 0);
+    const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    CHECK(ext && !strstr(ext, "GL_ARB_occlusion_query"));
+  }
+  // Tessellation is not needed by GL 3.3 but its extension is hidden without the adapter feature.
+  acc.caps = full_report_caps();
+  acc.caps.features &= ~graphics::kFeatureTessellation;
+  {
+    Fixture f;
+    CHECK(strncmp(reinterpret_cast<const char*>(glGetString(GL_VERSION)), "3.3.0", 5) == 0);
+    const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    CHECK(ext && !strstr(ext, "GL_ARB_tessellation_shader"));
+  }
+  // No texel buffers: the samplerBuffer limit is 0 and its extensions are hidden.
+  acc.caps = full_report_caps();
+  acc.caps.features2 &= ~graphics::kFeature2TexelBuffers;
+  {
+    Fixture f;
+    GLint v = -1;
+    glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &v); CHECK(v == 0);
+    const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    CHECK(ext && !strstr(ext, "GL_ARB_texture_buffer_object"));
+  }
+  webgl::set_accelerator(nullptr);
+}
+
 // Pixels of 8-bit channels go into an image of 8-bit channels byte for byte (GlApi::pixels_direct). The same pixels given as 16-bit channels (each
 // byte twice: the same value) go the long way through floats: the two images must be the same, for every format into every kind of image, with the
 // rows laid out by the unpack state, into a part of an image, from a buffer, and in three dimensions.
@@ -3814,6 +4012,7 @@ int main(int argc, char** argv) {
   test_layered_rendering();
   test_buffer_textures_and_fragment_layer();
   test_hardware_path();
+  test_adapter_reporting();
   test_texture_changes_reach_the_device();
   test_byte_pixels();
   test_framebuffer_object();

@@ -314,10 +314,33 @@ struct AccelSurfaceBuffers {
   uint32_t format = 0;
 };
 
+// The adapter's capabilities that OpenGL reports its version, limits and extensions from (docs/OpenGLOnDxgkrnl.md section 7). The fields are
+// dxgk::AdapterCaps' (the DeviceFeature bits in features .. features4); an accelerator that has none leaves adapter_caps() false and GL assumes the
+// CPU renderer's full capabilities.
+struct AccelCaps {
+  uint32_t max_texture_dimension = 0;
+  uint32_t max_vertex_attributes = 0;
+  uint32_t max_varyings = 0;
+  uint32_t max_texture_units = 0;
+  uint32_t max_color_targets = 0;
+  uint32_t max_vertex_buffers = 0;
+  uint32_t max_push_constant_bytes = 0;
+  uint32_t sample_counts = 0;
+  uint32_t features = 0, features2 = 0, features3 = 0, features4 = 0;
+  bool mipmaps = false;
+  bool stencil = false;
+  bool accelerated = false;
+};
+
 class IAccelerator {
  public:
   virtual const char* name() const = 0;
   virtual AccelLimits limits() const { return AccelLimits(); }
+  // The installed adapter's capabilities, for GL's version, limits and extension reporting. False: not described (the CPU renderer's capabilities).
+  virtual bool adapter_caps(AccelCaps* out) const {
+    (void)out;
+    return false;
+  }
   // True when both accelerators make allocations on the same device (two bound views of one DxgAccelerator on one process's device).
   virtual bool same_device(const IAccelerator* other) const { return other == this; }
   // Moves this accelerator's GL work onto a Dxgkrnl client's existing device and context (the transport's context). Null: not supported; the caller then uses

@@ -155,6 +155,7 @@ class DxgAccelerator::Bound final : public webgl::IAccelerator {
   Bound(DxgAccelerator& core, const Binding& binding) : core_(core), binding_(binding) {}
   const char* name() const override { return core_.name(); }
   webgl::AccelLimits limits() const override { return core_.limits(); }
+  bool adapter_caps(webgl::AccelCaps* out) const override { return core_.adapter_caps(out); }
   bool same_device(const webgl::IAccelerator* other) const override {
     return other && (other == this || core_.bound_same_device(binding_, other));
   }
@@ -761,6 +762,27 @@ bool DxgAccelerator::ensure_stream_room(uint32_t allocations, uint64_t bytes) {
 void DxgAccelerator::flush() {
   kernel::ScopedRecursiveMutex guard(lock_);
   flush_stream();
+}
+
+bool DxgAccelerator::adapter_caps(webgl::AccelCaps* out) const {
+  if (!out) return false;
+  kernel::ScopedRecursiveMutex guard(const_cast<DxgAccelerator&>(*this).lock_);
+  out->max_texture_dimension = caps_.max_texture_dimension;
+  out->max_vertex_attributes = caps_.max_vertex_attributes;
+  out->max_varyings = caps_.max_varyings;
+  out->max_texture_units = caps_.max_texture_units;
+  out->max_color_targets = caps_.max_color_targets;
+  out->max_vertex_buffers = caps_.max_vertex_buffers;
+  out->max_push_constant_bytes = caps_.max_push_constant_bytes;
+  out->sample_counts = caps_.sample_counts;
+  out->features = caps_.features;
+  out->features2 = caps_.features2;
+  out->features3 = caps_.features3;
+  out->features4 = caps_.features4;
+  out->mipmaps = caps_.mipmaps;
+  out->stencil = caps_.stencil;
+  out->accelerated = caps_.accelerated;
+  return true;
 }
 
 webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {

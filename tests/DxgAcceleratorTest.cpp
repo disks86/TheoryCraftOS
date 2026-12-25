@@ -10,6 +10,7 @@
 #include "Graphics/Graphics3D/DxgAccelerator.hpp"
 #include "Graphics/Graphics3D/Software/SoftwareDevice.hpp"
 #include "Kernel/Dxgkrnl/DxgKernel.hpp"
+#include "OpenGl/GlReport.hpp"
 #include "WebGl/AccelConformance.hpp"
 #include "WebGl/GlContext.hpp"
 
@@ -65,10 +66,13 @@ class FrontDevice final : public graphics::IGraphicsDevice {
  public:
   explicit FrontDevice(graphics::IGraphicsDevice& inner) : inner_(inner) {}
   uint32_t feature_mask = 0xFFFFFFFFu;
+  uint32_t feature2_mask = 0xFFFFFFFFu, feature3_mask = 0xFFFFFFFFu;
   graphics::DeviceInfo info() const override {
     graphics::DeviceInfo i = inner_.info();
     i.accelerated = true;
     i.features &= feature_mask;
+    i.features2 &= feature2_mask;
+    i.features3 &= feature3_mask;
     return i;
   }
   uint32_t format_caps(graphics::Format f) const override { return inner_.format_caps(f); }
@@ -1816,6 +1820,74 @@ void test_buffer_textures_and_fragment_layer() {
   CHECK(a.live == 0);
 }
 
+// Section 7 of docs/OpenGLOnDxgkrnl.md: DxgAccelerator's AdapterCaps and DeviceFeature bits reach GL's report, so the version and limits follow the
+// adapter (the software device here, with a front that drops features like a weaker GPU).
+void test_adapter_reporting() {
+  struct Case {
+    uint32_t features = 0xFFFFFFFFu, features2 = 0xFFFFFFFFu, features3 = 0xFFFFFFFFu;
+    uint32_t major = 3, minor = 3;
+  };
+  const Case cases[] = {
+      {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 3, 3},
+      {0xFFFFFFFFu & ~graphics::kFeatureInstancing, 0xFFFFFFFFu, 0xFFFFFFFFu, 3, 2},
+      {0xFFFFFFFFu & ~graphics::kFeatureGeometryShaders, 0xFFFFFFFFu, 0xFFFFFFFFu, 3, 1},
+      {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu & ~graphics::kFeature3BoundConstantBuffers, 3, 0},
+      {0xFFFFFFFFu & ~graphics::kFeatureSrgbFormats, 0xFFFFFFFFu, 0xFFFFFFFFu, 2, 1},
+      {0xFFFFFFFFu & ~graphics::kFeatureOcclusionQueries, 0xFFFFFFFFu, 0xFFFFFFFFu, 2, 1},
+  };
+  for (const Case& c : cases) {
+    HostAllocator a;
+    {
+      FakeScreen screen(8, 6);
+      graphics::SoftwareDevice software(a, &screen);
+      FrontDevice front(software);
+      front.feature_mask = c.features;
+      front.feature2_mask = c.features2;
+      front.feature3_mask = c.features3;
+      dxgk::Kernel kernel(a);
+      AdapterConfig cfg;
+      cfg.local_memory_budget = 64ull << 20;
+      cfg.display = &screen;
+      const uint32_t index = kernel.add_adapter(front, cfg);
+      CHECK(index != dxgk::kInvalidIndex);
+      if (index == dxgk::kInvalidIndex) return;
+      {
+        graphics::DxgAccelerator acc(kernel, index, a);
+        CHECK(acc.ok());
+        if (!acc.ok()) return;
+        webgl::AccelCaps caps;
+        CHECK(acc.adapter_caps(&caps));
+        CHECK(caps.max_texture_units == graphics::kMaxTextureUnits && caps.max_vertex_attributes == graphics::kMaxVertexAttributes);
+        CHECK(caps.max_varyings == 16 && caps.max_color_targets == graphics::kMaxColorTargets);
+        CHECK(caps.max_push_constant_bytes == graphics::kMaxPushConstantBytes);
+        CHECK(caps.sample_counts == ((1u << 2) | (1u << 4) | (1u << 8)));
+        const graphics::DeviceInfo base = software.info();
+        const uint32_t ef = base.features & c.features, ef2 = base.features2 & c.features2, ef3 = base.features3 & c.features3;
+        CHECK(caps.features == ef && caps.features2 == ef2 && caps.features3 == ef3);
+        CHECK(caps.accelerated && caps.mipmaps && caps.stencil);
+        const opengl::GlReport r = opengl::gl_report(&acc);
+        CHECK(r.major == c.major && r.minor == c.minor);
+        CHECK(r.texture_units == 16 && r.vertex_attribs == 16 && r.varying_components == 64);
+        CHECK(r.uniform_components == 960 * 4 && r.uniform_block_size == 960 * 16);
+        CHECK(r.texture_size == 16384 && r.max_draw_buffers == 8 && r.max_samples == 4 && r.max_anisotropy == 16);
+        CHECK(r.geometry == ((ef & graphics::kFeatureGeometryShaders) != 0));
+        CHECK(r.tessellation == ((ef & graphics::kFeatureTessellation) != 0));
+        CHECK(r.instancing == (((ef & graphics::kFeatureInstancing) != 0) && caps.max_vertex_buffers >= 2));
+        CHECK(r.integer_formats == ((ef & graphics::kFeatureIntegerFormats) != 0));
+        CHECK(r.srgb_formats == ((ef & graphics::kFeatureSrgbFormats) != 0));
+        CHECK(r.multiple_targets == (((ef & graphics::kFeatureMultipleTargets) != 0) && caps.max_color_targets >= 2));
+        CHECK(r.stream_output == ((ef & graphics::kFeatureStreamOutput) != 0));
+        CHECK(r.occlusion_queries == ((ef & graphics::kFeatureOcclusionQueries) != 0));
+        CHECK(r.constant_storage == (((ef3 & graphics::kFeature3BoundConstantBuffers) != 0) && caps.max_push_constant_bytes / 16 >= 256));
+        CHECK(r.texel_buffers == (((ef & graphics::kFeatureCompute) != 0) && (ef2 & graphics::kFeature2TexelBuffers) != 0 && (ef2 & graphics::kFeature2StorageImagesInDraws) != 0));
+        CHECK(r.texture_buffer_size == (r.texel_buffers ? 65536u : 0u));
+        CHECK(r.texture_levels == (r.layered_textures && (ef2 & graphics::kFeature2MipmappedLayers) != 0 && caps.mipmaps));
+      }
+    }
+    CHECK(a.live == 0);
+  }
+}
+
 // Phase 5 concurrency: two GL contexts bound to two transport dxgk devices use one DxgAccelerator from two threads; their resources and submissions stay apart.
 void test_bound_contexts_multithreaded() {
   HostAllocator a;
@@ -1906,6 +1978,7 @@ int main() {
   test_presentation();
   test_multisample_framebuffer();
   test_buffer_textures_and_fragment_layer();
+  test_adapter_reporting();
   test_bound_contexts_multithreaded();
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);

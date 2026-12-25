@@ -422,6 +422,8 @@ class GlApi {
 
   // glGet
   uint64_t extensions_address_ = 0;
+  uint64_t extensions_bytes_ = 0;
+  uint64_t extensions_key_ = 0;      // the adapter capability key the cached GL_EXTENSIONS string was made for
   bool get_values(uint32_t pname, double* out, uint32_t* count, uint32_t* kind);
   const float* material_field(uint32_t face, uint32_t pname, uint32_t* n) const;
   bool texenv_get(uint32_t target, uint32_t pname, double* out, uint32_t* n);

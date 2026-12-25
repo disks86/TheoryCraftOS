@@ -25,6 +25,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
 
   const char* name() const override { return caps_.name; }
   webgl::AccelLimits limits() const override { return limits_; }
+  bool adapter_caps(webgl::AccelCaps* out) const override;
   bool same_device(const webgl::IAccelerator* other) const override;
   webgl::IAccelerator* bind_transport_context(uint64_t pid, uint64_t device, uint64_t context) override;
   webgl::IAccelerator* bind_kernel_client(uint64_t pid) override;
