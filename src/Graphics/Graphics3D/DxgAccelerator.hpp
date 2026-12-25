@@ -246,7 +246,8 @@ class DxgAccelerator final : public webgl::IAccelerator {
   bool ensure_fallback_for(const Binding& requested, const char* reason);
   bool migrate_binding(const Binding& old, const Binding& now, const dxgk::AdapterCaps& cpu_caps);
   dxgk::Handle migrate_alloc(dxgk::ProcessId pid, dxgk::Handle old, const dxgk::AllocationDesc& desc);
-  bool copy_stencil(dxgk::Handle image, uint32_t w, uint32_t h, bool to_image, ConstByteView in, ByteView out);
+  bool copy_depth_plane(dxgk::Handle image, uint32_t w, uint32_t h, bool to_image, uint32_t pixel_stride, uint32_t plane_offset, ConstByteView in, ByteView out,
+                        dxgk::NarrowLayout layout);
   bool compile_program(Program& p, const char* vs, const char* fs, const char* gs, const char* tcs, const char* tes);
 
   template <class F>

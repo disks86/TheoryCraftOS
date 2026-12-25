@@ -833,7 +833,7 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   l.occlusion_queries = (f & graphics::kFeatureOcclusionQueries) != 0;
   l.conditional_render = l.occlusion_queries;
   l.depth_clamp = (f2 & graphics::kFeature2RasterizerState) != 0;
-  l.depth_transfer = false;
+  l.depth_transfer = (f2 & graphics::kFeature2DepthCopies) != 0;
   l.sampler_state = (f & graphics::kFeatureAddressModes) && (f2 & graphics::kFeature2SamplerState) && (f2 & graphics::kFeature2SeparateFilters);
   l.max_anisotropy = l.sampler_state ? 16 : 1;
   l.texture_levels = (f & graphics::kFeatureTextureKinds) && (f2 & graphics::kFeature2MipmappedLayers) && caps.mipmaps;
@@ -2168,8 +2168,22 @@ bool DxgAccelerator::write_image(uint32_t handle, uint32_t level, ConstByteView 
   kernel::ScopedRecursiveMutex guard(lock_);
   if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
-  if (!t || t->samples != 1 || is_depth_format(t->format) || t->layers != 1 || t->kind != graphics::TextureKind::Texture2D) return false;
+  if (!t || t->samples != 1 || t->layers != 1 || t->kind != graphics::TextureKind::Texture2D) return false;
   if (level >= t->levels) return false;
+  if (is_depth_format(t->format)) {
+    if (!limits_.depth_transfer || level != 0 || t->levels != 1) return false;
+    const uint64_t texels = uint64_t{t->width} * t->height;
+    if (t->format == webgl::AccelFormat::Depth) {
+      if (pixels.size() != texels * 4) return false;
+      return copy_depth_plane(t->alloc, t->width, t->height, true, 4, 0, pixels, {}, dxgk::NarrowLayout::DepthFloat32);
+    }
+    if (t->format == webgl::AccelFormat::DepthStencil) {
+      if (!limits_.stencil || pixels.size() != texels * 8) return false;
+      if (!copy_depth_plane(t->alloc, t->width, t->height, true, 8, 0, pixels, {}, dxgk::NarrowLayout::DepthFloat32)) return false;
+      return copy_depth_plane(t->alloc, t->width, t->height, true, 8, 4, pixels, {}, dxgk::NarrowLayout::Stencil8);
+    }
+    return false;
+  }
   return upload_level(*t, level, 0, pixels, true);
 }
 
@@ -2177,7 +2191,24 @@ bool DxgAccelerator::read_image(uint32_t handle, ByteView pixels) {
   kernel::ScopedRecursiveMutex guard(lock_);
   if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
-  if (!t || t->samples != 1 || is_depth_format(t->format) || t->layers != 1 || t->kind != graphics::TextureKind::Texture2D) return false;
+  if (!t || t->samples != 1 || t->layers != 1 || t->kind != graphics::TextureKind::Texture2D) return false;
+  if (is_depth_format(t->format)) {
+    if (!limits_.depth_transfer || t->levels != 1) return false;
+    const uint64_t texels = uint64_t{t->width} * t->height;
+    if (t->format == webgl::AccelFormat::Depth) {
+      if (pixels.size() != texels * 4) return false;
+      return copy_depth_plane(t->alloc, t->width, t->height, false, 4, 0, {}, pixels, dxgk::NarrowLayout::DepthFloat32);
+    }
+    if (t->format == webgl::AccelFormat::DepthStencil) {
+      if (!limits_.stencil || pixels.size() != texels * 8) return false;
+      if (!copy_depth_plane(t->alloc, t->width, t->height, false, 8, 0, {}, pixels, dxgk::NarrowLayout::DepthFloat32)) return false;
+      if (!copy_depth_plane(t->alloc, t->width, t->height, false, 8, 4, {}, pixels, dxgk::NarrowLayout::Stencil8)) return false;
+      uint8_t* const dst = pixels.data();
+      for (uint64_t i = 0; i < texels; ++i) dst[i * 8 + 5] = dst[i * 8 + 6] = dst[i * 8 + 7] = 0;
+      return true;
+    }
+    return false;
+  }
   return download_level(*t, 0, 0, pixels);
 }
 
@@ -2198,65 +2229,101 @@ bool DxgAccelerator::write_level(uint32_t handle, uint32_t level, uint32_t layer
   return upload_level(*t, level, layer, data, false);
 }
 
-bool DxgAccelerator::write_depth(uint32_t, ConstByteView) { return false; }
-bool DxgAccelerator::read_depth(uint32_t, ByteView) { return false; }
+bool DxgAccelerator::write_depth(uint32_t handle, ConstByteView depth) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  if (!flush_stream()) return false;
+  Target* t = target_at(handle);
+  if (!t || !owned(t->pid, t->device) || !t->depth || !limits_.depth_transfer) return false;
+  if (depth.size() != uint64_t{t->width} * t->height * 4) return false;
+  return copy_depth_plane(t->depth, t->width, t->height, true, 4, 0, depth, {}, dxgk::NarrowLayout::DepthFloat32);
+}
 
-bool DxgAccelerator::copy_stencil(dxgk::Handle image, uint32_t w, uint32_t h, bool to_image, ConstByteView in, ByteView out) {
-  const uint64_t bytes = uint64_t{w} * h;
-  if (!bytes || bytes > dxgk::kMaxBufferBytes || !(caps_.features2 & graphics::kFeature2DepthCopies)) return false;
-  if ((to_image && in.size() != bytes) || (!to_image && out.size() != bytes)) return false;
+bool DxgAccelerator::read_depth(uint32_t handle, ByteView depth) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  if (!flush_stream()) return false;
+  Target* t = target_at(handle);
+  if (!t || !owned(t->pid, t->device) || !t->depth || !limits_.depth_transfer) return false;
+  if (depth.size() != uint64_t{t->width} * t->height * 4) return false;
+  return copy_depth_plane(t->depth, t->width, t->height, false, 4, 0, {}, depth, dxgk::NarrowLayout::DepthFloat32);
+}
+
+// One plane of a depth buffer through a tightly packed staging buffer: the depth as floats or a D24S8 buffer's stencil as bytes. The pixels of `in` / `out` are
+// `pixel_stride` bytes each, the plane's texel at `plane_offset` (a packed plane has stride == texel size and offset 0; a DepthStencil image interleaves the
+// float depth and the stencil word). False: the device would not do the copy, or the staging buffer would not lock.
+bool DxgAccelerator::copy_depth_plane(dxgk::Handle image, uint32_t w, uint32_t h, bool to_image, uint32_t pixel_stride, uint32_t plane_offset, ConstByteView in, ByteView out,
+                                      dxgk::NarrowLayout layout) {
+  if (!w || !h || !limits_.depth_transfer || !(caps_.features2 & graphics::kFeature2DepthCopies)) return false;
+  const uint32_t texel = dxgk::narrow_pixel_bytes(layout);
+  if (!texel || plane_offset > pixel_stride || texel > pixel_stride - plane_offset) return false;
+  const uint64_t bytes = uint64_t{w} * h * texel;
+  const uint64_t pixels_bytes = uint64_t{w} * h * pixel_stride;
+  if (!bytes || bytes > dxgk::kMaxBufferBytes) return false;
+  if ((to_image && in.size() != pixels_bytes) || (!to_image && out.size() != pixels_bytes)) return false;
   if (!flush_stream()) return false;
   dxgk::AllocationDesc bd;
   bd.flags = dxgk::kAllocVertexBuffer;
   bd.size = bytes;
   const dxgk::Handle buf = create_allocation(bd);
-  if (!buf) return failed("no staging buffer for the stencil");
-  if (stream_owned_count_ >= 40) {
-    kernel_.destroy_allocation(active_.pid, buf);
-    return failed("too many stream allocations");
-  }
-  bool copy_ok = false;
+  if (!buf) return failed("no staging buffer for the depth");
+  const uint32_t row_bytes = w * texel;
   if (to_image) {
     dxgk::LockResult lr;
+    bool ok = false;
     if (kernel_.lock(active_.pid, buf, dxgk::kLockDiscard, 0, &lr) == dxgk::status::kSuccess) {
-      const uint64_t pitch = lr.pitch ? lr.pitch : bytes;
-      const bool fits = lr.data.size() >= pitch;
-      if (fits) {
-        const uint32_t w_bytes = w;
+      if (lr.data.size() >= bytes) {
         uint8_t* const base = lr.data.data();
-        for (uint32_t y = 0; y < h; ++y)
-          if (pitch >= w_bytes) memcpy(base + uint64_t{y} * pitch, in.data() + uint64_t{y} * w_bytes, w_bytes);
+        const uint8_t* const src = in.data();
+        for (uint32_t y = 0; y < h; ++y) {
+          uint8_t* const dst_row = base + uint64_t{y} * row_bytes;
+          const uint8_t* const src_row = src + uint64_t{y} * w * pixel_stride + plane_offset;
+          if (pixel_stride == texel) {
+            memcpy(dst_row, src_row, row_bytes);
+          } else {
+            for (uint32_t x = 0; x < w; ++x) memcpy(dst_row + uint64_t{x} * texel, src_row + uint64_t{x} * pixel_stride, texel);
+          }
+        }
+        ok = true;
       }
-      copy_ok = fits && kernel_.unlock(active_.pid, buf) == dxgk::status::kSuccess;
+      ok = kernel_.unlock(active_.pid, buf) == dxgk::status::kSuccess && ok;
+    }
+    if (!ok) {
+      kernel_.destroy_allocation(active_.pid, buf);
+      return false;
     }
   }
-  if (copy_ok || !to_image) {
-    if (ensure_stream_room(2, 64)) {
-      const uint32_t ii = stream_allocs_.add(image), bi = stream_allocs_.add(buf);
-      if (ii != 0xFFFFFFFFu && bi != 0xFFFFFFFFu) {
-        stream_.copy_buffer_image_narrow(to_image ? 0u : 1u, ii, 0, 0, 0, 0, w, h, bi, 0, w, dxgk::NarrowLayout::Stencil8);
-        stream_owned_[stream_owned_count_++] = buf;
-        if (stream_.ok() && flush_stream()) {
-          if (!to_image) {
-            dxgk::LockResult lr;
-            if (kernel_.lock(active_.pid, buf, dxgk::kLockReadOnly, 0, &lr) == dxgk::status::kSuccess) {
-              const uint64_t pitch = lr.pitch ? lr.pitch : bytes;
-              const bool fits = pitch >= w && lr.data.size() >= pitch * h;
-              if (fits) {
-                const uint8_t* const base = lr.data.data();
-                uint8_t* const dst = out.data();
-                for (uint32_t y = 0; y < h; ++y) memcpy(dst + uint64_t{y} * w, base + uint64_t{y} * pitch, w);
-              }
-              copy_ok = fits && kernel_.unlock(active_.pid, buf) == dxgk::status::kSuccess;
-            }
+  bool copied = false;
+  if (ensure_stream_room(2, 64)) {
+    const uint32_t ii = stream_allocs_.add(image), bi = stream_allocs_.add(buf);
+    if (ii != 0xFFFFFFFFu && bi != 0xFFFFFFFFu) {
+      stream_.copy_buffer_image_narrow(to_image ? 0u : 1u, ii, 0, 0, 0, 0, w, h, bi, 0, row_bytes, layout);
+      copied = stream_.ok() && flush_stream();
+      if (!stream_.ok()) flush_stream();
+    }
+  }
+  if (copied && !to_image) {
+    dxgk::LockResult lr;
+    if (kernel_.lock(active_.pid, buf, dxgk::kLockReadOnly, 0, &lr) == dxgk::status::kSuccess) {
+      if (lr.data.size() >= bytes) {
+        const uint8_t* const base = lr.data.data();
+        uint8_t* const dst = out.data();
+        for (uint32_t y = 0; y < h; ++y) {
+          const uint8_t* const src_row = base + uint64_t{y} * row_bytes;
+          uint8_t* const dst_row = dst + uint64_t{y} * w * pixel_stride + plane_offset;
+          if (pixel_stride == texel) {
+            memcpy(dst_row, src_row, row_bytes);
+          } else {
+            for (uint32_t x = 0; x < w; ++x) memcpy(dst_row + uint64_t{x} * pixel_stride, src_row + uint64_t{x} * texel, texel);
           }
-          return copy_ok;
         }
+        copied = true;
+      } else {
+        copied = false;
       }
+      copied = kernel_.unlock(active_.pid, buf) == dxgk::status::kSuccess && copied;
     }
   }
   kernel_.destroy_allocation(active_.pid, buf);
-  return false;
+  return copied;
 }
 
 bool DxgAccelerator::clear_stencil(uint32_t handle, int32_t value, uint8_t write_mask) {
@@ -2282,7 +2349,7 @@ bool DxgAccelerator::write_stencil(uint32_t handle, ConstByteView stencil) {
   Target* t = target_at(handle);
   if (!t || !owned(t->pid, t->device) || !t->depth || !limits_.stencil || t->depth_desc.format != dxgk::Format::D24S8) return false;
   if (stencil.size() != uint64_t{t->width} * t->height) return false;
-  return copy_stencil(t->depth, t->width, t->height, true, stencil, {});
+  return copy_depth_plane(t->depth, t->width, t->height, true, 1, 0, stencil, {}, dxgk::NarrowLayout::Stencil8);
 }
 
 bool DxgAccelerator::read_stencil(uint32_t handle, ByteView stencil) {
@@ -2291,7 +2358,7 @@ bool DxgAccelerator::read_stencil(uint32_t handle, ByteView stencil) {
   Target* t = target_at(handle);
   if (!t || !owned(t->pid, t->device) || !t->depth || !limits_.stencil || t->depth_desc.format != dxgk::Format::D24S8) return false;
   if (stencil.size() != uint64_t{t->width} * t->height) return false;
-  return copy_stencil(t->depth, t->width, t->height, false, {}, stencil);
+  return copy_depth_plane(t->depth, t->width, t->height, false, 1, 0, {}, stencil, dxgk::NarrowLayout::Stencil8);
 }
 
 bool DxgAccelerator::upload_color(dxgk::Handle alloc, uint32_t w, uint32_t h, ConstByteView rgba, bool discard) {

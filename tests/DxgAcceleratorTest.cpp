@@ -1862,6 +1862,164 @@ void test_multisample_depth_stencil() {
   CHECK(a.live == 0);
 }
 
+// Depth and stencil transfers (AccelLimits::depth_transfer, stencil): CopyBufferImage's depth layouts carry the device's target and depth images both ways, and
+// a device clear and draw leave the depth the CPU needs when a draw falls back to it.
+void test_depth_stencil_transfer() {
+  HostAllocator a;
+  {
+    FakeScreen screen(32, 32);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok() && acc.limits().depth_transfer && acc.limits().stencil);
+      if (!acc.ok()) return;    // Direct transfers: a target's depth and stencil, and Depth / DepthStencil images.
+      const uint32_t target = acc.create_target(4, 3);
+      CHECK(target != 0);
+      if (target) {
+        float depth[12];
+        for (uint32_t i = 0; i < 12; ++i) depth[i] = static_cast<float>(i + 1) / 13.0f;
+        float got[12] = {};
+        CHECK(acc.write_depth(target, ConstByteView(reinterpret_cast<const uint8_t*>(depth), sizeof depth)));
+        CHECK(acc.read_depth(target, ByteView(reinterpret_cast<uint8_t*>(got), sizeof got)));
+        for (uint32_t i = 0; i < 12; ++i) CHECK(got[i] == depth[i]);
+        uint8_t stencil[12] = {}, got_stencil[12] = {};
+        for (uint32_t i = 0; i < 12; ++i) stencil[i] = static_cast<uint8_t>(i * 19 + 3);
+        CHECK(acc.write_stencil(target, ConstByteView(stencil, sizeof stencil)));
+        CHECK(acc.read_stencil(target, ByteView(got_stencil, sizeof got_stencil)));
+        for (uint32_t i = 0; i < 12; ++i) CHECK(got_stencil[i] == stencil[i]);
+        // Device clears are read back too.
+        const float none[4] = {0, 0, 0, 0};
+        CHECK(acc.clear(target, false, none, true, 0.375f));
+        CHECK(acc.clear_stencil(target, 91, 255));
+        CHECK(acc.read_depth(target, ByteView(reinterpret_cast<uint8_t*>(got), sizeof got)));
+        CHECK(acc.read_stencil(target, ByteView(got_stencil, sizeof got_stencil)));
+        for (uint32_t i = 0; i < 12; ++i) CHECK(got[i] == 0.375f && got_stencil[i] == 91);
+        CHECK(!acc.write_depth(target, ConstByteView(reinterpret_cast<const uint8_t*>(depth), 8)));
+        CHECK(!acc.read_depth(target, ByteView(reinterpret_cast<uint8_t*>(got), 8)));
+        acc.destroy_target(target);
+      }
+      const uint32_t dimg = acc.create_image(4, 3, webgl::AccelFormat::Depth, 1);
+      CHECK(dimg != 0);
+      if (dimg) {
+        float depth[12];
+        for (uint32_t i = 0; i < 12; ++i) depth[i] = static_cast<float>(i + 1) / 13.0f;
+        float got[12] = {};
+        CHECK(acc.write_image(dimg, 0, ConstByteView(reinterpret_cast<const uint8_t*>(depth), sizeof depth)));
+        CHECK(acc.read_image(dimg, ByteView(reinterpret_cast<uint8_t*>(got), sizeof got)));
+        for (uint32_t i = 0; i < 12; ++i) CHECK(got[i] == depth[i]);
+        CHECK(!acc.write_image(dimg, 1, ConstByteView(reinterpret_cast<const uint8_t*>(depth), sizeof depth)));
+        acc.destroy_texture(dimg);
+      }
+      const uint32_t dsimg = acc.create_image(4, 3, webgl::AccelFormat::DepthStencil, 1);
+      CHECK(dsimg != 0);
+      if (dsimg) {
+        uint8_t pixels[12 * 8] = {}, got[12 * 8] = {};
+        float expect_depth[12] = {};
+        for (uint32_t i = 0; i < 12; ++i) {
+          expect_depth[i] = static_cast<float>(i + 1) / 13.0f;
+          memcpy(pixels + i * 8, &expect_depth[i], 4);
+          const uint32_t s = (i * 19 + 3) & 255;
+          memcpy(pixels + i * 8 + 4, &s, 4);
+        }
+        CHECK(acc.write_image(dsimg, 0, ConstByteView(pixels, sizeof pixels)));
+        CHECK(acc.read_image(dsimg, ByteView(got, sizeof got)));
+        for (uint32_t i = 0; i < 12; ++i) {
+          float d = 0;
+          uint32_t s = 0;
+          memcpy(&d, got + i * 8, 4);
+          memcpy(&s, got + i * 8 + 4, 4);
+          CHECK(d == expect_depth[i] && s == ((i * 19 + 3) & 255));
+          CHECK(got[i * 8 + 5] == 0 && got[i * 8 + 6] == 0 && got[i * 8 + 7] == 0);
+        }
+        acc.destroy_texture(dsimg);
+      }
+
+      // GL integration: a device clear and draw into a depth framebuffer, with CPU fallback draws before and after.
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, true, 32, 32, attrs);
+        CHECK(gl.valid());
+        if (!gl.valid()) return;
+        gl.desktop.active = true;
+        const char* vs = "#version 150\nin vec3 pos; void main(){ gl_Position = vec4(pos, 1.0); }\n";
+        const char* fs = "#version 150\nuniform vec4 color; out vec4 o;\nvoid main(){ o = color; }\n";
+        const uint32_t prog = make_program(gl, vs, fs);
+        CHECK(prog != 0);
+        gl.use_program(prog);
+        const int32_t pl = gl.get_attrib_location(prog, "pos");
+        CHECK(pl >= 0);
+        if (pl < 0) return;
+        const uint32_t vb = gl.create_buffer();
+        gl.bind_buffer(0x8892, vb);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 3, 0x1406, false, 12, 0, false);
+        const uint32_t tex = gl.create_texture();
+        gl.bind_texture(0x0DE1, tex);
+        gl.tex_storage(0x0DE1, 1, 0x8058, 32, 32, 1);   // RGBA8
+        const uint32_t rb = gl.create_renderbuffer();
+        gl.bind_renderbuffer(rb);
+        gl.renderbuffer_storage(0x81A5, 32, 32, 0);      // DEPTH_COMPONENT16 (no stencil image: the CPU draws it)
+        const uint32_t fbo = gl.create_framebuffer();
+        gl.bind_framebuffer(0x8D40, fbo);
+        gl.framebuffer_texture(0x8D40, 0x8CE0, 0x0DE1, tex, 0, 0);
+        gl.framebuffer_renderbuffer(0x8D40, 0x8D00, rb);
+        CHECK(gl.check_framebuffer_status(0x8D40) == 0x8CD5);
+        const auto set_color = [&](float r, float g, float b) {
+          const float color[4] = {r, g, b, 1.0f};
+          gl.uniform(gl.get_uniform_location(prog, "color"), 'f', 1, 4, 1, reinterpret_cast<const uint32_t*>(color));
+        };
+        const auto draw_z = [&](float z) {
+          struct V { float x, y, z; };
+          const V quad[6] = {{
+              -1, -1, z}, {1, -1, z}, {1, 1, z}, {-1, -1, z}, {1, 1, z}, {-1, 1, z}};
+          gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(quad), sizeof quad), 0, 0x88E4);
+          gl.draw_arrays(4, 0, 6, 1);
+        };
+        gl.viewport(0, 0, 32, 32);
+        gl.clear_color(0, 0, 0, 1);
+        gl.clear_depth(1.0f);
+        gl.clear(0x4000 | 0x100);
+        gl.enable(0x0B71, true);   // DEPTH_TEST
+        gl.depth_func(0x0203);     // LEQUAL
+        gl.depth_mask(true);
+        gl.enable(0x0B90, true);   // STENCIL_TEST (no stencil image: the left CPU draw runs on the CPU)
+        const uint64_t cpu0 = gl.hardware_stats().cpu_draws, gpu0 = gl.hardware_stats().gpu_draws;
+        // CPU: red on the left half at depth 0.5.
+        set_color(1, 0, 0);
+        gl.viewport(0, 0, 16, 32);
+        draw_z(0.0f);
+        gl.enable(0x0B90, false);
+        CHECK(gl.hardware_stats().cpu_draws == cpu0 + 1);
+        // Device: green everywhere at depth 0.75, behind the CPU's red on the left.
+        gl.viewport(0, 0, 32, 32);
+        set_color(0, 1, 0);
+        draw_z(0.5f);
+        CHECK(gl.hardware_stats().gpu_draws == gpu0 + 1);
+        // CPU again: blue at depth 0.875, behind both; the device's depth comes back first.
+        set_color(0, 0, 1);
+        gl.enable(0x0B90, true);
+        draw_z(0.75f);
+        gl.enable(0x0B90, false);
+        CHECK(gl.hardware_stats().cpu_draws == cpu0 + 2);
+        CHECK(gl.get_error() == 0);
+        CHECK(pixel(gl, 8, 16) == 0xFFFF0000u);
+        CHECK(pixel(gl, 24, 16) == 0xFF00FF00u);
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 // samplerBuffer draws and fragment gl_Layer / gl_ViewportIndex reads through DxgAccelerator and its adapter: the buffer becomes a typed buffer view on
 // the device (the software device checks the shader only wants texel buffers, not sampled textures), and the geometry stage's layer/viewport reach the
 // fragment shader. No draw may fall back to the CPU.
@@ -2215,6 +2373,7 @@ int main() {
   test_presentation();
   test_multisample_framebuffer();
   test_multisample_depth_stencil();
+  test_depth_stencil_transfer();
   test_buffer_textures_and_fragment_layer();
   test_vertex_ring();
   test_adapter_reporting();

@@ -242,7 +242,9 @@ Each phase is one change that builds, passes the existing GL tests, and leaves G
      are recorded and submitted there. The GL context is deleted before its transport context is destroyed, so its stream flushes first.
    - Default framebuffer images are named allocations of the surface's accelerator target (`IAccelerator::create_surface` / `swap_surface` / `destroy_surface`):
      `GlSurface::hw_target` creates the front/back colour, depth-stencil and accumulation allocations and `GlContext` draws into that target instead of one of
-     its own (`set_default_surface_target`).
+     its own (`set_default_surface_target`). `DxgAccelerator` enables `AccelLimits::depth_transfer` where the adapter has `kFeature2DepthCopies` and moves target
+     depth and stencil and Depth / DepthStencil image planes through Dxgkrnl's depth copy layouts, so CPU and device depth agree after device clears and draws.
+     `DxgAcceleratorTest::test_depth_stencil_transfer` covers the transfers and a GL clear-and-draw sequence with CPU fallback draws.
    - GL sync objects and queries use dxgk fences (`IAccelerator::create_fence` / `signal_fence` / `query_fence` / `wait_fence` / `wait_fence_gpu`): the end of a
      query signals its fence on the context, and `glFenceSync` signals one after the recorded stream. A fence that cannot be made falls back to the previous
      always-signalled behavior.

@@ -337,9 +337,11 @@ accumulation images are named allocations of the surface's accelerator target (`
   version; a copy that is behind is written up before a draw uses it) or *ahead*: the device drew into it since, and whatever on the CPU reads or writes the
   pixels brings them back first (`hw_sync_image`; `resolve_target` for reads, blits and CPU draws into the framebuffer, `bound_texture_for` /
   `texture_for_target` for glTexSubImage, glGenerateMipmap, glGetTexImage and the like, every draw the device refuses for all the share group's images:
-  `hw_sync_images`). A whole clear of a framebuffer object is the device's (`hw_fbo_clear`; its stencil plane, which the device never uses, is cleared on the
-  CPU). Depth cannot be read back from the device: after a device clear only, the CPU repeats the clear; after device draws, the CPU goes on with its older depth
-  and the device keeps its own until the CPU writes the image ("depth the device drew that the CPU then needed" in the statistics). Devices with sampled depth sample depth images
+  `hw_sync_images`). A whole clear of a framebuffer object is the device's (`hw_fbo_clear`; a stencil plane the device has not is cleared on the CPU). With
+  `AccelLimits::depth_transfer` the device's depth is written up with the colour and read back before a CPU draw needs it; `DxgAccelerator` sets it when the adapter
+  has `kFeature2DepthCopies` and moves target depth and depth-image planes through Dxgkrnl's depth copy layouts (`write_depth` / `read_depth`, `write_image` /
+  `read_image`). Without depth transfer the device keeps its depth after draws: after a device clear only, the CPU repeats the clear; after device draws, the CPU
+  goes on with its older depth until the CPU writes the image ("depth the device drew that the CPU then needed" in the statistics). Devices with sampled depth sample depth images
   (`DeviceLimits::sampled_depth`: a depth texture a draw rendered is the shadow or depth map the next draw reads). Multisampled framebuffer objects are
   images of four samples a pixel kept as supersampled images (`Image::ss == 2`, `Image::samples == 4`); the CPU rasterizes them at double size and averages
   the samples. With `AccelLimits::multisample` the device allocates real multisampled images (`create_image_samples`, `AccelState::multisample`,
