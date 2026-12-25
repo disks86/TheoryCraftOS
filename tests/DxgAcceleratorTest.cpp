@@ -2060,6 +2060,8 @@ void test_layered_depth_arrays() {
         att.depth = dimg;
         att.depth_layer = 1;
         CHECK(acc.clear_images(att, false, nullptr, true, 0.25f));
+        att.depth_layer = 0;
+        CHECK(acc.clear_images(att, false, nullptr, true, 0.75f));
         att.depth_layer = 3;
         CHECK(!acc.clear_images(att, false, nullptr, true, 0.25f));
         att.depth = 0;
@@ -2068,7 +2070,7 @@ void test_layered_depth_arrays() {
         for (uint32_t l = 0; l < 3; ++l) {
           CHECK(acc.read_image_layer(dimg, l, ByteView(reinterpret_cast<uint8_t*>(got), sizeof got)));
           for (uint32_t i = 0; i < 12; ++i) {
-            const float want = l == 1 ? 0.25f : static_cast<float>(l * 3 + i + 1) / 20.0f;
+            const float want = l == 0 ? 0.75f : l == 1 ? 0.25f : static_cast<float>(l * 3 + i + 1) / 20.0f;
             CHECK(got[i] == want);
           }
         }
@@ -2106,7 +2108,6 @@ void test_layered_depth_arrays() {
           gl.use_program(depth_prog);
           upload_quad(z);
           const float color[4] = {r, g, b, 1.0f};
-          gl.use_program(depth_prog);
           gl.uniform(gl.get_uniform_location(depth_prog, "color"), 'f', 1, 4, 1, reinterpret_cast<const uint32_t*>(color));
           gl.draw_arrays(4, 0, 6, 1);
         };
@@ -2176,6 +2177,44 @@ void test_layered_depth_arrays() {
           CHECK(gl.get_error() == 0);
           CHECK(gl.hardware_stats().gpu_draws >= gpu0 + 2);
           CHECK(px[0] > 240 && px[1] < 16 && px[2] > 120 && px[2] < 136);
+        }
+
+        // Layer 0 of the array: clear it, then draw into it on the device. The clear (0.75) lets the draw (0.5) pass depth test;
+        // a shadow sampler then compares layer 0 against 0.4 (passes) and 0.6 (fails), and layer 1 against 0.6 (fails).
+        gl.bind_framebuffer(0x8D40, fbo);
+        gl.framebuffer_texture(0x8D40, 0x8D00, 0, maps, 0, 0);      // (layer 0)
+        CHECK(gl.check_framebuffer_status(0x8D40) == 0x8CD5);
+        gl.viewport(0, 0, 16, 16);
+        gl.enable(0x0B71, true);
+        gl.depth_func(0x0203);
+        gl.depth_mask(true);
+        const uint64_t clears0 = gl.hardware_stats().gpu_clears, gpu1 = gl.hardware_stats().gpu_draws, cpu1 = gl.hardware_stats().cpu_draws;
+        gl.clear_depth(0.75f);
+        gl.clear(0x100);
+        CHECK(gl.hardware_stats().gpu_clears == clears0 + 1);
+        draw_z(0.0f, 0, 1, 0);      // (depth 0.5 in layer 0 on the device)
+        CHECK(gl.hardware_stats().gpu_draws == gpu1 + 1);
+        CHECK(gl.hardware_stats().cpu_draws == cpu1);
+        gl.bind_framebuffer(0x8D40, 0);
+        gl.enable(0x0B71, false);
+        const char* layer0_fs = "#version 300 es\nprecision highp float; in vec2 uv; uniform highp sampler2DArrayShadow d; out vec4 o;\n"
+                                "void main(){ o = vec4(texture(d, vec4(uv, 0.0, 0.4)), texture(d, vec4(uv, 1.0, 0.6)), texture(d, vec4(uv, 0.0, 0.6)), 1.0); }\n";
+        const uint32_t layer0_prog = make_program(gl, sample_vs, layer0_fs);
+        CHECK(layer0_prog != 0);
+        gl.use_program(layer0_prog);
+        const int32_t l0p = gl.get_attrib_location(layer0_prog, "pos");
+        CHECK(l0p >= 0);
+        if (l0p >= 0) {
+          gl.enable_vertex_attrib(static_cast<uint32_t>(l0p), true);
+          gl.vertex_attrib_pointer(static_cast<uint32_t>(l0p), 3, 0x1406, false, 12, 0, false);
+          const uint32_t unit = 2;
+          gl.uniform(gl.get_uniform_location(layer0_prog, "d"), 'i', 1, 1, 1, &unit);
+          upload_quad(0.0f);
+          gl.draw_arrays(4, 0, 6, 1);
+          gl.read_pixels(8, 8, 1, 1, 0x1908, 0x1401, ByteView(px, 4));
+          CHECK(gl.get_error() == 0);
+          CHECK(gl.hardware_stats().gpu_draws == gpu1 + 2);
+          CHECK(px[0] > 240 && px[1] < 16 && px[2] < 16);
         }
       }
       webgl::set_accelerator(nullptr);
