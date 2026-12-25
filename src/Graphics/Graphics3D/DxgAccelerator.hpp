@@ -172,6 +172,15 @@ class DxgAccelerator final : public webgl::IAccelerator {
     bool open = false, in_stream = false, started = false;
     bool time = false, elapsed = false;      // (a timestamp query: one marker at end, or at begin and end)
   };
+  // A reusable vertex buffer for one binding: draws that send their vertices (client-memory arrays, quads and polygons laid out on the CPU) write
+  // them into it at `head`, then bind it at that byte offset. When the next slice does not fit, the recorded stream is flushed and the ring starts
+  // again at 0; a slice larger than the ring replaces it with a larger allocation. Writes go through Kernel::write_buffers, so a wrap is queued
+  // behind the streams that already read the ring.
+  struct VertexRing {
+    Binding binding;
+    dxgk::Handle alloc = 0;
+    uint64_t capacity = 0, head = 0;
+  };
   struct AllocList {
     dxgk::Handle handles[40] = {};
     uint32_t count = 0;
@@ -223,6 +232,9 @@ class DxgAccelerator final : public webgl::IAccelerator {
   bool resolve_image(uint32_t destination, uint32_t source, uint32_t source_layer);
   bool flush_stream();
   bool ensure_stream_room(uint32_t allocations, uint64_t bytes);
+  VertexRing* vertex_ring_for(const Binding& b);
+  bool stage_vertices(ConstByteView vertices, dxgk::Handle* alloc, uint32_t* offset);
+  void destroy_vertex_rings(dxgk::ProcessId pid, dxgk::Handle device = 0);
   void reset_stream_predicate() { stream_predicate_ = 0; stream_predicate_inverted_ = false; stream_predicate_written_ = false; }
   bool present_surface_locked(uint32_t surface, uint64_t window, dxgk::ProcessId* out_pid, dxgk::Handle* out_source, dxgk::Handle* out_fence);
   void signal_target_fence(Target& t);
@@ -273,8 +285,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
   List<UniquePointer<Buffer>> buffers_;
   List<UniquePointer<Fence>> fences_;
   List<UniquePointer<Query>> queries_;
-  dxgk::Handle vertex_handle_ = 0;
-  uint64_t vertex_capacity_ = 0;
+  List<VertexRing> vertex_rings_;
   dxgk::CommandWriter stream_;
   uint32_t operation_predicate_ = 0;   // (the query whose result predicates the operation being recorded)
   bool operation_predicate_inverted_ = false;

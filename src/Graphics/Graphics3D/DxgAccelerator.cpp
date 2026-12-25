@@ -316,7 +316,7 @@ class DxgAccelerator::Bound final : public webgl::IAccelerator {
 
 DxgAccelerator::DxgAccelerator(dxgk::Kernel& kernel, uint32_t adapter_index, allocators::IAllocator& allocator)
     : kernel_(kernel), allocator_(allocator), bound_(allocator), fallbacks_(allocator), programs_(allocator), targets_(allocator), textures_(allocator), blanks_(allocator),
-      buffers_(allocator), fences_(allocator), queries_(allocator), stream_(allocator) {
+      buffers_(allocator), fences_(allocator), queries_(allocator), vertex_rings_(allocator), stream_(allocator) {
   if (kernel_.open_webgl_client(&pid_) != dxgk::status::kSuccess) {
     pid_ = 0;
     return;
@@ -351,6 +351,9 @@ DxgAccelerator::DxgAccelerator(dxgk::Kernel& kernel, uint32_t adapter_index, all
 DxgAccelerator::~DxgAccelerator() {
   if (pid_) {
     flush_stream();
+    for (const VertexRing& r : vertex_rings_)
+      if (r.alloc) kernel_.destroy_allocation(r.binding.pid, r.alloc);
+    vertex_rings_.clear();
     kernel_.close_process(pid_);
   }
 }
@@ -635,12 +638,13 @@ bool DxgAccelerator::migrate_binding(const Binding& old, const Binding& now, con
     f->pid = active_.pid;
     f->device = active_.device;
   }
-  // blanks belong to the old device
+  // blanks and vertex rings belong to the old device
   for (uint64_t i = blanks_.count(); i-- > 0;)
     if (blanks_[i].pid == old.pid && blanks_[i].device == old.device) {
       if (blanks_[i].alloc) kernel_.destroy_allocation(old.pid, blanks_[i].alloc);
       blanks_.remove_at(i);
     }
+  destroy_vertex_rings(old.pid, old.device);
   (void)cpu_caps;
   return true;
 }
@@ -663,6 +667,7 @@ void DxgAccelerator::release_process(uint64_t pid) {
   if (!pid || pid == pid_) return;
   // (the transport's process already owns this dxgk process id; closing it here closes the devices and contexts made for it, as the design says; doing it
   // twice is harmless, and queued work's allocations stay alive through the kernel's own references until it has run)
+  destroy_vertex_rings(static_cast<dxgk::ProcessId>(pid));
   kernel_.close_process(static_cast<dxgk::ProcessId>(pid));
   for (uint64_t i = bound_.count(); i-- > 0;)
     if (bound_[i] && bound_[i]->binding_.pid == pid) bound_.remove_at(i);
@@ -992,6 +997,82 @@ dxgk::Handle DxgAccelerator::create_allocation(const dxgk::AllocationDesc& desc)
   dxgk::Handle h = 0;
   if (kernel_.create_allocation(active_.pid, active_.device, desc, &h) != dxgk::status::kSuccess) return 0;
   return h;
+}
+
+DxgAccelerator::VertexRing* DxgAccelerator::vertex_ring_for(const Binding& b) {
+  for (VertexRing& r : vertex_rings_)
+    if (r.binding.pid == b.pid && r.binding.device == b.device && r.binding.context == b.context) return &r;
+  return nullptr;
+}
+
+void DxgAccelerator::destroy_vertex_rings(dxgk::ProcessId pid, dxgk::Handle device) {
+  for (uint64_t i = vertex_rings_.count(); i-- > 0;) {
+    VertexRing& r = vertex_rings_[i];
+    if (r.binding.pid != pid || (device && r.binding.device != device)) continue;
+    if (r.alloc) kernel_.destroy_allocation(r.binding.pid, r.alloc);
+    vertex_rings_.remove_at(i);
+  }
+}
+
+// Places a draw's CPU-laid-out vertices into its binding's reusable vertex ring. The caller records the returned allocation and byte offset in
+// the stream; the ring keeps the bytes until they are no longer read. A wrap flushes the stream that still names the earlier slices, and a slice
+// larger than the ring gets a larger ring (the old one is freed after the stream that names it has been handed to the kernel).
+bool DxgAccelerator::stage_vertices(ConstByteView vertices, dxgk::Handle* alloc, uint32_t* offset) {
+  if (!vertices.size() || vertices.size() > dxgk::kMaxBufferBytes) return failed("too many vertices for a vertex buffer");
+  const uint64_t aligned = (vertices.size() + 15) & ~uint64_t{15};
+  VertexRing* ring = vertex_ring_for(active_);
+  if (!ring || aligned > ring->capacity) {
+    if (ring) {
+      if (!flush_stream()) return false;
+      dxgk::Handle old = ring->alloc;
+      const dxgk::ProcessId old_pid = ring->binding.pid;
+      uint64_t cap = 1u << 20;
+      while (cap < aligned) cap <<= 1;
+      dxgk::AllocationDesc d;
+      d.flags = dxgk::kAllocVertexBuffer;
+      d.size = cap;
+      const dxgk::Handle made = create_allocation(d);
+      if (!made) return failed("the device refused a vertex buffer");
+      ring->alloc = made;
+      ring->capacity = cap;
+      ring->head = 0;
+      ring->binding = active_;
+      kernel_.destroy_allocation(old_pid, old);
+    } else {
+      uint64_t cap = 1u << 20;
+      while (cap < aligned) cap <<= 1;
+      dxgk::AllocationDesc d;
+      d.flags = dxgk::kAllocVertexBuffer;
+      d.size = cap;
+      const dxgk::Handle made = create_allocation(d);
+      if (!made) return failed("the device refused a vertex buffer");
+      VertexRing added;
+      added.binding = active_;
+      added.alloc = made;
+      added.capacity = cap;
+      added.head = 0;
+      if (!vertex_rings_.push_back(added)) {
+        kernel_.destroy_allocation(active_.pid, made);
+        return failed("out of memory for the vertex ring");
+      }
+      ring = &vertex_rings_[vertex_rings_.count() - 1];
+    }
+  } else if (ring->head > ring->capacity - aligned) {
+    if (!flush_stream()) return false;
+    ring->head = 0;
+  }
+  const uint64_t at = ring->head;
+  if (at > 0xFFFFFFFFull || aligned > 0xFFFFFFFFull - at) return failed("a vertex buffer offset the device cannot take");
+  dxgk::Kernel::BufferWrite write;
+  write.allocation = ring->alloc;
+  write.offset = at;
+  write.bytes = vertices;
+  if (kernel_.write_buffers(ring->binding.pid, ArrayView<const dxgk::Kernel::BufferWrite>(&write, 1)) != dxgk::status::kSuccess)
+    return failed("a vertex buffer the device would not take");
+  ring->head = at + aligned;
+  *alloc = ring->alloc;
+  *offset = static_cast<uint32_t>(at);
+  return true;
 }
 
 uint32_t DxgAccelerator::add_texture(UniquePointer<Texture>&& t) {
@@ -2615,8 +2696,14 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
     if (instance_bytes > vertices.size()) return failed("instances past the vertices");
     per_vertex_bytes = vertices.size() - instance_bytes;
   }
-  const uint32_t need_allocs = (state.use_streams ? state.streams.buffer_count + (stream_ib != 0xFFFFFFFFu ? 1 : 0) : 1) + p->textures + 8 + webgl::kAccelMaxStreamOutputBuffers;
-  if (!ensure_stream_room(need_allocs, vertices.size() + constants.size() + 512 + 64 * webgl::kAccelMaxStreamOutputBuffers)) return false;
+  dxgk::Handle vertex_alloc = 0;
+  uint32_t vertex_ring_offset = 0;
+  if (!state.use_streams && vertices.size()) {
+    if (!stage_vertices(vertices, &vertex_alloc, &vertex_ring_offset)) return false;
+  }
+  const uint32_t need_allocs = (state.use_streams ? state.streams.buffer_count + (stream_ib != 0xFFFFFFFFu ? 1 : 0) : (vertex_alloc ? 1u : 0u)) + p->textures + 8 +
+                                 webgl::kAccelMaxStreamOutputBuffers;
+  if (!ensure_stream_room(need_allocs, constants.size() + 512 + 64 * webgl::kAccelMaxStreamOutputBuffers)) return false;
   if (!apply_predicate()) return false;
   const uint32_t ci = stream_allocs_.add(color0);
   if (ci == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
@@ -2647,26 +2734,8 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
       ibi = stream_allocs_.add(stream_ib);
       if (ibi == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
     }
-  } else if (vertices.size()) {
-    uint64_t want = 1024 * 1024;
-    while (want < vertices.size()) want *= 2;
-    dxgk::AllocationDesc vd;
-    vd.flags = dxgk::kAllocVertexBuffer;
-    vd.size = want;
-    dxgk::Handle vh = create_allocation(vd);
-    if (!vh) return failed("the device refused a vertex buffer");
-    if (stream_owned_count_ >= 40) {
-      kernel_.destroy_allocation(active_.pid, vh);
-      return failed("out of memory for the allocation list");
-    }
-    stream_owned_[stream_owned_count_++] = vh;
-    dxgk::LockResult lr;
-    if (kernel_.lock(active_.pid, vh, dxgk::kLockDiscard, 0, &lr) != dxgk::status::kSuccess) return failed("a vertex buffer the device would not lock");
-    bool copied = lr.data.size() >= vertices.size();
-    if (copied) lr.data.first(vertices.size()).copy_from(vertices);
-    const bool unlocked = kernel_.unlock(active_.pid, vh) == dxgk::status::kSuccess;
-    if (!copied || !unlocked) return failed("a vertex buffer the device would not take");
-    vbi[0] = stream_allocs_.add(vh);
+  } else if (vertex_alloc) {
+    vbi[0] = stream_allocs_.add(vertex_alloc);
     if (vbi[0] == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   }
   dxgk::CommandWriter& w = stream_;
@@ -2687,9 +2756,13 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
       w.bind_vertex_buffer_slot(static_cast<uint8_t>(i), vbi[i], static_cast<uint32_t>(state.streams.offset[i]));
     if (ibi != 0xFFFFFFFFu)
       w.bind_index_buffer(ibi, state.streams.index_32 ? graphics::IndexType::Uint32 : graphics::IndexType::Uint16, static_cast<uint32_t>(state.streams.index_offset));
-  } else if (vertices.size()) {
-    w.bind_vertex_buffer(vbi[0], 0);
-    if (state.instanced) w.bind_vertex_buffer_slot(1, vbi[0], static_cast<uint32_t>(per_vertex_bytes));
+  } else if (vertex_alloc) {
+    w.bind_vertex_buffer(vbi[0], vertex_ring_offset);
+    if (state.instanced) {
+      const uint64_t slot1 = uint64_t{vertex_ring_offset} + per_vertex_bytes;
+      if (slot1 > 0xFFFFFFFFull) return failed("a vertex buffer offset the device cannot take");
+      w.bind_vertex_buffer_slot(1, vbi[0], static_cast<uint32_t>(slot1));
+    }
   }
   if (constants.size()) w.push_constants(constants);
   for (uint32_t i = 0; i < p->textures; ++i) {

@@ -1820,6 +1820,89 @@ void test_buffer_textures_and_fragment_layer() {
   CHECK(a.live == 0);
 }
 
+// Client-memory/CPU-laid-out draws (non-stream vertex data) use one reusable vertex ring per binding: many draws share the allocation and byte
+// offsets, a wrap flushes the stream that still reads it, and a draw larger than the ring replaces it with a larger allocation.
+void test_vertex_ring() {
+  HostAllocator a;
+  {
+    FakeScreen screen(64, 64);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok());
+      if (!acc.ok()) return;
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, true, 64, 64, attrs);
+        gl.desktop.active = true;
+        const char* vs = "#version 150\nin vec2 pos; in vec4 col; out vec4 vcol;\nvoid main(){ vcol = col; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+        const char* fs = "#version 150\nin vec4 vcol; out vec4 o;\nvoid main(){ o = vcol; }\n";
+        const uint32_t prog = make_program(gl, vs, fs);
+        gl.use_program(prog);
+        const int32_t pl = gl.get_attrib_location(prog, "pos"), cl = gl.get_attrib_location(prog, "col");
+        CHECK(pl >= 0 && cl >= 0);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(cl), true);
+        struct Vertex {
+          float pos[2];
+          float col[4];
+        };
+        const uint32_t vb = gl.create_buffer();
+        gl.bind_buffer(0x8892, vb);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, sizeof(Vertex), 0, false);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(cl), 4, 0x1406, false, sizeof(Vertex), 8, false);
+        // A non-zero base instance keeps this draw out of the resident-stream path, as client arrays, quads and polygons are: the vertices are
+        // laid out on the CPU and sent to DxgAccelerator, which puts them in its vertex ring.
+        gl.desktop.base_instance = 1;
+        const uint32_t per_draw = 2048;
+        std::vector<Vertex> data(per_draw);
+        gl.clear_color(0, 0, 0, 1);
+        gl.clear(0x4000);
+        const uint32_t bands = 20;
+        const auto offscreen = [&](Vertex& v) { v = Vertex{{2.0f, 2.0f}, {0, 0, 0, 1}}; };
+        for (uint32_t i = 0; i < bands; ++i) {
+          for (Vertex& v : data) offscreen(v);
+          const float y0 = -1.0f + 2.0f * i / bands, y1 = -1.0f + 2.0f * (i + 1) / bands;
+          const float r = (i * 12) / 255.0f, g = (255 - i * 12) / 255.0f, b = 100.0f / 255.0f;
+          const float corners[6][2] = {{-1, y0}, {1, y0}, {1, y1}, {-1, y0}, {1, y1}, {-1, y1}};
+          for (uint32_t k = 0; k < 6; ++k) data[k] = Vertex{{corners[k][0], corners[k][1]}, {r, g, b, 1.0f}};
+          gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(Vertex)), 0, 0x88E4);
+          gl.draw_arrays(4, 0, static_cast<int32_t>(per_draw), 1);
+        }
+        // The bands total more than the initial 1 MiB ring, so the ring wrapped and flushed the stream in between.
+        CHECK(gl.hardware_stats().cpu_draws == 0);
+        for (uint32_t i = 0; i < bands; ++i) {
+          const uint32_t r = i * 12, g = 255 - i * 12, b = 100;
+          const uint32_t expect = 0xFF000000u | (r << 16) | (g << 8) | b;
+          const int y = static_cast<int>((static_cast<double>(i) + 0.5) * 64.0 / bands);
+          CHECK(pixel(gl, 32, y) == expect);
+        }
+        // A single draw larger than 512 KiB is accepted and replaces the ring with a larger allocation.
+        const uint32_t huge = 33000;
+        data.assign(huge, Vertex{{2.0f, 2.0f}, {0, 0, 0, 1}});
+        const float corners[6][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}};
+        for (uint32_t k = 0; k < 6; ++k) data[k] = Vertex{{corners[k][0], corners[k][1]}, {1.0f, 1.0f, 1.0f, 1.0f}};
+        gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(Vertex)), 0, 0x88E4);
+        gl.draw_arrays(4, 0, static_cast<int32_t>(huge), 1);
+        CHECK(pixel(gl, 32, 32) == 0xFFFFFFFFu);
+        CHECK(gl.hardware_stats().cpu_draws == 0);
+        CHECK(gl.get_error() == 0);
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 // Section 7 of docs/OpenGLOnDxgkrnl.md: DxgAccelerator's AdapterCaps and DeviceFeature bits reach GL's report, so the version and limits follow the
 // adapter (the software device here, with a front that drops features like a weaker GPU).
 void test_adapter_reporting() {
@@ -1978,6 +2061,7 @@ int main() {
   test_presentation();
   test_multisample_framebuffer();
   test_buffer_textures_and_fragment_layer();
+  test_vertex_ring();
   test_adapter_reporting();
   test_bound_contexts_multithreaded();
   if (g_failed) {

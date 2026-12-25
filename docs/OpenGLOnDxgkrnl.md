@@ -156,7 +156,7 @@ Not every GL draw maps directly onto a Dxgkrnl stream:
 
 | GL draw input | How it is handled |
 |---|---|
-| Client-memory arrays and indices (no buffer bound) | Copied into a per-context ring allocation when the draw is recorded. GL's semantics already let the library copy at the call. |
+| Client-memory arrays and indices (no buffer bound) | Copied into the per-binding ring allocation when the draw is recorded (`DxgAccelerator`'s vertex ring). GL's semantics already let the library copy at the call. |
 | `glBegin`/`glEnd`, display lists | Already become client arrays in `GlApiImmediate`; same path. Compiled display lists keep their vertices in an allocation. |
 | Quads, quad strips, polygons | Triangulated into the ring (as `GlApiDraw` does today), or an index buffer made once per count. |
 | Formats the adapter's vertex fetch lacks (doubles, BGRA colours) | Converted into the ring. |
@@ -248,7 +248,9 @@ Each phase is one change that builds, passes the existing GL tests, and leaves G
      always-signalled behavior.
    - Deleted object handles are released through dxgk; queued submissions hold their allocations, so the queued work still finishes. `process_exited` calls
      `IAccelerator::release_process`, which closes the process's dxgk devices and contexts.
-   - Remaining for later phases: share-group default-framebuffer images as exports/present pictures, client-array ring allocation, and removing all CPU
+   - CPU-laid-out vertex data (client-memory arrays, quads and polygons) is written into a reusable vertex ring allocation per binding: a wrap
+     flushes the stream that reads it, and a larger draw replaces it with a larger ring.
+   - Remaining for later phases: share-group default-framebuffer images as exports/present pictures, and removing all CPU
      fallback paths (image copies and texture hashing for layouts the accelerator refuses remain until phase 7).
 6. **Presentation** (section 6): the window-picture present on Windows, dmabuf export on Linux.
    - `IAccelerator` gains `surface_buffers` (front/back colour allocation handles, size, format and swap fence), `present_surface` and `read_front`; the old
