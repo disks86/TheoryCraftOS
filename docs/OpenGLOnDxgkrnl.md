@@ -245,6 +245,10 @@ Each phase is one change that builds, passes the existing GL tests, and leaves G
      its own (`set_default_surface_target`). `DxgAccelerator` enables `AccelLimits::depth_transfer` where the adapter has `kFeature2DepthCopies` and moves target
      depth and stencil and Depth / DepthStencil image planes through Dxgkrnl's depth copy layouts, so CPU and device depth agree after device clears and draws.
      `DxgAcceleratorTest::test_depth_stencil_transfer` covers the transfers and a GL clear-and-draw sequence with CPU fallback draws.
+     Where the adapter also has `kFeatureTextureKinds`, `kFeature2DepthTextures` and `kFeature2LayeredTargets`, `DxgAccelerator` enables `AccelLimits::layered_depth`: Depth arrays are
+     one allocation (`create_image_layers`, `write_image_layer` / `read_image_layer` through the depth copy layouts), a pass draws or clears one layer with `begin_pass_layers`
+     (`AccelAttachments::depth_layer`), and a shadow sampler reads all layers in place. `DxgAcceleratorTest::test_layered_depth_arrays` covers layer transfers, a per-layer clear,
+     a device draw into one layer and a shadow sampler over both layers.
    - GL sync objects and queries use dxgk fences (`IAccelerator::create_fence` / `signal_fence` / `query_fence` / `wait_fence` / `wait_fence_gpu`): the end of a
      query signals its fence on the context, and `glFenceSync` signals one after the recorded stream. A fence that cannot be made falls back to the previous
      always-signalled behavior.

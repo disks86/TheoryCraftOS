@@ -2020,6 +2020,170 @@ void test_depth_stencil_transfer() {
   CHECK(a.live == 0);
 }
 
+// Layered depth arrays (AccelLimits::layered_depth): a layer of a depth array is written/read, cleared and drawn on the device, and sampled as a 2D array
+// shadow map. A device draw into one layer leaves the other layer as the CPU has it.
+void test_layered_depth_arrays() {
+  HostAllocator a;
+  {
+    FakeScreen screen(16, 16);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok() && acc.limits().layered_depth);
+      if (!acc.ok()) return;
+      // Direct layer transfers and a per-layer clear.
+      const uint32_t dimg = acc.create_image_layers(4, 3, 3, webgl::AccelFormat::Depth);
+      CHECK(dimg != 0);
+      CHECK(acc.create_image_layers(4, 3, 3, webgl::AccelFormat::DepthStencil) == 0);
+      CHECK(acc.create_image_layers(0, 3, 1, webgl::AccelFormat::Depth) == 0);
+      if (dimg) {
+        float layer[12] = {}, got[12] = {};
+        for (uint32_t l = 0; l < 3; ++l) {
+          for (uint32_t i = 0; i < 12; ++i) layer[i] = static_cast<float>(l * 3 + i + 1) / 20.0f;
+          CHECK(acc.write_image_layer(dimg, l, ConstByteView(reinterpret_cast<const uint8_t*>(layer), sizeof layer)));
+        }
+        CHECK(!acc.write_image_layer(dimg, 3, ConstByteView(reinterpret_cast<const uint8_t*>(layer), sizeof layer)));
+        CHECK(!acc.write_image_layer(dimg, 0, ConstByteView(reinterpret_cast<const uint8_t*>(layer), 8)));
+        for (uint32_t l = 0; l < 3; ++l) {
+          CHECK(acc.read_image_layer(dimg, l, ByteView(reinterpret_cast<uint8_t*>(got), sizeof got)));
+          for (uint32_t i = 0; i < 12; ++i) CHECK(got[i] == static_cast<float>(l * 3 + i + 1) / 20.0f);
+        }
+        CHECK(!acc.read_image_layer(dimg, 3, ByteView(reinterpret_cast<uint8_t*>(got), sizeof got)));
+        webgl::AccelAttachments att;
+        att.depth = dimg;
+        att.depth_layer = 1;
+        CHECK(acc.clear_images(att, false, nullptr, true, 0.25f));
+        att.depth_layer = 3;
+        CHECK(!acc.clear_images(att, false, nullptr, true, 0.25f));
+        att.depth = 0;
+        att.depth_layer = 1;
+        CHECK(!acc.clear_images(att, false, nullptr, true, 0.25f));
+        for (uint32_t l = 0; l < 3; ++l) {
+          CHECK(acc.read_image_layer(dimg, l, ByteView(reinterpret_cast<uint8_t*>(got), sizeof got)));
+          for (uint32_t i = 0; i < 12; ++i) {
+            const float want = l == 1 ? 0.25f : static_cast<float>(l * 3 + i + 1) / 20.0f;
+            CHECK(got[i] == want);
+          }
+        }
+        acc.destroy_texture(dimg);
+      }
+
+      // GL: draw into layer 1 of a depth array, compare both layers by a shadow sampler on the device, and keep the layer drawn on the device
+      // when a later draw falls back to the CPU.
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, true, 16, 16, attrs);
+        CHECK(gl.valid());
+        if (!gl.valid()) return;
+        const char* depth_vs = "#version 300 es\nin vec3 pos; void main(){ gl_Position = vec4(pos, 1.0); }\n";
+        const char* depth_fs = "#version 300 es\nprecision highp float; uniform vec4 color; out vec4 o;\nvoid main(){ o = color; }\n";
+        const uint32_t depth_prog = make_program(gl, depth_vs, depth_fs);
+        CHECK(depth_prog != 0);
+        gl.use_program(depth_prog);
+        const int32_t pl = gl.get_attrib_location(depth_prog, "pos");
+        CHECK(pl >= 0);
+        if (pl < 0) return;
+        const uint32_t vb = gl.create_buffer();
+        gl.bind_buffer(0x8892, vb);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 3, 0x1406, false, 12, 0, false);
+        const auto upload_quad = [&](float z) {
+          struct V { float x, y, z; };
+          const V quad[6] = {{
+              -1, -1, z}, {1, -1, z}, {1, 1, z}, {-1, -1, z}, {1, 1, z}, {-1, 1, z}};
+          gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(quad), sizeof quad), 0, 0x88E4);
+        };
+        const auto draw_z = [&](float z, float r, float g, float b) {
+          gl.use_program(depth_prog);
+          upload_quad(z);
+          const float color[4] = {r, g, b, 1.0f};
+          gl.use_program(depth_prog);
+          gl.uniform(gl.get_uniform_location(depth_prog, "color"), 'f', 1, 4, 1, reinterpret_cast<const uint32_t*>(color));
+          gl.draw_arrays(4, 0, 6, 1);
+        };
+        const uint32_t color_tex = gl.create_texture();
+        gl.bind_texture(0x0DE1, color_tex);
+        gl.tex_storage(0x0DE1, 1, 0x8058, 16, 16, 1);
+        const uint32_t maps = gl.create_texture();
+        gl.active_texture(0x84C2);
+        gl.bind_texture(0x8C1A, maps);
+        ByteBuffer depths(gl.allocator());
+        for (uint32_t layer = 0; layer < 2; ++layer)
+          for (uint32_t i = 0; i < 16 * 16; ++i) {
+            const float d = layer == 0 ? 0.25f : 1.0f;
+            depths.put32(__builtin_bit_cast(uint32_t, d));
+          }
+        gl.tex_image(0x8C1A, 0, 0x8CAC, 16, 16, 2, 0, 0x1902, 0x1406, depths.view(), true, true);
+        gl.tex_parameter(0x8C1A, 0x2801, 0x2601);
+        gl.tex_parameter(0x8C1A, 0x2800, 0x2601);
+        gl.tex_parameter(0x8C1A, 0x2802, 0x812F);
+        gl.tex_parameter(0x8C1A, 0x2803, 0x812F);
+        gl.tex_parameter(0x8C1A, 0x884C, 0x884E);      // COMPARE_REF_TO_TEXTURE
+        gl.tex_parameter(0x8C1A, 0x884D, 0x0203);      // LEQUAL
+        gl.active_texture(0x84C0);
+        const uint32_t fbo = gl.create_framebuffer();
+        gl.bind_framebuffer(0x8D40, fbo);
+        gl.framebuffer_texture(0x8D40, 0x8CE0, 0x0DE1, color_tex, 0, 0);
+        gl.framebuffer_texture(0x8D40, 0x8D00, 0, maps, 0, 1);      // (layer 1)
+        CHECK(gl.check_framebuffer_status(0x8D40) == 0x8CD5);
+        gl.viewport(0, 0, 16, 16);
+        gl.clear_color(0, 0, 0, 1);
+        gl.clear(0x4000);
+        gl.enable(0x0B71, true);   // DEPTH_TEST
+        gl.depth_func(0x0203);     // LEQUAL
+        gl.depth_mask(true);
+        const uint64_t gpu0 = gl.hardware_stats().gpu_draws, cpu0 = gl.hardware_stats().cpu_draws;
+        draw_z(0.0f, 0, 1, 0);      // (depth 0.5 in layer 1 on the device)
+        CHECK(gl.hardware_stats().gpu_draws == gpu0 + 1);
+        // A stencil test without a stencil image falls back to the CPU: it reads layer 1's device depth back first, so this blue at depth 0.875 is behind it.
+        gl.enable(0x0B90, true);
+        draw_z(0.75f, 0, 0, 1);
+        gl.enable(0x0B90, false);
+        CHECK(gl.hardware_stats().cpu_draws == cpu0 + 1);
+        uint8_t px[4] = {};
+        gl.read_pixels(8, 8, 1, 1, 0x1908, 0x1401, ByteView(px, 4));
+        CHECK(px[0] == 0 && px[1] == 255 && px[2] == 0);
+
+        // Sample both layers by a shadow sampler on the default framebuffer: layer 1's depth (0.5) passes reference 0.4, layer 0's (0.25) fails 0.9.
+        gl.bind_framebuffer(0x8D40, 0);
+        gl.enable(0x0B71, false);
+        const char* sample_vs = "#version 300 es\nin vec3 pos; out vec2 uv; void main(){ uv = pos.xy * 0.5 + 0.5; gl_Position = vec4(pos, 1.0); }\n";
+        const char* sample_fs = "#version 300 es\nprecision highp float; in vec2 uv; uniform highp sampler2DArrayShadow d; out vec4 o;\n"
+                                "void main(){ o = vec4(texture(d, vec4(uv, 1.0, 0.4)), texture(d, vec4(uv, 0.0, 0.9)), 0.5, 1.0); }\n";
+        const uint32_t sample_prog = make_program(gl, sample_vs, sample_fs);
+        CHECK(sample_prog != 0);
+        gl.use_program(sample_prog);
+        const int32_t spl = gl.get_attrib_location(sample_prog, "pos");
+        CHECK(spl >= 0);
+        if (spl >= 0) {
+          gl.enable_vertex_attrib(static_cast<uint32_t>(spl), true);
+          gl.vertex_attrib_pointer(static_cast<uint32_t>(spl), 3, 0x1406, false, 12, 0, false);
+          const int32_t su = gl.get_uniform_location(sample_prog, "d");
+          const uint32_t unit = 2;
+          gl.uniform(su, 'i', 1, 1, 1, &unit);
+          upload_quad(0.0f);
+          gl.draw_arrays(4, 0, 6, 1);
+          gl.read_pixels(8, 8, 1, 1, 0x1908, 0x1401, ByteView(px, 4));
+          CHECK(gl.get_error() == 0);
+          CHECK(gl.hardware_stats().gpu_draws >= gpu0 + 2);
+          CHECK(px[0] > 240 && px[1] < 16 && px[2] > 120 && px[2] < 136);
+        }
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 // samplerBuffer draws and fragment gl_Layer / gl_ViewportIndex reads through DxgAccelerator and its adapter: the buffer becomes a typed buffer view on
 // the device (the software device checks the shader only wants texel buffers, not sampled textures), and the geometry stage's layer/viewport reach the
 // fragment shader. No draw may fall back to the CPU.
@@ -2374,6 +2538,7 @@ int main() {
   test_multisample_framebuffer();
   test_multisample_depth_stencil();
   test_depth_stencil_transfer();
+  test_layered_depth_arrays();
   test_buffer_textures_and_fragment_layer();
   test_vertex_ring();
   test_adapter_reporting();

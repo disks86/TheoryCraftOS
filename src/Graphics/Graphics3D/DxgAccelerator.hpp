@@ -70,8 +70,11 @@ class DxgAccelerator final : public webgl::IAccelerator {
   bool write_depth(uint32_t target, ConstByteView depth) override;
   bool read_depth(uint32_t target, ByteView depth) override;
   uint32_t create_image(uint32_t w, uint32_t h, webgl::AccelFormat format, uint32_t levels) override;
+  uint32_t create_image_layers(uint32_t w, uint32_t h, uint32_t layers, webgl::AccelFormat format) override;
   bool write_image(uint32_t image, uint32_t level, ConstByteView pixels) override;
   bool read_image(uint32_t image, ByteView pixels) override;
+  bool write_image_layer(uint32_t image, uint32_t layer, ConstByteView pixels) override;
+  bool read_image_layer(uint32_t image, uint32_t layer, ByteView pixels) override;
   uint32_t create_layered(uint32_t w, uint32_t h, uint32_t layers, webgl::AccelKind kind) override;
   bool write_layer(uint32_t texture, uint32_t layer, ConstByteView rgba) override;
   uint32_t create_texture_levels(const webgl::AccelTextureDesc& desc) override;
@@ -221,7 +224,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
   void release_program(Program& p);
   bool draw_checks(const Program& p, const webgl::AccelState& s, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) const;
   bool draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_colors, uint32_t color_count, dxgk::Handle depth, uint32_t width, uint32_t height, uint32_t program,
-                 const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants, uint32_t samples = 1);
+                 const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants, uint32_t samples = 1, uint32_t depth_layer = 0);
   dxgk::Handle pipeline_for(Program& p, const webgl::AccelState& s, uint32_t color_count);
   bool upload_level(Texture& t, uint32_t level, uint32_t layer, ConstByteView data, bool discard);
   bool download_level(Texture& t, uint32_t level, uint32_t layer, ByteView out);
@@ -246,8 +249,8 @@ class DxgAccelerator final : public webgl::IAccelerator {
   bool ensure_fallback_for(const Binding& requested, const char* reason);
   bool migrate_binding(const Binding& old, const Binding& now, const dxgk::AdapterCaps& cpu_caps);
   dxgk::Handle migrate_alloc(dxgk::ProcessId pid, dxgk::Handle old, const dxgk::AllocationDesc& desc);
-  bool copy_depth_plane(dxgk::Handle image, uint32_t w, uint32_t h, bool to_image, uint32_t pixel_stride, uint32_t plane_offset, ConstByteView in, ByteView out,
-                        dxgk::NarrowLayout layout);
+  bool copy_depth_plane(dxgk::Handle image, uint32_t level, uint32_t layer, uint32_t w, uint32_t h, bool to_image, uint32_t pixel_stride, uint32_t plane_offset,
+                        ConstByteView in, ByteView out, dxgk::NarrowLayout layout);
   bool compile_program(Program& p, const char* vs, const char* fs, const char* gs, const char* tcs, const char* tes);
 
   template <class F>

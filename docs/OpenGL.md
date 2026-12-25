@@ -263,7 +263,8 @@ accumulation images are named allocations of the surface's accelerator target (`
   are bound to every stage the pipeline has). `textureSize(s, 0)` is the size row of the sampler's constant rows (another level's size is the CPU's).
 - Shadow maps of a cascade: a depth 2D array texture whose layers are framebuffer attachments (`glFramebufferTextureLayer`) and that a
   `sampler2DArrayShadow` then compares against. The device keeps one image of all the layers (`IAccelerator::create_image_layers`,
-  `AccelLimits::layered_depth`: a device that samples depth, moves depth to and from the CPU, has texture kinds and layered targets - Venus), a clear or a
+  `AccelLimits::layered_depth`: a device that samples depth, moves depth to and from the CPU, has texture kinds and layered targets - Venus and
+  `DxgAccelerator` when the adapter has `kFeature2DepthCopies`, `kFeatureTextureKinds` and `kFeature2LayeredTargets`), a clear or a
   draw goes into one of them (`AccelAttachments::depth_layer`), and the lookup is translated like `sampler2DShadow`'s - the comparison and its four-tap
   filtering are the shader's - with the layer as the third coordinate and the reference as the fourth. Before a layer is first drawn on the device the CPU's
   layers are written up (the other layers are still the CPU's), and they come back a layer at a time when the CPU needs them. Not on the device: colour
@@ -348,7 +349,7 @@ accumulation images are named allocations of the surface's accelerator target (`
   `PipelineDesc::multisample`) and resolves them (`resolve_image`), sampling their samples through `2D_MSAA` / `2D_ARRAY_MSAA` views when
   `AccelLimits::multisample_textures` (and `multisample_arrays`, `multisample_depth_textures`) allow it. A multisampled depth or depth-stencil attachment alone
   (no colour image) is still cleared and drawn on the device through a blank colour image of the same sample count. Not taken:
-  layered and 3D / array framebuffer images, images of different sizes, gaps between draw buffers, `gl_FragColor` into several draw buffers, 8-bit images
+  layered colour targets and 3D / array framebuffer images (a layer of a depth array is taken above), images of different sizes, gaps between draw buffers, `gl_FragColor` into several draw buffers, 8-bit images
   without alpha (their alpha must stay 1), integer targets from a float shader output (the output type must match the target).
 - Mipmapped textures are one device image with all their levels (`Texture::hw_mips`, `hw_mip_texture`; 8-bit RGBA), each level written up when its version
   changes; the filter within and between levels, LOD range and bias go with the sampler (`textureLod` is TXL, a bias TXB). Mirrored repeat is the device's too.
