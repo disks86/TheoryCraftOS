@@ -116,6 +116,9 @@ struct AccelLimits {
   bool multisample_textures = false, multisample_arrays = false, multisample_depth_textures = false;
   // Sampler buffer textures (AccelState::texture_buffer_mask / texel_buffers): buffers created with kAccelBufferTexelBuffer.
   bool texel_buffers = false;
+  // create_image_layers: colour images of several layers - drawn into and cleared a layer at a time or as a layered pass (AccelAttachments::color_layers,
+  // color_layer_counts), sampled as a 2D array, read and written a layer at a time (read_image_layer / write_image_layer): colour array framebuffer targets.
+  bool layered_colors = false;
 };
 
 constexpr uint32_t kAccelMaxStreamBuffers = 8;
@@ -171,8 +174,13 @@ struct AccelAttachments {
   uint32_t colors[kAccelMaxColors] = {};
   uint32_t color_count = 0;
   uint32_t depth = 0;
-  // (the layer of a depth image of several - create_image_layers - the draw or clear goes into)
+  // (for each colour image of several layers - create_image_layers - the layer the draw or clear starts at, and how many layers it covers: 1 for one
+  // layer, more for a layered pass that draws each primitive into the layer its SV_RenderTargetArrayIndex names; 0 and 1 for a plain image or gap)
+  uint32_t color_layers[kAccelMaxColors] = {};
+  uint32_t color_layer_counts[kAccelMaxColors] = {1, 1, 1, 1, 1, 1, 1, 1};
+  // (the same for the depth image of several layers: depth_layer is its first layer and depth_layer_count how many)
   uint32_t depth_layer = 0;
+  uint32_t depth_layer_count = 1;
   // clear_images of a DepthStencil image: its stencil plane to this value (0 .. 255; -1: left as it is)
   int32_t stencil_clear = -1;
 };
@@ -570,7 +578,8 @@ class IAccelerator {
     (void)image, (void)pixels;
     return false;
   }
-  // A Depth image of `layers` layers, w x h each (AccelLimits::layered_depth): a 2D array texture a draw can render into, a layer at a time. 0: the device cannot.
+  // An image of `layers` layers, w x h each (AccelLimits::layered_depth for Depth, layered_colors for colour): a 2D array texture a draw can render
+  // into, a layer at a time. 0: the device cannot.
   virtual uint32_t create_image_layers(uint32_t w, uint32_t h, uint32_t layers, AccelFormat format) {
     (void)w, (void)h, (void)layers, (void)format;
     return 0;
@@ -587,7 +596,8 @@ class IAccelerator {
     (void)destination, (void)source, (void)source_layer;
     return false;
   }
-  // One layer of such an image to or from `pixels`: 4 bytes a texel, the depth as a little-endian float, rows as write_image has them.
+  // One layer of such an image to or from `pixels`, as write_image and read_image take it (a Depth image: 4 bytes a texel, the depth as a little-endian
+  // float), rows as write_image has them.
   virtual bool write_image_layer(uint32_t image, uint32_t layer, ConstByteView pixels) {
     (void)image, (void)layer, (void)pixels;
     return false;

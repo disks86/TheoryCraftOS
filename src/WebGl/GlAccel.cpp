@@ -219,8 +219,10 @@ AccelImage* GlContext::hw_image(Image& im, AccelFormat format, const char** why)
   if (im.hw && im.hw->ahead) hw_sync_image(im);      // (a copy of another kind that is newer: its pixels come back before it goes)
   im.hw.reset();
   const bool multisampled = im.samples > 1;
-  // (several layers: a depth array - a cascade's shadow maps -, where the device draws into a layer of one and samples it: AccelLimits::layered_depth)
-  const bool layers = !multisampled && im.d > 1 && im.ss == 1 && format == AccelFormat::Depth && acc->limits().layered_depth;
+  // (several layers: a depth array - a cascade's shadow maps -, where the device draws into a layer of one and samples it: AccelLimits::layered_depth; or a
+  // colour array as a framebuffer target: AccelLimits::layered_colors)
+  const bool depth_format = format == AccelFormat::Depth || format == AccelFormat::DepthStencil;
+  const bool layers = !multisampled && im.d > 1 && im.ss == 1 && (depth_format ? format == AccelFormat::Depth && acc->limits().layered_depth : acc->limits().layered_colors);
   if (multisampled) {
     if (acc->limits().multisample < im.samples) {
       *why = "a multisampled image the device does not have";
@@ -452,7 +454,8 @@ bool GlContext::hw_fbo_colors(const Target& t, uint32_t* count, const char** why
     if (t.color[i]) n = i + 1;
   for (uint32_t i = 0; i < n; ++i) {
     if (!t.color[i]) continue;
-    if (t.color[i]->w != t.w || t.color[i]->h != t.h || t.color[i]->d != 1 || t.layer[i] != 0) {
+    const Image& im = *t.color[i];
+    if (im.w != t.w || im.h != t.h || (im.d == 1 ? t.layer[i] != 0 : t.layer[i] >= im.d)) {
       *why = "framebuffer images of different sizes, or a layer of a texture";
       return false;
     }
@@ -475,7 +478,6 @@ bool GlContext::hw_fbo_clear(uint32_t mask, const Target& t) {
   IAccelerator* acc = hw_accelerator();
   if (!acc || acc->limits().image_colors == 0) return false;
   // (why the CPU clears - its images come back from the device for it - is counted with the draws' reasons)
-  if (t.layered) return hw_stats_.note("a clear of every layer of a layered framebuffer object (on the CPU)"), false;
   const char* why = nullptr;
   const bool color = (mask & 0x4000) != 0;
   const bool depth = (mask & 0x100) != 0 && t.depth && dmask_;
@@ -515,7 +517,18 @@ bool GlContext::hw_fbo_clear(uint32_t mask, const Target& t) {
     }
     copies[i] = hw_image(im, f, &why);
     if (!copies[i]) return no(why);
+    if (t.layered && copies[i]->layers < t.layers) return no("a layered framebuffer object the device cannot clear");
     att.colors[i] = copies[i]->handle;
+    if (copies[i]->layers > 1) {
+      if (t.layered) {
+        att.color_layers[i] = 0;
+        att.color_layer_counts[i] = t.layers;
+      } else {
+        // (the other layers are what the CPU has: the device's copy holds them before one of its layers is cleared there)
+        if (!hw_current(im, *copies[i])) return no("the colour image is out of date");
+        att.color_layers[i] = t.layer[i];
+      }
+    }
   }
   att.color_count = n;
   AccelImage* dcopy = nullptr;
@@ -531,10 +544,18 @@ bool GlContext::hw_fbo_clear(uint32_t mask, const Target& t) {
     if (t.depth->d != 1 && (device_stencil || t.depth_layer >= t.depth->d)) return no("framebuffer images of different sizes, or a layer of a texture");
     dcopy = hw_image(*t.depth, dformat, &why);
     if (!dcopy) return no(why);
-    // (the other layers are what the CPU has: the device's copy holds them before one of its layers is cleared there)
-    if (dcopy->layers > 1 && !hw_current(*t.depth, *dcopy)) return no("the device depth is out of date");
+    if (t.layered && dcopy->layers < t.layers) return no("a layered framebuffer object the device cannot clear");
+    if (dcopy->layers > 1) {
+      if (t.layered) {
+        att.depth_layer = 0;
+        att.depth_layer_count = t.layers;
+      } else {
+        // (the other layers are what the CPU has: the device's copy holds them before one of its layers is cleared there)
+        if (!hw_current(*t.depth, *dcopy)) return no("the device depth is out of date");
+        att.depth_layer = t.depth_layer;
+      }
+    }
     att.depth = dcopy->handle;
-    att.depth_layer = dcopy->layers > 1 ? t.depth_layer : 0;
     if (device_stencil) att.stencil_clear = clear_stencil_ & 255;
     // (a stencil clear alone leaves the depth as it is: a depth the device does not have stays out of date)
     if (!depth && !hw_current(*t.depth, *dcopy)) return no("a stencil clear of a depth the device does not have");
@@ -2046,7 +2067,6 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     return no("not one default colour buffer");
   if (fbo) {
     if (acc->limits().image_colors == 0) return no("framebuffer objects on a device without images");
-    if (target.layered) return no("a layered framebuffer object");
     if (ms_fbo && acc->limits().multisample < 4) return no("a multisampled framebuffer object on a device without multisampling");
   }
   if (instances < 1) return no("instancing");
@@ -2171,8 +2191,13 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       if (channels_kept(im) != 15) return no("a colour image without alpha");      // (its alpha must stay 1: a mask per image the state here does not have yet)
       copies[i] = hw_image(im, f, why);
       if (!copies[i]) return false;
+      if (target.layered && copies[i]->layers < target.layers) return no("a layered framebuffer object the device cannot draw");
       if (!hw_current(im, *copies[i])) return no("the device refused an image");
       att.colors[i] = copies[i]->handle;
+      if (copies[i]->layers > 1) {
+        att.color_layers[i] = target.layered ? 0 : target.layer[i];
+        att.color_layer_counts[i] = target.layered ? target.layers : 1;
+      }
     }
     att.color_count = n;
     if (depth && (depth_test || dmask_ || stencil_test_)) {
@@ -2185,7 +2210,11 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       if (stencil_test_ && (dformat != AccelFormat::DepthStencil || target.stencil != target.depth)) return no("the stencil test");
       dcopy = hw_image(dim, dformat, why);
       if (!dcopy) return false;
-      att.depth_layer = dcopy->layers > 1 ? target.depth_layer : 0;
+      if (target.layered && dcopy->layers < target.layers) return no("a layered framebuffer object the device cannot draw");
+      if (dcopy->layers > 1) {
+        att.depth_layer = target.layered ? 0 : target.depth_layer;
+        att.depth_layer_count = target.layered ? target.layers : 1;
+      }
       if (!hw_current(dim, *dcopy)) {
         if (depth_test || stencil_test_) return no("the device depth is out of date");
         dcopy = nullptr;      // (no test: drawn without the depth, which stays out of date on the device until it is cleared there)

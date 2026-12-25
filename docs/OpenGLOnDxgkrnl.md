@@ -247,8 +247,12 @@ Each phase is one change that builds, passes the existing GL tests, and leaves G
      `DxgAcceleratorTest::test_depth_stencil_transfer` covers the transfers and a GL clear-and-draw sequence with CPU fallback draws.
      Where the adapter also has `kFeatureTextureKinds`, `kFeature2DepthTextures` and `kFeature2LayeredTargets`, `DxgAccelerator` enables `AccelLimits::layered_depth`: Depth arrays are
      one allocation (`create_image_layers`, `write_image_layer` / `read_image_layer` through the depth copy layouts), a pass draws or clears one layer with `begin_pass_layers`
-     (`AccelAttachments::depth_layer`), and a shadow sampler reads all layers in place. `DxgAcceleratorTest::test_layered_depth_arrays` covers layer transfers, a per-layer clear,
-     a device draw into one layer and a shadow sampler over both layers.
+     (`AccelAttachments::depth_layer`), and a shadow sampler reads all layers in place.      `DxgAcceleratorTest::test_layered_depth_arrays` covers layer transfers, a per-layer clear,
+     a device draw into one layer and a shadow sampler over both layers. Where the adapter also has `kFeatureTextureKinds` and `kFeature2LayeredTargets`,
+     `DxgAccelerator` enables `AccelLimits::layered_colors`: colour arrays from `create_image_layers` draw and clear a layer at a time (`AccelAttachments::color_layers`)
+     or as a layered pass (`color_layer_counts`, using `begin_pass_layers` for every colour target and the depth buffer), transfer layers through
+     `write_image_layer` / `read_image_layer`, and sample as a 2D array. `DxgAcceleratorTest::test_layered_color_arrays` covers layer transfers and clears,
+     a single-layer GL clear and draw, a layered GL draw through `gl_Layer`, and array sampling of the layers.
      Mixed-format colour targets and draw-buffer gaps run through `BeginPass`: colour indices of `kNoAllocation` are gaps (`RenderPassBegin::color_target_count`),
      target 0 included, and the kernel accepts them where `kFeature4ColorTargetGaps` is set (the software, virgl, Venus and SVGA3D devices advertise it).
      `DxgAccelerator` sets `AccelLimits::draw_buffer_gaps` and encodes `kNoAllocation` for a null colour target; only a depth-only pass (no colour image) still uses

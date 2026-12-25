@@ -2235,6 +2235,229 @@ void test_layered_depth_arrays() {
   CHECK(a.live == 0);
 }
 
+// Layered colour arrays (AccelLimits::layered_colors): a layer of a colour array is written/read, cleared and drawn on the device (single layer and a
+// layered framebuffer object through gl_Layer), and sampled as a 2D array. Untouched layers stay as the CPU has them.
+void test_layered_color_arrays() {
+  HostAllocator a;
+  {
+    FakeScreen screen(16, 16);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok() && acc.limits().layered_colors);
+      if (!acc.ok()) return;
+      // Direct layer transfers, per-layer clears and a layered clear.
+      const uint32_t cimg = acc.create_image_layers(4, 3, 3, webgl::AccelFormat::Rgba8);
+      CHECK(cimg != 0);
+      CHECK(acc.create_image_layers(4, 3, 3, webgl::AccelFormat::DepthStencil) == 0);
+      CHECK(acc.create_image_layers(0, 3, 1, webgl::AccelFormat::Rgba8) == 0);
+      if (cimg) {
+        uint8_t layer[48] = {}, got[48] = {};
+        for (uint32_t l = 0; l < 3; ++l) {
+          for (uint32_t i = 0; i < 48; ++i) layer[i] = static_cast<uint8_t>(l * 50 + i);
+          CHECK(acc.write_image_layer(cimg, l, ConstByteView(layer, sizeof layer)));
+        }
+        CHECK(!acc.write_image_layer(cimg, 3, ConstByteView(layer, sizeof layer)));
+        CHECK(!acc.write_image_layer(cimg, 0, ConstByteView(layer, 8)));
+        for (uint32_t l = 0; l < 3; ++l) {
+          CHECK(acc.read_image_layer(cimg, l, ByteView(got, sizeof got)));
+          for (uint32_t i = 0; i < 48; ++i) CHECK(got[i] == static_cast<uint8_t>(l * 50 + i));
+        }
+        CHECK(!acc.read_image_layer(cimg, 3, ByteView(got, sizeof got)));
+        webgl::AccelAttachments att;
+        att.colors[0] = cimg;
+        att.color_count = 1;
+        att.color_layers[0] = 1;
+        const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1};
+        CHECK(acc.clear_images(att, true, red, false, 0));
+        att.color_layers[0] = 0;
+        CHECK(acc.clear_images(att, true, green, false, 0));
+        for (uint32_t l = 0; l < 2; ++l) {
+          CHECK(acc.read_image_layer(cimg, l, ByteView(got, sizeof got)));
+          for (uint32_t i = 0; i < 12; ++i) {
+            const uint8_t* p = got + i * 4;
+            CHECK(p[0] == (l == 0 ? 0 : 255) && p[1] == (l == 0 ? 255 : 0) && p[2] == 0 && p[3] == 255);
+          }
+        }
+        CHECK(acc.read_image_layer(cimg, 2, ByteView(got, sizeof got)));
+        for (uint32_t i = 0; i < 48; ++i) CHECK(got[i] == static_cast<uint8_t>(2 * 50 + i));
+        att.color_layers[0] = 3;
+        CHECK(!acc.clear_images(att, true, red, false, 0));
+        att.colors[0] = 0;
+        att.color_layers[0] = 1;
+        CHECK(!acc.clear_images(att, true, red, false, 0));
+        att.colors[0] = cimg;
+        att.color_layers[0] = 0;
+        att.color_layer_counts[0] = 2;
+        CHECK(acc.clear_images(att, true, red, false, 0));
+        for (uint32_t l = 0; l < 2; ++l) {
+          CHECK(acc.read_image_layer(cimg, l, ByteView(got, sizeof got)));
+          for (uint32_t i = 0; i < 12; ++i) CHECK(got[i * 4] == 255 && got[i * 4 + 1] == 0 && got[i * 4 + 2] == 0 && got[i * 4 + 3] == 255);
+        }
+        CHECK(acc.read_image_layer(cimg, 2, ByteView(got, sizeof got)));
+        for (uint32_t i = 0; i < 48; ++i) CHECK(got[i] == static_cast<uint8_t>(2 * 50 + i));
+        att.color_layer_counts[0] = 4;
+        CHECK(!acc.clear_images(att, true, red, false, 0));
+        acc.destroy_texture(cimg);
+      }
+
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, true, 16, 16, attrs);
+        CHECK(gl.valid());
+        if (!gl.valid()) return;
+        const char* vs = "#version 300 es\nin vec3 pos; void main(){ gl_Position = vec4(pos, 1.0); }\n";
+        const char* fs = "#version 300 es\nprecision highp float; uniform vec4 color; out vec4 o;\nvoid main(){ o = color; }\n";
+        const uint32_t prog = make_program(gl, vs, fs);
+        CHECK(prog != 0);
+        gl.use_program(prog);
+        const int32_t pl = gl.get_attrib_location(prog, "pos");
+        CHECK(pl >= 0);
+        if (pl < 0) return;
+        const uint32_t vbo = gl.create_buffer();
+        gl.bind_buffer(0x8892, vbo);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 3, 0x1406, false, 12, 0, false);
+        const auto upload_quad = [&](const float* v) { gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(v), 6 * 3 * 4), 0, 0x88E4); };
+        const float quad_z0[18] = {-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, -1, 0, 1, 1, 0, -1, 1, 0};
+        const uint32_t carr = gl.create_texture();
+        gl.active_texture(0x84C0);
+        gl.bind_texture(0x8C1A, carr);
+        ByteBuffer pixels(gl.allocator());
+        for (uint32_t l = 0; l < 2; ++l)
+          for (uint32_t i = 0; i < 16 * 16; ++i) pixels.put32(l == 0 ? 0xFFFF0000u : 0xFF00FF00u);      // (blue, green)
+        gl.tex_image(0x8C1A, 0, 0x8058, 16, 16, 2, 0, 0x1908, 0x1401, pixels.view(), true, true);
+        gl.tex_parameter(0x8C1A, 0x2801, 0x2600);
+        gl.tex_parameter(0x8C1A, 0x2800, 0x2600);
+        gl.tex_parameter(0x8C1A, 0x2802, 0x812F);
+        gl.tex_parameter(0x8C1A, 0x2803, 0x812F);
+        const uint32_t fbo = gl.create_framebuffer();
+        gl.bind_framebuffer(0x8D40, fbo);
+        gl.framebuffer_texture(0x8D40, 0x8CE0, 0x8C1A, carr, 0, 0);      // (later: its layers)
+        gl.framebuffer_texture(0x8D40, 0x8CE0, 0x8C1A, carr, 0, 1);      // (glFramebufferTextureLayer: layer 1)
+        CHECK(gl.check_framebuffer_status(0x8D40) == 0x8CD5);
+        gl.viewport(0, 0, 16, 16);
+        const auto bytes_pixel = [&](int x, int y, uint8_t* out) { gl.read_pixels(x, y, 1, 1, 0x1908, 0x1401, ByteView(out, 4)); };
+        gl.clear_color(1, 0, 0, 1);
+        const uint64_t clears0 = gl.hardware_stats().gpu_clears;
+        gl.clear(0x4000);
+        CHECK(gl.hardware_stats().gpu_clears == clears0 + 1);      // (layer 0 stays blue: the device has it written up before the clear)
+        uint8_t px[4] = {};
+        gl.framebuffer_texture(0x8D40, 0x8CE0, 0x8C1A, carr, 0, 0);
+        bytes_pixel(8, 8, px);
+        CHECK(px[0] == 0 && px[1] == 0 && px[2] == 255 && px[3] == 255);
+        gl.framebuffer_texture(0x8D40, 0x8CE0, 0x8C1A, carr, 0, 1);
+        gl.use_program(prog);
+        upload_quad(quad_z0);
+        const float green[4] = {0, 1, 0, 1};
+        gl.uniform(gl.get_uniform_location(prog, "color"), 'f', 1, 4, 1, reinterpret_cast<const uint32_t*>(green));
+        const uint64_t gpu0 = gl.hardware_stats().gpu_draws, cpu0 = gl.hardware_stats().cpu_draws;
+        gl.draw_arrays(4, 0, 6, 1);
+        CHECK(gl.hardware_stats().gpu_draws == gpu0 + 1);
+        CHECK(gl.hardware_stats().cpu_draws == cpu0);
+        bytes_pixel(8, 8, px);
+        CHECK(px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+        gl.framebuffer_texture(0x8D40, 0x8CE0, 0x8C1A, carr, 0, 0);
+        bytes_pixel(8, 8, px);
+        CHECK(px[0] == 0 && px[1] == 0 && px[2] == 255 && px[3] == 255);
+
+        // Sample both layers as a 2D array on the default framebuffer.
+        gl.bind_framebuffer(0x8D40, 0);
+        gl.active_texture(0x84C0);
+        gl.bind_texture(0x8C1A, carr);
+        const char* svs = "#version 300 es\nin vec2 pos; out vec2 uv; void main(){ uv = pos * 0.5 + 0.5; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+        const char* sfs = "#version 300 es\nprecision highp float; in vec2 uv; uniform highp sampler2DArray a; out vec4 o;\n"
+                          "void main(){ o = vec4(texture(a, vec3(uv, 0.0)).b, texture(a, vec3(uv, 1.0)).g, 0.5, 1.0); }\n";
+        const uint32_t sprog = make_program(gl, svs, sfs);
+        CHECK(sprog != 0);
+        gl.use_program(sprog);
+        const int32_t spl = gl.get_attrib_location(sprog, "pos");
+        CHECK(spl >= 0);
+        if (spl >= 0) {
+          const float quad2[12] = {-1, -1, 1, -1, -1, 1, 1, 1};
+          gl.bind_buffer(0x8892, vbo);
+          gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(quad2), sizeof quad2), 0, 0x88E4);
+          gl.enable_vertex_attrib(static_cast<uint32_t>(spl), true);
+          gl.vertex_attrib_pointer(static_cast<uint32_t>(spl), 2, 0x1406, false, 8, 0, false);
+          const uint32_t unit = 0;
+          gl.uniform(gl.get_uniform_location(sprog, "a"), 'i', 1, 1, 1, &unit);
+          gl.draw_arrays(5, 0, 4, 1);
+          bytes_pixel(8, 8, px);
+          CHECK(gl.get_error() == 0);
+          CHECK(px[0] > 240 && px[1] > 240 && px[2] > 120 && px[2] < 136);
+        }
+
+        // A layered framebuffer object: clear every layer on the device, then draw into layer 1 by the geometry stage's gl_Layer.
+        gl.bind_framebuffer(0x8D40, fbo);
+        gl.framebuffer_texture_layered(0x8D40, 0x8CE0, carr, 0);
+        CHECK(gl.check_framebuffer_status(0x8D40) == 0x8CD5);
+        gl.viewport(0, 0, 16, 16);
+        gl.clear_color(0, 0, 0, 1);
+        const uint64_t clears1 = gl.hardware_stats().gpu_clears;
+        gl.clear(0x4000);
+        CHECK(gl.hardware_stats().gpu_clears == clears1 + 1);
+        gl.desktop.active = true;
+        const char* dvs = "#version 150\nin vec2 pos; void main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n";
+        const char* dgs = "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices = 3) out;\n"
+                         "uniform int layer_value;\nvoid main(){ gl_Layer = layer_value; for (int i = 0; i < 3; ++i) { gl_Position = gl_in[i].gl_Position; EmitVertex(); } EndPrimitive(); }\n";
+        const char* dfs = "#version 150\nuniform vec4 color; out vec4 o; void main(){ o = color; }\n";
+        const uint32_t v = gl.create_shader(0x8B31), g = gl.create_shader(0x8DD9), f = gl.create_shader(0x8B30), dprog = gl.create_program();
+        gl.shader_source(v, dvs);
+        gl.compile_shader(v);
+        gl.shader_source(g, dgs);
+        gl.compile_shader(g);
+        gl.shader_source(f, dfs);
+        gl.compile_shader(f);
+        gl.attach_shader(dprog, v);
+        gl.attach_shader(dprog, g);
+        gl.attach_shader(dprog, f);
+        gl.link_program(dprog);
+        double linked = 0;
+        gl.program_status(dprog, 0x8B82, &linked);
+        CHECK(linked != 0);
+        if (linked != 0) {
+          gl.use_program(dprog);
+          const int32_t dpl = gl.get_attrib_location(dprog, "pos");
+          CHECK(dpl >= 0);
+          if (dpl >= 0) {
+            const float quad2[12] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+            gl.bind_buffer(0x8892, vbo);
+            gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(quad2), sizeof quad2), 0, 0x88E4);
+            gl.enable_vertex_attrib(static_cast<uint32_t>(dpl), true);
+            gl.vertex_attrib_pointer(static_cast<uint32_t>(dpl), 2, 0x1406, false, 8, 0, false);
+            const uint32_t layer_value = 1;
+            gl.uniform(gl.get_uniform_location(dprog, "layer_value"), 'i', 1, 1, 1, &layer_value);
+            const float magenta[4] = {1, 0, 1, 1};
+            gl.uniform(gl.get_uniform_location(dprog, "color"), 'f', 1, 4, 1, reinterpret_cast<const uint32_t*>(magenta));
+            const uint64_t gpu1 = gl.hardware_stats().gpu_draws, cpu1 = gl.hardware_stats().cpu_draws;
+            gl.draw_arrays(4, 0, 6, 1);
+            CHECK(gl.get_error() == 0);
+            CHECK(gl.hardware_stats().gpu_draws == gpu1 + 1);
+            CHECK(gl.hardware_stats().cpu_draws == cpu1);
+            gl.framebuffer_texture(0x8D40, 0x8CE0, 0x8C1A, carr, 0, 0);
+            bytes_pixel(8, 8, px);
+            CHECK(px[0] == 0 && px[1] == 0 && px[2] == 0 && px[3] == 255);
+            gl.framebuffer_texture(0x8D40, 0x8CE0, 0x8C1A, carr, 0, 1);
+            bytes_pixel(8, 8, px);
+            CHECK(px[0] == 255 && px[1] == 0 && px[2] == 255 && px[3] == 255);
+          }
+        }
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 // samplerBuffer draws and fragment gl_Layer / gl_ViewportIndex reads through DxgAccelerator and its adapter: the buffer becomes a typed buffer view on
 // the device (the software device checks the shader only wants texel buffers, not sampled textures), and the geometry stage's layer/viewport reach the
 // fragment shader. No draw may fall back to the CPU.
@@ -2590,6 +2813,7 @@ int main() {
   test_multisample_depth_stencil();
   test_depth_stencil_transfer();
   test_layered_depth_arrays();
+  test_layered_color_arrays();
   test_buffer_textures_and_fragment_layer();
   test_vertex_ring();
   test_adapter_reporting();

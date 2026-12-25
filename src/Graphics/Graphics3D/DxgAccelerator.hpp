@@ -224,7 +224,8 @@ class DxgAccelerator final : public webgl::IAccelerator {
   void release_program(Program& p);
   bool draw_checks(const Program& p, const webgl::AccelState& s, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) const;
   bool draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_colors, uint32_t color_count, dxgk::Handle depth, uint32_t width, uint32_t height, uint32_t program,
-                 const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants, uint32_t samples = 1, uint32_t depth_layer = 0);
+                 const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants, uint32_t samples = 1, uint32_t depth_layer = 0,
+                 uint32_t depth_layer_count = 1, const uint32_t* color_layers = nullptr, const uint32_t* color_layer_counts = nullptr);
   dxgk::Handle pipeline_for(Program& p, const webgl::AccelState& s, uint32_t color_count);
   bool upload_level(Texture& t, uint32_t level, uint32_t layer, ConstByteView data, bool discard);
   bool download_level(Texture& t, uint32_t level, uint32_t layer, ByteView out);

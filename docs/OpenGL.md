@@ -267,8 +267,10 @@ accumulation images are named allocations of the surface's accelerator target (`
   `DxgAccelerator` when the adapter has `kFeature2DepthCopies`, `kFeatureTextureKinds` and `kFeature2LayeredTargets`), a clear or a
   draw goes into one of them (`AccelAttachments::depth_layer`), and the lookup is translated like `sampler2DShadow`'s - the comparison and its four-tap
   filtering are the shader's - with the layer as the third coordinate and the reference as the fourth. Before a layer is first drawn on the device the CPU's
-  layers are written up (the other layers are still the CPU's), and they come back a layer at a time when the CPU needs them. Not on the device: colour
-  images that are layers, depth arrays of one layer, cube and cube-array shadow samplers, `textureSize` of an array.
+  layers are written up (the other layers are still the CPU's), and they come back a layer at a time when the CPU needs them. Colour 2D arrays are framebuffer
+  targets too (`AccelLimits::layered_colors`, `AccelAttachments::color_layers` and `color_layer_counts`): a layer of one is cleared or drawn on the device and
+  a layered framebuffer object draws each primitive into its geometry stage's `gl_Layer`, and both are sampled as a 2D array. Not on the device: depth arrays
+  of one layer, layered cube framebuffer objects, cube and cube-array shadow samplers, `textureSize` of an array.
 - `continue` inside a `switch`: a flag of the switch, set before it leaves the switch, and after the switch a continue of the loop around. A conditional
   whose sides have effects (calls, assignments, `++`) runs only the side it takes (IF / ELSE), also with sides of no value (`b ? f() : g();`).
   `.length()` is the array's size. A fragment shader without a colour output draws with every channel masked (the CPU writes none). A varying that no
@@ -348,8 +350,10 @@ accumulation images are named allocations of the surface's accelerator target (`
   the samples. With `AccelLimits::multisample` the device allocates real multisampled images (`create_image_samples`, `AccelState::multisample`,
   `PipelineDesc::multisample`) and resolves them (`resolve_image`), sampling their samples through `2D_MSAA` / `2D_ARRAY_MSAA` views when
   `AccelLimits::multisample_textures` (and `multisample_arrays`, `multisample_depth_textures`) allow it. A multisampled depth or depth-stencil attachment alone
-  (no colour image) is still cleared and drawn on the device through a blank colour image of the same sample count. Not taken:
-  layered colour targets and 3D / array framebuffer images (a layer of a depth array is taken above), images of different sizes, 8-bit images
+  (no colour image) is still cleared and drawn on the device through a blank colour image of the same sample count. Layers of 3D and 2D array colour textures
+  are framebuffer targets on devices with `AccelLimits::layered_colors`: one layer (`glFramebufferTextureLayer`) or a layered object whose primitives
+  `gl_Layer` selects (`AccelAttachments::color_layers` and `color_layer_counts`, encoded as Dxgkrnl `kPassLayers`), cleared and drawn whole or layer by layer
+  and sampled as a 2D array. Not taken: layered cube framebuffer objects (their faces are separate images), images of different sizes, 8-bit images
   without alpha (their alpha must stay 1), integer targets from a float shader output (the output type must match the target). Mixed-format colour targets are
   taken, a gap between or before draw buffers is taken on devices with `AccelLimits::draw_buffer_gaps` (`AccelAttachments::colors[i]` 0: the output is discarded;
   Dxgkrnl passes `kNoAllocation` for the gap, and the software, virgl, Venus and SVGA3D devices set `kFeature4ColorTargetGaps`), and a legacy `gl_FragColor`
