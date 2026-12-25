@@ -148,7 +148,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
     dxgk::Handle alloc = 0;
     dxgk::ProcessId pid = 0;
     dxgk::Handle device = 0;
-    uint32_t width = 0, height = 0;
+    uint32_t width = 0, height = 0, samples = 1;
   };
   struct Buffer {
     dxgk::Handle alloc = 0;
@@ -217,7 +217,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
   uint32_t add_fence(UniquePointer<Fence>&& f);
   uint32_t add_query(UniquePointer<Query>&& q);
   dxgk::Handle create_allocation(const dxgk::AllocationDesc& desc);
-  dxgk::Handle blank_for(uint32_t w, uint32_t h);
+  dxgk::Handle blank_for(uint32_t w, uint32_t h, uint32_t samples = 1);
   void release_program(Program& p);
   bool draw_checks(const Program& p, const webgl::AccelState& s, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) const;
   bool draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_colors, uint32_t color_count, dxgk::Handle depth, uint32_t width, uint32_t height, uint32_t program,

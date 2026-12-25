@@ -2036,21 +2036,22 @@ bool DxgAccelerator::wait_fence_gpu(uint32_t handle) {
   return kernel_.wait_sync_gpu(f->pid, active_.context, f->sync, 1) == dxgk::status::kSuccess;
 }
 
-dxgk::Handle DxgAccelerator::blank_for(uint32_t w, uint32_t h) {
+dxgk::Handle DxgAccelerator::blank_for(uint32_t w, uint32_t h, uint32_t samples) {
   for (const Blank& b : blanks_)
-    if (b.width == w && b.height == h && owned(b.pid, b.device)) return b.alloc;
+    if (b.width == w && b.height == h && b.samples == samples && owned(b.pid, b.device)) return b.alloc;
   dxgk::AllocationDesc desc;
   desc.flags = dxgk::kAllocRenderTarget;
   desc.format = dxgk::Format::A8R8G8B8;
   desc.width = w;
   desc.height = h;
+  desc.samples = samples;
   const dxgk::Handle alloc = create_allocation(desc);
   if (!alloc) return 0;
   if (blanks_.count() >= 8) {
     kernel_.destroy_allocation(blanks_[0].pid, blanks_[0].alloc);
     blanks_.remove_at(0);
   }
-  if (!blanks_.push_back(Blank{alloc, active_.pid, active_.device, w, h})) {
+  if (!blanks_.push_back(Blank{alloc, active_.pid, active_.device, w, h, samples})) {
     kernel_.destroy_allocation(active_.pid, alloc);
     return 0;
   }
@@ -2886,7 +2887,7 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
     dep = t->alloc;
   }
   if (w == 0) return failed("no image to clear");
-  if (samples > 1 && a.color_count == 0) return failed("a depth-only clear of a multisampled image");
+  if (!samples) samples = 1;
   const bool clear_color = color && a.color_count > 0;
   const bool clear_depth = depth && dep != 0;
   const bool clear_stencil = dep != 0 && a.stencil_clear >= 0 && a.stencil_clear <= 255 && limits_.stencil;
@@ -2894,7 +2895,7 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
   if (clear_color && (!finite_within(rgba[0], 1e6f) || !finite_within(rgba[1], 1e6f) || !finite_within(rgba[2], 1e6f) || !finite_within(rgba[3], 1e6f)))
     return failed("a clear colour the device takes not");
   if (a.color_count == 0) {
-    const dxgk::Handle b = blank_for(w, h);
+    const dxgk::Handle b = blank_for(w, h, samples);
     if (!b) return failed("the device refused a blank colour image");
     colors[0] = b;
   }
@@ -2972,9 +2973,8 @@ bool DxgAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t prog
   if (samples > 1 && !state.multisample) return failed("a multisampled image drawn into without multisampling");
   if (samples == 1 && state.multisample) return failed("multisampling without a multisampled attachment");
   if (a.color_count == 0) {
-    if (samples > 1) return failed("a depth-only draw into a multisampled image");
     if (!limits_.blend_state) return failed("a depth-only draw on a device without colour masks");
-    const dxgk::Handle b = blank_for(w, h);
+    const dxgk::Handle b = blank_for(w, h, samples);
     if (!b) return failed("the device refused a blank colour image");
     colors[0] = b;
     webgl::AccelState masked = state;

@@ -1708,6 +1708,160 @@ void test_multisample_framebuffer() {
   CHECK(a.live == 0);
 }
 
+// A multisampled framebuffer object with DEPTH24_STENCIL8 renderbuffers, with and without a colour attachment: clears and depth and stencil tests
+// run on the device, and nothing falls back to the CPU.
+void test_multisample_depth_stencil() {
+  HostAllocator a;
+  {
+    FakeScreen screen(8, 8);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok());
+      if (!acc.ok()) return;
+      CHECK(acc.limits().multisample >= 4);
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, true, 8, 8, attrs);
+        gl.desktop.active = true;
+        CHECK(gl.valid());
+        if (!gl.valid()) return;
+        const uint32_t color_rb = gl.create_renderbuffer(), depth_rb = gl.create_renderbuffer(), fbo = gl.create_framebuffer();
+        gl.bind_renderbuffer(color_rb);
+        gl.renderbuffer_storage(0x8058, 8, 8, 4);      // RGBA8, 4x
+        gl.bind_renderbuffer(depth_rb);
+        gl.renderbuffer_storage(0x88F0, 8, 8, 4);      // DEPTH24_STENCIL8, 4x
+        CHECK(gl.get_error() == 0);
+        gl.bind_framebuffer(0x8D40, fbo);
+        gl.framebuffer_renderbuffer(0x8D40, 0x8CE0, color_rb);
+        gl.framebuffer_renderbuffer(0x8D40, 0x8D00, depth_rb);
+        gl.framebuffer_renderbuffer(0x8D40, 0x8D20, depth_rb);
+        CHECK(gl.check_framebuffer_status(0x8D40) == 0x8CD5);
+        CHECK(gl.framebuffer_samples(fbo) == 4);
+        const char* vs = "#version 150\nin vec3 pos; in vec4 col; out vec4 vcol;\nvoid main(){ vcol = col; gl_Position = vec4(pos, 1.0); }\n";
+        const char* fs = "#version 150\nin vec4 vcol; out vec4 o;\nvoid main(){ o = vcol; }\n";
+        const uint32_t prog = make_program(gl, vs, fs);
+        CHECK(prog != 0);
+        gl.use_program(prog);
+        const int32_t pl = gl.get_attrib_location(prog, "pos"), cl = gl.get_attrib_location(prog, "col");
+        CHECK(pl >= 0 && cl >= 0);
+        if (pl < 0 || cl < 0) return;
+        struct Vertex {
+          float pos[3];
+          float col[4];
+        };
+        const uint32_t vb = gl.create_buffer();
+        gl.bind_buffer(0x8892, vb);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(cl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 3, 0x1406, false, sizeof(Vertex), 0, false);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(cl), 4, 0x1406, false, sizeof(Vertex), 12, false);
+        const auto draw = [&](const Vertex* v, uint32_t count) {
+          gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(v), count * sizeof(Vertex)), 0, 0x88E4);
+          gl.draw_arrays(4, 0, static_cast<int32_t>(count), 1);
+        };
+        const auto state = [&](uint32_t func, int32_t ref, uint32_t write_mask) {
+          for (uint32_t face : {0x0404u, 0x0405u}) {
+            gl.stencil_func_separate(face, func, ref, 0xFF);
+            gl.stencil_op_separate(face, 0x1E00, 0x1E00, 0x1E01);      // KEEP, KEEP, REPLACE
+            gl.stencil_mask_separate(face, write_mask);
+          }
+        };
+        gl.viewport(0, 0, 8, 8);
+        gl.clear_color(0, 0, 0, 1);
+        gl.clear_depth(1.0f);
+        gl.clear_stencil(0);
+        gl.clear(0x4000 | 0x100 | 0x400);
+        gl.enable(0x0B71, true);      // DEPTH_TEST
+        gl.depth_func(0x0203);        // LEQUAL
+        gl.depth_mask(true);
+        gl.enable(0x0B90, true);      // STENCIL_TEST
+        // Left half: red at depth 0.5, writes stencil 3.
+        state(0x0207, 3, 0xFF);
+        const Vertex left[] = {{-1, -1, 0.5f, 1, 0, 0, 1}, {0, -1, 0.5f, 1, 0, 0, 1}, {0, 1, 0.5f, 1, 0, 0, 1},
+                               {-1, -1, 0.5f, 1, 0, 0, 1}, {0, 1, 0.5f, 1, 0, 0, 1}, {-1, 1, 0.5f, 1, 0, 0, 1}};
+        draw(left, 6);
+        // Whole target: blue at depth 0.25 where the stencil is 0 (the right half).
+        state(0x0202, 0, 0);      // EQUAL, ref 0, no stencil writes
+        const Vertex all[] = {{-1, -1, 0.25f, 0, 0, 1, 1}, {1, -1, 0.25f, 0, 0, 1, 1}, {1, 1, 0.25f, 0, 0, 1, 1},
+                              {-1, -1, 0.25f, 0, 0, 1, 1}, {1, 1, 0.25f, 0, 0, 1, 1}, {-1, 1, 0.25f, 0, 0, 1, 1}};
+        draw(all, 6);
+        CHECK(gl.get_error() == 0);
+        CHECK(gl.hardware_stats().gpu_draws > 0);
+        CHECK(gl.hardware_stats().cpu_draws == 0);
+        gl.bind_framebuffer(0x8CA8, fbo);
+        gl.bind_framebuffer(0x8CA9, 0);
+        gl.bind_framebuffer(0x8D40, 0);
+        gl.viewport(0, 0, 8, 8);
+        gl.clear_color(0, 1, 0, 1);
+        gl.clear(0x4000);
+        gl.bind_framebuffer(0x8CA8, fbo);
+        gl.bind_framebuffer(0x8CA9, 0);
+        gl.blit_framebuffer(0, 0, 8, 8, 0, 0, 8, 8, 0x4000, 0x2600);
+        CHECK(gl.get_error() == 0);
+        gl.bind_framebuffer(0x8D40, 0);
+        uint8_t left_px[4] = {}, right_px[4] = {};
+        gl.read_pixels(1, 4, 1, 1, 0x1908, 0x1401, ByteView(left_px, 4));
+        gl.read_pixels(6, 4, 1, 1, 0x1908, 0x1401, ByteView(right_px, 4));
+        CHECK(left_px[0] == 255 && left_px[1] == 0 && left_px[2] == 0);
+        CHECK(right_px[0] == 0 && right_px[1] == 0 && right_px[2] == 255);
+
+        // A depth-stencil-only multisampled framebuffer: its clears and draws have no colour attachment and still stay on the device.
+        const uint32_t depth_only = gl.create_framebuffer();
+        gl.bind_framebuffer(0x8D40, depth_only);
+        gl.framebuffer_renderbuffer(0x8D40, 0x8D00, depth_rb);
+        gl.framebuffer_renderbuffer(0x8D40, 0x8D20, depth_rb);
+        CHECK(gl.check_framebuffer_status(0x8D40) == 0x8CD5);
+        CHECK(gl.framebuffer_samples(depth_only) == 4);
+        gl.viewport(0, 0, 8, 8);
+        state(0x0207, 3, 0xFF);
+        gl.clear(0x100 | 0x400);
+        gl.desktop.per_buffer_masks = true;      // (a depth-only draw writes no colour)
+        draw(left, 6);
+        gl.desktop.per_buffer_masks = false;
+        CHECK(gl.get_error() == 0);
+        CHECK(gl.hardware_stats().gpu_draws > 0);
+        CHECK(gl.hardware_stats().cpu_draws == 0);
+        // The depth and stencil the depth-only pass wrote on the device still decide this colour pass: left is kept out by the stencil, right passes.
+        gl.framebuffer_renderbuffer(0x8D40, 0x8CE0, color_rb);
+        CHECK(gl.check_framebuffer_status(0x8D40) == 0x8CD5);
+        gl.clear_color(1, 0, 0, 1);
+        gl.clear(0x4000);
+        state(0x0202, 0, 0);
+        draw(all, 6);
+        CHECK(gl.get_error() == 0);
+        CHECK(gl.hardware_stats().cpu_draws == 0);
+        gl.bind_framebuffer(0x8CA8, depth_only);
+        gl.bind_framebuffer(0x8CA9, 0);
+        gl.bind_framebuffer(0x8D40, 0);
+        gl.clear_color(0, 0, 0, 1);
+        gl.clear(0x4000);
+        gl.bind_framebuffer(0x8CA8, depth_only);
+        gl.bind_framebuffer(0x8CA9, 0);
+        gl.blit_framebuffer(0, 0, 8, 8, 0, 0, 8, 8, 0x4000, 0x2600);
+        CHECK(gl.get_error() == 0);
+        gl.bind_framebuffer(0x8D40, 0);
+        uint8_t only_left[4] = {}, only_right[4] = {};
+        gl.read_pixels(1, 4, 1, 1, 0x1908, 0x1401, ByteView(only_left, 4));
+        gl.read_pixels(6, 4, 1, 1, 0x1908, 0x1401, ByteView(only_right, 4));
+        CHECK(only_left[0] == 255 && only_left[1] == 0 && only_left[2] == 0);
+        CHECK(only_right[0] == 0 && only_right[1] == 0 && only_right[2] == 255);
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 // samplerBuffer draws and fragment gl_Layer / gl_ViewportIndex reads through DxgAccelerator and its adapter: the buffer becomes a typed buffer view on
 // the device (the software device checks the shader only wants texel buffers, not sampled textures), and the geometry stage's layer/viewport reach the
 // fragment shader. No draw may fall back to the CPU.
@@ -2060,6 +2214,7 @@ int main() {
   test_surface_fence_and_binding();
   test_presentation();
   test_multisample_framebuffer();
+  test_multisample_depth_stencil();
   test_buffer_textures_and_fragment_layer();
   test_vertex_ring();
   test_adapter_reporting();

@@ -343,7 +343,8 @@ accumulation images are named allocations of the surface's accelerator target (`
   images of four samples a pixel kept as supersampled images (`Image::ss == 2`, `Image::samples == 4`); the CPU rasterizes them at double size and averages
   the samples. With `AccelLimits::multisample` the device allocates real multisampled images (`create_image_samples`, `AccelState::multisample`,
   `PipelineDesc::multisample`) and resolves them (`resolve_image`), sampling their samples through `2D_MSAA` / `2D_ARRAY_MSAA` views when
-  `AccelLimits::multisample_textures` (and `multisample_arrays`, `multisample_depth_textures`) allow it. Not taken:
+  `AccelLimits::multisample_textures` (and `multisample_arrays`, `multisample_depth_textures`) allow it. A multisampled depth or depth-stencil attachment alone
+  (no colour image) is still cleared and drawn on the device through a blank colour image of the same sample count. Not taken:
   layered and 3D / array framebuffer images, images of different sizes, gaps between draw buffers, `gl_FragColor` into several draw buffers, 8-bit images
   without alpha (their alpha must stay 1), integer targets from a float shader output (the output type must match the target).
 - Mipmapped textures are one device image with all their levels (`Texture::hw_mips`, `hw_mip_texture`; 8-bit RGBA), each level written up when its version
