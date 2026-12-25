@@ -361,6 +361,7 @@ IPipeline* SvgaDevice::create_graphics_pipeline(const GraphicsPipelineDesc& desc
   if (desc.texture_count > kBaseTextureUnits || desc.fragment_shader == nullptr) return nullptr;
   if (!desc.vertex_shader || !desc.fragment_shader || desc.attribute_count > kBaseVertexAttributes || desc.varying_count > kBaseVaryings) return nullptr;
   if (desc.vertex_shader->stage() != ShaderStage::Vertex || desc.fragment_shader->stage() != ShaderStage::Fragment) return nullptr;
+  if (desc.color_target_count == 0 || desc.color_target_count > kMaxRenderTargets) return nullptr;   // (DeviceLimits::color_targets)
   return make<SvgaPipeline>(allocator_, desc);
 }
 void SvgaDevice::destroy_pipeline(IPipeline* pipeline) { destroy(allocator_, static_cast<SvgaPipeline*>(pipeline)); }
@@ -374,7 +375,10 @@ bool SvgaDevice::submit(ICommandBuffer* commands) {
 
   const SvgaPipeline* pipeline = nullptr;
   SvgaImage* color = nullptr;
+  SvgaImage* extra_colors[kMaxRenderTargets - 1] = {};
+  uint32_t target_count = 1;
   SvgaImage* depth = nullptr;
+  Extent2D pass_extent;
   SvgaBuffer* vertex_buffer = nullptr;
   uint64_t vertex_offset = 0;
   SvgaBuffer* index_buffer = nullptr;
@@ -403,19 +407,42 @@ bool SvgaDevice::submit(ICommandBuffer* commands) {
     const RecordedCommand& cmd = recorder.commands()[i];
     switch (cmd.type) {
       case RecordedCommand::Type::BeginRenderPass: {
-        if (in_pass || !cmd.pass.color) return false;
+        if (in_pass) return false;
+        const uint32_t declared = cmd.pass.color_target_count > 0 && cmd.pass.color_target_count <= kMaxRenderTargets ? cmd.pass.color_target_count : 1;
         color = static_cast<SvgaImage*>(cmd.pass.color);
         depth = static_cast<SvgaImage*>(cmd.pass.depth);
-        if (color->format() == Format::D32Float) return false;
+        for (uint32_t n = 0; n + 1 < kMaxRenderTargets; ++n) extra_colors[n] = n + 1 < declared ? static_cast<SvgaImage*>(cmd.pass.extra_colors[n]) : nullptr;
+        auto colour_of = [&](uint32_t n) -> SvgaImage* { return n == 0 ? color : extra_colors[n - 1]; };
+        // (trailing gaps are not targets: a pass is as long as its last colour image)
+        target_count = declared;
+        while (target_count > 1 && !colour_of(target_count - 1)) --target_count;
         if (depth && depth->format() != Format::D32Float) return false;
-        const Extent2D e = color->extent();
-        const uint32_t targets[2][5] = {{cid, kRenderTargetColor0, color->id(), 0, 0},
-                                        {cid, kRenderTargetDepth, depth ? depth->id() : kInvalidId, 0, 0}};
-        command(kCmdSetRenderTarget, targets[0], 5);
-        command(kCmdSetRenderTarget, targets[1], 5);
+        // (a leading gap takes the pass's size from the first colour target present, or the depth image)
+        SvgaImage* first = nullptr;
+        for (uint32_t n = 0; !first && n < target_count; ++n) first = colour_of(n);
+        if (!first && !depth) return false;
+        const Extent2D e = first ? first->extent() : depth->extent();
+        pass_extent = e;
+        if (depth && (depth->extent().width < e.width || depth->extent().height < e.height)) return false;      // (a larger depth target: its top left part, the render area)
+        for (uint32_t n = 0; n < target_count; ++n) {
+          SvgaImage* image = colour_of(n);
+          if (!image) continue;      // (a gap: its render target is left invalid)
+          if (!(image->usage() & kImageColorAttachment) || image->format() == Format::D32Float || image == depth || image->extent().width != e.width ||
+              image->extent().height != e.height)
+            return false;
+          for (uint32_t k = 0; k < n; ++k)
+            if (colour_of(k) == image) return false;
+        }
+        for (uint32_t n = 0; n < kMaxRenderTargets; ++n) {
+          SvgaImage* image = n < target_count ? colour_of(n) : nullptr;
+          const uint32_t rt[] = {cid, kRenderTargetColor0 + n, image ? image->id() : kInvalidId, 0, 0};
+          command(kCmdSetRenderTarget, rt, 5);
+        }
+        const uint32_t depth_rt[] = {cid, kRenderTargetDepth, depth ? depth->id() : kInvalidId, 0, 0};
+        command(kCmdSetRenderTarget, depth_rt, 5);
         viewport({0, 0, static_cast<float>(e.width), static_cast<float>(e.height), 0, 1});
         uint32_t flags = 0;
-        if (cmd.pass.clear_color) flags |= kClearColor;
+        if (first && cmd.pass.clear_color) flags |= kClearColor;   // (the protocol clears every bound colour target; gaps are not bound)
         if (depth && cmd.pass.clear_depth) flags |= kClearDepth;
         if (depth && depth->has_stencil() && cmd.pass.clear_stencil) flags |= kClearStencil;
         if (flags) {
@@ -514,7 +541,7 @@ bool SvgaDevice::submit(ICommandBuffer* commands) {
         break;
       case RecordedCommand::Type::SetScissor: {
         if (!in_pass) return false;
-        const Extent2D e = color->extent();
+        const Extent2D e = pass_extent;
         const int64_t x0 = cmd.scissor.x > 0 ? cmd.scissor.x : 0, y0 = cmd.scissor.y > 0 ? cmd.scissor.y : 0;
         int64_t x1 = int64_t{cmd.scissor.x} + cmd.scissor.width, y1 = int64_t{cmd.scissor.y} + cmd.scissor.height;
         if (x1 > e.width) x1 = e.width;
@@ -540,9 +567,13 @@ bool SvgaDevice::submit(ICommandBuffer* commands) {
           }
           constants_dirty = false;
         }
+        if (pipeline->desc().color_target_count > target_count) return false;   // (the pass has fewer colour targets than the shader writes)
         const uint32_t texture_count = pipeline->desc().texture_count;
-        for (uint32_t u = 0; u < texture_count; ++u)
-          if (!textures[u].image || textures[u].image == color || textures[u].image == depth) return false;   // (unbound, or drawn into by this pass)
+        for (uint32_t u = 0; u < texture_count; ++u) {
+          if (!textures[u].image) return false;   // (unbound)
+          for (uint32_t n = 0; n < target_count; ++n)
+            if (textures[u].image == (n == 0 ? color : extra_colors[n - 1]) || textures[u].image == depth) return false;   // (drawn into by this pass)
+        }
         if (textures_dirty && texture_count) {
           for (uint32_t u = 0; u < texture_count; ++u) {
             const SamplerDesc& sd = textures[u].sampler;

@@ -351,9 +351,10 @@ accumulation images are named allocations of the surface's accelerator target (`
   (no colour image) is still cleared and drawn on the device through a blank colour image of the same sample count. Not taken:
   layered colour targets and 3D / array framebuffer images (a layer of a depth array is taken above), images of different sizes, 8-bit images
   without alpha (their alpha must stay 1), integer targets from a float shader output (the output type must match the target). Mixed-format colour targets are
-  taken, a gap between draw buffers is taken on devices with `AccelLimits::draw_buffer_gaps` (`AccelAttachments::colors[i]` 0: the output is discarded; Dxgkrnl
-  passes `kNoAllocation` for the gap and the software device sets `kFeature4ColorTargetGaps`), and a legacy `gl_FragColor` writes every draw buffer the device has
-  (`TgsiStages::frag_color_broadcast` puts the same value in `COLOR[0 .. limits.colors - 1]`).
+  taken, a gap between or before draw buffers is taken on devices with `AccelLimits::draw_buffer_gaps` (`AccelAttachments::colors[i]` 0: the output is discarded;
+  Dxgkrnl passes `kNoAllocation` for the gap, and the software, virgl, Venus and SVGA3D devices set `kFeature4ColorTargetGaps`), and a legacy `gl_FragColor`
+  writes every draw buffer the device has (`TgsiStages::frag_color_broadcast` puts the same value in `COLOR[0 .. limits.colors - 1]`). A depth-only pass (no colour
+  image) still uses the device's blank colour image.
 - Mipmapped textures are one device image with all their levels (`Texture::hw_mips`, `hw_mip_texture`; 8-bit RGBA), each level written up when its version
   changes; the filter within and between levels, LOD range and bias go with the sampler (`textureLod` is TXL, a bias TXB). Mirrored repeat is the device's too.
   3D, cube and 2D array textures are layered device textures (`IAccelerator::create_layered`, `Texture::hw_layers`, `hw_layered_texture`; 8-bit RGBA, their

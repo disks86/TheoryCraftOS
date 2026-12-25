@@ -2832,8 +2832,8 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
                                  (graphics::kMaxColorTargets + 3) + webgl::kAccelMaxStreamOutputBuffers;
   if (!ensure_stream_room(need_allocs, constants.size() + 512 + 64 * webgl::kAccelMaxStreamOutputBuffers)) return false;
   if (!apply_predicate()) return false;
-  const uint32_t ci = stream_allocs_.add(color0);
-  if (ci == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+  const uint32_t ci = color0 ? stream_allocs_.add(color0) : dxgk::kNoAllocation;
+  if (ci == 0xFFFFFFFFu && color0) return failed("out of memory for the allocation list");
   uint32_t ei[graphics::kMaxColorTargets - 1] = {};
   for (uint32_t i = 0; i + 1 < color_count; ++i) {
     if (!extra_colors[i]) {
@@ -3027,13 +3027,6 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
   if (!samples) samples = 1;
   uint32_t count = a.color_count;
   while (count > 0 && !colors[count - 1]) --count;
-  if (count > 0 && !colors[0]) {
-    // (target 0 is a gap: the device still needs a colour image for target 0, so an internal blank takes its place)
-    const dxgk::Handle b = blank_for(w, h, samples);
-    if (!b) return failed("the device refused a blank colour image");
-    colors[0] = b;
-    any_noninteger = true;
-  }
   const bool clear_color = color && count > 0 && present > 0;
   const bool clear_depth = depth && dep != 0;
   const bool clear_stencil = dep != 0 && a.stencil_clear >= 0 && a.stencil_clear <= 255 && limits_.stencil;
@@ -3048,8 +3041,8 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
   }
   if (!ensure_stream_room(graphics::kMaxColorTargets + 1, 128)) return false;
   if (!apply_predicate()) return false;
-  const uint32_t ci = stream_allocs_.add(colors[0]);
-  if (ci == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+  const uint32_t ci = colors[0] ? stream_allocs_.add(colors[0]) : dxgk::kNoAllocation;
+  if (ci == 0xFFFFFFFFu && colors[0]) return failed("out of memory for the allocation list");
   uint32_t ei[graphics::kMaxColorTargets - 1] = {};
   const uint32_t pass_count = count ? count : 1;
   for (uint32_t i = 1; i < pass_count; ++i) {
@@ -3146,12 +3139,6 @@ bool DxgAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t prog
     masked.color_mask = 0;
     masked.per_target = false;
     return draw_pass(colors[0], nullptr, 1, dep, w, h, program, masked, vertices, vertex_count, constants, samples, a.depth_layer);
-  }
-  if (!colors[0]) {
-    // (target 0 is a gap: an internal blank image takes its place, and its colour output is discarded)
-    const dxgk::Handle b = blank_for(w, h, samples);
-    if (!b) return failed("the device refused a blank colour image");
-    colors[0] = b;
   }
   return draw_pass(colors[0], colors + 1, count, dep, w, h, program, state, vertices, vertex_count, constants, samples, a.depth_layer);
 }

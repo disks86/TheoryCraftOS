@@ -37,7 +37,15 @@ class SvgaDevice final : public IGraphicsDevice {
   // Creates the 3D context. False if the host refuses or there is no staging memory.
   bool initialize();
 
-  DeviceInfo info() const override { return {"SVGA3D (VMware)", DeviceKind::VirtualGpu, true}; }
+  // Four colour render targets at once (SVGA3D_RT_COLOR0 .. COLOR3) and colour target gaps (a bound target left invalid).
+  static constexpr uint32_t kMaxRenderTargets = 4;
+  DeviceInfo info() const override {
+    DeviceInfo i{"SVGA3D (VMware)", DeviceKind::VirtualGpu, true};
+    i.features = kFeatureMultipleTargets;
+    i.limits.color_targets = kMaxRenderTargets;
+    i.features4 = kFeature4ColorTargetGaps;
+    return i;
+  }
 
   IBuffer* create_buffer(uint64_t size, uint32_t usage) override;
   void destroy_buffer(IBuffer* buffer) override;

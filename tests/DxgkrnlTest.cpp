@@ -3022,12 +3022,14 @@ class SpyDevice final : public graphics::IGraphicsDevice {
   uint32_t feature_mask = 0xFFFFFFFFu;   // the features the device lets through
   uint32_t feature2_mask = 0xFFFFFFFFu;  // ... and of the second word
   uint32_t feature3_mask = 0xFFFFFFFFu;  // ... and of the third
+  uint32_t feature4_mask = 0xFFFFFFFFu;  // ... and of the fourth
   bool no_blend_constant = false;        // the device says it has no constant blend factors
   graphics::DeviceInfo info() const override {
     graphics::DeviceInfo i = inner_.info();
     i.features &= feature_mask;
     i.features2 &= feature2_mask;
     i.features3 &= feature3_mask;
+    i.features4 &= feature4_mask;
     if (no_blend_constant) i.blend_constant = false;
     if (limit) i.max_push_constant_bytes = limit;
     return i;
@@ -7776,6 +7778,87 @@ void test_eight_color_targets() {
   CHECK(e.kernel.create_pipeline(kPid, e.dev, pd, &pipe) == status::kSuccess);
   pd.color_target_count = 9;
   CHECK(e.kernel.create_pipeline(kPid, e.dev, pd, &pipe) == status::kInvalidParameter);
+}
+
+// Colour target gaps (kFeature4ColorTargetGaps): leading and interior gaps skip absent targets, clear the present ones, draw with target 0 a gap,
+// and a device that does not advertise the feature is refused the pass (the kernel checks AdapterCaps::features4).
+void test_color_target_gaps() {
+  Env e;
+  CHECK((e.device.info().features4 & graphics::kFeature4ColorTargetGaps) != 0);
+  Handle rt[4] = {};
+  for (Handle& h : rt) h = e.alloc(kTarget, Format::A8R8G8B8, 4, 4);
+  CHECK(e.fill(rt[0], 0xFFFF0000u) && e.fill(rt[2], 0xFF00FF00u));
+  {
+    CommandWriter w(e.allocator);
+    // targets 0 and 2 are gaps; 1 and 3 are present
+    w.begin_pass_targets(kNoAllocation, {1, kNoAllocation, 3}, kNoAllocation, kPassClearColor, {0, 0, 1, 1}, 1.0f, 0);
+    w.end_pass();
+    CHECK(w.ok());
+    CHECK(e.render(w, {rt[0], rt[1], rt[2], rt[3]}) == status::kSuccess);
+  }
+  CHECK(e.pixel(rt[1], 1, 1) == 0xFF0000FFu && e.pixel(rt[3], 1, 1) == 0xFF0000FFu);   // (blue)
+  CHECK(e.pixel(rt[0], 1, 1) == 0xFFFF0000u && e.pixel(rt[2], 1, 1) == 0xFF00FF00u);   // (the gaps' allocations are not cleared)
+  Handle vb = e.buffer(kAllocVertexBuffer, 3 * 28), ds = e.alloc(kAllocDepthStencil, Format::D32Float, 4, 4);
+  Handle pipe = make_colored_pipeline(e);
+  CHECK(write_triangle(e, vb, 1, 0, 0));
+  const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  {
+    CommandWriter w(e.allocator);
+    // target 0 is a gap, target 1 (rt[0]) and the depth buffer are present
+    w.begin_pass_targets(kNoAllocation, {0}, 1, kPassClearColor | kPassClearDepth, {0, 1, 0, 1}, 1.0f, 0);
+    w.bind_pipeline(pipe);
+    w.bind_vertex_buffer(2);
+    w.push_constants(floats(identity, 16));
+    w.set_viewport({0, 0, 4, 4, 0, 1});
+    w.set_scissor({0, 0, 4, 4});
+    w.draw(3);
+    w.end_pass();
+    CHECK(w.ok() && e.render(w, {rt[0], ds, vb}) == status::kSuccess);
+  }
+  CHECK(e.pixel(rt[0], 1, 1) == 0xFF00FF00u);   // (green clear; the draw's output went to the gap)
+  {
+    CommandWriter w(e.allocator);
+    // a depth-only pass has no colour target at all
+    w.begin_pass_targets(kNoAllocation, {}, 0, kPassClearColor | kPassClearDepth, {1, 0, 0, 1}, 1.0f, 0);
+    w.end_pass();
+    CHECK(w.ok() && e.render(w, {ds}) == status::kSuccess);
+  }
+  {
+    HostAllocator allocator;
+    FakeScreen screen(8, 6);
+    graphics::SoftwareDevice software(allocator, &screen);
+    SpyDevice limited(software);
+    limited.feature4_mask = ~graphics::kFeature4ColorTargetGaps;
+    Kernel kernel(allocator);
+    AdapterConfig c;
+    c.display = &screen;
+    CHECK(kernel.add_adapter(limited, c) == 0);
+    Handle adapter = 0, dev = 0, ctx = 0;
+    CHECK(kernel.open_process(kPid2) == status::kSuccess && kernel.open_adapter_from_index(kPid2, 0, &adapter) == status::kSuccess &&
+          kernel.create_device(kPid2, adapter, &dev) == status::kSuccess && kernel.create_context(kPid2, dev, ContextPriority::Normal, &ctx) == status::kSuccess);
+    AdapterCaps caps;
+    CHECK(kernel.query_adapter_caps(kPid2, adapter, &caps) == status::kSuccess && !(caps.features4 & graphics::kFeature4ColorTargetGaps));
+    AllocationDesc d;
+    d.flags = kTarget, d.format = Format::A8R8G8B8, d.width = d.height = 4;
+    Handle a = 0, b = 0;
+    CHECK(kernel.create_allocation(kPid2, dev, d, &a) == status::kSuccess && kernel.create_allocation(kPid2, dev, d, &b) == status::kSuccess);
+    const Handle list[2] = {a, b};
+    CommandWriter interior(allocator);
+    // target 0 a, target 1 a gap, target 2 b (a present target after the gap)
+    interior.begin_pass_targets(0, {kNoAllocation, 1}, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+    interior.end_pass();
+    CHECK(kernel.render(kPid2, ctx, interior.view(), ArrayView<const Handle>(list, 2)) == status::kInvalidParameter);
+    CommandWriter leading(allocator);
+    leading.begin_pass_targets(kNoAllocation, {0}, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+    leading.end_pass();
+    CHECK(kernel.render(kPid2, ctx, leading.view(), ArrayView<const Handle>(list, 2)) == status::kInvalidParameter);
+    // (a trailing gap is trimmed: it is not a gap of the pass, and the feature is not needed)
+    CommandWriter trailing(allocator);
+    trailing.begin_pass_targets(0, {kNoAllocation}, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+    trailing.end_pass();
+    CHECK(kernel.render(kPid2, ctx, trailing.view(), ArrayView<const Handle>(list, 2)) == status::kSuccess);
+    kernel.close_process(kPid2);
+  }
 }
 
 // Root unordered access views and root constants for a compute shader.
@@ -15369,6 +15452,7 @@ int main() {
   test_reserved_texel_sizes();
   test_device_limits();
   test_eight_color_targets();
+  test_color_target_gaps();
   test_d3d12_compute();
   test_d3d12_buffer_views();
   test_d3d12_buffer_views_in_draw();

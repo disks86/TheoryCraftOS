@@ -539,6 +539,115 @@ int main() {
       else device.destroy_image(image);
     }
   }
+  // Colour target gaps (kFeature4ColorTargetGaps): leading and interior gaps in a dynamic rendering pass. Clear-only checks interior gaps skip
+  // absent attachments; the draw checks a leading gap (target 0 discarded) with a pipeline that writes four targets, and a depth-only pass.
+  {
+    static const char kGapVs[] = "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\n  0: MOV OUT[0], IN[0]\n  1: END\n";
+    static const char kGapFs[] = "FRAG\nDCL OUT[0], COLOR\nDCL OUT[1], COLOR[1]\nIMM[0] FLT32 {1.000000000000, 0.000000000000, 0.000000000000, 1.000000000000}\n"
+                                  "IMM[1] FLT32 {0.000000000000, 0.000000000000, 1.000000000000, 1.000000000000}\n"
+                                  "  0: MOV OUT[0], IMM[0]\n  1: MOV OUT[1], IMM[1]\n  2: END\n";
+    bool ok = (device.info().features4 & graphics::kFeature4ColorTargetGaps) != 0;
+    graphics::ShaderModuleDesc vd, fd;
+    vd.stage = graphics::ShaderStage::Vertex, vd.tgsi = kGapVs;
+    fd.stage = graphics::ShaderStage::Fragment, fd.tgsi = kGapFs;
+    graphics::IShaderModule* vs = device.create_shader_module(vd);
+    graphics::IShaderModule* fs = device.create_shader_module(fd);
+    graphics::GraphicsPipelineDesc pd;
+    pd.vertex_shader = vs, pd.fragment_shader = fs, pd.vertex_stride = 16, pd.attribute_count = 1;
+    pd.attributes[0] = {0, graphics::VertexFormat::Float4, 0};
+    pd.cull_mode = graphics::CullMode::None;
+    pd.color_target_count = 4;
+    graphics::IPipeline* pipe = vs && fs ? device.create_graphics_pipeline(pd) : nullptr;
+    const float tri[12] = {-1, -1, 0.5f, 1, 3, -1, 0.5f, 1, -1, 3, 0.5f, 1};
+    graphics::IBuffer* vb = device.create_buffer(sizeof tri, graphics::kBufferVertex);
+    if (vb) {
+      memcpy(vb->map().data(), tri, sizeof tri);
+      vb->unmap();
+    }
+    graphics::IImage* a = device.create_image({{4, 4}, graphics::Format::B8G8R8A8Unorm, graphics::kImageColorAttachment | graphics::kImageSampled});
+    graphics::IImage* b = device.create_image({{4, 4}, graphics::Format::B8G8R8A8Unorm, graphics::kImageColorAttachment | graphics::kImageSampled});
+    graphics::IImage* depth = device.create_image({{4, 4}, graphics::Format::D32Float, graphics::kImageDepthAttachment});
+    graphics::ICommandBuffer* cb = device.create_command_buffer();
+    ok = ok && vs && fs && pipe && vb && a && b && depth && cb;
+    auto pixels_are = [](graphics::IImage* image, uint32_t want) {
+      uint32_t px[16] = {};
+      if (!image->read_pixels(ArrayView<uint32_t>(px, 16))) return false;
+      for (uint32_t p : px)
+        if (p != want) return false;
+      return true;
+    };
+    if (ok) {
+      // Interior gap: target 0 a, target 1 absent, target 2 b.
+      graphics::RenderPassBegin clear;
+      clear.color = a;
+      clear.extra_colors[0] = nullptr;
+      clear.extra_colors[1] = b;
+      clear.color_target_count = 3;
+      clear.clear_color = true;
+      clear.clear_color_value = {1, 0, 0, 1};
+      cb->begin();
+      cb->begin_render_pass(clear);
+      cb->end_render_pass();
+      const bool ended = cb->end(), submitted = ended && device.submit(cb);
+      ok = submitted && pixels_are(a, 0xFFFF0000u) && pixels_are(b, 0xFFFF0000u);
+      if (!ok) {
+        uint32_t pa[16] = {}, pb[16] = {};
+        const bool ra = a->read_pixels(ArrayView<uint32_t>(pa, 16)), rb = b->read_pixels(ArrayView<uint32_t>(pb, 16));
+        printf("  colour target gaps: interior clear failed (ended %d submitted %d read %d/%d a 0x%08x b 0x%08x)\n", ended, submitted, ra, rb, pa[0], pb[0]);
+      }
+    }
+    if (ok) {
+      // Leading and interior gaps: target 0 scattered, target 1 a, target 2 absent, target 3 b; the shader writes target 0 (dropped) and target 1 (blue).
+      graphics::RenderPassBegin pass;
+      pass.color = nullptr;
+      pass.extra_colors[0] = a;
+      pass.extra_colors[1] = nullptr;
+      pass.extra_colors[2] = b;
+      pass.color_target_count = 4;
+      pass.depth = depth;
+      pass.clear_color = true;
+      pass.clear_color_value = {0, 1, 0, 1};
+      pass.clear_depth = true;
+      pass.clear_depth_value = 1.0f;
+      cb->begin();
+      cb->begin_render_pass(pass);
+      cb->bind_pipeline(pipe);
+      cb->bind_vertex_buffer(vb);
+      cb->draw(3);
+      cb->end_render_pass();
+      const bool ended = cb->end(), submitted = ended && device.submit(cb);
+      ok = submitted && pixels_are(a, 0xFF0000FFu) && pixels_are(b, 0xFF00FF00u);
+      if (!ok) {
+        uint32_t pa[16] = {}, pb[16] = {};
+        const bool ra = a->read_pixels(ArrayView<uint32_t>(pa, 16)), rb = b->read_pixels(ArrayView<uint32_t>(pb, 16));
+        printf("  colour target gaps: leading gap draw failed (ended %d submitted %d read %d/%d a 0x%08x b 0x%08x)\n", ended, submitted, ra, rb, pa[0], pb[0]);
+      }
+    }
+    if (ok) {
+      // A depth-only pass: no colour target at all.
+      graphics::RenderPassBegin only_depth;
+      only_depth.color = nullptr;
+      only_depth.depth = depth;
+      only_depth.clear_color = true;
+      only_depth.clear_depth = true;
+      only_depth.clear_depth_value = 1.0f;
+      cb->begin();
+      cb->begin_render_pass(only_depth);
+      cb->end_render_pass();
+      ok = cb->end() && device.submit(cb);
+      if (!ok) printf("  colour target gaps: depth-only pass failed\n");
+    }
+    printf("  colour target gaps: %s\n", ok ? "right" : "FAILED");
+    if (!ok) ++g_failed;
+    if (cb) device.destroy_command_buffer(cb);
+    if (depth) device.destroy_image(depth);
+    if (b) device.destroy_image(b);
+    if (a) device.destroy_image(a);
+    if (vb) device.destroy_buffer(vb);
+    if (pipe) device.destroy_pipeline(pipe);
+    if (fs) device.destroy_shader_module(fs);
+    if (vs) device.destroy_shader_module(vs);
+  }
   // the Direct3D layer's scenes
   {
     graphics::SoftwareDevice reference(allocator, &screen);

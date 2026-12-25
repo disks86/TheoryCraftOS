@@ -271,6 +271,7 @@ struct VenusEncoding {
   VenusImage* depth_ = nullptr;
   Extent2D extent_;
   uint32_t layers_ = 1;
+  uint32_t samples_ = 1;
   // bindings
   VenusPipeline* pipeline_ = nullptr;          // graphics
   VenusPipeline* compute_ = nullptr;
@@ -923,34 +924,52 @@ bool VenusCommands::retire() {
   return true;
 }
 
-// The pass's attachments, cleared or kept (VirglDevice's refusals: a colour target is needed, depth is D32F, the extents agree, no gaps in the extra targets).
+// The pass's attachments, cleared or kept (VirglDevice's refusals: at least one colour or depth target, depth is D32F, the extents agree; gaps are null attachments).
 bool VenusCommands::begin_pass(const RenderPassBegin& p) {
-  if (in_pass_ || !p.color) return VENUS_SUBMIT_FAILED;
-  VenusImage* color = static_cast<VenusImage*>(p.color);
-  if (!(color->desc().usage & kImageColorAttachment) || color->format() == Format::D32Float) return VENUS_SUBMIT_FAILED;
+  if (in_pass_) return VENUS_SUBMIT_FAILED;
+  const uint32_t declared = p.color_target_count > 0 && p.color_target_count <= kMaxColorTargets ? p.color_target_count : 1;
+  for (VenusImage*& t : targets_) t = nullptr;
+  targets_[0] = static_cast<VenusImage*>(p.color);
+  for (uint32_t i = 0; i + 1 < declared; ++i) targets_[i + 1] = static_cast<VenusImage*>(p.extra_colors[i]);
+  // (trailing gaps are not targets: a pass is as long as its last colour image)
+  uint32_t count = declared;
+  while (count > 1 && !targets_[count - 1]) --count;
+  target_count_ = count;
   VenusImage* depth = static_cast<VenusImage*>(p.depth);
   if (depth && (depth->format() != Format::D32Float || !(depth->desc().usage & kImageDepthAttachment))) return VENUS_SUBMIT_FAILED;
-  if (p.level[0] >= color->mip_levels() || (depth && p.level[kMaxColorTargets] >= depth->mip_levels())) return VENUS_SUBMIT_FAILED;
-  const Extent2D e = {mip_extent(color->extent().width, p.level[0]), mip_extent(color->extent().height, p.level[0])};
-  if (depth && (mip_extent(depth->extent().width, p.level[kMaxColorTargets]) < e.width || mip_extent(depth->extent().height, p.level[kMaxColorTargets]) < e.height)) return VENUS_SUBMIT_FAILED;      // (a larger depth target: its top left part, the render area)
-  if (depth && depth->desc().samples != color->desc().samples) return VENUS_SUBMIT_FAILED;
-  targets_[0] = color;
-  target_count_ = 1;
-  bool gap = false;
-  for (uint32_t i = 0; i < kMaxColorTargets - 1; ++i) {
-    VenusImage* x = static_cast<VenusImage*>(p.extra_colors[i]);
-    if (!x) {
-      gap = true;
-      continue;
+  // (a leading gap takes the pass's size and sample count from the first colour target present, or the depth image)
+  VenusImage* first_color = nullptr;
+  uint32_t first_index = 0;
+  for (uint32_t t = 0; t < target_count_; ++t)
+    if (targets_[t]) {
+      first_color = targets_[t];
+      first_index = t;
+      break;
     }
-    if (gap || !(x->desc().usage & kImageColorAttachment) || x->format() == Format::D32Float || x == color || x == depth) return VENUS_SUBMIT_FAILED;
-    for (uint32_t j = 0; j < target_count_; ++j)
-      if (targets_[j] == x) return VENUS_SUBMIT_FAILED;
-    if (p.level[i + 1] >= x->mip_levels() || mip_extent(x->extent().width, p.level[i + 1]) != e.width || mip_extent(x->extent().height, p.level[i + 1]) != e.height ||
-        x->desc().samples != color->desc().samples)
-      return VENUS_SUBMIT_FAILED;
-    targets_[target_count_++] = x;
+  if (!first_color && !depth) return VENUS_SUBMIT_FAILED;
+  Extent2D e;
+  uint32_t samples = 1;
+  if (first_color) {
+    if (p.level[first_index] >= first_color->mip_levels()) return VENUS_SUBMIT_FAILED;
+    e = {mip_extent(first_color->extent().width, p.level[first_index]), mip_extent(first_color->extent().height, p.level[first_index])};
+    samples = first_color->desc().samples;
+  } else {
+    if (p.level[kMaxColorTargets] >= depth->mip_levels()) return VENUS_SUBMIT_FAILED;
+    e = {mip_extent(depth->extent().width, p.level[kMaxColorTargets]), mip_extent(depth->extent().height, p.level[kMaxColorTargets])};
+    samples = depth->desc().samples;
   }
+  for (uint32_t t = 0; t < target_count_; ++t) {
+    VenusImage* x = targets_[t];
+    if (!x) continue;      // (a gap)
+    if (!(x->desc().usage & kImageColorAttachment) || x->format() == Format::D32Float || x == depth) return VENUS_SUBMIT_FAILED;
+    for (uint32_t j = 0; j < t; ++j)
+      if (targets_[j] == x) return VENUS_SUBMIT_FAILED;
+    if (p.level[t] >= x->mip_levels() || mip_extent(x->extent().width, p.level[t]) != e.width || mip_extent(x->extent().height, p.level[t]) != e.height || x->desc().samples != samples)
+      return VENUS_SUBMIT_FAILED;
+  }
+  if (depth && (p.level[kMaxColorTargets] >= depth->mip_levels() || mip_extent(depth->extent().width, p.level[kMaxColorTargets]) < e.width ||
+                mip_extent(depth->extent().height, p.level[kMaxColorTargets]) < e.height || depth->desc().samples != samples))
+    return VENUS_SUBMIT_FAILED;      // (a larger depth target: its top left part, the render area)
   for (uint32_t t = 0; t <= kMaxColorTargets; ++t) {
     VenusImage* img = t == kMaxColorTargets ? depth : t < target_count_ ? targets_[t] : nullptr;
     if (!img) continue;
@@ -961,9 +980,10 @@ bool VenusCommands::begin_pass(const RenderPassBegin& p) {
   pass_ = p;
   depth_ = depth;
   extent_ = e;
+  samples_ = samples;
   layers_ = p.layer_count[0];
   for (uint32_t t = 1; t < target_count_; ++t)
-    if (p.layer_count[t] > layers_) layers_ = p.layer_count[t];
+    if (targets_[t] && p.layer_count[t] > layers_) layers_ = p.layer_count[t];
   if (depth && p.layer_count[kMaxColorTargets] > layers_) layers_ = p.layer_count[kMaxColorTargets];
   in_pass_ = true;
   constants_dirty_ = true;   // (the pass's samples are in the constant block)
@@ -977,6 +997,10 @@ bool VenusCommands::begin_pass(const RenderPassBegin& p) {
   VkRenderingAttachmentInfo colors[kMaxColorTargets];
   for (uint32_t t = 0; t < target_count_; ++t) {
     colors[t] = vk_struct<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    if (!targets_[t]) {
+      colors[t].imageView = VK_NULL_HANDLE;      // (a gap: the position stays, the attachment is unused)
+      continue;
+    }
     colors[t].imageView = targets_[t]->target_view(p.level[t], p.first_layer[t], p.layer_count[t]);
     colors[t].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     colors[t].loadOp = p.clear_color ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -1023,6 +1047,10 @@ bool VenusCommands::resume_rendering() {
   VkRenderingAttachmentInfo colors[kMaxColorTargets];
   for (uint32_t t = 0; t < target_count_; ++t) {
     colors[t] = vk_struct<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    if (!targets_[t]) {
+      colors[t].imageView = VK_NULL_HANDLE;
+      continue;
+    }
     colors[t].imageView = targets_[t]->target_view(pass_.level[t], pass_.first_layer[t], pass_.layer_count[t]);
     colors[t].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     colors[t].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, colors[t].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1095,7 +1123,7 @@ uint32_t VenusCommands::constants_offset(bool* ok, uint32_t rows) {
     sampler_compare_constant(textures_[u].image ? textures_[u].sampler.compare : CompareOp::Never, textures_[u].image && textures_[u].sampler.filter == Filter::Linear, row);
     (void)block.subview(uint64_t{kSamplerCompareRegister + u} * 16, 16).copy_from(ConstByteView(reinterpret_cast<const uint8_t*>(row), 16));   // (four floats' bytes)
   }
-  const uint32_t samples = in_pass_ && targets_[0] ? targets_[0]->desc().samples : 1u;
+  const uint32_t samples = in_pass_ ? samples_ : 1u;
   // (and which samples are at the pixel's centre, for GetSamplePosition: bit u the texture of unit u, bit kRasterizerCentreBit the pass's - images made with
   // ImageDesc::centre_samples, the pass's unless positions were set for its count)
   uint32_t centred = centre_pass() && !positions_set() ? 1u << kRasterizerCentreBit : 0u;
@@ -1145,9 +1173,9 @@ bool VenusCommands::key_for(VenusPipeline& p, VenusVariantKey* key) {
     }
   }
   if (!p.compute()) {
-    for (uint32_t t = 0; t < target_count_; ++t) key->color_format[t] = targets_[t]->vk_format();
+    for (uint32_t t = 0; t < target_count_; ++t) key->color_format[t] = targets_[t] ? targets_[t]->vk_format() : VK_FORMAT_UNDEFINED;
     key->depth_format = depth_ ? depth_->vk_format() : 0;
-    key->samples = targets_[0]->desc().samples;
+    key->samples = samples_;
     key->topology = static_cast<uint32_t>(topology_);
     key->patch_points = topology_ == PrimitiveTopology::PatchList ? patch_points_ : 0;
     if (custom_locations()) key->flags |= kVariantSampleLocations;
@@ -1982,17 +2010,19 @@ bool VenusCommands::set_sample_positions_now(uint32_t samples, uint32_t pixels, 
 // those locations (set_sample_locations).
 bool VenusCommands::custom_locations() const {
   if (!in_pass_ || !pipeline_ || target_count_ == 0) return false;
-  const uint32_t samples = targets_[0]->desc().samples;
-  if (samples > 1 && !pipeline_->desc().multisample) return false;
+  if (samples_ > 1 && !pipeline_->desc().multisample) return false;
   return positions_set() || centre_pass();
 }
 // Whether positions were set for the pass's sample count.
 bool VenusCommands::positions_set() const {
-  return positions_pixels_ != 0 && target_count_ != 0 && positions_samples_ == targets_[0]->desc().samples;
+  return positions_pixels_ != 0 && target_count_ != 0 && positions_samples_ == samples_;
 }
 // Whether the pass's targets are of the centre pattern.
 bool VenusCommands::centre_pass() const {
-  return in_pass_ && target_count_ != 0 && targets_[0] && (targets_[0]->desc().centre_samples || (depth_ && depth_->desc().centre_samples));
+  if (!in_pass_ || target_count_ == 0) return false;
+  for (uint32_t t = 0; t < target_count_; ++t)
+    if (targets_[t] && targets_[t]->desc().centre_samples) return true;
+  return depth_ && depth_->desc().centre_samples;
 }
 
 void VenusCommands::set_sample_locations() {
@@ -2000,7 +2030,7 @@ void VenusCommands::set_sample_locations() {
   // Direct3D's order - upper left, upper right, lower left, lower right -, which is Vulkan's: pixel (x, y) of the grid at (x + y * 2) * samples)
   VkSampleLocationEXT at[kMaxSamplePositions];
   const bool set = positions_set();   // (else a centre pattern pass: every sample of its count at the centre)
-  const uint32_t samples = set ? positions_samples_ : targets_[0]->desc().samples, pixels = set ? positions_pixels_ : 1u;
+  const uint32_t samples = set ? positions_samples_ : samples_, pixels = set ? positions_pixels_ : 1u;
   const uint32_t n = samples * pixels;
   for (uint32_t i = 0; i < n && i < kMaxSamplePositions; ++i) at[i] = set ? VkSampleLocationEXT{(positions_[i].x + 8) / 16.0f, (positions_[i].y + 8) / 16.0f} : VkSampleLocationEXT{0.5f, 0.5f};
   VkSampleLocationsInfoEXT info = vk_struct<VkSampleLocationsInfoEXT>(VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT);

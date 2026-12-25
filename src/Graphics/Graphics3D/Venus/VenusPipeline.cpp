@@ -936,6 +936,10 @@ bool VenusPipeline::make_graphics(Variant& v, const VkPipelineShaderStageCreateI
   }
   for (uint32_t t = 0; t < targets && t < kMaxColorTargets; ++t) {
     VkPipelineColorBlendAttachmentState& b = blends[t];
+    if (v.key.color_format[t] == VK_FORMAT_UNDEFINED) {
+      b = {};      // (a gap: the attachment is unused, and so is its blend state)
+      continue;
+    }
     if (t == 0 || !d.independent_blend) {
       b = first;
     } else {

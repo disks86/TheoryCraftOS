@@ -3250,33 +3250,56 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
     const RecordedCommand& cmd = recorder.commands()[i];
     switch (cmd.type) {
       case RecordedCommand::Type::BeginRenderPass: {
-        if (in_pass || !cmd.pass.color) return false;
+        if (in_pass) return false;
+        const uint32_t target_count = cmd.pass.color_target_count > 0 && cmd.pass.color_target_count <= kMaxColorTargets ? cmd.pass.color_target_count : 1;
         s.color = static_cast<SoftwareImage*>(cmd.pass.color);
         s.depth = static_cast<SoftwareImage*>(cmd.pass.depth);
-        if (!(s.color->usage() & kImageColorAttachment) || s.color->format() == Format::D32Float) return false;
+        if (s.color && (!(s.color->usage() & kImageColorAttachment) || s.color->format() == Format::D32Float)) return false;
         if (s.depth && s.depth->format() != Format::D32Float) return false;
-        s.sample_count = s.color->samples();
-        if (s.depth && s.depth->samples() != s.sample_count) return false;
-        s.centre_samples = s.color->centre_samples() || (s.depth && s.depth->centre_samples());   // (a pass with a depth buffer alone has a colour image made for it)
         // (every target's level is of one size: the pass's)
         for (uint32_t n = 0; n <= kMaxColorTargets; ++n) s.level[n] = cmd.pass.level[n];
-        if (s.level[0] >= s.color->mip_levels() || (s.depth && s.level[kMaxColorTargets] >= s.depth->mip_levels())) return false;
-        const Extent2D e = s.color->level_extent(s.level[0]);
-        s.extent = e;
-        // (a depth target as large as the pass or larger, whose top left part the pass uses, as Direct3D 9 and OpenGL have it; not a smaller one)
-        if (s.depth && (s.depth->level_extent(s.level[kMaxColorTargets]).width < e.width || s.depth->level_extent(s.level[kMaxColorTargets]).height < e.height)) return false;
-        s.depth_width = s.depth ? s.depth->level_extent(s.level[kMaxColorTargets]).width : e.width;
-        const uint32_t target_count = cmd.pass.color_target_count > 0 && cmd.pass.color_target_count <= kMaxColorTargets ? cmd.pass.color_target_count : 1;
+        if (s.color ? s.level[0] >= s.color->mip_levels() : s.level[0] != 0) return false;
+        if (s.depth && s.level[kMaxColorTargets] >= s.depth->mip_levels()) return false;
         for (SoftwareImage*& extra : s.extra_colors) extra = nullptr;
         for (uint32_t n = 0; n + 1 < target_count; ++n) {
           if (!cmd.pass.extra_colors[n]) continue;      // (a gap)
           SoftwareImage* image = static_cast<SoftwareImage*>(cmd.pass.extra_colors[n]);
           if (!(image->usage() & kImageColorAttachment) || image->format() == Format::D32Float || image == s.color || image == s.depth) return false;
-          if (s.level[n + 1] >= image->mip_levels() || image->level_extent(s.level[n + 1]).width != e.width || image->level_extent(s.level[n + 1]).height != e.height || image->samples() != s.sample_count) return false;
           for (uint32_t k = 0; k < n; ++k)
             if (s.extra_colors[k] == image) return false;
           s.extra_colors[n] = image;
         }
+        // (a leading gap takes its size and sample count from the first colour target present, or the depth image)
+        SoftwareImage* first_color = s.color;
+        uint32_t first_level = s.level[0];
+        for (uint32_t n = 0; !first_color && n + 1 < target_count; ++n)
+          if (s.extra_colors[n]) {
+            first_color = s.extra_colors[n];
+            first_level = s.level[n + 1];
+          }
+        if (!first_color && !s.depth) return false;
+        Extent2D e;
+        if (first_color) {
+          if (first_level >= first_color->mip_levels()) return false;
+          e = first_color->level_extent(first_level);
+          s.sample_count = first_color->samples();
+        } else {
+          e = s.depth->level_extent(s.level[kMaxColorTargets]);
+          s.sample_count = s.depth->samples();
+        }
+        for (uint32_t n = 0; n + 1 < target_count; ++n) {
+          const SoftwareImage* image = s.extra_colors[n];
+          if (!image) continue;
+          if (s.level[n + 1] >= image->mip_levels() || image->level_extent(s.level[n + 1]).width != e.width || image->level_extent(s.level[n + 1]).height != e.height ||
+              image->samples() != s.sample_count)
+            return false;
+        }
+        if (s.depth && s.depth->samples() != s.sample_count) return false;
+        s.centre_samples = (first_color && first_color->centre_samples()) || (s.depth && s.depth->centre_samples());
+        s.extent = e;
+        // (a depth target as large as the pass or larger, whose top left part the pass uses, as Direct3D 9 and OpenGL have it; not a smaller one)
+        if (s.depth && (s.depth->level_extent(s.level[kMaxColorTargets]).width < e.width || s.depth->level_extent(s.level[kMaxColorTargets]).height < e.height)) return false;
+        s.depth_width = s.depth ? s.depth->level_extent(s.level[kMaxColorTargets]).width : e.width;
         // (the layers of each target: within its level; a 2D image has layer 0 alone)
         s.layer = 0;
         for (uint32_t n = 0; n <= kMaxColorTargets; ++n) {
@@ -3657,7 +3680,7 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
       }
       case RecordedCommand::Type::SetScissorAt: {
         if (!in_pass || cmd.unit >= kMaxViewports || cmd.count == 0 || cmd.count > kMaxViewports) return false;
-        const Extent2D e = s.color->extent();
+        const Extent2D e = s.extent;
         const int64_t x0 = cmd.scissor.x > 0 ? cmd.scissor.x : 0, y0 = cmd.scissor.y > 0 ? cmd.scissor.y : 0;
         int64_t x1 = int64_t{cmd.scissor.x} + cmd.scissor.width, y1 = int64_t{cmd.scissor.y} + cmd.scissor.height;
         if (x1 > e.width) x1 = e.width;

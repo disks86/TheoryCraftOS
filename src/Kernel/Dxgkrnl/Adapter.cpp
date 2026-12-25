@@ -925,30 +925,48 @@ class Adapter::StreamRunner {
     if (extra_count && !(adapter_.caps_.features & graphics::kFeatureMultipleTargets)) return kBad;
     // (trailing gaps are not targets: a pass is as long as its last colour image)
     while (extra_count > 0 && !extras[extra_count - 1]) --extra_count;
-    bool has_gap = false;
+    Allocation* color = color_index == kNoAllocation ? nullptr : alloc(color_index);
+    Allocation* depth = depth_index == kNoAllocation ? nullptr : alloc(depth_index);
+    bool has_gap = color_index == kNoAllocation;
     for (uint32_t n = 0; n < extra_count; ++n) has_gap = has_gap || !extras[n];
     if (has_gap && !(adapter_.caps_.features4 & graphics::kFeature4ColorTargetGaps)) return kBad;
-    Allocation* color = alloc(color_index);
-    Allocation* depth = depth_index == kNoAllocation ? nullptr : alloc(depth_index);
-    if (!color || !color->is_image() || !(color->desc().flags & kAllocRenderTarget) || !use(color, state::kRenderTarget)) return kBad;
+    if (color && (!color->is_image() || !(color->desc().flags & kAllocRenderTarget) || !use(color, state::kRenderTarget))) return kBad;
     if (depth_index != kNoAllocation && (!depth || !depth->is_image() || !(depth->desc().flags & kAllocDepthStencil))) return kBad;
     if (depth && !use(depth, state::kDepthWrite)) return kBad;
-    // (every target's level - each a level it has - is of one size: the pass's)
-    if (level[0] >= color->mip_levels() || (depth && level[graphics::kMaxColorTargets] >= depth->mip_levels())) return kBad;
-    const uint32_t pass_w = graphics::mip_extent(color->desc().width, level[0]), pass_h = graphics::mip_extent(color->desc().height, level[0]);
-    auto sized = [&](const Allocation* t, uint32_t l) { return graphics::mip_extent(t->desc().width, l) == pass_w && graphics::mip_extent(t->desc().height, l) == pass_h; };
-    // (a depth target as large as the pass or larger: the pass uses its top left part, as Direct3D 9 and OpenGL have it; the software, virgl and Venus devices
-    // draw so, the others refuse it themselves)
-    auto covers = [&](const Allocation* t, uint32_t l) { return graphics::mip_extent(t->desc().width, l) >= pass_w && graphics::mip_extent(t->desc().height, l) >= pass_h; };
-    if (depth && (!covers(depth, level[graphics::kMaxColorTargets]) || depth->desc().samples != color->desc().samples)) return kBad;
     for (uint32_t n = 0; n < extra_count; ++n) {
       const Allocation* e = extras[n];
       if (!e) continue;      // (a gap)
       if (!e->is_image() || !(e->desc().flags & kAllocRenderTarget) || e == color || e == depth || !use(extras[n], state::kRenderTarget)) return kBad;
-      if (level[n + 1] >= e->mip_levels() || !sized(e, level[n + 1]) || e->desc().samples != color->desc().samples) return kBad;
       for (uint32_t k = 0; k < n; ++k)
         if (extras[k] == e) return kBad;
     }
+    // (every target's level - each a level it has - is of one size: the pass's. A leading gap takes its size from the first image present: a later colour target or depth)
+    uint32_t pass_w = 0, pass_h = 0, pass_samples = 0;
+    auto measure = [&](const Allocation* t, uint32_t l) {
+      if (l >= t->mip_levels()) return false;
+      if (pass_w == 0) {
+        pass_w = graphics::mip_extent(t->desc().width, l);
+        pass_h = graphics::mip_extent(t->desc().height, l);
+        pass_samples = t->desc().samples;
+      }
+      return true;
+    };
+    if (color && !measure(color, level[0])) return kBad;
+    for (uint32_t n = 0; n < extra_count; ++n)
+      if (extras[n] && !measure(extras[n], level[n + 1])) return kBad;
+    if (depth && !measure(depth, level[graphics::kMaxColorTargets])) return kBad;
+    if (pass_w == 0) return kBad;
+    auto sized = [&](const Allocation* t, uint32_t l) {
+      return t->desc().samples == pass_samples && graphics::mip_extent(t->desc().width, l) == pass_w && graphics::mip_extent(t->desc().height, l) == pass_h;
+    };
+    if (color && !sized(color, level[0])) return kBad;
+    for (uint32_t n = 0; n < extra_count; ++n)
+      if (extras[n] && !sized(extras[n], level[n + 1])) return kBad;
+    // (a depth target as large as the pass or larger: the pass uses its top left part, as Direct3D 9 and OpenGL have it; the software, virgl and Venus devices
+    // draw so, the others refuse it themselves)
+    if (depth && (graphics::mip_extent(depth->desc().width, level[graphics::kMaxColorTargets]) < pass_w ||
+                  graphics::mip_extent(depth->desc().height, level[graphics::kMaxColorTargets]) < pass_h || depth->desc().samples != pass_samples))
+      return kBad;
     if (flags & ~(kPassClearColor | kPassClearDepth | kPassClearStencil | kPassLayers | kPassLevels)) return kBad;
     // (the layers of each target are layers its level has: a plain image's are layer 0 of 1, and so are those of the depth buffer of a pass without one)
     for (uint32_t n = 0; n <= graphics::kMaxColorTargets; ++n) {
@@ -985,17 +1003,17 @@ class Adapter::StreamRunner {
     NtStatus s = refresh_mirror(color, true);
     for (uint32_t n = 0; n < extra_count && s == status::kSuccess; ++n)
       if (extras[n]) s = refresh_mirror(extras[n], true);
-    write_back_[0] = color->writes_back() ? color : nullptr;
+    write_back_[0] = color && color->writes_back() ? color : nullptr;
     for (uint32_t n = 0; n + 1 < graphics::kMaxColorTargets; ++n)
       write_back_[n + 1] = n < extra_count && extras[n] && extras[n]->writes_back() ? extras[n] : nullptr;
-    if (s == status::kSuccess) s = resident(*color);
+    if (s == status::kSuccess && color) s = resident(*color);
     if (s == status::kSuccess && depth) s = resident(*depth);
     for (uint32_t n = 0; n < extra_count && s == status::kSuccess; ++n)
       if (extras[n]) s = resident(*extras[n]);
     if (s == status::kSuccess) s = ensure_cb();
     if (s != status::kSuccess) [[unlikely]] return s;
     graphics::RenderPassBegin pass;
-    pass.color = color->image();
+    pass.color = color ? color->image() : nullptr;
     pass.depth = depth ? depth->image() : nullptr;
     // (a pass opened again after a split - split_pass - keeps what was drawn into its targets)
     pass.clear_color = !replaying_ && !skip_ && (flags & kPassClearColor) != 0;
@@ -1008,7 +1026,7 @@ class Adapter::StreamRunner {
     for (uint32_t n = 0; n < extra_count; ++n) pass.extra_colors[n] = extras[n] ? extras[n]->image() : nullptr;
     for (uint32_t n = 0; n <= graphics::kMaxColorTargets; ++n) pass.first_layer[n] = first_layer[n], pass.layer_count[n] = layer_count[n], pass.level[n] = level[n];
     cb_->begin_render_pass(pass);
-    mm_.note_gpu_write(*color);
+    if (color) mm_.note_gpu_write(*color);
     for (uint32_t n = 0; n < extra_count; ++n)
       if (extras[n]) mm_.note_gpu_write(*extras[n]);
     if (depth) mm_.note_gpu_write(*depth);
@@ -1586,7 +1604,7 @@ class Adapter::StreamRunner {
         if (pipeline_->storage_mask().test(slot) && !uav_bound_[slot]) [[unlikely]] return refuse(__LINE__);   // (a buffer the shaders read must be bound)
     if (!images_fit(*pipeline_)) [[unlikely]] return refuse(__LINE__);   // (the storage images the shaders declare)
     if (pipeline_->blends()) {   // (an integer target takes no blending)
-      if (is_integer(pass_color_->desc().format)) [[unlikely]] return refuse(__LINE__);
+      if (pass_color_ && is_integer(pass_color_->desc().format)) [[unlikely]] return refuse(__LINE__);
       for (uint32_t n = 0; n + 1 < pass_target_count_; ++n)
         if (pass_extra_[n] && is_integer(pass_extra_[n]->desc().format)) [[unlikely]] return refuse(__LINE__);
     }

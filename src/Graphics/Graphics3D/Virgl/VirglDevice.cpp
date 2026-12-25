@@ -2434,6 +2434,8 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
   VirglImage* extra_colors[kMaxColorTargets - 1] = {};
   uint32_t target_count = 1;
   VirglImage* depth = nullptr;
+  VirglImage* window_target = nullptr;   // (the colour target that sets the window-space orientation)
+  Extent2D pass_extent;
   VirglBuffer* vertex_buffers[kMaxVertexBuffers] = {};
   uint64_t vertex_offsets[kMaxVertexBuffers] = {};
   const VirglImage* textures[kMaxTextureUnits] = {};
@@ -2806,7 +2808,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
     for (uint32_t i = 0; i < host_viewports; ++i) {
       const Viewport& viewport = viewports[i < viewport_count ? i : 0];
       stream.putf(viewport.width * 0.5f);
-      stream.putf((color && !color->y0_top() ? 1.0f : -1.0f) * viewport.height * 0.5f);  // GL's +Y is up: flip to Vulkan's +Y down (an upright image has its row 0 at window y 0 already)
+      stream.putf((window_target && !window_target->y0_top() ? 1.0f : -1.0f) * viewport.height * 0.5f);  // GL's +Y is up: flip to Vulkan's +Y down (an upright image has its row 0 at window y 0 already)
       stream.putf(viewport.max_depth - viewport.min_depth);
       stream.putf(viewport.x + viewport.width * 0.5f);
       stream.putf(viewport.y + viewport.height * 0.5f);
@@ -2817,8 +2819,8 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
     if (!stream.command(virgl::kSetScissorState, 0, 1 + 2 * host_viewports)) return;
     stream.put(0);
     // Scissor rectangles are counted from the bottom of the target in virgl (GL's window space), while Vulkan's - and ours - count from the top.
-    const uint32_t height = color ? color->extent().height : 0;
-    const bool upright = color && !color->y0_top();
+    const uint32_t height = window_target ? pass_extent.height : 0;
+    const bool upright = window_target && !window_target->y0_top();
     for (uint32_t i = 0; i < host_viewports; ++i) {
       const Rect2D& scissor = scissors[i < scissor_count && i < viewport_count ? i : 0];
       const uint32_t y0 = upright ? scissor.y : height - (scissor.y + scissor.height), y1 = upright ? scissor.y + scissor.height : height - scissor.y;
@@ -2827,7 +2829,7 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
     }
   };
   auto clamped_scissor = [&](const Rect2D& r) {
-    const Extent2D e = color->extent();
+    const Extent2D e = pass_extent;
     const int64_t x0 = r.x > 0 ? r.x : 0, y0 = r.y > 0 ? r.y : 0;
     int64_t x1 = int64_t{r.x} + r.width, y1 = int64_t{r.y} + r.height;
     if (x1 > e.width) x1 = e.width;
@@ -2839,42 +2841,63 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
     const RecordedCommand& cmd = recorder.commands()[i];
     switch (cmd.type) {
       case RecordedCommand::Type::BeginRenderPass: {
-        if (in_pass || !cmd.pass.color) [[unlikely]] return submit_failed(__LINE__);
+        if (in_pass) [[unlikely]] return submit_failed(__LINE__);
+        const uint32_t declared = cmd.pass.color_target_count > 0 && cmd.pass.color_target_count <= kMaxColorTargets ? cmd.pass.color_target_count : 1;
         color = static_cast<VirglImage*>(cmd.pass.color);
         depth = static_cast<VirglImage*>(cmd.pass.depth);
-        if (color->samples() != pass_samples) sampler_constants_dirty = true;   // (the samples a text reads with the comparisons)
-        pass_samples = color->samples();
-        if (!color->surface() || color->format() == Format::D32Float) [[unlikely]] return submit_failed(__LINE__);
         if (depth && (depth->format() != Format::D32Float || !depth->surface())) [[unlikely]] return submit_failed(__LINE__);
-        // (the pass is the size of the targets' levels: all of one size)
-        if (cmd.pass.level[0] >= color->mip_levels() || (depth && cmd.pass.level[kMaxColorTargets] >= depth->mip_levels())) [[unlikely]] return submit_failed(__LINE__);
-        const Extent2D e = {mip_extent(color->extent().width, cmd.pass.level[0]), mip_extent(color->extent().height, cmd.pass.level[0])};
-        auto sized = [&](const VirglImage* image, uint32_t level) { return level < image->mip_levels() && mip_extent(image->extent().width, level) == e.width && mip_extent(image->extent().height, level) == e.height; };
-        // (a depth target as large as the pass or larger - the framebuffer is the part all have, as OpenGL and Direct3D 9 have it - not a smaller one)
-        auto covers = [&](const VirglImage* image, uint32_t level) { return level < image->mip_levels() && mip_extent(image->extent().width, level) >= e.width && mip_extent(image->extent().height, level) >= e.height; };
-        if (depth && !covers(depth, cmd.pass.level[kMaxColorTargets])) [[unlikely]] return submit_failed(__LINE__);
-        target_count = 1;
-        for (uint32_t n = 0; n + 1 < kMaxColorTargets; ++n) {
-          extra_colors[n] = static_cast<VirglImage*>(cmd.pass.extra_colors[n]);
-          if (!extra_colors[n]) {
-            for (uint32_t k = n + 1; k + 1 < kMaxColorTargets; ++k)
-              if (cmd.pass.extra_colors[k]) [[unlikely]] return submit_failed(__LINE__);   // (a gap)
-            break;
+        for (uint32_t n = 0; n + 1 < kMaxColorTargets; ++n) extra_colors[n] = n + 1 < declared ? static_cast<VirglImage*>(cmd.pass.extra_colors[n]) : nullptr;
+        // (trailing gaps are not targets: a pass is as long as its last colour image)
+        uint32_t count = declared;
+        while (count > 1 && !(count - 1 == 0 ? color : extra_colors[count - 2])) --count;
+        target_count = count;
+        // (a leading gap takes the pass's size and sample count from the first colour target present, or the depth image)
+        VirglImage* first_color = color;
+        uint32_t first_index = 0;
+        for (uint32_t n = 1; !first_color && n < target_count; ++n)
+          if (extra_colors[n - 1]) {
+            first_color = extra_colors[n - 1];
+            first_index = n;
           }
-          VirglImage* extra = extra_colors[n];
-          // (one set of window-space conventions for the whole framebuffer)
-          if (!extra->surface() || extra->format() == Format::D32Float || extra == color || extra == depth || extra->y0_top() != color->y0_top() || !sized(extra, cmd.pass.level[n + 1])) [[unlikely]]
-            return submit_failed(__LINE__);
-          for (uint32_t k = 0; k < n; ++k)
-            if (extra_colors[k] == extra) [[unlikely]] return submit_failed(__LINE__);
-          target_count = n + 2;
+        if (!first_color && !depth) [[unlikely]] return submit_failed(__LINE__);
+        Extent2D e;
+        uint32_t samples = 1;
+        if (first_color) {
+          if (cmd.pass.level[first_index] >= first_color->mip_levels()) [[unlikely]] return submit_failed(__LINE__);
+          e = {mip_extent(first_color->extent().width, cmd.pass.level[first_index]), mip_extent(first_color->extent().height, cmd.pass.level[first_index])};
+          samples = first_color->samples();
+        } else {
+          if (cmd.pass.level[kMaxColorTargets] >= depth->mip_levels()) [[unlikely]] return submit_failed(__LINE__);
+          e = {mip_extent(depth->extent().width, cmd.pass.level[kMaxColorTargets]), mip_extent(depth->extent().height, cmd.pass.level[kMaxColorTargets])};
+          samples = depth->samples();
         }
-        for (uint32_t n = target_count - 1; n + 1 < kMaxColorTargets; ++n) extra_colors[n] = nullptr;
+        if (samples != pass_samples) sampler_constants_dirty = true;   // (the samples a text reads with the comparisons)
+        pass_samples = samples;
+        auto sized = [&](const VirglImage* image, uint32_t level) {
+          return level < image->mip_levels() && mip_extent(image->extent().width, level) == e.width && mip_extent(image->extent().height, level) == e.height && image->samples() == samples;
+        };
+        // (a depth target as large as the pass or larger - the framebuffer is the part all have, as OpenGL and Direct3D 9 have it - not a smaller one)
+        auto covers = [&](const VirglImage* image, uint32_t level) {
+          return level < image->mip_levels() && mip_extent(image->extent().width, level) >= e.width && mip_extent(image->extent().height, level) >= e.height;
+        };
+        if (depth && (!covers(depth, cmd.pass.level[kMaxColorTargets]) || depth->samples() != samples)) [[unlikely]] return submit_failed(__LINE__);
+        for (uint32_t n = 0; n < target_count; ++n) {
+          VirglImage* image = n == 0 ? color : extra_colors[n - 1];
+          if (!image) continue;      // (a gap)
+          // (one set of window-space conventions for the whole framebuffer)
+          if (!image->surface() || image->format() == Format::D32Float || image == depth || !sized(image, cmd.pass.level[n])) [[unlikely]] return submit_failed(__LINE__);
+          if (first_color && image->y0_top() != first_color->y0_top()) [[unlikely]] return submit_failed(__LINE__);
+          for (uint32_t k = 0; k < n; ++k)
+            if ((k == 0 ? color : extra_colors[k - 1]) == image) [[unlikely]] return submit_failed(__LINE__);
+        }
+        window_target = first_color ? first_color : depth;
+        pass_extent = e;
         // (a depth buffer that is read as a texture keeps its rows the way textures do: colour targets kept the other way are drawn through stand-ins - VirglImage::stand_in -,
         // filled from them first unless the pass clears them)
-        if (depth && depth->sampled_depth() && color->y0_top()) {
+        if (depth && depth->sampled_depth() && first_color && first_color->y0_top()) {
           for (uint32_t n = 0; n < target_count; ++n) {
             VirglImage*& target = n == 0 ? color : extra_colors[n - 1];
+            if (!target) continue;      // (a gap)
             VirglImage* stand = target->stand_in();
             if (!stand || !stand->surface()) [[unlikely]] return submit_failed(__LINE__);
             if (!cmd.pass.clear_color) copy_image(target, stand);
@@ -2906,7 +2929,8 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         emit_scissor();
         uint32_t buffers = 0;
         if (cmd.pass.clear_color)
-          for (uint32_t n = 0; n < target_count; ++n) buffers |= virgl::kClearColor0 << n;
+          for (uint32_t n = 0; n < target_count; ++n)
+            if (n == 0 ? color != nullptr : extra_colors[n - 1] != nullptr) buffers |= virgl::kClearColor0 << n;
         if (depth && cmd.pass.clear_depth) buffers |= virgl::kClearDepth;
         if (depth && depth->stencil() && cmd.pass.clear_stencil) buffers |= virgl::kClearStencil;
         if (buffers) {
