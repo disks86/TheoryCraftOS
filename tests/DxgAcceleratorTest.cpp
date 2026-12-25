@@ -938,6 +938,7 @@ void test_transfers() {
         const char* mixed_why = nullptr;
         const char* gap_why = nullptr;
         const char* fragcolor_why = nullptr;
+        const char* eight_why = nullptr;
       } seen;
       const uint32_t wrong = webgl::run_accel_conformance(a, acc, [](void* c, const webgl::AccelSceneResult& r) {
         Seen* s = static_cast<Seen*>(c);
@@ -963,6 +964,7 @@ void test_transfers() {
           if (strcmp(r.name, "two draw buffers, one of floats, sampled by the next draw") == 0) s->mixed_why = r.why;
           if (strcmp(r.name, "two draw buffers with leading and interior gaps, sampled by the next draw") == 0) s->gap_why = r.why;
           if (strcmp(r.name, "gl_FragColor into two draw buffers") == 0) s->fragcolor_why = r.why;
+          if (strcmp(r.name, "eight draw buffers, each sampled by the next draw") == 0) s->eight_why = r.why;
         }
       }, &seen);
       CHECK(wrong == 0);
@@ -978,6 +980,7 @@ void test_transfers() {
       CHECK(seen.mixed_why == nullptr);
       CHECK(seen.gap_why == nullptr);
       CHECK(seen.fragcolor_why == nullptr);
+      CHECK(seen.eight_why == nullptr);
       printf("DxgAccelerator: %d conformance scene(s), %d on the CPU, %u wrong\n", seen.scenes, seen.not_taken, wrong);
       CHECK(webgl::accelerator() == nullptr);
     }

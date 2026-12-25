@@ -274,7 +274,7 @@ accumulation images are named allocations of the surface's accelerator target (`
   `.length()` is the array's size. A fragment shader without a colour output draws with every channel masked (the CPU writes none). A varying that no
   stage before writes reads zero, as the CPU's vertices start (and an output that is declared but never written is written as zero, the flat link the
   CPU makes of it).
-- `src/WebGl/AccelConformance.cpp` has 79 scenes that draw a picture with the accelerator and without, 22 of them desktop GL with geometry and tessellation
+- `src/WebGl/AccelConformance.cpp` has 80 scenes that draw a picture with the accelerator and without, 22 of them desktop GL with geometry and tessellation
   stages (two invocations and `gl_PrimitiveIDIn`, adjacency, points made quads, triangles and quads at equal and odd spacing, patch varyings, an evaluation stage
   alone, tessellation and geometry together, outputs read across `barrier()`, clip distances and planes, no attributes, legacy shadow lookups, a rectangle texture,
   arrays per vertex and per control point, packed control-point arrays, `gl_ClipVertex` through `gl_in[]`, structures per vertex and per control point), plus a

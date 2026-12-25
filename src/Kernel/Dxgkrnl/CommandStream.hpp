@@ -23,7 +23,7 @@
 // Allocations are named by an index into the allocation list passed with the stream (never by address: the kernel decides where memory is), pipelines by their handle.
 // State (pass, pipeline, buffers, textures) does not carry over from one stream to the next.
 //
-//   BeginPass        color_index, depth_index (kNoAllocation: none), flags, clear r, g, b, a (floats), clear depth (float), clear stencil, [up to three more colour indices (kFeatureMultipleTargets; kNoAllocation: a gap, kFeature4ColorTargetGaps)]
+//   BeginPass        color_index, depth_index (kNoAllocation: none), flags, clear r, g, b, a (floats), clear depth (float), clear stencil, [up to seven more colour indices (kFeatureMultipleTargets; kNoAllocation: a gap, kFeature4ColorTargetGaps)]
 //                    [with kPassLayers in the flags, last: for each colour target and then the depth buffer its first layer and its layer count - 2 * (targets + 1) words (the adapter's
 //                    kFeature2LayeredTargets: targets that are arrays, volumes or cubes; a primitive goes to the layer its SV_RenderTargetArrayIndex names, the first when that is past
 //                    the target's count; a 2D image's is layer 0 of 1, and the depth pair of a pass without one is 0, 1)]
@@ -316,32 +316,44 @@ class CommandWriter {
   void begin_pass(uint32_t color, uint32_t depth, uint32_t flags, graphics::Vec4 clear_color, float clear_depth, uint32_t clear_stencil) {
     packet(Op::BeginPass, {color, depth, flags, float_bits(clear_color.x), float_bits(clear_color.y), float_bits(clear_color.z), float_bits(clear_color.w), float_bits(clear_depth), clear_stencil});
   }
-  // A pass with several colour targets (the adapter's kFeatureMultipleTargets): `extra` are the allocation indices of targets 1 .. n (at most three).
-  void begin_pass_targets(uint32_t color, std::initializer_list<uint32_t> extra, uint32_t depth, uint32_t flags, graphics::Vec4 clear_color, float clear_depth, uint32_t clear_stencil) {
-    ok_ &= bytes_.put32(static_cast<uint32_t>(Op::BeginPass) | ((10 + static_cast<uint32_t>(extra.size())) << 16));
+  // A pass with several colour targets (the adapter's kFeatureMultipleTargets): `extra` are the allocation indices of targets 1 .. n (at most seven).
+  void begin_pass_targets(uint32_t color, const uint32_t* extra, uint32_t extra_count, uint32_t depth, uint32_t flags, graphics::Vec4 clear_color, float clear_depth, uint32_t clear_stencil) {
+    ok_ &= bytes_.put32(static_cast<uint32_t>(Op::BeginPass) | ((10 + extra_count) << 16));
     for (uint32_t w : {color, depth, flags, float_bits(clear_color.x), float_bits(clear_color.y), float_bits(clear_color.z), float_bits(clear_color.w), float_bits(clear_depth), clear_stencil})
       ok_ &= bytes_.put32(w);
-    for (uint32_t w : extra) ok_ &= bytes_.put32(w);
+    for (uint32_t i = 0; i < extra_count; ++i) ok_ &= bytes_.put32(extra[i]);
+  }
+  void begin_pass_targets(uint32_t color, std::initializer_list<uint32_t> extra, uint32_t depth, uint32_t flags, graphics::Vec4 clear_color, float clear_depth, uint32_t clear_stencil) {
+    begin_pass_targets(color, extra.begin(), static_cast<uint32_t>(extra.size()), depth, flags, clear_color, clear_depth, clear_stencil);
   }
   // A pass that draws into layers of its targets (kPassLayers): `layers` has a first layer and a count for each colour target (color, then `extra`) and then for the depth buffer.
-  void begin_pass_layers(uint32_t color, std::initializer_list<uint32_t> extra, uint32_t depth, uint32_t flags, graphics::Vec4 clear_color, float clear_depth, uint32_t clear_stencil,
-                         std::initializer_list<uint32_t> layers) {
-    ok_ &= bytes_.put32(static_cast<uint32_t>(Op::BeginPass) | ((10 + static_cast<uint32_t>(extra.size() + layers.size())) << 16));
+  void begin_pass_layers(uint32_t color, const uint32_t* extra, uint32_t extra_count, uint32_t depth, uint32_t flags, graphics::Vec4 clear_color, float clear_depth, uint32_t clear_stencil,
+                         const uint32_t* layers, uint32_t layer_words) {
+    ok_ &= bytes_.put32(static_cast<uint32_t>(Op::BeginPass) | ((10 + extra_count + layer_words) << 16));
     for (uint32_t w : {color, depth, flags | kPassLayers, float_bits(clear_color.x), float_bits(clear_color.y), float_bits(clear_color.z), float_bits(clear_color.w), float_bits(clear_depth), clear_stencil})
       ok_ &= bytes_.put32(w);
-    for (uint32_t w : extra) ok_ &= bytes_.put32(w);
-    for (uint32_t w : layers) ok_ &= bytes_.put32(w);
+    for (uint32_t i = 0; i < extra_count; ++i) ok_ &= bytes_.put32(extra[i]);
+    for (uint32_t i = 0; i < layer_words; ++i) ok_ &= bytes_.put32(layers[i]);
+  }
+  void begin_pass_layers(uint32_t color, std::initializer_list<uint32_t> extra, uint32_t depth, uint32_t flags, graphics::Vec4 clear_color, float clear_depth, uint32_t clear_stencil,
+                         std::initializer_list<uint32_t> layers) {
+    begin_pass_layers(color, extra.begin(), static_cast<uint32_t>(extra.size()), depth, flags, clear_color, clear_depth, clear_stencil, layers.begin(), static_cast<uint32_t>(layers.size()));
   }
   // A pass that draws into levels of its targets (kPassLevels, and kPassLayers when `layers` is not empty): `levels` has the level of each colour target and then of the depth buffer.
-  void begin_pass_levels(uint32_t color, std::initializer_list<uint32_t> extra, uint32_t depth, uint32_t flags, graphics::Vec4 clear_color, float clear_depth, uint32_t clear_stencil,
-                         std::initializer_list<uint32_t> layers, std::initializer_list<uint32_t> levels) {
-    ok_ &= bytes_.put32(static_cast<uint32_t>(Op::BeginPass) | ((10 + static_cast<uint32_t>(extra.size() + layers.size() + levels.size())) << 16));
-    for (uint32_t w : {color, depth, flags | kPassLevels | (layers.size() ? kPassLayers : 0u), float_bits(clear_color.x), float_bits(clear_color.y), float_bits(clear_color.z), float_bits(clear_color.w),
+  void begin_pass_levels(uint32_t color, const uint32_t* extra, uint32_t extra_count, uint32_t depth, uint32_t flags, graphics::Vec4 clear_color, float clear_depth, uint32_t clear_stencil,
+                         const uint32_t* layers, uint32_t layer_words, const uint32_t* levels, uint32_t level_words) {
+    ok_ &= bytes_.put32(static_cast<uint32_t>(Op::BeginPass) | ((10 + extra_count + layer_words + level_words) << 16));
+    for (uint32_t w : {color, depth, flags | kPassLevels | (layer_words ? kPassLayers : 0u), float_bits(clear_color.x), float_bits(clear_color.y), float_bits(clear_color.z), float_bits(clear_color.w),
                        float_bits(clear_depth), clear_stencil})
       ok_ &= bytes_.put32(w);
-    for (uint32_t w : extra) ok_ &= bytes_.put32(w);
-    for (uint32_t w : layers) ok_ &= bytes_.put32(w);
-    for (uint32_t w : levels) ok_ &= bytes_.put32(w);
+    for (uint32_t i = 0; i < extra_count; ++i) ok_ &= bytes_.put32(extra[i]);
+    for (uint32_t i = 0; i < layer_words; ++i) ok_ &= bytes_.put32(layers[i]);
+    for (uint32_t i = 0; i < level_words; ++i) ok_ &= bytes_.put32(levels[i]);
+  }
+  void begin_pass_levels(uint32_t color, std::initializer_list<uint32_t> extra, uint32_t depth, uint32_t flags, graphics::Vec4 clear_color, float clear_depth, uint32_t clear_stencil,
+                         std::initializer_list<uint32_t> layers, std::initializer_list<uint32_t> levels) {
+    begin_pass_levels(color, extra.begin(), static_cast<uint32_t>(extra.size()), depth, flags, clear_color, clear_depth, clear_stencil, layers.begin(), static_cast<uint32_t>(layers.size()),
+                      levels.begin(), static_cast<uint32_t>(levels.size()));
   }
   void end_pass() { packet(Op::EndPass, {}); }
   void bind_pipeline(Handle pipeline) { packet(Op::BindPipeline, {pipeline}); }

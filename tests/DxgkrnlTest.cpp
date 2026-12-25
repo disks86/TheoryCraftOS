@@ -7742,6 +7742,42 @@ void test_device_limits() {
   CHECK(run([](CommandWriter& w) { w.bind_vertex_buffer(3, 0); }) == status::kSuccess);
 }
 
+// Eight colour targets through one BeginPass: the software device takes the full kMaxColorTargets and a ninth target is refused.
+void test_eight_color_targets() {
+  Env e;
+  Handle rt[9] = {};
+  for (Handle& h : rt) h = e.alloc(kTarget, Format::A8R8G8B8, 4, 4);
+  {
+    CommandWriter w(e.allocator);
+    w.begin_pass_targets(0, {1, 2, 3, 4, 5, 6, 7}, kNoAllocation, kPassClearColor, {1, 0, 0, 1}, 1.0f, 0);
+    w.end_pass();
+    CHECK(w.ok());
+    CHECK(e.render(w, {rt[0], rt[1], rt[2], rt[3], rt[4], rt[5], rt[6], rt[7]}) == status::kSuccess);
+  }
+  for (uint32_t i = 0; i < 8; ++i) CHECK(e.pixel(rt[i], 1, 1) == 0xFFFF0000u);
+  {
+    CommandWriter w(e.allocator);
+    w.begin_pass_targets(0, {1, 2, 3, 4, 5, 6, 7, 8}, kNoAllocation, kPassClearColor, {0, 1, 0, 1}, 1.0f, 0);
+    w.end_pass();
+    CHECK(w.ok());
+    CHECK(e.render(w, {rt[0], rt[1], rt[2], rt[3], rt[4], rt[5], rt[6], rt[7], rt[8]}) == status::kInvalidParameter);
+  }
+  Handle vs = 0, fs = 0, pipe = 0;
+  CHECK(e.kernel.create_shader(kPid, e.dev, {ShaderKind::ColoredVertex, graphics::ShaderStage::Vertex, {}}, &vs) == status::kSuccess);
+  CHECK(e.kernel.create_shader(kPid, e.dev, {ShaderKind::ColoredFragment, graphics::ShaderStage::Fragment, {}}, &fs) == status::kSuccess);
+  graphics::GraphicsPipelineDesc gd;
+  graphics::describe_colored_pipeline(&gd);
+  PipelineDesc pd;
+  pd.vertex_shader = vs, pd.fragment_shader = fs;
+  pd.vertex_stride = gd.vertex_stride, pd.attribute_count = gd.attribute_count, pd.varying_count = gd.varying_count, pd.texture_count = gd.texture_count;
+  for (uint32_t i = 0; i < gd.attribute_count; ++i) pd.attributes[i] = gd.attributes[i];
+  pd.cull_mode = graphics::CullMode::None;
+  pd.color_target_count = 8;
+  CHECK(e.kernel.create_pipeline(kPid, e.dev, pd, &pipe) == status::kSuccess);
+  pd.color_target_count = 9;
+  CHECK(e.kernel.create_pipeline(kPid, e.dev, pd, &pipe) == status::kInvalidParameter);
+}
+
 // Root unordered access views and root constants for a compute shader.
 void test_d3d12_compute() {
   Env e;
@@ -15332,6 +15368,7 @@ int main() {
   test_reserved_mip_tail();
   test_reserved_texel_sizes();
   test_device_limits();
+  test_eight_color_targets();
   test_d3d12_compute();
   test_d3d12_buffer_views();
   test_d3d12_buffer_views_in_draw();

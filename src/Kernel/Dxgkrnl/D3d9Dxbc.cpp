@@ -1270,7 +1270,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
             program->writes_depth_ = true;
             return status::kSuccess;
           }
-          if (o.index[0] >= graphics::kMaxColorTargets) [[unlikely]] return dxbc_refused(__LINE__);   // (SV_Target0..3)
+          if (o.index[0] >= graphics::kMaxColorTargets) [[unlikely]] return dxbc_refused(__LINE__);   // (SV_Target0..7)
           d->type = kColorOut, d->slot = static_cast<int8_t>(o.index[0]);
           if (o.index[0] + 1 > color_outputs) color_outputs = o.index[0] + 1;
           return status::kSuccess;

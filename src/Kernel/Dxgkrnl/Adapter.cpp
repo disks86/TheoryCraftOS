@@ -4309,7 +4309,9 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
   pipeline->domain_ = domain;
   if (hull) pipeline->tess_input_points_ = hull->tess_input_points();
   pipeline->provoking_last_ = d.provoking_last;
-  pipeline->blends_ = d.alpha_blend || d.blend.enable || (d.independent_blend && (d.target_blend[0].enable || d.target_blend[1].enable || d.target_blend[2].enable));
+  pipeline->blends_ = d.alpha_blend || d.blend.enable;
+  if (d.independent_blend)
+    for (const graphics::BlendState& t : d.target_blend) pipeline->blends_ = pipeline->blends_ || t.enable;
   if (geometry) pipeline->geometry_input_ = geometry->geometry_input();
   for (uint32_t e = 0; e < d.stream_output_count; ++e) pipeline->stream_output_buffers_ |= 1u << d.stream_output[e].buffer;
   pipeline->stride_ = d.vertex_stride;

@@ -1235,7 +1235,7 @@ struct GraphicsPipelineDesc {
   // depth_bias_units times the smallest step of the depth image, before the depth test (glPolygonOffset's factor and units).
   float depth_bias_slope = 0, depth_bias_units = 0;
   uint8_t depth_bias_modes = 0;
-  // kFeatureIndependentBlend: with independent_blend, colour target 0 uses `blend` (or alpha_blend) and target n (1..3) uses target_blend[n - 1], which is taken as it is (custom or
+  // kFeatureIndependentBlend: with independent_blend, colour target 0 uses `blend` (or alpha_blend) and target n (1..7) uses target_blend[n - 1], which is taken as it is (custom or
   // not: a state that is not custom means no blending and every channel written). Without it every target uses `blend`.
   bool independent_blend = false;
   BlendState target_blend[kMaxColorTargets - 1];
@@ -1359,7 +1359,7 @@ constexpr uint32_t kMaxOcclusionQueries = 256;
 
 struct RenderPassBegin {
   IImage* color = nullptr;
-  // Further colour images (kFeatureMultipleTargets): target n (1..3) is extra_colors[n - 1]. All have the extent of `color`, none is bound as a texture
+  // Further colour images (kFeatureMultipleTargets): target n (1..7) is extra_colors[n - 1]. All have the extent of `color`, none is bound as a texture
   // in the pass, and a fragment shader writes target n to colour output n. clear_color_value clears every target. On a device with kFeature4ColorTargetGaps a
   // nullptr in extra_colors is a gap (a draw buffer with no image, whose colour output is discarded) and color_target_count is the number of targets 0 .. count - 1.
   IImage* extra_colors[kMaxColorTargets - 1] = {};

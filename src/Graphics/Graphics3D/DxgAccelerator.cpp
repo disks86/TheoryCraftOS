@@ -43,29 +43,19 @@ void copy_bgra_to_rgba(uint8_t* dst, const uint8_t* src, uint64_t texels) {
 void begin_pass(dxgk::CommandWriter& w, uint32_t color, const uint32_t* extra, uint32_t color_count, uint32_t depth, uint32_t flags, graphics::Vec4 clear_color, float clear_depth,
                 uint32_t clear_stencil, uint32_t depth_layer = 0) {
   if (depth_layer == 0) {
-    if (color_count <= 1) {
-      w.begin_pass(color, depth, flags, clear_color, clear_depth, clear_stencil);
-      return;
-    }
-    if (color_count == 2) {
-      w.begin_pass_targets(color, {extra[0]}, depth, flags, clear_color, clear_depth, clear_stencil);
-    } else if (color_count == 3) {
-      w.begin_pass_targets(color, {extra[0], extra[1]}, depth, flags, clear_color, clear_depth, clear_stencil);
-    } else {
-      w.begin_pass_targets(color, {extra[0], extra[1], extra[2]}, depth, flags, clear_color, clear_depth, clear_stencil);
-    }
+    if (color_count <= 1) w.begin_pass(color, depth, flags, clear_color, clear_depth, clear_stencil);
+    else w.begin_pass_targets(color, extra, color_count - 1, depth, flags, clear_color, clear_depth, clear_stencil);
     return;
   }
   // (a depth image of several layers: the colour targets keep layer 0, the depth buffer is its layer `depth_layer`)
-  if (color_count <= 1) {
-    w.begin_pass_layers(color, {}, depth, flags, clear_color, clear_depth, clear_stencil, {0, 1, depth_layer, 1});
-  } else if (color_count == 2) {
-    w.begin_pass_layers(color, {extra[0]}, depth, flags, clear_color, clear_depth, clear_stencil, {0, 1, 0, 1, depth_layer, 1});
-  } else if (color_count == 3) {
-    w.begin_pass_layers(color, {extra[0], extra[1]}, depth, flags, clear_color, clear_depth, clear_stencil, {0, 1, 0, 1, 0, 1, depth_layer, 1});
-  } else {
-    w.begin_pass_layers(color, {extra[0], extra[1], extra[2]}, depth, flags, clear_color, clear_depth, clear_stencil, {0, 1, 0, 1, 0, 1, 0, 1, depth_layer, 1});
+  uint32_t layers[2 * (graphics::kMaxColorTargets + 1)] = {};
+  for (uint32_t i = 0; i < color_count; ++i) {
+    layers[2 * i] = 0;
+    layers[2 * i + 1] = 1;
   }
+  layers[2 * color_count] = depth_layer;
+  layers[2 * color_count + 1] = 1;
+  w.begin_pass_layers(color, extra, color_count - 1, depth, flags, clear_color, clear_depth, clear_stencil, layers, 2 * (color_count + 1));
 }
 
 dxgk::Format dxg_format(webgl::AccelFormat f) {
@@ -829,7 +819,7 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   l.float_textures = (f & graphics::kFeatureFloatFormats) != 0;
   l.control_varyings = l.tessellation ? l.varyings : 0;
   l.color_upload = true;
-  l.image_colors = (f & graphics::kFeatureMultipleTargets) ? (caps.max_color_targets < 4 ? caps.max_color_targets : 4) : 1;
+  l.image_colors = (f & graphics::kFeatureMultipleTargets) ? (caps.max_color_targets < webgl::kAccelMaxColors ? caps.max_color_targets : webgl::kAccelMaxColors) : 1;
   if (l.image_colors == 0) l.image_colors = 1;
   l.float_images = l.float_textures;
   l.srgb_images = (f & graphics::kFeatureSrgbFormats) != 0;
@@ -1123,7 +1113,7 @@ bool DxgAccelerator::compile_program(Program& p, const char* vs_tgsi, const char
   dl.attributes = limits_.attributes;
   dl.varyings = limits_.varyings;
   dl.samplers = limits_.textures;
-  dl.colors = limits_.image_colors < 4 ? limits_.image_colors : 4;
+  dl.colors = limits_.image_colors < graphics::kMaxColorTargets ? limits_.image_colors : graphics::kMaxColorTargets;
   if (dl.colors == 0) dl.colors = 1;
   dl.patch_vertices = p.patch_vertices ? p.patch_vertices : 3;
   dl.control_points = p.control_points ? p.control_points : dl.patch_vertices;
@@ -2498,7 +2488,7 @@ bool blend_of(const webgl::AccelState::TargetBlend& t, const float constant[4], 
 
 dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s, uint32_t color_count) {
   const uint32_t cull = s.cull > 2 ? 0 : s.cull;
-  if (color_count == 0 || color_count > 4 || color_count > limits_.image_colors) return 0;
+  if (color_count == 0 || color_count > graphics::kMaxColorTargets || color_count > limits_.image_colors) return 0;
   uint64_t key = cull | (s.front_ccw ? 4u : 0u) | (s.depth_test ? 8u : 0u) | (s.depth_write ? 16u : 0u) | (s.blend ? 32u : 0u) | uint64_t{s.clip_mask} << 40;
   key |= uint64_t{color_count - 1} << 48;
   const uint64_t stencil_key = !s.stencil_test ? 0
@@ -2838,13 +2828,13 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
   if (!state.use_streams && vertices.size()) {
     if (!stage_vertices(vertices, &vertex_alloc, &vertex_ring_offset)) return false;
   }
-  const uint32_t need_allocs = (state.use_streams ? state.streams.buffer_count + (stream_ib != 0xFFFFFFFFu ? 1 : 0) : (vertex_alloc ? 1u : 0u)) + p->textures + 8 +
-                                 webgl::kAccelMaxStreamOutputBuffers;
+  const uint32_t need_allocs = (state.use_streams ? state.streams.buffer_count + (stream_ib != 0xFFFFFFFFu ? 1 : 0) : (vertex_alloc ? 1u : 0u)) + p->textures +
+                                 (graphics::kMaxColorTargets + 3) + webgl::kAccelMaxStreamOutputBuffers;
   if (!ensure_stream_room(need_allocs, constants.size() + 512 + 64 * webgl::kAccelMaxStreamOutputBuffers)) return false;
   if (!apply_predicate()) return false;
   const uint32_t ci = stream_allocs_.add(color0);
   if (ci == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
-  uint32_t ei[3] = {};
+  uint32_t ei[graphics::kMaxColorTargets - 1] = {};
   for (uint32_t i = 0; i + 1 < color_count; ++i) {
     if (!extra_colors[i]) {
       ei[i] = dxgk::kNoAllocation;      // (a gap)
@@ -2994,12 +2984,12 @@ bool DxgAccelerator::draw(uint32_t handle, uint32_t program, const webgl::AccelS
 bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, const float rgba[4], bool depth, float depth_value) {
   kernel::ScopedRecursiveMutex guard(lock_);
   if (!ok_) return failed("no adapter");
-  if (a.color_count > 4 || a.color_count > webgl::kAccelMaxColors || a.color_count > limits_.image_colors)
+  if (a.color_count > graphics::kMaxColorTargets || a.color_count > webgl::kAccelMaxColors || a.color_count > limits_.image_colors)
     return failed("more colour images than the device draws into");
   if (!a.depth && a.depth_layer != 0) return failed("a layer of a depth image that is not bound");
   uint32_t w = 0, h = 0, samples = 0, present = 0;
   bool any_integer = false, any_noninteger = false;
-  dxgk::Handle colors[4] = {};
+  dxgk::Handle colors[graphics::kMaxColorTargets] = {};
   for (uint32_t i = 0; i < a.color_count; ++i) {
     if (!a.colors[i]) {
       if (!limits_.draw_buffer_gaps) return failed("a draw buffer without an image between two with one");
@@ -3056,11 +3046,11 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
     if (!b) return failed("the device refused a blank colour image");
     colors[0] = b;
   }
-  if (!ensure_stream_room(5, 96)) return false;
+  if (!ensure_stream_room(graphics::kMaxColorTargets + 1, 128)) return false;
   if (!apply_predicate()) return false;
   const uint32_t ci = stream_allocs_.add(colors[0]);
   if (ci == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
-  uint32_t ei[3] = {};
+  uint32_t ei[graphics::kMaxColorTargets - 1] = {};
   const uint32_t pass_count = count ? count : 1;
   for (uint32_t i = 1; i < pass_count; ++i) {
     if (!colors[i]) {
@@ -3097,11 +3087,11 @@ bool DxgAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t prog
                                  ConstByteView constants) {
   kernel::ScopedRecursiveMutex guard(lock_);
   if (!ok_) return failed("no adapter");
-  if (a.color_count > 4 || a.color_count > webgl::kAccelMaxColors || a.color_count > limits_.image_colors)
+  if (a.color_count > graphics::kMaxColorTargets || a.color_count > webgl::kAccelMaxColors || a.color_count > limits_.image_colors)
     return failed("more colour images than the device draws into");
   if (!a.depth && a.depth_layer != 0) return failed("a layer of a depth image that is not bound");
   uint32_t w = 0, h = 0, samples = 0, present = 0;
-  dxgk::Handle colors[4] = {};
+  dxgk::Handle colors[graphics::kMaxColorTargets] = {};
   for (uint32_t i = 0; i < a.color_count; ++i) {
     if (!a.colors[i]) {
       if (!limits_.draw_buffer_gaps) return failed("a draw buffer without an image between two with one");

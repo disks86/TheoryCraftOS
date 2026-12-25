@@ -251,8 +251,9 @@ Each phase is one change that builds, passes the existing GL tests, and leaves G
      a device draw into one layer and a shadow sampler over both layers.
      Mixed-format colour targets and draw-buffer gaps run through `BeginPass`: extra colour indices of `kNoAllocation` are gaps (`RenderPassBegin::color_target_count`), the
      kernel accepts them where `kFeature4ColorTargetGaps` is set (the software device), `DxgAccelerator` sets `AccelLimits::draw_buffer_gaps`, and a leading gap uses an
-     internal blank colour allocation for target 0. A legacy `gl_FragColor` broadcast is translated to `COLOR[0 .. image_colors - 1]`. `DxgAcceleratorTest` checks the
-     conformance scenes for mixed targets, gaps and `gl_FragColor` stay on the device.
+     internal blank colour allocation for target 0. A legacy `gl_FragColor` broadcast is translated to `COLOR[0 .. image_colors - 1]`. The colour-target limit is the full
+     `kMaxColorTargets` (eight) through `AccelLimits::image_colors`, `DxgAccelerator`'s `BeginPass` encoding and the DXBC translator. `DxgAcceleratorTest` checks the
+     conformance scenes for mixed targets, gaps, eight draw buffers and `gl_FragColor` stay on the device.
    - GL sync objects and queries use dxgk fences (`IAccelerator::create_fence` / `signal_fence` / `query_fence` / `wait_fence` / `wait_fence_gpu`): the end of a
      query signals its fence on the context, and `glFenceSync` signals one after the recorded stream. A fence that cannot be made falls back to the previous
      always-signalled behavior.

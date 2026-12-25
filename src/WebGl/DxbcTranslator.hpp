@@ -40,7 +40,7 @@ namespace webgl {
 // For geometry and tessellation stages: the patch vertices (hull input), the control points the hull shader puts out (domain input), and the tessellator settings.
 // The tessellation enums are graphics::TessDomain, TessPartitioning and TessOutput.
 struct DxbcLimits {
-  uint32_t const_rows = 960, attributes = 16, varyings = 16, samplers = 16, colors = 4;
+  uint32_t const_rows = 960, attributes = 16, varyings = 16, samplers = 16, colors = 8;
   uint32_t patch_vertices = 3, control_points = 3;
   uint8_t tess_domain = 1, tess_partitioning = 0, tess_output = 1;
 };

@@ -267,7 +267,7 @@ class Converter {
           if (d.two_dimensional) return fail("arrays of per-vertex registers are not supported");
           if (d.semantic == Semantic::Color || d.semantic == Semantic::None) {
             if (fragmentDepthReg_ != kNoReg && d.first == fragmentDepthReg_) return fail("two fragment outputs in one register");
-            if (d.first >= limits_.colors || d.first >= 4) return fail("too many colour outputs");
+            if (d.first >= limits_.colors || d.first >= kTgsiMaxColors) return fail("too many colour outputs");
             maxOut = d.first + 1 > maxOut ? d.first + 1 : maxOut;
           } else if (d.semantic == Semantic::Position) {
             if (d.first != d.last || d.first >= 32) return fail("a fragment depth output the DXBC translator does not support");

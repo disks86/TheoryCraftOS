@@ -467,7 +467,7 @@ struct PipelineDesc {
   graphics::BlendState blend;                                  // needs the adapter's kFeatureBlendState (caps.features)
   graphics::CompareOp depth_compare = graphics::CompareOp::LessEqual;   // ... as does any comparison but LessEqual
   // (the attributes' per_instance flag needs kFeatureInstancing)
-  bool independent_blend = false;    // needs kFeatureIndependentBlend: target n (1..3) blends with target_blend[n - 1], target 0 with `blend` (see graphics::GraphicsPipelineDesc)
+  bool independent_blend = false;    // needs kFeatureIndependentBlend: target n (1..7) blends with target_blend[n - 1], target 0 with `blend` (see graphics::GraphicsPipelineDesc)
   graphics::BlendState target_blend[graphics::kMaxColorTargets - 1];
   bool multisample = false;          // needs kFeatureMultisample: coverage per sample in a pass of multisampled images (see graphics::GraphicsPipelineDesc::multisample)
   // Stream output (the adapter's kFeatureStreamOutput) of the last stage before the rasterizer - the geometry shader, else the domain shader, else the vertex shader: see

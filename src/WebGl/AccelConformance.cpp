@@ -140,6 +140,18 @@ void fbo_gap_setup(GlContext& gl) {
   gl.framebuffer_renderbuffer(0x8D40, 0x8D00, rb);
 }
 
+// A framebuffer object of the eight colour draw buffers: RGBA8 textures on units 0 .. 7.
+void fbo_eight_setup(GlContext& gl) {
+  const uint32_t fb = gl.create_framebuffer();
+  gl.bind_framebuffer(0x8D40, fb);
+  uint32_t bufs[8];
+  for (uint32_t i = 0; i < 8; ++i) {
+    gl.framebuffer_texture(0x8D40, 0x8CE0 + i, 0x0DE1, fbo_texture(gl, i, 0x8058, 0x1908, 0x1401), 0, 0);
+    bufs[i] = 0x8CE0 + i;
+  }
+  gl.draw_buffers(ArrayView<const uint32_t>(bufs, 8));
+}
+
 // The second draw: the window, from the framebuffer object's textures (t0, t1, d on units 0, 1, 2), by `fs` (which writes o from them at uv).
 void fbo_finish(GlContext& gl, const char* fs) {
   gl.bind_framebuffer(0x8D40, 0);
@@ -160,9 +172,9 @@ void fbo_finish(GlContext& gl, const char* fs) {
     gl.enable_vertex_attrib(static_cast<uint32_t>(l), true);
     gl.vertex_attrib_pointer(static_cast<uint32_t>(l), 2, 0x1406, false, 28, 0, false);
   }
-  const uint32_t units[3] = {0, 1, 2};
-  const char* const names[3] = {"t0", "t1", "d"};
-  for (uint32_t i = 0; i < 3; ++i)
+  const uint32_t units[9] = {0, 1, 2, 2, 3, 4, 5, 6, 7};
+  const char* const names[9] = {"t0", "t1", "d", "t2", "t3", "t4", "t5", "t6", "t7"};
+  for (uint32_t i = 0; i < 9; ++i)
     if (gl.get_uniform_location(p, StringView(names[i])) >= 0) gl.uniform(gl.get_uniform_location(p, StringView(names[i])), 'i', 1, 1, 1, &units[i]);
   gl.clear_color(0.1f, 0.2f, 0.3f, 1);
   gl.clear(0x4000);
@@ -399,6 +411,19 @@ constexpr Scene kScenes[] = {
        "precision mediump float; varying vec4 v;\nvoid main(){ gl_FragColor = v; }\n", 5,
        [](GlContext& gl, uint32_t) { fbo_setup(gl, true, false); }, false, nullptr, nullptr, nullptr, 0, 0,
        [](GlContext& gl) { fbo_finish(gl, kFinishHead "void main(){ vec4 a = texture(t0, uv); vec4 b = texture(t1, uv); o = a * 0.7 + b * 0.3; }\n"); }, 2},
+      {"eight draw buffers, each sampled by the next draw", kVs,
+       kHead "in vec4 v; in float vk;\nlayout(location = 0) out vec4 o0; layout(location = 1) out vec4 o1; layout(location = 2) out vec4 o2; layout(location = 3) out vec4 o3;\n"
+       "layout(location = 4) out vec4 o4; layout(location = 5) out vec4 o5; layout(location = 6) out vec4 o6; layout(location = 7) out vec4 o7;\n"
+       "void main(){ o0 = vec4(v.r, 0.2, 0.1, 1.0); o1 = vec4(0.2, v.g, 0.2, 1.0); o2 = vec4(0.1, 0.2, v.b, 1.0); o3 = vec4(v.g, v.b, v.r, 1.0);\n"
+       "  o4 = vec4(v.b, v.r, v.g, 1.0); o5 = vec4(0.5, v.r, 0.2, 1.0); o6 = vec4(0.2, 0.5, v.g, 1.0); o7 = vec4(v.r * 0.5 + 0.25, v.g * 0.5 + 0.25, v.b * 0.5 + 0.25, 1.0); }\n", 5,
+       [](GlContext& gl, uint32_t) { fbo_eight_setup(gl); }, false, nullptr, nullptr, nullptr, 0, 0,
+       [](GlContext& gl) {
+         fbo_finish(gl, "#version 300 es\nprecision highp float;\nin vec2 uv; uniform sampler2D t0; uniform sampler2D t1; uniform sampler2D t2; uniform sampler2D t3;\n"
+                        "uniform sampler2D t4; uniform sampler2D t5; uniform sampler2D t6; uniform sampler2D t7; out vec4 o;\n"
+                        "void main(){ vec4 a0 = texture(t0, uv), a1 = texture(t1, uv), a2 = texture(t2, uv), a3 = texture(t3, uv);\n"
+                        "  vec4 a4 = texture(t4, uv), a5 = texture(t5, uv), a6 = texture(t6, uv), a7 = texture(t7, uv);\n"
+                        "  o = vec4(a0.r * 0.35 + a3.r * 0.35 + a7.r * 0.3, a1.g * 0.35 + a4.g * 0.35 + a7.g * 0.3, a2.b * 0.35 + a5.r * 0.35 + a6.b * 0.3, 1.0); }\n");
+       }, 2},
       {"a depth texture, drawn and then sampled", kHead "in vec2 pos; in vec4 col; in float k; out vec4 v; out float vk;\nvoid main(){ v = col; vk = k; gl_Position = vec4(pos, col.r * 1.6 - 0.8, 1.0); }\n",
        kFsHead "void main(){ o = v; }\n", 5, [](GlContext& gl, uint32_t) { fbo_setup(gl, false, true); gl.enable(0x0B71, true); }, false, nullptr, nullptr, nullptr, 0, 0,
        [](GlContext& gl) { fbo_finish(gl, kFinishHead "void main(){ o = vec4(texture(d, uv).r, texture(t0, uv).g, 0.5, 1.0); }\n"); }, 2},
