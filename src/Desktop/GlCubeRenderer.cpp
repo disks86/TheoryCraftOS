@@ -72,6 +72,34 @@ constexpr char kLogo[] = "logo";
 
 uint64_t now_us() { return hardware::uptime_us(); }
 
+// The grid transform of cube `index` of `count` in GL's clip space (CubeRenderer::transform_for without the y turn).
+graphics::Mat4 grid_transform(float angle, float aspect, uint32_t index, uint32_t count) {
+  uint32_t side = 1;
+  while (side * side < count) ++side;
+  const uint32_t col = index % side, row = index / side;
+  const float step = 3.0f / static_cast<float>(side);
+  const float half = 0.5f * static_cast<float>(side);
+  const float cx = (static_cast<float>(col) + 0.5f - half) * step;
+  const float cy = (static_cast<float>(row) + 0.5f - half) * step;
+  const float scale = step * 0.24f;
+  const float phase = static_cast<float>(index) * 0.37f;
+  return graphics::Mat4::perspective(0.9f, aspect, 0.1f, 20.0f) * graphics::Mat4::translation(cx, cy, -4.5f) * graphics::Mat4::rotation_y(angle + phase) *
+         graphics::Mat4::rotation_x(0.6f * angle + phase * 0.5f) * graphics::Mat4::scaling(scale, scale, scale);
+}
+
+bool read_gl_string(GlCubeRenderer::ClientMemory& memory, uint64_t address, FixedString<96>& out) {
+  out.clear();
+  if (!address) return false;
+  char text[96] = {};
+  for (uint32_t i = 0; i + 1 < sizeof text; ++i) {
+    uint8_t byte = 0;
+    if (!memory.read(address + i, ByteView(&byte, 1))) break;
+    if (!byte) return i > 0 && (out.assign(StringView(text, i)), true);
+    text[i] = static_cast<char>(byte);
+  }
+  return false;
+}
+
 }  // namespace
 
 // --- The program's memory ---------------------------------------------------------------------
@@ -99,7 +127,19 @@ bool GlCubeRenderer::ClientMemory::find(uint64_t address, uint64_t size, uint32_
   return true;
 }
 
+uint64_t GlCubeRenderer::ClientMemory::allocate(uint64_t bytes) {
+  if (!bytes || bytes > kAllocatedBytes - allocated_used_) return 0;
+  const uint64_t address = kAllocatedBase + allocated_used_;
+  allocated_used_ += bytes;
+  return address;
+}
+
 bool GlCubeRenderer::ClientMemory::read(uint64_t address, ByteView out) {
+  if (address >= kAllocatedBase) {
+    const uint64_t at = address - kAllocatedBase;
+    if (at > allocated_used_ || out.size() > allocated_used_ - at) return false;
+    return out.copy_from(ConstByteView(allocated_ + at, out.size()));
+  }
   uint32_t region = 0;
   uint64_t offset = 0;
   if (!find(address, out.size(), &region, &offset)) return false;
@@ -107,6 +147,11 @@ bool GlCubeRenderer::ClientMemory::read(uint64_t address, ByteView out) {
 }
 
 bool GlCubeRenderer::ClientMemory::write(uint64_t address, ConstByteView data) {
+  if (address >= kAllocatedBase) {
+    const uint64_t at = address - kAllocatedBase;
+    if (at > allocated_used_ || data.size() > allocated_used_ - at) return false;
+    return ByteView(allocated_ + at, data.size()).copy_from(data);
+  }
   uint32_t region = 0;
   uint64_t offset = 0;
   if (!find(address, data.size(), &region, &offset) || regions_[region].writable.empty()) return false;
@@ -187,8 +232,85 @@ void GlCubeRenderer::close() {
   colored_program_ = textured_program_ = 0;
   colored_mvp_ = textured_mvp_ = -1;
   colored_vertices_ = textured_vertices_ = indices_ = logo_ = 0;
+  time_query_ = 0;
+  time_result_ = 0;
+  gl_major_ = gl_minor_ = gl_extensions_ = 0;
+  gl_max_samples_ = 1;
+  max_texture_size_ = max_texture_units_ = max_draw_buffers_ = max_vertex_attribs_ = 0;
+  gl_version_.clear();
+  gl_renderer_.clear();
   texture_available_ = last_textured_ = false;
   memory_.clear();
+  memory_.reset_allocations();
+}
+
+void GlCubeRenderer::set_cube_count(uint32_t count) {
+  if (!count) count = 1;
+  if (count > kMaxCubes) count = kMaxCubes;
+  cube_count_ = count;
+}
+
+void GlCubeRenderer::capabilities(CubeCapabilities* out) const {
+  *out = CubeCapabilities();
+  out->accelerated = accelerated_;
+  const char* name = device_name();
+  for (uint32_t i = 0; name && i + 1 < sizeof out->device && name[i]; ++i) out->device[i] = name[i];
+  out->textures = true;
+  out->mipmaps = true;
+  out->stencil = true;
+  out->programmable_vertex = true;
+  out->programmable_pixel = true;
+  out->max_texture_dimension = max_texture_size_;
+  out->max_color_targets = max_draw_buffers_;
+  out->max_texture_units = max_texture_units_;
+  out->max_vertex_attributes = max_vertex_attribs_;
+  out->gl_major = gl_major_;
+  out->gl_minor = gl_minor_;
+  out->gl_extensions = gl_extensions_;
+  out->gl_max_samples = gl_max_samples_;
+}
+
+// The GL's own version, renderer, limits and extensions (and the time query), through the same command stream as the frames.
+void GlCubeRenderer::query_info() {
+  gl_version_.clear();
+  gl_renderer_.clear();
+  gl_major_ = gl_minor_ = gl_extensions_ = 0;
+  gl_max_samples_ = 1;
+  max_texture_size_ = max_texture_units_ = max_draw_buffers_ = max_vertex_attribs_ = 0;
+  Commands c(allocator_);
+  bool ok = true;
+  c.op(kOp_glGetString, C::u(GL_VERSION));
+  const uint64_t version_at = submit(c, &ok);
+  c.op(kOp_glGetString, C::u(GL_RENDERER));
+  const uint64_t renderer_at = submit(c, &ok);
+  if (ok) {
+    read_gl_string(memory_, version_at, gl_version_);
+    read_gl_string(memory_, renderer_at, gl_renderer_);
+  }
+  int32_t values[8] = {};
+  const uint64_t at = memory_.add_writable(ByteView(reinterpret_cast<uint8_t*>(values), sizeof values));
+  constexpr uint32_t kPnames[8] = {GL_MAJOR_VERSION, GL_MINOR_VERSION, GL_NUM_EXTENSIONS, GL_MAX_TEXTURE_SIZE, GL_MAX_TEXTURE_IMAGE_UNITS, GL_MAX_DRAW_BUFFERS,
+                                   GL_MAX_VERTEX_ATTRIBS, 0x8D57u};   // (0x8D57: GL_MAX_SAMPLES)
+  for (uint32_t i = 0; i < 8; ++i) c.op(kOp_glGetIntegerv, C::u(kPnames[i]), C::p(at + i * 4));
+  ok = true;
+  submit(c, &ok);
+  if (ok) {
+    if (values[0] > 0) gl_major_ = static_cast<uint32_t>(values[0]);
+    if (values[1] > 0) gl_minor_ = static_cast<uint32_t>(values[1]);
+    if (values[2] > 0) gl_extensions_ = static_cast<uint32_t>(values[2]);
+    if (values[3] > 0) max_texture_size_ = static_cast<uint32_t>(values[3]);
+    if (values[4] > 0) max_texture_units_ = static_cast<uint32_t>(values[4]);
+    if (values[5] > 0) max_draw_buffers_ = static_cast<uint32_t>(values[5]);
+    if (values[6] > 0) max_vertex_attribs_ = static_cast<uint32_t>(values[6]);
+    if (values[7] > 1) gl_max_samples_ = static_cast<uint32_t>(values[7]);
+  }
+  time_query_ = 0;
+  uint32_t id = 0;
+  const uint64_t id_at = memory_.add_writable(bytes_of(id));
+  c.op(kOp_glGenQueries, C::i(1), C::p(id_at));
+  ok = true;
+  submit(c, &ok);
+  if (ok && id) time_query_ = id;
 }
 
 bool GlCubeRenderer::build_program(StringView vertex, StringView fragment, bool textured, uint32_t* program, int32_t* mvp_location) {
@@ -313,9 +435,9 @@ bool GlCubeRenderer::create_logo() {
   return ok;
 }
 
-bool GlCubeRenderer::open(uint32_t width, uint32_t height) {
+bool GlCubeRenderer::open(uint32_t width, uint32_t height, uint32_t samples) {
   close();
-  if (!width || !height) return false;
+  if (!width || !height || samples != 1) return false;
   // (the 3D Test's OpenGL renderer is a kernel client of Dxgkrnl: a reserved process id, so its work is the render thread's)
   if (kernel_ && dxgk::is_kernel_client_process(pid_) && !client_.open(*kernel_, pid_)) return false;
   opengl::ContextRequest request;   // (a compatibility context of the newest version, what wglCreateContext gives)
@@ -358,6 +480,7 @@ bool GlCubeRenderer::open(uint32_t width, uint32_t height) {
     return false;
   }
   texture_available_ = build_program(StringView(kTexturedVertex), StringView(kTexturedFragment), true, &textured_program_, &textured_mvp_) && create_logo();
+  query_info();
   open_ = true;
   return true;
 }
@@ -373,14 +496,15 @@ bool GlCubeRenderer::render(float angle, bool textured, CubeFrameTimes* times, b
   if (!open_) return false;
   const bool use_logo = textured && texture_available_;
   last_textured_ = use_logo;
-  const graphics::Mat4 m = transform(angle, static_cast<float>(width_) / static_cast<float>(height_));
-  for (uint32_t k = 0; k < 16; ++k) mvp_[k] = m.m[k];
+  const float aspect = static_cast<float>(width_) / static_cast<float>(height_);
+  const uint32_t count = cube_count_;
+  for (uint32_t i = 0; i < count; ++i) cube_matrices_[i] = count <= 1 ? transform(angle, aspect) : grid_transform(angle, aspect, i, count);
   Commands c(allocator_);
   bool ok = true;
   const uint64_t start = now_us();
+  if (time_query_) c.op(kOp_glBeginQuery, C::u(GL_TIME_ELAPSED), C::u(time_query_));
   c.op(kOp_glClear, C::u(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT));
   c.op(kOp_glUseProgram, C::u(use_logo ? textured_program_ : colored_program_));
-  c.op(kOp_glUniformMatrix4fv, C::i(use_logo ? textured_mvp_ : colored_mvp_), C::i(1), C::u(0), C::p(memory_.add(bytes_of(mvp_))));   // (columns, as Mat4 keeps them)
   c.op(kOp_glBindBuffer, C::u(GL_ARRAY_BUFFER), C::u(use_logo ? textured_vertices_ : colored_vertices_));
   const uint32_t stride = use_logo ? sizeof(TexturedVertex) : sizeof(ColoredVertex);
   c.op(kOp_glVertexAttribPointer, C::u(0), C::i(3), C::u(GL_FLOAT), C::u(0), C::i(static_cast<int32_t>(stride)), C::p(0));
@@ -389,16 +513,31 @@ bool GlCubeRenderer::render(float angle, bool textured, CubeFrameTimes* times, b
   c.op(kOp_glEnableVertexAttribArray, C::u(1));
   c.op(kOp_glBindBuffer, C::u(GL_ELEMENT_ARRAY_BUFFER), C::u(indices_));
   if (use_logo) c.op(kOp_glBindTexture, C::u(GL_TEXTURE_2D), C::u(logo_));
-  c.op(kOp_glDrawElements, C::u(GL_TRIANGLES), C::i(graphics::kCubeIndices), C::u(GL_UNSIGNED_SHORT), C::p(0));   // (from the element buffer: offset 0)
+  const uint64_t matrices_at = memory_.add(ConstByteView(reinterpret_cast<const uint8_t*>(cube_matrices_), uint64_t{count} * sizeof(graphics::Mat4)));
+  for (uint32_t i = 0; i < count; ++i) {
+    c.op(kOp_glUniformMatrix4fv, C::i(use_logo ? textured_mvp_ : colored_mvp_), C::i(1), C::u(0), C::p(matrices_at + uint64_t{i} * sizeof(graphics::Mat4)));
+    c.op(kOp_glDrawElements, C::u(GL_TRIANGLES), C::i(graphics::kCubeIndices), C::u(GL_UNSIGNED_SHORT), C::p(0));   // (from the element buffer: offset 0)
+  }
+  if (time_query_) c.op(kOp_glEndQuery, C::u(GL_TIME_ELAPSED));
   submit(c, &ok);
   const uint64_t submitted_at = now_us();
   // (SwapBuffers: the frame becomes the front buffer the window shows, then what the window would get is read)
   ok = ok && service_.swap(pid_, kWindow, 0, 0, true, nullptr, nullptr) == opengl::GlStatus::Ok && read_front();
+  const uint64_t readback_at = now_us();
   if (times) {
     times->submit_us = submitted_at - start;
-    times->readback_us = now_us() - submitted_at;
+    times->readback_us = readback_at - submitted_at;
   }
-  // (the cube's one draw went to the 3D hardware if the context's count of hardware draws went up)
+  if (time_query_ && ok) {
+    Commands q(allocator_);
+    bool qok = true;
+    time_result_ = 0;
+    const uint64_t at = memory_.add_writable(bytes_of(time_result_));
+    q.op(kOp_glGetQueryObjectui64v, C::u(time_query_), C::u(GL_QUERY_RESULT), C::p(at));
+    submit(q, &qok);
+    if (qok && times) times->gpu_us = time_result_ / 1000;
+  }
+  // (the cube's draws went to the 3D hardware if the context's count of hardware draws went up)
   webgl::GlContext::HardwareStats stats;
   if (service_.hardware_stats(pid_, context_, &stats, &accelerator_)) {
     accelerated_ = stats.gpu_draws > gpu_draws_;

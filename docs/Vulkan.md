@@ -165,6 +165,8 @@ from the host and the desktop composites it on the CPU.
 ## The 3D Test window
 
 The desktop's 3D Test can draw its cube through the Vulkan path (SPIR-V translated by the driver's translator, built into the kernel, then the escape), next to Direct3D; see [Direct3DKernelMode.md](Direct3DKernelMode.md#the-3d-test-window).
+It draws the same multi-cube grid and multisampled target as the Direct3D path (the escape pipeline carries the coverage-per-sample word), and reports the same
+capability and timestamp-query lines.
 
 ## Not done
 

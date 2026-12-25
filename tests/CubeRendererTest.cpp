@@ -35,6 +35,7 @@
 #include "Graphics/Graphics3D/CubeMesh.hpp"
 #include "Graphics/Graphics3D/Software/SoftwareDevice.hpp"
 #include "Graphics/Logo/Logo.hpp"
+#include "GpuScheduler/GpuThread.hpp"
 #include "Kernel/Delay.hpp"
 #include "Kernel/Dxgkrnl/KernelClients.hpp"
 #include "Utility/AllocatedView.hpp"
@@ -484,7 +485,98 @@ static void test_client_memory() {
   for (uint32_t i = 2; i < GlCubeRenderer::ClientMemory::kMaxRegions; ++i) CHECK(m.add(ConstByteView(data)) != 0);
   CHECK(m.add(ConstByteView(data)) == 0);                // full
   m.clear();
-  CHECK(!m.read(ro, ByteView(out).first(1)));            // gone with clear()
+  CHECK(!m.read(ro, ByteView(out).first(2)));            // gone with clear()
+  // The GL's own strings live above the regions in a buffer of their own; clear() keeps them, reset_allocations() reuses it.
+  const uint64_t text = m.allocate(4);
+  CHECK(text != 0 && m.allocate(0) == 0 && m.allocate(GlCubeRenderer::ClientMemory::kAllocatedBytes) == 0);
+  CHECK(m.write(text, ConstByteView(data).first(3)) && m.read(text + 1, ByteView(out).first(2)) && out[0] == 2 && out[1] == 3);
+  CHECK(!m.write(text + 2, ConstByteView(data).first(3)));   // past its end
+  CHECK(!m.read(text + 3, ByteView(out).first(2)));
+  m.clear();
+  CHECK(m.read(text, ByteView(out).first(2)));               // kept across clear()
+  m.reset_allocations();
+  CHECK(!m.read(text, ByteView(out).first(1)));
+}
+
+// The capability report, the load scaling (1 .. 256 cubes), multisampling (target, resolve, checks), GPU timestamp timing and the GL path's own queries.
+static void test_capabilities_and_loads(TestAllocator& a) {
+  graphics::SoftwareDevice device{a, nullptr};
+  dxgk::Kernel kernel(a);
+  CHECK(kernel.add_adapter(device, dxgk::AdapterConfig()) == 0);
+  CubeRenderer r(a, kernel, 0x60);
+  CHECK(r.open(0, 200, 160));
+  CubeCapabilities caps;
+  r.capabilities(&caps);
+  CHECK(!caps.accelerated && caps.max_texture_dimension >= 256 && caps.max_texture_units >= 1 && caps.max_color_targets >= 1 && caps.textures);
+  const uint32_t maxs = r.supported_samples();
+  CHECK(maxs >= 1 && CubeRenderer::max_samples(r.caps()) == maxs);
+  printf("   capability report: %u colour targets, %u texture units, %u px textures, max MSAA %u, features %08x\n", caps.max_color_targets, caps.max_texture_units,
+         caps.max_texture_dimension, maxs, caps.features);
+  CubeFrameTimes times;
+  r.set_cube_count(0);
+  CHECK(r.cube_count() == 1);
+  r.set_cube_count(9999);
+  CHECK(r.cube_count() == kMaxCubes);
+  r.set_cube_count(1);
+  CHECK(r.render(0, false, &times) && pixel(r, 100, 80) != kCubeBackground);
+  if ((caps.features & (graphics::kFeatureTimestampQueries | graphics::kFeatureOcclusionQueries)) ==
+      (graphics::kFeatureTimestampQueries | graphics::kFeatureOcclusionQueries)) {
+    CubeFrameTimes timed;
+    CHECK(r.render(0, false, &timed) && timed.gpu_us > 0);   // (the software timestamps advance by 1000 ns each)
+    printf("   GPU timestamp query: %llu us\n", static_cast<unsigned long long>(timed.gpu_us));
+  }
+  // A grid of cubes: the centre between four cubes is background, and a quadrant holds a cube.
+  r.set_cube_count(4);
+  CHECK(r.cube_count() == 4 && r.render(0, false, &times));
+  CHECK(pixel(r, 100, 80) == kCubeBackground);
+  bool quadrant = false;
+  for (int dy : {-28, 28})
+    for (int dx : {-28, 28}) quadrant = quadrant || pixel(r, static_cast<uint32_t>(100 + dx), static_cast<uint32_t>(80 + dy)) != kCubeBackground;
+  CHECK(quadrant);
+  r.set_cube_count(16);
+  CHECK(r.render(0, false, &times) && r.cube_count() == 16);
+  r.set_cube_count(1);
+
+  // The same four-cube grid through the Vulkan path is the same picture.
+  CubeRenderer vk(a, kernel, 0x61, CubeApi::Vulkan);
+  CHECK(vk.open(0, 200, 160));
+  vk.set_cube_count(4);
+  CHECK(vk.render(0, false, &times) && vk.cube_count() == 4);
+  r.set_cube_count(4);
+  CHECK(r.render(0, false, &times));
+  CHECK(differing_pixels(r.picture(), vk.picture(), 0) == 0);
+  r.set_cube_count(1);
+  vk.set_cube_count(1);
+
+  // Multisampling: the multisampled target is resolved into the single-sample target the picture comes from.
+  CHECK(!r.open(0, 64, 48, false, 3) && !r.is_open());   // (not a supported sample count)
+  CHECK(r.open(0, 200, 160));
+  if (maxs > 1) {
+    CubeRenderer ms(a, kernel, 0x62);
+    CHECK(ms.open(0, 160, 120, false, maxs) && ms.samples() == maxs);
+    CubeFrameTimes mt;
+    CHECK(ms.render(0, false, &mt, true));
+    const uint32_t mid = pixel(ms, 80, 60);
+    CHECK(channel(mid, 16) > 200 && channel(mid, 8) < 120 && channel(mid, 0) < 120 && pixel(ms, 0, 0) == kCubeBackground && pixel(ms, 159, 119) == kCubeBackground);
+    printf("   MSAA %ux 160x120: %.2f ms a frame (submit %.2f, GPU %.2f, readback %.2f)\n", maxs, mt.total_us() / 1000.0, mt.submit_us / 1000.0,
+           mt.gpu_us / 1000.0, mt.readback_us / 1000.0);
+  }
+
+  // The kernel GL: its version, limits and extension count are asked through the command stream, as an OpenGL program does; its default
+  // framebuffer has one sample, and several cubes are drawn one after the other.
+  opengl::GlService gl_service(a);
+  GlCubeRenderer gl(a, gl_service, 0x63);
+  CHECK(gl.open(160, 120));
+  CubeCapabilities gc;
+  gl.capabilities(&gc);
+  CHECK(gc.gl_major >= 2 && gc.gl_extensions > 0 && gc.max_texture_dimension >= 256 && gc.textures && gc.gl_max_samples >= 1);
+  printf("   kernel GL: %u.%u, %u extensions, %u texture units, %u draw buffers, max samples %u\n", gc.gl_major, gc.gl_minor, gc.gl_extensions,
+         gc.max_texture_units, gc.max_color_targets, gc.gl_max_samples);
+  CHECK(gl.supported_samples() == 1);
+  gl.set_cube_count(16);
+  CubeFrameTimes gt;
+  CHECK(gl.render(0, false, &gt) && gl.cube_count() == 16 && gl.picture().pixels[0] == kCubeBackground);
+  CHECK(!gl.open(160, 120, 2) && !gl.is_open());
 }
 
 // The translator refuses what is not SPIR-V, cut short or with flipped bits, without reading out of bounds (ASan watches).
@@ -510,7 +602,7 @@ static void test_spirv_refusals(TestAllocator& a) {
 }
 
 // The 3D Test window's renderers are Dxgkrnl kernel clients with reserved process ids: their contexts belong to the drawing thread's scheduler client
-// (the system client in this host test, which has no kernel thread), not to the reserved process id.
+// (the host test's thread client), not to the reserved process id.
 static void test_3d_test_kernel_clients(TestAllocator& a) {
   graphics::SoftwareDevice device{a, nullptr};
   dxgk::Kernel kernel(a);
@@ -521,12 +613,13 @@ static void test_3d_test_kernel_clients(TestAllocator& a) {
   gpusched::ClientStatistics all[8];
   uint32_t n = 0;
   CHECK(kernel.query_scheduler(0, nullptr, ArrayView<gpusched::ClientStatistics>(all, 8), &n) == dxgk::status::kSuccess);
-  bool reserved_seen = false, system_seen = false;
+  const gpusched::ClientId owner = gpusched::caller().client;
+  bool reserved_seen = false, owner_seen = false;
   for (uint32_t i = 0; i < n && i < 8; ++i) {
     if (all[i].client == dxgk::kGraphics3DTestProcess) reserved_seen = true;
-    if (all[i].client == gpusched::kSystemClient && all[i].entities == 1) system_seen = true;
+    if (all[i].client == owner && all[i].entities == 1) owner_seen = true;
   }
-  CHECK(!reserved_seen && system_seen);
+  CHECK(!reserved_seen && owner != dxgk::kGraphics3DTestProcess && owner_seen);
 
   opengl::GlService gl_service(a);
   GlCubeRenderer gl(a, gl_service, dxgk::kGraphics3DTestGlProcess, &kernel);
@@ -551,6 +644,7 @@ int main(int argc, char** argv) {
   test_client_memory();
   test_spirv_refusals(a);
   test_apis(a);
+  test_capabilities_and_loads(a);
   test_3d_test_kernel_clients(a);
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);

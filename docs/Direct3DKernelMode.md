@@ -569,8 +569,30 @@ the kernel side of each can be tried and timed on the machine at hand:
 - **OpenGL**: the kernel's GL (`desktop::GlCubeRenderer`): the GL command stream opengl32.dll writes, run by `opengl::GlService` in a context and window surface of the
   window's own process, the frame shown with a swap and read with `read_front`. Its draws go through the installed `graphics::DxgAccelerator` adapter, on the GPU when the adapter draws there and on the CPU-renderer adapter otherwise.
 
-`tests/run_host_tests.sh CubeRendererTest` checks that the three give the same picture on the software device. Every few seconds the window writes a `3D Test:` line
-(frames per second, average frame time, the device and the API) to the debug console.
+`tests/run_host_tests.sh CubeRendererTest` checks that the three give the same picture on the software device, that several cubes lay out the same picture on the
+Direct3D and Vulkan paths, that the multisampled target resolves, that timestamp queries return a GPU time and that the GL path answers the capability queries.
+
+What the window shows and does, besides the picture:
+
+- **Capabilities.** For Direct3D and Vulkan the limits and feature bits come from the adapter's `AdapterCaps` (colour targets, texture units, vertex attributes,
+  texture size, MSAA, instancing, compute, geometry and tessellation shaders, timestamp queries, stream output). For OpenGL they are asked through the GL command
+  stream: `glGetString` for the version and renderer, `glGetIntegerv` for the limits and `GL_NUM_EXTENSIONS` (filled by `GlReport` from the installed
+  `DxgAccelerator` adapter), and `GL_MAX_SAMPLES`.
+- **Self-checks.** After a renderer opens (and after an API, adapter or sample-count change) it renders the clear color, the front and back faces flat (depth
+  test, cull and face colors), the logo upright and not mirrored, and with MSAA on the resolved picture. The result is the `Checks OK:` / `Checks FAILED:` line.
+- **Load.** `Cubes:` chooses 1, 16, 64 or 256 cubes, laid out in a square grid (`CubeRenderer::transform_for`, the same grid in GL) with one draw per cube.
+- **Multisampling.** `Samples:` chooses 1, 2, 4 or 8 for the Direct3D/Vulkan target, as far as the adapter reports them: the frame is drawn into a multisampled
+  colour and depth target and resolved into the single-sample target that is read back or lent to the desktop. The escape pipeline carries the coverage-per-sample
+  word; the GL path's default framebuffer has one sample and its sample choices above 1 are disabled.
+- **GPU time.** The Direct3D and Vulkan paths put two timestamp queries around the frame in a `kAllocQueryResult` buffer (the stream begins at offset 0 and at offset 8,
+  the lock reads both), so `GPU:` is the device's time for the frame, next to `submit:` (`Kernel::render`) and `readback:` (`Kernel::lock`). The GL path uses
+  `GL_TIME_ELAPSED` with `glGetQueryObjectui64v`; its `gpu_us` is shown when the draws ran on the accelerator.
+- **Uncapped benchmark.** `Run benchmark` asks the window for a zero frame interval, draws for about two seconds (at least 8 and at most 120 frames), then goes back
+  to 60 Hz and shows the frame rate, average submit, GPU and readback times. The rolling average/min/max line restarts when the API, adapter, faces, load or sample
+  count changes.
+
+Every few seconds the window writes a `3D Test:` line (frames per second, average frame time, the device and the API) to the debug console; the checks and the
+benchmark result are written there too.
 
 ## Video: decoding and processing
 

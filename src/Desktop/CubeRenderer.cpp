@@ -39,10 +39,23 @@ constexpr float kFaceColors[6][4] = {
     {0.95f, 0.30f, 0.30f, 1}, {0.30f, 0.85f, 0.35f, 1}, {0.30f, 0.50f, 0.95f, 1}, {0.95f, 0.85f, 0.25f, 1}, {0.85f, 0.35f, 0.90f, 1}, {0.30f, 0.85f, 0.90f, 1},
 };
 
-// Indices into the allocation list every stream is given.
-enum : uint32_t { kListColor, kListDepth, kListVertices, kListIndices, kListLogo, kListSize };
-
 uint64_t now_us() { return hardware::uptime_us(); }
+
+// The grid transform of cube `index` of `count` in `space` (CubeRenderer::transform's clip space, or GL's).
+graphics::Mat4 grid_transform(float angle, float aspect, uint32_t index, uint32_t count, float sy, bool flip_y) {
+  uint32_t side = 1;
+  while (side * side < count) ++side;
+  const uint32_t col = index % side, row = index / side;
+  const float step = 3.0f / static_cast<float>(side);
+  const float half = 0.5f * static_cast<float>(side);
+  const float cx = (static_cast<float>(col) + 0.5f - half) * step;
+  const float cy = (static_cast<float>(row) + 0.5f - half) * step;
+  const float scale = step * 0.24f;
+  const float phase = static_cast<float>(index) * 0.37f;
+  const graphics::Mat4 projection = graphics::Mat4::perspective(0.9f, aspect, 0.1f, 20.0f);
+  return graphics::Mat4::scaling(1, flip_y ? -sy : sy, 1) * projection * graphics::Mat4::translation(cx, cy, -4.5f) * graphics::Mat4::rotation_y(angle + phase) *
+         graphics::Mat4::rotation_x(0.6f * angle + phase * 0.5f) * graphics::Mat4::scaling(scale, scale, scale);
+}
 }  // namespace
 
 const char* cube_api_name(CubeApi api) {
@@ -71,7 +84,9 @@ struct CubeRenderer::State {
   Handle adapter = kNullHandle, device = kNullHandle, context = kNullHandle;
   Handle colored_pipeline = kNullHandle, textured_pipeline = kNullHandle;
   Handle color = kNullHandle, depth = kNullHandle;
+  Handle msaa_color = kNullHandle, msaa_depth = kNullHandle;
   Handle colored_vertices = kNullHandle, textured_vertices = kNullHandle, indices = kNullHandle, logo = kNullHandle;
+  Handle query = kNullHandle;
 };
 
 CubeRenderer::CubeRenderer(allocators::IAllocator& allocator, Kernel& kernel, ProcessId pid, CubeApi api)
@@ -87,6 +102,46 @@ CubeRenderer::~CubeRenderer() {
 graphics::Mat4 CubeRenderer::transform(float angle, float aspect) {
   return graphics::Mat4::scaling(1, -1, 1) * graphics::Mat4::perspective(0.9f, aspect, 0.1f, 20.0f) * graphics::Mat4::translation(0, 0, -4.5f) * graphics::Mat4::rotation_y(angle) *
          graphics::Mat4::rotation_x(0.6f * angle);
+}
+
+graphics::Mat4 CubeRenderer::transform_for(float angle, float aspect, uint32_t index, uint32_t count) {
+  if (count <= 1) return transform(angle, aspect);
+  return grid_transform(angle, aspect, index, count, 1.0f, true);
+}
+
+uint32_t CubeRenderer::max_samples(const dxgk::AdapterCaps& caps) {
+  if (!(caps.features & graphics::kFeatureMultisample)) return 1;
+  for (uint32_t s = 8; s >= 2; s /= 2)
+    if (caps.sample_counts & (1u << s)) return s;
+  return 1;
+}
+
+void CubeRenderer::set_cube_count(uint32_t count) {
+  if (!count) count = 1;
+  if (count > kMaxCubes) count = kMaxCubes;
+  cube_count_ = count;
+}
+
+void CubeRenderer::capabilities(CubeCapabilities* out) const {
+  *out = CubeCapabilities();
+  out->accelerated = caps_.accelerated;
+  for (uint32_t i = 0; i + 1 < sizeof out->device && caps_.name[i]; ++i) out->device[i] = caps_.name[i];
+  out->features = caps_.features;
+  out->features2 = caps_.features2;
+  out->features3 = caps_.features3;
+  out->features4 = caps_.features4;
+  out->max_texture_dimension = caps_.max_texture_dimension;
+  out->max_color_targets = caps_.max_color_targets;
+  out->max_texture_units = caps_.max_texture_units;
+  out->max_vertex_attributes = caps_.max_vertex_attributes;
+  out->max_varyings = caps_.max_varyings;
+  out->sample_counts = caps_.sample_counts;
+  out->mipmaps = caps_.mipmaps;
+  out->stencil = caps_.stencil;
+  out->textures = caps_.textures;
+  out->programmable_vertex = caps_.programmable_vertex;
+  out->programmable_pixel = caps_.programmable_pixel;
+  out->gl_max_samples = max_samples(caps_);
 }
 
 uint32_t CubeRenderer::find_adapter(Kernel& kernel, bool accelerated, const graphics::IGraphicsDevice* preferred) {
@@ -108,6 +163,8 @@ void CubeRenderer::close() {
     if (state_->adapter) kernel_.close_adapter(pid_, state_->adapter);
     state_.reset();
   }
+  has_time_ = false;
+  samples_ = 1;
   release_view(allocator_, picture_.pixels);
   picture_ = graphics::Surface();
   texture_available_ = false;
@@ -155,6 +212,7 @@ bool CubeRenderer::create_pipeline(bool textured, Handle* pipeline) {
   for (uint32_t i = 0; i < d.attribute_count; ++i) pd.attributes[i] = d.attributes[i];
   pd.cull_mode = graphics::CullMode::Back;   // (a closed cube: the far faces are never seen, so they are not rasterized or shaded)
   pd.depth_test = pd.depth_write = true;
+  pd.multisample = samples_ > 1;
   return status::ok(kernel_.create_pipeline(pid_, state_->device, pd, pipeline));
 }
 
@@ -203,6 +261,15 @@ bool CubeRenderer::create_spirv_pipeline(bool textured, Handle* pipeline) {
   // (no stencil: enable, compare Always, the three ops Keep, the masks, the reference)
   ok = ok && request.put32(0) && request.put32(static_cast<uint32_t>(graphics::CompareOp::Always)) && request.put32(0) && request.put32(0) && request.put32(0) && request.put32(0xFF) &&
        request.put32(0xFF) && request.put32(0);
+  if (samples_ > 1) {
+    // (the optional trailing words up to coverage per sample: depth compare LessEqual, no blending, one colour target, no independent blending,
+    // then the flag bit that the pipeline draws into a multisampled pass)
+    ok = ok && request.put32(static_cast<uint32_t>(graphics::CompareOp::LessEqual)) && request.put32(0) && request.put32(0);
+    for (uint32_t i = 0; i < 7; ++i) ok = ok && request.put32(i == 6 ? 0xFF : 0);   // (sc, dc, sa, da, ops, mask)
+    ok = ok && request.put32(0) && request.put32(1) && request.put32(0);   // (instance bits, one colour target, no independent blending)
+    for (uint32_t i = 0; i < 27; ++i) ok = ok && request.put32(i % 9 == 8 ? 0xFF : 0);   // (blend state of targets 1 .. 3)
+    ok = ok && request.put32(1);   // (coverage per sample)
+  }
   if (!ok) return false;
   uint8_t reply[4] = {};
   uint32_t reply_bytes = 0;
@@ -244,9 +311,9 @@ bool CubeRenderer::create_logo() {
   return ok;
 }
 
-bool CubeRenderer::open(uint32_t adapter_index, uint32_t width, uint32_t height, bool shareable) {
+bool CubeRenderer::open(uint32_t adapter_index, uint32_t width, uint32_t height, bool shareable, uint32_t samples) {
   close();
-  if (!process_open_ || !width || !height) return false;
+  if (!process_open_ || !width || !height || samples == 0) return false;
   state_ = UniquePointer<State>::make(allocator_);
   if (!state_) return false;
   State& s = *state_;
@@ -256,31 +323,72 @@ bool CubeRenderer::open(uint32_t adapter_index, uint32_t width, uint32_t height,
     close();
     return false;
   }
+  if (samples > 1) {
+    if (samples > 8 || !(caps_.features & graphics::kFeatureMultisample) || (caps_.sample_counts & (1u << samples)) == 0) {
+      close();
+      return false;
+    }
+  }
+  samples_ = samples;
   AllocationDesc target;
   target.flags = kAllocRenderTarget;
   target.format = Format::A8R8G8B8;
   target.width = width;
   target.height = height;
+  target.samples = samples_;
   AllocationDesc depth;
   depth.flags = kAllocDepthStencil;
   depth.format = Format::D32Float;
   depth.width = width;
   depth.height = height;
+  depth.samples = samples_;
   picture_.pixels = allocate_view<uint32_t>(allocator_, uint64_t{width} * height);
   picture_.width = width;
   picture_.height = height;
   picture_.pitch = width;
   picture_.format = graphics::Format::B8G8R8A8Unorm;
   // (a device that cannot make a target that is also sampled gets the plain one, and its frames are read back)
-  if (shareable) {
-    AllocationDesc sampled = target;
-    sampled.flags |= kAllocTexture;
-    if (status::ok(kernel_.create_allocation(pid_, s.device, sampled, &s.color))) shareable_ = true;
+  AllocationDesc color_target = target;
+  if (samples_ > 1) {
+    // (the multisampled target is not sampled: the resolved single-sample target is the one shared or read back)
+    color_target.samples = 1;
+    if (shareable) {
+      color_target.flags |= kAllocTexture;
+      if (status::ok(kernel_.create_allocation(pid_, s.device, color_target, &s.color))) shareable_ = true;
+    }
+    if (!shareable_ && !status::ok(kernel_.create_allocation(pid_, s.device, color_target, &s.color))) {
+      close();
+      return false;
+    }
+    AllocationDesc msaa = target;
+    if (!status::ok(kernel_.create_allocation(pid_, s.device, msaa, &s.msaa_color)) || !status::ok(kernel_.create_allocation(pid_, s.device, depth, &s.msaa_depth))) {
+      close();
+      return false;
+    }
+    depth.samples = 1;
+  } else {
+    if (shareable) {
+      AllocationDesc sampled = target;
+      sampled.flags |= kAllocTexture;
+      if (status::ok(kernel_.create_allocation(pid_, s.device, sampled, &s.color))) shareable_ = true;
+    }
+    if (!shareable_ && !status::ok(kernel_.create_allocation(pid_, s.device, target, &s.color))) {
+      close();
+      return false;
+    }
   }
-  if (!picture_.valid() || (!shareable_ && !status::ok(kernel_.create_allocation(pid_, s.device, target, &s.color))) || !status::ok(kernel_.create_allocation(pid_, s.device, depth, &s.depth)) ||
-      !create_pipeline(false, &s.colored_pipeline) || !create_geometry()) {
+  if (!picture_.valid() || !status::ok(kernel_.create_allocation(pid_, s.device, depth, &s.depth)) || !create_pipeline(false, &s.colored_pipeline) || !create_geometry()) {
     close();
     return false;
+  }
+  // (timestamp queries: the frame's start and end, in nanoseconds, in a result buffer the CPU reads after the render)
+  if ((caps_.features & (graphics::kFeatureOcclusionQueries | graphics::kFeatureTimestampQueries)) == (graphics::kFeatureOcclusionQueries | graphics::kFeatureTimestampQueries)) {
+    AllocationDesc q;
+    q.flags = kAllocQueryResult;
+    q.size = 16;
+    has_time_ = status::ok(kernel_.create_allocation(pid_, s.device, q, &s.query));
+  } else {
+    has_time_ = false;
   }
   width_ = width;
   height_ = height;
@@ -316,33 +424,73 @@ bool CubeRenderer::render(float angle, bool textured, CubeFrameTimes* times, boo
   State& s = *state_;
   const bool use_logo = textured && texture_available_ && s.logo;
   last_textured_ = use_logo;
+  const bool msaa = samples_ > 1;
+  const bool timing = has_time_ && s.query != kNullHandle;
   const float aspect = static_cast<float>(width_) / static_cast<float>(height_);
-  const graphics::ColoredConstants constants{transform(angle, aspect)};
+  // (the allocation list, in the order the stream's indices name them)
+  Handle list[8] = {};
+  uint32_t count = 0;
+  const uint32_t i_color = count; list[count++] = s.color;
+  const uint32_t i_depth = count; list[count++] = s.depth;
+  const uint32_t i_vertices = count; list[count++] = use_logo ? s.textured_vertices : s.colored_vertices;
+  const uint32_t i_indices = count; list[count++] = s.indices;
+  uint32_t i_logo = 0, i_query = 0;
+  if (use_logo) { i_logo = count; list[count++] = s.logo; }
+  if (timing) { i_query = count; list[count++] = s.query; }
+  uint32_t i_msaa_color = 0, i_msaa_depth = 0;
+  if (msaa) {
+    i_msaa_color = count; list[count++] = s.msaa_color;
+    i_msaa_depth = count; list[count++] = s.msaa_depth;
+  }
   CommandWriter w(allocator_);
-  w.begin_pass(kListColor, kListDepth, kPassClearColor | kPassClearDepth, {0.063f, 0.063f, 0.102f, 1.0f}, 1.0f, 0);
+  if (timing) {
+    w.begin_query(i_query, 0, static_cast<uint32_t>(graphics::QueryKind::Timestamp));
+    w.end_query(i_query, 0);
+  }
+  w.begin_pass(msaa ? i_msaa_color : i_color, msaa ? i_msaa_depth : i_depth, kPassClearColor | kPassClearDepth, {0.063f, 0.063f, 0.102f, 1.0f}, 1.0f, 0);
   w.bind_pipeline(use_logo ? s.textured_pipeline : s.colored_pipeline);
-  w.bind_vertex_buffer(kListVertices);
+  w.bind_vertex_buffer(i_vertices);
   if (use_logo) {
     graphics::SamplerDesc sampler;
     sampler.filter = graphics::Filter::Linear;
     sampler.address_u = sampler.address_v = graphics::AddressMode::ClampToEdge;
-    w.bind_texture(0, kListLogo, sampler);
+    w.bind_texture(0, i_logo, sampler);
   }
-  w.bind_index_buffer(kListIndices, graphics::IndexType::Uint16);
-  w.push_constants(bytes_of(constants));
-  w.draw_indexed(graphics::kCubeIndices);
+  w.bind_index_buffer(i_indices, graphics::IndexType::Uint16);
+  for (uint32_t i = 0; i < cube_count_; ++i) {
+    const graphics::ColoredConstants constants{transform_for(angle, aspect, i, cube_count_)};
+    w.push_constants(bytes_of(constants));
+    w.draw_indexed(graphics::kCubeIndices);
+  }
   w.end_pass();
+  if (msaa) w.resolve_region(i_color, i_msaa_color, 0);
+  if (timing) {
+    w.begin_query(i_query, 8, static_cast<uint32_t>(graphics::QueryKind::Timestamp));
+    w.end_query(i_query, 8);
+  }
   if (!w.ok()) [[unlikely]] return false;
 
-  const Handle list[kListSize] = {s.color, s.depth, use_logo ? s.textured_vertices : s.colored_vertices, s.indices, s.logo};
   const uint64_t start = now_us();
-  const bool submitted = status::ok(kernel_.render(pid_, s.context, w.view(), ArrayView<const Handle>(list, use_logo ? kListSize : kListLogo)));
+  const bool submitted = status::ok(kernel_.render(pid_, s.context, w.view(), ArrayView<const Handle>(list, count)));
   const uint64_t submitted_at = now_us();
   const bool read = submitted && (!read_back_frame || read_back());
+  uint64_t gpu_us = 0;
+  if (submitted && timing) {
+    LockResult q;
+    if (status::ok(kernel_.lock(pid_, s.query, kLockReadOnly, 0, &q))) {
+      if (q.data.size() >= 16) {
+        ByteReader r{ConstByteView(q.data.data(), 16)};
+        const uint64_t begin = r.le64(), end = r.le64();
+        if (r.ok() && end >= begin) gpu_us = (end - begin) / 1000;
+      }
+      kernel_.unlock(pid_, s.query);
+    }
+  }
   const uint64_t done = now_us();
   if (times) {
     times->submit_us = submitted_at - start;
     times->readback_us = done - submitted_at;
+    times->gpu_us = gpu_us;
   }
   return read;
 }

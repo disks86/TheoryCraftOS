@@ -612,6 +612,16 @@ static void ui_guide_tools() {
     CHECK(test.texture_box().checked() && test.view().use_texture());
     Point api = test.api_button(desktop::CubeApi::Direct3D).window_origin(), boxes = test.texture_box().window_origin();
     CHECK(api.y < boxes.y);   // the API row is above the check boxes, and comes first in the tree
+    // The load, sample and benchmark controls: their labels, default choices, and the row order (API, cubes, samples, boxes).
+    CHECK(test.load_label().text().equals("Cubes:") && test.samples_label().text().equals("Samples:"));
+    CHECK(test.cube_button(1).checked() && test.cube_button(256).enabled());
+    w.set_focus(&test.cube_button(64));
+    press(w, key::kSpace);
+    CHECK(test.cube_button(64).checked() && test.view().cube_count() == 64);
+    CHECK(test.sample_button(1).checked() && test.sample_button(1).enabled() && !test.sample_button(2).enabled());   // (no 3D driver: no multisampled target)
+    CHECK(test.benchmark_button().text().equals("Run benchmark") && !test.benchmark_button().enabled());   // (nothing to draw with)
+    Point cubes = test.cube_button(1).window_origin(), samples = test.sample_button(1).window_origin();
+    CHECK(api.y < cubes.y && cubes.y < samples.y && samples.y < boxes.y);
     mgr.remove_window(&test);
   }
   CHECK(a.live == 0);

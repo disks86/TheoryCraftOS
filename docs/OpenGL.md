@@ -431,6 +431,8 @@ picture back. `tests/windows/opengltest.c` passes on virgl as on the CPU (`WINET
 ## The 3D Test window
 
 The desktop's 3D Test can draw its cube through the kernel GL path (the command stream opengl32.dll writes, run by `GlService`), next to Direct3D; see [Direct3DKernelMode.md](Direct3DKernelMode.md#the-3d-test-window).
+Its capability lines come from the GL itself (`glGetString` for the version and renderer, `glGetIntegerv` for the limits and `GL_NUM_EXTENSIONS`), it draws the
+same 1/16/64/256-cube grid as the other APIs, and its GPU time comes from a `GL_TIME_ELAPSED` query read with `glGetQueryObjectui64v`.
 
 ## Shader stages
 
