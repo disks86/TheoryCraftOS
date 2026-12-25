@@ -173,6 +173,7 @@ class VmwSvgaGfxPipeline final : public graphics::IPipeline {
   graphics::VertexAttribute attributes[graphics::kBaseVertexAttributes] = {};
   uint32_t attribute_count = 0;
   uint32_t texture_count = 0;
+  uint32_t color_target_count = 1;
   // The render states the pipeline sets when it is bound (SETRENDERSTATE).
   RenderState states[24];
   uint32_t state_count = 0;

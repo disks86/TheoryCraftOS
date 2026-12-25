@@ -147,9 +147,11 @@ g::DeviceInfo VmwSvgaGraphicsDevice::info() const {
   i.kind = g::DeviceKind::VirtualGpu;
   i.accelerated = true;
   i.max_push_constant_bytes = kMaxPushBytes;
-  i.features = g::kFeatureLines | g::kFeatureBlendState | g::kFeatureAddressModes;
+  i.features = g::kFeatureLines | g::kFeatureBlendState | g::kFeatureAddressModes | g::kFeatureMultipleTargets;
+  i.features4 = g::kFeature4ColorTargetGaps;
   i.blend_constant = true;   // SVGA3D_RS_BLENDCOLOR
   i.limits.stencil = true;   // Z_D24S8
+  i.limits.color_targets = def::kMaxRtColor;   // SVGA3D_RT_COLOR0 .. COLOR7
   return i;
 }
 
@@ -514,7 +516,8 @@ bool VmwSvgaGraphicsDevice::build_pipeline(VmwSvgaGfxPipeline& p, const g::Graph
   // What DeviceInfo leaves out.
   if (d.geometry_shader != nullptr || d.hull_shader != nullptr || d.domain_shader != nullptr || d.stream_output_count != 0) [[unlikely]] return false;
   if (d.attribute_count > g::kBaseVertexAttributes || d.varying_count > g::kBaseVaryings || d.texture_count > kTextureUnits) [[unlikely]] return false;
-  if (d.multisample || d.alpha_to_coverage || d.independent_blend || d.color_target_count != 1 || d.logic_op_enable || d.clip_distances != 0 ||
+  if (d.multisample || d.alpha_to_coverage || d.independent_blend || d.color_target_count == 0 || d.color_target_count > def::kMaxRtColor || d.logic_op_enable ||
+      d.clip_distances != 0 ||
       d.cull_distances != 0 || d.conservative || d.fill_mode != g::FillMode::Solid || d.separate_back_stencil || d.depth_bias_modes != 0 ||
       d.forced_samples != 0 || d.provoking_last || d.separate_back_fill || !d.depth_clip || d.line_mode != g::LineMode::Aliased || d.fragment_stores ||
       d.vertex_stores || d.geometry_stores || d.tessellation_stores) [[unlikely]]
@@ -533,6 +536,7 @@ bool VmwSvgaGraphicsDevice::build_pipeline(VmwSvgaGfxPipeline& p, const g::Graph
   p.vertex_stride = d.vertex_stride;
   p.attribute_count = d.attribute_count;
   p.texture_count = d.texture_count;
+  p.color_target_count = d.color_target_count;
   p.stencil = d.stencil.enable;
   uint32_t n = 0;
   auto set = [&](uint32_t name, uint32_t value) { p.states[n++] = RenderState{name, value}; };
@@ -645,7 +649,10 @@ bool VmwSvgaGraphicsDevice::run(const g::CommandRecorder& recorder) {
   const bool gb = guest_backed_;
   const VmwSvgaGfxPipeline* pipeline = nullptr;
   VmwSvgaGfxImage* color = nullptr;
+  VmwSvgaGfxImage* extra_colors[def::kMaxRtColor - 1] = {};
+  uint32_t target_count = 1;
   VmwSvgaGfxImage* depth = nullptr;
+  g::Extent2D pass_extent;
   VmwSvgaGfxBuffer* vertex_buffer = nullptr;
   uint64_t vertex_offset = 0;
   VmwSvgaGfxBuffer* index_buffer = nullptr;
@@ -672,26 +679,46 @@ bool VmwSvgaGraphicsDevice::run(const g::CommandRecorder& recorder) {
       case Type::BeginRenderPass: {
         if (in_pass) [[unlikely]] return fail_at(__LINE__);
         const g::RenderPassBegin& pass = cmd.pass;
+        const uint32_t declared = pass.color_target_count > 0 && pass.color_target_count <= def::kMaxRtColor ? pass.color_target_count : 1;
         color = static_cast<VmwSvgaGfxImage*>(pass.color);
         depth = static_cast<VmwSvgaGfxImage*>(pass.depth);
-        if (!owns(color) || color->depth() || (color->desc().usage & g::kImageColorAttachment) == 0 || pass.extra_colors[0] != nullptr) [[unlikely]]
-          return fail_at(__LINE__);
+        for (uint32_t n = 0; n + 1 < def::kMaxRtColor; ++n) extra_colors[n] = n + 1 < declared ? static_cast<VmwSvgaGfxImage*>(pass.extra_colors[n]) : nullptr;
+        auto colour_of = [&](uint32_t n) -> VmwSvgaGfxImage* { return n == 0 ? color : extra_colors[n - 1]; };
+        // (trailing gaps are not targets: a pass is as long as its last colour image)
+        target_count = declared;
+        while (target_count > 1 && !colour_of(target_count - 1)) --target_count;
         if (depth != nullptr && (!owns(depth) || !depth->depth())) [[unlikely]] return fail_at(__LINE__);
-        if (depth != nullptr && (depth->extent().width < color->extent().width || depth->extent().height < color->extent().height)) [[unlikely]]
-          return fail_at(__LINE__);
+        // (a leading gap takes the pass's size from the first colour target present, or the depth image)
+        VmwSvgaGfxImage* first = nullptr;
+        for (uint32_t n = 0; !first && n < target_count; ++n) first = colour_of(n);
+        if (first == nullptr && depth == nullptr) [[unlikely]] return fail_at(__LINE__);
+        const g::Extent2D e = first != nullptr ? first->extent() : depth->extent();
+        pass_extent = e;
+        if (depth != nullptr && (depth->extent().width < e.width || depth->extent().height < e.height)) [[unlikely]] return fail_at(__LINE__);
+        for (uint32_t n = 0; n < target_count; ++n) {
+          VmwSvgaGfxImage* image = colour_of(n);
+          if (image == nullptr) continue;      // (a gap: its render target is left invalid)
+          if (!owns(image) || image->depth() || (image->desc().usage & g::kImageColorAttachment) == 0 || image == depth || image->extent().width != e.width ||
+              image->extent().height != e.height) [[unlikely]]
+            return fail_at(__LINE__);
+          for (uint32_t k = 0; k < n; ++k)
+            if (colour_of(k) == image) [[unlikely]] return fail_at(__LINE__);
+        }
         const uint32_t depth_sid = depth != nullptr ? depth->sid() : def::kInvalidId;
         const uint32_t stencil_sid = depth != nullptr && depth->desc().stencil ? depth->sid() : def::kInvalidId;
-        const g::Extent2D e = color->extent();
         if (!emit([&](VmwSvgaCommandWriter& w) {
-              return write_set_render_target(w, cid, def::kRtColor0, color->sid(), 0, 0) && write_set_render_target(w, cid, def::kRtDepth, depth_sid, 0, 0) &&
-                     write_set_render_target(w, cid, def::kRtStencil, stencil_sid, 0, 0);
+              for (uint32_t n = 0; n < def::kMaxRtColor; ++n) {
+                VmwSvgaGfxImage* image = n < target_count ? colour_of(n) : nullptr;
+                if (!write_set_render_target(w, cid, def::kRtColor0 + n, image != nullptr ? image->sid() : def::kInvalidId, 0, 0)) [[unlikely]] return false;
+              }
+              return write_set_render_target(w, cid, def::kRtDepth, depth_sid, 0, 0) && write_set_render_target(w, cid, def::kRtStencil, stencil_sid, 0, 0);
             })) [[unlikely]]
           return fail_at(__LINE__);
         const RenderState off[1] = {{def::kRsScissortestenable, 0}};
         if (!emit([&](VmwSvgaCommandWriter& w) { return write_set_render_states(w, cid, ArrayView<const RenderState>(off, 1)); })) [[unlikely]]
           return fail_at(__LINE__);
         if (!viewport(RenderRect{0, 0, e.width, e.height}, 0, kFloatOne)) [[unlikely]] return fail_at(__LINE__);
-        uint32_t flags = pass.clear_color ? def::kClearColor : 0;
+        uint32_t flags = first != nullptr && pass.clear_color ? def::kClearColor : 0;   // (the protocol clears every bound colour target; gaps are not bound)
         flags |= depth != nullptr && pass.clear_depth ? def::kClearDepth : 0;
         flags |= stencil_sid != def::kInvalidId && pass.clear_stencil ? def::kClearStencil : 0;
         if (flags != 0) {
@@ -720,6 +747,7 @@ bool VmwSvgaGraphicsDevice::run(const g::CommandRecorder& recorder) {
       case Type::BindPipeline: {
         pipeline = static_cast<const VmwSvgaGfxPipeline*>(cmd.pipeline);
         if (pipeline == nullptr || !pipelines_.contains(pipeline)) [[unlikely]] return fail_at(__LINE__);
+        if (pipeline->color_target_count > target_count) [[unlikely]] return fail_at(__LINE__);
         if (pipeline->stencil && (depth == nullptr || !depth->desc().stencil)) [[unlikely]] return fail_at(__LINE__);
         const VmwSvgaShader* vs = pipeline->vertex->shader();
         const VmwSvgaShader* ps = pipeline->fragment->shader();
@@ -776,7 +804,7 @@ bool VmwSvgaGraphicsDevice::run(const g::CommandRecorder& recorder) {
         break;
       case Type::SetScissor: {
         if (!in_pass) [[unlikely]] return fail_at(__LINE__);
-        const g::Extent2D e = color->extent();
+        const g::Extent2D e = pass_extent;
         const int64_t x0 = cmd.scissor.x > 0 ? cmd.scissor.x : 0, y0 = cmd.scissor.y > 0 ? cmd.scissor.y : 0;
         int64_t x1 = int64_t{cmd.scissor.x} + cmd.scissor.width, y1 = int64_t{cmd.scissor.y} + cmd.scissor.height;
         x1 = x1 > int64_t{e.width} ? int64_t{e.width} : x1;
@@ -812,8 +840,11 @@ bool VmwSvgaGraphicsDevice::run(const g::CommandRecorder& recorder) {
             return fail_at(__LINE__);
           constants_dirty = false;
         }
-        for (uint32_t u = 0; u < pipeline->texture_count; ++u)
-          if (textures[u].image == nullptr || !images_.contains(textures[u].image) || textures[u].image == color) [[unlikely]] return fail_at(__LINE__);
+        for (uint32_t u = 0; u < pipeline->texture_count; ++u) {
+          if (textures[u].image == nullptr || !images_.contains(textures[u].image) || textures[u].image == depth) [[unlikely]] return fail_at(__LINE__);
+          for (uint32_t n = 0; n < target_count; ++n)
+            if (textures[u].image == (n == 0 ? color : extra_colors[n - 1])) [[unlikely]] return fail_at(__LINE__);
+        }
         if (textures_dirty && pipeline->texture_count != 0) {
           TextureState states[kTextureUnits * 9];
           uint32_t n = 0;

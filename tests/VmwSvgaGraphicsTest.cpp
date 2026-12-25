@@ -394,7 +394,8 @@ void run_device(const DeviceConfig& config, bool gb, DisplayBackend backend) {
   if (gd == nullptr) return;
   const g::DeviceInfo info = gd->info();
   CHECK(info.kind == g::DeviceKind::VirtualGpu && info.accelerated && info.limits.stencil && info.blend_constant);
-  CHECK(info.features == (g::kFeatureLines | g::kFeatureBlendState | g::kFeatureAddressModes) && info.features2 == 0 && info.features3 == 0);
+  CHECK(info.features == (g::kFeatureLines | g::kFeatureBlendState | g::kFeatureAddressModes | g::kFeatureMultipleTargets) && info.features2 == 0 && info.features3 == 0);
+  CHECK(info.features4 == g::kFeature4ColorTargetGaps && info.limits.color_targets == def::kMaxRtColor);
   FakeVmwSvgaDevice::Context3d* ctx = the_context(rig.device, gb);
   CHECK(ctx != nullptr);
   if (ctx == nullptr) return;
@@ -583,7 +584,9 @@ void test_refusals() {
   p.fragment_shader = s.vs;
   CHECK(gd->create_graphics_pipeline(p) == nullptr);   // (stages swapped)
   p.fragment_shader = s.ps;
-  p.color_target_count = 2;
+  p.color_target_count = def::kMaxRtColor + 1;
+  CHECK(gd->create_graphics_pipeline(p) == nullptr);
+  p.color_target_count = 0;
   CHECK(gd->create_graphics_pipeline(p) == nullptr);
   p.color_target_count = 1;
   g::IPipeline* plain = gd->create_graphics_pipeline(p);
@@ -675,6 +678,105 @@ void test_refusals() {
   destroy_scene(*gd, t);
   CHECK(gd->handles() == 0);
   CHECK(rig.no_errors());
+}
+
+// Colour target gaps (kFeature4ColorTargetGaps): a leading gap and an interior gap keep the target positions (invalid render targets),
+// clear every bound colour target, and draw into them; a depth-only pass has no colour targets at all.
+void test_color_target_gaps() {
+  Rig rig{DeviceConfig{}};
+  VmwSvgaDevice& d = *rig.svga;
+  CHECK(d.start());
+  VmwSvgaGraphicsDevice* gd = d.graphics_device();
+  CHECK(gd != nullptr);
+  if (gd == nullptr) return;
+  const g::DeviceInfo info = gd->info();
+  CHECK((info.features & g::kFeatureMultipleTargets) != 0 && (info.features4 & g::kFeature4ColorTargetGaps) != 0 && info.limits.color_targets == def::kMaxRtColor);
+  g::ImageDesc cd;
+  cd.extent = {64, 32};
+  cd.usage = g::kImageColorAttachment;
+  g::IImage* a = gd->create_image(cd);
+  g::IImage* b = gd->create_image(cd);
+  g::ImageDesc dd;
+  dd.extent = {64, 32};
+  dd.format = g::Format::D32Float;
+  dd.usage = g::kImageDepthAttachment;
+  g::IImage* depth = gd->create_image(dd);
+  g::IBuffer* vb = gd->create_buffer(3 * 12, g::kBufferVertex);
+  if (vb) {
+    ByteView v = vb->map();
+    const float tri[9] = {-1, -1, 0.5f, 3, -1, 0.5f, -1, 3, 0.5f};
+    memcpy(v.data(), tri, sizeof tri);
+    vb->unmap();
+  }
+  g::ShaderModuleDesc vsd, psd;
+  vsd.stage = g::ShaderStage::Vertex, vsd.d3d9_tokens = kVs20, vsd.d3d9_token_count = sizeof(kVs20) / 4;
+  psd.stage = g::ShaderStage::Fragment, psd.d3d9_tokens = kPs20, psd.d3d9_token_count = sizeof(kPs20) / 4;
+  g::IShaderModule* vs = gd->create_shader_module(vsd);
+  g::IShaderModule* ps = gd->create_shader_module(psd);
+  g::GraphicsPipelineDesc pd;
+  pd.vertex_shader = vs, pd.fragment_shader = ps, pd.vertex_stride = 12, pd.attribute_count = 1;
+  pd.attributes[0] = {0, g::VertexFormat::Float3, 0};
+  pd.cull_mode = g::CullMode::None;
+  pd.color_target_count = 4;
+  g::IPipeline* pipe = vs && ps ? gd->create_graphics_pipeline(pd) : nullptr;
+  g::ICommandBuffer* cb = gd->create_command_buffer();
+  CHECK(a && b && depth && vb && vs && ps && pipe && cb);
+  if (a && b && depth && vb && vs && ps && pipe && cb) {
+    const uint32_t a_sid = static_cast<VmwSvgaGfxImage*>(a)->sid(), b_sid = static_cast<VmwSvgaGfxImage*>(b)->sid(), d_sid = static_cast<VmwSvgaGfxImage*>(depth)->sid();
+    cb->begin();
+    g::RenderPassBegin pass;
+    pass.color = nullptr;                 // target 0: a gap
+    pass.extra_colors[0] = a;             // target 1
+    pass.extra_colors[1] = nullptr;       // target 2: a gap
+    pass.extra_colors[2] = b;             // target 3
+    pass.color_target_count = 4;
+    pass.depth = depth;
+    pass.clear_color_value = {1, 0, 0, 1};
+    pass.clear_depth_value = 1.0f;
+    pass.clear_stencil_value = 0;
+    cb->begin_render_pass(pass);
+    cb->bind_pipeline(pipe);
+    cb->bind_vertex_buffer(vb, 0);
+    cb->draw(3);
+    cb->end_render_pass();
+    CHECK(cb->end() && gd->submit(cb));
+    FakeVmwSvgaDevice::Context3d* ctx = the_context(rig.device, false);
+    CHECK(ctx != nullptr);
+    if (ctx != nullptr) {
+      CHECK(ctx->render_targets[def::kRtColor0][0] == def::kInvalidId && ctx->render_targets[def::kRtColor1][0] == a_sid &&
+            ctx->render_targets[def::kRtColor2][0] == def::kInvalidId && ctx->render_targets[def::kRtColor3][0] == b_sid);
+      CHECK(ctx->render_targets[def::kRtColor4][0] == def::kInvalidId && ctx->render_targets[def::kRtDepth][0] == d_sid);
+      CHECK(ctx->clears.size() == 1 && (ctx->clears[0][0] & def::kClearColor) != 0);
+      CHECK(ctx->draws.size() == 1 && ctx->draws[0].targets == ctx->render_targets);
+    }
+    // The model cleared every bound colour target: a and b are red.
+    CHECK(rig.device.pixel_at(a_sid, 1, 1) == 0xFFFF0000u && rig.device.pixel_at(b_sid, 63, 31) == 0xFFFF0000u);
+    // A depth-only pass: no colour target bound, the colour clear is skipped.
+    cb->begin();
+    g::RenderPassBegin only_depth;
+    only_depth.color = nullptr;
+    only_depth.depth = depth;
+    only_depth.clear_color = true;
+    only_depth.clear_depth = true;
+    cb->begin_render_pass(only_depth);
+    cb->end_render_pass();
+    CHECK(cb->end() && gd->submit(cb));
+    ctx = the_context(rig.device, false);
+    CHECK(ctx != nullptr && ctx->render_targets[def::kRtColor0][0] == def::kInvalidId && ctx->render_targets[def::kRtDepth][0] == d_sid);
+    CHECK(ctx != nullptr && ctx->clears.size() == 2 && (ctx->clears[1][0] & def::kClearColor) == 0 && (ctx->clears[1][0] & def::kClearDepth) != 0);
+  }
+  if (cb) gd->destroy_command_buffer(cb);
+  if (pipe) gd->destroy_pipeline(pipe);
+  if (ps) gd->destroy_shader_module(ps);
+  if (vs) gd->destroy_shader_module(vs);
+  if (vb) gd->destroy_buffer(vb);
+  if (depth) gd->destroy_image(depth);
+  if (b) gd->destroy_image(b);
+  if (a) gd->destroy_image(a);
+  CHECK(gd->handles() == 0 && rig.no_errors());
+  d.stop();
+  rig.svga.reset();
+  CHECK(rig.arena.live_device_allocations() == 0 && rig.arena.live_heap_allocations() == 0);
 }
 
 // Every allocation of the device's paths failing in turn: the call fails cleanly, and a later one works.
@@ -783,6 +885,7 @@ int main() {
   test_legacy_unit_has_none();
   run_device(svga3_gb_config(), true, DisplayBackend::ScreenTargets);
   test_refusals();
+  test_color_target_gaps();
   test_allocation_failures();
   test_large_transfers();
   if (g_failed) {

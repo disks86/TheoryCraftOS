@@ -1395,18 +1395,25 @@ class FakeVmwSvgaDevice final : public hardware::driver::IRegisterSpace {
           auto it = c->render_targets.find(type);
           return it == c->render_targets.end() ? kInvalid : it->second[0];
         };
-        if ((flags & def::kClearColor) && target(def::kRtColor0) == kInvalid) return object_error("CLEAR: colour without a colour target"), true;
+        std::vector<uint32_t> colour_targets;
+        for (uint32_t n = 0; n < def::kMaxRtColor; ++n) {
+          const uint32_t sid = target(def::kRtColor0 + n);
+          if (sid != kInvalid) colour_targets.push_back(sid);
+        }
+        if ((flags & def::kClearColor) && colour_targets.empty()) return object_error("CLEAR: colour without a colour target"), true;
         if ((flags & def::kClearDepth) && target(def::kRtDepth) == kInvalid) return object_error("CLEAR: depth without a depth target"), true;
         if ((flags & def::kClearStencil) && target(def::kRtStencil) == kInvalid) return object_error("CLEAR: stencil without a stencil target"), true;
         c->clears.emplace_back(w.begin() + b + 1, w.end());
         if (flags & def::kClearColor) {
-          const SurfaceImage s = surface_image(target(def::kRtColor0));
-          if (s.bytes == nullptr || s.bpp != 4) return object_error("CLEAR: colour target not a 32-bit image"), true;
-          for (size_t r = b + 5; r + 3 < w.size(); r += 4) {
-            const uint32_t x = w[r], y = w[r + 1], rw = w[r + 2], rh = w[r + 3];
-            if (uint64_t{x} + rw > s.width || uint64_t{y} + rh > s.height) return object_error("CLEAR: rectangle outside the target"), true;
-            for (uint32_t j = 0; j < rh; ++j)
-              for (uint32_t i = 0; i < rw; ++i) memcpy(s.bytes + ((uint64_t{y} + j) * s.width + x + i) * 4, &color, 4);
+          for (uint32_t sid : colour_targets) {   // (the protocol clears every bound colour target)
+            const SurfaceImage s = surface_image(sid);
+            if (s.bytes == nullptr || s.bpp != 4) return object_error("CLEAR: colour target not a 32-bit image"), true;
+            for (size_t r = b + 5; r + 3 < w.size(); r += 4) {
+              const uint32_t x = w[r], y = w[r + 1], rw = w[r + 2], rh = w[r + 3];
+              if (uint64_t{x} + rw > s.width || uint64_t{y} + rh > s.height) return object_error("CLEAR: rectangle outside the target"), true;
+              for (uint32_t j = 0; j < rh; ++j)
+                for (uint32_t i = 0; i < rw; ++i) memcpy(s.bytes + ((uint64_t{y} + j) * s.width + x + i) * 4, &color, 4);
+            }
           }
         }
         return true;
