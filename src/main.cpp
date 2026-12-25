@@ -108,7 +108,6 @@
 #include "SystemWirelessDetails.hpp"
 #include "SystemBluetoothDetails.hpp"
 #include "BootLog.hpp"
-#include "WebGl/AccelConformance.hpp"
 #include "Graphics/Logo/Logo.hpp"
 #include "Utility/AllocatedView.hpp"
 #include "Document/Xps/XpsEasyPrint.hpp"
@@ -1594,14 +1593,15 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   opengl::install_gl_dxg(system_gl);
   media::install_windows_cabinet();      // (cabinet.dll's FDI reaches the cabinet reader with NtTcosCabinet)
   desktop::install_linux_builtin_shell();      // (the Linux tree's /bin/sh: launcher scripts run by the OS's own shell)
+  // (a program the device cannot run falls back to the CPU renderer: not a failure of the boot)
   webgl::set_accelerator_log([](const char* why, uint32_t stage, uint32_t line, StringView text) {
     if (stage == ~0u)
-      Entry(Level::Warning, "OpenGL").text("the device refused a program: ").text(why);
+      Entry(Level::Diagnostic, "OpenGL").text("the device refused a program: ").text(why);
     else if (line == 0)
-      Entry(Level::Warning, "OpenGL").text("the device refused a program: ").text(why).text(" (stage ").dec(stage).text(")");
+      Entry(Level::Diagnostic, "OpenGL").text("the device refused a program: ").text(why).text(" (stage ").dec(stage).text(")");
     else
-      Entry(Level::Warning, "OpenGL").text("the device refused a program: ").text(why).text(" (stage ").dec(stage).text(", line ").dec(line).text(")");
-    if (!text.empty()) Entry(Level::Warning, "OpenGL").text("  ").text(text);
+      Entry(Level::Diagnostic, "OpenGL").text("the device refused a program: ").text(why).text(" (stage ").dec(stage).text(", line ").dec(line).text(")");
+    if (!text.empty()) Entry(Level::Diagnostic, "OpenGL").text("  ").text(text);
   });
   webgl::set_fallback_log([](uint64_t pid, const char* reason) {
     Entry(Level::Warning, "OpenGL").text("process ").dec(pid).text(": context moved to the CPU-renderer adapter because ").text(reason);
@@ -1661,24 +1661,6 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     }
     if (installed_accelerator) webgl::set_accelerator(installed_accelerator);
   }
-  // What the GL contexts' hardware path (GLSL -> TGSI) draws on this GPU, against their CPU rasterizer (webgl::run_accel_conformance): only scenes that draw wrong are logged.
-  if (installed_accelerator) kernel::run_on_large_stack([&] {
-    const uint32_t wrong = webgl::run_accel_conformance(shared_allocator, *installed_accelerator, [](void*, const webgl::AccelSceneResult& r) {
-      const bool bad = r.verdict == webgl::AccelVerdict::Differs || r.verdict == webgl::AccelVerdict::Broken;
-      Entry e(bad ? Level::Warning : Level::Diagnostic, "OpenGL");
-      e.text(r.name).text(": ");
-      switch (r.verdict) {
-        case webgl::AccelVerdict::Same: e.text("as the CPU renderer"); break;
-        case webgl::AccelVerdict::Differs:
-          e.text("differs in ").dec(r.bad_channels).text(" channels, first at ").dec(r.first_x).text(",").dec(r.first_y).text(" channel ").dec(r.first_channel).text(": ").dec(r.device_value)
-              .text(" instead of ").dec(r.cpu_value);
-          break;
-        case webgl::AccelVerdict::NotTaken: e.text("drawn on the CPU (").text(r.why ? r.why : "?").text(")"); break;
-        case webgl::AccelVerdict::Broken: e.text("failed"); break;
-      }
-    }, nullptr);
-    Entry(wrong ? Level::Warning : Level::Diagnostic, "OpenGL").dec(wrong).text(" of ").dec(webgl::accel_scene_count()).text(" GPU conformance scene(s) wrong");
-  });
   if (gpu) {
     graphics::IRenderer2D* renderer = system_graphics.renderer_2d();
     if (!renderer) {

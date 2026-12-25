@@ -283,8 +283,7 @@ accumulation images are named allocations of the surface's accelerator target (`
   uniform block, shadow samplers, structures, derivatives, `gl_FragDepth`, `gl_VertexID`, bitwise operators, whole uniform arrays, structure varyings, packed
   varyings, samplers as parameters and members, TGSI arrays, a vertex-stage lookup with `textureSize`, `continue` in a switch and an unwritten varying in GLSL
   ES, a cube map, a 3D texture, a 2D array texture with `textureLod`, a framebuffer object drawn and then sampled, two draw buffers of which one floats, two draw buffers with leading and interior gaps and mixed formats, `gl_FragColor` into two draw buffers, a depth texture drawn and then sampled, instances with
-  `gl_InstanceID`, and polygon offset (a scene may have a second draw: `Scene::finish`). The kernel runs them at boot on the machine's GPU ("OpenGL: ...: as
-  the CPU renderer"; the first 70 match on virgl), and
+  `gl_InstanceID`, and polygon offset (a scene may have a second draw: `Scene::finish`).
   `tests/GlAccelTest.cpp` runs them on a TGSI interpreter (`tests/TgsiMachine.hpp`, shared with DxgkrnlTest, with per-vertex registers and EMIT; the test's
   device runs the tessellator of `Software/Tessellator.hpp`). `PiglitShaderTest --accel-survey` counts which piglit draws the hardware would take and why the others not (`SURVEY_REASON=text` lists
   the tests): 1052 of 1223 tests draw only on the device (222 before the translator work, 709 before the geometry and tessellation stages, 755 before

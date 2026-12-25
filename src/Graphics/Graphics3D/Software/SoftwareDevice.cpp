@@ -331,12 +331,6 @@ class SoftwareImage final : public IImage {
     return s.copy_from(stencil);
   }
   // A whole subresource of another image of this device: a depth image's planes, or a multisampled colour image's samples (and of any image of one sample, its texels).
-  // (two colour images of one sample in the same format: the software device stores every format the same way)
-  bool copies_from(const IImage& source) const override {
-    const SoftwareImage& s = static_cast<const SoftwareImage&>(source);   // (the caller's images are all of one device)
-    return &s != this && desc_.format == s.desc_.format && desc_.samples == 1 && s.desc_.samples == 1 && desc_.format != Format::D32Float && !desc_.stencil &&
-           desc_.kind != TextureKind::Texture3D && s.desc_.kind != TextureKind::Texture3D;
-  }
   bool copy_subresource(IImage& from, uint32_t level, uint32_t layer, uint32_t source_level, uint32_t source_layer, uint32_t planes) override {
     SoftwareImage& source = static_cast<SoftwareImage&>(from);   // (the kernel copies between images of one device)
     if (&source == this && level == source_level && layer == source_layer) return true;
