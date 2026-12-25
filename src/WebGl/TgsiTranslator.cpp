@@ -4851,7 +4851,11 @@ bool Gen::run() {
         for (const TgsiOutput& o : outputs)
           if (o.slot == slot) location = o.location;
       }
-      if (!add_color(location, c.temp[0], g.type.base)) return false;
+      if (g.builtin == kBvFragColor && sh_.stages.frag_color_broadcast) {
+        // (gl_FragColor goes to every draw buffer the device has)
+        for (uint32_t loc = 0; loc < sh_.limits.colors && loc < kTgsiMaxColors; ++loc)
+          if (!add_color(static_cast<int32_t>(loc), c.temp[0], g.type.base)) return false;
+      } else if (!add_color(location, c.temp[0], g.type.base)) return false;
     }
     if (outputs.empty() && g.builtin != kBvFragData) break;
   }

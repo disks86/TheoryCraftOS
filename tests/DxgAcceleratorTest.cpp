@@ -935,6 +935,9 @@ void test_transfers() {
         const char* tess_geometry_why = nullptr;
         const char* polygon_offset_why = nullptr;
         const char* fragment_depth_why = nullptr;
+        const char* mixed_why = nullptr;
+        const char* gap_why = nullptr;
+        const char* fragcolor_why = nullptr;
       } seen;
       const uint32_t wrong = webgl::run_accel_conformance(a, acc, [](void* c, const webgl::AccelSceneResult& r) {
         Seen* s = static_cast<Seen*>(c);
@@ -957,6 +960,9 @@ void test_transfers() {
           if (strstr(r.name, "tessellation and geometry together")) s->tess_geometry_why = r.why;
           if (strcmp(r.name, "polygon offset") == 0) s->polygon_offset_why = r.why;
           if (strcmp(r.name, "gl_FragDepth with a depth test") == 0) s->fragment_depth_why = r.why;
+          if (strcmp(r.name, "two draw buffers, one of floats, sampled by the next draw") == 0) s->mixed_why = r.why;
+          if (strcmp(r.name, "two draw buffers with leading and interior gaps, sampled by the next draw") == 0) s->gap_why = r.why;
+          if (strcmp(r.name, "gl_FragColor into two draw buffers") == 0) s->fragcolor_why = r.why;
         }
       }, &seen);
       CHECK(wrong == 0);
@@ -969,6 +975,9 @@ void test_transfers() {
       CHECK(seen.tess_geometry_why && strcmp(seen.tess_geometry_why, "geometry after tessellation is not supported by the device") == 0);
       CHECK(seen.polygon_offset_why == nullptr);
       CHECK(seen.fragment_depth_why == nullptr);
+      CHECK(seen.mixed_why == nullptr);
+      CHECK(seen.gap_why == nullptr);
+      CHECK(seen.fragcolor_why == nullptr);
       printf("DxgAccelerator: %d conformance scene(s), %d on the CPU, %u wrong\n", seen.scenes, seen.not_taken, wrong);
       CHECK(webgl::accelerator() == nullptr);
     }

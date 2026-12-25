@@ -839,6 +839,7 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   l.sampled_depth = (f2 & graphics::kFeature2DepthTextures) != 0 && caps.textures;
   l.depth_transfer = (f2 & graphics::kFeature2DepthCopies) != 0;
   l.layered_depth = l.depth_transfer && l.sampled_depth && (f & graphics::kFeatureTextureKinds) != 0 && (f2 & graphics::kFeature2LayeredTargets) != 0;
+  l.draw_buffer_gaps = (caps.features4 & graphics::kFeature4ColorTargetGaps) != 0;
   l.mip_images = caps.mipmaps;
   l.instancing = (f & graphics::kFeatureInstancing) && caps.max_vertex_buffers >= 2;
   l.independent_blend = (f & graphics::kFeatureIndependentBlend) && l.blend_state;
@@ -2781,7 +2782,7 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
     if (tx->samples > 1 && (!limits_.multisample_textures || (is_depth_format(tx->format) && !limits_.multisample_depth_textures))) return failed("a multisampled texture the device cannot read");
     if (tx->alloc == color0 || tx->alloc == depth) return failed("a texture the draw also renders into");
     for (uint32_t k = 0; k + 1 < color_count; ++k)
-      if (tx->alloc == extra_colors[k]) return failed("a texture the draw also renders into");
+      if (extra_colors[k] && tx->alloc == extra_colors[k]) return failed("a texture the draw also renders into");
     const webgl::AccelSampler& as = state.samplers[i];
     if ((as.mirror_s || as.mirror_t) && !(caps_.features & graphics::kFeatureAddressModes)) return failed("a sampler the device cannot");
     if ((as.border_s || as.border_t || as.mirror_once_s || as.mirror_once_t || as.separate_mag || as.anisotropy > 1 || as.border[0] != 0 || as.border[1] != 0 ||
@@ -2845,6 +2846,10 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
   if (ci == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   uint32_t ei[3] = {};
   for (uint32_t i = 0; i + 1 < color_count; ++i) {
+    if (!extra_colors[i]) {
+      ei[i] = dxgk::kNoAllocation;      // (a gap)
+      continue;
+    }
     ei[i] = stream_allocs_.add(extra_colors[i]);
     if (ei[i] == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   }
@@ -2992,21 +2997,27 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
   if (a.color_count > 4 || a.color_count > webgl::kAccelMaxColors || a.color_count > limits_.image_colors)
     return failed("more colour images than the device draws into");
   if (!a.depth && a.depth_layer != 0) return failed("a layer of a depth image that is not bound");
-  uint32_t w = 0, h = 0, samples = 0;
-  dxgk::Format color_format = dxgk::Format::Unknown;
+  uint32_t w = 0, h = 0, samples = 0, present = 0;
+  bool any_integer = false, any_noninteger = false;
   dxgk::Handle colors[4] = {};
   for (uint32_t i = 0; i < a.color_count; ++i) {
+    if (!a.colors[i]) {
+      if (!limits_.draw_buffer_gaps) return failed("a draw buffer without an image between two with one");
+      continue;      // (a gap: colors[i] stays 0)
+    }
     Texture* t = texture_at(a.colors[i]);
     if (!t || !owned(t->pid, t->device) || !t->renderable || is_depth_format(t->format)) return failed("a colour image the device cannot draw into");
-    if (i == 0) {
+    if (w == 0) {
       w = t->width;
       h = t->height;
       samples = t->samples;
-      color_format = dxg_format(t->format);
     } else if (t->width != w || t->height != h) return failed("colour images of different sizes");
-    else if (dxg_format(t->format) != color_format) return failed("colour images of different formats");
     else if (t->samples != samples) return failed("images with different sample counts");
     colors[i] = t->alloc;
+    const bool integer = dxgk::is_integer(dxg_format(t->format));
+    any_integer = any_integer || integer;
+    any_noninteger = any_noninteger || !integer;
+    ++present;
   }
   dxgk::Handle dep = 0;
   if (a.depth) {
@@ -3024,13 +3035,23 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
   }
   if (w == 0) return failed("no image to clear");
   if (!samples) samples = 1;
-  const bool clear_color = color && a.color_count > 0;
+  uint32_t count = a.color_count;
+  while (count > 0 && !colors[count - 1]) --count;
+  if (count > 0 && !colors[0]) {
+    // (target 0 is a gap: the device still needs a colour image for target 0, so an internal blank takes its place)
+    const dxgk::Handle b = blank_for(w, h, samples);
+    if (!b) return failed("the device refused a blank colour image");
+    colors[0] = b;
+    any_noninteger = true;
+  }
+  const bool clear_color = color && count > 0 && present > 0;
   const bool clear_depth = depth && dep != 0;
   const bool clear_stencil = dep != 0 && a.stencil_clear >= 0 && a.stencil_clear <= 255 && limits_.stencil;
   if (!clear_color && !clear_depth && !clear_stencil) return true;
   if (clear_color && (!finite_within(rgba[0], 1e6f) || !finite_within(rgba[1], 1e6f) || !finite_within(rgba[2], 1e6f) || !finite_within(rgba[3], 1e6f)))
     return failed("a clear colour the device takes not");
-  if (a.color_count == 0) {
+  if (clear_color && any_integer && any_noninteger) return failed("integer and non-integer colour images in one clear");
+  if (count == 0) {
     const dxgk::Handle b = blank_for(w, h, samples);
     if (!b) return failed("the device refused a blank colour image");
     colors[0] = b;
@@ -3040,8 +3061,12 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
   const uint32_t ci = stream_allocs_.add(colors[0]);
   if (ci == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   uint32_t ei[3] = {};
-  const uint32_t count = a.color_count ? a.color_count : 1;
-  for (uint32_t i = 1; i < count; ++i) {
+  const uint32_t pass_count = count ? count : 1;
+  for (uint32_t i = 1; i < pass_count; ++i) {
+    if (!colors[i]) {
+      ei[i - 1] = dxgk::kNoAllocation;      // (a gap)
+      continue;
+    }
     ei[i - 1] = stream_allocs_.add(colors[i]);
     if (ei[i - 1] == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   }
@@ -3056,13 +3081,13 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
   const uint32_t flags =
       (clear_color ? dxgk::kPassClearColor : 0) | (clear_depth ? dxgk::kPassClearDepth : 0) | (clear_stencil ? dxgk::kPassClearStencil : 0);
   graphics::Vec4 clear_value{clear_color ? rgba[0] : 0.0f, clear_color ? rgba[1] : 0.0f, clear_color ? rgba[2] : 0.0f, clear_color ? rgba[3] : 0.0f};
-  if (clear_color && dxgk::is_integer(color_format)) {
-    // (an integer target takes the clear colour as its integer bits, as the CPU does: truncate to a 32-bit integer and keep its bits)
+  if (clear_color && any_integer) {
+    // (integer targets take the clear colour as their integer bits, as the CPU does: truncate to a 32-bit integer and keep its bits)
     const auto packed = [](float v) { return __builtin_bit_cast(float, static_cast<uint32_t>(static_cast<int32_t>(v))); };
     clear_value = graphics::Vec4{packed(rgba[0]), packed(rgba[1]), packed(rgba[2]), packed(rgba[3])};
   }
   dxgk::CommandWriter& wcmd = stream_;
-  begin_pass(wcmd, ci, ei, count, di, flags, clear_value, cd, clear_stencil ? static_cast<uint32_t>(a.stencil_clear) : 0, a.depth_layer);
+  begin_pass(wcmd, ci, ei, pass_count, di, flags, clear_value, cd, clear_stencil ? static_cast<uint32_t>(a.stencil_clear) : 0, a.depth_layer);
   wcmd.end_pass();
   if (!wcmd.ok()) return failed("out of memory for the command stream");
   return true;
@@ -3075,21 +3100,23 @@ bool DxgAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t prog
   if (a.color_count > 4 || a.color_count > webgl::kAccelMaxColors || a.color_count > limits_.image_colors)
     return failed("more colour images than the device draws into");
   if (!a.depth && a.depth_layer != 0) return failed("a layer of a depth image that is not bound");
-  uint32_t w = 0, h = 0, samples = 0;
-  dxgk::Format color_format = dxgk::Format::Unknown;
+  uint32_t w = 0, h = 0, samples = 0, present = 0;
   dxgk::Handle colors[4] = {};
   for (uint32_t i = 0; i < a.color_count; ++i) {
+    if (!a.colors[i]) {
+      if (!limits_.draw_buffer_gaps) return failed("a draw buffer without an image between two with one");
+      continue;      // (a gap: colors[i] stays 0)
+    }
     Texture* t = texture_at(a.colors[i]);
     if (!t || !owned(t->pid, t->device) || !t->renderable || is_depth_format(t->format)) return failed("a colour image the device cannot draw into");
-    if (i == 0) {
+    if (w == 0) {
       w = t->width;
       h = t->height;
       samples = t->samples;
-      color_format = dxg_format(t->format);
     } else if (t->width != w || t->height != h) return failed("colour images of different sizes");
-    else if (dxg_format(t->format) != color_format) return failed("colour images of different formats");
     else if (t->samples != samples) return failed("images with different sample counts");
     colors[i] = t->alloc;
+    ++present;
   }
   dxgk::Handle dep = 0;
   if (a.depth) {
@@ -3109,7 +3136,10 @@ bool DxgAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t prog
   if (!samples) samples = 1;
   if (samples > 1 && !state.multisample) return failed("a multisampled image drawn into without multisampling");
   if (samples == 1 && state.multisample) return failed("multisampling without a multisampled attachment");
-  if (a.color_count == 0) {
+  uint32_t count = a.color_count;
+  while (count > 0 && !colors[count - 1]) --count;
+  if (present == 0) {
+    // (a depth-only draw, or a pass whose colour draw buffers are all gaps: no colour output is written)
     if (!limits_.blend_state) return failed("a depth-only draw on a device without colour masks");
     const dxgk::Handle b = blank_for(w, h, samples);
     if (!b) return failed("the device refused a blank colour image");
@@ -3127,7 +3157,13 @@ bool DxgAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t prog
     masked.per_target = false;
     return draw_pass(colors[0], nullptr, 1, dep, w, h, program, masked, vertices, vertex_count, constants, samples, a.depth_layer);
   }
-  return draw_pass(colors[0], colors + 1, a.color_count, dep, w, h, program, state, vertices, vertex_count, constants, samples, a.depth_layer);
+  if (!colors[0]) {
+    // (target 0 is a gap: an internal blank image takes its place, and its colour output is discarded)
+    const dxgk::Handle b = blank_for(w, h, samples);
+    if (!b) return failed("the device refused a blank colour image");
+    colors[0] = b;
+  }
+  return draw_pass(colors[0], colors + 1, count, dep, w, h, program, state, vertices, vertex_count, constants, samples, a.depth_layer);
 }
 
 }  // namespace graphics

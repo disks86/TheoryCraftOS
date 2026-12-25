@@ -1359,9 +1359,11 @@ constexpr uint32_t kMaxOcclusionQueries = 256;
 
 struct RenderPassBegin {
   IImage* color = nullptr;
-  // Further colour images (kFeatureMultipleTargets): target n (1..3) is extra_colors[n - 1], and a gap ends the list. All have the extent of `color`, none is bound as a texture
-  // in the pass, and a fragment shader writes target n to colour output n. clear_color_value clears every target.
+  // Further colour images (kFeatureMultipleTargets): target n (1..3) is extra_colors[n - 1]. All have the extent of `color`, none is bound as a texture
+  // in the pass, and a fragment shader writes target n to colour output n. clear_color_value clears every target. On a device with kFeature4ColorTargetGaps a
+  // nullptr in extra_colors is a gap (a draw buffer with no image, whose colour output is discarded) and color_target_count is the number of targets 0 .. count - 1.
   IImage* extra_colors[kMaxColorTargets - 1] = {};
+  uint32_t color_target_count = 1;
   IImage* depth = nullptr;  // optional
   bool clear_color = true;
   Vec4 clear_color_value;
@@ -1681,6 +1683,8 @@ enum DeviceFeature4 : uint32_t {
   // Cull distances (GraphicsPipelineDesc::cull_distances: Direct3D's SV_CullDistance, OpenGL's gl_CullDistance, Vulkan's shaderCullDistance), beside the clip distances of
   // kFeatureClipDistances, eight of both at most (kMaxClipDistances).
   kFeature4CullDistances = 1u << 0,
+  // RenderPassBegin::extra_colors and ::color_target_count may have gaps (nullptrs) between colour targets; draws write nothing for them and clears skip them.
+  kFeature4ColorTargetGaps = 1u << 1,
 };
 // The sizes of the CPU renderer's waves (D3D12_FEATURE_DATA_D3D12_OPTIONS1 WaveLaneCountMin / Max): a pixel shader's quad, a compute shader's 32 lanes.
 constexpr uint32_t kWaveLanesPixel = 4, kWaveLanesCompute = 32, kWaveLanesOther = 4;

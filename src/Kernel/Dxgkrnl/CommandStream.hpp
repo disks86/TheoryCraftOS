@@ -23,7 +23,7 @@
 // Allocations are named by an index into the allocation list passed with the stream (never by address: the kernel decides where memory is), pipelines by their handle.
 // State (pass, pipeline, buffers, textures) does not carry over from one stream to the next.
 //
-//   BeginPass        color_index, depth_index (kNoAllocation: none), flags, clear r, g, b, a (floats), clear depth (float), clear stencil, [up to three more colour indices (kFeatureMultipleTargets)]
+//   BeginPass        color_index, depth_index (kNoAllocation: none), flags, clear r, g, b, a (floats), clear depth (float), clear stencil, [up to three more colour indices (kFeatureMultipleTargets; kNoAllocation: a gap, kFeature4ColorTargetGaps)]
 //                    [with kPassLayers in the flags, last: for each colour target and then the depth buffer its first layer and its layer count - 2 * (targets + 1) words (the adapter's
 //                    kFeature2LayeredTargets: targets that are arrays, volumes or cubes; a primitive goes to the layer its SV_RenderTargetArrayIndex names, the first when that is past
 //                    the target's count; a 2D image's is layer 0 of 1, and the depth pair of a pass without one is 0, 1)]

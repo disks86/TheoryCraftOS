@@ -1572,7 +1572,7 @@ void write_fragment(const DrawState& s, int32_t x, int32_t y, float z, bool dept
   if (s.counters) ++s.counters->samples;
   for (uint32_t n = 0; n < pd.color_target_count && n < kMaxColorTargets; ++n) {
     const SoftwareImage* image = n == 0 ? s.color : s.extra_colors[n - 1];
-    if (!image) break;
+    if (!image) continue;
     const Surface surface = s.target(n);
     // (the state of this target: its own with independent blending, which has no source-over shorthand)
     const bool own = pd.independent_blend && n > 0;
@@ -3266,8 +3266,10 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
         // (a depth target as large as the pass or larger, whose top left part the pass uses, as Direct3D 9 and OpenGL have it; not a smaller one)
         if (s.depth && (s.depth->level_extent(s.level[kMaxColorTargets]).width < e.width || s.depth->level_extent(s.level[kMaxColorTargets]).height < e.height)) return false;
         s.depth_width = s.depth ? s.depth->level_extent(s.level[kMaxColorTargets]).width : e.width;
+        const uint32_t target_count = cmd.pass.color_target_count > 0 && cmd.pass.color_target_count <= kMaxColorTargets ? cmd.pass.color_target_count : 1;
         for (SoftwareImage*& extra : s.extra_colors) extra = nullptr;
-        for (uint32_t n = 0; n + 1 < kMaxColorTargets && cmd.pass.extra_colors[n]; ++n) {
+        for (uint32_t n = 0; n + 1 < target_count; ++n) {
+          if (!cmd.pass.extra_colors[n]) continue;      // (a gap)
           SoftwareImage* image = static_cast<SoftwareImage*>(cmd.pass.extra_colors[n]);
           if (!(image->usage() & kImageColorAttachment) || image->format() == Format::D32Float || image == s.color || image == s.depth) return false;
           if (s.level[n + 1] >= image->mip_levels() || image->level_extent(s.level[n + 1]).width != e.width || image->level_extent(s.level[n + 1]).height != e.height || image->samples() != s.sample_count) return false;
@@ -3284,9 +3286,9 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
           if (image && (s.layer_count[n] == 0 || s.first_layer[n] >= image->level_layers(s.level[n]) || s.layer_count[n] > image->level_layers(s.level[n]) - s.first_layer[n])) return false;
         }
         if (cmd.pass.clear_color) {
-          for (uint32_t n = 0; n < kMaxColorTargets; ++n) {
+          for (uint32_t n = 0; n < target_count; ++n) {
             const SoftwareImage* image = n == 0 ? s.color : s.extra_colors[n - 1];
-            if (!image) break;
+            if (!image) continue;
             // (the pass's layers of the target's level; every sample of every pixel)
             for (uint32_t l = 0; l < s.layer_count[n]; ++l) {
               const Surface surface = image->surface(s.level[n], s.first_layer[n] + l);

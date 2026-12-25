@@ -38,7 +38,7 @@ class SoftwareDevice final : public IGraphicsDevice {
             kFeature3MultisampleLoads | kFeature3MultisampleArrays | kFeature3MultisampleDepthLoads | kFeature3InterpolationModes | kFeature3SampleShading | kFeature3EvaluateAttributes |
                 kFeature3Coverage | kFeature3InnerCoverage | kFeature3ForcedSampleCount | kFeature3RasterizerOrderedViews | kFeature3WaveOps | kFeature3WaveMatch |
                 kFeature3NullVertexBuffers | kFeature3ZeroStride | kFeature3ProvokingVertexLast | kFeature3PointSize | kFeature3PolygonModes | kFeature3SeparateFillModes | kFeature3BoundConstantBuffers,
-            kFeature4CullDistances}; }   // (the CPU renderer takes all the capacity; it runs each fragment to its end in the order of the primitives, so its storage accesses are rasterizer ordered)
+            kFeature4CullDistances | kFeature4ColorTargetGaps}; }   // (the CPU renderer takes all the capacity; it runs each fragment to its end in the order of the primitives, so its storage accesses are rasterizer ordered)
 
   // Every format numbered from 64: the packed 32-bit ones as the 8-bit formats (levels, filtering, blending, storage), the wide ones with levels too - every image has them,
   // kFeature2MipmappedLayers - (the integer ones not filtered or blended; R9G9B9E5 only sampled, the 96-bit ones not storage images - Direct3D has neither), the block-compressed

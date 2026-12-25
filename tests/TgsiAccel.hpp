@@ -78,6 +78,7 @@ struct TgsiAccel : IAccelerator {
   AccelLimits limits() const override {
     AccelLimits l{256, 16, 14, 16, true, true, stages, stages, true, true, 30, upload};
     l.image_colors = images;
+    l.draw_buffer_gaps = true;
     l.float_images = true;
     l.sampled_depth = true;
     l.mip_images = true;
@@ -429,17 +430,18 @@ struct TgsiAccel : IAccelerator {
     out->n = a.color_count;
     out->samples = 0;
     for (uint32_t i = 0; i < a.color_count; ++i) {
-      if (!a.colors[i] || a.colors[i] > texs.size()) return false;
+      if (!a.colors[i]) continue;      // (a gap)
+      if (a.colors[i] > texs.size()) return false;
       Tex& t = texs[a.colors[i] - 1];
       if (!t.image || t.depth || t.levels != 1) return false;
-      if (i == 0) { out->w = t.w; out->h = t.h; out->samples = t.samples; }
+      if (out->w == 0) { out->w = t.w; out->h = t.h; out->samples = t.samples; }
       if (t.w != out->w || t.h != out->h || t.samples != out->samples) return false;
       out->colors[i] = &t;
     }
     if (a.depth) {
       if (a.depth > texs.size() || !texs[a.depth - 1].depth) return false;
       Tex& d = texs[a.depth - 1];
-      if (a.color_count == 0) { out->w = d.w; out->h = d.h; out->samples = d.samples; }
+      if (out->w == 0) { out->w = d.w; out->h = d.h; out->samples = d.samples; }
       if (d.w != out->w || d.h != out->h || d.samples != out->samples) return false;
       if (a.depth_layer >= (d.layers ? d.layers : 1u)) return false;
       out->depth = d.f.data() + uint64_t{d.w} * d.h * a.depth_layer;      // (the layer of a depth array the draw goes into)
@@ -455,11 +457,13 @@ struct TgsiAccel : IAccelerator {
     ++image_clears;
     for (uint64_t i = 0; i < uint64_t{s.w} * s.h; ++i) {
       if (color)
-        for (uint32_t c = 0; c < s.n; ++c)
+        for (uint32_t c = 0; c < s.n; ++c) {
+          if (!s.colors[c]) continue;
           for (int k = 0; k < 4; ++k) {
             if (s.colors[c]->floats) s.colors[c]->f[i * 4 + k] = rgba[k];
             else s.colors[c]->rgba[i * 4 + k] = to8(rgba[k]);
           }
+        }
       if (depth && s.depth) s.depth[i] = d;
       if (s.stencil && a.stencil_clear >= 0) s.stencil[i] = static_cast<uint8_t>(a.stencil_clear);
     }
@@ -471,7 +475,7 @@ struct TgsiAccel : IAccelerator {
     if (!surfaces(a, &s)) return false;
     for (uint32_t k = 0; k < st.texture_count; ++k)
       for (uint32_t i = 0; i < a.color_count; ++i)
-        if (st.textures[k] == a.colors[i] || (a.depth && st.textures[k] == a.depth)) return false;
+        if ((a.colors[i] && st.textures[k] == a.colors[i]) || (a.depth && st.textures[k] == a.depth)) return false;
     if (predicated_out()) return true;
     ++image_draws;
     last_image_mask = st.custom_blend ? st.color_mask : 15;
@@ -855,7 +859,8 @@ struct TgsiAccel : IAccelerator {
       }
       update_stencil(st->stencil_pass);
       if (st->depth_write && t->depth) t->depth[at] = z;
-      for (uint32_t c = 0; c < (t->rgba8 ? 1u : t->n); ++c) color(c, at);
+      for (uint32_t c = 0; c < (t->rgba8 ? 1u : t->n); ++c)
+        if (t->rgba8 || t->colors[c]) color(c, at);
       if (acc) acc->sample_passed();
     }
     void color(uint32_t c, uint64_t at) {

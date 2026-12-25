@@ -161,6 +161,8 @@ struct TgsiStages {
   ArrayView<const TgsiBackColor> back_colors;
   // The fragment shader's colour outputs by draw buffer (ProgramObj::outputs). Empty: its first colour output is draw buffer 0 and the others are not written.
   ArrayView<const TgsiOutput> outputs;
+  // A legacy gl_FragColor fragment shader: its colour goes to every draw buffer the device has (ProgramObj::frag_writes_all).
+  bool frag_color_broadcast = false;
 };
 
 // A stream output entry of the device's pipeline, and where its components sit in the record (for checking that the device's contiguous writes match).

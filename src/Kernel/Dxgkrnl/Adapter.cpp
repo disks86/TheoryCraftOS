@@ -899,8 +899,13 @@ class Adapter::StreamRunner {
     if (rest < fixed || (rest - fixed) % per_extra) return kBad;
     const uint64_t extra_words = (rest - fixed) / per_extra;
     while (extra_count < extra_words && !p.at_end() && p.ok() && extra_count < adapter_.caps_.max_color_targets - 1) {
-      extras[extra_count] = alloc(p.le32());
-      if (!extras[extra_count]) return kBad;
+      const uint32_t w = p.le32();
+      if (w == kNoAllocation) {
+        extras[extra_count] = nullptr;      // (a gap: a draw buffer with no image)
+      } else {
+        extras[extra_count] = alloc(w);
+        if (!extras[extra_count]) return kBad;
+      }
       ++extra_count;
     }
     if (extra_count != extra_words) return kBad;
@@ -918,6 +923,11 @@ class Adapter::StreamRunner {
     }
     if (!exact(p) || in_pass_) return kBad;
     if (extra_count && !(adapter_.caps_.features & graphics::kFeatureMultipleTargets)) return kBad;
+    // (trailing gaps are not targets: a pass is as long as its last colour image)
+    while (extra_count > 0 && !extras[extra_count - 1]) --extra_count;
+    bool has_gap = false;
+    for (uint32_t n = 0; n < extra_count; ++n) has_gap = has_gap || !extras[n];
+    if (has_gap && !(adapter_.caps_.features4 & graphics::kFeature4ColorTargetGaps)) return kBad;
     Allocation* color = alloc(color_index);
     Allocation* depth = depth_index == kNoAllocation ? nullptr : alloc(depth_index);
     if (!color || !color->is_image() || !(color->desc().flags & kAllocRenderTarget) || !use(color, state::kRenderTarget)) return kBad;
@@ -933,8 +943,9 @@ class Adapter::StreamRunner {
     if (depth && (!covers(depth, level[graphics::kMaxColorTargets]) || depth->desc().samples != color->desc().samples)) return kBad;
     for (uint32_t n = 0; n < extra_count; ++n) {
       const Allocation* e = extras[n];
+      if (!e) continue;      // (a gap)
       if (!e->is_image() || !(e->desc().flags & kAllocRenderTarget) || e == color || e == depth || !use(extras[n], state::kRenderTarget)) return kBad;
-      if (level[n + 1] >= e->mip_levels() || !sized(e, level[n + 1]) || e->desc().format != color->desc().format || e->desc().samples != color->desc().samples) return kBad;
+      if (level[n + 1] >= e->mip_levels() || !sized(e, level[n + 1]) || e->desc().samples != color->desc().samples) return kBad;
       for (uint32_t k = 0; k < n; ++k)
         if (extras[k] == e) return kBad;
     }
@@ -947,7 +958,11 @@ class Adapter::StreamRunner {
       if (layer_count[n] == 0 || first_layer[n] >= layers || layer_count[n] > layers - first_layer[n]) return kBad;
     }
     // (the clear colour of an integer target is four integers as float bits: any bit pattern)
-    if (!is_integer(color->desc().format) && (!finite_within(clear.x, 1e6f) || !finite_within(clear.y, 1e6f) || !finite_within(clear.z, 1e6f) || !finite_within(clear.w, 1e6f))) return kBad;
+    for (uint32_t n = 0; n <= extra_count; ++n) {
+      const Allocation* t = n == 0 ? color : extras[n - 1];
+      if (t && !is_integer(t->desc().format) && (!finite_within(clear.x, 1e6f) || !finite_within(clear.y, 1e6f) || !finite_within(clear.z, 1e6f) || !finite_within(clear.w, 1e6f)))
+        return kBad;
+    }
     if (!(clear_depth >= 0.0f && clear_depth <= 1.0f) || clear_stencil > 255) return kBad;
     // A render pass may not draw into an image it samples. A texture unit that still holds one of the targets from an earlier draw is let go of here (as a copy
     // into an image does): no draw of the pass can sample through it, since a draw needs its units bound (draw) and a target cannot be bound during the pass
@@ -956,7 +971,8 @@ class Adapter::StreamRunner {
     // (a unit that shows only other levels or layers of a target than those the pass draws into stays: render into a level while sampling the one above it)
     unbind_textures_drawn(color, level[0], first_layer[0], layer_count[0]);
     if (depth) unbind_textures_drawn(depth, level[graphics::kMaxColorTargets], first_layer[graphics::kMaxColorTargets], layer_count[graphics::kMaxColorTargets]);
-    for (uint32_t n = 0; n < extra_count; ++n) unbind_textures_drawn(extras[n], level[n + 1], first_layer[n + 1], layer_count[n + 1]);
+    for (uint32_t n = 0; n < extra_count; ++n)
+      if (extras[n]) unbind_textures_drawn(extras[n], level[n + 1], first_layer[n + 1], layer_count[n + 1]);
     for (uint32_t n = 0; n <= graphics::kMaxColorTargets; ++n) pass_level_[n] = level[n], pass_first_layer_[n] = first_layer[n], pass_layer_count_[n] = layer_count[n];
     in_pass_ = true;
     pass_color_ = color;
@@ -967,12 +983,15 @@ class Adapter::StreamRunner {
 
     // (a target that is a mirror - an integer view of a plane - starts with what its source has: the pass draws over it, and it goes back at the pass's end)
     NtStatus s = refresh_mirror(color, true);
-    for (uint32_t n = 0; n < extra_count && s == status::kSuccess; ++n) s = refresh_mirror(extras[n], true);
+    for (uint32_t n = 0; n < extra_count && s == status::kSuccess; ++n)
+      if (extras[n]) s = refresh_mirror(extras[n], true);
     write_back_[0] = color->writes_back() ? color : nullptr;
-    for (uint32_t n = 0; n + 1 < graphics::kMaxColorTargets; ++n) write_back_[n + 1] = n < extra_count && extras[n]->writes_back() ? extras[n] : nullptr;
+    for (uint32_t n = 0; n + 1 < graphics::kMaxColorTargets; ++n)
+      write_back_[n + 1] = n < extra_count && extras[n] && extras[n]->writes_back() ? extras[n] : nullptr;
     if (s == status::kSuccess) s = resident(*color);
     if (s == status::kSuccess && depth) s = resident(*depth);
-    for (uint32_t n = 0; n < extra_count && s == status::kSuccess; ++n) s = resident(*extras[n]);
+    for (uint32_t n = 0; n < extra_count && s == status::kSuccess; ++n)
+      if (extras[n]) s = resident(*extras[n]);
     if (s == status::kSuccess) s = ensure_cb();
     if (s != status::kSuccess) [[unlikely]] return s;
     graphics::RenderPassBegin pass;
@@ -985,11 +1004,13 @@ class Adapter::StreamRunner {
     pass.clear_depth_value = clear_depth;
     pass.clear_stencil = !replaying_ && !skip_ && (flags & kPassClearStencil) != 0;
     pass.clear_stencil_value = static_cast<uint8_t>(clear_stencil);
-    for (uint32_t n = 0; n < extra_count; ++n) pass.extra_colors[n] = extras[n]->image();
+    pass.color_target_count = 1 + extra_count;
+    for (uint32_t n = 0; n < extra_count; ++n) pass.extra_colors[n] = extras[n] ? extras[n]->image() : nullptr;
     for (uint32_t n = 0; n <= graphics::kMaxColorTargets; ++n) pass.first_layer[n] = first_layer[n], pass.layer_count[n] = layer_count[n], pass.level[n] = level[n];
     cb_->begin_render_pass(pass);
     mm_.note_gpu_write(*color);
-    for (uint32_t n = 0; n < extra_count; ++n) mm_.note_gpu_write(*extras[n]);
+    for (uint32_t n = 0; n < extra_count; ++n)
+      if (extras[n]) mm_.note_gpu_write(*extras[n]);
     if (depth) mm_.note_gpu_write(*depth);
     return status::kSuccess;
   }

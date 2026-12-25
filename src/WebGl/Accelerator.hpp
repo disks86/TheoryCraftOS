@@ -67,6 +67,8 @@ struct AccelLimits {
   bool color_upload = false;      // write_color
   // Device images (create_image): what draws render into (draw_images) and sample later, so a framebuffer object's pictures stay on the device. 0 colours: none.
   uint32_t image_colors = 0;      // colour images one draw_images may render into at once
+  // AccelAttachments::colors[i] may be 0 (a draw buffer with no image: fragment output i is discarded), and draw_images / clear_images may have such gaps among their images
+  bool draw_buffer_gaps = false;
   bool float_images = false;      // AccelFormat::Rgba16F / Rgba32F images
   bool srgb_images = false;       // AccelFormat::Rgba8Srgb images
   bool snorm_images = false;      // signed normalised images (AccelFormat::*Snorm)
@@ -163,7 +165,8 @@ struct AccelTextureDesc {
 };
 constexpr uint32_t kAccelMaxColors = 8;
 // The images a draw renders into (draw_images, clear_images): colours[0 .. color_count - 1], fragment output n going to colors[n], and a Depth image (0: none). All
-// have one size. color_count may be 0 (a depth-only draw).
+// colour images have one size. color_count may be 0 (a depth-only draw). With AccelLimits::draw_buffer_gaps a colors[i] of 0 is a draw buffer with no image, and
+// color_count runs to the last image or gap (a trailing 0 is ignored).
 struct AccelAttachments {
   uint32_t colors[kAccelMaxColors] = {};
   uint32_t color_count = 0;

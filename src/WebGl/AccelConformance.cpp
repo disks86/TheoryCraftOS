@@ -125,6 +125,21 @@ void fbo_setup(GlContext& gl, bool floats, bool depth_texture) {
   }
 }
 
+// A framebuffer object with leading and interior gaps: RGBA8 on draw buffer 1 (unit 0), RGBA32F on draw buffer 3 (unit 1), draw buffers 0 and 2 empty,
+// a depth renderbuffer.
+void fbo_gap_setup(GlContext& gl) {
+  const uint32_t fb = gl.create_framebuffer();
+  gl.bind_framebuffer(0x8D40, fb);
+  gl.framebuffer_texture(0x8D40, 0x8CE1, 0x0DE1, fbo_texture(gl, 0, 0x8058, 0x1908, 0x1401), 0, 0);
+  gl.framebuffer_texture(0x8D40, 0x8CE3, 0x0DE1, fbo_texture(gl, 1, 0x8814, 0x1908, 0x1406), 0, 0);
+  const uint32_t bufs[4] = {0, 0x8CE1, 0, 0x8CE3};
+  gl.draw_buffers(ArrayView<const uint32_t>(bufs, 4));
+  const uint32_t rb = gl.create_renderbuffer();
+  gl.bind_renderbuffer(rb);
+  gl.renderbuffer_storage(0x81A5, kFboSize, kFboSize, 0);
+  gl.framebuffer_renderbuffer(0x8D40, 0x8D00, rb);
+}
+
 // The second draw: the window, from the framebuffer object's textures (t0, t1, d on units 0, 1, 2), by `fs` (which writes o from them at uv).
 void fbo_finish(GlContext& gl, const char* fs) {
   gl.bind_framebuffer(0x8D40, 0);
@@ -376,6 +391,14 @@ constexpr Scene kScenes[] = {
        kHead "in vec4 v; in float vk; layout(location = 0) out vec4 o; layout(location = 1) out vec4 f;\nvoid main(){ o = v; f = vec4(v.rgb * 3.0 - 1.0, vk * 0.5); }\n", 5,
        [](GlContext& gl, uint32_t) { fbo_setup(gl, true, false); }, false, nullptr, nullptr, nullptr, 0, 0,
        [](GlContext& gl) { fbo_finish(gl, kFinishHead "void main(){ vec4 c = texture(t1, uv); o = vec4(texture(t0, uv).b, c.r * 0.25 + 0.25, c.a * 0.5, 1.0); }\n"); }, 2},
+      {"two draw buffers with leading and interior gaps, sampled by the next draw", kVs,
+       kHead "in vec4 v; in float vk; layout(location = 1) out vec4 o; layout(location = 3) out vec4 b;\nvoid main(){ o = v; b = vec4(v.bgr * 0.5 + 0.25, 1.0); }\n", 5,
+       [](GlContext& gl, uint32_t) { fbo_gap_setup(gl); }, false, nullptr, nullptr, nullptr, 0, 0,
+       [](GlContext& gl) { fbo_finish(gl, kFinishHead "void main(){ vec4 c = texture(t0, uv); vec4 d = texture(t1, uv); o = vec4(c.r, d.r, d.b, 1.0); }\n"); }, 2},
+      {"gl_FragColor into two draw buffers", "precision mediump float; attribute vec2 pos; attribute vec4 col; varying vec4 v;\nvoid main(){ v = col; gl_Position = vec4(pos, 0.0, 1.0); }\n",
+       "precision mediump float; varying vec4 v;\nvoid main(){ gl_FragColor = v; }\n", 5,
+       [](GlContext& gl, uint32_t) { fbo_setup(gl, true, false); }, false, nullptr, nullptr, nullptr, 0, 0,
+       [](GlContext& gl) { fbo_finish(gl, kFinishHead "void main(){ vec4 a = texture(t0, uv); vec4 b = texture(t1, uv); o = a * 0.7 + b * 0.3; }\n"); }, 2},
       {"a depth texture, drawn and then sampled", kHead "in vec2 pos; in vec4 col; in float k; out vec4 v; out float vk;\nvoid main(){ v = col; vk = k; gl_Position = vec4(pos, col.r * 1.6 - 0.8, 1.0); }\n",
        kFsHead "void main(){ o = v; }\n", 5, [](GlContext& gl, uint32_t) { fbo_setup(gl, false, true); gl.enable(0x0B71, true); }, false, nullptr, nullptr, nullptr, 0, 0,
        [](GlContext& gl) { fbo_finish(gl, kFinishHead "void main(){ o = vec4(texture(d, uv).r, texture(t0, uv).g, 0.5, 1.0); }\n"); }, 2},

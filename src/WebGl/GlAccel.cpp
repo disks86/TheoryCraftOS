@@ -444,17 +444,14 @@ void GlContext::hw_sync_target(const Target& t) {
 }
 
 // The colour images of a framebuffer object as the device draws into them (fragment output n to image n, which hw_program's translation gives each draw buffer):
-// draw buffers 0 .. n-1 with an image each, none left out between, all 2D images (or one face of a cube) of one size. `masks`: the channels the device may write of
-// each (an 8-bit image without alpha keeps its alpha at 1).
+// draw buffers 0 .. n-1, gaps (GL_NONE draw buffers) allowed with AccelLimits::draw_buffer_gaps, all 2D images (or one face of a cube) of one size. `masks`: the
+// channels the device may write of each (an 8-bit image without alpha keeps its alpha at 1).
 bool GlContext::hw_fbo_colors(const Target& t, uint32_t* count, const char** why) {
   uint32_t n = 0;
   for (uint32_t i = 0; i < kMaxDrawBuffers; ++i)
     if (t.color[i]) n = i + 1;
   for (uint32_t i = 0; i < n; ++i) {
-    if (!t.color[i]) {
-      *why = "a draw buffer without an image between two with one";
-      return false;
-    }
+    if (!t.color[i]) continue;
     if (t.color[i]->w != t.w || t.color[i]->h != t.h || t.color[i]->d != 1 || t.layer[i] != 0) {
       *why = "framebuffer images of different sizes, or a layer of a texture";
       return false;
@@ -497,17 +494,22 @@ bool GlContext::hw_fbo_clear(uint32_t mask, const Target& t) {
   uint32_t n = 0;
   if (color && !hw_fbo_colors(t, &n, &why)) return no(why);
   if (n > acc->limits().image_colors) return no("a framebuffer object clear of more draw buffers than the device has");
+  bool gap = false;
+  for (uint32_t i = 0; i < n; ++i) gap = gap || !t.color[i];
+  if (gap && !acc->limits().draw_buffer_gaps) return no("a draw buffer without an image between two with one");
   AccelAttachments att;
   AccelImage* copies[kMaxDrawBuffers] = {};
   float rgba[4] = {clear_color_[0], clear_color_[1], clear_color_[2], clear_color_[3]};
   for (uint32_t i = 0; i < n; ++i) {
+    if (!t.color[i]) continue;
     Image& im = *t.color[i];
     AccelFormat f;
     if (!hw_format(im, &f, &why) || f == AccelFormat::Depth || f == AccelFormat::DepthStencil) return no(why ? why : "a framebuffer object clear of an image format the device has not");
     if (f == AccelFormat::Rgba8Srgb) return no("a framebuffer object clear of an sRGB image (on the CPU)");      // (the CPU encodes the clear colour itself: see clear())
     if (channels_kept(im) != 15 && rgba[3] != 1.0f) {      // (an image without alpha keeps it at 1: only a clear colour with alpha 1 is the same for all)
       bool all_without = true;
-      for (uint32_t k = 0; k < n; ++k) all_without = all_without && channels_kept(*t.color[k]) != 15;
+      for (uint32_t k = 0; k < n; ++k)
+        if (t.color[k]) all_without = all_without && channels_kept(*t.color[k]) != 15;
       if (!all_without) return no("a framebuffer object clear of images with and without alpha");
       rgba[3] = 1.0f;
     }
@@ -542,6 +544,7 @@ bool GlContext::hw_fbo_clear(uint32_t mask, const Target& t) {
   const float d = clear_depth_ < 0 ? 0 : (clear_depth_ > 1 ? 1 : clear_depth_);
   if (!acc->clear_images(att, n > 0, rgba, depth, d)) return no("the device failed a clear");
   for (uint32_t i = 0; i < n; ++i) {
+    if (!copies[i]) continue;
     copies[i]->set_ahead(true);
     copies[i]->cleared = false;
     if (copies[i]->samples > 1) copies[i]->cpu_seen = t.color[i]->version();
@@ -1744,6 +1747,7 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc, bool stipple) {
     if (!outputs.push_back(TgsiOutput{o.slot, o.location, o.type.base})) [[unlikely]] return false;
   }
   stages.outputs = outputs.view();
+  stages.frag_color_broadcast = p.frag_writes_all;
   List<TgsiCapture> captures(a_);
   for (const TfPiece& piece : p.tf_plan) {
     TgsiCapture cap{piece.src, piece.count, piece.binding, piece.offset, piece.stream};
@@ -2151,8 +2155,11 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     uint32_t n = 0;
     if (!hw_fbo_colors(target, &n, why)) return false;
     if (n > acc->limits().image_colors) return no("more draw buffers than the device has");
-    if (p.frag_writes_all && n > 1) return no("gl_FragColor into several draw buffers");
+    bool gap = false;
+    for (uint32_t i = 0; i < n; ++i) gap = gap || !target.color[i];
+    if (gap && !acc->limits().draw_buffer_gaps) return no("a draw buffer without an image between two with one");
     for (uint32_t i = 0; i < n; ++i) {
+      if (!target.color[i]) continue;
       Image& im = *target.color[i];
       AccelFormat f;
       if (!hw_format(im, &f, why)) return false;
@@ -2987,12 +2994,13 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     // (a draw that samples one of its own images is the CPU's: the device refuses it, and nothing is drawn)
     for (uint32_t k = 0; k < st.texture_count; ++k) {
       for (uint32_t i = 0; i < att.color_count; ++i)
-        if (st.textures[k] == att.colors[i]) return no("a texture the draw also renders into");
+        if (att.colors[i] && st.textures[k] == att.colors[i]) return no("a texture the draw also renders into");
       if (dcopy && st.textures[k] == att.depth) return no("a texture the draw also renders into");
     }
     if (!acc->draw_images(att, p.accel_program, st, vertex_data, static_cast<uint32_t>(drawn_vertices), constants.view())) return no(acc->last_failure() ? acc->last_failure() : "the device failed the draw");
     if (!tf_sync()) return no("the stream output results");
     for (uint32_t i = 0; i < att.color_count; ++i) {
+      if (!copies[i]) continue;
       copies[i]->set_ahead(true);
       if (copies[i]->samples > 1) copies[i]->cpu_seen = target.color[i]->version();
     }

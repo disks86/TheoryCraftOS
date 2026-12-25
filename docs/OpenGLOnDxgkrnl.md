@@ -249,6 +249,10 @@ Each phase is one change that builds, passes the existing GL tests, and leaves G
      one allocation (`create_image_layers`, `write_image_layer` / `read_image_layer` through the depth copy layouts), a pass draws or clears one layer with `begin_pass_layers`
      (`AccelAttachments::depth_layer`), and a shadow sampler reads all layers in place. `DxgAcceleratorTest::test_layered_depth_arrays` covers layer transfers, a per-layer clear,
      a device draw into one layer and a shadow sampler over both layers.
+     Mixed-format colour targets and draw-buffer gaps run through `BeginPass`: extra colour indices of `kNoAllocation` are gaps (`RenderPassBegin::color_target_count`), the
+     kernel accepts them where `kFeature4ColorTargetGaps` is set (the software device), `DxgAccelerator` sets `AccelLimits::draw_buffer_gaps`, and a leading gap uses an
+     internal blank colour allocation for target 0. A legacy `gl_FragColor` broadcast is translated to `COLOR[0 .. image_colors - 1]`. `DxgAcceleratorTest` checks the
+     conformance scenes for mixed targets, gaps and `gl_FragColor` stay on the device.
    - GL sync objects and queries use dxgk fences (`IAccelerator::create_fence` / `signal_fence` / `query_fence` / `wait_fence` / `wait_fence_gpu`): the end of a
      query signals its fence on the context, and `glFenceSync` signals one after the recorded stream. A fence that cannot be made falls back to the previous
      always-signalled behavior.

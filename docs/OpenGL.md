@@ -274,13 +274,13 @@ accumulation images are named allocations of the surface's accelerator target (`
   `.length()` is the array's size. A fragment shader without a colour output draws with every channel masked (the CPU writes none). A varying that no
   stage before writes reads zero, as the CPU's vertices start (and an output that is declared but never written is written as zero, the flat link the
   CPU makes of it).
-- `src/WebGl/AccelConformance.cpp` has 75 scenes that draw a picture with the accelerator and without, 22 of them desktop GL with geometry and tessellation
+- `src/WebGl/AccelConformance.cpp` has 79 scenes that draw a picture with the accelerator and without, 22 of them desktop GL with geometry and tessellation
   stages (two invocations and `gl_PrimitiveIDIn`, adjacency, points made quads, triangles and quads at equal and odd spacing, patch varyings, an evaluation stage
   alone, tessellation and geometry together, outputs read across `barrier()`, clip distances and planes, no attributes, legacy shadow lookups, a rectangle texture,
   arrays per vertex and per control point, packed control-point arrays, `gl_ClipVertex` through `gl_in[]`, structures per vertex and per control point), plus a
   uniform block, shadow samplers, structures, derivatives, `gl_FragDepth`, `gl_VertexID`, bitwise operators, whole uniform arrays, structure varyings, packed
   varyings, samplers as parameters and members, TGSI arrays, a vertex-stage lookup with `textureSize`, `continue` in a switch and an unwritten varying in GLSL
-  ES, a cube map, a 3D texture, a 2D array texture with `textureLod`, a framebuffer object drawn and then sampled, two draw buffers of which one floats, a depth texture drawn and then sampled, instances with
+  ES, a cube map, a 3D texture, a 2D array texture with `textureLod`, a framebuffer object drawn and then sampled, two draw buffers of which one floats, two draw buffers with leading and interior gaps and mixed formats, `gl_FragColor` into two draw buffers, a depth texture drawn and then sampled, instances with
   `gl_InstanceID`, and polygon offset (a scene may have a second draw: `Scene::finish`). The kernel runs them at boot on the machine's GPU ("OpenGL: ...: as
   the CPU renderer"; the first 70 match on virgl), and
   `tests/GlAccelTest.cpp` runs them on a TGSI interpreter (`tests/TgsiMachine.hpp`, shared with DxgkrnlTest, with per-vertex registers and EMIT; the test's
@@ -349,8 +349,11 @@ accumulation images are named allocations of the surface's accelerator target (`
   `PipelineDesc::multisample`) and resolves them (`resolve_image`), sampling their samples through `2D_MSAA` / `2D_ARRAY_MSAA` views when
   `AccelLimits::multisample_textures` (and `multisample_arrays`, `multisample_depth_textures`) allow it. A multisampled depth or depth-stencil attachment alone
   (no colour image) is still cleared and drawn on the device through a blank colour image of the same sample count. Not taken:
-  layered colour targets and 3D / array framebuffer images (a layer of a depth array is taken above), images of different sizes, gaps between draw buffers, `gl_FragColor` into several draw buffers, 8-bit images
-  without alpha (their alpha must stay 1), integer targets from a float shader output (the output type must match the target).
+  layered colour targets and 3D / array framebuffer images (a layer of a depth array is taken above), images of different sizes, 8-bit images
+  without alpha (their alpha must stay 1), integer targets from a float shader output (the output type must match the target). Mixed-format colour targets are
+  taken, a gap between draw buffers is taken on devices with `AccelLimits::draw_buffer_gaps` (`AccelAttachments::colors[i]` 0: the output is discarded; Dxgkrnl
+  passes `kNoAllocation` for the gap and the software device sets `kFeature4ColorTargetGaps`), and a legacy `gl_FragColor` writes every draw buffer the device has
+  (`TgsiStages::frag_color_broadcast` puts the same value in `COLOR[0 .. limits.colors - 1]`).
 - Mipmapped textures are one device image with all their levels (`Texture::hw_mips`, `hw_mip_texture`; 8-bit RGBA), each level written up when its version
   changes; the filter within and between levels, LOD range and bias go with the sampler (`textureLod` is TXL, a bias TXB). Mirrored repeat is the device's too.
   3D, cube and 2D array textures are layered device textures (`IAccelerator::create_layered`, `Texture::hw_layers`, `hw_layered_texture`; 8-bit RGBA, their
