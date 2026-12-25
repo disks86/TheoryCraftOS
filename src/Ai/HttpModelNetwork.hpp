@@ -33,8 +33,9 @@ namespace ai {
 class HttpModelNetwork final : public IModelNetwork {
  public:
   // `tls` (nullptr: https cannot be used) must outlive this.
-  // `agent` (a string constant): what the requests say they come from.
-  HttpModelNetwork(allocators::IAllocator& allocator, const network::TlsConfig* tls, StringView agent = "TheoryCraftOS-Assistant/1.0") : allocator_(allocator), tls_(tls), agent_(agent), error_(allocator) {}
+  // `agent` (a string constant): what the requests say they come from. `referer` (also a constant, may be empty): sent as the Referer header.
+  HttpModelNetwork(allocators::IAllocator& allocator, const network::TlsConfig* tls, StringView agent = "TheoryCraftOS-Assistant/1.0", StringView referer = StringView())
+      : allocator_(allocator), tls_(tls), agent_(agent), referer_(referer), error_(allocator) {}
 
   bool fetch(StringView url, StringView accept, uint64_t max_bytes, String* body, uint32_t* status) override;
   bool download(StringView url, uint64_t offset, uint64_t* start, Sink sink, void* context, const bool* cancel) override { return download_part(url, offset, 0, start, sink, context, cancel); }
@@ -50,6 +51,7 @@ class HttpModelNetwork final : public IModelNetwork {
   allocators::IAllocator& allocator_;
   const network::TlsConfig* tls_;
   StringView agent_;
+  StringView referer_;
   String error_;
 };
 

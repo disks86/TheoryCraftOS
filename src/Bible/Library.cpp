@@ -174,6 +174,29 @@ bool Library::finish_import(StringView file) {
   return true;
 }
 
+bool Library::staging_path(StringView file, String* path) const {
+  return plain_file_name(file) && is_module_name(file) && path_of(file, path) && path->append(kUnfinished);
+}
+
+ImportStatus Library::finish_download(StringView file, ModuleStatus* module_status) {
+  *module_status = ModuleStatus::Ok;
+  String path(allocator_);
+  if (!plain_file_name(file) || !is_module_name(file) || !path_of(file, &path) || !path.append(kUnfinished)) [[unlikely]] {
+    *module_status = ModuleStatus::NotFound;
+    return ImportStatus::OutOfMemory;
+  }
+  {
+    Module module(allocator_, registry_, files_);
+    *module_status = module.open(path.view());
+    if (*module_status == ModuleStatus::OutOfMemory) [[unlikely]] return ImportStatus::OutOfMemory;
+    if (*module_status != ModuleStatus::Ok) {
+      abandon_import(file);
+      return ImportStatus::Unreadable;
+    }
+  }
+  return finish_import(file) ? ImportStatus::Ok : ImportStatus::WriteFailed;
+}
+
 void Library::abandon_import(StringView file) {
   String copy(allocator_);
   if (plain_file_name(file) && path_of(file, &copy) && copy.append(kUnfinished)) (void)files_.remove(copy.view());

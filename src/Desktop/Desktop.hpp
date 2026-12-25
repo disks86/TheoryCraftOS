@@ -335,6 +335,8 @@ class Desktop {
   // Opens the Bible program (docs/Bible.md; there is one: its modules and notes are open in one place), or brings it to the front.
   BibleReader* open_bible(gui::TabFrame* into = nullptr);
   BibleReader& bible() { return bible_; }
+  // Where the Bible program downloads e-Sword modules from (docs/Bible.md). It must outlive the desktop. Set it before set_file_system().
+  void set_bible_network(maps::IMapNetwork* network) { bible_.set_network(network); }
   // What the Knowledge Base fetches libraries through and its clock (docs/KnowledgeBase.md); the desktop adds the file system. Set it before set_file_system().
   void set_knowledge_host(const knowledge::KnowledgeHost& host) { knowledge_host_ = host; }
   // Opens the Knowledge Base (there is one), or brings it to the front.

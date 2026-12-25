@@ -26,8 +26,9 @@ namespace maps {
 // Requests say `agent` (a string constant) and nothing about the user. One call at a time per object. (The Knowledge Base has one of its own.)
 class HttpMapNetwork final : public IMapNetwork {
  public:
-  // `tls` (null: https cannot be used) must outlive this.
-  HttpMapNetwork(allocators::IAllocator& allocator, const network::TlsConfig* tls, StringView agent = "TheoryCraftOS-Maps/1.0") : http_(allocator, tls, agent) {}
+  // `tls` (null: https cannot be used) must outlive this. `referer` (a constant, may be empty): sent as the Referer header.
+  HttpMapNetwork(allocators::IAllocator& allocator, const network::TlsConfig* tls, StringView agent = "TheoryCraftOS-Maps/1.0", StringView referer = StringView())
+      : http_(allocator, tls, agent, referer) {}
   bool fetch(StringView url, uint64_t max_bytes, String* body, uint32_t* status) override { return http_.fetch(url, "*/*", max_bytes, body, status); }
   bool download(StringView url, uint64_t offset, uint64_t bytes, uint64_t* start, Sink sink, void* context, const bool* cancel) override { return http_.download_part(url, offset, bytes, start, sink, context, cancel); }
   StringView last_error() const override { return http_.last_error(); }

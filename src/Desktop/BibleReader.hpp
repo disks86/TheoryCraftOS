@@ -28,6 +28,7 @@
 // UI lock is taken, never the other way round: what runs under the UI lock (keys, menus opening, a request to close) only posts handlers. The notes have
 // `notes_lock_`, under which nothing else is locked, so that closing the window can save them. A search or a copy of a module runs on a thread of its own.
 #pragma once
+#include "Bible/Download.hpp"
 #include "Bible/Library.hpp"
 #include "Bible/Search.hpp"
 #include "Desktop/FileDialog.hpp"
@@ -46,7 +47,7 @@
 
 namespace desktop {
 
-class BibleReader final : public gui::Frame, private bible::ISearchObserver, private bible::IImportObserver {
+class BibleReader final : public gui::Frame, private bible::ISearchObserver, private bible::IImportObserver, private bible::IDownloadObserver {
  public:
   enum Page : int32_t { kCommentary, kDictionary, kTopics, kDevotions, kCompare, kSearch, kNotes, kModules, kPageCount };
   static constexpr uint32_t kMaxHits = 2000, kMaxHistory = 100;
@@ -58,6 +59,8 @@ class BibleReader final : public gui::Frame, private bible::ISearchObserver, pri
 
   // The file system the modules are on (nullptr: none). Not with the UI lock held.
   void set_file_system(filesystem::IFileSystem* files);
+  // Where modules are downloaded from (nullptr: no download; docs/Bible.md). It must outlive the reader, or be set back to null. Not with the UI lock held.
+  void set_network(maps::IMapNetwork* network);
   void set_file_dialog(FileDialog* dialog) { file_dialog_ = dialog; }
   void set_notices(gui::NoticeDialog* notices) { notices_ = notices; }
   void set_clock(const uint64_t* now_us);
@@ -113,6 +116,12 @@ class BibleReader final : public gui::Frame, private bible::ISearchObserver, pri
   gui::DocumentView& note_editor() { return note_; }
   gui::ListView& module_list() { return module_list_; }
   gui::Button& remove_button() { return remove_; }
+  gui::ListView& download_list() { return download_list_; }
+  gui::Button& download_button() { return download_; }
+  gui::Button& download_stop_button() { return download_stop_; }
+  gui::Button& download_refresh_button() { return download_refresh_; }
+  gui::TextBox& download_filter_box() { return download_filter_; }
+  gui::DropDown& download_kind_box() { return download_kind_; }
   gui::MessageDialog& question() { return ask_; }
 
   bool on_key(const gui::KeyArgs& args) override;
@@ -228,7 +237,7 @@ class BibleReader final : public gui::Frame, private bible::ISearchObserver, pri
   void book_chosen();
   void chapters_wanted();
   void address_entered();
-  void page_chosen() { refresh_page(); }
+  void page_chosen() { refresh_page(); maybe_fetch_catalog(); }
   void hit_chosen();
   void dictionary_typed();
   void topics_typed();
@@ -278,8 +287,9 @@ class BibleReader final : public gui::Frame, private bible::ISearchObserver, pri
 
   // --- Beside the window
   struct Job {
-    explicit Job(allocators::IAllocator& allocator) : path(allocator), text(allocator) {}
-    String path, text;                         // the module; what is searched for
+    explicit Job(allocators::IAllocator& allocator) : path(allocator), text(allocator), title(allocator), files(allocator) {}
+    String path, text, title;                  // the module or staging path; what is searched for; the offer's title
+    List<bible::ModuleFile> files;             // the files of a download
     bible::SearchMode mode = bible::SearchMode::AllWords;
     bool whole_words = true;
     uint32_t first = 1, last = bible::kBookCount;
@@ -291,6 +301,19 @@ class BibleReader final : public gui::Frame, private bible::ISearchObserver, pri
   bool on_book(uint32_t book, uint64_t found) override;
   bool on_copied(uint64_t done, uint64_t all) override;
   void start_import(StringView path);
+  // --- Downloading from e-Sword's repository (docs/Bible.md)
+  void maybe_fetch_catalog();
+  void refresh_catalog();
+  void start_catalog();
+  void run_catalog();
+  void rebuild_download_list();
+  void update_download_list_locked();
+  void download_filter_changed();
+  void download_picked() { update_buttons(); }
+  void ask_download_module();
+  void start_download(uint32_t offer_index);
+  void run_download();
+  bool on_downloaded(const bible::DownloadProgress& progress) override;
 
   bool go_to_locked(const bible::Reference& place, bool remember);
   void say(StringView text) { status_.set_text(text); }
@@ -329,7 +352,7 @@ class BibleReader final : public gui::Frame, private bible::ISearchObserver, pri
   Lexicon dictionary_, topics_;
 
   StackColumn commentary_page_, devotions_page_, compare_page_, search_page_, notes_page_, modules_page_;
-  StackRow day_row_, search_row_, search_options_, note_row_, module_row_;
+  StackRow day_row_, search_row_, search_options_, note_row_, module_row_, download_filter_row_, download_row_;
   gui::Button previous_day_, today_, next_day_;
   gui::Label day_;
   gui::Date date_{2000, 1, 1};
@@ -354,13 +377,26 @@ class BibleReader final : public gui::Frame, private bible::ISearchObserver, pri
   gui::ContextMenu module_menu_;
   gui::MenuItem* menu_remove_ = nullptr;   // (in module_menu_)
   gui::Button add_, remove_;
+  gui::Label download_label_;
+  gui::TextBox download_filter_;
+  gui::DropDown download_kind_;
+  gui::Button download_refresh_;
+  gui::ListView download_list_;
+  gui::Button download_, download_stop_;
+  gui::Label download_hint_;
 
   FileDialog* file_dialog_ = nullptr;
   gui::NoticeDialog* notices_ = nullptr;
-  enum class Question : uint8_t { None, Replace, Remove, CloseAnyway };
+  enum class Question : uint8_t { None, Replace, ReplaceDownload, Remove, CloseAnyway };
   gui::MessageDialog ask_;
   Question question_ = Question::None;
   String question_file_;
+  uint32_t question_offer_ = 0;
+  maps::IMapNetwork* network_ = nullptr;          // (UI lock)
+  maps::IMapNetwork* worker_network_ = nullptr;   // for the worker of the catalog or the download under way
+  bible::Offers offers_;                       // the offers last read from e-Sword (UI lock)
+  List<uint32_t> download_rows_;               // offer index of each row of download_list_ (UI lock)
+  bool catalog_loaded_ = false, catalog_tried_ = false;
   TimeSource time_ = nullptr;
   void* time_context_ = nullptr;
 

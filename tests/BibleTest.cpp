@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "Bible/Download.hpp"
 #include "Bible/Library.hpp"
 #include "Bible/Search.hpp"
 #include "FileSystem/Ram/RamFileSystem.hpp"
@@ -563,6 +564,210 @@ void test_library(TestAllocator& a) {
   CHECK(u.zoom == 100 && u.place == Reference::to(1, 1, 1) && u.bible.empty() && u.strongs && !u.red_letters);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------- Downloads
+
+struct FakeNetwork final : maps::IMapNetwork {
+  struct Page {
+    std::string url, body;
+    uint32_t status = 200;
+  };
+  std::vector<Page> pages;
+  std::string file_url, file_body, error = "connection lost";
+  size_t fail_at = 0, chunk = 4096;
+  bool fetch(StringView url, uint64_t max_bytes, String* body, uint32_t* status) override {
+    *status = 0;
+    for (const Page& page : pages) {
+      if (!url.equals(sv(page.url))) continue;
+      *status = page.status;
+      if (page.status != 200 || page.body.size() > max_bytes) return page.status == 200 ? false : body->assign(StringView());
+      return body->assign(sv(page.body));
+    }
+    *status = 404;
+    return body->assign(StringView());
+  }
+  bool download(StringView url, uint64_t offset, uint64_t bytes, uint64_t* start, Sink sink, void* context, const bool* cancel) override {
+    if (!url.equals(sv(file_url)) || offset > file_body.size()) {
+      error = "not found";
+      return false;
+    }
+    if (start) *start = offset;
+    size_t end = file_body.size();
+    if (bytes && offset + bytes < end) end = static_cast<size_t>(offset + bytes);
+    if (fail_at && fail_at < end) end = fail_at;
+    while (offset < end) {
+      if (cancel && *cancel) {
+        error = "stopped";
+        return false;
+      }
+      const size_t n = end - offset < chunk ? end - offset : chunk;
+      if (!sink(context, ConstByteView(reinterpret_cast<const uint8_t*>(file_body.data() + offset), n))) return false;
+      offset += n;
+    }
+    if (fail_at) {
+      error = "the connection was lost";
+      return false;
+    }
+    return true;
+  }
+  StringView last_error() const override { return sv(error); }
+};
+
+void test_downloads(TestAllocator& a) {
+  World w(a);
+  make_modules(w);
+  const auto repo_url = [&](const char* path) {
+    String out(a);
+    CHECK(repository_url(sv(path), &out));
+    return str(out.view());
+  };
+  String bad_url(a);
+  CHECK(repo_url("/files/bibles/kjv.xml") == "https://www.e-sword.net/files/bibles/kjv.xml" && repo_url("https://example.com/a.bblx") == "https://example.com/a.bblx" &&
+        !repository_url("files/x.xml", &bad_url));
+  CHECK(is_readable_module("KJV.bblx") && is_readable_module("NEW.BBLI") && is_readable_module("lex.lexi") && is_readable_module("note.notx") && !is_readable_module("a.refx") &&
+        !is_readable_module("a.bbl") && !is_readable_module("a.exe") && !is_readable_module("noext"));
+
+  const std::string bibles_feed =
+      "<Bibles>"
+      "<Description><Title>Zed Bible</Title><Caption>ZED</Caption><Language>English</Language><Link>https://www.e-sword.net/files/bibles/zed.bblx</Link><Premium>False</Premium><Size>1234</Size></Description>"
+      "<Description><Title>Locked One</Title><Link>https://estudysource.com/product</Link><Premium>True</Premium><Files>/files/locked/locked.xml</Files><Size>999</Size></Description>"
+      "<Description><Title>Packed One</Title><Link>https://www.e-sword.net/files/topics/packed.refx</Link><Premium>False</Premium><Size>10</Size></Description>"
+      "<Description><Title>Alpha Bible</Title><Caption>ALPHA</Caption><Files>/files/bibles/alpha.xml</Files><Premium>False</Premium><Size>5,000</Size></Description>"
+      "<Description><Title>Alpha Bible</Title><Files>/files/bibles/alpha.xml</Files><Premium>False</Premium><Size>5,000</Size></Description>"
+      "</Bibles>";
+  Offers offers(a);
+  CHECK(parse_index(a, ModuleKind::Bible, sv(bibles_feed), &offers) && offers.count() == 3);
+  CHECK(offers[0]->title.view().equals("Zed Bible") && offers[0]->files.count() == 1 && offers[0]->files[0].name.view().equals("zed.bblx") &&
+        offers[0]->files[0].url.view().equals("https://www.e-sword.net/files/bibles/zed.bblx") && offers[0]->bytes == 1234 && offers[0]->language.view().equals("English"));
+  CHECK(offers[1]->title.view().equals("Alpha Bible") && offers[1]->list.view().equals("/files/bibles/alpha.xml") && offers[1]->files.count() == 0);
+  {
+    Offers wrong(a);
+    CHECK(!parse_index(a, ModuleKind::Commentary, sv(bibles_feed), &wrong) && !parse_index(a, ModuleKind::Bible, "", &wrong));
+  }
+  const std::string esv_xml =
+      "<Files>"
+      "<Description><Title>ESV</Title><File>https://www.e-sword.net/files/bibles/esv.bblx</File><Size>5,011,456</Size></Description>"
+      "<Description><File>https://www.e-sword.net/files/bibles/esv+.refx</File><Size>1</Size></Description>"
+      "<Description><File>https://www.e-sword.net/files/bibles/esv+.bblx</File><Size>10,580,992</Size></Description>"
+      "<Description><File></File></Description>"
+      "</Files>";
+  {
+    List<ModuleFile> files(a);
+    CHECK(parse_file_list(a, sv(esv_xml), &files) && files.count() == 2 && files[0].name.view().equals("esv.bblx") && files[0].bytes == 5011456 &&
+          files[1].name.view().equals("esv+.bblx") && files[1].bytes == 10580992 && !parse_file_list(a, sv(bibles_feed), &files));
+  }
+  // Cut short and with bytes changed: no crash, no leak.
+  for (size_t cut = 0; cut <= bibles_feed.size(); cut += cut < 64 ? 1 : 13) {
+    Offers out(a);
+    (void)parse_index(a, ModuleKind::Bible, sv(bibles_feed.substr(0, cut)), &out);
+  }
+  for (size_t cut = 0; cut <= esv_xml.size(); cut += cut < 64 ? 1 : 7) {
+    List<ModuleFile> files(a);
+    (void)parse_file_list(a, sv(esv_xml.substr(0, cut)), &files);
+  }
+  for (int i = 0; i < 400; ++i) {
+    std::string bad = i % 2 ? bibles_feed : esv_xml;
+    const size_t at = static_cast<size_t>(i * 37) % bad.size();
+    bad[at] = static_cast<char>(bad[at] ^ (1u << (i % 8)));
+    if (i % 2) {
+      Offers out(a);
+      (void)parse_index(a, ModuleKind::Bible, sv(bad), &out);
+    } else {
+      List<ModuleFile> files(a);
+      (void)parse_file_list(a, sv(bad), &files);
+    }
+  }
+
+  // The whole catalog: every category, the secondary list, duplicates left out, sorted by kind and title.
+  FakeNetwork net;
+  const char* roots[] = {"Bibles", "Commentaries", "Dictionaries", "Lexicons", "Devotions", "Topics"};
+  const std::string commentaries_feed =
+      "<Commentaries><Description><Title>Barnes</Title><Link>https://www.e-sword.net/files/commentaries/barnes.cmtx</Link><Premium>False</Premium><Size>21025792</Size></Description></Commentaries>";
+  for (uint32_t i = 0; i < 6; ++i) {
+    const StringView url = repository_feeds()[i].url;
+    std::string body = std::string("<") + roots[i] + "></" + roots[i] + ">";
+    if (i == 0) body = bibles_feed;
+    if (i == 1) body = commentaries_feed;
+    net.pages.push_back({str(url), body});
+  }
+  const std::string alpha_xml = "<Files><Description><File>https://www.e-sword.net/files/bibles/alpha.bblx</File><Size>100</Size></Description></Files>";
+  net.pages.push_back({"https://www.e-sword.net/files/bibles/alpha.xml", alpha_xml});
+  Downloader downloader(a, net, w.files);
+  Offers catalog(a);
+  String error(a);
+  CHECK(downloader.catalog(nullptr, &catalog, &error) == DownloadStatus::Ok && error.empty());
+  CHECK(catalog.count() == 3 && catalog[0]->title.view().equals("Alpha Bible") && catalog[0]->files.count() == 1 && catalog[0]->files[0].name.view().equals("alpha.bblx") &&
+        catalog[0]->bytes == 100 && catalog[1]->title.view().equals("Zed Bible") && catalog[2]->title.view().equals("Barnes") && catalog[2]->kind == ModuleKind::Commentary);
+  {
+    FakeNetwork bad;
+    for (const CategoryFeed& feed : repository_feeds()) bad.pages.push_back({str(feed.url), "<x></x>", 200});
+    bad.pages[0].status = 403;
+    Offers failed(a);
+    String why(a);
+    Downloader other(a, bad, w.files);
+    CHECK(other.catalog(nullptr, &failed, &why) == DownloadStatus::Failed && why.view().contains("403"));
+  }
+  {
+    bool stop = true;
+    Offers stopped(a);
+    String why(a);
+    Downloader other(a, net, w.files);
+    CHECK(other.catalog(&stop, &stopped, &why) == DownloadStatus::Stopped && stopped.count() == 0);
+  }
+
+  // A download: streamed into the staging file, checked as a module, and put in place.
+  Library library(a, w.registry, w.files);
+  ModuleFile file(a);
+  CHECK(file.url.assign("https://www.e-sword.net/files/bibles/kjv.bblx") && file.name.assign("KJV.bblx"));
+  net.file_url = str(file.url.view());
+  net.file_body = w.bytes("/m/KJV.bblx");
+  file.bytes = net.file_body.size();
+  struct Observed final : IDownloadObserver {
+    uint32_t calls = 0;
+    bool stop = false;
+    bool on_downloaded(const DownloadProgress& progress) override {
+      ++calls;
+      return !stop && progress.count == 1;
+    }
+  } observed;
+  String staged(a);
+  CHECK(library.staging_path("KJV.bblx", &staged) && staged.view().equals("/AppStore/Bible/Modules/KJV.bblx.adding"));
+  CHECK(downloader.fetch(file, staged.view(), 0, 1, nullptr, &observed, &error) == DownloadStatus::Ok && observed.calls > 0);
+  CHECK(w.bytes(str(staged.view())) == net.file_body);
+  ModuleStatus why = ModuleStatus::Ok;
+  CHECK(library.finish_download("KJV.bblx", &why) == ImportStatus::Ok && why == ModuleStatus::Ok);
+  CHECK(library.refresh() && library.count() == 1 && library.entry(0).title.view().equals("King James Version") && w.bytes("/AppStore/Bible/Modules/KJV.bblx") == net.file_body);
+  // A module that is no module is refused and its staged copy dropped.
+  CHECK(file.url.assign("https://www.e-sword.net/files/bibles/bad.bblx") && file.name.assign("bad.bblx"));
+  net.file_url = str(file.url.view());
+  net.file_body = "not a module";
+  file.bytes = net.file_body.size();
+  CHECK(library.staging_path("bad.bblx", &staged) && downloader.fetch(file, staged.view(), 0, 1, nullptr, nullptr, &error) == DownloadStatus::Ok);
+  CHECK(library.finish_download("bad.bblx", &why) == ImportStatus::Unreadable && why != ModuleStatus::Ok);
+  filesystem::DirectoryEntry entry;
+  CHECK(w.files.stat(staged.view(), &entry) == filesystem::Status::NotFound && library.refresh() && library.count() == 1);
+  // Cut off in the middle: the staged copy is removed.
+  CHECK(file.name.assign("cut.bblx") && file.url.assign("https://www.e-sword.net/files/bibles/cut.bblx"));
+  net.file_url = str(file.url.view());
+  net.file_body = w.bytes("/m/KJV.bblx");
+  file.bytes = net.file_body.size();
+  net.fail_at = net.file_body.size() / 2;
+  CHECK(library.staging_path("cut.bblx", &staged) && downloader.fetch(file, staged.view(), 0, 1, nullptr, nullptr, &error) == DownloadStatus::Failed &&
+        error.view().equals("the connection was lost"));
+  CHECK(w.files.stat(staged.view(), &entry) == filesystem::Status::NotFound);
+  net.fail_at = 0;
+  // Stopped by the observer, and before it starts.
+  CHECK(file.name.assign("stop.bblx") && library.staging_path("stop.bblx", &staged));
+  observed.calls = 0;
+  observed.stop = true;
+  CHECK(downloader.fetch(file, staged.view(), 0, 1, nullptr, &observed, &error) == DownloadStatus::Stopped && observed.calls == 1);
+  CHECK(w.files.stat(staged.view(), &entry) == filesystem::Status::NotFound);
+  bool cancelled = true;
+  observed.calls = 0;
+  observed.stop = false;
+  CHECK(downloader.fetch(file, staged.view(), 0, 1, &cancelled, &observed, &error) == DownloadStatus::Stopped && observed.calls == 0);
+  CHECK(!library.staging_path("../KJV.bblx", &staged) && !library.staging_path("notes.txt", &staged));
+}
+
 // Every allocation fails once: the call says so (or manages without), nothing leaks, and nothing breaks.
 void test_out_of_memory(TestAllocator& a) {
   World w(a);
@@ -601,6 +806,16 @@ void test_out_of_memory(TestAllocator& a) {
     RichTextSink sink(&d, &links, RichTextStyle());
     return read_markup(a, "<p>a<num>G1</num> <ref>Gen 1:1</ref></p><ul><li>b</ul>", MarkupKind::Html, sink) && read_markup(a, "\\b x\\par {\\super G25}Gen_1:1\\'e9", MarkupKind::Rtf, sink) && links.count() == 4;
   });
+  const std::string feed = "<Bibles><Description><Title>T</Title><Caption>C</Caption><Link>https://www.e-sword.net/files/bibles/kjv.bblx</Link><Premium>False</Premium><Size>10</Size></Description></Bibles>";
+  const std::string file_list = "<Files><Description><File>https://www.e-sword.net/files/bibles/kjv.bblx</File><Size>10</Size></Description></Files>";
+  starve("a repository feed", [&] {
+    Offers out(a);
+    return parse_index(a, ModuleKind::Bible, sv(feed), &out) && out.count() == 1 && out[0]->files.count() == 1;
+  });
+  starve("a repository file list", [&] {
+    List<ModuleFile> files(a);
+    return parse_file_list(a, sv(file_list), &files) && files.count() == 1;
+  });
 }
 
 }  // namespace
@@ -615,6 +830,7 @@ int main() {
   test_modules(a);
   test_search(a);
   test_library(a);
+  test_downloads(a);
   test_damage(a);
   test_out_of_memory(a);
   CHECK(a.live == 0);

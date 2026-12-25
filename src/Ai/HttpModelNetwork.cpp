@@ -75,7 +75,9 @@ bool HttpModelNetwork::prepare(network::HttpClient& http) {
   if (tls_) http.set_tls(tls_);
   http.set_max_redirects(10);      // (a download goes through two or three, to the server that really has the file)
   http.set_timeouts(kConnectTimeoutMs, kStallTimeoutMs);
-  return http.add_header("User-Agent", agent_);
+  if (!http.add_header("User-Agent", agent_)) [[unlikely]] return false;
+  if (!referer_.empty() && !http.add_header("Referer", referer_)) [[unlikely]] return false;
+  return true;
 }
 
 bool HttpModelNetwork::fetch(StringView url, StringView accept, uint64_t max_bytes, String* body, uint32_t* status) {
