@@ -2,8 +2,7 @@
 
 Bible is the kernel-mode Bible study program. It reads the modules made for [e-Sword](https://www.e-sword.net): Bibles, commentaries,
 dictionaries and lexicons, topic files, reference books and devotionals. It is in the Start menu, and opening a module in the file explorer
-adds it. The Modules page also lists the free modules of e-Sword's own repository and downloads the ones this program can read. **No Bible text comes with
-the system**: the window starts empty and says how to add modules.
+adds it. **No Bible text comes with the system**: the window starts empty and says how to add modules.
 
 ## Folders
 
@@ -12,7 +11,6 @@ the system**: the window starts empty and says how to add modules.
 | `src/Bible/BookNames.hpp` | The books by e-Sword's numbers, references as people write them ("jn 3.16") and as e-Sword links them ("Joh_3:16") |
 | `src/Bible/Markup.hpp` | The RTF fragments and the HTML inside modules, into a document with links or into plain words; notes back to RTF |
 | `src/Bible/Module.hpp` | One module: what kind it is, how it is laid out, and what a page asks it for |
-| `src/Bible/Download.hpp` | e-Sword's module lists, and downloading a free module into the library |
 | `src/Bible/Search.hpp` | Searching a Bible |
 | `src/Bible/Library.hpp` | The modules folder, the study notes, the settings |
 | `src/WordProcessor/Bidi.hpp` | Text that runs from right to left (shared with the word processor) |
@@ -52,25 +50,17 @@ A Strong's number or a morphology code opens the dictionary on view, or else the
 window closes; if that fails the program says so and keeps the note open. They are kept in `Study Notes.cmtx`, which has the tables and the
 text of an e-Sword commentary.
 
-## Downloading from e-Sword
+## Where modules come from
 
-The Modules page has the list of what e-Sword offers: a box to find a module, a kind box (All kinds, Bibles, Commentaries, Dictionaries, Devotions,
-Topics), **Refresh List**, the list itself, and **Download Module** and **Stop**. The list is read once when the page is first shown, when a network is
-available. `Download Module` (or Enter on a row) downloads the files of the chosen offer; **Stop** stops the download (and any other work beside the
-window). A file already in the library is only replaced after a question, with Cancel as the default. A change in the list goes into the modules folder
-as a `.adding` file, is opened as a module, and only then gets its name, like a module added by hand.
-
-The lists are the XML feeds of e-Sword's repository service: `/bibles.xml`, `/commentaries.xml`, `/dictionaries.xml`, `/lexicons.xml`, `/devotions.xml`
-and `/topics.xml` under `https://www.e-sword.net/`. The server answers only requests that give `https://www.e-sword.net/` as their Referer; the
-network makes those requests with the user agent `TheoryCraftOS-Bible/1.0`. An offer whose `<Link>` is a readable module file is downloaded directly.
-An offer with a `<Files>` path has a secondary `<Files>` list of files and sizes; that list is read and its readable files are downloaded in turn.
-Offers with `<Premium>True</Premium>`, locked files under `/files/locked/`, and files this program cannot open (such as the packed `.refx` files of
-many topics) are not in the list. No lock is bypassed.
+The program does not download modules from e-Sword's own repository. Every module that e-Sword publishes there (its free ones included, such as the
+King James Version and the American Standard Version) is encrypted by e-Sword: it carries a `sqliteplus_license` table and its text is stored in
+encrypted blobs. The program does not open locked modules and does not try to get around that lock, so a download from there could never be read. Add
+modules that are not locked instead: user-made e-Sword modules, for example, with Add Module or by opening the file in the file explorer.
 
 ## Files
 
 Everything is under `/AppStore/Bible` ([FileSystemLayout.md](FileSystemLayout.md)). Adding a module copies it there; removing it deletes that copy and
-not the file it came from. A copy gets its name only when it is complete; a module being downloaded has `.adding` after it until it has been checked.
+not the file it came from. A copy gets its name only when it is complete; a module being copied has `.adding` after it until it has been checked.
 
 | Ending | Read as |
 | --- | --- |
@@ -103,17 +93,16 @@ Sources: [BibleOrgSys](https://github.com/Freely-Given-org/BibleOrgSys), [BibleM
 
 ## What it does not do
 
-- **Locked modules.** Modules whose publisher encrypted them are named as locked and not opened. The program does not try to get round the lock.
+- **Locked modules.** Modules whose publisher encrypted them are named as locked and not opened. The program does not try to get round the lock. This
+  includes every module of e-Sword's own repository, free ones included, so the program does not offer to download them.
 - **`.refx` files.** They are compressed in a way that is not published.
 - **Modules from before e-Sword 9** are Microsoft Access files. e-Sword's own converter makes new ones of them.
 - Superscripts (Strong's numbers, note marks) are set in small type but not raised. Pictures and tables in HTML modules are not shown (the text
   of a table is).
-- **Premium (locked) modules of e-Sword.** They are not in the download list. Maps, prayer lists, reading plans and audio are not read either.
+- **Premium (locked) modules of e-Sword.** Maps, prayer lists, reading plans and audio are not read either.
 
-The tests use small modules made by `tests/BibleTestModules.hpp`, and a pretended network with small feeds. No module published for e-Sword has been
-tried in the window yet; the repository's lists and the download address of `esv.bblx` were tried with `curl`.
+The tests use small modules made by `tests/BibleTestModules.hpp`.
 
 ## Threads
 
-A search, the copy of a module, reading e-Sword's lists and a download run on a thread of their own, with a `Module` of their own where they need
-one, and can be stopped. `BibleReader.hpp` says which lock protects what.
+A search and the copy of a module run on a thread of their own, with a `Module` of their own where they need one, and can be stopped. `BibleReader.hpp` says which lock protects what.

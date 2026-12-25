@@ -661,7 +661,6 @@ add_executable(BOOTX64
   src/WordProcessor/Markdown.cpp
   src/WordProcessor/Works.cpp
   src/Bible/BookNames.cpp
-  src/Bible/Download.cpp
   src/Bible/Library.cpp
   src/Bible/Markup.cpp
   src/Bible/Module.cpp

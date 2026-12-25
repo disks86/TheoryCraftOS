@@ -69,12 +69,6 @@ class Library {
   [[nodiscard]] ImportStatus import(StringView source, IImportObserver* observer, ModuleStatus* module) const;
   [[nodiscard]] bool finish_import(StringView file);
   void abandon_import(StringView file);
-  // The path of a download that is still being received: the module's name in the modules folder with ".adding" after it. False for a name that is
-  // not a plain module name or when memory ran out.
-  [[nodiscard]] bool staging_path(StringView file, String* path) const;
-  // Checks the staged copy of a download as a module (else Unreadable, and the copy is dropped) and gives it its place, in place of a module
-  // that had the name (which must be closed). WriteFailed if it could not be moved there.
-  [[nodiscard]] ImportStatus finish_download(StringView file, ModuleStatus* module);
   // Deletes a module's file. It must be closed.
   [[nodiscard]] bool remove(StringView file);
 
