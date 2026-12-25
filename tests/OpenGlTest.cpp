@@ -2061,6 +2061,62 @@ static void test_primitive_id_and_lengths() {
   CHECK(glGetError() == GL_NO_ERROR);
 }
 
+// gl_PrimitiveID without a geometry stage on a device: a quad drawn as two triangles counts once (the TGSI fragment shader divides PRIM_ID), a polygon
+// once, and a program drawn with different divisors is translated again.
+static void test_primitive_id_on_the_device() {
+  for (int device = 1; device >= 0; --device) {
+    webgl::TgsiAccel accel;
+    webgl::set_accelerator(device ? &accel : nullptr);
+    {
+      Fixture f;
+      GLuint vao = 0, vbo = 0;
+      glGenVertexArrays(1, &vao);
+      glBindVertexArray(vao);
+      glGenBuffers(1, &vbo);
+      glBindBuffer(GL_ARRAY_BUFFER, vbo);
+      const float strip[24] = {-1, -1, 0, 1, -1, 1, 0, 1, 0, -1, 0, 1, 0, 1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1};
+      glBufferData(GL_ARRAY_BUFFER, sizeof(strip), strip, GL_STATIC_DRAW);
+      const GLuint p = build_stages("#version 150\nin vec4 pos;\nvoid main(){ gl_Position = pos; }\n", nullptr, nullptr, nullptr,
+                                    "#version 150\nout vec4 c;\nvoid main(){ c = gl_PrimitiveID == 0 ? vec4(1.0, 0.0, 0.0, 1.0) : (gl_PrimitiveID == 1 ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(0.0, 0.0, 1.0, 1.0)); }\n");
+      CHECK(p != 0);
+      const GLint at = glGetAttribLocation(p, "pos");
+      glEnableVertexAttribArray(static_cast<GLuint>(at));
+      glVertexAttribPointer(static_cast<GLuint>(at), 4, GL_FLOAT, GL_FALSE, 0, nullptr);
+      glUseProgram(p);
+      glClearColor(0, 0, 0, 1);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glDrawArrays(GL_QUAD_STRIP, 0, 6);
+      if (device) {
+        glFinish();
+        CHECK(f.api.hardware_stats().gpu_draws >= 1 && f.api.hardware_stats().last_refusal == nullptr);
+      }
+      CHECK(near(pixel(10, 32), 255, 0, 0) && near(pixel(54, 32), 0, 255, 0));      // (two quads: primitive ids 0 and 1)
+      // a polygon is one primitive, the same program translated again for divisor 0
+      const float poly[16] = {-1, -1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1, -1, 1, 0, 1};
+      glBufferData(GL_ARRAY_BUFFER, sizeof(poly), poly, GL_STATIC_DRAW);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glDrawArrays(GL_POLYGON, 0, 4);
+      CHECK(near(pixel(10, 10), 255, 0, 0) && near(pixel(54, 54), 255, 0, 0));
+      // GL_QUADS: two quads, ids 0 and 1 again
+      const float quads[32] = {-1, -1, 0, 1, -0.1f, -1, 0, 1, -0.1f, 1, 0, 1, -1, 1, 0, 1, 0.1f, -1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1, 0.1f, 1, 0, 1};
+      glBufferData(GL_ARRAY_BUFFER, sizeof(quads), quads, GL_STATIC_DRAW);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glDrawArrays(GL_QUADS, 0, 8);
+      CHECK(near(pixel(10, 32), 255, 0, 0) && near(pixel(54, 32), 0, 255, 0));
+      if (device) {
+        glFinish();
+        CHECK(f.api.hardware_stats().gpu_draws >= 3 && f.api.hardware_stats().last_refusal == nullptr);
+      }
+      glUseProgram(0);
+      glDeleteProgram(p);
+      glDeleteBuffers(1, &vbo);
+      glDeleteVertexArrays(1, &vao);
+      CHECK(glGetError() == GL_NO_ERROR);
+    }
+    webgl::set_accelerator(nullptr);
+  }
+}
+
 // GL_ARB_program_interface_query: uniforms (with block members), blocks, inputs, outputs, transform feedback varyings and buffers.
 static void test_program_resources() {
   Fixture f;
@@ -4008,6 +4064,7 @@ int main(int argc, char** argv) {
   test_transform_feedback_stages();
   test_compat_stage_varyings();
   test_primitive_id_and_lengths();
+  test_primitive_id_on_the_device();
   test_program_resources();
   test_layered_rendering();
   test_buffer_textures_and_fragment_layer();

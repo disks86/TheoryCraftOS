@@ -1684,9 +1684,11 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc, bool stipple) {
   const bool alpha = desktop.active && desktop.alpha_test;
   const bool two_side = desktop.active && desktop.two_side_color && p.back_count;
   const bool clamp_vertex = desktop.clamp_vertex_color;
+  const int32_t pid = p.fsm ? p.fsm->find_global("gl_PrimitiveID") : -1;
+  const uint32_t pid_divisor = pid >= 0 && p.fsm->globals[static_cast<uint64_t>(pid)]->referenced ? desktop.primitive_id_divisor : 1;
   if (p.accel_tried && ((tess && p.accel_patch_vertices != desktop.patch_vertices) || (clip && !p.accel_clip) || p.accel_alpha != alpha ||
                          (alpha && p.accel_alpha_func != desktop.alpha_func) || p.accel_stipple != stipple || p.accel_two_side != two_side ||
-                         p.accel_clamp_vertex != clamp_vertex)) {
+                         p.accel_clamp_vertex != clamp_vertex || p.accel_prim_id_divisor != pid_divisor)) {
     const char* why = p.accel_why;
     p.release_accel();
     p.accel_why = why;
@@ -1701,6 +1703,7 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc, bool stipple) {
   p.accel_stipple = stipple;
   p.accel_two_side = two_side;
   p.accel_clamp_vertex = clamp_vertex;
+  p.accel_prim_id_divisor = pid_divisor;
   if (!p.vsm || !p.fsm) return false;
   List<TgsiLink> links(a_);
   for (const VaryingLink& l : p.links) {
@@ -1756,6 +1759,7 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc, bool stipple) {
   stages.alpha_test = alpha;
   stages.alpha_func = desktop.alpha_func;
   stages.polygon_stipple = stipple;
+  stages.prim_id_divisor = p.accel_prim_id_divisor;
   stages.back_colors = backs.view();
   if ((stages.gs && !al.geometry) || (stages.tes && !al.tessellation)) {
     p.accel_why = "geometry or tessellation shaders on a device without them";
@@ -2044,6 +2048,14 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   if (instances < 1) return no("instancing");
   if (instances != 1 && !acc->limits().instancing) return no("instancing");
   const AccelLimits limits = acc->limits();
+  // Flat varyings take the GL provoking vertex (last, or first with GL_FIRST_VERTEX_CONVENTION): the device selects it when it can; a device that can
+  // only take the first vertex gets the draw's primitives rotated for the last-vertex convention (its stages' outputs cannot be rotated).
+  bool any_flat = false;
+  for (const VaryingLink& l : p.links)
+    any_flat = any_flat || l.flat ||
+               (desktop.active && desktop.flat_shade && l.var_offset >= desktop.flat_first && l.var_offset < desktop.flat_first + desktop.flat_count);
+  const bool want_last = !(desktop.active && desktop.first_vertex_convention);
+  const bool rotate_flat = any_flat && want_last && !limits.provoking_last;
   // What the rasterizer gets: the last stage's primitives (the geometry shader's, the tessellator's, or the draw's own).
   const ExtraStage* gs = p.extra[kStageGeometry].get();
   const ExtraStage* tes = p.extra[kStageTessEval].get();
@@ -2081,10 +2093,6 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     if (!qo || !qo->accel_query || !qo->accel_query_owner) return no("a primitive query");
   }
   if (desktop.active) {
-    const int32_t pid = p.fsm->find_global("gl_PrimitiveID");
-    const bool pid_used = pid >= 0 && p.fsm->globals[static_cast<uint64_t>(pid)]->referenced;
-    if (pid_used && desktop.primitive_id_divisor != 1) return no("gl_PrimitiveID");
-    if (desktop.flat_shade && desktop.flat_count && !limits.provoking_last) return no("flat shading");
     if (desktop.logic_op && !limits.logic_ops) return no("a logic op");
     if (desktop.depth_clamp && !limits.depth_clamp) return no("depth clamp");
     if ((desktop.per_buffer_masks || desktop.per_buffer_blend) && !(limits.independent_blend && limits.blend_state)) return no("per-buffer blending or masks");
@@ -2218,8 +2226,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     if (mode != 0 && mode != 1 && mode != 4 && mode != 5 && mode != 6) ok = false;
     if (indexed && index_type != 0x1403 && index_type != 0x1405) ok = false;
     if (desktop.base_instance != 0) ok = false;
-    for (const VaryingLink& l : p.links)
-      if (l.flat && desktop.active && desktop.first_vertex_convention && !limits.provoking_last) ok = false;
+    if (rotate_flat) ok = false;
     if (ok) {
       streams.attr_count = static_cast<uint8_t>(nattr);
       streams.buffer_count = static_cast<uint8_t>(nattr);
@@ -2316,21 +2323,18 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   List<int64_t> tris(a_);
   // (room for the draw's indices at once: a list or strip of triangles has no more vertices than three an index)
   if (count > 0 && !tris.reserve(uint64_t{static_cast<uint32_t>(count)} < kMaxAccelVertices ? uint64_t{static_cast<uint32_t>(count)} : kMaxAccelVertices)) return no("out of memory");
-  // (flat varyings take the last vertex's value on the device; with GL_FIRST_VERTEX_CONVENTION the first vertex is moved to the end, which keeps the winding)
-  bool any_flat = false;
-  for (const VaryingLink& l : p.links) any_flat = any_flat || l.flat;
-  const bool rotate = any_flat && desktop.active && desktop.first_vertex_convention && !limits.provoking_last;
-  if (rotate && p.has_extra()) return no("flat varyings with the first vertex convention");      // (the provoking vertex is then the last stage's: nothing to rotate)
+  // (a device that can only take the first vertex gets the last vertex moved to the start, which keeps the winding)
+  if (rotate_flat && p.has_extra()) return no("flat varyings with the last vertex convention");      // (the provoking vertex is then the last stage's: nothing to rotate)
   auto tri = [&](int32_t i0, int32_t i1, int32_t i2) {
     const int64_t a0 = index_at(i0), a1 = index_at(i1), a2 = index_at(i2);
     if (a0 < 0 || a1 < 0 || a2 < 0) return true;
-    if (rotate) return tris.push_back(a1) && tris.push_back(a2) && tris.push_back(a0);
+    if (rotate_flat) return tris.push_back(a2) && tris.push_back(a0) && tris.push_back(a1);
     return tris.push_back(a0) && tris.push_back(a1) && tris.push_back(a2);
   };
   auto seg = [&](int32_t i0, int32_t i1) {
     const int64_t a0 = index_at(i0), a1 = index_at(i1);
     if (a0 < 0 || a1 < 0) return true;
-    if (rotate) return tris.push_back(a1) && tris.push_back(a0);
+    if (rotate_flat) return tris.push_back(a1) && tris.push_back(a0);
     return tris.push_back(a0) && tris.push_back(a1);
   };
   bool ok = true;
@@ -2347,7 +2351,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     LayoutHash state, stamps, names;      // (`names`: the buffers read, by name - with `state`, which draw this is: hw_dynamic_)
     const uint64_t shape[] = {uint64_t{mode}, static_cast<uint64_t>(static_cast<uint32_t>(first)), static_cast<uint64_t>(static_cast<uint32_t>(count)), uint64_t{index_type},
                              uint64_t{indexed}, static_cast<uint64_t>(static_cast<uint32_t>(instances)), uint64_t{instanced}, uint64_t{desktop.base_instance},
-                             static_cast<uint64_t>(static_cast<int64_t>(desktop.base_vertex)), uint64_t{restarts}, uint64_t{restart}, uint64_t{rotate}, uint64_t{nattr},
+                             static_cast<uint64_t>(static_cast<int64_t>(desktop.base_vertex)), uint64_t{restarts}, uint64_t{restart}, uint64_t{rotate_flat}, uint64_t{nattr},
                              uint64_t{p.has_extra()}, uint64_t{tes != nullptr}, uint64_t{gs ? gs->module->gs_input : 0xFFu}, uint64_t{desktop.patch_vertices},
                              uint64_t{topology}};
     for (const uint64_t v : shape) state.word(v);
@@ -2867,8 +2871,8 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   if (blend_uses_constant) {
     for (int k = 0; k < 4; ++k) st.blend_constant[k] = blend_color_[k];
   }
-  // Flat varyings: the device's provoking_last (or the rotation of the primitives when the device has no first-vertex convention)
-  st.provoking_last = !(desktop.active && desktop.first_vertex_convention && limits.provoking_last);
+  // Flat varyings: the device's provoking_last (or the rotation of the primitives when the device cannot select the last vertex)
+  st.provoking_last = want_last && limits.provoking_last;
   // Logic operations replace blending
   if (desktop.active && desktop.logic_op) {
     static constexpr uint8_t kLogic[16] = {0, 6, 12, 2, 13, 4, 10, 8, 9, 11, 5, 14, 3, 15, 7, 1};

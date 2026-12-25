@@ -218,8 +218,9 @@ accumulation images are named allocations of the surface's accelerator target (`
   returns anywhere: a flag the statements after a return or continue are guarded by), integers and booleans (integers as their raw 32-bit patterns in the registers,
   with the integer instructions, so they wrap, compare, divide and shift over the full range; booleans as float 0.0 / 1.0), `&&` and `||` whose right side has effects (an assignment, `++`, a call) run it only
   under an IF on the left side, local arrays and uniform arrays indexed by variables (a chain of selects, and the address register),
-  matrix and array varyings (a register per column), flat varyings (the last vertex, as virgl's rasterizer does; GL_FIRST_VERTEX_CONVENTION rotates the
-  primitives), `gl_FragCoord`, `gl_FrontFacing`, `gl_FragData[0]`, discard, initialised globals, the trigonometric, hyperbolic, comparison and matrix built-ins
+  matrix and array varyings (a register per column), flat varyings (the GL provoking vertex: the device selects last or first where it can, and a device
+  that can only take the first vertex gets the last vertex's primitives rotated under `GL_LAST_VERTEX_CONVENTION`), `gl_FragCoord`, `gl_FrontFacing`,
+  `gl_FragData[0]`, discard, initialised globals, the trigonometric, hyperbolic, comparison and matrix built-ins
   (`inverse` and `determinant` of 2 x 2 and 3 x 3), texture lookups with a level, bias, gradients or projection (the device's textures have one level), and
   constants the decimal form cannot say (as their bits). Conditionals choose with CMP, so an infinity on the side not taken stays out of the result.
 - Geometry and tessellation stages go to the device as stages of their own (`translate_program_to_tgsi`, `AccelStages`, `IAccelerator::create_program_stages`;
@@ -244,7 +245,7 @@ accumulation images are named allocations of the surface's accelerator target (`
   the primitive or patch (a control stage's `gl_in[]` is `gl_MaxPatchVertices` long). Structures per vertex or per control point (`out S s;` into a geometry
   stage, `out S ts[]` of a control stage) take a register per column of each member, unpacked. The geometry stage's `gl_Layer` and
   `gl_ViewportIndex` outputs become TGSI `LAYER` / `VIEWPORT_INDEX` outputs, and the fragment stage reads them as flat linked varyings. Refused and left to
-  the CPU: flat varyings with `GL_FIRST_VERTEX_CONVENTION`.
+  the CPU: flat varyings from a geometry or tessellation stage with `GL_LAST_VERTEX_CONVENTION` on a device that can only take the first vertex.
 - Varying packing: when a boundary's links take more registers than the device has, the links of scalars and vec2 share registers (four scalars or two vec2 to
   one, `IoLink::pack`, `spot_of`), written and read at their channels. Between the control and the evaluation stage the device has more room
   (`DeviceLimits::control_varyings`, 30 on a GL 4 virgl host). Structure varyings to the fragment shader take a register per column of each member.
@@ -283,10 +284,10 @@ accumulation images are named allocations of the surface's accelerator target (`
   the CPU renderer"; the first 70 match on virgl), and
   `tests/GlAccelTest.cpp` runs them on a TGSI interpreter (`tests/TgsiMachine.hpp`, shared with DxgkrnlTest, with per-vertex registers and EMIT; the test's
   device runs the tessellator of `Software/Tessellator.hpp`). `PiglitShaderTest --accel-survey` counts which piglit draws the hardware would take and why the others not (`SURVEY_REASON=text` lists
-  the tests): 1044 of 1223 tests draw only on the device (222 before the translator work, 709 before the geometry and tessellation stages, 755 before
+  the tests): 1052 of 1223 tests draw only on the device (222 before the translator work, 709 before the geometry and tessellation stages, 755 before
   barriers, uniform blocks and clip planes, 825 before shadow samplers and structures, 923 before derivatives, arrays per vertex and packing, 1002 before
-  samplers as values, TGSI arrays, lookups in every stage and the colour upload); most of the draws left are the variable-indexing stress tests of 31 vec3 /
-  vec4 per vertex, more than any of virgl's stages take, then `gl_PrimitiveID` in a fragment shader, point sizes and shifts past 23 bits.
+  samplers as values, TGSI arrays, lookups in every stage and the colour upload, 1052 after primitive-id divisors); most of the draws left are the
+  variable-indexing stress tests of 31 vec3 / vec4 per vertex, more than any of virgl's stages take, then point sizes and shifts past 23 bits.
 - Shadow samplers (`sampler1DShadow`, `sampler2DShadow`, `sampler2DRectShadow`; `texture`, `textureProj`, legacy `shadow1D` / `shadow2D` and their `Proj`
   forms): the depth texture goes to the device as a float texture with the depth in R (`IAccelerator::create_texture_float`, virgl's R32G32B32A32Float), read
   with nearest filtering, and the comparison is the shader's: three weights (reference below, equal to, above the depth) from the compare function, and with
@@ -452,7 +453,8 @@ The desktop's 3D Test can draw its cube through the kernel GL path (the command 
   The primitive queries `GL_PRIMITIVES_GENERATED` and `GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN` use the device's stream queries while the capture draw runs on
   the device; a primitive query without a capture draw stays on the CPU.
 - `gl_PrimitiveID` in a fragment shader with no geometry stage: the draw counts its primitives per instance (`FragmentPipeline::next_primitive`), a quad drawn as two
-  triangles counting once (`DesktopState::primitive_id_divisor`), a polygon as one, and a tessellated patch's primitives taking the patch's number.
+  triangles counting once (`DesktopState::primitive_id_divisor`, which the TGSI fragment shader applies by dividing `PRIM_ID`), a polygon as one, and a
+  tessellated patch's primitives taking the patch's number.
 - A `gl_PerVertex` redeclaration's array sizes (`float gl_ClipDistance[2];`) are what `.length()` says (`Global::declared_length`); the built-in keeps its slots.
 - Layered rendering: `glFramebufferTexture` of a 3D, 2D array or cube texture attaches every layer (`Attachment::layered`; a cube's faces are layers 0..5), and the
   geometry stage's `gl_Layer` (the first vertex's, `GL_LAYER_PROVOKING_VERTEX`) picks the layer each primitive draws to; past the last layer it is the last. Clears reach

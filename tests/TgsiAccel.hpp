@@ -74,6 +74,7 @@ struct TgsiAccel : IAccelerator {
   bool conditional_active = false, conditional_inverted = false, conditional_pass = true;
   const char* name() const override { return "tgsi reference"; }
   bool stages = true;   // (false: a device without geometry and tessellation stages)
+  bool provoke_last = true;   // (false: a device that can only take the first vertex for flat varyings)
   AccelLimits limits() const override {
     AccelLimits l{256, 16, 14, 16, true, true, stages, stages, true, true, 30, upload};
     l.image_colors = images;
@@ -88,7 +89,7 @@ struct TgsiAccel : IAccelerator {
     l.logic_ops = true;
     l.line_modes = true;
     l.point_size = true;
-    l.provoking_last = true;
+    l.provoking_last = provoke_last;
     l.polygon_modes = true;
     l.polygon_point = true;
     l.separate_fill_modes = true;

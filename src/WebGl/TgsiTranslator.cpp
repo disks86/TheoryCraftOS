@@ -1398,6 +1398,16 @@ bool Gen::global_val(uint64_t gi, Val* out) {
         if (!new_temp(&t)) return false;
         const Oper in = filled('I', static_cast<uint16_t>(prim_id_in), 1);
         inst("MOV", t, "x", &in);
+        const uint32_t divisor = sh_.stages.prim_id_divisor;
+        if (divisor == 0) {
+          Oper z;
+          if (!int_scalar_imm(0, &z)) return false;
+          inst("MOV", t, "x", &z);
+        } else if (divisor > 1) {
+          Oper d;
+          if (!int_scalar_imm(divisor, &d)) return false;
+          inst("UDIV", t, "x", &in, &d);
+        }
         *out = Val();
         out->rows = 1;
         out->c[0] = filled('T', t, 1);

@@ -155,6 +155,8 @@ struct TgsiStages {
   uint32_t alpha_func = 0x0207;   // GL_ALWAYS
   // The polygon stipple (compatibility): discard filled polygons where the 32 x 32 pattern has a zero bit.
   bool polygon_stipple = false;
+  // How many draw primitives make one GL primitive (DesktopState::primitive_id_divisor): 2 for quads drawn as two triangles, 0 for a polygon (one primitive).
+  uint32_t prim_id_divisor = 1;
   // Two-sided colour (compatibility): the fragment stage selects the back colour for back-facing triangles (gl_FrontFacing).
   ArrayView<const TgsiBackColor> back_colors;
   // The fragment shader's colour outputs by draw buffer (ProgramObj::outputs). Empty: its first colour output is draw buffer 0 and the others are not written.

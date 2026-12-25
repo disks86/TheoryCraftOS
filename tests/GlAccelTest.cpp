@@ -2618,6 +2618,30 @@ static void test_device_draw_states() {
     bind(gl, p, names, sizes, offs, 8, v, sizeof v);
     gl.draw_arrays(4, 0, 6, 1);
   });
+  compare("fragment primitive id divisors", [&](GlContext& gl, int) {
+    static const char* kVs = "#version 150\nin vec2 pos; void main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char* kFs = "#version 150\nout vec4 o; void main(){ o = vec4(float(gl_PrimitiveID) * 0.25, 0.5, 0.25, 1.0); }\n";
+    const uint32_t p = make_program(gl, kVs, kFs);
+    gl.use_program(p);
+    // four triangles: two quads, left and right (each two triangles is one primitive with divisor 2)
+    const float v[] = {-1, -1, 0, -1, 0, 1,  -1, -1, 0, 1, -1, 1,   0, -1, 1, -1, 1, 1,  0, -1, 1, 1, 0, 1};
+    static const char* names[] = {"pos", nullptr};
+    static const int sizes[] = {2};
+    static const uint32_t offs[] = {0};
+    bind(gl, p, names, sizes, offs, 8, v, sizeof v);
+    // three regions in one frame, each draw with another divisor: the program is translated again for each
+    gl.viewport(0, 0, 10, 32);
+    gl.desktop.primitive_id_divisor = 1;
+    gl.draw_arrays(4, 0, 3, 1);      // left third: id 0
+    gl.viewport(11, 0, 10, 32);
+    gl.desktop.primitive_id_divisor = 2;
+    gl.draw_arrays(4, 0, 12, 1);     // middle third: ids 0 and 1 (four triangles, two each)
+    gl.viewport(22, 0, 10, 32);
+    gl.desktop.primitive_id_divisor = 0;
+    gl.draw_arrays(4, 0, 3, 1);      // right third: polygon, id 0
+    gl.desktop.primitive_id_divisor = 1;
+    gl.viewport(0, 0, 32, 32);
+  });
   compare("wide lines", [&](GlContext& gl, int) {
     const uint32_t p = make_program(gl, kVsCol, kFsCol);
     gl.use_program(p);
@@ -2652,6 +2676,90 @@ static void test_device_draw_states() {
     gl.draw_arrays(4, 0, 6, 1);
     gl.bind_framebuffer(0x8D40, 0);
     gl.blit_framebuffer(0, 0, 32, 32, 0, 0, 32, 32, 0x4000, 0x2600);
+  });
+  CHECK(a.live == 0);
+}
+
+// Flat varyings on a device that can only take the first vertex (AccelLimits::provoking_last false): GL_FIRST_VERTEX_CONVENTION needs no rotation,
+// GL_LAST_VERTEX_CONVENTION rotates the draw's primitives, and a geometry stage's last-vertex flat varying is refused (it cannot be rotated).
+static void test_flat_first_without_provoking_select() {
+  TestAllocator a;
+  const auto compare = [&](const char* name, bool expect_refused, auto&& setup) {
+    uint8_t cpu[32 * 32 * 4] = {}, gpu[32 * 32 * 4] = {};
+    for (int device = 1; device >= 0; --device) {
+      TgsiAccel ref;
+      ref.provoke_last = false;
+      set_accelerator(device ? &ref : nullptr);
+      {
+        GlContext gl(a, true, 32, 32, noaa());
+        gl.desktop.active = true;
+        gl.clear_color(0, 0, 0, 1);
+        gl.clear(0x4000 | 0x100);
+        setup(gl, device);
+        uint8_t* dst = device ? gpu : cpu;
+        gl.read_pixels(0, 0, 32, 32, 0x1908, 0x1401, ByteView(dst, sizeof cpu));
+        if (device) {
+          const bool refused = gl.hardware_stats().gpu_draws == 0 || gl.hardware_stats().last_refusal;
+          if (refused != expect_refused)
+            printf("%s: device refused (%s)\n", name, gl.hardware_stats().last_refusal ? gl.hardware_stats().last_refusal : "-");
+          CHECK(refused == expect_refused);
+          if (expect_refused) CHECK(gl.hardware_stats().last_refusal && strstr(gl.hardware_stats().last_refusal, "last vertex convention"));
+          else CHECK(ref.refused == 0);
+        }
+        CHECK(gl.get_error() == 0);
+      }
+      set_accelerator(nullptr);
+    }
+    if (memcmp(cpu, gpu, sizeof cpu) != 0) {
+      printf("%s: CPU and device differ\n", name);
+      ++g_failed;
+    }
+  };
+  const auto bind = [&](GlContext& gl, uint32_t p) {
+    static const float v[] = {-1, -1, 1, 0, 0, 1,  1, -1, 0, 1, 0, 1,  0, 1, 0, 0, 1, 1};
+    static const char* names[] = {"pos", "col", nullptr};
+    static const int sizes[] = {2, 4};
+    static const uint32_t offs[] = {0, 8};
+    const uint32_t buf = gl.create_buffer();
+    gl.bind_buffer(0x8892, buf);
+    gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(v), sizeof v), 0, 0x88E4);
+    for (int i = 0; names[i]; ++i) {
+      const int32_t l = gl.get_attrib_location(p, StringView(names[i]));
+      if (l < 0) continue;
+      gl.enable_vertex_attrib(static_cast<uint32_t>(l), true);
+      gl.vertex_attrib_pointer(static_cast<uint32_t>(l), sizes[i], 0x1406, false, 24, offs[i], false);
+    }
+  };
+  static const char* kVsFlat = "#version 150\nin vec2 pos; in vec4 col; flat out vec4 c; void main(){ c = col; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+  static const char* kFsFlat = "#version 150\nflat in vec4 c; out vec4 o; void main(){ o = c; }\n";
+  compare("flat first on a first-only device", false, [&](GlContext& gl, int) {
+    const uint32_t p = make_program(gl, kVsFlat, kFsFlat);
+    gl.use_program(p);
+    bind(gl, p);
+    gl.desktop.first_vertex_convention = true;
+    gl.draw_arrays(4, 0, 3, 1);
+  });
+  compare("flat last on a first-only device", false, [&](GlContext& gl, int) {
+    const uint32_t p = make_program(gl, kVsFlat, kFsFlat);
+    gl.use_program(p);
+    bind(gl, p);
+    gl.draw_arrays(4, 0, 3, 1);
+  });
+  static const char* kGsVs = "#version 400 core\nin vec2 pos; in vec4 col; out vec4 v; void main(){ v = col; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+  static const char* kGs = "#version 400 core\nlayout(triangles) in; layout(triangle_strip, max_vertices = 3) out; in vec4 v[]; flat out vec4 g; void main(){ for (int i = 0; i < 3; ++i) { gl_Position = gl_in[i].gl_Position; g = v[i]; EmitVertex(); } }\n";
+  static const char* kGsFs = "#version 400 core\nflat in vec4 g; out vec4 o; void main(){ o = g; }\n";
+  compare("flat first geometry stage on a first-only device", false, [&](GlContext& gl, int) {
+    const uint32_t p = make_stage_program(gl, kGsVs, nullptr, nullptr, kGs, kGsFs);
+    gl.use_program(p);
+    bind(gl, p);
+    gl.desktop.first_vertex_convention = true;
+    gl.draw_arrays(4, 0, 3, 1);
+  });
+  compare("flat last geometry stage on a first-only device", true, [&](GlContext& gl, int) {
+    const uint32_t p = make_stage_program(gl, kGsVs, nullptr, nullptr, kGs, kGsFs);
+    gl.use_program(p);
+    bind(gl, p);
+    gl.draw_arrays(4, 0, 3, 1);
   });
   CHECK(a.live == 0);
 }
@@ -2995,6 +3103,7 @@ int main() {
   test_occlusion_queries();
   test_conditional_render();
   test_device_draw_states();
+  test_flat_first_without_provoking_select();
   test_device_new_states();
   test_buffer_textures_and_fragment_layer();
   if (g_failed) { printf("%d checks failed\n", g_failed); return 1; }
