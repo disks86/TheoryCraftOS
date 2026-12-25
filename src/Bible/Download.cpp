@@ -70,6 +70,15 @@ StringView url_file_name(StringView url) {
 
 bool assign_trimmed(String* out, StringView text) { return out->assign(text.trimmed()); }
 
+// Moves the reader to the document's root start tag. A real feed begins with an XML declaration and blank space, which come as text events.
+bool to_root(presentation::xml::Reader& reader) {
+  for (;;) {
+    const presentation::xml::Event event = reader.next();
+    if (event == presentation::xml::Event::Start) return true;
+    if (event == presentation::xml::Event::Eof) return false;
+  }
+}
+
 // Resolves e-Sword's root Elements: <Bibles>, <Commentaries>, ... .
 StringView root_name(ModuleKind kind) {
   switch (kind) {
@@ -147,7 +156,7 @@ bool parse_index(allocators::IAllocator& allocator, ModuleKind kind, StringView 
   const StringView expected = root_name(kind);
   if (expected.empty()) return false;
   presentation::xml::Reader reader(xml);
-  if (reader.next() != presentation::xml::Event::Start) return false;
+  if (!to_root(reader)) return false;
   const StringView root = reader.local();
   const bool right_root = kind == ModuleKind::Dictionary ? (root.equals("Dictionaries") || root.equals("Lexicons")) : root.equals(expected);
   if (!right_root) return false;
@@ -205,7 +214,7 @@ bool parse_index(allocators::IAllocator& allocator, ModuleKind kind, StringView 
 
 bool parse_file_list(allocators::IAllocator& allocator, StringView xml, List<ModuleFile>* out) {
   presentation::xml::Reader reader(xml);
-  if (reader.next() != presentation::xml::Event::Start || !reader.is("Files")) return false;
+  if (!to_root(reader) || !reader.is("Files")) return false;
   const uint32_t root_depth = reader.depth();
   String value(allocator), size_text(allocator);
   while (reader.next_child(root_depth)) {

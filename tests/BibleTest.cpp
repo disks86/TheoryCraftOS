@@ -627,6 +627,7 @@ void test_downloads(TestAllocator& a) {
         !is_readable_module("a.bbl") && !is_readable_module("a.exe") && !is_readable_module("noext"));
 
   const std::string bibles_feed =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n"
       "<Bibles>"
       "<Description><Title>Zed Bible</Title><Caption>ZED</Caption><Language>English</Language><Link>https://www.e-sword.net/files/bibles/zed.bblx</Link><Premium>False</Premium><Size>1234</Size></Description>"
       "<Description><Title>Locked One</Title><Link>https://estudysource.com/product</Link><Premium>True</Premium><Files>/files/locked/locked.xml</Files><Size>999</Size></Description>"
@@ -644,6 +645,7 @@ void test_downloads(TestAllocator& a) {
     CHECK(!parse_index(a, ModuleKind::Commentary, sv(bibles_feed), &wrong) && !parse_index(a, ModuleKind::Bible, "", &wrong));
   }
   const std::string esv_xml =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n"
       "<Files>"
       "<Description><Title>ESV</Title><File>https://www.e-sword.net/files/bibles/esv.bblx</File><Size>5,011,456</Size></Description>"
       "<Description><File>https://www.e-sword.net/files/bibles/esv+.refx</File><Size>1</Size></Description>"
@@ -684,7 +686,7 @@ void test_downloads(TestAllocator& a) {
       "<Commentaries><Description><Title>Barnes</Title><Link>https://www.e-sword.net/files/commentaries/barnes.cmtx</Link><Premium>False</Premium><Size>21025792</Size></Description></Commentaries>";
   for (uint32_t i = 0; i < 6; ++i) {
     const StringView url = repository_feeds()[i].url;
-    std::string body = std::string("<") + roots[i] + "></" + roots[i] + ">";
+    std::string body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n" + std::string("<") + roots[i] + "></" + roots[i] + ">";
     if (i == 0) body = bibles_feed;
     if (i == 1) body = commentaries_feed;
     net.pages.push_back({str(url), body});
