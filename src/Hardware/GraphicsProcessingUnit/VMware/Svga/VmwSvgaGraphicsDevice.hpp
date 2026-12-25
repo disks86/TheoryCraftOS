@@ -28,8 +28,10 @@
 //   - present() goes by the display's back end: BLIT_SURFACE_TO_SCREEN with screen objects, and with screen targets a read-back into the display's
 //     picture, which the display then presents. (The legacy display unit has no 3D, Svga.md 7.3, so PRESENT is not needed.)
 //
-// DeviceInfo says what is done: lines and points, the blend state with its constant colour, the address modes and border colours. Everything else
-// (instancing, multiple targets, multisampling, queries, compute, the DX shader models) is left out, and the calls of it are refused. A DX context
+// DeviceInfo says what is done: lines and points, the blend state with its constant colour, the address modes and border colours, multiple colour
+// targets (up to eight, SVGA3D_RT_COLOR0 .. COLOR7) and colour-target gaps (null targets keep their positions, clear every bound colour target,
+// and a depth-only pass has no colour target). Everything else (instancing, multisampling, queries, compute, the DX shader models) is left out,
+// and the calls of it are refused. A DX context
 // would need a TGSI-to-VGPU10 translator that the unit does not have (open gap; the DX state commands themselves are in VmwSvgaDxState).
 //
 // Suspend (Svga.md 15): evict() reads every surface back into guest memory and destroys the device's objects and the context; restore() defines
