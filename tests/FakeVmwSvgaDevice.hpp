@@ -250,12 +250,38 @@ class FakeVmwSvgaDevice final : public hardware::driver::IRegisterSpace {
     std::map<uint32_t, uint32_t> active_queries;   // pre-DX: type -> 1
     std::map<uint32_t, std::vector<uint32_t>> constants;   // (type << 16 | ctype << 12 | reg) -> four words
     std::map<uint32_t, uint32_t> selected;          // shader type -> shid
+    // Pre-DX render state (11.2).
+    std::map<uint32_t, uint32_t> render_states;     // SVGA3dRenderStateName -> value
+    std::map<uint64_t, uint32_t> texture_states;    // stage << 32 | name -> value
+    std::map<uint32_t, std::vector<uint32_t>> render_targets;   // SVGA3D_RT_* -> {sid, face, mip}
+    std::vector<uint32_t> viewport, scissor, zrange;
+    struct Draw {
+      std::vector<std::vector<uint32_t>> decls, ranges;
+      std::map<uint32_t, uint32_t> states;
+      std::map<uint64_t, uint32_t> textures;
+      std::map<uint32_t, uint32_t> selected;
+      std::map<uint32_t, std::vector<uint32_t>> constants;
+      std::map<uint32_t, std::vector<uint32_t>> targets;
+    };
+    std::vector<Draw> draws;
+    std::vector<std::vector<uint32_t>> clears;      // {flags, color, depth, stencil, rects...}
   };
   std::map<uint32_t, Context3d> legacy_contexts, gb_contexts, dx_contexts;
   struct Shader3d {
     uint32_t type = 0, size = 0, mob = 0xFFFFFFFFu, offset = 0, cid = 0;
     std::vector<uint32_t> tokens;   // host-backed: the bytecode; GB / DX: read from the MOB at bind
   };
+  struct Present {
+    uint32_t sid = 0;
+    std::vector<uint32_t> rects;
+    std::vector<uint32_t> pixels;   // the first rectangle's pixels, as the surface held them
+  };
+  std::vector<Present> presents;   // PRESENT
+  // A 32-bit pixel of level 0 of a surface as the device holds it (0xDEADBEEF: none).
+  uint32_t pixel_at(uint32_t sid, uint32_t x, uint32_t y) {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    return surface_pixel(sid, x, y);
+  }
   std::map<uint32_t, Shader3d> gb_shaders;                       // shid
   std::map<uint64_t, Shader3d> host_shaders;                     // cid << 32 | type << 16 | shid
   std::map<uint64_t, Shader3d> dx_shaders;                       // cid << 32 | shid
@@ -1269,6 +1295,203 @@ class FakeVmwSvgaDevice final : public hardware::driver::IRegisterSpace {
     if (out.back() != 0x0000FFFFu) return object_error("BIND_GB_SHADER: no END token"), false;
     return true;
   }
+  // ---- pre-DX rendering (11.2): the image a render command reads or writes ----
+  struct SurfaceImage {
+    uint8_t* bytes = nullptr;
+    uint32_t width = 0, height = 0, bpp = 0, format = 0;
+  };
+  // Level 0 of face 0 of a surface (GB: its device copy, which starts with that level; host: its image), or none.
+  SurfaceImage surface_image(uint32_t sid) {
+    SurfaceImage out;
+    auto g = gb_surfaces.find(sid);
+    if (g != gb_surfaces.end()) {
+      if (g->second.format >= def::kFormatCount || g->second.host.empty()) return out;
+      out.bpp = def::kFormats[g->second.format].bytes_per_block;
+      out.width = g->second.width, out.height = g->second.height, out.format = g->second.format;
+      if (uint64_t{out.width} * out.height * out.bpp > g->second.host.size()) return SurfaceImage{};
+      out.bytes = g->second.host.data();
+      return out;
+    }
+    auto h = host_surfaces.find(sid);
+    if (h == host_surfaces.end() || h->second.format >= def::kFormatCount || h->second.sizes.empty()) return out;
+    out.bpp = def::kFormats[h->second.format].bytes_per_block;
+    out.width = h->second.sizes[0][0], out.height = h->second.sizes[0][1], out.format = h->second.format;
+    std::vector<uint8_t>& image = h->second.images[0];
+    image.resize(uint64_t{out.width} * out.height * out.bpp);
+    out.bytes = image.data();
+    return out;
+  }
+  bool surface_exists(uint32_t sid) const { return gb_surfaces.count(sid) != 0 || host_surfaces.count(sid) != 0; }
+  // Reads a 32-bit pixel of level 0 (tests).
+  uint32_t surface_pixel(uint32_t sid, uint32_t x, uint32_t y) {
+    const SurfaceImage s = surface_image(sid);
+    if (s.bytes == nullptr || s.bpp != 4 || x >= s.width || y >= s.height) return 0xDEADBEEFu;
+    uint32_t v;
+    memcpy(&v, s.bytes + (uint64_t{y} * s.width + x) * 4, 4);
+    return v;
+  }
+  Context3d* render_context(uint32_t cid, const char* what) {
+    if (legacy_contexts.count(cid)) return &legacy_contexts[cid];
+    if (gb_contexts.count(cid)) {
+      Context3d& c = gb_contexts[cid];
+      if (c.mob == 0xFFFFFFFFu) return object_error(std::string(what) + ": guest-backed context not bound"), nullptr;
+      return &c;
+    }
+    return object_error(std::string(what) + ": context not defined"), nullptr;
+  }
+  bool apply_render_locked(uint32_t id, const std::vector<uint32_t>& w) {
+    auto arg = [&](size_t i) -> uint32_t { return i < w.size() ? w[i] : 0; };
+    const size_t b = 2;
+    const uint32_t kInvalid = 0xFFFFFFFFu;
+    const size_t body = w.size() - b;
+    switch (id) {
+      case cmd::k3dSetrenderstate: {
+        Context3d* c = render_context(arg(b), "SETRENDERSTATE");
+        if (c == nullptr) return true;
+        if (body < 3 || (body - 1) % 2 != 0) return object_error("SETRENDERSTATE: size"), true;
+        for (size_t i = b + 1; i + 1 < w.size(); i += 2) {
+          if (w[i] < def::kRsMin || w[i] >= def::kRsMax) return object_error("SETRENDERSTATE: unknown state"), true;
+          c->render_states[w[i]] = w[i + 1];
+        }
+        return true;
+      }
+      case cmd::k3dSettexturestate: {
+        Context3d* c = render_context(arg(b), "SETTEXTURESTATE");
+        if (c == nullptr) return true;
+        if (body < 4 || (body - 1) % 3 != 0) return object_error("SETTEXTURESTATE: size"), true;
+        for (size_t i = b + 1; i + 2 < w.size(); i += 3) {
+          if (w[i + 1] < def::kTsMin || w[i + 1] >= def::kTsMax) return object_error("SETTEXTURESTATE: unknown state"), true;
+          if (w[i + 1] == def::kTsBindTexture && w[i + 2] != kInvalid && !surface_exists(w[i + 2])) return object_error("SETTEXTURESTATE: no such surface"), true;
+          c->texture_states[uint64_t{w[i]} << 32 | w[i + 1]] = w[i + 2];
+        }
+        return true;
+      }
+      case cmd::k3dSetrendertarget: {
+        Context3d* c = render_context(arg(b), "SETRENDERTARGET");
+        if (c == nullptr) return true;
+        if (body != 5 || arg(b + 1) >= def::kRtMax) return object_error("SETRENDERTARGET: body"), true;
+        if (arg(b + 2) != kInvalid && !surface_exists(arg(b + 2))) return object_error("SETRENDERTARGET: no such surface"), true;
+        c->render_targets[arg(b + 1)] = {arg(b + 2), arg(b + 3), arg(b + 4)};
+        return true;
+      }
+      case cmd::k3dSetviewport:
+      case cmd::k3dSetscissorrect:
+      case cmd::k3dSetzrange: {
+        Context3d* c = render_context(arg(b), "SET viewport/scissor/zrange");
+        if (c == nullptr) return true;
+        const size_t want = id == cmd::k3dSetzrange ? 3 : 5;
+        if (body != want) return object_error("SET viewport/scissor/zrange: body"), true;
+        std::vector<uint32_t> v(w.begin() + b + 1, w.end());
+        (id == cmd::k3dSetviewport ? c->viewport : id == cmd::k3dSetscissorrect ? c->scissor : c->zrange) = v;
+        return true;
+      }
+      case cmd::k3dClear: {
+        Context3d* c = render_context(arg(b), "CLEAR");
+        if (c == nullptr) return true;
+        const uint32_t flags = arg(b + 1), color = arg(b + 2);
+        if (body < 5 || (body - 5) % 4 != 0 || body == 5) return object_error("CLEAR: no rectangles"), true;
+        if (flags == 0 || (flags & ~7u) != 0) return object_error("CLEAR: flags"), true;
+        auto target = [&](uint32_t type) -> uint32_t {
+          auto it = c->render_targets.find(type);
+          return it == c->render_targets.end() ? kInvalid : it->second[0];
+        };
+        if ((flags & def::kClearColor) && target(def::kRtColor0) == kInvalid) return object_error("CLEAR: colour without a colour target"), true;
+        if ((flags & def::kClearDepth) && target(def::kRtDepth) == kInvalid) return object_error("CLEAR: depth without a depth target"), true;
+        if ((flags & def::kClearStencil) && target(def::kRtStencil) == kInvalid) return object_error("CLEAR: stencil without a stencil target"), true;
+        c->clears.emplace_back(w.begin() + b + 1, w.end());
+        if (flags & def::kClearColor) {
+          const SurfaceImage s = surface_image(target(def::kRtColor0));
+          if (s.bytes == nullptr || s.bpp != 4) return object_error("CLEAR: colour target not a 32-bit image"), true;
+          for (size_t r = b + 5; r + 3 < w.size(); r += 4) {
+            const uint32_t x = w[r], y = w[r + 1], rw = w[r + 2], rh = w[r + 3];
+            if (uint64_t{x} + rw > s.width || uint64_t{y} + rh > s.height) return object_error("CLEAR: rectangle outside the target"), true;
+            for (uint32_t j = 0; j < rh; ++j)
+              for (uint32_t i = 0; i < rw; ++i) memcpy(s.bytes + ((uint64_t{y} + j) * s.width + x + i) * 4, &color, 4);
+          }
+        }
+        return true;
+      }
+      case cmd::k3dDrawPrimitives: {
+        Context3d* c = render_context(arg(b), "DRAW_PRIMITIVES");
+        if (c == nullptr) return true;
+        const uint32_t decls = arg(b + 1), ranges = arg(b + 2);
+        if (decls == 0 || decls > reg::kMaxVertexArrays || ranges == 0 || ranges > reg::kMaxDrawPrimitiveRanges) return object_error("DRAW_PRIMITIVES: counts"), true;
+        const size_t need = 3 + 9 * size_t{decls} + 7 * size_t{ranges};
+        if (body != need && body != need + decls) return object_error("DRAW_PRIMITIVES: size"), true;
+        if (c->render_targets.empty()) return object_error("DRAW_PRIMITIVES: no render target"), true;
+        Context3d::Draw d;
+        for (uint32_t k = 0; k < decls; ++k) {
+          std::vector<uint32_t> decl(w.begin() + b + 3 + 9 * k, w.begin() + b + 12 + 9 * k);
+          if (decl[0] >= def::kDecltypeMax || decl[2] >= def::kDeclusageMax) return object_error("DRAW_PRIMITIVES: declaration identity"), true;
+          if (!surface_exists(decl[4])) return object_error("DRAW_PRIMITIVES: vertex array surface"), true;
+          d.decls.push_back(decl);
+        }
+        for (uint32_t k = 0; k < ranges; ++k) {
+          const size_t o = b + 3 + 9 * size_t{decls} + 7 * k;
+          std::vector<uint32_t> range(w.begin() + o, w.begin() + o + 7);
+          if (range[0] == 0 || range[0] > def::kPrimitivePredxMax || range[1] == 0) return object_error("DRAW_PRIMITIVES: range type or count"), true;
+          if (range[2] != kInvalid) {
+            if (!surface_exists(range[2])) return object_error("DRAW_PRIMITIVES: index surface"), true;
+            if ((range[5] != 2 && range[5] != 4) || range[4] != range[5]) return object_error("DRAW_PRIMITIVES: index width and stride"), true;
+          }
+          d.ranges.push_back(range);
+        }
+        if (!c->selected.count(def::kShadertypeVs) || !c->selected.count(def::kShadertypePs)) return object_error("DRAW_PRIMITIVES: no shaders selected"), true;
+        d.states = c->render_states;
+        d.textures = c->texture_states;
+        d.selected = c->selected;
+        d.constants = c->constants;
+        d.targets = c->render_targets;
+        c->draws.push_back(std::move(d));
+        return true;
+      }
+      case cmd::k3dPresent: {
+        const uint32_t sid = arg(b);
+        if (!surface_exists(sid)) return object_error("PRESENT: no such surface"), true;
+        if (body < 7 || (body - 1) % 6 != 0) return object_error("PRESENT: rectangles"), true;
+        Present p;
+        p.sid = sid;
+        p.rects.assign(w.begin() + b + 1, w.end());
+        const SurfaceImage s = surface_image(sid);
+        const uint32_t x = p.rects[0], y = p.rects[1], rw = p.rects[2], rh = p.rects[3], sx = p.rects[4], sy = p.rects[5];
+        if (s.bytes == nullptr || s.bpp != 4 || uint64_t{sx} + rw > s.width || uint64_t{sy} + rh > s.height) return object_error("PRESENT: source outside"), true;
+        (void)x, (void)y;
+        for (uint32_t j = 0; j < rh; ++j)
+          for (uint32_t i = 0; i < rw; ++i) {
+            uint32_t v;
+            memcpy(&v, s.bytes + ((uint64_t{sy} + j) * s.width + sx + i) * 4, 4);
+            p.pixels.push_back(v);
+          }
+        presents.push_back(std::move(p));
+        return true;
+      }
+      case cmd::k3dBlitSurfaceToScreen: {
+        // {srcImage {sid, face, mip}, srcRect, destScreenId, destRect} + clips: the source's pixels to the screen's image.
+        const uint32_t sid = arg(b), mip = arg(b + 2), screen = arg(b + 7);
+        const int32_t sl = int32_t(arg(b + 3)), st = int32_t(arg(b + 4)), sr = int32_t(arg(b + 5)), sb = int32_t(arg(b + 6));
+        const int32_t dl = int32_t(arg(b + 8)), dt = int32_t(arg(b + 9)), dr = int32_t(arg(b + 10)), db = int32_t(arg(b + 11));
+        if (mip != 0) return object_error("BLIT_SURFACE_TO_SCREEN: source not mip 0"), true;
+        auto it = screens.find(screen);
+        if (it == screens.end()) return object_error("BLIT_SURFACE_TO_SCREEN: screen not defined"), true;
+        const SurfaceImage s = surface_image(sid);
+        if (s.bytes == nullptr || s.bpp != 4) return object_error("BLIT_SURFACE_TO_SCREEN: no 32-bit surface"), true;
+        if (sl < 0 || st < 0 || sr > int32_t(s.width) || sb > int32_t(s.height) || sr - sl != dr - dl || sb - st != db - dt)
+          return object_error("BLIT_SURFACE_TO_SCREEN: rectangles"), true;
+        Screen& scr = it->second;
+        if (dl < 0 || dt < 0 || dr > int32_t(scr.width) || db > int32_t(scr.height)) return object_error("BLIT_SURFACE_TO_SCREEN: outside the screen"), true;
+        scr.image.resize(uint64_t{scr.width} * scr.height);
+        for (int32_t j = 0; j < sb - st; ++j)
+          for (int32_t i = 0; i < sr - sl; ++i) {
+            uint32_t v;
+            memcpy(&v, s.bytes + ((uint64_t(st + j)) * s.width + uint64_t(sl + i)) * 4, 4);
+            scr.image[uint64_t(dt + j) * scr.width + uint64_t(dl + i)] = v & 0x00FFFFFFu;
+          }
+        ++blits;
+        return true;
+      }
+      default: return false;
+    }
+  }
   bool apply_3d_locked(uint32_t id, const std::vector<uint32_t>& w) {
     auto arg = [&](size_t i) -> uint32_t { return i < w.size() ? w[i] : 0; };
     const size_t b = 2;
@@ -1712,6 +1935,7 @@ class FakeVmwSvgaDevice final : public hardware::driver::IRegisterSpace {
       }
       default:
         if (apply_target_locked(id, w)) return;
+        if (apply_render_locked(id, w)) return;
         if (apply_3d_locked(id, w)) return;
         apply_surface_locked(id, w);
         return;

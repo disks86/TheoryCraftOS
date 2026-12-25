@@ -28,6 +28,8 @@ source: VmwSvgaScreenTargets.cpp
 source: VmwSvgaCursor.cpp
 source: VmwSvgaDisplay.cpp
 source: VmwSvgaOverlay.cpp
+source: VmwSvgaRender.cpp
+source: VmwSvgaGraphicsDevice.cpp
 source: VmwSvgaBackdoor.cpp
 source: VmwSvgaBackdoorHost.cpp
 source: VmwSvgaDevice.cpp
@@ -56,3 +58,4 @@ test: VmwSvgaDevicePumpTest tests/VmwSvgaDeviceTest.cpp tests/KernelStubs.cpp sr
 test: VmwSvgaRegistrationTest tests/VmwSvgaRegistrationTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
 test: VmwSvgaOverlayTest tests/VmwSvgaOverlayTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
 test: VmwSvgaBackdoorTest tests/VmwSvgaBackdoorTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread
+test: VmwSvgaGraphicsTest tests/VmwSvgaGraphicsTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/Bus/Pci/PciMsix.cpp src/Hardware/IoPort.cpp src/Hardware/x86_64/port.S src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -pthread

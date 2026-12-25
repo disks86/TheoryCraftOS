@@ -266,8 +266,45 @@ bool VmwSvgaDevice::bring_up(bool again) {
   return true;
 }
 
+#if defined(VMW_SVGA_GRAPHICS_DEVICE)
+VmwSvgaGraphicsParts VmwSvgaDevice::graphics_parts() {
+  VmwSvgaGraphicsParts parts;
+  parts.sink = this;
+  parts.fences = fences_.has_value() ? &fences_.value() : nullptr;
+  parts.contexts = contexts();
+  parts.shaders = shaders();
+  parts.gb_surfaces = gb_surfaces();
+  parts.host_surfaces = host_surfaces();
+  parts.gmrs = gmrs();
+  parts.display = display_.has_value() ? &display_.value() : nullptr;
+  parts.screen_objects = screen_objects_.has_value() ? &screen_objects_.value() : nullptr;
+  return parts;
+}
+
+VmwSvgaGraphicsDevice* VmwSvgaDevice::graphics_device() {
+  if (graphics_.has_value()) {
+    VmwSvgaGraphicsDevice& g = graphics_.value();
+    // A started device stays the device (also while suspended: its objects come back at resume; also when lost, until its user let go of every
+    // object it holds - then a restarted device gets a new one).
+    if (g.started() && (!g.lost() || g.handles() != 0 || state_ != State::Running)) return &g;
+  }
+  if (state_ != State::Running || !three_d_ok_) return nullptr;
+  graphics_.reset();
+  graphics_.emplace(*config_.allocator);
+  if (graphics_.value().start(graphics_parts()) != GraphicsStatus::Ok) [[unlikely]] {
+    graphics_.reset();
+    return nullptr;
+  }
+  return &graphics_.value();
+}
+#endif
+
 bool VmwSvgaDevice::take_down(bool keep_layout) {
   bool clean = true;
+  // The graphics device's objects go first (suspend evicted them already).
+#if defined(VMW_SVGA_GRAPHICS_DEVICE)
+  if (!keep_layout && graphics_.has_value()) graphics_.value().shutdown();
+#endif
   if (overlay_ok_) clean &= overlay_.value().stop_all();   // (streams stopped while commands still run; resume does not bring them back)
   overlay_ok_ = false;
   if (enabled_) hide_device(registers_);   // 7.2 step 1
@@ -340,13 +377,23 @@ void VmwSvgaDevice::stop() {
 
 bool VmwSvgaDevice::suspend() {
   if (state_ != State::Running) [[unlikely]] return fail(DeviceStep::NotSuspended);
+  // 15 step 1: the graphics device's surfaces, shaders and context read back into guest memory and destroyed.
+#if defined(VMW_SVGA_GRAPHICS_DEVICE)
+  VmwSvgaGraphicsDevice* graphics = graphics_.has_value() && graphics_.value().usable() ? &graphics_.value() : nullptr;
+  if (graphics != nullptr && graphics->evict() != GraphicsStatus::Ok) [[unlikely]] return fail(DeviceStep::Refused);
+#endif
   // Linux refuses to hibernate while objects it cannot evict are alive (15 step 1): here every surface but the display's.
   const uint32_t display_surfaces = screen_targets_.has_value() ? screen_targets_.value().defined_count() : 0;
   const bool other_gb = gb_surfaces_ok_ && gb_surfaces_.value().live() > display_surfaces;
   const bool other_host = host_surfaces_ok_ && host_surfaces_.value().live() != 0;
   // 3D objects too: a context's state, a shader or a query would have to be read back and defined again, which nothing above the unit asks for.
   const bool other_3d = three_d_ok_ && (contexts_.value().count() != 0 || shaders_.value().live() != 0 || queries_.value().live() != 0);
-  if (other_gb || other_host || other_3d) [[unlikely]] return fail(DeviceStep::Refused);
+  if (other_gb || other_host || other_3d) [[unlikely]] {
+#if defined(VMW_SVGA_GRAPHICS_DEVICE)
+    if (graphics != nullptr) (void)graphics->restore(graphics_parts());   // (the device runs on: the evicted objects come back)
+#endif
+    return fail(DeviceStep::Refused);
+  }
   const bool clean = take_down(true);
   state_ = State::Suspended;
   failed_ = DeviceStep::None;
@@ -358,8 +405,18 @@ bool VmwSvgaDevice::resume() {
   if (state_ != State::Suspended) [[unlikely]] return fail(DeviceStep::NotSuspended);
   if (!bring_up(true)) [[unlikely]] {
     state_ = State::Stopped;   // (everything was undone; the host stops and drops the instance)
+#if defined(VMW_SVGA_GRAPHICS_DEVICE)
+    if (graphics_.has_value()) graphics_.value().shutdown();
+#endif
     return false;
   }
+  // 15: the graphics device's objects defined again and their contents written back. A device that cannot (3D gone, a refused define) loses
+  // them: the graphics device fails every call from then on, and the display runs on.
+#if defined(VMW_SVGA_GRAPHICS_DEVICE)
+  if (graphics_.has_value() && graphics_.value().evicted()) {
+    if (!three_d_ok_ || graphics_.value().restore(graphics_parts()) != GraphicsStatus::Ok) [[unlikely]] graphics_.value().shutdown();
+  }
+#endif
   return true;
 }
 

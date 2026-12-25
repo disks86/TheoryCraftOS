@@ -161,6 +161,10 @@ class VmwSvgaInstance final : public driver::IDriverInstance {
 
   IGraphicsProcessingUnit* display() override { return device_.has_value() ? device_.value().display() : nullptr; }
   IGpuProbe* probe() override { return device_.has_value() ? &probe_ : nullptr; }
+#if defined(VMW_SVGA_GRAPHICS_DEVICE)
+  // The 3D engine (DriverArchitecture.md 4.3): null without a pre-DX 3D context to render with. (Not on AArch64: VmwSvgaGraphicsDevice.hpp.)
+  graphics::IGraphicsDevice* graphics_device() override { return device_.has_value() ? device_.value().graphics_device() : nullptr; }
+#endif
 
   VmwSvgaDevice* device() { return device_.has_value() ? &device_.value() : nullptr; }
   Personality personality() const { return bars_.personality; }

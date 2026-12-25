@@ -52,6 +52,7 @@
 #include "Hardware/GraphicsProcessingUnit/VMware/Svga/VmwSvgaFences.hpp"
 #include "Hardware/GraphicsProcessingUnit/VMware/Svga/VmwSvgaFifo.hpp"
 #include "Hardware/GraphicsProcessingUnit/VMware/Svga/VmwSvgaGmr.hpp"
+#include "Hardware/GraphicsProcessingUnit/VMware/Svga/VmwSvgaGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/VMware/Svga/VmwSvgaIdentify.hpp"
 #include "Hardware/GraphicsProcessingUnit/VMware/Svga/VmwSvgaIrq.hpp"
 #include "Hardware/GraphicsProcessingUnit/VMware/Svga/VmwSvgaLegacyDisplay.hpp"
@@ -162,6 +163,11 @@ class VmwSvgaDevice final : public IVmwSvgaIrqListener, public IVmwSvgaCbDropHoo
   VmwSvgaContexts* contexts() { return three_d_ok_ ? &contexts_.value() : nullptr; }
   VmwSvgaShaders* shaders() { return three_d_ok_ ? &shaders_.value() : nullptr; }
   VmwSvgaQueries* queries() { return three_d_ok_ ? &queries_.value() : nullptr; }
+  // The 3D engine as a graphics device (DriverArchitecture.md 4.3): made and started on the first call while running with 3D; null when the device
+  // has no pre-DX context to render with. It survives suspend and resume (its objects are evicted and restored) and is lost at stop().
+#if defined(VMW_SVGA_GRAPHICS_DEVICE)
+  VmwSvgaGraphicsDevice* graphics_device();
+#endif
 
   // IVmwSvgaIrqListener: the thread half.
   void on_irq_flags(uint32_t flags) override;
@@ -182,6 +188,9 @@ class VmwSvgaDevice final : public IVmwSvgaIrqListener, public IVmwSvgaCbDropHoo
   void set_sink(IVmwSvgaCommandSink* sink) { __atomic_store_n(&sink_, sink, __ATOMIC_RELEASE); }
   [[nodiscard]] bool start_display(bool again);
   [[nodiscard]] bool fail(DeviceStep step);
+#if defined(VMW_SVGA_GRAPHICS_DEVICE)
+  VmwSvgaGraphicsParts graphics_parts();
+#endif
 
   VmwSvgaDeviceConfig config_;
   VmwSvgaRegisterFile registers_;
@@ -209,6 +218,9 @@ class VmwSvgaDevice final : public IVmwSvgaIrqListener, public IVmwSvgaCbDropHoo
   Optional<VmwSvgaDisplay> display_;
   Optional<VmwSvgaCursor> cursor_;
   Optional<VmwSvgaOverlay> overlay_;
+#if defined(VMW_SVGA_GRAPHICS_DEVICE)
+  Optional<VmwSvgaGraphicsDevice> graphics_;
+#endif
   IVmwSvgaCommandSink* sink_ = nullptr;   // (atomic: parts send from other threads)
   bool sink_cbs_ = false;
   uint32_t traces_ = 0;
