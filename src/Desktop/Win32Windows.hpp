@@ -108,7 +108,7 @@ class Win32Windows {
  public:
   static constexpr uint32_t kHoldPumps = 30;
 
-  explicit Win32Windows(allocators::IAllocator& allocator) : allocator_(allocator), hosts_(allocator), changed_(allocator), repainted_(allocator), order_(allocator), pointer_pixels_(allocator), touches_(allocator), drop_items_(allocator), drag_items_(allocator), drag_label_(allocator) {}
+  explicit Win32Windows(allocators::IAllocator& allocator) : allocator_(allocator), hosts_(allocator), changed_(allocator), repainted_(allocator), order_(allocator), pointer_pixels_(allocator), touches_(allocator), drag_items_(allocator), drag_label_(allocator), drop_items_(allocator) {}
   ~Win32Windows();
   // Null: none (the frames are taken down).
   void set_session(IWindowsSession* session, gui::WindowManager* manager);

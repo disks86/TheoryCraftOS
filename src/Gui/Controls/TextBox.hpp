@@ -57,7 +57,7 @@ class TextBox : public Control {
   void paint(Painter& painter) override;
   void on_mouse_down(const MouseArgs& args) override;
   void on_mouse_move(const MouseArgs& args) override;
-  void on_mouse_up(const MouseArgs& args) override { dragging_ = false; }
+  void on_mouse_up(const MouseArgs&) override { dragging_ = false; }
   void prepare_context_menu(int32_t x, int32_t y) override;
   bool on_key(const KeyArgs& args) override;
   void describe(ControlDescription* out) const override;

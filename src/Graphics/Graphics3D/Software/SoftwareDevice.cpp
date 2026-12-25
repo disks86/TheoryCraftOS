@@ -331,6 +331,12 @@ class SoftwareImage final : public IImage {
     return s.copy_from(stencil);
   }
   // A whole subresource of another image of this device: a depth image's planes, or a multisampled colour image's samples (and of any image of one sample, its texels).
+  // (two colour images of one sample in the same format: the software device stores every format the same way)
+  bool copies_from(const IImage& source) const override {
+    const SoftwareImage& s = static_cast<const SoftwareImage&>(source);   // (the caller's images are all of one device)
+    return &s != this && desc_.format == s.desc_.format && desc_.samples == 1 && s.desc_.samples == 1 && desc_.format != Format::D32Float && !desc_.stencil &&
+           desc_.kind != TextureKind::Texture3D && s.desc_.kind != TextureKind::Texture3D;
+  }
   bool copy_subresource(IImage& from, uint32_t level, uint32_t layer, uint32_t source_level, uint32_t source_layer, uint32_t planes) override {
     SoftwareImage& source = static_cast<SoftwareImage&>(from);   // (the kernel copies between images of one device)
     if (&source == this && level == source_level && layer == source_layer) return true;
@@ -1404,13 +1410,6 @@ struct DrawState {
     if (counters) counters->statistics[static_cast<uint32_t>(statistic)] += n;
   }
 };
-
-float read_float(ConstByteView bytes, uint64_t offset) {
-  float v = 0;
-  const uint8_t* src = bytes.try_at(offset);
-  if (src && offset + 4 <= bytes.size()) __builtin_memcpy(&v, src, 4);
-  return v;
-}
 
 bool stencil_compare(CompareOp op, uint32_t reference, uint32_t stored) {
   switch (op) {
@@ -3337,6 +3336,36 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
       case RecordedCommand::Type::EndRenderPass:
         in_pass = false;
         break;
+      case RecordedCommand::Type::CopyImage: {
+        // A rectangle of a level's layer into another's, texel for texel (the images of one format, one sample).
+        SoftwareImage* to = static_cast<SoftwareImage*>(cmd.image);
+        const SoftwareImage* from = static_cast<const SoftwareImage*>(cmd.image2);
+        if (in_pass || !to || !from || !to->copies_from(*from)) return false;
+        const uint32_t level = cmd.unit & 0xFFFF, source_level = cmd.unit >> 16;
+        const uint32_t layer = static_cast<uint32_t>(cmd.offset), source_layer = static_cast<uint32_t>(cmd.offset >> 32);
+        if (level >= to->mip_levels() || source_level >= from->mip_levels() || !to->has(level, layer) || !from->has(source_level, source_layer)) return false;
+        const Rect2D r = cmd.scissor;
+        const Extent2D te = to->level_extent(level), se = from->level_extent(source_level);
+        if (r.x < 0 || r.y < 0 || r.width == 0 || r.height == 0 || static_cast<uint32_t>(r.x) > se.width || r.width > se.width - static_cast<uint32_t>(r.x) ||
+            static_cast<uint32_t>(r.y) > se.height || r.height > se.height - static_cast<uint32_t>(r.y) || cmd.count > te.width || r.width > te.width - cmd.count ||
+            cmd.first > te.height || r.height > te.height - cmd.first)
+          return false;
+        const Surface out = to->surface(level, layer), in = from->surface(source_level, source_layer);
+        for (uint32_t row = 0; row < r.height; ++row) {
+          const uint64_t src = uint64_t{static_cast<uint32_t>(r.y) + row} * in.width + static_cast<uint32_t>(r.x);
+          const uint64_t dst = uint64_t{cmd.first + row} * out.width + cmd.count;
+          if (!out.floats.empty()) {
+            ArrayView<Vec4> a;
+            ArrayView<Vec4> b;
+            if (!out.floats.try_subview(dst, r.width, &a) || !in.floats.try_subview(src, r.width, &b) || !a.copy_from(b)) [[unlikely]] return false;
+          } else {
+            ArrayView<uint32_t> a;
+            ArrayView<uint32_t> b;
+            if (!out.pixels.try_subview(dst, r.width, &a) || !in.pixels.try_subview(src, r.width, &b) || !a.copy_from(b)) [[unlikely]] return false;
+          }
+        }
+        break;
+      }
       case RecordedCommand::Type::CopySamples: {
         // Every sample of each pixel of the region: the colour values (32-bit or wide), or a depth image's depth and stencil.
         SoftwareImage* to = static_cast<SoftwareImage*>(cmd.image);
