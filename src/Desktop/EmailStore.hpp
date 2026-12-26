@@ -28,6 +28,7 @@
 // application's database. Every change is on disk when the call returns. Safe to use from any thread.
 #pragma once
 #include "Database/Local/LocalDatabase.hpp"
+#include "Network/Mail/MailTypes.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/String.hpp"
 
@@ -40,14 +41,15 @@ const char* folder_name(MailFolder folder);
 
 class EmailStore {
  public:
-  static constexpr uint32_t kMaxMessages = 20000, kMaxSubjectBytes = 500, kMaxAddressBytes = 1000, kMaxBodyBytes = 256 * 1024;
+  static constexpr uint32_t kMaxMessages = 20000, kMaxSubjectBytes = 500, kMaxAddressBytes = 1000, kMaxBodyBytes = 256 * 1024, kMaxRemoteIdBytes = 256;
 
   struct Message {
     explicit Message(allocators::IAllocator& allocator)
-        : from(allocator), to(allocator), cc(allocator), subject(allocator), body(allocator) {}
+        : from(allocator), to(allocator), cc(allocator), subject(allocator), body(allocator), remote_id(allocator) {}
     uint32_t id = 0;
     MailFolder folder = MailFolder::Inbox;
     String from, to, cc, subject, body;   // `to` and `cc` hold comma-separated addresses
+    String remote_id;                     // the IMAP UID the message was received with (empty: written here)
     int64_t sent_at = 0;                  // local minutes since 1970-01-01 00:00; 0: not known
     bool read = false, starred = false;
     uint32_t task_id = 0;    // the to-do item made from it (0: none)
@@ -68,6 +70,12 @@ class EmailStore {
   // Adds a message to a folder; returns its number, 0 if it was refused (too many messages, or the database could not be written). Long fields
   // are cut at their limits. A new message is unread unless `read` is true.
   uint32_t add(MailFolder folder, StringView from, StringView to, StringView cc, StringView subject, StringView body, int64_t sent_at = 0, bool read = false);
+  // Adds a message read from a mail server. 0 when a message with the same `remote_id` is already kept.
+  uint32_t add_received(MailFolder folder, StringView from, StringView to, StringView cc, StringView subject, StringView body, int64_t sent_at, bool read, StringView remote_id);
+  bool has_remote_id(StringView remote_id) const;
+  // The mail server settings (the password is kept in memory only, and is empty after a restart until set again).
+  bool account(network::mail::MailAccount* out) const;
+  bool set_account(const network::mail::MailAccount& account);
   // Changes the writer, recipients, subject and body of a message (a draft, say). False if there is none with that number or on failure.
   bool update(uint32_t id, StringView from, StringView to, StringView cc, StringView subject, StringView body);
   bool set_folder(uint32_t id, MailFolder folder);
@@ -92,6 +100,8 @@ class EmailStore {
   static bool valid(MailFolder folder);
   bool add_rows(const Message& message);
   bool run(StringView sql, ArrayView<const database::DbParam> params);
+  void migrate_remote_id();
+  void load_account();
   void load();
   Message* find(uint32_t id);
   const Message* find(uint32_t id) const;
@@ -102,6 +112,7 @@ class EmailStore {
   database::local::LocalConnection connection_;
   mutable kernel::Mutex mutex_;
   List<Message> messages_;   // in order of number
+  network::mail::MailAccount account_;
   uint32_t next_id_ = 1;
   uint64_t version_ = 0;
 };

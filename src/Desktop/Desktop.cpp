@@ -938,6 +938,20 @@ void Desktop::set_transfer_random(crypto::IRandom* random) {
   });
 }
 
+void Desktop::set_mail_environment(network::IServerNetwork* network, const network::mail::MailEnvironment& environment) {
+  window_.locked([&] {
+    if (!network) {
+      mail_transport_ = UniquePointer<network::mail::MailTransport>();
+    } else {
+      UniquePointer<network::mail::MailTransport> transport =
+          UniquePointer<network::mail::MailTransport>::make(allocator_, *network, allocator_, environment);
+      if (transport) mail_transport_ = util::move(transport);
+    }
+    email_.set_transport(mail_transport_.get());
+    for (auto& e : extra_emails_) e->set_transport(mail_transport_.get());
+  });
+}
+
 TransferClient* Desktop::open_transfer_client(TabFrame* into) { return open_instance(transfer_, extra_transfers_, &Desktop::setup_transfer_client, into); }
 
 uint32_t Desktop::transfer_client_count() const {
@@ -978,6 +992,7 @@ void Desktop::setup_email(Email& email) {
   email.set_store(email_store_.get());
   email.set_todo_store(todo_store_.get());
   email.set_calendar_store(calendar_store_.get());
+  email.set_transport(mail_transport_.get());
   email.set_time_source(&Desktop::calendar_time, this);
 }
 

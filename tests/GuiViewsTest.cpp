@@ -3081,7 +3081,7 @@ static void test_display_settings_entry() {
     using desktop::HardwareGroup;
     Screen screen(a, 800, 600);
     desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
-    CHECK(d.start_button().menu().item_count() == 32);   // Explorer, Computer Manager, Text Editor, Word Processor, Presenter, Video Editor, PDF Viewer, Spreadsheet, Database, Web Browser, Terminal, Calculator, Calendar, To-Do, File Transfer, Remote Desktop, VPN Connections, App Manager, Assistant, Maps, Bible, Knowledge Base, Paint, Media Player, Video Viewer, 3D Test, Notifications, Install TheoryCraftOS..., About, a line, Shut Down
+    CHECK(d.start_button().menu().item_count() == 33);   // Explorer, Computer Manager, Text Editor, Word Processor, Presenter, Video Editor, PDF Viewer, Spreadsheet, Database, Web Browser, Terminal, Calculator, Email, Calendar, To-Do, File Transfer, Remote Desktop, VPN Connections, App Manager, Assistant, Maps, Bible, Knowledge Base, Education, Paint, Media Player, Video Viewer, 3D Test, Notifications, Install TheoryCraftOS..., About, a line, Shut Down
     FakeInventory inv(a);
     inv.list.add(HardwareGroup::Displays, "Monitor A", "HDMI-1");
     d.set_hardware_inventory(&inv);
@@ -8594,7 +8594,7 @@ static void test_video_viewer() {
       }
     } sources;
     d.set_video_sources(&sources);
-    CHECK(d.start_button().menu().item_count() == 32);
+    CHECK(d.start_button().menu().item_count() == 33);
     d.open_video_viewer();
     desktop::VideoViewer& v = d.video_viewer();
     CHECK(v.manager() && v.source_list().item_count() == 2 && v.source_list().selected_index() == 0 && sources.watching == 5);
@@ -8901,10 +8901,42 @@ static bool calendar_clock(void*, desktop::DateTime* out) {
 
 // The email application: messages are read, written, sent (kept in Sent), saved as drafts, replied to and forwarded, kept in /AppStore/Email across a restart,
 // and the message chosen in the list makes a task on the to-do list and an appointment in the calendar.
+struct FakeMailTransport final : network::mail::IMailTransport {
+  explicit FakeMailTransport(allocators::IAllocator& allocator) : allocator(allocator) {}
+  bool accept_send = false, accept_receive = true;
+  int sends = 0, receives = 0;
+  bool send(const network::mail::MailAccount&, const network::mail::OutgoingMail&, String* error) override {
+    ++sends;
+    if (!accept_send) {
+      if (error) error->assign("server refused the message");
+      return false;
+    }
+    return true;
+  }
+  bool receive(const network::mail::MailAccount&, List<network::mail::IncomingMail>* out, String* error) override {
+    ++receives;
+    out->clear();
+    if (!accept_receive) {
+      if (error) error->assign("server did not answer");
+      return false;
+    }
+    network::mail::IncomingMail message(allocator);
+    message.from.assign("server@example.com");
+    message.to.assign("me@example.com");
+    message.subject.assign("Server message");
+    message.body.assign("From IMAP");
+    message.remote_id.assign("42");
+    out->push_back(static_cast<network::mail::IncomingMail&&>(message));
+    return true;
+  }
+  allocators::IAllocator& allocator;
+};
+
 static void test_email() {
   TestAllocator a;
   {
     filesystem::RamFileSystem fs(a);
+    FakeMailTransport mail(a);
     database::local::LocalDatabase system_db(a, &fs, "/AppStore/System/system.db");
     system_db.open();
     database::local::SystemSettings settings(a, system_db);
@@ -8920,6 +8952,12 @@ static void test_email() {
       gui::WindowManager& m = d.windows();
       desktop::Email* e1 = d.open_email();
       CHECK(e1 == &d.email() && d.email_count() == 1 && e1->app_kind() == desktop::Desktop::kAppEmail);
+      network::mail::MailAccount account(a);
+      account.address.assign("me@example.com");
+      account.smtp_host.assign("smtp.example.com");
+      account.imap_host.assign("imap.example.com");
+      e1->set_account(account);
+      e1->set_transport(&mail);
       auto* h1 = static_cast<gui::TabFrame*>(e1->host());
       CHECK(h1 && e1->embedded() && h1->title().equals("Email"));
       put(h1, {10, 10, 900, 640});
@@ -8949,7 +8987,12 @@ static void test_email() {
       e1->subject_box().set_text("Hello");
       e1->body_editor().set_text("Hi Dave");
       CHECK(e1->dirty() && e1->send_button().enabled());
-      CHECK(e1->send_message() && !e1->composing() && d.email_store().count(desktop::MailFolder::Sent) == 1);
+      // The server refuses it first: Send fails, the window stays in the form and nothing goes to Sent.
+      mail.accept_send = false;
+      CHECK(!e1->send_message() && e1->composing() && d.email_store().count(desktop::MailFolder::Sent) == 0 &&
+            e1->status().find("was not sent") != StringView::npos);
+      mail.accept_send = true;
+      CHECK(e1->send_message() && !e1->composing() && d.email_store().count(desktop::MailFolder::Sent) == 1 && e1->status().equals("Message sent.") && mail.sends == 2);
       List<desktop::EmailStore::Message> sent(a);
       d.email_store().messages(desktop::MailFolder::Sent, &sent);
       CHECK(sent.count() == 1 && sent[0].to.view().equals("dave@example.com") && sent[0].subject.view().equals("Hello") && sent[0].read);
@@ -9040,10 +9083,25 @@ static void test_email() {
       desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
       d.set_file_system(&fs);
       d.set_settings(&settings);
-      CHECK(d.email_store().count() == 4 && d.email_store().count(desktop::MailFolder::Inbox) == 1 && d.email_store().count(desktop::MailFolder::Sent) == 2);
+      CHECK(d.email_store().count() == 3 && d.email_store().count(desktop::MailFolder::Inbox) == 1 && d.email_store().count(desktop::MailFolder::Sent) == 2);
       CHECK(d.restore_session() == 1 && d.email_count() == 2 && d.windows().window_count() == 1 && d.email().message_count() == 1);
       desktop::EmailStore::Message message(a);
       CHECK(d.email_store().get(chosen, &message) && message.folder == desktop::MailFolder::Inbox && message.subject.view().equals("Invoice"));
+      // The account settings survive; the password does not, so it has to be entered again.
+      network::mail::MailAccount saved(a);
+      CHECK(d.email_store().account(&saved) && saved.smtp_host.view().equals("smtp.example.com") && saved.imap_host.view().equals("imap.example.com") &&
+            saved.password.empty());
+      // Receive adds each server message once, and says why when the server fails.
+      FakeMailTransport incoming(a);
+      d.email().set_transport(&incoming);
+      const uint32_t inbox = d.email_store().count(desktop::MailFolder::Inbox);
+      CHECK(d.email().receive_mail() && d.email_store().count(desktop::MailFolder::Inbox) == inbox + 1 &&
+            d.email().status().equals("Received 1 message."));
+      CHECK(d.email().receive_mail() && d.email_store().count(desktop::MailFolder::Inbox) == inbox + 1 &&
+            d.email().status().equals("No new messages."));
+      incoming.accept_receive = false;
+      CHECK(!d.email().receive_mail() && d.email_store().count(desktop::MailFolder::Inbox) == inbox + 1 &&
+            d.email().status().find("was not received") != StringView::npos);
     }
   }
   CHECK(a.live == 0);

@@ -151,6 +151,40 @@ int main() {
     }
   }
   {
+    // Messages read from IMAP are kept once per UID; the account settings are kept, but the password is not written to the disk.
+    filesystem::RamFileSystem files(a);
+    {
+      EmailStore store(a, &files);
+      const uint32_t received = store.add_received(MailFolder::Inbox, "alice@example.com", "me@example.com", "", "Server mail", "Body", 600, true, "uid-7");
+      CHECK(received != 0 && store.has_remote_id("uid-7") && !store.has_remote_id("uid-8"));
+      CHECK(store.add_received(MailFolder::Inbox, "alice@example.com", "me@example.com", "", "Server mail", "Body", 600, true, "uid-7") == 0);
+      CHECK(store.count() == 1);
+      network::mail::MailAccount account(a);
+      account.address.assign("me@example.com");
+      account.user.assign("me");
+      account.password.assign("secret");
+      account.smtp_host.assign("smtp.example.com");
+      account.smtp_port = 2525;
+      account.smtp_security = network::mail::MailSecurity::StartTls;
+      account.imap_host.assign("imap.example.com");
+      account.imap_port = 1143;
+      account.imap_security = network::mail::MailSecurity::Plain;
+      CHECK(store.set_account(account));
+      network::mail::MailAccount kept(a);
+      CHECK(store.account(&kept) && kept.smtp_host.view().equals("smtp.example.com") && kept.password.view().equals("secret"));
+    }
+    {
+      EmailStore store(a, &files);
+      CHECK(store.count() == 1 && store.has_remote_id("uid-7"));
+      EmailStore::Message message(a);
+      CHECK(store.get(1, &message) && message.remote_id.view().equals("uid-7") && message.read);
+      network::mail::MailAccount kept(a);
+      CHECK(store.account(&kept) && kept.address.view().equals("me@example.com") && kept.user.view().equals("me") && kept.smtp_host.view().equals("smtp.example.com") &&
+            kept.smtp_port == 2525 && kept.smtp_security == network::mail::MailSecurity::StartTls && kept.imap_host.view().equals("imap.example.com") &&
+            kept.imap_port == 1143 && kept.imap_security == network::mail::MailSecurity::Plain && kept.password.empty());
+    }
+  }
+  {
     // Without a file system the messages live in memory only.
     EmailStore store(a, nullptr);
     CHECK(!store.persistent());

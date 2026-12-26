@@ -148,6 +148,7 @@
 #include "Network/Tcp/TcpManager.hpp"
 #include "Process/Sockets.hpp"
 #include "Network/Ftp/FtpFileSystem.hpp"
+#include "Network/Mail/MailTransport.hpp"
 #include "Network/NetworkVolume.hpp"
 #include "Network/Nfs/NfsVolume.hpp"
 #include "Network/Proxy/ProxyConnector.hpp"
@@ -3473,6 +3474,14 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     web_tls.clock_context = st;
     page_loader.set_tls(&web_tls);
     databases.transport().set_tls(&web_tls);
+    // Email: SMTP and IMAP over the same interfaces, with the same root certificates and remembered identities as the other clients.
+    network::mail::MailEnvironment mail_environment;
+    mail_environment.random = &smb_random;
+    mail_environment.roots = &web_roots;
+    mail_environment.trust = &host_trust;
+    mail_environment.unix_seconds = unix_seconds;
+    mail_environment.clock_context = st;
+    desktop.set_mail_environment(&smb_network, mail_environment);
     databases.set_file_system(&explorer_files.file_system());
     Entry(Level::Info, "Web").dec(roots).text(" trusted root certificates");
     // Remote Desktop (RDP and VNC): the same interfaces, random numbers, root certificates and accepted identities as the other clients.

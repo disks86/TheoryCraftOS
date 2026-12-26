@@ -62,13 +62,79 @@ const char* folder_name(MailFolder folder) {
   return index < kMailFolderCount ? kNames[index] : "";
 }
 
+namespace {
+constexpr const char* kCreateMessages =
+    "CREATE TABLE IF NOT EXISTS email_messages (message_id INTEGER PRIMARY KEY, folder INTEGER, sender TEXT, recipients TEXT, copies TEXT, "
+    "subject TEXT, body TEXT, sent_at INTEGER, is_read INTEGER, is_starred INTEGER, task_id INTEGER, event_id INTEGER, remote_id TEXT)";
+constexpr const char* kCreateAccount =
+    "CREATE TABLE IF NOT EXISTS email_account (account_id INTEGER PRIMARY KEY, address TEXT, user_name TEXT, smtp_host TEXT, smtp_port INTEGER, "
+    "smtp_security INTEGER, imap_host TEXT, imap_port INTEGER, imap_security INTEGER)";
+}  // namespace
+
 EmailStore::EmailStore(allocators::IAllocator& allocator, filesystem::IFileSystem* files)
-    : allocator_(allocator), database_(allocator, files, filesystem::layout::kEmailDatabase), connection_(allocator, database_), messages_(allocator) {
+    : allocator_(allocator), database_(allocator, files, filesystem::layout::kEmailDatabase), connection_(allocator, database_), messages_(allocator),
+      account_(allocator) {
   database_.open();   // (memory only if the file cannot be used: the mail still works for this session)
-  if (run("CREATE TABLE IF NOT EXISTS email_messages (message_id INTEGER PRIMARY KEY, folder INTEGER, sender TEXT, recipients TEXT, copies TEXT, "
-          "subject TEXT, body TEXT, sent_at INTEGER, is_read INTEGER, is_starred INTEGER, task_id INTEGER, event_id INTEGER)",
-          ArrayView<const DbParam>()))
+  if (run(kCreateMessages, ArrayView<const DbParam>()) && run(kCreateAccount, ArrayView<const DbParam>())) {
+    migrate_remote_id();
+    load_account();
     load();
+  }
+}
+
+// The table of the first version has no remote_id column. It is made again with one and the rows are put back, all in one transaction.
+void EmailStore::migrate_remote_id() {
+  UniquePointer<database::IResultSet> rows;
+  if (connection_.execute("SELECT remote_id FROM email_messages LIMIT 1", &rows) == DbStatus::Ok) return;
+  if (connection_.execute("SELECT message_id, folder, sender, recipients, copies, subject, body, sent_at, is_read, is_starred, task_id, event_id "
+                          "FROM email_messages ORDER BY message_id",
+                          &rows) != DbStatus::Ok ||
+      !rows || connection_.begin() != DbStatus::Ok)
+    return;
+  bool ok = run("DROP TABLE email_messages", ArrayView<const DbParam>()) && run(kCreateMessages, ArrayView<const DbParam>());
+  for (uint64_t r = 0; ok && r < rows->row_count(); ++r) {
+    int64_t id = 0, folder = 0, sent_at = 0, is_read = 0, is_starred = 0, task_id = 0, event_id = 0;
+    const bool fields_ok = rows->get_int(r, 0, &id) && rows->get_int(r, 1, &folder) && rows->get_int(r, 7, &sent_at) &&
+                           rows->get_int(r, 8, &is_read) && rows->get_int(r, 9, &is_starred) && rows->get_int(r, 10, &task_id) &&
+                           rows->get_int(r, 11, &event_id);
+    if (!fields_ok) {
+      ok = false;
+      break;
+    }
+    const DbParam params[] = {DbParam::from_int(id), DbParam::from_int(folder), DbParam::from_text(rows->text(r, 2)),
+                              DbParam::from_text(rows->text(r, 3)), DbParam::from_text(rows->text(r, 4)), DbParam::from_text(rows->text(r, 5)),
+                              DbParam::from_text(rows->text(r, 6)), DbParam::from_int(sent_at), DbParam::from_int(is_read),
+                              DbParam::from_int(is_starred), DbParam::from_int(task_id), DbParam::from_int(event_id), DbParam::from_text(StringView())};
+    ok = run("INSERT INTO email_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", ArrayView<const DbParam>(params, 13));
+  }
+  if (ok && connection_.commit() == DbStatus::Ok) return;
+  static_cast<void>(connection_.rollback());
+}
+
+void EmailStore::load_account() {
+  UniquePointer<database::IResultSet> rows;
+  if (connection_.execute("SELECT address, user_name, smtp_host, smtp_port, smtp_security, imap_host, imap_port, imap_security "
+                          "FROM email_account WHERE account_id = 1",
+                          &rows) != DbStatus::Ok ||
+      !rows || rows->row_count() == 0)
+    return;
+  int64_t smtp_port = 587, smtp_security = static_cast<int64_t>(network::mail::MailSecurity::StartTls), imap_port = 993,
+          imap_security = static_cast<int64_t>(network::mail::MailSecurity::ImplicitTls);
+  rows->get_int(0, 3, &smtp_port);
+  rows->get_int(0, 4, &smtp_security);
+  rows->get_int(0, 6, &imap_port);
+  rows->get_int(0, 7, &imap_security);
+  account_.address.assign(rows->text(0, 0));
+  account_.user.assign(rows->text(0, 1));
+  account_.password.clear();
+  account_.smtp_host.assign(rows->text(0, 2));
+  account_.smtp_port = smtp_port > 0 && smtp_port <= 0xFFFF ? static_cast<uint16_t>(smtp_port) : 587;
+  account_.smtp_security = smtp_security >= 0 && smtp_security <= static_cast<int64_t>(network::mail::MailSecurity::ImplicitTls)
+                               ? static_cast<network::mail::MailSecurity>(smtp_security) : network::mail::MailSecurity::StartTls;
+  account_.imap_host.assign(rows->text(0, 5));
+  account_.imap_port = imap_port > 0 && imap_port <= 0xFFFF ? static_cast<uint16_t>(imap_port) : 993;
+  account_.imap_security = imap_security >= 0 && imap_security <= static_cast<int64_t>(network::mail::MailSecurity::ImplicitTls)
+                               ? static_cast<network::mail::MailSecurity>(imap_security) : network::mail::MailSecurity::ImplicitTls;
 }
 
 bool EmailStore::run(StringView sql, ArrayView<const DbParam> params) { return connection_.execute(sql, params, nullptr) == DbStatus::Ok; }
@@ -77,7 +143,7 @@ bool EmailStore::valid(MailFolder folder) { return static_cast<uint8_t>(folder) 
 
 void EmailStore::load() {
   UniquePointer<database::IResultSet> rows;
-  if (connection_.execute("SELECT message_id, folder, sender, recipients, copies, subject, body, sent_at, is_read, is_starred, task_id, event_id "
+  if (connection_.execute("SELECT message_id, folder, sender, recipients, copies, subject, body, sent_at, is_read, is_starred, task_id, event_id, remote_id "
                           "FROM email_messages ORDER BY message_id",
                           &rows) != DbStatus::Ok ||
       !rows)
@@ -101,13 +167,16 @@ void EmailStore::load() {
     message.starred = is_starred != 0;
     message.task_id = task_id > 0 && task_id <= 0x7FFFFFFF ? static_cast<uint32_t>(task_id) : 0;
     message.event_id = event_id > 0 && event_id <= 0x7FFFFFFF ? static_cast<uint32_t>(event_id) : 0;
-    StringView from = rows->text(r, 2), to = rows->text(r, 3), cc = rows->text(r, 4), subject = rows->text(r, 5), body = rows->text(r, 6);
+    StringView from = rows->text(r, 2), to = rows->text(r, 3), cc = rows->text(r, 4), subject = rows->text(r, 5), body = rows->text(r, 6),
+               remote_id = rows->text(r, 12);
     if (from.size() > kMaxAddressBytes) from = from.first(kMaxAddressBytes);
     if (to.size() > kMaxAddressBytes) to = to.first(kMaxAddressBytes);
     if (cc.size() > kMaxAddressBytes) cc = cc.first(kMaxAddressBytes);
     if (subject.size() > kMaxSubjectBytes) subject = subject.first(kMaxSubjectBytes);
     if (body.size() > kMaxBodyBytes) body = body.first(kMaxBodyBytes);
-    if (!message.from.assign(from) || !message.to.assign(to) || !message.cc.assign(cc) || !message.subject.assign(subject) || !message.body.assign(body)) continue;
+    if (remote_id.size() > kMaxRemoteIdBytes) remote_id = remote_id.first(kMaxRemoteIdBytes);
+    if (!message.from.assign(from) || !message.to.assign(to) || !message.cc.assign(cc) || !message.subject.assign(subject) ||
+        !message.body.assign(body) || !message.remote_id.assign(remote_id)) continue;
     if (!messages_.push_back(static_cast<Message&&>(message))) continue;
     next_id_ = static_cast<uint32_t>(id) + 1;
   }
@@ -133,7 +202,7 @@ bool EmailStore::copy(allocators::IAllocator&, const Message& from, Message* to)
   to->task_id = from.task_id;
   to->event_id = from.event_id;
   return to->from.assign(from.from.view()) && to->to.assign(from.to.view()) && to->cc.assign(from.cc.view()) &&
-         to->subject.assign(from.subject.view()) && to->body.assign(from.body.view());
+         to->subject.assign(from.subject.view()) && to->body.assign(from.body.view()) && to->remote_id.assign(from.remote_id.view());
 }
 
 bool EmailStore::add_rows(const Message& message) {
@@ -141,8 +210,8 @@ bool EmailStore::add_rows(const Message& message) {
                             DbParam::from_text(message.from.view()), DbParam::from_text(message.to.view()), DbParam::from_text(message.cc.view()),
                             DbParam::from_text(message.subject.view()), DbParam::from_text(message.body.view()), DbParam::from_int(message.sent_at),
                             DbParam::from_int(message.read ? 1 : 0), DbParam::from_int(message.starred ? 1 : 0),
-                            DbParam::from_int(message.task_id), DbParam::from_int(message.event_id)};
-  return run("INSERT INTO email_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", ArrayView<const DbParam>(params, 12));
+                            DbParam::from_int(message.task_id), DbParam::from_int(message.event_id), DbParam::from_text(message.remote_id.view())};
+  return run("INSERT INTO email_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", ArrayView<const DbParam>(params, 13));
 }
 
 uint32_t EmailStore::count() const {
@@ -174,19 +243,30 @@ uint64_t EmailStore::version() const {
 }
 
 uint32_t EmailStore::add(MailFolder folder, StringView from, StringView to, StringView cc, StringView subject, StringView body, int64_t sent_at, bool read) {
+  return add_received(folder, from, to, cc, subject, body, sent_at, read, StringView());
+}
+
+uint32_t EmailStore::add_received(MailFolder folder, StringView from, StringView to, StringView cc, StringView subject, StringView body,
+                                  int64_t sent_at, bool read, StringView remote_id) {
   if (from.size() > kMaxAddressBytes) from = from.first(kMaxAddressBytes);
   if (to.size() > kMaxAddressBytes) to = to.first(kMaxAddressBytes);
   if (cc.size() > kMaxAddressBytes) cc = cc.first(kMaxAddressBytes);
   if (subject.size() > kMaxSubjectBytes) subject = subject.first(kMaxSubjectBytes);
   if (body.size() > kMaxBodyBytes) body = body.first(kMaxBodyBytes);
+  if (remote_id.size() > kMaxRemoteIdBytes) remote_id = remote_id.first(kMaxRemoteIdBytes);
   kernel::ScopedMutex lock(mutex_);
   if (!valid(folder) || messages_.count() >= kMaxMessages || next_id_ == 0x7FFFFFFF) return 0;
+  if (!remote_id.empty())
+    for (const Message& existing : messages_)
+      if (!existing.remote_id.empty() && existing.remote_id.view().equals(remote_id)) return 0;
   Message message(allocator_);
   message.id = next_id_;
   message.folder = folder;
   message.sent_at = sent_at > 0 ? sent_at : 0;
   message.read = read;
-  if (!message.from.assign(from) || !message.to.assign(to) || !message.cc.assign(cc) || !message.subject.assign(subject) || !message.body.assign(body)) return 0;
+  if (!message.from.assign(from) || !message.to.assign(to) || !message.cc.assign(cc) || !message.subject.assign(subject) ||
+      !message.body.assign(body) || !message.remote_id.assign(remote_id))
+    return 0;
   if (!add_rows(message)) return 0;
   if (!messages_.push_back(static_cast<Message&&>(message))) {
     const DbParam gone[] = {DbParam::from_int(next_id_)};
@@ -195,6 +275,37 @@ uint32_t EmailStore::add(MailFolder folder, StringView from, StringView to, Stri
   }
   ++version_;
   return next_id_++;
+}
+
+bool EmailStore::has_remote_id(StringView remote_id) const {
+  if (remote_id.empty()) return false;
+  kernel::ScopedMutex lock(mutex_);
+  for (const Message& message : messages_)
+    if (!message.remote_id.empty() && message.remote_id.view().equals(remote_id)) return true;
+  return false;
+}
+
+bool EmailStore::account(network::mail::MailAccount* out) const {
+  if (!out) return false;
+  kernel::ScopedMutex lock(mutex_);
+  return out->copy_from(account_);
+}
+
+bool EmailStore::set_account(const network::mail::MailAccount& account) {
+  kernel::ScopedMutex lock(mutex_);
+  if (!account_.copy_from(account)) return false;
+  uint16_t smtp_port = account.smtp_port ? account.smtp_port : 587, imap_port = account.imap_port ? account.imap_port : 993;
+  const DbParam params[] = {DbParam::from_text(account.address.view()), DbParam::from_text(account.user.view()),
+                            DbParam::from_text(account.smtp_host.view()), DbParam::from_int(smtp_port),
+                            DbParam::from_int(static_cast<int64_t>(account.smtp_security)), DbParam::from_text(account.imap_host.view()),
+                            DbParam::from_int(imap_port), DbParam::from_int(static_cast<int64_t>(account.imap_security))};
+  (void)(run("DELETE FROM email_account WHERE account_id = 1", ArrayView<const DbParam>()) &&
+         run("INSERT INTO email_account (account_id, address, user_name, smtp_host, smtp_port, smtp_security, imap_host, imap_port, imap_security) "
+             "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+             ArrayView<const DbParam>(params, 8)));
+  // The password is not written to disk. The settings stay in memory and work for this session when the disk cannot be written.
+  ++version_;
+  return true;
 }
 
 bool EmailStore::update(uint32_t id, StringView from, StringView to, StringView cc, StringView subject, StringView body) {

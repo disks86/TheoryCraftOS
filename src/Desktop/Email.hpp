@@ -18,8 +18,9 @@
 
 // The email application: a folder list on the left (Inbox, Drafts, Sent, Archive, Trash, Junk), the messages of the chosen folder above, and the
 // message under them with the form to write a new one: From, To, Cc, Subject and the message itself. "New" starts a message, "Reply" and "Forward"
-// fill the form from the message chosen in the list, "Send" saves it in Sent (the outgoing messages are kept there by the application) and "Save
-// Draft" keeps it in Drafts until it is finished. Selecting a message shows it and marks it read; Drafts open in the form for editing. "Delete"
+// fill the form from the message chosen in the list, "Send" passes it to the SMTP server and only then keeps it in Sent, and "Save Draft" keeps it
+// in Drafts until it is finished. "Receive" reads INBOX through IMAP and adds the messages that are not there yet. "Account" sets the mail account
+// (address, SMTP and IMAP servers, login). Selecting a message shows it and marks it read; Drafts open in the form for editing. "Delete"
 // moves a message to Trash (or deletes one there for good) after asking first, with Cancel as the default. The menu of a message (right click, the
 // Menu key, Shift+F10) marks it read or unread, stars it, makes a task or an appointment of it, restores it from Trash or deletes it.
 //
@@ -31,8 +32,10 @@
 // window, dragged out into its own window and back.
 #pragma once
 #include "Desktop/CalendarStore.hpp"
+#include "Desktop/EmailAccountDialog.hpp"
 #include "Desktop/EmailStore.hpp"
 #include "Desktop/TodoStore.hpp"
+#include "Network/Mail/MailTransport.hpp"
 #include "Gui/Controls/Button.hpp"
 #include "Gui/Controls/ContextMenu.hpp"
 #include "Gui/Controls/DatePicker.hpp"
@@ -61,6 +64,13 @@ class Email : public gui::Frame {
   void set_calendar_store(CalendarStore* store);
   // Where "today" and the time a message is sent come from. The new appointment's date goes to today.
   void set_time_source(TimeSource source, void* context);
+  // The transport through which Send and Receive go (nullptr: the window says the mail account is not ready). It must outlive the window.
+  void set_transport(network::mail::IMailTransport* transport);
+  // The mail account settings. The non-secret parts are also stored in EmailStore.
+  void set_account(const network::mail::MailAccount& account);
+  const network::mail::MailAccount& account() const { return mail_account_; }
+  bool receive_mail();
+  bool configure_account();
 
   // The commands behind the buttons. They return false (and say why in status()) when they cannot work.
   bool new_message();
@@ -112,12 +122,15 @@ class Email : public gui::Frame {
   gui::Button& reply_button() { return reply_; }
   gui::Button& forward_button() { return forward_; }
   gui::Button& send_button() { return send_; }
+  gui::Button& receive_button() { return receive_; }
+  gui::Button& account_button() { return account_; }
   gui::Button& save_button() { return save_; }
   gui::Button& delete_button() { return delete_; }
   gui::Button& task_button() { return task_button_; }
   gui::Button& event_button() { return event_button_; }
   gui::ContextMenu& message_menu() { return menu_; }
   gui::MessageDialog& question() { return ask_; }
+  EmailAccountDialog& account_dialog() { return account_dialog_; }
 
   bool on_key(const gui::KeyArgs& args) override;
   void layout() override;
@@ -129,6 +142,9 @@ class Email : public gui::Frame {
   static void on_reply(void* self, gui::Control&);
   static void on_forward(void* self, gui::Control&);
   static void on_send(void* self, gui::Control&);
+  static void on_receive(void* self, gui::Control&);
+  static void on_account(void* self, gui::Control&);
+  static void on_account_result(void* self, gui::Control&);
   static void on_save(void* self, gui::Control&);
   static void on_delete(void* self, gui::Control&);
   static void on_restore(void* self, gui::Control&);
@@ -156,13 +172,16 @@ class Email : public gui::Frame {
   gui::DropDown task_bucket_;
   gui::DatePicker meeting_date_;
   gui::SpinBox hour_, minute_, length_, remind_;
-  gui::Button new_, reply_, forward_, send_, save_, delete_, task_button_, event_button_;
+  gui::Button new_, reply_, forward_, send_, receive_, account_, save_, delete_, task_button_, event_button_;
+  EmailAccountDialog account_dialog_;
   gui::ContextMenu menu_;
   gui::MenuItem *menu_read_ = nullptr, *menu_star_ = nullptr, *menu_task_ = nullptr, *menu_event_ = nullptr, *menu_restore_ = nullptr, *menu_delete_ = nullptr;
   gui::MessageDialog ask_;
   EmailStore* store_ = nullptr;
   TodoStore* todo_ = nullptr;
   CalendarStore* calendar_ = nullptr;
+  network::mail::IMailTransport* transport_ = nullptr;
+  network::mail::MailAccount mail_account_;
   TimeSource time_ = nullptr;
   void* time_context_ = nullptr;
   List<EmailStore::Message> messages_;   // the messages on show, in list order

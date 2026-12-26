@@ -19,6 +19,7 @@
 #include "Desktop/Email.hpp"
 #include "Desktop/Format.hpp"
 #include "Gui/Window.hpp"
+#include "Gui/Windows/WindowManager.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
 
 namespace desktop {
@@ -59,8 +60,8 @@ Email::Email(allocators::IAllocator& allocator)
       colon_label_(allocator), length_label_(allocator), remind_label_(allocator), status_(allocator), folders_(allocator), list_(allocator),
       from_(allocator), to_(allocator), cc_(allocator), subject_(allocator), body_(allocator), task_bucket_(allocator), meeting_date_(allocator),
       hour_(allocator), minute_(allocator), length_(allocator), remind_(allocator), new_(allocator), reply_(allocator), forward_(allocator),
-      send_(allocator), save_(allocator), delete_(allocator), task_button_(allocator), event_button_(allocator), menu_(allocator), ask_(allocator),
-      messages_(allocator) {
+      send_(allocator), receive_(allocator), account_(allocator), save_(allocator), delete_(allocator), task_button_(allocator), event_button_(allocator),
+      account_dialog_(allocator), menu_(allocator), ask_(allocator), mail_account_(allocator), messages_(allocator) {
   set_title("Email");
   set_bounds({110, 30, 980, 660});
   set_padding(Insets::all(6));
@@ -122,6 +123,8 @@ Email::Email(allocators::IAllocator& allocator)
   reply_.set_text("Reply");
   forward_.set_text("Forward");
   send_.set_text("Send");
+  receive_.set_text("Receive");
+  account_.set_text("Account");
   save_.set_text("Save Draft");
   delete_.set_text("Delete");
   task_button_.set_text("Add Task");
@@ -133,6 +136,9 @@ Email::Email(allocators::IAllocator& allocator)
   reply_.on_click({&Email::on_reply, this});
   forward_.on_click({&Email::on_forward, this});
   send_.on_click({&Email::on_send, this});
+  receive_.on_click({&Email::on_receive, this});
+  account_.on_click({&Email::on_account, this});
+  account_dialog_.on_result({&Email::on_account_result, this});
   save_.on_click({&Email::on_save, this});
   delete_.on_click({&Email::on_delete, this});
   task_button_.on_click({&Email::on_task, this});
@@ -158,7 +164,7 @@ Email::Email(allocators::IAllocator& allocator)
   Control* const parts[] = {&folder_label_, &folders_, &list_label_, &list_, &from_label_, &from_, &to_label_, &to_, &cc_label_, &cc_,
                             &subject_label_, &subject_, &task_label_, &task_bucket_, &task_button_, &event_button_, &meeting_label_,
                             &meeting_date_, &at_label_, &hour_, &colon_label_, &minute_, &length_label_, &length_, &remind_label_, &remind_,
-                            &body_label_, &body_, &new_, &reply_, &forward_, &send_, &save_, &delete_, &status_};
+                            &body_label_, &body_, &new_, &reply_, &forward_, &send_, &receive_, &account_, &save_, &delete_, &status_};
   for (Control* part : parts) add(part);
   clear_form();
   update_buttons();
@@ -167,7 +173,21 @@ Email::Email(allocators::IAllocator& allocator)
 void Email::set_store(EmailStore* store) {
   UiGuard lock(this);
   store_ = store;
+  if (store_) store_->account(&mail_account_);
   refresh();
+}
+
+void Email::set_transport(network::mail::IMailTransport* transport) {
+  UiGuard lock(this);
+  transport_ = transport;
+  update_buttons();
+}
+
+void Email::set_account(const network::mail::MailAccount& account) {
+  UiGuard lock(this);
+  mail_account_.copy_from(account);
+  if (store_) store_->set_account(account);
+  update_buttons();
 }
 
 void Email::set_todo_store(TodoStore* store) {
@@ -254,6 +274,8 @@ void Email::update_buttons() {
   reply_.set_enabled(chosen && !composing_);
   forward_.set_enabled(chosen && !composing_);
   send_.set_enabled(can_send);
+  receive_.set_enabled(have_store);
+  account_.set_enabled(true);
   save_.set_enabled(can_save);
   delete_.set_enabled(chosen);
   task_button_.set_enabled(chosen && todo_ != nullptr && message.task_id == 0);
@@ -311,6 +333,11 @@ void Email::select_message(int32_t index) {
   }
   EmailStore::Message message(allocator());
   if (!store_ || !store_->get(messages_[static_cast<uint64_t>(index)].id, &message)) return;
+  if (list_.selected_item() != index) {
+    quiet_ = true;
+    list_.select_item(index);
+    quiet_ = false;
+  }
   composing_ = message.folder == MailFolder::Drafts;
   draft_id_ = message.id;
   load_form(&message);
@@ -414,6 +441,25 @@ bool Email::send_message() {
     say("Write who the message goes to, then choose Send.");
     return false;
   }
+  if (store_) store_->account(&mail_account_);
+  if (!transport_ || !mail_account_.has_smtp()) {
+    say("Choose Account and set the SMTP server before sending.");
+    return false;
+  }
+  network::mail::OutgoingMail outgoing(allocator());
+  if (!outgoing.from.assign(from_.text().empty() ? mail_account_.address.view() : from_.text()) ||
+      !outgoing.to.assign(to_.text()) || !outgoing.cc.assign(cc_.text()) || !outgoing.subject.assign(subject_.text()) ||
+      !outgoing.body.assign(body_.text())) {
+    say("The message could not be sent: out of memory.");
+    return false;
+  }
+  String error(allocator());
+  if (!transport_->send(mail_account_, outgoing, &error)) {
+    String line(allocator());
+    format_message(&line, "The message was not sent: %1", error.view().empty() ? StringView("the mail server did not take it.") : error.view());
+    say(line.view());
+    return false;
+  }
   const int64_t now = now_minutes();
   const int64_t sent_at = now > 0 ? now : 0;
   uint32_t id = draft_id_;
@@ -421,24 +467,71 @@ bool Email::send_message() {
     EmailStore::Message draft(allocator());
     if (!store_->get(id, &draft) || draft.folder != MailFolder::Drafts) id = 0;
   }
+  bool saved = true;
   if (id != 0) {
-    if (!store_->update(id, from_.text(), to_.text(), cc_.text(), subject_.text(), body_.text()) || !store_->mark_sent(id, sent_at)) {
-      say("The message could not be sent. The disk may be full.");
-      return false;
-    }
+    saved = store_->update(id, from_.text(), to_.text(), cc_.text(), subject_.text(), body_.text()) && store_->mark_sent(id, sent_at);
   } else {
     id = store_->add(MailFolder::Sent, from_.text(), to_.text(), cc_.text(), subject_.text(), body_.text(), sent_at, true);
-    if (!id) {
-      say("The message could not be sent. The disk may be full.");
-      return false;
-    }
+    saved = id != 0;
   }
   composing_ = false;
   dirty_ = false;
   draft_id_ = 0;
   clear_form();
   refresh();
-  say("Saved in Sent.");
+  say(saved ? "Message sent." : "Message sent, but it could not be saved in Sent.");
+  return true;
+}
+
+bool Email::receive_mail() {
+  UiGuard lock(this);
+  if (!store_) {
+    say("The mail cannot be used because no disk is ready.");
+    return false;
+  }
+  if (store_) store_->account(&mail_account_);
+  if (!transport_ || !mail_account_.has_imap()) {
+    say("Choose Account and set the IMAP server before receiving.");
+    return false;
+  }
+  List<network::mail::IncomingMail> incoming(allocator());
+  String error(allocator());
+  if (!transport_->receive(mail_account_, &incoming, &error)) {
+    String line(allocator());
+    format_message(&line, "The mail was not received: %1", error.view().empty() ? StringView("the mail server did not answer.") : error.view());
+    say(line.view());
+    return false;
+  }
+  const int64_t now = now_minutes();
+  const int64_t sent_at = now > 0 ? now : 0;
+  uint32_t added = 0;
+  for (const network::mail::IncomingMail& message : incoming) {
+    if (!message.remote_id.empty() && store_->has_remote_id(message.remote_id.view())) continue;
+    if (store_->add_received(MailFolder::Inbox, message.from.view(), message.to.view(), message.cc.view(), message.subject.view(),
+                             message.body.view(), sent_at, message.read, message.remote_id.view()))
+      ++added;
+  }
+  refresh();
+  String line(allocator());
+  if (added == 0) say(incoming.count() == 0 ? "No messages to receive." : "No new messages.");
+  else {
+    line.assign("Received ");
+    line.append_uint(added);
+    line.append(added == 1 ? " message." : " messages.");
+    say(line.view());
+  }
+  return true;
+}
+
+bool Email::configure_account() {
+  UiGuard lock(this);
+  if (store_) store_->account(&mail_account_);
+  WindowManager* m = manager();
+  if (!m) return false;
+  if (!account_dialog_.open(*m, mail_account_)) {
+    say("The account settings could not be opened.");
+    return false;
+  }
   return true;
 }
 
@@ -710,6 +803,21 @@ void Email::on_new(void* self, Control&) { static_cast<Email*>(self)->new_messag
 void Email::on_reply(void* self, Control&) { static_cast<Email*>(self)->reply(); }
 void Email::on_forward(void* self, Control&) { static_cast<Email*>(self)->forward(); }
 void Email::on_send(void* self, Control&) { static_cast<Email*>(self)->send_message(); }
+void Email::on_receive(void* self, Control&) { static_cast<Email*>(self)->receive_mail(); }
+void Email::on_account(void* self, Control&) { static_cast<Email*>(self)->configure_account(); }
+void Email::on_account_result(void* self, Control&) {
+  auto* e = static_cast<Email*>(self);
+  UiGuard lock(e);
+  if (!e->account_dialog_.accepted()) return;
+  const network::mail::MailAccount& chosen = e->account_dialog_.account();
+  e->mail_account_.copy_from(chosen);
+  if (e->store_ && !e->store_->set_account(chosen)) {
+    e->say("The account settings could not be saved.");
+    return;
+  }
+  e->say("Mail account saved.");
+  e->update_buttons();
+}
 void Email::on_save(void* self, Control&) { static_cast<Email*>(self)->save_draft(); }
 void Email::on_delete(void* self, Control&) { static_cast<Email*>(self)->ask_delete(); }
 void Email::on_restore(void* self, Control&) { static_cast<Email*>(self)->restore_message(); }
@@ -774,9 +882,9 @@ void Email::layout() {
 
   // The buttons are as wide as their texts need, with the same gap between them.
   int32_t bx = x;
-  Button* const toolbar[] = {&new_, &reply_, &forward_, &send_, &save_, &delete_};
+  Button* const toolbar[] = {&new_, &reply_, &forward_, &send_, &receive_, &account_, &save_, &delete_};
   for (Button* button : toolbar) {
-    const int32_t bw = button == &forward_ ? 76 : button == &save_ ? 96 : button == &delete_ ? 72 : 64;
+    const int32_t bw = button == &forward_ ? 76 : button == &receive_ ? 72 : button == &account_ ? 76 : button == &save_ ? 96 : button == &delete_ ? 72 : 64;
     place(*button, rect(bx, y, bw, kCommandHeight));
     bx += bw + kGap;
   }

@@ -56,6 +56,7 @@
 #include "Desktop/TodoStore.hpp"
 #include "Desktop/Email.hpp"
 #include "Desktop/EmailStore.hpp"
+#include "Network/Mail/MailTransport.hpp"
 #include "Desktop/TransferClient.hpp"
 #include "Desktop/RemoteDesktop.hpp"
 #include "Desktop/Notepad.hpp"
@@ -378,6 +379,8 @@ class Desktop {
   TodoStore& todo_store() { return *todo_store_; }
   ComputerManager& computer_manager() { return computer_manager_; }
   SystemInstaller& system_installer() { return system_installer_; }
+  // The network, random numbers, certificates and clock for the Email application's SMTP and IMAP transport. Must outlive the desktop.
+  void set_mail_environment(network::IServerNetwork* network, const network::mail::MailEnvironment& environment);
   // What "Install TheoryCraftOS..." installs with (src/SystemInstall.cpp); must outlive the desktop. Null: the wizard says it cannot install here.
   void set_install_host(IInstallHost* host) { system_installer_.set_host(host); }
   void open_system_installer();
@@ -715,6 +718,7 @@ class Desktop {
   UniquePointer<TodoStore> todo_store_;   // (before the to-do windows, which show it)
   Todo todo_;
   UniquePointer<EmailStore> email_store_;   // (before the email windows, which show it)
+  UniquePointer<network::mail::MailTransport> mail_transport_;
   Email email_;
   UniquePointer<TransferSites> transfer_sites_;   // (before the File Transfer windows, which show it)
   ITransferAccess* transfer_access_ = nullptr;
