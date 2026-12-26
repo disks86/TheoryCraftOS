@@ -16,9 +16,11 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// The computer manager: a window with four tabs. "Processes" is a table of the running kernel threads with their state,
+// The computer manager: a window with five tabs. "Processes" is a table of the running kernel threads with their state,
 // core and share of the processor; "Usermode" is the same for the user-mode programs (state, threads, share of the processor, memory); "Performance" shows the processor load (overall and per core) and memory use; "Hardware" is a tree of the
 // devices of the machine grouped by kind (processors, memory, display adapters, displays, disk drives, ...), with a line of detail for the selected one.
+// "Preferences" is the same kind of searchable tree for the user and system preferences, grouped by category (Appearance: Color mode, ...): a
+// preference shows its value beside its name, and Enter, a double click or the item's menu picks another value.
 // The Search box above the hardware tree filters it (case-insensitive fuzzy match on device and group names).
 // It reads the machine through an ISystemMonitor and an IHardwareInventory and refreshes itself when update() is called (the desktop does so once
 // a second while the window is open). Right-clicking the Displays group of the hardware tree offers Display Settings, and right-clicking a network
@@ -41,6 +43,7 @@
 #include "Gui/Controls/ScrollPanel.hpp"
 #include "Desktop/BatteryStatus.hpp"
 #include "Desktop/HardwareInventory.hpp"
+#include "Desktop/Preferences.hpp"
 #include "Gui/Controls/TabControl.hpp"
 #include "Gui/Controls/TextBox.hpp"
 #include "Gui/Controls/TreeView.hpp"
@@ -136,6 +139,10 @@ class ComputerManager : public gui::Frame {
   void set_monitor(ISystemMonitor* monitor);
   // The list of devices the Hardware tab shows (nullptr: none); it must outlive the computer manager.
   void set_hardware_inventory(IHardwareInventory* inventory);
+  // The user and system preferences the Preferences tab shows (nullptr: none); it must outlive the computer manager.
+  void set_preferences(Preferences* preferences);
+  // Reads the preferences again (their values changed): the tree shows the new values.
+  void refresh_preferences();
   // Fired when Display Settings is chosen from the menu of the Displays group.
   void on_open_display_settings(gui::Handler handler) { open_display_settings_ = handler; }
   // Fired when Properties is chosen for a network adapter; network_adapter() is the adapter's number (HardwareEntry::id).
@@ -175,6 +182,13 @@ class ComputerManager : public gui::Frame {
   gui::TreeView& hardware_tree() { return tree_; }
   // The Search box of the Hardware tab.
   gui::TextBox& hardware_search() { return hardware_search_; }
+  // The tree, Search box and line of the Preferences tab, and the menu of a preference (its values).
+  gui::TreeView& preference_tree() { return preference_tree_; }
+  gui::TextBox& preference_search() { return preference_search_; }
+  gui::Label& preference_info() { return preference_info_; }
+  gui::ContextMenu& preference_menu() { return preference_menu_; }
+  // The tree node of a preference category (-1 if none of its preferences is listed).
+  int32_t preference_group_node(PreferenceCategory category) const;
   // The context menu of the Programs table (Copy Row).
   gui::ContextMenu& process_grid_menu() { return process_grid_menu_; }
 
@@ -287,6 +301,12 @@ class ComputerManager : public gui::Frame {
   static void on_hardware_search(void* self, gui::Control&);
   static void on_show_usermode(void* self, gui::Control&);
   static void on_hardware_selection(void* self, gui::Control&);
+  static void on_show_preferences(void* self, gui::Control&);
+  static void on_preference_search(void* self, gui::Control&);
+  static void on_preference_selection(void* self, gui::Control&);
+  static void on_preference_activate(void* self, gui::Control&);
+  static void on_preference_menu_opening(void* self, gui::Control&);
+  static void on_preference_choice(void* self, gui::Control&);
   static void on_display_settings_item(void* self, gui::Control&);
   static void on_properties_item(void* self, gui::Control&);
   static void on_wireless_item(void* self, gui::Control&);
@@ -304,6 +324,14 @@ class ComputerManager : public gui::Frame {
   bool selected_adapter(uint32_t* id) const;
   bool selected_entry(HardwareEntry* out) const;
   void rebuild_hardware();
+  void rebuild_preferences();
+
+  // The value a context menu item of a preference picks (one per choice of the menu that is open).
+  struct PreferenceOption {
+    ComputerManager* self = nullptr;
+    PreferenceId id = PreferenceId::ColorMode;
+    uint32_t choice = 0;
+  };
 
   // The hardware tree gives Enter to the frame when Alt is held: Alt+Enter is Properties, not "open the node".
   class DeviceTree final : public gui::TreeView {
@@ -318,24 +346,28 @@ class ComputerManager : public gui::Frame {
   gui::MenuItem *copy_row_item_ = nullptr, *copy_process_row_item_ = nullptr;
   gui::MenuItem *edit_copy_item_ = nullptr, *about_item_ = nullptr;
   gui::MenuItem *menu_display_item_ = nullptr, *menu_wireless_item_ = nullptr, *menu_bluetooth_item_ = nullptr, *menu_battery_item_ = nullptr, *menu_properties_item_ = nullptr;
-  gui::MenuItem *processes_item_ = nullptr, *performance_item_ = nullptr, *hardware_item_ = nullptr, *usermode_item_ = nullptr;
+  gui::MenuItem *processes_item_ = nullptr, *performance_item_ = nullptr, *hardware_item_ = nullptr, *usermode_item_ = nullptr, *preferences_item_ = nullptr;
   gui::TabControl tabs_;
   gui::ScrollPanel core_scroll_;
-  gui::Panel processes_page_, performance_page_, hardware_page_, usermode_page_, cpu_row_, memory_row_;
-  gui::Panel hardware_search_row_;
-  gui::Label hardware_search_label_;
-  gui::TextBox hardware_search_;
+  gui::Panel processes_page_, performance_page_, hardware_page_, usermode_page_, preferences_page_, cpu_row_, memory_row_;
+  gui::Panel hardware_search_row_, preference_search_row_;
+  gui::Label hardware_search_label_, preference_search_label_;
+  gui::TextBox hardware_search_, preference_search_;
   DeviceTree tree_;
-  gui::ContextMenu display_menu_, adapter_menu_, wireless_menu_, device_menu_, monitor_menu_, bluetooth_menu_, battery_menu_;
+  gui::TreeView preference_tree_;
+  gui::ContextMenu display_menu_, adapter_menu_, wireless_menu_, device_menu_, monitor_menu_, bluetooth_menu_, battery_menu_, preference_menu_;
   gui::MenuItem *device_properties_item_ = nullptr, *monitor_properties_item_ = nullptr, *monitor_settings_item_ = nullptr, *bluetooth_properties_item_ = nullptr, *bluetooth_settings_item_ = nullptr;
   gui::MenuItem *battery_settings_item_ = nullptr, *battery_properties_item_ = nullptr;
   gui::MenuItem *display_settings_item_ = nullptr, *properties_item_ = nullptr, *wireless_properties_item_ = nullptr, *wireless_adapter_item_ = nullptr;
-  gui::Label hardware_info_;
+  gui::Label hardware_info_, preference_info_;
   IHardwareInventory* inventory_ = nullptr;
+  Preferences* preferences_ = nullptr;
   gui::Handler open_display_settings_, open_network_properties_, open_wireless_properties_, open_device_properties_, open_bluetooth_properties_, open_battery_settings_;
   HardwareGroup device_group_ = HardwareGroup::System;
   uint32_t properties_adapter_ = 0;
   int32_t group_nodes_[kHardwareGroupCount] = {};
+  int32_t preference_group_nodes_[kPreferenceCategoryCount] = {};
+  PreferenceOption preference_options_[kMaxPreferenceOptions];
   gui::Label cpu_title_, cpu_value_, memory_title_, memory_value_, info_;
   gui::LevelMeter cpu_meter_, memory_meter_;
   gui::DataGrid grid_, process_grid_;
@@ -343,9 +375,11 @@ class ComputerManager : public gui::Frame {
   List<UniquePointer<CoreRow>> core_rows_;
   Model model_;
   ProcessModel process_model_;
-  String hardware_filter_;
+  String hardware_filter_, preference_filter_;
   uint32_t group_open_mask_ = 0, group_had_mask_ = 0;   // the groups that were open, and those that were there at all (unfiltered)
+  uint32_t preference_open_mask_ = 0, preference_had_mask_ = 0;
   bool tree_filtered_ = false;
+  bool preference_tree_filtered_ = false;
   ISystemMonitor* monitor_ = nullptr;
   List<TaskCore> previous_cores_;
   List<Previous> previous_threads_, previous_processes_;

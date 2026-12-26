@@ -1201,6 +1201,7 @@ add_executable(BOOTX64
   src/Gui/Controls/ColorSpectrum.cpp
   src/Desktop/ComputerManager.cpp
   src/Desktop/HardwareInventory.cpp
+  src/Desktop/Preferences.cpp
   src/Desktop/Notepad.cpp
   src/Desktop/Spreadsheet.cpp
   src/Desktop/WordProcessor.cpp

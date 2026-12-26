@@ -84,6 +84,7 @@
 #include "Desktop/ProgramLauncher.hpp"
 #include "Desktop/Terminal.hpp"
 #include "Desktop/ComputerManager.hpp"
+#include "Desktop/Preferences.hpp"
 #include "Desktop/SystemInstaller.hpp"
 #include "Desktop/RemoteApps.hpp"
 #include "Desktop/Win32Windows.hpp"
@@ -459,6 +460,11 @@ class Desktop {
   gui::Point pointer() const { return input_.cursor(); }
   // The devices of the machine for the computer manager's Hardware tab (nullptr: none). It must outlive the desktop.
   void set_hardware_inventory(IHardwareInventory* inventory) { computer_manager_.set_hardware_inventory(inventory); }
+  // The desktop's colors: light (the default) or dark. Kept in the settings ("appearance"/"dark_mode") once set_settings() was called.
+  void set_dark_mode(bool dark);
+  bool dark_mode() const { return preferences_.dark_mode(); }
+  const gui::Theme& theme() const { return theme_; }
+  Preferences& preferences() { return preferences_; }
   // What the generic Properties window of a device tells (nullptr: none). It must outlive the desktop.
   void set_device_details(IDeviceDetails* details) { device_properties_.set_details(details); }
   // Opens the Properties window of a device (its kind and number: HardwareEntry::group and ::id), or brings it forward showing that device. It is
@@ -522,6 +528,8 @@ class Desktop {
 
  private:
   static void on_paint(void* self, gui::Control&);
+  static void on_preference_changed(void* self, PreferenceId id, uint32_t value);
+  void apply_color_mode(uint32_t option);
   static void on_media_player(void* self, gui::Control&);
   static void on_graphics_test(void* self, gui::Control&);
   static void on_text_editor(void* self, gui::Control&);
@@ -662,6 +670,7 @@ class Desktop {
 
   allocators::IAllocator& allocator_;
   gui::Theme theme_;
+  Preferences preferences_;
   gui::Window window_;
   gui::InputPump input_;
   gui::RenderLoop render_loop_;

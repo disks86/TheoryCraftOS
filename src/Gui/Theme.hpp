@@ -48,4 +48,32 @@ struct Theme {
   uint32_t error_text = 0xFFFFFFFF;
 };
 
+// The colors of the dark look: the same pairs as above, dark surfaces with light text.
+inline Theme dark_theme() {
+  Theme t;
+  t.desktop = 0xFF18242E;
+  t.desktop_text = 0xFF2C4458;
+  t.face = 0xFF2C2C2C;
+  t.highlight = 0xFF5A5A5A;
+  t.light = 0xFF444444;
+  t.shadow = 0xFF1E1E1E;
+  t.dark = 0xFF101010;
+  t.text = 0xFFE6E6E6;
+  t.disabled_text = 0xFF8C8C8C;
+  t.field = 0xFF1E1E1E;
+  t.selection = 0xFF2D6BB5;
+  t.selection_text = 0xFFFFFFFF;
+  t.title = 0xFF1E3A5F;
+  t.title_text = 0xFFFFFFFF;
+  t.inactive_title = 0xFF3A3A3A;
+  t.inactive_title_text = 0xFFB4B4B4;
+  t.information = 0xFF1E66C1;
+  t.information_text = 0xFFFFFFFF;
+  t.warning = 0xFFD9A400;
+  t.warning_text = 0xFF000000;
+  t.error = 0xFFC62828;
+  t.error_text = 0xFFFFFFFF;
+  return t;
+}
+
 }  // namespace gui

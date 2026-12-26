@@ -1771,7 +1771,7 @@ static void test_computer_manager() {
     CHECK(tm.memory_label().text().equals("512.0 MB / 1.0 GB") && tm.memory_meter().level() == 50);
     CHECK(tm.info_label().text().equals("Threads: 3   Cores: 2   Uptime: 00:00:01"));
     CHECK(tm.core_meter(0) && tm.core_meter(1) && !tm.core_meter(2) && tm.core_label(0)->text().equals("0%"));
-    CHECK(tm.tabs().page_count() == 4 && tm.tabs().page_title(0).equals("Threads") && tm.tabs().page_title(1).equals("Performance") && tm.tabs().page_title(2).equals("Hardware") && tm.tabs().page_title(3).equals("Programs") && tm.tabs().selected_page() == 0);
+    CHECK(tm.tabs().page_count() == 5 && tm.tabs().page_title(0).equals("Threads") && tm.tabs().page_title(1).equals("Performance") && tm.tabs().page_title(2).equals("Hardware") && tm.tabs().page_title(3).equals("Programs") && tm.tabs().page_title(4).equals("Preferences") && tm.tabs().selected_page() == 0);
 
     // The GPU, its memory and the temperatures: unknown figures read n/a, known ones fill their meters.
     CHECK(tm.gpu_label().text().equals("Not available") && tm.vram_label().text().equals("Not available") && tm.gpu_temp_label().text().equals("Not available"));
@@ -2344,6 +2344,100 @@ static void test_hardware_tab() {
     CHECK(tree.node_count() == 0 && tm.hardware_info().text().find(StringView("No hardware")) != StringView::npos);
     w.render();
     mgr.remove_window(&tm);
+  }
+  CHECK(a.live == 0);
+}
+
+static void test_preferences_tab() {
+  TestAllocator a;
+  {
+    Screen screen(a, 800, 700);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {800, 700});
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    desktop::Preferences prefs;
+    uint32_t applied = 0;
+    struct Apply {
+      static void fn(void* self, desktop::PreferenceId id, uint32_t value) {
+        if (id == desktop::PreferenceId::ColorMode) *static_cast<uint32_t*>(self) = value + 1;
+      }
+    };
+    prefs.set_applier(&Apply::fn, &applied);
+    desktop::ComputerManager tm(a);
+    tm.set_preferences(&prefs);
+    CHECK(mgr.add_window(&tm));
+    CHECK(choose(w, tm.menu_bar(), "View", "Preferences") && tm.tabs().selected_page() == 4 && tm.menu_bar().find_item("View", "Preferences")->checked());
+    w.layout();
+    TreeView& tree = tm.preference_tree();
+    CHECK(tree.child_count(-1) == 1 && tm.preference_group_node(desktop::PreferenceCategory::Appearance) >= 0);
+    const int32_t group = tm.preference_group_node(desktop::PreferenceCategory::Appearance);
+    CHECK(tree.node_text(group).equals("Appearance") && tree.expanded(group) && tree.child_count(group) == 1);
+    const int32_t item = tree.child_at(group, 0);
+    CHECK(tree.node_text(item).equals("Color mode") && tree.node_note(item).equals("Light"));
+    tree.select(item);
+    CHECK(tm.preference_info().text().equals("Use light or dark colors for windows, the desktop and the controls."));
+    // Enter picks the other value (dark), calls the applier and updates the value shown beside the name.
+    w.set_focus(&tree);
+    press(w, key::kEnter);
+    CHECK(prefs.dark_mode() && prefs.selected(desktop::PreferenceId::ColorMode) == 1 && applied == 2 && tree.node_note(tree.selected()).equals("Dark"));
+    // The item's menu lists its values with the chosen one marked; picking Light goes back.
+    const Point at = node_point(tree, item);
+    right_click(w, at.x, at.y);
+    CHECK(tm.preference_menu().open() && tm.preference_menu().find_item("Light") && tm.preference_menu().find_item("Dark") &&
+          tm.preference_menu().find_item("Dark")->checked() && !tm.preference_menu().find_item("Light")->checked());
+    w.close_popup();
+    CHECK(choose_context(w, tm.preference_menu(), at.x, at.y, "Light") && !prefs.dark_mode() && applied == 1 && tree.node_note(tree.selected()).equals("Light"));
+    // Search filters the categories and preferences like the Hardware tab.
+    tm.preference_search().set_text("APPEAR");
+    CHECK(tree.child_count(-1) == 1 && tree.child_count(tm.preference_group_node(desktop::PreferenceCategory::Appearance)) == 1);
+    tm.preference_search().set_text("color");
+    CHECK(tree.child_count(-1) == 1 && tree.child_count(tm.preference_group_node(desktop::PreferenceCategory::Appearance)) == 1);
+    tm.preference_search().set_text("zzz");
+    CHECK(tree.node_count() == 0);
+    tm.preference_search().set_text("");
+    CHECK(tree.child_count(-1) == 1 && tree.child_count(tm.preference_group_node(desktop::PreferenceCategory::Appearance)) == 1);
+    tm.set_preferences(nullptr);
+    CHECK(tree.node_count() == 0 && tm.preference_info().text().equals("No preferences are available."));
+    w.render();
+    mgr.remove_window(&tm);
+  }
+  CHECK(a.live == 0);
+  // The desktop applies the choice to its colors and keeps it in the system settings across a restart.
+  {
+    filesystem::RamFileSystem fs(a);
+    database::local::LocalDatabase system_db(a, &fs, "/AppStore/System/system.db");
+    system_db.open();
+    database::local::SystemSettings settings(a, system_db);
+    {
+      Screen screen(a, 800, 600);
+      desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
+      d.set_settings(&settings);
+      CHECK(!d.dark_mode() && d.theme().face == Theme().face);
+      d.set_dark_mode(true);
+      CHECK(d.dark_mode() && d.theme().face == gui::dark_theme().face && d.theme().field == gui::dark_theme().field && settings.get_bool("appearance", "dark_mode", false));
+      d.set_dark_mode(false);
+      CHECK(!d.dark_mode() && d.theme().face == Theme().face && !settings.get_bool("appearance", "dark_mode", true));
+      d.set_dark_mode(true);
+    }
+    {
+      Screen screen(a, 800, 600);
+      desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
+      d.set_settings(&settings);
+      CHECK(d.dark_mode() && d.theme().face == gui::dark_theme().face);
+      d.open_computer_manager();
+      desktop::ComputerManager& cm = d.computer_manager();
+      cm.tabs().select_page(4);
+      d.window().layout();
+      const int32_t group = cm.preference_group_node(desktop::PreferenceCategory::Appearance);
+      const int32_t item = group >= 0 ? cm.preference_tree().child_at(group, 0) : -1;
+      CHECK(item >= 0 && cm.preference_tree().node_note(item).equals("Dark"));
+      cm.preference_tree().select(item);
+      d.window().set_focus(&cm.preference_tree());
+      press(d.window(), key::kEnter);
+      CHECK(!d.dark_mode() && d.theme().face == Theme().face && !settings.get_bool("appearance", "dark_mode", true));
+    }
   }
   CHECK(a.live == 0);
 }
@@ -11700,6 +11794,7 @@ int main() {
   test_split_view();
   test_tab_control_closing();
   test_hardware_tab();
+  test_preferences_tab();
   test_network_properties();
   test_wireless_properties();
   test_wireless_menu();

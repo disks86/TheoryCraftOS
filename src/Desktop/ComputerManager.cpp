@@ -82,17 +82,22 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
       performance_page_(allocator),
       hardware_page_(allocator),
       usermode_page_(allocator),
+      preferences_page_(allocator),
       cpu_row_(allocator),
       memory_row_(allocator),
       hardware_search_row_(allocator),
+      preference_search_row_(allocator),
       hardware_search_label_(allocator),
+      preference_search_label_(allocator),
       hardware_search_(allocator),
+      preference_search_(allocator),
       cpu_title_(allocator),
       cpu_value_(allocator),
       memory_title_(allocator),
       memory_value_(allocator),
       info_(allocator),
       tree_(allocator),
+      preference_tree_(allocator),
       display_menu_(allocator),
       adapter_menu_(allocator),
       wireless_menu_(allocator),
@@ -100,7 +105,9 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
       monitor_menu_(allocator),
       bluetooth_menu_(allocator),
       battery_menu_(allocator),
+      preference_menu_(allocator),
       hardware_info_(allocator),
+      preference_info_(allocator),
       cpu_meter_(allocator),
       memory_meter_(allocator),
       grid_(allocator),
@@ -116,12 +123,14 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
       model_(allocator),
       process_model_(allocator),
       hardware_filter_(allocator),
+      preference_filter_(allocator),
       previous_cores_(allocator),
       previous_threads_(allocator),
       previous_processes_(allocator) {
   buffer_ = allocate_view<TaskThread>(allocator, kMaxThreads);
   process_buffer_ = allocate_view<TaskProcess>(allocator, kMaxProcesses);
   for (int32_t& node : group_nodes_) node = -1;
+  for (int32_t& node : preference_group_nodes_) node = -1;
   set_title("Computer Manager");
   set_bounds({90, 40, 480, 544});
   set_padding(Insets::all(4));
@@ -136,6 +145,7 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
     performance_item_ = view->add_item("Performance", {&ComputerManager::on_show_performance, this});
     hardware_item_ = view->add_item("Hardware", {&ComputerManager::on_show_hardware, this});
     usermode_item_ = view->add_item("Programs", {&ComputerManager::on_show_usermode, this});
+    preferences_item_ = view->add_item("Preferences", {&ComputerManager::on_show_preferences, this});
   }
   // The commands of the selected device: what its context menu has, in the same order, Properties last.
   if (Menu* device = menu_.add_menu("Device")) {
@@ -268,11 +278,38 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
   hardware_page_.add(&hardware_info_);
   hardware_page_.add(&tree_);
 
+  // The Preferences tab: the same searchable tree, for the preferences grouped by category.
+  preferences_page_.set_style(PanelStyle::Transparent);
+  preferences_page_.set_padding(Insets::all(4));
+  preference_search_row_.set_style(PanelStyle::Transparent);
+  preference_search_row_.set_dock(DockStyle::Top);
+  preference_search_row_.set_size(0, Painter::kControlHeight + 4);
+  preference_search_row_.set_padding({0, 0, 0, 4});
+  preference_search_label_.set_text("Search:");
+  preference_search_label_.set_dock(DockStyle::Left);
+  preference_search_label_.set_size(Painter::text_width("Search:") + 8, 0);
+  preference_search_.set_dock(DockStyle::Fill);
+  preference_search_.set_max_length(100);
+  preference_search_.on_changed(Handler::immediate(&ComputerManager::on_preference_search, this));
+  preference_search_row_.add(&preference_search_label_);
+  preference_search_row_.add(&preference_search_);
+  preference_info_.set_dock(DockStyle::Bottom);
+  preference_info_.set_size(0, 22);
+  preference_tree_.set_dock(DockStyle::Fill);
+  preference_tree_.on_selection_changed(Handler::immediate(&ComputerManager::on_preference_selection, this));
+  preference_tree_.on_activated(Handler::immediate(&ComputerManager::on_preference_activate, this));
+  preference_tree_.set_context_menu(&preference_menu_);   // (a preference node says it has the menu; see TreeView)
+  preference_menu_.on_opening(Handler::immediate(&ComputerManager::on_preference_menu_opening, this));
+  preferences_page_.add(&preference_search_row_);
+  preferences_page_.add(&preference_info_);
+  preferences_page_.add(&preference_tree_);
+
   processes_page_.add(&grid_);
   tabs_.add_page("Threads", &processes_page_);
   tabs_.add_page("Performance", &performance_page_);
   tabs_.add_page("Hardware", &hardware_page_);
   tabs_.add_page("Programs", &usermode_page_);
+  tabs_.add_page("Preferences", &preferences_page_);
   add(&menu_);
   add(&tabs_);
   on_tab_changed(this, tabs_);
@@ -292,6 +329,7 @@ void ComputerManager::on_tab_changed(void* self, Control&) {  // the View menu s
   if (t->performance_item_) t->performance_item_->set_checked(t->tabs_.selected_page() == 1);
   if (t->hardware_item_) t->hardware_item_->set_checked(t->tabs_.selected_page() == 2);
   if (t->usermode_item_) t->usermode_item_->set_checked(t->tabs_.selected_page() == 3);
+  if (t->preferences_item_) t->preferences_item_->set_checked(t->tabs_.selected_page() == 4);
   t->update_commands();
 }
 
@@ -373,6 +411,7 @@ void ComputerManager::setup_stat_row(CoreRow& r, const char* title) {
 void ComputerManager::on_show_performance(void* self, Control&) { static_cast<ComputerManager*>(self)->tabs_.select_page(1); }
 void ComputerManager::on_show_hardware(void* self, Control&) { static_cast<ComputerManager*>(self)->tabs_.select_page(2); }
 void ComputerManager::on_show_usermode(void* self, Control&) { static_cast<ComputerManager*>(self)->tabs_.select_page(3); }
+void ComputerManager::on_show_preferences(void* self, Control&) { static_cast<ComputerManager*>(self)->tabs_.select_page(4); }
 void ComputerManager::on_display_settings_item(void* self, Control&) {
   auto* t = static_cast<ComputerManager*>(self);
   t->fire(t->open_display_settings_);
@@ -543,6 +582,156 @@ void ComputerManager::on_hardware_selection(void* self, Control&) {
     if (t->inventory_->entry(tag, &e)) text.assign(e.detail[0] ? StringView(e.detail) : StringView(e.name));
   }
   t->hardware_info_.set_text(text.view());
+}
+
+// --- The Preferences tab ------------------------------------------------------------------------------
+
+void ComputerManager::set_preferences(Preferences* preferences) {
+  UiGuard lock(this);
+  preferences_ = preferences;
+  preference_tree_.clear();
+  for (int32_t& node : preference_group_nodes_) node = -1;
+  preference_open_mask_ = preference_had_mask_ = 0;
+  preference_tree_filtered_ = false;
+  rebuild_preferences();
+}
+
+void ComputerManager::refresh_preferences() { rebuild_preferences(); }
+
+int32_t ComputerManager::preference_group_node(PreferenceCategory category) const {
+  const uint32_t g = static_cast<uint32_t>(category);
+  return g < kPreferenceCategoryCount ? preference_group_nodes_[g] : -1;
+}
+
+// Fills the tree from the preferences: the categories that have preferences, in a fixed order, each with its preferences and their current values
+// beside their names. What was open and what was selected stays so (the first time, every category is open). While the Search box has text only
+// matching categories and preferences are shown, with every shown category open; clearing the text brings back the same open and closed categories.
+void ComputerManager::rebuild_preferences() {
+  UiGuard lock(this);
+  if (!preference_tree_filtered_) {
+    preference_open_mask_ = 0;
+    preference_had_mask_ = 0;
+    for (uint32_t g = 0; g < kPreferenceCategoryCount; ++g)
+      if (preference_group_nodes_[g] >= 0) {
+        preference_had_mask_ |= 1u << g;
+        if (preference_tree_.expanded(preference_group_nodes_[g])) preference_open_mask_ |= 1u << g;
+      }
+  }
+  const bool filtering = !preference_filter_.empty();
+  const StringView query = preference_filter_.view();
+  String selected_name(allocator());
+  uint32_t selected_tag = ~0u;
+  if (preference_tree_.selected() >= 0) {
+    selected_name.assign(preference_tree_.node_text(preference_tree_.selected()));
+    selected_tag = preference_tree_.node_tag(preference_tree_.selected());
+  }
+  preference_tree_.clear();
+  for (int32_t& node : preference_group_nodes_) node = -1;
+  if (!preferences_) {
+    preference_info_.set_text("No preferences are available.");
+    return;
+  }
+  const uint32_t count = preferences_->count();
+  for (uint32_t g = 0; g < kPreferenceCategoryCount; ++g) {
+    int32_t node = -1;
+    const bool group_match = filtering && MenuPopup::fuzzy_match(query, StringView(preference_category_name(static_cast<PreferenceCategory>(g))));
+    for (uint32_t i = 0; i < count; ++i) {
+      PreferenceEntry e;
+      if (!preferences_->entry(i, &e) || static_cast<uint32_t>(e.category) != g) continue;
+      if (filtering && !group_match && !MenuPopup::fuzzy_match(query, StringView(e.name))) continue;
+      if (node < 0) {
+        node = preference_tree_.add_node(-1, preference_category_name(static_cast<PreferenceCategory>(g)), 0x10000u | g, ItemIcon::Folder);
+        if (node < 0) break;
+        preference_group_nodes_[g] = node;
+      }
+      const int32_t item = preference_tree_.add_node(node, e.name, i, ItemIcon::File);
+      if (item < 0) continue;
+      preference_tree_.set_node_note(item, e.value);
+      preference_tree_.set_activatable(item, true);
+      preference_tree_.set_node_menu(item, &preference_menu_);
+    }
+    if (node < 0) continue;
+    if (filtering || !(preference_had_mask_ & (1u << g)) || (preference_open_mask_ & (1u << g))) preference_tree_.set_expanded(node, true);
+  }
+  preference_tree_filtered_ = filtering;
+  for (uint32_t n = 0; selected_tag != ~0u && n < preference_tree_.node_count(); ++n) {
+    const bool group = (selected_tag & 0x10000u) != 0;
+    if ((group && preference_tree_.node_tag(static_cast<int32_t>(n)) == selected_tag) ||
+        (!group && preference_tree_.node_tag(static_cast<int32_t>(n)) < 0x10000u && preference_tree_.node_text(static_cast<int32_t>(n)).equals(selected_name.view()))) {
+      preference_tree_.select(static_cast<int32_t>(n));
+      break;
+    }
+  }
+  if (preference_tree_.selected() < 0 && preference_tree_.node_count()) preference_tree_.select(0);
+  on_preference_selection(this, preference_tree_);
+}
+
+void ComputerManager::on_preference_search(void* self, Control&) {
+  auto* t = static_cast<ComputerManager*>(self);
+  t->preference_filter_.assign(t->preference_search_.text().trimmed());
+  t->rebuild_preferences();
+}
+
+void ComputerManager::on_preference_selection(void* self, Control&) {
+  auto* t = static_cast<ComputerManager*>(self);
+  const int32_t node = t->preference_tree_.selected();
+  if (node < 0 || !t->preferences_) {
+    t->preference_info_.set_text(StringView());
+    return;
+  }
+  const uint32_t tag = t->preference_tree_.node_tag(node);
+  String text(t->allocator());
+  if (tag & 0x10000u) {
+    String count(t->allocator());
+    count.append_uint(t->preference_tree_.child_count(node));
+    const bool one = t->preference_tree_.child_count(node) == 1;
+    format_message(&text, one ? "%1 preference" : "%1 preferences", count.view());
+  } else {
+    PreferenceEntry e;
+    if (t->preferences_->entry(tag, &e)) text.assign(e.detail);
+  }
+  t->preference_info_.set_text(text.view());
+}
+
+// Enter or a double click on a preference picks its next value (two values: the other one).
+void ComputerManager::on_preference_activate(void* self, Control&) {
+  auto* t = static_cast<ComputerManager*>(self);
+  if (!t->preferences_) return;
+  const int32_t node = t->preference_tree_.selected();
+  if (node < 0) return;
+  const uint32_t tag = t->preference_tree_.node_tag(node);
+  if (tag & 0x10000u) return;
+  PreferenceEntry e;
+  if (!t->preferences_->entry(tag, &e) || e.choices < 2) return;
+  if (t->preferences_->choose(e.id, (e.selected + 1) % e.choices)) t->rebuild_preferences();
+}
+
+// The menu of a preference lists its values, the chosen one marked: the menu is filled when it opens, for the selected preference.
+void ComputerManager::on_preference_menu_opening(void* self, Control&) {
+  auto* t = static_cast<ComputerManager*>(self);
+  Menu& menu = t->preference_menu_.menu();
+  while (menu.item_count() > 0) (void)menu.remove_item(menu.item(0));
+  const int32_t node = t->preference_tree_.selected();
+  if (node < 0 || !t->preferences_) return;
+  const uint32_t tag = t->preference_tree_.node_tag(node);
+  if (tag & 0x10000u) return;
+  PreferenceEntry e;
+  if (!t->preferences_->entry(tag, &e)) return;
+  const uint32_t choices = e.choices < kMaxPreferenceOptions ? e.choices : kMaxPreferenceOptions;
+  for (uint32_t i = 0; i < choices; ++i) {
+    t->preference_options_[i] = {t, e.id, i};
+    MenuItem* item = t->preference_menu_.add_item(StringView(e.options[i]), {&ComputerManager::on_preference_choice, &t->preference_options_[i]});
+    if (!item) continue;
+    item->radio = true;
+    item->set_checked(i == e.selected);
+  }
+}
+
+void ComputerManager::on_preference_choice(void* self, Control&) {
+  auto* option = static_cast<PreferenceOption*>(self);
+  if (!option || !option->self || !option->self->preferences_) return;
+  ComputerManager* t = option->self;
+  if (t->preferences_->choose(option->id, option->choice)) t->rebuild_preferences();
 }
 
 ComputerManager::~ComputerManager() {

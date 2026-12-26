@@ -338,6 +338,8 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   display_settings_.set_confirm_dialog(&display_confirm_dialog_);
   display_settings_.set_pauser(&Desktop::pause_drawing_thunk, this);
   display_settings_.set_notice_dialog(&notice_dialog_);
+  preferences_.set_applier(&Desktop::on_preference_changed, this);
+  computer_manager_.set_preferences(&preferences_);
   computer_manager_.on_open_display_settings({&Desktop::on_display_settings, this});
   computer_manager_.on_open_network_properties({&Desktop::on_network_properties, this});
   computer_manager_.on_open_wireless_properties({&Desktop::on_wireless_properties, this});
@@ -875,6 +877,7 @@ void Desktop::set_databases(database::DatabaseManager* databases) {
 void Desktop::set_settings(database::local::SystemSettings* settings, StringView database_url) {
   window_.locked([&] {
     settings_ = settings;
+    preferences_.load(settings);
     sessions_ = settings ? UniquePointer<SessionStore>::make(allocator_, allocator_, settings->database()) : UniquePointer<SessionStore>();
     browser_store_ = settings ? UniquePointer<BrowserStore>::make(allocator_, allocator_, settings->database()) : UniquePointer<BrowserStore>();
     // The saved database connections: one list, shared by all Database windows. (The windows let go of the old one before it is gone.)
@@ -1188,6 +1191,21 @@ uint32_t Desktop::paint_count() const {
   for (const auto& e : extra_paints_) n += e->manager() ? 1 : 0;
   return n;
 }
+
+void Desktop::on_preference_changed(void* self, PreferenceId id, uint32_t value) {
+  auto* d = static_cast<Desktop*>(self);
+  if (id == PreferenceId::ColorMode) d->apply_color_mode(value);
+}
+
+void Desktop::apply_color_mode(uint32_t option) {
+  window_.locked([&] {
+    theme_ = option == 1 ? gui::dark_theme() : gui::Theme();
+    computer_manager_.refresh_preferences();
+    window_.mark_dirty();
+  });
+}
+
+void Desktop::set_dark_mode(bool dark) { preferences_.choose(PreferenceId::ColorMode, dark ? 1 : 0); }
 
 void Desktop::open_computer_manager() {
   if (computer_manager_.manager()) {
