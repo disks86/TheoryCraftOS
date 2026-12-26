@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "Bible/Download.hpp"
 #include "Bible/Library.hpp"
 #include "Bible/Search.hpp"
 #include "FileSystem/Ram/RamFileSystem.hpp"
@@ -63,6 +64,7 @@ struct TestAllocator final : allocators::IAllocator {
 };
 
 StringView sv(const std::string& s) { return StringView(s.data(), s.size()); }
+ConstByteView cb(const std::string& s) { return ConstByteView(reinterpret_cast<const uint8_t*>(s.data()), s.size()); }
 std::string str(StringView v) { return std::string(v.data(), v.size()); }
 
 // --------------------------------------------------------------------------------------------------------------------- References
@@ -513,7 +515,7 @@ void test_sword(TestAllocator& a) {
   }
   // --- What is refused, and why
   const auto conf_zip = [&](const std::string& conf) { return make_zip(a, {{"mods.d/x.conf", conf}}); };
-  w.put("/m/SwordLocked.zip", conf_zip("[X]\nModDrv=RawText\nDataPath=./modules/x/\nCipherKey=secret\n"));
+  w.put("/m/SwordLocked.zip", conf_zip("[X]\nModDrv=RawText\nDataPath=./modules/x/\nCipherKey=\n"));
   CHECK(w.status_of("SwordLocked.zip") == ModuleStatus::Locked);
   w.put("/m/SwordLzss.zip", conf_zip("[X]\nModDrv=zText\nCompressType=LZSS\nDataPath=./modules/x/\n"));
   w.put("/m/SwordVulgate.zip", conf_zip("[X]\nModDrv=RawText\nVersification=Vulgate\nDataPath=./modules/x/\n"));
@@ -615,6 +617,264 @@ void test_modules(TestAllocator& a) {
   CHECK(w.status_of("Bytes.bblx") == ModuleStatus::Damaged && w.status_of("Empty.bblx") == ModuleStatus::Damaged);
   for (int s = 0; s <= static_cast<int>(ModuleStatus::OutOfMemory); ++s) CHECK(module_status_text(static_cast<ModuleStatus>(s))[0] != 0);
   CHECK(is_module_name("a.BBLX") && is_module_name("a.b.cmti") && is_module_name("x.bbl") && !is_module_name("x.top") && !is_module_name("x.txt") && !is_module_name("bblx") && !is_module_name("x.bblz"));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------- Downloads
+
+struct FakeNetwork final : maps::IMapNetwork {
+  struct Page {
+    std::string url, body;
+    uint32_t status = 200;
+  };
+  std::vector<Page> pages;
+  std::string file_url, file_body, error = "connection lost";
+  size_t fail_at = 0, chunk = 4096;
+  bool fetch(StringView url, uint64_t max_bytes, String* body, uint32_t* status) override {
+    *status = 0;
+    for (const Page& page : pages) {
+      if (!url.equals(sv(page.url))) continue;
+      *status = page.status;
+      if (page.status != 200 || page.body.size() > max_bytes) return page.status == 200 ? false : body->assign(StringView());
+      return body->assign(sv(page.body));
+    }
+    *status = 404;
+    return body->assign(StringView());
+  }
+  bool download(StringView url, uint64_t offset, uint64_t bytes, uint64_t* start, Sink sink, void* context, const bool* cancel) override {
+    if (!url.equals(sv(file_url)) || offset > file_body.size()) {
+      error = "not found";
+      return false;
+    }
+    if (start) *start = offset;
+    size_t end = file_body.size();
+    if (bytes && offset + bytes < end) end = static_cast<size_t>(offset + bytes);
+    if (fail_at && fail_at < end) end = fail_at;
+    while (offset < end) {
+      if (cancel && *cancel) {
+        error = "stopped";
+        return false;
+      }
+      const size_t n = end - offset < chunk ? end - offset : chunk;
+      if (!sink(context, ConstByteView(reinterpret_cast<const uint8_t*>(file_body.data() + offset), n))) return false;
+      offset += n;
+    }
+    if (fail_at) {
+      error = "the connection was lost";
+      return false;
+    }
+    return true;
+  }
+  StringView last_error() const override { return sv(error); }
+};
+
+std::string tar_header(const std::string& name, const std::string& data, char type) {
+  std::string h(512, '\0');
+  const size_t name_len = name.size() < 99 ? name.size() : 99;
+  for (size_t i = 0; i < name_len; ++i) h[i] = name[i];
+  const auto octal = [&](size_t at, size_t len, uint64_t value) {
+    for (size_t i = 0; i < len; ++i) h[at + i] = '0';
+    h[at + len - 1] = '\0';
+    for (size_t i = len - 1; i > 0 && value; --i) {
+      h[at + i - 1] = static_cast<char>('0' + value % 8);
+      value /= 8;
+    }
+  };
+  octal(100, 8, 0644);
+  octal(108, 8, 0);
+  octal(116, 8, 0);
+  octal(124, 12, data.size());
+  octal(136, 12, 0);
+  h[156] = type;
+  const char magic[] = "ustar";
+  for (size_t i = 0; i < 5; ++i) h[257 + i] = magic[i];
+  h[263] = '0';
+  h[264] = '0';
+  for (size_t i = 148; i < 156; ++i) h[i] = ' ';
+  unsigned sum = 0;
+  for (unsigned char c : h) sum += c;
+  for (size_t i = 0; i < 6; ++i) h[148 + 5 - i] = static_cast<char>('0' + ((sum >> (3 * i)) & 7));
+  h[154] = '\0';
+  h[155] = ' ';
+  std::string out = h;
+  out += data;
+  const size_t pad = (512 - (data.size() % 512)) % 512;
+  out.append(pad, '\0');
+  return out;
+}
+
+std::string make_tar(const std::vector<std::pair<std::string, std::string>>& files, bool directory = true) {
+  std::string out;
+  if (directory) out += tar_header("mods.d/", "", '5');
+  for (const auto& file : files) out += tar_header("mods.d/" + file.first + ".conf", file.second, '0');
+  out.append(1024, '\0');
+  return out;
+}
+
+std::string make_gzip(TestAllocator& a, const std::string& plain) {
+  ByteBuffer raw(a);
+  if (!media::deflate(ConstByteView(reinterpret_cast<const uint8_t*>(plain.data()), plain.size()), &raw, 6, a, true)) return "";
+  std::string out("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03", 10);
+  const ConstByteView bytes = raw.view();
+  out.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+  out += u32le(media::crc32(ConstByteView(reinterpret_cast<const uint8_t*>(plain.data()), plain.size())));
+  out += u32le(static_cast<uint32_t>(plain.size()));
+  return out;
+}
+
+const std::string kZipIndexHtml =
+    "<!DOCTYPE HTML><html><head><title>Index</title></head><body><table>\n"
+    "<tr><td><img alt=\"[   ]\"></td><td><a href=\"ASV.zip\">ASV.zip</a></td><td align=\"right\">2021-03-01 12:17  </td><td align=\"right\">1.0M</td><td>&nbsp;</td></tr>\n"
+    "<tr><td><img alt=\"[   ]\"></td><td><a href=\"KJV.zip\">KJV.zip</a></td><td align=\"right\">2023-07-19 04:53  </td><td align=\"right\">2.5M</td><td>&nbsp;</td></tr>\n"
+    "<tr><td><a href=\"Locked.zip\">Locked.zip</a></td><td align=\"right\">2020-01-01 00:00  </td><td align=\"right\"> 20 </td><td>&nbsp;</td></tr>\n"
+    "<tr><td><a href=\"LZSS.zip\">LZSS.zip</a></td><td align=\"right\">2020-01-01 00:00  </td><td align=\"right\"> 20 </td><td>&nbsp;</td></tr>\n"
+    "<tr><td><a href=\"Com.zip\">Com.zip</a></td><td align=\"right\">2020-01-01 00:00  </td><td align=\"right\"> 20 </td><td>&nbsp;</td></tr>\n"
+    "<tr><td><a href=\"Vulgate.zip\">Vulgate.zip</a></td><td align=\"right\">2020-01-01 00:00  </td><td align=\"right\"> 20 </td><td>&nbsp;</td></tr>\n"
+    "<tr><td><a href=\"Thml.zip\">Thml.zip</a></td><td align=\"right\">2020-01-01 00:00  </td><td align=\"right\"> 20 </td><td>&nbsp;</td></tr>\n"
+    "<tr><td><a href=\"Enc.zip\">Enc.zip</a></td><td align=\"right\">2020-01-01 00:00  </td><td align=\"right\"> 20 </td><td>&nbsp;</td></tr>\n"
+    "<tr><td><a href=\"../\">Parent Directory</a></td></tr>\n"
+    "</table></body></html>";
+
+std::string make_conf_archive(TestAllocator& a, bool directory = true) {
+  const std::vector<std::pair<std::string, std::string>> confs = {
+      {"kjv", "[KJV]\nDescription=King James Version\nLang=en\nModDrv=zText\nCompressType=ZIP\nBlockType=BOOK\nSourceType=OSIS\nVersification=KJV\nVersion=3.1\nSwordVersionDate=2023-07-19\n"},
+      {"asv", "[ASV]\nDescription=American Standard Version\nLang=en\nModDrv=RawText\nVersion=1.0\n"},
+      {"locked", "[LOCKED]\nDescription=Locked Bible\nModDrv=RawText\nCipherKey=secret\n"},
+      {"lzss", "[LZSS]\nDescription=LZSS Bible\nModDrv=zText\nCompressType=LZSS\n"},
+      {"com", "[COM]\nDescription=Commentary\nModDrv=RawCom\n"},
+      {"vulgate", "[VULGATE]\nDescription=Vulgate Bible\nModDrv=RawText\nVersification=Vulgate\n"},
+      {"thml", "[THML]\nDescription=ThML Bible\nModDrv=RawText\nSourceType=ThML\n"},
+      {"enc", "[ENC]\nDescription=Encoded Bible\nModDrv=RawText\nEncoding=GB2312\n"},
+      {"missing", "[MISSING]\nDescription=No Zip Bible\nModDrv=RawText\n"},
+  };
+  return make_gzip(a, make_tar(confs, directory));
+}
+
+void test_downloads(TestAllocator& a) {
+  World w(a);
+  CHECK(is_readable_module("KJV.zip") && is_readable_module("new.ZIP") && !is_readable_module("notes.txt") && !is_readable_module("../KJV.zip") &&
+        !is_readable_module("dir/KJV.zip") && !is_readable_module(".zip"));
+  String url(a), bad(a);
+  CHECK(repository_url("/ftpmirror/pub/sword/packages/rawzip/KJV.zip", &url) &&
+        str(url.view()) == "https://www.crosswire.org/ftpmirror/pub/sword/packages/rawzip/KJV.zip" &&
+        repository_url("https://example.com/a.zip", &url) && str(url.view()) == "https://example.com/a.zip" && !repository_url("files/x.zip", &bad));
+  (void)str(kZipIndexUrl);
+
+  const std::string archive = make_conf_archive(a);
+  CHECK(!archive.empty());
+  Offers offers(a);
+  CHECK(parse_crosswire_catalog(a, sv(kZipIndexHtml), cb(archive), &offers) && offers.count() == 2);
+  if (offers.count() == 2) {
+    CHECK(offers[0]->title.view().equals("American Standard Version") && offers[0]->caption.view().equals("ASV") && offers[0]->language.view().equals("en") &&
+          offers[0]->bytes == 1048576 && offers[0]->files.count() == 1 && offers[0]->files[0].name.view().equals("ASV.zip") &&
+          offers[0]->files[0].url.view().equals("https://www.crosswire.org/ftpmirror/pub/sword/packages/rawzip/ASV.zip") && offers[0]->kind == ModuleKind::Bible);
+    CHECK(offers[1]->title.view().equals("King James Version") && offers[1]->caption.view().equals("KJV") && offers[1]->bytes == 2621440 && offers[1]->version.view().equals("3.1") &&
+          offers[1]->files.count() == 1 && offers[1]->files[0].name.view().equals("KJV.zip"));
+  }
+  // A module whose section name differs from its file name still belongs to its zip.
+  {
+    const std::string odd = make_gzip(a, make_tar({{"webster", "[Webster]\nDescription=Webster Bible\nModDrv=zText\nCompressType=ZIP\nBlockType=CHAPTER\nSourceType=OSIS\nEncoding=Latin-1\n"}}));
+    Offers one(a);
+    const std::string idx = "<tr><td><a href=\"WEBSTER.zip\">WEBSTER.zip</a></td><td align=\"right\"> 2020-01-01 00:00 </td><td align=\"right\">17K</td></tr>";
+    CHECK(parse_crosswire_catalog(a, sv(idx), cb(odd), &one) && one.count() == 1 && one[0]->caption.view().equals("Webster") && one[0]->files[0].name.view().equals("WEBSTER.zip") && one[0]->bytes == 17 * 1024);
+  }
+  // Cut short and with bytes changed: no crash, no leak.
+  for (size_t cut = 0; cut <= kZipIndexHtml.size(); cut += cut < 64 ? 1 : 13) {
+    Offers out(a);
+    (void)parse_crosswire_catalog(a, sv(kZipIndexHtml.substr(0, cut)), cb(archive), &out);
+  }
+  for (size_t cut = 0; cut <= archive.size(); cut += cut < 32 ? 1 : 7) {
+    Offers out(a);
+    (void)parse_crosswire_catalog(a, sv(kZipIndexHtml), cb(archive.substr(0, cut)), &out);
+  }
+  for (int i = 0; i < 220; ++i) {
+    std::string html = kZipIndexHtml, gz = archive;
+    if (i % 2) html[static_cast<size_t>(i * 37) % html.size()] ^= static_cast<char>(1u << (i % 8));
+    else gz[static_cast<size_t>(i * 53) % gz.size()] ^= static_cast<char>(1u << (i % 8));
+    Offers out(a);
+    (void)parse_crosswire_catalog(a, sv(html), cb(gz), &out);
+  }
+  const std::string not_gzip("not gzip");
+  CHECK(!parse_crosswire_catalog(a, sv(kZipIndexHtml), cb(not_gzip), &offers) && !parse_crosswire_catalog(a, "", cb(archive), &offers));
+
+  // The catalog through a network.
+  FakeNetwork net;
+  net.pages.push_back({kZipIndexUrl, kZipIndexHtml, 200});
+  net.pages.push_back({kConfigArchiveUrl, archive, 200});
+  Downloader downloader(a, net, w.files);
+  Offers catalog(a);
+  String error(a);
+  CHECK(downloader.catalog(nullptr, &catalog, &error) == DownloadStatus::Ok && error.empty() && catalog.count() == 2);
+  {
+    FakeNetwork bad_net;
+    bad_net.pages.push_back({kZipIndexUrl, kZipIndexHtml, 403});
+    bad_net.pages.push_back({kConfigArchiveUrl, archive, 200});
+    Offers failed(a);
+    String why(a);
+    Downloader other(a, bad_net, w.files);
+    CHECK(other.catalog(nullptr, &failed, &why) == DownloadStatus::Failed && str(why.view()).find("403") != std::string::npos && failed.count() == 0);
+  }
+  {
+    bool stop = true;
+    Offers stopped(a);
+    String why(a);
+    CHECK(downloader.catalog(&stop, &stopped, &why) == DownloadStatus::Stopped && stopped.count() == 0);
+  }
+
+  // A download: streamed into the staging file, checked as a module, and put in place.
+  Library library(a, w.registry, w.files);
+  const std::string body = make_raw_sword_zip(a);
+  CHECK(!body.empty());
+  net.file_url = std::string(kZipIndexUrl) + "RawSword.zip";
+  net.file_body = body;
+  ModuleFile file(a);
+  CHECK(file.name.assign("RawSword.zip") && file.url.assign(sv(net.file_url)));
+  file.bytes = body.size();
+  struct Observed final : IDownloadObserver {
+    uint32_t calls = 0;
+    uint64_t last_done = 0;
+    bool stop = false;
+    bool on_downloaded(const DownloadProgress& progress) override {
+      ++calls;
+      last_done = progress.done;
+      return !stop;
+    }
+  } observed;
+  String staged(a), err(a);
+  CHECK(library.staging_path("RawSword.zip", &staged) && str(staged.view()) == "/AppStore/Bible/Modules/RawSword.zip.adding");
+  CHECK(downloader.fetch(file, staged.view(), 0, 1, nullptr, &observed, &err) == DownloadStatus::Ok && observed.calls > 0 && observed.last_done == body.size() && err.empty());
+  CHECK(w.bytes(str(staged.view())) == body);
+  ModuleStatus why = ModuleStatus::Ok;
+  CHECK(library.finish_download("RawSword.zip", &why) == ImportStatus::Ok && why == ModuleStatus::Ok);
+  CHECK(library.refresh() && library.count() == 1 && library.entry(0).file.view().equals("RawSword.zip") && library.entry(0).kind == ModuleKind::Bible);
+  filesystem::DirectoryEntry entry;
+  CHECK(w.files.stat(staged.view(), &entry) == filesystem::Status::NotFound && w.files.stat("/AppStore/Bible/Modules/RawSword.zip", &entry) == filesystem::Status::Ok);
+
+  // A file that is not a module, cut short, stopped by the observer, and stopped before it starts.
+  net.file_url = std::string(kZipIndexUrl) + "Bad.zip";
+  net.file_body = "this is not a zip archive";
+  CHECK(file.name.assign("Bad.zip") && file.url.assign(sv(net.file_url)) && library.staging_path("Bad.zip", &staged));
+  CHECK(downloader.fetch(file, staged.view(), 0, 1, nullptr, nullptr, &err) == DownloadStatus::Ok && library.finish_download("Bad.zip", &why) == ImportStatus::Unreadable &&
+        why != ModuleStatus::Ok && w.files.stat(staged.view(), &entry) == filesystem::Status::NotFound);
+  net.file_url = std::string(kZipIndexUrl) + "Cut.zip";
+  net.file_body = body.substr(0, body.size() / 2);
+  net.fail_at = net.file_body.size() + 100;
+  CHECK(file.name.assign("Cut.zip") && file.url.assign(sv(net.file_url)) && library.staging_path("Cut.zip", &staged));
+  CHECK(downloader.fetch(file, staged.view(), 0, 1, nullptr, nullptr, &err) == DownloadStatus::Failed && !err.empty() &&
+        w.files.stat(staged.view(), &entry) == filesystem::Status::NotFound);
+  net.fail_at = 0;
+  net.file_url = std::string(kZipIndexUrl) + "Stop.zip";
+  net.file_body = body;
+  CHECK(file.name.assign("Stop.zip") && file.url.assign(sv(net.file_url)) && library.staging_path("Stop.zip", &staged));
+  observed.calls = 0;
+  observed.stop = true;
+  CHECK(downloader.fetch(file, staged.view(), 0, 1, nullptr, &observed, &err) == DownloadStatus::Stopped && observed.calls == 1 &&
+        w.files.stat(staged.view(), &entry) == filesystem::Status::NotFound);
+  bool cancelled = true;
+  observed.calls = 0;
+  observed.stop = false;
+  CHECK(downloader.fetch(file, staged.view(), 0, 1, &cancelled, &observed, &err) == DownloadStatus::Stopped && observed.calls == 0);
+  CHECK(!library.staging_path("../KJV.zip", &staged) && !library.staging_path("notes.txt", &staged));
+
 }
 
 // Reads everything a module can be asked for; what comes back does not matter, only that nothing breaks.
@@ -853,6 +1113,14 @@ void test_out_of_memory(TestAllocator& a) {
     List<VerseText> verses(a);
     return m.open("/m/ZipSword.zip") == ModuleStatus::Ok && m.load_contents() && m.chapter(43, 3, &verses) && verses.count() == 1;
   });
+  {
+    const std::string archive = make_conf_archive(a);
+    const std::string html = kZipIndexHtml;
+    starve("a CrossWire catalog", [&] {
+      Offers out(a);
+      return parse_crosswire_catalog(a, sv(html), cb(archive), &out) && out.count() == 2;
+    });
+  }
   starve("markup", [&] {
     Document d(a);
     List<Link> links(a);
@@ -876,6 +1144,7 @@ int main() {
   test_sword(a);
   test_search(a);
   test_library(a);
+  test_downloads(a);
   test_damage(a);
   test_out_of_memory(a);
   CHECK(a.live == 0);

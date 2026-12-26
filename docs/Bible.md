@@ -54,10 +54,16 @@ text of an e-Sword commentary.
 
 ## Where modules come from
 
+The program downloads SWORD Bibles from CrossWire's repository from inside the Bible window: choose File > Download Modules..., or open the Modules
+page. It reads CrossWire's list of `.zip` modules and the configuration of every module, and lists the Bibles this program can read (driver RawText
+or zText, ZIP compression, KJV order and OSIS text). Choose a Bible, then Download Module; it is copied into the modules folder and opened. Refresh
+List reads the list again. The list can be searched and stopped while it downloads.
+
 The program does not download modules from e-Sword's own repository. Every module that e-Sword publishes there (its free ones included, such as the
 King James Version and the American Standard Version) is encrypted by e-Sword: it carries a `sqliteplus_license` table and its text is stored in
 encrypted blobs. The program does not open locked modules and does not try to get around that lock, so a download from there could never be read. Add
-modules that are not locked instead: user-made e-Sword modules, for example, with Add Module or by opening the file in the file explorer.
+modules that are not locked instead: user-made e-Sword modules, for example, with Add Module or by opening the file in the file explorer, or a SWORD
+`.zip` module made by another program.
 
 ## Files
 

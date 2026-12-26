@@ -251,7 +251,7 @@ ModuleStatus SwordModule::read_conf(StringView member, Conf* conf) {
     } else if (key.equals_ignore_case("Encoding")) {
       if (!conf->encoding.assign(value)) [[unlikely]] return ModuleStatus::OutOfMemory;
     } else if (key.equals_ignore_case("CipherKey")) {
-      if (!value.empty()) conf->locked = true;
+      conf->locked = true;      // a CipherKey line, even empty, marks a publisher lock
     } else if (key.equals_ignore_case("Direction")) {
       conf->right_to_left = value.equals_ignore_case("RtoL");
     } else if (key.equals_ignore_case("Feature")) {

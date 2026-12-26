@@ -275,6 +275,7 @@
 #include "Hardware/Battery/ChargeLimitControls.hpp"
 #include "FileSystem/SystemLayout.hpp"
 #include "Desktop/Format.hpp"
+#include "Bible/Download.hpp"
 #include "Maps/HttpMapNetwork.hpp"
 #include "SystemAssistant.hpp"
 #include "SystemPrintService.hpp"
@@ -3905,6 +3906,8 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     if (knowledge::kLabelOffer == TCOS_KNOWLEDGE_SELFTEST) knowledge_host.network = knowledge_host.lists = &pretended_labels;
 #endif
     desktop.set_knowledge_host(knowledge_host);
+    maps::HttpMapNetwork bible_network(shared_allocator, &web_tls, "TheoryCraftOS-Bible/1.0", bible::kRepositoryReferer);      // SWORD module downloads (docs/Bible.md)
+    desktop.set_bible_network(&bible_network);
     maps::HttpMapNetwork education_network(shared_allocator, &web_tls, "TheoryCraftOS-Education/1.0");      // Education's downloads (docs/Education.md)
     maps::HttpMapNetwork education_lists(shared_allocator, &web_tls, "TheoryCraftOS-Education/1.0");        // and the list of courses, during one
     education::EducationHost education_host;

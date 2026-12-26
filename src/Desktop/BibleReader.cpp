@@ -91,6 +91,33 @@ void set_label(Label& label, StringView text) {
 
 bool is_enter(const KeyArgs& args) { return args.usage == hardware::key::kEnter || args.usage == hardware::key::kKeypadEnter; }
 
+char lower_ascii(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; }
+
+bool contains_ignore_case(StringView text, StringView needle) {
+  if (needle.empty()) return true;
+  if (needle.size() > text.size()) return false;
+  for (uint64_t i = 0; i + needle.size() <= text.size(); ++i) {
+    bool same = true;
+    for (uint64_t j = 0; j < needle.size(); ++j)
+      if (lower_ascii(text[i + j]) != lower_ascii(needle[j])) {
+        same = false;
+        break;
+      }
+    if (same) return true;
+  }
+  return false;
+}
+
+bool offer_matches(const bible::Offer& offer, StringView filter) {
+  if (filter.empty()) return true;
+  if (contains_ignore_case(offer.title.view(), filter) || contains_ignore_case(offer.caption.view(), filter) ||
+      contains_ignore_case(offer.language.view(), filter))
+    return true;
+  for (const bible::ModuleFile& file : offer.files.view())
+    if (contains_ignore_case(file.name.view(), filter)) return true;
+  return false;
+}
+
 }  // namespace
 
 BibleReader::BibleReader(allocators::IAllocator& allocator)
@@ -138,6 +165,8 @@ BibleReader::BibleReader(allocators::IAllocator& allocator)
       search_options_(allocator),
       note_row_(allocator),
       module_row_(allocator),
+      download_filter_row_(allocator),
+      download_row_(allocator),
       previous_day_(allocator),
       today_(allocator),
       next_day_(allocator),
@@ -162,8 +191,18 @@ BibleReader::BibleReader(allocators::IAllocator& allocator)
       module_menu_(allocator),
       add_(allocator),
       remove_(allocator),
+      download_label_(allocator),
+      download_filter_(allocator),
+      download_kind_(allocator),
+      download_refresh_(allocator),
+      download_list_(allocator),
+      download_(allocator),
+      download_stop_(allocator),
+      download_hint_(allocator),
       ask_(allocator),
       question_file_(allocator),
+      offers_(allocator),
+      download_rows_(allocator),
       job_(allocator),
       worker_(allocator) {
   set_title("Bible");
@@ -244,6 +283,7 @@ void BibleReader::build_menus() {
   if (Menu* file = menu_.add_menu("File")) {
     add_item_ = file->add_item("Add Module...", {&call<&BibleReader::ask_add_module>, this}, "Ctrl+O");
     file->add_item("Show Modules", {&call<&BibleReader::show_modules>, this});
+    file->add_item("Download Modules...", {&call<&BibleReader::show_modules>, this});
     remove_item_ = file->add_item("Remove Module...", {&call<&BibleReader::ask_remove_module>, this});
     file->add_separator();
     save_note_item_ = file->add_item("Save Note", {&call<&BibleReader::save_note_now>, this}, "Ctrl+S");
@@ -406,6 +446,32 @@ void BibleReader::build_pages() {
   menu_remove_ = module_menu_.add_item("Remove Module...", {&call<&BibleReader::ask_remove_module>, this});
   module_list_.set_context_menu(&module_menu_);
   modules_page_.add(&module_list_);
+  set_label(download_label_, "Find:");
+  download_filter_.set_dock(DockStyle::Fill);
+  download_filter_.set_max_length(80);
+  download_filter_.on_changed(Handler::immediate(&call<&BibleReader::download_filter_changed>, this));
+  for (const char* kind : {"All kinds", "Bibles"}) download_kind_.add_item(kind);
+  download_kind_.set_selected_index(0);
+  download_kind_.set_size(110, 0);
+  download_kind_.on_selection_changed({&call<&BibleReader::download_filter_changed>, this});
+  set_button(download_refresh_, "Refresh List", {&call<&BibleReader::refresh_catalog>, this});
+  for (Control* part : {static_cast<Control*>(&download_label_), static_cast<Control*>(&download_filter_), static_cast<Control*>(&download_kind_),
+                        static_cast<Control*>(&download_refresh_)}) download_filter_row_.add(part);
+  add_row(download_filter_row_, modules_page_);
+  download_list_.add_column("Module", 180);
+  download_list_.add_column("Name", 80);
+  download_list_.add_column("Language", 70);
+  download_list_.add_column("Size", 65);
+  download_list_.set_view_mode(ViewMode::Details);
+  download_list_.set_size(0, 90);
+  download_list_.on_selection_changed({&call<&BibleReader::download_picked>, this});
+  download_list_.on_item_activated({&call<&BibleReader::ask_download_module>, this});
+  modules_page_.add(&download_list_);
+  set_button(download_, "Download Module", {&call<&BibleReader::ask_download_module>, this});
+  set_button(download_stop_, "Stop", Handler::immediate(&call<&BibleReader::stop_work>, this));
+  set_label(download_hint_, "Bibles from CrossWire that this program can read.");
+  for (Control* part : {static_cast<Control*>(&download_), static_cast<Control*>(&download_stop_), static_cast<Control*>(&download_hint_)}) download_row_.add(part);
+  add_row(download_row_, modules_page_);
   fill_page(module_pane_.view, modules_page_);
 
   Control* const pages[kPageCount] = {&commentary_page_, &dictionary_.page, &topics_.page, &devotions_page_, &compare_page_, &search_page_, &notes_page_, &modules_page_};
@@ -426,7 +492,7 @@ ReadingView& BibleReader::page_view(Page page) {
 void BibleReader::set_clock(const uint64_t* now_us) {
   UiGuard lock(this);
   for (Pane* pane : {&scripture_, &commentary_pane_, &devotion_pane_, &compare_pane_, &module_pane_, &dictionary_.pane, &topics_.pane}) pane->view.set_clock(now_us);
-  for (ListView* list : {&hits_, &module_list_, &dictionary_.list, &topics_.list}) list->set_clock(now_us);
+  for (ListView* list : {&hits_, &module_list_, &download_list_, &dictionary_.list, &topics_.list}) list->set_clock(now_us);
   books_.set_clock(now_us);
   note_.set_clock(now_us);
 }
@@ -1218,6 +1284,7 @@ void BibleReader::show_page(Page page) {
     tabs_.select_page(page);
   }
   refresh_page();
+  if (page == kModules) maybe_fetch_catalog();
 }
 
 void BibleReader::on_link(void* pane, Control&) {
@@ -1481,6 +1548,18 @@ void BibleReader::hit_chosen() {
   if (!(place == place_)) (void)go_to(place);
 }
 
+void BibleReader::set_network(maps::IMapNetwork* network) {
+  shut_down();
+  UiGuard lock(this);
+  network_ = network;
+  offers_.clear();
+  download_rows_.clear();
+  download_list_.clear_items();
+  catalog_loaded_ = false;
+  catalog_tried_ = false;
+  update_buttons();
+}
+
 void BibleReader::ask_add_module() {
   WindowManager* m = manager();
   if (!file_dialog_ || !m || !store_) return;
@@ -1588,6 +1667,308 @@ bool BibleReader::on_copied(uint64_t done, uint64_t all) {
   return true;
 }
 
+// --- Downloading from CrossWire's SWORD repository ------------------------------------------------------------------------------------------
+
+void BibleReader::maybe_fetch_catalog() {
+  Guard modules(modules_lock_);
+  if (!store_ || !loaded_) return;
+  {
+    UiGuard lock(this);
+    if (!network_ || catalog_loaded_ || catalog_tried_ || working()) return;
+  }
+  start_catalog();
+}
+
+void BibleReader::refresh_catalog() {
+  Guard modules(modules_lock_);
+  if (!store_ || !loaded_) return;
+  {
+    UiGuard lock(this);
+    if (!network_) {
+      say("No network connection is available to download modules.");
+      return;
+    }
+  }
+  start_catalog();
+}
+
+void BibleReader::start_catalog() {
+  Guard modules(modules_lock_);
+  if (!store_ || !loaded_) return;
+  {
+    UiGuard lock(this);
+    if (!network_ || working()) return;
+    worker_network_ = network_;
+    catalog_tried_ = true;
+    if (!begin_work()) return;
+    update_buttons();
+  }
+  say("Reading the module list from CrossWire.");
+  worker_.post({&call<&BibleReader::run_catalog>, this}, *this, false);
+}
+
+// On the worker: the network is read without any lock; the list is put in place under the UI lock.
+void BibleReader::run_catalog() {
+  String message(allocator()), error(allocator()), count(allocator());
+  bible::Offers fetched(allocator());
+  bible::DownloadStatus status = bible::DownloadStatus::Failed;
+  if (worker_network_ && store_) {
+    bible::Downloader downloader(allocator(), *worker_network_, store_->files);
+    status = downloader.catalog(&cancel_, &fetched, &error);
+  }
+  uint32_t offered = 0;
+  {
+    UiGuard lock(this);
+    if (status == bible::DownloadStatus::Ok) {
+      if (offers_.swap(fetched)) {
+        catalog_loaded_ = true;
+        catalog_tried_ = true;
+        update_download_list_locked();
+        offered = static_cast<uint32_t>(offers_.count());
+      } else {
+        status = bible::DownloadStatus::OutOfMemory;
+      }
+    }
+  }
+  switch (status) {
+    case bible::DownloadStatus::Ok:
+      if (count.append_uint(offered) && format_message(&message, offered == 1 ? "One module is offered by CrossWire." : "%1 modules are offered by CrossWire.", count.view())) {}
+      break;
+    case bible::DownloadStatus::Stopped: (void)message.assign("The module list was not read: it was stopped."); break;
+    case bible::DownloadStatus::OutOfMemory: (void)message.assign("There is not enough memory to read the module list."); break;
+    default:
+      if (!error.empty()) (void)format_message(&message, "The module list could not be read: %1.", error.view());
+      else (void)message.assign("The module list could not be read.");
+      break;
+  }
+  end_work();
+  say(message.view());
+}
+
+void BibleReader::download_filter_changed() {
+  {
+    UiGuard lock(this);
+    update_download_list_locked();
+  }
+  update_buttons();
+}
+
+void BibleReader::update_download_list_locked() {
+  download_list_.clear_items();
+  download_rows_.clear();
+  if (offers_.count() == 0) return;
+  String filter(allocator());
+  if (!filter.assign(download_filter_.text().trimmed())) return;
+  const int32_t chosen = download_kind_.selected_index();
+  const ModuleKind wanted = chosen == 1 ? ModuleKind::Bible : ModuleKind::None;
+  for (uint32_t i = 0; i < offers_.count(); ++i) {
+    const bible::Offer& offer = *offers_[i];
+    if (wanted != ModuleKind::None && offer.kind != wanted) continue;
+    if (!offer_matches(offer, filter.view())) continue;
+    String size(allocator());
+    if (!format_size(offer.bytes, &size)) continue;
+    const StringView cells[4] = {offer.title.view(), offer.caption.view(), offer.language.view(), size.view()};
+    if (download_list_.add_item(cells, 4, ItemIcon::Database) < 0) break;
+    if (!download_rows_.push_back(i)) {
+      download_list_.clear_items();
+      download_rows_.clear();
+      break;
+    }
+  }
+}
+
+void BibleReader::rebuild_download_list() {
+  UiGuard lock(this);
+  update_download_list_locked();
+  update_buttons();
+}
+
+void BibleReader::ask_download_module() {
+  Guard modules(modules_lock_);
+  WindowManager* m = manager();
+  if (!store_ || !m || working()) return;
+  show_page(kModules);
+  String clash(allocator());
+  uint32_t offer_index = 0;
+  bool replace = false;
+  {
+    UiGuard lock(this);
+    if (!network_) {
+      say("No network connection is available to download modules.");
+      return;
+    }
+    const int32_t row = download_list_.selected_item();
+    if (row < 0 || static_cast<uint64_t>(row) >= download_rows_.count()) {
+      say("Choose the module to download in the CrossWire list.");
+      return;
+    }
+    offer_index = download_rows_[static_cast<uint64_t>(row)];
+    if (offer_index >= offers_.count()) return;
+    for (const bible::ModuleFile& file : offers_[offer_index]->files.view()) {
+      if (!store_->library.find(file.name.view())) continue;
+      if (!clash.assign(file.name.view())) return;
+      replace = true;
+      break;
+    }
+  }
+  if (replace) {
+    String line(allocator());
+    if (!question_file_.assign(clash.view()) ||
+        !format_message(&line, "Replace \"%1\"?", clash.view().first(clash.size() < 32 ? clash.size() : 32)))
+      return;
+    question_ = Question::ReplaceDownload;
+    question_offer_ = offer_index;
+    ask_.set_texts("Download Module", line.view(), "A module with this file name is there already. Downloading replaces it.", "Replace", "Cancel");
+    ask_.set_default_choice(MessageDialog::Choice::Decline);
+    if (!ask_.show(*m)) question_ = Question::None;
+    return;
+  }
+  start_download(offer_index);
+}
+
+void BibleReader::start_download(uint32_t offer_index) {
+  Guard modules(modules_lock_);
+  if (!store_ || working()) return;
+  {
+    UiGuard lock(this);
+    if (!network_ || offer_index >= offers_.count()) return;
+    const bible::Offer& offer = *offers_[offer_index];
+    if (offer.files.count() == 0) return;
+    if (!begin_work()) return;
+    job_.files.clear();
+    bool ok = job_.title.assign(offer.title.view());
+    for (const bible::ModuleFile& source : offer.files.view()) {
+      if (!ok) break;
+      bible::ModuleFile file(allocator());
+      ok = file.url.assign(source.url.view()) && file.name.assign(source.name.view());
+      file.bytes = source.bytes;
+      if (ok) ok = job_.files.push_back(static_cast<bible::ModuleFile&&>(file));
+    }
+    if (!ok) {
+      end_work();
+      say("There is not enough memory to download the module.");
+      return;
+    }
+    worker_network_ = network_;
+    update_buttons();
+  }
+  say("Asking the server for the module.");
+  worker_.post({&call<&BibleReader::run_download>, this}, *this, false);
+}
+
+// On the worker: each file streams into the modules folder, is checked, and takes its place under the modules lock.
+void BibleReader::run_download() {
+  const uint32_t count = static_cast<uint32_t>(job_.files.count());
+  maps::IMapNetwork* network = worker_network_;
+  String path(allocator()), error(allocator()), failed(allocator()), problem(allocator()), message(allocator());
+  if (!network || !store_ || count == 0) {
+    end_work();
+    say("The module could not be downloaded.");
+    return;
+  }
+  bible::Downloader downloader(allocator(), *network, store_->files);
+  bible::DownloadStatus status = bible::DownloadStatus::Ok;
+  bible::ImportStatus finish = bible::ImportStatus::Ok;
+  ModuleStatus module_status = ModuleStatus::Ok;
+  uint32_t added = 0, failed_at = count;
+  for (uint32_t i = 0; i < count && status == bible::DownloadStatus::Ok; ++i) {
+    const bible::ModuleFile& file = job_.files[i];
+    if (!store_->library.staging_path(file.name.view(), &path)) {
+      status = bible::DownloadStatus::OutOfMemory;
+      failed_at = i;
+      (void)failed.assign(file.name.view());
+      break;
+    }
+    status = downloader.fetch(file, path.view(), i, count, &cancel_, this, &error);
+    if (status != bible::DownloadStatus::Ok) {
+      failed_at = i;
+      (void)failed.assign(file.name.view());
+      break;
+    }
+    Guard modules(modules_lock_);
+    close_module(file.name.view());
+    finish = store_->library.finish_download(file.name.view(), &module_status);
+    if (finish != bible::ImportStatus::Ok) {
+      failed_at = i;
+      (void)failed.assign(file.name.view());
+      break;
+    }
+    ++added;
+    const bible::LibraryEntry* entry = store_->library.find(file.name.view());
+    if (entry && entry->status == ModuleStatus::Ok) (void)remembered(shelf_of(entry->kind)).assign(file.name.view());
+  }
+  if (added > 0 || failed_at < count) {
+    Guard modules(modules_lock_);
+    load_library();
+  }
+  if (status == bible::DownloadStatus::Ok && finish == bible::ImportStatus::Ok && added == count) {
+    String number(allocator());
+    if (count == 1) (void)format_message(&message, "\"%1\" was downloaded and added.", job_.files[0].name.view());
+    else if (number.append_uint(added)) (void)format_message(&message, "%1 modules were downloaded and added.", number.view());
+    end_work();
+    say(message.view());
+    return;
+  }
+  if (status == bible::DownloadStatus::Stopped && finish == bible::ImportStatus::Ok) {
+    if (added > 0) {
+      String number(allocator());
+      if (number.append_uint(added)) (void)format_message(&message, "The download was stopped. Modules added before that: %1.", number.view());
+    } else {
+      (void)message.assign("The download was stopped.");
+    }
+    end_work();
+    say(message.view());
+    return;
+  }
+  if (finish != bible::ImportStatus::Ok) {
+    switch (finish) {
+      case bible::ImportStatus::Unreadable: (void)problem.assign(bible::module_status_text(module_status)); break;
+      case bible::ImportStatus::NoSpace: (void)problem.assign("The disk is full. Free some space and try again."); break;
+      case bible::ImportStatus::WriteFailed: (void)problem.assign("It could not be written to the disk, which may be write-protected."); break;
+      case bible::ImportStatus::Stopped: (void)problem.assign("The download was stopped."); break;
+      default: (void)problem.assign("There is not enough memory. Close something you do not need and try again."); break;
+    }
+  } else {
+    switch (status) {
+      case bible::DownloadStatus::NoSpace: (void)problem.assign("There is not enough space for the file."); break;
+      case bible::DownloadStatus::WriteFailed: (void)problem.assign("The file could not be written to the modules folder. The disk may be write-protected."); break;
+      case bible::DownloadStatus::OutOfMemory: (void)problem.assign("There is not enough memory. Close something you do not need and try again."); break;
+      case bible::DownloadStatus::Stopped: (void)problem.assign("The download was stopped."); break;
+      default:
+        if (!error.empty()) (void)format_message(&problem, "The server could not send it: %1.", error.view());
+        else (void)problem.assign("The server could not send the file.");
+        break;
+    }
+  }
+  const StringView name = !failed.empty() ? failed.view() : failed_at < count ? job_.files[failed_at].name.view() : job_.files[0].name.view();
+  String number(allocator());
+  if (added > 0 && number.append_uint(added)) {
+    (void)format_message(&message, "Some modules were downloaded before \"%1\" failed. Modules added: %2.", name, number.view());
+  } else if (finish != bible::ImportStatus::Ok) {
+    (void)format_message(&message, "\"%1\" could not be added.", name);
+  } else {
+    (void)format_message(&message, "\"%1\" could not be downloaded.", name);
+  }
+  end_work();
+  if (finish != bible::ImportStatus::Ok) notify(NoticeKind::Error, "\"%1\" could not be added. %2", name, problem.view());
+  else notify(NoticeKind::Error, "\"%1\" could not be downloaded. %2", name, problem.view());
+  say(message.view());
+}
+
+bool BibleReader::on_downloaded(const bible::DownloadProgress& progress) {
+  if (__atomic_load_n(&cancel_, __ATOMIC_ACQUIRE)) return false;
+  String done(allocator()), total(allocator()), percent(allocator()), bits(allocator()), message(allocator());
+  if (!format_size(progress.done, &done)) return true;
+  if (progress.total) {
+    if (!format_size(progress.total, &total)) return true;
+    if (!percent.append_uint(progress.done > progress.total ? 100 : progress.done * 100 / progress.total)) return true;
+    if (format_message(&bits, "%1 of %2", done.view(), total.view()) && format_message(&message, "Downloading %1: %2% (%3).", progress.file, percent.view(), bits.view())) say(message.view());
+  } else if (format_message(&message, "Downloading %1: %2.", progress.file, done.view())) {
+    say(message.view());
+  }
+  return true;
+}
+
 void BibleReader::ask_remove_module() {
   Guard modules(modules_lock_);
   WindowManager* m = manager();
@@ -1625,6 +2006,7 @@ void BibleReader::on_answer(void* self, Control&) {
   if (!reader->ask_.accepted()) return;
   switch (question) {
     case Question::Replace: reader->start_import(reader->question_file_.view()); break;
+    case Question::ReplaceDownload: reader->start_download(reader->question_offer_); break;
     case Question::Remove: reader->remove_module(); break;
     case Question::CloseAnyway:
       reader->closing_ = true;
@@ -1759,6 +2141,12 @@ void BibleReader::update_buttons() {
   add_.set_enabled(!busy && files_);
   remove_.set_enabled(!busy && module_list_.selected_item() >= 0);
   if (menu_remove_) menu_remove_->set_enabled(remove_.enabled());
+  const bool online = network_ != nullptr && files_ != nullptr;
+  download_refresh_.set_enabled(!busy && online);
+  download_filter_.set_enabled(online);
+  download_kind_.set_enabled(online);
+  download_.set_enabled(!busy && online && download_list_.selected_item() >= 0);
+  download_stop_.set_enabled(busy);
   const bool writable = note_place_.valid();
   for (ToolButton* tool : {&bold_, &italic_, &underline_}) tool->set_enabled(writable);
   note_save_.set_enabled(writable && note_.modified());
