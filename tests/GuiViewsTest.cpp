@@ -9102,6 +9102,27 @@ static void test_email() {
       incoming.accept_receive = false;
       CHECK(!d.email().receive_mail() && d.email_store().count(desktop::MailFolder::Inbox) == inbox + 1 &&
             d.email().status().find("was not received") != StringView::npos);
+
+      // The Account dialog chooses POP3 or Exchange as the incoming protocol, sets the default port and saves the choice.
+      CHECK(d.email().configure_account() && d.email().account_dialog().showing());
+      desktop::EmailAccountDialog& dialog = d.email().account_dialog();
+      dialog.protocol_box().set_selected_index(1);
+      CHECK(dialog.imap_port_box().text().equals("995"));
+      dialog.imap_host_box().set_text("pop.example.com");
+      dialog.save_button().click();
+      network::mail::MailAccount changed(a);
+      CHECK(!dialog.showing() && d.email_store().account(&changed) && changed.incoming_protocol == network::mail::MailProtocol::Pop3 &&
+            changed.imap_host.view().equals("pop.example.com") && changed.imap_port == 995);
+      CHECK(d.email().configure_account() && dialog.showing());
+      dialog.protocol_box().set_selected_index(2);
+      CHECK(dialog.imap_port_box().text().equals("443"));
+      dialog.imap_security_box().set_selected_index(1);
+      dialog.save_button().click();
+      CHECK(dialog.showing() && dialog.message_label().text().equals("Exchange uses Plain or TLS, not STARTTLS."));
+      dialog.imap_security_box().set_selected_index(2);
+      dialog.save_button().click();
+      CHECK(!dialog.showing() && d.email().account().incoming_protocol == network::mail::MailProtocol::Exchange &&
+            d.email_store().account(&changed) && changed.incoming_protocol == network::mail::MailProtocol::Exchange);
     }
   }
   CHECK(a.live == 0);

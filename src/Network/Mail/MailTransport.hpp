@@ -17,9 +17,11 @@
  */
 
 // Mail transport for the Email application: outgoing messages go through SMTP (RFC 5321), incoming messages are read from an IMAP mailbox
-// (RFC 3501) with UID FETCH. A connection is plain TCP, TLS from the first byte, or upgraded with STARTTLS. The server certificate is checked
-// against the trusted roots when the environment has them, otherwise against HostTrust (the certificate seen first). The message bodies are
-// MIME text/plain, with base64, quoted-printable, RFC 2047 header words and multipart text parts understood on receive.
+// (RFC 3501) with UID FETCH, a POP3 mailbox (RFC 1939) with UIDL and RETR, or an Exchange mailbox through EWS (SOAP over HTTP/HTTPS). An
+// Exchange account sends through EWS too. SMTP, IMAP and POP3 connections are plain TCP, TLS from the first byte, or upgraded with STARTTLS.
+// The server certificate is checked against the trusted roots when the environment has them, otherwise against HostTrust (the certificate seen
+// first). IMAP and POP3 message bodies are MIME text/plain, with base64, quoted-printable, RFC 2047 header words and multipart text parts
+// understood on receive.
 #pragma once
 #include "Crypto/Random.hpp"
 #include "Crypto/X509.hpp"
@@ -44,8 +46,8 @@ struct MailEnvironment {
 class IMailTransport {
  public:
   virtual ~IMailTransport() = default;
-  // Sends one message through SMTP. True only when the server accepted the whole message (the reply to DATA was 2xx). `error` says why when
-  // it returns false.
+  // Sends one message through SMTP, or through Exchange EWS for an Exchange account. True only when the server accepted the whole message (the
+  // reply to DATA was 2xx, or EWS reported success). `error` says why when it returns false.
   virtual bool send(const MailAccount& account, const OutgoingMail& message, String* error) = 0;
   // The same, stopping as soon as `cancelled` returns true (or the connection wait ends). A transport that cannot stop early finishes the 3-argument call.
   virtual bool send(const MailAccount& account, const OutgoingMail& message, String* error, MailCancelCheck cancelled, void* cancel_context) {
@@ -53,8 +55,8 @@ class IMailTransport {
     (void)cancel_context;
     return send(account, message, error);
   }
-  // Reads the messages of INBOX through IMAP. `out` is cleared first; true only when the server answered every command and the fetch ended
-  // with OK.
+  // Reads the messages of INBOX through IMAP, POP3 or Exchange EWS (per account.incoming_protocol). `out` is cleared first; true only when the
+  // server answered every command and the whole mailbox was fetched.
   virtual bool receive(const MailAccount& account, List<IncomingMail>* out, String* error) = 0;
   virtual bool receive(const MailAccount& account, List<IncomingMail>* out, String* error, MailCancelCheck cancelled, void* cancel_context) {
     (void)cancelled;

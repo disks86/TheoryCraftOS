@@ -16,15 +16,17 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// MailTransport against scripted SMTP and IMAP servers on a network of its own: a message is sent with EHLO, AUTH PLAIN, MAIL FROM, RCPT TO,
-// DATA (dot-stuffed, CRLF), and is reported sent only after the server's 250; a server that refuses the final reply makes send() fail. IMAP
-// receives INBOX with LOGIN, SELECT and UID FETCH, decodes a multipart quoted-printable message and an RFC 2047 subject, reads the \Seen flag,
-// and reports a refused LOGIN as a failure.
+// MailTransport against scripted SMTP, IMAP, POP3 and Exchange EWS servers on a network of its own: a message is sent with EHLO, AUTH PLAIN,
+// MAIL FROM, RCPT TO, DATA (dot-stuffed, CRLF), and is reported sent only after the server's 250; a server that refuses the final reply makes
+// send() fail. IMAP receives INBOX with LOGIN, SELECT and UID FETCH, decodes a multipart quoted-printable message and an RFC 2047 subject,
+// reads the \Seen flag, and reports a refused LOGIN as a failure. POP3 receives with USER/PASS, UIDL and RETR (dot-unstuffing included).
+// Exchange sends and receives through EWS SOAP requests over HTTP, with Basic auth, FindItem and GetItem (Content-Length and chunked replies).
 #include <atomic>
 #include <cstdlib>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 #include <stdio.h>
 #include "Network/Mail/MailTransport.hpp"
 
@@ -112,15 +114,21 @@ struct FakeNetwork final : IServerNetwork {
   std::string reply;
   std::string host;
   uint16_t port = 0;
-  bool fail_connect = false, block_connect = false;
+  bool fail_connect = false, block_connect = false, accumulate_sent = false;
+  std::vector<std::string> replies;
+  size_t next_reply = 0;
   std::shared_ptr<std::string> sent = std::make_shared<std::string>();
   explicit FakeNetwork(TestAllocator& a) : allocator(a) {}
   Status connect(StringView name, uint16_t p, uint32_t, SharedPointer<ITcpSocket>* socket, INetworkStack** out_stack) override {
     host = str(name);
     port = p;
     if (fail_connect) return Status::Network;
-    sent->clear();
-    *socket = SharedPointer<ITcpSocket>::make_as<FakeSocket>(allocator, reply, sent);
+    if (!accumulate_sent) sent->clear();
+    std::string next = reply;
+    if (!replies.empty()) {
+      next = replies[next_reply < replies.size() ? next_reply++ : replies.size() - 1];
+    }
+    *socket = SharedPointer<ITcpSocket>::make_as<FakeSocket>(allocator, next, sent);
     *out_stack = &stack;
     return *socket ? Status::Ok : Status::OutOfMemory;
   }
@@ -325,6 +333,234 @@ static void test_imap_receive() {
   CHECK(a.live == 0);
 }
 
+static void test_pop3_receive() {
+  TestAllocator a;
+  {
+    FakeNetwork net(a);
+    net.reply =
+        "+OK pop.example.com ready\r\n"
+        "+OK Capability list follows\r\n"
+        "USER\r\n"
+        "UIDL\r\n"
+        "STLS\r\n"
+        ".\r\n"
+        "+OK user accepted\r\n"
+        "+OK password accepted\r\n"
+        "+OK unique-id listing follows\r\n"
+        "1 uid-one\r\n"
+        ".\r\n"
+        "+OK message follows\r\n"
+        "From: Alice <alice@example.com>\r\n"
+        "To: me@example.com\r\n"
+        "Subject: POP hello\r\n"
+        "Message-ID: <pop-1@example.com>\r\n"
+        "\r\n"
+        "Pop body\r\n"
+        "..Dot line\r\n"
+        ".\r\n"
+        "+OK bye\r\n";
+    network::mail::MailEnvironment environment;
+    network::mail::MailTransport transport(net, a, environment);
+    network::mail::MailAccount account = plain_account(a);
+    account.incoming_protocol = network::mail::MailProtocol::Pop3;
+    account.imap_host.assign("pop.example.com");
+    account.imap_port = 1110;
+    List<network::mail::IncomingMail> received(a);
+    String error(a);
+    CHECK(transport.receive(account, &received, &error));
+    CHECK(error.empty());
+    CHECK(net.host == "pop.example.com" && net.port == 1110);
+    CHECK(received.count() == 1);
+    if (received.count() == 1) {
+      CHECK(received[0].remote_id.view().equals("pop3:uid-one"));
+      CHECK(received[0].from.view().equals("Alice <alice@example.com>"));
+      CHECK(received[0].to.view().equals("me@example.com"));
+      CHECK(received[0].subject.view().equals("POP hello"));
+      CHECK(received[0].message_id.view().equals("<pop-1@example.com>"));
+      CHECK(received[0].body.view().find("Pop body") != StringView::npos);
+      CHECK(received[0].body.view().find("\r\n.Dot line") != StringView::npos);
+    }
+    const std::string tx = *net.sent;
+    CHECK(tx.find("CAPA\r\n") != std::string::npos);
+    CHECK(tx.find("USER me\r\n") != std::string::npos && tx.find("PASS secret\r\n") != std::string::npos);
+    CHECK(tx.find("UIDL\r\n") != std::string::npos && tx.find("RETR 1\r\n") != std::string::npos);
+    CHECK(tx.find("QUIT\r\n") != std::string::npos);
+  }
+  // A refused login is a failed receive and returns no messages.
+  {
+    FakeNetwork net(a);
+    net.reply =
+        "+OK ready\r\n"
+        "+OK Capability list follows\r\n"
+        "USER\r\n"
+        ".\r\n"
+        "-ERR bad login\r\n";
+    network::mail::MailEnvironment environment;
+    network::mail::MailTransport transport(net, a, environment);
+    network::mail::MailAccount account = plain_account(a);
+    account.incoming_protocol = network::mail::MailProtocol::Pop3;
+    List<network::mail::IncomingMail> received(a);
+    String error(a);
+    CHECK(!transport.receive(account, &received, &error));
+    CHECK(received.count() == 0 && error.view().find("bad login") != StringView::npos);
+  }
+  CHECK(a.live == 0);
+}
+
+static std::string http_response(const std::string& body) {
+  return "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: " + std::to_string(body.size()) +
+         "\r\nConnection: close\r\n\r\n" + body;
+}
+
+static std::string http_chunked_response(const std::string& body) {
+  const size_t cut = body.size() > 24 ? body.size() / 2 : body.size();
+  auto hex = [](size_t value) {
+    char buffer[32];
+    snprintf(buffer, sizeof buffer, "%zx", value);
+    return std::string(buffer);
+  };
+  return "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+         hex(cut) + "\r\n" + body.substr(0, cut) + "\r\n" + hex(body.size() - cut) + "\r\n" + body.substr(cut) + "\r\n0\r\n\r\n";
+}
+
+static const char* const kSoapOpen =
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+    "xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" "
+    "xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\"><s:Body>";
+static const char* const kSoapClose = "</s:Body></s:Envelope>";
+
+static void test_exchange() {
+  TestAllocator a;
+  {
+    // Send: CreateItem with MessageDisposition SendOnly, XML escaping and Basic auth.
+    FakeNetwork net(a);
+    const std::string response = std::string(kSoapOpen) +
+                                 "<m:CreateItemResponse><m:ResponseMessages><m:CreateItemResponseMessage ResponseClass=\"Success\">"
+                                 "<m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message><t:ItemId Id=\"sent-1\"/></t:Message></m:Items>"
+                                 "</m:CreateItemResponseMessage></m:ResponseMessages></m:CreateItemResponse>" +
+                                 kSoapClose;
+    net.reply = http_response(response);
+    network::mail::MailEnvironment environment;
+    network::mail::MailTransport transport(net, a, environment);
+    network::mail::MailAccount account = plain_account(a);
+    account.incoming_protocol = network::mail::MailProtocol::Exchange;
+    account.imap_host.assign("exchange.example.com/EWS/Exchange.asmx");
+    account.imap_port = 8080;
+    account.imap_security = network::mail::MailSecurity::Plain;
+    network::mail::OutgoingMail message(a);
+    message.from.assign("Me <me@example.com>");
+    message.to.assign("a@example.com, B <b@example.com>");
+    message.cc.assign("c@example.com");
+    message.subject.assign("Exchange & test");
+    message.body.assign("Hi <there>\nLine two");
+    String error(a);
+    CHECK(transport.send(account, message, &error));
+    CHECK(error.empty());
+    CHECK(net.host == "exchange.example.com" && net.port == 8080);
+    const std::string tx = *net.sent;
+    CHECK(tx.find("POST /EWS/Exchange.asmx HTTP/1.1\r\n") != std::string::npos);
+    CHECK(tx.find("Host: exchange.example.com:8080\r\n") != std::string::npos);
+    CHECK(tx.find("Authorization: Basic bWU6c2VjcmV0\r\n") != std::string::npos);
+    CHECK(tx.find("CreateItem MessageDisposition=\"SendOnly\"") != std::string::npos);
+    CHECK(tx.find("<t:Subject>Exchange &amp; test</t:Subject>") != std::string::npos);
+    CHECK(tx.find("<t:Body BodyType=\"Text\">Hi &lt;there&gt;\nLine two</t:Body>") != std::string::npos);
+    CHECK(tx.find("<t:EmailAddress>a@example.com</t:EmailAddress>") != std::string::npos);
+    CHECK(tx.find("<t:EmailAddress>b@example.com</t:EmailAddress>") != std::string::npos);
+    CHECK(tx.find("<t:CcRecipients><t:Mailbox><t:EmailAddress>c@example.com</t:EmailAddress>") != std::string::npos);
+  }
+  {
+    // An EWS error response makes send() fail with the server's message.
+    FakeNetwork net(a);
+    const std::string response = std::string(kSoapOpen) +
+                                 "<m:CreateItemResponse><m:ResponseMessages><m:CreateItemResponseMessage ResponseClass=\"Error\">"
+                                 "<m:ResponseCode>ErrorMailboxNotFound</m:ResponseCode><m:MessageText>Mailbox not found</m:MessageText>"
+                                 "</m:CreateItemResponseMessage></m:ResponseMessages></m:CreateItemResponse>" +
+                                 kSoapClose;
+    net.reply = http_response(response);
+    network::mail::MailEnvironment environment;
+    network::mail::MailTransport transport(net, a, environment);
+    network::mail::MailAccount account = plain_account(a);
+    account.incoming_protocol = network::mail::MailProtocol::Exchange;
+    account.imap_host.assign("exchange.example.com");
+    account.imap_port = 8080;
+    account.imap_security = network::mail::MailSecurity::Plain;
+    network::mail::OutgoingMail message(a);
+    message.to.assign("a@example.com");
+    message.body.assign("Hi");
+    String error(a);
+    CHECK(!transport.send(account, message, &error));
+    CHECK(error.view().find("Mailbox not found") != StringView::npos);
+  }
+  {
+    // Receive: FindItem gives the Inbox ids, GetItem gives the fields; the GetItem reply is chunked.
+    FakeNetwork net(a);
+    net.accumulate_sent = true;
+    const std::string find_response = std::string(kSoapOpen) +
+                                      "<m:FindItemResponse><m:ResponseMessages><m:FindItemResponseMessage ResponseClass=\"Success\">"
+                                      "<m:ResponseCode>NoError</m:ResponseCode><m:RootFolder TotalItemsInView=\"1\" IncludesLastItemInRange=\"true\"><t:Items>"
+                                      "<t:Message><t:ItemId Id=\"AAMkAGI=\"/></t:Message></t:Items></m:RootFolder></m:FindItemResponseMessage>"
+                                      "</m:ResponseMessages></m:FindItemResponse>" +
+                                      kSoapClose;
+    const std::string get_response = std::string(kSoapOpen) +
+                                     "<m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass=\"Success\">"
+                                     "<m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message><t:ItemId Id=\"AAMkAGI=\"/>"
+                                     "<t:Subject>Exchange hello &amp; more</t:Subject><t:Body BodyType=\"Text\">Body from Exchange</t:Body>"
+                                     "<t:From><t:Mailbox><t:Name>Alice</t:Name><t:EmailAddress>alice@example.com</t:EmailAddress></t:Mailbox></t:From>"
+                                     "<t:ToRecipients><t:Mailbox><t:EmailAddress>me@example.com</t:EmailAddress></t:Mailbox></t:ToRecipients>"
+                                     "<t:CcRecipients><t:Mailbox><t:EmailAddress>bob@example.com</t:EmailAddress></t:Mailbox></t:CcRecipients>"
+                                     "<t:IsRead>true</t:IsRead><t:InternetMessageId>&lt;ex-1@example.com&gt;</t:InternetMessageId>"
+                                     "</t:Message></m:Items></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse>" +
+                                     kSoapClose;
+    net.replies.push_back(http_response(find_response));
+    net.replies.push_back(http_chunked_response(get_response));
+    network::mail::MailEnvironment environment;
+    network::mail::MailTransport transport(net, a, environment);
+    network::mail::MailAccount account = plain_account(a);
+    account.incoming_protocol = network::mail::MailProtocol::Exchange;
+    account.imap_host.assign("exchange.example.com");
+    account.imap_port = 8080;
+    account.imap_security = network::mail::MailSecurity::Plain;
+    List<network::mail::IncomingMail> received(a);
+    String error(a);
+    CHECK(transport.receive(account, &received, &error));
+    CHECK(error.empty());
+    CHECK(received.count() == 1);
+    if (received.count() == 1) {
+      CHECK(received[0].remote_id.view().equals("AAMkAGI="));
+      CHECK(received[0].from.view().equals("Alice <alice@example.com>"));
+      CHECK(received[0].to.view().equals("me@example.com"));
+      CHECK(received[0].cc.view().equals("bob@example.com"));
+      CHECK(received[0].subject.view().equals("Exchange hello & more"));
+      CHECK(received[0].body.view().equals("Body from Exchange"));
+      CHECK(received[0].message_id.view().equals("<ex-1@example.com>"));
+      CHECK(received[0].read);
+    }
+    const std::string tx = *net.sent;
+    CHECK(tx.find("<m:FindItem Traversal=\"Shallow\">") != std::string::npos);
+    CHECK(tx.find("MaxEntriesReturned=\"100\" Offset=\"0\" BasePoint=\"Beginning\"") != std::string::npos);
+    CHECK(tx.find("<m:ParentFolderIds><t:DistinguishedFolderId Id=\"inbox\"/></m:ParentFolderIds>") != std::string::npos);
+    CHECK(tx.find("<m:GetItem>") != std::string::npos);
+    CHECK(tx.find("<t:ItemId Id=\"AAMkAGI=\"/>") != std::string::npos);
+  }
+  // HTTP 401 is a refused login.
+  {
+    FakeNetwork net(a);
+    net.reply = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    network::mail::MailEnvironment environment;
+    network::mail::MailTransport transport(net, a, environment);
+    network::mail::MailAccount account = plain_account(a);
+    account.incoming_protocol = network::mail::MailProtocol::Exchange;
+    account.imap_host.assign("exchange.example.com");
+    account.imap_port = 8080;
+    account.imap_security = network::mail::MailSecurity::Plain;
+    List<network::mail::IncomingMail> received(a);
+    String error(a);
+    CHECK(!transport.receive(account, &received, &error));
+    CHECK(error.view().find("401") != StringView::npos);
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_cancel() {
   TestAllocator a;
   {
@@ -375,6 +611,8 @@ static void test_cancel() {
 int main() {
   test_smtp_send();
   test_imap_receive();
+  test_pop3_receive();
+  test_exchange();
   test_cancel();
   if (g_failed.load()) {
     printf("%d checks failed\n", g_failed.load());

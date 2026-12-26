@@ -16,9 +16,9 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// The mail account settings for the Email application: the From address, the SMTP and IMAP servers (host, port, security), the user name and
-// the password. Save closes the dialog and reports accepted(); the Email window then stores the settings. The password is kept in memory only,
-// so it is asked for again after a restart.
+// The mail account settings for the Email application: the From address, the SMTP server, the incoming protocol (IMAP, POP3 or Exchange) and its
+// server (host, port, security), the user name and the password. Exchange uses that server for Send and Receive (EWS). Save closes the dialog and
+// reports accepted(); the Email window then stores the settings. The password is kept in memory only, so it is asked for again after a restart.
 #pragma once
 #include "Gui/Controls/Button.hpp"
 #include "Gui/Controls/DropDown.hpp"
@@ -31,7 +31,7 @@ namespace desktop {
 
 class EmailAccountDialog final : public gui::Frame {
  public:
-  static constexpr int32_t kWidth = 480, kHeight = 390;
+  static constexpr int32_t kWidth = 480, kHeight = 422;
 
   explicit EmailAccountDialog(allocators::IAllocator& allocator);
 
@@ -47,6 +47,7 @@ class EmailAccountDialog final : public gui::Frame {
   gui::TextBox& smtp_host_box() { return smtp_host_; }
   gui::TextBox& smtp_port_box() { return smtp_port_; }
   gui::DropDown& smtp_security_box() { return smtp_security_; }
+  gui::DropDown& protocol_box() { return protocol_; }
   gui::TextBox& imap_host_box() { return imap_host_; }
   gui::TextBox& imap_port_box() { return imap_port_; }
   gui::DropDown& imap_security_box() { return imap_security_; }
@@ -61,14 +62,17 @@ class EmailAccountDialog final : public gui::Frame {
  private:
   static void on_save(void* self, gui::Control&);
   static void on_cancel(void* self, gui::Control&);
+  static void on_protocol_changed(void* self, gui::Control&);
   void finish(bool accepted);
+  void update_protocol_label();
 
-  gui::Label address_label_, smtp_label_, imap_label_, login_label_, message_;
+  gui::Label address_label_, smtp_label_, protocol_label_, imap_label_, login_label_, message_;
   gui::TextBox address_, smtp_host_, smtp_port_, imap_host_, imap_port_, user_, password_;
-  gui::DropDown smtp_security_, imap_security_;
+  gui::DropDown protocol_, smtp_security_, imap_security_;
   gui::Button save_, cancel_;
   network::mail::MailAccount account_;
-  bool accepted_ = false;
+  network::mail::MailProtocol shown_protocol_ = network::mail::MailProtocol::Imap;
+  bool accepted_ = false, loading_ = false;
 };
 
 }  // namespace desktop

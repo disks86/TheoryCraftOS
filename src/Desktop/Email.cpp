@@ -469,8 +469,10 @@ bool Email::send_message() {
       return false;
     }
     if (store_) store_->account(&mail_account_);
-    if (!transport_ || !mail_account_.has_smtp()) {
-      say("Choose Account and set the SMTP server before sending.");
+    if (!transport_ || !mail_account_.has_outgoing()) {
+      say(mail_account_.incoming_protocol == network::mail::MailProtocol::Exchange
+              ? "Choose Account and set the Exchange server before sending."
+              : "Choose Account and set the SMTP server before sending.");
       return false;
     }
     if (!job_account_.copy_from(mail_account_) ||
@@ -571,8 +573,8 @@ bool Email::receive_mail() {
       return false;
     }
     if (store_) store_->account(&mail_account_);
-    if (!transport_ || !mail_account_.has_imap()) {
-      say("Choose Account and set the IMAP server before receiving.");
+    if (!transport_ || !mail_account_.has_incoming()) {
+      say("Choose Account and set the incoming server before receiving.");
       return false;
     }
     if (!job_account_.copy_from(mail_account_)) {

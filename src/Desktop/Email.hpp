@@ -18,10 +18,10 @@
 
 // The email application: a folder list on the left (Inbox, Drafts, Sent, Archive, Trash, Junk), the messages of the chosen folder above, and the
 // message under them with the form to write a new one: From, To, Cc, Subject and the message itself. "New" starts a message, "Reply" and "Forward"
-// fill the form from the message chosen in the list, "Send" passes it to the SMTP server on a background thread and only then keeps it in Sent,
-// and "Save Draft" keeps it in Drafts until it is finished. "Receive" reads INBOX through IMAP on a background thread and adds the messages that
-// are not there yet; the window stays usable while the server answers. "Account" sets the mail account
-// (address, SMTP and IMAP servers, login). Selecting a message shows it and marks it read; Drafts open in the form for editing. "Delete"
+// fill the form from the message chosen in the list, "Send" passes it to the SMTP server (or Exchange EWS for an Exchange account) on a background
+// thread and only then keeps it in Sent, and "Save Draft" keeps it in Drafts until it is finished. "Receive" reads INBOX through IMAP, POP3 or
+// Exchange EWS on a background thread and adds the messages that are not there yet; the window stays usable while the server answers. "Account" sets
+// the mail account (address, SMTP server, incoming protocol and server, login). Selecting a message shows it and marks it read; Drafts open in the form for editing. "Delete"
 // moves a message to Trash (or deletes one there for good) after asking first, with Cancel as the default. The menu of a message (right click, the
 // Menu key, Shift+F10) marks it read or unread, stars it, makes a task or an appointment of it, restores it from Trash or deletes it.
 //

@@ -169,9 +169,11 @@ int main() {
       account.imap_host.assign("imap.example.com");
       account.imap_port = 1143;
       account.imap_security = network::mail::MailSecurity::Plain;
+      account.incoming_protocol = network::mail::MailProtocol::Pop3;
       CHECK(store.set_account(account));
       network::mail::MailAccount kept(a);
-      CHECK(store.account(&kept) && kept.smtp_host.view().equals("smtp.example.com") && kept.password.view().equals("secret"));
+      CHECK(store.account(&kept) && kept.smtp_host.view().equals("smtp.example.com") && kept.password.view().equals("secret") &&
+            kept.incoming_protocol == network::mail::MailProtocol::Pop3);
     }
     {
       EmailStore store(a, &files);
@@ -181,7 +183,8 @@ int main() {
       network::mail::MailAccount kept(a);
       CHECK(store.account(&kept) && kept.address.view().equals("me@example.com") && kept.user.view().equals("me") && kept.smtp_host.view().equals("smtp.example.com") &&
             kept.smtp_port == 2525 && kept.smtp_security == network::mail::MailSecurity::StartTls && kept.imap_host.view().equals("imap.example.com") &&
-            kept.imap_port == 1143 && kept.imap_security == network::mail::MailSecurity::Plain && kept.password.empty());
+            kept.imap_port == 1143 && kept.imap_security == network::mail::MailSecurity::Plain && kept.password.empty() &&
+            kept.incoming_protocol == network::mail::MailProtocol::Pop3);
     }
   }
   {

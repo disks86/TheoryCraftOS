@@ -19,6 +19,7 @@
 #include "Network/Mail/MailTransport.hpp"
 #include "Crypto/Crypto.hpp"
 #include "Kernel/Thread.hpp"
+#include "Media/Dash.hpp"
 #include "Network/Tls/TlsSocket.hpp"
 #include "Utility/Move.hpp"
 
@@ -964,7 +965,661 @@ bool imap_receive(const MailAccount& account, List<IncomingMail>* out, IServerNe
   return true;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------------- POP3
+
+enum class PopStatus : uint8_t { Ok, Refused, Error };
+
+PopStatus pop3_command(Channel& ch, allocators::IAllocator& allocator, StringView command, String* reply, String* error) {
+  if (has_control(command)) {
+    fail(error, "The mail account has a line break in it.");
+    return PopStatus::Error;
+  }
+  String line(allocator);
+  line.assign(command);
+  line.append("\r\n");
+  if (!ch.write_all(ConstByteView(reinterpret_cast<const uint8_t*>(line.data()), line.size()), error)) return PopStatus::Error;
+  String status(allocator);
+  if (!ch.read_line(&status, error)) return PopStatus::Error;
+  if (starts_ignore_case(status.view(), "+OK")) {
+    if (reply) reply->assign(status.size() > 3 ? trim(status.view().substr(3)) : StringView());
+    return PopStatus::Ok;
+  }
+  if (starts_ignore_case(status.view(), "-ERR")) {
+    if (reply) reply->assign(status.size() > 4 ? trim(status.view().substr(4)) : StringView());
+    return PopStatus::Refused;
+  }
+  fail(error, "The POP3 server sent an invalid reply.");
+  return PopStatus::Error;
+}
+
+bool pop3_read_multiline(Channel& ch, allocators::IAllocator& allocator, List<String>* lines, String* error) {
+  lines->clear();
+  uint64_t total = 0;
+  for (;;) {
+    String line(allocator);
+    if (!ch.read_line(&line, error)) return false;
+    total += line.size();
+    if (total > kMaxMessageBytes) return fail(error, "The POP3 server reply is too large.");
+    if (line.view().equals(".")) return true;
+    if (!lines->push_back(util::move(line))) return fail(error, "Out of memory.");
+  }
+}
+
+bool pop3_read_message(Channel& ch, allocators::IAllocator& allocator, String* raw, String* error) {
+  raw->clear();
+  uint64_t total = 0;
+  for (;;) {
+    String line(allocator);
+    if (!ch.read_line(&line, error)) return false;
+    if (line.view().equals(".")) return true;
+    StringView content = line.view();
+    if (content.size() > 1 && content[0] == '.' && content[1] == '.') content = content.substr(1);
+    total += content.size() + 2;
+    if (total > kMaxMessageBytes) return fail(error, "The message is too large.");
+    if (!raw->append(content) || !raw->append("\r\n")) return fail(error, "Out of memory.");
+  }
+}
+
+void append_sha256_hex(ConstByteView bytes, String* out) {
+  static const char kHex[] = "0123456789abcdef";
+  uint8_t digest[32];
+  crypto::hash(crypto::HashKind::Sha256, bytes, digest);
+  for (uint8_t b : digest) {
+    out->push_back(kHex[b >> 4]);
+    out->push_back(kHex[b & 15]);
+  }
+}
+
+struct Pop3Entry {
+  explicit Pop3Entry(allocators::IAllocator& a) : uid(a) {}
+  uint32_t number = 0;
+  String uid;
+};
+
+bool pop3_receive(const MailAccount& account, List<IncomingMail>* out, IServerNetwork& network, allocators::IAllocator& allocator,
+                  const MailEnvironment& environment, String* error, MailCancelCheck cancelled, void* cancel_context) {
+  out->clear();
+  if (!account.has_pop3()) return fail(error, "The POP3 server is not set.");
+  Channel ch;
+  if (!open_channel(network, allocator, environment, account.imap_host.view(), account.imap_port, account.imap_security, &ch, error, cancelled,
+                    cancel_context))
+    return false;
+  const auto stop = [&](bool result) {
+    ch.abort();
+    if (!result) out->clear();
+    return result;
+  };
+  String greeting(allocator);
+  if (!ch.read_line(&greeting, error)) return stop(false);
+  if (!starts_ignore_case(greeting.view(), "+OK")) return stop(fail(error, "The POP3 server refused the connection: ", trim(greeting.view())));
+
+  // CAPA is optional: a server without it may still support USER/PASS, UIDL and RETR.
+  String reply(allocator);
+  List<String> lines(allocator);
+  const PopStatus capa = pop3_command(ch, allocator, "CAPA", &reply, error);
+  if (capa == PopStatus::Error) return stop(false);
+  if (capa == PopStatus::Ok && !pop3_read_multiline(ch, allocator, &lines, error)) return stop(false);
+  if (account.imap_security == MailSecurity::StartTls) {
+    const PopStatus stls = pop3_command(ch, allocator, "STLS", &reply, error);
+    if (stls == PopStatus::Error) return stop(false);
+    if (stls == PopStatus::Refused) return stop(fail(error, "The POP3 server does not support STARTTLS: ", reply.view()));
+    if (!secure_channel(ch, allocator, environment, account.imap_host.view(), account.imap_port, error)) return stop(false);
+  }
+
+  if (!account.user.empty()) {
+    if (has_control(account.user.view()) || has_control(account.password.view()))
+      return stop(fail(error, "The user name or password has a line break in it."));
+    String command(allocator);
+    command.assign("USER ");
+    command.append(account.user.view());
+    PopStatus status = pop3_command(ch, allocator, command.view(), &reply, error);
+    if (status == PopStatus::Error) return stop(false);
+    if (status == PopStatus::Refused) return stop(fail(error, "The POP3 server refused the user name: ", reply.view()));
+    command.assign("PASS ");
+    command.append(account.password.view());
+    status = pop3_command(ch, allocator, command.view(), &reply, error);
+    if (status == PopStatus::Error) return stop(false);
+    if (status == PopStatus::Refused) return stop(fail(error, "The POP3 server refused the password: ", reply.view()));
+  }
+
+  List<Pop3Entry> entries(allocator);
+  const PopStatus uidl = pop3_command(ch, allocator, "UIDL", &reply, error);
+  if (uidl == PopStatus::Error) return stop(false);
+  if (uidl == PopStatus::Ok) {
+    if (!pop3_read_multiline(ch, allocator, &lines, error)) return stop(false);
+    for (const String& line : lines) {
+      const StringView text = trim(line.view());
+      const uint64_t space = text.find(' ');
+      if (space == StringView::npos) continue;
+      uint32_t number = 0;
+      if (!parse_uint(text.first(space), &number) || number == 0) continue;
+      Pop3Entry entry(allocator);
+      entry.number = number;
+      if (!entry.uid.assign(trim(text.substr(space + 1)))) return stop(fail(error, "Out of memory."));
+      if (!entries.push_back(util::move(entry))) return stop(fail(error, "Out of memory."));
+    }
+  } else {
+    const PopStatus list = pop3_command(ch, allocator, "LIST", &reply, error);
+    if (list == PopStatus::Error) return stop(false);
+    if (list == PopStatus::Refused) return stop(fail(error, "The POP3 server did not list its messages: ", reply.view()));
+    if (!pop3_read_multiline(ch, allocator, &lines, error)) return stop(false);
+    for (const String& line : lines) {
+      const StringView text = trim(line.view());
+      const uint64_t space = text.find(' ');
+      uint32_t number = 0;
+      if (!parse_uint(space == StringView::npos ? text : text.first(space), &number) || number == 0) continue;
+      Pop3Entry entry(allocator);
+      entry.number = number;
+      if (!entries.push_back(util::move(entry))) return stop(fail(error, "Out of memory."));
+    }
+  }
+
+  for (const Pop3Entry& entry : entries) {
+    if (ch.stop_requested()) return stop(fail(error, "The mail operation was cancelled."));
+    String command(allocator);
+    command.assign("RETR ");
+    command.append_uint(entry.number);
+    const PopStatus status = pop3_command(ch, allocator, command.view(), &reply, error);
+    if (status == PopStatus::Error) return stop(false);
+    if (status == PopStatus::Refused) return stop(fail(error, "The POP3 server refused a message: ", reply.view()));
+    String raw(allocator);
+    if (!pop3_read_message(ch, allocator, &raw, error)) return stop(false);
+    IncomingMail mail(allocator);
+    bool found_plain = false;
+    if (!parse_mime(raw.view(), &mail.from, &mail.to, &mail.cc, &mail.subject, &mail.message_id, &mail.body, 0, allocator, &found_plain))
+      return stop(fail(error, "Out of memory."));
+    if (!mail.remote_id.assign("pop3:")) return stop(fail(error, "Out of memory."));
+    if (!entry.uid.empty()) {
+      if (!mail.remote_id.append(entry.uid.view())) return stop(fail(error, "Out of memory."));
+    } else {
+      if (!mail.remote_id.append("hash:")) return stop(fail(error, "Out of memory."));
+      append_sha256_hex(ConstByteView(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()), &mail.remote_id);
+    }
+    if (!out->push_back(util::move(mail))) return stop(fail(error, "Out of memory."));
+  }
+  if (ch.stop_requested()) return stop(fail(error, "The mail operation was cancelled."));
+  const PopStatus quit = pop3_command(ch, allocator, "QUIT", &reply, nullptr);
+  (void)quit;   // (the messages are already fetched; a closed connection at QUIT does not undo them)
+  ch.close();
+  return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------- Exchange EWS
+
+constexpr const char* kEwsPath = "/EWS/Exchange.asmx";
+constexpr uint64_t kMaxEwsBody = 16 * 1024 * 1024;
+constexpr uint32_t kEwsPage = 100;
+constexpr uint32_t kEwsBatch = 100;
+
+bool valid_xml_text(StringView text) {
+  for (unsigned char c : text)
+    if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') return false;
+  return true;
+}
+
+bool append_xml_escaped(StringView text, String* out) {
+  for (char c : text) {
+    switch (c) {
+      case '&': if (!out->append("&amp;")) return false; break;
+      case '<': if (!out->append("&lt;")) return false; break;
+      case '>': if (!out->append("&gt;")) return false; break;
+      case '"': if (!out->append("&quot;")) return false; break;
+      case '\'': if (!out->append("&apos;")) return false; break;
+      default: if (!out->push_back(c)) return false; break;
+    }
+  }
+  return true;
+}
+
+bool valid_host_text(StringView host) {
+  if (host.empty()) return false;
+  for (unsigned char c : host)
+    if (c <= 0x20 || c >= 0x7F) return false;
+  return true;
+}
+
+bool exchange_endpoint(StringView server, String* host, String* path, String* error) {
+  const StringView text = trim(server);
+  if (text.empty()) return fail(error, "The Exchange server is not set.");
+  if (text.starts_with("http://") || text.starts_with("https://")) return fail(error, "Write the Exchange server as a host name, not a URL.");
+  const uint64_t slash = text.find('/');
+  const StringView host_part = slash == StringView::npos ? text : text.first(slash);
+  if (!valid_host_text(host_part) || has_control(text)) return fail(error, "The Exchange server name is not valid.");
+  if (!host->assign(host_part)) return fail(error, "Out of memory.");
+  if (slash == StringView::npos) {
+    if (!path->assign(kEwsPath)) return fail(error, "Out of memory.");
+  } else if (!path->assign(text.substr(slash))) {
+    return fail(error, "Out of memory.");
+  }
+  return true;
+}
+
+bool http_read_response(Channel& ch, allocators::IAllocator& allocator, uint32_t* status, String* body, String* error) {
+  body->clear();
+  *status = 0;
+  for (uint32_t interim = 0; interim < 8; ++interim) {
+    String line(allocator);
+    do {
+      if (!ch.read_line(&line, error)) return false;
+    } while (line.empty());
+    if (!line.view().starts_with("HTTP/")) return fail(error, "The Exchange server sent an invalid HTTP reply.");
+    const uint64_t space = line.view().find(' ');
+    if (space == StringView::npos) return fail(error, "The Exchange server sent an invalid HTTP reply.");
+    const StringView rest = line.view().substr(space + 1);
+    uint32_t code = 0;
+    if (rest.size() < 3 || !parse_uint(rest.first(3), &code) || code < 100 || code > 999) return fail(error, "The Exchange server sent an invalid HTTP reply.");
+    bool chunked = false, has_length = false;
+    uint64_t length = 0, header_total = 0;
+    for (;;) {
+      String header(allocator);
+      if (!ch.read_line(&header, error)) return false;
+      if (header.empty()) break;
+      header_total += header.size() + 2;
+      if (header_total > kMaxReplyBytes) return fail(error, "The Exchange server reply is too large.");
+      if (starts_ignore_case(header.view(), "Content-Length:")) {
+        uint32_t value = 0;
+        if (!parse_uint(trim(header.view().substr(15)), &value)) return fail(error, "The Exchange server sent an invalid HTTP reply.");
+        has_length = true;
+        length = value;
+      } else if (starts_ignore_case(header.view(), "Transfer-Encoding:") && contains_ignore_case(header.view(), "chunked")) {
+        chunked = true;
+      }
+    }
+    if (code / 100 == 1) continue;
+    *status = code;
+    if (code == 204 || code == 304) return true;
+    if (chunked) {
+      for (;;) {
+        String size_line(allocator);
+        if (!ch.read_line(&size_line, error)) return false;
+        const StringView text = trim(size_line.view());
+        uint64_t size = 0;
+        uint32_t digits = 0;
+        for (char c : text) {
+          int v = -1;
+          if (c >= '0' && c <= '9') v = c - '0';
+          else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+          else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+          if (v < 0) break;
+          if (size > (kMaxEwsBody >> 4)) return fail(error, "The Exchange server reply is too large.");
+          size = (size << 4) | static_cast<uint64_t>(v);
+          ++digits;
+        }
+        if (digits == 0 && !text.empty()) return fail(error, "The Exchange server sent an invalid HTTP reply.");
+        if (size == 0) {
+          for (uint32_t trailers = 0; trailers < 100; ++trailers) {
+            String trailer(allocator);
+            if (!ch.read_line(&trailer, error)) return false;
+            if (trailer.empty()) return true;
+          }
+          return fail(error, "The Exchange server reply is too large.");
+        }
+        if (size > kMaxEwsBody - body->size()) return fail(error, "The Exchange server reply is too large.");
+        String chunk(allocator);
+        if (!ch.read_exact(size, &chunk, error)) return false;
+        if (!body->append(chunk.view())) return fail(error, "Out of memory.");
+        String ending(allocator);
+        if (!ch.read_line(&ending, error)) return false;
+        if (!ending.empty()) return fail(error, "The Exchange server sent an invalid HTTP reply.");
+      }
+    }
+    if (has_length) {
+      if (length > kMaxEwsBody) return fail(error, "The Exchange server reply is too large.");
+      if (length == 0) return true;
+      String content(allocator);
+      if (!ch.read_exact(length, &content, error)) return false;
+      if (!body->assign(content.view())) return fail(error, "Out of memory.");
+      return true;
+    }
+    // No length: the body ends when the server closes the connection.
+    uint64_t total = 0;
+    uint8_t buffer[2048];
+    ch.progress_ms = ch.stack->now_ms();
+    for (;;) {
+      if (ch.stop_requested()) return fail(error, "The mail operation was cancelled.");
+      const uint32_t n = ch.socket->receive(ByteView(buffer, sizeof buffer));
+      if (n > 0) {
+        total += n;
+        if (total > kMaxEwsBody) return fail(error, "The Exchange server reply is too large.");
+        for (uint32_t i = 0; i < n; ++i)
+          if (!body->push_back(static_cast<char>(buffer[i]))) return fail(error, "Out of memory.");
+        ch.progress_ms = ch.stack->now_ms();
+        continue;
+      }
+      if (ch.socket->failed()) return fail(error, "The connection was closed.");
+      if (ch.socket->peer_closed() && ch.socket->available() == 0) return true;
+      if (ch.stack->now_ms() - ch.progress_ms > kStallMs) return fail(error, "The Exchange server did not answer in time.");
+      ch.stack->poll();
+      kernel::sleep_us(100);
+    }
+  }
+  return fail(error, "The Exchange server sent too many interim HTTP replies.");
+}
+
+const media::XmlNode* find_descendant(const media::XmlNode* node, StringView name) {
+  if (!node) return nullptr;
+  for (const auto& child : node->children.view()) {
+    if (child->name.view().equals(name)) return child.get();
+    if (const media::XmlNode* found = find_descendant(child.get(), name)) return found;
+  }
+  return nullptr;
+}
+
+void collect_descendants(const media::XmlNode* node, StringView name, List<const media::XmlNode*>* out, uint64_t limit = 10000) {
+  if (!node) return;
+  for (const auto& child : node->children.view()) {
+    if (out->count() >= limit) return;
+    if (child->name.view().equals(name)) out->push_back(child.get());
+    collect_descendants(child.get(), name, out, limit);
+  }
+}
+
+StringView xml_text(const media::XmlNode* node) { return node ? trim(node->text.view()) : StringView(); }
+
+bool ews_fault_text(const media::XmlNode* root, String* out) {
+  const media::XmlNode* fault = find_descendant(root, "Fault");
+  if (!fault) return false;
+  StringView text = xml_text(find_descendant(fault, "faultstring"));
+  if (text.empty()) text = xml_text(find_descendant(fault, "Text"));
+  if (text.empty()) text = xml_text(find_descendant(fault, "Message"));
+  if (!out->assign(text.empty() ? StringView("The Exchange server refused the request.") : text)) return false;
+  return true;
+}
+
+StringView ews_response_detail(const media::XmlNode* response) {
+  const media::XmlNode* text = find_descendant(response, "MessageText");
+  if (text && !xml_text(text).empty()) return xml_text(text);
+  const media::XmlNode* code = find_descendant(response, "ResponseCode");
+  if (code && !xml_text(code).empty()) return xml_text(code);
+  return StringView("the Exchange server refused the request.");
+}
+
+bool ews_soap(IServerNetwork& network, allocators::IAllocator& allocator, const MailEnvironment& environment, const MailAccount& account,
+              StringView host, StringView path, StringView request_body, UniquePointer<media::XmlNode>* root, String* error,
+              MailCancelCheck cancelled, void* cancel_context) {
+  if (account.imap_security == MailSecurity::StartTls) return fail(error, "Exchange uses Plain or TLS, not STARTTLS.");
+  Channel ch;
+  if (!open_channel(network, allocator, environment, host, account.imap_port, account.imap_security, &ch, error, cancelled, cancel_context)) return false;
+  const auto stop = [&](bool result) {
+    ch.abort();
+    return result;
+  };
+  String head(allocator);
+  if (!head.assign("POST ") || !head.append(path) || !head.append(" HTTP/1.1\r\nHost: ") || !head.append(host)) return stop(fail(error, "Out of memory."));
+  const bool default_port = (account.imap_security == MailSecurity::ImplicitTls && account.imap_port == 443) ||
+                            (account.imap_security == MailSecurity::Plain && account.imap_port == 80);
+  if (!default_port) {
+    if (!head.push_back(':') || !head.append_uint(account.imap_port)) return stop(fail(error, "Out of memory."));
+  }
+  if (!account.user.empty() || !account.password.empty()) {
+    String token(allocator);
+    if (!token.append(account.user.view()) || !token.push_back(':') || !token.append(account.password.view())) return stop(fail(error, "Out of memory."));
+    String credentials(allocator);
+    append_base64(ConstByteView(reinterpret_cast<const uint8_t*>(token.data()), token.size()), &credentials);
+    if (!head.append("\r\nAuthorization: Basic ") || !head.append(credentials.view())) return stop(fail(error, "Out of memory."));
+  }
+  if (!head.append("\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: ") || !head.append_uint(request_body.size()) ||
+      !head.append("\r\nConnection: close\r\n\r\n") || !head.append(request_body))
+    return stop(fail(error, "Out of memory."));
+  if (!ch.write_all(ConstByteView(reinterpret_cast<const uint8_t*>(head.data()), head.size()), error)) return stop(false);
+  uint32_t status = 0;
+  String response(allocator);
+  if (!http_read_response(ch, allocator, &status, &response, error)) return stop(false);
+  ch.close();
+  if (status == 401) return fail(error, "The Exchange server refused the login (HTTP 401).");
+  if (status != 200 && status != 500) {
+    String line(allocator);
+    line.assign("The Exchange server answered with HTTP status ");
+    line.append_uint(status);
+    line.push_back('.');
+    return fail(error, line.view());
+  }
+  UniquePointer<media::XmlNode> parsed = media::parse_xml(allocator, response.view());
+  if (!parsed) return fail(error, "The Exchange server sent an invalid reply.");
+  String fault(allocator);
+  if (ews_fault_text(parsed.get(), &fault)) return fail(error, fault.view());
+  if (status != 200) {
+    String line(allocator);
+    line.assign("The Exchange server answered with HTTP status ");
+    line.append_uint(status);
+    line.push_back('.');
+    return fail(error, line.view());
+  }
+  *root = util::move(parsed);
+  return true;
+}
+
+struct EwsItemId {
+  explicit EwsItemId(allocators::IAllocator& a) : id(a) {}
+  String id;
+};
+
+bool ews_find_ids(IServerNetwork& network, allocators::IAllocator& allocator, const MailEnvironment& environment, const MailAccount& account,
+                  StringView host, StringView path, List<EwsItemId>* ids, String* error, MailCancelCheck cancelled, void* cancel_context) {
+  uint64_t offset = 0;
+  for (uint32_t page = 0; page < 100; ++page) {
+    String request(allocator);
+    request.assign(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+        "xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" "
+        "xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\">"
+        "<soap:Header><t:RequestServerVersion Version=\"Exchange2013\"/></soap:Header><soap:Body>"
+        "<m:FindItem Traversal=\"Shallow\"><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape></m:ItemShape>"
+        "<m:IndexedPageItemView MaxEntriesReturned=\"");
+    request.append_uint(kEwsPage);
+    request.append("\" Offset=\"");
+    if (offset > 0xFFFFFFFFull) return fail(error, "The Exchange mailbox has too many messages.");
+    request.append_uint(offset);
+    request.append(
+        "\" BasePoint=\"Beginning\"/><m:SortOrder><t:FieldOrder Order=\"Descending\"><t:FieldURI FieldURI=\"item:DateTimeReceived\"/>"
+        "</t:FieldOrder></m:SortOrder><m:ParentFolderIds><t:DistinguishedFolderId Id=\"inbox\"/></m:ParentFolderIds>"
+        "</m:FindItem></soap:Body></soap:Envelope>");
+    UniquePointer<media::XmlNode> root;
+    if (!ews_soap(network, allocator, environment, account, host, path, request.view(), &root, error, cancelled, cancel_context)) return false;
+    List<const media::XmlNode*> messages(allocator);
+    collect_descendants(root.get(), "FindItemResponseMessage", &messages);
+    if (messages.count() == 0) return fail(error, "The Exchange server sent an invalid reply.");
+    for (const media::XmlNode* message : messages) {
+      if (!message->attribute("ResponseClass").equals_ignore_case("Success"))
+        return fail(error, "The Exchange server refused the request: ", ews_response_detail(message));
+    }
+    const media::XmlNode* root_folder = find_descendant(messages[0], "RootFolder");
+    const media::XmlNode* items = root_folder ? root_folder->child("Items") : nullptr;
+    uint64_t found = 0;
+    if (items) {
+      for (const auto& item : items->children.view()) {
+        const media::XmlNode* id_node = find_descendant(item.get(), "ItemId");
+        if (!id_node && item->name.view().equals("ItemId")) id_node = item.get();
+        if (!id_node) continue;
+        const StringView id_text = id_node->attribute("Id");
+        if (id_text.empty()) continue;
+        EwsItemId id(allocator);
+        if (!id.id.assign(id_text)) return fail(error, "Out of memory.");
+        if (!ids->push_back(util::move(id))) return fail(error, "Out of memory.");
+        ++found;
+        if (ids->count() > 20000) return fail(error, "The Exchange mailbox has too many messages.");
+      }
+    }
+    bool last = true;
+    if (root_folder) {
+      const StringView range = root_folder->attribute("IncludesLastItemInRange");
+      if (range.equals_ignore_case("false")) last = false;
+    }
+    if (last || found == 0) return true;
+    offset += found;
+  }
+  return fail(error, "The Exchange mailbox has too many messages.");
+}
+
+void append_mailboxes(const media::XmlNode* container, String* out) {
+  if (!container) return;
+  for (const auto& mailbox_child : container->children.view()) {
+    if (!mailbox_child->name.view().equals("Mailbox")) continue;
+    StringView address = xml_text(find_descendant(mailbox_child.get(), "EmailAddress"));
+    const StringView name = xml_text(find_descendant(mailbox_child.get(), "Name"));
+    if (address.empty()) continue;
+    if (!out->empty()) out->append(", ");
+    if (!name.empty()) {
+      out->append(name);
+      out->append(" <");
+      out->append(address);
+      out->push_back('>');
+    } else {
+      out->append(address);
+    }
+  }
+}
+
+bool ews_read_one(const media::XmlNode* item, StringView fallback_id, allocators::IAllocator& allocator, IncomingMail* mail) {
+  const media::XmlNode* id_node = find_descendant(item, "ItemId");
+  if (!id_node && item->name.view().equals("ItemId")) id_node = item;
+  const StringView id_text = id_node ? id_node->attribute("Id") : StringView();
+  if (!mail->remote_id.assign(id_text.empty() ? fallback_id : id_text)) return false;
+  if (const media::XmlNode* subject = find_descendant(item, "Subject"); subject && !mail->subject.assign(xml_text(subject))) return false;
+  if (const media::XmlNode* body = find_descendant(item, "Body"); body && !mail->body.assign(body->text.view())) return false;
+  if (const media::XmlNode* from = find_descendant(item, "From")) {
+    const media::XmlNode* mailbox = find_descendant(from, "Mailbox");
+    const StringView address = xml_text(find_descendant(mailbox, "EmailAddress"));
+    const StringView name = xml_text(find_descendant(mailbox, "Name"));
+    if (!address.empty()) {
+      if (!name.empty()) {
+        if (!mail->from.append(name) || !mail->from.append(" <") || !mail->from.append(address) || !mail->from.push_back('>')) return false;
+      } else if (!mail->from.assign(address)) return false;
+    }
+  }
+  append_mailboxes(find_descendant(item, "ToRecipients"), &mail->to);
+  append_mailboxes(find_descendant(item, "CcRecipients"), &mail->cc);
+  const StringView read = xml_text(find_descendant(item, "IsRead"));
+  mail->read = read.equals_ignore_case("true") || read.equals("1");
+  const media::XmlNode* message_id = find_descendant(item, "InternetMessageId");
+  if (message_id && !mail->message_id.assign(xml_text(message_id))) return false;
+  return true;
+}
+
+bool exchange_receive(const MailAccount& account, List<IncomingMail>* out, IServerNetwork& network, allocators::IAllocator& allocator,
+                      const MailEnvironment& environment, String* error, MailCancelCheck cancelled, void* cancel_context) {
+  out->clear();
+  if (!account.has_exchange()) return fail(error, "The Exchange server is not set.");
+  if (account.imap_security == MailSecurity::StartTls) return fail(error, "Exchange uses Plain or TLS, not STARTTLS.");
+  String host(allocator), path(allocator);
+  if (!exchange_endpoint(account.imap_host.view(), &host, &path, error)) return false;
+  List<EwsItemId> ids(allocator);
+  if (!ews_find_ids(network, allocator, environment, account, host.view(), path.view(), &ids, error, cancelled, cancel_context)) return false;
+  for (uint64_t start = 0; start < ids.count(); start += kEwsBatch) {
+    if (cancelled && cancelled(cancel_context)) return fail(error, "The mail operation was cancelled.");
+    const uint64_t end = start + kEwsBatch < ids.count() ? start + kEwsBatch : ids.count();
+    String request(allocator);
+    request.assign(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+        "xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" "
+        "xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\">"
+        "<soap:Header><t:RequestServerVersion Version=\"Exchange2013\"/></soap:Header><soap:Body>"
+        "<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>"
+        "<t:FieldURI FieldURI=\"item:Subject\"/><t:FieldURI FieldURI=\"item:Body\"/><t:FieldURI FieldURI=\"item:DateTimeReceived\"/>"
+        "<t:FieldURI FieldURI=\"message:From\"/><t:FieldURI FieldURI=\"message:ToRecipients\"/>"
+        "<t:FieldURI FieldURI=\"message:CcRecipients\"/><t:FieldURI FieldURI=\"message:IsRead\"/>"
+        "<t:FieldURI FieldURI=\"message:InternetMessageId\"/></t:AdditionalProperties></m:ItemShape><m:ItemIds>");
+    for (uint64_t i = start; i < end; ++i) {
+      if (!request.append("<t:ItemId Id=\"") || !append_xml_escaped(ids[i].id.view(), &request) || !request.append("\"/>"))
+        return fail(error, "Out of memory.");
+    }
+    request.append("</m:ItemIds></m:GetItem></soap:Body></soap:Envelope>");
+    UniquePointer<media::XmlNode> root;
+    if (!ews_soap(network, allocator, environment, account, host.view(), path.view(), request.view(), &root, error, cancelled, cancel_context)) return false;
+    List<const media::XmlNode*> messages(allocator);
+    collect_descendants(root.get(), "GetItemResponseMessage", &messages);
+    if (messages.count() == 0) return fail(error, "The Exchange server sent an invalid reply.");
+    for (uint64_t i = 0; i < messages.count(); ++i) {
+      const media::XmlNode* message = messages[i];
+      if (!message->attribute("ResponseClass").equals_ignore_case("Success"))
+        return fail(error, "The Exchange server refused the request: ", ews_response_detail(message));
+      const media::XmlNode* items = message->child("Items");
+      if (!items && (items = find_descendant(message, "Items")) == nullptr) continue;
+      for (const auto& item : items->children.view()) {
+        IncomingMail mail(allocator);
+        const uint64_t position = start + i;
+        const StringView fallback = position < ids.count() ? ids[position].id.view() : StringView();
+        if (!ews_read_one(item.get(), fallback, allocator, &mail))
+          return fail(error, "The Exchange server sent an invalid reply.");
+        if (!out->push_back(util::move(mail))) return fail(error, "Out of memory.");
+      }
+    }
+  }
+  return true;
+}
+
+bool exchange_send(const MailAccount& account, const OutgoingMail& message, IServerNetwork& network, allocators::IAllocator& allocator,
+                   const MailEnvironment& environment, String* error, MailCancelCheck cancelled, void* cancel_context) {
+  if (!account.has_exchange()) return fail(error, "The Exchange server is not set.");
+  if (account.imap_security == MailSecurity::StartTls) return fail(error, "Exchange uses Plain or TLS, not STARTTLS.");
+  const StringView from_text = message.from.empty() ? account.address.view() : message.from.view();
+  if (has_control(from_text) || has_control(message.to.view()) || has_control(message.cc.view()) || has_control(message.subject.view()))
+    return fail(error, "A header has a line break in it.");
+  const StringView from = without_angle(from_text);
+  if (from.empty()) return fail(error, "The sender address is empty.");
+  if (!valid_xml_text(from) || !valid_xml_text(message.to.view()) || !valid_xml_text(message.cc.view()) || !valid_xml_text(message.subject.view()) ||
+      !valid_xml_text(message.body.view()))
+    return fail(error, "The message has a character that Exchange cannot take.");
+  List<String> recipients(allocator), copies(allocator);
+  collect_addresses(message.to.view(), &recipients, allocator);
+  collect_addresses(message.cc.view(), &copies, allocator);
+  if (recipients.count() == 0) return fail(error, "No recipient address.");
+  String host(allocator), path(allocator);
+  if (!exchange_endpoint(account.imap_host.view(), &host, &path, error)) return false;
+  String request(allocator);
+  request.assign(
+      "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+      "<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+      "xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" "
+      "xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\">"
+      "<soap:Header><t:RequestServerVersion Version=\"Exchange2013\"/></soap:Header><soap:Body>"
+      "<m:CreateItem MessageDisposition=\"SendOnly\"><m:Items><t:Message><t:Subject>");
+  if (!append_xml_escaped(message.subject.view(), &request)) return fail(error, "Out of memory.");
+  request.append("</t:Subject><t:Body BodyType=\"Text\">");
+  if (!append_xml_escaped(message.body.view(), &request)) return fail(error, "Out of memory.");
+  request.append("</t:Body><t:From><t:Mailbox><t:EmailAddress>");
+  if (!append_xml_escaped(from, &request)) return fail(error, "Out of memory.");
+  request.append("</t:EmailAddress></t:Mailbox></t:From><t:ToRecipients>");
+  for (const String& recipient : recipients) {
+    request.append("<t:Mailbox><t:EmailAddress>");
+    if (!append_xml_escaped(recipient.view(), &request)) return fail(error, "Out of memory.");
+    request.append("</t:EmailAddress></t:Mailbox>");
+  }
+  request.append("</t:ToRecipients>");
+  if (copies.count() != 0) {
+    request.append("<t:CcRecipients>");
+    for (const String& copy : copies) {
+      request.append("<t:Mailbox><t:EmailAddress>");
+      if (!append_xml_escaped(copy.view(), &request)) return fail(error, "Out of memory.");
+      request.append("</t:EmailAddress></t:Mailbox>");
+    }
+    request.append("</t:CcRecipients>");
+  }
+  request.append("</t:Message></m:Items></m:CreateItem></soap:Body></soap:Envelope>");
+  UniquePointer<media::XmlNode> root;
+  if (!ews_soap(network, allocator, environment, account, host.view(), path.view(), request.view(), &root, error, cancelled, cancel_context)) return false;
+  List<const media::XmlNode*> messages(allocator);
+  collect_descendants(root.get(), "CreateItemResponseMessage", &messages);
+  if (messages.count() == 0) return fail(error, "The Exchange server sent an invalid reply.");
+  for (const media::XmlNode* message : messages) {
+    if (!message->attribute("ResponseClass").equals_ignore_case("Success"))
+      return fail(error, "The Exchange server refused the message: ", ews_response_detail(message));
+  }
+  return true;
+}
+
 }  // namespace
+
+const char* mail_protocol_name(MailProtocol protocol) {
+  switch (protocol) {
+    case MailProtocol::Imap: return "IMAP";
+    case MailProtocol::Pop3: return "POP3";
+    case MailProtocol::Exchange: return "Exchange";
+  }
+  return "IMAP";
+}
 
 const char* mail_security_name(MailSecurity security) {
   switch (security) {
@@ -984,6 +1639,8 @@ bool MailTransport::send(const MailAccount& account, const OutgoingMail& message
 
 bool MailTransport::send(const MailAccount& account, const OutgoingMail& message, String* error, MailCancelCheck cancelled, void* cancel_context) {
   if (error) error->clear();
+  if (account.incoming_protocol == MailProtocol::Exchange)
+    return exchange_send(account, message, network_, allocator_, environment_, error, cancelled, cancel_context);
   return smtp_send(account, message, network_, allocator_, environment_, error, cancelled, cancel_context);
 }
 
@@ -994,6 +1651,10 @@ bool MailTransport::receive(const MailAccount& account, List<IncomingMail>* out,
 bool MailTransport::receive(const MailAccount& account, List<IncomingMail>* out, String* error, MailCancelCheck cancelled, void* cancel_context) {
   if (error) error->clear();
   if (!out) return fail(error, "No place for the messages.");
+  if (account.incoming_protocol == MailProtocol::Pop3)
+    return pop3_receive(account, out, network_, allocator_, environment_, error, cancelled, cancel_context);
+  if (account.incoming_protocol == MailProtocol::Exchange)
+    return exchange_receive(account, out, network_, allocator_, environment_, error, cancelled, cancel_context);
   return imap_receive(account, out, network_, allocator_, environment_, error, cancelled, cancel_context);
 }
 

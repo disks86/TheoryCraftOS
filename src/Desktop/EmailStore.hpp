@@ -20,8 +20,12 @@
 // (filesystem::layout::kEmailDatabase), so they are still there after a restart.
 //
 //   email_messages (message_id INTEGER PRIMARY KEY, folder INTEGER, sender TEXT, recipients TEXT, copies TEXT, subject TEXT, body TEXT,
-//                   sent_at INTEGER, is_read INTEGER, is_starred INTEGER, task_id INTEGER, event_id INTEGER)
+//                   sent_at INTEGER, is_read INTEGER, is_starred INTEGER, task_id INTEGER, event_id INTEGER, remote_id TEXT)
+//   email_account (account_id INTEGER PRIMARY KEY, address TEXT, user_name TEXT, smtp_host TEXT, smtp_port INTEGER,
+//                  smtp_security INTEGER, imap_host TEXT, imap_port INTEGER, imap_security INTEGER)
+//   email_account_protocol (account_id INTEGER PRIMARY KEY, incoming_protocol INTEGER)   -- IMAP, POP3 or Exchange; a missing row is IMAP
 //
+// `imap_host`, `imap_port` and `imap_security` hold the incoming server of the chosen protocol (IMAP, POP3 or the Exchange EWS server).
 // A message belongs to one MailFolder (Inbox, Drafts, Sent, Archive, Trash or Junk). `sent_at` is a local time in minutes since 1970-01-01 00:00
 // (see CalendarStore.hpp), 0 when it is not known. A message can be linked to one item of the to-do list (`task_id`) and one appointment of the
 // calendar (`event_id`), so that the Email window can say that a task or a meeting was made from it; the linked item itself stays in its own
@@ -41,7 +45,8 @@ const char* folder_name(MailFolder folder);
 
 class EmailStore {
  public:
-  static constexpr uint32_t kMaxMessages = 20000, kMaxSubjectBytes = 500, kMaxAddressBytes = 1000, kMaxBodyBytes = 256 * 1024, kMaxRemoteIdBytes = 256;
+  static constexpr uint32_t kMaxMessages = 20000, kMaxSubjectBytes = 500, kMaxAddressBytes = 1000, kMaxBodyBytes = 256 * 1024,
+                        kMaxRemoteIdBytes = 2048;
 
   struct Message {
     explicit Message(allocators::IAllocator& allocator)

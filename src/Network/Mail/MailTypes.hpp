@@ -24,23 +24,35 @@ namespace network {
 namespace mail {
 
 enum class MailSecurity : uint8_t { Plain, StartTls, ImplicitTls };
+enum class MailProtocol : uint8_t { Imap, Pop3, Exchange };   // Exchange uses EWS (SOAP over HTTP/HTTPS) for Send and Receive
 
 // Returns true when the work must stop (the user chose Cancel or the window is closing).
 using MailCancelCheck = bool (*)(void* context);
 
 // "Plain", "STARTTLS" or "TLS", for the account settings list.
 const char* mail_security_name(MailSecurity security);
+// "IMAP", "POP3" or "Exchange".
+const char* mail_protocol_name(MailProtocol protocol);
 
 struct MailAccount {
   explicit MailAccount(allocators::IAllocator& allocator)
       : address(allocator), user(allocator), password(allocator), smtp_host(allocator), imap_host(allocator) {}
-  String address, user, password, smtp_host, imap_host;
+  String address, user, password, smtp_host;
+  // The incoming server: IMAP, POP3, or the Exchange server (host, or host plus the EWS path).
+  String imap_host;
+  MailProtocol incoming_protocol = MailProtocol::Imap;
   uint16_t smtp_port = 587, imap_port = 993;
   MailSecurity smtp_security = MailSecurity::StartTls, imap_security = MailSecurity::ImplicitTls;
 
   bool has_smtp() const { return !smtp_host.empty() && smtp_port != 0; }
-  bool has_imap() const { return !imap_host.empty() && imap_port != 0; }
+  bool has_incoming() const { return !imap_host.empty() && imap_port != 0; }
+  bool has_imap() const { return incoming_protocol == MailProtocol::Imap && has_incoming(); }
+  bool has_pop3() const { return incoming_protocol == MailProtocol::Pop3 && has_incoming(); }
+  bool has_exchange() const { return incoming_protocol == MailProtocol::Exchange && has_incoming(); }
+  // Exchange sends through the Exchange server; the other protocols send through SMTP.
+  bool has_outgoing() const { return incoming_protocol == MailProtocol::Exchange ? has_incoming() : has_smtp(); }
   bool copy_from(const MailAccount& other) {
+    incoming_protocol = other.incoming_protocol;
     smtp_port = other.smtp_port;
     imap_port = other.imap_port;
     smtp_security = other.smtp_security;

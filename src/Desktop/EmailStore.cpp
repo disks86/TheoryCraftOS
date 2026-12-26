@@ -69,13 +69,16 @@ constexpr const char* kCreateMessages =
 constexpr const char* kCreateAccount =
     "CREATE TABLE IF NOT EXISTS email_account (account_id INTEGER PRIMARY KEY, address TEXT, user_name TEXT, smtp_host TEXT, smtp_port INTEGER, "
     "smtp_security INTEGER, imap_host TEXT, imap_port INTEGER, imap_security INTEGER)";
+constexpr const char* kCreateAccountProtocol =
+    "CREATE TABLE IF NOT EXISTS email_account_protocol (account_id INTEGER PRIMARY KEY, incoming_protocol INTEGER)";
 }  // namespace
 
 EmailStore::EmailStore(allocators::IAllocator& allocator, filesystem::IFileSystem* files)
     : allocator_(allocator), database_(allocator, files, filesystem::layout::kEmailDatabase), connection_(allocator, database_), messages_(allocator),
       account_(allocator) {
   database_.open();   // (memory only if the file cannot be used: the mail still works for this session)
-  if (run(kCreateMessages, ArrayView<const DbParam>()) && run(kCreateAccount, ArrayView<const DbParam>())) {
+  if (run(kCreateMessages, ArrayView<const DbParam>()) && run(kCreateAccount, ArrayView<const DbParam>()) &&
+      run(kCreateAccountProtocol, ArrayView<const DbParam>())) {
     migrate_remote_id();
     load_account();
     load();
@@ -135,6 +138,15 @@ void EmailStore::load_account() {
   account_.imap_port = imap_port > 0 && imap_port <= 0xFFFF ? static_cast<uint16_t>(imap_port) : 993;
   account_.imap_security = imap_security >= 0 && imap_security <= static_cast<int64_t>(network::mail::MailSecurity::ImplicitTls)
                                ? static_cast<network::mail::MailSecurity>(imap_security) : network::mail::MailSecurity::ImplicitTls;
+  // A database from before POP3 and Exchange has no protocol row: it is an IMAP account.
+  account_.incoming_protocol = network::mail::MailProtocol::Imap;
+  UniquePointer<database::IResultSet> protocol_rows;
+  if (connection_.execute("SELECT incoming_protocol FROM email_account_protocol WHERE account_id = 1", &protocol_rows) == DbStatus::Ok && protocol_rows &&
+      protocol_rows->row_count() > 0) {
+    int64_t protocol = 0;
+    if (protocol_rows->get_int(0, 0, &protocol) && protocol >= 0 && protocol <= static_cast<int64_t>(network::mail::MailProtocol::Exchange))
+      account_.incoming_protocol = static_cast<network::mail::MailProtocol>(protocol);
+  }
 }
 
 bool EmailStore::run(StringView sql, ArrayView<const DbParam> params) { return connection_.execute(sql, params, nullptr) == DbStatus::Ok; }
@@ -299,10 +311,13 @@ bool EmailStore::set_account(const network::mail::MailAccount& account) {
                             DbParam::from_text(account.smtp_host.view()), DbParam::from_int(smtp_port),
                             DbParam::from_int(static_cast<int64_t>(account.smtp_security)), DbParam::from_text(account.imap_host.view()),
                             DbParam::from_int(imap_port), DbParam::from_int(static_cast<int64_t>(account.imap_security))};
+  const DbParam protocol[] = {DbParam::from_int(static_cast<int64_t>(account.incoming_protocol))};
   (void)(run("DELETE FROM email_account WHERE account_id = 1", ArrayView<const DbParam>()) &&
          run("INSERT INTO email_account (account_id, address, user_name, smtp_host, smtp_port, smtp_security, imap_host, imap_port, imap_security) "
              "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
-             ArrayView<const DbParam>(params, 8)));
+             ArrayView<const DbParam>(params, 8)) &&
+         run("DELETE FROM email_account_protocol WHERE account_id = 1", ArrayView<const DbParam>()) &&
+         run("INSERT INTO email_account_protocol (account_id, incoming_protocol) VALUES (1, ?)", ArrayView<const DbParam>(protocol, 1)));
   // The password is not written to disk. The settings stay in memory and work for this session when the disk cannot be written.
   ++version_;
   return true;
