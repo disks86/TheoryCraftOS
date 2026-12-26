@@ -2377,6 +2377,8 @@ void Desktop::stop() {
   app_manager_.stop_work();
   web_browser_.stop_work();
   for (const UniquePointer<WebBrowser>& browser : extra_browsers_) browser->stop_work();
+  email_.stop_work();
+  for (const UniquePointer<Email>& email : extra_emails_) email->stop_work();
   knowledge_.shut_down();
   education_.shut_down();
   pdf_viewer_.shut_down();

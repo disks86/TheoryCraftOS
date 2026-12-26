@@ -18,8 +18,9 @@
 
 // The email application: a folder list on the left (Inbox, Drafts, Sent, Archive, Trash, Junk), the messages of the chosen folder above, and the
 // message under them with the form to write a new one: From, To, Cc, Subject and the message itself. "New" starts a message, "Reply" and "Forward"
-// fill the form from the message chosen in the list, "Send" passes it to the SMTP server and only then keeps it in Sent, and "Save Draft" keeps it
-// in Drafts until it is finished. "Receive" reads INBOX through IMAP and adds the messages that are not there yet. "Account" sets the mail account
+// fill the form from the message chosen in the list, "Send" passes it to the SMTP server on a background thread and only then keeps it in Sent,
+// and "Save Draft" keeps it in Drafts until it is finished. "Receive" reads INBOX through IMAP on a background thread and adds the messages that
+// are not there yet; the window stays usable while the server answers. "Account" sets the mail account
 // (address, SMTP and IMAP servers, login). Selecting a message shows it and marks it read; Drafts open in the form for editing. "Delete"
 // moves a message to Trash (or deletes one there for good) after asking first, with Cancel as the default. The menu of a message (right click, the
 // Menu key, Shift+F10) marks it read or unread, stars it, makes a task or an appointment of it, restores it from Trash or deletes it.
@@ -34,6 +35,7 @@
 #include "Desktop/CalendarStore.hpp"
 #include "Desktop/EmailAccountDialog.hpp"
 #include "Desktop/EmailStore.hpp"
+#include "Desktop/HandlerThread.hpp"
 #include "Desktop/TodoStore.hpp"
 #include "Network/Mail/MailTransport.hpp"
 #include "Gui/Controls/Button.hpp"
@@ -66,6 +68,9 @@ class Email : public gui::Frame {
   void set_time_source(TimeSource source, void* context);
   // The transport through which Send and Receive go (nullptr: the window says the mail account is not ready). It must outlive the window.
   void set_transport(network::mail::IMailTransport* transport);
+  // Ends a background Send or Receive and waits for its thread. Before the transport and the stores go.
+  void stop_work();
+  ~Email();
   // The mail account settings. The non-secret parts are also stored in EmailStore.
   void set_account(const network::mail::MailAccount& account);
   const network::mail::MailAccount& account() const { return mail_account_; }
@@ -73,6 +78,8 @@ class Email : public gui::Frame {
   bool configure_account();
 
   // The commands behind the buttons. They return false (and say why in status()) when they cannot work.
+  // Send and Receive talk to the server on the window's worker thread: they return true when the work starts, or with the server's
+  // refusal when it has already answered (tests run without threads), and the final status and Sent message come when it ends.
   bool new_message();
   bool reply();
   bool forward();
@@ -103,6 +110,9 @@ class Email : public gui::Frame {
   uint32_t selected_id() const;
   bool composing() const { return composing_; }
   bool dirty() const { return dirty_; }
+  bool sending() const { return __atomic_load_n(&sending_, __ATOMIC_ACQUIRE); }
+  bool receiving() const { return __atomic_load_n(&receiving_, __ATOMIC_ACQUIRE); }
+  bool busy() const { return sending() || receiving(); }
   StringView status() const { return status_.text(); }
 
   gui::ListView& folder_list() { return folders_; }
@@ -155,6 +165,11 @@ class Email : public gui::Frame {
   static void on_message_changed(void* self, gui::Control&);
   static void on_menu_opening(void* self, gui::Control&);
   static void on_answer(void* self, gui::Control&);
+  static void run_send(void* self, gui::Control&);
+  static void run_receive(void* self, gui::Control&);
+  void finish_send(bool ok, const String& error);
+  void finish_receive(bool ok, const List<network::mail::IncomingMail>& incoming, const String& error);
+  void set_sending_fields(bool locked);
   void say(StringView text) { status_.set_text(text); }
   void load_form(const EmailStore::Message* message);
   void clear_form();
@@ -182,6 +197,14 @@ class Email : public gui::Frame {
   CalendarStore* calendar_ = nullptr;
   network::mail::IMailTransport* transport_ = nullptr;
   network::mail::MailAccount mail_account_;
+  network::mail::IMailTransport* job_transport_ = nullptr;
+  network::mail::MailAccount job_account_;
+  network::mail::OutgoingMail job_outgoing_;
+  uint32_t job_draft_id_ = 0;
+  bool sending_ = false;      // (atomic) a background Send runs
+  bool receiving_ = false;    // (atomic) a background Receive runs
+  uint32_t send_result_ = 0;  // (atomic) 0 running, 1 sent, 2 refused
+  uint32_t receive_result_ = 0;  // (atomic) 0 running, 1 received, 2 failed
   TimeSource time_ = nullptr;
   void* time_context_ = nullptr;
   List<EmailStore::Message> messages_;   // the messages on show, in list order
@@ -189,6 +212,7 @@ class Email : public gui::Frame {
   bool dirty_ = false;                   // the form has changes that were not saved
   uint32_t draft_id_ = 0;                // the draft the form writes (0: not saved yet)
   bool quiet_ = false;                   // loading the form: field changes are not edits
+  HandlerThread worker_;                 // (last: stopped first when the window goes)
 };
 
 }  // namespace desktop

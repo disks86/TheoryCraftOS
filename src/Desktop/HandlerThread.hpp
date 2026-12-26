@@ -40,31 +40,32 @@ class HandlerThread {
   HandlerThread(const HandlerThread&) = delete;
   HandlerThread& operator=(const HandlerThread&) = delete;
 
-  void post(const gui::Handler& handler, gui::Control& sender, bool coalesce) {
-    if (!handler) return;
+  // False only when the thread is stopped or the queue is full; a coalesced duplicate counts as posted.
+  bool post(const gui::Handler& handler, gui::Control& sender, bool coalesce) {
+    if (!handler) return false;
     if (!kernel::running()) {
       handler(sender);
-      return;
+      return true;
     }
     bool start = false;
     {
       kernel::ScopedMutex lock(mutex_);
-      if (closed_) return;
+      if (closed_) return false;
       if (coalesce)
         for (const Item& item : queue_)
-          if (item.handler.function == handler.function && item.handler.context == handler.context && item.sender == &sender) return;
-      if (queue_.count() >= kMaxQueued || !queue_.push_back(Item{handler, &sender})) return;
+          if (item.handler.function == handler.function && item.handler.context == handler.context && item.sender == &sender) return true;
+      if (queue_.count() >= kMaxQueued || !queue_.push_back(Item{handler, &sender})) return false;
       if (!active_) {
         active_ = true;
         __atomic_fetch_add(&threads_, 1u, __ATOMIC_ACQ_REL);
         start = true;
       }
     }
-    if (!start) return;
+    if (!start) return true;
     kernel::Thread* thread = kernel::spawn(&HandlerThread::thread_main, this, "browser-handlers");
     if (thread) {
       kernel::detach(thread);
-      return;
+      return true;
     }
     {   // (no thread to be had: carry out what is queued here)
       kernel::ScopedMutex lock(mutex_);
@@ -72,6 +73,7 @@ class HandlerThread {
     }
     __atomic_fetch_sub(&threads_, 1u, __ATOMIC_ACQ_REL);
     drain_here();
+    return true;
   }
 
   // Nothing is queued or running: stop() would return at once.

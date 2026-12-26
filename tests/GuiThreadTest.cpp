@@ -690,6 +690,103 @@ static void test_database_threads() {
   CHECK(a.live == 0);
 }
 
+// An SMTP and IMAP server that waits until the test lets it answer.
+struct SlowMailTransport final : network::mail::IMailTransport {
+  explicit SlowMailTransport(TestAllocator& allocator) : allocator(allocator) {}
+  TestAllocator& allocator;
+  std::atomic<bool> release{false};
+  std::atomic<int> sends{0}, receives{0};
+  std::atomic<kernel::Thread*> send_thread{nullptr}, receive_thread{nullptr};
+  bool send(const network::mail::MailAccount&, const network::mail::OutgoingMail&, String*) override {
+    send_thread.store(kernel::current_thread());
+    ++sends;
+    while (!release.load()) kernel::sleep_us(1000);
+    return true;
+  }
+  bool receive(const network::mail::MailAccount&, List<network::mail::IncomingMail>* out, String*) override {
+    receive_thread.store(kernel::current_thread());
+    ++receives;
+    while (!release.load()) kernel::sleep_us(1000);
+    network::mail::IncomingMail message(allocator);
+    message.from.assign("server@example.com");
+    message.to.assign("me@example.com");
+    message.subject.assign("Delivered in the background");
+    message.body.assign("From IMAP.");
+    message.remote_id.assign("77");
+    out->push_back(static_cast<network::mail::IncomingMail&&>(message));
+    return true;
+  }
+};
+
+// Send and Receive talk to the server on a thread of their own: the window stays usable and answers while the server is slow.
+static void test_email_threads() {
+  TestAllocator a;
+  {
+    Screen screen(a, 800, 600);
+    desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
+    SlowMailTransport mail(a);
+    network::mail::MailAccount account(a);
+    account.address.assign("me@example.com");
+    account.smtp_host.assign("smtp.example.com");
+    account.imap_host.assign("imap.example.com");
+    desktop::Email* e = d.open_email();
+    CHECK(e != nullptr);
+    d.window().locked([&] {
+      e->set_account(account);
+      e->set_transport(&mail);
+      CHECK(e->new_message());
+      e->from_box().set_text("me@example.com");
+      e->to_box().set_text("you@example.com");
+      e->subject_box().set_text("Background hello");
+      e->body_editor().set_text("Sent off the UI path.");
+    });
+    CHECK(d.start());
+    const uint64_t started = now_us();
+    CHECK(e->send_message());
+    CHECK(now_us() - started < 100000);      // (did not wait for the server)
+    CHECK(e->sending() && e->busy());
+    CHECK(wait_until(d, 3000000, [&](desktop::Desktop&) { return mail.sends.load() == 1; }));
+    CHECK(mail.send_thread.load() != kernel::current_thread());
+    d.window().locked([&] {
+      CHECK(e->status().equals("Sending..."));
+      CHECK(!e->send_button().enabled() && !e->receive_button().enabled() && !e->new_button().enabled());
+    });
+    // The window works while the server has not answered: another folder opens at once.
+    d.window().locked([&] { e->select_folder(desktop::MailFolder::Sent); });
+    CHECK(e->folder() == desktop::MailFolder::Sent && e->message_count() == 0);
+    mail.release = true;
+    CHECK(wait_until(d, 3000000, [&](desktop::Desktop&) { return !e->busy(); }));
+    d.window().locked([&] {
+      CHECK(e->status().equals("Message sent."));
+      CHECK(d.email_store().count(desktop::MailFolder::Sent) == 1 && e->message_count() == 1);
+      CHECK(e->send_button().enabled() == false && e->new_button().enabled());
+    });
+
+    // Receive runs the same way: the window answers while IMAP waits, then the message appears in Inbox.
+    mail.release = false;
+    const uint64_t receive_started = now_us();
+    CHECK(e->receive_mail());
+    CHECK(now_us() - receive_started < 100000);
+    CHECK(e->receiving() && e->busy());
+    CHECK(wait_until(d, 3000000, [&](desktop::Desktop&) { return mail.receives.load() == 1; }));
+    CHECK(mail.receive_thread.load() != kernel::current_thread());
+    d.window().locked([&] {
+      CHECK(e->status().equals("Receiving..."));
+      CHECK(!e->receive_button().enabled() && !e->send_button().enabled());
+      e->select_folder(desktop::MailFolder::Inbox);
+    });
+    CHECK(e->folder() == desktop::MailFolder::Inbox);
+    mail.release = true;
+    CHECK(wait_until(d, 3000000, [&](desktop::Desktop&) { return !e->busy(); }));
+    d.window().locked([&] {
+      CHECK(e->status().equals("Received 1 message."));
+      CHECK(d.email_store().count(desktop::MailFolder::Inbox) == 1 && e->message_count() == 1);
+    });
+    d.stop();
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_desktop_threads() {
   TestAllocator a;
   {
@@ -886,6 +983,7 @@ int main(int argc, char** argv) {
     test_destroying_controls();
   }
   test_desktop_threads();
+  test_email_threads();
   test_desktop_assistant_tools_threads();
   test_database_threads();
   test_desktop_installed_apps_threads();

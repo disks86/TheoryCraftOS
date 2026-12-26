@@ -61,7 +61,8 @@ Email::Email(allocators::IAllocator& allocator)
       from_(allocator), to_(allocator), cc_(allocator), subject_(allocator), body_(allocator), task_bucket_(allocator), meeting_date_(allocator),
       hour_(allocator), minute_(allocator), length_(allocator), remind_(allocator), new_(allocator), reply_(allocator), forward_(allocator),
       send_(allocator), receive_(allocator), account_(allocator), save_(allocator), delete_(allocator), task_button_(allocator), event_button_(allocator),
-      account_dialog_(allocator), menu_(allocator), ask_(allocator), mail_account_(allocator), messages_(allocator) {
+      account_dialog_(allocator), menu_(allocator), ask_(allocator), mail_account_(allocator), job_account_(allocator), job_outgoing_(allocator),
+      messages_(allocator), worker_(allocator) {
   set_title("Email");
   set_bounds({110, 30, 980, 660});
   set_padding(Insets::all(6));
@@ -170,6 +171,10 @@ Email::Email(allocators::IAllocator& allocator)
   update_buttons();
 }
 
+Email::~Email() { stop_work(); }
+
+void Email::stop_work() { worker_.stop(); }
+
 void Email::set_store(EmailStore* store) {
   UiGuard lock(this);
   store_ = store;
@@ -264,25 +269,34 @@ void Email::load_form(const EmailStore::Message* message) {
 
 void Email::update_buttons() {
   const bool have_store = store_ != nullptr;
+  const bool working = busy();
   const uint32_t id = selected_id();
   EmailStore::Message message(allocator());
   const bool chosen = id != 0 && store_ && store_->get(id, &message);
   const bool written = composing_ && (!from_.text().empty() || !to_.text().empty() || !cc_.text().empty() || !subject_.text().empty() || !body_.text().empty());
-  const bool can_send = have_store && composing_ && !to_.text().empty();
-  const bool can_save = have_store && composing_ && written;
-  new_.set_enabled(have_store);
-  reply_.set_enabled(chosen && !composing_);
-  forward_.set_enabled(chosen && !composing_);
+  const bool can_send = have_store && composing_ && !to_.text().empty() && !working;
+  const bool can_save = have_store && composing_ && written && !working;
+  new_.set_enabled(have_store && !working);
+  reply_.set_enabled(chosen && !composing_ && !working);
+  forward_.set_enabled(chosen && !composing_ && !working);
   send_.set_enabled(can_send);
-  receive_.set_enabled(have_store);
-  account_.set_enabled(true);
+  receive_.set_enabled(have_store && !working);
+  account_.set_enabled(!working);
   save_.set_enabled(can_save);
-  delete_.set_enabled(chosen);
-  task_button_.set_enabled(chosen && todo_ != nullptr && message.task_id == 0);
-  event_button_.set_enabled(chosen && calendar_ != nullptr && message.event_id == 0);
+  delete_.set_enabled(chosen && !working);
+  task_button_.set_enabled(chosen && todo_ != nullptr && message.task_id == 0 && !working);
+  event_button_.set_enabled(chosen && calendar_ != nullptr && message.event_id == 0 && !working);
   send_.set_default(can_send);
   save_.set_default(!can_send && can_save);
   new_.set_default(false);
+}
+
+void Email::set_sending_fields(bool locked) {
+  from_.set_read_only(locked);
+  to_.set_read_only(locked);
+  cc_.set_read_only(locked);
+  subject_.set_read_only(locked);
+  body_.set_read_only(locked || !composing_);
 }
 
 void Email::refresh() {
@@ -428,79 +442,160 @@ bool Email::forward() {
 }
 
 bool Email::send_message() {
-  UiGuard lock(this);
-  if (!store_) {
-    say("The mail cannot be used because no disk is ready.");
+  {
+    UiGuard lock(this);
+    if (!store_) {
+      say("The mail cannot be used because no disk is ready.");
+      return false;
+    }
+    if (busy()) {
+      say("Wait for the mail server to answer.");
+      return false;
+    }
+    if (!composing_) {
+      say("Choose New to write a message.");
+      return false;
+    }
+    if (to_.text().empty()) {
+      say("Write who the message goes to, then choose Send.");
+      return false;
+    }
+    if (store_) store_->account(&mail_account_);
+    if (!transport_ || !mail_account_.has_smtp()) {
+      say("Choose Account and set the SMTP server before sending.");
+      return false;
+    }
+    if (!job_account_.copy_from(mail_account_) ||
+        !job_outgoing_.from.assign(from_.text().empty() ? mail_account_.address.view() : from_.text()) || !job_outgoing_.to.assign(to_.text()) ||
+        !job_outgoing_.cc.assign(cc_.text()) || !job_outgoing_.subject.assign(subject_.text()) || !job_outgoing_.body.assign(body_.text())) {
+      say("The message could not be sent: out of memory.");
+      return false;
+    }
+    job_transport_ = transport_;
+    job_draft_id_ = draft_id_;
+    __atomic_store_n(&send_result_, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&sending_, true, __ATOMIC_RELEASE);
+    set_sending_fields(true);
+    say("Sending...");
+    update_buttons();
+  }
+  if (!worker_.post({&Email::run_send, this}, *this, false)) {
+    UiGuard lock(this);
+    __atomic_store_n(&sending_, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&send_result_, 2u, __ATOMIC_RELEASE);
+    set_sending_fields(false);
+    say("The message could not be sent: the mail worker is not ready.");
+    update_buttons();
     return false;
   }
-  if (!composing_) {
-    say("Choose New to write a message.");
-    return false;
-  }
-  if (to_.text().empty()) {
-    say("Write who the message goes to, then choose Send.");
-    return false;
-  }
-  if (store_) store_->account(&mail_account_);
-  if (!transport_ || !mail_account_.has_smtp()) {
-    say("Choose Account and set the SMTP server before sending.");
-    return false;
-  }
-  network::mail::OutgoingMail outgoing(allocator());
-  if (!outgoing.from.assign(from_.text().empty() ? mail_account_.address.view() : from_.text()) ||
-      !outgoing.to.assign(to_.text()) || !outgoing.cc.assign(cc_.text()) || !outgoing.subject.assign(subject_.text()) ||
-      !outgoing.body.assign(body_.text())) {
-    say("The message could not be sent: out of memory.");
-    return false;
-  }
-  String error(allocator());
-  if (!transport_->send(mail_account_, outgoing, &error)) {
+  return __atomic_load_n(&send_result_, __ATOMIC_ACQUIRE) != 2;
+}
+
+// On the worker thread: the network call, then the store and the window under the UI lock.
+void Email::run_send(void* self, Control&) {
+  auto* e = static_cast<Email*>(self);
+  String error(e->allocator());
+  const bool ok = e->job_transport_ && e->job_transport_->send(e->job_account_, e->job_outgoing_, &error);
+  UiGuard lock(e);
+  e->finish_send(ok, error);
+}
+
+void Email::finish_send(bool ok, const String& error) {
+  if (!ok) {
     String line(allocator());
     format_message(&line, "The message was not sent: %1", error.view().empty() ? StringView("the mail server did not take it.") : error.view());
     say(line.view());
-    return false;
+    __atomic_store_n(&sending_, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&send_result_, 2u, __ATOMIC_RELEASE);
+    set_sending_fields(false);
+    update_buttons();
+    return;
   }
   const int64_t now = now_minutes();
   const int64_t sent_at = now > 0 ? now : 0;
-  uint32_t id = draft_id_;
+  uint32_t id = job_draft_id_;
   if (id != 0) {
     EmailStore::Message draft(allocator());
-    if (!store_->get(id, &draft) || draft.folder != MailFolder::Drafts) id = 0;
+    if (!store_ || !store_->get(id, &draft) || draft.folder != MailFolder::Drafts) id = 0;
   }
   bool saved = true;
   if (id != 0) {
-    saved = store_->update(id, from_.text(), to_.text(), cc_.text(), subject_.text(), body_.text()) && store_->mark_sent(id, sent_at);
-  } else {
-    id = store_->add(MailFolder::Sent, from_.text(), to_.text(), cc_.text(), subject_.text(), body_.text(), sent_at, true);
+    saved = store_->update(id, job_outgoing_.from.view(), job_outgoing_.to.view(), job_outgoing_.cc.view(), job_outgoing_.subject.view(),
+                           job_outgoing_.body.view()) &&
+            store_->mark_sent(id, sent_at);
+  } else if (store_) {
+    id = store_->add(MailFolder::Sent, job_outgoing_.from.view(), job_outgoing_.to.view(), job_outgoing_.cc.view(), job_outgoing_.subject.view(),
+                     job_outgoing_.body.view(), sent_at, true);
     saved = id != 0;
+  } else {
+    saved = false;
   }
   composing_ = false;
   dirty_ = false;
   draft_id_ = 0;
   clear_form();
+  __atomic_store_n(&sending_, false, __ATOMIC_RELEASE);
+  __atomic_store_n(&send_result_, 1u, __ATOMIC_RELEASE);
+  set_sending_fields(false);
   refresh();
   say(saved ? "Message sent." : "Message sent, but it could not be saved in Sent.");
-  return true;
 }
 
 bool Email::receive_mail() {
-  UiGuard lock(this);
-  if (!store_) {
-    say("The mail cannot be used because no disk is ready.");
+  {
+    UiGuard lock(this);
+    if (!store_) {
+      say("The mail cannot be used because no disk is ready.");
+      return false;
+    }
+    if (busy()) {
+      say("Wait for the mail server to answer.");
+      return false;
+    }
+    if (store_) store_->account(&mail_account_);
+    if (!transport_ || !mail_account_.has_imap()) {
+      say("Choose Account and set the IMAP server before receiving.");
+      return false;
+    }
+    if (!job_account_.copy_from(mail_account_)) {
+      say("The mail was not received: out of memory.");
+      return false;
+    }
+    job_transport_ = transport_;
+    __atomic_store_n(&receive_result_, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&receiving_, true, __ATOMIC_RELEASE);
+    say("Receiving...");
+    update_buttons();
+  }
+  if (!worker_.post({&Email::run_receive, this}, *this, false)) {
+    UiGuard lock(this);
+    __atomic_store_n(&receiving_, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&receive_result_, 2u, __ATOMIC_RELEASE);
+    say("The mail was not received: the mail worker is not ready.");
+    update_buttons();
     return false;
   }
-  if (store_) store_->account(&mail_account_);
-  if (!transport_ || !mail_account_.has_imap()) {
-    say("Choose Account and set the IMAP server before receiving.");
-    return false;
-  }
-  List<network::mail::IncomingMail> incoming(allocator());
-  String error(allocator());
-  if (!transport_->receive(mail_account_, &incoming, &error)) {
+  return __atomic_load_n(&receive_result_, __ATOMIC_ACQUIRE) != 2;
+}
+
+void Email::run_receive(void* self, Control&) {
+  auto* e = static_cast<Email*>(self);
+  List<network::mail::IncomingMail> incoming(e->allocator());
+  String error(e->allocator());
+  const bool ok = e->job_transport_ && e->job_transport_->receive(e->job_account_, &incoming, &error);
+  UiGuard lock(e);
+  e->finish_receive(ok, incoming, error);
+}
+
+void Email::finish_receive(bool ok, const List<network::mail::IncomingMail>& incoming, const String& error) {
+  if (!ok) {
     String line(allocator());
     format_message(&line, "The mail was not received: %1", error.view().empty() ? StringView("the mail server did not answer.") : error.view());
     say(line.view());
-    return false;
+    __atomic_store_n(&receiving_, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&receive_result_, 2u, __ATOMIC_RELEASE);
+    update_buttons();
+    return;
   }
   const int64_t now = now_minutes();
   const int64_t sent_at = now > 0 ? now : 0;
@@ -511,6 +606,8 @@ bool Email::receive_mail() {
                              message.body.view(), sent_at, message.read, message.remote_id.view()))
       ++added;
   }
+  __atomic_store_n(&receiving_, false, __ATOMIC_RELEASE);
+  __atomic_store_n(&receive_result_, 1u, __ATOMIC_RELEASE);
   refresh();
   String line(allocator());
   if (added == 0) say(incoming.count() == 0 ? "No messages to receive." : "No new messages.");
@@ -520,7 +617,6 @@ bool Email::receive_mail() {
     line.append(added == 1 ? " message." : " messages.");
     say(line.view());
   }
-  return true;
 }
 
 bool Email::configure_account() {
