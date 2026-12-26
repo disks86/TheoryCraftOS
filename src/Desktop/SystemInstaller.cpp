@@ -29,7 +29,8 @@ using namespace gui;
 using install::InstallStatus;
 
 namespace {
-constexpr int32_t kPad = 10, kButtonWidth = 96, kButtonHeight = 26, kHeadingHeight = 30;
+// (Names must not match Frame's own title-bar constants kButtonWidth/kButtonHeight, or the class's member functions find those instead.)
+constexpr int32_t kPad = 10, kCommandHeight = Painter::kControlHeight, kHeadingHeight = 30;
 }  // namespace
 
 SystemInstaller::SystemInstaller(allocators::IAllocator& allocator)
@@ -73,11 +74,11 @@ SystemInstaller::SystemInstaller(allocators::IAllocator& allocator)
   disks_.on_item_activated(Handler(&SystemInstaller::on_next, this));
   disk_note_.set_lines(3);
   refresh_.set_text("Refresh");
-  refresh_.set_size(kButtonWidth, 0);
+  refresh_.set_size(Button::standard_size_for(refresh_.text()).width, 0);
   refresh_.on_click(Handler(&SystemInstaller::on_refresh, this));
   disk_gap_.set_style(PanelStyle::Transparent);
   disk_gap_.set_dock(DockStyle::Fill);
-  disk_buttons_.set_size(0, kButtonHeight);
+  disk_buttons_.set_size(0, kCommandHeight);
   static_cast<void>(disk_buttons_.add(&disk_gap_));
   static_cast<void>(disk_buttons_.add(&refresh_));
   static_cast<void>(disk_page_.add(&disks_label_));
@@ -120,11 +121,11 @@ SystemInstaller::SystemInstaller(allocators::IAllocator& allocator)
   // Finished
   result_.set_lines(8);
   restart_.set_text("Restart Now");
-  restart_.set_size(kButtonWidth + 16, 0);
+  restart_.set_size(Button::standard_size_for(restart_.text()).width, 0);
   restart_.on_click(Handler(&SystemInstaller::on_restart, this));
   result_gap_.set_style(PanelStyle::Transparent);
   result_gap_.set_dock(DockStyle::Fill);
-  result_buttons_.set_size(0, kButtonHeight);
+  result_buttons_.set_size(0, kCommandHeight);
   static_cast<void>(result_buttons_.add(&restart_));
   static_cast<void>(result_buttons_.add(&result_gap_));
   static_cast<void>(result_page_.add(&result_));
@@ -137,14 +138,21 @@ SystemInstaller::SystemInstaller(allocators::IAllocator& allocator)
   back_.set_text("< Back");
   next_.set_text("Next >");
   cancel_.set_text("Cancel");
+  // Every bottom button is as wide as the widest label it can show (Next > becomes Install and Finish; Cancel becomes Stop).
+  const char* const command_labels[] = {"< Back", "Next >", "Install", "Finish", "Cancel", "Stop"};
+  int32_t command_width = 0;
+  for (const char* label : command_labels) {
+    const int32_t wide = Button::standard_size_for(label).width;
+    command_width = wide > command_width ? wide : command_width;
+  }
   Button* const row[] = {&back_, &next_, &cancel_};
-  for (Button* b : row) b->set_size(kButtonWidth, 0);
+  for (Button* b : row) b->set_size(command_width, 0);
   back_.on_click(Handler(&SystemInstaller::on_back, this));
   next_.on_click(Handler(&SystemInstaller::on_next, this));
   cancel_.on_click(Handler::immediate(&SystemInstaller::on_cancel, this));
   gap_.set_style(PanelStyle::Transparent);
   gap_.set_dock(DockStyle::Fill);
-  buttons_.set_size(0, kButtonHeight);
+  buttons_.set_size(0, kCommandHeight);
   static_cast<void>(buttons_.add(&gap_));
   static_cast<void>(buttons_.add(&back_));
   static_cast<void>(buttons_.add(&next_));
