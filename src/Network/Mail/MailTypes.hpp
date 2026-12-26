@@ -36,8 +36,10 @@ const char* mail_protocol_name(MailProtocol protocol);
 
 struct MailAccount {
   explicit MailAccount(allocators::IAllocator& allocator)
-      : address(allocator), user(allocator), password(allocator), smtp_host(allocator), imap_host(allocator) {}
+      : address(allocator), user(allocator), password(allocator), smtp_host(allocator), oauth_token(allocator), imap_host(allocator) {}
   String address, user, password, smtp_host;
+  // The Exchange OAuth2 access token (sent as an HTTP Bearer token). When it is set, Exchange does not use the user name and password.
+  String oauth_token;
   // The incoming server: IMAP, POP3, or the Exchange server (host, or host plus the EWS path).
   String imap_host;
   MailProtocol incoming_protocol = MailProtocol::Imap;
@@ -58,7 +60,7 @@ struct MailAccount {
     smtp_security = other.smtp_security;
     imap_security = other.imap_security;
     return address.assign(other.address.view()) && user.assign(other.user.view()) && password.assign(other.password.view()) &&
-           smtp_host.assign(other.smtp_host.view()) && imap_host.assign(other.imap_host.view());
+           oauth_token.assign(other.oauth_token.view()) && smtp_host.assign(other.smtp_host.view()) && imap_host.assign(other.imap_host.view());
   }
 };
 

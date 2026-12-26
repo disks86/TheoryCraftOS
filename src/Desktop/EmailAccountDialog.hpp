@@ -17,8 +17,10 @@
  */
 
 // The mail account settings for the Email application: the From address, the SMTP server, the incoming protocol (IMAP, POP3 or Exchange) and its
-// server (host, port, security), the user name and the password. Exchange uses that server for Send and Receive (EWS). Save closes the dialog and
-// reports accepted(); the Email window then stores the settings. The password is kept in memory only, so it is asked for again after a restart.
+// server (host, port, security), the user name, the password and the Exchange OAuth2 access token. Exchange uses that server for Send and Receive
+// (EWS). With an OAuth2 token, Exchange uses it instead of the password (Basic auth is deprecated for Exchange Online). Save closes the dialog and
+// reports accepted(); the Email window then stores the settings. The password and token are kept in memory only, so they are asked for again after
+// a restart.
 #pragma once
 #include "Gui/Controls/Button.hpp"
 #include "Gui/Controls/DropDown.hpp"
@@ -31,7 +33,7 @@ namespace desktop {
 
 class EmailAccountDialog final : public gui::Frame {
  public:
-  static constexpr int32_t kWidth = 480, kHeight = 422;
+  static constexpr int32_t kWidth = 480, kHeight = 454;
 
   explicit EmailAccountDialog(allocators::IAllocator& allocator);
 
@@ -53,6 +55,7 @@ class EmailAccountDialog final : public gui::Frame {
   gui::DropDown& imap_security_box() { return imap_security_; }
   gui::TextBox& user_box() { return user_; }
   gui::TextBox& password_box() { return password_; }
+  gui::TextBox& oauth_token_box() { return oauth_token_; }
   gui::Button& save_button() { return save_; }
   gui::Button& cancel_button() { return cancel_; }
   gui::Label& message_label() { return message_; }
@@ -66,8 +69,8 @@ class EmailAccountDialog final : public gui::Frame {
   void finish(bool accepted);
   void update_protocol_label();
 
-  gui::Label address_label_, smtp_label_, protocol_label_, imap_label_, login_label_, message_;
-  gui::TextBox address_, smtp_host_, smtp_port_, imap_host_, imap_port_, user_, password_;
+  gui::Label address_label_, smtp_label_, protocol_label_, imap_label_, login_label_, oauth_label_, message_;
+  gui::TextBox address_, smtp_host_, smtp_port_, imap_host_, imap_port_, user_, password_, oauth_token_;
   gui::DropDown protocol_, smtp_security_, imap_security_;
   gui::Button save_, cancel_;
   network::mail::MailAccount account_;

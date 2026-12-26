@@ -130,6 +130,7 @@ void EmailStore::load_account() {
   account_.address.assign(rows->text(0, 0));
   account_.user.assign(rows->text(0, 1));
   account_.password.clear();
+  account_.oauth_token.clear();
   account_.smtp_host.assign(rows->text(0, 2));
   account_.smtp_port = smtp_port > 0 && smtp_port <= 0xFFFF ? static_cast<uint16_t>(smtp_port) : 587;
   account_.smtp_security = smtp_security >= 0 && smtp_security <= static_cast<int64_t>(network::mail::MailSecurity::ImplicitTls)
@@ -318,7 +319,7 @@ bool EmailStore::set_account(const network::mail::MailAccount& account) {
              ArrayView<const DbParam>(params, 8)) &&
          run("DELETE FROM email_account_protocol WHERE account_id = 1", ArrayView<const DbParam>()) &&
          run("INSERT INTO email_account_protocol (account_id, incoming_protocol) VALUES (1, ?)", ArrayView<const DbParam>(protocol, 1)));
-  // The password is not written to disk. The settings stay in memory and work for this session when the disk cannot be written.
+  // The password and OAuth2 token are not written to disk. The settings stay in memory and work for this session when the disk cannot be written.
   ++version_;
   return true;
 }

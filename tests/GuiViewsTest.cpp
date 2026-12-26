@@ -9123,6 +9123,14 @@ static void test_email() {
       dialog.save_button().click();
       CHECK(!dialog.showing() && d.email().account().incoming_protocol == network::mail::MailProtocol::Exchange &&
             d.email_store().account(&changed) && changed.incoming_protocol == network::mail::MailProtocol::Exchange);
+      // The Exchange account takes an OAuth2 token for sign-in; it stays in memory, not on the disk.
+      CHECK(d.email().configure_account() && dialog.showing() && dialog.oauth_token_box().text().empty());
+      dialog.oauth_token_box().set_text("eyJ0b2tlbi1leGFtcGxl");
+      dialog.save_button().click();
+      CHECK(!dialog.showing() && d.email().account().oauth_token.view().equals("eyJ0b2tlbi1leGFtcGxl") &&
+            d.email_store().account(&changed) && changed.oauth_token.view().equals("eyJ0b2tlbi1leGFtcGxl"));
+      CHECK(d.email().configure_account() && dialog.oauth_token_box().text().equals("eyJ0b2tlbi1leGFtcGxl"));
+      dialog.cancel_button().click();
     }
   }
   CHECK(a.live == 0);

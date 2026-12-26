@@ -1338,6 +1338,7 @@ bool ews_soap(IServerNetwork& network, allocators::IAllocator& allocator, const 
               StringView host, StringView path, StringView request_body, UniquePointer<media::XmlNode>* root, String* error,
               MailCancelCheck cancelled, void* cancel_context) {
   if (account.imap_security == MailSecurity::StartTls) return fail(error, "Exchange uses Plain or TLS, not STARTTLS.");
+  if (!account.oauth_token.empty() && !valid_host_text(account.oauth_token.view())) return fail(error, "The OAuth2 token is not valid.");
   Channel ch;
   if (!open_channel(network, allocator, environment, host, account.imap_port, account.imap_security, &ch, error, cancelled, cancel_context)) return false;
   const auto stop = [&](bool result) {
@@ -1351,7 +1352,10 @@ bool ews_soap(IServerNetwork& network, allocators::IAllocator& allocator, const 
   if (!default_port) {
     if (!head.push_back(':') || !head.append_uint(account.imap_port)) return stop(fail(error, "Out of memory."));
   }
-  if (!account.user.empty() || !account.password.empty()) {
+  if (!account.oauth_token.empty()) {
+    // OAuth2 for Exchange Online: an OAuth2 access token as an HTTP Bearer token (XOAUTH2).
+    if (!head.append("\r\nAuthorization: Bearer ") || !head.append(account.oauth_token.view())) return stop(fail(error, "Out of memory."));
+  } else if (!account.user.empty() || !account.password.empty()) {
     String token(allocator);
     if (!token.append(account.user.view()) || !token.push_back(':') || !token.append(account.password.view())) return stop(fail(error, "Out of memory."));
     String credentials(allocator);

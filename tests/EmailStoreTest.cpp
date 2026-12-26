@@ -163,6 +163,7 @@ int main() {
       account.address.assign("me@example.com");
       account.user.assign("me");
       account.password.assign("secret");
+      account.oauth_token.assign("token-123");
       account.smtp_host.assign("smtp.example.com");
       account.smtp_port = 2525;
       account.smtp_security = network::mail::MailSecurity::StartTls;
@@ -173,7 +174,7 @@ int main() {
       CHECK(store.set_account(account));
       network::mail::MailAccount kept(a);
       CHECK(store.account(&kept) && kept.smtp_host.view().equals("smtp.example.com") && kept.password.view().equals("secret") &&
-            kept.incoming_protocol == network::mail::MailProtocol::Pop3);
+            kept.oauth_token.view().equals("token-123") && kept.incoming_protocol == network::mail::MailProtocol::Pop3);
     }
     {
       EmailStore store(a, &files);
@@ -183,7 +184,7 @@ int main() {
       network::mail::MailAccount kept(a);
       CHECK(store.account(&kept) && kept.address.view().equals("me@example.com") && kept.user.view().equals("me") && kept.smtp_host.view().equals("smtp.example.com") &&
             kept.smtp_port == 2525 && kept.smtp_security == network::mail::MailSecurity::StartTls && kept.imap_host.view().equals("imap.example.com") &&
-            kept.imap_port == 1143 && kept.imap_security == network::mail::MailSecurity::Plain && kept.password.empty() &&
+            kept.imap_port == 1143 && kept.imap_security == network::mail::MailSecurity::Plain && kept.password.empty() && kept.oauth_token.empty() &&
             kept.incoming_protocol == network::mail::MailProtocol::Pop3);
     }
   }

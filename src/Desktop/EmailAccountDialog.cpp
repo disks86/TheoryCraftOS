@@ -56,8 +56,9 @@ uint16_t default_incoming_port(network::mail::MailProtocol protocol) {
 
 EmailAccountDialog::EmailAccountDialog(allocators::IAllocator& allocator)
     : Frame(allocator), address_label_(allocator), smtp_label_(allocator), protocol_label_(allocator), imap_label_(allocator), login_label_(allocator),
-      message_(allocator), address_(allocator), smtp_host_(allocator), smtp_port_(allocator), imap_host_(allocator), imap_port_(allocator),
-      user_(allocator), password_(allocator), protocol_(allocator), smtp_security_(allocator), imap_security_(allocator), save_(allocator),
+      oauth_label_(allocator), message_(allocator), address_(allocator), smtp_host_(allocator), smtp_port_(allocator), imap_host_(allocator),
+      imap_port_(allocator), user_(allocator), password_(allocator), oauth_token_(allocator), protocol_(allocator), smtp_security_(allocator),
+      imap_security_(allocator), save_(allocator),
       cancel_(allocator), account_(allocator) {
   set_title("Mail Account");
   set_bounds({160, 80, kWidth, kHeight});
@@ -72,7 +73,8 @@ EmailAccountDialog::EmailAccountDialog(allocators::IAllocator& allocator)
   protocol_label_.set_text("Incoming:");
   imap_label_.set_text("IMAP server:");
   login_label_.set_text("Login:");
-  message_.set_text("The password is kept for this session only.");
+  oauth_label_.set_text("OAuth2 token:");
+  message_.set_text("The password and token are kept for this session only.");
   address_.set_max_length(1000);
   smtp_host_.set_max_length(255);
   smtp_port_.set_max_length(5);
@@ -81,6 +83,8 @@ EmailAccountDialog::EmailAccountDialog(allocators::IAllocator& allocator)
   user_.set_max_length(255);
   password_.set_max_length(255);
   password_.set_password(true);
+  oauth_token_.set_max_length(8192);
+  oauth_token_.set_password(true);
   for (uint32_t i = 0; i < 3; ++i) protocol_.add_item(network::mail::mail_protocol_name(static_cast<network::mail::MailProtocol>(i)));
   const char* const security_names[] = {"Plain", "STARTTLS", "TLS"};
   for (const char* name : security_names) smtp_security_.add_item(name);
@@ -94,7 +98,7 @@ EmailAccountDialog::EmailAccountDialog(allocators::IAllocator& allocator)
 
   Control* const parts[] = {&address_label_, &address_, &smtp_label_, &smtp_host_, &smtp_port_, &smtp_security_, &protocol_label_, &protocol_,
                             &imap_label_, &imap_host_, &imap_port_, &imap_security_, &login_label_, &user_, &password_,
-                            &message_, &save_, &cancel_};
+                            &oauth_label_, &oauth_token_, &message_, &save_, &cancel_};
   for (Control* part : parts) add(part);
 }
 
@@ -116,10 +120,11 @@ bool EmailAccountDialog::open(WindowManager& manager, const network::mail::MailA
   imap_host_.set_text(account.imap_host.view());
   user_.set_text(account.user.view());
   password_.set_text(account.password.view());
+  oauth_token_.set_text(account.oauth_token.view());
   smtp_security_.set_selected_index(static_cast<int32_t>(account.smtp_security));
   imap_security_.set_selected_index(static_cast<int32_t>(account.imap_security));
   loading_ = false;
-  message_.set_text("The password is kept for this session only.");
+  message_.set_text("The password and token are kept for this session only.");
   const Rect2D area = manager.dialog_area();
   const int32_t x = area.x + ((static_cast<int32_t>(area.width) - kWidth) / 2 > 0 ? (static_cast<int32_t>(area.width) - kWidth) / 2 : 0);
   const int32_t y = area.y + ((static_cast<int32_t>(area.height) - kHeight) / 3 > 0 ? (static_cast<int32_t>(area.height) - kHeight) / 3 : 0);
@@ -161,7 +166,7 @@ void EmailAccountDialog::on_protocol_changed(void* self, Control&) {
   }
   dialog->shown_protocol_ = next;
   dialog->update_protocol_label();
-  dialog->message_.set_text("The password is kept for this session only.");
+  dialog->message_.set_text("The password and token are kept for this session only.");
 }
 
 void EmailAccountDialog::on_save(void* self, Control&) {
@@ -183,7 +188,7 @@ void EmailAccountDialog::on_save(void* self, Control&) {
   network::mail::MailAccount next(dialog->allocator());
   if (!next.address.assign(dialog->address_.text()) || !next.smtp_host.assign(dialog->smtp_host_.text()) ||
       !next.imap_host.assign(dialog->imap_host_.text()) || !next.user.assign(dialog->user_.text()) ||
-      !next.password.assign(dialog->password_.text())) {
+      !next.password.assign(dialog->password_.text()) || !next.oauth_token.assign(dialog->oauth_token_.text())) {
     dialog->message_.set_text("The settings could not be saved: out of memory.");
     return;
   }
@@ -234,6 +239,10 @@ void EmailAccountDialog::layout() {
   place(login_label_, rect(x, y, kLabelWidth, kRow));
   place(user_, rect(x, y, (width - kGap) / 2, kRow));
   place(password_, rect(x + (width - kGap) / 2 + kGap, y, (width - kGap) / 2, kRow));
+  y += kRow + kGap;
+
+  place(oauth_label_, rect(x, y, kLabelWidth, kRow));
+  place(oauth_token_, rect(field_x, y, field_width, kRow));
   y += kRow + kGap + 6;
 
   place(message_, rect(x, y, width, kRow));

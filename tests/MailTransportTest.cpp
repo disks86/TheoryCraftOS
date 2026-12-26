@@ -20,7 +20,8 @@
 // MAIL FROM, RCPT TO, DATA (dot-stuffed, CRLF), and is reported sent only after the server's 250; a server that refuses the final reply makes
 // send() fail. IMAP receives INBOX with LOGIN, SELECT and UID FETCH, decodes a multipart quoted-printable message and an RFC 2047 subject,
 // reads the \Seen flag, and reports a refused LOGIN as a failure. POP3 receives with USER/PASS, UIDL and RETR (dot-unstuffing included).
-// Exchange sends and receives through EWS SOAP requests over HTTP, with Basic auth, FindItem and GetItem (Content-Length and chunked replies).
+// Exchange sends and receives through EWS SOAP requests over HTTP, with Basic auth or an OAuth2 Bearer token, FindItem and GetItem
+// (Content-Length and chunked replies).
 #include <atomic>
 #include <cstdlib>
 #include <memory>
@@ -541,6 +542,62 @@ static void test_exchange() {
     CHECK(tx.find("<m:ParentFolderIds><t:DistinguishedFolderId Id=\"inbox\"/></m:ParentFolderIds>") != std::string::npos);
     CHECK(tx.find("<m:GetItem>") != std::string::npos);
     CHECK(tx.find("<t:ItemId Id=\"AAMkAGI=\"/>") != std::string::npos);
+  }
+  {
+    // OAuth2: Exchange uses the access token as a Bearer token instead of Basic auth, for Send and Receive.
+    FakeNetwork net(a);
+    net.accumulate_sent = true;
+    const std::string send_response = std::string(kSoapOpen) +
+                                      "<m:CreateItemResponse><m:ResponseMessages><m:CreateItemResponseMessage ResponseClass=\"Success\">"
+                                      "<m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message><t:ItemId Id=\"sent-2\"/></t:Message></m:Items>"
+                                      "</m:CreateItemResponseMessage></m:ResponseMessages></m:CreateItemResponse>" +
+                                      kSoapClose;
+    const std::string find_response = std::string(kSoapOpen) +
+                                      "<m:FindItemResponse><m:ResponseMessages><m:FindItemResponseMessage ResponseClass=\"Success\">"
+                                      "<m:ResponseCode>NoError</m:ResponseCode><m:RootFolder TotalItemsInView=\"0\" IncludesLastItemInRange=\"true\"><t:Items/></m:RootFolder>"
+                                      "</m:FindItemResponseMessage></m:ResponseMessages></m:FindItemResponse>" +
+                                      kSoapClose;
+    net.replies.push_back(http_response(send_response));
+    net.replies.push_back(http_response(find_response));
+    network::mail::MailEnvironment environment;
+    network::mail::MailTransport transport(net, a, environment);
+    network::mail::MailAccount account = plain_account(a);
+    account.incoming_protocol = network::mail::MailProtocol::Exchange;
+    account.imap_host.assign("exchange.example.com");
+    account.imap_port = 8080;
+    account.imap_security = network::mail::MailSecurity::Plain;
+    account.oauth_token.assign("eyJ0b2tlbi1leGFtcGxl");
+    network::mail::OutgoingMail message(a);
+    message.to.assign("a@example.com");
+    message.subject.assign("OAuth test");
+    message.body.assign("Hello");
+    String error(a);
+    CHECK(transport.send(account, message, &error));
+    CHECK(error.empty());
+    List<network::mail::IncomingMail> received(a);
+    CHECK(transport.receive(account, &received, &error));
+    CHECK(error.empty() && received.count() == 0);
+    const std::string tx = *net.sent;
+    const size_t auth = tx.find("Authorization: Bearer eyJ0b2tlbi1leGFtcGxl\r\n");
+    CHECK(auth != std::string::npos);
+    CHECK(tx.find("Authorization: Bearer eyJ0b2tlbi1leGFtcGxl\r\n", auth + 1) != std::string::npos);
+    CHECK(tx.find("Authorization: Basic ") == std::string::npos);
+  }
+  {
+    // A token with a line break is refused before a connection is made.
+    FakeNetwork net(a);
+    network::mail::MailEnvironment environment;
+    network::mail::MailTransport transport(net, a, environment);
+    network::mail::MailAccount account = plain_account(a);
+    account.incoming_protocol = network::mail::MailProtocol::Exchange;
+    account.imap_host.assign("exchange.example.com");
+    account.imap_port = 8080;
+    account.imap_security = network::mail::MailSecurity::Plain;
+    account.oauth_token.assign("bad\ntoken");
+    List<network::mail::IncomingMail> received(a);
+    String error(a);
+    CHECK(!transport.receive(account, &received, &error));
+    CHECK(net.host.empty() && error.view().find("OAuth2 token") != StringView::npos);
   }
   // HTTP 401 is a refused login.
   {

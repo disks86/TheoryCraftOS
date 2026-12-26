@@ -78,7 +78,7 @@ class EmailStore {
   // Adds a message read from a mail server. 0 when a message with the same `remote_id` is already kept.
   uint32_t add_received(MailFolder folder, StringView from, StringView to, StringView cc, StringView subject, StringView body, int64_t sent_at, bool read, StringView remote_id);
   bool has_remote_id(StringView remote_id) const;
-  // The mail server settings (the password is kept in memory only, and is empty after a restart until set again).
+  // The mail server settings (the password and the Exchange OAuth2 token are kept in memory only, and are empty after a restart until set again).
   bool account(network::mail::MailAccount* out) const;
   bool set_account(const network::mail::MailAccount& account);
   // Changes the writer, recipients, subject and body of a message (a draft, say). False if there is none with that number or on failure.
