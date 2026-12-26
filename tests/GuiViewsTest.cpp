@@ -8892,13 +8892,164 @@ static void test_todo() {
   CHECK(a.live == 0);
 }
 
-// The calendar: appointments are added and changed with the form, kept in /AppStore/Calendar across a restart, and announced as toasts when their time comes.
+// The clock the calendar and email tests use as "now".
 static desktop::DateTime g_calendar_now;
 static bool calendar_clock(void*, desktop::DateTime* out) {
   *out = g_calendar_now;
   return true;
 }
 
+// The email application: messages are read, written, sent (kept in Sent), saved as drafts, replied to and forwarded, kept in /AppStore/Email across a restart,
+// and the message chosen in the list makes a task on the to-do list and an appointment in the calendar.
+static void test_email() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem fs(a);
+    database::local::LocalDatabase system_db(a, &fs, "/AppStore/System/system.db");
+    system_db.open();
+    database::local::SystemSettings settings(a, system_db);
+    g_calendar_now = {2026, 10, 27, 14, 5};
+    uint32_t chosen = 0;
+    {
+      Screen screen(a, 1000, 700);
+      desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
+      d.set_clock_source(&calendar_clock, nullptr);
+      d.set_file_system(&fs);
+      d.set_settings(&settings);
+      Window& w = d.window();
+      gui::WindowManager& m = d.windows();
+      desktop::Email* e1 = d.open_email();
+      CHECK(e1 == &d.email() && d.email_count() == 1 && e1->app_kind() == desktop::Desktop::kAppEmail);
+      auto* h1 = static_cast<gui::TabFrame*>(e1->host());
+      CHECK(h1 && e1->embedded() && h1->title().equals("Email"));
+      put(h1, {10, 10, 900, 640});
+      w.layout();
+      CHECK(e1->folder() == desktop::MailFolder::Inbox && e1->message_count() == 0 && e1->new_button().enabled() && !e1->send_button().enabled());
+
+      // Messages in the store show in the list, the newest first; selecting one marks it read and shows it.
+      const int64_t morning = desktop::local_minutes({2026, 10, 27}, 9, 0), later = desktop::local_minutes({2026, 10, 27}, 10, 0);
+      const uint32_t first = d.email_store().add(desktop::MailFolder::Inbox, "alice@example.com", "me@example.com", "", "Meeting tomorrow", "Can we meet at 10?", morning);
+      const uint32_t second = d.email_store().add(desktop::MailFolder::Inbox, "bob@example.com", "me@example.com", "carol@example.com", "Invoice", "See the details.", later);
+      CHECK(first && second && d.email_store().unread_count() == 2);
+      e1->refresh();
+      CHECK(e1->message_count() == 2 && h1->title().equals("Email"));
+      String cell(a);
+      CHECK(e1->list().item_text(0, 0, &cell) && cell.view().equals("bob@example.com") && e1->list().item_text(0, 1, &cell) && cell.view().equals("Invoice"));
+      e1->select_message(0);
+      CHECK(e1->selected_id() == second && !e1->composing() && e1->from_box().text().equals("bob@example.com") &&
+            e1->to_box().text().equals("me@example.com") && e1->cc_box().text().equals("carol@example.com") &&
+            e1->subject_box().text().equals("Invoice") && e1->body_editor().text().equals("See the details."));
+      CHECK(d.email_store().unread_count() == 1);
+
+      // A new message is written and sent: it is kept in Sent, marked read.
+      CHECK(!e1->send_message() && !e1->status().empty());
+      CHECK(e1->new_message() && e1->composing() && e1->to_box().text().empty() && !e1->send_button().enabled());
+      e1->from_box().set_text("me@example.com");
+      e1->to_box().set_text("dave@example.com");
+      e1->subject_box().set_text("Hello");
+      e1->body_editor().set_text("Hi Dave");
+      CHECK(e1->dirty() && e1->send_button().enabled());
+      CHECK(e1->send_message() && !e1->composing() && d.email_store().count(desktop::MailFolder::Sent) == 1);
+      List<desktop::EmailStore::Message> sent(a);
+      d.email_store().messages(desktop::MailFolder::Sent, &sent);
+      CHECK(sent.count() == 1 && sent[0].to.view().equals("dave@example.com") && sent[0].subject.view().equals("Hello") && sent[0].read);
+
+      // A draft is saved, changed and sent; it leaves Drafts.
+      CHECK(e1->new_message());
+      e1->to_box().set_text("erin@example.com");
+      e1->subject_box().set_text("Draft");
+      e1->body_editor().set_text("Unfinished");
+      CHECK(e1->save_draft() && d.email_store().count(desktop::MailFolder::Drafts) == 1);
+      e1->subject_box().set_text("Draft changed");
+      CHECK(e1->save_draft() && d.email_store().count(desktop::MailFolder::Drafts) == 1);
+      e1->body_editor().set_text("Finished");
+      CHECK(e1->send_message() && d.email_store().count(desktop::MailFolder::Drafts) == 0 && d.email_store().count(desktop::MailFolder::Sent) == 2);
+
+      // Reply and Forward fill the form from the message chosen in the list.
+      e1->select_folder(desktop::MailFolder::Inbox);
+      CHECK(e1->message_count() == 2);
+      e1->select_message(1);
+      CHECK(e1->selected_id() == first);
+      CHECK(e1->reply() && e1->composing() && e1->to_box().text().equals("alice@example.com") &&
+            e1->subject_box().text().equals("Re: Meeting tomorrow"));
+      CHECK(e1->body_editor().text().starts_with("> Can we meet at 10?"));
+      e1->select_folder(desktop::MailFolder::Inbox);
+      e1->select_message(1);
+      CHECK(e1->forward() && e1->composing() && e1->to_box().text().empty() && e1->subject_box().text().equals("Fwd: Meeting tomorrow"));
+      CHECK(e1->body_editor().text().find("Forwarded message") != StringView::npos);
+      e1->select_folder(desktop::MailFolder::Inbox);
+
+      // Add Task makes a to-do item in the chosen bucket and links the message to it.
+      e1->select_message(0);
+      CHECK(e1->selected_id() == second);
+      e1->task_bucket_box().set_selected_index(static_cast<int32_t>(desktop::Bucket::Tomorrow));
+      CHECK(e1->create_task() && d.todo_store().count() == 1 && d.todo_store().open_count(desktop::Bucket::Tomorrow) == 1);
+      List<desktop::TodoStore::Item> tasks(a);
+      d.todo_store().open_items(&tasks);
+      CHECK(tasks.count() == 1 && tasks[0].title.view().equals("Invoice") && tasks[0].bucket == desktop::Bucket::Tomorrow);
+      CHECK(!e1->create_task() && !e1->status().empty());
+      desktop::EmailStore::Message linked(a);
+      CHECK(d.email_store().get(second, &linked) && linked.task_id == tasks[0].id);
+
+      // Add to Calendar makes an appointment on the chosen day and time and links the message to it.
+      e1->meeting_date_box().set_date({2026, 10, 28});
+      e1->hour_box().set_value(10);
+      e1->minute_box().set_value(30);
+      e1->length_box().set_value(45);
+      e1->remind_box().set_value(15);
+      CHECK(e1->add_to_calendar() && d.calendar_store().count() == 1);
+      List<desktop::CalendarStore::Occurrence> occurrences(a);
+      d.calendar_store().occurrences_on(gui::days_from_date({2026, 10, 28}), &occurrences);
+      CHECK(occurrences.count() == 1 && occurrences[0].title.view().equals("Invoice") && occurrences[0].time_of_day() == 10 * 60 + 30 &&
+            occurrences[0].minutes == 45);
+      CHECK(!e1->add_to_calendar() && !e1->status().empty());
+      CHECK(d.email_store().get(second, &linked) && linked.event_id == occurrences[0].id);
+
+      // Delete asks first, with Cancel as the default; a message moves to Trash and comes back, one in Trash is deleted for good.
+      e1->select_message(1);
+      CHECK(e1->ask_delete() && e1->question().showing() && e1->question().default_choice() == gui::MessageDialog::Choice::Decline);
+      e1->question().accept_button().click();
+      CHECK(d.email_store().count(desktop::MailFolder::Trash) == 1 && d.email_store().count(desktop::MailFolder::Inbox) == 1 && e1->message_count() == 1);
+      e1->select_folder(desktop::MailFolder::Trash);
+      CHECK(e1->message_count() == 1);
+      e1->select_message(0);
+      CHECK(e1->restore_message() && d.email_store().count(desktop::MailFolder::Trash) == 0 && d.email_store().count(desktop::MailFolder::Inbox) == 2);
+      e1->select_folder(desktop::MailFolder::Inbox);
+      e1->select_message(1);
+      CHECK(e1->delete_message() && d.email_store().count(desktop::MailFolder::Trash) == 1);
+      e1->select_folder(desktop::MailFolder::Trash);
+      e1->select_message(0);
+      CHECK(e1->ask_delete() && e1->question().showing());
+      e1->question().accept_button().click();
+      CHECK(d.email_store().count(desktop::MailFolder::Trash) == 0 && d.email_store().count(desktop::MailFolder::Inbox) == 1);
+
+      // The window's tab can be duplicated like the others, and the session remembers it.
+      const Rect2D plus = h1->new_tab_button_rect();
+      const Point po = h1->window_origin();
+      click(w, po.x + plus.x + 8, po.y + plus.y + 6);
+      CHECK(h1->tab_count() == 2 && d.email_count() == 2 && m.window_count() == 1);
+      Frame* second_tab = h1->tab_at(1);
+      CHECK(second_tab->app_kind() == desktop::Desktop::kAppEmail && h1->selected() == second_tab && static_cast<desktop::Email*>(second_tab)->message_count() == 1);
+      chosen = second;
+      CHECK(d.save_session() == 1);
+      d.step(1000000);
+    }
+    {
+      // After a restart the messages (and the window) are as they were.
+      Screen screen(a, 800, 600);
+      desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
+      d.set_file_system(&fs);
+      d.set_settings(&settings);
+      CHECK(d.email_store().count() == 4 && d.email_store().count(desktop::MailFolder::Inbox) == 1 && d.email_store().count(desktop::MailFolder::Sent) == 2);
+      CHECK(d.restore_session() == 1 && d.email_count() == 2 && d.windows().window_count() == 1 && d.email().message_count() == 1);
+      desktop::EmailStore::Message message(a);
+      CHECK(d.email_store().get(chosen, &message) && message.folder == desktop::MailFolder::Inbox && message.subject.view().equals("Invoice"));
+    }
+  }
+  CHECK(a.live == 0);
+}
+
+// The calendar: appointments are added and changed with the form, kept in /AppStore/Calendar across a restart, and announced as toasts when their time comes.
 static void test_calendar() {
   TestAllocator a;
   {
@@ -11466,6 +11617,7 @@ int main() {
   test_explorer_copy_paste_properties();
   test_calculator_session();
   test_todo();
+  test_email();
   test_app_manager();
   test_calendar();
   test_calendar_recurrence();

@@ -1071,6 +1071,8 @@ add_executable(BOOTX64
   src/Desktop/Calendar.cpp
   src/Desktop/CalendarStore.cpp
   src/Desktop/Todo.cpp
+  src/Desktop/Email.cpp
+  src/Desktop/EmailStore.cpp
   src/Desktop/TransferClient.cpp
   src/Desktop/RemoteDesktop.cpp
   src/Desktop/RemoteApps.cpp

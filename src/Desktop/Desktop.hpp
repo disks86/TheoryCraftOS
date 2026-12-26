@@ -54,6 +54,8 @@
 #include "Desktop/BibleReader.hpp"
 #include "Desktop/Todo.hpp"
 #include "Desktop/TodoStore.hpp"
+#include "Desktop/Email.hpp"
+#include "Desktop/EmailStore.hpp"
 #include "Desktop/TransferClient.hpp"
 #include "Desktop/RemoteDesktop.hpp"
 #include "Desktop/Notepad.hpp"
@@ -122,7 +124,7 @@ class Desktop {
  public:
   static constexpr int32_t kTaskbarHeight = 32;
   // What gui::Frame::app_kind() says about a program's windows.
-  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible, kAppKnowledge, kAppPdf, kAppEducation, kAppVideoEditor };
+  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible, kAppKnowledge, kAppPdf, kAppEducation, kAppVideoEditor, kAppEmail };
 
   // The devices may be null (a machine without a mouse still shows the desktop).
   Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& renderer, hardware::IKeyboard* keyboard,
@@ -318,6 +320,12 @@ class Desktop {
   // Opens a to-do window: the first one is todo() (when that is closed), further ones are made as needed and go away when closed.
   Todo* open_todo(gui::TabFrame* into = nullptr);
   Todo& todo() { return todo_; }
+  // Opens an email window: the first one is email() (when that is closed), further ones are made as needed and go away when closed.
+  Email* open_email(gui::TabFrame* into = nullptr);
+  Email& email() { return email_; }
+  uint32_t email_count() const;
+  // The messages of the email application, kept in /AppStore/Email once set_file_system() has been called (before that, in memory only).
+  EmailStore& email_store() { return *email_store_; }
   // Opens the App Manager (the AppImage package manager; one window: a second call shows the one that is open).
   AppManager* open_app_manager(gui::TabFrame* into = nullptr);
   AppManager& app_manager() { return app_manager_; }
@@ -531,6 +539,7 @@ class Desktop {
   static void on_calendar(void* self, gui::Control&);
   static void on_calendar_toast(void* self, gui::Control&);
   static void on_todo(void* self, gui::Control&);
+  static void on_email(void* self, gui::Control&);
   static void on_transfer_client(void* self, gui::Control&);
   static void on_remote_desktop(void* self, gui::Control&);
   static void on_app_manager(void* self, gui::Control&);
@@ -632,6 +641,7 @@ class Desktop {
   void setup_calculator(Calculator& calculator);
   void setup_calendar(Calendar& calendar);
   void setup_todo(Todo& todo);
+  void setup_email(Email& email);
   void setup_transfer_client(TransferClient& client);
   void setup_remote_desktop(RemoteDesktop& remote);
   void reap_closed();
@@ -704,6 +714,8 @@ class Desktop {
   Calendar calendar_;
   UniquePointer<TodoStore> todo_store_;   // (before the to-do windows, which show it)
   Todo todo_;
+  UniquePointer<EmailStore> email_store_;   // (before the email windows, which show it)
+  Email email_;
   UniquePointer<TransferSites> transfer_sites_;   // (before the File Transfer windows, which show it)
   ITransferAccess* transfer_access_ = nullptr;
   crypto::IRandom* transfer_random_ = nullptr;
@@ -783,6 +795,7 @@ class Desktop {
   List<UniquePointer<Calculator>> extra_calculators_;
   List<UniquePointer<Calendar>> extra_calendars_;
   List<UniquePointer<Todo>> extra_todos_;
+  List<UniquePointer<Email>> extra_emails_;
   List<UniquePointer<TransferClient>> extra_transfers_;
   List<UniquePointer<RemoteDesktop>> extra_remotes_;
   List<UniquePointer<gui::TabFrame>> hosts_;   // the tabbed windows

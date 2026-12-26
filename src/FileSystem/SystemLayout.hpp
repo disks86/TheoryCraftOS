@@ -63,6 +63,9 @@ inline constexpr const char* kCalendarDatabase = "/AppStore/Calendar/calendar.db
 // The to-do application's items (the "Todo" application's folder in the AppStore).
 inline constexpr const char* kTodoDatabase = "/AppStore/Todo/todo.db";
 
+// The email application's messages and folders (the "Email" application's folder in the AppStore).
+inline constexpr const char* kEmailDatabase = "/AppStore/Email/email.db";
+
 // The File Transfer application's saved sites and the servers whose identity was accepted (the "FileTransfer" application's folder in the AppStore).
 inline constexpr const char* kFileTransferDatabase = "/AppStore/FileTransfer/sites.db";
 // Where File Transfer keeps the copies of a server's files that are being edited (each in a numbered folder of its own; emptied when the window closes).

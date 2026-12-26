@@ -79,6 +79,8 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       calendar_(allocator),
       todo_store_(UniquePointer<TodoStore>::make(allocator, allocator, nullptr)),
       todo_(allocator),
+      email_store_(UniquePointer<EmailStore>::make(allocator, allocator, nullptr)),
+      email_(allocator),
       transfer_sites_(UniquePointer<TransferSites>::make(allocator, allocator, nullptr)),
       transfer_(allocator),
       remote_(allocator),
@@ -122,6 +124,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       extra_calculators_(allocator),
       extra_calendars_(allocator),
       extra_todos_(allocator),
+      extra_emails_(allocator),
       extra_transfers_(allocator),
       extra_remotes_(allocator),
       hosts_(allocator),
@@ -152,6 +155,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   start_.menu().add_item("Web Browser", {&Desktop::on_web_browser, this});
   start_.menu().add_item("Terminal", {&Desktop::on_terminal, this});
   start_.menu().add_item("Calculator", {&Desktop::on_calculator, this});
+  start_.menu().add_item("Email", {&Desktop::on_email, this});
   start_.menu().add_item("Calendar", {&Desktop::on_calendar, this});
   start_.menu().add_item("To-Do", {&Desktop::on_todo, this});
   start_.menu().add_item("File Transfer", {&Desktop::on_transfer_client, this});
@@ -259,6 +263,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   setup_calculator(calculator_);
   setup_calendar(calendar_);
   setup_todo(todo_);
+  setup_email(email_);
   setup_transfer_client(transfer_);
   setup_remote_desktop(remote_);
   app_manager_.set_app_kind(kAppAppManager);
@@ -543,6 +548,19 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
       todo_.set_store(items.get());
       for (auto& t : extra_todos_) t->set_store(items.get());
       todo_store_ = util::move(items);
+    }
+    // And the email messages (/AppStore/Email); the email windows also make tasks and appointments in the two stores above.
+    UniquePointer<EmailStore> mail = UniquePointer<EmailStore>::make(allocator_, allocator_, fs);
+    if (mail) {
+      email_.set_store(mail.get());
+      for (auto& e : extra_emails_) e->set_store(mail.get());
+      email_store_ = util::move(mail);
+      email_.set_todo_store(todo_store_.get());
+      email_.set_calendar_store(calendar_store_.get());
+      for (auto& e : extra_emails_) {
+        e->set_todo_store(todo_store_.get());
+        e->set_calendar_store(calendar_store_.get());
+      }
     }
     // And the servers File Transfer knows by name, with the identities accepted for them (/AppStore/FileTransfer).
     UniquePointer<TransferSites> sites = UniquePointer<TransferSites>::make(allocator_, allocator_, fs);
@@ -955,6 +973,14 @@ void Desktop::setup_todo(Todo& todo) {
   todo.set_store(todo_store_.get());
 }
 
+void Desktop::setup_email(Email& email) {
+  email.set_app_kind(kAppEmail);
+  email.set_store(email_store_.get());
+  email.set_todo_store(todo_store_.get());
+  email.set_calendar_store(calendar_store_.get());
+  email.set_time_source(&Desktop::calendar_time, this);
+}
+
 void Desktop::setup_calendar(Calendar& calendar) {
   calendar.set_app_kind(kAppCalendar);
   calendar.set_store(calendar_store_.get());
@@ -1049,6 +1075,7 @@ void Desktop::on_new_tab(void* self, Control& sender) {
     case kAppCalculator: d->open_calculator(host); break;
     case kAppCalendar: d->open_calendar(host); break;
     case kAppTodo: d->open_todo(host); break;
+    case kAppEmail: d->open_email(host); break;
     case kAppTransfer: d->open_transfer_client(host); break;
     case kAppRemote: d->open_remote_desktop(host); break;
     case kAppAppManager: d->open_app_manager(host); break;
@@ -1114,6 +1141,7 @@ void Desktop::reap_closed() {
     sweep(extra_calculators_);
     sweep(extra_calendars_);
     sweep(extra_todos_);
+    sweep(extra_emails_);
     sweep(extra_transfers_);
     sweep(extra_remotes_);
     sweep(hosts_);
@@ -1247,7 +1275,20 @@ uint32_t Desktop::todo_count() const {
   return n;
 }
 
+Email* Desktop::open_email(TabFrame* into) {
+  Email* email = open_instance(email_, extra_emails_, &Desktop::setup_email, into);
+  if (email) email->refresh();
+  return email;
+}
+
+uint32_t Desktop::email_count() const {
+  uint32_t n = email_.manager() ? 1 : 0;
+  for (const auto& e : extra_emails_) n += e->manager() ? 1 : 0;
+  return n;
+}
+
 void Desktop::on_todo(void* self, Control&) { static_cast<Desktop*>(self)->open_todo(); }
+void Desktop::on_email(void* self, Control&) { static_cast<Desktop*>(self)->open_email(); }
 
 AppManager* Desktop::open_app_manager(TabFrame* into) {
   AppManager* opened = nullptr;
