@@ -45,7 +45,7 @@ struct MailEnvironment {
 
 class IMailTransport {
  public:
-  virtual ~IMailTransport() = default;
+  ~IMailTransport() = default;   // (not virtual: the kernel has no operator delete; UniquePointer destroys the concrete type)
   // Sends one message through SMTP, or through Exchange EWS for an Exchange account. True only when the server accepted the whole message (the
   // reply to DATA was 2xx, or EWS reported success). `error` says why when it returns false.
   virtual bool send(const MailAccount& account, const OutgoingMail& message, String* error) = 0;
