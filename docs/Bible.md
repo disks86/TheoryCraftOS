@@ -78,7 +78,8 @@ file decides where the two disagree.
 
 ### SWORD modules
 
-A SWORD module of the [SWORD project](https://www.crosswire.org/sword/) (CrossWire) is one `.zip` file, as CrossWire publishes them. It holds
+A SWORD module of the [SWORD project](https://www.crosswire.org/sword/) (CrossWire) is one `.zip` file, as CrossWire publishes them. Add Module
+shows both e-Sword and SWORD modules under its default "All Modules" file type. It holds
 a configuration file (for example `mods.d/kjv.conf`) and the files of the text under `modules/`. The program reads:
 
 - **Bibles only**, with `ModDrv=RawText`, `RawText4`, `zText` or `zText4`.

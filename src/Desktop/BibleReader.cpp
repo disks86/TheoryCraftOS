@@ -43,6 +43,7 @@ constexpr uint16_t kVerseSpace = 80, kHeadingSpace = 120;   // twips after a ver
 constexpr StringView kAddModule = "add module", kStudyNote = "study note";
 
 const FileDialog::Filter kModuleFilters[] = {
+    {"All Modules", "bblx;bbli;cmtx;cmti;dctx;dcti;lexx;lexi;topx;topi;refx;refi;devx;devi;notx;noti;bbl;cmt;dct;zip"},
     {"e-Sword Modules", "bblx;bbli;cmtx;cmti;dctx;dcti;lexx;lexi;topx;topi;refx;refi;devx;devi;notx;noti;bbl;cmt;dct"},
     {"SWORD Modules", "zip"},
     {"All Files", "*"},
@@ -54,7 +55,7 @@ const char* const kMonths[12] = {"January", "February", "March", "April", "May",
 // What a page says while there is no module for it.
 const char* nothing_added(ModuleKind kind) {
   switch (kind) {
-    case ModuleKind::Bible: return "No Bible has been added yet. Add the Bibles you have as e-Sword modules: files whose names end in .bblx or .bbli.";
+    case ModuleKind::Bible: return "No Bible has been added yet. Add the Bibles you have as e-Sword modules (.bblx or .bbli) or as SWORD modules (.zip).";
     case ModuleKind::Commentary: return "No commentary has been added yet. The names of e-Sword's commentaries end in .cmtx or .cmti.";
     case ModuleKind::Dictionary: return "No dictionary has been added yet. The names of e-Sword's dictionaries end in .dctx, .dcti or .lexi.";
     case ModuleKind::Topics: return "No topic file has been added yet. The names of e-Sword's topic files and reference books end in .topx or .refi.";
