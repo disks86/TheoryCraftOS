@@ -47,16 +47,29 @@ class IMailTransport {
   // Sends one message through SMTP. True only when the server accepted the whole message (the reply to DATA was 2xx). `error` says why when
   // it returns false.
   virtual bool send(const MailAccount& account, const OutgoingMail& message, String* error) = 0;
+  // The same, stopping as soon as `cancelled` returns true (or the connection wait ends). A transport that cannot stop early finishes the 3-argument call.
+  virtual bool send(const MailAccount& account, const OutgoingMail& message, String* error, MailCancelCheck cancelled, void* cancel_context) {
+    (void)cancelled;
+    (void)cancel_context;
+    return send(account, message, error);
+  }
   // Reads the messages of INBOX through IMAP. `out` is cleared first; true only when the server answered every command and the fetch ended
   // with OK.
   virtual bool receive(const MailAccount& account, List<IncomingMail>* out, String* error) = 0;
+  virtual bool receive(const MailAccount& account, List<IncomingMail>* out, String* error, MailCancelCheck cancelled, void* cancel_context) {
+    (void)cancelled;
+    (void)cancel_context;
+    return receive(account, out, error);
+  }
 };
 
 class MailTransport final : public IMailTransport {
  public:
   MailTransport(IServerNetwork& network, allocators::IAllocator& allocator, const MailEnvironment& environment);
   bool send(const MailAccount& account, const OutgoingMail& message, String* error) override;
+  bool send(const MailAccount& account, const OutgoingMail& message, String* error, MailCancelCheck cancelled, void* cancel_context) override;
   bool receive(const MailAccount& account, List<IncomingMail>* out, String* error) override;
+  bool receive(const MailAccount& account, List<IncomingMail>* out, String* error, MailCancelCheck cancelled, void* cancel_context) override;
 
  private:
   IServerNetwork& network_;

@@ -697,16 +697,36 @@ struct SlowMailTransport final : network::mail::IMailTransport {
   std::atomic<bool> release{false};
   std::atomic<int> sends{0}, receives{0};
   std::atomic<kernel::Thread*> send_thread{nullptr}, receive_thread{nullptr};
-  bool send(const network::mail::MailAccount&, const network::mail::OutgoingMail&, String*) override {
+  bool send(const network::mail::MailAccount& account, const network::mail::OutgoingMail& outgoing, String* error) override {
+    return send(account, outgoing, error, nullptr, nullptr);
+  }
+  bool send(const network::mail::MailAccount&, const network::mail::OutgoingMail&, String* error, network::mail::MailCancelCheck cancelled,
+            void* cancel_context) override {
     send_thread.store(kernel::current_thread());
     ++sends;
-    while (!release.load()) kernel::sleep_us(1000);
+    while (!release.load()) {
+      if (cancelled && cancelled(cancel_context)) {
+        if (error) error->assign("cancelled");
+        return false;
+      }
+      kernel::sleep_us(1000);
+    }
     return true;
   }
-  bool receive(const network::mail::MailAccount&, List<network::mail::IncomingMail>* out, String*) override {
+  bool receive(const network::mail::MailAccount& account, List<network::mail::IncomingMail>* out, String* error) override {
+    return receive(account, out, error, nullptr, nullptr);
+  }
+  bool receive(const network::mail::MailAccount&, List<network::mail::IncomingMail>* out, String* error, network::mail::MailCancelCheck cancelled,
+               void* cancel_context) override {
     receive_thread.store(kernel::current_thread());
     ++receives;
-    while (!release.load()) kernel::sleep_us(1000);
+    while (!release.load()) {
+      if (cancelled && cancelled(cancel_context)) {
+        if (error) error->assign("cancelled");
+        return false;
+      }
+      kernel::sleep_us(1000);
+    }
     network::mail::IncomingMail message(allocator);
     message.from.assign("server@example.com");
     message.to.assign("me@example.com");
@@ -781,6 +801,44 @@ static void test_email_threads() {
     d.window().locked([&] {
       CHECK(e->status().equals("Received 1 message."));
       CHECK(d.email_store().count(desktop::MailFolder::Inbox) == 1 && e->message_count() == 1);
+      CHECK(!e->cancel_button().enabled() && !e->cancel_work());
+    });
+
+    // Cancel a Send that waits on the server: the worker stops, the window is free again, the message stays in the form and nothing goes to Sent.
+    mail.release = false;
+    d.window().locked([&] {
+      CHECK(e->new_message());
+      e->to_box().set_text("slow@example.com");
+      e->subject_box().set_text("Slow server");
+      e->body_editor().set_text("Wait for me.");
+    });
+    const int sends_before = mail.sends.load();
+    CHECK(e->send_message() && e->sending());
+    CHECK(wait_until(d, 3000000, [&](desktop::Desktop&) { return mail.sends.load() == sends_before + 1; }));
+    d.window().locked([&] {
+      CHECK(e->cancel_button().enabled());
+      CHECK(e->cancel_work());
+      CHECK(!e->cancel_button().enabled() && e->status().equals("Cancelling..."));
+    });
+    CHECK(wait_until(d, 1000000, [&](desktop::Desktop&) { return !e->busy(); }));
+    d.window().locked([&] {
+      CHECK(e->status().equals("The send was cancelled."));
+      CHECK(e->composing() && e->dirty() && e->to_box().text().equals("slow@example.com"));
+      CHECK(d.email_store().count(desktop::MailFolder::Sent) == 1);
+      CHECK(e->send_button().enabled() && e->cancel_button().enabled() == false);
+    });
+
+    // Cancel a Receive that waits on the server: no message is added and the window is free again.
+    mail.release = false;
+    const int receives_before = mail.receives.load();
+    CHECK(e->receive_mail() && e->receiving());
+    CHECK(wait_until(d, 3000000, [&](desktop::Desktop&) { return mail.receives.load() == receives_before + 1; }));
+    d.window().locked([&] { CHECK(e->cancel_work()); });
+    CHECK(wait_until(d, 1000000, [&](desktop::Desktop&) { return !e->busy(); }));
+    d.window().locked([&] {
+      CHECK(e->status().equals("The receive was cancelled."));
+      CHECK(d.email_store().count(desktop::MailFolder::Inbox) == 1);
+      CHECK(e->receive_button().enabled() && !e->cancel_button().enabled());
     });
     d.stop();
   }

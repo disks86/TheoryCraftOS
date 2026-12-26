@@ -28,6 +28,9 @@
 
 namespace network {
 
+// Returns true when the connection attempt must stop.
+using ServerCancelCheck = bool (*)(void* context);
+
 class IServerNetwork {
  public:
   // Opens a TCP connection to `host` on `port`: a dotted-quad IPv4 address, an IPv6 address (RFC 4291 text, with or without square
@@ -35,6 +38,13 @@ class IServerNetwork {
   // IPv6. *stack is the network stack the socket belongs to: the one to poll while using it. Status::Network if the host cannot be found
   // or reached within `timeout_ms`.
   virtual filesystem::Status connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack) = 0;
+  // The same, stopping as soon as `cancelled` returns true (Status::Network, with no socket).
+  virtual filesystem::Status connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack,
+                                     ServerCancelCheck cancelled, void* cancel_context) {
+    (void)cancelled;
+    (void)cancel_context;
+    return connect(host, port, timeout_ms, socket, stack);
+  }
 
   // The SRV records of `name` (e.g. "_kerberos._tcp.CORP.EXAMPLE.COM"), sorted by priority (ascending) then weight (descending); returns
   // how many were written to `out` (0: none, not found, or no DNS). Waits up to `timeout_ms` for the answer.
@@ -71,6 +81,8 @@ class StackSetNetwork final : public IServerNetwork {
  public:
   explicit StackSetNetwork(NetworkStackSet& stacks) : stacks_(stacks) {}
   filesystem::Status connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack) override;
+  filesystem::Status connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack,
+                             ServerCancelCheck cancelled, void* cancel_context) override;
   uint32_t lookup_service(StringView name, uint32_t timeout_ms, ArrayView<SrvRecord> out) override;
   filesystem::Status udp_exchange(StringView host, uint16_t port, ConstByteView request, uint32_t timeout_ms, ByteBuffer* reply) override;
 
@@ -83,6 +95,8 @@ class SingleStackNetwork final : public IServerNetwork {
  public:
   explicit SingleStackNetwork(INetworkStack& stack) : stack_(stack) {}
   filesystem::Status connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack) override;
+  filesystem::Status connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack,
+                             ServerCancelCheck cancelled, void* cancel_context) override;
   uint32_t lookup_service(StringView name, uint32_t timeout_ms, ArrayView<SrvRecord> out) override;
   filesystem::Status udp_exchange(StringView host, uint16_t port, ConstByteView request, uint32_t timeout_ms, ByteBuffer* reply) override;
 

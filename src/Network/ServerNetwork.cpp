@@ -27,13 +27,17 @@ using filesystem::Status;
 
 namespace {
 
+bool stop_requested(ServerCancelCheck cancelled, void* context) { return cancelled && cancelled(context); }
+
 // Opens the socket on `stack` and waits for the handshake.
-Status open_socket(INetworkStack& stack, const IpAddress& address, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* out) {
+Status open_socket(INetworkStack& stack, const IpAddress& address, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* out,
+                   ServerCancelCheck cancelled, void* cancel_context) {
+  if (stop_requested(cancelled, cancel_context)) return Status::Network;
   SharedPointer<ITcpSocket> socket = stack.tcp_open();
   if (!socket || !socket->connect_ip(address, port)) [[unlikely]] return Status::Network;
   const uint64_t deadline = stack.now_ms() + timeout_ms;
   while (!socket->is_connected()) {
-    if (socket->failed() || stack.now_ms() > deadline) {
+    if (stop_requested(cancelled, cancel_context) || socket->failed() || stack.now_ms() > deadline) {
       socket->abort();
       return Status::Network;
     }
@@ -48,9 +52,12 @@ Status open_socket(INetworkStack& stack, const IpAddress& address, uint16_t port
 bool reaches_ipv6(INetworkStack& stack, const Ipv6Address& address) { return address.is_loopback() || stack.configuration6().configured(); }
 
 // The IPv6 address a name has, for a name that has no IPv4 one.
-bool resolve_ipv6_only(INetworkStack& stack, StringView host, uint32_t timeout_ms, Ipv6Address* address) {
+bool resolve_ipv6_only(INetworkStack& stack, StringView host, uint32_t timeout_ms, Ipv6Address* address, ServerCancelCheck cancelled = nullptr,
+                       void* cancel_context = nullptr) {
+  if (stop_requested(cancelled, cancel_context)) return false;
   IpAddress found;
   if (!stack.resolve_ip(host, timeout_ms, &found, true) || !found.v6) return false;
+  if (stop_requested(cancelled, cancel_context)) return false;
   *address = found.ipv6;
   return true;
 }
@@ -107,21 +114,23 @@ Status exchange(INetworkStack& stack, const IpAddress& destination, uint16_t por
 }
 
 // Where `host` is for `stack`: an address as it stands, else the name's IPv4 address, else its IPv6 one (if the stack has IPv6).
-bool host_address(INetworkStack& stack, StringView host, uint32_t timeout_ms, IpAddress* out) {
+bool host_address(INetworkStack& stack, StringView host, uint32_t timeout_ms, IpAddress* out, ServerCancelCheck cancelled = nullptr,
+                  void* cancel_context = nullptr) {
   Ipv4Address address;
   Ipv6Address address6;
+  if (stop_requested(cancelled, cancel_context)) return false;
   if (parse_ipv4(host, &address)) {
     *out = IpAddress(address);
   } else if (parse_ipv6_host(host, &address6)) {
     *out = IpAddress(address6);
   } else if (stack.resolve(host, timeout_ms, &address)) {
     *out = IpAddress(address);
-  } else if (stack.configuration6().configured() && resolve_ipv6_only(stack, host, timeout_ms, &address6)) {
+  } else if (stack.configuration6().configured() && resolve_ipv6_only(stack, host, timeout_ms, &address6, cancelled, cancel_context)) {
     *out = IpAddress(address6);
   } else {
     return false;
   }
-  return true;
+  return !stop_requested(cancelled, cancel_context);
 }
 
 }  // namespace
@@ -132,16 +141,23 @@ bool parse_ipv6_host(StringView host, Ipv6Address* address) {
 }
 
 Status SingleStackNetwork::connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack) {
+  return connect(host, port, timeout_ms, socket, stack, nullptr, nullptr);
+}
+
+Status SingleStackNetwork::connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack,
+                                   ServerCancelCheck cancelled, void* cancel_context) {
+  if (stop_requested(cancelled, cancel_context)) return Status::Network;
   Ipv4Address address;
   Ipv6Address address6;
   *stack = &stack_;
-  if (parse_ipv4(host, &address)) return open_socket(stack_, IpAddress(address), port, timeout_ms, socket);
+  if (parse_ipv4(host, &address)) return open_socket(stack_, IpAddress(address), port, timeout_ms, socket, cancelled, cancel_context);
   if (parse_ipv6_host(host, &address6)) {
     if (!reaches_ipv6(stack_, address6)) return Status::Network;
-    return open_socket(stack_, IpAddress(address6), port, timeout_ms, socket);
+    return open_socket(stack_, IpAddress(address6), port, timeout_ms, socket, cancelled, cancel_context);
   }
-  if (stack_.resolve(host, timeout_ms, &address)) return open_socket(stack_, IpAddress(address), port, timeout_ms, socket);
-  if (resolve_ipv6_only(stack_, host, timeout_ms, &address6) && reaches_ipv6(stack_, address6)) return open_socket(stack_, IpAddress(address6), port, timeout_ms, socket);
+  if (stack_.resolve(host, timeout_ms, &address)) return open_socket(stack_, IpAddress(address), port, timeout_ms, socket, cancelled, cancel_context);
+  if (resolve_ipv6_only(stack_, host, timeout_ms, &address6, cancelled, cancel_context) && reaches_ipv6(stack_, address6))
+    return open_socket(stack_, IpAddress(address6), port, timeout_ms, socket, cancelled, cancel_context);
   return Status::Network;
 }
 
@@ -161,7 +177,9 @@ namespace {
 // Every address goes by the stack the machine's routing picks for it (NetworkStackSet::route: the interface whose network holds it, else the
 // first one that reaches beyond itself; through the VPN when it carries the address), and a name is resolved the way the routing says (the
 // VPN's DNS servers for its domains or a full tunnel). False if the host cannot be found or no interface reaches it.
-bool route_host(NetworkStackSet& stacks, StringView host, uint32_t timeout_ms, IpAddress* destination, INetworkStack** via) {
+bool route_host(NetworkStackSet& stacks, StringView host, uint32_t timeout_ms, IpAddress* destination, INetworkStack** via,
+                ServerCancelCheck cancelled = nullptr, void* cancel_context = nullptr) {
+  if (stop_requested(cancelled, cancel_context)) return false;
   Ipv4Address address;
   Ipv6Address address6;
   if (parse_ipv4(host, &address)) {
@@ -173,9 +191,12 @@ bool route_host(NetworkStackSet& stacks, StringView host, uint32_t timeout_ms, I
   } else {
     // No IPv4 address: the name's IPv6 address, asked of the stack that answers for the name.
     INetworkStack* resolver = stacks.dns_stack(host);
-    if (!resolver || !resolver->configuration6().configured() || !resolve_ipv6_only(*resolver, host, timeout_ms, &address6)) return false;
+    if (!resolver || !resolver->configuration6().configured() ||
+        !resolve_ipv6_only(*resolver, host, timeout_ms, &address6, cancelled, cancel_context))
+      return false;
     *destination = IpAddress(address6);
   }
+  if (stop_requested(cancelled, cancel_context)) return false;
   *via = stacks.route(*destination);
   return *via && (!destination->v6 || reaches_ipv6(**via, destination->ipv6));
 }
@@ -183,11 +204,16 @@ bool route_host(NetworkStackSet& stacks, StringView host, uint32_t timeout_ms, I
 }  // namespace
 
 Status StackSetNetwork::connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack) {
+  return connect(host, port, timeout_ms, socket, stack, nullptr, nullptr);
+}
+
+Status StackSetNetwork::connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack,
+                                ServerCancelCheck cancelled, void* cancel_context) {
   IpAddress destination;
   INetworkStack* via = nullptr;
-  if (!route_host(stacks_, host, timeout_ms, &destination, &via)) return Status::Network;
+  if (!route_host(stacks_, host, timeout_ms, &destination, &via, cancelled, cancel_context)) return Status::Network;
   *stack = via;
-  return open_socket(*via, destination, port, timeout_ms, socket);
+  return open_socket(*via, destination, port, timeout_ms, socket, cancelled, cancel_context);
 }
 
 // A service name is asked of the stack that answers for it (the VPN's DNS servers for its domains).

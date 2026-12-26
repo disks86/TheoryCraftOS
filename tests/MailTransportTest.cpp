@@ -112,7 +112,7 @@ struct FakeNetwork final : IServerNetwork {
   std::string reply;
   std::string host;
   uint16_t port = 0;
-  bool fail_connect = false;
+  bool fail_connect = false, block_connect = false;
   std::shared_ptr<std::string> sent = std::make_shared<std::string>();
   explicit FakeNetwork(TestAllocator& a) : allocator(a) {}
   Status connect(StringView name, uint16_t p, uint32_t, SharedPointer<ITcpSocket>* socket, INetworkStack** out_stack) override {
@@ -124,7 +124,24 @@ struct FakeNetwork final : IServerNetwork {
     *out_stack = &stack;
     return *socket ? Status::Ok : Status::OutOfMemory;
   }
+  Status connect(StringView name, uint16_t p, uint32_t timeout, SharedPointer<ITcpSocket>* socket, INetworkStack** out_stack,
+                 network::mail::MailCancelCheck cancelled, void* cancel_context) override {
+    if (block_connect) {
+      while (!(cancelled && cancelled(cancel_context))) {}
+      return Status::Network;
+    }
+    return connect(name, p, timeout, socket, out_stack);
+  }
 };
+
+struct CancelAfter {
+  int calls = 0, limit = 0;
+};
+
+static bool cancel_check(void* context) {
+  auto* state = static_cast<CancelAfter*>(context);
+  return ++state->calls > state->limit;
+}
 
 static network::mail::MailAccount plain_account(TestAllocator& a) {
   network::mail::MailAccount account(a);
@@ -308,9 +325,57 @@ static void test_imap_receive() {
   CHECK(a.live == 0);
 }
 
+static void test_cancel() {
+  TestAllocator a;
+  {
+    network::mail::MailEnvironment environment;
+    network::mail::MailAccount account = plain_account(a);
+    network::mail::OutgoingMail message(a);
+    message.to.assign("a@example.com");
+    message.body.assign("Hi");
+  // A server that stops after its greeting: SMTP send waits for the EHLO reply and cancellation ends the wait.
+  {
+    FakeNetwork net(a);
+    net.reply = "220 ready\r\n";
+    network::mail::MailTransport transport(net, a, environment);
+    CancelAfter cancel;
+    cancel.limit = 30;
+    String error(a);
+    CHECK(!transport.send(account, message, &error, &cancel_check, &cancel));
+    CHECK(error.view().find("cancelled") != StringView::npos);
+    CHECK(net.sent->find("EHLO") != std::string::npos && net.sent->find("DATA") == std::string::npos);
+  }
+  // A server that stops after its IMAP greeting: receive waits for the CAPABILITY reply and cancellation ends the wait.
+  {
+    FakeNetwork net(a);
+    net.reply = "* OK ready\r\n";
+    network::mail::MailTransport transport(net, a, environment);
+    CancelAfter cancel;
+    cancel.limit = 30;
+    List<network::mail::IncomingMail> received(a);
+    String error(a);
+    CHECK(!transport.receive(account, &received, &error, &cancel_check, &cancel));
+    CHECK(error.view().find("cancelled") != StringView::npos && received.count() == 0);
+  }
+  // A connection that never completes: cancellation stops the connect wait too.
+  {
+    FakeNetwork net(a);
+    net.block_connect = true;
+    network::mail::MailTransport transport(net, a, environment);
+    CancelAfter cancel;
+    cancel.limit = 5;
+    String error(a);
+    CHECK(!transport.send(account, message, &error, &cancel_check, &cancel));
+    CHECK(error.view().find("cancelled") != StringView::npos);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   test_smtp_send();
   test_imap_receive();
+  test_cancel();
   if (g_failed.load()) {
     printf("%d checks failed\n", g_failed.load());
     return 1;

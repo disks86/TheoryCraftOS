@@ -60,7 +60,8 @@ Email::Email(allocators::IAllocator& allocator)
       colon_label_(allocator), length_label_(allocator), remind_label_(allocator), status_(allocator), folders_(allocator), list_(allocator),
       from_(allocator), to_(allocator), cc_(allocator), subject_(allocator), body_(allocator), task_bucket_(allocator), meeting_date_(allocator),
       hour_(allocator), minute_(allocator), length_(allocator), remind_(allocator), new_(allocator), reply_(allocator), forward_(allocator),
-      send_(allocator), receive_(allocator), account_(allocator), save_(allocator), delete_(allocator), task_button_(allocator), event_button_(allocator),
+      send_(allocator), receive_(allocator), cancel_(allocator), account_(allocator), save_(allocator), delete_(allocator), task_button_(allocator),
+      event_button_(allocator),
       account_dialog_(allocator), menu_(allocator), ask_(allocator), mail_account_(allocator), job_account_(allocator), job_outgoing_(allocator),
       messages_(allocator), worker_(allocator) {
   set_title("Email");
@@ -125,6 +126,7 @@ Email::Email(allocators::IAllocator& allocator)
   forward_.set_text("Forward");
   send_.set_text("Send");
   receive_.set_text("Receive");
+  cancel_.set_text("Cancel");
   account_.set_text("Account");
   save_.set_text("Save Draft");
   delete_.set_text("Delete");
@@ -138,6 +140,7 @@ Email::Email(allocators::IAllocator& allocator)
   forward_.on_click({&Email::on_forward, this});
   send_.on_click({&Email::on_send, this});
   receive_.on_click({&Email::on_receive, this});
+  cancel_.on_click({&Email::on_cancel, this});
   account_.on_click({&Email::on_account, this});
   account_dialog_.on_result({&Email::on_account_result, this});
   save_.on_click({&Email::on_save, this});
@@ -165,7 +168,7 @@ Email::Email(allocators::IAllocator& allocator)
   Control* const parts[] = {&folder_label_, &folders_, &list_label_, &list_, &from_label_, &from_, &to_label_, &to_, &cc_label_, &cc_,
                             &subject_label_, &subject_, &task_label_, &task_bucket_, &task_button_, &event_button_, &meeting_label_,
                             &meeting_date_, &at_label_, &hour_, &colon_label_, &minute_, &length_label_, &length_, &remind_label_, &remind_,
-                            &body_label_, &body_, &new_, &reply_, &forward_, &send_, &receive_, &account_, &save_, &delete_, &status_};
+                            &body_label_, &body_, &new_, &reply_, &forward_, &send_, &receive_, &cancel_, &account_, &save_, &delete_, &status_};
   for (Control* part : parts) add(part);
   clear_form();
   update_buttons();
@@ -173,7 +176,10 @@ Email::Email(allocators::IAllocator& allocator)
 
 Email::~Email() { stop_work(); }
 
-void Email::stop_work() { worker_.stop(); }
+void Email::stop_work() {
+  __atomic_store_n(&cancel_requested_, true, __ATOMIC_RELEASE);
+  worker_.stop();
+}
 
 void Email::set_store(EmailStore* store) {
   UiGuard lock(this);
@@ -281,6 +287,7 @@ void Email::update_buttons() {
   forward_.set_enabled(chosen && !composing_ && !working);
   send_.set_enabled(can_send);
   receive_.set_enabled(have_store && !working);
+  cancel_.set_enabled(working && !__atomic_load_n(&cancel_requested_, __ATOMIC_ACQUIRE));
   account_.set_enabled(!working);
   save_.set_enabled(can_save);
   delete_.set_enabled(chosen && !working);
@@ -289,6 +296,7 @@ void Email::update_buttons() {
   send_.set_default(can_send);
   save_.set_default(!can_send && can_save);
   new_.set_default(false);
+  cancel_.set_default(false);
 }
 
 void Email::set_sending_fields(bool locked) {
@@ -473,6 +481,7 @@ bool Email::send_message() {
     }
     job_transport_ = transport_;
     job_draft_id_ = draft_id_;
+    __atomic_store_n(&cancel_requested_, false, __ATOMIC_RELAXED);
     __atomic_store_n(&send_result_, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&sending_, true, __ATOMIC_RELEASE);
     set_sending_fields(true);
@@ -492,21 +501,29 @@ bool Email::send_message() {
 }
 
 // On the worker thread: the network call, then the store and the window under the UI lock.
+bool Email::job_cancelled(void* self) { return __atomic_load_n(&static_cast<Email*>(self)->cancel_requested_, __ATOMIC_ACQUIRE); }
+
 void Email::run_send(void* self, Control&) {
   auto* e = static_cast<Email*>(self);
   String error(e->allocator());
-  const bool ok = e->job_transport_ && e->job_transport_->send(e->job_account_, e->job_outgoing_, &error);
+  const bool ok = e->job_transport_ && e->job_transport_->send(e->job_account_, e->job_outgoing_, &error, &Email::job_cancelled, e);
   UiGuard lock(e);
   e->finish_send(ok, error);
 }
 
 void Email::finish_send(bool ok, const String& error) {
   if (!ok) {
-    String line(allocator());
-    format_message(&line, "The message was not sent: %1", error.view().empty() ? StringView("the mail server did not take it.") : error.view());
-    say(line.view());
+    const bool cancelled = __atomic_load_n(&cancel_requested_, __ATOMIC_ACQUIRE);
+    if (cancelled) {
+      say("The send was cancelled.");
+    } else {
+      String line(allocator());
+      format_message(&line, "The message was not sent: %1", error.view().empty() ? StringView("the mail server did not take it.") : error.view());
+      say(line.view());
+    }
     __atomic_store_n(&sending_, false, __ATOMIC_RELEASE);
     __atomic_store_n(&send_result_, 2u, __ATOMIC_RELEASE);
+    __atomic_store_n(&cancel_requested_, false, __ATOMIC_RELEASE);
     set_sending_fields(false);
     update_buttons();
     return;
@@ -536,6 +553,7 @@ void Email::finish_send(bool ok, const String& error) {
   clear_form();
   __atomic_store_n(&sending_, false, __ATOMIC_RELEASE);
   __atomic_store_n(&send_result_, 1u, __ATOMIC_RELEASE);
+  __atomic_store_n(&cancel_requested_, false, __ATOMIC_RELEASE);
   set_sending_fields(false);
   refresh();
   say(saved ? "Message sent." : "Message sent, but it could not be saved in Sent.");
@@ -562,6 +580,7 @@ bool Email::receive_mail() {
       return false;
     }
     job_transport_ = transport_;
+    __atomic_store_n(&cancel_requested_, false, __ATOMIC_RELAXED);
     __atomic_store_n(&receive_result_, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&receiving_, true, __ATOMIC_RELEASE);
     say("Receiving...");
@@ -582,18 +601,24 @@ void Email::run_receive(void* self, Control&) {
   auto* e = static_cast<Email*>(self);
   List<network::mail::IncomingMail> incoming(e->allocator());
   String error(e->allocator());
-  const bool ok = e->job_transport_ && e->job_transport_->receive(e->job_account_, &incoming, &error);
+  const bool ok = e->job_transport_ && e->job_transport_->receive(e->job_account_, &incoming, &error, &Email::job_cancelled, e);
   UiGuard lock(e);
   e->finish_receive(ok, incoming, error);
 }
 
 void Email::finish_receive(bool ok, const List<network::mail::IncomingMail>& incoming, const String& error) {
   if (!ok) {
-    String line(allocator());
-    format_message(&line, "The mail was not received: %1", error.view().empty() ? StringView("the mail server did not answer.") : error.view());
-    say(line.view());
+    const bool cancelled = __atomic_load_n(&cancel_requested_, __ATOMIC_ACQUIRE);
+    if (cancelled) {
+      say("The receive was cancelled.");
+    } else {
+      String line(allocator());
+      format_message(&line, "The mail was not received: %1", error.view().empty() ? StringView("the mail server did not answer.") : error.view());
+      say(line.view());
+    }
     __atomic_store_n(&receiving_, false, __ATOMIC_RELEASE);
     __atomic_store_n(&receive_result_, 2u, __ATOMIC_RELEASE);
+    __atomic_store_n(&cancel_requested_, false, __ATOMIC_RELEASE);
     update_buttons();
     return;
   }
@@ -608,6 +633,7 @@ void Email::finish_receive(bool ok, const List<network::mail::IncomingMail>& inc
   }
   __atomic_store_n(&receiving_, false, __ATOMIC_RELEASE);
   __atomic_store_n(&receive_result_, 1u, __ATOMIC_RELEASE);
+  __atomic_store_n(&cancel_requested_, false, __ATOMIC_RELEASE);
   refresh();
   String line(allocator());
   if (added == 0) say(incoming.count() == 0 ? "No messages to receive." : "No new messages.");
@@ -617,6 +643,19 @@ void Email::finish_receive(bool ok, const List<network::mail::IncomingMail>& inc
     line.append(added == 1 ? " message." : " messages.");
     say(line.view());
   }
+}
+
+bool Email::cancel_work() {
+  UiGuard lock(this);
+  if (!busy()) {
+    say("There is nothing to cancel.");
+    return false;
+  }
+  if (__atomic_load_n(&cancel_requested_, __ATOMIC_ACQUIRE)) return true;
+  __atomic_store_n(&cancel_requested_, true, __ATOMIC_RELEASE);
+  say("Cancelling...");
+  update_buttons();
+  return true;
 }
 
 bool Email::configure_account() {
@@ -900,6 +939,7 @@ void Email::on_reply(void* self, Control&) { static_cast<Email*>(self)->reply();
 void Email::on_forward(void* self, Control&) { static_cast<Email*>(self)->forward(); }
 void Email::on_send(void* self, Control&) { static_cast<Email*>(self)->send_message(); }
 void Email::on_receive(void* self, Control&) { static_cast<Email*>(self)->receive_mail(); }
+void Email::on_cancel(void* self, Control&) { static_cast<Email*>(self)->cancel_work(); }
 void Email::on_account(void* self, Control&) { static_cast<Email*>(self)->configure_account(); }
 void Email::on_account_result(void* self, Control&) {
   auto* e = static_cast<Email*>(self);
@@ -978,7 +1018,7 @@ void Email::layout() {
 
   // The buttons are as wide as their texts need, with the same gap between them.
   int32_t bx = x;
-  Button* const toolbar[] = {&new_, &reply_, &forward_, &send_, &receive_, &account_, &save_, &delete_};
+  Button* const toolbar[] = {&new_, &reply_, &forward_, &send_, &receive_, &cancel_, &account_, &save_, &delete_};
   for (Button* button : toolbar) {
     const int32_t bw = button == &forward_ ? 76 : button == &receive_ ? 72 : button == &account_ ? 76 : button == &save_ ? 96 : button == &delete_ ? 72 : 64;
     place(*button, rect(bx, y, bw, kCommandHeight));

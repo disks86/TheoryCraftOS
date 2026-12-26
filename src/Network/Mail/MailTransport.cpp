@@ -354,12 +354,16 @@ bool parse_mime(StringView raw, String* from, String* to, String* cc, String* su
 struct Channel {
   INetworkStack* stack = nullptr;
   SharedPointer<ITcpSocket> socket;
+  MailCancelCheck cancelled = nullptr;
+  void* cancel_context = nullptr;
   uint64_t started_ms = 0, progress_ms = 0;
 
+  bool stop_requested() const { return cancelled && cancelled(cancel_context); }
   bool write_all(ConstByteView data, String* error) {
     if (!socket || !stack) return fail(error, "The connection is not open.");
     progress_ms = stack->now_ms();
     while (!data.empty()) {
+      if (stop_requested()) return fail(error, "The mail operation was cancelled.");
       if (socket->failed()) return fail(error, "The connection was closed.");
       const uint32_t n = socket->send(data);
       if (n > 0) {
@@ -377,6 +381,7 @@ struct Channel {
     if (!socket || !stack) return fail(error, "The connection is not open.");
     progress_ms = stack->now_ms();
     for (;;) {
+      if (stop_requested()) return fail(error, "The mail operation was cancelled.");
       if (socket->receive(ByteView(out, 1)) == 1) {
         progress_ms = stack->now_ms();
         return true;
@@ -407,6 +412,7 @@ struct Channel {
       uint32_t got = 0;
       progress_ms = stack->now_ms();
       while (got < ask) {
+        if (stop_requested()) return fail(error, "The mail operation was cancelled.");
         const uint32_t n = socket->receive(ByteView(buffer + got, ask - got));
         if (n > 0) {
           got += n;
@@ -461,6 +467,10 @@ bool secure_channel(Channel& ch, allocators::IAllocator& allocator, const MailEn
   TlsSocket* socket = static_cast<TlsSocket*>(tls.get());
   const uint64_t started = ch.stack->now_ms();
   while (!socket->handshake_complete()) {
+    if (ch.stop_requested()) {
+      tls->abort();
+      return fail(error, "The mail operation was cancelled.");
+    }
     if (socket->failed() || socket->error() != TlsError::None) {
       const bool certificate = socket->error() == TlsError::Certificate;
       tls->abort();
@@ -496,14 +506,24 @@ bool secure_channel(Channel& ch, allocators::IAllocator& allocator, const MailEn
 }
 
 bool open_channel(IServerNetwork& network, allocators::IAllocator& allocator, const MailEnvironment& environment, StringView host, uint16_t port,
-                  MailSecurity security, Channel* ch, String* error) {
+                  MailSecurity security, Channel* ch, String* error, MailCancelCheck cancelled, void* cancel_context) {
   ch->stack = nullptr;
   ch->socket = SharedPointer<ITcpSocket>();
+  ch->cancelled = cancelled;
+  ch->cancel_context = cancel_context;
   if (host.empty() || port == 0) return fail(error, "The mail server is not set.");
+  if (ch->stop_requested()) return fail(error, "The mail operation was cancelled.");
   SharedPointer<ITcpSocket> socket;
   INetworkStack* stack = nullptr;
-  const filesystem::Status status = network.connect(host, port, kConnectMs, &socket, &stack);
-  if (status != filesystem::Status::Ok || !socket || !stack) return fail(error, "The mail server could not be reached.");
+  const filesystem::Status status = network.connect(host, port, kConnectMs, &socket, &stack, cancelled, cancel_context);
+  if (status != filesystem::Status::Ok || !socket || !stack) {
+    if (ch->stop_requested()) return fail(error, "The mail operation was cancelled.");
+    return fail(error, "The mail server could not be reached.");
+  }
+  if (ch->stop_requested()) {
+    socket->abort();
+    return fail(error, "The mail operation was cancelled.");
+  }
   ch->stack = stack;
   ch->socket = util::move(socket);
   ch->started_ms = stack->now_ms();
@@ -613,7 +633,7 @@ bool send_data(Channel& ch, const OutgoingMail& message, StringView from, const 
 }
 
 bool smtp_send(const MailAccount& account, const OutgoingMail& message, IServerNetwork& network, allocators::IAllocator& allocator,
-               const MailEnvironment& environment, String* error) {
+               const MailEnvironment& environment, String* error, MailCancelCheck cancelled, void* cancel_context) {
   if (!account.has_smtp()) return fail(error, "The SMTP server is not set.");
   const StringView from_text = message.from.empty() ? account.address.view() : message.from.view();
   if (has_control(from_text) || has_control(message.to.view()) || has_control(message.cc.view()) || has_control(message.subject.view()))
@@ -626,7 +646,9 @@ bool smtp_send(const MailAccount& account, const OutgoingMail& message, IServerN
   if (recipients.count() == 0) return fail(error, "No recipient address.");
 
   Channel ch;
-  if (!open_channel(network, allocator, environment, account.smtp_host.view(), account.smtp_port, account.smtp_security, &ch, error)) return false;
+  if (!open_channel(network, allocator, environment, account.smtp_host.view(), account.smtp_port, account.smtp_security, &ch, error, cancelled,
+                    cancel_context))
+    return false;
   uint32_t code = 0;
   String reply(allocator);
   const auto stop = [&](bool result) { ch.abort(); return result; };
@@ -856,11 +878,13 @@ bool imap_command(Channel& ch, allocators::IAllocator& allocator, uint32_t* tag_
 }
 
 bool imap_receive(const MailAccount& account, List<IncomingMail>* out, IServerNetwork& network, allocators::IAllocator& allocator,
-                  const MailEnvironment& environment, String* error) {
+                  const MailEnvironment& environment, String* error, MailCancelCheck cancelled, void* cancel_context) {
   out->clear();
   if (!account.has_imap()) return fail(error, "The IMAP server is not set.");
   Channel ch;
-  if (!open_channel(network, allocator, environment, account.imap_host.view(), account.imap_port, account.imap_security, &ch, error)) return false;
+  if (!open_channel(network, allocator, environment, account.imap_host.view(), account.imap_port, account.imap_security, &ch, error, cancelled,
+                    cancel_context))
+    return false;
   const auto stop = [&](bool result) { ch.abort(); return result; };
   uint32_t tag = 0;
   ImapResponse greeting(allocator);
@@ -955,14 +979,22 @@ MailTransport::MailTransport(IServerNetwork& network, allocators::IAllocator& al
     : network_(network), allocator_(allocator), environment_(environment) {}
 
 bool MailTransport::send(const MailAccount& account, const OutgoingMail& message, String* error) {
+  return send(account, message, error, nullptr, nullptr);
+}
+
+bool MailTransport::send(const MailAccount& account, const OutgoingMail& message, String* error, MailCancelCheck cancelled, void* cancel_context) {
   if (error) error->clear();
-  return smtp_send(account, message, network_, allocator_, environment_, error);
+  return smtp_send(account, message, network_, allocator_, environment_, error, cancelled, cancel_context);
 }
 
 bool MailTransport::receive(const MailAccount& account, List<IncomingMail>* out, String* error) {
+  return receive(account, out, error, nullptr, nullptr);
+}
+
+bool MailTransport::receive(const MailAccount& account, List<IncomingMail>* out, String* error, MailCancelCheck cancelled, void* cancel_context) {
   if (error) error->clear();
   if (!out) return fail(error, "No place for the messages.");
-  return imap_receive(account, out, network_, allocator_, environment_, error);
+  return imap_receive(account, out, network_, allocator_, environment_, error, cancelled, cancel_context);
 }
 
 }  // namespace mail

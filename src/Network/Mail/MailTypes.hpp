@@ -25,6 +25,9 @@ namespace mail {
 
 enum class MailSecurity : uint8_t { Plain, StartTls, ImplicitTls };
 
+// Returns true when the work must stop (the user chose Cancel or the window is closing).
+using MailCancelCheck = bool (*)(void* context);
+
 // "Plain", "STARTTLS" or "TLS", for the account settings list.
 const char* mail_security_name(MailSecurity security);
 

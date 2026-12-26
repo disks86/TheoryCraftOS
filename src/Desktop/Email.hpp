@@ -75,6 +75,8 @@ class Email : public gui::Frame {
   void set_account(const network::mail::MailAccount& account);
   const network::mail::MailAccount& account() const { return mail_account_; }
   bool receive_mail();
+  // Stops the Send or Receive that is waiting for the server. False when none runs. The window shows the result when the worker stops.
+  bool cancel_work();
   bool configure_account();
 
   // The commands behind the buttons. They return false (and say why in status()) when they cannot work.
@@ -133,6 +135,7 @@ class Email : public gui::Frame {
   gui::Button& forward_button() { return forward_; }
   gui::Button& send_button() { return send_; }
   gui::Button& receive_button() { return receive_; }
+  gui::Button& cancel_button() { return cancel_; }
   gui::Button& account_button() { return account_; }
   gui::Button& save_button() { return save_; }
   gui::Button& delete_button() { return delete_; }
@@ -153,6 +156,7 @@ class Email : public gui::Frame {
   static void on_forward(void* self, gui::Control&);
   static void on_send(void* self, gui::Control&);
   static void on_receive(void* self, gui::Control&);
+  static void on_cancel(void* self, gui::Control&);
   static void on_account(void* self, gui::Control&);
   static void on_account_result(void* self, gui::Control&);
   static void on_save(void* self, gui::Control&);
@@ -167,6 +171,7 @@ class Email : public gui::Frame {
   static void on_answer(void* self, gui::Control&);
   static void run_send(void* self, gui::Control&);
   static void run_receive(void* self, gui::Control&);
+  static bool job_cancelled(void* self);
   void finish_send(bool ok, const String& error);
   void finish_receive(bool ok, const List<network::mail::IncomingMail>& incoming, const String& error);
   void set_sending_fields(bool locked);
@@ -187,7 +192,7 @@ class Email : public gui::Frame {
   gui::DropDown task_bucket_;
   gui::DatePicker meeting_date_;
   gui::SpinBox hour_, minute_, length_, remind_;
-  gui::Button new_, reply_, forward_, send_, receive_, account_, save_, delete_, task_button_, event_button_;
+  gui::Button new_, reply_, forward_, send_, receive_, cancel_, account_, save_, delete_, task_button_, event_button_;
   EmailAccountDialog account_dialog_;
   gui::ContextMenu menu_;
   gui::MenuItem *menu_read_ = nullptr, *menu_star_ = nullptr, *menu_task_ = nullptr, *menu_event_ = nullptr, *menu_restore_ = nullptr, *menu_delete_ = nullptr;
@@ -203,6 +208,7 @@ class Email : public gui::Frame {
   uint32_t job_draft_id_ = 0;
   bool sending_ = false;      // (atomic) a background Send runs
   bool receiving_ = false;    // (atomic) a background Receive runs
+  bool cancel_requested_ = false;  // (atomic) Cancel was chosen for the job that runs
   uint32_t send_result_ = 0;  // (atomic) 0 running, 1 sent, 2 refused
   uint32_t receive_result_ = 0;  // (atomic) 0 running, 1 received, 2 failed
   TimeSource time_ = nullptr;
