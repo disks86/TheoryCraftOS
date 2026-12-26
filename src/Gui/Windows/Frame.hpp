@@ -27,7 +27,7 @@
 // dock, activate, state(), active(), manager() - then means the host window (close() closes just the tab); host() tells which one.
 // The same goes for a frame that is a part of another one (embed(): the page view of a reader, which is a window of its own elsewhere): it is a control of the
 // frame that holds it, placed by its dock style like any other, and holder() says which one that is. A part cannot be closed or made fullscreen.
-// The title bar drags the window; the borders resize it (unless set_resizable(false)). Four more buttons left of those dock the window to a
+// The title bar drags the window, and a double click on it maximizes the window or restores it (as Windows does); the borders resize it (unless set_resizable(false)). Four more buttons left of those dock the window to a
 // half of the desktop area - the left or right half, or the upper or lower one - and pressing the one of the edge the window is docked at
 // puts it back. A sixth button tiles all the windows (up to four, the topmost ones) into a grid, a quarter of the area each. Every application window has them,
 // whatever program or windowing system made it (a native program, a Windows program, an X or Wayland client), when its title bar is wide enough for them; a
@@ -250,6 +250,10 @@ class Frame : public Control {
   Part dragging_ = Part::None;  // TitleBar (moving) or a border (resizing)
   int32_t grab_x_ = 0, grab_y_ = 0;
   Rect2D grab_bounds_;
+  // The last left press on the title bar (a second one close in time and place maximizes or restores the window, as Windows does).
+  bool title_click_valid_ = false;
+  uint64_t last_title_click_us_ = 0;
+  int32_t last_title_click_x_ = 0, last_title_click_y_ = 0;
   // The window menu (made when first opened).
   UniquePointer<ContextMenu> window_menu_;
   MenuItem *restore_item_ = nullptr, *minimize_item_ = nullptr, *maximize_item_ = nullptr, *close_item_ = nullptr;

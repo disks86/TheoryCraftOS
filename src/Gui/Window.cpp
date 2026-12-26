@@ -77,7 +77,7 @@ void Window::restart_caret() {
 
 void Window::tick(uint64_t now_us) {
   UiGuard lock(this);
-  now_us_ = now_us;
+  __atomic_store_n(&now_us_, now_us, __ATOMIC_RELAXED);
   const uint8_t hidden = ((now_us - caret_epoch_us_) / kCaretHalfPeriodUs) & 1;   // (an epoch in the future cannot happen: it is only ever set to now_us_)
   if (hidden == __atomic_load_n(&caret_hidden_, __ATOMIC_RELAXED)) return;
   __atomic_store_n(&caret_hidden_, hidden, __ATOMIC_RELEASE);

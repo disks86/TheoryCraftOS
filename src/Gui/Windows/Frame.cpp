@@ -28,6 +28,8 @@ namespace gui {
 
 namespace {
 constexpr int32_t kCorner = 18;  // how far along an edge a corner grip reaches
+constexpr uint64_t kDoubleClickUs = 500000;   // the system double click time
+constexpr int32_t kDoubleClickReach = 4;      // pixels a double click may move
 }
 
 Frame* Frame::host() const { return host_; }
@@ -478,14 +480,31 @@ void Frame::on_mouse_down(const MouseArgs& args) {
   grab_y_ = o.y + args.y;
   grab_bounds_ = bounds_;
   if (part == Part::Minimize || part == Part::Maximize || part == Part::Close || is_dock_part(part) || part == Part::Tile) {
+    title_click_valid_ = false;
     if (button_enabled(part)) {
       pressed_ = part;
       pressed_inside_ = true;
     }
   } else if (part == Part::TitleBar) {
+    const uint64_t now = window() ? window()->now_us() : 0;
+    const bool again = now != 0 && title_click_valid_ && now - last_title_click_us_ <= kDoubleClickUs &&
+                       grab_x_ - last_title_click_x_ <= kDoubleClickReach && last_title_click_x_ - grab_x_ <= kDoubleClickReach &&
+                       grab_y_ - last_title_click_y_ <= kDoubleClickReach && last_title_click_y_ - grab_y_ <= kDoubleClickReach;
+    last_title_click_us_ = now;
+    last_title_click_x_ = grab_x_;
+    last_title_click_y_ = grab_y_;
+    title_click_valid_ = now != 0 && can_maximize_;
+    if (again && can_maximize_) {      // a double click on the title bar maximizes, or restores a maximized window
+      title_click_valid_ = false;
+      dragging_ = Part::None;
+      maximize();
+      invalidate();
+      return;
+    }
     if (state_ == State::Normal) dragging_ = Part::TitleBar;
-  } else if (part != Part::Client && part != Part::None) {
-    dragging_ = part;
+  } else {
+    title_click_valid_ = false;
+    if (part != Part::Client && part != Part::None) dragging_ = part;
   }
   invalidate();
 }
@@ -503,6 +522,7 @@ void Frame::on_mouse_move(const MouseArgs& args) {
   docked_ = Dock::None;   // moving or resizing frees a docked window
   const Point o = window_origin();
   const int32_t dx = o.x + args.x - grab_x_, dy = o.y + args.y - grab_y_;
+  if (dx || dy) title_click_valid_ = false;   // a drag is not the first half of a double click
   int32_t x = grab_bounds_.x, y = grab_bounds_.y, w = static_cast<int32_t>(grab_bounds_.width), h = static_cast<int32_t>(grab_bounds_.height);
   const Rect2D area = parent() ? parent()->bounds() : Rect2D{0, 0, 1 << 20, 1 << 20};
   const int32_t area_w = static_cast<int32_t>(area.width), area_h = static_cast<int32_t>(area.height);

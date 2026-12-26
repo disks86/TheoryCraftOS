@@ -104,6 +104,8 @@ class Window final : public Control {
   // The clock of the window, in microseconds of uptime (any origin): makes carets blink. Call often, from any thread (Desktop::pump does). When a
   // control that shows a caret has the focus (or is the popup) and the caret's phase changed since the last call, the window is marked dirty.
   void tick(uint64_t now_us);
+  // The last time given to tick(), in microseconds of uptime (0 before the first tick). Safe from any thread.
+  uint64_t now_us() const { return __atomic_load_n(&now_us_, __ATOMIC_RELAXED); }
   // Is the caret in the shown half of its blink period? It stays shown for a moment after every key press and click, so it never blinks away
   // while you type. Without ticks it is always shown.
   bool caret_visible() const { return __atomic_load_n(&caret_hidden_, __ATOMIC_ACQUIRE) == 0; }

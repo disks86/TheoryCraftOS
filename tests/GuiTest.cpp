@@ -883,6 +883,26 @@ static void test_windows() {
     fa.set_minimize_enabled(true);
     fa.set_maximize_enabled(true);
     fa.set_close_enabled(true);
+    // A double click on the title bar maximizes the window, and another restores it.
+    fa.set_bounds({10, 10, 300, 200});
+    const Rect2D pre_double = fa.bounds();
+    w.tick(1000000);
+    const Point tb = at_part(fa, Frame::Part::TitleBar);
+    click(w, tb.x, tb.y);
+    click(w, tb.x, tb.y);
+    CHECK(fa.state() == Frame::State::Maximized && fa.bounds().width == 800 && fa.bounds().height == 600);
+    w.tick(1050000);
+    const Point tb_max = {fa.window_origin().x + 20, fa.window_origin().y + Frame::kBorder + 4};
+    click(w, tb_max.x, tb_max.y);
+    click(w, tb_max.x, tb_max.y);
+    CHECK(fa.state() == Frame::State::Normal && is(fa.bounds(), pre_double.x, pre_double.y, pre_double.width, pre_double.height));
+    // Two clicks too far apart are two single clicks: the window stays normal.
+    w.tick(2000000);
+    click(w, tb.x, tb.y);
+    w.tick(2600000);
+    click(w, tb.x, tb.y);
+    CHECK(fa.state() == Frame::State::Normal);
+    w.tick(4000000);   // (the tests below press the title bar again, as single clicks)
     // Disabled-button glyphs are drawn in the shadow color.
     fa.set_maximize_enabled(false);
     w.render();
