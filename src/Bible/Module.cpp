@@ -17,12 +17,15 @@
  */
 
 #include "Bible/Module.hpp"
+#include "Bible/Sword.hpp"
 #include "FileSystem/Path.hpp"
 
 namespace bible {
 
 using database::DbParam;
 using database::DbStatus;
+
+Module::~Module() = default;
 
 namespace {
 
@@ -103,12 +106,13 @@ const char* module_status_text(ModuleStatus status) {
     case ModuleStatus::Compressed: return "Files that end in .refx are packed in a way only e-Sword can unpack. The same book as a .topx or .refi file can be added.";
     case ModuleStatus::OldFormat: return "This module is from before e-Sword 9 (a Microsoft Access file). Convert it with e-Sword's module converter, then add the new file.";
     case ModuleStatus::Damaged: return "The file could not be read as a module. It is damaged, incomplete, or locked by its publisher.";
+    case ModuleStatus::Unsupported: return "This SWORD module uses a format that is not read yet. Only Bibles with RawText or zText, ZIP compression, KJV order and OSIS text can be read.";
     case ModuleStatus::OutOfMemory: return "There is not enough memory to open the module.";
   }
   return "";
 }
 
-bool is_module_name(StringView name) { return find_ending(name) != nullptr; }
+bool is_module_name(StringView name) { return ending_of(name).equals_ignore_case("zip") || find_ending(name) != nullptr; }
 
 const String* Module::Table::column(StringView names) const {
   StringView name;
@@ -288,6 +292,7 @@ ModuleStatus Module::identify(StringView leaf) {
 
 ModuleStatus Module::open(StringView path) {
   connection_.close();
+  sword_.reset();
   kind_ = ModuleKind::None;
   details_ = ModuleDetails(allocator_);
   tables_.clear();
@@ -305,6 +310,22 @@ ModuleStatus Module::open(StringView path) {
     if (file->read(0, ByteView(head), &got) != filesystem::Status::Ok) [[unlikely]] return ModuleStatus::NotFound;
     const StringView start(ConstByteView(head).first(got));
     if (start.size() >= 19 && (start.substr(4, 15).equals("Standard Jet DB") || start.substr(4, 15).equals("Standard ACE DB"))) return ModuleStatus::OldFormat;
+    // A SWORD module of CrossWire is a .zip archive.
+    if (start.size() >= 4 && start[0] == 'P' && start[1] == 'K' && (start[2] == 3 || start[2] == 5)) {
+      UniquePointer<SwordModule> module = UniquePointer<SwordModule>::make(allocator_, allocator_, files_);
+      if (!module) [[unlikely]] return ModuleStatus::OutOfMemory;
+      const ModuleStatus status = module->open(path);
+      if (status != ModuleStatus::Ok) return status;
+      const ModuleDetails& from = module->details();
+      if (!details_.title.assign(from.title.view()) || !details_.abbreviation.assign(from.abbreviation.view()) || !details_.information.assign(from.information.view())) [[unlikely]]
+        return ModuleStatus::OutOfMemory;
+      details_.right_to_left = from.right_to_left;
+      details_.strongs = from.strongs;
+      kind_ = ModuleKind::Bible;
+      markup_ = MarkupKind::Osis;
+      sword_ = static_cast<UniquePointer<SwordModule>&&>(module);
+      return ModuleStatus::Ok;
+    }
     if (!start.starts_with("SQLite format 3")) return ending_of(leaf).equals_ignore_case("refx") ? ModuleStatus::Compressed : ModuleStatus::Damaged;
   }
   if (connection_.open(path, false) != DbStatus::Ok) [[unlikely]] return failure();
@@ -319,6 +340,11 @@ ModuleStatus Module::open(StringView path) {
 
 bool Module::load_contents() {
   if (kind_ != ModuleKind::Bible || chapters_.count() != 0) return true;
+  if (sword_) {   // (the KJV division: the only versification a SWORD module is read with)
+    if (!chapters_.resize(kBookCount)) [[unlikely]] return false;
+    for (uint32_t b = 1; b <= kCanonicalBooks; ++b) chapters_[b - 1] = static_cast<uint16_t>(book_info(b)->chapters);
+    return true;
+  }
   const Table* t = table("Bible");
   String sql(allocator_);
   const StringView names[3] = {t->column("Book")->view(), t->column("Chapter")->view(), t->name.view()};
@@ -335,6 +361,7 @@ bool Module::load_contents() {
 bool Module::chapter(uint32_t book, uint32_t chapter, List<VerseText>* out) {
   out->clear();
   if (kind_ != ModuleKind::Bible) return true;
+  if (sword_) return sword_->chapter(book, chapter, out);
   const DbParam parameters[2] = {DbParam::from_int(book), DbParam::from_int(chapter)};
   Rows rows;
   if (!run(verses_sql_.view(), ArrayView<const DbParam>(parameters), &rows)) [[unlikely]] return false;

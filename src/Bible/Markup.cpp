@@ -980,10 +980,282 @@ class HtmlReader {
   bool numbers_ = false;
 };
 
+// --------------------------------------------------------------------------------------------------------------------------- OSIS
+
+// The markup of SWORD modules (OSIS): a verse's words, with its Strong's numbers (the lemma of <w>), morphology codes, the words of Jesus
+// (<q who="Jesus">), words added by the translators (<transChange>), notes (<note>) and paragraphs. Other elements are passed over as
+// their text, as SWORD's own filters do.
+class OsisReader {
+ public:
+  OsisReader(allocators::IAllocator& allocator, StringView text, IMarkupSink& sink)
+      : text_(text), out_(allocator, sink), stack_(allocator), decoded_(allocator) {}
+
+  bool run() {
+    while (at_ < text_.size()) {
+      if (text_[at_] == '<' && tag_starts()) {
+        if (!markup()) [[unlikely]] return false;
+      } else if (!characters()) [[unlikely]] {
+        return false;
+      }
+    }
+    while (stack_.count() != 0)
+      if (!pop()) [[unlikely]] return false;
+    return out_.flush();
+  }
+
+ private:
+  enum class Kind : uint8_t { Other, Word, Note, Red };
+  struct Element {
+    StringView name;
+    Kind kind = Kind::Other;
+    MarkStyle style;
+    BlockStyle block;
+    StringView lemma, morph;
+    bool blocks = false;
+  };
+  static constexpr uint32_t kMaxDepth = 512;
+
+  bool tag_starts() const {
+    if (at_ + 1 >= text_.size()) return false;
+    const char next = text_[at_ + 1];
+    return is_letter(next) || next == '/' || next == '!' || next == '?';
+  }
+
+  static bool contains_word(StringView text, StringView word) {
+    if (word.empty()) return true;
+    if (text.size() < word.size()) return false;
+    const auto same_char = [](char a, char b) {
+      const auto lower = [](char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c); };
+      return lower(a) == lower(b);
+    };
+    for (uint64_t i = 0; i + word.size() <= text.size(); ++i) {
+      bool same = true;
+      for (uint64_t k = 0; k < word.size() && same; ++k) same = same_char(text[i + k], word[k]);
+      if (same) return true;
+    }
+    return false;
+  }
+
+  bool characters() {
+    const uint64_t start = at_;
+    ++at_;
+    while (at_ < text_.size() && text_[at_] != '<') ++at_;
+    const StringView part = text_.substr(start, at_ - start);
+    for (uint64_t i = 0; i < part.size();) {
+      const char c = part[i];
+      if (is_space(c)) {
+        space_ = true;
+        ++i;
+        continue;
+      }
+      if (c == '&') {
+        decoded_.clear();
+        const uint64_t used = dom::decode_reference(part, i, false, &decoded_);
+        if (used == 0) {
+          if (!add_code_point('&')) [[unlikely]] return false;
+          ++i;
+          continue;
+        }
+        i += used;
+        for (uint64_t k = 0; k < decoded_.size();)
+          if (!add_code_point(dom::next_code_point(decoded_.view(), &k))) [[unlikely]] return false;
+        continue;
+      }
+      if (!add_code_point(dom::next_code_point(part, &i))) [[unlikely]] return false;
+    }
+    return true;
+  }
+
+  bool add_code_point(uint32_t cp) {
+    if (!put_space()) [[unlikely]] return false;
+    has_text_ = true;
+    return out_.add_code_point(cp, style_);
+  }
+  bool put_space() {
+    const bool wanted = space_ && has_text_;
+    space_ = false;
+    return !wanted || out_.add(" ", style_);
+  }
+
+  bool markup() {
+    if (text_.substr(at_).starts_with("<!--")) {
+      const uint64_t end = text_.find(StringView("-->"), at_ + 4);
+      at_ = end == StringView::npos ? text_.size() : end + 3;
+      return true;
+    }
+    if (text_.substr(at_).starts_with("<![CDATA[")) {
+      const uint64_t start = at_ + 9;
+      const uint64_t end = text_.find(StringView("]]>"), start);
+      const uint64_t stop = end == StringView::npos ? text_.size() : end;
+      const StringView part = text_.substr(start, stop - start);
+      for (uint64_t i = 0; i < part.size();)
+        if (!add_code_point(dom::next_code_point(part, &i))) [[unlikely]] return false;
+      at_ = end == StringView::npos ? text_.size() : end + 3;
+      return true;
+    }
+    uint64_t end = at_ + 1;
+    char quote = 0;
+    while (end < text_.size() && (quote != 0 || text_[end] != '>')) {
+      const char c = text_[end];
+      if (quote != 0) quote = c == quote ? 0 : quote;
+      else if ((c == '"' || c == '\'') && text_[end - 1] == '=') quote = c;
+      ++end;
+    }
+    const StringView inside = text_.substr(at_ + 1, end - at_ - 1);
+    at_ = end < text_.size() ? end + 1 : end;
+    if (inside.starts_with('?') || inside.starts_with('!')) return true;   // (declarations and DOCTYPE)
+    const bool closing = inside.starts_with('/');
+    const StringView tag = closing ? inside.without_prefix(1) : inside;
+    uint64_t length = 0;
+    while (length < tag.size() && (is_letter(tag[length]) || is_digit(tag[length]) || tag[length] == ':' || tag[length] == '-' || tag[length] == '_')) ++length;
+    StringView name = tag.first(length);
+    const uint64_t colon = name.rfind(':');
+    if (colon != StringView::npos) name = name.substr(colon + 1);
+    uint64_t last = inside.size();
+    while (last > 0 && is_space(inside[last - 1])) --last;
+    const bool empty = last > 0 && inside[last - 1] == '/';
+    if (closing) return close(name);
+    if (name.equals_ignore_case("milestone")) {
+      if (attribute(inside, "type").equals_ignore_case("x-p")) {
+        space_ = false;
+        has_text_ = false;
+        return out_.paragraph(block_, false);
+      }
+      return true;
+    }
+    if (name.equals_ignore_case("chapter") || name.equals_ignore_case("verse") || name.equals_ignore_case("div") || name.equals_ignore_case("q")) {
+      const StringView s_id = attribute(inside, "sID"), e_id = attribute(inside, "eID");
+      if (!s_id.empty() || !e_id.empty()) {   // (a milestone, not a container)
+        if (name.equals_ignore_case("q") && contains_word(attribute(inside, "who"), StringView("Jesus"))) style_.red = !s_id.empty();
+        return true;
+      }
+      if (empty) return true;
+    }
+    if (name.equals_ignore_case("l") || name.equals_ignore_case("lb")) {
+      space_ = false;
+      has_text_ = false;
+      return out_.line_break();
+    }
+    if (empty) return true;
+    return open(name, inside);
+  }
+
+  bool open(StringView name, StringView inside) {
+    Element element;
+    element.name = name;
+    element.style = style_;
+    element.block = block_;
+    MarkStyle next = style_;
+    BlockStyle block = block_;
+    if (name.equals_ignore_case("p") || name.equals_ignore_case("div")) {
+      element.blocks = true;
+    } else if (name.equals_ignore_case("title")) {
+      next.heading = 3;
+      next.bold = true;
+      element.blocks = true;
+    } else if (name.equals_ignore_case("hi")) {
+      StringView type = attribute(inside, "type");
+      if (type.empty()) type = attribute(inside, "rend");
+      if (type.equals_ignore_case("bold") || type.equals_ignore_case("b")) next.bold = true;
+      else if (type.equals_ignore_case("underline")) next.underline = true;
+      else if (type.equals_ignore_case("sup") || type.equals_ignore_case("superscript")) next.superscript = true;
+      else next.italic = true;
+    } else if (name.equals_ignore_case("b") || name.equals_ignore_case("strong")) {
+      next.bold = true;
+    } else if (name.equals_ignore_case("i") || name.equals_ignore_case("em") || name.equals_ignore_case("transChange") || name.equals_ignore_case("foreign")) {
+      next.italic = true;
+    } else if (name.equals_ignore_case("u")) {
+      next.underline = true;
+    } else if (name.equals_ignore_case("sup")) {
+      next.superscript = true;
+    } else if (name.equals_ignore_case("sub")) {
+      next.superscript = false;
+    } else if (name.equals_ignore_case("q")) {
+      if (contains_word(attribute(inside, "who"), StringView("Jesus"))) next.red = true;
+      element.kind = Kind::Red;
+    } else if (name.equals_ignore_case("note")) {
+      next.superscript = true;
+      element.kind = Kind::Note;
+    } else if (name.equals_ignore_case("w")) {
+      element.kind = Kind::Word;
+      element.lemma = attribute(inside, "lemma");
+      element.morph = attribute(inside, "morph");
+    }
+    if (stack_.count() >= kMaxDepth) return true;
+    if (element.blocks) {
+      space_ = false;
+      has_text_ = false;
+      if (!out_.paragraph(block, false)) [[unlikely]] return false;
+      block_ = block;
+    }
+    if (!stack_.push_back(element)) [[unlikely]] return false;
+    style_ = next;
+    return true;
+  }
+
+  bool close(StringView name) {
+    uint64_t found = stack_.count();
+    while (found > 0 && !stack_[found - 1].name.equals_ignore_case(name)) --found;
+    if (found == 0) return true;
+    while (stack_.count() >= found)
+      if (!pop()) [[unlikely]] return false;
+    return true;
+  }
+
+  bool pop() {
+    const Element element = stack_[stack_.count() - 1];
+    (void)stack_.remove_at(stack_.count() - 1);
+    style_ = element.style;
+    block_ = element.block;
+    if (element.kind == Kind::Word && !emit_links(element)) [[unlikely]] return false;
+    if (element.blocks) {
+      space_ = false;
+      has_text_ = false;
+      return out_.paragraph(block_, false);
+    }
+    return true;
+  }
+
+  // The Strong's numbers and morphology codes of a word, in superscript after it: "<w lemma="strong:G2316" morph="robinson:N-NSM">God</w>".
+  bool emit_links(const Element& element) {
+    MarkStyle style = style_;
+    style.superscript = true;
+    bool wrote = false;
+    const auto emit = [&](StringView value, LinkKind kind) {
+      if (value.empty()) return true;
+      if (wrote && !out_.add(" ", style)) [[unlikely]] return false;
+      wrote = true;
+      Reference reference;
+      return out_.link(value, kind, value, reference, style);
+    };
+    StringView token, lemma = element.lemma, morph = element.morph;
+    while (lemma.next_token(' ', &token)) {
+      if (token.size() > 7 && token.first(7).equals_ignore_case("strong:"))
+        if (!emit(token.substr(7), LinkKind::Strong)) [[unlikely]] return false;
+    }
+    while (morph.next_token(' ', &token)) {
+      const uint64_t colon = token.find(':');
+      if (!emit(colon == StringView::npos ? token : token.substr(colon + 1), LinkKind::Morphology)) [[unlikely]] return false;
+    }
+    return true;
+  }
+
+  StringView text_;
+  uint64_t at_ = 0;
+  Gatherer out_;
+  List<Element> stack_;
+  MarkStyle style_;
+  BlockStyle block_;
+  String decoded_;
+  bool space_ = false;
+  bool has_text_ = false;
+};
+
 }  // namespace
 
 bool read_markup(allocators::IAllocator& allocator, StringView markup, MarkupKind kind, IMarkupSink& sink) {
   if (kind == MarkupKind::Html) return HtmlReader(allocator, markup, sink).run();
+  if (kind == MarkupKind::Osis) return OsisReader(allocator, markup, sink).run();
   return RtfReader(allocator, markup, sink).run();
 }
 

@@ -46,6 +46,7 @@ enum class ModuleStatus : uint8_t {
   Compressed,     // a .refx file: packed in a way only e-Sword knows
   OldFormat,      // a Microsoft Access file, as e-Sword used before version 9
   Damaged,        // not a database, or one that does not read
+  Unsupported,    // a SWORD module whose driver, compression, versification or markup this program does not read yet
   OutOfMemory,
 };
 // A sentence for the user.
@@ -76,6 +77,8 @@ struct Comment {
   String text;
 };
 
+class SwordModule;
+
 class Module {
  public:
   static constexpr uint32_t kMaxTopics = 500;             // the most topics() gives at once
@@ -86,6 +89,7 @@ class Module {
         verses_sql_(allocator), notes_sql_(allocator), content_(allocator) {}
   Module(const Module&) = delete;
   Module& operator=(const Module&) = delete;
+  ~Module();
 
   [[nodiscard]] ModuleStatus open(StringView path);
 
@@ -159,6 +163,7 @@ class Module {
   List<UniquePointer<Table>> tables_;
   List<uint16_t> chapters_;      // per book, of a Bible
   String verses_sql_, notes_sql_;
+  UniquePointer<SwordModule> sword_;   // a SWORD module of CrossWire, in a .zip file
 
   // The table of a dictionary, a topic file or a devotional, and its columns.
   struct Content {

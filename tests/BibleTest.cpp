@@ -32,6 +32,8 @@
 #include "FileSystem/Ram/RamFileSystem.hpp"
 #include "FileSystem/SystemLayout.hpp"
 #include "BibleTestModules.hpp"
+#include "Media/Zip.hpp"
+#include "Media/Zlib.hpp"
 
 using namespace bible;
 using database::DbStatus;
@@ -215,6 +217,34 @@ void test_html(TestAllocator& a) {
   (void)read(a, deep + "x", MarkupKind::Html);
 }
 
+#define OSIS(markup, wanted) expect(a, __LINE__, MarkupKind::Osis, markup, wanted)
+
+void test_osis(TestAllocator& a) {
+  OSIS("In the  beginning\n God", "In the beginning God");
+  OSIS("<w lemma=\"strong:G2316\">God</w> so <w lemma=\"strong:H0430 strong:H0853\" morph=\"strongMorph:TH8804\">created</w>",
+       "God[S:G2316=G2316] so created[S:H0430=H0430]{^: }[S:H0853=H0853]{^: }[M:TH8804=TH8804]");
+  OSIS("<w lemma=\"strong:G3588 lemma.TR:x\" morph=\"robinson:T-NSM robinson:N-NSM\">the</w>", "the[S:G3588=G3588]{^: }[M:T-NSM=T-NSM]{^: }[M:N-NSM=N-NSM]");
+  OSIS("<q who=\"Jesus\">I am</q> the way<transChange type=\"added\">was</transChange>", "{r:I am} the way{i:was}");
+  OSIS("a<note type=\"study\"><catchWord>the light</catchWord>: Heb. <rdg type=\"x-literal\">other</rdg></note>", "a{^:the light: Heb. other}");
+  OSIS("<chapter chapterTitle=\"CHAPTER 1.\" osisID=\"Gen.1\" sID=\"gen30\"/> <title type=\"chapter\">CHAPTER 1.</title> <w lemma=\"strong:H07225\">In the beginning</w>",
+       "(){bh3:CHAPTER 1.}()In the beginning[S:H07225=H07225]");
+  OSIS("<p>one</p><p>two</p>", "()one()()two()");
+  OSIS("<div sID=\"x\"/>text<div eID=\"x\"/>", "text");
+  OSIS("<milestone marker=\"\xB6\" type=\"x-p\"/>next", "()next");
+  OSIS("<l/>next", "/next");
+  OSIS("&amp; &#8212; &eacute; < 3", "& \xE2\x80\x94 \xC3\xA9 < 3");
+  OSIS("<unknown a='>'>x</unknown></b></i>", "x");
+  OSIS("<q who=\"Jesus\">one<q who=\"other\">two</q>three</q>", "{r:onetwothree}");
+  OSIS("<w lemma=\"strong:G1\">unclosed", "unclosed[S:G1=G1]");
+  OSIS("<![CDATA[<b>raw</b>]]>next", "<b>raw</b>next");
+  for (const char* odd : {"<", "</", "<w", "<!--", "<!", "<![CDATA[", "<w lemma=\"strong:\">x</w>", "<w lemma=\"strong:G1\"", "<q who=\"Jesus\">", "<note>", "<title>", "<p>", "&",
+                            "&#x110000;", "<milestone type=\"x-p\"/>next", "<l/>", "<hi type=\"bold\">x</hi>", "</w></p></q>"})
+    (void)read(a, odd, MarkupKind::Osis);
+  std::string deep;
+  for (int i = 0; i < 2000; ++i) deep += "<note><hi type='bold'>";
+  (void)read(a, deep + "x", MarkupKind::Osis);
+}
+
 void test_sinks(TestAllocator& a) {
   const char* verse = "\\cf10\\b A heading\\cf0\\b0\\line For God{\\super G2316} so {\\i loved}, Gen_1:1";
   {
@@ -312,6 +342,207 @@ struct World {
 };
 
 using bible_test::make_modules;
+
+// --- SWORD modules of CrossWire, made here as CrossWire publishes them: a .zip with mods.d/<name>.conf and modules/...
+
+std::string u32le(uint32_t v) {
+  std::string s(4, '\0');
+  for (int i = 0; i < 4; ++i) s[static_cast<size_t>(i)] = static_cast<char>(v >> (8 * i));
+  return s;
+}
+std::string u16le(uint16_t v) {
+  std::string s(2, '\0');
+  s[0] = static_cast<char>(v);
+  s[1] = static_cast<char>(v >> 8);
+  return s;
+}
+std::string zlib_block(TestAllocator& a, const std::string& data) {
+  ByteBuffer out(a);
+  if (!media::deflate(ConstByteView(reinterpret_cast<const uint8_t*>(data.data()), data.size()), &out, 6, a)) return "";
+  return std::string(reinterpret_cast<const char*>(out.view().data()), out.size());
+}
+std::string make_zip(TestAllocator& a, const std::vector<std::pair<std::string, std::string>>& members) {
+  ByteBuffer out(a);
+  media::ZipWriter zip(a, &out);
+  for (const auto& m : members)
+    if (!zip.add(sv(m.first), ConstByteView(reinterpret_cast<const uint8_t*>(m.second.data()), m.second.size()))) return "";
+  return zip.finish() ? std::string(reinterpret_cast<const char*>(out.view().data()), out.size()) : "";
+}
+const char* const kSwordGen1 = "<w lemma=\"strong:H07225\">In the beginning</w> <w lemma=\"strong:H0430\">God</w> <w lemma=\"strong:H01254\" morph=\"strongMorph:TH8804\">created</w> the heaven and the earth.";
+const char* const kSwordGen2 = "<w lemma=\"strong:H0776\">And the earth</w> <transChange type=\"added\">was</transChange> without form.";
+const char* const kSwordJohn = "<q who=\"Jesus\"><w lemma=\"strong:G2316\">For God</w> so loved the world</q><note type=\"study\">A note</note>";
+const char* const kSwordGen1Text = "In the beginning[S:H07225=H07225] God[S:H0430=H0430] created[S:H01254=H01254]{^: }[M:TH8804=TH8804] the heaven and the earth.";
+const char* const kSwordGen2Text = "And the earth[S:H0776=H0776]{i: was} without form.";
+const char* const kSwordJohnText = "{r:For God}[S:G2316=G2316]{r: so loved the world}{^:A note}";
+
+std::vector<std::string> sword_slots(std::vector<std::pair<uint32_t, std::string>> slots, uint32_t last) {
+  std::vector<std::string> out(last + 1);
+  for (auto& slot : slots) out[slot.first] = slot.second;
+  return out;
+}
+std::pair<std::string, std::string> raw_testament(const std::vector<std::string>& texts, bool wide) {
+  std::string index, data;
+  for (const std::string& text : texts) {
+    if (text.empty()) {
+      index += wide ? u32le(0) + u32le(0) : u32le(0) + u16le(0);
+      continue;
+    }
+    const uint32_t offset = static_cast<uint32_t>(data.size());
+    data += text;
+    data.push_back('\n');
+    index += u32le(offset);
+    index += wide ? u32le(static_cast<uint32_t>(text.size())) : u16le(static_cast<uint16_t>(text.size()));
+  }
+  return {index, data};
+}
+struct ZFiles {
+  std::string zs, zv, zz;
+};
+ZFiles ztext_testament(TestAllocator& a, const std::vector<std::string>& texts, bool wide) {
+  std::string block;
+  std::vector<std::pair<uint32_t, uint32_t>> places(texts.size(), {0, 0});
+  bool any = false;
+  for (size_t i = 0; i < texts.size(); ++i) {
+    if (texts[i].empty()) continue;
+    places[i] = {static_cast<uint32_t>(block.size()), static_cast<uint32_t>(texts[i].size())};
+    block += texts[i];
+    any = true;
+  }
+  ZFiles f;
+  if (any) {
+    f.zz = zlib_block(a, block);
+    f.zs = u32le(0) + u32le(static_cast<uint32_t>(f.zz.size())) + u32le(static_cast<uint32_t>(block.size()));
+  }
+  for (size_t i = 0; i < texts.size(); ++i) {
+    if (texts[i].empty()) {
+      f.zv += wide ? u32le(0) + u32le(0) + u32le(0) : u32le(0) + u32le(0) + u16le(0);
+      continue;
+    }
+    f.zv += u32le(0) + u32le(places[i].first);
+    f.zv += wide ? u32le(places[i].second) : u16le(static_cast<uint16_t>(places[i].second));
+  }
+  return f;
+}
+std::string make_raw_sword_zip(TestAllocator& a, bool wide = false, bool latin1 = false) {
+  std::vector<std::string> old_texts = sword_slots({{4, kSwordGen1}, {5, kSwordGen2}}, 5);
+  if (latin1) {
+    std::string text = "caf";
+    text.push_back(static_cast<char>(0xE9));
+    old_texts = sword_slots({{4, text}}, 5);
+  }
+  const auto old_files = raw_testament(old_texts, wide);
+  const auto new_files = raw_testament(sword_slots({{3068, kSwordJohn}}, 3068), wide);
+  const std::string conf = std::string("[RawTest]\nDescription=Raw SWORD Bible\nAbbreviation=RSB\nDataPath=./modules/texts/rawtext/rawtest/\nModDrv=") + (wide ? "RawText4" : "RawText") +
+                           (latin1 ? "\nEncoding=Latin-1\n" : "\nSourceType=OSIS\nEncoding=UTF-8\n") +
+                           "Versification=KJV\nFeature=StrongsNumbers\nAbout=First line.\\parSecond line.\n";
+  return make_zip(a, {{"mods.d/rawtest.conf", conf},
+                      {"modules/texts/rawtext/rawtest/ot.vss", old_files.first},
+                      {"modules/texts/rawtext/rawtest/ot", old_files.second},
+                      {"modules/texts/rawtext/rawtest/nt.vss", new_files.first},
+                      {"modules/texts/rawtext/rawtest/nt", new_files.second}});
+}
+std::string make_ztext_sword_zip(TestAllocator& a) {
+  const ZFiles old_files = ztext_testament(a, sword_slots({{4, kSwordGen1}, {5, kSwordGen2}}, 5), false);
+  const ZFiles new_files = ztext_testament(a, sword_slots({{3068, kSwordJohn}}, 3068), false);
+  const std::string conf = "[ZipTest]\nDescription=ZIP SWORD Bible\nAbbreviation=ZSB\nDataPath=./modules/texts/ztext/ziptest/\nModDrv=zText\nSourceType=OSIS\nEncoding=UTF-8\n"
+                           "CompressType=ZIP\nBlockType=BOOK\nVersification=KJV\nFeature=StrongsNumbers\nAbout=Zipped.\n";
+  return make_zip(a, {{"mods.d/ziptest.conf", conf},
+                      {"modules/texts/ztext/ziptest/ot.bzs", old_files.zs},
+                      {"modules/texts/ztext/ziptest/ot.bzv", old_files.zv},
+                      {"modules/texts/ztext/ziptest/ot.bzz", old_files.zz},
+                      {"modules/texts/ztext/ziptest/nt.bzs", new_files.zs},
+                      {"modules/texts/ztext/ziptest/nt.bzv", new_files.zv},
+                      {"modules/texts/ztext/ziptest/nt.bzz", new_files.zz}});
+}
+
+void test_sword(TestAllocator& a) {
+  World w(a);
+  const std::string raw_zip = make_raw_sword_zip(a), zip_zip = make_ztext_sword_zip(a);
+  CHECK(!raw_zip.empty() && !zip_zip.empty());
+  w.put("/m/RawSword.zip", raw_zip);
+  w.put("/m/ZipSword.zip", zip_zip);
+  const auto check_bible = [&](const char* name, const char* title, bool strongs) {
+    Module m(a, w.registry, w.files);
+    CHECK(m.open(sv(std::string("/m/") + name)) == ModuleStatus::Ok && m.kind() == ModuleKind::Bible && m.markup() == MarkupKind::Osis);
+    CHECK(m.details().title.view().equals(title) && m.details().strongs == strongs && !m.details().right_to_left);
+    CHECK(m.load_contents() && m.chapter_count(1) == 50 && m.chapter_count(43) == 21 && m.chapter_count(66) == 22 && m.chapter_count(67) == 0 && m.chapter_count(0) == 0);
+    List<VerseText> verses(a);
+    CHECK(m.chapter(1, 1, &verses) && verses.count() == 2 && verses[0].verse == 1 && verses[1].verse == 2);
+    if (verses.count() == 2) {
+      Recorder r;
+      CHECK(read_markup(a, verses[0].text.view(), m.markup(), r) && r.out == kSwordGen1Text);
+      r.out.clear();
+      CHECK(read_markup(a, verses[1].text.view(), m.markup(), r) && r.out == kSwordGen2Text);
+    }
+    CHECK(m.chapter(43, 3, &verses) && verses.count() == 1 && verses[0].verse == 16);
+    if (verses.count() == 1) {
+      Recorder r;
+      CHECK(read_markup(a, verses[0].text.view(), m.markup(), r) && r.out == kSwordJohnText);
+    }
+    CHECK(m.chapter(1, 2, &verses) && verses.count() == 0 && m.chapter(2, 1, &verses) && verses.count() == 0 && m.chapter(99, 1, &verses) && verses.count() == 0);
+    String out(a);
+    bool found = true;
+    List<Comment> comments(a);
+    List<String> topics(a);
+    CHECK(m.note(1, 1, "N1", &out) && out.empty() && m.entry("x", &out, &found) && !found && m.comments(Reference::to(1, 1, 1), &comments) && comments.count() == 0 && m.topics("", &topics) && topics.count() == 0);
+    // A search reads the verses through the module.
+    SearchQuery q(a);
+    List<SearchHit> hits(a);
+    CHECK(q.set("created", SearchMode::AllWords, true) && search_bible(a, m, q, 1, 66, 100, nullptr, &hits) == SearchStatus::Ok && hits.count() == 1 && hits[0].reference == Reference::to(1, 1, 1));
+    hits.clear();
+    CHECK(q.set("loved", SearchMode::AllWords, true) && search_bible(a, m, q, 1, 66, 100, nullptr, &hits) == SearchStatus::Ok && hits.count() == 1 && hits[0].reference == Reference::to(43, 3, 16));
+  };
+  check_bible("RawSword.zip", "Raw SWORD Bible", true);
+  {
+    Module m(a, w.registry, w.files);
+    CHECK(m.open("/m/RawSword.zip") == ModuleStatus::Ok && m.details().abbreviation.view().equals("RSB") && m.details().information.view().equals("First line. Second line."));
+  }
+  check_bible("ZipSword.zip", "ZIP SWORD Bible", true);
+  {
+    Module m(a, w.registry, w.files);
+    CHECK(m.open("/m/ZipSword.zip") == ModuleStatus::Ok && m.details().abbreviation.view().equals("ZSB") && m.details().information.view().equals("Zipped."));
+  }
+  // RawText4, with a text in Latin-1.
+  w.put("/m/WideSword.zip", make_raw_sword_zip(a, true, true));
+  {
+    Module m(a, w.registry, w.files);
+    List<VerseText> verses(a);
+    CHECK(m.open("/m/WideSword.zip") == ModuleStatus::Ok && m.details().title.view().equals("Raw SWORD Bible"));
+    CHECK(m.chapter(1, 1, &verses) && verses.count() == 1 && verses[0].text.view().equals("caf\xC3\xA9"));
+    CHECK(m.chapter(43, 3, &verses) && verses.count() == 1 && verses[0].verse == 16);
+  }
+  // --- What is refused, and why
+  const auto conf_zip = [&](const std::string& conf) { return make_zip(a, {{"mods.d/x.conf", conf}}); };
+  w.put("/m/SwordLocked.zip", conf_zip("[X]\nModDrv=RawText\nDataPath=./modules/x/\nCipherKey=secret\n"));
+  CHECK(w.status_of("SwordLocked.zip") == ModuleStatus::Locked);
+  w.put("/m/SwordLzss.zip", conf_zip("[X]\nModDrv=zText\nCompressType=LZSS\nDataPath=./modules/x/\n"));
+  w.put("/m/SwordVulgate.zip", conf_zip("[X]\nModDrv=RawText\nVersification=Vulgate\nDataPath=./modules/x/\n"));
+  w.put("/m/SwordThml.zip", conf_zip("[X]\nModDrv=RawText\nSourceType=ThML\nDataPath=./modules/x/\n"));
+  w.put("/m/SwordCom.zip", conf_zip("[X]\nModDrv=RawCom\nDataPath=./modules/x/\n"));
+  w.put("/m/SwordBlock.zip", conf_zip("[X]\nModDrv=zText\nCompressType=ZIP\nBlockType=Milestone\nDataPath=./modules/x/\n"));
+  for (const char* name : {"SwordLzss.zip", "SwordVulgate.zip", "SwordThml.zip", "SwordCom.zip", "SwordBlock.zip"}) CHECK(w.status_of(name) == ModuleStatus::Unsupported);
+  w.put("/m/SwordNoConf.zip", make_zip(a, {{"readme.txt", "no module here"}}));
+  CHECK(w.status_of("SwordNoConf.zip") == ModuleStatus::NotAModule);
+  w.put("/m/SwordNoFiles.zip", conf_zip("[X]\nModDrv=RawText\nDataPath=./modules/x/\n"));
+  CHECK(w.status_of("SwordNoFiles.zip") == ModuleStatus::Damaged);
+  CHECK(w.status_of("SwordAbsent.zip") == ModuleStatus::NotFound);
+  // One that is not a module at all, with a name that says nothing.
+  w.put("/m/Random.zip", "PK\x03\x04 but not a zip archive");
+  CHECK(w.status_of("Random.zip") == ModuleStatus::Damaged);
+  CHECK(is_module_name("KJV.zip") && is_module_name("a.ZIP") && is_module_name("x/y.zip"));
+  // --- In the library, as any other module
+  Library library(a, w.registry, w.files);
+  ModuleStatus why = ModuleStatus::Ok;
+  CHECK(library.import("/m/RawSword.zip", nullptr, &why) == ImportStatus::Ok && library.finish_import("RawSword.zip"));
+  CHECK(library.refresh() && library.count() == 1 && library.entry(0).file.view().equals("RawSword.zip") && library.entry(0).kind == ModuleKind::Bible &&
+        library.entry(0).title.view().equals("Raw SWORD Bible"));
+  UniquePointer<Module> opened = library.open("RawSword.zip", &why);
+  List<VerseText> verses(a);
+  CHECK(opened && why == ModuleStatus::Ok && opened->chapter(2, 1, &verses) && verses.count() == 0);
+  CHECK(library.import("/m/SwordNoConf.zip", nullptr, &why) == ImportStatus::Unreadable && why == ModuleStatus::NotAModule);
+  opened.reset();
+  CHECK(library.remove("RawSword.zip") && library.refresh() && library.count() == 0);
+}
 
 void test_modules(TestAllocator& a) {
   World w(a);
@@ -427,10 +658,26 @@ void test_damage(TestAllocator& a) {
       exercise(w, sv(path));
     }
   }
+  // A SWORD module's zip, cut short and with single bits wrong.
+  {
+    const std::string whole = make_raw_sword_zip(a);
+    for (size_t cut = 0; cut < whole.size(); cut += cut < 300 ? 37 : 313) {
+      w.put("/m/brokensw.zip", whole.substr(0, cut));
+      exercise(w, "/m/brokensw.zip");
+    }
+    for (int i = 0; i < 150; ++i) {
+      std::string bad = whole;
+      const size_t at = i % 3 == 0 ? next() % 300 : next() % bad.size();
+      bad[at] = static_cast<char>(bad[at] ^ (1 << (next() % 8)));
+      w.put("/m/brokensw.zip", bad);
+      exercise(w, "/m/brokensw.zip");
+    }
+  }
   // Markup with bytes changed, dropped and doubled.
-  const std::string pieces[2] = {"{\\rtf1{\\colortbl;\\red1\\green2\\blue3;}\\cf1\\b x\\'e9\\u8212?{\\super G2316} Gen_1:1-3\\par\\pard\\qc{\\*\\pn\\pnlvlblt}i}",
-                                 "<p align=center><b>x</b> <num>G1</num><ref>Gen 1:1</ref><ul><li>a</ul><font color='#f00'>&amp;&#65;</font><not>N1</not></p>"};
-  for (int kind = 0; kind < 2; ++kind) {
+  const std::string pieces[3] = {"{\\rtf1{\\colortbl;\\red1\\green2\\blue3;}\\cf1\\b x\\'e9\\u8212?{\\super G2316} Gen_1:1-3\\par\\pard\\qc{\\*\\pn\\pnlvlblt}i}",
+                                 "<p align=center><b>x</b> <num>G1</num><ref>Gen 1:1</ref><ul><li>a</ul><font color='#f00'>&amp;&#65;</font><not>N1</not></p>",
+                                 "<q who='Jesus'><w lemma='strong:G2316' morph='robinson:N-NSM'>For God</w><note>a <rdg>x</rdg></note></q><milestone type='x-p'/><title>T</title>"};
+  for (int kind = 0; kind < 3; ++kind) {
     for (size_t cut = 0; cut <= pieces[kind].size(); ++cut) (void)read(a, pieces[kind].substr(0, cut), static_cast<MarkupKind>(kind));
     for (int i = 0; i < 6000; ++i) {
       std::string bad = pieces[kind];
@@ -567,6 +814,8 @@ void test_library(TestAllocator& a) {
 void test_out_of_memory(TestAllocator& a) {
   World w(a);
   make_modules(w);
+  w.put("/m/RawSword.zip", make_raw_sword_zip(a));
+  w.put("/m/ZipSword.zip", make_ztext_sword_zip(a));
   const auto starve = [&](const char* what, auto&& work) {
     bool finished = false;
     for (int64_t n = 0; n < 200000 && !finished; n += n < 400 ? 1 : 37) {
@@ -594,6 +843,16 @@ void test_out_of_memory(TestAllocator& a) {
     List<Comment> c(a);
     return m.open("/m/Henry.cmtx") == ModuleStatus::Ok && m.comments(Reference::to(1, 1, 1), &c) && c.count() == 4;
   });
+  starve("a SWORD Bible", [&] {
+    Module m(a, w.registry, w.files);
+    List<VerseText> verses(a);
+    return m.open("/m/RawSword.zip") == ModuleStatus::Ok && m.load_contents() && m.chapter(1, 1, &verses) && verses.count() == 2;
+  });
+  starve("a compressed SWORD Bible", [&] {
+    Module m(a, w.registry, w.files);
+    List<VerseText> verses(a);
+    return m.open("/m/ZipSword.zip") == ModuleStatus::Ok && m.load_contents() && m.chapter(43, 3, &verses) && verses.count() == 1;
+  });
   starve("markup", [&] {
     Document d(a);
     List<Link> links(a);
@@ -611,8 +870,10 @@ int main() {
   test_references(a);
   test_rtf(a);
   test_html(a);
+  test_osis(a);
   test_sinks(a);
   test_modules(a);
+  test_sword(a);
   test_search(a);
   test_library(a);
   test_damage(a);

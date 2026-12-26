@@ -665,6 +665,7 @@ add_executable(BOOTX64
   src/Bible/Markup.cpp
   src/Bible/Module.cpp
   src/Bible/Search.cpp
+  src/Bible/Sword.cpp
   src/WordProcessor/Bidi.cpp
   src/WordProcessor/DocumentLayout.cpp
   src/WordProcessor/FontMeasurer.cpp

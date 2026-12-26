@@ -33,7 +33,7 @@
 
 namespace bible {
 
-enum class MarkupKind : uint8_t { Rtf, Html };
+enum class MarkupKind : uint8_t { Rtf, Html, Osis };
 
 enum class LinkKind : uint8_t {
   Verse,        // a verse or a passage; Link::reference says which

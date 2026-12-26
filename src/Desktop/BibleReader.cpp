@@ -44,6 +44,7 @@ constexpr StringView kAddModule = "add module", kStudyNote = "study note";
 
 const FileDialog::Filter kModuleFilters[] = {
     {"e-Sword Modules", "bblx;bbli;cmtx;cmti;dctx;dcti;lexx;lexi;topx;topi;refx;refi;devx;devi;notx;noti;bbl;cmt;dct"},
+    {"SWORD Modules", "zip"},
     {"All Files", "*"},
 };
 
