@@ -84,6 +84,9 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
       usermode_page_(allocator),
       cpu_row_(allocator),
       memory_row_(allocator),
+      hardware_search_row_(allocator),
+      hardware_search_label_(allocator),
+      hardware_search_(allocator),
       cpu_title_(allocator),
       cpu_value_(allocator),
       memory_title_(allocator),
@@ -112,6 +115,7 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
       core_rows_(allocator),
       model_(allocator),
       process_model_(allocator),
+      hardware_filter_(allocator),
       previous_cores_(allocator),
       previous_threads_(allocator),
       previous_processes_(allocator) {
@@ -227,6 +231,18 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
   // The Hardware tab: the tree, and a line about the selected device under it. The Displays group has a menu of its own.
   hardware_page_.set_style(PanelStyle::Transparent);
   hardware_page_.set_padding(Insets::all(4));
+  hardware_search_row_.set_style(PanelStyle::Transparent);
+  hardware_search_row_.set_dock(DockStyle::Top);
+  hardware_search_row_.set_size(0, Painter::kControlHeight + 4);
+  hardware_search_row_.set_padding({0, 0, 0, 4});
+  hardware_search_label_.set_text("Search:");
+  hardware_search_label_.set_dock(DockStyle::Left);
+  hardware_search_label_.set_size(Painter::text_width("Search:") + 8, 0);
+  hardware_search_.set_dock(DockStyle::Fill);
+  hardware_search_.set_max_length(100);
+  hardware_search_.on_changed(Handler::immediate(&ComputerManager::on_hardware_search, this));
+  hardware_search_row_.add(&hardware_search_label_);
+  hardware_search_row_.add(&hardware_search_);
   hardware_info_.set_dock(DockStyle::Bottom);
   hardware_info_.set_size(0, 22);
   tree_.set_dock(DockStyle::Fill);
@@ -248,6 +264,7 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
   battery_settings_item_ = battery_menu_.add_item("Battery Settings", {&ComputerManager::on_battery_item, this});
   battery_menu_.add_separator();
   battery_properties_item_ = battery_menu_.add_item("Properties", {&ComputerManager::on_device_item, this});
+  hardware_page_.add(&hardware_search_row_);
   hardware_page_.add(&hardware_info_);
   hardware_page_.add(&tree_);
 
@@ -420,22 +437,30 @@ void ComputerManager::set_hardware_inventory(IHardwareInventory* inventory) {
   inventory_ = inventory;
   if (inventory_) inventory_->refresh();
   tree_.clear();
+  for (int32_t& node : group_nodes_) node = -1;
+  group_open_mask_ = group_had_mask_ = 0;
+  tree_filtered_ = false;
   rebuild_hardware();
 }
 
 int32_t ComputerManager::hardware_group_node(HardwareGroup group) const { return group_nodes_[static_cast<uint32_t>(group)]; }
 
 // Fills the tree from the inventory: the groups that have devices, in a fixed order, each with its devices. What was open and what was selected
-// stays so (the first time, every group is open).
+// stays so (the first time, every group is open). While the Search box has text only matching groups and devices are shown, with every shown
+// group open; clearing the text brings back the same open and closed groups as before the search.
 void ComputerManager::rebuild_hardware() {
   UiGuard lock(this);
-  const bool first = tree_.node_count() == 0;
-  uint32_t open_mask = 0, had_mask = 0;   // the groups that were open, and those that were there at all
-  for (uint32_t g = 0; g < kHardwareGroupCount; ++g)
-    if (group_nodes_[g] >= 0) {
-      had_mask |= 1u << g;
-      if (tree_.expanded(group_nodes_[g])) open_mask |= 1u << g;
-    }
+  if (!tree_filtered_) {   // (the open and closed groups the user left behind, not the forced-open ones of a search)
+    group_open_mask_ = 0;
+    group_had_mask_ = 0;
+    for (uint32_t g = 0; g < kHardwareGroupCount; ++g)
+      if (group_nodes_[g] >= 0) {
+        group_had_mask_ |= 1u << g;
+        if (tree_.expanded(group_nodes_[g])) group_open_mask_ |= 1u << g;
+      }
+  }
+  const bool filtering = !hardware_filter_.empty();
+  const StringView query = hardware_filter_.view();
   String selected_name(allocator());
   uint32_t selected_tag = ~0u;
   if (tree_.selected() >= 0) {
@@ -451,9 +476,11 @@ void ComputerManager::rebuild_hardware() {
   const uint32_t count = inventory_->count();
   for (uint32_t g = 0; g < kHardwareGroupCount; ++g) {
     int32_t node = -1;
+    const bool group_match = filtering && MenuPopup::fuzzy_match(query, StringView(hardware_group_name(static_cast<HardwareGroup>(g))));
     for (uint32_t i = 0; i < count; ++i) {
       HardwareEntry e;
       if (!inventory_->entry(i, &e) || static_cast<uint32_t>(e.group) != g) continue;
+      if (filtering && !group_match && !MenuPopup::fuzzy_match(query, StringView(e.name))) continue;
       if (node < 0) {
         node = tree_.add_node(-1, hardware_group_name(static_cast<HardwareGroup>(g)), 0x10000u | g, ItemIcon::Folder);
         if (node < 0) break;
@@ -469,9 +496,11 @@ void ComputerManager::rebuild_hardware() {
       else tree_.set_node_menu(device, g == static_cast<uint32_t>(HardwareGroup::Displays) ? &monitor_menu_ : &device_menu_);
     }
     if (node < 0) continue;
-    if (first || !(had_mask & (1u << g)) || (open_mask & (1u << g))) tree_.set_expanded(node, true);   // (a group that turns up is open)
+    // (a group that turns up is open; a search shows every matching group open)
+    if (filtering || !(group_had_mask_ & (1u << g)) || (group_open_mask_ & (1u << g))) tree_.set_expanded(node, true);
     if (g == static_cast<uint32_t>(HardwareGroup::Displays)) tree_.set_node_menu(node, &display_menu_);   // (Display Settings)
   }
+  tree_filtered_ = filtering;
   // The selection: the same device, or the same group.
   for (uint32_t n = 0; selected_tag != ~0u && n < tree_.node_count(); ++n) {
     const bool group = (selected_tag & 0x10000u) != 0;
@@ -483,6 +512,12 @@ void ComputerManager::rebuild_hardware() {
   }
   if (tree_.selected() < 0 && tree_.node_count()) tree_.select(0);
   on_hardware_selection(this, tree_);
+}
+
+void ComputerManager::on_hardware_search(void* self, Control&) {
+  auto* t = static_cast<ComputerManager*>(self);
+  t->hardware_filter_.assign(t->hardware_search_.text().trimmed());
+  t->rebuild_hardware();
 }
 
 void ComputerManager::on_hardware_selection(void* self, Control&) {

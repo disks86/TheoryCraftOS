@@ -2325,6 +2325,20 @@ static void test_hardware_tab() {
     // The View menu has the tab, checked when it is up.
     CHECK(choose(w, tm.menu_bar(), "View", "Threads") && tm.tabs().selected_page() == 0);
     CHECK(choose(w, tm.menu_bar(), "View", "Hardware") && tm.tabs().selected_page() == 2);
+    // The Search box above the tree filters it, case-insensitive and fuzzy: a matching device shows its group with only that device; a
+    // matching group shows all of its devices.
+    tm.hardware_search().set_text("NIC TWO");
+    CHECK(tree.child_count(-1) == 1 && tm.hardware_group_node(HardwareGroup::Network) >= 0);
+    const int32_t filtered_network = tm.hardware_group_node(HardwareGroup::Network);
+    CHECK(tree.child_count(filtered_network) == 1 && tree.node_text(tree.child_at(filtered_network, 0)).equals("Fake NIC two") && tree.expanded(filtered_network));
+    tm.hardware_search().set_text("display");   // the group "Displays" matches: both monitors are shown
+    CHECK(tree.child_count(-1) == 1 && tm.hardware_group_node(HardwareGroup::Displays) >= 0);
+    const int32_t filtered_displays = tm.hardware_group_node(HardwareGroup::Displays);
+    CHECK(tree.child_count(filtered_displays) == 2 && tree.expanded(filtered_displays));
+    tm.hardware_search().set_text("gpu");   // no device or group matches
+    CHECK(tree.node_count() == 0);
+    tm.hardware_search().set_text("");      // cleared: every group is back, and the closed one stays closed
+    CHECK(tree.child_count(-1) == 6 && tm.hardware_group_node(HardwareGroup::Storage) >= 0 && !tree.expanded(tm.hardware_group_node(HardwareGroup::Storage)));
     // Without an inventory the tab says so.
     tm.set_hardware_inventory(nullptr);
     CHECK(tree.node_count() == 0 && tm.hardware_info().text().find(StringView("No hardware")) != StringView::npos);

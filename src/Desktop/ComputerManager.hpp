@@ -19,6 +19,7 @@
 // The computer manager: a window with four tabs. "Processes" is a table of the running kernel threads with their state,
 // core and share of the processor; "Usermode" is the same for the user-mode programs (state, threads, share of the processor, memory); "Performance" shows the processor load (overall and per core) and memory use; "Hardware" is a tree of the
 // devices of the machine grouped by kind (processors, memory, display adapters, displays, disk drives, ...), with a line of detail for the selected one.
+// The Search box above the hardware tree filters it (case-insensitive fuzzy match on device and group names).
 // It reads the machine through an ISystemMonitor and an IHardwareInventory and refreshes itself when update() is called (the desktop does so once
 // a second while the window is open). Right-clicking the Displays group of the hardware tree offers Display Settings, and right-clicking a network
 // adapter offers Properties (its address, gateway, DNS server, link state and speed - another window, see NetworkProperties); a Wi-Fi adapter also offers Wi-Fi Properties (the network it is joined to, the networks in range and joining one - see WirelessProperties). The File menu
@@ -41,6 +42,7 @@
 #include "Desktop/BatteryStatus.hpp"
 #include "Desktop/HardwareInventory.hpp"
 #include "Gui/Controls/TabControl.hpp"
+#include "Gui/Controls/TextBox.hpp"
 #include "Gui/Controls/TreeView.hpp"
 #include "Utility/UniquePointer.hpp"
 #include "Gui/Windows/Frame.hpp"
@@ -171,6 +173,8 @@ class ComputerManager : public gui::Frame {
   gui::Label& info_label() { return info_; }
   gui::TabControl& tabs() { return tabs_; }
   gui::TreeView& hardware_tree() { return tree_; }
+  // The Search box of the Hardware tab.
+  gui::TextBox& hardware_search() { return hardware_search_; }
   // The context menu of the Programs table (Copy Row).
   gui::ContextMenu& process_grid_menu() { return process_grid_menu_; }
 
@@ -280,6 +284,7 @@ class ComputerManager : public gui::Frame {
   static void on_grid_menu_opening(void* self, gui::Control&);
   static void on_tab_changed(void* self, gui::Control&);
   static void on_show_hardware(void* self, gui::Control&);
+  static void on_hardware_search(void* self, gui::Control&);
   static void on_show_usermode(void* self, gui::Control&);
   static void on_hardware_selection(void* self, gui::Control&);
   static void on_display_settings_item(void* self, gui::Control&);
@@ -317,6 +322,9 @@ class ComputerManager : public gui::Frame {
   gui::TabControl tabs_;
   gui::ScrollPanel core_scroll_;
   gui::Panel processes_page_, performance_page_, hardware_page_, usermode_page_, cpu_row_, memory_row_;
+  gui::Panel hardware_search_row_;
+  gui::Label hardware_search_label_;
+  gui::TextBox hardware_search_;
   DeviceTree tree_;
   gui::ContextMenu display_menu_, adapter_menu_, wireless_menu_, device_menu_, monitor_menu_, bluetooth_menu_, battery_menu_;
   gui::MenuItem *device_properties_item_ = nullptr, *monitor_properties_item_ = nullptr, *monitor_settings_item_ = nullptr, *bluetooth_properties_item_ = nullptr, *bluetooth_settings_item_ = nullptr;
@@ -335,6 +343,9 @@ class ComputerManager : public gui::Frame {
   List<UniquePointer<CoreRow>> core_rows_;
   Model model_;
   ProcessModel process_model_;
+  String hardware_filter_;
+  uint32_t group_open_mask_ = 0, group_had_mask_ = 0;   // the groups that were open, and those that were there at all (unfiltered)
+  bool tree_filtered_ = false;
   ISystemMonitor* monitor_ = nullptr;
   List<TaskCore> previous_cores_;
   List<Previous> previous_threads_, previous_processes_;
