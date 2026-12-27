@@ -94,6 +94,10 @@ and saves the results.
 - **Limits**: the index may be 32 MiB, workflow files and `/object_info` 64 MiB, a model's address is checked to be `http://` or `https://`, model names may not
   leave their folder, and the assistant's own files are refused. Prompt data is checked with a timeout of an hour while waiting, and every tool's answer is cut
   to the model's result limit.
+- **Live template check** (opt-in, not in `run_host_tests.sh`): `tests/comfy_templates_live.sh [--server URL] [--templates URL]` fetches `/object_info` from
+  a running ComfyUI server and the current template index from `Comfy-Org/workflow_templates`, downloads every template and converts each one the server's
+  node types support. It fails on a template that does not parse or convert, and lists the node types that caused templates to be skipped. Needs `curl` and
+  a C++ compiler.
 
 Models write their calls in different ways; `AnswerReader` knows those of Qwen, Hermes, Granite, Phi, Mistral and Llama 3. A model whose
 template has no place for tools is told of none, and neither is Llama 3.2 1B (and what is made from it, such as Ultravox): once it knows of tools it calls
