@@ -548,6 +548,33 @@ static void test_tools() {
   net.post_bodies.clear();
   const std::string outside = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/secret.json"})", false);
   CHECK(outside.find("outside your files and ComfyUI's input folder") != std::string::npos && net.post_bodies.empty());
+  // Cancelling stops the job on the server: removed from the queue, then interrupted if it runs.
+  net.posts[server + "/prompt"] = {200, R"({"prompt_id":"job-1","number":1,"node_errors":{}})"};
+  net.posts[server + "/queue"] = {200, "{}"};
+  net.posts[server + "/interrupt"] = {200, "{}"};
+  net.post_bodies.clear();
+  net.asked.clear();
+  bool cancel = true;
+  String stopped(g_pool);
+  CHECK(!box.run("run_comfyui_workflow", parse_json(g_pool, R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})"), &cancel, &stopped));
+  CHECK(str(stopped).find("Stopped waiting for ComfyUI to run the workflow") != std::string::npos && str(stopped).find("ComfyUI was asked to stop the job") != std::string::npos);
+  const auto asked_at = [&](const std::string& where) {
+    for (size_t i = 0; i < net.asked.size(); ++i) if (net.asked[i] == where) return static_cast<int>(i);
+    return -1;
+  };
+  const int prompt_at = asked_at("POST " + server + "/prompt"), queue_at = asked_at("POST " + server + "/queue"),
+            interrupt_at = asked_at("POST " + server + "/interrupt");
+  CHECK(prompt_at >= 0 && queue_at == prompt_at + 1 && interrupt_at == queue_at + 1);
+  const auto body_with = [&](const std::string& text) {
+    for (const std::string& body : net.post_bodies) if (body.find(text) != std::string::npos) return true;
+    return false;
+  };
+  CHECK(body_with(R"("delete":["job-1"])") && body_with(R"("prompt_id":"job-1")"));
+  // A server that refuses the cancel says so.
+  net.posts[server + "/interrupt"] = {500, R"({"error":{"message":"cannot stop"}})"};
+  CHECK(!box.run("run_comfyui_workflow", parse_json(g_pool, R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})"), &cancel, &stopped));
+  CHECK(str(stopped).find("could not be stopped on the server") != std::string::npos && str(stopped).find("cannot stop") != std::string::npos);
+  net.posts[server + "/interrupt"] = {200, "{}"};
   // No server at all.
   net.offline = true;
   CHECK(run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})", false).find("Is ComfyUI running?") != std::string::npos);

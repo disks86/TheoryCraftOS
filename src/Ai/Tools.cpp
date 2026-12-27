@@ -933,7 +933,12 @@ bool ToolBox::comfy_run(const Value& arguments, const bool* cancel, String* out)
   Value entry;
   bool finished = false;
   for (uint32_t poll = 0; poll < kMaxPolls; ++poll) {
-    if (cancel && __atomic_load_n(cancel, __ATOMIC_RELAXED)) return out->append("Stopped waiting for ComfyUI to run the workflow."), false;
+    if (cancel && __atomic_load_n(cancel, __ATOMIC_RELAXED)) {
+      String stop_error(allocator_);
+      if (!comfy_cancel_prompt(*host_.network, allocator_, server.view(), prompt_id.view(), &stop_error))
+        return out->append("Stopped waiting for ComfyUI to run the workflow, but the job could not be stopped on the server: ") && out->append(stop_error.view()), false;
+      return out->append("Stopped waiting for ComfyUI to run the workflow. ComfyUI was asked to stop the job."), false;
+    }
     Value history;
     bool done = false, failed_flag = false;
     String why(allocator_);

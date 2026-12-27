@@ -1443,6 +1443,35 @@ bool comfy_url_encode(StringView value, String* out) {
   return true;
 }
 
+bool comfy_cancel_prompt(IModelNetwork& network, allocators::IAllocator& allocator, StringView server, StringView prompt_id, String* error) {
+  if (prompt_id.empty()) return true;
+  String base(allocator);
+  if (!comfy_normalize_server(server, &base)) return say(error, "The ComfyUI address is not valid: ", server), false;
+  // Remove the prompt from the queue in case it is still waiting, then interrupt it in case it is running. With prompt_id, /interrupt stops only
+  // that prompt, so another job on the server is not touched.
+  const auto post = [&](StringView endpoint, const Value& payload) {
+    String url(allocator), body(allocator), answer(allocator);
+    if (!url.assign(base.view()) || !url.push_back('/') || !url.append(endpoint)) return say(error, "There is not enough memory."), false;
+    if (!write_json(payload, JsonStyle{}, &body)) return say(error, "There is not enough memory."), false;
+    uint32_t status = 0;
+    if (!network.post(url.view(), "application/json", ConstByteView(reinterpret_cast<const uint8_t*>(body.data()), body.size()), 1ull << 20, &answer, &status))
+      return say(error, "Could not reach ComfyUI at ", base.view(), ": "), error->append(network.last_error()), false;
+    if (status == 0 || status >= 400) {
+      const Value response = parse_json(allocator, answer.view());
+      server_error(response, error);
+      if (error->empty()) (void)(say(error, "ComfyUI answered with error ") && error->append_uint(status) && error->append("."));
+      return false;
+    }
+    return true;
+  };
+  Value ids = Value::array(allocator), remove = Value::object(allocator), interrupt = Value::object(allocator);
+  Value queued_id = Value::text(allocator, prompt_id), running_id = Value::text(allocator, prompt_id);
+  if (!ids.defined() || !remove.defined() || !interrupt.defined() || !queued_id.defined() || !running_id.defined() || !ids.push(queued_id) ||
+      !remove.set("delete", ids) || !interrupt.set("prompt_id", running_id))
+    return say(error, "There is not enough memory."), false;
+  return post("queue", remove) && post("interrupt", interrupt);
+}
+
 bool comfy_upload_file(IModelNetwork& network, allocators::IAllocator& allocator, StringView server, StringView name, ConstByteView bytes, String* stored, String* error) {
   String base(allocator), url(allocator);
   if (!comfy_normalize_server(server, &base)) return say(error, "The ComfyUI address is not valid: ", server), false;

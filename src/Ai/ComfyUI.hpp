@@ -24,7 +24,8 @@
 //   download_comfyui_workflow fetches one template JSON into /Desktop/Documents/ComfyUI
 //   open_comfyui_workflow     reads a workflow file, its prompts, nodes and models
 //   download_comfyui_model    fetches a model file into ComfyUI/models/<directory>/
-//   run_comfyui_workflow      converts a UI workflow with the server's /object_info, queues it on /prompt, waits on /history and saves what /view gives
+//   run_comfyui_workflow      converts a UI workflow with the server's /object_info, queues it on /prompt, waits on /history and saves what /view gives;
+//                             a cancelled run removes the prompt from /queue and stops it on /interrupt
 #pragma once
 #include <stdint.h>
 #include "Ai/ModelDownload.hpp"
@@ -105,6 +106,9 @@ struct ComfyWorkflow {
 [[nodiscard]] bool comfy_get_history(IModelNetwork& network, allocators::IAllocator& allocator, StringView server, StringView prompt_id, Value* out, bool* done, bool* failed,
                                      String* error);
 // POST /upload/image with one file (a picture, video or sound); *stored is the path a loader node then names (subfolder/name when there is a subfolder).
+// Stops a prompt on the server: POST /queue with {"delete": [prompt_id]} removes it when it is waiting, and POST /interrupt with {"prompt_id": prompt_id}
+// stops it when it is running (other prompts are not touched). True if both requests were accepted.
+[[nodiscard]] bool comfy_cancel_prompt(IModelNetwork& network, allocators::IAllocator& allocator, StringView server, StringView prompt_id, String* error);
 [[nodiscard]] bool comfy_upload_file(IModelNetwork& network, allocators::IAllocator& allocator, StringView server, StringView name, ConstByteView bytes, String* stored,
                                      String* error);
 

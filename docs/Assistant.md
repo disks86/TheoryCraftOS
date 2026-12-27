@@ -86,7 +86,9 @@ and saves the results.
 - **Running**: `run_comfyui_workflow` talks to a ComfyUI server at `http://127.0.0.1:8188` by default (`ToolHost::comfyui_server`, `ToolHost::comfyui_folder`):
   `GET /object_info`, `POST /upload/image` for pictures, videos and sounds that `LoadImage`, `LoadImageMask`, `LoadVideo`, `VHS_LoadVideo` and `LoadAudio`
   nodes name when the files are on this computer (in ComfyUI's input folder or in `/Desktop`, by full path or by a name in `/Desktop/Pictures`, `/Desktop/Video`
-  or `/Desktop/Audio`), `POST /prompt`, `GET /history/<id>` while it runs (up to an hour, watching `cancel`), and `GET /view` for each output. Input files
+  or `/Desktop/Audio`), `POST /prompt`, `GET /history/<id>` while it runs (up to an hour, watching `cancel`), and `GET /view` for each output. When the user
+  cancels, it stops the job on the server: `POST /queue` with `{"delete": [<id>]}` removes it when it is waiting, and `POST /interrupt` with
+  `{"prompt_id": <id>}` stops it when it is running, so it does not keep the GPU busy. Input files
   outside `/Desktop` and ComfyUI's input folder are refused. Every file list in an output entry is saved (for example `images`, `a_images`, `b_images`,
   `audio`, `video`); previews of inputs (`input_images`) are skipped. Pictures and GIFs go to `/Desktop/Pictures`, sounds to `/Desktop/Audio`, videos to
   `/Desktop/Video`; an existing file is not overwritten, a number is added to the name. There is no diffusion engine in this system: the workflow runs on a
