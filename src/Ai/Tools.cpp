@@ -732,6 +732,42 @@ bool plain_address(StringView url) {
   return true;
 }
 
+// Names what the ComfyUI server does not have for a workflow: missing node types and missing model files.
+bool missing_workflow_report(String* out, const List<ComfyMissing>& missing) {
+  out->clear();
+  bool any_node = false, any_model = false;
+  for (const ComfyMissing& m : missing) {
+    if (m.kind == ComfyMissingKind::NodeType) any_node = true;
+    else any_model = true;
+  }
+  if (!out->append("The ComfyUI server does not have what this workflow needs.")) return false;
+  if (any_node) {
+    if (!out->append("\nMissing node types: ")) return false;
+    bool first = true;
+    for (const ComfyMissing& m : missing) {
+      if (m.kind != ComfyMissingKind::NodeType) continue;
+      if (!first && !out->append(", ")) return false;
+      if (!out->append(m.node_type.view())) return false;
+      first = false;
+    }
+    if (!out->push_back('.')) return false;
+  }
+  if (any_model) {
+    if (!out->append("\nMissing model files: ")) return false;
+    bool first = true;
+    for (const ComfyMissing& m : missing) {
+      if (m.kind != ComfyMissingKind::ModelFile) continue;
+      if (!first && !out->append(", ")) return false;
+      if (!m.folder.empty() && !(out->append(m.folder.view()) && out->push_back('/'))) return false;
+      if (!out->append(m.name.view())) return false;
+      if (!m.node_type.empty() && !(out->append(" (") && out->append(m.node_type.view()) && out->push_back(')'))) return false;
+      first = false;
+    }
+    if (!out->push_back('.')) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 bool ToolBox::comfy_list(const Value& arguments, String* out) const {
@@ -872,8 +908,12 @@ bool ToolBox::comfy_run(const Value& arguments, const bool* cancel, String* out)
   Value object_info;
   if (!comfy_fetch_object_info(*host_.network, allocator_, server.view(), &object_info, &error))
     return out->append("Could not talk to the ComfyUI server at ") && out->append(server.view()) && out->append(": ") && out->append(error.view()) && out->append(" Is ComfyUI running?"), false;
+  // Check the workflow before anything is uploaded or queued: name every node type and model file the server does not have.
+  List<ComfyMissing> missing(allocator_);
   Value prompt;
-  if (!comfy_api_prompt(allocator_, workflow, object_info, &prompt, &error)) return out->append("Could not make a prompt from the workflow: ") && out->append(error.view()), false;
+  if (!comfy_check_prompt(allocator_, workflow, object_info, &prompt, missing, &error))
+    return out->append("Could not make a prompt from the workflow: ") && out->append(error.view()), false;
+  if (!missing.empty()) return (void)missing_workflow_report(out, missing), false;
   // Pictures, videos and sounds that loader nodes name are uploaded when they are files on this computer: in ComfyUI's input folder, or in
   // /Desktop (by a full path, or by a name in the matching /Desktop folder).
   String input_folder(allocator_);

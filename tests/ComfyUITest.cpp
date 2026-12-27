@@ -159,7 +159,9 @@ static const char* kObjectInfo =
     R"("Sink":{"input":{"required":{"image":["IMAGE"]},"optional":{"extra":["IMAGE"]}},"input_order":{"required":["image"],"optional":["extra"]}},)"
     R"("SizeNode":{"input":{"required":{"width":["INT",{"default":512}],"height":["INT",{"default":512}]}},"input_order":{"required":["width","height"]}},)"
     R"("PreviewAny":{"input":{"required":{"source":["*"]}},"input_order":{"required":["source"]},"output_node":true},)"
-    R"("SaveVideo":{"input":{"required":{"video":["VIDEO"],"filename_prefix":["STRING",{"default":"video/ComfyUI"}]}},"input_order":{"required":["video","filename_prefix"]},"output_node":true})"
+    R"("SaveVideo":{"input":{"required":{"video":["VIDEO"],"filename_prefix":["STRING",{"default":"video/ComfyUI"}]}},"input_order":{"required":["video","filename_prefix"]},"output_node":true},)"
+    R"("CheckpointLoaderSimple":{"input":{"required":{"ckpt_name":[["have.safetensors"]]}},"input_order":{"required":["ckpt_name"]}},)"
+    R"("VAELoader":{"input":{"required":{"vae_name":["COMBO",{"options":[]}]}},"input_order":{"required":["vae_name"]}})"
     R"(})";
 
 static const char* kGraph =
@@ -317,6 +319,51 @@ static void test_convert() {
   CHECK(!comfy_ui_to_api(g_pool, broken, info, &made, &error) && !error.view().empty());
   const Value already = parse_json(g_pool, R"({"5":{"class_type":"Echo","inputs":{"text":"x"}}})");
   CHECK(comfy_ui_to_api(g_pool, already, Value(), &made, &error) && str(made.get("5").get("class_type").as_text()) == "Echo");
+  // Checking a workflow against the server: missing node types and missing model files are all named, known ones are not.
+  const char* check_graph = R"({"nodes":[)"
+      R"({"id":1,"type":"CheckpointLoaderSimple","widgets_values":["absent.safetensors"]},)"
+      R"({"id":2,"type":"VAELoader","widgets_values":["gone-vae.safetensors"]},)"
+      R"({"id":3,"type":"NoSuchNode","widgets_values":[]},)"
+      R"({"id":4,"type":"MutedGhost","mode":2,"widgets_values":[]},)"
+      R"({"id":5,"type":"BypassedGhost","mode":4,"widgets_values":[]},)"
+      R"({"id":6,"type":"sg-uuid","inputs":[]},)"
+      R"({"id":7,"type":"CheckpointLoaderSimple","widgets_values":["have.safetensors"]},)"
+      R"({"id":8,"type":"OtherGhost","widgets_values":[]},)"
+      R"({"id":9,"type":"NoSuchNode","widgets_values":[]}],"links":[],)"
+      R"("definitions":{"subgraphs":[{"id":"sg-uuid","nodes":[{"id":1,"type":"DeepGhost","widgets_values":[]}],"links":[]}]}})";
+  ComfyWorkflow checked(g_pool);
+  CHECK(parse_comfy_workflow(g_pool, check_graph, &checked, &error));
+  List<ComfyMissing> gap(g_pool);
+  Value checked_prompt;
+  CHECK(comfy_check_prompt(g_pool, checked, info, &checked_prompt, gap, &error) && checked_prompt.is_object());
+  CHECK(gap.count() == 5);
+  if (gap.count() == 5) {
+    CHECK(gap[0].kind == ComfyMissingKind::NodeType && str(gap[0].node_type) == "NoSuchNode");
+    CHECK(gap[1].kind == ComfyMissingKind::NodeType && str(gap[1].node_type) == "DeepGhost");
+    CHECK(gap[2].kind == ComfyMissingKind::NodeType && str(gap[2].node_type) == "OtherGhost");
+    CHECK(gap[3].kind == ComfyMissingKind::ModelFile && str(gap[3].folder) == "checkpoints" && str(gap[3].name) == "absent.safetensors" &&
+          str(gap[3].node_type) == "CheckpointLoaderSimple");
+    CHECK(gap[4].kind == ComfyMissingKind::ModelFile && str(gap[4].folder) == "vae" && str(gap[4].name) == "gone-vae.safetensors");
+  }
+  // The prompt leaves the nodes the server does not have out; a model the server offers is not missing.
+  CHECK(checked_prompt.get("1").defined() && checked_prompt.get("2").defined() && checked_prompt.get("7").defined() && !checked_prompt.get("3").defined() &&
+        !checked_prompt.get("4").defined() && !checked_prompt.get("5").defined() && !checked_prompt.get("8").defined() && !checked_prompt.get("9").defined());
+  // An API prompt is checked the same way; a combo that is not a model file list is not reported.
+  ComfyWorkflow check_api_w(g_pool);
+  CHECK(parse_comfy_workflow(g_pool, R"({"prompt":{"1":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"absent.safetensors"}},"2":{"class_type":"GhostNode","inputs":{}}}})",
+                             &check_api_w, &error));
+  CHECK(comfy_check_prompt(g_pool, check_api_w, info, &checked_prompt, gap, &error) && gap.count() == 2 &&
+        str(gap[0].node_type) == "GhostNode" && gap[1].kind == ComfyMissingKind::ModelFile && str(gap[1].folder) == "checkpoints" &&
+        str(gap[1].name) == "absent.safetensors");
+  ComfyWorkflow check_api2(g_pool);
+  const std::string check_api_text = R"({"1":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"absent.safetensors"}},)"
+      R"("2":{"class_type":"VAELoader","inputs":{"vae_name":"gone-vae.safetensors"}},)"
+      R"("3":{"class_type":"KSampler","inputs":{"sampler_name":"not-a-model"}},)"
+      R"("4":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"have.safetensors"}}})";
+  CHECK(parse_comfy_workflow(g_pool, view(check_api_text), &check_api2, &error));
+  CHECK(comfy_check_prompt(g_pool, check_api2, info, &checked_prompt, gap, &error) && gap.count() == 2 &&
+        str(gap[0].folder) == "checkpoints" && str(gap[0].name) == "absent.safetensors" && str(gap[1].folder) == "vae" &&
+        str(gap[1].name) == "gone-vae.safetensors");
 }
 
 // --- The prettended network and server ---------------------------------------
@@ -382,7 +429,12 @@ static void test_tools() {
   const std::string model_info =
       R"({"LoadImage":{"input":{"required":{"image":[["a.png","b.png"]]}},"input_order":{"required":["image"]}},)"
       R"("CLIPTextEncode":{"input":{"required":{"text":["STRING",{"multiline":true}]}},"input_order":{"required":["text"]}},)"
-      R"("SaveImage":{"input":{"required":{"images":["IMAGE"],"filename_prefix":["STRING",{"default":"ComfyUI"}]}},"input_order":{"required":["images","filename_prefix"]}}})";
+      R"("SaveImage":{"input":{"required":{"images":["IMAGE"],"filename_prefix":["STRING",{"default":"ComfyUI"}]}},"input_order":{"required":["images","filename_prefix"]}},)"
+      R"("CheckpointLoaderSimple":{"input":{"required":{"ckpt_name":[["dream.safetensors"]]}},"input_order":{"required":["ckpt_name"]}},)"
+      R"("LoadImageMask":{"input":{"required":{"image":[["a.png"]],"channel":[["alpha","red"]]}},"input_order":{"required":["image","channel"]}},)"
+      R"("LoadVideo":{"input":{"required":{"file":[["clip.mp4"]]}},"input_order":{"required":["file"]}},)"
+      R"("VHS_LoadVideo":{"input":{"required":{"video":[["clip.mp4"]]}},"input_order":{"required":["video"]}},)"
+      R"("LoadAudio":{"input":{"required":{"audio":[["already.mp3"]]}},"input_order":{"required":["audio"]}}})";
   const std::string server = "http://127.0.0.1:8188";
   net.gets[kComfyUITemplatesIndexUrl] = index;
   net.gets[std::string(kComfyUITemplatesUrl) + "image_z_image_turbo.json"] = kWorkflow;
@@ -477,6 +529,28 @@ static void test_tools() {
   // The same output again gets another name; a second run finishes too.
   const std::string ran2 = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})");
   CHECK(ran2.find("/Desktop/Pictures/out-1.png") != std::string::npos && exists(fs, "/Desktop/Pictures/out-1.png") && get(fs, "/Desktop/Pictures/out-1.png") == "PNGDATA");
+
+  // A workflow the server cannot run stops before upload and queueing, with the missing node types and model files named.
+  put(fs, "/Desktop/Documents/missing_model.json",
+      R"({"nodes":[{"id":1,"type":"LoadImage","widgets_values":["in.png"]},)"
+      R"({"id":2,"type":"CheckpointLoaderSimple","widgets_values":["absent.safetensors"]},)"
+      R"({"id":3,"type":"SaveImage","inputs":[{"name":"images","type":"IMAGE","link":1}],"widgets_values":["x"]}],)"
+      R"("links":[[1,1,0,3,0,"IMAGE"]]})");
+  net.post_bodies.clear();
+  const std::string no_model = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/missing_model.json"})", false);
+  CHECK(no_model.find("Missing model files: checkpoints/absent.safetensors (CheckpointLoaderSimple).") != std::string::npos &&
+        no_model.find("Missing node types") == std::string::npos && net.post_bodies.empty());
+  put(fs, "/Desktop/Documents/missing_all.json",
+      R"({"nodes":[{"id":1,"type":"NoSuchNode","widgets_values":[]},)"
+      R"({"id":2,"type":"GhostNode","widgets_values":[]},)"
+      R"({"id":3,"type":"CheckpointLoaderSimple","widgets_values":["absent.safetensors"]}],"links":[]})");
+  const std::string no_all = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/missing_all.json"})", false);
+  CHECK(no_all.find("Missing node types: NoSuchNode, GhostNode.") != std::string::npos &&
+        no_all.find("Missing model files: checkpoints/absent.safetensors (CheckpointLoaderSimple).") != std::string::npos && net.post_bodies.empty());
+  put(fs, "/Desktop/Documents/have_model.json",
+      R"({"1":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"dream.safetensors"}},)"
+      R"("2":{"class_type":"SaveImage","inputs":{"images":["1",0],"filename_prefix":"m"}}})");
+  CHECK(run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/have_model.json"})").find("ComfyUI ran the workflow") != std::string::npos);
 
   // Results with other output key names (a_images, b_images), sounds and videos; previews of inputs are not results.
   net.gets[server + "/history/job-3"] = R"({"job-3":{"outputs":{"3":{"a_images":[{"filename":"side-a.png","subfolder":"","type":"temp"}],"b_images":[{"filename":"side-b.png","subfolder":"","type":"temp"}],"input_images":[{"filename":"went-in.png","subfolder":"","type":"temp"}],"histogram":[1,2,3]},"4":{"audio":[{"filename":"tone.wav","subfolder":"","type":"output"}],"video":[{"filename":"clip.mp4","subfolder":"","type":"output"}]}},"status":{"status_str":"success","completed":true,"messages":[]}}})";

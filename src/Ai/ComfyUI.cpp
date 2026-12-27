@@ -954,8 +954,9 @@ bool Converter::trace_source(const Source& in, Source* out, uint32_t depth) cons
   return true;
 }
 
-// Builds one API node from a UI node. Sets *skip if the node does not belong in a prompt.
-bool convert_node(const Converter& c, const FlatNode& fn, bool require_inputs, Value* out, bool* skip, String* error) {
+// Builds one API node from a UI node. Sets *skip if the node does not belong in a prompt. With missing_nodes, a node type the server does not
+// have is skipped and named there instead of being an error.
+bool convert_node(const Converter& c, const FlatNode& fn, bool require_inputs, Value* out, bool* skip, String* error, List<ComfyMissing>* missing_nodes) {
   *skip = false;
   const StringView type = fn.node.get("type").as_text();
   if (type.empty() || fn.muted || fn.bypassed || type == "Note" || type == "MarkdownNote" || type == "PrimitiveNode" || type == "GetNode" || type == "SetNode" ||
@@ -965,7 +966,19 @@ bool convert_node(const Converter& c, const FlatNode& fn, bool require_inputs, V
   }
   allocators::IAllocator& a = c.allocator;
   const Value& schema = c.object_info.get(type);
-  if (!schema.is_object()) return say(error, "This workflow uses a node that the ComfyUI server does not have: ", type, "."), false;
+  if (!schema.is_object()) {
+    if (!missing_nodes) return say(error, "This workflow uses a node that the ComfyUI server does not have: ", type, "."), false;
+    bool seen = false;
+    for (const ComfyMissing& m : *missing_nodes)
+      if (m.kind == ComfyMissingKind::NodeType && m.node_type == type) seen = true;
+    if (!seen) {
+      ComfyMissing m(a);
+      m.kind = ComfyMissingKind::NodeType;
+      if (!m.node_type.assign(type) || !missing_nodes->push_back(util::move(m))) return say(error, "There is not enough memory for this workflow."), false;
+    }
+    *skip = true;
+    return true;
+  }
 
   Value inputs = Value::object(a);
   if (!inputs.defined()) return say(error, "There is not enough memory for this workflow."), false;
@@ -1218,7 +1231,10 @@ bool convert_node(const Converter& c, const FlatNode& fn, bool require_inputs, V
 
 }  // namespace
 
-bool comfy_ui_to_api(allocators::IAllocator& allocator, const Value& workflow, const Value& object_info, Value* out, String* error) {
+namespace {
+
+bool ui_to_api_impl(allocators::IAllocator& allocator, const Value& workflow, const Value& object_info, Value* out, List<ComfyMissing>* missing_nodes,
+                    String* error) {
   if (!workflow.is_object()) return say(error, "This is not a ComfyUI workflow."), false;
   if (!workflow.get("nodes").is_array()) {
     Value prompt = workflow;
@@ -1270,13 +1286,19 @@ bool comfy_ui_to_api(allocators::IAllocator& allocator, const Value& workflow, c
         needed = true;
         break;
       }
-    if (!convert_node(c, fn, needed, &node, &skip, error)) return false;
+    if (!convert_node(c, fn, needed, &node, &skip, error, missing_nodes)) return false;
     if (skip) continue;
     if (!result.set(fn.id.view(), node)) return say(error, "There is not enough memory for this workflow."), false;
   }
-  if (result.size() == 0) return say(error, "This workflow has no nodes that ComfyUI can run."), false;
+  if (result.size() == 0 && (!missing_nodes || missing_nodes->empty())) return say(error, "This workflow has no nodes that ComfyUI can run."), false;
   *out = result;
   return true;
+}
+
+}  // namespace
+
+bool comfy_ui_to_api(allocators::IAllocator& allocator, const Value& workflow, const Value& object_info, Value* out, String* error) {
+  return ui_to_api_impl(allocator, workflow, object_info, out, nullptr, error);
 }
 
 bool comfy_api_prompt(allocators::IAllocator& allocator, const ComfyWorkflow& workflow, const Value& object_info, Value* out, String* error) {
@@ -1285,6 +1307,114 @@ bool comfy_api_prompt(allocators::IAllocator& allocator, const ComfyWorkflow& wo
     return out->defined() || (say(error, "There is not enough memory for this workflow."), false);
   }
   return comfy_ui_to_api(allocator, workflow.document, object_info, out, error);
+}
+
+// --- What the server is missing for a workflow -------------------------------
+
+namespace {
+
+bool has_model_extension(StringView name) {
+  const uint64_t slash = name.rfind('/');
+  const StringView file = slash == StringView::npos ? name : name.without_prefix(slash + 1);
+  const uint64_t dot = file.rfind('.');
+  if (dot == StringView::npos || dot + 1 >= file.size()) return false;
+  const StringView ext = file.without_prefix(dot + 1);
+  char low[16] = {};
+  if (ext.size() >= sizeof(low)) return false;
+  for (uint32_t i = 0; i < ext.size(); ++i) low[i] = lower(ext[i]);
+  const StringView e(low, ext.size());
+  return e == "safetensors" || e == "ckpt" || e == "pt" || e == "pt2" || e == "pth" || e == "bin" || e == "gguf" || e == "sft" || e == "onnx";
+}
+
+const char* model_folder_for(StringView type, StringView input) {
+  for (const LoaderFallback& loader : kLoaders) {
+    if (type != StringView(loader.type)) continue;
+    if (input == StringView(loader.input) || (loader.two && input == StringView("clip_name2"))) return loader.directory;
+  }
+  if (type == "TripleCLIPLoader" && (input == "clip_name1" || input == "clip_name2" || input == "clip_name3")) return "text_encoders";
+  return nullptr;
+}
+
+bool is_model_input_name(StringView input) {
+  return input == "ckpt_name" || input == "vae_name" || input == "lora_name" || input == "unet_name" || input == "clip_name" || input == "clip_name1" ||
+         input == "clip_name2" || input == "clip_name3" || input == "control_net_name" || input == "gligen_name" || input == "style_model_name";
+}
+
+}  // namespace
+
+namespace {
+
+bool find_missing_models(allocators::IAllocator& allocator, const Value& prompt, const Value& object_info, List<ComfyMissing>& out, String* error) {
+  if (!prompt.is_object()) return true;
+  for (uint64_t n = 0; n < prompt.size(); ++n) {
+    const Value& node = prompt.at(n);
+    if (!node.is_object()) continue;
+    const StringView type = node.get("class_type").as_text();
+    const Value& schema = object_info.get(type);
+    if (!schema.is_object()) continue;      // (an unknown node type is named as a missing node type)
+    const Value& inputs = node.get("inputs");
+    for (uint64_t i = 0; inputs.is_object() && i < inputs.size(); ++i) {
+      const StringView input = inputs.key_at(i);
+      const Value& value = inputs.at(i);
+      if (!value.is_text() || value.as_text().empty()) continue;
+      const StringView chosen = value.as_text();
+      const Value& spec_value = schema.get("input").get("required").get(input);
+      const Value& spec = spec_value.defined() ? spec_value : schema.get("input").get("optional").get(input);
+      if (!spec.is_array() || spec.size() == 0) continue;
+      const Value& first = spec.at(0);
+      const Value& choices = first.is_array() ? first : (first.as_text() == StringView("COMBO") && spec.size() > 1 ? spec.at(1).get("options") : Value());
+      if (!choices.is_array()) continue;
+      bool listed = false, model_choices = false;
+      for (uint64_t c = 0; c < choices.size(); ++c) {
+        const StringView choice = choices.at(c).as_text();
+        if (choice == chosen) listed = true;
+        if (!model_choices && has_model_extension(choice)) model_choices = true;
+      }
+      if (listed) continue;
+      const char* folder = model_folder_for(type, input);
+      if (!folder && !model_choices && !is_model_input_name(input) && !has_model_extension(chosen)) continue;
+      bool duplicate = false;
+      for (const ComfyMissing& m : out)
+        if (m.kind == ComfyMissingKind::ModelFile && m.name == chosen && (folder ? m.folder == StringView(folder) : m.folder.empty())) duplicate = true;
+      if (duplicate) continue;
+      ComfyMissing m(allocator);
+      m.kind = ComfyMissingKind::ModelFile;
+      if (!m.node_type.assign(type) || !m.name.assign(chosen) || (folder && !m.folder.assign(folder))) return say(error, "There is not enough memory."), false;
+      if (!out.push_back(util::move(m))) return say(error, "There is not enough memory."), false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool comfy_check_prompt(allocators::IAllocator& allocator, const ComfyWorkflow& workflow, const Value& object_info, Value* out,
+                        List<ComfyMissing>& missing, String* error) {
+  missing.clear();
+  if (!object_info.is_object()) return say(error, "The ComfyUI server did not send what its nodes are."), false;
+  Value prompt;
+  if (workflow.api_format) {
+    prompt = workflow.document.copy(allocator);
+    if (!prompt.defined()) return say(error, "There is not enough memory for this workflow."), false;
+    for (uint64_t i = 0; i < prompt.size(); ++i) {
+      const Value& node = prompt.at(i);
+      if (!node.is_object()) continue;
+      const StringView type = node.get("class_type").as_text();
+      if (type.empty() || object_info.get(type).is_object()) continue;
+      bool seen = false;
+      for (const ComfyMissing& m : missing)
+        if (m.kind == ComfyMissingKind::NodeType && m.node_type == type) seen = true;
+      if (seen) continue;
+      ComfyMissing m(allocator);
+      m.kind = ComfyMissingKind::NodeType;
+      if (!m.node_type.assign(type) || !missing.push_back(util::move(m))) return say(error, "There is not enough memory."), false;
+    }
+  } else {
+    if (!ui_to_api_impl(allocator, workflow.document, object_info, &prompt, &missing, error)) return false;
+  }
+  if (!find_missing_models(allocator, prompt, object_info, missing, error)) return false;
+  *out = prompt;
+  return true;
 }
 
 // --- The ComfyUI server ------------------------------------------------------
