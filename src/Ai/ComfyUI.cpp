@@ -224,6 +224,8 @@ struct InputSpec {
   bool has_default = false;
   bool widget = false;
   bool control_after_generate = false;
+  bool dynamic_combo = false;
+  bool autogrow = false;
 };
 
 void read_input_spec(const Value& spec, InputSpec* out) {
@@ -232,9 +234,15 @@ void read_input_spec(const Value& spec, InputSpec* out) {
   out->has_default = false;
   out->widget = false;
   out->control_after_generate = false;
+  out->dynamic_combo = false;
+  out->autogrow = false;
   if (!spec.is_array() || spec.size() == 0) return;
   out->type = spec.at(0);
   const Value& options = spec.at(1);
+  if (out->type.is_text()) {
+    out->dynamic_combo = out->type.as_text() == "COMFY_DYNAMICCOMBO_V3";
+    out->autogrow = out->type.as_text() == "COMFY_AUTOGROW_V3";
+  }
   if (options.is_object()) {
     out->widget = !options.get("forceInput").as_bool() &&
                   (out->type.is_array() || input_type_is_widget(out->type) || !options.get("widgetType").as_text().empty() || options.get("socketless").as_bool());
@@ -467,6 +475,7 @@ struct Converter {
   List<SetVariable> sets;
   List<String> link_errors;
   uint32_t expansion = 0;
+  mutable bool trace_dropped = false;
 
   const FlatNode* node_by_id(StringView id) const {
     for (const FlatNode& n : nodes)
@@ -723,7 +732,10 @@ bool Converter::trace_source(const Source& in, Source* out, uint32_t depth) cons
     return false;
   }
   if (type == "SetNode" || type == "Note" || type == "MarkdownNote") return false;
-  if (node->muted) return false;
+  if (node->muted) {
+    trace_dropped = true;
+    return false;
+  }
   if (node->bypassed) {
     const Value& outputs = node->node.get("outputs");
     const StringView out_type = outputs.at(in.slot).get("type").as_text();
@@ -741,7 +753,10 @@ bool Converter::trace_source(const Source& in, Source* out, uint32_t depth) cons
       }
       chosen = exact >= 0 ? exact : compat;
     }
-    if (chosen < 0) return false;
+    if (chosen < 0) {
+      trace_dropped = true;
+      return false;
+    }
     return trace_link(*node, static_cast<uint64_t>(chosen), out, depth + 1);
   }
   copy_source(out, in);
@@ -770,7 +785,13 @@ bool convert_node(const Converter& c, const FlatNode& fn, Value* out, bool* skip
     const StringView name = node_inputs.at(i).get("name").as_text();
     if (name.empty() || !fn.links || i >= fn.links->count() || (*fn.links)[i] <= 0) continue;
     Source source(a);
-    if (!c.trace_link(fn, i, &source, 0)) return say(error, "A link into the node \"", fn.id.view(), "\" comes from a node that is not in the workflow or is muted."), false;
+    c.trace_dropped = false;
+    if (!c.trace_link(fn, i, &source, 0)) {
+      // A link from a muted or bypassed node that has no matching input resolves to no value in
+      // ComfyUI. Leave the input out; a required one is reported below and an optional one is skipped.
+      if (c.trace_dropped) continue;
+      return say(error, "A link into the node \"", fn.id.view(), "\" comes from a node that is not in the workflow or is muted."), false;
+    }
     String name_copy(a);
     if (!name_copy.assign(name) || !linked.push_back(util::move(name_copy))) return say(error, "There is not enough memory for this workflow."), false;
     if (source.literal) {
@@ -792,56 +813,154 @@ bool convert_node(const Converter& c, const FlatNode& fn, Value* out, bool* skip
   const bool named_values = widgets.is_object();
   uint64_t widget_index = 0;
 
+  const auto missing_input = [&](StringView name) {
+    return (error->clear(), error->append("The node \"") && error->append(fn.id.view()) && error->append("\" (") && error->append(type) &&
+            error->append(") needs the input \"") && error->append(name) && error->append("\".\""), false);
+  };
+  const auto set_input = [&](StringView name, Value value) {
+    if (value.is_array()) {
+      Value wrapped = Value::object(a);
+      if (!wrapped.defined() || !wrapped.set("__value__", value)) return false;
+      value = wrapped;
+    }
+    return inputs.set(name, value);
+  };
+  const auto consume_widget = [&](StringView name, bool skip, const InputSpec& spec, Value* value, bool* have) {
+    *have = false;
+    if (named_values || widgets_named.is_object()) {
+      if (widgets.is_object() && widgets.get(name).defined()) *value = widgets.get(name), *have = true;
+      else if (widgets_named.is_object() && widgets_named.get(name).defined()) *value = widgets_named.get(name), *have = true;
+    } else if (widgets.is_array() && !skip) {
+      if (widget_index < widgets.size()) {
+        *value = widgets.at(widget_index++);
+        *have = true;
+        if (spec.control_after_generate && widget_index < widgets.size() && widgets.at(widget_index).is_text() && is_control_keyword(widgets.at(widget_index).as_text())) ++widget_index;
+      }
+    }
+  };
+
+  const auto process_section = [&](auto&& self, const Value& section, const Value& order, bool required, StringView prefix) -> bool {
+    if (!section.is_object()) return true;
+    const uint64_t count = order.is_array() ? order.size() : section.size();
+    for (uint64_t i = 0; i < count; ++i) {
+      const StringView key = order.is_array() ? order.at(i).as_text() : section.key_at(i);
+      if (key.empty()) continue;
+      String full_storage(a);
+      StringView full = key;
+      if (!prefix.empty()) {
+        if (!full_storage.assign(prefix) || !full_storage.push_back('.') || !full_storage.append(key)) return say(error, "There is not enough memory for this workflow."), false;
+        full = full_storage.view();
+      }
+      const Value& spec_value = section.get(key);
+      InputSpec spec;
+      read_input_spec(spec_value, &spec);
+      const bool linked_here = is_linked(full);
+      const Value& options = spec_value.is_array() ? spec_value.at(1) : Value();
+
+      if (spec.autogrow) {
+        const Value& tmpl = options.get("template");
+        const Value& tmpl_input = tmpl.get("input");
+        const Value& tmpl_required = tmpl_input.get("required");
+        const Value& tmpl_optional = tmpl_input.get("optional");
+        const Value& tmpl_section = tmpl_required.is_object() && tmpl_required.size() > 0 ? tmpl_required : tmpl_optional;
+        const bool tmpl_is_required = tmpl_required.is_object() && tmpl_required.size() > 0;
+        InputSpec item_spec;
+        if (tmpl_section.is_object() && tmpl_section.size() > 0) read_input_spec(tmpl_section.at(0), &item_spec);
+        const uint64_t min = static_cast<uint64_t>(tmpl.get("min").as_int(0));
+        const Value& names = tmpl.get("names");
+        const bool use_names = names.is_array() && names.size() > 0;
+        const uint64_t max = use_names ? names.size() : static_cast<uint64_t>(tmpl.get("max").as_int(0));
+        const StringView item_prefix = tmpl.get("prefix").as_text();
+        const uint64_t limit = max > 100 ? 100 : max;
+        for (uint64_t item = 0; item < limit; ++item) {
+          String component(a), item_full(a);
+          if (use_names) {
+            if (!component.assign(names.at(item).as_text())) return say(error, "There is not enough memory for this workflow."), false;
+          } else {
+            if (item_prefix.empty()) break;
+            if (!(component.assign(item_prefix) && component.append_uint(item))) return say(error, "There is not enough memory for this workflow."), false;
+          }
+          if (!(item_full.assign(full) && item_full.push_back('.') && item_full.append(component.view()))) return say(error, "There is not enough memory for this workflow."), false;
+          if (is_linked(item_full.view())) continue;
+          Value named_value;
+          bool have_named = false;
+          if (widgets.is_object() && widgets.get(item_full.view()).defined()) named_value = widgets.get(item_full.view()), have_named = true;
+          else if (widgets_named.is_object() && widgets_named.get(item_full.view()).defined()) named_value = widgets_named.get(item_full.view()), have_named = true;
+          if (have_named) {
+            if (!set_input(item_full.view(), named_value)) return say(error, "There is not enough memory for this workflow."), false;
+            continue;
+          }
+          const bool item_required = tmpl_is_required && item < min;
+          if (item_required) return missing_input(item_full.view());
+          // Optional autogrow entries that are absent stay out of the API prompt.
+          (void)item_spec;
+        }
+        continue;
+      }
+
+      if (spec.widget) {
+        Value value;
+        bool have_value = false;
+        consume_widget(full, linked_here, spec, &value, &have_value);
+        if (linked_here) {
+          if (!spec.dynamic_combo) continue;
+        } else if (have_value) {
+          if (!set_input(full, value)) return say(error, "There is not enough memory for this workflow."), false;
+        } else if (spec.has_default) {
+          if (!set_input(full, spec.default_value)) return say(error, "There is not enough memory for this workflow."), false;
+          value = spec.default_value;
+          have_value = true;
+        } else if (required && !spec.dynamic_combo) {
+          if (options.get("socketless").as_bool()) {
+            if (!set_input(full, Value::null())) return say(error, "There is not enough memory for this workflow."), false;
+          } else {
+            return missing_input(full);
+          }
+        }
+        if (spec.dynamic_combo && !linked_here) {
+          const Value* selected = nullptr;
+          if (have_value) {
+            const Value& opts = options.get("options");
+            for (uint64_t o = 0; opts.is_array() && o < opts.size(); ++o)
+              if (opts.at(o).get("key").as_text() == value.as_text()) {
+                selected = &opts.at(o);
+                break;
+              }
+          }
+          if (selected) {
+            const Value& chosen = selected->get("inputs");
+            if (!self(self, chosen.get("required"), chosen.get("required").defined() ? Value() : Value(), true, full)) return false;
+            if (!self(self, chosen.get("optional"), Value(), false, full)) return false;
+          }
+        }
+      } else {
+        if (linked_here) continue;
+        Value named_value;
+        bool have_named = false;
+        if (widgets.is_object() && widgets.get(full).defined()) named_value = widgets.get(full), have_named = true;
+        else if (widgets_named.is_object() && widgets_named.get(full).defined()) named_value = widgets_named.get(full), have_named = true;
+        if (have_named) {
+          if (!set_input(full, named_value)) return say(error, "There is not enough memory for this workflow."), false;
+        } else if (spec.has_default && !inputs.has(full)) {
+          if (!set_input(full, spec.default_value)) return say(error, "There is not enough memory for this workflow."), false;
+        } else if (required && !inputs.has(full)) {
+          if (options.get("socketless").as_bool()) {
+            if (!set_input(full, Value::null())) return say(error, "There is not enough memory for this workflow."), false;
+          } else {
+            return missing_input(full);
+          }
+        }
+      }
+    }
+    return true;
+  };
+
   const char* sections[] = {"required", "optional"};
   for (const char* section_name : sections) {
     const bool required = section_name[0] == 'r';
     const Value& section = schema.get("input").get(section_name);
-    if (!section.is_object()) continue;
     const Value& order = schema.get("input_order").get(section_name);
-    const uint64_t count = order.is_array() ? order.size() : section.size();
-    for (uint64_t i = 0; i < count; ++i) {
-      const StringView name = order.is_array() ? order.at(i).as_text() : section.key_at(i);
-      if (name.empty()) continue;
-      const Value& spec_value = section.get(name);
-      InputSpec spec;
-      read_input_spec(spec_value, &spec);
-      const bool linked_here = is_linked(name);
-      if (spec.widget) {
-        Value value;
-        bool have_value = false;
-        if (named_values || widgets_named.is_object()) {
-          if (widgets.is_object() && widgets.get(name).defined()) value = widgets.get(name), have_value = true;
-          else if (widgets_named.is_object() && widgets_named.get(name).defined()) value = widgets_named.get(name), have_value = true;
-        } else if (widgets.is_array()) {
-          if (widget_index < widgets.size()) {
-            value = widgets.at(widget_index++);
-            have_value = true;
-            if (spec.control_after_generate && widget_index < widgets.size() && widgets.at(widget_index).is_text() && is_control_keyword(widgets.at(widget_index).as_text())) ++widget_index;
-          }
-        }
-        if (linked_here) continue;
-        if (have_value) {
-          Value stored = value;
-          if (value.is_array()) {
-            Value wrapped = Value::object(a);
-            if (!wrapped.defined() || !wrapped.set("__value__", value)) return say(error, "There is not enough memory for this workflow."), false;
-            stored = wrapped;
-          }
-          if (!inputs.set(name, stored)) return say(error, "There is not enough memory for this workflow."), false;
-        } else if (spec.has_default) {
-          if (!inputs.set(name, spec.default_value)) return say(error, "There is not enough memory for this workflow."), false;
-        } else if (required) {
-          return (error->clear(), error->append("The node \"") && error->append(fn.id.view()) && error->append("\" (") && error->append(type) && error->append(") needs the input \"") && error->append(name) && error->append("\".")), false;
-        }
-      } else {
-        if (linked_here) continue;
-        if (spec.has_default && !inputs.has(name)) {
-          if (!inputs.set(name, spec.default_value)) return say(error, "There is not enough memory for this workflow."), false;
-        } else if (required && !inputs.has(name)) {
-          return (error->clear(), error->append("The node \"") && error->append(fn.id.view()) && error->append("\" (") && error->append(type) && error->append(") needs the input \"") && error->append(name) && error->append("\".")), false;
-        }
-      }
-    }
+    if (!process_section(process_section, section, order, required, StringView())) return false;
   }
 
   *out = Value::object(a);

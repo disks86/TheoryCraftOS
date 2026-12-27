@@ -933,18 +933,52 @@ bool ToolBox::comfy_run(const Value& arguments, const bool* cancel, String* out)
   String saved(allocator_), failed_files(allocator_);
   uint32_t kept = 0;
   const Value& outputs = entry.get("outputs");
-  constexpr struct { const char* key, *folder; } kKinds[] = {{"images", "Pictures"}, {"gifs", "Pictures"}, {"audio", "Audio"}, {"video", "Video"}};
+  const auto has_text = [](StringView text, StringView word) {
+    if (word.empty() || word.size() > text.size()) return false;
+    for (uint64_t i = 0; i + word.size() <= text.size(); ++i) {
+      uint64_t j = 0;
+      while (j < word.size() && lower(text[i + j]) == lower(word[j])) ++j;
+      if (j == word.size()) return true;
+    }
+    return false;
+  };
+  const auto folder_for = [&](StringView key, StringView filename) {
+    StringView ext;
+    const uint64_t dot = filename.rfind('.');
+    if (dot != StringView::npos && dot + 1 < filename.size() && filename.size() - dot <= 9) ext = filename.without_prefix(dot + 1);
+    char low[9] = {};
+    for (uint64_t i = 0; i < ext.size(); ++i) low[i] = lower(ext[i]);
+    const StringView e(low, ext.size());
+    const bool audio = has_text(key, "audio") || e == "mp3" || e == "wav" || e == "flac" || e == "ogg" || e == "m4a" || e == "aac" || e == "opus" || e == "aiff";
+    const bool video = !audio && (has_text(key, "video") || e == "mp4" || e == "webm" || e == "mov" || e == "mkv" || e == "avi" || e == "m4v" || e == "mpeg" || e == "mpg");
+    if (audio) return "Audio";
+    if (video) return "Video";
+    return "Pictures";
+  };
   for (uint64_t o = 0; o < outputs.size(); ++o) {
     const Value& node = outputs.at(o);
-    for (const auto& kind : kKinds) {
-      const Value& files_here = node.get(kind.key);
-      for (uint64_t j = 0; j < files_here.size(); ++j) {
+    for (uint64_t k = 0; k < node.size(); ++k) {
+      const StringView key = node.key_at(k);
+      if (key == "input_images") continue;      // previews of what went in, not results
+      const Value& files_here = node.at(k);
+      for (uint64_t j = 0; files_here.is_array() && j < files_here.size(); ++j) {
         const Value& item = files_here.at(j);
         const StringView filename = item.get("filename").as_text();
         if (filename.empty()) continue;
         String name(allocator_);
         const uint64_t slash = filename.rfind('/');
         if (!name.assign(slash == StringView::npos ? filename : filename.without_prefix(slash + 1)) || !filesystem::valid_name(name.view()) || filesystem::is_dot(name.view())) continue;
+        const uint64_t dot = name.view().rfind('.');
+        StringView ext;
+        if (dot != StringView::npos && dot + 1 < name.size() && name.size() - dot <= 9) ext = name.view().without_prefix(dot + 1);
+        char low_ext[9] = {};
+        for (uint64_t i = 0; i < ext.size(); ++i) low_ext[i] = lower(ext[i]);
+        const StringView e(low_ext, ext.size());
+        const bool known_media = e == "png" || e == "jpg" || e == "jpeg" || e == "webp" || e == "bmp" || e == "gif" || e == "tif" || e == "tiff" || e == "mp3" || e == "wav" || e == "flac" ||
+                                 e == "ogg" || e == "m4a" || e == "aac" || e == "opus" || e == "aiff" || e == "mp4" || e == "webm" || e == "mov" || e == "mkv" || e == "avi" || e == "m4v" ||
+                                 e == "mpeg" || e == "mpg";
+        const bool known_key = key == "images" || key == "gifs" || key == "audio" || key == "video";
+        if (!known_media && !known_key) continue;
         String url(allocator_), enc(allocator_);
         if (!(url.assign(server.view()) && url.append("/view?filename=") && comfy_url_encode(filename, &enc) && url.append(enc.view()) && url.append("&subfolder=") &&
               comfy_url_encode(item.get("subfolder").as_text(), &enc) && url.append(enc.view()) && url.append("&type=") &&
@@ -957,11 +991,10 @@ bool ToolBox::comfy_run(const Value& arguments, const bool* cancel, String* out)
           continue;
         }
         String folder(allocator_);
-        if (!(folder.assign(layout::kDesktop) && folder.push_back('/') && folder.append(kind.folder) && shared::make_folders(*host_.files, folder.view()))) {
+        if (!(folder.assign(layout::kDesktop) && folder.push_back('/') && folder.append(folder_for(key, filename)) && shared::make_folders(*host_.files, folder.view()))) {
           (void)(failed_files.append("\n  ") && failed_files.append(filename) && failed_files.append(" (could not make the folder for it)"));
           continue;
         }
-        const uint64_t dot = name.view().rfind('.');
         const StringView stem = dot == StringView::npos || dot == 0 ? name.view() : name.view().first(dot);
         const StringView extension = dot == StringView::npos || dot == 0 ? StringView() : name.view().without_prefix(dot);
         String target(allocator_);

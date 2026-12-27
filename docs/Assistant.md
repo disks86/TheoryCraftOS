@@ -73,8 +73,9 @@ Windows and controls have numbers (`Control::serial()`) that are never used agai
 
 `src/Ai/ComfyUI` (tools in `src/Ai/Tools.cpp`) lets the assistant work with a local ComfyUI installation: it reads the workflows ComfyUI saves
 (its UI format with `nodes` and `links`, and the API prompt format `{id: {class_type, inputs}}`), converts a UI workflow into an API prompt with the
-ComfyUI server's `/object_info` (widgets, `control_after_generate`, linked inputs, reroutes, primitive nodes, Get/Set nodes, muted and bypassed nodes,
-and subgraphs with promoted widgets), queues it on the server, waits for it and saves the results.
+ComfyUI server's `/object_info` (widgets, `control_after_generate`, linked inputs, dynamic combo and autogrow `COMFY_*_V3` inputs, named widget values,
+socketless inputs, reroutes, primitive nodes, Get/Set nodes, muted and bypassed nodes, and subgraphs with promoted widgets), queues it on the server, waits for it
+and saves the results.
 
 - **Workflows from the ComfyUI repository**: `list_comfyui_workflows` searches `templates/index.json` of `Comfy-Org/workflow_templates` (the repository
   ComfyUI's own template browser uses); `download_comfyui_workflow` fetches `templates/<name>.json` into `/Desktop/Documents/ComfyUI/`. `open_comfyui_workflow`
@@ -84,7 +85,8 @@ and subgraphs with promoted widgets), queues it on the server, waits for it and 
   template model lists carry the address and hash. Old-style loaders that name a model without an address can be downloaded by name with a URL the model supplies.
 - **Running**: `run_comfyui_workflow` talks to a ComfyUI server at `http://127.0.0.1:8188` by default (`ToolHost::comfyui_server`, `ToolHost::comfyui_folder`):
   `GET /object_info`, `POST /upload/image` for pictures a `LoadImage` node names that are files on this computer, `POST /prompt`, `GET /history/<id>` while it
-  runs (up to an hour, watching `cancel`), and `GET /view` for each output. Pictures and GIFs go to `/Desktop/Pictures`, sounds to `/Desktop/Audio`, videos to
+  runs (up to an hour, watching `cancel`), and `GET /view` for each output. Every file list in an output entry is saved (for example `images`, `a_images`, `b_images`,
+  `audio`, `video`); previews of inputs (`input_images`) are skipped. Pictures and GIFs go to `/Desktop/Pictures`, sounds to `/Desktop/Audio`, videos to
   `/Desktop/Video`; an existing file is not overwritten, a number is added to the name. There is no diffusion engine in this system: the workflow runs on a
   ComfyUI server the user has running.
 - **Limits**: the index may be 32 MiB, workflow files and `/object_info` 64 MiB, a model's address is checked to be `http://` or `https://`, model names may not
@@ -163,14 +165,18 @@ models under `/Linux/opt/ComfyUI/models/<directory>/` (`filesystem::layout::kCom
   Pixtral and others. Files that hold the encoder and the language model in one (some of Ollama's own) are used for text only.
 - Ultravox was checked with speech of up to 11 seconds.
 - The conversation shows an attachment's name, not the picture.
-- ComfyUI workflows and tools are tested against a pretended ComfyUI server and a made-up `/object_info`; they have not been tried against a running ComfyUI
-  server here, and real ComfyUI installations may differ in details of `/object_info`, uploaded image names or history entries.
+- ComfyUI workflows and tools are tested against a pretended server in the host tests, and were also tried against a real local ComfyUI 0.50.0 (CPU) server:
+  `/object_info` (1174 nodes), template download, HTTPS model download into its models folder, a simple image workflow, the multi-subgraph `basic_image_color_adjustment`
+  template (GLSL shader nodes), `ImageCompare` output names, and server validation and execution errors. Of the 583 repository templates whose nodes the base
+  server has, 573 convert; the other 10 need ComfyUI front-end-only 3D viewport state (`Load3D`, `Preview3DAdvanced`) or have a stray unconnected node missing a
+  required input. Templates with custom nodes that are not installed are not counted.
 
 ## Tests
 
 - `tests/run_host_tests.sh AiEngineTest AiMediaTest AiAssistantTest AiModelStoreTest AiTemplateTest ComfyUITest UiGuideTest`: arithmetic, files (cut short and with bits
   flipped), streaming against a whole model, the neural unit's path, the encoders against the same calculation written down plainly, downloads, templates, ComfyUI
-  workflows (reading, conversion, template repository, tools with a pretended server, damaged files), the service with real threads (also ThreadSanitizer), the window.
+  workflows (reading, conversion including dynamic combos, autogrow, socketless and bypassed links, template repository, tools with a pretended server and
+  different output key names, damaged files), the service with real threads (also ThreadSanitizer), the window.
 - `tests/ai_run.sh [--chat] <model.gguf> "..."`: a real model on the development machine's GPU or CPU; `--chat <model.gguf> --media <mmproj.gguf> --file <picture or
   recording> "..."` gives it something to see or hear. `--measure-iq` works out the tables of the IQ weight types (`src/Ai/IqTables.inc`) from a model
   in two forms.

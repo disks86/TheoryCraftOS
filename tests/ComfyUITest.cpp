@@ -148,7 +148,11 @@ static const char* kObjectInfo =
     R"("Echo":{"input":{"required":{"text":["STRING"]}},"input_order":{"required":["text"]}},)"
     R"("LoadImage":{"input":{"required":{"image":[["a.png","b.png"]]}},"input_order":{"required":["image"]}},)"
     R"("SaveImage":{"input":{"required":{"images":["IMAGE"],"filename_prefix":["STRING",{"default":"ComfyUI"}]}},"input_order":{"required":["images","filename_prefix"]}},)"
-    R"("KSampler":{"input":{"required":{"seed":["INT",{"default":0,"control_after_generate":true}],"steps":["INT",{"default":20}],"cfg":["FLOAT",{"default":8.0}],"sampler_name":[["euler","dpmpp_2m"]],"scheduler":[["normal","karras"]],"positive":["CONDITIONING"]},"optional":{"denoise":["FLOAT",{"default":1.0}]}},"input_order":{"required":["seed","steps","cfg","sampler_name","scheduler","positive"],"optional":["denoise"]}})"
+    R"("KSampler":{"input":{"required":{"seed":["INT",{"default":0,"control_after_generate":true}],"steps":["INT",{"default":20}],"cfg":["FLOAT",{"default":8.0}],"sampler_name":[["euler","dpmpp_2m"]],"scheduler":[["normal","karras"]],"positive":["CONDITIONING"]},"optional":{"denoise":["FLOAT",{"default":1.0}]}},"input_order":{"required":["seed","steps","cfg","sampler_name","scheduler","positive"],"optional":["denoise"]}},)"
+    R"("DynamicComboNode":{"input":{"required":{"mode":["COMFY_DYNAMICCOMBO_V3",{"options":[{"key":"simple","inputs":{"required":{}}},{"key":"size","inputs":{"required":{"width":["INT",{"default":10}],"height":["INT",{"default":20}]}}}]}],"after":["INT",{"default":7}]}},"input_order":{"required":["mode","after"]}},)"
+    R"("AutoNode":{"input":{"required":{"images":["COMFY_AUTOGROW_V3",{"template":{"input":{"required":{"image":["IMAGE",{}]}},"prefix":"image","min":1,"max":3}}],"floats":["COMFY_AUTOGROW_V3",{"template":{"input":{"required":{"float":["FLOAT",{"default":0.0,"forceInput":true}]}},"prefix":"u_float","min":0,"max":3}}]}},"input_order":{"required":["images","floats"]}},)"
+    R"("Viewer":{"input":{"required":{"view":["IMAGECOMPARE",{"socketless":true}],"state":["VIEW_STATE",{}]}},"input_order":{"required":["view","state"]}},)"
+    R"("Sink":{"input":{"required":{"image":["IMAGE"]},"optional":{"extra":["IMAGE"]}},"input_order":{"required":["image"],"optional":["extra"]}})"
     R"(})";
 
 static const char* kGraph =
@@ -215,6 +219,38 @@ static void test_convert() {
   CHECK(!comfy_ui_to_api(g_pool, missing, info, &made, &error) && !error.empty() && error.view().contains("Echo"));
   const Value unknown = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"NoSuchNode","inputs":[],"widgets_values":[]}],"links":[]})");
   CHECK(!comfy_ui_to_api(g_pool, unknown, info, &made, &error) && error.view().contains("NoSuchNode"));
+  // Dynamic combo widgets: nested inputs follow their choice (by position or by name); autogrow inputs use group.item names.
+  const Value combo = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"DynamicComboNode","widgets_values":["size",30,40,9]},{"id":2,"type":"DynamicComboNode","widgets_values_named":{"mode":"size","mode.width":123,"mode.height":456,"after":7}}],"links":[]})");
+  CHECK(comfy_ui_to_api(g_pool, combo, info, &made, &error) && made.get("1").get("inputs").get("mode").as_text() == StringView("size") &&
+        made.get("1").get("inputs").get("mode.width").as_int() == 30 && made.get("1").get("inputs").get("mode.height").as_int() == 40 &&
+        made.get("1").get("inputs").get("after").as_int() == 9 && made.get("2").get("inputs").get("mode.width").as_int() == 123 &&
+        made.get("2").get("inputs").get("mode.height").as_int() == 456 && made.get("2").get("inputs").get("after").as_int() == 7);
+  const Value simple_combo = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"DynamicComboNode","widgets_values":["simple",9]}],"links":[]})");
+  CHECK(comfy_ui_to_api(g_pool, simple_combo, info, &made, &error) && made.get("1").get("inputs").get("after").as_int() == 9 && !made.get("1").get("inputs").get("mode.width").defined());
+  const Value grow = parse_json(g_pool, R"({"nodes":[)"
+      R"({"id":1,"type":"LoadImage","widgets_values":["a.png"],"outputs":[{"type":"IMAGE"}]},)"
+      R"({"id":2,"type":"PrimitiveNode","widgets_values":[2.5],"outputs":[{"type":"FLOAT"}]},)"
+      R"({"id":3,"type":"AutoNode","inputs":[{"name":"images.image0","type":"IMAGE","link":1},{"name":"floats.u_float0","type":"FLOAT","link":2}],"widgets_values":[]})"
+      R"(],"links":[[1,1,0,3,0,"IMAGE"],[2,2,0,3,1,"FLOAT"]]})");
+  CHECK(comfy_ui_to_api(g_pool, grow, info, &made, &error));
+  if (made.get("3").defined()) {
+    const Value& grown = made.get("3").get("inputs");
+    CHECK(grown.get("images.image0").is_array() && grown.get("images.image0").at(0).as_text() == StringView("1") && fabs(grown.get("floats.u_float0").as_number() - 2.5) < 1e-9 &&
+          !grown.get("images.image1").defined() && !grown.get("floats.u_float1").defined());
+  }
+  const Value grow_missing = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"AutoNode","inputs":[],"widgets_values":[]}],"links":[]})");
+  CHECK(!comfy_ui_to_api(g_pool, grow_missing, info, &made, &error) && error.view().contains("images.image0"));
+  // Socketless required inputs get null when empty; named values work for inputs that are not widgets.
+  const Value viewer = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"Viewer","widgets_values_named":{"state":"open"}}],"links":[]})");
+  CHECK(comfy_ui_to_api(g_pool, viewer, info, &made, &error) && made.get("1").get("inputs").get("view").is_null() &&
+        str(made.get("1").get("inputs").get("state").as_text()) == "open");
+  // A link from a bypassed node with no matching input is left out when its target input is optional.
+  const Value dropped = parse_json(g_pool, R"({"nodes":[)"
+      R"({"id":1,"type":"LoadImage","widgets_values":["a.png"],"outputs":[{"type":"IMAGE"}]},)"
+      R"({"id":2,"type":"LoadImage","mode":4,"widgets_values":["b.png"],"outputs":[{"type":"IMAGE"}]},)"
+      R"({"id":3,"type":"Sink","inputs":[{"name":"image","type":"IMAGE","link":1},{"name":"extra","type":"IMAGE","link":2}]})"
+      R"(],"links":[[1,1,0,3,0,"IMAGE"],[2,2,0,3,1,"IMAGE"]]})");
+  CHECK(comfy_ui_to_api(g_pool, dropped, info, &made, &error) && made.get("3").get("inputs").get("image").is_array() && !made.get("3").get("inputs").get("extra").defined());
   // A damaged link and an API workflow.
   const Value broken = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"Echo","inputs":[{"name":"text","type":"STRING","link":99}]}],"links":[]})");
   CHECK(!comfy_ui_to_api(g_pool, broken, info, &made, &error) && !error.view().empty());
@@ -381,6 +417,21 @@ static void test_tools() {
   const std::string ran2 = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})");
   CHECK(ran2.find("/Desktop/Pictures/out-1.png") != std::string::npos && exists(fs, "/Desktop/Pictures/out-1.png") && get(fs, "/Desktop/Pictures/out-1.png") == "PNGDATA");
 
+  // Results with other output key names (a_images, b_images), sounds and videos; previews of inputs are not results.
+  net.gets[server + "/history/job-3"] = R"({"job-3":{"outputs":{"3":{"a_images":[{"filename":"side-a.png","subfolder":"","type":"temp"}],"b_images":[{"filename":"side-b.png","subfolder":"","type":"temp"}],"input_images":[{"filename":"went-in.png","subfolder":"","type":"temp"}],"histogram":[1,2,3]},"4":{"audio":[{"filename":"tone.wav","subfolder":"","type":"output"}],"video":[{"filename":"clip.mp4","subfolder":"","type":"output"}]}},"status":{"status_str":"success","completed":true,"messages":[]}}})";
+  for (const char* u : {"side-a.png", "side-b.png", "went-in.png", "tone.wav", "clip.mp4"}) {
+    std::string query = "filename=";
+    query += u;
+    query += "&subfolder=&type=";
+    query += (std::string(u).find("side-") == 0 || std::string(u) == "went-in.png") ? "temp" : "output";
+    net.gets[server + "/view?" + query] = std::string("DATA-") + u;
+  }
+  net.posts[server + "/prompt"] = {200, R"({"prompt_id":"job-3","number":3,"node_errors":{}})"};
+  const std::string many = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})");
+  CHECK(many.find("/Desktop/Pictures/side-a.png") != std::string::npos && many.find("/Desktop/Pictures/side-b.png") != std::string::npos &&
+        many.find("/Desktop/Audio/tone.wav") != std::string::npos && many.find("/Desktop/Video/clip.mp4") != std::string::npos && many.find("went-in.png") == std::string::npos);
+  CHECK(get(fs, "/Desktop/Pictures/side-a.png") == "DATA-side-a.png" && get(fs, "/Desktop/Audio/tone.wav") == "DATA-tone.wav" && get(fs, "/Desktop/Video/clip.mp4") == "DATA-clip.mp4" &&
+        !exists(fs, "/Desktop/Pictures/went-in.png"));
   // A server that refuses the prompt says why; a failed job says why.
   net.posts[server + "/prompt"] = {400, R"({"error":{"type":"prompt_outputs_failed_validation","message":"Prompt outputs failed validation"},"node_errors":{"3":{"errors":[{"message":"Value not in list","details":"ckpt_name"}]}}})"};
   const std::string refused = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})", false);
