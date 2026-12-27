@@ -131,6 +131,13 @@ inline constexpr const char* kAssistantSettings = "/AppStore/Assistant/settings.
 inline constexpr const char* kAssistantChats = "/AppStore/Assistant/Chats";
 inline constexpr const char* kAssistantAttachments = "/AppStore/Assistant/Attachments";      // copies of the pictures and recordings in conversations
 inline constexpr const char* kAssistantModels = "/AppStore/Assistant/Models";
+// The local ComfyUI installation (a Linux program under /Linux/opt/ComfyUI; Ai/ComfyUI.hpp): its models, inputs and outputs, and where the assistant keeps
+// the ComfyUI workflows it downloads for the user.
+inline constexpr const char* kComfyUIFolder = "/Linux/opt/ComfyUI";
+inline constexpr const char* kComfyUIModels = "/Linux/opt/ComfyUI/models";
+inline constexpr const char* kComfyUIInput = "/Linux/opt/ComfyUI/input";
+inline constexpr const char* kComfyUIOutput = "/Linux/opt/ComfyUI/output";
+inline constexpr const char* kComfyUIWorkflows = "/Desktop/Documents/ComfyUI";
 
 // The Maps application (src/Maps; the "Maps" application's folder): the downloaded maps, each a PMTiles file with a .json beside it that says what it is, the
 // list of what can be downloaded, and where the map was when the window was last closed.

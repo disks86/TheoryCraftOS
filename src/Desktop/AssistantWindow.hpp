@@ -110,6 +110,7 @@ class AssistantWindow : public gui::Frame {
   gui::Button& cancel_button() { return cancel_; }
   gui::ProgressBar& progress_bar() { return progress_; }
   gui::CheckBox& web_box() { return tool_web_; }
+  gui::CheckBox& comfyui_box() { return tool_comfyui_; }
   gui::CheckBox& files_box() { return tool_files_; }
   gui::CheckBox& processor_box() { return processor_; }
   gui::DropDown& context_box() { return context_; }
@@ -173,7 +174,7 @@ class AssistantWindow : public gui::Frame {
   // user's change only where they differ from how they were filled.
   struct Choices {
     int32_t model = -1, context = -1, memory = -1;
-    bool think = false, processor = false, files = false, applications = false, web = false;
+    bool think = false, processor = false, files = false, applications = false, web = false, comfyui = false;
   };
   Choices choices() const;
   void show_status();
@@ -257,7 +258,7 @@ class AssistantWindow : public gui::Frame {
   gui::TextEditor instructions_;
   gui::Button apply_;
   gui::DropDown context_, memory_;
-  gui::CheckBox think_, processor_, tool_files_, tool_applications_, tool_web_;
+  gui::CheckBox think_, processor_, tool_files_, tool_applications_, tool_web_, tool_comfyui_;
   gui::Paragraph privacy_;
 
   gui::MessageDialog ask_;

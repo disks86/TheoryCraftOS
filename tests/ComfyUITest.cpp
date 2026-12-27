@@ -1,0 +1,447 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// Host-side tests for ComfyUI workflows (src/Ai/ComfyUI.hpp): reading the UI and API formats, the template repository, the conversion of UI workflows into
+// API prompts with a pretended /object_info, and the assistant's tools with a pretended ComfyUI server and network. Also damages workflow texts.
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <map>
+#include <string>
+#include <vector>
+#include "Ai/ComfyUI.hpp"
+#include "Ai/Tools.hpp"
+#include "Crypto/Crypto.hpp"
+#include "Desktop/AppMan/InstallFiles.hpp"
+#include "FileSystem/Ram/RamFileSystem.hpp"
+#include "FileSystem/SystemLayout.hpp"
+
+using namespace ai;
+using filesystem::Status;
+namespace layout = filesystem::layout;
+
+static int g_failed = 0, g_checks = 0;
+#define CHECK(...) do { ++g_checks; if (!(__VA_ARGS__)) { printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); ++g_failed; } } while (0)
+
+struct TestAllocator final : allocators::IAllocator {
+  int64_t live = 0;
+  int64_t left = -1;
+  void* allocate(uint64_t size) override { return allocate_aligned(size, 64); }
+  void* allocate_aligned(uint64_t size, uint64_t alignment) override {
+    if (left == 0) return nullptr;
+    if (left > 0) --left;
+    const uint64_t a = alignment < 64 ? 64 : alignment;
+    if (size > (uint64_t{1} << 32)) return nullptr;
+    void* p = aligned_alloc(a, (size + a - 1) & ~(a - 1));
+    if (p) ++live;
+    return p;
+  }
+  void deallocate(void* p) override {
+    if (p) --live;
+    free(p);
+  }
+};
+static TestAllocator g_pool;
+
+static std::string str(StringView v) { return std::string(v.data(), v.size()); }
+static StringView view(const std::string& s) { return StringView(s.data(), s.size()); }
+
+static void put(filesystem::IFileSystem& fs, const char* path, const std::string& bytes) {
+  UniquePointer<filesystem::IFile> f;
+  uint64_t done = 0;
+  CHECK(fs.open_file(path, filesystem::OpenMode::CreateTruncate, &f) == Status::Ok &&
+        f->write(0, ConstByteView(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()), &done) == Status::Ok && done == bytes.size());
+}
+static bool exists(filesystem::IFileSystem& fs, const char* path) {
+  filesystem::DirectoryEntry entry;
+  return fs.stat(path, &entry) == Status::Ok;
+}
+static std::string get(filesystem::IFileSystem& fs, const char* path) {
+  UniquePointer<filesystem::IFile> f;
+  if (fs.open_file(path, filesystem::OpenMode::Read, &f) != Status::Ok) return "(none)";
+  std::string out(f->size(), 0);
+  uint64_t done = 0;
+  if (f->read(0, ByteView(reinterpret_cast<uint8_t*>(out.data()), out.size()), &done) != Status::Ok || done != out.size()) return "(unreadable)";
+  return out;
+}
+
+// --- Names ------------------------------------------------------------------
+
+static void test_names() {
+  CHECK(comfy_valid_template_name("image_z_image_turbo") && comfy_valid_template_name("image_z-image.v2") && !comfy_valid_template_name("") && !comfy_valid_template_name("../evil") &&
+        !comfy_valid_template_name("a/b") && !comfy_valid_template_name(".hidden") && !comfy_valid_template_name("a..b"));
+  CHECK(comfy_valid_model_directory("checkpoints") && comfy_valid_model_directory("text_encoders") && comfy_valid_model_directory("vae") && !comfy_valid_model_directory("audio") &&
+        !comfy_valid_model_directory("../models") && !comfy_valid_model_directory(""));
+  CHECK(comfy_valid_model_name("qwen_3_4b.safetensors") && comfy_valid_model_name("sub folder/model file.safetensors") && !comfy_valid_model_name("/etc/passwd") &&
+        !comfy_valid_model_name("a/../b") && !comfy_valid_model_name("a//b") && !comfy_valid_model_name("a\\b") && !comfy_valid_model_name("./x") && !comfy_valid_model_name(""));
+  String out(g_pool);
+  CHECK(comfy_normalize_server(" http://127.0.0.1:8188///", &out) && str(out) == "http://127.0.0.1:8188" && comfy_normalize_server("https://comfy.example", &out) &&
+        !comfy_normalize_server("ftp://x", &out) && !comfy_normalize_server("http://", &out) && !comfy_normalize_server("http://a b", &out) && !comfy_normalize_server("http://x/?q", &out));
+  CHECK(comfy_url_encode("out file+1.png", &out) && str(out) == "out%20file%2B1.png" && comfy_url_encode("a/b", &out) && str(out) == "a%2Fb");
+}
+
+// --- Reading workflows and templates ----------------------------------------
+
+static const char* kWorkflow =
+    R"({"nodes":[{"id":1,"type":"LoadImage","mode":0,"widgets_values":["/Desktop/Pictures/in.png"],"inputs":[],"outputs":[{"type":"IMAGE"}]},)"
+    R"({"id":2,"type":"CLIPTextEncode","mode":0,"widgets_values":["a cat"],"properties":{"models":[{"name":"clip.safetensors","url":"https://example.com/clip.safetensors","directory":"text_encoders","hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","hash_type":"SHA256"}]},"inputs":[],"outputs":[{"type":"CONDITIONING"}]},)"
+    R"({"id":3,"type":"SaveImage","mode":0,"widgets_values":["prefix"],"inputs":[{"name":"images","type":"IMAGE","link":1}]},)"
+    R"({"id":4,"type":"Note","widgets_values":["just a note"]}],)"
+    R"("links":[[1,1,0,3,0,"IMAGE"]],"definitions":{"subgraphs":[]}})";
+
+static void test_parse() {
+  ComfyWorkflow w(g_pool);
+  String error(g_pool);
+  CHECK(parse_comfy_workflow(g_pool, kWorkflow, &w, &error) && !w.api_format && w.prompts.count() == 1 && str(w.prompts[0]) == "a cat");
+  CHECK(w.models.count() == 1 && str(w.models[0].name) == "clip.safetensors" && str(w.models[0].directory) == "text_encoders" &&
+        str(w.models[0].url) == "https://example.com/clip.safetensors" && str(w.models[0].sha256) == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+  CHECK(w.node_types.count() == 3);
+  for (const String& t : w.node_types) CHECK(str(t) != "Note");
+  // The API format, and the API prompt wrapped in {"prompt": ...}.
+  const char* api = R"({"3":{"class_type":"KSampler","inputs":{"seed":5,"cfg":7.5,"positive":["4",0]}},"4":{"class_type":"CLIPTextEncode","inputs":{"text":"a dog"}},"9":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"dream.safetensors"}}})";
+  CHECK(parse_comfy_workflow(g_pool, api, &w, &error) && w.api_format && w.prompts.count() == 1 && str(w.prompts[0]) == "a dog" && w.models.count() == 1 &&
+        str(w.models[0].name) == "dream.safetensors" && str(w.models[0].directory) == "checkpoints" && str(w.models[0].url).empty());
+  std::string wrapped = std::string("{\"prompt\":") + api + "}";
+  CHECK(parse_comfy_workflow(g_pool, view(wrapped), &w, &error) && w.api_format && w.prompts.count() == 1);
+  CHECK(!parse_comfy_workflow(g_pool, "not json", &w, &error) && !error.empty());
+  CHECK(!parse_comfy_workflow(g_pool, "{\"a\":1}", &w, &error) && !parse_comfy_workflow(g_pool, "[]", &w, &error) && !parse_comfy_workflow(g_pool, "", &w, &error));
+
+  // The template index.
+  const char* index =
+      R"([{"category":"image","title":"Image","templates":[)"
+      R"({"name":"image_z_image_turbo","title":"Z-Image Turbo","description":"Fast image generation","mediaType":"image","models":["qwen_3_4b.safetensors","z image"],"tags":["image","turbo"]},)"
+      R"({"name":"video_wan","title":"Wan Video","description":"Make a video","mediaType":"video","models":["wan.safetensors"],"tags":["video"]},)"
+      R"({"name":"../evil","title":"Bad"}]},)"
+      R"({"category":"audio","templates":[{"name":"audio_music","title":"Music","description":"Songs","mediaType":"audio"}]}])";
+  List<ComfyTemplate> all(g_pool);
+  CHECK(parse_comfy_template_index(g_pool, index, &all, &error) && all.count() == 3);
+  List<const ComfyTemplate*> found(g_pool);
+  CHECK(search_comfy_templates(all, "image z-image", 10, &found) && found.count() == 1 && str(found[0]->name) == "image_z_image_turbo");
+  CHECK(search_comfy_templates(all, "VIDEO", 10, &found) && found.count() == 1 && str(found[0]->name) == "video_wan");
+  CHECK(search_comfy_templates(all, "songs", 10, &found) && found.count() == 1 && str(found[0]->category) == "audio");
+  CHECK(search_comfy_templates(all, "", 2, &found) && found.count() == 2 && search_comfy_templates(all, "", 10, &found) && found.count() == 3);
+  CHECK(search_comfy_templates(all, "nothing here", 10, &found) && found.count() == 0);
+  CHECK(!parse_comfy_template_index(g_pool, "{}", &all, &error) && all.count() == 0);
+}
+
+// --- The UI format to the API prompt ----------------------------------------
+
+static const char* kObjectInfo =
+    R"({)"
+    R"("CLIPTextEncode":{"input":{"required":{"text":["STRING",{"multiline":true}]}},"input_order":{"required":["text"]}},)"
+    R"("Echo":{"input":{"required":{"text":["STRING"]}},"input_order":{"required":["text"]}},)"
+    R"("LoadImage":{"input":{"required":{"image":[["a.png","b.png"]]}},"input_order":{"required":["image"]}},)"
+    R"("SaveImage":{"input":{"required":{"images":["IMAGE"],"filename_prefix":["STRING",{"default":"ComfyUI"}]}},"input_order":{"required":["images","filename_prefix"]}},)"
+    R"("KSampler":{"input":{"required":{"seed":["INT",{"default":0,"control_after_generate":true}],"steps":["INT",{"default":20}],"cfg":["FLOAT",{"default":8.0}],"sampler_name":[["euler","dpmpp_2m"]],"scheduler":[["normal","karras"]],"positive":["CONDITIONING"]},"optional":{"denoise":["FLOAT",{"default":1.0}]}},"input_order":{"required":["seed","steps","cfg","sampler_name","scheduler","positive"],"optional":["denoise"]}})"
+    R"(})";
+
+static const char* kGraph =
+    R"({"nodes":[)"
+    R"({"id":1,"type":"PrimitiveNode","widgets_values":["a cat"],"outputs":[{"type":"STRING"}]},)"
+    R"({"id":2,"type":"CLIPTextEncode","inputs":[{"name":"text","type":"STRING","link":1,"widget":{"name":"text"}}],"widgets_values":[""],"outputs":[{"type":"CONDITIONING"}]},)"
+    R"({"id":3,"type":"KSampler","inputs":[{"name":"positive","type":"CONDITIONING","link":3}],"widgets_values":[42,"randomize",8,1.5,"euler","normal",0.75],"outputs":[{"type":"LATENT"}],"title":"Sampler"},)"
+    R"({"id":4,"type":"SetNode","inputs":[{"name":"value","link":4}],"widgets_values":["saved"]},)"
+    R"({"id":5,"type":"GetNode","widgets_values":["saved"],"outputs":[{"type":"CONDITIONING"}]},)"
+    R"({"id":6,"type":"Echo","inputs":[{"name":"text","type":"STRING","link":5}]},)"
+    R"({"id":7,"type":"Reroute","inputs":[{"name":"","type":"*","link":2}],"outputs":[{"type":"CONDITIONING"}]},)"
+    R"({"id":8,"type":"UpscaleImage","mode":4,"inputs":[{"name":"image","type":"STRING","link":6},{"name":"model_name","type":"STRING","link":null,"widget":{"name":"model_name"}}],"widgets_values":["x.pth"],"outputs":[{"type":"STRING"}]},)"
+    R"({"id":9,"type":"Note","widgets_values":["a note"]},)"
+    R"({"id":10,"type":"PrimitiveNode","widgets_values":["bypassed text"],"outputs":[{"type":"STRING"}]},)"
+    R"({"id":11,"type":"Echo","inputs":[{"name":"text","type":"STRING","link":7}]},)"
+    R"({"id":12,"type":"Echo","mode":2,"widgets_values":["muted"]},)"
+    R"({"id":13,"type":"sg-uuid","inputs":[{"name":"text","type":"STRING","link":null,"widget":{"name":"text"}}],"widgets_values":["promoted text"],"outputs":[{"type":"CONDITIONING"}]},)"
+    R"({"id":14,"type":"Echo","inputs":[{"name":"text","type":"STRING","link":8}]},)"
+    R"({"id":15,"type":"sg-uuid","inputs":[{"name":"text","type":"STRING","link":9}],"widgets_values":["ignored"],"outputs":[{"type":"CONDITIONING"}]},)"
+    R"({"id":16,"type":"PrimitiveNode","widgets_values":["linked text"],"outputs":[{"type":"STRING"}]},)"
+    R"({"id":17,"type":"Echo","inputs":[{"name":"text","type":"STRING","link":10}]})"
+    R"(],"links":[[1,1,0,2,0,"STRING"],[2,2,0,7,0,"CONDITIONING"],[3,7,0,3,0,"CONDITIONING"],[4,2,0,4,0,"CONDITIONING"],[5,2,0,6,0,"CONDITIONING"],)"
+    R"([6,10,0,8,0,"STRING"],[7,8,0,11,0,"STRING"],[8,13,0,14,0,"CONDITIONING"],[9,16,0,15,0,"STRING"],[10,15,0,17,0,"CONDITIONING"]],)"
+    R"("definitions":{"subgraphs":[{"id":"sg-uuid","widgets":[],"inputs":[{"name":"text","type":"STRING","linkIds":[20]}],"outputs":[{"name":"CONDITIONING","type":"CONDITIONING","linkIds":[21]}],)"
+    R"("inputNode":{"id":-10},"outputNode":{"id":-20},"nodes":[{"id":1,"type":"CLIPTextEncode","inputs":[{"name":"text","type":"STRING","link":20,"widget":{"name":"text"}}],"widgets_values":["inner default"],"outputs":[{"type":"CONDITIONING"}]}],)"
+    R"("links":[{"id":20,"origin_id":-10,"origin_slot":0,"target_id":1,"target_slot":0,"type":"STRING"},{"id":21,"origin_id":1,"origin_slot":0,"target_id":-20,"target_slot":0,"type":"CONDITIONING"}]}]}})";
+
+static void test_convert() {
+  const Value info = parse_json(g_pool, kObjectInfo), graph = parse_json(g_pool, kGraph);
+  CHECK(info.is_object() && graph.is_object());
+  Value api;
+  String error(g_pool);
+  CHECK(comfy_ui_to_api(g_pool, graph, info, &api, &error) && api.is_object());
+  if (!api.is_object()) return;
+  // A widget input linked from a PrimitiveNode through nothing; a widget that is ignored; control_after_generate skipped; KSampler defaults filled.
+  CHECK(str(api.get("2").get("inputs").get("text").as_text()) == "a cat");
+  const Value& sampler = api.get("3").get("inputs");
+  CHECK(sampler.get("seed").as_int() == 42 && sampler.get("steps").as_int() == 8 && fabs(sampler.get("cfg").as_number() - 1.5) < 1e-9 &&
+        str(sampler.get("sampler_name").as_text()) == "euler" && str(sampler.get("scheduler").as_text()) == "normal" && fabs(sampler.get("denoise").as_number() - 0.75) < 1e-9);
+  CHECK(sampler.get("positive").is_array() && sampler.get("positive").at(0).as_text() == StringView("2") && sampler.get("positive").at(1).as_int() == 0);
+  CHECK(str(api.get("3").get("_meta").get("title").as_text()) == "Sampler" && str(api.get("3").get("class_type").as_text()) == "KSampler");
+  // Reroute, Get/Set, bypassed node, subgraph with a promoted widget and with a linked input.
+  const Value& echo6 = api.get("6").get("inputs").get("text");
+  CHECK(echo6.is_array() && echo6.at(0).as_text() == StringView("2") && echo6.at(1).as_int() == 0);
+  CHECK(str(api.get("11").get("inputs").get("text").as_text()) == "bypassed text");
+  CHECK(str(api.get("13:1").get("inputs").get("text").as_text()) == "promoted text");
+  const Value& echo14 = api.get("14").get("inputs").get("text");
+  CHECK(echo14.is_array() && echo14.at(0).as_text() == StringView("13:1") && echo14.at(1).as_int() == 0);
+  CHECK(str(api.get("15:1").get("inputs").get("text").as_text()) == "linked text");
+  const Value& echo17 = api.get("17").get("inputs").get("text");
+  CHECK(echo17.is_array() && echo17.at(0).as_text() == StringView("15:1") && echo17.at(1).as_int() == 0);
+  // Virtual, muted and bypassed nodes make no API nodes.
+  for (const char* gone : {"1", "4", "5", "7", "8", "9", "10", "12", "13", "15", "16"}) CHECK(!api.get(gone).defined());
+  // SaveImage gets the default of its widget-less-by-name input.
+  const Value save_graph = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"LoadImage","widgets_values":["b.png"]},{"id":2,"type":"SaveImage","inputs":[{"name":"images","type":"IMAGE","link":1}],"widgets_values":["mine"]}],"links":[[1,1,0,2,0,"IMAGE"]]})");
+  Value save_api;
+  CHECK(comfy_ui_to_api(g_pool, save_graph, info, &save_api, &error) && str(save_api.get("1").get("inputs").get("image").as_text()) == "b.png" &&
+        str(save_api.get("2").get("inputs").get("filename_prefix").as_text()) == "mine" && save_api.get("2").get("inputs").get("images").is_array());
+  // Missing widget value falls back to the schema default; missing required input is an error.
+  const Value defaults = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"LoadImage","widgets_values":["a.png"]},{"id":2,"type":"SaveImage","inputs":[{"name":"images","type":"IMAGE","link":1}],"widgets_values":[]}],"links":[[1,1,0,2,0,"IMAGE"]]})");
+  Value made;
+  CHECK(comfy_ui_to_api(g_pool, defaults, info, &made, &error) && str(made.get("2").get("inputs").get("filename_prefix").as_text()) == "ComfyUI");
+  const Value missing = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"Echo","inputs":[],"widgets_values":[]}],"links":[]})");
+  CHECK(!comfy_ui_to_api(g_pool, missing, info, &made, &error) && !error.empty() && error.view().contains("Echo"));
+  const Value unknown = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"NoSuchNode","inputs":[],"widgets_values":[]}],"links":[]})");
+  CHECK(!comfy_ui_to_api(g_pool, unknown, info, &made, &error) && error.view().contains("NoSuchNode"));
+  // A damaged link and an API workflow.
+  const Value broken = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"Echo","inputs":[{"name":"text","type":"STRING","link":99}]}],"links":[]})");
+  CHECK(!comfy_ui_to_api(g_pool, broken, info, &made, &error) && !error.view().empty());
+  const Value already = parse_json(g_pool, R"({"5":{"class_type":"Echo","inputs":{"text":"x"}}})");
+  CHECK(comfy_ui_to_api(g_pool, already, Value(), &made, &error) && str(made.get("5").get("class_type").as_text()) == "Echo");
+}
+
+// --- The prettended network and server ---------------------------------------
+
+struct FakeNet final : IModelNetwork {
+  std::map<std::string, std::string> gets, downloads;
+  std::map<std::string, std::pair<uint32_t, std::string>> posts;
+  std::vector<std::string> post_bodies, asked;
+  bool offline = false;
+  bool fetch(StringView url, StringView, uint64_t max_bytes, String* body, uint32_t* status) override {
+    const std::string key = str(url);
+    asked.push_back(key);
+    if (offline) return *status = 0, false;
+    const auto it = gets.find(key);
+    *status = it == gets.end() ? 404 : 200;
+    const std::string text = it == gets.end() ? "{}" : it->second;
+    return text.size() <= max_bytes && body->assign(view(text));
+  }
+  bool post(StringView url, StringView, ConstByteView body, uint64_t, String* answer, uint32_t* status) override {
+    const std::string key = str(url);
+    asked.push_back("POST " + key);
+    post_bodies.push_back(str(StringView(body)));
+    if (offline) return *status = 0, false;
+    const auto it = posts.find(key);
+    *status = it == posts.end() ? 404 : it->second.first;
+    return answer->assign(view(it == posts.end() ? std::string("{}") : it->second.second));
+  }
+  bool download(StringView url, uint64_t offset, uint64_t* start, Sink sink, void* context, const bool*) override {
+    const std::string key = str(url);
+    asked.push_back(key);
+    *start = 0;
+    if (offline) return false;
+    const auto it = downloads.find(key);
+    if (it == downloads.end() || offset != 0) return false;
+    const std::string& data = it->second;
+    return data.empty() || sink(context, ConstByteView(reinterpret_cast<const uint8_t*>(data.data()), data.size()));
+  }
+  StringView last_error() const override { return "the pretended network is down"; }
+};
+
+static std::string sha256_hex(const std::string& bytes) {
+  crypto::Hasher hasher(crypto::HashKind::Sha256);
+  hasher.update(ConstByteView(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()));
+  uint8_t digest[32] = {};
+  hasher.finish(digest);
+  constexpr const char* kHex = "0123456789abcdef";
+  std::string out;
+  for (uint32_t i = 0; i < 32; ++i) {
+    out += kHex[(digest[i] >> 4) & 15];
+    out += kHex[digest[i] & 15];
+  }
+  return out;
+}
+
+static void test_tools() {
+  filesystem::RamFileSystem fs(g_pool);
+  for (const char* folder : {"/Desktop", "/Desktop/Documents", "/Desktop/Pictures", "/Linux", "/Linux/opt", "/AppStore"}) CHECK(fs.create_directory(folder) == Status::Ok);
+  put(fs, "/Desktop/Pictures/in.png", "PICTUREBYTES");
+  put(fs, "/AppStore/private.txt", "secret");
+  FakeNet net;
+  const std::string index =
+      R"([{"category":"image","title":"Image","templates":[{"name":"image_z_image_turbo","title":"Z-Image Turbo","description":"Fast image generation","mediaType":"image","models":["clip.safetensors"],"tags":["image"]}]}])";
+  const std::string model_info =
+      R"({"LoadImage":{"input":{"required":{"image":[["a.png","b.png"]]}},"input_order":{"required":["image"]}},)"
+      R"("CLIPTextEncode":{"input":{"required":{"text":["STRING",{"multiline":true}]}},"input_order":{"required":["text"]}},)"
+      R"("SaveImage":{"input":{"required":{"images":["IMAGE"],"filename_prefix":["STRING",{"default":"ComfyUI"}]}},"input_order":{"required":["images","filename_prefix"]}}})";
+  const std::string server = "http://127.0.0.1:8188";
+  net.gets[kComfyUITemplatesIndexUrl] = index;
+  net.gets[std::string(kComfyUITemplatesUrl) + "image_z_image_turbo.json"] = kWorkflow;
+  net.gets[server + "/object_info"] = model_info;
+  net.gets[server + "/history/job-1"] =
+      R"({"job-1":{"outputs":{"3":{"images":[{"filename":"out.png","subfolder":"","type":"output"}]}},"status":{"status_str":"success","completed":true,"messages":[]}}})";
+  net.gets[server + "/view?filename=out.png&subfolder=&type=output"] = "PNGDATA";
+  net.posts[server + "/upload/image"] = {200, R"({"name":"in.png","subfolder":"","type":"input"})"};
+  net.posts[server + "/prompt"] = {200, R"({"prompt_id":"job-1","number":1,"node_errors":{}})"};
+  net.downloads["https://example.com/models/vae.safetensors"] = "MODELDATA";
+
+  ToolHost host;
+  host.files = &fs, host.network = &net;
+  ToolBox box(g_pool, host);
+  ToolChoice choice;
+  choice.comfyui = true;
+  const Value offered = box.definitions(choice);
+  bool names[5] = {};
+  for (uint64_t i = 0; i < offered.size(); ++i) {
+    const StringView n = offered.at(i).get("function").get("name").as_text();
+    names[0] |= n == "list_comfyui_workflows", names[1] |= n == "open_comfyui_workflow", names[2] |= n == "download_comfyui_workflow";
+    names[3] |= n == "download_comfyui_model", names[4] |= n == "run_comfyui_workflow";
+  }
+  for (const bool there : names) CHECK(there);
+  bool absent = true;
+  const Value off = box.definitions(ToolChoice{true, true, true, false});
+  for (uint64_t i = 0; i < off.size(); ++i) absent &= !off.at(i).get("function").get("name").as_text().starts_with("list_comfyui");
+  CHECK(absent);
+
+  // What the user is asked.
+  String q(g_pool);
+  const auto ask = [&](const ToolChoice& c, const char* name, const char* args) {
+    String question(g_pool);
+    return box.check(c, name, parse_json(g_pool, args), &question);
+  };
+  using Ask = ToolBox::Ask;
+  CHECK(ask(choice, "list_comfyui_workflows", "{}") == Ask::No);
+  CHECK(ask(ToolChoice{true, true, true, false}, "list_comfyui_workflows", "{}") == Ask::Refused);
+  CHECK(ask(choice, "download_comfyui_workflow", R"({"name":"image_z_image_turbo"})") == Ask::Yes);
+  CHECK(ask(choice, "download_comfyui_workflow", R"({"name":"../evil"})") == Ask::Refused);
+  CHECK(ask(choice, "download_comfyui_model", R"({"name":"vae.safetensors","directory":"vae","url":"https://example.com/models/vae.safetensors"})") == Ask::Yes);
+  CHECK(ask(choice, "download_comfyui_model", R"({"name":"vae.safetensors","directory":"../../etc","url":"https://example.com/x"})") == Ask::Refused);
+  CHECK(ask(choice, "download_comfyui_model", R"({"name":"vae.safetensors","directory":"vae","url":"file:///etc/passwd"})") == Ask::Refused);
+  CHECK(ask(choice, "download_comfyui_model", R"({"name":"../x","directory":"vae","url":"https://example.com/x"})") == Ask::Refused);
+  CHECK(ask(choice, "open_comfyui_workflow", R"({"path":"/Desktop/nope.json"})") == Ask::Refused);
+  CHECK(ask(choice, "run_comfyui_workflow", R"({"path":"/AppStore/private.txt"})") == Ask::Yes);
+  CHECK(ask(choice, "run_comfyui_workflow", R"({"path":"/AppStore/nothere.txt"})") == Ask::Refused);
+
+  const auto run = [&](const char* name, const char* args, bool works = true) {
+    String r(g_pool);
+    CHECK(box.run(name, parse_json(g_pool, args), nullptr, &r) == works && !r.empty());
+    return str(r);
+  };
+  const std::string listed = run("list_comfyui_workflows", R"({"query":"z-image"})");
+  CHECK(listed.find("image_z_image_turbo") != std::string::npos && listed.find("Z-Image Turbo") != std::string::npos && listed.find("workflows in the repository") != std::string::npos);
+  CHECK(run("list_comfyui_workflows", R"({"query":"nothingatall"})").find("No ComfyUI workflow") != std::string::npos);
+
+  // Downloading a template saves it where open_comfyui_workflow finds it.
+  const std::string downloaded = run("download_comfyui_workflow", R"({"name":"image_z_image_turbo"})");
+  CHECK(downloaded.find("/Desktop/Documents/ComfyUI/image_z_image_turbo.json") != std::string::npos && downloaded.find("text_encoders/clip.safetensors") != std::string::npos);
+  CHECK(exists(fs, "/Desktop/Documents/ComfyUI/image_z_image_turbo.json") && get(fs, "/Desktop/Documents/ComfyUI/image_z_image_turbo.json") == kWorkflow);
+  const std::string opened = run("open_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})");
+  CHECK(opened.find("UI workflow") != std::string::npos && opened.find("a cat") != std::string::npos && opened.find("text_encoders/clip.safetensors") != std::string::npos &&
+        opened.find("downloadable") != std::string::npos);
+  CHECK(run("open_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})") == opened);
+  run("download_comfyui_workflow", R"({"name":"missing_template"})", false);
+  run("open_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json/../x"})", false);
+  run("open_comfyui_workflow", R"({"path":"/AppStore/private.txt"})", false);
+  CHECK(exists(fs, "/AppStore/private.txt"));
+
+  // Downloading a model: where it goes, its checksum, and the failures.
+  const std::string model = run("download_comfyui_model", R"({"name":"vae.safetensors","directory":"vae","url":"https://example.com/models/vae.safetensors"})");
+  CHECK(model.find("/Linux/opt/ComfyUI/models/vae/vae.safetensors") != std::string::npos && exists(fs, "/Linux/opt/ComfyUI/models/vae/vae.safetensors") &&
+        get(fs, "/Linux/opt/ComfyUI/models/vae/vae.safetensors") == "MODELDATA");
+  for (const char* path : {"/Linux/opt/ComfyUI/models", "/Linux/opt/ComfyUI/models/vae"}) CHECK(exists(fs, path));
+  const std::string good_sha = sha256_hex("MODELDATA");
+  const std::string with_sha = R"({"name":"sub/big.safetensors","directory":"diffusion_models","url":"https://example.com/models/vae.safetensors","sha256":")" + good_sha + R"("})";
+  CHECK(run("download_comfyui_model", with_sha.c_str()).find("sub/big.safetensors") != std::string::npos && get(fs, "/Linux/opt/ComfyUI/models/diffusion_models/sub/big.safetensors") == "MODELDATA");
+  const std::string bad_sha = R"({"name":"bad.safetensors","directory":"vae","url":"https://example.com/models/vae.safetensors","sha256":"0000000000000000000000000000000000000000000000000000000000000000"})";
+  CHECK(run("download_comfyui_model", bad_sha.c_str(), false).find("SHA-256") != std::string::npos && !exists(fs, "/Linux/opt/ComfyUI/models/vae/bad.safetensors") &&
+        !exists(fs, "/Linux/opt/ComfyUI/models/vae/bad.safetensors.part"));
+  run("download_comfyui_model", R"({"name":"vae.safetensors","directory":"vae","url":"https://example.com/none.safetensors"})", false);
+  CHECK(!exists(fs, "/Linux/opt/ComfyUI/models/vae/vae.safetensors.part"));
+
+  // Running the downloaded workflow: conversion, picture upload, /prompt, /history and /view.
+  net.post_bodies.clear();
+  const std::string ran = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})");
+  CHECK(ran.find("/Desktop/Pictures/out.png") != std::string::npos && get(fs, "/Desktop/Pictures/out.png") == "PNGDATA");
+  CHECK(net.post_bodies.size() == 2 && net.post_bodies[0].find("filename=\"in.png\"") != std::string::npos && net.post_bodies[0].find("PICTUREBYTES") != std::string::npos &&
+        net.post_bodies[1].find("\"prompt\"") != std::string::npos && net.post_bodies[1].find("\"in.png\"") != std::string::npos &&
+        net.post_bodies[1].find("\"a cat\"") != std::string::npos && net.post_bodies[1].find("clients") == std::string::npos);
+  // The same output again gets another name; a second run finishes too.
+  const std::string ran2 = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})");
+  CHECK(ran2.find("/Desktop/Pictures/out-1.png") != std::string::npos && exists(fs, "/Desktop/Pictures/out-1.png") && get(fs, "/Desktop/Pictures/out-1.png") == "PNGDATA");
+
+  // A server that refuses the prompt says why; a failed job says why.
+  net.posts[server + "/prompt"] = {400, R"({"error":{"type":"prompt_outputs_failed_validation","message":"Prompt outputs failed validation"},"node_errors":{"3":{"errors":[{"message":"Value not in list","details":"ckpt_name"}]}}})"};
+  const std::string refused = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})", false);
+  CHECK(refused.find("Prompt outputs failed validation") != std::string::npos && refused.find("Value not in list") != std::string::npos);
+  net.gets[server + "/history/job-2"] = R"({"job-2":{"outputs":{},"status":{"status_str":"error","completed":true,"messages":[["execution_error",{"node_type":"KSampler","exception_message":"out of memory"}]]}}})";
+  net.posts[server + "/prompt"] = {200, R"({"prompt_id":"job-2","number":2,"node_errors":{}})"};
+  const std::string failed_job = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})", false);
+  CHECK(failed_job.find("out of memory") != std::string::npos);
+  // No server at all.
+  net.offline = true;
+  CHECK(run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})", false).find("Is ComfyUI running?") != std::string::npos);
+  CHECK(run("list_comfyui_workflows", "{}", false).find("Could not fetch") != std::string::npos);
+  CHECK(run("download_comfyui_model", R"({"name":"vae.safetensors","directory":"vae","url":"https://example.com/models/vae.safetensors"})", false).find("Could not download") != std::string::npos);
+  net.offline = false;
+  // A file that is not a workflow.
+  put(fs, "/Desktop/Documents/bad.json", "{not json");
+  CHECK(run("open_comfyui_workflow", R"({"path":"/Desktop/Documents/bad.json"})", false).find("Could not open") != std::string::npos);
+  run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/bad.json"})", false);
+}
+
+// --- Damaged workflows -------------------------------------------------------
+
+static void test_damaged() {
+  const Value info = parse_json(g_pool, kObjectInfo);
+  const std::string base = kGraph;
+  uint32_t seed = 12345;
+  const auto next = [&]() {
+    seed = seed * 1664525u + 1013904223u;
+    return seed >> 8;
+  };
+  String error(g_pool);
+  for (uint32_t round = 0; round < 400; ++round) {
+    std::string text = base;
+    if (round % 2 == 0) {
+      text.resize(next() % (text.size() + 1));      // (cut short)
+    } else {
+      for (uint32_t n = 1 + next() % 4; n > 0; --n) text[next() % text.size()] = static_cast<char>(next() & 0x7f);      // (bytes changed)
+    }
+    ComfyWorkflow w(g_pool);
+    if (!parse_comfy_workflow(g_pool, view(text), &w, &error)) continue;
+    Value api;
+    (void)comfy_ui_to_api(g_pool, w.document, info, &api, &error);
+  }
+  // Workflows whose links point nowhere, whose subgraphs loop, and with very deep nesting do not crash or hang.
+  const Value looped = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"Reroute","inputs":[{"name":"","link":1}],"outputs":[{"type":"*"}]},{"id":2,"type":"Reroute","inputs":[{"name":"","link":2}],"outputs":[{"type":"*"}]},{"id":3,"type":"Echo","inputs":[{"name":"text","type":"STRING","link":3}]}],"links":[[1,2,0,1,0,"*"],[2,1,0,2,0,"*"],[3,1,0,3,0,"STRING"]]})");
+  Value api;
+  CHECK(!comfy_ui_to_api(g_pool, looped, info, &api, &error) && error.view().contains("link into the node"));
+  const Value no_links = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"Echo","inputs":[{"name":"text","type":"STRING","link":5}]}],"links":[[1,9,0,1,0,"STRING"]]})");
+  CHECK(!comfy_ui_to_api(g_pool, no_links, info, &api, &error));
+  const Value empty = parse_json(g_pool, R"({"nodes":[],"links":[]})");
+  CHECK(!comfy_ui_to_api(g_pool, empty, info, &api, &error));
+  ComfyWorkflow odd(g_pool);
+  (void)parse_comfy_workflow(g_pool, R"({"nodes":[{"id":1}],"links":[]})", &odd, &error);
+}
+
+int main() {
+  test_names();
+  test_parse();
+  test_convert();
+  test_tools();
+  test_damaged();
+  printf("%s: %d checks, %d failed\n", g_failed ? "FAILED" : "PASSED", g_checks, g_failed);
+  return g_failed ? 1 : 0;
+}

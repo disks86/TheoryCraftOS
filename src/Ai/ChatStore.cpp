@@ -79,6 +79,7 @@ bool ChatStore::load_settings(AssistantSettings* out) {
   out->tools.files = v.get("tools").get("files").as_bool(first.tools.files);
   out->tools.applications = v.get("tools").get("applications").as_bool(first.tools.applications);
   out->tools.web = v.get("tools").get("web").as_bool(first.tools.web);
+  out->tools.comfyui = v.get("tools").get("comfyui").as_bool(first.tools.comfyui);
   return out->model.assign(v.get("model").as_text()) && out->instructions.assign(v.get("instructions").as_text());
 }
 
@@ -86,6 +87,7 @@ bool ChatStore::save_settings(const AssistantSettings& settings) {
   Value v = Value::object(allocator_), tools = Value::object(allocator_);
   String text(allocator_);
   return tools.set("files", Value::boolean(settings.tools.files)) && tools.set("applications", Value::boolean(settings.tools.applications)) && tools.set("web", Value::boolean(settings.tools.web)) &&
+         tools.set("comfyui", Value::boolean(settings.tools.comfyui)) &&
          v.set_text("model", settings.model) && v.set_text("instructions", settings.instructions) && v.set("context", Value::integer(settings.context)) &&
          v.set("device_memory", Value::integer(static_cast<int64_t>(settings.device_memory))) && v.set("only_processor", Value::boolean(settings.only_processor)) &&
          v.set("think", Value::boolean(settings.think)) && v.set("tools", tools) && write_json(v, JsonStyle{2, false}, &text) && shared::make_folders(files_, layout::kAssistantFolder) &&

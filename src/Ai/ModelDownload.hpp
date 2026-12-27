@@ -47,6 +47,8 @@ class IModelNetwork {
   using Sink = bool (*)(void* context, ConstByteView bytes);
   // Small answers. True if one arrived whole, whatever its status; *status is the HTTP status (0: no connection) and *body what came with it, also for an error.
   virtual bool fetch(StringView url, StringView accept, uint64_t max_bytes, String* body, uint32_t* status) = 0;
+  // POSTs `body` with `content_type`. True if an answer arrived whole, whatever its status, as fetch() says.
+  virtual bool post(StringView url, StringView content_type, ConstByteView body, uint64_t max_bytes, String* answer, uint32_t* status) = 0;
   // Streams the bytes from `offset` on (a Range request). *start says, before the first bytes are given to `sink`, where what comes really starts: 0 if the
   // server ignored the range. `cancel` (may be null) is watched at least a few times a second, also while nothing arrives. True if all of it arrived; the body
   // of an error answer is not given to `sink`.

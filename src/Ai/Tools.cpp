@@ -17,10 +17,14 @@
  */
 
 #include "Ai/Tools.hpp"
+#include "Crypto/Crypto.hpp"
+#include "Desktop/AppMan/InstallFiles.hpp"
 #include "FileSystem/Path.hpp"
 #include "FileSystem/SystemLayout.hpp"
+#include "Kernel/Thread.hpp"
 #include "Math/FloatMath.hpp"
 #include "Utility/ByteBuffer.hpp"
+#include "Utility/Move.hpp"
 
 namespace ai {
 
@@ -40,7 +44,9 @@ double round_up(double x) {
 namespace layout = filesystem::layout;
 using filesystem::Status;
 
-enum class Group : uint8_t { Always, Files, Applications, Web };
+namespace shared = desktop::appman;      // (the installers' helpers for folders and small files)
+
+enum class Group : uint8_t { Always, Files, Applications, Web, ComfyUI };
 struct Tool {
   StringView name;
   Group group;
@@ -80,6 +86,16 @@ constexpr Tool kTools[] = {
      R"({"name":"press_keys","description":"Presses keys in an open window, one after the other.","parameters":{"type":"object","properties":{"window":{"type":"string","description":"Its number or title from list_open_applications"},"control":{"type":"string","description":"Its number or name from list_controls"},"keys":{"type":"string","description":"For example: ctrl+s or down down enter"}},"required":["window","keys"]}})"},
     {"read_web_page", Group::Web,
      R"({"name":"read_web_page","description":"Fetches a page from the web and gives its text.","parameters":{"type":"object","properties":{"url":{"type":"string","description":"For example: https://en.wikipedia.org/wiki/Paris"}},"required":["url"]}})"},
+    {"list_comfyui_workflows", Group::ComfyUI,
+     R"({"name":"list_comfyui_workflows","description":"Searches the ready-made ComfyUI workflows of the ComfyUI template repository. Use it to find a workflow to download. All words of the query must occur in the name, title, description, category, models or tags.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Words to look for, for example: image z-image. Empty: the first ones"},"limit":{"type":"integer","description":"How many to show. Default: 25, at most 50"}}}})"},
+    {"open_comfyui_workflow", Group::ComfyUI,
+     R"({"name":"open_comfyui_workflow","description":"Opens a ComfyUI workflow file (a UI workflow or an API prompt saved by ComfyUI) and tells its prompts, node types and the model files it needs.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"For example: /Desktop/Documents/ComfyUI/image_z_image_turbo.json"}},"required":["path"]}})"},
+    {"download_comfyui_workflow", Group::ComfyUI,
+     R"({"name":"download_comfyui_workflow","description":"Downloads one workflow template of the ComfyUI repository into /Desktop/Documents/ComfyUI, as ComfyUI's template browser does. Use list_comfyui_workflows first to find its name.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"The template's name from list_comfyui_workflows, for example: image_z_image_turbo"}},"required":["name"]}})"},
+    {"download_comfyui_model", Group::ComfyUI,
+     R"({"name":"download_comfyui_model","description":"Downloads a model file that a ComfyUI workflow needs into ComfyUI's models/<directory>/ folder, as ComfyUI's model manager does. It is checked against the SHA-256 if one is given.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"The file name, for example: qwen_3_4b.safetensors"},"directory":{"type":"string","description":"ComfyUI's model folder: checkpoints, loras, vae, diffusion_models, text_encoders, clip, clip_vision, controlnet, embeddings, upscale_models, ..."},"url":{"type":"string","description":"Where to get it, for example from the workflow's model list"},"sha256":{"type":"string","description":"The expected SHA-256 (64 hex digits), when known"}},"required":["name","directory","url"]}})"},
+    {"run_comfyui_workflow", Group::ComfyUI,
+     R"({"name":"run_comfyui_workflow","description":"Opens a ComfyUI workflow file, sends it to the local ComfyUI server (http://127.0.0.1:8188 by default), waits until it is done and saves the pictures, sounds or videos it makes in /Desktop/Pictures, /Desktop/Audio or /Desktop/Video.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"The workflow file, for example: /Desktop/Documents/ComfyUI/image_z_image_turbo.json"}},"required":["path"]}})"},
 };
 
 const Tool* tool_named(StringView name) {
@@ -383,7 +399,8 @@ Value ToolBox::definitions(const ToolChoice& choice) const {
   Value list = Value::array(allocator_);
   for (const Tool& t : kTools) {
     const bool there = t.name == "get_time" ? host_.now != nullptr : t.name == "get_system_information" ? host_.describe_system != nullptr : t.group == Group::Always ? true
-                       : t.group == Group::Files ? choice.files && host_.files : t.group == Group::Applications ? choice.applications && host_.applications : choice.web && host_.network;
+                       : t.group == Group::Files ? choice.files && host_.files : t.group == Group::Applications ? choice.applications && host_.applications
+                       : t.group == Group::ComfyUI ? choice.comfyui && host_.files && host_.network : choice.web && host_.network;
     if (!there) continue;
     Value tool = Value::object(allocator_), function = parse_json(allocator_, t.definition);
     if (!function.is_object() || !tool.set_text("type", "function") || !tool.set("function", function) || !list.push(tool)) [[unlikely]] return Value();
@@ -429,6 +446,40 @@ ToolBox::Ask ToolBox::check(const ToolChoice& choice, StringView name, const Val
     if (grants) *grants = window;
     return consent == IApplications::Consent::NotNeeded ? (question->clear(), Ask::No) : consent == IApplications::Consent::Ask ? Ask::Yes : Ask::Refused;
   }
+  if (tool->group == Group::ComfyUI) {
+    if (name == "list_comfyui_workflows") return Ask::No;
+    const auto plain_url = [](StringView url) {
+      if (!url.starts_with("https://") && !url.starts_with("http://")) return false;
+      for (const char c : url)
+        if (static_cast<uint8_t>(c) <= ' ' || static_cast<uint8_t>(c) > 126) return false;
+      return true;
+    };
+    if (name == "download_comfyui_workflow") {
+      const StringView template_name = arguments.get("name").as_text();
+      if (!comfy_valid_template_name(template_name)) return refuse("That is not a valid ComfyUI workflow name.");
+      return question->append("Download this ComfyUI workflow from the ComfyUI repository?\n") && question->append(template_name) ? Ask::Yes : Ask::Refused;
+    }
+    if (name == "download_comfyui_model") {
+      const StringView directory = arguments.get("directory").as_text(), file = arguments.get("name").as_text(), url = arguments.get("url").as_text();
+      if (!comfy_valid_model_directory(directory)) return refuse("That is not a ComfyUI model folder (for example: checkpoints, loras, vae, diffusion_models, text_encoders).");
+      if (!comfy_valid_model_name(file)) return refuse("That is not a valid model file name.");
+      if (!plain_url(url)) return refuse("The model's address must start with https:// or http:// and have no spaces.");
+      return question->append("Download this model file into ComfyUI's models folder?\n") && question->append(directory) && question->append("/") && question->append(file) && question->append("\n") && question->append(url) ? Ask::Yes : Ask::Refused;
+    }
+    const StringView given = arguments.get("path").as_text();
+    String path(allocator_);
+    if (!clean_path(given, &path)) return refuse("The path \"", given, "\" is not valid: it must be a whole path without \"..\".");
+    if (is_within(path, layout::kAssistantFolder)) return refuse("The assistant's own files cannot be used.");
+    filesystem::DirectoryEntry entry;
+    if (host_.files->stat(path, &entry) != Status::Ok || entry.type == filesystem::NodeType::Directory) return refuse("There is no workflow file at ", path.view(), ".");
+    if (name == "open_comfyui_workflow") {
+      if (is_within(path, layout::kDesktop)) return Ask::No;
+      return question->append("Open this workflow file, which is outside your own files?\n") && question->append(path) ? Ask::Yes : Ask::Refused;
+    }
+    String server(allocator_);
+    if (!comfy_normalize_server(host_.comfyui_server, &server)) return refuse("The ComfyUI server address is not valid.");
+    return question->append("Run this ComfyUI workflow on the ComfyUI server at ") && question->append(server.view()) && question->append("?\n") && question->append(path) ? Ask::Yes : Ask::Refused;
+  }
   if (tool->group != Group::Files) return Ask::No;
   const StringView given = name == "find_files" ? (arguments.get("folder").as_text().empty() ? StringView(layout::kDesktop) : arguments.get("folder").as_text()) : arguments.get("path").as_text();
   String path(allocator_);
@@ -449,7 +500,9 @@ bool ToolBox::describe(StringView name, const Value& arguments, String* out) {
       {"find_files", "Look for files named ", "name"}, {"read_file", "Read ", "path"}, {"write_file", "Write ", "path"}, {"create_folder", "Make the folder ", "path"},
       {"open_application", "Open ", "name"}, {"list_applications", "Look which applications there are", ""}, {"list_open_applications", "Look which applications are open", ""},
       {"close_application", "Close ", "window"}, {"list_controls", "Look at ", "window"}, {"click_control", "Click ", "item"}, {"click_control", "Click ", "control"}, {"type_text", "Type ", "text"},
-      {"press_keys", "Press ", "keys"}, {"read_web_page", "Read ", "url"}};
+      {"press_keys", "Press ", "keys"}, {"read_web_page", "Read ", "url"}, {"list_comfyui_workflows", "Look for ComfyUI workflows: ", "query"},
+      {"open_comfyui_workflow", "Open the ComfyUI workflow ", "path"}, {"download_comfyui_workflow", "Download the ComfyUI workflow ", "name"},
+      {"download_comfyui_model", "Download the ComfyUI model ", "name"}, {"run_comfyui_workflow", "Run the ComfyUI workflow ", "path"}};
   out->clear();
   for (const auto& t : kTexts) {
     const StringView argument = arguments.get(t.argument).as_text();
@@ -492,6 +545,13 @@ bool ToolBox::run(StringView name, const Value& arguments, const bool* cancel, S
     return action_of(name, arguments, numbers, &action) && host_.applications->run(action, max_result_, cancel, result);
   }
   if (name == "read_web_page") return fetch_page(arguments.get("url").as_text(), result);
+  if (const Tool* tool = tool_named(name); tool && tool->group == Group::ComfyUI) {
+    if (name == "list_comfyui_workflows") return comfy_list(arguments, result);
+    if (name == "open_comfyui_workflow") return comfy_open(arguments, result);
+    if (name == "download_comfyui_workflow") return comfy_download_workflow(arguments, cancel, result);
+    if (name == "download_comfyui_model") return comfy_download_model(arguments, cancel, result);
+    return comfy_run(arguments, cancel, result);
+  }
   if (!host_.files) [[unlikely]] return false;
   String whole(allocator_);
   const StringView given = name == "find_files" ? (arguments.get("folder").as_text().empty() ? StringView(layout::kDesktop) : arguments.get("folder").as_text()) : path;
@@ -604,6 +664,336 @@ bool ToolBox::find_files(StringView folder, StringView name, const bool* cancel,
   if (!search(folder, name, 0, cancel, &looked_at, &found, out)) [[unlikely]] return false;
   if (found == 0) return out->append("No file or folder of that name was found.");
   return found < kMaxFound && looked_at <= kMaxLookedAt ? true : out->append("... there may be more\n");
+}
+
+namespace {
+
+struct DownloadFile {
+  filesystem::IFile* file = nullptr;
+  uint64_t at = 0;
+  crypto::Hasher* hasher = nullptr;
+  bool ok = true;
+};
+
+bool write_download(void* context, ConstByteView bytes) {
+  DownloadFile& d = *static_cast<DownloadFile*>(context);
+  if (!d.ok) return false;
+  uint64_t done = 0;
+  if (d.file->write(d.at, bytes, &done) != Status::Ok || done != bytes.size()) {
+    d.ok = false;
+    return false;
+  }
+  d.at += done;
+  if (d.hasher) d.hasher->update(bytes);
+  return true;
+}
+
+bool add_line(String* out, StringView line) {
+  return out->append(line) && out->push_back('\n');
+}
+
+bool workflow_summary(allocators::IAllocator& allocator, const ComfyWorkflow& w, StringView path, String* out) {
+  (void)allocator;
+  out->clear();
+  if (!(out->append("ComfyUI workflow: ") && out->append(path) && out->append("\nFormat: ") && out->append(w.api_format ? "API prompt" : "UI workflow") && out->append("\nNodes: ") &&
+        out->append_uint(w.node_types.count())))
+    return false;
+  if (!w.prompts.empty()) {
+    (void)out->append("\nPrompts:");
+    uint64_t shown = 0;
+    for (const String& p : w.prompts) {
+      if (shown++ >= 6) {
+        (void)out->append("\n- ...");
+        break;
+      }
+      const StringView text = p.view();
+      (void)out->append("\n- \"");
+      (void)out->append(text.first(whole_characters(text, 240)));
+      (void)out->append(text.size() > 240 ? "...\"" : "\"");
+    }
+  }
+  if (!w.models.empty()) {
+    (void)out->append("\nModels needed:");
+    for (const ComfyModelFile& m : w.models) {
+      (void)(out->append("\n- ") && out->append(m.directory.view()) && out->push_back('/') && out->append(m.name.view()));
+      if (m.url.empty()) (void)out->append(" (the workflow has no download address)");
+      else (void)out->append(" (downloadable)");
+    }
+  } else {
+    (void)out->append("\nModels needed: none named by the workflow.");
+  }
+  return true;
+}
+
+bool plain_address(StringView url) {
+  if (!url.starts_with("https://") && !url.starts_with("http://")) return false;
+  for (const char c : url)
+    if (static_cast<uint8_t>(c) <= ' ' || static_cast<uint8_t>(c) > 126) return false;
+  return true;
+}
+
+}  // namespace
+
+bool ToolBox::comfy_list(const Value& arguments, String* out) const {
+  if (!host_.network) return out->append("There is no network."), false;
+  String body(allocator_), error(allocator_);
+  uint32_t status = 0;
+  if (!host_.network->fetch(kComfyUITemplatesIndexUrl, "application/json", 32ull << 20, &body, &status))
+    return failed(out, "Could not fetch", kComfyUITemplatesIndexUrl, host_.network->last_error());
+  if (status == 0 || status >= 400) return out->append("The server answered with error ") && out->append_uint(status) && out->append(".");
+  List<ComfyTemplate> all(allocator_);
+  if (!parse_comfy_template_index(allocator_, body.view(), &all, &error))
+    return out->append("Could not read the list of ComfyUI workflows: ") && out->append(error.view()) && out->append("."), false;
+  const int64_t asked = arguments.get("limit").as_int(25);
+  const uint64_t limit = asked < 1 ? 1 : asked > 50 ? 50 : static_cast<uint64_t>(asked);
+  List<const ComfyTemplate*> found(allocator_);
+  if (!search_comfy_templates(all, arguments.get("query").as_text(), limit, &found)) return out->append("There is not enough memory to look for workflows."), false;
+  if (!found.count()) return all.count() ? out->append("No ComfyUI workflow matches those words.") : out->append("The list of ComfyUI workflows is empty.");
+  for (const ComfyTemplate* t : found) {
+    String line(allocator_);
+    if (!(line.append(t->name.view()) && line.append(" - ") && line.append(t->title.view()))) return false;
+    if (!t->category.empty()) (void)(line.append(" [") && line.append(t->category.view()) && line.push_back(']'));
+    if (!t->models.empty()) (void)(line.append(" (models: ") && line.append(t->models.view()) && line.push_back(')'));
+    const StringView shown = line.view().first(whole_characters(line.view(), 400));
+    if (out->size() + shown.size() + 16 > max_result_) {
+      (void)out->append("... and more\n");
+      break;
+    }
+    (void)add_line(out, shown);
+  }
+  (void)(out->append("\n") && out->append_uint(all.count()) && out->append(" workflows in the repository."));
+  return true;
+}
+
+bool ToolBox::comfy_open(const Value& arguments, String* out) const {
+  if (!host_.files) return out->append("There are no files."), false;
+  String path(allocator_), text(allocator_), error(allocator_);
+  if (!clean_path(arguments.get("path").as_text(), &path)) return out->append("The path is not valid."), false;
+  if (is_within(path, layout::kAssistantFolder)) return out->append("The assistant's own files cannot be used."), false;
+  if (!shared::read_text_file(*host_.files, allocator_, path.view(), 64ull << 20, &text)) return failed(out, "Could not read", path.view(), "it does not exist or is too long");
+  ComfyWorkflow workflow(allocator_);
+  if (!parse_comfy_workflow(allocator_, text.view(), &workflow, &error)) return out->append("Could not open the ComfyUI workflow: ") && out->append(error.view()) && out->append("."), false;
+  return workflow_summary(allocator_, workflow, path.view(), out);
+}
+
+bool ToolBox::comfy_download_workflow(const Value& arguments, const bool* cancel, String* out) const {
+  if (!host_.files || !host_.network) return out->append("There is no network or file system."), false;
+  (void)cancel;
+  const StringView name = arguments.get("name").as_text();
+  if (!comfy_valid_template_name(name)) return out->append("That is not a valid ComfyUI workflow name."), false;
+  String url(allocator_), body(allocator_), error(allocator_);
+  if (!(url.append(kComfyUITemplatesUrl) && url.append(name) && url.append(".json"))) return out->append("There is not enough memory."), false;
+  uint32_t status = 0;
+  if (!host_.network->fetch(url.view(), "application/json", 32ull << 20, &body, &status)) return failed(out, "Could not fetch", url.view(), host_.network->last_error());
+  if (status == 0 || status >= 400) return out->append("The ComfyUI repository answered with error ") && out->append_uint(status) && out->append(" for ") && out->append(name) && out->append("."), false;
+  ComfyWorkflow workflow(allocator_);
+  if (!parse_comfy_workflow(allocator_, body.view(), &workflow, &error)) return out->append("What the repository sent is not a ComfyUI workflow: ") && out->append(error.view()) && out->append("."), false;
+  String folder(allocator_), target(allocator_);
+  if (!(folder.assign(layout::kComfyUIWorkflows) && shared::make_folders(*host_.files, folder.view()) && target.assign(folder.view()) && target.push_back('/') && target.append(name) && target.append(".json") &&
+        shared::write_text_file(*host_.files, target.view(), body.view())))
+    return out->append("Could not save the workflow in ") && out->append(layout::kComfyUIWorkflows) && out->append("."), false;
+  out->clear();
+  (void)(out->append("Downloaded the ComfyUI workflow \"") && out->append(name) && out->append("\" to ") && out->append(target.view()) && out->append(".\n\n"));
+  String summary(allocator_);
+  if (workflow_summary(allocator_, workflow, target.view(), &summary)) (void)out->append(summary.view());
+  return true;
+}
+
+bool ToolBox::comfy_download_model(const Value& arguments, const bool* cancel, String* out) const {
+  if (!host_.files || !host_.network) return out->append("There is no network or file system."), false;
+  const StringView directory = arguments.get("directory").as_text(), name = arguments.get("name").as_text(), url = arguments.get("url").as_text();
+  const StringView sha = arguments.get("sha256").as_text();
+  if (!comfy_valid_model_directory(directory)) return out->append("That is not a ComfyUI model folder."), false;
+  if (!comfy_valid_model_name(name)) return out->append("That is not a valid model file name."), false;
+  if (!plain_address(url)) return out->append("The model's address must start with https:// or http://."), false;
+  bool check_hash = !sha.empty();
+  if (check_hash) {
+    if (sha.size() != 64) return out->append("The SHA-256 must have 64 hex digits."), false;
+    for (const char c : sha)
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return out->append("The SHA-256 must have 64 hex digits."), false;
+  }
+  String folder(allocator_), target(allocator_), parent(allocator_), temporary(allocator_);
+  if (!(folder.assign(host_.comfyui_folder) && folder.append("/models/") && folder.append(directory) && target.assign(folder.view()) && target.push_back('/') && target.append(name) && temporary.assign(target.view()) &&
+        temporary.append(".part")))
+    return out->append("There is not enough memory."), false;
+  parent.assign(target.view());
+  const uint64_t slash = parent.view().rfind('/');
+  if (slash != StringView::npos) parent.truncate(slash);
+  if (!shared::make_folders(*host_.files, parent.view()) || !shared::make_folders(*host_.files, folder.view())) return out->append("Could not make the model's folder."), false;
+  filesystem::DirectoryEntry entry;
+  if (host_.files->stat(target.view(), &entry) == Status::Ok && entry.type == filesystem::NodeType::Directory) return out->append("There is a folder where the model file should go."), false;
+  UniquePointer<filesystem::IFile> file;
+  if (host_.files->open_file(temporary.view(), filesystem::OpenMode::CreateTruncate, &file) != Status::Ok) return out->append("Could not make the model file in ") && out->append(folder.view()) && out->append("."), false;
+  crypto::Hasher hasher(crypto::HashKind::Sha256);
+  DownloadFile sink{file.get(), 0, check_hash ? &hasher : nullptr, true};
+  uint64_t start = 0;
+  const bool arrived = host_.network->download(url, 0, &start, &write_download, &sink, cancel);
+  const bool written = file->flush() == Status::Ok;
+  const uint64_t size = sink.at;
+  file.reset();
+  if (!arrived || !sink.ok || !written || start != 0) {
+    (void)host_.files->remove(temporary.view());
+    if (cancel && __atomic_load_n(cancel, __ATOMIC_RELAXED)) return out->append("The download was stopped."), false;
+    if (!arrived) return out->append("Could not download the model: ") && out->append(host_.network->last_error()) && out->append("."), false;
+    return out->append("Could not save the model file (the disk may be full)."), false;
+  }
+  if (check_hash) {
+    uint8_t digest[32] = {};
+    hasher.finish(digest);
+    constexpr const char* kHex = "0123456789abcdef";
+    char hex[65] = {};
+    for (uint32_t i = 0; i < 32; ++i) {
+      hex[2 * i] = kHex[(digest[i] >> 4) & 15];
+      hex[2 * i + 1] = kHex[digest[i] & 15];
+    }
+    if (!StringView(hex, 64).equals_ignore_case(sha)) {
+      (void)host_.files->remove(temporary.view());
+      return out->append("The downloaded file is not the right one: its SHA-256 does not match."), false;
+    }
+  }
+  (void)host_.files->remove(target.view());
+  if (host_.files->rename(temporary.view(), target.view()) != Status::Ok) {
+    (void)host_.files->remove(temporary.view());
+    return out->append("Could not put the model file in its place."), false;
+  }
+  out->clear();
+  return out->append("Downloaded ") && out->append(name) && out->append(" to ") && out->append(target.view()) && out->append(" (") && say_size(size, out) && out->append(").");
+}
+
+bool ToolBox::comfy_run(const Value& arguments, const bool* cancel, String* out) const {
+  if (!host_.files || !host_.network) return out->append("There is no network or file system."), false;
+  String path(allocator_), text(allocator_), server(allocator_), error(allocator_);
+  if (!clean_path(arguments.get("path").as_text(), &path)) return out->append("The path is not valid."), false;
+  if (is_within(path, layout::kAssistantFolder)) return out->append("The assistant's own files cannot be used."), false;
+  if (!shared::read_text_file(*host_.files, allocator_, path.view(), 64ull << 20, &text)) return failed(out, "Could not read", path.view(), "it does not exist or is too long");
+  ComfyWorkflow workflow(allocator_);
+  if (!parse_comfy_workflow(allocator_, text.view(), &workflow, &error)) return out->append("Could not open the ComfyUI workflow: ") && out->append(error.view()) && out->append("."), false;
+  if (!comfy_normalize_server(host_.comfyui_server, &server)) return out->append("The ComfyUI server address is not valid."), false;
+  Value object_info;
+  if (!comfy_fetch_object_info(*host_.network, allocator_, server.view(), &object_info, &error))
+    return out->append("Could not talk to the ComfyUI server at ") && out->append(server.view()) && out->append(": ") && out->append(error.view()) && out->append(" Is ComfyUI running?"), false;
+  Value prompt;
+  if (!comfy_api_prompt(allocator_, workflow, object_info, &prompt, &error)) return out->append("Could not make a prompt from the workflow: ") && out->append(error.view()), false;
+  // Pictures a LoadImage node names are uploaded to the server when they are files on this computer.
+  for (uint64_t i = 0; i < prompt.size(); ++i) {
+    Value node = prompt.at(i);
+    if (node.get("class_type").as_text() != "LoadImage") continue;
+    const StringView image = node.get("inputs").get("image").as_text();
+    if (image.empty() || image.find('\0') != StringView::npos) continue;
+    String source(allocator_);
+    bool local = false;
+    if (image.starts_with("/")) {
+      if (!source.assign(image)) return out->append("There is not enough memory."), false;
+      local = true;
+    } else {
+      if (!(source.assign(host_.comfyui_folder) && source.append("/input/") && source.append(image))) return out->append("There is not enough memory."), false;
+      local = true;
+    }
+    if (!local) continue;
+    filesystem::DirectoryEntry picture_entry;
+    if (host_.files->stat(source.view(), &picture_entry) != Status::Ok || picture_entry.type != filesystem::NodeType::File) continue;
+    UniquePointer<filesystem::IFile> picture;
+    if (host_.files->open_file(source.view(), filesystem::OpenMode::Read, &picture) != Status::Ok) return out->append("Could not read the picture ") && out->append(source.view()) && out->append("."), false;
+    const uint64_t size = picture->size();
+    if (size > (256ull << 20)) return out->append("The picture ") && out->append(source.view()) && out->append(" is too large to upload."), false;
+    ByteBuffer bytes(allocator_);
+    if (!bytes.append_unwritten(size)) return out->append("There is not enough memory to upload the picture."), false;
+    uint64_t got = 0;
+    if (picture->read(0, bytes.writable_view(), &got) != Status::Ok || got != size) return out->append("Could not read the picture ") && out->append(source.view()) && out->append("."), false;
+    picture.reset();
+    String stored(allocator_);
+    if (!comfy_upload_image(*host_.network, allocator_, server.view(), image, bytes.view(), &stored, &error))
+      return out->append("Could not upload the picture to ComfyUI: ") && out->append(error.view()), false;
+    Value inputs = node.get("inputs"), uploaded;
+    if (!(uploaded = Value::text(allocator_, stored.view())).defined() || !inputs.set("image", uploaded) || !node.set("inputs", inputs))
+      return out->append("There is not enough memory."), false;
+  }
+  String prompt_id(allocator_);
+  if (!comfy_submit_prompt(*host_.network, allocator_, server.view(), prompt, &prompt_id, &error)) return out->append("ComfyUI did not take the workflow: ") && out->append(error.view()), false;
+  constexpr uint32_t kMaxPolls = 18000;      // (an hour at 200 ms)
+  Value entry;
+  bool finished = false;
+  for (uint32_t poll = 0; poll < kMaxPolls; ++poll) {
+    if (cancel && __atomic_load_n(cancel, __ATOMIC_RELAXED)) return out->append("Stopped waiting for ComfyUI to run the workflow."), false;
+    Value history;
+    bool done = false, failed_flag = false;
+    String why(allocator_);
+    if (!comfy_get_history(*host_.network, allocator_, server.view(), prompt_id.view(), &history, &done, &failed_flag, &why))
+      return out->append("Could not ask ComfyUI how the workflow is doing: ") && out->append(why.view()), false;
+    if (failed_flag) return out->append(why.view().empty() ? StringView("ComfyUI could not run the workflow.") : why.view()), false;
+    if (done) {
+      entry = history;
+      finished = true;
+      break;
+    }
+    kernel::sleep_us(200000);
+  }
+  if (!finished) return out->append("ComfyUI did not finish the workflow in time. It is still queued as ") && out->append(prompt_id.view()) && out->append("."), false;
+  // Saves what came out: pictures, sounds and videos, each in the user's folder for it.
+  String saved(allocator_), failed_files(allocator_);
+  uint32_t kept = 0;
+  const Value& outputs = entry.get("outputs");
+  constexpr struct { const char* key, *folder; } kKinds[] = {{"images", "Pictures"}, {"gifs", "Pictures"}, {"audio", "Audio"}, {"video", "Video"}};
+  for (uint64_t o = 0; o < outputs.size(); ++o) {
+    const Value& node = outputs.at(o);
+    for (const auto& kind : kKinds) {
+      const Value& files_here = node.get(kind.key);
+      for (uint64_t j = 0; j < files_here.size(); ++j) {
+        const Value& item = files_here.at(j);
+        const StringView filename = item.get("filename").as_text();
+        if (filename.empty()) continue;
+        String name(allocator_);
+        const uint64_t slash = filename.rfind('/');
+        if (!name.assign(slash == StringView::npos ? filename : filename.without_prefix(slash + 1)) || !filesystem::valid_name(name.view()) || filesystem::is_dot(name.view())) continue;
+        String url(allocator_), enc(allocator_);
+        if (!(url.assign(server.view()) && url.append("/view?filename=") && comfy_url_encode(filename, &enc) && url.append(enc.view()) && url.append("&subfolder=") &&
+              comfy_url_encode(item.get("subfolder").as_text(), &enc) && url.append(enc.view()) && url.append("&type=") &&
+              comfy_url_encode(item.get("type").as_text().empty() ? StringView("output") : item.get("type").as_text(), &enc) && url.append(enc.view())))
+          return out->append("There is not enough memory."), false;
+        String bytes(allocator_);
+        uint32_t status = 0;
+        if (!host_.network->fetch(url.view(), "*/*", 512ull << 20, &bytes, &status) || status == 0 || status >= 400) {
+          (void)(failed_files.append("\n  ") && failed_files.append(filename) && failed_files.append(" (could not be fetched from ComfyUI)"));
+          continue;
+        }
+        String folder(allocator_);
+        if (!(folder.assign(layout::kDesktop) && folder.push_back('/') && folder.append(kind.folder) && shared::make_folders(*host_.files, folder.view()))) {
+          (void)(failed_files.append("\n  ") && failed_files.append(filename) && failed_files.append(" (could not make the folder for it)"));
+          continue;
+        }
+        const uint64_t dot = name.view().rfind('.');
+        const StringView stem = dot == StringView::npos || dot == 0 ? name.view() : name.view().first(dot);
+        const StringView extension = dot == StringView::npos || dot == 0 ? StringView() : name.view().without_prefix(dot);
+        String target(allocator_);
+        filesystem::DirectoryEntry existing;
+        for (uint32_t n = 0; n < 1000; ++n) {
+          if (!(target.assign(folder.view()) && target.push_back('/') && target.append(stem) && (n == 0 || (target.push_back('-') && target.append_uint(n))) && target.append(extension))) return out->append("There is not enough memory."), false;
+          if (host_.files->stat(target.view(), &existing) == Status::NotFound) break;
+        }
+        UniquePointer<filesystem::IFile> file;
+        uint64_t done = 0;
+        Status s = host_.files->open_file(target.view(), filesystem::OpenMode::CreateTruncate, &file);
+        if (s == Status::Ok) s = file->write(0, ConstByteView(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()), &done);
+        if (s == Status::Ok && done != bytes.size()) s = Status::NoSpace;
+        if (s == Status::Ok) s = file->flush();
+        file.reset();
+        if (s != Status::Ok) {
+          (void)host_.files->remove(target.view());
+          (void)(failed_files.append("\n  ") && failed_files.append(filename) && failed_files.append(" (could not be saved)"));
+          continue;
+        }
+        ++kept;
+        if (!(saved.append("\n  ") && saved.append(target.view()))) return out->append("There is not enough memory."), false;
+      }
+    }
+  }
+  out->clear();
+  (void)(out->append("ComfyUI ran the workflow (job ") && out->append(prompt_id.view()) && out->append(")."));
+  if (kept) (void)(out->append("\nSaved files:") && out->append(saved.view()));
+  else (void)out->append("\nNo files came out of it.");
+  if (!failed_files.empty()) (void)(out->append("\nNot saved:") && out->append(failed_files.view()));
+  if (out->size() > max_result_) out->truncate(whole_characters(out->view(), max_result_));
+  return true;
 }
 
 bool ToolBox::fetch_page(StringView url, String* out) const {

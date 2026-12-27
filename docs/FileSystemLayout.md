@@ -70,6 +70,11 @@ Windows program's window is one it can open. It is a mount: the folder of that n
 
 Other volumes (USB sticks, network shares) are folders of `/` named by their label.
 
+The assistant's ComfyUI tools use ComfyUI's own Linux installation folder `/Linux/opt/ComfyUI` (`kComfyUIFolder`): models go under
+`/Linux/opt/ComfyUI/models/<directory>/` (`kComfyUIModels`), pictures a workflow uploads are read from `/Linux/opt/ComfyUI/input` (`kComfyUIInput`),
+and ComfyUI's own outputs live in `/Linux/opt/ComfyUI/output` (`kComfyUIOutput`). Downloaded workflow templates are the user's documents and go
+in `/Desktop/Documents/ComfyUI` (`kComfyUIWorkflows`). These folders are made when they are first needed; they are not part of the base layout.
+
 ## Rules for new code
 
 - A default save location comes from the table above: browser downloads go to `/Desktop/Downloads`, documents to

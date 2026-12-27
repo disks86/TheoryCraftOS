@@ -1,0 +1,1116 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#include "Ai/ComfyUI.hpp"
+#include "FileSystem/Path.hpp"
+#include "Utility/ByteBuffer.hpp"
+#include "Utility/Move.hpp"
+#include "Utility/UniquePointer.hpp"
+
+namespace ai {
+
+namespace {
+
+char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; }
+
+bool contains_ci(StringView text, StringView word) {
+  if (word.size() > text.size()) return false;
+  for (uint64_t at = 0; at + word.size() <= text.size(); ++at) {
+    uint64_t same = 0;
+    while (same < word.size() && lower(text[at + same]) == lower(word[same])) ++same;
+    if (same == word.size()) return true;
+  }
+  return false;
+}
+
+bool say(String* out, StringView a, StringView b = StringView(), StringView c = StringView()) {
+  out->clear();
+  return out->append(a) && out->append(b) && out->append(c);
+}
+
+// A JSON value as the text of a node id or link id: numbers as their decimal digits, text as it is.
+bool id_text(const Value& id, String* out) {
+  if (id.is_int()) return out->clear(), out->append_int(id.as_int());
+  if (id.is_text()) return out->assign(id.as_text());
+  if (id.is_number()) return out->clear(), out->append_int(static_cast<int64_t>(id.as_number()));
+  return false;
+}
+
+bool text_value(allocators::IAllocator& a, StringView text, Value* out) {
+  *out = Value::text(a, text);
+  return out->defined();
+}
+
+bool set_text(allocators::IAllocator& a, Value* obj, StringView key, StringView text) {
+  Value v;
+  return text_value(a, text, &v) && obj->set(key, v);
+}
+
+bool is_api_prompt(const Value& v) {
+  if (!v.is_object()) return false;
+  for (uint64_t i = 0; i < v.size(); ++i) {
+    const Value& node = v.at(i);
+    if (node.is_object() && node.get("class_type").is_text() && node.get("inputs").is_object()) return true;
+  }
+  return false;
+}
+
+bool input_type_is_widget(const Value& type) {
+  if (type.is_array()) return true;      // a combo of choices
+  const StringView name = type.as_text();
+  if (name == "INT" || name == "FLOAT" || name == "STRING" || name == "BOOLEAN" || name == "COMBO" || name == "COMFY_DYNAMICGROUP_V3") return true;
+  return name.starts_with("COMFY_") && contains_ci(name, "COMBO");
+}
+
+// --- Models, prompts and node types of a workflow ---------------------------
+
+struct LoaderFallback {
+  const char* type;
+  const char* input;
+  const char* directory;
+  bool two = false;
+};
+constexpr LoaderFallback kLoaders[] = {
+    {"CheckpointLoaderSimple", "ckpt_name", "checkpoints"}, {"CheckpointLoader", "ckpt_name", "checkpoints"},
+    {"VAELoader", "vae_name", "vae"}, {"LoraLoader", "lora_name", "loras"}, {"LoraLoaderModelOnly", "lora_name", "loras"},
+    {"UNETLoader", "unet_name", "diffusion_models"}, {"CLIPLoader", "clip_name", "text_encoders"},
+    {"DualCLIPLoader", "clip_name1", "text_encoders", true}, {"ControlNetLoader", "control_net_name", "controlnet"},
+    {"UpscaleModelLoader", "model_name", "upscale_models"}, {"CLIPVisionLoader", "clip_name", "clip_vision"},
+    {"GLIGENLoader", "gligen_name", "gligen"}, {"StyleModelLoader", "style_model_name", "style_models"},
+};
+
+bool ui_first_text(const Value& widgets, String* out) {
+  if (widgets.is_array()) {
+    for (uint64_t i = 0; i < widgets.size(); ++i)
+      if (widgets.at(i).is_text() && !widgets.at(i).as_text().empty()) return out->assign(widgets.at(i).as_text());
+  } else if (widgets.is_object()) {
+    for (uint64_t i = 0; i < widgets.size(); ++i)
+      if (widgets.at(i).is_text() && !widgets.at(i).as_text().empty()) return out->assign(widgets.at(i).as_text());
+  }
+  return false;
+}
+
+void add_model(ComfyWorkflow* out, StringView name, StringView url, StringView directory, StringView sha256) {
+  if (name.empty() || directory.empty()) return;
+  for (const ComfyModelFile& m : out->models)
+    if (m.name == name && m.directory == directory) return;
+  ComfyModelFile file(out->allocator);
+  if (!(file.name.assign(name) && file.url.assign(url) && file.directory.assign(directory) && file.sha256.assign(sha256))) return;
+  (void)out->models.push_back(util::move(file));
+}
+
+void add_node_type(ComfyWorkflow* out, StringView type) {
+  if (type.empty()) return;
+  for (const String& t : out->node_types)
+    if (t == type) return;
+  String s(out->allocator);
+  if (s.assign(type)) (void)out->node_types.push_back(util::move(s));
+}
+
+void collect_models_from_node(const Value& node, bool api, ComfyWorkflow* out) {
+  const StringView type = api ? node.get("class_type").as_text() : node.get("type").as_text();
+  bool found = false;
+  const Value& models = node.get("properties").get("models");
+  for (uint64_t i = 0; models.is_array() && i < models.size(); ++i) {
+    const Value& m = models.at(i);
+    const StringView name = m.get("name").as_text();
+    StringView directory = m.get("directory").as_text();
+    if (directory.empty()) directory = StringView("checkpoints");
+    StringView sha;
+    if (m.get("hash_type").as_text().equals_ignore_case("SHA256") || m.get("hash_type").as_text().empty()) sha = m.get("hash").as_text();
+    if (sha.size() == 64) add_model(out, name, m.get("url").as_text(), directory, sha);
+    else add_model(out, name, m.get("url").as_text(), directory, StringView());
+    found |= !name.empty();
+  }
+  if (found) return;
+  for (const LoaderFallback& loader : kLoaders) {
+    if (type != StringView(loader.type)) continue;
+    String value(out->allocator), value2(out->allocator);
+    if (api) {
+      (void)value.assign(node.get("inputs").get(loader.input).as_text());
+      if (loader.two) (void)value2.assign(node.get("inputs").get("clip_name2").as_text());
+    } else {
+      const Value& widgets = node.get("widgets_values");
+      if (widgets.is_array()) {
+        uint32_t taken = 0;
+        for (uint64_t i = 0; i < widgets.size() && taken < (loader.two ? 2u : 1u); ++i)
+          if (widgets.at(i).is_text() && !widgets.at(i).as_text().empty()) (taken++ ? value2 : value).assign(widgets.at(i).as_text());
+      } else if (widgets.is_object()) {
+        (void)value.assign(widgets.get(loader.input).as_text());
+        if (loader.two) (void)value2.assign(widgets.get("clip_name2").as_text());
+      }
+    }
+    if (!value.empty()) add_model(out, value.view(), StringView(), loader.directory, StringView());
+    if (loader.two && !value2.empty()) add_model(out, value2.view(), StringView(), loader.directory, StringView());
+  }
+}
+
+void collect_prompt_from_node(const Value& node, bool api, ComfyWorkflow* out) {
+  const StringView type = api ? node.get("class_type").as_text() : node.get("type").as_text();
+  if (type != "CLIPTextEncode" && type != "CLIPTextEncodeSDXL" && type != "CLIPTextEncodeSDXLRefiner") return;
+  if (api) {
+    if (type == "CLIPTextEncode") {
+      const StringView text = node.get("inputs").get("text").as_text();
+      if (!text.empty()) {
+        String s(out->allocator);
+        if (s.assign(text)) (void)out->prompts.push_back(util::move(s));
+      }
+      return;
+    }
+    const char* keys[] = {"text_g", "text_l"};
+    for (const char* key : keys) {
+      const StringView text = node.get("inputs").get(key).as_text();
+      if (text.empty()) continue;
+      String s(out->allocator);
+      if (s.assign(text)) (void)out->prompts.push_back(util::move(s));
+    }
+    return;
+  }
+  const Value& widgets = node.get("widgets_values");
+  if (type == "CLIPTextEncode") {
+    String text(out->allocator);
+    if (ui_first_text(widgets, &text)) (void)out->prompts.push_back(util::move(text));
+    return;
+  }
+  for (uint64_t i = 0; widgets.is_array() && i < widgets.size() && i < 2; ++i) {
+    if (!widgets.at(i).is_text() || widgets.at(i).as_text().empty()) continue;
+    String part(out->allocator);
+    if (part.assign(widgets.at(i).as_text())) (void)out->prompts.push_back(util::move(part));
+  }
+}
+
+void collect_workflow_nodes(const Value& nodes, bool api, ComfyWorkflow* out) {
+  for (uint64_t i = 0; nodes.is_array() && i < nodes.size(); ++i) {
+    const Value& node = nodes.at(i);
+    if (!node.is_object()) continue;
+    const StringView type = node.get("type").as_text();
+    if (!type.empty() && type != "Note" && type != "MarkdownNote" && type != "PrimitiveNode" && type != "GetNode" && type != "SetNode" && type != "Reroute")
+      add_node_type(out, type);
+    collect_models_from_node(node, api, out);
+    collect_prompt_from_node(node, api, out);
+  }
+}
+
+void collect_api_nodes(const Value& prompt, ComfyWorkflow* out) {
+  for (uint64_t i = 0; i < prompt.size(); ++i) {
+    const Value& node = prompt.at(i);
+    if (!node.is_object()) continue;
+    add_node_type(out, node.get("class_type").as_text());
+    collect_models_from_node(node, true, out);
+    collect_prompt_from_node(node, true, out);
+  }
+}
+
+// --- Input declarations from /object_info -----------------------------------
+
+struct InputSpec {
+  Value type;
+  Value default_value;
+  bool has_default = false;
+  bool widget = false;
+  bool control_after_generate = false;
+};
+
+void read_input_spec(const Value& spec, InputSpec* out) {
+  out->type = Value();
+  out->default_value = Value();
+  out->has_default = false;
+  out->widget = false;
+  out->control_after_generate = false;
+  if (!spec.is_array() || spec.size() == 0) return;
+  out->type = spec.at(0);
+  const Value& options = spec.at(1);
+  if (options.is_object()) {
+    out->widget = !options.get("forceInput").as_bool() &&
+                  (out->type.is_array() || input_type_is_widget(out->type) || !options.get("widgetType").as_text().empty() || options.get("socketless").as_bool());
+    out->control_after_generate = options.get("control_after_generate").as_bool();
+    if (options.get("default").defined()) {
+      out->default_value = options.get("default");
+      out->has_default = true;
+    }
+  } else {
+    out->widget = input_type_is_widget(out->type);
+  }
+  if (!out->has_default && out->type.is_array() && out->type.size() > 0) {
+    out->default_value = out->type.at(0);
+    out->has_default = true;
+  }
+}
+
+bool is_control_keyword(StringView value) {
+  return value == "fixed" || value == "increment" || value == "decrement" || value == "randomize";
+}
+
+bool connection_compatible(StringView a, StringView b) {
+  if (a == "*" || b == "*" || a.empty() || b.empty()) return true;
+  StringView ra = a;
+  while (!ra.empty()) {
+    StringView pa;
+    (void)ra.next_token(',', &pa);
+    pa = pa.trimmed();
+    if (pa == "*") return true;
+    StringView rb = b;
+    while (!rb.empty()) {
+      StringView pb;
+      (void)rb.next_token(',', &pb);
+      if (pa.equals_ignore_case(pb.trimmed())) return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+// --- Names ------------------------------------------------------------------
+
+bool comfy_valid_template_name(StringView name) {
+  if (name.empty() || name.size() > 120 || name[0] == '.' || name.starts_with("-")) return false;
+  bool dot = false;
+  for (const char c : name) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+    if (!ok) return false;
+    if (c == '.') {
+      if (dot) return false;
+      dot = true;
+    } else {
+      dot = false;
+    }
+  }
+  return true;
+}
+
+bool comfy_valid_model_directory(StringView directory) {
+  constexpr const char* kKnown[] = {"checkpoints", "clip", "clip_vision", "configs", "controlnet", "diffusion_models", "embeddings", "gligen", "hypernetworks",
+                                    "loras", "model_patches", "photomakers", "style_models", "text_encoders", "upscale_models", "vae", "audio_encoders", "vae_approx"};
+  for (const char* known : kKnown)
+    if (directory == StringView(known)) return true;
+  return false;
+}
+
+bool comfy_valid_model_name(StringView name) {
+  if (name.empty() || name.size() > 1024 || name[0] == '/' || name.ends_with('/') || name.find("//") != StringView::npos || name.find('\\') != StringView::npos) return false;
+  StringView rest = name, component;
+  bool any = false;
+  while (filesystem::next_component(&rest, &component)) {
+    if (!filesystem::valid_name(component) || filesystem::is_dot(component)) return false;
+    for (const char c : component)
+      if (static_cast<uint8_t>(c) < ' ') return false;
+    any = true;
+  }
+  return any;
+}
+
+// --- Reading workflows and templates ----------------------------------------
+
+bool parse_comfy_workflow(allocators::IAllocator& allocator, StringView text, ComfyWorkflow* out, String* error) {
+  out->document = Value();
+  out->api_format = false;
+  out->models.clear();
+  out->prompts.clear();
+  out->node_types.clear();
+  const Value root = parse_json(allocator, text);
+  if (!root.is_object()) return say(error, "This is not a ComfyUI workflow (it is not a JSON object)."), false;
+  if (root.get("nodes").is_array()) {
+    out->document = root;
+    collect_workflow_nodes(root.get("nodes"), false, out);
+    const Value& defs = root.get("definitions").get("subgraphs");
+    for (uint64_t i = 0; defs.is_array() && i < defs.size(); ++i) collect_workflow_nodes(defs.at(i).get("nodes"), false, out);
+    return true;
+  }
+  Value prompt = root;
+  if (!is_api_prompt(root) && is_api_prompt(root.get("prompt"))) prompt = root.get("prompt");
+  if (!is_api_prompt(prompt)) return say(error, "This is not a ComfyUI workflow: it has neither a list of UI nodes nor an API prompt."), false;
+  out->document = prompt;
+  out->api_format = true;
+  collect_api_nodes(prompt, out);
+  return true;
+}
+
+bool parse_comfy_template_index(allocators::IAllocator& allocator, StringView text, List<ComfyTemplate>* out, String* error) {
+  out->clear();
+  const Value root = parse_json(allocator, text);
+  if (!root.is_array()) return say(error, "The list of ComfyUI workflows from the repository is not valid."), false;
+  for (uint64_t c = 0; c < root.size(); ++c) {
+    const Value& category = root.at(c);
+    if (!category.is_object()) continue;
+    const StringView category_name = category.get("category").as_text().empty() ? category.get("title").as_text() : category.get("category").as_text();
+    const Value& templates = category.get("templates");
+    for (uint64_t i = 0; templates.is_array() && i < templates.size(); ++i) {
+      const Value& t = templates.at(i);
+      if (!t.is_object()) continue;
+      const StringView name = t.get("name").as_text();
+      if (!comfy_valid_template_name(name)) continue;
+      ComfyTemplate item(allocator);
+      if (!(item.name.assign(name) && item.title.assign(t.get("title").as_text()) && item.description.assign(t.get("description").as_text()) &&
+            item.category.assign(category_name) && item.media_type.assign(t.get("mediaType").as_text())))
+        return say(error, "There is not enough memory to read the list of ComfyUI workflows."), false;
+      for (uint64_t m = 0; m < t.get("models").size(); ++m) {
+        const StringView model = t.get("models").at(m).as_text();
+        if (model.empty()) continue;
+        (void)((!item.models.empty() && (item.models.append(", ") || true)) && item.models.append(model));
+      }
+      for (uint64_t m = 0; m < t.get("tags").size(); ++m) {
+        const StringView tag = t.get("tags").at(m).as_text();
+        if (tag.empty()) continue;
+        (void)((!item.tags.empty() && (item.tags.append(", ") || true)) && item.tags.append(tag));
+      }
+      if (!out->push_back(util::move(item))) return say(error, "There is not enough memory to read the list of ComfyUI workflows."), false;
+    }
+  }
+  return true;
+}
+
+bool search_comfy_templates(const List<ComfyTemplate>& all, StringView query, uint64_t limit, List<const ComfyTemplate*>* out) {
+  out->clear();
+  for (const ComfyTemplate& t : all) {
+    if (out->count() >= limit) break;
+    bool all_match = true;
+    StringView rest = query;
+    for (StringView word; rest.next_token(' ', &word);) {
+      word = word.trimmed();
+      if (word.empty()) continue;
+      const bool match = contains_ci(t.name.view(), word) || contains_ci(t.title.view(), word) || contains_ci(t.description.view(), word) ||
+                         contains_ci(t.category.view(), word) || contains_ci(t.models.view(), word) || contains_ci(t.tags.view(), word);
+      if (!match) {
+        all_match = false;
+        break;
+      }
+    }
+    if (all_match && !out->push_back(&t)) return false;
+  }
+  return true;
+}
+
+// --- The UI format to the API prompt ----------------------------------------
+
+namespace {
+
+struct FlatLink {
+  explicit FlatLink(allocators::IAllocator& a) : from(a), value() {}
+  String from;
+  uint32_t slot = 0;
+  bool literal = false;
+  Value value;
+};
+
+struct FlatNode {
+  explicit FlatNode(allocators::IAllocator& a) : id(a), node() {}
+  String id;
+  Value node;
+  bool bypassed = false, muted = false;
+  UniquePointer<List<int64_t>> links;      // one per entry of node.inputs: the FlatLink number (from 1), or 0
+};
+
+struct Source {
+  explicit Source(allocators::IAllocator& a) : value(), from(a) {}
+  bool literal = false;
+  Value value;
+  String from;
+  uint32_t slot = 0;
+};
+
+bool source_empty(const Source& s) { return !s.literal && s.from.empty(); }
+
+struct InstanceOutput {
+  explicit InstanceOutput(allocators::IAllocator& a) : source(a) {}
+  bool defined = false;
+  Source source;
+};
+
+struct Instance {
+  explicit Instance(allocators::IAllocator& a) : id(a) {}
+  String id;
+  UniquePointer<List<InstanceOutput>> outputs;
+};
+
+struct SetVariable {
+  explicit SetVariable(allocators::IAllocator& a) : name(a), source(a) {}
+  String name;
+  Source source;
+};
+
+struct ScopeLink {
+  explicit ScopeLink(allocators::IAllocator& a) : id(a), from(a), to(a) {}
+  String id, from, to;
+  uint32_t from_slot = 0, to_slot = 0;
+};
+
+struct SubgraphDef {
+  explicit SubgraphDef(allocators::IAllocator& a) : id(a) {}
+  String id;
+  Value definition;
+};
+
+struct Converter {
+  Converter(allocators::IAllocator& a, const Value& info) : allocator(a), object_info(info), nodes(a), links(a), instances(a), subgraphs(a), sets(a), link_errors(a) {}
+  allocators::IAllocator& allocator;
+  const Value& object_info;
+  List<FlatNode> nodes;
+  List<FlatLink> links;
+  List<Instance> instances;
+  List<SubgraphDef> subgraphs;
+  List<SetVariable> sets;
+  List<String> link_errors;
+  uint32_t expansion = 0;
+
+  const FlatNode* node_by_id(StringView id) const {
+    for (const FlatNode& n : nodes)
+      if (n.id == id) return &n;
+    return nullptr;
+  }
+  const Instance* instance_by_id(StringView id) const {
+    for (const Instance& i : instances)
+      if (i.id == id) return &i;
+    return nullptr;
+  }
+  const SubgraphDef* subgraph_by_id(StringView id) const {
+    for (const SubgraphDef& s : subgraphs)
+      if (s.id == id) return &s;
+    return nullptr;
+  }
+
+  bool fail(StringView message) {
+    String s(allocator);
+    if (s.assign(message)) (void)link_errors.push_back(util::move(s));
+    return false;
+  }
+  bool fail(StringView a, StringView b, StringView c = StringView()) {
+    String s(allocator);
+    if (s.assign(a) && s.append(b) && s.append(c)) (void)link_errors.push_back(util::move(s));
+    return false;
+  }
+
+  void copy_source(Source* out, const Source& in) const {
+    out->literal = in.literal;
+    out->value = in.value;
+    (void)out->from.assign(in.from.view());
+    out->slot = in.slot;
+  }
+
+  bool origin_source(StringView prefix, const List<Source>* boundary, StringView origin_id, uint32_t origin_slot, Source* out) {
+    out->literal = false;
+    out->value = Value();
+    (void)out->from.assign(StringView());
+    out->slot = 0;
+    if (origin_id == "-10" && boundary) {
+      if (origin_slot >= boundary->count()) return fail("A link comes from a subgraph input that does not exist.");
+      copy_source(out, (*boundary)[origin_slot]);
+      return true;
+    }
+    if (!out->from.assign(prefix) || !out->from.append(origin_id)) return fail("There is not enough memory for this workflow.");
+    out->slot = origin_slot;
+    return true;
+  }
+
+  bool build_scope_links(const Value& links_value, List<ScopeLink>* out) {
+    for (uint64_t i = 0; i < links_value.size(); ++i) {
+      const Value& row = links_value.at(i);
+      ScopeLink link(allocator);
+      if (row.is_array() && row.size() >= 6) {
+        if (!(id_text(row.at(0), &link.id) && id_text(row.at(1), &link.from) && id_text(row.at(3), &link.to))) continue;
+        link.from_slot = static_cast<uint32_t>(row.at(2).as_int(0));
+        link.to_slot = static_cast<uint32_t>(row.at(4).as_int(0));
+      } else if (row.is_object()) {
+        if (!(id_text(row.get("id"), &link.id) && id_text(row.get("origin_id"), &link.from) && id_text(row.get("target_id"), &link.to))) continue;
+        link.from_slot = static_cast<uint32_t>(row.get("origin_slot").as_int(0));
+        link.to_slot = static_cast<uint32_t>(row.get("target_slot").as_int(0));
+      } else {
+        continue;
+      }
+      if (!out->push_back(util::move(link))) return fail("There is not enough memory for this workflow.");
+    }
+    return true;
+  }
+
+  // Adds a node (or a bypassed/muted subgraph instance) with its input links resolved through `scope`.
+  bool add_flat(const Value& node, String* global_id, int64_t mode, StringView prefix, const List<Source>* boundary, const List<ScopeLink>& scope) {
+    FlatNode flat(allocator);
+    flat.id = util::move(*global_id);
+    flat.node = node;
+    flat.muted = mode == 2, flat.bypassed = mode == 4;
+    const Value& node_inputs = node.get("inputs");
+    flat.links = UniquePointer<List<int64_t>>::make(allocator, allocator);
+    if (!flat.links || !flat.links->resize(node_inputs.size())) return fail("There is not enough memory for this workflow.");
+    for (uint64_t i = 0; i < node_inputs.size(); ++i) {
+      String link_id(allocator);
+      if (!id_text(node_inputs.at(i).get("link"), &link_id)) continue;
+      const ScopeLink* found = nullptr;
+      for (const ScopeLink& sl : scope)
+        if (sl.id == link_id.view()) {
+          found = &sl;
+          break;
+        }
+      if (!found) continue;
+      Source source(allocator);
+      if (!origin_source(prefix, boundary, found->from.view(), found->from_slot, &source)) return false;
+      if (source_empty(source)) continue;
+      FlatLink link(allocator);
+      if (source.literal) {
+        link.literal = true;
+        link.value = source.value;
+      } else {
+        if (!link.from.assign(source.from.view())) return fail("There is not enough memory for this workflow.");
+        link.slot = source.slot;
+      }
+      if (!links.push_back(util::move(link))) return fail("There is not enough memory for this workflow.");
+      (*flat.links)[i] = static_cast<int64_t>(links.count());
+    }
+    return nodes.push_back(util::move(flat)) || fail("There is not enough memory for this workflow.");
+  }
+
+  bool expand_scope(const Value& nodes_value, const Value& links_value, StringView prefix, const List<Source>* boundary, uint32_t depth) {
+    if (depth > 8 || ++expansion > 20000) return fail("The workflow's subgraphs are nested too deeply.");
+    List<ScopeLink> scope(allocator);
+    if (!build_scope_links(links_value, &scope)) return false;
+    for (uint64_t i = 0; i < nodes_value.size(); ++i) {
+      const Value& node = nodes_value.at(i);
+      if (!node.is_object()) continue;
+      String local_id(allocator), global_id(allocator);
+      if (!id_text(node.get("id"), &local_id)) continue;
+      if (!global_id.assign(prefix) || !global_id.append(local_id.view())) return fail("There is not enough memory for this workflow.");
+      const StringView type = node.get("type").as_text();
+      const int64_t mode = node.get("mode").as_int(0);
+      const SubgraphDef* def = subgraph_by_id(type);
+      if (def && mode != 2 && mode != 4) {
+        const Value& definition = def->definition;
+        List<Source> input_sources(allocator);
+        const Value& def_inputs = definition.get("inputs");
+        const Value& host_inputs = node.get("inputs");
+        const Value& host_values = node.get("widgets_values");
+        uint32_t value_index = 0;
+        for (uint64_t in = 0; def_inputs.is_array() && in < def_inputs.size(); ++in) {
+          const Value& in_def = def_inputs.at(in);
+          Source source(allocator);
+          const bool wide = input_type_is_widget(in_def.get("type"));
+          bool linked = false;
+          if (in_def.is_object()) {
+            const StringView input_name = in_def.get("name").as_text();
+            for (uint64_t h = 0; host_inputs.is_array() && h < host_inputs.size() && !linked; ++h) {
+              const Value& entry = host_inputs.at(h);
+              if (entry.get("name").as_text() != input_name) continue;
+              String link_id(allocator);
+              if (!id_text(entry.get("link"), &link_id)) continue;
+              for (const ScopeLink& sl : scope) {
+                if (sl.id != link_id.view()) continue;
+                if (!origin_source(prefix, boundary, sl.from.view(), sl.from_slot, &source)) return false;
+                linked = true;
+                break;
+              }
+            }
+          }
+          if (!linked && wide && host_values.is_array() && value_index < host_values.size()) {
+            source.literal = true;
+            source.value = host_values.at(value_index);
+          }
+          if (wide) ++value_index;
+          if (!input_sources.push_back(util::move(source))) return fail("There is not enough memory for this workflow.");
+        }
+        // What the definition's outputs point to.
+        String child(allocator);
+        if (!child.assign(global_id.view()) || !child.push_back(':')) return fail("There is not enough memory for this workflow.");
+        UniquePointer<List<InstanceOutput>> outputs = UniquePointer<List<InstanceOutput>>::make(allocator, allocator);
+        if (!outputs) return fail("There is not enough memory for this workflow.");
+        const Value& def_outputs = definition.get("outputs");
+        for (uint64_t o = 0; def_outputs.is_array() && o < def_outputs.size(); ++o)
+          if (!outputs->push_back(InstanceOutput(allocator))) return fail("There is not enough memory for this workflow.");
+        const Value& def_links = definition.get("links");
+        for (uint64_t j = 0; def_links.is_array() && j < def_links.size(); ++j) {
+          const Value& row = def_links.at(j);
+          String target(allocator), origin(allocator);
+          uint32_t target_slot = 0, origin_slot = 0;
+          if (row.is_object()) {
+            if (!(id_text(row.get("target_id"), &target) && id_text(row.get("origin_id"), &origin))) continue;
+            target_slot = static_cast<uint32_t>(row.get("target_slot").as_int(0));
+            origin_slot = static_cast<uint32_t>(row.get("origin_slot").as_int(0));
+          } else if (row.is_array() && row.size() >= 6) {
+            if (!(id_text(row.at(3), &target) && id_text(row.at(1), &origin))) continue;
+            target_slot = static_cast<uint32_t>(row.at(4).as_int(0));
+            origin_slot = static_cast<uint32_t>(row.at(2).as_int(0));
+          } else {
+            continue;
+          }
+          if (target != "-20" || target_slot >= outputs->count()) continue;
+          Source s(allocator);
+          if (origin == "-10") {
+            if (!origin_source(prefix, &input_sources, origin.view(), origin_slot, &s)) return false;
+          } else {
+            if (!s.from.assign(child.view()) || !s.from.append(origin.view())) return fail("There is not enough memory for this workflow.");
+            s.slot = origin_slot;
+          }
+          if (source_empty(s)) continue;
+          (*outputs)[target_slot].defined = true;
+          copy_source(&(*outputs)[target_slot].source, s);
+        }
+        if (!expand_scope(definition.get("nodes"), definition.get("links"), child.view(), &input_sources, depth + 1)) return false;
+        Instance instance(allocator);
+        instance.id = util::move(global_id);
+        instance.outputs = util::move(outputs);
+        if (!instances.push_back(util::move(instance))) return fail("There is not enough memory for this workflow.");
+        continue;
+      }
+      if (!add_flat(node, &global_id, mode, prefix, boundary, scope)) return false;
+    }
+    return true;
+  }
+
+  bool trace_link(const FlatNode& node, uint64_t input_index, Source* out, uint32_t depth) const;
+  bool trace_source(const Source& in, Source* out, uint32_t depth) const;
+};
+
+bool Converter::trace_link(const FlatNode& node, uint64_t input_index, Source* out, uint32_t depth) const {
+  const int64_t link_number = (*node.links)[input_index];
+  if (link_number <= 0 || static_cast<uint64_t>(link_number) > links.count()) return false;
+  const FlatLink& link = links[static_cast<uint64_t>(link_number) - 1];
+  if (link.literal) {
+    out->literal = true;
+    out->value = link.value;
+    (void)out->from.assign(StringView());
+    out->slot = 0;
+    return true;
+  }
+  Source next(allocator);
+  if (!next.from.assign(link.from.view())) return false;
+  next.slot = link.slot;
+  return trace_source(next, out, depth + 1);
+}
+
+bool Converter::trace_source(const Source& in, Source* out, uint32_t depth) const {
+  if (in.literal) {
+    copy_source(out, in);
+    return true;
+  }
+  if (depth > 100) return false;
+  if (const Instance* instance = instance_by_id(in.from.view())) {
+    if (!instance->outputs || in.slot >= instance->outputs->count() || !(*instance->outputs)[in.slot].defined) return false;
+    return trace_source((*instance->outputs)[in.slot].source, out, depth + 1);
+  }
+  const FlatNode* node = node_by_id(in.from.view());
+  if (!node) return false;
+  const StringView type = node->node.get("type").as_text();
+  if (type == "PrimitiveNode") {
+    const Value& widgets = node->node.get("widgets_values");
+    out->literal = true;
+    out->value = widgets.is_array() && widgets.size() > 0 ? widgets.at(0) : widgets.get("value");
+    (void)out->from.assign(StringView());
+    out->slot = 0;
+    return true;
+  }
+  if (type == "Reroute") {
+    if (!node->links || node->links->count() == 0 || (*node->links)[0] <= 0) return false;
+    return trace_link(*node, 0, out, depth + 1);
+  }
+  if (type == "GetNode") {
+    const Value& widgets = node->node.get("widgets_values");
+    String name(allocator);
+    if (!(widgets.is_array() && widgets.size() > 0 ? id_text(widgets.at(0), &name) : false)) return false;
+    for (uint64_t i = sets.count(); i-- > 0;)
+      if (sets[i].name == name.view()) return trace_source(sets[i].source, out, depth + 1);
+    return false;
+  }
+  if (type == "SetNode" || type == "Note" || type == "MarkdownNote") return false;
+  if (node->muted) return false;
+  if (node->bypassed) {
+    const Value& outputs = node->node.get("outputs");
+    const StringView out_type = outputs.at(in.slot).get("type").as_text();
+    const Value& inputs = node->node.get("inputs");
+    int64_t chosen = -1;
+    if (!node->links) return false;
+    if (in.slot < inputs.size() && (*node->links)[in.slot] > 0 && connection_compatible(inputs.at(in.slot).get("type").as_text(), out_type)) chosen = static_cast<int64_t>(in.slot);
+    if (chosen < 0) {
+      int64_t exact = -1, compat = -1;
+      for (uint64_t i = 0; i < inputs.size(); ++i) {
+        if ((*node->links)[i] <= 0) continue;
+        const StringView in_type = inputs.at(i).get("type").as_text();
+        if (exact < 0 && in_type == out_type) exact = static_cast<int64_t>(i);
+        if (compat < 0 && connection_compatible(in_type, out_type)) compat = static_cast<int64_t>(i);
+      }
+      chosen = exact >= 0 ? exact : compat;
+    }
+    if (chosen < 0) return false;
+    return trace_link(*node, static_cast<uint64_t>(chosen), out, depth + 1);
+  }
+  copy_source(out, in);
+  return true;
+}
+
+// Builds one API node from a UI node. Sets *skip if the node does not belong in a prompt.
+bool convert_node(const Converter& c, const FlatNode& fn, Value* out, bool* skip, String* error) {
+  *skip = false;
+  const StringView type = fn.node.get("type").as_text();
+  if (type.empty() || fn.muted || fn.bypassed || type == "Note" || type == "MarkdownNote" || type == "PrimitiveNode" || type == "GetNode" || type == "SetNode" ||
+      type == "Reroute" || type == "LoadImageOutput") {
+    *skip = true;
+    return true;
+  }
+  allocators::IAllocator& a = c.allocator;
+  const Value& schema = c.object_info.get(type);
+  if (!schema.is_object()) return say(error, "This workflow uses a node that the ComfyUI server does not have: ", type, "."), false;
+
+  Value inputs = Value::object(a);
+  if (!inputs.defined()) return say(error, "There is not enough memory for this workflow."), false;
+  List<String> linked(a);
+
+  const Value& node_inputs = fn.node.get("inputs");
+  for (uint64_t i = 0; node_inputs.is_array() && i < node_inputs.size(); ++i) {
+    const StringView name = node_inputs.at(i).get("name").as_text();
+    if (name.empty() || !fn.links || i >= fn.links->count() || (*fn.links)[i] <= 0) continue;
+    Source source(a);
+    if (!c.trace_link(fn, i, &source, 0)) return say(error, "A link into the node \"", fn.id.view(), "\" comes from a node that is not in the workflow or is muted."), false;
+    String name_copy(a);
+    if (!name_copy.assign(name) || !linked.push_back(util::move(name_copy))) return say(error, "There is not enough memory for this workflow."), false;
+    if (source.literal) {
+      if (!inputs.set(name, source.value)) return say(error, "There is not enough memory for this workflow."), false;
+    } else {
+      Value pair = Value::array(a), id;
+      if (!pair.defined() || !text_value(a, source.from.view(), &id)) return say(error, "There is not enough memory for this workflow."), false;
+      if (!pair.push(id) || !pair.push(Value::integer(source.slot)) || !inputs.set(name, pair)) return say(error, "There is not enough memory for this workflow."), false;
+    }
+  }
+  const auto is_linked = [&](StringView name) {
+    for (const String& n : linked)
+      if (n == name) return true;
+    return false;
+  };
+
+  const Value& widgets = fn.node.get("widgets_values");
+  const Value& widgets_named = fn.node.get("widgets_values_named");
+  const bool named_values = widgets.is_object();
+  uint64_t widget_index = 0;
+
+  const char* sections[] = {"required", "optional"};
+  for (const char* section_name : sections) {
+    const bool required = section_name[0] == 'r';
+    const Value& section = schema.get("input").get(section_name);
+    if (!section.is_object()) continue;
+    const Value& order = schema.get("input_order").get(section_name);
+    const uint64_t count = order.is_array() ? order.size() : section.size();
+    for (uint64_t i = 0; i < count; ++i) {
+      const StringView name = order.is_array() ? order.at(i).as_text() : section.key_at(i);
+      if (name.empty()) continue;
+      const Value& spec_value = section.get(name);
+      InputSpec spec;
+      read_input_spec(spec_value, &spec);
+      const bool linked_here = is_linked(name);
+      if (spec.widget) {
+        Value value;
+        bool have_value = false;
+        if (named_values || widgets_named.is_object()) {
+          if (widgets.is_object() && widgets.get(name).defined()) value = widgets.get(name), have_value = true;
+          else if (widgets_named.is_object() && widgets_named.get(name).defined()) value = widgets_named.get(name), have_value = true;
+        } else if (widgets.is_array()) {
+          if (widget_index < widgets.size()) {
+            value = widgets.at(widget_index++);
+            have_value = true;
+            if (spec.control_after_generate && widget_index < widgets.size() && widgets.at(widget_index).is_text() && is_control_keyword(widgets.at(widget_index).as_text())) ++widget_index;
+          }
+        }
+        if (linked_here) continue;
+        if (have_value) {
+          Value stored = value;
+          if (value.is_array()) {
+            Value wrapped = Value::object(a);
+            if (!wrapped.defined() || !wrapped.set("__value__", value)) return say(error, "There is not enough memory for this workflow."), false;
+            stored = wrapped;
+          }
+          if (!inputs.set(name, stored)) return say(error, "There is not enough memory for this workflow."), false;
+        } else if (spec.has_default) {
+          if (!inputs.set(name, spec.default_value)) return say(error, "There is not enough memory for this workflow."), false;
+        } else if (required) {
+          return (error->clear(), error->append("The node \"") && error->append(fn.id.view()) && error->append("\" (") && error->append(type) && error->append(") needs the input \"") && error->append(name) && error->append("\".")), false;
+        }
+      } else {
+        if (linked_here) continue;
+        if (spec.has_default && !inputs.has(name)) {
+          if (!inputs.set(name, spec.default_value)) return say(error, "There is not enough memory for this workflow."), false;
+        } else if (required && !inputs.has(name)) {
+          return (error->clear(), error->append("The node \"") && error->append(fn.id.view()) && error->append("\" (") && error->append(type) && error->append(") needs the input \"") && error->append(name) && error->append("\".")), false;
+        }
+      }
+    }
+  }
+
+  *out = Value::object(a);
+  if (!out->defined()) return say(error, "There is not enough memory for this workflow."), false;
+  if (!set_text(a, out, "class_type", type) || !out->set("inputs", inputs)) return say(error, "There is not enough memory for this workflow."), false;
+  Value meta = Value::object(a);
+  if (!meta.defined()) return say(error, "There is not enough memory for this workflow."), false;
+  const StringView title = fn.node.get("title").as_text().empty() ? type : fn.node.get("title").as_text();
+  if (!set_text(a, &meta, "title", title) || !out->set("_meta", meta)) return say(error, "There is not enough memory for this workflow."), false;
+  return true;
+}
+
+}  // namespace
+
+bool comfy_ui_to_api(allocators::IAllocator& allocator, const Value& workflow, const Value& object_info, Value* out, String* error) {
+  if (!workflow.is_object()) return say(error, "This is not a ComfyUI workflow."), false;
+  if (!workflow.get("nodes").is_array()) {
+    Value prompt = workflow;
+    if (!is_api_prompt(workflow) && is_api_prompt(workflow.get("prompt"))) prompt = workflow.get("prompt");
+    if (!is_api_prompt(prompt)) return say(error, "This is not a ComfyUI workflow."), false;
+    *out = prompt.copy(allocator);
+    return out->defined() || (say(error, "There is not enough memory for this workflow."), false);
+  }
+  if (!object_info.is_object()) return say(error, "The ComfyUI server did not send what its nodes are."), false;
+  Converter c(allocator, object_info);
+  const Value& defs = workflow.get("definitions").get("subgraphs");
+  for (uint64_t i = 0; defs.is_array() && i < defs.size(); ++i) {
+    const Value& def = defs.at(i);
+    if (!def.is_object()) continue;
+    SubgraphDef s(allocator);
+    if (!id_text(def.get("id"), &s.id) || s.id.empty()) continue;
+    s.definition = def;
+    if (!c.subgraphs.push_back(util::move(s))) return say(error, "There is not enough memory for this workflow."), false;
+  }
+  if (!c.expand_scope(workflow.get("nodes"), workflow.get("links"), StringView(), nullptr, 0))
+    return say(error, c.link_errors.count() ? c.link_errors[c.link_errors.count() - 1].view() : StringView("The workflow's links do not make sense.")), false;
+  // The variables SetNode/GetNode use.
+  for (const FlatNode& fn : c.nodes) {
+    if (fn.node.get("type").as_text() != "SetNode") continue;
+    SetVariable variable(allocator);
+    const Value& widgets = fn.node.get("widgets_values");
+    if (!(widgets.is_array() && widgets.size() > 0 && id_text(widgets.at(0), &variable.name))) continue;
+    if (!fn.links || fn.links->count() == 0 || (*fn.links)[0] <= 0) continue;
+    const FlatLink& link = c.links[static_cast<uint64_t>((*fn.links)[0]) - 1];
+    if (link.literal) {
+      variable.source.literal = true;
+      variable.source.value = link.value;
+    } else {
+      if (!variable.source.from.assign(link.from.view())) [[unlikely]] return say(error, "There is not enough memory for this workflow."), false;
+      variable.source.slot = link.slot;
+    }
+    if (!c.sets.push_back(util::move(variable))) return say(error, "There is not enough memory for this workflow."), false;
+  }
+  Value result = Value::object(allocator);
+  if (!result.defined()) return say(error, "There is not enough memory for this workflow."), false;
+  for (const FlatNode& fn : c.nodes) {
+    Value node;
+    bool skip = false;
+    if (!convert_node(c, fn, &node, &skip, error)) return false;
+    if (skip) continue;
+    if (!result.set(fn.id.view(), node)) return say(error, "There is not enough memory for this workflow."), false;
+  }
+  if (result.size() == 0) return say(error, "This workflow has no nodes that ComfyUI can run."), false;
+  *out = result;
+  return true;
+}
+
+bool comfy_api_prompt(allocators::IAllocator& allocator, const ComfyWorkflow& workflow, const Value& object_info, Value* out, String* error) {
+  if (workflow.api_format) {
+    *out = workflow.document.copy(allocator);
+    return out->defined() || (say(error, "There is not enough memory for this workflow."), false);
+  }
+  return comfy_ui_to_api(allocator, workflow.document, object_info, out, error);
+}
+
+// --- The ComfyUI server ------------------------------------------------------
+
+namespace {
+
+bool get_json(IModelNetwork& network, allocators::IAllocator& allocator, StringView url, uint64_t max_bytes, Value* out, uint32_t* status, String* error) {
+  if (!out) return say(error, "There is not enough memory."), false;
+  String body(allocator);
+  uint32_t code = 0;
+  if (!network.fetch(url, "application/json, */*;q=0.5", max_bytes, &body, &code))
+    return say(error, "Could not reach ComfyUI at ", url, ": "), error->append(network.last_error()), false;
+  if (status) *status = code;
+  if (code == 0 || code >= 400) return (void)say(error, "ComfyUI answered with error "), (void)error->append_uint(code), false;
+  const Value parsed = parse_json(allocator, body.view());
+  if (!parsed.is_object() && !parsed.is_array()) return say(error, "ComfyUI sent an answer that is not JSON."), false;
+  *out = parsed;
+  return true;
+}
+
+// Takes the human part of ComfyUI's error JSON ({"error": {"message": ...}, "node_errors": {...}}).
+void server_error(const Value& body, String* error) {
+  if (!body.is_object()) return;
+  const Value& err = body.get("error");
+  error->clear();
+  if (err.is_object()) {
+    if (!err.get("message").as_text().empty()) (void)error->append(err.get("message").as_text());
+    else if (!err.get("details").as_text().empty()) (void)error->append(err.get("details").as_text());
+    else (void)error->append(err.get("type").as_text());
+  } else if (err.is_text()) {
+    (void)error->append(err.as_text());
+  }
+  const Value& nodes = body.get("node_errors");
+  if (nodes.is_object()) {
+    for (uint64_t i = 0; i < nodes.size(); ++i) {
+      const Value& list = nodes.at(i).get("errors");
+      for (uint64_t j = 0; list.is_array() && j < list.size(); ++j) {
+        const StringView message = list.at(j).get("message").as_text();
+        const StringView details = list.at(j).get("details").as_text();
+        if (message.empty() && details.empty()) continue;
+        if (!error->empty()) (void)error->append("; ");
+        (void)error->append(message);
+        if (!details.empty()) (void)(error->append(" (") && error->append(details) && error->append(")"));
+        return;
+      }
+    }
+  }
+}
+
+}  // namespace
+
+bool comfy_normalize_server(StringView server, String* out) {
+  while (!server.empty() && (server[server.size() - 1] == '/' || server[server.size() - 1] == ' ')) server = server.first(server.size() - 1);
+  while (!server.empty() && server[0] == ' ') server = server.without_prefix(1);
+  if (!server.starts_with("http://") && !server.starts_with("https://")) return false;
+  const uint64_t scheme = server.starts_with("https://") ? 8 : 7;
+  if (server.size() <= scheme) return false;
+  for (const char ch : server)
+    if (static_cast<uint8_t>(ch) <= ' ' || static_cast<uint8_t>(ch) > 126 || ch == '?' || ch == '#') return false;
+  return out->assign(server);
+}
+
+bool comfy_fetch_object_info(IModelNetwork& network, allocators::IAllocator& allocator, StringView server, Value* out, String* error) {
+  String base(allocator), url(allocator);
+  if (!comfy_normalize_server(server, &base)) return say(error, "The ComfyUI address is not valid: ", server), false;
+  if (!url.assign(base.view()) || !url.append("/object_info")) return say(error, "There is not enough memory."), false;
+  Value info;
+  if (!get_json(network, allocator, url.view(), 64ull << 20, &info, nullptr, error)) return false;
+  if (!info.is_object()) return say(error, "ComfyUI did not send the list of its nodes."), false;
+  *out = info;
+  return true;
+}
+
+bool comfy_submit_prompt(IModelNetwork& network, allocators::IAllocator& allocator, StringView server, const Value& prompt, String* prompt_id, String* error) {
+  String base(allocator), url(allocator);
+  if (!comfy_normalize_server(server, &base)) return say(error, "The ComfyUI address is not valid: ", server), false;
+  if (!url.assign(base.view()) || !url.append("/prompt")) return say(error, "There is not enough memory."), false;
+  Value envelope = Value::object(allocator);
+  if (!envelope.defined() || !envelope.set("prompt", prompt) || !set_text(allocator, &envelope, "client_id", "theorycraftos-assistant"))
+    return say(error, "There is not enough memory."), false;
+  String body(allocator);
+  if (!write_json(envelope, JsonStyle{}, &body)) return say(error, "There is not enough memory."), false;
+  String answer(allocator);
+  uint32_t status = 0;
+  if (!network.post(url.view(), "application/json", ConstByteView(reinterpret_cast<const uint8_t*>(body.data()), body.size()), 8ull << 20, &answer, &status))
+    return say(error, "Could not reach ComfyUI at ", base.view(), ": "), error->append(network.last_error()), false;
+  const Value response = parse_json(allocator, answer.view());
+  if (status == 0 || status >= 400) {
+    server_error(response, error);
+    if (error->empty()) {
+      (void)say(error, "ComfyUI refused the workflow (error ");
+      (void)(error->append_uint(status) && error->append(")."));
+    }
+    return false;
+  }
+  const StringView id = response.get("prompt_id").as_text();
+  if (id.empty()) {
+    server_error(response, error);
+    if (error->empty()) (void)say(error, "ComfyUI did not queue the workflow.");
+    return false;
+  }
+  return prompt_id->assign(id);
+}
+
+bool comfy_get_history(IModelNetwork& network, allocators::IAllocator& allocator, StringView server, StringView prompt_id, Value* out, bool* done, bool* failed, String* error) {
+  *done = false;
+  *failed = false;
+  String base(allocator), url(allocator), encoded(allocator);
+  if (!comfy_normalize_server(server, &base)) return say(error, "The ComfyUI address is not valid: ", server), false;
+  if (!comfy_url_encode(prompt_id, &encoded)) return say(error, "There is not enough memory."), false;
+  if (!url.assign(base.view()) || !url.append("/history/") || !url.append(encoded.view())) return say(error, "There is not enough memory."), false;
+  uint32_t status = 0;
+  Value history;
+  if (!get_json(network, allocator, url.view(), 16ull << 20, &history, &status, error)) return false;
+  if (!history.is_object()) return say(error, "ComfyUI sent a history that makes no sense."), false;
+  const Value& entry = history.get(prompt_id);
+  if (!entry.is_object()) return true;      // (still queued or running)
+  const Value& state = entry.get("status");
+  const StringView status_str = state.get("status_str").as_text();
+  if (status_str == "error") {
+    *done = true;
+    *failed = true;
+    const Value& messages = state.get("messages");
+    for (uint64_t i = 0; messages.is_array() && i < messages.size(); ++i) {
+      const Value& message = messages.at(i);
+      if (!message.is_array() || message.size() < 2) continue;
+      const Value& data = message.at(1);
+      const StringView text = data.get("message").as_text().empty() ? data.get("exception_message").as_text() : data.get("message").as_text();
+      if (!text.empty()) {
+        (void)say(error, "ComfyUI could not run the workflow: ", text);
+        return true;
+      }
+    }
+    (void)say(error, "ComfyUI could not run the workflow.");
+    return true;
+  }
+  if (state.get("completed").as_bool() || status_str == "success" || entry.get("outputs").is_object()) {
+    *done = true;
+    *out = entry.copy(allocator);
+    return out->defined() || (say(error, "There is not enough memory."), false);
+  }
+  return true;
+}
+
+bool comfy_url_encode(StringView value, String* out) {
+  out->clear();
+  constexpr const char* kHex = "0123456789ABCDEF";
+  for (const char c : value) {
+    const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+    if (plain) {
+      if (!out->push_back(c)) return false;
+    } else {
+      if (!out->push_back('%') || !out->push_back(kHex[(static_cast<uint8_t>(c) >> 4) & 15]) || !out->push_back(kHex[static_cast<uint8_t>(c) & 15])) return false;
+    }
+  }
+  return true;
+}
+
+bool comfy_upload_image(IModelNetwork& network, allocators::IAllocator& allocator, StringView server, StringView name, ConstByteView bytes, String* stored, String* error) {
+  String base(allocator), url(allocator);
+  if (!comfy_normalize_server(server, &base)) return say(error, "The ComfyUI address is not valid: ", server), false;
+  if (!url.assign(base.view()) || !url.append("/upload/image")) return say(error, "There is not enough memory."), false;
+  StringView file = name;
+  const uint64_t slash = file.rfind('/');
+  if (slash != StringView::npos) file = file.without_prefix(slash + 1);
+  if (file.empty()) return say(error, "The picture has no name to upload."), false;
+  StringView mime = "application/octet-stream";
+  if (file.ends_with(".png")) mime = "image/png";
+  else if (file.ends_with(".jpg") || file.ends_with(".jpeg")) mime = "image/jpeg";
+  else if (file.ends_with(".webp")) mime = "image/webp";
+  else if (file.ends_with(".gif")) mime = "image/gif";
+  constexpr const char* kBoundary = "----TheoryCraftOSAssistantBoundary";
+  ByteBuffer body(allocator);
+  const auto add = [&](StringView text) { return body.append(text.bytes()); };
+  bool ok = add("--") && add(kBoundary) && add("\r\nContent-Disposition: form-data; name=\"image\"; filename=\"") && add(file) && add("\"\r\nContent-Type: ") && add(mime) &&
+            add("\r\n\r\n") && body.append(bytes) && add("\r\n--") && add(kBoundary) && add("\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n--") &&
+            add(kBoundary) && add("--\r\n");
+  if (!ok) return say(error, "There is not enough memory to upload the picture."), false;
+  String content_type(allocator);
+  if (!content_type.assign("multipart/form-data; boundary=") || !content_type.append(kBoundary)) return say(error, "There is not enough memory."), false;
+  String answer(allocator);
+  uint32_t status = 0;
+  if (!network.post(url.view(), content_type.view(), body.view(), 1ull << 20, &answer, &status))
+    return say(error, "Could not upload the picture to ComfyUI: ", network.last_error()), false;
+  const Value response = parse_json(allocator, answer.view());
+  if (status == 0 || status >= 400) {
+    server_error(response, error);
+    if (error->empty()) {
+      (void)say(error, "ComfyUI refused the picture (error ");
+      (void)(error->append_uint(status) && error->append(")."));
+    }
+    return false;
+  }
+  const StringView uploaded = response.get("name").as_text();
+  if (uploaded.empty()) return say(error, "ComfyUI did not say what it called the uploaded picture."), false;
+  return stored->assign(uploaded);
+}
+
+}  // namespace ai

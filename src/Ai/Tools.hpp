@@ -25,11 +25,13 @@
 #pragma once
 #include <stdint.h>
 #include "Ai/Applications.hpp"
+#include "Ai/ComfyUI.hpp"
 #include "Ai/ModelDownload.hpp"
 #include "Ai/Template.hpp"
 #include "Ai/Value.hpp"
 #include "FileSystem/IFileSystem.hpp"
 #include "Utility/String.hpp"
+#include "Utility/StringView.hpp"
 
 namespace ai {
 
@@ -41,11 +43,13 @@ struct ToolHost {
   bool (*now)(void* context, TemplateClock* out) = nullptr;
   bool (*describe_system)(void* context, String* out) = nullptr;                              // the computer and what it runs, as a few lines
   IApplications* applications = nullptr;
+  StringView comfyui_server = kComfyUIDefaultServer;                 // where the ComfyUI server listens
+  StringView comfyui_folder = "/Linux/opt/ComfyUI";                 // the ComfyUI installation (its models/ and input/ folders)
 };
 
 // Which the user allows at all.
 struct ToolChoice {
-  bool files = true, applications = true, web = false;
+  bool files = true, applications = true, web = false, comfyui = false;
 };
 
 class ToolBox {
@@ -77,6 +81,11 @@ class ToolBox {
   bool find_files(StringView folder, StringView name, const bool* cancel, String* out) const;
   bool search(StringView folder, StringView name, uint32_t depth, const bool* cancel, uint32_t* looked_at, uint32_t* found, String* out) const;
   bool fetch_page(StringView url, String* out) const;
+  bool comfy_list(const Value& arguments, String* out) const;
+  bool comfy_open(const Value& arguments, String* out) const;
+  bool comfy_download_workflow(const Value& arguments, const bool* cancel, String* out) const;
+  bool comfy_download_model(const Value& arguments, const bool* cancel, String* out) const;
+  bool comfy_run(const Value& arguments, const bool* cancel, String* out) const;
 
   allocators::IAllocator& allocator_;
   ToolHost host_;

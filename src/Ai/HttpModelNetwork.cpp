@@ -99,6 +99,24 @@ bool HttpModelNetwork::fetch(StringView url, StringView accept, uint64_t max_byt
   return body->assign(StringView(http.body())) || fail("out of memory");
 }
 
+bool HttpModelNetwork::post(StringView url, StringView content_type, ConstByteView body, uint64_t max_bytes, String* answer, uint32_t* status) {
+  *status = 0;
+  answer->clear();
+  network::INetworkStack* stack = connected_stack();
+  if (!stack) return fail("no network connection");
+  network::HttpClient http(*stack, allocator_);
+  http.set_max_body(max_bytes);
+  if (!prepare(http)) [[unlikely]] return fail("out of memory");
+  if (!http.start(network::HttpMethod::Post, url, body, content_type) || !http.run(kFetchTimeoutMs)) {
+    const network::HttpError e = http.error();
+    if (e == network::HttpError::TooLarge || e == network::HttpError::Protocol) *status = http.status();
+    return fail(network::http_error_name(e));
+  }
+  *status = http.status();
+  error_.clear();
+  return answer->assign(StringView(http.body())) || fail("out of memory");
+}
+
 bool HttpModelNetwork::download_part(StringView url, uint64_t offset, uint64_t bytes, uint64_t* start, Sink sink, void* context, const bool* cancel) {
   *start = 0;
   network::INetworkStack* stack = connected_stack();

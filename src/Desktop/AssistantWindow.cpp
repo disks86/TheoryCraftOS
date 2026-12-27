@@ -48,7 +48,7 @@ int32_t width_of(const Button& b) { return Button::standard_size_for(b.text()).w
 
 bool same_settings(const ai::AssistantSettings& a, const ai::AssistantSettings& b) {
   return a.model == b.model.view() && a.instructions == b.instructions.view() && a.context == b.context && a.device_memory == b.device_memory && a.only_processor == b.only_processor && a.think == b.think &&
-         a.tools.files == b.tools.files && a.tools.applications == b.tools.applications && a.tools.web == b.tools.web;
+         a.tools.files == b.tools.files && a.tools.applications == b.tools.applications && a.tools.web == b.tools.web && a.tools.comfyui == b.tools.comfyui;
 }
 
 }  // namespace
@@ -60,7 +60,7 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
       input_(allocator, *this), attach_(allocator), remove_(allocator), send_(allocator), stop_(allocator), search_label_(allocator), details_(allocator), download_status_(allocator), search_(allocator), model_list_(allocator), model_menu_(allocator),
       use_(allocator), download_(allocator), import_(allocator), delete_(allocator), cancel_(allocator), progress_(allocator), instructions_label_(allocator), context_label_(allocator), memory_label_(allocator),
       device_(allocator), tools_label_(allocator), instructions_(allocator), apply_(allocator), context_(allocator), memory_(allocator), think_(allocator), processor_(allocator), tool_files_(allocator),
-      tool_applications_(allocator), tool_web_(allocator), privacy_(allocator), ask_(allocator), tool_question_(allocator), asked_name_(allocator), shown_(allocator), chat_numbers_(allocator), rows_(allocator), attachments_(allocator), model_names_(allocator),
+      tool_applications_(allocator), tool_web_(allocator), tool_comfyui_(allocator), privacy_(allocator), ask_(allocator), tool_question_(allocator), asked_name_(allocator), shown_(allocator), chat_numbers_(allocator), rows_(allocator), attachments_(allocator), model_names_(allocator),
       here_(allocator), stopped_(allocator), worker_(allocator) {
   set_title("Assistant");
   set_bounds({90, 40, 820, 580});
@@ -183,10 +183,11 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
   tool_files_.set_text("Look at your files in /Desktop, and write files after asking you");
   tool_applications_.set_text("Open applications, and use their windows after asking you");
   tool_web_.set_text("Read web pages, after asking you each time");
-  for (CheckBox* c : {&think_, &processor_, &tool_files_, &tool_applications_, &tool_web_}) c->on_changed({&AssistantWindow::on_setting, this});
-  privacy_.set_text("Everything you say stays on this computer: the model runs here. The network is only used to download models, and to read web pages if you allow that.");
+  tool_comfyui_.set_text("Open and run ComfyUI workflows, and download their models, after asking you");
+  for (CheckBox* c : {&think_, &processor_, &tool_files_, &tool_applications_, &tool_web_, &tool_comfyui_}) c->on_changed({&AssistantWindow::on_setting, this});
+  privacy_.set_text("Everything you say stays on this computer: the model runs here. The network is only used to download models, and to read web pages or to use ComfyUI if you allow that.");
   privacy_.set_lines(2);
-  Control* const settings[] = {&instructions_label_, &instructions_, &apply_, &context_label_, &context_, &memory_label_, &memory_, &device_, &think_, &processor_, &tools_label_, &tool_files_, &tool_applications_, &tool_web_, &privacy_};
+  Control* const settings[] = {&instructions_label_, &instructions_, &apply_, &context_label_, &context_, &memory_label_, &memory_, &device_, &think_, &processor_, &tools_label_, &tool_files_, &tool_applications_, &tool_web_, &tool_comfyui_, &privacy_};
   for (Control* c : settings) settings_page_.add(c);
 
   (void)tabs_.add_page("Conversation", &conversation_page_);
@@ -392,7 +393,7 @@ AssistantWindow::Choices AssistantWindow::choices() const {
   Choices c;
   c.model = model_.selected_index(), c.context = context_.selected_index(), c.memory = memory_.selected_index();
   c.think = think_.checked(), c.processor = processor_.checked();
-  c.files = tool_files_.checked(), c.applications = tool_applications_.checked(), c.web = tool_web_.checked();
+  c.files = tool_files_.checked(), c.applications = tool_applications_.checked(), c.web = tool_web_.checked(), c.comfyui = tool_comfyui_.checked();
   return c;
 }
 
@@ -420,6 +421,7 @@ void AssistantWindow::show_settings() {
   tool_files_.set_checked(s.tools.files);
   tool_applications_.set_checked(s.tools.applications);
   tool_web_.set_checked(s.tools.web);
+  tool_comfyui_.set_checked(s.tools.comfyui);
   filled_ = choices();
   filling_ = false;
   if (instructions_.text() != s.instructions.view() && !instructions_.modified()) (void)instructions_.set_text(s.instructions);
@@ -795,6 +797,7 @@ void AssistantWindow::change_settings() {
     if (now.files != was.files) s.tools.files = now.files;
     if (now.applications != was.applications) s.tools.applications = now.applications;
     if (now.web != was.web) s.tools.web = now.web;
+    if (now.comfyui != was.comfyui) s.tools.comfyui = now.comfyui;
   }
   if (!same_settings(old, s)) (void)assistant_->change_settings(s);
 }
@@ -1114,7 +1117,7 @@ void AssistantWindow::arrange_settings(const Rect2D& all) {
   y += kGap;
   place(tools_label_, rect(left, y, width, kLabel));
   y += kLabel + 2;
-  for (CheckBox* c : {&tool_files_, &tool_applications_, &tool_web_}) place(*c, rect(left + 2 * kGap, y, width - 2 * kGap, kLabel)), y += kLabel + 2;
+  for (CheckBox* c : {&tool_files_, &tool_applications_, &tool_web_, &tool_comfyui_}) place(*c, rect(left + 2 * kGap, y, width - 2 * kGap, kLabel)), y += kLabel + 2;
   y += kGap;
   place(privacy_, rect(left, y, width, 2 * kLabel));
 }

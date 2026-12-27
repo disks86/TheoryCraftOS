@@ -38,6 +38,7 @@ class HttpModelNetwork final : public IModelNetwork {
       : allocator_(allocator), tls_(tls), agent_(agent), referer_(referer), error_(allocator) {}
 
   bool fetch(StringView url, StringView accept, uint64_t max_bytes, String* body, uint32_t* status) override;
+  bool post(StringView url, StringView content_type, ConstByteView body, uint64_t max_bytes, String* answer, uint32_t* status) override;
   bool download(StringView url, uint64_t offset, uint64_t* start, Sink sink, void* context, const bool* cancel) override { return download_part(url, offset, 0, start, sink, context, cancel); }
   // The same for `bytes` bytes only (0: to the end).
   bool download_part(StringView url, uint64_t offset, uint64_t bytes, uint64_t* start, Sink sink, void* context, const bool* cancel);

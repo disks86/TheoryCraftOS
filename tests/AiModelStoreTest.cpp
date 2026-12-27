@@ -89,6 +89,7 @@ class FakeNetwork final : public IModelNetwork {
     const std::string text = found == answers.end() ? "{}" : found->second.body;
     return text.size() <= max_bytes && body->assign(view(text));
   }
+  bool post(StringView, StringView, ConstByteView, uint64_t, String*, uint32_t* status) override { return *status = 501; }
   bool download(StringView url, uint64_t offset, uint64_t* start, Sink sink, void* context, const bool* cancel) override {
     asked.push_back(str(url));
     offsets.push_back(offset);

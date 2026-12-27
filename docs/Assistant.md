@@ -1,7 +1,7 @@
 # Assistant
 
 The Assistant (Start menu > Assistant) is a chat with a language model that runs on this computer. Nothing that is said leaves the machine:
-the network is used to download models, and to read a web page when the user has allowed that. Everything is written for this system
+the network is used to download models, and to read a web page or to use ComfyUI when the user has allowed that. Everything is written for this system
 (`src/Ai`, `src/Desktop/AssistantWindow`, `src/Desktop/ChatView`); llama.cpp, its description of the GGUF file format and the Strata
 projects were read as references, and nothing was copied from them.
 
@@ -25,7 +25,7 @@ projects were read as references, and nothing was copied from them.
   copies a `.gguf` file of the user's own. The part of a model that sees or hears (a second file, `mmproj...`) is fetched or copied with it; if it cannot
   be used, the model is there all the same and the page says why it does not see. The first model that arrives is chosen by itself.
 - **Settings** has the user's own instructions, the length of conversations, how much memory a model may take, whether models that can
-  should think first, *Use only the CPU*, and which tools the assistant may use.
+  should think first, *Use only the CPU*, and which tools the assistant may use (including ComfyUI workflows, off until turned on).
 
 ## Tools
 
@@ -38,6 +38,11 @@ projects were read as references, and nothing was copied from them.
 | `list_controls` (what a window shows; with a control: all its properties and items) | once per window and answer |
 | `click_control`, `type_text`, `press_keys`, `close_application` | Text Editor, Word Processor, Spreadsheet, Presenter, Paint, Calculator, Calendar, To-Do, Media Player: once per window and answer, together with looking. All other windows, and every dialog: always, with the exact click, text or keys |
 | `read_web_page` (off until turned on in Settings) | always, with the whole address |
+| `list_comfyui_workflows` (ComfyUI tools, off until turned on in Settings) | no (it only reads the public list of the ComfyUI template repository) |
+| `open_comfyui_workflow` | not inside `/Desktop` |
+| `download_comfyui_workflow` | always, with the workflow name |
+| `download_comfyui_model` | always, with the folder, file name and exact address |
+| `run_comfyui_workflow` | always, with the ComfyUI server address and the workflow file |
 
 `ToolBox::check` decides, before anything is done and from the cleaned path. *Don't Allow* is what the keyboard meets first. What a file or a
 page says is given to the model as a tool's answer, with the names of control tokens in it disarmed (`PromptWriter`), so text cannot pretend
@@ -63,6 +68,28 @@ Windows and controls have numbers (`Control::serial()`) that are never used agai
 - When another window was brought to the front, or a dialog is open, the question appears as a dialog of its own (`AssistantQuestion`).
 - The windows of Windows and Linux programs are listed and can be closed, but not used: only the program knows what is in them.
 - Typing is limited to what the keyboard has keys for (US layout); other characters are refused, and typographic quotes and dashes are typed as the plain ones.
+
+### ComfyUI workflows
+
+`src/Ai/ComfyUI` (tools in `src/Ai/Tools.cpp`) lets the assistant work with a local ComfyUI installation: it reads the workflows ComfyUI saves
+(its UI format with `nodes` and `links`, and the API prompt format `{id: {class_type, inputs}}`), converts a UI workflow into an API prompt with the
+ComfyUI server's `/object_info` (widgets, `control_after_generate`, linked inputs, reroutes, primitive nodes, Get/Set nodes, muted and bypassed nodes,
+and subgraphs with promoted widgets), queues it on the server, waits for it and saves the results.
+
+- **Workflows from the ComfyUI repository**: `list_comfyui_workflows` searches `templates/index.json` of `Comfy-Org/workflow_templates` (the repository
+  ComfyUI's own template browser uses); `download_comfyui_workflow` fetches `templates/<name>.json` into `/Desktop/Documents/ComfyUI/`. `open_comfyui_workflow`
+  shows a workflow's prompts, node types and the model files it names.
+- **Models**: `download_comfyui_model` streams a model file into `/Linux/opt/ComfyUI/models/<directory>/<name>` as ComfyUI's model folders are laid out,
+  checks the SHA-256 when the workflow gives one, and writes to a `.part` file that is renamed only when whole. The workflow's loader nodes name the models;
+  template model lists carry the address and hash. Old-style loaders that name a model without an address can be downloaded by name with a URL the model supplies.
+- **Running**: `run_comfyui_workflow` talks to a ComfyUI server at `http://127.0.0.1:8188` by default (`ToolHost::comfyui_server`, `ToolHost::comfyui_folder`):
+  `GET /object_info`, `POST /upload/image` for pictures a `LoadImage` node names that are files on this computer, `POST /prompt`, `GET /history/<id>` while it
+  runs (up to an hour, watching `cancel`), and `GET /view` for each output. Pictures and GIFs go to `/Desktop/Pictures`, sounds to `/Desktop/Audio`, videos to
+  `/Desktop/Video`; an existing file is not overwritten, a number is added to the name. There is no diffusion engine in this system: the workflow runs on a
+  ComfyUI server the user has running.
+- **Limits**: the index may be 32 MiB, workflow files and `/object_info` 64 MiB, a model's address is checked to be `http://` or `https://`, model names may not
+  leave their folder, and the assistant's own files are refused. Prompt data is checked with a timeout of an hour while waiting, and every tool's answer is cut
+  to the model's result limit.
 
 Models write their calls in different ways; `AnswerReader` knows those of Qwen, Hermes, Granite, Phi, Mistral and Llama 3. A model whose
 template has no place for tools is told of none, and neither is Llama 3.2 1B (and what is made from it, such as Ultravox): once it knows of tools it calls
@@ -118,6 +145,9 @@ and sentence-piece vocabularies; chat templates in the Jinja language (`src/Ai/T
 `/AppStore/Assistant`: `settings.json`, `Chats/<number>.json` with `index.json`, `Attachments/<number>.<extension>`, and `Models/<model>/` with `model.json` and the
 model in parts (`model.000`, ..., and `media.000`, ... for what sees or hears) of at most 2 GiB (the primary volume is FAT32).
 
+ComfyUI tools: downloaded workflows in `/Desktop/Documents/ComfyUI`, output files in `/Desktop/Pictures`, `/Desktop/Audio` and `/Desktop/Video`, and ComfyUI's
+models under `/Linux/opt/ComfyUI/models/<directory>/` (`filesystem::layout::kComfyUIWorkflows`, `kComfyUIModels`, `kComfyUIInput`, `kComfyUIOutput`).
+
 ## Open gaps
 
 - The neural unit: AMD's XDNA 2 (Ryzen AI 300 and Max, [AmdNpu.md](AmdNpu.md)) and Intel's of Meteor, Arrow and Lunar Lake ([IntelNpu.md](IntelNpu.md)) have
@@ -133,11 +163,14 @@ model in parts (`model.000`, ..., and `media.000`, ... for what sees or hears) o
   Pixtral and others. Files that hold the encoder and the language model in one (some of Ollama's own) are used for text only.
 - Ultravox was checked with speech of up to 11 seconds.
 - The conversation shows an attachment's name, not the picture.
+- ComfyUI workflows and tools are tested against a pretended ComfyUI server and a made-up `/object_info`; they have not been tried against a running ComfyUI
+  server here, and real ComfyUI installations may differ in details of `/object_info`, uploaded image names or history entries.
 
 ## Tests
 
-- `tests/run_host_tests.sh AiEngineTest AiMediaTest AiAssistantTest AiModelStoreTest AiTemplateTest UiGuideTest`: arithmetic, files (cut short and with bits
-  flipped), streaming against a whole model, the neural unit's path, the encoders against the same calculation written down plainly, downloads, templates, the service with real threads (also ThreadSanitizer), the window.
+- `tests/run_host_tests.sh AiEngineTest AiMediaTest AiAssistantTest AiModelStoreTest AiTemplateTest ComfyUITest UiGuideTest`: arithmetic, files (cut short and with bits
+  flipped), streaming against a whole model, the neural unit's path, the encoders against the same calculation written down plainly, downloads, templates, ComfyUI
+  workflows (reading, conversion, template repository, tools with a pretended server, damaged files), the service with real threads (also ThreadSanitizer), the window.
 - `tests/ai_run.sh [--chat] <model.gguf> "..."`: a real model on the development machine's GPU or CPU; `--chat <model.gguf> --media <mmproj.gguf> --file <picture or
   recording> "..."` gives it something to see or hear. `--measure-iq` works out the tables of the IQ weight types (`src/Ai/IqTables.inc`) from a model
   in two forms.

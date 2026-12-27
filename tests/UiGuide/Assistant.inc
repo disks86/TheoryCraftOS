@@ -40,6 +40,7 @@ struct NoNetwork final : ai::IModelNetwork {
   uint32_t asked = 0;
   std::string last;
   bool fetch(StringView url, StringView, uint64_t, String*, uint32_t* status) override { return ++asked, last = std::string(url.data(), url.size()), *status = 0, false; }
+  bool post(StringView, StringView, ConstByteView, uint64_t, String*, uint32_t* status) override { return ++asked, *status = 0, false; }
   bool download(StringView, uint64_t, uint64_t*, Sink, void*, const bool*) override { return ++asked, false; }
   StringView last_error() const override { return "the server could not be found"; }
 };
@@ -256,7 +257,7 @@ static void ui_guide_assistant() {
     ai::AssistantSettings s(a);
     CHECK(!m.web_box().checked() && m.files_box().checked());
     {      // filling the controls changes no setting, also none they cannot show exactly (a memory limit between two of the choices)
-      CHECK(m.assistant()->settings(&s) && s.think && s.tools.files && s.tools.applications && !s.tools.web);
+      CHECK(m.assistant()->settings(&s) && s.think && s.tools.files && s.tools.applications && !s.tools.web && !s.tools.comfyui);
       const uint64_t memory = s.device_memory, serial = [&] { ai::AssistantStatus now(a); (void)m.assistant()->status(&now); return now.settings_serial; }();
       s.device_memory = uint64_t{560} << 20, s.context = 16384, s.think = false;
       CHECK(m.assistant()->change_settings(s));
@@ -268,6 +269,9 @@ static void ui_guide_assistant() {
     }
     click_center(w, m.web_box());
     CHECK(m.assistant()->settings(&s) && s.tools.web && m.web_box().checked());
+    CHECK(!m.comfyui_box().checked());
+    click_center(w, m.comfyui_box());
+    CHECK(m.assistant()->settings(&s) && s.tools.comfyui && m.comfyui_box().checked());
     m.context_box().set_selected_index(1);
     CHECK(m.assistant()->settings(&s) && s.context == 4096);
     CHECK(!m.apply_button().enabled());

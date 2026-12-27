@@ -139,6 +139,7 @@ struct PageNetwork final : IModelNetwork {
   std::string body = "<html><head><title>T</title><style>p{}</style></head><body><p>One &amp; two</p><script>bad()</script><p>three</p></body></html>";
   uint32_t status = 200;
   bool fetch(StringView, StringView, uint64_t, String* out, uint32_t* s) override { return *s = status, out->assign(StringView(body.data(), body.size())); }
+  bool post(StringView, StringView, ConstByteView, uint64_t, String* out, uint32_t* s) override { return *s = 404, out->assign(StringView("{}", 2)); }
   bool download(StringView, uint64_t, uint64_t*, Sink, void*, const bool*) override { return false; }
   StringView last_error() const override { return "gone"; }
 };
