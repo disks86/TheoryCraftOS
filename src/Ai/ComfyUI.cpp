@@ -74,6 +74,11 @@ bool input_type_is_widget(const Value& type) {
   if (type.is_array()) return true;      // a combo of choices
   const StringView name = type.as_text();
   if (name == "INT" || name == "FLOAT" || name == "STRING" || name == "BOOLEAN" || name == "COMBO" || name == "COMFY_DYNAMICGROUP_V3") return true;
+  // Types whose value the ComfyUI front-end keeps in a widget, even when the node declares them as its own (larger than text) value.
+  static constexpr const char* kDomWidgets[] = {"LOAD_3D", "LOAD_3D_ADVANCED", "PREVIEW_3D", "AUDIO_UI", "AUDIO_RECORD", "WEBCAM",
+                                                   "IMAGEUPLOAD", "AUDIOUPLOAD", "BOUNDING_BOXES", "COLORS", "COLOR"};
+  for (const char* dom : kDomWidgets)
+    if (name == StringView(dom)) return true;
   return name.starts_with("COMFY_") && contains_ci(name, "COMBO");
 }
 
@@ -262,6 +267,12 @@ void read_input_spec(const Value& spec, InputSpec* out) {
 
 bool is_control_keyword(StringView value) {
   return value == "fixed" || value == "increment" || value == "decrement" || value == "randomize";
+}
+
+bool is_load3d_button_value(const Value& value) {
+  if (!value.is_text()) return false;
+  const StringView text = value.as_text();
+  return text == "upload3dmodel" || text == "uploadExtraResources" || text == "clear";
 }
 
 bool connection_compatible(StringView a, StringView b) {
@@ -679,7 +690,40 @@ struct Converter {
 
   bool trace_link(const FlatNode& node, uint64_t input_index, Source* out, uint32_t depth) const;
   bool trace_source(const Source& in, Source* out, uint32_t depth) const;
+  bool collect_reachable(List<String>* out) const;
 };
+
+// The nodes ComfyUI validates when it runs a prompt: the output nodes and everything their inputs lead to. Other nodes stay in the prompt
+// (the front-end writes every un-muted node) but the server never runs them, so their missing required inputs are not errors.
+bool Converter::collect_reachable(List<String>* out) const {
+  out->clear();
+  const auto remember = [&](StringView id) {
+    for (const String& seen : *out)
+      if (seen == id) return true;
+    String copy(allocator);
+    return copy.assign(id) && out->push_back(util::move(copy));
+  };
+  for (const FlatNode& fn : nodes) {
+    if (fn.muted || fn.bypassed) continue;
+    const Value& schema = object_info.get(fn.node.get("type").as_text());
+    if (schema.is_object() && schema.get("output_node").as_bool() && !remember(fn.id.view())) return false;
+  }
+  for (uint64_t index = 0; index < out->count(); ++index) {
+    const FlatNode* fn = node_by_id((*out)[index].view());
+    if (!fn || !fn->links) continue;
+    const Value& inputs = fn->node.get("inputs");
+    for (uint64_t i = 0; inputs.is_array() && i < inputs.size() && i < fn->links->count(); ++i) {
+      if ((*fn->links)[i] <= 0) continue;
+      Source source(allocator);
+      trace_dropped = false;
+      if (!trace_link(*fn, i, &source, 0)) continue;
+      if (source.literal || source.from.empty()) continue;
+      if (!node_by_id(source.from.view())) continue;
+      if (!remember(source.from.view())) return false;
+    }
+  }
+  return true;
+}
 
 bool Converter::trace_link(const FlatNode& node, uint64_t input_index, Source* out, uint32_t depth) const {
   const int64_t link_number = (*node.links)[input_index];
@@ -764,7 +808,7 @@ bool Converter::trace_source(const Source& in, Source* out, uint32_t depth) cons
 }
 
 // Builds one API node from a UI node. Sets *skip if the node does not belong in a prompt.
-bool convert_node(const Converter& c, const FlatNode& fn, Value* out, bool* skip, String* error) {
+bool convert_node(const Converter& c, const FlatNode& fn, bool require_inputs, Value* out, bool* skip, String* error) {
   *skip = false;
   const StringView type = fn.node.get("type").as_text();
   if (type.empty() || fn.muted || fn.bypassed || type == "Note" || type == "MarkdownNote" || type == "PrimitiveNode" || type == "GetNode" || type == "SetNode" ||
@@ -825,18 +869,56 @@ bool convert_node(const Converter& c, const FlatNode& fn, Value* out, bool* skip
     }
     return inputs.set(name, value);
   };
-  const auto consume_widget = [&](StringView name, bool skip, const InputSpec& spec, Value* value, bool* have) {
+  const auto dom_widget_default = [&](const InputSpec& spec, Value* value) {
+    if (!spec.type.is_text()) return false;
+    const StringView t = spec.type.as_text();
+    if (t == "LOAD_3D" || t == "LOAD_3D_ADVANCED" || t == "PREVIEW_3D") *value = Value::text(a, StringView());
+    else if (t == "BOUNDING_BOXES" || t == "COLORS") *value = Value::array(a);
+    else return false;
+    return value->defined();
+  };
+  const auto consume_widget = [&](StringView name, bool skip, const InputSpec& spec, bool top_level, Value* value, bool* have) {
     *have = false;
     if (named_values || widgets_named.is_object()) {
       if (widgets.is_object() && widgets.get(name).defined()) *value = widgets.get(name), *have = true;
       else if (widgets_named.is_object() && widgets_named.get(name).defined()) *value = widgets_named.get(name), *have = true;
     } else if (widgets.is_array() && !skip) {
+      bool buttons_skipped = false;
+      if (top_level && spec.type.is_text() && spec.type.as_text() == "LOAD_3D") {
+        // The front-end's 3D viewer adds "upload 3d model", "upload extra resources" and "clear" button widgets before the viewport
+        // widget of a node with a model_file widget (Load3D, and old Load3DAdvanced saves). Those values sit in widgets_values too.
+        const Value& model_file = schema.get("input").get("required").get("model_file");
+        InputSpec model_spec;
+        read_input_spec(model_file, &model_spec);
+        if (model_spec.widget) {
+          if (type == "Load3DAdvanced") {
+            if (widget_index + 1 < widgets.size() && widgets.at(widget_index).is_text() && widgets.at(widget_index).as_text() == "upload3dmodel" &&
+                widgets.at(widget_index + 1).is_text() && widgets.at(widget_index + 1).as_text() == "uploadExtraResources") {
+              uint64_t skip_count = widgets.size() - widget_index;
+              if (skip_count > 3) skip_count = 3;
+              widget_index += skip_count;
+              buttons_skipped = true;
+            }
+          } else {
+            while (widget_index < widgets.size() && is_load3d_button_value(widgets.at(widget_index))) {
+              ++widget_index;
+              buttons_skipped = true;
+            }
+          }
+        }
+      }
       if (widget_index < widgets.size()) {
         *value = widgets.at(widget_index++);
         *have = true;
         if (spec.control_after_generate && widget_index < widgets.size() && widgets.at(widget_index).is_text() && is_control_keyword(widgets.at(widget_index).as_text())) ++widget_index;
+      } else if (buttons_skipped && spec.type.is_text() && spec.type.as_text() == "LOAD_3D") {
+        // A save that ends after its button values still names the viewport slot; the empty value is its state.
+        *value = Value::text(a, StringView());
+        *have = value->defined();
       }
     }
+    // Old saves have no widgets_values at all for a node the front-end later gave a DOM widget (3D viewport state and the like).
+    if (!*have && !skip && dom_widget_default(spec, value)) *have = true;
   };
 
   const auto process_section = [&](auto&& self, const Value& section, const Value& order, bool required, StringView prefix) -> bool {
@@ -891,7 +973,7 @@ bool convert_node(const Converter& c, const FlatNode& fn, Value* out, bool* skip
             continue;
           }
           const bool item_required = tmpl_is_required && item < min;
-          if (item_required) return missing_input(item_full.view());
+          if (item_required && require_inputs) return missing_input(item_full.view());
           // Optional autogrow entries that are absent stay out of the API prompt.
           (void)item_spec;
         }
@@ -901,7 +983,7 @@ bool convert_node(const Converter& c, const FlatNode& fn, Value* out, bool* skip
       if (spec.widget) {
         Value value;
         bool have_value = false;
-        consume_widget(full, linked_here, spec, &value, &have_value);
+        consume_widget(full, linked_here, spec, prefix.empty(), &value, &have_value);
         if (linked_here) {
           if (!spec.dynamic_combo) continue;
         } else if (have_value) {
@@ -913,7 +995,7 @@ bool convert_node(const Converter& c, const FlatNode& fn, Value* out, bool* skip
         } else if (required && !spec.dynamic_combo) {
           if (options.get("socketless").as_bool()) {
             if (!set_input(full, Value::null())) return say(error, "There is not enough memory for this workflow."), false;
-          } else {
+          } else if (require_inputs) {
             return missing_input(full);
           }
         }
@@ -946,7 +1028,7 @@ bool convert_node(const Converter& c, const FlatNode& fn, Value* out, bool* skip
         } else if (required && !inputs.has(full)) {
           if (options.get("socketless").as_bool()) {
             if (!set_input(full, Value::null())) return say(error, "There is not enough memory for this workflow."), false;
-          } else {
+          } else if (require_inputs) {
             return missing_input(full);
           }
         }
@@ -1014,12 +1096,20 @@ bool comfy_ui_to_api(allocators::IAllocator& allocator, const Value& workflow, c
     }
     if (!c.sets.push_back(util::move(variable))) return say(error, "There is not enough memory for this workflow."), false;
   }
+  List<String> reachable(allocator);
+  if (!c.collect_reachable(&reachable)) return say(error, "There is not enough memory for this workflow."), false;
   Value result = Value::object(allocator);
   if (!result.defined()) return say(error, "There is not enough memory for this workflow."), false;
   for (const FlatNode& fn : c.nodes) {
     Value node;
     bool skip = false;
-    if (!convert_node(c, fn, &node, &skip, error)) return false;
+    bool needed = false;
+    for (const String& id : reachable)
+      if (id == fn.id.view()) {
+        needed = true;
+        break;
+      }
+    if (!convert_node(c, fn, needed, &node, &skip, error)) return false;
     if (skip) continue;
     if (!result.set(fn.id.view(), node)) return say(error, "There is not enough memory for this workflow."), false;
   }

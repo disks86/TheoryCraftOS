@@ -147,10 +147,14 @@ static const char* kObjectInfo =
     R"("CLIPTextEncode":{"input":{"required":{"text":["STRING",{"multiline":true}]}},"input_order":{"required":["text"]}},)"
     R"("Echo":{"input":{"required":{"text":["STRING"]}},"input_order":{"required":["text"]}},)"
     R"("LoadImage":{"input":{"required":{"image":[["a.png","b.png"]]}},"input_order":{"required":["image"]}},)"
-    R"("SaveImage":{"input":{"required":{"images":["IMAGE"],"filename_prefix":["STRING",{"default":"ComfyUI"}]}},"input_order":{"required":["images","filename_prefix"]}},)"
+    R"("SaveImage":{"input":{"required":{"images":["IMAGE"],"filename_prefix":["STRING",{"default":"ComfyUI"}]}},"input_order":{"required":["images","filename_prefix"]},"output_node":true},)"
+    R"("Load3D":{"input":{"required":{"model_file":["COMBO",{"options":["none","toy.glb"]}],"image":["LOAD_3D",{}],"width":["INT",{"default":1024}],"height":["INT",{"default":1024}]}},"input_order":{"required":["model_file","image","width","height"]}},)"
+    R"("Load3DAdvanced":{"input":{"required":{"model_file":["COMBO",{"options":["none","m.obj"]}],"viewport_state":["LOAD_3D",{}],"width":["INT",{"default":1024}],"height":["INT",{"default":1024}]}},"input_order":{"required":["model_file","viewport_state","width","height"]}},)"
+    R"("Preview3DAdvanced":{"input":{"required":{"model_3d":["FILE_3D",{}],"viewport_state":["LOAD_3D",{}],"width":["INT",{"default":1024}],"height":["INT",{"default":1024}]},"optional":{"camera_info":["LOAD3D_CAMERA",{}]}},"input_order":{"required":["model_3d","viewport_state","width","height"],"optional":["camera_info"]},"output_node":true},)"
+    R"("ImageStitch":{"input":{"required":{"image1":["IMAGE",{}],"direction":[["right","down","left","up"],{"default":"right"}],"match_image_size":["BOOLEAN",{"default":true}],"spacing_width":["INT",{"default":0}],"spacing_color":[["white","black","red","green","blue"],{"default":"white"}]},"optional":{"image2":["IMAGE",{}]}},"input_order":{"required":["image1","direction","match_image_size","spacing_width","spacing_color"],"optional":["image2"]}},)"
     R"("KSampler":{"input":{"required":{"seed":["INT",{"default":0,"control_after_generate":true}],"steps":["INT",{"default":20}],"cfg":["FLOAT",{"default":8.0}],"sampler_name":[["euler","dpmpp_2m"]],"scheduler":[["normal","karras"]],"positive":["CONDITIONING"]},"optional":{"denoise":["FLOAT",{"default":1.0}]}},"input_order":{"required":["seed","steps","cfg","sampler_name","scheduler","positive"],"optional":["denoise"]}},)"
     R"("DynamicComboNode":{"input":{"required":{"mode":["COMFY_DYNAMICCOMBO_V3",{"options":[{"key":"simple","inputs":{"required":{}}},{"key":"size","inputs":{"required":{"width":["INT",{"default":10}],"height":["INT",{"default":20}]}}}]}],"after":["INT",{"default":7}]}},"input_order":{"required":["mode","after"]}},)"
-    R"("AutoNode":{"input":{"required":{"images":["COMFY_AUTOGROW_V3",{"template":{"input":{"required":{"image":["IMAGE",{}]}},"prefix":"image","min":1,"max":3}}],"floats":["COMFY_AUTOGROW_V3",{"template":{"input":{"required":{"float":["FLOAT",{"default":0.0,"forceInput":true}]}},"prefix":"u_float","min":0,"max":3}}]}},"input_order":{"required":["images","floats"]}},)"
+    R"("AutoNode":{"input":{"required":{"images":["COMFY_AUTOGROW_V3",{"template":{"input":{"required":{"image":["IMAGE",{}]}},"prefix":"image","min":1,"max":3}}],"floats":["COMFY_AUTOGROW_V3",{"template":{"input":{"required":{"float":["FLOAT",{"default":0.0,"forceInput":true}]}},"prefix":"u_float","min":0,"max":3}}]}},"input_order":{"required":["images","floats"]},"output_node":true},)"
     R"("Viewer":{"input":{"required":{"view":["IMAGECOMPARE",{"socketless":true}],"state":["VIEW_STATE",{}]}},"input_order":{"required":["view","state"]}},)"
     R"("Sink":{"input":{"required":{"image":["IMAGE"]},"optional":{"extra":["IMAGE"]}},"input_order":{"required":["image"],"optional":["extra"]}})"
     R"(})";
@@ -215,8 +219,43 @@ static void test_convert() {
   const Value defaults = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"LoadImage","widgets_values":["a.png"]},{"id":2,"type":"SaveImage","inputs":[{"name":"images","type":"IMAGE","link":1}],"widgets_values":[]}],"links":[[1,1,0,2,0,"IMAGE"]]})");
   Value made;
   CHECK(comfy_ui_to_api(g_pool, defaults, info, &made, &error) && str(made.get("2").get("inputs").get("filename_prefix").as_text()) == "ComfyUI");
-  const Value missing = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"Echo","inputs":[],"widgets_values":[]}],"links":[]})");
-  CHECK(!comfy_ui_to_api(g_pool, missing, info, &made, &error) && !error.empty() && error.view().contains("Echo"));
+  const Value missing = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"SaveImage","inputs":[],"widgets_values":[]}],"links":[]})");
+  CHECK(!comfy_ui_to_api(g_pool, missing, info, &made, &error) && !error.empty() && error.view().contains("SaveImage"));
+  // An unconnected node that no output node leads to keeps its prompt entry without the missing input, as the front-end writes it.
+  const Value stray = parse_json(g_pool, R"({"nodes":[)"
+      R"({"id":1,"type":"LoadImage","widgets_values":["a.png"]},)"
+      R"({"id":2,"type":"ImageStitch","inputs":[{"name":"image1","type":"IMAGE","link":null},{"name":"image2","type":"IMAGE","link":null}],"widgets_values":["right",true,0,"white"]},)"
+      R"({"id":3,"type":"SaveImage","inputs":[{"name":"images","type":"IMAGE","link":1}],"widgets_values":["mine"]})"
+      R"(],"links":[[1,1,0,3,0,"IMAGE"]]})");
+  CHECK(comfy_ui_to_api(g_pool, stray, info, &made, &error) && made.get("2").defined() && !made.get("2").get("inputs").get("image1").defined() &&
+        str(made.get("2").get("inputs").get("direction").as_text()) == "right" && made.get("2").get("inputs").get("spacing_color").is_text());
+  const Value needed_stitch = parse_json(g_pool, R"({"nodes":[)"
+      R"({"id":1,"type":"ImageStitch","widgets_values":["right",true,0,"white"]},)"
+      R"({"id":2,"type":"SaveImage","inputs":[{"name":"images","type":"IMAGE","link":1}],"widgets_values":["x"]})"
+      R"(],"links":[[1,1,0,2,0,"IMAGE"]]})");
+  CHECK(!comfy_ui_to_api(g_pool, needed_stitch, info, &made, &error) && error.view().contains("ImageStitch") && error.view().contains("image1"));
+  // 3D viewport widgets: Load3D has the front-end's button values before its viewport slot; old Preview3DAdvanced saves have no widget values.
+  const Value load3d = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"Load3D","widgets_values":["toy.glb","upload3dmodel","uploadExtraResources","clear","",1024,768]}],"links":[]})");
+  CHECK(comfy_ui_to_api(g_pool, load3d, info, &made, &error) && str(made.get("1").get("inputs").get("model_file").as_text()) == "toy.glb" &&
+        made.get("1").get("inputs").get("image").is_text() && made.get("1").get("inputs").get("image").as_text().empty() &&
+        made.get("1").get("inputs").get("width").as_int() == 1024 && made.get("1").get("inputs").get("height").as_int() == 768);
+  const Value load3d_advanced = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"Load3DAdvanced","widgets_values":["m.obj","",1024,768]}],"links":[]})");
+  CHECK(comfy_ui_to_api(g_pool, load3d_advanced, info, &made, &error) && made.get("1").get("inputs").get("viewport_state").is_text() &&
+        made.get("1").get("inputs").get("viewport_state").as_text().empty() && made.get("1").get("inputs").get("width").as_int() == 1024 &&
+        made.get("1").get("inputs").get("height").as_int() == 768);
+  const Value preview3d = parse_json(g_pool, R"({"nodes":[)"
+      R"({"id":1,"type":"LoadImage","widgets_values":["a.png"]},)"
+      R"({"id":2,"type":"Preview3DAdvanced","inputs":[{"name":"model_3d","type":"FILE_3D","link":1}]})"
+      R"(],"links":[[1,1,0,2,0,"IMAGE"]]})");
+  CHECK(comfy_ui_to_api(g_pool, preview3d, info, &made, &error) && made.get("2").get("inputs").get("viewport_state").is_text() &&
+        made.get("2").get("inputs").get("viewport_state").as_text().empty() && made.get("2").get("inputs").get("width").as_int() == 1024 &&
+        made.get("2").get("inputs").get("height").as_int() == 1024);
+  const Value preview3d_saved = parse_json(g_pool, R"({"nodes":[)"
+      R"({"id":1,"type":"LoadImage","widgets_values":["a.png"]},)"
+      R"({"id":2,"type":"Preview3DAdvanced","inputs":[{"name":"model_3d","type":"FILE_3D","link":1}],"widgets_values":["",256,128]})"
+      R"(],"links":[[1,1,0,2,0,"IMAGE"]]})");
+  CHECK(comfy_ui_to_api(g_pool, preview3d_saved, info, &made, &error) && made.get("2").get("inputs").get("viewport_state").as_text().empty() &&
+        made.get("2").get("inputs").get("width").as_int() == 256 && made.get("2").get("inputs").get("height").as_int() == 128);
   const Value unknown = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"NoSuchNode","inputs":[],"widgets_values":[]}],"links":[]})");
   CHECK(!comfy_ui_to_api(g_pool, unknown, info, &made, &error) && error.view().contains("NoSuchNode"));
   // Dynamic combo widgets: nested inputs follow their choice (by position or by name); autogrow inputs use group.item names.
@@ -252,7 +291,7 @@ static void test_convert() {
       R"(],"links":[[1,1,0,3,0,"IMAGE"],[2,2,0,3,1,"IMAGE"]]})");
   CHECK(comfy_ui_to_api(g_pool, dropped, info, &made, &error) && made.get("3").get("inputs").get("image").is_array() && !made.get("3").get("inputs").get("extra").defined());
   // A damaged link and an API workflow.
-  const Value broken = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"Echo","inputs":[{"name":"text","type":"STRING","link":99}]}],"links":[]})");
+  const Value broken = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"SaveImage","inputs":[{"name":"images","type":"IMAGE","link":99}],"widgets_values":["x"]}],"links":[]})");
   CHECK(!comfy_ui_to_api(g_pool, broken, info, &made, &error) && !error.view().empty());
   const Value already = parse_json(g_pool, R"({"5":{"class_type":"Echo","inputs":{"text":"x"}}})");
   CHECK(comfy_ui_to_api(g_pool, already, Value(), &made, &error) && str(made.get("5").get("class_type").as_text()) == "Echo");
@@ -479,7 +518,7 @@ static void test_damaged() {
   const Value looped = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"Reroute","inputs":[{"name":"","link":1}],"outputs":[{"type":"*"}]},{"id":2,"type":"Reroute","inputs":[{"name":"","link":2}],"outputs":[{"type":"*"}]},{"id":3,"type":"Echo","inputs":[{"name":"text","type":"STRING","link":3}]}],"links":[[1,2,0,1,0,"*"],[2,1,0,2,0,"*"],[3,1,0,3,0,"STRING"]]})");
   Value api;
   CHECK(!comfy_ui_to_api(g_pool, looped, info, &api, &error) && error.view().contains("link into the node"));
-  const Value no_links = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"Echo","inputs":[{"name":"text","type":"STRING","link":5}]}],"links":[[1,9,0,1,0,"STRING"]]})");
+  const Value no_links = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"SaveImage","inputs":[{"name":"images","type":"IMAGE","link":5}],"widgets_values":["x"]}],"links":[[1,9,0,1,0,"STRING"]]})");
   CHECK(!comfy_ui_to_api(g_pool, no_links, info, &api, &error));
   const Value empty = parse_json(g_pool, R"({"nodes":[],"links":[]})");
   CHECK(!comfy_ui_to_api(g_pool, empty, info, &api, &error));

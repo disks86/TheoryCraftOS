@@ -167,16 +167,21 @@ models under `/Linux/opt/ComfyUI/models/<directory>/` (`filesystem::layout::kCom
 - The conversation shows an attachment's name, not the picture.
 - ComfyUI workflows and tools are tested against a pretended server in the host tests, and were also tried against a real local ComfyUI 0.50.0 (CPU) server:
   `/object_info` (1174 nodes), template download, HTTPS model download into its models folder, a simple image workflow, the multi-subgraph `basic_image_color_adjustment`
-  template (GLSL shader nodes), `ImageCompare` output names, and server validation and execution errors. Of the 583 repository templates whose nodes the base
-  server has, 573 convert; the other 10 need ComfyUI front-end-only 3D viewport state (`Load3D`, `Preview3DAdvanced`) or have a stray unconnected node missing a
-  required input. Templates with custom nodes that are not installed are not counted.
+  template (GLSL shader nodes), `ImageCompare` output names, and server validation and execution errors. Of the 822 repository templates whose nodes the base
+  server has now, 819 convert. `Load3D` and `Preview3DAdvanced` viewport widgets (including `Load3D`'s front-end button values and old saves with no widget
+  values) keep their empty viewport slot, and a required input missing on a node that no output node leads to stays out of the prompt, as the front-end writes
+  it (the stray unconnected `ImageStitch` node). ComfyUI only validates and runs nodes that lead to an output node. The front-end normally fills the 3D
+  viewport state from its live viewer when it queues a workflow; a converted workflow therefore has an empty viewport state, and `Load3D` needs that live
+  capture to render its scene images. The 3 templates that still fail are newer subgraph saves with incomplete data: `image_ernie_image` and
+  `image_ernie_image_turbo` have a subgraph input with no value on the host node, and `video_ltx2_i2v_lora` has a subgraph output link id that is not in its
+  link list. Templates with custom nodes that are not installed are not counted.
 
 ## Tests
 
 - `tests/run_host_tests.sh AiEngineTest AiMediaTest AiAssistantTest AiModelStoreTest AiTemplateTest ComfyUITest UiGuideTest`: arithmetic, files (cut short and with bits
   flipped), streaming against a whole model, the neural unit's path, the encoders against the same calculation written down plainly, downloads, templates, ComfyUI
-  workflows (reading, conversion including dynamic combos, autogrow, socketless and bypassed links, template repository, tools with a pretended server and
-  different output key names, damaged files), the service with real threads (also ThreadSanitizer), the window.
+  workflows (reading, conversion including dynamic combos, autogrow, socketless and bypassed links, 3D viewport widgets, unconnected nodes, template
+  repository, tools with a pretended server and different output key names, damaged files), the service with real threads (also ThreadSanitizer), the window.
 - `tests/ai_run.sh [--chat] <model.gguf> "..."`: a real model on the development machine's GPU or CPU; `--chat <model.gguf> --media <mmproj.gguf> --file <picture or
   recording> "..."` gives it something to see or hear. `--measure-iq` works out the tables of the IQ weight types (`src/Ai/IqTables.inc`) from a model
   in two forms.
