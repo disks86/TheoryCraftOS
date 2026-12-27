@@ -1443,44 +1443,69 @@ bool comfy_url_encode(StringView value, String* out) {
   return true;
 }
 
-bool comfy_upload_image(IModelNetwork& network, allocators::IAllocator& allocator, StringView server, StringView name, ConstByteView bytes, String* stored, String* error) {
+bool comfy_upload_file(IModelNetwork& network, allocators::IAllocator& allocator, StringView server, StringView name, ConstByteView bytes, String* stored, String* error) {
   String base(allocator), url(allocator);
   if (!comfy_normalize_server(server, &base)) return say(error, "The ComfyUI address is not valid: ", server), false;
   if (!url.assign(base.view()) || !url.append("/upload/image")) return say(error, "There is not enough memory."), false;
   StringView file = name;
   const uint64_t slash = file.rfind('/');
   if (slash != StringView::npos) file = file.without_prefix(slash + 1);
-  if (file.empty()) return say(error, "The picture has no name to upload."), false;
+  if (file.empty()) return say(error, "The file has no name to upload."), false;
+  String lowered(allocator);
+  for (uint64_t i = 0; i < file.size(); ++i)
+    if (!lowered.push_back(lower(file[i]))) return say(error, "There is not enough memory."), false;
+  const StringView extension = lowered.view();
   StringView mime = "application/octet-stream";
-  if (file.ends_with(".png")) mime = "image/png";
-  else if (file.ends_with(".jpg") || file.ends_with(".jpeg")) mime = "image/jpeg";
-  else if (file.ends_with(".webp")) mime = "image/webp";
-  else if (file.ends_with(".gif")) mime = "image/gif";
+  if (extension.ends_with(".png")) mime = "image/png";
+  else if (extension.ends_with(".jpg") || extension.ends_with(".jpeg")) mime = "image/jpeg";
+  else if (extension.ends_with(".webp")) mime = "image/webp";
+  else if (extension.ends_with(".gif")) mime = "image/gif";
+  else if (extension.ends_with(".bmp")) mime = "image/bmp";
+  else if (extension.ends_with(".tif") || extension.ends_with(".tiff")) mime = "image/tiff";
+  else if (extension.ends_with(".mp4") || extension.ends_with(".m4v")) mime = "video/mp4";
+  else if (extension.ends_with(".webm")) mime = "video/webm";
+  else if (extension.ends_with(".mov")) mime = "video/quicktime";
+  else if (extension.ends_with(".mkv")) mime = "video/x-matroska";
+  else if (extension.ends_with(".avi")) mime = "video/x-msvideo";
+  else if (extension.ends_with(".mpeg") || extension.ends_with(".mpg")) mime = "video/mpeg";
+  else if (extension.ends_with(".3gp")) mime = "video/3gpp";
+  else if (extension.ends_with(".mp3")) mime = "audio/mpeg";
+  else if (extension.ends_with(".wav")) mime = "audio/wav";
+  else if (extension.ends_with(".flac")) mime = "audio/flac";
+  else if (extension.ends_with(".ogg")) mime = "audio/ogg";
+  else if (extension.ends_with(".opus")) mime = "audio/opus";
+  else if (extension.ends_with(".m4a") || extension.ends_with(".aac")) mime = "audio/mp4";
+  else if (extension.ends_with(".aiff") || extension.ends_with(".aif")) mime = "audio/aiff";
   constexpr const char* kBoundary = "----TheoryCraftOSAssistantBoundary";
   ByteBuffer body(allocator);
   const auto add = [&](StringView text) { return body.append(text.bytes()); };
   bool ok = add("--") && add(kBoundary) && add("\r\nContent-Disposition: form-data; name=\"image\"; filename=\"") && add(file) && add("\"\r\nContent-Type: ") && add(mime) &&
             add("\r\n\r\n") && body.append(bytes) && add("\r\n--") && add(kBoundary) && add("\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n--") &&
             add(kBoundary) && add("--\r\n");
-  if (!ok) return say(error, "There is not enough memory to upload the picture."), false;
+  if (!ok) return say(error, "There is not enough memory to upload the file."), false;
   String content_type(allocator);
   if (!content_type.assign("multipart/form-data; boundary=") || !content_type.append(kBoundary)) return say(error, "There is not enough memory."), false;
   String answer(allocator);
   uint32_t status = 0;
   if (!network.post(url.view(), content_type.view(), body.view(), 1ull << 20, &answer, &status))
-    return say(error, "Could not upload the picture to ComfyUI: ", network.last_error()), false;
+    return say(error, "Could not upload the file to ComfyUI: ", network.last_error()), false;
   const Value response = parse_json(allocator, answer.view());
   if (status == 0 || status >= 400) {
     server_error(response, error);
     if (error->empty()) {
-      (void)say(error, "ComfyUI refused the picture (error ");
+      (void)say(error, "ComfyUI refused the file (error ");
       (void)(error->append_uint(status) && error->append(")."));
     }
     return false;
   }
   const StringView uploaded = response.get("name").as_text();
-  if (uploaded.empty()) return say(error, "ComfyUI did not say what it called the uploaded picture."), false;
-  return stored->assign(uploaded);
+  if (uploaded.empty()) return say(error, "ComfyUI did not say what it called the uploaded file."), false;
+  const StringView subfolder = response.get("subfolder").as_text();
+  stored->clear();
+  if (!subfolder.empty() && !(stored->assign(subfolder) && stored->push_back('/') && stored->append(uploaded)))
+    return say(error, "There is not enough memory."), false;
+  if (subfolder.empty() && !stored->assign(uploaded)) return say(error, "There is not enough memory."), false;
+  return true;
 }
 
 }  // namespace ai

@@ -95,7 +95,7 @@ constexpr Tool kTools[] = {
     {"download_comfyui_model", Group::ComfyUI,
      R"({"name":"download_comfyui_model","description":"Downloads a model file that a ComfyUI workflow needs into ComfyUI's models/<directory>/ folder, as ComfyUI's model manager does. It is checked against the SHA-256 if one is given.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"The file name, for example: qwen_3_4b.safetensors"},"directory":{"type":"string","description":"ComfyUI's model folder: checkpoints, loras, vae, diffusion_models, text_encoders, clip, clip_vision, controlnet, embeddings, upscale_models, ..."},"url":{"type":"string","description":"Where to get it, for example from the workflow's model list"},"sha256":{"type":"string","description":"The expected SHA-256 (64 hex digits), when known"}},"required":["name","directory","url"]}})"},
     {"run_comfyui_workflow", Group::ComfyUI,
-     R"({"name":"run_comfyui_workflow","description":"Opens a ComfyUI workflow file, sends it to the local ComfyUI server (http://127.0.0.1:8188 by default), waits until it is done and saves the pictures, sounds or videos it makes in /Desktop/Pictures, /Desktop/Audio or /Desktop/Video.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"The workflow file, for example: /Desktop/Documents/ComfyUI/image_z_image_turbo.json"}},"required":["path"]}})"},
+           R"({"name":"run_comfyui_workflow","description":"Opens a ComfyUI workflow file, sends it to the local ComfyUI server (http://127.0.0.1:8188 by default), waits until it is done and saves the pictures, sounds or videos it makes in /Desktop/Pictures, /Desktop/Audio or /Desktop/Video. Pictures, videos and sounds that the workflow loads are uploaded first when they are in ComfyUI's input folder or in /Desktop.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"The workflow file, for example: /Desktop/Documents/ComfyUI/image_z_image_turbo.json"}},"required":["path"]}})"},
 };
 
 const Tool* tool_named(StringView name) {
@@ -874,38 +874,57 @@ bool ToolBox::comfy_run(const Value& arguments, const bool* cancel, String* out)
     return out->append("Could not talk to the ComfyUI server at ") && out->append(server.view()) && out->append(": ") && out->append(error.view()) && out->append(" Is ComfyUI running?"), false;
   Value prompt;
   if (!comfy_api_prompt(allocator_, workflow, object_info, &prompt, &error)) return out->append("Could not make a prompt from the workflow: ") && out->append(error.view()), false;
-  // Pictures a LoadImage node names are uploaded to the server when they are files on this computer.
+  // Pictures, videos and sounds that loader nodes name are uploaded when they are files on this computer: in ComfyUI's input folder, or in
+  // /Desktop (by a full path, or by a name in the matching /Desktop folder).
+  String input_folder(allocator_);
+  if (!(input_folder.assign(host_.comfyui_folder) && input_folder.append("/input"))) return out->append("There is not enough memory."), false;
+  const auto is_file = [&](StringView path) {
+    filesystem::DirectoryEntry entry;
+    return host_.files->stat(path, &entry) == Status::Ok && entry.type == filesystem::NodeType::File;
+  };
   for (uint64_t i = 0; i < prompt.size(); ++i) {
     Value node = prompt.at(i);
-    if (node.get("class_type").as_text() != "LoadImage") continue;
-    const StringView image = node.get("inputs").get("image").as_text();
-    if (image.empty() || image.find('\0') != StringView::npos) continue;
+    const StringView type = node.get("class_type").as_text();
+    StringView field, desktop_folder;
+    if (type == "LoadImage" || type == "LoadImageMask") field = "image", desktop_folder = layout::kPictures;
+    else if (type == "LoadVideo") field = "file", desktop_folder = layout::kVideo;
+    else if (type == "VHS_LoadVideo") field = "video", desktop_folder = layout::kVideo;
+    else if (type == "LoadAudio") field = "audio", desktop_folder = layout::kAudio;
+    else continue;
+    const StringView named = node.get("inputs").get(field).as_text();
+    if (named.empty() || named.find('\0') != StringView::npos) continue;
     String source(allocator_);
     bool local = false;
-    if (image.starts_with("/")) {
-      if (!source.assign(image)) return out->append("There is not enough memory."), false;
-      local = true;
+    if (named.starts_with("/") || named.starts_with("~")) {
+      if (!clean_path(named, &source)) return out->append("The workflow names an input file with a path that is not valid."), false;
+      if (!is_within(source.view(), layout::kDesktop) && !is_within(source.view(), input_folder.view()))
+        return out->append("The workflow names an input file outside your files and ComfyUI's input folder: ") && out->append(source.view()) && out->append("."), false;
+      local = is_file(source.view());
     } else {
-      if (!(source.assign(host_.comfyui_folder) && source.append("/input/") && source.append(image))) return out->append("There is not enough memory."), false;
-      local = true;
+      const auto find_in = [&](StringView base) {
+        String joined(allocator_), cleaned(allocator_);
+        if (!(joined.assign(base) && joined.push_back('/') && joined.append(named)) || !clean_path(joined.view(), &cleaned)) return false;
+        if (!is_within(cleaned.view(), base) || !is_file(cleaned.view())) return false;
+        source = util::move(cleaned);
+        return true;
+      };
+      local = find_in(input_folder.view()) || find_in(desktop_folder) || find_in(layout::kDesktop);
     }
     if (!local) continue;
-    filesystem::DirectoryEntry picture_entry;
-    if (host_.files->stat(source.view(), &picture_entry) != Status::Ok || picture_entry.type != filesystem::NodeType::File) continue;
-    UniquePointer<filesystem::IFile> picture;
-    if (host_.files->open_file(source.view(), filesystem::OpenMode::Read, &picture) != Status::Ok) return out->append("Could not read the picture ") && out->append(source.view()) && out->append("."), false;
-    const uint64_t size = picture->size();
-    if (size > (256ull << 20)) return out->append("The picture ") && out->append(source.view()) && out->append(" is too large to upload."), false;
+    UniquePointer<filesystem::IFile> file;
+    if (host_.files->open_file(source.view(), filesystem::OpenMode::Read, &file) != Status::Ok) return out->append("Could not read the file ") && out->append(source.view()) && out->append("."), false;
+    const uint64_t size = file->size();
+    if (size > (512ull << 20)) return out->append("The file ") && out->append(source.view()) && out->append(" is too large to upload."), false;
     ByteBuffer bytes(allocator_);
-    if (!bytes.append_unwritten(size)) return out->append("There is not enough memory to upload the picture."), false;
+    if (!bytes.append_unwritten(size)) return out->append("There is not enough memory to upload the file."), false;
     uint64_t got = 0;
-    if (picture->read(0, bytes.writable_view(), &got) != Status::Ok || got != size) return out->append("Could not read the picture ") && out->append(source.view()) && out->append("."), false;
-    picture.reset();
+    if (file->read(0, bytes.writable_view(), &got) != Status::Ok || got != size) return out->append("Could not read the file ") && out->append(source.view()) && out->append("."), false;
+    file.reset();
     String stored(allocator_);
-    if (!comfy_upload_image(*host_.network, allocator_, server.view(), image, bytes.view(), &stored, &error))
-      return out->append("Could not upload the picture to ComfyUI: ") && out->append(error.view()), false;
+    if (!comfy_upload_file(*host_.network, allocator_, server.view(), source.view(), bytes.view(), &stored, &error))
+      return out->append("Could not upload the file to ComfyUI: ") && out->append(error.view()), false;
     Value inputs = node.get("inputs"), uploaded;
-    if (!(uploaded = Value::text(allocator_, stored.view())).defined() || !inputs.set("image", uploaded) || !node.set("inputs", inputs))
+    if (!(uploaded = Value::text(allocator_, stored.view())).defined() || !inputs.set(field, uploaded) || !node.set("inputs", inputs))
       return out->append("There is not enough memory."), false;
   }
   String prompt_id(allocator_);

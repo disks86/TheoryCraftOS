@@ -84,8 +84,10 @@ and saves the results.
   checks the SHA-256 when the workflow gives one, and writes to a `.part` file that is renamed only when whole. The workflow's loader nodes name the models;
   template model lists carry the address and hash. Old-style loaders that name a model without an address can be downloaded by name with a URL the model supplies.
 - **Running**: `run_comfyui_workflow` talks to a ComfyUI server at `http://127.0.0.1:8188` by default (`ToolHost::comfyui_server`, `ToolHost::comfyui_folder`):
-  `GET /object_info`, `POST /upload/image` for pictures a `LoadImage` node names that are files on this computer, `POST /prompt`, `GET /history/<id>` while it
-  runs (up to an hour, watching `cancel`), and `GET /view` for each output. Every file list in an output entry is saved (for example `images`, `a_images`, `b_images`,
+  `GET /object_info`, `POST /upload/image` for pictures, videos and sounds that `LoadImage`, `LoadImageMask`, `LoadVideo`, `VHS_LoadVideo` and `LoadAudio`
+  nodes name when the files are on this computer (in ComfyUI's input folder or in `/Desktop`, by full path or by a name in `/Desktop/Pictures`, `/Desktop/Video`
+  or `/Desktop/Audio`), `POST /prompt`, `GET /history/<id>` while it runs (up to an hour, watching `cancel`), and `GET /view` for each output. Input files
+  outside `/Desktop` and ComfyUI's input folder are refused. Every file list in an output entry is saved (for example `images`, `a_images`, `b_images`,
   `audio`, `video`); previews of inputs (`input_images`) are skipped. Pictures and GIFs go to `/Desktop/Pictures`, sounds to `/Desktop/Audio`, videos to
   `/Desktop/Video`; an existing file is not overwritten, a number is added to the name. There is no diffusion engine in this system: the workflow runs on a
   ComfyUI server the user has running.

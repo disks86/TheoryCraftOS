@@ -501,6 +501,53 @@ static void test_tools() {
   net.posts[server + "/prompt"] = {200, R"({"prompt_id":"job-2","number":2,"node_errors":{}})"};
   const std::string failed_job = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})", false);
   CHECK(failed_job.find("out of memory") != std::string::npos);
+
+  // Pictures, videos and sounds that loaders name are uploaded from /Desktop or ComfyUI's input folder, by full path or by a name.
+  for (const char* folder : {"/Desktop/Video", "/Desktop/Audio", "/Linux/opt/ComfyUI", "/Linux/opt/ComfyUI/input"})
+    CHECK(exists(fs, folder) || fs.create_directory(folder) == Status::Ok);
+  put(fs, "/Desktop/Pictures/clip.png", "PNG-CLIP");
+  put(fs, "/Desktop/Pictures/direct.png", "PNG-DIRECT");
+  put(fs, "/Desktop/Pictures/mask.png", "PNG-MASK");
+  put(fs, "/Desktop/Video/clip.mp4", "MP4-CLIP");
+  put(fs, "/Linux/opt/ComfyUI/input/server.mp4", "MP4-SERVER");
+  put(fs, "/Desktop/Audio/voice.wav", "WAV-VOICE");
+  const char* media_workflow =
+      R"({"1":{"class_type":"LoadImage","inputs":{"image":"clip.png"}},)"
+      R"("2":{"class_type":"LoadImage","inputs":{"image":"/Desktop/Pictures/direct.png"}},)"
+      R"("3":{"class_type":"LoadImageMask","inputs":{"image":"mask.png","channel":"alpha"}},)"
+      R"("4":{"class_type":"LoadVideo","inputs":{"file":"/Desktop/Video/clip.mp4"}},)"
+      R"("5":{"class_type":"VHS_LoadVideo","inputs":{"video":"server.mp4"}},)"
+      R"("6":{"class_type":"LoadAudio","inputs":{"audio":"voice.wav"}},)"
+      R"("7":{"class_type":"LoadAudio","inputs":{"audio":"already.mp3"}},)"
+      R"("8":{"class_type":"SaveImage","inputs":{"images":["1",0],"filename_prefix":"media"}}})";
+  put(fs, "/Desktop/Documents/media.json", media_workflow);
+  net.posts[server + "/upload/image"] = {200, R"({"name":"uploaded.bin","subfolder":"picked","type":"input"})"};
+  net.posts[server + "/prompt"] = {200, R"({"prompt_id":"job-1","number":1,"node_errors":{}})"};
+  net.post_bodies.clear();
+  const std::string media_ran = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/media.json"})");
+  CHECK(media_ran.find("ComfyUI ran the workflow") != std::string::npos);
+  CHECK(net.post_bodies.size() == 7);
+  const auto posted = [&](const std::string& text) {
+    for (const std::string& body : net.post_bodies) if (body.find(text) != std::string::npos) return true;
+    return false;
+  };
+  CHECK(posted("filename=\"clip.png\"") && posted("PNG-CLIP"));
+  CHECK(posted("filename=\"direct.png\"") && posted("PNG-DIRECT"));
+  CHECK(posted("filename=\"mask.png\"") && posted("PNG-MASK"));
+  CHECK(posted("filename=\"clip.mp4\"") && posted("MP4-CLIP") && posted("Content-Type: video/mp4"));
+  CHECK(posted("filename=\"server.mp4\"") && posted("MP4-SERVER"));
+  CHECK(posted("filename=\"voice.wav\"") && posted("WAV-VOICE") && posted("Content-Type: audio/wav"));
+  CHECK(net.post_bodies.size() == 7 && net.post_bodies[6].find("\"prompt\"") != std::string::npos);
+  const std::string& media_prompt = net.post_bodies[6];
+  CHECK(media_prompt.find("\"image\":\"picked/uploaded.bin\"") != std::string::npos && media_prompt.find("\"file\":\"picked/uploaded.bin\"") != std::string::npos &&
+        media_prompt.find("\"video\":\"picked/uploaded.bin\"") != std::string::npos && media_prompt.find("\"audio\":\"picked/uploaded.bin\"") != std::string::npos &&
+        media_prompt.find("\"already.mp3\"") != std::string::npos);
+  // An input file outside /Desktop and ComfyUI's input folder is not read or sent.
+  put(fs, "/AppStore/secret.png", "SECRET");
+  put(fs, "/Desktop/Documents/secret.json", R"({"1":{"class_type":"LoadImage","inputs":{"image":"/AppStore/secret.png"}}})");
+  net.post_bodies.clear();
+  const std::string outside = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/secret.json"})", false);
+  CHECK(outside.find("outside your files and ComfyUI's input folder") != std::string::npos && net.post_bodies.empty());
   // No server at all.
   net.offline = true;
   CHECK(run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/ComfyUI/image_z_image_turbo.json"})", false).find("Is ComfyUI running?") != std::string::npos);

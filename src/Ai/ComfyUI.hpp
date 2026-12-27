@@ -104,9 +104,9 @@ struct ComfyWorkflow {
 // GET /history/<prompt_id>. *done: the entry has an outputs object (or a finished status). *failed: the server ran it and it failed; *error says why.
 [[nodiscard]] bool comfy_get_history(IModelNetwork& network, allocators::IAllocator& allocator, StringView server, StringView prompt_id, Value* out, bool* done, bool* failed,
                                      String* error);
-// POST /upload/image with one picture; *name is what a LoadImage node then names.
-[[nodiscard]] bool comfy_upload_image(IModelNetwork& network, allocators::IAllocator& allocator, StringView server, StringView name, ConstByteView bytes, String* stored,
-                                      String* error);
+// POST /upload/image with one file (a picture, video or sound); *stored is the path a loader node then names (subfolder/name when there is a subfolder).
+[[nodiscard]] bool comfy_upload_file(IModelNetwork& network, allocators::IAllocator& allocator, StringView server, StringView name, ConstByteView bytes, String* stored,
+                                     String* error);
 
 // Percent-encodes one URL query value (for /view?filename=...).
 [[nodiscard]] bool comfy_url_encode(StringView value, String* out);
