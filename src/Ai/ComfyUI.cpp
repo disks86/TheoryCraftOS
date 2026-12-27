@@ -503,6 +503,102 @@ struct Converter {
       if (s.id == id) return &s;
     return nullptr;
   }
+  const Value* node_in(const Value& nodes_value, StringView id) const {
+    String text(allocator);
+    for (uint64_t i = 0; nodes_value.is_array() && i < nodes_value.size(); ++i) {
+      const Value& node = nodes_value.at(i);
+      if (node.is_object() && id_text(node.get("id"), &text) && text == id) return &node;
+    }
+    return nullptr;
+  }
+
+  // The saved widget value of an interior node, by name or by its schema position. This is the value the front-end seeds a promoted
+  // subgraph widget with when the host instance has no value of its own.
+  bool node_widget_value(const Value& node, StringView widget_name, Value* out) const {
+    const Value& widgets = node.get("widgets_values");
+    const Value& named = node.get("widgets_values_named");
+    if (widgets.is_object() && widgets.get(widget_name).defined()) {
+      *out = widgets.get(widget_name);
+      return true;
+    }
+    if (named.is_object() && named.get(widget_name).defined()) {
+      *out = named.get(widget_name);
+      return true;
+    }
+    if (!widgets.is_array()) return false;
+    const Value& schema = object_info.get(node.get("type").as_text());
+    if (!schema.is_object()) return false;
+    uint64_t index = 0;
+    const auto read_section = [&](auto&& self, const Value& section, const Value& order, StringView prefix) -> bool {
+      if (!section.is_object()) return false;
+      const uint64_t count = order.is_array() ? order.size() : section.size();
+      for (uint64_t i = 0; i < count; ++i) {
+        const StringView key = order.is_array() ? order.at(i).as_text() : section.key_at(i);
+        if (key.empty()) continue;
+        String full_storage(allocator);
+        StringView full = key;
+        if (!prefix.empty()) {
+          if (!full_storage.assign(prefix) || !full_storage.push_back('.') || !full_storage.append(key)) return false;
+          full = full_storage.view();
+        }
+        const Value& spec_value = section.get(key);
+        InputSpec spec;
+        read_input_spec(spec_value, &spec);
+        if (!spec.widget) continue;
+        const bool have = index < widgets.size();
+        Value selected;
+        if (have) selected = widgets.at(index);
+        ++index;
+        if (spec.control_after_generate && index < widgets.size() && widgets.at(index).is_text() && is_control_keyword(widgets.at(index).as_text())) ++index;
+        if (full == widget_name) {
+          if (!have) return false;
+          *out = selected;
+          return true;
+        }
+        if (spec.dynamic_combo && have && selected.is_text()) {
+          const Value& options = spec_value.is_array() ? spec_value.at(1).get("options") : Value();
+          for (uint64_t o = 0; options.is_array() && o < options.size(); ++o) {
+            if (options.at(o).get("key").as_text() != selected.as_text()) continue;
+            const Value& chosen = options.at(o).get("inputs");
+            if (self(self, chosen.get("required"), Value(), full)) return true;
+            if (self(self, chosen.get("optional"), Value(), full)) return true;
+            break;
+          }
+        }
+      }
+      return false;
+    };
+    return read_section(read_section, schema.get("input").get("required"), schema.get("input_order").get("required"), StringView()) ||
+           read_section(read_section, schema.get("input").get("optional"), schema.get("input_order").get("optional"), StringView());
+  }
+
+  // The value a subgraph host instance holds for a promoted input, as the front-end stores it: quarantined legacy values by name
+  // first, then named values, then the positional widgets_values list.
+  bool host_promoted_value(const Value& host, StringView input_name, uint32_t value_index, Value* out) const {
+    const Value& quarantine = host.get("properties").get("proxyWidgetErrorQuarantine");
+    for (uint64_t i = quarantine.is_array() ? quarantine.size() : 0; i-- > 0;) {
+      const Value& entry = quarantine.at(i);
+      if (!entry.is_object() || !entry.get("hostValue").defined()) continue;
+      const Value& original = entry.get("originalEntry");
+      if (!original.is_array() || original.size() < 2 || original.at(1).as_text() != input_name) continue;
+      const Value& source = original.at(0);
+      if ((source.is_int() && source.as_int() == -1) || source.as_text() == "-1") {
+        *out = entry.get("hostValue");
+        return true;
+      }
+    }
+    const Value& named = host.get("widgets_values_named");
+    if (named.is_object() && named.get(input_name).defined()) {
+      *out = named.get(input_name);
+      return true;
+    }
+    const Value& values = host.get("widgets_values");
+    if (values.is_array() && value_index < values.size()) {
+      *out = values.at(value_index);
+      return true;
+    }
+    return false;
+  }
 
   bool fail(StringView message) {
     String s(allocator);
@@ -608,18 +704,21 @@ struct Converter {
       const SubgraphDef* def = subgraph_by_id(type);
       if (def && mode != 2 && mode != 4) {
         const Value& definition = def->definition;
+        List<ScopeLink> inner_scope(allocator);
+        if (!build_scope_links(definition.get("links"), &inner_scope)) return false;
         List<Source> input_sources(allocator);
         const Value& def_inputs = definition.get("inputs");
         const Value& host_inputs = node.get("inputs");
-        const Value& host_values = node.get("widgets_values");
         uint32_t value_index = 0;
         for (uint64_t in = 0; def_inputs.is_array() && in < def_inputs.size(); ++in) {
           const Value& in_def = def_inputs.at(in);
           Source source(allocator);
-          const bool wide = input_type_is_widget(in_def.get("type"));
-          bool linked = false;
+          bool linked = false, promoted_widget = false;
+          Value fallback;
+          bool has_fallback = false;
+          StringView input_name;
           if (in_def.is_object()) {
-            const StringView input_name = in_def.get("name").as_text();
+            input_name = in_def.get("name").as_text();
             for (uint64_t h = 0; host_inputs.is_array() && h < host_inputs.size() && !linked; ++h) {
               const Value& entry = host_inputs.at(h);
               if (entry.get("name").as_text() != input_name) continue;
@@ -632,12 +731,56 @@ struct Converter {
                 break;
               }
             }
+            // The front-end walks the input's boundary links in order and takes the first link whose interior target is a
+            // widget-backed input. A host with no value of its own seeds that widget from the interior source widget's value.
+            const Value& link_ids = in_def.get("linkIds");
+            for (uint64_t li = 0; link_ids.is_array() && li < link_ids.size(); ++li) {
+              String link_id(allocator);
+              if (!id_text(link_ids.at(li), &link_id)) continue;
+              uint32_t owners = 0;
+              for (uint64_t di = 0; di < def_inputs.size(); ++di) {
+                const Value& other_ids = def_inputs.at(di).get("linkIds");
+                for (uint64_t oi = 0; other_ids.is_array() && oi < other_ids.size(); ++oi) {
+                  String other_id(allocator);
+                  if (id_text(other_ids.at(oi), &other_id) && other_id == link_id.view()) ++owners;
+                }
+              }
+              if (owners != 1) continue;
+              const ScopeLink* found = nullptr;
+              for (const ScopeLink& sl : inner_scope)
+                if (sl.id == link_id.view()) {
+                  found = &sl;
+                  break;
+                }
+              if (!found || found->from != "-10") continue;
+              const Value* target = node_in(definition.get("nodes"), found->to.view());
+              if (!target) continue;
+              if (subgraph_by_id(target->get("type").as_text())) continue;
+              const Value& target_inputs = target->get("inputs");
+              if (!target_inputs.is_array() || found->to_slot >= target_inputs.size()) continue;
+              const Value& target_input = target_inputs.at(found->to_slot);
+              const Value& marker = target_input.get("widget");
+              if (!(marker.is_object() || marker.as_bool())) continue;
+              StringView widget_name = marker.is_object() ? marker.get("name").as_text() : StringView();
+              if (widget_name.empty()) widget_name = target_input.get("name").as_text();
+              if (widget_name.empty()) widget_name = input_name;
+              promoted_widget = true;
+              has_fallback = node_widget_value(*target, widget_name, &fallback);
+              break;
+            }
+            if (!promoted_widget && !link_ids.is_array() && input_type_is_widget(in_def.get("type"))) promoted_widget = true;
           }
-          if (!linked && wide && host_values.is_array() && value_index < host_values.size()) {
-            source.literal = true;
-            source.value = host_values.at(value_index);
+          if (!linked && promoted_widget) {
+            Value host_value;
+            if (host_promoted_value(node, input_name, value_index, &host_value)) {
+              source.literal = true;
+              source.value = host_value;
+            } else if (has_fallback) {
+              source.literal = true;
+              source.value = fallback;
+            }
           }
-          if (wide) ++value_index;
+          if (promoted_widget) ++value_index;
           if (!input_sources.push_back(util::move(source))) return fail("There is not enough memory for this workflow.");
         }
         // What the definition's outputs point to.
@@ -749,7 +892,11 @@ bool Converter::trace_source(const Source& in, Source* out, uint32_t depth) cons
   }
   if (depth > 100) return false;
   if (const Instance* instance = instance_by_id(in.from.view())) {
-    if (!instance->outputs || in.slot >= instance->outputs->count() || !(*instance->outputs)[in.slot].defined) return false;
+    if (!instance->outputs || in.slot >= instance->outputs->count() || !(*instance->outputs)[in.slot].defined) {
+      // A subgraph output whose inner link is missing is dropped by the front-end, so this input has no value.
+      trace_dropped = true;
+      return false;
+    }
     return trace_source((*instance->outputs)[in.slot].source, out, depth + 1);
   }
   const FlatNode* node = node_by_id(in.from.view());
@@ -822,7 +969,7 @@ bool convert_node(const Converter& c, const FlatNode& fn, bool require_inputs, V
 
   Value inputs = Value::object(a);
   if (!inputs.defined()) return say(error, "There is not enough memory for this workflow."), false;
-  List<String> linked(a);
+  List<String> linked(a), dropped(a);
 
   const Value& node_inputs = fn.node.get("inputs");
   for (uint64_t i = 0; node_inputs.is_array() && i < node_inputs.size(); ++i) {
@@ -831,9 +978,13 @@ bool convert_node(const Converter& c, const FlatNode& fn, bool require_inputs, V
     Source source(a);
     c.trace_dropped = false;
     if (!c.trace_link(fn, i, &source, 0)) {
-      // A link from a muted or bypassed node that has no matching input resolves to no value in
-      // ComfyUI. Leave the input out; a required one is reported below and an optional one is skipped.
-      if (c.trace_dropped) continue;
+      // A link from a muted or bypassed node, or from a subgraph output with no inner link, resolves to no value in ComfyUI.
+      // The front-end leaves that input out of the prompt.
+      if (c.trace_dropped) {
+        String dropped_name(a);
+        if (!dropped_name.assign(name) || !dropped.push_back(util::move(dropped_name))) return say(error, "There is not enough memory for this workflow."), false;
+        continue;
+      }
       return say(error, "A link into the node \"", fn.id.view(), "\" comes from a node that is not in the workflow or is muted."), false;
     }
     String name_copy(a);
@@ -848,6 +999,11 @@ bool convert_node(const Converter& c, const FlatNode& fn, bool require_inputs, V
   }
   const auto is_linked = [&](StringView name) {
     for (const String& n : linked)
+      if (n == name) return true;
+    return false;
+  };
+  const auto is_dropped = [&](StringView name) {
+    for (const String& n : dropped)
       if (n == name) return true;
     return false;
   };
@@ -882,9 +1038,9 @@ bool convert_node(const Converter& c, const FlatNode& fn, bool require_inputs, V
     if (named_values || widgets_named.is_object()) {
       if (widgets.is_object() && widgets.get(name).defined()) *value = widgets.get(name), *have = true;
       else if (widgets_named.is_object() && widgets_named.get(name).defined()) *value = widgets_named.get(name), *have = true;
-    } else if (widgets.is_array() && !skip) {
+    } else if (widgets.is_array()) {
       bool buttons_skipped = false;
-      if (top_level && spec.type.is_text() && spec.type.as_text() == "LOAD_3D") {
+      if (!skip && top_level && spec.type.is_text() && spec.type.as_text() == "LOAD_3D") {
         // The front-end's 3D viewer adds "upload 3d model", "upload extra resources" and "clear" button widgets before the viewport
         // widget of a node with a model_file widget (Load3D, and old Load3DAdvanced saves). Those values sit in widgets_values too.
         const Value& model_file = schema.get("input").get("required").get("model_file");
@@ -908,10 +1064,14 @@ bool convert_node(const Converter& c, const FlatNode& fn, bool require_inputs, V
         }
       }
       if (widget_index < widgets.size()) {
-        *value = widgets.at(widget_index++);
-        *have = true;
+        const Value saved = widgets.at(widget_index++);
+        if (!skip) {
+          *value = saved;
+          *have = true;
+        }
+        // A linked widget input still holds its saved value in widgets_values, so the next widget keeps its place.
         if (spec.control_after_generate && widget_index < widgets.size() && widgets.at(widget_index).is_text() && is_control_keyword(widgets.at(widget_index).as_text())) ++widget_index;
-      } else if (buttons_skipped && spec.type.is_text() && spec.type.as_text() == "LOAD_3D") {
+      } else if (!skip && buttons_skipped && spec.type.is_text() && spec.type.as_text() == "LOAD_3D") {
         // A save that ends after its button values still names the viewport slot; the empty value is its state.
         *value = Value::text(a, StringView());
         *have = value->defined();
@@ -933,6 +1093,7 @@ bool convert_node(const Converter& c, const FlatNode& fn, bool require_inputs, V
         if (!full_storage.assign(prefix) || !full_storage.push_back('.') || !full_storage.append(key)) return say(error, "There is not enough memory for this workflow."), false;
         full = full_storage.view();
       }
+      if (is_dropped(full)) continue;
       const Value& spec_value = section.get(key);
       InputSpec spec;
       read_input_spec(spec_value, &spec);

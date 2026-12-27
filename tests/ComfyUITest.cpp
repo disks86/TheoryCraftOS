@@ -156,7 +156,10 @@ static const char* kObjectInfo =
     R"("DynamicComboNode":{"input":{"required":{"mode":["COMFY_DYNAMICCOMBO_V3",{"options":[{"key":"simple","inputs":{"required":{}}},{"key":"size","inputs":{"required":{"width":["INT",{"default":10}],"height":["INT",{"default":20}]}}}]}],"after":["INT",{"default":7}]}},"input_order":{"required":["mode","after"]}},)"
     R"("AutoNode":{"input":{"required":{"images":["COMFY_AUTOGROW_V3",{"template":{"input":{"required":{"image":["IMAGE",{}]}},"prefix":"image","min":1,"max":3}}],"floats":["COMFY_AUTOGROW_V3",{"template":{"input":{"required":{"float":["FLOAT",{"default":0.0,"forceInput":true}]}},"prefix":"u_float","min":0,"max":3}}]}},"input_order":{"required":["images","floats"]},"output_node":true},)"
     R"("Viewer":{"input":{"required":{"view":["IMAGECOMPARE",{"socketless":true}],"state":["VIEW_STATE",{}]}},"input_order":{"required":["view","state"]}},)"
-    R"("Sink":{"input":{"required":{"image":["IMAGE"]},"optional":{"extra":["IMAGE"]}},"input_order":{"required":["image"],"optional":["extra"]}})"
+    R"("Sink":{"input":{"required":{"image":["IMAGE"]},"optional":{"extra":["IMAGE"]}},"input_order":{"required":["image"],"optional":["extra"]}},)"
+    R"("SizeNode":{"input":{"required":{"width":["INT",{"default":512}],"height":["INT",{"default":512}]}},"input_order":{"required":["width","height"]}},)"
+    R"("PreviewAny":{"input":{"required":{"source":["*"]}},"input_order":{"required":["source"]},"output_node":true},)"
+    R"("SaveVideo":{"input":{"required":{"video":["VIDEO"],"filename_prefix":["STRING",{"default":"video/ComfyUI"}]}},"input_order":{"required":["video","filename_prefix"]},"output_node":true})"
     R"(})";
 
 static const char* kGraph =
@@ -283,6 +286,25 @@ static void test_convert() {
   const Value viewer = parse_json(g_pool, R"({"nodes":[{"id":1,"type":"Viewer","widgets_values_named":{"state":"open"}}],"links":[]})");
   CHECK(comfy_ui_to_api(g_pool, viewer, info, &made, &error) && made.get("1").get("inputs").get("view").is_null() &&
         str(made.get("1").get("inputs").get("state").as_text()) == "open");
+  // Promoted subgraph widgets: no host value falls back to the interior source widget; a host value reaches every target, plain sockets included.
+  const char* sg_inputs =
+      R"J("definitions":{"subgraphs":[{"id":"sg-input","inputs":[{"name":"text","type":"STRING","linkIds":[102,113]},{"name":"width","type":"INT","linkIds":[104,114]}],"outputs":[],"nodes":[{"id":1,"type":"Echo","inputs":[{"name":"text","type":"STRING","link":102,"widget":{"name":"text"}}],"widgets_values":["inner text"],"outputs":[{"type":"STRING"}]},{"id":2,"type":"SizeNode","inputs":[{"name":"width","type":"INT","link":104,"widget":{"name":"width"}}],"widgets_values":[1024,512]},{"id":3,"type":"PreviewAny","inputs":[{"name":"source","type":"*","link":113}]},{"id":4,"type":"PreviewAny","inputs":[{"name":"source","type":"*","link":114}]}],"links":[{"id":102,"origin_id":-10,"origin_slot":0,"target_id":1,"target_slot":0,"type":"STRING"},{"id":104,"origin_id":-10,"origin_slot":1,"target_id":2,"target_slot":0,"type":"INT"},{"id":113,"origin_id":-10,"origin_slot":0,"target_id":3,"target_slot":0,"type":"*"},{"id":114,"origin_id":-10,"origin_slot":1,"target_id":4,"target_slot":0,"type":"*"}]}]}})J";
+  std::string sg_fallback = std::string(R"J({"nodes":[{"id":88,"type":"sg-input","inputs":[{"name":"text","type":"STRING","link":null,"widget":{"name":"text"}},{"name":"width","type":"INT","link":null,"widget":{"name":"width"}}],"widgets_values":[]}],"links":[],)J") +
+                           sg_inputs;
+  const Value sg_fallback_graph = parse_json(g_pool, view(sg_fallback));
+  CHECK(comfy_ui_to_api(g_pool, sg_fallback_graph, info, &made, &error) && str(made.get("88:1").get("inputs").get("text").as_text()) == "inner text" &&
+        made.get("88:2").get("inputs").get("width").as_int() == 1024 && made.get("88:2").get("inputs").get("height").as_int() == 512 &&
+        str(made.get("88:3").get("inputs").get("source").as_text()) == "inner text" && made.get("88:4").get("inputs").get("source").as_int() == 1024);
+  std::string sg_host = std::string(R"J({"nodes":[{"id":88,"type":"sg-input","inputs":[{"name":"text","type":"STRING","link":null,"widget":{"name":"text"}},{"name":"width","type":"INT","link":null,"widget":{"name":"width"}}],"widgets_values":["host text",768]}],"links":[],)J") +
+                       sg_inputs;
+  const Value sg_host_graph = parse_json(g_pool, view(sg_host));
+  CHECK(comfy_ui_to_api(g_pool, sg_host_graph, info, &made, &error) && str(made.get("88:1").get("inputs").get("text").as_text()) == "host text" &&
+        made.get("88:2").get("inputs").get("width").as_int() == 768 && str(made.get("88:3").get("inputs").get("source").as_text()) == "host text" &&
+        made.get("88:4").get("inputs").get("source").as_int() == 768);
+  // A subgraph output whose declared link id is missing is dropped, as the front-end does, so the outer input stays out of the prompt.
+  const Value dangling_output = parse_json(g_pool, R"J({"nodes":[{"id":92,"type":"sg-dangling","outputs":[{"type":"VIDEO","links":[1]}]},{"id":75,"type":"SaveVideo","inputs":[{"name":"video","type":"VIDEO","link":1}],"widgets_values":["video/out"]}],"links":[[1,92,0,75,0,"VIDEO"]],"definitions":{"subgraphs":[{"id":"sg-dangling","inputs":[],"outputs":[{"name":"VIDEO","type":"VIDEO","linkIds":[265]}],"nodes":[{"id":97,"type":"LoadImage","widgets_values":["a.png"],"outputs":[{"type":"IMAGE","links":[]}]}],"links":[]}]}})J");
+  CHECK(comfy_ui_to_api(g_pool, dangling_output, info, &made, &error) && made.get("75").defined() && !made.get("75").get("inputs").get("video").defined() &&
+        str(made.get("75").get("inputs").get("filename_prefix").as_text()) == "video/out" && made.get("92:97").defined());
   // A link from a bypassed node with no matching input is left out when its target input is optional.
   const Value dropped = parse_json(g_pool, R"({"nodes":[)"
       R"({"id":1,"type":"LoadImage","widgets_values":["a.png"],"outputs":[{"type":"IMAGE"}]},)"
