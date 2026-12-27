@@ -1655,6 +1655,15 @@ struct FakeMonitor final : desktop::ISystemMonitor {
   uint64_t program_ticks = 0;
   uint64_t program_gpu_ns = 0;
   bool program_running = true;
+  uint32_t terminate_calls = 0;
+  uint64_t terminated_pid = 0;
+  bool terminate_process(uint64_t pid) override {
+    ++terminate_calls;
+    terminated_pid = pid;
+    if (pid != 100 || !program_running) return false;
+    program_running = false;
+    return true;
+  }
   uint32_t processes(desktop::TaskProcess* out, uint32_t capacity) override {
     if (!program_running || capacity == 0) return 0;
     out[0] = desktop::TaskProcess();
@@ -1745,6 +1754,47 @@ static void test_computer_manager_usermode() {
     mon.program_running = false;   // the program ended
     tm.update(4000000);
     CHECK(tm.process_grid().row_count() == 0 && tm.process_load_tenths(100) == -1);
+  }
+  CHECK(a.live == 0);
+  // Right-clicking a program offers End (with Copy Row above it): it asks first, Cancel is the default answer, and only End ends the program.
+  {
+    FakeMonitor mon;
+    Screen screen(a, 640, 480);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {640, 480});
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    desktop::ComputerManager tm(a);
+    MessageDialog confirm(a);
+    tm.set_monitor(&mon);
+    tm.set_confirm_dialog(&confirm);
+    CHECK(mgr.add_window(&tm));
+    CHECK(choose(w, tm.menu_bar(), "View", "Programs") && tm.tabs().selected_page() == 3);
+    w.layout();
+    tm.update(1000000);
+    const Point origin = tm.process_grid().window_origin();
+    const Rect2D body = tm.process_grid().body_rect();
+    const int32_t row_x = origin.x + 30, row_y = origin.y + body.y + DataGrid::kRowHeight / 2;
+    CHECK(tm.process_grid().selected_row() == -1);
+    right_click(w, row_x, row_y);   // (a right click on a row selects it)
+    CHECK(w.popup() && tm.process_grid_menu().open() && tm.process_grid().selected_row() == 0 &&
+          tm.process_grid_menu().find_item("Copy Row") && tm.process_grid_menu().find_item("End"));
+    // End asks first; Cancel and Escape leave the program running.
+    CHECK(click_popup_item(w, &tm.process_grid_menu().menu(), "End"));
+    CHECK(confirm.showing() && confirm.default_choice() == MessageDialog::Choice::Decline && mon.terminate_calls == 0);
+    confirm.decline_button().click();
+    CHECK(!confirm.showing() && mon.terminate_calls == 0 && tm.process_grid().row_count() == 1);
+    tm.process_grid().select_row(0);
+    right_click(w, row_x, row_y);
+    CHECK(w.popup() && tm.process_grid_menu().open() && click_popup_item(w, &tm.process_grid_menu().menu(), "End"));
+    CHECK(confirm.showing() && mon.terminate_calls == 0);
+    confirm.accept_button().click();
+    CHECK(!confirm.showing() && mon.terminate_calls == 1 && mon.terminated_pid == 100);
+    tm.update(2000000);
+    CHECK(tm.process_grid().row_count() == 0);
+    w.render();
+    mgr.remove_window(&tm);
   }
   CHECK(a.live == 0);
 }

@@ -2243,6 +2243,25 @@ void request_kill(Task& task, uint32_t exit_code) {
   if (process::ObjectManager* objects = process::system_objects()) objects->notify();
 }
 
+bool terminate_process(uint64_t pid) {
+  Task* task = pin_task(pid);
+  if (!task) return false;
+  process::Process* process = task->program.process();
+  if (process->exited()) {
+    unpin(task);
+    return false;
+  }
+  uint32_t code = 1;      // (Windows' TerminateProcess code; Linux ends with SIGKILL, 128 + 9)
+  if (process->abi() == process::SyscallAbi::Linux) {
+    process->linux_state().exit_signal = 9;      // SIGKILL
+    code = 128 + 9;
+  }
+  request_kill(*task, code);
+  task->program.host().wake_blocked();
+  unpin(task);
+  return true;
+}
+
 bool wait(Task& task, uint32_t* exit_code, uint64_t timeout_us) {
   const uint64_t ticks_per_us = hardware::tsc_ticks_per_us() ? hardware::tsc_ticks_per_us() : 1;
   const uint64_t deadline = timeout_us ? hardware::read_tsc() + timeout_us * ticks_per_us : 0;
@@ -2295,6 +2314,7 @@ uint32_t thread_snapshot(uint64_t, process::IProcessRuntime::ThreadEntry*, uint3
 uint32_t remote_operation(uint64_t, process::IProcessRuntime::RemoteOp&) { return 0xC0000002u; }
 uint32_t module_snapshot(uint64_t, process::IProcessRuntime::ModuleEntry*, uint32_t) { return 0; }
 uint64_t allocate_process_id() { return process::allocate_process_id(); }
+bool terminate_process(uint64_t) { return false; }
 }  // namespace usermode
 }  // namespace kernel
 

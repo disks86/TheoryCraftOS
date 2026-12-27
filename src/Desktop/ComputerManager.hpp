@@ -21,6 +21,7 @@
 // devices of the machine grouped by kind (processors, memory, display adapters, displays, disk drives, ...), with a line of detail for the selected one.
 // "Preferences" is the same kind of searchable tree for the user and system preferences, grouped by category (Appearance: Color mode, ...): a
 // preference shows its value beside its name, and Enter, a double click or the item's menu picks another value.
+// Right-clicking a program in the Programs table offers Copy Row and End (with a question first, Cancel as the default answer; see MessageDialog).
 // The Search box above the hardware tree filters it (case-insensitive fuzzy match on device and group names).
 // It reads the machine through an ISystemMonitor and an IHardwareInventory and refreshes itself when update() is called (the desktop does so once
 // a second while the window is open). Right-clicking the Displays group of the hardware tree offers Display Settings, and right-clicking a network
@@ -48,6 +49,7 @@
 #include "Gui/Controls/TextBox.hpp"
 #include "Gui/Controls/TreeView.hpp"
 #include "Utility/UniquePointer.hpp"
+#include "Gui/MessageDialog.hpp"
 #include "Gui/Windows/Frame.hpp"
 
 namespace desktop {
@@ -111,6 +113,8 @@ class ISystemMonitor {
   virtual uint32_t threads(TaskThread* out, uint32_t capacity) = 0;
   // Writes up to `capacity` user-mode programs; returns how many.
   virtual uint32_t processes(TaskProcess* out, uint32_t capacity) { (void)out; (void)capacity; return 0; }
+  // Ends the program with this id (the Programs tab's End). False if no such program runs.
+  virtual bool terminate_process(uint64_t pid) { (void)pid; return false; }
   virtual TaskMemory memory() = 0;
   // The processor's temperature in thousandths of a degree Celsius, or -1 if the machine cannot tell.
   virtual int32_t cpu_temperature_millicelsius() { return -1; }
@@ -162,6 +166,8 @@ class ComputerManager : public gui::Frame {
   uint32_t bluetooth_adapter() const { return properties_adapter_; }
   // Where About Computer Manager is shown (nullptr: the command is unavailable). It must outlive the computer manager.
   void set_notices(gui::NoticeDialog* notices) { notices_ = notices; update_commands(); }
+  // Where "end this program?" is asked (nullptr: a program ends without asking). It must outlive the computer manager.
+  void set_confirm_dialog(gui::MessageDialog* dialog) { confirm_ = dialog; }
   // Reads the monitor and refreshes everything. `now_us` is the uptime; load figures are over the time since
   // the previous call.
   void update(uint64_t now_us);
@@ -315,6 +321,9 @@ class ComputerManager : public gui::Frame {
   static void on_battery_item(void* self, gui::Control&);
   static void on_copy_process_row(void* self, gui::Control&);
   static void on_process_menu_opening(void* self, gui::Control&);
+  static void on_end_process(void* self, gui::Control&);
+  static void on_end_result(void* self, gui::Control&);
+  void end_process();      // (after the answer): asks the monitor to end end_pid_
   static void on_edit_copy(void* self, gui::Control&);
   static void on_any_properties(void* self, gui::Control&);
   static void on_about(void* self, gui::Control&);
@@ -343,7 +352,7 @@ class ComputerManager : public gui::Frame {
   gui::MenuBar menu_;
   gui::NoticeDialog* notices_ = nullptr;
   gui::ContextMenu grid_menu_, process_grid_menu_;
-  gui::MenuItem *copy_row_item_ = nullptr, *copy_process_row_item_ = nullptr;
+  gui::MenuItem *copy_row_item_ = nullptr, *copy_process_row_item_ = nullptr, *end_process_item_ = nullptr;
   gui::MenuItem *edit_copy_item_ = nullptr, *about_item_ = nullptr;
   gui::MenuItem *menu_display_item_ = nullptr, *menu_wireless_item_ = nullptr, *menu_bluetooth_item_ = nullptr, *menu_battery_item_ = nullptr, *menu_properties_item_ = nullptr;
   gui::MenuItem *processes_item_ = nullptr, *performance_item_ = nullptr, *hardware_item_ = nullptr, *usermode_item_ = nullptr, *preferences_item_ = nullptr;
@@ -375,12 +384,14 @@ class ComputerManager : public gui::Frame {
   List<UniquePointer<CoreRow>> core_rows_;
   Model model_;
   ProcessModel process_model_;
-  String hardware_filter_, preference_filter_;
+  String hardware_filter_, preference_filter_, end_name_;      // end_name_: the program the open question is about, as it is named in it
   uint32_t group_open_mask_ = 0, group_had_mask_ = 0;   // the groups that were open, and those that were there at all (unfiltered)
   uint32_t preference_open_mask_ = 0, preference_had_mask_ = 0;
   bool tree_filtered_ = false;
   bool preference_tree_filtered_ = false;
   ISystemMonitor* monitor_ = nullptr;
+  gui::MessageDialog* confirm_ = nullptr;
+  uint64_t end_pid_ = 0;      // the program the open question is about
   List<TaskCore> previous_cores_;
   List<Previous> previous_threads_, previous_processes_;
   ArrayView<TaskThread> buffer_;

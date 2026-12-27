@@ -50,6 +50,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       print_dialog_(allocator),
       explorer_(allocator),
       computer_manager_(allocator),
+      computer_manager_confirm_dialog_(allocator),
       system_installer_(allocator),
       video_viewer_(allocator),
       win32_windows_(allocator),
@@ -348,6 +349,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   computer_manager_.on_open_battery_settings({&Desktop::on_battery_settings, this});
   battery_settings_.set_confirm_dialog(&battery_confirm_dialog_);
   computer_manager_.set_notices(&notice_dialog_);   // (About Computer Manager)
+  computer_manager_.set_confirm_dialog(&computer_manager_confirm_dialog_);   // (End a program)
   app_manager_.set_notices(&notice_dialog_);        // (About App Manager, and a job that failed)
   assistant_.set_notices(&notice_dialog_);          // (About Assistant)
   assistant_.set_file_dialog(&file_dialog_);        // (a model file of the user's own)

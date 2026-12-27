@@ -91,6 +91,8 @@ uint32_t SystemMonitor::processes(desktop::TaskProcess* out, uint32_t capacity) 
   return n;
 }
 
+bool SystemMonitor::terminate_process(uint64_t pid) { return kernel::usermode::terminate_process(pid); }
+
 desktop::TaskMemory SystemMonitor::memory() {
   desktop::TaskMemory m;
   m.total_bytes = heap_.total_bytes();   // (the allocator's counters are read without a lock)

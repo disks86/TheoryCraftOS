@@ -124,6 +124,7 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
       process_model_(allocator),
       hardware_filter_(allocator),
       preference_filter_(allocator),
+      end_name_(allocator),
       previous_cores_(allocator),
       previous_threads_(allocator),
       previous_processes_(allocator) {
@@ -160,6 +161,8 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
   copy_row_item_ = grid_menu_.add_item("Copy Row", {&ComputerManager::on_copy_row, this});
   grid_menu_.on_opening(Handler::immediate(&ComputerManager::on_grid_menu_opening, this));
   copy_process_row_item_ = process_grid_menu_.add_item("Copy Row", {&ComputerManager::on_copy_process_row, this});
+  process_grid_menu_.add_separator();
+  end_process_item_ = process_grid_menu_.add_item("End", {&ComputerManager::on_end_process, this});
   process_grid_menu_.on_opening(Handler::immediate(&ComputerManager::on_process_menu_opening, this));
   tabs_.set_dock(DockStyle::Fill);
   tabs_.on_selection_changed(Handler::immediate(&ComputerManager::on_tab_changed, this));
@@ -465,7 +468,44 @@ void ComputerManager::on_grid_menu_opening(void* self, Control&) {
 void ComputerManager::on_copy_process_row(void* self, Control&) { static_cast<ComputerManager*>(self)->process_grid_.copy_selected_row(); }
 void ComputerManager::on_process_menu_opening(void* self, Control&) {
   auto* t = static_cast<ComputerManager*>(self);
-  t->copy_process_row_item_->set_enabled(t->process_grid_.selected_row() >= 0);
+  const bool selected = t->process_grid_.selected_row() >= 0;
+  t->copy_process_row_item_->set_enabled(selected);
+  t->end_process_item_->set_enabled(selected);
+}
+
+// End: a program that has not saved loses that work, so the question comes first, with Cancel as the default answer. Without a confirm dialog
+// (nowhere to ask) the program ends at once.
+void ComputerManager::on_end_process(void* self, Control&) {
+  auto* t = static_cast<ComputerManager*>(self);
+  const int32_t row = t->process_grid_.selected_row();
+  if (row < 0 || static_cast<uint32_t>(row) >= t->process_model_.rows.count() || !t->monitor_) return;
+  const ProcessRow& r = t->process_model_.rows[static_cast<uint32_t>(row)];
+  uint64_t length = 0;
+  while (length < sizeof r.name && r.name[length]) ++length;
+  t->end_pid_ = r.id;
+  t->end_name_.assign(StringView(r.name, length));
+  if (t->confirm_ && t->manager()) {
+    String line(t->allocator());
+    const StringView name = t->end_name_.view();
+    format_message(&line, "End \"%1\"?", name.size() > 30 ? name.first(30) : name);
+    t->confirm_->set_texts("Computer Manager", line.view(), "Unsaved work in the program will be lost.", "End", "Cancel");
+    t->confirm_->set_default_choice(MessageDialog::Choice::Decline);
+    t->confirm_->on_result({&ComputerManager::on_end_result, t});
+    t->confirm_->show(*t->manager());
+    return;
+  }
+  t->end_process();
+}
+
+void ComputerManager::on_end_result(void* self, Control&) {
+  auto* t = static_cast<ComputerManager*>(self);
+  if (!t->confirm_ || !t->confirm_->accepted()) return;
+  t->end_process();
+}
+
+void ComputerManager::end_process() {
+  if (end_pid_ != 0 && monitor_) monitor_->terminate_process(end_pid_);
+  end_pid_ = 0;
 }
 void ComputerManager::on_close_window(void* self, Control&) { static_cast<ComputerManager*>(self)->close(); }
 

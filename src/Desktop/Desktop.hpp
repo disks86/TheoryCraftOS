@@ -692,6 +692,7 @@ class Desktop {
   PrintDialog print_dialog_;
   FileExplorer explorer_;
   ComputerManager computer_manager_;
+  gui::MessageDialog computer_manager_confirm_dialog_;   // "end this program?"
   SystemInstaller system_installer_;
   VideoViewer video_viewer_;
   Win32Windows win32_windows_;

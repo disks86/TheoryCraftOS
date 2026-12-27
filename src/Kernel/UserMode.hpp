@@ -205,6 +205,9 @@ uint64_t allocate_process_id();
 // Ends the program as soon as it can: at its next system call or timer tick, whichever comes first (a blocked wait must be woken by the caller, for
 // instance by the host's interrupt()). The exit code is 130. Safe from any thread.
 void request_kill(Task& task, uint32_t exit_code = 130);
+// Ends any running program by its id (the Programs tab's End): on Windows like TerminateProcess with code 1, on Linux as SIGKILL (128 + 9). False if no
+// such program runs. Safe from any thread.
+bool terminate_process(uint64_t pid);
 // Programs that a program started and that went on after it ended use what it was given - its host, its file system - so whoever owns those must not let
 // them go while such a program runs. True while a program whose host is `host` (it, a child of it, a child of a child: all share the host) is still
 // running without its parent; the ones that have ended are freed on the way. terminate_descendants() ends them (as TerminateProcess would, with `exit_code`).
