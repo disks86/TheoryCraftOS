@@ -732,13 +732,30 @@ bool plain_address(StringView url) {
   return true;
 }
 
-// Names what the ComfyUI server does not have for a workflow: missing node types and missing model files.
+// True when /object_info lists `value` among the choices of the node input; also true when the input is not a combo list (then the server
+// accepts the name as it is).
+bool server_lists_input(const Value& object_info, StringView type, StringView input, StringView value) {
+  const Value& schema = object_info.get(type);
+  if (!schema.is_object()) return true;      // (a missing node type is reported on its own)
+  const Value& spec_value = schema.get("input").get("required").get(input);
+  const Value& spec = spec_value.defined() ? spec_value : schema.get("input").get("optional").get(input);
+  if (!spec.is_array() || spec.size() == 0) return true;
+  const Value& first = spec.at(0);
+  const Value& choices = first.is_array() ? first : (first.as_text() == StringView("COMBO") && spec.size() > 1 ? spec.at(1).get("options") : Value());
+  if (!choices.is_array()) return true;
+  for (uint64_t i = 0; i < choices.size(); ++i)
+    if (choices.at(i).is_text() && choices.at(i).as_text() == value) return true;
+  return false;
+}
+
+// Names what the ComfyUI server does not have for a workflow: missing node types, missing model files and missing input files.
 bool missing_workflow_report(String* out, const List<ComfyMissing>& missing) {
   out->clear();
-  bool any_node = false, any_model = false;
+  bool any_node = false, any_model = false, any_input = false;
   for (const ComfyMissing& m : missing) {
     if (m.kind == ComfyMissingKind::NodeType) any_node = true;
-    else any_model = true;
+    else if (m.kind == ComfyMissingKind::ModelFile) any_model = true;
+    else any_input = true;
   }
   if (!out->append("The ComfyUI server does not have what this workflow needs.")) return false;
   if (any_node) {
@@ -759,6 +776,18 @@ bool missing_workflow_report(String* out, const List<ComfyMissing>& missing) {
       if (m.kind != ComfyMissingKind::ModelFile) continue;
       if (!first && !out->append(", ")) return false;
       if (!m.folder.empty() && !(out->append(m.folder.view()) && out->push_back('/'))) return false;
+      if (!out->append(m.name.view())) return false;
+      if (!m.node_type.empty() && !(out->append(" (") && out->append(m.node_type.view()) && out->push_back(')'))) return false;
+      first = false;
+    }
+    if (!out->push_back('.')) return false;
+  }
+  if (any_input) {
+    if (!out->append("\nMissing input files: ")) return false;
+    bool first = true;
+    for (const ComfyMissing& m : missing) {
+      if (m.kind != ComfyMissingKind::InputFile) continue;
+      if (!first && !out->append(", ")) return false;
       if (!out->append(m.name.view())) return false;
       if (!m.node_type.empty() && !(out->append(" (") && out->append(m.node_type.view()) && out->push_back(')'))) return false;
       first = false;
@@ -913,44 +942,70 @@ bool ToolBox::comfy_run(const Value& arguments, const bool* cancel, String* out)
   Value prompt;
   if (!comfy_check_prompt(allocator_, workflow, object_info, &prompt, missing, &error))
     return out->append("Could not make a prompt from the workflow: ") && out->append(error.view()), false;
-  if (!missing.empty()) return (void)missing_workflow_report(out, missing), false;
-  // Pictures, videos and sounds that loader nodes name are uploaded when they are files on this computer: in ComfyUI's input folder, or in
-  // /Desktop (by a full path, or by a name in the matching /Desktop folder).
+  // Pictures, videos and sounds that loader nodes name must be files on this computer (ComfyUI's input folder, or /Desktop by a full path or by
+  // a name in the matching /Desktop folder) or files the server lists for that node input. Names found nowhere are reported by name.
   String input_folder(allocator_);
   if (!(input_folder.assign(host_.comfyui_folder) && input_folder.append("/input"))) return out->append("There is not enough memory."), false;
   const auto is_file = [&](StringView path) {
     filesystem::DirectoryEntry entry;
     return host_.files->stat(path, &entry) == Status::Ok && entry.type == filesystem::NodeType::File;
   };
+  const auto media_folder = [](StringView type, StringView* field, StringView* desktop_folder) {
+    if (type == "LoadImage" || type == "LoadImageMask") *field = "image", *desktop_folder = layout::kPictures;
+    else if (type == "LoadVideo") *field = "file", *desktop_folder = layout::kVideo;
+    else if (type == "VHS_LoadVideo") *field = "video", *desktop_folder = layout::kVideo;
+    else if (type == "LoadAudio") *field = "audio", *desktop_folder = layout::kAudio;
+    else return false;
+    return true;
+  };
+  // 1 = file on this computer (in *source), 0 = not here, -1 = path not valid, -2 = path outside /Desktop and ComfyUI's input folder.
+  const auto find_local = [&](StringView named, StringView desktop_folder, String* source) -> int {
+    if (named.starts_with("/") || named.starts_with("~")) {
+      if (!clean_path(named, source)) return -1;
+      if (!is_within(source->view(), layout::kDesktop) && !is_within(source->view(), input_folder.view())) return -2;
+      return is_file(source->view()) ? 1 : 0;
+    }
+    const auto find_in = [&](StringView base) {
+      String joined(allocator_), cleaned(allocator_);
+      if (!(joined.assign(base) && joined.push_back('/') && joined.append(named)) || !clean_path(joined.view(), &cleaned)) return false;
+      if (!is_within(cleaned.view(), base) || !is_file(cleaned.view())) return false;
+      *source = util::move(cleaned);
+      return true;
+    };
+    return find_in(input_folder.view()) || find_in(desktop_folder) || find_in(layout::kDesktop) ? 1 : 0;
+  };
+  for (uint64_t i = 0; i < prompt.size(); ++i) {
+    const Value& node = prompt.at(i);
+    const StringView type = node.get("class_type").as_text();
+    StringView field, desktop_folder;
+    if (!media_folder(type, &field, &desktop_folder)) continue;
+    const StringView named = node.get("inputs").get(field).as_text();
+    if (named.empty() || named.find('\0') != StringView::npos) continue;
+    String source(allocator_);
+    const int local = find_local(named, desktop_folder, &source);
+    if (local == -1) return out->append("The workflow names an input file with a path that is not valid."), false;
+    if (local == -2)
+      return out->append("The workflow names an input file outside your files and ComfyUI's input folder: ") && out->append(source.view()) && out->append("."), false;
+    if (local == 1 || server_lists_input(object_info, type, field, named)) continue;
+    bool seen = false;
+    for (const ComfyMissing& m : missing)
+      if (m.kind == ComfyMissingKind::InputFile && m.name == named) seen = true;
+    if (seen) continue;
+    ComfyMissing m(allocator_);
+    m.kind = ComfyMissingKind::InputFile;
+    if (!m.node_type.assign(type) || !m.name.assign(named) || !missing.push_back(util::move(m))) return out->append("There is not enough memory."), false;
+  }
+  if (!missing.empty()) return (void)missing_workflow_report(out, missing), false;
+  // Files on this computer are uploaded before the prompt is queued.
   for (uint64_t i = 0; i < prompt.size(); ++i) {
     Value node = prompt.at(i);
     const StringView type = node.get("class_type").as_text();
     StringView field, desktop_folder;
-    if (type == "LoadImage" || type == "LoadImageMask") field = "image", desktop_folder = layout::kPictures;
-    else if (type == "LoadVideo") field = "file", desktop_folder = layout::kVideo;
-    else if (type == "VHS_LoadVideo") field = "video", desktop_folder = layout::kVideo;
-    else if (type == "LoadAudio") field = "audio", desktop_folder = layout::kAudio;
-    else continue;
+    if (!media_folder(type, &field, &desktop_folder)) continue;
     const StringView named = node.get("inputs").get(field).as_text();
     if (named.empty() || named.find('\0') != StringView::npos) continue;
     String source(allocator_);
-    bool local = false;
-    if (named.starts_with("/") || named.starts_with("~")) {
-      if (!clean_path(named, &source)) return out->append("The workflow names an input file with a path that is not valid."), false;
-      if (!is_within(source.view(), layout::kDesktop) && !is_within(source.view(), input_folder.view()))
-        return out->append("The workflow names an input file outside your files and ComfyUI's input folder: ") && out->append(source.view()) && out->append("."), false;
-      local = is_file(source.view());
-    } else {
-      const auto find_in = [&](StringView base) {
-        String joined(allocator_), cleaned(allocator_);
-        if (!(joined.assign(base) && joined.push_back('/') && joined.append(named)) || !clean_path(joined.view(), &cleaned)) return false;
-        if (!is_within(cleaned.view(), base) || !is_file(cleaned.view())) return false;
-        source = util::move(cleaned);
-        return true;
-      };
-      local = find_in(input_folder.view()) || find_in(desktop_folder) || find_in(layout::kDesktop);
-    }
-    if (!local) continue;
+    if (find_local(named, desktop_folder, &source) != 1) continue;
     UniquePointer<filesystem::IFile> file;
     if (host_.files->open_file(source.view(), filesystem::OpenMode::Read, &file) != Status::Ok) return out->append("Could not read the file ") && out->append(source.view()) && out->append("."), false;
     const uint64_t size = file->size();

@@ -88,7 +88,9 @@ and saves the results.
   nodes name when the files are on this computer (in ComfyUI's input folder or in `/Desktop`, by full path or by a name in `/Desktop/Pictures`, `/Desktop/Video`
   or `/Desktop/Audio`), `POST /prompt`, `GET /history/<id>` while it runs (up to an hour, watching `cancel`), and `GET /view` for each output. Before anything
   is uploaded or queued, the workflow is checked against `/object_info`: if the server does not have a node type the workflow uses, or a model file its loader
-  inputs name in a combo list (`checkpoints/...`, `loras/...`), the tool stops and names every missing node type and missing model file. When the user
+  inputs name in a combo list (`checkpoints/...`, `loras/...`), or a picture, video or sound that `LoadImage`, `LoadImageMask`, `LoadVideo`, `VHS_LoadVideo` or
+  `LoadAudio` names is neither on this computer (ComfyUI's input folder or `/Desktop`) nor in the server's list for that input, the tool stops and names every
+  missing node type, model file and input file. Files found on this computer are uploaded only after this check passes. When the user
   cancels, it stops the job on the server: `POST /queue` with `{"delete": [<id>]}` removes it when it is waiting, and `POST /interrupt` with
   `{"prompt_id": <id>}` stops it when it is running, so it does not keep the GPU busy. Input files
   outside `/Desktop` and ComfyUI's input folder are refused. Every file list in an output entry is saved (for example `images`, `a_images`, `b_images`,

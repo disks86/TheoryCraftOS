@@ -551,6 +551,30 @@ static void test_tools() {
       R"({"1":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"dream.safetensors"}},)"
       R"("2":{"class_type":"SaveImage","inputs":{"images":["1",0],"filename_prefix":"m"}}})");
   CHECK(run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/have_model.json"})").find("ComfyUI ran the workflow") != std::string::npos);
+  // Pictures, videos and sounds that are neither on this computer nor listed by the server are reported by name before queueing.
+  put(fs, "/Desktop/Documents/missing_input.json",
+      R"({"1":{"class_type":"LoadImage","inputs":{"image":"missing.png"}},)"
+      R"("2":{"class_type":"LoadVideo","inputs":{"file":"missing.mp4"}},)"
+      R"("3":{"class_type":"LoadAudio","inputs":{"audio":"missing.wav"}},)"
+      R"("4":{"class_type":"SaveImage","inputs":{"images":["1",0],"filename_prefix":"m"}}})");
+  net.post_bodies.clear();
+  const std::string no_input = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/missing_input.json"})", false);
+  CHECK(no_input.find("Missing input files: missing.png (LoadImage), missing.mp4 (LoadVideo), missing.wav (LoadAudio).") != std::string::npos &&
+        net.post_bodies.empty());
+  put(fs, "/Desktop/Documents/missing_both.json",
+      R"({"1":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"absent.safetensors"}},)"
+      R"("2":{"class_type":"LoadImage","inputs":{"image":"nope.png"}},)"
+      R"("3":{"class_type":"SaveImage","inputs":{"images":["2",0],"filename_prefix":"m"}}})");
+  const std::string no_both = run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/missing_both.json"})", false);
+  CHECK(no_both.find("Missing model files: checkpoints/absent.safetensors (CheckpointLoaderSimple).\nMissing input files: nope.png (LoadImage).") != std::string::npos &&
+        net.post_bodies.empty());
+  // A file the server lists for the loader input is used as it is, with no upload.
+  put(fs, "/Desktop/Documents/server_input.json",
+      R"({"1":{"class_type":"LoadImage","inputs":{"image":"b.png"}},)"
+      R"("2":{"class_type":"SaveImage","inputs":{"images":["1",0],"filename_prefix":"m"}}})");
+  net.post_bodies.clear();
+  CHECK(run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/server_input.json"})").find("ComfyUI ran the workflow") != std::string::npos);
+  CHECK(net.post_bodies.size() == 1 && net.post_bodies[0].find("\"b.png\"") != std::string::npos);
 
   // Results with other output key names (a_images, b_images), sounds and videos; previews of inputs are not results.
   net.gets[server + "/history/job-3"] = R"({"job-3":{"outputs":{"3":{"a_images":[{"filename":"side-a.png","subfolder":"","type":"temp"}],"b_images":[{"filename":"side-b.png","subfolder":"","type":"temp"}],"input_images":[{"filename":"went-in.png","subfolder":"","type":"temp"}],"histogram":[1,2,3]},"4":{"audio":[{"filename":"tone.wav","subfolder":"","type":"output"}],"video":[{"filename":"clip.mp4","subfolder":"","type":"output"}]}},"status":{"status_str":"success","completed":true,"messages":[]}}})";

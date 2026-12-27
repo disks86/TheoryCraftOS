@@ -24,8 +24,9 @@
 //   download_comfyui_workflow fetches one template JSON into /Desktop/Documents/ComfyUI
 //   open_comfyui_workflow     reads a workflow file, its prompts, nodes and models
 //   download_comfyui_model    fetches a model file into ComfyUI/models/<directory>/
-//   run_comfyui_workflow      converts a UI workflow with the server's /object_info, checks it for missing node types and model files, queues it on
-//                             /prompt, waits on /history and saves what /view gives; a cancelled run removes the prompt from /queue and stops it on /interrupt
+//   run_comfyui_workflow      converts a UI workflow with the server's /object_info, checks it for missing node types, model files and media inputs,
+//                             queues it on /prompt, waits on /history and saves what /view gives; a cancelled run removes the prompt from /queue and
+//                             stops it on /interrupt
 #pragma once
 #include <stdint.h>
 #include "Ai/ModelDownload.hpp"
@@ -94,13 +95,13 @@ struct ComfyWorkflow {
 [[nodiscard]] bool comfy_api_prompt(allocators::IAllocator& allocator, const ComfyWorkflow& workflow, const Value& object_info, Value* out, String* error);
 
 // One thing a workflow needs that the ComfyUI server does not have: a node type, or a model file a loader node names.
-enum class ComfyMissingKind { NodeType, ModelFile };
+enum class ComfyMissingKind { NodeType, ModelFile, InputFile };
 struct ComfyMissing {
   explicit ComfyMissing(allocators::IAllocator& a) : node_type(a), name(a), folder(a) {}
   ComfyMissingKind kind = ComfyMissingKind::NodeType;
-  String node_type;  // the missing node type, or the loader node type that wants the model file
-  String name;       // the model file name (with its sub-folder, if it has one); empty for a node type
-  String folder;     // the model folder under ComfyUI/models ("checkpoints", "loras", ...); empty if not known
+  String node_type;  // the missing node type, or the loader node type that wants the model or input file
+  String name;       // the model or input file name (with its sub-folder, if it has one); empty for a node type
+  String folder;     // the model folder under ComfyUI/models ("checkpoints", "loras", ...); empty if not known or not a model
 };
 
 // Makes the prompt the server takes (like comfy_api_prompt) and checks it against the server's /object_info before anything is queued.
