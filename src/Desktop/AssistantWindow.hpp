@@ -34,6 +34,7 @@
 #include "Desktop/AssistantApplications.hpp"
 #include "Desktop/AssistantQuestion.hpp"
 #include "Desktop/ChatView.hpp"
+#include "Desktop/ComfyWorkflowEditor.hpp"
 #include "Desktop/FileDialog.hpp"
 #include "Desktop/HandlerThread.hpp"
 #include "Gui/Controls/Button.hpp"
@@ -123,6 +124,8 @@ class AssistantWindow : public gui::Frame {
   gui::Paragraph& comfy_details() { return comfy_details_; }
   gui::TextEditor& comfy_result() { return comfy_result_; }
   gui::Button& comfy_run_button() { return comfy_run_; }
+  gui::Button& comfy_edit_button() { return comfy_edit_; }
+  ComfyWorkflowEditor& comfy_editor() { return comfy_editor_; }
   gui::Button& comfy_download_button() { return comfy_download_; }
   gui::Button& comfy_stop_button() { return comfy_stop_; }
   gui::Button& comfy_refresh_button() { return comfy_refresh_; }
@@ -199,6 +202,7 @@ class AssistantWindow : public gui::Frame {
   bool ask_replace_workflow();
   ComfyRow* selected_comfy_row();
   bool run_selected_workflow();
+  bool edit_selected_workflow();
   bool download_selected_workflow();
   bool start_download_template(StringView name);
   bool refresh_comfy();
@@ -262,6 +266,8 @@ class AssistantWindow : public gui::Frame {
   static void on_comfy_row(void* self, gui::Control&);
   static void on_comfy_row_activated(void* self, gui::Control&);
   static void on_comfy_run(void* self, gui::Control&);
+  static void on_comfy_edit(void* self, gui::Control&);
+  static void on_comfy_editor_closed(void* self, gui::Control&);
   static void on_comfy_download(void* self, gui::Control&);
   static void on_comfy_stop(void* self, gui::Control&);
   static void on_comfy_refresh(void* self, gui::Control&);
@@ -271,8 +277,8 @@ class AssistantWindow : public gui::Frame {
   gui::MenuItem *new_item_ = nullptr, *delete_chat_item_ = nullptr, *import_item_ = nullptr, *copy_item_ = nullptr, *details_item_ = nullptr, *stop_item_ = nullptr, *retry_item_ = nullptr, *use_item_ = nullptr,
                 *download_item_ = nullptr, *cancel_item_ = nullptr, *delete_model_item_ = nullptr, *unload_item_ = nullptr, *list_use_item_ = nullptr, *list_download_item_ = nullptr, *list_delete_item_ = nullptr,
                 *chat_delete_item_ = nullptr, *attach_item_ = nullptr, *remove_item_ = nullptr;
-  gui::MenuItem *comfy_run_item_ = nullptr, *comfy_download_item_ = nullptr, *comfy_stop_item_ = nullptr, *comfy_refresh_item_ = nullptr;
-  gui::MenuItem *comfy_menu_run_item_ = nullptr, *comfy_menu_download_item_ = nullptr, *comfy_menu_stop_item_ = nullptr, *comfy_menu_refresh_item_ = nullptr;
+  gui::MenuItem *comfy_run_item_ = nullptr, *comfy_edit_item_ = nullptr, *comfy_download_item_ = nullptr, *comfy_stop_item_ = nullptr, *comfy_refresh_item_ = nullptr;
+  gui::MenuItem *comfy_menu_run_item_ = nullptr, *comfy_menu_edit_item_ = nullptr, *comfy_menu_download_item_ = nullptr, *comfy_menu_stop_item_ = nullptr, *comfy_menu_refresh_item_ = nullptr;
   gui::TabControl tabs_;
   PagePanel conversation_page_, models_page_, comfy_page_, settings_page_;
   gui::Label status_;
@@ -303,7 +309,7 @@ class AssistantWindow : public gui::Frame {
   gui::ContextMenu comfy_menu_;
   gui::Paragraph comfy_details_;
   gui::TextEditor comfy_result_;
-  gui::Button comfy_run_, comfy_download_, comfy_stop_, comfy_refresh_;
+  gui::Button comfy_run_, comfy_edit_, comfy_download_, comfy_stop_, comfy_refresh_;
   gui::ProgressBar comfy_progress_;
   // Settings
   gui::Label instructions_label_, context_label_, memory_label_, device_, tools_label_;
@@ -315,15 +321,18 @@ class AssistantWindow : public gui::Frame {
 
   gui::MessageDialog ask_;
   AssistantQuestion tool_question_;      // what is in question_text_, where that cannot be seen or answered
+  ComfyWorkflowEditor comfy_editor_;      // the workflow editor, when the user edits a workflow
   uint64_t question_shown_ = 0;          // AssistantStatus::question_serial of the last one shown there
   AssistantApplications* applications_ = nullptr;
   gui::Control* asked_from_ = nullptr;      // what had the keyboard when the question came (a part of this window), on the page
   int32_t asked_page_ = -1;
   Question asked_ = Question::DeleteChat;
   String asked_name_;
+  String comfy_edit_name_;      // the workflow the editor has open
   uint64_t asked_number_ = 0;
   FileDialog* file_dialog_ = nullptr;
   gui::NoticeDialog* notices_ = nullptr;
+  filesystem::IFileSystem* files_ = nullptr;      // where the workflows are
 
   // What is shown (guarded by the UI lock).
   ai::AssistantStatus shown_;

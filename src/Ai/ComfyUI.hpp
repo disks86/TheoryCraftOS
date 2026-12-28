@@ -90,6 +90,23 @@ struct ComfyWorkflow {
 // A few lines about a workflow: its format, number of node types, prompts and the models it names, as open_comfyui_workflow shows it.
 [[nodiscard]] bool comfy_workflow_summary(const ComfyWorkflow& workflow, StringView path, String* out);
 
+// One value a user can change in a workflow file: a node's widget (UI workflow) or input (API prompt).
+struct ComfyParameter {
+  enum class Kind : uint8_t { Integer, Number, Bool, Text };
+  explicit ComfyParameter(allocators::IAllocator& a) : node(a), name(a), value(a), path(a) {}
+  String node;     // the node: its title or type and its id, e.g. "KSampler #3"
+  String name;     // the widget or input name; "value 3" when the file does not name it
+  String value;    // the value as text
+  Kind kind = Kind::Text;
+  String path;     // where it is in the file: a JSON pointer, e.g. "/nodes/0/widgets_values/2"
+};
+
+// Lists the values of a workflow that a user can change: text, whole numbers, decimal numbers and true/false. Notes are left out.
+[[nodiscard]] bool comfy_list_parameters(allocators::IAllocator& allocator, StringView text, List<ComfyParameter>* out, String* error);
+// Writes the workflow back with each parameter's value in place of the one at its path. False (with a reason in *error) if a value is not of the
+// form its place had.
+[[nodiscard]] bool comfy_save_parameters(allocators::IAllocator& allocator, StringView text, const List<ComfyParameter>& parameters, String* out, String* error);
+
 // Converts a UI-format workflow into an API prompt using the server's /object_info. Subgraphs, reroutes, primitive nodes, Get/Set nodes, muted nodes and
 // bypassed nodes are handled. False (with a reason in *error) if a node type is unknown, an input is missing, or the workflow is damaged.
 [[nodiscard]] bool comfy_ui_to_api(allocators::IAllocator& allocator, const Value& workflow, const Value& object_info, Value* out, String* error);

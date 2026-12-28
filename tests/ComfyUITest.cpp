@@ -816,12 +816,83 @@ static void test_damaged() {
   (void)parse_comfy_workflow(g_pool, R"({"nodes":[{"id":1}],"links":[]})", &odd, &error);
 }
 
+// --- Editing values ---------------------------------------------------------
+
+static void test_parameters() {
+  String error(g_pool);
+  List<ComfyParameter> parameters(g_pool);
+  // A UI workflow: widget names come from the inputs' widget markers, the seed's control value is not a parameter, notes are left out,
+  // and the nodes of a subgraph are listed with the subgraph's name.
+  const char* ui =
+      R"({"nodes":[)"
+      R"({"id":3,"type":"KSampler","title":"Sampler","inputs":[{"name":"model","type":"MODEL","link":1},)"
+      R"({"name":"seed","type":"INT","widget":{"name":"seed"}},{"name":"steps","type":"INT","widget":{"name":"steps"}},)"
+      R"({"name":"cfg","type":"FLOAT","widget":{"name":"cfg"}}],)"
+      R"("widgets_values":[0,"randomize",8,1.5]},)"
+      R"({"id":4,"type":"CLIPTextEncode","widgets_values":["a cat"]},)"
+      R"({"id":5,"type":"Note","widgets_values":["a note"]}],)"
+      R"("links":[],"definitions":{"subgraphs":[{"id":"sg-1","name":"Inner","nodes":[)"
+      R"({"id":7,"type":"EmptyLatentImage","inputs":[{"name":"width","type":"INT","widget":{"name":"width"}}],"widgets_values":[512]}]}]}})";
+  CHECK(comfy_list_parameters(g_pool, ui, &parameters, &error) && parameters.count() == 5);
+  CHECK(str(parameters[0].node) == "Sampler (KSampler) #3" && str(parameters[0].name) == "seed" && str(parameters[0].value) == "0" &&
+        parameters[0].kind == ComfyParameter::Kind::Integer && str(parameters[0].path) == "/nodes/0/widgets_values/0");
+  CHECK(str(parameters[1].name) == "steps" && str(parameters[1].value) == "8" && str(parameters[1].path) == "/nodes/0/widgets_values/2");
+  CHECK(str(parameters[2].name) == "cfg" && str(parameters[2].value) == "1.5" && parameters[2].kind == ComfyParameter::Kind::Number && str(parameters[2].path) == "/nodes/0/widgets_values/3");
+  CHECK(str(parameters[3].node) == "CLIPTextEncode #4" && str(parameters[3].name) == "value 1" && str(parameters[3].value) == "a cat" &&
+        parameters[3].kind == ComfyParameter::Kind::Text);
+  CHECK(str(parameters[4].node) == "Inner / EmptyLatentImage #7" && str(parameters[4].name) == "width" && str(parameters[4].value) == "512" &&
+        str(parameters[4].path) == "/definitions/subgraphs/0/nodes/0/widgets_values/0");
+  // Saving changes only the values that were changed: the seed's control value, the note and the links stay.
+  CHECK(parameters[0].value.assign("42") && parameters[1].value.assign("20") && parameters[2].value.assign("7.5") && parameters[3].value.assign("a dog") && parameters[4].value.assign("768"));
+  String saved(g_pool);
+  CHECK(comfy_save_parameters(g_pool, ui, parameters, &saved, &error));
+  ComfyWorkflow workflow(g_pool);
+  CHECK(parse_comfy_workflow(g_pool, saved.view(), &workflow, &error) && !workflow.api_format && workflow.prompts.count() == 1 && str(workflow.prompts[0]) == "a dog");
+  const Value saved_json = parse_json(g_pool, saved.view());
+  const Value& sampler = saved_json.get("nodes").at(0);
+  CHECK(sampler.get("widgets_values").at(0).as_int() == 42 && sampler.get("widgets_values").at(1).as_text() == "randomize" &&
+        sampler.get("widgets_values").at(2).as_int() == 20 && sampler.get("widgets_values").at(3).as_number() == 7.5);
+  CHECK(saved_json.get("nodes").at(1).get("widgets_values").at(0).as_text() == "a dog" && saved_json.get("nodes").at(2).get("widgets_values").at(0).as_text() == "a note");
+  CHECK(saved_json.get("links").is_array());
+  CHECK(saved_json.get("definitions").get("subgraphs").at(0).get("nodes").at(0).get("widgets_values").at(0).as_int() == 768);
+  // A value that does not fit its place is refused, with the parameter's name.
+  CHECK(parameters[1].value.assign("many") && !comfy_save_parameters(g_pool, ui, parameters, &saved, &error) && error.view().contains("steps") && error.view().contains("whole number"));
+  CHECK(parameters[1].value.assign("20") && parameters[2].value.assign("1.2.3") && !comfy_save_parameters(g_pool, ui, parameters, &saved, &error) && error.view().contains("number"));
+
+  // An API prompt, on its own and wrapped in {"prompt": ...}: inputs with names, link lists left out, true/false kept as such.
+  const char* api =
+      R"({"3":{"class_type":"KSampler","inputs":{"seed":5,"cfg":7.5,"positive":["4",0],"enabled":true,"prompt":"a dog"}},)"
+      R"("4":{"class_type":"CLIPTextEncode","inputs":{"text":"a cat"}}})";
+  CHECK(comfy_list_parameters(g_pool, api, &parameters, &error) && parameters.count() == 5);
+  CHECK(str(parameters[0].node) == "KSampler #3" && str(parameters[0].name) == "seed" && str(parameters[0].path) == "/3/inputs/seed");
+  CHECK(str(parameters[2].name) == "enabled" && str(parameters[2].value) == "true" && parameters[2].kind == ComfyParameter::Kind::Bool &&
+        str(parameters[3].name) == "prompt" && str(parameters[4].name) == "text" && str(parameters[4].path) == "/4/inputs/text");
+  CHECK(parameters[0].value.assign("99") && parameters[1].value.assign("6.25") && parameters[2].value.assign("false") && parameters[3].value.assign("a fox") &&
+        parameters[4].value.assign("a hound"));
+  CHECK(comfy_save_parameters(g_pool, api, parameters, &saved, &error));
+  const Value changed = parse_json(g_pool, saved.view());
+  CHECK(changed.get("3").get("inputs").get("seed").as_int() == 99 && changed.get("3").get("inputs").get("cfg").as_number() == 6.25 &&
+        !changed.get("3").get("inputs").get("enabled").as_bool(true) && changed.get("3").get("inputs").get("prompt").as_text() == "a fox" &&
+        changed.get("4").get("inputs").get("text").as_text() == "a hound" && changed.get("3").get("inputs").get("positive").at(0).as_text() == "4");
+  CHECK(parameters[2].value.assign("yes") && !comfy_save_parameters(g_pool, api, parameters, &saved, &error) && error.view().contains("true or false"));
+  CHECK(parameters[2].value.assign("false"));
+  std::string wrapped = std::string("{\"prompt\":") + api + "}";
+  CHECK(comfy_list_parameters(g_pool, view(wrapped), &parameters, &error) && parameters.count() == 5 && str(parameters[0].path) == "/prompt/3/inputs/seed");
+  CHECK(parameters[0].value.assign("7") && comfy_save_parameters(g_pool, view(wrapped), parameters, &saved, &error));
+  const Value kept = parse_json(g_pool, saved.view());
+  CHECK(kept.get("prompt").get("3").get("inputs").get("seed").as_int() == 7 && kept.get("prompt").get("4").get("inputs").get("text").as_text() == "a cat");
+  // What is not a workflow has no parameters.
+  CHECK(!comfy_list_parameters(g_pool, "not json", &parameters, &error) && !error.empty());
+  CHECK(!comfy_list_parameters(g_pool, R"({"a":1})", &parameters, &error) && !comfy_list_parameters(g_pool, "[]", &parameters, &error));
+}
+
 int main() {
   test_names();
   test_parse();
   test_convert();
   test_tools();
   test_service();
+  test_parameters();
   test_damaged();
   printf("%s: %d checks, %d failed\n", g_failed ? "FAILED" : "PASSED", g_checks, g_failed);
   return g_failed ? 1 : 0;

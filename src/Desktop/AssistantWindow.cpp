@@ -71,9 +71,9 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
       input_label_(allocator), attached_(allocator), chat_list_(allocator), chat_menu_(allocator), new_(allocator), delete_chat_(allocator), model_(allocator), chat_(allocator), question_text_(allocator), allow_(allocator), refuse_(allocator),
       input_(allocator, *this), attach_(allocator), remove_(allocator), send_(allocator), stop_(allocator), search_label_(allocator), details_(allocator), download_status_(allocator), search_(allocator), model_list_(allocator), model_menu_(allocator),
       use_(allocator), download_(allocator), import_(allocator), delete_(allocator), cancel_(allocator), progress_(allocator), comfy_search_label_(allocator), comfy_status_(allocator), comfy_search_(allocator), comfy_list_(allocator), comfy_menu_(allocator),
-      comfy_details_(allocator), comfy_result_(allocator), comfy_run_(allocator), comfy_download_(allocator), comfy_stop_(allocator), comfy_refresh_(allocator), comfy_progress_(allocator), instructions_label_(allocator), context_label_(allocator), memory_label_(allocator),
+      comfy_details_(allocator), comfy_result_(allocator), comfy_run_(allocator), comfy_edit_(allocator), comfy_download_(allocator), comfy_stop_(allocator), comfy_refresh_(allocator), comfy_progress_(allocator), instructions_label_(allocator), context_label_(allocator), memory_label_(allocator),
       device_(allocator), tools_label_(allocator), instructions_(allocator), apply_(allocator), context_(allocator), memory_(allocator), think_(allocator), processor_(allocator), tool_files_(allocator),
-      tool_applications_(allocator), tool_web_(allocator), tool_comfyui_(allocator), privacy_(allocator), ask_(allocator), tool_question_(allocator), asked_name_(allocator), shown_(allocator), chat_numbers_(allocator), rows_(allocator), attachments_(allocator), model_names_(allocator),
+      tool_applications_(allocator), tool_web_(allocator), tool_comfyui_(allocator), privacy_(allocator), ask_(allocator), tool_question_(allocator), comfy_editor_(allocator), asked_name_(allocator), comfy_edit_name_(allocator), shown_(allocator), chat_numbers_(allocator), rows_(allocator), attachments_(allocator), model_names_(allocator),
       here_(allocator), stopped_(allocator), comfy_rows_(allocator), comfy_shown_(allocator), worker_(allocator) {
   set_title("Assistant");
   set_bounds({90, 40, 820, 580});
@@ -110,6 +110,7 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
   }
   if (Menu* comfy = menu_.add_menu("ComfyUI")) {
     comfy_run_item_ = comfy->add_item("Run Workflow", {&AssistantWindow::on_comfy_run, this}, "Ctrl+R");
+    comfy_edit_item_ = comfy->add_item("Edit Workflow...", {&AssistantWindow::on_comfy_edit, this}, "Ctrl+E");
     comfy_download_item_ = comfy->add_item("Download Template", {&AssistantWindow::on_comfy_download, this});
     comfy_stop_item_ = comfy->add_item("Stop", {&AssistantWindow::on_comfy_stop, this});
     comfy->add_separator();
@@ -191,6 +192,7 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
   comfy_list_.on_selection_changed({&AssistantWindow::on_comfy_row, this});
   comfy_list_.on_item_activated({&AssistantWindow::on_comfy_row_activated, this});
   comfy_menu_run_item_ = comfy_menu_.add_item("Run", {&AssistantWindow::on_comfy_run, this});
+  comfy_menu_edit_item_ = comfy_menu_.add_item("Edit...", {&AssistantWindow::on_comfy_edit, this});
   comfy_menu_download_item_ = comfy_menu_.add_item("Download", {&AssistantWindow::on_comfy_download, this});
   comfy_menu_stop_item_ = comfy_menu_.add_item("Stop", {&AssistantWindow::on_comfy_stop, this});
   comfy_menu_.add_separator();
@@ -198,6 +200,8 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
   comfy_list_.set_context_menu(&comfy_menu_);
   comfy_run_.set_text("Run");
   comfy_run_.on_click({&AssistantWindow::on_comfy_run, this});
+  comfy_edit_.set_text("Edit...");
+  comfy_edit_.on_click({&AssistantWindow::on_comfy_edit, this});
   comfy_download_.set_text("Download");
   comfy_download_.on_click({&AssistantWindow::on_comfy_download, this});
   comfy_stop_.set_text("Stop");
@@ -208,7 +212,7 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
   comfy_details_.set_lines(3);
   comfy_result_.set_max_length(65536);
   comfy_result_.set_read_only(true);
-  Control* const comfy[] = {&comfy_search_label_, &comfy_search_, &comfy_list_, &comfy_details_, &comfy_result_, &comfy_refresh_, &comfy_run_, &comfy_download_, &comfy_stop_, &comfy_progress_, &comfy_status_};
+  Control* const comfy[] = {&comfy_search_label_, &comfy_search_, &comfy_list_, &comfy_details_, &comfy_result_, &comfy_refresh_, &comfy_run_, &comfy_edit_, &comfy_download_, &comfy_stop_, &comfy_progress_, &comfy_status_};
   for (Control* c : comfy) comfy_page_.add(c);      // (in reading order, which is the order Tab takes)
 
   // Settings
@@ -279,6 +283,7 @@ void AssistantWindow::set_host(const ai::AssistantHost& host) {
   }
   ai::ComfyUIHost comfy;
   comfy.files = host.tools.files ? host.tools.files : host.files;
+  files_ = comfy.files;
   comfy.network = host.tools.network;
   comfy.server = host.tools.comfyui_server;
   comfy.folder = host.tools.comfyui_folder;
@@ -540,6 +545,23 @@ bool AssistantWindow::run_selected_workflow() {
   return comfy_ && comfy_->run_workflow(path.view());
 }
 
+bool AssistantWindow::edit_selected_workflow() {
+  String path(allocator_), name(allocator_);
+  {
+    UiGuard lock(this);
+    const ComfyRow* row = selected_comfy_row();
+    if (!comfy_ || !comfy_edit_.enabled() || !row || row->kind != ComfyRow::Kind::Local || !row->usable || !files_ || !manager() || comfy_editor_.showing()) return false;
+    if (!path.assign(row->path) || !name.assign(row->name)) return false;
+    comfy_edit_name_ = util::move(name);
+  }
+  if (comfy_editor_.show(*manager(), *files_, path.view(), {&AssistantWindow::on_comfy_editor_closed, this})) return true;
+  UiGuard lock(this);
+  const StringView problem = comfy_editor_.problem();
+  if (!problem.empty()) (void)comfy_result_.set_text(problem);
+  update_controls();
+  return false;
+}
+
 bool AssistantWindow::start_download_template(StringView name) {
   String copy(allocator_);
   if (!comfy_ || !copy.assign(name)) return false;
@@ -797,13 +819,16 @@ void AssistantWindow::update_controls() {
   const ComfyRow* crow = selected_comfy_row();
   const bool have_comfy = comfy_ != nullptr, comfy_network = have_comfy && comfy_->has_network(), comfy_job = comfy_shown_.job != ai::ComfyUIJob::None;
   const bool can_comfy_run = have_comfy && comfy_network && crow && crow->kind == ComfyRow::Kind::Local && crow->usable && !comfy_job && !comfy_shown_.stopping;
+  const bool can_comfy_edit = have_comfy && crow && crow->kind == ComfyRow::Kind::Local && crow->usable && !comfy_editor_.showing() && files_ != nullptr;
   const bool can_comfy_download = have_comfy && comfy_network && crow && crow->kind == ComfyRow::Kind::Template && !comfy_job && !comfy_shown_.stopping;
   const bool can_comfy_stop = have_comfy && (comfy_shown_.job == ai::ComfyUIJob::Run || comfy_shown_.job == ai::ComfyUIJob::Download) && !comfy_shown_.stopping;
   both(comfy_run_, comfy_run_item_, can_comfy_run);
+  both(comfy_edit_, comfy_edit_item_, can_comfy_edit);
   both(comfy_download_, comfy_download_item_, can_comfy_download);
   both(comfy_stop_, comfy_stop_item_, can_comfy_stop);
   both(comfy_refresh_, comfy_refresh_item_, have_comfy);
-  item(comfy_menu_run_item_, can_comfy_run), item(comfy_menu_download_item_, can_comfy_download), item(comfy_menu_stop_item_, can_comfy_stop), item(comfy_menu_refresh_item_, have_comfy);
+  item(comfy_menu_run_item_, can_comfy_run), item(comfy_menu_edit_item_, can_comfy_edit), item(comfy_menu_download_item_, can_comfy_download), item(comfy_menu_stop_item_, can_comfy_stop),
+      item(comfy_menu_refresh_item_, have_comfy);
   String ctext(allocator_), cdetails(allocator_);
   if (!have_comfy) (void)ctext.assign("ComfyUI is not available.");
   else if (comfy_job) {
@@ -1229,6 +1254,20 @@ void AssistantWindow::on_comfy_row_activated(void* self, Control&) {
   else if (w.comfy_download_.enabled()) (void)w.download_selected_workflow();
 }
 void AssistantWindow::on_comfy_run(void* self, Control&) { (void)window_of(self).run_selected_workflow(); }
+void AssistantWindow::on_comfy_edit(void* self, Control&) { (void)window_of(self).edit_selected_workflow(); }
+void AssistantWindow::on_comfy_editor_closed(void* self, Control&) {
+  AssistantWindow& w = *static_cast<AssistantWindow*>(self);
+  if (!w.comfy_editor_.accepted()) return;
+  String message(w.allocator_);
+  {
+    UiGuard lock(&w);
+    (void)format_message(&message, "Saved the workflow \"%1\".", w.comfy_edit_name_);
+  }
+  (void)w.refresh_comfy();
+  UiGuard lock(&w);
+  (void)w.comfy_result_.set_text(message);
+  w.update_controls();
+}
 void AssistantWindow::on_comfy_download(void* self, Control&) { (void)window_of(self).download_selected_workflow(); }
 void AssistantWindow::on_comfy_stop(void* self, Control&) { window_of(self).stop_comfy(); }
 void AssistantWindow::on_comfy_refresh(void* self, Control&) { (void)window_of(self).refresh_comfy(); }
@@ -1265,6 +1304,10 @@ bool AssistantWindow::on_key(const KeyArgs& args) {
   }
   if (tabs_.selected_page() == kComfyUI && (args.modifiers & modifier::kControl) && args.usage == key::kA + ('r' - 'a')) {
     if (comfy_run_.enabled()) fire({&AssistantWindow::on_comfy_run, this});
+    return true;
+  }
+  if (tabs_.selected_page() == kComfyUI && (args.modifiers & modifier::kControl) && args.usage == key::kA + ('e' - 'a')) {
+    if (comfy_edit_.enabled()) fire({&AssistantWindow::on_comfy_edit, this});
     return true;
   }
   if (tabs_.selected_page() == kComfyUI && args.usage == key::kF1 + 4) {
@@ -1387,7 +1430,7 @@ void AssistantWindow::arrange_comfy(const Rect2D& all) {
   place(comfy_search_, rect(left + label, top, width - label, kRow));
   place(comfy_status_, rect(left, bottom - kLabel, width, kLabel));
   int32_t y = bottom - kLabel - kGap - kRow;
-  Button* const buttons[] = {&comfy_refresh_, &comfy_run_, &comfy_download_, &comfy_stop_};
+  Button* const buttons[] = {&comfy_refresh_, &comfy_run_, &comfy_edit_, &comfy_download_, &comfy_stop_};
   int32_t x = left;
   for (Button* b : buttons) {
     place(*b, rect(x, y, width_of(*b), kRow));

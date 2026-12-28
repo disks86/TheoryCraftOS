@@ -83,6 +83,15 @@ void put(filesystem::RamFileSystem& fs, const char* path, const std::string& byt
         f->write(0, ConstByteView(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()), &done) == filesystem::Status::Ok && done == bytes.size());
 }
 
+std::string read_file(filesystem::IFileSystem& fs, const char* path) {
+  UniquePointer<filesystem::IFile> file;
+  if (fs.open_file(path, filesystem::OpenMode::Read, &file) != filesystem::Status::Ok) return "<missing>";
+  std::string text(file->size(), '\0');
+  uint64_t got = 0;
+  if (!text.empty()) file->read(0, ArrayView<uint8_t>(reinterpret_cast<uint8_t*>(text.data()), text.size()), &got);
+  return text.substr(0, got);
+}
+
 std::string last_message(ai::Assistant& a) {
   std::string out;
   a.with_messages([&](ai::ConversationView all) {
@@ -423,7 +432,22 @@ static void ui_guide_assistant() {
     const int32_t good_row = row_named("good"), bad_row = row_named("bad"), template_row = row_named("image_demo");
     CHECK(good_row >= 0 && bad_row >= 0 && template_row >= 0);
     m.comfy_list().select_item(good_row);
-    CHECK(m.comfy_run_button().enabled() && !m.comfy_download_button().enabled() && m.comfy_details().text().contains("ComfyUI workflow"));
+    CHECK(m.comfy_run_button().enabled() && m.comfy_edit_button().enabled() && !m.comfy_download_button().enabled() && m.comfy_details().text().contains("ComfyUI workflow"));
+    // Edit opens the workflow's values; Save writes the file, and Cancel leaves it as it was.
+    click_center(w, m.comfy_edit_button());
+    CHECK(m.comfy_editor().showing() && m.comfy_editor().parameter_list().item_count() == 2 && m.comfy_editor().value_editor().text().equals("in.png"));
+    m.comfy_editor().parameter_list().select_item(1);
+    CHECK(m.comfy_editor().value_editor().text().equals("x"));
+    CHECK(m.comfy_editor().value_editor().set_text("out"));
+    click_center(w, m.comfy_editor().save_button());
+    CHECK(!m.comfy_editor().showing() && m.comfy_editor().accepted() && m.comfy_result().text().contains("Saved the workflow \"good\"") &&
+          at::read_file(fs, "/Desktop/Documents/ComfyUI/good.json").find("\"out\"") != std::string::npos);
+    m.comfy_list().select_item(good_row);
+    w.set_focus(&m.comfy_list());
+    press(w, key::kA + ('e' - 'a'), modifier::kLeftControl);
+    CHECK(m.comfy_editor().showing() && m.comfy_editor().value_editor().text().equals("in.png"));
+    click_center(w, m.comfy_editor().cancel_button());
+    CHECK(!m.comfy_editor().showing() && !m.comfy_editor().accepted() && at::read_file(fs, "/Desktop/Documents/ComfyUI/good.json").find("\"out\"") != std::string::npos);
     w.set_focus(&m.comfy_list());
     press(w, key::kA + ('r' - 'a'), modifier::kLeftControl);
     CHECK(m.comfy_result().text().contains("ComfyUI ran the workflow") && m.comfy_result().text().contains("/Desktop/Pictures/out.png") &&

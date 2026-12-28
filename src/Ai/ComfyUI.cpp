@@ -18,6 +18,7 @@
 
 #include "Ai/ComfyUI.hpp"
 #include "FileSystem/Path.hpp"
+#include "Script/Number.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/Move.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -1706,6 +1707,327 @@ bool comfy_workflow_summary(const ComfyWorkflow& w, StringView path, String* out
   } else {
     (void)out->append("\nModels needed: none named by the workflow.");
   }
+  return true;
+}
+
+// --- Editing values ---------------------------------------------------------
+
+namespace {
+
+bool pointer_append_key(String* path, StringView key) {
+  if (!path->push_back('/')) return false;
+  for (const char c : key) {
+    if (c == '~') {
+      if (!path->append("~0")) return false;
+    } else if (c == '/') {
+      if (!path->append("~1")) return false;
+    } else if (!path->push_back(c)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool pointer_append_index(String* path, uint64_t index) { return path->push_back('/') && path->append_uint(index); }
+
+struct PointerStep {
+  explicit PointerStep(allocators::IAllocator& a) : key(a) {}
+  String key;
+};
+
+bool parse_pointer(allocators::IAllocator& a, StringView pointer, List<PointerStep>* out) {
+  out->clear();
+  if (pointer.empty()) return true;
+  if (pointer[0] != '/') return false;
+  uint64_t at = 1;
+  while (true) {
+    uint64_t end = at;
+    while (end < pointer.size() && pointer[end] != '/') ++end;
+    PointerStep step(a);
+    for (uint64_t i = at; i < end; ++i) {
+      char c = pointer[i];
+      if (c == '~' && i + 1 < end && (pointer[i + 1] == '0' || pointer[i + 1] == '1')) {
+        c = pointer[i + 1] == '0' ? '~' : '/';
+        ++i;
+      }
+      if (!step.key.push_back(c)) return false;
+    }
+    if (!out->push_back(util::move(step))) return false;
+    if (end >= pointer.size()) break;
+    at = end + 1;
+  }
+  return true;
+}
+
+const Value* value_at_pointer(const Value& value, const List<PointerStep>& steps, uint64_t depth) {
+  if (depth >= steps.count()) return &value;
+  const StringView key = steps[depth].key.view();
+  if (value.is_object()) {
+    const Value& child = value.get(key);
+    return child.defined() ? value_at_pointer(child, steps, depth + 1) : nullptr;
+  }
+  if (value.is_array()) {
+    uint64_t index = 0;
+    if (!key.parse_uint(&index) || index >= value.size()) return nullptr;
+    return value_at_pointer(value.at(index), steps, depth + 1);
+  }
+  return nullptr;
+}
+
+bool replace_at_pointer(allocators::IAllocator& a, const Value& source, const List<PointerStep>& steps, uint64_t depth, const Value& replacement, Value* out) {
+  if (depth >= steps.count()) {
+    *out = replacement;
+    return true;
+  }
+  const StringView key = steps[depth].key.view();
+  if (source.is_object()) {
+    Value object = Value::object(a);
+    if (!object.defined()) return false;
+    for (uint64_t i = 0; i < source.size(); ++i) {
+      const StringView name = source.key_at(i);
+      Value child;
+      if (name == key) {
+        if (!replace_at_pointer(a, source.at(i), steps, depth + 1, replacement, &child)) return false;
+      } else {
+        child = source.at(i).copy(a);
+        if (!child.defined() && source.at(i).defined()) return false;
+      }
+      if (!object.set(name, child)) return false;
+    }
+    *out = object;
+    return true;
+  }
+  if (source.is_array()) {
+    uint64_t index = 0;
+    if (!key.parse_uint(&index) || index >= source.size()) return false;
+    Value array = Value::array(a);
+    if (!array.defined()) return false;
+    for (uint64_t i = 0; i < source.size(); ++i) {
+      Value child;
+      if (i == index) {
+        if (!replace_at_pointer(a, source.at(i), steps, depth + 1, replacement, &child)) return false;
+      } else {
+        child = source.at(i).copy(a);
+        if (!child.defined() && source.at(i).defined()) return false;
+      }
+      if (!array.push(child)) return false;
+    }
+    *out = array;
+    return true;
+  }
+  return false;
+}
+
+bool parameter_kind_and_text(const Value& value, ComfyParameter::Kind* kind, String* text) {
+  switch (value.kind()) {
+    case Value::Kind::Int:
+      *kind = ComfyParameter::Kind::Integer;
+      text->clear();
+      return text->append_int(value.as_int());
+    case Value::Kind::Float:
+      *kind = ComfyParameter::Kind::Number;
+      text->clear();
+      script::number_to_string(value.as_number(), text);
+      return true;
+    case Value::Kind::Bool: *kind = ComfyParameter::Kind::Bool; return text->assign(value.as_bool() ? StringView("true") : StringView("false"));
+    case Value::Kind::Text: *kind = ComfyParameter::Kind::Text; return text->assign(value.as_text());
+    default: return false;
+  }
+}
+
+bool make_ui_node_label(allocators::IAllocator& a, const Value& node, String* out) {
+  const StringView type = node.get("type").as_text();
+  const StringView title = node.get("title").as_text();
+  String id(a);
+  if (!id_text(node.get("id"), &id)) id.clear();
+  out->clear();
+  if (!out->assign(!title.empty() ? title : type)) return false;
+  if (!title.empty() && !type.empty() && !(out->append(" (") && out->append(type) && out->push_back(')'))) return false;
+  if (!id.empty() && !(out->append(" #") && out->append(id.view()))) return false;
+  return true;
+}
+
+bool prefix_context(String* label, StringView context) {
+  if (context.empty()) return true;
+  String full(label->allocator());
+  if (!full.assign(context) || !full.append(" / ") || !full.append(label->view())) return false;
+  return label->assign(full.view());
+}
+
+void widget_names(allocators::IAllocator& a, const Value& node, List<String>* names) {
+  const Value& inputs = node.get("inputs");
+  for (uint64_t i = 0; inputs.is_array() && i < inputs.size(); ++i) {
+    const Value& entry = inputs.at(i);
+    if (!entry.is_object()) continue;
+    const Value& widget = entry.get("widget");
+    if (!(widget.is_object() || widget.as_bool())) continue;
+    StringView name = widget.is_object() ? widget.get("name").as_text() : StringView();
+    if (name.empty()) name = entry.get("name").as_text();
+    if (name.empty()) continue;
+    String copy(a);
+    if (copy.assign(name)) (void)names->push_back(util::move(copy));
+  }
+}
+
+bool add_ui_nodes(allocators::IAllocator& a, const Value& nodes, const String& base, StringView context, List<ComfyParameter>* out) {
+  if (!nodes.is_array()) return true;
+  for (uint64_t ni = 0; ni < nodes.size(); ++ni) {
+    const Value& node = nodes.at(ni);
+    if (!node.is_object()) continue;
+    const StringView type = node.get("type").as_text();
+    if (type == "Note" || type == "MarkdownNote") continue;
+    String label(a);
+    if (!make_ui_node_label(a, node, &label) || !prefix_context(&label, context)) return false;
+    String node_path(a);
+    if (!node_path.assign(base.view()) || !pointer_append_key(&node_path, "nodes") || !pointer_append_index(&node_path, ni)) return false;
+    const Value& widgets = node.get("widgets_values");
+    const Value& named = node.get("widgets_values_named");
+    const bool named_only = !widgets.is_array() && !widgets.is_object();
+    const Value& values = named_only ? named : widgets;
+    if (!values.is_array() && !values.is_object()) continue;
+    String values_path(a);
+    if (!values_path.assign(node_path.view()) || !pointer_append_key(&values_path, named_only ? StringView("widgets_values_named") : StringView("widgets_values"))) return false;
+    if (values.is_object()) {
+      for (uint64_t wi = 0; wi < values.size(); ++wi) {
+        const StringView name = values.key_at(wi);
+        ComfyParameter p(a);
+        if (!parameter_kind_and_text(values.at(wi), &p.kind, &p.value)) continue;
+        if (!(p.node.assign(label.view()) && p.name.assign(name))) return false;
+        if (!p.path.assign(values_path.view()) || !pointer_append_key(&p.path, name)) return false;
+        if (!out->push_back(util::move(p))) return false;
+      }
+      continue;
+    }
+    List<String> names(a);
+    widget_names(a, node, &names);
+    uint64_t name_index = 0;
+    bool last_number = false;
+    for (uint64_t wi = 0; wi < values.size(); ++wi) {
+      const Value& v = values.at(wi);
+      if (last_number && v.is_text() && is_control_keyword(v.as_text())) {
+        last_number = false;
+        continue;
+      }
+      last_number = v.is_number();
+      if (!(v.is_text() || v.is_number() || v.is_bool())) {
+        if (name_index < names.count()) ++name_index;
+        continue;
+      }
+      ComfyParameter p(a);
+      if (!parameter_kind_and_text(v, &p.kind, &p.value)) continue;
+      if (!p.node.assign(label.view())) return false;
+      if (name_index < names.count()) {
+        if (!p.name.assign(names[name_index].view())) return false;
+      } else {
+        String fallback(a);
+        if (!(fallback.append("value ") && fallback.append_uint(wi + 1)) || !p.name.assign(fallback.view())) return false;
+      }
+      if (!p.path.assign(values_path.view()) || !pointer_append_index(&p.path, wi)) return false;
+      if (!out->push_back(util::move(p))) return false;
+      if (name_index < names.count()) ++name_index;
+    }
+  }
+  return true;
+}
+
+bool add_api_nodes(allocators::IAllocator& a, const Value& prompt, const String& base, List<ComfyParameter>* out) {
+  if (!prompt.is_object()) return true;
+  for (uint64_t ni = 0; ni < prompt.size(); ++ni) {
+    const StringView node_key = prompt.key_at(ni);
+    const Value& node = prompt.at(ni);
+    if (!node.is_object()) continue;
+    const StringView type = node.get("class_type").as_text();
+    if (type.empty()) continue;
+    const Value& inputs = node.get("inputs");
+    if (!inputs.is_object()) continue;
+    String label(a), node_path(a);
+    if (!(label.assign(type) && label.append(" #") && label.append(node_key))) return false;
+    if (!node_path.assign(base.view()) || !pointer_append_key(&node_path, node_key) || !pointer_append_key(&node_path, "inputs")) return false;
+    for (uint64_t ii = 0; ii < inputs.size(); ++ii) {
+      const StringView name = inputs.key_at(ii);
+      ComfyParameter p(a);
+      if (!parameter_kind_and_text(inputs.at(ii), &p.kind, &p.value)) continue;
+      if (!(p.node.assign(label.view()) && p.name.assign(name))) return false;
+      if (!p.path.assign(node_path.view()) || !pointer_append_key(&p.path, name)) return false;
+      if (!out->push_back(util::move(p))) return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool comfy_list_parameters(allocators::IAllocator& allocator, StringView text, List<ComfyParameter>* out, String* error) {
+  out->clear();
+  const Value root = parse_json(allocator, text);
+  if (!root.is_object()) return say(error, "This is not a ComfyUI workflow (it is not a JSON object)."), false;
+  if (root.get("nodes").is_array()) {
+    String base(allocator);
+    if (!add_ui_nodes(allocator, root.get("nodes"), base, StringView(), out)) return say(error, "There is not enough memory to read the workflow."), false;
+    const Value& defs = root.get("definitions").get("subgraphs");
+    for (uint64_t si = 0; defs.is_array() && si < defs.size(); ++si) {
+      const Value& graph = defs.at(si);
+      if (!graph.is_object() || !graph.get("nodes").is_array()) continue;
+      String sub_base(allocator), context(allocator);
+      if (!sub_base.assign("/definitions/subgraphs") || !pointer_append_index(&sub_base, si)) return say(error, "There is not enough memory to read the workflow."), false;
+      StringView name = graph.get("name").as_text();
+      if (name.empty()) name = graph.get("id").as_text();
+      if (!name.empty()) {
+        if (!context.assign(name)) return say(error, "There is not enough memory to read the workflow."), false;
+      } else if (!(context.assign("Subgraph ") && context.append_uint(si + 1))) {
+        return say(error, "There is not enough memory to read the workflow."), false;
+      }
+      if (!add_ui_nodes(allocator, graph.get("nodes"), sub_base, context.view(), out)) return say(error, "There is not enough memory to read the workflow."), false;
+    }
+    return true;
+  }
+  bool wrapped = false;
+  const Value* prompt = &root;
+  if (!is_api_prompt(root) && is_api_prompt(root.get("prompt"))) {
+    prompt = &root.get("prompt");
+    wrapped = true;
+  }
+  if (!is_api_prompt(*prompt)) return say(error, "This is not a ComfyUI workflow: it has neither a list of UI nodes nor an API prompt."), false;
+  String base(allocator);
+  if (wrapped && !base.assign("/prompt")) return say(error, "There is not enough memory to read the workflow."), false;
+  if (!add_api_nodes(allocator, *prompt, base, out)) return say(error, "There is not enough memory to read the workflow."), false;
+  return true;
+}
+
+bool comfy_save_parameters(allocators::IAllocator& allocator, StringView text, const List<ComfyParameter>& parameters, String* out, String* error) {
+  Value current = parse_json(allocator, text);
+  if (!current.is_object()) return say(error, "This is not a ComfyUI workflow (it is not a JSON object)."), false;
+  for (const ComfyParameter& p : parameters) {
+    Value replacement;
+    if (p.kind == ComfyParameter::Kind::Text) {
+      replacement = Value::text(allocator, p.value.view());
+      if (!replacement.defined()) return say(error, "There is not enough memory to save the workflow."), false;
+    } else {
+      replacement = parse_json(allocator, p.value.view().trimmed());
+      const bool ok = p.kind == ComfyParameter::Kind::Bool ? replacement.is_bool()
+                      : p.kind == ComfyParameter::Kind::Integer ? replacement.is_int()
+                                                                 : replacement.is_number();
+      if (!ok) {
+        error->clear();
+        if (!(error->append("The value of \"") && error->append(p.name.view()) &&
+              error->append(p.kind == ComfyParameter::Kind::Bool ? "\" must be true or false."
+                          : p.kind == ComfyParameter::Kind::Integer ? "\" must be a whole number."
+                                                                     : "\" must be a number.")))
+          return false;
+        return false;
+      }
+    }
+    List<PointerStep> steps(allocator);
+    if (!parse_pointer(allocator, p.path.view(), &steps)) return say(error, "The workflow's values are not where they were."), false;
+    const Value* old = value_at_pointer(current, steps, 0);
+    if (!old) return say(error, "The workflow does not have the value of \"", p.name.view(), "\" any more."), false;
+    if (old->equals(replacement)) continue;
+    Value next;
+    if (!replace_at_pointer(allocator, current, steps, 0, replacement, &next)) return say(error, "There is not enough memory to save the workflow."), false;
+    current = next;
+  }
+  out->clear();
+  if (!write_json(current, JsonStyle{2, false}, out)) return say(error, "There is not enough memory to save the workflow."), false;
   return true;
 }
 

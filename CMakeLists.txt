@@ -1097,6 +1097,7 @@ add_executable(BOOTX64
   src/Desktop/AssistantApplications.cpp
   src/Desktop/AssistantQuestion.cpp
   src/Desktop/AssistantWindow.cpp
+  src/Desktop/ComfyWorkflowEditor.cpp
   src/Desktop/BibleReader.cpp
   src/Desktop/ChatView.cpp
   src/Desktop/MapAreaDialog.cpp
