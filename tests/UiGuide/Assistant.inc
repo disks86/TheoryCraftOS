@@ -433,9 +433,24 @@ static void ui_guide_assistant() {
     CHECK(good_row >= 0 && bad_row >= 0 && template_row >= 0);
     m.comfy_list().select_item(good_row);
     CHECK(m.comfy_run_button().enabled() && m.comfy_edit_button().enabled() && !m.comfy_download_button().enabled() && m.comfy_details().text().contains("ComfyUI workflow"));
-    // Edit opens the workflow's values; Save writes the file, and Cancel leaves it as it was.
+    // Edit opens the workflow's diagram and values; choosing a node shows its values, Save writes the file, and Cancel leaves it as it was.
     click_center(w, m.comfy_edit_button());
     CHECK(m.comfy_editor().showing() && m.comfy_editor().parameter_list().item_count() == 2 && m.comfy_editor().value_editor().text().equals("in.png"));
+    CHECK(m.comfy_editor().diagram().node_count() == 2 && m.comfy_editor().diagram().selected_node() == -1 && m.comfy_editor().values_title().equals("All values") &&
+          m.comfy_editor().diagram().diagram()->links.count() == 1 && !m.comfy_editor().all_values_button().enabled());
+    // A click on a node in the diagram shows only that node's values; All Values brings every value back.
+    {
+      const desktop::ComfyWorkflowDiagram& d = m.comfy_editor().diagram();
+      const Point o = d.window_origin();
+      const Rect2D r = d.node_rect(1);
+      click(w, o.x + static_cast<int32_t>(r.x) + static_cast<int32_t>(r.width) / 2, o.y + static_cast<int32_t>(r.y) + static_cast<int32_t>(r.height) / 2);
+      CHECK(d.selected_node() == 1 && m.comfy_editor().parameter_list().item_count() == 1 && m.comfy_editor().value_editor().text().equals("x") && m.comfy_editor().values_title().contains("SaveImage"));
+      click_center(w, m.comfy_editor().all_values_button());
+      CHECK(d.selected_node() == -1 && m.comfy_editor().parameter_list().item_count() == 2 && m.comfy_editor().parameter_list().selected_item() == 1 &&
+            m.comfy_editor().value_editor().text().equals("x"));
+      m.comfy_editor().parameter_list().select_item(0);
+      CHECK(m.comfy_editor().value_editor().text().equals("in.png"));
+    }
     m.comfy_editor().parameter_list().select_item(1);
     CHECK(m.comfy_editor().value_editor().text().equals("x"));
     CHECK(m.comfy_editor().value_editor().set_text("out"));

@@ -107,6 +107,48 @@ struct ComfyParameter {
 // form its place had.
 [[nodiscard]] bool comfy_save_parameters(allocators::IAllocator& allocator, StringView text, const List<ComfyParameter>& parameters, String* out, String* error);
 
+// A box of the workflow diagram: a node, with its title, its input and value rows and its colors.
+// One value line of a node box (a widget of a UI node or a scalar input of an API node).
+struct ComfyDiagramRow {
+  explicit ComfyDiagramRow(allocators::IAllocator& a) : name(a), value(a) {}
+  String name;
+  String value;
+};
+struct ComfyDiagramNode {
+  explicit ComfyDiagramNode(allocators::IAllocator& a) : id(a), type(a), title(a), label(a) {}
+  String id;          // the node id as the file writes it
+  String type;        // class type ("KSampler", "LoadImage", ...)
+  String title;       // shown in the title bar: the node's title or its type
+  String label;       // the same name as ComfyParameter::node, to show that node's values
+  uint32_t row_first = 0, row_count = 0;      // its rows in ComfyDiagram::rows
+  int32_t x = 0, y = 0, w = 240, h = 80;      // in diagram coordinates
+  uint32_t color = 0xFF4A4A55;                // title bar color (0xAARRGGBB)
+  bool note = false;                          // a Note or MarkdownNote box
+};
+// A colored group around nodes (UI format: "groups").
+struct ComfyDiagramGroup {
+  explicit ComfyDiagramGroup(allocators::IAllocator& a) : title(a) {}
+  String title;
+  int32_t x = 0, y = 0, w = 0, h = 0;
+  uint32_t color = 0xFF3F789E;
+};
+// A wire from an output slot to an input slot, with its ends in diagram coordinates.
+struct ComfyDiagramLink {
+  int32_t x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+  uint32_t color = 0xFF8888AA;
+};
+// The workflow as a diagram to draw: positions and sizes (from a UI workflow, or laid out from an API prompt), groups, links and colors.
+struct ComfyDiagram {
+  explicit ComfyDiagram(allocators::IAllocator& a) : nodes(a), rows(a), groups(a), links(a) {}
+  List<ComfyDiagramNode> nodes;
+  List<ComfyDiagramRow> rows;
+  List<ComfyDiagramGroup> groups;
+  List<ComfyDiagramLink> links;
+  int32_t width = 0, height = 0;
+};
+// Reads a workflow as a diagram (UI format or API prompt, wrapped or not). Coordinates start at 0,0 and fit inside width x height.
+[[nodiscard]] bool comfy_workflow_diagram(allocators::IAllocator& allocator, StringView text, ComfyDiagram* out, String* error);
+
 // Converts a UI-format workflow into an API prompt using the server's /object_info. Subgraphs, reroutes, primitive nodes, Get/Set nodes, muted nodes and
 // bypassed nodes are handled. False (with a reason in *error) if a node type is unknown, an input is missing, or the workflow is damaged.
 [[nodiscard]] bool comfy_ui_to_api(allocators::IAllocator& allocator, const Value& workflow, const Value& object_info, Value* out, String* error);

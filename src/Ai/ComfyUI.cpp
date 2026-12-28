@@ -1821,16 +1821,20 @@ bool replace_at_pointer(allocators::IAllocator& a, const Value& source, const Li
 bool parameter_kind_and_text(const Value& value, ComfyParameter::Kind* kind, String* text) {
   switch (value.kind()) {
     case Value::Kind::Int:
-      *kind = ComfyParameter::Kind::Integer;
+      if (kind) *kind = ComfyParameter::Kind::Integer;
       text->clear();
       return text->append_int(value.as_int());
     case Value::Kind::Float:
-      *kind = ComfyParameter::Kind::Number;
+      if (kind) *kind = ComfyParameter::Kind::Number;
       text->clear();
       script::number_to_string(value.as_number(), text);
       return true;
-    case Value::Kind::Bool: *kind = ComfyParameter::Kind::Bool; return text->assign(value.as_bool() ? StringView("true") : StringView("false"));
-    case Value::Kind::Text: *kind = ComfyParameter::Kind::Text; return text->assign(value.as_text());
+    case Value::Kind::Bool:
+      if (kind) *kind = ComfyParameter::Kind::Bool;
+      return text->assign(value.as_bool() ? StringView("true") : StringView("false"));
+    case Value::Kind::Text:
+      if (kind) *kind = ComfyParameter::Kind::Text;
+      return text->assign(value.as_text());
     default: return false;
   }
 }
@@ -2028,6 +2032,355 @@ bool comfy_save_parameters(allocators::IAllocator& allocator, StringView text, c
   }
   out->clear();
   if (!write_json(current, JsonStyle{2, false}, out)) return say(error, "There is not enough memory to save the workflow."), false;
+  return true;
+}
+
+// --- The workflow as a diagram ----------------------------------------------
+
+namespace {
+
+constexpr uint32_t kDiagramBackground = 0xFF1E1E1E;
+constexpr int32_t kNodeHeader = 26, kRowHeight = 18, kSlotStart = 8;
+
+// Reads component `index` of an array or a JS-like object {"0": x, "1": y}.
+int32_t component(const Value& v, uint64_t index, int32_t fallback) {
+  if (v.is_array()) return index < v.size() && v.at(index).is_number() ? static_cast<int32_t>(v.at(index).as_number()) : fallback;
+  if (v.is_object()) {
+    char key[8];
+    key[0] = static_cast<char>('0' + index);
+    key[1] = 0;
+    const Value& n = v.get(StringView(key));
+    if (n.is_number()) return static_cast<int32_t>(n.as_number());
+  }
+  return fallback;
+}
+
+uint32_t parse_color(StringView text, uint32_t fallback) {
+  text = text.trimmed();
+  if (text.starts_with('#')) text = text.without_prefix(1);
+  if (text.size() != 6 && text.size() != 8) return fallback;
+  uint32_t value = 0;
+  for (const char c : text) {
+    const uint32_t digit = c >= '0' && c <= '9' ? static_cast<uint32_t>(c - '0')
+                           : c >= 'a' && c <= 'f' ? static_cast<uint32_t>(c - 'a' + 10)
+                           : c >= 'A' && c <= 'F' ? static_cast<uint32_t>(c - 'A' + 10)
+                                                  : 16;
+    if (digit > 15) return fallback;
+    value = value * 16 + digit;
+  }
+  return text.size() == 6 ? (value | 0xFF000000u) : value;
+}
+
+uint32_t node_color(StringView type) {
+  if (type.contains("Sampler") || type.contains("Scheduler") || type.contains("Guider") || type.contains("Noise")) return 0xFF6E4B8E;
+  if (type.contains("CLIP") || type.contains("Text") || type.contains("Prompt") || type.contains("Conditioning")) return 0xFF2F6E78;
+  if (type.contains("Latent") || type.contains("Empty") || type.contains("Mask")) return 0xFF7D4555;
+  if (type.equals_ignore_case("VAEDecode") || type.equals_ignore_case("VAEEncode") || type.contains("VAE")) return 0xFF8A3E3E;
+  if (type.contains("ControlNet") || type.contains("Lora") || type.contains("LoRA")) return 0xFF4C7452;
+  if (type.contains("Upscale") || type.contains("Resize") || type.contains("Crop") || type.contains("Image")) return 0xFF746A3C;
+  if (type.contains("Load") || type.contains("Save") || type.contains("Preview")) return 0xFF3E5B78;
+  if (type.contains("Model") || type.contains("Checkpoint") || type.contains("UNET") || type.contains("Unet")) return 0xFF40557A;
+  return 0xFF4A4A55;
+}
+
+uint32_t link_color(StringView type) {
+  if (type == "MODEL") return 0xFF9A7BC8;
+  if (type == "CLIP") return 0xFFD8C04A;
+  if (type == "VAE") return 0xFFD06060;
+  if (type == "LATENT") return 0xFFD080A8;
+  if (type == "IMAGE" || type == "MASK") return 0xFF6FA8DC;
+  if (type == "CONDITIONING") return 0xFFD89A50;
+  if (type == "CONTROL_NET") return 0xFF78B878;
+  return 0xFF9A9AAE;
+}
+
+bool add_node_rows(allocators::IAllocator& a, const Value& node, List<ComfyDiagramRow>* rows) {
+  const Value& widgets = node.get("widgets_values");
+  const Value& named = node.get("widgets_values_named");
+  const Value& values = (widgets.is_array() || widgets.is_object()) ? widgets : named;
+  if (values.is_object()) {
+    for (uint64_t i = 0; i < values.size(); ++i) {
+      ComfyDiagramRow row(a);
+      if (!parameter_kind_and_text(values.at(i), nullptr, &row.value)) continue;
+      if (!row.name.assign(values.key_at(i))) return false;
+      if (!rows->push_back(util::move(row))) return false;
+    }
+    return true;
+  }
+  if (!values.is_array()) return true;
+  List<String> names(a);
+  widget_names(a, node, &names);
+  uint64_t name_index = 0;
+  bool last_number = false;
+  for (uint64_t i = 0; i < values.size(); ++i) {
+    const Value& v = values.at(i);
+    if (last_number && v.is_text() && is_control_keyword(v.as_text())) {
+      last_number = false;
+      continue;
+    }
+    last_number = v.is_number();
+    if (!(v.is_text() || v.is_number() || v.is_bool())) {
+      if (name_index < names.count()) ++name_index;
+      continue;
+    }
+    ComfyDiagramRow row(a);
+    if (!parameter_kind_and_text(v, nullptr, &row.value)) continue;
+    if (name_index < names.count()) {
+      if (!row.name.assign(names[name_index].view())) return false;
+      ++name_index;
+    }
+    if (!rows->push_back(util::move(row))) return false;
+  }
+  return true;
+}
+
+// Height of a node from its rows and slots (the title bar, one line per row, and a little padding).
+int32_t node_height(uint32_t rows, uint32_t slots) {
+  const uint32_t lines = rows > slots ? rows : slots;
+  const int32_t h = kNodeHeader + static_cast<int32_t>(lines) * kRowHeight + 10;
+  return h < 56 ? 56 : h;
+}
+
+int32_t slot_y(const ComfyDiagramNode& node, uint64_t slot) {
+  const int32_t y = node.y + kNodeHeader + kSlotStart + static_cast<int32_t>(slot) * kRowHeight + kRowHeight / 2;
+  const int32_t top = node.y + kNodeHeader, bottom = node.y + node.h - 4;
+  return y < top ? top : y > bottom ? bottom : y;
+}
+
+int32_t find_node_by_id(const List<ComfyDiagramNode>& nodes, StringView id) {
+  for (uint64_t i = 0; i < nodes.count(); ++i)
+    if (nodes[i].id.view() == id) return static_cast<int32_t>(i);
+  return -1;
+}
+
+void normalize_diagram(ComfyDiagram* out) {
+  if (out->nodes.count() == 0 && out->groups.count() == 0) {
+    out->width = 200, out->height = 120;
+    return;
+  }
+  int32_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+  bool any = false;
+  const auto take = [&](int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (!any) {
+      min_x = x, min_y = y, max_x = x + w, max_y = y + h, any = true;
+      return;
+    }
+    if (x < min_x) min_x = x;
+    if (y < min_y) min_y = y;
+    if (x + w > max_x) max_x = x + w;
+    if (y + h > max_y) max_y = y + h;
+  };
+  for (const ComfyDiagramGroup& g : out->groups) take(g.x, g.y, g.w, g.h);
+  for (const ComfyDiagramNode& n : out->nodes) take(n.x, n.y, n.w, n.h);
+  const int32_t dx = 24 - min_x, dy = 24 - min_y;
+  if (dx != 0 || dy != 0) {
+    for (ComfyDiagramNode& n : out->nodes) n.x += dx, n.y += dy;
+    for (ComfyDiagramGroup& g : out->groups) g.x += dx, g.y += dy;
+    for (ComfyDiagramLink& l : out->links) l.x1 += dx, l.y1 += dy, l.x2 += dx, l.y2 += dy;
+  }
+  out->width = max_x + dx + 40;
+  out->height = max_y + dy + 40;
+}
+
+bool diagram_ui(allocators::IAllocator& a, const Value& root, ComfyDiagram* out, String* error) {
+  const Value& nodes = root.get("nodes");
+  if (!nodes.is_array()) return say(error, "This is not a ComfyUI workflow."), false;
+  const Value& groups = root.get("groups");
+  for (uint64_t gi = 0; groups.is_array() && gi < groups.size(); ++gi) {
+    const Value& g = groups.at(gi);
+    if (!g.is_object()) continue;
+    const Value& bounding = g.get("bounding");
+    if (!bounding.is_array() && !bounding.is_object()) continue;
+    ComfyDiagramGroup group(a);
+    if (!group.title.assign(g.get("title").as_text())) return say(error, "There is not enough memory."), false;
+    group.x = component(bounding, 0, 0), group.y = component(bounding, 1, 0);
+    group.w = component(bounding, 2, 240), group.h = component(bounding, 3, 160);
+    if (group.w < 40) group.w = 40;
+    if (group.h < 30) group.h = 30;
+    group.color = parse_color(g.get("color").as_text(), group.color);
+    if (!out->groups.push_back(util::move(group))) return say(error, "There is not enough memory."), false;
+  }
+  for (uint64_t ni = 0; ni < nodes.size(); ++ni) {
+    const Value& n = nodes.at(ni);
+    if (!n.is_object()) continue;
+    const StringView type = n.get("type").as_text();
+    ComfyDiagramNode node(a);
+    if (!id_text(n.get("id"), &node.id)) return say(error, "There is not enough memory."), false;
+    if (!node.type.assign(type) || !node.title.assign(n.get("title").as_text().empty() ? type : n.get("title").as_text()))
+      return say(error, "There is not enough memory."), false;
+    node.note = type == "Note" || type == "MarkdownNote";
+    node.color = node.note ? 0xFF4A4430 : node_color(type);
+    if (!make_ui_node_label(a, n, &node.label)) return say(error, "There is not enough memory."), false;
+    node.row_first = static_cast<uint32_t>(out->rows.count());
+    if (node.note) {
+      node.title.assign("Note");
+      const Value& widgets = n.get("widgets_values");
+      const Value& text = widgets.is_array() && widgets.size() > 0 ? widgets.at(0) : widgets;
+      if (text.is_text()) {
+        ComfyDiagramRow row(a);
+        if (!row.value.assign(text.as_text()) || !out->rows.push_back(util::move(row))) return say(error, "There is not enough memory."), false;
+      }
+    } else if (!add_node_rows(a, n, &out->rows)) {
+      return say(error, "There is not enough memory."), false;
+    }
+    node.row_count = static_cast<uint32_t>(out->rows.count()) - node.row_first;
+    const Value& pos = n.get("pos");
+    const Value& size = n.get("size");
+    const bool has_pos = pos.is_array() || (pos.is_object() && pos.get(StringView("0")).defined());
+    node.x = has_pos ? component(pos, 0, 0) : static_cast<int32_t>(ni % 5) * 300;
+    node.y = has_pos ? component(pos, 1, 0) : static_cast<int32_t>(ni / 5) * 220;
+    node.w = component(size, 0, 240);
+    const int32_t given_h = component(size, 1, 0);
+    if (node.w < 160) node.w = 160;
+    const Value& inputs = n.get("inputs");
+    const Value& outputs = n.get("outputs");
+    const uint32_t slots = static_cast<uint32_t>((outputs.is_array() ? outputs.size() : 0) > (inputs.is_array() ? inputs.size() : 0)
+                                                    ? (outputs.is_array() ? outputs.size() : 0)
+                                                    : (inputs.is_array() ? inputs.size() : 0));
+    const int32_t want_h = node.note ? (given_h > 0 ? given_h : 90) : (given_h > 0 ? given_h : node_height(node.row_count, slots));
+    const int32_t least_h = node.note ? 40 : node_height(node.row_count, slots);
+    node.h = want_h < least_h ? least_h : want_h;
+    if (node.h > 1200) node.h = 1200;
+    if (!out->nodes.push_back(util::move(node))) return say(error, "There is not enough memory."), false;
+  }
+  const Value& links = root.get("links");
+  for (uint64_t li = 0; links.is_array() && li < links.size(); ++li) {
+    const Value& l = links.at(li);
+    String origin_id(a), target_id(a), type(a);
+    uint64_t origin_slot = 0, target_slot = 0;
+    bool good = false;
+    if (l.is_array() && l.size() >= 5) {
+      good = id_text(l.at(1), &origin_id) && id_text(l.at(3), &target_id);
+      const Value& so = l.at(2), &st = l.at(4);
+      origin_slot = so.is_number() && so.as_number() > 0 ? static_cast<uint64_t>(so.as_number()) : 0;
+      target_slot = st.is_number() && st.as_number() > 0 ? static_cast<uint64_t>(st.as_number()) : 0;
+      if (l.size() >= 6) (void)type.assign(l.at(5).as_text());
+    } else if (l.is_object()) {
+      good = id_text(l.get("origin_id"), &origin_id) && id_text(l.get("target_id"), &target_id);
+      const Value& so = l.get("origin_slot"), &st = l.get("target_slot");
+      origin_slot = so.is_number() && so.as_number() > 0 ? static_cast<uint64_t>(so.as_number()) : 0;
+      target_slot = st.is_number() && st.as_number() > 0 ? static_cast<uint64_t>(st.as_number()) : 0;
+      (void)type.assign(l.get("type").as_text());
+    }
+    if (!good) continue;
+    const int32_t from = find_node_by_id(out->nodes, origin_id.view()), to = find_node_by_id(out->nodes, target_id.view());
+    if (from < 0 || to < 0) continue;
+    const ComfyDiagramNode& fn = out->nodes[static_cast<uint64_t>(from)];
+    const ComfyDiagramNode& tn = out->nodes[static_cast<uint64_t>(to)];
+    ComfyDiagramLink link;
+    link.x1 = fn.x + fn.w, link.y1 = slot_y(fn, origin_slot);
+    link.x2 = tn.x, link.y2 = slot_y(tn, target_slot);
+    link.color = link_color(type.view());
+    if (!out->links.push_back(link)) return say(error, "There is not enough memory."), false;
+  }
+  return true;
+}
+
+bool diagram_api(allocators::IAllocator& a, const Value& prompt, ComfyDiagram* out, String* error) {
+  for (uint64_t ni = 0; ni < prompt.size(); ++ni) {
+    const Value& n = prompt.at(ni);
+    if (!n.is_object()) continue;
+    const StringView type = n.get("class_type").as_text();
+    if (type.empty()) continue;
+    ComfyDiagramNode node(a);
+    if (!node.id.assign(prompt.key_at(ni)) || !node.type.assign(type)) return say(error, "There is not enough memory."), false;
+    const StringView title = n.get("_meta").get("title").as_text();
+    if (!node.title.assign(title.empty() ? type : title)) return say(error, "There is not enough memory."), false;
+    if (!(node.label.assign(type) && node.label.append(" #") && node.label.append(node.id.view()))) return say(error, "There is not enough memory."), false;
+    node.color = node_color(type);
+    const Value& inputs = n.get("inputs");
+    node.row_first = static_cast<uint32_t>(out->rows.count());
+    for (uint64_t ii = 0; inputs.is_object() && ii < inputs.size(); ++ii) {
+      const Value& v = inputs.at(ii);
+      if (!(v.is_text() || v.is_number() || v.is_bool())) continue;
+      ComfyDiagramRow row(a);
+      if (!parameter_kind_and_text(v, nullptr, &row.value)) continue;
+      if (!row.name.assign(inputs.key_at(ii)) || !out->rows.push_back(util::move(row))) return say(error, "There is not enough memory."), false;
+    }
+    node.row_count = static_cast<uint32_t>(out->rows.count()) - node.row_first;
+    const uint32_t input_count = static_cast<uint32_t>(inputs.is_object() ? inputs.size() : 0);
+    node.w = 240;
+    node.h = node_height(node.row_count, input_count);
+    if (!out->nodes.push_back(util::move(node))) return say(error, "There is not enough memory."), false;
+  }
+  // Lay the nodes out in columns by how far each one is from the nodes it reads (an input that names another node).
+  List<int32_t> depths(a);
+  for (uint64_t i = 0; i < out->nodes.count(); ++i) {
+    if (!depths.push_back(-1)) return say(error, "There is not enough memory."), false;
+  }
+  const auto is_ref = [&](const Value& v, String* key) {
+    if (!v.is_array() || v.size() != 2 || !v.at(0).is_text()) return false;
+    return find_node_by_id(out->nodes, v.at(0).as_text()) >= 0 && (key->assign(v.at(0).as_text()), true);
+  };
+  const auto depth_of = [&](auto&& self, int32_t index, List<int32_t>& busy) -> int32_t {
+    if (index < 0 || static_cast<uint64_t>(index) >= depths.count()) return 0;
+    if (depths[static_cast<uint64_t>(index)] >= 0) return depths[static_cast<uint64_t>(index)];
+    for (const int32_t b : busy)
+      if (b == index) return 0;      // (a loop in the prompt: no deeper column)
+    if (!busy.push_back(index)) return 0;
+    int32_t deep = 0;
+    const Value& inputs = prompt.get(out->nodes[static_cast<uint64_t>(index)].id.view()).get("inputs");
+    for (uint64_t ii = 0; inputs.is_object() && ii < inputs.size(); ++ii) {
+      String key(a);
+      if (!is_ref(inputs.at(ii), &key)) continue;
+      const int32_t from = find_node_by_id(out->nodes, key.view());
+      if (from < 0) continue;
+      const int32_t d = self(self, from, busy) + 1;
+      if (d > deep) deep = d;
+    }
+    depths[static_cast<uint64_t>(index)] = deep > 126 ? 126 : deep;
+    return depths[static_cast<uint64_t>(index)];
+  };
+  for (uint64_t i = 0; i < out->nodes.count(); ++i) {
+    List<int32_t> busy(a);
+    (void)depth_of(depth_of, static_cast<int32_t>(i), busy);
+  }
+  int32_t next_y[128];
+  for (int32_t& y : next_y) y = 40;
+  for (uint64_t i = 0; i < out->nodes.count(); ++i) {
+    ComfyDiagramNode& node = out->nodes[i];
+    const int32_t layer = depths[i];
+    node.x = 40 + layer * 300;
+    node.y = next_y[layer];
+    next_y[layer] += node.h + 36;
+  }
+  // The wires: every input whose value is ["<node id>", <slot>].
+  for (uint64_t i = 0; i < out->nodes.count(); ++i) {
+    const ComfyDiagramNode& to = out->nodes[i];
+    const Value& inputs = prompt.get(to.id.view()).get("inputs");
+    uint64_t slot = 0;
+    for (uint64_t ii = 0; inputs.is_object() && ii < inputs.size(); ++ii, ++slot) {
+      String key(a);
+      if (!is_ref(inputs.at(ii), &key)) continue;
+      const int32_t from_index = find_node_by_id(out->nodes, key.view());
+      if (from_index < 0) continue;
+      const ComfyDiagramNode& from = out->nodes[static_cast<uint64_t>(from_index)];
+      ComfyDiagramLink link;
+      link.x1 = from.x + from.w, link.y1 = from.y + kNodeHeader + 16;
+      link.x2 = to.x, link.y2 = slot_y(to, slot);
+      link.color = link_color(StringView());
+      if (!out->links.push_back(link)) return say(error, "There is not enough memory."), false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool comfy_workflow_diagram(allocators::IAllocator& allocator, StringView text, ComfyDiagram* out, String* error) {
+  out->nodes.clear(), out->rows.clear(), out->groups.clear(), out->links.clear();
+  out->width = 0, out->height = 0;
+  const Value root = parse_json(allocator, text);
+  if (!root.is_object()) return say(error, "This is not a ComfyUI workflow (it is not a JSON object)."), false;
+  if (root.get("nodes").is_array()) {
+    if (!diagram_ui(allocator, root, out, error)) return false;
+  } else {
+    const Value* prompt = &root;
+    if (!is_api_prompt(root) && is_api_prompt(root.get("prompt"))) prompt = &root.get("prompt");
+    if (!is_api_prompt(*prompt)) return say(error, "This is not a ComfyUI workflow: it has neither a list of UI nodes nor an API prompt."), false;
+    if (!diagram_api(allocator, *prompt, out, error)) return false;
+  }
+  normalize_diagram(out);
   return true;
 }
 

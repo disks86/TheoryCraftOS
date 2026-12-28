@@ -886,6 +886,51 @@ static void test_parameters() {
   CHECK(!comfy_list_parameters(g_pool, R"({"a":1})", &parameters, &error) && !comfy_list_parameters(g_pool, "[]", &parameters, &error));
 }
 
+static void test_diagram() {
+  String error(g_pool);
+  ComfyDiagram d(g_pool);
+  const char* ui =
+      R"({"groups":[{"title":"Sampling","bounding":[-20,-10,520,220],"color":"#3f789e"}],)"
+      R"("nodes":[)"
+      R"({"id":1,"type":"CheckpointLoader","title":"Model","pos":[10,20],"size":[180,90],"widgets_values":["dream.safetensors"]},)"
+      R"({"id":2,"type":"KSampler","pos":[300,40],"size":[260,140],"inputs":[{"name":"model","type":"MODEL","link":1},)"
+      R"({"name":"seed","type":"INT","widget":{"name":"seed"}},{"name":"steps","type":"INT","widget":{"name":"steps"}}],)"
+      R"("outputs":[{"type":"LATENT"}],"widgets_values":[12,"randomize",20]},)"
+      R"({"id":3,"type":"Note","pos":[300,-100],"size":[200,70],"widgets_values":["a note"]}],)"
+      R"("links":[[1,1,0,2,0,"MODEL"]]})";
+  CHECK(comfy_workflow_diagram(g_pool, ui, &d, &error));
+  CHECK(d.nodes.count() == 3 && d.groups.count() == 1 && d.links.count() == 1 && d.rows.count() == 4);
+  CHECK(d.groups[0].title == "Sampling" && d.groups[0].color == 0xFF3F789E && d.groups[0].w == 520);
+  CHECK(d.nodes[0].label == "Model (CheckpointLoader) #1" && d.nodes[0].title == "Model" && d.nodes[0].type == "CheckpointLoader" && !d.nodes[0].note);
+  CHECK(d.nodes[1].label == "KSampler #2" && d.nodes[1].row_count == 2 && d.nodes[1].color == 0xFF6E4B8E);      // (the seed's control value is not a row)
+  CHECK(d.rows[d.nodes[1].row_first].name == "seed" && d.rows[d.nodes[1].row_first].value == "12" &&
+        d.rows[d.nodes[1].row_first + 1].name == "steps" && d.rows[d.nodes[1].row_first + 1].value == "20");
+  CHECK(d.nodes[2].note && d.nodes[2].title == "Note" && d.nodes[2].row_count == 1 && d.rows[d.nodes[2].row_first].value == "a note");
+  CHECK(d.nodes[0].x >= 0 && d.nodes[0].y >= 0 && d.nodes[0].x < d.nodes[1].x && d.links[0].x1 == d.nodes[0].x + d.nodes[0].w &&
+        d.links[0].x2 == d.nodes[1].x && d.links[0].y2 >= d.nodes[1].y && d.links[0].y2 <= d.nodes[1].y + d.nodes[1].h);
+  CHECK(d.width >= d.nodes[1].x + d.nodes[1].w && d.height >= d.groups[0].y + d.groups[0].h);
+
+  // An API prompt is laid out in columns from its links: a node that reads another is to its right.
+  const char* api =
+      R"({"4":{"class_type":"CLIPTextEncode","inputs":{"text":"a cat"},"_meta":{"title":"Prompt"}},)"
+      R"("3":{"class_type":"KSampler","inputs":{"seed":5,"model":["4",0]}}})";
+  CHECK(comfy_workflow_diagram(g_pool, api, &d, &error));
+  CHECK(d.nodes.count() == 2 && d.links.count() == 1 && d.rows.count() == 2);
+  CHECK(d.nodes[0].label == "CLIPTextEncode #4" && d.nodes[0].title == "Prompt" && d.nodes[0].row_count == 1 && d.rows[0].name == "text" && d.rows[0].value == "a cat");
+  CHECK(d.nodes[1].label == "KSampler #3" && d.nodes[1].row_count == 1 && d.rows[1].name == "seed" && d.rows[1].value == "5");
+  CHECK(d.nodes[0].x < d.nodes[1].x && d.links[0].x1 == d.nodes[0].x + d.nodes[0].w && d.links[0].x2 == d.nodes[1].x);
+  // Wrapped: the same diagram. A loop of links does not hang.
+  std::string wrapped = std::string("{\"prompt\":") + api + "}";
+  ComfyDiagram w(g_pool);
+  CHECK(comfy_workflow_diagram(g_pool, view(wrapped), &w, &error) && w.nodes.count() == 2 && w.links.count() == 1);
+  const char* loop = R"({"a":{"class_type":"A","inputs":{"x":["b",0]}},"b":{"class_type":"B","inputs":{"x":["a",0]}}})";
+  CHECK(comfy_workflow_diagram(g_pool, loop, &w, &error) && w.nodes.count() == 2 && w.links.count() == 2 && w.width > 0 && w.height > 0);
+  // Notes without size, missing positions and damaged input are handled.
+  CHECK(comfy_workflow_diagram(g_pool, R"({"nodes":[{"id":1,"type":"SaveImage","widgets_values":["x"]}]})", &w, &error) && w.nodes.count() == 1 && w.nodes[0].h >= 56);
+  CHECK(!comfy_workflow_diagram(g_pool, "not json", &w, &error) && !error.empty());
+  CHECK(!comfy_workflow_diagram(g_pool, R"({"a":1})", &w, &error));
+}
+
 int main() {
   test_names();
   test_parse();
@@ -893,6 +938,7 @@ int main() {
   test_tools();
   test_service();
   test_parameters();
+  test_diagram();
   test_damaged();
   printf("%s: %d checks, %d failed\n", g_failed ? "FAILED" : "PASSED", g_checks, g_failed);
   return g_failed ? 1 : 0;

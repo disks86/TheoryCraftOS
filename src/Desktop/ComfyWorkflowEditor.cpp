@@ -34,11 +34,21 @@ Rect2D rect(int32_t x, int32_t y, int32_t width, int32_t height) {
 
 int32_t width_of(const Button& b) { return Button::standard_size_for(b.text()).width; }
 
+StringView clipped(StringView text, uint64_t max_chars) {
+  uint64_t chars = 0, at = 0;
+  while (at < text.size() && chars < max_chars) {
+    ++at;
+    while (at < text.size() && (static_cast<uint8_t>(text[at]) & 0xC0) == 0x80) ++at;
+    ++chars;
+  }
+  return text.first(at);
+}
+
 }  // namespace
 
 ComfyWorkflowEditor::ComfyWorkflowEditor(allocators::IAllocator& allocator)
-    : Frame(allocator), allocator_(allocator), about_(allocator), value_label_(allocator), message_(allocator), list_(allocator), value_(allocator), save_(allocator), cancel_(allocator),
-      path_(allocator), original_(allocator), problem_(allocator), parameters_(allocator) {
+    : Frame(allocator), allocator_(allocator), about_(allocator), node_label_(allocator), value_label_(allocator), message_(allocator), diagram_(allocator), list_(allocator), value_(allocator),
+      all_(allocator), save_(allocator), cancel_(allocator), path_(allocator), original_(allocator), problem_(allocator), graph_(allocator), parameters_(allocator), visible_(allocator) {
   set_title("Edit Workflow");
   set_minimize_enabled(false);
   set_maximize_enabled(false);
@@ -46,21 +56,28 @@ ComfyWorkflowEditor::ComfyWorkflowEditor(allocators::IAllocator& allocator)
   set_escape_closes(true);
   set_padding(Insets::all(8));
 
-  about_.set_text("Choose a value to change. Save writes it to the workflow file.");
-  (void)list_.add_column("Node", 230);
-  (void)list_.add_column("Parameter", 140);
-  (void)list_.add_column("Value", 260);
+  about_.set_text("Choose a node in the diagram to see its values. Save writes them to the workflow file.");
+  node_label_.set_text("All values");
+  diagram_.on_selection_changed(Handler::immediate(&ComfyWorkflowEditor::on_node, this));
+  (void)list_.add_column("Node", 130);
+  (void)list_.add_column("Parameter", 82);
+  (void)list_.add_column("Value", 140);
   list_.set_view_mode(ViewMode::Details);
   list_.on_selection_changed(Handler::immediate(&ComfyWorkflowEditor::on_row, this));
   value_label_.set_text("Value:");
   value_.set_max_length(65536);
   value_.on_changed(Handler::immediate(&ComfyWorkflowEditor::on_value, this));
+  all_.set_text("All Values");
+  all_.on_click(Handler::immediate(&ComfyWorkflowEditor::on_all, this));
   save_.set_text("Save");
   save_.set_default(true);
   save_.on_click(Handler::immediate(&ComfyWorkflowEditor::on_save, this));
   cancel_.set_text("Cancel");
   cancel_.on_click(Handler::immediate(&ComfyWorkflowEditor::on_cancel, this));
   add(&about_);
+  add(&diagram_);
+  add(&node_label_);
+  add(&all_);
   add(&list_);
   add(&value_label_);
   add(&value_);
@@ -73,10 +90,11 @@ bool ComfyWorkflowEditor::show(WindowManager& manager, filesystem::IFileSystem& 
   UiGuard lock(&manager);
   if (showing()) return false;
   problem_.clear(), path_.clear(), original_.clear();
-  parameters_.clear();
-  accepted_ = false, loading_ = false, shown_ = -1;
+  parameters_.clear(), visible_.clear();
+  accepted_ = false, loading_ = false, viewing_ = -1, shown_ = -1;
   files_ = &files;
   message_.set_text(StringView());
+  diagram_.set_diagram(nullptr);
   if (!path_.assign(path)) {
     (void)problem_.assign("There is not enough memory.");
     return false;
@@ -86,16 +104,16 @@ bool ComfyWorkflowEditor::show(WindowManager& manager, filesystem::IFileSystem& 
     return false;
   }
   String error(allocator_);
+  if (!ai::comfy_workflow_diagram(allocator_, original_.view(), &graph_, &error)) {
+    problem_ = util::move(error);
+    return false;
+  }
   if (!ai::comfy_list_parameters(allocator_, original_.view(), &parameters_, &error)) {
     problem_ = util::move(error);
     return false;
   }
-  list_.clear_items();
-  for (const ai::ComfyParameter& p : parameters_) {
-    const StringView cells[] = {p.node.view(), p.name.view(), p.value.view()};
-    if (list_.add_item(cells, 3, ItemIcon::File) < 0) break;
-  }
-  value_.set_enabled(parameters_.count() > 0);
+  diagram_.set_diagram(&graph_);
+  show_values(-1, false);
   if (parameters_.count() == 0) {
     save_.set_enabled(false);
     message_.set_text("This workflow has no values to edit.");
@@ -109,10 +127,51 @@ bool ComfyWorkflowEditor::show(WindowManager& manager, filesystem::IFileSystem& 
   if (!manager.add_window(this, /*modal=*/true)) return false;
   if (Window* win = window()) {
     win->layout();
-    list_.select_item(parameters_.count() > 0 ? 0 : -1);
     win->set_focus(parameters_.count() > 0 ? static_cast<Control*>(&list_) : static_cast<Control*>(&cancel_));
   }
   return true;
+}
+
+void ComfyWorkflowEditor::show_values(int32_t node, bool keep_selection) {
+  const int32_t keep = keep_selection ? shown_ : -1;
+  commit_current();
+  list_.clear_items();
+  visible_.clear();
+  viewing_ = node;
+  for (uint64_t i = 0; i < parameters_.count(); ++i) {
+    if (node >= 0 && static_cast<uint64_t>(node) < graph_.nodes.count() && parameters_[i].node != graph_.nodes[static_cast<uint64_t>(node)].label.view()) continue;
+    const ai::ComfyParameter& p = parameters_[i];
+    const StringView cells[] = {p.node.view(), p.name.view(), p.value.view()};
+    const int32_t row = list_.add_item(cells, 3, ItemIcon::File);
+    if (row < 0 || !visible_.push_back(static_cast<int32_t>(i))) break;
+  }
+  if (node >= 0 && static_cast<uint64_t>(node) < graph_.nodes.count()) {
+    String title(allocator_);
+    (void)(title.assign("Values: ") && title.append(clipped(graph_.nodes[static_cast<uint64_t>(node)].label.view(), 46)));
+    node_label_.set_text(title.view());
+  } else {
+    node_label_.set_text("All values");
+  }
+  all_.set_enabled(node >= 0);
+  int32_t select = -1;
+  if (visible_.count() > 0) {
+    if (keep >= 0) {
+      for (uint64_t r = 0; r < visible_.count(); ++r)
+        if (visible_[r] == keep) select = static_cast<int32_t>(r);
+    }
+    if (select < 0) select = 0;
+  }
+  shown_ = -1;
+  list_.select_item(select);
+  if (visible_.count() == 0) {
+    loading_ = true;
+    (void)value_.set_text(StringView());
+    loading_ = false;
+    value_.set_enabled(false);
+    message_.set_text(node >= 0 ? "This node has no values to edit." : StringView());
+  } else {
+    message_.set_text(StringView());
+  }
 }
 
 void ComfyWorkflowEditor::layout() {
@@ -127,15 +186,37 @@ void ComfyWorkflowEditor::layout() {
   place(save_, rect(left + width - cancel_width - 8 - save_width, y, save_width, row_height));
   y -= 6 + label_height;
   place(message_, rect(left, y, width, label_height));
-  y -= 6 + editor_height;
-  place(value_, rect(left, y, width, editor_height));
+  const int32_t main_top = top + 20 + 6, main_bottom = y - 6;
+  const int32_t pane_width = width - 12;
+  const int32_t diagram_width = pane_width * 56 / 100;
+  const int32_t right_x = left + diagram_width + 12, right_width = width - diagram_width - 12;
+  place(diagram_, rect(left, main_top, diagram_width, main_bottom - main_top));
+  diagram_.layout();
+  const int32_t all_width = width_of(all_);
+  place(all_, rect(right_x + right_width - all_width, main_top + (28 - row_height) / 2, all_width, row_height));
+  place(node_label_, rect(right_x, main_top, right_width - all_width - 8, 28));
+  const int32_t list_top = main_top + 28 + 6;
+  int32_t vy = main_bottom - editor_height;
+  place(value_, rect(right_x, vy, right_width, editor_height));
   value_.layout();
-  y -= 4 + label_height;
-  place(value_label_, rect(left, y, width, label_height));
-  y -= 6;
-  const int32_t list_top = top + label_height + 6;
-  place(list_, rect(left, list_top, width, y - list_top));
+  vy -= 4 + label_height;
+  place(value_label_, rect(right_x, vy, right_width, label_height));
+  vy -= 4;
+  place(list_, rect(right_x, list_top, right_width, vy - list_top));
   list_.layout();
+}
+
+void ComfyWorkflowEditor::on_node(void* self, Control&) {
+  auto* d = static_cast<ComfyWorkflowEditor*>(self);
+  UiGuard lock(d);
+  d->show_values(d->diagram_.selected_node(), true);
+}
+
+void ComfyWorkflowEditor::on_all(void* self, Control&) {
+  auto* d = static_cast<ComfyWorkflowEditor*>(self);
+  UiGuard lock(d);
+  d->diagram_.clear_selection();      // (on_node then shows all values)
+  if (d->viewing_ >= 0) d->show_values(-1, true);
 }
 
 void ComfyWorkflowEditor::on_row(void* self, Control&) {
@@ -158,12 +239,14 @@ void ComfyWorkflowEditor::commit_current() {
   const StringView text = value_.text();
   if (p.value == text) return;
   if (!p.value.assign(text)) return;
-  (void)list_.set_item_text(static_cast<uint32_t>(shown_), 2, text);
+  for (uint32_t row = 0; row < visible_.count(); ++row)
+    if (visible_[row] == shown_) (void)list_.set_item_text(row, 2, text);
 }
 
 void ComfyWorkflowEditor::load_current() {
-  const int32_t i = list_.selected_item();
-  shown_ = i >= 0 && static_cast<uint64_t>(i) < parameters_.count() ? i : -1;
+  const int32_t row = list_.selected_item();
+  const int32_t index = row >= 0 && static_cast<uint64_t>(row) < visible_.count() ? visible_[static_cast<uint64_t>(row)] : -1;
+  shown_ = index >= 0 && static_cast<uint64_t>(index) < parameters_.count() ? index : -1;
   loading_ = true;
   if (shown_ >= 0) (void)value_.set_text(parameters_[static_cast<uint64_t>(shown_)].value.view());
   else (void)value_.set_text(StringView());
@@ -174,7 +257,7 @@ void ComfyWorkflowEditor::load_current() {
 
 bool ComfyWorkflowEditor::save() {
   commit_current();
-  if (!files_ || parameters_.count() == 0) return false;
+  if (!save_.enabled() || parameters_.count() == 0) return false;
   String text(allocator_), error(allocator_);
   if (!ai::comfy_save_parameters(allocator_, original_.view(), parameters_, &text, &error)) {
     message_.set_text(error.view());
