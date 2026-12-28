@@ -1075,5 +1075,5 @@ Unit agents will meet these. They are not the unit's to fix; work within them an
 | `FenceTimeline::wait` | A spurious wake restarts the timeout; only the last 32 failures are remembered. |
 | `PageTableBuilder::map` | Pre-checks page by page: very slow for huge ranges of small pages. |
 | QEMU | `scripts/qemu-run.py` runs the x86-64 machine, and `qemu-system-x86_64` is the only QEMU on the path: the AArch64, RISC-V and LoongArch images are built, not booted, in the unit workflow. A unit for another architecture shows `0 registered` in the x86-64 boot; that boot only proves the shared layer still starts. |
-| Debug image size | The x86-64 debug `BOOTX64.EFI` is about 537 MB and QEMU gets it through a FAT folder drive (`fat:rw:`); the foundation work saw larger builds fail to boot there. Units do not add build options. |
+| Boot image size | The x86-64 `BOOTX64.EFI` is stripped of debug symbols (they go to `BOOTX64.debug`) so it stays under QEMU's 516 MiB folder-backed FAT drive (`fat:rw:`) limit. Units do not add build options. |
 | The device models | Everything is validated against the hardware documents, not hardware. Nothing in the reference unit has run on an RK3588. |

@@ -43,7 +43,7 @@ Wine's tests (`scripts/winetest.sh`) also need `widl` (`WIDL=x86_64-w64-mingw32-
 
 ```sh
 cmake -S . -B build -G Ninja
-cmake --build build              # produces build/esp/EFI/BOOT/BOOTX64.EFI
+cmake --build build              # produces build/BOOTX64.debug and build/esp/EFI/BOOT/BOOTX64.EFI (without debug symbols)
 cmake --build build --target run # boot in QEMU (OS output on your terminal); the virtio-gpu 3D device when this QEMU has virtio-gpu-gl, else standard VGA
 cmake --build build --target run-gl # always with a virtio-gpu 3D device: Venus (the host's Vulkan) when QEMU has it, else virgl (the host's OpenGL)
 cmake --build build --target run-virgl # the 3D device without Venus: everything drawn through the host's OpenGL (virgl), to compare
@@ -155,12 +155,15 @@ tests/run_host_tests.sh LoongArch64JitTest     # the JIT back end, run under qem
 
 ## Debugging in QEMU
 
+The build splits the debug symbols into `<build>/BOOTX64.debug` and strips `<build>/BOOTX64.efi`, so the boot image fits QEMU's
+folder-backed FAT drive. Load `BOOTX64.debug` in the debugger; the stripped image carries a GNU debug link to it.
+
 `scripts/gdb-proxy.py` rebuilds `BOOTX64`, starts QEMU frozen at reset with a gdbstub on :2159 and bridges gdb to it. It
 rewrites software breakpoints to hardware ones, so breakpoints set before OVMF has loaded the image still work. OS output
 appears on gdb's stderr and in `<build>/debugcon.log`.
 
 ```sh
-gdb -ex 'symbol-file build/BOOTX64.efi' -ex 'target remote | scripts/gdb-proxy.py' \
+gdb -ex 'symbol-file build/BOOTX64.debug' -ex 'target remote | scripts/gdb-proxy.py' \
     -ex 'break kernel_main' -ex continue
 ```
 

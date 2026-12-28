@@ -2515,6 +2515,15 @@ target_link_options(BOOTX64 PRIVATE
   -Wl,--dynamicbase           # emit .reloc; firmware relocates the image
 )
 target_link_libraries(BOOTX64 PRIVATE gcc)
+# Keep the debug symbols out of the boot image: QEMU's folder-backed FAT drive rejects it when it is larger than 516 MiB,
+# and the linked image with DWARF is about 540 MB. BOOTX64.debug has the symbols for gdb; BOOTX64.efi is stripped and
+# carries a GNU debug link to it.
+add_custom_command(TARGET BOOTX64 POST_BUILD
+  COMMAND ${CMAKE_OBJCOPY} --only-keep-debug $<TARGET_FILE:BOOTX64> $<TARGET_FILE_DIR:BOOTX64>/BOOTX64.debug
+  COMMAND ${CMAKE_OBJCOPY} --strip-debug $<TARGET_FILE:BOOTX64>
+  COMMAND ${CMAKE_OBJCOPY} --add-gnu-debuglink=$<TARGET_FILE_DIR:BOOTX64>/BOOTX64.debug $<TARGET_FILE:BOOTX64>
+  COMMENT "Splitting debug symbols (BOOTX64.debug)"
+  VERBATIM)
 
 # ---------------------------------------------------------------------------
 # ESP directory + QEMU targets

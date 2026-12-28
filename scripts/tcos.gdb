@@ -29,11 +29,11 @@ define tcos-symbols
   shell sed -n 's/.*TCOS_IMAGE_BASE=\(0x[0-9a-f]*\).*/set $tcos_base = \1/p' build/debugcon.log | tail -1 > build/.tcos_base.gdb
   source build/.tcos_base.gdb
   # .text is the first section, one 0x1000 page after the PE headers.
-  add-symbol-file build/BOOTX64.efi $tcos_base+0x1000
+  add-symbol-file build/BOOTX64.debug $tcos_base+0x1000
   printf "symbols loaded for image base %#lx\n", $tcos_base
 end
 document tcos-symbols
-Load BOOTX64.efi symbols at the base address the OS logged.
+Load BOOTX64.debug symbols at the base address the OS logged.
 end
 
 target remote :2159
