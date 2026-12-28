@@ -451,9 +451,34 @@ static void ui_guide_assistant() {
       m.comfy_editor().parameter_list().select_item(0);
       CHECK(m.comfy_editor().value_editor().text().equals("in.png"));
     }
-    m.comfy_editor().parameter_list().select_item(1);
-    CHECK(m.comfy_editor().value_editor().text().equals("x"));
-    CHECK(m.comfy_editor().value_editor().set_text("out"));
+    // A value is edited right in the diagram: Escape puts the old value back, Enter keeps the new one, and it shows in the list beside it.
+    {
+      desktop::ComfyWorkflowDiagram& d = m.comfy_editor().diagram();
+      const Point o = d.window_origin();
+      const Rect2D f0 = d.row_rect(0, 0);
+      click(w, o.x + static_cast<int32_t>(f0.x) + static_cast<int32_t>(f0.width) / 2, o.y + static_cast<int32_t>(f0.y) + static_cast<int32_t>(f0.height) / 2);
+      CHECK(d.editing() && d.edit_parameter() == 0 && d.selected_node() == 0 && m.comfy_editor().parameter_list().item_count() == 1 &&
+            m.comfy_editor().value_editor().text().equals("in.png"));
+      ctrl(w, 'a');
+      type_text(w, "temp.png");
+      CHECK(d.editing() && m.comfy_editor().value_editor().text().equals("temp.png"));
+      press(w, key::kEscape);
+      CHECK(!d.editing() && m.comfy_editor().showing() && m.comfy_editor().value_editor().text().equals("in.png"));
+      click_center(w, m.comfy_editor().all_values_button());
+      CHECK(!d.editing() && d.selected_node() == -1 && m.comfy_editor().parameter_list().item_count() == 2 && m.comfy_editor().parameter_list().selected_item() == 0 &&
+            m.comfy_editor().value_editor().text().equals("in.png"));
+      const Rect2D f1 = d.row_rect(1, 0);
+      click(w, o.x + static_cast<int32_t>(f1.x) + static_cast<int32_t>(f1.width) / 2, o.y + static_cast<int32_t>(f1.y) + static_cast<int32_t>(f1.height) / 2);
+      CHECK(d.editing() && d.edit_parameter() == 1 && d.selected_node() == 1 && m.comfy_editor().parameter_list().item_count() == 1 &&
+            m.comfy_editor().value_editor().text().equals("x"));
+      ctrl(w, 'a');
+      type_text(w, "out");
+      CHECK(d.editing() && m.comfy_editor().value_editor().text().equals("out"));
+      press(w, key::kEnter);
+      String edited(a);
+      CHECK(!d.editing() && m.comfy_editor().showing() && m.comfy_editor().value_editor().text().equals("out") &&
+            m.comfy_editor().parameter_list().item_text(0, 2, &edited) && edited == "out");
+    }
     click_center(w, m.comfy_editor().save_button());
     CHECK(!m.comfy_editor().showing() && m.comfy_editor().accepted() && m.comfy_result().text().contains("Saved the workflow \"good\"") &&
           at::read_file(fs, "/Desktop/Documents/ComfyUI/good.json").find("\"out\"") != std::string::npos);

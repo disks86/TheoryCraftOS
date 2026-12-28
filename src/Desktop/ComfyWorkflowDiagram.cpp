@@ -18,6 +18,7 @@
 
 #include "Desktop/ComfyWorkflowDiagram.hpp"
 #include "Graphics/Graphics2D/IRenderer2D.hpp"
+#include "Gui/Window.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
 
 namespace desktop {
@@ -62,20 +63,27 @@ int32_t clamp_i32(int32_t v, int32_t low, int32_t high) { return v < low ? low :
 }  // namespace
 
 ComfyWorkflowDiagram::ComfyWorkflowDiagram(allocators::IAllocator& allocator)
-    : Control(allocator), vscroll_(allocator, Orientation::Vertical), hscroll_(allocator, Orientation::Horizontal) {
+    : Control(allocator), vscroll_(allocator, Orientation::Vertical), hscroll_(allocator, Orientation::Horizontal), inline_(allocator), inline_original_(allocator), changed_value_(allocator) {
   set_context_menu(nullptr);
   vscroll_.set_step(24);
   hscroll_.set_step(24);
   vscroll_.on_value_changed(Handler::immediate(&ComfyWorkflowDiagram::vertical_changed, this));
   hscroll_.on_value_changed(Handler::immediate(&ComfyWorkflowDiagram::horizontal_changed, this));
+  inline_.on_changed(Handler::immediate(&ComfyWorkflowDiagram::inline_changed, this));
+  inline_.lost_focus = &ComfyWorkflowDiagram::inline_lost;
+  inline_.lost_self = this;
+  inline_.set_max_length(65536);
   add(&vscroll_);
   add(&hscroll_);
+  add(&inline_);
   vscroll_.set_visible(false);
   hscroll_.set_visible(false);
+  inline_.set_visible(false);
 }
 
-void ComfyWorkflowDiagram::set_diagram(const ai::ComfyDiagram* diagram) {
+void ComfyWorkflowDiagram::set_diagram(ai::ComfyDiagram* diagram) {
   UiGuard lock(this);
+  finish_edit(true);
   diagram_ = diagram;
   selected_ = -1;
   scroll_x_ = scroll_y_ = 0;
@@ -112,6 +120,7 @@ void ComfyWorkflowDiagram::sync_scroll_bars() {
 void ComfyWorkflowDiagram::vertical_changed(void* self, Control&) {
   auto* d = static_cast<ComfyWorkflowDiagram*>(self);
   if (d->syncing_) return;
+  d->finish_edit(true);
   d->scroll_y_ = d->vscroll_.value();
   d->clamp_scroll();
   d->invalidate();
@@ -120,6 +129,7 @@ void ComfyWorkflowDiagram::vertical_changed(void* self, Control&) {
 void ComfyWorkflowDiagram::horizontal_changed(void* self, Control&) {
   auto* d = static_cast<ComfyWorkflowDiagram*>(self);
   if (d->syncing_) return;
+  d->finish_edit(true);
   d->scroll_x_ = d->hscroll_.value();
   d->clamp_scroll();
   d->invalidate();
@@ -161,6 +171,7 @@ void ComfyWorkflowDiagram::layout() {
   const int32_t vw = w - 2 * kBorder - (show_v_ ? thick : 0), vh = h - 2 * kBorder - (show_h_ ? thick : 0);
   place(vscroll_, {w - kBorder - thick, kBorder, static_cast<uint32_t>(thick), static_cast<uint32_t>(vh > 0 ? vh : 0)});
   place(hscroll_, {kBorder, h - kBorder - thick, static_cast<uint32_t>(vw > 0 ? vw : 0), static_cast<uint32_t>(thick)});
+  if (editing()) place_inline();
   Control::layout();
 }
 
@@ -168,6 +179,14 @@ Rect2D ComfyWorkflowDiagram::node_rect(uint32_t index) const {
   if (!diagram_ || index >= diagram_->nodes.count()) return Rect2D{};
   const ai::ComfyDiagramNode& n = diagram_->nodes[index];
   return {n.x - scroll_x_ + kBorder, n.y - scroll_y_ + kBorder, static_cast<uint32_t>(n.w), static_cast<uint32_t>(n.h)};
+}
+
+Rect2D ComfyWorkflowDiagram::row_rect(uint32_t node_index, uint32_t row_index) const {
+  if (!diagram_ || node_index >= diagram_->nodes.count()) return Rect2D{};
+  const ai::ComfyDiagramNode& n = diagram_->nodes[node_index];
+  if (n.note || row_index >= n.row_count) return Rect2D{};
+  const int32_t y = n.y - scroll_y_ + kBorder + kNodeHeader + 6 + static_cast<int32_t>(row_index) * kRowHeight;
+  return {n.x - scroll_x_ + kBorder + 8, y, static_cast<uint32_t>(n.w - 16), 16};
 }
 
 int32_t ComfyWorkflowDiagram::node_at(int32_t x, int32_t y) const {
@@ -178,6 +197,90 @@ int32_t ComfyWorkflowDiagram::node_at(int32_t x, int32_t y) const {
     if (cx >= n.x && cy >= n.y && cx < n.x + n.w && cy < n.y + n.h) return static_cast<int32_t>(i - 1);
   }
   return -1;
+}
+
+bool ComfyWorkflowDiagram::row_at(int32_t x, int32_t y, int32_t* node_index, uint32_t* row_index) const {
+  if (!diagram_) return false;
+  const int32_t cx = x - kBorder + scroll_x_, cy = y - kBorder + scroll_y_;
+  for (uint64_t i = diagram_->nodes.count(); i > 0; --i) {
+    const ai::ComfyDiagramNode& n = diagram_->nodes[i - 1];
+    if (n.note || cx < n.x + 8 || cx >= n.x + n.w - 8 || cy < n.y || cy >= n.y + n.h) continue;
+    const int32_t rel = cy - (n.y + kNodeHeader + 6);
+    if (rel < 0) continue;
+    const uint32_t row = static_cast<uint32_t>(rel / kRowHeight);
+    if (row >= n.row_count || rel - static_cast<int32_t>(row) * kRowHeight > 16) continue;
+    if (n.y + kNodeHeader + 6 + static_cast<int32_t>(row + 1) * kRowHeight > n.y + n.h - 2) continue;
+    *node_index = static_cast<int32_t>(i - 1);
+    *row_index = row;
+    return true;
+  }
+  return false;
+}
+
+// ---- Editing a value in place ----------------------------------------------------------------------------------------
+
+void ComfyWorkflowDiagram::place_inline() {
+  if (!editing()) return;
+  const Rect2D field = row_rect(static_cast<uint32_t>(edit_node_), edit_row_);
+  place(inline_, {field.x, field.y - 2, field.width, 20});
+}
+
+void ComfyWorkflowDiagram::inline_changed(void* self, Control&) {
+  auto* d = static_cast<ComfyWorkflowDiagram*>(self);
+  if (d->setting_inline_ || !d->diagram_ || !d->editing()) return;
+  const ai::ComfyDiagramNode& node = d->diagram_->nodes[static_cast<uint64_t>(d->edit_node_)];
+  ai::ComfyDiagramRow& row = d->diagram_->rows[node.row_first + d->edit_row_];
+  if (!row.value.assign(d->inline_.text())) return;
+  d->changed_parameter_ = d->edit_parameter_;
+  if (!d->changed_value_.assign(d->inline_.text())) return;
+  d->invalidate();
+  d->fire(d->edit_changed_handler_);
+}
+
+void ComfyWorkflowDiagram::inline_lost(void* self) {
+  auto* d = static_cast<ComfyWorkflowDiagram*>(self);
+  d->finish_edit(true);
+}
+
+bool ComfyWorkflowDiagram::begin_edit(uint32_t node_index, uint32_t row_index) {
+  UiGuard lock(this);
+  if (!diagram_ || node_index >= diagram_->nodes.count()) return false;
+  if (editing()) finish_edit(true);
+  if (selected_ != static_cast<int32_t>(node_index)) select_node(static_cast<int32_t>(node_index));
+  const ai::ComfyDiagramNode& node = diagram_->nodes[node_index];
+  if (node.note || row_index >= node.row_count) return false;
+  const ai::ComfyDiagramRow& row = diagram_->rows[node.row_first + row_index];
+  if (row.parameter < 0) return false;
+  if (!inline_original_.assign(row.value)) return false;
+  edit_node_ = static_cast<int32_t>(node_index), edit_row_ = row_index, edit_parameter_ = row.parameter;
+  ensure_visible(edit_node_);
+  setting_inline_ = true;
+  (void)inline_.set_text(row.value.view());
+  setting_inline_ = false;
+  place_inline();
+  inline_.set_visible(true);
+  if (Window* win = window()) win->set_focus(&inline_);
+  invalidate();
+  fire(edit_started_handler_);
+  return true;
+}
+
+void ComfyWorkflowDiagram::finish_edit(bool keep) {
+  if (!editing()) return;
+  ai::ComfyDiagramRow* row = nullptr;
+  if (diagram_) {
+    const ai::ComfyDiagramNode& node = diagram_->nodes[static_cast<uint64_t>(edit_node_)];
+    if (edit_row_ < node.row_count) row = &diagram_->rows[node.row_first + edit_row_];
+  }
+  const int32_t parameter = edit_parameter_;
+  edit_node_ = -1, edit_parameter_ = -1, edit_row_ = 0;
+  inline_.set_visible(false);
+  invalidate();
+  if (!keep && row) {
+    (void)row->value.assign(inline_original_.view());
+    changed_parameter_ = parameter;
+    if (changed_value_.assign(row->value.view())) fire(edit_changed_handler_);
+  }
 }
 
 void ComfyWorkflowDiagram::ensure_visible(int32_t index) {
@@ -343,6 +446,13 @@ void ComfyWorkflowDiagram::paint(Painter& painter) {
 void ComfyWorkflowDiagram::on_mouse_down(const MouseArgs& args) {
   if (args.button != MouseButton::Left) return;
   UiGuard lock(this);
+  int32_t row_node = -1;
+  uint32_t row_index = 0;
+  if (row_at(args.x, args.y, &row_node, &row_index)) {
+    (void)select_node(row_node);
+    (void)begin_edit(static_cast<uint32_t>(row_node), row_index);
+    return;
+  }
   const int32_t hit = node_at(args.x, args.y);
   if (hit >= 0) {
     (void)select_node(hit);
@@ -373,6 +483,7 @@ void ComfyWorkflowDiagram::on_mouse_up(const MouseArgs& args) {
 void ComfyWorkflowDiagram::on_mouse_wheel(const MouseArgs& args) {
   if (args.wheel == 0) return;
   UiGuard lock(this);
+  finish_edit(true);
   scroll_y_ -= args.wheel > 0 ? kWheelStep : -kWheelStep;
   clamp_scroll();
   sync_scroll_bars();
@@ -382,6 +493,7 @@ void ComfyWorkflowDiagram::on_mouse_wheel(const MouseArgs& args) {
 void ComfyWorkflowDiagram::on_mouse_wheel_x(const MouseArgs& args) {
   if (args.wheel_x == 0) return;
   UiGuard lock(this);
+  finish_edit(true);
   scroll_x_ += args.wheel_x > 0 ? kWheelStep : -kWheelStep;
   clamp_scroll();
   sync_scroll_bars();
@@ -391,7 +503,20 @@ void ComfyWorkflowDiagram::on_mouse_wheel_x(const MouseArgs& args) {
 bool ComfyWorkflowDiagram::on_key(const KeyArgs& args) {
   using namespace hardware;
   if ((args.modifiers & (modifier::kControl | modifier::kLeftAlt | modifier::kRightAlt)) != 0) return false;
+  if (editing() && (args.usage == key::kEnter || args.usage == key::kEscape)) {
+    const bool keep = args.usage == key::kEnter;
+    finish_edit(keep);
+    if (Window* win = window()) win->set_focus(this);
+    return true;
+  }
   switch (args.usage) {
+    case key::kEnter: {
+      if (!diagram_ || selected_ < 0 || static_cast<uint64_t>(selected_) >= diagram_->nodes.count()) return false;
+      const ai::ComfyDiagramNode& node = diagram_->nodes[static_cast<uint64_t>(selected_)];
+      for (uint32_t r = 0; r < node.row_count; ++r)
+        if (diagram_->rows[node.row_first + r].parameter >= 0) return begin_edit(static_cast<uint32_t>(selected_), r);
+      return false;
+    }
     case key::kLeft: return move_selection(-1, 0);
     case key::kRight: return move_selection(1, 0);
     case key::kUp: return move_selection(0, -1);
@@ -418,6 +543,9 @@ bool ComfyWorkflowDiagram::on_key(const KeyArgs& args) {
 
 CursorShape ComfyWorkflowDiagram::cursor_shape(int32_t x, int32_t y) const {
   if (dragging_) return CursorShape::Move;
+  int32_t node = -1;
+  uint32_t row = 0;
+  if (row_at(x, y, &node, &row)) return CursorShape::IBeam;
   return node_at(x, y) >= 0 ? CursorShape::Arrow : CursorShape::Move;
 }
 

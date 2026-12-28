@@ -69,11 +69,15 @@ class ComfyWorkflowEditor : public gui::Frame {
  private:
   static void on_node(void* self, gui::Control&);
   static void on_all(void* self, gui::Control&);
+  static void on_diagram_edit_started(void* self, gui::Control&);
+  static void on_diagram_edit_changed(void* self, gui::Control&);
   static void on_row(void* self, gui::Control&);
   static void on_value(void* self, gui::Control&);
   static void on_save(void* self, gui::Control&);
   static void on_cancel(void* self, gui::Control&);
   void show_values(int32_t node, bool keep_selection);
+  void sync_parameter_to_diagram(int32_t parameter);
+  void select_parameter_row(int32_t parameter);
   void commit_current();
   void load_current();
   bool save();

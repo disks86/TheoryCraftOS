@@ -28,8 +28,9 @@ projects were read as references, and nothing was copied from them.
   read is listed with the reason) and the templates of the ComfyUI repository, narrowed as you type in the search box. *Edit...* (Ctrl+E) opens a
   workflow file here in a dialog that shows its node diagram the way ComfyUI does: colored group panels, node boxes with their values and the wires
   between them. Choose a node in the diagram (or with the arrow keys) to list its values (steps, cfg, prompts, model files and the like), change one
-  and select *Save* to write the file; *All Values* shows every value, including those of subgraph nodes. Drag the diagram, use the wheel or the scroll
-  bars to look around. *Run* (Ctrl+R) runs the chosen workflow on the ComfyUI server and shows each step and the result, with the saved
+  and select *Save* to write the file; *All Values* shows every value, including those of subgraph nodes. A value is also changed right in the
+  diagram: click its field in a node, type the new value and press Enter (Escape puts the old value back; Enter on a selected node edits its first
+  value). Drag the diagram, use the wheel or the scroll bars to look around. *Run* (Ctrl+R) runs the chosen workflow on the ComfyUI server and shows each step and the result, with the saved
   files named; *Download* fetches a template into that folder and asks before it replaces a file of the same name; *Stop* (Esc) stops a run or
   download; *Refresh* (F5) reads the workflows and the templates again. The list has a context menu and the menu bar has a *ComfyUI* menu with the same
   commands. The templates are read when the page is first opened. This page needs neither a model nor the ComfyUI tools to be turned on (those stay for

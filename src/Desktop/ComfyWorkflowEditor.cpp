@@ -59,6 +59,8 @@ ComfyWorkflowEditor::ComfyWorkflowEditor(allocators::IAllocator& allocator)
   about_.set_text("Choose a node in the diagram to see its values. Save writes them to the workflow file.");
   node_label_.set_text("All values");
   diagram_.on_selection_changed(Handler::immediate(&ComfyWorkflowEditor::on_node, this));
+  diagram_.on_edit_started(Handler::immediate(&ComfyWorkflowEditor::on_diagram_edit_started, this));
+  diagram_.on_edit_changed(Handler::immediate(&ComfyWorkflowEditor::on_diagram_edit_changed, this));
   (void)list_.add_column("Node", 130);
   (void)list_.add_column("Parameter", 82);
   (void)list_.add_column("Value", 140);
@@ -111,6 +113,17 @@ bool ComfyWorkflowEditor::show(WindowManager& manager, filesystem::IFileSystem& 
   if (!ai::comfy_list_parameters(allocator_, original_.view(), &parameters_, &error)) {
     problem_ = util::move(error);
     return false;
+  }
+  // The value rows of a diagram node are the node's values, in the same order.
+  for (uint32_t ni = 0; ni < graph_.nodes.count(); ++ni) {
+    ai::ComfyDiagramNode& node = graph_.nodes[ni];
+    if (node.note) continue;
+    uint32_t at = 0;
+    for (uint64_t pi = 0; pi < parameters_.count() && at < node.row_count; ++pi) {
+      if (parameters_[pi].node != node.label.view()) continue;
+      graph_.rows[node.row_first + at].parameter = static_cast<int32_t>(pi);
+      ++at;
+    }
   }
   diagram_.set_diagram(&graph_);
   show_values(-1, false);
@@ -215,8 +228,56 @@ void ComfyWorkflowEditor::on_node(void* self, Control&) {
 void ComfyWorkflowEditor::on_all(void* self, Control&) {
   auto* d = static_cast<ComfyWorkflowEditor*>(self);
   UiGuard lock(d);
+  d->diagram_.finish_edit(true);
   d->diagram_.clear_selection();      // (on_node then shows all values)
   if (d->viewing_ >= 0) d->show_values(-1, true);
+}
+
+void ComfyWorkflowEditor::on_diagram_edit_started(void* self, Control&) {
+  auto* d = static_cast<ComfyWorkflowEditor*>(self);
+  UiGuard lock(d);
+  d->message_.set_text(StringView());
+  d->select_parameter_row(d->diagram_.edit_parameter());
+}
+
+void ComfyWorkflowEditor::on_diagram_edit_changed(void* self, Control&) {
+  auto* d = static_cast<ComfyWorkflowEditor*>(self);
+  UiGuard lock(d);
+  const int32_t p = d->diagram_.changed_parameter();
+  if (p < 0 || static_cast<uint64_t>(p) >= d->parameters_.count()) return;
+  const StringView text = d->diagram_.changed_value();
+  if (!d->parameters_[static_cast<uint64_t>(p)].value.assign(text)) return;
+  for (uint32_t row = 0; row < d->visible_.count(); ++row)
+    if (d->visible_[row] == p) (void)d->list_.set_item_text(row, 2, text);
+  if (d->shown_ == p) {
+    d->loading_ = true;
+    (void)d->value_.set_text(text);
+    d->loading_ = false;
+  }
+  d->message_.set_text(StringView());
+}
+
+void ComfyWorkflowEditor::select_parameter_row(int32_t parameter) {
+  for (uint32_t row = 0; row < visible_.count(); ++row) {
+    if (visible_[row] != parameter) continue;
+    list_.select_item(static_cast<int32_t>(row));
+    if (shown_ != parameter) load_current();
+    return;
+  }
+}
+
+void ComfyWorkflowEditor::sync_parameter_to_diagram(int32_t parameter) {
+  if (parameter < 0 || static_cast<uint64_t>(parameter) >= parameters_.count()) return;
+  for (uint32_t ni = 0; ni < graph_.nodes.count(); ++ni) {
+    const ai::ComfyDiagramNode& node = graph_.nodes[ni];
+    for (uint32_t r = 0; r < node.row_count; ++r) {
+      ai::ComfyDiagramRow& row = graph_.rows[node.row_first + r];
+      if (row.parameter != parameter) continue;
+      (void)row.value.assign(parameters_[static_cast<uint64_t>(parameter)].value.view());
+      diagram_.invalidate();
+      return;
+    }
+  }
 }
 
 void ComfyWorkflowEditor::on_row(void* self, Control&) {
@@ -231,6 +292,12 @@ void ComfyWorkflowEditor::on_value(void* self, Control&) {
   if (d->loading_) return;
   UiGuard lock(d);
   d->message_.set_text(StringView());
+  if (d->shown_ < 0 || static_cast<uint64_t>(d->shown_) >= d->parameters_.count()) return;
+  // A value typed beside the diagram shows in the diagram at once too.
+  if (!d->parameters_[static_cast<uint64_t>(d->shown_)].value.assign(d->value_.text())) return;
+  for (uint32_t row = 0; row < d->visible_.count(); ++row)
+    if (d->visible_[row] == d->shown_) (void)d->list_.set_item_text(row, 2, d->value_.text());
+  d->sync_parameter_to_diagram(d->shown_);
 }
 
 void ComfyWorkflowEditor::commit_current() {

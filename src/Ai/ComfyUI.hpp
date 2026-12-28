@@ -113,6 +113,7 @@ struct ComfyDiagramRow {
   explicit ComfyDiagramRow(allocators::IAllocator& a) : name(a), value(a) {}
   String name;
   String value;
+  int32_t parameter = -1;      // the index of the value in ComfyParameter form that this row edits, or -1 (a note)
 };
 struct ComfyDiagramNode {
   explicit ComfyDiagramNode(allocators::IAllocator& a) : id(a), type(a), title(a), label(a) {}
@@ -138,6 +139,8 @@ struct ComfyDiagramLink {
   uint32_t color = 0xFF8888AA;
 };
 // The workflow as a diagram to draw: positions and sizes (from a UI workflow, or laid out from an API prompt), groups, links and colors.
+// The workflow as a diagram to draw: positions and sizes (from a UI workflow, or laid out from an API prompt), groups, links and colors. Rows with a
+// parameter index show values that can be edited in place.
 struct ComfyDiagram {
   explicit ComfyDiagram(allocators::IAllocator& a) : nodes(a), rows(a), groups(a), links(a) {}
   List<ComfyDiagramNode> nodes;
