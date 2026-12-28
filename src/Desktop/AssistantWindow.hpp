@@ -16,19 +16,21 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// The Assistant: talks with a language model that runs on this computer. Three pages:
+// The Assistant: talks with a language model that runs on this computer. Four pages:
 //
 //   Conversation   the conversations kept so far, the one that is open, and the line to say something in (Enter sends, Shift+Enter starts a new line). What
 //                  the model does with tools is shown as it happens, and where the user must agree a bar asks "Allow" or "Don't Allow".
 //                  Pictures and recordings can be given to models that see or hear: Attach, a file dropped here, or a picture pasted.
 //   Models         the models on this computer and well-known ones to get: one list, narrowed as you type. Any model of the Ollama library or of Hugging
 //                  Face can be fetched by its name, and a .gguf file of the user's own can be imported. A download can be stopped and goes on later.
+//   ComfyUI        the workflows in /Desktop/Documents/ComfyUI and the ComfyUI repository's templates, to browse and to run or download without the chat.
 //   Settings       the user's own instructions, how long conversations may be, how much memory a model may take, and which tools it may use.
 //
 // The work is done by ai::Assistant (src/Ai/Assistant.hpp) on threads of its own; this window shows its state. Every command is in the menu bar too. Closing
 // the window frees the model's memory once it is done answering.
 #pragma once
 #include "Ai/Assistant.hpp"
+#include "Ai/ComfyUIService.hpp"
 #include "Desktop/AssistantApplications.hpp"
 #include "Desktop/AssistantQuestion.hpp"
 #include "Desktop/ChatView.hpp"
@@ -55,7 +57,7 @@ namespace desktop {
 
 class AssistantWindow : public gui::Frame {
  public:
-  enum Page : int32_t { kConversation, kModels, kSettings };
+  enum Page : int32_t { kConversation, kModels, kComfyUI, kSettings };
 
   explicit AssistantWindow(allocators::IAllocator& allocator);
   ~AssistantWindow();
@@ -116,6 +118,17 @@ class AssistantWindow : public gui::Frame {
   gui::DropDown& context_box() { return context_; }
   gui::TextEditor& instructions_box() { return instructions_; }
   gui::Button& apply_button() { return apply_; }
+  gui::TextBox& comfy_search_box() { return comfy_search_; }
+  gui::ListView& comfy_list() { return comfy_list_; }
+  gui::Paragraph& comfy_details() { return comfy_details_; }
+  gui::TextEditor& comfy_result() { return comfy_result_; }
+  gui::Button& comfy_run_button() { return comfy_run_; }
+  gui::Button& comfy_download_button() { return comfy_download_; }
+  gui::Button& comfy_stop_button() { return comfy_stop_; }
+  gui::Button& comfy_refresh_button() { return comfy_refresh_; }
+  gui::ProgressBar& comfy_progress_bar() { return comfy_progress_; }
+  gui::ContextMenu& comfy_menu() { return comfy_menu_; }
+  StringView comfy_status() const { return comfy_status_.text(); }
   gui::MenuBar& menu_bar() { return menu_; }
   gui::MessageDialog& question() { return ask_; }
   AssistantQuestion& tool_question() { return tool_question_; }
@@ -160,16 +173,36 @@ class AssistantWindow : public gui::Frame {
     Kind kind = Kind::Offered;
     String name;
   };
-  enum class Question : uint8_t { DeleteChat, DeleteModel };
+  // What a row of the ComfyUI page is: a workflow file here (in /Desktop/Documents/ComfyUI), or a template of the repository.
+  struct ComfyRow {
+    enum class Kind : uint8_t { Local, Template };
+    explicit ComfyRow(allocators::IAllocator& a) : name(a), path(a), details(a) {}
+    Kind kind = Kind::Local;
+    String name;      // the file name without ".json" (also the template's name)
+    String path;      // the file, for a workflow here
+    String details;   // what the ComfyUI page says about it below the list
+    bool usable = false;      // a workflow here that can be run
+  };
+  enum class Question : uint8_t { DeleteChat, DeleteModel, ReplaceWorkflow };
 
   void arrange_conversation(const gui::Rect2D& area);
   void arrange_models(const gui::Rect2D& area);
+  void arrange_comfy(const gui::Rect2D& area);
   void arrange_settings(const gui::Rect2D& area);
   void show_conversation();
   void show_chats();
   void read_models();        // the folder of models, then the list
   void show_models();
+  void show_comfy();
   void show_settings();
+  void maybe_load_comfy_templates();      // once, when the ComfyUI page is first opened
+  bool ask_replace_workflow();
+  ComfyRow* selected_comfy_row();
+  bool run_selected_workflow();
+  bool download_selected_workflow();
+  bool start_download_template(StringView name);
+  bool refresh_comfy();
+  void stop_comfy();
   // What the controls for settings say. They report every change, also those show_settings() makes, and (by the window's thread for that) later: a setting is the
   // user's change only where they differ from how they were filled.
   struct Choices {
@@ -224,14 +257,24 @@ class AssistantWindow : public gui::Frame {
   static void on_about(void* self, gui::Control&);
   static void on_answer(void* self, gui::Control&);
   static void on_input(void* self, gui::Control&);
+  static void on_page_changed(void* self, gui::Control&);
+  static void on_comfy_search(void* self, gui::Control&);
+  static void on_comfy_row(void* self, gui::Control&);
+  static void on_comfy_row_activated(void* self, gui::Control&);
+  static void on_comfy_run(void* self, gui::Control&);
+  static void on_comfy_download(void* self, gui::Control&);
+  static void on_comfy_stop(void* self, gui::Control&);
+  static void on_comfy_refresh(void* self, gui::Control&);
 
   allocators::IAllocator& allocator_;
   gui::MenuBar menu_;
   gui::MenuItem *new_item_ = nullptr, *delete_chat_item_ = nullptr, *import_item_ = nullptr, *copy_item_ = nullptr, *details_item_ = nullptr, *stop_item_ = nullptr, *retry_item_ = nullptr, *use_item_ = nullptr,
                 *download_item_ = nullptr, *cancel_item_ = nullptr, *delete_model_item_ = nullptr, *unload_item_ = nullptr, *list_use_item_ = nullptr, *list_download_item_ = nullptr, *list_delete_item_ = nullptr,
                 *chat_delete_item_ = nullptr, *attach_item_ = nullptr, *remove_item_ = nullptr;
+  gui::MenuItem *comfy_run_item_ = nullptr, *comfy_download_item_ = nullptr, *comfy_stop_item_ = nullptr, *comfy_refresh_item_ = nullptr;
+  gui::MenuItem *comfy_menu_run_item_ = nullptr, *comfy_menu_download_item_ = nullptr, *comfy_menu_stop_item_ = nullptr, *comfy_menu_refresh_item_ = nullptr;
   gui::TabControl tabs_;
-  PagePanel conversation_page_, models_page_, settings_page_;
+  PagePanel conversation_page_, models_page_, comfy_page_, settings_page_;
   gui::Label status_;
   // Conversation
   gui::Label chats_label_, model_label_, input_label_, attached_;
@@ -253,6 +296,15 @@ class AssistantWindow : public gui::Frame {
   gui::ContextMenu model_menu_;
   gui::Button use_, download_, import_, delete_, cancel_;
   gui::ProgressBar progress_;
+  // ComfyUI
+  gui::Label comfy_search_label_, comfy_status_;
+  gui::TextBox comfy_search_;
+  gui::ListView comfy_list_;
+  gui::ContextMenu comfy_menu_;
+  gui::Paragraph comfy_details_;
+  gui::TextEditor comfy_result_;
+  gui::Button comfy_run_, comfy_download_, comfy_stop_, comfy_refresh_;
+  gui::ProgressBar comfy_progress_;
   // Settings
   gui::Label instructions_label_, context_label_, memory_label_, device_, tools_label_;
   gui::TextEditor instructions_;
@@ -281,9 +333,14 @@ class AssistantWindow : public gui::Frame {
   List<String> model_names_;                             // of model_
   List<ai::ModelRecord> here_;
   List<ai::ModelStore::Unfinished> stopped_;
+  List<UniquePointer<ComfyRow>> comfy_rows_;      // of comfy_list_
+  ai::ComfyUIServiceStatus comfy_shown_;                         // the last state of the ComfyUI work that is shown
+  uint32_t comfy_workflows_serial_ = 0, comfy_templates_serial_ = 0, comfy_status_serial_ = 0;
+  bool comfy_templates_asked_ = false;
   Choices filled_;      // how show_settings() left them, or the user's last change that was passed on
   bool first_ = true, filling_ = false, details_shown_ = false;
   HandlerThread worker_;                                 // refreshes
+  UniquePointer<ai::ComfyUIService> comfy_;              // the ComfyUI page's work
   UniquePointer<ai::Assistant> assistant_;
 };
 

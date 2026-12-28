@@ -1150,6 +1150,7 @@ add_executable(BOOTX64
   src/Ai/Chat.cpp
   src/Ai/ChatStore.cpp
   src/Ai/ComfyUI.cpp
+  src/Ai/ComfyUIService.cpp
   src/Ai/Compute.cpp
   src/Ai/CpuTensorDevice.cpp
   src/Ai/Engine.cpp

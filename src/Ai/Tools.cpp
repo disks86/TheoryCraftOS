@@ -17,6 +17,7 @@
  */
 
 #include "Ai/Tools.hpp"
+#include "Ai/ComfyUIService.hpp"
 #include "Crypto/Crypto.hpp"
 #include "Desktop/AppMan/InstallFiles.hpp"
 #include "FileSystem/Path.hpp"
@@ -692,108 +693,10 @@ bool add_line(String* out, StringView line) {
   return out->append(line) && out->push_back('\n');
 }
 
-bool workflow_summary(allocators::IAllocator& allocator, const ComfyWorkflow& w, StringView path, String* out) {
-  (void)allocator;
-  out->clear();
-  if (!(out->append("ComfyUI workflow: ") && out->append(path) && out->append("\nFormat: ") && out->append(w.api_format ? "API prompt" : "UI workflow") && out->append("\nNodes: ") &&
-        out->append_uint(w.node_types.count())))
-    return false;
-  if (!w.prompts.empty()) {
-    (void)out->append("\nPrompts:");
-    uint64_t shown = 0;
-    for (const String& p : w.prompts) {
-      if (shown++ >= 6) {
-        (void)out->append("\n- ...");
-        break;
-      }
-      const StringView text = p.view();
-      (void)out->append("\n- \"");
-      (void)out->append(text.first(whole_characters(text, 240)));
-      (void)out->append(text.size() > 240 ? "...\"" : "\"");
-    }
-  }
-  if (!w.models.empty()) {
-    (void)out->append("\nModels needed:");
-    for (const ComfyModelFile& m : w.models) {
-      (void)(out->append("\n- ") && out->append(m.directory.view()) && out->push_back('/') && out->append(m.name.view()));
-      if (m.url.empty()) (void)out->append(" (the workflow has no download address)");
-      else (void)out->append(" (downloadable)");
-    }
-  } else {
-    (void)out->append("\nModels needed: none named by the workflow.");
-  }
-  return true;
-}
-
 bool plain_address(StringView url) {
   if (!url.starts_with("https://") && !url.starts_with("http://")) return false;
   for (const char c : url)
     if (static_cast<uint8_t>(c) <= ' ' || static_cast<uint8_t>(c) > 126) return false;
-  return true;
-}
-
-// True when /object_info lists `value` among the choices of the node input; also true when the input is not a combo list (then the server
-// accepts the name as it is).
-bool server_lists_input(const Value& object_info, StringView type, StringView input, StringView value) {
-  const Value& schema = object_info.get(type);
-  if (!schema.is_object()) return true;      // (a missing node type is reported on its own)
-  const Value& spec_value = schema.get("input").get("required").get(input);
-  const Value& spec = spec_value.defined() ? spec_value : schema.get("input").get("optional").get(input);
-  if (!spec.is_array() || spec.size() == 0) return true;
-  const Value& first = spec.at(0);
-  const Value& choices = first.is_array() ? first : (first.as_text() == StringView("COMBO") && spec.size() > 1 ? spec.at(1).get("options") : Value());
-  if (!choices.is_array()) return true;
-  for (uint64_t i = 0; i < choices.size(); ++i)
-    if (choices.at(i).is_text() && choices.at(i).as_text() == value) return true;
-  return false;
-}
-
-// Names what the ComfyUI server does not have for a workflow: missing node types, missing model files and missing input files.
-bool missing_workflow_report(String* out, const List<ComfyMissing>& missing) {
-  out->clear();
-  bool any_node = false, any_model = false, any_input = false;
-  for (const ComfyMissing& m : missing) {
-    if (m.kind == ComfyMissingKind::NodeType) any_node = true;
-    else if (m.kind == ComfyMissingKind::ModelFile) any_model = true;
-    else any_input = true;
-  }
-  if (!out->append("The ComfyUI server does not have what this workflow needs.")) return false;
-  if (any_node) {
-    if (!out->append("\nMissing node types: ")) return false;
-    bool first = true;
-    for (const ComfyMissing& m : missing) {
-      if (m.kind != ComfyMissingKind::NodeType) continue;
-      if (!first && !out->append(", ")) return false;
-      if (!out->append(m.node_type.view())) return false;
-      first = false;
-    }
-    if (!out->push_back('.')) return false;
-  }
-  if (any_model) {
-    if (!out->append("\nMissing model files: ")) return false;
-    bool first = true;
-    for (const ComfyMissing& m : missing) {
-      if (m.kind != ComfyMissingKind::ModelFile) continue;
-      if (!first && !out->append(", ")) return false;
-      if (!m.folder.empty() && !(out->append(m.folder.view()) && out->push_back('/'))) return false;
-      if (!out->append(m.name.view())) return false;
-      if (!m.node_type.empty() && !(out->append(" (") && out->append(m.node_type.view()) && out->push_back(')'))) return false;
-      first = false;
-    }
-    if (!out->push_back('.')) return false;
-  }
-  if (any_input) {
-    if (!out->append("\nMissing input files: ")) return false;
-    bool first = true;
-    for (const ComfyMissing& m : missing) {
-      if (m.kind != ComfyMissingKind::InputFile) continue;
-      if (!first && !out->append(", ")) return false;
-      if (!out->append(m.name.view())) return false;
-      if (!m.node_type.empty() && !(out->append(" (") && out->append(m.node_type.view()) && out->push_back(')'))) return false;
-      first = false;
-    }
-    if (!out->push_back('.')) return false;
-  }
   return true;
 }
 
@@ -838,30 +741,13 @@ bool ToolBox::comfy_open(const Value& arguments, String* out) const {
   if (!shared::read_text_file(*host_.files, allocator_, path.view(), 64ull << 20, &text)) return failed(out, "Could not read", path.view(), "it does not exist or is too long");
   ComfyWorkflow workflow(allocator_);
   if (!parse_comfy_workflow(allocator_, text.view(), &workflow, &error)) return out->append("Could not open the ComfyUI workflow: ") && out->append(error.view()) && out->append("."), false;
-  return workflow_summary(allocator_, workflow, path.view(), out);
+  return comfy_workflow_summary(workflow, path.view(), out);
 }
 
 bool ToolBox::comfy_download_workflow(const Value& arguments, const bool* cancel, String* out) const {
-  if (!host_.files || !host_.network) return out->append("There is no network or file system."), false;
-  (void)cancel;
-  const StringView name = arguments.get("name").as_text();
-  if (!comfy_valid_template_name(name)) return out->append("That is not a valid ComfyUI workflow name."), false;
-  String url(allocator_), body(allocator_), error(allocator_);
-  if (!(url.append(kComfyUITemplatesUrl) && url.append(name) && url.append(".json"))) return out->append("There is not enough memory."), false;
-  uint32_t status = 0;
-  if (!host_.network->fetch(url.view(), "application/json", 32ull << 20, &body, &status)) return failed(out, "Could not fetch", url.view(), host_.network->last_error());
-  if (status == 0 || status >= 400) return out->append("The ComfyUI repository answered with error ") && out->append_uint(status) && out->append(" for ") && out->append(name) && out->append("."), false;
-  ComfyWorkflow workflow(allocator_);
-  if (!parse_comfy_workflow(allocator_, body.view(), &workflow, &error)) return out->append("What the repository sent is not a ComfyUI workflow: ") && out->append(error.view()) && out->append("."), false;
-  String folder(allocator_), target(allocator_);
-  if (!(folder.assign(layout::kComfyUIWorkflows) && shared::make_folders(*host_.files, folder.view()) && target.assign(folder.view()) && target.push_back('/') && target.append(name) && target.append(".json") &&
-        shared::write_text_file(*host_.files, target.view(), body.view())))
-    return out->append("Could not save the workflow in ") && out->append(layout::kComfyUIWorkflows) && out->append("."), false;
-  out->clear();
-  (void)(out->append("Downloaded the ComfyUI workflow \"") && out->append(name) && out->append("\" to ") && out->append(target.view()) && out->append(".\n\n"));
-  String summary(allocator_);
-  if (workflow_summary(allocator_, workflow, target.view(), &summary)) (void)out->append(summary.view());
-  return true;
+  ComfyUIHost host;
+  host.files = host_.files, host.network = host_.network, host.server = host_.comfyui_server, host.folder = host_.comfyui_folder;
+  return comfy_download_workflow_template(host, allocator_, arguments.get("name").as_text(), cancel, out);
 }
 
 bool ToolBox::comfy_download_model(const Value& arguments, const bool* cancel, String* out) const {
@@ -926,224 +812,9 @@ bool ToolBox::comfy_download_model(const Value& arguments, const bool* cancel, S
 }
 
 bool ToolBox::comfy_run(const Value& arguments, const bool* cancel, String* out) const {
-  if (!host_.files || !host_.network) return out->append("There is no network or file system."), false;
-  String path(allocator_), text(allocator_), server(allocator_), error(allocator_);
-  if (!clean_path(arguments.get("path").as_text(), &path)) return out->append("The path is not valid."), false;
-  if (is_within(path, layout::kAssistantFolder)) return out->append("The assistant's own files cannot be used."), false;
-  if (!shared::read_text_file(*host_.files, allocator_, path.view(), 64ull << 20, &text)) return failed(out, "Could not read", path.view(), "it does not exist or is too long");
-  ComfyWorkflow workflow(allocator_);
-  if (!parse_comfy_workflow(allocator_, text.view(), &workflow, &error)) return out->append("Could not open the ComfyUI workflow: ") && out->append(error.view()) && out->append("."), false;
-  if (!comfy_normalize_server(host_.comfyui_server, &server)) return out->append("The ComfyUI server address is not valid."), false;
-  Value object_info;
-  if (!comfy_fetch_object_info(*host_.network, allocator_, server.view(), &object_info, &error))
-    return out->append("Could not talk to the ComfyUI server at ") && out->append(server.view()) && out->append(": ") && out->append(error.view()) && out->append(" Is ComfyUI running?"), false;
-  // Check the workflow before anything is uploaded or queued: name every node type and model file the server does not have.
-  List<ComfyMissing> missing(allocator_);
-  Value prompt;
-  if (!comfy_check_prompt(allocator_, workflow, object_info, &prompt, missing, &error))
-    return out->append("Could not make a prompt from the workflow: ") && out->append(error.view()), false;
-  // Pictures, videos and sounds that loader nodes name must be files on this computer (ComfyUI's input folder, or /Desktop by a full path or by
-  // a name in the matching /Desktop folder) or files the server lists for that node input. Names found nowhere are reported by name.
-  String input_folder(allocator_);
-  if (!(input_folder.assign(host_.comfyui_folder) && input_folder.append("/input"))) return out->append("There is not enough memory."), false;
-  const auto is_file = [&](StringView path) {
-    filesystem::DirectoryEntry entry;
-    return host_.files->stat(path, &entry) == Status::Ok && entry.type == filesystem::NodeType::File;
-  };
-  const auto media_folder = [](StringView type, StringView* field, StringView* desktop_folder) {
-    if (type == "LoadImage" || type == "LoadImageMask") *field = "image", *desktop_folder = layout::kPictures;
-    else if (type == "LoadVideo") *field = "file", *desktop_folder = layout::kVideo;
-    else if (type == "VHS_LoadVideo") *field = "video", *desktop_folder = layout::kVideo;
-    else if (type == "LoadAudio") *field = "audio", *desktop_folder = layout::kAudio;
-    else return false;
-    return true;
-  };
-  // 1 = file on this computer (in *source), 0 = not here, -1 = path not valid, -2 = path outside /Desktop and ComfyUI's input folder.
-  const auto find_local = [&](StringView named, StringView desktop_folder, String* source) -> int {
-    if (named.starts_with("/") || named.starts_with("~")) {
-      if (!clean_path(named, source)) return -1;
-      if (!is_within(source->view(), layout::kDesktop) && !is_within(source->view(), input_folder.view())) return -2;
-      return is_file(source->view()) ? 1 : 0;
-    }
-    const auto find_in = [&](StringView base) {
-      String joined(allocator_), cleaned(allocator_);
-      if (!(joined.assign(base) && joined.push_back('/') && joined.append(named)) || !clean_path(joined.view(), &cleaned)) return false;
-      if (!is_within(cleaned.view(), base) || !is_file(cleaned.view())) return false;
-      *source = util::move(cleaned);
-      return true;
-    };
-    return find_in(input_folder.view()) || find_in(desktop_folder) || find_in(layout::kDesktop) ? 1 : 0;
-  };
-  for (uint64_t i = 0; i < prompt.size(); ++i) {
-    const Value& node = prompt.at(i);
-    const StringView type = node.get("class_type").as_text();
-    StringView field, desktop_folder;
-    if (!media_folder(type, &field, &desktop_folder)) continue;
-    const StringView named = node.get("inputs").get(field).as_text();
-    if (named.empty() || named.find('\0') != StringView::npos) continue;
-    String source(allocator_);
-    const int local = find_local(named, desktop_folder, &source);
-    if (local == -1) return out->append("The workflow names an input file with a path that is not valid."), false;
-    if (local == -2)
-      return out->append("The workflow names an input file outside your files and ComfyUI's input folder: ") && out->append(source.view()) && out->append("."), false;
-    if (local == 1 || server_lists_input(object_info, type, field, named)) continue;
-    bool seen = false;
-    for (const ComfyMissing& m : missing)
-      if (m.kind == ComfyMissingKind::InputFile && m.name == named) seen = true;
-    if (seen) continue;
-    ComfyMissing m(allocator_);
-    m.kind = ComfyMissingKind::InputFile;
-    if (!m.node_type.assign(type) || !m.name.assign(named) || !missing.push_back(util::move(m))) return out->append("There is not enough memory."), false;
-  }
-  if (!missing.empty()) return (void)missing_workflow_report(out, missing), false;
-  // Files on this computer are uploaded before the prompt is queued.
-  for (uint64_t i = 0; i < prompt.size(); ++i) {
-    Value node = prompt.at(i);
-    const StringView type = node.get("class_type").as_text();
-    StringView field, desktop_folder;
-    if (!media_folder(type, &field, &desktop_folder)) continue;
-    const StringView named = node.get("inputs").get(field).as_text();
-    if (named.empty() || named.find('\0') != StringView::npos) continue;
-    String source(allocator_);
-    if (find_local(named, desktop_folder, &source) != 1) continue;
-    UniquePointer<filesystem::IFile> file;
-    if (host_.files->open_file(source.view(), filesystem::OpenMode::Read, &file) != Status::Ok) return out->append("Could not read the file ") && out->append(source.view()) && out->append("."), false;
-    const uint64_t size = file->size();
-    if (size > (512ull << 20)) return out->append("The file ") && out->append(source.view()) && out->append(" is too large to upload."), false;
-    ByteBuffer bytes(allocator_);
-    if (!bytes.append_unwritten(size)) return out->append("There is not enough memory to upload the file."), false;
-    uint64_t got = 0;
-    if (file->read(0, bytes.writable_view(), &got) != Status::Ok || got != size) return out->append("Could not read the file ") && out->append(source.view()) && out->append("."), false;
-    file.reset();
-    String stored(allocator_);
-    if (!comfy_upload_file(*host_.network, allocator_, server.view(), source.view(), bytes.view(), &stored, &error))
-      return out->append("Could not upload the file to ComfyUI: ") && out->append(error.view()), false;
-    Value inputs = node.get("inputs"), uploaded;
-    if (!(uploaded = Value::text(allocator_, stored.view())).defined() || !inputs.set(field, uploaded) || !node.set("inputs", inputs))
-      return out->append("There is not enough memory."), false;
-  }
-  String prompt_id(allocator_);
-  if (!comfy_submit_prompt(*host_.network, allocator_, server.view(), prompt, &prompt_id, &error)) return out->append("ComfyUI did not take the workflow: ") && out->append(error.view()), false;
-  constexpr uint32_t kMaxPolls = 18000;      // (an hour at 200 ms)
-  Value entry;
-  bool finished = false;
-  for (uint32_t poll = 0; poll < kMaxPolls; ++poll) {
-    if (cancel && __atomic_load_n(cancel, __ATOMIC_RELAXED)) {
-      String stop_error(allocator_);
-      if (!comfy_cancel_prompt(*host_.network, allocator_, server.view(), prompt_id.view(), &stop_error))
-        return out->append("Stopped waiting for ComfyUI to run the workflow, but the job could not be stopped on the server: ") && out->append(stop_error.view()), false;
-      return out->append("Stopped waiting for ComfyUI to run the workflow. ComfyUI was asked to stop the job."), false;
-    }
-    Value history;
-    bool done = false, failed_flag = false;
-    String why(allocator_);
-    if (!comfy_get_history(*host_.network, allocator_, server.view(), prompt_id.view(), &history, &done, &failed_flag, &why))
-      return out->append("Could not ask ComfyUI how the workflow is doing: ") && out->append(why.view()), false;
-    if (failed_flag) return out->append(why.view().empty() ? StringView("ComfyUI could not run the workflow.") : why.view()), false;
-    if (done) {
-      entry = history;
-      finished = true;
-      break;
-    }
-    kernel::sleep_us(200000);
-  }
-  if (!finished) return out->append("ComfyUI did not finish the workflow in time. It is still queued as ") && out->append(prompt_id.view()) && out->append("."), false;
-  // Saves what came out: pictures, sounds and videos, each in the user's folder for it.
-  String saved(allocator_), failed_files(allocator_);
-  uint32_t kept = 0;
-  const Value& outputs = entry.get("outputs");
-  const auto has_text = [](StringView text, StringView word) {
-    if (word.empty() || word.size() > text.size()) return false;
-    for (uint64_t i = 0; i + word.size() <= text.size(); ++i) {
-      uint64_t j = 0;
-      while (j < word.size() && lower(text[i + j]) == lower(word[j])) ++j;
-      if (j == word.size()) return true;
-    }
-    return false;
-  };
-  const auto folder_for = [&](StringView key, StringView filename) {
-    StringView ext;
-    const uint64_t dot = filename.rfind('.');
-    if (dot != StringView::npos && dot + 1 < filename.size() && filename.size() - dot <= 9) ext = filename.without_prefix(dot + 1);
-    char low[9] = {};
-    for (uint64_t i = 0; i < ext.size(); ++i) low[i] = lower(ext[i]);
-    const StringView e(low, ext.size());
-    const bool audio = has_text(key, "audio") || e == "mp3" || e == "wav" || e == "flac" || e == "ogg" || e == "m4a" || e == "aac" || e == "opus" || e == "aiff";
-    const bool video = !audio && (has_text(key, "video") || e == "mp4" || e == "webm" || e == "mov" || e == "mkv" || e == "avi" || e == "m4v" || e == "mpeg" || e == "mpg");
-    if (audio) return "Audio";
-    if (video) return "Video";
-    return "Pictures";
-  };
-  for (uint64_t o = 0; o < outputs.size(); ++o) {
-    const Value& node = outputs.at(o);
-    for (uint64_t k = 0; k < node.size(); ++k) {
-      const StringView key = node.key_at(k);
-      if (key == "input_images") continue;      // previews of what went in, not results
-      const Value& files_here = node.at(k);
-      for (uint64_t j = 0; files_here.is_array() && j < files_here.size(); ++j) {
-        const Value& item = files_here.at(j);
-        const StringView filename = item.get("filename").as_text();
-        if (filename.empty()) continue;
-        String name(allocator_);
-        const uint64_t slash = filename.rfind('/');
-        if (!name.assign(slash == StringView::npos ? filename : filename.without_prefix(slash + 1)) || !filesystem::valid_name(name.view()) || filesystem::is_dot(name.view())) continue;
-        const uint64_t dot = name.view().rfind('.');
-        StringView ext;
-        if (dot != StringView::npos && dot + 1 < name.size() && name.size() - dot <= 9) ext = name.view().without_prefix(dot + 1);
-        char low_ext[9] = {};
-        for (uint64_t i = 0; i < ext.size(); ++i) low_ext[i] = lower(ext[i]);
-        const StringView e(low_ext, ext.size());
-        const bool known_media = e == "png" || e == "jpg" || e == "jpeg" || e == "webp" || e == "bmp" || e == "gif" || e == "tif" || e == "tiff" || e == "mp3" || e == "wav" || e == "flac" ||
-                                 e == "ogg" || e == "m4a" || e == "aac" || e == "opus" || e == "aiff" || e == "mp4" || e == "webm" || e == "mov" || e == "mkv" || e == "avi" || e == "m4v" ||
-                                 e == "mpeg" || e == "mpg";
-        const bool known_key = key == "images" || key == "gifs" || key == "audio" || key == "video";
-        if (!known_media && !known_key) continue;
-        String url(allocator_), enc(allocator_);
-        if (!(url.assign(server.view()) && url.append("/view?filename=") && comfy_url_encode(filename, &enc) && url.append(enc.view()) && url.append("&subfolder=") &&
-              comfy_url_encode(item.get("subfolder").as_text(), &enc) && url.append(enc.view()) && url.append("&type=") &&
-              comfy_url_encode(item.get("type").as_text().empty() ? StringView("output") : item.get("type").as_text(), &enc) && url.append(enc.view())))
-          return out->append("There is not enough memory."), false;
-        String bytes(allocator_);
-        uint32_t status = 0;
-        if (!host_.network->fetch(url.view(), "*/*", 512ull << 20, &bytes, &status) || status == 0 || status >= 400) {
-          (void)(failed_files.append("\n  ") && failed_files.append(filename) && failed_files.append(" (could not be fetched from ComfyUI)"));
-          continue;
-        }
-        String folder(allocator_);
-        if (!(folder.assign(layout::kDesktop) && folder.push_back('/') && folder.append(folder_for(key, filename)) && shared::make_folders(*host_.files, folder.view()))) {
-          (void)(failed_files.append("\n  ") && failed_files.append(filename) && failed_files.append(" (could not make the folder for it)"));
-          continue;
-        }
-        const StringView stem = dot == StringView::npos || dot == 0 ? name.view() : name.view().first(dot);
-        const StringView extension = dot == StringView::npos || dot == 0 ? StringView() : name.view().without_prefix(dot);
-        String target(allocator_);
-        filesystem::DirectoryEntry existing;
-        for (uint32_t n = 0; n < 1000; ++n) {
-          if (!(target.assign(folder.view()) && target.push_back('/') && target.append(stem) && (n == 0 || (target.push_back('-') && target.append_uint(n))) && target.append(extension))) return out->append("There is not enough memory."), false;
-          if (host_.files->stat(target.view(), &existing) == Status::NotFound) break;
-        }
-        UniquePointer<filesystem::IFile> file;
-        uint64_t done = 0;
-        Status s = host_.files->open_file(target.view(), filesystem::OpenMode::CreateTruncate, &file);
-        if (s == Status::Ok) s = file->write(0, ConstByteView(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()), &done);
-        if (s == Status::Ok && done != bytes.size()) s = Status::NoSpace;
-        if (s == Status::Ok) s = file->flush();
-        file.reset();
-        if (s != Status::Ok) {
-          (void)host_.files->remove(target.view());
-          (void)(failed_files.append("\n  ") && failed_files.append(filename) && failed_files.append(" (could not be saved)"));
-          continue;
-        }
-        ++kept;
-        if (!(saved.append("\n  ") && saved.append(target.view()))) return out->append("There is not enough memory."), false;
-      }
-    }
-  }
-  out->clear();
-  (void)(out->append("ComfyUI ran the workflow (job ") && out->append(prompt_id.view()) && out->append(")."));
-  if (kept) (void)(out->append("\nSaved files:") && out->append(saved.view()));
-  else (void)out->append("\nNo files came out of it.");
-  if (!failed_files.empty()) (void)(out->append("\nNot saved:") && out->append(failed_files.view()));
+  ComfyUIHost host;
+  host.files = host_.files, host.network = host_.network, host.server = host_.comfyui_server, host.folder = host_.comfyui_folder;
+  if (!comfy_run_workflow_file(host, allocator_, arguments.get("path").as_text(), cancel, nullptr, nullptr, out)) return false;
   if (out->size() > max_result_) out->truncate(whole_characters(out->view(), max_result_));
   return true;
 }

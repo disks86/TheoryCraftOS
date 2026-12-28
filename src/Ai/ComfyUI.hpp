@@ -87,6 +87,8 @@ struct ComfyWorkflow {
 [[nodiscard]] bool parse_comfy_template_index(allocators::IAllocator& allocator, StringView text, List<ComfyTemplate>* out, String* error);
 // Those templates in which every word of `query` occurs (in name, title, description, category, models or tags), in any case. No words: all.
 [[nodiscard]] bool search_comfy_templates(const List<ComfyTemplate>& all, StringView query, uint64_t limit, List<const ComfyTemplate*>* out);
+// A few lines about a workflow: its format, number of node types, prompts and the models it names, as open_comfyui_workflow shows it.
+[[nodiscard]] bool comfy_workflow_summary(const ComfyWorkflow& workflow, StringView path, String* out);
 
 // Converts a UI-format workflow into an API prompt using the server's /object_info. Subgraphs, reroutes, primitive nodes, Get/Set nodes, muted nodes and
 // bypassed nodes are handled. False (with a reason in *error) if a node type is unknown, an input is missing, or the workflow is damaged.

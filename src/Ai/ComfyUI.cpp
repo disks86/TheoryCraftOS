@@ -1667,4 +1667,46 @@ bool comfy_upload_file(IModelNetwork& network, allocators::IAllocator& allocator
   return true;
 }
 
+namespace {
+
+uint64_t whole_prefix(StringView text, uint64_t most) {
+  if (text.size() <= most) return text.size();
+  while (most > 0 && (static_cast<uint8_t>(text[most]) & 0xC0) == 0x80) --most;
+  return most;
+}
+
+}  // namespace
+
+bool comfy_workflow_summary(const ComfyWorkflow& w, StringView path, String* out) {
+  out->clear();
+  if (!(out->append("ComfyUI workflow: ") && out->append(path) && out->append("\nFormat: ") && out->append(w.api_format ? "API prompt" : "UI workflow") && out->append("\nNodes: ") &&
+        out->append_uint(w.node_types.count())))
+    return false;
+  if (!w.prompts.empty()) {
+    (void)out->append("\nPrompts:");
+    uint64_t shown = 0;
+    for (const String& p : w.prompts) {
+      if (shown++ >= 6) {
+        (void)out->append("\n- ...");
+        break;
+      }
+      const StringView text = p.view();
+      (void)out->append("\n- \"");
+      (void)out->append(text.first(whole_prefix(text, 240)));
+      (void)out->append(text.size() > 240 ? "...\"" : "\"");
+    }
+  }
+  if (!w.models.empty()) {
+    (void)out->append("\nModels needed:");
+    for (const ComfyModelFile& m : w.models) {
+      (void)(out->append("\n- ") && out->append(m.directory.view()) && out->push_back('/') && out->append(m.name.view()));
+      if (m.url.empty()) (void)out->append(" (the workflow has no download address)");
+      else (void)out->append(" (downloadable)");
+    }
+  } else {
+    (void)out->append("\nModels needed: none named by the workflow.");
+  }
+  return true;
+}
+
 }  // namespace ai

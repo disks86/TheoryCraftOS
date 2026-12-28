@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 #include "Ai/ComfyUI.hpp"
+#include "Ai/ComfyUIService.hpp"
 #include "Ai/Tools.hpp"
 #include "Crypto/Crypto.hpp"
 #include "Desktop/AppMan/InstallFiles.hpp"
@@ -685,6 +686,101 @@ static void test_tools() {
   run("run_comfyui_workflow", R"({"path":"/Desktop/Documents/bad.json"})", false);
 }
 
+// --- The service behind the ComfyUI page -------------------------------------
+
+static void test_service() {
+  filesystem::RamFileSystem fs(g_pool);
+  for (const char* folder : {"/Desktop", "/Desktop/Documents", "/Desktop/Documents/ComfyUI", "/Desktop/Pictures", "/AppStore"}) CHECK(fs.create_directory(folder) == Status::Ok);
+  const char* work = R"({"nodes":[{"id":1,"type":"LoadImage","widgets_values":["in.png"],"outputs":[{"type":"IMAGE"}]},{"id":2,"type":"SaveImage","inputs":[{"name":"images","type":"IMAGE","link":1}],"widgets_values":["x"]}],"links":[[1,1,0,2,0,"IMAGE"]]})";
+  put(fs, "/Desktop/Documents/ComfyUI/good.json", work);
+  put(fs, "/Desktop/Documents/ComfyUI/bad.json", "{not json");
+  put(fs, "/Desktop/Documents/ComfyUI/notes.txt", "ignored");
+  put(fs, "/AppStore/private.json", work);
+
+  FakeNet net;
+  const std::string server = "http://127.0.0.1:8188";
+  net.gets[kComfyUITemplatesIndexUrl] =
+      R"([{"category":"image","title":"Image","templates":[{"name":"image_demo","title":"Demo Image","description":"Makes a picture","mediaType":"image","models":["clip.safetensors"],"tags":["demo"]}]}])";
+  net.gets[std::string(kComfyUITemplatesUrl) + "image_demo.json"] = work;
+  net.gets[server + "/object_info"] =
+      R"({"LoadImage":{"input":{"required":{"image":[["in.png"]]}},"input_order":{"required":["image"]}},)"
+      R"("SaveImage":{"input":{"required":{"images":["IMAGE"],"filename_prefix":["STRING",{"default":"ComfyUI"}]}},"input_order":{"required":["images","filename_prefix"]}},)"
+      R"("CLIPTextEncode":{"input":{"required":{"text":["STRING",{"multiline":true}]}},"input_order":{"required":["text"]}}})";
+  net.gets[server + "/history/job-1"] =
+      R"({"job-1":{"outputs":{"2":{"images":[{"filename":"out.png","subfolder":"","type":"output"}]}},"status":{"status_str":"success","completed":true,"messages":[]}}})";
+  net.gets[server + "/view?filename=out.png&subfolder=&type=output"] = "PNGDATA";
+  net.posts[server + "/prompt"] = {200, R"({"prompt_id":"job-1","number":1,"node_errors":{}})"};
+  net.posts[server + "/queue"] = {200, "{}"};
+  net.posts[server + "/interrupt"] = {200, "{}"};
+
+  ComfyUIHost host;
+  host.files = &fs, host.network = &net;
+  uint32_t changes = 0;
+  host.changed = [](void* c) { ++*static_cast<uint32_t*>(c); };
+  host.context = &changes;
+  ComfyUIService service(g_pool, host);
+  service.start();
+  ComfyUIServiceStatus st(g_pool);
+  CHECK(service.status(&st) && st.job == ComfyUIJob::None && st.workflows_serial == 1 && !st.templates_loaded && !st.failed);
+  bool good = false, bad = false, sorted = true;
+  std::string previous;
+  service.with_workflows([&](ArrayView<const ComfyUILocalWorkflow> list) {
+    CHECK(list.size() == 2);      // (notes.txt is not a workflow)
+    for (const ComfyUILocalWorkflow& w : list) {
+      const std::string name = str(w.name.view());
+      sorted &= previous.empty() || previous <= name;
+      previous = name;
+      if (w.name == "good") {
+        good = w.valid() && str(w.details.view()).find("ComfyUI workflow") != std::string::npos && str(w.details.view()).find("in.png") == std::string::npos &&
+               str(w.brief.view()).find("UI workflow") != std::string::npos && str(w.brief.view()).find("2 node types") != std::string::npos;
+      }
+      if (w.name == "bad") bad = !w.valid() && str(w.problem.view()).find("not a workflow") != std::string::npos && str(w.brief.view()) == "Not a workflow";
+    }
+  });
+  CHECK(good && bad && sorted);
+
+  // The list of templates comes from the network; without it the reason is kept; with it the templates can be searched.
+  net.offline = true;
+  CHECK(service.load_templates() && service.status(&st) && st.job == ComfyUIJob::None && st.failed && !st.templates_loaded && str(st.result.view()).find("Could not fetch") != std::string::npos);
+  CHECK(changes > 0);
+  net.offline = false;
+  const uint32_t before_serial = st.status_serial;
+  CHECK(service.load_templates() && service.status(&st) && st.templates_loaded && !st.failed && st.status_serial > before_serial && str(st.result.view()).find("Loaded 1") != std::string::npos);
+  List<const ComfyTemplate*> found(g_pool);
+  CHECK(service.search_templates("demo", 10, &found) && found.count() == 1 && str(found[0]->name) == "image_demo");
+  CHECK(service.search_templates("nothing", 10, &found) && found.count() == 0);
+
+  // A template is downloaded into the folder of workflows and appears in the list.
+  CHECK(!service.download_template("../evil"));
+  CHECK(service.download_template("image_demo") && service.status(&st) && st.job == ComfyUIJob::None && !st.failed && str(st.result.view()).find("Downloaded the ComfyUI workflow") != std::string::npos &&
+        exists(fs, "/Desktop/Documents/ComfyUI/image_demo.json"));
+  uint64_t count = 0;
+  service.with_workflows([&](ArrayView<const ComfyUILocalWorkflow> list) { count = list.size(); });
+  CHECK(count == 3 && st.workflows_serial > 1);
+
+  // Running a workflow here: only files under /Desktop, and only a workflow file.
+  CHECK(!service.run_workflow("/AppStore/private.json"));
+  CHECK(!service.run_workflow("/Desktop/Documents/ComfyUI/nope.json"));
+  CHECK(!service.run_workflow("/Desktop/Documents/ComfyUI"));
+  CHECK(service.run_workflow("/Desktop/Documents/ComfyUI/good.json") && service.status(&st) && st.job == ComfyUIJob::None && !st.failed &&
+        str(st.result.view()).find("ComfyUI ran the workflow") != std::string::npos && exists(fs, "/Desktop/Pictures/out.png") && get(fs, "/Desktop/Pictures/out.png") == "PNGDATA");
+  // A workflow that cannot be read or run says why.
+  CHECK(service.run_workflow("/Desktop/Documents/ComfyUI/bad.json") && service.status(&st) && st.failed && str(st.result.view()).find("Could not open the ComfyUI workflow") != std::string::npos);
+  put(fs, "/Desktop/Documents/missing.json", R"({"nodes":[{"id":1,"type":"GhostNode","widgets_values":[]}],"links":[]})");
+  CHECK(service.run_workflow("/Desktop/Documents/missing.json") && service.status(&st) && st.failed && str(st.result.view()).find("Missing node types: GhostNode") != std::string::npos);
+  // Refresh reads the folder again.
+  put(fs, "/Desktop/Documents/ComfyUI/another.json", work);
+  const uint32_t workflows_before = st.workflows_serial;
+  CHECK(service.refresh_workflows());
+  CHECK(service.status(&st) && st.workflows_serial == workflows_before + 1);
+  service.with_workflows([&](ArrayView<const ComfyUILocalWorkflow> list) { count = list.size(); });
+  CHECK(count == 4);
+  // Without a network, templates and downloads are refused and the reason is kept.
+  net.offline = true;
+  CHECK(service.run_workflow("/Desktop/Documents/ComfyUI/good.json") && service.status(&st) && st.failed && str(st.result.view()).find("Is ComfyUI running?") != std::string::npos);
+  net.offline = false;
+}
+
 // --- Damaged workflows -------------------------------------------------------
 
 static void test_damaged() {
@@ -725,6 +821,7 @@ int main() {
   test_parse();
   test_convert();
   test_tools();
+  test_service();
   test_damaged();
   printf("%s: %d checks, %d failed\n", g_failed ? "FAILED" : "PASSED", g_checks, g_failed);
   return g_failed ? 1 : 0;

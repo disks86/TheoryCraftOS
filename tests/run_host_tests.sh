@@ -98,7 +98,7 @@ ai_files="src/Media/Image.cpp src/Media/ImageCodecs.cpp src/Media/Image/*.cpp sr
           src/Midi/MidiFile.cpp src/Midi/MidiStream.cpp src/Midi/SoftwareSynth.cpp src/Hardware/VideoCodec/ColorConvert.cpp src/Hardware/VideoCodec/VideoFrameBuffer.cpp src/Hardware/VideoCodec/VideoTypes.cpp \
           src/Hardware/VideoCodec/Software/JpegDecoder.cpp src/Hardware/VideoCodec/Software/JpegEncoder.cpp"
 ai_spirv="src/Graphics/Graphics3D/Venus/TgsiText.cpp src/Graphics/Graphics3D/Venus/TgsiSpirv.cpp src/Graphics/Graphics3D/Venus/Spirv.cpp"
-ai_service="src/Ai/Chat.cpp src/Ai/ChatStore.cpp src/Ai/ComfyUI.cpp src/Ai/Template.cpp src/Ai/Tools.cpp src/Ai/Assistant.cpp src/Ai/ModelName.cpp src/Ai/ModelStore.cpp src/Ai/ModelDownload.cpp src/Ai/ModelCatalog.cpp \
+ai_service="src/Ai/Chat.cpp src/Ai/ChatStore.cpp src/Ai/ComfyUI.cpp src/Ai/ComfyUIService.cpp src/Ai/Template.cpp src/Ai/Tools.cpp src/Ai/Assistant.cpp src/Ai/ModelName.cpp src/Ai/ModelStore.cpp src/Ai/ModelDownload.cpp src/Ai/ModelCatalog.cpp \
             src/Ai/Value.cpp"
 ai_src="$ai_engine $ai_media $ai_spirv $ai_service"      # (what the desktop's windows need)
 # The offline maps (src/Maps; docs/Maps.md), without the HTTP client; what they take from the assistant's model store (checksums, progress) and the rest of the system.
@@ -458,7 +458,7 @@ for t in "${WANTED[@]}"; do
         ASAN_OPTIONS="detect_leaks=0" UBSAN_OPTIONS="halt_on_error=1" TSAN_OPTIONS="halt_on_error=1" "$out/EducationThreadTest"
       done ;;
     AiTemplateTest) build_and_run AiTemplateTest tests/AiTemplateTest.cpp tests/KernelStubs.cpp src/Ai/Template.cpp src/Ai/Value.cpp src/Script/Number.cpp src/Math/FloatMath.cpp ;;
-    ComfyUITest) build_and_run ComfyUITest tests/ComfyUITest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Ai/ComfyUI.cpp src/Ai/Tools.cpp src/Ai/Value.cpp src/Script/Number.cpp src/Math/FloatMath.cpp \
+    ComfyUITest) build_and_run ComfyUITest tests/ComfyUITest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Ai/ComfyUI.cpp src/Ai/ComfyUIService.cpp src/Ai/Tools.cpp src/Ai/Value.cpp src/Script/Number.cpp src/Math/FloatMath.cpp \
                     src/Crypto/Crypto.cpp src/Desktop/AppMan/InstallFiles.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/FileSystem/ChangeWatch.cpp ;;
     SpreadsheetFormatsTest) build_and_run SpreadsheetFormatsTest tests/SpreadsheetFormatsTest.cpp tests/KernelStubs.cpp src/Spreadsheet/*.cpp src/FileSystem/FileSystemTypes.cpp $word_formats src/Script/Number.cpp src/Math/FloatMath.cpp ;;
     AmlTest) build_and_run AmlTest tests/AmlTest.cpp tests/KernelStubs.cpp src/Hardware/Acpi/AmlInterpreter.cpp src/Hardware/Acpi/EmbeddedController.cpp src/Hardware/Acpi/AcpiTables.cpp src/Hardware/Battery/AcpiBattery.cpp src/Kernel/Sync.cpp ;;

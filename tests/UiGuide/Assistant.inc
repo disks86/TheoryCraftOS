@@ -35,12 +35,43 @@ struct Machine {
   static uint64_t seconds(void*) { return 1797327000; }
 };
 
-// A network without a server.
+// The ComfyUI workflow of the pretended repository and server: LoadImage -> SaveImage, with in.png on the server.
+constexpr const char* kComfyWorkflow = R"({"nodes":[{"id":1,"type":"LoadImage","widgets_values":["in.png"],"outputs":[{"type":"IMAGE"}]},{"id":2,"type":"SaveImage","inputs":[{"name":"images","type":"IMAGE","link":1}],"widgets_values":["x"]}],"links":[[1,1,0,2,0,"IMAGE"]]})";
+constexpr const char* kComfyIndex = R"([{"category":"image","title":"Image","templates":[{"name":"image_demo","title":"Demo Image","description":"Makes a picture","mediaType":"image","models":["clip.safetensors"],"tags":["demo"]}]}])";
+constexpr const char* kComfyObjectInfo =
+    R"({"LoadImage":{"input":{"required":{"image":[["in.png"]]}},"input_order":{"required":["image"]}},)"
+    R"("SaveImage":{"input":{"required":{"images":["IMAGE"],"filename_prefix":["STRING",{"default":"ComfyUI"}]}},"input_order":{"required":["images","filename_prefix"]}},)"
+    R"("CLIPTextEncode":{"input":{"required":{"text":["STRING",{"multiline":true}]}},"input_order":{"required":["text"]}}})";
+constexpr const char* kComfyServer = "http://127.0.0.1:8188";
+
+// A network without a server, but with a pretended ComfyUI server and repository. Only other addresses count as asked (asked,
+// last), so the checks for web pages stay as they are.
 struct NoNetwork final : ai::IModelNetwork {
   uint32_t asked = 0;
   std::string last;
-  bool fetch(StringView url, StringView, uint64_t, String*, uint32_t* status) override { return ++asked, last = std::string(url.data(), url.size()), *status = 0, false; }
-  bool post(StringView, StringView, ConstByteView, uint64_t, String*, uint32_t* status) override { return ++asked, *status = 0, false; }
+  bool serve(const std::string& text, uint64_t max_bytes, String* body, uint32_t* status) {
+    *status = 200;
+    return text.size() <= max_bytes && body->assign(StringView(text.data(), text.size()));
+  }
+  bool fetch(StringView url, StringView, uint64_t max_bytes, String* body, uint32_t* status) override {
+    const std::string key(url.data(), url.size());
+    const std::string server = kComfyServer;
+    if (key == ai::kComfyUITemplatesIndexUrl) return serve(kComfyIndex, max_bytes, body, status);
+    if (key == std::string(ai::kComfyUITemplatesUrl) + "image_demo.json") return serve(kComfyWorkflow, max_bytes, body, status);
+    if (key == server + "/object_info") return serve(kComfyObjectInfo, max_bytes, body, status);
+    if (key == server + "/history/job-1")
+      return serve(R"({"job-1":{"outputs":{"2":{"images":[{"filename":"out.png","subfolder":"","type":"output"}]}},"status":{"status_str":"success","completed":true,"messages":[]}}})", max_bytes, body, status);
+    if (key == server + "/view?filename=out.png&subfolder=&type=output") return serve("PNGDATA", max_bytes, body, status);
+    return ++asked, last = key, *status = 0, false;
+  }
+  bool post(StringView url, StringView, ConstByteView, uint64_t, String* answer, uint32_t* status) override {
+    const std::string key(url.data(), url.size());
+    const std::string server = kComfyServer;
+    if (key == server + "/prompt") return serve(R"({"prompt_id":"job-1","number":1,"node_errors":{}})", 1u << 20, answer, status);
+    if (key == server + "/queue" || key == server + "/interrupt") return serve("{}", 1u << 20, answer, status);
+    if (key == server + "/upload/image") return serve(R"({"name":"in.png","subfolder":"","type":"input"})", 1u << 20, answer, status);
+    return ++asked, last = "POST " + key, *status = 0, false;
+  }
   bool download(StringView, uint64_t, uint64_t*, Sink, void*, const bool*) override { return ++asked, false; }
   StringView last_error() const override { return "the server could not be found"; }
 };
@@ -104,8 +135,10 @@ static void ui_guide_assistant() {
   {
     Screen screen(a, 1000, 700);
     filesystem::RamFileSystem fs(a);
-    for (const char* folder : {"/Desktop", "/Desktop/Documents", "/AppStore"}) CHECK(fs.create_directory(folder) == filesystem::Status::Ok);
+    for (const char* folder : {"/Desktop", "/Desktop/Documents", "/AppStore", "/Desktop/Documents/ComfyUI"}) CHECK(fs.create_directory(folder) == filesystem::Status::Ok);
     at::put(fs, "/Desktop/Scripted.gguf", ai_test::scripted_model());
+    at::put(fs, "/Desktop/Documents/ComfyUI/good.json", at::kComfyWorkflow);
+    at::put(fs, "/Desktop/Documents/ComfyUI/bad.json", "{not json");
     at::NoNetwork net, pages;
     at::Machine machine;
     kernel::Clipboard clipboard(a);
@@ -366,6 +399,60 @@ static void ui_guide_assistant() {
     battery_test::shot(screen, w, "assistant-no-eyes");
     click_center(w, m.remove_button());
     CHECK(m.attached() == StringView("This model only reads text.") && m.attachments().count() == 0 && m.status().starts_with("Ready."));
+
+    // The ComfyUI page: workflows here and templates of the repository, to browse, download and run without the chat.
+    m.show_page(desktop::AssistantWindow::kComfyUI);
+    layout_checked(w);
+    CHECK(m.comfy_list().item_count() == 3 && m.comfy_result().text().contains("Loaded 1 ComfyUI workflow") && !m.comfy_stop_button().enabled() &&
+          m.comfy_refresh_button().enabled() && !m.comfy_progress_bar().visible());      // (the templates were fetched when the page was first opened)
+    CHECK(bar.find_item("ComfyUI", "Refresh Workflows")->enabled() && !bar.find_item("ComfyUI", "Run Workflow")->enabled() && !bar.find_item("ComfyUI", "Stop")->enabled());
+    CHECK(m.comfy_search_box().set_text("demo") && m.comfy_list().item_count() == 1);
+    String comfy_cell(a);
+    CHECK(m.comfy_list().item_text(0, 0, &comfy_cell) && comfy_cell == "image_demo" && m.comfy_list().item_text(0, 1, &comfy_cell) && comfy_cell == "Repository");
+    m.comfy_list().select_item(0);
+    CHECK(m.comfy_download_button().enabled() && !m.comfy_run_button().enabled() && m.comfy_details().text().contains("Demo Image") && m.comfy_details().text().contains("Makes a picture"));
+    battery_test::shot(screen, w, "assistant-comfyui");
+    CHECK(m.comfy_search_box().set_text("") && m.comfy_list().item_count() == 3);
+    const auto row_named = [&](const char* name) {
+      String text(a);
+      for (uint32_t i = 0; i < m.comfy_list().item_count(); ++i)
+        if (m.comfy_list().item_text(i, 0, &text) && text == name) return static_cast<int32_t>(i);
+      return -1;
+    };
+    // A workflow here: its details below the list, and Run with Ctrl+R.
+    const int32_t good_row = row_named("good"), bad_row = row_named("bad"), template_row = row_named("image_demo");
+    CHECK(good_row >= 0 && bad_row >= 0 && template_row >= 0);
+    m.comfy_list().select_item(good_row);
+    CHECK(m.comfy_run_button().enabled() && !m.comfy_download_button().enabled() && m.comfy_details().text().contains("ComfyUI workflow"));
+    w.set_focus(&m.comfy_list());
+    press(w, key::kA + ('r' - 'a'), modifier::kLeftControl);
+    CHECK(m.comfy_result().text().contains("ComfyUI ran the workflow") && m.comfy_result().text().contains("/Desktop/Pictures/out.png") &&
+          fs.stat("/Desktop/Pictures/out.png", &e) == filesystem::Status::Ok && m.comfy_status().contains("ComfyUI ran the workflow") && !m.comfy_stop_button().enabled());
+    layout_checked(w);
+    // One that is not a workflow cannot be run; the page says why.
+    m.comfy_list().select_item(bad_row);
+    CHECK(!m.comfy_run_button().enabled() && m.comfy_details().text().contains("not a workflow"));
+    // A template is downloaded; a second download asks before it replaces the file.
+    m.comfy_list().select_item(template_row);
+    click_center(w, m.comfy_download_button());
+    CHECK(m.comfy_result().text().contains("Downloaded the ComfyUI workflow") && fs.stat("/Desktop/Documents/ComfyUI/image_demo.json", &e) == filesystem::Status::Ok &&
+          m.comfy_list().item_count() == 4 && m.comfy_status().contains("Downloaded the ComfyUI workflow"));
+    click_center(w, m.comfy_download_button());
+    CHECK(m.question().showing() && m.question().default_choice() == MessageDialog::Choice::Decline && m.question().accept_button().text().equals("Replace"));
+    alt(w, 'r');
+    CHECK(!m.question().showing() && m.comfy_result().text().contains("Downloaded the ComfyUI workflow") && m.comfy_list().item_count() == 4);
+    // Refresh with F5 reads the folder again.
+    at::put(fs, "/Desktop/Documents/ComfyUI/fresh.json", at::kComfyWorkflow);
+    w.set_focus(&m.comfy_list());
+    press(w, key::kF1 + 4);
+    CHECK(m.comfy_list().item_count() == 5 && row_named("fresh") >= 0 && m.comfy_status().contains("Loaded 1 ComfyUI workflow"));
+    // A search that finds nothing says so, and clearing it brings the list back.
+    CHECK(m.comfy_search_box().set_text("nothing-at-all") && m.comfy_list().item_count() == 0 && m.comfy_details().text().contains("No workflow has this name"));
+    CHECK(m.comfy_search_box().set_text("") && m.comfy_list().item_count() == 5);
+    m.comfy_list().select_item(row_named("good"));
+    layout_checked(w);
+    battery_test::shot(screen, w, "assistant-comfyui");
+    CHECK(pages.asked == 1);      // (only the web page check above asked the network)
   }
   CHECK(a.live == 0);
 }

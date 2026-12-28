@@ -46,6 +46,18 @@ Rect2D rect(int32_t x, int32_t y, int32_t width, int32_t height) { return {x, y,
 
 int32_t width_of(const Button& b) { return Button::standard_size_for(b.text()).width; }
 
+bool mentions(StringView text, StringView word) {
+  if (word.empty()) return true;
+  if (word.size() > text.size()) return false;
+  const auto low = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; };
+  for (uint64_t i = 0; i + word.size() <= text.size(); ++i) {
+    uint64_t j = 0;
+    while (j < word.size() && low(text[i + j]) == low(word[j])) ++j;
+    if (j == word.size()) return true;
+  }
+  return false;
+}
+
 bool same_settings(const ai::AssistantSettings& a, const ai::AssistantSettings& b) {
   return a.model == b.model.view() && a.instructions == b.instructions.view() && a.context == b.context && a.device_memory == b.device_memory && a.only_processor == b.only_processor && a.think == b.think &&
          a.tools.files == b.tools.files && a.tools.applications == b.tools.applications && a.tools.web == b.tools.web && a.tools.comfyui == b.tools.comfyui;
@@ -55,13 +67,14 @@ bool same_settings(const ai::AssistantSettings& a, const ai::AssistantSettings& 
 
 AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
     : Frame(allocator), allocator_(allocator), menu_(allocator), tabs_(allocator), conversation_page_(allocator, *this, &AssistantWindow::arrange_conversation),
-      models_page_(allocator, *this, &AssistantWindow::arrange_models), settings_page_(allocator, *this, &AssistantWindow::arrange_settings), status_(allocator), chats_label_(allocator), model_label_(allocator),
+      models_page_(allocator, *this, &AssistantWindow::arrange_models), comfy_page_(allocator, *this, &AssistantWindow::arrange_comfy), settings_page_(allocator, *this, &AssistantWindow::arrange_settings), status_(allocator), chats_label_(allocator), model_label_(allocator),
       input_label_(allocator), attached_(allocator), chat_list_(allocator), chat_menu_(allocator), new_(allocator), delete_chat_(allocator), model_(allocator), chat_(allocator), question_text_(allocator), allow_(allocator), refuse_(allocator),
       input_(allocator, *this), attach_(allocator), remove_(allocator), send_(allocator), stop_(allocator), search_label_(allocator), details_(allocator), download_status_(allocator), search_(allocator), model_list_(allocator), model_menu_(allocator),
-      use_(allocator), download_(allocator), import_(allocator), delete_(allocator), cancel_(allocator), progress_(allocator), instructions_label_(allocator), context_label_(allocator), memory_label_(allocator),
+      use_(allocator), download_(allocator), import_(allocator), delete_(allocator), cancel_(allocator), progress_(allocator), comfy_search_label_(allocator), comfy_status_(allocator), comfy_search_(allocator), comfy_list_(allocator), comfy_menu_(allocator),
+      comfy_details_(allocator), comfy_result_(allocator), comfy_run_(allocator), comfy_download_(allocator), comfy_stop_(allocator), comfy_refresh_(allocator), comfy_progress_(allocator), instructions_label_(allocator), context_label_(allocator), memory_label_(allocator),
       device_(allocator), tools_label_(allocator), instructions_(allocator), apply_(allocator), context_(allocator), memory_(allocator), think_(allocator), processor_(allocator), tool_files_(allocator),
       tool_applications_(allocator), tool_web_(allocator), tool_comfyui_(allocator), privacy_(allocator), ask_(allocator), tool_question_(allocator), asked_name_(allocator), shown_(allocator), chat_numbers_(allocator), rows_(allocator), attachments_(allocator), model_names_(allocator),
-      here_(allocator), stopped_(allocator), worker_(allocator) {
+      here_(allocator), stopped_(allocator), comfy_rows_(allocator), comfy_shown_(allocator), worker_(allocator) {
   set_title("Assistant");
   set_bounds({90, 40, 820, 580});
   set_padding(Insets::all(6));
@@ -94,6 +107,13 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
     model->add_separator();
     import_item_ = model->add_item("Import File...", {&AssistantWindow::on_import, this});
     unload_item_ = model->add_item("Free Memory", {&AssistantWindow::on_unload, this});
+  }
+  if (Menu* comfy = menu_.add_menu("ComfyUI")) {
+    comfy_run_item_ = comfy->add_item("Run Workflow", {&AssistantWindow::on_comfy_run, this}, "Ctrl+R");
+    comfy_download_item_ = comfy->add_item("Download Template", {&AssistantWindow::on_comfy_download, this});
+    comfy_stop_item_ = comfy->add_item("Stop", {&AssistantWindow::on_comfy_stop, this});
+    comfy->add_separator();
+    comfy_refresh_item_ = comfy->add_item("Refresh Workflows", {&AssistantWindow::on_comfy_refresh, this}, "F5");
   }
   if (Menu* help = menu_.add_menu("Help")) help->add_item("About Assistant", {&AssistantWindow::on_about, this});
 
@@ -160,6 +180,37 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
   Control* const models[] = {&search_label_, &search_, &model_list_, &details_, &use_, &download_, &delete_, &import_, &cancel_, &progress_, &download_status_};
   for (Control* c : models) models_page_.add(c);
 
+  // ComfyUI
+  comfy_search_label_.set_text("Search workflows:");
+  comfy_search_.set_max_length(200);
+  comfy_search_.on_changed({&AssistantWindow::on_comfy_search, this});
+  (void)comfy_list_.add_column("Workflow", 240);
+  (void)comfy_list_.add_column("Source", 100);
+  (void)comfy_list_.add_column("Details", 420);
+  comfy_list_.set_view_mode(ViewMode::Details);
+  comfy_list_.on_selection_changed({&AssistantWindow::on_comfy_row, this});
+  comfy_list_.on_item_activated({&AssistantWindow::on_comfy_row_activated, this});
+  comfy_menu_run_item_ = comfy_menu_.add_item("Run", {&AssistantWindow::on_comfy_run, this});
+  comfy_menu_download_item_ = comfy_menu_.add_item("Download", {&AssistantWindow::on_comfy_download, this});
+  comfy_menu_stop_item_ = comfy_menu_.add_item("Stop", {&AssistantWindow::on_comfy_stop, this});
+  comfy_menu_.add_separator();
+  comfy_menu_refresh_item_ = comfy_menu_.add_item("Refresh Workflows", {&AssistantWindow::on_comfy_refresh, this}, "F5");
+  comfy_list_.set_context_menu(&comfy_menu_);
+  comfy_run_.set_text("Run");
+  comfy_run_.on_click({&AssistantWindow::on_comfy_run, this});
+  comfy_download_.set_text("Download");
+  comfy_download_.on_click({&AssistantWindow::on_comfy_download, this});
+  comfy_stop_.set_text("Stop");
+  comfy_stop_.on_click({&AssistantWindow::on_comfy_stop, this});
+  comfy_refresh_.set_text("Refresh");
+  comfy_refresh_.on_click({&AssistantWindow::on_comfy_refresh, this});
+  comfy_progress_.set_maximum(1000);
+  comfy_details_.set_lines(3);
+  comfy_result_.set_max_length(65536);
+  comfy_result_.set_read_only(true);
+  Control* const comfy[] = {&comfy_search_label_, &comfy_search_, &comfy_list_, &comfy_details_, &comfy_result_, &comfy_refresh_, &comfy_run_, &comfy_download_, &comfy_stop_, &comfy_progress_, &comfy_status_};
+  for (Control* c : comfy) comfy_page_.add(c);      // (in reading order, which is the order Tab takes)
+
   // Settings
   instructions_label_.set_text("Instructions for every conversation (who you are, how to answer):");
   instructions_.set_max_length(16384);
@@ -192,7 +243,9 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
 
   (void)tabs_.add_page("Conversation", &conversation_page_);
   (void)tabs_.add_page("Models", &models_page_);
+  (void)tabs_.add_page("ComfyUI", &comfy_page_);
   (void)tabs_.add_page("Settings", &settings_page_);
+  tabs_.on_selection_changed({&AssistantWindow::on_page_changed, this});
   add(&menu_);
   add(&tabs_);
   add(&status_);
@@ -208,6 +261,7 @@ AssistantWindow::~AssistantWindow() { shut_down(); }
 
 void AssistantWindow::shut_down() {
   worker_.stop();      // (no refresh any more, and none can be queued)
+  comfy_.reset();
   assistant_.reset();
 }
 
@@ -222,6 +276,19 @@ void AssistantWindow::set_host(const ai::AssistantHost& host) {
   {
     UiGuard lock(this);
     assistant_ = util::move(made);
+  }
+  ai::ComfyUIHost comfy;
+  comfy.files = host.tools.files ? host.tools.files : host.files;
+  comfy.network = host.tools.network;
+  comfy.server = host.tools.comfyui_server;
+  comfy.folder = host.tools.comfyui_folder;
+  comfy.changed = &AssistantWindow::on_service_changed;
+  comfy.context = this;
+  UniquePointer<ai::ComfyUIService> service = UniquePointer<ai::ComfyUIService>::make(allocator_, allocator_, comfy);
+  if (service) {
+    service->start();
+    UiGuard lock(this);
+    comfy_ = util::move(service);
   }
   refresh();
 }
@@ -239,29 +306,45 @@ void AssistantWindow::run_refresh(void* self, Control&) {
 }
 
 void AssistantWindow::refresh() {
-  if (!assistant_) return;
-  ai::AssistantStatus now(allocator_);
-  if (!assistant_->status(&now)) [[unlikely]] return;
-  UiGuard lock(this);
-  const bool first = first_;
-  first_ = false;
-  const bool messages = first || now.message_serial != shown_.message_serial || now.activity != shown_.activity || now.error != shown_.error.view(), chats = first || now.chats_serial != shown_.chats_serial || now.chat != shown_.chat;
-  const bool models = first || now.models_serial != shown_.models_serial, settings = first || now.settings_serial != shown_.settings_serial || models;
-  const bool loaded = now.model != shown_.model.view() || now.download != shown_.download.view();
-  shown_.activity = now.activity, shown_.permille = now.permille, shown_.tokens_per_second = now.tokens_per_second, shown_.used = now.used, shown_.context = now.context, shown_.forgotten = now.forgotten;
-  shown_.model_has_tools = now.model_has_tools, shown_.model_can_think = now.model_can_think, shown_.model_takes_pictures = now.model_takes_pictures, shown_.model_takes_sounds = now.model_takes_sounds, shown_.weights = now.weights, shown_.chat = now.chat, shown_.messages = now.messages;
-  shown_.downloads_waiting = now.downloads_waiting, shown_.copying = now.copying, shown_.phase = now.phase, shown_.done = now.done, shown_.total = now.total, shown_.speed = now.speed;
-  shown_.download_failed = now.download_failed, shown_.busy = now.busy;
-  shown_.question_serial = now.question_serial, shown_.message_serial = now.message_serial, shown_.chats_serial = now.chats_serial, shown_.models_serial = now.models_serial, shown_.settings_serial = now.settings_serial;
-  shown_.model = util::move(now.model), shown_.device = util::move(now.device), shown_.error = util::move(now.error), shown_.question = util::move(now.question), shown_.download = util::move(now.download);
-  shown_.download_result = util::move(now.download_result);
-  if (models) read_models();
-  if (settings) show_settings();
-  if (models || loaded) show_models();
-  if (chats) show_chats();
-  if (messages || models) show_conversation();
-  show_status();
-  update_controls();
+  if (assistant_) {
+    ai::AssistantStatus now(allocator_);
+    if (assistant_->status(&now)) {
+      UiGuard lock(this);
+      const bool first = first_;
+      first_ = false;
+      const bool messages = first || now.message_serial != shown_.message_serial || now.activity != shown_.activity || now.error != shown_.error.view(), chats = first || now.chats_serial != shown_.chats_serial || now.chat != shown_.chat;
+      const bool models = first || now.models_serial != shown_.models_serial, settings = first || now.settings_serial != shown_.settings_serial || models;
+      const bool loaded = now.model != shown_.model.view() || now.download != shown_.download.view();
+      shown_.activity = now.activity, shown_.permille = now.permille, shown_.tokens_per_second = now.tokens_per_second, shown_.used = now.used, shown_.context = now.context, shown_.forgotten = now.forgotten;
+      shown_.model_has_tools = now.model_has_tools, shown_.model_can_think = now.model_can_think, shown_.model_takes_pictures = now.model_takes_pictures, shown_.model_takes_sounds = now.model_takes_sounds, shown_.weights = now.weights, shown_.chat = now.chat, shown_.messages = now.messages;
+      shown_.downloads_waiting = now.downloads_waiting, shown_.copying = now.copying, shown_.phase = now.phase, shown_.done = now.done, shown_.total = now.total, shown_.speed = now.speed;
+      shown_.download_failed = now.download_failed, shown_.busy = now.busy;
+      shown_.question_serial = now.question_serial, shown_.message_serial = now.message_serial, shown_.chats_serial = now.chats_serial, shown_.models_serial = now.models_serial, shown_.settings_serial = now.settings_serial;
+      shown_.model = util::move(now.model), shown_.device = util::move(now.device), shown_.error = util::move(now.error), shown_.question = util::move(now.question), shown_.download = util::move(now.download);
+      shown_.download_result = util::move(now.download_result);
+      if (models) read_models();
+      if (settings) show_settings();
+      if (models || loaded) show_models();
+      if (chats) show_chats();
+      if (messages || models) show_conversation();
+      show_status();
+      update_controls();
+    }
+  }
+  if (comfy_) {
+    ai::ComfyUIServiceStatus now(allocator_);
+    if (comfy_->status(&now)) {
+      UiGuard lock(this);
+      const bool rows = now.workflows_serial != comfy_workflows_serial_ || now.templates_serial != comfy_templates_serial_;
+      const bool state = now.status_serial != comfy_status_serial_;
+      comfy_workflows_serial_ = now.workflows_serial, comfy_templates_serial_ = now.templates_serial, comfy_status_serial_ = now.status_serial;
+      if (rows) show_comfy();
+      comfy_shown_.job = now.job, comfy_shown_.failed = now.failed, comfy_shown_.templates_loaded = now.templates_loaded, comfy_shown_.stopping = now.stopping, comfy_shown_.permille = now.permille;
+      (void)(comfy_shown_.name.assign(now.name) && comfy_shown_.stage.assign(now.stage) && comfy_shown_.result.assign(now.result));
+      if (state && comfy_result_.text() != comfy_shown_.result.view()) (void)comfy_result_.set_text(comfy_shown_.result);
+      update_controls();
+    }
+  }
 }
 
 void AssistantWindow::show_conversation() {
@@ -387,6 +470,131 @@ void AssistantWindow::show_models() {
     if (!there) put(ModelRow::Kind::Offered, c->name, c->bytes, c->description, shown_.download == c->name ? "Downloading" : "");
   }
   model_list_.select_item(select);
+}
+
+AssistantWindow::ComfyRow* AssistantWindow::selected_comfy_row() {
+  const int32_t i = comfy_list_.selected_item();
+  return i >= 0 && static_cast<uint64_t>(i) < comfy_rows_.count() ? comfy_rows_[static_cast<uint64_t>(i)].get() : nullptr;
+}
+
+void AssistantWindow::show_comfy() {
+  String chosen(allocator_);
+  bool chosen_local = false;
+  if (const ComfyRow* row = selected_comfy_row()) {
+    chosen_local = row->kind == ComfyRow::Kind::Local;
+    (void)chosen.assign(row->name);
+  }
+  comfy_list_.clear_items();
+  comfy_rows_.clear();
+  if (!comfy_) return;
+  int32_t select = -1;
+  const auto put = [&](ComfyRow::Kind kind, StringView name, StringView path, StringView details, StringView brief, bool usable) {
+    UniquePointer<ComfyRow> row = UniquePointer<ComfyRow>::make(allocator_, allocator_);
+    if (!row || !row->name.assign(name) || !row->path.assign(path) || !row->details.assign(details)) return;
+    row->kind = kind, row->usable = usable;
+    const StringView cells[] = {name, kind == ComfyRow::Kind::Local ? StringView("Yours") : StringView("Repository"), brief};
+    if (comfy_list_.add_item(cells, 3, ItemIcon::File) < 0 || !comfy_rows_.push_back(util::move(row))) return;
+    if (!chosen.empty() && chosen == name && chosen_local == (kind == ComfyRow::Kind::Local)) select = static_cast<int32_t>(comfy_rows_.count()) - 1;
+  };
+  const StringView query = comfy_search_.text().trimmed();
+  comfy_->with_workflows([&](ArrayView<const ai::ComfyUILocalWorkflow> list) {
+    for (const ai::ComfyUILocalWorkflow& w : list) {
+      if (!query.empty() && !mentions(w.name.view(), query) && !mentions(w.brief.view(), query) && !mentions(w.problem.view(), query)) continue;
+      put(ComfyRow::Kind::Local, w.name.view(), w.path.view(), w.valid() ? w.details.view() : w.problem.view(), w.valid() ? w.brief.view() : w.problem.view(), w.valid());
+    }
+  });
+  List<const ai::ComfyTemplate*> found(allocator_);
+  if (comfy_->search_templates(query, 2000, &found)) {
+    for (const ai::ComfyTemplate* t : found.view()) {
+      String details(allocator_), brief(allocator_);
+      (void)details.assign(t->title.empty() ? t->name.view() : t->title.view());
+      if (!t->category.empty()) (void)(details.append("\nCategory: ") && details.append(t->category.view()));
+      if (!t->description.empty()) (void)(details.append("\n") && details.append(t->description.view()));
+      if (!t->models.empty()) (void)(details.append("\nModels: ") && details.append(t->models.view()));
+      (void)brief.assign(!t->title.empty() ? t->title.view() : !t->description.empty() ? t->description.view() : t->category.view());
+      put(ComfyRow::Kind::Template, t->name.view(), StringView(), details.view(), brief.view(), false);
+    }
+  }
+  comfy_list_.select_item(select);
+}
+
+void AssistantWindow::maybe_load_comfy_templates() {
+  bool ask = false;
+  {
+    UiGuard lock(this);
+    ask = comfy_ && !comfy_templates_asked_ && comfy_->has_network() && comfy_shown_.job == ai::ComfyUIJob::None;
+  }
+  if (ask && comfy_ && comfy_->load_templates()) {
+    UiGuard lock(this);
+    comfy_templates_asked_ = true;
+  }
+}
+
+bool AssistantWindow::run_selected_workflow() {
+  String path(allocator_);
+  {
+    UiGuard lock(this);
+    const ComfyRow* row = selected_comfy_row();
+    if (!comfy_ || !comfy_run_.enabled() || !row || row->kind != ComfyRow::Kind::Local || !row->usable || !path.assign(row->path)) return false;
+  }
+  return comfy_ && comfy_->run_workflow(path.view());
+}
+
+bool AssistantWindow::start_download_template(StringView name) {
+  String copy(allocator_);
+  if (!comfy_ || !copy.assign(name)) return false;
+  return comfy_->download_template(copy.view());
+}
+
+bool AssistantWindow::ask_replace_workflow() {
+  UiGuard lock(this);
+  const ComfyRow* row = selected_comfy_row();
+  if (!comfy_ || !comfy_download_.enabled() || !row || row->kind != ComfyRow::Kind::Template || ask_.showing() || !manager() || !asked_name_.assign(row->name)) return false;
+  asked_ = Question::ReplaceWorkflow;
+  String line(allocator_);
+  (void)format_message(&line, "Replace the workflow \"%1\"?", asked_name_);
+  ask_.set_texts(title(), line, "A workflow with this name is already in /Desktop/Documents/ComfyUI.", "Replace", "Cancel");
+  return show_question();
+}
+
+bool AssistantWindow::download_selected_workflow() {
+  String name(allocator_);
+  bool exists = false;
+  {
+    UiGuard lock(this);
+    const ComfyRow* row = selected_comfy_row();
+    if (!comfy_ || !comfy_download_.enabled() || !row || row->kind != ComfyRow::Kind::Template || !name.assign(row->name)) return false;
+    comfy_->with_workflows([&](ArrayView<const ai::ComfyUILocalWorkflow> list) {
+      for (const ai::ComfyUILocalWorkflow& w : list)
+        if (w.name == name.view()) exists = true;
+    });
+  }
+  return exists ? ask_replace_workflow() : start_download_template(name.view());
+}
+
+bool AssistantWindow::refresh_comfy() {
+  ai::ComfyUIService* service = nullptr;
+  {
+    UiGuard lock(this);
+    service = comfy_.get();
+  }
+  if (!service) return false;
+  const bool read = service->refresh_workflows();
+  if (service->has_network() && service->load_templates()) {
+    UiGuard lock(this);
+    comfy_templates_asked_ = true;
+  }
+  return read;
+}
+
+void AssistantWindow::stop_comfy() {
+  ai::ComfyUIService* service = nullptr;
+  {
+    UiGuard lock(this);
+    if (!comfy_stop_.enabled()) return;
+    service = comfy_.get();
+  }
+  if (service) service->cancel();
 }
 
 AssistantWindow::Choices AssistantWindow::choices() const {
@@ -584,6 +792,37 @@ void AssistantWindow::update_controls() {
   details_.set_text(text);
   apply_.set_enabled(there && instructions_.modified());
   if (details_item_) details_item_->set_checked(details_shown_);
+
+  // ComfyUI page
+  const ComfyRow* crow = selected_comfy_row();
+  const bool have_comfy = comfy_ != nullptr, comfy_network = have_comfy && comfy_->has_network(), comfy_job = comfy_shown_.job != ai::ComfyUIJob::None;
+  const bool can_comfy_run = have_comfy && comfy_network && crow && crow->kind == ComfyRow::Kind::Local && crow->usable && !comfy_job && !comfy_shown_.stopping;
+  const bool can_comfy_download = have_comfy && comfy_network && crow && crow->kind == ComfyRow::Kind::Template && !comfy_job && !comfy_shown_.stopping;
+  const bool can_comfy_stop = have_comfy && (comfy_shown_.job == ai::ComfyUIJob::Run || comfy_shown_.job == ai::ComfyUIJob::Download) && !comfy_shown_.stopping;
+  both(comfy_run_, comfy_run_item_, can_comfy_run);
+  both(comfy_download_, comfy_download_item_, can_comfy_download);
+  both(comfy_stop_, comfy_stop_item_, can_comfy_stop);
+  both(comfy_refresh_, comfy_refresh_item_, have_comfy);
+  item(comfy_menu_run_item_, can_comfy_run), item(comfy_menu_download_item_, can_comfy_download), item(comfy_menu_stop_item_, can_comfy_stop), item(comfy_menu_refresh_item_, have_comfy);
+  String ctext(allocator_), cdetails(allocator_);
+  if (!have_comfy) (void)ctext.assign("ComfyUI is not available.");
+  else if (comfy_job) {
+    if (!comfy_shown_.name.empty()) (void)(ctext.assign(comfy_shown_.name) && ctext.append(": "));
+    (void)ctext.append(comfy_shown_.stage);
+  } else if (!comfy_shown_.result.empty()) {
+    const StringView all = comfy_shown_.result.view();
+    const uint64_t line_end = all.find('\n') == StringView::npos ? all.size() : all.find('\n');
+    (void)ctext.assign(all.first(line_end > 140 ? 140 : line_end));
+  } else if (!comfy_network) (void)ctext.assign("There is no network. Only workflows on this computer can be used.");
+  else if (comfy_shown_.templates_loaded) (void)ctext.assign("Choose a workflow to run, or download a template.");
+  else (void)ctext.assign("Choose Refresh to load the ComfyUI workflow list.");
+  comfy_status_.set_text(ctext);
+  comfy_progress_.set_value(comfy_shown_.permille);
+  if (comfy_progress_.visible() != comfy_job) comfy_progress_.set_visible(comfy_job);
+  if (crow) (void)cdetails.assign(crow->details);
+  else if (comfy_rows_.count() == 0 && !comfy_search_.text().trimmed().empty()) (void)cdetails.assign("No workflow has this name. Clear the search to see all of them.");
+  else (void)cdetails.assign("Choose a workflow. Yours can be run on the ComfyUI server; a template is downloaded first, then run. The result and saved files appear below.");
+  if (comfy_details_.text() != cdetails.view()) comfy_details_.set_text(cdetails);
 }
 
 // --- Doing ------------------------------------------------------------------
@@ -733,7 +972,7 @@ bool AssistantWindow::use_selected() {
 Control* AssistantWindow::initial_focus() {
   const int32_t page = tabs_.selected_page();
   if (asked_from_ && asked_page_ == page) return asked_from_;
-  return page == kModels ? static_cast<Control*>(&search_) : page == kSettings ? static_cast<Control*>(&instructions_) : &input_;
+  return page == kModels ? static_cast<Control*>(&search_) : page == kComfyUI ? static_cast<Control*>(&comfy_search_) : page == kSettings ? static_cast<Control*>(&instructions_) : &input_;
 }
 
 bool AssistantWindow::show_question() {
@@ -849,6 +1088,7 @@ void AssistantWindow::on_remove(void* self, Control&) { window_of(self).remove_a
 void AssistantWindow::on_paste(void* self, Control&) {
   AssistantWindow& w = window_of(self);
   if (w.tabs_.selected_page() == kSettings) w.instructions_.paste();
+  else if (w.tabs_.selected_page() == kComfyUI) w.comfy_search_.paste();
   else if (w.tabs_.selected_page() == kConversation && w.clipboard() && w.clipboard()->has_image()) (void)w.paste_picture();
   else if (w.tabs_.selected_page() == kConversation) w.input_.paste();
 }
@@ -929,13 +1169,17 @@ void AssistantWindow::on_details(void* self, Control&) {
 void AssistantWindow::on_copy(void* self, Control&) {
   AssistantWindow& w = window_of(self);
   UiGuard lock(&w);
-  if (w.input_.has_selection()) (void)w.input_.copy_selection();
+  if (w.tabs_.selected_page() == kComfyUI) {
+    if (w.comfy_result_.has_selection()) (void)w.comfy_result_.copy_selection();
+    else if (w.comfy_search_.has_selection()) (void)w.comfy_search_.copy_selection();
+  } else if (w.input_.has_selection()) (void)w.input_.copy_selection();
   else if (w.instructions_.has_selection() && w.tabs_.selected_page() == kSettings) (void)w.instructions_.copy_selection();
   else (void)w.chat_.copy_selection();
 }
 void AssistantWindow::on_select_all(void* self, Control&) {
   AssistantWindow& w = window_of(self);
   if (w.tabs_.selected_page() == kSettings) w.instructions_.select_all();
+  else if (w.tabs_.selected_page() == kComfyUI) w.comfy_result_.select_all();
   else w.chat_.select_all();
 }
 void AssistantWindow::on_unload(void* self, Control&) {
@@ -952,7 +1196,9 @@ void AssistantWindow::on_about(void* self, Control&) {
 }
 void AssistantWindow::on_answer(void* self, Control&) {
   AssistantWindow& w = window_of(self);
-  if (!w.ask_.accepted() || !w.assistant_) return;
+  if (!w.ask_.accepted()) return;
+  if (w.asked_ == Question::ReplaceWorkflow) return (void)w.start_download_template(w.asked_name_);
+  if (!w.assistant_) return;
   if (w.asked_ == Question::DeleteChat) w.assistant_->delete_chat(w.asked_number_);
   else w.assistant_->delete_model(w.asked_name_);
 }
@@ -960,6 +1206,32 @@ void AssistantWindow::on_input(void* self, Control&) {
   UiGuard lock(&window_of(self));
   window_of(self).update_controls();
 }
+void AssistantWindow::on_page_changed(void* self, Control&) {
+  AssistantWindow& w = window_of(self);
+  if (w.tabs_.selected_page() != kComfyUI) return;
+  w.maybe_load_comfy_templates();
+  UiGuard lock(&w);
+  w.update_controls();
+}
+void AssistantWindow::on_comfy_search(void* self, Control&) {
+  AssistantWindow& w = window_of(self);
+  UiGuard lock(&w);
+  w.show_comfy();
+  w.update_controls();
+}
+void AssistantWindow::on_comfy_row(void* self, Control&) {
+  UiGuard lock(&window_of(self));
+  window_of(self).update_controls();
+}
+void AssistantWindow::on_comfy_row_activated(void* self, Control&) {
+  AssistantWindow& w = window_of(self);
+  if (w.comfy_run_.enabled()) (void)w.run_selected_workflow();
+  else if (w.comfy_download_.enabled()) (void)w.download_selected_workflow();
+}
+void AssistantWindow::on_comfy_run(void* self, Control&) { (void)window_of(self).run_selected_workflow(); }
+void AssistantWindow::on_comfy_download(void* self, Control&) { (void)window_of(self).download_selected_workflow(); }
+void AssistantWindow::on_comfy_stop(void* self, Control&) { window_of(self).stop_comfy(); }
+void AssistantWindow::on_comfy_refresh(void* self, Control&) { (void)window_of(self).refresh_comfy(); }
 
 bool AssistantWindow::Input::on_key(const KeyArgs& args) {
   if (args.usage == hardware::key::kEnter || args.usage == hardware::key::kKeypadEnter) {
@@ -981,8 +1253,22 @@ bool AssistantWindow::Input::on_key(const KeyArgs& args) {
 
 bool AssistantWindow::on_key(const KeyArgs& args) {
   using namespace hardware;
-  if (args.usage == key::kEscape && stop_.enabled()) {
-    fire({&AssistantWindow::on_stop, this});
+  if (args.usage == key::kEscape) {
+    if (stop_.enabled()) {
+      fire({&AssistantWindow::on_stop, this});
+      return true;
+    }
+    if (tabs_.selected_page() == kComfyUI && comfy_stop_.enabled()) {
+      fire({&AssistantWindow::on_comfy_stop, this});
+      return true;
+    }
+  }
+  if (tabs_.selected_page() == kComfyUI && (args.modifiers & modifier::kControl) && args.usage == key::kA + ('r' - 'a')) {
+    if (comfy_run_.enabled()) fire({&AssistantWindow::on_comfy_run, this});
+    return true;
+  }
+  if (tabs_.selected_page() == kComfyUI && args.usage == key::kF1 + 4) {
+    if (comfy_refresh_.enabled()) fire({&AssistantWindow::on_comfy_refresh, this});
     return true;
   }
   if ((args.modifiers & modifier::kControl) && args.usage == key::kA + ('n' - 'a')) {
@@ -1026,7 +1312,7 @@ void AssistantWindow::layout() {
   place(status_, rect(area.x, area.y + height - kLabel, width, kLabel));
   place(tabs_, rect(area.x, area.y + kMenuBar + kGap, width, height - kMenuBar - kLabel - 2 * kGap));
   const Rect2D inside = tabs_.page_rect();
-  for (PagePanel* p : {&conversation_page_, &models_page_, &settings_page_}) {
+  for (PagePanel* p : {&conversation_page_, &models_page_, &comfy_page_, &settings_page_}) {
     place(*p, inside);
     if (p->visible()) p->layout();
   }
@@ -1092,6 +1378,31 @@ void AssistantWindow::arrange_models(const Rect2D& all) {
   place(details_, rect(left, y, width, 3 * kLabel));
   place(model_list_, rect(left, top + kRow + kGap, width, y - top - kRow - 2 * kGap));
   model_list_.layout();
+}
+
+void AssistantWindow::arrange_comfy(const Rect2D& all) {
+  const int32_t left = all.x + kGap, top = all.y + kGap, width = static_cast<int32_t>(all.width) - 2 * kGap, bottom = all.y + static_cast<int32_t>(all.height) - kGap;
+  const int32_t label = Painter::text_width(comfy_search_label_.text()) + kGap;
+  place(comfy_search_label_, rect(left, top, label, kRow));
+  place(comfy_search_, rect(left + label, top, width - label, kRow));
+  place(comfy_status_, rect(left, bottom - kLabel, width, kLabel));
+  int32_t y = bottom - kLabel - kGap - kRow;
+  Button* const buttons[] = {&comfy_refresh_, &comfy_run_, &comfy_download_, &comfy_stop_};
+  int32_t x = left;
+  for (Button* b : buttons) {
+    place(*b, rect(x, y, width_of(*b), kRow));
+    x += width_of(*b) + kGap;
+  }
+  place(comfy_progress_, rect(x + kGap, y, left + width - x - kGap, kRow));
+  y -= kGap;
+  const int32_t result = 5 * TextEditor::kLineHeight + 2 * (TextEditor::kBorder + TextEditor::kPad);
+  y -= result;
+  place(comfy_result_, rect(left, y, width, result));
+  comfy_result_.layout();
+  y -= kGap + 3 * kLabel;
+  place(comfy_details_, rect(left, y, width, 3 * kLabel));
+  place(comfy_list_, rect(left, top + kRow + kGap, width, y - top - kRow - 2 * kGap));
+  comfy_list_.layout();
 }
 
 void AssistantWindow::arrange_settings(const Rect2D& all) {

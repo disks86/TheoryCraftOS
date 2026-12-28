@@ -24,6 +24,12 @@ projects were read as references, and nothing was copied from them.
   Downloads are checked against their SHA-256, go on where they stopped (also after a restart), and wait for each other. *Import File...*
   copies a `.gguf` file of the user's own. The part of a model that sees or hears (a second file, `mmproj...`) is fetched or copied with it; if it cannot
   be used, the model is there all the same and the page says why it does not see. The first model that arrives is chosen by itself.
+- **ComfyUI** browses and runs ComfyUI workflows without the chat: the workflow files in `/Desktop/Documents/ComfyUI` (a file that cannot be read is
+  listed with the reason) and the templates of the ComfyUI repository, narrowed as you type in the search box. *Run* (Ctrl+R) runs the chosen workflow
+  on the ComfyUI server and shows each step and the result, with the saved files named; *Download* fetches a template into that folder and asks before
+  it replaces a file of the same name; *Stop* (Esc) stops a run or download; *Refresh* (F5) reads the workflows and the templates again. The list has a
+  context menu and the menu bar has a *ComfyUI* menu with the same commands. The templates are read when the page is first opened. This page needs neither
+  a model nor the ComfyUI tools to be turned on (those stay for the chat and off until turned on in Settings).
 - **Settings** has the user's own instructions, the length of conversations, how much memory a model may take, whether models that can
   should think first, *Use only the CPU*, and which tools the assistant may use (including ComfyUI workflows, off until turned on).
 
@@ -71,7 +77,8 @@ Windows and controls have numbers (`Control::serial()`) that are never used agai
 
 ### ComfyUI workflows
 
-`src/Ai/ComfyUI` (tools in `src/Ai/Tools.cpp`) lets the assistant work with a local ComfyUI installation: it reads the workflows ComfyUI saves
+`src/Ai/ComfyUI` (work shared by the tools and the assistant's ComfyUI page: `src/Ai/ComfyUIService.hpp`, `src/Ai/ComfyUIService.cpp`) lets the assistant
+and the user work with a local ComfyUI installation: it reads the workflows ComfyUI saves
 (its UI format with `nodes` and `links`, and the API prompt format `{id: {class_type, inputs}}`), converts a UI workflow into an API prompt with the
 ComfyUI server's `/object_info` (widgets, `control_after_generate`, linked inputs, dynamic combo and autogrow `COMFY_*_V3` inputs, named widget values,
 socketless inputs, reroutes, primitive nodes, Get/Set nodes, muted and bypassed nodes, and subgraphs with promoted widgets), queues it on the server, waits for it
