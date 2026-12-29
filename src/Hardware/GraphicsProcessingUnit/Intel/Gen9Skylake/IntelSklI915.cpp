@@ -64,8 +64,8 @@ MemStatus make_skl_i915_facts(const IntelSklIdentity& identity, const IntelSklTo
   f.cs_timestamp_hz = static_cast<uint32_t>(inputs.timestamp_hz);
   // OA timestamps count the same clock on Gen9 (no CTC shift before DG2).
   f.oa_timestamp_hz = intel_mem::oa_timestamp_frequency(f.device, f.cs_timestamp_hz, 0);
-  // 15.9: the unit does not load the HuC on Gen9.
-  f.huc_status = -intel_mem::err::kNoDev;
+  // 15.9: the HuC exists on every Gen9 part; it is loaded only when the GuC is wanted (8), and its state is then the GuC unit's.
+  f.huc_status = inputs.huc_status;
 
   // 3.2: the fused topology, in the maxima of the family (3 slices of 4 subslices on big core, 1 slice of 3 subslices on LP, 8 EUs).
   intel_mem::I915Topology& t = f.topology;

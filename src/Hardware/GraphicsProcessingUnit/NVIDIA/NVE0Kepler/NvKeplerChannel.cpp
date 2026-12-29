@@ -213,6 +213,7 @@ void NvKeplerFifoManager::stop() {
   cursors_.shrink_to_fit();
   channels_in_use_ = 0;
   ready_ = false;
+  suspended_ = false;
 }
 
 Optional<uint32_t> NvKeplerFifoManager::take_channel_id() {
@@ -323,7 +324,7 @@ NvKeplerStatus NvKeplerFifoManager::commit(uint32_t runlist, bool wait) {
 uint64_t NvKeplerChannel::userd_address() const { return fifo_.userd().address + uint64_t{id_} * 0x200; }
 
 NvKeplerStatus NvKeplerChannel::create(const NvKeplerChannelConfig& config) {
-  if (live_ || have_id_ || !fifo_.ready() || !vm_.ready()) [[unlikely]] return S::BadState;
+  if (live_ || have_id_ || !fifo_.ready() || fifo_.suspended() || !vm_.ready()) [[unlikely]] return S::BadState;
   const NvKeplerChip& chip = fifo_.chip();
   if (!fifo_.has_runlist(config.runlist) || config.gpfifo_entries < 2 || config.gpfifo_entries > kMaxGpfifoEntries ||
       !power_of_two(config.gpfifo_entries) || config.push_bytes == 0 || (config.push_bytes & 0xfff) != 0 ||
@@ -425,6 +426,8 @@ NvKeplerStatus NvKeplerChannel::build() {
 
 NvKeplerStatus NvKeplerChannel::destroy() {
   if (!have_id_) return S::Ok;
+  // Between suspend and resume the device is off and the channel unbound: it is destroyed after resume (or with the FIFO at stop()).
+  if (fifo_.suspended()) [[unlikely]] return S::BadState;
   NvKeplerInstmem& im = fifo_.instmem();
   const mf::NvMemFifoChip& m = im.memfifo();
   mf::NvMemFifoChannelRef ref;
@@ -477,7 +480,7 @@ void NvKeplerChannel::release_memory() {
 }
 
 NvKeplerStatus NvKeplerChannel::bind_context(NvKeplerContextEngine engine, uint64_t va) {
-  if (!live_) [[unlikely]] return S::BadState;
+  if (!live_ || fifo_.suspended()) [[unlikely]] return S::BadState;
   if ((va & 0xfff) != 0 || va >= k40Bits) [[unlikely]] return S::BadArgument;
   const mf::NvMemFifoChip& m = fifo_.instmem().memfifo();
   const mf::NvMemFifoContextEngine e = memfifo_engine(engine);
@@ -499,7 +502,7 @@ NvKeplerStatus NvKeplerChannel::wait_drained() {
 }
 
 NvKeplerStatus NvKeplerChannel::submit(ArrayView<const uint32_t> words) {
-  if (!live_ || !ring_.has_value() || fifo_.faulted(id_)) [[unlikely]] return S::BadState;
+  if (!live_ || !ring_.has_value() || fifo_.faulted(id_) || fifo_.suspended()) [[unlikely]] return S::BadState;
   const uint64_t bytes = words.size() * 4;
   if (words.empty() || bytes > push_.bytes || bytes > mf::kNvmfMaxSegmentBytes) [[unlikely]] return S::BadArgument;
   NvKeplerInstmem& im = fifo_.instmem();

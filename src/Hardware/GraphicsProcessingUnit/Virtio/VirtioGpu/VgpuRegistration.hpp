@@ -23,6 +23,10 @@
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/RegisterMapper.hpp"
 
+namespace graphics::virtgpu {
+class IVirtGpuHost;
+}
+
 namespace hardware::virtio_gpu {
 
 class VgpuDevice;
@@ -42,6 +46,9 @@ struct VgpuParts {
   // Maps host-visible memory (MAP_BLOB ranges) for the CPU: what VgpuNativeContext and the Venus rings need. May be null (host tests that lend
   // windows instead); then no native context or ring can be opened.
   IRegisterMapper* mapper = nullptr;
+  // The device side of the DRM uAPI (section 17: VgpuVirtGpuHost) for graphics::virtgpu::Session, the render node and the kernel's Vulkan.
+  // Null without VIRGL and RESOURCE_BLOB.
+  graphics::virtgpu::IVirtGpuHost* virtgpu_host = nullptr;
 };
 
 // False if `instance` is not a started virtio-gpu instance of this unit.

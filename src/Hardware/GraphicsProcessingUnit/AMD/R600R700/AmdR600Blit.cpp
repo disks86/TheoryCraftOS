@@ -224,7 +224,7 @@ void AmdR600Blitter::common_state(AmdR600CommandStream& cs, uint32_t samples, ui
   AmdR600Scissor scissor;
   cs.viewports(ArrayView<const AmdR600Viewport>(&vp, 1), ArrayView<const AmdR600Scissor>(&scissor, 1), true);
   cs.multisample(samples, sample_mask);
-  cs.context1(st::kVgtGsMode, 0);
+  cs.geometry(AmdR600GeometryState{});   // no geometry shader (and no SMX wait after the helper draws)
 }
 
 void AmdR600Blitter::bind_programs(AmdR600CommandStream& cs, const AmdR600BlitProgram& fetch, const AmdR600BlitProgram& vertex,

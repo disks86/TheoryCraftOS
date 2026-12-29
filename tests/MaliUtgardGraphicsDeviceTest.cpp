@@ -23,7 +23,9 @@
 // reference rasterization, interpolated varyings, culling, textures (tiled and linear, nearest and linear filters, address modes), blending with the
 // blend constant, depth and stencil with the write-back and the reload of the next pass, passes split into parts (reload of colour and
 // depth/stencil), push constants in both stages, indexed draws, points and lines, the section-16 errata DX920 716303 and 724627 (with the model's
-// emulation of both, which shows the workaround is needed), and the failure paths. Single-threaded (tests/KernelStubs.cpp).
+// emulation of both, which shows the workaround is needed), 4x multisampling (per-sample coverage, depth and stencil, the per-sample write-back
+// copies, the per-sample reload of colour and depth when a pass is split, alpha to coverage, and resolve_image into linear and tiled images, on
+// Mali-400 and Mali-450), the Mali-450 clear through per-PP tile streams written through BCAST as well as through the DLBU, and the failure paths. Single-threaded (tests/KernelStubs.cpp).
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -172,9 +174,11 @@ bool near(uint32_t a, uint32_t b, uint32_t tolerance = 2) {
 
 // --- 18 item 4: the PP clear job.
 
-void test_clear(Model model, uint32_t pp_mask, bool pmu = true) {
+void test_clear(Model model, uint32_t pp_mask, bool pmu = true, bool dlbu = true) {
   // (A PlatformDevice holds eight interrupts, status file R1: three PPs of a Mali-400 fit without the PMU's line.)
-  Rig rig(model, pp_mask, GdLimits{}, 0, 0, pmu);
+  GdLimits limits;
+  limits.dlbu = dlbu;
+  Rig rig(model, pp_mask, limits, 0, 0, pmu);
   CHECK(rig.ok);
   if (!rig.ok) return;
   MaliUtgardGraphicsDevice& gd = *rig.gd;
@@ -194,14 +198,21 @@ void test_clear(Model model, uint32_t pp_mask, bool pmu = true) {
   CHECK(all);
   CHECK(rig.clean());
   CHECK(gd.parts_run() == 1);
-  // Every PP took tiles: Mali-400 through its own tile stream, Mali-450 through BCAST and the DLBU.
+  // Every PP took tiles: Mali-400 through its own tile stream, Mali-450 through BCAST and the DLBU, or through BCAST with per-PP tile streams.
   uint32_t total = 0;
   for (uint32_t i = 0; i < 8; ++i) {
     if (pp_mask >> i & 1u) CHECK(rig.renderer.pp_tiles[i] > 0);
     total += rig.renderer.pp_tiles[i];
   }
   CHECK(total == 5 * 3);   // 70 x 40 is 5 x 3 tiles
-  if (model == Model::Mali450) CHECK(rig.board.gpu.dlbu(6) == pp_mask);
+  if (model == Model::Mali450 && dlbu) CHECK(rig.board.gpu.dlbu(6) == pp_mask);
+  if (!dlbu) {
+    // Without the DLBU each PP's tile stream is the round-robin share of the tiles (10.7): 15 tiles over the PPs.
+    uint32_t members = 0;
+    for (uint32_t i = 0; i < 8; ++i) members += pp_mask >> i & 1u;
+    for (uint32_t i = 0; i < 8; ++i)
+      if (pp_mask >> i & 1u) CHECK(rig.renderer.pp_tiles[i] == 15 / members || rig.renderer.pp_tiles[i] == 15 / members + 1);
+  }
   gd.destroy_command_buffer(cb);
   gd.destroy_image(image);
 }
@@ -758,6 +769,317 @@ void test_errata(bool affected) {
 
 // --- failures.
 
+// --- 18 item 7: MSAA (4x).
+
+// Direct3D's standard 4x positions, which the model uses (the document gives none; status file, open gaps).
+constexpr float kSampleX[4] = {0.375f, 0.875f, 0.125f, 0.625f};
+constexpr float kSampleY[4] = {0.125f, 0.375f, 0.625f, 0.875f};
+
+g::IImage* msaa_image(MaliUtgardGraphicsDevice& gd, uint32_t w, uint32_t h, bool depth = false) {
+  g::ImageDesc d;
+  d.extent = {w, h};
+  d.format = depth ? g::Format::D32Float : g::Format::B8G8R8A8Unorm;
+  d.usage = depth ? g::kImageDepthAttachment : g::kImageColorAttachment;
+  d.stencil = depth;
+  d.samples = 4;
+  return gd.create_image(d);
+}
+
+void to_pixels(const std::vector<Vertex>& v, uint32_t first, uint32_t w, uint32_t h, float* x, float* y) {
+  for (uint32_t k = 0; k < 3; ++k) x[k] = (v[first + k].x + 1) * w / 2, y[k] = (v[first + k].y + 1) * h / 2;
+}
+
+// A white triangle with edges at odd angles on a 4x image: every sample is the triangle's or the clear colour by its own position, and the resolve
+// is their average, into a linear (presentable) and a tiled (sampled-only) image.
+void test_msaa(Model model) {
+  Rig rig(model, 0x3);
+  CHECK(rig.ok);
+  if (!rig.ok) return;
+  MaliUtgardGraphicsDevice& gd = *rig.gd;
+  CHECK((gd.info().features & g::kFeatureMultisample) != 0 && gd.info().sample_counts == (1u << 1 | 1u << 4));
+  const uint32_t w = 40, h = 24;
+  g::IImage* ms = msaa_image(gd, w, h);
+  g::IImage* linear = colour_image(gd, w, h);
+  g::IImage* tiled = colour_image(gd, w, h, g::Format::B8G8R8A8Unorm, g::kImageSampled);
+  g::IShaderModule* vs = shader(gd, g::ShaderStage::Vertex, kVs);
+  g::IShaderModule* fs = shader(gd, g::ShaderStage::Fragment, kFs);
+  if (!ms || !linear || !tiled || !vs || !fs) { CHECK(false); return; }
+  CHECK(gd.image_tiled(tiled) && !gd.image_tiled(ms));
+  g::GraphicsPipelineDesc desc = colour_pipeline(vs, fs);
+  desc.multisample = true;
+  g::IPipeline* pipe = gd.create_graphics_pipeline(desc);
+  const std::vector<Vertex> v = {{-0.9f, -0.8f, 0.5f, 1, 1, 1, 1, 1}, {0.85f, -0.3f, 0.5f, 1, 1, 1, 1, 1}, {-0.2f, 0.95f, 0.5f, 1, 1, 1, 1, 1}};
+  g::IBuffer* vb = vertices(gd, v);
+  g::ICommandBuffer* cb = gd.create_command_buffer();
+  if (!pipe || !vb || !cb) { CHECK(false); return; }
+  g::RenderPassBegin pass;
+  pass.color = ms;
+  pass.clear_color_value = {0, 0, 0, 1};
+  cb->begin();
+  cb->begin_render_pass(pass);
+  cb->bind_pipeline(pipe);
+  cb->bind_vertex_buffer(vb);
+  cb->draw(3);
+  cb->end_render_pass();
+  cb->resolve_image(linear, ms);
+  cb->resolve_image(tiled, ms);
+  CHECK(ok_submit(gd, cb));
+  CHECK(rig.clean());
+  CHECK(gd.resolves_run() == 2);
+  CHECK(rig.renderer.msaa_primitives > 0 && rig.renderer.mrt_write_backs > 0);
+  float tx[3], ty[3];
+  to_pixels(v, 0, w, h, tx, ty);
+  const std::vector<uint32_t> a = pixels(linear), b = pixels(tiled);
+  CHECK(a.size() == w * h && b.size() == w * h);
+  if (a.size() != w * h || b.size() != w * h) return;
+  uint32_t wrong_samples = 0, wrong_resolve = 0, partial = 0, full = 0;
+  for (uint32_t y = 0; y < h; ++y)
+    for (uint32_t x = 0; x < w; ++x) {
+      uint32_t covered = 0;
+      for (uint32_t sm = 0; sm < 4; ++sm) {
+        const bool in = inside(tx, ty, x + kSampleX[sm], y + kSampleY[sm]);
+        covered += in;
+        uint32_t word = 0;
+        CHECK(gd.sample_word(ms, x, y, sm, &word));
+        wrong_samples += word != (in ? argb(1, 1, 1, 1) : argb(0, 0, 0, 1));
+      }
+      partial += covered > 0 && covered < 4;
+      full += covered == 4;
+      const float level = covered / 4.0f;
+      const uint32_t want = argb(level, level, level, 1);
+      if (!near(a[y * w + x], want, 1) && wrong_resolve < 4) printf("  resolve (%u, %u): %08x, want %08x\n", x, y, a[y * w + x], want);
+      wrong_resolve += !near(a[y * w + x], want, 1);
+      wrong_resolve += b[y * w + x] != a[y * w + x];
+    }
+  CHECK(wrong_samples == 0);
+  CHECK(wrong_resolve == 0);
+  CHECK(partial > 20 && full > 100);
+  uint32_t word;
+  CHECK(!gd.sample_word(ms, w, 0, 0, &word) && !gd.sample_word(ms, 0, 0, 4, &word));
+}
+
+// A 4x pass split into parts (one draw each): the second part reloads colour and depth/stencil one sample at a time, so each sample keeps its own
+// depth and the full-screen triangle behind fills exactly the samples the first triangle did not cover.
+void test_msaa_depth_parts() {
+  GdLimits limits;
+  limits.max_draws = 1;
+  Rig rig(Model::Mali400, 0x3, limits);
+  CHECK(rig.ok);
+  if (!rig.ok) return;
+  MaliUtgardGraphicsDevice& gd = *rig.gd;
+  const uint32_t w = 32, h = 32;
+  g::IImage* ms = msaa_image(gd, w, h);
+  g::IImage* depth = msaa_image(gd, w, h, true);
+  g::IImage* out = colour_image(gd, w, h);
+  g::IShaderModule* vs = shader(gd, g::ShaderStage::Vertex, kVs);
+  g::IShaderModule* fs = shader(gd, g::ShaderStage::Fragment, kFs);
+  if (!ms || !depth || !out || !vs || !fs) { CHECK(false); return; }
+  g::GraphicsPipelineDesc desc = colour_pipeline(vs, fs);
+  desc.multisample = true;
+  desc.depth_test = true;
+  desc.depth_write = true;
+  desc.depth_compare = g::CompareOp::Less;
+  desc.stencil.enable = true;
+  desc.stencil.pass_op = g::StencilOp::IncrementClamp;
+  g::IPipeline* pipe = gd.create_graphics_pipeline(desc);
+  const std::vector<Vertex> v = {{-0.7f, -0.9f, 0.25f, 1, 1, 0, 0, 1}, {0.9f, 0.1f, 0.25f, 1, 1, 0, 0, 1}, {-0.4f, 0.8f, 0.25f, 1, 1, 0, 0, 1},
+                                 {-1, -1, 0.5f, 1, 0, 1, 0, 1},         {3, -1, 0.5f, 1, 0, 1, 0, 1},        {-1, 3, 0.5f, 1, 0, 1, 0, 1}};
+  g::IBuffer* vb = vertices(gd, v);
+  g::ICommandBuffer* cb = gd.create_command_buffer();
+  if (!pipe || !vb || !cb) { CHECK(false); return; }
+  g::RenderPassBegin pass;
+  pass.color = ms;
+  pass.depth = depth;
+  pass.clear_color_value = {0, 0, 1, 1};
+  pass.clear_depth_value = 1.0f;
+  pass.clear_stencil_value = 0;
+  cb->begin();
+  cb->begin_render_pass(pass);
+  cb->bind_pipeline(pipe);
+  cb->bind_vertex_buffer(vb);
+  cb->draw(3);
+  cb->draw(3, 3);
+  cb->end_render_pass();
+  cb->resolve_image(out, ms);
+  CHECK(ok_submit(gd, cb));
+  CHECK(rig.clean());
+  CHECK(gd.parts_run() == 3);   // two parts and the resolve
+  float tx[3], ty[3];
+  to_pixels(v, 0, w, h, tx, ty);
+  const uint32_t z25 = static_cast<uint32_t>(lrintf(0.25f * 16777215.0f)), z50 = static_cast<uint32_t>(lrintf(0.5f * 16777215.0f));
+  const std::vector<uint32_t> px = pixels(out);
+  CHECK(px.size() == w * h);
+  if (px.size() != w * h) return;
+  uint32_t wrong_colour = 0, wrong_depth = 0, wrong_resolve = 0, partial = 0;
+  for (uint32_t y = 0; y < h; ++y)
+    for (uint32_t x = 0; x < w; ++x) {
+      uint32_t red = 0;
+      for (uint32_t sm = 0; sm < 4; ++sm) {
+        const bool in = inside(tx, ty, x + kSampleX[sm], y + kSampleY[sm]);
+        red += in;
+        uint32_t c = 0, d = 0;
+        CHECK(gd.sample_word(ms, x, y, sm, &c) && gd.sample_word(depth, x, y, sm, &d));
+        wrong_colour += c != (in ? argb(1, 0, 0, 1) : argb(0, 1, 0, 1));
+        // Each sample's stencil counts the triangles that passed there: one either way.
+        // (Depth at a sample position is interpolated in binary32 by the model: within one Z24 step of the plane's value.)
+        const uint32_t want_z = in ? z25 : z50, got_z = d & 0xFFFFFF;
+        const bool depth_ok = (d >> 24) == 1 && (got_z == want_z || got_z + 1 == want_z || got_z == want_z + 1);
+        if (!depth_ok && wrong_depth < 4) printf("  depth (%u, %u) sample %u: %08x, want %08x\n", x, y, sm, d, want_z | 1u << 24);
+        wrong_depth += !depth_ok;
+      }
+      partial += red > 0 && red < 4;
+      const uint32_t want = argb(red / 4.0f, (4 - red) / 4.0f, 0, 1);
+      wrong_resolve += !near(px[y * w + x], want, 1);
+    }
+  CHECK(wrong_colour == 0);
+  CHECK(wrong_depth == 0);
+  CHECK(wrong_resolve == 0);
+  CHECK(partial > 10);
+}
+
+// Alpha to coverage: a full-screen triangle with alpha 0.5 reaches the first two of the four samples; the resolve averages in the clear colour.
+void test_alpha_to_coverage() {
+  Rig rig(Model::Mali400, 0x3);
+  CHECK(rig.ok);
+  if (!rig.ok) return;
+  MaliUtgardGraphicsDevice& gd = *rig.gd;
+  const uint32_t w = 16, h = 16;
+  g::IImage* ms = msaa_image(gd, w, h);
+  g::IImage* out = colour_image(gd, w, h);
+  g::IShaderModule* vs = shader(gd, g::ShaderStage::Vertex, kVs);
+  g::IShaderModule* fs = shader(gd, g::ShaderStage::Fragment, kFs);
+  if (!ms || !out || !vs || !fs) { CHECK(false); return; }
+  g::GraphicsPipelineDesc desc = colour_pipeline(vs, fs);
+  desc.multisample = true;
+  desc.alpha_to_coverage = true;
+  g::IPipeline* pipe = gd.create_graphics_pipeline(desc);
+  const std::vector<Vertex> v = {{-1, -1, 0, 1, 1, 1, 1, 0.5f}, {3, -1, 0, 1, 1, 1, 1, 0.5f}, {-1, 3, 0, 1, 1, 1, 1, 0.5f}};
+  g::IBuffer* vb = vertices(gd, v);
+  g::ICommandBuffer* cb = gd.create_command_buffer();
+  if (!pipe || !vb || !cb) { CHECK(false); return; }
+  g::RenderPassBegin pass;
+  pass.color = ms;
+  pass.clear_color_value = {0, 0, 0, 0};
+  cb->begin();
+  cb->begin_render_pass(pass);
+  cb->bind_pipeline(pipe);
+  cb->bind_vertex_buffer(vb);
+  cb->draw(3);
+  cb->end_render_pass();
+  cb->resolve_image(out, ms);
+  CHECK(ok_submit(gd, cb));
+  CHECK(rig.clean());
+  uint32_t wrong = 0;
+  for (uint32_t y = 0; y < h; ++y)
+    for (uint32_t x = 0; x < w; ++x)
+      for (uint32_t sm = 0; sm < 4; ++sm) {
+        uint32_t c = 0;
+        CHECK(gd.sample_word(ms, x, y, sm, &c));
+        wrong += c != (sm < 2 ? argb(1, 1, 1, 0.5f) : 0u);
+      }
+  CHECK(wrong == 0);
+  const std::vector<uint32_t> px = pixels(out);
+  CHECK(!px.empty() && near(px[5 * w + 7], argb(0.5f, 0.5f, 0.5f, 0.25f), 1));
+}
+
+// What a 4x image, pass and resolve refuse.
+void test_msaa_failures() {
+  Rig rig(Model::Mali400, 0x3);
+  CHECK(rig.ok);
+  if (!rig.ok) return;
+  MaliUtgardGraphicsDevice& gd = *rig.gd;
+  const uint32_t w = 16, h = 16;
+  g::ImageDesc d;
+  d.extent = {w, h};
+  d.format = g::Format::B8G8R8A8Unorm;
+  d.samples = 4;
+  d.usage = g::kImageColorAttachment | g::kImageSampled;
+  CHECK(gd.create_image(d) == nullptr);   // never sampled
+  d.usage = g::kImageColorAttachment | g::kImagePresent;
+  CHECK(gd.create_image(d) == nullptr);   // never presented
+  d.usage = g::kImageColorAttachment;
+  d.samples = 2;
+  CHECK(gd.create_image(d) == nullptr);   // 4x only
+  g::IImage* ms = msaa_image(gd, w, h);
+  g::IImage* ms_depth = msaa_image(gd, w, h, true);
+  g::IImage* single = colour_image(gd, w, h);
+  g::IImage* other = colour_image(gd, w, h, g::Format::R8G8B8A8Unorm);
+  g::IImage* small = colour_image(gd, w / 2, h);
+  g::ImageDesc dd;
+  dd.extent = {w, h};
+  dd.format = g::Format::D32Float;
+  dd.usage = g::kImageDepthAttachment;
+  g::IImage* depth = gd.create_image(dd);
+  g::IShaderModule* vs = shader(gd, g::ShaderStage::Vertex, kVs);
+  g::IShaderModule* fs = shader(gd, g::ShaderStage::Fragment, kFs);
+  if (!ms || !ms_depth || !single || !other || !small || !depth || !vs || !fs) { CHECK(false); return; }
+  std::vector<uint32_t> buffer(w * h);
+  CHECK(!ms->read_pixels(ArrayView<uint32_t>(buffer.data(), buffer.size())));
+  CHECK(!ms->write_pixels(ArrayView<const uint32_t>(buffer.data(), buffer.size())));
+  g::GraphicsPipelineDesc desc = colour_pipeline(vs, fs);
+  g::IPipeline* plain = gd.create_graphics_pipeline(desc);   // multisample off
+  const std::vector<Vertex> v = {{-1, -1, 0, 1, 1, 1, 1, 1}, {3, -1, 0, 1, 1, 1, 1, 1}, {-1, 3, 0, 1, 1, 1, 1, 1}};
+  g::IBuffer* vb = vertices(gd, v);
+  g::ICommandBuffer* cb = gd.create_command_buffer();
+  if (!plain || !vb || !cb) { CHECK(false); return; }
+  auto run = [&](auto record) {
+    cb->begin();
+    record();
+    return gd.submit(cb);
+  };
+  g::RenderPassBegin pass;
+  pass.color = ms;
+  // A triangle of a pipeline without multisample on a 4x pass.
+  CHECK(!run([&] {
+    cb->begin_render_pass(pass);
+    cb->bind_pipeline(plain);
+    cb->bind_vertex_buffer(vb);
+    cb->draw(3);
+    cb->end_render_pass();
+  }));
+  CHECK(gd.failure() == GdFailure::Unsupported);
+  // Its points are drawn (they cover every sample of their pixel).
+  CHECK(run([&] {
+    cb->begin_render_pass(pass);
+    cb->bind_pipeline(plain);
+    cb->bind_vertex_buffer(vb);
+    cb->set_primitive_topology(g::PrimitiveTopology::PointList);
+    cb->draw(1);
+    cb->end_render_pass();
+  }));
+  // Attachments of different sample counts.
+  g::RenderPassBegin mixed;
+  mixed.color = ms;
+  mixed.depth = depth;
+  CHECK(!run([&] {
+    cb->begin_render_pass(mixed);
+    cb->end_render_pass();
+  }));
+  CHECK(gd.failure() == GdFailure::BadPass);
+  mixed.color = single;
+  mixed.depth = ms_depth;
+  CHECK(!run([&] {
+    cb->begin_render_pass(mixed);
+    cb->end_render_pass();
+  }));
+  CHECK(gd.failure() == GdFailure::BadPass);
+  // Resolves: a single-sample source, a 4x destination, another format or size, inside a pass, another mode, a depth image.
+  CHECK(!run([&] { cb->resolve_image(single, single); }) && gd.failure() == GdFailure::BadPass);
+  CHECK(!run([&] { cb->resolve_image(ms, ms); }) && gd.failure() == GdFailure::BadPass);
+  CHECK(!run([&] { cb->resolve_image(other, ms); }) && gd.failure() == GdFailure::BadPass);
+  CHECK(!run([&] { cb->resolve_image(small, ms); }) && gd.failure() == GdFailure::BadPass);
+  CHECK(!run([&] { cb->resolve_image(single, ms, g::ResolveMode::Max); }) && gd.failure() == GdFailure::Unsupported);
+  CHECK(!run([&] { cb->resolve_image(depth, ms_depth); }) && gd.failure() == GdFailure::Unsupported);
+  CHECK(!run([&] { cb->resolve_layer(single, ms, 1); }) && gd.failure() == GdFailure::Unsupported);
+  CHECK(!run([&] {
+    cb->begin_render_pass(pass);
+    cb->resolve_image(single, ms);
+    cb->end_render_pass();
+  }) && gd.failure() == GdFailure::BadPass);
+  CHECK(run([&] { cb->resolve_image(single, ms); }));
+  CHECK(rig.clean());
+}
+
 void test_failures() {
   Rig rig(Model::Mali400, 0x3);
   CHECK(rig.ok);
@@ -765,13 +1087,13 @@ void test_failures() {
   MaliUtgardGraphicsDevice& gd = *rig.gd;
   const g::DeviceInfo info = gd.info();
   CHECK(info.accelerated && info.kind == g::DeviceKind::Gpu);
-  CHECK(info.features == (g::kFeatureBlendState | g::kFeatureLines | g::kFeatureAddressModes));
+  CHECK(info.features == (g::kFeatureBlendState | g::kFeatureLines | g::kFeatureAddressModes | g::kFeatureMultisample));
   CHECK(info.limits.color_targets == 1 && info.limits.texture_units == 16 && info.limits.stencil && info.blend_constant);
-  CHECK(info.features2 == 0 && info.sample_counts == 0);
+  CHECK(info.features2 == 0 && info.features3 == 0 && info.sample_counts == (1u << 1 | 1u << 4));
   // Images the device does not make.
   g::ImageDesc bad;
   bad.extent = {16, 16};
-  bad.samples = 4;
+  bad.samples = 8;
   CHECK(gd.create_image(bad) == nullptr);
   bad.samples = 1;
   bad.mip_levels = 2;
@@ -793,7 +1115,7 @@ void test_failures() {
   if (!vs || !fs || !const_fs) { CHECK(false); return; }
   g::GraphicsPipelineDesc desc = colour_pipeline(vs, fs);
   g::GraphicsPipelineDesc d = desc;
-  d.multisample = true;
+  d.logic_op_enable = true;
   CHECK(gd.create_graphics_pipeline(d) == nullptr);
   d = desc;
   d.attributes[1].per_instance = true;
@@ -922,6 +1244,7 @@ int main() {
   test_clear(Model::Mali400, 0x3);
   test_clear(Model::Mali400, 0x7, false);
   test_clear(Model::Mali450, 0x3);
+  test_clear(Model::Mali450, 0x3, true, false);
   test_reload();
   test_triangle(g::Format::B8G8R8A8Unorm);
   test_triangle(g::Format::R8G8B8A8Unorm);
@@ -934,6 +1257,11 @@ int main() {
   test_indexed_points_lines();
   test_errata(true);
   test_errata(false);
+  test_msaa(Model::Mali400);
+  test_msaa(Model::Mali450);
+  test_msaa_depth_parts();
+  test_alpha_to_coverage();
+  test_msaa_failures();
   test_failures();
   if (g_failed) {
     printf("MaliUtgardGraphicsDeviceTest: %d failed\n", g_failed);

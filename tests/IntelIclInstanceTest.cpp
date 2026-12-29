@@ -143,6 +143,33 @@ static void check_start(uint16_t id, drivertest::FakeInterruptLines* lines) {
       CHECK(probe->vram_bytes() == 64ull << 20 && probe->temperature_millicelsius() == -1 && probe->start());
       CHECK(probe->name() != nullptr && probe->name()[0] != '\0');
     }
+    // R3: the EU compiler of this device (Gen11; Ice Lake or Elkhart Lake EUs), compiling a fragment and a vertex program.
+    gpu::IShaderBackend* shader = icl->shader_backend();
+    CHECK(shader != nullptr);
+    if (shader) {
+      const intel_eu::DeviceTraits traits = eu_device_traits(icl->device());
+      CHECK(traits.generation == intel_eu::Generation::Gen11 && !traits.float64);
+      CHECK(traits.platform == (icl->device().platform() == IclPlatform::IceLake ? intel_eu::Platform::IceLake : intel_eu::Platform::ElkhartLake));
+      CHECK(shader->name() != nullptr && shader->supports(gpu::ShaderBackendStage::Fragment) && shader->supports(gpu::ShaderBackendStage::Vertex));
+      CHECK(!shader->supports(gpu::ShaderBackendStage::Geometry));
+      gpu::ShaderSource fs;
+      fs.stage = gpu::ShaderBackendStage::Fragment;
+      fs.text = StringView("FRAG\nDCL OUT[0], COLOR\nIMM[0] FLT32 {1.0, 0.5, 0.25, 0.75}\nMOV OUT[0], IMM[0]\nEND\n");
+      gpu::ShaderBinary fs_out(b.arena);
+      CHECK(shader->compile(fs, gpu::ShaderOptions(), fs_out) == gpu::ShaderError::None && fs_out.code.size() > 0);
+      CHECK(fs_out.metadata.target[intel_eu::shader_target::kGeneration] == static_cast<uint32_t>(intel_eu::Generation::Gen11));
+      gpu::ShaderSource vs;
+      vs.stage = gpu::ShaderBackendStage::Vertex;
+      vs.text = StringView("VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nMOV OUT[0], IN[0]\nEND\n");
+      gpu::ShaderBinary vs_out(b.arena);
+      CHECK(shader->compile(vs, gpu::ShaderOptions(), vs_out) == gpu::ShaderError::None && vs_out.code.size() > 0);
+      // A program that does not parse is reported, not compiled.
+      gpu::ShaderSource bad;
+      bad.stage = gpu::ShaderBackendStage::Fragment;
+      bad.text = StringView("FRAG\nNOT_AN_OPCODE OUT[0]\nEND\n");
+      gpu::ShaderBinary bad_out(b.arena);
+      CHECK(shader->compile(bad, gpu::ShaderOptions(), bad_out) == gpu::ShaderError::Parse);
+    }
     // Kernel requests on the started GT.
     IclRequest r;
     uint64_t fence = 0;
@@ -163,6 +190,7 @@ static void check_start(uint16_t id, drivertest::FakeInterruptLines* lines) {
     }
     host.host.stop_all();
     direct.stop();
+    CHECK(direct.shader_backend() == nullptr);
   }
   CHECK(b.pci.command() == command && (b.pci.msi_control() & 1u) == 0);
   if (lines) CHECK(lines->total_attached() == 0);

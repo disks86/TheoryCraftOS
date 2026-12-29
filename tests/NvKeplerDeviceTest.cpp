@@ -21,7 +21,11 @@
 // PRAMIN/BAR1/BAR2 windows (FakeNvKeplerVram) and FECS/GPCCS with NVIDIA's firmware (FakeNvKeplerFecs). Checked: the order of the big
 // steps, the VRAM layout (instance heap at the top, tag RAM below it), the name and the temperature, PGRAPH with and without the
 // context firmware, a PMC interrupt serviced by poll(), stop() and every failure (not posted, dead device, BAR2 too small, FECS
-// refusing, heap allocation failing at every index) leaving PMC_ENABLE as it was, both leaves disarmed and nothing allocated.
+// refusing, heap allocation failing at every index) leaving PMC_ENABLE as it was, both leaves disarmed and nothing allocated. Suspend and
+// resume with the state kept (15.8): a GR channel with its context and a copy-engine channel survive a power loss that wipes the instance
+// heap; the suspend's writes (PMU mask, PTHERM shutdown, both BARs unbound, ELCG to RUN, leaves disarmed) and the resume's order (devinit
+// units, FB, LTC with every tag cleared, PRAMIN, BAR2, PFIFO, PGRAPH, FECS) with the golden image kept; busy engines and a failing copy
+// abandoning the suspend with the device still running; another chip at resume stopping the device.
 #include <string>
 #include <vector>
 #include "DmaArena.hpp"
@@ -32,6 +36,7 @@
 #include "FakeNvKeplerVbios.hpp"
 #include "FakeNvKeplerVram.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerChannel.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerUapi.hpp"
 
 using namespace hardware::nv_kepler;
@@ -526,6 +531,143 @@ void heap_failures() {
   CHECK(done && failures > 5);
 }
 
+void wipe_heap(Board& b, const NvKeplerDevice& dev) {
+  for (uint64_t a = dev.instance_heap(); a < dev.instance_heap() + dev.instance_heap_bytes(); a += 4) b.vram.write32(a, 0x5a5a5a5a);
+}
+
+void suspend_and_resume(uint16_t chipset) {
+  Board b(chipset);
+  const uint64_t heap = b.arena.live_heap_allocations();
+  MemoryFirmwareSource source(ArrayView<const MemoryFirmwareSource::Image>(b.images, 4));
+  NvKeplerDevice dev(b.config(&source));
+  CHECK(dev.suspend() == NvKeplerStatus::BadState && dev.resume() == NvKeplerStatus::BadState);
+  CHECK(dev.start() == NvKeplerStatus::Ok && dev.graphics_contexts());
+  {
+    // A GR channel with its context, and a copy-engine channel, in one VM.
+    NvKeplerVm vm(b.arena, *dev.instmem(), &dev.tags());
+    CHECK(vm.initialize() == NvKeplerStatus::Ok);
+    NvKeplerChannel gr_channel(*dev.fifo(), vm), ce_channel(*dev.fifo(), vm);
+    NvKeplerChannelConfig cc;
+    cc.runlist = dev.fifo()->engine_runlist(NvKeplerEngineKind::Gr).value();
+    CHECK(gr_channel.create(cc) == NvKeplerStatus::Ok);
+    cc.runlist = dev.fifo()->engine_runlist(NvKeplerEngineKind::Ce0).value();
+    CHECK(ce_channel.create(cc) == NvKeplerStatus::Ok);
+    NvKeplerGrContext ctx(*dev.gr(), gr_channel, vm);
+    CHECK(ctx.create() == NvKeplerStatus::Ok);
+    const uint64_t inst = gr_channel.instance().address;
+    const uint32_t gr_pointer = b.vram.read32(inst + 0x210), userd_word = b.vram.read32(inst + 0x08);
+    const uint32_t context_word = b.vram.read32(ctx.context().address + 0x100);
+    const uint32_t binding2 = static_cast<uint32_t>(b.bar0.peek(0x001714));
+    const uint32_t starts = b.fecs.starts;
+
+    b.bar0.clear_log();
+    NvKeplerSuspendReport report;
+    CHECK(dev.suspend(&report) == NvKeplerStatus::Ok);
+    CHECK(!dev.running() && dev.suspended() && std::string(dev.status()) == "suspended");
+    CHECK(report.fifo.channels == 2 && report.fifo.preempts == 2 && report.discarded == 3);
+    const uint64_t lost = dev.gr()->pagepool().bytes + dev.gr()->bundle().bytes + dev.gr()->attrib().bytes;
+    CHECK(report.saved_bytes == dev.instance_heap_bytes() - lost);
+    // 15.8 steps 1-5.
+    CHECK(b.bar0.writes_to(0x10a014) == (std::vector<uint64_t>{0x60}));
+    CHECK(!b.bar0.writes_to(0x409614).empty());                                      // the falcons released
+    CHECK((b.bar0.peek(0x001714) & 0x80000000u) == 0 && (b.bar0.peek(0x001704) & 0x80000000u) == 0);
+    CHECK(b.bar0.peek(0x800000 + gr_channel.id() * 8) == 0 && b.bar0.peek(0x800000 + ce_channel.id() * 8) == 0);
+    for (const uint32_t offset : {0x020200u, 0x020210u}) CHECK((b.bar0.peek(offset) & 0xff) == 0x54);
+    CHECK(b.bar0.peek(0x000140) == 0 && b.bar0.peek(0x000144) == 0);
+    CHECK(b.bar0.wrote_in_order({{0x002634, gr_channel.id()}, {0x10a014, 0x60}, {0x001714, binding2 & 0x7fffffffu}}));
+    // Nothing runs while suspended.
+    const uint32_t words[] = {0x20010000, 0};
+    CHECK(dev.poll() == NvKeplerStatus::BadState && dev.start() == NvKeplerStatus::BadState && dev.suspend() == NvKeplerStatus::BadState);
+    CHECK(ce_channel.submit(ArrayView<const uint32_t>(words, 2)) == NvKeplerStatus::BadState);
+    CHECK(dev.temperature_millicelsius() == -1);
+
+    // The power goes: the heap is wiped. Then the resume.
+    wipe_heap(b, dev);
+    b.bar0.clear_log();
+    const NvKeplerStatus resumed = dev.resume();
+    if (resumed != NvKeplerStatus::Ok) printf("  resume: %s\n", dev.status());
+    CHECK(resumed == NvKeplerStatus::Ok && dev.running() && !dev.suspended() && dev.graphics_contexts());
+    CHECK(std::string(dev.status()) == "running" && dev.temperature_millicelsius() == 47000);
+    CHECK(b.fecs.saves == 1 && b.fecs.starts == starts + 1 && b.fecs.violations.empty());   // the golden image kept
+    // The objects are back where they were.
+    CHECK(b.vram.read32(inst + 0x210) == gr_pointer && b.vram.read32(inst + 0x08) == userd_word);
+    CHECK(b.vram.read32(ctx.context().address + 0x100) == context_word);
+    CHECK(b.bar0.peek(0x001714) == binding2);
+    CHECK(b.bar0.peek(0x800000 + gr_channel.id() * 8) == (0x80000000u | static_cast<uint32_t>(inst >> 12)));
+    // The order of the resume: PRIV ring, FB flush page, LTC (with the whole tag range cleared), PRAMIN, BAR2, PFIFO, PGRAPH, FECS.
+    const auto all = b.bar0.writes();
+    auto first = [&](uint64_t offset) {
+      for (uint64_t i = 0; i < all.size(); ++i)
+        if (all[i].offset == offset) return i;
+      return all.size();
+    };
+    const uint64_t order[] = {first(0x122318), first(0x100c10), first(0x17e8d8), first(0x17e8cc), first(0x001700),
+                              first(0x001714), first(0x002254), first(0x400500), first(0x409100)};
+    for (uint64_t i = 1; i < sizeof(order) / sizeof(order[0]); ++i) CHECK(order[i - 1] < order[i]);
+    CHECK(b.bar0.writes_to(0x17e8cc) == (std::vector<uint64_t>{0}));
+    CHECK(b.bar0.writes_to(0x17e8d0) == (std::vector<uint64_t>{dev.tags().tags() - 1u}));
+    // Work continues.
+    CHECK(ce_channel.submit(ArrayView<const uint32_t>(words, 2)) == NvKeplerStatus::Ok);
+    CHECK(ce_channel.destroy() == NvKeplerStatus::Ok && gr_channel.destroy() == NvKeplerStatus::Ok && ctx.destroy() == NvKeplerStatus::Ok);
+  }
+  dev.stop();
+  b.untouched(heap);
+}
+
+void suspend_failures() {
+  {   // A busy engine: the suspend is abandoned before anything is stopped (Timeout after 2 s).
+    Board b(0xe4);
+    NvKeplerDevice dev(b.config(nullptr));
+    CHECK(dev.start() == NvKeplerStatus::Ok);
+    b.bar0.poke(0x002640, 0x80000000u);   // ENGINE_STATUS of engine 0 (GR): busy
+    b.bar0.clear_log();
+    CHECK(dev.suspend() == NvKeplerStatus::Timeout && dev.running() && !dev.suspended());
+    CHECK(std::string(dev.status()) == "suspend abandoned: engines busy: timeout");
+    CHECK(b.bar0.writes_to(0x001714).empty() && b.bar0.writes_to(0x10a014).empty());
+    b.bar0.poke(0x002640, 0);
+    CHECK(dev.suspend() == NvKeplerStatus::Ok && dev.resume() == NvKeplerStatus::Ok && dev.running());
+    dev.stop();
+  }
+  {   // No memory for the copy of the instance heap: the units stopped so far are started again, the device keeps running.
+    Board b(0xe4);
+    const uint64_t heap = b.arena.live_heap_allocations();
+    MemoryFirmwareSource source(ArrayView<const MemoryFirmwareSource::Image>(b.images, 4));
+    NvKeplerDevice dev(b.config(&source));
+    CHECK(dev.start() == NvKeplerStatus::Ok && dev.graphics_contexts());
+    const uint32_t starts = b.fecs.starts;
+    b.arena.fail_after(0);
+    const NvKeplerStatus s = dev.suspend();
+    b.arena.clear_failures();
+    CHECK(s == NvKeplerStatus::OutOfMemory && dev.running() && !dev.suspended() && dev.graphics_contexts());
+    CHECK(std::string(dev.status()) == "suspend abandoned: instance memory: out of memory");
+    CHECK(b.fecs.starts == starts + 1 && (b.bar0.peek(0x001714) & 0x80000000u) != 0 && b.bar0.peek(0x000140) == 1);
+    CHECK(dev.temperature_millicelsius() == 47000);
+    dev.stop();
+    b.untouched(heap);
+  }
+  {   // Another chip answers at resume: the device is stopped as a whole.
+    Board b(0xe4);
+    const uint64_t heap = b.arena.live_heap_allocations();
+    NvKeplerDevice dev(b.config(nullptr));
+    CHECK(dev.start() == NvKeplerStatus::Ok && dev.suspend() == NvKeplerStatus::Ok);
+    b.bar0.poke(0x000000, (uint32_t{0xf0} << 20) | 0xa1);
+    CHECK(dev.resume() == NvKeplerStatus::BadState && !dev.running() && !dev.suspended());
+    CHECK(std::string(dev.status()) == "resume: identify: bad hardware state");
+    b.untouched(heap);
+    CHECK(dev.resume() == NvKeplerStatus::BadState);
+  }
+  {   // A dead device at resume.
+    Board b(0xe4);
+    const uint64_t heap = b.arena.live_heap_allocations();
+    NvKeplerDevice dev(b.config(nullptr));
+    CHECK(dev.start() == NvKeplerStatus::Ok && dev.suspend() == NvKeplerStatus::Ok);
+    b.bar0.set_dead(true);
+    CHECK(dev.resume() != NvKeplerStatus::Ok && !dev.running() && !dev.suspended());
+    b.bar0.set_dead(false);
+    CHECK(b.arena.live_heap_allocations() == heap);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -537,5 +679,8 @@ int main() {
   with_vbios();
   uapi();
   heap_failures();
+  suspend_and_resume(0xe4);
+  suspend_and_resume(0xf0);
+  suspend_failures();
   return nvktest::report("NvKeplerDeviceTest");
 }

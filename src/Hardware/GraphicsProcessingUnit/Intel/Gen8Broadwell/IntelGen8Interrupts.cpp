@@ -113,6 +113,35 @@ MemStatus IntelGen8Interrupts::write_ring_imr(Gen8Engine engine, bool waiting) {
 
 // ---------------------------------------------------------------- 14.3
 
+// Step 2's display part, for standalone mode: the banks this document names reset and left disabled.
+void IntelGen8Interrupts::reset_display_banks() {
+  if (cherryview_) {
+    uncore_.raw_write32(hw::kVlvIer, 0);
+    uncore_.raw_write32(hw::kVlvIir, kAllOnes);
+    (void)uncore_.raw_read32(hw::kVlvIir);
+    uncore_.raw_write32(hw::kVlvIir, kAllOnes);
+    (void)uncore_.raw_read32(hw::kVlvIir);
+  } else {
+    for (uint32_t pipe = 0; pipe < hw::kBroadwellPipes; ++pipe) reset_bank(hw::kDePipeIsr0 + hw::kDePipeStride * pipe);
+    reset_bank(hw::kDePortIsr);
+    reset_bank(hw::kDeMiscIsr);
+  }
+}
+
+MemStatus IntelGen8Interrupts::hand_over_master(bool standalone) {
+  kernel::ScopedMutex lock(mutex_);
+  if (uncore_.raw_read32(hw::kMasterIrq) == kAllOnes) [[unlikely]] return MemStatus::Dead;
+  if (!standalone) {
+    // The display object's install() resets its banks and sets the master enable when it is ready.
+    uncore_.raw_write32(hw::kMasterIrq, 0);
+    return MemStatus::Ok;
+  }
+  // The display gave up the master register (its uninstall wrote 0): its banks are reset here and stay disabled, the GT's are kept.
+  reset_display_banks();
+  uncore_.raw_write32(hw::kMasterIrq, hw::kMasterIrqEnable);
+  return MemStatus::Ok;
+}
+
 MemStatus IntelGen8Interrupts::setup(bool standalone) {
   kernel::ScopedMutex lock(mutex_);
   // Step 1.
@@ -124,19 +153,7 @@ MemStatus IntelGen8Interrupts::setup(bool standalone) {
     reset_bank(bank_base(bank));
   }
   reset_bank(hw::kPcuIsr);
-  if (standalone) {
-    if (cherryview_) {
-      uncore_.raw_write32(hw::kVlvIer, 0);
-      uncore_.raw_write32(hw::kVlvIir, kAllOnes);
-      (void)uncore_.raw_read32(hw::kVlvIir);
-      uncore_.raw_write32(hw::kVlvIir, kAllOnes);
-      (void)uncore_.raw_read32(hw::kVlvIir);
-    } else {
-      for (uint32_t pipe = 0; pipe < hw::kBroadwellPipes; ++pipe) reset_bank(hw::kDePipeIsr0 + hw::kDePipeStride * pipe);
-      reset_bank(hw::kDePortIsr);
-      reset_bank(hw::kDeMiscIsr);
-    }
-  }
+  if (standalone) reset_display_banks();
   __atomic_store_n(&pm_enabled_, uint16_t{0}, __ATOMIC_RELEASE);
   // Step 3 (bank 2 stays masked: step 4).
   static constexpr uint32_t kEngineBanks[] = {0, 1, 3};

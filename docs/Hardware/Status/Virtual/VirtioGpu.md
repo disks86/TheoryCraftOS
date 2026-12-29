@@ -6,7 +6,7 @@ virtio 1.x PCI (1af4:1050) and virtio-mmio (devicetree `virtio,mmio` with device
 It is written from [docs/Hardware/Virtual/VirtioGpu.md](../../Virtual/VirtioGpu.md) and its companions, against the contract of
 [docs/Hardware/DriverArchitecture.md](../../DriverArchitecture.md), and is checked against a device model written from the same document
 (`tests/FakeVgpuDevice.hpp`). **It has never run on QEMU, crosvm or any other virtio-gpu implementation**: everything below is validated
-against the model only. Work is in progress (implementation pass 6 of at most 6 done, then wave-2 pass 1): transports with MSI-X on PCI, virtqueues, the command engine, bring-up
+against the model only. Implementation pass 6 of at most 6, then wave-2 passes 1 and 2, are done: transports with MSI-X on PCI, virtqueues, the command engine, bring-up
 and teardown, capset list and GET_CAPSET with its cache, display information, EDID, configuration events, suspend/resume, the 2D resource
 commands with the section 9/12 policy, the mode lists of section 12, the hardware cursor, the upper display interface (`display()`: a
 `FramebufferGpu` with the scanouts as `IMonitorSource` connectors), 3D contexts with ring fences, 3D resources and transfers, SUBMIT_3D,
@@ -15,8 +15,11 @@ encoder, the section 16 quirks review, the DRM native-context transport with the
 Venus transport (rings in shared memory, CPU-fence ring 0, queue rings, device-memory blobs) with the Venus command encoding, virgl video
 (the codec and buffer commands, the Mesa/host numbering translation, picture descriptors), cross-domain contexts (capset 5) and the
 gfxstream address-space-graphics transport (capset 3) with the GLES, renderControl and Vulkan packet encoders are implemented and pass the
-unit check. No upper interface consumes the 3D part yet (`graphics_device()`, O3, remains): it is reached through `vgpu_parts()`
-(`VgpuRegistration.hpp`).
+unit check. Wave-2 pass 1 added the upper 3D interface: `graphics_device()` returns a `graphics::IGraphicsDevice` over a virgl context
+(`VgpuGraphicsDevice`, x86-64 image only, O3). Wave-2 pass 2 added the device side of the DRM uAPI of section 17
+(`VgpuVirtGpuHost`, a `graphics::virtgpu::IVirtGpuHost`, O4), through which `graphics::virtgpu::Session` (the render node) and the
+kernel's Vulkan (Mesa's Venus driver over a Session) reach the unit; offering it as the system's render-node host is integration request
+R5. The rest of the 3D part is reached through `vgpu_parts()` (`VgpuRegistration.hpp`). Every checklist item is done or an open gap.
 
 ## Existing code: gap list (contract section 2.2, row "EXISTING DRIVER")
 
@@ -28,8 +31,8 @@ The tree already had a virtio-gpu driver before the unit. It stays where it is a
 | `Hardware/Bus/Virtio/VirtioPciDevice` | PCI capability walk, status handshake, queue setup, x86 MSI-X | Bound to raw x86 MMIO and the local APIC (not `IRegisterSpace`, cannot be driven by `tests/RegisterModel.hpp`); a 32-bit accepted-feature word (bits 33+ such as ACCESS_PLATFORM cannot be accepted); reset is not polled back to 0; no virtio-mmio at all (the transport of every Arm and RISC-V virtual machine); no shared-memory region bounds check against the BAR; no configuration-generation retry. The unit has its own transport (`VgpuTransport`) over the shared layer. |
 | `Hardware/Bus/Virtio/Virtqueue` | Split ring with fixed descriptor numbering chosen by the caller | No descriptor free list (callers reserve descriptor numbers by hand), memory from `allocate_dma_view` instead of `DmaBuffer`, a used entry is checked only against the ring size (not against the chains in flight, so a device answering a head twice or a non-head index is not caught), no NO_NOTIFY handling. The unit has `VgpuVirtqueue`. |
 | `Virtio/VirtioGpu`, `VirtioGpuProtocol` | 2D screen, scanout layout over several monitors, EDID read, capset list, virgl context, Venus/blob contexts, MAP_BLOB window, async submissions, MSI-X on x86 | Display-change events (configuration interrupt, `events_read`/`events_clear`), GET_EDID at bring-up, the mode-list rules of section 12, the cursor queue (UPDATE_CURSOR / MOVE_CURSOR), capset validation (ID 0 or above 63 discards all), BLOB_ALIGNMENT and RESOURCE_UUID negotiation, RESOURCE_ASSIGN_UUID, per-timeline fence ordering (FLAG_INFO_RING_IDX rings per context), suspend/resume and hibernation re-creation (section 15), the native-context transport (vdrm), cross-domain, gfxstream, the Venus ring protocol at the device level, virtio-mmio, every non-x86 architecture. |
-| `Graphics/VirtGpu/*` (`IVirtGpuHost`, `VirtGpuSession`) | The DRM uAPI (section 17) for Linux programs over the existing driver | Not tied to the unit; offering it over the unit is an integration request (R1, to be written when the unit's 3D part exists). |
-| `Graphics/Graphics3D/Virgl`, `Venus` | virgl and Venus 3D devices over the existing driver | Reused as they are; the unit's `graphics_device()` is planned to sit on them through an adapter (integration request, later pass). |
+| `Graphics/VirtGpu/*` (`IVirtGpuHost`, `VirtGpuSession`) | The DRM uAPI (section 17) for Linux programs over the existing driver: the ioctl checks and error numbers live in `Session` | Reused, not rewritten: the unit implements the interface below the Session (`VgpuVirtGpuHost`, O4); integration request R5 makes it the system host when the unit binds the device. |
+| `Graphics/Graphics3D/Virgl`, `Venus` | virgl and Venus 3D devices over the existing driver | Not reusable: `graphics::VirglDevice` takes the pre-existing driver's concrete `hardware::VirtioGpu&` (`command`, `allocate_resource_id`, `show_resource`, `work_sent/work_done`, its `virgl_*` caps). The unit has its own `VgpuGraphicsDevice` over `VgpuContexts`, `VgpuResources` and `VgpuVirglStream` (O3), written from the document; the in-tree device was read only for the Graphics3D conventions (see Open gaps). |
 
 ## Parts
 
@@ -41,7 +44,7 @@ The tree already had a virtio-gpu driver before the unit. It stays where it is a
 | 9 resource IDs (one never-reused counter per device), context IDs (reused after an answered destroy) | `VgpuIds.hpp` | VgpuContextsTest, VgpuBlobsTest | complete |
 | 6 virtqueues | `VgpuVirtqueue.hpp/.cpp`, `VgpuShared.hpp` | VgpuControlTest | complete |
 | 6 command engine, responses, fences, 14 interrupts | `VgpuControl.hpp/.cpp`, `VgpuCommands.hpp` | VgpuControlTest, VgpuDevicePumpTest | complete |
-| 7 initialization and teardown, 10 capset list, 12 display info and EDID, 14 events, 15 suspend (device part) | `VgpuDevice.hpp/.cpp` | VgpuDeviceTest, VgpuDevicePumpTest | in progress (hotplug to the upper layer, suspend's display part) |
+| 7 initialization and teardown, 10 capset list, 12 display info and EDID, 14 events, 15 suspend (device part) | `VgpuDevice.hpp/.cpp` | VgpuDeviceTest, VgpuDevicePumpTest | complete against the model (hotplug reaches the upper layer by `refresh_connectors()`, G2; suspend's display part is `VgpuDisplay`, M1/M2a) |
 | 9, 10, 12: 2D resource commands and their policy (creation queued back to back, UNREF after the scanout is off, all-zero disable, fenced DETACH) | `VgpuResources.hpp/.cpp` | VgpuResourcesTest, VgpuControlTest | complete against the model |
 | 12: mode lists (EDID or standard modes, preferred mode, filter, limits) | `VgpuModes.hpp/.cpp` (EDID through `Hardware/Monitor/Edid`) | VgpuModesTest | complete against the document (standard sizes: see Open gaps) |
 | 10, 12: hardware cursor | `VgpuCursor.hpp/.cpp` | VgpuDisplayTest | complete against the model; no upper interface carries a cursor (R3) |
@@ -65,6 +68,7 @@ The tree already had a virtio-gpu driver before the unit. It stays where it is a
 | 10, HostProtocols section 1: cross-domain contexts (capset 5, 2 rings, GUEST or shareable HOST3D rings, INIT, image requirements, blobs from items, SEND with read-pipe prediction, WRITE, POLL/RECEIVE/READ, sentinels, virtio-fs, socket UUIDs) | `VgpuCrossDomain.hpp/.cpp` | VgpuCrossDomainTest | complete against the host model; no consumer until `graphics_device()` / the uAPI |
 | GfxstreamGl companion, HostProtocols section 2: GL/renderControl packets with the version-1 checksum and reply checks; Vulkan packets (seqno, dropped command-buffer handle, big-endian optionals and strings, pNext chains) | `VgpuGfxstreamEncoding.hpp/.cpp` | VgpuGfxstreamTest | complete against the companions (pNext size and seqno start: see Open gaps) |
 | HostProtocols section 2: the ASG stream (capset 3, HOST3D blob, CONTEXT_CREATE, configuration, small transfers with chunk cycling and the descriptor limit, large transfers, doorbell rules, replies, in_error) | `VgpuGfxstream.hpp/.cpp` | VgpuGfxstreamTest | complete against the host model; no consumer until `graphics_device()` |
+| 17: the device side of the DRM uAPI (GETPARAM answers, GET_CAPS, contexts of every type, RESOURCE_CREATE with and without VIRGL, attach/detach per context, blobs and MAP, fenced transfers with readback invalidation, SUBMIT_3D inline / empty / from 32 submission buffers, fences) | `VgpuVirtGpuHost.hpp/.cpp` (over `Graphics/VirtGpu/IVirtGpuHost`) | VgpuVirtGpuHostTest | complete against the model; reached by the Session once R5 is applied |
 | Registration | `VgpuRegistration.hpp/.cpp` | VgpuRegistrationTest, VgpuBlobsTest | complete for start/stop/suspend/resume, `display()` and `vgpu_parts()` (pass 5: `VgpuParts::mapper`, the mapper native contexts and rings need) |
 | Model the tests rely on | `tests/FakeVgpuDevice.hpp`, `tests/FakeVgpuNativeHost.hpp`, `tests/FakeVgpuCrossDomainHost.hpp`, `tests/FakeVgpuGfxstreamHost.hpp` | all | written from the document (pass 2: cursor state, assumption 10, and the UNREF-while-shown count, 11; pass 3: MSI-X, 12, 3D contexts and resources, 13, a stand-in allocation stream, 14, blobs with a real window, 15; pass 5: submit and blob hooks, cached/uncached window mappings, 16, and the vdrm host of virglrenderer's drm_context with its checks 1-7; pass 6: `tests/FakeVgpuVenusHost.hpp`, a Venus host with ring checks 2-6, a host thread on the test clock, IDLE/FATAL/ALIVE, replies, indirect streams, virtqueue and ring seqno waits; wave 2: `write_blob_locked`, `attached_locked`, `refuse_this_submit` in the device model, a cross-domain host with INIT/SEND/POLL checks and an ASG host that consumes on the doorbell) |
 
@@ -286,7 +290,7 @@ Legend: [x] implemented and tested on the host against the model; [ ] remaining;
 |---|---|---|
 | virglrenderer 0.7.0: resource IDs never reused | `VgpuIds` (one counter per device, F1) | VgpuResourcesTest, VgpuBlobsTest |
 | Reset read back as 0 before re-initialising | `VgpuTransport` reset poll (1 s bound, see Open gaps) | VgpuDeviceTest |
-| CONTEXT_INIT EEXIST treated as success | DRM uAPI level (section 17), not the device: the unit has no uAPI; noted for the `graphics_device()` layer | - |
+| CONTEXT_INIT EEXIST treated as success | DRM uAPI level (section 17), not the device: `VgpuGraphicsDevice` creates its one context once (`initialize()` is idempotent and never re-sends CTX_CREATE); the uAPI (O4) is where EEXIST arises | VgpuGraphicsDeviceTest (bring-up) |
 | No TEXTURE_VIEW: sampler view without the target | `VgpuVirglStream::create_sampler_view` | VgpuVirglStreamTest |
 | host_feature_check_version below 14: CREATE_VIDEO_CODEC with 7 dwords | `VgpuVirglStream::command` (8 dwords only from version 14, 7 only below) | VgpuVirglStreamTest |
 | Big-endian guest: VIRGL not offered | feature policy (B7) | VgpuDeviceTest |
@@ -306,15 +310,71 @@ Legend: [x] implemented and tested on the host against the model; [ ] remaining;
 | msm structures 4-byte packed, 32-byte gem_set_iova | `vgpu_native::msm_gem_set_iova` (32 bytes, generated `MsmCcmdGemSetIovaReq`) | VgpuNativeTest |
 
 ### O. Upper interfaces and registration
-- [ ] O3 `graphics_device()` over the 3D part (virgl and Venus adapters to `Graphics/Graphics3D`, the DRM uAPI of section 17), then its
-      integration request. Not started in wave-2 pass 1 (L6-L8 came first, in dependency order). Plan: `VgpuGraphicsDevice` in the unit
-      folder (contract 4.3) deriving from `graphics::IGraphicsDevice` with the mandatory methods over a virgl context (`VgpuContexts`),
-      3D resources (`VgpuResources::create_3d*`, transfers) and `VgpuVirglStream` (TGSI shaders, blend/DSA/rasterizer/vertex elements,
-      framebuffer state, clears, draws), every optional `DeviceInfo` bit clear until implemented; `present()` through `VgpuDisplay`. The
-      pre-existing `graphics::VirglDevice` cannot be reused: it takes the pre-existing driver's concrete `hardware::VirtioGpu&`
-      (`command`, `allocate_resource_id`, `show_resource`, `work_sent/work_done`, the `virgl_*` caps); reusing it needs an interface
-      extracted from that class (integration request to be written with the device). Then R4: one branch in
-      `graphics::RenderNode::build_accelerated` for `GpuNode::unit->graphics_device()`.
+- [x] O3 `graphics_device()` over the virgl part (wave-2 pass 1). `VgpuGraphicsDevice` (`VgpuGraphicsDevice.hpp/.cpp`, contract 4.3)
+      derives from `graphics::IGraphicsDevice` and implements every mandatory method over one virgl context (capset 0, debug name
+      "tcos-graphics") with sub-context 1, 3D resources with one contiguous backing each (`VgpuResources::create_3d_backed`, attached to the
+      context) and `VgpuVirglStream`:
+      - `info()`: `DeviceKind::VirtualGpu`, accelerated, 128 push-constant bytes, `kFeatureBlendState` and the blend constant; every other
+        feature bit clear and the base `DeviceLimits` (4 attributes, 4 varyings, 2 texture units, 1 vertex buffer, no stencil);
+        `max_image_dimension()` from the caps (`max_texture_2d_size`, capped at 16384).
+      - Buffers (vertex and/or index, up to 256 MiB): PIPE_BUFFER R8_UNORM with VERTEX/INDEX binds; `map()` is the backing,
+        `unmap()`/`unmap_range()` send TRANSFER_TO_HOST_3D of the range, `write()` checks the range.
+      - Images (2D, one level, one sample, B8G8R8A8 / R8G8B8A8 colour, D32 depth as the only depth attachment): the caps' sampler, render and
+        depth-stencil format masks decide; a SURFACE for attachments, a SAMPLER_VIEW for sampled images; `read_pixels` / `write_pixels` /
+        `write_rect` through TRANSFER_FROM/TO_HOST_3D with the 0xAARRGGBB conversion; refused: mips, MSAA, arrays, cubes, 3D, storage,
+        stencil, sampled depth, sizes above the caps.
+      - Shader modules: TGSI text (vertex and fragment) with its NUL, the token bound of section 16 (text bytes + 32), long texts split into
+        continuation packets over several buffers; refused: other stages, empty text, sampler constants, interpolation overrides, storage
+        bindings.
+      - Pipelines: BLEND (alpha blend, or the custom state of `kFeatureBlendState`: factors, ops, write mask, constant colour), DSA (depth
+        test/write, LEQUAL or the custom compare), RASTERIZER (cull, front face, scissor, depth clip, half-z, half-pixel centres) and
+        VERTEX_ELEMENTS (Float1-4, one buffer, locations 0..n-1); refused: instancing, other vertex formats, stencil, wireframe, multisample,
+        clip distances, dual-source blending, several colour targets, modules of another device.
+      - `submit()`: render passes (SET_FRAMEBUFFER_STATE, full viewport and scissor, CLEAR of colour and depth), pipelines, vertex and index
+        buffers, push constants (constant buffer 0 of both stages), textures with cached SAMPLER_STATE objects (64 kept), viewport, scissor
+        (clamped), triangle lists, `draw` and `draw_indexed` (one instance); the buffer is fenced and waited for (5 s). Anything else is
+        refused with a reason in `last_submit_failure()` (`VgpuGraphicsFailure`), and the context stays usable.
+      - `present()`: the image is read back and copied into the display's picture (`VgpuDisplay::blit` + `present`); images without
+        `kImagePresent` or a device without a display refuse.
+      - Teardown releases every object and resource; a resource whose UNREF times out keeps its backing (retired, never freed while the host
+        may still write it). `device_reset()` forgets the host state without sending anything.
+      `VgpuRegistration` builds it lazily on the first `graphics_device()` call (null without VIRGL or caps, and after a failed bring-up)
+      and drops it in `stop()`. VgpuGraphicsDeviceTest checks it against the device model and a virgl renderer model
+      (`tests/FakeVgpuVirglHost.hpp`, written from section 11). Integration request R4 lets `RenderNode` use it.
+- [x] O4 The DRM uAPI of section 17 over the unit (wave-2 pass 2). The ioctls themselves (argument checks, error numbers, the EEXIST rule
+      of CONTEXT_INIT, handles, MAP offsets, EXECBUFFER's in/out fences and syncobjs, WAIT's 15 s and NOWAIT, poll-ring events) are the
+      existing `graphics::virtgpu::Session` (reused, not rewritten: contract 2.2); the unit supplies what it calls, `VgpuVirtGpuHost`
+      (`VgpuVirtGpuHost.hpp/.cpp`, a `graphics::virtgpu::IVirtGpuHost`), owned by the instance with VIRGL or RESOURCE_BLOB and offered as
+      `VgpuParts::virtgpu_host`:
+      - GETPARAM: 3D_FEATURES = VIRGL, RESOURCE_BLOB, HOST_VISIBLE = a managed window, CROSS_DEVICE = RESOURCE_UUID, CONTEXT_INIT (and
+        EXPLICIT_DEBUG_NAME), SUPPORTED_CAPSET_IDs = the device's mask, BLOB_ALIGNMENT (9) = `blob_alignment()` (false, ENOENT, without the
+        feature; the Session does not ask for it until R6); GET_CAPS through `VgpuCapsets` (cached, versions above
+        max_version and unknown IDs give nothing, min(size, max_size) bytes).
+      - Contexts of every reported type (`VgpuContexts`' rules), the name cut to 64 bytes; with CONTEXT_INIT all 64 rings are allowed (the
+        interface carries no ring count and the count is not on the wire; the Session checks NUM_RINGS).
+      - RESOURCE_CREATE: with VIRGL RESOURCE_CREATE_3D + ATTACH_BACKING back to back, every field passed through; without VIRGL only
+        target 2 with depth, nr_samples, last_level and array_size at most 1 and a known 2D format, as RESOURCE_CREATE_2D + backing.
+      - Every resource and blob made on a context, and every `attach_resource()` (PRIME import), is attached to that context; before UNREF
+        it is detached from each (Linux: attach on handle open, detach on close); a destroyed context takes its attachments with it. A failed
+        attach after the create takes the resource away again.
+      - Blobs through `VgpuBlobs` (its rules, window, caching); MAP refuses a size beyond the blob's range (unmapped again), UNMAP checks
+        the address MAP gave; the interface's default `retire_mapped_blob` (fence, UNMAP, UNREF) is used.
+      - Transfers are fenced and not waited for (`VgpuContexts::transfer_async`; TRANSFER_TO_HOST_2D without VIRGL via
+        `VgpuResources::transfer_to_host_2d_async`, from-host, z and levels then refused); the backing is cleaned before a transfer to the
+        host, and a transfer from the host is remembered (at most 256) and its backing invalidated when its fence is seen done
+        (`fence_signaled`/`wait_fence`).
+      - SUBMIT_3D: up to 4064 bytes inline, larger streams (to 4 MiB) copied into one of 32 DMA submission buffers kept until their fence is
+        done or the device is reset (all busy: the oldest is waited for, 5 s); an empty stream is a SUBMIT_3D of size 0 (`VgpuContexts`
+        now accepts it, as EXECBUFFER with size 0 sends one); ring ~0u is the global timeline, 0..63 FLAG_INFO_RING_IDX.
+      - Fences are done when answered, error answers included (Linux signals them whatever the response).
+      - Stop drops it after the reset (submission buffers freed then); suspend keeps the records of GUEST blobs, which come back with
+        their IDs.
+      The Venus (Vulkan) path is this host too: the kernel's Vulkan (`Graphics3D/Venus/KernelVulkanOs.cpp`) opens a `Session` on
+      `graphics::virtgpu::system_host()`, and Mesa's Venus driver speaks the ring protocol through capset-4 contexts, HOST3D blobs and
+      SUBMIT_3D, all of which the host carries; no second adapter over `VgpuVenusContext` is needed (that class stays the unit-level
+      transport for kernel clients that use the unit directly). VgpuVirtGpuHostTest checks it against the device model (9 cases: the three
+      feature sets, contexts with and without CONTEXT_INIT, 3D and 2D resources, blobs, submissions with every buffer busy and a stream never
+      answered, allocation failures, reset, the instance).
 - [x] O1 `VgpuRegistration.cpp`: PCI 1af4:1050 and `virtio,mmio`; a virtio-mmio node of another device ID is refused in start().
 - [x] O2 `IDriverInstance` start/stop/suspend/resume, status texts naming the failed step.
 
@@ -342,7 +402,15 @@ and RISC-V kernels reach the unit through `arch::driver_units_bringup` and the d
 | i915 EXECBUFFER2_V2 / _V3 | The companion gives no layout for them; the unit refuses commands 10 and 11 (BadRequest) instead of guessing. |
 | Native-context payloads | The kernel uAPI structures inside requests (submit BO and command entries, CS chunks, VM_BIND ops, ext chains, drm_amdgpu_info) are the caller's bytes: the unit checks only their counts and sizes against the request's fields. panfrost and panthor native contexts do not exist upstream; vgpu_native_driver_info() refuses those context types. |
 | Native-context waits | A synchronous request waits at most 5 s for the fence and 5 s for the seqno (then Timeout or RequestFailed); a refused request leaves the context usable, as on the host, which skips the rest of that buffer. Mapping the page uncached or write-combined copies it a 32-bit word at a time (Device memory on Arm forbids wider or unaligned accesses). |
-| 3D part without a consumer | Contexts, 3D resources, blobs, native contexts and Venus contexts (`VgpuNativeContext`, `VgpuVenusContext` built from `vgpu_parts()`, which carries the mapper) are reachable only through `vgpu_parts()`; the upper `graphics_device()` (virgl/Venus adapters, DRM uAPI) is not written: it remains (an unchecked item, not a gap), and offering it needs an integration request once it exists. |
+| uAPI host: memory of a resource whose UNREF was not answered | `IVirtGpuHost::unref_resource()` and a failed `create_resource_3d()` give the Session no way to keep its guest pages: the Session frees them when the call returns. When the device never answers the UNREF (or the create's attach), the unit cannot hold those pages back as it does for its own (`VgpuResources::retire`). Changing that needs an interface change in `Graphics/VirtGpu` (a "keep the backing" result), outside the unit. |
+| uAPI host: blobs share `VgpuParts::render` with the graphics device | `VgpuBlobs` makes its entry tables and UNREFs through the instance's render `VgpuResources`, which `VgpuGraphicsDevice` (O3) also uses and which has one owner by design. Both only touch its failure-path state (retired buffers, entry tables of timed-out commands) concurrently; the uAPI host's own 3D and 2D resources use a `VgpuResources` of its own under a lock. A lock inside `VgpuResources` would serialize the display's frame path too and was not added. |
+| uAPI host: ring count of a context | `IVirtGpuHost::create_context()` carries no NUM_RINGS, so a context made with CONTEXT_INIT negotiated accepts every ring 0..63 at the unit; the Session enforces the count the program asked for. The count is not on the wire (CTX_CREATE has only the capset), so the device sees the same commands. |
+| uAPI host: GETPARAM 9 BLOB_ALIGNMENT | Section 17 lists parameter 9 (blob_alignment, ENOENT without the feature), and Venus asks for it when HOST_VISIBLE is reported (section 16). The shared `Session` answers 9 with EINVAL because `IVirtGpuHost` has no call for it. The unit's side exists and is tested (`VgpuVirtGpuHost::blob_alignment`); R6 adds the interface call and the Session's case. |
+| Background unmapping of blobs | The pre-existing host unmaps dropped blobs on a thread of its own (`BlobRetirer`, QEMU takes about 0.1 s per UNMAP_BLOB); `VgpuVirtGpuHost` uses the interface's synchronous default. Correct, slower when many mapped blobs are dropped at once; `BlobRetirer` needs a kernel thread the unit's host test cannot start. |
+| `graphics_device()` only in the x86-64 image | `Graphics/Graphics3D` (CommandRecorder, IGraphicsDevice) is built only into the x86-64 kernel, and the AArch64 kernel is compiled with `-mgeneral-regs-only` (the device converts floats for viewports and clear colours). `VgpuGraphicsDevice` is guarded by `__x86_64__`; on the other architectures `graphics_device()` keeps the default (null). |
+| Graphics3D facts the document leaves open | The Gallium values the document does not tabulate (blend factor and function numbers, PIPE_FUNC_LEQUAL, PIPE_PRIM_TRIANGLES, wrap and filter modes, the clear buffer bits, the face bits, the texture targets) were taken from the in-tree `Graphics/Graphics3D/Virgl/VirglProtocol.hpp`, and the rasterizer conventions (depth clip, half-z, half-pixel centres, flat-shade-first, images stored top row first so the viewport y scale is +h/2) from the in-tree `VirglDevice`, so that a pipeline draws the same picture as the existing virgl device. That SET_SUB_CTX of a sub-context that does not exist is ignored (the first buffer sends SET_SUB_CTX 1 before CREATE_SUB_CTX 1) is the host's behaviour (virglrenderer `vrend_renderer_set_sub_ctx`), which the document does not state. |
+| `graphics_device()` present path | `present()` reads the image back (TRANSFER_FROM_HOST_3D) and copies it into the 2D display picture, a round trip per frame; showing the 3D resource on the scanout directly (SET_SCANOUT of a 3D resource) needs the display to give up its scanout, which `VgpuDisplay` does not offer yet. |
+| `graphics_device()` texture formats | Images are B8G8R8A8 / R8G8B8A8 colour and D32 depth only, with one mip level: the base contract (`DeviceInfo` with no optional bits) needs no more, and every other format, sampled depth, stencil, MSAA and arrays are refused rather than half-done. |
 | Suspend with 3D state | Refused (see M2b). The document's S3 path (no reset, objects kept) needs to know the suspend kind, which `IDriverInstance::suspend()` does not say. |
 | "The standard modes up to 8192x8192" (section 12) | The document does not list them. The unit uses the VESA DMT sizes from 640x480 to 8192x8192 at 60 Hz (`kStandard` in `VgpuModes.cpp`, 31 sizes). |
 | The CVT mode with EDID (section 12) | The document's sentence can be read as adding the preferred mode only without EDID. The unit adds it (or marks the EDID's mode of that size) in both cases, so that the reported size is always offered; the filter then applies to all preferred modes as the document says. Refresh rates within 0.6 Hz of 60 Hz count as the same mode. |
@@ -379,6 +447,36 @@ and RISC-V kernels reach the unit through `arch::driver_units_bringup` and the d
   image links Edid.cpp today, so the AArch64, RISC-V and LoongArch kernels would not link once the unit is listed.
 - Without it: the unit compiles on every architecture (the check only compiles); the tests link Edid.cpp themselves.
 
+### R4: use the unit's graphics device in RenderNode
+- File: src/Graphics/RenderNodeAccel.cpp (`graphics::RenderNode::build_accelerated`, and the call that chooses its arguments)
+- Change: when the render node's GPU is a driver unit (`GpuNode::unit` set), take `unit->graphics_device()`; when it is non-null and passes
+  the existing `self_test()` (and `drawing_test()`), use it as `gpu_device_`/`active_` the way the SVGA branch does, and keep the current
+  `VirtioGpu*` branch for the pre-existing driver.
+- Why: `VgpuGraphicsDevice` (O3) is reached only through `IDriverInstance::graphics_device()`; no caller asks a unit for it yet.
+- Without it: the unit's 3D device is used by its host test only; a virtio-gpu bound by the unit renders in software.
+
+### R5: the unit's DRM uAPI host as the system's render-node host
+- File: src/main.cpp (the block that makes `render_node_host` and calls `graphics::virtgpu::set_system_host`, around line 1465), or
+  wherever driver units are bound on each architecture.
+- Change: when the virtio-gpu is bound by the unit rather than by the pre-existing `hardware::VirtioGpu`, take its instance's
+  `hardware::virtio_gpu::vgpu_parts(instance, &parts)` and, when `parts.virtgpu_host` is non-null and `has_3d()`, call
+  `graphics::virtgpu::set_system_host(parts.virtgpu_host)` and publish the render node (`RenderNodePci` from the instance's PCI
+  address) as is done for the pre-existing driver. Clear the system host (`set_system_host(nullptr)`) before the instance is stopped:
+  the host is destroyed by `stop()`.
+- Why: `VgpuVirtGpuHost` (O4) is the unit's implementation of `IVirtGpuHost`; Linux programs' `/dev/dri/renderD128`, Windows'
+  NtTcosVirtGpu and the kernel's Vulkan (`KernelVulkanOs.cpp`) find the device only through `system_host()`.
+- Without it: the unit's uAPI host is used by its host test only; the render node exists only over the pre-existing driver.
+
+### R6: GETPARAM 9 (BLOB_ALIGNMENT) through IVirtGpuHost
+- Files: src/Graphics/VirtGpu/IVirtGpuHost.hpp, src/Graphics/VirtGpu/VirtGpuSession.cpp (the GETPARAM switch),
+  src/Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/VgpuVirtGpuHost.hpp (add `override`)
+- Change: add `virtual bool blob_alignment(uint32_t* alignment) const { return false; }` to `IVirtGpuHost`; in the Session's GETPARAM add
+  `case 9:` that writes the value when the call returns true and fails with ENOENT otherwise; mark the unit's `blob_alignment()` `override`
+  (the pre-existing `VirtioVirtGpuHost` can override it from `hardware::VirtioGpu`'s own blob alignment).
+- Why: section 17 defines parameter 9; Mesa's Venus driver reads it when HOST_VISIBLE is reported (section 16) to align its blob sizes,
+  and the Session answers EINVAL today.
+- Without it: GETPARAM 9 is EINVAL for every program; the unit's answer is covered by VgpuVirtGpuHostTest only.
+
 ### R3: a hardware cursor on IGraphicsProcessingUnit
 - File: src/Hardware/GraphicsProcessingUnit/IGraphicsProcessingUnit.hpp
 - Change: three virtuals with "cannot" defaults:
@@ -401,33 +499,21 @@ python3 -I src/Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/generate_host_pr
 ```
 
 Tests: VgpuDeviceTest, VgpuControlTest, VgpuRegistrationTest, VgpuResourcesTest, VgpuMsixTest and VgpuVenusThreadsTest run with real threads
-(`tests/HostThreads.cpp`); VgpuDevicePumpTest, VgpuDisplayTest, VgpuCapsetsTest, VgpuContextsTest, VgpuBlobsTest, VgpuCapsetLayoutsTest, VgpuVirglStreamTest, VgpuNativeTest, VgpuVenusTest, VgpuVirglVideoTest, VgpuCrossDomainTest and VgpuGfxstreamTest run with no thread (`tests/KernelStubs.cpp`, the completion work pumped from the
+(`tests/HostThreads.cpp`); VgpuDevicePumpTest, VgpuDisplayTest, VgpuCapsetsTest, VgpuContextsTest, VgpuBlobsTest, VgpuCapsetLayoutsTest, VgpuVirglStreamTest, VgpuNativeTest, VgpuVenusTest, VgpuVirglVideoTest, VgpuCrossDomainTest, VgpuGfxstreamTest and VgpuGraphicsDeviceTest run with no thread (`tests/KernelStubs.cpp`, the completion work pumped from the
 wait loops) and no interrupt line; VgpuModesTest is pure. On a real machine look first at the instance's status text ("running", or the
 step that failed: "no display information within 5 s", "no display mode could be set", ...).
 
-Last result (pass 6; repeated unchanged by the independent review with `--clean`, which also checked the generated wire constants,
-transport registers and Venus ring layout against the document and found the loongarch64 warnings to be the toolchain's lp64s note only):
+Last result (wave-2 review, after R6's unit side and the VgpuVenusThreadsTest clock fix):
 
 ```
-compile x86_64: ok (20 sources, 0 warnings)
-compile aarch64: ok (20 sources, 0 warnings)
-compile riscv64: ok (20 sources, 0 warnings)
-compile loongarch64: ok (20 sources, 40 warnings)   (the toolchain's lp64s note, two per source, see Open gaps)
-test VgpuDeviceTest: passed
-test VgpuControlTest: passed
-test VgpuDevicePumpTest: passed
-test VgpuRegistrationTest: passed
-test VgpuResourcesTest: passed
-test VgpuModesTest: passed
-test VgpuDisplayTest: passed
-test VgpuCapsetsTest: passed
-test VgpuMsixTest: passed
-test VgpuContextsTest: passed
-test VgpuBlobsTest: passed
-test VgpuCapsetLayoutsTest: passed
-test VgpuVirglStreamTest: passed
-test VgpuNativeTest: passed
-test VgpuVenusTest: passed
-test VgpuVenusThreadsTest: passed
+compile x86_64: ok (26 sources, 0 warnings)
+compile aarch64: ok (26 sources, 0 warnings)
+compile riscv64: ok (26 sources, 0 warnings)
+compile loongarch64: ok (26 sources, 51 warnings)   (the toolchain's lp64s note, see Open gaps)
+test VgpuDeviceTest .. VgpuVirtGpuHostTest: passed (21 tests)
 driver-unit-check: Vgpu passed
 ```
+
+VgpuVenusThreadsTest failed once under a loaded host (submissions timed out): the test clock ran the host model's round inside one
+thread's wait, unlocked, while the other threads' waits moved the shared clock 5 s ahead. The test now gives the driver a clock that runs
+one wait at a time (`SerializedTime` in the test); 36 runs, 12 at once on a loaded host, passed. The driver was not changed.

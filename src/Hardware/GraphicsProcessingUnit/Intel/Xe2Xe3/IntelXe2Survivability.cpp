@@ -31,6 +31,8 @@ const char* wedge_recovery_name(WedgeRecovery recovery) {
   switch (recovery) {
     case WedgeRecovery::VendorSpecific: return "vendor-specific";
     case WedgeRecovery::RebindOrBusReset: return "rebind or bus reset";
+    case WedgeRecovery::ColdReset: return "cold reset";
+    case WedgeRecovery::None: return "none";
   }
   return "?";
 }

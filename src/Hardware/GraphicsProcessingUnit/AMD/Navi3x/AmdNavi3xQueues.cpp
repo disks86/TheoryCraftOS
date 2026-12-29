@@ -77,7 +77,7 @@ Optional<KernelQueueTopology> kernel_queue_topology(const ChipInfo& chip, const 
     return {};
   }
   KernelQueueTopology t;
-  const bool single = options.rs64 | options.tmz;
+  const bool single = options.rs64 | options.tmz | options.kernel_queues_disabled;
   t.gfx_pipes = (chip.gfx_pipes >= 2 && !single) ? 2u : 1u;
   t.gfx_rings = t.gfx_pipes;
   for (uint32_t i = 0; i < t.gfx_rings; ++i) {

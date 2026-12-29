@@ -70,6 +70,9 @@ class PvrRoguePower {
   bool has_reset() const { return has_reset_; }
   // The `core` clock's rate from the resource control (0: not known).
   uint64_t core_clock_rate() const;
+  // Sets the `core` clock's rate (PowerVrRogue.FirmwareServices.md section 5, step 3). ResourceFailed without a resource control (nothing can switch
+  // the clock) or when the resource control refuses (step() is "clock_set_rate core").
+  [[nodiscard]] PowerError set_core_clock_rate(uint64_t hertz);
   // The step that failed last ("power_on a", "clock_enable core", "reset_release") and the status the resource control gave.
   const char* step() const { return step_; }
   driver::ResourceStatus resource_status() const { return status_; }

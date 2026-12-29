@@ -84,7 +84,7 @@ class AmdNavi4xFwDevice final : public amd_fw::IAmdFwDevice {
 
   driver::IRegisterSpace& registers() override { return mmio_.space(); }
   [[nodiscard]] bool segment_base(amd_fw::Ip ip, uint8_t instance, uint8_t segment, uint32_t* dword_base) const override;
-  // SMN: the byte address to BIF_BX0_PCIE_INDEX, read back to post it, then BIF_BX0_PCIE_DATA; the pair under one lock.
+  // SMN through AmdNavi4xMmio::smn_read32 / smn_write32 (BIF_BX0_PCIE_INDEX / _DATA under the lock every SMN user shares).
   uint32_t smn_read32(uint32_t address) override;
   void smn_write32(uint32_t address, uint32_t value) override;
   // Every live buffer cleaned from the CPU caches, then the HDP flush of 6.5.
@@ -117,7 +117,6 @@ class AmdNavi4xFwDevice final : public amd_fw::IAmdFwDevice {
   FwSegments segments_;
   uint64_t vram_bytes_;
   mutable kernel::Mutex lock_;
-  kernel::Mutex smn_lock_;
   Slot slots_[kMaxBuffers];
 };
 
@@ -226,6 +225,16 @@ struct PspBootReport {
 uint8_t navi4x_psp_tas(bool display_hardware);
 amd_fw::PspLoadOptions navi4x_psp_load_options(const PspStartConfig& config);
 
+// Section 17 FW_VERSION: the versions of the parsed PSP files, as the reference reports them (version and feature): a v2 container's
+// sOS and TOC descriptors give both words their firmware version; a v1 container (and the 14.0.5 TOC file) the header's microcode
+// version and the feature word after the header. Each TA descriptor's firmware version (both words), 0 for a TA the file lacks or
+// without a TA file.
+struct PspVersions {
+  uint32_t sos = 0, sos_feature = 0, toc = 0, toc_feature = 0;
+  uint32_t ta[amd_fw::kTaImageCount] = {};
+};
+[[nodiscard]] PspVersions psp_versions(const amd_fw::PspContainer& container, const amd_fw::TaContainer* ta);
+
 class AmdNavi4xPsp final : private amd_fw::IPspLoadHooks {
  public:
   AmdNavi4xPsp(AmdNavi4xFwDevice& device, allocators::IAllocator& allocator, driver::ITimeSource& time)
@@ -245,6 +254,8 @@ class AmdNavi4xPsp final : private amd_fw::IPspLoadHooks {
   bool running() const { return running_; }
   amd_fw::AmdFwPsp* psp() { return psp_ ? psp_.get() : nullptr; }
   const amd_fw::PspLoadReport& last_load() const { return last_load_; }
+  // The versions of the files the last start() parsed.
+  const PspVersions& versions() const { return versions_; }
 
  private:
   // --- amd_fw::IPspLoadHooks
@@ -261,6 +272,7 @@ class AmdNavi4xPsp final : private amd_fw::IPspLoadHooks {
   UniquePointer<amd_fw::AmdFwPspLoader> loader_;
   amd_fw::GpuBuffer firmware_;
   amd_fw::PspLoadReport last_load_;
+  PspVersions versions_;
   bool running_ = false;
 };
 

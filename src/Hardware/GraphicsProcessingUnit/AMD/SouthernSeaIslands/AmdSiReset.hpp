@@ -29,6 +29,7 @@
 #pragma once
 #include <stdint.h>
 #include "Hardware/Bus/Pci/IPciBus.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiBaco.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiCp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiMcMap.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.hpp"
@@ -68,8 +69,8 @@ struct ResetMasks {
 // 15.6 step 3.
 ResetMasks reset_masks(const ChipInfo& info, uint32_t hangs);
 
-// Clock and power gating are switched off before a reset (15.6 step 1 of both resets). Until gating is driven (checklist J4) nothing is on and
-// the caller passes no hooks.
+// Clock and power gating are switched off before a reset (15.6 step 1 of both resets). `AmdSiGating` implements this (its disable_gating());
+// a caller with nothing gated passes no hooks.
 class IAmdSiResetHooks {
  public:
   virtual void disable_gating() = 0;
@@ -111,5 +112,24 @@ inline constexpr uint32_t kPciConfigResetMagic = 0x39D5E86B;
 // 15.6 full reset through PCI configuration space of the device at `address`.
 PciResetResult pci_config_reset(AmdSiRegisterAccess& access, const ChipInfo& info, const IPciBus& pci, PciAddress address, AmdSiRlc& rlc,
                                 AmdSiCp& cp, IAmdSiDisplayStop* display, IAmdSiResetHooks* hooks);
+
+// 15.6 "How amdgpu sequences a full reset", step 1 (default `reset_method`): which full reset a chip gets.
+enum class FullResetMethod : uint8_t {
+  None,        // the APUs: amdgpu performs no full reset (the request succeeds without touching the hardware)
+  PciConfig,   // the PCI configuration reset above
+  Baco,        // Bonaire / Hawaii when BACO is supported: enter BACO, then exit (AmdSiBaco::reset)
+};
+const char* full_reset_method_name(FullResetMethod method);
+// BACO is "supported" only with PowerPlay active, on a physical function, outside an S3 entry, and when the board test of the BACO
+// companion passes (the PowerPlay BACO capability of the VBIOS and STRAP_BIF_PX_CAPABLE): a BACO request without PowerPlay does nothing,
+// so the method test must hold all of them.
+struct FullResetFacts {
+  bool powerplay_active = false;
+  bool virtual_function = false;
+  bool entering_s3 = false;
+  bool powerplay_baco_capability = false;
+  uint32_t cc_bif_bx_fusestrap0 = 0;
+};
+FullResetMethod full_reset_method(const ChipInfo& info, Chip chip, const FullResetFacts& facts);
 
 }  // namespace hardware::amd_si

@@ -39,6 +39,7 @@ FwMemoryError PvrRogueFwInit::create(PvrRogueFirmwareHeap& heap, const FwInitInp
       {&hwr_info_, RogueFwifHwrinfobuf::kSize},
       {&mmu_sync_, 4},
       {&gpu_util_, RogueFwifGpuUtilFwcb::kSize},
+      {&reg_cfg_, RogueFwifRegCfg::kSize},
       {&trace_ctl_, RogueFwifTracebuf::kSize},
       {&trace_buffers_[0], kTraceBufferDwords * 4},
       {&trace_buffers_[1], kTraceBufferDwords * 4},
@@ -73,7 +74,7 @@ FwMemoryError PvrRogueFwInit::create(PvrRogueFirmwareHeap& heap, const FwInitInp
 
 void PvrRogueFwInit::destroy() {
   PvrRogueFwObject* objects[] = {&connection_, &osinit_, &sysinit_, &sysdata_, &osdata_, &runtime_cfg_, &power_sync_, &hwr_info_, &mmu_sync_, &gpu_util_,
-                                 &trace_ctl_, &trace_buffers_[0], &trace_buffers_[1], &kccb_ctl_, &kccb_, &kccb_rtn_, &fwccb_ctl_, &fwccb_};
+                                 &reg_cfg_, &trace_ctl_, &trace_buffers_[0], &trace_buffers_[1], &kccb_ctl_, &kccb_, &kccb_rtn_, &fwccb_ctl_, &fwccb_};
   for (PvrRogueFwObject* object : objects) object->release();
   fault_page_.release();
 }
@@ -81,9 +82,14 @@ void PvrRogueFwInit::destroy() {
 void PvrRogueFwInit::reinitialize() {
   if (!created()) [[unlikely]] return;
   const PvrRogueFwObject* objects[] = {&connection_, &osinit_, &sysinit_, &sysdata_, &osdata_, &runtime_cfg_, &power_sync_, &hwr_info_, &mmu_sync_,
-                                       &gpu_util_, &kccb_ctl_, &kccb_, &kccb_rtn_, &fwccb_ctl_, &fwccb_};
+                                       &gpu_util_, &reg_cfg_, &kccb_ctl_, &kccb_, &kccb_rtn_, &fwccb_ctl_, &fwccb_};
   for (const PvrRogueFwObject* object : objects) object->zero();
   write_init_values();
+}
+
+void PvrRogueFwInit::set_core_clock(uint32_t hertz) {
+  inputs_.core_clock_hz = hertz;
+  if (runtime_cfg_.valid()) runtime_cfg_.write(RogueFwifRuntimeCfg::core_clock_speed, hertz);
 }
 
 void PvrRogueFwInit::set_trace_groups(uint32_t groups) {
@@ -158,6 +164,8 @@ void PvrRogueFwInit::write_init_values() {
   sysinit_.write(RogueFwifSysinit::trace_buf_ctl_fw_addr, trace_ctl_.fw_address());
   sysinit_.write(RogueFwifSysinit::fw_sys_data_fw_addr, sysdata_.fw_address());
   sysinit_.write(RogueFwifSysinit::gpu_util_fw_cb_ctl_fw_addr, gpu_util_.fw_address());
+  // The register-configuration lists (FirmwareServices section 4): empty, filled by the firmware from REGCONFIG ADD commands.
+  sysinit_.write(RogueFwifSysinit::reg_cfg_fw_addr, reg_cfg_.fw_address());
   sysinit_.write32(RogueFwifSysinit::coremem_data_store.offset + RogueFwifDmaAddr::fw_addr.offset, inputs_.coremem_data_fw_address);
   sysinit_.write32(RogueFwifSysinit::counter_dump_ctl.offset + RogueFwifCounterDumpCtl::buffer_fw_addr.offset, 0);
   sysinit_.write32(RogueFwifSysinit::counter_dump_ctl.offset + RogueFwifCounterDumpCtl::size_in_dwords.offset, 0);

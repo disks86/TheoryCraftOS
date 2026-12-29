@@ -99,6 +99,9 @@ class AmdPolarisBios {
   [[nodiscard]] BiosStatus polaris10_regulator_writes();
 
   const amd_atom::AmdAtomImage& image() const { return image_; }
+  // The interpreter the display tables run on (AmdPolarisDisplayVbios); null until fetch() or use_image() opened an image. Every table
+  // run takes the interpreter's own context lock; fetch() and use_image() replace it, so they must not run while it is in use.
+  amd_atom::AmdAtomInterpreter* interpreter() { return ready() ? &interpreter_.value() : nullptr; }
   const amd_atom::AtomScratchPlan& plan() const { return plan_; }
   const amd_atom::AtomRun& last_run() const { return last_run_; }
 

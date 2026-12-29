@@ -107,6 +107,11 @@ bool string_list_has(ConstByteView property, StringView wanted) {
   return false;
 }
 
+adreno_gmu::PowerControl driven_power(const GpuDescription& description) {
+  const bool linux_rgmu = description.power == adreno_gmu::PowerControl::Rgmu && !description.kgsl_rgmu;
+  return linux_rgmu ? adreno_gmu::PowerControl::Wrapper : description.power;
+}
+
 ProbeError describe_gpu(const driver::IPlatformBus& bus, const driver::PlatformDevice& gpu, GpuDescription* out, uint8_t smem_hbb) {
   GpuDescription d;
   // 1.1: the chip id and the machine.
@@ -138,6 +143,7 @@ ProbeError describe_gpu(const driver::IPlatformBus& bus, const driver::PlatformD
                                                                    : false;
   if (!fits || d.gmu->range_count == 0) [[unlikely]] return ProbeError::BadGmuNode;
   d.holi = d.chip.entry->chip == Chip::A619 && d.power == adreno_gmu::PowerControl::Wrapper;
+  d.kgsl_rgmu = d.gmu_kind == adreno_gmu::GmuNodeKind::Rgmu && d.gmu->is_compatible(kKgslRgmuCompatible);
   // 4.2: the SMMU, and the speed-bin cell.
   const driver::PlatformReference* iommu = gpu.reference(driver::PlatformReferenceKind::Iommu, StringView());
   const driver::PlatformDevice* smmu = iommu ? bus.by_phandle(iommu->provider) : nullptr;

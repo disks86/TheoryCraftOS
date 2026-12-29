@@ -35,7 +35,7 @@ using xehpgtest::FakeXeHpgBoard;
 using xehpgtest::kMedia;
 
 static int g_failed = 0;
-#define CHECK(...) do { if (!(__VA_ARGS__)) { printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); ++g_failed; } } while (0)
+#define CHECK(...) do { if (!(__VA_ARGS__)) { printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); fflush(stdout); ++g_failed; } } while (0)
 
 namespace {
 
@@ -79,7 +79,9 @@ void test_dg2_bring_up() {
   const uint64_t heap = b.arena.live_heap_allocations(), device_memory = b.arena.live_device_allocations();
   {
     IntelXeHpgDevice device(b.services(), b.info(), test_options());
-    CHECK(device.start() == XeHpgStatus::Ok);
+    const XeHpgStatus started = device.start();
+    if (started != XeHpgStatus::Ok) printf("  start() = %s at %s\n", xehpg_status_name(started), device_step_name(device.failed_step()));
+    CHECK(started == XeHpgStatus::Ok);
     CHECK(device.running() && device.failed_step() == DeviceStep::Running);
     CHECK(device.identity().family() == Family::Dg2 && device.identity().die() == Die::G10);
     // 1: decoding and bus mastering on; 3: the FLR ran; 4: the boot firmware was asked; 5: one tile.
@@ -150,7 +152,14 @@ void test_dg2_bring_up() {
 void test_mtl_bring_up() {
   FakeXeHpgBoard b(kMtl, 256ull << 20);
   IntelXeHpgDevice device(b.services(), b.info(), test_options());
-  CHECK(device.start() == XeHpgStatus::Ok);
+  const XeHpgStatus started = device.start();
+  if (started != XeHpgStatus::Ok) printf("  start() = %s at %s\n", xehpg_status_name(started), device_step_name(device.failed_step()));
+  CHECK(started == XeHpgStatus::Ok);
+  for (uint32_t base : {0x2000u, 0x22000u, 0x1a000u, 0x1c0000u, 0x1d0000u, 0x1c8000u}) {
+    const xehpgtest::FakeXeHpgExeclists::EngineLog* log = b.execlists.log(base);
+    if (started != XeHpgStatus::Ok && log)
+      printf("  engine 0x%x: %zu loads, %u batches\n", base, log->descriptors.size(), log->batches);
+  }
   CHECK(device.identity().family() == Family::MeteorLake && device.identity().graphics_version == 1270);
   CHECK(b.bar0.flr_count() == 0 && b.bar0.pcode_commands() == 0);   // integrated: no FLR, no boot firmware wait
   const XeHpgGtState* primary = device.gt(GtKind::Primary);
@@ -207,6 +216,102 @@ void test_interrupts() {
   }
 }
 
+// 7.1 step 18 (10.2): every engine class of each GT recorded once, on its first engine, through the direct port: the recording context
+// (a fresh software ID) ran the batch with the context workaround list, then the idle context (software ID 0, 10.3) switched it out, and
+// the template is the image as the engine saved it.
+void check_default_contexts(FakeXeHpgBoard& b, IntelXeHpgDevice& device, GtKind kind, int line) {
+  const XeHpgGtState* gt = device.gt(kind);
+  if (!gt) {
+    printf("  (from line %d: no GT)\n", line);
+    ++g_failed;
+    return;
+  }
+  bool seen[kEngineClassSlots] = {};
+  for (uint32_t i = 0; i < gt->engines.count; ++i) {
+    const XeHpgEngine& engine = gt->engines.engines[i];
+    const uint32_t slot = static_cast<uint32_t>(engine.engine_class);
+    xehpgtest::FakeXeHpgExeclists::EngineLog* log = b.execlists.log(engine.base);   // engine registers are not moved on the media GT
+    CHECK(log != nullptr);
+    if (!log) continue;
+    if (engine.engine_class == EngineClass::Other || seen[slot]) {
+      CHECK(log->descriptors.empty());   // a class is recorded once; the GSC gets no template
+      continue;
+    }
+    seen[slot] = true;
+    const hardware::intel_mem::IntelMemGoldenContext* golden = device.default_context(kind, engine.engine_class);
+    CHECK(golden != nullptr && golden->valid());
+    if (!golden) continue;
+    CHECK(golden->bytes().size() == (uint64_t{context_image_pages(engine.engine_class)} - 1) * 4096);
+    // Two submissions: the recording context, then the idle one (software context ID 0, descriptor bits 54:39), both valid and privileged.
+    CHECK(log->descriptors.size() == 2);
+    if (log->descriptors.size() == 2) {
+      const uint32_t first = static_cast<uint32_t>(log->descriptors[0] >> 39) & 0xFFFF;
+      const uint32_t second = static_cast<uint32_t>(log->descriptors[1] >> 39) & 0xFFFF;
+      CHECK(first >= 1 && first < 0xFFFF && second == 0);
+      CHECK((log->descriptors[0] & 0x119u) == 0x119u && (log->descriptors[1] & 0x119u) == 0x119u);
+      CHECK((log->descriptors[0] & 0xFFFFF000u) != (log->descriptors[1] & 0xFFFFF000u));
+    }
+    // The recording ring ran one privileged batch (the idle ring has none), and the batch loaded every masked or full-value register of
+    // the class's context list with its value.
+    CHECK(log->batches == 1);
+    for (const WaEntry& e : gt->context_lists[i].entries()) {
+      if ((e.reg_flags & kWaRegMasked) == 0 && !e.full_value()) continue;
+      const uint32_t value = (e.reg_flags & kWaRegMasked) ? e.masked_value() : e.set;
+      bool found = false;
+      for (const auto& [offset, v] : log->loads) found = found || (offset == e.offset && v == value);
+      if (!found) {
+        printf("  (from line %d: %s: register 0x%x not loaded with 0x%x)\n", line, engine.name, e.offset, value);
+        ++g_failed;
+      }
+    }
+    // The template is the register state as saved (HEAD caught up with TAIL, the loaded registers kept by the model), page for page.
+    ConstByteView bytes = golden->bytes();
+    bool same = !log->saved.empty() && log->saved[0].size() == 1024 && bytes.size() >= 4096;
+    for (uint32_t d = 0; same && d < 1024; ++d) {
+      const uint32_t w = uint32_t{bytes[4 * d]} | (uint32_t{bytes[4 * d + 1]} << 8) | (uint32_t{bytes[4 * d + 2]} << 16) |
+                         (uint32_t{bytes[4 * d + 3]} << 24);
+      same = w == log->saved[0][d];
+    }
+    if (!same) {
+      printf("  (from line %d: %s: the template is not the saved image)\n", line, engine.name);
+      ++g_failed;
+    }
+  }
+}
+
+void test_default_contexts() {
+  {
+    FakeXeHpgBoard b(kDg2, kSmallBar);
+    IntelXeHpgDevice device(b.services(), b.info(), test_options());
+    CHECK(device.start() == XeHpgStatus::Ok);
+    check_default_contexts(b, device, GtKind::Primary, __LINE__);
+    for (EngineClass c : {EngineClass::Render, EngineClass::Copy, EngineClass::Compute, EngineClass::Video, EngineClass::VideoEnhance})
+      CHECK(device.default_context(GtKind::Primary, c) != nullptr);
+    CHECK(device.default_context(GtKind::Media, EngineClass::Video) == nullptr);
+    CHECK(device.default_context(GtKind::Primary, EngineClass::Other) == nullptr);
+    CHECK(b.execlists.submissions() == 10);
+    // The templates survive a GT reset and a suspend / resume without being recorded again.
+    const hardware::intel_mem::IntelMemGoldenContext* render = device.default_context(GtKind::Primary, EngineClass::Render);
+    CHECK(device.reset_gt(GtKind::Primary) == XeHpgStatus::Ok);
+    CHECK(device.suspend() == XeHpgStatus::Ok && device.resume() == XeHpgStatus::Ok);
+    CHECK(render && device.default_context(GtKind::Primary, EngineClass::Render) == render && render->valid());
+    CHECK(b.execlists.submissions() == 10);
+    device.stop();
+    CHECK(device.default_context(GtKind::Primary, EngineClass::Render) == nullptr);
+  }
+  {
+    FakeXeHpgBoard b(kMtl, 256ull << 20);
+    IntelXeHpgDevice device(b.services(), b.info(), test_options());
+    CHECK(device.start() == XeHpgStatus::Ok);
+    check_default_contexts(b, device, GtKind::Primary, __LINE__);
+    check_default_contexts(b, device, GtKind::Media, __LINE__);
+    CHECK(device.default_context(GtKind::Media, EngineClass::Video) != nullptr);
+    CHECK(device.default_context(GtKind::Media, EngineClass::VideoEnhance) != nullptr);
+    CHECK(device.default_context(GtKind::Media, EngineClass::Render) == nullptr);
+    CHECK(device.default_context(GtKind::Primary, EngineClass::Video) == nullptr);
+  }
+}
+
 // One failure per step of 7.1: the step is named, the status is the one the document's procedure gives, and nothing is left on.
 template <class Setup>
 void expect_failure(uint16_t id, Setup setup, DeviceStep step, XeHpgStatus status, int line) {
@@ -254,6 +359,13 @@ void test_failures() {
                  DeviceStep::Forcewake, XeHpgStatus::NoWake, __LINE__);
   expect_failure(kMtl, [](FakeXeHpgBoard& b) { b.bar0.regs.poke(0x108040, (0x05u << 8) | (3u << 6)); }, DeviceStep::Memory,
                  XeHpgStatus::Invalid, __LINE__);
+  // 18: an engine that never switches (a hung GPU), and one whose recording context leaves without completing.
+  expect_failure(kDg2, [](FakeXeHpgBoard& b) { b.execlists.set_silent(0x2000, true); }, DeviceStep::DefaultContext, XeHpgStatus::Timeout,
+                 __LINE__);
+  expect_failure(kDg2, [](FakeXeHpgBoard& b) { b.execlists.set_preempt(0x1a000, true); }, DeviceStep::DefaultContext,
+                 XeHpgStatus::Invalid, __LINE__);
+  expect_failure(kMtl, [](FakeXeHpgBoard& b) { b.execlists.set_silent(0x1c8000, true); }, DeviceStep::DefaultContext,
+                 XeHpgStatus::Timeout, __LINE__);
   // Unknown device: refused before anything is touched.
   {
     FakeXeHpgBoard b(0x1234, kSmallBar);
@@ -274,7 +386,7 @@ void test_failures() {
 // Allocation failure at every index of start(): each failure names a step, leaves nothing on and gives everything back.
 void test_allocation_failures() {
   uint32_t n = 0;
-  for (; n < 200; ++n) {
+  for (; n < 400; ++n) {
     FakeXeHpgBoard b(kMtl, 256ull << 20);
     const uint64_t heap = b.arena.live_heap_allocations(), device_memory = b.arena.live_device_allocations();
     IntelXeHpgDevice device(b.services(), b.info(), test_options());
@@ -290,7 +402,7 @@ void test_allocation_failures() {
     check_quiet(b, __LINE__);
     CHECK(b.arena.live_heap_allocations() == heap && b.arena.live_device_allocations() == device_memory);
   }
-  CHECK(n > 5 && n < 200);
+  CHECK(n > 5 && n < 400);
 }
 
 void test_suspend_resume() {
@@ -412,6 +524,7 @@ int main() {
   test_dg2_bring_up();
   test_mtl_bring_up();
   test_interrupts();
+  test_default_contexts();
   test_failures();
   test_allocation_failures();
   test_suspend_resume();

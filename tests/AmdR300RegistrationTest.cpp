@@ -111,7 +111,32 @@ void test_bind_and_run() {
     CHECK(strcmp(instance->status(), "running") == 0 && host.count() == 1);
     CHECK(strstr(instance->name(), "ATI ") == instance->name() && strstr(instance->name(), r300->chip().name()) != nullptr);
     IGpuProbe* probe = instance->probe();
-    CHECK(probe != nullptr && instance->display() == nullptr && instance->graphics_device() == nullptr);
+    CHECK(probe != nullptr && instance->display() == nullptr);
+#if defined(AMD_R300_GRAPHICS_DEVICE)
+    // The 3D device over the card's GTT buffers, indirect buffers and fences: a cleared pass runs on the fake CP.
+    graphics::IGraphicsDevice* gd = instance->graphics_device();
+    CHECK(gd != nullptr && gd == instance->graphics_device());
+    if (gd) {
+      graphics::ImageDesc desc;
+      desc.extent = {16, 16};
+      graphics::IImage* image = gd->create_image(desc);
+      graphics::ICommandBuffer* commands = gd->create_command_buffer();
+      CHECK(image != nullptr && commands != nullptr);
+      if (image && commands) {
+        graphics::RenderPassBegin pass;
+        pass.color = image;
+        commands->begin();
+        commands->begin_render_pass(pass);
+        commands->end_render_pass();
+        CHECK(gd->submit(commands));
+        CHECK(!gd->present(image));   // nothing connected: no screen to show it on
+      }
+      gd->destroy_command_buffer(commands);
+      gd->destroy_image(image);
+    }
+#else
+    CHECK(instance->graphics_device() == nullptr);
+#endif
     if (probe) CHECK(probe->vram_bytes() == (32u << 20) && probe->temperature_millicelsius() == -1);
     CHECK(r300->device()->bios_present() && !board.pci.rom_decoding());   // the BIOS came from the ROM, the ROM is off again
     CHECK(board.pci.dword(0x10) == (FakeAmdR300Board::kApertureBase | 0x8u) && board.pci.dword(0x18) == FakeAmdR300Board::kMmioBase);

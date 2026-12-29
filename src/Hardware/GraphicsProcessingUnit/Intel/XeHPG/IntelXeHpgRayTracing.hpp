@@ -255,7 +255,7 @@ struct XeHpgDecodedBounds {
   int32_t exponent[3] = {};
   uint32_t lower[3] = {};         // the node origin (binary32 bits)
 };
-bool decode_internal_child(const XeHpgBvhBlock& node, uint32_t slot, XeHpgDecodedBounds* out);
+[[nodiscard]] bool decode_internal_child(const XeHpgBvhBlock& node, uint32_t slot, XeHpgDecodedBounds* out);
 
 // Primitive leaf descriptor (first 8 bytes of quad and procedural leaves).
 struct XeHpgLeafDescriptor {

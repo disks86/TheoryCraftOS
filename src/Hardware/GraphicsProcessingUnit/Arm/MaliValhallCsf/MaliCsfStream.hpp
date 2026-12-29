@@ -41,7 +41,7 @@ namespace hardware::mali_csf {
 enum class CsOp : uint8_t {
   Nop, Move48, Move32, Wait, RunCompute, RunIdvs, RunIdvs2, RunFragment, RunFragment2, RunFullscreen, FinishTiling, FinishFragment,
   HeapSet, HeapOperation, SetSbEntry, SetStateImm32, FlushCache2, SyncAdd64, SyncSet64, SyncWait64, StoreState, LoadMultiple,
-  StoreMultiple, Call, Jump, ReqResource, ErrorBarrier, Count,
+  StoreMultiple, Call, Jump, ReqResource, ErrorBarrier, Branch, SetExceptionHandler, Count,
 };
 const char* cs_op_name(CsOp op);
 
@@ -87,6 +87,11 @@ enum class CsError : uint8_t {
   Full,           // the buffer is full
 };
 const char* cs_error_name(CsError error);
+
+// The BRANCH conditions (enum CS Condition): a signed compare of a 32-bit register against zero.
+enum class CsCondition : uint8_t { LessEqual = 0, Greater = 1, Equal = 2, NotEqual = 3, Less = 4, GreaterEqual = 5, Always = 6 };
+// SET_EXCEPTION_HANDLER exception types (enum CS Exception Type).
+inline constexpr uint32_t kCsExceptionTilerOom = 2;
 
 class CsBuilder;
 
@@ -144,6 +149,14 @@ class CsBuilder {
   void sync_set64(uint32_t data_reg, uint32_t address_reg, uint32_t wait_mask, uint32_t signal);
   // REQ_RESOURCE: the endpoints the following RUN_* need (bits: 1 compute, 2 fragment, 4 tiler, 8 IDVS); 0 releases them.
   void request_resources(uint32_t bits);
+  // A forward BRANCH on the 32-bit register `reg` (10.9: signed compare against zero; Always ignores it). Its offset is filled in by bind_branch();
+  // returns the instruction's index (kNoBranch after a failure).
+  static constexpr uint32_t kNoBranch = UINT32_MAX;
+  [[nodiscard]] uint32_t branch_forward(CsCondition condition, uint32_t reg);
+  // The branch at `index` lands on the next instruction to be emitted (offset in instructions from the one after the branch, signed 16 bits).
+  void bind_branch(uint32_t index);
+  // SET_EXCEPTION_HANDLER `type`: the handler's address in the pair `address_reg`, its length in bytes in `length_reg`.
+  void set_exception_handler(uint32_t type, uint32_t address_reg, uint32_t length_reg);
 
   // NOPs up to a multiple of 64 bytes (8 instructions). True when every instruction was taken.
   [[nodiscard]] bool finish();

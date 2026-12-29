@@ -52,6 +52,7 @@ PvrRogueDeviceStatistics PvrRogueDevice::statistics() const {
   out.context_resets = __atomic_load_n(&context_resets_, __ATOMIC_RELAXED);
   out.fwccb_other = __atomic_load_n(&fwccb_other_, __ATOMIC_RELAXED);
   out.free_list_failures = __atomic_load_n(&free_list_failures_, __ATOMIC_RELAXED);
+  out.zs_failures += __atomic_load_n(&zs_queue_failures_, __ATOMIC_RELAXED);
   return out;
 }
 
@@ -90,6 +91,11 @@ void PvrRogueDevice::on_fwccb(const FwCommand& command) {
       break;
     case fwccb::kFreelistsReconstruction:
       if (!free_lists_.on_reconstruct(command, *this)) [[unlikely]] __atomic_add_fetch(&free_list_failures_, 1u, __ATOMIC_RELAXED);
+      break;
+    case fwccb::kZsBufferBacking:
+    case fwccb::kZsBufferUnbacking:
+      // Recorded only: backing maps pages and flushes the MMU, which needs mutex_; poll() answers it.
+      if (!zs_buffers_.on_fwccb(command)) [[unlikely]] __atomic_add_fetch(&zs_queue_failures_, 1u, __ATOMIC_RELAXED);
       break;
     default: __atomic_add_fetch(&fwccb_other_, 1u, __ATOMIC_RELAXED); break;
   }
@@ -230,6 +236,9 @@ void PvrRogueDevice::teardown() {
   watchdog_armed_ = false;
   gpu_objects_.clear();   // (before the heap goes: their firmware objects live in it)
   free_lists_.clear();
+  zs_buffers_.clear();
+  reg_config_.clear();
+  reg_config_.set_enabled(false);
   runtime_ = UniquePointer<PvrRogueFwRuntime>();
   objects_.destroy();
   image_.destroy();
@@ -269,6 +278,13 @@ DeviceError PvrRogueDevice::start(const PvrRogueDeviceConfig& config) {
   if (boot != DeviceError::None) [[unlikely]] return fail_start(boot);
   __atomic_store_n(&powered_, true, __ATOMIC_RELEASE);
   ++stats_.power_ons;
+  add_time_correlation_locked();
+  // FirmwareServices section 6: the cores of a multicore system (informational: a failure leaves one core reported).
+  multicore_error_ = read_multicore(*config_.registers, info_, &multicore_);
+  if (multicore_error_ != MulticoreError::None) [[unlikely]] {
+    multicore_ = MulticoreInfo{};
+    multicore_.core[0] = MulticoreCore{0, true, true, true, true, true};
+  }
   // Step 11: pending firmware and safety interrupts cleared, then the line.
   runtime_->clear_pending_interrupts();
   attach_line();
@@ -367,6 +383,7 @@ DeviceError PvrRogueDevice::power_on_locked() {
   __atomic_store_n(&powered_, true, __ATOMIC_RELEASE);
   ++stats_.power_ons;
   arm_watchdog();
+  add_time_correlation_locked();
   idle_since_us_ = config_.time->now_us();
   return DeviceError::None;
 }
@@ -481,6 +498,7 @@ DeviceError PvrRogueDevice::hard_reset_locked() {
   objects_.reinitialize();
   image_.restore();
   free_lists_.write_objects();
+  zs_buffers_.write_objects();    // partial-render buffers (their state as the host has it; the reset firmware's requests are dropped)
   gpu_objects_.write_objects();   // contexts (CCCBs empty again, timelines at the last issued number) and HWRT data sets
   // 6, 7: power on, the firmware interrupt cleared, start, boot wait, watchdog.
   power_error_ = config_.power->power_on();
@@ -496,6 +514,8 @@ DeviceError PvrRogueDevice::hard_reset_locked() {
   __atomic_store_n(&powered_, true, __ATOMIC_RELEASE);
   ++stats_.power_ons;
   arm_watchdog();
+  add_time_correlation_locked();
+  replay_reg_config_locked();     // the lists were zeroed with the other objects
   // 8: the queues restarted: contexts with jobs pending faulted, their fences failed.
   gpu_objects_.end_reset();
   // 9: the line again.
@@ -524,6 +544,7 @@ DeviceError PvrRogueDevice::soft_reset_locked() {
   // 5: start again.
   if (boot_firmware() != DeviceError::None) [[unlikely]] return hard_reset_locked();
   arm_watchdog();
+  add_time_correlation_locked();
   attach_line();
   return DeviceError::None;
 }
@@ -542,6 +563,10 @@ DeviceError PvrRogueDevice::hard_reset() {
 
 FwStatus PvrRogueDevice::flush_mmu(uint32_t flags) {
   kernel::ScopedMutex guard(mutex_);
+  return flush_mmu_locked(flags);
+}
+
+FwStatus PvrRogueDevice::flush_mmu_locked(uint32_t flags) {
   if (!started_) [[unlikely]] return FwStatus::NotCreated;
   if (lost_) [[unlikely]] return FwStatus::NotRunning;
   const FwStatus first = runtime_->flush_mmu(flags);
@@ -562,7 +587,9 @@ void PvrRogueDevice::poll() {
   service_interrupts();
   if (lost_) return;
   if (__atomic_exchange_n(&restart_requested_, false, __ATOMIC_ACQ_REL)) (void)soft_reset_locked();
+  answer_zs_requests_locked();
   watchdog_locked();
+  if (powered_ && config_.time->now_us() >= next_time_corr_us_) add_time_correlation_locked();
   if (__atomic_load_n(&fw_ready_, __ATOMIC_ACQUIRE)) retire_jobs();   // (a completion whose interrupt was missed)
   collect_locked();
   autosuspend_locked();
@@ -572,11 +599,11 @@ void PvrRogueDevice::collect_locked() {
   if (lost_ || suspended_ || gpu_objects_.pending_cleanups() == 0) return;
   // CLEANUP needs the firmware: an unpowered core is powered for it (it autosuspends again afterwards), but only when an object is ready to go.
   if (!powered_) {
-    if (gpu_objects_.collectable(free_lists_) == 0) return;
+    if (gpu_objects_.collectable(free_lists_, zs_buffers_) == 0) return;
     if (power_on_locked() != DeviceError::None) [[unlikely]] return;
     idle_since_us_ = config_.time->now_us();
   }
-  (void)gpu_objects_.collect(*runtime_, *this, free_lists_);
+  (void)gpu_objects_.collect(*runtime_, *this, free_lists_, zs_buffers_, locked_flusher_);
 }
 
 // --- Objects and jobs.
@@ -664,6 +691,194 @@ GpuStatus PvrRogueDevice::submit(ArrayView<const JobDesc> jobs, ArrayView<Submit
   idle_since_us_ = config_.time->now_us();
   retire_jobs();   // (a job may have finished before it was tracked)
   return status;
+}
+
+// --- Firmware services (PowerVrRogue.FirmwareServices.md).
+
+GpuStatus PvrRogueDevice::create_zs_buffer(const SharedPointer<PvrRogueVmContext>& vm, ZsBufferArgs args, SharedPointer<PvrRogueZsBuffer>* out) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!started_) [[unlikely]] return GpuStatus::Invalid;
+  if (lost_) [[unlikely]] return GpuStatus::Lost;
+  args.id = zs_buffers_.allocate_id();
+  SharedPointer<PvrRogueZsBuffer> buffer = SharedPointer<PvrRogueZsBuffer>::make(allocator_, allocator_);
+  if (!buffer) [[unlikely]] return GpuStatus::NoMemory;
+  const GpuStatus status = buffer->create(heap_, vm, args);
+  if (status != GpuStatus::Ok) [[unlikely]] return status;
+  if (!zs_buffers_.add(buffer)) [[unlikely]] {
+    buffer->release(nullptr);
+    return GpuStatus::NoMemory;
+  }
+  if (!gpu_objects_.add_zs_buffer(buffer)) [[unlikely]] {
+    zs_buffers_.remove(buffer.get());
+    buffer->release(nullptr);
+    return GpuStatus::NoMemory;
+  }
+  *out = buffer;
+  return GpuStatus::Ok;
+}
+
+void PvrRogueDevice::answer_zs_requests_locked() {
+  if (lost_ || !powered_ || !__atomic_load_n(&fw_ready_, __ATOMIC_ACQUIRE)) return;
+  ZsBufferRequest requests[8];
+  for (;;) {
+    const uint32_t n = zs_buffers_.take_requests(ArrayView<ZsBufferRequest>(requests));
+    for (uint32_t i = 0; i < n; ++i) {
+      FwCommand reply;
+      if (!zs_buffers_.answer(requests[i], info_, locked_flusher_, &reply)) [[unlikely]] {
+        ++stats_.zs_failures;   // no buffer of that ID: there is no object to name in a reply
+        continue;
+      }
+      ++stats_.zs_requests;
+      const uint32_t done_offset = FwCommand::kPayload + fwif::RogueFwifZsbufferBackingData::done.offset;
+      if (reply.get8(done_offset) == 0) [[unlikely]] ++stats_.zs_failures;   // the reply tells the firmware (done = 0)
+      if (lost_ || runtime_->send(reply, nullptr) != FwStatus::Ok) [[unlikely]] ++stats_.zs_failures;
+    }
+    if (n < sizeof(requests) / sizeof(requests[0])) return;
+  }
+}
+
+void PvrRogueDevice::add_time_correlation_locked() {
+  next_time_corr_us_ = config_.time->now_us() + kTimeCorrPeriodUs;
+  if (!powered_ || lost_) return;
+  TimeCorrelation entry;
+  entry.cr_timestamp = read_gpu_timer(*config_.registers);
+  // The one clock this driver has (ITimeSource, microseconds) stands for both host clocks.
+  entry.os_timestamp_ns = config_.time->now_us() * 1000;
+  entry.os_mono_timestamp_ns = entry.os_timestamp_ns;
+  entry.core_clock_hz = core_clock_hz_;
+  if (add_time_correlation(objects_.gpu_util(), entry)) ++stats_.time_correlations;
+}
+
+GpuStatus PvrRogueDevice::send_service_locked(const FwCommand& command) {
+  if (!started_) [[unlikely]] return GpuStatus::Invalid;
+  if (lost_) [[unlikely]] return GpuStatus::Lost;
+  if (suspended_) [[unlikely]] return GpuStatus::Busy;
+  const DeviceError power = power_on_locked();
+  if (power != DeviceError::None) [[unlikely]] return lost_ ? GpuStatus::Lost : GpuStatus::Busy;
+  idle_since_us_ = config_.time->now_us();
+  uint32_t word = 0;
+  switch (runtime_->send_and_wait(command, kCommandTimeoutUs, &word)) {
+    case FwStatus::Ok: break;
+    case FwStatus::Busy: return GpuStatus::Busy;
+    case FwStatus::TimedOut: return GpuStatus::TimedOut;
+    case FwStatus::NotRunning: return GpuStatus::Lost;
+    case FwStatus::BadSlot:
+    case FwStatus::NotCreated: return GpuStatus::Invalid;
+  }
+  if ((word & kccb::kRtnPollFailure) != 0) [[unlikely]] return GpuStatus::Faulted;
+  return GpuStatus::Ok;
+}
+
+GpuStatus PvrRogueDevice::flush_slc_context(PvrRogueContext& context, QueueKind queue, bool invalidate) {
+  kernel::ScopedMutex guard(mutex_);
+  const PvrRogueQueue* target = context.ready() ? context.queue_for(queue) : nullptr;
+  if (!target) [[unlikely]] return GpuStatus::Invalid;
+  return send_service_locked(make_slc_flush_context(target->common_context_fw_address(), invalidate));
+}
+
+GpuStatus PvrRogueDevice::flush_slc_range(uint64_t address, uint64_t size, bool invalidate) {
+  if (size == 0 || address > UINT64_MAX - size) [[unlikely]] return GpuStatus::Invalid;
+  kernel::ScopedMutex guard(mutex_);
+  return send_service_locked(make_slc_flush_range(address, size, invalidate));
+}
+
+namespace {
+GpuStatus reg_config_status(RegConfigError error) {
+  switch (error) {
+    case RegConfigError::None: return GpuStatus::Ok;
+    case RegConfigError::Enabled: return GpuStatus::Busy;
+    case RegConfigError::Full:
+    case RegConfigError::NoMemory: return GpuStatus::NoMemory;
+    case RegConfigError::OutOfOrder:
+    case RegConfigError::BadType: return GpuStatus::Invalid;
+  }
+  return GpuStatus::Invalid;
+}
+}  // namespace
+
+GpuStatus PvrRogueDevice::reg_config_add(RegConfigType type, const RegConfigRecord& record) {
+  kernel::ScopedMutex guard(mutex_);
+  reg_config_error_ = reg_config_.check_add(type);
+  if (reg_config_error_ != RegConfigError::None) [[unlikely]] return reg_config_status(reg_config_error_);
+  // The host's copy first (so that a failed allocation sends nothing), taken back if the firmware does not take the record.
+  reg_config_error_ = reg_config_.add(type, record);
+  if (reg_config_error_ != RegConfigError::None) [[unlikely]] return reg_config_status(reg_config_error_);
+  const GpuStatus sent = send_service_locked(make_reg_config_command(RegConfigCommand::Add, type, record));
+  if (sent != GpuStatus::Ok) [[unlikely]] {
+    // Unknown whether the firmware appended it: the lists are cleared on both sides so that they agree again.
+    reg_config_.clear();
+    (void)send_service_locked(make_reg_config_command(RegConfigCommand::Clear));
+  }
+  return sent;
+}
+
+GpuStatus PvrRogueDevice::reg_config_clear() {
+  kernel::ScopedMutex guard(mutex_);
+  reg_config_error_ = RegConfigError::None;
+  const GpuStatus sent = send_service_locked(make_reg_config_command(RegConfigCommand::Clear));
+  if (sent == GpuStatus::Ok) reg_config_.clear();
+  return sent;
+}
+
+GpuStatus PvrRogueDevice::reg_config_enable(bool enable) {
+  kernel::ScopedMutex guard(mutex_);
+  reg_config_error_ = RegConfigError::None;
+  const GpuStatus sent = send_service_locked(make_reg_config_command(enable ? RegConfigCommand::Enable : RegConfigCommand::Disable));
+  if (sent == GpuStatus::Ok) reg_config_.set_enabled(enable);
+  return sent;
+}
+
+void PvrRogueDevice::replay_reg_config_locked() {
+  if (reg_config_.count() == 0 && !reg_config_.enabled()) return;
+  ++stats_.reg_config_replays;
+  bool ok = true;
+  for (const PvrRogueRegConfigLists::Entry& entry : reg_config_.entries()) {
+    ok = ok && runtime_->send_and_wait(make_reg_config_command(RegConfigCommand::Add, entry.type, entry.record), kCommandTimeoutUs) == FwStatus::Ok;
+  }
+  if (ok && reg_config_.enabled()) ok = runtime_->send_and_wait(make_reg_config_command(RegConfigCommand::Enable), kCommandTimeoutUs) == FwStatus::Ok;
+  if (!ok) [[unlikely]] ++stats_.reg_config_failures;
+}
+
+DeviceError PvrRogueDevice::set_core_clock(uint64_t hertz) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!started_) [[unlikely]] return DeviceError::NotStarted;
+  if (lost_) [[unlikely]] return DeviceError::Lost;
+  if (hertz == 0 || hertz > UINT32_MAX) [[unlikely]] return DeviceError::BadConfig;
+  const bool was_powered = powered_;
+  // 1: a powered core is forced idle first (its watchdog paused meanwhile).
+  if (was_powered) {
+    watchdog_armed_ = false;
+    const DeviceError idle = force_idle();
+    if (idle != DeviceError::None) [[unlikely]] {
+      if (idle == DeviceError::PowerRefused) cancel_forced_idle();
+      arm_watchdog();
+      return idle;
+    }
+    // 2: the current period ends with an entry at the old clock.
+    add_time_correlation_locked();
+  }
+  // 3: the SoC clock.
+  power_error_ = config_.power->set_core_clock_rate(hertz);
+  if (power_error_ != PowerError::None) [[unlikely]] {
+    if (was_powered) {
+      cancel_forced_idle();
+      arm_watchdog();
+    }
+    return DeviceError::NoPower;
+  }
+  // 4: runtime_cfg.core_clock_speed (and the value a hard reset writes again).
+  core_clock_hz_ = static_cast<uint32_t>(hertz);
+  objects_.set_core_clock(core_clock_hz_);
+  ++stats_.clock_changes;
+  if (!was_powered) return DeviceError::None;   // the next boot reads it from runtime_cfg and takes a new entry
+  // 5: a new entry at the new clock, then CORECLKSPEEDCHANGE with the power-sync handshake.
+  add_time_correlation_locked();
+  const FwStatus told = power_request(make_core_clock_change_command(core_clock_hz_));
+  // 6: forced idle cancelled.
+  cancel_forced_idle();
+  arm_watchdog();
+  if (told != FwStatus::Ok) [[unlikely]] return DeviceError::PowerTimeout;
+  return DeviceError::None;
 }
 
 }  // namespace hardware::pvr_rogue

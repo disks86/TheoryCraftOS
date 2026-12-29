@@ -20,9 +20,12 @@
 //
 // One devicetree node is one GPU (section 1: always a SoC platform device). The instance describes the node (MaliCsfPlatform), maps its one MMIO window
 // through driver_register_space(), and starts a MaliCsfDevice on it with the platform's resources, interrupt lines and firmware source; the device runs
-// its own service thread. It offers an IGpuProbe (the chip's name); the 3D device is not offered yet (status file, I3 and I4).
+// its own service thread. It offers an IGpuProbe (the chip's name) and, on builds that can compile the 3D interface, the 3D device
+// (MaliCsfGraphicsDevice) as graphics_device(). The interface has float members the AArch64 kernel cannot compile, so the AArch64 image offers no
+// graphics_device() (status file, integration request R6).
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/FixedString.hpp"
 
@@ -108,12 +111,21 @@ class MaliCsfDriver final : public driver::IDriverInstance {
     }
     started_ = true;
     describe_running("running: ");
+#if defined(MALI_CSF_GRAPHICS_DEVICE)
+    // The 3D device (I3d, I4f). Without it the GPU still runs for the probe; graphics_device() is then null.
+    graphics_ = UniquePointer<MaliCsfGraphicsDevice>::make(*services_.allocator, *services_.allocator, device_);
+    if (graphics_ && graphics_->initialize() != Status::Ok) [[unlikely]] graphics_ = UniquePointer<MaliCsfGraphicsDevice>();
+    if (!graphics_) [[unlikely]] (void)status_.append(", no 3D device");
+#endif
     return true;
   }
 
   void stop() override {
     if (!started_) return;
     started_ = false;
+#if defined(MALI_CSF_GRAPHICS_DEVICE)
+    graphics_ = UniquePointer<MaliCsfGraphicsDevice>();   // (its context leaves the GPU while the GPU still runs)
+#endif
     device_.stop();
     (void)status_.assign("stopped");
   }
@@ -141,6 +153,9 @@ class MaliCsfDriver final : public driver::IDriverInstance {
   }
 
   IGpuProbe* probe() override { return started_ ? &probe_ : nullptr; }
+#if defined(MALI_CSF_GRAPHICS_DEVICE)
+  graphics::IGraphicsDevice* graphics_device() override { return started_ && graphics_ ? graphics_.get() : nullptr; }
+#endif
 
  private:
   bool fail(const char* what, const char* detail) {
@@ -169,6 +184,9 @@ class MaliCsfDriver final : public driver::IDriverInstance {
   driver::MmioRegisterSpace window_storage_;
   MaliCsfDevice device_;
   MaliCsfProbe probe_;
+#if defined(MALI_CSF_GRAPHICS_DEVICE)
+  UniquePointer<MaliCsfGraphicsDevice> graphics_;   // (declared after the device it uses)
+#endif
   StatusText status_;
   bool started_ = false;
 };

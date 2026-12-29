@@ -89,17 +89,18 @@ class FakeAmdSiGpu {
       bar.define(0xA8).on_write([this](uint64_t v) { std::lock_guard<std::mutex> g(mutex_); rom_at_ = static_cast<uint32_t>(v); });
       bar.define(0xAC).on_read([this](uint64_t) {
         std::lock_guard<std::mutex> g(mutex_);
-        uint32_t word = 0;
-        for (uint32_t i = 0; i < 4; ++i) {
-          const uint64_t at = uint64_t{rom_at_} + i;
-          word |= uint32_t{at < rom.size() ? rom[at] : uint8_t{0xFF}} << (8 * i);
-        }
-        rom_at_ += 4;
-        return uint64_t{word};
+        return uint64_t{rom_word_locked()};
       });
     } else {
       pair(0x38, 0x3C, pcie, 0xFFFFFFFF);
       pair(0xCA00, 0xCA04, didt, 0xFFFFFFFF);
+      // The ROM pair inside the SMC space (AtomBios.md 5.2, 7.1.2): ixROM_INDEX sets the byte address, each read of ixROM_DATA returns the
+      // next dword.
+      on_smc_write(0xC0600010, [this](uint32_t v) {
+        std::lock_guard<std::mutex> g(mutex_);
+        rom_at_ = v;
+      });
+      on_smc_read(0xC0600014, [this](uint32_t) { return rom_word_locked(); });
     }
     pair(0xF4A0, 0xF4A4, uvd_ctx, 0x1FF);
     pair(0x2A44, 0x2A48, mc_io, 0xFFFFFFFF);
@@ -193,6 +194,16 @@ class FakeAmdSiGpu {
 
  private:
   uint64_t bar_arg() { return bar.peek(0x290); }
+  // The next ROM dword (0xFF past the end), with the fake's lock held.
+  uint32_t rom_word_locked() {
+    uint32_t word = 0;
+    for (uint32_t i = 0; i < 4; ++i) {
+      const uint64_t at = uint64_t{rom_at_} + i;
+      word |= uint32_t{at < rom.size() ? rom[at] : uint8_t{0xFF}} << (8 * i);
+    }
+    rom_at_ += 4;
+    return word;
+  }
   void step_smc_index(uint32_t index) {
     if (bar.peek(smc_cntl_) & 1) bar.poke(0x200, index + 4);
   }

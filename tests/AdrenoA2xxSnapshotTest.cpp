@@ -55,6 +55,14 @@ struct Window {
     pair(reg::kRbDebugCntl, reg::kRbDebugData, 0x60000000u);
     pair(reg::kRbDebugCntl, reg::kRbDebugData + 0x1000, 0x70000000u);
     pair(reg::kPcDebugCntl, reg::kPcDebugData, 0x80000000u);
+    // The SQ debug registers and their second copy answer with their own offset.
+    auto sq = [this](uint32_t dword) { regs.poke(B(dword), 0x90000000u | dword); };
+    for (uint32_t bank : {0u, 0x1000u}) {
+      sq(0x0D05 + bank);
+      for (uint32_t d = 0x0DAE; d <= 0x0DC1; ++d) sq(d + bank);
+    }
+    sq(0x2309);
+    sq(0x230A);
     if (bytes > B(0x5000)) {
       for (uint32_t i = 0; i < 4608 && B(0x5000 + i) < bytes; ++i) regs.poke(B(0x5000 + i), 0xC0000000u | i);
     }
@@ -65,6 +73,20 @@ uint32_t range_registers(ArrayView<const reg::Range> ranges) {
   uint32_t n = 0;
   for (const reg::Range& r : ranges) n += r.last - r.first + 1;
   return n;
+}
+
+// The SQ debug section: 0x0d05, 0x0dae-0x0dc1, then (first bank) 0x2309 and 0x230a, each with its own value.
+bool sq_debug_is(ArrayView<const SnapshotValue> values, uint32_t bank) {
+  std::vector<uint32_t> want{0x0D05 + bank};
+  for (uint32_t d = 0x0DAE; d <= 0x0DC1; ++d) want.push_back(d + bank);
+  if (bank == 0) {
+    want.push_back(0x2309);
+    want.push_back(0x230A);
+  }
+  if (values.size() != want.size()) return false;
+  for (size_t i = 0; i < want.size(); ++i)
+    if (values[i].index != want[i] || values[i].value != (0x90000000u | want[i])) return false;
+  return true;
 }
 
 bool indices_are(ArrayView<const SnapshotValue> values, uint32_t first, uint32_t count, uint32_t tag) {
@@ -98,6 +120,11 @@ void test_a200(DmaArena& arena) {
   // A22x only, and the store only when hung.
   CHECK(s.section(SnapshotSection::RbDebug).empty() && s.section(SnapshotSection::PcDebug).empty() && s.section(SnapshotSection::GrasDebug).empty());
   CHECK(s.section(SnapshotSection::MiuDebug).empty() && s.section(SnapshotSection::InstructionStore).empty());
+  // The SQ debug registers on every chip (0x0d05 and SQ_DEBUG_MISC_0/1 are outside the A200 ranges); the second copy on A22x only.
+  CHECK_EQ(s.section(SnapshotSection::SqDebug).size(), kSqDebugCount);
+  CHECK_EQ(kSqDebugCount, 23);
+  CHECK(sq_debug_is(s.section(SnapshotSection::SqDebug), 0));
+  CHECK(s.section(SnapshotSection::SqDebugBank2).empty());
   // The debug bus with the clocks forced on, then the old value; RBBM_DEBUG_CNTL back to 0 after each selector group.
   const std::vector<uint64_t> pm = m.regs.writes_to(B(reg::kRbbmPmOverride2));
   CHECK(pm.size() == 2 && pm[0] == 0xFF && pm[1] == 0x80);
@@ -132,6 +159,9 @@ void test_a225_hung(DmaArena& arena) {
   CHECK(indices_are(s.section(SnapshotSection::PcDebug), 0, 8, 0x80000000u));
   CHECK(indices_are(s.section(SnapshotSection::GrasDebug), 0, 4, 0x40000000u));   // the PA_SU offsets on A22x
   CHECK(indices_are(s.section(SnapshotSection::MiuDebug), 0x1600, 16, 0x30000000u));
+  CHECK(sq_debug_is(s.section(SnapshotSection::SqDebug), 0));
+  CHECK_EQ(s.section(SnapshotSection::SqDebugBank2).size(), kSqDebugBank2Count);
+  CHECK(sq_debug_is(s.section(SnapshotSection::SqDebugBank2), 0x1000));
   const auto store = s.section(SnapshotSection::InstructionStore);
   CHECK_EQ(store.size(), 1536 * 3);
   CHECK(store.size() == 4608 && store[4607].index == 4607 && store[4607].value == (0xC0000000u | 4607));
@@ -154,6 +184,7 @@ void test_short_window(DmaArena& arena) {
   CHECK(s.register_value(reg::kRbbmStatus, &v));
   CHECK(s.section(SnapshotSection::InstructionStore).empty());
   CHECK_EQ(s.section(SnapshotSection::RbDebugBank2).size(), 8);   // 0x1f27 is inside
+  CHECK(sq_debug_is(s.section(SnapshotSection::SqDebug), 0) && sq_debug_is(s.section(SnapshotSection::SqDebugBank2), 0x1000));
   CHECK(m.regs.violations().empty());
   // Too short for the RB bank 2 data register.
   Window tiny(B(0x1000));
@@ -161,6 +192,9 @@ void test_short_window(DmaArena& arena) {
   CHECK(t.capture(tiny.regs, chip_info(Model::A220), false));
   CHECK(!t.complete());
   CHECK(t.section(SnapshotSection::RbDebugBank2).empty());
+  // The first SQ bank's 0x0d05 and 0x0dae-0x0dc1 are inside; SQ_DEBUG_MISC_0/1 and the second copy are not.
+  CHECK_EQ(t.section(SnapshotSection::SqDebug).size(), kSqDebugBank2Count);
+  CHECK(t.section(SnapshotSection::SqDebugBank2).empty());
   CHECK(tiny.regs.violations().empty());
 }
 

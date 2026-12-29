@@ -97,7 +97,7 @@ struct GfxQueueConfig {
 [[nodiscard]] MqdStatus build_gfx_mqd(const GfxQueueConfig& config, ArrayView<uint32_t> out);
 
 // --- v12_sdma_mqd
-struct SdmaQueueConfig {
+struct SdmaMqdConfig {
   uint64_t ring_address = 0;         // 256-byte aligned
   uint32_t ring_bytes = 0;           // a power of two; RB_SIZE = log2(ring dwords)
   uint64_t rptr_report_address = 0;  // 4-byte aligned
@@ -107,6 +107,6 @@ struct SdmaQueueConfig {
   uint64_t csa_address = 0;          // 32 bytes, 4-byte aligned
   uint64_t fence_address = 0;        // mcu_dbg0 / mcu_dbg1
 };
-[[nodiscard]] MqdStatus build_sdma_mqd(const SdmaQueueConfig& config, ArrayView<uint32_t> out);
+[[nodiscard]] MqdStatus build_sdma_mqd(const SdmaMqdConfig& config, ArrayView<uint32_t> out);
 
 }  // namespace hardware::amd_navi4x

@@ -1,0 +1,1525 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueShaderBackend.hpp"
+#include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueUsc.hpp"
+#include "ObjectContainer/List.hpp"
+#include "Utility/ArrayView.hpp"
+
+namespace hardware::pvr_rogue {
+
+using namespace usc_isa;
+using gcn::TgsiFile;
+using gcn::TgsiOp;
+
+namespace {
+
+// Float bit patterns (the kernel computes no floating point).
+constexpr uint32_t kF32One = 0x3F800000u, kF32NegZero = 0x80000000u, kAllOnes = 0xFFFFFFFFu;
+constexpr uint32_t kF32Half = 0x3F000000u, kF32Quarter = 0x3E800000u, kF32InvTwoPi = 0x3E22F983u, kF32TwoPi = 0x40C90FDBu;
+constexpr uint32_t kF32Neg2Pow23 = 0xCB000000u;
+// sin(u) = u * (c0 + c1 u^2 + ... + c7 u^14), ck = (-1)^k / (2k + 1)!: the Taylor series, accurate to 1e-6 for |u| <= pi.
+constexpr uint32_t kSinCoefficients[8] = {0x3F800000u, 0xBE2AAAABu, 0x3C088889u, 0xB9500D01u, 0x3638EF1Du, 0xB2D7322Bu, 0x2F309231u, 0xAB573F9Fu};
+
+// Special constant registers (the SC bank, regbank special).
+constexpr uint16_t kScZero = 0, kScIntOne = 1, kScFloatOne = 64, kScNegZero = 141, kScAllOnes = 143;
+// Pixel output registers in the special bank: pixout0..3, pixout4..7.
+constexpr uint16_t pixout_register(uint32_t n) { return static_cast<uint16_t>(n < 4 ? static_cast<uint32_t>(Sr::kPixout0) + n : static_cast<uint32_t>(Sr::kPixout4) + n - 4); }
+constexpr uint32_t kPixelOutputRegisters = 8;
+
+constexpr uint32_t kMaxLiterals = 64;
+constexpr uint32_t kMaxNesting = 64;   // IF levels (one bit each in Translator::else_seen_)
+constexpr uint32_t kNone = 0xFFFFFFFFu;
+
+// An operand: a register and the source modifiers asked for (absolute value first, then negation).
+struct Opnd {
+  Regbank bank = Regbank::kSpecial;
+  uint16_t index = 0;
+  bool neg = false, abs = false;
+  bool valid = false;
+};
+constexpr Opnd make_reg(Regbank bank, uint32_t index) {
+  Opnd o;
+  o.bank = bank;
+  o.index = static_cast<uint16_t>(index);
+  o.valid = true;
+  return o;
+}
+constexpr Opnd negated(Opnd o) { o.neg = !o.neg; return o; }
+constexpr Opnd absolute(Opnd o) { o.abs = true; o.neg = false; return o; }
+constexpr bool has_modifiers(const Opnd& o) { return o.neg || o.abs; }
+constexpr bool is_shared(const Opnd& o) { return o.bank == Regbank::kShared; }
+
+// ---- one instruction group, before encoding -----------------------------------------------------------------------------------------------
+
+struct PartSpec {
+  bool present = false;
+  BitSet set = BitSet::kMain;
+  uint32_t variant = 0;
+  UscValue values[12];
+  uint32_t count = 0;
+  void add(UscValue v) { values[count++] = v; }
+};
+
+struct Spec {
+  UscGroupKind kind = UscGroupKind::Main;
+  PartSpec phase[kUscPhases];
+  Opnd src[6];
+  bool mux = false;
+  Is0Sel is0 = Is0Sel::kS0;
+  Is1Sel is1 = Is1Sel::kFt0;
+  Is2Sel is2 = Is2Sel::kFt1;
+  Is3Sel is3 = Is3Sel::kFt0;
+  Is4Sel is4 = Is4Sel::kFt0;
+  Is5Sel is5 = Is5Sel::kFt0;
+  Opnd w0;
+  bool end = false;
+  uint32_t miscctl = 0;
+  Ctrlop ctrlop = Ctrlop::kNop;
+  Cc cc = Cc::kE1Zx;   // run when the instance's execute flag Pe is set (ExZx: whatever Pe holds)
+};
+
+// The source-block forms (PowerVrRogue.UscIsa.md bit set src) by the fields each slot uses, in the table's order: the first that holds
+// the operands is the shortest.
+constexpr uint8_t kNoField = 0xFF;
+struct SrcForm {
+  SrcVariant variant;
+  bool upper;
+  uint8_t slots;
+  uint8_t sb[3], s[3];
+  uint8_t mux;
+};
+constexpr uint8_t f(SrcField x) { return static_cast<uint8_t>(x); }
+constexpr SrcForm kSrcForms[] = {
+    {SrcVariant::k1lo1b6i, false, 1, {f(SrcField::kSbA1bitB0), kNoField, kNoField}, {f(SrcField::kSA6bitB0), kNoField, kNoField}, kNoField},
+    {SrcVariant::k1lo3b11i2m, false, 1, {f(SrcField::kSbA3bitB1), kNoField, kNoField}, {f(SrcField::kSA11bitB2), kNoField, kNoField},
+     f(SrcField::kMux2bitB1)},
+    {SrcVariant::k2lo1b6i1b5i, false, 2, {f(SrcField::kSbA1bitB0), f(SrcField::kSbB1bitB1), kNoField},
+     {f(SrcField::kSA6bitB0), f(SrcField::kSB5bitB1), kNoField}, kNoField},
+    {SrcVariant::k2lo2b7i2b7i2m, false, 2, {f(SrcField::kSbA2bitB2), f(SrcField::kSbB2bitB2), kNoField},
+     {f(SrcField::kSA7bitB2), f(SrcField::kSB7bitB2), kNoField}, f(SrcField::kMux2bitB2)},
+    {SrcVariant::k2lo3b11i2b8i3m, false, 2, {f(SrcField::kSbA3bitB3), f(SrcField::kSbB2bitB2), kNoField},
+     {f(SrcField::kSA11bitB3), f(SrcField::kSB8bitB3), kNoField}, f(SrcField::kMux3bitB3)},
+    {SrcVariant::k3lo2b7i2b7i2b6i2m, false, 3, {f(SrcField::kSbA2bitB2), f(SrcField::kSbB2bitB2), f(SrcField::kSbC2bitB3)},
+     {f(SrcField::kSA7bitB2), f(SrcField::kSB7bitB2), f(SrcField::kSC6bitB3)}, f(SrcField::kMux2bitB2)},
+    {SrcVariant::k3lo3b8i2b8i3b8i3m, false, 3, {f(SrcField::kSbA3bitB4), f(SrcField::kSbB2bitB2), f(SrcField::kSbC3bitB4)},
+     {f(SrcField::kSA8bitB4), f(SrcField::kSB8bitB4), f(SrcField::kSC8bitB4)}, f(SrcField::kMux3bitB4)},
+    {SrcVariant::k3lo3b11i2b8i3b11i3m, false, 3, {f(SrcField::kSbA3bitB4), f(SrcField::kSbB2bitB2), f(SrcField::kSbC3bitB4)},
+     {f(SrcField::kSA11bitB5), f(SrcField::kSB8bitB4), f(SrcField::kSC11bitB5)}, f(SrcField::kMux3bitB4)},
+    {SrcVariant::k1up1b6i, true, 1, {f(SrcField::kSbA1bitB0), kNoField, kNoField}, {f(SrcField::kSA6bitB0), kNoField, kNoField}, kNoField},
+    {SrcVariant::k1up3b11i, true, 1, {f(SrcField::kSbA3bitB1), kNoField, kNoField}, {f(SrcField::kSA11bitB2), kNoField, kNoField}, kNoField},
+    {SrcVariant::k2up1b6i1b5i, true, 2, {f(SrcField::kSbA1bitB0), f(SrcField::kSbB1bitB1), kNoField},
+     {f(SrcField::kSA6bitB0), f(SrcField::kSB5bitB1), kNoField}, kNoField},
+    {SrcVariant::k2up2b7i2b7i, true, 2, {f(SrcField::kSbA2bitB2), f(SrcField::kSbB2bitB2), kNoField},
+     {f(SrcField::kSA7bitB2), f(SrcField::kSB7bitB2), kNoField}, kNoField},
+    {SrcVariant::k2up3b11i2b8i, true, 2, {f(SrcField::kSbA3bitB3), f(SrcField::kSbB2bitB2), kNoField},
+     {f(SrcField::kSA11bitB3), f(SrcField::kSB8bitB3), kNoField}, kNoField},
+    {SrcVariant::k3up2b7i2b7i2b6i, true, 3, {f(SrcField::kSbA2bitB2), f(SrcField::kSbB2bitB2), f(SrcField::kSbC2bitB3)},
+     {f(SrcField::kSA7bitB2), f(SrcField::kSB7bitB2), f(SrcField::kSC6bitB3)}, kNoField},
+    {SrcVariant::k3up3b8i2b8i2b8i, true, 3, {f(SrcField::kSbA3bitB4), f(SrcField::kSbB2bitB2), f(SrcField::kSbC2bitB3)},
+     {f(SrcField::kSA8bitB4), f(SrcField::kSB8bitB4), f(SrcField::kSC8bitB4)}, kNoField},
+    {SrcVariant::k3up3b11i2b8i2b8i, true, 3, {f(SrcField::kSbA3bitB4), f(SrcField::kSbB2bitB2), f(SrcField::kSbC2bitB3)},
+     {f(SrcField::kSA11bitB5), f(SrcField::kSB8bitB4), f(SrcField::kSC8bitB4)}, kNoField},
+};
+
+constexpr uint32_t bits_needed(uint32_t v) { return v == 0 ? 0 : 32 - static_cast<uint32_t>(__builtin_clz(v)); }
+bool fits(uint8_t field, uint32_t value) { return bits_needed(value) <= usc_fields(BitSet::kSrc)[field].bits; }
+
+// The source block of one triple (S0-S2 or S3-S5); no bytes when nothing in it is used.
+[[nodiscard]] bool pack_sources(const Spec& spec, bool upper, UscPart* out) {
+  *out = UscPart{};
+  const uint32_t base = upper ? 3 : 0;
+  const bool mux = !upper && spec.mux;
+  uint32_t highest = 0;
+  for (uint32_t k = 0; k < 3; ++k) {
+    if (spec.src[base + k].valid) highest = k + 1;
+  }
+  if (highest == 0 && !mux) return true;
+  for (const SrcForm& form : kSrcForms) {
+    if (form.upper != upper || form.slots < highest) continue;
+    if (mux && (form.mux == kNoField || !fits(form.mux, static_cast<uint32_t>(spec.is0)))) continue;
+    bool ok = true;
+    for (uint32_t k = 0; k < form.slots && ok; ++k) {
+      const Opnd& o = spec.src[base + k];
+      if (!o.valid) continue;
+      ok = fits(form.sb[k], static_cast<uint32_t>(o.bank)) && fits(form.s[k], o.index);
+    }
+    if (!ok) continue;
+    UscValue values[7];
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < form.slots; ++k) {
+      const Opnd& o = spec.src[base + k];
+      values[n++] = UscValue{form.sb[k], o.valid ? static_cast<uint32_t>(o.bank) : 0u};
+      values[n++] = UscValue{form.s[k], o.valid ? o.index : 0u};
+    }
+    if (form.mux != kNoField) values[n++] = UscValue{form.mux, mux ? static_cast<uint32_t>(spec.is0) : 0u};
+    return usc_pack(BitSet::kSrc, form.variant, ArrayView<const UscValue>(values, n), out) == UscStatus::Ok;
+  }
+  return false;
+}
+
+[[nodiscard]] bool pack_destination(const Opnd& w0, UscPart* out) {
+  *out = UscPart{};
+  if (!w0.valid) return true;
+  const uint32_t bank = static_cast<uint32_t>(w0.bank);
+  if (bank < 2 && w0.index < 64) {
+    const UscValue v[] = {usc_value(DstField::kDbN1bitB0, bank), usc_value(DstField::kDN6bitB0, static_cast<uint32_t>(w0.index))};
+    return usc_pack(BitSet::kDst, DstVariant::k11b6i, ArrayView<const UscValue>(v), out) == UscStatus::Ok;
+  }
+  const UscValue v[] = {usc_value(DstField::kDbN3bitB1, bank), usc_value(DstField::kDN11bitB1, static_cast<uint32_t>(w0.index))};
+  return usc_pack(BitSet::kDst, DstVariant::k13b11i, ArrayView<const UscValue>(v), out) == UscStatus::Ok;
+}
+
+[[nodiscard]] bool build_group(const Spec& spec, UscGroup* g) {
+  *g = UscGroup{};
+  g->kind = spec.kind;
+  g->w0p = spec.w0.valid;
+  g->end = spec.end;
+  g->miscctl = spec.miscctl;
+  g->ctrlop = spec.ctrlop;
+  g->cc = spec.cc;
+  for (uint32_t p = 0; p < kUscPhases; ++p) {
+    const PartSpec& part = spec.phase[p];
+    if (!part.present) continue;
+    g->phase_present[p] = true;
+    if (usc_pack(part.set, part.variant, ArrayView<const UscValue>(part.values, part.count), &g->phases[p]) != UscStatus::Ok) [[unlikely]]
+      return false;
+  }
+  if (!pack_sources(spec, false, &g->lower_sources) || !pack_sources(spec, true, &g->upper_sources)) [[unlikely]] return false;
+  if (spec.kind == UscGroupKind::Main) {
+    const UscValue iss[] = {usc_value(IssField::kIs5, spec.is5), usc_value(IssField::kIs4, spec.is4), usc_value(IssField::kIs3, spec.is3),
+                            usc_value(IssField::kIs2, spec.is2), usc_value(IssField::kIs1, spec.is1)};
+    if (usc_pack(BitSet::kIss, IssVariant::kIss, ArrayView<const UscValue>(iss), &g->iss) != UscStatus::Ok) [[unlikely]] return false;
+  }
+  return pack_destination(spec.w0, &g->destinations);
+}
+
+// Phase-0 / phase-1 bypass with the operand's modifiers (main sngl byp).
+void set_bypass(PartSpec* part, const Opnd& a) {
+  part->present = true;
+  part->set = BitSet::kMain;
+  part->count = 0;
+  if (has_modifiers(a)) {
+    part->variant = static_cast<uint32_t>(MainVariant::kSnglExt);
+    part->add(usc_value(MainField::kSnglOp, SnglOp::kByp));
+    part->add(usc_value(MainField::kS0negSngl, a.neg ? 1u : 0u));
+    part->add(usc_value(MainField::kS0absSngl, a.abs ? 1u : 0u));
+  } else {
+    part->variant = static_cast<uint32_t>(MainVariant::kSngl);
+    part->add(usc_value(MainField::kSnglOp, SnglOp::kByp));
+  }
+}
+
+// A phase-2 test: the short form for an F32 test of z..ne without the phase-2 end flag, else the extended one.
+void set_test(PartSpec* part, TstOp op, TstType type, bool p2end, bool pwen = false) {
+  part->present = true;
+  part->set = BitSet::kMain;
+  part->count = 0;
+  if (type == TstType::kF32 && static_cast<uint32_t>(op) <= static_cast<uint32_t>(TstOp::kNe) && !p2end) {
+    part->variant = static_cast<uint32_t>(MainVariant::kTst);
+    part->add(usc_value(MainField::kTstOp3bit, op));
+    part->add(usc_value(MainField::kPwenTst, pwen ? 1u : 0u));
+  } else {
+    part->variant = static_cast<uint32_t>(MainVariant::kTstExt);
+    part->add(usc_value(MainField::kTstOp4bit, op));
+    part->add(usc_value(MainField::kPwenTst, pwen ? 1u : 0u));
+    part->add(usc_value(MainField::kTstType, type));
+    part->add(usc_value(MainField::kP2endTst, p2end ? 1u : 0u));
+    part->add(usc_value(MainField::kTstElem, 0u));
+  }
+}
+
+void set_movc(PartSpec* part, Movw01 w0_when_true) {
+  part->present = true;
+  part->set = BitSet::kMain;
+  part->variant = static_cast<uint32_t>(MainVariant::kMovc);
+  part->count = 0;
+  part->add(usc_value(MainField::kMovw1, Movw01::kFt0));
+  part->add(usc_value(MainField::kMovw0, w0_when_true));
+}
+
+// Bitwise phase 0 that only passes S2 through to FT2 (count, bit mask and first shift bypassed; FT3 counts S2, unused).
+void set_bitwise_pass_s2(PartSpec* part) {
+  part->present = true;
+  part->set = BitSet::kBitwise;
+  part->variant = static_cast<uint32_t>(BitwiseVariant::kPhase0Src);
+  part->count = 0;
+  part->add(usc_value(BitwiseField::kCountSrc, CountSrc::kS2));
+  part->add(usc_value(BitwiseField::kCountOp, CountOp::kByp));
+  part->add(usc_value(BitwiseField::kBitmaskSrcOp, BitmaskSrcOp::kByp));
+  part->add(usc_value(BitwiseField::kShift1Op, Shift1Op::kByp));
+}
+
+// Bitwise phase 1: FT4 = FT2 op S3, neither operand masked by FT1.
+void set_bitwise_logical(PartSpec* part, LogicalOp op) {
+  part->present = true;
+  part->set = BitSet::kBitwise;
+  part->variant = static_cast<uint32_t>(BitwiseVariant::kPhase1);
+  part->count = 0;
+  part->add(usc_value(BitwiseField::kMskb, 0u));
+  part->add(usc_value(BitwiseField::kMska, 0u));
+  part->add(usc_value(BitwiseField::kLogicalOp, op));
+}
+
+// Bitwise phase 2: FT5 = FT4 shifted by S4, no predicate write (the bit test's fields are left at zero).
+void set_bitwise_shift(PartSpec* part, Shift2Op op) {
+  part->present = true;
+  part->set = BitSet::kBitwise;
+  part->variant = static_cast<uint32_t>(BitwiseVariant::kPhase2);
+  part->count = 0;
+  part->add(usc_value(BitwiseField::kPwen, 0u));
+  part->add(usc_value(BitwiseField::kTstSrc, BwTstSrc::kFt5));
+  part->add(usc_value(BitwiseField::kTstOp, BwTstOp::kZ));
+  part->add(usc_value(BitwiseField::kShift2Op, op));
+}
+
+enum class Fail : uint8_t { None, Unsupported, TooLarge, OutOfMemory, Parse, Internal };
+
+// ---- the translator -----------------------------------------------------------------------------------------------------------------------
+
+class Translator {
+ public:
+  Translator(allocators::IAllocator& allocator, const gcn::TgsiShader& program, const gpu::ShaderOptions& options, gpu::ShaderBinary& out)
+      : allocator_(allocator), p_(program), options_(options), out_(out), groups_(allocator) {}
+
+  [[nodiscard]] gpu::ShaderError run();
+
+ private:
+  // Failure, with the static message and the TGSI line.
+  bool fail(Fail kind, const char* message) {
+    if (fail_ == Fail::None) {
+      fail_ = kind;
+      out_.message = message;
+      out_.line = line_;
+    }
+    return false;
+  }
+
+  bool emit(const Spec& spec);
+  [[nodiscard]] bool layout();
+  [[nodiscard]] bool prologue();
+  [[nodiscard]] bool epilogue();
+  [[nodiscard]] bool translate(const gcn::TgsiInst& inst);
+  [[nodiscard]] bool finish();
+
+  // Operands.
+  Opnd scratch() {
+    if (scratch_used_ >= kUscScratchRegisters) {
+      fail(Fail::TooLarge, "the expansion needs more scratch registers than the backend keeps");
+      return make_reg(Regbank::kTemp, scratch_base_);
+    }
+    return make_reg(Regbank::kTemp, scratch_base_ + scratch_used_++);
+  }
+  Opnd constant(uint32_t bits);
+  [[nodiscard]] bool fetch(const gcn::TgsiSrc& s, uint32_t component, Opnd* out);
+  [[nodiscard]] bool target(const gcn::TgsiDst& d, uint32_t component, Opnd* out);
+
+  // Scalar operations: d is a temporary or a pixel output register without modifiers.
+  bool mov(const Opnd& d, const Opnd& a);
+  bool add(const Opnd& d, Opnd a, Opnd b, bool sat = false);
+  bool mul(const Opnd& d, Opnd a, Opnd b);
+  bool mad(const Opnd& d, Opnd a, Opnd b, Opnd c);
+  bool floor(const Opnd& d, const Opnd& a);
+  bool ceil(const Opnd& d, const Opnd& a);
+  bool complex(const Opnd& d, SnglOp op, const Opnd& a);
+  bool minmax(const Opnd& d, Opnd a, Opnd b, TstType type, bool max);
+  bool select(const Opnd& d, Opnd cond, TstOp op, TstType type, Opnd when_true, Opnd when_false);
+  bool compare(const Opnd& d, Opnd a, Opnd b, TstOp op, TstType type, uint16_t true_constant);
+  bool imadd(const Opnd& d, Opnd a, Opnd b, Opnd c, bool is_signed);
+  bool umul_hi(const Opnd& d, Opnd a, Opnd b);
+  bool logical(const Opnd& d, Opnd a, Opnd b, LogicalOp op);
+  bool shift(const Opnd& d, Opnd a, Opnd amount, Shift2Op op);
+  bool pack(const Opnd& d, const Opnd& a, PckFormat format);
+  bool unpack(const Opnd& d, Opnd a, PckFormat format);
+  bool sin_cos(const Opnd& d, const Opnd& x, bool cosine);
+  bool round_even(const Opnd& d, const Opnd& x);
+  bool trunc(const Opnd& d, const Opnd& x);
+  bool sign(const Opnd& d, const Opnd& x);
+  bool uvsw(uint32_t address, const Opnd& value, bool last);
+  // Conditional execution (UscSemantics section 9): IF / UIF, ELSE, ENDIF on the execution-mask counter.
+  bool branch_if(const gcn::TgsiSrc& src, bool integer);
+  bool cnd(Cndinst instruction, Pcnd condition);
+
+  // Operands without modifiers (copied when they have some), and out of the shared bank where a slot cannot read it.
+  Opnd plain(const Opnd& a);
+  Opnd plain_int(const Opnd& a);
+  Opnd unshared(const Opnd& a);
+
+  allocators::IAllocator& allocator_;
+  const gcn::TgsiShader& p_;
+  const gpu::ShaderOptions& options_;
+  gpu::ShaderBinary& out_;
+  List<UscGroup> groups_;
+  Fail fail_ = Fail::None;
+  uint32_t line_ = 0;
+
+  // Register layout.
+  uint32_t out_base_ = 0, in_base_ = 0, scratch_base_ = 0, temporaries_ = 0;
+  uint32_t scratch_used_ = 0;
+  uint32_t imm_base_ = 0, literal_base_ = 0;
+  uint32_t literals_[kMaxLiterals] = {};
+  uint32_t literal_count_ = 0;
+  // Outputs written, inputs read.
+  uint32_t outputs_written_ = 0;
+  uint32_t constant_rows_ = 0;
+  uint32_t attributes_ = 0;
+  // Varying slots: per input (fragment) or output (vertex), kNone for none.
+  uint32_t slot_[gcn::TgsiShader::kMaxOutputs] = {};
+  uint32_t slots_ = 0;
+  uint32_t point_size_output_ = kNone;
+  uint32_t depth_output_ = kNone;   // fragment: the POSITION output whose z is the depth fed back through DEPTHF
+  bool perspective_ = false;
+  // Conditional execution: the temporary holding the instance's mask count (kNone without IF / UIF), the IF nesting depth and, per level,
+  // whether its ELSE was seen (bit n for depth n + 1).
+  uint32_t mask_register_ = kNone;
+  uint32_t depth_ = 0;
+  uint64_t else_seen_ = 0;
+};
+
+bool Translator::emit(const Spec& spec) {
+  if (fail_ != Fail::None) return false;
+  UscGroup g;
+  if (!build_group(spec, &g)) [[unlikely]] return fail(Fail::Internal, "an instruction group could not be encoded");
+  if (!groups_.push_back(g)) [[unlikely]] return fail(Fail::OutOfMemory, "out of memory");
+  return true;
+}
+
+Opnd Translator::constant(uint32_t bits) {
+  switch (bits) {
+    case 0: return make_reg(Regbank::kSpecial, kScZero);
+    case 1: return make_reg(Regbank::kSpecial, kScIntOne);
+    case kF32One: return make_reg(Regbank::kSpecial, kScFloatOne);
+    case kF32NegZero: return make_reg(Regbank::kSpecial, kScNegZero);
+    case kAllOnes: return make_reg(Regbank::kSpecial, kScAllOnes);
+    default: break;
+  }
+  for (uint32_t i = 0; i < literal_count_; ++i) {
+    if (literals_[i] == bits) return make_reg(Regbank::kShared, literal_base_ + i);
+  }
+  if (literal_count_ >= kMaxLiterals || literal_base_ + literal_count_ >= kUscSharedRegisters) [[unlikely]] {
+    fail(Fail::TooLarge, "more literal constants than the shared registers hold");
+    return make_reg(Regbank::kSpecial, kScZero);
+  }
+  literals_[literal_count_] = bits;
+  return make_reg(Regbank::kShared, literal_base_ + literal_count_++);
+}
+
+bool Translator::fetch(const gcn::TgsiSrc& s, uint32_t component, Opnd* out) {
+  const uint32_t c = s.swizzle[component & 3] & 3;
+  Opnd o;
+  switch (s.file) {
+    case TgsiFile::Temp:
+      if (s.index >= p_.temps) [[unlikely]] return fail(Fail::Parse, "TEMP index past its declaration");
+      o = make_reg(Regbank::kTemp, 4u * s.index + c);
+      break;
+    case TgsiFile::In:
+      if (s.index >= p_.inputs) [[unlikely]] return fail(Fail::Parse, "IN index past its declaration");
+      if (p_.fragment) {
+        if (slot_[s.index] == kNone) [[unlikely]] return fail(Fail::Unsupported, "the fragment position and face inputs are not translated yet");
+        o = make_reg(Regbank::kTemp, in_base_ + 4u * s.index + c);
+      } else {
+        o = make_reg(Regbank::kVtxin, 4u * s.index + c);
+        attributes_ |= 1u << s.index;
+      }
+      break;
+    case TgsiFile::Const:
+      if (s.index >= p_.consts) [[unlikely]] return fail(Fail::Parse, "CONST index past its declaration");
+      o = make_reg(Regbank::kShared, 4u * s.index + c);
+      if (s.index + 1u > constant_rows_) constant_rows_ = s.index + 1u;
+      break;
+    case TgsiFile::Imm:
+      if (s.index >= p_.immediates.count()) [[unlikely]] return fail(Fail::Parse, "IMM index past its declaration");
+      o = make_reg(Regbank::kShared, imm_base_ + 4u * s.index + c);
+      break;
+    case TgsiFile::Out:
+      if (s.index >= p_.outputs) [[unlikely]] return fail(Fail::Parse, "OUT index past its declaration");
+      o = make_reg(Regbank::kTemp, out_base_ + 4u * s.index + c);
+      break;
+    default:
+      return fail(Fail::Parse, "a source of an unknown register file");
+  }
+  o.abs = s.absolute;
+  o.neg = s.negate;
+  *out = o;
+  return true;
+}
+
+bool Translator::target(const gcn::TgsiDst& d, uint32_t component, Opnd* out) {
+  switch (d.file) {
+    case TgsiFile::Temp:
+      if (d.index >= p_.temps) [[unlikely]] return fail(Fail::Parse, "TEMP index past its declaration");
+      *out = make_reg(Regbank::kTemp, 4u * d.index + component);
+      return true;
+    case TgsiFile::Out:
+      if (d.index >= p_.outputs) [[unlikely]] return fail(Fail::Parse, "OUT index past its declaration");
+      outputs_written_ |= 1u << d.index;
+      *out = make_reg(Regbank::kTemp, out_base_ + 4u * d.index + component);
+      return true;
+    default:
+      return fail(Fail::Parse, "a destination that is not TEMP or OUT");
+  }
+}
+
+// ---- scalar operations ----------------------------------------------------------------------------------------------------------------------
+
+Opnd Translator::plain(const Opnd& a) {
+  if (!has_modifiers(a)) return a;
+  const Opnd t = scratch();
+  mov(t, a);
+  return t;
+}
+
+Opnd Translator::plain_int(const Opnd& a) {
+  if (!has_modifiers(a)) return a;
+  const Opnd t = scratch();
+  imadd(t, a, constant(1), constant(0), true);
+  return t;
+}
+
+Opnd Translator::unshared(const Opnd& a) {
+  if (!is_shared(a)) return a;
+  const Opnd t = scratch();
+  mov(t, a);
+  return t;
+}
+
+bool Translator::mov(const Opnd& d, const Opnd& a) {
+  Spec s;
+  set_bypass(&s.phase[0], a);
+  s.src[0] = a;
+  s.src[0].neg = s.src[0].abs = false;
+  s.is4 = Is4Sel::kFt0;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::add(const Opnd& d, Opnd a, Opnd b, bool sat) {
+  // S1 has only the absolute-value modifier and cannot read the shared bank: put the other operand there when it can go.
+  if ((b.neg || is_shared(b)) && !a.neg && !is_shared(a)) {
+    const Opnd t = a;
+    a = b;
+    b = t;
+  }
+  if (b.neg) {
+    // a + (-b) with both negated: a * 1.0 + b in the multiply-add, which negates every source.
+    Spec s;
+    PartSpec& part = s.phase[0];
+    part.present = true;
+    part.variant = static_cast<uint32_t>(MainVariant::kFmadExt);
+    part.add(usc_value(MainField::kS0negFma, a.neg ? 1u : 0u));
+    part.add(usc_value(MainField::kS0absFma, a.abs ? 1u : 0u));
+    part.add(usc_value(MainField::kS2negFma, b.neg ? 1u : 0u));
+    part.add(usc_value(MainField::kSatFma, sat ? 1u : 0u));
+    part.add(usc_value(MainField::kLpFma, 0u));
+    part.add(usc_value(MainField::kS1absFma, 0u));
+    part.add(usc_value(MainField::kS1negFma, 0u));
+    part.add(usc_value(MainField::kS2flrFma, 0u));
+    part.add(usc_value(MainField::kS2absFma, b.abs ? 1u : 0u));
+    s.src[0] = a;
+    s.src[1] = constant(kF32One);
+    s.src[2] = b;
+    s.is4 = Is4Sel::kFt0;
+    s.w0 = d;
+    return emit(s);
+  }
+  if (is_shared(b)) b = unshared(b);
+  Spec s;
+  PartSpec& part = s.phase[0];
+  part.present = true;
+  part.variant = static_cast<uint32_t>(MainVariant::kFadd);
+  part.add(usc_value(MainField::kSatFam, sat ? 1u : 0u));
+  part.add(usc_value(MainField::kS0negFam, a.neg ? 1u : 0u));
+  part.add(usc_value(MainField::kS0absFam, a.abs ? 1u : 0u));
+  part.add(usc_value(MainField::kS1absFam, b.abs ? 1u : 0u));
+  part.add(usc_value(MainField::kS0flrFam, 0u));
+  s.src[0] = a;
+  s.src[1] = b;
+  s.is4 = Is4Sel::kFt0;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::mul(const Opnd& d, Opnd a, Opnd b) {
+  // The sign of a product does not depend on which factor carries it: move b's negation to a (S1 has no negate).
+  const bool neg = a.neg != b.neg;
+  a.neg = false;
+  b.neg = false;
+  if (is_shared(b)) {
+    if (!is_shared(a)) {
+      const Opnd t = a;
+      a = b;
+      b = t;
+    } else {
+      b = unshared(b);
+    }
+  }
+  a.neg = neg;
+  Spec s;
+  PartSpec& part = s.phase[0];
+  part.present = true;
+  part.variant = static_cast<uint32_t>(MainVariant::kFmul);
+  part.add(usc_value(MainField::kSatFam, 0u));
+  part.add(usc_value(MainField::kS0negFam, a.neg ? 1u : 0u));
+  part.add(usc_value(MainField::kS0absFam, a.abs ? 1u : 0u));
+  part.add(usc_value(MainField::kS1absFam, b.abs ? 1u : 0u));
+  part.add(usc_value(MainField::kS0flrFam, 0u));
+  s.src[0] = a;
+  s.src[1] = b;
+  s.is4 = Is4Sel::kFt0;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::mad(const Opnd& d, Opnd a, Opnd b, Opnd c) {
+  if (is_shared(b)) {
+    if (!is_shared(a)) {
+      const Opnd t = a;
+      a = b;
+      b = t;
+    } else {
+      b = unshared(b);
+    }
+  }
+  Spec s;
+  PartSpec& part = s.phase[0];
+  part.present = true;
+  const bool ext = b.neg || b.abs || c.abs;
+  part.variant = static_cast<uint32_t>(ext ? MainVariant::kFmadExt : MainVariant::kFmad);
+  part.add(usc_value(MainField::kS0negFma, a.neg ? 1u : 0u));
+  part.add(usc_value(MainField::kS0absFma, a.abs ? 1u : 0u));
+  part.add(usc_value(MainField::kS2negFma, c.neg ? 1u : 0u));
+  part.add(usc_value(MainField::kSatFma, 0u));
+  if (ext) {
+    part.add(usc_value(MainField::kLpFma, 0u));
+    part.add(usc_value(MainField::kS1absFma, b.abs ? 1u : 0u));
+    part.add(usc_value(MainField::kS1negFma, b.neg ? 1u : 0u));
+    part.add(usc_value(MainField::kS2flrFma, 0u));
+    part.add(usc_value(MainField::kS2absFma, c.abs ? 1u : 0u));
+  }
+  s.src[0] = a;
+  s.src[1] = b;
+  s.src[2] = c;
+  s.is4 = Is4Sel::kFt0;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::floor(const Opnd& d, const Opnd& a) {
+  // The floor modifier applies before absolute value and negation, so the operand is made plain first; floor(x) + -0 keeps -0.
+  const Opnd x = plain(a);
+  Spec s;
+  PartSpec& part = s.phase[0];
+  part.present = true;
+  part.variant = static_cast<uint32_t>(MainVariant::kFadd);
+  part.add(usc_value(MainField::kS0flrFam, 1u));
+  s.src[0] = x;
+  s.src[1] = constant(kF32NegZero);
+  s.is4 = Is4Sel::kFt0;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::ceil(const Opnd& d, const Opnd& a) {
+  // p0: floor(x) + 1, p1: floor(x) + -0; the test x == floor(x) (IS1 = FTE = IS0 = S0, IS2 = FT1) keeps FT1, else IS4 = FT0.
+  const Opnd x = unshared(plain(a));
+  Spec s;
+  PartSpec& p0 = s.phase[0];
+  p0.present = true;
+  p0.variant = static_cast<uint32_t>(MainVariant::kFadd);
+  p0.add(usc_value(MainField::kS0flrFam, 1u));
+  PartSpec& p1 = s.phase[1];
+  p1.present = true;
+  p1.variant = static_cast<uint32_t>(MainVariant::kFadd);
+  p1.add(usc_value(MainField::kS0flrFam, 1u));
+  set_test(&s.phase[3], TstOp::kE, TstType::kF32, true);
+  set_movc(&s.phase[4], Movw01::kFt1);
+  s.src[0] = x;
+  s.src[1] = constant(kF32One);
+  s.src[3] = x;
+  s.src[4] = constant(kF32NegZero);
+  s.mux = true;
+  s.is0 = Is0Sel::kS0;
+  s.is1 = Is1Sel::kFte;
+  s.is2 = Is2Sel::kFt1;
+  s.is4 = Is4Sel::kFt0;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::complex(const Opnd& d, SnglOp op, const Opnd& a) {
+  Spec s;
+  PartSpec& part = s.phase[0];
+  part.present = true;
+  if (has_modifiers(a)) {
+    part.variant = static_cast<uint32_t>(MainVariant::kSnglExt);
+    part.add(usc_value(MainField::kSnglOp, op));
+    part.add(usc_value(MainField::kS0negSngl, a.neg ? 1u : 0u));
+    part.add(usc_value(MainField::kS0absSngl, a.abs ? 1u : 0u));
+  } else {
+    part.variant = static_cast<uint32_t>(MainVariant::kSngl);
+    part.add(usc_value(MainField::kSnglOp, op));
+  }
+  s.src[0] = a;
+  s.src[0].neg = s.src[0].abs = false;
+  s.w0 = d;   // the complex operations write W0 themselves
+  return emit(s);
+}
+
+bool Translator::minmax(const Opnd& d, Opnd a, Opnd b, TstType type, bool max) {
+  if (type != TstType::kF32) {
+    a = plain_int(a);
+    b = plain_int(b);
+  }
+  Spec s;
+  set_bypass(&s.phase[0], a);
+  set_bypass(&s.phase[1], b);
+  set_test(&s.phase[3], max ? TstOp::kG : TstOp::kL, type, true);
+  set_movc(&s.phase[4], Movw01::kFt0);
+  s.src[0] = a;
+  s.src[3] = b;
+  s.src[0].neg = s.src[0].abs = s.src[3].neg = s.src[3].abs = false;
+  s.is1 = Is1Sel::kFt0;
+  s.is2 = Is2Sel::kFt1;
+  s.is4 = Is4Sel::kFt1;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::select(const Opnd& d, Opnd cond, TstOp op, TstType type, Opnd when_true, Opnd when_false) {
+  cond = unshared(type == TstType::kF32 ? plain(cond) : plain_int(cond));
+  if (type != TstType::kF32) {
+    when_true = plain_int(when_true);
+    when_false = plain_int(when_false);
+  }
+  Spec s;
+  set_bypass(&s.phase[0], when_true);
+  set_bypass(&s.phase[1], when_false);
+  set_test(&s.phase[3], op, type, true);
+  set_movc(&s.phase[4], Movw01::kFt0);
+  s.src[0] = when_true;
+  s.src[1] = cond;
+  s.src[3] = when_false;
+  s.src[0].neg = s.src[0].abs = s.src[3].neg = s.src[3].abs = false;
+  s.mux = true;
+  s.is0 = Is0Sel::kS1;
+  s.is1 = Is1Sel::kFte;
+  s.is4 = Is4Sel::kFt1;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::compare(const Opnd& d, Opnd a, Opnd b, TstOp op, TstType type, uint16_t true_constant) {
+  if (type != TstType::kF32) {
+    a = plain_int(a);
+    b = plain_int(b);
+  }
+  Spec s;
+  set_bypass(&s.phase[0], a);
+  set_bypass(&s.phase[1], b);
+  set_test(&s.phase[3], op, type, false);
+  PartSpec& pck = s.phase[2];
+  pck.present = true;
+  pck.variant = static_cast<uint32_t>(MainVariant::kPck);
+  pck.add(usc_value(MainField::kProg, 0u));
+  pck.add(usc_value(MainField::kRtz, 0u));
+  pck.add(usc_value(MainField::kScale, 0u));
+  pck.add(usc_value(MainField::kPckFormat, PckFormat::kZero));
+  set_movc(&s.phase[4], Movw01::kFte);
+  s.src[0] = a;
+  s.src[1] = make_reg(Regbank::kSpecial, true_constant);
+  s.src[3] = b;
+  s.src[0].neg = s.src[0].abs = s.src[3].neg = s.src[3].abs = false;
+  s.mux = true;
+  s.is0 = Is0Sel::kS1;
+  s.is1 = Is1Sel::kFt0;
+  s.is2 = Is2Sel::kFt1;
+  s.is4 = Is4Sel::kFt2;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::imadd(const Opnd& d, Opnd a, Opnd b, Opnd c, bool is_signed) {
+  if (is_shared(b)) {
+    if (!is_shared(a)) {
+      const Opnd t = a;
+      a = b;
+      b = t;
+    } else {
+      // Copy the raw bits out of the shared bank (a bypass without modifiers); the integer modifiers of b stay with the operand.
+      Opnd raw = b;
+      raw.neg = raw.abs = false;
+      Opnd t = scratch();
+      if (!mov(t, raw)) return false;
+      t.neg = b.neg;
+      t.abs = b.abs;
+      b = t;
+    }
+  }
+  Spec s;
+  PartSpec& part = s.phase[0];
+  part.present = true;
+  const bool ext = has_modifiers(a) || has_modifiers(b) || c.abs;
+  part.variant = static_cast<uint32_t>(ext ? MainVariant::kInt3264Ext : MainVariant::kInt3264);
+  part.add(usc_value(MainField::kSI3264, is_signed ? 1u : 0u));
+  part.add(usc_value(MainField::kS2negI3264, c.neg ? 1u : 0u));
+  part.add(usc_value(MainField::kInt3264Op, Int3264Op::kMadd32));
+  if (ext) {
+    part.add(usc_value(MainField::kCinI3264, 0u));
+    part.add(usc_value(MainField::kS1negI3264, b.neg ? 1u : 0u));
+    part.add(usc_value(MainField::kS0negI3264, a.neg ? 1u : 0u));
+    part.add(usc_value(MainField::kS0absI3264, a.abs ? 1u : 0u));
+    part.add(usc_value(MainField::kS1absI3264, b.abs ? 1u : 0u));
+    part.add(usc_value(MainField::kS2absI3264, c.abs ? 1u : 0u));
+  }
+  s.src[0] = a;
+  s.src[1] = b;
+  s.src[2] = c;
+  for (uint32_t k = 0; k < 3; ++k) s.src[k].neg = s.src[k].abs = false;
+  s.is4 = Is4Sel::kFt0;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::umul_hi(const Opnd& d, Opnd a, Opnd b) {
+  // UMADD64: S0 x S1 + (IS0 << 32 | S2), the low word to FT0 and the high word to FTE; both addend halves are 0 here (S2 and IS0 = S2 read
+  // SC 0) and W0 takes FTE through IS4. S1 cannot read the shared bank.
+  a = plain_int(a);
+  b = plain_int(b);
+  if (is_shared(b)) {
+    if (!is_shared(a)) {
+      const Opnd t = a;
+      a = b;
+      b = t;
+    } else {
+      b = unshared(b);
+    }
+  }
+  Spec s;
+  PartSpec& part = s.phase[0];
+  part.present = true;
+  part.variant = static_cast<uint32_t>(MainVariant::kInt3264);
+  part.add(usc_value(MainField::kSI3264, 0u));
+  part.add(usc_value(MainField::kS2negI3264, 0u));
+  part.add(usc_value(MainField::kInt3264Op, Int3264Op::kMadd64));
+  s.src[0] = a;
+  s.src[1] = b;
+  s.src[2] = constant(0);
+  s.mux = true;
+  s.is0 = Is0Sel::kS2;
+  s.is4 = Is4Sel::kFte;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::logical(const Opnd& d, Opnd a, Opnd b, LogicalOp op) {
+  // Bitwise group: phase 0 passes S2 = a to FT2, phase 1 FT4 = FT2 op S3 (S3 = b), W0 = FT4.
+  a = plain_int(a);
+  b = plain_int(b);
+  Spec s;
+  s.kind = UscGroupKind::Bitwise;
+  set_bitwise_pass_s2(&s.phase[0]);
+  set_bitwise_logical(&s.phase[1], op);
+  s.src[2] = a;
+  s.src[3] = b;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::shift(const Opnd& d, Opnd a, Opnd amount, Shift2Op op) {
+  // TGSI shifts use the low five bits of the count. The count goes through S4, whose bank field cannot name the shared bank, so it is
+  // first masked into a temporary (n = amount AND 31). Then one bitwise group: FT2 = S2 = a, FT4 = FT2 OR 0 (S3 = SC 0), FT5 = FT4 shifted
+  // by S4 = n, W0 = FT5.
+  a = plain_int(a);
+  const Opnd n = scratch();
+  if (!logical(n, amount, constant(31), LogicalOp::kAnd)) return false;
+  Spec s;
+  s.kind = UscGroupKind::Bitwise;
+  set_bitwise_pass_s2(&s.phase[0]);
+  set_bitwise_logical(&s.phase[1], LogicalOp::kOr);
+  set_bitwise_shift(&s.phase[2], op);
+  s.src[2] = a;
+  s.src[3] = constant(0);
+  s.src[4] = n;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::pack(const Opnd& d, const Opnd& a, PckFormat format) {
+  // PCK of IS3 = FTE = IS0 = S2, rounding toward zero (TGSI F2I / F2U truncate).
+  const Opnd x = plain(a);
+  Spec s;
+  PartSpec& part = s.phase[2];
+  part.present = true;
+  part.variant = static_cast<uint32_t>(MainVariant::kPck);
+  part.add(usc_value(MainField::kProg, 0u));
+  part.add(usc_value(MainField::kRtz, 1u));
+  part.add(usc_value(MainField::kScale, 0u));
+  part.add(usc_value(MainField::kPckFormat, format));
+  s.src[2] = x;
+  s.mux = true;
+  s.is0 = Is0Sel::kS2;
+  s.is3 = Is3Sel::kFte;
+  s.is4 = Is4Sel::kFt2;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::unpack(const Opnd& d, Opnd a, PckFormat format) {
+  a = plain_int(a);
+  Spec s;
+  PartSpec& part = s.phase[0];
+  part.present = true;
+  part.variant = static_cast<uint32_t>(MainVariant::kUpck);
+  part.add(usc_value(MainField::kUpckElem, UpckElem::kE0));
+  part.add(usc_value(MainField::kScaleRtz, 0u));
+  part.add(usc_value(MainField::kPckFormat, format));
+  s.src[0] = a;
+  s.is4 = Is4Sel::kFt0;
+  s.w0 = d;
+  return emit(s);
+}
+
+bool Translator::sin_cos(const Opnd& d, const Opnd& x, bool cosine) {
+  // t = x / 2pi (+ 1/4 for the cosine), reduced to [-1/2, 1/2) with t - floor(t + 1/2); u = 2pi t in [-pi, pi); sin(u) by the polynomial.
+  const Opnd t = scratch();
+  mul(t, x, constant(kF32InvTwoPi));
+  if (cosine) add(t, t, constant(kF32Quarter));
+  const Opnd r = scratch();
+  add(r, t, constant(kF32Half));
+  floor(r, r);
+  add(t, t, negated(r));
+  const Opnd u = scratch();
+  mul(u, t, constant(kF32TwoPi));
+  const Opnd u2 = scratch();
+  mul(u2, u, u);
+  const Opnd poly = scratch();
+  mad(poly, constant(kSinCoefficients[7]), u2, constant(kSinCoefficients[6]));
+  for (uint32_t k = 6; k-- > 0;) mad(poly, poly, u2, constant(kSinCoefficients[k]));
+  return mul(d, u, poly);
+}
+
+bool Translator::round_even(const Opnd& d, const Opnd& x_in) {
+  // r = floor(x + 1/2); x + 1/2 can round up (0.49999997 + 0.5 = 1.0), so r - x > 1/2 also steps back; a tie (r - x == 1/2) on an odd r
+  // steps back to the even neighbour. |x| >= 2^23 is an integer already.
+  const Opnd x = unshared(plain(x_in));
+  const Opnd r = scratch();
+  add(r, x, constant(kF32Half));
+  floor(r, r);
+  const Opnd diff = scratch();
+  add(diff, r, negated(x));
+  const Opnd h = scratch();
+  mul(h, r, constant(kF32Half));
+  const Opnd fl = scratch();
+  floor(fl, h);
+  const Opnd odd = scratch();
+  compare(odd, fl, h, TstOp::kNe, TstType::kF32, kScFloatOne);
+  const Opnd tie = scratch();
+  compare(tie, diff, constant(kF32Half), TstOp::kE, TstType::kF32, kScFloatOne);
+  const Opnd step = scratch();
+  mul(step, tie, odd);
+  const Opnd over = scratch();
+  compare(over, diff, constant(kF32Half), TstOp::kG, TstType::kF32, kScFloatOne);
+  add(step, step, over);
+  add(r, r, negated(step));
+  const Opnd big = scratch();
+  add(big, constant(kF32Neg2Pow23), absolute(x));
+  return select(d, big, TstOp::kGez, TstType::kF32, x, r);
+}
+
+bool Translator::trunc(const Opnd& d, const Opnd& x_in) {
+  const Opnd x = unshared(plain(x_in));
+  const Opnd m = scratch();
+  mov(m, absolute(x));
+  floor(m, m);
+  return select(d, x, TstOp::kGez, TstType::kF32, m, negated(m));
+}
+
+bool Translator::sign(const Opnd& d, const Opnd& x_in) {
+  const Opnd x = plain(x_in);
+  const Opnd pos = scratch();
+  compare(pos, x, constant(0), TstOp::kG, TstType::kF32, kScFloatOne);
+  const Opnd neg = scratch();
+  compare(neg, x, constant(0), TstOp::kL, TstType::kF32, kScFloatOne);
+  return add(d, pos, negated(neg));
+}
+
+bool Translator::uvsw(uint32_t address, const Opnd& value, bool last) {
+  // W0 = IS4 = FTE = IS0 = S0, written to the UVS at an immediate address; the last write also emits the vertex and ends the task.
+  Spec s;
+  PartSpec& be = s.phase[kUscPhaseBackend];
+  be.present = true;
+  be.set = BitSet::kBackend;
+  be.variant = static_cast<uint32_t>(last ? BackendVariant::kUvswWriteEmitEndtaskImm : BackendVariant::kUvswWriteImm);
+  be.add(usc_value(BackendField::kDsel, Dsel::kW0));
+  be.add(usc_value(BackendField::kImmAddrUvsw, address));
+  s.src[0] = value;
+  s.mux = true;
+  s.is0 = Is0Sel::kS0;
+  s.is4 = Is4Sel::kFte;
+  s.end = last;
+  return emit(s);
+}
+
+// IF (float: entered when x != 0.0, so -0.0 does not enter and NaN does) and UIF (entered when the 32 bits are not zero). The running
+// instances test x == 0 into P0; CNDST with the condition !P0 then leaves the count of an entering instance at 0 (Pe 1) and raises every other
+// instance's count by one (Pe 0), including those already outside an enclosing block, which keeps the blocks nested.
+bool Translator::branch_if(const gcn::TgsiSrc& src, bool integer) {
+  if (depth_ >= kMaxNesting) [[unlikely]] return fail(Fail::TooLarge, "IF blocks nested deeper than the backend tracks");
+  Opnd x;
+  if (!fetch(src, 0, &x)) return false;
+  if (integer) x = plain_int(x);   // an integer negate does not change zero, but a float sign flip would
+  Spec s;
+  set_bypass(&s.phase[0], x);
+  set_test(&s.phase[3], TstOp::kZ, integer ? TstType::kU32 : TstType::kF32, false, true);
+  s.src[0] = x;
+  s.src[0].neg = s.src[0].abs = false;
+  s.is1 = Is1Sel::kFt0;
+  s.is4 = Is4Sel::kFt0;   // no destination: the group only writes P0
+  if (!emit(s)) return false;
+  ++depth_;
+  else_seen_ &= ~(uint64_t{1} << (depth_ - 1));
+  return cnd(Cndinst::kSt, Pcnd::kP0False);
+}
+
+// One CND* control group on the mask count (S0 in, W0 out), adjust 1, run by every instance whatever its Pe (cc ignorepe): ELSE is CNDEF with
+// the condition always (count 0 goes to 1, count 1 back to 0, deeper counts stay), ENDIF is CNDEND (count above 1 lowered by one, else 0 and
+// Pe 1).
+bool Translator::cnd(Cndinst instruction, Pcnd condition) {
+  if (mask_register_ == kNone) [[unlikely]] return fail(Fail::Internal, "conditional execution without a mask register");
+  Spec s;
+  s.kind = UscGroupKind::Control;
+  s.ctrlop = Ctrlop::kCnd;
+  s.cc = Cc::kExZx;
+  PartSpec& part = s.phase[0];
+  part.present = true;
+  part.set = BitSet::kCtrl;
+  part.variant = static_cast<uint32_t>(CtrlVariant::kCnd);
+  part.add(usc_value(CtrlField::kAdjust, 1u));
+  part.add(usc_value(CtrlField::kPcnd, condition));
+  part.add(usc_value(CtrlField::kCndinst, instruction));
+  s.src[0] = make_reg(Regbank::kTemp, mask_register_);
+  s.w0 = s.src[0];
+  return emit(s);
+}
+
+// ---- program structure --------------------------------------------------------------------------------------------------------------------
+
+bool Translator::layout() {
+  for (uint32_t& s : slot_) s = kNone;
+  if (p_.fragment) {
+    for (uint32_t i = 0; i < p_.inputs; ++i) {
+      const gcn::TgsiSemantic sem = p_.input_semantic[i];
+      if (sem == gcn::TgsiSemantic::Position || sem == gcn::TgsiSemantic::Face) continue;   // refused when read (fetch)
+      slot_[i] = slots_++;
+      perspective_ |= !p_.input_flat[i];
+    }
+    for (uint32_t i = 0; i < p_.outputs; ++i) {
+      const gcn::TgsiSemantic sem = p_.output_semantic[i];
+      if (sem == gcn::TgsiSemantic::Position) {
+        if (depth_output_ != kNone) [[unlikely]] return fail(Fail::Parse, "two fragment depth outputs");
+        depth_output_ = i;
+        continue;
+      }
+      if (sem != gcn::TgsiSemantic::Color) [[unlikely]]
+        return fail(Fail::Unsupported, "a fragment output other than a colour or the depth (POSITION)");
+    }
+  } else {
+    for (uint32_t i = 0; i < p_.outputs; ++i) {
+      const gcn::TgsiSemantic sem = p_.output_semantic[i];
+      if (sem == gcn::TgsiSemantic::Position) continue;
+      if (sem == gcn::TgsiSemantic::PointSize) {
+        point_size_output_ = i;
+        continue;
+      }
+      slot_[i] = slots_++;
+    }
+    const uint32_t uvs = 4 + 4 * slots_ + (point_size_output_ != kNone ? 1 : 0);
+    if (uvs > kUscVertexOutputs) [[unlikely]] return fail(Fail::TooLarge, "more vertex outputs than the UVS holds");
+  }
+  out_base_ = 4 * p_.temps;
+  in_base_ = out_base_ + 4 * p_.outputs;
+  scratch_base_ = in_base_ + (p_.fragment ? 4 * p_.inputs : 0);
+  temporaries_ = scratch_base_ + kUscScratchRegisters;
+  for (const gcn::TgsiInst& inst : p_.instructions) {
+    if (inst.op == TgsiOp::If || inst.op == TgsiOp::Uif) {
+      mask_register_ = temporaries_++;   // the execution-mask count, after the scratch registers
+      break;
+    }
+  }
+  if (temporaries_ > kUscTemporaryRegisters) [[unlikely]] return fail(Fail::TooLarge, "more temporaries than a USC instance has");
+  imm_base_ = 4 * p_.consts;
+  literal_base_ = imm_base_ + 4 * static_cast<uint32_t>(p_.immediates.count());
+  if (literal_base_ > kUscSharedRegisters) [[unlikely]] return fail(Fail::TooLarge, "more constants than the shared registers hold");
+  return true;
+}
+
+bool Translator::prologue() {
+  // Every instance starts in the program's outermost level: mask count 0 (Pe is 1 when an instance starts).
+  if (mask_register_ != kNone && !mov(make_reg(Regbank::kTemp, mask_register_), constant(0))) return false;
+  if (!p_.fragment) return true;
+  bool any = false;
+  for (uint32_t i = 0; i < p_.inputs; ++i) {
+    if (slot_[i] == kNone) continue;
+    // Four components from coefficient sets 1 + 4 slot .. + 3 into the input's temporaries; perspective-correct with the W set 0.
+    const bool persp = !p_.input_flat[i];
+    Spec s;
+    PartSpec& be = s.phase[kUscPhaseBackend];
+    be.present = true;
+    be.set = BitSet::kBackend;
+    be.variant = static_cast<uint32_t>(BackendVariant::kFitr);
+    be.add(usc_value(BackendField::kPFitr, persp ? 1u : 0u));
+    be.add(usc_value(BackendField::kDrc, 0u));
+    be.add(usc_value(BackendField::kIterMode, IterMode::kPixel));
+    be.add(usc_value(BackendField::kSatFitr, 0u));
+    be.add(usc_value(BackendField::kCountFitr, 4u));
+    s.src[0] = make_reg(Regbank::kCoeff, 4u * (1u + 4u * slot_[i]));
+    if (persp) s.src[2] = make_reg(Regbank::kCoeff, 0);
+    s.src[3] = make_reg(Regbank::kTemp, in_base_ + 4u * i);
+    if (!emit(s)) return false;
+    any = true;
+  }
+  if (!any) return true;
+  Spec wdf;
+  wdf.kind = UscGroupKind::Control;
+  wdf.ctrlop = Ctrlop::kWdf;
+  wdf.miscctl = 0;   // data-return counter 0
+  wdf.phase[0].present = true;
+  wdf.phase[0].set = BitSet::kCtrl;
+  wdf.phase[0].variant = static_cast<uint32_t>(CtrlVariant::kWdf);
+  return emit(wdf);
+}
+
+bool Translator::epilogue() {
+  const bool standalone = options_.standalone;
+  if (!p_.fragment) {
+    // Every component of every output, in UVS order; the last one ends the task.
+    struct Write { uint32_t address; uint32_t reg; };
+    Write writes[kUscVertexOutputs];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < p_.outputs; ++i) {
+      const gcn::TgsiSemantic sem = p_.output_semantic[i];
+      if (sem == gcn::TgsiSemantic::PointSize) continue;
+      const uint32_t base = sem == gcn::TgsiSemantic::Position ? 0u : 4u + 4u * slot_[i];
+      for (uint32_t c = 0; c < 4; ++c) writes[n++] = Write{base + c, out_base_ + 4u * i + c};
+    }
+    if (point_size_output_ != kNone) writes[n++] = Write{4u + 4u * slots_, out_base_ + 4u * point_size_output_};
+    // Ascending UVS addresses.
+    for (uint32_t i = 1; i < n; ++i) {
+      for (uint32_t j = i; j > 0 && writes[j - 1].address > writes[j].address; --j) {
+        const Write t = writes[j];
+        writes[j] = writes[j - 1];
+        writes[j - 1] = t;
+      }
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+      if (!uvsw(writes[i].address, make_reg(Regbank::kTemp, writes[i].reg), standalone && i + 1 == n)) return false;
+    }
+    if (n == 0 && standalone) {
+      Spec s;
+      PartSpec& be = s.phase[kUscPhaseBackend];
+      be.present = true;
+      be.set = BitSet::kBackend;
+      be.variant = static_cast<uint32_t>(BackendVariant::kUvswEmitEndtask);
+      s.end = true;
+      return emit(s);
+    }
+    out_.metadata.target[usc_target::kVertexOutputs] = 4 + 4 * slots_ + (point_size_output_ != kNone ? 1 : 0);
+    return true;
+  }
+  // Fragment: COLOR[k] to target k (COLOR0 to every target with FS_COLOR0_WRITES_ALL_CBUFS), four F32 pixel outputs per target.
+  uint32_t pixouts = 0;
+  struct Move { uint32_t pixout; uint32_t reg; };
+  Move moves[kPixelOutputRegisters];
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < p_.outputs; ++i) {
+    if (i == depth_output_) continue;
+    const uint32_t k = p_.output_semantic_index[i];
+    const bool all = p_.color0_writes_all_cbufs && k == 0;
+    for (uint32_t t = 0; t < options_.color_targets; ++t) {
+      if (!(all || t == k)) continue;
+      if (4 * t + 4 > kPixelOutputRegisters) [[unlikely]] return fail(Fail::TooLarge, "more colour targets than eight pixel output registers hold");
+      for (uint32_t c = 0; c < 4; ++c) moves[n++] = Move{4 * t + c, out_base_ + 4u * i + c};
+      out_.metadata.color_outputs |= 1u << t;
+      if (4 * t + 4 > pixouts) pixouts = 4 * t + 4;
+    }
+  }
+  // The depth (OUT[POSITION].z) first: DEPTHF feeds W0 = IS4 = FTE = IS0 = S0 back to the ISP (UscSemantics section 10); it ends the
+  // program when no colour follows.
+  if (depth_output_ != kNone) {
+    Spec s;
+    PartSpec& be = s.phase[kUscPhaseBackend];
+    be.present = true;
+    be.set = BitSet::kBackend;
+    be.variant = static_cast<uint32_t>(BackendVariant::kVistestDepthf);
+    s.src[0] = make_reg(Regbank::kTemp, out_base_ + 4u * depth_output_ + 2u);
+    s.mux = true;
+    s.is0 = Is0Sel::kS0;
+    s.is4 = Is4Sel::kFte;
+    s.end = standalone && n == 0;
+    if (!emit(s)) return false;
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    Spec s;
+    set_bypass(&s.phase[0], Opnd{});
+    s.src[0] = make_reg(Regbank::kTemp, moves[i].reg);
+    s.is4 = Is4Sel::kFt0;
+    s.w0 = make_reg(Regbank::kSpecial, pixout_register(moves[i].pixout));
+    s.end = standalone && i + 1 == n;
+    if (!emit(s)) return false;
+  }
+  out_.metadata.target[usc_target::kPixelOutputs] = pixouts;
+  if (n == 0 && depth_output_ == kNone && standalone) {
+    Spec s;
+    s.kind = UscGroupKind::Control;
+    s.ctrlop = Ctrlop::kNop;
+    s.miscctl = 1;   // end
+    s.phase[0].present = true;
+    s.phase[0].set = BitSet::kCtrl;
+    s.phase[0].variant = static_cast<uint32_t>(CtrlVariant::kNop);
+    return emit(s);
+  }
+  return true;
+}
+
+// Whether `inst` reads the register its destination writes (then all components are computed before any is written).
+bool reads_destination(const gcn::TgsiInst& inst) {
+  for (uint32_t k = 0; k < inst.src_count && k < 3; ++k) {
+    if (inst.src[k].file == inst.dst.file && inst.src[k].index == inst.dst.index) return true;
+  }
+  return false;
+}
+
+bool is_scalar_op(TgsiOp op) {
+  switch (op) {
+    case TgsiOp::Rcp: case TgsiOp::Rsq: case TgsiOp::Sqrt: case TgsiOp::Ex2: case TgsiOp::Lg2: case TgsiOp::Pow:
+    case TgsiOp::Sin: case TgsiOp::Cos: case TgsiOp::Dp2: case TgsiOp::Dp3: case TgsiOp::Dp4:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool Translator::translate(const gcn::TgsiInst& inst) {
+  line_ = inst.line;
+  scratch_used_ = 0;
+  switch (inst.op) {
+    case TgsiOp::End:
+      if (depth_ != 0) [[unlikely]] return fail(Fail::Parse, "END inside an IF block");
+      return true;
+    case TgsiOp::Tex: case TgsiOp::Txb: case TgsiOp::Txl:
+      return fail(Fail::Unsupported, "texture sampling is not translated yet");
+    case TgsiOp::Kill: case TgsiOp::KillIf:
+      return fail(Fail::Unsupported, "KILL is not translated yet");
+    case TgsiOp::If: case TgsiOp::Uif:
+      return branch_if(inst.src[0], inst.op == TgsiOp::Uif);
+    case TgsiOp::Else: {
+      if (depth_ == 0) [[unlikely]] return fail(Fail::Parse, "ELSE outside an IF block");
+      const uint64_t bit = uint64_t{1} << (depth_ - 1);
+      if (else_seen_ & bit) [[unlikely]] return fail(Fail::Parse, "a second ELSE in one IF block");
+      else_seen_ |= bit;
+      return cnd(Cndinst::kEf, Pcnd::kAlways);
+    }
+    case TgsiOp::EndIf:
+      if (depth_ == 0) [[unlikely]] return fail(Fail::Parse, "ENDIF without IF");
+      --depth_;
+      return cnd(Cndinst::kEnd, Pcnd::kAlways);
+    default:
+      break;
+  }
+  const uint32_t mask = inst.dst.mask & 0xF;
+  if (mask == 0) return true;
+
+  // Scalar operations: one value from the x components, written to every component of the mask.
+  if (is_scalar_op(inst.op)) {
+    Opnd a, b;
+    if (!fetch(inst.src[0], 0, &a)) return false;
+    if (inst.src_count > 1 && !fetch(inst.src[1], 0, &b)) return false;
+    const Opnd v = scratch();
+    switch (inst.op) {
+      case TgsiOp::Rcp: complex(v, SnglOp::kRcp, a); break;
+      case TgsiOp::Rsq: complex(v, SnglOp::kRsq, a); break;
+      case TgsiOp::Sqrt: complex(v, SnglOp::kRsq, a); complex(v, SnglOp::kRcp, v); break;
+      case TgsiOp::Ex2: complex(v, SnglOp::kExp, a); break;
+      case TgsiOp::Lg2: complex(v, SnglOp::kLog, a); break;
+      case TgsiOp::Pow: complex(v, SnglOp::kLog, a); mul(v, v, b); complex(v, SnglOp::kExp, v); break;
+      case TgsiOp::Sin: sin_cos(v, a, false); break;
+      case TgsiOp::Cos: sin_cos(v, a, true); break;
+      case TgsiOp::Dp2: case TgsiOp::Dp3: case TgsiOp::Dp4: {
+        const uint32_t n = inst.op == TgsiOp::Dp2 ? 2 : inst.op == TgsiOp::Dp3 ? 3 : 4;
+        for (uint32_t c = 0; c < n; ++c) {
+          if (!fetch(inst.src[0], c, &a) || !fetch(inst.src[1], c, &b)) return false;
+          if (c == 0) mul(v, a, b); else mad(v, a, b, v);
+        }
+        break;
+      }
+      default: break;
+    }
+    for (uint32_t c = 0; c < 4; ++c) {
+      if (!(mask & (1u << c))) continue;
+      Opnd d;
+      if (!target(inst.dst, c, &d)) return false;
+      if (inst.dst.saturate) add(d, v, constant(kF32NegZero), true);
+      else mov(d, v);
+    }
+    return fail_ == Fail::None;
+  }
+
+  // Component-wise operations.
+  const bool staged = reads_destination(inst);
+  Opnd results[4];
+  for (uint32_t c = 0; c < 4; ++c) {
+    if (!(mask & (1u << c))) continue;
+    Opnd d;
+    if (!target(inst.dst, c, &d)) return false;
+    results[c] = staged ? scratch() : d;
+  }
+  // Each component's expansion reuses the scratch registers after the staged results.
+  const uint32_t scratch_mark = scratch_used_;
+  for (uint32_t c = 0; c < 4; ++c) {
+    if (!(mask & (1u << c))) continue;
+    scratch_used_ = scratch_mark;
+    Opnd a, b, cc;
+    if (inst.src_count > 0 && !fetch(inst.src[0], c, &a)) return false;
+    if (inst.src_count > 1 && !fetch(inst.src[1], c, &b)) return false;
+    if (inst.src_count > 2 && !fetch(inst.src[2], c, &cc)) return false;
+    const Opnd& d = results[c];
+    switch (inst.op) {
+      case TgsiOp::Mov: mov(d, a); break;
+      case TgsiOp::Add: add(d, a, b); break;
+      case TgsiOp::Sub: add(d, a, negated(b)); break;
+      case TgsiOp::Mul: mul(d, a, b); break;
+      case TgsiOp::Mad: mad(d, a, b, cc); break;
+      case TgsiOp::Div: { const Opnd r = scratch(); complex(r, SnglOp::kRcp, b); mul(d, a, r); break; }
+      case TgsiOp::Lrp: { const Opnd t = scratch(); add(t, b, negated(cc)); mad(d, a, t, cc); break; }
+      case TgsiOp::Max: minmax(d, a, b, TstType::kF32, true); break;
+      case TgsiOp::Min: minmax(d, a, b, TstType::kF32, false); break;
+      case TgsiOp::Abs: mov(d, absolute(a)); break;
+      case TgsiOp::Neg: mov(d, negated(a)); break;
+      case TgsiOp::Frc: {
+        const Opnd x = unshared(plain(a));
+        Spec s;
+        PartSpec& part = s.phase[0];
+        part.present = true;
+        part.variant = static_cast<uint32_t>(MainVariant::kFadd);
+        part.add(usc_value(MainField::kS0negFam, 1u));
+        part.add(usc_value(MainField::kS0flrFam, 1u));
+        s.src[0] = x;
+        s.src[1] = x;
+        s.is4 = Is4Sel::kFt0;
+        s.w0 = d;
+        emit(s);   // -floor(x) + x
+        break;
+      }
+      case TgsiOp::Flr: floor(d, a); break;
+      case TgsiOp::Ceil: ceil(d, a); break;
+      case TgsiOp::Trunc: trunc(d, a); break;
+      case TgsiOp::Round: round_even(d, a); break;
+      case TgsiOp::Ssg: sign(d, a); break;
+      case TgsiOp::Xpd: {
+        if (c == 3) { mov(d, constant(kF32One)); break; }
+        static constexpr uint8_t kI[3] = {1, 2, 0}, kJ[3] = {2, 0, 1};
+        Opnd ai, bj, aj, bi;
+        if (!fetch(inst.src[0], kI[c], &ai) || !fetch(inst.src[1], kJ[c], &bj) || !fetch(inst.src[0], kJ[c], &aj) || !fetch(inst.src[1], kI[c], &bi))
+          return false;
+        const Opnd t = scratch();
+        mul(t, aj, bi);
+        mad(d, ai, bj, negated(t));
+        break;
+      }
+      case TgsiOp::Cmp: select(d, a, TstOp::kGez, TstType::kF32, cc, b); break;
+      case TgsiOp::Seq: compare(d, a, b, TstOp::kE, TstType::kF32, kScFloatOne); break;
+      case TgsiOp::Sne: compare(d, a, b, TstOp::kNe, TstType::kF32, kScFloatOne); break;
+      case TgsiOp::Sge: compare(d, a, b, TstOp::kGe, TstType::kF32, kScFloatOne); break;
+      case TgsiOp::Slt: compare(d, a, b, TstOp::kL, TstType::kF32, kScFloatOne); break;
+      case TgsiOp::Sgt: compare(d, a, b, TstOp::kG, TstType::kF32, kScFloatOne); break;
+      case TgsiOp::Sle: compare(d, a, b, TstOp::kLe, TstType::kF32, kScFloatOne); break;
+      case TgsiOp::Fseq: compare(d, a, b, TstOp::kE, TstType::kF32, kScAllOnes); break;
+      case TgsiOp::Fsne: compare(d, a, b, TstOp::kNe, TstType::kF32, kScAllOnes); break;
+      case TgsiOp::Fslt: compare(d, a, b, TstOp::kL, TstType::kF32, kScAllOnes); break;
+      case TgsiOp::Fsge: compare(d, a, b, TstOp::kGe, TstType::kF32, kScAllOnes); break;
+      case TgsiOp::Useq: compare(d, a, b, TstOp::kE, TstType::kU32, kScAllOnes); break;
+      case TgsiOp::Usne: compare(d, a, b, TstOp::kNe, TstType::kU32, kScAllOnes); break;
+      case TgsiOp::Uslt: compare(d, a, b, TstOp::kL, TstType::kU32, kScAllOnes); break;
+      case TgsiOp::Usge: compare(d, a, b, TstOp::kGe, TstType::kU32, kScAllOnes); break;
+      case TgsiOp::Islt: compare(d, a, b, TstOp::kL, TstType::kS32, kScAllOnes); break;
+      case TgsiOp::Isge: compare(d, a, b, TstOp::kGe, TstType::kS32, kScAllOnes); break;
+      case TgsiOp::Uadd: imadd(d, a, constant(1), b, false); break;
+      case TgsiOp::Umul: imadd(d, a, b, constant(0), false); break;
+      case TgsiOp::Umad: imadd(d, a, b, cc, false); break;
+      case TgsiOp::UmulHi: umul_hi(d, a, b); break;
+      case TgsiOp::And: logical(d, a, b, LogicalOp::kAnd); break;
+      case TgsiOp::Or: logical(d, a, b, LogicalOp::kOr); break;
+      case TgsiOp::Xor: logical(d, a, b, LogicalOp::kXor); break;
+      case TgsiOp::Not: logical(d, a, constant(kAllOnes), LogicalOp::kXor); break;
+      case TgsiOp::Shl: shift(d, a, b, Shift2Op::kLsl); break;
+      case TgsiOp::Ushr: shift(d, a, b, Shift2Op::kShr); break;
+      case TgsiOp::Ishr: shift(d, a, b, Shift2Op::kAsrTwb); break;
+      case TgsiOp::Ineg: imadd(d, negated(a), constant(1), constant(0), true); break;
+      case TgsiOp::Imax: minmax(d, a, b, TstType::kS32, true); break;
+      case TgsiOp::Imin: minmax(d, a, b, TstType::kS32, false); break;
+      case TgsiOp::Umax: minmax(d, a, b, TstType::kU32, true); break;
+      case TgsiOp::Umin: minmax(d, a, b, TstType::kU32, false); break;
+      case TgsiOp::F2i: pack(d, a, PckFormat::kS32); break;
+      case TgsiOp::F2u: pack(d, a, PckFormat::kU32); break;
+      case TgsiOp::I2f: unpack(d, a, PckFormat::kS32); break;
+      case TgsiOp::U2f: unpack(d, a, PckFormat::kU32); break;
+      case TgsiOp::Ucmp: select(d, a, TstOp::kZ, TstType::kU32, cc, b); break;
+      default:
+        return fail(Fail::Unsupported, "an opcode this backend does not translate");
+    }
+    if (fail_ != Fail::None) return false;
+  }
+  for (uint32_t c = 0; c < 4; ++c) {
+    if (!(mask & (1u << c))) continue;
+    Opnd d;
+    if (!target(inst.dst, c, &d)) return false;
+    if (inst.dst.saturate) add(d, results[c], constant(kF32NegZero), true);
+    else if (staged) mov(d, results[c]);
+  }
+  return fail_ == Fail::None;
+}
+
+bool Translator::finish() {
+  if (groups_.count() == 0) [[unlikely]] return fail(Fail::Internal, "no instruction groups");
+  const uint64_t capacity = groups_.count() * kUscMaxGroupBytes + kUscIcacheAlign * 2;
+  List<uint8_t> bytes(allocator_);
+  if (!bytes.resize(capacity)) [[unlikely]] return fail(Fail::OutOfMemory, "out of memory");
+  UscAssembly assembly;
+  if (usc_assemble(groups_.view(), bytes.view(), &assembly) != UscStatus::Ok) [[unlikely]]
+    return fail(Fail::Internal, "the instruction groups could not be assembled");
+  if (options_.max_code_bytes != 0 && assembly.bytes > options_.max_code_bytes) [[unlikely]]
+    return fail(Fail::TooLarge, "the code is larger than ShaderOptions::max_code_bytes");
+  out_.code.clear();
+  if (!out_.code.append(ConstByteView(bytes.view().first(assembly.bytes)))) [[unlikely]] return fail(Fail::OutOfMemory, "out of memory");
+
+  gpu::ShaderMetadata& m = out_.metadata;
+  m.stage = p_.fragment ? gpu::ShaderBackendStage::Fragment : gpu::ShaderBackendStage::Vertex;
+  m.code_bytes = assembly.bytes;
+  m.code_alignment = kUscIcacheAlign;
+  m.input_count = p_.inputs;
+  for (uint32_t i = 0; i < p_.inputs && i < gpu::ShaderMetadata::kMaxInputs; ++i) {
+    gpu::ShaderLink& l = m.inputs[i];
+    l.semantic = p_.input_semantic[i];
+    l.semantic_index = p_.input_semantic_index[i];
+    l.flat = p_.input_flat[i];
+    l.location = p_.fragment ? (slot_[i] == kNone ? gpu::ShaderLink::kNoLocation : static_cast<uint16_t>(slot_[i])) : static_cast<uint16_t>(i);
+  }
+  m.output_count = p_.outputs;
+  for (uint32_t i = 0; i < p_.outputs && i < gpu::ShaderMetadata::kMaxOutputs; ++i) {
+    gpu::ShaderLink& l = m.outputs[i];
+    l.semantic = p_.output_semantic[i];
+    l.semantic_index = p_.output_semantic_index[i];
+    l.location = p_.fragment ? (i == depth_output_ ? gpu::ShaderLink::kNoLocation : static_cast<uint16_t>(p_.output_semantic_index[i]))
+                             : (slot_[i] == kNone ? gpu::ShaderLink::kNoLocation : static_cast<uint16_t>(slot_[i]));
+  }
+  m.attributes_used = p_.fragment ? 0 : attributes_;
+  m.samplers_used = 0;
+  m.constant_rows = constant_rows_;
+  m.discards = false;
+  m.writes_depth = depth_output_ != kNone;
+
+  // The shared registers in order: CONST rows, IMM rows, literals.
+  out_.uniforms.clear();
+  for (uint32_t r = 0; r < p_.consts; ++r) {
+    for (uint32_t c = 0; c < 4; ++c) {
+      gpu::ShaderUniform u;
+      u.kind = gpu::ShaderUniform::Kind::Constant;
+      u.index = static_cast<uint16_t>(r);
+      u.component = static_cast<uint8_t>(c);
+      if (!out_.uniforms.push_back(u)) [[unlikely]] return fail(Fail::OutOfMemory, "out of memory");
+    }
+  }
+  for (const gcn::TgsiImmediate& imm : p_.immediates) {
+    static_assert(sizeof(gcn::TgsiImmediate) == 16, "four 32-bit values");
+    // TgsiParse keeps immediates as `float` (the integers' bits for UINT32 / INT32); the kernel has no floating point, so the bits are read as
+    // bytes within the object (trivially copyable, no padding, little-endian targets).
+    const ConstByteView raw(reinterpret_cast<const uint8_t*>(&imm), sizeof(imm));
+    for (uint32_t c = 0; c < 4; ++c) {
+      const ConstByteView v = raw.subview(c * 4, 4);
+      gpu::ShaderUniform u;
+      u.kind = gpu::ShaderUniform::Kind::Literal;
+      u.bits = static_cast<uint32_t>(v[0]) | static_cast<uint32_t>(v[1]) << 8 | static_cast<uint32_t>(v[2]) << 16 | static_cast<uint32_t>(v[3]) << 24;
+      if (!out_.uniforms.push_back(u)) [[unlikely]] return fail(Fail::OutOfMemory, "out of memory");
+    }
+  }
+  for (uint32_t i = 0; i < literal_count_; ++i) {
+    gpu::ShaderUniform u;
+    u.kind = gpu::ShaderUniform::Kind::Literal;
+    u.bits = literals_[i];
+    if (!out_.uniforms.push_back(u)) [[unlikely]] return fail(Fail::OutOfMemory, "out of memory");
+  }
+  m.uniform_count = static_cast<uint32_t>(out_.uniforms.count());
+  if (m.uniform_count > gpu::ShaderMetadata::kMaxUniforms) [[unlikely]] return fail(Fail::TooLarge, "more uniforms than ShaderMetadata counts");
+
+  m.target[usc_target::kTemporaries] = temporaries_;
+  m.target[usc_target::kSharedRegisters] = m.uniform_count;
+  m.target[usc_target::kVertexInputs] = p_.fragment ? 0 : 4 * p_.inputs;
+  m.target[usc_target::kPointSizeOffset] = (!p_.fragment && point_size_output_ != kNone) ? 4 + 4 * slots_ : kNone;
+  m.target[usc_target::kVaryingSlots] = slots_;
+  m.target[usc_target::kCoefficients] = p_.fragment && slots_ != 0 ? 4 * (1 + 4 * slots_) : 0;
+  m.target[usc_target::kCoefficientW] = p_.fragment && perspective_ ? 0 : kNone;
+  m.target[usc_target::kPixelOutputFormat] = 0;
+  m.target[usc_target::kGroups] = assembly.groups;
+  m.target[usc_target::kDepthFeedback] = depth_output_ != kNone ? 1u : 0u;
+  return true;
+}
+
+gpu::ShaderError Translator::run() {
+  if (layout() && prologue()) {
+    for (const gcn::TgsiInst& inst : p_.instructions) {
+      if (!translate(inst)) break;
+      if (inst.op == TgsiOp::End) break;
+    }
+    if (fail_ == Fail::None && depth_ != 0) [[unlikely]] fail(Fail::Parse, "an IF block without ENDIF");
+    if (fail_ == Fail::None) {
+      line_ = 0;
+      if (epilogue() && !finish()) [[unlikely]] {
+        // fail_ holds the reason
+      }
+    }
+  }
+  switch (fail_) {
+    case Fail::None: return gpu::ShaderError::None;
+    case Fail::Unsupported: return gpu::ShaderError::Unsupported;
+    case Fail::TooLarge: return gpu::ShaderError::TooLarge;
+    case Fail::OutOfMemory: return gpu::ShaderError::OutOfMemory;
+    case Fail::Parse: return gpu::ShaderError::Parse;
+    case Fail::Internal: return gpu::ShaderError::Unsupported;
+  }
+  return gpu::ShaderError::Unsupported;
+}
+
+}  // namespace
+
+gpu::ShaderError PvrRogueShaderBackend::compile(const gpu::ShaderSource& source, const gpu::ShaderOptions& options, gpu::ShaderBinary& out) const {
+  out.message = "";
+  out.line = 0;
+  out.metadata = gpu::ShaderMetadata{};
+  if (!supports(source.stage)) [[unlikely]] {
+    out.message = "the USC backend compiles vertex and fragment programs";
+    return gpu::ShaderError::BadArgument;
+  }
+  gcn::TgsiShader storage(allocator_);
+  gpu::ShaderError error;
+  const gcn::TgsiShader* program = gpu::shader_parsed_source(allocator_, source, storage, out, &error);
+  if (!program) [[unlikely]] return error;
+  Translator translator(allocator_, *program, options, out);
+  return translator.run();
+}
+
+}  // namespace hardware::pvr_rogue

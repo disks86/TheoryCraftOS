@@ -44,6 +44,8 @@ namespace hardware::intel_xe2 {
 enum class WedgeRecovery : uint8_t {
   VendorSpecific,     // 15.6: a firmware flash, then a new probe
   RebindOrBusReset,   // 15.9: an AMC alert; recovery by a rebind or a bus reset
+  ColdReset,          // 14.5.6: an IEH power-management-unit error; only a cold reset recovers
+  None,               // 14.5.6 step 4: the wedge mode "on any hang, no reset"; no recovery method
 };
 const char* wedge_recovery_name(WedgeRecovery recovery);
 

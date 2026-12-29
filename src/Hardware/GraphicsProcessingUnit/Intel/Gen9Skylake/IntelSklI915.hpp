@@ -27,7 +27,7 @@
 //   SUBSLICE_TOTAL, EU_TOTAL, SLICE_MASK, SUBSLICE_MASK, the topology query   from the fuses (3.2)
 //   HAS_POOLED_EU, MIN_EU_IN_POOL  LP parts with pooled EUs (3.2)
 //   CS_TIMESTAMP_FREQUENCY         the timestamp clock (15.5) in Hz
-//   HUC_STATUS                     the HuC is not loaded on Gen9 by this unit (15.9): -ENODEV
+//   HUC_STATUS                     the GuC unit's value when the GuC was wanted (8, IntelSklUc); -EOPNOTSUPP otherwise (15.9)
 //   MMAP_GTT_COHERENT              big core only (1.3)
 //   CMD_PARSER_VERSION             the shared unit's value for gen 9 (the blitter parser, 10.7)
 //
@@ -38,6 +38,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklPlatform.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklTopology.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemI915Info.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemUapi.hpp"
 
 namespace hardware::intel_skl {
 
@@ -47,6 +48,7 @@ struct IntelSklI915Inputs {
   uint64_t system_memory_bytes = 0;   // the RAM the objects come from (the system region of the region query); 0: none reported
   uint64_t system_memory_free = 0;
   uint64_t stolen_bytes = 0;          // stolen memory (a kernel-private region, not reported)
+  int32_t huc_status = -intel_mem::err::kOpNotSupp;   // IntelSklGt::huc_status()
 };
 
 // The uabi capabilities of an engine (I915_VIDEO_CLASS_CAPABILITY_HEVC, I915_VIDEO_AND_ENHANCE_CLASS_CAPABILITY_SFC).

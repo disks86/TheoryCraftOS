@@ -18,6 +18,7 @@
 
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraSor.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraDisplayRegisters.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraHdcpRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraHdmi.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraUapi.hpp"
 
@@ -201,7 +202,7 @@ bool NvTegraSor::initialize(const Config& config) {
 }
 
 NvTegraSorConnector NvTegraSor::connector() const {
-  if (!config_.aux) return NvTegraSorConnector::Hdmi;
+  if (!config_.aux) return config_.panel ? NvTegraSorConnector::Lvds : NvTegraSorConnector::Hdmi;
   return config_.panel ? NvTegraSorConnector::Edp : NvTegraSorConnector::Dp;
 }
 
@@ -817,6 +818,7 @@ int NvTegraSor::enable_hdmi(NvTegraDc& dc, const NvTegraSorHdmiSink& sink) {
   hdmi_sink_ = sink;
   dc_ = &dc;
   hdmi_ = true;
+  lvds_ = false;
   // 1. Resume; the safe parent.
   int error = runtime_resume();
   if (error != 0) [[unlikely]] return error;
@@ -1234,6 +1236,7 @@ int NvTegraSor::enable_dp(NvTegraDc& dc, const NvTegraSorDpSink& sink) {
   dp_sink_ = sink;
   dc_ = &dc;
   hdmi_ = false;
+  lvds_ = false;
   int error = runtime_resume();
   if (error != 0) [[unlikely]] return error;
   error = dp_program(dc);
@@ -1287,7 +1290,7 @@ int NvTegraSor::dp_disable() {
 
 int NvTegraSor::disable_locked() {
   if (!enabled_) [[unlikely]] return E::kEinval;
-  const int result = hdmi_ ? hdmi_disable() : dp_disable();
+  const int result = lvds_ ? lvds_disable() : hdmi_ ? hdmi_disable() : dp_disable();
   __atomic_store_n(&enabled_, false, __ATOMIC_RELEASE);
   audio_on_ = false;
   if (result == 0) (void)status_.assign("off");
@@ -1297,6 +1300,173 @@ int NvTegraSor::disable_locked() {
 int NvTegraSor::disable() {
   kernel::ScopedMutex guard(mutex_);
   return disable_locked();
+}
+
+// --- LVDS (12.14, Tegra124/132)
+
+uint32_t sor_lvds_value(const NvTegraSorLvdsSink& sink) {
+  using namespace sor_lvds;
+  const bool a3_off = sink.bpc == 6 && !sink.fourth_pair;
+  return SOR_LVDS_LINKACTA | SOR_LVDS_UPPER | SOR_LVDS_PD_TXCB | SOR_LVDS_PD_TXDB_ALL | (a3_off ? SOR_LVDS_PD_TXDA_3 : 0);
+}
+
+namespace {
+constexpr uint32_t kLvdsLinkSpeed = 7;                  // 12.14: CLK_CNTRL DP_LINK_SPEED for LVDS
+constexpr uint32_t kLvdsLaneCurrent = 0x40404040;       // step 9
+constexpr uint32_t kLvdsRotClk = 2;                     // step 2
+constexpr uint32_t kLvdsStateUpdate = 0x9f00, kLvdsStateActivate = 0x9f;   // step 3: update, then activate, the general, window and cursor state
+constexpr uint32_t kLvdsLaneDelay = 15;                 // step 12
+constexpr uint32_t kLvdsSubownerBoth = st1::SOR_STATE_ASY_SUBOWNER_MASK;   // step 13: SUBOWNER both subheads (SUBOWNER_BOTH 0x30 fills the field)
+}  // namespace
+
+// 12.14 step 13: head ownership (both subheads) and the state update; ATTACHED in SLEEP and SAFE; then NORMAL; then AWAKE.
+int NvTegraSor::lvds_attach() {
+  write(SOR_STATE1, (read(SOR_STATE1) & ~st1::SOR_STATE_ASY_SUBOWNER_MASK) | kLvdsSubownerBoth);
+  state_update();
+  write(SOR_SUPER_STATE1, ss1::SOR_SUPER_STATE_HEAD_MODE_SLEEP | ss1::SOR_SUPER_STATE_ATTACHED);
+  super_update();
+  if (!wait_for(SOR_TEST, tst::SOR_TEST_ATTACHED, tst::SOR_TEST_ATTACHED, 25, kSorSequenceTimeoutUs)) [[unlikely]] {
+    fail("attach timed out");
+    return E::kEtimedout;
+  }
+  write(SOR_SUPER_STATE1, read(SOR_SUPER_STATE1) | ss1::SOR_SUPER_STATE_MODE_NORMAL);
+  super_update();
+  write(SOR_SUPER_STATE1, read(SOR_SUPER_STATE1) | ss1::SOR_SUPER_STATE_HEAD_MODE_AWAKE);
+  super_update();
+  return wake_up();
+}
+
+// 12.14 enable, steps 1-14 (the panel prepared first and enabled last).
+int NvTegraSor::lvds_program(NvTegraDc& dc) {
+  namespace dco = dc_reg::DC_CMD_DISPLAY_POWER_CONTROL_;
+  const NvTegraMode& mode = lvds_sink_.mode;
+  int error = set_parent("sor", "safe");
+  if (error != 0) [[unlikely]] return error;
+  error = config_.panel->prepare();
+  if (error != 0) [[unlikely]] {
+    fail("panel prepare failed");
+    return E::kEio;
+  }
+  panel_prepared_ = true;
+  // 1.
+  dc.locked([](NvTegraDc& d) {
+    d.write(dc_reg::DC_DISP_DISP_TIMING_OPTIONS, dc_reg::DC_DISP_DISP_TIMING_OPTIONS_::VSYNC_H_POSITION(1));
+    d.write(dc_reg::DC_CMD_DISPLAY_COMMAND, dc_reg::DC_CMD_DISPLAY_COMMAND_::DISP_CTRL_MODE_C_DISPLAY);
+  });
+  // 2.
+  program_head_state(mode, lvds_sink_.bpc, st1::SOR_STATE_ASY_PROTOCOL_LVDS);
+  write(SOR_CSTM, cstm::SOR_CSTM_ROTCLK(kLvdsRotClk) | cstm::SOR_CSTM_LVDS);
+  error = dp_pwm();
+  if (error != 0) [[unlikely]] return error;
+  // 3, 4.
+  dc.locked([](NvTegraDc& d) {
+    d.write(dc_reg::DC_CMD_STATE_CONTROL, kLvdsStateUpdate);
+    d.write(dc_reg::DC_CMD_STATE_CONTROL, kLvdsStateActivate);
+    d.write(dc_reg::DC_CMD_DISPLAY_POWER_CONTROL, dco::PW0_ENABLE | dco::PW1_ENABLE | dco::PW2_ENABLE | dco::PW3_ENABLE | dco::PW4_ENABLE |
+                                                      dco::PM0_ENABLE | dco::PM1_ENABLE);
+  });
+  error = dc_output(dc, true, st1::SOR_STATE_ASY_PROTOCOL_LVDS);
+  if (error != 0) [[unlikely]] return error;
+  // 5-9.
+  update(layout_.pll3, pll3::SOR_PLL3_PLL_VDD_MODE_3V3, pll3::SOR_PLL3_PLL_VDD_MODE_1V8);
+  write(layout_.pll1, pll1::SOR_PLL1_TERM_COMPOUT | pll1::SOR_PLL1_TMDS_TERM);
+  write(layout_.pll2, (read(layout_.pll2) & ~pll2::SOR_PLL2_SEQ_PLLCAPPD_ENFORCE) | pll2::SOR_PLL2_SEQ_PLLCAPPD);
+  write(SOR_LVDS, sor_lvds_value(lvds_sink_));
+  write(SOR_LANE_DRIVE_CURRENT0, kLvdsLaneCurrent);
+  // 10. The pads: everything down, the I/O pad on, 5 us, the bandgap, 20 us, the PLL, 200 us, the port.
+  write(layout_.pll2, read(layout_.pll2) | pll2::SOR_PLL2_PORT_POWERDOWN | pll2::SOR_PLL2_BANDGAP_POWERDOWN | pll2::SOR_PLL2_SEQ_PLLCAPPD_ENFORCE);
+  write(layout_.pll0, read(layout_.pll0) | pll0::SOR_PLL0_PWR | pll0::SOR_PLL0_VCOPD);
+  write(layout_.padctl0, read(layout_.padctl0) | pad::SOR_DP_PADCTL_PAD_CAL_PD);
+  error = io_pad(true);
+  if (error != 0) [[unlikely]] return error;
+  config_.time->delay_us(5);
+  write(layout_.pll2, read(layout_.pll2) & ~pll2::SOR_PLL2_BANDGAP_POWERDOWN);
+  config_.time->delay_us(20);
+  write(layout_.pll0, read(layout_.pll0) & ~(pll0::SOR_PLL0_PWR | pll0::SOR_PLL0_VCOPD));
+  write(layout_.pll2, read(layout_.pll2) & ~pll2::SOR_PLL2_SEQ_PLLCAPPD_ENFORCE);
+  config_.time->delay_us(200);
+  write(layout_.pll2, read(layout_.pll2) & ~pll2::SOR_PLL2_PORT_POWERDOWN);
+  // 11, 12.
+  write(SOR_SEQ_INST(0), inst::SOR_SEQ_INST_LANE_SEQ_RUN | inst::SOR_SEQ_INST_HALT);
+  write(SOR_DP_SPARE0, spare::SOR_DP_SPARE_SEQ_ENABLE | spare::SOR_DP_SPARE_PANEL_INTERNAL | spare::SOR_DP_SPARE_MACRO_SOR_CLK);
+  error = lane_sequence(true, kLvdsLaneDelay, 25);
+  if (error != 0) [[unlikely]] return error;
+  update(SOR_CLK_CNTRL, cc::SOR_CLK_CNTRL_DP_LINK_SPEED_MASK, cc::SOR_CLK_CNTRL_DP_LINK_SPEED(kLvdsLinkSpeed));
+  // 13.
+  error = lvds_attach();
+  if (error != 0) [[unlikely]] return error;
+  // 14. The single pixel clock at link speed 7, the SOR on its pad (macro) clock, power up, and the NORMAL mode.
+  write(SOR_CLK_CNTRL, cc::SOR_CLK_CNTRL_DP_CLK_SEL_SINGLE_PCLK | cc::SOR_CLK_CNTRL_DP_LINK_SPEED(kLvdsLinkSpeed));
+  error = set_parent("sor", "pad");
+  if (error == 0) error = power_up();
+  if (error != 0) [[unlikely]] return error;
+  if (!wait_for(SOR_PWR, pwr::SOR_PWR_MODE_SAFE, 0, 25, kSorSequenceTimeoutUs)) [[unlikely]] {
+    fail("normal mode timed out");
+    return E::kEtimedout;
+  }
+  error = config_.panel->enable();
+  if (error != 0) [[unlikely]] {
+    fail("panel enable failed");
+    return E::kEio;
+  }
+  panel_enabled_ = true;
+  (void)status_.assign(lvds_sink_.bpc == 6 ? "running (LVDS, 18-bit)" : "running (LVDS, 24-bit)");
+  return 0;
+}
+
+int NvTegraSor::enable_lvds(NvTegraDc& dc, const NvTegraSorLvdsSink& sink) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!initialized_ || !started_) [[unlikely]] return E::kEnodev;
+  if (enabled_ || sleeping_) [[unlikely]] return E::kEbusy;
+  const bool refused = !chip_->lvds || connector() != NvTegraSorConnector::Lvds || !dc.enabled() || dc.nvdisplay() || sink.mode.clock_khz == 0 ||
+                       sink.mode.interlaced || !sor_head_timing(sink.mode).has_value() || (sink.bpc != 6 && sink.bpc != 8);
+  if (refused) [[unlikely]] {
+    fail("LVDS mode or panel not supported");
+    return E::kEinval;
+  }
+  lvds_sink_ = sink;
+  dc_ = &dc;
+  hdmi_ = false;
+  lvds_ = true;
+  int error = runtime_resume();
+  if (error != 0) [[unlikely]] return error;
+  error = lvds_program(dc);
+  if (error != 0) [[unlikely]] {
+    const FixedString<96> reason = status_;
+    (void)lvds_disable();
+    status_ = reason;
+    return error;
+  }
+  __atomic_store_n(&enabled_, true, __ATOMIC_RELEASE);
+  return 0;
+}
+
+// 12.14 disable (also the undo of a failed enable): the panel off, detach, the head's SOR bits off, the safe clock, the SOR powered down with the
+// tail of 16, the pad off, the panel unprepared, the clock off and the reset asserted. The first failure is returned.
+int NvTegraSor::lvds_disable() {
+  int result = 0;
+  if (panel_enabled_) {
+    config_.panel->disable();
+    panel_enabled_ = false;
+  }
+  if (read(SOR_TEST) & tst::SOR_TEST_ATTACHED) result = detach();
+  write(SOR_STATE1, 0);
+  state_update();
+  if (dc_) {
+    const int error = dc_output(*dc_, false, 0);
+    if (result == 0) result = error;
+  }
+  const int parent = set_parent("sor", "safe");
+  if (result == 0) result = parent;
+  const int down = power_down();
+  if (result == 0) result = down;
+  (void)io_pad(false);
+  if (panel_prepared_) {
+    config_.panel->unprepare();
+    panel_prepared_ = false;
+  }
+  runtime_suspend();
+  return result;
 }
 
 // --- CRC, pad clock, poll, sleep
@@ -1360,6 +1530,8 @@ int NvTegraSor::resume() {
   bool hdmi;
   NvTegraSorHdmiSink hdmi_sink;
   NvTegraSorDpSink dp_sink;
+  NvTegraSorLvdsSink lvds_sink;
+  bool lvds;
   {
     kernel::ScopedMutex guard(mutex_);
     if (!sleeping_) return 0;
@@ -1370,8 +1542,11 @@ int NvTegraSor::resume() {
     hdmi = hdmi_;
     hdmi_sink = hdmi_sink_;
     dp_sink = dp_sink_;
+    lvds_sink = lvds_sink_;
+    lvds = lvds_;
   }
   if (!dc) [[unlikely]] return E::kEinval;
+  if (lvds) return enable_lvds(*dc, lvds_sink);
   return hdmi ? enable_hdmi(*dc, hdmi_sink) : enable_dp(*dc, dp_sink);
 }
 

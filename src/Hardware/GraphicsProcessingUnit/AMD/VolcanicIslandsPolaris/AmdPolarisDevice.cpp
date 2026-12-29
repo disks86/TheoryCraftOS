@@ -83,6 +83,11 @@ void AmdPolarisDevice::publish(bool running) {
 void AmdPolarisDevice::release() {
   publish(false);
   detach_interrupt();
+  // The display first: it holds the BIOS's interpreter and scans out of memory the engines map.
+  if (display_) display_->stop();
+  display_ = UniquePointer<AmdPolarisDisplayEngine>();
+  display_vbios_ = UniquePointer<AmdPolarisDisplayVbios>();
+  display_status_ = DisplayEngineStatus::NotStarted;
   if (engines_) engines_->stop();
   if (access_ && command_saved_) {
     // 7.6 "Common": the doorbell aperture off; then the PCI command bits back as the firmware left them.
@@ -175,6 +180,7 @@ bool AmdPolarisDevice::start() {
     status_ = failed;
     return false;
   }
+  start_display(false);
   publish(true);
   status_ = "running";
   started_ = true;
@@ -314,6 +320,8 @@ bool AmdPolarisDevice::suspend() {
   if (!started_ || !engines_) return true;   // the probe keeps nothing in the device
   // 15.7: every block's shutdown (7.6) with the MQDs and the GART table kept; then the common block.
   publish(false);
+  if (display_) display_->stop();   // 15.7: the display off before the engines it scans out through
+  display_status_ = DisplayEngineStatus::NotStarted;
   engines_->suspend();
   common_fini(*access_);
   status_ = "suspended";
@@ -333,6 +341,7 @@ bool AmdPolarisDevice::resume() {
   }
   // 15.7: the whole of section 7 again, BIOS posting included where the card lost its post.
   if (!bring_up(true)) [[unlikely]] return false;
+  start_display(true);
   publish(true);
   status_ = "running";
   return true;
@@ -341,6 +350,42 @@ bool AmdPolarisDevice::resume() {
 int32_t AmdPolarisDevice::temperature_millicelsius() {
   if (!access_ || access_->info().apu) [[unlikely]] return -1;
   return smu7_temperature_millicelsius(access_->smc_read(amd_fw::smu7::kCgMultThermalStatus));
+}
+
+// ------------------------------------------------------------------------------------------------------------------- display (12)
+
+void AmdPolarisDevice::start_display(bool resume) {
+  const ChipInfo& info = access_->info();
+  if (!chip_has_display(info.display)) {
+    display_status_ = DisplayEngineStatus::NoDisplay;
+    return;
+  }
+  if (!resume) {
+    allocators::IAllocator& allocator = *context_.services.allocator;
+    display_vbios_ = UniquePointer<AmdPolarisDisplayVbios>::make(allocator, *bios_, *access_);
+    if (display_vbios_) {
+      display_ = UniquePointer<AmdPolarisDisplayEngine>::make(allocator, allocator, info, facts_.external_revision, facts_.identity.device,
+                                                              *bar_, *context_.services.time, *bios_, *display_vbios_);
+    }
+    if (!display_) [[unlikely]] {
+      display_vbios_ = UniquePointer<AmdPolarisDisplayVbios>();
+      display_status_ = DisplayEngineStatus::OutOfMemory;
+      return;
+    }
+    engines_->set_display_listener(&AmdPolarisDevice::on_display_interrupt, this);
+  }
+  if (!display_) [[unlikely]] return;   // creation failed at the first start: the GPU stays headless
+  // Not fatal: compute, copies and rendering do not need the display (the status says why it is off).
+  display_status_ = display_->start(engines_->virtual_function());
+}
+
+void AmdPolarisDevice::on_display_interrupt(void* context, const DisplayInterrupt& interrupt) {
+  AmdPolarisDevice* device = static_cast<AmdPolarisDevice*>(context);
+  bool connected = false;
+  if (device->display_ && (interrupt.kind == DisplayInterruptKind::Hotplug || interrupt.kind == DisplayInterruptKind::HpdRx)) {
+    (void)device->display_->handle_interrupt(interrupt, &connected);   // NotStarted / BadArgument: a pin the display does not use
+  }
+  if (device->display_listener_) device->display_listener_(device->display_listener_context_, interrupt, connected);
 }
 
 // ------------------------------------------------------------------------------------------------------------------- interrupts (4, 14)

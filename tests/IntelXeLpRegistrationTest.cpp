@@ -17,15 +17,16 @@
  */
 
 // The Xe-LP unit through the driver registry and DriverHost, as the kernel drives it (DriverArchitecture.md 3.14): every device ID of
-// docs/Hardware/Intel/Gen12XeLP.md 1.1 matches and nothing else does; a bound instance turns memory decode on, maps BAR 0's register
-// half, identifies the part (1.1, 1.2), runs the DG1 PCODE start-up (6.4), the forcewake reset (6.1), reads the fuses (7.2) and the memory
-// layout (4.1), and offers probe(); stop gives the command register back. Refusals: missing services, BAR 0 unassigned or not mappable,
-// a device that reads all-ones, a DG1 whose PCODE never initialises (deferred after 10 s + 180 s). The GPU is the GT register model of
-// FakeIntelXeLpGt.hpp; the configuration space is a small model here (command register, revision, GMCH, BDSM, BAR sizing).
+// docs/Hardware/Intel/Gen12XeLP.md 1.1 matches and nothing else does; a bound instance turns memory decode and bus mastering on (INTx
+// masked), maps both halves of BAR 0, identifies the part (1.1, 1.2) and runs the whole bring-up of 7.1 through IntelXeLpGt (DG1 PCODE,
+// forcewake, fuses, GGTT, engines, default contexts, RC6, RPS), offers probe(), suspends and resumes (15.5); stop gives the command
+// register back. Refusals: missing services, BAR 0 unassigned or either half not mappable, a device that reads all-ones, a DG1 whose PCODE
+// never initialises (deferred after 10 s + 180 s), a default context that hangs. The GPU is the whole-GPU model of FakeIntelXeLpMachine.hpp;
+// the configuration space is a small model here (command register, revision, GMCH, BDSM, BAR sizing).
 #include <stdio.h>
 #include <map>
 #include "DmaArena.hpp"
-#include "FakeIntelXeLpGt.hpp"
+#include "FakeIntelXeLpMachine.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpInstance.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpTables.hpp"
@@ -81,27 +82,37 @@ class FakePci final : public IPciBus {
   uint16_t find_capability(PciAddress, uint8_t) const override { return 0; }
 };
 
+// BAR 0: the register half at its start, the GGTT half 8 MiB in (4.1).
 struct Spaces final : driver::IRegisterSpaceSource {
   driver::IRegisterSpace* bar0 = nullptr;
-  uint64_t asked_bytes = 0;
+  driver::IRegisterSpace* gtt = nullptr;
+  uint64_t asked_bytes = 0, gtt_bytes = 0;
   driver::IRegisterSpace* open(uint64_t physical, uint64_t bytes) override {
-    asked_bytes = bytes;
-    return physical == kBar0 ? bar0 : nullptr;
+    if (physical == kBar0) {
+      asked_bytes = bytes;
+      return bar0;
+    }
+    if (physical == kBar0 + 8 * kMiB) {
+      gtt_bytes = bytes;
+      return gtt;
+    }
+    return nullptr;
   }
 };
 
 struct Machine {
-  Machine(uint16_t id, Platform platform, uint8_t revision) : device(id), gt(platform) {
+  Machine(uint16_t id, Platform platform, uint8_t revision) : device(id), gpu(platform), gt(gpu.gt), arena(gpu.arena) {
     spaces.bar0 = &gt.regs;
+    spaces.gtt = &gpu.gtt;
     pci.config[0x00] = 0x8086u | (uint32_t{id} << 16);
     pci.config[kPciCommand] = 0x0000;
     pci.config[kPciRevision] = revision | (0x030000u << 8);
     pci.config[kPciBar2] = static_cast<uint32_t>(kBar2) | 0x4u | 0x8u;
     pci.config[kPciBar2 + 4] = static_cast<uint32_t>(kBar2 >> 32);
-    // GMCH: GGMS 3 (8 MiB of entries), GMS 2 (64 MiB stolen); BDSM.
-    pci.config[kGmchControl] = (2u << 8) | (3u << 6);
+    // GMCH: GGMS 1 (2 MiB of entries, the model's GGTT window), GMS 2 (64 MiB stolen); BDSM. The fuses are the model's: six DSS,
+    // VCS1/VCS3 fused.
+    pci.config[kGmchControl] = (2u << 8) | (1u << 6);
     pci.config[kBdsmLow] = 0x7b800001u;
-    gt.set_fuses(0x0, 0x00, 0x1, 0x3f, 0x000A);   // six DSS, VCS1/VCS3 fused
   }
   driver::DriverServices services() {
     driver::DriverServices s;
@@ -114,10 +125,11 @@ struct Machine {
   PciDeviceInfo info() const { return PciDeviceInfo{{0, 2, 0}, 0x8086, device, kPciClassDisplay, 0, 0}; }
 
   uint16_t device;
-  drivertest::FakeIntelXeLpGt gt;
+  drivertest::FakeIntelXeLpMachine gpu;
+  drivertest::FakeIntelXeLpGt& gt;
+  drivertest::DmaArena& arena;
   FakePci pci;
   Spaces spaces;
-  drivertest::DmaArena arena{8u << 20};
 };
 
 void test_matches() {
@@ -141,14 +153,18 @@ void test_bind_tiger_lake() {
     driver::IDriverInstance* instance = host.bind_pci(m.info());
     CHECK(instance != nullptr);
     if (!instance) return;
-    CHECK(StringView(instance->status()) == StringView("identified"));
+    CHECK(StringView(instance->status()) == StringView("running"));
     CHECK(StringView(instance->name()) == StringView("Intel Tiger Lake (Xe-LP)"));
     auto* xelp = static_cast<IntelXeLpInstance*>(instance);
     CHECK(xelp->identity().subplatform == Subplatform::TigerLake && xelp->identity().tgl_uy);
     CHECK(xelp->topology().dss_mask == 0x3f && xelp->topology().video == 0x5);
     CHECK(xelp->memory().aperture_bytes == 256 * kMiB && xelp->memory().stolen.stolen_bytes == 64 * kMiB);
-    CHECK(m.spaces.asked_bytes == 2 * kMiB);   // the register half of BAR 0
-    CHECK((m.pci.config[kPciCommand] & kPciMemoryEnable) != 0);
+    CHECK(m.spaces.asked_bytes == 2 * kMiB && m.spaces.gtt_bytes == 8 * kMiB);   // both halves of BAR 0
+    CHECK(m.pci.config[kPciCommand] == (kPciMemoryEnable | kPciBusMaster | kPciInterruptDisable));
+    // The GT runs: every engine started, a default image per class recorded on the model.
+    CHECK(xelp->gt() && xelp->gt()->running() && xelp->hardware()->engine_count() == 5);
+    CHECK(m.gpu.runs().size() == 4);
+    for (const auto& run : m.gpu.runs()) CHECK(run.restore_inhibit && run.in_device_memory);
     CHECK(m.pci.config[kPciBar2] == (static_cast<uint32_t>(kBar2) | 0xcu));   // the sizing probe put BAR 2 back
     CHECK(m.pci.decode_off_while_sizing == 2);
     IGpuProbe* probe = instance->probe();
@@ -159,11 +175,16 @@ void test_bind_tiger_lake() {
     }
     CHECK(instance->display() == nullptr && instance->graphics_device() == nullptr);
     CHECK(host.suspend_all() == 1);
+    CHECK(StringView(instance->status()) == StringView("suspended") && xelp->gt()->suspended());
+    m.pci.config[kPciCommand] = 0;   // lost over the sleep
     CHECK(host.resume_all() == 1);
+    CHECK(StringView(instance->status()) == StringView("running") && xelp->gt()->running());
+    CHECK(m.pci.config[kPciCommand] == (kPciMemoryEnable | kPciBusMaster | kPciInterruptDisable));
     host.stop_all();
   }
   CHECK(m.pci.config[kPciCommand] == 0);   // the command register given back
-  CHECK(m.gt.regs.violations().empty());
+  CHECK(m.arena.live_device_allocations() == 0);
+  CHECK(m.gt.regs.violations().empty() && m.gpu.gtt.violations().empty());
 }
 
 void test_refusals() {
@@ -192,6 +213,24 @@ void test_refusals() {
     CHECK(host.bind_pci(m.info()) == nullptr);
     CHECK(m.pci.config[kPciCommand] == 0);
   }
+  {
+    Machine m(0x9a49, Platform::TigerLake, 0x1);
+    m.spaces.gtt = nullptr;
+    IntelXeLpInstance instance(driver::DriverBindContext{m.services(), nullptr, m.info(), 0});
+    CHECK(!instance.start());
+    CHECK(StringView(instance.status()) == StringView("the GGTT half of BAR 0 cannot be mapped"));
+    CHECK(m.pci.config[kPciCommand] == 0);
+  }
+  // A default context that never completes: the bring-up fails at 7.1 step 14 with everything undone.
+  {
+    Machine m(0x9a49, Platform::TigerLake, 0x1);
+    m.gpu.hang = true;
+    IntelXeLpInstance instance(driver::DriverBindContext{m.services(), nullptr, m.info(), 0});
+    CHECK(!instance.start());
+    CHECK(StringView(instance.status()) == StringView("default context hung"));
+    CHECK(m.pci.config[kPciCommand] == 0 && instance.probe() == nullptr && instance.gt() == nullptr);
+    CHECK(m.arena.live_device_allocations() == 0);
+  }
   // The GPU reads all-ones (fell off the bus after configuration).
   {
     Machine m(0x9a49, Platform::TigerLake, 0x1);
@@ -211,51 +250,33 @@ void test_refusals() {
   }
 }
 
-// DG1: the mailbox of 6.4 on the model (a write with bit 31 runs the command; 0x7e answers DATA0 = 1 once `ready` is set).
-struct Dg1Mailbox {
-  explicit Dg1Mailbox(drivertest::FakeIntelXeLpGt& gt) : gt(gt) {
-    gt.regs.define(IntelMemPcode::kData0);
-    gt.regs.define(IntelMemPcode::kData1);
-    gt.regs.define(IntelMemPcode::kMailbox).on_write([this](uint64_t v) {
-      if ((v & (1u << 31)) == 0) return;
-      if ((v & 0xFF) == 0x7e) this->gt.regs.poke(IntelMemPcode::kData0, ready ? 1u : 0u);
-      this->gt.regs.poke(IntelMemPcode::kMailbox, 0);
-    });
-  }
-  drivertest::FakeIntelXeLpGt& gt;
-  bool ready = true;
-};
-
 void test_dg1() {
   driver::DriverRegistry registry;
   register_intel_xelp(registry);
   {
     Machine m(0x4905, Platform::Dg1, 0x0);
-    Dg1Mailbox mailbox(m.gt);
     m.pci.bar2_bytes = 4 * kGiB;
-    m.pci.config[kGmchControl] = 3u << 6;
+    m.pci.config[kGmchControl] = 1u << 6;
     const uint64_t gsm = 4 * kGiB - 8 * kMiB, dsm = 4 * kGiB - 72 * kMiB;
     m.gt.regs.poke(kGsmBase, static_cast<uint32_t>(gsm));
     m.gt.regs.poke(kGsmBase + 4, static_cast<uint32_t>(gsm >> 32));
     m.gt.regs.poke(kDsmBase, static_cast<uint32_t>(dsm));
     m.gt.regs.poke(kDsmBase + 4, static_cast<uint32_t>(dsm >> 32));
+    // Section 8: DG1 runs with GuC submission, and the host gives no firmware source here, so the bring-up is deferred at 7.1 step 11
+    // with nothing left enabled (DG1 on execlists, its local memory and the missing ring table are IntelXeLpGtHardwareTest's).
+    IntelXeLpInstance instance(driver::DriverBindContext{m.services(), nullptr, m.info(), 0});
+    CHECK(!instance.start());
+    CHECK(StringView(instance.status()) == StringView("no GuC firmware: probe deferred") && !instance.pcode_retried());
+    CHECK(m.spaces.asked_bytes == 4 * kMiB && m.gpu.runs().empty());
+    CHECK(m.pci.config[kPciCommand] == 0 && instance.probe() == nullptr && instance.gt() == nullptr);
+    CHECK(m.arena.live_device_allocations() == 0);
     driver::DriverHost host(registry, m.services());
-    driver::IDriverInstance* instance = host.bind_pci(m.info());
-    CHECK(instance != nullptr);
-    if (instance) {
-      auto* xelp = static_cast<IntelXeLpInstance*>(instance);
-      CHECK(StringView(instance->status()) == StringView("identified") && !xelp->pcode_retried());
-      CHECK(m.spaces.asked_bytes == 4 * kMiB);
-      CHECK(xelp->memory().has_local && xelp->memory().local.lmem_end == gsm);
-      CHECK(instance->probe() && instance->probe()->vram_bytes() == dsm - kMiB);
-      host.stop_all();
-    }
+    CHECK(host.bind_pci(m.info()) == nullptr);
   }
   // PCODE never initialises: both passes run out (10 s, then 180 s) and the probe is deferred with nothing left enabled.
   {
     Machine m(0x4905, Platform::Dg1, 0x0);
-    Dg1Mailbox mailbox(m.gt);
-    mailbox.ready = false;
+    m.gpu.pcode_ready = false;
     IntelXeLpInstance instance(driver::DriverBindContext{m.services(), nullptr, m.info(), 0});
     const uint64_t t0 = m.gt.rig.time.now_us();
     CHECK(!instance.start());

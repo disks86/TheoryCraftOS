@@ -135,7 +135,13 @@ void test_svga3_through_host() {
   CHECK(probe->connected_outputs() == 1 && probe->reads_outputs() && !probe->refresh_outputs());
   b.device.reg_ref(reg::kRegNumDisplays) = 2;
   CHECK(probe->refresh_outputs() && probe->connected_outputs() == 2);
-  CHECK(instance->graphics_device() == nullptr && instance->video_codec() == nullptr);
+  // The 3D engine (L5): the model offers SVGA3 with 3D, so the instance has a graphics device; there is no video codec engine (Svga.md 13).
+#if defined(VMW_SVGA_GRAPHICS_DEVICE)
+  CHECK(instance->graphics_device() != nullptr && instance->graphics_device() == device->graphics_device());
+#else
+  CHECK(instance->graphics_device() == nullptr);
+#endif
+  CHECK(instance->video_codec() == nullptr);
 
   CHECK(host.suspend_all() == 1 && std::string(instance->status()) == "suspended");
   CHECK(b.device.reg_value(reg::kRegEnable) == 0 && b.device.targets.empty());

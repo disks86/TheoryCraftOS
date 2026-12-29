@@ -66,10 +66,10 @@ void test_read_wave() {
   // Refusals: nothing touched.
   gpu.regs.clear_log();
   WaveAddress bad = w;
-  bad.se = kMaxShaderEngines;
+  bad.se = kDebugShaderEngines;
   CHECK(read_wave_registers(index, bad, 0, ArrayView<uint32_t>(out, 1)) == WaveReadStatus::kBadAddress);
   bad = w;
-  bad.sa = kMaxArraysPerEngine;
+  bad.sa = kDebugArraysPerEngine;
   CHECK(read_wave_registers(index, bad, 0, ArrayView<uint32_t>(out, 1)) == WaveReadStatus::kBadAddress);
   bad = w;
   bad.wave = kWaveIds;
@@ -109,8 +109,8 @@ void test_user_registers() {
   gpu.regs.clear_log();
   CHECK(!source.read(all, all, gpu.word(reg::kGrbmGfxIndex), &value));
   CHECK(!source.read(all, all, 0xFFFFFFFFu, &value));
-  CHECK(!source.read(kMaxShaderEngines, all, gpu.word(reg::kGrbmStatus), &value));
-  CHECK(!source.read(0, kMaxArraysPerEngine, gpu.word(reg::kGrbmStatus), &value));
+  CHECK(!source.read(kDebugShaderEngines, all, gpu.word(reg::kGrbmStatus), &value));
+  CHECK(!source.read(0, kDebugArraysPerEngine, gpu.word(reg::kGrbmStatus), &value));
   CHECK(gpu.regs.accesses().empty());
 }
 
@@ -122,7 +122,7 @@ void test_threads() {
   gpu.regs.define(gpu.at(reg::kSqIndData)).on_read([&](uint64_t) -> uint64_t { return (gpu.regs.peek(select) >> 16) & 0xFF; });
   int wrong = 0;
   std::vector<std::thread> threads;
-  for (uint32_t se = 0; se < kMaxShaderEngines; ++se) {
+  for (uint32_t se = 0; se < kDebugShaderEngines; ++se) {
     threads.emplace_back([&, se] {
       uint32_t out[8];
       WaveAddress w;

@@ -36,6 +36,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwHeader.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xChip.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xKiq.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xRings.hpp"
 #include "Allocators/IAllocator.hpp"
 #include "Utility/ByteBuffer.hpp"
 
@@ -95,7 +96,7 @@ struct FirmwareVersions {
 };
 
 inline constexpr uint32_t kPredication32MeFeature = 32;                    // 8: 32-bit predication
-inline constexpr uint32_t kCleanerMe = 101, kCleanerPfp = 158, kCleanerMec = 151;   // 8 (decimal); AmdNavi1xRings applies them
+// The cleaner-shader versions of section 8 (kCleanerMe, kCleanerPfp, kCleanerMec) are AmdNavi1xRings.hpp's, which applies them.
 
 class AmdNavi1xFirmware {
  public:

@@ -93,6 +93,8 @@ void test_memattr_and_lock_region() {
   CHECK(aarch64_memattr(0, false) == 0x4C4C4C4C4C4C4C4CULL);
   CHECK(lock_region(0x100000, 0x101000) == (0x100000 | 14));   // one page: the 32 KiB minimum (width 14)
   CHECK(lock_region(0x1000, 0x3000) == 14);                      // [0x1000, 0x3000) crosses 0x2000: the 32 KiB region at 0
+  CHECK(lock_region(0x4000, 0x5000) == 14);                      // 16 KiB in: the base is aligned to the 32 KiB region, not to 16 KiB
+  CHECK(lock_region(0xC000, 0xD000) == (0x8000 | 14));
   CHECK(lock_region(0, uint64_t{1} << 48) == 47);
   CHECK(lock_region(0x1'0020'0000ULL, 0x1'0040'0000ULL) == (0x1'0020'0000ULL | 20));   // 2 MiB aligned: width 20
   CHECK(lock_region(0x1'001F'F000ULL, 0x1'0020'1000ULL) == (0x1'0000'0000ULL | 21));   // straddles 2 MiB: 4 MiB region

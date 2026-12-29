@@ -142,4 +142,23 @@ FwCommand make_power_off_command(bool forced);
 // LOGTYPE_UPDATE has no payload: the firmware reads the new log_type from the trace-buffer control object, written first.
 FwCommand make_log_type_command();
 
+// --- The services of PowerVrRogue.FirmwareServices.md.
+// Section 2: ZSBUFFER_BACKING_UPDATE / ZSBUFFER_UNBACKING_UPDATE {zs_buffer_fw_addr, done}.
+FwCommand make_zs_buffer_update(bool backing, uint32_t prbuffer_fw_address, bool done);
+// Section 3: SLCFLUSHINVAL. With a data-master context the range is ignored (written as 0).
+FwCommand make_slc_flush_context(uint32_t context_fw_address, bool invalidate);
+FwCommand make_slc_flush_range(uint64_t address, uint64_t size, bool invalidate);
+// Section 4: register-configuration list types and REGCONFIG command types.
+enum class RegConfigType : uint32_t { PowerOn = 0, DustChange = 1, Geom = 2, Frag = 3, Cdm = 4, Tla = 5, Tdm = 6, All = 7 };
+enum class RegConfigCommand : uint32_t { Add = 101, Clear = 102, Enable = 103, Disable = 104 };
+inline constexpr uint32_t kRegConfigMaxRecords = fwif::RogueFwifRegCfg::reg_configs.bytes / fwif::RogueFwifRegCfgRec::kSize;
+struct RegConfigRecord {
+  uint64_t address = 0;   // the register's offset (rogue_fwif_reg_cfg_rec.sddr)
+  uint64_t mask = 0;
+  uint64_t value = 0;
+};
+FwCommand make_reg_config_command(RegConfigCommand command, RegConfigType type = RegConfigType::PowerOn, const RegConfigRecord& record = {});
+// Section 5: CORECLKSPEEDCHANGE {new_clock_speed} (Hz).
+FwCommand make_core_clock_change_command(uint32_t hertz);
+
 }  // namespace hardware::pvr_rogue

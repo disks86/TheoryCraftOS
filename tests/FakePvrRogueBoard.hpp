@@ -62,7 +62,8 @@ inline std::string bvnc_text(uint64_t bvnc) {
 }
 
 // A firmware file for the core: a small image of each kind with the layout section 8 describes (feature bits by the order of section 8).
-inline FirmwareFile board_firmware(BoardCore core) {
+// `multicore_width` != 0: the core has GPU_MULTICORE_SUPPORT (16) with XPU_MAX_REGBANKS_ADDR_WIDTH (66) = that width.
+inline FirmwareFile board_firmware(BoardCore core, uint32_t multicore_width = 0) {
   FirmwareFile file;
   file.bvnc = board_bvnc(core);
   DeviceInfoBlock info;
@@ -100,6 +101,10 @@ inline FirmwareFile board_firmware(BoardCore core) {
       break;
     }
   }
+  if (multicore_width != 0) {
+    info.features.push_back({16, 0});
+    info.features.push_back({66, multicore_width});
+  }
   file.device_info = info.build(valued_features());
   return file;
 }
@@ -110,11 +115,14 @@ class PvrRogueBoard {
   static constexpr uint32_t kInterrupt = 86 + 32;
   static constexpr uint64_t kCoreClockHz = 800'000'000;
 
-  explicit PvrRogueBoard(BoardCore core = BoardCore::Bxs)
+  // `multicore_cores` != 0: a multicore system of that many cores (MULTICORE_SYSTEM), each core's bank 1 << `multicore_width` apart; core i reports
+  // ID i and is primary only for i == 0.
+  explicit PvrRogueBoard(BoardCore core = BoardCore::Bxs, uint32_t multicore_cores = 0, uint32_t multicore_width = 16)
       : core(core), regs("pvr", 0x80000, nullptr, true), resources(log), lines(&log), firmware(board_processor(core), regs, arena), sources(*this) {
     define_registers();
+    if (multicore_cores != 0) define_multicore(multicore_cores, multicore_width);
     firmware.attach_to_start();
-    file = board_firmware(core).build_file();
+    file = board_firmware(core, multicore_cores != 0 ? multicore_width : 0).build_file();
     name = "powervr/rogue_" + bvnc_text(board_bvnc(core)) + "_v1.fw";
     image = {StringView(name.c_str()), ConstByteView(file.data(), file.size())};
     describe_node();
@@ -147,6 +155,27 @@ class PvrRogueBoard {
     regs.define(0x3898).width(4).reset_value(0x3FF);                    // SLC_IDLE
     regs.define(0x08F8).width(4).reset_value(0x7);                      // MARS_IDLE
     regs.define(r::kCoreIdPbvnc).width(8).reset_value(board_bvnc(core)).read_only();
+    // TIMER: 48 bits counting with the fake time (one tick per microsecond here), bit 31 copied into bit 63; `timer_tear` makes the next read torn.
+    regs.define(r::kTimer).width(8).on_read([this](uint64_t) -> uint64_t {
+      ++timer_reads;
+      const uint64_t value = (timer_base + time.now_us()) & ((1ull << 48) - 1);
+      const uint64_t copy = ((value >> 31) & 1) << 63;
+      if (timer_tear) {
+        timer_tear = false;
+        return value | (copy ^ (1ull << 63));
+      }
+      return value | copy;
+    });
+  }
+  void define_multicore(uint32_t cores, uint32_t width) {
+    namespace r = hardware::pvr_rogue::reg;
+    regs.define(r::kMulticoreSystem).width(4).reset_value(cores).read_only();
+    for (uint32_t i = 0; i < cores; ++i) {
+      const uint64_t at = (uint64_t{i} << width) + r::kMulticoreGpu;
+      if (at + 4 > regs.length()) break;   // (outside the window: the driver must not read it)
+      const uint32_t caps = (i == 0 ? 1u << 3 : 0) | (1u << 4) | ((i % 2 == 0) ? 1u << 5 : 0) | (1u << 6);
+      regs.define(at).width(4).reset_value(i | caps).read_only();
+    }
   }
 
   void describe_node() {
@@ -207,6 +236,9 @@ class PvrRogueBoard {
   hardware::driver::MemoryFirmwareSource::Image image;
   hardware::driver::MemoryFirmwareSource firmware_source{ArrayView<const hardware::driver::MemoryFirmwareSource::Image>(&image, 1)};
   bool powered = false;
+  uint64_t timer_base = 0x7FFF'FFF0;   // close to the bit-31 carry
+  bool timer_tear = false;
+  uint32_t timer_reads = 0;
 
  private:
   struct Sources final : public hardware::driver::IRegisterSpaceSource {

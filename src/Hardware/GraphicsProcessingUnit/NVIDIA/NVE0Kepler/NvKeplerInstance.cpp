@@ -102,6 +102,7 @@ bool NvKeplerInstance::start_with(bool resumed) {
   {
     kernel::ScopedMutex lock(mutex_);
     if (device_ && device_->running()) return true;
+    if (device_) release_locked();   // a device left suspended
     if (!bring_up_locked(resumed)) [[unlikely]] {
       release_locked();
       return false;
@@ -148,6 +149,7 @@ bool NvKeplerInstance::bring_up_locked(bool resumed) {
   config.subsystem_vendor = subsystem.vendor;
   config.subsystem_device = subsystem.device;
   config.clock_gating = options_.clock_gating;
+  config.display = options_.display;
   config.msi = false;
   config.resumed = resumed;
   device_ = UniquePointer<NvKeplerDevice>::make(*services.allocator, config);
@@ -254,16 +256,7 @@ void NvKeplerInstance::release_locked() {
 }
 
 void NvKeplerInstance::tear_down() {
-  {
-    // 14.1: both leaves disarmed first, so the device stops asking while the line goes away.
-    kernel::ScopedMutex lock(mutex_);
-    if (device_ && device_->running() && bar0_ != nullptr) nvk_mc_disarm(*bar0_);
-  }
-  if (attached_) {
-    context_.services.interrupts->detach(line_, &NvKeplerInstance::on_interrupt, this);
-    attached_ = false;
-  }
-  work_.stop();   // (without the lock: its routine takes it)
+  detach_interrupts();
   kernel::ScopedMutex lock(mutex_);
   release_locked();
 }
@@ -274,15 +267,77 @@ void NvKeplerInstance::stop() {
   if (was_running) set_status("stopped");
 }
 
+void NvKeplerInstance::detach_interrupts() {
+  {
+    // 14.1: both leaves disarmed first, so the device stops asking while the line goes away.
+    kernel::ScopedMutex lock(mutex_);
+    if (device_ && device_->running() && bar0_ != nullptr) nvk_mc_disarm(*bar0_);
+  }
+  if (attached_) {
+    context_.services.interrupts->detach(line_, &NvKeplerInstance::on_interrupt, this);
+    attached_ = false;
+  }
+  work_.stop();   // (without the lock: its routine takes it)
+}
+
 bool NvKeplerInstance::suspend() {
-  tear_down();
+  detach_interrupts();
+  kernel::ScopedMutex lock(mutex_);
+  if (!device_ || !device_->running()) {
+    release_locked();
+    set_status("suspended");
+    return true;
+  }
+  // 15.8 with the state kept: channels, contexts and instance memory survive, and resume() brings them back.
+  device_->set_msi(false);
+  if (messages_ != nullptr) messages_->clear_message();
+  messages_ = nullptr;
+  msi_.reset();
+  const NvKeplerStatus kept = device_->suspend();
+  if (kept != NvKeplerStatus::Ok) [[unlikely]] {
+    // The device refused (busy engines, a preempt that never finished, no memory for the copy): it is stopped as a whole instead, so the
+    // system can still sleep; resume() starts it from scratch.
+    char text[96] = "suspended, state lost: ";
+    uint32_t at = 23;
+    for (const char* p = device_->status(); *p != '\0' && at + 1 < sizeof(text); ++p) text[at++] = *p;
+    text[at] = '\0';
+    release_locked();
+    set_status(text);
+    return true;
+  }
+  if (command_saved_) nvk_pci_restore(*context_.services.pci, context_.pci_device.address, command_);
   set_status("suspended");
   return true;
 }
 
 bool NvKeplerInstance::resume() {
+  bool kept = false;
+  {
+    kernel::ScopedMutex lock(mutex_);
+    if (device_ && device_->suspended()) {
+      // The same BARs (the platform restores the function's configuration), decoding and bus mastering back on, then the device's resume.
+      const IPciBus& bus = *context_.services.pci;
+      const PciAddress function = context_.pci_device.address;
+      NvKeplerPciBars bars;
+      uint16_t command = 0;
+      const bool same = nvk_pci_find_bars(bus, function, &bars) == NvKeplerPciStatus::Ok && bars.bar0.base == bars_.bar0.base &&
+                        bars.bar1.base == bars_.bar1.base && bars.bar2.base == bars_.bar2.base && nvk_pci_enable(bus, function, &command);
+      kept = same && device_->resume() == NvKeplerStatus::Ok;
+      set_status(device_->status());
+      if (!kept) release_locked();
+    }
+  }
+  if (kept) {
+    attach_interrupts();
+    return true;
+  }
   // 15.8 and VideoBios section 15: after a suspend the devinit state is gone, so the device runs the boot scripts again.
   return start_with(true);
+}
+
+IGraphicsProcessingUnit* NvKeplerInstance::display() {
+  kernel::ScopedMutex lock(mutex_);
+  return device_ && device_->running() ? device_->display_device() : nullptr;
 }
 
 IGpuProbe* NvKeplerInstance::probe() {

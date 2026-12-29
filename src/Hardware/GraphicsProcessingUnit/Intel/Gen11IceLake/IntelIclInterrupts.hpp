@@ -26,7 +26,10 @@
 //  - the handler (14.3), split as the contract asks: on_interrupt() is the fast routine (master written 0 and read; "not ours" restores it),
 //    service() the thread half (GT banks through intel_mem, GU_MISC and PCU IIRs written back, the display bit handed on), finish() sets the
 //    master again once the display unit has run;
-//  - dispatch (14.3 step 6): class 0-3 events to the unit's engine, class 4 instance 0 to the GuC, instance 1 to the frequency logic.
+//  - dispatch (14.3 step 6): class 0-3 events to the unit's engine, class 4 instance 0 to the GuC, instance 1 to the frequency logic;
+//  - with the display unit attached (set_display_owned(true), checklist M): DISPLAY_INT_CTL and the GU_MISC quadruple are the display
+//    unit's (its interrupt reset and postinstall, 12.8): reset() and enable() leave them alone, service() leaves GU_MISC's IIR to the
+//    display's routine and reports its master bit as a display event, and defer() takes back the GT bits that routine finds.
 //
 // Threading: on_interrupt() touches registers and one atomic only. service() and finish() run in one thread (the deferred work or a
 // polling loop), never at the same time as reset() or enable().
@@ -58,7 +61,8 @@ struct IclInterruptEvents {
   uint16_t pm = 0;                         // class 4 instance 1 (kPm* frequency events)
   uint32_t gu_misc = 0;                    // GU_MISC IIR as read (bit 27: OpRegion)
   uint32_t pcu = 0;                        // PCU IIR as read
-  bool display = false;                    // master bit 16: the display unit's handler must run before finish()
+  bool display = false;                    // master bit 16 (and bit 29 when the display owns GU_MISC): the display unit's handler must
+                                           // run before finish()
   uint32_t lost = 0;                       // identities that never became valid, events of unknown engines
   bool any() const;
 };
@@ -90,6 +94,14 @@ class IntelIclInterrupts {
   // display event is reported for the caller to hand to the display unit afterwards). Dead when the master reads all-ones.
   [[nodiscard]] intel_mem::MemStatus poll(IclInterruptEvents* events);
 
+  // The display unit owns DISPLAY_INT_CTL and GU_MISC from now on (true) or no longer (false). Set from the thread side only, never while
+  // service() runs.
+  void set_display_owned(bool owned) { __atomic_store_n(&display_owned_, owned, __ATOMIC_RELEASE); }
+  bool display_owned() const { return __atomic_load_n(&display_owned_, __ATOMIC_ACQUIRE); }
+  // The GT bits (DW0, DW1, PCU) of a master value somebody else read (the display's routine, which owns the master while it runs): kept
+  // for the next service(). Registers untouched; safe from any context.
+  void defer(uint32_t master);
+
   intel_mem::IntelMemInterrupts& gt() { return gt_; }
 
  private:
@@ -99,6 +111,7 @@ class IntelIclInterrupts {
   uint32_t pending_ = 0;     // master bits seen by on_interrupt(), taken by service() (atomic)
   bool dead_ = false;        // on_interrupt() read all-ones (atomic)
   bool waiters_added_ = false;
+  bool display_owned_ = false;   // atomic
 };
 
 }  // namespace hardware::intel_icl

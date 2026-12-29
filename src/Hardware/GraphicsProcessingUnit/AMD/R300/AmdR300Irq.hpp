@@ -141,6 +141,11 @@ class AmdR300Irq final : public amd_radeon::IAmdRadeonIrqHardware {
   // the pad (DC_HOT_PLUG_DETECTn_CONTROL bit 0). `connected` receives the sense it was computed from.
   [[nodiscard]] bool hpd_arm(uint32_t pin, bool* connected = nullptr);
   uint32_t hpd_control_shadow(uint32_t pin) const { return pin < 2 ? hpd_[pin].shadow() : 0; }
+  // The audio block's writes of HDMI0_AUDIO_PACKET_CONTROL (AmdR300Audio): the bits of `mask` set to `value` through the shared-control
+  // protocol, never the interrupt enable (bit 28, set_enables) or the acknowledge (bit 29, the handler). False on a chip without the
+  // HDMI block (nothing written).
+  [[nodiscard]] bool update_hdmi_packet_control(uint32_t mask, uint32_t value);
+  uint32_t hdmi_packet_control_shadow() const { return hdmi_control_.shadow(); }
 
   // Counters and pending events (lock-free).
   uint64_t vblank_count(uint32_t crtc) const { return crtc < 2 ? __atomic_load_n(&vblanks_[crtc], __ATOMIC_ACQUIRE) : 0; }

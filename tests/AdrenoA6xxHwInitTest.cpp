@@ -107,7 +107,7 @@ struct World {
   }
   uint64_t g(uint32_t reg) const { return map.gmu_byte(reg); }
   bool shadow() const { return has_quirk(*chip.entry, kQuirkHwApriv); }
-  bool gmu_part() const { return power != adreno_gmu::PowerControl::Wrapper && !is_a610_family(*chip.entry); }
+  bool gmu_part() const { return host_has_gmu(chip, power); }
 };
 
 // One init with every piece wired; `tweak` changes the inputs before the run.
@@ -622,6 +622,37 @@ void test_allocation_failures() {
 
 }  // namespace
 
+// The A612 on an RGMU node (15.2 "RGMU", 7.6 item 8): the OOB vote through the RGMU (set 16, release 24), GX retention and the CP IPC
+// interrupt written after the performance-counter enable; on a wrapper node (Linux) neither the vote nor the two writes.
+void test_a612_rgmu() {
+  {
+    World w(0x06010200, "qcom,sm6150");
+    CHECK(w.ok && w.power == adreno_gmu::PowerControl::Rgmu && w.gmu_part());
+    Run run(w);
+    const HwInitReport report = run.go();
+    CHECK(report.error == HwInitError::None);
+    CHECK(w.firmware.oob_log.size() >= 2 && w.firmware.oob_log.front() == 16 && w.firmware.oob_log.back() == 24);
+    CHECK(w.gpu.wrote_in_order({{W(reg::gpu::kRbbmPerfctrCntl), 1}, {W(0x00050), 0x7fb}, {W(0x0003a), 0x10}, {W(reg::gpu::kRbbmInt0Mask), 0x03d0e242}}));
+    CHECK(w.gpu.writes_to(W(0x00050)).size() == 1 && w.gpu.writes_to(W(0x0003a)).size() == 1);
+    // The fenced doorbell went through the GMU AHB fence status (6.2) as on GMU parts.
+    CHECK(w.gmu.read_count(w.g(adreno_gmu::reg::gmu::kGmuAhbFenceStatus)) > 0);
+  }
+  {
+    World w(0x06010200, "qcom,sm6150", true);   // a wrapper node
+    CHECK(w.ok && w.power == adreno_gmu::PowerControl::Wrapper && !w.gmu_part());
+    Run run(w);
+    CHECK(run.go().error == HwInitError::None);
+    CHECK(w.firmware.oob_log.empty() && w.gpu.writes_to(W(0x00050)).empty() && w.gpu.writes_to(W(0x0003a)).empty());
+  }
+  {
+    // The RGMU part needs the OOB object.
+    World w(0x06010200, "qcom,sm6150");
+    Run run(w);
+    run.in.oob = nullptr;
+    CHECK(run.go().error == HwInitError::BadInputs && w.gpu.write_count() == 0);
+  }
+}
+
 int main() {
   test_a650();
   test_a630();
@@ -638,6 +669,7 @@ int main() {
   test_zap_results();
   test_idle();
   test_allocation_failures();
+  test_a612_rgmu();
   if (g_failed) {
     printf("AdrenoA6xxHwInitTest: %d failed\n", g_failed);
     return 1;

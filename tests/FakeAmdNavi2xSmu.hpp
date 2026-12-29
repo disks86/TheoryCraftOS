@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <functional>
 #include <memory>
+#include <vector>
 #include "FakeAmdFwSmu.hpp"
 #include "FakeDriverTime.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xSmu.hpp"
@@ -92,6 +93,53 @@ struct Rig {
   SmuSetupStatus status = SmuSetupStatus::kNotNavi2x;
   std::unique_ptr<FakeAmdFwSmu> fake;
   std::unique_ptr<AmdNavi2xSmu> smu;
+};
+
+// A driver-interface version the back end accepts.
+inline uint32_t accepted_if_version(sw::Backend backend) {
+  for (uint32_t version = 0; version < 0x10000; ++version)
+    if (fw::check_driver_if_version(backend, version) != fw::IfVersionCheck::Mismatch) return version;
+  return 0;
+}
+
+// The answers of a PMFW that comes up (Sienna Cichlid layout): an accepted driver-interface version, GFXCLK fine-grained 500-2500 MHz,
+// UCLK four levels, SOCCLK's DPM off; and the start inputs (a power-play table of the back end's size, the thermal range -5 to 118 C).
+struct SmuPrimed {
+  explicit SmuPrimed(Rig& rig) {
+    const uint32_t if_version = accepted_if_version(rig.setup.traits.backend);
+    rig.output(sw::Message::GetDriverIfVersion, [if_version](uint32_t) { return if_version; });
+    uint64_t enabled = 0;
+    for (sw::Feature f : {sw::Feature::DpmGfxclk, sw::Feature::DpmUclk}) {
+      const uint8_t bit = rig.feature_bit(f);
+      enabled |= bit < 64 ? 1ull << bit : 0;   // 0xFF: the back end has no such feature
+    }
+    rig.output(sw::Message::GetEnabledSmuFeaturesLow, [enabled](uint32_t) { return static_cast<uint32_t>(enabled); });
+    rig.output(sw::Message::GetEnabledSmuFeaturesHigh, [enabled](uint32_t) { return static_cast<uint32_t>(enabled >> 32); });
+    rig.output(sw::Message::GetEnabledSmuFeatures, [enabled](uint32_t a) { return static_cast<uint32_t>(a ? enabled >> 32 : enabled); });
+    const uint32_t gfx = rig.clock_id(sw::Clock::Gfxclk), uclk = rig.clock_id(sw::Clock::Uclk);
+    rig.output(sw::Message::GetDpmFreqByIndex, [gfx, uclk](uint32_t a) -> uint32_t {
+      const uint32_t clock = a >> 16, level = a & 0xFF;
+      if (clock == gfx) return level == 0xFF ? 0x80000002u : level == 0 ? 500 : 2500;
+      if (clock == uclk) {
+        static const uint32_t kLevels[] = {96, 456, 772, 1000};
+        return level == 0xFF ? 4 : level < 4 ? kLevels[level] : 0;
+      }
+      return 0;
+    });
+    fw::SmuTableInfo info;
+    pp_bytes = 0x4000;
+    if (fw::swsmu_table(rig.setup.traits.backend, sw::Table::Pptable, &info) && info.size == fw::SmuTableSize::Fixed) pp_bytes = info.bytes;
+    pptable.assign(pp_bytes, 0x5A);
+    inputs.config.pptable = ConstByteView(pptable.data(), pptable.size());
+    inputs.thermal_known = true;
+    inputs.thermal_minimum_c = -5;
+    inputs.shutdown_c = 118;
+  }
+  SmuPrimed(const SmuPrimed&) = delete;
+  SmuPrimed& operator=(const SmuPrimed&) = delete;
+  std::vector<uint8_t> pptable;
+  uint32_t pp_bytes = 0;
+  SmuStartInputs inputs;
 };
 
 }  // namespace navi2xtest

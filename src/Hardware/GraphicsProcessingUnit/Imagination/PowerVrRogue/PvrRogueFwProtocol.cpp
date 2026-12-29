@@ -59,4 +59,49 @@ FwCommand make_power_off_command(bool forced) {
 
 FwCommand make_log_type_command() { return FwCommand(kccb::kLogTypeUpdate); }
 
+FwCommand make_zs_buffer_update(bool backing, uint32_t prbuffer_fw_address, bool done) {
+  FwCommand command(backing ? kccb::kZsBufferBackingUpdate : kccb::kZsBufferUnbackingUpdate);
+  const uint32_t base = RogueFwifKccbCmd::cmd_data_zs_buffer_backing_data.offset;
+  command.set32(base + fwif::RogueFwifZsbufferBackingData::zs_buffer_fw_addr.offset, prbuffer_fw_address);
+  command.set8(base + fwif::RogueFwifZsbufferBackingData::done.offset, done ? 1 : 0);
+  return command;
+}
+
+namespace {
+FwCommand make_slc_flush(uint32_t context_fw_address, bool dm_context, uint64_t address, uint64_t size, bool invalidate) {
+  using Slc = fwif::RogueFwifSlcflushinvaldata;
+  FwCommand command(kccb::kSlcFlushInval);
+  const uint32_t base = RogueFwifKccbCmd::cmd_data_slc_flush_inval_data.offset;
+  command.set32(base + Slc::context_fw_addr.offset, context_fw_address);
+  command.set8(base + Slc::inval.offset, invalidate ? 1 : 0);
+  command.set8(base + Slc::dm_context.offset, dm_context ? 1 : 0);
+  command.set64(base + Slc::address.offset, address);
+  command.set64(base + Slc::size.offset, size);
+  return command;
+}
+}  // namespace
+
+FwCommand make_slc_flush_context(uint32_t context_fw_address, bool invalidate) { return make_slc_flush(context_fw_address, true, 0, 0, invalidate); }
+
+FwCommand make_slc_flush_range(uint64_t address, uint64_t size, bool invalidate) { return make_slc_flush(0, false, address, size, invalidate); }
+
+FwCommand make_reg_config_command(RegConfigCommand kind, RegConfigType type, const RegConfigRecord& record) {
+  using Data = fwif::RogueFwifRegconfigData;
+  using Rec = fwif::RogueFwifRegCfgRec;
+  FwCommand command(kccb::kRegConfig);
+  const uint32_t base = RogueFwifKccbCmd::cmd_data_reg_config_data.offset;
+  command.set32(base + Data::cmd_type.offset, static_cast<uint32_t>(kind));
+  command.set32(base + Data::reg_config_type.offset, static_cast<uint32_t>(type));
+  command.set64(base + Data::reg_config.offset + Rec::sddr.offset, record.address);
+  command.set64(base + Data::reg_config.offset + Rec::mask.offset, record.mask);
+  command.set64(base + Data::reg_config.offset + Rec::value.offset, record.value);
+  return command;
+}
+
+FwCommand make_core_clock_change_command(uint32_t hertz) {
+  FwCommand command(kccb::kCoreClkSpeedChange);
+  command.set32(RogueFwifKccbCmd::cmd_data_core_clk_speed_change_data.offset + fwif::RogueFwifCoreclkspeedchangeData::new_clock_speed.offset, hertz);
+  return command;
+}
+
 }  // namespace hardware::pvr_rogue

@@ -296,6 +296,32 @@ void test_sdma() {
   CHECK(rig.loader.load_sdma_file(1, view(cut)) == DirectLoadStatus::kBadImage);
 }
 
+// The file forms take untrusted firmware files: every truncation is refused, and every single-bit flip either loads or is refused
+// without a read outside the file (the sanitizers watch).
+void test_file_truncation_and_flips() {
+  const Bytes payload = words({1, 2, 3, 4, 0xB0, 0xB1});
+  const Bytes cp = make_file(1, 0, 0x62, {0x20, 4, 2}, payload);
+  const Bytes sdma = make_file(1, 0, 0x50, {0, 0, 0, 0}, words({0xC0, 0xC1, 0xC2}));
+  for (size_t n = 0; n < cp.size(); ++n) {
+    Rig rig;
+    Bytes cut(cp.begin(), cp.begin() + static_cast<long>(n));
+    CHECK(rig.loader.load_cp_file(CpEngine::kPfp, view(cut)) != DirectLoadStatus::kOk);
+  }
+  for (size_t n = 0; n < sdma.size(); ++n) {
+    Rig rig;
+    Bytes cut(sdma.begin(), sdma.begin() + static_cast<long>(n));
+    CHECK(rig.loader.load_sdma_file(0, view(cut)) != DirectLoadStatus::kOk);
+  }
+  for (size_t bit = 0; bit < 64 * 8; ++bit) {
+    Rig rig;
+    Bytes a = cp, b = sdma;
+    if (bit / 8 < a.size()) a[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+    if (bit / 8 < b.size()) b[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+    (void)rig.loader.load_cp_file(CpEngine::kMec, view(a));
+    (void)rig.loader.load_sdma_file(0, view(b));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -303,6 +329,7 @@ int main() {
   test_rlc();
   test_cp_engines();
   test_sdma();
+  test_file_truncation_and_flips();
   if (g_failed) {
     printf("AmdNavi2xDirectLoadTest: %d failed\n", g_failed);
     return 1;

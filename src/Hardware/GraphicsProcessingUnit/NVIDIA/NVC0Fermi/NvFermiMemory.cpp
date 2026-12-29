@@ -210,6 +210,10 @@ NvFermiStatus NvFermiMemory::run(const NvFermiMemoryConfig& config) {
   const nvmf::NvMemFifoVram& vram = config.fb.vram;
   if (vram.heap_count == 0 || !vram_.initialize(mchip_, vram)) [[unlikely]] return NvFermiStatus::BadArgument;
   vram_ready_ = true;
+  buffer_sizes_ = UniquePointer<Dictionary<uint64_t, uint64_t>>::make(allocator_, allocator_);
+  // Room for the blocks of a typical run up front (USERD, runlists, contexts, the first buffers), so that allocate_vram rarely allocates
+  // host memory and a rolled-back start leaves the table as it found it.
+  if (!buffer_sizes_ || !buffer_sizes_->reserve(kTrackedBlocks)) [[unlikely]] return NvFermiStatus::NoSpace;
 
   // The instance range: the top of the lower heap, 64 KiB aligned.
   step_ = NvFermiMemoryStep::InstanceRange;
@@ -226,6 +230,7 @@ NvFermiStatus NvFermiMemory::run(const NvFermiMemoryConfig& config) {
   instance_vram_ = (heap.end() - instance_bytes) & ~(kInstanceAlign - 1);
   if (instance_vram_ < heap.start) [[unlikely]] return NvFermiStatus::NoSpace;
   if (!vram_.reserve(instance_vram_, instance_bytes)) [[unlikely]] return NvFermiStatus::NoSpace;
+  instance_reserved_ = instance_bytes;
   if (!instance_.initialize(instance_vram_, instance_bytes, config.instance_view)) [[unlikely]] return NvFermiStatus::BadArgument;
 
   status = start_bar2();
@@ -319,6 +324,7 @@ NvFermiStatus NvFermiMemory::start_comptags(const NvFermiMemoryConfig& config) {
   if (!ram.has_value()) [[unlikely]] return NvFermiStatus::NoSpace;
   comptag_ram_ = ram.value().address;
   comptag_allocated_ = true;
+  comptag_bytes_ = ram.value().bytes;
   status = nvf_comptag_base(plan_, comptag_ram_, &tag_base_);
   if (status != NvFermiStatus::Ok) [[unlikely]] return status;
   status = nvf_ltc_init(bar0_, ltc_, tag_base_, !big_page_64k_);
@@ -399,6 +405,10 @@ void NvFermiMemory::stop() {
   if (comptag_allocated_) (void)vram_.release(comptag_ram_);
   comptag_allocated_ = false;
   comptag_ram_ = 0;
+  comptag_bytes_ = 0;
+  instance_reserved_ = 0;
+  buffer_bytes_ = 0;
+  buffer_sizes_.reset();
   tag_base_ = 0;
   plan_ = NvFermiComptagPlan{};
   if (mchip_.known()) (void)tags_.initialize(mchip_, bar0_, 0, big_page_bytes());
@@ -414,12 +424,25 @@ void NvFermiMemory::stop() {
 
 Optional<nvmf::NvMemFifoVramBlock> NvFermiMemory::allocate_vram(const nvmf::NvMemFifoVramRequest& request) {
   if (step_ != NvFermiMemoryStep::Ready) [[unlikely]] return {};
-  return vram_.allocate(request);
+  const Optional<nvmf::NvMemFifoVramBlock> block = vram_.allocate(request);
+  if (!block.has_value()) return block;
+  if (!buffer_sizes_->put(block.value().address, block.value().bytes)) [[unlikely]] {
+    (void)vram_.release(block.value().address);
+    return {};
+  }
+  buffer_bytes_ += block.value().bytes;
+  return block;
 }
 
 bool NvFermiMemory::release_vram(uint64_t address) {
   if (step_ != NvFermiMemoryStep::Ready || (comptag_allocated_ && address == comptag_ram_)) [[unlikely]] return false;
-  return vram_.release(address);
+  const uint64_t* bytes = buffer_sizes_->find(address);
+  if (bytes == nullptr) [[unlikely]] return false;   // not a block of allocate_vram (the comptag RAM, a range never handed out)
+  const uint64_t size = *bytes;
+  if (!vram_.release(address)) [[unlikely]] return false;
+  (void)buffer_sizes_->remove(address);
+  buffer_bytes_ -= size;
+  return true;
 }
 
 NvFermiStatus NvFermiMemory::create_vm(NvFermiVm& vm, uint64_t bytes) {

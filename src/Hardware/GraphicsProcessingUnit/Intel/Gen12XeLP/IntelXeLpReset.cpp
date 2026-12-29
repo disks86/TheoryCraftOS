@@ -144,7 +144,11 @@ MemStatus lock_sfc(intel_mem::IntelMemUncore& uncore, const XeLpTopology& topolo
     if (MemStatus s = force_lock(uncore, vecs + reg::eng::kVecsSfcForcedLock, locks, count); s != MemStatus::Ok) [[unlikely]] return s;
     const bool acked = wait_bit(uncore, vecs + reg::eng::kVecsSfcLockAck, 1u, &dead);
     if (dead) [[unlikely]] return MemStatus::Dead;
-    if (acked) *sfc_bits |= sfc_bit;
+    if (!acked) return MemStatus::Ok;
+    // The SFC reset only if the enhancement box still holds it after the acknowledgement.
+    const uint32_t held = uncore.raw_read32(vecs + reg::eng::kVecsSfcUsage);
+    if (held == kAllOnes) [[unlikely]] return MemStatus::Dead;
+    if ((held & 1u) != 0) *sfc_bits |= sfc_bit;
     return MemStatus::Ok;
   }
   if (engine.engine_class == EngineClass::VideoEnhance) {

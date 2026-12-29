@@ -32,8 +32,8 @@
 namespace hardware::amd_navi4x {
 
 // --- 6.4 --------------------------------------------------------------------------------------------------------------------------------
-inline constexpr uint32_t kMaxShaderEngines = 4;   // section 17: 4 shader engines, 2 arrays per engine
-inline constexpr uint32_t kMaxArraysPerEngine = 2;
+inline constexpr uint32_t kDebugShaderEngines = 4;   // section 17: 4 shader engines, 2 arrays per engine
+inline constexpr uint32_t kDebugArraysPerEngine = 2;
 inline constexpr uint32_t kWaveIds = 32;           // SQ_IND_INDEX.WAVE_ID [4:0]
 inline constexpr uint32_t kWorkitemIds = 64;       // SQ_IND_INDEX.WORKITEM_ID [10:5]
 inline constexpr uint32_t kIndirectRegisters = 0x10000;   // SQ_IND_INDEX.INDEX [31:16]

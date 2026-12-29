@@ -152,6 +152,36 @@ void emit_acquire_mem_all(AmdCorePm4Writer& w) {
   w.word(kAcquireMemGcrAll);
 }
 
+SubmitStatus emit_shadow_binding(AmdCorePm4Writer& w, const ShadowBinding& b) {
+  constexpr uint64_t kAlignMask = kShadowBindingAlign - 1;
+  const bool aligned = ((b.shadow_gpu | b.gds_backup_gpu | b.csa_gpu) & kAlignMask) == 0;
+  const bool in_range = ((b.shadow_gpu | b.gds_backup_gpu | b.csa_gpu) >> 48) == 0;
+  if (!aligned || !in_range || (b.cond_exec_gpu & 3) != 0 || b.ib_vmid > 15 || (b.shadow_gpu == 0 && b.ib_vmid != 0) ||
+      w.generation() != amd_core::CpGeneration::kGfx11) [[unlikely]] {
+    w.refuse();
+    return SubmitStatus::kBadJob;
+  }
+  constexpr uint32_t kBodyWords = 8;
+  const Optional<uint32_t> count = w.cond_exec(b.cond_exec_gpu, false);
+  if (!count || w.room() < kBodyWords + 1) [[unlikely]] {
+    w.refuse();
+    return SubmitStatus::kNoRoom;
+  }
+  namespace q = g10::set_q_preemption_mode;
+  w.word(amd_core::pm4::type3_header(q::kOpcode, kBodyWords - 1));
+  // The low address words carry address bits [31:8] in place: the low byte is zero by the alignment check.
+  w.word(lo32(b.shadow_gpu));
+  w.word(hi32(b.shadow_gpu));
+  w.word(lo32(b.gds_backup_gpu));
+  w.word(hi32(b.gds_backup_gpu));
+  w.word(lo32(b.csa_gpu));
+  w.word(hi32(b.csa_gpu));
+  w.word(b.ib_vmid << q::kIbVmidShift);
+  w.word(static_cast<uint32_t>(q::kInitShadowMem.place(b.init_shadow ? 1 : 0)));
+  w.patch_cond_exec(*count);
+  return w.ok() ? SubmitStatus::kOk : SubmitStatus::kNoRoom;
+}
+
 namespace {
 
 // Reserves `words` on `ring`, runs `emit` on a writer over the reservation and commits it; nothing is committed on failure.

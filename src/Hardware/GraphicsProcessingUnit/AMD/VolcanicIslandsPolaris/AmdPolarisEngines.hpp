@@ -43,8 +43,10 @@
 #include "Hardware/Driver/DmaMemory.hpp"
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisAccess.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisAcp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisVirt.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisCp.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisDisplay.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisFirmwareSet.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisGfx.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisGfxGating.hpp"
@@ -96,6 +98,10 @@ struct EngineConfig {
   bool sriov_capable_bios = false;      // 8.4: the MC firmware is skipped
   // Test and recovery aids: the IB tests of 10.8 after the ring tests (on by default, as 18 item 11 asks).
   bool ib_tests = true;
+  // 13.4: the audio co-processor of Carrizo and Stoney is started after the graphics engines (it needs the SMU for its power
+  // messages) and stopped before them. Off: the block is left as the BIOS left it.
+  bool acp = true;
+  AcpConfig acp_config;
 };
 
 // The VRAM the unit keeps (the GART table of the chip's window and one scratch page), rounded to 64 KiB.
@@ -110,6 +116,13 @@ struct EngineCounters {
   uint64_t gating_failures = 0;
   GatingStatus last_gating_status = GatingStatus::Done;
   const char* last_gating_step = nullptr;
+  // 13.4: the last result of the ACP's start, stop, suspend or resume (NotPresent: no ACP, a virtual function, or switched off). An
+  // ACP failure does not fail the bring-up: the GPU runs without the audio co-processor.
+  AcpStatus acp_status = AcpStatus::NotPresent;
+  uint64_t acp_interrupts = 0;
+  // 12: display interrupts routed to the listener (sources 7 to 24 and 42), and display-source entries whose source data the
+  // KernelRegisters companion does not list (dropped).
+  uint64_t display_interrupts = 0, display_unrecognised = 0;
 };
 
 class AmdPolarisEngines {
@@ -151,6 +164,7 @@ class AmdPolarisEngines {
     copy.gating_failures = gating_record_.gating_failures;
     copy.last_gating_status = gating_record_.last_gating_status;
     copy.last_gating_step = gating_record_.last_gating_step;
+    copy.acp_status = gating_record_.acp_status;
     return copy;
   }
 
@@ -160,6 +174,21 @@ class AmdPolarisEngines {
   AmdPolarisIh& ih() { return ih_; }
   AmdPolarisGart* gart() { return gart_.has_value() ? &gart_.value() : nullptr; }
   AmdPolarisVirt& virt() { return virt_; }
+  // 13.4: the audio co-processor (streams are configured by the audio side through it) and the routine that receives each of its
+  // interrupts (source 162), called from process_interrupts() after the ACP acknowledged them. Set it before start().
+  AmdPolarisAcp& acp() { return acp_; }
+  void set_acp_listener(void (*routine)(void* context, const AcpInterrupt& interrupt), void* context) {
+    acp_listener_ = routine;
+    acp_listener_context_ = context;
+  }
+  // 12: the routine that receives every display interrupt (V-update, page flip, vertical, external timing, hot-plug, HPD RX), called from
+  // process_interrupts(). The display driver acknowledges each one in the DCE. The sources are attached on chips with display
+  // controllers (not Topaz) outside a virtual function, while a listener is set or not (an entry without a listener is counted only).
+  // Set it before start().
+  void set_display_listener(void (*routine)(void* context, const DisplayInterrupt& interrupt), void* context) {
+    display_listener_ = routine;
+    display_listener_context_ = context;
+  }
   bool virtual_function() const { return virt_.active(); }
   const GfxConstants& constants() const { return constants_; }
   const GatingContext& gating() const { return gating_; }
@@ -182,6 +211,14 @@ class AmdPolarisEngines {
   void save_gart_table();
   [[nodiscard]] bool recover_virtual_locked(bool host);
   static void on_vm_fault(void* context, const IhEntry& entry);
+  static void on_acp(void* context, const IhEntry& entry);
+  static void on_display(void* context, const IhEntry& entry);
+  bool display_wanted() const;
+  [[nodiscard]] bool attach_display_sources();
+  void detach_display_sources();
+  bool acp_wanted() const;
+  void start_acp(bool resume);
+  void record_acp(AcpStatus status);
 
   allocators::IAllocator& allocator_;
   AmdPolarisAccess& access_;
@@ -232,6 +269,20 @@ class AmdPolarisEngines {
   AmdPolarisSdma sdma_;
   AmdPolarisSdmaRingMemory sdma_memory_[kSdmaMaxEngines];
   bool sdma_started_ = false;
+
+  // Audio co-processor (13.4).
+  AmdPolarisAcp acp_;
+  IhHandler acp_handler_{&AmdPolarisEngines::on_acp, this};
+  bool acp_attached_ = false;
+  bool acp_suspended_ = false;
+  void (*acp_listener_)(void*, const AcpInterrupt&) = nullptr;
+  void* acp_listener_context_ = nullptr;
+
+  // Display interrupts (12).
+  IhHandler display_handler_{&AmdPolarisEngines::on_display, this};
+  bool display_attached_ = false;
+  void (*display_listener_)(void*, const DisplayInterrupt&) = nullptr;
+  void* display_listener_context_ = nullptr;
 
   // Power (15).
   GatingContext gating_;

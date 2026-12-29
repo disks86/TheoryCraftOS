@@ -27,6 +27,7 @@
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Device.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50GraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Pci.hpp"
 #include "Kernel/Thread.hpp"
 #include "Utility/Optional.hpp"
@@ -85,6 +86,10 @@ class Nv50Instance final : public driver::IDriverInstance, public IGpuProbe {
     // memory for the copy) is stopped and started again on resume.
     // The devinit state does not survive the sleep (VideoBios resume rule): resume runs the init scripts again where it says so.
     repost_ = nv_vbios::resume_action(chipset_, nv_vbios::NvVbiosSleep::Suspend) == nv_vbios::NvVbiosResumeAction::Post;
+#if defined(NV50_GRAPHICS_DEVICE)
+    // The images live in VRAM, which the sleep does not keep: copied out first (a device that cannot copy them loses its 3D device).
+    if (graphics_ && !graphics_->suspend()) [[unlikely]] graphics_.reset();
+#endif
     if (device_ && device_->running() && device_->suspend()) {
       const uint16_t pm = context_.services.pci != nullptr
                               ? context_.services.pci->find_capability(context_.pci_device.address, kPciCapPowerManagement)
@@ -110,7 +115,12 @@ class Nv50Instance final : public driver::IDriverInstance, public IGpuProbe {
         // The message was lost with the function's state: program it again before arming.
         INv50MessageTarget* messages = nullptr;
         if (msi_.has_value() && msi_.value().program_message(vector_)) messages = &msi_.value();
-        if (device_->enable_interrupts(messages)) return true;
+        if (device_->enable_interrupts(messages)) {
+#if defined(NV50_GRAPHICS_DEVICE)
+          if (graphics_ && !graphics_->resume()) [[unlikely]] graphics_.reset();
+#endif
+          return true;
+        }
       }
       // Whatever failed, start from scratch.
       tear_down();
@@ -121,6 +131,11 @@ class Nv50Instance final : public driver::IDriverInstance, public IGpuProbe {
     return ok;
   }
   IGpuProbe* probe() override { return device_ && !device_->suspended() ? this : nullptr; }
+#if defined(NV50_GRAPHICS_DEVICE)
+  graphics::IGraphicsDevice* graphics_device() override {
+    return graphics_ && graphics_->ready() && device_ && !device_->suspended() ? graphics_.get() : nullptr;
+  }
+#endif
 
   // IGpuProbe: the device is already running when the pool asks.
   uint64_t vram_bytes() const override { return device_ ? device_->fb().vram.size : 0; }
@@ -178,7 +193,30 @@ class Nv50Instance final : public driver::IDriverInstance, public IGpuProbe {
       const char* text = device_->status();
       return refuse(text);
     }
+    start_graphics();
     return true;
+  }
+
+  // The 3D device (G4) on the running device; the driver runs without it when it cannot start (out of memory, a hung PGRAPH).
+  void start_graphics() {
+#if defined(NV50_GRAPHICS_DEVICE)
+    // VRAM for its images: above the boot framebuffer that the firmware's display still scans out (its size is not known here: the first
+    // 64 MiB, a quarter of a smaller board, are left to it; status file R9), up to the instance heap.
+    const nv_memfifo::NvMemFifoVram& vram = device_->fb().vram;
+    if (vram.heap_count == 0 || device_->instmem() == nullptr) [[unlikely]] return;
+    const uint64_t kReserve = uint64_t{64} << 20;
+    uint64_t start = vram.size / 4 < kReserve ? vram.size / 4 : kReserve;
+    start = start < vram.heaps[0].start ? vram.heaps[0].start : start;
+    start = (start + 0xffff) & ~uint64_t{0xffff};
+    const uint64_t end = device_->instmem()->config().heap_address;
+    if (end <= start || end - start < (uint64_t{16} << 20)) [[unlikely]] return;
+    Nv50GdConfig config;
+    config.vram_start = start;
+    config.vram_bytes = (end - start) & ~uint64_t{0xffff};
+    graphics_ = UniquePointer<Nv50GraphicsDevice>::make(*context_.services.allocator, *context_.services.allocator, *device_,
+                                                        *context_.services.time, config);
+    if (graphics_ && !graphics_->initialize()) [[unlikely]] graphics_.reset();
+#endif
   }
 
   // Section 4: MSI unless the chip, the board or the host forbids it, and only with a message line and a working capability; the line is
@@ -203,6 +241,9 @@ class Nv50Instance final : public driver::IDriverInstance, public IGpuProbe {
   }
 
   void tear_down() {
+#if defined(NV50_GRAPHICS_DEVICE)
+    graphics_.reset();   // (its channel and memory go while the device still runs)
+#endif
     if (device_) device_->stop();
     if (attached_) {
       context_.services.interrupts->detach(line_, &Nv50Device::interrupt_entry, device_.get());
@@ -223,6 +264,9 @@ class Nv50Instance final : public driver::IDriverInstance, public IGpuProbe {
   driver::MmioRegisterSpace bar0_storage_;
   Optional<Nv50MappedWindows> windows_;
   UniquePointer<Nv50Device> device_;
+#if defined(NV50_GRAPHICS_DEVICE)
+  UniquePointer<Nv50GraphicsDevice> graphics_;   // (declared after the device it uses)
+#endif
   Optional<Nv50PciMsi> msi_;
   uint32_t line_ = 0;
   uint32_t vector_ = 0;

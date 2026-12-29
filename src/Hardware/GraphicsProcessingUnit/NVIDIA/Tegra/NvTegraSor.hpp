@@ -125,8 +125,8 @@ class INvTegraSorPanel {
   ~INvTegraSorPanel() = default;
 };
 
-// What the SOR drives (12.11 "connector type"): no AUX channel: HDMI; AUX with a panel: eDP; otherwise DP.
-enum class NvTegraSorConnector : uint8_t { Hdmi, Dp, Edp };
+// What the SOR drives (12.11 "connector type", 12.14): no AUX channel: HDMI, or LVDS with a panel; AUX with a panel: eDP; otherwise DP.
+enum class NvTegraSorConnector : uint8_t { Hdmi, Dp, Edp, Lvds };
 
 struct NvTegraSorHdmiSink {
   NvTegraMode mode;
@@ -143,6 +143,16 @@ struct NvTegraSorDpSink {
   uint32_t bpc = 8;
   uint64_t output_lut = 0;        // nvdisplay: as above
 };
+
+// An LVDS panel on the Tegra124/132 SOR (12.14): link A only, 18-bit (6 bpc) or 24-bit (8 bpc).
+struct NvTegraSorLvdsSink {
+  NvTegraMode mode;
+  uint32_t bpc = 8;
+  bool fourth_pair = false;    // an 18-bit panel that uses data pair A3 anyway (24-bit panels always do)
+};
+
+// SOR_LVDS for a sink (12.14 step 8): link A active, UPPER, link B (clock and data) powered down, A0-A2 on, A3 on unless 18-bit without the pair.
+uint32_t sor_lvds_value(const NvTegraSorLvdsSink& sink);
 
 // The DP link as the last enable found it.
 struct NvTegraSorDpLink {
@@ -185,6 +195,7 @@ class NvTegraSor {
 
   // False (nothing touched) when the configuration lacks what the SOR needs, the SoC has no SOR or the index is out of range.
   [[nodiscard]] bool initialize(const Config& config);
+  bool initialized() const { return initialized_; }
 
   // 15.1 init: reset asserted, clock on, 1-3 ms, reset released; the supplies "avdd-io-hdmi-dp" and "vdd-hdmi-dp-pll"; "safe" and "dp" on. -EIO (undone).
   [[nodiscard]] int start();
@@ -198,10 +209,14 @@ class NvTegraSor {
   [[nodiscard]] int enable_hdmi(NvTegraDc& dc, const NvTegraSorHdmiSink& sink);
   // 12.11 DP/eDP enable. -ERANGE: no link of the sink carries the mode; -EIO: the sink's DPCD could not be read or the panel refused.
   [[nodiscard]] int enable_dp(NvTegraDc& dc, const NvTegraSorDpSink& sink);
+  // 12.14 LVDS enable (Tegra124/132, a panel and no AUX channel) on an enabled legacy head driving NvTegraDcOutput::Sor. -EINVAL: no LVDS on this
+  // SOR, another connector, an nvdisplay head, a depth other than 6 or 8 bpc, a mode the head timing cannot hold; -EIO: the panel refused.
+  [[nodiscard]] int enable_lvds(NvTegraDc& dc, const NvTegraSorLvdsSink& sink);
   // The disable sequence of the enabled protocol (12.11). The head stays enabled; disable it afterwards.
   [[nodiscard]] int disable();
   bool enabled() const { return __atomic_load_n(&enabled_, __ATOMIC_ACQUIRE); }
   bool hdmi() const { return hdmi_; }
+  bool lvds() const { return lvds_; }
   const NvTegraSorDpLink& dp_link() const { return link_; }
   bool scrambling() const { return scrambling_; }
 
@@ -288,6 +303,10 @@ class NvTegraSor {
   [[nodiscard]] int disable_locked();
   [[nodiscard]] int hdmi_disable();
   [[nodiscard]] int dp_disable();
+  // LVDS
+  [[nodiscard]] int lvds_program(NvTegraDc& dc);
+  [[nodiscard]] int lvds_attach();
+  [[nodiscard]] int lvds_disable();
 
   Config config_;
   const NvTegraSorChip* chip_ = nullptr;
@@ -303,6 +322,7 @@ class NvTegraSor {
   bool powered_ = false;          // read by the fast routine
   bool enabled_ = false;
   bool hdmi_ = false;
+  bool lvds_ = false;
   bool sleeping_ = false;
   bool resume_enabled_ = false;
   bool attached_ = false;
@@ -322,6 +342,7 @@ class NvTegraSor {
   NvTegraDc* dc_ = nullptr;
   NvTegraSorHdmiSink hdmi_sink_;
   NvTegraSorDpSink dp_sink_;
+  NvTegraSorLvdsSink lvds_sink_;
   NvTegraSorDpLink link_;
   // The training requests of the lanes in use (levels 0..3).
   uint8_t vs_[kSorLanes] = {}, pe_[kSorLanes] = {}, pc_[kSorLanes] = {};

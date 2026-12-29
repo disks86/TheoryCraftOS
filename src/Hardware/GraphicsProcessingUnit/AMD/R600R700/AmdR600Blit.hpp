@@ -94,6 +94,7 @@ struct AmdR600BlitSurface {
   // Depth metadata (HTILE of level 0, 9.5).
   bool htile = false;
   AmdR600BufferRef htile_at;
+  AmdR600F32 depth_clear_value = kF32One;   // the value DB_DEPTH_CLEAR holds for this buffer's HTILE (its last fast clear)
 };
 
 // A box of a level: x, y in pixels; z the first layer, face or slice; w, h, d its size.
@@ -164,7 +165,8 @@ struct AmdR600DepthFlushResult {
 
 class AmdR600Blitter {
  public:
-  AmdR600Blitter(const AmdR600Chip& chip, const AmdR600BlitShaders& shaders);
+  // `tiling`: the chip's tiling configuration (7.5/7.6), for the R6xx resolve's scratch CMASK and FMASK.
+  AmdR600Blitter(const AmdR600Chip& chip, const AmdR600Tiling& tiling, const AmdR600BlitShaders& shaders);
 
   // Depth decompression of `layers` of `level`: in place when the buffer is samplable, else a copy into `flushed` (a colour-layout
   // surface of the same format and size; may be nullptr only for samplable buffers). `stencil`: the stencil aspect (in place).
@@ -203,24 +205,28 @@ class AmdR600Blitter {
   };
   [[nodiscard]] AmdR600BlitStatus draw_rect(AmdR600CommandStream& cs, AmdR600UploadArena& upload, const Rect& rect, AmdR600F32 depth,
                                             uint32_t target_width, uint32_t target_height, bool predicated);
-  void bind_programs(AmdR600CommandStream& cs, const AmdR600BlitProgram& ps, uint32_t colour_exports, bool exports_depth,
-                     bool reads_parameter);
-  void common_state(AmdR600CommandStream& cs, uint32_t samples, uint8_t sample_mask);
+  void bind_programs(AmdR600CommandStream& cs, const AmdR600BlitProgram& fetch, const AmdR600BlitProgram& vertex,
+                     const AmdR600BlitProgram& ps, uint32_t colour_exports, bool exports_depth, bool reads_parameter);
+  void common_state(AmdR600CommandStream& cs, uint32_t samples, uint8_t sample_mask, bool discard);
+  void unbind_colour_from(AmdR600CommandStream& cs, uint32_t first);
+  void helper_depth_state(AmdR600CommandStream& cs, bool htile);
+  void colour_blend(AmdR600CommandStream& cs, uint32_t colour_mask);
   [[nodiscard]] bool colour_target(AmdR600CommandStream& cs, uint32_t n, const AmdR600BlitSurface& s, uint32_t level, uint32_t first,
                                    uint32_t last, AmdR600FormatId format) const;
   [[nodiscard]] bool depth_target(AmdR600CommandStream& cs, const AmdR600BlitSurface& s, uint32_t level, uint32_t first,
-                                  uint32_t last) const;
+                                  uint32_t last, AmdR600F32 clear_value) const;
   [[nodiscard]] bool texture_view(const AmdR600BlitSurface& s, uint32_t level, AmdR600FormatId format, uint32_t divide_x,
                                   uint32_t divide_y, AmdR600TextureView* view) const;
   [[nodiscard]] AmdR600BlitStatus copy_layers(AmdR600CommandStream& cs, AmdR600UploadArena& upload, const AmdR600BlitSurface& dst,
                                               uint32_t dst_level, const AmdR600Box& dst_box, const AmdR600BlitSurface& src,
                                               uint32_t src_level, const AmdR600Box& src_box, AmdR600FormatId dst_format,
                                               AmdR600FormatId src_format, uint32_t divide_x, uint32_t divide_y, bool linear,
-                                              bool predicated, bool exact);
+                                              bool predicated);
   AmdR600BlitStatus stream_status(const AmdR600CommandStream& cs) const;
   bool rv6x0_depth_quirk() const;
 
   const AmdR600Chip& chip_;
+  const AmdR600Tiling& tiling_;
   const AmdR600BlitShaders& shaders_;
 };
 

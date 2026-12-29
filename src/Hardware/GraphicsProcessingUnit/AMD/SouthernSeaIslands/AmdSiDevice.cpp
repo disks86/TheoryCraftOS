@@ -41,6 +41,7 @@ void AmdSiDevice::release() {
   if (engines_) engines_->stop();
   engines_ = UniquePointer<AmdSiEngines>();
   firmware_ = UniquePointer<AmdSiFirmware>();
+  vbios_ = UniquePointer<AmdSiVbios>();
   smc_ = UniquePointer<AmdSiSmc>();
   access_ = UniquePointer<AmdSiRegisterAccess>();
   bar_ = vram_ = doorbells_ = nullptr;
@@ -137,17 +138,73 @@ PostAction AmdSiDevice::post_decision() {
   return facts_.post;
 }
 
-bool AmdSiDevice::posted_check() {
-  if (post_decision() == PostAction::None) return true;
-  // ASIC_Init (and the forced reset before it) run the video BIOS's command tables: the AtomBios unit's work (checklist D4b).
-  return fail(facts_.post == PostAction::Post ? "not posted (ASIC_Init needs AtomBios)" : "needs a reset and ASIC_Init (AtomBios)");
+// 7.1 steps 1 and 2: the video BIOS, the reset amdgpu forces before init (15.6 step 4), and ASIC_Init when the card is not posted. amdgpu
+// refuses a GPU whose video BIOS it cannot find ("Unable to locate a BIOS ROM"); so does this, posted or not.
+bool AmdSiDevice::bring_up_vbios() {
+  const driver::DriverServices& services = context_.services;
+  const PciAddress address = context_.pci_device.address;
+  const ChipInfo& info = chip_info(facts_.identity.chip);
+  const PostAction action = post_decision();
+  vbios_ = UniquePointer<AmdSiVbios>::make(*services.allocator, *services.allocator, *access_, *services.pci, address);
+  if (!vbios_) [[unlikely]] return fail("out of memory");
+  AmdSiVbiosSources sources(services, address, *access_, info, options_.platform_vbios);
+  const bool bar0 = services.pci->memory_bar(address, kFramebufferBar) != 0;
+  const VbiosStatus loaded = vbios_->load(sources, info, action == PostAction::None, bar0);
+  if (loaded != VbiosStatus::Ok) [[unlikely]] return fail(vbios_status_name(loaded));
+  if (action == PostAction::None) return true;
+  if (action == PostAction::ResetAndPost && !boot_reset()) [[unlikely]] return false;
+  return post_card("not posted after ASIC_Init");
+}
+
+bool AmdSiDevice::boot_reset() {
+  const driver::DriverServices& services = context_.services;
+  const ChipInfo& info = chip_info(facts_.identity.chip);
+  FullResetFacts reset;
+  // PowerPlay is not running at this point of the bring-up (and DPM is checklist J5): a BACO request would do nothing (15.6 step 2), so
+  // the method test sees it inactive and picks the configuration reset.
+  reset.powerplay_active = false;
+  reset.powerplay_baco_capability = vbios_->facts().powerplay_baco;
+  reset.cc_bif_bx_fusestrap0 = info.apu ? 0 : access_->read(kCcBifBxFusestrap0);
+  facts_.boot_reset = full_reset_method(info, facts_.identity.chip, reset);
+  switch (facts_.boot_reset) {
+    case FullResetMethod::None:
+      return true;
+    case FullResetMethod::Baco: {
+      AmdSiBaco baco(*access_, facts_.identity.chip);
+      const BacoResult result = baco.reset();
+      if (result.status != BacoStatus::Done && result.status != BacoStatus::AlreadyInState) [[unlikely]] {
+        return fail_text("BACO reset failed", baco_status_name(result.status));
+      }
+      return true;
+    }
+    case FullResetMethod::PciConfig: {
+      AmdSiRlc rlc(*access_, facts_.identity.chip);
+      AmdSiCp cp(*access_, facts_.identity.chip);
+      const PciResetResult result = pci_config_reset(*access_, info, *services.pci, context_.pci_device.address, rlc, cp, options_.display, nullptr);
+      if (result.status != PciResetStatus::Done) [[unlikely]] return fail_text("reset before init failed", pci_reset_status_name(result.status));
+      return true;
+    }
+  }
+  return true;
+}
+
+// ASIC_Init, then the facts again (CONFIG_MEMSIZE, the FB range and the memory type are what the post set up).
+bool AmdSiDevice::post_card(const char* when) {
+  amd_atom::AtomRun run;
+  const VbiosStatus posted = vbios_->post(&run);
+  if (posted != VbiosStatus::Ok) [[unlikely]] {
+    return fail_text(vbios_status_name(posted), posted == VbiosStatus::PostFailed ? amd_atom::atom_error_name(run.error) : "");
+  }
+  if (!read_facts()) [[unlikely]] return fail("not answering after ASIC_Init");
+  if (amd_atom::needs_post_memsize(access_->read(g6::kConfigMemsize))) [[unlikely]] return fail(when);
+  facts_.posted_by_driver = true;
+  return true;
 }
 
 bool AmdSiDevice::start_engines() {
   const driver::DriverServices& services = context_.services;
   const PciDeviceInfo& pci = context_.pci_device;
   const ChipInfo& info = chip_info(facts_.identity.chip);
-  if (!posted_check()) [[unlikely]] return false;
   // 8.1: every image before anything is written, so that a machine without them (the first offer, before the file system is mounted:
   // DriverArchitecture.md 12) is left as the firmware set it up.
   firmware_ = UniquePointer<AmdSiFirmware>::make(*services.allocator, *services.allocator);
@@ -161,6 +218,13 @@ bool AmdSiDevice::start_engines() {
   const AmdSiFirmware::Result loaded = firmware_->load(*services.firmware, selection, mc_already);
   if (loaded.error != FirmwareError::None) [[unlikely]] return fail_text(firmware_error_name(loaded.error), loaded.name.c_str());
   if (!info.apu && loaded.mc_missing && !mc_already) [[unlikely]] return fail("MC microcode missing");
+  if (!bring_up_vbios()) [[unlikely]] return false;
+  // A card the driver posted shows its memory vendor only now (MC_SEQ_MISC0, 8.1's si58 variant): the files are chosen again when it changed.
+  if (facts_.posted_by_driver && facts_.mc_seq_misc0 != selection.mc_seq_misc0) {
+    selection.mc_seq_misc0 = facts_.mc_seq_misc0;
+    const AmdSiFirmware::Result again = firmware_->load(*services.firmware, selection, !info.apu && mc_running(*access_));
+    if (again.error != FirmwareError::None) [[unlikely]] return fail_text(firmware_error_name(again.error), again.name.c_str());
+  }
   // The windows: video memory (BAR 0, or the APU's carve-out in system memory, 9.7) and the GFX7 doorbells (6.5).
   const uint64_t window = facts_.vram_bytes < kVramWindowMaxBytes ? facts_.vram_bytes : kVramWindowMaxBytes;
   const uint64_t vram_base =
@@ -224,10 +288,21 @@ bool AmdSiDevice::resume() {
     status_ = "identified";
     return true;
   }
-  // 15.7: ASIC_Init (when the card lost its post) and then all of section 7 from the golden registers.
+  // 15.7: ASIC_Init when the card lost its post (amdgpu tests first, AtomBios.md 15.7; the reset before init is a load-time rule), and then
+  // all of section 7 from the golden registers.
+  facts_.posted_by_driver = false;
   if (post_decision() != PostAction::None) [[unlikely]] {
-    status_ = "not posted after resume (ASIC_Init needs AtomBios)";
-    return false;
+    if (!vbios_ || !vbios_->loaded()) [[unlikely]] {
+      status_ = "not posted after resume (no video BIOS)";
+      return false;
+    }
+    amd_atom::AtomRun run;
+    const VbiosStatus posted = vbios_->post(&run);
+    if (posted != VbiosStatus::Ok || !read_facts() || amd_atom::needs_post_memsize(access_->read(g6::kConfigMemsize))) [[unlikely]] {
+      status_ = "not posted after resume (ASIC_Init failed)";
+      return false;
+    }
+    facts_.posted_by_driver = true;
   }
   __atomic_store_n(&engines_published_, engines_.get(), __ATOMIC_RELEASE);
   const EngineStatus status = engines_->start(options_.engine, line_attached_);

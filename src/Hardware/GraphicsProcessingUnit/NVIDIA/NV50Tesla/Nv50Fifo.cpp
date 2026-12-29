@@ -543,6 +543,18 @@ Nv50Fifo::Object* Nv50Fifo::find_object(Channel& c, uint32_t handle) {
   return nullptr;
 }
 
+Optional<uint32_t> Nv50Fifo::dma_object(uint32_t id, uint32_t handle) const {
+  const Channel* c = channel(id);
+  if (c == nullptr) [[unlikely]] return {};
+  for (const Object& o : c->objects) {
+    if (o.handle != handle) continue;
+    const bool dma = o.cls == mf::kNvmfDmaFromMemory || o.cls == mf::kNvmfDmaToMemory || o.cls == mf::kNvmfDmaInMemory;
+    if (!dma || o.software || o.offset == 0 || (o.offset >> 4) > 0xffff) [[unlikely]] return {};
+    return static_cast<uint32_t>(o.offset >> 4);
+  }
+  return {};
+}
+
 Nv50FifoStatus Nv50Fifo::insert(Channel& c, uint32_t id, uint32_t handle, uint32_t engine, Optional<uint32_t> instance, const Object& object) {
   if (!c.objects.reserve(c.objects.count() + 1)) [[unlikely]] return S::OutOfMemory;
   const S paused = pause();

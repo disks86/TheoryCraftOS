@@ -31,7 +31,9 @@
 //          (11) the L3 MOCS table and the verification of what was written, (12) a kernel context per engine with a first request (the
 //          16.3 block on the render engine) that is run to completion and saved as the engine class's default image.
 //   13     interrupts enabled (14.2), RC6 (15.1), RPS (15.2).
-//   14     the display is not this class's (the display unit; checklist M).
+//   9 (8)  only when IclGtOptions::uc asks for it: the GuC and HuC (IntelIclUc), loaded once the GT runs, because the GuC's golden
+//          contexts (GuCHuC.md 7.1 step 6.5) are the default images of step 12. A GuC that does not load leaves the GT on execlists.
+//   14     the display is not this class's: IntelIclDisplay brings it up after start() and links itself in (set_display()).
 //
 // A failing step undoes what came before it (nothing left enabled, every buffer released): failed_step() names it.
 //
@@ -56,6 +58,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen11IceLake/IntelIclPower.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen11IceLake/IntelIclReset.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen11IceLake/IntelIclScheduler.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen11IceLake/IntelIclUc.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen11IceLake/IntelIclWorkarounds.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemGt.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemMcr.hpp"
@@ -89,6 +92,21 @@ struct IclFirmwareFramebuffer {
 // Invalid for a plane with a tiling the unit cannot size (the whole GGTT is then kept as it is: the caller must not clear it).
 [[nodiscard]] intel_mem::MemStatus read_firmware_framebuffer(driver::IRegisterSpace& mmio, IclFirmwareFramebuffer* out);
 
+// ---------------------------------------------------------------- the display's side of the shared interrupt (14.1, 12.8)
+
+// What the GT's interrupt thread half calls when the display unit runs (IntelIclDisplay): the display's own routine for the shared
+// master register (DisplaySkylakeAndLater's handler: it reads the master, hands the GT bits it finds to IGtInterrupts, services
+// DISPLAY_INT_CTL and GU_MISC and enables the master again), then the display's thread half.
+class IIclDisplayLink {
+ public:
+  virtual void display_interrupt() = 0;
+  virtual void display_service() = 0;
+
+ protected:
+  IIclDisplayLink() = default;
+  ~IIclDisplayLink() = default;
+};
+
 // ---------------------------------------------------------------- the GT
 
 struct IclGtResources {
@@ -98,6 +116,7 @@ struct IclGtResources {
   IclBusResources bus;                         // BAR sizes and the configuration space
   driver::ITimeSource* time = nullptr;
   allocators::IAllocator* allocator = nullptr;
+  driver::IFirmwareSource* firmware = nullptr;  // the GuC and HuC files (only read when options.uc.load is set)
 };
 
 struct IclGtOptions {
@@ -106,6 +125,7 @@ struct IclGtOptions {
   uint64_t request_timeout_us = 2'000'000;      // the heartbeat's deadline for one request (10.8)
   uint64_t poll_interval_us = 100;
   bool opregion = false;                        // 14.2 enable step 6: GU_MISC bit 27
+  IclUcOptions uc;                              // 8: GuC and HuC (off by default)
 };
 
 enum class IclGtStep : uint8_t {
@@ -125,7 +145,7 @@ enum class IclGtStep : uint8_t {
 };
 const char* gt_step_name(IclGtStep step);
 
-class IntelIclGt final : private intel_mem::IIntelMemGtHooks {
+class IntelIclGt final : private intel_mem::IIntelMemGtHooks, private IIclUcHost {
  public:
   IntelIclGt(const IclGtResources& resources, const IclGtOptions& options);
   ~IntelIclGt() { stop(); }
@@ -153,6 +173,15 @@ class IntelIclGt final : private intel_mem::IIntelMemGtHooks {
   static bool fast_routine(void* context) { return static_cast<IntelIclGt*>(context)->on_interrupt(); }
   // Wait loops: the fast routine by hand when no line delivers it, then the thread half when no thread runs it.
   void poll();
+
+  // The display unit (checklist M): from now on (null: no longer) the thread half hands display events to `link`, and the interrupt tree
+  // leaves DISPLAY_INT_CTL and GU_MISC to it. NotReady unless running. Waits for a thread half in progress.
+  [[nodiscard]] intel_mem::MemStatus set_display(IIclDisplayLink* link);
+  // GT bits of the master register that the display's routine read (IGtInterrupts): serviced by the next thread half.
+  void defer_interrupts(uint32_t master);
+  // The display asked for its thread half (IIntelDisplaySklHost::request_service).
+  void request_display_service();
+  uint32_t display_services() const { return __atomic_load_n(&display_services_, __ATOMIC_RELAXED); }
 
   // A kernel request on `engine`'s kernel context: `request` as emit_request() takes it (sequence, addresses and the context workaround
   // flag are filled in here). `*fence` gets its fence on the engine's scheduler. NotReady unless running; Unsupported for an engine the
@@ -187,6 +216,15 @@ class IntelIclGt final : private intel_mem::IIntelMemGtHooks {
   IntelIclPower* power();
   intel_mem::IntelMemGgtt* ggtt();
   intel_mem::IntelMemUncore* uncore();
+  // The address space every kernel context runs in (10.2 PDP0): user batches and the buffers they name are mapped here. Not
+  // synchronized: one owner maps and unmaps (the 3D device, IntelIclGraphicsDevice, which keeps to its own address range).
+  IntelIclPpgtt* ppgtt();
+  // The GuC and HuC (null unless IclGtOptions::uc.load was set and the GT runs); uc_state() says why the GT runs without them.
+  IntelIclUc* uc();
+  IclUcState uc_state() const { return static_cast<IclUcState>(__atomic_load_n(&uc_state_, __ATOMIC_ACQUIRE)); }
+  // I915_PARAM_HUC_STATUS (IclI915Inputs::huc_status): the GuC/HuC unit's value; -EOPNOTSUPP when the GuC is not wanted (the
+  // reference's Gen11 default), -ENOMEM when it was wanted but its objects could not be allocated.
+  int32_t huc_status();
 
  private:
   // Everything that exists only while the GT is up: built after the topology is known.
@@ -208,6 +246,12 @@ class IntelIclGt final : private intel_mem::IIntelMemGtHooks {
   [[nodiscard]] intel_mem::MemStatus create_golden_contexts() override;
   void stop_engines() override;
   void unload_firmware() override;
+  // IIclUcHost
+  ConstByteView uc_default_image(IclEngine engine) const override { return default_image(engine); }
+  void uc_reset_wanted() override;
+
+  void start_uc();
+  void stop_uc();
 
   [[nodiscard]] intel_mem::MemStatus fail(IclGtStep step, intel_mem::MemStatus status);
   [[nodiscard]] intel_mem::MemStatus build_parts();
@@ -252,6 +296,10 @@ class IntelIclGt final : private intel_mem::IIntelMemGtHooks {
   uint32_t full_resets_ = 0;
   uint32_t serviced_ = 0;
   uint32_t display_events_ = 0;
+  IIclDisplayLink* display_ = nullptr;   // atomic; changed under the parts' service mutex
+  bool display_requested_ = false;       // atomic
+  uint32_t display_services_ = 0;
+  uint8_t uc_state_ = static_cast<uint8_t>(IclUcState::Off);   // atomic
 };
 
 }  // namespace hardware::intel_icl

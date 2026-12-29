@@ -37,6 +37,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xVmHub.hpp"
 #include "Kernel/Sync.hpp"
+#include "Utility/ByteBuffer.hpp"
 #include "Utility/RangeAllocator.hpp"
 
 namespace hardware::amd_navi4x {
@@ -121,10 +122,21 @@ class AmdNavi4xVram {
   // `bytes` at a VRAM offset aligned to `alignment` (a power of two); empty when full.
   [[nodiscard]] Optional<uint64_t> allocate(uint64_t bytes, uint64_t alignment);
   [[nodiscard]] bool release(uint64_t offset);
+  // Section 17 (VRAM_GTT, MEMORY): what the kernel holds. Every kernel buffer is pinned, so `pinned` is the reservation and the GART
+  // table plus every allocation, and `visible_pinned` the part of it below the CPU-visible limit.
+  struct Usage {
+    uint64_t pinned = 0, visible_pinned = 0;
+  };
+  Usage usage();
 
  private:
+  // The bytes of [offset, offset + bytes) below visible_limit_.
+  uint64_t visible_part(uint64_t offset, uint64_t bytes) const;
+
   kernel::Mutex lock_;
   RangeAllocator<256> ranges_;
+  uint64_t visible_limit_ = 0;
+  Usage usage_;
 };
 
 // --- GART -----------------------------------------------------------------------------------------------------------------------------------
@@ -143,6 +155,8 @@ class AmdNavi4xGart {
   // `count` consecutive GART pages (first fit); empty when the GART is full.
   [[nodiscard]] Optional<uint64_t> allocate(uint64_t count);
   [[nodiscard]] bool release(uint64_t first_page);
+  // Section 17: the GART pages handed out (all of them pinned kernel mappings).
+  uint64_t pages_in_use();
   // Maps `bus_pages.size()` system pages (4 KiB aligned bus addresses) from GART page `first_page`. Every address is checked before
   // anything is written (kBadRange).
   [[nodiscard]] MemoryStatus map(uint64_t first_page, ArrayView<const uint64_t> bus_pages);
@@ -150,6 +164,10 @@ class AmdNavi4xGart {
   [[nodiscard]] MemoryStatus unmap(uint64_t first_page, uint64_t count);
   // The entry of a page as the table holds it (0 for a page out of range).
   uint64_t entry(uint64_t page);
+  // 15.5: video memory does not keep its contents across S3, so suspend copies the table out (pages() entries of 8 bytes) and resume
+  // writes it back before the hubs are enabled again. False when `out` cannot hold the table, or `saved` is not a table of this size.
+  [[nodiscard]] bool save(ByteBuffer& out);
+  [[nodiscard]] bool restore(ConstByteView saved);
 
  private:
   [[nodiscard]] MemoryStatus flush_if_live();
@@ -158,7 +176,7 @@ class AmdNavi4xGart {
   AmdNavi4xTlb& tlb_;
   kernel::Mutex lock_;
   amd_core::AddressingProfile profile_;
-  uint64_t table_offset_ = 0, pages_ = 0, start_ = 0;
+  uint64_t table_offset_ = 0, pages_ = 0, start_ = 0, in_use_ = 0;
   bool live_ = false;
   RangeAllocator<256> ranges_;
 };

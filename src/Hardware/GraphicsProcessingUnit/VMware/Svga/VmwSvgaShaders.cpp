@@ -463,7 +463,7 @@ ShaderStatus VmwSvgaShaders::set_constants(VmwSvgaContext* context, uint32_t typ
                                            ArrayView<const uint32_t> values) {
   kernel::ScopedMutex guard(mutex_);
   if (!started_) [[unlikely]] return ShaderStatus::NotStarted;
-  if (!contexts_.live(context) || context->kind == ContextKind::Dx) [[unlikely]] return ShaderStatus::NotLive;   // (DX: constant buffers)
+  if (!contexts_.live(context) || context->kind == ContextKind::Dx) [[unlikely]] return ShaderStatus::NotLive;   // (DX: VmwSvgaDxState::set_constant_buffer)
   if (type != def::kShadertypeVs && type != def::kShadertypePs) [[unlikely]] return ShaderStatus::Unsupported;
   if (values.empty() || values.size() % 4 != 0 || const_type >= def::kConstTypeMax) [[unlikely]] return ShaderStatus::BadCode;
   if (values.size() / 4 > kMaxConstRegisters) [[unlikely]] return ShaderStatus::TooLarge;

@@ -135,11 +135,28 @@ void test_spaces_gfx7() {
   CHECK_EQ(gpu.bar.read_count(0x3C), 1);
   CHECK(access.indirect_write(IndirectSpace::Didt, 0x20, 0x3));
   CHECK_EQ(gpu.space_peek(gpu.didt, 0x20), 3);
-  // ROM is not reachable on GFX7 (open gap): refused, nothing read.
+  // ROM inside the SMC space (AtomBios.md 7.1.2): ixROM_INDEX = 0, then ixROM_DATA read once per dword through SMC_IND_DATA_0.
+  gpu.rom.clear();
+  for (uint32_t i = 0; i < 40; ++i) gpu.rom.push_back(static_cast<uint8_t>(0xA0 + i));
   uint8_t rom[16] = {};
   gpu.bar.clear_log();
-  CHECK(!access.read_rom(ByteView(rom, sizeof(rom))));
-  CHECK_EQ(gpu.bar.accesses().size(), 0);
+  CHECK(access.read_rom(ByteView(rom, sizeof(rom))));
+  for (uint32_t i = 0; i < 16; ++i) CHECK_EQ(rom[i], static_cast<uint8_t>(0xA0 + i));
+  CHECK_EQ(gpu.smc_peek(0xC0600010), 0);
+  CHECK_EQ(gpu.bar.peek(0x200), 0xC0600014);
+  CHECK_EQ(gpu.bar.read_count(0x204), 4);
+  // A second read starts at 0 again; past the end the ROM reads as 0xFF.
+  uint8_t again[48] = {};
+  CHECK(access.read_rom(ByteView(again, sizeof(again))));
+  CHECK_EQ(again[0], 0xA0);
+  CHECK_EQ(again[39], 0xA0 + 39);
+  CHECK_EQ(again[40], 0xFF);
+  CHECK(!access.read_rom(ByteView(rom, 6)));   // not whole dwords: refused
+  {
+    // RomLock holds the SMC pair's lock: the AtomBios unit drives the pair itself.
+    AmdSiRegisterAccess::RomLock lock(access);
+    CHECK(&lock.bar() == static_cast<hardware::driver::IRegisterSpace*>(&gpu.bar));
+  }
   CHECK_EQ(access.grbm_gfx_index_offset(), 0x30800);
 }
 

@@ -168,11 +168,51 @@ inline std::vector<uint8_t> atom_words(std::initializer_list<uint32_t> values) {
 
 // A legacy image: FirmwareInfo with the boot clocks, GFX info 2.1 with Polaris 10's counts, an ASIC_Init that writes 0x3A5 = 0x1234,
 // and the I2C channel table that records its parameter space in two registers.
-inline std::vector<uint8_t> polaris10_bios(bool gfx_info = true, bool i2c = true) {
+// With `display`: FirmwareInfo long enough for the 27 MHz crystal (usCoreReferenceClock at 0x52) and the default DISPCLK (0x28, 600 MHz), a
+// display object table with one DP connector on UNIPHY A whose HPD record names HPD1 (GPIO_Pin_LUT on DC_GPIO_HPD_A 0x488D, bit 0), and
+// display command tables that record their parameter space from register 0x3B0 on (AmdPolarisDisplayEngineTest has the full board).
+inline void polaris10_display_tables(amdatomtest::ImageBuilder& b) {
+  using namespace amdatomtest;
+  std::vector<uint8_t> t(0x100, 0);
+  auto u16 = [&t](uint32_t at, uint32_t v) { t[at] = lo(v); t[at + 1] = hi(v); };
+  u16(0x04, 0x0008);   // DFP1
+  u16(0x06, 0x80);     // connectors
+  u16(0x0A, 0x60);     // encoders
+  u16(0x0E, 0x20);     // paths
+  t[0x20] = 1;
+  u16(0x24, 0x0008); u16(0x26, 10); u16(0x28, 0x3113); u16(0x2A, 0x1100); u16(0x2C, 0x211E);
+  t[0x60] = 1; u16(0x64, 0x211E); u16(0x68, 0x78); t[0x78] = 0xFF; t[0x79] = 2;
+  t[0x80] = 1; u16(0x84, 0x3113); u16(0x88, 0xA0);
+  t[0xA0] = 2; t[0xA1] = 4; t[0xA2] = 0x40; t[0xA3] = 1; t[0xA4] = 0xFF; t[0xA5] = 2;
+  b.data(atomdata::kObject_Header, std::vector<uint8_t>(t.begin() + 4, t.end()), 1, 3);
+  b.data(atomdata::kGPIO_Pin_LUT, {0x8D, 0x48, 0, 0x40});
+  auto recorder = [](uint32_t base, uint32_t dwords) {
+    std::vector<uint8_t> code;
+    for (uint32_t i = 0; i < dwords; ++i) {
+      const uint32_t r = base + i;
+      code.insert(code.end(), {static_cast<uint8_t>(kMove + kDReg), attr(kSPs), lo(r), hi(r), static_cast<uint8_t>(i)});
+    }
+    code.push_back(kEot);
+    return code;
+  };
+  b.command(atomcmd::kEnableDispPowerGating, recorder(0x3B0, 1), 0, 4, 2, 1);
+  b.command(atomcmd::kUNIPHYTransmitterControl, recorder(0x3B4, 4), 0, 16, 1, 6);
+  b.command(atomcmd::kSetDCEClock, recorder(0x3BC, 2), 0, 16, 2, 1);
+  b.command(atomcmd::kSetCRTC_UsingDTDTiming, recorder(0x3C0, 6), 0, 24, 1, 3);
+  b.command(atomcmd::kEnableCRTC, recorder(0x3C8, 1), 0, 4, 1, 1);
+}
+
+inline std::vector<uint8_t> polaris10_bios(bool gfx_info = true, bool i2c = true, bool display = false) {
   using namespace amdatomtest;
   ImageBuilder b;
   std::vector<uint8_t> firmware = atom_words({0x00010203, 60000, 175000, 0, 0, 0});
-  firmware.resize(72 - 4, 0);
+  firmware.resize((display ? 0x60 : 72) - 4, 0);
+  if (display) {
+    for (uint32_t i = 0; i < 4; ++i) firmware[0x28 - 4 + i] = static_cast<uint8_t>(70000u >> (8 * i));
+    firmware[0x52 - 4] = lo(2700);
+    firmware[0x53 - 4] = hi(2700);
+    polaris10_display_tables(b);
+  }
   b.data(atomdata::kFirmwareInfo, firmware, 2, 2);
   if (gfx_info) {
     // +4 minor, +5 major, +6 SEs, +7 tile pipes, +8 CUs per SH, +9 SHs per SE, +0xA RBs per SE, +0xB texture channel caches.

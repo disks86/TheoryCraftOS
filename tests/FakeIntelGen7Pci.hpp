@@ -128,7 +128,9 @@ class FakeIntelGen7Pci final : public hardware::IPciBus {
     if ((low & 6u) == 4u) base |= uint64_t{get32(offset + 4)} << 32;
     return base;
   }
-  uint16_t find_capability(hardware::PciAddress, uint8_t) const override { return 0; }
+  // The MSI capability (id 5) at `msi_capability` when it is not 0 (its dwords are plain configuration storage).
+  uint16_t find_capability(hardware::PciAddress, uint8_t id) const override { return id == 0x05 ? msi_capability : 0; }
+  uint16_t msi_capability = 0;
 
  private:
   mutable std::mutex m_;

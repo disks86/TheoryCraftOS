@@ -126,6 +126,10 @@ state = parse_registers(os.path.join(docs, 'AdrenoA8xx.StateRegisters.md'), stat
 assert len(regs) == 680, len(regs)
 assert len(state) == 632, len(state)
 layouts = shared_layouts(os.path.join(docs, 'AdrenoA8xx.Registers.md'))
+state_layouts = shared_layouts(os.path.join(docs, 'AdrenoA8xx.StateRegisters.md'))
+assert set(state_layouts) == {'a6xx_a2d_blt_cntl', 'a6xx_gs_param_0', 'a6xx_pc_cntl', 'a6xx_pc_xs_cntl', 'a6xx_programmable_msaa_pos',
+                              'a6xx_sp_xs_cntl_0', 'a6xx_sp_xs_config', 'a6xx_vpc_xs_cntl', 'a8xx_bin_cntl'}, state_layouts.keys()
+assert len(state_layouts['a8xx_bin_cntl']) == 5 and len(state_layouts['a6xx_vpc_xs_cntl']) == 4 and len(state_layouts['a6xx_pc_xs_cntl']) == 7
 assert set(layouts) == {'A6XX_RBBM_INT_0_MASK', 'A8XX_CP_GLOBAL_INT_MASK', 'a8xx_aperture_cntl'}, layouts.keys()
 assert len(layouts['A6XX_RBBM_INT_0_MASK']) == 29 and len(layouts['A8XX_CP_GLOBAL_INT_MASK']) == 14 and len(layouts['a8xx_aperture_cntl']) == 5
 
@@ -213,6 +217,18 @@ for layout, fields in layouts.items():
             out.append('inline constexpr uint32_t k%s%s = 1u << %d;' % (LAYOUT_NAME[layout], pascal(fname), shift))
         else:
             out.append('inline constexpr Field k%s%s{%d, %d};' % (LAYOUT_NAME[layout], pascal(fname), shift, bits))
+out.append('')
+
+# The shared bit layouts of the state registers (StateRegisters companion, "Shared bit layouts"): the registers that use one name it in their
+# row ("layout `a8xx_bin_cntl`"), and their own fields above are only the extra ones.
+STATE_LAYOUT_NAME = {'a6xx_a2d_blt_cntl': 'A2dBltCntl', 'a6xx_gs_param_0': 'GsParam0', 'a6xx_pc_cntl': 'PcCntlLayout',
+                     'a6xx_pc_xs_cntl': 'PcXsCntl', 'a6xx_programmable_msaa_pos': 'MsaaPos', 'a6xx_sp_xs_cntl_0': 'SpXsCntl0',
+                     'a6xx_sp_xs_config': 'SpXsConfig', 'a6xx_vpc_xs_cntl': 'VpcXsCntl', 'a8xx_bin_cntl': 'BinCntl'}
+out.append('// The shared bit layouts of the state registers: BinCntl (GRAS_SC_BIN_CNTL, RB_CNTL), VpcXsCntl (VPC_VS_CNTL, ...), PcXsCntl (PC_VS_CNTL,')
+out.append('// ...), PcCntlLayout (PC_CNTL, VPC_PC_CNTL), SpXsCntl0, SpXsConfig, A2dBltCntl, GsParam0, MsaaPos.')
+for layout, fields in state_layouts.items():
+    for fname, shift, bits in fields:
+        out.append('inline constexpr Field k%s_%s{%d, %d};' % (STATE_LAYOUT_NAME[layout], pascal(fname), shift, bits))
 out.append('')
 
 # A name table of the GPU registers (not arrays) for dumps and for the register model of the tests.

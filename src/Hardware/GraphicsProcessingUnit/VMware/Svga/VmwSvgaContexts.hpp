@@ -171,6 +171,10 @@ class VmwSvgaContexts {
   // DX: the lowest free id of COTable `type`, the table grown to hold it; and its release (the caller destroyed the object first).
   [[nodiscard]] ContextStatus allocate_cotable_id(VmwSvgaContext* context, uint32_t type, uint32_t* id);
   [[nodiscard]] ContextStatus release_cotable_id(VmwSvgaContext* context, uint32_t type, uint32_t id);
+  // DX: whether id `id` of COTable `type` is taken (false for a context that is not a live DX context, or a type it has no table of).
+  bool cotable_id_taken(const VmwSvgaContext* context, uint32_t type, uint32_t id) const;
+  // DX: the ids COTable `type` can hand out (0 for a context that is not a live DX context, or a type it has no table of).
+  uint32_t cotable_id_limit(const VmwSvgaContext* context, uint32_t type) const;
   // Whether `context` is a live context of this manager (for the shader and query managers).
   bool live(const VmwSvgaContext* context) const;
 

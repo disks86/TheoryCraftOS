@@ -10,8 +10,10 @@ context workarounds and the whitelist, and (in later passes) the aux table, Gen1
 (DG1 local memory and HECI2, PXP, OA) and the registration. It is built for the x86-64 and AArch64 kernel images (`arch: x86_64
 aarch64`), the architectures of the GuCHuC unit it needs; DG1 is a PCI card that a RISC-V or LoongArch machine could carry, but its
 GuC submission needs that unit. It is registered as `intel-xelp` (`register_intel_xelp`, every device ID of 1.1) and offers `probe()`
-upward: the instance identifies the part, runs the DG1 PCODE start-up, the forcewake reset, the fuse and memory probes, and reports the
-part and its memory; it does not drive the GT yet (items E2 and F1 below).
+upward: the instance identifies the part and runs the whole bring-up of 7.1 (DG1 PCODE and local memory, forcewake, fuses, GGTT, PAT,
+workarounds, MOCS, every engine in execlist mode, interrupts, the default context images, RC6, RPS) through `IntelXeLpGt` and
+`IntelXeLpGtHardware`, with suspend and resume (15.5); step 11 loads the GuC and HuC by section 8's policy through the GuCHuC unit
+(`IntelXeLpUc`, item F1 below).
 **It has never run on hardware**, and no QEMU machine has an Intel GPU: everything is checked against register models written from the
 document.
 
@@ -33,6 +35,27 @@ the i915 facts of 17 (O1). Pass 6 added OA (K6), the DG1 HECI2 interface (K5), t
 protocol, which needs a MEI client), the GT life-cycle orders of 7.1, 15.4 and 15.5 (`IntelXeLpGt`, items E2, E4, M5 as orders over a
 step interface), and the registration with an identifying instance and its probe (P1); the generator now also writes
 `IntelXeLpBlocks.hpp` (13.3 to 13.5) and the MI_FORCE_WAKEUP layout.
+
+Wave 2 defect pass 1 (after the review) wrote `IntelXeLpGtHardware` (the steps of `IXeLpGtSteps` on the unit's parts, with the
+default-context recording of step 14 through the execlist engine), made the instance build it and run `IntelXeLpGt` (E2, E4, M5), and
+added the whole-GPU model `tests/FakeIntelXeLpMachine.hpp` (engines that run a submitted context and post its CSB entries) with
+IntelXeLpGtHardwareTest. Still open from the review: F1, I6, J1, K2 and the session part of K4.
+
+Wave 2 defect pass 2 found the unit not compiling (the previous pass was cut off while wiring the GuC in: `record_default_context` had
+its new declaration and the old definition, `IntelXeLpUc.cpp` was not in the manifest). It finished step 11 on the hardware steps
+(`load_firmware`, `unload_firmware`, `firmware_in_use`, `suspend_firmware`, `resume_firmware`, the golden contexts recorded through the
+GuC, the GuC's GT reset), `start_engine_guc` under GuC submission, GuC RC and SLPC in step 15, the firmware source handed from the
+instance, and IntelXeLpGtHardwareTest `test_firmware_policy`.
+
+Wave 2 pass 3 found the unit passing its check (25 tests) and added the scan-out hand-over of section 12 (`IntelXeLpScanout`, J1 without
+the display device and two-plane media compression: R10, R11).
+
+Wave 2 pass 4 found the unit passing its check (26 tests). It added kernel batches on a running GT (`IntelXeLpGt::run_kernel_batch`
+over the new step `IXeLpGtSteps::run_kernel_batch`, `IntelXeLpGtHardware::run_kernel_batch`: a context from the class's default image,
+the batch started from the ring as a privileged GGTT batch, waited for as step 14 does, with that wait shared through `submit_and_wait`)
+and the PXP arbitration session of 13.3 in this unit (`IntelXeLpPxp`: `XeLpPxpSession` over the unit's `XeLpPxpHardware` and
+`emit_pxp_termination`, the GuCHuC unit's API 4.2 message encoders and its `IUcPxpMeiClient` transport, and `XeLpGtPxpEngine` running the
+termination batch through the GT), with IntelXeLpPxpTest (K4). The whole-GPU model now keeps each run's ring and the batch it starts.
 
 ## Checklist
 
@@ -75,7 +98,7 @@ full and covered by a host test (exact register sequences, every timeout, all-on
 
 - [x] E1 Fuse decoding (7.2): one slice, DSS mask, EUs per DSS, L3 bank pairs, video boxes against the platform's possible engines, SFC
       access of every box; all-ones (dead) and impossible values refused; pixel-pipe DSS counts for 11.3.
-- [ ] E2 The bring-up order of 7.1 on `IntelMemGt` with this unit's hooks (GuC/HuC, engines, workarounds, golden contexts), DG1 steps,
+- [x] E2 The bring-up order of 7.1 on `IntelMemGt` with this unit's hooks (GuC/HuC, engines, workarounds, golden contexts), DG1 steps,
       every step failing with nothing left enabled.
       *Pass 6:* the order is `IntelXeLpGt` (the wave 1 `IntelMemGt` runs reset, workarounds and MOCS in another order than 7.1, so the
       unit runs 7.1 itself over `IXeLpGtSteps`): steps 2 to 15 with DG1's PCODE and LMEM, the step 5 reset only when an engine was left
@@ -84,18 +107,66 @@ full and covered by a host test (exact register sequences, every timeout, all-on
       functions exist: `read_topology`, `IntelMemGgtt`, `IntelMemPat::program`, `apply_gt_workarounds`, `program_mocs`, `start_engine`,
       `IntelXeLpInterrupts`, `reset_full`, `enable_rc6`, `IntelXeLpRps`), the default-context recording of step 14 (an empty request per
       class through the execlist engine) and the GuC/HuC load of step 11 (F1); then the instance runs the GT.
+      *Defect pass 1:* `IntelXeLpGtHardware.hpp/.cpp` implements every step on the unit's parts: forcewake rebuilt for the fused wells
+      after step 4 (the hold moved over), the memory probe (DG1 at step 2, integrated parts at step 7), the GGTT on a scratch page,
+      PAT, steering and GT workarounds, MOCS (verified), a status page per engine in the GGTT and `start_engine` on the wave 1 execlist
+      engine, the interrupts, step 14 (per class, on its first engine: a restore-inhibited image on the kernel's PPGTT, the context
+      workarounds of 16.3 in its ring, submitted, waited for on the CSB for the class's preemption timeout, the saved image checked
+      against 10.2 and kept as the class's golden image), RC6 and RPS (the ring table skipped on DG1), the full reset and sanitise of
+      15.4/15.5, idle wait and wedge. `engines_running()` (step 5) is the gap listed below. `IntelXeLpInstance` builds it, maps both
+      halves of BAR 0, turns bus mastering on (INTx masked: the unit polls) and runs `IntelXeLpGt`; a failure gives a status naming
+      the step. Tested on the whole-GPU model (IntelXeLpGtHardwareTest: Tiger Lake and DG1 up, a GT left running reset first, DG1
+      PCODE deferred, a default context hanging or preempted, every allocation failing in turn, a dead device, recover, suspend and
+      resume; IntelXeLpRegistrationTest through `DriverHost`). *Defect pass 2:* step 11 is F1's load; a DG1 through the instance
+      without firmware is now deferred at step 11 (IntelXeLpRegistrationTest), DG1 on execlists is tested with `execlists_only`.
 - [x] E3 Engine bring-up in execlist mode (7.3 steps 1 to 9), exact write order, ESR non-zero handling.
-- [ ] E4 Re-initialisation after reset, resume and RC6 context loss (steps 8 to 13).
+- [x] E4 Re-initialisation after reset, resume and RC6 context loss (steps 8 to 13).
       *Pass 6:* `IntelXeLpGt::reinitialize` (8 to 13 with the wells held) and `recover` (15.4 full reset, then step 5 of 15.4), tested
-      for order and for every step failing. Remaining as E2: the steps on the hardware.
+      for order and for every step failing. *Defect pass 1:* the steps on the hardware are `IntelXeLpGtHardware` (E2); `recover` after
+      a hang tested on the whole-GPU model (GDRST, engines started again, images kept).
 
 ### F. Firmware (8)
 
-- [ ] F1 GuC and HuC through the GuCHuC unit with the policy of A3: HuC authentication only on ADL-S, GuC submission on DG1, ADL-P/N and
+- [x] F1 GuC and HuC through the GuCHuC unit with the policy of A3: HuC authentication only on ADL-S, GuC submission on DG1, ADL-P/N and
       Raptor Lake, none on TGL/RKL; the two GuC workaround flags (Wa_22012773006, Wa_1607983814).
       *State:* the policy is `XeLpFeatures::guc_policy` (A3) and the GuCHuC unit sets both flags from `uc_platform()` (graphics 12.0/12.10
       for Wa_1607983814, 11.0 to 12.50 for Wa_22012773006). **Remaining:** the load itself (step 11 of `IXeLpGtSteps`) through the GuCHuC
-      loader, which needs the GT's hardware steps (E2).
+      loader, which needs the GT's hardware steps (E2). *Defect pass 1:* the hardware steps exist; `load_firmware` reports no firmware
+      in use and every part runs with execlist submission until this item is done.
+      *Defect pass 2:* `IntelXeLpUc` (discovery with the engine workaround and whitelist save/restore lists, the ADS golden sizes,
+      `run_once` for a context through GuC submission, the GuC's events) is in the manifest, and step 11 runs it from
+      `IntelXeLpGtHardware::load_firmware`: no GuC object on Tiger Lake / Rocket Lake (or with `execlists_only`); on Alder Lake S a missing
+      or failing GuC leaves the GT on execlists without the HuC; on DG1, ADL-P/N and Raptor Lake a missing file defers the bring-up
+      (NotReady, "no GuC firmware: probe deferred") and a failed load fails step 11 (Invalid). Under GuC submission the golden images
+      are recorded inside the load (GuCHuC.md 7.1 step 6.5: `uc_record_golden` starts the class's first engine with `start_engine_guc`,
+      runs a restore-inhibited context with the 16.3 workarounds and a breadcrumb store to status-page dword 0x40 through `run_once`,
+      checks the saved image against 10.2, keeps it and copies it into the ADS; a reload copies the kept images); step 12 uses
+      `start_engine_guc`; step 15 sets only RC_CONTROL bit 18 when the GuC controls RC6 and skips the host's RPS when SLPC runs; the
+      GuC's GT reset is the 15.4 full reset unless one was just done; suspend-to-idle suspends and resumes the GuC, S3 unloads and
+      loads it. Tested (IntelXeLpGtHardwareTest `test_firmware_policy`): DG1 without a source or without the files (deferred, nothing
+      enabled, no memory kept), DG1 with files that are not GuC images (Invalid at step 11), Alder Lake S without and with bad files
+      (running on execlists with the host's RC6 and RPS, through a suspend and resume), Tiger Lake reading no file.
+      **Remaining:** the paths with a GuC that boots (golden contexts through `run_once`, `start_engine_guc` in step 12, GuC RC and
+      SLPC, reload after a reset) are written but run on no model: the whole-GPU model has no GuC (the GuCHuC unit's
+      `tests/FakeIntelUcGuc.hpp` models the shim and the boot ROM, not CT and submission on this machine). They need that model joined
+      to FakeIntelXeLpMachine.
+      *Wave 2 pass 6:* joined. `tests/FakeIntelXeLpGuc.hpp` puts the GuCHuC unit's shim and CT models (and its FakeIntelUcGgtt for the
+      GuC's memory, through `XeLpGtHardwareConfig::uc_ggtt`) behind one register space with the machine (the GuC's registers to the
+      shim, the rest to the machine, GDRST to both: a full reset resets the GuC and clears the HuC's authentication), and adds the
+      GuC's submission side of GuCHuC.md 10.2/10.3 (REGISTER_CONTEXT with its 11 parameters checked, an enable runs the context on the
+      machine's engine of that class and logical instance through `FakeIntelXeLpMachine::run_context`, which now carries out the ring's
+      MI_STORE_DWORD_IMM breadcrumb, then MODE_DONE; DEREGISTER_CONTEXT_DONE), SLPC's reset event and HUC_AUTH. IntelXeLpGucTest: DG1
+      comes up under GuC submission with the GuC and HuC loaded (minimal load, then the full one with the HuC first), one context per
+      class run through `run_once` in engine order and deregistered, each image checked against 10.2 and copied byte for byte into the
+      ADS at the size of `xelp_golden_size`, every engine started by `start_engine_guc` (status page, no execlist mode), RC6 handed to the
+      GuC (RC_CONTROL bit 18) and SLPC in place of the host's RPS; a kernel batch (13.3) through GuC submission from the default image;
+      a full reset (15.4) reloads the GuC with the kept images and runs nothing again; suspend-to-idle (soft reset over MMIO, then
+      resume) and S3 (unload, load); failures inside the load (a context that never writes its breadcrumb, an enable never confirmed, a
+      context the GuC resets instead of running, a deregistration that never completes) fail step 11 with nothing started, no GGTT
+      block and no memory kept; without the HuC file, with SLPC not starting (host RPS) and with the HuC not authenticated the GT still
+      submits through the GuC; Alder Lake S loads the GuC for the HuC only, records the images on the CSB, keeps execlists and the
+      host's RC6 and RPS, and its ADS has no golden image. *Defect found and fixed:* a load that failed after the golden recording had
+      started the render engine left it started; `load_firmware` now stops the engines on every failed load.
 
 ### G. Memory (9)
 
@@ -147,6 +218,17 @@ full and covered by a host test (exact register sequences, every timeout, all-on
 ### J. Display (12)
 
 - [ ] J1 CCS-modifier framebuffers handed to the DisplaySkylakeAndLater unit (planes, MOCS 61, PAT 2/1).
+      *Wave 2 pass 3:* `IntelXeLpScanout`: `scanout_caching` (MOCS 61, DG1's displayable index 5; PAT 2 for the kernel's mappings, 1 for
+      Mesa's), `scanout_modifier` (Intel modifiers 6, 7, 8 to the display's Gen12 CCS modifiers), `scanout_format` (every display pixel
+      format to this unit's layout kind), and `scanout_plane_state`, which checks a framebuffer against 9.7 (`check_framebuffer`), a
+      64 KiB-aligned GGTT address with every plane below 4 GiB, a CCS plane a whole number of pages after its main plane (AUX_DIST bits
+      31:12), and for modifier 8 the 32-byte clear-colour block, then fills the display unit's `PlaneState` (surface, pitch, the CCS as
+      the separate AUX distance with no aux table, the converted clear colour for PLANE_CC_VAL). Tested in IntelXeLpScanoutTest with the
+      display unit's own `check_plane` and `plane_regs` (PLANE_CTL decompression, AUX_DIST, CC_VAL), every refusal, truncated and
+      bit-flipped clear-colour blocks. **Remaining:** two-plane YUV with modifier 7 is refused (Unsupported) until the display's plane
+      state can carry the Y plane's CCS distance (R10); and the instance builds no `IntelDisplaySklDisplayDevice` to hand the planes to,
+      because the display unit is built for x86-64 only while this unit is x86-64 and AArch64, so it cannot be listed under `needs`
+      (contract section 5: a needed unit must be built for the same architectures) (R11).
 
 ### K. Video and other engines (13)
 
@@ -156,15 +238,25 @@ full and covered by a host test (exact register sequences, every timeout, all-on
       *Pass 6:* the MI_FORCE_WAKEUP layout is generated (`pkt::mi_force_wakeup`). *Review:* `emit_force_wakeup` and
       `emit_decode_force_wakeup` in `IntelXeLpCommands` (MFX well for AVC, MPEG-2, VC-1, JPEG, VP8; HEVC well for HEVC, VP9; only the
       requested well's mask bit; video decode engines only), tested in IntelXeLpCommandsTest. Rocket Lake's single box is A3 (1.3
-      engines). **Remaining:** the AV1 dummy tile of Wa_1508208842 (an AVP tile-decode batch built from the media companion's AVP
-      packets) and the VideoCodec reuse.
+      engines). *Pass 2 (wave 2):* the AV1 dummy tile is an open gap (the document gives none of its contents, "AV1 dummy tile"
+      below) and the use in the decode sessions is request R9. **Remaining:** nothing in this unit until the document has the dummy
+      tile's facts; the item stays unticked because the workaround is not applied.
 - [x] K3 Watchdog counter (13.2): the stop/threshold/start/stop emission per engine base and the media thresholds.
-- [ ] K4 PXP (13.3): KCR registers, session start (arbitration session `0xf`), the termination batch, the interrupt events; the MEI
+- [x] K4 PXP (13.3): KCR registers, session start (arbitration session `0xf`), the termination batch, the interrupt events; the MEI
       transport is an open question.
       *Pass 6:* `IntelXeLpSecurity`: the KCR registers (generated, checked against the GuCHuC unit's), KCR_INIT, the 250 ms session
       waits, KCR_GLOBAL_TERMINATE, the termination batch exactly as 13.3's table, the crypto interrupt bank and its three events
-      (IntelXeLpSecurityTest). **Remaining:** the session protocol is the GuCHuC unit's `intel_uc::UcPxp`, which differs from 13.3 (R8)
-      and needs a MEI PXP client this OS does not have (GuCHuC's own request R8); the instance does not build it yet.
+      (IntelXeLpSecurityTest). *Wave 2 pass 4:* the session itself is this unit's `XeLpPxpSession` (`IntelXeLpPxp`), with 13.3's values
+      rather than the GuCHuC unit's `UcPxp` (which waits 250 us and builds another batch, see the gap "PXP session protocol"): start
+      (KCR_INIT bit 14, "initialise session" 0x1e with protection mode 2 and session 0xf, KCR_SIP bit 15 within 250 ms), the
+      termination (13.3's batch on VCS0 through `IntelXeLpGt::run_kernel_batch`, bit 15 clear within 250 ms, KCR_GLOBAL_TERMINATE,
+      "invalidate stream key" with its one-dword reply, the reset-complete event), events 1 and 2 (inactive at once in the interrupt
+      routine, the key instance moved, the termination on the worker or the next start), every firmware status of 13.3 (KF1 problems
+      disable PXP for good), suspend and resume. Tested in IntelXeLpPxpTest: message bytes, every start and termination failure, replies
+      cut at every length and with every header bit flipped, a two-thread case, and the termination batch run on the whole-GPU model
+      (VCS0, from the default image, privileged GGTT batch, the batch exactly 13.3's; a hang stops the engine and asks for the reset of
+      15.4). Open gap (not in this unit): the transport. No driver in this OS provides the MEI "PXP" client (`IUcPxpMeiClient`), and the
+      driver bind context offers none, so the instance builds no session (R8); `XeLpPxpSession` is ready for one.
 - [x] K5 DG1 GSC HECI2 (13.4): interface registers, host reset and ready handshake, interrupt forwarding.
       *Pass 6:* `XeLpGscHeci` and `heci2_device` in `IntelXeLpSecurity`; the registers generated into `IntelXeLpBlocks.hpp`.
 - [x] K6 OA (13.5): enable and disable sequences, buffer programming order, report decoding, the metric-set register allow list.
@@ -186,13 +278,17 @@ full and covered by a host test (exact register sequences, every timeout, all-on
       the unit's `IntelXeLpRps` programs them itself and uses the wave 1 class only for the limits and the ring table (R7).
 - [x] M4 Reset (15.4): engine stop with Wa_22011802037, engine reset with the SFC locks and Wa_14010733141, GDRST twice, full reset with
       retries, fault registers.
+      *Wave 2 review 7:* Wa_14010733141 now adds the SFC bit only when the paired enhancement box still holds the SFC
+      (`base + 0x2014` bit 0) after the acknowledgement, as 15.4 says ("if that box holds it"); tested both ways in IntelXeLpResetTest.
       *Pass 4:* engine reset steps 1 to 4, the full reset with its 3 attempts and the 3 retries after a hang (10, 20, 30 ms), the
       escalation, and the fault registers are in `IntelXeLpReset`; step 5 (re-initialisation) is E4. The wave 1 `IntelMemReset` differs
       from 15.4 in its waits and order (R6), so the unit does not call it.
-- [ ] M5 Suspend and resume (15.5) in the document's order, DG1 local memory not preserved.
+- [x] M5 Suspend and resume (15.5) in the document's order, DG1 local memory not preserved.
       *Pass 6:* `IntelXeLpGt::suspend`/`resume` in the order of 15.5 (idle within 0.5 s or wedged, DG1 local memory saved first, the GuC
       suspended, RPS then RC6 off, sanitise; resume: sanitise, RC6 off, GGTT from the record, PAT, workarounds, PPGTT, GuC/HuC, MOCS,
-      RPS, engines, interrupts, RC6, the GuC resumed; suspend-to-idle keeps the state), tested. Remaining as E2: the steps on the hardware.
+      RPS, engines, interrupts, RC6, the GuC resumed; suspend-to-idle keeps the state), tested. *Defect pass 1:* on the hardware steps
+      (E2), Tiger Lake and DG1 suspended and resumed on the whole-GPU model and through the instance. Every object the GT places is in
+      system memory, so DG1's local-memory save has nothing of the driver's to evict.
 
 ### N. Quirks and workarounds (16)
 
@@ -219,6 +315,7 @@ full and covered by a host test (exact register sequences, every timeout, all-on
       `status`), `probe()`, and the upper interfaces as far as they are implemented.
       *Pass 6:* `IntelXeLpInstance` (7.1 steps 1 to 4 and the memory probe, then `probe()`; the command register given back on stop and on
       every failure) and `IntelXeLpRegistration.cpp`, tested through `DriverHost` (IntelXeLpRegistrationTest). The GT bring-up is E2's.
+      *Defect pass 1:* the instance runs the GT (E2) and suspends and resumes it.
 
 ## Parts
 
@@ -241,6 +338,7 @@ full and covered by a host test (exact register sequences, every timeout, all-on
 | 15.3 RPS | `IntelXeLpRps.hpp/.cpp` (limits and ring table from wave 1 `IntelMemRps`) | IntelXeLpRpsTest (with a PCODE mailbox; one threaded case, run once under TSan) | complete against the GT model |
 | 11.2 L3ALLOC and URB, 11.3 pixel hashing | `IntelXeLpRender.hpp/.cpp` | IntelXeLpRenderTest | exact dwords worked out by hand |
 | 9.7 surface rules, framebuffer modifiers 6/7/8, clear-colour block; 16.5 FCV, atomics, Wa_14013111325 | `IntelXeLpSurface.hpp/.cpp` | IntelXeLpSurfaceTest (truncated and bit-flipped clear-colour blocks) | complete |
+| 12 scan-out caching and the plane state handed to the display | `IntelXeLpScanout.hpp/.cpp` (display unit's `PlaneState`, header only) | IntelXeLpScanoutTest (with the display unit's plane code) | complete for single-plane formats; two-plane MC (R10) and the display device (R11) open |
 | 13.6 SR-IOV facts | `IntelXeLpVirtualization.hpp/.cpp` | IntelXeLpVirtualizationTest | complete; provisioning is the GuCHuC unit's |
 | Companion layouts of the packets, structures and registers the unit encodes | `generate_tables.py`, `IntelXeLpPackets.hpp` (generated), `IntelXeLpFields.hpp` | IntelXeLpPipelineTest (`test_fields`, `test_generated_layouts`) | generated |
 | 11.1 context start-up, 11.5 pipeline rules | `IntelXeLpPipeline.hpp/.cpp` | IntelXeLpPipelineTest | exact dwords worked out by hand |
@@ -248,9 +346,12 @@ full and covered by a host test (exact register sequences, every timeout, all-on
 | 13.1 blitter packets, BLIT_CCTL | `IntelXeLpBlitter.hpp/.cpp` | IntelXeLpBlitterTest | complete; pitch unit from the reference (gap) |
 | 17 i915 facts | `IntelXeLpI915.hpp/.cpp` (on wave 1 `make_i915_facts`) | IntelXeLpI915Test (through `i915_getparam_value`) | complete |
 | 13.5 OA | `IntelXeLpOa.hpp/.cpp`, `IntelXeLpBlocks.hpp` (generated) | IntelXeLpOaTest (truncated and bit-flipped reports) | complete against the OA register model |
-| 13.3 PXP hardware part, 13.4 DG1 HECI2 | `IntelXeLpSecurity.hpp/.cpp`, `IntelXeLpBlocks.hpp` (generated) | IntelXeLpSecurityTest | HECI2 complete against its model; PXP without the session protocol (gap) |
-| 7.1, 15.4 step 5, 15.5 orders | `IntelXeLpGt.hpp/.cpp` (over `IXeLpGtSteps`) | IntelXeLpGtTest (recording steps, every step failing) | orders complete; the steps on the hardware not written (E2) |
-| registration, instance, probe (4.1 of the contract) | `IntelXeLpInstance.hpp/.cpp`, `IntelXeLpRegistration.cpp` | IntelXeLpRegistrationTest (through `DriverHost`, with a configuration-space model) | identifies and probes; does not drive the GT |
+| 13.3 PXP hardware part, 13.4 DG1 HECI2 | `IntelXeLpSecurity.hpp/.cpp`, `IntelXeLpBlocks.hpp` (generated) | IntelXeLpSecurityTest | complete against their models |
+| 13.3 PXP arbitration session; kernel batches on a running GT | `IntelXeLpPxp.hpp/.cpp`; `IntelXeLpGt::run_kernel_batch`, `IntelXeLpGtHardware::run_kernel_batch` | IntelXeLpPxpTest (KCR and MEI models, the whole-GPU model), IntelXeLpGtTest `test_kernel_batch` | complete against the models; no MEI PXP client in the OS (R8); kernel batches under GuC submission in IntelXeLpGucTest |
+| 7.1, 15.4 step 5, 15.5 orders | `IntelXeLpGt.hpp/.cpp` (over `IXeLpGtSteps`) | IntelXeLpGtTest (recording steps, every step failing) | complete |
+| 7.1 steps on the hardware, 7.1 step 14 default contexts | `IntelXeLpGtHardware.hpp/.cpp` | IntelXeLpGtHardwareTest (whole-GPU model `tests/FakeIntelXeLpMachine.hpp`) | complete against the model; the GuC paths in IntelXeLpGucTest |
+| 8 GuC and HuC, 7.1 step 11 | `IntelXeLpUc.hpp/.cpp` (on GuCHuC `UcGuc`, `UcSubmission`) | IntelXeLpGtHardwareTest `test_firmware_policy`; IntelXeLpGucTest (whole-GPU model with the GuC joined, `tests/FakeIntelXeLpGuc.hpp`) | complete against the models |
+| registration, instance, probe (4.1 of the contract) | `IntelXeLpInstance.hpp/.cpp`, `IntelXeLpRegistration.cpp` | IntelXeLpRegistrationTest (through `DriverHost`, with a configuration-space model and the whole-GPU model) | runs the GT; polls (no interrupt line yet) |
 | status codes | `intel_mem::MemStatus` (wave 1) | | |
 | section 8 firmware names | `uc_platform()` in `IntelXeLpPlatform.cpp`, names from the GuCHuC unit | IntelXeLpPlatformTest | complete |
 
@@ -332,14 +433,25 @@ step that failed (`PCODE not initialised: probe deferred`, `forcewake timed out`
 | OA high bytes of the 40-bit A counters | 13.5 says the high bytes of A0 to A31 are "packed in dwords 40-47" without the byte order; the unit takes byte i % 4 of dword 40 + i / 4 (little-endian). |
 | OA buffer | Step 1 (16 MiB, 16 MiB aligned in the GGTT, cleared) is the caller's: the unit refuses a buffer that is not 16 MiB aligned and always programs size code 7. |
 | PXP termination batch end | 13.3's table ends with "MFX_WAIT, then a zero dword"; a batch must end, so the unit adds MI_BATCH_BUFFER_END and a MI_NOOP (16 dwords). |
-| PXP session protocol | The MEI "PXP" client messages and the termination flow are the GuCHuC unit's `UcPxp` (API 4.2), which waits 250 us for KCR_SIP where 13.3 says 250 ms and builds a 22-dword batch with a scratch store to byte 0x100 where 13.3 stores to status-page dword 0x60 (`0x184`): integration request R8. `UcPxp` needs a MEI PXP client (`IUcPxpMeiClient`), which no driver in this OS provides (GuCHuC's request R8), so no session can be started. |
+| PXP session protocol | The GuCHuC unit's `UcPxp` (API 4.2) waits 250 us for KCR_SIP where 13.3 says 250 ms and builds a 22-dword batch with a scratch store to byte 0x100 where 13.3 stores to status-page dword 0x60 (`0x184`), so this unit runs the session itself (`XeLpPxpSession`) with 13.3's values and uses only that unit's message encoders and transport interface. |
+| PXP transport | No driver in this OS provides the MEI "PXP" client (`IUcPxpMeiClient`: the CSME's PXP component over the MEI bus), and `DriverBindContext` offers none, so the instance builds no `XeLpPxpSession` and no protected session can be started on hardware (R8). |
+| PXP termination timeout | 13.3 gives no limit for the termination batch. The unit gives it the video class's preemption timeout of 10.7 (`XeLpPxpSession::batch_timeout_us`), as step 14 does for its contexts. |
+| PXP reset-complete wait | 13.3 says event 3 "completes" the termination but gives no time limit. The termination returns after "invalidate stream key"; a start after it waits up to 13.3's session timeout (250 ms) for the event and reports NotReady if it has not come (it may be retried). |
+| PXP across suspend | 13.3 says the keys are lost across a power transition (event 1) but not what the firmware keeps. A session active at suspend is invalidated at once, and the resume runs the termination (batch, KCR_GLOBAL_TERMINATE, invalidate) before the next start so the CSME forgets it too. |
 | HECI2 reset handshake | 13.4 gives the H_CSR and ME_CSR_HA bits but neither the sequence nor time limits; the unit resets with H_RST + H_IG, waits for the firmware's ready bit to clear, releases the reset, waits for ready, then sets H_RDY + H_IE (the standard MEI host interface use), 2 s for each wait. The MEI protocol above it is the separate MEI driver's, which this OS does not have: the interrupt is forwarded to an attached `IXeLpHeciClient` and dropped otherwise. |
-| GT step 5 detection | 7.1 step 5 resets "if the previous owner left engines running" without saying how to tell; `IXeLpGtSteps::engines_running()` decides (to be written with the hardware steps, E2). |
+| GT step 5 detection | 7.1 step 5 resets "if the previous owner left engines running" without saying how to tell; `IntelXeLpGtHardware::engines_running()` counts an engine as running when its legacy ring is valid with head != tail, or EXECLIST_STATUS shows a valid queue or an active context (bits 3, 4, 7), or a register cannot be read. |
+| Default context timeout | 7.1 step 14 does not say how long the empty request may take; the unit waits the class's preemption timeout of 10.7 (render 7.5 s, others 640 ms), then stops the engine and fails the bring-up. |
+| Interrupt line | The GT's interrupt sources are programmed (14), but the instance takes no MSI yet (the bring-up and step 14 poll the CSB, as DriverArchitecture.md allows); INTx is masked in the command register while the GT runs. |
 | Resume order of MOCS | 15.5 resume step 3 lists "workarounds, PPGTT set-up, GuC/HuC load, MOCS tables" where 7.1 puts MOCS before the firmware; `IntelXeLpGt::resume` follows 15.5, and puts 7.1 step 13 (interrupts on) after the engines, which 15.5 does not mention. |
 | Suspend failures | 15.5 does not say what a failed GuC suspend or sanitise does to the suspend; the unit records the step (`failed_step()`) and completes the suspend (the device loses power). A failed DG1 local-memory save fails the suspend with the GT still running. |
-| Instance and the GT | The instance identifies and probes only: the GT is not driven until the hardware steps (E2), the default contexts and the GuC/HuC load (F1) exist. It enables memory decode only and gives the command register back. |
+| Instance and the GT | The instance runs the GT with section 8's policy and the host's firmware source (`DriverServices::firmware`): a DG1, ADL-P/N or Raptor Lake U/P without its GuC file is deferred. It gives the command register back on stop and on every failure. |
+| GuC memory on DG1 | GuCHuC asks for device-local memory for some blocks on DG1; `IntelXeLpUcGgtt` gives system memory (snooped, 9.1) bound into the GGTT with the GuC placement, which the GuC reaches the same way. |
+| HuC-only load failure | Section 8 makes the HuC optional; on Alder Lake S a missing or failing GuC is not an error: the GuC is released and the GT runs without the HuC (`uc_load_state()` reports Missing or Failed). |
 | BAR 2 length | The memory probe needs BAR 2's length (aperture or LMEM); the instance sizes it the standard PCI way (all-ones written with memory decode off, then restored) because the bus interface reports only base addresses. |
 | AV1 power well | 13.1 names the MI_FORCE_WAKEUP well for MFX and HEVC codecs only; which well (if any) the AVP (AV1) pipe needs is in no source the document read, so `XeLpDecodeCodec` has no AV1 entry. |
+| AV1 dummy tile (Wa_1508208842) | 13.1 says only that a dummy AV1 tile decode is needed before real tiles on TGL/RKL/DG1/ADL. It gives neither the dummy bitstream, the frame and tile sizes, the AVP packet values nor when it must be repeated (per context, per session or per frame), and the media companion has the AVP packet layouts only. An invented dummy decode could hang the AVP pipe, so the unit emits none; the decode itself is the VideoCodec/Intel AV1 session's (request R9). Needs a document update with those facts. |
+| DG1 scan-out caching | 12 gives MOCS 61 and PAT 2 or 1 "on integrated parts". DG1's MOCS table (9.5) has no index 61, so `scanout_caching` gives DG1 its displayable index (5, gap "DG1 MOCS usage indices") and the same PAT indices as the integrated parts. |
+| Two-plane media-compressed scan-out | 9.7 gives NV12/P0xx with modifier 7 four planes (Y, UV, Y CCS, UV CCS). The display unit's `PlaneState` has one `aux_distance`, and its Gen12 path programs a semi-planar plane without any AUX distance, so `scanout_plane_state` refuses these framebuffers (Unsupported) rather than scanning them out without the Y plane's CCS (R10). |
 | Rocket Lake's odd video box | The SFC rule for an odd decode box (access only when the even box before it is fused off) is implemented but cannot occur on these parts: only boxes 0 and 2 can exist (1.3). |
 
 ## Integration requests
@@ -352,7 +464,10 @@ step that failed (`PCODE not initialised: probe deferred`, `forcewake timed out`
 | R4 | MemoryAndSubmission (`IntelMemExeclistEngine::submit_locked`) | On gen 11 and later write the submit queue as port 1 low, port 1 high, port 0 low, port 0 high, then EXECLIST_CONTROL. | Gen12XeLP.md 10.3 step 2. Without it the ports are written 0 then 1 (both before the load, which the test checks). |
 | R6 | MemoryAndSubmission (`IntelMemReset`) | For graphics versions 1200 and 1210: the stop's second idle wait 100 ms (not 10 ms), the MI_FORCE_WAKEUP wait on `PWRGT_DOMAIN_STATUS` (1 us, up to 5 ms, 1 us) instead of polling the idle-message register for 500 us, RESET_CTL before the SFC locks, the locks released before RESET_CTL, and an unacknowledged SFC lock leaving the SFC out of the mask instead of failing. | Gen12XeLP.md 15.4. Without it the unit uses its own `IntelXeLpReset` (IntelXeLpResetTest) and does not call `IntelMemReset` on these parts. |
 | R7 | MemoryAndSubmission (`IntelMemRps`) | On graphics version 12.0 / 12.10 without SLPC, program the hardware up/down events (RP_UP_EI, thresholds, RP_CONTROL, the power-mode hysteresis of 15.3) instead of the sampling timer, or document why the timer is needed. | Gen12XeLP.md 15.3 describes the hardware events for these parts. Without it the unit uses its own `IntelXeLpRps` (IntelXeLpRpsTest) with the wave 1 class only for the limits and the ring table. |
-| R8 | GuCHuC (`IntelUcPxp.cpp`: `kPxpSessionStateTimeoutUs`, `uc_pxp_termination_batch`) | For Gen12 integrated parts (API 4.2): wait 250 ms (not 250 us) for KCR_SIP, and build the termination batch of Gen12XeLP.md 13.3 (the 14 dwords of its table: the protected-memory flush storing to status-page dword 0x60 with address `0x184`, no MI_NOOP padding between the commands), or `intel_xelp::emit_pxp_termination`. | Gen12XeLP.md 13.3. Without it the unit's `XeLpPxpHardware` and `emit_pxp_termination` have the document's values (IntelXeLpSecurityTest), but a session started through `UcPxp` would use the GuCHuC unit's. |
+| R8 | The MEI bus (a MEI "PXP" client driver) and `src/Hardware/Driver/` (`DriverBindContext`) | Provide the CSME's PXP component as an `intel_uc::IUcPxpMeiClient` and hand it to graphics instances through the bind context; then `IntelXeLpInstance` builds an `XeLpPxpSession` over its GT (`XeLpGtPxpEngine`) after the bring-up and forwards the KCR interrupt (class "other", instance 4) to `handle_interrupt`. Separately, for the GuCHuC unit (`IntelUcPxp.cpp`): on API 4.2 parts wait 250 ms (not 250 us) for KCR_SIP and use 13.3's batch (`intel_xelp::emit_pxp_termination`), for any other user of `UcPxp` on these parts. | Gen12XeLP.md 13.3. Without it the unit builds and passes; `XeLpPxpSession` is tested against a model of the client (IntelXeLpPxpTest), and no session can start on hardware. |
+| R9 | VideoCodec/Intel (`IntelAv1Session`, existing code) and the Gen12XeLP document | Once Gen12XeLP.md 13.1 gives the dummy tile's contents (open gap "AV1 dummy tile"), have the AV1 session on graphics 12.0/12.10 decode it before the first real tile, and issue `intel_xelp::emit_decode_force_wakeup` at the start of each MFX/HCP decode batch on these parts. | Gen12XeLP.md 13.1 (Wa_1508208842, the media driver's MI_FORCE_WAKEUP use). The decode sessions live outside this unit (contract 2.2 lists VideoCodec/Intel as reused code). Without it the unit builds and passes; AV1 decode on these parts may return corrupt first tiles. |
+| R10 | DisplaySkylakeAndLater (`PlaneState`, `plane_regs` in `IntelDisplaySklPlane.cpp`) | Add the Y plane's CCS distance for semi-planar media-compressed framebuffers (`YTiledGen12McCcs` with NV12/P01x on version 12): AUX_DIST of the UV plane from the UV surface to the UV CCS, AUX_DIST of the linked Y plane from the Y surface to the Y CCS. | Gen12XeLP.md 9.7 and 12. Without it `intel_xelp::scanout_plane_state` refuses such framebuffers (IntelXeLpScanoutTest). |
+| R11 | DisplaySkylakeAndLater (`Driver.unit` `arch:`), or the build (`driver-unit-check.sh`, contract section 5) | Build the display unit for AArch64 as well (its plane, platform and workaround files build and run on the x86-64 host in IntelXeLpScanoutTest; the AArch64 kernel build of the whole unit is not checked here), or allow a `needs` line restricted to one architecture. | J1: this unit is x86-64 and AArch64 (its GuCHuC dependency), so it cannot list the x86-64-only display unit under `needs`, and its instance cannot construct `IntelDisplaySklDisplayDevice` and hand it the planes of `scanout_plane_state`. Without it the unit uses only the display's `PlaneState` type and its test links the display's plane sources directly. |
 | R5 | MemoryAndSubmission (`IntelMemRc6::write_column`, column Gen11) | Write `0xc3e4` (GuC max idle count) = 10 after the per-engine RING_MAX_IDLE writes on graphics version 12. | Gen12XeLP.md 15.2 step 1. Without it the unit writes it itself before `IntelMemRc6::enable` (IntelXeLpPowerTest). |
 
 ## How to check
@@ -366,29 +481,30 @@ One test by name: `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingU
 Regenerate the tables after a change of the document: `python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/generate_tables.py`
 (writes `IntelXeLpRegisters.hpp`, `IntelXeLpTables.hpp`, `IntelXeLpContextState.hpp`, `IntelXeLpPackets.hpp` and `IntelXeLpBlocks.hpp`).
 
-Tests (pass 6 adds IntelXeLpOaTest, IntelXeLpGtTest, IntelXeLpSecurityTest, IntelXeLpRegistrationTest): IntelXeLpPlatformTest, IntelXeLpTopologyTest, IntelXeLpMocsTest, IntelXeLpWorkaroundsTest, IntelXeLpMemoryTest,
+Tests (wave 2 pass 6 adds IntelXeLpGucTest; wave 2 pass 4 adds IntelXeLpPxpTest, with a two-thread case: the interrupt routine's events against starts and terminations;
+defect pass 1 adds IntelXeLpGtHardwareTest; pass 6 adds IntelXeLpOaTest, IntelXeLpGtTest, IntelXeLpSecurityTest, IntelXeLpRegistrationTest): IntelXeLpPlatformTest, IntelXeLpTopologyTest, IntelXeLpMocsTest, IntelXeLpWorkaroundsTest, IntelXeLpMemoryTest,
 IntelXeLpPcodeTest, IntelXeLpCommandsTest, IntelXeLpAuxTableTest, IntelXeLpEngineTest, IntelXeLpInterruptsTest, IntelXeLpPowerTest,
 IntelXeLpResetTest, IntelXeLpRenderTest, IntelXeLpSurfaceTest, IntelXeLpVirtualizationTest, IntelXeLpRpsTest, IntelXeLpPipelineTest,
-IntelXeLpSurfaceStateTest, IntelXeLpBlitterTest, IntelXeLpI915Test. All are linked with
+IntelXeLpSurfaceStateTest, IntelXeLpBlitterTest, IntelXeLpI915Test, IntelXeLpScanoutTest (wave 2 pass 3; it also links the display
+unit's `IntelDisplaySklPlane.cpp`, `IntelDisplaySklWorkarounds.cpp` and `IntelDisplaySklPlatform.cpp`). All are linked with
 `tests/HostThreads.cpp`. The only object of the unit with its own lock is `IntelXeLpRps`; IntelXeLpRpsTest has a two-thread case (the
 interrupt thread's events against a client's requests), and was run once under `-fsanitize=thread` (2026-12-23, pass 4): clean. The
 command (the unit check has no TSan mode): the sources from `python3 -I scripts/driver_units.py test-command IntelXeLpRpsTest --unit
 src/Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP`, built with `g++ -std=c++20 -O1 -g -fsanitize=thread -I src ... -pthread` into
 `build/hosttmp/IntelXeLp/tsan/`.
 
+IntelXeLpPxpTest's two-thread case was run under `-fsanitize=thread` in wave 2 pass 4 (2026-12-29, the same command with
+IntelXeLpPxpTest, into `build/hosttmp/IntelXeLp-tsan-pxp/`): clean.
+
 IntelXeLpGtTest also has a two-thread case (re-initialisation against full-reset recovery on one GT); it runs under ASan/UBSan in the
 unit check and was run under `-fsanitize=thread` in the review after pass 6 (2026-12-23, the same command, into
 `build/hosttmp/IntelXeLp-tsan/`): clean.
 
-Last check (review after pass 6, 2026-12-23, `--clean`, then again after the MI_FORCE_WAKEUP emitters):
+Last check (wave 2 review 7, 2026-12-29: the full `--clean` check, then IntelXeLpResetTest and IntelXeLpGtHardwareTest after the reset fix):
 
 ```
-compile x86_64: ok (25 sources, 0 warnings)
-compile aarch64: ok (25 sources, 0 warnings)
-test IntelXeLpPlatformTest .. IntelXeLpI915Test (the 20 of pass 5): passed
-test IntelXeLpOaTest: passed
-test IntelXeLpGtTest: passed
-test IntelXeLpRegistrationTest: passed
-test IntelXeLpSecurityTest: passed
+compile x86_64: ok (29 sources, 0 warnings)
+compile aarch64: ok (29 sources, 0 warnings)
+test IntelXeLpPlatformTest .. IntelXeLpScanoutTest (all 28, IntelXeLpGucTest among them): passed
 driver-unit-check: IntelXeLp passed
 ```

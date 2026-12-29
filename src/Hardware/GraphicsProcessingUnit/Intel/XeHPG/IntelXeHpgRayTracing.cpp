@@ -56,9 +56,9 @@ ArrayView<uint8_t> view(XeHpgBvhBlock& block) { return ArrayView<uint8_t>(block.
 // --- binary32 bit patterns in integer arithmetic.
 
 struct FloatParts {
-  bool negative;
-  uint32_t mantissa;   // value = (-1)^negative * mantissa * 2^exponent
-  int32_t exponent;    // also the exponent of one unit in the last place
+  bool negative = false;
+  uint32_t mantissa = 0;   // value = (-1)^negative * mantissa * 2^exponent
+  int32_t exponent = 0;    // also the exponent of one unit in the last place
 };
 bool float_parts(uint32_t bits, FloatParts* out) {
   const uint32_t field = (bits >> 23) & 0xFFu;

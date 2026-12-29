@@ -26,6 +26,8 @@
 //  - Standalone (`own_tree`: a board without display outputs, section 1's Quanta board, or a driver started without its display):
 //    this class resets and enables the master and the display sets itself and handle() is the whole handler of section 14, in the
 //    document's order (display events are only acknowledged: nothing enables them here).
+// The owner changes at run time (give_tree_to_display / take_tree_back): the unit starts standalone and hands the tree to DisplayLegacy
+// once the display's bring-up installed its interrupts (IntelGen7Display), and takes it back whenever they are uninstalled.
 //
 // Contexts. handle() and gt_interrupt() run in the interrupt routine. Because of the Gen7 concurrent-MMIO quirk every register access
 // takes the lock of IntelGen7SerializedBar, which a thread on the same core may hold: the routine therefore uses only the try_ forms.
@@ -153,6 +155,16 @@ class IntelGen7Interrupts final : public intel_display_legacy::IGtInterrupts {
   // `gt` must reach the GT with forcewake held.
   [[nodiscard]] intel_mem::MemStatus run_parity(driver::IRegisterSpace& gt, uint32_t parity_bits, L3ParityReport* report);
 
+  // The owner of the master enable and the display sets (status file H1). The tree starts with the owner of Gen7InterruptConfig.
+  // give_tree_to_display(): after DisplayLegacy's bring-up installed its interrupts (DEIER with the master, the display and PCH sets),
+  // its handler is the handler: it calls gt_interrupt() at the GT step, and handle() returns false. A pass the routine left
+  // unfinished is finished first. take_tree_back(): after DisplayLegacy uninstalled its interrupts (DEIER = 0), this object owns the
+  // tree again: the display sets are cleared (nothing enables them here) and the master enable is set. reset() and enable() touch the
+  // display sets and the master only while this object owns the tree. Dead if GTIIR reads all-ones. Threads only.
+  [[nodiscard]] intel_mem::MemStatus give_tree_to_display();
+  [[nodiscard]] intel_mem::MemStatus take_tree_back();
+  bool own_tree() const { return __atomic_load_n(&own_tree_, __ATOMIC_ACQUIRE); }
+
   // The values the document gives (section 14).
   static uint32_t user_bit(Engine engine);    // in GTIIR (VEBOX: in PMIIR)
   static uint32_t error_bit(Engine engine);
@@ -185,6 +197,8 @@ class IntelGen7Interrupts final : public intel_display_legacy::IGtInterrupts {
   void publish_pmimr(bool blocking);
   void update_pmimr(uint32_t set, uint32_t clear);   // atomic change of the shadow
   void acquire_owner();
+  void finish_pass_locked();   // with the handler owned
+  void clear_display_sets();   // with mutex_ held
   void release_owner() { __atomic_store_n(&owner_, false, __ATOMIC_RELEASE); }
   [[nodiscard]] intel_mem::MemStatus write_ring_imr(Engine engine, bool waiting);
   void set_user_mask(Engine engine, bool masked);   // mutex_ held
@@ -203,6 +217,7 @@ class IntelGen7Interrupts final : public intel_display_legacy::IGtInterrupts {
   bool again_ = false;                            // the routine found the handler owned: one more pass
   bool pmimr_dirty_ = false;                      // the routine could not write PMIMR from the shadow
   bool dead_ = false;
+  bool own_tree_ = false;                         // this object owns the master enable and the display sets (atomic)
   uint32_t pending_gt_ = 0, pending_pm_ = 0, pending_display_ = 0;
   uint32_t deferred_ = 0;
   uint32_t rps_in_flight_ = 0;                    // RPS events masked by the routine, waiting for rps_work_done()

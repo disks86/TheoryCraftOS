@@ -65,7 +65,8 @@ AmdPolarisEngines::AmdPolarisEngines(allocators::IAllocator& allocator, AmdPolar
       ih_(access, access.info().ih == IhKind::Tonga ? doorbells : nullptr),
       rlc_format_(allocator),
       cp_(access, doorbells),
-      sdma_(access, doorbells) {}
+      sdma_(access, doorbells),
+      acp_(access, AcpConfig{}) {}
 
 FirmwareSetStatus AmdPolarisEngines::load_firmware(const Variants& variants) {
   if (!firmware_source_) [[unlikely]] return FirmwareSetStatus::Missing;
@@ -107,6 +108,7 @@ bool AmdPolarisEngines::bring_up(bool resume) {
   if (config_.ib_tests && !run_ib_tests()) [[unlikely]] return false;
   if (!late_init()) [[unlikely]] return false;
   apply_gating(true);
+  start_acp(resume);
   if (virt_.active()) {
     const VirtStatus released = virt_.release_init_access();
     if (released != VirtStatus::Done) [[unlikely]] return fail(EngineStage::LateInit, virt_status_name(released));
@@ -214,6 +216,11 @@ bool AmdPolarisEngines::start_interrupts(bool resume) {
     }
     sources_attached_ = true;
   }
+  if (acp_wanted() && !acp_attached_) {
+    if (!sources_.add(reg::kSrcAcp, &acp_handler_)) [[unlikely]] return fail(EngineStage::Interrupts, "ACP source");
+    acp_attached_ = true;
+  }
+  if (display_wanted() && !display_attached_ && !attach_display_sources()) [[unlikely]] return fail(EngineStage::Interrupts, "display sources");
   if (virt_.active() && !virt_attached_) {
     if (!virt_.attach_interrupts(sources_)) [[unlikely]] return fail(EngineStage::Interrupts, "SR-IOV mailbox sources");
     virt_attached_ = true;
@@ -471,6 +478,71 @@ void AmdPolarisEngines::apply_gating(bool gate) {
   gated_ = false;
 }
 
+bool AmdPolarisEngines::acp_wanted() const {
+  return config_.acp && AmdPolarisAcp::present(access_.info().chip) && !virt_.active();
+}
+
+void AmdPolarisEngines::start_acp(bool resume) {
+  if (!acp_wanted()) {
+    record_acp(AcpStatus::NotPresent);
+    return;
+  }
+  if (resume && acp_suspended_) {
+    acp_suspended_ = false;
+    record_acp(acp_.resume());
+    return;
+  }
+  if (acp_.running() || acp_.path() == AcpPath::HdAudio) return;   // a graphics recovery: the ACP was not touched
+  acp_.set_config(config_.acp_config);
+  record_acp(acp_.start());
+}
+
+void AmdPolarisEngines::record_acp(AcpStatus status) {
+  kernel::ScopedMutex guard(gating_mutex_);
+  gating_record_.acp_status = status;
+}
+
+void AmdPolarisEngines::on_acp(void* context, const IhEntry&) {
+  AmdPolarisEngines& self = *static_cast<AmdPolarisEngines*>(context);
+  const AcpInterrupt interrupt = self.acp_.handle_interrupt();
+  ++self.counters_.acp_interrupts;
+  if (self.acp_listener_ != nullptr) self.acp_listener_(self.acp_listener_context_, interrupt);
+}
+
+bool AmdPolarisEngines::display_wanted() const {
+  // 13.5: a virtual function has no display controllers of its own.
+  return chip_has_display(access_.info().display) && !virt_.active();
+}
+
+bool AmdPolarisEngines::attach_display_sources() {
+  for (uint32_t i = 0; i < kDisplayIhSourceCount; ++i) {
+    if (!sources_.add(kDisplayIhSources[i], &display_handler_)) [[unlikely]] {
+      for (uint32_t j = 0; j < i; ++j) sources_.remove(kDisplayIhSources[j]);
+      return false;
+    }
+  }
+  display_attached_ = true;
+  return true;
+}
+
+void AmdPolarisEngines::detach_display_sources() {
+  if (!display_attached_) return;
+  for (const uint32_t source : kDisplayIhSources) sources_.remove(source);
+  display_attached_ = false;
+}
+
+// Called from process_interrupts() with interrupt_mutex_ held.
+void AmdPolarisEngines::on_display(void* context, const IhEntry& entry) {
+  AmdPolarisEngines& self = *static_cast<AmdPolarisEngines*>(context);
+  DisplayInterrupt interrupt;
+  if (!decode_display_interrupt(entry, &interrupt)) [[unlikely]] {
+    ++self.counters_.display_unrecognised;
+    return;
+  }
+  ++self.counters_.display_interrupts;
+  if (self.display_listener_ != nullptr) self.display_listener_(self.display_listener_context_, interrupt);
+}
+
 void AmdPolarisEngines::record_gating(const char* step, GatingStatus status) {
   if (status == GatingStatus::Done) return;
   kernel::ScopedMutex guard(gating_mutex_);
@@ -523,6 +595,8 @@ bool AmdPolarisEngines::recover_graphics_locked() {
 // ------------------------------------------------------------------------------------------------------------------- 7.6, 15.7
 
 void AmdPolarisEngines::shutdown_blocks() {
+  // 13.4 before everything else: the ACP's power-off goes through the SMU. A suspended ACP stays as suspend() left it.
+  if (!acp_suspended_ && (acp_.running() || acp_.path() == AcpPath::HdAudio)) record_acp(acp_.stop());
   apply_gating(false);
   if (cp_started_) {
     cp_.set_end_of_pipe_interrupts(false);
@@ -547,6 +621,12 @@ void AmdPolarisEngines::shutdown_blocks() {
 }
 
 void AmdPolarisEngines::release_memory() {
+  detach_display_sources();
+  if (acp_attached_) {
+    sources_.remove(reg::kSrcAcp);
+    acp_attached_ = false;
+  }
+  acp_suspended_ = false;
   if (virt_attached_) {
     virt_.set_interrupts(false);
     virt_.detach_interrupts(sources_);
@@ -605,6 +685,11 @@ void AmdPolarisEngines::suspend() {
   if (stage_ != EngineStage::Running) return;
   // The MQDs are kept by the rings (AmdPolarisCpRing::mqd()); the GART table goes to system memory, as VRAM may lose its power.
   save_gart_table();
+  // 13.4: I2S stops its streams and the block; HD audio powers the ACP on for the suspend.
+  if (acp_.running() || acp_.path() == AcpPath::HdAudio) {
+    record_acp(acp_.suspend());
+    acp_suspended_ = true;
+  }
   const bool fini = virt_.state() == VirtState::Running && virt_.request_fini_access() == VirtStatus::Done;
   shutdown_blocks();
   if (fini) (void)virt_.release_fini_access();

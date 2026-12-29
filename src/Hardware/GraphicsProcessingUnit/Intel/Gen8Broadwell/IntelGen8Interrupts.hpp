@@ -76,6 +76,11 @@ class IntelGen8Interrupts final : public intel_display_legacy::IGtInterrupts {
   // Everything off: the master 0 (standalone), every bank reset, every engine IMR all-ones. The waiter counts are kept.
   [[nodiscard]] MemStatus teardown(bool standalone);
 
+  // Who owns GEN8_MASTER_IRQ from now on, while the GT banks stay as setup() left them (14.4). `standalone`: the display object gave
+  // the register up (its uninstall wrote 0): the display banks of step 2 are reset and left disabled and the master enable is set, so
+  // handle() is the whole handler again. Not standalone: the master is written 0 until the display object's install() sets it.
+  // Dead if the master register reads all-ones (nothing written then).
+  [[nodiscard]] MemStatus hand_over_master(bool standalone);
   // The GT part of 14.4 step 3 and 4 (the PCU bank), called by the display handler with GEN8_MASTER_IRQ (bit 31 ignored) after it
   // cleared the master enable. True if a GT or PCU source had something.
   bool gt_interrupt(uint32_t master) override;
@@ -118,6 +123,7 @@ class IntelGen8Interrupts final : public intel_display_legacy::IGtInterrupts {
   static uint32_t bank_base(uint32_t bank) { return 0x44300 + 0x10 * bank; }
 
   void reset_bank(uint32_t isr);
+  void reset_display_banks();
   void publish_imr(uint32_t bank);
   void mask_bits(uint32_t bank, uint32_t bits);
   void unmask_bits(uint32_t bank, uint32_t bits);

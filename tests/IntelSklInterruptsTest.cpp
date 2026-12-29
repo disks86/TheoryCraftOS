@@ -68,6 +68,7 @@ struct Listener final : IIntelSklInterruptListener {
   std::vector<std::pair<Engine, uint16_t>> events;
   std::vector<Error> errors;
   std::vector<uint16_t> pm;
+  std::vector<uint16_t> guc;
   void on_engine_events(Engine engine, uint16_t e) override {
     std::lock_guard<std::mutex> guard(mutex);
     events.push_back({engine, e});
@@ -80,15 +81,20 @@ struct Listener final : IIntelSklInterruptListener {
     std::lock_guard<std::mutex> guard(mutex);
     pm.push_back(e);
   }
+  void on_guc_events(uint16_t v) override {
+    std::lock_guard<std::mutex> guard(mutex);
+    guc.push_back(v);
+  }
   size_t count() {
     std::lock_guard<std::mutex> guard(mutex);
-    return events.size() + errors.size() + pm.size();
+    return events.size() + errors.size() + pm.size() + guc.size();
   }
   void clear() {
     std::lock_guard<std::mutex> guard(mutex);
     events.clear();
     errors.clear();
     pm.clear();
+    guc.clear();
   }
 };
 
@@ -263,6 +269,63 @@ void test_message_line_and_handler() {
   CHECK(gt.bar0().violations().empty());
 }
 
+// I7: bank 2 bits 31:16 for the GuC (14; GuCHuC.md 5.1, GUC2HOST bit 31) beside the RPS events in bits 15:0.
+void test_guc_bank() {
+  FakeIntelSklGt gt(skl_identity(0x1912, 0x6));
+  prepare(gt);
+  FakeInterruptLines lines;
+  Target target;
+  Listener listener;
+  IntelSklInterrupts irq(gt.uncore(), kGt2Engines);
+  CHECK(irq.set_guc_events(0x8000) == MemStatus::NotReady);   // not installed
+  CHECK(irq.install(&lines, &target, &listener) == MemStatus::Ok && irq.delivered());
+  CHECK(irq.set_pm_events(0x30) == MemStatus::Ok);
+  CHECK(irq.set_guc_events(0x8000) == MemStatus::Ok && irq.guc_events() == 0x8000);
+  CHECK(gt.bar0().peek(irq::bank_ier(2)) == 0x80000030u && gt.bar0().peek(irq::bank_imr(2)) == static_cast<uint32_t>(~0x80000030u));
+  CHECK(irq::kMasterGuc == 1u << 5 && irq::kGucShift == 16);
+  // Both halves at once: one read and clear of IIR(2), each half to its listener.
+  listener.clear();
+  gt.raise_gt(2, 0x80000020u | 0x40000000u);   // bit 30 is masked
+  CHECK(lines.raise(1000));
+  CHECK(wait_for(irq, listener, 2));
+  {
+    std::lock_guard<std::mutex> guard(listener.mutex);
+    CHECK(listener.pm == std::vector<uint16_t>{0x20u} && listener.guc == std::vector<uint16_t>{0x8000u});
+  }
+  CHECK(gt.bar0().peek(irq::bank_iir(2)) == 0);
+  // The GuC half alone (master bit 5 only).
+  listener.clear();
+  gt.raise_gt(2, 0x80000000u);
+  CHECK(lines.raise(1000));
+  CHECK(wait_for(irq, listener, 1));
+  {
+    std::lock_guard<std::mutex> guard(listener.mutex);
+    CHECK(listener.pm.empty() && listener.guc == std::vector<uint16_t>{0x8000u});
+  }
+  // RPS changes its events while the GuC owns the bank: the GuC half is kept.
+  CHECK(irq.set_pm_events(0x10) == MemStatus::Ok && gt.bar0().peek(irq::bank_ier(2)) == 0x80000010u);
+  listener.clear();
+  gt.raise_gt(2, 0x80000010u);
+  CHECK(lines.raise(1000));
+  CHECK(wait_for(irq, listener, 2));
+  // Given back: the shared code owns the bank with the RPS events alone again.
+  CHECK(irq.set_guc_events(0) == MemStatus::Ok && irq.guc_events() == 0);
+  CHECK(gt.bar0().peek(irq::bank_ier(2)) == 0x10u && gt.bar0().peek(irq::bank_imr(2)) == static_cast<uint32_t>(~0x10u));
+  listener.clear();
+  gt.raise_gt(2, 0x80000010u);   // the GuC bit is masked now
+  CHECK(lines.raise(1000));
+  CHECK(wait_for(irq, listener, 1));
+  {
+    std::lock_guard<std::mutex> guard(listener.mutex);
+    CHECK(listener.pm == std::vector<uint16_t>{0x10u} && listener.guc.empty());
+  }
+  // Uninstall forgets both.
+  CHECK(irq.set_guc_events(0x8000) == MemStatus::Ok);
+  irq.uninstall();
+  CHECK(irq.guc_events() == 0 && irq.set_guc_events(0x8000) == MemStatus::NotReady);
+  CHECK(gt.bar0().violations().empty());
+}
+
 void test_polling() {
   // Every way of ending up without a delivered line: the unit polls, and still sees its events.
   for (int variant = 0; variant < 5; ++variant) {
@@ -365,14 +428,148 @@ void test_threads() {
   irq.uninstall();
 }
 
+// The display unit's link (status file K1; sections 12 and 14 handler step 4): the master's display groups taken only while a link is
+// set; the link's routine runs with the master still disabled and enables it itself; GT bits it reads come back through defer(); a
+// routine that did not run leaves the master to this class; a service request alone; set_display(nullptr) waits for a call in progress;
+// the link survives uninstall() and install().
+struct DisplayLink final : IIntelSklDisplayLink {
+  FakeIntelSklGt* gt = nullptr;
+  IntelSklInterrupts* irq = nullptr;
+  uint32_t level = 0;             // atomic: the display groups' level the master shows
+  bool run = true;                // atomic; false: display_interrupt() says no routine ran
+  bool raise_during = false;      // atomic: a render user interrupt arrives while the routine runs
+  uint32_t routines = 0, services = 0, entered_enabled = 0;   // atomics
+  uint32_t slow_service_ms = 0;   // atomic
+  bool in_service = false;        // atomic
+  bool display_interrupt() override {
+    __atomic_add_fetch(&routines, 1u, __ATOMIC_RELAXED);
+    if (gt->bar0().peek(irq::kMaster) & irq::kMasterEnable) __atomic_add_fetch(&entered_enabled, 1u, __ATOMIC_RELAXED);
+    if (!__atomic_load_n(&run, __ATOMIC_ACQUIRE)) return false;
+    if (__atomic_load_n(&raise_during, __ATOMIC_ACQUIRE)) gt->raise_gt(0, 1u << 0);
+    // The display's routine as the display unit has it on version 9: master off, read, GT bits handed back, its groups, master on.
+    gt->bar0().write(irq::kMaster, 4, 0);
+    const uint32_t master = static_cast<uint32_t>(gt->bar0().read(irq::kMaster, 4));
+    irq->defer(master);
+    __atomic_store_n(&level, 0u, __ATOMIC_RELEASE);
+    gt->bar0().write(irq::kMaster, 4, irq::kMasterEnable);
+    return true;
+  }
+  void display_service() override {
+    __atomic_store_n(&in_service, true, __ATOMIC_RELEASE);
+    const uint32_t slow = __atomic_load_n(&slow_service_ms, __ATOMIC_ACQUIRE);
+    if (slow) std::this_thread::sleep_for(std::chrono::milliseconds(slow));
+    __atomic_add_fetch(&services, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&in_service, false, __ATOMIC_RELEASE);
+  }
+  uint32_t get(const uint32_t& v) const { return __atomic_load_n(&v, __ATOMIC_ACQUIRE); }
+};
+
+template <typename F>
+bool settle(F done) {
+  for (int i = 0; i < 2000; ++i) {
+    if (done()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return done();
+}
+
+void test_display_link() {
+  FakeIntelSklGt gt(skl_identity(0x1912, 0x6));
+  prepare(gt);
+  DisplayLink link;
+  link.gt = &gt;
+  // The master also shows the display groups' level (bit 23, PCH) while the link's `level` is set.
+  gt.bar0().define(irq::kMaster).on_read([&](uint64_t value) -> uint64_t {
+    return (value & irq::kMasterEnable) | gt.master_groups() | __atomic_load_n(&link.level, __ATOMIC_ACQUIRE);
+  });
+  FakeInterruptLines lines;
+  Target target;
+  Listener listener;
+  IntelSklInterrupts irq(gt.uncore(), kGt2Engines);
+  link.irq = &irq;
+  CHECK(irq::kMasterDisplayGroups == 0x00D70000u);
+  CHECK(irq.install(&lines, &target, &listener) == MemStatus::Ok && irq.delivered());
+  // No link: a display group bit is not ours, the master on again.
+  __atomic_store_n(&link.level, 1u << 23, __ATOMIC_RELEASE);
+  CHECK(!lines.raise(irq.line()));
+  CHECK(irq.not_ours() == 1 && (gt.bar0().peek(irq::kMaster) & irq::kMasterEnable) != 0);
+  // Linked: taken; the routine runs with the master disabled, then the display's thread half.
+  irq.set_display(&link);
+  CHECK(irq.display_linked());
+  CHECK(lines.raise(irq.line()));
+  CHECK(settle([&] { return link.get(link.services) == 1; }));
+  CHECK(link.get(link.routines) == 1 && link.get(link.entered_enabled) == 0);
+  CHECK((gt.bar0().peek(irq::kMaster) & irq::kMasterEnable) != 0);
+  CHECK(irq.display_interrupts() == 1 && irq.display_services() == 1);
+  // A GT event at the same time: its bank serviced by this class, its event to the listener, the display's routine still run.
+  listener.clear();
+  __atomic_store_n(&link.level, 1u << 23, __ATOMIC_RELEASE);
+  gt.raise_gt(0, 1u << 0);
+  CHECK(lines.raise(irq.line()));
+  CHECK(wait_for(irq, listener, 1));
+  CHECK(settle([&] { return link.get(link.services) == 2; }));
+  CHECK(gt.bar0().peek(irq::bank_iir(0)) == 0 && link.get(link.routines) == 2);
+  // A GT event that arrives while the display's routine runs: the routine reads it from the master and hands it back (defer).
+  listener.clear();
+  __atomic_store_n(&link.raise_during, true, __ATOMIC_RELEASE);
+  __atomic_store_n(&link.level, 1u << 22, __ATOMIC_RELEASE);
+  CHECK(lines.raise(irq.line()));
+  CHECK(wait_for(irq, listener, 1));
+  CHECK(irq.deferred() >= 1 && gt.bar0().peek(irq::bank_iir(0)) == 0);
+  {
+    std::lock_guard<std::mutex> guard(listener.mutex);
+    CHECK(!listener.events.empty() && listener.events[0].first == Engine::Rcs0 && (listener.events[0].second & 1u) != 0);
+  }
+  __atomic_store_n(&link.raise_during, false, __ATOMIC_RELEASE);
+  // A routine that did not run: this class enables the master.
+  CHECK(settle([&] { return link.get(link.services) >= 3; }));
+  __atomic_store_n(&link.run, false, __ATOMIC_RELEASE);
+  __atomic_store_n(&link.level, 1u << 16, __ATOMIC_RELEASE);
+  const uint32_t routines = link.get(link.routines);
+  CHECK(lines.raise(irq.line()));
+  CHECK(settle([&] { return link.get(link.routines) == routines + 1; }));
+  CHECK(settle([&] { return (gt.bar0().peek(irq::kMaster) & irq::kMasterEnable) != 0; }));
+  __atomic_store_n(&link.level, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&link.run, true, __ATOMIC_RELEASE);
+  // A service request alone: the thread half without the routine and without a master write.
+  CHECK(settle([&] { return link.get(link.services) >= 4; }));
+  const uint32_t services = link.get(link.services), before_routines = link.get(link.routines);
+  const size_t master_writes = gt.bar0().writes_to(irq::kMaster).size();
+  irq.request_display_service();
+  CHECK(settle([&] { return link.get(link.services) == services + 1; }));
+  CHECK(link.get(link.routines) == before_routines && gt.bar0().writes_to(irq::kMaster).size() == master_writes);
+  // The link survives uninstall and install (suspend, resume, a GT reset).
+  irq.uninstall();
+  CHECK(irq.display_linked());
+  CHECK(irq.install(&lines, &target, &listener) == MemStatus::Ok);
+  __atomic_store_n(&link.level, 1u << 20, __ATOMIC_RELEASE);
+  CHECK(lines.raise(irq.line()));
+  CHECK(settle([&] { return link.get(link.services) == services + 2; }));
+  // set_display(nullptr) waits for a display service in progress; nothing calls the old link afterwards.
+  __atomic_store_n(&link.slow_service_ms, 50u, __ATOMIC_RELEASE);
+  irq.request_display_service();
+  CHECK(settle([&] { return __atomic_load_n(&link.in_service, __ATOMIC_ACQUIRE); }));
+  irq.set_display(nullptr);
+  CHECK(!__atomic_load_n(&link.in_service, __ATOMIC_ACQUIRE) && !irq.display_linked());
+  const uint32_t final_services = link.get(link.services), final_routines = link.get(link.routines);
+  irq.request_display_service();
+  __atomic_store_n(&link.level, 1u << 23, __ATOMIC_RELEASE);
+  (void)lines.raise(irq.line());
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  CHECK(link.get(link.services) == final_services && link.get(link.routines) == final_routines);
+  irq.uninstall();
+}
+
 }  // namespace
 
 int main() {
   test_setup_sequence();
   test_message_line_and_handler();
+  test_guc_bank();
   test_polling();
   test_failures();
   test_threads();
+  test_display_link();
   if (g_failed == 0) printf("IntelSklInterruptsTest: all passed\n");
   return g_failed == 0 ? 0 : 1;
 }

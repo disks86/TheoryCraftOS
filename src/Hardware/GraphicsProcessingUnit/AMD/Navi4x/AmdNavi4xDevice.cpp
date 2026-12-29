@@ -19,6 +19,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreUapiTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xNbif.hpp"
+#include "Kernel/Thread.hpp"
 
 namespace hardware::amd_navi4x {
 namespace {
@@ -48,6 +49,10 @@ const char* error_text(StartError error) {
     case StartError::kNotNavi4x: return "not GC 12.0.x";
     case StartError::kMissingBlock: return "no bases for block";
     case StartError::kVramNotReady: return "video memory not ready";
+    case StartError::kNoFirmware: return "no firmware";
+    case StartError::kBringup: return "bring-up failed";
+    case StartError::kNoVbios: return "no video BIOS";
+    case StartError::kReset: return "reset failed";
   }
   return "failed";
 }
@@ -100,6 +105,16 @@ AmdNavi4xDevice::AmdNavi4xDevice(const driver::DriverBindContext& context) : con
 }
 
 void AmdNavi4xDevice::release() {
+  // The engines first (they use the register, doorbell and aperture windows), with the interrupt line detached inside their stop().
+  if (engines_) engines_->stop();
+  detach_interrupt();
+  engines_ = UniquePointer<AmdNavi4xEngines>();
+  vbios_ = UniquePointer<AmdNavi4xVbios>();
+  if (master_switched_on_ && context_.services.pci) {
+    amd_core::AmdCorePciFunction function(*context_.services.pci, context_.pci_device.address);
+    (void)function.set_bus_master(false);
+  }
+  master_switched_on_ = false;
   mmio_ = UniquePointer<AmdNavi4xMmio>();
   binary_ = UniquePointer<ByteBuffer>();
   table_ = UniquePointer<amd_core::DiscoveryTable>();
@@ -126,12 +141,15 @@ bool AmdNavi4xDevice::fail(StartError error, const char* detail) {
 }
 
 bool AmdNavi4xDevice::start() {
+  kernel::ScopedMutex guard(lifecycle_);
   if (started_) return true;
   const driver::DriverServices& services = context_.services;
   if (!services.allocator || !services.time || !services.pci || !context_.is_pci()) [[unlikely]] return fail(StartError::kServices);
   const PciDeviceInfo& pci = context_.pci_device;
   if (pci.vendor_id != amd_core::kAmdVendorId) [[unlikely]] return fail(StartError::kNotAmd);
+  const uint32_t vram_lost = facts_.vram_lost;   // the counter outlives a stop and a new start (user space compares it)
   facts_ = DeviceFacts();
+  facts_.vram_lost = vram_lost;
   error_ = StartError::kNone;
 
   amd_core::AmdCorePciFunction function(*services.pci, pci.address);
@@ -158,9 +176,153 @@ bool AmdNavi4xDevice::start() {
       !name_.append(")")) [[unlikely]] {
     (void)name_.assign(chip_name(facts_.chip));
   }
-  (void)status_.assign(facts_.reset_needed ? "identified (security OS alive: reset needed before bring-up)" : "identified");
+  if (amd_core::sriov_is_vf(facts_.virtualization)) {
+    // 15.9: the VF bring-up (REQ_GPU_INIT_ACCESS through the mailbox, the host's init data, the RLCG register path, the PSP ring on
+    // C2PMSG_101..103, the VF forms of SDMA, MES, GFX and SMU) is not implemented. Programming the blocks as a physical function would write
+    // registers the host owns, so the function is identified only and its engines are left to the host.
+    (void)status_.assign("identified (SR-IOV virtual function: engines not started)");
+    started_ = true;
+    return true;
+  }
+  if (!context_.services.firmware) {
+    // An image without a file system (AArch64, RISC-V today) can never load the firmware: the GPU stays an identification probe, and a
+    // chip that needs the 7.1 reset is left as it is (a reset without a bring-up after it gains nothing). A source that exists but lacks
+    // a file fails start() below, so the pool offers the device again once the files are there.
+    (void)status_.assign(facts_.reset_needed ? "identified (security OS alive: reset needed before bring-up)"
+                                             : "identified (no firmware source: engines not started)");
+    started_ = true;
+    return true;
+  }
+  // Section 18 step 2: the video BIOS, then the reset 7.1 asks for.
+  if (!read_vbios()) [[unlikely]] return false;
+  if (facts_.reset_needed && !reset_chip()) [[unlikely]] return false;
+  if (!bring_up()) [[unlikely]] return false;
   started_ = true;
   return true;
+}
+
+bool AmdNavi4xDevice::enable_bus_mastering() {
+  if (!context_.services.pci) [[unlikely]] return false;
+  amd_core::AmdCorePciFunction function(*context_.services.pci, context_.pci_device.address);
+  if (function.bus_master()) return true;
+  if (function.set_bus_master(true) != amd_core::PciStatus::kOk) [[unlikely]] return false;
+  master_switched_on_ = true;
+  return true;
+}
+
+bool AmdNavi4xDevice::read_vbios() {
+  const driver::DriverServices& services = context_.services;
+  vbios_ = UniquePointer<AmdNavi4xVbios>::make(*services.allocator, *services.allocator);
+  if (!vbios_) [[unlikely]] return fail(StartError::kOutOfMemory);
+  VbiosSourceInputs in;
+  in.mmio = mmio_.get();
+  in.aperture = aperture_;
+  in.services = &context_.services;
+  in.function = context_.pci_device.address;
+  in.smuio = facts_.smuio;
+  in.nbio = facts_.nbio;
+  AmdNavi4xVbiosSources sources(in);
+  // AtomBios.md 7.4 rule 7: a valid RCC_CONFIG_MEMSIZE (read_facts() refused anything else) says the card was posted, so its video
+  // memory holds the VBIOS copy.
+  const bool posted = !amd_atom::needs_post_memsize(static_cast<uint32_t>(facts_.vram_bytes >> 20));
+  const VbiosStatus status = vbios_->read(sources, posted);
+  if (status != VbiosStatus::kOk) [[unlikely]] {
+    return fail(status == VbiosStatus::kOutOfMemory ? StartError::kOutOfMemory : StartError::kNoVbios, vbios_status_name(status));
+  }
+  return true;
+}
+
+// 7.1 / 15.4 / AmdgpuCore.md 15.3: the mode-1 reset, then ASIC_Init from the video BIOS (7.6 v2.1, memflag 0), then the identification
+// facts that the reset can change read again.
+bool AmdNavi4xDevice::reset_chip() {
+  const driver::DriverServices& services = context_.services;
+  if (!vbios_ || !vbios_->valid()) [[unlikely]] return fail(StartError::kNoVbios, vbios_status_name(VbiosStatus::kNotRead));
+  AmdNavi4xAtomHost host(*mmio_, *services.pci, context_.pci_device.address);
+  AmdNavi4xMode1 mode1(*mmio_, *core_, *services.pci, context_.pci_device.address, host);
+  Mode1Inputs in;
+  in.mp0 = facts_.mp0;
+  in.mp1 = facts_.mp1;
+  in.vram_bytes = facts_.vram_bytes;
+  in.scratch_base = vbios_->scratch_base();
+  const Mode1Step step = mode1.run(in);
+  if (step != Mode1Step::kNone) [[unlikely]] return fail(StartError::kReset, mode1_step_name(step));
+  ++facts_.resets;
+  const VbiosStatus posted = vbios_->post_after_reset(host, *services.time);
+  if (posted != VbiosStatus::kOk) [[unlikely]] return fail(StartError::kReset, vbios_status_name(posted));
+  // The reset stops the security OS (7.1): one still alive means the reset did not happen.
+  facts_.sos_alive = sos_alive(*mmio_);
+  if (facts_.sos_alive) [[unlikely]] return fail(StartError::kReset, "security OS still alive after reset");
+  const uint32_t mib = vram_mib(*mmio_);
+  if (mib == 0 || mib == kAllOnes) [[unlikely]] return fail(StartError::kVramNotReady);
+  facts_.vram_bytes = uint64_t{mib} << 20;
+  facts_.reset_needed = false;
+  return true;
+}
+
+bool AmdNavi4xDevice::bring_up() {
+  const driver::DriverServices& services = context_.services;
+  engines_ = UniquePointer<AmdNavi4xEngines>::make(*services.allocator, *mmio_, *core_, *doorbells_, *aperture_, *services.allocator,
+                                                   static_cast<IIhBusMaster&>(*this));
+  if (!engines_) [[unlikely]] return fail(StartError::kOutOfMemory);
+  EngineInputs inputs;
+  inputs.firmware = facts_.firmware;
+  inputs.gc = facts_.gc;
+  inputs.mp0 = facts_.mp0;
+  inputs.lsdma = facts_.lsdma;
+  inputs.pci_revision = facts_.pci_revision;
+  inputs.silicon_revision = facts_.silicon_revision;
+  inputs.vram_bytes = facts_.vram_bytes;
+  inputs.doorbell_bus = facts_.doorbell_bus;
+  inputs.doorbell_bar_bytes = facts_.doorbell_bar_bytes;
+  inputs.gc_info = facts_.gc_info;
+  inputs.table = table_.get();
+  const EngineStep step = engines_->start(inputs, *services.firmware, engine_config_, &report_);
+  if (step != EngineStep::kNone) [[unlikely]] {
+    if (step == EngineStep::kNoFirmware) {
+      return fail(StartError::kNoFirmware, report_.name.empty() ? "unnamed image" : report_.name.c_str());
+    }
+    if (step == EngineStep::kOutOfMemory) return fail(StartError::kOutOfMemory);
+    return fail(StartError::kBringup, engine_step_name(step));
+  }
+  attach_interrupt();
+  (void)status_.assign(line_attached_ ? "running" : "running (interrupts polled)");
+  return true;
+}
+
+// 14.2: the IH raises one message. On x86-64 an MSI aimed at the boot core (PciMsi, the 0xFEE00000 | id << 12 address form); elsewhere the
+// message address depends on the interrupt controller, which the shared layer does not describe yet, so the IH is polled (status file).
+void AmdNavi4xDevice::attach_interrupt() {
+#if defined(__x86_64__)
+  driver::IInterruptLines* lines = context_.services.interrupts;
+  if (!lines || !context_.services.pci || !engines_) return;
+  const uint64_t destination = kernel::core_hardware_id(0);
+  if (destination > 0xFF) return;   // not an 8-bit destination: no message form for it
+  const Optional<driver::IInterruptLines::MessageLine> message = lines->allocate_message_line();
+  if (!message.has_value() || message.value().vector > 0xFF) return;
+  msi_ = UniquePointer<PciMsi>::make(*context_.services.allocator, *context_.services.pci);
+  if (!msi_) [[unlikely]] return;
+  if (!msi_->enable(context_.pci_device.address, 0xFEE00000ull | (destination << 12), static_cast<uint16_t>(message.value().vector))) {
+    msi_ = UniquePointer<PciMsi>();
+    return;
+  }
+  if (!engines_->attach_interrupts(*lines, message.value().number)) {
+    msi_->disable();
+    msi_ = UniquePointer<PciMsi>();
+    return;
+  }
+  line_ = message.value().number;
+  line_attached_ = true;
+#endif
+}
+
+void AmdNavi4xDevice::detach_interrupt() {
+  // The engines detach the line in their stop(); the message is switched off after it.
+#if defined(__x86_64__)
+  if (msi_) msi_->disable();
+  msi_ = UniquePointer<PciMsi>();
+#endif
+  line_attached_ = false;
+  line_ = 0;
 }
 
 bool AmdNavi4xDevice::map_bars() {
@@ -275,9 +437,13 @@ bool AmdNavi4xDevice::read_facts() {
   facts_.silicon_revision = silicon_revision_from_strap(strap);
   facts_.external_revision = external_revision(facts_.chip, facts_.silicon_revision);
   facts_.product = product_name(context_.pci_device.device_id, facts_.pci_revision);
-  // 7.1: every Navi 4x is a discrete card, so a live security OS means a reset before bring-up.
+  // 15.9: a virtual function. The shared layer does not say whether a hypervisor is present, so a passed-through function reads as bare
+  // metal (status file); that changes nothing here, since 15.9's differences are those of a VF.
+  facts_.virtualization = virtualization_caps(m, false);
+  // 7.1: every Navi 4x is a discrete card, so a live security OS means a reset before bring-up. A VF never resets the chip: the host
+  // owns the PSP and the SMU, and its security OS is always alive.
   facts_.sos_alive = sos_alive(m);
-  facts_.reset_needed = facts_.sos_alive;
+  facts_.reset_needed = facts_.sos_alive && !amd_core::sriov_is_vf(facts_.virtualization);
 
   FirmwareTarget& target = facts_.firmware;
   target.chip = facts_.chip;
@@ -292,16 +458,31 @@ bool AmdNavi4xDevice::read_facts() {
 }
 
 void AmdNavi4xDevice::stop() {
+  kernel::ScopedMutex guard(lifecycle_);
   release();
   (void)status_.assign("stopped");
 }
 
 bool AmdNavi4xDevice::suspend() {
-  // Nothing of the device is in use: no interrupt is enabled, no engine was started.
-  return started_;
+  kernel::ScopedMutex guard(lifecycle_);
+  if (!started_) [[unlikely]] return false;
+  if (!engines_ || !engines_->running()) return true;   // an identification-only probe enables nothing
+  if (engines_->suspend(&report_) != EngineStep::kNone) [[unlikely]] {
+    (void)status_.assign("suspend failed");
+    return false;
+  }
+  (void)status_.assign("suspended");
+  return true;
+}
+
+int32_t AmdNavi4xDevice::temperature_millicelsius() {
+  kernel::ScopedMutex guard(lifecycle_);
+  AmdNavi4xSmu* smu = engines_ && engines_->running() ? engines_->smu() : nullptr;
+  return smu ? smu->temperature_millicelsius() : -1;
 }
 
 bool AmdNavi4xDevice::resume() {
+  kernel::ScopedMutex guard(lifecycle_);
   if (!started_ || !mmio_ || !core_) [[unlikely]] return false;
   // The GPU may have lost power: it must still answer, and be the device identified at start().
   const uint32_t mib = vram_mib(*mmio_);
@@ -313,10 +494,41 @@ bool AmdNavi4xDevice::resume() {
   facts_.vram_bytes = uint64_t{mib} << 20;
   facts_.silicon_revision = silicon_revision_from_strap(strap);
   facts_.external_revision = external_revision(facts_.chip, facts_.silicon_revision);
+  if (engines_ && engines_->suspended()) {
+    // 15.5: the engines make the S3 check of 7.1 themselves before anything else.
+    const EngineStep step = engines_->resume(&report_);
+    if (step == EngineStep::kResetNeeded) {
+      // The security OS kept running across the sleep (7.1): the engines are stopped; the chip is reset and brought up from the start
+      // (15.4: after a reset every block is initialised again from 7.2; video memory is lost).
+      facts_.reset_needed = true;
+      engines_ = UniquePointer<AmdNavi4xEngines>();
+      detach_interrupt();
+      if (!reset_chip() || !bring_up()) [[unlikely]] {
+        // fail() has released the device and named the step.
+        return false;
+      }
+      ++facts_.vram_lost;
+      return true;
+    }
+    if (step != EngineStep::kNone) [[unlikely]] {
+      (void)status_.assign("resume failed");
+      return false;
+    }
+    ++facts_.vram_lost;
+    (void)status_.assign(line_attached_ ? "running" : "running (interrupts polled)");
+    return true;
+  }
+  if (amd_core::sriov_is_vf(facts_.virtualization)) {
+    // 15.9: the host owns the chip's reset and power; a VF has nothing to check or redo.
+    (void)status_.assign("identified (SR-IOV virtual function: engines not started)");
+    return true;
+  }
   // 7.1: on resume from S3 the security OS check is the double read 100 ms apart.
   facts_.sos_alive = sos_changed_across_resume(*mmio_);
   facts_.reset_needed = facts_.sos_alive;
-  (void)status_.assign(facts_.reset_needed ? "identified (security OS alive: reset needed before bring-up)" : "identified");
+  (void)status_.assign(facts_.reset_needed       ? "identified (security OS alive: reset needed before bring-up)"
+                       : context_.services.firmware ? "identified"
+                                                  : "identified (no firmware source: engines not started)");
   return true;
 }
 

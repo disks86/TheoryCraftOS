@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "FakeMaliValhallJmBoard.hpp"
+#include "FakeMaliValhallJmShading.hpp"
 #include "Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmDraw.hpp"
 #include "Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm/MaliValhallJmFrameShaders.hpp"
@@ -797,6 +798,71 @@ void test_malloc_vertex_failures() {
   }
 }
 
+// The shading model (FakeMaliValhallJmShading.hpp) refuses what it cannot run: the job fails and the model says why.
+uint8_t arch_of(Rig& rig) {
+  const GpuId& id = rig.device.identity().id;
+  return static_cast<uint8_t>(id.arch_major << 4 | (id.arch_minor & 0xF));
+}
+bool violation_says(Rig& rig, const char* text) {
+  for (const std::string& v : rig.board.gpu.violations())
+    if (v.find(text) != std::string::npos) return true;
+  for (const std::string& v : rig.board.gpu.violations()) printf("  model: %s\n", v.c_str());
+  printf("  status %#x\n", rig.device.jobs().last_failure().status);
+  return false;
+}
+void test_shading_failures() {
+  {
+    // Code that does not decode (zero words) where the position program should be.
+    Rig rig;
+    drivertest::FakeMaliValhallJmShading shading(rig.board.gpu, arch_of(rig));
+    Pass pass(rig);
+    const state::MallocVertexJobDesc job = model_job(rig, pass);
+    MaliValhallJmChainBuilder chain(pass.at(kJobs, 4096), pass.va + kJobs);
+    CHECK(state::add_malloc_vertex_job(chain, job) == ChainError::None);
+    CHECK(submit(rig, pass, chain, 1) == FenceStatus::Failed);
+    CHECK(rig.device.jobs().last_failure().status == 0x58 && violation_says(rig, "shading: position program"));
+    CHECK(shading.stats().vertices == 0 && shading.stats().triangles == 0);
+  }
+  {
+    // The model's test program in a draw.
+    Rig rig;
+    drivertest::FakeMaliValhallJmShading shading(rig.board.gpu, arch_of(rig));
+    Pass pass(rig);
+    const state::MallocVertexJobDesc job = model_job(rig, pass);
+    const uint32_t code[4] = {FakeMaliValhallJmGpu::kFakeProgramMagic, 1, 0, 0};
+    for (uint32_t i = 0; i < 4; ++i) CHECK(pack::put_u32(pass.at(kCode + 0x40, 16), 4 * i, code[i]));   // the triangle position program ([1])
+    MaliValhallJmChainBuilder chain(pass.at(kJobs, 4096), pass.va + kJobs);
+    CHECK(state::add_malloc_vertex_job(chain, job) == ChainError::None);
+    CHECK(submit(rig, pass, chain, 1) == FenceStatus::Failed);
+    CHECK(rig.device.jobs().last_failure().status == 0x58 && violation_says(rig, "a test program in a malloc vertex job"));
+  }
+  {
+    // FAU words outside every mapping: a translation fault fails the job.
+    Rig rig;
+    drivertest::FakeMaliValhallJmShading shading(rig.board.gpu, arch_of(rig));
+    Pass pass(rig);
+    state::MallocVertexJobDesc job = model_job(rig, pass);
+    job.vertex.fau = pass.colour_va + 64 * 1024;
+    job.vertex.push_words = 4;
+    MaliValhallJmChainBuilder chain(pass.at(kJobs, 4096), pass.va + kJobs);
+    CHECK(state::add_malloc_vertex_job(chain, job) == ChainError::None);
+    CHECK(submit(rig, pass, chain, 1) == FenceStatus::Failed);
+    CHECK((rig.device.jobs().last_failure().status & 0xF8u) == 0xC0u);
+  }
+  {
+    // Lines and points are counted, not drawn; the job completes and nothing is binned.
+    Rig rig;
+    drivertest::FakeMaliValhallJmShading shading(rig.board.gpu, arch_of(rig));
+    Pass pass(rig);
+    state::MallocVertexJobDesc job = model_job(rig, pass);
+    job.draw_mode = desc::DrawMode::kLines;
+    MaliValhallJmChainBuilder chain(pass.at(kJobs, 4096), pass.va + kJobs);
+    CHECK(state::add_malloc_vertex_job(chain, job) == ChainError::None);
+    CHECK(submit(rig, pass, chain, 1) == FenceStatus::Done);
+    CHECK(shading.stats().unrasterized == 6 * 3 && shading.stats().triangles == 0 && rig.board.gpu.violations().empty());
+  }
+}
+
 // --- Fullscreen job (11.5, type 12)
 
 void test_fullscreen_job() {
@@ -1077,6 +1143,7 @@ int main() {
   test_frame_shader_draws();
   test_malloc_vertex_on_model();
   test_malloc_vertex_failures();
+  test_shading_failures();
   test_preload_on_model();
   test_fullscreen_job();
   test_fullscreen_on_model();

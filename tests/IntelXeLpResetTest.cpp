@@ -218,10 +218,19 @@ static void test_sfc() {
   {
     ResetGt r;
     r.gt.regs.poke(kVcs0 + 0x2914, 1);
+    r.gt.regs.poke(kVecs0 + 0x2014, 1);
     XeLpResetReport report;
     CHECK(reset_engine(r.uncore(), topology(), kVcs0Engine, ArrayView<uint32_t>(), &report) == MemStatus::Ok);
     CHECK(r.gt.regs.wrote_in_order({{kVecs0 + 0x201c, 1}, {kGdrst, (1u << 5) | (1u << 17)}, {kVecs0 + 0x201c, 0}}));
     CHECK(r.gt.regs.writes_to(kVcs0 + 0x88c).empty());
+  }
+  // ... acknowledged, but the enhancement box no longer holds the SFC: the box alone, the lock still cleared.
+  {
+    ResetGt r;
+    r.gt.regs.poke(kVcs0 + 0x2914, 1);
+    CHECK(reset_engine(r.uncore(), topology(), kVcs0Engine, ArrayView<uint32_t>(), nullptr) == MemStatus::Ok);
+    CHECK(r.gdrst()[0] == (1u << 5));
+    CHECK(r.gt.regs.writes_to(kVecs0 + 0x201c).back() == 0);
   }
   // ... not acknowledged: the box alone.
   {

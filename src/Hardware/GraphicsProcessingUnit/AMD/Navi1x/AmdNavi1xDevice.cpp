@@ -17,8 +17,11 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xConfig.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xGating.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xPciFunction.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xRegisters.hpp"
-#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xReset.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xWords.hpp"
 
 namespace hardware::amd_navi1x {
 namespace {
@@ -76,7 +79,21 @@ bool AmdNavi1xDevice::fail(const char* status, const char* detail) {
 }
 
 void AmdNavi1xDevice::teardown() {
-  // Reverse order of start(): the memory controller off before the memory it points at is given back.
+  // Reverse order of start(): the PSP's ring stopped and its TMR set-up taken down before the buffers it reads are given back, the
+  // interrupt ring off before the write-back pages and the GTT go, the memory controller off before the memory it points at is given back.
+  // A refusal of the PSP changes nothing here: the memory is given back either way, and the next start() resets a chip whose PSP runs.
+  // The engines go first: halted before the rings, the clear state and the write-back slots they read are given back.
+  stop_engines();
+  if (psp_firmware_ && psp_active_) (void)psp_firmware_->suspend_firmware();
+  psp_active_ = false;
+  psp_firmware_ = UniquePointer<IAmdNavi1xPspFirmware>();
+  psp_ = UniquePointer<AmdNavi1xPsp>();
+  fw_device_ = UniquePointer<AmdNavi1xFwDevice>();
+  if (interrupts_) interrupts_->stop();
+  interrupts_ = UniquePointer<AmdNavi1xInterrupts>();
+  writeback_ = UniquePointer<amd_core::AmdCoreWriteback>();
+  if (writeback_buffer_.valid() && memory_) memory_->release(writeback_buffer_);
+  writeback_buffer_ = amd_fw::GpuBuffer{};
   if (gmc_ && gmc_->enabled()) gmc_->disable();
   if (memory_) memory_->set_tlb(nullptr);
   gmc_ = UniquePointer<AmdNavi1xGmc>();
@@ -203,7 +220,225 @@ bool AmdNavi1xDevice::bring_up_memory() {
   return true;
 }
 
+bool AmdNavi1xDevice::bring_up_interrupts() {
+  const driver::DriverServices& services = context_.services;
+  // The write-back pages every ring's pointer copies live in (AmdgpuCore.md 10.1: 1024 slots of 8 words, GTT).
+  constexpr uint64_t kWritebackBytes = uint64_t{amd_core::AmdCoreWriteback::kWords} * 4;
+  if (!memory_->allocate(kWritebackBytes, kPage, amd_fw::Placement::Gtt, &writeback_buffer_)) [[unlikely]] return fail("out of memory");
+  writeback_buffer_.cpu.fill(0);
+  writeback_ = UniquePointer<amd_core::AmdCoreWriteback>::make(*services.allocator, words_of(writeback_buffer_.cpu),
+                                                               writeback_buffer_.gpu_address);
+  interrupts_ = UniquePointer<AmdNavi1xInterrupts>::make(*services.allocator);
+  if (!writeback_ || !interrupts_) [[unlikely]] return fail("out of memory");
+  if (!writeback_->valid()) [[unlikely]] return fail("write-back pages refused");
+
+  InterruptsSetup setup;
+  setup.gc = gc_.get();
+  setup.mmio = mmio_.get();
+  setup.writeback = writeback_.get();
+  setup.memory = memory_.get();
+  setup.allocator = services.allocator;
+  setup.doorbells = doorbells_;
+  setup.gmc = gmc_.get();
+  setup.pci = services.pci;
+  setup.function = context_.pci_device.address;
+  setup.lines = services.interrupts;
+  setup.dummy_page_bus = memory_->dummy_page_bus();
+  setup.apu = facts_.chip->apu;
+  setup.psp_loads_firmware = firmware_->path() != LoadPath::kDirect;
+  setup.sdma_instances = 2;   // every Navi 1x chip (7.1 step 1: Cyan Skillfish too)
+  const InterruptsStatus status = interrupts_->start(setup);
+  if (status == InterruptsStatus::kNoMemory) [[unlikely]] return fail("out of memory");
+  if (status != InterruptsStatus::kOk) [[unlikely]] return fail("interrupt handler", interrupts_status_name(status));
+  return true;
+}
+
+bool AmdNavi1xDevice::create_psp() {
+  const driver::DriverServices& services = context_.services;
+  if (!layout_[Block::kMp0].present) [[unlikely]] return fail("no PSP in the IP layout");
+  fw_device_ = UniquePointer<AmdNavi1xFwDevice>::make(*services.allocator, *gc_, *gmc_, layout_, memory_.get());
+  if (!fw_device_) [[unlikely]] return fail("out of memory");
+  PspResult result = PspResult::kOk;
+  psp_ = AmdNavi1xPsp::create(*services.allocator, *fw_device_, *services.time, fw_version(layout_[Block::kMp0].version), false, &result);
+  if (!psp_) [[unlikely]] {
+    if (result == PspResult::kNoMemory) return fail("out of memory");
+    return fail("PSP", psp_result_name(result));
+  }
+  return true;
+}
+
+bool AmdNavi1xDevice::reset_running_chip() {
+  const driver::DriverServices& services = context_.services;
+  if (!create_psp()) [[unlikely]] return false;
+  AmdNavi1xPciConfig pci(*services.pci, context_.pci_device.address, *services.time);
+  AmdNavi1xReset reset(*gc_, &pci, nullptr, psp_.get());
+  ResetInputs inputs;
+  inputs.smu = true;   // mode 1 goes through the PSP on Navi 1x (its SMU has no Mode1Reset message)
+  inputs.pci = true;
+  // BACO stays unchosen: whether it is usable comes from the power-play table's platform capabilities (15.6), which is not read here.
+  inputs.platform_baco = false;
+  ResetMethod method = choose_reset_method(*facts_.chip, inputs);
+  ResetReport report = reset.reset(method, false);
+  if (report.status == ResetStatus::kPspFailed) [[unlikely]] {
+    // 15.1: the PCI reset is the last resort when the PSP refuses.
+    method = ResetMethod::kPci;
+    report = reset.reset(method, false);
+  }
+  if (report.status != ResetStatus::kOk) [[unlikely]] return fail("reset failed", reset_status_name(report.status));
+  facts_.reset_method = method;
+  return true;
+}
+
+bool AmdNavi1xDevice::load_firmware() {
+  // 7.1 step 4: with direct loading there is no PSP step (the graphics core loads its images in 7.3).
+  if (firmware_->path() != LoadPath::kPsp) return true;
+  const driver::DriverServices& services = context_.services;
+  if (!psp_ && !create_psp()) [[unlikely]] return false;
+  psp_firmware_ = create_psp_firmware(*services.allocator, *fw_device_, psp_->psp(), fw_version(layout_[Block::kMp0].version));
+  if (!psp_firmware_) [[unlikely]] return fail("out of memory");
+  PspLoadContext context;   // bare metal, a cold load (a resume runs start() again: section 7 from the top)
+  psp_active_ = true;
+  const PspLoadStatus status = psp_firmware_->load(*facts_.chip, *firmware_, context);
+  if (status == PspLoadStatus::kNoMemory) [[unlikely]] return fail("out of memory");
+  if (status == PspLoadStatus::kLoadFailed) [[unlikely]] {
+    if (psp_firmware_->psp_result() == PspResult::kNoMemory) return fail("out of memory");
+    FixedString<64> detail;
+    if (!detail.append(psp_firmware_->failed_step()) || !detail.append(": ") || !detail.append(psp_result_name(psp_firmware_->psp_result())))
+        [[unlikely]] {
+      (void)detail.assign(psp_firmware_->failed_step());
+    }
+    return fail("PSP load", detail.c_str());
+  }
+  if (status != PspLoadStatus::kOk) [[unlikely]] return fail("PSP load", psp_load_status_name(status));
+  facts_.firmware_loaded_by_psp = true;
+  return true;
+}
+
+bool AmdNavi1xDevice::enable_clock_gating() {
+  // 7.1 step 5, the blocks in the order of their bring-up (7.1 step 4). Each sequence checks the chip's own flags and IP versions, so a
+  // chip without a feature (Cyan Skillfish: none at all) gets no write for it.
+  const ChipInfo& chip = *facts_.chip;
+  gating_applied_ = true;
+  // 15.5: bus-interface medium-grain gating and light sleep (Navi 10 and 14).
+  if ((chip.cg_flags & cg::kBifMgcg) != 0 && !nbio_->bif_medium_grain(true)) [[unlikely]] {
+    return fail("clock gating", "NBIO SMN access refused");
+  }
+  if ((chip.cg_flags & cg::kBifLs) != 0 && !nbio_->bif_light_sleep(true)) [[unlikely]] {
+    return fail("clock gating", "NBIO SMN access refused");
+  }
+  // 15.4: the memory hubs, then HDP.
+  mmhub_clock_gating(*gc_, chip, true);
+  athub_clock_gating(*gc_, chip, true);
+  hdp_clock_gating(*gc_, chip, true);
+  // 14.2/15.3: the IH's clock overrides released.
+  if ((chip.cg_flags & cg::kIhCg) != 0 && interrupts_ && interrupts_->ih() != nullptr) interrupts_->ih()->clock_gating(true);
+  // 15.4: the graphics core, in RLC safe mode. A request the RLC never acknowledged means the writes may have raced the RLC's own: the
+  // device is not reported started (as for the golden registers of 7.4).
+  if (facts_.graphics_running && gfx_clock_gating(*gc_, chip, true) == SafeModeStatus::kTimeout) [[unlikely]] {
+    return fail("clock gating", "RLC safe mode timed out");
+  }
+  sdma_clock_gating(*gc_, chip, true);
+  facts_.clock_gating = true;
+  return true;
+}
+
+void AmdNavi1xDevice::disable_clock_gating() {
+  if (!gating_applied_ || !gc_ || !facts_.chip) return;
+  gating_applied_ = false;
+  facts_.clock_gating = false;
+  const ChipInfo& chip = *facts_.chip;
+  // The reverse order of enable_clock_gating(). Nothing here can be refused in a way that changes what follows: the engines halt and the
+  // blocks are taken down after it whatever the RLC or NBIO answered (a timed-out safe mode still sends its writes and its exit).
+  sdma_clock_gating(*gc_, chip, false);
+  if (facts_.graphics_running) (void)gfx_clock_gating(*gc_, chip, false);
+  if ((chip.cg_flags & cg::kIhCg) != 0 && interrupts_ && interrupts_->ih() != nullptr) interrupts_->ih()->clock_gating(false);
+  hdp_clock_gating(*gc_, chip, false);
+  athub_clock_gating(*gc_, chip, false);
+  mmhub_clock_gating(*gc_, chip, false);
+  if (nbio_) {
+    if ((chip.cg_flags & cg::kBifLs) != 0) (void)nbio_->bif_light_sleep(false);
+    if ((chip.cg_flags & cg::kBifMgcg) != 0) (void)nbio_->bif_medium_grain(false);
+  }
+}
+
+void AmdNavi1xDevice::stop_engines() {
+  disable_clock_gating();   // un-gated while the engines and the RLC still run
+  sdma_ = UniquePointer<AmdNavi1xSdmaQueues>();   // the GART flush back on the direct path first (its destructor)
+  if (gmc_) gmc_->set_kiq(nullptr, nullptr);
+  gfx_ = UniquePointer<AmdNavi1xGfx>();
+  facts_.sdma_running = false;
+  facts_.graphics_running = false;
+}
+
+bool AmdNavi1xDevice::bring_up_sdma() {
+  const driver::DriverServices& services = context_.services;
+  sdma_ = UniquePointer<AmdNavi1xSdmaQueues>::make(*services.allocator, *gc_, *gmc_, *memory_, *writeback_, *doorbells_, *services.time);
+  if (!sdma_) [[unlikely]] return fail("out of memory");
+  SdmaQueuesSetup setup;
+  setup.chip = facts_.chip;
+  setup.path = firmware_->path();
+  setup.firmware = firmware_.get();
+  setup.gart_pde = memory_->gart_base_pde();
+  facts_.sdma = sdma_->start(setup);
+  if (!facts_.sdma.ok()) [[unlikely]] {
+    if (facts_.sdma.no_memory) return fail("out of memory");
+    FixedString<64> detail;
+    bool ok = detail.append(sdma_queues_step_name(facts_.sdma.step));
+    if (ok && facts_.sdma.status != SdmaStatus::kOk) ok = detail.append(": ") && detail.append(sdma_status_name(facts_.sdma.status));
+    if (!ok) [[unlikely]] (void)detail.assign(sdma_queues_step_name(facts_.sdma.step));
+    return fail("SDMA", detail.c_str());
+  }
+  facts_.sdma_running = true;
+  return true;
+}
+
+bool AmdNavi1xDevice::bring_up_graphics(bool* started) {
+  *started = false;
+  const driver::DriverServices& services = context_.services;
+  // 7.5: the shader-array layout from the chip's GC information. Cyan Skillfish has none (no gpu_info file in linux-firmware, and the
+  // discovery GC record as amd_core parses it carries no scan-converter or packer counts): the graphics core is not started there.
+  GfxSetup setup;
+  if (!layout_from_gc_info(*facts_.chip, &setup.layout)) return true;
+  setup.chip = facts_.chip;
+  setup.path = firmware_->path();
+  setup.firmware = firmware_.get();
+  setup.compute_rings = kKernelComputeRings;
+  setup.with_spm = true;
+  setup.gfxoff_used = false;   // GFXOFF is the SMU's (15.6), which is not brought up
+  gfx_ = UniquePointer<AmdNavi1xGfx>::make(*services.allocator, *gc_, *gmc_, *memory_, *writeback_, *doorbells_);
+  if (!gfx_) [[unlikely]] return fail("out of memory");
+  facts_.graphics = gfx_->start(setup);
+  if (!facts_.graphics.ok()) [[unlikely]] {
+    if (facts_.graphics.status == GfxStatus::kNoMemory) return fail("out of memory");
+    FixedString<64> detail;
+    if (!detail.append(gfx_step_name(facts_.graphics.step)) || !detail.append(": ") ||
+        !detail.append(gfx_status_name(facts_.graphics.status))) [[unlikely]] {
+      (void)detail.assign(gfx_step_name(facts_.graphics.step));
+    }
+    return fail("graphics", detail.c_str());   // teardown() keeps facts_: the failing step stays readable
+  }
+  facts_.graphics_running = true;
+  // 9.5: with the KIQ ready, the TLB flushes are issued through it.
+  gmc_->set_kiq(gfx_->kiq(), gfx_->kiq_ring());
+  *started = true;
+  return true;
+}
+
 bool AmdNavi1xDevice::start() {
+  bool reset_done = false;
+  if (start_once(true, &reset_done)) return true;
+  if (!reset_done) return false;
+  // 15.1: the chip was reset; section 7 runs again from the top on a chip in its reset state.
+  const ResetMethod method = facts_.reset_method;
+  bool again = false;
+  const bool started = start_once(false, &again);
+  facts_.reset_on_start = true;
+  facts_.reset_method = method;
+  return started;
+}
+
+bool AmdNavi1xDevice::start_once(bool reset_allowed, bool* reset_done) {
+  *reset_done = false;
   teardown();
   const driver::DriverServices& services = context_.services;
   if (!services.allocator || !services.time || !services.pci) [[unlikely]] return fail("missing services");
@@ -231,10 +466,17 @@ bool AmdNavi1xDevice::start() {
   inputs.identity.subclass = pci.subclass;
   inputs.firmware = services.firmware;
   const DiscoveryReport report = discover(*mmio_, inputs, *discovery_binary_, *discovery_table_, &layout_);
-  if (report.status != DiscoveryStatus::kOk) [[unlikely]] return fail("IP discovery", discovery_status_name(report.status));
+  if (report.status != DiscoveryStatus::kOk) [[unlikely]] {
+    if (report.status == DiscoveryStatus::kLoadFailed && report.load.error == amd_core::DiscoveryLoadError::kOutOfMemory) {
+      return fail("out of memory");
+    }
+    return fail("IP discovery", discovery_status_name(report.status));
+  }
 
-  // 15.1: a PSP that already runs means a previous driver left the chip initialised.
-  if (reset_needed(*gc_, *facts_.chip)) [[unlikely]] return fail("needs a reset before initialisation");
+  // 15.1: a PSP that already runs means a previous driver left the chip initialised. It is reset once the memory layer exists (the PSP's
+  // buffers live there); a chip that still reads as initialised after the reset is not started.
+  const bool running = reset_needed(*gc_, *facts_.chip);
+  if (running && !reset_allowed) [[unlikely]] return fail("still initialised after a reset");
 
   // Section 8: every image, before the device is changed.
   if (!read_firmware()) [[unlikely]] return false;
@@ -257,11 +499,28 @@ bool AmdNavi1xDevice::start() {
   if (!bring_up_memory()) [[unlikely]] return false;
   if (nbio_->late_init(doorbell_bus_) != NbioInitStatus::kOk) [[unlikely]] return fail("doorbell aperture refused");
 
+  if (running) [[unlikely]] {
+    if (!reset_running_chip()) return false;
+    teardown();
+    *reset_done = true;
+    return false;
+  }
+
+  // 7.1 step 4: the interrupt handler (bare metal: before the PSP), then the PSP loads every image.
+  if (!bring_up_interrupts()) [[unlikely]] return false;
+  if (!load_firmware()) [[unlikely]] return false;
+  // 7.1 step 7 brings up the SMU next (15.6), which this unit does not drive yet; GFXOFF stays unused meanwhile. Then step 8: graphics.
+  bool graphics = false;
+  if (!bring_up_graphics(&graphics)) [[unlikely]] return false;
+  if (!bring_up_sdma()) [[unlikely]] return false;
+  // 7.1 step 5 (late): clock gating. The remaining late steps (SMU-owned power gating, display, video) are not driven.
+  if (!enable_clock_gating()) [[unlikely]] return false;
+
   name_.clear();
   if (!name_.append("AMD ") || !name_.append(facts_.chip->name) || !name_.append(" (RDNA)")) [[unlikely]] {
     (void)name_.assign(facts_.chip->name);
   }
-  (void)status_.assign("memory controller up; engines not started");
+  (void)status_.assign(graphics ? kStatusGraphicsRunning : kStatusNoGcLayout);
   started_ = true;
   return true;
 }
@@ -272,10 +531,19 @@ void AmdNavi1xDevice::stop() {
 }
 
 bool AmdNavi1xDevice::suspend() {
-  // The hubs stop translating before the memory goes to sleep; resume() runs the sequence again.
+  // FirmwarePspSmu.md 7.2: the PSP's TAs, ASD and TMR set-up go down and its ring stops; then the interrupt ring stops and the hubs stop
+  // translating, before the memory goes to sleep. resume() runs the sequence again (with the reset of 15.1 if the sOS stayed alive).
+  // SDMA and the graphics core first: their engines halted and their buffers given back (resume() brings them up again from the top).
+  stop_engines();
+  bool psp_stopped = true;
+  if (psp_firmware_ && psp_active_) {
+    psp_stopped = psp_firmware_->suspend_firmware() == PspResult::kOk;
+    psp_active_ = false;
+  }
+  if (interrupts_) interrupts_->stop();
   if (gmc_ && gmc_->enabled()) gmc_->disable();
-  (void)status_.assign("suspended");
-  return true;
+  (void)status_.assign(psp_stopped ? "suspended" : "suspended; the PSP refused to suspend");
+  return psp_stopped;
 }
 
 bool AmdNavi1xDevice::resume() {

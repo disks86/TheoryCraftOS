@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xMemory.hpp"
+#include "Utility/ByteStream.hpp"
 
 namespace hardware::amd_navi4x {
 namespace {
@@ -135,20 +136,48 @@ void AmdNavi4xPageFormat::entries_written(ConstByteView entries, bool) const { d
 
 bool AmdNavi4xVram::reset(const MemoryPlan& plan) {
   kernel::ScopedMutex guard(lock_);
+  usage_ = Usage();
+  visible_limit_ = plan.visible_bytes;
   if (!ranges_.reset(0, plan.vram.bytes)) [[unlikely]] return false;
-  if (plan.reserved_low != 0 && !ranges_.reserve(0, plan.reserved_low)) [[unlikely]] return false;
-  return ranges_.reserve(plan.gart_table_offset, plan.gart_table_bytes);
+  if (plan.reserved_low != 0) {
+    if (!ranges_.reserve(0, plan.reserved_low)) [[unlikely]] return false;
+    usage_.pinned += plan.reserved_low;
+    usage_.visible_pinned += visible_part(0, plan.reserved_low);
+  }
+  if (!ranges_.reserve(plan.gart_table_offset, plan.gart_table_bytes)) [[unlikely]] return false;
+  usage_.pinned += plan.gart_table_bytes;
+  usage_.visible_pinned += visible_part(plan.gart_table_offset, plan.gart_table_bytes);
+  return true;
+}
+
+uint64_t AmdNavi4xVram::visible_part(uint64_t offset, uint64_t bytes) const {
+  if (offset >= visible_limit_) return 0;
+  const uint64_t room = visible_limit_ - offset;
+  return bytes < room ? bytes : room;
 }
 
 Optional<uint64_t> AmdNavi4xVram::allocate(uint64_t bytes, uint64_t alignment) {
   kernel::ScopedMutex guard(lock_);
-  return ranges_.allocate(bytes, alignment);
+  const Optional<uint64_t> offset = ranges_.allocate(bytes, alignment);
+  if (offset.has_value()) {
+    usage_.pinned += bytes;
+    usage_.visible_pinned += visible_part(offset.value(), bytes);
+  }
+  return offset;
 }
 
 bool AmdNavi4xVram::release(uint64_t offset) {
   kernel::ScopedMutex guard(lock_);
   uint64_t bytes = 0;
-  return ranges_.release(offset, &bytes);
+  if (!ranges_.release(offset, &bytes)) [[unlikely]] return false;
+  usage_.pinned -= bytes;
+  usage_.visible_pinned -= visible_part(offset, bytes);
+  return true;
+}
+
+AmdNavi4xVram::Usage AmdNavi4xVram::usage() {
+  kernel::ScopedMutex guard(lock_);
+  return usage_;
 }
 
 // --- GART -----------------------------------------------------------------------------------------------------------------------------------
@@ -157,6 +186,7 @@ MemoryStatus AmdNavi4xGart::init(const MemoryPlan& plan) {
   kernel::ScopedMutex guard(lock_);
   live_ = false;
   pages_ = 0;
+  in_use_ = 0;
   const uint64_t length = aperture_.length();
   if (plan.gart_table_offset > length || plan.gart_table_bytes > length - plan.gart_table_offset ||
       plan.gart_pages() * kGartEntryBytes > plan.gart_table_bytes) [[unlikely]] {
@@ -179,13 +209,22 @@ void AmdNavi4xGart::set_live(bool live) {
 Optional<uint64_t> AmdNavi4xGart::allocate(uint64_t count) {
   kernel::ScopedMutex guard(lock_);
   if (pages_ == 0) [[unlikely]] return {};
-  return ranges_.allocate(count, 1);
+  const Optional<uint64_t> first = ranges_.allocate(count, 1);
+  if (first.has_value()) in_use_ += count;
+  return first;
 }
 
 bool AmdNavi4xGart::release(uint64_t first_page) {
   kernel::ScopedMutex guard(lock_);
   uint64_t count = 0;
-  return ranges_.release(first_page, &count);
+  if (!ranges_.release(first_page, &count)) [[unlikely]] return false;
+  in_use_ -= count;
+  return true;
+}
+
+uint64_t AmdNavi4xGart::pages_in_use() {
+  kernel::ScopedMutex guard(lock_);
+  return in_use_;
 }
 
 MemoryStatus AmdNavi4xGart::flush_if_live() {
@@ -222,6 +261,24 @@ uint64_t AmdNavi4xGart::entry(uint64_t page) {
   kernel::ScopedMutex guard(lock_);
   if (page >= pages_) [[unlikely]] return 0;
   return aperture_.read64(table_offset_ + page * kGartEntryBytes);
+}
+
+bool AmdNavi4xGart::save(ByteBuffer& out) {
+  kernel::ScopedMutex guard(lock_);
+  out.clear();
+  if (pages_ == 0) [[unlikely]] return false;
+  if (!out.append_unwritten(pages_ * kGartEntryBytes)) [[unlikely]] return false;
+  ByteWriter writer(out.writable_view());
+  for (uint64_t page = 0; page < pages_; ++page) writer.le64(aperture_.read64(table_offset_ + page * kGartEntryBytes));
+  return writer.ok();
+}
+
+bool AmdNavi4xGart::restore(ConstByteView saved) {
+  kernel::ScopedMutex guard(lock_);
+  if (pages_ == 0 || saved.size() != pages_ * kGartEntryBytes) [[unlikely]] return false;
+  ByteReader reader(saved);
+  for (uint64_t page = 0; page < pages_; ++page) aperture_.write64(table_offset_ + page * kGartEntryBytes, reader.le64());
+  return reader.ok();
 }
 
 // --- AmdNavi4xMemory --------------------------------------------------------------------------------------------------------------------------

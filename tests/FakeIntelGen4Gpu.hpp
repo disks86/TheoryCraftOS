@@ -27,13 +27,23 @@
 //    ring's user bit in the identity register given (IIR bit 1 / 25 on 965 and G4X, GTIIR bit 0 / 5 on Ironlake).
 //  - A command that would run past the end of the ring is a violation (10.3: commands do not wrap); TAIL must be qword aligned.
 //  - HEAD ends at TAIL (with the wrap count of bits 31:21 incremented on each wrap); ACTHD follows the GGTT address of the last command.
-//  - Everything else (flushes, PIPE_CONTROL, MI_SET_CONTEXT, batches) is parsed for its length only.
+//  - MI_BATCH_BUFFER_START is recorded (ring, header, address) when a log is given; the batch itself is not run here, but handed to
+//    `on_batch` when the test gives one (the 3D pipeline model of FakeIntelGen4Render.hpp runs it there).
+//  - Everything else (flushes, PIPE_CONTROL, MI_SET_CONTEXT) is parsed for its length only.
 #pragma once
 #include <stdint.h>
+#include <functional>
 #include <vector>
 #include "RegisterModel.hpp"
 
 namespace drivertest {
+
+// One MI_BATCH_BUFFER_START the streamer met: the ring's register base, the header and the batch address.
+struct BatchStart {
+  uint32_t ring = 0;
+  uint32_t header = 0;
+  uint32_t address = 0;
+};
 
 struct IntelGen4CommandStreamer {
   IntelGen4CommandStreamer(RegisterModel& regs, uint32_t base, uint32_t* ring, uint32_t ring_bytes, uint32_t* status, uint32_t iir,
@@ -71,6 +81,10 @@ struct IntelGen4CommandStreamer {
         if (offset == 0x100) last_sequence_store = ring[head / 4 + 2];
         if (offset == 0x100) ++sequence_stores;
         if (offset == 0x200) ++dummy_stores;
+      } else if ((header & ~0x100u) == 0x18800080u) {   // MI_BATCH_BUFFER_START from the GTT (bit 8: non-secure)
+        if (batch_log) batch_log->push_back(BatchStart{base, header, ring[head / 4 + 1]});
+        // (the batch runs where the streamer meets it: before the request's breadcrumb that follows it in the ring)
+        if (on_batch && *on_batch) (*on_batch)(BatchStart{base, header, ring[head / 4 + 1]});
       } else if (header == 0x01000000u) {
         regs.poke_bits(iir, user_bit);
         ++user_interrupts;
@@ -98,6 +112,8 @@ struct IntelGen4CommandStreamer {
   uint32_t violations = 0;
   uint32_t sequence_stores = 0, dummy_stores = 0, user_interrupts = 0;
   uint32_t last_sequence_store = 0;
+  std::vector<BatchStart>* batch_log = nullptr;   // where batch starts are recorded (null: not recorded)
+  const std::function<void(const BatchStart&)>* on_batch = nullptr;   // runs each batch (null or empty: batches are not run)
 };
 
 }  // namespace drivertest

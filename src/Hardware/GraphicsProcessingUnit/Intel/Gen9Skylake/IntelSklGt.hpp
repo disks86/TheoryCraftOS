@@ -26,7 +26,8 @@
 //         step 4   the memory layout (configuration words 0x50 / 0x5C, STOLEN_RESERVED), the scratch page and the GGTT configuration
 //                  (IntelSklMemory: every unused entry at scratch, the firmware framebuffer kept, no GuC)
 //     IntelMemGt::initialize: forcewake again, stolen probe, GGTT, private PAT and the page-walker bits (step 5), then the hooks:
-//       load_firmware      section 8: nothing (no GuC or HuC for execlists; I7 in the status file); Ok
+//       load_firmware      section 8: nothing at this point (execlists need no firmware; the GuC, when wanted, is loaded once the GT
+//                          runs, below); Ok
 //       start_engines      steps 6 to 9: clock gating (16.5), GT workarounds (16.1), MOCS (9.4), then per engine its status page in the
 //                          GGTT and the start sequence of 7.2 (with the engine workarounds and the whitelist, read back)
 //       apply_workarounds  6.2: the clock-gating and GT lists, the PAT and the walker bits read back
@@ -35,12 +36,16 @@
 //     after it      step 11 RC6 (IntelSklRc6), step 12 interrupts (IntelSklInterrupts, one MSI or polling), then RPS (IntelSklRps) with
 //                   the ring frequency table on big core, last because its PM-bank events must survive the interrupt reset of step 12;
 //                   step 13 forcewake released by IntelMemGt.
-//   suspend()      7.5: the engines idle (each one's kernel context switched out), interrupts off, RPS and RC6 off, IntelMemGt::suspend
+//     then, only when options.uc.load asks for it (8, 15.9: the GuC only to authenticate the HuC): the GuC and HuC through IntelSklUc
+//     (GuCHuC unit), with the GGTT configured with the GuC top and floor from the start, the GuC's interrupt in bank 2 bits 31:16 and a
+//     worker that runs the GuC's log reads and the full GT reset a GuC crash asks for. A GuC that does not load leaves the GT running on
+//     execlists (uc_state() says why).
+//   suspend()      7.5: the GuC soft-reset (CLIENT_SOFT_RESET), the engines idle (each one's kernel context switched out), interrupts off, RPS and RC6 off, IntelMemGt::suspend
 //                  (engines stopped, every well released, the forcewake state cleared). Context images stay in memory.
 //   resume()       7.5: IntelMemGt::resume (steps 1 and 3 to 9 again, GGTT from its shadow), then every engine loads its kernel context
-//                  (the render engine's first), RC6, interrupts and RPS as at start.
+//                  (the render engine's first), RC6, interrupts and RPS as at start, then the GuC loaded again.
 //   reset_gt()     15.6 then 7.5: the full reset, steps 5 to 9 again (PAT, walker, workarounds, MOCS, engines), the kernel contexts
-//                  loaded, then RC6 and RPS; the GGTT is kept.
+//                  loaded, then RC6 and RPS; the GGTT is kept; then the GuC reloaded (it was reset with the GT).
 //   stop()         everything off and given back; safe in every state.
 //
 // As a GVT-g guest (15.8; resources.vgpu): forcewake requests are answered by IntelSklVgpuWells instead of the host (rule 5), the GTT
@@ -52,7 +57,7 @@
 //
 // A failing step undoes everything before it: failed_step() names it and failed_status() says why.
 //
-// Threading: start, stop, suspend, resume and reset_gt come from the device instance (one at a time). The interrupt listener runs in
+// Threading: start, stop, suspend, resume and reset_gt come from the device instance and the GuC worker; they take the life-cycle mutex. The interrupt listener runs in
 // the interrupt thread half while the GT runs: it processes status buffers, counts completions, hands PM events to RPS and resets an
 // engine that reports an instruction error. stop() and suspend() uninstall the interrupts (and with them the thread half) first.
 #pragma once
@@ -69,6 +74,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklReset.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklRps.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklTopology.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklUc.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklVgpu.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklWorkarounds.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemContext.hpp"
@@ -78,6 +84,8 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPcode.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemTlb.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemUncore.hpp"
+#include "Kernel/Sync.hpp"
+#include "Utility/CacheLine.hpp"
 #include "Utility/UniquePointer.hpp"
 
 namespace hardware::intel_skl {
@@ -112,15 +120,17 @@ struct IntelSklGtResources {
   uint64_t framebuffer_bytes = 0;
   bool vgpu = false;                          // a GVT-g guest (15.8): vgpu_info is the PVINFO page, its capabilities checked (rule 2)
   IntelSklVgpuInfo vgpu_info;
+  driver::IFirmwareSource* firmware = nullptr;   // the GuC and HuC files (8), read only when options.uc.load is set
 };
 
 struct IntelSklGtOptions {
   uint64_t context_timeout_us = 100'000;   // a kernel context (or the golden batch) must switch out within this
   uint64_t poll_interval_us = 10;
   bool reset_at_start = true;              // 7.1 step 2 ("if its state is unknown": always, unless the caller knows better)
+  IntelSklUcOptions uc;                    // 8: the GuC and HuC (off by default; never for a GVT-g guest)
 };
 
-class IntelSklGt final : private intel_mem::IIntelMemGtHooks, private IIntelSklInterruptListener {
+class IntelSklGt final : private intel_mem::IIntelMemGtHooks, private IIntelSklInterruptListener, private IIntelSklUcHost {
  public:
   static constexpr uint32_t kKernelRingBytes = 16 * 1024;
   static constexpr uint32_t kPage = 4096;
@@ -141,8 +151,10 @@ class IntelSklGt final : private intel_mem::IIntelMemGtHooks, private IIntelSklI
   [[nodiscard]] intel_mem::MemStatus resume();
   // 15.6 full reset and the re-initialisation of 7.5. NotReady unless running. On failure the GT is stopped.
   [[nodiscard]] intel_mem::MemStatus reset_gt();
-  // Without an interrupt line: the interrupt routine and its thread half by hand (also safe with one).
+  // Without an interrupt line: the interrupt routine and its thread half by hand (also safe with one); the GuC's scratch events too.
   void poll();
+  // Where the kernel has no threads: the GuC worker's work (a reset the GuC asked for, its log) in the caller. Takes the life-cycle mutex.
+  void service();
 
   bool running() const { return state_ == State::Running; }
   bool suspended() const { return state_ == State::Suspended; }
@@ -187,16 +199,55 @@ class IntelSklGt final : private intel_mem::IIntelMemGtHooks, private IIntelSklI
   uint64_t completions(Engine e) const { return __atomic_load_n(&completions_[static_cast<uint32_t>(e)], __ATOMIC_ACQUIRE); }
   uint32_t engine_resets() const { return __atomic_load_n(&engine_resets_, __ATOMIC_ACQUIRE); }
   uint32_t lost_engines() const { return __atomic_load_n(&lost_engines_, __ATOMIC_ACQUIRE); }
+  // Section 8: the GuC and HuC (null unless options.uc.load was set and the GT ran); uc_state() says why the GT runs without them.
+  IntelSklUc* uc() { return uc_.get(); }
+  SklUcState uc_state() const { return uc_ ? uc_->state() : SklUcState::Off; }
+  // I915_PARAM_HUC_STATUS (17): the GuC unit's value; -EOPNOTSUPP when the GuC is not wanted (the HuC exists on Gen9 but is not loaded).
+  int32_t huc_status() const;
+  // Full GT resets run because the GuC asked for one (a crash, a fatal error or a broken channel).
+  uint32_t uc_resets() const { return __atomic_load_n(&uc_resets_, __ATOMIC_ACQUIRE); }
+
+  // The display unit (status file K1; 12, 14 handler step 4): from now on (null: no longer) the interrupt thread half runs the display's
+  // routine for the shared master register and its thread half. NotReady before start() (the interrupts do not exist yet); null always
+  // succeeds. The link survives suspend, resume and GT resets (12: a GT reset does not disturb the display). Takes no life-cycle lock.
+  [[nodiscard]] intel_mem::MemStatus set_display(IIntelSklDisplayLink* link);
+  // GT bits of the master register that the display's routine read (IGtInterrupts of the display unit): serviced by the thread half.
+  void defer_interrupts(uint32_t master);
+  // The display asked for its thread half.
+  void request_display_service();
+  // The stolen memory the driver may hand out (4: after the first 4 KiB, below the firmware's reserved area): bus addresses; false when
+  // there is none (a guest, no stolen memory, a bad reserved range).
+  [[nodiscard]] bool stolen_allocatable_range(uint64_t* start, uint64_t* bytes) const;
+  // BAR 2 (0: no aperture).
+  uint64_t aperture_bytes() const { return resources_.aperture_bytes; }
+
+  // Client submission (IntelSklClient.hpp): whether new requests are taken (running, not in a suspend, reset or stop), and how often an
+  // engine was reset (an engine reset of 15.6, or the full GT reset) since start: a request in flight across a change is lost.
+  bool accepting() const { return __atomic_load_n(&accepting_, __ATOMIC_ACQUIRE); }
+  uint32_t engine_generation(Engine e) const { return __atomic_load_n(&lanes_[static_cast<uint32_t>(e)].generation, __ATOMIC_ACQUIRE); }
+  // Advances each time the GT is torn down (stop, a failed start, resume or reset): buffers and contexts of an earlier run are gone with its GGTT.
+  uint32_t epoch() const { return __atomic_load_n(&epoch_, __ATOMIC_ACQUIRE); }
 
  private:
+  friend class IntelSklClientBuffer;
+  friend class IntelSklClientContext;
   enum class State : uint8_t { Stopped, Running, Suspended };
 
-  // A buffer the GPU reaches through the GGTT.
+  // A buffer the GPU reaches through the GGTT. `epoch` is the run it was bound in (release() unbinds it only in that run).
   struct GpuBuffer {
     driver::DmaBuffer memory;
     uint64_t ggtt = 0;
     bool bound = false;
+    uint32_t epoch = 0;
   };
+  // One engine's client submission lane: the lock that serialises ELSP writes of client contexts against each other and against the
+  // life-cycle operations (lock order: lifecycle_ before a lane), and the engine's reset generation. Each on its own line: different
+  // engines are fed from different cores.
+  struct alignas(kCacheLineBytes) Lane {
+    kernel::Mutex lock;
+    uint32_t generation = 0;   // atomic
+  };
+  static_assert(alignof(Lane) == kCacheLineBytes && sizeof(Lane) % kCacheLineBytes == 0, "a lane fills whole cache lines");
   struct KernelContext {
     explicit KernelContext(const intel_mem::IntelMemDevice& device) : context(device) {}
     GpuBuffer image, ring;
@@ -216,6 +267,11 @@ class IntelSklGt final : private intel_mem::IIntelMemGtHooks, private IIntelSklI
   void on_engine_events(Engine engine, uint16_t events) override;
   void on_engine_error(Engine engine, uint32_t eir, bool hang) override;
   void on_pm_events(uint16_t events) override;
+  void on_guc_events(uint16_t vector) override;
+  // IIntelSklUcHost.
+  [[nodiscard]] bool uc_default_image(Engine engine, ByteView out) const override;
+  void uc_reset_wanted() override;
+  void uc_work_wanted() override;
 
   [[nodiscard]] intel_mem::MemStatus fail(SklGtStep step, intel_mem::MemStatus status);
   [[nodiscard]] intel_mem::MemStatus prepare();
@@ -231,8 +287,20 @@ class IntelSklGt final : private intel_mem::IIntelMemGtHooks, private IIntelSklI
   [[nodiscard]] intel_mem::MemStatus early_steps(SklGtStep* step);
   [[nodiscard]] intel_mem::MemStatus reprogram_after_reset(SklGtStep* step);
   [[nodiscard]] intel_mem::MemStatus balloon_vgpu();
+  [[nodiscard]] intel_mem::MemStatus reset_gt_locked();
+  void start_uc();
+  void uc_running(SklUcState state);
+  static void uc_worker(void* context);
+  void run_uc_worker();
+  bool uc_wanted() const { return options_.uc.load && !resources_.vgpu; }
   void power_down();
   void drain_engine(Engine engine);
+  // Client lanes closed (every lane lock taken in engine order, accepting() false; `reset` also bumps every engine's generation) or
+  // opened again. Called with lifecycle_ held.
+  void close_lanes(bool reset);
+  void open_lanes();
+  // The status buffer of `engine` processed and its completions counted, for a client that waits without interrupts. With the lane held.
+  void drain_csb(Engine engine);
   void teardown();
 
   IntelSklIdentity identity_;
@@ -282,6 +350,18 @@ class IntelSklGt final : private intel_mem::IIntelMemGtHooks, private IIntelSklI
   intel_mem::GgttConfig ggtt_config_;
   IntelSklWaList gt_list_;      // 16.1 and 16.5
   bool rc6_on_ = false, rps_on_ = false;
+  UniquePointer<IntelSklUcGgtt> uc_ggtt_;         // 8: the GuC's GGTT memory
+  UniquePointer<IntelSklUcForcewake> uc_forcewake_;
+  UniquePointer<IntelSklUc> uc_;
+  driver::DeferredWork uc_work_;                  // the GuC's reset requests and log reads
+  kernel::Mutex lifecycle_;                       // start, stop, suspend, resume, reset_gt and the GuC worker
+  uint32_t uc_reset_pending_ = 0;                 // atomic
+  uint32_t uc_resets_ = 0;                        // atomic
+  Lane lanes_[kEngineCount];
+  kernel::Mutex vm_lock_;                     // client mappings in the kernel address space (IntelSklClientBuffer)
+  uint32_t accepting_ = 0;                    // atomic bool: see accepting()
+  uint32_t epoch_ = 0;                        // atomic: see epoch()
+  uint32_t next_software_id_ = 0;             // atomic: client context IDs (IntelSklClientContext)
   uint64_t completions_[kEngineCount] = {};   // atomic
   uint32_t engine_resets_ = 0;                // atomic
   uint32_t lost_engines_ = 0;                 // atomic: EngineMask of engines whose reset failed

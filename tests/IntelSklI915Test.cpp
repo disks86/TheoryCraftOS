@@ -66,7 +66,7 @@ void check_common(const I915DeviceFacts& f) {
   CHECK(param(f, u::kI915ParamHasExecAsync) == 1 && param(f, u::kI915ParamHasExecFence) == 1);
   CHECK(param(f, u::kI915ParamHasExecFenceArray) == 1 && param(f, u::kI915ParamHasExecCapture) == 1);
   CHECK(param(f, u::kI915ParamHasScheduler) != 0);                  // priorities and preemption with execlists
-  CHECK(param(f, u::kI915ParamHucStatus) == -hardware::intel_mem::err::kNoDev);   // 15.9: no HuC
+  CHECK(param(f, u::kI915ParamHucStatus) == -hardware::intel_mem::err::kOpNotSupp);   // 15.9: the HuC is not wanted by default
   CHECK(param(f, u::kI915ParamMmapGttVersion) > 0);
   CHECK(param(f, u::kI915ParamCmdParserVersion) >= 0);
 }
@@ -88,6 +88,15 @@ void test_big_core_gt2() {
   CHECK(param(f, u::kI915ParamSliceMask) == 1 && param(f, u::kI915ParamSubsliceMask) == 0x7);
   CHECK(param(f, u::kI915ParamHasPooledEu) == 0 && param(f, u::kI915ParamMinEuInPool) == 0);
   CHECK(param(f, u::kI915ParamCsTimestampFrequency) == 12'000'000);
+  // 8: with the GuC wanted, HUC_STATUS is the GuC unit's value (1: authenticated; -ENOPKG: the file is missing).
+  {
+    IntelSklI915Inputs in = inputs_for(t.engines, 12'000'000);
+    in.huc_status = 1;
+    I915DeviceFacts g;
+    CHECK(make_skl_i915_facts(id, t, in, &g) == MemStatus::Ok && param(g, u::kI915ParamHucStatus) == 1);
+    in.huc_status = -65;
+    CHECK(make_skl_i915_facts(id, t, in, &g) == MemStatus::Ok && param(g, u::kI915ParamHucStatus) == -65);
+  }
   // Render, copy, video, video enhancement: every engine isolates contexts.
   CHECK(param(f, u::kI915ParamHasContextIsolation) == 0xF);
   CHECK(f.engine_count == 4);

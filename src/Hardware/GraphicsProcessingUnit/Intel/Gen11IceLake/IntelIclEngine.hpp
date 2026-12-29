@@ -33,6 +33,7 @@
 // serialized by their owner (the scheduler holds a context while it submits it). Nothing here runs in interrupt context.
 #pragma once
 #include <stdint.h>
+#include "Hardware/Driver/Fence.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen11IceLake/IntelIclTopology.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen11IceLake/IntelIclWorkarounds.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemCommands.hpp"
@@ -153,6 +154,19 @@ class IntelIclContext {
   intel_mem::IntelMemLogicalContext& logical() { return logical_; }
   const intel_mem::IntelMemLogicalContext& logical() const { return logical_; }
 
+  // The fences of this context's requests (IntelIclScheduler::queue hands them out). A context's requests run in ring order, so its
+  // fences finish in order; requests of different contexts may finish in any order once the scheduler timeslices (10.8).
+  driver::FenceTimeline& timeline() { return timeline_; }
+  const driver::FenceTimeline& timeline() const { return timeline_; }
+  // The scheduling priority (10.8): a waiting context of a higher priority preempts the running one at once; contexts of the running
+  // one's priority share the engine by timeslice. Higher values run first; 0 is the default. Set it while the context has nothing queued.
+  int32_t priority() const { return priority_; }
+  void set_priority(int32_t priority) { priority_ = priority; }
+  // The scheduler's mark of when the context last reached element 0 (smaller: longer ago); waiting contexts of one priority run in
+  // that order, so that a timesliced context goes behind the others.
+  uint64_t run_stamp() const { return run_stamp_; }
+  void set_run_stamp(uint64_t stamp) { run_stamp_ = stamp; }
+
  private:
   [[nodiscard]] intel_mem::MemStatus check(const IclContextSetup& setup) const;
   intel_mem::ContextSetup mem_setup(const IclContextSetup& setup) const;
@@ -166,6 +180,9 @@ class IntelIclContext {
   uint32_t last_tail_ = 0;
   uint32_t ring_end_ = 0;
   uint32_t last_sequence_ = 0;
+  int32_t priority_ = 0;
+  uint64_t run_stamp_ = 0;
+  driver::FenceTimeline timeline_;
 };
 
 // ---------------------------------------------------------------- 10.6 requests

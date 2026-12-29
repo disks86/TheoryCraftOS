@@ -256,4 +256,23 @@ IhStatus AmdNavi3xIh::enable_sram_power_gating() {
   return IhStatus::kOk;
 }
 
+IhStatus AmdNavi3xIh::disable_sram_power_gating() {
+  if (!controller_valid_) [[unlikely]] return IhStatus::kUnsupported;
+  uint32_t w = 0;
+  if (!word(gating_regs(osssys_).mem_power, &w)) [[unlikely]] return IhStatus::kBadConfig;
+  using M = o60::IhMemPowerCtrl;
+  static_assert(M::kIhBufferMemPowerCtrlEn.shift == o61::IhMemPowerCtrl::kIhBufferMemPowerCtrlEn.shift &&
+                M::kIhRetryIntCamMemPowerCtrlEn.shift == o61::IhMemPowerCtrl::kIhRetryIntCamMemPowerCtrlEn.shift);
+  const uint32_t enables = M::kIhBufferMemPowerCtrlEn.mask() | M::kIhRetryIntCamMemPowerCtrlEn.mask();
+  const uint32_t old = mmio_.read(w);
+  if ((old & enables) != 0) mmio_.write(w, old & ~enables);
+  return IhStatus::kOk;
+}
+
+void AmdNavi3xIh::release() {
+  disable();
+  ring0_ = nullptr;
+  ring1_ = nullptr;
+}
+
 }  // namespace hardware::amd_navi3x

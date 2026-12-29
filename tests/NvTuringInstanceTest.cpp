@@ -383,6 +383,49 @@ void out_of_memory() {
 
 }  // namespace
 
+// Step 8 (7.4) with a firmware source that has no files: the GSP-RM boot is tried and refused, and the instance stays a probe whose
+// status says why, with every buffer the attempt took given back. Booter chips first need FWSEC from the VBIOS, which this board's PROM
+// window does not hold; the FSP chips (no VBIOS needed) get as far as the firmware files.
+struct EmptyFirmware final : driver::IFirmwareSource {
+  int reads = 0;
+  bool read(StringView, ByteBuffer&) override {
+    ++reads;
+    return false;
+  }
+};
+
+void gsp_refused() {
+  struct Case {
+    uint16_t chipset;
+    const char* status;
+    bool reads_files;
+  };
+  const Case cases[] = {
+      {0x172, "identified; GSP-RM: no VBIOS image", false},
+      {0x164, "identified; GSP-RM: no VBIOS image", false},
+      {0x180, "identified; GSP-RM: no firmware", true},
+  };
+  for (const Case& c : cases) {
+    FakeNvTuringBoard board(c.chipset);
+    EmptyFirmware firmware;
+    driver::DriverServices services = board.services();
+    services.firmware = &firmware;
+    {
+      NvTuringInstance instance(driver::DriverBindContext{services, nullptr, board.pci.info_, 0});
+      CHECK(instance.start());
+      if (strcmp(instance.status(), c.status) != 0) printf("  chipset %#x: %s\n", c.chipset, instance.status());
+      CHECK(instance.running() && strcmp(instance.status(), c.status) == 0 && instance.probe() != nullptr);
+      CHECK(instance.gsp() == nullptr && !instance.gsp_running() && instance.function_resets() == 0);
+      CHECK((firmware.reads != 0) == c.reads_files);
+      CHECK(board.arena.live_device_allocations() == 0);
+      // Suspend and resume try the boot again (nothing was kept), and stop leaves nothing behind.
+      CHECK(instance.suspend() && instance.resume() && strcmp(instance.status(), c.status) == 0);
+      instance.stop();
+    }
+    CHECK(board.arena.live_device_allocations() == 0 && board.arena.live_heap_allocations() == 0);
+  }
+}
+
 int main() {
   registration();
   every_family();
@@ -392,5 +435,6 @@ int main() {
   suspend_resume();
   interrupt_path();
   out_of_memory();
+  gsp_refused();
   return nvturingtest::report("NvTuringInstanceTest");
 }

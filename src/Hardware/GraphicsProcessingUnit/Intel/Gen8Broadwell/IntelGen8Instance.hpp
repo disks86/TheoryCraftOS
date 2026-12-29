@@ -24,8 +24,10 @@
 #include <stdint.h>
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/Driver/InterruptLines.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8DisplayPart.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Gt.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Pci.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8VideoPart.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/Optional.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -55,6 +57,14 @@ class IntelGen8Instance final : public driver::IDriverInstance {
   [[nodiscard]] bool suspend() override;
   [[nodiscard]] bool resume() override;
   IGpuProbe* probe() override { return running() ? &probe_ : nullptr; }
+  // The display (section 12, through the display factory): null without one, before start(), after stop(), and when it did not start.
+  IGraphicsProcessingUnit* display() override;
+  // The video engines (section 13, through the video factory): made after the GT, shut down before it; null without a factory, when
+  // not running, or when the GT has no video engine.
+  IVideoCodecDevice* video_codec() override { return running() && video_ && video_->open() ? video_.get() : nullptr; }
+  IIntelGen8VideoPart* video_part() { return video_.get(); }
+  // The video part made at the next start() (the registration passes gen8_make_video; null: no video).
+  void set_video_factory(Gen8VideoFactory factory) { video_factory_ = factory; }
 
   // For the layers on top and for tests; null before start() and after stop().
   IntelGen8Gt* gt() { return gt_.get(); }
@@ -71,6 +81,17 @@ class IntelGen8Instance final : public driver::IDriverInstance {
   void set_message_destination(uint64_t apic_id) { destination_ = Optional<uint64_t>(apic_id); }
   // Options for the next start() (tests: a shorter default-context timeout; the firmware framebuffer's GGTT range from the display).
   Gen8GtOptions& gt_options() { return options_; }
+  // The display part made at the next start() (the registration passes gen8_make_display; null: no display, the GT runs its interrupts
+  // standalone). With a display: the firmware's scan-out range is read before the GT's step 3 and kept (unless gt_options() names one),
+  // the GT comes up with the display owning the master register, and the display starts after the GT and the interrupt line; a display
+  // that does not start leaves the GT running standalone ("running (no display)"). Suspend takes the display down before the GT, resume
+  // brings it back after; a display that fails either is stopped and the GT keeps running without it.
+  void set_display_factory(Gen8DisplayFactory factory) { display_factory_ = factory; }
+  IIntelGen8DisplayPart* display_part() { return display_ && display_->running() ? display_.get() : nullptr; }
+  // Why the last display start failed (empty: it runs, or there is none).
+  const char* display_error() const { return display_error_; }
+  // The firmware framebuffer range found at the last start().
+  const Gen8FirmwareScanout& firmware_scanout() const { return firmware_scanout_; }
   // 0: no heartbeat thread (the owner calls gt()->heartbeat()).
   void set_heartbeat_period(uint64_t us) { heartbeat_period_us_ = us; }
 
@@ -96,6 +117,8 @@ class IntelGen8Instance final : public driver::IDriverInstance {
   [[nodiscard]] bool attach_interrupt();
   void detach_interrupt();
   void stop_heartbeat();
+  void start_display();
+  void drop_display(const char* why);
   static bool on_interrupt(void* context);
   static void on_work(void* context);
   static void heartbeat_main(void* context);
@@ -115,11 +138,18 @@ class IntelGen8Instance final : public driver::IDriverInstance {
   Gen8GtOptions options_;
   uint64_t heartbeat_period_us_ = kHeartbeatPeriodUs;
   UniquePointer<IntelGen8Gt> gt_;
+  UniquePointer<IIntelGen8VideoPart> video_;
+  Gen8VideoFactory video_factory_ = nullptr;
   IntelGen8Gt* live_gt_ = nullptr;   // what the fast routine and the threads read (atomic)
   Optional<IntelGen8Msi> msi_;
   Optional<uint64_t> destination_;
   uint32_t line_ = 0;
   bool line_attached_ = false;
+  Gen8DisplayFactory display_factory_ = nullptr;
+  UniquePointer<IIntelGen8DisplayPart> display_;
+  IIntelGen8DisplayPart* live_display_ = nullptr;   // what the fast routine and the deferred work read (atomic)
+  const char* display_error_ = "";
+  Gen8FirmwareScanout firmware_scanout_;
   driver::DeferredWork work_;
   kernel::Thread* heartbeat_ = nullptr;
   bool heartbeat_stop_ = false;   // atomic

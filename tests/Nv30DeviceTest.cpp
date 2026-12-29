@@ -27,6 +27,8 @@
 #include "FakeDriverTime.hpp"
 #include "FakeNv30Check.hpp"
 #include "FakeNv30Pci.hpp"
+#include "FakeNv30Board.hpp"
+#include "FakeNv30Pusher.hpp"
 #include "FakeNv30Vbios.hpp"
 #include "FakeNv30Vram.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
@@ -43,52 +45,9 @@ using hardware::PciDeviceInfo;
 
 namespace {
 
-constexpr uint64_t kVram = 64ull << 20;
+using nv30test::Board;
+using nv30test::kVram;
 constexpr uint32_t kPmcIntrEn = 0x000140;
-
-// A board: BOOT0, the straps, the memory size, the write-one-to-clear interrupt registers, the NV41 GART flush, and the CRTC of head 0
-// with a horizontal total (a POSTed board) unless `posted` is false.
-struct Board {
-  explicit Board(uint8_t chipset, bool posted = true) : chipset(chipset), vram(kVram, ramin_unit(chipset)) {
-    bar0.hook = &vram;
-    for (uint32_t offset : {0x002100u, 0x400100u, 0x00b100u, 0x009100u, 0x001100u, 0x001104u, 0x600100u, 0x602100u, 0x008100u}) {
-      bar0.registers.define(offset).write_one_to_clear();
-    }
-    bar0.registers.define(0x100810).on_read([](uint64_t) { return uint64_t{0x20}; });
-    bar0.registers.poke(0x000000, uint32_t{chipset} << 20 | 0xa1);
-    bar0.registers.poke(0x101000, 0x00400000);
-    bar0.registers.poke(0x10020c, kVram);
-    bar0.registers.poke(0x001540, 0x0300);
-    if (posted) bar0.set_cr(0, 0x06, 0x40);
-    bar0.set_cr(0, 0x1f, 0x99);
-    bar0.set_cr(0, 0x44, 0x03);
-  }
-  static uint32_t ramin_unit(uint8_t chipset) {
-    const auto c = nv30_describe_chip(chipset);
-    return c.has_value() ? c.value().ramin_reversal_unit : 64;
-  }
-  void put(const std::vector<uint8_t>& image) {
-    for (uint32_t at = 0; at < image.size(); at += 4) {
-      uint32_t w = 0;
-      for (uint32_t i = 0; i < 4 && at + i < image.size(); ++i) w |= uint32_t{image[at + i]} << (8 * i);
-      bar0.registers.poke(0x300000 + at, w);
-    }
-  }
-  Nv30DeviceConfig config(uint16_t device_id) {
-    Nv30DeviceConfig c;
-    c.allocator = &arena;
-    c.bar0 = &bar0;
-    c.time = &time;
-    c.pci_device = device_id;
-    c.bar1_bytes = 256ull << 20;
-    return c;
-  }
-  uint8_t chipset;
-  drivertest::DmaArena arena;
-  nv30test::Bar0Model bar0;
-  nv30test::Nv30VramModel vram;
-  drivertest::FakeDriverTime time;
-};
 
 void start_rankine_posted() {
   Board b(0x35);
@@ -130,6 +89,35 @@ void start_curie_with_image() {
   // The NV41 GART is the one in use.
   CHECK(!b.bar0.registers.writes_to(0x100800).empty() || !b.bar0.registers.writes_to(0x100818).empty());
   device.stop();
+}
+
+// The display (section 12) comes up on a board whose image has a DCB, and goes with stop(); without a DCB there is none.
+void display_on_device() {
+  Board b(0x43);
+  nv30test::Nv30VbiosLayout layout;
+  layout.chip = 0x43;
+  layout.dcb_crt = true;
+  b.put(nv30test::Nv30VbiosImage(layout).rom);
+  Nv30Device device(b.arena);
+  CHECK(device.start(b.config(0x0140)) == Nv30Status::Ok);
+  Nv30Display* display = device.display();
+  CHECK(display != nullptr && device.display_status() == Nv30Status::Ok);
+  if (display != nullptr) {
+    CHECK(display->outputs().connector_count() == 1 && display->outputs().connector(0)->type == hardware::ConnectorType::Vga);
+    bool connected = true;
+    uint32_t output = 9;
+    CHECK(display->detect(0, &connected, &output) == Nv30Status::Ok && !connected);   // nothing loads the model's DAC
+  }
+  device.stop();
+  CHECK(device.display() == nullptr);
+
+  Board plain(0x43);
+  nv30test::Nv30VbiosLayout no_dcb;
+  no_dcb.chip = 0x43;
+  plain.put(nv30test::Nv30VbiosImage(no_dcb).rom);
+  Nv30Device bare(plain.arena);
+  CHECK(bare.start(plain.config(0x0140)) == Nv30Status::Ok);
+  CHECK(bare.display() == nullptr && bare.display_status() == Nv30Status::Unsupported);
 }
 
 void refused_boards() {
@@ -198,6 +186,134 @@ void suspend_resume() {
   CHECK(device.resume() == Nv30Status::Ok);
   device.stop();
   CHECK(device.resume() == Nv30Status::BadArgument && device.suspend() == Nv30Status::BadArgument);
+}
+
+// The kernel channel (section 10) and the buffer manager the device owns (sections 9, 15, 17): the ring in GART pages that the pusher
+// model executes, buffers in VRAM and GART, and suspend evicting every VRAM buffer with M2MF copies and resume bringing it back with
+// its bytes; a GPU that does not finish keeps the device running.
+std::vector<uint8_t> pattern(uint64_t bytes, uint8_t seed) {
+  std::vector<uint8_t> v(bytes);
+  for (uint64_t i = 0; i < bytes; ++i) v[i] = static_cast<uint8_t>(seed + i * 13 + (i >> 8));
+  return v;
+}
+
+void dump(const nv30test::Nv30PusherModel& pusher) {
+  for (const std::string& e : pusher.errors) printf("  pusher: %s\n", e.c_str());
+}
+
+bool holds(Nv30BufferManager& m, Nv30Buffer* b, const std::vector<uint8_t>& expect) {
+  std::vector<uint8_t> got(expect.size());
+  return m.read(b, 0, ByteView(got.data(), got.size())) == Nv30Status::Ok && got == expect;
+}
+
+void buffers_over_suspend(uint8_t chipset, uint16_t device_id, bool pcie) {
+  Board b(chipset);
+  b.put(nv30test::Nv30VbiosImage().rom);
+  const uint64_t device_memory = b.arena.live_device_allocations();
+  {
+    Nv30Device device(b.arena);
+    Nv30DeviceConfig config = b.config(device_id);
+    config.pcie = pcie;
+    CHECK(device.start(config) == Nv30Status::Ok);
+    Nv30KernelChannel* channel = device.channel();
+    CHECK(channel != nullptr && channel->channel() == kNv30KernelChannelId && channel->push_in_gart() && channel->context() != 0);
+    // The pusher ran the open: OBJECT on subchannels 1, 2 and 4 found their objects; nothing went wrong.
+    dump(b.pusher);
+    // The PFB step's 0x100800 = 1 comes before the GART enable, which stays on (NV41 table: table | 2).
+    if (chipset == 0x43) {
+      const auto writes = b.bar0.registers.writes_to(0x100800);
+      CHECK(writes.size() >= 2 && writes.front() == 1 && (writes.back() & 3) == 2);
+    }
+    CHECK(b.pusher.errors.empty());
+    Nv30BufferManager* buffers = device.buffers();
+    CHECK(buffers != nullptr);
+    if (buffers == nullptr || channel == nullptr) return;
+    // A fence completes on the model.
+    uint32_t sequence = 0;
+    CHECK(channel->fence(&sequence) == Nv30Status::Ok && channel->wait(sequence) == Nv30Status::Ok && b.pusher.ref(0) == sequence);
+
+    Nv30BufferDesc d;
+    d.bytes = 3 * 4096;
+    Nv30Buffer* v = nullptr;
+    CHECK(buffers->create(d, &v) == Nv30Status::Ok && v != nullptr && v->domain() == kNv30DomainVram);
+    CHECK(v->offset() >= kNv30FirmwareScanoutBytes && v->offset() + v->bytes() <= kVram - device.instmem()->bytes());
+    d.preferred = kNv30DomainGart;
+    Nv30Buffer* g = nullptr;
+    CHECK(buffers->create(d, &g) == Nv30Status::Ok && g != nullptr && g->domain() == kNv30DomainGart);
+    // A VRAM-only buffer, pinned (scanout-like): evicted at suspend all the same.
+    d.domains = kNv30DomainVram;
+    d.preferred = kNv30DomainVram;
+    Nv30Buffer* pinned = nullptr;
+    CHECK(buffers->create(d, &pinned) == Nv30Status::Ok);
+    buffers->pin(pinned);
+    const std::vector<uint8_t> pv = pattern(3 * 4096, 1), pg = pattern(3 * 4096, 2), pp = pattern(3 * 4096, 3);
+    CHECK(buffers->write(v, 0, ConstByteView(pv.data(), pv.size())) == Nv30Status::Ok);
+    CHECK(buffers->write(g, 0, ConstByteView(pg.data(), pg.size())) == Nv30Status::Ok);
+    CHECK(buffers->write(pinned, 0, ConstByteView(pp.data(), pp.size())) == Nv30Status::Ok);
+    // BAR1 is the CPU's view: the bytes are in the VRAM model.
+    CHECK(b.pusher.vram8(v->offset() + 5) == pv[5]);
+
+    // A GPU that does not run: the eviction's first fence never completes, the suspend is refused, the device keeps running.
+    b.pusher.frozen = true;
+    CHECK(device.suspend() == Nv30Status::Busy && device.running() && !device.suspended());
+    b.pusher.frozen = false;
+    b.pusher.run_all();
+    dump(b.pusher);
+    CHECK(b.pusher.errors.empty());
+
+    const uint32_t copies = b.pusher.copies;
+    CHECK(device.suspend() == Nv30Status::Ok && device.suspended() && device.buffers() == nullptr && device.channel() == nullptr);
+    CHECK(b.pusher.copies > copies && b.pusher.errors.empty());
+    CHECK(v->domain() == kNv30DomainSystem && pinned->domain() == kNv30DomainSystem && g->domain() == kNv30DomainSystem);
+    // VRAM is lost over the suspend.
+    for (uint64_t i = 0; i < 3 * 4096; i += 4) {
+      b.vram.set_vram(v->offset() + i, 0xdeadbeef);
+      b.vram.set_vram(pinned->offset() + i, 0xdeadbeef);
+    }
+    CHECK(device.resume() == Nv30Status::Ok && device.restore_status() == Nv30Status::Ok);
+    buffers = device.buffers();
+    CHECK(buffers != nullptr && device.channel() != nullptr && b.pusher.errors.empty());
+    if (buffers == nullptr) return;
+    CHECK(v->domain() == kNv30DomainVram && pinned->domain() == kNv30DomainVram && g->domain() == kNv30DomainGart);
+    CHECK(holds(*buffers, v, pv) && holds(*buffers, g, pg) && holds(*buffers, pinned, pp));
+    // The GPU sees the restored bytes: an M2MF copy from the VRAM buffer into the GART buffer.
+    const Optional<Nv30Copy> c = nv30_page_copy(true, v->offset(), false, g->offset(), 3 * 4096);
+    CHECK(c.has_value() && device.channel()->copy(c.value()) == Nv30Status::Ok);
+    CHECK(device.channel()->fence(&sequence) == Nv30Status::Ok && device.channel()->wait(sequence) == Nv30Status::Ok);
+    buffers->mark_used(g, sequence);
+    CHECK(holds(*buffers, g, pv) && b.pusher.errors.empty());
+    buffers->unpin(pinned);
+    CHECK(buffers->destroy(pinned) == Nv30Status::Ok && buffers->count() == 2);
+    device.stop();
+    CHECK(device.buffers() == nullptr);
+  }
+  CHECK(b.arena.live_device_allocations() == device_memory);
+}
+
+// Memory running out at every device allocation of start(): refused at the step that needed it, nothing kept.
+void start_out_of_memory() {
+  for (bool device_only : {true, false}) {
+    for (uint32_t n = 0;; ++n) {
+      Board b(0x35);
+      b.put(nv30test::Nv30VbiosImage().rom);
+      const uint64_t device_memory = b.arena.live_device_allocations();
+      const uint64_t heap = b.arena.live_heap_allocations();
+      bool started = false;
+      {
+        Nv30Device device(b.arena);
+        b.arena.fail_after(n, device_only);
+        started = device.start(b.config(0x0330)) == Nv30Status::Ok;
+        b.arena.clear_failures();
+        if (!started) CHECK(!device.running() && b.bar0.registers.peek(kPmcIntrEn) == 0 && device.failed_step() != Nv30Step::None);
+      }
+      CHECK(b.arena.live_device_allocations() == device_memory && b.arena.live_heap_allocations() == heap);
+      if (started) break;
+      if (n > 4096) {
+        CHECK(!"start never succeeds");
+        break;
+      }
+    }
+  }
 }
 
 // ---- The registry entry ----
@@ -275,6 +391,7 @@ void registration() {
         CHECK(probe->vram_bytes() == kVram && probe->temperature_millicelsius() == -1);
       }
       // The shader compiler of section 11, in the encoding of the chip (NV35: Rankine).
+      CHECK(instance->display() == nullptr);   // BAR1 is lent by the rig: no CPU view of the scanout VRAM
       hardware::gpu::IShaderBackend* shaders = instance->shader_backend();
       CHECK(shaders != nullptr);
       if (shaders) {
@@ -326,8 +443,12 @@ void registration() {
 int main() {
   start_rankine_posted();
   start_curie_with_image();
+  display_on_device();
   refused_boards();
   suspend_resume();
+  buffers_over_suspend(0x35, 0x0330, false);
+  buffers_over_suspend(0x43, 0x0140, true);
+  start_out_of_memory();
   registration();
   return nv30test::report("Nv30DeviceTest");
 }

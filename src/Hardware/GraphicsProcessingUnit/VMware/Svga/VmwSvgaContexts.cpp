@@ -162,6 +162,18 @@ bool VmwSvgaContexts::live(const VmwSvgaContext* context) const {
   return live_locked(context);
 }
 
+bool VmwSvgaContexts::cotable_id_taken(const VmwSvgaContext* context, uint32_t type, uint32_t id) const {
+  kernel::ScopedMutex guard(mutex_);
+  if (!live_locked(context) || context->kind != ContextKind::Dx || type >= context->cotable_count) [[unlikely]] return false;
+  return context->ids->pools[type].allocated(id);
+}
+
+uint32_t VmwSvgaContexts::cotable_id_limit(const VmwSvgaContext* context, uint32_t type) const {
+  kernel::ScopedMutex guard(mutex_);
+  if (!live_locked(context) || context->kind != ContextKind::Dx || type >= context->cotable_count) [[unlikely]] return 0;
+  return context->ids->pools[type].limit();
+}
+
 uint32_t VmwSvgaContexts::count() const {
   kernel::ScopedMutex guard(mutex_);
   return static_cast<uint32_t>(contexts_.count());

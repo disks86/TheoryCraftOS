@@ -30,6 +30,10 @@
 //     attribute descriptor per stream the program reads; the varying descriptors into a GP output buffer of its own) and one PLBU draw (10.4) with a
 //     render state word whose varyings are vec4 fp32 at 16-byte steps in the order the fragment program numbers them (RSW type 0), its float16
 //     uniform block and its texture list (11.6);
+//   - on a pass into 4x images (kFeatureMultisample) every render state has the multisample field 0xD (11.5), the write-back units write the four
+//     per-sample copies (MRT bits 0xF and the pitch between them, 9.6 and 11.9) and a reload is one draw per sample with the sample mask 1 << s
+//     (11.10); resolve_image() is a PP job of its own into the single-sample image: a rectangle whose fragment program averages the four copies
+//     (write_resolve_draw);
 //   - the PP job writes the colour target through WB0 and the depth/stencil image (Z24S8) through the next unit (11.9), runs on every PP
 //     (Mali-400: one tile stream per PP, 10.7; Mali-450/470: the DLBU over the whole frame, 5.7) with a fragment stack sized for the part's
 //     programs (pp_target::kStackSlots, pp_stack_address), and waits for the GP job (submit_pp after_gp).
@@ -45,7 +49,9 @@
 // as Z24S8: depth has 24 bits); depth test and write with every comparison, stencil with both faces, culling and winding, scissors; the blending of
 // 11.5 (every factor but the dual-source ones, every operation, the blend constant); Float1 to Float4 vertex attributes; 16 textures with nearest
 // or linear filters and the five address modes; push constants up to 4096 bytes. Not offered: instancing (the GP has no instance input, 10.3),
-// multisampling, logic ops, depth bias, mipmaps, several targets. The conventions are Vulkan's: clip-space depth 0..1, +Y down (row 0 first in
+// logic ops, depth bias, mipmaps, several targets. Multisampling is 4x: colour and depth attachments of 4 samples, drawn into with pipelines that
+// have multisample on (a 4x pass refuses triangles of a pipeline without it: the document gives the hardware no all-or-nothing-by-centre mode),
+// alpha to coverage, and resolve_image with ResolveMode::Average of a colour image (no depth resolve, no other modes). The conventions are Vulkan's: clip-space depth 0..1, +Y down (row 0 first in
 // memory), the viewport's y scale +h / 2, winding judged on screen.
 //
 // Not thread-safe (the caller serialises the calls). The interface header has float members that the AArch64 kernel (-mgeneral-regs-only) cannot
@@ -102,6 +108,9 @@ struct GdLimits {
   uint64_t job_bytes = kGdJobBytes;
   uint32_t list_bytes = kGdListBytes;
   uint32_t max_draws = kMaxDrawsPerJob;
+  // Mali-450/470: the PPs take their tiles from the DLBU (5.7); false: from per-PP tile streams written through BCAST (10.6, 10.7). Both are
+  // what the hardware offers; the default is the DLBU, as Mesa does.
+  bool dlbu = true;
 };
 
 class MaliUtgardGdBuffer;
@@ -150,6 +159,7 @@ class MaliUtgardGraphicsDevice final : public graphics::IGraphicsDevice {
   // --- For the tests and the log.
   GdFailure failure() const { return failure_; }
   uint64_t parts_run() const { return parts_; }
+  uint64_t resolves_run() const { return resolves_; }
   uint64_t guard_draws() const { return guards_; }          // DX920 716303 quads written
   uint64_t stream_copies() const { return stream_copies_; } // DX920 724627 streams copied
   bool erratum_716303() const { return erratum_716303_; }
@@ -157,6 +167,8 @@ class MaliUtgardGraphicsDevice final : public graphics::IGraphicsDevice {
   uint32_t gpu_address(const graphics::IBuffer* buffer) const;
   uint32_t gpu_address(const graphics::IImage* image) const;
   bool image_tiled(const graphics::IImage* image) const;
+  // The memory word of pixel (x, y) of one sample: 0xAARRGGBB for colour, depth | stencil << 24 for a depth image. False outside the image.
+  [[nodiscard]] bool sample_word(const graphics::IImage* image, uint32_t x, uint32_t y, uint32_t sample, uint32_t* out);
   MaliUtgardAddressSpace* address_space() { return space_.get(); }
   const char* last_shader_message() const { return shader_message_; }
   // For GdFailure::JobFailed: the pipe whose job failed, what its wait returned and why the device says it failed.
@@ -188,6 +200,8 @@ class MaliUtgardGraphicsDevice final : public graphics::IGraphicsDevice {
   // A 64-byte (or `alignment`) aligned piece of the part's data region; false when it is full.
   [[nodiscard]] bool take(uint32_t bytes, uint32_t alignment, ByteView* out, uint32_t* va);
   [[nodiscard]] bool wait_job(const MaliUtgardJobHandle& handle);
+  [[nodiscard]] bool resolve(const graphics::RecordedCommand& c);
+  [[nodiscard]] bool compile_resolve_program();
 
   allocators::IAllocator& allocator_;
   MaliUtgardDevice& device_;
@@ -205,6 +219,9 @@ class MaliUtgardGraphicsDevice final : public graphics::IGraphicsDevice {
   MaliUtgardBuffer job_;      // the VS list, the PLBU list and the data region of a part
   MaliUtgardPlbSets plb_;
   uint32_t data_used_ = 0;    // bytes of the data region taken in this part
+  MaliUtgardBuffer resolve_program_;   // the fragment program that averages four samples (resolve())
+  uint32_t resolve_first_length_ = 0;
+  uint8_t resolve_color_register_ = 0;
 
   Hive<MaliUtgardGdBuffer> buffers_;
   Hive<MaliUtgardGdImage> images_;
@@ -213,7 +230,7 @@ class MaliUtgardGraphicsDevice final : public graphics::IGraphicsDevice {
   Hive<MaliUtgardGdCommands> recorders_;
   GdFailure failure_ = GdFailure::None;
   uint32_t failure_line_ = 0;
-  uint64_t parts_ = 0, guards_ = 0, stream_copies_ = 0;
+  uint64_t parts_ = 0, guards_ = 0, stream_copies_ = 0, resolves_ = 0;
   const char* shader_message_ = "";
   Pipe last_job_pipe_ = Pipe::Gp;
   driver::FenceStatus last_wait_ = driver::FenceStatus::Done;

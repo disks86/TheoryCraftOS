@@ -115,6 +115,10 @@ class NvKeplerGrEngine {
   // Frees the global buffers and the golden image. BadState while a channel context still exists; the golden channel's destroy status
   // when a channel kept after a failed build still cannot be destroyed.
   [[nodiscard]] NvKeplerStatus stop();
+  // 15.8 step 1: PGRAPH's part of a suspend. The falcons are released (the FECS/GPCCS reset of 8.11) and the engine is not ready until
+  // start() runs again after resume; the global buffers, the golden image and every channel context are kept. BadState when the
+  // falcons cannot be driven on this chip; the reset's status otherwise.
+  [[nodiscard]] NvKeplerStatus suspend();
   bool ready() const { return ready_; }
 
   uint32_t context_bytes() const { return sizes_.context; }

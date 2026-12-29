@@ -654,7 +654,8 @@ CaptureReport capture_state(const CaptureInput& in, AdrenoA6xxSnapshot& snapshot
   }
   AdrenoGmuRegisterMap& map = *in.map;
   Capture capture(in, snapshot, report);
-  const bool gmu = host_has_gmu(in.chip, in.power);
+  // The GMU lists of Tables.md 5 are those of a full GMU; the A612 RGMU's register dump is not in the document (status file, Open gaps).
+  const bool gmu = host_has_gmu(in.chip, in.power) && host_power(in.chip, in.power) != adreno_gmu::PowerControl::Rgmu;
   const bool gx_on = adreno_gmu::gx_is_on(map, *in.chip.gmu, host_power(in.chip, in.power));
   // The GMU lists first: they answer with GX off too.
   if (gmu && !capture.gmu_lists(gx_on)) [[unlikely]] return report;

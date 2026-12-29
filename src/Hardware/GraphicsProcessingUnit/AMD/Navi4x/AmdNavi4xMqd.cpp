@@ -219,7 +219,7 @@ MqdStatus build_gfx_mqd(const GfxQueueConfig& c, ArrayView<uint32_t> out) {
 
 // --- v12_sdma_mqd ---------------------------------------------------------------------------------------------------------------------
 
-MqdStatus build_sdma_mqd(const SdmaQueueConfig& c, ArrayView<uint32_t> out) {
+MqdStatus build_sdma_mqd(const SdmaMqdConfig& c, ArrayView<uint32_t> out) {
   if (out.size() < mqd_sdma::kDwords) [[unlikely]] return MqdStatus::kShort;
   MqdStatus status = MqdStatus::kOk;
   if ((status = check(c.ring_address, 256)) != MqdStatus::kOk) [[unlikely]] return status;

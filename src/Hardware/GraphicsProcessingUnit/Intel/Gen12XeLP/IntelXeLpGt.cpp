@@ -373,6 +373,21 @@ MemStatus IntelXeLpGt::resume() {
   return MemStatus::Ok;
 }
 
+MemStatus IntelXeLpGt::run_kernel_batch(intel_mem::EngineClass engine_class, ArrayView<const uint32_t> batch, uint64_t timeout_us) {
+  kernel::ScopedMutex lock(mutex_);
+  if (state_ != State::Running || wedged_) [[unlikely]] return MemStatus::NotReady;
+  // The engine's registers (the execlist port, its CSB pointers) need the wells while the batch is submitted and waited for; RC6 may
+  // enter again afterwards.
+  const MemStatus held = steps_.forcewake_hold();
+  if (held != MemStatus::Ok) [[unlikely]] {
+    steps_.forcewake_release();
+    return held;
+  }
+  const MemStatus st = steps_.run_kernel_batch(engine_class, batch, timeout_us);
+  steps_.forcewake_release();
+  return st;
+}
+
 MemStatus IntelXeLpGt::stop() {
   kernel::ScopedMutex lock(mutex_);
   if (state_ == State::Stopped) [[unlikely]] return MemStatus::NotReady;

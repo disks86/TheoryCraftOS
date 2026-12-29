@@ -72,6 +72,13 @@ static void test_icl_full() {
   CHECK(param(f, u::kI915ParamHasBsd) == 1 && param(f, u::kI915ParamHasBsd2) == 1 && param(f, u::kI915ParamHasVebox) == 1 &&
         param(f, u::kI915ParamHasBlt) == 1);
   CHECK(f.oa_timestamp_hz == 12000000);
+  // HUC_STATUS: the HuC is supported but not loaded by default (-EOPNOTSUPP, the getparam's own return); the GuC/HuC unit's value
+  // when the GuC was wanted.
+  CHECK(param(f, u::kI915ParamHucStatus) == -95);
+  in.huc_status = 1;
+  I915DeviceFacts loaded;
+  CHECK(make_icl_i915_facts(d, t, in, &loaded) == MemStatus::Ok && param(loaded, u::kI915ParamHucStatus) == 1);
+  in.huc_status = -95;
   // Engines: render, copy, vcs0 (instance 0, HEVC + SFC), vcs2 (instance 1, HEVC only), vecs0 (SFC).
   CHECK(f.engine_count == 5);
   const intel_mem::I915EngineFacts* v0 = f.find_engine(2, 0);

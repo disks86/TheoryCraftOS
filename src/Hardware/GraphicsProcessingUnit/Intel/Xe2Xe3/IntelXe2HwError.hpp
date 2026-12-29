@@ -97,6 +97,10 @@ class IntelXe2HwError {
   uint64_t counter(RasNode node, RasComponent component) const {
     return __atomic_load_n(&counters_[static_cast<uint32_t>(node)][static_cast<uint32_t>(component)], __ATOMIC_RELAXED);
   }
+  // The clear-error-counter command of the Driver backend (14.5.5): the counter starts again from 0. Any thread.
+  void clear_counter(RasNode node, RasComponent component) {
+    __atomic_store_n(&counters_[static_cast<uint32_t>(node)][static_cast<uint32_t>(component)], uint64_t{0}, __ATOMIC_RELAXED);
+  }
   // Diagnostics (what Linux logs).
   uint32_t blank_reads(HwSeverity s) const { return load(blank_[static_cast<uint32_t>(s)]); }
   uint32_t csc_blank_reads() const { return load(csc_blank_); }

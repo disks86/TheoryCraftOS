@@ -27,10 +27,11 @@
 //  11. CP microcode, the CP rings with their ring tests (7.8, 7.11), on GFX7 the MEC and two compute queues with their ring tests (7.9),
 //      the DMA / SDMA engines with their ring tests (7.10);
 //  14. the indirect-buffer tests of every CP ring and copy engine, each waiting for its fence through the IH (7.11, 10.4).
-// Steps 12 (UVD, VCE, display, audio) and 13 (power management) are other checklist items (I1, I2, J4, J5) and are not run here.
+// Clock and power gating (15.1, 15.2) run in the RLC's gating step of 10, with the flags of the options. Steps 12 (UVD, VCE, display,
+// audio) and 13 (power management) are other checklist items (I1, I2, J5) and are not run here.
 //
 // Every step that fails stops the bring-up, and stop() undoes what was done in the order of 15.7 (interrupts off, engines halted, RLC
-// stopped, VM off, memory back, bus mastering as it was). stop() is also the suspend of 15.7; start() again is the resume (after the caller
+// stopped, gating off, VM off, memory back, bus mastering as it was). stop() is also the suspend of 15.7; start() again is the resume (after the caller
 // re-posted the card): all state is rebuilt, nothing is kept in video memory.
 //
 // Interrupts: the device's fast routine calls interrupt(), which only signals the deferred work; its thread runs process_interrupts() (the
@@ -48,9 +49,11 @@
 #include "Hardware/Driver/InterruptLines.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiCompute.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiCp.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDispatch.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDma.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiFence.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiFirmware.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiGating.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiGfx.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiIh.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiMc.hpp"
@@ -105,6 +108,10 @@ struct EngineOptions {
   uint32_t compute_ring_bytes = 256u << 10;               // GFX7 compute queues
   StartStateStyle start_state = StartStateStyle::Amdgpu;
   bool interrupt_self_test = true;                        // 18.6
+  // 15.1 / 15.2: the feature flags of this driver set (gating_features()); off clears them, so every block is put in its ungated state.
+  GatingDriver gating_driver = GatingDriver::Radeon;
+  bool clock_gating = true;
+  bool power_gating = true;
 };
 
 // The register 18.6 reads to raise the SRBM read error: the last dword of the SRBM range (0x0E00 - 0x0EFF of 5.1), which the Registers
@@ -125,6 +132,7 @@ struct EngineReport {
   uint64_t gart_start = 0, gart_bytes = 0;
   uint32_t mc_arb_ramcfg = 0, mc_shared_chmap = 0;
   RlcStartResult rlc;
+  GatingFeatures gating;   // the flags the RLC's gating step used (15.2)
   CpLoadResult cp;
   CpStartResult cp_rings;
   DmaStartResult dma;
@@ -182,6 +190,13 @@ class AmdSiEngines {
   // the IH itself every 100 us of the device's clock. True when it finished (not failed).
   [[nodiscard]] bool wait_fence(FenceRing ring, uint64_t fence, uint64_t timeout_us);
 
+  // --- compute (11.5)
+  // Runs `request` on `ring` (GFX6 Cp0 - Cp2, GFX7 Cp0, Compute0, Compute1) in VMID 0 (the kernel's GART space): the HDP flush and the
+  // shader-cache invalidate, the preamble, the program and grid, the dispatch and a fence with its interrupt, as one submission. `fence`
+  // gets the fence to wait for (wait_fence). Nothing is submitted unless all of it is accepted; RingFull when the ring has not room yet.
+  // Submissions on one ring are serialised, so fences are written in the order they are created.
+  [[nodiscard]] DispatchStatus dispatch(FenceRing ring, const ComputeDispatch& request, uint64_t* fence);
+
   // --- what the bring-up built (valid while running)
   const EngineReport& report() const { return report_; }
   const GfxConfig& gfx_config() const { return gfx_config_; }
@@ -195,6 +210,8 @@ class AmdSiEngines {
   AmdSiComputeQueue& compute_queue(uint32_t index) { return compute_[index < kComputeQueues ? index : 0]; }
   AmdSiRlc& rlc() { return rlc_; }
   AmdSiCp& cp() { return cp_; }
+  // 15.1 / 15.2 gating (also the reset hook of 15.6).
+  AmdSiGating& gating() { return gating_; }
 
   // Interrupt statistics (atomics, any thread).
   uint64_t srbm_read_errors() const { return __atomic_load_n(&srbm_read_errors_, __ATOMIC_ACQUIRE); }
@@ -237,6 +254,7 @@ class AmdSiEngines {
   AmdSiFences fences_;
   AmdSiRlc rlc_;
   AmdSiRlcBuffers rlc_buffers_;
+  AmdSiGating gating_;
   AmdSiCp cp_;
   AmdSiGfx gfx_;
   GfxConfig gfx_config_;
@@ -245,11 +263,13 @@ class AmdSiEngines {
   AmdSiMec mec_;
   AmdSiComputeQueue compute_[kComputeQueues];
   driver::DeferredWork work_;
-  driver::FenceTimeline srbm_timeline_;   // one number per self-test read; signalled when source 96 arrives
+  driver::FenceTimeline srbm_timeline_;
+  kernel::Mutex submit_mutex_[kFenceRingCount];   // dispatch(): one submitter per ring between next() and the ring write   // one number per self-test read; signalled when source 96 arrives
 
   // What stop() has to undo.
   bool vm_enabled_ = false;
   bool rlc_started_ = false;
+  bool gating_set_ = false;   // the RLC's gating step ran: stop() turns gating off again
   bool ih_enabled_ = false;
   bool cp_loaded_ = false;
   bool dma_started_ = false;

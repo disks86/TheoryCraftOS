@@ -119,12 +119,15 @@ AmdR600AsicStatus AmdR600Asic::init() {
     release_memory();
     return status;
   }
+  start_pm_before_startup();
   status = startup();
   if (status != AmdR600AsicStatus::Ok) [[unlikely]] {
+    stop_pm();
     stop_engines();
     release_memory();
     return status;
   }
+  start_pm_after_startup();
   running_ = true;
   suspended_ = false;
   return AmdR600AsicStatus::Ok;
@@ -151,6 +154,7 @@ AmdR600AsicStatus AmdR600Asic::one_time_setup() {
                     : fetched.status == AmdR600FirmwareStatus::WrongSize ? AmdR600AsicStatus::BadFirmware
                                                                          : AmdR600AsicStatus::NoFirmware;
   }
+  if (config_.pm) config_.pm->prepare(microcode_);   // 15.7: the method and the DPM set-up need the RLC and SMC images
   // The UVD file (8.1). Missing or unusable: UVD stays off, the rest goes on (7.2 step 8).
   uvd_status_ = AmdR600UvdStatus::Absent;
   if (config_.uvd && config_.uvd->present()) {
@@ -293,6 +297,7 @@ void AmdR600Asic::release_vram(uint64_t mc) {
 }
 
 void AmdR600Asic::release_memory() {
+  if (config_.pm) config_.pm->release();   // it may hold a view of the SMC image
   if (config_.uvd) config_.uvd->clear();
   uvd_window_.reset();
   uvd_ring_memory_.memory.release();
@@ -401,6 +406,24 @@ AmdR600AsicStatus AmdR600Asic::start_acceleration() {
   return AmdR600AsicStatus::Ok;
 }
 
+// 7.2 resume paragraph: on R7xx the power-state restore comes after the golden registers and before the start-up sequence (at load,
+// the same place: after the microcode, before step 10 of 7.1); RV6xx and RS780 start DPM once the start-up sequence has run.
+void AmdR600Asic::start_pm_before_startup() {
+  if (config_.pm && mmio_.chip().r7xx()) config_.pm->start();
+}
+
+void AmdR600Asic::start_pm_after_startup() {
+  if (!config_.pm) return;
+  if (!mmio_.chip().r7xx()) config_.pm->start();
+  // The late enable (Dpm 5.5 last paragraph, 7.9): the thermal interrupt needs the handler, which only an accelerated start-up installs.
+  if (radeon_irq_.installed() && irq_.enabled()) config_.pm->late_start(radeon_irq_);
+}
+
+// 7.2 suspend order: "stop power management" is the first step of both generations.
+void AmdR600Asic::stop_pm() {
+  if (config_.pm) config_.pm->stop();
+}
+
 // 7.2 step 14: HDMI audio (12.3), with the interrupt counts for its format-change interrupt.
 void AmdR600Asic::start_audio() {
   if (!config_.audio) return;
@@ -461,7 +484,10 @@ void AmdR600Asic::stop_engines() {
 
 void AmdR600Asic::fini() {
   if (!running_ && !allocated_) return;
-  if (running_ && !suspended_) stop_engines();
+  if (running_ && !suspended_) {
+    stop_pm();
+    stop_engines();
+  }
   static constexpr RingIndex kRings[] = {RingIndex::Gfx, RingIndex::Dma0, RingIndex::Uvd};
   for (RingIndex ring : kRings) {
     if (ring_irqs_ & ring_bit(ring)) radeon_irq_.put(amd_radeon::irq_ring(ring));
@@ -475,6 +501,7 @@ void AmdR600Asic::fini() {
 
 AmdR600AsicStatus AmdR600Asic::suspend() {
   if (!running_ || suspended_) [[unlikely]] return AmdR600AsicStatus::NotRunning;
+  stop_pm();
   stop_engines();
   suspended_ = true;
   return AmdR600AsicStatus::Ok;
@@ -488,8 +515,10 @@ AmdR600AsicStatus AmdR600Asic::resume() {
   if (!posted) [[unlikely]] return fail(AmdR600AsicStep::Post, AmdR600AsicStatus::NotPosted);
   if (mmio_.chip().r7xx()) mmio_.apply_golden_registers();
   if (accel_status_ != AmdR600AsicStatus::NoFirmware && accel_status_ != AmdR600AsicStatus::BadFirmware) accel_status_ = AmdR600AsicStatus::Ok;
+  start_pm_before_startup();
   const AmdR600AsicStatus status = startup();
   if (status != AmdR600AsicStatus::Ok) [[unlikely]] return status;
+  start_pm_after_startup();
   suspended_ = false;
   return AmdR600AsicStatus::Ok;
 }
@@ -505,6 +534,7 @@ AmdR600AsicStatus AmdR600Asic::recover() {
     mask.dma = chip.r7xx();
   }
   set_hang_flag(mmio_, true);
+  stop_pm();   // the recovery follows the suspend order and then the resume path
   stop_engines();
   last_reset_ = soft_reset(mmio_, mask, map_.layout.vram_start);
   if (engines_hung(detect_hang(mmio_))) {
@@ -518,8 +548,10 @@ AmdR600AsicStatus AmdR600Asic::recover() {
     if (engines_hung(detect_hang(mmio_))) [[unlikely]] return fail(AmdR600AsicStep::None, AmdR600AsicStatus::StillHung);
   }
   if (accel_status_ != AmdR600AsicStatus::NoFirmware && accel_status_ != AmdR600AsicStatus::BadFirmware) accel_status_ = AmdR600AsicStatus::Ok;
+  start_pm_before_startup();
   const AmdR600AsicStatus status = startup();
   if (status != AmdR600AsicStatus::Ok) [[unlikely]] return status;
+  start_pm_after_startup();
   if (!accelerated_) [[unlikely]] return accel_status_;
   set_hang_flag(mmio_, false);
   return AmdR600AsicStatus::Ok;

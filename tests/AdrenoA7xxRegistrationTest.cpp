@@ -130,6 +130,7 @@ void test_no_context_bank() {
     CHECK(StringView(instance->name()).equals(small ? "A702" : "A740"));
     CHECK(!instance->start());
     CHECK(StringView(instance->status()).equals(device_error_name(DeviceError::NoContextBank)));
+    CHECK(instance->graphics_device() == nullptr);   // no 3D device without a running GPU
     // The board was read and the windows opened (gpu, gmu, and on the A740 rscc, pdc, cx_mem, plus the QFPROM), nothing written.
     CHECK(m.windows.opened(small ? 0x05900000 : AdrenoA7xxTree::kGpuBase));
     CHECK(m.windows.opened(small ? 0x0596a000 : AdrenoA7xxTree::kGmuBase));

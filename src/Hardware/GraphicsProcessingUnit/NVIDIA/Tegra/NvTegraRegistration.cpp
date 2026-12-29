@@ -23,7 +23,11 @@
 // The engines are nodes of their own (gr2d, gr3d, VIC, NVDEC, NVJPG, NVENC, OFA: 1.2, 13), but a SoC has one host1x and every engine is its client: the
 // host1x instance claims every enabled engine node of the bus when it starts (as the RKNN unit's first core claims the others), builds one
 // NvTegraEngine per node and offers it to its NvTegraDrmDevice. The host offers the engine nodes to no unit of their own.
+//
+// The display (DCs, hub, SORs, DPAUX, HDMI: 3.4, 4.2) is built the same way, by the host1x instance once host1x runs (NvTegraDisplay: the heads' vsync
+// syncpoints are host1x syncpoints, and the HW01/02 vblank reservation is given back after the DC reset), and offered as the instance's display().
 #include "Hardware/Driver/DriverRegistry.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraDisplay.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraDrm.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraEngine.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Tegra/NvTegraHost1x.hpp"
@@ -95,6 +99,11 @@ class NvTegraHost1xDriver final : public driver::IDriverInstance {
       return false;
     }
     claim_engines();
+    NvTegraDisplay::Config display;
+    display.services = services_;
+    display.soc = host1x_.soc();
+    display.syncpoints = &host1x_.syncpoints();
+    (void)display_.start(display);   // a board without a display (or a display this unit cannot drive) runs host1x all the same; the status says why
     write_running_status("running: ");
     return true;
   }
@@ -102,6 +111,7 @@ class NvTegraHost1xDriver final : public driver::IDriverInstance {
   // Every DRM file must have been closed (the render node's business).
   void stop() override {
     if (!host1x_.started()) return;
+    display_.stop();
     for (UniquePointer<EngineSlot>& slot : engines_) {
       if (slot) (void)drm_.remove_client(slot->engine.host1x_class());
     }
@@ -115,6 +125,7 @@ class NvTegraHost1xDriver final : public driver::IDriverInstance {
   // 7.5, 15.1: the channels drain (host1x's suspend), then the engines that are in use are powered down.
   bool suspend() override {
     if (!host1x_.started()) return true;
+    display_.suspend();
     const bool quiet = host1x_.suspend();
     if (quiet) {
       for (UniquePointer<EngineSlot>& slot : engines_) {
@@ -134,11 +145,15 @@ class NvTegraHost1xDriver final : public driver::IDriverInstance {
     for (UniquePointer<EngineSlot>& slot : engines_) {
       if (slot) engines_back &= slot->engine.resume();
     }
-    write_running_status(engines_back ? "running (resumed): " : "running (resumed, an engine did not boot): ");
+    engines_back &= display_.resume();
+    write_running_status(engines_back ? "running (resumed): " : "running (resumed, an engine or the display did not come back): ");
     return true;
   }
 
+  IGraphicsProcessingUnit* display() override { return display_.display(); }
+
   NvTegraHost1x& host1x() { return host1x_; }
+  NvTegraDisplay& platform_display() { return display_; }
   NvTegraDrmDevice& drm() { return drm_; }
   NvTegraEngine* engine(uint32_t host1x_class) {
     for (UniquePointer<EngineSlot>& slot : engines_) {
@@ -169,6 +184,10 @@ class NvTegraHost1xDriver final : public driver::IDriverInstance {
         (void)status_.append(" ");
         (void)status_.append(engine_kind_name(slot->engine.kind()));
       }
+    }
+    if (display_.described()) {
+      (void)status_.append(display_.running() ? "; display: " : "; ");
+      (void)status_.append(display_.status());
     }
   }
 
@@ -290,7 +309,8 @@ class NvTegraHost1xDriver final : public driver::IDriverInstance {
   NvTegraDrmDevice drm_;
   UniquePointer<EngineSlot> engines_[NvTegraDrmDevice::kMaxClients];
   uint32_t engine_count_ = 0;
-  FixedString<200> status_;
+  NvTegraDisplay display_;
+  FixedString<256> status_;
 };
 
 UniquePointer<driver::IDriverInstance> create(const driver::DriverBindContext& context) {
@@ -308,6 +328,11 @@ NvTegraDrmDevice* nv_tegra_drm_device(driver::IDriverInstance& instance) {
   if (!StringView(instance.name()).equals(StringView(kInstanceName))) return nullptr;
   NvTegraHost1xDriver& driver = static_cast<NvTegraHost1xDriver&>(instance);
   return driver.host1x().started() ? &driver.drm() : nullptr;
+}
+
+NvTegraDisplay* nv_tegra_display(driver::IDriverInstance& instance) {
+  if (!StringView(instance.name()).equals(StringView(kInstanceName))) return nullptr;
+  return &static_cast<NvTegraHost1xDriver&>(instance).platform_display();
 }
 
 NvTegraEngine* nv_tegra_engine(driver::IDriverInstance& instance, uint32_t host1x_class) {

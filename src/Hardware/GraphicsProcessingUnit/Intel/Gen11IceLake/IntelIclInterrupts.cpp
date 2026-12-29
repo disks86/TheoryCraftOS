@@ -82,9 +82,12 @@ MemStatus IntelIclInterrupts::reset() {
   if (s != MemStatus::Ok) [[unlikely]] return s;
   // Step 3: PMINTRMSK sits in the GT well (0x9600-0xAFFF).
   if (!uncore_.write32(kPmIntrMsk, kAllOnes)) [[unlikely]] return MemStatus::NoWake;
-  // Step 4. The display engine's own quadruples are the display unit's (12.8); here its master control is switched off.
-  uncore_.raw_write32(kDisplayIntCtl, 0);
-  reset_quadruple(uncore_, kGuMiscImr, kGuMiscIer, kGuMiscIir);
+  // Step 4. The display engine's own quadruples are the display unit's (12.8); here its master control is switched off, unless the
+  // display unit runs (then DISPLAY_INT_CTL and GU_MISC are its own: its reset and postinstall write them).
+  if (!display_owned()) {
+    uncore_.raw_write32(kDisplayIntCtl, 0);
+    reset_quadruple(uncore_, kGuMiscImr, kGuMiscIer, kGuMiscIir);
+  }
   reset_quadruple(uncore_, kPcuImr, kPcuIer, kPcuIir);
   __atomic_store_n(&pending_, 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&dead_, false, __ATOMIC_RELEASE);
@@ -93,7 +96,7 @@ MemStatus IntelIclInterrupts::reset() {
 
 MemStatus IntelIclInterrupts::enable(bool opregion) {
   // Step 6 first, so that the master enable (written by intel_mem last, step 7) comes after everything.
-  if (opregion) {
+  if (opregion && !display_owned()) {
     uncore_.raw_write32(kGuMiscIer, kGuMiscGse);
     uncore_.raw_write32(kGuMiscImr, ~kGuMiscGse);
   }
@@ -152,7 +155,8 @@ MemStatus IntelIclInterrupts::service(IclInterruptEvents* out) {
     }
     out->pm = report.pm_events;
   }
-  if (master & kMasterGuMisc) {
+  const bool display_owned = this->display_owned();
+  if ((master & kMasterGuMisc) && !display_owned) {
     const uint32_t iir = uncore_.raw_read32(kGuMiscIir);
     if (iir == kAllOnes) [[unlikely]] return MemStatus::Dead;
     if (iir != 0) uncore_.raw_write32(kGuMiscIir, iir);
@@ -164,8 +168,15 @@ MemStatus IntelIclInterrupts::service(IclInterruptEvents* out) {
     if (iir != 0) uncore_.raw_write32(kPcuIir, iir);
     out->pcu = iir;
   }
-  out->display = (master & kMasterDisplay) != 0;
+  // GU_MISC of a running display unit is read by its own routine (the OpRegion event, 12.8).
+  out->display = (master & (display_owned ? (kMasterDisplay | kMasterGuMisc) : kMasterDisplay)) != 0;
   return MemStatus::Ok;
+}
+
+void IntelIclInterrupts::defer(uint32_t master) {
+  if (master == kAllOnes) [[unlikely]] return;
+  const uint32_t gt = master & (kMasterDw0 | kMasterDw1 | kMasterPcu);
+  if (gt != 0) __atomic_fetch_or(&pending_, gt, __ATOMIC_ACQ_REL);
 }
 
 void IntelIclInterrupts::finish() { gt_.enable_master(); }

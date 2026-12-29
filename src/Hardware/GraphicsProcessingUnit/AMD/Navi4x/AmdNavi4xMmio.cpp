@@ -97,6 +97,21 @@ void AmdNavi4xMmio::write_word(uint32_t w, uint32_t value) {
   (void)rsmu(w, &value, true);   // (dropped when unreachable, as a write to a missing register is)
 }
 
+uint32_t AmdNavi4xMmio::smn_read32(uint32_t address) {
+  kernel::ScopedMutex guard(smn_lock_);
+  write(reg::kBifBx0PcieIndex, address);
+  (void)read(reg::kBifBx0PcieIndex);
+  return read(reg::kBifBx0PcieData);
+}
+
+void AmdNavi4xMmio::smn_write32(uint32_t address, uint32_t value) {
+  kernel::ScopedMutex guard(smn_lock_);
+  write(reg::kBifBx0PcieIndex, address);
+  (void)read(reg::kBifBx0PcieIndex);
+  write(reg::kBifBx0PcieData, value);
+  (void)read(reg::kBifBx0PcieData);
+}
+
 uint32_t AmdNavi4xMmio::read(reg::Reg r) {
   const uint32_t w = word(r);
   if (w == kNoWord) [[unlikely]] return 0xFFFFFFFFu;

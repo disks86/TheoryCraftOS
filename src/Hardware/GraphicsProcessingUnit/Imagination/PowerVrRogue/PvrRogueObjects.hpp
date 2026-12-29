@@ -19,7 +19,7 @@
 // The firmware-visible objects of one PowerVR Rogue device and the jobs in flight on it (docs/Hardware/Imagination/PowerVrRogue.md section 10, the
 // destruction rules of contexts, HWRT data sets and free lists; section 15, hard-reset steps 4 and 8; section 17, the objects user space creates):
 //
-//   live objects     every context, HWRT data set and free list the device created, so that a hard reset writes them all again (step 4) and restarts
+//   live objects     every context, HWRT data set, free list and partial-render buffer the device created, so that a hard reset writes them all again (step 4) and restarts
 //                    the queues (step 8: timelines set to the last issued number, contexts with jobs pending faulted, their fences failed), and so that
 //                    a lost device fails every fence.
 //   jobs in flight   each submitted job holds its context, its HWRT data set and the contexts it waits on until its sequence number signals (the
@@ -36,6 +36,7 @@
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFreeListRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueJob.hpp"
+#include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueZsBuffer.hpp"
 #include "ObjectContainer/List.hpp"
 
 namespace hardware::pvr_rogue {
@@ -43,8 +44,9 @@ namespace hardware::pvr_rogue {
 class PvrRogueObjects {
  public:
   explicit PvrRogueObjects(allocators::IAllocator& allocator)
-      : contexts_(allocator), hwrt_(allocator), free_lists_(allocator), dead_contexts_(allocator), dead_hwrt_(allocator), dead_free_lists_(allocator),
-        jobs_(allocator), references_(allocator), scratch_contexts_(allocator), scratch_hwrt_(allocator), scratch_free_lists_(allocator) {}
+      : contexts_(allocator), hwrt_(allocator), free_lists_(allocator), zs_buffers_(allocator), dead_contexts_(allocator), dead_hwrt_(allocator),
+        dead_free_lists_(allocator), dead_zs_buffers_(allocator), jobs_(allocator), references_(allocator), scratch_contexts_(allocator),
+        scratch_hwrt_(allocator), scratch_free_lists_(allocator), scratch_zs_buffers_(allocator) {}
   ~PvrRogueObjects() { clear(); }
   PvrRogueObjects(const PvrRogueObjects&) = delete;
   PvrRogueObjects& operator=(const PvrRogueObjects&) = delete;
@@ -55,10 +57,12 @@ class PvrRogueObjects {
   [[nodiscard]] bool add_context(const SharedPointer<PvrRogueContext>& context);
   [[nodiscard]] bool add_hwrt(const SharedPointer<PvrRogueHwrtSet>& set);
   [[nodiscard]] bool add_free_list(const SharedPointer<PvrRogueFreeList>& list);
+  [[nodiscard]] bool add_zs_buffer(const SharedPointer<PvrRogueZsBuffer>& buffer);
   // Destruction: NotFound if the object is not a live object of this device; NoMemory if it cannot be put on the cleanup list (it stays live).
   [[nodiscard]] GpuStatus destroy_context(const PvrRogueContext* context);
   [[nodiscard]] GpuStatus destroy_hwrt(const PvrRogueHwrtSet* set);
   [[nodiscard]] GpuStatus destroy_free_list(const PvrRogueFreeList* list);
+  [[nodiscard]] GpuStatus destroy_zs_buffer(const PvrRogueZsBuffer* buffer);
   uint32_t live_count();
   uint32_t pending_cleanups();
 
@@ -69,10 +73,12 @@ class PvrRogueObjects {
   uint32_t retire_jobs();
   uint32_t jobs_in_flight() const { return __atomic_load_n(&in_flight_, __ATOMIC_ACQUIRE); }
 
-  // CLEANUP for every destroyed object nothing holds any more; returns the number still waiting.
-  uint32_t collect(PvrRogueFwRuntime& runtime, IFwccbHandler& drain, PvrRogueFreeListRegistry& registry);
+  // CLEANUP for every destroyed object nothing holds any more; returns the number still waiting. A partial-render buffer is cleaned while still in
+  // `zs_registry` (a backing request may still be answered), then taken out of it, unbacked through `flusher` and freed.
+  uint32_t collect(PvrRogueFwRuntime& runtime, IFwccbHandler& drain, PvrRogueFreeListRegistry& registry, PvrRogueZsBufferRegistry& zs_registry,
+                   IMmuFlusher& flusher);
   // The destroyed objects collect() would send CLEANUP for now (nothing holds them).
-  uint32_t collectable(PvrRogueFreeListRegistry& registry);
+  uint32_t collectable(PvrRogueFreeListRegistry& registry, PvrRogueZsBufferRegistry& zs_registry);
 
   // Hard reset: begin (before step 4: completions read one last time, then no more), step 4 (every context and HWRT set written again; the free lists
   // are written by the registry), end (step 8: the queues restarted, then the jobs let go).
@@ -90,6 +96,7 @@ class PvrRogueObjects {
     PvrRogueQueue* queue = nullptr;   // inside `context`
     uint64_t sequence = 0;
     SharedPointer<PvrRogueHwrtSet> hwrt;
+    SharedPointer<PvrRogueZsBuffer> pr_buffers[kPrBufferKinds];
   };
   // A context a job waits on, held while that job is in flight (its queue lives as long as the job's own entry).
   struct Reference {
@@ -100,6 +107,7 @@ class PvrRogueObjects {
 
   uint32_t retire_locked();
   static bool unheld(const SharedPointer<PvrRogueFreeList>& list, PvrRogueFreeListRegistry& registry);
+  static bool unheld(const SharedPointer<PvrRogueZsBuffer>& buffer, PvrRogueZsBufferRegistry& registry);
   template <class T>
   static GpuStatus move_to_dead(List<SharedPointer<T>>& live, List<SharedPointer<T>>& dead, const T* object);
   template <class F>
@@ -109,9 +117,11 @@ class PvrRogueObjects {
   List<SharedPointer<PvrRogueContext>> contexts_;
   List<SharedPointer<PvrRogueHwrtSet>> hwrt_;
   List<SharedPointer<PvrRogueFreeList>> free_lists_;
+  List<SharedPointer<PvrRogueZsBuffer>> zs_buffers_;
   List<SharedPointer<PvrRogueContext>> dead_contexts_;
   List<SharedPointer<PvrRogueHwrtSet>> dead_hwrt_;
   List<SharedPointer<PvrRogueFreeList>> dead_free_lists_;
+  List<SharedPointer<PvrRogueZsBuffer>> dead_zs_buffers_;
   List<Job> jobs_;
   List<Reference> references_;
   // collect()'s copies (only collect() uses them, under collect_mutex_).
@@ -119,6 +129,7 @@ class PvrRogueObjects {
   List<SharedPointer<PvrRogueContext>> scratch_contexts_;
   List<SharedPointer<PvrRogueHwrtSet>> scratch_hwrt_;
   List<SharedPointer<PvrRogueFreeList>> scratch_free_lists_;
+  List<SharedPointer<PvrRogueZsBuffer>> scratch_zs_buffers_;
   uint32_t next_context_id_ = 1;
   uint32_t in_flight_ = 0;
   bool resetting_ = false;

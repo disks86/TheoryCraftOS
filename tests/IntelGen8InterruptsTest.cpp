@@ -338,6 +338,50 @@ void test_display_path() {
   CHECK(work.events[0] == 0x1 && work.events[1] == 0x100);
 }
 
+// The master register handed between the display and the GT (14.4): to the display, written 0 and nothing else; back to the GT, the
+// display banks of step 2 reset (and left disabled) and the master enable set, the GT banks untouched; the whole handler works again.
+void test_hand_over() {
+  for (uint16_t id : {uint16_t{0x1616}, uint16_t{0x22b0}}) {
+    const bool chv = id == 0x22b0;
+    IntelGen8Rig rig(id);
+    make_iir_w1c(rig.gt.regs);
+    IntelGen8Interrupts irq(rig.uncore, rig.info);
+    CHECK(irq.setup(false) == MemStatus::Ok);
+    rig.gt.regs.poke(kMaster, 0x80000000);   // the display's install set it
+    rig.gt.regs.clear_log();
+    CHECK(irq.hand_over_master(false) == MemStatus::Ok);
+    CHECK(sequence_is(irq_accesses(rig.gt.regs), {R(kMaster), W(kMaster, 0)}));
+    // Back to the GT after the display's uninstall wrote 0.
+    rig.gt.regs.clear_log();
+    CHECK(irq.hand_over_master(true) == MemStatus::Ok);
+    std::vector<Step> want = {R(kMaster)};
+    if (chv) {
+      want.push_back(W(0x1820a0, 0));
+      want.push_back(W(0x1820a4, 0xffffffff));
+      want.push_back(R(0x1820a4));
+      want.push_back(W(0x1820a4, 0xffffffff));
+      want.push_back(R(0x1820a4));
+    } else {
+      for (uint32_t isr : {0x44400u, 0x44410u, 0x44420u, 0x44440u, 0x44460u}) reset_steps(want, isr);
+    }
+    want.push_back(W(kMaster, 0x80000000));
+    CHECK(sequence_is(irq_accesses(rig.gt.regs), want));
+    // Standalone now: handle() is the whole handler.
+    rig.gt.regs.poke(kMaster, 0x80000000 | hw::kMasterRcs);
+    rig.gt.regs.poke(iir(0), 0x1);
+    CHECK(irq.handle());
+    Gen8InterruptWork work;
+    CHECK(irq.take_work(&work) == MemStatus::Ok && work.events[0] == 0x1);
+    CHECK((rig.gt.regs.peek(kMaster) & 0x80000000) != 0);
+    // A device that reads all-ones: Dead, nothing written.
+    rig.gt.regs.set_dead(true);
+    rig.gt.regs.clear_log();
+    CHECK(irq.hand_over_master(true) == MemStatus::Dead && irq.hand_over_master(false) == MemStatus::Dead);
+    CHECK(rig.gt.regs.writes().empty());
+    rig.gt.regs.set_dead(false);
+  }
+}
+
 // ---------------------------------------------------------------- threads
 
 void test_threads() {
@@ -393,6 +437,7 @@ int main() {
   test_broadwell_handler();
   test_cherryview_handler();
   test_display_path();
+  test_hand_over();
   test_threads();
   if (g_failed) {
     printf("IntelGen8InterruptsTest: %d failed\n", g_failed);

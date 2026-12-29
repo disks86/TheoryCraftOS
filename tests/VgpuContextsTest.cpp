@@ -340,12 +340,15 @@ void test_submit() {
   CHECK(rig.ctx().wait(f2, 1'000'000) == VgpuStatus::Ok);
   subs = rig.fake.submits();
   CHECK(subs.size() == 2 && subs[1].flags == 3 && subs[1].ring == 2 && subs[1].ctx == ringed);
-  // Rings that do not exist, a context without rings, -2, a bad context, an empty or oversized inline stream: nothing sent.
+  // Rings that do not exist, a context without rings, -2, a bad context, an oversized inline stream: nothing sent.
   CHECK(rig.ctx().submit(ringed, ConstByteView(word, 4), 4, &status) == 0 && status == VgpuStatus::BadRequest);
   CHECK(rig.ctx().submit(plain, ConstByteView(word, 4), 0, &status) == 0 && status == VgpuStatus::BadRequest);
   CHECK(rig.ctx().submit(plain, ConstByteView(word, 4), -2, &status) == 0 && status == VgpuStatus::BadRequest);
   CHECK(rig.ctx().submit(99, ConstByteView(word, 4), -1, &status) == 0 && status == VgpuStatus::BadRequest);
-  CHECK(rig.ctx().submit(plain, ConstByteView(), -1, &status) == 0 && status == VgpuStatus::BadRequest);
+  // An empty stream is a SUBMIT_3D of size 0: only its fence (section 17 EXECBUFFER with size 0).
+  const uint64_t f_empty = rig.ctx().submit(plain, ConstByteView(), -1, &status);
+  CHECK(f_empty != 0 && status == VgpuStatus::Ok && rig.ctx().wait(f_empty, 1'000'000) == VgpuStatus::Ok);
+  CHECK(rig.fake.submits().back().stream.empty() && rig.fake.submits().back().fence == f_empty);
   std::vector<uint8_t> big(VgpuContexts::kInlineStream + 1, 0);
   CHECK(rig.ctx().submit(plain, ConstByteView(big.data(), big.size()), -1, &status) == 0 && status == VgpuStatus::BadRequest);
   big.resize(VgpuContexts::kInlineStream);   // exactly the slot's room

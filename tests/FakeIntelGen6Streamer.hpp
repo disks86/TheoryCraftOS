@@ -109,6 +109,8 @@ class FakeIntelGen6Streamer {
   std::vector<Switch> switches() { std::lock_guard<std::recursive_mutex> g(m_); return switches_; }
   std::vector<std::string> violations() { std::lock_guard<std::recursive_mutex> g(m_); return violations_; }
   std::vector<uint32_t> state_commands() { std::lock_guard<std::recursive_mutex> g(m_); return state_commands_; }
+  std::vector<uint32_t> blit_commands() { std::lock_guard<std::recursive_mutex> g(m_); return blit_commands_; }
+  uint32_t blits() { std::lock_guard<std::recursive_mutex> g(m_); return blits_; }
   uint32_t interrupts(uint32_t engine) { std::lock_guard<std::recursive_mutex> g(m_); return interrupts_[engine]; }
   uint32_t semaphore_waits(uint32_t engine) { std::lock_guard<std::recursive_mutex> g(m_); return semaphore_waits_[engine]; }
   bool hung(uint32_t engine) { std::lock_guard<std::recursive_mutex> g(m_); return hung_[engine]; }
@@ -126,6 +128,10 @@ class FakeIntelGen6Streamer {
     if (!paused) kick(engine);
   }
   void hang_at(uint32_t address) { std::lock_guard<std::recursive_mutex> g(m_); hang_batches_.insert(address); }
+  // Called for every batch the video engine starts, before its commands are walked (a model of the MFX engine reads it there through
+  // ggtt()); runs under the model's lock.
+  std::function<void(uint32_t address)> on_video_batch;
+  FakeIntelGen6Ggtt& ggtt() { return ggtt_; }
   void set_lose_signals(bool lose) { std::lock_guard<std::recursive_mutex> g(m_); lose_signals_ = lose; }
 
   // GDRST bit 0 (15.5).
@@ -229,8 +235,9 @@ class FakeIntelGen6Streamer {
   bool run_batch(uint32_t engine, uint32_t address, bool privileged) {
     batches_.push_back({engine, address, privileged});
     if (hang_batches_.count(address)) return false;
+    if (engine == 1 && on_video_batch) on_video_batch(address);
     if (engine == 0) ++state_.batches;
-    uint32_t pc_history[2] = {0, 0};
+    uint32_t pc_history[3] = {0, 0, 0};
     for (uint32_t offset = 0; offset < 64 * 1024;) {
       uint32_t d = 0;
       if (!load(address + offset, &d, "batch")) return true;
@@ -239,6 +246,10 @@ class FakeIntelGen6Streamer {
         const uint32_t op = (d >> 23) & 0x3F;
         if (op == 0x00) { offset += 4; continue; }
         if (op == 0x0A) return true;   // MI_BATCH_BUFFER_END
+        if (op == 0x26 && engine != 0) {   // MI_FLUSH_DW (the start of every video picture, Video 2.2)
+          offset += 4 * ((d & 0x3F) + 2);
+          continue;
+        }
         if (op == 0x31) {
           uint32_t target = 0;
           if (load(address + offset + 4, &target, "batch") && target == address) return false;   // jumps to itself: never ends
@@ -263,15 +274,26 @@ class FakeIntelGen6Streamer {
           continue;
         }
         state_commands_.push_back(d);
-        if ((d >> 16) == 0x6904) {   // PIPELINE_SELECT: one dword
-          state_.pipeline_select = d;
+        if (((d >> 16) & 0xFF00u) == 0x7B00u) pc_history[2] = 0;   // 3DPRIMITIVE: the next draw's state needs its own pair
+        if ((d >> 16) == 0x6904 || (d >> 16) == 0x680B) {   // PIPELINE_SELECT, 3DSTATE_VF_STATISTICS: one dword
+          if ((d >> 16) == 0x6904) state_.pipeline_select = d;
           offset += 4;
           continue;
         }
-        const uint32_t n = (d & 0xFF) + 2;
+        // The MFX commands (pipeline 2) have a 12-bit length (Video 2.1); the 3D and media ones 8 bits.
+        const uint32_t n = ((d >> 27) & 3u) == 2u ? (d & 0xFFFu) + 2 : (d & 0xFF) + 2;
+        if (((d >> 27) & 3u) == 2u && engine != 1) violation("an MFX command off the video engine");
         if ((d >> 16) == 0x6101 && n == 10) {   // STATE_BASE_ADDRESS
           for (uint32_t i = 0; i < 10; ++i) (void)load(address + offset + 4 * i, &state_.sba[i], "batch");
         }
+        offset += 4 * n;
+        continue;
+      }
+      if (client == 2) {   // a 2D command (Blitter companion 2): only on the blitter engine
+        if (engine != 2) violation("a blitter command off the blitter engine");
+        const uint32_t n = (d & 0xFF) + 2;
+        blit_commands_.push_back(d);
+        if (engine == 2 && ((d >> 22) & 0x7F) == 0x53 && n == 8) xy_src_copy(address + offset);
         offset += 4 * n;
         continue;
       }
@@ -282,21 +304,50 @@ class FakeIntelGen6Streamer {
     return true;
   }
 
+  // XY_SRC_COPY_BLT (Blitter companion 3): BR13 (destination pitch 15:0, ROP 23:16, colour depth 25:24), BR22 / BR23 destination
+  // top-left and bottom-right (exclusive), BR09 destination base, BR26 source top-left, BR11 source pitch, BR12 source base. The model
+  // copies linear 32-bit pixels with ROP 0xCC (source copy) and both write-enable bits; anything else is reported, not drawn.
+  void xy_src_copy(uint64_t at_address) {
+    uint32_t w[8] = {};
+    for (uint32_t i = 0; i < 8; ++i)
+      if (!load(at_address + 4 * i, &w[i], "XY_SRC_COPY_BLT")) return;
+    if ((w[0] & ((1u << 15) | (1u << 11))) != 0) { violation("model: tiled XY_SRC_COPY_BLT"); return; }
+    if ((w[0] & (3u << 20)) != (3u << 20) || ((w[1] >> 24) & 3u) != 3u || ((w[1] >> 16) & 0xFFu) != 0xCCu) {
+      violation("model: XY_SRC_COPY_BLT other than a 32-bit source copy");
+      return;
+    }
+    const int32_t dst_pitch = static_cast<int16_t>(w[1] & 0xFFFFu), src_pitch = static_cast<int16_t>(w[6] & 0xFFFFu);
+    const uint32_t x1 = w[2] & 0xFFFFu, y1 = w[2] >> 16, x2 = w[3] & 0xFFFFu, y2 = w[3] >> 16;
+    const uint32_t sx = w[5] & 0xFFFFu, sy = w[5] >> 16;
+    if (x2 <= x1 || y2 <= y1 || dst_pitch <= 0 || src_pitch <= 0) { violation("13.3: empty or negative XY_SRC_COPY_BLT"); return; }
+    for (uint32_t y = 0; y < y2 - y1; ++y) {
+      for (uint32_t x = 0; x < x2 - x1; ++x) {
+        uint32_t v = 0;
+        if (!load(uint64_t{w[7]} + uint64_t(sy + y) * uint32_t(src_pitch) + 4u * (sx + x), &v, "blit source")) return;
+        store(uint64_t{w[4]} + uint64_t(y1 + y) * uint32_t(dst_pitch) + 4u * (x1 + x), v, "blit destination");
+      }
+    }
+    ++blits_;
+  }
+
   void pipe_control(uint64_t address, uint32_t dwords, uint32_t* history, bool in_ring) {
     (void)in_ring;
     uint32_t flags = 0, dest = 0, data = 0;
     if (!load(address + 4, &flags, "PIPE_CONTROL") || !load(address + 8, &dest, "PIPE_CONTROL") || !load(address + 12, &data, "PIPE_CONTROL")) return;
     if (dwords != 4 && dwords != 5) violation("PIPE_CONTROL length");
-    // 11.9 rule 1: a render-target flush or depth stall right after CS stall + scoreboard stall, then a post-sync write.
-    if ((flags & ((1u << 12) | (1u << 13))) != 0) {
-      const bool first = (history[0] & ((1u << 20) | (1u << 1))) == ((1u << 20) | (1u << 1));
-      const bool second = ((history[1] >> 14) & 3u) == 1u;
-      if (!first || !second) violation("11.9 rule 1: no preamble before a render-target flush");
-    }
+    // 11.9 rule 1: a render-target flush right after CS stall + scoreboard stall, then a post-sync write. A depth stall needs the same
+    // pair, either right before it or once since the last 3DPRIMITIVE (11.9 item 1: the per-draw pair covers the depth stalls of the
+    // depth-buffer sequence of 11.7, whose three PIPE_CONTROLs follow one preamble); history[2] is that "armed" flag.
+    const bool first = (history[0] & ((1u << 20) | (1u << 1))) == ((1u << 20) | (1u << 1));
+    const bool second = ((history[1] >> 14) & 3u) == 1u;
+    const bool pair = first && second;
+    if ((flags & (1u << 12)) != 0 && !pair) violation("11.9 rule 1: no preamble before a render-target flush");
+    if ((flags & (1u << 13)) != 0 && !pair && history[2] == 0) violation("11.9 rule 1: no preamble before a depth stall");
     if (((flags >> 14) & 3u) == 1u) {
       if ((dest & 4u) == 0) violation("11.9 rule 2: post-sync write without the GGTT bit");
       store(dest & ~7u, data, "PIPE_CONTROL post-sync");
     }
+    if (pair) history[2] = 1;
     history[0] = history[1];
     history[1] = flags;
   }
@@ -309,7 +360,7 @@ class FakeIntelGen6Streamer {
     const uint32_t size = (e.ctl & 0x1FF000u) + 4096u;
     const uint32_t start = e.start;
     uint32_t head = e.head;
-    uint32_t pc_history[2] = {0, 0};
+    uint32_t pc_history[3] = {0, 0, 0};
     uint32_t previous = 0xFFFFFFFFu;
     for (uint32_t guard = 0; guard < 1u << 20; ++guard) {
       e = engines_.snapshot(engine);
@@ -420,7 +471,7 @@ class FakeIntelGen6Streamer {
         break;
       }
       if (stop) break;
-      if (!(client == 3 && (d >> 16) == 0x7A00)) pc_history[0] = pc_history[1] = 0;   // the preamble must come right before
+      if (!(client == 3 && (d >> 16) == 0x7A00)) pc_history[0] = pc_history[1] = pc_history[2] = 0;   // the preamble must come right before
       previous = d;
       head = (head + 4 * n) % size;
       set_head(engine, head);
@@ -445,6 +496,8 @@ class FakeIntelGen6Streamer {
   std::vector<Switch> switches_;
   std::vector<std::string> violations_;
   std::vector<uint32_t> state_commands_;
+  std::vector<uint32_t> blit_commands_;
+  uint32_t blits_ = 0;
   std::vector<uint32_t> ring_headers_[3];
 };
 

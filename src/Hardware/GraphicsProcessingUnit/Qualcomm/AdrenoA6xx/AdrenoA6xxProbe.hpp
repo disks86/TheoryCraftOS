@@ -35,6 +35,7 @@ namespace hardware::adreno_a6xx {
 inline constexpr StringView kGpuCompatible = "qcom,adreno";
 inline constexpr StringView kGmuWrapperCompatible = "qcom,adreno-gmu-wrapper";
 inline constexpr StringView kMmu500Compatible = "arm,mmu-500";
+inline constexpr StringView kKgslRgmuCompatible = "qcom,gpu-rgmu";   // KGSL's RGMU binding (AdrenoGmu.md 1.3)
 inline constexpr uint64_t kGpuRegionMinBytes = 0x40000;   // section 4.1: dword offsets 0x00000-0x0ffff
 
 enum class ProbeError : uint8_t {
@@ -49,12 +50,19 @@ enum class ProbeError : uint8_t {
 };
 const char* probe_error_name(ProbeError error);
 
+struct GpuDescription;
+// The power control the device core runs with: the node's, except an A612 on a Linux RGMU node, which Linux drives as a wrapper part.
+adreno_gmu::PowerControl driven_power(const GpuDescription& description);
+
 struct GpuDescription {
   uint32_t chip_id = 0;
   ChipInfo chip;
   adreno_gmu::GmuNodeKind gmu_kind = adreno_gmu::GmuNodeKind::None;
   adreno_gmu::PowerControl power = adreno_gmu::PowerControl::Gmu;   // a wrapper node makes any chip a wrapper chip (A619 "holi")
   bool holi = false;
+  // An RGMU node with KGSL's binding (`qcom,gpu-rgmu`, AdrenoGmu.md 1.3): the A612 then runs its RGMU firmware as KGSL does (15.2 "RGMU").
+  // Linux's binding (`qcom,adreno-rgmu[-612.0]`) keeps Linux's wrapper path (no firmware, no OOB).
+  bool kgsl_rgmu = false;
   const driver::PlatformDevice* gmu = nullptr;
   const driver::PlatformRange* registers = nullptr;   // kgsl_3d0_reg_memory
   const driver::PlatformRange* cx_mem = nullptr;      // optional

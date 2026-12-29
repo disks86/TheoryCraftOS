@@ -27,13 +27,30 @@ tables, the FECS/GPCCS resets, golden preparation; B8 except the ACR boot of FEC
 wiring on MemoryAndFifo (`NvTuringMemory`: MMU formats, mappings with kinds, compression, the GA102 PLC rule and Turing COMPTAGLINE,
 TLB invalidation, BAR1/BAR2 binding with the BAR flush; B6, C1-C3, C5), the VPR scrubber run on NVDEC0 through the Falcon unit
 (`NvTuringVpr`, B5 except WPR) and the fault buffer with the per-family engine ID tables and recovery choice (`NvTuringFault`, C4).
-Not done yet: the GSP-RM boot (B7), WPR (B5), the FECS/GPCCS ACR boot (B8), command submission (E),
-display (H2), video (I2-I4, I6), the FIFO and runlist interrupts (J2, J3), suspend through GSP-RM (K2), the quirks (L1) and every
+Wave 2 pass 2 added the GSP-RM path (`NvTuringGsp`, B7, and the GSP-RM half of K2) and wired it into the instance.
+Wave 2 pass 3 added command submission without GSP-RM (`NvTuringChannel`: the FIFO set-up and runlists of TU10x/TU11x and GA10x,
+doorbell tokens of every family, the subchannel rules, channel bring-up and teardown, GPFIFO submission with the GPPut ordering of 16,
+the kernel's fence on a slot, and the recovery sequence of 10.9; E1-E4 and most of E5), not yet used by the instance.
+Wave 2 pass 4 (the third implementation pass of wave 2) added the video builders (`NvTuringVideoDecode`: the common video methods of
+13.2 for NVDEC, NVENC and NVJPG, and the NVDEC H.264 picture structure, reference entries, slice table, session buffer sizes, method
+sequence and status read-back of 13.3 with the HEVC and VP9 buffer sizes; I2, I3), and made the video channel's SET_OBJECT carry
+ENGINE SW as 13.2 states (it wrote engine 0 before).
+Wave 2 pass 5 added the Ampere runlist interrupts (`NvTuringRunlistIrq`, J3) on `NvTuringIrq`, with a mailbox per runlist handed
+to an `INvTuringRunlistEvents` receiver in the deferred work.
+Wave 2 pass 6 added the channel table and recovery dispatch (`NvTuringRecovery`, the rest of E5 that belongs to the kernel): MMU
+faults found by their instance block and runlist interrupts routed to `nv_turing_recover` for the whole TSG, with the owner told
+which channels died and why (the hook its error notifier is written from) and which engines need initialising again.
+Not done yet: WPR (B5), the FECS/GPCCS ACR boot (B8), GSP-RM channels (E6),
+display (H2), video (I4, I6), the Turing FIFO interrupt (J2), the rest of K2, the quirks (L1) and every
 upper interface beyond the probe (M3-M5). An independent review after pass 6 checked the document against the code (more than 60
 register offsets, fields and constants of 1.1-1.3, 4.1-4.4, 5.1-5.6, 7.1, 11.1, 11.2, 11.9, 12, 13.1 and 14.1: no difference
 found), re-ran the threaded tests under TSan, and fixed one defect: every start of the instance (each resume) allocated a new
 message line, which the platform cannot take back, so suspend/resume cycles used up the interrupt vectors; the line of the first
 start is now kept (`NvTuringIrq::start(..., kept)`, tested in NvTuringIrqTest `kept_line` and NvTuringInstanceTest).
+A second independent review after wave 2 pass 6 checked 9.7 (fault buffer set-up, entry, recovery), 10.2-10.9, 14.1-14.3,
+5.1 and the TU102, GA100 and GH100 fault identifier tables of the Registers companion entry by entry, and fixed one defect: the
+TU102 table knew only BAR1_FN0-2 and BAR2_FN0, so a BAR1 or BAR2 fault of functions 3-63 (1-63 for BAR2) decoded as Unknown and
+was sent to channel recovery instead of a BAR rebind; it now has the companion's 64 functions of each (NvTuringFaultTest).
 
 ## Checklist
 
@@ -89,8 +106,14 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 - [x] B6 BAR1/BAR2 binding (9.6) through MemoryAndFifo (wave 2 pass 1: `nv_turing_bar_bind`/`unbind` in `NvTuringMemory`: the bind
       registers of TU102+, the bind wait, the BAR flush of quirk 16; NvTuringMemoryTest. Placing the BAR2 page tables in VRAM through
       PRAMIN is the caller's: the instance does it with B7/E1)
-- [ ] B7 GSP-RM path (7.4): build `NvGspDeviceConfig`, implement `INvGspDeviceEvents`, call boot / service_interrupt / drain /
-      suspend / resume (GspRm request R3)
+- [x] B7 GSP-RM path (7.4): build `NvGspDeviceConfig`, implement `INvGspDeviceEvents`, call boot / service_interrupt / drain /
+      suspend / resume (GspRm request R3) (wave 2 pass 2: `NvTuringGsp`: GspRm's request R2 done here through the VideoBios unit (the
+      VBIOS shadowed from the PRAMIN copy or the PROM window, the type 0xE0 images concatenated past the EFI image, the PC-AT length,
+      BIT 'p' +0); GspSystemInfo from the BARs and the configuration space; the device booted, the GSP stall vector of RM's interrupt
+      table registered with `NvTuringIrq` (fast routine `service_interrupt`, deferred `drain` on SWGEN0), events counted, unload,
+      suspend and resume over `INvGspPreservedMemory`, a Failed device kept until a function level reset; wired into
+      `NvTuringInstance` as step 8. NvTuringGspTest against GspRm's whole-GPU model on TU104, GA104 and GH100 with both versions,
+      NvTuringInstanceTest `gsp_refused`. The channels registered in `channels()` and their `free_dead()` come with E6)
 - [ ] B8 non-GSP GR bring-up of 7.3 (TU10x, TU11x, GA102-GA107): the register writes, floorsweeping (GPC/TPC/PPC masks), the
       unnamed registers listed in 19, and the ZBC tables (the LTC index and colour words of 5.6 and the GR colour, depth and stencil
       entries of 7.3; moved here from F1: they are GR and L2 register state, not channel state, and GSP-RM owns them on its path)
@@ -136,12 +159,35 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 
 ### E. Command submission (6, 10; checklist 8, 9)
 
-- [ ] E1 channel bring-up and teardown without GSP-RM (10.8) through MemoryAndFifo: instance block, RAMFC, USERD, GPFIFO, runlist
-- [ ] E2 doorbell enable and tokens (10.7, usermode class 0xc461/0xc561/0xc661/0xc761)
-- [ ] E3 submission path: GPFIFO entry, GPPut, barrier, doorbell (6, 10.4); push-buffer encoder for 10.5 (increasing, non-increasing,
-      immediate, one-increment headers, the subchannel rules)
-- [ ] E4 fences with host semaphores (10.10) and engine-side reports (10.11)
-- [ ] E5 recovery (10.9): channel and TSG kick, engine reset, error notifier
+- [x] E1 channel bring-up and teardown without GSP-RM (10.8) through MemoryAndFifo: instance block, RAMFC, USERD, GPFIFO, runlist
+      (wave 2 pass 3: `NvTuringFifo::init` runs MemoryAndFifo's GK104-TU10x FIFO init on Turing and every runlist block named by the
+      device information table on GA10x, and keeps each runlist's engines, reset IDs, PBDMAs, channel count, channel RAM and vectors;
+      `NvTuringRunlist` lays out TSGs with their channels into the idle half of a double buffer, reads it back through the BAR (10.6) and
+      submits it; `NvTuringChannel::create`/`destroy` do 10.8 in order with every failure undone: USERD clear of 10.3, RAMFC with the
+      caller's subdevice mask, the PDB with the unused subcontexts INVALID, bind, runlist, enable, doorbell; disable, TSG preempt,
+      runlist, unbind. NvTuringChannelTest on TU104 and GA104 word by word against 10.2 and 10.6)
+- [x] E2 doorbell enable and tokens (10.7, usermode class 0xc461/0xc561/0xc661/0xc761) (`nv_turing_doorbell_token` for every family,
+      GB10x refused: 10.7 gives no form; the enables of 16 at 0xb65000 and runlist +0x300 through MemoryAndFifo's inits, checked in the
+      test; the usermode class per chip is in A7)
+- [x] E3 submission path: GPFIFO entry, GPPut, barrier, doorbell (6, 10.4); push-buffer encoder for 10.5 (increasing, non-increasing,
+      immediate, one-increment headers, the subchannel rules) (the header encoder is MemoryAndFifo's push writer, used by every builder
+      of F; this unit adds `nv_turing_subchannel_route` (host, front end, GRCOPY, engine, software subchannels 5-7) and
+      `nv_turing_bind_subchannels` (10.8 step 6 as NVK does it); `NvTuringChannel::submit` with the GPPut / barrier / read-back / doorbell
+      order of 16, a full ring waiting 2 s, `reclaim` from GPGet)
+- [x] E4 fences with host semaphores (10.10) and engine-side reports (10.11) (the builders are F9's; `NvTuringChannel::emit_fence`,
+      `fence_value` and `wait_fence` keep the sequence, read the slot back with MemoryAndFifo's reader and its BOOT_0 presence check)
+- [x] E5 recovery (10.9): channel and TSG kick, engine reset, error notifier (wave 2 pass 3: `nv_turing_recover` runs MemoryAndFifo's
+      sequence for the channels of one runlist: block, preempt, disable, PBDMA wait, the reset through PMC of every engine of the
+      runlist holding one of their TSGs, the runlist without them, fault clear, unblock; the channels answer Killed (nouveau's ENODEV)
+      from then on. Wave 2 pass 6: `NvTuringRecovery` keeps the table of live channels (caller's slots, the channel lock), finds the
+      channel of a fault-buffer entry by instance block and aperture (9.7) in the MMU interrupt without a lock and marks it pending
+      (tagged slots with a generation, so a fault that raced with the channel's removal is dropped as stale), and in the deferred work
+      recovers every live channel of the faulting TSG (10.9 step 2), one `nv_turing_recover` per runlist; as the 14.3 receiver
+      (`INvTuringRunlistEvents`) a CTXSW timeout recovers its TSG, a fatal PBDMA error its channel's TSG, BAD_TSG or a reason without
+      its record the whole runlist. The owner gets `channel_killed` with the causes (MMU fault, CTXSW timeout, fatal PBDMA, runlist,
+      TSG sibling) and `runlist_recovered` with the engines reset. The error notifier itself is the user buffer of 17's
+      CHANNEL_ALLOC, whose layout the document does not give: it is written by the uAPI (M4) from `channel_killed`. NvTuringRecoveryTest,
+      also under TSan. Using it in the instance comes with the non-GSP wiring)
 - [ ] E6 channel allocation through GSP-RM (GspRm objects/FIFO): runlist and doorbell from the RM reply
 
 ### F. Push-buffer builders (11; Commands, Qmd, Descriptors, Formats companions; checklist 11)
@@ -208,8 +254,19 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 ### I. Video and other engines (13; VideoMethods, VideoStructures; checklist 13)
 
 - [x] I1 video classes and limits per chip (13.1, in A7)
-- [ ] I2 video channel and common methods (13.2): SET_OBJECT on subchannel 4, semaphores, completion
-- [ ] I3 NVDEC H.264 decode sequence and buffer-size formulas (13.3)
+- [x] I2 video channel and common methods (13.2): SET_OBJECT on subchannel 4, semaphores, completion (wave 2 pass 4:
+      `nv_turing_bind_subchannels` binds the chip's NVDEC class on subchannel 4 with ENGINE SW (0x1f, the Commands companion's host
+      SET_OBJECT value); `NvTuringVideoDecode` maps each class to its engine and the companion's class mask (NVDEC classes outside the
+      companion use the 0xc5b0 set, as NVK does), and builds SET_APPLICATION_ID with the engine's application values,
+      SET_WATCHDOG_TIMER, SEMAPHORE_A-D release or unconditional trap with one or four words, awaken and flush disable, and EXECUTE with
+      notify, awaken and predication (SET_PREDICATION_OFFSET_UPPER/LOWER on the classes that have them); NvTuringVideoDecodeTest)
+- [x] I3 NVDEC H.264 decode sequence and buffer-size formulas (13.3) (wave 2 pass 4: `nv_turing_h264_picture` fills
+      `nvdec_h264_pic_s` with every field of step 1 (the EOS marker, stream length, timeout, SPS/PPS/slice fields with their H.264
+      ranges and the signed bit fields, FrameHeightInMbs doubling, tile format and GOB height, plane offsets, history sizes, field
+      order counts, flat or given weight scales) and the DPB of step 2 (`nv_turing_h264_dpb_entry`); the slice offset table of step 3;
+      the session sizes of step 4; the step 5 sequence as one group with the completion release (`nv_turing_nvdec_h264_decode`);
+      `nvdec_status_s` read-back with truncation and bit-flip cases; the HEVC and VP9 buffer sizes of `nvdec_drv.h`. Built and checked
+      word by word against the companions; never run on an engine: video channels need GSP-RM, I6 and M3)
 - [ ] I4 NVENC and NVJPG structures (13.4); the driver sequence is a document gap (19)
 - [gap] I5 OFA methods and structures (13.5): not published (19)
 - [ ] I6 the `IVideoCodecDevice` upper interface for NVDEC
@@ -221,8 +278,16 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
       `nvmf_gf100_pfifo_intr` with `INvMemFifoPfifoEvents`; what is missing here is the wiring: the PMC FIFO bit 0x100 on Turing
       without GSP-RM, which the instance does not service yet since it arms only the vector tree, and the events' receiver, which
       needs the channels and recovery of E1/E5)
-- [ ] J3 Ampere runlist interrupts (14.3) (MemoryAndFifo has `nvmf_ga100_runlist_intr`; the wiring needs the runlist blocks of
-      E1 and each runlist's vector, `+0x160`, registered with `NvTuringIrq`)
+- [x] J3 Ampere runlist interrupts (14.3) (wave 2 pass 5: `NvTuringRunlistIrq` registers each runlist block's tree-0 vector, `+0x160`,
+      with `NvTuringIrq` (runlists sharing a vector share one registration; all or nothing); the fast routine runs MemoryAndFifo's
+      `nvmf_ga100_runlist_intr` (CTXSW timeout records, preempt complete, BAD_TSG with its code, both PBDMAs with the GA100+ fatal mask,
+      unknown bits disabled through +0x140, INTR_RETRIGGER) and leaves what it found in a per-runlist atomic mailbox; the deferred work
+      hands each batch to `INvTuringRunlistEvents` (TSGs to recover per engine, fatal channels per PBDMA, the BAD_TSG code, masked bits,
+      device gone); `doorbells_off()` is the +0x300 bit 31 teardown. `NvTuringRunlistInfo` now keeps the block's PBDMA_CONFIG. Tested in
+      NvTuringRunlistIrqTest on a GA104 board model: every row of the 14.3 table, a batch of two interrupts, a shared vector, all-ones
+      INTR_0, detach and re-attach, the doorbell teardown, every refusal with its undo. The receiver that calls
+      `nv_turing_recover` is `NvTuringRecovery` (E5, wave 2 pass 6); attaching both in the driver instance comes with the non-GSP
+      instance wiring)
 - [x] J4 fast routine, deferred work and polling fallback in the driver instance (pass 6: `NvTuringIrq`, wired in `NvTuringInstance`)
 
 ### K. Power, clocks, reset (15)
@@ -230,13 +295,17 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 - [x] K1 engine reset and FLR with the GFW wait after it (engine reset of 5.1 in `NvTuringBringUp`, pass 5; the PCI Express function
       level reset in `NvTuringPci` and its use with the second GFW wait in `NvTuringInstance` when WPR2 is left set, pass 6)
 - [ ] K2 suspend/resume through GspRm; non-GSP suspend (no reclocking: 19) (pass 6: the instance's suspend/resume of what it holds,
-      with the chip checked again on resume; the GspRm suspend of 15 needs B7)
+      with the chip checked again on resume; wave 2 pass 2: GSP-RM's 15.2/15.3 through `NvTuringGsp::suspend`/`resume`, called by the
+      instance, with a cold boot when the resume fails; tested in NvTuringGspTest on GA104 r570, TU104 r535, GH100. Remaining: the
+      preserved-object list once this unit owns VRAM objects on the GSP path (E1, M4), and the non-GSP suspend, which needs B8's
+      FECS/GPCCS boot and E1)
 
 ### L. Quirks (16)
 
 - [ ] L1 the quirks of 16 applied where their parts live (compression without GSP-RM, PLC, Turing GSP falcon, GA100 no display, ...)
       (wave 2 pass 1: compression without GSP-RM, the GA102 PLC rule, Turing COMPTAGLINE, the BAR flush type 0x7, PERF/IFB engine
-      IDs are applied in `NvTuringMemory` and `NvTuringFault`; the quirks of the GSP boot and channels come with B7 and E)
+      IDs are applied in `NvTuringMemory` and `NvTuringFault`; wave 2 pass 3: the doorbell enable, the GPPut write ordering and the
+      unused subcontext slots in `NvTuringChannel`, tested. Remaining: the quirks the GSP-RM boot and the instance wiring apply)
 
 ### M. Upper interface and registration (17; checklist 14)
 
@@ -271,17 +340,19 @@ test, `[ ]` = not done yet, `[gap]` = cannot be done, with the cause under "Open
 | 5.2, 14.1 | `NvTuringInterrupt.hpp/.cpp` | NvTuringInterruptTest | J1 complete |
 | 14.1 delivery (J4) | `NvTuringIrq.hpp/.cpp` (vector slots, fast routine, deferred work, polling) | NvTuringIrqTest (threads), NvTuringIrqPumpTest (no thread) | complete against the board's vector tree model |
 | 4.1, 15 (FLR), MSI | `NvTuringPci.hpp/.cpp` | NvTuringPciTest | complete against `tests/FakeNvTuringPci.hpp` |
-| Checklist 1-3, 5; 1.2, 7.1, 15 | `NvTuringInstance.hpp/.cpp` (driver instance, probe) | NvTuringInstanceTest (threads, through the registry) | complete as a probe against `tests/FakeNvTuringBoard.hpp`; GSP-RM boot and everything after it not started |
+| Checklist 1-3, 5; 1.2, 7.1, 7.4, 15 | `NvTuringInstance.hpp/.cpp` (driver instance, probe, step 8 GSP-RM) | NvTuringInstanceTest (threads, through the registry) | complete as a probe against `tests/FakeNvTuringBoard.hpp`; the GSP-RM boot runs when the services carry a firmware source (the board model has no GSP side: its refusals are tested there, the boot itself in NvTuringGspTest) |
 | Registration | `NvTuringRegistration.hpp/.cpp` | NvTuringInstanceTest | complete |
 | 7.3 GR register bring-up, ZBC | `NvTuringGr.hpp/.cpp` | NvTuringGrTest | B8 without the FECS/GPCCS ACR boot and golden context generation |
 | 9.1-9.6, 16 (compression, PLC, BAR flush) | `NvTuringMemory.hpp/.cpp` (on MemoryAndFifo) | NvTuringMemoryTest | B6, C1-C3, C5 complete |
 | 9.7 | `NvTuringFault.hpp/.cpp` (on MemoryAndFifo's fault buffer) | NvTuringFaultTest | C4 complete; Blackwell IDs unknown (gap) |
 | 7.2 step 2, 16 (VPR) | `NvTuringVpr.hpp/.cpp` (on Falcon's VPR scrub) | NvTuringVprTest (with `tests/FakeNvFalcon.hpp`) | scrubber complete; WPR with B7 |
-| 6, 7.4 | GspRm; wiring not started | | B7 |
-| 10 | MemoryAndFifo, GspRm; wiring not started | | E1-E6 |
+| 6, 7.4, GspRm R2/R3 | `NvTuringGsp.hpp/.cpp` (on GspRm's NvGspDevice and VideoBios' shadow, ROM and BIT parsers) | NvTuringGspTest (with GspRm's `tests/FakeNvGspFirmware.hpp` and VideoBios' `tests/FakeNvVbiosImage.hpp`) | B7 complete; channels in `channels()` with E6 |
+| 9.7 (fault to channel), 10.9, 14.3 (receiver) | `NvTuringRecovery.hpp/.cpp` (channel table, fault sink, runlist receiver, recovery dispatch) | NvTuringRecoveryTest (threads; also built with TSan) | E5 complete; not yet used by the instance |
+| 13.2, 13.3, VideoMethods, VideoStructures | `NvTuringVideoDecode.hpp/.cpp` | NvTuringVideoDecodeTest | I2, I3 complete; not yet used (video channels need GSP-RM: E6, I6) |
+| 10.1-10.10, 16 (doorbell enable, GPPut order, subcontexts) | `NvTuringChannel.hpp/.cpp` (on MemoryAndFifo), `tests/FakeNvTuringFifo.hpp` (TU104 and GA104 FIFO registers and channel memory) | NvTuringChannelTest | E1-E4 complete, E5 with `NvTuringRecovery`; E6 (GSP-RM channels) not started; not wired into the instance |
 | 12 | DisplayEvo and GspRm; wiring not started | | H2 |
-| 13 | not started (classes done) | | I2-I6 |
-| 14.2, 14.3, 15 (suspend), 16 | not started | | J2, J3, K2, L |
+| 13.4, 13.5, video upper interface | not started (classes done) | | I4-I6 |
+| 14.2, 15 (non-GSP suspend), 16 (remaining quirks) | not started | | J2, K2, L1 |
 | 17, upper interfaces beyond the probe | not started | | M3-M5 |
 | Test helpers | `tests/FakeNvTuringCheck.hpp` (CHECK, report), `tests/RegisterModel.hpp` | all | complete |
 | Device models (pass 6) | `tests/FakeNvTuringPci.hpp` (the PCI function: BAR sizing, capabilities, MSI, FLR, Resizable BAR; assumptions at its top), `tests/FakeNvTuringBoard.hpp` (BAR0 boot, VRAM, fuse, device information and vector tree registers, the services a `DriverHost` lends) | NvTuringPciTest, NvTuringIrqTest, NvTuringInstanceTest | complete for the probe; written from the document and the PCI specifications by the same agent as the driver (not independently) |
@@ -307,11 +378,13 @@ compiled but not reached.
 
 | Gap | Cause |
 |---|---|
-| Checklist items marked `[ ]` | Not done yet (after wave 2 pass 1): B5 (WPR), B7, B8 (FECS/GPCCS ACR boot, golden context), E1-E6, H2, I2-I4, I6, J2, J3, K2, L1 (the GSP and channel quirks), M3-M5. |
+| Recovery decisions (wave 2 pass 6) | Not in 9.7/10.9: a fault matches a channel only when both the instance block address and its aperture agree (this unit's channels have VRAM instance blocks); the low 12 bits of the entry's address word are ignored. A fault of a channel that is killed already, or of an instance block no channel of the table has, recovers nothing (counted as unmatched). More than 64 channels of one runlist to recover are handed to `nv_turing_recover` in batches of 64 (its limit). A recovery that fails (a runlist update that never finishes, an engine without a reset) still kills its channels, as `nv_turing_recover` does, and the first failure is returned. The slot generation is 7 bits: a fault that waits for the work across 128 reuses of the same slot by channels at the same address could recover the wrong channel (not reachable while the work runs at least once per 128 channel creations). |
+| Checklist items marked `[ ]` | Not done yet (after wave 2 pass 6): B5 (WPR), B8 (FECS/GPCCS ACR boot, golden context), E6, H2, I4, I6, J2, K2 (non-GSP suspend, preserved objects), L1 (the GSP and channel quirks), M3-M5; and the non-GSP wiring of NvTuringFifo, NvTuringChannel, NvTuringRunlistIrq, NvTuringRecovery and NvTuringFault into the instance. |
+| GSP-RM decisions (wave 2 pass 2) | GspSystemInfo: the PCI domain is 0, because the bus interface's `PciAddress` carries no segment (every function it reaches is on segment 0); maxUserVa is 2^47, the kernel's lower-half user top; bIsPrimary is set for a VGA-compatible controller (class 0x0300) the firmware left decoding I/O space, which is where the legacy VGA ranges go (7.6 names "the boot VGA device" without a test). The ACPI results (`_DOD`, JT and NVOP `_DSM`, MXDM/MXDS) are left at NV_ERR_NOT_SUPPORTED: the driver services have no ACPI method interface, so RM is told the methods are absent rather than given invented answers. The VBIOS for FWSEC is taken from the PRAMIN copy or the PROM window of BAR0 (the PCI ROM BAR and ACPI `_ROM` sources need platform interfaces the services do not offer). The instance boots GSP-RM only when the services carry a firmware source; a failed boot leaves the probe running with the reason in its status, and a Failed device is reset (FLR) before its memory is given back. On the GSP path the unit has no VRAM objects of its own yet, so its preserved list for 15.2 is empty. |
 | GR decisions (wave 2 pass 1) | The SM list is TPC-major, as 7.3 writes it (nouveau's gv100 code orders SMs differently; settle on hardware). The ZCULL tile count is the chip's fixed maxima (max GPCs x max TPCs per GPC, 7.3) with the 4-bit bank numbers masked so they wrap (nouveau's tu102 uses the present GPC x TPC counts; consulted read-only). The per-TPC 0x644/0x64c values of Pascal are kept on Turing (7.3 names no change). The second Turing FECS reset write of 0x409614 sets bits 10:8 by read-modify-write. The GA102 rule for PLC is applied to GA10x and AD10x. DEBUG_CYA bit 30 is written 0 (nouveau's default, 9.6). The golden context itself (FECS method 0x9 and the context save) needs FECS running, which needs the ACR boot. |
 | Memory decisions (wave 2 pass 1) | BAR binding is allowed on booter chips (Turing to Ada) and refused on GSP-only chips (RM binds the BARs there). On GA100 and later a compressed mapping is made one page per MemoryAndFifo request so that its encoder writes COMPTAGLINE 0 (R3). Fault IDs between GRAPHICS and BAR1 (per-subcontext graphics IDs) are not in the companion and decode as Unknown, recovering the channel by instance block like every other fault. Blackwell has no published engine ID table: every ID is Unknown there (GSP-RM owns faults on those chips anyway). |
 | VPR decisions (wave 2 pass 1) | A locked VPR without a scrubber image (TU117) is reported (`image_missing`) and left locked, as nouveau does; the falcon is set up from NVDEC0's device information entry (PTOP base and reset bit on Turing; the fixed GA102 base after). The scrubber loads from a copy of the image (256-byte rounded, below 4 GiB for the GA102 DMA load) freed after the run. |
-| Instance decisions (pass 6) | The unit matches every NVIDIA function of class 0x03 at priority 0 and identifies by BOOT_42 (1.2); an older chip is refused with decoding put back, so a unit of an older family (matching its own ID ranges at a higher priority, as NV50Tesla does) or the next candidate gets it. BAR2 is required (4.1 names it on every chip). Engines: on MemoryAndFifo's `gsp_only` chips (Hopper, Blackwell) the device information table is not read (MemoryAndFifo leaves it to GSP-RM, checklist step 5), so the list is empty until B7. The temperature is reported unknown (-1): 15 gives thermal control to GSP-RM and names no host-readable sensor. The status text of a started instance is "identified". |
+| Instance decisions (pass 6) | The unit matches every NVIDIA function of class 0x03 at priority 0 and identifies by BOOT_42 (1.2); an older chip is refused with decoding put back, so a unit of an older family (matching its own ID ranges at a higher priority, as NV50Tesla does) or the next candidate gets it. BAR2 is required (4.1 names it on every chip). Engines: on MemoryAndFifo's `gsp_only` chips (Hopper, Blackwell) the device information table is not read (MemoryAndFifo leaves it to GSP-RM, checklist step 5), so the list is empty (GSP-RM's own engine list is read with the channels, E6). The temperature is reported unknown (-1): 15 gives thermal control to GSP-RM and names no host-readable sensor. The status text of a started instance is "identified". |
 | PCI facts from the bus specifications | Not in the document, from the PCI and PCI Express specifications: the BAR sizing rule (decoding off while all-ones is written), the capability IDs (MSI 0x05, PCI Express 0x10, Resizable BAR 0x0015), Device Capabilities bit 28 and Device Control bit 15 for the FLR, Device Status bit 5, the 100 ms after an FLR. Decisions: outstanding transactions get 100 ms, then the reset runs anyway; the function must read the NVIDIA vendor ID again within 1 s (every 10 ms), else ResetTimeout; the type 0 header is saved before and written back after (BARs first, the command register last). The FLR runs only when WPR2 is left set on a booter chip (Turing to Ada, GspRm.md 7.2 step 1): never on a GPU the firmware is showing a screen on otherwise. |
 | Resizable BAR not changed | 4.1: "nothing in the drivers fixes" the sizes. The unit reads both entries, checks them against the BAR sizes (a disagreement refuses the device as BadResizableBar) and reports the sizes offered; resizing would need the bridge windows reassigned, which the PCI layer of this OS does not do. Sizes above 128 TiB (the PCIe 6 extension bits) are not read. |
 | DMA mask | 4.1 gives 47 bits (Turing to Ada) and 52 bits (Hopper and later); the instance reports it (`dma_bits()`), but `DriverServices` has no way to ask for a DMA limit: `allocate_device` gives memory anywhere a device may reach. No machine this OS runs on has RAM above 2^47, so nothing is lost today. |
@@ -347,6 +420,8 @@ compiled but not reached.
 | Shader and constant buffer decisions | 11.3/11.4 are silent on: a constant buffer's size (a multiple of 16 bytes, at most 64 KiB) and alignment (64 bytes, the unit of the Hopper bindless handle and the QMD's `_SHIFTED6`); binding slots 0 to 15 (the slots 11.2 step 9 unbinds); constant data is sent as LOAD_CONSTANT_BUFFER_OFFSET followed by non-incrementing LOAD_CONSTANT_BUFFER(0) words, the offset advancing 4 bytes per word; the pixel header accepts as one-bit system inputs only those without an interpolation mode field. SPH fields whose meaning no source gives (SASS_VERSION, the _EXT input maps, the VMAP) are passed through as the shader compiler sets them. |
 | 3D init decisions | The MME shadow scratch slots of 11.2 steps 4 and 11 are NVK's own choice; this driver uses 3 (conservative raster shadow, ~0), 4 (tessellation shadow, 0) and 5/6 (constant buffer 0 address), with 0 to 2 owned by the SET_PRIV_REG macro. SET_VERTEX_STREAM_A_FORMAT(b) is written as 0 (disabled, stride 0). Constant buffer 0 is zero filled in 1 KiB loads. |
 | loongarch64 compiler notes | The cross toolchain prints "triple-implied ABI conflicts with provided target-abi 'lp64s'" twice per source; this is the toolchain's note, not from this unit's code. |
+| Video decisions (wave 2 pass 4) | Not in 13.2/13.3: which subset of the NVDEC, NVENC and NVJPG application IDs an earlier class's firmware accepts (the companion lists the newest header's values; the builder accepts those and the firmware reports one it does not run); the alignment of a four-word video semaphore (16 bytes here, as the 11.12 report records; one word: 4 bytes); the predicate's alignment (4 bytes, a 32-bit value). The 64-bit payload form (PAYLOAD_SIZE with SET_SEMAPHORE_PAYLOAD_LOWER/UPPER), the conditional traps and the monitored fences are named by the headers but not described, so they are refused rather than guessed. NVENC classes 0xc4b7 and 0xcfb7 and NVJPG classes 0xb8d1, 0xcdd1, 0xcfd1 are not in the companion and are refused by the video builders (no source places their methods). In `nvdec_h264_pic_s`, luma/chroma top and frame offsets, `frame_surfaces` and `output_memory_layout` are not set by 13.3 (zero, or the caller's value for the last two); MVC fields (`num_inter_view_refs_lX`, `inter_view_refidx_lX`), the encryption and display parameters stay zero. Picture sizes are bounded by H.264 level 6.2 (1055 macroblocks a side), the other codecs' sizes by 65536 pixels. |
+| Channel decisions (wave 2 pass 3) | Not in 10: each channel's runlist entries are laid out TSG by TSG in the order their first channel was added; the fence's host methods go on subchannel 0; the fence slot is written 0 when the channel is created; a teardown runs every step even when one timed out and reports the first failure; a channel killed by recovery is only unbound by its teardown. The engines of a runlist are kept up to `kNvTuringMaxRunlistEngines` (8); a device information table with more refuses the FIFO set-up. The GR and CE non-stall vectors for GA10x's INTR_NOTIFY are the caller's (`NvTuringInterrupt` reads GR's at 0x400160, MemoryAndFifo CE's at 0x104424). Engine re-initialisation after a recovery reset (GR's 7.3) is the caller's. |
 | Not measured | No performance measurement: nothing runs on hardware. |
 
 ## Integration requests
@@ -377,10 +452,26 @@ compiled but not reached.
 - Why: the encoder writes `comptag_first + (offset >> 16)` into every compressed PTE.
 - Without it: `nv_turing_map` maps each compressed page with its own request at offset 0 on GA100 and later (one call per 64 KiB).
 
+### R4: the runlist read-back of 10.6 in NvMemFifoRunlist::commit (MemoryAndFifo)
+- File: src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoRunlist.cpp
+- Change: between `nvmf_runlist_write` and `nvmf_runlist_submit`, issue the write barrier and read the last written entry back through
+  the buffer's view (TuringAndLater.md 10.6: "a runlist in VRAM must be flushed to memory (write then read back through the BAR)").
+- Why: without it the scheduler may fetch entries still in the CPU's write-combining buffers.
+- Without it: `NvTuringRunlist` keeps its own double buffer and does the write, the read-back and the submit itself.
+
+### R5: the subdevice mask of RAMFC 0x094 (MemoryAndFifo)
+- File: src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoChannel.hpp/.cpp (`NvMemFifoRamfc`, `nvmf_ramfc`)
+- Change: a `subdevice_mask` field (default 0xfff) written as `0x30000000 | mask` (TuringAndLater.md 10.2: the kernel's channels 0xfff,
+  user channels bit 0).
+- Why: `nvmf_ramfc` always writes 0x30000fff.
+- Without it: `NvTuringChannel::create` writes the word again after `nvmf_ramfc`, before the channel is bound.
+
 Nothing outside the unit folder, its tests and this file was changed. Since pass 6 the manifest has a `register` line
 (`hardware::nv_turing::register_nv_turing`); listing the unit in `Units.list` (after MemoryAndFifo and GspRm, which it needs) is the
 integrator's usual step. GspRm's request R3 (this unit builds
-`NvGspDeviceConfig` and implements `INvGspDeviceEvents`) is accepted and is checklist item B7; it needs nothing outside this unit.
+`NvGspDeviceConfig` and implements `INvGspDeviceEvents`) is done as checklist item B7, and GspRm's request R2 (the FWSEC section, the
+PC-AT length and BIT 'p') is met inside this unit through the VideoBios unit's existing ROM, BIT and shadow code (manifest `needs:`
+VideoBios), so neither needs a change elsewhere.
 
 ## How to check
 
@@ -422,7 +513,12 @@ reset's write order, timing and every failure, MSI), NvTuringGrTest (tile map, t
 worked by hand, the Turing and GA102 register sequences in write order, idle wait and timeout, context-switch resets, golden preparation),
 NvTuringMemoryTest (MMU formats, page kinds and the PLC rule, mappings translated back through MemoryAndFifo, COMPTAGLINE, TLB
 invalidation, BAR binding and its refusals) and NvTuringFaultTest (the three engine ID tables, recovery choice, buffer set-up order,
-the drain with VALID clearing, wrap-around, overflow, a dead GPU and every refusal).
+the drain with VALID clearing, wrap-around, overflow, a dead GPU and every refusal) and NvTuringChannelTest (doorbell tokens of every
+family cross-checked with MemoryAndFifo, the subchannel routes, the SET_OBJECTs decoded, the TU104 and GA104 FIFO set-up with the
+doorbell enables, RAMFC and USERD of a new channel word by word, runlist entries and their submit, the bring-up and submission order
+across BAR0 and USERD through one event log, a full ring, reclaim and wrap, the fence words and its reads, teardown, TSGs of several
+channels, every configuration refusal leaving BAR0 untouched, a runlist update and a preempt that never finish, GA104's channel RAM and
+runlist block, recovery with the engine reset, a killed channel, and recovery with a stuck preempt and an engine without a reset ID).
 
 Threaded tests (`tests/HostThreads.cpp`, `-pthread`): NvTuringIrqTest (message delivery and each fallback to polling, the message line kept across starts, the 14.1 write
 order of a walk, the deferred work, unknown vectors disabled, add/remove rules, a dead GPU, and two threads raising the line while one
@@ -430,40 +526,35 @@ polls and the main thread registers and removes a vector) and NvTuringInstanceTe
 chip of every family with its name, probe, VRAM, DMA bits, BARs, engines and boot register; chips that are not this unit's left as they
 were; every refusal of `start()` with decoding put back; WPR2 with the FLR and the second GFW wait, and each way that fails; suspend,
 resume (five cycles on one message line) and a resume that finds another chip; the interrupt path of a started instance; memory running out in the factory).
+NvTuringRecoveryTest (threaded): the channel table and its refusals, an MMU fault recovering the whole TSG of its channel with the
+causes and the engine reset reported, faults that are not channel faults, of an unknown context or of the wrong aperture, faults that
+raced with the removal of their channel (another address, and the same address reused), every runlist batch (CTXSW timeout, fatal
+PBDMA, BAD_TSG, a reason without its record, reasons needing no recovery, another runlist), a recovery whose runlist update never
+finishes, and three threads raising faults while the main thread changes the table; also built with `-fsanitize=thread` by hand into
+`build/hosttmp/NvTuring/tsan/` (wave 2 pass 6): no reports.
 NvTuringVprTest (threaded helpers for the Falcon model) runs the scrubber on Turing and GA102 against `tests/FakeNvFalcon.hpp`: what was
 loaded, the MAILBOX0 and lock checks, a missing image, every truncated image, memory running out, a dead GPU and a blocked register.
 NvTuringIrqPumpTest is NvTuringIrqTest built with `tests/KernelStubs.cpp` (no thread: the work runs from `poll()`). Both threaded
 tests were also built with `-fsanitize=thread` instead of `address,undefined` (pass 6 and again in the review after it, by hand
 into `build/hosttmp/NvTuring/tsan/`): no reports.
 
-Last run (wave 2 pass 1; the 40 loongarch64 warnings are the cross toolchain's ABI notes, two per source: Open gaps):
+NvTuringGspTest (KernelStubs: the deferred work runs from `poll()`): the FWSEC inputs from VBIOS images built with VideoBios'
+`VbiosBuilder` (two FWSEC images past an EFI image, every refusal, every 0x80-byte truncation, bit flips over the headers, BIT and
+token, memory running out), the shadow from the PROM window, GspSystemInfo, and NvTuringGsp against GspRm's whole-GPU model: cold boot
+and unload on TU104 (VBIOS in BAR0 and given), GA104 and GH100 with both versions, the vector enabled in its leaf, SWGEN0 through the
+vector tree drained by the work with the RC, MMU-fault and Xid events counted, a missing file, no VBIOS and no FWSEC, a Failed device
+kept until discarded, a refused vector (GSP-RM unloaded again), wrong-state calls, memory running out at each of this unit's
+allocations, and suspend/resume on GA104 r570, TU104 r535 and GH100.
+
+Last run (wave 2 pass 6; the 50 loongarch64 warnings are the cross toolchain's ABI notes, two per source: Open gaps):
 
 ```
-compile x86_64: ok (20 sources, 0 warnings)
-compile aarch64: ok (20 sources, 0 warnings)
-compile riscv64: ok (20 sources, 0 warnings)
-compile loongarch64: ok (20 sources, 40 warnings)
-test NvTuringChipTest: passed
-test NvTuringImageTest: passed
-test NvTuringMmeTest: passed
-test NvTuringTablesTest: passed
-test NvTuringComputeTest: passed
-test NvTuringTextureTest: passed
-test NvTuringCommandsTest: passed
-test NvTuringMacrosTest: passed
-test NvTuringShaderTest: passed
-test NvTuring3dInitTest: passed
-test NvTuringBringUpTest: passed
-test NvTuringFirmwareTest: passed
-test NvTuringInterruptTest: passed
-test NvTuringPciTest: passed
-test NvTuringIrqTest: passed
-test NvTuringIrqPumpTest: passed
-test NvTuringInstanceTest: passed
-test NvTuringGrTest: passed
-test NvTuringMemoryTest: passed
-test NvTuringVprTest: passed
-test NvTuringFaultTest: passed
+compile x86_64: ok (25 sources, 0 warnings)
+compile aarch64: ok (25 sources, 0 warnings)
+compile riscv64: ok (25 sources, 0 warnings)
+compile loongarch64: ok (25 sources, 50 warnings)
+test NvTuringChipTest ... NvTuringRunlistIrqTest: passed (25 tests)
+test NvTuringRecoveryTest: passed
 driver-unit-check: NvTuring passed
 ```
 

@@ -47,6 +47,10 @@ uint32_t cache_value(const Gen7Variant& variant, Gen7Usage usage, bool ppgtt) {
   return ppgtt ? kHswEdramPpgtt[i] : kHswEdram[i];
 }
 
+intel_mem::CacheLevel scanout_cache_level(const Gen7Variant& variant) {
+  return variant.hsw() && variant.edram ? intel_mem::CacheLevel::DisplayWriteThrough : intel_mem::CacheLevel::Uncached;
+}
+
 MemStatus encode_pte(const Gen7Variant& variant, uint64_t address, Gen7Usage usage, bool read_only, bool ppgtt, uint32_t* entry) {
   if ((address & kPageMask) != 0 || (address >> pte_address_bits(variant)) != 0) [[unlikely]] return MemStatus::BadArgument;
   if (static_cast<uint32_t>(usage) >= kUsages || (read_only && !variant.byt())) [[unlikely]] return MemStatus::BadArgument;

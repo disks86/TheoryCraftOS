@@ -37,7 +37,7 @@
 namespace hardware::mali_csf {
 
 inline constexpr uint32_t kHierarchyLevels = 13;
-inline constexpr uint32_t kChunkHeaderBytes = 64;   // 10.10
+inline constexpr uint32_t kTilerChunkHeaderBytes = 64;   // 10.10
 inline constexpr uint32_t kMaxFramebufferDimension = 65536;   // FB Width / FB Height: 16 bits, minus 1
 
 // Bytes of the bin-pointer array for `mask` on a `width` x `height` frame (8 per bin before v12, 16 from v12; 0 for an empty mask).

@@ -130,6 +130,15 @@ void test_bring_up(const Card& card) {
       CHECK(board.dma.traps[0] >= 1);
       CHECK(board.dma.traps[1] >= 1);
       CHECK(engines->interrupt_entries() >= cp_rings + 2 + 1);
+      // 15.1 / 15.2: the radeon flags, gated in the RLC's step with no time-out; HDP light sleep on, its clock gating not disabled.
+      CHECK_EQ(r.gating.clock, gating_features(card.chip, GatingDriver::Radeon).clock);
+      CHECK_EQ(r.gating.power, gating_features(card.chip, GatingDriver::Radeon).power);
+      CHECK(engines->gating().report().clock_gating_on);
+      CHECK_EQ(engines->gating().report().gui_idle_timeouts, 0);
+      CHECK_EQ(engines->gating().report().serdes_timeouts, 0);
+      CHECK_EQ(board.gpu.bar.peek(0x2F50) & 1, 1);
+      CHECK_EQ(board.gpu.bar.peek(0x2C00) & (1u << 23), 0);
+      CHECK_EQ(board.gpu.bar.peek(0xC1E4) & 1, 1);   // CP light sleep
     }
     // The line: an MSI to APIC 0 with the vector the platform handed out, attached.
     CHECK(device.interrupt_attached());
@@ -158,6 +167,10 @@ void test_bring_up(const Card& card) {
     CHECK(board.cp_halted());
     CHECK(!board.vm_enabled());
     CHECK_EQ(board.gpu.bar.peek(0xC300), 0);   // RLC_CNTL: stopped
+    // Gating torn down after the RLC stop.
+    CHECK_EQ(board.gpu.bar.peek(0x2F50) & 1, 0);
+    CHECK_EQ(board.gpu.bar.peek(0x2C00) & (1u << 23), 1u << 23);
+    CHECK_EQ(board.gpu.bar.peek(0xC1E4) & 1, 0);
     check_released(board, __LINE__);
   }
   check_released(board, __LINE__);
@@ -261,14 +274,55 @@ void test_refusals() {
     check_released(board, __LINE__);
   }
   {
+    // No source gives a video BIOS: refused (amdgpu: "Unable to locate a BIOS ROM"), posted or not.
     FakeAmdSiBoard board(Chip::Hainan, 0x6660);
     prepare(board);
-    board.gpu.bar.poke(0x5428, 0);   // CONFIG_MEMSIZE 0 and no CRTC: ASIC_Init never ran (7.1 step 2)
+    board.gpu.rom.clear();
     AmdSiDevice device(board.context);
     device.set_options(options_for(board));
     CHECK(!device.start());
-    CHECK_STATUS(device, "not posted (ASIC_Init needs AtomBios)");
-    CHECK_EQ(board.gpu.bar.write_count(), 0);
+    CHECK_STATUS(device, "no video BIOS image");
+    CHECK(device.vbios() == nullptr);
+    check_released(board, __LINE__);
+  }
+  {
+    // The image has no FirmwareInfo: no reference clock, refused.
+    FakeAmdSiBoard board(Chip::Hainan, 0x6660);
+    prepare(board);
+    amdsitest::VbiosSpec spec;
+    spec.firmware_info = false;
+    board.gpu.rom = amdsitest::build_vbios(spec);
+    AmdSiDevice device(board.context);
+    device.set_options(options_for(board));
+    CHECK(!device.start());
+    CHECK_STATUS(device, "video BIOS has no usable FirmwareInfo");
+    check_released(board, __LINE__);
+  }
+  {
+    // A card that is not posted and whose ASIC_Init fails (the table is missing): refused with the run's error.
+    FakeAmdSiBoard board(Chip::Hainan, 0x6660);
+    prepare(board);
+    board.gpu.bar.poke(0x5428, 0);
+    amdsitest::VbiosSpec spec;
+    spec.asic_init = false;
+    board.gpu.rom = amdsitest::build_vbios(spec);
+    AmdSiDevice device(board.context);
+    device.set_options(options_for(board));
+    CHECK(!device.start());
+    CHECK_STATUS(device, "ASIC_Init failed: table not present");
+    check_released(board, __LINE__);
+  }
+  {
+    // ASIC_Init runs but leaves CONFIG_MEMSIZE at 0: still not posted.
+    FakeAmdSiBoard board(Chip::Hainan, 0x6660);
+    prepare(board);
+    board.gpu.bar.poke(0x5428, 0);
+    amdsitest::VbiosSpec spec;   // memsize_mib 0: the table does not set it
+    board.gpu.rom = amdsitest::build_vbios(spec);
+    AmdSiDevice device(board.context);
+    device.set_options(options_for(board));
+    CHECK(!device.start());
+    CHECK_STATUS(device, "not posted after ASIC_Init");
     check_released(board, __LINE__);
   }
   {
@@ -285,6 +339,74 @@ void test_refusals() {
 }
 
 // Every allocation of the start failing in turn: the start fails, and everything is undone; then it starts.
+// 7.1 steps 1-2 on a card the system firmware did not post: the video BIOS from the ROM port (discrete) or the carve-out (APU), ASIC_Init
+// with the boot clocks of FirmwareInfo, the facts read again, then section 7.
+void test_post_at_start(const Card& card) {
+  FakeAmdSiBoard board(card.chip, card.device);
+  prepare(board);
+  board.gpu.bar.poke(0x5428, 0);   // CONFIG_MEMSIZE 0 and no CRTC: ASIC_Init never ran (7.1 step 2)
+  {
+    AmdSiDevice device(board.context);
+    device.set_options(options_for(board));
+    const bool started = device.start();
+    CHECK(started);
+    if (!started) printf("  %s: %s\n", card.name, device.status());
+    CHECK_STATUS(device, "running");
+    CHECK(device.facts().post == PostAction::Post);
+    CHECK(device.facts().posted_by_driver);
+    CHECK_EQ(board.gpu.bar.peek(0x5428), board.vram_bytes >> 20);
+    CHECK_EQ(device.facts().vram_bytes, board.vram_bytes);
+    CHECK_EQ(board.gpu.bar.peek(amdsitest::kVbiosSclkEcho * 4), 80000);    // PS[0]: the boot engine clock
+    CHECK_EQ(board.gpu.bar.peek(amdsitest::kVbiosMclkEcho * 4), 120000);   // PS[1]: the boot memory clock
+    AmdSiVbios* vbios = device.vbios();
+    CHECK(vbios != nullptr);
+    if (vbios) {
+      CHECK(vbios->facts().source == (board.info.apu ? amd_atom::AtomSource::VramBar : amd_atom::AtomSource::RomPort));
+      CHECK_EQ(vbios->facts().reference_10khz, 2700);
+      CHECK_EQ(vbios->facts().reference_khz(), 27000);
+      CHECK_EQ(vbios->facts().firmware_revision, 0x0F0012AB);
+      CHECK(vbios->interpreter() != nullptr);
+    }
+    device.stop();
+    CHECK(device.vbios() == nullptr);
+  }
+  check_released(board, __LINE__);
+  // A posted card: the video BIOS is read all the same (the VRAM copy is tried first and refused: garbage there), no ASIC_Init.
+  FakeAmdSiBoard posted(card.chip, card.device);
+  prepare(posted);
+  {
+    AmdSiDevice device(posted.context);
+    device.set_options(options_for(posted));
+    CHECK(device.start());
+    CHECK(device.facts().post == PostAction::None);
+    CHECK(!device.facts().posted_by_driver);
+    CHECK_EQ(posted.gpu.bar.peek(amdsitest::kVbiosSclkEcho * 4), 0);
+    CHECK(device.vbios() != nullptr);
+    if (device.vbios() && !posted.info.apu) CHECK(device.vbios()->fetch_result().rejected >= 1);
+  }
+  check_released(posted, __LINE__);
+}
+
+// 15.6 step 4: a discrete GFX7 card whose SMC a previous driver left running is reset before init (the configuration reset: PowerPlay is not
+// active this early, so BACO is not "supported"), then posted.
+void test_reset_before_init() {
+  FakeAmdSiBoard board(Chip::Bonaire, 0x6650);
+  prepare(board);
+  board.gpu.smc_poke(0x80000370, 0x20100);   // SMC_PC_C at the firmware entry, SMC clock on
+  {
+    AmdSiDevice device(board.context);
+    device.set_options(options_for(board));
+    const bool started = device.start();
+    CHECK(started);
+    if (!started) printf("  reset before init: %s\n", device.status());
+    CHECK(device.facts().post == PostAction::ResetAndPost);
+    CHECK(device.facts().boot_reset == FullResetMethod::PciConfig);
+    CHECK(device.facts().posted_by_driver);
+    CHECK_EQ(board.pci.read32({}, 0x7C), 0x39D5E86B);   // the configuration reset was written
+  }
+  check_released(board, __LINE__);
+}
+
 void test_allocation_failures(const Card& card) {
   FakeAmdSiBoard board(card.chip, card.device);
   prepare(board);
@@ -297,8 +419,10 @@ void test_allocation_failures(const Card& card) {
     started = device.start();
     board.arena.clear_failures();
     if (!started) {
-      // (The firmware source cannot tell a file it could not read into memory from a missing one: "not found".)
-      const bool memory = strncmp(device.status(), "out of memory", 13) == 0 || strncmp(device.status(), "not found: ", 11) == 0 || strcmp(device.status(), "CP ring test failed") == 0 ||
+      // (The firmware source cannot tell a file it could not read into memory from a missing one: "not found"; nor can a video BIOS source
+      // whose copy could not be allocated: "no video BIOS image".)
+      const bool memory = strncmp(device.status(), "out of memory", 13) == 0 || strncmp(device.status(), "not found: ", 11) == 0 ||
+                          strcmp(device.status(), "no video BIOS image") == 0 || strcmp(device.status(), "CP ring test failed") == 0 ||
                           strcmp(device.status(), "DMA ring test failed") == 0 || strcmp(device.status(), "CP IB test failed") == 0 ||
                           strcmp(device.status(), "DMA IB test failed") == 0 || strcmp(device.status(), "compute queue test failed") == 0 ||
                           strcmp(device.status(), "RLC start failed") == 0;
@@ -384,13 +508,24 @@ void test_suspend_resume(const Card& card) {
   CHECK(device.engines() != nullptr);
   CHECK(board.eop_interrupts.load() > eops);
   CHECK(device.engines() && device.engines()->report().interrupt_test_passed);
-  // The card lost its post while suspended: refused until AtomBios can run ASIC_Init.
+  CHECK(!device.facts().posted_by_driver);
+  // The card lost its post while suspended: ASIC_Init runs again (15.7) and sets CONFIG_MEMSIZE, then section 7.
   CHECK(device.suspend());
   board.gpu.bar.poke(0x5428, 0);
-  CHECK(!device.resume());
-  CHECK_STATUS(device, "not posted after resume (ASIC_Init needs AtomBios)");
-  board.gpu.bar.poke(0x5428, board.vram_bytes >> 20);
   CHECK(device.resume());
+  CHECK_STATUS(device, "running");
+  CHECK(device.facts().posted_by_driver);
+  CHECK_EQ(board.gpu.bar.peek(0x5428), board.vram_bytes >> 20);
+  // An ASIC_Init that does not post: the resume is refused, and a working one later recovers.
+  CHECK(device.suspend());
+  board.gpu.bar.poke(0x5428, 0);
+  // The image the device fetched at start still runs; CONFIG_MEMSIZE ignoring the write stands for a post that did not take.
+  board.gpu.bar.define(0x5428).read_only();
+  CHECK(!device.resume());
+  CHECK_STATUS(device, "not posted after resume (ASIC_Init failed)");
+  board.gpu.bar.define(0x5428).read_only(0);
+  CHECK(device.resume());
+  CHECK_STATUS(device, "running");
   device.stop();
   check_released(board, __LINE__);
 }
@@ -450,6 +585,8 @@ int main() {
   test_interrupts_off();
   test_probe_only();
   test_refusals();
+  for (const Card& card : {kHainan, kBonaire, kKaveri}) test_post_at_start(card);
+  test_reset_before_init();
   for (const Card& card : {kHainan, kBonaire}) test_allocation_failures(card);
   for (const Card& card : {kHainan, kBonaire, kKaveri}) test_step_failures(card);
   test_suspend_resume(kHainan);

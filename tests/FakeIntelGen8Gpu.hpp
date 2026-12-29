@@ -51,8 +51,10 @@
 //  8. The render engine's fixed slots of 10.5 for OA (OACTXCONTROL at register-state dwords 0x120 / 0x121, EU_PERF_CNT_CTL0..6 at
 //     0x2ce + 2n / 0x2cf + 2n) are part of what the hardware saves in page 1: written on switch-out with the register address and the
 //     context's value (0 if never loaded), and loaded from there on a restore that is not inhibited (after page 2's registers).
+//  9. MFX and MFD commands do nothing here; a test's media model (`media`) can read them and write the pictures they decode.
 #pragma once
 #include <stdint.h>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -128,7 +130,12 @@ class FakeIntelGen8Gpu {
     std::vector<uint64_t> batches;               // GGTT batch addresses started
     std::vector<uint64_t> lrcas;                 // contexts run, in order
     bool hang = false;                           // ELSP writes load the context (idle-to-active event) and nothing runs
+    uint32_t media_commands = 0;                 // MFX / MFD commands seen
   };
+
+  // Assumption 9: the video codec engine's MFX and MFD commands (DW0 bits 31:27 = 0x0e) go to `media` with the engine index, the GGTT
+  // address of DW0 and the length; false stops the element as a hang would. Without it they are counted and skipped.
+  std::function<bool(uint32_t engine, uint64_t at, uint32_t dwords)> media;
 
   static constexpr uint32_t kMasterIrq = 0x44200, kGtIsr0 = 0x44300, kGdrst = 0x941c;
   static constexpr uint32_t kPcodeMailbox = 0x138124, kPcodeData = 0x138128, kRpStateCap = 0x145998, kRc6CtxInfo = 0x8504;
@@ -553,6 +560,10 @@ class FakeIntelGen8Gpu {
         }
         default: return true;
       }
+    }
+    if ((dw[0] >> 27) == 0xEu) {   // MFX / MFD (type 3, pipeline 2): the media model, when a test gives one (assumption 9)
+      ++e.media_commands;
+      return media ? media(e.index, at, n) : true;
     }
     if (dw[0] == 0x7a000004u) {   // PIPE_CONTROL
       if (((dw[1] >> 14) & 3u) != 1u) return true;

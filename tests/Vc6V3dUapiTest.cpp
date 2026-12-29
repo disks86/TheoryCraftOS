@@ -1062,6 +1062,99 @@ void test_close_while_running() {
   CHECK(r.device.finished(Vc6V3dFence{Queue::Render, r.device.last_fence(Queue::Render)}));
 }
 
+// --- untrusted arguments: every single-bit flip and every truncation of a valid argument (and of the extension it points to)
+
+// Calls `nr` with `valid`, then with each bit of it flipped and with each shorter length; every call must return 0 or a negative errno, and
+// the device must still take the valid argument afterwards.
+template <class T>
+void flip_and_truncate(Rig& r, uint32_t nr, const T& valid, uint32_t* calls) {
+  constexpr uint32_t kBytes = sizeof(T);
+  uint8_t bytes[kBytes];
+  for (uint32_t bit = 0; bit < kBytes * 8; ++bit) {
+    memcpy(bytes, &valid, kBytes);
+    bytes[bit / 8] ^= uint8_t(1u << (bit % 8));
+    const int32_t result = r.file->ioctl(nr, ByteView(bytes, kBytes), r.user);
+    CHECK(result <= 0);
+    ++*calls;
+  }
+  for (uint32_t length = 0; length < kBytes; ++length) {
+    memcpy(bytes, &valid, kBytes);
+    const int32_t result = r.file->ioctl(nr, ByteView(bytes, length), r.user);
+    CHECK(result <= 0);
+    ++*calls;
+  }
+  T again = valid;
+  CHECK(r.call(nr, again) == 0);
+}
+
+void test_bit_flips() {
+  for (const uint32_t v : {42u, 71u}) {
+    Rig r(v);
+    uint32_t calls = 0;
+    Frame f = make_frame(r);
+    const uint32_t sync = r.syncobj(true);
+
+    GetParam g = {kParamSupportsTfu, 0, 0};
+    flip_and_truncate(r, kIoctlGetParam, g, &calls);
+    CreateBo c = {4096, 0, 0, 0};
+    flip_and_truncate(r, kIoctlCreateBo, c, &calls);
+    GetBoOffset o = {f.target, 0};
+    flip_and_truncate(r, kIoctlGetBoOffset, o, &calls);
+    MmapBo m = {f.target, 0, 0};
+    flip_and_truncate(r, kIoctlMmapBo, m, &calls);
+    WaitBo w = {f.target, 0, 1'000'000};
+    flip_and_truncate(r, kIoctlWaitBo, w, &calls);
+
+    SubmitCl s = cl_submit(r, f);
+    s.in_sync_rcl = sync;
+    flip_and_truncate(r, kIoctlSubmitCl, s, &calls);
+
+    // A multisync extension in user memory: flips of its own bytes.
+    MultiSync ms = {};
+    ms.base.id = kExtMultiSync;
+    ms.in_syncs = r.user.put_array(std::vector<Sem>{Sem{sync, 0, 0, {}}});
+    ms.in_sync_count = 1;
+    ms.out_syncs = r.user.put_array(std::vector<Sem>{Sem{sync, 0, 0, {}}});
+    ms.out_sync_count = 1;
+    ms.wait_stage = uint32_t(Queue::Render);
+    for (uint32_t bit = 0; bit <= sizeof(MultiSync) * 8; ++bit) {
+      MultiSync flipped = ms;
+      uint8_t* raw = reinterpret_cast<uint8_t*>(&flipped);   // test-only: a byte view of a trivially copyable structure
+      if (bit < sizeof(MultiSync) * 8) raw[bit / 8] ^= uint8_t(1u << (bit % 8));
+      SubmitCl e = cl_submit(r, f);
+      e.flags = kSubmitExtension;
+      e.extensions = r.user.put(flipped);
+      const int32_t result = r.call(kIoctlSubmitCl, e);
+      CHECK(result <= 0);
+      if (bit == sizeof(MultiSync) * 8) CHECK(result == 0);   // the unflipped extension
+      ++calls;
+    }
+
+    SubmitTfu t = {};
+    t.iia = r.offset_of(f.cl);
+    t.ioa = r.offset_of(f.target);
+    t.bo_handles[0] = f.target;
+    t.bo_handles[1] = f.cl;
+    t.in_sync = sync;
+    flip_and_truncate(r, kIoctlSubmitTfu, t, &calls);
+
+    SubmitCsd d = {};
+    d.cfg[0] = 1u << 16;
+    d.cfg[1] = 1u << 16;
+    d.cfg[2] = 1u << 16;
+    d.cfg[3] = 64;
+    d.cfg[5] = r.offset_of(f.cl);
+    d.bo_handles = r.user.put_array(std::vector<uint32_t>{f.target});
+    d.bo_handle_count = 1;
+    flip_and_truncate(r, kIoctlSubmitCsd, d, &calls);
+
+    // Everything submitted finishes; no fault left behind.
+    WaitBo idle = {f.target, 0, 5'000'000'000ull};
+    CHECK(r.call(kIoctlWaitBo, idle) == 0);
+    CHECK(calls > 1000);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1080,6 +1173,7 @@ int main() {
   test_resets();
   test_full_queue();
   test_close_while_running();
+  test_bit_flips();
   if (g_failed) {
     printf("Vc6V3dUapiTest: %d failed\n", g_failed);
     return 1;

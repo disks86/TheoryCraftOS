@@ -44,6 +44,18 @@ NGG and off-chip parameters, shader limits, RB+ and the MALL cache-control bits,
 `BIG_PAGE`, draw and dispatch packets, GCR barriers with the non-power-of-two L2 rules, SQ thread trace and `CP_PERFMON_CNTL`, BVH
 descriptors, nodes and the intersect instructions (through the GcnShaderIsa assembler's types), and VRS. A failed PSP `init` now gives
 the host-side file copies back at once.
+Wave 2, pass 2 added the kernel's GPU memory (E10): the MC location read, the windows, the GART table and scratch page in VRAM, the
+dummy page, VRAM and GTT buffers as the `IFwMemory` the PSP and SMU take, and the GART TLB flush over both hubs.
+Wave 2, pass 3 added the first device bring-up blocks (`AmdNavi2xBringUp`): COMMON, GMC and IH as `IAmdBlock`s driven by AmdgpuCore's
+sequencer, with the platform steps between them (write-back page, IB pools, reset magic), late gating per 15.3, suspend / resume with
+the GART written back after lost VRAM, and teardown of whatever a failed step reached. The GPU memory gained `restore_gart` and
+`shut_down`.
+Wave 2, pass 4 put the firmware blocks into the bring-up list after IH: the PSP (`AmdNavi2xPspBlock`: files and firmware buffer in
+software init, FirmwarePspSmu 7.2 as the sequencer's firmware step, suspend / resume / teardown) and the SMU (driver table in software
+init, the PMFW bring-up in phase 2, the S3 and S0ix suspend plans, resume, features off at teardown), with the sequencer told the PSP
+loads firmware and `load_smu_firmware` checking that the PSP put the SMU image in on a discrete chip. S0ix (15.7) now leaves the PSP
+alone both ways and the GFXHUB enabled at suspend. `AmdNavi2xPsp::release` and `AmdNavi2xSmu::release_driver_table` give their
+buffers back in the blocks' software teardown.
 **Nothing has run on hardware or in QEMU.** The tests compare the code with register models written from the same document, so they
 show agreement with the document, not with silicon.
 
@@ -69,7 +81,7 @@ show agreement with the document, not with silicon.
 | 15.1, 9.3: mode 1 (SMU, else PSP), mode 2, BACO, PCI reset, method choice, reset before init | `AmdNavi2xReset.hpp/.cpp`, `AmdNavi2xPspReset.hpp` | AmdNavi2xChipResetTest | complete against the models |
 | 8, 8.3, 8.6.1, 7.3 step 3: PSP load of every image per chip row (SOS/TOC/TA/ASD, CAP on the VF, SMC, CP, RLC parts, SDMA, VCN, DMCUB), firmware buffer, TA list, suspend and resume, PSP mode 1 | `AmdNavi2xPsp.hpp/.cpp` | AmdNavi2xPspTest | complete against FirmwarePspSmu's PSP model |
 | 8.3 (file layouts the FirmwarePspSmu parsers leave open): RLC v2.0-v2.4 parts, DMCUB PSP image | `AmdNavi2xFirmwareFiles.hpp/.cpp` | AmdNavi2xPspTest (truncation, bit flips) | complete |
-| 7.3 step 3, Navi1x.md 7.6, 7.8, 10.8: direct loading (GPA override, RLC, PFP/CE/ME/MEC instruction caches, SDMA per instance) | `AmdNavi2xDirectLoad.hpp/.cpp` | AmdNavi2xDirectLoadTest | complete against the register model |
+| 7.3 step 3, Navi1x.md 7.6, 7.8, 10.8: direct loading (GPA override, RLC, PFP/CE/ME/MEC instruction caches, SDMA per instance) | `AmdNavi2xDirectLoad.hpp/.cpp` | AmdNavi2xDirectLoadTest | complete against the register model (file forms: every truncation and header bit flips) |
 | Packets companion 2.1, 2.2, 3.2: SDMA opcodes, GCR bits, 47 packet layouts (697 fields), SDMA MQD words | `AmdNavi2xSdmaPackets.hpp` (generated) | AmdNavi2xSdmaTest | complete |
 | 10.3 (packets): SDMA 5.2 writer with the cache-policy extension, limits, HDP flush per instance, VM flush, padding, ring wrap | `AmdNavi2xSdmaWriter.hpp/.cpp` | AmdNavi2xSdmaTest | complete |
 | 10.3 (engine), Navi1x.md 10.8: SDMA 5.2 start / stop / reset / preempt, doorbells, VF variant, Van Gogh, MQD, trap enable | `AmdNavi2xSdma.hpp/.cpp` | AmdNavi2xSdmaTest (threads) | complete against the register model; the GFXOFF vote goes through `AmdNavi2xSmu` |
@@ -89,8 +101,12 @@ show agreement with the document, not with silicon.
 | 11.9: SQTT start / stop per SE, RB-harvest idle-wait workaround, info record by COPY_DATA, `CP_PERFMON_CNTL` | `AmdNavi2xThreadTrace.hpp/.cpp` | AmdNavi2xCommandTest | complete |
 | 11.10: BVH descriptor, node pointers, node layouts, results, `IMAGE_BVH(64)_INTERSECT_RAY` operands | `AmdNavi2xRayTracing.hpp/.cpp` | AmdNavi2xRayTracingTest (encoded by the GcnShaderIsa assembler) | complete |
 | 11.11: VRS rates, combiners, `GE_VRS_RATE`, `PA_CL_VRS_CNTL`, `DB_VRS_OVERRIDE_CNTL`, exports, HTILE encoding, driver HTILE, per-chip workarounds | `AmdNavi2xVrs.hpp/.cpp` | AmdNavi2xRayTracingTest | complete |
+| 17: INFO facts (device state, IP blocks, CP firmware, video caps) | `AmdNavi2xInfo.hpp/.cpp` | AmdNavi2xInfoTest | complete for the facts; the `IAmdInfoDevice` object open (K3) |
+| 9.1, 9.2, 9.5 (device side): MC location and windows, GART table in VRAM, scratch and dummy pages, VRAM and GTT buffers (`IFwMemory`), GART TLB flush over both hubs, GART restore after lost VRAM, shut-down | `AmdNavi2xGpuMemory.hpp/.cpp` | AmdNavi2xGpuMemoryTest (threads) | complete; used by `AmdNavi2xBringUp` |
+| 7.1 step 4, 7.2, 7.2.1, 9.1, 9.3, 14.1, 14.2, 15.3 (blocks COMMON, GMC, IH): bring-up through `amd_core::AmdCoreBringUp`, write-back page, IB pools, self-ring, gating, reset magic, suspend / resume, teardown | `AmdNavi2xBringUp.hpp/.cpp` | AmdNavi2xBringUpTest | complete for these three blocks; not yet called by the device (L3) |
+| 7.1 step 4, 8, 15.7, 18 item 5 (blocks PSP and SMU): PSP block (`IAmdNavi2xPspBlock`, kept apart from the SMU's headers, R2), SMU block nested in the bring-up, firmware step, S3 / S0ix, failure rollback | `AmdNavi2xFirmwareBlock.hpp`, `AmdNavi2xPspBlock.hpp/.cpp`, `AmdNavi2xBringUp.hpp/.cpp` | AmdNavi2xBringUpTest (with `tests/AmdNavi2xBringUpPspSide.cpp`) | complete for these two blocks against FirmwarePspSmu's PSP and PMFW models |
 | registration, `IGpuProbe` | `AmdNavi2xRegistration.cpp`, `AmdNavi2xDevice.hpp/.cpp` | AmdNavi2xDeviceTest | identification and probe only (temperature unknown until D2) |
-| test models | `tests/FakeAmdNavi2xNbio.hpp` (RSMU port pair and SMN pair with access logs); `tests/FakeAmdNavi2xUmc.hpp` (UMC 8.7 ECC registers of 8 x 2 channels behind the SMN pair); `tests/FakeAmdNavi2xGpu.hpp` (AmdgpuCore's `FakeAmdCoreDevice` and `DiscoveryBuilder` with the 1.3 versions and 4.2 bases, a PCI bus, a register-space source, a failing allocator); `tests/FakeAmdNavi2xCp.hpp` (command processor model: KIQ started from the HQD registers, legacy rings, PM4 interpreter of the kernel packets, `MAP_QUEUES` from the MQD, per-queue hangs, dropped writes and fences); `tests/FakeAmdNavi2xSmu.hpp` (an `AmdNavi2xSmu` on FirmwarePspSmu's `FakeAmdFwGpu`/`FakeAmdFwSmu`, unchanged) | - | - |
+| test models | `tests/FakeAmdNavi2xNbio.hpp` (RSMU port pair and SMN pair with access logs); `tests/FakeAmdNavi2xUmc.hpp` (UMC 8.7 ECC registers of 8 x 2 channels behind the SMN pair); `tests/FakeAmdNavi2xGpu.hpp` (AmdgpuCore's `FakeAmdCoreDevice` and `DiscoveryBuilder` with the 1.3 versions and 4.2 bases, a PCI bus, a register-space source, a failing allocator); `tests/FakeAmdNavi2xCp.hpp` (command processor model: KIQ started from the HQD registers, legacy rings, PM4 interpreter of the kernel packets, `MAP_QUEUES` from the MQD, per-queue hangs, dropped writes and fences); `tests/FakeAmdNavi2xSmu.hpp` (an `AmdNavi2xSmu` on FirmwarePspSmu's `FakeAmdFwGpu`/`FakeAmdFwSmu`, unchanged, and `SmuPrimed`, the answers of a PMFW that comes up); `tests/FakeAmdNavi2xPspFiles.hpp` (made-up firmware files of a chip row, the PSP hooks); `tests/FakeAmdNavi2xPspSide.hpp` with `tests/AmdNavi2xBringUpPspSide.cpp` (a Navi 21 PSP block on `FakeAmdFwPsp`, in its own file because of R2) | - | - |
 
 The register BAR (BAR 5) is mapped as 512 KiB: `IPciBus` gives no BAR size, and the HDP remap page of 7.2 step 3 is the last page below
 `0x80000`; everything beyond goes through `PCIE_INDEX2`/`PCIE_DATA2` (AmdCoreMmio).
@@ -200,6 +216,14 @@ open, `[gap]` recorded below as an open gap.
 - [x] E9 UMC 8.7 ECC on Navi 21 (9.7): counter init on all 16 channels, correctable and uncorrectable counts, the page address with the
   LSB rule and the channel-index table, status clear, counter reset, dead device; the SMU ECC-table decoder with truncation and every
   single-bit flip. Fetching that table through the SMU of D2 is not wired yet (open gap).
+- [x] E10 The kernel's GPU memory (9.1, 9.2, Navi1x.md 9.3 step 1, AmdgpuCore.md 9.2), the first piece of the device bring-up:
+  `GCMC_VM_FB_LOCATION_BASE` / `_TOP` / `GCMC_VM_FB_OFFSET` read (all-ones, a window smaller than VRAM, top below base refused), the MC
+  windows through AmdgpuCore's placement with the chip's GART size (512 MiB discrete, 1 GiB APU, plus the SMU buffer), the pre-OS frame
+  buffer kept at the bottom and the discovery table's 64 KiB at the top, the GART table and the VRAM scratch page zeroed in CPU-visible
+  VRAM, the system dummy page, the `HubConfig` with the physical PDE, VRAM and GTT buffers for the PSP/SMU (`IFwMemory`) with the
+  9.2 GART entries, HDP flush after every BAR 0 write and the VMID 0 TLB flush of both hubs (MMHUB, then GFXHUB) after every GART
+  change, nothing left bound when a flush is not acknowledged; every failure path and four threads (AmdNavi2xGpuMemoryTest).
+  `AmdNavi2xBringUp` (L1) calls it; `AmdNavi2xDevice` does not yet (L3).
 
 ### F. Submission (10)
 
@@ -267,13 +291,63 @@ open, `[gap]` recorded below as an open gap.
   off under RAS; the reset-before-init test of `C2PMSG_81`; every failure path (AmdNavi2xChipResetTest).
 - [x] J4 Clock counter read (15.2; words already in A6): upper / lower / upper with the lower half read again after a carry; 10 ns ticks.
 - [ ] J5 NBIO 2.3 ASPM (15.5, Navi1x.md steps 1 to 15, removable and LTR variants, disable) done ([x] in AmdNavi2xNbio23Test); the SMU
-  side of S3/S0ix (suspend plan, feature disable, MP1 notices) done in AmdNavi2xSmu; open: the orchestration of 15.7 over every engine
+  side of S3/S0ix (suspend plan, feature disable, MP1 notices) done in AmdNavi2xSmu; the bring-up's S0ix rules for the blocks it has
+  (GFXHUB left enabled at suspend, PSP neither suspended nor reloaded, the SMU's S0ix plan) done in AmdNavi2xBringUpTest; open: the orchestration of 15.7 over every engine
   (needs the device to run the whole bring-up, F1/E/G together, and the display and video blocks of I).
+
+### L. Device bring-up (7.1, 18)
+
+- [x] L1 Blocks COMMON, GMC and IH (7.1 step 4, 18 items 2 to 4) as `amd_core::IAmdBlock`s driven by `amd_core::AmdCoreBringUp`
+  (AmdNavi2xBringUpTest, Navi 21 and Raphael from their discovery tables): COMMON = NBIO 2.3 / 3.3 revision check, ASPM when asked
+  (bare metal only), init registers, HDP remap or direct flush, doorbell aperture; NBIO 7.x also FB access; late: the self-ring
+  aperture (refused without the doorbell BAR address); after BACO the NBIO 3.3.0 doorbell-interrupt clear. GMC = MC location, windows,
+  `AmdNavi2xGpuMemory::init` in software init; the 9.3 enable order with the memory's `hub_config` and the GART TLB adapter attached in
+  hardware init; S0ix resume without the GFXHUB steps; other resumes write every GART entry back first (`restore_gart`). IH = ring 0
+  of 256 KiB in GTT (GART-addressed, 14.1 with PSP loading), its write-pointer slot in the write-back page, 14.2 with MSI or the dummy
+  read, bus mastering. Platform steps: the write-back page (32 KiB GTT) after the GMC's hardware init, the IB pools (1 MiB, 128 KiB,
+  512 KiB GTT), the reset magic (first 64 bytes of the GART table) and the check for its loss. Late gating per 15.3 and the VF rule
+  (MMHUB MGCG and 2.3 LS, HDP MGCG and LS, ATHUB, IH). Teardown order: IH, GMC (hubs off), COMMON (apertures closed), then the
+  buffers and the GPU memory's dummy page. Failure paths: bad configuration, dead NBIO, FB location all-ones or too small, no room
+  for the table in the CPU view, a hub that never acknowledges, no DMA memory for the IB pools, unsupported OSSSYS, no bus master, late
+  init without the doorbell BAR, calls out of order; each leaves nothing enabled or allocated.
+- [ ] L2 The blocks after IH. Done (AmdNavi2xBringUpTest, Navi 21 on FirmwarePspSmu's PSP and PMFW models): PSP and SMU, given by
+  the caller in `BringUpConfig::firmware` (both or neither; a PSP prepared for the other kind of function is refused). The sequencer
+  is told the PSP loads firmware: PSP software init reads and stages the files (the step 3 buffer), its hardware init is the
+  firmware step after phase 1 (the IH is up at the first PSP command, no SMU message goes out during the load); `load_smu_firmware`
+  loads nothing (the PSP loaded the SMU image itself; APU: system firmware; VF: the host) and fails with `kSmuImage` if the PSP's
+  report lacks it on a discrete chip on bare metal (a defensive check: the PSP requires the SMC file there, so the tests cannot reach
+  it). SMU: driver table in software init, versions and the PMFW bring-up of FirmwarePspSmu 7.3 in phase 2 (the AmdgpuCore.md 7.3
+  step 6 place of SMC, rather than inside `load_smu_firmware` as the pass-3 note had it). Suspend: S3 sends the SMU's 15.10 plan
+  (`DisableAllSmuFeatures` on Sienna Cichlid) and the PSP's suspend of 7.2; S0ix (15.7 step 3) leaves the PSP alone both ways and
+  uses the S0ix plan; resume loads the PSP again and restarts the SMU (with the S0ix shortcut). Teardown: SMU features off, PSP
+  suspended, the firmware buffer and the driver table given back. Failure paths: a missing file (software init, block 3), a refused
+  KM ring (firmware step), an SMU that does not answer (phase 2, block 4; the loaded PSP is suspended again), an SMU refusing the
+  suspend; each leaves nothing enabled or allocated. SDMA (pass 6; AmdNavi2xSdmaBlockTest, and in AmdNavi2xBringUpTest on Navi 21
+  after the PSP and SMU): `AmdNavi2xSdmaBlock` given by the caller in `BringUpConfig::sdma` (refused without the firmware blocks), placed
+  after the SMU. Software init: a 1024-dword kernel ring and a slot page (read pointer, write pointer, ring-test slot) per instance in
+  GTT; hardware init: the 10.3 start, the ring test of every instance, the Van Gogh GFXOFF hold given back once the test ring is idle,
+  the trap interrupt; gating: SDMA MGCG and light sleep per the flags and the firmware gates of 8; S3: trap off and the stop, resume
+  starts and tests again; S0ix (15.7 steps 2, 3, 6): neither the gating nor the engines are touched in either direction. The bring-up's
+  `sdma_platform()` gives the NBIO doorbell range (2.3: per instance; 7.x: instance 0 only) and turns the GFXOFF hold into the SMU's
+  CPU-access holds (only holds the SMU took are released; refusals counted). Failure paths: no memory at each allocation, a ring test
+  that never completes (the bring-up fails at block 5 with `kSdma`, the PSP suspended again, nothing allocated), a refused doorbell
+  range (this found and fixed a rollback gap in `AmdNavi2xSdma::start`: the instances after the failing one stayed un-halted), hardware
+  init before software init, a dead device. Open: the GC block (`AmdNavi2xGfx` / `AmdNavi2xCp` exist as engines, not yet as an
+  `IAmdBlock`: golden registers, CAM, constants, RLC, KIQ and rings, ring/IB tests, in the GC place before SDMA), and the display, VCN
+  and JPEG blocks (I1 / I2).
+- [ ] L3 `AmdNavi2xDevice` running the bring-up in `start()`: BAR 0 mapped (its size from the Resizable BAR control or the BAR
+  sizing probe), BAR 2 mapped for the doorbells, the shader-array count from the discovery GC record, and `stop()` / `suspend()` /
+  `resume()` through it. Waits for L2: the blocks of L1 alone enable the GART and the IH and nothing that uses them.
 
 ### K. Upper interfaces (17)
 
 - [x] K1 `IGpuProbe` identification (A10).
-- [ ] K2 INFO facts of 17 (`IAmdInfoDevice` of AmdgpuCore) from the topology of C4 and the facts of A.
+- [ ] K2 INFO facts of 17. Done (AmdNavi2xInfoTest): `AmdNavi2xInfo` builds the chip part of `AmdInfoDeviceState` from the C4
+  topology and the A facts (identity, external revision, family, APU, SE/SA, RB mask, per-SE/SA CU bitmaps that show a harvested SA,
+  CU count, TCC count and disable mask, MALL size, 1024 VGPRs, wave size, 100 MHz counter, 8 contexts, tile steering 0), the GFX /
+  SDMA / VCN / JPEG blocks of HW_IP_INFO (no JPEG on Navi 24), FW_VERSION of ME/PFP/MEC, and the VIDEO_CAPS lists of 13 in the UAPI
+  form; checked against the 1.1 captures and through AmdgpuCore's `build_device_info`. Open: the `IAmdInfoDevice` object itself
+  (memory heaps, rings, runtime PM, sensors) needs the device bring-up of K3.
 - [ ] K3 Display and render interfaces once I1 and F1 exist.
 
 ## Never run on hardware
@@ -282,6 +356,15 @@ Everything. No Navi 2x board or Ryzen APU with RDNA 2 graphics has been used. Th
 and the register models were written from the same document.
 
 ## Open gaps
+
+- **The context-0 page-table base: physical or MC address.** Navi1x.md 9.3 step 1 says `CONTEXT0_PAGE_TABLE_BASE_ADDR` is the GART
+  table's physical address with VALID; AmdgpuCore.md 9.6 says "its MC address with VALID set". The two differ by `fb_start` on a
+  discrete chip (the MC address of VRAM offset 0 is `FB_BASE << 24`, its physical address `FB_OFFSET << 24`, 0 there). The code
+  follows Navi1x.md (`AmdNavi2xGpuMemory::hub_config`: `FB_OFFSET << 24` + the table's VRAM offset). The scratch page
+  (`SYSTEM_APERTURE_DEFAULT_ADDR`) is given the same way. A hardware run settles it; AmdgpuCore.md should then be corrected.
+- **The size of the pre-OS frame buffer.** 9.1 gives the rule (`D1VGA_CONTROL.D1VGA_MODE_ENABLE`, else viewport height x pitch x 4 of
+  the primary pipe), but neither register is in the KernelRegisters companion: they are DCN registers (DisplayCore, I1). Until I1,
+  the caller of `AmdNavi2xGpuMemory::init` passes the size it knows (`reserved_low`); the device has none to pass yet.
 
 - **The counts the harvest maps are built over.** Navi2x.md 7.5 says to decode `GB_ADDR_CONFIG` "as on GFX10" (shader engines =
   `1 << NUM_SHADER_ENGINES`, backends per SE = `1 << NUM_RB_PER_SE`), but the RX 6800 capture of 1.1 reads `GB_ADDR_CONFIG`
@@ -303,6 +386,8 @@ and the register models were written from the same document.
   MMHUB 2.3 writes them on a VF as 9.3 says.
 - **Mode-2 restore order.** 15.1 lists the saved registers; the restore writes globals, then per-VMID registers, then the FB location
   (`>> 24`), then the L1 TLB control last. This order is a reading of the document, not a hardware result.
+- **SDMA kernel-ring size.** Navi2x.md 10.3 gives no size for the SDMA kernel ring; `AmdNavi2xSdmaBlock` uses the 1024-dword kernel
+  ring size of 7.7 (a power of two `RB_SIZE` takes).
 - **SMU ECC table.** The 9.7 decoder takes the table's 16 entries in instance-major, channel-minor order (a reading of the document).
 - **HDP 5.2 deep sleep and shut down** are offered by `set_memory_power` but the chip flags of A8 carry only the light-sleep switch;
   the caller picks the mode.
@@ -351,7 +436,8 @@ and the register models were written from the same document.
 - **SDMA restart after a reset** resumes with read pointer = write pointer = the write pointer seen before the freeze, the reading of
   "restoring the saved pointers" that does not replay a half-done packet.
 - **GFXOFF vote of the Van Gogh workaround** goes through `ISdmaPlatform::set_gfxoff_allowed`; the platform forwards it to
-  `AmdNavi2xSmu::hold_gfxoff`/`release_gfxoff` (the device wiring of the two is part of the full bring-up).
+  `AmdNavi2xSmu::hold_gfxoff`/`release_gfxoff`: wired in pass 6 through `AmdNavi2xBringUp::sdma_platform()` (tested on the Navi 21
+  bring-up with the PMFW model; the Van Gogh SMU back end in a full bring-up is not modelled, the block test covers the vote order).
 - **Clock counter upper half.** Navi1x.md says the upper half has 24 valid bits on GFX10; 15.2 says the counter is 64 bits. The code
   keeps all 32 upper bits as read.
 - **`CP_VMID_RESET` after a graphics queue reset** is left as written: the document does not say whether the driver clears it.
@@ -372,9 +458,21 @@ and the register models were written from the same document.
 - **Clear-state submission on ring 0** builds the stream in place in the ring (pads to the end first when it would wrap).
 - **RLC_PG_DELAY_3.** The KernelRegisters companion gives `CGCG_ACTIVE_BEFORE_CGPG` [7:0], Navi2x.md 15.4 says the APU RLC reads 16
   bits; the code writes the whole register as `0x4E20`.
-- **H8, display and video (I), the S3/S0ix orchestration (J5 rest), INFO and upper interfaces (K2, K3), and the device wiring** (SMU
+- **H8, display and video (I), the S3/S0ix orchestration (J5 rest), the `IAmdInfoDevice` object and the upper interfaces (K2 rest, K3), the later bring-up blocks (L2, L3) and the device wiring** (SMU
   ECC fetch, probe temperature, direct loading in an init path, the SDMA GFXOFF vote) need the device to run the whole bring-up; they
-  were not reached in wave 2 pass 1 and remain open.
+  remain open (not reached).
+- **Bring-up platform steps with nothing of their own on GFX10.3** (L1): `allocate_firmware_buffer` (the PSP block stages its own
+  buffer in `AmdNavi2xPsp::init`), `finish_init` (no XGMI; RAS data, schedulers and SDMA copy functions belong to later blocks) and
+  `restore_partition_mode` (no compute partitions before GC 9.4.3) return success without writing anything; `load_smu_firmware` is
+  never called while the PSP block is absent and refuses if it were. COMMON has no clock gating: 15.3 lists no BIF MGCG/LS for any
+  GFX10.3 chip. The IB pools are allocated as AmdgpuCore.md 7.3 step 2 says but have no user until the GC and SDMA blocks join (L2).
+- **GART after S3.** The GART table lives in VRAM; a resume other than S0ix writes every entry back from the record of live GTT
+  buffers. Contents of VRAM buffers are not saved across a suspend (their owners re-create them: the PSP and SMU reload, the rings
+  restart); evicting user VRAM to system memory is part of J5's orchestration.
+- **INFO fields the document does not give:** `cu_ao_mask` / `cu_ao_bitmap` (which CUs are always on), `ce_ram_size`, the GS table
+  and primitive-buffer depths, `max_gs_waves_per_vgt`, `gc_double_offchip_lds_buf`, and the TCP, SQC, GL1 and GL2 cache sizes (the
+  discovery GC record AmdgpuCore decodes has no such fields, and 17 does not list them) are not set by `info_device_state`; they stay
+  as the caller filled them (0). The CU bitmap index is [SE][SA] (GFX10.3 has at most 4 SEs x 2 SAs, so no SE folds).
 - **Registers 11.x names that the Registers companion does not list:** `GE_VRS_RATE` is defined from 11.11 (uconfig `0x3098C`, RATE_X
   [1:0], RATE_Y [5:4]); `COMPUTE_STATIC_THREAD_MGMT_SE0..3` are not written by the preamble (no offset in the companion);
   `GCR_GENERAL_CNTL` is only named (`kGcrGeneralCntlMmio` = `0x09F80`), nothing writes it.
@@ -414,8 +512,10 @@ The unit builds and passes `scripts/driver-unit-check.sh` without any of these a
 - Change: keep one definition of `inline constexpr uint64_t kMode1WaitUs = 500'000;` (for example in AmdFwSmuPower.hpp) and have
   AmdFwPsp.hpp include it, or rename one of them (`kPspMode1WaitUs`).
 - Why: both headers define the same name in `amd_fw`, so no translation unit can include the PSP and the SMU headers together.
-- Without it: the unit works around it with `AmdNavi2xPspReset.hpp` (a small interface, so `AmdNavi2xReset.cpp` does not include
-  AmdFwPsp.hpp); AmdNavi2xChipResetTest covers the PSP mode-1 fallback through that interface.
+- Without it: the unit works around it with small interfaces, so that no file includes both: `AmdNavi2xPspReset.hpp` (the reset path
+  does not include AmdFwPsp.hpp) and `AmdNavi2xFirmwareBlock.hpp` (the bring-up, which holds the SMU, reaches the PSP block in
+  `AmdNavi2xPspBlock.cpp` only through it; the bring-up test builds its PSP half in `tests/AmdNavi2xBringUpPspSide.cpp`).
+  AmdNavi2xChipResetTest and AmdNavi2xBringUpTest cover both. With R2 applied the PSP block could become a nested block like the SMU's.
 
 ### R3: GFX10.3 location of `IH_CHICKEN` in AmdgpuCore's OSSSYS 5 layout
 - File: src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisterTables.hpp (`reg::kIhOsssys5`).
@@ -455,13 +555,13 @@ A change of their interface needs a matching change in `tests/FakeAmdNavi2xGpu.h
 
 ## Last check
 
-`scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/Navi2x` (2026-12-23, wave 2 pass 1):
+`scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/Navi2x --clean` (2026-12-29, wave 2 review after pass 6):
 
 ```
-compile x86_64: ok (35 sources, 0 warnings)
-compile aarch64: ok (35 sources, 0 warnings)
-compile riscv64: ok (35 sources, 0 warnings)
-compile loongarch64: ok (35 sources, 70 warnings)   (toolchain ABI notes only, see open gaps)
+compile x86_64: ok (40 sources, 0 warnings)
+compile aarch64: ok (40 sources, 0 warnings)
+compile riscv64: ok (40 sources, 0 warnings)
+compile loongarch64: ok (40 sources, 80 warnings)   (toolchain ABI notes only, see open gaps)
 test AmdNavi2xChipTest: passed
 test AmdNavi2xGfxTest: passed
 test AmdNavi2xClearStateTest: passed
@@ -483,12 +583,14 @@ test AmdNavi2xDirectLoadTest: passed
 test AmdNavi2xRenderStateTest: passed
 test AmdNavi2xCommandTest: passed
 test AmdNavi2xRayTracingTest: passed
+test AmdNavi2xInfoTest: passed
+test AmdNavi2xGpuMemoryTest: passed
+test AmdNavi2xBringUpTest: passed
+test AmdNavi2xSdmaBlockTest: passed
 driver-unit-check: AmdNavi2x passed
 ```
 
-TSan (contract 7, last run before wave 2; the new tests of wave 2 pass 1 start no threads): the threaded tests AmdNavi2xGfxTest, AmdNavi2xMemoryTest, AmdNavi2xSdmaTest, AmdNavi2xCpTest and AmdNavi2xSmuTest
-were built with the manifest's sources and `-fsanitize=thread` in place of `address,undefined` (output in
-`build/hosttmp/AmdNavi2x-tsan/`): all pass with no ThreadSanitizer report.
+TSan (contract 7): AmdNavi2xGfxTest, AmdNavi2xMemoryTest, AmdNavi2xCpTest (before wave 2) and AmdNavi2xSmuTest and AmdNavi2xSdmaTest (again in the wave 2 review, after the SMU GFXOFF holds and the SDMA start fix) were built with the manifest's sources and `-fsanitize=thread` in place of `address,undefined` (output in `build/hosttmp/AmdNavi2x-tsan/`): all pass with no ThreadSanitizer report. The other tests start no threads.
 
 ## How to check
 

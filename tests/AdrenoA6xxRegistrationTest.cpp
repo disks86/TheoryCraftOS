@@ -38,7 +38,10 @@
 #include <vector>
 #include "DmaArena.hpp"
 #include "DriverEventLog.hpp"
+#include "FakeAdrenoA6xxFile.hpp"
 #include "FakeAdrenoA6xxGpu.hpp"
+#include "FakeAdrenoGmuFirmware.hpp"
+#include "FakeAdrenoGmuRgmu.hpp"
 #include "FdtBuilder.hpp"
 #include "FakeDriverTime.hpp"
 #include "FakeInterruptLines.hpp"
@@ -46,6 +49,7 @@
 #include "FakeResourceControl.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxRegistration.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu/AdrenoGmuRegisters.hpp"
 #include "RegisterModel.hpp"
 
 using namespace hardware;
@@ -71,6 +75,7 @@ constexpr uint64_t kSmmuBytes = 0x20000;
 constexpr uint32_t kIdr1 = (3u << 28) | 8;   // 4 KiB pages, NUMPAGE 16 (banks from 0x10000), 8 banks
 constexpr uint32_t kLine = 177 + 32;
 constexpr uint64_t kCoreHz = 950'000'000;
+constexpr uint32_t kOobIrqLine = 300, kRgmuIrqLine = 301;   // the RGMU node's `kgsl_oob` and `kgsl_rgmu`
 
 class Windows final : public driver::IRegisterSpaceSource {
  public:
@@ -101,7 +106,7 @@ struct Board {
 
   // An SM6115 by default: `gpu_compatible` and the wrapper node can be changed for the other cases.
   explicit Board(const char* soc = "qcom,sm6115", const char* gpu_compatible = "qcom,adreno-610.0",
-                 const char* gmu_compatible = "qcom,adreno-gmu-wrapper", bool with_smmu = true) {
+                 const char* gmu_compatible = "qcom,adreno-gmu-wrapper", bool with_smmu = true, bool rgmu_lines = false) {
     FakePlatformBus::Device root = FakePlatformBus::make("", "vendor,board");
     root.compatible[1].assign(soc);
     root.compatible_count = 2;
@@ -120,6 +125,10 @@ struct Board {
     FakePlatformBus::add_reference(g, PlatformReferenceKind::Clock, "gmu", 0x40);
     FakePlatformBus::add_reference(g, PlatformReferenceKind::PowerDomain, "cx", 0x41);
     FakePlatformBus::add_reference(g, PlatformReferenceKind::PowerDomain, "gx", 0x41);
+    if (rgmu_lines) {
+      FakePlatformBus::add_interrupt(g, "kgsl_oob", kOobIrqLine);
+      FakePlatformBus::add_interrupt(g, "kgsl_rgmu", kRgmuIrqLine);
+    }
     gmu_index = bus.add(g);
     FakePlatformBus::Device d = FakePlatformBus::make("gpu@5900000", gpu_compatible);
     d.compatible[1].assign("qcom,adreno");
@@ -269,6 +278,19 @@ void test_life_cycle(bool refuse_attach) {
     IGpuProbe* probe = instance.probe();
     CHECK(probe && StringView(probe->name()).equals("Qualcomm Adreno A610") && probe->vram_bytes() == 0 && probe->temperature_millicelsius() == -1);
     CHECK(probe && probe->start() && probe->resume() && StringView(probe->status()).equals("identified"));
+    // shader_backend(): the Ir3 compiler of the A610, which compiles a vertex program for the A6xx encodings.
+    {
+      gpu::IShaderBackend* backend = instance.shader_backend();
+      CHECK(backend != nullptr && StringView(backend->name()).equals("ir3 a6xx"));
+      if (backend) {
+        gpu::ShaderSource source;
+        source.stage = gpu::ShaderBackendStage::Vertex;
+        source.text = StringView("VERT\nDCL IN[0]\nDCL OUT[0], POSITION\n  0: MOV OUT[0], IN[0]\n  1: END\n");
+        gpu::ShaderBinary binary(b.arena);
+        CHECK(backend->compile(source, gpu::ShaderOptions(), binary) == gpu::ShaderError::None);
+        CHECK(binary.metadata.target[adreno_ir3::kTargetGeneration] == 6);
+      }
+    }
     // Section 17.
     using adreno_cs::uapi::Param;
     CHECK(param(instance, Param::GpuId) == 610 && param(instance, Param::ChipId) == 0x06010000);
@@ -322,13 +344,65 @@ void test_life_cycle(bool refuse_attach) {
     }
     CHECK(instance.speed_bin().reported == 0xffff);
 
+    // 17: a render-node file over the device. GEM_NEW, the buffer's GPU address in the file's own space, a submit that runs on the ring with
+    // the file's table, WAIT_FENCE; SYSPROF 2 keeps the device from suspending; closing the file gives the space back.
+    {
+      using namespace fake_a6xx_file;
+      User user;
+      UniquePointer<AdrenoA6xxFile> file = instance.open_file(user, nullptr, true, false);
+      CHECK(static_cast<bool>(file));
+      if (file) {
+        Args a;
+        a.put64(0, 0x2000);
+        a.put32(8, adreno_cs::uapi::gem::kWriteCombine);
+        CHECK(file->ioctl(static_cast<uint32_t>(MsmIoctl::GemNew), a.view(msm_args::kGemNew)) == adreno_cs::uapi::Err::Ok && a.get32(12) == 1);
+        Args info;
+        info.put32(0, 1);
+        info.put32(4, static_cast<uint32_t>(adreno_cs::uapi::GemInfo::Iova));
+        CHECK(file->ioctl(static_cast<uint32_t>(MsmIoctl::GemInfo), info.view(msm_args::kGemInfo)) == adreno_cs::uapi::Err::Ok);
+        const uint64_t buffer = info.get64(8);
+        CHECK(buffer >= 0x100000000ull && instance.process_spaces() == 1);
+        // bo list and one command buffer in the process's memory.
+        user.put32(user.address(0), 1);   // READ
+        user.put32(user.address(4), 1);
+        user.put64(user.address(8), 0);
+        user.put32(user.address(16), 1);          // type BUF
+        user.put32(user.address(20), 0);          // submit_idx
+        user.put32(user.address(24), 0x100);      // submit_offset
+        user.put32(user.address(28), 64);         // size
+        user.put32(user.address(32), 0);
+        user.put32(user.address(36), 0);
+        user.put64(user.address(40), 0);
+        Args sub;
+        sub.put32(0, adreno_cs::uapi::kPipe3d0);
+        sub.put32(8, 1);
+        sub.put32(12, 1);
+        sub.put64(16, user.address(0));
+        sub.put64(24, user.address(16));
+        CHECK(file->ioctl(static_cast<uint32_t>(MsmIoctl::GemSubmit), sub.view(msm_args::kSubmit)) == adreno_cs::uapi::Err::Ok && sub.get32(4) == 1);
+        if (!refuse_attach) CHECK(b.lines.raise(kLine));
+        Args wait;
+        wait.put32(0, 1);
+        wait.put64(8, ~uint64_t{0} >> 1);   // far in the future
+        CHECK(file->ioctl(static_cast<uint32_t>(MsmIoctl::WaitFence), wait.view(msm_args::kWaitFence)) == adreno_cs::uapi::Err::Ok);
+        Args sysprof;
+        sysprof.put32(0, adreno_cs::uapi::kPipe3d0);
+        sysprof.put32(4, static_cast<uint32_t>(adreno_cs::uapi::Param::Sysprof));
+        sysprof.put64(8, 2);
+        CHECK(file->ioctl(static_cast<uint32_t>(MsmIoctl::SetParam), sysprof.view(msm_args::kParam)) == adreno_cs::uapi::Err::Ok);
+        CHECK(instance.awake_holds() == 1 && !instance.suspend() && instance.gpu()->running());
+        file = UniquePointer<AdrenoA6xxFile>();
+        CHECK(instance.awake_holds() == 0 && instance.process_spaces() == 0);
+      }
+    }
+
     // A submit runs to its fence (the interrupt raised as the line would be, or polled).
     adreno_cs::SubmitCmd cmd{0x1'0000'1000ull, 16, adreno_cs::CmdType::Buffer};
     AdrenoA6xxSubmission job;
     job.cmds = ArrayView<const adreno_cs::SubmitCmd>(&cmd, 1);
     job.context_id = 3;
     uint64_t fence = 0;
-    CHECK(instance.gpu()->submit(job, &fence) == GpuStatus::Ok && fence == 2);   // (fence 1: the process-space submit above)
+    CHECK(instance.gpu()->submit(job, &fence) == GpuStatus::Ok && fence == 3);   // (fences 1 and 2: the process-space and file submits above)
     if (!refuse_attach) CHECK(b.lines.raise(kLine));
     CHECK(instance.gpu()->wait(fence, 1'000'000) == driver::FenceStatus::Done);
     CHECK(param(instance, Param::Suspends) == 0);
@@ -339,12 +413,13 @@ void test_life_cycle(bool refuse_attach) {
     CHECK(param(instance, Param::Suspends) == 1);
     CHECK(instance.resume() && StringView(instance.status()).equals("running: resumed"));
     CHECK(b.cp->count(op::kCpMeInit) == 2 && b.resources.powered(b.gmu_node(), "cx"));
-    CHECK(instance.gpu()->submit(job, &fence) == GpuStatus::Ok && fence == 3);
+    CHECK(instance.gpu()->submit(job, &fence) == GpuStatus::Ok && fence == 4);
     if (!refuse_attach) CHECK(b.lines.raise(kLine));
     CHECK(instance.gpu()->wait(fence, 1'000'000) == driver::FenceStatus::Done);
 
     instance.stop();
     CHECK(!instance.started() && StringView(instance.status()).equals("stopped") && instance.probe() == nullptr);
+    CHECK(instance.shader_backend() == nullptr);
     CHECK(b.resources.all_off() && b.resources.unbalanced == 0 && b.lines.total_attached() == 0);
     CHECK(b.arena.live_device_allocations() == device);
     CHECK(instance.get_param(args, file, &ts) == adreno_cs::uapi::Err::Inval);
@@ -399,12 +474,12 @@ void test_start_failures() {
     CHECK(made && !made->start() && starts_with(made->status(), "no resource control"));
   }
   {
-    // A GMU part: the GMU power cycle is not there yet (status file H2); nothing is left on.
+    // A GMU part: AdrenoA6xxGmuPower needs cmd-db and the GMU memory, which DriverServices does not offer (status file R5, R6); nothing is left on.
     Board b("qcom,sm8250", "qcom,adreno-650.2", "qcom,adreno-gmu-650.2");
     RegisterModel rscc{"rscc", 0x10000};
     FakePlatformBus::add_range(b.bus.at(b.gmu_index), "rscc", 0x03d8a000, 0x10000);
     b.windows.spaces[0x03d8a000] = &rscc;
-    expect_clean_failure(b, "GMU power cycle not available", b.arena.live_heap_allocations(), b.arena.live_device_allocations());
+    expect_clean_failure(b, "GMU parts: no RPMh command database", b.arena.live_heap_allocations(), b.arena.live_device_allocations());
   }
   {
     Board b("qcom,sm6115", "qcom,adreno-610.0", "qcom,adreno-gmu-wrapper", false);   // the iommus provider is not on the bus
@@ -427,8 +502,27 @@ void test_start_failures() {
   }
 }
 
-void test_out_of_memory() {
-  Board b;
+// 15.2 "RGMU": the A612 on an RGMU node (`qcom,gpu-rgmu`) starts with its firmware loaded and run, the OOB vote of hw_init through the RGMU, the
+// RGMU's two lines attached; an RGMU firmware error recovers the GPU; a missing or bad image, and an RGMU that does not initialise, fail the
+// start with nothing left on.
+std::vector<uint8_t> rgmu_image(uint32_t dwords) {
+  std::vector<uint8_t> out;
+  for (uint32_t i = 0; i < dwords; ++i)
+    for (int b = 0; b < 4; ++b) out.push_back(static_cast<uint8_t>((0x5a000000u + i) >> (8 * b)));
+  return out;
+}
+
+struct RgmuBoard {
+  Board b{"qcom,sm6150", "qcom,adreno-612.0", "qcom,gpu-rgmu", true, true};
+  drivertest::FakeAdrenoGmuRgmu rgmu{b.gmu, b.gpu, kGmuBase - kGpuBase, b.time};
+  drivertest::FakeAdrenoGmuFirmware oob{b.gmu, kGmuBase - kGpuBase, drivertest::FakeAdrenoGmuFirmware::Scheme::Rgmu};
+  RgmuBoard() { b.files.files["qcom/a612_rgmu.bin"] = rgmu_image(1024); }
+};
+
+void test_out_of_memory(bool rgmu) {
+  std::unique_ptr<RgmuBoard> rgmu_board = rgmu ? std::make_unique<RgmuBoard>() : nullptr;
+  Board plain;
+  Board& b = rgmu ? rgmu_board->b : plain;
   const uint64_t heap = b.arena.live_heap_allocations(), device = b.arena.live_device_allocations();
   bool started = false;
   uint32_t failures = 0;
@@ -596,6 +690,88 @@ void test_speed_bin() {
   }
 }
 
+void test_a612_rgmu() {
+  {
+    RgmuBoard r;
+    Board& b = r.b;
+    const uint64_t heap = b.arena.live_heap_allocations();
+    {
+      UniquePointer<driver::IDriverInstance> made = b.create();
+      CHECK(static_cast<bool>(made));
+      if (!made) return;
+      AdrenoA6xxInstance& instance = *b.instance;
+      if (!instance.start()) printf("  start: %s\n", instance.status());
+      CHECK(instance.started() && starts_with(instance.status(), "running: A612 chip 0x06010200, sqe 0x016ee207"));
+      CHECK(StringView(instance.status()).find(StringView("RGMU firmware 0x01020304")) != StringView::npos);
+      CHECK(instance.rgmu_power() && !instance.wrapper_power() && instance.rgmu_power()->powered());
+      CHECK(r.rgmu.running && r.rgmu.starts == 1 && r.rgmu.violations.empty());
+      CHECK(b.gmu.peek(uint64_t{adreno_gmu::reg::gmu::kGmuCm3ItcmStart} * 4 - (kGmuBase - kGpuBase)) == 0x5a000000u);
+      // The CX domain and the RGMU clock at 200 MHz first, no OPP and no GX vote from the host (the RGMU owns GX).
+      CHECK(b.log.in_order({"power_on gmu@596a000 cx", "clock_enable gmu@596a000 gmu"}));
+      CHECK(!b.log.contains("power_on gmu@596a000 gx") && b.resources.rate(b.gmu_node(), "gmu") == 200'000'000);
+      // hw_init voted through the RGMU (set 16 ... release 24) and wrote the RGMU values of 7.6 item 8.
+      CHECK(r.oob.oob_log.size() >= 2 && r.oob.oob_log.front() == 16 && r.oob.oob_log.back() == 24);
+      CHECK(b.gpu.peek(W(0x00050)) == 0x7fb && b.gpu.peek(W(0x0003a)) == 0x10);
+      CHECK(b.cp->started() && b.lines.attached(kLine) == 1 && b.lines.attached(kOobIrqLine) == 1 && b.lines.attached(kRgmuIrqLine) == 1);
+      using adreno_cs::uapi::Param;
+      CHECK(param(instance, Param::GpuId) == 0 && param(instance, Param::MaxFreq) == kCoreHz);   // the A612 has no revn (1.2)
+      // A firmware error on `kgsl_oob`: the GPU recovers (the RGMU is halted, slumbers and boots again).
+      AdrenoA6xxGpu& gpu = *instance.gpu();
+      r.rgmu.raise_error(1u << 24);
+      CHECK(b.lines.raise(kOobIrqLine));
+      gpu.poll();
+      CHECK(gpu.power_faults() == 1 && gpu.recoveries() == 1 && gpu.running() && r.rgmu.starts == 2 && r.rgmu.halts >= 1);
+      CHECK(instance.rgmu_power()->faults() == 1 && instance.rgmu_power()->powered());
+      // Suspend slumbers the RGMU (lines off), resume boots it again.
+      CHECK(instance.suspend() && !instance.rgmu_power()->powered() && b.lines.attached(kOobIrqLine) == 0);
+      CHECK(b.gpu.peek(W(0x00050)) == 0);
+      CHECK(instance.resume() && instance.rgmu_power()->powered() && r.rgmu.running && b.lines.attached(kOobIrqLine) == 1);
+      instance.stop();
+      CHECK(b.lines.total_attached() == 0 && !b.resources.powered(b.gmu_node(), "cx") && !instance.rgmu_power());
+    }
+    CHECK(b.arena.live_heap_allocations() == heap);
+  }
+  {
+    // No image.
+    RgmuBoard r;
+    r.b.files.files.erase("qcom/a612_rgmu.bin");
+    UniquePointer<driver::IDriverInstance> made = r.b.create();
+    CHECK(made && !made->start() && StringView(made->status()).equals("no firmware: qcom/a612_rgmu.bin"));
+    CHECK(r.b.log.size() == 0 && r.b.lines.total_attached() == 0);
+  }
+  {
+    // Not a raw image.
+    RgmuBoard r;
+    r.b.files.files["qcom/a612_rgmu.bin"].pop_back();
+    UniquePointer<driver::IDriverInstance> made = r.b.create();
+    CHECK(made && !made->start() && StringView(made->status()).equals("bad firmware: qcom/a612_rgmu.bin"));
+  }
+  {
+    // The RGMU never initialises: the power-up fails and undoes itself.
+    RgmuBoard r;
+    r.rgmu.never_init = true;
+    UniquePointer<driver::IDriverInstance> made = r.b.create();
+    CHECK(made && !made->start() && starts_with(made->status(), "no power: RGMU: "));
+    CHECK(!r.b.resources.powered(r.b.gmu_node(), "cx") && r.b.lines.total_attached() == 0 && !r.rgmu.running);
+  }
+  {
+    // A resource failure at the boot.
+    RgmuBoard r;
+    r.b.resources.fail("power_on", "cx", ResourceStatus::Failed);
+    UniquePointer<driver::IDriverInstance> made = r.b.create();
+    CHECK(made && !made->start() && starts_with(made->status(), "no power: RGMU: "));
+    CHECK(r.b.resources.enable_count(r.b.gmu_node(), "gmu") == 0);
+  }
+  {
+    // The same A612 on Linux's RGMU binding is driven as Linux drives it (wrapper callbacks): no RGMU image asked for, no vote.
+    Board b("qcom,sm6150", "qcom,adreno-612.0", "qcom,adreno-rgmu-612.0");
+    UniquePointer<driver::IDriverInstance> made = b.create();
+    CHECK(made && made->start() && b.instance->wrapper_power() && !b.instance->rgmu_power());
+    for (const std::string& name : b.files.requests) CHECK(name.find("rgmu") == std::string::npos);
+    CHECK(b.gpu.writes_to(W(0x00050)).empty());
+  }
+}
+
 int main() {
   test_smmu_layout();
   test_speed_bin();
@@ -603,8 +779,10 @@ int main() {
   test_life_cycle(false);
   test_life_cycle(true);
   test_start_failures();
-  test_out_of_memory();
+  test_out_of_memory(false);
+  test_out_of_memory(true);
   test_host();
+  test_a612_rgmu();
   if (g_failed != 0) {
     printf("AdrenoA6xxRegistrationTest: %d failure(s)\n", g_failed);
     return 1;

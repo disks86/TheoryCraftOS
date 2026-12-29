@@ -65,6 +65,37 @@ MemoryAndFifo's uAPI (M2). New tests: `NvKeplerVbiosTest` (`tests/FakeNvKeplerVb
 VideoBios unit's `FakeNvVbiosImage.hpp`), `NvKeplerClockTest`, `NvKeplerVoltTest`; `NvKeplerDeviceTest` covers devinit, RAM init,
 levels and GETPARAM in the bring-up.
 
+Wave 2, implementation pass 2: the compute launch of 11.7 (H1, `NvKeplerComputeMethods`): the compute class bring-up per channel, the
+QMD 00_06 builder, SEND_PCAS and the indirect grid patch through a copy channel, run end to end on the models (`NvKeplerComputeTest`).
+
+Wave 2, implementation pass 3: suspend and resume with every software object kept (K6): the instance heap saved through BAR2 and
+PRAMIN and restored in the order that brings BAR2 back, the channels preempted, unbound and rebound in their places, PGRAPH restarted with
+the golden image kept, and the driver instance keeping the device across the sleep with fall-backs to a full stop and a fresh start.
+
+Wave 2, implementation pass 4: the PMU transport (F2, `NvKeplerPmu`: 8.3's boot through the Falcon unit's legacy PMU, the queues,
+the interrupt of 8.3 "Receiving" from the routing word, MEMX scripts and the training result) and the video falcons (L1 bring-up,
+`NvKeplerVideo`: 8.4 steps 1-7 with both firmware forms, the 5.6 init values, the interrupt, shutdown and the per-channel context of
+10.3), both started by `NvKeplerDevice` after PGRAPH with their PMC bits enabled only while they run, stopped at suspend and stop and
+booted again at resume. New tests: `NvKeplerPmuTest`, `NvKeplerVideoTest`, `NvKeplerDeviceAuxTest` with an independent falcon and
+PMU-program model (`tests/FakeNvKeplerFalcon.hpp`).
+
+Wave 2, implementation pass 5: the VBIOS half of the display (part of J1): `NvKeplerDisplayBios`, the `INvEvoBios` the DisplayEvo unit
+asks for, answering from NvKeplerVbios's tables (DCB outputs with the unused entries left out and eDP from the connector table, GPIO,
+CCB, the IED scripts of a mode set with their head, OR and link context and the strictly-below clock rule, the VPLLs through the PLL
+limits table with the GF100 writes, LVDS panel data from the flat-panel strap, the DAC load values, the DP table's info, scripts,
+link-compare list and drive levels), and a check of the Kepler facts of section 12 against the DisplayEvo unit (J2 part): the class
+numbers of every Kepler chipset, the GK104 HDMI form, and the HDMI enable / infoframe / GCP / ACR / control / disable sequence on all
+four heads at 0x690000 + head x 0x400. New tests: `NvKeplerDisplayBiosTest` (`tests/FakeNvKeplerDisplayVbios.hpp`, a synthetic image
+with every display table, with a single-bit flip of each table byte and truncated copies) and `NvKeplerHdmiTest`. The display
+bring-up itself (instance block, core channel, the display device, PDISP interrupt and hot-plug) is still open.
+
+Wave 2, implementation pass 6: the display bring-up (J1, J2, `NvKeplerDisplay`): instance block, sync and push buffers in the instance
+heap, the RAMHT and ctxdmas, `NvEvoEngine` and the core channel, capabilities, outputs, supervisor and interrupt handling, the scanout
+through BAR1, `NvEvoOutputEngine` and `NvEvoDisplayDevice` with the firmware's heads taken over, hot plug from the DCB connectors,
+started and stopped by `NvKeplerDevice` (PDISP dispatch, GPIO edges, suspend, resume, stop) and offered by `NvKeplerInstance::display()`.
+The unit now also needs the DisplayEvo unit (a fourth `needs:` line). New test: `NvKeplerDisplayTest`. Open: the 3D class and shader
+binaries (H2), the upper graphics interface (H3) and the video decode protocol (L3).
+
 ## Checklist
 
 Derived from section 18 and from every other section of the document, in bring-up order. `[x]` = implemented and tested by a host test,
@@ -191,7 +222,17 @@ Derived from section 18 and from every other section of the document, in bring-u
 ### F. PMU (8.3, 14.5; checklist 10)
 
 - [gap] F1 PMU program: no NVIDIA Kepler PMU firmware interface is published and nouveau's is its own design (see Open gaps)
-- [ ] F2 PMU falcon reset and load of a supplied image, queues, MEMX transport through the Falcon unit (usable once a program exists)
+- [x] F2 PMU falcon reset and load of a supplied image, queues, MEMX transport through the Falcon unit (`NvKeplerPmu.cpp`,
+      `NvKeplerPmuEngine`): boot steps 1-8 of 8.3 through `NvFalconLegacyPmu` (0x10a014 = 0xffff and the 0x10a04c idle wait only when
+      PMC_ENABLE bit 13 is set, the bit-13 reset, the 0x10a10c & 0x6 scrub wait, DMEM then IMEM with a tag every 64 words, DMACTL / ENTRY
+      / CPUCTL, 0x10a4d0 then 0x10a4dc, 0x10a010 = 0xe0), every failure leaving 0x10a014 = 0x60; sending and calls (mutex owner 1, the
+      full queue at tail == head ^ 8 as Timeout, other processes' messages to a sink); the interrupt of 8.3 "Receiving" with pending =
+      0x10a008 & 0x10a01c & ~(0x10a01c >> 16) (the memory fault with and without 0x10a16c bit 31, the message drain under owner 2 with
+      0x10a004 = 0x40, the debug print, everything else acknowledged); MEMX INFO / script under owner 3 / EXEC with merged WR32s and WAIT and
+      DELAY on their own and no VBLANK on Kepler; the training result of step 6; shutdown 0x10a014 = 0x60. `NvKeplerDevice` boots it when
+      the configuration carries a program (`pmu_code`, `pmu_data`), enables PMC bit 24 only then, services it from `poll()`, stops it at
+      suspend and stop and boots it again at resume; a program that does not boot leaves the device running (`pmu_status()`). Tested in
+      `NvKeplerPmuTest` and `NvKeplerDeviceAuxTest`. No program exists to give it (F1)
 
 ### G. PGRAPH (7.5-7.7, 8.2, 11; checklist 11)
 
@@ -222,7 +263,18 @@ Derived from section 18 and from every other section of the document, in bring-u
 
 ### H. Compute and 3D (11.4, 11.7, 11.9; checklist 12)
 
-- [ ] H1 compute QMD 00_06 builder and launch
+- [x] H1 compute launch (11.7, `NvKeplerComputeMethods.cpp`): SET_OBJECT with the chip's compute class (0xa0c0 / 0xa1c0) on a
+      PGRAPH subchannel; the per-channel set-up of step 1 in the document's order (TEMP_ADDRESS, NON_THROTTLED and THROTTLED A/B/C with
+      scratch / SM count rounded down to 0x8000 and MAX_SM_COUNT 0xff, the 0xff << 24 and 0xfe << 24 windows, CODE_ADDRESS, the chip's
+      SPA version (optional), on GK110+ the 64 CWD counters 63..0 with VALUE 0x380 and SERIALIZE); the QMD 00_06 of step 2 with every
+      field the step names plus the semaphore releases, bank mapping, sampler index, throttled and the high local size, each value
+      checked against its field width and the limits (grid Y/Z and block 1-65535, shared memory rounded to 0x100 within the 16/32/48
+      KiB split, eight constant buffers of at most 64 KiB, 256-byte aligned); SEND_PCAS_A / SEND_SIGNALING_PCAS_B = 3 and SERIALIZE
+      (step 3); the indirect grid of step 4 patched by two copy-engine copies (8 bytes to QMD + 48, 4 bytes to QMD + 54) whose second
+      releases a semaphore the compute channel acquires. Tested in `NvKeplerComputeTest`: every QMD bit at the table's positions,
+      every refusal with nothing written, GK104 and GK110 set-up streams, full push buffers taken back whole, and end to end a
+      compute channel on PGRAPH's runlist and a copy channel on CE0's run by `FakeNvKeplerHost` (which now records the QMD a
+      compute launch schedules), the indirect launch held at its acquire until the copy engine patched the grid
 - [ ] H2 3D class bring-up, clear and draw; shader backend through the ShaderIsa unit (SM30/SM35)
 - [ ] H3 `IGraphicsDevice` on top of channels, copy, compute and 3D
 
@@ -239,8 +291,8 @@ Derived from section 18 and from every other section of the document, in bring-u
 - [x] I3 LTC interrupt (14.2): per pending LTC and slice, status read and written back, names of every bit
 - [x] I4 FB, GPIO/AUX, thermal, PMU and display sources (14.2, 14.5): GPIO (both line halves, edges per line kept for the display
       side) and AUX handled, status & enable written back (`NvKeplerGpio`); PTHERM is polled as 14.5 says; PFB has no status registers
-      in any source (nouveau only reports it), PMU needs the PMU program (F1/F2) and PDISP the display (J1), so those three stay masked
-      in INTR_MASK (14.1: only handled sources are enabled) and are taken up by those items
+      in any source (nouveau only reports it), so it stays masked in INTR_MASK (14.1: only handled sources are enabled); PDISP is
+      unmasked while the display runs (J1); the PMU (bit 24) and the video engines are enabled while they run (F2, L1)
 - [x] I5 recovery (15.7, 14.3 steps 2-4): channel error recovery in 15.7's order (runlist blocked, the channel or its whole TSG
       disabled and taken off, preempt, the runlist's PBDMAs idle, every engine of the runlist that holds the owner and is busy,
       faulted or switching reset through PMC_ENABLE, runlist rewritten, fault cleared, runlist allowed, update waited for), PGRAPH
@@ -250,8 +302,32 @@ Derived from section 18 and from every other section of the document, in bring-u
 
 ### J. Display (12; checklist 14)
 
-- [ ] J1 GF119-style EVO bring-up and modeset through the DisplayEvo unit, Kepler class numbers
-- [ ] J2 HDMI infoframes (0x690000 block), audio function IDs
+- [x] J1 GF119-style EVO bring-up and modeset through the DisplayEvo unit, Kepler class numbers (`NvKeplerDisplay`): the VBIOS side
+      (`NvKeplerDisplayBios`, now also the hot-plug GPIO index of a connector); the chipset identified through DisplayEvo (EVO2 with
+      ctxdmas, else Unsupported); the 64 KiB instance block (64 KiB aligned), the 4 KiB core sync buffer and the 4 KiB core push
+      buffer allocated in the instance heap through `NvKeplerInstmem`, written through BAR2 and flushed; `NvEvoInstance` with the
+      RAMHT and the three GF119 ctxdmas (SYNCBUF 0xf0000000 over the sync buffer, VRAM 0xf0000001 over all VRAM, the framebuffer
+      0xfb000000 over the scanout) bound for the core channel; `NvEvoEngine` init (INST, supervisor interrupts, the head/DAC/SOR
+      counts, no heads: Unsupported); the core channel's user area and push buffer, DMA started, the notifier and GET_CAPABILITIES
+      read into DisplayEvo's caps; the outputs, the supervisor stage and sink and `NvEvoIrq`; the boot state; the scanout (32 MiB, else
+      16 or 8 MiB, 1 MiB aligned in [first VRAM heap start, tag RAM)) mapped through BAR1 and cleared; `NvEvoOutputEngine` with its
+      parts (CCB links, DDC EDID source, the VBIOS output list) and `NvEvoDisplayDevice` taking over the heads the firmware lit. Every
+      DCB connector with a hot-plug pin is watched by `NvEvoHotplug`. `NvKeplerDevice` starts it after the auxiliary engines
+      (`NvKeplerDeviceConfig::display`, on by default in `NvKeplerInstanceOptions`), unmasks PDISP (0x04000000) only once it runs,
+      dispatches PDISP to `NvKeplerDisplay::interrupt` (`NvEvoIrq` fast path and pump) and the GPIO edges of `NvKeplerGpio` to
+      hot plug (connectors looked at again, or a takeover tried again when nothing was lit), stops it at suspend (PDISP masked first),
+      starts it again at resume and its abandon path, and stops it first at stop. A display that cannot start (no VBIOS: NoFirmware;
+      no outputs, switched off: Unsupported; a timeout) leaves the GPU running without it; only DeviceLost and OutOfMemory fail the
+      device. `NvKeplerInstance::display()` offers the `IGraphicsProcessingUnit`. Tests: `NvKeplerDisplayTest` (FakeNvEvoDisplay
+      with an EVO2 method model, VRAM and BAR1 model and the real instance memory: objects, RAMHT walk, INST, ctxdma words compared
+      with DisplayEvo's encoder, push word, the methods, caps, the 1920x1080 takeover, scanout fall-backs, hot plug, PDISP and a lost
+      device, the failure at each allocation, a stuck VBIOS, a stuck core channel, unanswered caps, BAR1 refusing, bad configs, and
+      the whole device on FakeNvKeplerBoard with a board-side EVO2 core model that finds the sync buffer through INST, RAMHT and the
+      ctxdma: PDISP in INTR_MASK, the dispatch, the HPD edge, suspend and resume, stop; switched off, no VBIOS, no engine)
+- [x] J2 HDMI infoframes (0x690000 block), audio function IDs: the 0x690000 block of section 12 checked against DisplayEvo's GK104
+      form on all four heads (AVI with its five words, the vendor frame in the generic block, the GCP clearing AV mute, the ACR word of
+      table 12a, the control inside 0x401f007f written last, the disable, every refusal; `NvKeplerHdmiTest`); the audio function IDs
+      are generated (`kNvKeplerHdmiAudioIds`); the mode set that writes them is DisplayEvo's `NvEvoOutputEngine`, now run by J1
 
 ### K. Power, clocks and thermal (15; checklist 15)
 
@@ -280,14 +356,45 @@ Derived from section 18 and from every other section of the document, in bring-u
       The GP106-only steps (ASPM through XVE 0x150, XP_DL_MGR safe timing) are left out (the document marks them unconfirmed on
       Kepler, section 19). Tested in `NvKeplerBootTest` (raise, lower, cap and target limits, x8/x4 widths, no training, stuck LTSSM,
       no speed controls, device lost). Nothing calls it yet: a speed change belongs to a performance-level change (K1)
-- [ ] K6 suspend and resume (15.8): done is suspend as a full stop (interrupts detached, device stopped, PCI command restored) and
-      resume as a full start, with devinit forced on resume when the image asks for it (`resume_action` = Post), so a board that lost
-      power is posted again (tested in `NvKeplerDeviceTest` and `NvKeplerRegistrationTest`); open is the instance-memory save and
-      restore and the channel rebind of 15.8 (today every channel is gone after resume)
+- [x] K6 suspend and resume (15.8), with every software object kept: `NvKeplerDevice::suspend` waits for every PTOP engine to be idle
+      (ENGINE_STATUS, 2 s) and for PGRAPH (7.7), disarms both leaves, then `NvKeplerFifoManager::suspend` (`NvKeplerSuspend.cpp`,
+      nvgpu's steps 2 and 5 as the document recommends): every live channel disabled, preempted (a TSG once) so FECS saves its context,
+      its runlist submitted without it (one update per runlist), then every bound channel unbound (CHAN_INST = 0); PGRAPH's falcons
+      released (`NvKeplerGrEngine::suspend`, the 8.11 reset); PMU interrupts masked (0x10a014 = 0x60) and the PTHERM shutdown writes;
+      `NvKeplerInstmem::suspend` copies the heap outside the bootstrap area through BAR2 (the three PGRAPH global buffers of 11.2 left
+      out as "contents lost"), unbinds BAR2, copies the bootstrap area (BAR2's block and tables) through PRAMIN, unbinds BAR1; devinit
+      is marked for the next start; ELCG back to RUN and the leaves disarmed. A failing step (busy engines, a preempt or runlist update
+      that never finishes, no system memory for the copy, a flush timeout, no PRAMIN window) starts the units already stopped again and
+      the device keeps running. `resume` runs 7.2-7.4 step 1 again (devinit forced), checks the chip, VRAM size, LTCs and PGRAPH units
+      are the same, redoes the RAM and FB init, the LTC init with the same tag base and a CBC clear of every tag, restores the instance
+      memory (bootstrap area through PRAMIN, BAR2, the rest through BAR2 with the lost objects zeroed, flush, BAR1), runs 7.8 steps 1-5
+      again and binds, enables and lists every channel in its old place, initialises PGRAPH in full and restarts FECS/GPCCS with the
+      golden image kept. A failure stops the device. `NvKeplerInstance` keeps the device across the sleep (line detached, MSI off, PCI
+      command put back; on resume decoding and bus mastering back on and the BARs checked), falls back to a full stop when the device
+      refuses ("suspended, state lost: ...") and to a fresh start when the kept state cannot be resumed. Channel calls (create, submit,
+      bind_context, destroy) are refused while suspended. Tested in `NvKeplerInstmemTest` (a heap wiped between suspend and resume, the
+      restore order checked by the VRAM model resolving BAR2 through the restored tables, every refusal), `NvKeplerChannelTest` (TSG
+      and plain channels, a preempt timeout undoing the suspend, a recovered channel not rebound), `NvKeplerDeviceTest` (a GR channel
+      with its context and a copy channel surviving a wiped heap and continuing; busy engines, out of memory, another chip, a dead
+      device) and `NvKeplerRegistrationTest` (two sleeps with the state kept, the state-lost fallback, an unposted board refused).
+      Compression tags are cleared at resume: the compressed surfaces they described were in VRAM, which the memory manager above this
+      unit saves and restores itself (an uncompressed copy). nvgpu's cancelling of completion-notifier work has no counterpart here
+      (this unit runs no such work).
 
 ### L. Video (13.2, 8.4; checklist 16)
 
-- [ ] L1 MSVLD/MSPDEC/MSPPP bring-up through `NvFalconLegacyEngine` with NVIDIA's decode firmware, decode protocol of the Video companion
+- [x] L1 MSVLD/MSPDEC/MSPPP bring-up through `NvFalconLegacyEngine` (`NvKeplerVideo.cpp`): 8.4 steps 1-7 with the files of 8.1
+      (`nouveau/nvXX_fucYYY` as a self-bootstrapping image copied into instance memory 256-byte aligned, flushed, and fetched with 0x618 =
+      0x114, 0x11c = 0, 0x110 = address >> 8, 0x114 = 0, 0x118 = 0x6610; else the `d` / `c` pair through the PIO ports with the rest of
+      DMEM zeroed), the boot-ROM wait of a secret falcon below version 4, the start of step 6 and the 5.6 values (+0x010 = +0x01c =
+      0xfff2), PTOP's PMC_ENABLE bit required set, the interrupt of 8.4 / 14.6 (routed bits, the channel from +0x050, halt and engine
+      bits, all acknowledged), shutdown (+0x048 &= ~3, +0x014 = all ones) and the 256-byte per-channel context mapped non-privileged with
+      its pointer at 0x270 / 0x250 / 0x260 (10.3, `NvKeplerVideoContext`). `NvKeplerDevice` starts every engine PTOP lists when the
+      firmware is there (`video_status()`, `video_missing()` otherwise), enables its PTOP interrupt bit only then and services it from
+      `poll()`; stopped at suspend and stop, started again at resume. Tested in `NvKeplerVideoTest` and `NvKeplerDeviceAuxTest`. Only
+      the falcon models have run this; NVIDIA's decode firmware is not available here (open gap)
+- [ ] L3 the decode protocol of NVE0Kepler.Video.md (the VP5 method interface, picture parameters, bitstream and slice buffers, the
+      MSVLD / MSPDEC / MSPPP submission order) on video channels with `NvKeplerVideoContext`; belongs with the upper interface (H3)
 - [gap] L2 MSENC: no source describes its methods or firmware protocol
 
 ### M. Registration and user interface (17)
@@ -333,7 +440,14 @@ Derived from section 18 and from every other section of the document, in bring-u
 | 14.3 steps 2-4, 15.7 (recovery) | `NvKeplerRecovery.cpp` (members of `NvKeplerFifoManager`), `NvKeplerInstmem::rebind`, `NvKeplerDevice` | `NvKeplerRecoveryTest` | complete against the VRAM, register and FECS models |
 | 5.8, 14.5 (GPIO and AUX interrupt) | `NvKeplerGpio.hpp/.cpp` | `NvKeplerGpioTest` | complete against the register model |
 | 4, 17 (PCI function, registration, driver instance) | `NvKeplerPci.hpp/.cpp`, `NvKeplerInstance.hpp/.cpp`, `NvKeplerRegistration.cpp` | `NvKeplerRegistrationTest`, `NvKeplerInstanceThreadTest` (`tests/FakeNvKeplerBoard.hpp`) | complete against the PCI, register and interrupt models |
-| 8.3, 8.4, 11.4, 11.7, 11.9, 12, 13.2, 15.3, 15.8 (instance save and channel rebind) | none yet | none | open (checklist) |
+| 11.7 (compute launch, QMD 00_06) | `NvKeplerComputeMethods.hpp/.cpp` | `NvKeplerComputeTest` (`tests/FakeNvKeplerHost.hpp`) | complete against the models |
+| 15.8 (suspend and resume with the state kept) | `NvKeplerSuspend.cpp` (FIFO side), `NvKeplerInstmem` (heap save and restore), `NvKeplerGrEngine::suspend`, `NvKeplerDevice`, `NvKeplerInstance` | `NvKeplerInstmemTest`, `NvKeplerChannelTest`, `NvKeplerDeviceTest`, `NvKeplerRegistrationTest` | complete against the VRAM, register and FECS models |
+| 8.3, 14.5 (PMU boot, queues, interrupt, MEMX) | `NvKeplerPmu.hpp/.cpp` (on Falcon), `NvKeplerDevice` | `NvKeplerPmuTest`, `NvKeplerDeviceAuxTest` (`tests/FakeNvKeplerFalcon.hpp`) | complete against the falcon and PMU-program models; no program to load (F1) |
+| 5.6, 7.9, 8.4, 10.3, 13.2, 14.6 (video falcon bring-up, interrupt, context) | `NvKeplerVideo.hpp/.cpp` (on Falcon), `NvKeplerDevice` | `NvKeplerVideoTest`, `NvKeplerDeviceAuxTest` | complete against the falcon and VRAM models; decode protocol open (L3) |
+| 12 (display VBIOS tables: DCB, GPIO, CCB, IED, VPLL, LVDS, DAC load, DP) | `NvKeplerDisplayBios.hpp/.cpp` (on VideoBios, for DisplayEvo) | `NvKeplerDisplayBiosTest` (`tests/FakeNvKeplerDisplayVbios.hpp`) | complete against a synthetic image |
+| 12 (class numbers, the 0x690000 HDMI block) | DisplayEvo's `NvEvoChip`, `NvEvoHdmi` | `NvKeplerHdmiTest` | checked |
+| 12 (display bring-up, core channel, takeover, modeset, PDISP, hot plug) | `NvKeplerDisplay.hpp/.cpp` (on DisplayEvo), `NvKeplerDevice`, `NvKeplerInstance` | `NvKeplerDisplayTest` | complete against the EVO2 and VRAM models |
+| 11.4, 11.9, 15.3 | none yet | none | open (checklist) |
 | Upper interface (`IGraphicsDevice`) | none yet | none | open (H3) |
 
 Tests share `tests/FakeNvKeplerCheck.hpp` (CHECK, chip descriptions, the BAR0 model size) and `tests/FakeNvKeplerPtop.hpp` (a PTOP table
@@ -341,7 +455,7 @@ encoded from 5.3's field layout, independently of the MemoryAndFifo decoder), `t
 and BAR1 windows resolved the way 9.1 and 9.5 describe them, and a page-table walker written from 9.2's tables) and
 `tests/FakeNvKeplerHost.hpp` (the host's GPFIFO fetch, method decode and semaphores, and the 0xa0b5 pitch copy). The unit needs the Falcon unit (PGOB) and the MemoryAndFifo
 unit (PTOP decoder, FIFO init, fault decode, VRAM probe, flush page, big-page setup, BAR binding) and the VideoBios unit (the posted
-test): three `needs:` lines.
+test, the VBIOS tables) and the DisplayEvo unit (the display engine, J1): four `needs:` lines.
 
 ## Never run on hardware
 
@@ -411,8 +525,23 @@ leaves room; each is the first thing to confirm on a board:
 - Context-switch timeout: each engine that is busy and switching gets the fault trigger 0x100 | fault id, with its runlist blocked
   around the write and SCHED_ERROR (0x2140 bit 8) masked until the triggered fault arrives; then the trigger is cleared, the interrupt
   enabled again, and the engine's owner recovered.
-- GPIO: edges are acknowledged and kept for the display side (`take_gpio_events`); no line is enabled by the unit itself yet (the
-  hot-plug lines come from the DCB, J1).
+- PMU: the boot, queues and MEMX are the Falcon unit's code; 8.3 and Falcon.md 7.7 / 8.9 give the same sequence. The interrupt is
+  computed here from the routing word (0x10a01c), as 8.3 writes it, because the Falcon unit's PMU service uses the interrupt mask
+  (0x10a018) instead; the two agree when the program routes every enabled bit to the host. 8.3 step 2's read-back of 0x000200 after the
+  reset is not made (the Falcon unit's reset is a read-modify-write without a further read). The PMC_ENABLE read-back has no consequence
+  for the PMU's state. TRAIN commands in a script are not offered (the Falcon unit keeps them for the GT215 firmware; the gk104 reclock
+  script does not use them); the training result is read with INFO(TRAIN). A device's PMU program must stay valid while the device
+  exists (`NvKeplerDeviceConfig::pmu_code`). A PMU that fails to boot is not fatal: the device runs without it.
+- Video falcons: a video engine is started only when PTOP lists it and its PMC_ENABLE bit (PTOP's, else the Falcon unit's fixed one)
+  reads set; nothing is written before the firmware is found. The self-bootstrap copy stays allocated while the engine runs. A missing
+  or failing video engine is not fatal; only a lost device or no memory for the engine object ends the start.
+- GPIO: edges are acknowledged and handed to the display's hot plug; the hot-plug lines enabled are those of the DCB connector table
+  (`NvKeplerDisplayBios::hotplug_index`: the lowest pin of the connector's hot-plug mask).
+- Display (`NvKeplerDisplay`): the instance block, sync and push buffers live in the instance heap (VRAM reached through BAR2), so the
+  engine reads them where the driver wrote them; the scanout is VRAM below the tag RAM, mapped through BAR1 with kind 0 (pitch) and
+  cleared. Only the core channel is created; base, overlay and cursor channels are not, since the display device scans out the core
+  surface. Vblank and exception events of `NvEvoIrq` are counted (`interrupts()`) and an all-ones status is a lost device; nothing
+  else consumes them yet. A takeover that finds no lit head leaves the display running and tries again at the next hot-plug edge.
 - Copy engine: requests that would raise LAUNCHERR (13.1) are refused before writing; a remapped line counts pixels, so its bytes on
   each side are pixels x components x component bytes. Reductions are allowed on one-word semaphores only.
 - PGRAPH contexts: the context size from FECS must be non-zero (a zero answer is the query's `Timeout`), 4 KiB aligned and at most
@@ -429,6 +558,19 @@ leaves room; each is the first thing to confirm on a board:
   below it. Missing or bad context firmware, and FECS refusing the golden save, leave the device running with PGRAPH but no contexts
   (`status()` names the reason); out of memory and device lost fail the start. A failure at any step restores PMC_ENABLE, disarms both
   PMC leaves and gives back all memory. `NvKeplerDevice` takes no lock; its owner serializes start, stop and poll.
+- Compute: SERIALIZE (11.7 steps 1 and 3) is written as WAIT_FOR_IDLE (0x0110): the document names SERIALIZE without an offset and
+  WAIT_FOR_IDLE is the 0xa0c0 method that waits for earlier work. Constant buffers are required to be 256-byte aligned (the QMD field
+  is a full 32-bit address; the document gives no alignment). The QMD resume fields stay 0, and the indirect patch's 4-byte copy to
+  offset 54 writes the high half of Z (0 for any legal Z) into the low half of CTA_RASTER_WIDTH_RESUME, as the document's offsets
+  imply. The indirect patch runs on a copy-engine channel synchronised by a semaphore, since the document does not say whether method
+  data may continue into a following GPFIFO entry (which an inline-to-memory patch from the compute channel would need).
+- Display VBIOS (`NvKeplerDisplayBios`): the LVDS panel data come from the record of the flat-panel strap (0x101000 bits 27:24),
+  whatever the DCB entry's "use straps" bit says, because `INvEvoBios::lvds_panel` has no pixel clock to apply the EDID rule with;
+  the dual-link transition clock is passed on and the DisplayEvo unit compares the clock with it. A table or script the image gets
+  wrong answers BadArgument (DisplayEvo has no firmware status); a script stopping on a service the board lacks answers Unsupported.
+  The link-compare list is read for at most four entries (no terminator, four DP rates); entries past the list's real end read the
+  bytes that follow, which the DisplayEvo walk never reaches because the last entry is 1.62 Gb/s. The VPLL fall-back limits are used
+  only for a board without a PLL limits table, as `set_pll` does; a table that lacks the VPLL's entry gives none.
 - Method tables: KEPLER_B is generated with 564 methods although Methods3D.md says 563: KEPLER_A has 562 rows and the Added table
   two, none removed. The script holds the correction in `COUNT_CORRECTIONS` and stops if the document's number changes.
 
@@ -440,11 +582,16 @@ leaves room; each is the first thing to confirm on a board:
 - FECS/GPCCS firmware (G7): nouveau's built-in falcon programs are its own design; the unit loads NVIDIA's `nouveau/<prefix>_fuc409c`,
   `fuc409d`, `fuc41ac`, `fuc41ad` files when present; without them PGRAPH runs with no contexts and the device's status names the
   missing file. Only the FECS model has run these sequences; real NVIDIA images have not.
-- Video decode firmware (L1) must come from NVIDIA's driver; MSENC (L2) has no public protocol.
+- Video decode firmware (L1) must come from NVIDIA's driver (`nouveau/nvXX_fuc084`, `fuc085`, `fuc086` or their `d` / `c` pairs, 8.1);
+  without the files the engines stay off and `video_missing()` names the file. Only the falcon models have run the bring-up. MSENC (L2)
+  has no public protocol.
 - gk104 RAM init (C4): the rammap script count and pointers are the Linux driver's guesses (section 19); only a synthetic image has
   run them.
 - Voltage threshold interrupts (K2): the document marks them untested on Kepler (section 19); left out.
-- QMD 01_07 is not used; the unit will build 00_06 QMDs only (section 19).
+- QMD 01_07 is not used; the unit builds 00_06 QMDs only (section 19).
+- Suspend with busy channels (15.8, section 19): the preempt-and-rebind follows nvgpu (GK20A); whether a compute job preempted at suspend
+  completes after a real power cycle on a discrete Kepler is untested, as is whether the PGRAPH global buffers' contents must survive
+  (they are treated as lost, as nouveau allocates them, and zeroed at resume).
 
 ## Integration requests
 
@@ -496,6 +643,15 @@ leaves room; each is the first thing to confirm on a board:
 - Why: `register_nv_kepler` exists only once the unit is listed.
 - Without it: no Kepler board is driven in the kernel; the registration is covered by `NvKeplerRegistrationTest`.
 
+### R7: the Falcon unit's PMU interrupt uses the routing word
+- File: src/Hardware/GraphicsProcessingUnit/NVIDIA/Falcon/NvFalconLegacyPmu.cpp (`NvFalconLegacyPmu::service_interrupts`)
+- Change: compute the pending bits as IRQSTAT & IRQDEST & ~(IRQDEST >> 16) (`NvFalcon::interrupt_pending()`), as NVE0Kepler.md 8.3
+  "Receiving" step 1 and the falcon's own interrupt routine do, instead of IRQSTAT & IRQMASK.
+- Why: a bit the program routes to itself (IRQDEST bits 31:16) is the falcon's, not the host's; acknowledging it from the host takes it
+  away from the PMU program.
+- Without it: nothing breaks here; this unit computes the pending bits itself (`NvKeplerPmuEngine::service`, `NvKeplerPmuTest`) and uses
+  the Falcon unit only for the queue reads.
+
 Note (MemoryAndFifo unit): its runlist and preempt waits are 2 s where NVE0Kepler.md 10.4 and 10.5 give 10 s; this unit uses its own
 register sequences with 10 s.
 
@@ -505,12 +661,14 @@ register sequences with 10 s.
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler --clean
 ```
 
-Last result (wave 2, implementation pass 1): `compile x86_64/aarch64/riscv64: ok (28 sources, 0 warnings)`, `compile loongarch64: ok
+Last result (wave 2, implementation pass 5): `compile x86_64/aarch64/riscv64: ok (33 sources, 0 warnings)`, `compile loongarch64: ok (33 sources, 66 warnings)` (the toolchain ABI note, two per source), all thirty-three tests passed (`NvKeplerDisplayBiosTest` and `NvKeplerHdmiTest` new). Before that (wave 2, implementation pass 4): see the end of this section. Earlier result (wave 2, implementation pass 1): `compile x86_64/aarch64/riscv64: ok (28 sources, 0 warnings)`, `compile loongarch64: ok
 (28 sources, 56 warnings)` (all 56 are the toolchain's "triple-implied ABI conflicts with provided target-abi 'lp64s'" note, two per
 source, printed for every unit's loongarch64 compile by the check script's flags, not from this unit's code), all twenty-eight tests
 passed. `NvKeplerInstanceThreadTest` was also built by hand with `-fsanitize=thread` (sources
 and flags from `python3 -I scripts/driver_units.py test-command`, output under `build/hosttmp/NvKepler/tsan`) and passed with no
-report. Since pass 6 every test links `@driver` and `src/Hardware/Bus/Pci/PciMsi.cpp`, because the unit's registration uses them. One test by name:
+report. Since pass 6 every test links `@driver` and `src/Hardware/Bus/Pci/PciMsi.cpp`, because the unit's registration uses them. Wave 2, implementation pass 4: `compile x86_64/aarch64/riscv64: ok (32 sources, 0 warnings)`, `compile loongarch64: ok (32 sources, 64
+warnings)` (the same toolchain ABI note, two per source), all thirty-one tests passed (`NvKeplerPmuTest`, `NvKeplerVideoTest` and
+`NvKeplerDeviceAuxTest` new). One test by name:
 `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler --test NvKeplerFifoTest`. After editing GrInit.md,
 GrContext.md, PciIds.md, Methods3D.md, MethodsOther.md or NVC0Fermi.MethodsOther.md, run `python3 -I generate_tables.py` in the unit
 folder.

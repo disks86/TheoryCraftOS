@@ -38,6 +38,8 @@
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoAddressSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoVram.hpp"
+#include "ObjectContainer/Dictionary.hpp"
+#include "Utility/UniquePointer.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiFb.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiLtc.hpp"
 #include "Utility/ArrayView.hpp"
@@ -163,6 +165,7 @@ class NvFermiMemory {
  public:
   static constexpr uint64_t kDefaultInstanceBytes = 32ull << 20;
   static constexpr uint64_t kBlockBytes = 0x1000;    // instance blocks: 4 KiB, 4 KiB aligned
+  static constexpr uint64_t kTrackedBlocks = 256;    // VRAM blocks the VRAM_USED table holds before it grows
 
   NvFermiMemory(allocators::IAllocator& allocator, const NvFermiChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time);
   ~NvFermiMemory() { stop(); }
@@ -181,6 +184,9 @@ class NvFermiMemory {
   // E8: VRAM and instance memory.
   [[nodiscard]] Optional<nv_memfifo::NvMemFifoVramBlock> allocate_vram(const nv_memfifo::NvMemFifoVramRequest& request);
   [[nodiscard]] bool release_vram(uint64_t address);
+  // The VRAM the device holds (section 17 VRAM_USED): the instance range (BAR page tables, instance blocks, contexts), the comptag RAM
+  // and every block allocate_vram handed out and release_vram has not taken back. 0 when not ready.
+  uint64_t vram_in_use() const { return instance_reserved_ + comptag_bytes_ + buffer_bytes_; }
   NvFermiInstanceMemory& instance() { return instance_; }
   NvFermiInstanceTables& instance_tables() { return instance_tables_; }
 
@@ -257,6 +263,13 @@ class NvFermiMemory {
   bool comptag_allocated_ = false;
   uint32_t tag_base_ = 0;
   nv_memfifo::NvMemFifoTagAllocator tags_;
+
+  // VRAM_USED accounting.
+  uint64_t instance_reserved_ = 0;
+  uint64_t comptag_bytes_ = 0;
+  uint64_t buffer_bytes_ = 0;
+  // allocate_vram blocks: address -> bytes. Made by start() and dropped by stop(), so a stopped object holds no memory.
+  UniquePointer<Dictionary<uint64_t, uint64_t>> buffer_sizes_;
 };
 
 }  // namespace hardware::nv_fermi

@@ -26,10 +26,13 @@
 //
 // Upper interfaces (DriverArchitecture.md section 4): probe() (identification for the GPU pool: the chip, that it runs; no memory of its own,
 // no temperature in this block) and shader_backend() (the Ir3 compiler for the chip, by its slice-adjusted chip id) while the device runs. A
-// chip the Ir3 table does not list (A845, A850: status file) runs without a shader backend; graphics_device() is not offered yet (status file).
+// chip the Ir3 table does not list (A845, A850: status file) runs without a shader backend. graphics_device() (AdrenoA8xxGraphicsDevice on ring 0
+// in an address space of its own) in host builds only: the AArch64 kernel is built without floating-point registers, which the interface header
+// needs (status file, integration request R3).
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxRegistration.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxGraphicsDevice.hpp"
 #include "Utility/FixedString.hpp"
 
 namespace hardware::adreno_a8xx {
@@ -148,16 +151,29 @@ class AdrenoA8xxDriver final : public driver::IDriverInstance {
     started_ = true;
     // The shader compiler for this chip (by the chip id with the slice count, as the Ir3 table lists it).
     backend_ = make_a8xx_shader_backend(*services_.allocator, device_.chip_id());
+#if defined(ADRENO_A8XX_GRAPHICS_DEVICE)
+    start_graphics();
+    running_status(!backend_ ? "running (no shader backend for this chip)" : graphics_ ? "running, 3D device" : "running, no 3D device");
+#else
     running_status(backend_ ? "running" : "running (no shader backend for this chip)");
+#endif
     return true;
   }
 
   IGpuProbe* probe() override { return &probe_; }
   gpu::IShaderBackend* shader_backend() override { return started_ ? backend_.get() : nullptr; }
+#if defined(ADRENO_A8XX_GRAPHICS_DEVICE)
+  graphics::IGraphicsDevice* graphics_device() override { return started_ && graphics_ ? graphics_.get() : nullptr; }
+#endif
 
   void stop() override {
     if (!started_) return;
     started_ = false;
+#if defined(ADRENO_A8XX_GRAPHICS_DEVICE)
+    // The 3D device's memory and address space go before the device that maps them.
+    graphics_ = UniquePointer<AdrenoA8xxGraphicsDevice>();
+    queue_ = UniquePointer<AdrenoA8xxDeviceQueue>();
+#endif
     backend_ = UniquePointer<adreno_ir3::AdrenoIr3ShaderBackend>();
     device_.stop();
     release_soc();
@@ -209,6 +225,24 @@ class AdrenoA8xxDriver final : public driver::IDriverInstance {
     if (bound_) bound_->unbind(*node_);
     bound_ = nullptr;
   }
+#if defined(ADRENO_A8XX_GRAPHICS_DEVICE)
+  // The 3D device: its queue (an address space of its own on the device's context bank) and the device over it. A chip without a Mesa device
+  // entry or an Ir3 entry (A845, A850), or memory running out, leaves the GPU running without one.
+  void start_graphics() {
+    if (!backend_) return;
+    queue_ = UniquePointer<AdrenoA8xxDeviceQueue>::make(*services_.allocator, *services_.allocator, device_);
+    if (!queue_ || !queue_->initialize()) [[unlikely]] {
+      queue_ = UniquePointer<AdrenoA8xxDeviceQueue>();
+      return;
+    }
+    graphics_ = UniquePointer<AdrenoA8xxGraphicsDevice>::make(*services_.allocator, *services_.allocator, device_.chip_id(), device_.gmem_bytes(),
+                                                              *queue_);
+    if (!graphics_ || !graphics_->initialize()) [[unlikely]] {
+      graphics_ = UniquePointer<AdrenoA8xxGraphicsDevice>();
+      queue_ = UniquePointer<AdrenoA8xxDeviceQueue>();
+    }
+  }
+#endif
   void running_status(const char* what) {
     status_.clear();
     (void)status_.append(what);
@@ -228,6 +262,10 @@ class AdrenoA8xxDriver final : public driver::IDriverInstance {
   AdrenoA8xxDevice device_;
   Probe probe_;
   UniquePointer<adreno_ir3::AdrenoIr3ShaderBackend> backend_;
+#if defined(ADRENO_A8XX_GRAPHICS_DEVICE)
+  UniquePointer<AdrenoA8xxDeviceQueue> queue_;
+  UniquePointer<AdrenoA8xxGraphicsDevice> graphics_;
+#endif
   FixedString<160> status_{"not started"};
   bool started_ = false;
 };

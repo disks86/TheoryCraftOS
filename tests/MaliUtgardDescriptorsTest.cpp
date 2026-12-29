@@ -503,6 +503,90 @@ void test_static_buffer_and_reload() {
   CHECK(write_reload_draw(r, ByteView(scratch.data(), scratch.size()), 0x10020000, p6) == DrawResult::Written && p6.bytes() == 88);
 }
 
+// The resolve draw of a 4x surface: a reload-shaped rectangle with the caller's program, four descriptors one copy apart, vec4 coordinates.
+void test_resolve_draw() {
+  ResolveDrawDesc r;
+  r.static_va = 0x10000000;
+  CHECK(compute_geometry(100, 60, 512, &r.geometry));
+  r.w = 100, r.h = 60;
+  r.shader_va = 0x10008000;
+  r.first_instruction_length = 9;
+  r.color_register = 2;
+  r.samples = 4;
+  r.mrt_pitch = 112 * 64 * 4;
+  r.texture.format = desc::texel_format::kRgba8888;
+  r.texture.width = 100, r.texture.height = 60, r.texture.stride = 448, r.texture.mip_va[0] = 0x30000000;
+  std::vector<uint8_t> scratch(kResolveScratchBytes, 0xEE);
+  std::vector<uint8_t> list(1024);
+  CommandWriter plbu(ByteView(list.data(), list.size()));
+  CHECK(write_plbu_job_head(plbu, r.geometry, 0x10040000));
+  CHECK(write_resolve_draw(r, ByteView(scratch.data(), scratch.size()), 0x10020000, plbu) == DrawResult::Written);
+  write_plbu_end(plbu);
+  ListLimits limits;
+  limits.max_blocks = 512;
+  ListReport report;
+  CHECK(validate_plbu(plbu.written(), limits, &report) == ListError::None && report.draws == 1);
+  std::vector<Command> commands;
+  Command c;
+  for (uint64_t i = 0; command_at(plbu.written(), i, &c); ++i) commands.push_back(c);
+  CHECK(commands.size() == 5 + 11 + 1);
+  CHECK(commands[9].w0 == 0x10020000 && commands[9].w1 == (0x80000000u | 0x10020040u >> 4));
+  CHECK(decode_plbu(commands[10]).op == PlbuOp::Scissors && decode_plbu(commands[10]).scissor.maxx == 100 && decode_plbu(commands[10]).scissor.maxy == 60);
+  CHECK(commands[15].w0 == 0x03000000 && commands[15].w1 == 0x002F0000);
+  uint32_t rsw[16];
+  for (uint32_t i = 0; i < 16; ++i) rsw[i] = le32(&scratch[4 * i]);
+  const ArrayView<const uint32_t> rv(rsw, 16);
+  CHECK(field_value(rv, desc::render_state::kShaderAddress) == 0x10008000 && (rsw[9] & 0x1F) == 9);
+  CHECK(field_value(rv, desc::render_state::kSamplerCount) == 4 && field_value(rv, desc::render_state::kVaryingStride) == 16);
+  CHECK((rsw[10] & 7) == desc::varying_type::kVec4Fp32 && (rsw[15] & ~0xFu) == 0x10020080 && rsw[12] == 0x100200C0);
+  CHECK(field_value(rv, desc::render_state::kFragColorRegister0) == 2 && (rsw[8] >> 3 & 0xF) == 0 && (rsw[2] >> 24 & 0xF) == 0);
+  CHECK((rsw[3] & 1) == 0 && (rsw[5] & 7) == 7);   // no depth write, stencil ALWAYS (off)
+  // Positions and vec4 coordinates (x, y, 0, 1) of the corners (100, 0), (0, 0), (0, 60).
+  CHECK(le32(&scratch[0x40]) == fb(100) && le32(&scratch[0x64]) == fb(60));
+  CHECK(le32(&scratch[0x80]) == fb(100) && le32(&scratch[0x84]) == 0 && le32(&scratch[0x88]) == 0 && le32(&scratch[0x8C]) == fb(1));
+  CHECK(le32(&scratch[0xA4]) == fb(60) && le32(&scratch[0xAC]) == fb(1));
+  for (uint32_t sm = 0; sm < 4; ++sm) {
+    CHECK(le32(&scratch[0xC0 + 4 * sm]) == 0x10020100u + sm * 64);
+    uint32_t tex[16];
+    for (uint32_t i = 0; i < 16; ++i) tex[i] = le32(&scratch[0x100 + sm * 64 + 4 * i]);
+    const ArrayView<const uint32_t> tv(tex, 16);
+    CHECK(field_value(tv, desc::texture_descriptor::kMip0) == 0x30000000u + sm * r.mrt_pitch);
+    CHECK(field_value(tv, desc::texture_descriptor::kUnnormCoords) == 1 && field_value(tv, desc::texture_descriptor::kWrapT) == 1);
+    CHECK(field_value(tv, desc::texture_descriptor::kMagImgFilterNearest) == 1 && field_value(tv, desc::texture_descriptor::kStride) == 448);
+  }
+  CHECK(le32(&scratch[0xD0]) == 0);   // pointers past the four units are zero
+  // Refused, writing nothing: no program, a misaligned program or pitch, 0 or 5 samples, a pitch of 0, larger than the frame, wrapping addresses,
+  // a short or misaligned scratch.
+  auto refused = [&](const ResolveDrawDesc& d, uint32_t scratch_va = 0x10020000, uint64_t bytes = kResolveScratchBytes) {
+    CommandWriter w(ByteView(list.data(), list.size()));
+    return write_resolve_draw(d, ByteView(scratch.data(), bytes), scratch_va, w) == DrawResult::BadDraw && w.bytes() == 0;
+  };
+  ResolveDrawDesc bad = r;
+  bad.shader_va = 0;
+  CHECK(refused(bad));
+  bad = r, bad.shader_va = 0x10008010;
+  CHECK(refused(bad));
+  bad = r, bad.samples = 0;
+  CHECK(refused(bad));
+  bad = r, bad.samples = 5;
+  CHECK(refused(bad));
+  bad = r, bad.mrt_pitch = 100;
+  CHECK(refused(bad));
+  bad = r, bad.mrt_pitch = 0;
+  CHECK(refused(bad));
+  bad = r, bad.w = 101;
+  CHECK(refused(bad));
+  bad = r, bad.texture.mip_va[0] = 0xFFFF0000u;
+  CHECK(refused(bad));
+  CHECK(refused(r, 0x10020020));
+  CHECK(refused(r, 0x10020000, kResolveScratchBytes - 1));
+  bad = r, bad.samples = 1, bad.mrt_pitch = 0;   // one sample needs no pitch
+  CommandWriter one(ByteView(list.data(), list.size()));
+  CHECK(write_resolve_draw(bad, ByteView(scratch.data(), scratch.size()), 0x10020000, one) == DrawResult::Written);
+  CommandWriter tight(ByteView(list.data(), 87));
+  CHECK(write_resolve_draw(r, ByteView(scratch.data(), scratch.size()), 0x10020000, tight) == DrawResult::NoSpace && tight.bytes() == 0);
+}
+
 // --- 9.6
 
 void test_surfaces() {
@@ -602,6 +686,7 @@ int main() {
   test_texture_descriptor();
   test_pp_frame_and_write_back();
   test_static_buffer_and_reload();
+  test_resolve_draw();
   test_surfaces();
   if (g_failed) {
     printf("MaliUtgardDescriptorsTest: %d failed\n", g_failed);

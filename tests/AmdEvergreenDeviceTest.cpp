@@ -27,7 +27,11 @@
 #include <stdio.h>
 #include <thread>
 #include <vector>
+#include "FakeAmdAtomImage.hpp"
 #include "FakeAmdEvergreenBoard.hpp"
+#include "FakeAmdEvergreenPowerPlay.hpp"
+#include "FakeAmdRadeonAtom.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomMasterTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenRegisters.hpp"
 
 using namespace hardware::amd_evergreen;
@@ -642,6 +646,315 @@ void threads_poll_while_submitting() {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// VCE on Aruba (13.2).
+
+constexpr uint32_t kVceCodeBytes = 1000;
+
+// A VCE 1.0 image (RadeonKmsCore.md 13.2): a 332-byte signature block (marker, code size, entry count, entries of chip id, key
+// selector, nonce, signature) with an entry for each of `ids` (key 0x100 + i), then the code.
+void add_vce_firmware(FakeAmdEvergreenBoard& b, const std::vector<uint32_t>& ids) {
+  const char* name = amd_radeon::vce_firmware_file(amd_radeon::Family::Aruba);   // Cayman has none: Aruba's name
+  CHECK(name != nullptr);
+  if (name == nullptr) return;
+  b.files.add_file(name, 332 + kVceCodeBytes);
+  std::vector<uint8_t>& file = *b.files.file(name);
+  auto put = [&file](uint64_t at, uint32_t v) {
+    for (int i = 0; i < 4; ++i) file[at + i] = static_cast<uint8_t>(v >> (8 * i));
+  };
+  for (uint32_t i = 0; i < 332; ++i) file[i] = 0;
+  put(0, 0xFFFFFFFFu);
+  put(4, kVceCodeBytes);
+  put(8, static_cast<uint32_t>(ids.size()));
+  for (uint32_t i = 0; i < ids.size(); ++i) {
+    put(12 + 40 * i, ids[i]);
+    put(16 + 40 * i, 0x100 + i);
+  }
+  b.reload_firmware();
+}
+
+void vce_bring_up() {
+  FakeAmdEvergreenBoard b(chip(kAruba));
+  add_vce_firmware(b, {0x01000014, 0x01000017});
+  b.vce.expected_key = 0x101;   // Aruba's entry is the second
+  const uint64_t before = b.arena.live_device_allocations();
+  AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+  b.device = &dev;
+  CHECK(dev.start());
+  CHECK(dev.vce_ready() && dev.vce_status() == VceState::Ok && dev.vce() != nullptr && dev.vce()->key_select() == 0x101);
+  CHECK(dev.ring_ready(RingIndex::Vce1) && dev.ring_ready(RingIndex::Vce2));
+  drivertest::RegisterModel& mmio = b.gpu.mmio;
+  // The firmware buffer in the VRAM window, page aligned.
+  const uint64_t buffer = dev.vce_buffer_address();
+  const uint64_t window = b.vram_start + b.window_offset;
+  CHECK(buffer >= window && buffer + 462848 <= window + b.window_size && (buffer & 0xFFF) == 0);
+  // The rings in the GTT after the UVD ring, sizes in words (4 KiB each).
+  CHECK(mmio.peek(0x20180) == static_cast<uint32_t>(dev.gtt_address(AmdEvergreenDevice::kGttVce1Ring)));
+  CHECK(mmio.peek(0x2016C) == static_cast<uint32_t>(dev.gtt_address(AmdEvergreenDevice::kGttVce2Ring)));
+  CHECK(mmio.peek(0x20188) == 1024 && mmio.peek(0x20174) == 1024);
+  CHECK(AmdEvergreenDevice::kGttVce1Ring == AmdEvergreenDevice::kGttUvdRing + AmdEvergreenDevice::kUvdRingBytes);
+  // The key selector of the signature check; ECCLK programmed through the engine PLL (40000 asked).
+  CHECK(mmio.peek(0x20E18) == 0x101 && b.vce.fw_reads() >= 1);
+  bool asked = false;
+  for (const uint32_t clock : b.platform.pll.clocks) asked = asked || clock == 40000;
+  CHECK(asked && !mmio.writes_to(0x620).empty());   // CG_ECLK_CNTL
+  // Ring tests (an END on each ring), then the IB test on each ring: a session create and a destroy, each fenced into the ring's
+  // write-back slot (3072 + 4 x ring).
+  CHECK(b.vce.ends(0) >= 1 && b.vce.ends(1) >= 1);
+  CHECK(b.vce.ibs() == 4 && b.vce.fences(0) == 2 && b.vce.fences(1) == 2 && b.vce.bad_addresses() == 0);
+  const uint64_t wb = dev.gtt_address(AmdEvergreenDevice::kGttWriteback);
+  CHECK(b.vce.fence_addresses().size() == 4 && b.vce.fence_addresses()[0] == wb + 3072 + 4 * 6 &&
+        b.vce.fence_addresses()[3] == wb + 3072 + 4 * 7);
+  // Suspend: the rings leave the scheduler; resume brings VCE back with new tests.
+  CHECK(dev.suspend());
+  CHECK(!dev.vce_ready() && !dev.ring_ready(RingIndex::Vce1) && !dev.ring_ready(RingIndex::Vce2));
+  CHECK(dev.resume() && dev.vce_ready() && dev.ring_ready(RingIndex::Vce2));
+  CHECK(b.vce.ibs() == 8 && b.vce.fences(0) == 4 && b.vce.fences(1) == 4 && b.vce.bad_addresses() == 0);
+  dev.stop();
+  CHECK(!dev.vce_ready() && dev.vce() == nullptr);
+  expect_quiet(b, before);
+  b.device = nullptr;
+}
+
+// VCE that cannot come up stays off; the GPU (and UVD) run.
+void vce_stays_off() {
+  {
+    FakeAmdEvergreenBoard b(chip(kCayman));   // no VCE on Cayman, even with the file present
+    add_vce_firmware(b, {0x01000017});
+    AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+    b.device = &dev;
+    CHECK(dev.start() && !dev.vce_ready() && dev.vce_status() == VceState::Unsupported && !dev.ring_ready(RingIndex::Vce1));
+    CHECK(b.gpu.mmio.writes_to(0x20E18).empty());
+    dev.stop();
+    b.device = nullptr;
+  }
+  {
+    FakeAmdEvergreenBoard b(chip(kAruba));   // no file
+    AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+    b.device = &dev;
+    CHECK(dev.start() && dev.vce_status() == VceState::Unsupported && !dev.vce_ready());
+    dev.stop();
+    b.device = nullptr;
+  }
+  struct Case {
+    std::vector<uint32_t> ids;
+    uint32_t key;
+    bool loads, runs, fences, pll, small_window;
+    VceState want;
+  };
+  const Case cases[] = {
+      {{0x01000014}, 0x100, true, true, true, true, false, VceState::NoSignature},
+      {{0x01000017}, 0x155, true, true, true, true, false, VceState::SignatureRejected},
+      {{0x01000017}, 0x100, false, true, true, true, false, VceState::NotResponding},
+      {{0x01000017}, 0x100, true, false, true, true, false, VceState::RingTestFailed},
+      {{0x01000017}, 0x100, true, true, false, true, false, VceState::TimedOut},
+      {{0x01000017}, 0x100, true, true, true, false, false, VceState::Failed},
+      {{0x01000017}, 0x100, true, true, true, true, true, VceState::BadBuffer},
+  };
+  for (const Case& c : cases) {
+    FakeAmdEvergreenBoard b(chip(kAruba), c.small_window ? (512ull << 10) : FakeAmdEvergreenBoard::kWindowBytes);
+    add_vce_firmware(b, c.ids);
+    b.vce.expected_key = c.key;
+    b.vce.vcpu_loads = c.loads;
+    b.vce.rings_run = c.runs;
+    b.vce.drop_fences = !c.fences;
+    b.platform.has_engine_pll = c.pll;
+    const uint64_t before = b.arena.live_device_allocations();
+    AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+    b.device = &dev;
+    CHECK(dev.start());
+    CHECK(!dev.vce_ready() && dev.vce() == nullptr && !dev.ring_ready(RingIndex::Vce1) && !dev.ring_ready(RingIndex::Vce2));
+    if (dev.vce_status() != c.want) printf("vce case %s: got %s\n", vce_state_name(c.want), vce_state_name(dev.vce_status()));
+    CHECK(dev.vce_status() == c.want);
+    CHECK(dev.ring_ready(RingIndex::Gfx));
+    // The other rings still work after VCE failed.
+    CHECK(dev.suspend() && dev.resume() && !dev.vce_ready() && dev.ring_ready(RingIndex::Gfx));
+    dev.stop();
+    expect_quiet(b, before);
+    b.device = nullptr;
+  }
+}
+
+// Every allocation failure while VCE comes up leaves VCE off or the device not started, never a leak.
+void vce_allocation_failures() {
+  bool vce_up = false;
+  for (uint32_t n = 0; n < 800 && !vce_up; ++n) {
+    FakeAmdEvergreenBoard b(chip(kAruba));
+    add_vce_firmware(b, {0x01000017});
+    const uint64_t device_before = b.arena.live_device_allocations(), heap_before = b.arena.live_heap_allocations();
+    {
+      AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+      b.device = &dev;
+      b.arena.fail_after(n);
+      const bool started = dev.start();
+      b.arena.fail_after(~0u);
+      if (!started) expect_quiet(b, device_before);
+      if (started) {
+        CHECK(dev.vce_ready() || dev.vce_status() != VceState::Ok);
+        vce_up = dev.vce_ready();
+      }
+      dev.stop();
+      b.device = nullptr;
+    }
+    CHECK(b.arena.live_device_allocations() == device_before && b.arena.live_heap_allocations() == heap_before);
+  }
+  CHECK(vce_up);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// 7.1 step 8 and 15.7: the power states read from the BIOS image, the profile method set up and applied once the rings run.
+
+namespace pp = drivertest::evergreen_powerplay;
+using hardware::amd_radeon::PmChangeStatus;
+
+struct PmBoard {
+  explicit PmBoard(uint16_t device, const std::vector<uint8_t>* bios = nullptr, bool with_table = true) : b(chip(device)) {
+    atom.table(10, 1, 1);   // SetEngineClock
+    atom.table(11, 1, 1);   // SetMemoryClock
+    atom.table(67, 1, 3);   // SetVoltage
+    atom.answer = [](uint32_t index, hardware::amd_radeon::AtomArgs& args, std::vector<uint8_t>&) {
+      if (index == 67 && args.get8(1) == 6) args.put16(2, args.get16(2) == 0xFF01 ? 1175 : 0);   // GET_VOLTAGE_LEVEL
+    };
+    if (bios) {
+      b.platform.bios = *bios;
+    } else {
+      amdatomtest::ImageBuilder builder;
+      const std::vector<uint8_t> table = pp::pplib(pp::kStates, pp::kClocks, pp::kNonClocks);
+      if (with_table) (void)builder.data(hardware::amd_atom::data::kPowerPlayInfo, table, 4, 1);
+      b.platform.bios = builder.build();
+    }
+    b.platform.runner = &atom;
+  }
+  FakeAmdEvergreenBoard b;
+  drivertest::FakeAmdRadeonAtom atom;
+};
+
+void pm_bring_up(uint16_t device) {
+  PmBoard p(device);
+  FakeAmdEvergreenBoard& b = p.b;
+  AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+  b.device = &dev;
+  CHECK(dev.start());
+  CHECK(dev.pm() != nullptr && dev.pm()->ready());
+  CHECK(dev.power_table_source() == PowerTableSource::PowerPlay && dev.pm_init_status() == PmInitStatus::Ok);
+  CHECK(!dev.pm_deferred());
+  // The clocks INFO reports are the controller's.
+  CHECK(dev.current_sclk_10khz() == dev.pm()->current().engine && dev.current_mclk_10khz() == dev.pm()->current().memory);
+  CHECK(dev.pm_last_change() == PmChangeStatus::Ok || dev.pm_last_change() == PmChangeStatus::Unchanged);
+  // Applying the same profile again changes nothing and runs no command table.
+  const size_t runs = p.atom.runs.size();
+  CHECK(dev.pm_apply() == PmChangeStatus::Unchanged && p.atom.runs.size() == runs);
+
+  // A CRTC the firmware lit (CRTC_MASTER_EN): the change waits, nothing runs.
+  b.gpu.mmio.poke(0x6E70, 1);
+  CHECK(dev.pm()->set_profile(hardware::amd_radeon::PmProfileChoice::Low) != PmChangeStatus::RingsBusy);
+  const size_t after_profile = p.atom.runs.size();
+  b.gpu.mmio.poke(0x6E70 + 0xC00, 0);
+  CHECK(dev.pm_apply() == PmChangeStatus::Unchanged && dev.pm_deferred() && p.atom.runs.size() == after_profile);
+  // Resume: mc_stop's EFI workaround (12.4 step 4) turns the firmware's CRTC off, so the deferred change is made then.
+  CHECK(dev.suspend() && dev.resume());
+  CHECK((b.gpu.mmio.peek(0x6E70) & 1) == 0 && !dev.pm_deferred());
+  CHECK(dev.pm() != nullptr && dev.current_sclk_10khz() == dev.pm()->current().engine);
+  CHECK(dev.pm_apply() == PmChangeStatus::Unchanged);
+  // Suspended: no change.
+  CHECK(dev.suspend());
+  const size_t suspended_runs = p.atom.runs.size();
+  CHECK(dev.pm_apply() == PmChangeStatus::Unchanged && p.atom.runs.size() == suspended_runs);
+  CHECK(dev.resume());
+  dev.stop();
+  b.device = nullptr;
+}
+
+// Without a runner, without a BIOS image, with a broken image or without a PowerPlay table the device still runs; the clocks are
+// the posted ones whenever no controller exists.
+void pm_absent_or_bad() {
+  {
+    FakeAmdEvergreenBoard b(chip(kCypress));   // the default fake platform: no image, no runner
+    AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+    b.device = &dev;
+    CHECK(dev.start() && dev.pm() == nullptr && dev.pm_init_status() == PmInitStatus::NoProfiles);
+    const ClockInfo posted = b.platform.clock_info();
+    CHECK(dev.current_sclk_10khz() == posted.default_sclk_10khz && dev.current_mclk_10khz() == posted.default_mclk_10khz);
+    CHECK(dev.pm_apply() == PmChangeStatus::Unchanged);
+    dev.stop();
+    b.device = nullptr;
+  }
+  {
+    PmBoard p(kCypress);
+    p.b.platform.runner = nullptr;   // an image but no interpreter (R1)
+    AmdEvergreenDevice dev(p.b.gpu.chip, p.b.setup());
+    p.b.device = &dev;
+    CHECK(dev.start() && dev.pm() == nullptr && p.atom.runs.empty());
+    dev.stop();
+    p.b.device = nullptr;
+  }
+  {
+    const std::vector<uint8_t> garbage(512, 0x5A);   // no ATOM header
+    PmBoard p(kBarts, &garbage);
+    AmdEvergreenDevice dev(p.b.gpu.chip, p.b.setup());
+    p.b.device = &dev;
+    CHECK(dev.start() && dev.pm() == nullptr && p.atom.runs.empty() && dev.ring_ready(RingIndex::Gfx));
+    dev.stop();
+    p.b.device = nullptr;
+  }
+  {
+    // Truncations and bit flips of a good image: never a crash, and the device always runs.
+    PmBoard good(kCypress);
+    const std::vector<uint8_t> image = good.b.platform.bios;
+    for (size_t cut = 0; cut < image.size(); cut += 97) {
+      std::vector<uint8_t> bytes(image.begin(), image.begin() + static_cast<long>(cut));
+      PmBoard p(kCypress, &bytes);
+      AmdEvergreenDevice dev(p.b.gpu.chip, p.b.setup());
+      p.b.device = &dev;
+      CHECK(dev.start() && dev.running());
+      dev.stop();
+      p.b.device = nullptr;
+    }
+    for (size_t at = 0; at < image.size(); at += 53) {
+      std::vector<uint8_t> bytes = image;
+      bytes[at] ^= static_cast<uint8_t>(1u << (at % 8));
+      PmBoard p(kCypress, &bytes);
+      AmdEvergreenDevice dev(p.b.gpu.chip, p.b.setup());
+      p.b.device = &dev;
+      CHECK(dev.start() && dev.running());
+      if (dev.pm()) CHECK(dev.current_sclk_10khz() == dev.pm()->current().engine);
+      dev.stop();
+      p.b.device = nullptr;
+    }
+  }
+  {
+    PmBoard p(kCypress, nullptr, false);   // an ATOM image without a PowerPlay table: the single default state
+    AmdEvergreenDevice dev(p.b.gpu.chip, p.b.setup());
+    p.b.device = &dev;
+    CHECK(dev.start() && dev.power_table_source() == PowerTableSource::FirmwareDefault);
+    dev.stop();
+    p.b.device = nullptr;
+  }
+}
+
+// Every allocation failure while the power management is set up leaves it off or the device not started, never a leak.
+void pm_allocation_failures() {
+  bool pm_up = false;
+  for (uint32_t n = 0; n < 400 && !pm_up; ++n) {
+    PmBoard p(kBarts);
+    FakeAmdEvergreenBoard& b = p.b;
+    const uint64_t device_before = b.arena.live_device_allocations(), heap_before = b.arena.live_heap_allocations();
+    {
+      AmdEvergreenDevice dev(b.gpu.chip, b.setup());
+      b.device = &dev;
+      b.arena.fail_after(n);
+      const bool started = dev.start();
+      b.arena.fail_after(~0u);
+      if (!started) expect_quiet(b, device_before);
+      if (started) pm_up = dev.pm() != nullptr;
+      dev.stop();
+      b.device = nullptr;
+    }
+    CHECK(b.arena.live_device_allocations() == device_before && b.arena.live_heap_allocations() == heap_before);
+  }
+  CHECK(pm_up);
+}
+
 int main() {
   for (const uint16_t d : {kCypress, kBarts, kSumo, kCayman, kAruba}) start_and_stop(d);
   suspend_resume(kCypress);
@@ -657,6 +970,12 @@ int main() {
   for (const uint16_t d : {kCypress, kBarts, kSumo, kCayman, kAruba}) uvd_bring_up(d);
   uvd_stays_off();
   uvd_allocation_failures();
+  vce_bring_up();
+  vce_stays_off();
+  vce_allocation_failures();
+  for (const uint16_t d : {kCypress, kBarts, kSumo, kCayman, kAruba}) pm_bring_up(d);
+  pm_absent_or_bad();
+  pm_allocation_failures();
   if (g_failed != 0) {
     printf("AmdEvergreenDeviceTest: %d failed\n", g_failed);
     return 1;

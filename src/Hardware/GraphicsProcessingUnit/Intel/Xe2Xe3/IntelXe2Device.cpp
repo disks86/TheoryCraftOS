@@ -239,6 +239,7 @@ bool IntelXe2Device::probe(const Xe2PciInfo& pci) {
     gp.firmware = parts_.firmware;
     gp.client = parts_.client;
     gp.log_sink = parts_.log_sink;
+    gp.pcode = pcode_.has_value() ? &*pcode_ : nullptr;
     Xe2GtConfig gc;
     gc.identity = &identity_;
     gc.gt = i == 0 ? Gt::Primary : Gt::Media;

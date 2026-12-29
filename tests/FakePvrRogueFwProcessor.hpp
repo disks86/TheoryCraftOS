@@ -106,6 +106,8 @@ class FakePvrRogueFwProcessor {
   uint32_t extra_return_bits = 0;
   uint32_t job_budget = UINT32_MAX;   // job commands the firmware may still start
   bool completion_irq = true;         // an UPDATE raises the firmware interrupt
+  bool slc_poll_failure = false;      // SLCFLUSHINVAL answered with POLL_FAILURE
+  bool skip_clock_sync = false;       // CORECLKSPEEDCHANGE: never write the power-sync word
 
   // --- What it saw.
   struct Command {
@@ -115,7 +117,7 @@ class FakePvrRogueFwProcessor {
   std::vector<Command> commands;
   std::vector<uint32_t> mmu_flushes;   // cache_flags of every MMUCACHE
   struct Kick {
-    uint32_t context, write_offset, wrap_mask, num_cleanup, cleanup0;
+    uint32_t context, write_offset, wrap_mask, num_cleanup, cleanup0, cleanup1, cleanup2;
     bool combined;
   };
   std::vector<Kick> kick_commands;
@@ -130,6 +132,34 @@ class FakePvrRogueFwProcessor {
     uint32_t context, addr, value;
   };
   std::vector<Update> updates;
+  // The firmware services (PowerVrRogue.FirmwareServices.md).
+  struct ZsUpdate {
+    bool backing;
+    uint32_t prbuffer;
+    uint8_t done;
+  };
+  std::vector<ZsUpdate> zs_updates;
+  struct SlcFlush {
+    uint32_t context;
+    bool inval, dm_context;
+    uint64_t address, size;
+  };
+  std::vector<SlcFlush> slc_flushes;
+  std::vector<uint32_t> clock_changes;   // new_clock_speed of every CORECLKSPEEDCHANGE
+  bool reg_config_enabled = false;
+  uint32_t reg_config_records() { return reg_config_total(); }
+  // A record of the register-configuration object as the firmware filled it: {address, mask, value}.
+  std::vector<uint64_t> reg_config_record(uint32_t index) {
+    const uint32_t obj = sysinit32(fw::RogueFwifSysinit::reg_cfg_fw_addr);
+    uint8_t* p = obj ? at_fw(obj + fw::RogueFwifRegCfg::reg_configs.offset + index * 24, 24) : nullptr;
+    if (!p) return {};
+    return {load64(reinterpret_cast<uint64_t>(p)), load64(reinterpret_cast<uint64_t>(p) + 8), load64(reinterpret_cast<uint64_t>(p) + 16)};
+  }
+  uint32_t reg_config_count(uint32_t type) {
+    const uint32_t obj = sysinit32(fw::RogueFwifSysinit::reg_cfg_fw_addr);
+    uint8_t* p = obj && type < 8 ? at_fw(obj + type, 1) : nullptr;
+    return p ? *p : 0;
+  }
   const std::vector<std::string>& violations() const { return violations_; }
   uint32_t kicks() const { return kicks_; }
   bool booted() const { return booted_; }
@@ -265,6 +295,8 @@ class FakePvrRogueFwProcessor {
     fw_write32(sysdata_, fw::RogueFwifSysdata::pow_state.offset, busy ? 1 : 3);
     booted_ = true;
     ++boots_;
+    // The lists' enable state lives with the lists: a zeroed object (a hard reset) starts disabled.
+    if (sysinit32(fw::RogueFwifSysinit::reg_cfg_fw_addr) != 0 && reg_config_total() == 0) reg_config_enabled = false;
     return true;
   }
 
@@ -444,9 +476,43 @@ class FakePvrRogueFwProcessor {
     }
     return moved;
   }
+  uint32_t reg_config_total() {
+    uint32_t n = 0;
+    for (uint32_t t = 0; t < 7; ++t) n += reg_config_count(t);
+    return n;
+  }
+  void reg_config(const Command& command) {
+    auto p32 = [&](uint32_t at) { uint32_t v; memcpy(&v, command.bytes.data() + 8 + at, 4); return v; };
+    const uint32_t obj = sysinit32(fw::RogueFwifSysinit::reg_cfg_fw_addr);
+    if (obj == 0) return violation("REGCONFIG without a register-configuration object");
+    switch (p32(0)) {
+      case 101: {   // ADD
+        const uint32_t type = p32(4);
+        if (reg_config_enabled) violation("REGCONFIG ADD while the lists are enabled");
+        if (type >= 7) return violation("REGCONFIG ADD of type " + std::to_string(type));
+        const uint32_t total = reg_config_total();
+        if (total >= 512) return violation("REGCONFIG ADD past 512 records");
+        for (uint32_t t = type + 1; t < 7; ++t)
+          if (reg_config_count(t) != 0) violation("REGCONFIG ADD out of type order");
+        uint8_t* rec = at_fw(obj + fw::RogueFwifRegCfg::reg_configs.offset + total * 24, 24);
+        if (rec) memcpy(rec, command.bytes.data() + 8 + 8, 24);
+        uint8_t* count = at_fw(obj + type, 1);
+        if (count) ++*count;
+        break;
+      }
+      case 102: {   // CLEAR
+        uint8_t* p = at_fw(obj, fw::RogueFwifRegCfg::kSize);
+        if (p) memset(p, 0, fw::RogueFwifRegCfg::kSize);
+        break;
+      }
+      case 103: reg_config_enabled = true; break;
+      case 104: reg_config_enabled = false; break;
+      default: violation("REGCONFIG command type " + std::to_string(p32(0)));
+    }
+  }
   void kick(const Command& command, uint32_t base, bool combined) {
     auto p32 = [&](uint32_t at) { uint32_t v; memcpy(&v, command.bytes.data() + 8 + base + at, 4); return v; };
-    Kick k{p32(0), p32(4), p32(8), p32(12), p32(16), combined};
+    Kick k{p32(0), p32(4), p32(8), p32(12), p32(16), p32(20), p32(24), combined};
     kick_commands.push_back(k);
     const uint32_t ctl = fw_read32(k.context, fw::RogueFwifFwcommoncontext::ccbctl_fw_addr.offset);
     if (k.wrap_mask != fw_read32(ctl, fw::RogueFwifCccbCtl::wrap_mask.offset)) violation("KICK wrap mask differs from the CCCB's");
@@ -506,6 +572,27 @@ class FakePvrRogueFwProcessor {
           *rtn |= 2;
         }
         break;
+      case 0x2ABC0000u | 105: {   // SLCFLUSHINVAL
+        uint64_t address, size;
+        memcpy(&address, command.bytes.data() + 8 + 16, 8);
+        memcpy(&size, command.bytes.data() + 8 + 24, 8);
+        slc_flushes.push_back({p32(8), command.bytes[12] != 0, command.bytes[16] != 0, address, size});
+        if (slc_poll_failure) *rtn |= 4;
+        break;
+      }
+      case 0x2ABC0000u | 108:   // ZSBUFFER_BACKING_UPDATE
+      case 0x2ABC0000u | 109:   // ZSBUFFER_UNBACKING_UPDATE
+        zs_updates.push_back({command.type == (0x2ABC0000u | 108), p32(8), command.bytes[12]});
+        break;
+      case 0x2ABC0000u | 200:   // REGCONFIG
+        reg_config(command);
+        break;
+      case 0x2ABC0000u | 204: {   // CORECLKSPEEDCHANGE (with the power-sync handshake)
+        clock_changes.push_back(p32(8));
+        const uint32_t power_sync = fw_read32(osdata_, fw::RogueFwifOsdata::power_sync_fw_addr.offset);
+        if (!skip_clock_sync) fw_write32(power_sync, 0, 1);
+        break;
+      }
       default: break;
     }
   }

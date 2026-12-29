@@ -167,14 +167,14 @@ SdmaStatus AmdNavi2xSdma::start_ring(uint32_t i, const SdmaRingMemory& m, uint64
   // 8.
   {
     uint32_t w = 0;
-    (void)word(i, s::kSdma0Cntl, &w);
+    if (!word(i, s::kSdma0Cntl, &w)) [[unlikely]] return SdmaStatus::kBadArgument;
     gfx_.mmio().update(w, s::kSdma0Cntl_UtcL1Enable.mask() | s::kSdma0Cntl_MidcmdPreemptEnable.mask(),
                        s::kSdma0Cntl_UtcL1Enable.mask() | s::kSdma0Cntl_MidcmdPreemptEnable.mask());
   }
   // 9.
   {
     uint32_t w = 0;
-    (void)word(i, s::kSdma0Utcl1Cntl, &w);
+    if (!word(i, s::kSdma0Utcl1Cntl, &w)) [[unlikely]] return SdmaStatus::kBadArgument;
     gfx_.mmio().update(w, s::kSdma0Utcl1Cntl_RespMode.mask() | s::kSdma0Utcl1Cntl_RedoDelay.mask(),
                        s::kSdma0Utcl1Cntl_RespMode.place(kUtcl1RespMode) | s::kSdma0Utcl1Cntl_RedoDelay.place(kUtcl1RedoDelay));
   }
@@ -236,6 +236,12 @@ SdmaStatus AmdNavi2xSdma::start(ArrayView<const SdmaRingMemory> rings, const Sdm
     }
     if (status != SdmaStatus::kOk) [[unlikely]] {
       stop();   // nothing stays enabled: the instances started before this one and this one are stopped again
+      // Steps 2 and 3 un-halted every instance on bare metal: the ones whose ring was not reached are halted again too.
+      for (uint32_t k = i + 1; k < n && !config.virtual_function; ++k) {
+        kernel::ScopedMutex later(state_[k].lock);
+        update(k, s::kSdma0Cntl, s::kSdma0Cntl_AutoCtxswEnable, 0);
+        update(k, s::kSdma0F32Cntl, s::kSdma0F32Cntl_Halt, 1);
+      }
       return status;
     }
   }

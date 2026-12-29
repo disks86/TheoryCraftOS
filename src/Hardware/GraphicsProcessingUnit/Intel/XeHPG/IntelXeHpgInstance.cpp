@@ -59,6 +59,7 @@ const char* failed_text(DeviceStep step) {
     case DeviceStep::EngineSetup: return "failed: engine setup";
     case DeviceStep::Compute: return "failed: compute engines";
     case DeviceStep::Interrupts: return "failed: interrupts";
+    case DeviceStep::DefaultContext: return "failed: default context recording";
     case DeviceStep::Power: return "failed: power management";
     case DeviceStep::Running: return "running (execlists)";
   }

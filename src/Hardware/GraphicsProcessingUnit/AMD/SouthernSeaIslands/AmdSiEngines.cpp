@@ -64,22 +64,27 @@ const char* engine_status_name(EngineStatus status) {
   return index < sizeof(kNames) / sizeof(kNames[0]) ? kNames[index] : "?";
 }
 
-// 7.7 step 3 for the bring-up: the RLC buffers of 15.3 programmed between the RLC reset and its registers, with the GFX7 gating set-up.
-// Clock and power gating themselves (15.1, 15.2) are not switched on here (checklist J4).
+// 7.7 step 3 for the bring-up: the RLC buffers of 15.3 programmed between the RLC reset and its registers, with the GFX7 gating set-up,
+// then power gating and clock gating (15.2, 15.1) in the drivers' order.
 class AmdSiEngines::RlcSetup final : public IAmdSiRlcGating {
  public:
-  RlcSetup(AmdSiRegisterAccess& access, const ChipInfo& info, const AmdSiRlcBuffers& buffers, const GfxConfig& config)
-      : access_(access), info_(info), buffers_(buffers), config_(config) {}
+  RlcSetup(AmdSiRegisterAccess& access, const ChipInfo& info, const AmdSiRlcBuffers& buffers, const GfxConfig& config, AmdSiGating& gating)
+      : access_(access), info_(info), buffers_(buffers), config_(config), gating_(gating) {}
   void init_gating() override {
     buffers_.program(access_);
     AmdSiRlcBuffers::program_gating_setup(access_, info_, config_);
+    gating_.init_power_gating(config_, buffers_.save_restore_gpu(), buffers_.clear_state_gpu());
+    gating_.init_clock_gating();
+    ran = true;
   }
+  bool ran = false;
 
  private:
   AmdSiRegisterAccess& access_;
   const ChipInfo& info_;
   const AmdSiRlcBuffers& buffers_;
   const GfxConfig& config_;
+  AmdSiGating& gating_;
 };
 
 AmdSiEngines::AmdSiEngines(allocators::IAllocator& allocator, const EngineContext& context)
@@ -93,6 +98,7 @@ AmdSiEngines::AmdSiEngines(allocators::IAllocator& allocator, const EngineContex
       ih_(*context.access, chip_info(context.identity.chip)),
       rlc_(*context.access, context.identity.chip),
       rlc_buffers_(context.identity.chip),
+      gating_(*context.access, context.identity.chip, GatingFeatures{}),
       cp_(*context.access, context.identity.chip),
       gfx_(*context.access, context.identity.chip),
       cp_rings_{{*context.access, 0}, {*context.access, 1}, {*context.access, 2}},
@@ -255,8 +261,14 @@ EngineStatus AmdSiEngines::start_interrupts(const EngineOptions& options, bool m
   ih_.disable();
   ih_.disable_all_sources(context_.display);
   // Step 2 (7.7): the RLC, with the buffers of 15.3 programmed in its gating step.
-  RlcSetup setup(access_, info_, rlc_buffers_, gfx_config_);
+  GatingFeatures features = gating_features(context_.identity.chip, options.gating_driver);
+  if (!options.clock_gating) features.clock = 0;
+  if (!options.power_gating) features.power = 0;
+  gating_.set_features(features);
+  report_.gating = features;
+  RlcSetup setup(access_, info_, rlc_buffers_, gfx_config_, gating_);
   report_.rlc = rlc_.start(context_.firmware->image(FirmwareKind::Rlc), context_.mc_seq_misc0, &setup);
+  gating_set_ = setup.ran;
   if (report_.rlc.status != RlcStartStatus::Started) [[unlikely]] return EngineStatus::RlcFailed;
   rlc_started_ = true;
   // Steps 3 to 8: bus mastering, then the ring.
@@ -381,6 +393,11 @@ void AmdSiEngines::stop() {
     (void)rlc_.stop();
     rlc_started_ = false;
   }
+  // 15.7: gating torn down after the RLC stop (power, then clock gating).
+  if (gating_set_) {
+    gating_.disable_gating();
+    gating_set_ = false;
+  }
   // The VM off before any table goes back (the GPU would walk freed memory).
   if (vm_enabled_) {
     vm_.disable();
@@ -479,6 +496,64 @@ bool AmdSiEngines::wait_timeline(driver::FenceTimeline* timeline, FenceRing ring
 bool AmdSiEngines::wait_fence(FenceRing ring, uint64_t fence, uint64_t timeout_us) {
   if (!fence_ring_exists(info_.generation, ring) || fence == 0) [[unlikely]] return false;
   return wait_timeline(nullptr, ring, fence, timeout_us);
+}
+
+// --- 11.5 compute dispatch ------------------------------------------------------------------------------------------------------------
+
+DispatchStatus AmdSiEngines::dispatch(FenceRing ring, const ComputeDispatch& request, uint64_t* fence) {
+  *fence = 0;
+  if (!running()) [[unlikely]] return DispatchStatus::NotRunning;
+  const Generation generation = info_.generation;
+  const bool queue = ring == FenceRing::Compute0 || ring == FenceRing::Compute1;
+  const bool cp = ring == FenceRing::Cp0 || ring == FenceRing::Cp1 || ring == FenceRing::Cp2;
+  if (!fence_ring_exists(generation, ring) || (!queue && !cp)) [[unlikely]] return DispatchStatus::WrongRing;
+  const DispatchRing kind = queue ? DispatchRing::ComputeQueue : DispatchRing::CpRing;
+  const RingKind ring_kind = queue ? RingKind::Compute : RingKind::Graphics;
+  const bool async = ring != FenceRing::Cp0;   // GFX6 rings 1 and 2 and the GFX7 queues (section 16)
+  const Chip chip = context_.identity.chip;
+
+  // Everything is encoded into this buffer first; the fence word is filled in under the ring's lock.
+  uint32_t words[256];
+  AmdSiPm4Writer writer(generation, ArrayView<uint32_t>(words, 256));
+  // 10.5 / 10.3: what the CPU wrote is visible, and the shader caches of VMID 0 hold nothing stale.
+  const uint8_t requester = queue ? hdp_flush_requester_bit(RingKind::Compute, 1, 0) : 0;
+  writer.hdp_flush(ring_kind, requester);
+  writer.flush_shader_caches(ring_kind, 0);
+  DispatchStatus status = write_compute_preamble(writer, chip, gfx_config_, request.border_color_base);
+  if (status == DispatchStatus::Ok) status = write_compute_state(writer, chip, request.program, request.grid, kind, async);
+  if (status == DispatchStatus::Ok) {
+    status = request.indirect ? write_dispatch_indirect(writer, request.grid, kind, request.indirect_arguments)
+                              : write_dispatch_direct(writer, request.grid);
+  }
+  if (status != DispatchStatus::Ok) [[unlikely]] return status;
+  if (!writer.ok()) [[unlikely]] return DispatchStatus::NoRoom;
+
+  const uint32_t index = static_cast<uint32_t>(ring);
+  kernel::ScopedMutex lock(submit_mutex_[index]);
+  // Room for the packets, the fence and the worst padding before a fence number is taken: once taken it must be written.
+  const uint32_t before_fence = writer.position();
+  writer.fence(ring_kind, fences_.address(ring), 0, true);
+  if (!writer.ok()) [[unlikely]] return DispatchStatus::NoRoom;
+  const uint32_t needed = writer.position() + 15;
+  AmdSiCpRing* cp_ring = cp ? &cp_rings_[index - static_cast<uint32_t>(FenceRing::Cp0)] : nullptr;
+  AmdSiComputeQueue* compute = queue ? &compute_[index - static_cast<uint32_t>(FenceRing::Compute0)] : nullptr;
+  const uint32_t free = cp_ring ? cp_ring->free_words() : compute->free_words();
+  if (free < needed) return DispatchStatus::RingFull;   // the engine has not caught up: an ordinary outcome
+  const uint64_t number = fences_.next(ring);
+  if (number == 0) [[unlikely]] return DispatchStatus::NotRunning;
+  // The fence again, now with its sequence (the same length: only the data word changes).
+  AmdSiPm4Writer tail(generation, ArrayView<uint32_t>(words, 256).subview(before_fence));
+  tail.fence(ring_kind, fences_.address(ring), AmdSiFences::sequence_word(number), true);
+  const ArrayView<const uint32_t> packets(words, before_fence + tail.position());
+  const bool submitted = cp_ring ? cp_ring->submit(packets) : compute->submit(packets);
+  if (!submitted) [[unlikely]] {
+    // Cannot happen after the room check unless the ring went away underneath (stop): the number taken will never be written, so
+    // the ring's outstanding fences fail rather than wait for ever.
+    fences_.abandon(ring);
+    return DispatchStatus::NotRunning;
+  }
+  *fence = number;
+  return DispatchStatus::Ok;
 }
 
 VmFault AmdSiEngines::last_vm_fault() const {

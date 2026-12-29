@@ -18,12 +18,10 @@
 
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpInstance.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpEngine.hpp"
-#include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpPcode.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpTables.hpp"
 
 namespace hardware::intel_xelp {
 
-using intel_mem::ForcewakeStatus;
 using intel_mem::MemStatus;
 
 // ---------------------------------------------------------------- configuration space
@@ -86,6 +84,7 @@ const char* IntelXeLpProbe::status() const { return owner_.status(); }
 bool IntelXeLpProbe::start() { return owner_.started(); }
 bool IntelXeLpProbe::resume() { return owner_.started(); }
 uint64_t IntelXeLpProbe::vram_bytes() const {
+  if (!owner_.started()) return 0;
   const XeLpMemory& m = owner_.memory();
   return m.has_local ? m.local.allocatable_bytes() : m.stolen.stolen_bytes;
 }
@@ -108,6 +107,31 @@ const char* IntelXeLpInstance::name() const {
   }
 }
 
+const char* IntelXeLpInstance::failure_text(XeLpGtStep step, MemStatus status) {
+  if (status == MemStatus::Dead) return step == XeLpGtStep::Pcode ? "the device does not answer (PCODE reads all-ones)" : "the device does not answer";
+  if (status == MemStatus::OutOfMemory) return "out of memory";
+  switch (step) {
+    case XeLpGtStep::Pcode: return status == MemStatus::NotReady ? "PCODE not initialised: probe deferred" : "PCODE start-up failed";
+    case XeLpGtStep::LocalMemory: return "memory layout invalid";
+    case XeLpGtStep::Forcewake: return status == MemStatus::NoWake ? "forcewake timed out" : "forcewake reset failed";
+    case XeLpGtStep::Fuses: return "fuses out of range";
+    case XeLpGtStep::Reset: return "the GT reset failed";
+    case XeLpGtStep::InterruptsOff: return "interrupts could not be disabled";
+    case XeLpGtStep::Ggtt: return status == MemStatus::Invalid ? "memory layout invalid" : "the GGTT could not be set up";
+    case XeLpGtStep::Pat: return "the PAT could not be programmed";
+    case XeLpGtStep::GtWorkarounds: return "GT workarounds did not stick";
+    case XeLpGtStep::Mocs: return "MOCS tables did not stick";
+    case XeLpGtStep::AddressSpaces: return "address spaces could not be restored";
+    case XeLpGtStep::Firmware: return status == MemStatus::NotReady ? "no GuC firmware: probe deferred" : "firmware load failed";
+    case XeLpGtStep::Engines: return "an engine did not start";
+    case XeLpGtStep::InterruptsOn: return "interrupts could not be enabled";
+    case XeLpGtStep::DefaultContexts: return status == MemStatus::Timeout ? "default context hung" : "default context image invalid";
+    case XeLpGtStep::Rc6: return "RC6 could not be set up";
+    case XeLpGtStep::Rps: return "RPS could not be set up";
+    default: return "GT bring-up failed";
+  }
+}
+
 bool IntelXeLpInstance::fail(const char* status) {
   status_ = status;
   release();
@@ -115,51 +139,14 @@ bool IntelXeLpInstance::fail(const char* status) {
 }
 
 void IntelXeLpInstance::release() {
-  if (forcewake_) forcewake_->put_now(forcewake_->domains());
-  pcode_.reset();
-  uncore_.reset();
-  forcewake_.reset();
-  bar0_ = nullptr;
+  if (gt_ && (gt_->running() || gt_->suspended())) (void)gt_->stop();
+  gt_.reset();
+  hardware_.reset();   // releases the wells and every GPU buffer
   if (command_changed_) {
     config_.write16(kPciCommand, saved_command_);
     command_changed_ = false;
   }
   started_ = false;
-}
-
-// 7.1 steps 2 to 4 and the memory probe, with every well held from step 3.
-bool IntelXeLpInstance::identify_gt() {
-  allocators::IAllocator& allocator = *context_.services.allocator;
-  driver::ITimeSource& time = *context_.services.time;
-  const intel_mem::IntelMemDevice device = mem_device(identity_);
-  forcewake_ = UniquePointer<intel_mem::IntelMemForcewake>::make(allocator, *bar0_, time, forcewake_config(identity_, nullptr));
-  if (!forcewake_) [[unlikely]] return fail("out of memory");
-  uncore_ = UniquePointer<intel_mem::IntelMemUncore>::make(allocator, *bar0_, time, *forcewake_, device);
-  pcode_ = UniquePointer<intel_mem::IntelMemPcode>::make(allocator, *bar0_, time, device);
-  if (!uncore_ || !pcode_) [[unlikely]] return fail("out of memory");
-  // 2. DG1: the PCODE start-up.
-  if (features_.discrete) {
-    XeLpPcode pcode(*bar0_, time, *pcode_);
-    const XeLpPcode::InitResult init = pcode.wait_dg1_init();
-    if (init == XeLpPcode::InitResult::Dead) [[unlikely]] return fail("the device does not answer (PCODE reads all-ones)");
-    if (init == XeLpPcode::InitResult::Defer) [[unlikely]] return fail("PCODE not initialised: probe deferred");
-    pcode_retried_ = init == XeLpPcode::InitResult::ReadyAfterRetry;
-  }
-  // 3. Forcewake reset, then every well.
-  const ForcewakeStatus reset = forcewake_->reset();
-  if (reset != ForcewakeStatus::Ok) [[unlikely]] return fail(reset == ForcewakeStatus::Dead ? "the device does not answer" : "forcewake reset failed");
-  if (!uncore_->start()) [[unlikely]] return fail("the device does not answer");
-  const ForcewakeStatus held = forcewake_->get(forcewake_->domains());
-  if (held != ForcewakeStatus::Ok) [[unlikely]] return fail(held == ForcewakeStatus::Dead ? "the device does not answer" : "forcewake timed out");
-  // 4. Fuses.
-  const MemStatus fuses = read_topology(*uncore_, identity_, &topology_);
-  if (fuses != MemStatus::Ok) [[unlikely]] return fail(fuses == MemStatus::Dead ? "the device does not answer" : "fuses out of range");
-  // 4.1: the memory layout (DG1: local memory from GSM/DSM; integrated: GGTT and stolen from config space).
-  const uint64_t bar2 = pci_bar_length(config_, kPciBar2);
-  const MemStatus memory = probe_memory(identity_, *uncore_, &config_, bar2, &memory_);
-  if (memory != MemStatus::Ok) [[unlikely]] return fail(memory == MemStatus::Dead ? "the device does not answer" : "memory layout invalid");
-  forcewake_->put_now(forcewake_->domains());
-  return true;
 }
 
 bool IntelXeLpInstance::start() {
@@ -176,40 +163,79 @@ bool IntelXeLpInstance::start() {
   if (bar0 == 0) [[unlikely]] return fail("no BAR 0");
   saved_command_ = config_.read16(kPciCommand);
   if (saved_command_ == 0xFFFFu) [[unlikely]] return fail("the device does not answer (configuration space)");
-  if ((saved_command_ & kPciMemoryEnable) == 0) {
-    config_.write16(kPciCommand, static_cast<uint16_t>(saved_command_ | kPciMemoryEnable));
+  // BAR 2 is sized while memory decode is still as the firmware left it (pci_bar_length turns decode off around the probe).
+  const uint64_t bar2 = pci_bar_length(config_, kPciBar2);
+  // Memory decode and bus mastering on (the engines read and write system memory); INTx masked while the unit polls.
+  const uint16_t command = static_cast<uint16_t>(saved_command_ | kPciMemoryEnable | kPciBusMaster | kPciInterruptDisable);
+  if (command != saved_command_) {
+    config_.write16(kPciCommand, command);
     command_changed_ = true;
   }
-  bar0_ = driver::driver_register_space(services, bar0, layout.register_bytes, mmio_storage_);
-  if (!bar0_) [[unlikely]] return fail("BAR 0 cannot be mapped");
-  if (!identify_gt()) [[unlikely]] return false;
-  status_ = identity_.stepping_beyond_table ? "identified (revision above the stepping table)" : "identified";
+  driver::IRegisterSpace* registers = driver::driver_register_space(services, bar0, layout.register_bytes, mmio_storage_);
+  if (!registers) [[unlikely]] return fail("BAR 0 cannot be mapped");
+  driver::IRegisterSpace* gtt = driver::driver_register_space(services, bar0 + layout.ggtt_offset, layout.ggtt_window_bytes, gtt_storage_);
+  if (!gtt) [[unlikely]] return fail("the GGTT half of BAR 0 cannot be mapped");
+
+  XeLpGtHardwareConfig hc;
+  hc.identity = identity_;
+  hc.registers = registers;
+  hc.gtt = gtt;
+  hc.config = &config_;
+  hc.bar2_bytes = bar2;
+  hc.time = services.time;
+  hc.allocator = services.allocator;
+  hc.firmware = services.firmware;   // the GuC and HuC files of section 8 (null: a GuC-submission part defers)
+  hardware_ = UniquePointer<IntelXeLpGtHardware>::make(*services.allocator, hc);
+  if (!hardware_) [[unlikely]] return fail("out of memory");
+  if (const MemStatus st = hardware_->prepare(); st != MemStatus::Ok) [[unlikely]] return fail(failure_text(XeLpGtStep::None, st));
+  gt_ = UniquePointer<IntelXeLpGt>::make(*services.allocator, *hardware_);
+  if (!gt_) [[unlikely]] return fail("out of memory");
+  // 7.1 steps 2 to 15.
+  if (const MemStatus st = gt_->initialize(); st != MemStatus::Ok) [[unlikely]] {
+    pcode_retried_ = hardware_->pcode_retried();
+    return fail(failure_text(gt_->failed_step(), st));
+  }
+  topology_ = hardware_->topology();
+  memory_ = hardware_->memory();
+  pcode_retried_ = hardware_->pcode_retried();
+  if (gt_->reset_at_start()) status_ = "running (reset a GT left running)";
+  else status_ = identity_.stepping_beyond_table ? "running (revision above the stepping table)" : "running";
   started_ = true;
   return true;
 }
 
 void IntelXeLpInstance::stop() {
-  if (!started_ && !forcewake_ && !command_changed_) return;
+  if (!started_ && !hardware_ && !command_changed_) return;
   release();
   status_ = "stopped";
 }
 
 bool IntelXeLpInstance::suspend() {
-  // Nothing is enabled on the GPU (no interrupts, no engines): only the wells, which are released already.
-  if (forcewake_) forcewake_->put_now(forcewake_->domains());
+  if (!started_ || !gt_) return true;
+  // 15.5 suspend (not suspend-to-idle: the host's suspend powers the device down).
+  const MemStatus st = gt_->suspend(false);
+  if (st != MemStatus::Ok) [[unlikely]] {
+    status_ = failure_text(gt_->failed_step(), st);
+    return false;   // the GT is still running (a DG1 local-memory save failed)
+  }
+  status_ = "suspended";
   return true;
 }
 
 bool IntelXeLpInstance::resume() {
-  if (!started_) return true;
-  // The configuration space may have lost the memory decode bit over the sleep.
-  if (command_changed_) config_.write16(kPciCommand, static_cast<uint16_t>(saved_command_ | kPciMemoryEnable));
-  // 15.5 resume: forcewake state cleared first (6.1); a device that no longer answers is lost.
-  if (forcewake_->reset() != ForcewakeStatus::Ok || !uncore_->start()) [[unlikely]] {
-    status_ = "lost over the sleep";
+  if (!started_ || !gt_) return true;
+  // The configuration space may have lost the command bits over the sleep.
+  if (command_changed_) config_.write16(kPciCommand, static_cast<uint16_t>(saved_command_ | kPciMemoryEnable | kPciBusMaster | kPciInterruptDisable));
+  // 15.5 resume.
+  const MemStatus st = gt_->resume();
+  if (st != MemStatus::Ok) [[unlikely]] {
+    status_ = st == MemStatus::Dead ? "lost over the sleep" : failure_text(gt_->failed_step(), st);
+    const char* text = status_;
     release();
+    status_ = text;
     return false;
   }
+  status_ = "running";
   return true;
 }
 

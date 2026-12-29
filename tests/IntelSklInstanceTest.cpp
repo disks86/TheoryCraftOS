@@ -125,7 +125,9 @@ void test_cold_start() {
   IntelSklInstance* instance = start_on(board, registry, host);
   CHECK(instance != nullptr);
   if (!instance) return;
-  CHECK(strcmp(instance->status(), "running (polling: no message interrupt)") == 0);
+  // This board has no display model (IntelSklDisplayTest has one): the display does not come up, the GT runs on without it.
+  CHECK(strcmp(instance->status(), "running (polling: no message interrupt; no display)") == 0);
+  CHECK(instance->display() == nullptr && instance->panel() == nullptr && instance->display_step() != SklDisplayStep::Running);
   CHECK(strcmp(instance->name(), "Intel(R) HD Graphics 530") == 0);
   CHECK((board.pci().command() & 0x6) == 0x6);
   IntelSklGt* gt = instance->gt();
@@ -190,7 +192,9 @@ void test_cold_start() {
   bar0.clear_log();
   const size_t before = board.submissions().size();
   CHECK(instance->resume());
-  CHECK(strcmp(instance->status(), "running (polling: no message interrupt)") == 0);
+  // This board has no display model (IntelSklDisplayTest has one): the display does not come up, the GT runs on without it.
+  CHECK(strcmp(instance->status(), "running (polling: no message interrupt; no display)") == 0);
+  CHECK(instance->display() == nullptr && instance->panel() == nullptr && instance->display_step() != SklDisplayStep::Running);
   const auto after = board.submissions();
   CHECK(after.size() == before + 4);
   if (after.size() == before + 4) {
@@ -229,7 +233,7 @@ void test_message_interrupt() {
   IntelSklInstance* instance = static_cast<IntelSklInstance*>(owned.get());
   instance->set_message_destination(0);   // APIC 0
   CHECK(instance->start());
-  CHECK(strcmp(instance->status(), "running") == 0);
+  CHECK(strcmp(instance->status(), "running (no display)") == 0);
   CHECK(board.pci().msi_enabled());
   CHECK(board.pci().get32(0x94) == 0xFEE00000u);
   instance->stop();
@@ -461,6 +465,41 @@ void test_broxton() {
   CHECK(board.arena().live_device_allocations() == 0);
 }
 
+// I7: the GuC wanted, but no file system to read its file from (DriverServices::firmware null). The GT runs on execlists, the GuC never
+// touched; the GGTT kept below 0xFEE00000 and above the WOPCM for it; HUC_STATUS says -ENOPKG. (The load itself: IntelSklUcTest.)
+void test_guc_without_files() {
+  FakeIntelSklBoard board(0x1912, 0x7);
+  DriverRegistry registry;
+  register_intel_skl(registry);
+  UniquePointer<hardware::driver::IDriverInstance> made = registry.by_name("intel-skl")->create(board.context());
+  CHECK(made != nullptr);
+  if (!made) return;
+  IntelSklInstance* instance = static_cast<IntelSklInstance*>(made.get());
+  instance->options().uc.load = true;
+  CHECK(instance->start());
+  IntelSklGt* gt = instance->gt();
+  CHECK(gt && gt->running());
+  if (!gt) return;
+  CHECK(gt->uc_state() == hardware::intel_skl::SklUcState::Missing && gt->uc() != nullptr && gt->huc_status() == -65);
+  CHECK(board.bar0().writes_to(0xC064).empty() && board.bar0().writes_to(0xC050).empty());   // no shim, no WOPCM written
+  const hardware::intel_mem::I915DeviceFacts* facts = instance->i915();
+  CHECK(facts && facts->huc_status == -65);
+  CHECK(instance->suspend() && instance->resume() && gt->running() && gt->uc_state() == hardware::intel_skl::SklUcState::Missing);
+  CHECK(gt->reset_gt() == MemStatus::Ok && gt->running());
+  gt->service();   // nothing asked: nothing done
+  CHECK(gt->uc_resets() == 0);
+  instance->stop();
+  CHECK(instance->gt() == nullptr && board.arena().live_device_allocations() == 0);
+  CHECK(board.bar0().violations().empty());
+  // Not wanted (the default): no GuC object at all, -EOPNOTSUPP.
+  FakeIntelSklBoard plain(0x1912, 0x7);
+  DriverRegistry other;
+  DriverHost host(other, plain.services());
+  IntelSklInstance* running = start_on(plain, other, host);
+  CHECK(running && running->gt() && running->gt()->uc() == nullptr && running->i915() && running->i915()->huc_status == -95);
+  host.stop_all();
+}
+
 }  // namespace
 
 int main() {
@@ -469,6 +508,7 @@ int main() {
   test_message_interrupt();
   test_failures();
   test_broxton();
+  test_guc_without_files();
   test_gvt_guest(false);
   test_gvt_guest(true);
   test_allocation_failures(false);

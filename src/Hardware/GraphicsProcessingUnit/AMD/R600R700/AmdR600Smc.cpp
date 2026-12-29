@@ -203,4 +203,12 @@ AmdR600SmcStatus AmdR600Smc::send(AmdR600SmcMessage message, uint64_t timeout_us
   return AmdR600SmcStatus::Ok;
 }
 
+AmdR600SmcStatus AmdR600Smc::wait_inactive(uint64_t timeout_us) {
+  if (!present()) [[unlikely]] return AmdR600SmcStatus::NoSmc;
+  const bool stopped = driver::IRegisterSpace::poll(mmio_.time(), timeout_us, 1, [&] {
+    return r7::kSmcIo_SmcStopMode.take(mmio_.read(r7::kSmcIo)) != 0;
+  });
+  return stopped ? AmdR600SmcStatus::Ok : AmdR600SmcStatus::Timeout;
+}
+
 }  // namespace hardware::amd_r600

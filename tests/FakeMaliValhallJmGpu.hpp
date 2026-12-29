@@ -54,6 +54,7 @@
 //     PRFCNT_CONFIG mode 0, or one that does not translate, is a violation and writes nothing (switch `sample_writes` off: the bit only).
 #pragma once
 #include <stdint.h>
+#include <string.h>
 #include <algorithm>
 #include <functional>
 #include <mutex>
@@ -68,8 +69,40 @@
 
 namespace drivertest {
 
+// The tile buffers of one fragment job, handed to a shading model (FakeMaliValhallJmShading.hpp) that bins the primitives of the job's Tiler
+// Context, runs the frame shaders and the fragment programs, and writes the results into these buffers. The GPU model fills them first (clear
+// values, the depth preload, the test-program colour preload) and writes them back afterwards: every pixel of a tile the shading model marks dirty,
+// and clean tiles where the target's Clean Tile Write Enable is set.
+struct MaliValhallJmTileBuffers {
+  uint32_t width = 0, height = 0, tile_size = 16;
+  uint32_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;   // the job's pixels inside the framebuffer's bounding box
+  uint32_t render_targets = 0;
+  std::vector<uint8_t>* colour[8] = {};    // RGBA8 tile-buffer contents per framebuffer pixel (internal R8G8B8A8); null: a target not modelled
+  std::vector<float>* depth = nullptr;     // per framebuffer pixel; null without a modelled depth buffer
+  std::vector<uint8_t>* dirty = nullptr;   // one byte per tile, row-major, tiles_x() per row
+  uint32_t pre_frame[2] = {}, post_frame = 0;
+  uint64_t frame_shader_dcds = 0;
+  uint32_t unmodelled = 0;                 // things the shading model met and could not model (added to FragmentSeen::unmodelled_targets)
+  uint32_t tiles_x() const { return (width + tile_size - 1) / tile_size; }
+};
+
+// A shading model attached to the GPU model (FakeMaliValhallJmGpu::shading). Both calls answer 0, an exception code, or kShadingMemoryFault with
+// the translation fault's code in *code and its address in *fault_at.
+inline constexpr uint32_t kShadingMemoryFault = 0xFFFFFFFFu;
+class IFakeMaliValhallJmShading {
+ public:
+  virtual ~IFakeMaliValhallJmShading() = default;
+  // A malloc vertex job the GPU model has checked: shade its vertices and bin its primitives into the job's Tiler Context.
+  virtual uint32_t vertex_job(uint32_t as, uint64_t job, const uint8_t (&record)[384], uint32_t* code, uint64_t* fault_at) = 0;
+  // A fragment job: the primitives binned into `tiler` (0: none) and the frame shaders the GPU model does not run itself.
+  virtual uint32_t fragment_job(uint32_t as, uint64_t tiler, MaliValhallJmTileBuffers& buffers, uint32_t* code, uint64_t* fault_at) = 0;
+};
+
 class FakeMaliValhallJmGpu {
  public:
+  // Set by a test that runs compiled programs (FakeMaliValhallJmShading.hpp); null: malloc vertex jobs are only checked, nothing is binned.
+  IFakeMaliValhallJmShading* shading = nullptr;
+  void report_violation(const std::string& text) { violation(text); }
   struct Config {
     uint32_t gpu_id = 0x90010010;          // G57 r0p1
     uint32_t l2_features = 0x07120206, tiler_features = 0x809, mem_features = 0x0, mmu_features = 0x2830, thread_features = 0x40046000;
@@ -595,7 +628,8 @@ class FakeMaliValhallJmGpu {
   // has, a non-zero count, indices with an index type (and the index range readable) and none without, restart only when indexed, a 64-byte aligned
   // Tiler Context that reads, the allocation strides of 11.5 (packet = attribute + 16 with a varying shader, else 16 and 0), the Draw record's
   // vertex packet flag, Shader Programs of the vertex stage for the position (warp limit half) and varying (full) environments, the fragment
-  // environment's program of the fragment stage, a Depth/stencil descriptor, and the blend descriptors. No vertex is shaded and nothing is binned.
+  // environment's program of the fragment stage, a Depth/stencil descriptor, and the blend descriptors. Without `shading` no vertex is shaded and
+  // nothing is binned; with it the shading model runs the programs and bins the triangles for the fragment job.
   struct MallocVertexSeen {
     uint32_t draw_mode, index_type, point_size_format, index_count, instance_count, instance_offset;
     int32_t base_vertex;
@@ -708,34 +742,108 @@ class FakeMaliValhallJmGpu {
           const uint32_t ran = run_preload(as, dcd, seen.width, seen.height, min_x, min_y, max_x, max_y, preload, &seen.preloaded_pixels, &code,
                                        &fault_at);
           if (ran == kMemoryFault) return memory_fault(fault_at);
-          if (ran != 0) return ran;
+          if (ran == kCompiledProgram) preload.clear();
+          else if (ran != 0) return ran;
         }
       }
     }
     uint64_t offset = fbd + 128;
     uint64_t written = 0;
-    // Depth and stencil.
+    const uint32_t tile = seen.tile_size >= 16 && seen.tile_size <= 256 ? seen.tile_size : 16;
+    MaliValhallJmTileBuffers buffers;
+    buffers.width = seen.width;
+    buffers.height = seen.height;
+    buffers.tile_size = tile;
+    buffers.min_x = min_x;
+    buffers.min_y = min_y;
+    buffers.max_x = max_x;
+    buffers.max_y = max_y;
+    buffers.render_targets = rt_count;
+    buffers.pre_frame[0] = seen.pre_frame[0];
+    buffers.pre_frame[1] = seen.pre_frame[1];
+    buffers.post_frame = seen.post_frame;
+    buffers.frame_shader_dcds = seen.frame_shader_dcds;
+    std::vector<uint8_t> dirty(uint64_t{buffers.tiles_x()} * ((seen.height + tile - 1) / tile), 0);
+    buffers.dirty = &dirty;
+    auto tile_dirty = [&](uint32_t x, uint32_t y) { return dirty[uint64_t{y / tile} * buffers.tiles_x() + x / tile] != 0; };
+    // Depth and stencil: the depth tile buffer (D32 at Z Clear, or preloaded from memory with Z Preload Enable).
+    uint8_t ext[64] = {};
+    bool depth_modelled = false, zs_clean_write = false;
+    std::vector<float> depth;
     if (seen.extension) {
-      uint8_t ext[64] = {};
       if (!gpu_read(as, offset, ext, 64, &code)) return memory_fault(offset);
-      const bool clean_write = field(ext, 31, 1) != 0;
+      zs_clean_write = field(ext, 31, 1) != 0;
       const uint32_t zs_format = static_cast<uint32_t>(field(ext, 0, 4)), zs_block = static_cast<uint32_t>(field(ext, 4, 4));
-      const uint32_t s_format = static_cast<uint32_t>(field(ext, 16, 4)), s_block = static_cast<uint32_t>(field(ext, 20, 4));
-      if (field(params, 402, 1) && clean_write && zs_format != 0) {
-        if (zs_format == 14 && (zs_block == 1 || zs_block == 2) && field(ext, 8, 2) == 0) {
+      depth_modelled = zs_format == 14 && (zs_block == 1 || zs_block == 2) && field(ext, 8, 2) == 0;
+      if (depth_modelled) {
+        const uint32_t clear_bits = static_cast<uint32_t>(field(params, 416, 32));
+        float clear;
+        memcpy(&clear, &clear_bits, 4);
+        depth.assign(uint64_t{seen.width} * seen.height, clear);
+        if (field(params, 403, 1)) {   // Z Preload Enable
           const uint64_t base = field(ext, 256, 64), stride = field(ext, 320, 32);
-          const uint32_t clear = static_cast<uint32_t>(field(params, 416, 32));
           for (uint32_t y = min_y; y <= max_y; ++y)
             for (uint32_t x = min_x; x <= max_x; ++x) {
               const uint64_t va = surface_address(zs_block, base, stride, 4, x, y);
-              if (!gpu_write(as, va, clear, 4, &code)) return memory_fault(va);
-              ++written;
+              uint32_t bits = 0;
+              if (!gpu_read32(as, va, &bits, &code)) return memory_fault(va);
+              memcpy(&depth[uint64_t{y} * seen.width + x], &bits, 4);
             }
-        } else {
-          ++seen.unmodelled_targets;
         }
+        buffers.depth = &depth;
+      } else if (zs_format != 0 && (field(params, 403, 1) || field(params, 402, 1))) {
+        ++seen.unmodelled_targets;
       }
-      if (field(params, 392, 1) && clean_write && s_format != 0) {
+    }
+    // Colour: internal R8G8B8A8 targets written back to R8 .. R8G8B8A8 get a tile buffer, starting at the clear value (or the test preload).
+    static constexpr uint32_t kRawBytes[16] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256};
+    uint8_t rts[8][64] = {};
+    std::vector<uint8_t> colour[8];
+    const uint64_t rt_base = offset + (seen.extension ? 64 : 0);
+    for (uint32_t i = 0; i < rt_count && i < 8; ++i) {
+      const uint64_t va = rt_base + 64ull * i;
+      if (!gpu_read(as, va, rts[i], 64, &code)) return memory_fault(va);
+      const uint8_t* rt = rts[i];
+      const uint32_t internal_offset = static_cast<uint32_t>(field(rt, 4, 12)) << 4;
+      const uint32_t internal = static_cast<uint32_t>(field(rt, 26, 6));
+      const uint32_t tib_bytes = internal >= 32 && internal <= 36 ? (1u << (internal - 32)) : internal == 18 ? 8 : internal == 16 ? 2 : 4;
+      if (uint64_t{internal_offset} + uint64_t{tib_bytes} * seen.sample_count * seen.tile_size > seen.colour_allocation)
+        violation("render target's tile-buffer space beyond the colour buffer allocation");
+      const uint32_t writeback = static_cast<uint32_t>(field(rt, 35, 5)), block = static_cast<uint32_t>(field(rt, 40, 4));
+      if (internal != 1 || writeback < 16 || writeback > 19 || (block != 1 && block != 2) || field(rt, 44, 2) != 0) continue;
+      if (i == 0 && !preload.empty()) {
+        colour[i] = preload;
+      } else {
+        colour[i].assign(uint64_t{seen.width} * seen.height * 4, 0);
+        for (uint64_t p = 0; p < uint64_t{seen.width} * seen.height; ++p)
+          for (uint32_t c = 0; c < 4; ++c) colour[i][p * 4 + c] = static_cast<uint8_t>(field(rt, 384 + 8 * c, 8));
+      }
+      buffers.colour[i] = &colour[i];
+    }
+    if (shading != nullptr) {
+      uint64_t fault_at = 0;
+      const uint32_t result = shading->fragment_job(as, seen.tiler, buffers, &code, &fault_at);
+      seen.unmodelled_targets += buffers.unmodelled;
+      if (result == kMemoryFault) return memory_fault(fault_at);
+      if (result != 0) return result;
+    }
+    // Write back depth (D32) and stencil (the S8 clear only).
+    if (seen.extension) {
+      const uint32_t zs_block = static_cast<uint32_t>(field(ext, 4, 4));
+      if (field(params, 402, 1) && depth_modelled) {
+        const uint64_t base = field(ext, 256, 64), stride = field(ext, 320, 32);
+        for (uint32_t y = min_y; y <= max_y; ++y)
+          for (uint32_t x = min_x; x <= max_x; ++x) {
+            if (!zs_clean_write && !tile_dirty(x, y)) continue;
+            const uint64_t va = surface_address(zs_block, base, stride, 4, x, y);
+            uint32_t bits;
+            memcpy(&bits, &depth[uint64_t{y} * seen.width + x], 4);
+            if (!gpu_write(as, va, bits, 4, &code)) return memory_fault(va);
+            ++written;
+          }
+      }
+      const uint32_t s_format = static_cast<uint32_t>(field(ext, 16, 4)), s_block = static_cast<uint32_t>(field(ext, 20, 4));
+      if (field(params, 392, 1) && zs_clean_write && s_format != 0) {
         if (s_format == 1 && (s_block == 1 || s_block == 2) && field(ext, 24, 2) == 0) {
           const uint64_t base = field(ext, 384, 64), stride = field(ext, 448, 32);
           const uint32_t clear = static_cast<uint32_t>(field(params, 384, 8));
@@ -749,21 +857,14 @@ class FakeMaliValhallJmGpu {
           ++seen.unmodelled_targets;
         }
       }
-      offset += 64;
     }
-    // Colour.
-    static constexpr uint32_t kRawBytes[16] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256};
-    for (uint32_t i = 0; i < rt_count; ++i, offset += 64) {
-      uint8_t rt[64] = {};
-      if (!gpu_read(as, offset, rt, 64, &code)) return memory_fault(offset);
-      const uint32_t internal_offset = static_cast<uint32_t>(field(rt, 4, 12)) << 4;
-      const uint32_t internal = static_cast<uint32_t>(field(rt, 26, 6));
-      const uint32_t tib_bytes = internal >= 32 && internal <= 36 ? (1u << (internal - 32)) : internal == 18 ? 8 : internal == 16 ? 2 : 4;
-      if (uint64_t{internal_offset} + uint64_t{tib_bytes} * seen.sample_count * seen.tile_size > seen.colour_allocation)
-        violation("render target's tile-buffer space beyond the colour buffer allocation");
+    // Write back colour: dirty tiles always, clean tiles with Clean Tile Write Enable (or a test preload without Clean Fragment Write).
+    for (uint32_t i = 0; i < rt_count && i < 8; ++i) {
+      const uint8_t* rt = rts[i];
       const bool preloaded = i == 0 && !preload.empty();
-      // Not written, or a clean tile that is not written back (a preload with Clean Fragment Write leaves the tile clean).
-      if (field(rt, 32, 1) == 0 || (field(rt, 63, 1) == 0 && !(preloaded && !preload_clean_write))) continue;
+      if (field(rt, 32, 1) == 0) continue;   // Write Enable
+      const bool write_clean = field(rt, 63, 1) != 0 || (preloaded && !preload_clean_write);
+      const uint32_t internal = static_cast<uint32_t>(field(rt, 26, 6));
       const uint32_t writeback = static_cast<uint32_t>(field(rt, 35, 5));
       const uint32_t block = static_cast<uint32_t>(field(rt, 40, 4));
       const uint32_t msaa = static_cast<uint32_t>(field(rt, 44, 2));
@@ -775,25 +876,25 @@ class FakeMaliValhallJmGpu {
       uint32_t bpp = 0;
       if (internal == 1 && writeback >= 16 && writeback <= 19) {
         bpp = writeback - 15;
-        for (uint32_t slot = 0; slot < bpp; ++slot) {
-          const uint32_t channel = (swizzle >> (3 * slot)) & 7;
-          pixel[slot] = channel < 4 ? clear[channel] : channel == 5 ? 0xFF : 0;
-        }
       } else if (internal >= 32 && internal <= 36 && writeback < 8) {
         bpp = kRawBytes[writeback];
         for (uint32_t b = 0; b < bpp; ++b) pixel[b] = clear[b];
       }
+      bool any_dirty = false;
+      for (uint8_t d : dirty) any_dirty |= d != 0;
+      if (!write_clean && !any_dirty) continue;
       if (bpp == 0 || (block != 1 && block != 2) || msaa != 0) { ++seen.unmodelled_targets; continue; }
       if (block == 2 && stride < uint64_t{seen.width} * bpp) violation("linear render target row stride below width x bytes per pixel");
-      if (preloaded && !(internal == 1 && writeback >= 16 && writeback <= 19)) { ++seen.unmodelled_targets; continue; }
+      if (buffers.colour[i] == nullptr && (preloaded || any_dirty)) { ++seen.unmodelled_targets; continue; }
       for (uint32_t y = min_y; y <= max_y; ++y)
         for (uint32_t x = min_x; x <= max_x; ++x) {
+          if (!write_clean && !tile_dirty(x, y)) continue;
           const uint64_t va = surface_address(block, base, stride, bpp, x, y);
-          if (preloaded) {
-            const uint8_t* tile = &preload[(uint64_t{y} * seen.width + x) * 4];
+          if (buffers.colour[i] != nullptr) {
+            const uint8_t* tib = &colour[i][(uint64_t{y} * seen.width + x) * 4];
             for (uint32_t slot = 0; slot < bpp; ++slot) {
               const uint32_t channel = (swizzle >> (3 * slot)) & 7;
-              pixel[slot] = channel < 4 ? tile[channel] : channel == 5 ? 0xFF : 0;
+              pixel[slot] = channel < 4 ? tib[channel] : channel == 5 ? 0xFF : 0;
             }
           }
           for (uint32_t b = 0; b < bpp; ++b)
@@ -808,7 +909,8 @@ class FakeMaliValhallJmGpu {
     return 0;
   }
 
-  static constexpr uint32_t kMemoryFault = 0xFFFFFFFFu;   // a helper's "translation fault at *fault_at" (code in *code)
+  static constexpr uint32_t kMemoryFault = kShadingMemoryFault;   // a helper's "translation fault at *fault_at" (code in *code)
+  static constexpr uint32_t kCompiledProgram = 0xFFFFFFFEu;       // run_preload: not a test program; the shading model runs it
   // Helpers report a translation fault through *fault_at (a local of the job being run: slots run concurrently).
   bool read_or_fault(uint32_t as, uint64_t va, uint8_t* out, uint32_t bytes, uint32_t* code, uint64_t* fault_at) {
     if (gpu_read(as, va, out, bytes, code)) return true;
@@ -857,6 +959,7 @@ class FakeMaliValhallJmGpu {
     const uint64_t binary = field(program, 64, 64);
     if (binary == 0) return 0x58;
     if (!read_or_fault(as, binary, code_bytes, 16, code, fault_at)) return kMemoryFault;
+    if (field(code_bytes, 0, 32) != kFakeProgramMagic && shading != nullptr) return kCompiledProgram;   // the shading model runs it
     if (field(code_bytes, 0, 32) != kFakeProgramMagic || field(code_bytes, 32, 32) != kFakeOpPreloadTexture) return 0x58;
     const uint32_t handle = static_cast<uint32_t>(field(code_bytes, 64, 32));
     const uint64_t table = resources & ~uint64_t{63};
@@ -1033,6 +1136,9 @@ class FakeMaliValhallJmGpu {
     }
     result = check_fragment_draw(as, draw, "draw", &code, &fault_at);
     if (result == kMemoryFault) return memory_fault(fault_at);
+    if (result != 0 || shading == nullptr) return result;
+    result = shading->vertex_job(as, job, rec, &code, &fault_at);
+    if (result == kShadingMemoryFault) return memory_fault(fault_at);
     return result;
   }
 

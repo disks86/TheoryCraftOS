@@ -62,6 +62,7 @@ struct QueueTopologyOptions {
   bool rs64 = false;                               // RS64 CP firmware: one gfx pipe (3)
   bool tmz = false;                                // protected content on: one gfx pipe (3)
   uint32_t compute_rings = kMaxKernelComputeRings; // kernel compute rings wanted (at most 8)
+  bool kernel_queues_disabled = false;             // user queues only (16.5 `amdgpu_user_queue` = 2): one gfx ring
 };
 
 struct KernelQueueTopology {
@@ -70,7 +71,7 @@ struct KernelQueueTopology {
   KernelQueueSlot gfx[kMaxKernelGfxRings];
   KernelQueueSlot compute[kMaxKernelComputeRings];
 };
-// 3: two gfx rings only on a part with two gfx pipes when neither RS64 nor TMZ restricts it to one (one ring per pipe, queue 0); up to 8
+// 3, 16.5: two gfx rings only on a part with two gfx pipes when neither RS64, TMZ nor disabled kernel queues restrict it to one (one ring per pipe, queue 0); up to 8
 // compute rings on ME 1, spread across the four pipes (ring i on pipe i % pipes, queue i / pipes), so that each pipe keeps the lowest
 // ceil(rings / pipes) queues (the HQD masks of 10.2). Doorbells from 4.1. Empty for more than 8 compute rings or more than the pipes hold.
 [[nodiscard]] Optional<KernelQueueTopology> kernel_queue_topology(const ChipInfo& chip, const QueueTopologyOptions& options);

@@ -21,13 +21,20 @@
 // interrupt lines: one PCI match per device ID of section 1 and nothing else, the factory's refusals, start (identification from the
 // configuration space, decoding and bus mastering, the split BAR 0, the aperture, MSI or polling), work through the instance's GT, an
 // interrupt delivered through the MSI line, the probe, suspend and resume, every start failure leaving the function as it was found,
-// and the heartbeat thread finding a hang.
+// the heartbeat thread finding a hang, and the display (section 12, 14.4, 15.3) through a fake display part: the firmware range read
+// before the GT's GGTT is set up and kept off the scratch page, the GT up with the master register display-owned, interrupts through
+// the display's handler, suspend before the GT and resume after it, every display failure leaving the GT running standalone; and the
+// video engines (section 13, 15.3) through a fake video part (made after the GT, suspended before it and resumed after it, shut down
+// before it stops, dropped when it does not initialize) and through the real device (MPEG-2 sessions, memory given back at stop).
 #include <stdio.h>
+#include <string>
 #include <vector>
 #include "DmaArena.hpp"
 #include "FakeIntelGen8Gpu.hpp"
 #include "FakeInterruptLines.hpp"
+#include "Hardware/GraphicsProcessingUnit/FramebufferGpu.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Instance.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Video.hpp"
 
 using namespace hardware::intel_gen8;
 using namespace hardware::intel_mem;
@@ -323,6 +330,244 @@ void test_start_failures() {
   }
 }
 
+// --- The display part
+
+// A picture object the fake part offers upward.
+class Screen final : public hardware::FramebufferGpu {
+ public:
+  const char* name() const override { return "fake screen"; }
+  bool initialize() override { return true; }
+  void shutdown() override {}
+  uint32_t mode_count() const override { return 0; }
+  bool mode_info(uint32_t, hardware::DisplayMode*) const override { return false; }
+  uint32_t current_mode() const override { return 0; }
+  bool set_mode(uint32_t) override { return false; }
+};
+
+// What the fake part was asked, in order, and what it answers.
+struct PartScript {
+  std::vector<std::string> log;
+  Gen8FirmwareScanout firmware;
+  bool fail_start = false, fail_suspend = false, fail_resume = false, null_part = false;
+  bool gt_ready_at_start = false, gt_display_owned_at_start = false, gt_running_at_stop = false;
+  uint32_t interrupts = 0, services = 0;
+  Gen8DisplayContext context;
+  Screen screen;
+};
+PartScript* g_script = nullptr;
+
+// Behaves as IntelGen8Display does towards the GT: takes nothing itself (the instance started the GT display-owned), sets the master
+// enable when it "installs", writes it 0 when it "uninstalls" and hands it back to the GT, and runs the 14.4 Broadwell order in its
+// handler (master off, the GT's half, master on).
+class FakePart final : public IIntelGen8DisplayPart {
+ public:
+  Gen8FirmwareScanout firmware_scanout() override {
+    g_script->log.push_back("firmware");
+    return g_script->firmware;
+  }
+  bool start(IntelGen8Gt& gt) override {
+    g_script->log.push_back("start");
+    g_script->gt_ready_at_start = gt.running();
+    g_script->gt_display_owned_at_start = !gt.standalone_interrupts();
+    gt_ = &gt;
+    if (g_script->fail_start) {
+      (void)gt.set_standalone_interrupts(true);
+      return false;
+    }
+    install();
+    running_ = true;
+    return true;
+  }
+  void stop() override {
+    if (!running_) return;
+    g_script->log.push_back("stop");
+    g_script->gt_running_at_stop = gt_->running();
+    gt_->uncore().raw_write32(0x44200, 0);
+    (void)gt_->set_standalone_interrupts(true);
+    running_ = false;
+  }
+  bool running() const override { return running_; }
+  bool suspend() override {
+    g_script->log.push_back("suspend");
+    gt_->uncore().raw_write32(0x44200, 0);
+    return !g_script->fail_suspend;
+  }
+  bool resume() override {
+    g_script->log.push_back("resume");
+    if (g_script->fail_resume) return false;
+    install();
+    return true;
+  }
+  bool handle_interrupt() override {
+    hardware::intel_mem::IntelMemUncore& u = gt_->uncore();
+    const uint32_t master = u.raw_read32(0x44200) & ~0x80000000u;
+    if (master == 0) return false;
+    u.raw_write32(0x44200, 0);
+    const bool ours = gt_->interrupts().gt_interrupt(master);
+    u.raw_write32(0x44200, 0x80000000u);
+    __atomic_add_fetch(&g_script->interrupts, 1u, __ATOMIC_ACQ_REL);
+    return ours;
+  }
+  bool take_service_request() override { return true; }
+  bool service() override {
+    __atomic_add_fetch(&g_script->services, 1u, __ATOMIC_ACQ_REL);
+    return false;
+  }
+  hardware::IGraphicsProcessingUnit* device() override { return running_ ? &g_script->screen : nullptr; }
+  const char* error() const override { return "fake failure"; }
+
+ private:
+  void install() { gt_->uncore().raw_write32(0x44200, 0x80000000u); }
+  IntelGen8Gt* gt_ = nullptr;
+  bool running_ = false;
+};
+
+UniquePointer<IIntelGen8DisplayPart> make_fake_part(const Gen8DisplayContext& context) {
+  g_script->context = context;
+  g_script->log.push_back("make");
+  if (g_script->null_part) return UniquePointer<IIntelGen8DisplayPart>();
+  return UniquePointer<IIntelGen8DisplayPart>::make_as<FakePart>(*context.allocator);
+}
+
+void test_display() {
+  {
+    Board b;
+    PartScript script;
+    g_script = &script;
+    script.firmware.found = true;
+    script.firmware.ggtt = 0x00100000;
+    script.firmware.bytes = 0x00200000;
+    script.firmware.planes = 1;
+    // The firmware's GGTT entries for that range (the model's GGTT is otherwise empty).
+    for (uint64_t page = 0; page < 0x200; ++page) b.gpu.gtt.write(8 * (0x100 + page), 8, ((0x40000000ull + page * 4096) | 1));
+    const uint64_t heap = b.arena.live_heap_allocations(), dma = b.arena.live_device_allocations();
+    UniquePointer<IntelGen8Instance> i = b.make();
+    i->set_display_factory(&make_fake_part);
+    CHECK(i->display() == nullptr);
+    CHECK(i->start());
+    CHECK(::StringView(i->status()) == ::StringView("running"));
+    CHECK((script.log == std::vector<std::string>{"make", "firmware", "start"}));
+    CHECK(script.gt_ready_at_start && script.gt_display_owned_at_start);
+    CHECK(script.context.device_id == 0x1616 && script.context.registers != nullptr && script.context.pci == &b.gpu.pci);
+    CHECK(script.context.allocator == &b.arena && script.context.time == &b.gpu.rig.time);
+    CHECK(i->display() == &script.screen && i->display_part() != nullptr && ::StringView(i->display_error()) == ::StringView(""));
+    CHECK(i->firmware_scanout().found && i->firmware_scanout().ggtt == 0x00100000);
+    IntelGen8Gt* gt = i->gt();
+    CHECK(gt && !gt->standalone_interrupts());
+    // 7 step 3: the firmware's range kept as it was, the rest of the GGTT on the scratch page.
+    CHECK(gt->ggtt().entry(0x100) == ((0x40000000ull) | 1) && gt->ggtt().entry(0x2ff) == ((0x40000000ull + 0x1ff * 4096) | 1));
+    CHECK(gt->ggtt().entry(0x300) == gt->ggtt().scratch_entry() && gt->ggtt().entry(0xff) == gt->ggtt().scratch_entry());
+    // Work completes; an interrupt goes through the display's handler, which hands the GT banks to the GT's half.
+    UniquePointer<IntelGen8Context> c = gt->create_context(Gen8Engine::Bcs);
+    Gen8Fence f;
+    CHECK(c && gt->submit(*c, {gt->batch_ggtt(0), false}, &f) == MemStatus::Ok);
+    CHECK(gt->wait(Gen8Engine::Bcs, f, 100'000) == MemStatus::Ok);
+    b.gpu.regs.poke(0x44200, 0x80000000u | 0x1u);
+    b.gpu.regs.poke_bits(0x44308, 1u << 16);   // bank 0: a BCS user interrupt
+    const uint32_t before = script.interrupts;
+    CHECK(b.lines.raise(1000));
+    CHECK(script.interrupts == before + 1);
+    CHECK((b.gpu.regs.peek(0x44200) & 0x80000000u) != 0);
+    // Suspend: the display before the GT; resume: the display after the GT, the master register display-owned throughout.
+    script.log.clear();
+    CHECK(i->suspend());
+    CHECK((script.log == std::vector<std::string>{"suspend"}) && !gt->standalone_interrupts());
+    CHECK(i->resume() && ::StringView(i->status()) == ::StringView("running"));
+    CHECK((script.log == std::vector<std::string>{"suspend", "resume"}) && !gt->standalone_interrupts());
+    CHECK((b.gpu.regs.peek(0x44200) & 0x80000000u) != 0);
+    Gen8Fence g;
+    CHECK(gt->submit(*c, {gt->batch_ggtt(0), false}, &g) == MemStatus::Ok && gt->wait(Gen8Engine::Bcs, g, 100'000) == MemStatus::Ok);
+    gt->destroy_context(c);
+    // Stop: the display before the GT.
+    script.log.clear();
+    i->stop();
+    CHECK((script.log == std::vector<std::string>{"stop"}) && script.gt_running_at_stop);
+    CHECK(i->display() == nullptr);
+    i = UniquePointer<IntelGen8Instance>();
+    CHECK(b.arena.live_heap_allocations() == heap && b.arena.live_device_allocations() == dma);
+  }
+  {  // The display does not start: the GT runs standalone, the status says so.
+    Board b;
+    PartScript script;
+    g_script = &script;
+    script.fail_start = true;
+    UniquePointer<IntelGen8Instance> i = b.make();
+    i->set_display_factory(&make_fake_part);
+    CHECK(i->start());
+    CHECK(::StringView(i->status()) == ::StringView("running (no display)"));
+    CHECK(i->display() == nullptr && i->display_part() == nullptr && ::StringView(i->display_error()) == ::StringView("fake failure"));
+    CHECK(i->gt()->standalone_interrupts() && (b.gpu.regs.peek(0x44200) & 0x80000000u) != 0);
+    CHECK(!i->firmware_scanout().found);
+    // The GT's own handler takes the interrupt.
+    b.gpu.regs.poke_bits(0x44308, 1u << 16);
+    CHECK(b.lines.raise(1000));
+    CHECK(script.interrupts == 0);
+  }
+  {  // No part (memory ran out): the GT standalone from the start.
+    Board b;
+    PartScript script;
+    g_script = &script;
+    script.null_part = true;
+    b.lines.refuse_attach = true;
+    UniquePointer<IntelGen8Instance> i = b.make();
+    i->set_display_factory(&make_fake_part);
+    CHECK(i->start());
+    CHECK(::StringView(i->status()) == ::StringView("running (polling, no display)"));
+    CHECK(::StringView(i->display_error()) == ::StringView("out of memory") && i->gt()->standalone_interrupts());
+    CHECK((script.log == std::vector<std::string>{"make"}));
+  }
+  {  // A display that fails its suspend is given up; the GT suspends and resumes alone.
+    Board b;
+    PartScript script;
+    g_script = &script;
+    script.fail_suspend = true;
+    UniquePointer<IntelGen8Instance> i = b.make();
+    i->set_display_factory(&make_fake_part);
+    CHECK(i->start());
+    CHECK(i->suspend());
+    CHECK(i->display() == nullptr && ::StringView(i->display_error()) == ::StringView("suspend failed"));
+    CHECK(i->gt()->standalone_interrupts());
+    CHECK(i->resume() && ::StringView(i->status()) == ::StringView("running (no display)"));
+    CHECK((b.gpu.regs.peek(0x44200) & 0x80000000u) != 0);
+  }
+  {  // One that fails its resume likewise.
+    Board b;
+    PartScript script;
+    g_script = &script;
+    script.fail_resume = true;
+    UniquePointer<IntelGen8Instance> i = b.make();
+    i->set_display_factory(&make_fake_part);
+    CHECK(i->start() && i->display() != nullptr);
+    CHECK(i->suspend());
+    CHECK(i->resume() && ::StringView(i->status()) == ::StringView("running (no display)"));
+    CHECK(i->display() == nullptr && ::StringView(i->display_error()) == ::StringView("resume failed") && i->gt()->standalone_interrupts());
+    CHECK((b.gpu.regs.peek(0x44200) & 0x80000000u) != 0);
+    UniquePointer<IntelGen8Context> c = i->gt()->create_context(Gen8Engine::Rcs);
+    Gen8Fence f;
+    CHECK(c && i->gt()->submit(*c, {i->gt()->batch_ggtt(0), false}, &f) == MemStatus::Ok);
+    CHECK(i->gt()->wait(Gen8Engine::Rcs, f, 100'000) == MemStatus::Ok);
+    i->gt()->destroy_context(c);
+  }
+  {  // A preserve range the owner set wins over the firmware's.
+    Board b;
+    PartScript script;
+    g_script = &script;
+    script.firmware.found = true;
+    script.firmware.ggtt = 0x00100000;
+    script.firmware.bytes = 0x1000;
+    for (uint64_t page = 0; page < 2; ++page) b.gpu.gtt.write(8 * (0x100 + page), 8, ((0x40000000ull + page * 4096) | 1));
+    UniquePointer<IntelGen8Instance> i = b.make();
+    i->set_display_factory(&make_fake_part);
+    i->gt_options().preserve_start = 0x00101000;
+    i->gt_options().preserve_bytes = 0x1000;
+    CHECK(i->start());
+    CHECK(i->gt()->ggtt().entry(0x101) == ((0x40000000ull + 4096) | 1));
+    CHECK(i->gt()->ggtt().entry(0x100) != ((0x40000000ull) | 1));
+    CHECK(i->gt_options().standalone_interrupts);   // the owner's options are not changed by the display
+  }
+  g_script = nullptr;
+}
+
 // The heartbeat thread finds a request that never completes and resets the engine (15.4).
 void test_heartbeat() {
   Board b;
@@ -348,6 +593,136 @@ void test_heartbeat() {
   CHECK(!i->heartbeat_running());
 }
 
+// What the fake video part was asked, in order.
+struct VideoScript {
+  std::vector<std::string> log;
+  bool fail_initialize = false;
+  bool gt_running_at_make = false, gt_running_at_shutdown = false, gt_running_at_suspend = false, gt_suspended_at_resume = false;
+};
+VideoScript* g_video = nullptr;
+
+class FakeVideoPart final : public IIntelGen8VideoPart {
+ public:
+  explicit FakeVideoPart(IntelGen8Gt& gt) : gt_(gt) {}
+  const char* name() const override { return "fake video"; }
+  bool initialize() override {
+    g_video->log.push_back("initialize");
+    open_ = !g_video->fail_initialize;
+    return open_;
+  }
+  void shutdown() override {
+    if (!open_) return;
+    g_video->log.push_back("shutdown");
+    g_video->gt_running_at_shutdown = gt_.running();
+    open_ = false;
+  }
+  void suspend() override {
+    g_video->log.push_back("suspend");
+    // The GT can still take a picture: its own suspend comes after this.
+    Gen8Fence f;
+    UniquePointer<IntelGen8Context> c = gt_.create_context(Gen8Engine::Vcs0);
+    g_video->gt_running_at_suspend = c && gt_.submit(*c, {gt_.batch_ggtt(0), false}, &f) == MemStatus::Ok &&
+                                     gt_.wait(Gen8Engine::Vcs0, f, 100'000) == MemStatus::Ok;
+    gt_.destroy_context(c);
+  }
+  void resume() override {
+    g_video->log.push_back("resume");
+    Gen8Fence f;
+    UniquePointer<IntelGen8Context> c = gt_.create_context(Gen8Engine::Vcs0);
+    g_video->gt_suspended_at_resume = !(c && gt_.submit(*c, {gt_.batch_ggtt(0), false}, &f) == MemStatus::Ok);
+    if (c) {
+      if (!g_video->gt_suspended_at_resume) (void)gt_.wait(Gen8Engine::Vcs0, f, 100'000);
+      gt_.destroy_context(c);
+    }
+  }
+  bool open() const override { return open_; }
+  const hardware::VideoCodecInfo& info() const override { return info_; }
+  UniquePointer<hardware::IVideoDecoder> create_decoder(const hardware::DecoderConfig&) override { return {}; }
+  UniquePointer<hardware::IVideoEncoder> create_encoder(const hardware::EncoderConfig&) override { return {}; }
+
+ private:
+  IntelGen8Gt& gt_;
+  hardware::VideoCodecInfo info_;
+  bool open_ = false;
+};
+
+UniquePointer<IIntelGen8VideoPart> make_fake_video(allocators::IAllocator& allocator, IntelGen8Gt& gt) {
+  g_video->log.push_back("make");
+  g_video->gt_running_at_make = gt.running();
+  return UniquePointer<IIntelGen8VideoPart>::make_as<FakeVideoPart>(allocator, gt);
+}
+
+void test_video() {
+  {  // The order of 13 and 15.3 around the GT.
+    Board b;
+    VideoScript script;
+    g_video = &script;
+    UniquePointer<IntelGen8Instance> i = b.make();
+    i->set_video_factory(&make_fake_video);
+    CHECK(i->video_codec() == nullptr);
+    CHECK(i->start());
+    CHECK((script.log == std::vector<std::string>{"make", "initialize"}) && script.gt_running_at_make);
+    CHECK(i->video_codec() == i->video_part() && i->video_codec() != nullptr);
+    script.log.clear();
+    CHECK(i->suspend());
+    CHECK((script.log == std::vector<std::string>{"suspend"}) && script.gt_running_at_suspend);
+    CHECK(i->resume());
+    CHECK((script.log == std::vector<std::string>{"suspend", "resume"}) && !script.gt_suspended_at_resume);
+    script.log.clear();
+    i->stop();
+    CHECK((script.log == std::vector<std::string>{"shutdown"}) && script.gt_running_at_shutdown);
+    CHECK(i->video_codec() == nullptr && i->video_part() == nullptr);
+  }
+  {  // A part that does not initialize is dropped: the GT runs without video.
+    Board b;
+    VideoScript script;
+    script.fail_initialize = true;
+    g_video = &script;
+    UniquePointer<IntelGen8Instance> i = b.make();
+    i->set_video_factory(&make_fake_video);
+    CHECK(i->start() && ::StringView(i->status()) == ::StringView("running"));
+    CHECK(i->video_codec() == nullptr && i->video_part() == nullptr);
+    i->stop();
+  }
+  {  // A resume that finds the device gone shuts the video down at once.
+    Board b;
+    VideoScript script;
+    g_video = &script;
+    UniquePointer<IntelGen8Instance> i = b.make();
+    i->set_video_factory(&make_fake_video);
+    CHECK(i->start() && i->suspend());
+    script.log.clear();
+    b.gpu.regs.set_dead(true);
+    CHECK(!i->resume());
+    CHECK((script.log == std::vector<std::string>{"shutdown"}));
+    CHECK(i->video_codec() == nullptr);
+    b.gpu.regs.set_dead(false);
+    i->stop();
+  }
+  g_video = nullptr;
+  {  // The real device: MPEG-2 decode offered, a session made; stop gives everything back even with the session alive.
+    Board b;
+    const uint64_t heap = b.arena.live_heap_allocations(), dma = b.arena.live_device_allocations();
+    UniquePointer<IntelGen8Instance> i = b.make();
+    i->set_video_factory(&gen8_make_video);
+    CHECK(i->start());
+    hardware::IVideoCodecDevice* video = i->video_codec();
+    CHECK(video && video->can_decode(hardware::VideoCodec::Mpeg2) && video->can_decode(hardware::VideoCodec::H264) && video->can_decode(hardware::VideoCodec::Vc1) &&
+          !video->can_decode(hardware::VideoCodec::Vp8));
+    hardware::DecoderConfig config;
+    config.codec = hardware::VideoCodec::Mpeg2;
+    config.output = hardware::PixelFormat::I420;
+    UniquePointer<hardware::IVideoDecoder> session = video ? video->create_decoder(config) : UniquePointer<hardware::IVideoDecoder>();
+    CHECK(static_cast<bool>(session));
+    CHECK(i->suspend() && i->resume());
+    i->stop();
+    CHECK(i->video_codec() == nullptr);
+    session = UniquePointer<hardware::IVideoDecoder>();
+    i = UniquePointer<IntelGen8Instance>();
+    CHECK(b.arena.live_heap_allocations() == heap && b.arena.live_device_allocations() == dma);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -360,6 +735,8 @@ int main() {
   test_suspend_resume();
   test_start_failures();
   test_heartbeat();
+  test_display();
+  test_video();
   if (g_failed) {
     printf("IntelGen8InstanceTest: %d failed\n", g_failed);
     return 1;

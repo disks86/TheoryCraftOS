@@ -349,6 +349,25 @@ void test_mpeg2_picture() {
   }
   Batch small(174);
   CHECK(gen8_mfx_mpeg2_picture(small.w, d) == MemStatus::NoSpace && small.count() == 0);
+
+  // Four reference slots (a picture that predicts by field): slots 0 to 3 as given, an empty slot and slots 4 to 15 repeat the last
+  // one given before them.
+  Gen8Mpeg2Decode four = d;
+  four.references[0] = 0x80000;
+  four.references[1] = 0x90000;
+  four.references[2] = 0;
+  four.references[3] = 0xa0000;
+  Batch fr;
+  CHECK(gen8_mfx_mpeg2_picture(fr.w, four) == MemStatus::Ok);
+  const uint32_t refs = 4 + 5 + 6 + 19;
+  CHECK(fr[refs] == 0x80000 && fr[refs + 2] == 0x90000 && fr[refs + 4] == 0x90000 && fr[refs + 6] == 0xa0000);
+  for (uint32_t r = 4; r < 16; ++r) CHECK(fr[refs + 2 * r] == 0xa0000 && fr[refs + 2 * r + 1] == 0);
+  // No forward reference but a backward one: slot 0 stays empty (nothing before it to repeat).
+  Gen8Mpeg2Decode backward = d;
+  backward.references[0] = 0;
+  backward.references[1] = 0x90000;
+  Batch br;
+  CHECK(gen8_mfx_mpeg2_picture(br.w, backward) == MemStatus::Ok && br[refs] == 0 && br[refs + 2] == 0x90000 && br[refs + 30] == 0x90000);
 }
 
 }  // namespace

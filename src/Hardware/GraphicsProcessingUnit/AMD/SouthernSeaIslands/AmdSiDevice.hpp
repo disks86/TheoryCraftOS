@@ -19,8 +19,9 @@
 // One GFX6 / GFX7 GPU (docs/Hardware/AMD/SouthernSeaIslands.md), brought up in the order of sections 7.1 and 18:
 //   1. identification and the bus resources (1, 4): the register BAR, the facts (revision, video memory, memory type, FB range), the
 //      sensor probe (IGpuProbe) from here on;
-//   2. the posting decision of 7.1 step 2 (running ASIC_Init is the AtomBios unit's, checklist D4b: a card that needs it is refused);
 //   the firmware files (8.1) before anything is written, so that a machine without them is left as the firmware set it up;
+//   2. the posting decision of 7.1 step 2, the video BIOS (AmdSiVbios over the AtomBios unit: fetch, FirmwareInfo, scratch, interpreter),
+//      the forced reset before init (15.6 step 4) and ASIC_Init when the card is not posted;
 //   the video-memory window (BAR 0, or the APU carve-out) and on GFX7 the doorbell BAR;
 //   the interrupt line (4, 14: an MSI through allocate_message_line(), else polling);
 //   3 to 14. the engines (AmdSiEngines).
@@ -36,7 +37,9 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiEngines.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiFirmware.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiReset.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiSmc.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiVbios.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/FixedString.hpp"
 #include "Utility/Optional.hpp"
@@ -55,6 +58,8 @@ struct DeviceFacts {
   FbRange fb;
   uint32_t fb_location = 0;         // MC_VM_FB_LOCATION as read
   PostAction post = PostAction::None;
+  FullResetMethod boot_reset = FullResetMethod::None;   // the reset run before init (PostAction::ResetAndPost)
+  bool posted_by_driver = false;                        // ASIC_Init ran at start (or at the last resume)
 };
 
 // The CPU window onto video memory the device maps (BAR 0 has no size in IPciBus: status file).
@@ -70,6 +75,8 @@ struct DeviceOptions {
   // 7.4 step 3, display half. Until the device builds its own over the DisplayCore unit (checklist I1) the caller gives it; a chip with a
   // display engine and none stays a probe.
   IAmdSiDisplayStop* display = nullptr;
+  // ATRM, VFCT and the platform ROM (AtomBios.md 7.1.1): the platform's, when the caller has them.
+  IAmdSiPlatformVbios* platform_vbios = nullptr;
   EngineOptions engine;
 };
 
@@ -102,13 +109,17 @@ class AmdSiDevice final : public driver::IDriverInstance, public IGpuProbe {
   AmdSiEngines* engines() { return engines_ && engines_->running() ? engines_.get() : nullptr; }
   bool interrupt_attached() const { return line_attached_; }
   const AmdSiFirmware* firmware() const { return firmware_ ? firmware_.get() : nullptr; }
+  // The video BIOS once the engine bring-up read it (null for a probe).
+  AmdSiVbios* vbios() { return vbios_ && vbios_->loaded() ? vbios_.get() : nullptr; }
 
  private:
   [[nodiscard]] bool fail(const char* status);
   [[nodiscard]] bool fail_text(const char* first, const char* second);
   [[nodiscard]] bool read_facts();
-  [[nodiscard]] bool posted_check();
   PostAction post_decision();
+  [[nodiscard]] bool bring_up_vbios();
+  [[nodiscard]] bool boot_reset();
+  [[nodiscard]] bool post_card(const char* when);
   [[nodiscard]] bool start_engines();
   void attach_interrupt();
   void detach_interrupt();
@@ -128,6 +139,7 @@ class AmdSiDevice final : public driver::IDriverInstance, public IGpuProbe {
   UniquePointer<AmdSiRegisterAccess> access_;
   UniquePointer<AmdSiSmc> smc_;
   UniquePointer<AmdSiFirmware> firmware_;
+  UniquePointer<AmdSiVbios> vbios_;
   UniquePointer<AmdSiEngines> engines_;
   AmdSiEngines* engines_published_ = nullptr;   // what the fast routine sees (atomic)
   DeviceFacts facts_;

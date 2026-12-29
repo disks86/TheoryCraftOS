@@ -59,6 +59,8 @@ Status AgxGpu::bring_up(const AgxGpuResources& r, const char** failure) {
   }
   chip_ = &chip_config(r.soc);
   layout_ = r.layout;
+  sgx_ = r.sgx;
+  fault_control_ = r.fault_control;
   identity_ = GpuIdentity();
   __atomic_store_n(&crashed_, false, __ATOMIC_RELEASE);
   crash_reported_ = false;
@@ -280,6 +282,7 @@ void AgxGpu::teardown() {
   init_data_.reset();
   if (space_.has_value()) space_->shutdown();   // clears the firmware's tables: nothing freed above stays reachable
   space_.reset();
+  sgx_ = nullptr;
   for (RtkitMapping& mapping : rtkit_mappings_) {
     mapping.memory.release();
     mapping.va = 0;

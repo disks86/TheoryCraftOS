@@ -183,6 +183,11 @@ class AdrenoA8xxDevice {
   // The GPU address of the kernel space and the global TTBR0 (for the submission tests and the snapshot).
   adreno_cs::AdrenoCsAddressSpace* kernel_space() { return space_.get(); }
   AdrenoA8xxGpuMemory* gpu_memory() { return memory_.get(); }
+  // For an address space of another context on this GPU (the 3D device's): the input size and walk coherence of the kernel space, and the
+  // context bank's TLB flush (null while the device is off).
+  uint32_t ias() const { return config_.ias; }
+  bool coherent_walk() const { return config_.coherent_walk; }
+  adreno_cs::ITlbFlush* tlb() { return bank_.get(); }
   // Runs the thread half once in the caller (also what the deferred work runs).
   void service();
 

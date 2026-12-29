@@ -18,23 +18,9 @@
 
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xPsp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwPsp.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xPspLoad.hpp"
 
 namespace hardware::amd_navi1x {
-namespace {
-
-PspResult result_of(amd_fw::PspStatus status) {
-  switch (status) {
-    case amd_fw::PspStatus::Ok: return PspResult::kOk;
-    case amd_fw::PspStatus::Timeout: return PspResult::kTimeout;
-    case amd_fw::PspStatus::NoMemory: return PspResult::kNoMemory;
-    case amd_fw::PspStatus::NotSupported: return PspResult::kNotSupported;
-    case amd_fw::PspStatus::NoRing: return PspResult::kNoRing;
-    default: break;
-  }
-  return PspResult::kFailed;
-}
-
-}  // namespace
 
 const char* psp_result_name(PspResult result) {
   switch (result) {
@@ -55,14 +41,14 @@ UniquePointer<AmdNavi1xPsp> AmdNavi1xPsp::create(allocators::IAllocator& allocat
     *result = PspResult::kNoMemory;
     return UniquePointer<AmdNavi1xPsp>();
   }
-  *result = result_of(psp->init(mp0, sriov));
+  *result = psp_result_of(psp->init(mp0, sriov));
   if (*result != PspResult::kOk) [[unlikely]] return UniquePointer<AmdNavi1xPsp>();
   UniquePointer<AmdNavi1xPsp> holder = UniquePointer<AmdNavi1xPsp>::make(allocator, util::move(psp));
   if (!holder) [[unlikely]] *result = PspResult::kNoMemory;
   return holder;
 }
 
-PspResult AmdNavi1xPsp::mode1_reset() { return result_of(psp_->mode1_reset()); }
+PspResult AmdNavi1xPsp::mode1_reset() { return psp_result_of(psp_->mode1_reset()); }
 
 bool AmdNavi1xPsp::sos_alive() { return psp_->sos_alive(); }
 
@@ -82,7 +68,7 @@ PspResult AmdNavi1xPspRegisterWrite::program(uint32_t id, uint32_t value) {
     body[i] = static_cast<uint8_t>(value >> (8 * i));
     body[4 + i] = static_cast<uint8_t>(id >> (8 * i));
   }
-  return result_of(psp_.submit(amd_fw::PspCommand::ProgReg, ConstByteView(body, sizeof(body))));
+  return psp_result_of(psp_.submit(amd_fw::PspCommand::ProgReg, ConstByteView(body, sizeof(body))));
 }
 
 }  // namespace hardware::amd_navi1x

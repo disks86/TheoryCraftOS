@@ -91,8 +91,13 @@ void test_ubwc_values() {
   CHECK(ubwc_version_tag(5, 0) == 4 && ubwc_version_tag(6, 0) == 5 && ubwc_version_tag(7, 0) == 6);
   // A bank bit the fields cannot hold.
   CHECK(ubwc_registers({5, 0, 12, true, true, false}, &r) == UbwcStatus::BadBankBit && r.gras_nc_mode_cntl == 0);
-  CHECK(ubwc_registers({5, 0, 29, true, true, false}, &r) == UbwcStatus::BadBankBit);
-  CHECK(ubwc_registers({5, 0, 28, true, true, false}, &r) == UbwcStatus::Ok && r.gras_nc_mode_cntl == (15u << 5));
+  // hbb_hi is one bit: bank bit 21 (hbb 8, hbb_hi 2) would set l2dis in RB_CCU_NC_MODE_CNTL and bit 5 of TPL1_NC_MODE_CNTL.
+  CHECK(ubwc_registers({5, 0, 21, true, true, false}, &r) == UbwcStatus::BadBankBit && r.rb_ccu_nc_mode_cntl == 0);
+  CHECK(ubwc_registers({5, 0, 28, true, true, false}, &r) == UbwcStatus::BadBankBit);
+  // The largest bank bit: hbb 7 (hbb_hi 1, hbb_lo 3), swizzling on, so nothing else is set in the fields hbb shares a register with.
+  CHECK(ubwc_registers({5, 0, 20, true, true, false}, &r) == UbwcStatus::Ok && r.gras_nc_mode_cntl == (7u << 5));
+  CHECK(r.rb_ccu_nc_mode_cntl == (1u << 3 | 3u << 1) && r.tpl1_nc_mode_cntl == (1u << 4 | 3u << 1));
+  CHECK(r.sp_nc_mode_cntl == (1u << 10 | 2u << 4 | 3u << 1));
 }
 
 void test_ubwc_pipes() {

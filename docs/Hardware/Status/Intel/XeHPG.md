@@ -11,9 +11,9 @@ the GMD_ID decode, the SoC ("GU") glue of the discrete cards (driver FLR, boot f
 steering targets, local and stolen memory layout, the MOCS tables, and (in later passes) workarounds, engine defaults, CCS mode, flat CCS
 and copy services, the aux table, the render/compute state, interrupts and hardware errors, power and resets, and the registration.
 
-So far the unit needs only `Intel/MemoryAndSubmission` and builds for every architecture (`arch: all`): the discrete DG2 and ATS-M are PCI
-cards that any of them could carry. When GuC submission is wired in (item G4) it needs `Intel/GuCHuC`, which builds for x86-64 and
-AArch64 only, and the arch line follows.
+The unit needs `Intel/MemoryAndSubmission` and, since the fourth round's pass 6, `Intel/GuCHuC` (8.2 to 8.4). `Intel/GuCHuC` builds for
+x86-64 and AArch64 only, so the unit's arch line followed (`arch: x86_64 aarch64`; it was `all`): the discrete DG2 and ATS-M are PCI cards
+that riscv64 and loongarch64 boards could carry too (integration request 18).
 **It has never run on hardware**, and no QEMU machine has an Intel GPU: everything is checked against register models written from the
 document.
 
@@ -34,7 +34,22 @@ Pass 6 added the registers of the structures companion to the command generator 
 11.2 for every engine class (I1), the CFE_STATE / COMPUTE_WALKER / STATE_BASE_ADDRESS / 3DSTATE_BTD / PIPELINE_SELECT encoders of 11.3,
 11.4 and 11.5 (I2), the Tile4 / Tile64 swizzles, the mip tail and the surface rules of 11.6 with a generator over the document's tables
 (`generate_surfaces.py`, I4), and the cross-check of `IntelMemMcr`'s steering against 6.3 with the unit's own steered read (D5).
-The items left (E2, G3, G4, I3, I5, J1, K1 to K4, M6, N1, N2) are not started: the unit has no registration and no GuC wiring yet.
+The second round added the registration and bring-up (N1), suspend / resume (M6) and the SFC lock at reset (part of K1). The third
+round, pass 1, put the ray tracing structures (I3) into the manifest with their test; pass 2 added what user space is told (17.1,
+N2a: `IntelXeHpgUapi.hpp/.cpp` and `IntelXeHpgDevice::uapi_inputs`, checked through the wave 1 xe and i915 query handlers); pass 3
+recorded the default context of every engine class at bring-up through the direct execlist port (N1b), with an execlist / CSB model
+of the board (`tests/FakeIntelXeHpgExeclist.hpp`). Items left: E2, G3, G4, I5, J1, the codec and VEBOX part of K1, K2 to K4, N2b.
+The fourth round, pass 4, added the OA stream engine of 13.3 (K3a, `IntelXeHpgOa.hpp/.cpp`); its user-space side (K3b) waits for
+N2b.
+The fourth round, pass 5, added the 3D notes of 11.7 (I5a, `IntelXeHpgPipeline3d.hpp/.cpp`: the mesh pipeline, URB allocation,
+TBIMR, VFG / TE, CPS, draws and indirect draws with the user-space workarounds that act on them).
+The fourth round, pass 6, added the firmware facts of 8.2 to 8.4 over the GuCHuC unit (`IntelXeHpgFirmware.hpp/.cpp`): the GuC unit's
+platform description per GT, the WOPCM plan and programming (G3), the GUC_CTL_WA bits and workaround KLVs of 8.3 checked against what
+the GuC unit builds (G4a), and the hwconfig table decoded, checked against the fuses and applied (E2a).
+An independent review after pass 6 (2026-12-29) re-ran the clean check, compared about 100 register offsets, field positions and
+constants of sections 5.3, 6.2, 6.3, 7.4 to 7.6, 8.2 to 8.4, 9.1, 14, 15.1 to 15.5 and the register companion with the code (no
+difference found), and added `[[nodiscard]]` to `XeHpgDrawState::before_primitive` / `after_primitive` and `decode_internal_child`.
+Items left: E2b, G4b, I5b, J1, the codec and VEBOX part of K1, K2, K3b, K4, N2b.
 
 ## Checklist
 
@@ -111,7 +126,15 @@ full and covered by a host test (exact register sequences, every timeout, all-on
 - [x] E1 Fuses (7.5): video engines from `0x9140` (`0x389140` on the media GT) within the platform's possible engines, geometry and
       compute DSS, EU pairs, L3 banks (DG2 and Meteor Lake patterns), CCS per quadrant, GSCCS only with its firmware; read through the
       uncore, dead device refused.
-- [ ] E2 The hwconfig table (8.4) through the GuCHuC unit: max slices / subslices for D3, the EU and L3 values cross-checked with E1.
+- [x] E2a The hwconfig table (8.4) decoded and checked (`IntelXeHpgFirmware.hpp/.cpp`): the whole blob validated through the GuCHuC
+      unit's walker (`uc_hwconfig_valid`) before any key is read, every key of 8.4 decoded (first entry wins, an entry without a value
+      reads 0), Wa_18040209780 (the Meteor Lake / Arrow Lake GS thread count not used, 312); `check_hwconfig` against the fuses of E1
+      (live DSS within key 70 or key 2, EUs per DSS within key 71 or key 3, the highest live DSS inside max slices x DSS per slice, the
+      engines of each class within the table's counts, an L3 bank on when the table gives a bank size; the first failing key with both
+      values); `apply_hwconfig` gives D3 its DSS per group (key 70 / key 1); `limits_3d` the thread and URB limits from the table or 1.4.
+      IntelXeHpgFirmwareTest (every key, every cut of the blob, every bit flipped, each maximum one below the fused count).
+- [ ] E2b Fetching the table at bring-up (`intel_uc::UcHwconfig::fetch` on the primary GT once the GuC runs, then E2a, the blob kept for
+      `uapi_inputs`). Needs the running GuC of G4b.
 
 ### F. Workarounds (7.2, 7.3, 16)
 
@@ -136,8 +159,22 @@ full and covered by a host test (exact register sequences, every timeout, all-on
       with the uncached MOCS, GSCCS PSMI_CTL / PWRCTX_MAXCNT, BLIT_CCTL on the context list; the engine's well held for the sequence.
 - [x] G2 Enabling the compute engines and CCS mode (7.7, 10.6): RCU_MODE on the first render/compute engine, DG2 fixed mode with the
       round-robin slice assignment, 1/2/4 engines (n must divide the slice count), exposed engines in the engine list.
-- [ ] G3 WOPCM layout (8.2) through the GuCHuC unit.
-- [ ] G4 GuC specifics (8.3): flags, KLVs, two GuCs on Meteor Lake; HuC through the GSC (HECI on DG2, GSC firmware on Meteor Lake).
+- [x] G3 WOPCM layout (8.2) through the GuCHuC unit (`plan_wopcm`, `program_wopcm`, `guc_addressable`): the GuCHuC unit's WOPCM size
+      (4 MiB) and hardware-context area (36 KiB) for each GT checked against 8.2 (and its 16 KiB GuC and 8 KiB stack reserves by
+      `static_assert`), the layout computed with `uc_wopcm_compute` / validated with `uc_wopcm_valid`, or programmed with
+      `uc_wopcm_program` (GUC_WOPCM_SIZE and DMA_GUC_WOPCM_OFFSET written once and read back, a locked layout taken and checked); the
+      GuC's GGTT range [WOPCM size, 0xfee00000) with no wrap-around. IntelXeHpgFirmwareTest (DG2 and both Meteor Lake GTs, with and
+      without a HuC image, images too large, a locked layout too small, registers that do not take the write, a dead device). The call
+      at load time is part of G4b.
+- [x] G4a GuC parameters of 8.3 (`uc_platform`, `expected_guc_wa_flags`, `expected_guc_klvs`, `check_guc_parameters`): the GuCHuC
+      unit's `UcPlatform` filled from this unit's identity and each GT's fuses (DG2 and ATS-M as its DG2 platform, G11 dies, steppings
+      converted, render and compute engines, the media GT); the GUC_CTL_WA bits (DUAL_QUEUE, PRE_PARSER, CONTEXT_ISOLATION on G11,
+      HOLD_CCS_SWITCHOUT, ENABLE_TSC_CHECK_ON_RC6) and the ADS workaround KLVs (0x9002, 0x900b with GuC 70.44+, both without data) worked
+      out from 8.3 per GT and compared with what `uc_workaround_flags` and `uc_build_workaround_klvs` build: they agree on DG2-G10,
+      DG2-G11, ATS-M150, ATS-M75 and both GTs of Meteor Lake and Arrow Lake H, with GuC 70.40 and 70.53 (IntelXeHpgFirmwareTest).
+- [ ] G4b Loading and running the GuC on each GT (two GuCs on Meteor Lake: 7.1 step 15, the ADS with `guc_save_restore_list`,
+      `program_wopcm`, GuC submission instead of execlists, SLPC through the running GuC) and the HuC through the GSC (HECI on DG2, the
+      GSC firmware on Meteor Lake), with the firmware files of 8.1.
 
 ### H. Submission (10)
 
@@ -161,12 +198,37 @@ full and covered by a host test (exact register sequences, every timeout, all-on
       with every base, size, MOCS, the L1 cache control and the bindless sizes, 3DSTATE_BINDING_TABLE_POOL_ALLOC, the flushes before and
       the invalidation after (instruction cache on G11, Wa_16013000631); PIPELINE_SELECT with the switch flushes (Wa_16013063087 on DG2);
       3DSTATE_BTD with the size code, the dispatch-timeout split and the scratch offset (the BTD part of I3).
-- [ ] I3 Ray tracing structures (11.5).
+- [x] I3 Ray tracing structures (11.5) (`IntelXeHpgRayTracing.hpp/.cpp`): BINDLESS_SHADER_RECORD and the 32-byte shader binding
+      table handles with the local-argument offsets, RT_DISPATCH_GLOBALS, the scratch layout (hot zones, hardware and software ray
+      stacks) and the ray query buffer, the DSS / stack-ID / stack / hot-zone addressing, the raygen trampoline launch (group shape,
+      inline parameters, COMPUTE_WALKER), the BVH format (internal nodes with the conservative 8-bit quantization in integer arithmetic
+      on the IEEE-754 bit patterns, quad, procedural and instance leaves, the primitive leaf descriptor), MemRay, MemHit, the traversal
+      stack (decoded and re-encoded bit-exactly), hit commit, ray query start / end, the trace-ray and bindless spawn / retire messages
+      and the hit shader type of the bindless payload; every encoder checks each field and writes all or nothing
+      (IntelXeHpgRayTracingTest, internal nodes also against random boxes).
 - [x] I4 Tile4 / Tile64 layout with the mip tail and the compression rules (11.6): the swizzles of all 13 Tile64 layouts and Tile4
       (generated from the document), tile shapes, surface addresses, mip-tail slot offsets and the start level as Mesa chooses it, the
       alignment, valign and scratch pitch encodings, the allowed aux usages and which carry an aux address, buffer alignments (local
       memory, Tile64, Wa_22015614752, 1 MiB on aux-map parts), the copy-engine rule for compressed depth / stencil / HiZ.
-- [ ] I5 Mesh shading, TBIMR and the 3D notes (11.7); the upper `IGraphicsDevice` interface.
+- [x] I5a Mesh shading, TBIMR and the other 3D notes of 11.7 (`IntelXeHpgPipeline3d.hpp/.cpp`): 3DSTATE_TASK_CONTROL / MESH_CONTROL
+      (a disabled stage written as zeros), TASK_SHADER / MESH_SHADER (Local X Maximum, threads per group and the execution mask from the
+      group size and SIMD width, the SLM and preferred-SLM codes of 11.3, systolic mode only on DG2 / ATS-M / Arrow Lake H, Maximum
+      Primitive Count n - 1, the index formats and topologies of the table), both _DATA commands, MESH_DISTRIB, TASK_REDISTRIB,
+      SBE_MESH, CLIP_MESH, 3DMESH_1D / 3DMESH_3D; 3DSTATE_URB_ALLOC_VS/HS/DS/GS/TASK/MESH with the minimum and maximum entries of 1.4 and
+      `urb_kib_per_slice` (hwconfig key 68, else 768 KiB), the Wa_16014390852 reset after a task shader (six zero allocations in the
+      workaround's order and the post-sync PIPE_CONTROL, DG2 / ATS-M); 3DSTATE_TBIMR_TILE_PASS_INFO with the tile counts that cover a
+      render target, the null pixel-shader 3DSTATE_CONSTANT_ALL every part needs; 3DSTATE_VFG (RR_STRICT with tessellation, RR_FREE
+      without; instance granularity by Wa_14019166699; threshold disable by Wa_14014851047) and 3DSTATE_TE (distribution off,
+      RR_STRICT by Wa_22012699309, off with the primitive ID by Wa_14015055625; factors as IEEE bits, non-negative and finite); the CPS
+      control buffer and its 8x8 extent; `XeHpgDrawState`: geometry and mesh stages never on together (a task shader needs the mesh
+      shader), the last 3DSTATE_DS sent again before each tessellated draw (Wa_22018402687, all parts), a PIPE_CONTROL after every third
+      3DPRIMITIVE (Wa_16014538804, DG2 / ATS-M), indirect draws through EXECUTE_INDIRECT_DRAW on Arrow Lake H (count buffer, max count,
+      argument format, MOCS) and elsewhere through MI_LOAD_REGISTER_MEM of the 3DPRIM registers (and MI_LOAD_REGISTER_IMM of a zero base
+      vertex for a non-indexed draw), each whole draw sequence checked for room first. IntelXeHpgPipeline3dTest (every dword by hand
+      from the field tables, the workaround choices on DG2-G10, DG2-G11, ATS-M, Meteor Lake H and Arrow Lake H, every refusal, every
+      writer too short).
+- [ ] I5b The upper `IGraphicsDevice` interface (contract 4.3, `IntelXeHpgGraphicsDevice.*`). Needs the buffer objects, VMs and exec
+      queues of N2b and a shader backend for this ISA (`Intel/EuIsa`, contract 4.4).
 
 ### J. Display (12)
 
@@ -180,7 +242,22 @@ full and covered by a host test (exact register sequences, every timeout, all-on
       GDRST bit 5 | 17; VECS0: `base + 0x201c` / `0x2018` / `0x2014`, GDRST 13 | 17; an SFC that never acknowledges: Timeout, no
       GDRST write, the lock cleared; a fused-off SFC (HSW_PAVP_FUSE1 bit 24 + n) is not locked). Open: codec programming and VEBOX.
 - [ ] K2 PXP on Meteor Lake (13.2).
-- [ ] K3 OA (13.3).
+- [x] K3a OA streams (13.3) (`IntelXeHpgOa.hpp/.cpp`): the six report formats with unit, counter select, size and header width; the
+      OAG unit and the three OAM units of the Meteor Lake / Arrow Lake media GT (SAG 0x13000, SCMI 0 0x14000, SCMI 1 0x14800 through the
+      media uncore); the probe quiesce (OACONTROL 0, MMIO trigger disabled); `XeHpgOaStream::open` with steps 2 to 9 in order
+      (Wa_1508761755 on 12.55 multicast and masked, OA_DEBUG with clock ratio, context-switch reports, size select and MMIO trigger,
+      OAGLBCTXCTRL with the timer exponent, SQCNT1 bits 30 / 29, the per-context OAR / OAC registers by MI_LOAD_REGISTER_IMM in the target
+      context with the CCS select written first, the metric set in LRI batches and the 500 us, status / head / buffer / tail in that
+      order with the size code and select, the buffer zeroed, OACONTROL by read-modify-write); `read` (OASTATUS bits 6, 2, 1, 0 cleared
+      and reported instead of data, the tail cut to whole reports and walked back over unlanded headers, whole reports copied across
+      the buffer end, headers or whole reports zeroed, the head written; a tail outside the buffer is Dead), `available`, `trigger`,
+      `close` (OACONTROL's used bits cleared and the enable bit waited 50 ms, OA_TLB_INV_CR on 12.55 / 12.70, the debug, timer,
+      context, NOA and SQCNT1 settings and the DOP bits undone; every step runs, the first failure returned). A failure in open undoes
+      what it did. IntelXeHpgOaTest (register order, wrap with a 192-byte format, a unit that does not stop, failures at every stage,
+      four reader threads).
+- [ ] K3b OA exposed to user space: the xe OA ioctl / i915 perf open with their property parsing and the metric-set register
+      validation, the OA units in the xe query (N2a reports none), the OA buffer allocated in the GGTT and the batch runner
+      (`IXeHpgOaBatchRunner`) on an engine. Needs the buffer objects and exec queues of N2b.
 - [ ] K4 SR-IOV on ATS-M (13.4).
 
 ### L. Interrupts (14)
@@ -241,11 +318,46 @@ full and covered by a host test (exact register sequences, every timeout, all-on
       leaves bus mastering, the tile master, MSI, RC6, power gating and every forcewake request off and gives every allocation back
       (checked for every step and for allocation failure at every index). `stop()` is the unload of 15.4 (driver FLR on DG2 /
       ATS-M); `reset_gt()` / `reset_engine()` redo the per-GT / per-engine initialization after a reset (the "after a full reset"
-      gap). Not in this item: the default context of step 18 (needs GPU execution, item N1b below), GuC / HuC (G4), the display (J1).
-- [ ] N1b 7.1 step 18: record the default context per engine class at bring-up (`IntelXeHpgDefaultContext` builds the batch; running it
-      needs submission and a wait on the GPU, so the device does not do it yet). Without it each context starts from the image
-      `IntelXeHpgDefaultContext` builds without the recording.
-- [ ] N2 Information user space needs (17.1), objects and operations (17.2), the kernel guarantees (17.3).
+      gap). Not in this item: the default context of step 18 (item N1b below), GuC / HuC (G4), the display (J1).
+- [x] N1b 7.1 step 18 (10.2, 10.3): `IntelXeHpgDevice::record_default_contexts()` runs after the interrupts (step 17) and before power
+      (step 19), as `DeviceStep::DefaultContext`. For each GT and each engine class it has (the GSC engine excepted: it runs only the
+      GSC firmware's commands, 13), on the class's first engine: one block of system memory bound into the GGTT and flushed (an empty
+      PML4: the recording runs only GGTT commands; the recording context's image of the layout's size, its ring, the batch; the idle
+      context's image and ring); `XeHpgDefaultContextRecorder::prepare` (restore inhibit, the batch of steps 2 and 3, the ring with the
+      privileged MI_BATCH_BUFFER_START); the idle context of 10.3 (two MI_NOOPs, software context ID 0, `idle_context_descriptor`);
+      `IntelMemExeclistEngine` on the engine's status page with its CSB reset; `run_default_context_recording`: the recording context
+      submitted (a fresh software ID) and waited for until it switched out complete and the engine is idle, then the idle context the
+      same way, one context at a time, each within `kRecordingTimeoutUs` (1 s); the template captured into the GT's per-class slot
+      (`default_context()`), the GGTT range given back and flushed, the memory freed. A switch that never comes is Timeout, a context
+      that leaves without completing is Invalid (nothing captured), and either fails start() at that step with everything undone. The
+      templates survive GT resets and suspend / resume (copies in system memory) and are not recorded again; `uapi_inputs` reports the
+      recording, so i915 GETPARAM HAS_CONTEXT_ISOLATION answers 0x1F. IntelXeHpgDeviceTest checks on DG2-G10 and Meteor Lake (both GTs)
+      that each class is recorded once on its first engine (two loads: the recording descriptor with a software ID of 1 to 65534, then
+      ID 0, both valid and privileged, different images), that the batch loaded every masked or full-value register of the class's
+      context list with its value, and that the template equals the register state the model saved; a silent RCS0, a preempted CCS0 and
+      a silent media VECS0 fail at the step with nothing left on; allocation failure at every index includes the step's allocations.
+      Model assumption (`FakeIntelXeHpgExeclist.hpp`): the model runs MI_LOAD_REGISTER_IMM only and keeps the loaded registers at
+      dword 0x300 of the register state, standing in for the engine state the hardware saves in a layout the document does not give.
+- [x] N2a Information user space needs (17.1) (`IntelXeHpgUapi.hpp/.cpp`, `IntelXeHpgDevice::uapi_inputs`): the facts the wave 1 xe
+      DEVICE_QUERY (`intel_mem::XeDeviceFacts`) and i915 GETPARAM / QUERY (`intel_mem::I915DeviceFacts`) answer from, filled from the
+      running device: PCI device ID and revision; GT 0 main and GT 1 media with the GMD_ID versions and stepping on Meteor Lake /
+      Arrow Lake (0 on DG2 / ATS-M) and the timestamp clock of 7.4; the engines of both GTs in class order (render, copy, video,
+      video enhancement, compute) with per-class, per-GT xe instances, i915 uabi instances across GTs, the engine register bases, the
+      i915 HEVC / SFC capabilities of 13 (HEVC on every VCS, SFC on even VCS and every VECS), the GSC engine left out; system memory
+      (instance 0, 4 KiB) and the usable local memory below the flat-CCS store (xe instance 1 with 64 KiB pages, its CPU-visible
+      part; i915 class 1 with unallocated sizes from the allocator); 64 KiB alignment and the VRAM flag on DG2 / ATS-M, 48 VA bits;
+      xe topology masks (geometry DSS, compute DSS, L3 banks, EUs per DSS) and the i915 topology (one slice of 32 subslices of 16 EUs,
+      geometry subslices); the OA clock of 13 (Wa_14015568240 / Wa_18013179988: the crystal), checked against the wave 1
+      `oa_timestamp_frequency` for every crystal and shift. What is not running is reported absent: no hwconfig (E2), no GuC
+      submission or versions and HuC ENODEV (G4), PXP ENODEV (K2), no OA units (K3b), no EU stall; context isolation is reported
+      once the default contexts are recorded (N1b). IntelXeHpgUapiTest brings up DG2-G10 and Meteor Lake on the board model and reads every
+      answer back through `xe_device_query`, `i915_getparam_value` and `i915_query`; every refused input (no identity, missing or
+      half GTs, a media GT on DG2, local memory on Meteor Lake or none on DG2, a clock not read, a GT of the wrong kind) leaves empty
+      facts.
+- [ ] N2b Objects and operations (17.2) and the kernel guarantees (17.3): the family's `intel_mem::IIntelMemXeBackend` (buffer storage
+      in local / system memory with zeroed contents and a cleared flat CCS, eviction with the CCS, PPGTT address spaces and binds,
+      exec queues on the execlist port, submission) and its i915 counterpart. The per-engine port and the templates of N1b are there to
+      build on (`IntelMemExeclistEngine` per engine, `default_context()` for `create_from_golden`).
 
 ## Parts
 
@@ -270,14 +382,20 @@ full and covered by a host test (exact register sequences, every timeout, all-on
 | 15.4 | `IntelXeHpgReset.hpp/.cpp` | IntelXeHpgResetTest (with `tests/FakeIntelXeHpgReset.hpp`) | complete against the reset model |
 | `XeHPG.Commands.md`, `XeHPG.Commands3D.md`, `XeHPG.Structures.md` (structures), `XeHPG.Workarounds.md` section 3 | `generate_commands.py`, `IntelXeHpgCommandTables.hpp` (generated), `IntelXeHpgCommandBuilder.hpp` | IntelXeHpgSubmissionTest (headers and fields by hand) | generated |
 | 10.1, 10.3, 10.4, 10.5 | `IntelXeHpgSubmission.hpp/.cpp` | IntelXeHpgSubmissionTest (exact dwords of every job and batch; four threads for the software IDs) | complete against the device model |
-| 10.2 | `IntelXeHpgDefaultContext.hpp/.cpp` | IntelXeHpgDefaultContextTest | complete (the switch-out itself is the caller's submission) |
+| 10.2 | `IntelXeHpgDefaultContext.hpp/.cpp` | IntelXeHpgDefaultContextTest; the run on the port in IntelXeHpgDeviceTest | complete against the board model |
 | `XeHPG.Structures.md` registers | `generate_commands.py` (`rg::` in `IntelXeHpgCommandTables.hpp`) | IntelXeHpgRenderStateTest (register values by hand) | generated |
 | 11.2, 11.3, 11.4, 3DSTATE_BTD of 11.5 | `IntelXeHpgRenderState.hpp/.cpp` | IntelXeHpgRenderStateTest (exact dwords by hand; every batch cut at every length) | complete |
+| 11.5 | `IntelXeHpgRayTracing.hpp/.cpp` | IntelXeHpgRayTracingTest (by hand and random internal nodes) | complete |
+| 11.7, Workarounds.md section 4 rows of the 3D pipeline | `IntelXeHpgPipeline3d.hpp/.cpp` | IntelXeHpgPipeline3dTest (exact dwords by hand; every refusal and short writer) | complete (I5a); IGraphicsDevice (I5b) open |
 | 11.6 | `generate_surfaces.py`, `IntelXeHpgSurfaceTables.hpp` (generated), `IntelXeHpgSurface.hpp/.cpp` | IntelXeHpgSurfaceTest (swizzles against the document's bit strings over every coordinate) | complete |
 | 6.3 cross-check | `IntelXeHpgTopology.hpp/.cpp` (`check_steering`, `read_mcr`) | IntelXeHpgTopologyTest | complete against the device model |
+| 8.2, 8.3, 8.4 | `IntelXeHpgFirmware.hpp/.cpp` (over the GuCHuC unit) | IntelXeHpgFirmwareTest | complete (E2a, G3, G4a); fetch at bring-up and loading (E2b, G4b) open |
+| 13.3 | `IntelXeHpgOa.hpp/.cpp` | IntelXeHpgOaTest (OA unit model, a batch runner double that runs the LRIs; four reader threads) | complete against the device model; user-space side K3b open |
+| 17.1 | `IntelXeHpgUapi.hpp/.cpp`, `IntelXeHpgDevice::uapi_inputs` | IntelXeHpgUapiTest (through the wave 1 xe / i915 query handlers) | complete against the board model |
 | 4.2, 7.1, 15.4 unload, 15.7, the per-GT initialization after a reset | `IntelXeHpgDevice.hpp/.cpp` | IntelXeHpgDeviceTest (with `tests/FakeIntelXeHpgBoard.hpp`; the thread half in its own thread; also run under TSan) | complete against the board model |
 | Registration, instance, probe | `IntelXeHpgRegistration.cpp`, `IntelXeHpgInstance.hpp/.cpp` | IntelXeHpgRegistrationTest (`DriverHost` bind, suspend_all, resume_all, stop_all) | complete against the board model |
 | Whole card for the device tests (configuration space with an optional MSI capability, BAR 0, GGTT, BAR 2 pages, interrupt lines, DMA arena) | `tests/FakeIntelXeHpgBoard.hpp` | (used by the two tests above) | assumptions listed in its header |
+| Execlist port and CSB of every engine (10.3, 12.50 CSB format; runs LRI batches, saves the image) | `tests/FakeIntelXeHpgExeclist.hpp` | (used by the board) | assumptions listed in its header |
 | BAR 0 device model (forcewake wells of both GTs, pcode mailbox, FLR, steering semaphore, fuses, memory registers) | `tests/FakeIntelXeHpgGt.hpp` | (used by the tests above) | assumptions listed in its header |
 
 ## Never run on hardware
@@ -358,7 +476,32 @@ manifest is integrated; no machine at hand has one of these GPUs.
 | Tile64 samples beyond the tile | 8x and 16x MSAA keep two sample bits in the tile and "the remaining samples are in further tiles" (11.6) without the order: `tile64_address` refuses those samples. |
 | Media compression formats | 11.6 says to take the compression format from "the media table", which the document does not give; the unit encodes no compression format (user space chooses it). |
 | Mip-tail compressible limit | With the slot-0 areas of 11.6 and at most 15 levels, the 11-level limit for compressible 2D surfaces never changes the start level; it is applied all the same. |
+| xe topology mask widths | 17.1 names the masks but not their lengths; the unit reports the widths of the fuse values: geometry and compute DSS 4 bytes (one 32-bit fuse register each), L3 banks 8 bytes, EUs per DSS 4 bytes (the doubled EU-pair mask in the low 16 bits). User space reads `num_bytes`. The media GT has no DSS, EU or L3 fuses and reports no masks. |
+| i915 topology shape | 17.1 says "slice/subslice/EU masks" without the shape for 12.55+; the unit reports one slice of 32 subslices (the DSS of the 32-bit fuse registers) with 16 EUs each (eight EU-pair fuse bits), as the Linux i915 driver does for this family (taken from the reference tree, to be checked against Mesa on hardware). |
+| i915 video capabilities | 13 says even VCS instances carry the full feature set and the SFC sits on even VCS and on VECS; HCP (HEVC) is listed for VCS without an instance rule, so every VCS reports HEVC and only even ones SFC. |
+| EU stall | Not in the document for this family; the xe driver offers EU stall sampling from PVC and graphics 20 on (reference tree), so the unit reports it unsupported (the query answers ENODEV). |
+| Media C6 PERF_REVISION | i915 reports PERF_REVISION 6 on early Meteor Lake media steppings when the firmware left media C6 on; the unit cannot see that firmware setting and leaves `media_c6_before_c0` false. |
 | DG2 steering of 0xf000-0xffff | 6.3 makes it implicit (never terminated); IntelMemMcr steers it to the MSLICE instance. A steered read of a live instance returns the same data, so reads through IntelMemMcr work; `read_mcr` reads it plainly (integration request 15). |
+| OA counter size and B/C report | 13.3 tells OACONTROL to take the format's "report B/C and counter size" but gives no value per format; the xe driver's format table (reference tree) leaves both 0 for every format of this family, and so does the unit. |
+| OA landed reports | 13.3 treats a report with ID and timestamp both 0 as not landed; the xe driver waits until both are nonzero. The unit follows the document. |
+| OA partial reports and wrap | 13.3 does not say that the tail moves in 64-byte steps or that a 192 / 320-byte report crosses the buffer end; resolved from the xe driver: the tail is cut back to whole reports, a report is copied in two parts at the end, and when the buffer is not a multiple of the report size the whole report is zeroed (its slot moves from lap to lap). A tail outside the buffer means a dead or reset device. |
+| OA waits | 13.3 gives 50 ms for the enable bit; the OA TLB wait has no time in the document, the unit uses the xe driver's 50 ms. |
+| OA buffer overflow | 13.3 reports the status bits to the consumer and says nothing more; the xe driver also reinitializes the buffer after an overflow. The unit reports and goes on (the consumer may close and open again). |
+| OA metric-set validation | 13.3 says the metric set is a list supplied by user space and names no allowed register ranges; `XeHpgOaStream` loads what it is given, and the user-space side (K3b) must check the list before it reaches the stream. |
+| OA on the media GT | SQCNT1, RPM_CONFIG1 and OA_TLB_INV_CR are written on the stream's own GT (the media GT's copies for an OAM stream), as the xe driver does; 13.3 does not say which GT. The OA_TLB_INV_CR rule (graphics 12.70 and earlier) is applied by graphics version on both GTs. OAMERT (in the register companion) is not used: 13.3 does not list it for this family. |
+| OA debug on close | 13.3 says to undo the debug settings; the unit returns OA_DEBUG to the probe state (only the MMIO trigger disabled) and OAGLBCTXCTRL to 0. |
+| URB, TBIMR, mesh pitch and CPS units | 11.7 and the command tables give these fields without a unit or encoding (URB entry size and starting addresses, the TBIMR batch size, the mesh per-vertex / per-primitive pitches, the CPS surface pitch, width, height and surface type); the encoders take them in the field's own encoding and check only the field width, and `emit_urb_allocation` cannot check a layout against the URB size per slice. |
+| TBIMR tile size | 11.7 says the tile pass information is needed for every render target size but not how to choose the tile rectangle or batch size (Mesa derives it from BSpec 68436); the caller chooses them and the unit computes the tile counts that cover the target. |
+| Mesh and task maxima | Local X Maximum and Maximum Primitive Count are written as n - 1 (the field names say "maximum"; Mesa's encoder agrees for the primitive count). |
+| 3DPRIM register order | 11.7 gives "0x2430 and up"; the unit takes the registers in the order of 3DPRIMITIVE's dwords 2 to 6 (vertex count 0x2430, start vertex 0x2434, instance count 0x2438, start instance 0x243C, base vertex 0x2440; the last confirmed by Mesa's register name). The indirect argument layouts are those of Vulkan / Direct3D (16 and 20 bytes). |
+| Mesh indirect without unrolling | The registers 3DMESH_1D / 3DMESH_3D read with Indirect Parameter Enable are not in the document; on DG2, ATS-M and Meteor Lake an indirect mesh draw, a count buffer and a multi-draw are refused as Unsupported (Arrow Lake H does them through EXECUTE_INDIRECT_DRAW). |
+| VFG "geometry distribution off" | Wa_14015055625 also asks for geometry distribution off with the primitive ID; 3DSTATE_VFG has only RR_STRICT and RR_FREE, so only the TE distribution is turned off. |
+| DUAL_QUEUE on Meteor Lake / Arrow Lake | 8.3 lists DUAL_QUEUE for DG2 (Wa_22011391025) only; GuCHuC.md 7.3 also sets it on a GT of graphics 12.70 or later that has compute engines, and the GuCHuC unit does so. The unit expects that on the Meteor Lake / Arrow Lake primary GT (it has CCS0). |
+| Wa_14014475959 on Meteor Lake | 8.3 says i915 also sets HOLD_CCS_SWITCHOUT on Meteor Lake A-steppings; the unit follows xe (DG2 only), as the GuCHuC unit does. |
+| GuC platform of ATS-M | The GuCHuC unit has no ATS-M platform; ATS-M is passed as its DG2 platform (PLATFORM(DG2) includes ATS-M, 1.1), with `dg2_g11` for the Flex 140. |
+| Hwconfig engine counts | 8.4 names keys 23 to 27 "number of ... engines" without saying whether fused-off engines count; `check_hwconfig` only requires the fused-on engines not to exceed them. The L3 check only requires a live bank when the table gives a bank size (8.4 has no bank-count key). |
+| GS threads on Meteor Lake / Arrow Lake | Wa_18040209780 gives a GS maximum of 312 and says the table's 336 is ignored; the unit uses 312 on these parts whatever the table says, and with no table too. |
+| Architectures | The GuCHuC unit is built for x86_64 and aarch64 only, and a needed unit must be built for the same architectures, so this unit's manifest is `arch: x86_64 aarch64` (it was `all`) since it links the GuCHuC unit (integration request 18). |
 | Default batch register limit | One MI_LOAD_REGISTER_IMM holds at most 126 register pairs; a context list longer than that is refused as BadArgument (the longest current list has far fewer). |
 
 ## Integration requests
@@ -411,12 +554,16 @@ Requests to the wave 1 unit `Intel/MemoryAndSubmission` (this unit builds and pa
     them plainly.
 
 16. TSan set (`tests/run_host_tests.sh`): build IntelXeHpgSubmissionTest, IntelXeHpgDeviceTest, IntelXeHpgInterruptsTest,
-    IntelXeHpgLocalMemoryTest and IntelXeHpgPowerTest with `-fsanitize=thread` too (sources as `scripts/driver_units.py test-command
+    IntelXeHpgLocalMemoryTest, IntelXeHpgPowerTest and IntelXeHpgOaTest with `-fsanitize=thread` too (sources as `scripts/driver_units.py test-command
     --unit src/Hardware/GraphicsProcessingUnit/Intel/XeHPG <Test>` prints them, plus `src/Hardware/Bus/Pci/PciMsi.cpp`).
 17. Display (item J1): `IntelXeHpgDevice` exposes the identity (display version 13 on DG2, 14 on Meteor Lake / Arrow Lake), BAR 0,
     the GGTT (`ggtt()`), the display bit of the interrupt tree (14.2) and the opregion flag; the display unit (`DisplaySkylakeAndLater`
     / `IntelDg2Display`) needs an entry that takes those instead of probing the function itself, so that `IntelXeHpgInstance::display()`
     can return it.
+
+18. `Intel/GuCHuC` (`Driver.unit`, `arch: x86_64 aarch64`): build it for every architecture (`arch: all`), so that this unit, which now
+    needs it for 8.2 to 8.4, can go back to `arch: all` (riscv64 and loongarch64 boards with a PCIe slot can carry an Arc card). Until
+    then this unit is built for x86_64 and aarch64.
 
 ## How to check
 
@@ -435,24 +582,24 @@ Regenerate the generated headers after a change of the documents:
 Tests: IntelXeHpgDeviceTest, IntelXeHpgRegistrationTest, IntelXeHpgPlatformTest, IntelXeHpgTopologyTest, IntelXeHpgGuTest, IntelXeHpgMemoryTest, IntelXeHpgMocsTest,
 IntelXeHpgWorkaroundsTest, IntelXeHpgEnginesTest, IntelXeHpgBlitTest, IntelXeHpgAuxTableTest, IntelXeHpgGttTest, IntelXeHpgPciTest,
 IntelXeHpgLocalMemoryTest, IntelXeHpgInterruptsTest, IntelXeHpgPowerTest, IntelXeHpgResetTest, IntelXeHpgSubmissionTest,
-IntelXeHpgDefaultContextTest, IntelXeHpgRenderStateTest, IntelXeHpgSurfaceTest. All link `tests/HostThreads.cpp`;
+IntelXeHpgDefaultContextTest, IntelXeHpgRenderStateTest, IntelXeHpgPipeline3dTest, IntelXeHpgRayTracingTest, IntelXeHpgSurfaceTest, IntelXeHpgUapiTest,
+IntelXeHpgOaTest, IntelXeHpgFirmwareTest. All link `tests/HostThreads.cpp`;
 IntelXeHpgLocalMemoryTest (four threads, pass 3), IntelXeHpgInterruptsTest (a handler thread and three waiter threads) and
 IntelXeHpgPowerTest (four energy readers) were also built with `-fsanitize=thread` instead of `address,undefined` (clean, pass 4; the
 only TSan notes are `-Wtsan` warnings about `atomic_thread_fence` in the wave 1 file IntelMemI915Gem.cpp).
 IntelXeHpgSubmissionTest (four threads) and IntelXeHpgDeviceTest (the deferred-work thread half) were built the same way in the second
 round (sources from `scripts/driver_units.py test-command`, plus `src/Hardware/Bus/Pci/PciMsi.cpp`, output under
-`build/hosttmp/IntelXeHpg/tsan/`): no ThreadSanitizer reports. The TSan list of `tests/run_host_tests.sh` is not this unit's to edit:
+`build/hosttmp/IntelXeHpg/tsan/`): no ThreadSanitizer reports. Both were built and run under TSan again on 2026-12-28 (third round,
+pass 1): clean. IntelXeHpgOaTest (four reader threads) was built and run under TSan on 2026-12-29 (fourth round, pass 4): clean.
+The TSan list of `tests/run_host_tests.sh` is not this unit's to edit:
 integration request 16.
 
-Last check (second round, pass 1, 2026-12-23, `--clean`):
+Last check (review after the fourth round's pass 6, 2026-12-29, `--clean` and again after the review's edits):
 
 ```
-compile x86_64: ok (22 sources, 0 warnings)
-compile aarch64: ok (22 sources, 0 warnings)
-compile riscv64: ok (22 sources, 0 warnings)
-compile loongarch64: ok (22 sources, 44 warnings)   (the toolchain's lp64s ABI note, two per source, not from this unit's code)
-test IntelXeHpgPlatformTest ... IntelXeHpgSurfaceTest: passed (19 tests)
-test IntelXeHpgDeviceTest: passed
-test IntelXeHpgRegistrationTest: passed
+compile x86_64: ok (27 sources, 0 warnings)
+compile aarch64: ok (27 sources, 0 warnings)
+test IntelXeHpgPlatformTest ... IntelXeHpgFirmwareTest: passed (26 tests)
 driver-unit-check: IntelXeHpg passed
 ```
+(riscv64 and loongarch64 are no longer built: see integration request 18.)

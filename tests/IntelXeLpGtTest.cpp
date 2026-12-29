@@ -147,6 +147,12 @@ struct RecordingSteps final : IXeLpGtSteps {
     wedged = true;
   }
   MemStatus save_local_memory() override { return step("save lmem"); }
+  uint32_t batch_dwords = 0;
+  MemStatus run_kernel_batch(hardware::intel_mem::EngineClass engine_class, ArrayView<const uint32_t> batch, uint64_t timeout_us) override {
+    batch_dwords = static_cast<uint32_t>(batch.size());
+    const bool video = engine_class == hardware::intel_mem::EngineClass::Video && timeout_us == 500'000;
+    return step(video ? "batch video" : "batch ?");
+  }
 };
 
 void dump(const Log& log) {
@@ -353,6 +359,50 @@ void test_suspend_resume() {
   CHECK(fg.suspended() && fg.failed_step() == XeLpGtStep::Reset && f.nothing_enabled());
 }
 
+// A kernel batch (13.3's PXP termination) runs only while the GT runs and not wedged, with the wells held around it; the step's status
+// is passed up and the hold is released whatever it was.
+void test_kernel_batch() {
+  using hardware::intel_mem::EngineClass;
+  const uint32_t batch[4] = {0x68000300u, 0, 0x05000000u, 0};
+  const ArrayView<const uint32_t> view(batch, 4);
+  RecordingSteps s;
+  IntelXeLpGt gt(s);
+  CHECK(gt.run_kernel_batch(EngineClass::Video, view, 500'000) == MemStatus::NotReady);
+  CHECK(s.log.empty());
+  CHECK(gt.initialize() == MemStatus::Ok);
+  s.log.clear();
+  CHECK(gt.run_kernel_batch(EngineClass::Video, view, 500'000) == MemStatus::Ok);
+  CHECK(same(s.log, Log{"hold", "batch video", "release"}) && s.wells == 0 && s.batch_dwords == 4);
+  // The batch failing (a hang).
+  s.log.clear();
+  s.fail_at = "batch video";
+  s.fail_with = MemStatus::Timeout;
+  CHECK(gt.run_kernel_batch(EngineClass::Video, view, 500'000) == MemStatus::Timeout);
+  CHECK(same(s.log, Log{"hold", "batch video", "release"}) && s.wells == 0);
+  // The wells not coming up: nothing submitted, the partial hold released.
+  s.log.clear();
+  s.fail_at = "hold";
+  s.fail_with = MemStatus::NoWake;
+  CHECK(gt.run_kernel_batch(EngineClass::Video, view, 500'000) == MemStatus::NoWake);
+  CHECK(same(s.log, Log{"hold", "release"}) && s.wells == 0);
+  s.fail_at.clear();
+  // Suspended: refused.
+  CHECK(gt.suspend(false) == MemStatus::Ok);
+  s.log.clear();
+  CHECK(gt.run_kernel_batch(EngineClass::Video, view, 500'000) == MemStatus::NotReady && s.log.empty());
+  CHECK(gt.resume() == MemStatus::Ok);
+  // Wedged by a suspend whose engines did not go idle: refused after the resume too.
+  s.idle = false;
+  CHECK(gt.suspend(true) == MemStatus::Ok);
+  CHECK(gt.resume() == MemStatus::Ok);
+  if (gt.wedged()) {
+    s.log.clear();
+    CHECK(gt.run_kernel_batch(EngineClass::Video, view, 500'000) == MemStatus::NotReady && s.log.empty());
+  }
+  CHECK(gt.stop() == MemStatus::Ok);
+  CHECK(gt.run_kernel_batch(EngineClass::Video, view, 500'000) == MemStatus::NotReady);
+}
+
 void test_stop() {
   RecordingSteps s;
   IntelXeLpGt gt(s);
@@ -410,6 +460,7 @@ int main() {
   test_bring_up_failures();
   test_reinitialize_and_recover();
   test_suspend_resume();
+  test_kernel_batch();
   test_stop();
   if (g_failed) {
     fprintf(stderr, "IntelXeLpGtTest: %d failures\n", g_failed);

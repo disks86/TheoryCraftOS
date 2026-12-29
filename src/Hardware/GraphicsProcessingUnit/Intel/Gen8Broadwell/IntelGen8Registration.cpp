@@ -18,7 +18,9 @@
 
 // Registration of the Gen8 unit (DriverArchitecture.md 3.14): the PCI matches of docs/Hardware/Intel/Gen8Broadwell.md section 1 and the
 // factory.
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Display.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Instance.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen8Broadwell/IntelGen8Video.hpp"
 
 namespace hardware::intel_gen8 {
 
@@ -46,7 +48,11 @@ UniquePointer<driver::IDriverInstance> create(const driver::DriverBindContext& c
   if (!context.is_pci() || info.vendor_id != kIntelVendor || info.class_code != IntelGen8Instance::kDisplayClass ||
       gen8_find_device(info.device_id) == nullptr) [[unlikely]]
     return nullptr;
-  return UniquePointer<driver::IDriverInstance>::make_as<IntelGen8Instance>(*context.services.allocator, context);
+  UniquePointer<IntelGen8Instance> instance = UniquePointer<IntelGen8Instance>::make(*context.services.allocator, context);
+  if (!instance) [[unlikely]] return nullptr;
+  instance->set_display_factory(&gen8_make_display);   // section 12: the DisplayLegacy unit's display on this function
+  instance->set_video_factory(&gen8_make_video);       // section 13: the video codec engines
+  return UniquePointer<driver::IDriverInstance>(static_cast<UniquePointer<IntelGen8Instance>&&>(instance));
 }
 
 }  // namespace

@@ -21,7 +21,7 @@
 // - FakeAdrenoA6xxCp: the CP. CP_RB_BASE resets the read pointer; CP_SQE_CNTL = 1 starts it, 3 halts it; a CP_RB_WPTR write makes it consume the
 //   ring up to WPTR packet by packet (when started and not paused). CP_INDIRECT_BUFFER loads CP_IB1_BASE / CP_IB1_REM_SIZE. CP_EVENT_WRITE of
 //   CACHE_FLUSH_TS with the IRQ bit writes its value to memptrs.fence and raises RBBM_INT_0_STATUS.CP_CACHE_FLUSH_TS (bit 20). CP_WHERE_AM_I
-//   writes the read pointer to memptrs.rptr; with the hardware shadow (HW_APRIV parts) memptrs.rptr follows CP_RB_RPTR. RBBM_INT_CLEAR_CMD
+//   writes the read pointer to memptrs.rptr; CP_MEM_WRITE goes to `on_mem_write`; with the hardware shadow (HW_APRIV parts) memptrs.rptr follows CP_RB_RPTR. RBBM_INT_CLEAR_CMD
 //   clears the bits written. `hang_at_seqno`: the CP stops in front of the CACHE_FLUSH_TS of that submit (the IB registers then stay put), as a
 //   hung job does, until CP_RB_BASE is written again (the next init).
 // - FakeAdrenoA6xxPower: IAdrenoA6xxPower that counts the calls and can refuse power_up.
@@ -78,6 +78,8 @@ class FakeAdrenoA6xxCp {
   std::vector<uint32_t> fences_written;   // CACHE_FLUSH_TS values in the order the CP wrote them
   bool paused = false;                    // consume nothing (a CP that is busy elsewhere)
   uint32_t hang_at_seqno = 0;
+  // CP_MEM_WRITE: called with the address and the data dwords (a test that needs the write in memory does it here).
+  std::function<void(uint64_t, const std::vector<uint32_t>&)> on_mem_write;
   uint32_t resets = 0, halts = 0;
   bool started() const { return started_; }
   bool stuck() const { return stuck_; }
@@ -125,6 +127,9 @@ class FakeAdrenoA6xxCp {
           if ((packet.payload[0] & kEventIrq) != 0) gpu_.poke_bits(W(kRbbmInt0Status), hardware::adreno_a6xx::kIntCpCacheFlushTs);
         }
       }
+      if (!packet.type4 && packet.opcode == op::kCpMemWrite && packet.payload.size() >= 3 && on_mem_write) {
+        on_mem_write(address(0), std::vector<uint32_t>(packet.payload.begin() + 2, packet.payload.end()));
+      }
       if (!packet.type4 && packet.opcode == op::kCpIndirectBuffer && packet.payload.size() >= 3) {
         gpu_.poke(W(kCpIb1Base), packet.payload[0]);
         gpu_.poke(W(kCpIb1Base + 1), packet.payload[1]);
@@ -164,7 +169,22 @@ class FakeAdrenoA6xxPower final : public hardware::adreno_a6xx::IAdrenoA6xxPower
     ++forced;
     on = false;
   }
-  uint32_t ups = 0, downs = 0, forced = 0;
+  // A power-side fault (the RGMU's firmware error): reported once by poll_fault(), which counts its calls.
+  bool poll_fault() override {
+    ++fault_polls;
+    if (!fault_pending) return false;
+    fault_pending = false;
+    return true;
+  }
+  // The A630 family's BOOT_SLUMBER request, as the GMU power leaves it after its firmware start; hw_init's end is counted.
+  bool boot_slumber_held() const override { return slumber_held; }
+  void gpu_initialized() override {
+    ++inits;
+    slumber_held = false;
+  }
+  uint32_t ups = 0, downs = 0, forced = 0, fault_polls = 0, inits = 0;
+  bool slumber_held = false;
+  bool fault_pending = false;
   uint32_t fail_up_from = 0;   // power_up number n (1-based) and later fail; 0: never
   bool on = false;
 };

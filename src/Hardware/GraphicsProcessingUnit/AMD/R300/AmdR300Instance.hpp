@@ -20,13 +20,17 @@
 // the chip from the PCI function (device ID, AGP and PCI Express capabilities, multifunction bit, subsystem IDs), BAR 2 for the
 // registers (lent by the host test, or mapped), BAR 0 for the frame-buffer aperture (mapped through the register mapper; its size from
 // the base-register probe), the kernel's video BIOS sources (AmdR300BiosSources), the CP microcode from the firmware source, and then
-// AmdR300Device's start. It offers IGpuProbe (identification and video memory; these chips have no temperature sensor, 15.2).
-// Mode setting (display()) and the 3D device (graphics_device()) are not offered yet: status file, L6 and N2.
+// AmdR300Device's start. It offers IGpuProbe (identification and video memory; these chips have no temperature sensor, 15.2), and
+// display() once a connector is lit (AmdR300DeviceScreen: connectors from the BIOS, detection, the mode, the frame buffer). A card
+// with nothing connected stays a probe. graphics_device() offers the 3D device (AmdR300GraphicsDevice over the GTT buffers and the
+// indirect buffers of the device; not on AArch64, whose kernel cannot compile the interface's floats), presenting on display().
 #pragma once
 #include <stdint.h>
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R300/AmdR300BiosSources.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R300/AmdR300Device.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/R300/AmdR300DeviceScreen.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/R300/AmdR300GraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/FixedString.hpp"
 #include "Utility/Optional.hpp"
@@ -69,12 +73,17 @@ class AmdR300Instance final : public driver::IDriverInstance, public IGpuProbe {
   [[nodiscard]] bool suspend() override;
   [[nodiscard]] bool resume() override;
   IGpuProbe* probe() override { return device_ && device_->running() ? this : nullptr; }
+  IGraphicsProcessingUnit* display() override;
+#if defined(AMD_R300_GRAPHICS_DEVICE)
+  graphics::IGraphicsDevice* graphics_device() override;
+#endif
 
   // --- IGpuProbe
   uint64_t vram_bytes() const override { return device_ ? device_->memory().real_size : 0; }
   int32_t temperature_millicelsius() override { return -1; }   // no on-chip sensor is read on these families (15.2)
 
   AmdR300Device* device() { return device_.get(); }
+  AmdR300DeviceScreen* screen() { return screen_.get(); }
   const AmdR300Chip& chip() const { return chip_; }
 
  private:
@@ -89,6 +98,15 @@ class AmdR300Instance final : public driver::IDriverInstance, public IGpuProbe {
   ByteView aperture_;
   Optional<AmdR300BiosSources> bios_sources_;
   UniquePointer<AmdR300Device> device_;
+  UniquePointer<AmdR300DeviceScreen> screen_;   // destroyed before the device (declared after it)
+#if defined(AMD_R300_GRAPHICS_DEVICE)
+  // The 3D device and its backend: made at the first graphics_device() call, destroyed before the screen and the device.
+  void drop_graphics();
+  UniquePointer<AmdR300DeviceGdBackend> gd_backend_;
+  UniquePointer<AmdR300GraphicsDevice> graphics_;
+  bool graphics_failed_ = false;
+#endif
+  uint64_t hotplug_seen_ = 0;
 };
 
 UniquePointer<driver::IDriverInstance> create_amd_r300(const driver::DriverBindContext& context);

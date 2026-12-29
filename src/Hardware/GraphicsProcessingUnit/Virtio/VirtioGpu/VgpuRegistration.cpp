@@ -24,7 +24,10 @@
 //
 // What the instance offers: display() (VgpuDisplay: the framebuffer and the scanouts as connectors) when the device has scanouts; a
 // render-only device (num_scanouts 0) offers none. The capsets (VgpuCapsets), the 3D contexts (VgpuContexts, with VIRGL) and the blobs
-// (VgpuBlobs, with RESOURCE_BLOB) are kept for the 3D layer above (no upper interface consumes them yet: DriverArchitecture.md 4.3).
+// (VgpuBlobs, with RESOURCE_BLOB) are kept for the 3D layers above, and with them the DRM uAPI's device side (VgpuVirtGpuHost, offered as
+// VgpuParts::virtgpu_host). graphics_device() (x86-64 only, where the Graphics3D layer is built)
+// is the virgl device (VgpuGraphicsDevice), made on the first call when VIRGL was negotiated; nothing consumes it yet (DriverArchitecture.md
+// 4.3: RenderNode does not look at GpuNode::unit), see the status file's integration request.
 //
 // Suspend resets the device whatever the kind of sleep (IDriverInstance::suspend() does not say S3 or S4), so it is refused while a 3D
 // context or a host blob exists (section 15: they cannot be re-created by the guest); GUEST blobs are re-created on resume.
@@ -38,7 +41,9 @@
 #include "Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/VgpuContexts.hpp"
 #include "Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/VgpuDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/VgpuDisplay.hpp"
+#include "Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/VgpuGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/VgpuTransport.hpp"
+#include "Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/VgpuVirtGpuHost.hpp"
 #include "Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/VgpuMessages.hpp"
 #include "Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu/VgpuRegistration.hpp"
 #include "Kernel/Thread.hpp"
@@ -130,6 +135,7 @@ class VgpuInstance final : public driver::IDriverInstance {
       contexts_.emplace(device, *services.allocator);
       blobs_.emplace(device, render_.value(), contexts_.value(), *services.allocator);
       (void)blobs_.value().initialize();   // false: a window whose alignment cannot be managed; blobs work without MAP_BLOB
+      host_.emplace(device, capsets_.value(), &contexts_.value(), &blobs_.value(), *services.allocator);
     }
     if (device.scanout_count() > 0) {
       display_.emplace(device, *services.allocator);
@@ -160,6 +166,13 @@ class VgpuInstance final : public driver::IDriverInstance {
     if (contexts_.has_value()) contexts_.value().device_reset();
     if (display_.has_value()) display_.value().shutdown();   // while the device still answers
     if (device_.has_value()) device_.value().stop();          // reset: the device lets go of every buffer
+#if defined(__x86_64__)
+    if (graphics_.has_value()) {
+      graphics_.value().device_reset();   // (after the reset: the memory the device read is freed now)
+      graphics_.reset();
+    }
+    graphics_failed_ = false;
+#endif
     if (display_.has_value()) {
       display_.value().device_reset();
       display_.reset();
@@ -192,6 +205,7 @@ class VgpuInstance final : public driver::IDriverInstance {
     if (blobs_.has_value()) blobs_.value().device_reset(true);   // GUEST blobs kept for resume
     if (contexts_.has_value()) contexts_.value().device_reset();
     if (render_.has_value()) render_.value().device_reset();
+    if (host_.has_value()) host_.value().device_reset(true);   // (GUEST blobs come back with their IDs)
     status_ = "suspended";
     return true;
   }
@@ -220,6 +234,23 @@ class VgpuInstance final : public driver::IDriverInstance {
   }
 
   IGraphicsProcessingUnit* display() override { return display_.has_value() ? &display_.value() : nullptr; }
+#if defined(__x86_64__)
+  // The virgl 3D device, made on the first call (a context on the host from then on, so suspend is refused: section 15). Null without
+  // VIRGL, or when the caps, the context or the sub-context could not be made (not tried again until the next start).
+  graphics::IGraphicsDevice* graphics_device() override {
+    if (graphics_.has_value()) return &graphics_.value();
+    if (graphics_failed_ || !device_.has_value() || !capsets_.has_value() || !contexts_.has_value() || !render_.has_value() ||
+        !device_.value().has(feature::kVirgl)) [[unlikely]]
+      return nullptr;
+    graphics_.emplace(device_.value(), contexts_.value(), render_.value(), capsets_.value(), vgpu_display(), *context_.services.allocator);
+    if (graphics_.value().initialize() != VgpuGraphicsDevice::Init::Ok) [[unlikely]] {
+      graphics_.reset();
+      graphics_failed_ = true;
+      return nullptr;
+    }
+    return &graphics_.value();
+  }
+#endif
 
   VgpuDevice* device() { return device_.has_value() ? &device_.value() : nullptr; }
   VgpuDisplay* vgpu_display() { return display_.has_value() ? &display_.value() : nullptr; }
@@ -228,10 +259,15 @@ class VgpuInstance final : public driver::IDriverInstance {
   VgpuBlobs* blobs() { return blobs_.has_value() ? &blobs_.value() : nullptr; }
   IRegisterMapper* mapper() { return context_.services.registers; }
   VgpuResources* render_resources() { return render_.has_value() ? &render_.value() : nullptr; }
+  VgpuVirtGpuHost* virtgpu_host() { return host_.has_value() ? &host_.value() : nullptr; }
 
  private:
   // The 3D parts after the device was reset (or never answered again).
   void drop_render() {
+    if (host_.has_value()) {   // (after the reset: its submission buffers are freed now)
+      host_.value().device_reset(false);
+      host_.reset();
+    }
     blobs_.reset();
     contexts_.reset();
     if (render_.has_value()) render_.value().device_reset();
@@ -274,7 +310,12 @@ class VgpuInstance final : public driver::IDriverInstance {
   Optional<VgpuResources> render_;
   Optional<VgpuContexts> contexts_;
   Optional<VgpuBlobs> blobs_;
+  Optional<VgpuVirtGpuHost> host_;   // (destroyed before the blobs and contexts it uses)
   Optional<VgpuDisplay> display_;
+#if defined(__x86_64__)
+  Optional<VgpuGraphicsDevice> graphics_;   // (destroyed before the contexts and resources it uses)
+  bool graphics_failed_ = false;
+#endif
   const char* status_ = "not started";
 };
 
@@ -303,6 +344,7 @@ bool vgpu_parts(driver::IDriverInstance& instance, VgpuParts* out) {
   out->contexts = vgpu.contexts();
   out->blobs = vgpu.blobs();
   out->mapper = vgpu.mapper();
+  out->virtgpu_host = vgpu.virtgpu_host();
   return true;
 }
 

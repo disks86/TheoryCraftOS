@@ -18,7 +18,7 @@
 
 // The firmware objects a PowerVR Rogue core needs before its firmware starts (docs/Hardware/Imagination/PowerVrRogue.md section 8, "Initialisation
 // structures", and "Protocol after boot"): the connection control, OS init and system init structures at their fixed places in the config area; system
-// data, OS data, runtime configuration, power-sync word, HWR info buffer, MMU sync word, GPU-utilisation control, trace-buffer control and its two
+// data, OS data, runtime configuration, power-sync word, HWR info buffer, MMU sync word, GPU-utilisation control, register-configuration lists, trace-buffer control and its two
 // buffers; the kernel CCB (128 slots of 88 bytes, its control block and its 128 return slots) and the firmware CCB (32 slots); and the fault page, a
 // 4 KiB DMA page outside the heap filled with 0xDEADBEE0.
 //
@@ -51,6 +51,9 @@ class PvrRogueFwInit {
   bool created() const { return osinit_.valid(); }
   // Section 15, hard reset step 4: every object but the trace-buffer control and its buffers zeroed, then initialised again (CCB offsets back to 0).
   void reinitialize();
+  // FirmwareServices section 5 step 4: the new `core` rate in runtime_cfg.core_clock_speed (and in the values a hard reset writes again).
+  void set_core_clock(uint32_t hertz);
+  uint32_t core_clock_hz() const { return inputs_.core_clock_hz; }
   // Sets the trace groups in the trace-buffer control object (the caller sends LOGTYPE_UPDATE if the firmware runs).
   void set_trace_groups(uint32_t groups);
 
@@ -64,6 +67,7 @@ class PvrRogueFwInit {
   const PvrRogueFwObject& hwr_info() const { return hwr_info_; }
   const PvrRogueFwObject& mmu_sync() const { return mmu_sync_; }
   const PvrRogueFwObject& gpu_util() const { return gpu_util_; }
+  const PvrRogueFwObject& reg_cfg() const { return reg_cfg_; }
   const PvrRogueFwObject& trace_ctl() const { return trace_ctl_; }
   const PvrRogueFwObject& trace_buffer(uint32_t thread) const { return trace_buffers_[thread < kTraceThreads ? thread : 0]; }
   const PvrRogueFwObject& kccb_ctl() const { return kccb_ctl_; }
@@ -82,7 +86,7 @@ class PvrRogueFwInit {
   allocators::IAllocator& allocator_;
   FwInitInputs inputs_;
   PvrRogueFwObject connection_, osinit_, sysinit_;
-  PvrRogueFwObject sysdata_, osdata_, runtime_cfg_, power_sync_, hwr_info_, mmu_sync_, gpu_util_;
+  PvrRogueFwObject sysdata_, osdata_, runtime_cfg_, power_sync_, hwr_info_, mmu_sync_, gpu_util_, reg_cfg_;
   PvrRogueFwObject trace_ctl_, trace_buffers_[kTraceThreads];
   PvrRogueFwObject kccb_ctl_, kccb_, kccb_rtn_, fwccb_ctl_, fwccb_;
   driver::DmaBuffer fault_page_;

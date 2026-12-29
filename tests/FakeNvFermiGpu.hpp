@@ -26,7 +26,14 @@
 //  - the start of BAR1 (the USERD array of 10.4) as a register model, and the instance BAR as the CPU view of the instance range at the top
 //    of VRAM (what BAR2 maps there, 9.5), lent through an IRegisterMapper;
 //  - a GPU model for PFIFO (`FakeFermiHost`): when the driver writes a channel's GP_PUT, it runs the new GPFIFO entries' push segments
-//    for the host semaphore methods of 10.10 (SEMAPHOREA-D with RELEASE writes the payload) and moves GP_GET to GP_PUT.
+//    for the host semaphore methods of 10.10 (SEMAPHOREA-D with RELEASE writes the payload) and moves GP_GET to GP_PUT;
+//  - a PGRAPH model for NVIDIA's context-switch firmware (`FakeFermiGraph`, installed by `FakeFermiBoard::with_pgraph`): the topology
+//    registers of 7.6 and the SM fuses of 11.4, the falcon HWCFG limits, front-end power that settles (11.3 step 1), FECS that comes
+//    up when started (8.2) and answers the NVIDIA commands of 8.3 (the size queries, BIND_POINTER, WFI_GOLDEN_SAVE with a "hardware"
+//    save that writes a pattern into the bound channel's context buffer through its address space, HALT_PIPELINE, the ctxsw pause),
+//    and the PGRAPH status 0x400100 write-one-to-clear with PMC bit 12 following it (14.1, 14.4);
+//  - the PMU (`FakeFermiPmu` of FakeNvFermiPmu.hpp, installed by `FakeFermiBoard::with_pmu`): the falcon, its queues and processes of
+//    15.5, with PMC bit 24 following its interrupt (14.1, 14.2).
 //
 // The BAR0 and BAR1 windows are lent through IRegisterSpaceSource, so the unit runs through DriverHost exactly as on the machine.
 //
@@ -41,6 +48,7 @@
 #include "DmaArena.hpp"
 #include "FakeDriverTime.hpp"
 #include "FakeInterruptLines.hpp"
+#include "FakeNvFermiPmu.hpp"
 #include "FakeNvFermiVram.hpp"
 #include "FakeNvVbiosImage.hpp"
 #include "Hardware/Bus/Pci/IPciBus.hpp"
@@ -217,6 +225,85 @@ class FakeFermiHost {
   drivertest::RegisterModel& bar1_;
 };
 
+// PGRAPH and FECS under NVIDIA's firmware (see the file comment). Runs inside the device's register accesses (the device lock is held).
+class FakeFermiGraph {
+ public:
+  static constexpr uint32_t kZcullBytes = 0x800, kPmBytes = 0x1000;
+  FakeFermiGraph(FakeFermiBar0& bar0) : bar0_(bar0) {}
+  // GF100-class topology: `tpcs` per GPC, `rops` ROP partitions.
+  void install(std::initializer_list<uint8_t> tpcs, uint8_t rops) {
+    drivertest::RegisterModel& r = bar0_.regs;
+    uint32_t g = 0, max_tpc = 0;
+    for (uint8_t n : tpcs) {
+      r.poke(0x500000u + g * 0x8000u + 0x2608u, n);
+      max_tpc = n > max_tpc ? n : max_tpc;
+      ++g;
+    }
+    r.poke(0x409604, g | uint32_t{rops} << 16);
+    r.poke(0x022430, g);          // 11.4: the SM-to-GPC fuse counts cover the shape
+    r.poke(0x022434, max_tpc);
+    r.poke(0x409108, 0x00010040); // 8.1: 16 KiB code, 32 KiB data
+    r.poke(0x41a108, 0x00010040);
+    r.define(0x404170).on_write([&r](uint64_t v) { r.poke(0x404170, v & ~uint64_t{0x10}); });
+    r.define(0x409100).on_write([this, &r](uint64_t v) {
+      if ((v & 2) != 0 && starts) r.poke(0x409800, r.peek(0x409800) | 1u);
+    });
+    r.define(0x409504).on_write([this](uint64_t v) { command(static_cast<uint32_t>(v)); });
+    r.define(0x400100).write_one_to_clear();
+    r.define(0x000100).on_read([&r](uint64_t v) { return (v & ~uint64_t{0x1000}) | (r.peek(0x400100) != 0 ? 0x1000u : 0u); });
+  }
+
+  hardware::nv_fermi::NvFermiDevice* device = nullptr;
+  uint32_t context_bytes = 0x2000;
+  bool starts = true;          // FECS comes up when started
+  bool saves = true;           // WFI_GOLDEN_SAVE completes
+  uint8_t pattern = 0x5a;
+  std::vector<uint32_t> commands;
+  uint64_t bound = 0;          // the instance BIND_POINTER made current
+  uint32_t saves_done = 0;
+
+ private:
+  void command(uint32_t cmd) {
+    drivertest::RegisterModel& r = bar0_.regs;
+    commands.push_back(cmd);
+    const uint32_t data = static_cast<uint32_t>(r.peek(0x409500));
+    switch (cmd) {
+      case 0x10: r.poke(0x409800, context_bytes); break;
+      case 0x16: r.poke(0x409800, kZcullBytes); break;
+      case 0x25: r.poke(0x409800, kPmBytes); break;
+      case 0x03:
+        bound = uint64_t{data & 0x0fffffffu} << 12;
+        r.poke(0x409800, r.peek(0x409800) | 0x10u);
+        break;
+      case 0x09:
+        if (!saves) return;
+        save();
+        r.poke(0x409800, r.peek(0x409800) | 0x1u);
+        break;
+      case 0x04: case 0x38: case 0x39: r.poke(0x409804, 1); break;
+      default: break;
+    }
+  }
+  // The context image of the bound channel (RAMFC 0x210/0x214) gets `pattern + offset` from byte 0x40 on (the header stays).
+  void save() {
+    if (device == nullptr || bound == 0) return;
+    hardware::nv_fermi::NvFermiFifo* fifo = device->fifo_under_lock();
+    if (fifo == nullptr) return;
+    const Optional<uint32_t> channel = fifo->channel_of_instance(bound);
+    if (!channel.has_value()) return;
+    hardware::nv_fermi::NvFermiVm* vm = fifo->channel_vm(channel.value());
+    const uint64_t va = (bar0_.vram32(bound + 0x210) & ~uint64_t{0xfff}) | uint64_t{bar0_.vram32(bound + 0x214)} << 32;
+    for (uint32_t i = 0x40; i < context_bytes; ++i) {
+      const Optional<hardware::nv_memfifo::NvMemFifoTranslation> t = vm->space.translate((va + i) & ~uint64_t{0xfff});
+      if (!t.has_value() || t.value().pte.aperture != hardware::nv_memfifo::NvMemFifoAperture::Vram) return;
+      const uint64_t at = t.value().physical + ((va + i) & 0xfff);
+      if (at < bar0_.vram.size()) bar0_.vram[at] = static_cast<uint8_t>(pattern + i);
+    }
+    ++saves_done;
+  }
+  FakeFermiBar0& bar0_;
+};
+
 // A VBIOS image whose one boot script (BIT 'I' -> script table -> script) does what DEVINIT is for: ZM_REG 0x02240c = 2 (POSTed), and
 // ZM_REG `marker` = `value`, then DONE (VideoBios.InitOpcodes.md: 0x7a reg u32, value u32; 0x71).
 inline std::vector<uint8_t> boot_script_image(uint32_t marker, uint32_t value, bool with_init = true) {
@@ -243,7 +330,7 @@ struct FakeFermiBoard {
   // `chipset`/`revision` go into BOOT0; `device_id` is the PCI function's.
   FakeFermiBoard(uint16_t chipset, uint16_t device_id)
       : pci(device_id), bar0(2, 32), bar1("bar1", hardware::nv_fermi::kNvfBar1Window), spaces(bar0, bar1), mapper(bar0.vram),
-        host(bar0, bar1) {
+        host(bar0, bar1), graph(bar0), pmu(bar0.regs) {
     drivertest::RegisterModel& r = bar0.regs;
     r.poke(0x000000, uint32_t{chipset} << 20 | 0xa1);
     r.poke(0x02240c, 0x2);            // POSTed (7.2)
@@ -278,6 +365,17 @@ struct FakeFermiBoard {
     s.interrupts = &lines;
     return s;
   }
+  // PGRAPH answers as under NVIDIA's firmware (FakeFermiGraph); GF100's 4 GPCs with 4, 4, 4 and 3 TPCs and 6 ROPs by default.
+  void with_pgraph(std::initializer_list<uint8_t> tpcs = {4, 4, 4, 3}, uint8_t rops = 6) { graph.install(tpcs, rops); }
+  // The PMU model (after with_pgraph, when both are wanted): PMC 0x000100 carries PGRAPH's bit 12 and the PMU's bit 24.
+  void with_pmu() {
+    pmu.own_pmc_status = false;
+    pmu.install();
+    drivertest::RegisterModel& r = bar0.regs;
+    r.define(0x000100).on_read([this, &r](uint64_t v) {
+      return (v & ~uint64_t{0x01001000}) | (r.peek(0x400100) != 0 ? 0x1000u : 0u) | pmu.pmc_bit();
+    });
+  }
   // A device configuration as the registration builds it, for the tests that construct NvFermiDevice directly.
   hardware::nv_fermi::NvFermiDeviceConfig device_config() {
     hardware::nv_fermi::NvFermiDeviceConfig c;
@@ -297,6 +395,8 @@ struct FakeFermiBoard {
   FakeFermiSpaces spaces;
   FakeFermiMapper mapper;
   FakeFermiHost host;
+  FakeFermiGraph graph;
+  FakeFermiPmu pmu;
   drivertest::FakeDriverTime time;
   drivertest::FakeInterruptLines lines;
   drivertest::DmaArena arena;

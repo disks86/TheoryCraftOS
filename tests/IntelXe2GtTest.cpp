@@ -45,6 +45,7 @@
 #include "FakeIntelUcGuc.hpp"
 #include "FakeIntelUcImages.hpp"
 #include "FakeIntelXe2Device.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcAbi.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/GuCHuC/IntelUcInterrupts.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Cache.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Gt.hpp"
@@ -281,6 +282,20 @@ struct Rig {
     }
     return {FakeIntelUcCtGuc::kFailure | 0x30};
   }
+  // The SLPC parameters set so far, in order (15.1: 6 minimum, 7 maximum).
+  std::vector<std::pair<uint32_t, uint32_t>> slpc_params() {
+    std::lock_guard<std::mutex> guard(mutex);
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    for (const Dwords& m : sent)
+      if ((m[0] & 0xFFFF) == 0x3003 && m.size() >= 4 && (m[1] >> 8) == hardware::intel_uc::abi::kSlpcEventParameterSet) out.emplace_back(m[2], m[3]);
+    return out;
+  }
+  uint32_t last_param(uint32_t id) {
+    uint32_t value = ~0u;
+    for (const auto& p : slpc_params())
+      if (p.first == id) value = p.second;
+    return value;
+  }
   size_t count(uint16_t action) {
     std::lock_guard<std::mutex> guard(mutex);
     size_t n = 0;
@@ -367,10 +382,17 @@ void test_bring_up() {
   CHECK(rig.tlb.running(Gt::Primary));
   const size_t before = rig.count(0x7000);
   CHECK(rig.tlb.invalidate_guc_tlb(Gt::Primary) && rig.count(0x7000) == before + 1);
+  // 15.1: the frequency control runs on the GuC's SLPC. SLPC reported no limits (the model writes none), so the start-up rules put
+  // RPn (18 -> 300 MHz) and RP0 (135 -> 2250 MHz) in force; a user limit goes to SLPC as parameters 6 and 7.
+  CHECK(gt.frequency_status() == FrequencyStatus::Ok && gt.frequency().state().running);
+  CHECK(gt.frequency().state().caps.rp0_mhz == 2250 && rig.last_param(6) == 300 && rig.last_param(7) == 2250);
+  CHECK(gt.frequency().set_limits(1000, 2000) == FrequencyStatus::Ok && rig.last_param(6) == 1000 && rig.last_param(7) == 2000);
+  CHECK(gt.frequency().set_limits(0, 2300) == FrequencyStatus::OutOfRange && rig.last_param(7) == 2000);
   CHECK(rig.clean());
 
   gt.fini();
   CHECK(gt.state() == GtState::Off && rig.client.get(&Client::destroyed) == 1 && !rig.tlb.running(Gt::Primary));
+  CHECK(gt.frequency_status() == FrequencyStatus::NotRunning && !gt.frequency().state().running);
   CHECK(rig.uc_ggtt.live() == 0 && rig.arena.live_device_allocations() == 0 && rig.last_value(kPowergateEnable) == 0);
   CHECK(rig.clean());
   gt.fini();   // twice is harmless
@@ -454,9 +476,15 @@ void test_events_reset_suspend() {
   CHECK(gt.counters().unhandled_events == 1 && rig.client.events.size() == 1);
   rig.client.take_events = true;
 
+  // The user's limits survive a GuC reload (SLPC starts from its own after it).
+  CHECK(gt.frequency().set_limits(1200, 1800) == FrequencyStatus::Ok);
+  const size_t params_before = rig.slpc_params().size();
+
   // reset(): 15.4 with the GuC reloaded; the golden images are kept (no second recording), the client re-registers.
   const uint32_t resets_before = rig.guc.resets;
   CHECK(gt.reset());
+  CHECK(gt.frequency_status() == FrequencyStatus::Ok && rig.slpc_params().size() > params_before);
+  CHECK(rig.last_param(6) == 1200 && rig.last_param(7) == 1800);
   CHECK(gt.state() == GtState::Running && gt.counters().resets == 1 && rig.guc.resets > resets_before);
   CHECK(rig.client.get(&Client::restarts) == 1 && rig.client.get(&Client::stops) >= 1 && rig.client.get(&Client::goldens) == 1);
   CHECK(rig.tlb.running(Gt::Primary) && rig.last_value(kPowergateEnable) != 0);
@@ -472,10 +500,12 @@ void test_events_reset_suspend() {
 
   // Suspend: the GuC stopped, power gating off, the TLB transport stopped; resume after a power loss: everything again.
   CHECK(gt.suspend() && gt.state() == GtState::Suspended && rig.last_value(kPowergateEnable) == 0 && !rig.tlb.running(Gt::Primary));
+  CHECK(gt.frequency().set_limits(1300, 0) == FrequencyStatus::NotRunning);
   CHECK(!gt.suspend() && gt.failed_step() == GtStep::WrongState);
   CHECK(!gt.reset());
   CHECK(gt.resume(true) && gt.state() == GtState::Running && rig.tlb.running(Gt::Primary));
   CHECK(rig.client.get(&Client::restarts) == 3 && rig.last_value(kPowergateEnable) != 0);
+  CHECK(gt.frequency_status() == FrequencyStatus::Ok && rig.last_param(6) == 1200 && rig.last_param(7) == 1800);
   CHECK(!gt.resume(false) && gt.failed_step() == GtStep::WrongState);
   CHECK(rig.clean());
 
@@ -483,6 +513,7 @@ void test_events_reset_suspend() {
   rig.guc.reset_sticks = true;
   CHECK(!gt.reset() && gt.state() == GtState::Wedged && gt.failed_step() == GtStep::GtReset);
   CHECK(rig.client.get(&Client::wedges) == 1 && gt.counters().failed_resets >= 1 && !rig.tlb.running(Gt::Primary));
+  CHECK(!gt.frequency().state().running && gt.frequency().set_limits(1300, 0) == FrequencyStatus::NotRunning);
   gt.fini();
   CHECK(gt.state() == GtState::Off && rig.arena.live_device_allocations() == 0 && rig.uc_ggtt.live() == 0 && rig.wells_released());
 }

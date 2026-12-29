@@ -4,9 +4,9 @@ Unit folder `src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/`, manifest 
 `hardware::mali_csf`, for the AArch64 kernel image (`arch: aarch64`; these GPUs are only SoC platform devices). Written from
 [MaliValhallCsf.md](../../Arm/MaliValhallCsf.md) and its companions (Commands, Descriptors). **Nothing of it has run on hardware or in
 QEMU** (QEMU has no Mali machine): every part is validated against register models written from the hardware document. The unit is
-not complete (state after wave-2 implementation pass 1): the checklist below says what is done; of I3 and I4 the descriptor packer, the
-user stream builder, compute dispatches run through a kernel-owned context and the tiler state are done; the draw descriptors (FBD, RTD,
-ZSD, blend, DCD), RUN_IDVS / RUN_IDVS2, RUN_FRAGMENT / RUN_FRAGMENT2 and the `graphics::IGraphicsDevice` backend remain. It registers itself (`register` line, I1), and reaches the AArch64 kernel once it is listed (R3).
+complete against those models (state after wave-2c implementation pass 3): every checklist item is done or recorded as an open gap with its
+cause. The `graphics::IGraphicsDevice` backend (I3d, I4f) is built for the host only (R6), offers no compute (R5) and no present (no display
+engine). It registers itself (`register` line, I1), and reaches the AArch64 kernel once it is listed (R3).
 
 ## Checklist
 
@@ -201,7 +201,7 @@ numbers are those of MaliValhallCsf.md.
   groups (17's GROUP_CREATE checks; rings in the user VM, pointer pages and suspend buffers in the MCU VM). DVFS stays off until R2.
   `register` line in `Driver.unit`; listing in `Units.list` is integration request R3.
 - [x] I2 Probe (`IGpuProbe`): name (`gpu_name`), status, memory (0: system memory), temperature (-1: no sensor in the document).
-- [ ] I3 Compute (11, checklist 10). The board's firmware model (`tests/FakeMaliCsfCsgFirmware.hpp`) does not execute command streams, so
+- [x] I3 Compute (11, checklist 10). The board's firmware model (`tests/FakeMaliCsfCsgFirmware.hpp`) does not execute command streams, so
   I3 and I4 are checked on the host by decoding the streams and descriptors they build.
   - [x] I3a User command streams (`MaliCsfStream`, `CsBuilder`): instruction templates per version with their defaults from the generated
     tables, MOVE32 / MOVE48 / 64-bit moves, WAIT, the scoreboard selection (SET_SB_ENTRY on v10, SET_STATE_IMM32 SB Sel Endpoint / Other
@@ -219,24 +219,79 @@ numbers are those of MaliValhallCsf.md.
     WAIT, REQ_RESOURCE 0) submitted through `MaliCsfDevice::submit` and waited for on the queue's fence; Busy while the previous job holds
     the job memory; memory whose unmap finds the MMU stuck handed to the device (`MaliCsfDevice::retire_buffer`) until its next reset.
     `MaliCsfContextTest` on the board (the stream decoded, the job completed through the sync object, an allocation failure at each step).
-  - [ ] I3d `graphics::IGraphicsDevice` backend (`MaliCsfGraphicsDevice`): not started. Compute shaders cannot come through it: the MaliIsa
-    Valhall backend compiles vertex and fragment TGSI only (TGSI has no compute stage), so `kFeatureCompute` stays clear and compute runs
-    through I3c with programs compiled by the caller (integration request R5). The backend is host-only like the Bifrost one, since
-    `IGraphicsDevice` passes floats and the AArch64 kernel is built with `-mgeneral-regs-only` (R6).
-- [ ] I4 Draws (11).
+  - [x] I3d `graphics::IGraphicsDevice` backend (`MaliCsfGraphicsDevice`, host builds) and its shader state (`MaliCsfShaderState`): buffers and
+    images as memory of a kernel-owned user VM (`MaliCsfContext`; B8G8R8A8 / R8G8B8A8 colour images, linear, rows 64-byte aligned, and D32Float
+    depth targets; pixels in and out as 0xAARRGGBB); TGSI vertex and fragment modules compiled by the MaliIsa Valhall back end (`needs:` MaliIsa),
+    the vertex program with the viewport transform appended (CONST[30] scale, CONST[31] offset), a fragment program compiled again for a pipeline
+    with more targets; the Shader Program descriptors (stage, register allocation, preload, helper threads, the v10/v11 vertex warp limit) for the
+    position program (with or without the point-size store) and the varying program of the back end; Local Storage without TLS or WLS; the
+    resource tables of the MaliIsa conventions (1 attributes, 2 vertex buffers, 3 samplers, 4 textures; Resource entries, 64-byte aligned, padded to
+    four, SRT = table | count), Buffer descriptors (Size hi from v11), Null descriptors; Attribute descriptors (R32F / RG32F / RGB32F with RGB1,
+    RGBA32F, per vertex or per instance with the POT shift or the NPOT divisor of MaliValhallJm.md 11.4, worked out with `npot_divisor`); Sampler
+    descriptors (the five wrap modes, nearest / linear, normalized or not, border colours); Texture descriptors with a Generic Plane (2D, one
+    level, one sample, identity swizzle, the BGRA component order); the FAU arrays (push constants rows 0..29, the viewport rows, the back end's
+    literals). Compute shaders cannot come through it: the back end compiles vertex and fragment TGSI only, so `kFeatureCompute` stays clear and
+    compute runs through I3c (gap, R5). `MaliCsfShaderStateTest` reads every descriptor back at the companion's positions on v10..v14 (with the
+    NPOT divisor checked against a 128-bit reference and as a reciprocal, every refused argument and every arena size below the needed one);
+    `MaliCsfGraphicsDeviceTest` runs the device on the board.
+- [x] I4 Draws (11).
   - [x] I4a Tiler state (`MaliCsfTiler`): the hierarchy mask of 11 (the spread masks for fewer than 8 levels, the shift for large frames,
     levels finer than the effective tile size cleared, the finest levels trimmed until the bin pointers fit the heap's chunk size - 64,
     8 bytes per bin before v12 and 16 from v12, 0 on v12+ when every level fits), the Tiler Heap descriptor (10.10: base = the first chunk,
     bottom = base + 64, top = base + chunk size) and the Tiler Context (v10..v14 layouts, Effective Tile Size from v12, no layer offset on
     v14). `MaliCsfTilerTest` (masks worked out by hand, descriptors read back word by word).
-  - [ ] I4b FBD (Framebuffer Parameters, padding, ZS/CRC extension, Render Targets), ZSD, blend descriptors and equations (MaliValhallJm.md
-    11.7), the DCD words, the sample-position buffer (11.8), the tile-size rule.
-  - [ ] I4c RUN_IDVS (v10/v11) and RUN_IDVS2 (v12+) with the IDVS SRs (fragment SRT/FAU/SPD at +4 registers on v10/v11, +2 from v12),
-    HEAP_SET and HEAP_OPERATION per pass, FINISH_TILING.
-  - [ ] I4d RUN_FRAGMENT (r40..r46 on v10..v13), RUN_FRAGMENT2 on v14 (the SRs loaded from the FBD image), FINISH_FRAGMENT with the
-    completed chunk range.
-  - [ ] I4e The draws of `MaliCsfGraphicsDevice` (pipelines from the MaliIsa vertex and fragment shaders, render passes); `present` needs a
-    display this GPU does not have (sections 12 and 13: a scan-out unit of the SoC).
+  - [x] I4b Fragment descriptors (`MaliCsfFramebuffer`): the tile-size rule of MaliValhallJm.md 11.8 (half of the model's tile buffers from
+    `model_constants`, the G310v1 row when Mesa has none; doubled below 16 pixels, at most 16 x 16; the colour buffer allocation rounded to 1 KiB);
+    the sample-position buffer (five 256-byte tables in Sample Pattern order, the origin at pair 32); v10..v13 the framebuffer descriptor
+    (Framebuffer Parameters with every field the pass sets, the padding to 128 bytes from the aggregate, the 64-byte ZS CRC Extension with the ZS
+    Target, one RGB Render Target per colour target: internal and writeback format R8G8B8A8, linear, swizzle for BGRA, sRGB, the internal buffer
+    offsets, the RT Buffer and RT Clear nested structures, clean-tile writes for cleared targets) and the tagged Framebuffer pointer; v14 the image
+    of the FRAGMENT staging registers r0..r55 (Fragment Flags 0..3, Frame Size, Fragment Bounding Box, Z clear, tiler, RTD, DBD, frame argument,
+    sample positions, frame-shader DCDs, FBD_POINTER) over the same render-target and ZS descriptors; D32 and D24S8 depth (Z write, Z preload when
+    not cleared, stencil clear and write); frame-shader modes and pointer; bounding boxes. `MaliCsfFramebufferTest` reads every word back at the
+    companion's positions on v10..v14, runs every arena size below the needed one and every refused description.
+    The blend, depth/stencil and DCD words (MaliValhallJm.md 11.6, 11.7) are in `MaliCsfDraw` (I4c).
+  - [x] I4c Draws (`MaliCsfDraw`): Blend descriptors (the fixed-function A + B x C mapping of 11.7 for every case it covers: a zero or one
+    factor, equal factors, complementary factors, 2 x src x dst, with the three operations; Unsupported otherwise; Opaque for a full replace, Off for
+    an unwritten target, the 8-bit constant left-aligned, the Internal Conversion pixel format); the Depth/stencil descriptor (both stencil faces,
+    masks, references, bias, clamp mode, depth source); the DCD flag words with the pixel-kill / ZS-update rules of 11.6; the Primitive Flags
+    (draw modes, index types, rotating primitives, depth cull, secondary shader, restart, FIFO format, the v10..v12 point-size array); scissors;
+    every IDVS staging register of v10, v11 (with TILER_FLAGS2), v12 (VERTEX_* / FRAGMENT_*, the Viewport halves, OQ at r64) and v13/v14
+    (LINE_WIDTH) and RUN_IDVS (malloc, fragment SRT/TSD select: the fragment set at +4 registers) or RUN_IDVS2 (malloc); HEAP_SET, HEAP_OPERATION
+    vertex/tiler started and completed, FINISH_TILING (10.10); frame-shader Draw records (v10/v11 with the embedded Shader Environment, v12+ with
+    the pointers). `MaliCsfDrawTest` runs the streams through `tests/FakeMaliCsfStream.hpp` (a register-file model written from the Commands
+    companion) and checks every register at the IDVS SR numbers of each version, every descriptor word, every refused draw.
+  - [x] I4d Fragment jobs (`encode_fragment_job`): a wait for the tiling, then the FRAGMENT SRs (r40 tagged FBD pointer, r42/r43 bounding box, r44/r46
+    no tile enable map) and RUN_FRAGMENT on v10..v13, or the image's four LOAD_MULTIPLEs and RUN_FRAGMENT2 (base 0, staging count 56, Ep Offset 28)
+    on v14; the tiler context's completed top/bottom loaded and FINISH_FRAGMENT with them and "increment fragment completed". Tested through the
+    stream model (the registers each RUN_* sees, the loaded chunk range, every field of FINISH_FRAGMENT) and with every refused job.
+  - [x] I4e Incremental rendering for heaps that reach `max_chunks` (10.10, checklist item 11; `MaliCsfIncremental`): the user stream's TILER_OOM
+    exception handler (handler scoreboard entries selected, every register below the kernel's top saved to the OOM context and restored, the counter
+    loaded, the "first" FBD on counter 0 and the "middle" one after it through `encode_fragment_job`, FINISH_FRAGMENT on the completed range, the
+    counter incremented with SYNC_ADD64, the Tiler Context's fields at 0, 40 and 48 zeroed, FLUSH_CACHE2 L2 / LSC clean + invalidate, the main
+    stream's scoreboard selection restored); SET_EXCEPTION_HANDLER type 2 (`encode_install_oom_handler`); the final pass with the "last" FBD when the
+    counter is non-zero, the counter reset (`encode_final_fragment`); BRANCH with forward offsets bound after the target (`CsBuilder::branch_forward`,
+    `bind_branch`, the signed 16-bit limit). `MaliCsfIncrementalTest` runs the handler three times on v10..v14 through the stream model (branches,
+    stores and SYNC_ADD64 added to `tests/FakeMaliCsfStream.hpp`): the FBD each run used, the registers FINISH_FRAGMENT saw, the counter, the Tiler
+    Context words, the flush modes, every register restored, no wait on the main stream's entries; every refused description, every buffer size
+    below the needed one.
+  - [x] I4f The draws of `MaliCsfGraphicsDevice`: pipelines (triangle, line and point lists; culling and winding; depth test LessEqual and
+    write; source-over blending; the state the device does not offer refused, not ignored), render passes of up to eight colour targets and a
+    depth target, recorded commands turned into one user stream per submit and run through `MaliCsfContext::submit` (`MaliCsfDevice::submit`):
+    the scoreboard selection, REQ_RESOURCE, HEAP_SET of the device's tiler heap (`MaliCsfDevice::create_heap`); per pass the tiler state (I4a),
+    the normal framebuffer (also the "first" of an incremental render) and the continuing one (the "middle" and "last": colour loaded by the
+    pre-frame shader, a TGSI program that samples each target at its pixel through an unnormalized nearest sampler, and depth by Z Preload), the
+    pass's TILER_OOM handler (I4e) installed with SET_EXCEPTION_HANDLER, HEAP_OPERATION vertex/tiler started, one RUN_IDVS / RUN_IDVS2 per draw
+    (I4c: the scissor and the viewport clamped to the target, indexed 16/32-bit with the binding's offset folded into the address, instanced),
+    FINISH_TILING, the final fragment job (`encode_final_fragment`, I4d), and a FLUSH_CACHE2 (L2 clean, LSC clean + invalidate, other caches
+    invalidated) on its own scoreboard entry; `submit_start` / `submit_finish` split the submit from the wait. A pass that does not clear its
+    colour loads it with the same pre-frame draw. `present` is refused (Unsupported): this GPU has no display engine (sections 12 and 13: a
+    scan-out unit of the SoC). `MaliCsfGraphicsDeviceTest` decodes the stream at the Commands companion's opcodes and reads the IDVS staging
+    registers and every descriptor they name back (SPDs, resource tables, Attribute, Buffer, Sampler, Texture and Plane, the FAU words of the
+    push constants and of the viewport rows), runs a draw on v10, v11, v12, v13 and v14, completes the jobs through the queue's sync object, and
+    checks a job that never completes (JobFailed), a submit while one is pending (Busy), bad passes and draws, an unbound texture unit, every
+    refused resource, module and pipeline, and an allocation failure at every step of `initialize()`. The registration offers it as
+    `graphics_device()` on host builds (`MaliCsfRegistrationTest`).
 - [x] I5 The panthor user interface, driver version 1.9 (17; `MaliCsfPanthor.hpp/.cpp`, `MaliCsfPanthorFile` per open file):
   `panthor::ioctl_plan` (DRM's argument copies: the caller's size and direction against DRM_IOWR, the kernel buffer the largest of them,
   DRM core numbers and ENOTTY / EINVAL), `ioctl_user` (copy in, the call, copy out) and `ioctl`; all 17 ioctls: DEV_QUERY (the five
@@ -290,7 +345,11 @@ numbers are those of MaliValhallCsf.md.
 | 11 (compute state), MaliValhallJm.md 11.10 | `MaliCsfCompute.hpp/.cpp` | `MaliCsfComputeTest` | complete (decoded on v10, v12, v14) |
 | 9.3, 10.8, 18 item 10 (kernel context, compute jobs) | `MaliCsfContext.hpp/.cpp` | `MaliCsfContextTest` | complete against the board |
 | 10.10, 11 (tiler heap, tiler context) | `MaliCsfTiler.hpp/.cpp` | `MaliCsfTilerTest` | complete |
-| 11 (draws, fragment), `IGraphicsDevice` | none | none | not started (I4b..I4e, I3d) |
+| 11, MaliValhallJm.md 11.8 (tile size, sample positions, framebuffer, fragment job) | `MaliCsfFramebuffer.hpp/.cpp` | `MaliCsfFramebufferTest` | complete (v10..v14 read back) |
+| 10.10, 11, MaliValhallJm.md 11.5..11.7 (blend, depth/stencil, DCD, IDVS, tiler instructions) | `MaliCsfDraw.hpp/.cpp` | `MaliCsfDrawTest` | complete (v10..v14 read back) |
+| 10.9, 10.10 (TILER_OOM exception handler, incremental render) | `MaliCsfIncremental.hpp/.cpp` | `MaliCsfIncrementalTest` | complete against the stream model |
+| MaliValhallJm.md 11.2..11.4, 11.10, 11.11 (shader, attribute, buffer, sampler, texture descriptors) | `MaliCsfShaderState.hpp/.cpp` | `MaliCsfShaderStateTest` | complete (v10..v14 read back) |
+| `IGraphicsDevice` (I3d, I4f) | `MaliCsfGraphicsDevice.hpp/.cpp` | `MaliCsfGraphicsDeviceTest`, `MaliCsfRegistrationTest` | complete against the board for the features it offers; host builds only (R6); no compute (R5), no present (no display engine) |
 
 ## Never run on hardware
 
@@ -341,7 +400,16 @@ itself (I1 done; the listing is integration request R3).
 | User stream conventions (I3, I4) | Unit decisions, no source says them: REQ_RESOURCE for the endpoints a stream runs before its RUN_* and 0 at its end; the RUN_* signal scoreboard entry 1 and other work entry 2 (entry 0 is the kernel sequence's flush, 10.8); a compute job ends with FLUSH_CACHE2 L2 clean and LSC clean, with a flush-ID register that holds 0 so the flush is never skipped; one RUN_COMPUTE per dispatch with task increment 1 and axis Z (MaliValhallJm.md); the SPD's Max Warps (v12+) left 0 |
 | Hierarchy mask details | Unit decisions on what 11 leaves open: the v12+ "fits" test uses the untrimmed mask of every level the GPU has; the rounding to a multiple of 8 bins is of the sum (MaliValhallJm.md 11.9 step 3); levels whose bins have fewer pixels than the effective tile size are the ones cleared; a frame whose coarsest level alone does not fit is refused (OutOfMemory) |
 | Effective Tile Size field | The companion stores it as log2(value); MaliValhallJm.md 11.8 says the value is pixels per tile, so 16 x 16 is written as 8. Needs a hardware test |
-| RUN_FRAGMENT2 Ep Offset | The default 28 is the companion's; what it selects is not described anywhere (needed for I4d) |
+| RUN_FRAGMENT2 Ep Offset | The default 28 is the companion's (written as such); it equals the v14 BBOX_MIN register number, which suggests the first register the fragment endpoint reads, but nothing says so |
+| Render-pass conventions (I4b..I4d) | Unit decisions, no source says them (each needs a hardware test): a clear colour is the tile buffer's 32-bit word of R8G8B8A8, replicated into the four RT Clear words; a target's Internal Buffer Offset is the colour bytes of one tile of the targets before it; cleared and stored targets and depth get Clean Tile Write Enable, so tiles no primitive touched get the clear value; a depth target that is not cleared is loaded with Z Preload Enable (MaliValhallJm.md), not with a pre-frame shader; the RGB Render Target swizzle gives memory channel i the tile channel swizzle[i] (B and R swapped for BGRA); FINISH_FRAGMENT takes First Heap Chunk = completed top and Last Heap Chunk = completed bottom; the tile size is clamped to 16 x 16 as on v9 (the CSF document gives no other limit) |
+| v14 fragment state | The companion has no v14 framebuffer descriptor: the unit takes the FBD to be the image of the v14 FRAGMENT staging registers (one word per register r0..r55, FBD_POINTER pointing at the image itself), loaded with LOAD_MULTIPLE before RUN_FRAGMENT2 (base 0, staging count 56); RTD_POINTER and DBD_POINTER are plain addresses of the v13-style render targets and ZS target; the Fragment Flags 0 colour write mask names the stored targets, Fragment Flags 2's clean-tile mask the cleared and stored ones; the IRD buffers stay 0. Needs a hardware test |
+| IDVS conventions (I4c) | Unit decisions: on v10/v11 the varying shader runs from SPD_1 with set 0's SRT, FAU and TSD (varying selects clear) and the fragment shader from set 2 with Fragment SRT / TSD select set (the "+4 registers" of 11); on v12+ the varying SPD directly follows the position SPD (VERTEX_SPD points at the pair; Secondary Shader set); VIEWPORT_LOW holds the Viewport's words 0..1 (pixel bounds) and VIEWPORT_HIGH words 2..3 (depth range); VARY_SIZE is one vertex's varying-record bytes; DCD Flags 2 Write Mask = the render-target mask, Read Mask 0; a non-indexed draw puts its first vertex in VERTEX_OFFSET and 0 in INDEX_OFFSET; a draw with a fragment shader never sets Allow Forward Pixel To Kill (it may be killed unless it has side effects); RUN_IDVS2's Stage and Vertex Shading Mode stay at the companion's defaults (Internal, Early). Each needs a hardware test |
+| Blend constants | One 16-bit constant per target (11.7): the unit takes the constant as one unorm16 for every channel (the device must refuse a constant whose channels differ, or a factor fixed function cannot do: Min/Max, SrcAlphaSaturate, dual source) |
+| Incremental-render handler (I4e) | Unit decisions, no source says them (each needs a hardware test): the firmware is taken not to preserve CS registers or the scoreboard selection across the handler, so the handler saves every register below the kernel's top (except its own reserved address pair, which the main stream must not use) into the OOM context and restores them, uses three scoreboard entries of its own (the main stream's tiling holds its entries while it waits for memory) and restores the main selection; the counter is a u64 in the shape of a sync object, incremented with SYNC_ADD64 (no ADD instruction is common to v10..v14); the final pass resets it to 0; the handler returns by reaching the end of its buffer, as a CALL |
+| Shader-state descriptors (I3d) | Unit decisions: a Texture's Normalize Coordinates bit stays clear (the sampler's Normalized Coordinates decides, as for MaliValhallJm.md 11.11); vertex formats R32F / RG32F / RGB32F use the RGB1 component order and RGBA32F RGBA; Generic Planes are linear RAW32 with slice stride = row stride x height; the default sampler of every table is nearest, repeat, normalized; textures are one-level 2D (no mipmaps, arrays, cube maps, depth or compressed formats: the device does not offer those features) |
+| Graphics device (I3d, I4f) | Unit decisions (each needs a hardware test): the viewport transform is appended to every vertex program (the tiler reads framebuffer coordinates and 1/w; the document leaves it to the compiler) and takes CONST[30..31], so push constants are 480 bytes; HEAP_SET once at the start of every job (the document says "once per queue"; the device's job is the queue's only user); the normal framebuffer is also the "first" of an incremental render and the continuing one both the "middle" and the "last"; a colour target that is not cleared is loaded with a pre-frame shader (Intersect) and depth with Z Preload; one cache flush (L2 clean, LSC clean + invalidate, other invalidate) after every pass, signalled on scoreboard entry 7; CS registers 68..89 for the job's own use (fragment range 68, scratch 72, heap 76, counter 80, address 84, length 86, the OOM handler's address pair 88); a draw whose scissor or viewport lies outside the target is skipped; a fragment program that reads a varying outside the LD_VAR_BUF range is refused (it would need Attribute descriptors in table 61, which the 6-bit resource-table count cannot reach); `present` is refused (no display engine) |
+| Compute through `IGraphicsDevice` | TGSI has no compute stage and the MaliIsa Valhall back end compiles none (integration request R5): `kFeatureCompute` is not offered; compute runs through `MaliCsfContext::submit_dispatch` with programs the caller compiled |
+| `IGraphicsDevice` on AArch64 | The interface has float members and the AArch64 kernel is built with `-mgeneral-regs-only` (integration request R6): the device is compiled for host builds only, and the AArch64 instance offers no `graphics_device()` |
 | CSG firmware model | `tests/FakeMaliCsfCsgFirmware.hpp` assumes CSG requests are looked at only on the GLB doorbell bit and CS requests only on the CSG doorbell bit or a start/resume (its header lists the assumptions); the real firmware's timing is unknown |
 
 ## Integration requests
@@ -392,14 +460,14 @@ itself (I1 done; the listing is integration request R3).
   lowering in the MaliIsa Valhall backend (compute preloads r55..r62, MaliShaderIsa.md 11.1), returning a program with its workgroup size,
   stack and shared sizes.
 - Why: `graphics::IGraphicsDevice::create_shader_module` takes TGSI; without a compute stage there `kFeatureCompute` cannot be offered.
-- Without it: compute runs through `MaliCsfContext::dispatch` with programs the caller compiled (`ComputeProgram`).
+- Without it: compute runs through `MaliCsfContext::submit_dispatch` with programs the caller compiled (`ComputeProgram`).
 
 ### R6: a float-free `IGraphicsDevice` for AArch64 kernel units
 - File: src/Graphics/Graphics3D/IGraphicsDevice.hpp
 - Change: the viewport, depth range, clear colour, blend constant and sampler fields as fixed-point or bit patterns, or the interface kept
   out of the kernel image on AArch64.
 - Why: the AArch64 kernel is built with `-mgeneral-regs-only`; the interface's floats do not compile there.
-- Without it: `MaliCsfGraphicsDevice` (I3d, I4e), like the Bifrost device, is built for the host only.
+- Without it: `MaliCsfGraphicsDevice` (I3d, I4f), like the Bifrost device, is built for the host only.
 
 ## How to check
 
@@ -413,16 +481,17 @@ Tests: `MaliCsfGpuIdTest`, `MaliCsfGpuTest`, `MaliCsfPwrTest`, `MaliCsfMmuTest` 
 `MaliCsfCsgTest`, `MaliCsfHeapTest`, `MaliCsfSchedulerTest` (with several threads), `MaliCsfInterruptsTest` (with several threads),
 `MaliCsfCountersTest`, `MaliCsfDvfsTest` (with several threads), `MaliCsfDeviceTest` (with a service thread), `MaliCsfRegistrationTest`,
 `MaliCsfPanthorTest` (with threads that finish jobs while an ioctl waits), `MaliCsfPackTest`, `MaliCsfComputeTest`, `MaliCsfTilerTest`,
-`MaliCsfContextTest`.
+`MaliCsfFramebufferTest`, `MaliCsfDrawTest` (both through the stream model `tests/FakeMaliCsfStream.hpp`), `MaliCsfIncrementalTest`,
+`MaliCsfShaderStateTest`, `MaliCsfContextTest`, `MaliCsfGraphicsDeviceTest` (the 3D device on the board).
 The board is `tests/FakeMaliCsfBoard.hpp`. The register model is `tests/FakeMaliCsfGpu.hpp`, the firmware models `tests/FakeMaliCsfMcu.hpp` and
 `tests/FakeMaliCsfCsgFirmware.hpp`, the synthetic image `tests/FakeMaliCsfFirmwareImage.hpp` (their assumptions are listed at their tops).
 
-Last check (wave-2 implementation pass 1; the threaded tests MaliCsfDeviceTest, MaliCsfContextTest, MaliCsfSchedulerTest,
-MaliCsfInterruptsTest, MaliCsfAsPoolTest, MaliCsfMmuTest, MaliCsfDvfsTest and MaliCsfPanthorTest also built with `-fsanitize=thread` by hand
-under build/hosttmp/MaliCsf/tsan and run without a report, after the device's stale-buffer list joined `stale_mutex_`):
+Last check (wave-2c implementation pass 3, `scripts/driver-unit-check.sh ... --clean`; the threaded tests were last built with
+`-fsanitize=thread` in pass 1 and run without a report; this pass added the single-threaded MaliCsfShaderStateTest and MaliCsfGraphicsDeviceTest,
+which run under ASan and UBSan through the check):
 
 ```
-compile aarch64: ok (26 sources, 0 warnings)
+compile aarch64: ok (31 sources, 0 warnings)
 test MaliCsfGpuIdTest: passed
 test MaliCsfGpuTest: passed
 test MaliCsfPwrTest: passed
@@ -431,6 +500,10 @@ test MaliCsfFirmwareTest: passed
 test MaliCsfRingTest: passed
 test MaliCsfPackTest: passed
 test MaliCsfTilerTest: passed
+test MaliCsfFramebufferTest: passed
+test MaliCsfDrawTest: passed
+test MaliCsfIncrementalTest: passed
+test MaliCsfShaderStateTest: passed
 test MaliCsfComputeTest: passed
 test MaliCsfAsPoolTest: passed
 test MaliCsfLoaderTest: passed
@@ -446,5 +519,6 @@ test MaliCsfDeviceTest: passed
 test MaliCsfContextTest: passed
 test MaliCsfRegistrationTest: passed
 test MaliCsfPanthorTest: passed
+test MaliCsfGraphicsDeviceTest: passed
 driver-unit-check: MaliCsf passed
 ```

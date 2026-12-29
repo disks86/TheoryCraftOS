@@ -165,7 +165,15 @@ void test_start_and_submit(uint32_t id, const char* soc, uint32_t sqe_version) {
   AdrenoA6xxGpu gpu(w.config);
   w.device = &gpu;
   CHECK(!gpu.running());
+  // A630: the GMU power leaves BOOT_SLUMBER set after its firmware start; hw_init's step 38 must release it (AdrenoGmu.md 7.4).
+  const bool legacy = w.power == adreno_gmu::PowerControl::LegacyGmu;
+  if (legacy) {
+    CHECK(w.oob.set(adreno_gmu::OobRequest::BootSlumber) == adreno_gmu::OobStatus::Ok && w.firmware->held_requests.count(22) == 1);
+    w.power_ops.slumber_held = true;
+  }
   CHECK(gpu.start() == GpuStatus::Ok && gpu.running() && w.power_ops.ups == 1 && w.power_ops.on);
+  CHECK(w.power_ops.inits == 1 && !w.power_ops.slumber_held);
+  if (legacy) CHECK(w.firmware->held_requests.count(22) == 0);
   CHECK(gpu.last_init().ok() && w.cp->started() && w.cp->count(op::kCpMeInit) == 1);
   CHECK(gpu.start() == GpuStatus::Ok && w.power_ops.ups == 1);   // (a second start does nothing)
   // Three submits of one context.
@@ -376,7 +384,8 @@ void test_hang_recovery(uint32_t id, const char* soc, uint32_t sqe_version) {
   // directly.)
   CHECK(gpu.last_capture().dumper_runs <= 1);
   CHECK(w.cp->halts == halts + 1 + gpu.last_capture().dumper_runs && w.power_ops.forced == 1 && w.power_ops.ups == ups + 1 && w.cp->resets >= 2);
-  const bool wrapper = !w.gmu_part();
+  // Wrapper and RGMU parts halt the bus and reset in step 2 (15.6); full GMU parts do it inside the GMU's power-down.
+  const bool wrapper = !w.gmu_part() || host_power(w.chip, w.power) == adreno_gmu::PowerControl::Rgmu;
   const bool a610 = is_a610_family(*w.chip.entry) && w.chip.entry->chip == Chip::A610;
   const std::vector<uint64_t> resets = w.gpu.writes_to(W(kRbbmSwResetCmd));
   if (wrapper && !a610) {
@@ -491,6 +500,42 @@ void test_stop_with_work() {
 
 }  // namespace
 
+// 15.2 "RGMU": a fault of the power side (the RGMU's firmware error) starts the recovery of 15.6, found by poll() and by the deferred half that
+// power_fault_routine() schedules; nothing is asked while the GPU is off.
+void test_power_fault() {
+  World w(0x06010200, "qcom,sm6150", 0x016ee207);
+  CHECK(w.ok && w.power == adreno_gmu::PowerControl::Rgmu);
+  AdrenoA6xxGpu gpu(w.config);
+  w.device = &gpu;
+  CHECK(gpu.start() == GpuStatus::Ok && gpu.running());
+  const uint64_t f1 = submit(gpu, 3);
+  CHECK(gpu.wait(f1, 1'000'000) == driver::FenceStatus::Done);
+  CHECK(gpu.recoveries() == 0 && gpu.power_faults() == 0 && w.power_ops.fault_polls > 0);
+  // Through poll().
+  w.power_ops.fault_pending = true;
+  gpu.poll();
+  CHECK(gpu.power_faults() == 1 && gpu.recoveries() == 1 && w.power_ops.forced == 1 && w.power_ops.ups == 2 && gpu.running() && !gpu.lost());
+  // Through the routine and the deferred half (no thread in this test: the next pump runs it).
+  w.power_ops.fault_pending = true;
+  AdrenoA6xxGpu::power_fault_routine(&gpu);
+  gpu.service();
+  CHECK(gpu.power_faults() == 2 && gpu.recoveries() == 2 && w.power_ops.forced == 2);
+  // The ring runs on.
+  const uint64_t f2 = submit(gpu, 3);
+  CHECK(gpu.wait(f2, 1'000'000) == driver::FenceStatus::Done);
+  // Suspended: the power side is not asked.
+  CHECK(gpu.suspend() == GpuStatus::Ok);
+  const uint32_t polls = w.power_ops.fault_polls;
+  w.power_ops.fault_pending = true;
+  gpu.poll();
+  gpu.service();
+  CHECK(w.power_ops.fault_polls == polls && gpu.power_faults() == 2);
+  CHECK(gpu.resume() == GpuStatus::Ok);
+  gpu.poll();
+  CHECK(gpu.power_faults() == 3 && gpu.running());
+  gpu.stop();
+}
+
 int main() {
   test_start_and_submit(0x06010000, "qcom,sm6115", 0x016ee207);   // A610: wrapper, MMIO RPTR or WHERE_AM_I
   test_start_and_submit(0x06030001, "qcom,sdm845", 0x016ee207);   // A630: legacy GMU, fenced WPTR
@@ -505,6 +550,8 @@ int main() {
   test_hang_recovery(0x06030001, "qcom,sdm845", 0x016ee207);
   test_hang_recovery(0x06010901, "qcom,sm6375", 0x016ee207);   // (an A619 on a GMU node)
   test_hang_recovery(0x07000400, "qcom,shikra", 0x017aa049);   // A704 (the A702 entry): wrapper with the software reset
+  test_hang_recovery(0x06010200, "qcom,sm6150", 0x016ee207);   // A612 on an RGMU node
+  test_power_fault();
   test_hang_detect_interrupt();
   test_recovery_failure();
   test_suspend_resume(0x06010000, "qcom,sm6115", 0x016ee207);

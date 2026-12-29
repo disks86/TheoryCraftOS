@@ -99,6 +99,7 @@ class NvKeplerMappedWindows final : public INvKeplerVramWindows {
 struct NvKeplerInstanceOptions {
   INvKeplerMessageTarget* messages = nullptr;   // null: the function's own MSI capability
   bool clock_gating = true;
+  bool display = true;   // section 12: the display brought up and offered through display()
 };
 
 class NvKeplerInstance final : public driver::IDriverInstance, public IGpuProbe {
@@ -113,12 +114,18 @@ class NvKeplerInstance final : public driver::IDriverInstance, public IGpuProbe 
   const char* status() const override { return status_; }
   bool start() override;
   void stop() override;
-  // 15.8: the device is stopped completely (every unit torn down in reverse, both leaves disarmed, memory given back) and started from 7
-  // again on resume, with devinit forced when the VBIOS image is there (the devinit state does not survive a suspend). A board that comes
-  // back unposted without a usable image is refused: resume() false.
+  // 15.8: the interrupt line detached and the MSI off, then NvKeplerDevice::suspend (channels preempted and unbound, instance memory
+  // saved, the units stopped) with every software object kept, and the PCI command register put back. resume() turns decoding and bus
+  // mastering on again and runs NvKeplerDevice::resume when the BARs are where they were, then attaches the interrupt again. When the
+  // device refuses the state-keeping suspend (status "suspended, state lost: ...") or its resume fails, it is stopped completely and
+  // started from 7 again on resume, with devinit forced when the VBIOS image is there; a board that comes back unposted without a usable
+  // image is refused: resume() false.
   bool suspend() override;
   bool resume() override;
   IGpuProbe* probe() override;
+  // Section 12: the display device while the device runs and its display came up (null otherwise: no outputs in the VBIOS, a failed
+  // bring-up, or a suspended device). It is destroyed by stop() and suspend(): callers must not keep it across them.
+  IGraphicsProcessingUnit* display() override;
 
   uint64_t vram_bytes() const override;
   // Degrees Celsius x 1000, -1 without a usable sensor. Services a polled device first.
@@ -136,6 +143,7 @@ class NvKeplerInstance final : public driver::IDriverInstance, public IGpuProbe 
   [[nodiscard]] bool bring_up_locked(bool resumed);
   void attach_interrupts();
   void tear_down();
+  void detach_interrupts();
   void release_locked();
   void set_status(const char* text);
   void poll_locked();

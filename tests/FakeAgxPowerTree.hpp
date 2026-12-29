@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <functional>
 #include <string>
 #include <vector>
 #include "FdtBuilder.hpp"
@@ -45,6 +46,10 @@ struct TreeOptions {
   uint32_t states = 3;
   uint32_t voltages = 0;         // opp-microvolt values per state (0: one per cluster)
   std::vector<uint32_t> zones = {5000, 1000, 50, 6000, 500, 40};
+  // For a whole board: the GPU node's name, more nodes at the root (before the GPU node) and more properties of the GPU node.
+  std::string gpu_name = "gpu";
+  std::function<void(FdtBuilder&)> root_nodes;
+  std::function<void(FdtBuilder&)> gpu_properties;
 };
 
 inline constexpr uint32_t kOppPhandle = 10, kCsPhandle = 11, kAfrPhandle = 12;
@@ -78,7 +83,9 @@ inline std::vector<uint8_t> make_tree(const TreeOptions& o) {
     table("cs-opp", kCsPhandle, 4, o.dies, false);
     table("afr-opp", kAfrPhandle, 3, o.dies, false);
   }
-  t.begin_node("gpu");
+  if (o.root_nodes) o.root_nodes(t);
+  t.begin_node(o.gpu_name);
+  if (o.gpu_properties) o.gpu_properties(t);
   add_scalar(t, o, "operating-points-v2", {kOppPhandle});
   if (o.csafr) {
     add_scalar(t, o, "apple,cs-opp", {kCsPhandle});
@@ -132,7 +139,7 @@ struct Tree {
   hardware::driver::FdtNode gpu;
   explicit Tree(const TreeOptions& o) : blob(make_tree(o)) {
     if (!reader.open(ConstByteView(blob.data(), blob.size()))) abort();
-    gpu = reader.find_path("/gpu");
+    gpu = reader.find_path(("/" + o.gpu_name).c_str());
   }
 };
 

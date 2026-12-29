@@ -197,4 +197,83 @@ XeHpgStatus XeHpgDefaultContextRecorder::capture() {
   return XeHpgStatus::Ok;
 }
 
+XeHpgStatus XeHpgDefaultContextRecorder::capture(intel_mem::IntelMemGoldenContext& into) {
+  if (stage_ != Stage::Submitted || !context_.has_value()) [[unlikely]] return XeHpgStatus::NotReady;
+  if (MemStatus st = into.capture(context_.value()); st != MemStatus::Ok) [[unlikely]] return from_mem_status(st);
+  stage_ = Stage::Captured;
+  return XeHpgStatus::Ok;
+}
+
+// ---------------------------------------------------------------- 10.2 step 4 on the direct port
+
+XeHpgStatus idle_context_descriptor(const XeHpgIdentity& identity, uint64_t image_ggtt, uint64_t* out) {
+  if (!identity.valid()) [[unlikely]] return XeHpgStatus::BadArgument;
+  if (image_ggtt == 0 || (image_ggtt & 0xFFF) != 0 || image_ggtt >= k4G) [[unlikely]] return XeHpgStatus::BadArgument;
+  intel_mem::DescriptorFields f;
+  f.context = image_ggtt;
+  f.software_id = XeHpgSoftwareIds::kIdle;
+  f.privileged = true;
+  return from_mem_status(intel_mem::encode_descriptor(identity.mem(), f, out));
+}
+
+namespace {
+
+constexpr uint32_t kRecordingTag = 1, kIdleTag = 2;
+
+// Waits until the context with `tag` has left the engine and nothing runs any more (one context at a time, 10.3). `*completed` says
+// whether it left complete.
+XeHpgStatus wait_switched_out(intel_mem::IntelMemExeclistEngine& port, driver::ITimeSource& time, uint32_t tag, bool* completed) {
+  bool out = false, idle = false;
+  MemStatus failure = MemStatus::Ok;
+  *completed = false;
+  intel_mem::ExeclistEvent events[intel_mem::IntelMemExeclistEngine::kMaxEvents];
+  auto ready = [&] {
+    uint32_t count = 0;
+    failure = port.process_csb(ArrayView<intel_mem::ExeclistEvent>(events), &count);
+    if (failure != MemStatus::Ok) [[unlikely]] return true;
+    for (uint32_t i = 0; i < count; ++i) {
+      const intel_mem::ExeclistEvent& e = events[i];
+      if (e.kind == intel_mem::ExeclistEventKind::SwitchedOut && e.tag == tag) {
+        out = true;
+        *completed = e.completed;
+      }
+      idle = idle || (out && e.kind == intel_mem::ExeclistEventKind::Idle);
+    }
+    return out && idle;
+  };
+  if (!driver::IRegisterSpace::poll(time, kRecordingTimeoutUs, 10, ready)) [[unlikely]] return XeHpgStatus::Timeout;
+  if (failure != MemStatus::Ok) [[unlikely]] return from_mem_status(failure);
+  return XeHpgStatus::Ok;
+}
+
+}  // namespace
+
+XeHpgStatus run_default_context_recording(XeHpgDefaultContextRecorder& recorder, intel_mem::IntelMemExeclistEngine& port,
+                                          uint32_t software_id, uint64_t idle_descriptor, driver::ITimeSource& time,
+                                          intel_mem::IntelMemGoldenContext& golden) {
+  if (recorder.stage() != XeHpgDefaultContextRecorder::Stage::Prepared) [[unlikely]] return XeHpgStatus::NotReady;
+  if ((idle_descriptor & intel_mem::kDescriptorValid) == 0) [[unlikely]] return XeHpgStatus::BadArgument;
+  uint64_t descriptor = 0;
+  uint32_t tail = 0;
+  XeHpgStatus st = recorder.recording_submission(software_id, &descriptor, &tail);
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+  // The recording context: the batch of steps 2 and 3.
+  const intel_mem::ExeclistElement recording[1] = {{descriptor, kRecordingTag}};
+  st = from_mem_status(port.submit(ArrayView<const intel_mem::ExeclistElement>(recording)));
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+  bool completed = false;
+  st = wait_switched_out(port, time, kRecordingTag, &completed);
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+  if (!completed) [[unlikely]] return XeHpgStatus::Invalid;
+  // Step 4: the idle context on the same engine, so that the recording context is switched out and saved.
+  const intel_mem::ExeclistElement idle[1] = {{idle_descriptor, kIdleTag}};
+  st = from_mem_status(port.submit(ArrayView<const intel_mem::ExeclistElement>(idle)));
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+  st = wait_switched_out(port, time, kIdleTag, &completed);
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+  if (!completed) [[unlikely]] return XeHpgStatus::Invalid;
+  // Step 5.
+  return recorder.capture(golden);
+}
+
 }  // namespace hardware::intel_xehpg

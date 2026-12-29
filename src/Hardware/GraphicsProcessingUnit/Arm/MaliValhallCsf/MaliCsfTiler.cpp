@@ -76,13 +76,13 @@ Status hierarchy_mask(uint32_t arch, uint32_t max_levels, uint32_t width, uint32
 
 Status encode_tiler(uint32_t arch, const TilerFrame& frame, DescriptorArena& arena, TilerEncoded* out) {
   *out = TilerEncoded{};
-  if (frame.first_chunk_va == 0 || (frame.first_chunk_va & 0xFFF) != 0 || frame.chunk_size <= kChunkHeaderBytes || (frame.chunk_size & 0xFFF) != 0)
+  if (frame.first_chunk_va == 0 || (frame.first_chunk_va & 0xFFF) != 0 || frame.chunk_size <= kTilerChunkHeaderBytes || (frame.chunk_size & 0xFFF) != 0)
       [[unlikely]]
     return Status::InvalidArgument;
   if (frame.layers == 0 || frame.layers > 256 || (frame.geometry_buffer_va & 0xFFF) != 0 || (frame.geometry_buffer_bytes & 0xFFF) != 0) [[unlikely]]
     return Status::InvalidArgument;
   uint32_t mask = 0;
-  const Status s = hierarchy_mask(arch, frame.max_levels, frame.width, frame.height, frame.tile_pixels, frame.chunk_size - kChunkHeaderBytes, &mask);
+  const Status s = hierarchy_mask(arch, frame.max_levels, frame.width, frame.height, frame.tile_pixels, frame.chunk_size - kTilerChunkHeaderBytes, &mask);
   if (s != Status::Ok) [[unlikely]] return s;
   const desc::Layout* heap_layout = find_layout("Tiler Heap", arch);
   const desc::Layout* context_layout = find_layout("Tiler Context", arch);
@@ -93,7 +93,7 @@ Status encode_tiler(uint32_t arch, const TilerFrame& frame, DescriptorArena& are
   DescriptorWriter heap(*heap_layout, arch, host);
   heap.set("Size", frame.chunk_size)
       .set("Base", frame.first_chunk_va)
-      .set("Bottom", frame.first_chunk_va + kChunkHeaderBytes)
+      .set("Bottom", frame.first_chunk_va + kTilerChunkHeaderBytes)
       .set("Top", frame.first_chunk_va + frame.chunk_size);
   if (!heap.finish()) [[unlikely]] return Status::InvalidArgument;
 

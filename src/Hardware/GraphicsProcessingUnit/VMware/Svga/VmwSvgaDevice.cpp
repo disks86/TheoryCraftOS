@@ -119,6 +119,7 @@ void VmwSvgaDevice::build_parts() {
     contexts_.emplace(allocator, *this, fences_.value(), mobs, this);
     shaders_.emplace(allocator, *this, this, mobs, contexts_.value());
     queries_.emplace(allocator, *this, this, fences_.value(), mobs, contexts_.value());
+    dx_state_.emplace(this, contexts_.value());
   }
   built_ = true;
 }
@@ -247,6 +248,8 @@ bool VmwSvgaDevice::bring_up(bool again) {
   // 3D contexts, shaders and queries (10.5, 11) where 7.3 allows 3D.
   three_d_ok_ = three_d_ && contexts_.has_value() && contexts_.value().start(info_, true, sink_cbs_) == ContextStatus::Ok &&
                 shaders_.value().start(info_) == ShaderStatus::Ok && queries_.value().start(info_) == QueryStatus::Ok;
+  // The DX state where the device has DX contexts (NotStarted otherwise is not a failure: pre-DX 3D still runs).
+  dx_state_ok_ = three_d_ok_ && dx_state_.value().start(info_) == DxStateStatus::Ok;
 
   if (!start_display(again)) [[unlikely]] {
     (void)take_down(false);
@@ -323,12 +326,14 @@ bool VmwSvgaDevice::take_down(bool keep_layout) {
   if (three_d_ok_) {
     clean &= queries_.value().destroy_all();
     clean &= shaders_.value().destroy_all();
-    clean &= contexts_.value().destroy_all();
+    clean &= contexts_.value().destroy_all();   // (a DX context's views and state objects go with its COTables)
+    dx_state_.value().forget_all();
     queries_.value().forget_all();
     shaders_.value().forget_all();
     contexts_.value().forget_all();
   }
   three_d_ok_ = false;
+  dx_state_ok_ = false;
   if (gb_surfaces_ok_) gb_surfaces_.value().forget_all();   // (none is left but the display's, destroyed above)
   gb_surfaces_ok_ = false;
   host_surfaces_ok_ = false;

@@ -19,6 +19,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen11IceLake/IntelIclGt.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPat.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemTlb.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemUapi.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemWellHold.hpp"
 
 namespace hardware::intel_icl {
@@ -127,6 +128,9 @@ struct IntelIclGt::Parts {
   UniquePointer<intel_mem::IntelMemGgtt> ggtt;
   UniquePointer<IntelIclPower> power;
   UniquePointer<intel_mem::IntelMemGt> gt;
+  UniquePointer<IntelIclUcGgtt> uc_ggtt;
+  UniquePointer<IntelIclUcForcewake> uc_forcewake;
+  UniquePointer<IntelIclUc> uc;
   bool irq_enabled = false;
   bool gt_up = false;            // IntelMemGt initialised (or resumed) and not yet stopped
   bool needs_gt_reset = false;   // atomic: an engine error whose recovery failed (handled by the next wait())
@@ -181,6 +185,17 @@ ConstByteView IntelIclGt::default_image(IclEngine engine) const {
 IntelIclPower* IntelIclGt::power() { return parts_ ? parts_->power.get() : nullptr; }
 intel_mem::IntelMemGgtt* IntelIclGt::ggtt() { return parts_ ? parts_->ggtt.get() : nullptr; }
 intel_mem::IntelMemUncore* IntelIclGt::uncore() { return parts_ ? &parts_->uncore : nullptr; }
+IntelIclPpgtt* IntelIclGt::ppgtt() { return parts_ ? &parts_->ppgtt : nullptr; }
+IntelIclUc* IntelIclGt::uc() { return parts_ ? parts_->uc.get() : nullptr; }
+
+int32_t IntelIclGt::huc_status() {
+  if (parts_) {
+    kernel::ScopedMutex lock(parts_->service_mutex);
+    if (parts_->uc) return parts_->uc->huc_user_status();
+  }
+  if (options_.uc.load && uc_state() == IclUcState::Failed) [[unlikely]] return -intel_mem::err::kNoMem;
+  return -intel_mem::err::kOpNotSupp;
+}
 
 MemStatus IntelIclGt::fail(IclGtStep step, MemStatus status) {
   failed_step_ = step;
@@ -189,6 +204,7 @@ MemStatus IntelIclGt::fail(IclGtStep step, MemStatus status) {
   if (parts_)
     while (__atomic_load_n(&parts_->users, __ATOMIC_ACQUIRE) != 0) resources_.time->delay_us(kStopDrainPollUs);
   work_.stop();
+  stop_uc();
   power_down();
   abandon_all();
   if (parts_ && parts_->gt_up) {
@@ -316,7 +332,9 @@ MemStatus IntelIclGt::start(bool interrupts_delivered) {
   // 7 to 12 (and 13's forcewake release).
   intel_mem::IntelMemGtConfig config;
   config.stolen.device = resources_.bus.config;
-  config.ggtt = ggtt_config(layout_, scratch_.bus(), framebuffer_.start, framebuffer_.bytes, false);
+  config.ggtt = ggtt_config(layout_, scratch_.bus(), framebuffer_.start, framebuffer_.bytes, options_.uc.load);
+  // 8: with the GuC, its objects lie above the GuCHuC unit's floor (at least the 2 MiB WOPCM; more where the WOPCM may be found locked).
+  if (options_.uc.load) config.ggtt.wopcm_bytes = icl_guc_ggtt_floor(resources_.device);
   config.engines = engine_set(topology_);
   config.uses_2m_pages = true;   // GTT_CACHE_EN = 0 (16.1, status file reading 2 of pass 2)
   resuming_ = false;
@@ -332,7 +350,61 @@ MemStatus IntelIclGt::start(bool interrupts_delivered) {
   if (delivered_) (void)work_.start("intel-icl irq", &IntelIclGt::work_routine, this);   // (false: pumped from poll())
   __atomic_store_n(&running_, true, __ATOMIC_RELEASE);
   failed_step_ = IclGtStep::None;
+  start_uc();
   return MemStatus::Ok;
+}
+
+// ---------------------------------------------------------------- GuC and HuC (8)
+
+void IntelIclGt::start_uc() {
+  __atomic_store_n(&uc_state_, static_cast<uint8_t>(IclUcState::Off), __ATOMIC_RELEASE);
+  if (!options_.uc.load || !parts_) return;
+  allocators::IAllocator& allocator = *resources_.allocator;
+  parts_->uc_ggtt = UniquePointer<IntelIclUcGgtt>::make(allocator, *parts_->ggtt, allocator);
+  parts_->uc_forcewake = UniquePointer<IntelIclUcForcewake>::make(allocator, parts_->forcewake);
+  if (!parts_->uc_ggtt || !parts_->uc_forcewake) [[unlikely]] {
+    __atomic_store_n(&uc_state_, static_cast<uint8_t>(IclUcState::Failed), __ATOMIC_RELEASE);
+    return;
+  }
+  IclUcState state = IclUcState::Failed;
+  {
+    IclUcResources r;
+    r.mmio = resources_.mmio;
+    r.time = resources_.time;
+    r.allocator = &allocator;
+    r.ggtt = parts_->uc_ggtt.get();
+    r.forcewake = parts_->uc_forcewake.get();
+    r.firmware = resources_.firmware;
+    // Built and started before the thread half may see it: interrupts for the GuC are only enabled by its own load.
+    UniquePointer<IntelIclUc> uc =
+        UniquePointer<IntelIclUc>::make(allocator, r, static_cast<IIclUcHost&>(*this), resources_.device, topology_, options_.uc);
+    if (uc) {
+      state = uc->start();
+      kernel::ScopedMutex lock(parts_->service_mutex);   // the thread half reads parts_->uc under this lock
+      parts_->uc = static_cast<UniquePointer<IntelIclUc>&&>(uc);
+    }
+  }
+  __atomic_store_n(&uc_state_, static_cast<uint8_t>(state), __ATOMIC_RELEASE);
+}
+
+// The GuC unloaded and its memory given back while the GT can still answer. The thread half is stopped (or holds no reference).
+void IntelIclGt::stop_uc() {
+  if (!parts_ || !parts_->uc) return;
+  UniquePointer<IntelIclUc> uc;
+  {
+    kernel::ScopedMutex lock(parts_->service_mutex);
+    uc = static_cast<UniquePointer<IntelIclUc>&&>(parts_->uc);
+  }
+  uc->stop();
+  uc = UniquePointer<IntelIclUc>();
+  parts_->uc_forcewake = UniquePointer<IntelIclUcForcewake>();
+  parts_->uc_ggtt = UniquePointer<IntelIclUcGgtt>();
+  __atomic_store_n(&uc_state_, static_cast<uint8_t>(IclUcState::Off), __ATOMIC_RELEASE);
+}
+
+// CT receive path (in the thread half) or a load: the full reset runs in the next wait(), which reloads the GuC after it.
+void IntelIclGt::uc_reset_wanted() {
+  if (parts_) __atomic_store_n(&parts_->needs_gt_reset, true, __ATOMIC_RELEASE);
 }
 
 // 7.1 step 13 (and after resume or a full reset): interrupts, RC6, RPS.
@@ -394,7 +466,8 @@ void IntelIclGt::release() {
 // ---------------------------------------------------------------- hooks (7.1 steps 9 to 12)
 
 MemStatus IntelIclGt::load_firmware(bool) {
-  // 8: the GuC and HuC are not loaded by default (the reference's choice for Gen11); the unit submits through execlists. Checklist L1.
+  // 8: the GuC and HuC are not loaded here: when they are wanted (IclGtOptions::uc) start_uc() loads them after step 13, once the
+  // default images exist for the GuC's golden contexts. The unit submits through execlists either way.
   return MemStatus::Ok;
 }
 
@@ -536,12 +609,12 @@ MemStatus IntelIclGt::run_first_request(IclEngine e) {
     IclHangResult result = IclHangResult::None;
     st = s.scheduler->check_hang(ConstByteView(), &result);   // (services the CSB first)
     if (st != MemStatus::Ok) [[unlikely]] return st;
-    if (s.scheduler->timeline().finished(fence)) break;
+    if (s.context->timeline().finished(fence)) break;
     if (result == IclHangResult::Recovered || result == IclHangResult::NeedsGtReset) [[unlikely]] return MemStatus::Timeout;
     if (time.now_us() - begin >= options_.first_request_timeout_us) [[unlikely]] return MemStatus::Timeout;
     time.delay_us(options_.poll_interval_us);
   }
-  return s.scheduler->timeline().wait(fence, 0) == driver::FenceStatus::Done ? MemStatus::Ok : MemStatus::Timeout;
+  return s.context->timeline().wait(fence, 0) == driver::FenceStatus::Done ? MemStatus::Ok : MemStatus::Timeout;
 }
 
 // ---------------------------------------------------------------- kernel requests
@@ -595,16 +668,18 @@ driver::FenceStatus IntelIclGt::wait(IclEngine e, uint64_t fence, uint64_t timeo
   const uint64_t begin = time.now_us();
   for (;;) {
     IntelIclScheduler* scheduler = running() ? this->scheduler(e) : nullptr;
-    if (!scheduler) [[unlikely]] break;
-    if (scheduler->timeline().finished(fence)) {
-      result = scheduler->timeline().wait(fence, 0);
+    IntelIclContext* context = scheduler ? kernel_context(e) : nullptr;
+    if (!scheduler || !context) [[unlikely]] break;
+    driver::FenceTimeline& timeline = context->timeline();
+    if (timeline.finished(fence)) {
+      result = timeline.wait(fence, 0);
       break;
     }
     poll();
     IclHangResult hang = IclHangResult::None;
     (void)scheduler->check_hang(default_image(e), &hang);
-    if (scheduler->timeline().finished(fence)) {
-      result = scheduler->timeline().wait(fence, 0);
+    if (timeline.finished(fence)) {
+      result = timeline.wait(fence, 0);
       break;
     }
     if (hang == IclHangResult::NeedsGtReset || __atomic_exchange_n(&parts_->needs_gt_reset, false, __ATOMIC_ACQ_REL)) [[unlikely]] {
@@ -656,7 +731,42 @@ void IntelIclGt::service() {
   if (st != MemStatus::Ok) [[unlikely]] return;   // the device stopped answering: the master stays off
   __atomic_add_fetch(&serviced_, 1u, __ATOMIC_RELAXED);
   dispatch(events);
+  if (parts->uc) parts->uc->service();   // the GuC log, outside the CT receive path
+  // 12.8 / 14.3 step 5: the display's routine runs before the master is enabled again (it enables it itself at its end), then its thread
+  // half. GT bits it finds come back through defer_interrupts() and are serviced next time.
+  IIclDisplayLink* link = __atomic_load_n(&display_, __ATOMIC_ACQUIRE);
+  const bool requested = __atomic_exchange_n(&display_requested_, false, __ATOMIC_ACQ_REL);
+  if (link != nullptr && (events.display || requested)) {
+    if (events.display) link->display_interrupt();
+    link->display_service();
+    __atomic_add_fetch(&display_services_, 1u, __ATOMIC_RELAXED);
+  }
   parts->interrupts.finish();
+}
+
+MemStatus IntelIclGt::set_display(IIclDisplayLink* link) {
+  Parts* parts = parts_.get();
+  if (link != nullptr && (!parts || !running())) [[unlikely]] return MemStatus::NotReady;
+  if (!parts) {
+    __atomic_store_n(&display_, static_cast<IIclDisplayLink*>(nullptr), __ATOMIC_RELEASE);
+    return MemStatus::Ok;
+  }
+  kernel::ScopedMutex lock(parts->service_mutex);   // no thread half is using the old link after this
+  parts->interrupts.set_display_owned(link != nullptr);
+  __atomic_store_n(&display_, link, __ATOMIC_RELEASE);
+  return MemStatus::Ok;
+}
+
+void IntelIclGt::defer_interrupts(uint32_t master) {
+  Parts* parts = parts_.get();
+  if (!parts) [[unlikely]] return;
+  parts->interrupts.defer(master);
+  work_.signal();
+}
+
+void IntelIclGt::request_display_service() {
+  __atomic_store_n(&display_requested_, true, __ATOMIC_RELEASE);
+  work_.signal();
 }
 
 // 14.3 step 6.
@@ -680,6 +790,7 @@ void IntelIclGt::dispatch(const IclInterruptEvents& events) {
     if (bits & (intel_mem::kEventUser | intel_mem::kEventContextSwitch)) (void)s.scheduler->service();
   }
   if (events.pm != 0 && parts_->power && parts_->power->rps_on()) (void)parts_->power->on_pm_events(events.pm);
+  if (events.guc != 0 && parts_->uc) parts_->uc->interrupt(events.guc);   // class 4 instance 0 (8, 14.3 step 6)
   if (events.display) __atomic_add_fetch(&display_events_, 1u, __ATOMIC_RELAXED);   // the display unit's (checklist M7)
 }
 
@@ -691,6 +802,7 @@ void IntelIclGt::stop() {
   __atomic_store_n(&running_, false, __ATOMIC_RELEASE);
   while (__atomic_load_n(&parts_->users, __ATOMIC_ACQUIRE) != 0) resources_.time->delay_us(kStopDrainPollUs);
   work_.stop();
+  stop_uc();
   if (parts_->gt_up) power_down();
   abandon_all();
   if (parts_->gt_up) {
@@ -717,6 +829,8 @@ MemStatus IntelIclGt::suspend(uint64_t drain_us) {
     poll();
     time.delay_us(options_.poll_interval_us);
   }
+  // GuCHuC.md 15.3 "Suspend": the GuC soft-reset while the GT still answers; resume() reloads it.
+  if (parts_->uc) parts_->uc->suspend();
   __atomic_store_n(&running_, false, __ATOMIC_RELEASE);
   while (__atomic_load_n(&parts_->users, __ATOMIC_ACQUIRE) != 0) time.delay_us(kStopDrainPollUs);
   work_.stop();
@@ -756,6 +870,7 @@ MemStatus IntelIclGt::resume() {
   if (st != MemStatus::Ok) [[unlikely]] return st;
   if (delivered_) (void)work_.start("intel-icl irq", &IntelIclGt::work_routine, this);
   __atomic_store_n(&running_, true, __ATOMIC_RELEASE);
+  if (parts_->uc) __atomic_store_n(&uc_state_, static_cast<uint8_t>(parts_->uc->resume()), __ATOMIC_RELEASE);
   return MemStatus::Ok;
 }
 
@@ -814,6 +929,8 @@ MemStatus IntelIclGt::reset_and_reinitialize() {
     if (st == MemStatus::Ok) st = reinitialize_locked();
   }
   if (st != MemStatus::Ok) [[unlikely]] return fail(IclGtStep::BringUp, st);
+  // 15.5: "if the GuC firmware was loaded it is lost": loaded again on the re-initialised GT.
+  if (parts_->uc) __atomic_store_n(&uc_state_, static_cast<uint8_t>(parts_->uc->after_gt_reset()), __ATOMIC_RELEASE);
   return MemStatus::Ok;
 }
 

@@ -23,6 +23,7 @@
 //
 // The GPU side is modelled by the register model: GET (CGET on Curie) is a hook that reads back the last PUT, i.e. a fetcher that consumes
 // everything at once; REF is poked by the test.
+#include <algorithm>
 #include <vector>
 #include "DmaArena.hpp"
 #include "FakeDriverTime.hpp"
@@ -64,7 +65,7 @@ struct Board {
     s.gart = &gart;
     s.channel = channel;
     s.push = ArrayView<uint32_t>(push.data(), push.size());
-    s.push_vram = kPushVram;
+    s.push_offset = kPushVram;
     s.vram_bytes = kVram;
     return s;
   }
@@ -326,13 +327,13 @@ void refusals() {
   s.push = s.push.first(kNv30PushWords - 1);
   CHECK(ch.open(s) == Nv30Status::BadArgument);
   s = b.setup(2);
-  s.push_vram = kVram - kNv30PushBytes + 4;
+  s.push_offset = kVram - kNv30PushBytes + 4;
   CHECK(ch.open(s) == Nv30Status::BadArgument);
-  s.push_vram = 0x20000000;   // above the JUMP's reach
+  s.push_offset = 0x20000000;   // above the JUMP's reach
   s.vram_bytes = 1ull << 30;
   CHECK(ch.open(s) == Nv30Status::BadArgument);
   s = b.setup(2);
-  s.push_vram = 2;
+  s.push_offset = 2;
   CHECK(ch.open(s) == Nv30Status::BadArgument);
   s = b.setup(2);
   s.fifo = nullptr;
@@ -361,6 +362,87 @@ void refusals() {
   CHECK(userd.length() == kNv30UserdBytes);
 }
 
+// The push buffer in the GART aperture (section 3: "memory (VRAM or system memory)"): RAMFC names the GART object, CALL targets are
+// aperture offsets. A user channel (section 17): the client's two handles, no other objects, nothing bound on the subchannels.
+void gart_push_and_user_channel() {
+  Board b(0x35);
+  Nv30KernelChannel ch;
+  Nv30ChannelSetup s = b.setup(5);
+  s.push_in_gart = true;
+  s.push_offset = 0x10000;
+  CHECK(ch.open(s) == Nv30Status::Ok);
+  CHECK(ch.push_in_gart() && ch.push_space_bytes() == b.gart.aperture_bytes() && ch.push_offset() == 0x10000);
+  const uint32_t e = 0x18000 + 5 * 64;
+  CHECK(b.vram.instance(e + 0x00) == 0x10000 && b.vram.instance(e + 0x0c) == (b.gart.table_instance() >> 4));
+  CHECK(ch.gart_object() == b.gart.table_instance());
+  CHECK(b.push[32] == inc(1, 0, 1));
+  // A CALL anywhere in the aperture, not limited by VRAM.
+  CHECK(ch.call(kVram + 0x1000, 0x40) == Nv30Status::Ok);
+  CHECK(ch.call(b.gart.aperture_bytes() - 0x20, 0x40) == Nv30Status::BadArgument);
+  CHECK(ch.ring() != nullptr && ch.userd() != nullptr);
+  ch.close();
+  CHECK(ch.ring() == nullptr && ch.userd() == nullptr);
+  // Push in GART without a GART, or past the aperture: refused.
+  Board n(0x35, false);
+  s = n.setup(5);
+  s.push_in_gart = true;
+  CHECK(ch.open(s) == Nv30Status::BadArgument);
+  s = b.setup(5);
+  s.push_in_gart = true;
+  s.push_offset = b.gart.aperture_bytes() - kNv30PushBytes + 4;
+  CHECK(ch.open(s) == Nv30Status::BadArgument);
+
+  // A user channel.
+  std::fill(b.push.begin(), b.push.end(), 0xdeadbeefu);
+  s = b.setup(6);
+  s.kernel_objects = false;
+  s.vram_handle = 0xbeef0201;
+  s.gart_handle = 0xbeef0202;
+  CHECK(ch.open(s) == Nv30Status::Ok);
+  CHECK(b.objects.lookup(6, 0xbeef0201).has_value() && b.objects.lookup(6, 0xbeef0202).has_value());
+  CHECK(!b.objects.lookup(6, kNv30HandleM2mf).has_value() && !b.objects.lookup(6, kNv30HandleSoftware).has_value());
+  CHECK(b.push[32] == 0xdeadbeef);   // nothing but the skip area written
+  CHECK(!b.software.bind_object(6, 1, kNv30HandleSoftware));
+  ch.close();
+  CHECK(!b.objects.lookup(6, 0xbeef0201).has_value());
+  // Handles: 0, ~0, equal, or one the kernel objects use.
+  const uint32_t bad[][2] = {{0, 1}, {1, 0}, {~0u, 1}, {1, ~0u}, {7, 7}, {kNv30HandleM2mf, 1}};
+  for (const auto& pair : bad) {
+    s = b.setup(6);
+    s.vram_handle = pair[0];
+    s.gart_handle = pair[1];
+    CHECK(ch.open(s) == Nv30Status::BadArgument);
+  }
+}
+
+// The channel's PGRAPH context: Curie binds it through RAMFC +0x38 after the channel is started and before the first kick; Rankine
+// enters it in the context table. Closing unloads and frees it.
+void graph_context() {
+  for (uint8_t chipset : {0x35, 0x43}) {
+    Board b(chipset);
+    Nv30Graph graph;
+    Nv30GraphConfig gc;
+    gc.bar1_bytes = 256ull << 20;
+    CHECK(graph.initialize(b.chip, b.bar0, b.instmem, gc) == Nv30Status::Ok);
+    Nv30KernelChannel ch;
+    Nv30ChannelSetup s = b.setup(2);
+    s.graph = &graph;
+    CHECK(ch.open(s) == Nv30Status::Ok);
+    CHECK(ch.context() != 0);
+    if (b.chip.curie) {
+      CHECK(b.vram.instance(0x20000 + 2 * 128 + 0x38) == ch.context() >> 4);
+    } else {
+      CHECK(b.vram.instance(graph.context_table() + 4 * 2) == ch.context() >> 4);
+    }
+    ch.close();
+    CHECK(ch.context() == 0);
+    if (!b.chip.curie) CHECK(b.vram.instance(graph.context_table() + 4 * 2) == 0);
+    // The context comes back: a second open takes the same image.
+    CHECK(ch.open(s) == Nv30Status::Ok);
+    ch.close();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -372,5 +454,7 @@ int main() {
   m2mf_copy();
   gart_nv41_owned();
   refusals();
+  gart_push_and_user_channel();
+  graph_context();
   return nv30test::report("Nv30ChannelTest");
 }

@@ -174,6 +174,8 @@ class AmdNavi2xSmu final : public IGfxoffControl {
   // and the metrics copy. The table is kept until the destructor. Allocation failure is OutOfMemory-like: InvalidArgument.
   [[nodiscard]] amd_fw::SmuStatus setup_driver_table(uint64_t runtime_bytes);
   const amd_fw::GpuBuffer& driver_table() const { return driver_table_; }
+  // The teardown of setup_driver_table(): the table given back (start() is refused again until a new one is set up).
+  void release_driver_table();
 
   // 7.3 steps 2 to 12 with this chip's hooks; needs read_versions() and setup_driver_table() first (else InvalidArgument). `report` gets the
   // step that failed. Resume: the shortcut of 7.3 where the MP1 version has it and DPM kept running.

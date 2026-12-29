@@ -32,7 +32,8 @@
 //   4. Per job: FENCE_PR commands with the UFOs of its dependencies on other queues that have not signalled yet (at most 64 per command; a dependency
 //      on the job's own queue is already ordered, a signalled or failed one is left out), the job command (both job references the job ID), an UPDATE
 //      of the queue's timeline word to the job's sequence number; a write barrier; the KICK with the common context, the new write offset, the wrap mask
-//      and, for geometry and fragment jobs, the HWRT data's cleanup_state.
+//      and, for geometry and fragment jobs, the HWRT data's cleanup_state (a fragment job's partial-render buffers' cleanup controls before it).
+//      Partial-render buffers given with a geometry or fragment job go in cmd_shared.pr_buffer_fw_addr (PowerVrRogue.FirmwareServices.md section 2).
 //
 // A KICK the kernel CCB does not take (full for 1 s, the firmware not running) takes back that job's commands and its sequence number; the jobs before it
 // stay submitted and `submitted` says how many there are. The caller holds the device powered and keeps every object a submitted job names alive until
@@ -41,6 +42,7 @@
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueContext.hpp"
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueHwrt.hpp"
+#include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueZsBuffer.hpp"
 
 namespace hardware::pvr_rogue {
 
@@ -83,6 +85,8 @@ struct JobDesc {
   SharedPointer<PvrRogueHwrtSet> hwrt;          // geometry and fragment only
   uint32_t hwrt_index = 0;                      // which of the two RT data
   uint32_t job_id = 0;                          // ext_job_ref and int_job_ref
+  // Partial-render buffers (FirmwareServices section 2), geometry and fragment only, in the context's VM context: [DepthStencil], [Msaa].
+  SharedPointer<PvrRogueZsBuffer> pr_buffers[kPrBufferKinds];
 };
 
 struct SubmittedJob {

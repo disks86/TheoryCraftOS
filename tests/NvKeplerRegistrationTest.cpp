@@ -390,16 +390,35 @@ void suspend_and_resume() {
   UniquePointer<driver::IDriverInstance> instance = make(b.services(), b.pci.info());
   CHECK(instance && instance->start());
   if (!instance) return;
+  const uint64_t heap = b.arena.live_heap_allocations();
+  const uint32_t starts = b.fecs.starts, saves = b.fecs.saves;
+  // 15.8 with the state kept: the line detached, the device's objects kept, the PCI command register put back.
   CHECK(instance->suspend() && same(instance->status(), "suspended") && instance->probe() == nullptr);
-  CHECK(b.untouched(1) && b.pci.command() == 0);
+  CHECK(b.lines.total_attached() == 0 && b.pci.command() == 0 && b.bar0.peek(0x000140) == 0 && b.bar0.peek(0x000144) == 0);
+  CHECK(b.arena.live_heap_allocations() > heap);   // the saved copy of the instance heap
+  CHECK((b.bar0.peek(0x001714) & 0x80000000u) == 0);
   CHECK(instance->resume() && same(instance->status(), "running") && instance->probe() != nullptr);
-  CHECK(b.fecs.violations.empty());
+  CHECK(b.fecs.violations.empty() && b.fecs.starts == starts + 1 && b.fecs.saves == saves);   // the same golden image
+  CHECK(b.arena.live_heap_allocations() == heap && b.pci.command() != 0);
+  // A second sleep works the same way.
+  CHECK(instance->suspend() && instance->resume() && same(instance->status(), "running") && b.fecs.saves == saves);
+  // An engine that stays busy: the state-keeping suspend is refused, so the device is stopped as a whole (the sleep still goes ahead)
+  // and the resume starts it from scratch (a new golden image).
+  b.bar0.poke(0x002640, 0x80000000u);
+  CHECK(instance->suspend() && same(instance->status(), "suspended, state lost: suspend abandoned: engines busy: timeout"));
+  CHECK(b.untouched(1) && b.pci.command() == 0 && b.lines.total_attached() == 0);
+  b.bar0.poke(0x002640, 0);
+  CHECK(instance->resume() && same(instance->status(), "running") && b.fecs.saves == saves + 1);
   // A sleep that cut the power: the board comes back unposted (0x02240c bit 1 = 0, the CRTC registers cleared) and, with no VBIOS image
   // to run, is refused.
   CHECK(instance->suspend());
   b.bar0.poke(0x02240c, 0);
   b.bar0.poke(0x6013d5, 0);
-  CHECK(!instance->resume() && same(instance->status(), "devinit: no VBIOS image: no firmware"));
+  // (The model's CRTC data register is not indexed: keep it reading 0 whatever the unlock sequence writes, as a powered-off VGA would.)
+  b.bar0.define(0x6013d5).width(1).on_write([&](uint64_t) { b.bar0.poke(0x6013d5, 0); });
+  // The kept state is tried first (its devinit refuses the board), then a start from scratch, refused the same way.
+  const bool refused = !instance->resume();
+  CHECK(refused && same(instance->status(), "devinit: no VBIOS image: no firmware"));
   CHECK(instance->probe() == nullptr && b.untouched(1) && b.pci.command() == 0);
   instance->stop();
 }

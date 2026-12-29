@@ -183,6 +183,9 @@ class Nv50Fifo final : public nv_memfifo::INvMemFifoSoftwareObjects {
   [[nodiscard]] Nv50FifoStatus destroy_object(uint32_t id, uint32_t handle);
   // The RAMHT context word of a handle.
   [[nodiscard]] Optional<uint32_t> lookup(uint32_t id, uint32_t handle) const;
+  // The DMA object (classes 0x0002, 0x0003, 0x003d) under `handle`: its offset in the instance block >> 4, the form engines are given
+  // DMA objects in (PCOUNTER's RECORD_DMA, the semaphore DMA of 10.7). Empty for another object, a missing handle or channel.
+  [[nodiscard]] Optional<uint32_t> dma_object(uint32_t id, uint32_t handle) const;
 
   // ---- Pause (10.10) ----
   [[nodiscard]] Nv50FifoStatus pause();

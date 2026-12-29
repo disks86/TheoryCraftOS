@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <vector>
 #include "FakeAmdAtomImage.hpp"
@@ -426,7 +427,50 @@ void test_allocation_failures() {
 }
 
 // Submitters and waiters on four threads with the message line raised by the CP model and by a thread of spurious raises.
-void test_threads() {
+// 7.2 step 12 and 7.7: the HDMI audio block of RS600/RS690 taken over after the CP start (codec off), a mode set with audio taking the
+// format-change interrupt, the format-change event reaching the block, and the block shut down before the CP stop; no audio writes
+// on a chip without the block.
+void test_hdmi_audio() {
+  for (uint16_t device : {uint16_t{0x793F}, uint16_t{0x791E}}) {
+    Rig rig(config(device, true));
+    rig.board.mmio.poke(0x7300, 0x8F000000u);   // AZ_HOT_PLUG_CONTROL: the codec left on by the firmware
+    CHECK(rig.device.start() == DeviceError::None);
+    const int64_t ring = rig.first_write(0x0704), codec = rig.first_write(0x7300);
+    CHECK(ring >= 0 && codec > ring);
+    CHECK(rig.board.mmio.peek(0x7300) == 0 && rig.device.audio().started() && !rig.device.audio().active());
+    HdmiOutput out;
+    out.encoder = AvivoEncoder::Tmdsa;
+    out.mode.clock_khz = 74250;
+    out.mode.hdisplay = 1280, out.mode.vdisplay = 720, out.mode.htotal = 1650, out.mode.vtotal = 750;
+    out.audio = true;
+    CHECK(rig.device.audio().mode_set(out) == AudioStatus::Ok);
+    CHECK((rig.board.mmio.peek(0x7408) & (1u << 28)) != 0);   // the format-change interrupt enabled through the IRQ counts
+    CHECK(rig.board.mmio.peek(0x7300) == 0x8F000000u && (rig.board.mmio.peek(0x7400) & 1u) != 0);
+    // A format change: the handler acknowledges it and the event updates the block.
+    rig.board.mmio.poke(0x73C0, (3u << 4) | 1u);
+    rig.board.mmio.poke_bits(0x7404, 1u << 28);   // HDMI0_STATUS: format-change trigger
+    rig.device.poll();
+    rig.board.mmio.poke_bits(0x7404, 0, 1u << 28);
+    CHECK(rig.first_write(0x7408, 1u << 29, 1u << 29) >= 0);   // acknowledged by the handler
+    for (uint32_t i = 0; i < 2000 && rig.device.audio().format_changes() == 0; ++i) {   // the event work may run in a thread
+      rig.device.poll();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(rig.device.audio().format_changes() == 1 && rig.device.audio().source().bits_per_sample == 24);
+    rig.board.mmio.clear_log();
+    rig.device.stop();
+    const int64_t block_off = rig.first_write(0x7400, 1u, 0), cp_off = rig.first_write(0x0740, ~0u, 0);
+    CHECK(block_off >= 0 && cp_off > block_off);
+    CHECK(rig.board.mmio.peek(0x7300) == 0 && (rig.board.mmio.peek(0x7400) & 1u) == 0 && (rig.board.mmio.peek(0x7880) & 4u) == 0);
+    CHECK(!rig.device.audio().started());
+  }
+  Rig rig(config(0x7140, true));
+  CHECK(rig.device.start() == DeviceError::None);
+  CHECK(rig.first_write(0x7300) < 0 && !rig.device.audio().started());
+  rig.device.stop();
+}
+
+[[maybe_unused]] void test_threads() {   // (not called in AmdR300DevicePumpTest)
   Rig rig(config(0x7140, true, true));
   CHECK(rig.device.start() == DeviceError::None && rig.device.interrupt_attached());
   constexpr uint32_t kThreads = 4, kFences = 60;
@@ -457,6 +501,7 @@ void test_threads() {
 }  // namespace
 
 int main() {
+  test_hdmi_audio();
   test_groups();
   test_order();
   test_message_interrupts();

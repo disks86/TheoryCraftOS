@@ -168,18 +168,41 @@ bool AmdSiRegisterAccess::smc_upload_big_endian(uint32_t address, ConstByteView 
   return true;
 }
 
+namespace {
+void put_rom_word(ByteView out, uint64_t at, uint32_t word) {
+  out[at] = static_cast<uint8_t>(word);
+  out[at + 1] = static_cast<uint8_t>(word >> 8);
+  out[at + 2] = static_cast<uint8_t>(word >> 16);
+  out[at + 3] = static_cast<uint8_t>(word >> 24);
+}
+}  // namespace
+
 bool AmdSiRegisterAccess::read_rom(ByteView out) {
-  if (generation_ != Generation::Gfx6 || (out.size() & 3) != 0) [[unlikely]] return false;
-  kernel::ScopedMutex lock(mm_index_mutex_);   // the ROM pair is one shared resource like MM_INDEX; it takes the same lock
-  bar_.write32(kRomIndexGfx6, 0);
-  for (uint64_t at = 0; at < out.size(); at += 4) {
-    const uint32_t word = bar_.read32(kRomDataGfx6);
-    out[at] = static_cast<uint8_t>(word);
-    out[at + 1] = static_cast<uint8_t>(word >> 8);
-    out[at + 2] = static_cast<uint8_t>(word >> 16);
-    out[at + 3] = static_cast<uint8_t>(word >> 24);
+  if ((out.size() & 3) != 0) [[unlikely]] return false;
+  if (generation_ == Generation::Gfx6) {
+    kernel::ScopedMutex lock(mm_index_mutex_);   // the ROM pair is one shared resource like MM_INDEX; it takes the same lock
+    bar_.write32(kRomIndexGfx6, 0);
+    for (uint64_t at = 0; at < out.size(); at += 4) put_rom_word(out, at, bar_.read32(kRomDataGfx6));
+    return true;
   }
+  Pair p;
+  (void)pair(IndirectSpace::Smc, &p);   // the SMC pair exists on both generations
+  kernel::ScopedMutex lock(pair_mutex_[static_cast<uint32_t>(IndirectSpace::Smc)]);
+  pair_write_locked(p, kSmcRomIndex, 0);
+  bar_.write32(p.index, kSmcRomData);
+  // ROM_DATA auto-increments the ROM address; the SMC index stays on ROM_DATA (auto-increment of SMC_IND_ACCESS_CNTL is off outside an upload).
+  for (uint64_t at = 0; at < out.size(); at += 4) put_rom_word(out, at, bar_.read32(p.data));
   return true;
+}
+
+AmdSiRegisterAccess::RomLock::RomLock(AmdSiRegisterAccess& access) : access_(access) {
+  if (access_.generation_ == Generation::Gfx6) access_.mm_index_mutex_.lock();
+  else access_.pair_mutex_[static_cast<uint32_t>(IndirectSpace::Smc)].lock();
+}
+
+AmdSiRegisterAccess::RomLock::~RomLock() {
+  if (access_.generation_ == Generation::Gfx6) access_.mm_index_mutex_.unlock();
+  else access_.pair_mutex_[static_cast<uint32_t>(IndirectSpace::Smc)].unlock();
 }
 
 // --- 6.6

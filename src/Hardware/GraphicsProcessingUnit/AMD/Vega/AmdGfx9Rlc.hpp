@@ -40,7 +40,8 @@ using amd_core::FirmwareImageError;
 // Header sizes: the 32-byte common header, then the extension's 4-byte fields.
 inline constexpr uint32_t kGfxHeaderV1Bytes = 44;     // + ucode_feature_version, jt_offset, jt_size
 inline constexpr uint32_t kRlcHeaderV20Bytes = 104;   // + 18 fields
-inline constexpr uint32_t kRlcHeaderV21Bytes = 108;   // + reg_list_format_direct_reg_list_length (the rest of v2.1 is not used here)
+inline constexpr uint32_t kRlcHeaderV21Bytes = 108;   // + reg_list_format_direct_reg_list_length
+inline constexpr uint32_t kRlcHeaderV21ListsBytes = 156;   // + 3 x {version, feature version, size, offset} of the restore-list images
 inline constexpr uint32_t kRlcUcodeLoadAddress = 0x2000;   // 7.7 step 7
 inline constexpr uint32_t kRlcMaxIndirectRegisters = 8;    // 7.10 step 1
 inline constexpr uint32_t kRlcStartOffsets = 10;           // 7.10 steps 1 and 5
@@ -70,6 +71,10 @@ struct RlcFirmware {
   ConstByteView reg_list_format;           // the format list (dwords)
   ConstByteView reg_list;                  // the restore list (register / value pairs)
   uint32_t direct_reg_list_length = 0;     // v2.1: dwords of the direct part of the format list
+  // v2.1 (FirmwarePspSmu.md 8.3): the save/restore list CNTL, GPM and SRM images the PSP loads (8.2), each {version, feature version,
+  // size, offset} after the direct length (decision D38). Empty when the header is shorter than kRlcHeaderV21ListsBytes or a size is 0.
+  ConstByteView restore_list_cntl, restore_list_gpm, restore_list_srm;
+  uint32_t restore_list_version[3] = {};
   bool v2_1() const { return header_minor >= 1; }
   uint32_t words() const { return static_cast<uint32_t>(ucode.size() / 4); }
 };

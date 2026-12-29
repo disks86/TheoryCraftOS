@@ -97,6 +97,7 @@ uint32_t AmdEvergreenRingPackets::ib_words(RingIndex index) const {
   if (gfx(index)) return pm4::ib_call_words(ib_config(index));
   if (dma_engine(index) >= 0) return dma::write_words(1) + 7 + dma::kIbPacketWords;
   if (index == RingIndex::Uvd && uvd_) return amd_radeon::uvd_packet::kIbWords;
+  if (vce(index)) return kVceIbWords;
   return 0;
 }
 
@@ -104,6 +105,7 @@ uint32_t AmdEvergreenRingPackets::fence_words(RingIndex index) const {
   if (gfx(index)) return pm4::fence_words(fence_config(index));
   if (dma_engine(index) >= 0) return dma::kFenceWords;
   if (index == RingIndex::Uvd && uvd_) return amd_radeon::uvd_packet::kFenceWords;
+  if (vce(index)) return kVceFenceWords;
   return 0;
 }
 
@@ -111,6 +113,7 @@ bool AmdEvergreenRingPackets::emit_semaphore(amd_radeon::AmdRadeonRing& ring, Ri
   if (gfx(index)) return pm4::emit_semaphore(ring, address, wait);
   if (dma_engine(index) >= 0) return dma::emit_semaphore(ring, address, wait);
   if (index == RingIndex::Uvd && uvd_) return uvd_->emit_semaphore(ring, index, address, wait);
+  if (amd_radeon::IAmdRadeonCpPackets* packets = vce(index)) return packets->emit_semaphore(ring, index, address, wait);
   return false;
 }
 
@@ -135,6 +138,16 @@ void AmdEvergreenRingPackets::emit_ib(amd_radeon::AmdRadeonRing& ring, RingIndex
       return;
     }
     uvd_->emit_ib(ring, index, call);
+    return;
+  }
+  if (index == RingIndex::Vce1 || index == RingIndex::Vce2) {
+    // VCE IBs run without a VM (13.2).
+    amd_radeon::IAmdRadeonCpPackets* packets = vce(index);
+    if (!packets || call.vm_id != 0) [[unlikely]] {
+      refuse();
+      return;
+    }
+    packets->emit_ib(ring, index, call);
     return;
   }
   if (gfx(index)) {
@@ -173,6 +186,9 @@ void AmdEvergreenRingPackets::emit_fence(amd_radeon::AmdRadeonRing& ring, RingIn
     ok = dma::emit_fence(ring, config_.writeback_address + wb::fence_slot(index_of(index)), static_cast<uint32_t>(seq));
   } else if (index == RingIndex::Uvd && uvd_) {
     uvd_->emit_fence(ring, index, seq);
+    ok = true;
+  } else if (amd_radeon::IAmdRadeonCpPackets* packets = vce(index)) {
+    packets->emit_fence(ring, index, seq);
     ok = true;
   }
   if (!ok) [[unlikely]] refuse();

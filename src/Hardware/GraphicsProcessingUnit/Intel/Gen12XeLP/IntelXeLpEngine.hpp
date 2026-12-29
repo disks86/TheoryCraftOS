@@ -91,6 +91,20 @@ struct XeLpEngineStartReport {
                                                 const XeLpEngine& engine, uint8_t uncached, intel_mem::IntelMemExeclistEngine& execlist,
                                                 intel_mem::IntelMemInterrupts* interrupts, XeLpEngineStartReport* report = nullptr);
 
+// 7.3 for one engine under GuC submission (7.1 step 11: "the per-engine execlist steps are replaced by the GuC's"): the host does what
+// is not execlist mode and what the GuC's save/restore list (GuCHuC.md 8.4) expects the host to have programmed:
+//   1  CMD_CCTL;
+//   2  HWSTAM all-ones;
+//   5  HWS_PGA = `status_page_ggtt` with its posting read (the GuC restores RING_HWS_PGA after an engine reset, GuCHuC.md 8.4);
+//   7  EMR, EIR, the ESR check, EMR = 0xfffffffe;
+//   8  the rest of the engine workaround list, applied and verified, and the whitelist;
+//   9  RING_IMR with only the user interrupt unmasked while someone waits (14.2: "with GuC submission only the user interrupt").
+// Steps 3 (execlist mode), 4 (STOP_RING) and 6 (the CSB pointers) are the GuC's. Invalid with `report->esr` non-zero when ESR did not read
+// 0 after the clear. Nothing is started here, so a failure leaves nothing to stop.
+[[nodiscard]] intel_mem::MemStatus start_engine_guc(intel_mem::IntelMemUncore& uncore, intel_mem::IntelMemMcr* mcr, const XeLpIdentity& identity,
+                                                    const XeLpEngine& engine, uint8_t uncached, uint64_t status_page_ggtt,
+                                                    intel_mem::IntelMemInterrupts* interrupts, XeLpEngineStartReport* report = nullptr);
+
 // ---------------------------------------------------------------- stopping (15.4, Wa_22011802037)
 
 struct XeLpEngineStopReport {

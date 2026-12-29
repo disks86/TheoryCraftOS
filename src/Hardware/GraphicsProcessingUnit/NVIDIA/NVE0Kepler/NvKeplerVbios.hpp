@@ -46,6 +46,7 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcb.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDcbTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDirectory.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosDisplayTables.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPerf.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosPll.hpp"
@@ -136,7 +137,9 @@ class NvKeplerVbios {
 // Lives as long as one devinit or RAM init.
 class NvKeplerScripts {
  public:
-  NvKeplerScripts(const NvKeplerChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time, const NvKeplerVbios& vbios);
+  // `dp_table`: the parsed BIT 'd' table for scripts that test the output's DP flags (the display side); null for devinit and RAM init.
+  NvKeplerScripts(const NvKeplerChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time, const NvKeplerVbios& vbios,
+                  const nv_vbios::NvVbiosDpTable* dp_table = nullptr);
   NvKeplerScripts(const NvKeplerScripts&) = delete;
   NvKeplerScripts& operator=(const NvKeplerScripts&) = delete;
 
@@ -147,7 +150,7 @@ class NvKeplerScripts {
  private:
   static nv_vbios::NvVbiosScriptEnvironment environment(const NvKeplerChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time,
                                                         const NvKeplerVbios& vbios, nv_vbios::NvVbiosVga& vga, nv_vbios::NvVbiosGpio& gpio,
-                                                        nv_vbios::INvVbiosScriptHost* host);
+                                                        nv_vbios::INvVbiosScriptHost* host, const nv_vbios::NvVbiosDpTable* dp_table);
 
   nv_vbios::NvVbiosCcbTable empty_ccb_;
   nv_vbios::NvVbiosVga vga_;

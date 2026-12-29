@@ -8,11 +8,35 @@ G45/G43/G41/Q45/B43/Eaglelake, GM45 and Ironlake (Clarkdale, Arrandale). It is w
 memory, GGTT, fences, swizzle detection, chipset flush, rings, interrupts, reset, the GT life cycle), DisplayLegacy (the display engine,
 x86_64 only, hence `arch: x86_64`) and ExecutionUnitIsa (the EU kernels). It registers as `intel-gen4` for the 15 device IDs of the table
 (`register: hardware::intel_gen4::register_intel_gen4`); a bound instance brings the GT up and runs batches on the render and video rings,
-and offers the identification and sensor view `IGpuProbe` through `probe()` (N4); the display (H1), 3D (G13) and video (I1c)
-interfaces are not offered yet. **It has never run on hardware**; everything is checked against register models written from
+and offers the identification and sensor view `IGpuProbe` through `probe()` (N4). The 3D interface `IntelGen4GraphicsDevice`
+(`graphics::IGraphicsDevice`, G13) is written and tested on the board model but not yet handed out by the instance (no render node asks
+for it; the integrator wires it). The video interface `IntelGen4VideoCodecDevice` (`IVideoCodecDevice`, I1c: MPEG-2 decode on the
+media pipeline in VLD mode) is handed out through `video_codec()`; the display interface (H1) is not offered yet. The i915 kernel-to-user interface (M1: GEM, the GGTT bindings, contexts, execbuffer, sync objects on
+this device) is written and tested on the board model, but no DRM node reaches it yet (R8). **It has never run on hardware**; everything is checked against register models written from
 the document.
 
-State: wave 2 second round, implementation pass 1, ended with items open (see the checklist and "Remaining work"). This pass worked
+State: wave 2 third round, implementation pass 6, ended with items open (see the checklist and "Remaining work"). This pass did I1c:
+`IntelGen4Mpeg2Decoder` (an `IVideoDecoder` session: the software MPEG-2 decoder parses headers and orders pictures, and each picture's
+slices go to the GPU through its offload hook as one batch: the 3D-to-media sequence, VFE and VLD state, the 24 kernels, a binding table
+of the destination and reference frames, one MEDIA_OBJECT per slice, read back after the batch) and `IntelGen4VideoCodecDevice`
+(`IVideoCodecDevice`, the instance's `video_codec()`), with `tests/FakeIntelGen4Vld.hpp`, a VLD model that parses the slices into
+thread payloads by Media 3.1 and runs the kernels on the media thread model, and `IntelGen4Mpeg2DecoderTest` (14 streams on G45,
+Ironlake and the 965GM against the CPU decoder; hang, shutdown under a session, refusals, truncation and bit flips). Pass 5 wrote the
+MPEG-2 VLD-mode macroblock kernels (G12d: `IntelGen4Mpeg2Kernels`, inverse quantisation, IDCT, prediction and the media block writes,
+`IntelGen4Mpeg2KernelTest` on a media thread model against a reference decoder); the AVC and IS-mode kernels are open gaps for want of
+their payloads in the document (R9). Pass 4 added
+lines and points to the 3D device (`kFeatureLines`: a program per primitive class, the topology picking it, one-pixel aliased lines and
+points; the pipeline model rasterises lines and points, `test_lines_points`). Pass 3 did G13:
+`IntelGen4GraphicsDevice` (`graphics::IGraphicsDevice` over `IntelGen4Core` and the draw builder): buffers and images in GGTT-mapped
+DMA memory, shader modules from TGSI, pipelines with a program cache shared between pipelines of the same shader pair and depth state,
+command-buffer replay into batches that spill into new batches when the batch or state heap fills, clears drawn as rectangles (the BLT
+cannot write Y-tiled depth), the render-cache flushes of 11.15 between a target and its sampling, present through XY_SRC_COPY_BLT, and a
+hung batch recovered. `IntelGen4GraphicsDeviceTest` runs every batch the device submits through the 3D pipeline model, reached through
+the GTT the driver wrote (the board's `on_batch` hook and `ggtt_page`). Pass 2 did G12e:
+the draw assembly (`IntelGen4Draw`: program images with the setup and clip kernels, per-draw state in a heap, the draw commands) with a
+3D pipeline model that runs every kernel (`IntelGen4DrawTest`). Pass 1 did M1:
+the i915 uAPI layers of MemoryAndSubmission on this device (`IntelGen4I915*`, `IntelGen4I915Test`), with the core's GGTT user range,
+user bindings, tagged submission and the per-ring hang record they need. Before that, wave 2 second round pass 1 worked
 the reviewer's defects: the 3D side of G12 (the setup, decomposition and clip kernels assembled with the EU unit's builder and run on an
 EU model in the tests, the VS and pixel kernels through the EU unit's shader back end with the state glue and the VS-to-pixel link) and
 the DRPS roll-back of MEMMODECTL/MEMINTREN when enable fails after step 7. The unit now needs ExecutionUnitIsa (`needs:` in
@@ -151,7 +175,8 @@ order of section 7 and of the implementation checklist of section 18, whose item
       VF/WM statistics enables, occlusion snapshots, timestamps with the mainline rate per chip).
 - [x] G11 BLT commands (11.17, `IntelGen4Blt`): XY_COLOR_BLT and XY_SRC_COPY_BLT from the generated tables, pitch in dwords when
       tiled, byte mask for 32 bpp, large pixels as units, 16384 chunks from tile-aligned bases, the alpha fix-up, every refusal.
-- [ ] G12 EU kernels through ExecutionUnitIsa (VS, pixel, SF setup, clip, GS decomposition) (18.16). Partly done (wave 2, pass 1):
+- [x] G12 EU kernels through ExecutionUnitIsa (VS, pixel, SF setup, clip, GS decomposition, the media kernels) (18.16); the AVC and
+      IS-mode media kernels are open gaps whose cause is the document (see G12d):
       - [x] G12a fixed-function kernels assembled with the EU unit's builder (`IntelGen4FfKernels`, `IntelGen4KernelCode.hpp`): the
             setup kernel of 11.9 (z and 1/w copy, perspective premultiply, the math-unit inverse, triangle, line, point and sprite plane
             equations, flat slots from the provoking vertex in r1.1, one kernel for every class with the topology dispatch, an attribute
@@ -164,9 +189,65 @@ order of section 7 and of the implementation checklist of section 18, whose item
       - [x] G12c VS and pixel kernels through the EU unit's shader back end (`IntelGen4Shaders`: `compile_gen4_shader`, the VS_STATE and
             WM_STATE fields from the metadata, one width per state on 965/G4X, the scratch size, `link_setup` matching VS outputs to
             pixel inputs by semantic into the setup kernel's attribute map).
-      - [ ] G12d the media kernels (MPEG-2 VLD/IS with IDCT and motion compensation, AVC-IT/MC): not written yet (I1c waits for them).
-      - [ ] G12e the fixed-function kernels and shaders put together in a draw (program cache, state and kernel pointers): part of G13.
-- [ ] G13 The upper graphics interface (`IGraphicsDevice` or equivalent) for the user-mode side (18.15).
+      - [x] G12d the media kernels (wave 2 third round pass 5, `IntelGen4Mpeg2Kernels`): the MPEG-2 VLD-mode macroblock kernels of
+            Media 3.1/3.2 for every selector of frame pictures (16, 8..15 with field DCT) and field pictures (8), built per
+            `Mpeg2KernelKey` (picture, prediction, motion, DCT type) for the 965GM, G4X and Ironlake (the 965G has no VLD mode:
+            `Unsupported`). Each kernel dequantises the coded blocks (13818-2 7.4.2: intra DC by intra_dc_precision, the weighted
+            formula with the sign term and truncation toward zero, saturation, mismatch control unless R1.2 bit 12 disables it, the
+            quantiser scale of both q_scale_type tables from the picture's constants), runs a single-precision separable IDCT with even/odd
+            butterflies (round to nearest, saturate to [-256, 255]), predicts by frame, field (frame pictures), field or 16x8 (field
+            pictures) prediction in either or both directions with half-sample interpolation, chroma vectors halved toward zero, the
+            reference field from motion_vertical_field_select and, in the second field of a P picture, the opposite-parity field from
+            the current frame; adds the residual in frame or field DCT order, saturates, writes Y/Cb/Cr with media block writes (field
+            rows of the picture's parity in field pictures) and ends with the root thread's thread-spawner message. Dual prime is the
+            VFE's bidirectional field prediction (the forward reference bound in the backward slots of P pictures). Constants:
+            `build_mpeg2_constants` (both matrices in raster order, the scale table). `IntelGen4Mpeg2KernelTest` runs all 24 kernels on
+            the three EU generations on a media thread model (`tests/FakeIntelGen4MediaThread.hpp`: media block read/write with field
+            access and edge replication, the thread spawner end) against a 13818-2 reference decoder (double-precision IDCT by the
+            definition): 330 macroblocks with random levels, matrices, scales, vectors (all four half-sample cases), field selects,
+            skipped blocks and saturation, exact except where the reference lies within 1e-3 of a rounding boundary; intra DC exactness
+            per precision with and without mismatch control, the non-intra rounding of negative levels, the selector table, the
+            constants, every refusal and memory running out at every allocation. Mutations of the rounding, the chroma vector halving,
+            the mismatch toggle, the division bias and the current-frame field choice each fail the test.
+            AVC-IT/AVC-MC and IS-mode kernels: open gaps (the document does not give their thread payloads, R9).
+      - [x] G12e the kernels and shaders put together in a draw (`IntelGen4Draw`, wave 2 third round pass 2): `build_program` links a
+            VS and a pixel kernel, builds the setup and clip kernels for the link and lays the four out in one image (64-byte kernel
+            starts, the prefetch padding); `IntelGen4DrawBuilder` places per draw, in a caller's state heap (`GpuHeap`), the null
+            surface, render target, textures with border colours and samplers, binding table, CURBE (pixel, then VS constants), VS/CLIP/
+            SF/WM/CC unit states with their viewports and per-thread scratch, partitions the URB for the program, and emits the draw
+            state block, drawing rectangle, depth buffer, constant colour, vertex buffers and elements, index buffer and 3DPRIMITIVE.
+            A refused draw (every check, the heap or the batch full at every size) gives its heap space back and leaves the batch as it
+            was. `IntelGen4DrawTest` runs the batches on a 3D pipeline model (`tests/FakeIntelGen4Render.hpp`) that executes every
+            kernel on the EU models, on 965G, G45 and Ironlake: perspective-correct smooth triangles, flat shading with the provoking
+            vertex through an index buffer, depth test and write into a Y-tiled D32 buffer, blending, strips and fans with the
+            top-left rule, a triangle through the clip kernel, every refusal and memory running out at every allocation. The program
+            cache (one program per shader pair) is the device's, G13.
+- [x] G13 The upper graphics interface (`IGraphicsDevice` or equivalent) for the user-mode side (18.15).
+            `IntelGen4GraphicsDevice.hpp/.cpp`: `info()` offers only what is complete (blend state, the address modes; one colour
+            target of B8G8R8A8 or R8G8B8A8, a D32 Y-tiled depth buffer, 8 vertex buffers, 16 textures, 7 varyings, 128 bytes of push
+            constants, triangle lists, and with `kFeatureLines` line and point lists); everything else the interface can ask for is refused with `Unsupported` (open gaps). Buffers and
+            images live in Below-4G DMA memory mapped into the GGTT, cleaned before each submit and invalidated before CPU reads (the
+            GTT entries are uncached). Pipelines compile the TGSI of their modules (`compile_gen4_shader`) and share programs through a
+            cache keyed by module identity (modules get unique ids, so a new module at a freed address is not taken for an old one) and
+            depth state; each pipeline has the plain and the depth-test variant. `submit()` replays the recorded commands: passes with
+            colour and depth clears (a rectangle drawn with depth ALWAYS), pipelines, vertex and index buffers (alignment and bounds
+            checked), push constants, textures with samplers (`fit_sampler_to_format`, border colours), viewport, scissor, draws and
+            indexed draws with a base vertex; a draw the batch or the heap cannot take ends the batch and goes into a fresh one. Each
+            batch is waited for (2 s), a hang is recovered (10.6). `present()` blits into the surface `set_present_surface` named.
+            `IntelGen4GraphicsDeviceTest` on 965G, G45 and Ironlake: colour and depth clears, smooth triangles compared with
+            barycentric references, constants, flat shading with both provoking vertices, indexed draws, depth test and write, blending,
+            scissor and viewport, 64 draws spilling across small batches, the program cache, the binding table and sampler dwords of
+            textures, the render-cache flush between a pass and the next sampling it, SF/CC/surface state of raster options, the present
+            blit's dwords, a hung batch, and every refusal.
+            Lines and points (wave 2 pass 4): every pipeline gets a program per primitive class (`DrawClass` triangles, lines, points:
+            the setup and clip kernels are built for one) for each depth variant, all shared through the program cache whose key now
+            includes the class; `set_primitive_topology` picks the class and 3DPRIMITIVE topology (LINELIST, POINTLIST), an incomplete
+            last primitive is dropped, lines and points are never culled (11.9), drawn one pixel wide (line width field 2 in u3.1, no
+            antialiasing, last pixel off; point width 1 from the state). Adjacency lists and patches stay `Unsupported`.
+            `test_lines_points` on 965G, G45 and Ironlake: x- and y-major lines with smooth colours compared with the setup kernel's line
+            gradient, flat colours from the first and the last vertex, a line clipped at the far plane by the clip kernel, a culling
+            pipeline's lines, one-pixel points, a depth-tested and depth-written line, indexed lines with a base vertex, an incomplete
+            last line, the SF state of a line draw; the program-cache counts per class and the adjacency/patch refusals.
 
 ### H. Display (12)
 
@@ -185,7 +266,13 @@ order of section 7 and of the implementation checklist of section 18, whose item
       all-ones); AVC_BSD_IND_OBJ_BASE_ADDR, IMG_STATE, QM_STATE, SLICE_STATE (weight 128 through the Ironlake bitmasks), BUF_BASE_STATE,
       AVC_BSD_OBJECT and the phantom slice; the 4.6 buffer sizes, the 4.8 command-buffer end and jump. Every refusal leaves the batch
       untouched (`IntelGen4MediaTest`).
-- [ ] I1c Decode through `IVideoCodecDevice`: needs the media EU kernels (VLD/IS kernels, AVC-IT/MC kernels), which wait for G12.
+- [x] I1c MPEG-2 decode through `IVideoCodecDevice` on G4X, Ironlake and the 965GM (`IntelGen4Mpeg2Decoder`,
+      `IntelGen4VideoCodecDevice`, pass 6): the software decoder parses headers and orders pictures, each picture's slices go to the GPU
+      as one media batch (the 2.2 switch, VFE and VLD state, the 24 kernels of G12d, a binding table of destination and references,
+      one MEDIA_OBJECT per slice), hangs recovered, declined sequences decoded on the CPU (open gaps). Tested in
+      `IntelGen4Mpeg2DecoderTest` with the VLD model `tests/FakeIntelGen4Vld.hpp`.
+- [ ] I1d H.264 decode (G4X/Ironlake) and MPEG-2 on the 965G (IS mode): the AVC-IT/MC and IS-mode thread payloads are not in the
+      document (R9).
 
 ### J. Interrupts (14)
 
@@ -225,7 +312,39 @@ order of section 7 and of the implementation checklist of section 18, whose item
 
 ### M. Kernel-to-user interface (17)
 
-- [ ] M1 The i915 uAPI layers of MemoryAndSubmission wired to this device (context, execbuffer, GEM), with the Gen4 restrictions.
+- [x] M1 The i915 uAPI layers of MemoryAndSubmission wired to this device, with the Gen4 restrictions (17):
+      - `IntelGen4I915.hpp/.cpp`: the device facts for GETPARAM/QUERY (render engine, the video engine on G4X/ILK when its ring started,
+        no context images, no PPGTT, no LLC, secure batches, GPU reset, one system memory region, CS_TIMESTAMP_FREQUENCY: 965 FSB/4 (0
+        without the FSB, see "965 timestamp rate"), G4X 1e9/1024 Hz, Ironlake 1 MHz) and the GEM configuration (snooping on G4X/ILK
+        only (9.1), CPU caching through the PAT, no aperture mappings (R6), the detected swizzle).
+      - `IntelGen4Core` additions: the GGTT user range (the largest free run less a 16 MiB kernel reserve, at least 1 MiB; NoSpace
+        otherwise), `bind_user`/`unbind_user` inside it (snooped entries where 9.1 allows; quirk 23's idle wait before removal, a timeout
+        counted and the entries removed anyway since the pages are about to be freed), `submit_tagged` (the batch with the request tag),
+        `abandoned` (a request a recovery failed), `ring_space`, `chipset_flush`, and `last_recovery()` (which rings were hung and each
+        ring's recovery result).
+      - `IntelGen4I915Memory.hpp/.cpp`: `IIntelMemI915GemBackend` (shmem objects in DMA blocks of up to 2 MiB below 4 GiB, halving to 4 KiB
+        when larger ones are not to be had; kept pages keep their contents, discarded ones are freed; reads and writes across blocks;
+        clflush by cleaning the blocks; aperture size and availability from the GGTT and the user range; `access_ok` on the x86-64 user
+        half), `IIntelMemI915BindBackend` (global bindings in the GGTT user range only; local ones and other address spaces EINVAL; a cache
+        level change rewrites the entries), `IIntelMemI915VmBackend` (no PPGTT: VM_CREATE ENODEV). Refused with the reference's errno:
+        userptr (no MMU notifiers), imported objects and CPU mappings without the integration's mapper (ENODEV, R8), read-only entries,
+        fence registers through this path (EINVAL).
+      - `IntelGen4I915Scheduler.hpp/.cpp`: `IIntelMemI915Submission` on the two rings: in-order requests per engine on a fence timeline,
+        awaits (a fence of the same ring already on it, or a submit fence once its request is on any ring, counts as met), the
+        payload check (exactly MI_BATCH_BUFFER_START from the GTT, 8-byte aligned, secure or not), skipped requests failing in order,
+        ring space less what waits in the queue, completion and retirement through `pump`, the hang check every 1.5 s while requests
+        are on a ring, guilty and victim contexts reported to the owning file, a failed recovery wedging the device (EIO), and a
+        polling fence waiter (no interrupts, R3/R4).
+      - `IntelGen4I915Device.hpp/.cpp`: the device (facts, GEM, bindings over the user range, state, scheduler, waiter, sync objects;
+        destroyed before the core stops, giving the range back) and `IntelGen4I915File` (contexts with the default one, GEM handles,
+        sync objects, execbuffer; the file is the reset sink of its requests). CONTEXT_CREATE is ENODEV as in i915 without logical
+        contexts (10.5).
+      - Tested in `IntelGen4I915Test` on the board model (965G, GM45, G45, Ironlake): facts and GETPARAM, GET_APERTURE, the user range
+        and its GTT entries, storage (across blocks, keep and discard, every refusal, memory running out part way), bindings and
+        SET_CACHING on 965 and G4X, execbuffer end to end (the batch start the command streamer ran, its address through the GTT,
+        GEM_WAIT, the video ring), the scheduler alone (awaits, in-order skipped requests, payload and engine checks, ring space, a
+        wedged device), a hang with GET_RESET_STATS afterwards, four threads submitting on both rings, the device's own failures. Also
+        run by hand under TSan in `build/hosttmp/g4i-tsan/`: no reports.
 
 ### N. Device instance and registration
 
@@ -269,13 +388,17 @@ order of section 7 and of the implementation checklist of section 18, whose item
 | 16 quirks | `generate_tables.py` -> `IntelGen4QuirkTable.hpp`, `IntelGen4Quirks.hpp`, the paths listed under "Quirks" | `IntelGen4QuirksTest` and the tests listed there | complete |
 | 11.7, 11.8, 11.9 fixed-function kernels | `IntelGen4FfKernels.hpp/.cpp` (setup, GS), `IntelGen4ClipKernel.hpp/.cpp`, `IntelGen4KernelCode.hpp` | `IntelGen4FfKernelTest`, `IntelGen4ClipKernelTest` (run on `tests/FakeIntelGen4Eu.hpp`) | complete against the EU model: plane equations and clipped vertices compared with float references on 965G, G45, Ironlake |
 | 11.6, 11.10 VS and pixel kernels | `IntelGen4Shaders.hpp/.cpp` (the EU unit's `IntelEuShaderBackend`) | `IntelGen4ShaderTest` | glue complete; the kernels are the EU unit's |
-| 11 draw with kernels, upper interface | - | - | not written (G12d, G12e, G13) |
-| Media companion 1 to 4.8 | `generate_tables.py` -> `IntelGen4MediaTables.hpp`, `IntelGen4Media.hpp/.cpp` | `IntelGen4MediaTest` | complete (hand-worked dwords, BSD errors against the register model); decode needs G12's kernels |
-| 12, 17 | - | - | not written (H1, M1) |
+| 11 draw with kernels | `IntelGen4Draw.hpp/.cpp` (`build_program`, `IntelGen4DrawBuilder`, `GpuHeap`) | `IntelGen4DrawTest` (on the pipeline model `tests/FakeIntelGen4Render.hpp`) | complete for triangles, lines and points programs without user clip planes or system-generated values (open gaps) |
+| Upper graphics interface (18.15) | `IntelGen4GraphicsDevice.hpp/.cpp` | `IntelGen4GraphicsDeviceTest` (on the board model with the 3D pipeline model behind the render ring) | complete for what `info()` offers (open gaps list what it does not); not handed out by the instance yet |
+| Media 3.1, 3.2 MPEG-2 macroblock kernels | `IntelGen4Mpeg2Kernels.hpp/.cpp` | `IntelGen4Mpeg2KernelTest` (on `tests/FakeIntelGen4MediaThread.hpp`) | complete for VLD mode against a 13818-2 reference; AVC-IT/MC and IS mode open (R9) |
+| Media companion 1 to 4.8 | `generate_tables.py` -> `IntelGen4MediaTables.hpp`, `IntelGen4Media.hpp/.cpp` | `IntelGen4MediaTest` | complete (hand-worked dwords, BSD errors against the register model) |
+| Upper video interface (I1c) | `IntelGen4Mpeg2Decoder.hpp/.cpp` (`IntelGen4Mpeg2Decoder`, `IntelGen4VideoCodecDevice`), `IntelGen4Instance` (`video_codec()`) | `IntelGen4Mpeg2DecoderTest` (on the board model with the VLD model `tests/FakeIntelGen4Vld.hpp` behind the render ring) | complete for MPEG-2 Main profile 4:2:0 (frame and field pictures, dual prime) on G4X and Ironlake, progressive sequences on the 965GM; MPEG-1, H.264 and the 965G stay on the CPU (open gaps) |
+| 12 | - | - | not written (H1) |
+| 17 i915 interface | `IntelGen4I915.hpp/.cpp`, `IntelGen4I915Memory.hpp/.cpp`, `IntelGen4I915Scheduler.hpp/.cpp`, `IntelGen4I915Device.hpp/.cpp`, the user range in `IntelGen4Core` | `IntelGen4I915Test` (threads) | complete against the board model; no DRM node, sync files or CPU mappings yet (R8) |
 | Device instance, registration | `IntelGen4Instance.hpp/.cpp` | `IntelGen4RegistrationTest` (through `DriverHost`) | complete against the board model |
-| Upper interface: probe (4.1 of the contract) | `IntelGen4Instance.hpp/.cpp` (`IntelGen4Probe`) | `IntelGen4RegistrationTest` | complete against the board model; display, 3D and video interfaces not offered (H1, G13, I1c) |
+| Upper interface: probe (4.1 of the contract) | `IntelGen4Instance.hpp/.cpp` (`IntelGen4Probe`) | `IntelGen4RegistrationTest` | complete against the board model; the display interface is not offered (H1); the 3D device exists but the instance does not hand it out (integration) |
 | EU model | `tests/FakeIntelGen4Eu.hpp`: a fixed-function thread on the EU unit's shader machine (`tests/FakeIntelEuShaderMachine.hpp`, written by that unit's agent from ExecutionUnitIsa.md) with the URB write and FF_SYNC rules of 11.11.4 and 11.12.10 (FFTID, NoMask, handle ownership, complete before EOT, at most 14 rows, Ironlake FF_SYNC before the first write), JMPI, and the address register and register-indirect operands the shared machine lacks | the kernel tests | the URB side is written by this unit's agent |
-| Models | `tests/FakeIntelGen4Rig.hpp` (BAR 0 with masked registers and the ring idle bit), `tests/FakeIntelGen4Gpu.hpp` (a command streamer that runs the ring from HEAD to TAIL, written from 10.1 to 10.4 with its assumptions listed), `tests/FakeIntelGen4Board.hpp` (the whole machine: configuration spaces, BARs, flush page, resets, streamers on TAIL) | all | the models are written from the document by the same agent as the driver |
+| Models | `tests/FakeIntelGen4Rig.hpp` (BAR 0 with masked registers and the ring idle bit), `tests/FakeIntelGen4Gpu.hpp` (a command streamer that runs the ring from HEAD to TAIL, written from 10.1 to 10.4 with its assumptions listed, recording the batch starts it meets), `tests/FakeIntelGen4Board.hpp` (the whole machine: configuration spaces, BARs, flush page, resets, streamers on TAIL, an `on_batch` hook at each MI_BATCH_BUFFER_START and `ggtt_page` to read GPU memory through the GTT), `tests/FakeIntelGen4Render.hpp` (the 3D pipeline model, reading memory flat or through a page function) | all | the models are written from the document by the same agent as the driver |
 
 Structural decisions: the unit has its own interrupt object and its own ring bring-up instead of the library's generic ones, because
 14.1/14.2 and 7.3 differ from them (open gaps); the library's software ring (`IntelMemRing`) and reset handshakes (`IntelMemReset`) are
@@ -405,18 +528,42 @@ registry, and `GpuPool::bind_unit_driver` takes its `probe()` (it offers no `dis
 | Clip outcodes not trusted | On the 965's negative 1/W flag and on BAD (bit 13) the clip kernel clips against all six fixed planes instead of recomputing the outcodes (11.8): the same result, a little more work. |
 | Line gradients | The setup kernel's line plane is the gradient along the line, `a10 * (dx0, dy0) / (dx0^2 + dy0^2)`; 11.9 does not spell the line formula out. |
 | SF sampler count | VS/WM sampler count fields are left 0 (prefetch hint only), as the document says the reference does. |
-| Remaining checklist items | G12 (media kernels), G13, H1, I1c, M1: not written (remaining work with causes under "Remaining work"); E4's aperture mapping waits for R6. |
+| GGTT user range | Section 17 does not say how the GGTT is split between the kernel and user objects. The unit keeps the kernel's own allocations (rings, status pages, the flush and scratch pages, state buffers) where they are and gives user objects the largest free run less a 16 MiB reserve for later kernel allocations. On the board model that run lies above the 128 MiB aperture (the GGTT allocator keeps the mappable part apart), so no user object is CPU-mappable through the aperture, which R6 forbids anyway. |
+| Quirk 23 on unbind | When the rings do not idle within 1 s before a user unbind, the unit counts it (`user_unbind_timeouts`) and removes the entries anyway: the object's pages are freed next, and a GTT still pointing at them would be worse. The kernel's own `unmap` keeps the entries instead (Timeout). |
+| Hang check period | The scheduler checks ACTHD every 1.5 s while requests are on a ring (i915's hangcheck period), two still samples meaning a hang, so a hang is found after 1.5 to 3 s. |
+| Guilty context | The guilty request is the one whose sequence the hung ring had not passed; requests on a ring that was not hung, and requests behind the guilty one, are victims (GET_RESET_STATS `batch_pending`). |
+| Draw path limits | `IntelGen4DrawBuilder` drives no GS (lists, strips and fans of triangles, lines and points only: quads, quad strips, polygons and line loops need the decomposition kernel in the draw; the 3D device draws triangle, line and point lists only, so it needs none), no user clip planes (the clip kernel takes them, the draw passes none), one colour target, no stencil state of its own beyond CC_STATE's fields, and refuses a vertex kernel that reads a system-generated value (vertex or instance ID, `Unsupported`): the VF element for it is not placed. |
+| Setup read length | WM_STATE's setup URB read length is the pixel kernel's input count times two (the pixel kernel's `kSetupInputs`), following the document's "number of varying slots * 2", not SF's attribute rows. |
+| Draw test model | `tests/FakeIntelGen4Render.hpp` was written by the unit's author from section 11: the transpose layout of the setup kernel's URB writes (two rows per slot, Cx, Cy, 0, C0 per component), vertices reaching setup in assembly order, and state read through the generated field tables are its assumptions; it rasterises triangles (top-left rule), aliased lines and square points by rules of its own (see "Line and point rules"), does not model stencil, alpha test, logic ops or tiled colour targets, and textures can only be checked through the shared sampler fake (which answers with the message parameters), so no texture draw is compared with pixels. |
+| SF front winding | 11.9 does not say from which side the hardware's CCW is seen. Read from the reference user-mode driver: counter-clockwise as seen on the target with row 0 at the top, so the device sets FRONTWINDING = CCW for `FrontFace::CounterClockwise` in the interface's +Y-down clip space. The pipeline model does not cull, so only the SF_STATE encoding is tested. Fact taken from the reference, not verified. |
+| Line and point rules | Section 11.9 gives the SF fields but not which pixels a non-antialiased line or a point covers. The pipeline model takes the parallelogram form: along the major axis from the first vertex (inclusive) to the second (exclusive, last pixel off), across it the pixel centres within [-w/2, w/2) of the line; points cover the pixel centres in [x - w/2, x + w/2) x [y - w/2, y + w/2). With w = 1 this is the interface's "the pixel a point's position falls in". Exact-half cases (a line passing through a pixel edge) are a guess; not verified on hardware. |
+| 3D device: line and point features | Lines are aliased and one pixel wide, points one pixel: `kFeature2LineModes` (smooth and quadrilateral lines: 11.9's AA lines need the end-cap and distance-mode settings checked against a model of the hardware's coverage) and `kFeature3PointSize` (sized points and sprite coordinates: TGSI here has no point-size output or point-coordinate input) are not offered. |
+| 3D device: features not offered | `IntelGen4GraphicsDevice` refuses (`Unsupported`, the feature bit clear): instancing (the VF instance step and the instance-ID element are not placed by the draw builder), stencil (the D32 depth buffer has no stencil and CC_STATE's stencil fields are not driven), MSAA (the hardware has none), occlusion and timestamp queries in command buffers (11.16 is built, the recording is not wired), more than one colour target, dual-source blending, user clip planes, geometry, tessellation and compute stages, vertex formats that need a kernel fix-up (Rgb10A2, 3-component 8/16-bit) and min/max sampler reduction. |
+| 3D device clears | Clears are drawn (a full-target rectangle with the clear colour as a constant and depth ALWAYS) because the BLT cannot write Y-tiled depth and the scissor must apply; a clear is one more draw per pass. |
+| 3D device synchronisation | `submit()` waits for its batch (up to 2 s) before returning, so resources are never in use by the GPU when the caller touches them; there are no fences between submits yet (one batch in flight). |
+| MPEG-2 VLD payload details | Media 3.1 gives the fields but not: the coded-block-pattern bit order (taken as 13818-2's, R1.2 bit 11 = Y0), which field-select bit belongs to which vector (bit 28 + i for vector R1.(4 + i)), whether uncoded blocks take coefficient registers (taken as packed: only coded blocks, in block order), whether the coefficients are dequantised (taken as levels: the payload carries the quantiser fields, so the kernel dequantises), the units of a field vector in a frame picture (taken as field rows, the final 13818-2 vectors, not differences), and what the VFE does with VLD_STATE's redefined top_field_first bit (the kernel picks the current-frame field itself from R1.0 bit 27, R1.2's picture type and parity). Interpretations, not verified on hardware. |
+| MPEG-2 dual prime | Media 3.1 says the VFE turns dual prime into bidirectional field prediction; both vector pairs refer to the forward reference frame, so the driver binds the forward reference at the backward entries (6..8) for P pictures. Which derived vector lands in which slot is not documented (the VLD model's choice is listed under "VLD model"). Interpretation. |
+| MPEG-2 on the 965GM with field DCT | VLD_STATE's selectors 8..15 are reserved on the 965GM (erratum, `build_vld_state` refuses them); no source says how that part selects a field-DCT kernel. The decode session refuses interlaced sequences there (`accepts()`), so the software decoder decodes them on the CPU; progressive sequences (no field DCT, no field pictures) go to the GPU. |
+| MPEG-2 session: what stays on the CPU | The session's `accepts()` declines MPEG-1 sequences (the VLD has no MPEG-1 mode in Media 3.1), chroma formats other than 4:2:0 (the kernels write 4:2:0), pictures wider than 128 macroblocks (MEDIA_OBJECT's 7-bit horizontal position) and, on the 965GM, interlaced sequences; on the 965G the instance offers no MPEG-2 decoder at all (quirk 49, IS mode needs R9). The software decoder decodes declined sequences itself, so the output is the same; the session counts them (`sequences_refused`). |
+| MPEG-2 session: field-picture slice positions | Media 3.1 does not say whether MEDIA_OBJECT's vertical position of a slice in a field picture is in frame or field macroblock rows. The session gives the field row (as 13818-2's slice_vertical_position counts them); the binding table holds whole frames and the kernels step two lines. Interpretation, not verified. |
+| MPEG-2 session: a failed picture | A batch that hangs or fails is recovered by the core (10.6); the picture is left grey (128) and counted (`pictures_failed`, the session statistics' `errors`), later pictures predict from it. The software decoder's own error concealment does not run for it. A session whose device has shut down counts its pictures as failed (`NoEngine`) the same way. |
+| VLD model | `tests/FakeIntelGen4Vld.hpp` was written by the unit's author from Media 3.1 and 13818-2: the payload layout above, dual prime as bidirectional field prediction (in frame pictures each field's forward vector reads its own parity and the backward one the derived vector; in field pictures forward is the derived vector of the other parity, backward the coded one), skipped B macroblocks with PMV[0], and a truncated slice ending at the macroblock it cannot finish are its assumptions. It does not model the VFE's error reporting or its timing. |
+| MPEG-2 IDCT accuracy | Single precision, even/odd butterflies, floor(x + 0.5). Compared with the double-precision definition on the tested blocks (exact except within 1e-3 of a half); the IEEE 1180 statistics over its 10000-block sets were not run. |
+| MPEG-2 media reads | Every reference read starts at x & ~3 with width 20 (luma) or 12 (chroma), the Gen4 data port's alignment rule, also on G4X/Ironlake where the PRM allows byte alignment; reads leave by the sampler cache. A root thread ends with SFID 7 descriptor 0 (dereference the URB entry, ExecutionUnitIsa.md 11.10.2). The media thread model is written by the unit's author from ExecutionUnitIsa.Media.md. |
+| AVC-IT, AVC-MC, VC1-IT and IS-mode kernels | Media 2.9 states that the per-macroblock inline/indirect layouts and thread payloads of AVC-IT, AVC-MC and VC1-IT (Ironlake PRM Vol. 2 Part 2, 1.7.3.1 to 1.7.3.6 and 1.8.1.4 to 1.8.1.7) are not transcribed, and 3.3 gives IS mode's inline data but not the payload the VFE builds from it. No kernel can be written against an undocumented register layout; R9 asks for the document. Without it, H.264 decode (and MPEG-2 on the 965G, which has IS mode only) is not offered. |
+| Remaining checklist items | H1: not written (remaining work with causes under "Remaining work"); E4's aperture mapping waits for R6; H.264 decode waits for R9. |
 
 ## Remaining work
 
 | Item | Why it is not done |
 |---|---|
 | E4 aperture CPU access | Needs a write-combining BAR mapping (R6). |
-| G12 media kernels | The VLD/IS (MPEG-2) and AVC-IT/MC kernels of the Media companion: not written yet (wave 2 pass 1 did the 3D kernels). |
-| G13 upper interface | `IntelGen4GraphicsDevice` (DriverArchitecture.md 4.3) putting the kernels, the unit states and the submission together: not written yet; the kernels it needs exist now. |
+| 3D device: instancing | Needs the instance step and an instance-ID element in the draw builder's vertex elements (`kFeatureInstancing`). |
+| 3D device: wiring | The instance does not hand `IntelGen4GraphicsDevice` out; the render node that asks for it is the integrator's. |
 | H1 display | DisplayLegacy's `IntelDisplayLegacyDisplayDevice` owns IIR/IMR/IER (965/G4X) and DEIMR/DEIER (Ironlake) and hands GT bits to an `IGtInterrupts`, while this unit's `IntelGen4Interrupts` owns the same registers (user bits masked until a waiter, DEIMR bit 25 for DRPS): two writers of one register. One side needs a mode that leaves the shared registers to the other (R7). Its scanout also expects an uncached or write-combining CPU view; the unit's DMA memory is cacheable and the display device does not clean caches before present (R6/R7). |
-| I1c decode | Needs the media kernels of G12 (G12d). |
-| M1 i915 uAPI | The GEM, bind, VM and submission backends of MemoryAndSubmission's i915 layers (`IIntelMemI915GemBackend`, `IIntelMemI915BindBackend`, `IIntelMemI915VmBackend`, `IIntelMemI915Submission`) for this device: not written yet. |
+| I1c H.264 decode | MPEG-2 is done; H.264 (G4X/Ironlake) and MPEG-2 on the 965G need the AVC-IT/MC and IS-mode kernels, whose payloads are not in the document (R9). |
+| M1 reach from user mode | Written and tested; the DRM node, sync files, CPU mappings of objects, userptr and PRIME are the integration's (R8). |
+| Kernel-side unmap timeout (review) | `IntelGen4Core::unmap` keeps the GGTT entries and returns Timeout when quirk 23's idle wait runs out, but `IntelGen4Mpeg2Decoder::release` and `IntelGen4GraphicsDevice`'s release free the DMA pages anyway, so the entries would point at freed memory. Latent only: quirk 23 needs `vtd_active`, which is false until R5. Fix: keep the pages (or point the entries at scratch as `unbind_user` does) when unmap fails. |
 
 ## Integration requests
 
@@ -465,6 +612,27 @@ registry, and `GpuPool::bind_unit_driver` takes its `probe()` (it offers no `dis
 - Why: H1 binds the display through DisplayLegacy; today both drivers would write the same interrupt registers.
 - Without it: no display through this unit; the firmware framebuffer stays as it is.
 
+### R8: the DRM side of the i915 interface
+- File: the DRM layer of the kernel (the ioctl dispatch of /dev/dri/card*), src/Hardware/Driver/DriverRegistry.hpp (`DriverServices`)
+- Change: (a) create an `IntelGen4I915Device` for a bound instance after `IntelGen4Instance::start` (core `instance->core()`) and destroy
+  it before stop or suspend; open an `IntelGen4I915File` per DRM file and route DRM_IOCTL_I915_* to it (GETPARAM/QUERY to the device,
+  GEM_* to `objects()`, CONTEXT_* and GET_RESET_STATS to `contexts()`, SYNCOBJ_* to `syncobjs()`, EXECBUFFER2(_WR) to `execbuffer()`);
+  (b) an `IIntelMemSyncFiles` on the kernel's file table; (c) an `IIntelGen4UserMapper` that maps a list of bus pages into the calling
+  process (cached or write-combining) for GEM_MMAP/MMAP_OFFSET; (d) call `IntelGen4I915Device::service()` about every millisecond from
+  a kernel thread while requests are outstanding (completions are polled, R3/R4); (e) pin user pages with MMU notifiers for userptr and
+  dma-buf import/export for PRIME, then `has_mmu_notifier`/`init_object` can take them.
+- Why: section 17's ioctls are reached through a DRM file; the unit has no file table, no user address spaces and no threads.
+- Without it: no user-mode driver can use the device; the kernel side is tested on the board model only. GEM_MMAP is ENODEV, userptr
+  ENODEV (no MMU notifiers), PRIME import ENODEV.
+
+### R9: the AVC-IT/AVC-MC and IS-mode thread payloads in the Media companion
+- File: docs/Hardware/Intel/Gen4Gen5.Media.md (sections 2.9 and 3.3)
+- Change: transcribe the per-macroblock inline and indirect data of AVC-IT, AVC-MC and VC1-IT mode and the thread payloads the VFE
+  builds from them (Ironlake PRM Vol. 2 Part 2, 1.7.3.1 to 1.7.3.6 and 1.8.1.4 to 1.8.1.7), and the IS-mode thread payload (where the
+  inline dwords and the inverse-scanned coefficients land in the GRF).
+- Why: the media kernels read those registers; the document says they are not transcribed (2.9).
+- Without it: no AVC-IT/MC kernels (no H.264 decode on G4X/Ironlake) and no IS-mode kernel (no MPEG-2 decode on the 965G).
+
 The unit is not listed in `src/Hardware/Driver/Units.list` yet, so no kernel image contains it.
 
 ## How to check
@@ -482,17 +650,22 @@ memory running out at every allocation, three threads), `IntelGen4RegistrationTe
 `IntelGen4VertexFetchTest`, `IntelGen4UnitStateTest`, `IntelGen4SurfaceStateTest` (3D state dwords per generation and every refusal),
 `IntelGen4PowerTest` (DRPS and the energy monitor, threads), `IntelGen4QuirksTest` (section 16 against all devices),
 `IntelGen4MediaTest` (the media companion's commands per generation, quirks 48 and 49, every refusal, BSD errors on the register model),
-`IntelGen4FfKernelTest` (setup kernels for every class, interpolation mode, slot count and attribute map, and decomposition kernels for
+`IntelGen4Mpeg2KernelTest` (the 24 MPEG-2 macroblock kernels on three EU generations against a 13818-2 reference decoder),
+`IntelGen4Mpeg2DecoderTest` (the decode session and the video device on the board model with the VLD model: 14 streams on G45, Ironlake
+and the 965GM compared with the CPU decoder, MPEG-1 and refused sequences, a hung batch, shutdown under a live session, truncated and
+bit-flipped streams),
+`IntelGen4I915Test` (the i915 interface on the board model, threads), `IntelGen4FfKernelTest` (setup kernels for every class, interpolation mode, slot count and attribute map, and decomposition kernels for
 every kind, run on the EU model of `tests/FakeIntelGen4Eu.hpp` and compared with float references; memory running out at every
 allocation), `IntelGen4ClipKernelTest` (triangles, lines and points against the fixed and up to eight user planes, Direct3D depth, flat
 slots, untrusted outcodes, compared with a reference clipper), `IntelGen4ShaderTest` (TGSI through the back end, the VS_STATE/WM_STATE
-fields, the link).
+fields, the link), `IntelGen4DrawTest` (draws on the pipeline model on three generations, every refusal, the heap and the batch full,
+memory running out at every allocation).
 The threaded ones were also run under `-fsanitize=thread` (see "Open gaps", TSan).
 
-Last check (wave 2 second round, pass 1):
+Last check (wave 2 third round, pass 6):
 
 ```
-compile x86_64: ok (25 sources, 0 warnings)
+compile x86_64: ok (33 sources, 0 warnings)
 test IntelGen4DeviceTest: passed
 test IntelGen4SetupTest: passed
 test IntelGen4EngineTest: passed
@@ -504,6 +677,7 @@ test IntelGen4SubmissionTest: passed
 test IntelGen4SurfaceTest: passed
 test IntelGen4MemoryTest: passed
 test IntelGen4CoreTest: passed
+test IntelGen4I915Test: passed
 test IntelGen4RegistrationTest: passed
 test IntelGen4PipelineTest: passed
 test IntelGen4VertexFetchTest: passed
@@ -514,7 +688,11 @@ test IntelGen4QuirksTest: passed
 test IntelGen4MediaTest: passed
 test IntelGen4FfKernelTest: passed
 test IntelGen4ClipKernelTest: passed
+test IntelGen4Mpeg2KernelTest: passed
 test IntelGen4ShaderTest: passed
+test IntelGen4DrawTest: passed
+test IntelGen4GraphicsDeviceTest: passed
+test IntelGen4Mpeg2DecoderTest: passed
 driver-unit-check: IntelGen4 passed
 ```
 

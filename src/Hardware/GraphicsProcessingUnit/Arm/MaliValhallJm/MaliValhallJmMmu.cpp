@@ -68,8 +68,10 @@ uint64_t aarch64_memattr(uint64_t mair, bool coherent) {
 
 uint64_t lock_region(uint64_t start, uint64_t end) {
   const uint32_t span = fls64(start ^ (end - 1));
-  const uint32_t width = (span > 15 ? span : 15) - 1;
-  return (start & ~((uint64_t{1} << width) - 1)) | width;
+  const uint32_t size_log2 = span > 15 ? span : 15;   // the region is 2^size_log2 bytes, 32 KiB at least
+  const uint32_t width = size_log2 - 1;                 // the field holds log2(bytes) - 1
+  // The base is aligned to the whole region (9.3): with a span below the minimum, bit 14 of the start may be set.
+  return (start & ~((uint64_t{1} << size_log2) - 1)) | width;
 }
 
 const char* map_error_name(MapError error) {

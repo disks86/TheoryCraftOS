@@ -92,6 +92,11 @@ class AmdNavi4xMmio {
   [[nodiscard]] bool poll(reg::Reg r, uint32_t mask, uint32_t expected, uint64_t timeout_us = kDeviceTimeoutUs, uint32_t* last = nullptr);
   void delay_us(uint64_t us) { time_.delay_us(us); }
 
+  // SMN (system management network) through the NBIO pair BIF_BX0_PCIE_INDEX / _DATA: the byte address to the index, read back to post
+  // it, then the data register; the pair under one lock shared by every user (the PSP device, the UMC counters of 15.8).
+  uint32_t smn_read32(uint32_t address);
+  void smn_write32(uint32_t address, uint32_t value);
+
   // The register BAR's length in dwords.
   uint64_t words() const { return registers_.length() / 4; }
 
@@ -104,6 +109,7 @@ class AmdNavi4xMmio {
   SegmentBases bases_;
   uint32_t rsmu_index_ = kNoWord, rsmu_data_ = kNoWord;
   kernel::Mutex rsmu_lock_;
+  kernel::Mutex smn_lock_;
 };
 
 // 6.1: the GRBM_GFX_CNTL selector and its lock. One per device.

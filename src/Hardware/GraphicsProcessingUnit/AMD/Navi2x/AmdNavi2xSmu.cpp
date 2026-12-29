@@ -200,6 +200,14 @@ SmuStatus AmdNavi2xSmu::setup_driver_table(uint64_t runtime_bytes) {
   return SmuStatus::Ok;
 }
 
+void AmdNavi2xSmu::release_driver_table() {
+  device_.release(driver_table_);
+  started_ = false;
+  kernel::ScopedMutex guard(metrics_lock_);
+  metrics_copy_.clear();
+  metrics_cache_.invalidate();
+}
+
 SmuStatus AmdNavi2xSmu::run_start(const SmuStartInputs& inputs, bool resume, bool dpm_running, amd_fw::SwsmuStartReport* report) {
   if (!versions_read_ || !driver_table_.valid()) [[unlikely]] return SmuStatus::InvalidArgument;
   amd_fw::SwsmuStartConfig config = inputs.config;

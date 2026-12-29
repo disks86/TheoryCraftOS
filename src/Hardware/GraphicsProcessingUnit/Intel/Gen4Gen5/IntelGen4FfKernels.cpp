@@ -43,6 +43,7 @@ const char* kernel_status_name(KernelStatus status) {
     case KernelStatus::BadArgument: return "bad argument";
     case KernelStatus::Assembly: return "assembler refused the kernel";
     case KernelStatus::OutOfMemory: return "out of memory";
+    case KernelStatus::Unsupported: return "not on this chip";
   }
   return "?";
 }

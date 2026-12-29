@@ -18,6 +18,7 @@
 
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xNbif.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xDoorbell.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSriov.hpp"
 
 namespace hardware::amd_navi4x {
 namespace {
@@ -199,6 +200,10 @@ bool set_doorbell_aperture(AmdNavi4xMmio& mmio, bool enable) {
 }
 
 uint32_t vram_mib(AmdNavi4xMmio& mmio) { return mmio.read(reg::kRccDev0Epf0RccConfigMemsize); }
+
+uint32_t virtualization_caps(AmdNavi4xMmio& mmio, bool hypervisor_present) {
+  return amd_core::detect_virtualization(mmio.read(kRccIovFuncIdentifier), hypervisor_present);
+}
 
 bool sos_alive(AmdNavi4xMmio& mmio) { return mmio.read(reg::kMpaspSmnC2pmsg81) != 0; }
 

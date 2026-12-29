@@ -11,7 +11,7 @@ It is built for the x86-64 image only (`arch: x86_64`: Sandy Bridge is an integr
 **It has never run on hardware**, and no QEMU machine has a Sandy Bridge GPU: everything is checked against register and command
 models written from the document.
 
-State: implementation pass 6 of 6. Pass 1 wrote this checklist, the generated tables (A1), identification and probe sizes (A2 to A4),
+State: round 3, implementation pass 6. Pass 1 wrote this checklist, the generated tables (A1), identification and probe sizes (A2 to A4),
 the GT set-up sequences of section 7.3 (B1, B3 to B8) and the command encoders of the submission path (D1 to D6). Pass 2 added the
 tiling and surface layout of 9.5 to 9.8 (C2, C4, C5), the engine start and stop of 7.4 and 10.7 (D7, D8), the power-controller
 commands of 5.7 (B2), and checked IntelMem's RC6 programming and ring-frequency table against 15.1 and 15.3 (F1, F3). Pass 3 added the
@@ -32,9 +32,21 @@ their tracking, stream output, surface and sampler state, queries, and rectangle
 review after pass 6 added the media pipeline of the render engine (I1: the Video companion's section 4). Round 2, pass 1 added the
 MFX video commands and the MPEG-2, AVC and VC-1 decode batches of the Video companion's section 3 (I2: `IntelGen6Mfx`,
 `IntelGen6Decode`) and the display through DisplayLegacy (J1: `IntelGen6Display`, created by the instance, on the shared interrupt).
-The `IGraphicsDevice` backend that drives the 3D encoders (G10), AVC encode (I3) and the `IVideoCodecDevice` over the decoders (I4) are
-not done yet (see the open gaps). `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge` passes:
-29 sources compiled with the kernel flags, 0 warnings, 26 tests passed under ASan and UBSan (TSan: see the open gaps).
+Round 2, pass 2 added the video engine path and the decode sessions (I4a): `IntelGen6VideoEngine` (GPU buffers bound through
+`IntelGen6Gt`, unprivileged batches on the video ring through `IntelGen6Requests`, hang recovery, detach at stop), the H.264 and MPEG-2
+sessions over the I2 batch builders with the CPU parsers (`IntelGen6VideoDecode`), Y-tiled NV12 readback with the swizzle, and the
+`IVideoCodecDevice` (`IntelGen6VideoCodec`) that `IntelGen6Instance::video_codec()` returns while running. Round 3, pass 2 added the
+VC-1 session over the CPU decoder's offload and VC-1 in the codec device (I4b: `IntelGen6Vc1Decode`). Round 3, pass 3 added the PAK half of AVC
+encoding (I3a: the encode commands, CPU-built intra records, the PAK batches, the status registers, rate control and the bitstream
+headers). Round 3, pass 4 added the AVC encode session (I3b: `IntelGen6EncodeSession`, H.264 in the codec device's encoders), checked
+end to end against a PAK model that writes a real CAVLC bitstream (`tests/FakeIntelGen6Pak.hpp`), whose output the CPU decoder
+decodes. Round 3, pass 5 added the `graphics::IGraphicsDevice` backend over the 3D encoders (G10a: `IntelGen6GraphicsDevice`, its
+render-engine path `IntelGen6RenderEngine` and the shader link `IntelGen6Shaders` over the ExecutionUnitIsa back end), checked by the
+batches it writes. Round 3, pass 6 had the instance hand the device out (`graphics_device()`, the render engine attached at start and
+detached at stop) and tested the render-engine path against the GT and streamer models, the streamer now walking the device's batches
+by the 11.9 rules and copying the pixels of present's XY_SRC_COPY_BLT (G10b). Still to do: a pixel check of the device's draws (G10c).
+`scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge` passes: 39 sources compiled with the kernel
+flags, 0 warnings, 30 tests passed under ASan and UBSan (TSan: see the open gaps).
 
 ## Checklist
 
@@ -210,7 +222,43 @@ Derived from section 18 of the document and from every other section, in bring-u
 - [x] G9 Clears and blits through the 3D pipeline (11.11) (`IntelGen6Blit3d`): `emit_rect_draw` (vertex data in the state buffer, every
       state item in order, VS/GS/clip off, all or nothing), the W-tile/Y-tile and 4x sample transforms (checked as bijections over whole
       tiles) and the stencil view size. The pixel shader kernels of clears and blits are the ExecutionUnitIsa unit's (passed as offsets).
-- [ ] G10 `graphics::IGraphicsDevice` backend with the EuIsa shader back end (not done, see the open gaps).
+- [x] G10a `graphics::IGraphicsDevice` backend with the EuIsa shader back end (`IntelGen6GraphicsDevice`, `IntelGen6Shaders`,
+      `IntelGen6RenderEngine`): TGSI vertex and fragment modules compiled by the ExecutionUnitIsa back end (SIMD4x2 vertex, SIMD8
+      pixel kernels) and linked (`link_gen6_kernels`: URB read length and entry size, the SF inputs matched by semantic, constants
+      before the URB data, scratch sizes); each pipeline's own copy of its kernels in GPU memory (instruction base 0, so a kernel
+      pointer is its address); linear B8G8R8A8/R8G8B8A8 colour images with mip levels, Y-tiled D32 depth images with their HiZ buffer
+      and tracking; vertex and index buffers; replay of the recorded commands into render batches with every 11.4 item per draw in
+      order (staged, so a draw that does not fit is built again in a fresh batch, the state buffer rolled back), colour clears as
+      rectangle draws with a clear kernel, depth clears and resolves as HiZ operations, the render-target flush and texture invalidate
+      at the end of a pass, blend, depth test, cull, scissor, viewport, textures with samplers, point/line/triangle lists, indexed
+      draws with a base vertex; present by XY_SRC_COPY_BLT on the blitter ring (refused on pre-production parts, section 16). The device
+      reaches the GPU through `IIntelGen6RenderEngine`; its implementation `IntelGen6RenderEngine` (memory bound through `IntelGen6Gt`
+      at the same GGTT and PPGTT address for the PIPE_CONTROL erratum, LLC cached; unprivileged batches in its own render context
+      through `IntelGen6Requests`; recovery of a timed-out batch) is written and compiles, its test is G10b. Checked by
+      IntelGen6GraphicsDeviceTest against an engine model that keeps every batch: the set-up, STATE_BASE_ADDRESS, the 11.4 order, the
+      kernel, buffer, surface, binding-table and constant addresses, the clear values, overflow into several batches with no draw lost
+      or repeated, present's copy, and every refusal and engine failure.
+- [x] G10b The 3D device handed out and its engine path tested: `IntelGen6Instance` attaches an `IntelGen6RenderEngine` (made once, like
+      the video engine) to every GT it starts and creates a new `IntelGen6GraphicsDevice` over it, initialized; `graphics_device()`
+      returns it while running (null otherwise, and null with the reason in `graphics_status()` when the attach or the initialize
+      failed: the GT, the video engine and the display run without it) and points its present() at the display's scan-out buffer, the
+      visible part of the current mode (linear XRGB8888, section 12), or at nothing without a display. stop() destroys the device first
+      (its buffers unbound while the engine is attached), then detaches the engine (calls under way waited for, its render context
+      destroyed), before the video engine, the display, the request path and the GT. IntelGen6InstanceTest (test_render,
+      test_render_preproduction, test_render_refused) runs the engine over the real GT and request path on the streamer model: buffers
+      rounded to pages and bound in the GGTT at the address the PPGTT aliases; unprivileged batches on the render ring in the device's
+      own context (a switch into an image that is neither the default nor the kernel context) and on the blitter ring; every refusal
+      (the video engine, empty, odd and oversized lengths, an empty buffer, 0 and 4 GiB allocations, a second attach); a render hang
+      recovered by a reset with the next batch back in the device's context; the pre-production blitter refused (section 16); a device
+      whose limits are refused leaves the reason and the rest running; stop and a second start (a new generation, old buffers refused,
+      a new working device). The device's own batches (a colour clear and a draw) run on the model, which walks them to
+      MI_BATCH_BUFFER_END and checks every PIPE_CONTROL by 11.9; present runs XY_SRC_COPY_BLT on the blitter ring and the model copies
+      the pixels, compared one by one with what was written into the image.
+- [ ] G10c Pixel check of the 3D device's draws: the device's render batches are checked command by command (IntelGen6GraphicsDeviceTest)
+      and walked by the streamer model (IntelGen6InstanceTest), not by the pixels they would draw. A model of the 3D pipeline that runs
+      the back end's kernels (the ExecutionUnitIsa unit's `tests/FakeIntelEuShaderMachine.hpp`: vertex fetch, the SIMD4x2 vertex
+      kernel, the setup and rasterizer of 3DSTATE_SF/WM, the SIMD8 pixel kernel, render-target writes) would settle that, and the
+      front-face convention with it.
 
 ### H. Blitter (13.3, Blitter companion)
 
@@ -246,8 +294,97 @@ Derived from section 18 of the document and from every other section, in bring-u
   BSD objects. The three batch builders put the commands in the 3.1 order with the row stores each codec needs (post-deblocking for
   AVC/VC-1 when the loop filter is on, pre-deblocking for MPEG-2), all or nothing. Exact dwords, every refusal and every short writer
   in IntelGen6DecodeTest.
-- [ ] I3 AVC encode: VME on the render engine, PAK on the video ring (Video 5).
-- [ ] I4 `IVideoCodecDevice` over the decoders.
+- [x] I3a AVC encode, the PAK half (Video 5.2 to 5.6) (`IntelGen6Encode`, `IntelGen6EncodeSyntax`,
+      `IntelGen6VideoStatusTables.hpp` generated from the 5.5 table): the buffer sizes and the coded-buffer layout (4 KiB header holding
+      the status block, the bitstream from 4 KiB, the bound rounded down); MFX_AVC_IMG_STATE for encoding with every field of the 5.2
+      table, the flat MFX_AVC_QM_STATE (58 dwords) and MFC_AVC_FQM_STATE (113 dwords of 0x10001000), MFX_AVC_DIRECTMODE_STATE with the
+      order counts index / 2, MFX_AVC_SLICE_STATE for encoding (the decode fields, the next-slice position, every rate-control field of
+      dwords 6, 8 and 9, the PAK-BSE offset), MFC_AVC_INSERT_OBJECT (bytes in bitstream order, valid bits of the last dword, emulation
+      skip count, last header, end of slice; up to 4095 data dwords) and the two slice tails, MFC_AVC_PAK_OBJECT for intra and inter
+      records; the first-level PAK batch in the 5.2 order with the chained second-level slice batch (5.4), which ends with
+      MI_FLUSH_DW, the eleven status registers by MI_STORE_REGISTER_MEM (GGTT, 9.2 erratum), a zero dword and MI_BATCH_BUFFER_END;
+      the status block decoded; the 5.6 re-encode decision (CQP once; CBR and VBR on a leaky-bucket HRD: a picture larger than the
+      buffer holds raises the QP, a CBR picture too small to keep the rate lowers it, by the hardware's suggested change or 6 steps per
+      doubling, giving up at the QP limits or after the attempts); the bitstream headers the driver inserts (SPS: Constrained Baseline
+      for CAVLC or Main for CABAC, the level from table A-1, POC type 2, cropping, VUI timing; PPS; the I-slice header of an IDR or
+      reference I picture with the CABAC alignment ones; emulation prevention for out-of-band use). Motion search: the VME message is
+      not public (section 6), so the macroblock records are built on the CPU (`avc_intra_decide`: Intra16x16, the mode of least SAD
+      over the source picture among those the neighbours allow, with the availability bits of the VME kernel; chroma DC as the PAK
+      object forces it). The record layout and the PAK object's use of it are reference-driver facts (see the open gaps). Tested in
+      IntelGen6EncodeTest: exact dwords of every command and batch, every refusal and short writer, the predictions against 8.3.3
+      written out separately, pictures whose best mode is known, the status block with truncation and every single-bit flip, the rate
+      control's cases, and the headers parsed back by the repository's H.264 stream parser (profile, level, size, cropping, POC
+      type, entropy mode, slice position, QP, deblocking offsets, frame numbers, where slice_data() starts).
+- [x] I3b AVC encode session (Video 1, 5.2 to 5.6) (`IntelGen6EncodeSession`: `IntelGen6AvcEncoder`, an `IVideoEncoder`;
+      `IntelGen6VideoCodec::create_encoder` / `create_avc_encoder`, H.264 in `encode_codecs`). Per picture: conversion to I420, the
+      source written padded (last column and row repeated) into a Y-tiled NV12 surface with the 9.6 swizzle; the intra records of I3a
+      into the VME output buffer; the slice batch (slices of whole rows; SPS and PPS before the first slice of an IDR picture; the slice
+      header; the PAK objects; the tail; the status reads into the coded buffer's header); the PAK batch on the video ring through
+      `IIntelGen6VideoEngine`; the status block read back; the 5.6 loop (CQP once, CBR/VBR re-encoded at the rate control's QP, the
+      hardware's QP suggestion as the step); the coded bytes, which start with a start code, as one Annex B access unit. Buffers: the
+      source and reconstructed surfaces, the row stores, macroblock status and stream-out (16 bytes per macroblock), the current
+      picture's direct-mode buffer (64-byte aligned halves), the VME output, a coded buffer of 400 bytes per macroblock (A.3.1's
+      MaxMbBits) plus the header and 64 KiB, the two batches. Stream: IDR every `keyframe_interval` pictures, I pictures (nal_ref_idc 3,
+      frame_num counting modulo 16) between, idr_pic_id counting; a refused picture makes the next one IDR. `last_failure()` names the
+      step that failed. Every picture is intra: P pictures need vectors in the inter record's motion-vector half, which is not
+      described (open gaps). IntelGen6EncodeSessionTest against `tests/FakeIntelGen6Pak.hpp` (a PAK model: the 5.2 order and every
+      address checked, the insert objects with emulation prevention, each PAK object coded as Intra16x16 CAVLC with the record's mode
+      and the object's QP from the source surface and the model's own reconstruction, the tails, the status registers): decoded by the
+      CPU H.264 decoder, the pictures equal the model's reconstruction exactly (filter off, QP 4 to 51, 3 slices, IDR and I pictures)
+      and are close to the source (PSNR); cropping of 50 x 34; frame numbers and IDR ids over 21 pictures; re-encodes against the
+      model's real sizes and with a QP suggestion; the commands of a CABAC stream (headers only: the model has no CABAC coder); BGRA
+      input; every failure (each allocation, heap failures, a hang, a failed request, empty, oversized and start-code-less output, a
+      batch never run, wrong frames, an unusable or stale engine, bad options and configurations); two sessions on two threads; no
+      leaks.
+- [x] I4a The video engine path and the H.264 and MPEG-2 sessions (`IntelGen6VideoEngine`, `IntelGen6VideoDecode`,
+      `IntelGen6VideoCodec`). The engine: buffers in the low 4 GiB bound contiguous and cached (LLC) in the GGTT and the aliasing
+      PPGTT, unprivileged batches on the video ring, a batch that does not finish recovered through `recover()` of the video engine
+      and reported as Timeout, `detach()` at stop that waits for the calls under way, and a generation that changes with every start
+      so that a session from before a stop refuses work. The buffers of a stream (Video 3.2 row stores and bit plane, a surface and
+      direct-mode buffer per slot, slice data with each piece at its own page and 64 zero bytes behind, a growing batch), Y-tiled
+      read and write with the CPU-side swizzle of 9.6, NV12 to I420 readback for frames and fields, mid-grey for a picture that could
+      not be decoded. H.264: `H264StreamParser` and `h264::Dpb` (the CPU decoder's own parsing, order counts, marking, reference lists
+      and output order), the 3.3 frame stores from the DPB slots, direct-mode buffers and order counts, scaling lists, weights, each
+      slice's NAL unit at a page start with the first macroblock's bit offset, frame-num gaps filled with grey frames, field pairs in
+      one surface, avcC configuration, I420 or any output format through `convert_frame`. MPEG-2: the CPU decoder's syntax with the
+      engine as its `mpeg2::IOffload` (sequences that are not MPEG-1 and are 4:2:0 up to 2048 x 2048 go to the engine; their buffers
+      are allocated at the sequence header so that a sequence without memory stays on the CPU decoder), references by the rule of
+      the open gap below, matrices in zig-zag order. The device: H.264 and MPEG-2 (and, since I4b, VC-1) decode up to 2048 x 2048, no encoder, created by
+      the instance after the request path starts and taken away at stop. Tested in IntelGen6VideoTest against an MFX engine model
+      (`tests/FakeIntelGen6Mfx.hpp`, every address checked against the live buffers): 18 H.264 streams (CAVLC, CABAC, B frames,
+      scaling matrices, long-term references, fields, MMCO, MBAFF, PAFF, monochrome, PCM, frame-num gaps, pyramids, POC types 1 and
+      2) compared slice by slice with the CPU decoder (slice types, current and reference order counts, long-term flags), the slice
+      bytes the engine reads equal to the stream's NAL units, the pictures handed out the ones painted for them in the CPU decoder's
+      output order; 8 MPEG-2 streams (frames and fields) with the CPU decoder's output order and the anchor references; allocation
+      failures at every allocation, hung and refused batches, the engine going away, a new generation, truncated and bit-flipped
+      streams. IntelGen6InstanceTest runs the device of a started instance on the real request path and the streamer model (which
+      now walks MFX commands with their 12-bit length): batches, a hang and its recovery, an H.264 and an MPEG-2 stream, stop and
+      start.
+- [x] I4b The VC-1 session (`IntelGen6Vc1Decode`, `IntelGen6Vc1Decoder`) and VC-1 in the codec device. The CPU decoder's syntax with
+      the engine as its `vc1::IOffload` (as for MPEG-2): sequences that are progressive, Simple, Main or Advanced profile, without
+      MULTIRES or X8 intra and up to 2048 x 2048 go to the engine, their buffers allocated at the sequence header (a sequence without
+      memory stays on the CPU decoder; interlaced, range-reduced and the other sequences are decoded by the CPU decoder whole). Per
+      picture (Video 3.6, `vc1_engine_picture`): the picture type (a skipped picture as a P picture whose bit plane marks every
+      macroblock skipped), CONDOVER as its syntax code, PQUANT, the uniform quantizer and half step, the alternate PQUANT configuration
+      and edge mask from DQUANT/DQUANTFRM/DQPROFILE/the edges/DQBILEVEL (the 8.1.1.7 edge numbering), implicit quantizer, overlap, loop
+      filter, sync marker, REFDIST, the unified MV mode and the interpolation (from MVMODE2 under intensity compensation), fast UV MC,
+      extended MV range, the raw flags and the presence of exactly the planes the picture codes, the VLC tables, the transform type
+      (8x8 at macroblock level without VSTRANSFORM), BFRACTION, the backward reference's direct-mode flag, rounding, intensity
+      compensation of the forward reference, range-reduction frame. The bit planes into the 4-bit-per-macroblock buffer
+      (`vc1_bitplane_values`, `vc1_pack_bitplane`); the forward reference in the even frame stores and the backward one in the odd
+      ones; a P (or skipped) picture writes its slot's direct-mode buffer, a B picture reads its backward reference's when that was a
+      P picture; the frame unit and the slice units after their start codes into the slice-data buffer with the first macroblock's
+      bit offset converted to the stored bytes (`vc1_escaped_bit_offset`, the CPU decoder's own escape rule), rows checked in order
+      (`vc1_unit_payloads`, `vc1_unit_slices`); the picture read back into the CPU decoder's frame, grey on failure. The codec device
+      announces and creates VC-1 sessions (with the Simple/Main sequence header as configuration). Tested in IntelGen6VideoTest: 31
+      real streams (19 on the engine: Simple, Main and Advanced profile, intra, P, B, skipped pictures, mixed MV, odd sizes, the loop
+      filter, non-uniform and explicit quantizers; 12 on the CPU decoder: interlaced frame and field pictures, range reduction), the
+      engine path compared with the CPU decoder picture by picture (engine picture type, references, the bit-plane buffer against the
+      CPU decoder's planes, direct-mode buffers written and read, the slice bytes the engine reads and their first macroblock), the
+      output order and the pictures painted for them; single pictures for every mapping above; a frame unit and two slices with
+      emulation-prevention bytes through the batch builder; hung and refused batches, the engine going away, memory running out at
+      every allocation, truncated and bit-flipped streams. IntelGen6InstanceTest decodes an Advanced profile stream through a started
+      instance's device on the request path and the streamer model.
 
 ### J. Display (12)
 
@@ -306,7 +443,11 @@ Derived from section 18 of the document and from every other section, in bring-u
 | 11.6, 11.8 vertex input, draws, stream output | `IntelGen6Vertex.hpp/.cpp` | IntelGen6VertexTest | complete |
 | 11.7 depth, stencil, HiZ | `IntelGen6Depth.hpp/.cpp` | IntelGen6DepthTest | complete |
 | 11.7 HiZ operations, 11.11 rectangle draws and transforms | `IntelGen6Blit3d.hpp/.cpp` | IntelGen6Blit3dTest | complete (no pixel shader kernels: ExecutionUnitIsa) |
+| 11 (the 3D device), 11.4 per draw, 11.7 HiZ use, 11.9 flushes, 13.3 present | `IntelGen6GraphicsDevice.hpp/.cpp`, `IntelGen6Shaders.hpp/.cpp`, `IntelGen6RenderEngine.hpp/.cpp`, `IntelGen6Instance.hpp/.cpp` | IntelGen6GraphicsDeviceTest, IntelGen6InstanceTest | the device and the link checked by their batches, the engine path and the hand-out over the GT and streamer models, present by its pixels; no pixel check of draws yet (G10c) |
 | Video companion 3 (MFX commands, scratch sizes, frame stores, MPEG-2/AVC/VC-1 decode batches) | `IntelGen6Mfx.hpp/.cpp`, `IntelGen6Decode.hpp/.cpp` | IntelGen6DecodeTest | complete: exact dwords, every rule, every short writer |
+| Video companion 3.6 VC-1 session, VC-1 in the codec device | `IntelGen6Vc1Decode.hpp/.cpp` | IntelGen6VideoTest, IntelGen6InstanceTest | complete against the MFX engine model and the CPU decoder (progressive pictures; see the open gaps) |
+| Video companion 5 (AVC encode: PAK commands, records, batches, status, rate control, headers) | `generate_tables.py`, `IntelGen6VideoStatusTables.hpp`, `IntelGen6Encode.hpp/.cpp`, `IntelGen6EncodeSyntax.hpp/.cpp` | IntelGen6EncodeTest | the PAK half complete: exact dwords, every rule, every short writer |
+| Video companion 1, 5 (the AVC encode session, `IVideoEncoder`) | `IntelGen6EncodeSession.hpp/.cpp`, `IntelGen6VideoCodec.hpp/.cpp` | IntelGen6EncodeSessionTest (with `tests/FakeIntelGen6Pak.hpp`), IntelGen6VideoTest | intra pictures (IDR and I), CAVLC checked end to end against the CPU decoder; CABAC by its commands; no P/B pictures (open gaps) |
 | 12, 14.4 step 3 display | `IntelGen6Display.hpp/.cpp` (over DisplayLegacy's display device) | IntelGen6DisplayTest, IntelGen6InstanceTest | complete against DisplayLegacy's machine model |
 | Video companion 4, 13.2 media pipeline | `IntelGen6Media.hpp/.cpp` | IntelGen6MediaTest | complete: exact dwords, every rule, every short writer (no kernels: ExecutionUnitIsa) |
 | 1, 4, 7.1, 7.2 step 2, 14 (line), 15.6 (timer), 15.7; contract 3.14 | `IntelGen6Pci.hpp/.cpp`, `IntelGen6Instance.hpp/.cpp`, `IntelGen6Registration.cpp` | IntelGen6InstanceTest | complete against `tests/FakeIntelGen6Pci.hpp` and the GT models |
@@ -354,8 +495,8 @@ Structural decisions:
   the section garbage collection each of them would have to compile DisplayLegacy's 58 sources and their dependencies too. Those
   tests also build with `-fno-sanitize=vptr`: UBSan's vptr check data names the display device's typeinfo, and ASan registers that
   data as a global, which keeps it (and the undefined reference) through the garbage collection; ASan and the other UBSan checks
-  stay on. The instance and display tests use `@needs` (DisplayLegacy included) with DisplayLegacy's test dependencies and the full
-  sanitizer set.
+  stay on. The instance and display tests use `@needs` (DisplayLegacy and ExecutionUnitIsa included) with DisplayLegacy's test
+  dependencies, the TGSI parser and SoftFloat that ExecutionUnitIsa's back end needs, and the full sanitizer set.
 - The heartbeat of 15.6 runs in a thread of the instance (`RequestsConfig::heartbeat_us`, sliced into 10 ms delays so that stop() is
   prompt); with `heartbeat_us = 0` no thread is started and the owner calls `heartbeat()`. Without a thread (early boot) hangs are found
   only by waits that time out.
@@ -370,6 +511,13 @@ Structural decisions:
   address and pitch and D32_FLOAT.
 - The CPU's maximum frequency (15.3) comes from CPUID leaf 0x16 where the processor has it (Sandy Bridge does not), else from the
   frequency in the brand string ("@ 3.40GHz"), which is the base frequency, as Linux falls back to the TSC rate.
+- The 3D device keeps one command buffer and one state buffer (64 KiB each by default, `GdLimits`) and reuses them for each batch:
+  `submit()` waits for each batch it runs, so a buffer is never written while the engine reads it. Every draw, clear and pass end is
+  built in a staging writer first and copied into the batch only whole; when either buffer is full the batch runs and the unit is built
+  again in a fresh one (the URB and every state item are emitted again there). The state is emitted in full for every draw: the
+  dirty tracking of G1 is kept for the URB only. Everything a submit does after a failure is dropped; batches already run stay done.
+- Images are linear (colour) so that the CPU reads and writes them without the swizzle and the blitter copies them as they are; depth
+  images are Y-tiled as 9.7 requires and never read by the CPU (depth textures are not offered).
 - The render engine never runs a client batch in the default image: the default image holds the golden state and is only copied. The
   kernel context (a copy) is where the engine is left for suspend, destroy and idle.
 
@@ -380,8 +528,9 @@ sequences are checked against `tests/FakeIntelGen6Gt.hpp`, a register model writ
 forcewake acknowledge, the GT FIFO), the engines against `tests/FakeIntelGen6Engines.hpp` (ring registers as 5.1 describes them), the
 rings, contexts and semaphores against `tests/FakeIntelGen6Streamer.hpp` (a command streamer executing MI_NOOP, MI_USER_INTERRUPT,
 MI_FLUSH_DW, MI_LOAD_REGISTER_IMM, MI_STORE_REGISTER_MEM, MI_SEMAPHORE_MBOX, MI_SET_CONTEXT with a saved model state,
-MI_BATCH_BUFFER_START and PIPE_CONTROL as 10.1 to 10.6 and 11.9 describe them, and reporting every rule a ring breaks), the
-mailbox commands against `tests/FakeIntelGen6Pcode.hpp` (5.7), the interrupt banks against `tests/FakeIntelGen6Irq.hpp` (14), the layouts against values worked out by hand from 9.8, and the command encoders against the exact dwords that sections 10.3 to 10.5 and 11.9 spell out. The PCI side is checked against `tests/FakeIntelGen6Pci.hpp` (BARs that size, an MSI capability). The x86-64 kernel does not reach the unit yet: it is not in `Units.list` (request R2).
+MI_BATCH_BUFFER_START and PIPE_CONTROL as 10.1 to 10.6 and 11.9 describe them, walking 3D batches by their lengths with the 11.9
+PIPE_CONTROL rules, copying the pixels of a linear XY_SRC_COPY_BLT on the blitter ring, and reporting every rule a ring breaks), the
+mailbox commands against `tests/FakeIntelGen6Pcode.hpp` (5.7), the interrupt banks against `tests/FakeIntelGen6Irq.hpp` (14), the layouts against values worked out by hand from 9.8, and the command encoders against the exact dwords that sections 10.3 to 10.5 and 11.9 spell out. The PCI side is checked against `tests/FakeIntelGen6Pci.hpp` (BARs that size, an MSI capability). The decode sessions are checked against `tests/FakeIntelGen6Mfx.hpp`, a model of the MFX engine that walks the batches and paints the pictures; no picture has been decoded by a real engine. The x86-64 kernel does not reach the unit yet: it is not in `Units.list` (request R2).
 
 ## Open gaps
 
@@ -416,10 +565,12 @@ mailbox commands against `tests/FakeIntelGen6Pcode.hpp` (5.7), the interrupt ban
 | Write-back scan-out view | Where `IRegisterMapper::combine_writes()` refuses (or no mapper is given), the CPU view of the scan-out stays write-back, and the display (which reads it uncached, without snooping) sees CPU writes only once they leave the caches. `write_combining()` reports it. |
 | OpRegion ASLE | `DisplayDeviceConfig::asle` stays false: the unit does not map the OpRegion, so the firmware's backlight requests (GSE) are not unmasked. |
 | Scan-out buffer after stop | `stop()` leaves the planes lit (DisplayLegacy's shutdown keeps the picture for the next boot's firmware console); the buffer stays bound until the display object is destroyed, which the instance does right after the GT stops. |
-| G10 `IGraphicsDevice` backend | Not done in the six passes: the pass budget went to the encoders G1 to G9, which the backend needs first. It also needs the EuIsa shader back end (the ExecutionUnitIsa unit's compiler from the device's shader IR to Gen6 kernels, its pixel shader kernels for clears and blits) and a binding of `graphics::IGraphicsDevice` resources to GGTT/PPGTT memory through `IntelGen6Gt`. Until then the unit offers no 3D device; the encoders are tested on their own. |
-| I3, I4 video | Not done yet: AVC encode (VME on the render engine, PAK on the video ring, the status registers of 5.5 and the rate control of 5.6) and the `IVideoCodecDevice` over the decode batches of I2 (bitstream parsing into the I2 job structures, GPU buffers bound through `IntelGen6Gt`, submission on the video ring through `IntelGen6Requests`, NV12 readback from the Y-tiled surface). The VME message is not described by any public source (section 19). |
 | MFX command lengths | The generated command table (from Mesa's genxml) gives lengths that disagree with the production driver for four MFX commands: MFX_AVC_SLICE_STATE 11 dwords (table 10), MFX_AVC_WEIGHTOFFSET_STATE 98 (table 50), MFX_MPEG2_PIC_STATE 4 (table 3), MFX_VC1_PRED_PIPE_STATE 7 (table 4); and its MFX_SURFACE_STATE header has pipeline 0 (0x60020004) where the command is 0x70010004. The unit uses the production values; IntelGen6DecodeTest checks the headers against the table where the two agree. |
 | Decode facts from the reference driver | The Video companion leaves these open; they were resolved from intel-vaapi-driver (gen6_mfd.c, i965_decoder_utils.c) and need a hardware run: MFD_AVC_BSD_OBJECT dword 1 is the slice data size minus the slice data offset; MBAFF slice positions shift y left by one and keep the macroblock number unshifted; the VC-1 bitplane packs the even macroblock in the low nibble; the VC-1 overlap smoothing conditions; the MFX_AVC_IMG_STATE layout (checked against the document, which agrees). |
+| VC-1 facts from the reference driver | The Video companion leaves these open; they were resolved from intel-vaapi-driver (gen6_mfd.c) and need a hardware run: Advanced profile I pictures are programmed as BI pictures; the forward reference goes in the even frame-store slots and the backward one in the odd ones (unused slots 0); dword 2 bits 11:10 are the alternate PQUANT configuration (0 none, 1 edges, 2 per macroblock, 3 bi-level), not DQPROFILE itself, and DQUANT = 2 means all four edges; the bit-plane nibble holds the VA-API bit assignment (I/BI: bit 1 ACPRED, bit 2 OVERFLAGS; P: bit 1 SKIPMB, bit 2 MVTYPEMB; B: bit 0 DIRECTMB, bit 1 SKIPMB). |
+| VC-1 skipped pictures | The CPU decoder does not report where a skipped picture's header ends, so the engine is given its frame unit with the first macroblock at the end of the data (no macroblock layer is read for a picture whose every macroblock is skipped by the bit plane, 3.6). A hardware run settles that the engine reads nothing there. |
+| VC-1 sequences on the CPU | Interlaced sequences (the engine's interlaced programming is not described, section 19), MULTIRES (the engine has no resampling state), X8 intra and the Complex profile stay on the CPU decoder, as do range-reduced and (when the CPU decoder sees them at the sequence) range-mapped sequences by the CPU decoder's own rule; range mapping that starts at a later entry point is applied by the CPU decoder to the engine's pictures at output. |
+| VC-1 slices with real data | No progressive test stream has slice units or an emulation-prevention byte before a first macroblock; slices and the escaped offsets are tested with made-up units only (IntelGen6VideoTest `test_vc1_slices`). |
 | Phantom slice height | The document gives the phantom slice after the last slice at the picture height in macroblocks (the field's height for a field picture); the reference driver uses the frame height and `first_mb << mbaff` for the first phantom's next position. The unit follows the document (`avc_mb_position`). |
 | Media URB budget per tier | Video 4.2 gives 1024 registers (32 KiB) and mentions the PRM's 2048 for a 64 KiB URB on GT2; the unit checks against the tier's URB size of section 1 (1024 on GT1, 2048 on GT2). |
 | Media flush and indirect data | The 4.1 flush is MI_FLUSH (the document allows it or a PIPE_CONTROL; MI_FLUSH is also what a full VFE change needs). MEDIA_OBJECT's indirect data offset and length are not checked for alignment or against the indirect object bound: the document gives no rule. |
@@ -435,6 +586,24 @@ mailbox commands against `tests/FakeIntelGen6Pcode.hpp` (5.7), the interrupt ban
 | Pipelined state without the PPGTT | The companion gives its layout only for the 11-page image; `pipelined()` and `status_page()` return Unsupported for a one-page image. |
 | 64-bit statistics in the image | The order of the two dwords of a 64-bit counter (IA_VERTICES_COUNT and the others) is not given; the reader takes the low dword first, as the registers are laid out. |
 | Init dwords of a new image | The ContextImage companion marks dwords that software must initialise but gives no values; new images are copies of the saved default image, whose dwords the hardware wrote, so the values are never needed. |
+| MPEG-2 reference slots | The Video companion does not say which reference goes in which of the four MFX_PIPE_BUF_ADDR_STATE reference slots for MPEG-2. The unit uses the order of the repository's Skylake session (forward then backward; the current frame for the second field of a P field pair; a field picture's bottom pair when frame_pred_frame_dct is off); a hardware run settles it. |
+| AVC scaling list order | MFX_AVC_QM_STATE is given the lists in raster order (as the H.264 parser's `effective_scaling` gives them, and as VA-API passes them to this engine); the document does not state the order. |
+| Monochrome H.264 | The engine is told chroma_format_idc 0; the chroma planes handed out are mid-grey, written by the CPU, as the standard's output of a monochrome picture is. |
+| MPEG-1 | MPEG-1 sequences stay on the CPU decoder: the Video companion describes MPEG-2 decode only. |
+| AVC encode: macroblock records | The VME message is not public (section 6), so the records are built on the CPU. Their layout is taken from intel-vaapi-driver (the intra kernel writes back VME dwords 0, 4, 5, 6; `gen6_mfc.c` copies them into the PAK object) and the VME output description of the Intel C-for-Media compiler headers (Gen7.5): dword 0 bits 5:4 intra mode, bit 13 intra; dword 1 bits 3:0 the Intra16x16 mode; dword 3 bits 6:2 availability (A/E 0x60, B 0x10, C 0x08, D 0x04, as the kernel sets them), bits 1:0 chroma mode, which the PAK object clears (chroma DC). Only Intra16x16 records are made. A hardware run settles that the Gen6 PAK reads them so. |
+| AVC encode: insert-object valid bits | 5.3 gives bits 13:8 as the number of valid bits in the last data dword; the unit writes 32 for a full last dword, where the reference driver writes `length & 0x1f` (0). A hardware run settles which the PAK expects. |
+| AVC encode: suggested QP change | MFC_IMAGE_STATUS_CONTROL bits 23:16 give "the QP change the hardware suggests"; its sign convention is not stated, so the rate control uses its magnitude and takes the direction from the HRD model. |
+| AVC encode: minimum frame size unit | MFX_AVC_IMG_STATE dword 4 bits 31:16 take the driver's 400 without a stated unit; the unit passes the value through. |
+| AVC encode: HRD model | 5.6 names the driver's HRD model without its rules; the unit uses the C.1 leaky bucket (buffer filling at the bitrate, each picture removed at its interval, a half-full start) and steers the next picture's QP by one step when the buffer is below a quarter or (CBR) above three quarters. |
+| AVC encode: P and B pictures | The VME output's inter record is 160 bytes per macroblock, 128 of them motion vectors (5.1), but their layout is not described anywhere public (section 6: the VME message format is not in any published PRM volume). The PAK cannot be given CPU-made vectors, so the session codes every picture intra (IDR and I pictures); a stream at a given quality is larger than one with P pictures would be. |
+| AVC encode: slice output offset | MFX_AVC_SLICE_STATE dword 7 is "the byte offset of this slice's output in the PAK-BSE buffer"; the reference driver (gen6_mfc.c) names the same offset for every slice of a picture, so the PAK appends the slices. The session writes 0 for every slice and takes the frame byte count (MFC_BITSTREAM_BYTECOUNT_FRAME) as the size of the whole access unit, headers included. A hardware run settles both. |
+| AVC encode: stream-out buffer | Stream-out is on (5.2) but its size is not given; the reference driver points it at the macroblock status buffer (16 bytes per macroblock). The session gives it a buffer of its own of that size. |
+| AVC encode: the tail object | 5.3 gives the tail's dwords but not what the PAK does with them; the model (and the session's reading of the coded bytes) assume the PAK writes rbsp_slice_trailing_bits at the end of the slice data and then the tail's zero bytes, which Annex B allows between NAL units. A hardware run settles it. |
+| AVC encode: PAK model limits | The PAK model of the tests codes CAVLC only (CABAC streams are checked by their commands and headers) and does not run the in-loop filter (its reconstruction is compared with decoded pictures with the filter off; with the filter on, decoded pictures are compared with the source). |
+| 3D device: VS URB entry size | The vertex stage's URB entry is sized from the larger of the fetched elements and the VUE slots the kernel writes (`entry_units`), since 11.5 sizes the entry from the VUE alone while the VS reads its inputs from the same entry. A hardware run settles whether the smaller size would do. |
+| 3D device: front face | SF's front winding is set from the API's front face as seen on the render target with row 0 at the top (Direct3D viewport mode, 11.4); the 11.4 text does not say which winding the counter-clockwise bit means after the viewport's y flip. Checked by the encoded bit only; a pixel check or hardware run settles it (G10b). |
+| 3D device: what is not offered | Multisampled, layered, cube, 3D and stencil images; depth textures; more than one colour target; stencil test; geometry, tessellation and compute stages and storage buffers; instancing (the EU back end reads no per-instance data); vertex formats that need a fetch fix-up (3-component 8- and 16-bit integers, the packed formats other than 10-10-10-2 and BGRA); queries, copies and resolves. Each is refused at creation or at submit (`GdFailure::Unsupported`) rather than drawn wrongly; the device's `DeviceInfo` offers none of their feature bits. |
+| 3D device: present on early parts | Present uses the blitter ring; on revisions below 8 (section 16) the blitter is not used and `present()` fails with Unsupported. A 3D-pipeline copy (G9's rectangle draw with a copy kernel) would cover those parts; not written. |
 | Innocent context at a hang | 15.5 resets the context that was current at the hang to the default image, even when the guilty request was on another engine; the unit does so (the context loses its state, its remaining requests still run). |
 
 ## Integration requests
@@ -454,6 +623,13 @@ mailbox commands against `tests/FakeIntelGen6Pcode.hpp` (5.7), the interrupt ban
 - Why: `register_intel_gen6` is in the manifest, but the generated `register_all_units()` only calls units listed there.
 - Without it: the unit builds and passes its host tests but no Sandy Bridge machine binds it (the firmware framebuffer stays in use).
 
+### R3: the 3D device reaches the render node
+- File: src/Graphics/RenderNodeAccel.cpp (`RenderNode::build_accelerated`)
+- Change: the branch of DriverArchitecture.md 4.3 that takes `GpuNode::unit->graphics_device()` when the node's unit offers one (this
+  unit's `IntelGen6Instance::graphics_device()`, valid from start() to stop()).
+- Why: the instance hands the device out (G10b), but nothing above the driver host asks for it.
+- Without it: the 3D device is reached only by the host tests; Sandy Bridge renders with the software device.
+
 ## How to check
 
 ```
@@ -465,6 +641,8 @@ python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/generate_ta
 Tests: IntelGen6TablesTest, IntelGen6DeviceTest, IntelGen6SetupTest (real threads), IntelGen6CommandsTest, IntelGen6LayoutTest,
 IntelGen6EngineTest (real threads), IntelGen6PowerTest (real threads), IntelGen6InterruptsTest, IntelGen6ResetTest, IntelGen6RpsTest,
 IntelGen6GtTest, IntelGen6ContextTest, IntelGen6RequestsTest (with the command-streamer model and real threads), IntelGen6BlitterTest,
-IntelGen6OaTest, IntelGen6I915Test, IntelGen6InstanceTest (real threads: the deferred work and the heartbeat), IntelGen6RenderTest,
+IntelGen6OaTest, IntelGen6I915Test, IntelGen6InstanceTest (real threads: the deferred work and the heartbeat; the video and render
+engines and the 3D device on the streamer model), IntelGen6RenderTest,
 IntelGen6DrawTest, IntelGen6SurfaceTest, IntelGen6VertexTest, IntelGen6DepthTest, IntelGen6Blit3dTest, IntelGen6MediaTest,
-IntelGen6DecodeTest, IntelGen6DisplayTest (DisplayLegacy's machine model). TSan: see the open gaps.
+IntelGen6GraphicsDeviceTest (the batches of the 3D device, an engine model), IntelGen6DecodeTest, IntelGen6EncodeTest, IntelGen6EncodeSessionTest (the PAK model, against the CPU H.264 decoder; real threads), IntelGen6VideoTest (the MFX engine model, against the CPU decoders: H.264, MPEG-2, VC-1), IntelGen6DisplayTest (DisplayLegacy's
+machine model). TSan: see the open gaps.

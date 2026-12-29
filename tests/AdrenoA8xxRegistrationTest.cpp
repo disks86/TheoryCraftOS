@@ -26,6 +26,7 @@
 #include <vector>
 #include "FakeAdrenoA8xxDeviceBoard.hpp"
 #include "FakePlatformBus.hpp"
+#include "Graphics/Graphics3D/IGraphicsDevice.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/AdrenoA8xxRegistration.hpp"
@@ -181,7 +182,7 @@ void test_start_stop() {
   CHECK(device->state() == DeviceState::Running);
   CHECK(rig.soc.binds == 1);
   CHECK(rig.soc.seen.gmu_offset == FakeAdrenoA8xxDeviceBoard::kGmuOffset);
-  CHECK(std::string(instance->status()).find("running: A830 chip 0x44050001, interrupts") == 0);
+  CHECK(std::string(instance->status()).find("running, 3D device: A830 chip 0x44050001, interrupts") == 0);
   CHECK(instance->start());   // twice: nothing happens
   // The upper interfaces while it runs: the probe (no memory of its own, no sensor) and the Ir3 compiler for the A830.
   IGpuProbe* probe = instance->probe();
@@ -191,6 +192,14 @@ void test_start_stop() {
   if (instance->shader_backend()) {
     CHECK(strcmp(instance->shader_backend()->name(), "ir3 a8xx") == 0);
     CHECK(instance->shader_backend()->supports(gpu::ShaderBackendStage::Vertex));
+  }
+  // The 3D device (host builds): offered while the device runs, on its own address space.
+  CHECK(instance->graphics_device() != nullptr);
+  if (graphics::IGraphicsDevice* gd = instance->graphics_device()) {
+    CHECK(strcmp(gd->info().name, "Qualcomm Adreno 8xx") == 0);
+    graphics::IBuffer* buffer = gd->create_buffer(4096, graphics::kBufferVertex);
+    CHECK(buffer != nullptr);
+    gd->destroy_buffer(buffer);
   }
   if (started) {
     const cs::SubmitCmd cmd{0x10000000, 16, cs::CmdType::Buffer};
@@ -213,7 +222,7 @@ void test_start_stop() {
   CHECK(std::string(instance->status()).find("running: resumed") == 0);
   instance->stop();
   CHECK(strcmp(instance->status(), "stopped") == 0);
-  CHECK(instance->shader_backend() == nullptr && !instance->probe()->start());
+  CHECK(instance->shader_backend() == nullptr && instance->graphics_device() == nullptr && !instance->probe()->start());
   CHECK(rig.soc.unbinds == 1);
   CHECK(rig.nothing_left());
   CHECK(device->state() == DeviceState::Off);

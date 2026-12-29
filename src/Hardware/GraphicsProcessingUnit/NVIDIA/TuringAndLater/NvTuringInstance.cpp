@@ -69,7 +69,15 @@ void NvTuringInstance::stop() {
 bool NvTuringInstance::suspend() {
   if (!running_) return true;
   suspended_chipset_ = identity_.decoded42.chipset;
-  tear_down();
+  // 15.2. When GSP-RM cannot be suspended it is unloaded instead (or reset, when it could not be brought down): resume() then boots it
+  // cold.
+  bool keep = false;
+  if (gsp_ && gsp_->running()) {
+    const NvTuringGspResult suspended = gsp_->suspend();
+    keep = suspended.ok() && gsp_->suspended();
+    if (!keep && gsp_->running()) (void)gsp_->stop();
+  }
+  tear_down(keep);
   status_ = "suspended";
   return true;
 }
@@ -162,13 +170,102 @@ bool NvTuringInstance::bring_up() {
   (void)irq_.value().start(services.interrupts, target, "nv-turing", &message_line_);
 
   compose_name();
-  running_ = true;
   status_ = "identified";
+  // 8. 7.4: GSP-RM.
+  if (!start_gsp()) [[unlikely]] return false;
+  running_ = true;
   return true;
 }
 
-void NvTuringInstance::tear_down() {
+void NvTuringInstance::set_gsp_status(const char* reason) {
+  uint32_t used = 0;
+  append(status_buffer_, sizeof(status_buffer_), &used, "identified; GSP-RM: ");
+  append(status_buffer_, sizeof(status_buffer_), &used, reason);
+  status_ = status_buffer_;
+}
+
+bool NvTuringInstance::reset_and_discard_gsp() {
+  if (!gsp_) return false;
+  const bool reset = gsp_->needs_reset();
+  if (reset) {
+    // GSP may still reach the memory it was given until the GPU is reset (GspRm R3). If the reset itself fails there is nothing better
+    // left: the instance is going away and cannot keep the memory.
+    (void)nv_turing_pci_function_reset(config_, *context_.services.time);
+    ++function_resets_;
+  }
+  gsp_->discard();
+  gsp_.reset();
+  return reset;
+}
+
+bool NvTuringInstance::start_gsp() {
+  const driver::DriverServices& services = context_.services;
+  // A suspended GSP-RM from suspend(): 15.3 on the same BAR0 view, or a cold boot when that fails.
+  if (gsp_ && gsp_->suspended()) {
+    if (gsp_->bar0() == bar0_) {
+      const NvTuringGspResult resumed = gsp_->resume(irq_.value());
+      if (resumed.ok()) {
+        status_ = "running GSP-RM";
+        return true;
+      }
+      if (gsp_->running()) (void)gsp_->stop();
+    }
+    if (reset_and_discard_gsp()) {
+      const NvTuringBringUpStatus boot = nv_turing_wait_firmware_boot(*identity_.chip, *bar0_, *services.time);
+      if (boot != NvTuringBringUpStatus::Ok) [[unlikely]] return refuse(boot_status_text(boot, identity_.chip->fsp_boot));
+    }
+  }
+  (void)reset_and_discard_gsp();
+  if (services.firmware == nullptr || services.allocator == nullptr) return true;   // no firmware source: the probe only ("identified")
+
+  NvTuringGspSetup setup;
+  setup.chip = identity_.chip;
+  setup.chipset = identity_.decoded42.chipset;
+  setup.bar0 = bar0_;
+  setup.time = services.time;
+  setup.allocator = services.allocator;
+  setup.firmware = services.firmware;
+  setup.pci_config = &config_;
+  if (!nv_turing_gsp_system_info(bars_, context_.pci_device, config_, command_, &setup.system)) [[unlikely]] {
+    set_gsp_status("the PCI location cannot be encoded (GspRm.md 7.6)");
+    return true;
+  }
+  gsp_ = UniquePointer<NvTuringGsp>::make(*services.allocator, setup);
+  if (!gsp_) [[unlikely]] {
+    set_gsp_status("out of memory");
+    return true;
+  }
+  const NvTuringGspResult started = gsp_->start(irq_.value());
+  if (started.ok()) {
+    status_ = "running GSP-RM";
+    return true;
+  }
+  if (started.status == NvTuringGspStatus::Boot && gsp_->device() == nullptr) {
+    // The device is gone with its status text: name the failure from the result.
+    set_gsp_status(nv_gsp::nv_gsp_device_status_name(started.device.status));
+  } else if (started.status == NvTuringGspStatus::Boot) {
+    set_gsp_status(gsp_->device()->status_text());
+  } else {
+    set_gsp_status(nv_turing_gsp_status_name(started.status));
+  }
+  if (reset_and_discard_gsp()) {
+    // After the reset the GPU boots its own firmware again (7.1) before anything else touches it.
+    const NvTuringBringUpStatus boot = nv_turing_wait_firmware_boot(*identity_.chip, *bar0_, *services.time);
+    if (boot != NvTuringBringUpStatus::Ok) [[unlikely]] return refuse(boot_status_text(boot, identity_.chip->fsp_boot));
+  }
+  return true;
+}
+
+void NvTuringInstance::tear_down(bool keep_suspended_gsp) {
   running_ = false;
+  // GSP-RM first: it needs BAR0 and takes its vector off the interrupt path.
+  if (gsp_) {
+    // A suspended device is kept as it is (suspend() already took its vector off); anything else is unloaded and given back.
+    if (!(keep_suspended_gsp && gsp_->suspended())) {
+      if (gsp_->running()) (void)gsp_->stop();
+      (void)reset_and_discard_gsp();
+    }
+  }
   irq_.reset();    // (its destructor disables the vectors, disarms the tree, clears the message and detaches the line)
   msi_.reset();
   if (command_saved_) nv_turing_pci_restore(config_, command_);

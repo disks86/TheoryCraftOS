@@ -61,7 +61,7 @@ NvKeplerStatus nvk_status_from_map(mf::NvMemFifoMapResult result) {
 
 NvKeplerInstmem::NvKeplerInstmem(allocators::IAllocator& allocator, const NvKeplerChip& chip, driver::IRegisterSpace& bar0,
                                  driver::ITimeSource& time, INvKeplerVramWindows& windows)
-    : chip_(chip), bar0_(bar0), time_(time), windows_(windows), bar1_(allocator, *this), bar2_(allocator, *this) {}
+    : allocator_(allocator), chip_(chip), bar0_(bar0), time_(time), windows_(windows), bar1_(allocator, *this), bar2_(allocator, *this) {}
 
 NvKeplerStatus NvKeplerInstmem::start(const NvKeplerInstmemConfig& c) {
   if (started_) [[unlikely]] return S::BadArgument;
@@ -179,7 +179,157 @@ void NvKeplerInstmem::undo() {
   heap_ = RangeAllocator<kRecords>();
   bar1_va_ = RangeAllocator<256>();
   allocations_ = 0;
+  drop_saved();
   started_ = false;
+}
+
+// ---- Suspend and resume (15.8 step 3) ----
+
+template <class F>
+void NvKeplerInstmem::walk_heap(F&& piece) const {
+  uint64_t at = kBootBytes;
+  for (uint32_t i = 0; i < discarded_count_; ++i) {
+    const Discarded& d = discarded_[i];
+    if (d.offset > at) piece(at, d.offset - at, true);
+    piece(d.offset, d.bytes, false);
+    at = d.offset + d.bytes;
+  }
+  if (config_.heap_bytes > at) piece(at, config_.heap_bytes - at, true);
+}
+
+void NvKeplerInstmem::drop_saved() {
+  saved_boot_.reset();
+  saved_heap_.reset();
+  discarded_count_ = 0;
+  suspended_ = false;
+}
+
+NvKeplerStatus NvKeplerInstmem::rebind_after_failed_suspend() {
+  // BAR2 first (BAR1's tables are reached through it), then BAR1; the views are taken again.
+  const S two = bind(2, bar2_block_, bar2_, config_.bar2_bytes, config_.halve_bar2);
+  if (two != S::Ok) [[unlikely]] return two;
+  bar2_view_ = windows_.bar2();
+  if (bar2_view_.size() < config_.heap_bytes) [[unlikely]] return S::Unsupported;
+  ready_ = true;
+  if (!bar1_bound_) return bind(1, bar1_block_, bar1_, config_.bar1_bytes, false);
+  return S::Ok;
+}
+
+NvKeplerStatus NvKeplerInstmem::suspend(ArrayView<const NvKeplerObject> discard) {
+  if (!ready_ || suspended_) [[unlikely]] return S::BadState;
+  if (discard.size() > kMaxDiscarded) [[unlikely]] return S::BadArgument;
+  // The discard list as heap offsets, sorted (insertion sort of at most kMaxDiscarded entries), checked for overlaps.
+  Discarded sorted[kMaxDiscarded];
+  uint32_t count = 0;
+  uint64_t discarded_bytes = 0;
+  for (const NvKeplerObject& object : discard) {
+    if (!object.valid() || object.address < config_.heap_address + kBootBytes) [[unlikely]] return S::BadArgument;
+    const uint64_t offset = object.address - config_.heap_address;
+    if (offset >= config_.heap_bytes || object.bytes > config_.heap_bytes - offset) [[unlikely]] return S::BadArgument;
+    uint32_t pos = count;
+    while (pos > 0 && sorted[pos - 1].offset > offset) {
+      sorted[pos] = sorted[pos - 1];
+      --pos;
+    }
+    sorted[pos] = Discarded{offset, object.bytes};
+    ++count;
+    discarded_bytes += object.bytes;
+  }
+  for (uint32_t i = 1; i < count; ++i) {
+    if (sorted[i - 1].offset + sorted[i - 1].bytes > sorted[i].offset) [[unlikely]] return S::BadArgument;
+  }
+  // System memory for both copies before anything is changed.
+  UniquePointer<ByteBuffer> boot = UniquePointer<ByteBuffer>::make(allocator_, allocator_);
+  UniquePointer<ByteBuffer> heap = UniquePointer<ByteBuffer>::make(allocator_, allocator_);
+  const uint64_t kept = config_.heap_bytes - kBootBytes - discarded_bytes;
+  if (!boot || !heap || !boot->reserve_more(kBootBytes) || !heap->reserve_more(kept)) [[unlikely]] return S::OutOfMemory;
+  for (uint32_t i = 0; i < count; ++i) discarded_[i] = sorted[i];
+  discarded_count_ = count;
+  // Every CPU write through the BARs has reached VRAM before it is read back.
+  S status = flush();
+  if (status != S::Ok) [[unlikely]] {
+    discarded_count_ = 0;
+    return status;
+  }
+  // The objects made after BAR2 existed, through BAR2.
+  bool copied = true;
+  walk_heap([&](uint64_t offset, uint64_t bytes, bool keep) {
+    ByteView piece;
+    if (keep) copied = copied && bar2_view_.try_subview(offset, bytes, &piece) && heap->append(ConstByteView(piece));
+  });
+  if (!copied) [[unlikely]] {
+    discarded_count_ = 0;
+    return S::BadState;
+  }
+  // BAR2 off, then the bootstrap area through PRAMIN.
+  status = nvk_bar_unbind(bar0_, time_, chip_, 2);
+  bar2_bound_ = false;
+  ready_ = false;
+  bar2_view_ = ByteView();
+  if (status != S::Ok) [[unlikely]] {
+    discarded_count_ = 0;
+    (void)rebind_after_failed_suspend();
+    return status;
+  }
+  bar0_.write32(kNvKeplerPraminBase, static_cast<uint32_t>(config_.heap_address >> 16));
+  pramin_ = windows_.pramin();
+  if (pramin_.size() < kBootBytes || !boot->append(ConstByteView(pramin_.first(kBootBytes)))) [[unlikely]] {
+    discarded_count_ = 0;
+    (void)rebind_after_failed_suspend();
+    return S::Unsupported;
+  }
+  // BAR1 off.
+  status = nvk_bar_unbind(bar0_, time_, chip_, 1);
+  bar1_bound_ = false;
+  if (status != S::Ok) [[unlikely]] {
+    discarded_count_ = 0;
+    (void)rebind_after_failed_suspend();
+    return status;
+  }
+  saved_boot_ = static_cast<UniquePointer<ByteBuffer>&&>(boot);
+  saved_heap_ = static_cast<UniquePointer<ByteBuffer>&&>(heap);
+  suspended_ = true;
+  return S::Ok;
+}
+
+NvKeplerStatus NvKeplerInstmem::resume() {
+  if (!suspended_ || !saved_boot_ || !saved_heap_) [[unlikely]] return S::BadState;
+  // The bootstrap area first, through PRAMIN: it holds BAR2's instance block and page tables.
+  bar0_.write32(kNvKeplerPraminBase, static_cast<uint32_t>(config_.heap_address >> 16));
+  pramin_ = windows_.pramin();
+  if (pramin_.size() < kBootBytes || saved_boot_->size() != kBootBytes) [[unlikely]] return S::Unsupported;
+  if (!pramin_.first(kBootBytes).copy_from(saved_boot_->view())) [[unlikely]] return S::BadState;
+  S status = bind(2, bar2_block_, bar2_, config_.bar2_bytes, config_.halve_bar2);
+  if (status != S::Ok) [[unlikely]] return status;
+  bar2_view_ = windows_.bar2();
+  if (bar2_view_.size() < config_.heap_bytes) [[unlikely]] return S::Unsupported;
+  ready_ = true;
+  // The rest through BAR2; the objects whose contents were lost are zeroed.
+  ConstByteView saved = saved_heap_->view();
+  uint64_t from = 0;
+  bool restored = true;
+  walk_heap([&](uint64_t offset, uint64_t bytes, bool keep) {
+    ByteView piece;
+    ConstByteView source;
+    if (!restored || !bar2_view_.try_subview(offset, bytes, &piece)) [[unlikely]] {
+      restored = false;
+      return;
+    }
+    if (!keep) {
+      piece.fill(0);
+      return;
+    }
+    restored = saved.try_subview(from, bytes, &source) && piece.copy_from(source);
+    from += bytes;
+  });
+  if (!restored || from != saved.size()) [[unlikely]] return S::BadState;
+  status = flush();
+  if (status != S::Ok) [[unlikely]] return status;
+  // BAR1 last: its instance block and page tables came back with the heap.
+  status = bind(1, bar1_block_, bar1_, config_.bar1_bytes, false);
+  if (status != S::Ok) [[unlikely]] return status;
+  drop_saved();
+  return S::Ok;
 }
 
 void NvKeplerInstmem::stop() {
@@ -197,7 +347,10 @@ Optional<ByteView> NvKeplerInstmem::view_of(uint64_t address, uint64_t bytes) co
 }
 
 Optional<NvKeplerObject> NvKeplerInstmem::allocate(uint64_t bytes, uint64_t align) {
-  if (!started_ || bytes == 0 || !power_of_two(align) || align < 16 || align > 0x10000 || bytes > config_.heap_bytes) [[unlikely]] return {};
+  if (!started_ || suspended_ || bytes == 0 || !power_of_two(align) || align < 16 || align > 0x10000 || bytes > config_.heap_bytes)
+      [[unlikely]] {
+    return {};
+  }
   const uint64_t rounded = (bytes + 15) & ~uint64_t{15};
   Optional<uint64_t> address;
   if (ready_) address = heap_.allocate(rounded, align);

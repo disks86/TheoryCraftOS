@@ -72,6 +72,7 @@ IntelGen4Instance::IntelGen4Instance(const driver::DriverBindContext& context)
       device_config_(*context.services.pci, context.pci_device.address) {}
 
 bool IntelGen4Instance::fail(const char* status) {
+  video_ = UniquePointer<IntelGen4VideoCodecDevice>();
   core_ = UniquePointer<IntelGen4Core>();
   restore_command();
   if (dma_claimed_) release_device_dma(context_.pci_device.address);
@@ -144,12 +145,16 @@ bool IntelGen4Instance::start() {
   if (!core_) [[unlikely]] return fail("out of memory");
   const intel_mem::MemStatus status = core_->start();
   if (status != intel_mem::MemStatus::Ok) [[unlikely]] return fail(intel_gen4_start_failure(core_->failed_step()));
+  // The video device where the chip has VLD mode (I1c); without one (the 965G, or no memory for it) the GPU still runs.
+  video_ = UniquePointer<IntelGen4VideoCodecDevice>::make(*services.allocator, *services.allocator, *core_);
+  if (video_ && !video_->initialize()) video_ = UniquePointer<IntelGen4VideoCodecDevice>();
   status_ = "running";
   return true;
 }
 
 void IntelGen4Instance::stop() {
   if (!core_ && !command_changed_ && !dma_claimed_) return;
+  video_ = UniquePointer<IntelGen4VideoCodecDevice>();
   core_ = UniquePointer<IntelGen4Core>();   // stops the rings and interrupts, returns the GGTT ranges and frees the buffers
   restore_command();
   if (dma_claimed_) release_device_dma(context_.pci_device.address);

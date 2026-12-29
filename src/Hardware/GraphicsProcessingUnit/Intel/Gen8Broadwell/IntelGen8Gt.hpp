@@ -161,6 +161,12 @@ class IntelGen8Gt final : private intel_mem::IIntelMemGtHooks, private IGen8Cont
   // The deferred half (thread or wait loop): bank work, CSBs, PM events, engine resets for command streamer errors. With `poll`, the banks
   // are read here first (no interrupt line, or a wait that must not depend on one).
   [[nodiscard]] MemStatus service(bool poll);
+  // Who owns GEN8_MASTER_IRQ (14.4): standalone, the GT's own handle(); otherwise a display object whose handler calls
+  // interrupts().gt_interrupt(). Switched while running through IntelGen8Interrupts::hand_over_master (giving it back after the
+  // display's uninstall resets the display banks and sets the master enable); before initialize() it only sets the mode. Dead if the
+  // device stopped answering (the mode is not changed then).
+  [[nodiscard]] MemStatus set_standalone_interrupts(bool standalone);
+  bool standalone_interrupts() const { return __atomic_load_n(&options_.standalone_interrupts, __ATOMIC_ACQUIRE); }
 
   // Submission for the layers above (G7 and the tests): a request in `context`'s ring with a batch, its fence.
   [[nodiscard]] MemStatus submit(IntelGen8Context& context, const Gen8Submission& submission, Gen8Fence* fence);

@@ -30,7 +30,8 @@
 //     to it. `semaphore_stuck` keeps it reading 0 (held by a firmware that died). MTL_MCR_SELECTOR is plain storage that resets to
 //     bit 31 set. A replicated register (add_replicated) has one value per present (group, instance): a read returns the instance
 //     the selector names, 0 for one that is not present (fused off or powered down); a write with selector bit 31 set reaches
-//     every present instance, with bit 31 clear only the selected one. Every access to the selector or to a replicated register
+//     every present instance, with bit 31 clear only the selected one. A masked replicated register keeps only bits 15:0, and a write
+//     changes only the bits its upper half enables. Every access to the selector or to a replicated register
 //     while the semaphore is not held, and every release of a semaphore that is not held, counts as a protocol error.
 //  6. The GGTT (9.2, add_ggtt): `entries` 64-bit entries at BAR 0 + 8 MiB, plain storage, accessed as 8 bytes.
 //  7. Interrupts (14.1, 14.4, add_interrupts): GT_INTR_DW(n) holds the pending source bits of word n and is write-1-to-clear. A
@@ -184,7 +185,9 @@ class FakeIntelXe2Device {
   }
 
   // A replicated register at BAR offset `offset` of the GT at `gt_base`, present in the listed (group, instance) pairs.
-  void add_replicated(uint32_t gt_base, uint32_t offset, const std::vector<std::pair<uint32_t, uint32_t>>& present, uint32_t value = 0) {
+  // `masked`: a masked register (bits 31:16 of a write enable bits 15:0; only the value bits are kept).
+  void add_replicated(uint32_t gt_base, uint32_t offset, const std::vector<std::pair<uint32_t, uint32_t>>& present, uint32_t value = 0,
+                      bool masked = false) {
     {
       std::lock_guard<std::mutex> guard(mutex_);
       auto& instances = replicated_[offset];
@@ -198,17 +201,24 @@ class FakeIntelXe2Device {
       auto found = instances.find({(selector >> 8) & 0x1F, selector & 0xF});
       return found == instances.end() ? 0 : found->second;
     });
-    regs.define(offset).on_write([this, gt_base, offset](uint64_t value) {
+    regs.define(offset).on_write([this, gt_base, offset, masked](uint64_t value) {
       check_held(gt_base);
       const uint32_t selector = static_cast<uint32_t>(regs.peek(gt_base + kSelector));
       std::lock_guard<std::mutex> guard(mutex_);
       auto& instances = replicated_[offset];
+      const uint32_t v = static_cast<uint32_t>(value);
+      auto apply = [masked, v](uint32_t old) {
+        if (!masked) return v;
+        const uint32_t enable = v >> 16;
+        return (old & 0xFFFFu & ~enable) | (v & enable);
+      };
+      ++replicated_writes_[offset];
       if (selector & 0x80000000u) {
-        for (auto& entry : instances) entry.second = static_cast<uint32_t>(value);
+        for (auto& entry : instances) entry.second = apply(entry.second);
         return;
       }
       auto found = instances.find({(selector >> 8) & 0x1F, selector & 0xF});
-      if (found != instances.end()) found->second = static_cast<uint32_t>(value);
+      if (found != instances.end()) found->second = apply(found->second);
     });
   }
   // The value of one instance (false: not present).
@@ -223,6 +233,11 @@ class FakeIntelXe2Device {
   void set_instance_value(uint32_t offset, uint32_t group, uint32_t instance, uint32_t value) {
     std::lock_guard<std::mutex> guard(mutex_);
     replicated_[offset][{group, instance}] = value;
+  }
+  // How many writes reached a replicated register (multicast or single-instance).
+  uint32_t replicated_writes(uint32_t offset) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return replicated_writes_[offset];
   }
 
   // --- 7. interrupts
@@ -535,6 +550,7 @@ class FakeIntelXe2Device {
   uint32_t commands_ = 0;
   std::map<uint32_t, Steer> steer_;
   std::map<uint32_t, std::map<std::pair<uint32_t, uint32_t>, uint32_t>> replicated_;
+  std::map<uint32_t, uint32_t> replicated_writes_;
   uint32_t protocol_errors_ = 0;
 };
 

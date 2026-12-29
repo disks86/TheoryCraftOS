@@ -24,13 +24,24 @@
 // Any failing step undoes the earlier ones (interrupts off, GART table freed, VGA owner and lock restored, every engine object dropped):
 // a refused board is left as it was found, apart from the PMC enables and a POST, which only bring it to its documented power-on state.
 //
-// suspend() follows the order of section 15: the engines are stopped (PGRAPH idle, PFIFO paused, the PTIMER alarm and PMC interrupts off,
-// the handler detached). Nothing in VRAM or instance memory belongs to a client of this device yet (no channel, buffer or display is
-// offered upward: status file, items I2, K and L2), so nothing is evicted or saved; resume() re-POSTs with the flag forced (the VBIOS
-// rule after a suspend: VRAM timings and PLLs are lost) and runs the whole of start() again, which rebuilds every object the device owns.
+// Then the kernel channel (section 10; channel 0): its 64 KiB ring in system pages mapped into the GART (the push buffer may live in system
+// memory, section 3), its VRAM and GART DMA objects, its PGRAPH context, and the M2MF, blit and software objects; and the buffer manager
+// (Nv30BufferManager, sections 9, 11, 17) over the VRAM between the firmware's scanout and instance memory, whose copies run on that
+// channel.
+//
+// suspend() follows the order of section 15: (2) every VRAM buffer is evicted to its system pages with M2MF copies, (3) the kernel
+// channel is fenced and waited for, (4) the engines stop (PGRAPH idle, PMPEG's context unloaded, PFIFO paused, the PTIMER alarm and PMC
+// interrupts off, the handler detached), and the buffer manager forgets the GART. A step that does not finish leaves the device running
+// (Busy; evicted buffers stay in system pages until they are placed again). suspend() is refused (Busy) while a uAPI client holds a user
+// channel (allocate_channel_id), the only client state in instance memory, so the objects are rebuilt rather than saved (section 15: the
+// Curie rule, applied to Rankine as well). resume() re-POSTs with the flag forced (the VBIOS rule after a suspend: VRAM timings and PLLs are lost),
+// runs the whole of start() again, which rebuilds every object the device owns, and then restores the buffers (GART mappings, and the
+// buffers that were in VRAM moved back).
 //
 // Threads: start/stop/suspend/resume run in the driver host's thread, never concurrently with each other. The interrupt handler's thread
-// half runs beside them only between install and uninstall.
+// half runs beside them only between install and uninstall. The uAPI clients (Nv30Abi16Client) take lock() around every use of the
+// channels, objects and buffers, and stop/suspend/resume take it as well, so a client call never sees the engines half torn down: it
+// runs before the suspend or after the resume (Nv30Abi16Test runs clients on two threads beside suspend/resume cycles).
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
@@ -38,7 +49,11 @@
 #include "Hardware/Driver/InterruptLines.hpp"
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/DisplayEvo/NvEvoNv04Vga.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Display.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30DisplayBios.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Boot.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Buffer.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Channel.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Fifo.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Gart.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Graph.hpp"
@@ -48,6 +63,7 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Objects.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Therm.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Vbios.hpp"
+#include "Kernel/Sync.hpp"
 #include "Utility/Optional.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -73,13 +89,20 @@ struct Nv30DeviceConfig {
 
 // Which step start() stopped at (for the status text).
 enum class Nv30Step : uint8_t {
-  None, Services, Endian, Identify, Display, PrePost, Vbios, Post, Memory, Instmem, Objects, Gart, Fifo, Graph, Mpeg, OutOfMemory,
+  None, Services, Endian, Identify, Display, PrePost, Vbios, Post, Memory, Instmem, Objects, Gart, Fifo, Graph, Mpeg, Channel, Buffers,
+  OutOfMemory,
 };
+
+// The channel the kernel keeps for itself (section 10: "The kernel creates one for itself").
+inline constexpr uint32_t kNv30KernelChannelId = 0;
+// VRAM from offset 0 left to the firmware's scanout (the boot framebuffer keeps being shown until a display is set up): 16 MiB holds a
+// 2560 x 1600 x 4 frame; at most a quarter of VRAM.
+inline constexpr uint64_t kNv30FirmwareScanoutBytes = 16ull << 20;
 const char* nv30_step_name(Nv30Step step);
 
 class Nv30Device {
  public:
-  explicit Nv30Device(allocators::IAllocator& allocator) : allocator_(allocator), vbios_(allocator) {}
+  explicit Nv30Device(allocators::IAllocator& allocator) : allocator_(allocator), vbios_(allocator), buffers_(allocator) {}
   Nv30Device(const Nv30Device&) = delete;
   Nv30Device& operator=(const Nv30Device&) = delete;
   ~Nv30Device() { stop(); }
@@ -114,6 +137,29 @@ class Nv30Device {
   Nv30Graph* graph() { return engines_ ? &engines_->graph : nullptr; }
   Nv30SoftwareObjects* software() { return engines_ ? &engines_->software : nullptr; }
   Nv30Interrupts* interrupts() { return engines_ ? &engines_->interrupts : nullptr; }
+  Nv30KernelChannel* channel() { return engines_ && engines_->channel.is_open() ? &engines_->channel : nullptr; }
+  // The buffer manager while the device runs; its buffers survive a suspend.
+  Nv30BufferManager* buffers() { return running_ && buffers_.ready() && buffers_.attached() ? &buffers_ : nullptr; }
+  // The manager while running or suspended (its buffers kept in their pages): the uAPI clients free their buffers through it whatever
+  // the power state, so a buffer closed during a suspend does not stay in the manager. Null once stopped.
+  Nv30BufferManager* kept_buffers() { return (running_ || suspended_) && buffers_.ready() ? &buffers_ : nullptr; }
+  // The GART offset of the kernel ring (its pages are the device's).
+  uint64_t ring_gart_offset() const { return engines_ ? engines_->push_gart : 0; }
+  // What the last resume's restore of the buffers answered (Ok, or the first buffer that stayed in system pages).
+  Nv30Status restore_status() const { return restore_status_; }
+  Nv30Mpeg* mpeg() { return engines_ && engines_->mpeg_ready ? &engines_->mpeg : nullptr; }
+  const Nv30DeviceConfig& config() const { return config_; }
+  bool agp() const { return agp_; }
+  // The display (section 12) while the device runs: null when the board has no DCB output it can drive or the display failed to set
+  // up (display_status() says why). It flips through the kernel channel; the interrupt sink feeds it vblanks and PAGE_FLIP methods.
+  Nv30Display* display() { return running_ && display_.initialized() ? &display_ : nullptr; }
+  Nv30Status display_status() const { return display_status_; }
+
+  // The lock the layers above (the uAPI clients, the 3D device) take around every use of the channel, the objects and the buffers.
+  kernel::Mutex& lock() { return lock_; }
+  // Channel ids for user channels (1-30; 0 is the kernel's, 31 the "none" marker). suspend() is refused (Busy) while one is taken.
+  [[nodiscard]] Optional<uint32_t> allocate_channel_id();
+  void free_channel_id(uint32_t channel);
 
  private:
   struct Engines {
@@ -126,20 +172,37 @@ class Nv30Device {
     Nv30Mpeg mpeg;
     Nv30SoftwareObjects software;
     Nv30Interrupts interrupts;
+    Nv30KernelChannel channel;
+    driver::DmaBuffer push;           // the kernel ring's pages
+    uint64_t push_gart = 0;
+    bool push_mapped = false;
+    Optional<Nv30DeviceBufferBackend> backend;
     bool mpeg_ready = false;
+    Optional<Nv30KernelFlipChannel> flip_channel;
   };
 
   [[nodiscard]] Nv30Status fail(Nv30Step step, Nv30Status status);
   [[nodiscard]] Nv30Status bring_up(bool force_post);
   void tear_down();
+  [[nodiscard]] Nv30Status open_kernel_channel(Engines& e);
+  [[nodiscard]] Nv30Status start_buffers(Engines& e);
+  // The display on the state the POST left; its failure does not fail start() (the board then runs without a display).
+  void start_display(Engines& e);
+  void stop_display();
+  bool chip_fifo_usable(uint32_t channel) const;
   static void on_interrupt(void* context, const Nv30InterruptReport& report);
 
   allocators::IAllocator& allocator_;
   Nv30DeviceConfig config_{};
   Nv30Vbios vbios_;
+  Nv30BufferManager buffers_;   // outlives the engines over a suspend; declared before them so it is destroyed after
   UniquePointer<Engines> engines_;
   Optional<nv_evo::NvEvoNv04Vga> vga_;
-  nv_evo::NvEvoNv04Config display_{};
+  nv_evo::NvEvoNv04Config display_config_{};
+  Optional<Nv30DisplayBios> display_bios_;
+  Optional<Nv30Gpio> display_gpio_;
+  Nv30Display display_;
+  Nv30Status display_status_ = Nv30Status::Unsupported;
   Nv30Endian endian_{};
   Nv30Identity identity_{};
   Nv30Chip chip_{};
@@ -148,11 +211,15 @@ class Nv30Device {
   Nv30Memory memory_{};
   nv_vbios::NvVbiosThermalSensor calibration_{};
   bool sensor_ready_ = false;
+  bool agp_ = false;
+  uint32_t user_channels_ = 0;   // bit c: channel id c belongs to a uAPI client
+  kernel::Mutex lock_;
   bool vga_saved_ = false;
   bool running_ = false;
   bool suspended_ = false;
   Nv30Step failed_ = Nv30Step::None;
   Nv30Status failed_status_ = Nv30Status::Ok;
+  Nv30Status restore_status_ = Nv30Status::Ok;
   uint64_t interrupts_seen_ = 0;   // atomic: the handler's sink counts its passes
 };
 

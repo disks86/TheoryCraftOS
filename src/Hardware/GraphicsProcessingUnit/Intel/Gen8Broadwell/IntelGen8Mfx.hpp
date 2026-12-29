@@ -156,7 +156,9 @@ struct Gen8Mpeg2Decode {
   Gen8Mpeg2Picture picture;
   Gen8MfxSurface output;                 // NV12, surface ID 0
   uint64_t output_address = 0;
-  uint64_t references[2] = {};           // forward, backward (0: none); slots 0 and 1, the rest repeat the last one given
+  // Reference slots 0 to 3 (0: none): a frame-predicted picture uses 0 and 1 (forward, backward), a picture that may predict by field
+  // also 2 and 3 (the references of its bottom-field selects); every empty slot and slots 4 to 15 repeat the last one given before them.
+  uint64_t references[4] = {};
   Gen8MfxAddress bitstream;
   uint64_t bitstream_end = 0;
   uint64_t bsd_row_store = 0;            // gen8_mfx_scratch(Mpeg2, ...).bsd_mpc_row bytes

@@ -34,6 +34,7 @@
 #include <stdint.h>
 #include <map>
 #include <memory>
+#include <vector>
 #include "DmaArena.hpp"
 #include "FakeIntelGen4Gpu.hpp"
 #include "FakeIntelGen4Rig.hpp"
@@ -147,16 +148,23 @@ struct IntelGen4Board final : hardware::intel_gen4::IIntelGen4FlushPageMapper {
     if (hardware::intel_gen4::is_gen4(group)) {
       gpu.define(0xC0).on_write([this](uint64_t v) {
         ++resets;
+        if (reset_clears_hang) hang = false;
         gpu.poke(0xC0, (v & 1) ? 0x3 : 0);
       });
     } else if (!is_ilk()) {
       gpu.define(0xC0).on_write([this](uint64_t v) {
-        if (v & 1) ++resets;
+        if (v & 1) {
+          ++resets;
+          if (reset_clears_hang) hang = false;
+        }
         gpu.poke(0xC0, v & ~uint64_t{1});
       });
     } else {
       rig.regs.define(0x12CA4).on_write([this](uint64_t v) {
-        if (v & 1) ++resets;
+        if (v & 1) {
+          ++resets;
+          if (reset_clears_hang) hang = false;
+        }
         rig.regs.poke(0x12CA4, v & ~uint64_t{1});
       });
     }
@@ -179,6 +187,8 @@ struct IntelGen4Board final : hardware::intel_gen4::IIntelGen4FlushPageMapper {
       uint32_t* page = reinterpret_cast<uint32_t*>(hardware::driver::dma_pointer(status));
       IntelGen4CommandStreamer cs(rig.regs, base, ring, bytes, page, iir, user_bit);
       cs.ring_ggtt = start;
+      cs.batch_log = &batch_starts;
+      cs.on_batch = &on_batch;
       cs.run();
       violations += cs.violations;
       sequence_stores += cs.sequence_stores;
@@ -226,9 +236,20 @@ struct IntelGen4Board final : hardware::intel_gen4::IIntelGen4FlushPageMapper {
   hardware::intel_gen4::Bar0Layout layout;
   uint8_t revision = 2;
   bool hang = false;
+  bool reset_clears_hang = false;   // a GPU reset ends the hang (a test of the recovery path sets it)
   bool refuse_flush_map = false;
   uint64_t mapped_flush_page = 0;
   uint32_t resets = 0, violations = 0, sequence_stores = 0, user_interrupts = 0;
+  std::vector<BatchStart> batch_starts;   // every batch start the streamers ran (TAIL writes are serialised by the core's mutex)
+  std::function<void(const BatchStart&)> on_batch;   // runs a batch when the streamer meets it (empty: batches are not run)
+
+  // The host bytes of the GGTT page at `ggtt` (page aligned), or null where the entry is not valid.
+  uint8_t* ggtt_page(uint32_t ggtt) {
+    if (uint64_t{ggtt >> 12} * 4 >= gtt_bytes()) return nullptr;
+    const uint32_t entry = gtt_entry(ggtt);
+    if ((entry & 1) == 0) return nullptr;
+    return hardware::driver::dma_pointer(hardware::intel_gen4::gtt_entry_address(entry));
+  }
 };
 
 }  // namespace drivertest

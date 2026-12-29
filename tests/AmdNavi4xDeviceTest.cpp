@@ -26,6 +26,8 @@
 #include <string>
 #include "DmaArena.hpp"
 #include "FakeAmdNavi4xBoard.hpp"
+#include "FakeAmdNavi4xEngines.hpp"
+#include "FakeAmdNavi4xVbios.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreIdentify.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xNbif.hpp"
@@ -37,6 +39,8 @@ static int g_failed = 0;
 #define CHECK(...) do { if (!(__VA_ARGS__)) { printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); __atomic_fetch_add(&g_failed, 1, __ATOMIC_RELAXED); } } while (0)
 
 namespace {
+
+constexpr const char* kProbeOnly = "identified (no firmware source: engines not started)";
 
 bool starts_with(const char* text, const char* prefix) { return strncmp(text, prefix, strlen(prefix)) == 0; }
 
@@ -55,7 +59,7 @@ void test_identify_navi48() {
     AmdNavi4xDevice device(board.context(arena));
     CHECK(device.probe() == nullptr);
     CHECK(device.start());
-    CHECK(device.error() == StartError::kNone && strcmp(device.status(), "identified") == 0);
+    CHECK(device.error() == StartError::kNone && strcmp(device.status(), kProbeOnly) == 0);
     CHECK(strcmp(device.name(), "AMD Radeon RX 9070 XT (Navi 48)") == 0);
     const DeviceFacts& f = device.facts();
     CHECK(f.chip == Chip::kNavi48 && f.gc.base() == hardware::amd_core::ip_version(12, 0, 1));
@@ -94,7 +98,7 @@ void test_identify_navi48() {
     CHECK(device.suspend());
     const uint64_t before = board.gpu.time.total_delay_us();
     CHECK(device.resume());
-    CHECK(board.gpu.time.total_delay_us() - before >= 100'000 && strcmp(device.status(), "identified") == 0);
+    CHECK(board.gpu.time.total_delay_us() - before >= 100'000 && strcmp(device.status(), kProbeOnly) == 0);
 
     device.stop();
     CHECK(strcmp(device.status(), "stopped") == 0 && device.probe() == nullptr && device.mmio() == nullptr);
@@ -127,7 +131,7 @@ void test_security_os_alive() {
   CHECK(device.start());
   CHECK(device.facts().sos_alive && device.facts().reset_needed && starts_with(device.status(), "identified (security OS alive"));
   // On resume the double read decides: an unchanged value means the security OS was not running across the sleep.
-  CHECK(device.resume() && !device.facts().reset_needed && strcmp(device.status(), "identified") == 0);
+  CHECK(device.resume() && !device.facts().reset_needed && strcmp(device.status(), kProbeOnly) == 0);
   board.gpu.regs.define(board.gpu.at(reg::kMpaspSmnC2pmsg81)).script({1, 2});
   CHECK(device.resume() && device.facts().reset_needed);
   device.stop();
@@ -370,7 +374,7 @@ void test_registration() {
     CHECK(second && strcmp(second.description->name, "amd-navi4x-discovery") == 0);
     DriverHost host(registry, board.services(arena));
     hardware::driver::IDriverInstance* instance = host.bind_pci(board.pci.info);
-    CHECK(instance && host.count() == 1 && instance->probe() != nullptr && strcmp(instance->status(), "identified") == 0);
+    CHECK(instance && host.count() == 1 && instance->probe() != nullptr && strcmp(instance->status(), kProbeOnly) == 0);
     CHECK(host.suspend_all() == 1 && host.resume_all() == 1 && host.count() == 1);
     // The device is lost while asleep: resume fails and the host drops it.
     CHECK(host.suspend_all() == 1);
@@ -462,7 +466,217 @@ void test_cu_info() {
   CHECK(out.cu_active_number == 0 && out.cu_bitmap[0] == 0 && out.backend_enable_mask == 0);
 }
 
+// 7.2-7.5 through the device: start() brings every engine up with the files of the firmware source; stop gives everything back.
+void test_bringup() {
+  FakeNavi4xBoard board(0x7550, 0xC0, 64ull << 20);   // 64 MiB of CPU-visible video memory: the 32 MiB the kernel reserves fit
+  board.put_discovery(drivertest::make_navi4x_discovery());
+  board.put_vram(0, drivertest::make_navi4x_vbios());   // section 18 step 2: the VBIOS copy at the start of video memory
+  drivertest::arm_navi4x_bringup(board.gpu);
+  drivertest::FakeNavi4xFirmwareSource firmware;
+  drivertest::put_navi4x_firmware(firmware);
+  drivertest::DmaArena arena(192ull << 20);
+  const uint64_t heap = arena.live_heap_allocations(), device_memory = arena.live_device_allocations();
+  {
+    hardware::driver::DriverBindContext context = board.context(arena);
+    context.services.firmware = &firmware;
+    AmdNavi4xDevice device(context);
+    drivertest::FakeNavi4xMachine machine(board.gpu, board.doorbells, [&device] { return device.engines(); });
+    machine.attach_smu(board.aperture);
+    CHECK(device.start());
+    if (device.error() != StartError::kNone) printf("  bring-up: %s\n", device.status());
+    // The host has no local APIC: the IH is polled.
+    CHECK(device.error() == StartError::kNone && strcmp(device.status(), "running (interrupts polled)") == 0 && !device.interrupt_line());
+    CHECK(device.engines() && device.engines()->running() && device.engines()->gfx_ring() && device.engines()->compute_rings() == 4);
+    CHECK(machine.all_errors().empty() && machine.psp->ring_alive);
+    CHECK(device.probe() != nullptr && device.temperature_millicelsius() == 45000);   // the SMU metrics table (15.7)
+    CHECK(drivertest::navi4x_set_metric(*machine.smu, "SmuMetrics.AvgTemperature[0]", 61));
+    board.gpu.time.advance(2000);   // past the 1 ms the metrics table is kept
+    CHECK(device.temperature_millicelsius() == 61000);
+
+    // 15.5 through the device.
+    CHECK(device.suspend() && strcmp(device.status(), "suspended") == 0 && device.engines()->suspended());
+    CHECK(device.temperature_millicelsius() == -1);   // the engines are down
+    machine.restart_mes();
+    CHECK(device.resume() && strcmp(device.status(), "running (interrupts polled)") == 0 && device.engines()->running());
+    CHECK(machine.all_errors().empty());
+    CHECK(device.vbios() && device.vbios()->valid() && device.vbios()->fetch().source == hardware::amd_atom::AtomSource::VramBar);
+    CHECK(device.vbios()->scratch_base() == drivertest::kNavi4xScratchBase && device.facts().resets == 0);
+    // A security OS that kept running across the sleep (7.1): resume resets the chip (15.4) and brings it up from the start. Without
+    // the PSP bootloader coming back the reset fails, and resume says which step.
+    CHECK(device.suspend());
+    board.gpu.regs.define(board.gpu.at(reg::kMpaspSmnC2pmsg81)).script({1, 2});
+    const uint64_t c2p35 = board.gpu.at(reg::kMpaspSmnC2pmsg35);
+    const uint64_t saved35 = board.gpu.regs.peek(c2p35);
+    board.gpu.regs.poke(c2p35, 0);
+    CHECK(!device.resume() && device.error() == StartError::kReset);
+    CHECK(strcmp(device.status(), "reset failed: PSP bootloader not ready after reset") == 0 && device.engines() == nullptr);
+    board.gpu.regs.poke(c2p35, saved35);
+
+    device.stop();
+    CHECK(strcmp(device.status(), "stopped") == 0 && device.engines() == nullptr && device.probe() == nullptr);
+  }
+  CHECK(arena.live_heap_allocations() == heap && arena.live_device_allocations() == device_memory);
+}
+
+// 7.1 / 15.4 at start: a card whose security OS is alive is reset through the SMU (debug message 2), posted by ASIC_Init from its video
+// BIOS, then brought up; each failure of that path fails start() naming the step, with nothing left behind.
+void test_reset_at_start() {
+  drivertest::DmaArena arena(192ull << 20);
+  const uint64_t heap = arena.live_heap_allocations();
+  {
+    FakeNavi4xBoard board(0x7550, 0xC0, 64ull << 20);
+    board.put_discovery(drivertest::make_navi4x_discovery());
+    board.put_vram(0, drivertest::make_navi4x_vbios());
+    drivertest::arm_navi4x_bringup(board.gpu);
+    board.gpu.regs.poke(board.gpu.at(reg::kMpaspSmnC2pmsg81), 0x5);
+    drivertest::FakeNavi4xFirmwareSource firmware;
+    drivertest::put_navi4x_firmware(firmware);
+    hardware::driver::DriverBindContext context = board.context(arena);
+    context.services.firmware = &firmware;
+    AmdNavi4xDevice device(context);
+    drivertest::FakeNavi4xMachine machine(board.gpu, board.doorbells, [&device] { return device.engines(); });
+    machine.attach_smu(board.aperture);
+    CHECK(drivertest::arm_navi4x_mode1(board.gpu));   // after the SMU model, which defines the MP1 registers
+    const uint64_t before = board.gpu.time.total_delay_us();
+    CHECK(device.start());
+    if (device.error() != StartError::kNone) printf("  reset at start: %s\n", device.status());
+    CHECK(device.error() == StartError::kNone && device.facts().resets == 1 && !device.facts().reset_needed && !device.facts().sos_alive);
+    CHECK(board.gpu.time.total_delay_us() - before >= kSmuMode1WaitUs);
+    // ASIC_Init ran (BIOS_SCRATCH_7 ASIC_INIT_COMPLETE) and the hung flag is clear again.
+    CHECK((board.gpu.regs.peek((drivertest::kNavi4xScratchBase + 7) * 4) & 0x200) != 0);
+    CHECK((board.gpu.regs.peek((drivertest::kNavi4xScratchBase + 3) * 4) & 0x20000000u) == 0);
+    CHECK(device.engines() && device.engines()->running());
+    device.stop();
+  }
+  // No video BIOS anywhere: start() fails before anything is reset.
+  {
+    FakeNavi4xBoard board(0x7550, 0xC0, 64ull << 20);
+    board.put_discovery(drivertest::make_navi4x_discovery());
+    board.gpu.regs.poke(board.gpu.at(reg::kMpaspSmnC2pmsg81), 0x5);
+    drivertest::FakeNavi4xFirmwareSource firmware;
+    drivertest::put_navi4x_firmware(firmware);
+    hardware::driver::DriverBindContext context = board.context(arena);
+    context.services.firmware = &firmware;
+    AmdNavi4xDevice device(context);
+    CHECK(!device.start() && device.error() == StartError::kNoVbios && strcmp(device.status(), "no video BIOS: no video BIOS image") == 0);
+    CHECK(device.vbios() == nullptr && device.probe() == nullptr && board.pci.command() == 0x0006);
+  }
+  // The security OS survives the reset (the message did nothing): refused.
+  {
+    FakeNavi4xBoard board(0x7550, 0xC0, 64ull << 20);
+    board.put_discovery(drivertest::make_navi4x_discovery());
+    board.put_vram(0, drivertest::make_navi4x_vbios());
+    board.gpu.regs.poke(board.gpu.at(reg::kMpaspSmnC2pmsg35), 0x80000000u);
+    board.gpu.regs.poke(board.gpu.at(reg::kMpaspSmnC2pmsg81), 0x5);
+    drivertest::FakeNavi4xFirmwareSource firmware;
+    drivertest::put_navi4x_firmware(firmware);
+    hardware::driver::DriverBindContext context = board.context(arena);
+    context.services.firmware = &firmware;
+    AmdNavi4xDevice device(context);
+    CHECK(!device.start() && device.error() == StartError::kReset);
+    CHECK(strcmp(device.status(), "reset failed: security OS still alive after reset") == 0);
+  }
+  // A video BIOS without ASIC_Init: the reset is done, the post fails.
+  {
+    FakeNavi4xBoard board(0x7550, 0xC0, 64ull << 20);
+    board.put_discovery(drivertest::make_navi4x_discovery());
+    board.put_vram(0, drivertest::make_navi4x_vbios(true, true, false));
+    CHECK(drivertest::arm_navi4x_mode1(board.gpu));
+    board.gpu.regs.poke(board.gpu.at(reg::kMpaspSmnC2pmsg81), 0x5);
+    drivertest::FakeNavi4xFirmwareSource firmware;
+    hardware::driver::DriverBindContext context = board.context(arena);
+    context.services.firmware = &firmware;
+    AmdNavi4xDevice device(context);
+    CHECK(!device.start() && device.error() == StartError::kReset && strcmp(device.status(), "reset failed: ASIC_Init failed") == 0);
+  }
+  CHECK(arena.live_heap_allocations() == heap);
+}
+
+// Contract 12: a firmware source without the files fails start() cleanly, naming the first file missing.
+void test_bringup_missing_firmware() {
+  FakeNavi4xBoard board(0x7550, 0xC0, 64ull << 20);
+  board.put_discovery(drivertest::make_navi4x_discovery());
+  board.put_vram(0, drivertest::make_navi4x_vbios());   // section 18 step 2: the VBIOS copy at the start of video memory
+  drivertest::arm_navi4x_bringup(board.gpu);
+  drivertest::FakeNavi4xFirmwareSource firmware;
+  drivertest::DmaArena arena(192ull << 20);
+  const uint64_t heap = arena.live_heap_allocations();
+  {
+    hardware::driver::DriverBindContext context = board.context(arena);
+    context.services.firmware = &firmware;
+    AmdNavi4xDevice device(context);
+    CHECK(!device.start());
+    CHECK(device.error() == StartError::kNoFirmware && strstr(device.status(), "amdgpu/psp_14_0_3_sos.bin") != nullptr);
+    CHECK(device.probe() == nullptr && device.engines() == nullptr);
+    // The files arrive (the pool offers the device again): the same instance starts.
+    drivertest::put_navi4x_firmware(firmware);
+    drivertest::FakeNavi4xMachine machine(board.gpu, board.doorbells, [&device] { return device.engines(); });
+    machine.attach_smu(board.aperture);
+    CHECK(device.start() && device.error() == StartError::kNone);
+    device.stop();
+  }
+  CHECK(arena.live_heap_allocations() == heap);
+}
+
+// 15.9: RCC_IOV_FUNC_IDENTIFIER (NBIO 2:0xC5). A virtual function is identified only, with or without a firmware source: no video BIOS
+// read, no 7.1 reset although its security OS is alive (the host owns it), no engines, and no S3 check on resume. IOV enabled on a
+// physical function changes nothing; an all-ones register reads as bare metal.
+void test_virtual_function() {
+  constexpr const char* kVfStatus = "identified (SR-IOV virtual function: engines not started)";
+  drivertest::DmaArena arena(192ull << 20);
+  const uint64_t heap = arena.live_heap_allocations();
+  {
+    FakeNavi4xBoard board(0x7550, 0xC0, 64ull << 20);
+    board.put_discovery(drivertest::make_navi4x_discovery());
+    board.put_vram(0, drivertest::make_navi4x_vbios());
+    board.gpu.regs.poke(board.gpu.at(kRccIovFuncIdentifier), 0x80000001u);
+    board.gpu.regs.poke(board.gpu.at(reg::kMpaspSmnC2pmsg81), 0x5);
+    drivertest::FakeNavi4xFirmwareSource firmware;
+    drivertest::put_navi4x_firmware(firmware);
+    hardware::driver::DriverBindContext context = board.context(arena);
+    context.services.firmware = &firmware;
+    AmdNavi4xDevice device(context);
+    CHECK(device.start());
+    CHECK(device.error() == StartError::kNone && strcmp(device.status(), kVfStatus) == 0 && device.virtual_function());
+    namespace cap = hardware::amd_core::sriov_cap;
+    CHECK(device.facts().virtualization == (cap::kIovEnabled | cap::kIsVf | cap::kRuntime));
+    CHECK(device.facts().sos_alive && !device.facts().reset_needed && device.facts().resets == 0);
+    CHECK(device.engines() == nullptr && device.vbios() == nullptr && device.probe() != nullptr);
+    hardware::amd_core::AmdInfoDeviceState state;
+    device.info().device_state(state);
+    CHECK(state.sriov_vf && !state.passthrough && state.device_id == 0x7550);
+    CHECK(device.suspend());
+    const uint64_t before = board.gpu.time.total_delay_us();
+    CHECK(device.resume() && strcmp(device.status(), kVfStatus) == 0);
+    CHECK(board.gpu.time.total_delay_us() == before);   // no 100 ms double read
+    device.stop();
+    CHECK(board.gpu.regs.violations().empty());
+  }
+  {
+    FakeNavi4xBoard board;
+    board.put_discovery(drivertest::make_navi4x_discovery());
+    board.gpu.regs.poke(board.gpu.at(kRccIovFuncIdentifier), 0x80000000u);   // IOV enabled, this is the physical function
+    AmdNavi4xDevice device(board.context(arena));
+    CHECK(device.start() && strcmp(device.status(), kProbeOnly) == 0 && !device.virtual_function());
+    CHECK(device.facts().virtualization == hardware::amd_core::sriov_cap::kIovEnabled);
+    hardware::amd_core::AmdInfoDeviceState state;
+    device.info().device_state(state);
+    CHECK(!state.sriov_vf);
+    device.stop();
+  }
+  {
+    FakeNavi4xBoard board;
+    board.put_discovery(drivertest::make_navi4x_discovery());
+    board.gpu.regs.poke(board.gpu.at(kRccIovFuncIdentifier), 0xFFFFFFFFu);
+    AmdNavi4xDevice device(board.context(arena));
+    CHECK(device.start() && device.facts().virtualization == 0 && !device.virtual_function());
+    device.stop();
+  }
+  CHECK(arena.live_heap_allocations() == heap);
+}
+
 int main() {
+  setvbuf(stdout, nullptr, _IONBF, 0);
   test_cu_info();
   test_identify_navi48();
   test_identify_navi44_in_aperture();
@@ -473,6 +687,10 @@ int main() {
   test_allocation_failures();
   test_registration();
   test_doorbell_aperture();
+  test_bringup();
+  test_bringup_missing_firmware();
+  test_reset_at_start();
+  test_virtual_function();
   if (g_failed) {
     printf("AmdNavi4xDeviceTest: %d failed\n", g_failed);
     return 1;

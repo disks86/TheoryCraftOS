@@ -36,15 +36,16 @@ enum class Status : uint8_t {
   Busy,          // EBUSY: the resource is in use (a context the firmware is running)
   Canceled,      // ECANCELED: work killed because another context faulted or timed out (14.4)
   NoData,        // ENODATA: the firmware stopped for a reason the fault registers do not show (14.4 "unknown")
+  Fault,         // EFAULT: copying from or to a user pointer failed (17.1)
 };
 
 constexpr int status_errno(Status status) {
-  constexpr int kErrno[] = {0, 19, 5, 22, 2, 12, 110, 34, 16, 125, 61};
+  constexpr int kErrno[] = {0, 19, 5, 22, 2, 12, 110, 34, 16, 125, 61, 14};
   return kErrno[static_cast<uint8_t>(status)];
 }
 
 constexpr const char* status_name(Status status) {
-  constexpr const char* kNames[] = {"ok", "no device", "i/o error", "invalid", "not found", "out of memory", "timed out", "out of range", "busy", "canceled", "no data"};
+  constexpr const char* kNames[] = {"ok", "no device", "i/o error", "invalid", "not found", "out of memory", "timed out", "out of range", "busy", "canceled", "no data", "bad address"};
   return kNames[static_cast<uint8_t>(status)];
 }
 

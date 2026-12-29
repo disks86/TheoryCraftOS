@@ -96,6 +96,10 @@ const char* AmdR300Instance::status() const {
 }
 
 bool AmdR300Instance::fail(const char* status) {
+#if defined(AMD_R300_GRAPHICS_DEVICE)
+  drop_graphics();
+#endif
+  screen_ = UniquePointer<AmdR300DeviceScreen>();
   device_ = UniquePointer<AmdR300Device>();
   bios_sources_.reset();
   registers_ = nullptr;
@@ -160,10 +164,59 @@ bool AmdR300Instance::start() {
     (void)name_.assign(StringView(group_name(chip_.group())));
   }
   status_ = "running";
+  // The screen (12, L6b): a board with nothing connected, or whose modes the engine refuses, stays a probe (display() is null).
+  screen_ = UniquePointer<AmdR300DeviceScreen>::make(*services.allocator, *device_);
+  if (screen_) (void)screen_->start();
   return true;
 }
 
+IGraphicsProcessingUnit* AmdR300Instance::display() {
+  if (!device_ || !device_->running() || !screen_) return nullptr;
+  if (device_->hotplug_events() != hotplug_seen_) {
+    // A hot-plug interrupt since the last look: the next refresh re-detects; a dark screen is tried again now.
+    hotplug_seen_ = device_->hotplug_events();
+    if (screen_->screen() != nullptr) screen_->screen()->note_hotplug();
+    if (!screen_->lit() && screen_->screen() != nullptr) (void)screen_->screen()->refresh_connectors();
+  }
+  IGraphicsProcessingUnit* shown = screen_->lit() ? screen_->screen() : nullptr;
+#if defined(AMD_R300_GRAPHICS_DEVICE)
+  if (gd_backend_) gd_backend_->set_display(shown);
+#endif
+  return shown;
+}
+
+#if defined(AMD_R300_GRAPHICS_DEVICE)
+void AmdR300Instance::drop_graphics() {
+  graphics_ = UniquePointer<AmdR300GraphicsDevice>();
+  gd_backend_ = UniquePointer<AmdR300DeviceGdBackend>();
+  graphics_failed_ = false;
+}
+
+graphics::IGraphicsDevice* AmdR300Instance::graphics_device() {
+  if (!device_ || !device_->running()) return nullptr;
+  if (!graphics_ && !graphics_failed_) {
+    // Made once: a device whose buffers or clear programs cannot be made is not offered again until the next start.
+    allocators::IAllocator& allocator = device_->allocator();
+    gd_backend_ = UniquePointer<AmdR300DeviceGdBackend>::make(allocator, *device_);
+    if (gd_backend_) graphics_ = UniquePointer<AmdR300GraphicsDevice>::make(allocator, allocator, *gd_backend_);
+    if (!graphics_ || !graphics_->initialize()) [[unlikely]] {
+      graphics_ = UniquePointer<AmdR300GraphicsDevice>();
+      gd_backend_ = UniquePointer<AmdR300DeviceGdBackend>();
+      graphics_failed_ = true;
+      return nullptr;
+    }
+  }
+  if (!graphics_) return nullptr;
+  (void)display();   // the screen present() shows images on
+  return graphics_.get();
+}
+#endif
+
 void AmdR300Instance::stop() {
+#if defined(AMD_R300_GRAPHICS_DEVICE)
+  drop_graphics();
+#endif
+  screen_ = UniquePointer<AmdR300DeviceScreen>();
   if (device_) device_->stop();
   device_ = UniquePointer<AmdR300Device>();
   bios_sources_.reset();
@@ -173,12 +226,15 @@ void AmdR300Instance::stop() {
 
 bool AmdR300Instance::suspend() {
   if (!device_) return true;
+  if (screen_) screen_->suspend();
   return device_->suspend();
 }
 
 bool AmdR300Instance::resume() {
   if (!device_) [[unlikely]] return false;
-  return device_->resume() == DeviceError::None;
+  if (device_->resume() != DeviceError::None) [[unlikely]] return false;
+  if (screen_) (void)screen_->resume();   // a screen that does not light again leaves the card a probe
+  return true;
 }
 
 UniquePointer<driver::IDriverInstance> create_amd_r300(const driver::DriverBindContext& context) {

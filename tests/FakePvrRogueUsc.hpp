@@ -1,0 +1,882 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// A model of one USC instance of a PowerVR Rogue core, for the shader backend's tests: it decodes USC code group by group from the bytes
+// (the header, the parts in reverse phase order, the source blocks, ISS, destination and the padding, each part identified by its fixed
+// fields, PowerVrRogue.UscIsa.md) and executes it with the meaning PowerVrRogue.UscSemantics.md gives: S0..S5 from the source blocks,
+// FT0 from phase 0, FT1 from phase 1, IS0 = the source the mux names and FTE = IS0, the phase-2 test, pack and conditional move, W0 / W1
+// through IS4 / IS5, the complex operations writing W0 themselves, the UVSW, FITR / FITRP (coefficient sets of A, B, C evaluated at the
+// pixel, divided by the W set's plane for FITRP) with their data-return counter and WDF, the bitwise groups (pass-through, logical operation, second shift), the
+// 64-bit multiply-add (high word to FTE), the end flag; conditional execution (section 9): the execute flag Pe and predicate P0 (written by a
+// phase-2 test with pwen), the header's cc (run when Pe is set, with P0 or !P0, or whatever Pe holds), the CND st / ef / sm / end control
+// instructions on the mask count in S0, written to W0, with their adjust and condition. A group that does not run is still decoded in full,
+// and changes nothing. Only what the backend emits is
+// decoded; anything else is reported as an error, as are reads of undefined or still-pending temporaries and writes to read-only banks.
+#pragma once
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+#include <string>
+#include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueUsc.hpp"
+
+namespace pvrroguetest {
+
+using namespace hardware::pvr_rogue;
+using namespace hardware::pvr_rogue::usc_isa;
+
+inline uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+inline float bitsf(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+
+struct UscMachine {
+  static constexpr uint32_t kTemps = 248, kVtxin = 256, kCoeff = 1024, kShared = 4096, kPixout = 8, kVo = 256;
+  uint32_t temp[kTemps] = {};
+  bool temp_defined[kTemps] = {};
+  bool temp_pending[kTemps] = {};
+  uint32_t vtxin[kVtxin] = {};
+  uint32_t coeff[kCoeff] = {};
+  uint32_t shared[kShared] = {};
+  uint32_t pixout[kPixout] = {};
+  bool pixout_written[kPixout] = {};
+  uint32_t vo[kVo] = {};
+  bool vo_written[kVo] = {};
+  float x = 0, y = 0;            // the pixel's position for iteration
+  bool endtask = false;          // UVSW ENDTASK seen
+  bool ended = false;            // a group with the end flag ran
+  uint32_t groups = 0;
+  uint32_t fitr_groups = 0, wdf_groups = 0, uvsw_groups = 0, bitwise_groups = 0;
+  uint32_t depth = 0;            // the value DEPTHF fed back (W0)
+  uint32_t depthf_groups = 0;
+  bool pe = true;                // the execute flag: an instance starts running
+  bool p0 = false;               // predicate 0
+  uint32_t cnd_groups = 0, skipped_groups = 0;
+  std::string error;
+};
+
+namespace detail {
+
+struct Decoded {
+  uint32_t set = 0, variant = 0xFFFF, offset = 0, bytes = 0;
+  bool present = false;
+};
+
+inline uint32_t get(BitSet set, uint32_t field, const uint8_t* p, uint32_t len) {
+  uint32_t v = 0;
+  if (!usc_unpack(set, field, ::ArrayView<const uint8_t>(p, len), &v)) return 0xFFFFFFFFu;
+  return v;
+}
+template <class F>
+inline uint32_t get(BitSet set, F field, const uint8_t* p, uint32_t len) { return get(set, static_cast<uint32_t>(field), p, len); }
+
+// The variant among `candidates` whose fixed fields all hold at `p` (the one fixing the most fields when several do); 0xFFFF for none.
+inline uint32_t match(BitSet set, const uint32_t* candidates, uint32_t n, const uint8_t* p, uint32_t available) {
+  const auto variants = usc_variants(set);
+  uint32_t best = 0xFFFF, best_fixed = 0;
+  for (uint32_t k = 0; k < n; ++k) {
+    const VariantDef& v = variants[candidates[k]];
+    if (!v.usable || v.bytes > available) continue;
+    bool ok = true;
+    for (uint32_t i = 0; i < v.fixed_count && ok; ++i) {
+      uint32_t value = 0;
+      ok = usc_unpack(set, v.fixed[i].field, ::ArrayView<const uint8_t>(p, v.bytes), &value) && value == v.fixed[i].value;
+    }
+    if (ok && (best == 0xFFFF || v.fixed_count > best_fixed)) {
+      best = candidates[k];
+      best_fixed = v.fixed_count;
+    }
+  }
+  return best;
+}
+
+inline float clamp01(float v) { return v < 0 ? 0.0f : (v > 1 ? 1.0f : v); }   // NaN goes to 1 here; the backend never relies on it
+
+inline uint32_t fmod_bits(uint32_t bits, bool flr, bool abs, bool neg) {
+  if (flr) bits = fbits(floorf(bitsf(bits)));
+  if (abs) bits &= 0x7FFFFFFFu;
+  if (neg) bits ^= 0x80000000u;
+  return bits;
+}
+inline uint32_t imod(uint32_t v, bool abs, bool neg) {
+  if (abs && static_cast<int32_t>(v) < 0) v = 0u - v;
+  if (neg) v = 0u - v;
+  return v;
+}
+
+}  // namespace detail
+
+struct Operand {
+  bool valid = false;
+  uint32_t bank = 0, index = 0;
+};
+
+class UscModel {
+ public:
+  explicit UscModel(UscMachine& m) : m_(m) {}
+
+  // Runs the program from offset 0 to the group with the end flag. False with m.error on anything the model does not accept.
+  bool run(const uint8_t* code, uint32_t size, uint32_t max_groups = 200000) {
+    if (size % kUscIcacheAlign != 0) return fail("the program does not end on an 8-byte boundary");
+    uint32_t pc = 0;
+    while (!m_.ended) {
+      if (pc >= size) return fail("ran past the end of the code without an end flag");
+      if (m_.groups++ >= max_groups) return fail("too many groups");
+      uint32_t next = 0;
+      if (!step(code + pc, size - pc, &next)) return false;
+      pc += next;
+    }
+    if (pc != size) return fail("the end flag is not on the last group");
+    return true;
+  }
+
+ private:
+  bool fail(const char* what) {
+    if (m_.error.empty()) m_.error = what;
+    return false;
+  }
+
+  bool read(const Operand& o, uint32_t* v) {
+    if (!o.valid) return fail("a source slot read that the group does not encode");
+    if (!exec_) {   // a group the instance does not run reads nothing
+      *v = 0;
+      return true;
+    }
+    switch (static_cast<Regbank>(o.bank)) {
+      case Regbank::kSpecial:
+        switch (o.index) {
+          case 0: *v = 0; return true;
+          case 1: *v = 1; return true;
+          case 64: *v = 0x3F800000u; return true;
+          case 141: *v = 0x80000000u; return true;
+          case 142: *v = 0x7F800000u; return true;
+          case 143: *v = 0xFFFFFFFFu; return true;
+          default: return fail("a special register the model does not know");
+        }
+      case Regbank::kTemp:
+        if (o.index >= UscMachine::kTemps) return fail("temporary out of range");
+        if (m_.temp_pending[o.index]) return fail("a temporary read before WDF returned its data");
+        if (!m_.temp_defined[o.index]) return fail("an undefined temporary read");
+        *v = m_.temp[o.index];
+        return true;
+      case Regbank::kVtxin:
+        if (o.index >= UscMachine::kVtxin) return fail("vertex input out of range");
+        *v = m_.vtxin[o.index];
+        return true;
+      case Regbank::kCoeff:
+        if (o.index >= UscMachine::kCoeff) return fail("coefficient out of range");
+        *v = m_.coeff[o.index];
+        return true;
+      case Regbank::kShared:
+        if (o.index >= UscMachine::kShared) return fail("shared register out of range");
+        *v = m_.shared[o.index];
+        return true;
+      default:
+        return fail("a register bank the model does not read");
+    }
+  }
+
+  bool write(const Operand& o, uint32_t v) {
+    if (!exec_) return true;
+    switch (static_cast<Regbank>(o.bank)) {
+      case Regbank::kTemp:
+        if (o.index >= UscMachine::kTemps) return fail("temporary out of range");
+        m_.temp[o.index] = v;
+        m_.temp_defined[o.index] = true;
+        return true;
+      case Regbank::kSpecial: {
+        uint32_t n = 0xFF;
+        if (o.index >= static_cast<uint32_t>(Sr::kPixout0) && o.index <= static_cast<uint32_t>(Sr::kPixout3)) n = o.index - static_cast<uint32_t>(Sr::kPixout0);
+        if (o.index >= static_cast<uint32_t>(Sr::kPixout4) && o.index <= static_cast<uint32_t>(Sr::kPixout7)) n = 4 + o.index - static_cast<uint32_t>(Sr::kPixout4);
+        if (n == 0xFF) return fail("a write to a read-only special register");
+        m_.pixout[n] = v;
+        m_.pixout_written[n] = true;
+        return true;
+      }
+      default:
+        return fail("a write to a bank the model does not write");
+    }
+  }
+
+  // Source block: the operands of one triple.
+  bool sources(const uint8_t* p, uint32_t available, bool upper, Operand* out, bool* mux, uint32_t* mux_value, uint32_t* used) {
+    static const uint32_t kLower[] = {0, 1, 2, 3, 4, 5, 6, 7}, kUpper[] = {8, 9, 10, 11, 12, 13, 14, 15};
+    const uint32_t v = detail::match(BitSet::kSrc, upper ? kUpper : kLower, 8, p, available);
+    if (v == 0xFFFF) return fail("a source block the model does not recognise");
+    const auto variants = usc_variants(BitSet::kSrc);
+    const uint32_t len = variants[v].bytes;
+    struct Form { uint8_t slots; SrcField sb[3], s[3]; int mux; };
+    static const Form kForms[16] = {
+        {1, {SrcField::kSbA1bitB0}, {SrcField::kSA6bitB0}, -1},
+        {1, {SrcField::kSbA3bitB1}, {SrcField::kSA11bitB2}, static_cast<int>(SrcField::kMux2bitB1)},
+        {2, {SrcField::kSbA1bitB0, SrcField::kSbB1bitB1}, {SrcField::kSA6bitB0, SrcField::kSB5bitB1}, -1},
+        {2, {SrcField::kSbA2bitB2, SrcField::kSbB2bitB2}, {SrcField::kSA7bitB2, SrcField::kSB7bitB2}, static_cast<int>(SrcField::kMux2bitB2)},
+        {2, {SrcField::kSbA3bitB3, SrcField::kSbB2bitB2}, {SrcField::kSA11bitB3, SrcField::kSB8bitB3}, static_cast<int>(SrcField::kMux3bitB3)},
+        {3, {SrcField::kSbA2bitB2, SrcField::kSbB2bitB2, SrcField::kSbC2bitB3}, {SrcField::kSA7bitB2, SrcField::kSB7bitB2, SrcField::kSC6bitB3},
+         static_cast<int>(SrcField::kMux2bitB2)},
+        {3, {SrcField::kSbA3bitB4, SrcField::kSbB2bitB2, SrcField::kSbC3bitB4}, {SrcField::kSA8bitB4, SrcField::kSB8bitB4, SrcField::kSC8bitB4},
+         static_cast<int>(SrcField::kMux3bitB4)},
+        {3, {SrcField::kSbA3bitB4, SrcField::kSbB2bitB2, SrcField::kSbC3bitB4}, {SrcField::kSA11bitB5, SrcField::kSB8bitB4, SrcField::kSC11bitB5},
+         static_cast<int>(SrcField::kMux3bitB4)},
+        {1, {SrcField::kSbA1bitB0}, {SrcField::kSA6bitB0}, -1},
+        {1, {SrcField::kSbA3bitB1}, {SrcField::kSA11bitB2}, -1},
+        {2, {SrcField::kSbA1bitB0, SrcField::kSbB1bitB1}, {SrcField::kSA6bitB0, SrcField::kSB5bitB1}, -1},
+        {2, {SrcField::kSbA2bitB2, SrcField::kSbB2bitB2}, {SrcField::kSA7bitB2, SrcField::kSB7bitB2}, -1},
+        {2, {SrcField::kSbA3bitB3, SrcField::kSbB2bitB2}, {SrcField::kSA11bitB3, SrcField::kSB8bitB3}, -1},
+        {3, {SrcField::kSbA2bitB2, SrcField::kSbB2bitB2, SrcField::kSbC2bitB3}, {SrcField::kSA7bitB2, SrcField::kSB7bitB2, SrcField::kSC6bitB3}, -1},
+        {3, {SrcField::kSbA3bitB4, SrcField::kSbB2bitB2, SrcField::kSbC2bitB3}, {SrcField::kSA8bitB4, SrcField::kSB8bitB4, SrcField::kSC8bitB4}, -1},
+        {3, {SrcField::kSbA3bitB4, SrcField::kSbB2bitB2, SrcField::kSbC2bitB3}, {SrcField::kSA11bitB5, SrcField::kSB8bitB4, SrcField::kSC8bitB4}, -1},
+    };
+    const Form& form = kForms[v];
+    for (uint32_t k = 0; k < form.slots; ++k) {
+      out[k].valid = true;
+      out[k].bank = detail::get(BitSet::kSrc, form.sb[k], p, len);
+      out[k].index = detail::get(BitSet::kSrc, form.s[k], p, len);
+    }
+    *mux = form.mux >= 0;
+    *mux_value = form.mux >= 0 ? detail::get(BitSet::kSrc, static_cast<uint32_t>(form.mux), p, len) : 0;
+    *used = len;
+    return true;
+  }
+
+  // The result of a phase-0 / phase-1 main instruction on its triple (a, b, c), or W0 for the complex operations.
+  bool alu(const uint8_t* p, uint32_t variant, uint32_t len, const Operand* s, uint32_t* ft, bool* writes_w0, uint32_t* w0) {
+    const BitSet M = BitSet::kMain;
+    auto g = [&](MainField f) { return detail::get(M, f, p, len); };
+    uint32_t a = 0, b = 0, c = 0;
+    switch (static_cast<MainVariant>(variant)) {
+      case MainVariant::kFadd: case MainVariant::kFmul: {
+        if (!read(s[0], &a) || !read(s[1], &b)) return false;
+        const float x = bitsf(detail::fmod_bits(a, g(MainField::kS0flrFam), g(MainField::kS0absFam), g(MainField::kS0negFam)));
+        const float y = bitsf(detail::fmod_bits(b, false, g(MainField::kS1absFam), false));
+        float r = static_cast<MainVariant>(variant) == MainVariant::kFadd ? x + y : x * y;
+        if (g(MainField::kSatFam)) r = detail::clamp01(r);
+        *ft = fbits(r);
+        return true;
+      }
+      case MainVariant::kFmad: case MainVariant::kFmadExt: {
+        if (!read(s[0], &a) || !read(s[1], &b) || !read(s[2], &c)) return false;
+        const bool ext = static_cast<MainVariant>(variant) == MainVariant::kFmadExt;
+        const float x = bitsf(detail::fmod_bits(a, false, g(MainField::kS0absFma), g(MainField::kS0negFma)));
+        const float y = bitsf(detail::fmod_bits(b, false, ext && g(MainField::kS1absFma), ext && g(MainField::kS1negFma)));
+        const float z = bitsf(detail::fmod_bits(c, ext && g(MainField::kS2flrFma), ext && g(MainField::kS2absFma), g(MainField::kS2negFma)));
+        float r = x * y + z;
+        if (g(MainField::kSatFma)) r = detail::clamp01(r);
+        *ft = fbits(r);
+        return true;
+      }
+      case MainVariant::kSngl: case MainVariant::kSnglExt: {
+        if (!read(s[0], &a)) return false;
+        const bool ext = static_cast<MainVariant>(variant) == MainVariant::kSnglExt;
+        const uint32_t x = detail::fmod_bits(a, false, ext && g(MainField::kS0absSngl), ext && g(MainField::kS0negSngl));
+        const float xf = bitsf(x);
+        switch (static_cast<SnglOp>(g(MainField::kSnglOp))) {
+          case SnglOp::kByp: *ft = x; return true;
+          case SnglOp::kRcp: *writes_w0 = true; *w0 = fbits(1.0f / xf); return true;
+          case SnglOp::kRsq: *writes_w0 = true; *w0 = fbits(1.0f / sqrtf(xf)); return true;
+          case SnglOp::kLog: *writes_w0 = true; *w0 = fbits(log2f(xf)); return true;
+          case SnglOp::kExp: *writes_w0 = true; *w0 = fbits(exp2f(xf)); return true;
+          default: return fail("a single-source operation the model does not run");
+        }
+      }
+      case MainVariant::kUpck: {
+        if (!read(s[0], &a)) return false;
+        if (g(MainField::kUpckElem) != 0 || g(MainField::kScaleRtz) != 0) return fail("an unpack form the model does not run");
+        switch (static_cast<PckFormat>(g(MainField::kPckFormat))) {
+          case PckFormat::kS32: *ft = fbits(static_cast<float>(static_cast<int32_t>(a))); return true;
+          case PckFormat::kU32: *ft = fbits(static_cast<float>(a)); return true;
+          default: return fail("an unpack format the model does not run");
+        }
+      }
+      case MainVariant::kInt3264: case MainVariant::kInt3264Ext: {
+        if (!read(s[0], &a) || !read(s[1], &b) || !read(s[2], &c)) return false;
+        const bool ext = static_cast<MainVariant>(variant) == MainVariant::kInt3264Ext;
+        if (g(MainField::kInt3264Op) == static_cast<uint32_t>(Int3264Op::kMadd64)) {
+          // S0 x S1 + (IS0 << 32 | S2): FT0 the low word, FTE the high word (unsigned, without modifiers in what the backend emits).
+          if (ext || g(MainField::kSI3264) || g(MainField::kS2negI3264)) return fail("a 64-bit multiply-add form the model does not run");
+          if (!is0_valid_) return fail("a 64-bit multiply-add without its high addend in IS0");
+          const uint64_t r = uint64_t{a} * b + ((uint64_t{is0_} << 32) | c);
+          *ft = static_cast<uint32_t>(r);
+          madd64_high_ = static_cast<uint32_t>(r >> 32);
+          madd64_ = true;
+          return true;
+        }
+        if (g(MainField::kInt3264Op) != static_cast<uint32_t>(Int3264Op::kMadd32)) return fail("an integer operation the model does not run");
+        if (ext && g(MainField::kCinI3264)) return fail("carry-in is not modelled");
+        a = detail::imod(a, ext && g(MainField::kS0absI3264), ext && g(MainField::kS0negI3264));
+        b = detail::imod(b, ext && g(MainField::kS1absI3264), ext && g(MainField::kS1negI3264));
+        c = detail::imod(c, ext && g(MainField::kS2absI3264), g(MainField::kS2negI3264));
+        *ft = a * b + c;
+        return true;
+      }
+      default:
+        return fail("a main instruction the model does not run");
+    }
+  }
+
+  bool step(const uint8_t* g, uint32_t available, uint32_t* consumed) {
+    if (available < 2) return fail("a truncated group header");
+    const uint32_t length_units = g[0] & 0xF;
+    const uint32_t total = (length_units == 0 ? 16 : length_units) * 2;
+    const uint32_t da = g[0] >> 4;
+    if (total > available) return fail("a group longer than the code");
+    const bool ext = (g[1] >> 7) & 1;
+    if (ext && total < 3) return fail("a group shorter than its header");
+    uint32_t header = 2, alutype = 0, oporg = 0, end = 0, cc = 0, w0p = 0, w1p = 0, olchk = 0, rpt = 1, atom = 0;
+    const BitSet H = BitSet::kIgrpHdr;
+    if (!ext) {
+      oporg = detail::get(H, IgrpHdrField::kOporg, g, 2);
+      cc = detail::get(H, IgrpHdrField::kCc1, g, 2);
+    } else {
+      header = 3;
+      alutype = detail::get(H, IgrpHdrField::kAlutype, g, 3);
+      cc = detail::get(H, IgrpHdrField::kCc, g, 3);
+      if (alutype == static_cast<uint32_t>(Alutype::kMain)) {
+        oporg = detail::get(H, IgrpHdrField::kOporg, g, 3);
+        end = detail::get(H, IgrpHdrField::kEnd, g, 3);
+        rpt = detail::get(H, IgrpHdrField::kRpt, g, 3);
+        atom = detail::get(H, IgrpHdrField::kAtom, g, 3);
+      } else if (alutype == static_cast<uint32_t>(Alutype::kBitwise)) {
+        oporg = detail::get(H, IgrpHdrField::kOpcnt, g, 3);
+        end = detail::get(H, IgrpHdrField::kEnd, g, 3);
+        rpt = detail::get(H, IgrpHdrField::kRpt, g, 3);
+        atom = detail::get(H, IgrpHdrField::kAtom, g, 3);
+      } else if (alutype != static_cast<uint32_t>(Alutype::kControl)) {
+        return fail("an ALU type that does not exist");
+      }
+    }
+    w0p = detail::get(H, IgrpHdrField::kW0p, g, header);
+    w1p = detail::get(H, IgrpHdrField::kW1p, g, header);
+    olchk = detail::get(H, IgrpHdrField::kOlchk, g, header);
+    if (rpt != 1 || atom || olchk) return fail("repeated, atomic or olchk groups are not modelled");
+    switch (static_cast<Cc>(cc)) {
+      case Cc::kE1Zx: exec_ = m_.pe; break;
+      case Cc::kE1Z1: exec_ = m_.pe && m_.p0; break;
+      case Cc::kExZx: exec_ = true; break;
+      case Cc::kE1Z0: exec_ = m_.pe && !m_.p0; break;
+      default: return fail("a condition code that does not exist");
+    }
+    if (!exec_) ++m_.skipped_groups;
+    uint32_t pos = header;
+    auto rem = [&](uint32_t at) { return at <= total ? total - at : 0u; };
+
+    if (ext && alutype == static_cast<uint32_t>(Alutype::kControl)) {
+      const uint32_t ctrlop = detail::get(H, IgrpHdrField::kCtrlop, g, 3);
+      const uint32_t misc = detail::get(H, IgrpHdrField::kMiscctl, g, 3);
+      if (ctrlop == static_cast<uint32_t>(Ctrlop::kCnd)) return cnd(g, total, da, misc, w0p, w1p, consumed);
+      if (da != 0 || w0p || w1p) return fail("a control group with operands");
+      if (ctrlop == static_cast<uint32_t>(Ctrlop::kWdf)) {
+        for (uint32_t i = 0; i < UscMachine::kTemps; ++i) m_.temp_pending[i] = false;   // the model has one counter in use (DRC0)
+        if (misc != 0) return fail("WDF on a counter the program never used");
+        ++m_.wdf_groups;
+      } else if (ctrlop == static_cast<uint32_t>(Ctrlop::kNop)) {
+        if (pos >= total || g[pos] != 0) return fail("a NOP with reserved bits set");
+        pos += 1;
+        if (misc) m_.ended = true;
+      } else {
+        return fail("a control operation the model does not run");
+      }
+      if (!padding(g, pos, total)) return false;
+      *consumed = total;
+      return true;
+    }
+
+    if (ext && alutype == static_cast<uint32_t>(Alutype::kBitwise)) return bitwise(g, total, da, oporg, w0p, w1p, end, consumed);
+
+    const bool has_p0 = oporg == 0 || oporg == 3 || oporg == 4 || oporg == 5 || oporg == 6 || oporg == 7;
+    const bool has_p1 = oporg == 3 || oporg == 5 || oporg == 7;
+    const bool has_p2 = oporg == 1 || oporg == 4 || oporg == 5 || oporg == 6 || oporg == 7;
+    const bool has_be = oporg == 2 || oporg == 6 || oporg == 7;
+
+    // Backend.
+    uint32_t be_variant = 0xFFFF, be_off = 0;
+    if (has_be) {
+      static const uint32_t kBe[] = {static_cast<uint32_t>(BackendVariant::kUvswWriteImm), static_cast<uint32_t>(BackendVariant::kUvswWriteEmitEndtaskImm),
+                                     static_cast<uint32_t>(BackendVariant::kUvswEmitEndtask), static_cast<uint32_t>(BackendVariant::kFitr),
+                                     static_cast<uint32_t>(BackendVariant::kVistestDepthf)};
+      be_variant = detail::match(BitSet::kBackend, kBe, 5, g + pos, rem(pos));
+      if (be_variant == 0xFFFF) return fail("a backend instruction the model does not run");
+      be_off = pos;
+      pos += usc_variants(BitSet::kBackend)[be_variant].bytes;
+    }
+    // Phase 2: move, test, pack, in that order, up to `da`.
+    uint32_t mov_v = 0xFFFF, mov_off = 0, tst_v = 0xFFFF, tst_off = 0, pck_off = 0;
+    bool pck = false;
+    if (has_p2) {
+      static const uint32_t kMov[] = {static_cast<uint32_t>(MainVariant::kMovc), static_cast<uint32_t>(MainVariant::kMovcExt)};
+      static const uint32_t kTst[] = {static_cast<uint32_t>(MainVariant::kTst), static_cast<uint32_t>(MainVariant::kTstExt)};
+      static const uint32_t kPck[] = {static_cast<uint32_t>(MainVariant::kPck)};
+      if (pos < da) {
+        mov_v = detail::match(BitSet::kMain, kMov, 2, g + pos, da - pos);
+        if (mov_v != 0xFFFF) { mov_off = pos; pos += usc_variants(BitSet::kMain)[mov_v].bytes; }
+      }
+      if (pos < da) {
+        tst_v = detail::match(BitSet::kMain, kTst, 2, g + pos, da - pos);
+        if (tst_v != 0xFFFF) { tst_off = pos; pos += usc_variants(BitSet::kMain)[tst_v].bytes; }
+      }
+      if (pos < da) {
+        if (detail::match(BitSet::kMain, kPck, 1, g + pos, da - pos) != 0xFFFF) { pck = true; pck_off = pos; pos += 2; }
+      }
+      if (mov_v == 0xFFFF && tst_v == 0xFFFF && !pck) return fail("phase 2 announced and empty");
+    }
+    if (pos != da) return fail("the decode-assist offset does not point past phase 2");
+    static const uint32_t kAlu[] = {static_cast<uint32_t>(MainVariant::kFadd), static_cast<uint32_t>(MainVariant::kFmul),
+                                    static_cast<uint32_t>(MainVariant::kSngl), static_cast<uint32_t>(MainVariant::kSnglExt),
+                                    static_cast<uint32_t>(MainVariant::kUpck), static_cast<uint32_t>(MainVariant::kInt3264),
+                                    static_cast<uint32_t>(MainVariant::kInt3264Ext), static_cast<uint32_t>(MainVariant::kFmad),
+                                    static_cast<uint32_t>(MainVariant::kFmadExt)};
+    uint32_t p1_v = 0xFFFF, p1_off = 0, p0_v = 0xFFFF, p0_off = 0;
+    if (has_p1) {
+      p1_v = detail::match(BitSet::kMain, kAlu, 9, g + pos, rem(pos));
+      if (p1_v == 0xFFFF) return fail("a phase-1 instruction the model does not run");
+      p1_off = pos;
+      pos += usc_variants(BitSet::kMain)[p1_v].bytes;
+    }
+    if (has_p0) {
+      p0_v = detail::match(BitSet::kMain, kAlu, 9, g + pos, rem(pos));
+      if (p0_v == 0xFFFF) return fail("a phase-0 instruction the model does not run");
+      p0_off = pos;
+      pos += usc_variants(BitSet::kMain)[p0_v].bytes;
+    }
+    // Which source blocks are there: phase 0, a pack alone and the backend read the lower triple; phase 1 and FITR the upper one.
+    const bool fitr = be_variant == static_cast<uint32_t>(BackendVariant::kFitr);
+    const bool uvsw_reads = be_variant == static_cast<uint32_t>(BackendVariant::kUvswWriteImm) ||
+                            be_variant == static_cast<uint32_t>(BackendVariant::kUvswWriteEmitEndtaskImm) ||
+                            be_variant == static_cast<uint32_t>(BackendVariant::kVistestDepthf);
+    const bool lower = has_p0 || pck || uvsw_reads || fitr;
+    const bool upper = has_p1 || fitr;
+    Operand s[6];
+    bool mux = false;
+    uint32_t mux_value = 0, used = 0;
+    if (lower) {
+      if (!sources(g + pos, rem(pos), false, s, &mux, &mux_value, &used)) return false;
+      pos += used;
+    }
+    if (upper) {
+      bool unused_mux = false;
+      uint32_t unused_value = 0;
+      if (!sources(g + pos, rem(pos), true, s + 3, &unused_mux, &unused_value, &used)) return false;
+      pos += used;
+    }
+    if (pos >= total) return fail("no ISS byte");
+    const uint8_t iss = g[pos++];
+    Operand dst;
+    if (w1p) return fail("W1 destinations are not modelled");
+    if (w0p) {
+      static const uint32_t kDst[] = {static_cast<uint32_t>(DstVariant::k11b6i), static_cast<uint32_t>(DstVariant::k13b11i)};
+      const uint32_t v = detail::match(BitSet::kDst, kDst, 2, g + pos, rem(pos));
+      if (v == 0xFFFF) return fail("a destination block the model does not recognise");
+      const uint32_t len = usc_variants(BitSet::kDst)[v].bytes;
+      dst.valid = true;
+      if (v == static_cast<uint32_t>(DstVariant::k11b6i)) {
+        dst.bank = detail::get(BitSet::kDst, DstField::kDbN1bitB0, g + pos, len);
+        dst.index = detail::get(BitSet::kDst, DstField::kDN6bitB0, g + pos, len);
+      } else {
+        dst.bank = detail::get(BitSet::kDst, DstField::kDbN3bitB1, g + pos, len);
+        dst.index = detail::get(BitSet::kDst, DstField::kDN11bitB1, g + pos, len);
+      }
+      pos += len;
+    }
+    if (!padding(g, pos, total)) return false;
+    if (!exec_) {
+      if (end) m_.ended = true;
+      *consumed = total;
+      return true;
+    }
+
+    // Execute.
+    const uint32_t is5 = (iss >> 6) & 3, is4 = (iss >> 4) & 3, is3 = (iss >> 2) & 3, is2 = (iss >> 1) & 1, is1 = iss & 1;
+    uint32_t is0v = 0;
+    bool fte_valid = false;
+    if (mux) {
+      static const uint32_t kSel[6] = {0, 3, 4, 5, 1, 2};   // is0_sel: s0, s3, s4, s5, s1, s2
+      if (mux_value > 5) return fail("an IS0 selector out of range");
+      if (!read(s[kSel[mux_value]], &is0v)) return false;
+      fte_valid = true;
+    }
+    uint32_t ft0 = 0, ft1 = 0, ft2 = 0;
+    bool ft0_valid = false, ft1_valid = false, ft2_valid = false;
+    bool direct_w0 = false;
+    uint32_t w0v = 0;
+    is0_ = is0v;
+    is0_valid_ = fte_valid;
+    madd64_ = false;
+    if (has_p0) {
+      if (!alu(g + p0_off, p0_v, usc_variants(BitSet::kMain)[p0_v].bytes, s, &ft0, &direct_w0, &w0v)) return false;
+      ft0_valid = !direct_w0;
+      if (madd64_) is0v = madd64_high_;   // FTE holds the high word
+    }
+    if (has_p1) {
+      bool d = false;
+      uint32_t unused = 0;
+      if (!alu(g + p1_off, p1_v, usc_variants(BitSet::kMain)[p1_v].bytes, s + 3, &ft1, &d, &unused)) return false;
+      if (d) return fail("a complex operation in phase 1 (not used by the backend)");
+      ft1_valid = true;
+    }
+    auto sel = [&](uint32_t which, uint32_t* v) -> bool {   // 0 ft0, 1 ft1, 2 ft2, 3 fte
+      const bool ok[4] = {ft0_valid, ft1_valid, ft2_valid, fte_valid};
+      const uint32_t vals[4] = {ft0, ft1, ft2, is0v};
+      if (which > 3 || !ok[which]) return fail("an internal source selects a feed-through nothing wrote");
+      *v = vals[which];
+      return true;
+    };
+    if (pck) {
+      const uint32_t len = 2;
+      const uint8_t* pp = g + pck_off;
+      const uint32_t fmt = detail::get(BitSet::kMain, MainField::kPckFormat, pp, len);
+      if (detail::get(BitSet::kMain, MainField::kProg, pp, len) || detail::get(BitSet::kMain, MainField::kScale, pp, len))
+        return fail("a pack form the model does not run");
+      const bool rtz = detail::get(BitSet::kMain, MainField::kRtz, pp, len);
+      if (fmt == static_cast<uint32_t>(PckFormat::kZero)) {
+        ft2 = 0;
+      } else {
+        uint32_t in = 0;
+        if (!sel(is3 == 2 ? 3 : is3, &in)) return false;   // is3_sel: ft0, ft1, -, fte
+        if (is3 == 2) return fail("an IS3 selector that does not exist");
+        const float x = bitsf(in);
+        if (!rtz) return fail("pack rounding other than toward zero is not modelled");
+        if (fmt == static_cast<uint32_t>(PckFormat::kS32)) {
+          ft2 = isnan(x) ? 0u : x >= 2147483647.0f ? 0x7FFFFFFFu : x <= -2147483648.0f ? 0x80000000u : static_cast<uint32_t>(static_cast<int32_t>(x));
+        } else if (fmt == static_cast<uint32_t>(PckFormat::kU32)) {
+          ft2 = isnan(x) || x <= 0 ? 0u : x >= 4294967295.0f ? 0xFFFFFFFFu : static_cast<uint32_t>(x);
+        } else {
+          return fail("a pack format the model does not run");
+        }
+      }
+      ft2_valid = true;
+    }
+    bool ftt = false;
+    if (tst_v != 0xFFFF) {
+      const uint32_t len = usc_variants(BitSet::kMain)[tst_v].bytes;
+      const uint8_t* tp = g + tst_off;
+      const bool text = tst_v == static_cast<uint32_t>(MainVariant::kTstExt);
+      const uint32_t op = text ? detail::get(BitSet::kMain, MainField::kTstOp4bit, tp, len) : detail::get(BitSet::kMain, MainField::kTstOp3bit, tp, len);
+      const uint32_t type = text ? detail::get(BitSet::kMain, MainField::kTstType, tp, len) : 0;
+      const bool pwen = detail::get(BitSet::kMain, MainField::kPwenTst, tp, len) == 1;
+      if (text && detail::get(BitSet::kMain, MainField::kTstElem, tp, len)) return fail("element tests are not modelled");
+      uint32_t a = 0, b = 0;
+      if (!sel(is1 ? 3 : 0, &a)) return false;
+      const bool two = op >= static_cast<uint32_t>(TstOp::kE);
+      if (two && !sel(is2 ? 3 : 1, &b)) return false;
+      int cmp = 0;   // -1, 0, 1, or 2 for unordered
+      if (type == static_cast<uint32_t>(TstType::kF32)) {
+        const float x = bitsf(a), y = two ? bitsf(b) : 0.0f;
+        cmp = (isnan(x) || isnan(y)) ? 2 : x < y ? -1 : x > y ? 1 : 0;
+      } else if (type == static_cast<uint32_t>(TstType::kU32)) {
+        const uint32_t y = two ? b : 0;
+        cmp = a < y ? -1 : a > y ? 1 : 0;
+      } else if (type == static_cast<uint32_t>(TstType::kS32)) {
+        const int32_t x = static_cast<int32_t>(a), y = two ? static_cast<int32_t>(b) : 0;
+        cmp = x < y ? -1 : x > y ? 1 : 0;
+      } else {
+        return fail("a test type the model does not run");
+      }
+      switch (static_cast<TstOp>(op)) {
+        case TstOp::kZ: case TstOp::kE: ftt = cmp == 0; break;
+        case TstOp::kGz: case TstOp::kG: ftt = cmp == 1; break;
+        case TstOp::kGez: case TstOp::kGe: ftt = cmp == 1 || cmp == 0; break;
+        case TstOp::kNe: ftt = cmp != 0; break;
+        case TstOp::kL: ftt = cmp == -1; break;
+        case TstOp::kLe: ftt = cmp == -1 || cmp == 0; break;
+        default: return fail("a test the model does not run");
+      }
+      if (pwen) m_.p0 = ftt;
+    }
+    // W0.
+    uint32_t w0 = 0;
+    bool w0_valid = false;
+    if (mov_v != 0xFFFF) {
+      if (tst_v == 0xFFFF) return fail("a conditional move without a test");
+      if (mov_v != static_cast<uint32_t>(MainVariant::kMovc)) return fail("an extended conditional move (not used by the backend)");
+      const uint32_t movw0 = detail::get(BitSet::kMain, MainField::kMovw0, g + mov_off, 1);
+      if (!sel(ftt ? movw0 : is4, &w0)) return false;
+      w0_valid = true;
+    } else if (direct_w0) {
+      w0 = w0v;
+      w0_valid = true;
+    } else if (has_p0 || has_p2 || uvsw_reads) {
+      if (!sel(is4, &w0)) return false;
+      w0_valid = true;
+    }
+    (void)is5;
+    // Backend.
+    if (has_be) {
+      const uint8_t* bp = g + be_off;
+      const uint32_t len = usc_variants(BitSet::kBackend)[be_variant].bytes;
+      switch (static_cast<BackendVariant>(be_variant)) {
+        case BackendVariant::kUvswWriteImm:
+        case BackendVariant::kUvswWriteEmitEndtaskImm: {
+          if (detail::get(BitSet::kBackend, BackendField::kDsel, bp, len) != 0) return fail("UVSW of W1 (not used)");
+          const uint32_t addr = detail::get(BitSet::kBackend, BackendField::kImmAddrUvsw, bp, len);
+          if (!w0_valid) return fail("UVSW with no W0");
+          m_.vo[addr] = w0;
+          m_.vo_written[addr] = true;
+          ++m_.uvsw_groups;
+          if (be_variant == static_cast<uint32_t>(BackendVariant::kUvswWriteEmitEndtaskImm)) m_.endtask = true;
+          break;
+        }
+        case BackendVariant::kUvswEmitEndtask:
+          m_.endtask = true;
+          break;
+        case BackendVariant::kVistestDepthf:
+          // UscSemantics section 10: depth feedback from W0.
+          if (!w0_valid) return fail("DEPTHF with no W0");
+          if (m_.depthf_groups != 0) return fail("a second DEPTHF in one instance");
+          m_.depth = w0;
+          ++m_.depthf_groups;
+          break;
+        case BackendVariant::kFitr: {
+          const bool p = detail::get(BitSet::kBackend, BackendField::kPFitr, bp, len);
+          if (detail::get(BitSet::kBackend, BackendField::kDrc, bp, len) != 0 || detail::get(BitSet::kBackend, BackendField::kSatFitr, bp, len) ||
+              detail::get(BitSet::kBackend, BackendField::kIterMode, bp, len) != 0)
+            return fail("a FITR form the model does not run");
+          const uint32_t count = detail::get(BitSet::kBackend, BackendField::kCountFitr, bp, len);
+          if (!s[0].valid || s[0].bank != static_cast<uint32_t>(Regbank::kCoeff) || !s[3].valid || s[3].bank != static_cast<uint32_t>(Regbank::kTemp))
+            return fail("FITR operands of the wrong banks");
+          if (p && (!s[2].valid || s[2].bank != static_cast<uint32_t>(Regbank::kCoeff))) return fail("FITRP without a W coefficient register");
+          for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t c0 = s[0].index + 4 * k;
+            if (c0 + 2 >= UscMachine::kCoeff || s[3].index + k >= UscMachine::kTemps) return fail("FITR out of range");
+            float v = bitsf(m_.coeff[c0]) * m_.x + bitsf(m_.coeff[c0 + 1]) * m_.y + bitsf(m_.coeff[c0 + 2]);
+            if (p) {
+              const uint32_t w = s[2].index;
+              v /= bitsf(m_.coeff[w]) * m_.x + bitsf(m_.coeff[w + 1]) * m_.y + bitsf(m_.coeff[w + 2]);
+            }
+            m_.temp[s[3].index + k] = fbits(v);
+            m_.temp_defined[s[3].index + k] = true;
+            m_.temp_pending[s[3].index + k] = true;
+          }
+          ++m_.fitr_groups;
+          break;
+        }
+        default:
+          return fail("a backend instruction the model does not run");
+      }
+    }
+    if (dst.valid) {
+      if (!w0_valid) return fail("a destination with nothing in W0");
+      if (!write(dst, w0)) return false;
+    }
+    if (end) m_.ended = true;
+    *consumed = total;
+    return true;
+  }
+
+  // A bitwise group (UscSemantics section 1 and 8): phases 2, 1, 0 in that order up to `da`, the lower sources when phase 0 is there, the
+  // upper ones when phase 1 or 2 is, no ISS, then the destination. Phase 0 passes S2 to FT2 (only the all-bypass form is modelled), phase 1
+  // FT4 = FT2 op S3, phase 2 FT5 = FT4 shifted by S4; W0 takes the output of the last phase present. A shift count above 31 is refused, as
+  // the hardware's behaviour for it is not documented.
+  bool bitwise(const uint8_t* g, uint32_t total, uint32_t da, uint32_t opcnt, uint32_t w0p, uint32_t w1p, uint32_t end, uint32_t* consumed) {
+    const BitSet B = BitSet::kBitwise;
+    const bool has_p0 = opcnt & static_cast<uint32_t>(Opcnt::kP0), has_p1 = opcnt & static_cast<uint32_t>(Opcnt::kP1),
+               has_p2 = opcnt & static_cast<uint32_t>(Opcnt::kP2);
+    if (opcnt == 0) return fail("a bitwise group with no phase");
+    uint32_t pos = 3;
+    auto rem = [&](uint32_t at) { return at <= total ? total - at : 0u; };
+    uint32_t p2_off = 0, p1_off = 0, p0_off = 0;
+    if (has_p2) {
+      static const uint32_t kP2[] = {static_cast<uint32_t>(BitwiseVariant::kPhase2)};
+      if (detail::match(B, kP2, 1, g + pos, rem(pos)) == 0xFFFF) return fail("a bitwise phase-2 instruction the model does not recognise");
+      p2_off = pos++;
+    }
+    if (has_p1) {
+      static const uint32_t kP1[] = {static_cast<uint32_t>(BitwiseVariant::kPhase1)};
+      if (detail::match(B, kP1, 1, g + pos, rem(pos)) == 0xFFFF) return fail("a bitwise phase-1 instruction the model does not recognise");
+      p1_off = pos++;
+    }
+    if (has_p0) {
+      static const uint32_t kP0[] = {static_cast<uint32_t>(BitwiseVariant::kPhase0Src)};
+      if (detail::match(B, kP0, 1, g + pos, rem(pos)) == 0xFFFF) return fail("a bitwise phase-0 form the model does not run (immediates)");
+      p0_off = pos++;
+    }
+    if (pos != da) return fail("the decode-assist offset does not point past the bitwise phases");
+    Operand s[6];
+    bool mux = false;
+    uint32_t mux_value = 0, used = 0;
+    if (has_p0) {
+      if (!sources(g + pos, rem(pos), false, s, &mux, &mux_value, &used)) return false;
+      if (mux && mux_value != 0) return fail("an IS0 selector in a bitwise group");
+      pos += used;
+    }
+    if (has_p1 || has_p2) {
+      if (!sources(g + pos, rem(pos), true, s + 3, &mux, &mux_value, &used)) return false;
+      pos += used;
+    }
+    if (w1p) return fail("W1 destinations are not modelled");
+    Operand dst;
+    if (w0p && !destination(g, &pos, total, &dst)) return false;
+    if (!padding(g, pos, total)) return false;
+    if (!exec_) {
+      if (end) m_.ended = true;
+      *consumed = total;
+      return true;
+    }
+
+    uint32_t ft2 = 0, ft4 = 0, ft5 = 0;
+    bool ft2_valid = false, ft4_valid = false, ft5_valid = false;
+    if (has_p0) {
+      const uint8_t* p = g + p0_off;
+      if (detail::get(B, BitwiseField::kCountOp, p, 1) != static_cast<uint32_t>(CountOp::kByp) ||
+          detail::get(B, BitwiseField::kBitmaskSrcOp, p, 1) != static_cast<uint32_t>(BitmaskSrcOp::kByp) ||
+          detail::get(B, BitwiseField::kShift1Op, p, 1) != static_cast<uint32_t>(Shift1Op::kByp))
+        return fail("a bitwise phase-0 operation the model does not run");
+      if (!read(s[2], &ft2)) return false;
+      ft2_valid = true;
+    }
+    if (has_p1) {
+      const uint8_t* p = g + p1_off;
+      if (detail::get(B, BitwiseField::kMska, p, 1) || detail::get(B, BitwiseField::kMskb, p, 1)) return fail("masked logical operands are not modelled");
+      if (!ft2_valid) return fail("a logical operation on an FT2 nothing wrote");
+      uint32_t b = 0;
+      if (!read(s[3], &b)) return false;
+      switch (static_cast<LogicalOp>(detail::get(B, BitwiseField::kLogicalOp, p, 1))) {
+        case LogicalOp::kOr: ft4 = ft2 | b; break;
+        case LogicalOp::kAnd: ft4 = ft2 & b; break;
+        case LogicalOp::kXor: ft4 = ft2 ^ b; break;
+        case LogicalOp::kNor: ft4 = ~(ft2 | b); break;
+        case LogicalOp::kNand: ft4 = ~(ft2 & b); break;
+        case LogicalOp::kXnor: ft4 = ~(ft2 ^ b); break;
+        default: return fail("a logical operation the model does not run");
+      }
+      ft4_valid = true;
+    }
+    if (has_p2) {
+      const uint8_t* p = g + p2_off;
+      if (detail::get(B, BitwiseField::kPwen, p, 1)) return fail("predicate writes are not modelled");
+      if (!ft4_valid) return fail("a shift of an FT4 nothing wrote");
+      uint32_t n = 0;
+      if (!read(s[4], &n)) return false;
+      if (n > 31) return fail("a shift count above 31 (undocumented)");
+      switch (static_cast<Shift2Op>(detail::get(B, BitwiseField::kShift2Op, p, 1))) {
+        case Shift2Op::kLsl: ft5 = ft4 << n; break;
+        case Shift2Op::kShr: ft5 = ft4 >> n; break;
+        case Shift2Op::kRol: ft5 = n == 0 ? ft4 : (ft4 << n) | (ft4 >> (32 - n)); break;
+        case Shift2Op::kAsrTwb: ft5 = static_cast<uint32_t>(static_cast<int32_t>(ft4) >> n); break;
+        default: return fail("a second-shift operation the model does not run");
+      }
+      ft5_valid = true;
+    }
+    if (dst.valid) {
+      if (!ft4_valid && !ft5_valid) return fail("a bitwise destination with nothing in W0");
+      if (!write(dst, ft5_valid ? ft5 : ft4)) return false;
+    }
+    ++m_.bitwise_groups;
+    if (end) m_.ended = true;
+    *consumed = total;
+    return true;
+  }
+
+  // A CND control group: the instruction byte, the lower sources (S0 the mask count, S2 the new count for sm), the destination W0.
+  bool cnd(const uint8_t* g, uint32_t total, uint32_t da, uint32_t misc, uint32_t w0p, uint32_t w1p, uint32_t* consumed) {
+    const BitSet C = BitSet::kCtrl;
+    uint32_t pos = 3;
+    if (misc != 0) return fail("a CND with miscellaneous control bits");
+    static const uint32_t kCnd[] = {static_cast<uint32_t>(CtrlVariant::kCnd)};
+    if (detail::match(C, kCnd, 1, g + pos, pos < total ? total - pos : 0u) == 0xFFFF) return fail("a CND instruction with reserved bits set");
+    const uint8_t* ip = g + pos;
+    pos += 1;
+    if (da != pos) return fail("the decode-assist offset of a CND group is wrong");
+    Operand s[3];
+    bool mux = false;
+    uint32_t mux_value = 0, used = 0;
+    if (!sources(g + pos, pos < total ? total - pos : 0u, false, s, &mux, &mux_value, &used)) return false;
+    if (mux && mux_value != 0) return fail("an IS0 selector in a control group");
+    pos += used;
+    if (w1p || !w0p) return fail("a CND without exactly its W0 destination");
+    Operand dst;
+    if (!destination(g, &pos, total, &dst)) return false;
+    if (!padding(g, pos, total)) return false;
+    ++m_.cnd_groups;
+    if (!exec_) {
+      *consumed = total;
+      return true;
+    }
+    const uint32_t adjust = detail::get(C, CtrlField::kAdjust, ip, 1);
+    bool c = false;
+    switch (static_cast<Pcnd>(detail::get(C, CtrlField::kPcnd, ip, 1))) {
+      case Pcnd::kAlways: c = true; break;
+      case Pcnd::kP0True: c = m_.p0; break;
+      case Pcnd::kNever: c = false; break;
+      case Pcnd::kP0False: c = !m_.p0; break;
+    }
+    uint32_t count = 0;
+    if (!read(s[0], &count)) return false;
+    switch (static_cast<Cndinst>(detail::get(C, CtrlField::kCndinst, ip, 1))) {
+      case Cndinst::kSt:
+        if (c && count == 0) { m_.pe = true; } else { count += adjust; m_.pe = false; }
+        break;
+      case Cndinst::kEf:
+        if (count == 0) { count += adjust; m_.pe = adjust == 0; }
+        else if (c && count == 1) { count = 0; m_.pe = true; }
+        else { m_.pe = false; }
+        break;
+      case Cndinst::kSm: {
+        uint32_t n = 0;
+        if (!read(s[2], &n)) return false;
+        if (c && count == 0) { count = n; m_.pe = n == 0; } else { m_.pe = count == 0; }
+        break;
+      }
+      case Cndinst::kEnd:
+        if (count > adjust) { count -= adjust; m_.pe = false; } else { count = 0; m_.pe = true; }
+        break;
+      default:
+        return fail("a CND instruction the model does not run (loops and calls)");
+    }
+    if (!write(dst, count)) return false;
+    *consumed = total;
+    return true;
+  }
+
+  bool destination(const uint8_t* g, uint32_t* pos, uint32_t total, Operand* dst) {
+    static const uint32_t kDst[] = {static_cast<uint32_t>(DstVariant::k11b6i), static_cast<uint32_t>(DstVariant::k13b11i)};
+    const uint32_t at = *pos;
+    const uint32_t v = detail::match(BitSet::kDst, kDst, 2, g + at, at <= total ? total - at : 0u);
+    if (v == 0xFFFF) return fail("a destination block the model does not recognise");
+    const uint32_t len = usc_variants(BitSet::kDst)[v].bytes;
+    dst->valid = true;
+    if (v == static_cast<uint32_t>(DstVariant::k11b6i)) {
+      dst->bank = detail::get(BitSet::kDst, DstField::kDbN1bitB0, g + at, len);
+      dst->index = detail::get(BitSet::kDst, DstField::kDN6bitB0, g + at, len);
+    } else {
+      dst->bank = detail::get(BitSet::kDst, DstField::kDbN3bitB1, g + at, len);
+      dst->index = detail::get(BitSet::kDst, DstField::kDN11bitB1, g + at, len);
+    }
+    *pos = at + len;
+    return true;
+  }
+
+  // One 0xFF for an odd body, then alignment padding: 0xF0 | (bytes / 2) and bytes - 1 of 0xFF.
+  bool padding(const uint8_t* g, uint32_t pos, uint32_t total) {
+    if (pos > total) return fail("a group longer than its length field");
+    if (pos & 1) {
+      if (g[pos] != 0xFF) return fail("odd-length padding is not 0xFF");
+      ++pos;
+    }
+    if (pos == total) return true;
+    const uint32_t extra = total - pos;
+    if (g[pos] != (0xF0 | (extra / 2))) return fail("alignment padding of the wrong length");
+    for (uint32_t k = 1; k < extra; ++k) {
+      if (g[pos + k] != 0xFF) return fail("alignment padding is not 0xFF");
+    }
+    return true;
+  }
+
+  UscMachine& m_;
+  uint32_t is0_ = 0, madd64_high_ = 0;
+  bool is0_valid_ = false, madd64_ = false;
+  bool exec_ = true;   // the current group runs (its cc against Pe and P0)
+};
+
+}  // namespace pvrroguetest

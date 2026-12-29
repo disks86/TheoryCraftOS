@@ -7,9 +7,10 @@ in QEMU** (QEMU has no Utgard machine): everything is validated against the devi
 document. The unit is in progress: the per-unit register layer (A, B, C1-C4), the device that drives it (C5-C7, H: resources, job queues, interrupts,
 recovery, runtime PM, suspend/resume, frequency scaling), the performance counters (I), the command streams and tiling (D), the rendering state (E),
 the GP and PP instruction encodings with their program validators (F1, F2), the TGSI vertex compiler (F3) and fragment compiler with spilling (F4,
-F4b) behind one `IShaderBackend`, and the registration (G2) are done. It registers every compatible of 1.2 and its instance runs the GPU (`status()`
-names model, PP count, revision, interrupts or polling, and the clock range) and offers the shader backend for both stages; `graphics::IGraphicsDevice`
-(G1) is not written, so nothing draws through it yet.
+F4b) behind one `IShaderBackend`, the 3D device `graphics::IGraphicsDevice` (G1) and the registration (G2) are done. It registers every compatible
+of 1.2 and its instance runs the GPU (`status()` names model, PP count, revision, interrupts or polling, and the clock range), offers the shader
+backend for both stages and, in builds whose compiler takes the interface header (host builds; not the AArch64 kernel yet, R5), the graphics device,
+whose frames run end to end on the board model with the job model `tests/FakeMaliUtgardRenderer.hpp`.
 
 ## Checklist
 
@@ -191,10 +192,21 @@ MaliUtgard.md.
   every spill instruction, more than 64 slots refused, memory failure at every allocation of the spill path.
 
 ### G. Upper interface and registration
-- [ ] G1 `graphics::IGraphicsDevice` (`MaliUtgardGraphicsDevice`): buffers, images, shader modules, pipelines, command buffers on the
-  GP/PP job path; feature bits only for what is complete.
-  Must also own the two section 16 rows that concern draws (moved here from J1): Mali-400 r0p0/r0p1 points after degenerate triangles (the
-  full-screen transparent quad between the draws) and the last attribute stream crossing a 16-byte boundary (vec4 streams, default strides).
+- [x] G1 `graphics::IGraphicsDevice` (`MaliUtgardGraphicsDevice`): buffers and images in the device's own address space (`create_buffer`;
+  attachments linear, sampled-only images 16x16 u-interleaved, 9.6), shader modules through `MaliUtgardShaderBackend` (GP compiler for vertex, PP
+  compiler for fragment programs), pipelines (attribute streams, varying linking into vec4 fp32 slots at 16-byte steps, the GP uniform buffer of
+  11.2 with the literal rows, the RSW of 11.5 from the PP target words), command buffers turned into parts of one GP job (VS list 10.3, PLBU list
+  10.4 with the job head, the reload draws of 11.10 and fill draws for a plane cleared while the other is kept) and one PP job (frame 11.7, WB
+  11.9, per-PP tile streams 10.7 on Mali-400, DLBU 5.7 or per-PP streams through BCAST on Mali-450 (`GdLimits::dlbu`), the fragment stack from
+  `pp_target::kStackSlots`), `submit_gp` then `submit_pp` with `after_gp`, waited on their fences. A part ends when its lists, data region or
+  draw count are full and the next part reloads. Feature bits: blend state with the constant, lines, address modes, multisample (4x). Section 18
+  items 4-7 run end to end in `MaliUtgardGraphicsDeviceTest`: the PP clear job on every Mali-400 PP, through BCAST with tile streams and through
+  the DLBU on Mali-450, the first triangle against a reference rasterization (both colour formats, culling, interpolation), textures (linear and
+  tiled, nearest and linear, address modes), blending, depth/stencil write-back and reload, and 4x MSAA: per-sample coverage, depth and
+  stencil, the four write-back copies (MRT bits 0xF, MRT pitch), the per-sample reload when a pass is split (colour and depth/stencil), alpha to
+  coverage, and `resolve_image` (Average of a colour image) as a PP job whose program averages the four copies (`write_resolve_draw`), into
+  linear and tiled images, on Mali-400 and Mali-450. Also push constants in both stages, indexed draws, points and lines, and every failure
+  path (`GdFailure`). The two section 16 rows of the draw path are done (audit table).
 - [x] G2 `MaliUtgardRegistration.cpp`: every compatible of 1.2 (generic, vendor driver, SoC), the factory (needs an allocator, a clock and a
   platform device), an instance whose `start()` maps the node's region through `driver_register_space`, reads `operating-points`, starts the
   device and fails cleanly at each step with the step in `status()` ("did not start: clock core (failed)", "not supported: Mali-200 is not
@@ -264,7 +276,8 @@ MaliUtgard.md.
 | PP shader model | `tests/FakeMaliUtgardPpShader.hpp` | (compiler test) | written from 11.4 and the Mesa facts under "Open gaps" |
 | 11.1-11.3 (TGSI vertex compiler) | `MaliUtgardGpCompiler.hpp/.cpp` | `MaliUtgardGpCompilerTest` | complete against the GP model |
 | GP shader model | `tests/FakeMaliUtgardGpShader.hpp` | (GP compiler test) | written from 11.3; its readings under "Open gaps" |
-| (not yet) | `IGraphicsDevice` | | G1 |
+| 4.3 of the contract, 10, 11, 18 items 4-7 (`graphics::IGraphicsDevice`) | `MaliUtgardGraphicsDevice.hpp/.cpp` (with `write_resolve_draw` in `MaliUtgardDescriptors`) | `MaliUtgardGraphicsDeviceTest`, `MaliUtgardDescriptorsTest` | complete against the job model; AArch64 kernel needs R5 |
+| GP/PP job model (VS and PLBU lists, binning, tiles, RSW, textures, 4x tile buffer, WB) | `tests/FakeMaliUtgardRenderer.hpp` | (graphics device test) | written from 9.2, 9.6, 10.3-10.7, 11.1-11.10, 16; its own decisions are listed in its header and under "Open gaps" |
 
 ## Never run on hardware
 
@@ -274,7 +287,7 @@ written from the hardware document. The model validates the driver against the d
 How the kernel reaches the unit: on AArch64, `arch::driver_units_bringup` runs `DriverHost::start_platform_devices` over the `FdtPlatformBus`;
 the GPU node matches `mali-utgard` by its compatible, and the boot log shows one line with the instance's `status()`, e.g. `running: Mali-400 MP2
 r1p1, interrupts, core clock 200-400 MHz`, or the step that failed. No other architecture's image has the unit. The instance offers the vertex
-and fragment compilers through `shader_backend()` while it runs; no graphics device consumes them yet (G1).
+and fragment compilers through `shader_backend()` while it runs, and `graphics_device()` in host builds (on AArch64 after R5).
 
 ## Open gaps
 
@@ -298,6 +311,11 @@ and fragment compilers through `shader_backend()` while it runs; no graphics dev
 | Counter values per job | Whether the GP/PP counters restart at the job start or at the enable is not documented; the unit programs them before each start and reads them after the job, as the vendor driver does. The model restarts them at the start. Soft and hard resets are assumed to leave the counter registers alone. |
 | L2 counter read-and-restart | Counts between the VAL read and the VAL = 0 write are lost (a few cycles per read). |
 | Counter limits | The limit-enable bit's position is unknown (19); limits are never programmed and `PERF_CNT_n_LIMIT` interrupts cannot occur from the driver's setup. |
+| 4x sample positions | The document gives none; the job model uses Direct3D's standard 4x pattern and the tests compare against it. `DeviceInfo::d3d_sample_order` stays false. On hardware, check edge pixels of a resolved triangle. |
+| Multisample off on a 4x pass | 11.5 has only the multisample field (0xD whenever the frame has samples, Mesa); no mode gives a triangle all-or-nothing coverage by the pixel centre on a 4x frame, so the device refuses triangles of a pipeline without `multisample` on a 4x pass (`GdFailure::Unsupported`). Points and lines are drawn with 0xD; the model covers all their samples by the centre, which hardware may not do. |
+| Alpha to coverage pattern | Which samples a partial alpha keeps is the hardware's; the model keeps the first round(alpha x 4) covered samples. |
+| Resolve by write-back downsampling | The WB "Target AA Format" encoding is unknown (11.9, 19); `resolve_image` averages the four per-sample copies with a fragment program instead (float16 arithmetic on the PP: within one unorm8 step). Depth resolve and the other resolve modes are not offered. |
+| MSAA field 0 on a 4x tile buffer | Not documented; the device never draws a triangle that way (above). The fill, reload and guard draws of a 4x pass carry 0xD. |
 | GP program validator | Rules that need the program's meaning (whether a value is read before a register store has become visible three instructions later, temporaries four later) are the compiler's (F3): the validator checks what the encoding alone shows. Blocks are taken to start at branch targets and after branches; that pipeline values do not cross block starts is the unit's reading of Mesa's per-block scheduling (11.3). |
 | Error dump (17) | Not offered: `failure()`, `last_fault()` and `job_counters()` give what the dump's frame-register chunks would. The binary `LIMA` dump format belongs to the Linux interface (R4). |
 | Mali-470 `max_blocks` | No source gives it (the vendor driver takes the PLB from user space); the unit uses the Mali-450 value 4096, as Mali-470 uses the Mali-450 layout (1.1). |
@@ -350,8 +368,8 @@ and fragment compilers through `shader_backend()` while it runs; no graphics dev
 | Imported buffers: offset 64-aligned, linear stride a multiple of 8 | `import_acceptable` | `MaliUtgardDescriptorsTest` |
 | Mali-450 VA space ends at 0xFFF00000 | `MaliUtgardAddressSpace` | `MaliUtgardUnitsTest` |
 | 32-bit physical addresses | every allocation `DmaZone::Below4G` | every device test (`DmaArena` checks the range) |
-| Mali-400 r0p0/r0p1 points after degenerate triangles | the draw path (G1) | not yet: G1 |
-| Mali-400 r0p0/r0p1 last attribute stream across 16 bytes | the draw path (G1) | not yet: G1 |
+| Mali-400 r0p0/r0p1 points after degenerate triangles (DX920 716303) | full-screen transparent quad (`write_fill_draw`, colour mask 0) between triangles and following points of a job (`MaliUtgardGraphicsDevice::try_emit`, `erratum_points_after_degenerate`) | `MaliUtgardGraphicsDeviceTest` (`test_errata`: with the model's emulation of the erratum, points are lost without the quad and drawn with it) |
+| Mali-400 r0p0/r0p1 last attribute stream across 16 bytes (DX920 724627) | the last stream copied as vec4 fp32 at stride 16 (`try_emit`, `erratum_last_attribute_stream`) | `MaliUtgardGraphicsDeviceTest` (`test_errata`: a Float3 stream at stride 12 reads garbage in the model without the copy, correctly with it) |
 | Mali-200 r0p4-r0p5 GP write ordering, r0p4 alignment, PP counters 28 and 46 | Mali-200 is refused at start (`products_match`, 19) | `MaliUtgardRegistrationTest` ("not supported: Mali-200 is not supported") |
 | Performance counter limit (two writes) | limits never enabled (`MaliUtgardPerfCounters`) | `MaliUtgardCountersTest` (no limit register written) |
 | PLBU viewport and screen size before the first draw | PLBU validator | `MaliUtgardCommandsTest` |
@@ -406,6 +424,17 @@ programs reach the GPU through `graphics::IGraphicsDevice` (G1) instead.
 - Why: Mesa's `lima` driver in a Linux process talks to the kernel only through these.
 - Without it: Linux programs get no Utgard acceleration; the device API is tested by the unit's device tests.
 
+### R5: the graphics interface header in the AArch64 kernel
+- File: `src/Graphics/Graphics3D/IGraphicsDevice.hpp` (and `CommandRecorder.hpp`)
+- Change: keep `float` members (clear values, viewports, blend constants, sampler LODs, point sizes) out of the structures the kernel compiles,
+  e.g. as their IEEE bit patterns (`uint32_t`) with float accessors only for user-mode code, so that a unit built with `-mgeneral-regs-only` can
+  include the header.
+- Why: the AArch64 kernel cannot compile the header, so `MaliUtgardGraphicsDevice` is compiled only where the header builds
+  (`MALI_UTGARD_GRAPHICS_DEVICE`, every non-AArch64 build) and the AArch64 instance's `graphics_device()` returns null. The device itself reads
+  every float as its bit pattern and computes with `emulation::softfloat`, so it needs no other change.
+- Without it: the GPU runs jobs and offers the shader backend on AArch64, but nothing there draws through `IGraphicsDevice`; the host tests cover
+  the device in full.
+
 ## How to check
 
 ```
@@ -416,7 +445,7 @@ python3 -I src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/generate_descripto
 python3 -I src/Hardware/GraphicsProcessingUnit/Arm/MaliUtgard/generate_shader_isa.py     # regenerates the GP and PP instruction fields
 ```
 
-Last clean run (2026-12-23): `compile aarch64: ok (23 sources, 0 warnings)`, all 14 tests passed, `driver-unit-check: MaliUtgard passed`.
+Last run (2026-12-28): `compile aarch64: ok (24 sources, 0 warnings)`, all 15 tests passed, `driver-unit-check: MaliUtgard passed`.
 
 Tests: `MaliUtgardCountersTest` (event tables against the document, exact counter writes, GP, Mali-400 and Mali-450 PP job counts, a failed job,
 L2 totals across a power cycle, the last 16 jobs), `MaliUtgardFrequencyTest` (OPP parser with every truncation and bit flip, the governor by
@@ -432,7 +461,10 @@ damage rectangles, stream decoding under every truncation and bit flip, DLBU wor
 decoders, both validators with every error, every truncation and every single-bit flip, the PLB sets with allocation failure at every
 point), `MaliUtgardDescriptorsTest` (field packer, conversions, vertex descriptors and GP output layout, uniforms, RSW, texture
 descriptors, PP frame, WB and the format table, static buffer and reload draws checked by the PLBU validator, u-interleave formula,
-tiling round trips, miptrees, import check), `MaliUtgardLayoutTest` (constants, layout, identification, interrupt names, discovery), `MaliUtgardUnitsTest` (PMU, L2, MMU,
+tiling round trips, miptrees, import check, the 4x resolve draw and its refusals), `MaliUtgardGraphicsDeviceTest` (frames through the device on the
+board model and the job model: clears on every PP, Mali-450 through the DLBU and through BCAST with tile streams, reload, the first triangle,
+textures, blending, depth/stencil, parts, push constants, indexed draws, points and lines, both draw-path errata, 4x MSAA with per-sample reload,
+alpha to coverage and resolves, every failure), `MaliUtgardLayoutTest` (constants, layout, identification, interrupt names, discovery), `MaliUtgardUnitsTest` (PMU, L2, MMU,
 address spaces, flush directory, allocation failure at every point, four threads), `MaliUtgardProcessorTest` (GP, PP, heap growth,
 BCAST/DLBU, merged line, timeouts), `MaliUtgardDeviceTest` (resources and their undo, start and every start failure, allocation failure
 at every point of start, GP and PP job flow with the exact MMU-switch writes, dependencies, heap growth and exhaustion, both recoveries

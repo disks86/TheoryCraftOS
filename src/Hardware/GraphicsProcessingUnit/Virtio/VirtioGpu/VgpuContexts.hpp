@@ -23,7 +23,8 @@
 // The rules the Linux layer enforces before anything is sent are checked here, so that a request the device would refuse (or that would
 // break another context) never goes out: contexts exist only with VIRGL (section 9); a context type other than 0 (virgl) needs CONTEXT_INIT
 // and a capset ID of at most 63 that the device reported; at most 64 rings; a debug name of at most 64 bytes; a ring index below the
-// context's ring count; a stream of 1 byte to 4 MiB (section 6: more is ERR_INVALID_PARAMETER).
+// context's ring count; a stream of at most 4 MiB (section 6: more is ERR_INVALID_PARAMETER). An empty inline stream is a SUBMIT_3D of size 0:
+// only its fence (the EXECBUFFER ioctl of section 17 sends one for size 0).
 //
 // SUBMIT_3D streams either travel inline in the request slot (up to kInlineStream bytes: copied, so the caller may reuse its buffer at
 // once) or as device-readable DMA segments the caller owns and keeps until the fence is done (or the device was reset). QEMU answers
@@ -86,6 +87,9 @@ class VgpuContexts {
   [[nodiscard]] VgpuStatus transfer_to_host_3d(const VgpuTransfer3d& transfer, bool fenced = false);
   // TRANSFER_FROM_HOST_3D: always fenced and waited for; then `backing` (the bytes the device wrote) is invalidated for the CPU (section 9).
   [[nodiscard]] VgpuStatus transfer_from_host_3d(const VgpuTransfer3d& transfer, ConstByteView backing);
+  // Either transfer, fenced, without waiting: the fence (0: not sent, *status says why). For a transfer from the host the caller invalidates
+  // the backing for the CPU once the fence is done.
+  uint64_t transfer_async(bool to_host, const VgpuTransfer3d& transfer, VgpuStatus* status);
 
   // SUBMIT_3D, fenced. `ring` -1: the global timeline; 0..num_rings-1: that ring of the context (FLAG_INFO_RING_IDX). Returns the fence (0:
   // not sent, *status says why). submit() copies a stream of up to kInlineStream bytes; submit_segments() chains the caller's DMA segments.
@@ -114,6 +118,7 @@ class VgpuContexts {
   int64_t find_locked(uint32_t ctx);
   [[nodiscard]] VgpuStatus resource_command(uint32_t type, uint32_t ctx, uint32_t resource);
   [[nodiscard]] VgpuStatus transfer(uint32_t type, const VgpuTransfer3d& transfer, bool fenced);
+  [[nodiscard]] VgpuStatus check_transfer(const VgpuTransfer3d& transfer);
   // Checks that the context exists and the ring is one of its rings.
   [[nodiscard]] VgpuStatus check_submit(uint32_t ctx, int32_t ring);
 

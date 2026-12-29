@@ -266,9 +266,7 @@ VgpuStatus VgpuResources::detach_backing(uint32_t id) {
   return run(request);
 }
 
-VgpuStatus VgpuResources::transfer_to_host_2d(uint32_t id, const VgpuRect& rect, uint64_t offset, bool fenced) {
-  if (id == 0) [[unlikely]] return VgpuStatus::BadRequest;
-  VgpuCommandBuffer<TransferToHost2d::kBytes> command(kCmdTransferToHost2d);
+static void write_transfer_2d(VgpuCommandBuffer<TransferToHost2d::kBytes>& command, uint32_t id, const VgpuRect& rect, uint64_t offset) {
   command.out().le32(rect.x);
   command.out().le32(rect.y);
   command.out().le32(rect.width);
@@ -276,10 +274,31 @@ VgpuStatus VgpuResources::transfer_to_host_2d(uint32_t id, const VgpuRect& rect,
   command.out().le64(offset);
   command.out().le32(id);
   command.out().le32(0);
+}
+
+VgpuStatus VgpuResources::transfer_to_host_2d(uint32_t id, const VgpuRect& rect, uint64_t offset, bool fenced) {
+  if (id == 0) [[unlikely]] return VgpuStatus::BadRequest;
+  VgpuCommandBuffer<TransferToHost2d::kBytes> command(kCmdTransferToHost2d);
+  write_transfer_2d(command, id, rect, offset);
   VgpuRequest request;
   request.command = command.view();
   request.fence = fenced;
   return run(request);
+}
+
+uint64_t VgpuResources::transfer_to_host_2d_async(uint32_t id, const VgpuRect& rect, uint64_t offset, VgpuStatus* status) {
+  VgpuStatus local = VgpuStatus::Ok;
+  VgpuStatus& out = status ? *status : local;
+  if (id == 0 || rect.width == 0 || rect.height == 0) [[unlikely]] {
+    out = VgpuStatus::BadRequest;
+    return 0;
+  }
+  VgpuCommandBuffer<TransferToHost2d::kBytes> command(kCmdTransferToHost2d);
+  write_transfer_2d(command, id, rect, offset);
+  VgpuRequest request;
+  request.command = command.view();
+  request.fence = true;
+  return control_.submit_async(request, &out);
 }
 
 VgpuStatus VgpuResources::set_scanout(uint32_t scanout, uint32_t id, const VgpuRect& rect) {

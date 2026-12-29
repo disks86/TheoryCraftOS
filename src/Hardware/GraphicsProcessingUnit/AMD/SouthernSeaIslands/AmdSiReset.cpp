@@ -252,4 +252,22 @@ PciResetResult pci_config_reset(AmdSiRegisterAccess& access, const ChipInfo& inf
   return result;
 }
 
+
+const char* full_reset_method_name(FullResetMethod method) {
+  switch (method) {
+    case FullResetMethod::None: return "none";
+    case FullResetMethod::PciConfig: return "PCI configuration reset";
+    case FullResetMethod::Baco: return "BACO";
+  }
+  return "unknown";
+}
+
+FullResetMethod full_reset_method(const ChipInfo& info, Chip chip, const FullResetFacts& facts) {
+  if (info.apu) return FullResetMethod::None;
+  if (info.generation == Generation::Gfx6) return FullResetMethod::PciConfig;
+  const bool baco = facts.powerplay_active && !facts.virtual_function && !facts.entering_s3 &&
+                    baco_supported(chip, facts.powerplay_baco_capability, facts.cc_bif_bx_fusestrap0);
+  return baco ? FullResetMethod::Baco : FullResetMethod::PciConfig;
+}
+
 }  // namespace hardware::amd_si

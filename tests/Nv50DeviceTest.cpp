@@ -376,6 +376,62 @@ void fifo_faults() {
   r.device.stop();
 }
 
+// K1: PCOUNTER through the device: initialised at start (every domain in single mode, the record target off), record mode into one of the
+// owner's channels through its DMA object, and the record target released before that channel is closed or faulted.
+void pcounter() {
+  using P = Nv50PcounterStatus;
+  Rig r(0x94);
+  RegisterModel& b = r.board.bar0;
+  Nv50PcounterConfig single;
+  CHECK(r.device.pcounter_start(0, single) == P::NotConfigured);   // not running
+  CHECK(r.start());
+  Messages m;
+  CHECK(r.device.enable_interrupts(&m));
+  CHECK(r.device.pcounter_status() == P::Ok);
+  for (uint32_t d = 0; d < 8; ++d) CHECK(first_write_of(b, nv50_pc_reg(kPcCtrl, d), 0) != SIZE_MAX);
+  CHECK(first_write_of(b, kPcRecordChan, 0) != SIZE_MAX && first_write_of(b, kPcGctrl, 0) != SIZE_MAX);
+  CHECK(r.device.pcounter_start(1, single) == P::Ok);
+  Nv50PcounterSample sample;
+  CHECK(r.device.pcounter_read(1, &sample) == P::Ok && r.device.pcounter_stop(1) == P::Ok);
+  CHECK(r.device.pcounter_start(8, single) == P::NoDomain);
+
+  uint32_t id = 0;
+  CHECK(r.device.open_channel(&id) == S::Ok && r.device.start_channel(id, 0x2000000, 256) == S::Ok);
+  const mf::NvMemFifoDmaObject dma = mf::nvmf_dma_object_defaults(r.device.memfifo(), mf::NvMemFifoDmaTarget::Vm, 0, 0xffffffffffull);
+  CHECK(r.device.create_dma_object(id, 0xcafe0001, dma) == S::Ok);
+  CHECK(r.device.create_object(id, 0xcafe0002, 0x502d) == S::Ok);
+  Nv50PcounterConfig record;
+  record.mode = Nv50PcounterMode::Record;
+  CHECK(r.device.pcounter_start_record(2, record, id, 0xcafe0009, 0x100000, 4096) == P::BadArgument);   // no such handle
+  CHECK(r.device.pcounter_start_record(2, record, id, 0xcafe0002, 0x100000, 4096) == P::BadArgument);   // not a DMA object
+  CHECK(r.device.pcounter_start_record(2, record, 99, 0xcafe0001, 0x100000, 4096) == P::BadArgument);   // no such channel
+  b.clear_log();
+  CHECK(r.device.pcounter_start_record(2, record, id, 0xcafe0001, 0x100000, 4096) == P::Ok && r.device.pcounter_recording());
+  const Nv50Object block = r.device.fifo()->instance_block(id);
+  const Optional<uint32_t> offset = r.device.fifo()->dma_object(id, 0xcafe0001);
+  CHECK(offset.has_value() && b.writes_to(kPcRecordDma).size() == 1 && b.writes_to(kPcRecordDma).at(0) == offset.value());
+  CHECK(b.writes_to(kPcRecordChan).size() == 1 && b.writes_to(kPcRecordChan).at(0) == ((block.address >> 12) | kPcRecordChanValid));
+  // Closing the channel unbinds the record target before the channel is unbound from PFIFO.
+  b.clear_log();
+  CHECK(r.device.close_channel(id) == S::Ok && !r.device.pcounter_recording());
+  const size_t unbound = first_write_of(b, kPcRecordChan, 0);
+  CHECK(unbound != SIZE_MAX && unbound < first_write_of(b, 0x2600 + 4u * id, 0));
+
+  // An MMU fault on the recording channel releases it too.
+  CHECK(r.device.open_channel(&id) == S::Ok && r.device.start_channel(id, 0x2000000, 256) == S::Ok);
+  CHECK(r.device.create_dma_object(id, 0xcafe0001, dma) == S::Ok);
+  CHECK(r.device.pcounter_start_record(3, record, id, 0xcafe0001, 0x200000, 4096) == P::Ok);
+  r.board.latch_trap(r.device.fifo()->instance_block(id).address, 0x0b, 0x02, 0x0f, 0x200000);
+  r.board.forced = 1u << 12;
+  CHECK(r.device.interrupt() && r.device.poll());
+  r.board.forced = 0;
+  CHECK(r.device.channel_faulted(id) && !r.device.pcounter_recording());
+  CHECK(r.device.pcounter_start_record(3, record, id, 0xcafe0001, 0x200000, 4096) == P::BadArgument);   // a faulted channel
+  CHECK(r.device.close_channel(id) == S::Ok);
+  r.device.stop();
+  CHECK(r.device.pcounter_start(0, single) == P::NotConfigured && r.device.pcounter_status() == P::NotConfigured);
+}
+
 void graph_errors() {
   Rig r(0x94);
   CHECK(r.start());
@@ -1201,6 +1257,7 @@ int main() {
   msi_service(0x94, false);   // G94: through the BAR0 mirror
   thermal();
   fifo_faults();
+  pcounter();
   graph_errors();
   media();
   falcons();

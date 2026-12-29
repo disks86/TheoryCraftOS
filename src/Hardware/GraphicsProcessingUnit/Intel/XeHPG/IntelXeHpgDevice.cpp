@@ -92,6 +92,7 @@ const char* device_step_name(DeviceStep step) {
     case DeviceStep::EngineSetup: return "engine setup";
     case DeviceStep::Compute: return "compute engines";
     case DeviceStep::Interrupts: return "interrupts";
+    case DeviceStep::DefaultContext: return "default context";
     case DeviceStep::Power: return "power management";
     case DeviceStep::Running: return "running";
   }
@@ -217,6 +218,10 @@ XeHpgStatus IntelXeHpgDevice::bring_up() {
   // 17: interrupts.
   st = start_interrupts();
   if (st != XeHpgStatus::Ok) [[unlikely]] return fail(DeviceStep::Interrupts, st);
+
+  // 18: the default context image of each engine class.
+  st = record_default_contexts();
+  if (st != XeHpgStatus::Ok) [[unlikely]] return fail(DeviceStep::DefaultContext, st);
 
   // 19: power management, then the wells go back.
   for (XeHpgGtState* g : GtList{primary_.get(), media_.get()}) {
@@ -468,6 +473,150 @@ XeHpgStatus IntelXeHpgDevice::program_engines(XeHpgGtState& gt) {
     if (st != XeHpgStatus::Ok) [[unlikely]] return st;
   }
   return XeHpgStatus::Ok;
+}
+
+// 7.1 step 18 (10.2): the default image of every engine class of each GT, recorded on the first engine of the class.
+XeHpgStatus IntelXeHpgDevice::record_default_contexts() {
+  for (XeHpgGtState* g : GtList{primary_.get(), media_.get()}) {
+    if (!g) continue;
+    for (uint32_t i = 0; i < g->engines.count; ++i) {
+      const XeHpgEngine& engine = g->engines.engines[i];
+      // The GSC engine runs only the commands of the GSC firmware's protocol (13): no context of user space is made from a template.
+      if (engine.engine_class == intel_mem::EngineClass::Other) continue;
+      const uint32_t slot = static_cast<uint32_t>(engine.engine_class);
+      if (slot >= kEngineClassSlots) [[unlikely]] return XeHpgStatus::Invalid;
+      if (g->golden[slot].has_value()) continue;   // the class was recorded on an earlier engine
+      const XeHpgStatus st = record_default_context(*g, i);
+      if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+    }
+  }
+  return XeHpgStatus::Ok;
+}
+
+namespace {
+
+// A GGTT range that goes back (its entries to scratch) when the recording is over, whatever the outcome.
+class ScopedGgttRange {
+ public:
+  explicit ScopedGgttRange(intel_mem::IntelMemGgtt& ggtt) : ggtt_(ggtt) {}
+  ~ScopedGgttRange() {
+    if (address_ != 0) (void)ggtt_.release(address_);
+  }
+  ScopedGgttRange(const ScopedGgttRange&) = delete;
+  ScopedGgttRange& operator=(const ScopedGgttRange&) = delete;
+  uint64_t* slot() { return &address_; }
+  uint64_t address() const { return address_; }
+
+ private:
+  intel_mem::IntelMemGgtt& ggtt_;
+  uint64_t address_ = 0;
+};
+
+constexpr uint64_t kPageBytes = 4096;
+
+}  // namespace
+
+// One recording (10.2) in one block of system memory bound into the GGTT: an empty PML4 (the recording context runs only GGTT
+// commands: its ring and a privileged batch), the recording context's image and ring, the batch, the idle context's image and ring.
+XeHpgStatus IntelXeHpgDevice::record_default_context(XeHpgGtState& gt, uint32_t index) {
+  const XeHpgEngine& engine = gt.engines.engines[index];
+  // The context object: the image of 10.1 and the pages the layout adds after it (the restore-time batch pages of 10.5).
+  intel_mem::ContextImageLayout layout;
+  XeHpgStatus st = from_mem_status(intel_mem::context_image_layout(identity_.mem(), engine.engine_class, kContextFlavour, &layout));
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+  const uint64_t image_bytes = (uint64_t{layout.total_bytes} + kPageBytes - 1) & ~(kPageBytes - 1);
+  const uint64_t batch_dwords = default_context_batch_dwords(identity_, gt.topology, engine, gt.context_lists[index]);
+  const uint64_t batch_bytes = (batch_dwords * 4 + kPageBytes - 1) & ~(kPageBytes - 1);
+  const uint64_t image_at = kPageBytes, ring_at = image_at + image_bytes, batch_at = ring_at + kPageBytes;
+  const uint64_t idle_image_at = batch_at + batch_bytes, idle_ring_at = idle_image_at + image_bytes;
+  const uint64_t total = idle_ring_at + kPageBytes;
+
+  driver::DmaBuffer memory;
+  if (!memory.allocate(*services_.allocator, total, kPageBytes)) [[unlikely]] return XeHpgStatus::OutOfMemory;
+  ArrayView<uint32_t> words;
+  if (!memory.view().try_cast<uint32_t>(&words)) [[unlikely]] return XeHpgStatus::Invalid;
+  memory.clean();   // the PML4 and both images start zeroed in memory, not only in the CPU's caches
+
+  intel_mem::GgttPlacement placement;
+  uint64_t rounded = 0;
+  st = ggtt_placement(identity_, total, false, &placement, &rounded);
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+  ScopedGgttRange range(*ggtt_);
+  st = from_mem_status(ggtt_->allocate(rounded, placement, range.slot()));
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+  const uint64_t base = range.address();
+  st = from_mem_status(ggtt_->bind_contiguous(base, memory.bus(), total, intel_mem::CacheLevel::Cached, false));
+  if (st == XeHpgStatus::Ok) st = invalidate_ggtt(*primary_->uncore, media_ ? media_->uncore.get() : nullptr, nullptr);
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+
+  // Steps 1 to 3: the recording context, its ring and the batch.
+  XeHpgContextParams params;
+  params.image_ggtt = base + image_at;
+  params.ring_ggtt = base + ring_at;
+  params.ring_size = static_cast<uint32_t>(kPageBytes);
+  params.pml4 = memory.bus();
+  XeHpgDefaultContextRecorder recorder(*services_.allocator);
+  st = recorder.prepare(identity_, gt.topology, engine, gt.context_lists[index], params, words.subview(image_at / 4, image_bytes / 4),
+                        words.subview(ring_at / 4, kPageBytes / 4), base + batch_at, words.subview(batch_at / 4, batch_bytes / 4));
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+
+  // The idle context of 10.3 on the same engine: two MI_NOOPs, software context ID 0.
+  XeHpgContextParams idle_params = params;
+  idle_params.image_ggtt = base + idle_image_at;
+  idle_params.ring_ggtt = base + idle_ring_at;
+  intel_mem::ContextSetup idle_setup;
+  st = context_setup(identity_, engine, idle_params, &idle_setup);
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+  intel_mem::IntelMemLogicalContext idle(identity_.mem());
+  st = from_mem_status(idle.create(idle_setup, words.subview(idle_image_at / 4, image_bytes / 4)));
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+  ArrayView<uint32_t> idle_ring = words.subview(idle_ring_at / 4, kPageBytes / 4);
+  intel_mem::IntelMemCommandWriter writer(idle_ring);
+  st = emit_idle_ring(writer);
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+  driver::dma_clean(words_as_bytes(ArrayView<const uint32_t>(writer.written())));
+  bool force = false;
+  st = from_mem_status(idle.set_tail(kIdleRingTail, &force));
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+  uint64_t idle_descriptor = 0;
+  st = idle_context_descriptor(identity_, idle_params.image_ggtt, &idle_descriptor);
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+
+  // The engine's port on its global status page (bound at step 14), the CSB pointers reset.
+  ArrayView<uint32_t> pages;
+  if (!status_pages_.view().try_cast<uint32_t>(&pages)) [[unlikely]] return XeHpgStatus::Invalid;
+  const uint64_t page_offset = gt.status_page_ggtt[index] - status_pages_ggtt_;
+  ArrayView<uint32_t> status_page;
+  if (!pages.try_subview(page_offset / 4, kPageBytes / 4, &status_page)) [[unlikely]] return XeHpgStatus::Invalid;
+  intel_mem::ExeclistConfig config;
+  st = execlist_config(engine, status_page, gt.status_page_ggtt[index], &config);
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+  intel_mem::IntelMemExeclistEngine port(*gt.uncore, config);
+  st = from_mem_status(port.reset_csb());
+  if (st != XeHpgStatus::Ok) [[unlikely]] return st;
+
+  // Steps 4 and 5.
+  const uint32_t slot = static_cast<uint32_t>(engine.engine_class);
+  intel_mem::IntelMemGoldenContext& golden = gt.golden[slot].emplace(*services_.allocator);
+  st = run_default_context_recording(recorder, port, software_ids_.next(), idle_descriptor, *services_.time, golden);
+  recorder.release_context();
+  if (st != XeHpgStatus::Ok) [[unlikely]] {
+    gt.golden[slot].reset();
+    return st;
+  }
+  // The range goes back to scratch (ScopedGgttRange); the GPU must not keep translations of the memory given back.
+  st = from_mem_status(ggtt_->release(base));
+  *range.slot() = 0;
+  if (st == XeHpgStatus::Ok) st = invalidate_ggtt(*primary_->uncore, media_ ? media_->uncore.get() : nullptr, nullptr);
+  if (st != XeHpgStatus::Ok) [[unlikely]] gt.golden[slot].reset();
+  return st;
+}
+
+const intel_mem::IntelMemGoldenContext* IntelXeHpgDevice::default_context(GtKind kind, intel_mem::EngineClass engine_class) const {
+  const XeHpgGtState* g = gt(kind);
+  const uint32_t slot = static_cast<uint32_t>(engine_class);
+  if (!g || slot >= kEngineClassSlots || !g->golden[slot].has_value()) return nullptr;
+  return &g->golden[slot].value();
 }
 
 // 7.1 step 17: the interrupt tree reset (with the errors latched before load), the vector attached, then enabled (direct execlists).
@@ -781,6 +930,40 @@ bool IntelXeHpgDevice::poll() {
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------- probe
+
+XeHpgStatus IntelXeHpgDevice::uapi_inputs(uint64_t system_memory_bytes, uint64_t system_free_bytes, XeHpgUapiInputs* out) const {
+  *out = XeHpgUapiInputs{};
+  if (state_ != State::Running || !primary_) [[unlikely]] return XeHpgStatus::NotReady;
+  XeHpgUapiInputs in;
+  in.pci_device_id = pci_.device_id;
+  in.primary.topology = &primary_->topology;
+  in.primary.engines = &primary_->engines;
+  in.primary.clock = primary_->clock;
+  if (media_) {
+    in.media.topology = &media_->topology;
+    in.media.engines = &media_->engines;
+    in.media.clock = media_->clock;
+  }
+  in.system_memory_bytes = system_memory_bytes;
+  in.system_free_bytes = system_free_bytes;
+  if (local_) {
+    in.local = &local_layout_;
+    in.local_free_bytes = local_->free_bytes();
+    in.local_free_visible_bytes = local_->free_visible_bytes();
+  }
+  // 7.1 step 18: every engine class user space can submit to has its template (start() does not run without them).
+  bool recorded = true;
+  for (const XeHpgGtState* g : GtList{primary_.get(), media_.get()}) {
+    if (!g) continue;
+    for (const XeHpgEngine& e : g->engines.view()) {
+      const uint32_t slot = static_cast<uint32_t>(e.engine_class);
+      if (e.engine_class != intel_mem::EngineClass::Other) recorded &= slot < kEngineClassSlots && g->golden[slot].has_value();
+    }
+  }
+  in.default_context_recorded = recorded;
+  *out = in;
+  return XeHpgStatus::Ok;
+}
 
 uint64_t IntelXeHpgDevice::vram_bytes() const {
   if (local_) return local_->usable_bytes();

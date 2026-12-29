@@ -50,6 +50,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Irq.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Memory.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Pcie.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600PmBlock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Reset.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600UvdBlock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonIrq.hpp"
@@ -95,6 +96,10 @@ struct AmdR600AsicConfig {
   // HDMI audio (12.3; AmdR600Audio over the same AmdR600Mmio): started at step 14 of 7.2 with the interrupt counts, stopped first in
   // the suspend order and at teardown, told of format changes. Null: no audio. It must outlive the sequence driver.
   IAmdR600Audio* audio = nullptr;
+  // Power management (15.7; AmdR600PowerManager over the same AmdR600Mmio): prepared after the microcode is fetched, started on R7xx
+  // before the start-up sequence and on R6xx after it, late-started once the interrupt handler is installed, stopped first in the
+  // suspend order, before a recovery and at teardown. Null: the clocks the firmware set. It must outlive the sequence driver.
+  IAmdR600PowerManagement* pm = nullptr;
   // Optional listeners. Both are called from service() (thread context).
   amd_radeon::IAmdRadeonIrqEvents* events = nullptr;   // hot-plug, DP short pulse, audio format, thermal
 };
@@ -238,6 +243,9 @@ class AmdR600Asic {
   void stop_uvd();
   void start_audio();
   void stop_audio();
+  void start_pm_before_startup();
+  void start_pm_after_startup();
+  void stop_pm();
 
   AmdR600Mmio& mmio_;
   allocators::IAllocator& allocator_;

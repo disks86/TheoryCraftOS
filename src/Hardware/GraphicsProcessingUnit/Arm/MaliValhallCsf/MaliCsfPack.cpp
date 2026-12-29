@@ -251,4 +251,12 @@ bool read_field(const desc::Layout& layout, ConstByteView memory, const char* na
   return true;
 }
 
+bool read_value_field(const char* layout_name, uint32_t arch, uint64_t value, const char* field, uint64_t* out) {
+  const desc::Layout* layout = find_layout(layout_name, arch);
+  if (layout == nullptr) [[unlikely]] return false;
+  uint8_t bytes[8];
+  for (uint32_t i = 0; i < sizeof(bytes); ++i) bytes[i] = static_cast<uint8_t>(value >> (8 * i));
+  return read_field(*layout, ConstByteView(bytes), field, out);
+}
+
 }  // namespace hardware::mali_csf

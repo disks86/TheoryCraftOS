@@ -26,7 +26,7 @@ uint32_t sq_ind_index(uint32_t wave, uint32_t workitem, uint32_t index, bool aut
 }
 
 WaveReadStatus read_wave_registers(GfxIndex& index, const WaveAddress& wave, uint32_t first, ArrayView<uint32_t> out) {
-  const bool address_ok = (wave.se < kMaxShaderEngines) & (wave.sa < kMaxArraysPerEngine) & (wave.wave < kWaveIds) &
+  const bool address_ok = (wave.se < kDebugShaderEngines) & (wave.sa < kDebugArraysPerEngine) & (wave.wave < kWaveIds) &
                           (wave.workitem < kWorkitemIds);
   if (!address_ok) [[unlikely]] return WaveReadStatus::kBadAddress;
   if (first >= kIndirectRegisters || out.size() > kIndirectRegisters - first) [[unlikely]] return WaveReadStatus::kBadRange;
@@ -47,7 +47,7 @@ bool user_readable(const AmdNavi4xMmio& mmio, uint32_t dword_offset) {
 bool AmdNavi4xUserRegisters::read(uint32_t se, uint32_t sh, uint32_t dword_offset, uint32_t* value) {
   if (!user_readable(mmio_, dword_offset)) [[unlikely]] return false;
   const bool se_all = se == amd_core::kReadMmrBroadcast, sh_all = sh == amd_core::kReadMmrBroadcast;
-  if ((!se_all && se >= kMaxShaderEngines) || (!sh_all && sh >= kMaxArraysPerEngine)) [[unlikely]] return false;
+  if ((!se_all && se >= kDebugShaderEngines) || (!sh_all && sh >= kDebugArraysPerEngine)) [[unlikely]] return false;
   if (se_all && sh_all) {
     *value = mmio_.read_word(dword_offset);
     return true;

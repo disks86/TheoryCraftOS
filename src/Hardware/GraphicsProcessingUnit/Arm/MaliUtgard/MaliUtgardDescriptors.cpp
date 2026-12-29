@@ -720,4 +720,76 @@ DrawResult write_fill_draw(const FillDesc& d, ByteView scratch, uint32_t scratch
   return plbu.ok() ? DrawResult::Written : DrawResult::NoSpace;
 }
 
+DrawResult write_resolve_draw(const ResolveDrawDesc& d, ByteView scratch, uint32_t scratch_va, CommandWriter& plbu) {
+  constexpr uint32_t kRsw = 0x000, kPositions = 0x040, kTexcoords = 0x080, kTextureList = 0x0C0, kTextures = 0x100;
+  const FrameGeometry& g = d.geometry;
+  if (scratch.size() < kResolveScratchBytes || !aligned(scratch_va, 64) || scratch_va > 0xFFFFFFFFu - kResolveScratchBytes ||
+      !aligned(d.static_va, 64) || !aligned(d.shader_va, 32) || d.shader_va == 0 || d.w == 0 || d.h == 0 || d.w > g.width || d.h > g.height ||
+      d.samples == 0 || d.samples > 4 || !aligned(d.mrt_pitch, 64) || (d.samples > 1 && d.mrt_pitch == 0)) [[unlikely]]
+    return DrawResult::BadDraw;
+  if (uint64_t{d.texture.mip_va[0]} + uint64_t{d.samples - 1} * d.mrt_pitch > 0xFFFFFFFFull) [[unlikely]] return DrawResult::BadDraw;
+  constexpr uint32_t kCommands = 4 + 1 + 1 + 1 + 1 + 1 + 1 + 1;
+  if (plbu.space() < kCommands * kCommandBytes) [[unlikely]] return DrawResult::NoSpace;
+
+  ByteView s = scratch.first(kResolveScratchBytes);
+  s.fill(0);
+  // One descriptor per sample: the copy of that sample, unnormalised, 2D, nearest, clamp to edge.
+  for (uint32_t sample = 0; sample < d.samples; ++sample) {
+    TextureDesc tex = d.texture;
+    tex.unnormalized = true;
+    tex.dimension = desc::sampler_dimension::k2D;
+    tex.cube = false;
+    tex.depth = 1;
+    tex.min_nearest = tex.mag_nearest = true;
+    tex.mip_filter = MipFilter::None;
+    tex.wrap_s = tex.wrap_t = tex.wrap_r = Wrap::ClampToEdge;
+    tex.levels = 1;
+    tex.min_lod = tex.max_lod = tex.lod_bias = kFloatZero;
+    tex.max_anisotropy = 1;
+    tex.mip_va[0] = d.texture.mip_va[0] + sample * d.mrt_pitch;
+    uint32_t words[kTextureDescriptorWords] = {};
+    if (!build_texture_descriptor(tex, ArrayView<uint32_t>(words, kTextureDescriptorWords))) [[unlikely]] return DrawResult::BadDraw;
+    const uint32_t at = kTextures + sample * kTextureDescriptorWords * 4;
+    store_words(s, at, ArrayView<const uint32_t>(words, kTextureDescriptorWords));
+    store_le32(s, kTextureList + 4 * sample, scratch_va + at);
+  }
+
+  RenderStateDesc r;
+  r.reload = true;
+  r.shader_va = d.shader_va;
+  r.first_instruction_length = d.first_instruction_length;
+  r.color_register = d.color_register;
+  r.varying_count = 1;
+  r.varying_types[0] = desc::varying_type::kVec4Fp32;
+  r.varyings_va = scratch_va + kTexcoords;
+  r.varying_stride = 16;
+  r.textures_va = scratch_va + kTextureList;
+  r.sampler_count = d.samples;
+  uint32_t rsw[kRswWords] = {};
+  if (build_render_state(r, ArrayView<uint32_t>(rsw, kRswWords)) != RswError::None) [[unlikely]] return DrawResult::BadDraw;
+
+  const uint32_t x1 = float_of_int(d.w), y1 = float_of_int(d.h);
+  const uint32_t positions[12] = {x1, kFloatZero, kFloatOne, kFloatOne, kFloatZero, kFloatZero, kFloatOne, kFloatOne, kFloatZero, y1, kFloatOne, kFloatOne};
+  const uint32_t coords[12] = {x1, kFloatZero, kFloatZero, kFloatOne, kFloatZero, kFloatZero, kFloatZero, kFloatOne, kFloatZero, y1, kFloatZero, kFloatOne};
+  store_words(s, kRsw, ArrayView<const uint32_t>(rsw, kRswWords));
+  store_words(s, kPositions, ArrayView<const uint32_t>(positions, 12));
+  store_words(s, kTexcoords, ArrayView<const uint32_t>(coords, 12));
+
+  Command scissors;
+  if (!pack_scissor(Scissor{0, 0, d.w, d.h}, &scissors)) [[unlikely]] return DrawResult::BadDraw;
+  const auto state = [&](uint32_t reg, uint32_t value) { plbu.put(value, plbu::kStateW1 | reg); };
+  state(plbu::kViewportLeft, kFloatZero);
+  state(plbu::kViewportRight, float_of_int(g.width));
+  state(plbu::kViewportBottom, kFloatZero);
+  state(plbu::kViewportTop, float_of_int(g.height));
+  plbu.put(scratch_va + kRsw, plbu::kRswVertexArrayW1 | (scratch_va + kPositions) >> 4);
+  plbu.put(scissors);
+  state(plbu::kPrimitiveSetup, plbu::kUnknown2W0);
+  state(plbu::kUnknown1, 0);
+  state(plbu::kIndices, d.static_va + kReloadIndicesOffset);
+  state(plbu::kIndexedDest, scratch_va + kPositions);
+  plbu.put(3u << 24 | 0, plbu::kDrawElementsW1 | static_cast<uint32_t>(PrimitiveMode::Rectangle) << 16);
+  return plbu.ok() ? DrawResult::Written : DrawResult::NoSpace;
+}
+
 }  // namespace hardware::mali_utgard

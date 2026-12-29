@@ -104,6 +104,10 @@ class AmdR600Smc {
 
   // A message: the code into HOST_SMC_MSG, then HOST_SMC_RESP polled every 1 us until nonzero.
   [[nodiscard]] AmdR600SmcStatus send(AmdR600SmcMessage message, uint64_t timeout_us = kDefaultTimeoutUs);
+  // R600R700.Dpm.md 7.10 step 3: after Halt, wait until the firmware is inactive, that is until SMC_IO.SMC_STOP_MODE reads set (the
+  // bit the firmware raises when it has stopped; which bit signals it is taken from the reference, see the status file). Timeout when
+  // it never does, NoSmc on R6xx.
+  [[nodiscard]] AmdR600SmcStatus wait_inactive(uint64_t timeout_us = kDefaultTimeoutUs);
 
  private:
   void set_address(uint32_t address);

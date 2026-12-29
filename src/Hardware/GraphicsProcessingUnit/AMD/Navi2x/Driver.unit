@@ -40,6 +40,11 @@ source: AmdNavi2xBarrier.cpp
 source: AmdNavi2xThreadTrace.cpp
 source: AmdNavi2xRayTracing.cpp
 source: AmdNavi2xVrs.cpp
+source: AmdNavi2xInfo.cpp
+source: AmdNavi2xGpuMemory.cpp
+source: AmdNavi2xPspBlock.cpp
+source: AmdNavi2xSdmaBlock.cpp
+source: AmdNavi2xBringUp.cpp
 source: AmdNavi2xRegistration.cpp
 
 test: AmdNavi2xChipTest tests/AmdNavi2xChipTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/AMD/Navi2x/AmdNavi2xChip.cpp
@@ -63,3 +68,7 @@ test: AmdNavi2xDirectLoadTest tests/AmdNavi2xDirectLoadTest.cpp tests/HostThread
 test: AmdNavi2xRenderStateTest tests/AmdNavi2xRenderStateTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
 test: AmdNavi2xCommandTest tests/AmdNavi2xCommandTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
 test: AmdNavi2xRayTracingTest tests/AmdNavi2xRayTracingTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaGeneration.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaOperands.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaAssembler.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaControl.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaCachePolicy.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaMemory.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaDecoder.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaSchedule.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaControlFlow.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaBinary.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaRegisters.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaProgram.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaScratch.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaPixelState.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaLaunchState.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaTrap.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaApertures.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaSq.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaDescriptors.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaTgsiCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/GcnIsa/AmdIsaShaderBackend.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnIsa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/GcnCompiler.cpp src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp src/Emulation/SoftFloat.cpp src/Math/FloatMath.cpp -pthread
+test: AmdNavi2xInfoTest tests/AmdNavi2xInfoTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: AmdNavi2xGpuMemoryTest tests/AmdNavi2xGpuMemoryTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: AmdNavi2xBringUpTest tests/AmdNavi2xBringUpTest.cpp tests/AmdNavi2xBringUpPspSide.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: AmdNavi2xSdmaBlockTest tests/AmdNavi2xSdmaBlockTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread

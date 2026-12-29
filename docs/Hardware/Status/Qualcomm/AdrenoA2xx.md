@@ -82,7 +82,8 @@ In bring-up order. `[x]` done and tested, `[ ]` remaining, `[gap]` recorded unde
 ### I. Debug state (15)
 - [x] I1 Hang dump: the per-chip register ranges, `CP_STATE_DEBUG` 0-0x14, the ME status window, the RBBM debug-bus selectors, the
       instruction store through 0x5000 only when hung; taken at every recovery before the soft reset (`copy_last_snapshot`). The SQ
-      debug banks are not read (Open gaps).
+      debug registers (0x0d05, 0x0dae-0x0dc1, SQ_DEBUG_MISC_0/1) on every chip and their second copy at + 0x1000 on A22x (with the RB
+      second bank) are read as values (review after wave 2 pass 1); the SQ thread state behind them is not (Open gaps).
 
 ### J. Registration and upper interfaces (4, 17)
 - [x] J1 `AdrenoA2xxRegistration.cpp`: compatibles, factory, `IDriverInstance` with status texts; `start()` undoes everything on failure.
@@ -321,7 +322,7 @@ address as Xenos-derived and untested on A2xx) and the bin plan.
 | A22x binning is not used | The A22x visibility-stream format and programming sequence are not described in any source (document, Open gaps); A22x renders without binning as Mesa does. |
 | The per-SoC corrections of the KGSL chip-ID read are not applied at start | The node does not tell which machine it is on (`PlatformDevice` has no machine compatible), so `start()` passes `Soc::Unknown`; MSM8x60, QSD8x50, MSM8625 and MSM8960 v3 would read wrong IDs when their node gives none. Integration request R2. The corrections themselves are implemented and tested (`kgsl_chip_id`). |
 | The OPP table is not read; the core clock is always 200 MHz | `IPlatformBus` offers a device's own properties and phandle lookup of devices only, not the child nodes of `operating-points-v2` (`opp-hz`). Integration request R3. |
-| The SQ debug banks and per-thread state are not in the dump | The document and its companions give no layout for them (KGSL does not read them on A2xx either); nothing to implement against. |
+| The SQ per-thread state is not in the dump (the SQ debug registers and their + 0x1000 copy are) | The document gives the SQ debug registers' addresses but no field layout and no selector values for SQ_DEBUG_TB_STATUS_SEL, so the dump holds their current values only. Which chips have the + 0x1000 copy is not said; the unit reads it on A22x, where it reads the RB copy. |
 | Integer and mask TGSI operations, UIF and array textures are refused (`ShaderError::Unsupported`) | The A2xx ALUs compute in float only, with no integer data path (Isa companion), and the texture unit has no array textures. The device falls back to the CPU renderer for such shaders, as the backend contract says. |
 | Pixel-shader reads of gl_FragCoord.z and .w are refused (`ShaderError::Unsupported`) | The document describes only x, y and the facing sign in the param register (main document 11); it says nothing of where depth or 1/w reach the pixel shader. Shaders that read only .xy (or FACE) compile. |
 | gl_FragCoord on A22x has no tile origin added; FACE at window x = 0 relies on a signed zero | The quirk table lists the missing tile offset for A20x only, so A22x adds none (C64 is not written there). FACE uses `RECIP_IEEE` of R(n).x so that -0 gives -inf; the document says the sign of x carries the facing but not that the hardware writes -0 at x = 0. Both are hardware tests. |

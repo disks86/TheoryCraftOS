@@ -119,6 +119,14 @@ void AmdR300Irq::set_enables(uint64_t enabled) {
   (void)access_.read(irq_reg::kGenIntCntl);
 }
 
+bool AmdR300Irq::update_hdmi_packet_control(uint32_t mask, uint32_t value) {
+  if (!hdmi_) [[unlikely]] return false;
+  const uint32_t owned = mask & ~(irq_reg::kHdmiAudioIntEnable | irq_reg::kHdmiAudioAck);
+  kernel::ScopedMutex guard(control_lock_);
+  hdmi_control_.update(access_, owned, value);
+  return true;
+}
+
 void AmdR300Irq::clear_all() {
   if (avivo_) {
     avivo_disable();

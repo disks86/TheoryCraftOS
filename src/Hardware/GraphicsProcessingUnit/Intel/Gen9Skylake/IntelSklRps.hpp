@@ -23,7 +23,7 @@
 //                   the command fails, RPe = RP1 (counted in pcode_failures()). Everything is in 16.667 MHz units.
 //   enable()        steps 1 to 5: RC_VIDEO_FREQ = RP1 << 23, RP_IDLE_HYSTERSIS = 0xA, the low-power mode's intervals and thresholds,
 //                   RP_CONTROL = 0xD92, the first request (RPn: the GT is idle at bring-up), then PMINTRMSK = ~events with bit 31 clear and
-//                   the same events unmasked in the PM bank (IntelMemInterrupts::set_pm_events).
+//                   the same events unmasked in the PM bank (IntelSklInterrupts::set_pm_events, which keeps the GuC half of the bank).
 //   request(f)      RPNSWREQ = f << 23, the power mode of f if it changes, RP_INTERRUPT_LIMITS = max << 23 (| min << 14 at the floor).
 //   on_events()     the governor of 15.3 (intel_mem::IntelMemRpsGovernor: the step that doubles in one direction and resets on a change,
 //                   clamped to the soft limits; the down timeout to RPe or the minimum).
@@ -34,7 +34,7 @@
 // Power-mode register values: microseconds x clock / 16 MHz (GtClock::us_to_rps_units) for the intervals, the percentage of the interval
 // register value for the thresholds.
 //
-// Threading: every call takes the object's mutex; IntelMemInterrupts and IntelMemPcode keep their own locks (taken inside it, never the
+// Threading: every call takes the object's mutex; IntelSklInterrupts and IntelMemPcode keep their own locks (taken inside it, never the
 // other way round).
 #pragma once
 #include <stdint.h>
@@ -47,10 +47,11 @@
 
 namespace hardware::intel_mem {
 class IntelMemUncore;
-class IntelMemInterrupts;
 }  // namespace hardware::intel_mem
 
 namespace hardware::intel_skl {
+
+class IntelSklInterrupts;
 
 namespace rps {
 inline constexpr uint32_t kRpStateCap = 0x145998, kLpRpStateCap = 0x138170;
@@ -79,7 +80,7 @@ class IntelSklRps {
 
   // `pcode`: big core's RPe and ring table (may be null: RPe = RP1, no ring table). `interrupts`: the PM bank (may be null: the events
   // are only unmasked in PMINTRMSK, and the device instance polls).
-  IntelSklRps(intel_mem::IntelMemUncore& uncore, intel_mem::IntelMemPcode* pcode, intel_mem::IntelMemInterrupts* interrupts,
+  IntelSklRps(intel_mem::IntelMemUncore& uncore, intel_mem::IntelMemPcode* pcode, IntelSklInterrupts* interrupts,
               const IntelSklIdentity& identity, const intel_mem::GtClock& clock);
   IntelSklRps(const IntelSklRps&) = delete;
   IntelSklRps& operator=(const IntelSklRps&) = delete;
@@ -123,7 +124,7 @@ class IntelSklRps {
 
   intel_mem::IntelMemUncore& uncore_;
   intel_mem::IntelMemPcode* pcode_;
-  intel_mem::IntelMemInterrupts* interrupts_;
+  IntelSklInterrupts* interrupts_;
   IntelSklIdentity identity_;
   intel_mem::GtClock clock_;
   mutable kernel::Mutex mutex_;

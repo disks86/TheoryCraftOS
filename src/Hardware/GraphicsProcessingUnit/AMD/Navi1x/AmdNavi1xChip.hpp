@@ -29,6 +29,9 @@
 
 namespace hardware::amd_navi1x {
 
+// Two SDMA instances on every Navi 1x (1.3; Cyan Skillfish too).
+inline constexpr uint32_t kSdmaInstances = 2;
+
 using amd_core::IpVersion;
 
 enum class Chip : uint8_t { kNavi10, kNavi14, kNavi12, kCyanSkillfish };

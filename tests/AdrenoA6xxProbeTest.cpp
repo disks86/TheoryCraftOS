@@ -25,6 +25,7 @@
 #include <string.h>
 #include <vector>
 #include "FakePlatformBus.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxHwInit.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxProbe.hpp"
 
 using namespace hardware;
@@ -124,6 +125,21 @@ void test_wrapper_and_holi() {
     Tree t("qcom,sm6150", "qcom,adreno-612.0", "qcom,adreno-rgmu");
     GpuDescription d;
     CHECK(t.describe(&d) == ProbeError::None && d.chip.entry->chip == Chip::A612 && d.gmu_kind == adreno_gmu::GmuNodeKind::Rgmu);
+    // Linux's RGMU binding: driven as a wrapper part (no RGMU firmware), as Linux does.
+    CHECK(!d.kgsl_rgmu && d.power == adreno_gmu::PowerControl::Rgmu && driven_power(d) == adreno_gmu::PowerControl::Wrapper);
+  }
+  {
+    // KGSL's binding: the RGMU runs (15.2 "RGMU").
+    Tree t("qcom,sm6150", "qcom,adreno-612.0", "qcom,gpu-rgmu");
+    GpuDescription d;
+    CHECK(t.describe(&d) == ProbeError::None && d.chip.entry->chip == Chip::A612 && d.kgsl_rgmu);
+    CHECK(driven_power(d) == adreno_gmu::PowerControl::Rgmu && host_power(d.chip, driven_power(d)) == adreno_gmu::PowerControl::Rgmu);
+  }
+  {
+    // Other parts are not touched: a GMU part keeps its power control.
+    Tree t("qcom,sm8250", "qcom,adreno-650.2", "qcom,adreno-gmu");
+    GpuDescription d;
+    CHECK(t.describe(&d) == ProbeError::None && !d.kgsl_rgmu && driven_power(d) == d.power);
   }
 }
 

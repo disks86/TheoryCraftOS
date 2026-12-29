@@ -108,7 +108,8 @@ IntelXe2Gt::IntelXe2Gt(const Xe2GtParts& parts, const Xe2GtConfig& config)
       gt_wa_(gt_workarounds(*config.identity, config.gt)),
       primary_wa_(gt_workarounds(*config.identity, Gt::Primary)),
       uc_forcewake_(*parts.forcewake, config.gt),
-      gt_registers_(*parts.mmio, config.gt) {
+      gt_registers_(*parts.mmio, config.gt),
+      frequency_(*parts.mmio, *parts.forcewake, *parts.time, *config.identity, config.gt) {
   topology_.gt = config.gt;
 }
 
@@ -276,6 +277,24 @@ void IntelXe2Gt::adjust_idle_delays() {
   }
 }
 
+void IntelXe2Gt::start_frequency() {
+  // 15.1 after a GuC load: SLPC runs unless the GuC library degraded it (the GuC then works without frequency management).
+  intel_uc::UcSlpc* slpc = uc_.has_value() && !uc_->degraded().slpc ? uc_->slpc() : nullptr;
+  if (slpc != nullptr) {
+    slpc_.emplace(*slpc);
+  } else {
+    slpc_.reset();
+  }
+  const FrequencyStatus status = frequency_.start(slpc_.has_value() ? &*slpc_ : nullptr, parts_.pcode);
+  __atomic_store_n(&frequency_status_, static_cast<uint8_t>(status), __ATOMIC_RELEASE);
+}
+
+void IntelXe2Gt::stop_frequency() {
+  frequency_.stop();
+  slpc_.reset();
+  __atomic_store_n(&frequency_status_, static_cast<uint8_t>(FrequencyStatus::NotRunning), __ATOMIC_RELEASE);
+}
+
 void IntelXe2Gt::restart_registers() {
   IntelXe2Mmio& mmio = *parts_.mmio;
   IntelXe2Steering& steering = *parts_.steering;
@@ -373,6 +392,7 @@ bool IntelXe2Gt::init() {
       return fail(GtStep::Firmware);
     }
     start_tlb();
+    start_frequency();
     // 7.5: the idle delay, after the GuC reported its own values.
     adjust_idle_delays();
     // Step 16 does not apply (no page faults). Step 17.
@@ -396,6 +416,7 @@ void IntelXe2Gt::undo_init(bool guc_made, bool migration_made) {
   const Gt gt = config_.gt;
   if (migration_made) parts_.client->destroy_migration(gt);
   if (guc_made && uc_.has_value()) {
+    stop_frequency();
     parts_.tlb->stop(gt);
     uc_->unload();
     uc_.reset();
@@ -421,6 +442,7 @@ bool IntelXe2Gt::suspend() {
   AllWells wells(*parts_.forcewake, gt);
   if (!wells.ok()) [[unlikely]] return fail(GtStep::Forcewake);
   // Stopping the GuC also ends GuC-controlled RC6 (15.3 step 5). A failure is reported but the GT is suspended all the same.
+  stop_frequency();
   guc_error_ = uc_->suspend();
   parts_.tlb->stop(gt);
   powergate_disable(*parts_.mmio, gt);
@@ -461,6 +483,7 @@ bool IntelXe2Gt::reset_locked() {
   // The device is wedged: nothing runs until the driver is reloaded or the bus is reset.
   set_state(GtState::Wedged);
   parts_.tlb->stop(config_.gt);
+  stop_frequency();
   parts_.client->wedged(config_.gt);
   return fail(GtStep::GtReset);
 }
@@ -611,6 +634,7 @@ bool IntelXe2Gt::reset_gt() {
   // 15.4 step 1: the scheduler stopped, outstanding invalidations done (the reset empties the TLBs).
   parts_.client->stop_scheduling(gt);
   parts_.tlb->stop(gt);
+  stop_frequency();
   AllWells wells(*parts_.forcewake, gt);
   if (!wells.ok()) [[unlikely]] {
     __atomic_fetch_add(&counters_.failed_resets, 1u, __ATOMIC_RELAXED);
@@ -632,6 +656,7 @@ bool IntelXe2Gt::reset_gt() {
 
 void IntelXe2Gt::guc_restarted() {
   start_tlb();
+  start_frequency();
   {
     AllWells wells(*parts_.forcewake, config_.gt);
     if (wells.ok()) {

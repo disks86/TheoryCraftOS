@@ -29,7 +29,9 @@
 //     (source 96) for a read of a register the SRBM range does not have, while SRBM_INT_CNTL enables it;
 //   - the MSI: every IH entry raises the message (when MSI is on in the capability) on FakeInterruptLines, after every model lock is
 //     released;
-//   - firmware files of the amdgpu set for the chip.
+//   - firmware files of the amdgpu set for the chip;
+//   - a legacy video BIOS behind the ROM port, and on the APUs at the start of video memory (FakeAmdSiVbios.hpp), whose ASIC_Init sets
+//     CONFIG_MEMSIZE to the board's size.
 // The models run in the thread that writes the register (the driver's), as the hardware would answer it; the IH is read by the driver's
 // work thread. Faults (an address the GART does not map) are counted.
 #pragma once
@@ -44,6 +46,7 @@
 #include "FakeAmdSiDma.hpp"
 #include "FakeAmdSiFirmware.hpp"
 #include "FakeAmdSiGpu.hpp"
+#include "FakeAmdSiVbios.hpp"
 #include "FakeAmdSiVram.hpp"
 #include "FakeDriverTime.hpp"
 #include "FakeInterruptLines.hpp"
@@ -177,6 +180,8 @@ class FakeAmdSiBoard {
     gpu.bar.poke(0x2024, ((vram_bytes >> 24) - 1) << 16);
     gpu.bar.poke(0x28C8, 1);
     gpu.bar.poke(0x2A00, 0x50000300);
+    // GFX6 RLC_STAT: graphics clock and power on, RLC idle (the GUI-idle wait of 15.1 passes).
+    if (!gfx7) gpu.bar.poke(0xC34C, 0x6);
     install_cp();
     install_ih();
     if (gfx7) install_mec();
@@ -185,6 +190,13 @@ class FakeAmdSiBoard {
       post(gfx7 || engine == 0 ? 224 : 244, 0, gfx7 ? engine : 0);
     };
     add_firmware();
+    VbiosSpec bios;
+    bios.memsize_mib = static_cast<uint32_t>(vram_bytes >> 20);
+    gpu.rom = build_vbios(bios);
+    // An APU has no ROM port (AtomBios.md 7.1.1): its video BIOS is the copy the system firmware left at the start of the carve-out.
+    if (info.apu) {
+      for (size_t i = 0; i < gpu.rom.size(); ++i) vram.write(i, 1, gpu.rom[i]);
+    }
     context.services.allocator = &arena;
     context.services.time = &time;
     context.services.pci = &pci;
@@ -238,6 +250,22 @@ class FakeAmdSiBoard {
   std::atomic<int> entries_posted{0}, messages{0}, cp_faults{0}, mec_faults{0}, eop_interrupts{0};
 
   void use_firmware(bool on) { context.services.firmware = on ? &firmware_source : nullptr; }
+
+  // 11.5: what each dispatch saw. `stream` is the CP ring (0-2) or 0x100 + the MEC queue's SRBM selection.
+  struct Dispatch {
+    uint32_t stream = 0;
+    bool indirect = false;
+    bool compute_bit = false;        // the header's shader-type bit
+    uint32_t groups[3] = {};         // DISPATCH_DIRECT
+    uint64_t arguments = 0;          // DISPATCH_INDIRECT: the argument address (SET_BASE 1 + offset, or the packet's own on the MEC)
+    uint32_t initiator = 0;
+    std::map<uint32_t, uint32_t> sh;   // SET_SH_REG state of the stream at the dispatch (byte offsets)
+  };
+  std::vector<Dispatch> dispatches() {
+    std::lock_guard<std::mutex> g(record_mutex_);
+    return dispatches_;
+  }
+  uint32_t config_value(uint32_t offset) { return static_cast<uint32_t>(gpu.bar.peek(offset)); }
 
  private:
   uint8_t* translate(uint64_t gpu_address) {
@@ -371,8 +399,13 @@ class FakeAmdSiBoard {
       if (k + 1 + n > s.size()) return;
       const std::vector<uint32_t> body(s.begin() + k + 1, s.begin() + k + 1 + n);
       k += 1 + n;
-      if (op == 0x68 && !gfx7 && !cp_drop_scratch) gpu.bar.poke(0x8000 + 4 * body[0], body[1]);
-      if (op == 0x79 && gfx7 && !cp_drop_scratch) gpu.bar.poke(0x30000 + 4 * body[0], body[1]);
+      record_packet(ring, h, body);
+      if (op == 0x68 && !gfx7 && !cp_drop_scratch) {
+        for (size_t i = 1; i < body.size(); ++i) gpu.bar.poke(0x8000 + 4 * (body[0] + static_cast<uint32_t>(i) - 1), body[i]);
+      }
+      if (op == 0x79 && gfx7 && !cp_drop_scratch) {
+        for (size_t i = 1; i < body.size(); ++i) gpu.bar.poke(0x30000 + 4 * (body[0] + static_cast<uint32_t>(i) - 1), body[i]);
+      }
       if ((op == 0x3F || op == 0x32) && !from_ib && body.size() >= 3) {
         const uint64_t at = (body[0] & ~3u) | (uint64_t{body[1] & 0xFFFF} << 32);
         const uint32_t len = body[2] & 0xFFFFF;
@@ -419,7 +452,7 @@ class FakeAmdSiBoard {
           });
     }
     for (uint32_t slot = 0; slot < 0x400; ++slot) {
-      doorbells.define(slot * 4).on_write([this, slot](uint64_t v) { ring_doorbell(slot, static_cast<uint32_t>(v)); });
+      doorbells.define(slot * 4).on_write([this, slot](uint64_t v) { ring_doorbell_outside(slot, static_cast<uint32_t>(v)); });
     }
   }
   uint32_t selected() { return static_cast<uint32_t>(gpu.bar.peek(0xE44)) & 0x7FF; }
@@ -452,13 +485,45 @@ class FakeAmdSiBoard {
         const uint32_t count = ((h >> 16) & 0x3FFF) + 1;
         const uint32_t op = (h >> 8) & 0xFF;
         if (k + count >= s.size()) break;
-        if (op == 0x79 && count == 2) gpu.bar.poke(0x30000 + s[k + 1] * 4, s[k + 2]);
+        const std::vector<uint32_t> body(s.begin() + static_cast<long>(k) + 1, s.begin() + static_cast<long>(k) + 1 + count);
+        if (op == 0x79) {
+          for (size_t i = 1; i < body.size(); ++i) gpu.bar.poke(0x30000 + 4 * (body[0] + static_cast<uint32_t>(i) - 1), body[i]);
+        }
+        // RELEASE_MEM (10.4): the data, and the end-of-pipe interrupt with ME / pipe / queue in RINGID (14.2).
+        if (op == 0x49 && body.size() == 6 && !cp_drop_fence) {
+          const uint64_t at = body[2] | uint64_t{body[3] & 0xFFFF} << 32;
+          if ((body[1] >> 29) == 1 && !store(at, body[4])) ++mec_faults;
+          if ((body[1] >> 24) & 3) {
+            ++eop_interrupts;
+            mec_interrupts.push_back(((key >> 2) & 3) << 5 | (key & 3) << 3 | ((key >> 8) & 7));
+          }
+        }
+        record_mec.push_back({0x100 + key, h, body});
         k += 1 + count;
       }
       rptr = value & (words - 1);
       (void)store(regs[kRptrReport] | uint64_t{regs[kRptrReportHi]} << 32, rptr);
     }
   }
+  // After the MEC lock: the recorded packets and the interrupts.
+  void ring_doorbell_outside(uint32_t slot, uint32_t value) {
+    ring_doorbell(slot, value);
+    std::vector<MecPacket> packets;
+    std::vector<uint32_t> interrupts;
+    {
+      std::lock_guard<std::mutex> g(mec_mutex_);
+      packets.swap(record_mec);
+      interrupts.swap(mec_interrupts);
+    }
+    for (const MecPacket& p : packets) record_packet(p.stream, p.header, p.body);
+    for (const uint32_t ring : interrupts) (void)post(181, 0, ring);
+  }
+  struct MecPacket {
+    uint32_t stream, header;
+    std::vector<uint32_t> body;
+  };
+  std::vector<MecPacket> record_mec;
+  std::vector<uint32_t> mec_interrupts;
 
   void add_firmware() {
     const std::string p = std::string("amdgpu/") + info.firmware + "_";
@@ -482,6 +547,38 @@ class FakeAmdSiBoard {
     }
     firmware_source = files.source();
   }
+
+  // The SH state and SET_BASE 1 of every stream, and the dispatches.
+  void record_packet(uint32_t stream, uint32_t header, const std::vector<uint32_t>& body) {
+    const uint32_t op = (header >> 8) & 0xFF;
+    std::lock_guard<std::mutex> g(record_mutex_);
+    if (op == 0x76 && !body.empty()) {
+      for (size_t i = 1; i < body.size(); ++i) sh_[stream][0xB000 + 4 * (body[0] + static_cast<uint32_t>(i) - 1)] = body[i];
+    }
+    if (op == 0x11 && body.size() >= 3 && body[0] == 1) base_[stream] = body[1] | uint64_t{body[2] & 0xFFFF} << 32;
+    if ((op == 0x15 && body.size() == 4) || (op == 0x16 && (body.size() == 2 || body.size() == 3))) {
+      Dispatch d;
+      d.stream = stream;
+      d.compute_bit = (header & 2) != 0;
+      d.indirect = op == 0x16;
+      if (op == 0x15) {
+        for (int i = 0; i < 3; ++i) d.groups[i] = body[i];
+        d.initiator = body[3];
+      } else if (body.size() == 2) {
+        d.arguments = base_[stream] + body[0];
+        d.initiator = body[1];
+      } else {
+        d.arguments = body[0] | uint64_t{body[1] & 0xFFFF} << 32;
+        d.initiator = body[2];
+      }
+      d.sh = sh_[stream];
+      dispatches_.push_back(d);
+    }
+  }
+  std::mutex record_mutex_;
+  std::map<uint32_t, std::map<uint32_t, uint32_t>> sh_;
+  std::map<uint32_t, uint64_t> base_;
+  std::vector<Dispatch> dispatches_;
 
   std::mutex ih_mutex_;
   uint32_t ih_wptr_ = 0;

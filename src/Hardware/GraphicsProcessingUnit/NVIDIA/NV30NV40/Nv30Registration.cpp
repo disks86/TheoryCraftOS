@@ -24,11 +24,17 @@
 // the BAR rule of section 4 (BAR2 only on Curie), BAR1 and BAR2 mapped, then Nv30Device::start (section 7). Interrupts: MSI where
 // nv30_msi_allowed() lets the board use it and the platform hands out a message line, else the handler polls. The instance offers a
 // probe (identification, VRAM size and the on-die sensor) and the shader compiler of section 11 (Nv30ShaderBackend: the Rankine
-// encoding on NV30-NV36, the Curie one on every Curie chip); display, channels and 3D are not offered yet (status file, I2, K2, L2).
+// encoding on NV30-NV36, the Curie one on every Curie chip) and the display (Nv30DisplayDevice: the board's connectors and a linear
+// framebuffer in the VRAM the firmware scanned out of, seen through BAR1) and the 3D device (Nv30GraphicsDevice over the kernel channel,
+// presenting into that framebuffer; not in the AArch64 image, whose kernel cannot compile the interface's float members). The 3D device
+// does not outlive a suspend here: the instance restarts the whole device at resume, so it is dropped before the engines stop and made
+// again by the bring-up (status file).
 #include "Hardware/Bus/Pci/PciMsi.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Device.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30DisplayDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30GraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Pci.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30ShaderCompiler.hpp"
 #include "Kernel/Thread.hpp"
@@ -96,6 +102,7 @@ class Nv30Instance final : public driver::IDriverInstance, public IGpuProbe {
   }
   bool suspend() override {
     if (!device_.running()) return true;
+    stop_graphics();
     // Section 15: the engines stop first; a device that does not go quiet keeps running.
     const Nv30Status quiet = device_.suspend();
     if (quiet != Nv30Status::Ok) [[unlikely]] {
@@ -117,7 +124,11 @@ class Nv30Instance final : public driver::IDriverInstance, public IGpuProbe {
     return ok;
   }
   IGpuProbe* probe() override { return device_.running() ? this : nullptr; }
+  IGraphicsProcessingUnit* display() override { return device_.running() && display_.has_value() ? &display_.value() : nullptr; }
   gpu::IShaderBackend* shader_backend() override { return device_.running() && shaders_.has_value() ? &shaders_.value() : nullptr; }
+#if defined(NV30_GRAPHICS_DEVICE)
+  graphics::IGraphicsDevice* graphics_device() override { return device_.running() && graphics_.has_value() ? &graphics_.value() : nullptr; }
+#endif
 
   // IGpuProbe.
   uint64_t vram_bytes() const override { return device_.running() ? device_.memory().vram_bytes : 0; }
@@ -192,7 +203,49 @@ class Nv30Instance final : public driver::IDriverInstance, public IGpuProbe {
     shaders_.reset();
     shaders_.emplace(*services.allocator, device_.chip().rankine ? Nv30ShaderIsa::Rankine : Nv30ShaderIsa::Curie);
     describe();
+    start_display(config);
+    start_graphics();
     return true;
+  }
+
+  // The 3D device over the kernel channel; a board whose objects or arena cannot be made runs without one.
+  void start_graphics() {
+#if defined(NV30_GRAPHICS_DEVICE)
+    stop_graphics();
+    graphics_backend_.emplace(device_);
+    graphics_backend_.value().set_display(display_.has_value() ? &display_.value() : nullptr);
+    graphics_.emplace(*context_.services.allocator, device_.chip(), graphics_backend_.value());
+    if (!graphics_.value().initialize()) [[unlikely]] stop_graphics();
+#endif
+  }
+  void stop_graphics() {
+#if defined(NV30_GRAPHICS_DEVICE)
+    graphics_.reset();
+    graphics_backend_.reset();
+#endif
+  }
+
+  // The display needs the CPU's view of the scanout VRAM: BAR1 as this instance mapped it (uncached). A lent register space (a test
+  // rig) has no such view, and the display is then not offered.
+  void start_display(const Nv30DeviceConfig& config) {
+    Nv30Display* display = device_.display();
+    if (display == nullptr || config.bar1 != &bar1_storage_ || !bar1_storage_.valid()) {
+      display_.reset();
+      return;
+    }
+    if (display_.has_value()) {   // a resume: the same connectors, the mode set again
+      if (!display_.value().restore()) [[unlikely]] display_.reset();
+      return;
+    }
+    const uint64_t bytes = bar1_storage_.region().length() < kNv30FirmwareScanoutBytes ? bar1_storage_.region().length() : kNv30FirmwareScanoutBytes;
+    display_.emplace(*display, bar1_view(bar1_storage_.region(), bytes), device_.memory().vram_bytes, name_.c_str());
+    if (!display_.value().initialize()) [[unlikely]] display_.reset();   // no monitor found: the firmware's framebuffer stays
+  }
+
+  // The only cast of the file: BAR1 is mapped (MmioMapper, uncached) for as long as bar1_storage_ holds the region, which outlives
+  // display_ (tear_down() drops display_ first); a byte view has no alignment needs.
+  static ByteView bar1_view(const MmioRegion& region, uint64_t bytes) {
+    return ByteView(reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(region.address())), bytes);
   }
 
   void describe() {
@@ -219,6 +272,8 @@ class Nv30Instance final : public driver::IDriverInstance, public IGpuProbe {
   }
 
   void tear_down() {
+    stop_graphics();
+    display_.reset();
     shaders_.reset();
     device_.stop();
     msi_.reset();
@@ -231,6 +286,11 @@ class Nv30Instance final : public driver::IDriverInstance, public IGpuProbe {
   driver::MmioRegisterSpace bar0_storage_, bar1_storage_, bar2_storage_;
   Optional<Nv30PciMsi> msi_;
   Optional<Nv30ShaderBackend> shaders_;
+  Optional<Nv30DisplayDevice> display_;   // after device_: destroyed before the display it drives
+#if defined(NV30_GRAPHICS_DEVICE)
+  Optional<Nv30DeviceGdBackend> graphics_backend_;
+  Optional<Nv30GraphicsDevice> graphics_;   // after its backend: destroyed first
+#endif
   uint16_t command_ = 0;
   bool command_saved_ = false;
   bool suspended_ = false;

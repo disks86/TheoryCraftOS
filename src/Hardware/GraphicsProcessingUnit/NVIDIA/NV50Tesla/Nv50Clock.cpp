@@ -269,6 +269,8 @@ const char* nv50_clock_status_name(Nv50ClockStatus status) {
     case Nv50ClockStatus::BadArgument: return "clocks: bad argument";
     case Nv50ClockStatus::ScriptFailed: return "clocks: the HWSQ script failed";
     case Nv50ClockStatus::DeviceLost: return "clocks: device does not answer";
+    case Nv50ClockStatus::Timeout: return "clocks: the engines did not halt in time";
+    case Nv50ClockStatus::LockFailed: return "clocks: a PLL did not lock";
   }
   return "?";
 }

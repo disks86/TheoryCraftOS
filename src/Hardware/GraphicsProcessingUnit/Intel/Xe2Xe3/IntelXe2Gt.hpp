@@ -32,6 +32,10 @@
 // images, the jobs after a reload and the submission events are the client's; reset_gt() is 15.4 steps 1 to 4; the reset, log and
 // GSC work the GuC asks for runs on this GT's worker (DeferredWork, pumped by pump() when no thread could be started).
 //
+// Frequency (15.1): after every GuC load (init, reset, resume) frequency() is started on the GuC's SLPC (the ring-frequency table on
+// the primary GT, the start-up rules, the user's limits put back); it is stopped whenever the GuC stops. It is also the
+// IXe2FrequencyCap of the TD flush (9.7) for the primary GT.
+//
 // Threading: init, suspend, resume and fini are called one at a time by the device. The IUcGucOwner callbacks follow UcGuc's rules
 // (the ones marked "CT receive path" only touch atomics and the TLB and client objects, and signal the worker).
 #pragma once
@@ -44,6 +48,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Firmware.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Forcewake.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Ggtt.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2GtFrequency.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Interrupts.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2Quirks.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/IntelXe2RegisterList.hpp"
@@ -94,6 +99,7 @@ struct Xe2GtParts {
   driver::IFirmwareSource* firmware = nullptr;     // may be null until the file system is up (init then fails at step 15)
   IXe2GtClient* client = nullptr;
   intel_uc::IUcLogSink* log_sink = nullptr;        // where the GuC log goes when the GuC asks for a flush; null: read and dropped
+  IntelXe2Pcode* pcode = nullptr;                  // the device's mailbox for the ring-frequency table (15.1); null: not sent
 };
 
 struct Xe2GtConfig {
@@ -187,6 +193,9 @@ class IntelXe2Gt final : private intel_uc::IUcGucOwner {
   const intel_uc::UcPlatform& guc_platform() const { return uc_platform_; }
   const intel_uc::UcGucGtDescription& description() const { return description_; }
   GtCounters counters() const;
+  IntelXe2GtFrequency& frequency() { return frequency_; }
+  // What starting the frequency control reported at the last GuC load (NotRunning before it, or when the GuC runs without SLPC).
+  FrequencyStatus frequency_status() const { return static_cast<FrequencyStatus>(__atomic_load_n(&frequency_status_, __ATOMIC_ACQUIRE)); }
 
  private:
   // IUcGucOwner
@@ -221,6 +230,8 @@ class IntelXe2Gt final : private intel_uc::IUcGucOwner {
   void enable_power_gating();
   void start_tlb();
   void adjust_idle_delays();
+  void start_frequency();
+  void stop_frequency();
   [[nodiscard]] bool reset_locked();
   void undo_init(bool guc_made, bool migration_made);
   uint32_t write_back_pat() const;
@@ -249,6 +260,9 @@ class IntelXe2Gt final : private intel_uc::IUcGucOwner {
   bool rcu_mode_written_ = false;
 
   Optional<intel_uc::UcGuc> uc_;
+  Optional<IntelXe2UcSlpc> slpc_;
+  IntelXe2GtFrequency frequency_;
+  uint8_t frequency_status_ = static_cast<uint8_t>(FrequencyStatus::NotRunning);
   intel_uc::UcGsc* gsc_ = nullptr;
   intel_uc::IUcCsmeProxy* csme_ = nullptr;
   driver::DeferredWork worker_;

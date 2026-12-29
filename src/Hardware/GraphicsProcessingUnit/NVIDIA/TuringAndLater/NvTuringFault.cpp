@@ -38,8 +38,8 @@ constexpr IdRange kTu102[] = {
     {0x01, 1, Src::Display},   {0x02, 1, Src::Gsp},        {0x03, 1, Src::Ptp},  {0x06, 1, Src::Pmu},
     {0x08, 1, Src::Perf},      {0x09, 1, Src::Ifb},        {0x0a, 1, Src::Nvdec}, {0x0b, 3, Src::Nvenc},
     {0x0e, 1, Src::Sec},       {0x0f, 9, Src::CopyEngine}, {0x18, 1, Src::Nvjpg}, {0x19, 2, Src::Nvdec},   // NVDEC1, NVDEC2 below
-    {0x1f, 1, Src::Physical},  {0x20, 15, Src::Host},      {0x40, 1, Src::Graphics}, {0x80, 3, Src::Bar1},
-    {0xc0, 1, Src::Bar2},
+    {0x1f, 1, Src::Physical},  {0x20, 15, Src::Host},      {0x40, 1, Src::Graphics}, {0x80, 64, Src::Bar1},   // BAR1_FN0-63
+    {0xc0, 64, Src::Bar2},                                                                                   // BAR2_FN0-63
 };
 // GA100 `dev_fault.h`, used by GA100, GA10x and AD10x (9.7: "GA100 keeps these numbers but moves NVDEC0 from 10 to 25").
 constexpr IdRange kGa100[] = {

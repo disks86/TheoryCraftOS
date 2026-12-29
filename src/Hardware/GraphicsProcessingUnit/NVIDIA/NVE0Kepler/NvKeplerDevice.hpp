@@ -31,7 +31,8 @@
 //    6. with clock gating, ELCG on every engine PTOP lists (15.5 steps 2-4; undone at stop, 15.8 step 5); the temperature sensor (15.2).
 //
 // A failure at any step undoes every earlier one: what was allocated is given back, both PMC leaves are disarmed and PMC_ENABLE gets the
-// value it had before start(). stop() does the same for a running device.
+// value it had before start(). stop() does the same for a running device. suspend() and resume() (15.8) keep every software object
+// (channels, VMs, contexts, the golden image) across a power loss: see their comments and NvKeplerSuspend.cpp.
 //
 // 7.2 runs between steps 1 and 2 through NvKeplerVbios (the VideoBios unit): the image is shadowed and parsed, then the posted test
 // (0x02240c bit 1, and when it is clear the VGA CRTC registers 0x00 and 0x1a when a display engine exists) decides whether the boot
@@ -53,6 +54,7 @@
 #include "Hardware/Driver/FirmwareSource.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerBoot.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerClock.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerDisplay.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerVolt.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerEngines.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerGrEngine.hpp"
@@ -60,6 +62,8 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerGrInit.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerGrIntr.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerLtc.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerPmu.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerVideo.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerVbios.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerVm.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -76,8 +80,9 @@ inline constexpr uint32_t kNvKeplerHandledUnits =
     nvk_pmc_unit_bit(NvKeplerPmcUnit::Ltc) | nvk_pmc_unit_bit(NvKeplerPmcUnit::Pbus) | nvk_pmc_unit_bit(NvKeplerPmcUnit::PrivRing) |
     nvk_pmc_unit_bit(NvKeplerPmcUnit::Ce0) | nvk_pmc_unit_bit(NvKeplerPmcUnit::Ce1) | nvk_pmc_unit_bit(NvKeplerPmcUnit::Ce2) |
     nvk_pmc_unit_bit(NvKeplerPmcUnit::Gpio);
-// Not handled, so masked (14.1): PFB (nouveau only reports it and no source names its status registers), PTHERM (polled, 14.5), PMU
-// (no PMU program, F1), PDISP (the display, J1) and the video engines (L1).
+// Not handled, so masked (14.1): PFB (nouveau only reports it and no source names its status registers) and PTHERM (polled, 14.5). The
+// PMU (bit 24), the video engines (their PTOP bits) and PDISP (bit 26, the display of section 12) are enabled once each has started (8.3,
+// 8.4, 12), so only sources with a running handler are on.
 
 struct NvKeplerDeviceConfig {
   allocators::IAllocator* allocator = nullptr;
@@ -92,6 +97,19 @@ struct NvKeplerDeviceConfig {
   bool msi = false;                              // the function uses MSI: poll() re-arms it (14.1)
   NvKeplerVbiosSources vbios;                    // copies of the VBIOS other layers have (PRAMIN and PROM are read through BAR0)
   bool resumed = false;                          // a start after suspend (15.8): devinit is forced when an image is there
+  // A PMU program speaking 8.3's protocol (IMEM and DMEM images), kept valid by the owner for the device's life. Empty: no PMU (no
+  // such program exists for Kepler today, status file F1), so no MEMX and the memory clock stays at its boot value.
+  ConstByteView pmu_code, pmu_data;
+  // Section 12: bring the display up (NvKeplerDisplay) after the rest of the GPU when the VBIOS describes outputs (its DCB). Off: the
+  // display is left as the firmware set it up (a GPU used for compute only, or tests of the other parts).
+  bool display = false;
+};
+
+// What a suspend did (15.8).
+struct NvKeplerSuspendReport {
+  NvKeplerFifoSuspend fifo;      // the channels taken off and unbound
+  uint64_t saved_bytes = 0;      // instance memory copied to system memory
+  uint32_t discarded = 0;        // objects whose contents may be lost (the PGRAPH global buffers, 11.2)
 };
 
 // What poll() saw, summed over the device's life.
@@ -111,6 +129,9 @@ struct NvKeplerDeviceCounters {
   uint32_t triggered_faults = 0;                 // MMU faults that recovery raised on purpose
   uint32_t bar_rebind_failures = 0;
   uint32_t gpio_events = 0, aux_events = 0;       // GPIO edges and AUX bits acknowledged (14.5)
+  uint32_t video_interrupts[kNvKeplerVideoEngines] = {};   // 8.4 interrupt passes with a routed bit, per engine
+  uint32_t video_halts = 0;                       // bit 4 "ucode halted" seen on any video falcon
+  uint32_t display_interrupts = 0;                // PDISP passes (section 12)
 };
 
 // One performance-level change (15.1: raise the voltage if needed, memory reclock, domain clocks, lower the voltage if possible; 15.1a:
@@ -140,6 +161,21 @@ class NvKeplerDevice final : private INvKeplerPmcHandlers, private INvKeplerFifo
   [[nodiscard]] NvKeplerStatus start();
   void stop();
   bool running() const { return running_; }
+
+  // 15.8. suspend(): BadState unless running. Every engine idle (ENGINE_STATUS of each PTOP engine and the PGRAPH idle wait of 7.7, 2 s);
+  // both MC leaves disarmed so no handler runs; the FIFO's channels disabled, preempted, taken off their runlists and unbound; PGRAPH's
+  // falcons released; PMU interrupts masked (0x10a014 = 0x60) and the PTHERM shutdown writes of 15.2; the instance memory saved (the
+  // PGRAPH global buffers left out), BAR2 and BAR1 unbound; devinit marked as needed for the next start; ELCG back to RUN; the leaves
+  // disarmed again. Every software object (channels, VMs, contexts, the golden image, the VBIOS image) is kept. When a step fails the
+  // units already stopped are started again, the device keeps running and the step's status is returned (status() names it).
+  [[nodiscard]] NvKeplerStatus suspend(NvKeplerSuspendReport* out = nullptr);
+  // The init of section 7 again from 7.2 with devinit forced when the image says so, on the objects kept: the same chip, VRAM size and
+  // PGRAPH units are required (BadState otherwise), the RAM and FB init redone, the LTC set up with the same tag RAM and every tag
+  // cleared (their contents were lost), the instance memory restored, PFIFO initialised with every channel bound and listed again,
+  // PGRAPH initialised in full and its firmware restarted with the golden image kept. BadState unless suspended. On a failure the
+  // device is stopped as stop() does and status() names the step.
+  [[nodiscard]] NvKeplerStatus resume();
+  bool suspended() const { return suspended_; }
   // One pass of the interrupt dispatch; DeviceLost for a device that has fallen off the bus.
   [[nodiscard]] NvKeplerStatus poll();
   // Whether poll() ends with the MSI re-arm (14.1): set once the function's MSI is programmed, cleared before it is switched off.
@@ -197,16 +233,55 @@ class NvKeplerDevice final : private INvKeplerPmcHandlers, private INvKeplerFifo
   Optional<uint64_t> gpu_time_ns();
   uint64_t tag_ram() const { return tag_address_; }
 
+  // 8.3: the PMU, running when the configuration gave a program and its boot succeeded (null otherwise); pmu_status() says why not
+  // (NoFirmware without a program). Its interrupt is serviced by poll(); MEMX scripts go through pmu()->memx_run().
+  NvKeplerPmuEngine* pmu() { return pmu_ && pmu_->started() ? pmu_.get() : nullptr; }
+  NvKeplerStatus pmu_status() const { return pmu_status_; }
+  // Section 12: the display device (connectors, modes, the scanout), null when the display is not running; display_status() says why
+  // not (Unsupported when switched off or the VBIOS lists no outputs, NoFirmware without a VBIOS image, the bring-up's status otherwise,
+  // with display_step() naming the step).
+  nv_evo::NvEvoDisplayDevice* display_device() { return display_ && display_->running() ? display_->display() : nullptr; }
+  NvKeplerDisplay* display() { return display_ && display_->running() ? display_.get() : nullptr; }
+  NvKeplerStatus display_status() const { return display_status_; }
+  NvKeplerDisplayStep display_step() const { return display_step_; }
+
+  // 8.4: a video falcon, running when PTOP lists the engine and NVIDIA's firmware was found (null otherwise); video_status() says why
+  // not (NoFirmware with video_missing() naming the file, Unsupported when PTOP has no such engine).
+  NvKeplerVideo* video(NvKeplerVideoEngine engine) {
+    const uint32_t i = static_cast<uint32_t>(engine);
+    return i < kNvKeplerVideoEngines && video_[i] && video_[i]->started() ? video_[i].get() : nullptr;
+  }
+  NvKeplerStatus video_status(NvKeplerVideoEngine engine) const {
+    const uint32_t i = static_cast<uint32_t>(engine);
+    return i < kNvKeplerVideoEngines ? video_status_[i] : NvKeplerStatus::BadArgument;
+  }
+  const char* video_missing(NvKeplerVideoEngine engine) const {
+    const uint32_t i = static_cast<uint32_t>(engine);
+    return i < kNvKeplerVideoEngines ? video_missing_[i] : "";
+  }
+
  private:
   [[nodiscard]] NvKeplerStatus fail(const char* step, NvKeplerStatus status);
   [[nodiscard]] NvKeplerStatus bring_up();
+  [[nodiscard]] NvKeplerStatus devinit_and_units();
+  void elcg_on();
   [[nodiscard]] NvKeplerStatus memory();
+  [[nodiscard]] NvKeplerStatus engines_idle();
+  [[nodiscard]] NvKeplerStatus resume_memory();
+  [[nodiscard]] NvKeplerStatus resume_graphics();
+  [[nodiscard]] NvKeplerStatus abandon_suspend(const char* step, NvKeplerStatus status, bool fifo_parked, bool gr_released);
   [[nodiscard]] NvKeplerStatus graphics();
   void teardown();
   void set_status(const char* a, const char* b = nullptr, const char* c = nullptr);
   void queue_recovery(uint32_t channel);
   void run_recoveries();
   void restart_graphics();
+  // The falcons that run beside PGRAPH: the PMU (8.3) and the video engines (8.4), each with its PMC interrupt bits enabled once it runs.
+  [[nodiscard]] NvKeplerStatus auxiliary_on();
+  void auxiliary_off();
+  // Section 12: the display after everything else (a failure other than a lost device leaves the GPU running without it), and its stop.
+  [[nodiscard]] NvKeplerStatus display_on();
+  void display_off();
 
   // INvKeplerPmcHandlers
   bool handle(NvKeplerPmcUnit unit, uint32_t leaf) override;
@@ -240,6 +315,16 @@ class NvKeplerDevice final : private INvKeplerPmcHandlers, private INvKeplerFifo
   UniquePointer<NvKeplerFifoManager> fifo_;
   UniquePointer<NvKeplerGrEngine> gr_;
   UniquePointer<NvKeplerGrFirmware> firmware_;
+  UniquePointer<NvKeplerPmuEngine> pmu_;
+  NvKeplerStatus pmu_status_ = NvKeplerStatus::NoFirmware;
+  UniquePointer<NvKeplerVideo> video_[kNvKeplerVideoEngines];
+  NvKeplerStatus video_status_[kNvKeplerVideoEngines] = {NvKeplerStatus::NoFirmware, NvKeplerStatus::NoFirmware, NvKeplerStatus::NoFirmware};
+  char video_missing_[kNvKeplerVideoEngines][64] = {};
+  UniquePointer<NvKeplerDisplayBios> display_bios_;
+  UniquePointer<NvKeplerInstmemDisplayMemory> display_memory_;
+  UniquePointer<NvKeplerDisplay> display_;
+  NvKeplerStatus display_status_ = NvKeplerStatus::Unsupported;
+  NvKeplerDisplayStep display_step_ = NvKeplerDisplayStep::None;
   NvKeplerObject mmu_scratch_[2];
   uint64_t heap_address_ = 0, heap_bytes_ = 0, tag_address_ = 0;
   uint32_t pmc_enable_before_ = 0;
@@ -247,6 +332,9 @@ class NvKeplerDevice final : private INvKeplerPmcHandlers, private INvKeplerFifo
   bool touched_ = false;      // PMC_ENABLE was written
   bool sensor_ = false;
   bool running_ = false;
+  bool suspended_ = false;
+  NvKeplerTagRam tag_ram_;
+  char resume_status_[96] = "";  // status() before the suspend, given back by resume() when PGRAPH has no contexts
   NvKeplerDeviceCounters counters_;
   NvKeplerGrInitConfig gr_init_;
   NvKeplerGpioIntr gpio_seen_;

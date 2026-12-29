@@ -18,25 +18,26 @@
 
 // The driver instance of an Xe-LP GPU (DriverArchitecture.md 3.14) and its probe (4.1).
 //
-// start() runs what docs/Hardware/Intel/Gen12XeLP.md 7.1 does before the GT is driven: step 1 (memory decode on, BAR 0's register half
-// mapped, device ID and revision to platform and stepping), step 2 (DG1: the PCODE start-up of 6.4, then the local-memory layout of 4.1),
-// step 3 (forcewake reset, every well held), step 4 (the fuses) and the memory probe of 4.1 (GGTT size, stolen memory, the aperture or
-// local memory), and releases the wells again. The instance then offers probe(): the part, its stepping and topology, the memory.
+// start() runs docs/Hardware/Intel/Gen12XeLP.md 7.1: step 1 here (memory decode and bus mastering on, BAR 0's register half and GGTT
+// half mapped, device ID and revision to platform and stepping, BAR 2 sized), then steps 2 to 15 through IntelXeLpGt over the unit's
+// hardware steps (IntelXeLpGtHardware): DG1 PCODE and local memory, forcewake, fuses, the reset of a GT left running, interrupts off,
+// GGTT, PAT, steering and workarounds, MOCS, the engines in execlist mode, interrupts on, the default context images, RC6 and RPS. The
+// GuC and HuC are not loaded (section 8 makes them optional; status file, item F1). suspend() and resume() are 15.5 through the same object.
 //
-// The GT itself (7.1 steps 5 to 15: IntelXeLpGt over the unit's parts) is not started by this instance: steps 11 and 14 need the GuC/HuC
-// loading and the default-context recording, which are not written yet (status file, items E2 and F1). Until then the instance enables
-// nothing on the GPU beyond memory decode, which stop() restores.
+// Interrupts: the GT's interrupt sources are programmed (14.2), but the instance takes no interrupt line yet: legacy INTx is masked in
+// the command register (bit 10) while the GT runs, and the engines are driven by polling their status pages (DriverArchitecture.md 3.11:
+// every unit must be able to poll).
 //
-// A start() that fails leaves the device as it was found: the command register restored, every well released, nothing mapped kept.
+// A start() that fails leaves the device as it was found: everything the bring-up enabled undone (IntelXeLpGt), the command register
+// restored, every well released, nothing mapped kept.
 #pragma once
 #include <stdint.h>
 #include "Hardware/Driver/DriverRegistry.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpGt.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpGtHardware.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpPlatform.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen12XeLP/IntelXeLpTopology.hpp"
-#include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemForcewake.hpp"
-#include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPcode.hpp"
-#include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemUncore.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -58,7 +59,7 @@ class XeLpPciConfig final : public driver::IRegisterSpace {
 };
 
 inline constexpr uint16_t kPciCommand = 0x04, kPciRevision = 0x08;
-inline constexpr uint16_t kPciMemoryEnable = 1u << 1, kPciBusMaster = 1u << 2;
+inline constexpr uint16_t kPciMemoryEnable = 1u << 1, kPciBusMaster = 1u << 2, kPciInterruptDisable = 1u << 10;
 inline constexpr uint16_t kPciBar0 = 0x10, kPciBar2 = 0x18;
 
 // The length of a 64-bit memory BAR at config `offset` (low dword; the high one follows): the BAR is written all-ones with memory decode
@@ -109,10 +110,15 @@ class IntelXeLpInstance final : public driver::IDriverInstance {
   const XeLpMemory& memory() const { return memory_; }
   // How the DG1 PCODE start-up went (for the status and tests).
   bool pcode_retried() const { return pcode_retried_; }
+  // The GT and its hardware steps while started (null otherwise).
+  IntelXeLpGt* gt() const { return gt_.get(); }
+  IntelXeLpGtHardware* hardware() const { return hardware_.get(); }
+
+  // The status text of a failed bring-up step (static texts for the boot log).
+  static const char* failure_text(XeLpGtStep step, intel_mem::MemStatus status);
 
  private:
   [[nodiscard]] bool fail(const char* status);
-  [[nodiscard]] bool identify_gt();
   void release();
 
   driver::DriverBindContext context_;
@@ -125,13 +131,12 @@ class IntelXeLpInstance final : public driver::IDriverInstance {
   XeLpMemory memory_;
   XeLpPciConfig config_;
   driver::MmioRegisterSpace mmio_storage_;
-  driver::IRegisterSpace* bar0_ = nullptr;
+  driver::MmioRegisterSpace gtt_storage_;
   uint16_t saved_command_ = 0;
   bool command_changed_ = false;
   bool pcode_retried_ = false;
-  UniquePointer<intel_mem::IntelMemForcewake> forcewake_;
-  UniquePointer<intel_mem::IntelMemUncore> uncore_;
-  UniquePointer<intel_mem::IntelMemPcode> pcode_;
+  UniquePointer<IntelXeLpGtHardware> hardware_;
+  UniquePointer<IntelXeLpGt> gt_;
 };
 
 void register_intel_xelp(driver::DriverRegistry& registry);

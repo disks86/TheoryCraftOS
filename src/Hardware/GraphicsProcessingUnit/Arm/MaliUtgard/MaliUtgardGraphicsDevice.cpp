@@ -207,9 +207,11 @@ class MaliUtgardGdImage final : public g::IImage {
     const g::ImageDesc& d = desc_;
     const bool colour = d.format == g::Format::B8G8R8A8Unorm || d.format == g::Format::R8G8B8A8Unorm;
     if (!(colour || depth()) || d.extent.width == 0 || d.extent.height == 0 || d.extent.width > kGdMaxDimension || d.extent.height > kGdMaxDimension ||
-        d.samples != 1 || d.mip_levels != 1 || d.kind != g::TextureKind::Texture2D || d.layers != 1 || d.centre_samples || (d.stencil && !depth()))
-        [[unlikely]]
+        (d.samples != 1 && d.samples != 4) || d.mip_levels != 1 || d.kind != g::TextureKind::Texture2D || d.layers != 1 || d.centre_samples ||
+        (d.stencil && !depth())) [[unlikely]]
       return false;
+    // A 4x image is an attachment alone (11.11: MSAA 4x): drawn into, reloaded per sample and resolved, never sampled, presented or read by pixels.
+    if (d.samples == 4 && d.usage != g::kImageColorAttachment && d.usage != g::kImageDepthAttachment) [[unlikely]] return false;
     if (depth()) {
       if (d.usage != g::kImageDepthAttachment) [[unlikely]] return false;   // no depth textures (kFeature2DepthTextures is not offered)
     } else if ((d.usage & ~uint32_t{g::kImageColorAttachment | g::kImagePresent | g::kImageSampled}) != 0 || d.usage == 0) [[unlikely]] {
@@ -218,16 +220,23 @@ class MaliUtgardGdImage final : public g::IImage {
     // A colour or depth attachment is linear (WB layout 0, the reload texture's stride); an image only sampled is 16x16 u-interleaved (9.6). The
     // rows and the columns are kept to whole tiles, so the write-back of the last tile row and column stays inside the memory.
     tiled_ = !depth() && (d.usage & (g::kImageColorAttachment | g::kImagePresent)) == 0;
-    const uint32_t width16 = align_up(d.extent.width, kTilePixels), height16 = align_up(d.extent.height, kTilePixels);
-    stride_ = width16 * 4;
-    return memory_.allocate(memory, space, uint64_t{stride_} * height16) && (memory_.view().fill(0), memory_.buffer().clean(), true);
+    // With 4 samples the surface is repeated per sample, mrt_pitch apart (9.6, Mesa's miptree).
+    SurfaceShape shape;
+    shape.width = d.extent.width, shape.height = d.extent.height, shape.bytes_per_pixel = 4;
+    shape.layout = tiled_ ? Layout::Tiled : Layout::Linear;
+    Miptree tree;
+    if (!plan_miptree(shape, 1, 1, 1, d.samples, true, &tree) || tree.mrt_pitch > 0xFFFF'FFFFull || tree.total_bytes > 0xFFFF'F000ull) [[unlikely]]
+      return false;
+    stride_ = static_cast<uint32_t>(surface_stride(shape));
+    mrt_pitch_ = static_cast<uint32_t>(tree.mrt_pitch);
+    return memory_.allocate(memory, space, tree.total_bytes) && (memory_.view().fill(0), memory_.buffer().clean(), true);
   }
 
   g::Extent2D extent() const override { return desc_.extent; }
   g::Format format() const override { return desc_.format; }
   bool read_pixels(ArrayView<uint32_t> out) override {
     const uint64_t count = uint64_t{desc_.extent.width} * desc_.extent.height;
-    if (depth() || out.size() < count) [[unlikely]] return false;
+    if (depth() || samples() != 1 || out.size() < count) [[unlikely]] return false;
     memory_.buffer().invalidate();
     const ConstByteView bytes = memory_.view();
     for (uint32_t y = 0; y < desc_.extent.height; ++y)
@@ -236,7 +245,7 @@ class MaliUtgardGdImage final : public g::IImage {
   }
   bool write_pixels(ArrayView<const uint32_t> pixels) override {
     const uint64_t count = uint64_t{desc_.extent.width} * desc_.extent.height;
-    if (depth() || pixels.size() != count) [[unlikely]] return false;
+    if (depth() || samples() != 1 || pixels.size() != count) [[unlikely]] return false;
     const ByteView bytes = memory_.view();
     for (uint32_t y = 0; y < desc_.extent.height; ++y)
       for (uint32_t x = 0; x < desc_.extent.width; ++x) store32(bytes, offset(x, y), to_argb(pixels[uint64_t{y} * desc_.extent.width + x]));
@@ -247,6 +256,16 @@ class MaliUtgardGdImage final : public g::IImage {
   bool depth() const { return desc_.format == g::Format::D32Float; }
   bool stencil() const { return desc_.stencil; }
   bool tiled() const { return tiled_; }
+  uint32_t samples() const { return desc_.samples; }
+  uint32_t mrt_pitch() const { return mrt_pitch_; }
+  // For the tests: the memory word of pixel (x, y) of sample `sample` as 0xAARRGGBB (colour) or depth | stencil << 24 (Z24S8).
+  bool sample_word(uint32_t x, uint32_t y, uint32_t sample, uint32_t* out) {
+    if (x >= desc_.extent.width || y >= desc_.extent.height || sample >= desc_.samples) [[unlikely]] return false;
+    memory_.buffer().invalidate();
+    const uint32_t word = load32(memory_.view(), uint64_t{sample} * mrt_pitch_ + offset(x, y));
+    *out = depth() ? word : to_argb(word);
+    return true;
+  }
   uint32_t usage() const { return desc_.usage; }
   uint32_t va() const { return memory_.va(); }
   uint32_t stride() const { return stride_; }
@@ -278,6 +297,7 @@ class MaliUtgardGdImage final : public g::IImage {
   g::ImageDesc desc_;
   bool tiled_ = false;
   uint32_t stride_ = 0;
+  uint32_t mrt_pitch_ = 0;
   GdMemory memory_;
 };
 
@@ -317,6 +337,7 @@ class MaliUtgardGdPipeline final : public g::IPipeline {
   uint32_t texture_count = 0;
   uint32_t stack_slots = 0;
   bool cull_front = false, cull_back = false, front_ccw = true;
+  bool multisample = false, alpha_to_coverage = false;   // on a 4x pass (GraphicsPipelineDesc::multisample, alpha_to_coverage)
   RenderStateDesc rsw;       // everything but the per-draw addresses
 };
 
@@ -349,6 +370,7 @@ struct MaliUtgardGraphicsDevice::Pass {
   MaliUtgardGdImage* colour = nullptr;
   MaliUtgardGdImage* depth = nullptr;
   uint32_t width = 0, height = 0;
+  uint32_t samples = 1;   // 4: every attachment is a 4x image
   FrameGeometry geometry;
   bool clear_colour = false, clear_depth = false, clear_stencil = false;
   ClearValues clear;
@@ -389,6 +411,7 @@ void MaliUtgardGraphicsDevice::release_device_memory() {
   plb_.destroy();
   if (job_.valid()) device_.destroy_buffer(job_);
   if (static_.valid()) device_.destroy_buffer(static_);
+  if (resolve_program_.valid()) device_.destroy_buffer(resolve_program_);
   if (space_) (void)device_.destroy_address_space(space_);
   backend_ = UniquePointer<MaliUtgardShaderBackend>();
   ready_ = false;
@@ -400,7 +423,7 @@ bool MaliUtgardGraphicsDevice::initialize() {
   const Topology& t = device_.topology();
   erratum_716303_ = erratum_points_after_degenerate(device_.pp_version());
   erratum_724627_ = erratum_last_attribute_stream(device_.gp_version());
-  use_dlbu_ = t.has_broadcast;
+  use_dlbu_ = t.has_broadcast && limits_.dlbu;
   max_blocks_ = max_blocks(t.model, Soc::Generic);
   (void)name_.assign("Arm ");
   (void)name_.append(product_name(pp_product(decode_version(device_.pp_version()).product_id)));
@@ -411,6 +434,7 @@ bool MaliUtgardGraphicsDevice::initialize() {
   if (ok) static_.clean();
   ok = ok && device_.create_buffer(*space_, limits_.job_bytes, &job_);
   ok = ok && plb_.create(device_, *space_, max_blocks_, 1, HeapKind::Growable, kDefaultGrowableHeapBytes);
+  ok = ok && compile_resolve_program();
   if (!ok) [[unlikely]] {
     release_device_memory();
     return false;
@@ -419,9 +443,50 @@ bool MaliUtgardGraphicsDevice::initialize() {
   return true;
 }
 
+// The fragment program of resolve(): the average of texture units 0-3 (the four per-sample copies) at varying 0.
+namespace {
+constexpr const char kResolveProgram[] =
+    "FRAG\n"
+    "DCL IN[0], GENERIC[0], PERSPECTIVE\n"
+    "DCL OUT[0], COLOR\n"
+    "DCL SAMP[0]\nDCL SAMP[1]\nDCL SAMP[2]\nDCL SAMP[3]\n"
+    "DCL SVIEW[0], 2D, FLOAT\nDCL SVIEW[1], 2D, FLOAT\nDCL SVIEW[2], 2D, FLOAT\nDCL SVIEW[3], 2D, FLOAT\n"
+    "DCL TEMP[0..1]\n"
+    "IMM[0] FLT32 { 0.2500, 0.2500, 0.2500, 0.2500 }\n"
+    "0: TEX TEMP[0], IN[0], SAMP[0], 2D\n"
+    "1: TEX TEMP[1], IN[0], SAMP[1], 2D\n"
+    "2: ADD TEMP[0], TEMP[0], TEMP[1]\n"
+    "3: TEX TEMP[1], IN[0], SAMP[2], 2D\n"
+    "4: ADD TEMP[0], TEMP[0], TEMP[1]\n"
+    "5: TEX TEMP[1], IN[0], SAMP[3], 2D\n"
+    "6: ADD TEMP[0], TEMP[0], TEMP[1]\n"
+    "7: MUL OUT[0], TEMP[0], IMM[0]\n"
+    "8: END\n";
+}  // namespace
+
+bool MaliUtgardGraphicsDevice::compile_resolve_program() {
+  gpu::ShaderSource source;
+  source.stage = gpu::ShaderBackendStage::Fragment;
+  source.text = StringView(kResolveProgram);
+  gpu::ShaderBinary binary(allocator_);
+  if (backend_->compile(source, gpu::ShaderOptions(), binary) != gpu::ShaderError::None) [[unlikely]] return false;
+  const gpu::ShaderMetadata& m = binary.metadata;
+  // Four samplers, one varying, no spills and no uniforms: what write_resolve_draw's render state describes.
+  if (m.target[pp_target::kStackSlots] != 0 || m.constant_rows != 0 || m.samplers_used != 0xF || m.target[pp_target::kVaryingCount] != 1 ||
+      binary.code.size() == 0) [[unlikely]]
+    return false;
+  if (!device_.create_buffer(*space_, binary.code.size(), &resolve_program_)) [[unlikely]] return false;
+  if (!resolve_program_.view().first(binary.code.size()).copy_from(binary.code.view())) [[unlikely]] return false;
+  resolve_program_.clean();
+  resolve_first_length_ = m.target[pp_target::kFirstInstructionWords];
+  resolve_color_register_ = static_cast<uint8_t>(m.target[pp_target::kColorRegister]);
+  return true;
+}
+
 g::DeviceInfo MaliUtgardGraphicsDevice::info() const {
   g::DeviceInfo info{name_.c_str(), g::DeviceKind::Gpu, true, kGdPushConstantBytes, 0, 0, g::DeviceLimits(), false, 0, 0, 0, false};
-  info.features = g::kFeatureBlendState | g::kFeatureLines | g::kFeatureAddressModes;
+  info.features = g::kFeatureBlendState | g::kFeatureLines | g::kFeatureAddressModes | g::kFeatureMultisample;
+  info.sample_counts = 1u << 1 | 1u << 4;   // 11.11: MSAA 4x
   info.limits.vertex_attributes = kMaxAttributes;
   info.limits.varyings = kGdVaryings;
   info.limits.texture_units = kGdTextureUnits;
@@ -443,6 +508,10 @@ uint32_t MaliUtgardGraphicsDevice::gpu_address(const g::IImage* image) const {
 bool MaliUtgardGraphicsDevice::image_tiled(const g::IImage* image) const {
   const MaliUtgardGdImage* i = owned(images_, image);
   return i && i->tiled();
+}
+bool MaliUtgardGraphicsDevice::sample_word(const g::IImage* image, uint32_t x, uint32_t y, uint32_t sample, uint32_t* out) {
+  MaliUtgardGdImage* i = owned(images_, image);
+  return i && i->sample_word(x, y, sample, out);
 }
 
 g::IBuffer* MaliUtgardGraphicsDevice::create_buffer(uint64_t size, uint32_t usage) {
@@ -517,7 +586,7 @@ g::IPipeline* MaliUtgardGraphicsDevice::create_graphics_pipeline(const g::Graphi
   if (!vs || !fs || vs->stage() != g::ShaderStage::Vertex || fs->stage() != g::ShaderStage::Fragment) [[unlikely]] return nullptr;
   // Stages, outputs and state of features this device does not offer.
   const bool unsupported = desc.geometry_shader || desc.hull_shader || desc.domain_shader || desc.stream_output_count != 0 || desc.tessellation_stores ||
-                           desc.geometry_stores || desc.vertex_stores || desc.fragment_stores || desc.multisample || desc.alpha_to_coverage ||
+                           desc.geometry_stores || desc.vertex_stores || desc.fragment_stores ||
                            desc.logic_op_enable || desc.clip_distances || desc.cull_distances || desc.conservative ||
                            desc.fill_mode != g::FillMode::Solid || desc.separate_back_fill || !desc.depth_clip || desc.forced_samples != 0 ||
                            nonzero(desc.depth_bias.constant) || nonzero(desc.depth_bias.slope) || nonzero(desc.depth_bias_slope) ||
@@ -613,6 +682,8 @@ g::IPipeline* MaliUtgardGraphicsDevice::create_graphics_pipeline(const g::Graphi
   p->cull_back = desc.cull_mode == g::CullMode::Back;
   p->cull_front = desc.cull_mode == g::CullMode::Front;
   p->front_ccw = desc.front_face == g::FrontFace::CounterClockwise;
+  p->multisample = desc.multisample;
+  p->alpha_to_coverage = desc.multisample && desc.alpha_to_coverage;
 
   // The render state word, without the per-draw addresses.
   RenderStateDesc& r = p->rsw;
@@ -694,8 +765,10 @@ bool MaliUtgardGraphicsDevice::begin_pass(Pass& p, const g::RenderPassBegin& pas
   }
   if (!p.colour && !p.depth) [[unlikely]] return fail(GdFailure::BadPass);
   const g::Extent2D extent = p.colour ? p.colour->extent() : p.depth->extent();
-  if (p.colour && p.depth && (p.depth->extent().width != extent.width || p.depth->extent().height != extent.height)) [[unlikely]]
+  if (p.colour && p.depth &&
+      (p.depth->extent().width != extent.width || p.depth->extent().height != extent.height || p.depth->samples() != p.colour->samples())) [[unlikely]]
     return fail(GdFailure::BadPass);
+  p.samples = p.colour ? p.colour->samples() : p.depth->samples();
   for (uint32_t n = 0; n <= g::kMaxColorTargets; ++n)
     if (pass.first_layer[n] != 0 || pass.level[n] != 0) [[unlikely]] return fail(GdFailure::Unsupported);
   p.width = extent.width;
@@ -723,16 +796,23 @@ bool MaliUtgardGraphicsDevice::start_part(Pass& p) {
   PlbSet& set = plb_.set(0);
   if (!write_plbu_job_head(plbu, p.geometry, set.pointer_array_va())) [[unlikely]] return fail(GdFailure::TooLarge);
   const uint32_t static_va = static_.va;
+  const bool multisample = p.samples > 1;
+  // A 4x target is reloaded one sample at a time: the copy of sample s with the sample mask 1 << s (11.10).
   if (p.colour && (p.loaded || !p.clear_colour)) {
-    ByteView scratch;
-    uint32_t va;
-    ReloadDesc r;
-    r.static_va = static_va;
-    r.w = p.width, r.h = p.height;
-    r.geometry = p.geometry;
-    r.texture = p.colour->texture();
-    if (!take(kReloadScratchBytes, 64, &scratch, &va) || write_reload_draw(r, scratch, va, plbu) != DrawResult::Written) [[unlikely]]
-      return fail(GdFailure::TooLarge);
+    for (uint32_t sample = 0; sample < p.samples; ++sample) {
+      ByteView scratch;
+      uint32_t va;
+      ReloadDesc r;
+      r.static_va = static_va;
+      r.w = p.width, r.h = p.height;
+      r.geometry = p.geometry;
+      r.multisample = multisample;
+      r.sample = sample;
+      r.texture = p.colour->texture();
+      r.texture.mip_va[0] = p.colour->va() + sample * p.colour->mrt_pitch();
+      if (!take(kReloadScratchBytes, 64, &scratch, &va) || write_reload_draw(r, scratch, va, plbu) != DrawResult::Written) [[unlikely]]
+        return fail(GdFailure::TooLarge);
+    }
   }
   if (p.depth) {
     const bool keep_depth = p.loaded || !p.clear_depth;
@@ -740,16 +820,20 @@ bool MaliUtgardGraphicsDevice::start_part(Pass& p) {
     if (keep_depth || keep_stencil) {
       ByteView scratch;
       uint32_t va;
-      ReloadDesc r;
-      r.static_va = static_va;
-      r.w = p.width, r.h = p.height;
-      r.geometry = p.geometry;
-      r.depth_stencil = true;
-      r.texture.width = p.width, r.texture.height = p.height;
-      r.texture.stride = p.depth->stride();
-      r.texture.mip_va[0] = p.depth->va();
-      if (!take(kReloadScratchBytes, 64, &scratch, &va) || write_reload_draw(r, scratch, va, plbu) != DrawResult::Written) [[unlikely]]
-        return fail(GdFailure::TooLarge);
+      for (uint32_t sample = 0; sample < p.samples; ++sample) {
+        ReloadDesc r;
+        r.static_va = static_va;
+        r.w = p.width, r.h = p.height;
+        r.geometry = p.geometry;
+        r.depth_stencil = true;
+        r.multisample = multisample;
+        r.sample = sample;
+        r.texture.width = p.width, r.texture.height = p.height;
+        r.texture.stride = p.depth->stride();
+        r.texture.mip_va[0] = p.depth->va() + sample * p.depth->mrt_pitch();
+        if (!take(kReloadScratchBytes, 64, &scratch, &va) || write_reload_draw(r, scratch, va, plbu) != DrawResult::Written) [[unlikely]]
+          return fail(GdFailure::TooLarge);
+      }
       // The plane the pass clears while the other is kept: a fill draw writes the clear value over the reloaded one.
       for (uint32_t plane = 0; plane < 2; ++plane) {
         const bool clear_plane = plane == 0 ? !keep_depth : (p.depth->stencil() && !keep_stencil);
@@ -762,6 +846,7 @@ bool MaliUtgardGraphicsDevice::start_part(Pass& p) {
         f.depth = p.clear.depth;
         f.write_stencil = plane == 1;
         f.stencil = p.clear.stencil;
+        f.multisample = multisample;
         if (!take(kFillScratchBytes, 64, &scratch, &va) || write_fill_draw(f, scratch, va, plbu) != DrawResult::Written) [[unlikely]]
           return fail(GdFailure::TooLarge);
       }
@@ -840,6 +925,10 @@ bool MaliUtgardGraphicsDevice::run_part(Pass& p) {
     wb.format = p.colour->render_format();
     wb.va = p.colour->va();
     wb.stride = p.colour->stride();
+    wb.tiled = p.colour->tiled();   // (a resolve into a sampled-only image)
+    wb.width = p.width;
+    wb.samples = p.colour->samples();
+    wb.mrt_pitch = p.colour->mrt_pitch();
     if (!build_write_back(wb, pp.frame.wb[unit++])) [[unlikely]] return fail(GdFailure::BadPass);
   }
   if (p.depth) {
@@ -848,6 +937,8 @@ bool MaliUtgardGraphicsDevice::run_part(Pass& p) {
     wb.format = RenderFormat::Z24S8;
     wb.va = p.depth->va();
     wb.stride = p.depth->stride();
+    wb.samples = p.depth->samples();
+    wb.mrt_pitch = p.depth->mrt_pitch();
     if (!build_write_back(wb, pp.frame.wb[unit++])) [[unlikely]] return fail(GdFailure::BadPass);
   }
   job_.clean();
@@ -986,6 +1077,9 @@ MaliUtgardGraphicsDevice::Emit MaliUtgardGraphicsDevice::try_emit(Pass& p, const
   // --- the fragment shader's memory
   RenderStateDesc r = pipe.rsw;
   r.mode = chunk.mode;
+  // 11.5: the multisample field is 0xD whenever the frame has samples; alpha to coverage only there.
+  r.multisample = p.samples > 1;
+  r.alpha_to_coverage = p.samples > 1 && pipe.alpha_to_coverage;
   r.depth_near = vmin, r.depth_far = vmax;
   r.varyings_va = output_va + out.varyings_offset;
   r.varying_stride = pipe.fs_varyings ? out.stride : 0;
@@ -1086,6 +1180,7 @@ MaliUtgardGraphicsDevice::Emit MaliUtgardGraphicsDevice::try_emit(Pass& p, const
     f.static_va = static_.va;
     f.geometry = p.geometry;
     f.w = p.width, f.h = p.height;
+    f.multisample = p.samples > 1;
     if (!take(kFillScratchBytes, 64, &scratch, &scratch_va)) return full();
     const DrawResult fr = write_fill_draw(f, scratch, scratch_va, plbu);
     if (fr == DrawResult::NoSpace) return full();
@@ -1156,6 +1251,9 @@ bool MaliUtgardGraphicsDevice::draw(Pass& p, const DrawState& s, const g::Record
     case g::PrimitiveTopology::PointList: chunk.mode = PrimitiveMode::Points, per = 1; break;
     default: return fail(GdFailure::Unsupported);
   }
+  // A triangle of a pipeline without multisample on a 4x pass would need coverage by the pixel centre for every sample: the document gives the
+  // render state no such mode (11.5 has only the multisample field 0xD that Mesa sets for any frame with samples), so it is refused.
+  if (p.samples > 1 && chunk.mode == PrimitiveMode::Triangles && !pipe->multisample) [[unlikely]] return fail(GdFailure::Unsupported);
   const uint32_t primitives = c.count / per;
   if (primitives == 0) return true;
   const uint32_t count = primitives * per;
@@ -1279,10 +1377,56 @@ bool MaliUtgardGraphicsDevice::submit(g::ICommandBuffer* commands) {
           if (s.texture[u] && s.texture[u] == pass.colour) [[unlikely]] return fail(GdFailure::BadPass);   // a target is not sampled in its own pass
         if (!draw(pass, s, c, c.type == Type::DrawIndexed)) [[unlikely]] return false;
         break;
-      default: return fail(GdFailure::Unsupported);   // queries, compute, copies, resolves, storage: features this device does not offer
+      case Type::Resolve:
+        if (in_pass) [[unlikely]] return fail(GdFailure::BadPass);   // resolves are outside render passes
+        if (!resolve(c)) [[unlikely]] return false;
+        break;
+      default: return fail(GdFailure::Unsupported);   // queries, compute, copies, storage: features this device does not offer
     }
   }
   if (in_pass) [[unlikely]] return fail(GdFailure::BadPass);   // a recording that ends inside a pass
+  return true;
+}
+
+// resolve_image: a PP job into the single-sample image whose one draw averages the four per-sample copies of the 4x image (write_resolve_draw).
+bool MaliUtgardGraphicsDevice::resolve(const g::RecordedCommand& c) {
+  MaliUtgardGdImage* destination = owned(images_, c.image);
+  const MaliUtgardGdImage* source = owned(images_, c.image2);
+  if (!destination || !source) [[unlikely]] return fail(GdFailure::BadPass);
+  // A depth resolve (kFeatureDepthResolve), the other modes (kFeatureResolveModes) and layers (kFeature3MultisampleArrays) are not offered.
+  if (source->depth() || static_cast<g::ResolveMode>(c.count) != g::ResolveMode::Average || c.first != 0) [[unlikely]]
+    return fail(GdFailure::Unsupported);
+  if (source->samples() != 4 || destination->samples() != 1 || destination->depth() || source->format() != destination->format() ||
+      source->extent().width != destination->extent().width || source->extent().height != destination->extent().height) [[unlikely]]
+    return fail(GdFailure::BadPass);
+  Pass p;
+  p.colour = destination;
+  p.width = destination->extent().width;
+  p.height = destination->extent().height;
+  p.clear_colour = true;   // every pixel is drawn: nothing to reload
+  if (!compute_geometry(p.width, p.height, max_blocks_, &p.geometry)) [[unlikely]] return fail(GdFailure::BadPass);
+  data_used_ = 0;
+  const ByteView plbu_list = job_.view().subview(limits_.list_bytes, limits_.list_bytes - kCommandBytes);
+  CommandWriter plbu(plbu_list);
+  if (!write_plbu_job_head(plbu, p.geometry, plb_.set(0).pointer_array_va())) [[unlikely]] return fail(GdFailure::TooLarge);
+  ResolveDrawDesc r;
+  r.static_va = static_.va;
+  r.geometry = p.geometry;
+  r.w = p.width, r.h = p.height;
+  r.shader_va = resolve_program_.va;
+  r.first_instruction_length = resolve_first_length_;
+  r.color_register = resolve_color_register_;
+  r.samples = source->samples();
+  r.mrt_pitch = source->mrt_pitch();
+  r.texture = source->texture();
+  ByteView scratch;
+  uint32_t va;
+  if (!take(kResolveScratchBytes, 64, &scratch, &va) || write_resolve_draw(r, scratch, va, plbu) != DrawResult::Written || !plbu.ok()) [[unlikely]]
+    return fail(GdFailure::TooLarge);
+  p.part.plbu_used = static_cast<uint32_t>(plbu.bytes());
+  p.part.draws = 1;
+  if (!run_part(p)) [[unlikely]] return false;
+  ++resolves_;
   return true;
 }
 

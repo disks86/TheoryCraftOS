@@ -1,11 +1,12 @@
 # AMD R600/R700 (Radeon HD 2000 to HD 4000; docs/Hardware/AMD/R600R700.md; state: docs/Hardware/Status/AMD/R600R700.md).
 # Uses the RadeonKmsCore library unit for the chip table, register access, address placement and page-table entries, and the
-# VideoCodecs library unit for the UPLL routines (and the radeon UVD bring-up).
+# VideoCodecs library unit for the UPLL routines (and the radeon UVD bring-up), and the AtomBios library unit for the PowerPlay table.
 name: AmdR600
 arch: x86_64 aarch64 riscv64
 register: hardware::amd_r600::register_amd_r600
 needs: src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore
 needs: src/Hardware/VideoCodec/AMD/VideoCodecs
+needs: src/Hardware/GraphicsProcessingUnit/AMD/AtomBios
 
 source: AmdR600Chip.cpp
 source: AmdR600Mmio.cpp
@@ -22,6 +23,14 @@ source: AmdR600Pcie.cpp
 source: AmdR600Cs.cpp
 source: AmdR600Smc.cpp
 source: AmdR600SmcTable.cpp
+source: AmdR600PowerStates.cpp
+source: AmdR600DpmMath.cpp
+source: AmdR600DpmBios.cpp
+source: AmdR600Rv6xxDpm.cpp
+source: AmdR600Rs780Dpm.cpp
+source: AmdR600Rv770Voltage.cpp
+source: AmdR600Rv770Dpm.cpp
+source: AmdR600Pm.cpp
 source: AmdR600Display.cpp
 source: AmdR600Audio.cpp
 source: AmdR600Clocks.cpp
@@ -33,6 +42,8 @@ source: AmdR600Formats.cpp
 source: AmdR600Isa.cpp
 source: AmdR600FetchShader.cpp
 source: AmdR600Command.cpp
+source: AmdR600Blit.cpp
+source: AmdR600BlitShaders.cpp
 
 test: AmdR600ChipTest tests/AmdR600ChipTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Chip.cpp -pthread
 test: AmdR600MmioTest tests/AmdR600MmioTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Chip.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Mmio.cpp -pthread
@@ -59,3 +70,11 @@ test: AmdR600FormatsTest tests/AmdR600FormatsTest.cpp src/Hardware/GraphicsProce
 test: AmdR600IsaTest tests/AmdR600IsaTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Chip.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Isa.cpp -pthread
 test: AmdR600FetchShaderTest tests/AmdR600FetchShaderTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Chip.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Formats.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600FetchShader.cpp -pthread
 test: AmdR600CommandTest tests/AmdR600CommandTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Chip.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Surface.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Cs.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Formats.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Command.cpp src/Emulation/SoftFloat.cpp
+test: AmdR600BlitTest tests/AmdR600BlitTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Chip.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Surface.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Cs.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Formats.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Isa.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600FetchShader.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Command.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Blit.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600BlitShaders.cpp src/Emulation/SoftFloat.cpp
+test: AmdR600DpmTest tests/AmdR600DpmTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFirmwareInfo.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomPowerPlay.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Chip.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600PowerStates.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600DpmMath.cpp
+test: AmdR600DpmBiosTest tests/AmdR600DpmBiosTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomInterpreter.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomPowerCommands.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomSpreadSpectrum.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomVoltage.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600DpmMath.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600DpmBios.cpp
+test: AmdR600Rv6xxDpmTest tests/AmdR600Rv6xxDpmTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFirmwareInfo.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomPowerPlay.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Chip.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Mmio.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600PowerStates.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600DpmMath.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Rv6xxDpm.cpp -pthread
+test: AmdR600Rs780DpmTest tests/AmdR600Rs780DpmTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFirmwareInfo.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomPowerPlay.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Chip.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Mmio.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600PowerStates.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600DpmMath.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Rv6xxDpm.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Rs780Dpm.cpp -pthread
+test: AmdR600Rv770VoltageTest tests/AmdR600Rv770VoltageTest.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Rv770Voltage.cpp
+test: AmdR600Rv770DpmTest tests/AmdR600Rv770DpmTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFirmwareInfo.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomPowerPlay.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Chip.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Mmio.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600PowerStates.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600DpmMath.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Smc.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600SmcTable.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Rv770Voltage.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Rv770Dpm.cpp -pthread
+test: AmdR600PmTest tests/AmdR600PmTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFamily.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonIrq.cpp src/Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomImage.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomFirmwareInfo.cpp src/Hardware/GraphicsProcessingUnit/AMD/AtomBios/AmdAtomPowerPlay.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Chip.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Mmio.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Firmware.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600PowerStates.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600DpmMath.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Smc.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600SmcTable.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Rv6xxDpm.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Rs780Dpm.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Rv770Voltage.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Rv770Dpm.cpp src/Hardware/GraphicsProcessingUnit/AMD/R600R700/AmdR600Pm.cpp -pthread

@@ -525,7 +525,9 @@ void test_sysmem() {
   CHECK_EQ(clears, prologue + 26);
   CHECK((s.items[clears - 2].payload[0] & 0xff) == 0x1d && (s.items[clears - 1].payload[0] & 0xff) == 0x1c);
   CHECK((s.items[clears + 1].payload[0] & 0xff) == 0x1d && (s.items[clears + 2].payload[0] & 0xff) == 0x1c);
-  CHECK(is_ib(s.items[clears + 3], kDraws));
+  // Back to direct rendering after the 2D clears, then the draws.
+  CHECK(s.items[clears + 3].opcode == op::kCpSetMarker && (s.items[clears + 3].payload[0] & 0xf) == 1);
+  CHECK(is_ib(s.items[clears + 4], kDraws));
   // The end sequence.
   const std::vector<uint32_t> ev = s.events();
   const size_t e = ev.size();

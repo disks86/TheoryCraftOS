@@ -105,6 +105,8 @@ enum class Nv50ClockStatus : uint8_t {
   BadArgument,
   ScriptFailed,   // the HWSQ script could not be built or did not finish
   DeviceLost,
+  Timeout,        // GT215 (15.3 step 2): the engines did not halt or PFIFO did not pause within 2 s; nothing was changed
+  LockFailed,     // GT215 (15.3 step 4): a PLL did not lock within 2 s; that domain was left on its divider source
 };
 const char* nv50_clock_status_name(Nv50ClockStatus status);
 

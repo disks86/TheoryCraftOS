@@ -32,6 +32,7 @@
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA7xx/AdrenoA7xxBoard.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA7xx/AdrenoA7xxCatalog.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA7xx/AdrenoA7xxDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA7xx/AdrenoA7xxGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Compiler.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -64,6 +65,11 @@ class AdrenoA7xxInstance final : public driver::IDriverInstance {
     return ok;
   }
   void stop() override {
+#if defined(ADRENO_A7XX_GRAPHICS_DEVICE)
+    // The 3D device's memory is the GPU's: it goes first.
+    graphics_ = UniquePointer<AdrenoA7xxGraphicsDevice>();
+    queue_ = UniquePointer<AdrenoA7xxDeviceQueue>();
+#endif
     backend_ = UniquePointer<adreno_ir3::AdrenoIr3ShaderBackend>();
     if (device_) device_->stop();
     device_ = UniquePointer<AdrenoA7xxDevice>();
@@ -79,6 +85,10 @@ class AdrenoA7xxInstance final : public driver::IDriverInstance {
 
   IGpuProbe* probe() override { return device_ ? &probe_ : nullptr; }
   gpu::IShaderBackend* shader_backend() override { return device_ ? backend_.get() : nullptr; }
+#if defined(ADRENO_A7XX_GRAPHICS_DEVICE)
+  // The 3D device on ring 0 (H3). Not on AArch64, whose kernel is built without floating-point registers (see AdrenoA7xxGraphicsDevice.hpp).
+  graphics::IGraphicsDevice* graphics_device() override { return device_ && graphics_ ? graphics_.get() : nullptr; }
+#endif
 
   AdrenoA7xxDevice* device() { return device_.get(); }
 
@@ -157,7 +167,15 @@ class AdrenoA7xxInstance final : public driver::IDriverInstance {
       device_->stop();
       return fail("no shader compiler for the chip");
     }
+#if defined(ADRENO_A7XX_GRAPHICS_DEVICE)
+    // The GPU runs without the 3D device when its memory or programs cannot be had; the status says so.
+    queue_ = UniquePointer<AdrenoA7xxDeviceQueue>::make(*services_.allocator, *device_);
+    if (queue_) graphics_ = UniquePointer<AdrenoA7xxGraphicsDevice>::make(*services_.allocator, *services_.allocator, chip, *queue_);
+    if (graphics_ && !graphics_->initialize()) [[unlikely]] graphics_ = UniquePointer<AdrenoA7xxGraphicsDevice>();
+    status_ = graphics_ ? "running, 3D device" : "running, no 3D device";
+#else
     status_ = "running";
+#endif
     return true;
   }
 
@@ -169,6 +187,10 @@ class AdrenoA7xxInstance final : public driver::IDriverInstance {
   driver::MmioRegisterSpace gpu_storage_, gmu_storage_, rscc_storage_, pdc_storage_, cx_storage_, fuse_storage_;
   UniquePointer<AdrenoA7xxDevice> device_;
   UniquePointer<adreno_ir3::AdrenoIr3ShaderBackend> backend_;
+#if defined(ADRENO_A7XX_GRAPHICS_DEVICE)
+  UniquePointer<AdrenoA7xxDeviceQueue> queue_;
+  UniquePointer<AdrenoA7xxGraphicsDevice> graphics_;
+#endif
 };
 
 UniquePointer<driver::IDriverInstance> create_adreno_a7xx(const driver::DriverBindContext& context) {

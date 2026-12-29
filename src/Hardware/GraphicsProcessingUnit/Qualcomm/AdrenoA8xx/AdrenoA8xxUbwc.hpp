@@ -46,7 +46,10 @@ struct UbwcRegisters {
 };
 
 enum class UbwcStatus : uint8_t { Ok, BadBankBit };
-// Section 7. BadBankBit when highest_bank_bit is below 13 (hbb would be negative) or above 13 + 15 (it does not fit GRAS_NC_MODE_CNTL bits 8:5).
+// Section 7. BadBankBit when highest_bank_bit is below 13 (hbb would be negative) or above 13 + 7: `hbb_hi` = hbb >> 2 is a one-bit field
+// (TPL1_NC_MODE_CNTL.UPPER_BIT is bit 4 alone, RB_CCU_NC_MODE_CNTL has l2dis right above it at bit 4), so a larger hbb would spill into the
+// swizzle-disable bits.
+inline constexpr uint32_t kMinHighestBankBit = 13, kMaxHighestBankBit = 13 + 7;
 [[nodiscard]] UbwcStatus ubwc_registers(const UbwcPlatform& platform, UbwcRegisters* out);
 // The version tag of RB_CMP_NC_MODE_CNTL bits 15 and up.
 uint32_t ubwc_version_tag(uint8_t major, uint8_t minor);

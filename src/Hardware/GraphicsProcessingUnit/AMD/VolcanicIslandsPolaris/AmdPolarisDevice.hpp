@@ -19,7 +19,9 @@
 // firmware files (8.1; read before anything is written, so a machine without them is left as the firmware set it up), the video BIOS
 // (7.0 step 2) with the "needs reset on init" decision (7.0 step 3) and the whole-device reset (15.6), the posting through ASIC_Init and the
 // Polaris 10 regulator writes (16.1), the common block (7.1) with ASPM (15.5), bus mastering and the interrupt line (4: MSI, else polling),
-// then the engines (AmdPolarisEngines: 7.2 to 7.4.8, 13.2, 15). It offers the sensor probe (IGpuProbe) once identified.
+// then the engines (AmdPolarisEngines: 7.2 to 7.4.8, 13.2, 15) and the display engine (AmdPolarisDisplayEngine: section 12 through
+// DisplayCore 7.1, started after the engines; a display that cannot start leaves the GPU running headless, its result in
+// display_status()). It offers the sensor probe (IGpuProbe) once identified.
 //
 // Threads: start, stop, suspend and resume run in the host's thread. The interrupt line's fast routine only asks the IH whether entries
 // are pending and signals the deferred work, whose thread processes them (AmdPolarisEngines::process_interrupts); without a thread or a
@@ -32,6 +34,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisAccess.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisBios.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisChip.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisDisplayEngine.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisEarly.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/VolcanicIslandsPolaris/AmdPolarisEngines.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
@@ -99,6 +102,17 @@ class AmdPolarisDevice final : public driver::IDriverInstance, public IGpuProbe 
   const DeviceFacts& facts() const { return facts_; }
   AmdPolarisAccess* access() { return access_ ? access_.get() : nullptr; }
   AmdPolarisEngines* engines() { return engines_ ? engines_.get() : nullptr; }
+  // The display engine once the engines run (null before, and on Topaz); started() says whether it came up, display_status() why not.
+  // (IDriverInstance::display(), the IGraphicsProcessingUnit adapter over it, is not offered yet: status file, K1.)
+  AmdPolarisDisplayEngine* display_engine() { return display_ ? display_.get() : nullptr; }
+  DisplayEngineStatus display_status() const { return display_status_; }
+  // The display interrupts after the device's own handling: hot-plug and HPD RX are acknowledged and re-armed by the display engine
+  // first (`connected` is the debounced sense of a hot-plug, false otherwise); CRTC interrupts are passed on as they are. Called in the
+  // interrupt thread. Set before start().
+  void set_display_listener(void (*routine)(void* context, const DisplayInterrupt& interrupt, bool connected), void* context) {
+    display_listener_ = routine;
+    display_listener_context_ = context;
+  }
   bool interrupt_attached() const { return line_attached_; }
   // Processes the interrupt ring (the deferred work's routine; call it from a wait loop when no thread or line exists).
   uint32_t poll();
@@ -114,6 +128,8 @@ class AmdPolarisDevice final : public driver::IDriverInstance, public IGpuProbe 
   void detach_interrupt();
   void release();
   void publish(bool running);
+  void start_display(bool resume);
+  static void on_display_interrupt(void* context, const DisplayInterrupt& interrupt);
   static bool on_interrupt(void* context);
   static void on_work(void* context);
 
@@ -130,6 +146,11 @@ class AmdPolarisDevice final : public driver::IDriverInstance, public IGpuProbe 
   UniquePointer<AmdPolarisAccess> access_;
   UniquePointer<AmdPolarisBios> bios_;
   UniquePointer<AmdPolarisEngines> engines_;
+  UniquePointer<AmdPolarisDisplayVbios> display_vbios_;
+  UniquePointer<AmdPolarisDisplayEngine> display_;
+  DisplayEngineStatus display_status_ = DisplayEngineStatus::NotStarted;
+  void (*display_listener_)(void*, const DisplayInterrupt&, bool) = nullptr;
+  void* display_listener_context_ = nullptr;
   DeviceFacts facts_;
   GfxConfig gfx_;
   uint32_t saved_command_ = 0;

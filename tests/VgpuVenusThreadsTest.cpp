@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <mutex>
 #include <thread>
 #include <vector>
 #include "DmaArena.hpp"
@@ -46,6 +47,24 @@ constexpr uint64_t kWindow = 4 * 1024 * 1024;
 constexpr int kThreads = 4;
 constexpr int kPerThread = 300;
 
+// The driver's clock for this test: the test clock, with one wait at a time. FakeDriverTime runs the host thread (a timer) inside the
+// delay_us that reaches it, unlocked; without this, the other test threads' waits would move the shared clock seconds ahead while that
+// thread is descheduled in the middle of a host round (on a loaded machine), and a ring wait would time out on virtual time the host never
+// had. One wait at a time keeps the test clock from passing a host round that has not finished, as real time cannot.
+class SerializedTime final : public hardware::driver::ITimeSource {
+ public:
+  explicit SerializedTime(FakeDriverTime& inner) : inner_(inner) {}
+  uint64_t now_us() const override { return inner_.now_us(); }
+  void delay_us(uint64_t us) override {
+    std::lock_guard<std::mutex> one_wait(mutex_);
+    inner_.delay_us(us);
+  }
+
+ private:
+  FakeDriverTime& inner_;
+  std::mutex mutex_;
+};
+
 std::vector<uint8_t> venus_capset() {
   std::vector<uint8_t> c(160, 0);
   auto put = [&](uint32_t at, uint32_t v) { memcpy(&c[at], &v, 4); };
@@ -61,6 +80,7 @@ void test_shared_ring() {
   DmaArena memory;
   Fake fake{memory};
   FakeDriverTime time;
+  SerializedTime driver_time(time);
   FakeInterruptLines lines;
   VgpuMmioTransport mmio{fake.mmio()};
   std::vector<uint8_t> window(kWindow + 65536);
@@ -72,7 +92,7 @@ void test_shared_ring() {
   host.idle_after_us = 0;
   VgpuDevice::Settings s;
   s.allocator = &memory;
-  s.time = &time;
+  s.time = &driver_time;
   s.interrupts = &lines;
   VgpuDevice device(mmio, s);
   CHECK(mmio.probe() == VgpuMmioTransport::Probe::Ok && device.start());

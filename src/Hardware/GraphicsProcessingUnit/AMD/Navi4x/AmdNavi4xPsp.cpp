@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xPsp.hpp"
+#include "Utility/ByteStream.hpp"
 
 namespace hardware::amd_navi4x {
 namespace {
@@ -81,20 +82,9 @@ bool AmdNavi4xFwDevice::segment_base(amd_fw::Ip ip, uint8_t instance, uint8_t se
   return true;
 }
 
-uint32_t AmdNavi4xFwDevice::smn_read32(uint32_t address) {
-  kernel::ScopedMutex guard(smn_lock_);
-  mmio_.write(reg::kBifBx0PcieIndex, address);
-  (void)mmio_.read(reg::kBifBx0PcieIndex);
-  return mmio_.read(reg::kBifBx0PcieData);
-}
+uint32_t AmdNavi4xFwDevice::smn_read32(uint32_t address) { return mmio_.smn_read32(address); }
 
-void AmdNavi4xFwDevice::smn_write32(uint32_t address, uint32_t value) {
-  kernel::ScopedMutex guard(smn_lock_);
-  mmio_.write(reg::kBifBx0PcieIndex, address);
-  (void)mmio_.read(reg::kBifBx0PcieIndex);
-  mmio_.write(reg::kBifBx0PcieData, value);
-  (void)mmio_.read(reg::kBifBx0PcieData);
-}
+void AmdNavi4xFwDevice::smn_write32(uint32_t address, uint32_t value) { mmio_.smn_write32(address, value); }
 
 void AmdNavi4xFwDevice::hdp_flush() {
   {
@@ -319,8 +309,33 @@ amd_fw::HeaderError parse_psp_toc_file(ConstByteView file, amd_fw::PspContainer*
   if (container.header.header_major != 1) [[unlikely]] return amd_fw::HeaderError::BadVersion;
   if (payload.empty()) [[unlikely]] return amd_fw::HeaderError::BadOffset;
   container.images[static_cast<uint32_t>(amd_fw::PspImage::Toc)] = amd_fw::FirmwareImage{payload, container.header.ucode_version};
+  // The word after the common header (where a v1 container keeps its feature version) is the TOC's feature version (section 17
+  // FW_VERSION; status file).
+  ByteReader feature(file);
+  if (feature.seek(amd_fw::kCommonHeaderBytes)) container.feature_version = feature.le32();
+  if (!feature.ok()) [[unlikely]] return amd_fw::HeaderError::Truncated;
   *out = container;
   return amd_fw::HeaderError::None;
+}
+
+PspVersions psp_versions(const amd_fw::PspContainer& container, const amd_fw::TaContainer* ta) {
+  PspVersions v;
+  const uint32_t sos = container.image(amd_fw::PspImage::Sos).version, toc = container.image(amd_fw::PspImage::Toc).version;
+  if (container.header.header_major == 1) {
+    // v1 (and the 14.0.5 TOC file): the header's microcode version, the feature word after the header.
+    v.sos = container.image(amd_fw::PspImage::Sos).present() ? container.header.ucode_version : 0;
+    v.sos_feature = container.image(amd_fw::PspImage::Sos).present() ? container.feature_version : 0;
+    v.toc = container.image(amd_fw::PspImage::Toc).present() ? container.header.ucode_version : 0;
+    v.toc_feature = container.image(amd_fw::PspImage::Toc).present() ? container.feature_version : 0;
+  } else {
+    // v2: each descriptor's firmware version is both.
+    v.sos = v.sos_feature = sos;
+    v.toc = v.toc_feature = toc;
+  }
+  if (ta) {
+    for (uint32_t i = 0; i < amd_fw::kTaImageCount; ++i) v.ta[i] = ta->images[i].version;
+  }
+  return v;
 }
 
 // --- the files -----------------------------------------------------------------------------------------------------------------------------
@@ -468,6 +483,7 @@ PspBootError AmdNavi4xPsp::start(const PspFiles& files, const PspStartConfig& co
   amd_fw::SmcHeader smc;
   if ((e = amd_fw::parse_smc(files.smu, &smc)) != amd_fw::HeaderError::None) [[unlikely]] return bad(Image::kSmu, e);
   gc.smu = smc.payload;
+  versions_ = psp_versions(sos, has_ta ? &ta : nullptr);
 
   PspPlan plan;
   r.plan = plan_psp_images(gc, config.extra, &plan);

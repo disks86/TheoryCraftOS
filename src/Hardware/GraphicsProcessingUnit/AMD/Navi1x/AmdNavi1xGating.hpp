@@ -32,7 +32,6 @@ inline constexpr uint32_t kCglsDelay = 0xF;
 inline constexpr uint32_t kWptrPollFrequency = 0x100, kWptrIdlePollCount = 0x90;
 inline constexpr uint32_t kCgttKeepOff = 0xFF000000u;
 inline constexpr uint32_t kSdmaInstanceStride = 4 * 0x600;   // 5.2: instance 1 at + 0x600 dwords
-inline constexpr uint32_t kSdmaInstances = 2;
 
 // The registers of the medium-grain workaround for a chip: 24 TCP control registers (20 on Navi 12) and the four SM control registers.
 struct CgtsWorkaround {

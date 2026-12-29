@@ -26,11 +26,16 @@ using intel_mem::MemStatus;
 IntelIclScheduler::IntelIclScheduler(IntelIclEngine& engine, IntelIclReset& reset, intel_mem::IntelMemUncore& uncore,
                                      const IclSchedulerConfig& config)
     : engine_(engine), reset_(reset), uncore_(uncore), config_(config),
-      hang_(uncore, engine_info(engine.engine()).engine_class, engine_info(engine.engine()).instance) {}
+      hang_(uncore, engine_info(engine.engine()).engine_class, engine_info(engine.engine()).instance), slicer_(config.timeslice_us) {}
 
 uint32_t IntelIclScheduler::outstanding() const {
   kernel::ScopedMutex lock(mutex_);
   return count_;
+}
+
+uint64_t IntelIclScheduler::slice_deadline_us() const {
+  kernel::ScopedMutex lock(mutex_);
+  return slicer_.armed() ? slicer_.deadline() : 0;
 }
 
 MemStatus IntelIclScheduler::queue(IntelIclContext& context, uint32_t tail, uint32_t sequence, uint64_t* fence) {
@@ -42,8 +47,8 @@ MemStatus IntelIclScheduler::queue(IntelIclContext& context, uint32_t tail, uint
   const uint32_t head = context.ring_end();
   if (head == tail) [[unlikely]] return MemStatus::BadArgument;   // an empty request
   if (ring_free_locked(context) < ((tail - head) & (context.ring_size() - 1))) [[unlikely]] return MemStatus::BadArgument;   // overran
-  Request& r = at(count_);
-  r = Request{&context, head, tail, sequence, timeline_.create(), 0, false};
+  Request& r = queue_[count_];
+  r = Request{&context, head, tail, sequence, context.timeline().create(), 0, false};
   ++count_;
   context.queued(tail, sequence);
   *fence = r.fence;
@@ -55,9 +60,8 @@ uint32_t IntelIclScheduler::ring_free_locked(const IntelIclContext& context) con
   // mistaken for an empty one (TAIL == HEAD).
   uint32_t oldest = context.ring_end();
   for (uint32_t i = 0; i < count_; ++i) {
-    const Request& r = queue_[(head_ + i) % kQueue];
-    if (r.context == &context) {
-      oldest = r.head;
+    if (queue_[i].context == &context) {
+      oldest = queue_[i].head;
       break;
     }
   }
@@ -70,66 +74,210 @@ uint32_t IntelIclScheduler::ring_free(const IntelIclContext& context) const {
   return ring_free_locked(context);
 }
 
+void IntelIclScheduler::remove_locked(uint32_t index) {
+  for (uint32_t i = index; i + 1 < count_; ++i) queue_[i] = queue_[i + 1];
+  --count_;
+  queue_[count_] = Request{};
+}
+
 void IntelIclScheduler::retire_locked() {
-  while (count_ > 0) {
-    Request& r = at(0);
-    if (!r.submitted || !passed(r.context->completed_sequence(), r.sequence)) break;
-    timeline_.signal(r.fence);
-    r = Request{};
-    head_ = (head_ + 1) % kQueue;
-    --count_;
+  // A context's requests run in ring order and sit in the queue in that order, so each context's fences are signalled in order; requests
+  // of different contexts finish in whatever order the scheduling ran them.
+  uint32_t i = 0;
+  while (i < count_) {
+    const Request& r = queue_[i];
+    if (!passed(r.context->completed_sequence(), r.sequence)) {
+      ++i;
+      continue;
+    }
+    r.context->timeline().signal(r.fence);
+    remove_locked(i);
   }
 }
 
-uint32_t IntelIclScheduler::run_end(uint32_t from) const {
-  const IntelIclContext* c = queue_[(head_ + from) % kQueue].context;
-  uint32_t end = from;
-  while (end + 1 < count_ && queue_[(head_ + end + 1) % kQueue].context == c) ++end;
-  return end;
+uint32_t IntelIclScheduler::on_hardware(IntelIclContext** first, IntelIclContext** second) const {
+  intel_mem::ExeclistElement inflight[2];
+  const uint32_t n = engine_.execlist().inflight(ArrayView<intel_mem::ExeclistElement>(inflight, 2));
+  IntelIclContext* found[2] = {nullptr, nullptr};
+  for (uint32_t e = 0; e < n && e < 2; ++e) {
+    const uint32_t image = intel_mem::descriptor_context(inflight[e].descriptor);
+    for (uint32_t i = 0; i < count_; ++i) {
+      if (static_cast<uint32_t>(queue_[i].context->image_ggtt()) == image) {
+        found[e] = queue_[i].context;
+        break;
+      }
+    }
+  }
+  *first = found[0];
+  *second = found[1];
+  return n;
+}
+
+bool IntelIclScheduler::waiting(const IntelIclContext* context) const {
+  for (uint32_t i = 0; i < count_; ++i)
+    if (queue_[i].context == context && !queue_[i].submitted) return true;
+  return false;
+}
+
+IntelIclContext* IntelIclScheduler::best_waiting(const IntelIclContext* a, const IntelIclContext* b, const IntelIclContext* after) const {
+  // The queue is in arrival order, so the first request found of each context is its oldest: on equal priority and stamp the context
+  // that has waited longest wins. Without timeslicing contexts of one priority run in the order their requests came (no stamps).
+  const bool slicing = config_.timeslice_us != 0;
+  IntelIclContext* best = nullptr;
+  for (uint32_t i = 0; i < count_; ++i) {
+    const Request& r = queue_[i];
+    IntelIclContext* c = r.context;
+    if (r.submitted || c == a || c == b || c == after || c == best) continue;
+    if (best == nullptr || c->priority() > best->priority() ||
+        (slicing && c->priority() == best->priority() && c->run_stamp() < best->run_stamp()))
+      best = c;
+  }
+  return best;
+}
+
+uint32_t IntelIclScheduler::runnable_at(int32_t priority) const {
+  uint32_t contexts = 0;
+  for (uint32_t i = 0; i < count_; ++i) {
+    const IntelIclContext* c = queue_[i].context;
+    if (c->priority() != priority) continue;
+    bool seen = false;
+    for (uint32_t j = 0; j < i && !seen; ++j) seen = queue_[j].context == c;
+    contexts += !seen;
+  }
+  return contexts;
+}
+
+void IntelIclScheduler::mark_submitted(const IntelIclContext* context, uint64_t deadline_us) {
+  for (uint32_t i = 0; i < count_; ++i) {
+    Request& r = queue_[i];
+    if (r.context != context || r.submitted) continue;
+    r.submitted = true;
+    r.deadline_us = deadline_us;
+  }
+}
+
+void IntelIclScheduler::put_back(IntelIclContext* context) {
+  // Off the hardware (preempted or displaced from element 1): its requests wait again, and its next submission loads the image the
+  // hardware saved (force restore), whatever its tail.
+  for (uint32_t i = 0; i < count_; ++i)
+    if (queue_[i].context == context) queue_[i].submitted = false;
+  context->submission_failed();
+}
+
+uint32_t IntelIclScheduler::oldest_running() const {
+  IntelIclContext* first = nullptr;
+  IntelIclContext* second = nullptr;
+  (void)on_hardware(&first, &second);
+  uint32_t any = kNone;
+  for (uint32_t i = 0; i < count_; ++i) {
+    if (!queue_[i].submitted) continue;
+    if (queue_[i].context == first) return i;
+    if (any == kNone) any = i;
+  }
+  return any;
+}
+
+void IntelIclScheduler::observe_switch_locked() {
+  IntelIclContext* first = nullptr;
+  IntelIclContext* second = nullptr;
+  (void)on_hardware(&first, &second);
+  if (first == running_) return;
+  running_ = first;
+  const uint64_t now = uncore_.time().now_us();
+  if (first != nullptr) first->set_run_stamp(++stamps_);
+  slicer_.switched(now);   // a new slice for the context that now runs
+}
+
+MemStatus IntelIclScheduler::submit_locked(IntelIclContext* first, IntelIclContext* second, bool preempt) {
+  IclElement elements[2];
+  uint32_t n = 0;
+  elements[n++] = IclElement{first, first->ring_end(), first->software_id()};
+  if (second != nullptr) elements[n++] = IclElement{second, second->ring_end(), second->software_id()};
+  const uint64_t now = uncore_.time().now_us();
+  const ArrayView<const IclElement> list(elements, n);
+  const MemStatus st = preempt ? engine_.preempt(list, now) : engine_.submit(list);
+  if (st != MemStatus::Ok) return st;   // Busy is ordinary (an acknowledge outstanding); the caller passes other failures up
+  const uint64_t deadline = now + config_.request_timeout_us;
+  mark_submitted(first, deadline);
+  if (second != nullptr) mark_submitted(second, deadline);
+  return MemStatus::Ok;
 }
 
 MemStatus IntelIclScheduler::feed_locked() {
   if (count_ == 0 || engine_.execlist().pending()) return MemStatus::Ok;
-  uint32_t first = 0;
-  while (first < count_ && at(first).submitted) ++first;
-  if (first == count_) return MemStatus::Ok;   // everything is on the hardware
-  intel_mem::ExeclistElement inflight[2];
-  const uint32_t running = engine_.execlist().inflight(ArrayView<intel_mem::ExeclistElement>(inflight, 2));
-  IntelIclContext* a = at(first).context;
-  const uint32_t end_a = run_end(first);
-  IclElement elements[2];
-  uint32_t n = 0;
-  uint32_t last = end_a;
+  IntelIclContext* x = nullptr;
+  IntelIclContext* y = nullptr;
+  const uint32_t running = on_hardware(&x, &y);
+  const bool slicing = config_.timeslice_us != 0;
+  IntelIclContext* best = best_waiting(x, y, nullptr);
+  // A context goes into element 1 only where it cannot take part in the slice of element 0's (a lower priority) or without
+  // timeslicing: a context sitting in element 1 cannot be timesliced in, and once preempted its image is the hardware's.
+  auto behind = [&](const IntelIclContext* front, IntelIclContext* candidate) -> IntelIclContext* {
+    if (candidate == nullptr) return nullptr;
+    return !slicing || candidate->priority() < front->priority() ? candidate : nullptr;
+  };
+  MemStatus st = MemStatus::Ok;
   if (running == 0) {
-    elements[n++] = IclElement{a, at(end_a).tail, a->software_id()};
-    if (end_a + 1 < count_) {
-      IntelIclContext* b = at(end_a + 1).context;
-      const uint32_t end_b = run_end(end_a + 1);
-      elements[n++] = IclElement{b, at(end_b).tail, b->software_id()};
-      last = end_b;
+    if (best == nullptr) return MemStatus::Ok;
+    st = submit_locked(best, behind(best, best_waiting(x, y, best)), false);
+  } else if (x == nullptr) {
+    return MemStatus::Ok;   // element 0's context has finished all it had; its switch event comes next
+  } else if (best != nullptr && best->priority() > x->priority()) {
+    // 10.8 preemption for a context of a higher priority: the new order is [waiting...]; the preempted context waits again.
+    st = submit_locked(best, behind(best, best_waiting(x, y, best)), true);
+    if (st == MemStatus::Ok) {
+      put_back(x);
+      if (y != nullptr) put_back(y);
+      ++priority_preemptions_;
     }
-  } else if (running == 1 && intel_mem::descriptor_context(inflight[0].descriptor) == static_cast<uint32_t>(a->image_ggtt())) {
-    elements[n++] = IclElement{a, at(end_a).tail, a->software_id()};   // a lite restore: the running context's new tail
+  } else if (waiting(x)) {
+    // A lite restore: the running context's new tail (10.4), with a context behind it when it ran alone.
+    st = submit_locked(x, running == 1 ? behind(x, best) : nullptr, false);
+    if (st == MemStatus::Ok && running == 2 && y != nullptr) put_back(y);   // the new queue replaced element 1
   } else {
-    return MemStatus::Ok;   // the hardware switches to the next context when the running ones finish
+    return MemStatus::Ok;   // the hardware switches when the running contexts finish, or the slice runs out
   }
-  const MemStatus st = engine_.submit(ArrayView<const IclElement>(elements, n));
   if (st == MemStatus::Busy) return MemStatus::Ok;
   if (st != MemStatus::Ok) [[unlikely]] return st;
-  const uint64_t deadline = uncore_.time().now_us() + config_.request_timeout_us;
-  for (uint32_t i = first; i <= last; ++i) {
-    at(i).submitted = true;
-    at(i).deadline_us = deadline;
+  observe_switch_locked();
+  return MemStatus::Ok;
+}
+
+MemStatus IntelIclScheduler::timeslice_locked() {
+  if (config_.timeslice_us == 0) return MemStatus::Ok;
+  IntelIclContext* x = nullptr;
+  IntelIclContext* y = nullptr;
+  const uint32_t running = on_hardware(&x, &y);
+  const uint64_t now = uncore_.time().now_us();
+  if (running == 0 || x == nullptr) {
+    slicer_.update(0, now);
+    return MemStatus::Ok;
   }
+  slicer_.update(runnable_at(x->priority()), now);
+  if (!slicer_.expired(now) || engine_.execlist().pending()) return MemStatus::Ok;
+  IntelIclContext* next = best_waiting(x, y, nullptr);
+  if (next == nullptr || next->priority() < x->priority()) return MemStatus::Ok;   // the other one sits in element 1 already
+  IntelIclContext* second = best_waiting(x, y, next);
+  if (second != nullptr && second->priority() >= next->priority()) second = nullptr;
+  const MemStatus st = submit_locked(next, second, true);
+  if (st == MemStatus::Busy) return MemStatus::Ok;
+  if (st != MemStatus::Ok) [[unlikely]] return st;
+  put_back(x);   // behind the others of its priority: its stamp is the newest once `next` runs
+  if (y != nullptr) put_back(y);
+  ++timeslices_;
+  slicer_.switched(now);
   return MemStatus::Ok;
 }
 
 MemStatus IntelIclScheduler::service_locked() {
   intel_mem::ExeclistEvent events[intel_mem::IntelMemExeclistEngine::kMaxEvents];
   uint32_t n = 0;
-  const MemStatus st = engine_.process_csb(ArrayView<intel_mem::ExeclistEvent>(events, intel_mem::IntelMemExeclistEngine::kMaxEvents), &n);
+  MemStatus st = engine_.process_csb(ArrayView<intel_mem::ExeclistEvent>(events, intel_mem::IntelMemExeclistEngine::kMaxEvents), &n);
   if (st != MemStatus::Ok) [[unlikely]] return st;
   retire_locked();
+  observe_switch_locked();
+  st = timeslice_locked();
+  if (st != MemStatus::Ok) [[unlikely]] return st;
   return feed_locked();
 }
 
@@ -140,6 +288,9 @@ MemStatus IntelIclScheduler::service() {
 
 MemStatus IntelIclScheduler::recover_locked(ConstByteView golden, IclHangResult* result) {
   ++recoveries_;
+  // The guilty request: the oldest unfinished one of the context that ran (found before the reset forgets the hardware's queue).
+  retire_locked();
+  const uint32_t guilty_index = oldest_running();
   MemStatus st = reset_.reset_engine(engine_.engine());
   if (st != MemStatus::Ok) [[unlikely]] {
     *result = IclHangResult::NeedsGtReset;
@@ -150,14 +301,12 @@ MemStatus IntelIclScheduler::recover_locked(ConstByteView golden, IclHangResult*
     *result = IclHangResult::NeedsGtReset;
     return MemStatus::Ok;
   }
-  // The guilty request: the oldest one that has not finished.
-  retire_locked();
-  if (count_ > 0) {
-    Request guilty = at(0);
-    timeline_.signal(guilty.fence, true);
-    at(0) = Request{};
-    head_ = (head_ + 1) % kQueue;
-    --count_;
+  running_ = nullptr;
+  slicer_.update(0, uncore_.time().now_us());
+  if (guilty_index != kNone) {
+    const Request guilty = queue_[guilty_index];
+    guilty.context->timeline().signal(guilty.fence, true);
+    remove_locked(guilty_index);
     st = guilty.context->repair(guilty.tail, golden);
     if (st != MemStatus::Ok) [[unlikely]] {
       *result = IclHangResult::NeedsGtReset;
@@ -166,8 +315,8 @@ MemStatus IntelIclScheduler::recover_locked(ConstByteView golden, IclHangResult*
   }
   // Every other request goes to the hardware again; its context reloads.
   for (uint32_t i = 0; i < count_; ++i) {
-    at(i).submitted = false;
-    at(i).context->submission_failed();
+    queue_[i].submitted = false;
+    queue_[i].context->submission_failed();
   }
   *result = IclHangResult::Recovered;
   return feed_locked();
@@ -180,9 +329,10 @@ MemStatus IntelIclScheduler::check_hang(ConstByteView golden, IclHangResult* res
   if (st != MemStatus::Ok) [[unlikely]] return st;
   const uint64_t now = uncore_.time().now_us();
   if (engine_.preempt_timed_out(now)) [[unlikely]] return recover_locked(golden, result);   // 10.8: preemption not acknowledged
-  const bool pending = count_ > 0 && at(0).submitted;
-  const uint32_t completed = count_ > 0 ? at(0).context->completed_sequence() : 0;
-  const uint64_t deadline = pending ? at(0).deadline_us : 0;
+  const uint32_t oldest = oldest_running();
+  const bool pending = oldest != kNone;
+  const uint32_t completed = pending ? queue_[oldest].context->completed_sequence() : 0;
+  const uint64_t deadline = pending ? queue_[oldest].deadline_us : 0;
   intel_mem::HangVerdict verdict = intel_mem::HangVerdict::Idle;
   st = hang_.check(completed, pending, deadline, &verdict);
   if (st != MemStatus::Ok) [[unlikely]] return st;
@@ -202,24 +352,26 @@ MemStatus IntelIclScheduler::recover(ConstByteView golden, IclHangResult* result
 void IntelIclScheduler::abandon_all() {
   kernel::ScopedMutex lock(mutex_);
   for (uint32_t i = 0; i < count_; ++i) {
-    Request& r = at(i);
-    timeline_.signal(r.fence, true);
+    Request& r = queue_[i];
+    r.context->timeline().signal(r.fence, true);
     r.context->submission_failed();
     r = Request{};
   }
-  head_ = 0;
   count_ = 0;
+  running_ = nullptr;
+  slicer_.update(0, uncore_.time().now_us());
 }
 
-driver::FenceStatus IntelIclScheduler::wait(uint64_t fence, uint64_t timeout_us, ConstByteView golden) {
+driver::FenceStatus IntelIclScheduler::wait(IntelIclContext& context, uint64_t fence, uint64_t timeout_us, ConstByteView golden) {
   driver::ITimeSource& time = uncore_.time();
+  driver::FenceTimeline& timeline = context.timeline();
   const uint64_t start = time.now_us();
   for (;;) {
-    if (timeline_.finished(fence)) return timeline_.wait(fence, 0);
+    if (timeline.finished(fence)) return timeline.wait(fence, 0);
     if (!config_.interrupts) (void)service();
     IclHangResult result = IclHangResult::None;
     (void)check_hang(golden, &result);
-    if (timeline_.finished(fence)) return timeline_.wait(fence, 0);
+    if (timeline.finished(fence)) return timeline.wait(fence, 0);
     if (result == IclHangResult::NeedsGtReset) [[unlikely]] return driver::FenceStatus::Failed;   // the caller resets the GT
     if (time.now_us() - start >= timeout_us) return driver::FenceStatus::TimedOut;
     time.delay_us(config_.poll_interval_us);

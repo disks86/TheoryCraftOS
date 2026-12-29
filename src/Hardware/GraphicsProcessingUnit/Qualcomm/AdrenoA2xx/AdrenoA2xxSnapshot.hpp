@@ -25,11 +25,13 @@
 //      0x1b00 + i (27), on A20x the PA_SU pair (27 indices), the CP selector 0x1628 (32 reads), the MH debug pair (64 indices); on A22x also the RB
 //      pair and its second bank at RB_DEBUG_DATA + 0x1000 (8 each), the PC pair (8), the GRAS pair (4; 0x0c80/0x0c81, the PA_SU offsets), the MIU
 //      selectors 0x1600 + i (16)
-//   5. only when the GPU is hung: the instruction store, register 0x5000 + i for every dword (3 per instruction)
+//   5. the SQ debug registers 0x0d05, 0x0dae-0x0dc1 and SQ_DEBUG_MISC_0/1 (every chip; values only, the document gives no field layout), and on
+//      A22x, with the RB second bank, their second copy at + 0x1000
+//   6. only when the GPU is hung: the instruction store, register 0x5000 + i for every dword (3 per instruction)
 //
 // Every value is read through the register window; nothing is read beyond its length (such entries are skipped and the snapshot marked
-// incomplete). All of these reads are safe only with the GPU idle or hung (15): the caller makes sure of it. The SQ debug banks and the SQ thread
-// registers KGSL also reads have no layout in the document (Open gaps): they are not read.
+// incomplete). All of these reads are safe only with the GPU idle or hung (15): the caller makes sure of it. The SQ thread state behind
+// SQ_DEBUG_TB_STATUS_SEL has no selector layout in the document (Open gaps): only the registers' current values are read.
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
@@ -42,8 +44,9 @@ namespace hardware::adreno_a2xx {
 
 enum class SnapshotSection : uint8_t {
   Registers, CpStateDebug, MeStatus, SxDebug, PaSuDebug, CpDebug, MhDebug, RbDebug, RbDebugBank2, PcDebug, GrasDebug, MiuDebug, InstructionStore,
+  SqDebug, SqDebugBank2,
 };
-inline constexpr uint32_t kSnapshotSections = 13;
+inline constexpr uint32_t kSnapshotSections = 15;
 const char* snapshot_section_name(SnapshotSection section);
 
 // One value: for Registers the dword offset, for the indexed and debug-bus sections the index or selector written, for the instruction store the
@@ -70,6 +73,11 @@ inline constexpr uint32_t kRbDebugCount = 8, kPcDebugCount = 8, kGrasDebugCount 
 inline constexpr uint32_t kRbDebugBank2Offset = 0x1000;
 inline constexpr uint32_t kMiuDebugSelector = 0x1600, kMiuDebugCount = 0x10;
 inline constexpr uint32_t kInstructionStoreWindow = 0x5000;
+// The SQ debug registers (15): SQ_DEBUG_MISC 0x0d05, SQ_DEBUG_INPUT_FSM .. SQ_DEBUG_PIX_TB_STATE_MEM 0x0dae-0x0dc1, SQ_DEBUG_MISC_0/1
+// 0x2309/0x230a, read as plain registers; their second copy at + 0x1000 (0x1d05, 0x1dae-0x1dc1) is read with the RB second bank.
+inline constexpr uint32_t kSqDebugMisc = 0x0D05, kSqDebugFirst = 0x0DAE, kSqDebugLast = 0x0DC1, kSqDebugMisc0 = 0x2309, kSqDebugMisc1 = 0x230A;
+inline constexpr uint32_t kSqDebugBank2Offset = 0x1000;
+inline constexpr uint32_t kSqDebugCount = 1 + (kSqDebugLast - kSqDebugFirst + 1) + 2, kSqDebugBank2Count = 1 + (kSqDebugLast - kSqDebugFirst + 1);
 
 class AdrenoA2xxSnapshot {
  public:

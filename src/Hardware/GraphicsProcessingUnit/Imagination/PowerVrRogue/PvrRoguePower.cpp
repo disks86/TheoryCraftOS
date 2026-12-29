@@ -140,4 +140,17 @@ void PvrRoguePower::power_off() {
 
 uint64_t PvrRoguePower::core_clock_rate() const { return resources_ ? resources_->clock_rate(device_, "core") : 0; }
 
+PowerError PvrRoguePower::set_core_clock_rate(uint64_t hertz) {
+  if (!resources_) [[unlikely]] {
+    fail("clock_set_rate core", ResourceStatus::Unsupported);
+    return PowerError::ResourceFailed;
+  }
+  const ResourceStatus status = resources_->clock_set_rate(device_, "core", hertz);
+  if (status != ResourceStatus::Ok) [[unlikely]] {
+    fail("clock_set_rate core", status);
+    return PowerError::ResourceFailed;
+  }
+  return PowerError::None;
+}
+
 }  // namespace hardware::pvr_rogue

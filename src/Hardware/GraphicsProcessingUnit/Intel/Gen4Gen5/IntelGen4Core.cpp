@@ -102,6 +102,7 @@ MemStatus IntelGen4Core::fail(CoreStep step, MemStatus status) {
 // Every GGTT range back to scratch before its memory goes; then the memory, the GGTT and the GT object.
 void IntelGen4Core::release_memory() {
   if (ggtt_ && ggtt_->ready()) {
+    if (user_end_ != 0) (void)ggtt_->release(user_start_);
     for (uint32_t i = 0; i < kEngines; ++i) {
       if (ring_ggtt_[i] != 0) (void)ggtt_->release(ring_ggtt_[i]);
       if (status_ggtt_[i] != 0) (void)ggtt_->release(status_ggtt_[i]);
@@ -114,6 +115,7 @@ void IntelGen4Core::release_memory() {
     memory_[i].status.release();
   }
   pipe_scratch_ggtt_ = 0;
+  user_start_ = user_end_ = 0;
   pipe_scratch_.release();
   gt_.reset();
   ggtt_.reset();
@@ -402,6 +404,10 @@ MemStatus IntelGen4Core::resume() {
 // ---------------------------------------------------------------- submission
 
 MemStatus IntelGen4Core::submit_batch(Engine engine, uint32_t batch, intel_mem::BatchMode mode, uint32_t* sequence) {
+  return submit_tagged(engine, batch, mode, 0, sequence);
+}
+
+MemStatus IntelGen4Core::submit_tagged(Engine engine, uint32_t batch, intel_mem::BatchMode mode, uint32_t tag, uint32_t* sequence) {
   *sequence = 0;
   kernel::ScopedMutex lock(mutex_);
   if (state_ != State::Running) [[unlikely]] return MemStatus::NotReady;
@@ -411,7 +417,27 @@ MemStatus IntelGen4Core::submit_batch(Engine engine, uint32_t batch, intel_mem::
   request.scratch = engine == Engine::Render ? static_cast<uint32_t>(pipe_scratch_ggtt_) : 0;
   request.batch = batch;
   request.mode = mode;
-  return submission(engine).submit(request, 0, sequence);
+  return submission(engine).submit(request, tag, sequence);
+}
+
+bool IntelGen4Core::abandoned(Engine engine, uint32_t sequence) const { return has(engine) && submission(engine).failed(sequence); }
+
+MemStatus IntelGen4Core::ring_space(Engine engine, uint32_t* free_bytes, uint32_t* outstanding) {
+  *free_bytes = 0;
+  *outstanding = 0;
+  kernel::ScopedMutex lock(mutex_);
+  if (state_ != State::Running) [[unlikely]] return MemStatus::NotReady;
+  if (!has(engine)) [[unlikely]] return MemStatus::Unsupported;
+  IntelGen4Submission& sub = submission(engine);
+  sub.retire();
+  *free_bytes = sub.ring().space();
+  *outstanding = sub.outstanding();
+  return MemStatus::Ok;
+}
+
+IntelGen4Core::RecoveryRecord IntelGen4Core::last_recovery() const {
+  kernel::ScopedMutex lock(mutex_);
+  return recovery_;
 }
 
 MemStatus IntelGen4Core::wait(Engine engine, uint32_t sequence, uint64_t timeout_us, bool* failed) {
@@ -426,19 +452,20 @@ MemStatus IntelGen4Core::check_hang(bool* recovered) {
   *recovered = false;
   kernel::ScopedMutex lock(mutex_);
   if (state_ != State::Running) [[unlikely]] return MemStatus::NotReady;
-  bool hung = false;
+  bool hung[kEngines] = {};
+  bool any = false;
   for (Engine engine : kAllEngines) {
     if (!has(engine)) continue;
     HangVerdict verdict = HangVerdict::Idle;
     const MemStatus status = submission(engine).check_hang(&verdict);
     if (status != MemStatus::Ok) [[unlikely]] return status;
-    if (verdict == HangVerdict::Hung && !hung) {
-      last_capture_ = (engine == Engine::Render ? render_ : video_).capture();
-      hung = true;
-    }
+    if (verdict != HangVerdict::Hung) continue;
+    if (!any) last_capture_ = (engine == Engine::Render ? render_ : video_).capture();
+    hung[index(engine)] = true;
+    any = true;
   }
-  if (!hung) return MemStatus::Ok;
-  const MemStatus status = recover_locked();
+  if (!any) return MemStatus::Ok;
+  const MemStatus status = recover_locked(hung);
   *recovered = status == MemStatus::Ok;
   return status;
 }
@@ -447,11 +474,21 @@ MemStatus IntelGen4Core::recover() {
   kernel::ScopedMutex lock(mutex_);
   if (state_ != State::Running) [[unlikely]] return MemStatus::NotReady;
   last_capture_ = render_.capture();
-  return recover_locked();
+  const bool hung[kEngines] = {true, false};
+  return recover_locked(hung);
 }
 
-MemStatus IntelGen4Core::recover_locked() {
+MemStatus IntelGen4Core::recover_locked(const bool (&hung)[kEngines]) {
   ++recoveries_;
+  recovery_ = RecoveryRecord{};
+  recovery_.count = recoveries_;
+  for (uint32_t i = 0; i < kEngines; ++i) recovery_.hung[i] = hung[i];
+  const MemStatus status = recover_steps();
+  recovery_.status = status;
+  return status;
+}
+
+MemStatus IntelGen4Core::recover_steps() {
   IntelGen4Engine* engines[kEngines] = {&render_, features_.video_ring ? &video_ : nullptr};
   MemStatus status = reset_.reset(ArrayView<IntelGen4Engine* const>(engines, features_.video_ring ? 2 : 1), config_.display_reset, &last_reset_);
   if (status != MemStatus::Ok) [[unlikely]] return status;
@@ -459,8 +496,7 @@ MemStatus IntelGen4Core::recover_locked() {
   // so an outstanding request on the ring that did not hang is abandoned as well.
   for (Engine engine : kAllEngines) {
     if (!has(engine)) continue;
-    RecoveryResult result;
-    status = submission(engine).recover(&result);
+    status = submission(engine).recover(&recovery_.result[index(engine)]);
     if (status != MemStatus::Ok) [[unlikely]] return status;
   }
   status = intel_gen4::apply_workarounds(mmio_, group_);
@@ -499,6 +535,81 @@ MemStatus IntelGen4Core::unmap(uint64_t gpu_address) {
     if (waited != MemStatus::Ok) [[unlikely]] return waited;
   }
   return ggtt_->release(gpu_address);
+}
+
+// ---------------------------------------------------------------- the i915 user range (17)
+
+MemStatus IntelGen4Core::reserve_user_range(uint64_t* start, uint64_t* end, uint64_t* mappable_end) {
+  *start = *end = *mappable_end = 0;
+  kernel::ScopedMutex lock(mutex_);
+  if (state_ != State::Running) [[unlikely]] return MemStatus::NotReady;
+  if (user_end_ != 0) [[unlikely]] return MemStatus::Busy;
+  // The largest range the allocator can still give, found by bisection on the page count (each probe given back at once).
+  const intel_mem::GgttPlacement placement;
+  uint64_t low = 0, high = ggtt_->address_space() / kPage;   // `low` pages fit; more than `high` do not
+  while (low < high) {
+    const uint64_t mid = low + (high - low + 1) / 2;
+    uint64_t at = 0;
+    if (ggtt_->allocate(mid * kPage, placement, &at) == MemStatus::Ok) {
+      (void)ggtt_->release(at);
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  const uint64_t largest = low * kPage;
+  if (largest < kKernelReserveBytes + kMinUserBytes) [[unlikely]] return MemStatus::NoSpace;
+  const uint64_t bytes = largest - kKernelReserveBytes;
+  uint64_t at = 0;
+  const MemStatus status = ggtt_->allocate(bytes, placement, &at);
+  if (status != MemStatus::Ok) [[unlikely]] return status;
+  user_start_ = at;
+  user_end_ = at + bytes;
+  *start = user_start_;
+  *end = user_end_;
+  // The aperture covers the GGTT from 0 (4): the part of the range below its size is CPU-reachable.
+  const uint64_t aperture = config_.aperture_bytes;
+  *mappable_end = aperture <= user_start_ ? user_start_ : (aperture < user_end_ ? aperture : user_end_);
+  return MemStatus::Ok;
+}
+
+void IntelGen4Core::release_user_range() {
+  kernel::ScopedMutex lock(mutex_);
+  if (user_end_ == 0) return;
+  if (ggtt_ && ggtt_->ready()) (void)ggtt_->release(user_start_);
+  user_start_ = user_end_ = 0;
+}
+
+MemStatus IntelGen4Core::bind_user(uint64_t address, ArrayView<const uint64_t> pages, bool snooped) {
+  kernel::ScopedMutex lock(mutex_);
+  if (state_ == State::Stopped || user_end_ == 0) [[unlikely]] return MemStatus::NotReady;
+  const uint64_t bytes = pages.size() * kPage;
+  if (pages.size() == 0 || (address & (kPage - 1)) != 0 || address < user_start_ || address >= user_end_ ||
+      bytes > user_end_ - address) [[unlikely]]
+    return MemStatus::BadArgument;
+  return ggtt_->bind(address, pages, gtt_cache_level(group_, snooped));
+}
+
+MemStatus IntelGen4Core::unbind_user(uint64_t address, uint64_t bytes) {
+  kernel::ScopedMutex lock(mutex_);
+  if (state_ == State::Stopped || user_end_ == 0) [[unlikely]] return MemStatus::NotReady;
+  if (bytes == 0 || ((address | bytes) & (kPage - 1)) != 0 || address < user_start_ || address >= user_end_ ||
+      bytes > user_end_ - address) [[unlikely]]
+    return MemStatus::BadArgument;
+  if (state_ == State::Running && quirk_applies(kQuirkIdleBeforeGttRemoval, group_, config_.row->mobile, config_.vtd_active)) {
+    if (wait_idle_locked(kSuspendWaitUs) != MemStatus::Ok) [[unlikely]] __atomic_add_fetch(&user_unbind_timeouts_, 1, __ATOMIC_RELAXED);
+  }
+  return ggtt_->unbind(address, bytes);
+}
+
+void IntelGen4Core::chipset_flush() {
+  kernel::ScopedMutex lock(mutex_);
+  if (state_ == State::Running) (void)flush_.flush();
+}
+
+uint64_t IntelGen4Core::ggtt_bytes() const {
+  kernel::ScopedMutex lock(mutex_);
+  return state_ != State::Stopped && ggtt_ ? ggtt_->address_space() : 0;
 }
 
 // Every ring's outstanding requests passed (each waited for at most `timeout_us`). Under mutex_.

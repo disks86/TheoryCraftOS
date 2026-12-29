@@ -75,6 +75,8 @@ class VgpuResources {
   // `offset`: the byte in the backing of the rectangle's first pixel; the device steps rows by width x 4 (section 9).
   // `fenced`: the answer comes only once the host copy is complete (section 6 "Ordering": a cursor image before UPDATE_CURSOR).
   [[nodiscard]] VgpuStatus transfer_to_host_2d(uint32_t id, const VgpuRect& rect, uint64_t offset, bool fenced = false);
+  // The same, fenced, without waiting: the fence (0: not sent, *status says why). An empty rectangle is refused.
+  uint64_t transfer_to_host_2d_async(uint32_t id, const VgpuRect& rect, uint64_t offset, VgpuStatus* status);
   // Shows `rect` of resource `id` on the scanout. id 0 is a configured scanout without a framebuffer: the rectangle then carries the mode's
   // size (section 12), and is sent as given.
   [[nodiscard]] VgpuStatus set_scanout(uint32_t scanout, uint32_t id, const VgpuRect& rect);

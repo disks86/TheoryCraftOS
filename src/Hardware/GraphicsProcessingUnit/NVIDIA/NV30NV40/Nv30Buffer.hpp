@@ -31,6 +31,9 @@
 //   - Moves go through the GPU's M2MF engine (section 15: "evict every VRAM buffer to system memory with M2MF copies"): VRAM to system
 //     pages and back through a GART window of at most kNv30StagingBytes at a time, fenced and waited for. Pinned buffers and buffers whose
 //     last fence has not passed are not evicted to make room (a busy one is waited for only when nothing else frees enough).
+//   - A move whose wait fails (the GPU did not finish in time) may still run later: the GART window and the VRAM range it touches stay
+//     reserved until its fence passes (retired at the next call), and the buffer stays busy until then. When not even the fence could be
+//     emitted (the ring stayed full), they stay reserved and the buffer stays busy (Busy) until the device is reset (lose_gart).
 //   - Suspend (evict_all, then lose_gart once the device is down) copies every VRAM buffer to its system pages; resume (restore) maps the
 //     GART buffers into the new table and brings back the buffers that may live only in VRAM.
 //
@@ -47,6 +50,7 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Graph.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Status.hpp"
 #include "ObjectContainer/Hive.hpp"
+#include "ObjectContainer/List.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/RangeAllocator.hpp"
 
@@ -103,8 +107,9 @@ class Nv30Buffer {
   uint32_t pins_ = 0;
   uint32_t fence_ = 0;
   bool fenced_ = false;
-  bool was_vram_ = false;
-  bool fresh_ = false;         // never written: no contents to keep      // in VRAM when evict_all ran (restore brings it back)
+  bool was_vram_ = false;      // in VRAM when evict_all ran (restore brings it back)
+  bool fresh_ = false;         // never written: no contents to keep
+  bool stuck_ = false;         // a move of it is queued without a fence: busy until the device is reset
   uint64_t last_use_ = 0;
   driver::DmaBuffer pages_;    // system backing (GART and evicted buffers)
 };
@@ -133,11 +138,12 @@ struct Nv30BufferConfig {
   uint64_t vram_end = 0;                // one past the last (below instance memory)
   uint64_t bar1_bytes = 0;              // CPU-visible VRAM from offset 0
   driver::IRegisterSpace* bar1 = nullptr;   // CPU access to VRAM buffers (read/write); null: VRAM buffers are not CPU-accessible
+  uint64_t gart_bytes = 0;              // the aperture (what gart_available() reports against)
 };
 
 class Nv30BufferManager {
  public:
-  explicit Nv30BufferManager(allocators::IAllocator& allocator) : allocator_(allocator), buffers_(allocator) {}
+  explicit Nv30BufferManager(allocators::IAllocator& allocator) : allocator_(allocator), buffers_(allocator), deferred_(allocator) {}
   ~Nv30BufferManager() { shutdown(); }
   Nv30BufferManager(const Nv30BufferManager&) = delete;
   Nv30BufferManager& operator=(const Nv30BufferManager&) = delete;
@@ -147,12 +153,17 @@ class Nv30BufferManager {
   // Drops every buffer without GPU work (the device is going away): tile regions are left to the device's reset.
   void shutdown();
   bool ready() const { return ready_; }
+  // The GPU side changes (the device was brought up again after a suspend) or goes away (null): every buffer is kept. Without a backend
+  // every call that needs the GPU returns NoDevice.
+  void set_backend(Nv30BufferBackend* backend);
+  bool attached() const { return config_.backend != nullptr; }
 
   // A buffer placed in `desc.preferred` (or another allowed domain when that is full). BadArgument for a zero size, no allowed domain, a
   // preferred domain not allowed, a bad alignment, a tile pitch not of the nv30_tile_pitch form, compression without zeta; OutOfMemory
   // when no domain has room even after eviction.
   [[nodiscard]] Nv30Status create(const Nv30BufferDesc& desc, Nv30Buffer** out);
-  // Waits for the buffer's last fence, then frees its VRAM, tile region, GART range and pages.
+  // Waits for the buffer's last fence, then frees its VRAM, tile region, GART range and pages. Without a backend (the device suspended,
+  // after lose_gart) the buffer is freed from its pages at once (destroy_detached).
   [[nodiscard]] Nv30Status destroy(Nv30Buffer* buffer);
   // Makes the buffer live in one of `domains` (VRAM preferred when allowed), moving it and evicting others as needed.
   [[nodiscard]] Nv30Status place(Nv30Buffer* buffer, uint8_t domains);
@@ -167,6 +178,20 @@ class Nv30BufferManager {
   [[nodiscard]] Nv30Status write(Nv30Buffer* buffer, uint64_t offset, ConstByteView data);
   [[nodiscard]] Nv30Status read(Nv30Buffer* buffer, uint64_t offset, ByteView out);
 
+  // GEM_CPU_PREP / GEM_CPU_FINI (section 17): whether the GPU still uses the buffer; waiting for it (Timeout after the backend's wait,
+  // Busy for a buffer whose move could not be fenced); the CPU's caches made to see what the GPU wrote, or the GPU to see what the CPU
+  // wrote (system pages only: VRAM is reached through BAR1, which is not cached).
+  [[nodiscard]] bool busy(Nv30Buffer* buffer);
+  [[nodiscard]] Nv30Status wait(Nv30Buffer* buffer);
+  void sync_for_cpu(Nv30Buffer* buffer);
+  void sync_for_device(Nv30Buffer* buffer);
+  // The CPU's view of a buffer in the GART or in system pages (its pages, contiguous); empty for one in VRAM. Valid until the buffer moves.
+  [[nodiscard]] ByteView cpu_view(Nv30Buffer* buffer);
+  // What is left for buffers in VRAM and in the GART aperture.
+  uint64_t vram_available() const { return config_.vram_end - config_.vram_start - vram_used_; }
+  uint64_t gart_available() const { return gart_bytes_ > gart_used_ ? gart_bytes_ - gart_used_ : 0; }
+  uint64_t vram_bytes() const { return config_.vram_end - config_.vram_start; }
+
   // Suspend: every VRAM buffer (pinned ones too) copied to its system pages, its tile region released. The GART buffers stay.
   [[nodiscard]] Nv30Status evict_all();
   // The device went down: the GART table is gone, every GART buffer is now only in its system pages.
@@ -177,6 +202,7 @@ class Nv30BufferManager {
   uint64_t vram_used() const { return vram_used_; }
   uint64_t gart_used() const { return gart_used_; }
   uint64_t count() const { return buffers_.count(); }
+  uint64_t deferred() const { return deferred_.count(); }   // ranges held for a move that may still run
   bool owns(const Nv30Buffer* buffer) const { return buffers_.contains(buffer); }
 
  private:
@@ -189,8 +215,12 @@ class Nv30BufferManager {
   [[nodiscard]] Nv30Status wait_idle(Nv30Buffer& b);
   [[nodiscard]] Nv30Status vram_to_system(Nv30Buffer& b);
   [[nodiscard]] Nv30Status system_to_vram(Nv30Buffer& b, uint64_t vram_offset);
-  [[nodiscard]] Nv30Status move_through_window(Nv30Buffer& b, uint64_t vram_offset, bool to_vram);
+  [[nodiscard]] Nv30Status move_through_window(Nv30Buffer& b, uint64_t vram_offset, bool to_vram, bool* in_flight);
+  // A queued copy of `b` that touches `gart` and/or `vram` (kNone: not that side) did not complete; `fenced`: `sequence` follows it.
+  void defer(Nv30Buffer& b, bool fenced, uint32_t sequence, uint64_t gart, uint64_t vram);
+  void retire();
   [[nodiscard]] Nv30Status release_vram(Nv30Buffer& b);
+  [[nodiscard]] Nv30Status destroy_detached(Nv30Buffer* buffer);
   void attach_tile(Nv30Buffer& b);
   [[nodiscard]] Nv30Status detach_tile(Nv30Buffer& b);
   [[nodiscard]] Nv30Status evict_one_vram(const Nv30Buffer& keep, bool allow_busy);
@@ -200,10 +230,19 @@ class Nv30BufferManager {
 
   allocators::IAllocator& allocator_;
   Nv30BufferConfig config_{};
+  static constexpr uint64_t kNone = ~uint64_t{0};
+  struct Deferred {
+    uint64_t gart = kNone;   // a GART range to unmap
+    uint64_t vram = kNone;   // a VRAM range to release
+    uint32_t sequence = 0;
+    bool fenced = false;     // false: kept until lose_gart or shutdown
+  };
   Hive<Nv30Buffer> buffers_;
+  List<Deferred> deferred_;
   RangeAllocator<kNv30MaxBuffers> vram_;
   uint32_t regions_used_ = 0;   // bit i: tile region i belongs to a buffer
   uint64_t vram_used_ = 0, gart_used_ = 0;
+  uint64_t gart_bytes_ = 0;
   uint64_t clock_ = 0;
   bool ready_ = false;
 };

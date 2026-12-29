@@ -70,6 +70,14 @@ bool Nv50PushBuffer::long_non_increasing(uint32_t subchannel, uint32_t method, A
   return emit(0x00030000u | (subchannel << 13) | method, true, static_cast<uint32_t>(count), data);
 }
 
+bool Nv50PushBuffer::long_non_increasing_header(uint32_t subchannel, uint32_t method, uint32_t count) {
+  if (!method_ok(subchannel, method) || count == 0 || count > kMaxLongCount) [[unlikely]] {
+    failed_ = true;
+    return false;
+  }
+  return emit(0x00030000u | (subchannel << 13) | method, true, count, ArrayView<const uint32_t>());
+}
+
 // ---- Copy engine ----
 
 const char* nv50_ce_status_name(Nv50CeStatus status) {

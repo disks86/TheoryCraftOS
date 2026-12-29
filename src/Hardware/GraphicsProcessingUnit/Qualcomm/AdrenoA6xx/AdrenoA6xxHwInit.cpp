@@ -18,6 +18,7 @@
 
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxHwInit.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxRegisters.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu/AdrenoGmuRgmu.hpp"
 
 namespace hardware::adreno_a6xx {
 
@@ -36,6 +37,11 @@ constexpr uint32_t kAddrModeRegisters[] = {
     reg::gpu::kPcAddrModeCntl,  reg::gpu::kHlsqAddrModeCntl, reg::gpu::kVfdAddrModeCntl, reg::gpu::kVpcAddrModeCntl,
     reg::gpu::kUcheAddrModeCntl, reg::gpu::kSpAddrModeCntl,  reg::gpu::kTpl1AddrModeCntl, reg::gpu::kRbbmSecvidTsbAddrModeCntl,
 };
+
+// 7.6 item 8 (A612 with RGMU).
+constexpr uint32_t kRbbmInt2Mask = 0x0003a;
+constexpr uint32_t kRgmuGxRetention = 0x7fb;
+constexpr uint32_t kRgmuInt2Mask = 0x10;   // CP IPC
 
 constexpr uint64_t byte_of(uint32_t reg) { return uint64_t{reg} * 4; }
 
@@ -83,6 +89,13 @@ HwInitError program_blocks(const HwInitInputs& in, HwInitReport& report) {
   map.gpu_write(kCpAhbCntl, 1);
   map.gpu_write(kRbbmPerfctrCntl, 1);
   map.gpu_write(kCpPerfctrCpSel, 0);   // PERF_CP_ALWAYS_COUNT
+  // 7.6 item 8, KGSL's start of an A612 that runs its RGMU: GX block retention on (RBBM_BLOCK_GX_RETENTION_CNTL = 0x7fb; the RGMU's power-down
+  // writes 0 again, AdrenoGmu rgmu_stop) and the CP IPC interrupt routed (RBBM_INT_2_MASK = 0x10). Neither register is in the Registers
+  // companion; both offsets are section 7.6's.
+  if (host_power(in.chip, in.power) == PowerControl::Rgmu) {
+    map.gpu_write(adreno_gmu::rgmu_reg::kRbbmBlockGxRetentionCntl, kRgmuGxRetention);
+    map.gpu_write(kRbbmInt2Mask, kRgmuInt2Mask);
+  }
   // 19.
   write_ubwc(map.gpu(), *in.ubwc);
   // 20, 21, 22.
@@ -109,7 +122,11 @@ HwInitError program_blocks(const HwInitInputs& in, HwInitReport& report) {
 
 }  // namespace
 
-PowerControl host_power(const ChipInfo& chip, PowerControl power) { return is_a610_family(*chip.entry) ? PowerControl::Wrapper : power; }
+PowerControl host_power(const ChipInfo& chip, PowerControl power) {
+  // The a610 family is driven as Linux drives it (wrapper callbacks), except an A612 whose GMU node is an RGMU node: that one runs the RGMU
+  // firmware as KGSL does (15.2 "RGMU"), with its OOB vote, fence and keep-alive.
+  return is_a610_family(*chip.entry) && power != PowerControl::Rgmu ? PowerControl::Wrapper : power;
+}
 
 bool program_protect_table(driver::IRegisterSpace& gpu, const tables::ProtectTable& table) {
   using namespace reg::gpu;

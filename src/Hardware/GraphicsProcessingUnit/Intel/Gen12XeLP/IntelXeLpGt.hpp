@@ -32,8 +32,10 @@
 // 15.5 "all of it"), and release the hold at the end so RC6 can enter.
 #pragma once
 #include <stdint.h>
+#include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPlatform.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemStatus.hpp"
 #include "Kernel/Sync.hpp"
+#include "Utility/ArrayView.hpp"
 
 namespace hardware::intel_xelp {
 
@@ -115,6 +117,10 @@ class IXeLpGtSteps {
   virtual void wedge() = 0;
   // 15.5, DG1: local memory evicted or saved before S3.
   [[nodiscard]] virtual intel_mem::MemStatus save_local_memory() = 0;
+  // While running: a batch of the kernel's own on the first engine of `engine_class`, waited for up to `timeout_us` (13.3's PXP
+  // termination batch on a video decode engine).
+  [[nodiscard]] virtual intel_mem::MemStatus run_kernel_batch(intel_mem::EngineClass engine_class, ArrayView<const uint32_t> batch,
+                                                              uint64_t timeout_us) = 0;
 
  protected:
   ~IXeLpGtSteps() = default;
@@ -139,6 +145,8 @@ class IntelXeLpGt {
   [[nodiscard]] intel_mem::MemStatus suspend(bool to_idle);
   // 15.5 resume. NotReady unless suspended; on failure the GT is stopped and must be initialized again.
   [[nodiscard]] intel_mem::MemStatus resume();
+  // A batch of the kernel's own (IXeLpGtSteps::run_kernel_batch) with every well held for it. NotReady unless running.
+  [[nodiscard]] intel_mem::MemStatus run_kernel_batch(intel_mem::EngineClass engine_class, ArrayView<const uint32_t> batch, uint64_t timeout_us);
   // Takes a running (or suspended) GT down: RPS, RC6, interrupts off, engines stopped, firmware unloaded. NotReady if stopped.
   [[nodiscard]] intel_mem::MemStatus stop();
 

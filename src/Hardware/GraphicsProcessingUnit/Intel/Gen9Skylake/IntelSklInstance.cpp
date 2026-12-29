@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklInstance.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklShaders.hpp"
 #include "Hardware/Iommu/DmaOwnership.hpp"
 #include "Kernel/Thread.hpp"
 
@@ -101,6 +102,9 @@ const char* IntelSklInstance::name() const {
 
 bool IntelSklInstance::fail(const char* status) {
   status_ = status;
+  shader_.reset();
+  video_.reset();
+  display_.reset();   // unlinked from the GT first
   gt_.reset();   // stops the GT: interrupts off and detached, engines stopped, buffers freed
   facts_.reset();
   msi_.reset();
@@ -161,6 +165,7 @@ bool IntelSklInstance::start() {
   uint64_t fb_start = 0, fb_bytes = 0;
   resources.vgpu = vgpu_;
   resources.vgpu_info = vgpu_info_;
+  resources.firmware = services.firmware;   // 8: read only when options().uc.load is set
   if (!vgpu_ && firmware_framebuffer(*mmio, &fb_start, &fb_bytes)) {
     resources.framebuffer_start = fb_start;
     resources.framebuffer_bytes = fb_bytes;
@@ -187,16 +192,39 @@ bool IntelSklInstance::start() {
   inputs.system_memory_bytes = system_bytes_;
   inputs.system_memory_free = system_free_;
   inputs.stolen_bytes = gt_->stolen().stolen_bytes;
+  inputs.huc_status = gt_->huc_status();
   if (make_skl_i915_facts(identity_, gt_->topology(), inputs, facts_.get()) != MemStatus::Ok) [[unlikely]] {
     return fail("start failed: device facts");
   }
   if (vgpu_) apply_vgpu_facts(vgpu_info_, identity_, facts_.get());
+  // Section 12: the display on the running GT. Anything short of a picture leaves the GT running without one.
+  SklDisplayResources display;
+  display.services = services;
+  display.function = address;
+  display.mmio = mmio;
+  display.config = &config;
+  display.gt = gt_.get();
+  display.aperture_base = bar2.base;
+  display_ = UniquePointer<IntelSklDisplay>::make(*services.allocator, display, display_options_);
+  if (!display_) [[unlikely]] return fail("out of memory");
+  display_step_ = display_->start();   // (one that did not come up holds nothing and stays for its diagnostics)
+  // Section 13: the video engines on the running GT. Like the display, a video device that cannot be made (memory) or opened (no VCS0)
+  // leaves the GT running without one: video_codec() is then null.
+  video_ = UniquePointer<IntelSklVideoDevice>::make(*services.allocator, *services.allocator, *gt_);
+  if (video_ && !video_->initialize()) [[unlikely]] video_.reset();
+  // DriverArchitecture.md 4.4: the EU compiler of the ExecutionUnitIsa unit for this device.
+  const Optional<intel_eu::DeviceTraits> traits = eu_device_traits(identity_);
+  if (!traits.has_value()) [[unlikely]] return fail("not a Gen9 device");
+  shader_.emplace(*services.allocator, traits.value());
   status_ = running_text();
   return true;
 }
 
 void IntelSklInstance::stop() {
   if (!gt_ && !function_.has_value()) return;
+  shader_.reset();
+  video_.reset();   // (shutdown: every session's memory back while the GT is there)
+  display_.reset();
   gt_.reset();
   facts_.reset();
   msi_.reset();
@@ -206,6 +234,12 @@ void IntelSklInstance::stop() {
 
 bool IntelSklInstance::suspend() {
   if (!gt_) return true;
+  if (video_) video_->suspend();   // the picture in progress ends; later ones are refused until resume
+  // The display first (its interrupts run through the GT's), then the GT.
+  if (display_ && !display_->suspend()) [[unlikely]] {
+    display_.reset();   // a display that cannot suspend is dropped; the GT goes on without it
+    display_step_ = SklDisplayStep::Initialize;
+  }
   const MemStatus st = gt_->suspend();
   status_ = st == MemStatus::Ok ? "suspended" : "suspended (the GT did not answer)";
   return true;   // the device is quiet either way: interrupts off, engines stopped, forcewake released
@@ -217,6 +251,13 @@ bool IntelSklInstance::resume() {
     status_ = "lost on resume";
     return false;
   }
+  if (facts_) facts_->huc_status = gt_->huc_status();   // the GuC (and the HuC with it) was loaded again
+  if (video_) video_->resume();
+  // The display after the GT. One that does not come back is dropped: the GT keeps running.
+  if (display_ && !display_->resume()) [[unlikely]] {
+    display_.reset();
+    display_step_ = SklDisplayStep::Initialize;
+  }
   status_ = running_text();
   return true;
 }
@@ -224,7 +265,8 @@ bool IntelSklInstance::resume() {
 const char* IntelSklInstance::running_text() const {
   const bool delivered = gt_ && gt_->interrupts_delivered();
   if (vgpu_) return delivered ? "running (GVT-g vGPU)" : "running (GVT-g vGPU, polling: no message interrupt)";
-  return delivered ? "running" : "running (polling: no message interrupt)";
+  if (display_ && display_->running()) return delivered ? "running" : "running (polling: no message interrupt)";
+  return delivered ? "running (no display)" : "running (polling: no message interrupt; no display)";
 }
 
 }  // namespace hardware::intel_skl

@@ -37,6 +37,9 @@ struct IclI915Inputs {
   uint64_t system_memory_bytes = 0;  // region class 0
   uint64_t system_memory_free = 0;
   uint64_t stolen_bytes = 0;         // kernel-private, not reported
+  // HUC_STATUS (17): IntelIclUc::huc_user_status() when the GuC was wanted; -EOPNOTSUPP (the HuC is supported on Gen11 but not
+  // loaded, the reference's default) otherwise.
+  int32_t huc_status = -intel_mem::err::kOpNotSupp;
 };
 
 // The facts for GETPARAM and QUERY. BadArgument when an engine is started that the topology does not have, without a timestamp

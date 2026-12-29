@@ -5,7 +5,7 @@ The unit `src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx` (manifest `Dr
 `.StateRegisters.md`, `.Descriptors.md`, `.Kgsl.md`, `.Snapshot.md`, `.Hwsched.md` and the others). It builds on the wave-1 library units
 AdrenoGmu (GMU, firmware, power) and AdrenoCommandStream (PM4, rings, CP pieces), which it links through `needs:`.
 
-**State: in progress (wave 2 review fixes, pass 1).** The register and list headers, the catalog, the aperture, the UBWC values, hw_init steps 2 to
+**State: complete in host builds (wave 2 review fixes, pass 3); open gaps and integration requests below.** The register and list headers, the catalog, the aperture, the UBWC values, hw_init steps 2 to
 21 with the CP protection table, the firmware files and preemption-record sizes, hardware clock gating, the bus halt, the perf-counter flush,
 the idle test, the GX status, the counters, the fenced writes, the CP debug reads, the RBBM interrupt handler, the probe-time GPU buffers, the
 zap-shader load and the whole hw_init (steps 1 to 31, the CP start with CP_ME_INIT, the secure exit, the power-up list, the preemption start)
@@ -18,8 +18,12 @@ stream hazard checker, the bus resources of section 4, busy time with the freque
 off, recovery, the GMU lines), the device object (probe, power-up, submission, the thread half, hang detection and recovery, suspend and resume)
 and the registration with a SoC-services provider. The first review-fix pass added the GPU state capture of section 15 (the crash dumper,
 every list of the Snapshot companion, the debug buses, the trace buffer, the preemption record), recovery step 2 and the held SMMU
-transaction for the dump, and the probe and shader-backend interfaces of the instance. Open: the graphics device (D3, `graphics_device()`),
-and the SoC and SMMU services the registration asks a provider for (integration requests). **It has never run on hardware.**
+transaction for the dump, and the probe and shader-backend interfaces of the instance. The second review-fix pass added the stream start and the GMEM render pass
+(`AdrenoA8xxPass`), checked on a GMEM model that carries out the resolves and draws. The third added the graphics device
+(`AdrenoA8xxGraphicsDevice`: the format table, buffers, images, shader modules, pipelines, command buffers turned into stream-start plus
+render-pass jobs with a draw IB2, present, and the queue of a running device in an address space of its own) and `graphics_device()`, in host
+builds (integration request R3). Open: LRZ (open gap: its metadata layout needs a hardware test), and the SoC and SMMU services the
+registration asks a provider for (integration requests). **It has never run on hardware.**
 
 ## Parts
 
@@ -48,7 +52,11 @@ and the SoC and SMMU services the registration asks a provider for (integration 
 | 7 GMU resume (secure init or SW fuse, slice mask, boot, A8xx HFI start), 15 slumber and forced off, recovery's GMU part, 14 GMU lines; the frequency vote | `AdrenoA8xxGmu.hpp/.cpp` (over AdrenoGmuPowerCycle) | AdrenoA8xxGmuTest (every chip's HFI sequence, every GMU mapping failing, every truncation and bit flip of the image, missing rails, GEN1/GEN2 slice masks, an empty fuse, failed boot/HFI/clock, slumber, forced off, recovery, line gating) | complete |
 | 7 probe and power-up, 10 submission, 14 thread half, 15 hang detection and recovery (steps 1-4, the capture in step 2), the SMMU dump, suspend and resume | `AdrenoA8xxDevice.hpp/.cpp` | AdrenoA8xxDeviceTest and AdrenoA8xxDevicePumpTest (every chip, every allocation failing, every GMU mapping failing, a hang recovered with its capture, a GMU watchdog recovered without one, an on-demand capture, captures switched off, a stalled SMMU fault held for an AHB-only capture then terminated, a suspend that drains and one that cannot, a lost resume, polling without lines, four submitting threads with a polling thread; the threaded build also run under TSan in wave 2) | complete |
 | 15 GPU state capture: the crash dumper (sentinel, 500 ms, status bit 1), RBBM_SNAPSHOT_STATUS, pre-dumper lists over AHB, plain lists, indexed CP state (the CP_SQE_UCODE_DBG, SQE_STAT, ROQ, draw-state, resource-table and FIFO windows), memory pools with the stabilise bit, CP per-pipe and cluster groups with the RB sub-block, SP/TP/HLSQ registers and shader memories through SP_READ_SEL, GX DBGC and CX_DBGC buses (block 3 through the internal buffer), the GMU-side lists, the DBGC trace buffer, the preemption and AQE records | `generate_snapshot.py` → `AdrenoA8xxSnapshotTables.hpp` (8.0, 8.2, 8.3 tables, asserted counts), `AdrenoA8xxCrashDumper.hpp/.cpp`, `AdrenoA8xxSnapshot.hpp/.cpp` | AdrenoA8xxSnapshotTest (the dumper's entries, write order, timeout, incomplete, every builder limit, allocation failure; a whole capture of the A830, A840, A810 and A845 with every value checked against the model's patterns and the dumper capture equal to the AHB one; SMMU stalled; a dumper that hangs part-way; CX_DBGC through its own window and unreachable; the trace buffer empty, linear and wrapped; the records; a cut capture; out of memory at every allocation; GX off; no vote) | complete against `tests/FakeAdrenoA8xxSnapshot.hpp` |
-| Registration (compatibles of the seven chips and `qcom,adreno`), the instance, the SoC-services provider; `probe()` (IGpuProbe) and `shader_backend()` (the Ir3 compiler) | `AdrenoA8xxRegistration.hpp/.cpp` | AdrenoA8xxRegistrationTest (matching and declining, a start from a section-4 tree, every refusal's status with nothing left, suspend/resume/stop, the probe and backend before, during and after a run, the Ir3 table per chip id) | complete; the provider is the SoC unit's (integration request); `graphics_device()` open (D3) |
+| 3D path, part 1: surface, GMEM cache and bin layouts; draw state as PM4 (section 11 over AdrenoA6xx.md 9.4, 11); Enums companion; StateRegisters shared layouts | `AdrenoA8xxLayout.hpp/.cpp`, `AdrenoA8xxState.hpp/.cpp`, `AdrenoA8xxEnums.hpp` (generated by `generate_enums.py`), shared layouts in `AdrenoA8xxRegisters.hpp` | AdrenoA8xxLayoutTest (hand-worked layouts, refusals, overflow, caches and bins for every device), AdrenoA8xxStateTest (on `tests/FakeAdrenoA8xxStream.hpp`, which refuses kernel-owned writes; every emitter, every refusal, out of memory) | complete |
+| 3D path, part 2: stream start (BR with concurrent binning off, the section 11 preamble table, SP_MODE_CNTL), GMEM and sysmem cache placement (CCU clean then invalidate, RB_CCU_CACHE_CNTL with full offsets, VPC/PC attribute, position and BV position buffers), the bin size to every unit section 11 lists plus RB_RESOLVE_CNTL_3 and VFD_RENDER_MODE, the render pass without hardware binning (A8xx CP_SET_MARKER with USES_GMEM bit 7, window scissors and offsets, CCU_RESOLVE loads, clears and stores, the IB2, the blit-cache clean and the barrier flush order of A6xx 11.8) | `AdrenoA8xxPass.hpp/.cpp` | AdrenoA8xxPassTest (exact stream start; placement for every device in both modes; bin size values, field maxima and refusals; whole passes on `tests/FakeAdrenoA8xxGmem.hpp` over several bins on the A810 and the 2-slice A840 with edge bins, clears, loads, draws, an attachment not stored, every pixel checked; the model catching an A7xx-form marker, a unit with another bin size, a placement on a dirty CCU, stores left in the blit cache; every refusal with nothing written; out of memory at every allocation) | complete (LRZ off in every pass: open gap) |
+| GMEM model | `tests/FakeAdrenoA8xxGmem.hpp` (register file, CCU clean/invalidate state, blit cache, markers, CCU_RESOLVE LOAD/CLEAR/STORE on a GMEM array and a memory block, a recognised draw IB2 that fills a rectangle; refuses kernel-owned writes, placements on a dirty CCU, bins over the caches, units that disagree on the bin size or window offset, resolves and draws outside their markers; assumptions M1-M3 in its header) | AdrenoA8xxPassTest | in use |
+| Registration (compatibles of the seven chips and `qcom,adreno`), the instance, the SoC-services provider; `probe()` (IGpuProbe) and `shader_backend()` (the Ir3 compiler) | `AdrenoA8xxRegistration.hpp/.cpp` | AdrenoA8xxRegistrationTest (matching and declining, a start from a section-4 tree, every refusal's status with nothing left, suspend/resume/stop, the probe and backend before, during and after a run, the Ir3 table per chip id) | complete; the provider is the SoC unit's (integration request); `graphics_device()` in host builds only (R3) |
+| 3D device (contract 4.3): the format table (B8G8R8A8/R8G8B8A8 UNORM as FMT6_8_8_8_8_UNORM with their swaps, D32Float with the S8 plane, Float1-4 vertex formats), buffers, linear colour images with mip levels and TILE6_3 depth/stencil, the store's row slack, shader modules (Ir3), pipelines (AdrenoA8xxState), command buffers as jobs of `emit_stream_start` + `emit_render_pass` with a draw IB2 (program, raster, blend, viewport, vertex buffers, textures with descriptors from AdrenoA8xxDescriptors, constants, draws), cache maintenance, present; the device queue (a TTBR0 process space on the device's context bank, ring 0 with the pagetable switch, Full retried) and a Hive-backed GPU memory | `AdrenoA8xxGraphicsDevice.hpp/.cpp` (host builds: the interface needs floating point) | AdrenoA8xxGraphicsDeviceTest (jobs on the GMEM model and the draw IB2 decoded: the format table and info, every resource refusal, the pixel round trip and byte order of both formats with mip levels, clears over many bins on the A830 and A810 with depth and stencil checked in memory, a load round trip, the drawn rectangle in memory, every draw register, the texture and sampler descriptors in GPU memory, both swaps in RB_MRT_BUF_INFO, LRZ off, every pipeline refusal, every submit failure, GPU memory failing at every allocation of a submit and of each resource, host memory failing at every allocation of initialise, present; the device queue on the whole-GPU board: its own space below 2^49, jobs through the rings, a pass run, nothing left) | complete in host builds; LRZ open gap |
 | Capture model | `tests/FakeAdrenoA8xxSnapshot.hpp` (register patterns per selection, indexed ports with auto-increment and the stabilise check, the SP window, both debug buses with the SEL_D protocol check and block 3, the trace buffer, a crash dumper that runs scripts from GPU memory and can hang or end incomplete; assumption M1 in its header) | AdrenoA8xxSnapshotTest | in use |
 | Whole-GPU board | `tests/FakeAdrenoA8xxDeviceBoard.hpp` (GPU with the RSCC split off, CP model, GMU firmware model with HFI v2 and the RSC, GX status following the OOB votes, GMU memory, cmd-db, secure world, LLCC, resource control, firmware files, context bank) | AdrenoA8xxGmuTest, AdrenoA8xxDeviceTest, AdrenoA8xxRegistrationTest | in use |
 | Board | `tests/FakeAdrenoA8xxBoard.hpp` (rig, CP model, buffers, OOB answers and a full hw_init, for the submission tests) | AdrenoA8xxSubmitTest | in use |
@@ -86,7 +94,8 @@ Bring-up order: identification, registers, aperture, hw_init, CP, submission, in
 - [x] N3 hw_init step 1 (OOB GPU set held across steps 2-31).
 - [x] N3a hw_init steps 2-21 in the document's order, with every value in the copy of the pipe the step names (test: exact order of steps 2-10,
   per-pipe copies of every non-context entry, LPAC untouched, GMU busy counter).
-- [x] N4 UBWC values (mainline formulas) and their pipes; bank bit range refusal; out-of-range versions flagged.
+- [x] N4 UBWC values (mainline formulas) and their pipes; bank bit range refusal (13 to 20: `hbb_hi` is a one-bit field in
+  `RB_CCU_NC_MODE_CNTL` and `TPL1_NC_MODE_CNTL`, so a higher bank bit would set the swizzle-disable bits); out-of-range versions flagged.
 - [x] N5 CP protection: control value through BR and BV, every non-zero entry, the last entry in slot 15 through BR and BV; tables over 64 slots
   and tables without entries refused before anything is written.
 - [x] N6 Steps 22-31: SQE/AQE bases, ring 0 registers, preemption init, `CP_SQE_CNTL`, `CP_THREAD_CONTROL` + `CP_ME_INIT`, secure exit or
@@ -154,10 +163,19 @@ Bring-up order: identification, registers, aperture, hw_init, CP, submission, in
 ### Device (contract)
 - [x] D1 Device model for the whole GPU (`tests/FakeAdrenoA8xxDeviceBoard.hpp`).
 - [x] D2 Device object, instance, registration (`register_adreno_a8xx`, the seven chip compatibles and `qcom,adreno`; other generations declined).
-- [ ] D3 Upper interfaces. Done: `probe()` (IGpuProbe: the chip's name, "identified" while it runs, start/resume true only while the device
+- [x] D3 Upper interfaces. Done: `probe()` (IGpuProbe: the chip's name, "identified" while it runs, start/resume true only while the device
   runs, `vram_bytes` 0 for the UMA GPU, temperature -1: the SoC's TSENS is not this block) and `shader_backend()` (the Ir3 compiler of the
-  chip, by the slice-adjusted chip id). Open: `graphics_device()` (`graphics::IGraphicsDevice` as AdrenoA8xxGraphicsDevice on the Ir3
-  backend with the section 11 state, descriptors and LRZ), the next passes' work.
+  chip, by the slice-adjusted chip id). Done for the graphics device (pass 1 of the D3 fix): the layouts (`AdrenoA8xxLayout`: linear mip
+  chains and tiled TILE6_3 depth/stencil surfaces, the section 11 GMEM cache placement in both modes and RB_CCU_CACHE_CNTL with its full
+  offsets, bins under the per-device tile alignment and maxima), the render pass (pass 2: `AdrenoA8xxPass`, stream start with the
+  `stream_preamble()` table, CCU and VPC/PC cache registers, the bin size to every unit section 11 lists, A8xx markers, CCU_RESOLVE
+  loads/clears/stores, the flush order), the draw state (`AdrenoA8xxState`: the program with the A8xx VPC/PC
+  layouts, PC_VS_INPUT_CNTL, SP_PS_CNTL_1 wave pairs, SP_ALPHA_TEST_CNTL, no write to a kernel-owned register; raster, depth, stencil,
+  blend, viewport, vertex buffers, fragment textures, constants, draws), the A8xx enumerations (`generate_enums.py`) and the state register
+  layouts (`generate_registers.py`). Done in pass 3: `graphics_device()` (`AdrenoA8xxGraphicsDevice`, host builds only: R3) with the
+  format table, buffers, images, shader modules, pipelines, command-buffer translation into `emit_stream_start` + `emit_render_pass` jobs,
+  present, the device queue in its own TTBR0 space (`AdrenoA8xxDeviceQueue`, `AdrenoA8xxGdMemory`) and
+  `tests/AdrenoA8xxGraphicsDeviceTest.cpp`. LRZ is recorded as an open gap (its A8xx metadata layout is a section 19 hardware-test item).
 - [x] D4 Suspend and resume (the rings drained for up to 1 s, else abandoned; resume failure leaves the device Lost and off).
 - [x] D5 Thread tests of the device paths (four submitting threads, a polling thread, the deferred-work thread; TSan clean).
 
@@ -178,6 +196,11 @@ Everything. Every value is checked only against the document through `tests/Fake
 - The whole state capture: the crash dumper's script format, the sentinel and status bit 1 (the model sets the status before the end entry
   reads it), every list's register numbers (from the Snapshot companion), SP_READ_SEL and the window, the debug-bus SEL_D protocol and the
   block-3 internal buffer, the stabilise bit, the trace-buffer status layout are checked only against `tests/FakeAdrenoA8xxSnapshot.hpp`.
+- The render pass: the bin size in every unit, RB_CCU_CACHE_CNTL's full offsets, the A8xx marker form and the resolves are checked only
+  against `tests/FakeAdrenoA8xxGmem.hpp` (assumptions M1-M3); `RB_RESOLVE_GMEM_DIMENSION` is left unwritten.
+- The 3D device's jobs (the stream start, the pass, the draw state, the texture and sampler descriptors) are checked only against the GMEM
+  model and the register-file model; no shader has run and no pixel has been drawn by hardware. The process space of its queue and the
+  pagetable switch to it are checked only against the CP ring model, which does not execute IBs (its assumption C7).
 - The submission stream, the preemption switch (record fields at the offsets the model reads, the CP_SW interrupt after the switch) and the
   ring restore are checked only against the CP ring model (assumptions C6, C7).
 
@@ -185,7 +208,15 @@ Everything. Every value is checked only against the document through `tests/Fake
 
 | Gap | Cause |
 |---|---|
-| Upper interface: no `graphics_device()` (`graphics::IGraphicsDevice`, contract 4.3) | Not written yet (review-fix passes to come): the 3D/compute device on the Ir3 backend with the section 11 state. `probe()` and `shader_backend()` are offered. Nothing in the OS can draw on the A8xx yet. |
+| LRZ is not used by the 3D device: every pass writes `GRAS_LRZ_CNTL` and `RB_LRZ_CNTL` 0, so the depth test runs in the RB alone (correct, without the early rejection) | Section 11 gives the A8xx LRZ buffer layout but says the per-slice metadata stride (64 bytes, maybe 128 on later GEN8 parts) is Mesa's assumption and no kernel source touches LRZ; section 19 lists it under "Needs a hardware test". A wrong metadata layout makes LRZ reject visible pixels, so LRZ stays off until the section 19 experiment has been run on a 2- and a 3-slice part. `lrz_layout()` (U2) is ready for it. |
+| The 3D device's queue uses context number 0x47443031 (`kGdContextSeqno`) | the submitter switches tables only when the context changes; another user of the same number on ring 0 would skip the switch to the 3D device's table. The number is reserved for it in this unit; the user-mode UAPI path (R1's consumers) must not hand it out. |
+| The 3D device submits on ring 0 and waits for each job (up to 10 s), retrying a Full ring by waiting for the oldest fence | Not stated by the document; the unit's decision (contract 4.3: ScheduledDevice serialises the calls). |
+| Colour images with mip levels used as render targets must have a height that is a multiple of 4 | the resolve's blit scissor rounds the render area up to 16 x 4 (A6xx 11.7), so a store writes up to 3 rows past level 0, which would be level 1's first rows in a linear mip chain. Such images are refused; single-level images get the rows as slack. |
+| `graphics::IGraphicsDevice` on AArch64 | `IGraphicsDevice.hpp` needs floating-point registers and the AArch64 kernel is built `-mgeneral-regs-only`, so the device object is compiled for host builds only (as AdrenoA7xx's is) until integration request R3 is met. The layout and state code use no floating point and build for the kernel. |
+| GMEM cache placement (section 11 gives the sizes, not the order) | Resolved from Mesa's `fd6_gmem_cache.h` (read as a fact, not copied): from the top of GMEM down the BV position, attribute and position caches (each CCU count x the per-CCU size), then the colour and depth CCU caches, in both GMEM and sysmem mode; the bins use what is left below the depth cache. |
+| `a6xx_ccu_cache_size` gives EIGHTH and THREE_QUARTER the same value 3 in the Enums companion | `ccu_fraction_value` returns 3 for both, as the companion says; which fraction the hardware applies for 3 is not stated. |
+| PC_VS_INPUT_CNTL.INSTR_CNT | the register companion gives the field without its meaning; taken as the number of decoded vertex attributes (Mesa's value, read as a fact). SIDEBAND_CNT is the Ir3 unit's. |
+| No 3D device on the A845 and A850 | `user_device()` has no entry for them (no Mesa device entry), so their GMEM caches and bins cannot be placed. |
 | No shader backend on the A845 and A850 | the Ir3 unit's chip table (Ir3ShaderIsa.md's device table) has no entry for 0x44041400 / 0x44051401; `shader_backend()` returns null on them and the status says "no shader backend for this chip". |
 | State capture tables for chips without KGSL tables | KGSL has Snapshot lists only for 8.0 (A830), 8.2 (A840) and 8.3 (A810). The A845 (8.14), A850 (8.11), X2-85 (8.10) and X2 (8.1) use the 8.2 tables (the GEN2 relative); registers they lack read whatever the hardware answers. |
 | RB sub-block selects of the Snapshot companion given by name (`gen8_0_0_rb_rac_sel`, `_rb_rbp_sel`) | taken as 0 and 0x9, the values the 8.0 rows give for the same groups numerically (`generate_snapshot.py`). |
@@ -226,6 +257,8 @@ Everything. Every value is checked only against the document through `tests/Fake
 | The interrupt lines are attached level-triggered, active high (the device trees' IRQ_TYPE_LEVEL_HIGH) | the SMMU's context fault line is the SMMU unit's, so the registration does not attach one and the device polls the context bank from `poll()` and the thread half. |
 | A submission that finds the submitter stopped while the device is running (a recovery in progress in the thread half) waits for the device lock and tries once more, so callers do not see a spurious "not running" during recovery. | Not stated by the document; the unit's decision, unverified on hardware. |
 | `gx_is_on` on an A850-family chip without `cx_mem` answers "off" (the register cannot be read, and treating GX as on would let a caller touch a powered-down block). | Not stated by the document; the unit's decision, unverified on hardware. |
+| `RB_RESOLVE_GMEM_DIMENSION` (0x8815, resolve group, new on A8xx) | Not written by the pass: section 11 does not list it among the units that take the bin size and no source in the document says what it holds. Section 11's list (GRAS_SC_BIN_CNTL, RB_CNTL, TPL1_BIN_SIZE, TPL1_A2D_BIN_SIZE, SP_BIN_SIZE, RB_MRT/DEPTH/STENCIL_GMEM_DIMENSION) and RB_RESOLVE_CNTL_3 are written. Needs a hardware test. |
+| Render pass checked only against a model | `tests/FakeAdrenoA8xxGmem.hpp` assumes a bin is stored linearly in GMEM (M1), models a TILE6_3 system surface as linear (M2) and writes a clear's low bytes whatever CLEAR_MASK holds (M3); the hardware's GMEM tiling and the clear masks are not checked. |
 
 ## Integration requests
 
@@ -258,6 +291,14 @@ Everything. Every value is checked only against the document through `tests/Fake
   NUMPAGENDXB) is the SMMU unit's knowledge.
 - Without it: R1 cannot be written; the fault handler is complete against the model's context bank (AdrenoA8xxFaultTest).
 
+### R3: `graphics::IGraphicsDevice` usable from AArch64 kernel code
+- File: `src/Hardware/GraphicsProcessingUnit/Common/IGraphicsDevice.hpp` (shared header) or the AArch64 kernel flags in `cmake/`.
+- Change: either keep the interface's float fields out of the declarations that a driver must compile (pass them as bit patterns), or
+  build the graphics-device sources of GPU units with floating point enabled and the FP/SIMD registers saved on that path.
+- Why: the AArch64 kernel is built `-mgeneral-regs-only`; the interface carries floats, so `AdrenoA8xxGraphicsDevice` (the unit's only
+  architecture is aarch64) can be compiled and offered only in host builds, as AdrenoA7xx's is.
+- Without it: `graphics_device()` returns null in the kernel; the device object is complete and offered in host builds.
+
 ## How to check
 
 ```
@@ -268,11 +309,12 @@ python3 src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/generate_registe
 python3 src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/generate_descriptors.py # regenerates AdrenoA8xxDescriptorFields.hpp
 python3 src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/generate_perfcounters.py # regenerates AdrenoA8xxPerfCounterTables.hpp
 python3 src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/generate_snapshot.py     # regenerates AdrenoA8xxSnapshotTables.hpp
+python3 src/Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA8xx/generate_enums.py        # regenerates AdrenoA8xxEnums.hpp
 ```
 
-Last check (review-fix pass 1, after a `--clean` run): compile aarch64 ok (25 sources, 0 warnings); all 20 tests passed
-(AdrenoA8xxSnapshotTest re-run after its last fix; the other 19 passed in the clean run and again in the final run). TSan was last run on
-AdrenoA8xxDeviceTest in wave 2, before the capture was added.
+Last check (wave 2 review): `--clean` and incremental runs, compile aarch64 ok (29 sources, 0 warnings); all 24 tests passed,
+AdrenoA8xxGraphicsDeviceTest included. TSan run on AdrenoA8xxDeviceTest in the same review: no report (the only `-Wtsan` warnings are
+the AdrenoGmu unit's fences).
 
 Threaded tests (`tests/HostThreads.cpp`, `-pthread`): AdrenoA8xxApertureTest, AdrenoA8xxPowerTest, AdrenoA8xxInterruptsTest, AdrenoA8xxSubmitTest,
 AdrenoA8xxFaultTest, AdrenoA8xxGmuTest, AdrenoA8xxDeviceTest. Every test line also links the Ir3 unit (`needs:`), with

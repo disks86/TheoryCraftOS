@@ -89,8 +89,8 @@ HubStatus AmdNavi2xGmc::enable(const GmcConfig& c, GmcStep* failed) {
   return HubStatus::kOk;
 }
 
-void AmdNavi2xGmc::disable(bool virtual_function) {
-  gfxhub_.disable(virtual_function);
+void AmdNavi2xGmc::disable(bool virtual_function, bool s0ix_entry) {
+  if (!s0ix_entry) gfxhub_.disable(virtual_function);
   mmhub_.disable(virtual_function);
 }
 

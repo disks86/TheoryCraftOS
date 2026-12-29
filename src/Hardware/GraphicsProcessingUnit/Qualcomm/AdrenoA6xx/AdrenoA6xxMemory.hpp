@@ -134,6 +134,9 @@ class AdrenoA6xxRingMemory {
   // Suspend (15.1, 15.2 suspend step 5): the GPU state is lost, so the read-pointer shadow is zeroed (memptrs.fence is kept: the fences that
   // retired before stay retired). The ring position is reset by the next hw_init (step 29).
   void zero_shadow();
+  // memptrs.perfcntr_fence (9.2) as the CP last wrote it (invalidated first), and its GPU address for the CP_MEM_WRITE of the select programming.
+  uint32_t perfcntr_fence() const;
+  uint64_t perfcntr_fence_address() const { return memptrs_.address_of(adreno_cs::kMemptrsPerfcounterFence); }
 
  private:
   AdrenoA6xxGpuMemory* memory_ = nullptr;

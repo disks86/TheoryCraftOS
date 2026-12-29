@@ -123,6 +123,7 @@ class NvTegraHdmi {
 
   // False (nothing touched) when the configuration lacks what the block needs or the SoC has no HDMI block.
   [[nodiscard]] bool initialize(const Config& config);
+  bool initialized() const { return initialized_; }
 
   // 12.8 enable on an enabled legacy head driving NvTegraDcOutput::Hdmi. -EINVAL: nvdisplay head, head not enabled, mode the block cannot send;
   // -EBUSY: already enabled; -EIO: a clock, reset or supply refused; -ETIMEDOUT: SOR_PWR did not take the new setting.

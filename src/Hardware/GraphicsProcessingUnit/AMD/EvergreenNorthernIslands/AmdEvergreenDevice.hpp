@@ -54,10 +54,13 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenIrq.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenMc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenPcie.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenPm.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenPowerStates.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenReset.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenRlc.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenSubmit.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenUvdClocks.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenVce.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonInfo.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonIrq.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonMemory.hpp"
@@ -87,6 +90,11 @@ class IAmdEvergreenPlatform {
   [[nodiscard]] virtual bool set_bus_master(bool on) = 0;
   // 13.1, 13.2: the ATOM engine-PLL divider computation (the IGP UVD clocks, Aruba's VCE clock). Null when the BIOS cannot run it.
   virtual IAmdEvergreenEnginePll* engine_pll() = 0;
+  // 7.1 step 8: the BIOS image (its PowerPlay and FirmwareInfo tables; empty when none was found) and the runner of its command tables
+  // (SetVoltage, SetEngineClock, SetMemoryClock). Null where the interpreter does not run (status file, integration request R1): the
+  // clocks then stay as the VBIOS set them.
+  virtual ConstByteView bios_image() = 0;
+  virtual amd_radeon::IAmdRadeonAtomRunner* atom_runner() = 0;
 
  protected:
   ~IAmdEvergreenPlatform() = default;
@@ -114,6 +122,9 @@ struct AmdEvergreenDeviceSetup {
   bool virtual_machine = false;                      // the posted test's exception (RadeonKmsCore.md 7.3)
   uint32_t gtt_mib = 0;                              // 0: the family default (RadeonKmsCore.md 7.1 step 2)
   uint32_t vm_gib = 0;                               // 0: the default per-process VM size (Cayman path)
+  // 15.7: the PCI subsystem ids (the DPM quirk boards) and the radeon.dpm option.
+  uint16_t subsystem_vendor = 0, subsystem_device = 0;
+  DpmOption dpm_option = DpmOption::Auto;
 };
 
 // The steps of the bring-up, in order; status() names the one that failed.
@@ -150,14 +161,19 @@ struct AmdEvergreenLayout {
   uint64_t gart_table = 0;        // MC address of the GART table
 };
 
-class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents, public amd_radeon::IAmdRadeonInfoState {
+class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents,
+                                 public amd_radeon::IAmdRadeonInfoState,
+                                 private IAmdEvergreenPmEnvironment {
  public:
   // Fixed GTT offsets of the driver's own system-memory buffers (7.1 step 9, 10.1).
   static constexpr uint64_t kGttWriteback = 0, kGttIh = 64u << 10, kGttGfxRing = 128u << 10, kGttDma0Ring = kGttGfxRing + kGfxRingBytes,
                             kGttDma1Ring = kGttDma0Ring + kDmaRingBytes, kGttIbPool = kGttDma1Ring + kDmaRingBytes,
                             kGttRlc = kGttIbPool + amd_radeon::ib_pool::kBytes, kGttRlcBytes = 1u << 20,
                             kGttUvdRing = kGttRlc + kGttRlcBytes, kUvdRingBytes = 4096,
-                            kGttDriverBytes = kGttUvdRing + kUvdRingBytes;
+                            kGttVce1Ring = kGttUvdRing + kUvdRingBytes, kVceRingBytes = 4096,
+                            kGttVce2Ring = kGttVce1Ring + kVceRingBytes,
+                            kGttDriverBytes = kGttVce2Ring + kVceRingBytes;
+
   // The UVD ring's submission alignment: its packets are register/value pairs (RadeonKmsCore.md 13.1), so pads come in pairs.
   static constexpr uint32_t kUvdRingAlignWords = 2;
   // VRAM the driver keeps for itself at the end of the visible part: the GART table (2 MiB for the 1 GiB default), the scratch page,
@@ -212,8 +228,24 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents, public 
   amd_radeon::UvdStatus uvd_status() const { return uvd_status_; }
   amd_radeon::AmdRadeonUvd* uvd() { return uvd_ready() ? uvd_.get() : nullptr; }
   uint64_t uvd_buffer_address() const { return uvd_buffer_; }
+  // 13.2 (Aruba): VCE is running (both rings attached to the scheduler, ring and IB tests passed).
+  bool vce_ready() const { return running_ && vce_ready_; }
+  // Why VCE is off: Unsupported (not Aruba, or no firmware file), BadBuffer (no room in the VRAM window), Failed (no engine-PLL
+  // divider service or ECCLK did not settle, or an allocation failed), or the RadeonKmsCore status of the step that failed.
+  VceState vce_status() const { return vce_status_; }
+  AmdEvergreenVce* vce() { return vce_ready() ? vce_.get() : nullptr; }
+  uint64_t vce_buffer_address() const { return vce_buffer_; }
   // 12.6: the HDMI/DP audio blocks, for the display layer's mode sets (valid while running).
   AmdEvergreenAudio* audio() { return running_ ? audio_.get() : nullptr; }
+  // 15.7, the profile method (null when the BIOS runner or the power states are missing); what the last change did, and whether a
+  // change waits because the firmware still scans out of a CRTC this driver does not drive yet.
+  AmdEvergreenPm* pm() { return pm_.get(); }
+  PowerTableSource power_table_source() const { return power_source_; }
+  PmInitStatus pm_init_status() const { return pm_init_; }
+  amd_radeon::PmChangeStatus pm_last_change() const { return pm_last_; }
+  bool pm_deferred() const { return pm_deferred_; }
+  // Runs the profile change (after start and resume; again when the user's profile or the power source changed).
+  amd_radeon::PmChangeStatus pm_apply();
   bool interrupts_attached() const { return line_attached_; }
   // GTT address of a GTT offset.
   uint64_t gtt_address(uint64_t offset) const { return layout_.address.gtt_start + offset; }
@@ -234,8 +266,8 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents, public 
   uint64_t vram_usage() override { return vram_pool_.bytes_used(); }
   uint64_t gtt_usage() override { return gart_common_ ? kGttDriverBytes : 0; }
   bool temperature(int32_t* millicelsius) override;
-  uint32_t current_sclk_10khz() override { return clocks_.default_sclk_10khz; }
-  uint32_t current_mclk_10khz() override { return clocks_.default_mclk_10khz; }
+  uint32_t current_sclk_10khz() override;
+  uint32_t current_mclk_10khz() override;
   uint32_t reset_counter() override { return resets_; }
   bool ring_ready(amd_radeon::RingIndex ring) override;
   bool crtc_from_object(uint32_t object_id, uint32_t* index) override;
@@ -262,6 +294,14 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents, public 
   [[nodiscard]] bool ring_tests();
   [[nodiscard]] bool create_ring(Ring& ring, amd_radeon::RingIndex index, uint64_t gtt_offset, uint32_t bytes);
   void wait_idle();
+  // 15.7: the power states, the method and the profile controller (7.1 step 8); never fatal.
+  void setup_pm();
+  // CRTCs with CRTC_MASTER_EN set: the firmware's scan-out until this driver sets modes (H5).
+  uint32_t enabled_crtcs();
+  // IAmdEvergreenPmEnvironment.
+  bool wait_rings_idle() override;
+  uint32_t active_crtc_mask() override { return 0; }   // the driver drives no CRTC yet (H5)
+  void bandwidth_update(const WatermarkClocks& clocks) override;
   void halt_engines();           // 15.8 steps 3-7
   void release();                // every buffer and object
   void detach_line();
@@ -273,6 +313,14 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents, public 
   void halt_uvd();       // 15.8 step 2
   void release_uvd();
   void disable_uvd(amd_radeon::UvdStatus why);
+  // 13.2 (Aruba; each failure leaves VCE off with vce_status_ set; none fails the device).
+  void load_vce_firmware();
+  void allocate_vce();
+  void start_vce();      // the Cayman-path start-up's VCE start/resume (7.2)
+  void test_vce();       // ring and IB tests of both rings, after the other rings'
+  void halt_vce();
+  void release_vce();
+  void disable_vce(VceState why);
   struct RlcMapper {
     AmdEvergreenDevice* device;
   };
@@ -317,6 +365,13 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents, public 
   UniquePointer<AmdEvergreenGfxScratch> gfx_scratch_;
   UniquePointer<AmdEvergreenDmaScratch> dma_scratch_[2];
 
+  // Power management (15.7).
+  UniquePointer<AmdEvergreenPm> pm_;
+  PowerTableSource power_source_ = PowerTableSource::FirmwareDefault;
+  PmInitStatus pm_init_ = PmInitStatus::NoProfiles;
+  amd_radeon::PmChangeStatus pm_last_ = amd_radeon::PmChangeStatus::Unchanged;
+  bool pm_deferred_ = false;
+
   // Interrupts.
   UniquePointer<AmdEvergreenIrqHardware> irq_hw_;
   UniquePointer<amd_radeon::AmdRadeonIrq> irq_common_;
@@ -339,6 +394,15 @@ class AmdEvergreenDevice final : public amd_radeon::IAmdRadeonIrqEvents, public 
   amd_radeon::UvdStatus uvd_status_ = amd_radeon::UvdStatus::Unsupported;
   bool uvd_started_ = false;
   bool uvd_ready_ = false;
+
+  // VCE (Aruba).
+  ByteBuffer vce_file_;
+  bool vce_firmware_ok_ = false;
+  uint64_t vce_buffer_ = 0;               // MC address in the VRAM window, 0: none
+  driver::DmaBuffer vce_ring_memory_[2];
+  UniquePointer<AmdEvergreenVce> vce_;
+  VceState vce_status_ = VceState::Unsupported;
+  bool vce_ready_ = false;
 
   // INFO.
   UniquePointer<amd_radeon::AmdRadeonInfo> info_;

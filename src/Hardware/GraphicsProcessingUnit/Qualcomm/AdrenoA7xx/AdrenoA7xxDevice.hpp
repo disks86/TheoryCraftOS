@@ -231,6 +231,8 @@ class AdrenoA7xxDevice {
   const ChipConfig& chip() const { return *config_.chip; }
   const AdrenoA7xxGmu& gmu() const { return gmu_; }
   const AdrenoA7xxGpuMemory& gpu_memory() const { return gpu_memory_; }
+  // The 3D device's buffers come from here (AdrenoA7xxDeviceQueue).
+  AdrenoA7xxGpuMemory& gpu_memory() { return gpu_memory_; }
   AdrenoA7xxKernelBuffers& kernel_buffers() { return buffers_; }
   AdrenoA7xxSubmitter& submitter() { return submitter_; }
   adreno_gmu::AdrenoGmuRegisterMap& map() { return map_; }

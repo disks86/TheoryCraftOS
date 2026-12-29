@@ -429,6 +429,136 @@ void test_draw_quirks() {
   CHECK(alloc.live() == 0);
 }
 
+// 11.6 geometry pipeline, the GSVS item-size rounding and the RV770 8x sample-shading row of section 16.
+void test_geometry() {
+  const AmdR600Chip kRv630 = AmdR600Chip::for_tests(Family::RV630, 0x9589);
+  CHECK(gsvs_itemsize_rounded(kRv610, 33) == 64 && gsvs_itemsize_rounded(kRv610, 32) == 32 && gsvs_itemsize_rounded(kRv610, 1) == 32);
+  CHECK(gsvs_itemsize_rounded(kR600, 17) == 32 && gsvs_itemsize_rounded(kRv670, 16) == 16 && gsvs_itemsize_rounded(kRv630, 3) == 16);
+  CHECK(gsvs_itemsize_rounded(kRs780, 17) == 17 && gsvs_itemsize_rounded(kRv770, 17) == 17);
+  CHECK(gsvs_itemsize_rounded(kRv610, 0xFFFFFFFFu) == 0xFFFFFFE0u);   // no wrap
+  const AmdR600Chip* chips[] = {&kR600, &kRv610, &kRv670, &kRs780, &kRv770};
+  for (const AmdR600Chip* chip : chips) {
+    FakeAmdR600Alloc alloc;
+    {
+      AmdR600CommandStream s(*chip, alloc);
+      build_frame(*chip, s);
+      CHECK(s.status() == Cmd::Ok);
+      // Insert a geometry pipeline into a second stream and run it through the checker.
+      AmdR600CommandStream g(*chip, alloc);
+      g.start_of_stream();
+      g.gpr_split(16);
+      g.geometry_rings({kStream, 0}, 64 * 1024, {kStream, 128 * 1024}, 256 * 1024);
+      AmdR600GeometryState gs;
+      gs.enabled = true;
+      gs.max_vertices = 200;
+      gs.output_primitive = 2;
+      gs.vertex_itemsize = 4;
+      gs.esgs_itemsize = 8;
+      gs.gsvs_itemsize = 17;
+      gs.primitive_id = true;
+      g.geometry(gs);
+      g.end_of_stream();
+      CHECK(g.status() == Cmd::Ok);
+      const AmdR600CsResult r = check(*chip, g, alloc);
+      if (r.status != AmdR600CsStatus::Ok) printf("geometry: %s at word %u reg 0x%X\n", cs_status_name(r.status), r.word, r.reg);
+      CHECK(r.status == AmdR600CsStatus::Ok);
+      Model m;
+      read_model(g.words(), &m);
+      CHECK(m.at(0x28A40) == (3u | 2u << 3));   // scenario G, CUT_MODE 256 for 200 vertices
+      CHECK(m.at(0x28A6C) == 2 && m.at(0x28AB8) == 1 && m.at(0x28A84) == 1);
+      CHECK(m.at(0x288A8) == 8 && m.at(0x288C8) == 4 && m.at(0x288AC) == gsvs_itemsize_rounded(*chip, 17));
+      uint32_t v;
+      CHECK(chip->r7xx() ? m.at(0x28B38) == 200 : !m.get(0x28B38, &v));
+      CHECK(m.at(0x88C8) == 0x80 && m.at(0x88CC) == 0x100 && m.at(0x88E8) == 2);
+      CHECK(m.at(0x8C44) == 256 && m.at(0x8C4C) == 1024 && m.at(0x8C48) == (128 * 1024) >> 8);
+      CHECK(m.events[0x24] == 2);   // VGT_FLUSH before and after the ring change
+      // Off again: scenario off, no vertex count, the item sizes 0.
+      AmdR600CommandStream o(*chip, alloc);
+      o.geometry(AmdR600GeometryState{});
+      Model n;
+      read_model(o.words(), &n);
+      CHECK(n.at(0x28A40) == 0 && n.at(0x28AB8) == 0 && n.at(0x288AC) == 0 && n.at(0x28A84) == 0);
+      // Refusals.
+      AmdR600CommandStream b(*chip, alloc);
+      gs.max_vertices = 1025;
+      b.geometry(gs);
+      CHECK(b.status() == Cmd::BadArgument && b.words().size() == 0);
+      AmdR600CommandStream c(*chip, alloc);
+      c.geometry_rings({kStream, 0x80}, 256, {kStream, 0}, 256);
+      CHECK(c.status() == Cmd::BadArgument && c.words().size() == 0);
+      AmdR600CommandStream d(*chip, alloc);
+      d.geometry_rings({kStream, 0}, 300, {kStream, 0}, 256);
+      CHECK(d.status() == Cmd::BadArgument);
+      AmdR600CommandStream e(*chip, alloc);
+      gs.max_vertices = 4;
+      gs.gsvs_itemsize = 0x8000;
+      e.geometry(gs);
+      CHECK(e.status() == Cmd::BadArgument);
+    }
+    CHECK(alloc.live() == 0);
+  }
+  // The SMX wait after draws follows geometry(): on R600 with a geometry shader, none once it is off.
+  {
+    FakeAmdR600Alloc alloc;
+    {
+      AmdR600CommandStream s(kR600, alloc);
+      AmdR600GeometryState gs;
+      gs.enabled = true;
+      s.geometry(gs);
+      AmdR600Draw d;
+      d.count = 3;
+      s.draw(d);
+      Model m;
+      read_model(s.words(), &m);
+      CHECK(m.at(0x8040) == 1u << 15);
+      AmdR600CommandStream t(kR600, alloc);
+      t.geometry(AmdR600GeometryState{});
+      t.draw(d);
+      Model n;
+      read_model(t.words(), &n);
+      uint32_t v;
+      CHECK(!n.get(0x8040, &v));
+    }
+    CHECK(alloc.live() == 0);
+  }
+  // RV770 with 8x MSAA and sample shading: TILE_COVER_DISABLE (bit 13) in PA_SC_MODE_CNTL, also when the samples change later.
+  {
+    FakeAmdR600Alloc alloc;
+    {
+      AmdR600RasterState rs;
+      rs.multisample = true;
+      rs.sample_shading = true;
+      AmdR600CommandStream s(kRv770, alloc);
+      s.multisample(8, 0xFF);
+      s.rasterizer(rs, 24, false);
+      Model m;
+      read_model(s.words(), &m);
+      CHECK((m.at(0x28A4C) >> 13 & 1) == 1);
+      s.multisample(4, 0xF);
+      Model n;
+      read_model(s.words(), &n);
+      CHECK((n.at(0x28A4C) >> 13 & 1) == 0);
+      const AmdR600Chip* others[] = {&kR600, &kRv670};
+      for (const AmdR600Chip* chip : others) {
+        AmdR600CommandStream t(*chip, alloc);
+        t.multisample(8, 0xFF);
+        t.rasterizer(rs, 24, false);
+        Model k;
+        read_model(t.words(), &k);
+        CHECK((k.at(0x28A4C) >> 13 & 1) == 0);
+      }
+      AmdR600CommandStream u(kRv770, alloc);
+      rs.sample_shading = false;
+      u.multisample(8, 0xFF);
+      u.rasterizer(rs, 24, false);
+      Model k;
+      read_model(u.words(), &k);
+      CHECK((k.at(0x28A4C) >> 13 & 1) == 0);
+    }
+    CHECK(alloc.live() == 0);
+  }
+}
+
 void test_values() {
   // Guard band of a 640 x 480 viewport: clip (16383 - 320) / 320 and (16383 - 240) / 240, discard 1.
   const AmdR600GuardBand g = guard_band(viewport(0, 0, 640, 480), 0);
@@ -637,6 +767,7 @@ int main() {
   test_start_of_stream();
   test_flushes();
   test_draw_quirks();
+  test_geometry();
   test_values();
   test_refusals();
   test_out_of_memory();

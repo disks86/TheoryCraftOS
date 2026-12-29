@@ -144,12 +144,20 @@ class AgxGpu final : private IAgxRtkitHost, public IAgxFirmwareSender {
   const ChipConfig& chip() const { return *chip_; }
   FirmwareLayout layout() const { return layout_; }
   AgxFirmwareSpace& space() { return *space_; }
+  bool has_space() const { return space_.has_value(); }
   AgxInitData& init_data() { return *init_data_; }
   AgxEventSlots& event_slots() { return *event_slots_; }
   AgxHandoff& handoff() { return *handoff_; }
   AgxTtbs& ttbs() { return *ttbs_; }
   AgxTxChannel& pipe(uint32_t priority, uint32_t pipe_type) { return *pipes_[priority % kPriorities][pipe_type % kPipeTypes]; }
   const AgxRtkit& rtkit() const { return *rtkit_; }
+  // 14.2: the fault registers of the `sgx` block start() was given (an empty fault before start()).
+  GpuFault read_fault() const { return sgx_ != nullptr ? agx::read_fault(*sgx_, identity_.g14x) : GpuFault(); }
+  // The firmware cache flush of 9.1.4 (nullptr before start()), for the user VMs.
+  IAgxCacheFlush* cache_flush() { return cache_flush_.has_value() ? &*cache_flush_ : nullptr; }
+  driver::ITimeSource& time() { return time_; }
+  IAgxTlb& tlb() { return tlb_; }
+  uint32_t fault_control() const { return fault_control_; }
   // The offset of the first byte where the built HwDataA (0) or HwDataB (1) differs from the bootloader's blob, kNoMismatch when they agree
   // over the blob's length (or there is no blob).
   uint64_t calibration_mismatch(uint32_t which) const { return which < 2 ? mismatch_[which] : kNoMismatch; }
@@ -197,6 +205,8 @@ class AgxGpu final : private IAgxRtkitHost, public IAgxFirmwareSender {
   driver::ITimeSource& time_;
   IAgxTlb& tlb_;
   IAgxGpuListener* listener_ = nullptr;
+  driver::IRegisterSpace* sgx_ = nullptr;
+  uint32_t fault_control_ = kDefaultFaultControl;
   const ChipConfig* chip_ = nullptr;
   FirmwareLayout layout_;
   GpuIdentity identity_;

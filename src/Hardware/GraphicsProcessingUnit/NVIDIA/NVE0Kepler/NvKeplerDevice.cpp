@@ -21,6 +21,7 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerFb.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerGrInit.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerPower.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerTherm.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerTimer.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios/NvVbiosBoot.hpp"
@@ -34,6 +35,8 @@ constexpr uint64_t kMiB = 0x100000;
 constexpr uint32_t kPmcEnable = 0x000200;
 constexpr uint32_t kSixteenTagBits = 1u << 12;   // 0x100c80 bit 12 (9.7)
 constexpr uint32_t kBigPage64k = 1u << 0;        // 0x100c80 bit 0 (7.4 step 3.4)
+constexpr uint32_t kNvKeplerPmuIrqMaskClear = 0x10a014;   // 15.8 step 2: PMU falcon IRQMCLR
+constexpr uint32_t kNvKeplerPmuIrqSuspendMask = 0x60;
 
 // Appends `text` to `out` at `at`, keeping the terminator; false when it did not fit.
 bool append(char* out, uint32_t size, uint32_t* at, const char* text) {
@@ -66,7 +69,7 @@ NvKeplerStatus NvKeplerDevice::fail(const char* step, NvKeplerStatus status) {
 }
 
 NvKeplerStatus NvKeplerDevice::start() {
-  if (running_) [[unlikely]] return S::BadState;
+  if (running_ || suspended_) [[unlikely]] return S::BadState;
   if (!config_.allocator || !config_.bar0 || !config_.time || !config_.windows) [[unlikely]] {
     set_status("missing services");
     return S::BadArgument;
@@ -103,14 +106,143 @@ NvKeplerStatus NvKeplerDevice::bring_up() {
   if (vbios_status_ == S::DeviceLost || vbios_status_ == S::OutOfMemory) [[unlikely]] return fail("VBIOS", vbios_status_);
   vbios_source_ = vbios_->source();
   memory_type_ = vbios_->memory_type();
+  status = devinit_and_units();
+  if (status != S::Ok) [[unlikely]] return status;
+  status = memory();
+  if (status != S::Ok) [[unlikely]] return status;
+  status = graphics();
+  if (status != S::Ok) [[unlikely]] return status;
+  elcg_on();
+  // 15.2: the sensor (a board without the sensor fuse reports no temperature, which is not a failure of the device).
+  sensor_ = nvk_therm_sensor_init(bar0, time) == S::Ok;
+  // 15.1 and 15.2: the domain PLL limits and the voltage regulator from the VBIOS (a board without them keeps its boot level).
+  nvk_clk_pll_limits(*vbios_, &pll_limits_);
+  volt_.reset();
+  if (nvk_volt_config(*vbios_, ids, &volt_config_) == S::Ok) volt_.emplace(bar0, volt_config_);
+  // 8.3 and 8.4: the PMU with the owner's program, the video falcons with NVIDIA's firmware (each optional).
+  status = auxiliary_on();
+  if (status != S::Ok) [[unlikely]] return fail("PMU and video", status);
+  // Section 12, last: the display reads the VBIOS's lit heads and takes them over.
+  status = display_on();
+  if (status != S::Ok) [[unlikely]] return fail("display", status);
+  if (graphics_contexts()) set_status("running");
+  return S::Ok;
+}
+
+NvKeplerStatus NvKeplerDevice::display_on() {
+  display_step_ = NvKeplerDisplayStep::None;
+  display_status_ = S::Unsupported;
+  if (!config_.display || !instmem_) return S::Ok;
+  display_status_ = S::NoFirmware;
+  if (!vbios_ || !vbios_->loaded()) return S::Ok;   // the outputs, GPIOs and scripts are the VBIOS's (DisplayEvo.md 8)
+  if (!display_bios_) {
+    display_bios_ = UniquePointer<NvKeplerDisplayBios>::make(*config_.allocator, identity_.chip, *config_.bar0, *config_.time, *vbios_);
+    if (!display_bios_) [[unlikely]] return S::OutOfMemory;
+  }
+  display_status_ = S::Unsupported;
+  if (display_bios_->dcb_output_count() == 0) return S::Ok;   // no outputs: a board without a display (or a DCB this unit cannot read)
+  if (!display_memory_) display_memory_ = UniquePointer<NvKeplerInstmemDisplayMemory>::make(*config_.allocator, *instmem_);
+  if (!display_memory_) [[unlikely]] return S::OutOfMemory;
+  NvKeplerDisplayConfig dc;
+  dc.allocator = config_.allocator;
+  dc.bar0 = config_.bar0;
+  dc.time = config_.time;
+  dc.memory = display_memory_.get();
+  dc.bios = display_bios_.get();
+  dc.chipset = identity_.chip.chipset;
+  dc.vram_bytes = vram_.size;
+  // The scanout area: from the start of the first heap up to the tag RAM (the instance heap and the tag RAM sit at its top).
+  dc.scanout_vram = vram_.heaps[0].start;
+  dc.scanout_limit = tag_address_;
+  dc.name = name_;
+  if (!display_) display_ = UniquePointer<NvKeplerDisplay>::make(*config_.allocator, dc);
+  if (!display_) [[unlikely]] return S::OutOfMemory;
+  display_status_ = display_->start();
+  display_step_ = display_->step();
+  if (display_status_ == S::DeviceLost) [[unlikely]] return S::DeviceLost;
+  if (display_status_ != S::Ok) [[unlikely]] return S::Ok;   // the GPU runs without its display; display_status() says why
+  // 14.1: PDISP is handled from here on.
+  (void)config_.bar0->update32(reg::kPmcIntrMask0, kNvKeplerPmcPdisp, kNvKeplerPmcPdisp);
+  return S::Ok;
+}
+
+void NvKeplerDevice::display_off() {
+  if (display_ && display_->running()) {
+    if (touched_) (void)config_.bar0->update32(reg::kPmcIntrMask0, kNvKeplerPmcPdisp, 0);
+    display_->stop();
+  }
+  display_.reset();
+  display_memory_.reset();
+  display_bios_.reset();
+}
+
+NvKeplerStatus NvKeplerDevice::auxiliary_on() {
+  driver::IRegisterSpace& bar0 = *config_.bar0;
+  uint32_t enable = 0;
+  // 8.3: only with a program (F1: none exists for Kepler today).
+  pmu_status_ = S::NoFirmware;
+  if (!config_.pmu_code.empty()) {
+    if (!pmu_) pmu_ = UniquePointer<NvKeplerPmuEngine>::make(*config_.allocator, bar0, *config_.time, identity_.chip);
+    if (!pmu_) [[unlikely]] return S::OutOfMemory;
+    pmu_status_ = pmu_->start(config_.pmu_code, config_.pmu_data);
+    if (pmu_status_ == S::DeviceLost) [[unlikely]] return S::DeviceLost;
+    if (pmu_status_ == S::Ok) enable |= kNvKeplerPmcPmu;
+  }
+  // 7.9 and 8.4: each video engine PTOP lists, with its PTOP reset bit; a missing firmware leaves that engine off.
+  static constexpr NvKeplerEngineKind kKinds[kNvKeplerVideoEngines] = {NvKeplerEngineKind::Msvld, NvKeplerEngineKind::Mspdec,
+                                                                       NvKeplerEngineKind::Msppp};
+  for (uint32_t i = 0; i < kNvKeplerVideoEngines; ++i) {
+    const NvKeplerEngineKind kind = kKinds[i];
+    video_missing_[i][0] = '\0';
+    if (!engines_[kind].present || !instmem_) {
+      video_status_[i] = S::Unsupported;
+      continue;
+    }
+    if (!video_[i]) {
+      video_[i] = UniquePointer<NvKeplerVideo>::make(*config_.allocator, *config_.allocator, bar0, *config_.time, identity_.chip,
+                                                     static_cast<NvKeplerVideoEngine>(i));
+    }
+    if (!video_[i]) [[unlikely]] return S::OutOfMemory;
+    video_status_[i] = video_[i]->start(config_.firmware, *instmem_, engines_.reset_bit(kind));
+    uint32_t at = 0;
+    (void)append(video_missing_[i], sizeof(video_missing_[i]), &at, video_[i]->missing());
+    if (video_status_[i] == S::DeviceLost) [[unlikely]] return S::DeviceLost;
+    if (video_status_[i] == S::Ok) enable |= engines_.interrupt_bit(kind);
+  }
+  // 14.1: the sources now handled.
+  if (enable != 0) (void)bar0.update32(reg::kPmcIntrMask0, enable, enable);
+  return S::Ok;
+}
+
+void NvKeplerDevice::auxiliary_off() {
+  driver::IRegisterSpace& bar0 = *config_.bar0;
+  uint32_t disable = 0;
+  static constexpr NvKeplerEngineKind kKinds[kNvKeplerVideoEngines] = {NvKeplerEngineKind::Msvld, NvKeplerEngineKind::Mspdec,
+                                                                       NvKeplerEngineKind::Msppp};
+  for (uint32_t i = 0; i < kNvKeplerVideoEngines; ++i) {
+    if (!video_[i]) continue;
+    if (video_[i]->started()) disable |= engines_.interrupt_bit(kKinds[i]);
+    video_[i]->stop();   // 8.4 shutdown; the bootstrap copy given back while instance memory still runs
+    video_[i].reset();
+  }
+  if (pmu_) {
+    if (pmu_->started()) disable |= kNvKeplerPmcPmu;
+    pmu_->stop();        // 8.3: 0x10a014 = 0x60
+    pmu_.reset();
+  }
+  if (disable != 0 && touched_) (void)bar0.update32(reg::kPmcIntrMask0, disable, 0);
+}
+
+NvKeplerStatus NvKeplerDevice::devinit_and_units() {
+  driver::IRegisterSpace& bar0 = *config_.bar0;
+  driver::ITimeSource& time = *config_.time;
   // 7.2 step 2: devinit when the posted test says so, or after a suspend when there is an image to run (header).
   const bool force = config_.resumed && vbios_->loaded() &&
                      nv_vbios::resume_action(identity_.chip.chipset, nv_vbios::NvVbiosSleep::Suspend) == nv_vbios::NvVbiosResumeAction::Post;
-  status = nvk_devinit(identity_.chip, bar0, time, *vbios_, force, &devinit_);
+  S status = nvk_devinit(identity_.chip, bar0, time, *vbios_, force, &devinit_);
   if (status == S::DeviceLost) [[unlikely]] return fail("devinit", status);
   if (status != S::Ok) [[unlikely]] {
     // "devinit: no VBIOS image: no firmware", "devinit: boot scripts: bad firmware" ...
-    teardown();
     char step[48] = "devinit: ";
     uint32_t at = 9;
     (void)append(step, sizeof(step), &at, nvk_devinit_step_name(devinit_.step));
@@ -124,7 +256,7 @@ NvKeplerStatus NvKeplerDevice::bring_up() {
   (void)nvk_pci_init(bar0);
   status = nvk_ptop_read(bar0, identity_.chip, &engines_);
   if (status != S::Ok) [[unlikely]] return fail("PTOP", status);
-  pmc_enable_before_ = bar0.read32(kPmcEnable);
+  if (!touched_) pmc_enable_before_ = bar0.read32(kPmcEnable);   // (a resume keeps what the first start found)
   touched_ = true;
   status = nvk_mc_init(bar0, nvk_pmc_sources(engines_, kNvKeplerHandledUnits), 0);
   if (status != S::Ok) [[unlikely]] return fail("MC", status);
@@ -132,30 +264,21 @@ NvKeplerStatus NvKeplerDevice::bring_up() {
   // 7.4 step 1: PTIMER in nanoseconds, from the host's clock.
   status = nvk_timer_init(bar0, identity_.crystal_khz, time.now_us() * 1000);
   if (status != S::Ok) [[unlikely]] return fail("PTIMER", status);
-  status = memory();
-  if (status != S::Ok) [[unlikely]] return status;
-  status = graphics();
-  if (status != S::Ok) [[unlikely]] return status;
-  // 15.5 steps 2-4 (BLCG, step 1, was applied by the FB and PGRAPH init): ELCG on each engine PTOP lists.
-  if (config_.clock_gating) {
-    static constexpr struct { NvKeplerEngineKind kind; uint32_t gate; } kGates[] = {
-        {NvKeplerEngineKind::Gr, kGateGr},       {NvKeplerEngineKind::Mspdec, kGateMspdec}, {NvKeplerEngineKind::Msppp, kGateMsppp},
-        {NvKeplerEngineKind::Msvld, kGateMsvld}, {NvKeplerEngineKind::Ce0, kGateCe0},       {NvKeplerEngineKind::Ce1, kGateCe1},
-        {NvKeplerEngineKind::Msenc, kGateMsenc}, {NvKeplerEngineKind::Ce2, kGateCe2},
-    };
-    uint32_t gated = 0;
-    for (const auto& g : kGates) gated |= engines_[g.kind].present ? g.gate : 0u;
-    nvk_elcg_enable(bar0, gated);
-    elcg_engines_ = gated;
-  }
-  // 15.2: the sensor (a board without the sensor fuse reports no temperature, which is not a failure of the device).
-  sensor_ = nvk_therm_sensor_init(bar0, time) == S::Ok;
-  // 15.1 and 15.2: the domain PLL limits and the voltage regulator from the VBIOS (a board without them keeps its boot level).
-  nvk_clk_pll_limits(*vbios_, &pll_limits_);
-  volt_.reset();
-  if (nvk_volt_config(*vbios_, ids, &volt_config_) == S::Ok) volt_.emplace(bar0, volt_config_);
-  if (graphics_contexts()) set_status("running");
   return S::Ok;
+}
+
+void NvKeplerDevice::elcg_on() {
+  // 15.5 steps 2-4 (BLCG, step 1, was applied by the FB and PGRAPH init): ELCG on each engine PTOP lists.
+  if (!config_.clock_gating) return;
+  static constexpr struct { NvKeplerEngineKind kind; uint32_t gate; } kGates[] = {
+      {NvKeplerEngineKind::Gr, kGateGr},       {NvKeplerEngineKind::Mspdec, kGateMspdec}, {NvKeplerEngineKind::Msppp, kGateMsppp},
+      {NvKeplerEngineKind::Msvld, kGateMsvld}, {NvKeplerEngineKind::Ce0, kGateCe0},       {NvKeplerEngineKind::Ce1, kGateCe1},
+      {NvKeplerEngineKind::Msenc, kGateMsenc}, {NvKeplerEngineKind::Ce2, kGateCe2},
+  };
+  uint32_t gated = 0;
+  for (const auto& g : kGates) gated |= engines_[g.kind].present ? g.gate : 0u;
+  nvk_elcg_enable(*config_.bar0, gated);
+  elcg_engines_ = gated;
 }
 
 NvKeplerStatus NvKeplerDevice::memory() {
@@ -193,6 +316,7 @@ NvKeplerStatus NvKeplerDevice::memory() {
   if (mmu == 0xffffffffu) [[unlikely]] return fail("LTC", S::DeviceLost);
   const Optional<NvKeplerTagRam> tag_ram = nvk_ltc_tag_ram(vram_.size, ltc_.ltcs, (mmu & kSixteenTagBits) != 0);
   if (!tag_ram.has_value() || tag_ram.value().bytes + 0x1000 > heap_address_ - heap.start) [[unlikely]] return fail("tag RAM", S::OutOfMemory);
+  tag_ram_ = tag_ram.value();
   tag_address_ = (heap_address_ - tag_ram.value().bytes) & ~uint64_t{0xfff};
   const Optional<uint32_t> tag_base = nvk_ltc_tag_base(tag_address_, tag_ram.value());
   if (!tag_base.has_value()) [[unlikely]] return fail("tag RAM", S::BadState);
@@ -269,8 +393,212 @@ NvKeplerStatus NvKeplerDevice::graphics() {
   return S::Ok;
 }
 
+// ---- Suspend and resume (15.8) ----
+
+NvKeplerStatus NvKeplerDevice::engines_idle() {
+  driver::IRegisterSpace& bar0 = *config_.bar0;
+  driver::ITimeSource& time = *config_.time;
+  // nvgpu's step 1: every engine of PTOP with an engine id idle in ENGINE_STATUS (table 5.4a), 2 s in all.
+  bool lost = false;
+  const bool idle = driver::IRegisterSpace::poll(time, 2000000, kNvKeplerPollIntervalUs, [&] {
+    for (const NvKeplerEngine& e : engines_.engine) {
+      if (!e.present || !e.has_engine_id) continue;
+      const Optional<uint32_t> raw = nvk_engine_status_read(bar0, e.engine_id);
+      if (!raw.has_value()) [[unlikely]] {
+        lost = true;
+        return true;
+      }
+      if (nvk_engine_status_decode(raw.value(), false).busy) return false;
+    }
+    return true;
+  });
+  if (lost) [[unlikely]] return S::DeviceLost;
+  if (!idle) [[unlikely]] return S::Timeout;
+  // And PGRAPH empty (7.7).
+  return nvk_gr_wait_idle(bar0, time, gr_init_.gr_engine);
+}
+
+NvKeplerStatus NvKeplerDevice::abandon_suspend(const char* step, NvKeplerStatus status, bool fifo_parked, bool gr_released) {
+  driver::IRegisterSpace& bar0 = *config_.bar0;
+  // "If any unit fails, the units already stopped are initialised again and the suspend is abandoned."
+  if (fifo_parked) (void)fifo_->resume();
+  if (gr_released && gr_ && firmware_) (void)gr_->start(*firmware_);
+  sensor_ = nvk_therm_sensor_init(bar0, *config_.time) == S::Ok;
+  (void)display_on();   // (display_status() reports how that went)
+  nvk_mc_rearm(bar0);
+  char text[64] = "suspend abandoned: ";
+  uint32_t at = 19;
+  (void)append(text, sizeof(text), &at, step);
+  set_status(text, ": ", nv_kepler_status_name(status));
+  return status;
+}
+
+NvKeplerStatus NvKeplerDevice::suspend(NvKeplerSuspendReport* out) {
+  NvKeplerSuspendReport local;
+  NvKeplerSuspendReport& report = out ? *out : local;
+  report = NvKeplerSuspendReport{};
+  if (!running_ || !instmem_ || !fifo_) [[unlikely]] return S::BadState;
+  driver::IRegisterSpace& bar0 = *config_.bar0;
+  S status = engines_idle();
+  if (status != S::Ok) [[unlikely]] {
+    set_status("suspend abandoned: engines busy: ", nv_kepler_status_name(status));
+    return status;
+  }
+  for (uint32_t i = 0; i < sizeof(resume_status_); ++i) resume_status_[i] = status_[i];
+  // Step 1: no interrupt handler runs from here on; the FIFO's channels stopped (nvgpu's step 2), PGRAPH's falcons released. The display
+  // is stopped first (its objects live in the instance memory saved below) and brought up again from the VBIOS state at resume.
+  nvk_mc_disarm(bar0);
+  display_off();
+  status = fifo_->suspend(&report.fifo);
+  if (status != S::Ok) [[unlikely]] return abandon_suspend("channels", status, false, false);
+  const bool gr_was_ready = gr_ && gr_->ready();
+  if (gr_) {
+    status = gr_->suspend();
+    if (status != S::Ok) [[unlikely]] return abandon_suspend("PGRAPH", status, true, gr_was_ready);
+  }
+  // The video falcons shut down (8.4) and the PMU stopped (8.3); both start again at resume.
+  auxiliary_off();
+  // Step 2: PMU interrupts masked; the PTHERM shutdown writes.
+  bar0.write32(kNvKeplerPmuIrqMaskClear, kNvKeplerPmuIrqSuspendMask);
+  if (sensor_) nvk_therm_fini(bar0);
+  sensor_ = false;
+  // Step 3: instance memory, without the PGRAPH global buffers ("contents lost on suspend").
+  NvKeplerObject discard[3];
+  uint32_t discarded = 0;
+  if (gr_) {
+    const NvKeplerObject* buffers[] = {&gr_->pagepool(), &gr_->bundle(), &gr_->attrib()};
+    for (const NvKeplerObject* object : buffers) {
+      if (object->valid()) discard[discarded++] = *object;
+    }
+  }
+  status = instmem_->suspend(ArrayView<const NvKeplerObject>(discard, discarded));
+  if (status != S::Ok) [[unlikely]] {
+    (void)auxiliary_on();
+    return abandon_suspend("instance memory", status, true, gr_was_ready);
+  }
+  report.saved_bytes = instmem_->saved_bytes();
+  report.discarded = discarded;
+  // Step 4: the next start runs the VBIOS scripts again.
+  config_.resumed = true;
+  // Step 5: ELCG back to RUN, both leaves disarmed.
+  if (elcg_engines_ != 0) nvk_elcg_disable(bar0, elcg_engines_);
+  elcg_engines_ = 0;
+  nvk_mc_disarm(bar0);
+  pending_count_ = 0;
+  pending_bars_ = 0;
+  pending_ctxsw_ = false;
+  running_ = false;
+  suspended_ = true;
+  set_status("suspended");
+  return S::Ok;
+}
+
+NvKeplerStatus NvKeplerDevice::resume_memory() {
+  driver::IRegisterSpace& bar0 = *config_.bar0;
+  driver::ITimeSource& time = *config_.time;
+  const NvKeplerChip& chip = identity_.chip;
+  // 7.4 step 2: the same VRAM, so that every object keeps its address.
+  nv_memfifo::NvMemFifoVram vram;
+  S status = nvk_vram_detect(bar0, chip, &vram);
+  if (status != S::Ok) [[unlikely]] return fail("resume: VRAM", status);
+  if (vram.size != vram_.size) [[unlikely]] return fail("resume: VRAM", S::BadState);
+  // 7.4 step 3: the RAM init and the FB init with the same flush page.
+  ram_init_ = NvKeplerRamInitReport{};
+  if (vbios_ && vbios_->loaded()) {
+    status = nvk_ram_init(chip, bar0, time, *vbios_, &ram_init_);
+    if (status != S::Ok) [[unlikely]] return fail("resume: RAM init", status);
+  }
+  NvKeplerFbConfig fb;
+  fb.flush_page = flush_page_.bus();
+  fb.clock_gating = config_.clock_gating;
+  fb.big_page_64k = false;
+  status = nvk_fb_init(bar0, chip, fb);
+  if (status != S::Ok) [[unlikely]] return fail("resume: FB", status);
+  // 7.4 step 4: the same LTCs, the tag RAM where it was, every tag cleared (what they described was lost with the VRAM).
+  NvKeplerLtcCounts ltc;
+  status = nvk_ltc_counts(bar0, &ltc);
+  if (status != S::Ok) [[unlikely]] return fail("resume: LTC", status);
+  if (ltc.ltcs != ltc_.ltcs || ltc.slices != ltc_.slices) [[unlikely]] return fail("resume: LTC", S::BadState);
+  const uint32_t mmu = bar0.read32(0x100c80);
+  if (mmu == 0xffffffffu) [[unlikely]] return fail("resume: LTC", S::DeviceLost);
+  const Optional<uint32_t> tag_base = nvk_ltc_tag_base(tag_address_, tag_ram_);
+  if (!tag_base.has_value() || tag_ram_.tags == 0) [[unlikely]] return fail("resume: tag RAM", S::BadState);
+  nvk_ltc_init(bar0, ltc_, tag_base.value(), (mmu & kBigPage64k) == 0);
+  status = nvk_ltc_cbc_clear(bar0, time, ltc_, 0, tag_ram_.tags - 1);
+  if (status != S::Ok) [[unlikely]] return fail("resume: tag RAM", status);
+  // 7.4 step 5 from the saved copy, then 7.8 with the channels back.
+  status = instmem_->resume();
+  if (status != S::Ok) [[unlikely]] return fail("resume: instance memory", status);
+  status = fifo_->resume();
+  if (status != S::Ok) [[unlikely]] return fail("resume: PFIFO", status);
+  return S::Ok;
+}
+
+NvKeplerStatus NvKeplerDevice::resume_graphics() {
+  driver::IRegisterSpace& bar0 = *config_.bar0;
+  driver::ITimeSource& time = *config_.time;
+  const NvKeplerChip& chip = identity_.chip;
+  NvKeplerPgob pgob;
+  S status = nvk_pgob_disable(bar0, time, chip, &pgob);
+  if (status != S::Ok) [[unlikely]] return fail("resume: PGOB", status);
+  NvKeplerGrTopology topology;
+  status = nvk_gr_topology(bar0, chip, &topology);
+  if (status != S::Ok) [[unlikely]] return fail("resume: PGRAPH units", status);
+  if (topology.gpcs != topology_.gpcs || topology.tpc_total != topology_.tpc_total || topology.rops != topology_.rops) [[unlikely]] {
+    return fail("resume: PGRAPH units", S::BadState);
+  }
+  // 7.5 steps 1-23 in full, with the MMU scratch pages kept.
+  status = nvk_gr_init(bar0, time, chip, topology_, gr_init_);
+  if (status != S::Ok) [[unlikely]] return fail("resume: PGRAPH init", status);
+  // Step 24: the firmware again; the golden image and the global buffers are kept.
+  if (gr_ && firmware_) {
+    status = gr_->start(*firmware_);
+    if (status == S::OutOfMemory || status == S::DeviceLost) [[unlikely]] return fail("resume: PGRAPH contexts", status);
+    if (status != S::Ok) [[unlikely]] {
+      set_status("running, PGRAPH without contexts: FECS ", nv_kepler_status_name(status));
+      for (uint32_t i = 0; i < sizeof(resume_status_); ++i) resume_status_[i] = status_[i];
+    }
+  }
+  return S::Ok;
+}
+
+NvKeplerStatus NvKeplerDevice::resume() {
+  if (!suspended_) [[unlikely]] return S::BadState;
+  driver::IRegisterSpace& bar0 = *config_.bar0;
+  // 7.1: the same chip.
+  NvKeplerIdentity identity;
+  S status = nvk_identify(bar0, &identity);
+  if (status != S::Ok) [[unlikely]] return fail("resume: identify", status);
+  if (identity.chip.chipset != identity_.chip.chipset) [[unlikely]] return fail("resume: identify", S::BadState);
+  identity_.crystal_khz = identity.crystal_khz;
+  // 7.2 (devinit forced: config_.resumed was set at suspend) and 7.3, 7.4 step 1.
+  config_.resumed = true;
+  status = devinit_and_units();
+  if (status != S::Ok) [[unlikely]] return status;
+  status = resume_memory();
+  if (status != S::Ok) [[unlikely]] return status;
+  status = resume_graphics();
+  if (status != S::Ok) [[unlikely]] return status;
+  elcg_on();
+  sensor_ = nvk_therm_sensor_init(bar0, *config_.time) == S::Ok;
+  status = auxiliary_on();
+  if (status != S::Ok) [[unlikely]] return fail("resume: PMU and video", status);
+  status = display_on();
+  if (status != S::Ok) [[unlikely]] return fail("resume: display", status);
+  suspended_ = false;
+  running_ = true;
+  if (graphics_contexts()) {
+    set_status("running");
+  } else {
+    for (uint32_t i = 0; i < sizeof(status_); ++i) status_[i] = resume_status_[i];
+  }
+  return S::Ok;
+}
+
 void NvKeplerDevice::teardown() {
   driver::IRegisterSpace& bar0 = *config_.bar0;
+  display_off();
+  auxiliary_off();
   if (gr_) {
     (void)gr_->stop();
     gr_.reset();
@@ -310,6 +638,7 @@ void NvKeplerDevice::teardown() {
   pending_ctxsw_ = false;
   gpio_seen_ = NvKeplerGpioIntr{};
   running_ = false;
+  suspended_ = false;
 }
 
 void NvKeplerDevice::stop() {
@@ -485,6 +814,31 @@ bool NvKeplerDevice::handle(NvKeplerPmcUnit unit, uint32_t leaf) {
       gpio_seen_.aux |= r.aux;
       counters_.gpio_events += static_cast<uint32_t>(__builtin_popcount(r.rising) + __builtin_popcount(r.falling));
       counters_.aux_events += static_cast<uint32_t>(__builtin_popcount(r.aux));
+      // 12.13.2: hot plug is the display's (NvKeplerGpio acknowledged the edges, so NvEvoIrq has no GPIO block of its own).
+      if (display_ && display_->running()) (void)display_->gpio_edges(r);
+      break;
+    }
+    case NvKeplerPmcUnit::Pdisp: {
+      if (!display_ || !display_->running()) return false;
+      (void)display_->interrupt();
+      counters_.display_interrupts += 1;
+      break;
+    }
+    case NvKeplerPmcUnit::Pmu: {
+      if (!pmu()) return false;
+      status = pmu_->service();
+      break;
+    }
+    case NvKeplerPmcUnit::Msvld:
+    case NvKeplerPmcUnit::Mspdec:
+    case NvKeplerPmcUnit::Msppp: {
+      const uint32_t i = static_cast<uint32_t>(unit) - static_cast<uint32_t>(NvKeplerPmcUnit::Msvld);
+      NvKeplerVideo* engine = video(static_cast<NvKeplerVideoEngine>(i));
+      if (!engine) return false;
+      NvKeplerVideoIntr r;
+      status = engine->intr(&r);
+      counters_.video_interrupts[i] += r.pending != 0;
+      counters_.video_halts += r.halted;
       break;
     }
     default: return false;   // no handler: the dispatch masks the unit (14.1)

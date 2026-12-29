@@ -212,6 +212,11 @@ class FakeVgpuDevice {
     auto it = resources_.find(id);
     return it == resources_.end() ? nullptr : &it->second;
   }
+  // The same, writable: a renderer model writes a 3D resource's host copy (tests/FakeVgpuVirglHost.hpp). Device lock held (hooks only).
+  Resource* resource_mut_locked(uint32_t id) {
+    auto it = resources_.find(id);
+    return it == resources_.end() ? nullptr : &it->second;
+  }
   uint32_t msix_entries = 3;              // MSI-X table size (0: no MSI-X capability)
   bool refuse_queue_vectors = false;      // queue_msix_vector always reads back 0xffff (a device out of vectors)
   std::vector<Scanout> scanouts{16};

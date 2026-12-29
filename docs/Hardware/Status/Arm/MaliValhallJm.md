@@ -5,8 +5,9 @@ The unit `src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm` (manifest `Driv
 (Descriptors, Formats, Counters). It is built into the AArch64 image only (`arch: aarch64`: every v9 Mali sits in an Arm SoC). Its
 dependency on the Mali shader instruction set unit (`src/Hardware/GraphicsProcessingUnit/Arm/MaliIsa`, wave 1) starts with the compute
 and draw items and of the 3D device (`needs:` line of Driver.unit); the Bifrost sibling (same wave) is used only through its document. The
-work is unfinished: after the six implementation passes and the review, rework pass 1 wrote the fullscreen job (D12) and the
-`IGraphicsDevice` backend (D11), which runs on the model at the descriptor level; the model does not yet execute its compiled programs.
+checklist is done or recorded as open gaps: rework pass 1 wrote the fullscreen job (D12) and the `IGraphicsDevice` backend (D11), and
+rework pass 2 added a shading model (`tests/FakeMaliValhallJmShading.hpp`) that runs the compiled Valhall programs through the MaliIsa
+unit's instruction model and rasterizes triangles, so the 3D device's drawn pixels are checked against a CPU reference.
 The checklist below is the plan and the record. Everything is checked against a register and memory model written
 from the document (`tests/FakeMaliValhallJmGpu.hpp`) by the same agent as the driver. **Nothing in it has run on a Mali GPU, and no QEMU
 machine models one.**
@@ -122,12 +123,15 @@ In bring-up order. `[x]` done and tested, `[ ]` remaining, `[gap]` an open gap w
 - [x] D8 blend descriptors, the A + B x C equation mapping, opaque mode, blend constant, RGB1 (`MaliValhallJmBlend.*`)
 - [x] D9 textures, planes (generic, ASTC, AFBC, chroma), samplers (mirrored compare, anisotropy, round-to-nearest-even) (`MaliValhallJmTexture.*`)
 - [x] D10 frame shaders (colour and depth preload through pre-frame DCDs) (`MaliValhallJmFrameShaders.*`)
-- [ ] D11 `graphics::IGraphicsDevice` backend over the MaliIsa Valhall compiler (`MaliValhallJmGraphicsDevice.*`, offered by the
+- [x] D11 `graphics::IGraphicsDevice` backend over the MaliIsa Valhall compiler (`MaliValhallJmGraphicsDevice.*`, offered by the
   instance as `graphics_device()` outside AArch64): buffers and images on the device's own GPU context, TGSI programs compiled with the
   viewport transform appended, pipelines, command buffers turned into malloc vertex jobs (slot 1) and a fragment job (slot 0) with the
-  colour and depth preloads; tested on the model (`MaliValhallJmGraphicsDeviceTest`: clears written to memory, every job walked and
-  checked). Remaining: a model that runs the compiled position, varying and fragment programs and rasterizes, so that drawn pixels (and
-  the viewport transform) are checked
+  colour and depth preloads; tested on the model (`MaliValhallJmGraphicsDeviceTest`): clears written to memory, every job walked and
+  checked, and with the shading model the compiled position, varying, fragment and colour-preload programs run and triangles are
+  rasterized: interpolated colours, push constants in both stages, the viewport transform (whole target and offset viewports), scissor,
+  culling with both front faces, indexed and instanced draws, the LessEqual depth test and the depth written back, source-over blending,
+  nearest and bilinear textures in both channel orders, the Intersect colour preload keeping the pixels around a draw, and two targets
+  with one and with two colour outputs, all compared pixel by pixel with a CPU reference
 - [x] D12 fullscreen job (type 12, 11.5): `add_fullscreen_job`, the fullscreen vertex array (`write_fullscreen_vertices`), walked and
   checked by the model (`MaliValhallJmDrawTest`)
 
@@ -161,17 +165,18 @@ In bring-up order. `[x]` done and tested, `[ ]` remaining, `[gap]` an open gap w
 | 11.1 to 11.4, 11.10, 10.5 compute | `MaliValhallJmShaderState.*` | `MaliValhallJmShaderStateTest` | complete; compute dispatches run on the model |
 | 11.8 framebuffer, tile size, clears, 10.5 fragment job | `MaliValhallJmFramebuffer.*`, `MaliValhallJmScratch.hpp` | `MaliValhallJmRenderStateTest` | complete; fragment-only clears run on the model |
 | 11.9 tiler heap and context | `MaliValhallJmTiler.*` | `MaliValhallJmRenderStateTest`, `MaliValhallJmDrawTest` | complete; the model checks the context a malloc vertex job names but bins nothing |
-| 11.7 blending | `MaliValhallJmBlend.*` | `MaliValhallJmRenderStateTest` | fixed function, opaque, shader mode; blend shaders themselves need D11 |
+| 11.7 blending | `MaliValhallJmBlend.*` | `MaliValhallJmRenderStateTest` | fixed function, opaque, shader mode; fixed-function and opaque blends drawn by the shading model; the 3D device emits no blend shaders (equations that need one are refused) |
 | 11.4 attributes and varyings, 11.5 malloc vertex job, 11.6 Draw record, Depth/stencil, pixel kill | `MaliValhallJmDraw.*` | `MaliValhallJmDrawTest` | complete; malloc vertex jobs are walked and checked on the model (no vertex shaded, nothing binned) |
 | 11.11 textures, planes, buffer textures, null descriptor; 9.6 samplers | `MaliValhallJmTexture.*` | `MaliValhallJmTextureTest`, `MaliValhallJmDrawTest` | complete; an RGBA8 texture is read by the model's preload program |
 | 11.8 frame shaders (pre-frame 0/1, post-frame), preload Depth/stencil and Blend | `MaliValhallJmFrameShaders.*` | `MaliValhallJmDrawTest` | complete; the colour preload runs on the model (linear and U-interleaved texture into a linear target) |
 | 11.5 fullscreen job | `MaliValhallJmDraw.*` | `MaliValhallJmDrawTest` | complete; walked and checked on the model (nothing rasterized) |
-| 11.12, 11.13 graphics device backend | `MaliValhallJmGraphicsDevice.*`, `MaliValhallJmRegistration.cpp` | `MaliValhallJmGraphicsDeviceTest` | written; runs on the model at the descriptor level (clears, every job walked); drawn pixels not modelled (D11 remaining) |
+| 11.12, 11.13 graphics device backend | `MaliValhallJmGraphicsDevice.*`, `MaliValhallJmRegistration.cpp` | `MaliValhallJmGraphicsDeviceTest` | complete against the model: every job walked, the compiled programs run and triangles rasterized by the shading model, drawn pixels compared with a CPU reference |
 | 15.7 protected mode | `MaliValhallJmGpuControl.*`, `MaliValhallJmJobManager.*`, `MaliValhallJmDevice.*`, `MaliValhallJmMmu.*` | `MaliValhallJmJobManagerTest`, `MaliValhallJmDeviceTest`, `MaliValhallJmMmuTest` | GPU side complete against the model |
 | 1, 4, 7.1 devicetree table, probe order, window, lines, properties | `MaliValhallJmPlatform.*` | `MaliValhallJmDeviceTest` | complete against the fake board |
 | 7.6 full reset, 14 (mmu line through the device), 15.2 runtime PM, 15.5 counter sessions, 9435 | `MaliValhallJmDevice.*` | `MaliValhallJmDeviceTest`, `MaliValhallJmDevicePumpTest` | complete against the model |
 | Registration, `IGpuProbe` | `MaliValhallJmRegistration.cpp` | `MaliValhallJmDeviceTest` | complete; registry line in Driver.unit |
 | Device model | `tests/FakeMaliValhallJmGpu.hpp` | used by the tests above | GPU control, MMU, job slots, a job executor (null, write value, cache flush, compute through a test program, fragment jobs without primitives: the descriptor walked and checked, clear values written to linear and U-interleaved RGBA8/RAW colour, D32 and S8; frame-shader Draw records checked and a colour preload test program that copies an RGBA8 texture into render target 0; malloc vertex and fullscreen jobs walked and checked), protected mode with its entry rules, counter samples written through the AS |
+| Shading model | `tests/FakeMaliValhallJmShading.hpp` (on `tests/FakeMaliIsaValhallCore.hpp` of the MaliIsa unit) | `MaliValhallJmGraphicsDeviceTest`, `MaliValhallJmDrawTest` (its refusals) | runs the position and varying programs of malloc vertex jobs per vertex (attributes from the Attribute and Buffer descriptors, FAU words, the position FIFO and varying stores), assembles triangle lists, strips and fans (restart honoured), culls by facing, bins into the Tiler Context; the fragment job marks the tiles reached, runs compiled pre-frame shaders (Always, Early ZS always, Intersect) and the fragment program per covered pixel (perspective-correct varyings, depth from the Draw record's clamps, textures RGBA8/BGRA8 nearest and bilinear with the wrap modes and border), the depth test of the Depth/stencil descriptor, and Opaque and Fixed-Function blends into RGBA8 tile buffers, written back by the GPU model for dirty tiles |
 | Board model | `tests/FakeMaliValhallJmBoard.hpp` | `MaliValhallJmDeviceTest` | devicetree node, resources whose state powers the GPU (power lost = reset), lines, firmware files |
 
 ## Decisions
@@ -188,6 +193,8 @@ In bring-up order. `[x]` done and tested, `[ ]` remaining, `[gap]` an open gap w
 - The MMU's deferred part reads MMU_IRQ_RAWSTAT without the bits of faulty address spaces (the top half has masked the line, so
   MMU_IRQ_STATUS reads 0 there); after the loop MMU_IRQ_MASK is all bits except those of faulty address spaces. A faulty AS is disabled
   (TRANSCFG unmapped) and is cleared and programmed afresh when it is next acquired.
+- Lock region (9.3): the base is aligned to the whole region (2^(width + 1) bytes), as 5.3 and kbase have it, not only to 2^width as
+  the formula of 9.3 reads; the two differ only when the range is below the 32 KiB minimum and bit 14 of its start is set.
 - An AS_ACTIVE timeout sets `reset_needed()`; the job manager's recovery consumes it through the `IJobManagerHooks::full_reset()` hook,
   which the device (B9) implements.
 - JS_CONFIG END_FLUSH is 3 (clean and invalidate) as section 10.2 gives for Linux; kbase uses 1 in some configurations.
@@ -353,8 +360,9 @@ of Driver.unit; that path has run only in the host test's registry.
 | Frame-shader record values | The flags of the pre/post-frame Draw records, the preload Depth/stencil values and the mode fix-up (Intersect for a colour preload, Early ZS Always for depth) are Mesa's (panvk), not in the document |
 | Forward pixel kill rule | 11.6 names the flags but not when a fragment may kill earlier ones; Mesa's rule is used |
 | Attribute divisor 0 | Not in 11.4; written as the POT form with stride 0 (every instance reads element 0) |
-| Drawing on silicon or with compiled shaders | The model checks malloc vertex jobs field by field but shades no vertex and bins nothing, and runs preloads only with its test program; drawn pixels of the 3D device are therefore not checked yet (D11 remaining: a model that runs the compiled programs through the MaliIsa instruction model and rasterizes) |
-| Viewport transform in the vertex program | The document does not say in which space the tiler takes positions. Mesa's Bifrost/Valhall compiler lowers the viewport transform into the vertex shader (framebuffer x, y, depth-range z, 1/w); the unit does the same (decision above). Unverified until the model runs the programs and on silicon |
+| Drawing on silicon | No Mali board: the drawn pixels are checked only on the shading model, which was written from the document by the same agent as the driver and runs the programs through the MaliIsa unit's instruction model (also not checked on silicon) |
+| What the shading model does not draw | Lines, points, adjacency, polygons and quads are counted, not rasterized (the 3D device's line and point draws are checked at the descriptor level only); flat varyings are interpolated like the others; the stencil test, multisampling, blend shaders, AFBC and RAW tile buffers are counted as unmodelled; triangles behind the eye are dropped, not clipped; the fullscreen job is walked, not rasterized. The model's own assumptions (program extent: up to the first .end; instance ID from 0 with Instance offset added to instanced elements; NPOT divisor arithmetic; counter-clockwise as seen on screen with +y down for "Front face CCW"; centres on edges by the top-left rule instead of the Tie-Break Rule; UNORM8 rounding half up) are listed in the header |
+| Viewport transform in the vertex program | The document does not say in which space the tiler takes positions. Mesa's Bifrost/Valhall compiler lowers the viewport transform into the vertex shader (framebuffer x, y, depth-range z, 1/w); the unit does the same (decision above). Checked on the shading model (whole-target and offset viewports, depth range), which takes positions in that space by the same reading; unverified on silicon |
 | Varyings beyond GENERIC[15] in the 3D device | The back end reads varyings at 256 bytes and above through Attribute descriptors in resource table 61, which the unit's resource tables cannot reach (60 entries); fragment programs that read COLOR, FOG or GENERIC[16..31] are refused (`Unsupported`), and the device offers 16 varyings |
 | Vertex formats other than 32-bit float | The back end loads attributes as f32 with no conversion; kFeatureVertexFormats is not offered |
 | 3D device on AArch64 | `graphics::IGraphicsDevice` has float members the AArch64 kernel (`-mgeneral-regs-only`) cannot compile; the device file is empty there and the instance offers no `graphics_device()` (integration request R2) |
@@ -368,7 +376,7 @@ of Driver.unit; that path has run only in the host test's registry.
 | Size of the ZS/CRC extension | The main document says 32 bytes, the Descriptors companion lays out 64; the companion is followed (the model walks 64) |
 | Tile-enable map alignment and layout | Not in the document; the fragment job takes the address and row stride as given (1..255 bytes) |
 | Fragment work on silicon | The model clears and runs a colour preload: no primitives, no AFBC writeback, no MSAA resolve |
-| Compute on silicon | The compute job is tested only with the model's test program, not with compiled Valhall code (D11) |
+| Compute with compiled code | The compute job is tested only with the model's test program: the MaliIsa Valhall back end compiles no compute programs (TGSI has none), and the 3D device offers no compute (kFeatureCompute off), so no compiled compute code exists to run |
 | Fullscreen job vertices | The document gives no draw mode, vertex count or vertex contents for the fullscreen rectangle; the caller supplies them (decision above). The model checks the job but rasterizes nothing |
 | Tiler job (type 7, 11.5) | Not written: the document says no v9 path emits it (the malloc vertex job covers every draw); its layout is generated only |
 | Section 17 (Linux panfrost ioctls) | Not applicable: this OS reaches the GPU through the interfaces of the contract's section 4, not a DRM uAPI; the GET_PARAM values are all read (`RawFeatures`) |
@@ -409,12 +417,19 @@ Tests: `MaliValhallJmPackTest`, `MaliValhallJmModelTest`, `MaliValhallJmGpuContr
 `MaliValhallJmFormatsTest` (formats and counters), `MaliValhallJmImageLayoutTest`, `MaliValhallJmShaderStateTest` and
 `MaliValhallJmRenderStateTest` (tiler, framebuffer, fragment job, blend, clears on the model), `MaliValhallJmTextureTest` (textures,
 planes, YUV, buffer textures, samplers), `MaliValhallJmDrawTest` (attributes, varyings, depth/stencil, pixel kill, Draw record,
-malloc vertex jobs, fullscreen jobs and frame shaders, on the model) and `MaliValhallJmGraphicsDeviceTest` (the 3D device on the model).
+malloc vertex jobs, fullscreen jobs and frame shaders, on the model; the shading model's refusals) and `MaliValhallJmGraphicsDeviceTest` (the
+3D device on the model, drawn pixels through the shading model).
 
 On real hardware look first at the instance's status text: `running: Mali-G57, <n> cores, interrupts` (or `polled`, `some lines polled`,
 `TTRX_3485 workaround`, `clocks and power left to the firmware`) on success; otherwise the start error (`no power: <step>: <status>`,
 `reset timed out`, `not a Valhall JM GPU`, `power on failed`, `no workaround blob: valhall-1691526.wa`) names the step that failed. The probe's name is `Arm Mali-G57 r0p1` and
 so on, from GPU_ID; compare it and the core count with section 1 and with "Needs a hardware test" item 1 of the document.
+
+Review pass (after rework pass 2): `lock_region()` aligned the base only to half the region when a range smaller than 32 KiB started
+with bit 14 set (now aligned to the region, test cases added); a failed `push_back` while loading the TTRX_3485 blob freed the payload's
+buffer while it was still mapped (now unmapped first). The generated headers were regenerated from the companions and are unchanged;
+about 90 register offsets, fields, constants, timeouts and sequence steps were compared with sections 5, 7, 8, 9, 10 and 11.4 and the
+Descriptors companion. `scripts/driver-unit-check.sh ... --clean`: compile aarch64 ok (21 sources, 0 warnings), all sixteen tests passed.
 
 Review pass (after pass 6): the GPU-fault and MMU-fault records (seqlocks read by `last_fault()`) now store their fields with release
 and load them with acquire, so neither side can see a half-written record on AArch64 (relaxed accesses allowed the reorder); a GCC
@@ -422,6 +437,12 @@ false-positive `-Wmaybe-uninitialized` in `MaliValhallJmBlend.cpp` was removed. 
 aarch64 ok (20 sources, 0 warnings), all fifteen tests passed. A manual `-fsanitize=thread` build of `MaliValhallJmGpuControlTest`,
 `MaliValhallJmMmuTest`, `MaliValhallJmJobManagerTest` and `MaliValhallJmDeviceTest` (the threaded tests) passed with no reports and no
 build warnings.
+
+Result of rework pass 2 (D11's drawn pixels): `scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Arm/MaliValhallJm`: compile
+aarch64 ok (21 sources, 0 warnings); all sixteen tests passed under the check's sanitizers. The driver needed no change: the programs it
+compiles, the viewport transform, the attribute, varying, blend, depth and texture descriptors and the colour preload produced the
+reference pixels on the first run of the shading model. `FakeMaliValhallJmGpu.hpp`'s fragment job now keeps tile buffers (colour RGBA8,
+D32 depth with Z Preload Enable read in) that the shading model draws into and that are written back for dirty tiles.
 
 Result of rework pass 1 (D12 and D11): `scripts/driver-unit-check.sh ... --clean`: compile aarch64 ok (21 sources, 0 warnings); all
 sixteen tests passed under the check's sanitizers, `MaliValhallJmGraphicsDeviceTest` among them. Every `@unit` test line now also takes

@@ -130,4 +130,24 @@ class DescriptorArena {
 // Reads field `name` of a descriptor of `layout` from `memory` (modifiers undone). False when there is no such field or `memory` is too short.
 [[nodiscard]] bool read_field(const desc::Layout& layout, ConstByteView memory, const char* name, uint64_t* value);
 
+// Packs a layout of at most 8 bytes (the value of a staging register: Scissor, DCD Flags, Primitive Flags, Frame Size, ...) with `fill(writer)` and
+// returns it as one little-endian value. False when the architecture has no such layout, it is larger than 8 bytes, or a field failed.
+template <typename Fill>
+[[nodiscard]] bool pack_value(const char* name, uint32_t arch, uint64_t* out, Fill&& fill) {
+  *out = 0;
+  const desc::Layout* layout = find_layout(name, arch);
+  uint8_t bytes[8] = {};
+  if (layout == nullptr || layout_bytes(*layout) > sizeof(bytes)) [[unlikely]] return false;
+  DescriptorWriter writer(*layout, arch, ByteView(bytes));
+  fill(writer);
+  if (!writer.finish()) [[unlikely]] return false;
+  uint64_t value = 0;
+  for (uint32_t i = 0; i < sizeof(bytes); ++i) value |= uint64_t{bytes[i]} << (8 * i);
+  *out = value;
+  return true;
+}
+
+// Reads field `name` of a value packed by pack_value() (for tests and dumps). False when there is no such layout or field.
+[[nodiscard]] bool read_value_field(const char* layout_name, uint32_t arch, uint64_t value, const char* field, uint64_t* out);
+
 }  // namespace hardware::mali_csf

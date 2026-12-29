@@ -267,7 +267,11 @@ bool AmdNavi4xIh::attach(driver::IInterruptLines& lines, uint32_t line) {
   return true;
 }
 
-uint32_t AmdNavi4xIh::poll() { return controller_.process_all(table_); }
+uint32_t AmdNavi4xIh::poll() {
+  const uint32_t handled = controller_.process_all(table_);
+  if (sink_ != nullptr) sink_->ring_pass_done();
+  return handled;
+}
 
 ArrayView<uint32_t> AmdNavi4xIh::ring_memory(uint32_t index) const {
   const driver::DmaBuffer& buffer = index == 0 ? ring0_memory_ : ring1_memory_;

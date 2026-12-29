@@ -80,6 +80,12 @@ bool PvrRogueObjects::add_free_list(const SharedPointer<PvrRogueFreeList>& list)
   return free_lists_.push_back(list);
 }
 
+bool PvrRogueObjects::add_zs_buffer(const SharedPointer<PvrRogueZsBuffer>& buffer) {
+  if (!buffer || !buffer->ready()) [[unlikely]] return false;
+  kernel::ScopedMutex guard(mutex_);
+  return zs_buffers_.push_back(buffer);
+}
+
 template <class T>
 GpuStatus PvrRogueObjects::move_to_dead(List<SharedPointer<T>>& live, List<SharedPointer<T>>& dead, const T* object) {
   for (uint64_t i = 0; i < live.count(); ++i) {
@@ -106,14 +112,19 @@ GpuStatus PvrRogueObjects::destroy_free_list(const PvrRogueFreeList* list) {
   return move_to_dead(free_lists_, dead_free_lists_, list);
 }
 
+GpuStatus PvrRogueObjects::destroy_zs_buffer(const PvrRogueZsBuffer* buffer) {
+  kernel::ScopedMutex guard(mutex_);
+  return move_to_dead(zs_buffers_, dead_zs_buffers_, buffer);
+}
+
 uint32_t PvrRogueObjects::live_count() {
   kernel::ScopedMutex guard(mutex_);
-  return static_cast<uint32_t>(contexts_.count() + hwrt_.count() + free_lists_.count());
+  return static_cast<uint32_t>(contexts_.count() + hwrt_.count() + free_lists_.count() + zs_buffers_.count());
 }
 
 uint32_t PvrRogueObjects::pending_cleanups() {
   kernel::ScopedMutex guard(mutex_);
-  return static_cast<uint32_t>(dead_contexts_.count() + dead_hwrt_.count() + dead_free_lists_.count());
+  return static_cast<uint32_t>(dead_contexts_.count() + dead_hwrt_.count() + dead_free_lists_.count() + dead_zs_buffers_.count());
 }
 
 // --- Jobs.
@@ -126,7 +137,7 @@ bool PvrRogueObjects::reserve_jobs(uint32_t jobs, uint32_t references) {
 void PvrRogueObjects::track(const JobDesc& job, const SubmittedJob& submitted) {
   kernel::ScopedMutex guard(mutex_);
   // (room was reserved: these cannot fail)
-  (void)jobs_.push_back(Job{job.context, submitted.queue, submitted.sequence, job.hwrt});
+  (void)jobs_.push_back(Job{job.context, submitted.queue, submitted.sequence, job.hwrt, {job.pr_buffers[0], job.pr_buffers[1]}});
   for (const JobDependency& dependency : job.dependencies) {
     if (dependency.context && dependency.context.get() != job.context.get()) {
       (void)references_.push_back(Reference{dependency.context, submitted.queue, submitted.sequence});
@@ -152,7 +163,8 @@ uint32_t PvrRogueObjects::retire_jobs() {
 
 // --- Destruction.
 
-uint32_t PvrRogueObjects::collect(PvrRogueFwRuntime& runtime, IFwccbHandler& drain, PvrRogueFreeListRegistry& registry) {
+uint32_t PvrRogueObjects::collect(PvrRogueFwRuntime& runtime, IFwccbHandler& drain, PvrRogueFreeListRegistry& registry,
+                                  PvrRogueZsBufferRegistry& zs_registry, IMmuFlusher& flusher) {
   kernel::ScopedMutex collecting(collect_mutex_);
   // Contexts and HWRT data sets nothing holds but this list (a job in flight holds its own).
   {
@@ -193,7 +205,31 @@ uint32_t PvrRogueObjects::collect(PvrRogueFwRuntime& runtime, IFwccbHandler& dra
     remove_object(dead_free_lists_, l.get());
   }
   scratch_free_lists_.clear();
+  // Partial-render buffers no job holds any more (the registry's reference aside).
+  {
+    kernel::ScopedMutex guard(mutex_);
+    for (const SharedPointer<PvrRogueZsBuffer>& b : dead_zs_buffers_) {
+      if (unheld(b, zs_registry)) (void)scratch_zs_buffers_.push_back(b);
+    }
+  }
+  for (const SharedPointer<PvrRogueZsBuffer>& b : scratch_zs_buffers_) {
+    if (b->cleanup(runtime) != GpuStatus::Ok) continue;
+    zs_registry.remove(b.get());
+    b->release(&flusher);
+    kernel::ScopedMutex guard(mutex_);
+    remove_object(dead_zs_buffers_, b.get());
+  }
+  scratch_zs_buffers_.clear();
   return pending_cleanups();
+}
+
+bool PvrRogueObjects::unheld(const SharedPointer<PvrRogueZsBuffer>& buffer, PvrRogueZsBufferRegistry& registry) {
+  uint32_t registered = 0;
+  {
+    const SharedPointer<PvrRogueZsBuffer> found = registry.find(buffer->id());
+    registered = found.get() == buffer.get() ? 1 : 0;
+  }
+  return buffer.use_count() == 1 + registered;
 }
 
 bool PvrRogueObjects::unheld(const SharedPointer<PvrRogueFreeList>& list, PvrRogueFreeListRegistry& registry) {
@@ -205,12 +241,13 @@ bool PvrRogueObjects::unheld(const SharedPointer<PvrRogueFreeList>& list, PvrRog
   return list.use_count() == 1 + registered;
 }
 
-uint32_t PvrRogueObjects::collectable(PvrRogueFreeListRegistry& registry) {
+uint32_t PvrRogueObjects::collectable(PvrRogueFreeListRegistry& registry, PvrRogueZsBufferRegistry& zs_registry) {
   kernel::ScopedMutex guard(mutex_);
   uint32_t n = 0;
   for (const SharedPointer<PvrRogueContext>& c : dead_contexts_) n += c.use_count() == 1;
   for (const SharedPointer<PvrRogueHwrtSet>& s : dead_hwrt_) n += s.use_count() == 1;
   for (const SharedPointer<PvrRogueFreeList>& l : dead_free_lists_) n += unheld(l, registry);
+  for (const SharedPointer<PvrRogueZsBuffer>& b : dead_zs_buffers_) n += unheld(b, zs_registry);
   return n;
 }
 
@@ -256,9 +293,11 @@ void PvrRogueObjects::abandon() {
   for (const SharedPointer<PvrRogueContext>& c : dead_contexts_) c->release();
   for (const SharedPointer<PvrRogueHwrtSet>& s : dead_hwrt_) s->release();
   for (const SharedPointer<PvrRogueFreeList>& l : dead_free_lists_) l->release();
+  for (const SharedPointer<PvrRogueZsBuffer>& b : dead_zs_buffers_) b->release(nullptr);   // (their pages go with the VM context's mappings)
   dead_contexts_.clear();
   dead_hwrt_.clear();
   dead_free_lists_.clear();
+  dead_zs_buffers_.clear();
 }
 
 void PvrRogueObjects::clear() {
@@ -267,9 +306,11 @@ void PvrRogueObjects::clear() {
   for (const SharedPointer<PvrRogueContext>& c : contexts_) c->release();
   for (const SharedPointer<PvrRogueHwrtSet>& s : hwrt_) s->release();
   for (const SharedPointer<PvrRogueFreeList>& l : free_lists_) l->release();
+  for (const SharedPointer<PvrRogueZsBuffer>& b : zs_buffers_) b->release(nullptr);
   contexts_.clear();
   hwrt_.clear();
   free_lists_.clear();
+  zs_buffers_.clear();
 }
 
 }  // namespace hardware::pvr_rogue

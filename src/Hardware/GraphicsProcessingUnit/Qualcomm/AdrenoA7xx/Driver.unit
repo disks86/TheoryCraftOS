@@ -23,6 +23,12 @@ source: AdrenoA7xxDebug.cpp
 source: AdrenoA7xxStreams.cpp
 source: AdrenoA7xxDevice.cpp
 source: AdrenoA7xxRegistration.cpp
+source: AdrenoA7xxFormat.cpp
+source: AdrenoA7xxLayout.cpp
+source: AdrenoA7xxDescriptors.cpp
+source: AdrenoA7xxState.cpp
+source: AdrenoA7xxPass.cpp
+source: AdrenoA7xxGraphicsDevice.cpp
 
 test: AdrenoA7xxCatalogTest tests/AdrenoA7xxCatalogTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
 test: AdrenoA7xxUbwcTest tests/AdrenoA7xxUbwcTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
@@ -41,3 +47,6 @@ test: AdrenoA7xxDeviceTest tests/AdrenoA7xxDeviceTest.cpp tests/KernelStubs.cpp 
 test: AdrenoA7xxDeviceThreadsTest tests/AdrenoA7xxDeviceThreadsTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp -pthread
 test: AdrenoA7xxRegistrationTest tests/AdrenoA7xxRegistrationTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
 test: AdrenoA7xxStreamsTest tests/AdrenoA7xxStreamsTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxLayoutTest tests/AdrenoA7xxLayoutTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxStateTest tests/AdrenoA7xxStateTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp
+test: AdrenoA7xxGraphicsDeviceTest tests/AdrenoA7xxGraphicsDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/AMD/Gcn/TgsiParse.cpp src/Emulation/SoftFloat.cpp

@@ -26,10 +26,15 @@
 //   6. with the apertures (BAR1 and the instance BAR mapped): the MMU control, the BAR2 and BAR1 spaces, instance memory, the comptag RAM
 //      and the flush page (NvFermiMemory);
 //   7. the temperature sensor and the clocks the VBIOS set (15.2, 15.6);
-//   8. PFIFO (10.2, NvFermiFifo), then the PMC trees armed for the units the device services, the interrupt line attached (or polling).
+//   8. PFIFO (10.2, NvFermiFifo), then PGRAPH (7.6 with NVIDIA's context-switch firmware from config.firmware, the golden context of
+//      11.3: NvFermiGraph), then the PMU (15.5 with the images in config.pmu: NvFermiPmu), then the PMC trees armed for the units the
+//      device services, the interrupt line attached (or polling).
 //
-// That is the "driving" tier: channels, submissions and fences work. PGRAPH (firmware, golden context), the copy and video engines, the
-// PMU and the display are not composed yet (status file C9); a channel can carry host methods (semaphores, the software object) only.
+// That is the "driving" tier: channels, submissions and fences work, and with PGRAPH up a channel created with `graph` gets its PGRAPH
+// context (11.2) and the 2D, M2MF, 3D and compute classes. PGRAPH is not required: without NVIDIA's firmware (the built-in images are the
+// status file's G6 gap), or when its bring-up fails, the device drives PFIFO alone and `gr_step()`/`gr_status()` say why. The PMU is not
+// required either: without images (there is no PMU firmware to load on Fermi, G6), on GF117 or when its bring-up fails it stays off and
+// `pmu_status()` says why. The copy and video engines and the display are not composed yet (status file C9).
 // Without apertures the device stops after step 5 and 7 (the "probe" tier: identified and watched, not driven).
 //
 // start() fails without leaving anything behind: PFIFO and the memory are stopped, the interrupt line detached, the engine enables of
@@ -52,10 +57,13 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiClock.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiFb.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiFifo.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiGraph.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiGrTopology.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiLtc.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiMaster.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiPmcInterrupt.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiPmu.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiStatus.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiTherm.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVC0Fermi/NvFermiUnitInterrupts.hpp"
@@ -86,6 +94,10 @@ struct NvFermiDeviceConfig {
   uint32_t line = 0;
   bool line_level = true;
   bool msi = false;
+  // NVIDIA's firmware images (8.2, 8.5); null: PGRAPH is not brought up.
+  driver::IFirmwareSource* firmware = nullptr;
+  // The PMU firmware (15.5, the owner's images: G6); empty: the PMU is not brought up.
+  NvFermiPmuImages pmu;
 };
 
 // Where start() stopped.
@@ -96,12 +108,24 @@ const char* nvf_start_step_name(NvFermiStartStep step);
 
 enum class NvFermiTier : uint8_t { Off, Probe, Driving };
 
+// The engines a channel may use (section 17): PGRAPH with its golden context, each copy engine with its firmware (8.1), each video
+// engine with NVIDIA's firmware (8.5, bit 0 MSVLD, 1 MSPDEC, 2 MSPPP).
+struct NvFermiEnginesUp {
+  bool gr = false;
+  uint8_t copy = 0;    // kNvfCopyEngine0 / kNvfCopyEngine1
+  uint8_t video = 0;
+};
+
 // What the deferred work has handled since start().
 struct NvFermiInterruptStats {
   uint32_t fast_claimed = 0;       // fast-routine calls that found a pending unit
   uint32_t fast_ignored = 0;       // calls that found nothing armed pending (a shared line, a spurious one)
   uint32_t runs = 0;               // deferred-work passes
-  uint32_t pfifo = 0, pbus = 0, privring = 0, ptimer = 0, gpio = 0, ltc = 0;
+  uint32_t pfifo = 0, pbus = 0, privring = 0, ptimer = 0, gpio = 0, ltc = 0, pgraph = 0, pmu = 0;
+  NvFermiPmuEvents last_pmu;       // the PMU's events after the last PMU pass
+  uint32_t gr_channel_errors = 0;  // PGRAPH errors that queued a channel for the recovery of 10.11
+  uint32_t gr_recoveries = 0;      // 7.7 resets run as the PFIFO recovery's reinit of PGRAPH
+  NvFermiGrReport last_gr;         // the last PGRAPH pass
   uint32_t masked_units = 0;       // PMC bits taken out of 0x000640 (pending without a handler)
   uint32_t recoveries = 0;         // 10.11 passes
   uint32_t channels_killed = 0;
@@ -143,9 +167,47 @@ class NvFermiDevice final : private INvFermiEngineRecovery, private INvFermiUnit
   // The temperature in degrees C. Unsupported without the calibrated sensor (15.6), NoDevice for a GPU that fell off the bus.
   [[nodiscard]] NvFermiStatus temperature(uint32_t* celsius);
 
+  // ---- Section 17: what a user-mode driver asks for (thread-safe) ----
+
+  uint16_t pci_device() const { return pci_device_; }      // the PCI function's device ID (config.vbios.ids)
+  uint64_t vram_bytes() const { return fb_.vram.size; }    // the VRAM size (9.6)
+  uint64_t bar1_bytes() const { return bar1_bytes_; }      // the BAR1 aperture (4.1)
+  // The VRAM the device holds (NvFermiMemory::vram_in_use); 0 below the driving tier.
+  uint64_t vram_in_use();
+  // PTIMER (7.4) in ns. BadArgument when not running, NoDevice for a GPU that fell off the bus, Timeout when the high word never settles.
+  [[nodiscard]] NvFermiStatus gpu_time_ns(uint64_t* time_ns);
+  // The PGRAPH topology of 7.6 steps 1-3, read once per start (PMU power-gating needs no request on Fermi: 15.5, nvkm_pmu_pgob is a
+  // no-op before GK104). BadArgument when not running; NoDevice or DeviceError from nvf_gr_read_topology (not cached, so a later call
+  // reads again).
+  [[nodiscard]] NvFermiStatus gr_topology(NvFermiGrTopology* out);
+  // Which engines can take work now (what CHANNEL_ALLOC may bind, section 17 / 1.4). GR, the copy engines and the video engines join as
+  // C9 brings them up; until then a channel carries host methods only.
+  NvFermiEnginesUp engines_up();
+  // Why PGRAPH is (not) up: Done when it is, Firmware with `gr_missing_firmware()` naming the image not found, None without a firmware
+  // source or below the driving tier; `gr_status()` the status of the step that failed.
+  NvFermiGraphStep gr_step();
+  NvFermiStatus gr_status();
+  FixedString<64> gr_missing_firmware();
+  // The PGRAPH context size of a channel (11.2), 0 when PGRAPH is not up.
+  uint32_t gr_context_bytes();
+  // ZBC table management (11.8, section 17: FERMI_A ZBC_COLOR / ZBC_DEPTH). Unsupported when PGRAPH is not up; see NvFermiGraph.
+  [[nodiscard]] NvFermiStatus zbc_color(uint8_t format, const uint32_t (&ds)[4], const uint32_t (&l2)[4], uint8_t* index);
+  [[nodiscard]] NvFermiStatus zbc_depth(uint8_t format, uint32_t ds, uint32_t l2, uint8_t* index);
+
+  // The PMU (15.5): up in the driving tier when config.pmu held images and the bring-up worked. `pmu_status()`: Ok when up, Unsupported
+  // on GF117, NoFirmware without images or below the driving tier, otherwise the status of the failed bring-up; DeviceError after the
+  // firmware halted.
+  bool pmu_up();
+  NvFermiStatus pmu_status();
+  // The PMU's I2C_ process and MEMX scripts (NvFermiPmu). Unsupported when the PMU is not up.
+  [[nodiscard]] NvFermiStatus pmu_i2c_read8(uint8_t port, uint16_t address, uint8_t reg, uint8_t* value);
+  [[nodiscard]] NvFermiStatus pmu_i2c_write8(uint8_t port, uint16_t address, uint8_t reg, uint8_t value, bool sync);
+  [[nodiscard]] NvFermiStatus pmu_run_memx(ArrayView<const NvFermiMemxOp> ops, nv_falcon::NvFalconMemxResult* result);
+
   // ---- The driving tier (thread-safe). BadArgument when the device is not driving. ----
 
-  // A channel (10.3) on the runlist; see NvFermiFifo::create_channel.
+  // A channel (10.3) on the runlist; see NvFermiFifo::create_channel. With `config.graph` it also gets its PGRAPH context (11.2):
+  // Unsupported when PGRAPH is not up, and the statuses of NvFermiGraph::attach (the channel is destroyed again).
   [[nodiscard]] NvFermiStatus create_channel(const NvFermiChannelConfig& config, uint32_t* id);
   [[nodiscard]] NvFermiStatus destroy_channel(uint32_t id);
   // One submission and its fence; see NvFermiFifo::submit.
@@ -176,6 +238,7 @@ class NvFermiDevice final : private INvFermiEngineRecovery, private INvFermiUnit
   // driving tier. Never call it from outside such a hook.
   NvFermiFifo* fifo_under_lock() { return fifo_.get(); }
   NvFermiMemory* memory_under_lock() { return memory_.get(); }
+  NvFermiGraph* graph_under_lock() { return graph_.get(); }
 
  private:
   [[nodiscard]] NvFermiStatus fail(NvFermiStartStep step, NvFermiStatus status, const char* text);
@@ -183,6 +246,8 @@ class NvFermiDevice final : private INvFermiEngineRecovery, private INvFermiUnit
   [[nodiscard]] NvFermiStatus post(const NvFermiDeviceConfig& config);
   [[nodiscard]] NvFermiStatus start_driving(const NvFermiDeviceConfig& config);
   void stop_driving();
+  void start_graph(const NvFermiDeviceConfig& config);   // PGRAPH, not fatal (the file comment)
+  void start_pmu(const NvFermiDeviceConfig& config);     // the PMU, not fatal
   [[nodiscard]] bool claim();             // the fast routine's work
   static void on_work(void* context);
   void service();                         // the deferred work (under the lock)
@@ -190,7 +255,8 @@ class NvFermiDevice final : private INvFermiEngineRecovery, private INvFermiUnit
   bool driving() const { return tier_ == NvFermiTier::Driving; }   // under lock_ (or in the thread that runs start/stop)
   void set_tier(NvFermiTier tier);
 
-  // INvFermiEngineRecovery: no engine but PFIFO is brought up yet, so an engine pulsed by 10.11 cannot be made usable again.
+  // INvFermiEngineRecovery: PGRAPH gets the reset of 7.7 (NvFermiGraph::recover); a failed one takes PGRAPH and its classes away. The
+  // other engines are not brought up yet, so a pulsed one cannot be made usable again.
   bool reinit_engine(NvFermiEngine engine) override;
   // INvFermiUnitInterruptHandler: one PMC unit of the deferred work.
   void on_unit_interrupt(uint32_t bit) override;
@@ -209,6 +275,11 @@ class NvFermiDevice final : private INvFermiEngineRecovery, private INvFermiUnit
   NvFermiClocks clocks_;
   NvFermiThermState therm_;
   uint8_t copy_engines_ = 0;
+  uint16_t pci_device_ = 0;
+  uint64_t bar1_bytes_ = 0;
+  NvFermiGrTopology topology_;            // under lock_; valid when topology_read_
+  bool topology_read_ = false;
+  NvFermiEnginesUp engines_up_;           // under lock_
   uint32_t saved_enables_ = 0;
   NvFermiTier tier_ = NvFermiTier::Off;
   NvFermiStartStep failed_ = NvFermiStartStep::None;
@@ -216,6 +287,12 @@ class NvFermiDevice final : private INvFermiEngineRecovery, private INvFermiUnit
 
   UniquePointer<NvFermiMemory> memory_;
   UniquePointer<NvFermiFifo> fifo_;
+  UniquePointer<NvFermiGraph> graph_;
+  NvFermiGraphStep gr_step_ = NvFermiGraphStep::None;   // under lock_
+  NvFermiStatus gr_status_ = NvFermiStatus::Ok;
+  FixedString<64> gr_missing_;
+  UniquePointer<NvFermiPmu> pmu_;                       // under lock_; non-null only while the PMU is up
+  NvFermiStatus pmu_status_ = NvFermiStatus::NoFirmware;  // under lock_
 
   driver::DeferredWork work_;
   driver::IInterruptLines* lines_ = nullptr;

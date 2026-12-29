@@ -39,7 +39,13 @@
 //     (depth, stencil, 0, 0) and a render state with "shader writes depth and stencil" takes depth from x and stencil from y of the colour register;
 //   - texture LOD from the coordinates of the neighbouring pixels (the shader runs again at x + 1 and y + 1 to find them); mip levels of a linear
 //     texture other than 0 and cube or 3D textures are not modelled and fail the job;
-//   - multisampling, fp16 tile buffers, logic ops and primitive modes other than 0, 1, 4 and 0xF are not modelled and fail the job.
+//   - the tile buffer holds four samples per pixel at Direct3D's standard 4x positions (1/16 pixel: (-2, -6), (6, -2), (-6, 2), (2, 6) from the
+//     centre; the document gives no positions). A render state with the multisample field 0xD (11.5) covers a triangle's samples by their positions
+//     and tests depth and stencil per sample (depth interpolated there), the shader running once per pixel at its centre; field 0, and points, lines
+//     and rectangles, cover all four by the pixel centre. The sample mask (word 8) and alpha to coverage (the first round(alpha x 4) covered samples)
+//     limit the samples written; alpha to one sets alpha to 1 after that. A write-back unit with MRT bits 0 writes sample 0; with MRT bits it writes
+//     each sample named to address + sample x MRT pitch (9.6, 11.9). Any other multisample field value and a non-zero downsampling factor fail;
+//   - fp16 tile buffers, logic ops and primitive modes other than 0, 1, 4 and 0xF are not modelled and fail the job.
 // Errata emulated on request (16): DX920 716303 (`erratum_716303`: once a zero-area triangle went through the PLBU, points are lost until a triangle or
 // rectangle with area does) and DX920 724627 (`erratum_724627`: an element of the last attribute stream that crosses a 16-byte boundary reads as garbage).
 #pragma once
@@ -73,6 +79,7 @@ class FakeMaliUtgardRenderer final : public FakeMaliUtgardGpu::Executor {
   uint32_t gp_jobs = 0, vs_draws = 0, vertices = 0, plbu_draws = 0, primitives = 0, culled = 0, points_lost = 0, out_of_memory = 0;
   uint32_t pp_runs = 0, tiles = 0, fragments = 0, texture_samples = 0, largest_stack = 0;
   uint32_t corrupted_attributes = 0;
+  uint32_t msaa_primitives = 0, mrt_write_backs = 0;   // primitives drawn with the multisample field, write-back units with MRT bits
   std::vector<uint32_t> pp_tiles;   // tiles rendered per PP index (size 8)
   uint32_t last_pp_dte = 0;         // the page directory of the last PP job (for read_gpu)
 
@@ -568,10 +575,12 @@ class FakeMaliUtgardRenderer final : public FakeMaliUtgardGpu::Executor {
 
   // ------------------------------------------------------------------------------------------------------------------------------ PP (10.6, 10.7, 11)
   struct TileBuffer {
-    float color[256][4];
-    uint32_t depth[256];
-    uint8_t stencil[256];
+    float color[4][256][4];   // [sample][pixel][channel]
+    uint32_t depth[4][256];
+    uint8_t stencil[4][256];
   };
+  static constexpr float kSampleX[4] = {0.375f, 0.875f, 0.125f, 0.625f};
+  static constexpr float kSampleY[4] = {0.125f, 0.375f, 0.625f, 0.875f};
   struct Pp {
     uint32_t dte = 0, index = 0;
     uint32_t frame[23] = {}, wb[36] = {};
@@ -640,11 +649,12 @@ class FakeMaliUtgardRenderer final : public FakeMaliUtgardGpu::Executor {
     ++tiles;
     ++pp_tiles[pp_.index & 7];
     const uint32_t clear = pp_.frame[6];
-    for (uint32_t i = 0; i < 256; ++i) {
-      for (uint32_t c = 0; c < 4; ++c) pp_.tile.color[i][c] = static_cast<float>(clear >> (8 * c) & 0xFF) / 255.0f;
-      pp_.tile.depth[i] = field(pp_.frame, pf::kClearValueDepth);
-      pp_.tile.stencil[i] = static_cast<uint8_t>(field(pp_.frame, pf::kClearValueStencil));
-    }
+    for (uint32_t sm = 0; sm < 4; ++sm)
+      for (uint32_t i = 0; i < 256; ++i) {
+        for (uint32_t c = 0; c < 4; ++c) pp_.tile.color[sm][i][c] = static_cast<float>(clear >> (8 * c) & 0xFF) / 255.0f;
+        pp_.tile.depth[sm][i] = field(pp_.frame, pf::kClearValueDepth);
+        pp_.tile.stencil[sm][i] = static_cast<uint8_t>(field(pp_.frame, pf::kClearValueStencil));
+      }
     for (const Prim& p : found->second)
       if (!rasterize(p, tx, ty)) return false;
     return write_back(tx, ty);
@@ -652,13 +662,39 @@ class FakeMaliUtgardRenderer final : public FakeMaliUtgardGpu::Executor {
 
   // --- rasterization
   bool rasterize(const Prim& p, uint32_t tx, uint32_t ty) {
+    namespace rs = hardware::mali_utgard::desc::render_state;
+    Rsw s;
+    if (!rsw(p.rsw, &s)) return pp_.failed = true, false;
+    const uint32_t msaa = field(s.w, rs::kMsaa);
+    if (msaa != 0 && msaa != 0xD) return fail("multisample field " + hex(msaa) + " not modelled"), pp_.failed = true, false;
+    const bool per_sample = msaa == 0xD && p.kind == 2;
+    if (msaa) ++msaa_primitives;
     for (uint32_t py = ty * 16; py < ty * 16 + 16; ++py) {
       for (uint32_t px = tx * 16; px < tx * 16 + 16; ++px) {
         if (px >= pp_.width || py >= pp_.height) continue;
         if (px < p.scissor[0] || px >= p.scissor[2] || py < p.scissor[1] || py >= p.scissor[3]) continue;
         float w[3];
-        if (!cover(p, px + 0.5f, py + 0.5f, w)) continue;
-        if (!fragment(p, px, py, w)) return false;
+        uint32_t mask = 0;
+        float z[4] = {};
+        if (per_sample) {
+          for (uint32_t sm = 0; sm < 4; ++sm) {
+            float ws[3];
+            if (!cover(p, px + kSampleX[sm], py + kSampleY[sm], ws)) continue;
+            mask |= 1u << sm;
+          }
+          if (mask == 0) continue;
+          // Varyings at the centre (extrapolated when the centre is outside), depth at each sample's position.
+          if (!weights(p, px + 0.5f, py + 0.5f, w)) continue;
+          for (uint32_t sm = 0; sm < 4; ++sm) {
+            float ws[3];
+            if (!weights(p, px + kSampleX[sm], py + kSampleY[sm], ws)) ws[0] = w[0], ws[1] = w[1], ws[2] = w[2];
+            z[sm] = ws[0] * p.v[0].z + ws[1] * p.v[1].z + ws[2] * p.v[2].z;
+          }
+        } else {
+          if (!cover(p, px + 0.5f, py + 0.5f, w)) continue;
+          mask = 0xF;
+        }
+        if (!fragment(p, s, px, py, w, mask, per_sample ? z : nullptr)) return false;
       }
     }
     return true;
@@ -979,11 +1015,9 @@ class FakeMaliUtgardRenderer final : public FakeMaliUtgardGpu::Executor {
     }
     return invert ? 1.0f - f : f;
   }
-  bool fragment(const Prim& p, uint32_t px, uint32_t py, const float* w) {
+  // One pixel: the shader once; depth, stencil and colour for each sample of `mask` (sample_z: the depth at each sample, else the centre's).
+  bool fragment(const Prim& p, const Rsw& s, uint32_t px, uint32_t py, const float* w, uint32_t mask, const float* sample_z) {
     namespace rs = hardware::mali_utgard::desc::render_state;
-    Rsw s;
-    if (!rsw(p.rsw, &s)) return pp_.failed = true, false;
-    if (field(s.w, rs::kMsaa)) return fail("multisampling not modelled"), pp_.failed = true, false;
     ++fragments;
     PpFragmentInputs in;
     float z, iw;
@@ -1045,41 +1079,66 @@ class FakeMaliUtgardRenderer final : public FakeMaliUtgardGpu::Executor {
     if (result.discarded) return true;
     const uint32_t color_register = field(s.w, rs::kFragColorRegister0);
     PpVec4 color = result.regs[color_register & 0xF];
-    uint32_t depth24 = static_cast<uint32_t>(lrintf(fminf(fmaxf(z, 0.0f), 1.0f) * 16777215.0f));
+    auto to_z24 = [](float v) { return static_cast<uint32_t>(lrintf(fminf(fmaxf(v, 0.0f), 1.0f) * 16777215.0f)); };
+    uint32_t depth24 = to_z24(z);
+    bool shader_depth = false;
     bool shader_stencil = false;
     uint8_t stencil_value = 0;
     if (field(s.w, rs::kShaderWritesDepthStencil)) {
-      depth24 = static_cast<uint32_t>(lrintf(fminf(fmaxf(color[0], 0.0f), 1.0f) * 16777215.0f));
+      depth24 = to_z24(color[0]);
       stencil_value = static_cast<uint8_t>(lrintf(color[1]));
-      shader_stencil = true;
+      shader_stencil = shader_depth = true;
     } else if (field(s.w, rs::kShaderWritesDepth)) {
-      const float d = result.regs[field(s.w, rs::kFragDepthRegister) & 0xF][0];
-      depth24 = static_cast<uint32_t>(lrintf(fminf(fmaxf(d, 0.0f), 1.0f) * 16777215.0f));
+      depth24 = to_z24(result.regs[field(s.w, rs::kFragDepthRegister) & 0xF][0]);
+      shader_depth = true;
     }
     // Alpha test.
     const float alpha_reference = field(s.w, rs::kAlphaReferenceValue) / 255.0f;
     if (!compare(field(s.w, rs::kAlphaTestFunc), color[3], alpha_reference)) return true;
+    // The samples written: the covered ones within the sample mask, then alpha to coverage keeps the first round(alpha x 4) of them.
+    mask &= field(s.w, rs::kSampleMask);
+    if (field(s.w, rs::kAlphaToCoverage)) {
+      const uint32_t keep = static_cast<uint32_t>(lrintf(fminf(fmaxf(color[3], 0.0f), 1.0f) * 4.0f));
+      uint32_t kept = 0, taken = 0;
+      for (uint32_t sm = 0; sm < 4; ++sm)
+        if ((mask >> sm & 1u) && taken < keep) kept |= 1u << sm, ++taken;
+      mask = kept;
+    }
+    if (field(s.w, rs::kAlphaToOne)) color[3] = 1.0f;
+    for (uint32_t sm = 0; sm < 4; ++sm) {
+      if (!(mask >> sm & 1u)) continue;
+      const uint32_t d = shader_depth || !sample_z ? depth24 : to_z24(sample_z[sm]);
+      if (!sample_ops(s, p, px, py, sm, color, d, shader_stencil, stencil_value)) return false;
+    }
+    return true;
+  }
+  bool sample_ops(const Rsw& s, const Prim& p, uint32_t px, uint32_t py, uint32_t sm, const PpVec4& color, uint32_t depth24, bool shader_stencil,
+                  uint8_t stencil_value) {
+    namespace rs = hardware::mali_utgard::desc::render_state;
     const uint32_t i = (py % 16) * 16 + (px % 16);
+    uint8_t* stencil_at = &pp_.tile.stencil[sm][i];
+    uint32_t* depth_at = &pp_.tile.depth[sm][i];
+    float* color_at = pp_.tile.color[sm][i];
     // Stencil and depth.
     const uint32_t face = p.front ? s.w[5] : s.w[6];
     const uint32_t write_mask = p.front ? field(s.w, rs::kStencilWriteMaskFront) : field(s.w, rs::kStencilWriteMaskBack);
     const uint8_t reference = static_cast<uint8_t>(face >> 16), mask = static_cast<uint8_t>(face >> 24);
-    const uint8_t old = pp_.tile.stencil[i];
+    const uint8_t old = *stencil_at;
     const bool stencil_pass = compare(face & 7, static_cast<float>(reference & mask), static_cast<float>(old & mask));
-    const bool depth_pass = compare(field(s.w, rs::kDepthCompareFunc), static_cast<float>(depth24), static_cast<float>(pp_.tile.depth[i]));
+    const bool depth_pass = compare(field(s.w, rs::kDepthCompareFunc), static_cast<float>(depth24), static_cast<float>(*depth_at));
     const uint32_t op = !stencil_pass ? (face >> 3 & 7) : !depth_pass ? (face >> 6 & 7) : (face >> 9 & 7);
     const uint8_t replaced = shader_stencil ? stencil_value : reference;
     const uint8_t updated = stencil_op(op, old, replaced);
-    pp_.tile.stencil[i] = static_cast<uint8_t>((old & ~write_mask) | (updated & write_mask));
+    *stencil_at = static_cast<uint8_t>((old & ~write_mask) | (updated & write_mask));
     if (!stencil_pass || !depth_pass) return true;
-    if (field(s.w, rs::kDepthTest)) pp_.tile.depth[i] = depth24;
+    if (field(s.w, rs::kDepthTest)) *depth_at = depth24;
     // Blending and the colour mask (word 2).
     const uint32_t func_rgb = field(s.w, rs::kBlendFuncRgb), func_a = field(s.w, rs::kBlendFuncA);
     if (func_rgb == 3 || func_a == 3) return fail("logic ops not modelled"), pp_.failed = true, false;
     const float constant[4] = {field(s.w, rs::kBlendColorR) / 255.0f, field(s.w, rs::kBlendColorG) / 255.0f, field(s.w, rs::kBlendColorB) / 255.0f,
                                field(s.w, rs::kBlendColorA) / 255.0f};
     float src[4], dst[4];
-    for (uint32_t c = 0; c < 4; ++c) src[c] = fminf(fmaxf(color[c], 0.0f), 1.0f), dst[c] = pp_.tile.color[i][c];
+    for (uint32_t c = 0; c < 4; ++c) src[c] = fminf(fmaxf(color[c], 0.0f), 1.0f), dst[c] = color_at[c];
     const uint32_t mask_bits = field(s.w, rs::kColorMask);
     for (uint32_t c = 0; c < 4; ++c) {
       const bool alpha = c == 3;
@@ -1097,7 +1156,7 @@ class FakeMaliUtgardRenderer final : public FakeMaliUtgardGpu::Executor {
         default: return fail("blend function " + std::to_string(func)), pp_.failed = true, false;
       }
       v = fminf(fmaxf(v, 0.0f), 1.0f);
-      if (mask_bits >> c & 1u) pp_.tile.color[i][c] = roundf(v * 255.0f) / 255.0f;
+      if (mask_bits >> c & 1u) color_at[c] = roundf(v * 255.0f) / 255.0f;
     }
     return true;
   }
@@ -1123,25 +1182,32 @@ class FakeMaliUtgardRenderer final : public FakeMaliUtgardGpu::Executor {
       const bool depth = wb[0] == 1;
       const uint32_t format = wb[2], layout = wb[4], pitch = wb[5];
       const bool swap = (wb[6] >> 2 & 1u) != 0;
-      if (wb[3] != 0 || wb[7] != 0) return fail("downsampling and MRT write-back not modelled"), pp_.failed = true, false;
+      if (wb[3] != 0) return fail("downsampling not modelled"), pp_.failed = true, false;
+      const uint32_t mrt = wb[7] & 0xF, mrt_pitch = wb[8];
+      if (wb[7] > 0xF) return fail("MRT bits beyond four samples"), pp_.failed = true, false;
+      if (mrt) ++mrt_write_backs;
       if (depth ? format != 0x0F : format != 0x03) return fail("write-back format " + hex(format) + " not modelled"), pp_.failed = true, false;
       if (layout != 0 && layout != 2) return fail("write-back layout " + hex(layout)), pp_.failed = true, false;
-      for (uint32_t y = 0; y < 16; ++y)
-        for (uint32_t x = 0; x < 16; ++x) {
-          const uint32_t fx = tx * 16 + x, fy = ty * 16 + y;
-          if (fx >= pp_.width || fy >= pp_.height) continue;
-          const uint32_t i = y * 16 + x;
-          uint32_t word;
-          if (depth) {
-            word = (pp_.tile.depth[i] & 0xFFFFFF) | uint32_t{pp_.tile.stencil[i]} << 24;
-          } else {
-            uint32_t c[4];
-            for (uint32_t k = 0; k < 4; ++k) c[k] = static_cast<uint32_t>(lrintf(pp_.tile.color[i][k] * 255.0f));
-            word = swap ? (c[0] | c[1] << 8 | c[2] << 16 | c[3] << 24) : (c[2] | c[1] << 8 | c[0] << 16 | c[3] << 24);
+      for (uint32_t sm = 0; sm < 4; ++sm) {
+        if (mrt ? !(mrt >> sm & 1u) : sm != 0) continue;
+        const uint32_t base = wb[1] + (mrt ? sm * mrt_pitch : 0);
+        for (uint32_t y = 0; y < 16; ++y)
+          for (uint32_t x = 0; x < 16; ++x) {
+            const uint32_t fx = tx * 16 + x, fy = ty * 16 + y;
+            if (fx >= pp_.width || fy >= pp_.height) continue;
+            const uint32_t i = y * 16 + x;
+            uint32_t word;
+            if (depth) {
+              word = (pp_.tile.depth[sm][i] & 0xFFFFFF) | uint32_t{pp_.tile.stencil[sm][i]} << 24;
+            } else {
+              uint32_t c[4];
+              for (uint32_t k = 0; k < 4; ++k) c[k] = static_cast<uint32_t>(lrintf(pp_.tile.color[sm][i][k] * 255.0f));
+              word = swap ? (c[0] | c[1] << 8 | c[2] << 16 | c[3] << 24) : (c[2] | c[1] << 8 | c[0] << 16 | c[3] << 24);
+            }
+            const uint32_t offset = layout == 0 ? fy * pitch * 8 + fx * 4 : (ty * pitch + tx) * 256 * 4 + interleave(x, y) * 4;
+            if (!write32(pp_.dte, base + offset, word)) return pp_.failed = true, false;
           }
-          const uint32_t offset = layout == 0 ? fy * pitch * 8 + fx * 4 : (ty * pitch + tx) * 256 * 4 + interleave(x, y) * 4;
-          if (!write32(pp_.dte, wb[1] + offset, word)) return pp_.failed = true, false;
-        }
+      }
     }
     return true;
   }

@@ -6,6 +6,7 @@ arch: all
 needs: src/Hardware/GraphicsProcessingUnit/NVIDIA/Falcon
 needs: src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo
 needs: src/Hardware/GraphicsProcessingUnit/NVIDIA/VideoBios
+needs: src/Hardware/GraphicsProcessingUnit/NVIDIA/DisplayEvo
 
 source: NvKeplerChip.cpp
 source: NvKeplerBoot.cpp
@@ -24,6 +25,7 @@ source: NvKeplerInstmem.cpp
 source: NvKeplerVm.cpp
 source: NvKeplerChannel.cpp
 source: NvKeplerCeMethods.cpp
+source: NvKeplerComputeMethods.cpp
 source: NvKeplerGrEngine.cpp
 source: NvKeplerVbios.cpp
 source: NvKeplerClock.cpp
@@ -31,10 +33,15 @@ source: NvKeplerVolt.cpp
 source: NvKeplerDevice.cpp
 source: NvKeplerUapi.cpp
 source: NvKeplerRecovery.cpp
+source: NvKeplerSuspend.cpp
 source: NvKeplerGpio.cpp
 source: NvKeplerPci.cpp
 source: NvKeplerInstance.cpp
 source: NvKeplerRegistration.cpp
+source: NvKeplerPmu.cpp
+source: NvKeplerVideo.cpp
+source: NvKeplerDisplayBios.cpp
+source: NvKeplerDisplay.cpp
 
 test: NvKeplerTablesTest tests/NvKeplerTablesTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerChip.cpp
 test: NvKeplerChipTest tests/NvKeplerChipTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerChip.cpp
@@ -51,16 +58,23 @@ test: NvKeplerFifoTest tests/NvKeplerFifoTest.cpp tests/KernelStubs.cpp src/Hard
 test: NvKeplerCopyTest tests/NvKeplerCopyTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerCopy.cpp
 test: NvKeplerThermTest tests/NvKeplerThermTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerBoot.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerTherm.cpp
 test: NvKeplerFbTest tests/NvKeplerFbTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerBoot.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerEngines.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerFifo.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerFb.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerPower.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerGrInit.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerGrTopology.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerLtc.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/Falcon/NvFalconChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/Falcon/NvFalconPower.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/Falcon/NvFalcon.cpp src/Kernel/Sync.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoTopology.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoFifoInit.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoRunlist.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoObjects.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoMmu.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoFault.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoVram.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoFbSetup.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoBar.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoPageFormat.cpp
-test: NvKeplerInstmemTest tests/NvKeplerInstmemTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
-test: NvKeplerVmTest tests/NvKeplerVmTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
-test: NvKeplerChannelTest tests/NvKeplerChannelTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
-test: NvKeplerCeTest tests/NvKeplerCeTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
-test: NvKeplerGrEngineTest tests/NvKeplerGrEngineTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
-test: NvKeplerDeviceTest tests/NvKeplerDeviceTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
-test: NvKeplerRegistrationTest tests/NvKeplerRegistrationTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
-test: NvKeplerInstanceThreadTest tests/NvKeplerInstanceThreadTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
-test: NvKeplerRecoveryTest tests/NvKeplerRecoveryTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
-test: NvKeplerGpioTest tests/NvKeplerGpioTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
-test: NvKeplerVbiosTest tests/NvKeplerVbiosTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
-test: NvKeplerClockTest tests/NvKeplerClockTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
-test: NvKeplerVoltTest tests/NvKeplerVoltTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp
+test: NvKeplerInstmemTest tests/NvKeplerInstmemTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerVmTest tests/NvKeplerVmTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerChannelTest tests/NvKeplerChannelTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerCeTest tests/NvKeplerCeTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerGrEngineTest tests/NvKeplerGrEngineTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerDeviceTest tests/NvKeplerDeviceTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerRegistrationTest tests/NvKeplerRegistrationTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerInstanceThreadTest tests/NvKeplerInstanceThreadTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerRecoveryTest tests/NvKeplerRecoveryTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerGpioTest tests/NvKeplerGpioTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerVbiosTest tests/NvKeplerVbiosTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerClockTest tests/NvKeplerClockTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerVoltTest tests/NvKeplerVoltTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerComputeTest tests/NvKeplerComputeTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerPmuTest tests/NvKeplerPmuTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerVideoTest tests/NvKeplerVideoTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerDeviceAuxTest tests/NvKeplerDeviceAuxTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerDisplayBiosTest tests/NvKeplerDisplayBiosTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp
+test: NvKeplerHdmiTest tests/NvKeplerHdmiTest.cpp tests/KernelStubs.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/DisplayEvo/NvEvoChip.cpp src/Hardware/GraphicsProcessingUnit/NVIDIA/DisplayEvo/NvEvoHdmi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp
+test: NvKeplerDisplayTest tests/NvKeplerDisplayTest.cpp tests/KernelStubs.cpp @unit @needs @driver src/Kernel/Sync.cpp src/Hardware/Bus/Pci/PciMsi.cpp src/Hardware/GraphicsProcessingUnit/AMD/HdmiInfoframe.cpp src/Hardware/GraphicsProcessingUnit/AMD/I2cEdid.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/Monitor/Edid.cpp

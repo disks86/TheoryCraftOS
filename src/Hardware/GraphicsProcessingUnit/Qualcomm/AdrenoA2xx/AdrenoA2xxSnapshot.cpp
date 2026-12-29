@@ -38,6 +38,7 @@ const char* snapshot_section_name(SnapshotSection section) {
   static constexpr const char* kNames[kSnapshotSections] = {
       "registers", "CP_STATE_DEBUG", "ME status", "SX debug", "PA_SU debug", "CP debug", "MH debug",
       "RB debug", "RB debug bank 2", "PC debug", "GRAS debug", "MIU debug", "instruction store",
+      "SQ debug", "SQ debug bank 2",
   };
   const uint32_t index = static_cast<uint32_t>(section);
   return index < kSnapshotSections ? kNames[index] : "?";
@@ -159,7 +160,27 @@ bool AdrenoA2xxSnapshot::capture(driver::IRegisterSpace& registers, const ChipIn
     indexed(SnapshotSection::GrasDebug, reg::kGrasDebugCntl, reg::kGrasDebugData, 0, kGrasDebugCount);
     debug_bus(SnapshotSection::MiuDebug, kMiuDebugSelector, kMiuDebugCount, true);
   }
-  // 5. The instruction store, only on a hung GPU (reading it while the GPU runs can hang it).
+  // 5. The SQ debug registers, then on A22x their second copy.
+  auto plain = [&](uint32_t dword) {
+    if (!readable(registers, dword)) [[unlikely]] {
+      complete_ = false;
+      return;
+    }
+    add(dword, r(dword));
+  };
+  begin(SnapshotSection::SqDebug);
+  plain(kSqDebugMisc);
+  for (uint32_t dword = kSqDebugFirst; dword <= kSqDebugLast; ++dword) plain(dword);
+  plain(kSqDebugMisc0);
+  plain(kSqDebugMisc1);
+  end();
+  if (chip.a22x()) {
+    begin(SnapshotSection::SqDebugBank2);
+    plain(kSqDebugMisc + kSqDebugBank2Offset);
+    for (uint32_t dword = kSqDebugFirst; dword <= kSqDebugLast; ++dword) plain(dword + kSqDebugBank2Offset);
+    end();
+  }
+  // 6. The instruction store, only on a hung GPU (reading it while the GPU runs can hang it).
   if (hung) {
     const uint32_t dwords = chip.istore_instructions * 3;
     begin(SnapshotSection::InstructionStore);

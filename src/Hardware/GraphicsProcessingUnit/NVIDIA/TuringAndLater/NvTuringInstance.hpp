@@ -27,20 +27,26 @@
 //   5. on the booter chips (Turing to Ada), WPR2 left set by a previous driver (GspRm.md 7.2 step 1): the whole-GPU reset of 15 (a PCI
 //      Express function level reset), the GFW wait again, and a refusal if WPR2 is still set;
 //   6. VRAM size (5.5), the display fuse (5.6), the engines of the device information table (4.4);
-//   7. the interrupt path (NvTuringIrq): the message line with MSI where the platform has one, polling otherwise, the tree armed.
+//   7. the interrupt path (NvTuringIrq): the message line with MSI where the platform has one, polling otherwise, the tree armed;
+//   8. 7.4: GSP-RM through NvTuringGsp when the services carry a firmware source (the FWSEC inputs from the VBIOS on booter chips, the
+//      boot, the GSP vector on the interrupt path). Without a firmware source, or when the boot fails, the instance stays a probe and its
+//      status says why ("identified", "identified; GSP-RM: no firmware: ..."). A boot that left the GPU in a state it could not be
+//      brought down from is followed by a function level reset before the device's memory is given back (GspRm R3).
 //
-// What the instance offers upward is the probe of DriverArchitecture.md 4.1 (identification and VRAM size): the GSP-RM boot, channels,
-// display, the 3D device and video are not brought up by this instance (status file items B7, E, H2, I, M3), so it offers no display(),
-// graphics_device() or video_codec(). The temperature belongs to GSP-RM (15) and is reported as unknown.
+// What the instance offers upward is the probe of DriverArchitecture.md 4.1 (identification and VRAM size): channels, display, the 3D
+// device and video are not brought up by this instance yet (status file items E, H2, I, M3), so it offers no display(), graphics_device()
+// or video_codec(). The temperature belongs to GSP-RM (15) and is reported as unknown.
 //
-// suspend() lets go of the device (interrupts, message, decoding) and resume() runs start() again, refusing a GPU that now identifies as
-// another chip. stop() undoes everything start() did.
+// suspend() suspends GSP-RM (15.2) and lets go of the device (interrupts, message, decoding); resume() runs start() again, refusing a GPU
+// that now identifies as another chip, and resumes GSP-RM (15.3) where it was suspended, or boots it cold when the resume fails. stop()
+// unloads GSP-RM (15.1) and undoes everything start() did.
 #pragma once
 #include <stdint.h>
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringBringUp.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringChip.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringGsp.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringIrq.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/TuringAndLater/NvTuringPci.hpp"
 #include "Utility/Optional.hpp"
@@ -77,6 +83,9 @@ class NvTuringInstance final : public driver::IDriverInstance, public IGpuProbe 
   uint8_t dma_bits() const { return dma_bits_; }
   uint32_t function_resets() const { return function_resets_; }
   NvTuringIrq* interrupts() { return irq_.has_value() ? &irq_.value() : nullptr; }
+  // GSP-RM (7.4): null when it was not booted (no firmware source) or the boot failed and left nothing to keep.
+  NvTuringGsp* gsp() { return gsp_ ? gsp_.get() : nullptr; }
+  bool gsp_running() const { return gsp_ && gsp_->running(); }
   // For wait loops of later parts: the interrupt path's poll (walks the tree when no line is attached, runs the deferred work).
   void poll();
 
@@ -84,7 +93,13 @@ class NvTuringInstance final : public driver::IDriverInstance, public IGpuProbe 
   [[nodiscard]] bool bring_up();
   [[nodiscard]] bool refuse(const char* text);
   [[nodiscard]] bool reset_and_wait();
-  void tear_down();
+  // Step 8. False only when the instance had to refuse (a reset that failed); a failed boot leaves the probe running.
+  [[nodiscard]] bool start_gsp();
+  // Gives the GSP device and its memory back, after a function level reset when it was left Failed. True when it reset the function.
+  bool reset_and_discard_gsp();
+  void set_gsp_status(const char* reason);
+  // `keep_suspended_gsp`: suspend() keeps a suspended GSP-RM for resume(); every other caller unloads or discards it.
+  void tear_down(bool keep_suspended_gsp = false);
   void compose_name();
 
   driver::DriverBindContext context_;
@@ -107,8 +122,10 @@ class NvTuringInstance final : public driver::IDriverInstance, public IGpuProbe 
   // The message line of the first start, kept across stop/suspend and the next start: the platform cannot take a line back, so a
   // new one per resume would use up the vectors.
   Optional<driver::IInterruptLines::MessageLine> message_line_;
+  UniquePointer<NvTuringGsp> gsp_;
   bool running_ = false;
   char name_buffer_[48] = {};
+  char status_buffer_[128] = {};
   const char* name_ = "NVIDIA Turing or later";
   const char* status_ = "not started";
 };

@@ -108,14 +108,15 @@ class AdrenoA6xxGpu::Recovery final : public IAdrenoA6xxRecoveryHost {
     g.ring_memory_.memptrs().clean();
     // Step 2: GMU-wrapper and RGMU parts halt the bus (a timeout is reported and the power cycle goes on, 15.5), then pulse the software reset,
     // which the A610 skips (16). GMU parts halt the bus inside the GMU's own power-down (force_off).
-    if (power == adreno_gmu::PowerControl::Wrapper) {
+    if (power == adreno_gmu::PowerControl::Wrapper || power == adreno_gmu::PowerControl::Rgmu) {
       (void)adreno_gmu::halt_bus(map, *g.config_.chip.gmu, power, *g.config_.time, true);
       if (!skips_software_reset(*g.config_.chip.entry)) {
         (void)adreno_gmu::software_reset(map, *g.config_.chip.gmu, *g.config_.time, true);
         (void)adreno_gmu::software_reset(map, *g.config_.chip.gmu, *g.config_.time, false);
       }
     }
-    // Step 3.
+    // Step 3. The counters go with the power: the sample sequence starts again after the reprogramming.
+    g.perfcntrs_.power_lost_locked();
     g.config_.power_ops->force_off();
     // Steps 4-5.
     return g.power_up_and_init_locked() == GpuStatus::Ok;
@@ -144,7 +145,8 @@ AdrenoA6xxGpu::AdrenoA6xxGpu(const AdrenoA6xxGpuConfig& config)
             List<adreno_cs::SubmitCmd>(*config.allocator), List<adreno_cs::SubmitCmd>(*config.allocator),
             List<adreno_cs::SubmitCmd>(*config.allocator), List<adreno_cs::SubmitCmd>(*config.allocator),
             List<adreno_cs::SubmitCmd>(*config.allocator), List<adreno_cs::SubmitCmd>(*config.allocator)},
-      snapshot_(*config.allocator) {
+      snapshot_(*config.allocator),
+      perfcntrs_(*config.allocator, *this) {
   static_assert(kSlots == 8, "one command list per in-flight slot");
 }
 
@@ -158,6 +160,7 @@ GpuStatus AdrenoA6xxGpu::power_up_and_init_locked() {
   in.chip = config_.chip;
   in.power = config_.power;
   in.oob = config_.oob;
+  in.boot_slumber_held = config_.power_ops->boot_slumber_held();
   in.ubwc = config_.ubwc;
   in.ring = &ring_memory_.ring();
   in.memptrs = &ring_memory_.memptrs();
@@ -178,9 +181,12 @@ GpuStatus AdrenoA6xxGpu::power_up_and_init_locked() {
     config_.power_ops->power_down();
     return GpuStatus::HwInit;
   }
+  config_.power_ops->gpu_initialized();
   hang_check_.reset();
   next_hang_check_us_ = config_.time->now_us() + hang_check_.period_ms() * 1000ull;
   __atomic_store_n(&powered_, true, __ATOMIC_RELEASE);
+  // The selects were lost with the power: a performance-counter stream programs them again (17.6).
+  emit_perf_selects_locked();
   return GpuStatus::Ok;
 }
 
@@ -225,6 +231,7 @@ void AdrenoA6xxGpu::stop() {
     (void)adreno_cs::wait_idle(cp.rptr(), ring_memory_.ring().committed(), cp.idle, *config_.time);
     retire_locked();
     __atomic_store_n(&powered_, false, __ATOMIC_RELEASE);
+    perfcntrs_.power_lost_locked();
     config_.power_ops->power_down();
   }
   fail_inflight_locked();
@@ -246,6 +253,7 @@ GpuStatus AdrenoA6xxGpu::suspend() {
   if (schedule_.inflight(kRing) != 0) [[unlikely]] return GpuStatus::Busy;
   __atomic_store_n(&running_, false, __ATOMIC_RELEASE);
   __atomic_store_n(&powered_, false, __ATOMIC_RELEASE);
+  perfcntrs_.power_lost_locked();
   config_.power_ops->power_down();
   // 15.1, 15.2 suspend step 5. With one ring there are no preemption records to reset (10.7: suspend zeroes them only when they exist).
   ring_memory_.zero_shadow();
@@ -278,7 +286,9 @@ bool AdrenoA6xxGpu::build_stream_locked(uint32_t slot, ArrayView<const adreno_cs
   table.context_seqno = job.context_id;
   table.submit_seqno = job.seqno;
   table.memptrs = &ring_memory_.memptrs();
-  table.sysprof = job.sysprof;
+  // 10.4 steps 1, 2 and 6 are left out under SYSPROF and while a performance-counter stream is open (one process must not reset the counters
+  // that the stream samples across all of them).
+  table.sysprof = job.sysprof || perfcntrs_.keep_counters();
   table.form = adreno_cs::TableUpdateForm::Linux4;
   table.perfctr_sram_init_cmd = reg::gpu::kRbbmPerfctrSramInitCmd;
   table.perfctr_sram_init_status = reg::gpu::kRbbmPerfctrSramInitStatus;
@@ -407,6 +417,8 @@ bool AdrenoA6xxGpu::interrupt_routine(void* context) {
   return true;
 }
 
+void AdrenoA6xxGpu::power_fault_routine(void* context) { static_cast<AdrenoA6xxGpu*>(context)->work_.signal(); }
+
 void AdrenoA6xxGpu::work_routine(void* context) { static_cast<AdrenoA6xxGpu*>(context)->service(); }
 
 void AdrenoA6xxGpu::poll() {
@@ -415,7 +427,14 @@ void AdrenoA6xxGpu::poll() {
   // The software hang check runs here too, so that it happens without a timer (status file).
   if (!running()) return;
   kernel::ScopedMutex guard(mutex_);
-  if (!running() || (config_.time->now_us() < next_hang_check_us_ && !recovery_requested_)) return;
+  if (!running()) return;
+  // A fault of the power side (the RGMU's firmware error) found by polling: without its interrupt lines nothing else would see it.
+  if (__atomic_load_n(&powered_, __ATOMIC_ACQUIRE) && config_.power_ops->poll_fault()) [[unlikely]] {
+    ++power_faults_;
+    recover_locked();
+    return;
+  }
+  if (config_.time->now_us() < next_hang_check_us_ && !recovery_requested_) return;
   if (recovery_requested_) {
     recover_locked();
     return;
@@ -426,7 +445,14 @@ void AdrenoA6xxGpu::poll() {
 void AdrenoA6xxGpu::service() {
   kernel::ScopedMutex guard(mutex_);
   const uint32_t status = __atomic_exchange_n(&pending_, 0u, __ATOMIC_ACQ_REL);
-  if (status == 0 || !__atomic_load_n(&powered_, __ATOMIC_ACQUIRE)) return;
+  if (!__atomic_load_n(&powered_, __ATOMIC_ACQUIRE)) return;
+  // 15.2: an RGMU firmware error is handled as a GMU fault, by the recovery of 15.6 (which also clears whatever the GPU status held).
+  if (running() && config_.power_ops->poll_fault()) [[unlikely]] {
+    ++power_faults_;
+    recover_locked();
+    return;
+  }
+  if (status == 0) return;
   const bool more = __atomic_load_n(&pending_, __ATOMIC_ACQUIRE) != 0;
   last_interrupt_ = process_interrupt(*config_.map, gmu_part(), status, !more);
   if (last_interrupt_.reported != 0 || last_interrupt_.cp_error) ++error_interrupts_;
@@ -493,6 +519,39 @@ void AdrenoA6xxGpu::recover_locked() {
     fail_inflight_locked();
     lost_ = true;
   }
+}
+
+// --------------------------------------------------------------------------------------------------------------------------- counters
+
+void AdrenoA6xxGpu::emit_perf_selects_locked() {
+  List<uint32_t> stream(*config_.allocator);
+  if (!perfcntrs_.emit_selects_locked(stream, ring_memory_.perfcntr_fence_address())) return;
+  // Kernel packets between submits: no fence of their own. Parts that track the read pointer with CP_WHERE_AM_I get one after them, as a submit.
+  const bool where_am_i = policy_.source == adreno_cs::RptrSource::WhereAmI;
+  CpAccess cp(config_, ring_memory_.memptrs(), policy_, gmu_part());
+  adreno_cs::Ring& ring = ring_memory_.ring();
+  const uint64_t dwords = stream.count() + (where_am_i ? kWhereAmIDwords : 0);
+  // A failure leaves the select fence unmatched: the stream takes no samples until the next power-up programs it again (status file).
+  if (dwords >= ring.size_dwords()) [[unlikely]] return;
+  if (ring.reserve(static_cast<uint32_t>(dwords), cp.rptr(), *config_.time) != adreno_cs::RingStatus::Ok) [[unlikely]] return;
+  const adreno_cs::BringUpError written = adreno_cs::submit_to_ring(ring, ring_memory_.memptrs(), Generation::A6xx, policy_, *config_.allocator,
+                                                                    stream.view(), cp.doorbell, cp.rptr(), *config_.time, where_am_i);
+  // 6.2: a lost fenced WPTR write is a GMU fault (the recovery's power-up writes the selects again).
+  if (written == adreno_cs::BringUpError::Doorbell) [[unlikely]] recovery_requested_ = true;
+}
+
+void AdrenoA6xxGpu::perf_reprogram() {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running() || !__atomic_load_n(&powered_, __ATOMIC_ACQUIRE)) return;
+  emit_perf_selects_locked();
+}
+
+void AdrenoA6xxGpu::perf_sample() {
+  kernel::ScopedMutex guard(mutex_);
+  if (!__atomic_load_n(&powered_, __ATOMIC_ACQUIRE)) return;
+  // 17.6: the timestamp is the always-on counter MSM_PARAM_TIMESTAMP reads (10.6).
+  const uint64_t timestamp = adreno_gmu::read_timestamp(*config_.map, host_power(config_.chip, config_.power));
+  perfcntrs_.sample_locked(config_.map->gpu(), timestamp, ring_memory_.perfcntr_fence());
 }
 
 bool AdrenoA6xxGpu::read_always_on(uint64_t* value) {

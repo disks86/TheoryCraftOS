@@ -30,6 +30,7 @@
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen4Gen5/IntelGen4Core.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen4Gen5/IntelGen4Mpeg2Decoder.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen4Gen5/IntelGen4PciConfig.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -78,6 +79,8 @@ class IntelGen4Instance final : public driver::IDriverInstance, private IIntelGe
   [[nodiscard]] bool resume() override;
   // No display of its own yet (H1), so the pool shows the GPU through this probe.
   IGpuProbe* probe() override { return &probe_; }
+  // MPEG-2 decoding on the media pipeline (965GM, G4X, Ironlake; I1c) while the core runs; null on the 965G and when stopped.
+  IVideoCodecDevice* video_codec() override { return video_.get(); }
 
   // The running core (null before start() and after stop()), for the layers the unit adds on top and for tests.
   IntelGen4Core* core() { return core_.get(); }
@@ -101,6 +104,7 @@ class IntelGen4Instance final : public driver::IDriverInstance, private IIntelGe
   bool command_changed_ = false;
   bool dma_claimed_ = false;
   UniquePointer<IntelGen4Core> core_;
+  UniquePointer<IntelGen4VideoCodecDevice> video_;   // destroyed before the core (its sessions then find no engine)
   IntelGen4Probe probe_{*this};
 };
 

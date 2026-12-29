@@ -25,7 +25,8 @@
 //   - SMC_SRAM_DATA reads or writes the four bytes at the address, the first byte of SMC memory in bits 31:24.
 //   - SMC_IO: the SMC runs when SMC_RST_N (bit 0) and SMC_CLK_EN (bit 11) are both set. A RAM or vector write while it runs is a
 //     violation (the load procedure stops it first), except a RAM write after a Halt message (0x10) and before Resume (0x11): the
-//     state change of R600R700.Dpm.md 7.10 copies the driver state while the firmware is halted.
+//     state change of R600R700.Dpm.md 7.10 copies the driver state while the firmware is halted. Halt sets SMC_STOP_MODE (bit 2) and
+//     Resume clears it (the "inactive" the state change waits for; `halt_sets_stop_mode` false models firmware that never stops).
 //   - SMC_MSG: a write of HOST_SMC_MSG while the SMC runs clears HOST_SMC_RESP and answers after `answer_after_reads` reads of the
 //     register with `answer` (0x01 OK by default, 0xFF failed, 0 = never answers). A message while it does not run is never answered.
 #pragma once
@@ -74,8 +75,15 @@ class FakeAmdR600Smc {
         .on_write([this](uint64_t v) {
           std::lock_guard<std::mutex> guard(mutex_);
           messages_.push_back(static_cast<uint8_t>(v & 0xFF));
-          if ((v & 0xFF) == 0x10 && running_locked()) halted_ = true;
-          if ((v & 0xFF) == 0x11) halted_ = false;
+          if ((v & 0xFF) == 0x10 && running_locked()) {
+            halted_ = true;
+            // The firmware stops: SMC_STOP_MODE (bit 2) reads set until Resume.
+            if (halt_sets_stop_mode) bar_.poke(kIo, bar_.peek(kIo) | (1u << 2));
+          }
+          if ((v & 0xFF) == 0x11) {
+            halted_ = false;
+            bar_.poke(kIo, bar_.peek(kIo) & ~uint64_t{1u << 2});
+          }
           pending_ = running_locked() && answer_ != 0;
           reads_left_ = answer_after_reads;
           response_ = 0;
@@ -124,6 +132,7 @@ class FakeAmdR600Smc {
   }
 
   uint32_t answer_after_reads = 3;
+  bool halt_sets_stop_mode = true;   // false: the firmware never reports itself inactive after Halt
 
  private:
   bool running_locked() const {

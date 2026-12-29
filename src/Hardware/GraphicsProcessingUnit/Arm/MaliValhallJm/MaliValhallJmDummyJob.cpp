@@ -120,11 +120,13 @@ BlobError MaliValhallJmDummyJob::load(ConstByteView image, uint32_t js_present) 
       result = mapped_error == MapError::OutOfMemory ? BlobError::OutOfMemory : BlobError::MapFailed;
       break;
     }
-    mapped[mapped_count++] = payload.gpu_address;
     if (!memory_.push_back(util::move(buffer))) [[unlikely]] {
-      result = BlobError::OutOfMemory;   // (the buffer is freed here, after the unmap below takes the mapping out)
+      // The buffer is freed when it leaves this scope: take its mapping out first, so no page table names freed memory.
+      (void)vm_.unmap(payload.gpu_address);
+      result = BlobError::OutOfMemory;
       break;
     }
+    mapped[mapped_count++] = payload.gpu_address;
   }
   if (result != BlobError::None) [[unlikely]] {
     for (uint32_t i = 0; i < mapped_count; ++i) (void)vm_.unmap(mapped[i]);

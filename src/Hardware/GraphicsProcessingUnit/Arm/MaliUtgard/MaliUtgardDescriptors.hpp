@@ -326,6 +326,25 @@ struct FillDesc {
   bool multisample = false;
 };
 inline constexpr uint32_t kFillScratchBytes = 0x80;
+
+// The resolve of a 4x surface into a single-sample one: a reload-shaped rectangle (11.10) over (0, 0, w, h) whose fragment program (compiled by the
+// caller) averages texture units 0 .. samples-1, unit s being the per-sample copy s of the surface (mip 0 + s x mrt_pitch, 9.6 and 11.6: the
+// documented way to read one sample of a 4x surface). The texture coordinates are varying 0 as vec4 fp32 (x, y, 0, 1) at stride 16, unnormalised,
+// nearest, clamp-to-edge; blending ONE/ZERO, depth and stencil off. The RSW (64 bytes), the positions, the coordinates, the texture list and its
+// `samples` descriptors go to `scratch` (kResolveScratchBytes, 64-byte aligned); the PLBU commands are the reload draw's.
+struct ResolveDrawDesc {
+  uint32_t static_va = 0;               // the static PP buffer (its indices 0, 1, 2)
+  FrameGeometry geometry;
+  uint32_t w = 0, h = 0;                // the destination's size (pixels)
+  uint32_t shader_va = 0;               // the averaging program, 32-byte aligned
+  uint32_t first_instruction_length = 0;
+  uint8_t color_register = 0;
+  uint32_t samples = 4;                 // 1-4 units
+  uint32_t mrt_pitch = 0;               // bytes between the per-sample copies, a multiple of 64
+  TextureDesc texture;                  // the copy of sample 0
+};
+inline constexpr uint32_t kResolveScratchBytes = 0x200;
+[[nodiscard]] DrawResult write_resolve_draw(const ResolveDrawDesc& d, ByteView scratch, uint32_t scratch_va, CommandWriter& plbu);
 inline constexpr uint32_t fill_draw_commands() { return 13; }
 [[nodiscard]] DrawResult write_fill_draw(const FillDesc& d, ByteView scratch, uint32_t scratch_va, CommandWriter& plbu);
 

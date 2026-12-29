@@ -13,7 +13,20 @@ over with a reviewer's list of what is still missing; wave 2 pass 1 is done: DEV
 `NvFermiVbios`), the driving tier of the device (steps 5, 6 and 8 of 7.1 composed: the BAR1/BAR2 spaces, instance memory and PFIFO with
 channels, mappings and fences), the interrupt path with a fast routine, deferred work, polling and MSI (D9), the device lock that puts
 `NvFermiFifo` and `NvFermiMemory` out of reach of concurrent callers (with a threaded test run under TSan), the re-POST after a suspend
-(part of K8) and the board model grown to match (part of M3). Pass 1: the generated tables (A1), identification (A2 to A6), the PCIe side of the bus (B2,
+(part of K8) and the board model grown to match (part of M3). Wave 2 pass 2 (of the reviewer's second list): the channel PGRAPH context
+of 11.2 with the global buffers, the patch list and the attribute partitioning in all three chip forms (H6), the golden-context
+generation of 11.3 for both firmware kinds with its rollback (H5), step 17 of 7.6 (H3, `NvFermiGrContext`), and the copy and video
+engine Falcons through NvFalcon's legacy engine, by PIO or self-bootstrap DMA, with NVIDIA's video firmware (G1, G4, `NvFermiEngines`).
+These parts are tested; the device does not call them yet (C9). Wave 2 pass 3: the section 17 facts (most of I8): GETPARAM for every
+ID with VRAM_USED tracked exactly, GRAPH_UNITS from the topology, and the classes of 1.4 narrowed to the engines that are up
+(`NvFermiUapi`). Wave 2 pass 4: PGRAPH composed into the device (most of C9, `NvFermiGraph`): with NVIDIA's firmware from the
+`IFirmwareSource` the device now runs 7.6 steps 1-17, generates the golden context of 11.3 on a kernel channel, gives every channel
+created with `graph` its PGRAPH context of 11.2, arms and services the PGRAPH interrupt (14.4) with the channel recovery of 10.11 and
+the 7.7 reset as PGRAPH's reinit, offers the 2D, M2MF, 3D and compute classes, and manages the ZBC table (I8 complete); the board model
+has a PGRAPH/FECS model for it (NvFermiGraphTest). Wave 2 pass 6 (implementation pass 5 of the current round): the 3D screen setup of 11.5 with local-memory sizing and the code-segment heap (I1, `NvFermiScreen`). Wave 2 pass 5: the PMU (G5, `NvFermiPmu`): the bring-up of 15.5 with the
+owner's images through NvFalcon's legacy PMU, the queues, the I2C_ process, MEMX scripts with their checks, the PMU interrupt with a halted
+firmware taking the PMU down, and the PMU composed into the device (step 7 of 7.1, bit 24 armed and serviced; part of C9); the board model
+has a PMU model for it (`tests/FakeNvFermiPmu.hpp`, NvFermiPmuTest, NvFermiDevicePmuTest). Pass 1: the generated tables (A1), identification (A2 to A6), the PCIe side of the bus (B2,
 B3), the master-control bring-up (C1 to C5, C8) and the small interrupt units (D2, D3 and the PBUS, PRIVRING and PTIMER handlers). Pass 2:
 the POST test and the VPLL programming through NvVbios (C6 test part, C7), the PMC interrupt tree (D1), the block-linear layout (E10), the
 PGRAPH topology, floor-sweeping, init sequence steps 1-16 and ZBC (H1-H4), and the macro engine encoder and simulator (I3). Pass 3: the class-method and TIC/TSC generator (A1b), the texture header and
@@ -35,8 +48,10 @@ the FECS/GPCCS loader for both firmware kinds with the csdata upload, the FECS h
 device (M1, M2, `NvFermiDevice`, `NvFermiRegistration`, the board model `tests/FakeNvFermiGpu.hpp`). The unit now registers itself
 (`register:` line) and, on a POSTed Fermi board, identifies the chip, takes every engine out of reset with the interrupt trees disarmed,
 sets up PBUS, PRIVRING, PTIMER and the PCIe mirror, and reads the fuses, memory size, temperature sensor and clocks: the probe reports
-the name, VRAM and temperature. It does not drive the GPU yet (no PFIFO, PGRAPH, display or `graphics_device()` from the instance): the
-parts for that are tested but the composition (C9) and the firmware images (G6) are the open work.
+the name, VRAM and temperature. (Since wave 2 the device also drives PFIFO and, with NVIDIA's firmware, PGRAPH; the copy, video and
+display engines, `graphics_device()` and the built-in firmware images (C9, G6) are the open work.)
+Wave 2 implementation pass 6 (of 6): the VBIOS half of the display (part of J2, `NvFermiDisplayBios`), the `INvEvoBios` that
+`NvEvoDisplayDevice` will take once the display bring-up composes it.
 
 ## Checklist
 
@@ -95,9 +110,19 @@ Derived from section 18 of the document and from every other section, in bring-u
       parts of 5 and 7, and the driving tier when the kernel lends BAR1's start and maps the instance BAR (BAR2): the MMU, BAR1/BAR2
       spaces, instance memory and comptag RAM (`NvFermiMemory`), PFIFO with channels, mappings, VRAM allocation, submissions and
       fences (`NvFermiFifo`), then the interrupts; a failure at any step undoes the earlier ones (engine enables, trees, line, every
-      allocation; checked at every allocation index). Without BAR1 or the instance mapping the device stays in the probe tier. Open:
-      step 7 (PGRAPH with firmware and golden context (H3 step 17, H5, H6), the copy engines (G1), the display (J2), the PMU (G5)) and
-      what sits on them (I1, I5-I8).
+      allocation; checked at every allocation index). Without BAR1 or the instance mapping the device stays in the probe tier.
+      PGRAPH (`NvFermiGraph`, from `config.firmware`, which the registration fills from `DriverServices::firmware`): NVIDIA's four
+      images (8.2 names with the fallback), the ZBC defaults, the three global buffers of 11.2 in VRAM, 7.6 steps 1-17
+      (`nvf_gr_bring_up`), the golden context of 11.3 on a kernel channel made for it and destroyed after the save, a PGRAPH context
+      per channel created with `NvFermiChannelConfig::graph` (globals mapped into its VM, patch list, golden copy with NVIDIA's header,
+      RAMFC 0x210/0x214), PGRAPH armed in PMC and serviced (14.4: a channel error queues that channel for 10.11 with PGRAPH among its
+      engines; the reinit hook runs 7.7), the 2D/M2MF/3D/compute classes offered; without the firmware or when the bring-up fails the
+      device drives PFIFO alone and `gr_step()`/`gr_status()`/`gr_missing_firmware()` say why (NvFermiGraphTest: every step's failure
+      with nothing left behind, a context that does not fit, the recovery and a failed recovery). The PMU (G5) from `config.pmu` after
+      PGRAPH, not fatal: armed (PMC bit 24) and serviced when up, `pmu_status()` says why not (NoFirmware without images, Unsupported on
+      GF117, the bring-up's status, DeviceError after a halt), stopped with the rest (NvFermiDevicePmuTest). Open: the copy and video
+      engines (`NvFermiEngineFalcon`, G1, G4; the CE image is the G6 gap, so CE classes stay unadvertised; the video engines need L1),
+      the display (J2), and what sits on them (I1, I5-I7).
 
 ### D. Interrupts (14)
 
@@ -166,15 +191,29 @@ Derived from section 18 of the document and from every other section, in bring-u
 
 ### G. Firmware (8, 15.5)
 
-- [ ] G1 Generic Falcon bring-up for the copy engines (8.1) through `NvFalconLegacyEngine`; CE instance index (8.5).
+- [x] G1 Generic Falcon bring-up for the copy engines (8.1) through `NvFalconLegacyEngine`; CE instance index (8.5): capabilities, the
+      boot-ROM wait of a secret falcon, interrupts off, code by PIO with a block tag per 256 bytes, data with the zero fill to the limit,
+      or the self-bootstrapping image by DMA (0x618 = 0x114, 0x11c, 0x110, 0x114, 0x118 = 0x6610), the start, `base + 0x084 = n`, the
+      shutdown, the error decode; engine facts and presence by chip and fuse (`NvFermiEngines`, NvFermiEnginesTest). The CE image
+      itself is G6.
 - [x] G2 FECS/GPCCS loading (8.2): built-in path (falcon code/data ports with the limits from HWCFG, the 0x000260 gate, the csdata
       upload of hub/gpc/tpc/ppc lists with the table start/end checked, start and wait for the context size) and the NVIDIA path
       (`nouveau/nvXX_fuc409c/d`, `fuc41ac/d` with the `nouveau/fucXXX` fallback through `IFirmwareSource`, both falcons started, the
       watchdog and the size queries) (`nvf_ctx_load`, `nvf_ctx_read_nvidia_firmware`). The built-in images themselves are G6.
 - [x] G3 FECS host interface (8.3): built-in commands 1 and 2 with the CC_SCRATCH[5] error check, every NVIDIA command row with its fixed
       data and completion, the reglist bindings, nested ctxsw pause/resume, FECS reset, load detection (`NvFermiFecs`).
-- [ ] G4 Video falcons with external firmware (8.5): self-bootstrapping or code/data pairs, interrupt enables.
-- [ ] G5 PMU bring-up and queues (15.5) through `NvFalconLegacyPmu`; no PMU on GF117.
+- [x] G4 Video falcons with external firmware (8.5): self-bootstrapping or code/data pairs (`nouveau/nvXX_fucYYY`, `...d`/`...c`
+      through `IFirmwareSource`, `nvf_video_read_firmware`), interrupt enables and routing 0xfff2, presence on every Fermi chip
+      (GF117 included, 1.4) minus the fuses (`NvFermiEngineFalcon`).
+- [x] G5 PMU bring-up and queues (15.5) through `NvFalconLegacyPmu`; no PMU on GF117 (`NvFermiPmu`): presence and the falcon facts
+      checked against 15.5 (base, PMC enable bit 13, PMC interrupt bit 24), steps 1-7 with the owner's images (interrupts off and the idle
+      wait for a running PMU, the PMC reset, the scrub wait, data then code with a tag every 64 words, the start, both queue registers,
+      0x10a010 = 0xe0), every failure (busy, scrub, no queues, queues outside DMEM, images above IMEM/DMEM, no image, second start, dead
+      GPU) leaving it stopped; the shutdown (0x10a014 = 0x60); the queues under the DMEM mutex with the full condition `GET == PUT ^ 8`;
+      the I2C_ process (RD08, WR08 with and without sync, failed transfers, timeouts); MEMX scripts (`nvf_memx_check`: ENTER/LEAVE
+      balanced, registers aligned inside BAR0, TRAIN refused as it has no body on Fermi; VBLANK skipped on GF119; a script larger than
+      the buffer); the PMU interrupt of 14.2 (messages, access fault acknowledged through 0x10a004, MMIO trap, a halt takes the PMU down);
+      in the device (C9). Tested against `tests/FakeNvFermiPmu.hpp` (NvFermiPmuTest, NvFermiDevicePmuTest). The firmware image is G6.
 - [ ] G6 Firmware images the sources build from fuc assembly (FECS/GPCCS `hubgf100.fuc3`/`gpcgf100.fuc3`, CE `gf100.fuc3`, PMU): where
       they come from (see open gaps).
 
@@ -183,19 +222,33 @@ Derived from section 18 of the document and from every other section, in bring-u
 - [x] H1 Topology read (7.6): GPC/ROP counts, TPCs per GPC, GF117 PPC masks.
 - [x] H2 Floor-sweeping arithmetic (11.4): SM numbering, TPC packing, SM-to-GPC table, row offset, tile map, ROP/tile words, alpha/beta
       tables with the fallback, zcull bank map, GF117 variants.
-- [ ] H3 Init sequence of 7.6 steps 1-17 with the init lists. Steps 1-16 are done (`nvf_gr_init_hw`, with the idle wait of 11.3, the
-      list writer and the icmd/mthd uploads and chip extras that H5 uses); step 17 waits for G2 (firmware) and H5 (golden context).
+- [x] H3 Init sequence of 7.6 steps 1-17 with the init lists: steps 1-16 (`nvf_gr_init_hw`, with the idle wait of 11.3, the list
+      writer and the icmd/mthd uploads and chip extras), step 17 (`nvf_gr_bring_up`: the firmware loaded and its context size checked
+      against a kept golden image; the first golden image through H5).
 - [x] H4 ZBC (11.8): defaults, colour and depth entries, slot 0 reserved.
-- [ ] H5 Golden context (11.3): front-end power, FECS reset, SCC RAM, main sequence with the golden lists, icmd and mthd uploads, idle
-      wait, save for both firmware kinds.
-- [ ] H6 Channel PGRAPH context (11.2): global buffers, patch list, attribute partitioning (three chip forms).
+- [x] H5 Golden context (11.3): front-end power, FECS reset, SCC RAM, the 0x80000 + size buffer bound through
+      `INvFermiGrContextBinding`, the channel made current (built-in command 1 or BIND_POINTER and the header words), the main sequence
+      (gate, golden lists, idle, 0x404154 saved and cleared, the 11.2 writes direct, chip extras, floor-sweeping, idle, icmd, 0x404154
+      restored, mthd, gate, 0x419cb8, idle), the save for both firmware kinds, the copy and the unbinding; every failure after the
+      binding reopens the gate, restores 0x404154 and unbinds (`nvf_gr_golden_generate`, NvFermiGrContextTest).
+- [x] H6 Channel PGRAPH context (11.2): global buffer sizes and alignments, the patch list with the attribute partitioning in the three
+      chip forms (GF100-class, GF108/GF119 alpha, GF117 PPC), the channel image as a copy of the golden one with the header of either
+      firmware kind and the patch buffer (`nvf_gr_patch_list`, `nvf_gr_fill_channel_context`).
 - [x] H7 PGRAPH reset recovery (7.7): the FECS halt (NVIDIA firmware; a failure is reported and the reset goes on), both falcons stopped
       and their interrupts cleared, the PGRAPH interrupt clear, the PMC pulse, init steps 1-16 and the firmware load again, the context
       size checked against the one before (`nvf_gr_reset_recover`).
 
 ### I. Classes and the upper interfaces (11.5-11.9, 13.1, 13.2, 17)
 
-- [ ] I1 3D screen setup stream (11.5), code segment and local memory sizing.
+- [x] I1 3D screen setup stream (11.5), code segment and local memory sizing (`NvFermiScreen`): steps 1-9 as one stream over the
+      subchannels (objects on 0/1/2/3/7; 2D state with the notifier; 3D state with compression and CACHE_SPLIT only on FERMI_B/C; the
+      step 4 list in order; the code segment on 3D and compute; the runout constant buffer and vertex runout; local memory with
+      WARP_TEMP_ALLOC and LOCAL_BASE; the poly cache; the TIC/TSC pools through `nvf_tex_pool_methods`; 16 viewports' depth range and
+      scissors; the caller's macros uploaded from word 0; the pipeline slots, patch size, point rules, edge flag, LINKED_TSC), every
+      class, alignment, 40-bit range, overlap and macro rule refused, every short buffer NoSpace; `nvf_screen_classes` (newest 3D and
+      compute class of the GR implementation); `nvf_local_memory_size` (step 5 with Mesa's 1 MiB per-warp limit); `NvFermiCodeHeap`
+      (0x40-aligned first fit, the 0x800-byte prefetch pad never handed out, 256 programs). NvFermiScreenTest. Not yet sent on a
+      channel: that is I7 (`graphics_device()`), which owns the screen's buffers.
 - [x] I2 TIC/TSC encoders (11.6): every field checked against the companion's widths and named values, block-linear (all seven types),
       pitch and buffer headers, both versions, samplers in fixed point; the pool (11.5 step 7), bind and cache-invalidate streams.
 - [x] I3 Macro engine (11.7): instruction encoder and a simulator for the host tests.
@@ -204,13 +257,31 @@ Derived from section 18 of the document and from every other section, in bring-u
 - [ ] I5 M2MF inline upload (13.2) is done (`nvf_m2mf_upload_methods`); the compute launch (11.9) is open.
 - [ ] I6 Shader programs through `NvIsa` (11.5); `shader_backend()`.
 - [ ] I7 `graphics::IGraphicsDevice` backend (`graphics_device()`).
-- [ ] I8 User-facing facts of 17: GRAPH_UNITS, GETPARAM values, classes per chip, ZBC management (`NvMemFifoUapi`).
+- [x] I8 User-facing facts of 17. Done: every GETPARAM ID through `NvMemFifoUapi` (`NvFermiUapiDevice`: vendor, device, PCIe, FB_SIZE,
+      AGP_SIZE 0, chipset, VM_VRAM_BASE 0, GRAPH_UNITS from the 7.6 topology read once per start, PTIMER_TIME, the generic answers,
+      EXEC_PUSH_MAX 510, VRAM_BAR_SIZE, VRAM_USED tracked exactly by `NvFermiMemory`: instance range, comptag RAM and every live
+      `allocate_vram` block; Enodev before start and for a dead bus, Einval for a topology outside the die) and the classes of 1.4 per
+      GR implementation narrowed to the engines that are up (`nvf_channel_classes`, `NvFermiEnginesUp`; a driving device offers the
+      channel class only without PGRAPH; with it the 2D, M2MF, 3D and compute classes). NvFermiUapiTest. ZBC table management
+      (FERMI_A ZBC_COLOR/ZBC_DEPTH, 11.8): `NvFermiDevice::zbc_color`/`zbc_depth` under the device lock, the entry added (or found) and
+      written to PGRAPH and the L2, the table rewritten by every init sequence; `NvFermiUapiDevice::zbc_color`/`zbc_depth` with
+      nouveau's EINVAL / ENOSPC, ENODEV without PGRAPH (NvFermiGraphTest).
 
 ### J. Display (12)
 
 - [x] J1 Display style per chip with the classes of table 12, display fuse 0x022500 bit 0, NvEvo's family and classes checked against the
       chip table, head/DAC/SOR/PIOR masks through `nv_evo_read_resources` (`NvFermiDisplay`).
-- [ ] J2 `display()` / `IMonitorSource` through `NvEvo`.
+- [ ] J2 `display()` / `IMonitorSource` through `NvEvo`. Done: the VBIOS half (`NvFermiDisplayBios`, the `INvEvoBios` DisplayEvo asks
+      the family unit for): DCB outputs in table order without the unused entries and with the heads narrowed to the display style's (2 on
+      GT215 style, 4 on GF119 style), eDP from the connector table, GPIO and CCB entries, the IED scripts of every moment (scripts 0-2,
+      the configuration by OR protocol and exact flags, the strict clock-compare rule) with head/OR/link context through the DEVINIT
+      script environment, the VPLLs through the limits table (fall-back limits only without a table) and the 7.2 sequence
+      (`nvf_vpll_set`), the LVDS record of the flat-panel strap (0x101000 bits 27:24), the DAC load values, the DP table (scripts 0-4,
+      the link-compare list in both forms, the drive levels; no GA100 rate list) with NotFound / BadArgument / Unsupported /
+      DeviceLost as DisplayEvo names them (NvFermiDisplayBiosTest against a synthetic GF108M image, `tests/FakeNvFermiDisplayVbios.hpp`,
+      every truncation and bit flip of the tables). Open: the display bring-up itself (the 64 KiB instance block, the core push buffer and
+      the sync buffer in VRAM, the core channel and its capabilities, the scanout memory in BAR1, `NvEvoDisplayDevice` offered by
+      `display()`, the PDISP interrupt PMC bit 26 and hot-plug).
 
 ### K. Power, clocks, thermal (15)
 
@@ -232,8 +303,10 @@ Derived from section 18 of the document and from every other section, in bring-u
       domain-set control blocks are open gaps (see below).
 - [ ] K8 `suspend()` / `resume()`: suspend stops the device (PFIFO, channels, memory spaces, line, MSI) and resume runs DEVINIT again
       (VideoBios.md section 7: Fermi loses its devinit state) and starts the driving tier anew; a resume without a usable VBIOS, or with
-      the GPU gone, gives everything back. Open: channels do not survive a suspend (their users see failed fences and must create them
-      again) and PGRAPH contexts and the display are not saved, since they are not brought up yet (C9).
+      the GPU gone, gives everything back; the new start brings PGRAPH up again (firmware, golden context) and the PMU (its images, 15.5:
+      the PMU keeps no state across the re-POST that the driver must restore; NvFermiDevicePmuTest restarts it). Open: channels do not
+      survive a suspend (their users see failed fences and must create them again), so their PGRAPH contexts are not saved either; the
+      display is not saved since it is not brought up yet (C9, J2).
 
 ### L. Video (13.3, Video.md)
 
@@ -248,8 +321,12 @@ Derived from section 18 of the document and from every other section, in bring-u
 - [x] M2 `probe()` (`IGpuProbe`: name from BOOT0, VRAM from 9.6, temperature from 15.6 or -1 without the calibration fuse).
 - [ ] M3 A device model of the GPU's register behaviour (`tests/FakeNvFermiGpu.hpp`) with the board harness: the PCI function, BAR0 with
       the PRAMIN window over VRAM and the PROM window over a VBIOS image (`FakeNvFermiVram.hpp`), BAR1's USERD window, the instance BAR
-      through `IRegisterMapper`, three PBDMAs, and a PFIFO host that runs GPFIFO entries and executes semaphore releases; driven
-      through DriverHost. Grows with the rest of C9 (PGRAPH, copy engines, display).
+      through `IRegisterMapper`, three PBDMAs, a PFIFO host that runs GPFIFO entries and executes semaphore releases, and PGRAPH under
+      NVIDIA's firmware (`FakeFermiGraph`: topology and SM fuses, falcon limits, front-end power, FECS start, every NVIDIA command the
+      device sends, a golden save written through the bound channel's address space, PGRAPH status with PMC bit 12); driven through
+      DriverHost; the PMU (`FakeFermiPmu`, `tests/FakeNvFermiPmu.hpp`: falcon ports, scrub and idle, the PMC reset, the published
+      queues, the DMEM mutex, the MEMX and I2C_ processes, unsolicited events, PMC bit 24). Grows with the rest of C9 (copy engines,
+      display).
 
 ## Parts
 
@@ -268,6 +345,7 @@ Derived from section 18 of the document and from every other section, in bring-u
 | 11.8 | `NvFermiZbc.hpp/.cpp` (table, defaults, add with dedupe, write-back) | NvFermiGrTest | complete |
 | 11.7, 14.4 trap bits | `NvFermiMme.hpp/.cpp` (encoder, decoder, upload/call streams, simulator with both variants) | NvFermiMmeTest | complete |
 | Companions Methods3D, MethodsOther, TextureHeaders | `generate_classes.py` -> `NvFermiClasses.hpp` (generated) | NvFermiTextureTest | complete |
+| 11.5 | `NvFermiScreen.hpp/.cpp` (screen setup stream of steps 1-9, local-memory sizing, code-segment heap) | NvFermiScreenTest | complete |
 | 11.5 step 7, 11.6 | `NvFermiTexture.hpp/.cpp` (TIC/TSC encoders, pool/bind/invalidate streams) | NvFermiTextureTest | complete |
 | 14.4, 14.2 FECS | `NvFermiGrInterrupt.hpp/.cpp` (status, software method, traps of every unit, MP errors, FECS) | NvFermiGrInterruptTest | complete against `RegisterModel` |
 | 14.2, 8.5 | `NvFermiFalconInterrupt.hpp/.cpp` (CE error, PMU fault/message/debug, PMU enables) | NvFermiFalconInterruptTest | complete against `RegisterModel` |
@@ -282,7 +360,13 @@ Derived from section 18 of the document and from every other section, in bring-u
 | 15.4 | `NvFermiVolt.hpp/.cpp` (VID lines, set/get, microvolt choice) | NvFermiVoltTest | complete against `RegisterModel` and a VBIOS image |
 | 13.5 | `NvFermiPcounter.hpp/.cpp` (domain addresses, configure, halt, read, signals, user trigger) | NvFermiPcounterTest | complete against `RegisterModel`; record modes open |
 | 12 | `NvFermiDisplay.hpp/.cpp` (display classes, fuse, NvEvo identification, resources) | NvFermiDisplayTest | identification complete; `display()` open (J2) |
-| 7.1, 14 | `NvFermiDevice.hpp/.cpp` (identify, DEVINIT, PMC, PBUS, PRIVRING, PTIMER, PCIe, fuses, memory, sensor, clocks; memory spaces, PFIFO, channels, fences; fast routine, deferred work, polling; device lock) | NvFermiDeviceTest, NvFermiDeviceThreadsTest, NvFermiRegistrationTest | probe and PFIFO tiers complete; PGRAPH, CE, display, PMU open (C9) |
+| 12 (VBIOS display tables) | `NvFermiDisplayBios.hpp/.cpp` (`INvEvoBios` over NvFermiVbios and NvVbios) | NvFermiDisplayBiosTest (`tests/FakeNvFermiDisplayVbios.hpp`) | complete against a synthetic image; the display bring-up open (J2) |
+| 11.2, 11.3, 7.6 step 17 | `NvFermiGrContext.hpp/.cpp` (global buffers, patch list, channel image, golden context, step 17) | NvFermiGrContextTest | complete against `RegisterModel` with a FECS and a context save |
+| 8.1, 8.5, 13.1, 13.3 | `NvFermiEngines.hpp/.cpp` (CE and video falcons through NvFalcon: facts, presence, PIO and DMA bring-up, NVIDIA video firmware, shutdown, CE error) | NvFermiEnginesTest | complete against `RegisterModel`; CE image open (G6) |
+| 7.1, 14 | `NvFermiDevice.hpp/.cpp` (identify, DEVINIT, PMC, PBUS, PRIVRING, PTIMER, PCIe, fuses, memory, sensor, clocks; memory spaces, PFIFO, channels, fences, PGRAPH; fast routine, deferred work, polling; device lock; the PMU) | NvFermiDeviceTest, NvFermiDeviceThreadsTest, NvFermiRegistrationTest, NvFermiGraphTest, NvFermiDevicePmuTest | probe, PFIFO, PGRAPH and PMU complete; CE, video, display open (C9) |
+| 17 | `NvFermiUapi.hpp/.cpp` (GETPARAM through NvMemFifoUapi, classes per chip and engines up, ZBC_COLOR/ZBC_DEPTH); VRAM_USED accounting in `NvFermiMemory` | NvFermiUapiTest, NvFermiGraphTest | complete against `tests/FakeNvFermiGpu.hpp` |
+| 7.1 step 8, 7.6, 7.7, 11.2, 11.3, 11.8, 14.4 | `NvFermiGraph.hpp/.cpp` (PGRAPH in the device: firmware, global buffers, init, golden context on a kernel channel, per-channel contexts, recovery, interrupt, ZBC) | NvFermiGraphTest | complete against `tests/FakeNvFermiGpu.hpp` with NVIDIA's firmware; built-in images open (G6) |
+| 13.4, 14.2, 15.5 | `NvFermiPmu.hpp/.cpp` (presence, bring-up through NvFalcon's legacy PMU, queues, I2C_, MEMX with its checks, interrupt) | NvFermiPmuTest, NvFermiDevicePmuTest | complete against `tests/FakeNvFermiPmu.hpp`; the firmware image is G6 |
 | 1, 4, DriverArchitecture 3.14 | `NvFermiRegistration.hpp/.cpp` (PCI patterns, factory, instance with BAR1/BAR2, MSI, suspend with re-POST, probe) | NvFermiRegistrationTest | complete against `tests/FakeNvFermiGpu.hpp` through `DriverHost` |
 | everything else | | | not started |
 
@@ -325,7 +409,7 @@ written from the document's text.
 | GPIO generation | The unit builds NvVbiosGpio and NvVbiosI2cBitBang with the generation of the chip table (G94 or Gf119), not with `nv_vbios::gpio_generation(chipset)`, which returns G94 for GF117 (0xd7) although 15.7 gives GF117 the GF119 registers. |
 | Fan PWM attach | GF117/GF119: the PTHERM PWM (select 0x00 or 0x1e) has no enable in 15.6, so attaching it writes nothing; PWM 0 and 1 get mask(0xc0, 0x40). |
 | M2MF launch | 13.2 gives the order only; LAUNCH_DMA is SRC_INLINE + pitch destination (+ FLUSH_ONLY on request), the semaphore and interrupt fields 0. |
-| G6 built-in firmware images | The built-in path of 8.2 needs FECS/GPCCS (and CE, PMU) images that the sources build from fuc assembly (`hubgf100.fuc3`, `gpcgf100.fuc3`, `gf100.fuc3`). The repository has no fuc assembler and the reference trees may not be copied from, so the unit has no built-in image: `nvf_ctx_load` takes the images as `NvFermiCtxImages` and is tested with made-up ones. A replacement firmware written from 8.4 and an assembler (or NVIDIA's firmware through `IFirmwareSource`, which the NVIDIA path already loads) is the open work. |
+| G6 built-in firmware images | The built-in path of 8.2 needs FECS/GPCCS (and CE, PMU) images that the sources build from fuc assembly (`hubgf100.fuc3`, `gpcgf100.fuc3`, `gf100.fuc3`, PMU `gf100.fuc3`/`gf119.fuc4`). The repository has no fuc assembler and the reference trees may not be copied from, so the unit has no built-in image: `nvf_ctx_load` takes the images as `NvFermiCtxImages` and the PMU takes them as `NvFermiDeviceConfig::pmu` (`NvFermiPmuImages`), both tested with made-up ones. NVIDIA ships no PMU image for Fermi, so the registration leaves `pmu` empty and the PMU stays off on a real board (`pmu_status()` NoFirmware); the memory reclocking that would use MEMX is the E12 gap anyway. A replacement firmware written from 8.4 and an assembler (or NVIDIA's firmware through `IFirmwareSource`, which the NVIDIA path already loads) is the open work. |
 | PLL opcodes in boot scripts | NvVbios' `program_pll` for Gf100 programs only the VPLLs; a boot script that sets another PLL (INIT_PLL, INIT_PLL2 on a core or memory PLL) stops with Unsupported, and the device then reports "not posted: a VBIOS init script failed". Real Fermi boot scripts may do that; needs the PLL registers of those domains in NvVbios (VideoBios unit) and a hardware test. |
 | GPIO reset after DEVINIT only | The GPIO reset of VideoBios.md section 7 step 6 runs after the driver's own script run; on a board the firmware POSTed the GPIOs stay as the firmware left them (as nouveau does). |
 | Channels across suspend | A suspend destroys every channel (PFIFO and instance memory are lost with the re-POST); nothing restores them, so their users see failed fences. Saving them needs PGRAPH contexts (C9) first. |
@@ -380,6 +464,24 @@ written from the document's text.
 | PCOUNTER programming order | 13.5 gives the registers, not an order: CTRL is halted first (mode bits 2:0 = 0), the conditions, flags, threshold and filter are written, CTRL with the mode last. |
 | Probe-tier stop | `stop()` disarms the interrupt trees but leaves the engine enables: the next start (or another driver) expects the GPU as the VBIOS left it. A failed start restores the enables it found. |
 | PCI patterns | The ID blocks of table 1.5 are aligned 32-ID blocks, one mask each; the registration builds them from the chip table and checks alignment (a block that is not aligned would be dropped, none is). Priority 1 over a generic NVIDIA probe. |
+| Attribute buffer without alpha | 11.2 sizes the attribute buffer with `attrib_nr_max + alpha_nr_max` but gives alpha values only for GF108, GF117 and GF119: the GF100-class chips use alpha_nr_max = 0. |
+| Golden lists and 0x404154 | The hub golden list writes 0x404154 itself (0x400): step 7.3 saves the value the register holds after the lists, and 7.8 restores that. |
+| Golden-context rollback | 11.3 gives no failure path: a failure after the binding reopens the 0x000260 gate, restores 0x404154 and clears RAMFC 0x210/0x214, so PGRAPH is as after 7.6 step 16 and the generation can be retried. A failure before the binding writes nothing more. |
+| GF117 PPC partitioning | "each present PPC p": GF117 has one PPC per GPC (1.5, `m < 1` in 7.6); a GPC whose PPC mask is 0 gets no PPC writes. |
+| Engine falcon configuration | The unit fills NvFalcon's configuration from this document's tables (bases, PMC bits, CE instance) instead of `nv_falcon_config`, which refuses GF117's video engines (see R3). |
+| PGRAPH not required | 7.1 lists PGRAPH in step 8 but nothing says the device fails without it: a missing firmware (the ordinary case, G6) or a failed bring-up leaves the device driving PFIFO alone, PGRAPH masked in PMC and its classes unoffered; `gr_step()`/`gr_status()` report it. Everything the PGRAPH start took is given back. |
+| Golden-context channel | 11.3 makes the golden context "with the first channel that uses PGRAPH". The unit makes it at start on a kernel channel of its own (no software object, 16 GPFIFO entries, 4 KiB push buffer), so a failure is reported at start and no user channel sees it; that channel and the 0x80000 + context_size buffer are given back after the image is copied out. |
+| Context placement | The context image and the patch buffer live in instance memory (the CPU fills them through the instance BAR) and are mapped privileged, like the page pool and bundle buffer; 11.2 says privileged only for those two and the patch list, and nothing for the image: privileged keeps user methods away from it. The global buffers live in VRAM (only the GPU touches them), the attribute buffer mapped unprivileged as 11.2 says. All mappings use 4 KiB pages and the uncompressed pitch kind. |
+| Channel with PGRAPH | A channel gets a PGRAPH context only when asked (`NvFermiChannelConfig::graph`): each costs context_size + 4 KiB of instance memory. A context that cannot be made destroys the channel again (create_channel fails). |
+| PGRAPH channel error | The channel named by 0x409b00 (14.4 `channel_instance`) is found by its instance block and queued for 10.11 with PGRAPH as its engine; an error with no matching channel is reported only. |
+| Failed PGRAPH reset | When 7.7 fails as the reinit of a recovery, PGRAPH is taken away until the next start: `engines_up().gr` false, bit 12 out of 0x000640 at once, new `graph` channels Unsupported; existing contexts stay until their channels go. |
+| Screen setup: Mesa names | 11.5 names the 3D state by Mesa's names; they were resolved to methods of NVC0Fermi.Methods3D.md by address (Mesa's `nvc0_3d.xml.h`, facts only): COND_MODE = SET_RENDER_ENABLE_C (0x1558), WATCHDOG_TIMER = SET_SM_TIMEOUT_INTERVAL (0x0de4), ZETA/RT_COMP_ENABLE = SET_Z_COMPRESSION (0x19cc) / SET_COLOR_COMPRESSION(i) (0x19e0), RT_CONTROL = SET_CT_SELECT (0x121c), CSAA_ENABLE = 0x15b4 (not in the companion; written by address), MULTISAMPLE_ENABLE/MODE/CTRL = SET_ANTI_ALIAS_ENABLE/SET_ANTI_ALIAS/SET_ANTI_ALIAS_ALPHA_CONTROL, LINE_WIDTH_SEPARATE = SET_ALIASED_LINE_WIDTH_ENABLE, PRIM_RESTART_WITH_DRAW_ARRAYS = SET_DA_PRIMITIVE_RESTART_VERTEX_ARRAY, BLEND_ENABLE_COMMON = SET_SINGLE_ROP_CONTROL (0x135c), SHADE_MODEL = SET_SHADE_MODE (smooth = OGL_SMOOTH 0x1d01), TEX_MISC = SET_CUBEMAP_INTER_FACE_FILTERING (0x1664), CALL_LIMIT_LOG = SET_API_VISIBLE_CALL_LIMIT (8 = _128), ZCULL_STATCTRS_ENABLE = SET_ZCULL_STATS, CACHE_SPLIT = SET_L1_CONFIGURATION (48K shared = 3), VERTEX_ID_GEN_MODE = SET_DA_OUTPUT bit 12, CODE_ADDRESS = SET_PROGRAM_REGION_A/B, CB_SIZE/ADDRESS = SET_CONSTANT_BUFFER_SELECTOR_A/B/C, CB_POS/DATA = LOAD_CONSTANT_BUFFER_OFFSET / LOAD_CONSTANT_BUFFER, VERTEX_RUNOUT = SET_VERTEX_STREAM_SUBSTITUTE_A/B, TEMP_ADDRESS/SIZE = SET_SHADER_LOCAL_MEMORY_A-D, WARP_TEMP_ALLOC = _E, LOCAL_BASE = SET_SHADER_LOCAL_MEMORY_WINDOW, VERTEX_QUARANTINE = SET_VAB_MEMORY_AREA_A/B/C, SCREEN_Y_CONTROL = SET_WINDOW_ORIGIN, ZCULL_REGION = SET_ACTIVE_ZCULL_REGION, clip rectangles = SET_WINDOW_CLIP_ENABLE (and clip IDs SET_CLIP_ID_TEST), VIEWPORT_TRANSFORM_EN = SET_VIEWPORT_SCALE_OFFSET, depth range = SET_VIEWPORT_CLIP_MIN_Z/MAX_Z(i), RASTERIZE_ENABLE = SET_RASTER_ENABLE, RT_SEPARATE_FRAG_DATA = SET_CT_MRT_ENABLE, LAYER = SET_RT_LAYER, PATCH_VERTICES = SET_PATCH, SP_SELECT(i) = SET_PIPELINE_SHADER(i), POINT_COORD_REPLACE = SET_POINT_SPRITE_SELECT, POINT_RASTER_RULES = SET_POINT_CENTER_MODE, EDGEFLAG = SET_EDGE_FLAG, LINKED_TSC = SET_SAMPLER_BINDING. 2D: OPERATION 0x02ac, CLIP_ENABLE 0x0290, COLOR_KEY_ENABLE 0x029c, CORRAL_SIZE 0x0884, SAFE_OVERLAP 0x0888, COND_MODE 0x026c, the notifier SET_NOTIFY_A/B. |
+| Screen setup: SINGLE_GPC | 11.5 step 2 writes "0x0884 (SINGLE_GPC) = 0", but 0x0884 is SET_PIXELS_FROM_MEMORY_CORRAL_SIZE, which the same step sets to 0x3f. Mesa's SINGLE_GPC is 0x0260, SET_NUM_PROCESSING_CLUSTERS in MethodsOther (ALL = 0); the stream writes that. The document should be corrected. |
+| Screen setup: GP/TEP select | Step 9's MACRO_GP_SELECT = 0x40 / MACRO_TEP_SELECT = 0x30 call Mesa's macros 15 and 16 (CALL_MME_MACRO at 0x3878/0x3880), whose code is Mesa's and not in the document. The values are the program type of a disabled geometry and tessellation stage; the stream writes them directly to SET_PIPELINE_SHADER(4) and (3), as step 9 does for slots 2 and 0. A caller that uploads its own macros passes them in `NvFermiScreenConfig::macros` (uploaded from word 0 in order). |
+| Screen setup: software class | 10.9 names `NVIF_CLASS_SW_GF100` without a number; subchannel 7 gets nouveau's 0x906e (`kNvfClassSoftware`), replaceable in the configuration. |
+| Screen setup: placement rules | The document gives sizes, not all alignments: the code segment is 512 KiB on 128 KiB (Mesa's allocation), local memory and its size on 128 KiB (step 5's rounding), the runout buffer 256 bytes on 256 (constant-buffer alignment as Mesa places it), the notifier 16 bytes on 16, the poly cache 1 MiB on 128 KiB (step 6), the texture pool 128 KiB on 128 KiB (TIC at 0, TSC at +64 KiB, step 7). All must lie inside the 40-bit space and must not overlap. 16 viewports (the viewport arrays' 0x0c00-0x0cff range) get the depth range and scissor. |
+| Screen setup: per-warp limit | Step 5's formula leaves the per-warp rounding as "..."; Mesa applies none and refuses a per-warp size of 1 MiB or more, and so does `nvf_local_memory_size`. The SM count is limited to the 16 TPCs of the largest die. |
+| Code heap | First fit over at most 256 placed programs (each rounded up to 0x40 bytes), the last 0x800 bytes of the segment never handed out (11.5). The heap is not locked: the screen that owns it serialises its users. |
 | Class constants of derived classes | FERMI_B/C and FERMI_COMPUTE_B take FERMI_A's / COMPUTE_A's methods through a using-directive and declare the added and changed ones; the generator refuses a change that drops or narrows a field, so no stale field leaks through. |
 
 ## Check notes
@@ -406,6 +508,18 @@ flags of `build-loongarch64` (other units' check logs show the same), not from t
 - Without it: NvFermi passes its own generation (`nvf_gpio_generation`, NvFermiThermTest); other callers of `gpio_generation` get the
   wrong registers on GF117. See also the bit 13 conflict under Open gaps.
 
+### R4: NvFalcon's legacy PMU acknowledges the access-fault bit
+- File: src/Hardware/GraphicsProcessingUnit/NVIDIA/Falcon/NvFalconLegacyPmu.cpp (`NvFalconLegacyPmu::service_interrupts`)
+- Change: after reporting bit 5 and clearing 0x10a16c, also write 0x20 to 0x10a004.
+- Why: NVC0Fermi.md 14.2 acknowledges every PMU interrupt bit through 0x10a004; the routine acknowledges bits 6, 7 and the rest, not 5.
+- Without it: nothing in NvFermi is affected: `NvFermiPmu::interrupt` writes the acknowledgement itself (NvFermiPmuTest checks it).
+
+### R3: NvFalcon gives GF117 its video engines
+- File: src/Hardware/GraphicsProcessingUnit/NVIDIA/Falcon/NvFalconChip.cpp (`nv_falcon_config`, MSVLD/MSPDEC/MSPPP case)
+- Change: do not return Unsupported for chipset 0x0d7; NVC0Fermi.md 1.4 and 13.3 give GF117 the video engines (VP5).
+- Why: the Falcon unit's table calls GF117 "a mobile part without them", which this document contradicts.
+- Without it: nothing in NvFermi is affected: `nvf_falcon_config` builds the configuration from NVC0Fermi.md (NvFermiEnginesTest checks GF117).
+
 ## How to check
 
 ```
@@ -422,16 +536,17 @@ NvEvo's `NvEvoChip.cpp`. NvFermiRegistrationTest links the unit, `@driver`, the 
 `NvEvoChip.cpp` (not all of NvEvo: its display device needs the shared EDID, HDMI and framebuffer sources, which the probe tier does not
 use).
 
-Tests: NvFermiDeviceTest, NvFermiDeviceThreadsTest, NvFermiPcounterTest, NvFermiRegistrationTest, NvFermiClockTest, NvFermiFecsTest, NvFermiVoltTest, NvFermiDisplayTest, NvFermiThermTest, NvFermiFifoTest, NvFermiTablesTest, NvFermiChipTest, NvFermiMasterTest, NvFermiGrTest, NvFermiBlockLinearTest, NvFermiMmeTest, NvFermiBringupTest,
+Tests: NvFermiGraphTest, NvFermiGrContextTest, NvFermiEnginesTest, NvFermiDeviceTest, NvFermiDeviceThreadsTest, NvFermiPcounterTest, NvFermiRegistrationTest, NvFermiClockTest, NvFermiFecsTest, NvFermiVoltTest, NvFermiDisplayTest, NvFermiThermTest, NvFermiFifoTest, NvFermiTablesTest, NvFermiChipTest, NvFermiMasterTest, NvFermiGrTest, NvFermiBlockLinearTest, NvFermiMmeTest, NvFermiBringupTest,
 NvFermiTextureTest, NvFermiGrInterruptTest, NvFermiFalconInterruptTest, NvFermiLtcTest, NvFermiCopyTest, NvFermiFbTest,
 NvFermiMemoryTest (single-threaded,
 `tests/KernelStubs.cpp`; NvFermiBringupTest, NvFermiFbTest and NvFermiMemoryTest link the NvVbios and NvMemFifo sources they use; the manifest
 names both units with `needs:`).
 
 Concurrency: `NvFermiDevice` owns `NvFermiFifo` and `NvFermiMemory` and calls them only with its `kernel::Mutex` held (every public
-channel, mapping and VRAM call, the deferred work); they are reachable no other way. The fast routine touches only atomics and the PMC
-registers. The fence wait drops the lock between polls. `NvFermiZbc` is not used by the device yet: it goes behind the same lock with
-PGRAPH (C9). NvFermiDeviceThreadsTest (tests/HostThreads.cpp, real threads: four submitters, an interrupt raiser, a reader, the
+channel, mapping and VRAM call, the deferred work); they are reachable no other way. `NvFermiGraph` (and its `NvFermiZbc`) is reached
+the same way: start in `start()`, contexts in `create_channel`/`destroy_channel`, the interrupt and the 7.7 reset in the deferred work,
+ZBC in `zbc_color`/`zbc_depth`, all under the lock. The fast routine touches only atomics and the PMC registers. The fence wait drops
+the lock between polls. NvFermiDeviceThreadsTest (tests/HostThreads.cpp, real threads: four submitters, an interrupt raiser, a reader, the
 deferred-work thread) passes under ASan/UBSan in the check, and was also run under ThreadSanitizer with no report:
 
 ```

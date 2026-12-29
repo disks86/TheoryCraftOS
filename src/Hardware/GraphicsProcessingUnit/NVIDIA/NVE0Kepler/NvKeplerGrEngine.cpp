@@ -215,6 +215,12 @@ NvKeplerStatus NvKeplerGrEngine::stop() {
   return S::Ok;
 }
 
+NvKeplerStatus NvKeplerGrEngine::suspend() {
+  ready_ = false;
+  if (!falcon_ok_) [[unlikely]] return S::BadState;
+  return nvk_status_from_falcon(falcon_gr_.reset());
+}
+
 NvKeplerStatus NvKeplerGrEngine::allocate_buffers() {
   NvKeplerInstmem& im = fifo_.instmem();
   // 11.2 alignments are 0x100, 0x100 and 0x1000; every buffer is mapped with 4 KiB pages, so each is page aligned and sized.

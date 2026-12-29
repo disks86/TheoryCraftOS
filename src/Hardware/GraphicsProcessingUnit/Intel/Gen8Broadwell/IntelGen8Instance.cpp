@@ -115,12 +115,15 @@ void IntelGen8Instance::detach_interrupt() {
   msi_.reset();
 }
 
-// The fast routine: registers and atomics only (IntelGen8Interrupts::handle); the rest goes to the deferred work.
+// The fast routine: registers and atomics only. With a display the display's handler owns the master register and calls the GT's half
+// (14.4); without one, IntelGen8Interrupts::handle. The rest goes to the deferred work.
 bool IntelGen8Instance::on_interrupt(void* context) {
   IntelGen8Instance* self = static_cast<IntelGen8Instance*>(context);
   IntelGen8Gt* gt = __atomic_load_n(&self->live_gt_, __ATOMIC_ACQUIRE);
   if (!gt) return false;
-  if (!gt->fast_interrupt()) return false;
+  IIntelGen8DisplayPart* display = __atomic_load_n(&self->live_display_, __ATOMIC_ACQUIRE);
+  const bool ours = display != nullptr ? display->handle_interrupt() : gt->fast_interrupt();
+  if (!ours) return false;
   self->work_.signal();
   return true;
 }
@@ -128,6 +131,37 @@ bool IntelGen8Instance::on_interrupt(void* context) {
 void IntelGen8Instance::on_work(void* context) {
   IntelGen8Instance* self = static_cast<IntelGen8Instance*>(context);
   if (IntelGen8Gt* gt = __atomic_load_n(&self->live_gt_, __ATOMIC_ACQUIRE)) (void)gt->service(!self->line_attached_);
+  IIntelGen8DisplayPart* display = __atomic_load_n(&self->live_display_, __ATOMIC_ACQUIRE);
+  if (display && display->take_service_request()) (void)display->service();
+}
+
+IGraphicsProcessingUnit* IntelGen8Instance::display() {
+  IIntelGen8DisplayPart* part = running() ? display_part() : nullptr;
+  return part ? part->device() : nullptr;
+}
+
+// After the GT and the interrupt line: the display takes the master register over from here (its install sets the enable).
+void IntelGen8Instance::start_display() {
+  if (!display_) return;
+  if (!display_->start(*gt_)) [[unlikely]] {
+    display_error_ = display_->error();
+    display_ = UniquePointer<IIntelGen8DisplayPart>();
+    (void)gt_->set_standalone_interrupts(true);   // the part gave the master register back; made sure of here (a no-op then)
+    return;
+  }
+  display_error_ = "";
+  __atomic_store_n(&live_display_, display_.get(), __ATOMIC_RELEASE);
+}
+
+// The display is given up (a failed suspend or resume): the fast routine stops calling it first, then it is shut down (the master
+// register back to the GT, standalone) and freed (its scan-out unbound) while the GT still runs.
+void IntelGen8Instance::drop_display(const char* why) {
+  __atomic_store_n(&live_display_, static_cast<IIntelGen8DisplayPart*>(nullptr), __ATOMIC_RELEASE);
+  if (!display_) return;
+  display_error_ = why;
+  display_->stop();
+  display_ = UniquePointer<IIntelGen8DisplayPart>();
+  if (gt_ && gt_->running()) (void)gt_->set_standalone_interrupts(true);   // in case the display could not hand it back
 }
 
 void IntelGen8Instance::heartbeat_main(void* context) {
@@ -180,6 +214,33 @@ bool IntelGen8Instance::start() {
   dma_claimed_ = true;
   vga_decoding_ = !gen8_vga_disabled(static_cast<uint16_t>(config_.read16(kGmchControl)));
 
+  // Section 12 and 7 step 3: the display part (if the unit was given one) reads the firmware's planes before the GGTT is rewritten.
+  Gen8GtOptions options = options_;
+  firmware_scanout_ = Gen8FirmwareScanout{};
+  display_error_ = "";
+  if (display_factory_ != nullptr) {
+    Gen8DisplayContext dc;
+    dc.allocator = services.allocator;
+    dc.registers = registers_;
+    dc.time = services.time;
+    dc.pci = services.pci;
+    dc.device = at;
+    dc.device_id = device_->device_id;
+    dc.mapper = services.registers;
+    dc.vtd = __atomic_load_n(&g_dma_ownership, __ATOMIC_ACQUIRE) != nullptr;   // an IOMMU translates the display's reads
+    display_ = display_factory_(dc);
+    if (!display_) [[unlikely]] {
+      display_error_ = "out of memory";
+    } else {
+      firmware_scanout_ = display_->firmware_scanout();
+      if (firmware_scanout_.found && options.preserve_bytes == 0) {
+        options.preserve_start = firmware_scanout_.ggtt;
+        options.preserve_bytes = firmware_scanout_.bytes;
+      }
+      options.standalone_interrupts = false;   // 14.4: the display's handler will own the master register
+    }
+  }
+
   Gen8GtPlatform platform;
   platform.registers = registers_;
   platform.gtt = gtt_;
@@ -187,25 +248,40 @@ bool IntelGen8Instance::start() {
   platform.time = services.time;
   platform.allocator = services.allocator;
   platform.aperture_bytes = aperture_bytes_;
-  gt_ = IntelGen8Gt::create(*device_, revision_, platform, options_);
+  gt_ = IntelGen8Gt::create(*device_, revision_, platform, options);
   if (!gt_) [[unlikely]] return fail("start failed: out of memory");
   if (gt_->initialize() != MemStatus::Ok) [[unlikely]] return fail(failure_status(*gt_));
   __atomic_store_n(&live_gt_, gt_.get(), __ATOMIC_RELEASE);
+  // Section 13: the video engines as an IVideoCodecDevice. A GT without one (or no memory for it) runs without video.
+  if (video_factory_ != nullptr) {
+    video_ = video_factory_(*services.allocator, *gt_);
+    if (video_ && !video_->initialize()) [[unlikely]] video_ = UniquePointer<IIntelGen8VideoPart>();
+  }
 
   const bool attached = attach_interrupt();
   (void)work_.start("intel-gen8", &on_work, this);   // false: the waits poll
+  start_display();
+  if (!display_ && !gt_->standalone_interrupts()) (void)gt_->set_standalone_interrupts(true);   // no display part was made
   __atomic_store_n(&heartbeat_stop_, false, __ATOMIC_RELEASE);
   heartbeat_ = heartbeat_period_us_ != 0 ? kernel::spawn(&heartbeat_main, this, "intel-gen8-heartbeat") : nullptr;
   __atomic_store_n(&running_, true, __ATOMIC_RELEASE);
-  status_ = attached ? "running" : "running (polling)";
+  const bool shown = display_factory_ == nullptr || display_part() != nullptr;
+  status_ = attached ? (shown ? "running" : "running (no display)") : (shown ? "running (polling)" : "running (polling, no display)");
   return true;
 }
 
 void IntelGen8Instance::stop() {
   __atomic_store_n(&running_, false, __ATOMIC_RELEASE);
+  // The video sessions' contexts and buffers go while the GT, its heartbeat and its deferred work still run.
+  if (video_) video_->shutdown();
+  video_ = UniquePointer<IIntelGen8VideoPart>();
   stop_heartbeat();
   detach_interrupt();
   work_.stop();
+  // The display before the GT: its shutdown gives the master register back, its scan-out is unbound from the GT's GGTT.
+  __atomic_store_n(&live_display_, static_cast<IIntelGen8DisplayPart*>(nullptr), __ATOMIC_RELEASE);
+  if (display_) display_->stop();
+  display_ = UniquePointer<IIntelGen8DisplayPart>();
   __atomic_store_n(&live_gt_, static_cast<IntelGen8Gt*>(nullptr), __ATOMIC_RELEASE);
   if (gt_ && gt_->running()) (void)gt_->stop();
   gt_ = UniquePointer<IntelGen8Gt>();
@@ -221,7 +297,13 @@ void IntelGen8Instance::stop() {
 // power cut and is set up again on resume.
 bool IntelGen8Instance::suspend() {
   if (!running() || !gt_) [[unlikely]] return false;
+  if (video_) video_->suspend();   // a picture in progress ends; new ones are refused until resume
+  // DisplayLegacy 15.7 before the GT's 15.3 (its uninstall leaves the master register 0; the GT stays display-owned).
+  if (IIntelGen8DisplayPart* part = display_part(); part && !part->suspend()) [[unlikely]] drop_display("suspend failed");
   if (gt_->suspend() != MemStatus::Ok) [[unlikely]] {
+    // The GT stays up: the display comes back as it was.
+    if (IIntelGen8DisplayPart* part = display_part(); part && !part->resume()) [[unlikely]] drop_display("resume failed");
+    if (video_) video_->resume();
     status_ = "suspend failed";
     return false;
   }
@@ -241,10 +323,16 @@ bool IntelGen8Instance::resume() {
   if (gt_->resume() != MemStatus::Ok) [[unlikely]] {
     // The GT took itself down; nothing more runs on this instance until it is stopped and started again.
     __atomic_store_n(&live_gt_, static_cast<IntelGen8Gt*>(nullptr), __ATOMIC_RELEASE);
+    if (video_) video_->shutdown();   // the sessions find the engine gone (their memory is given back to the GT object)
     status_ = "resume failed";
     return false;
   }
-  status_ = attach_interrupt() ? "running" : "running (polling)";
+  // The display after the GT (whose 14.3 setup left the master register 0 for the display's install).
+  if (IIntelGen8DisplayPart* part = display_part(); part && !part->resume()) [[unlikely]] drop_display("resume failed");
+  if (video_) video_->resume();
+  const bool attached = attach_interrupt();
+  const bool shown = display_factory_ == nullptr || display_part() != nullptr;
+  status_ = attached ? (shown ? "running" : "running (no display)") : (shown ? "running (polling)" : "running (polling, no display)");
   return true;
 }
 

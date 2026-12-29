@@ -41,9 +41,17 @@ namespace drivertest {
 
 class FakeNavi4xGartView {
  public:
-  explicit FakeNavi4xGartView(navi4x::AmdNavi4xMemory& memory) : memory_(memory) {}
+  explicit FakeNavi4xGartView(navi4x::AmdNavi4xMemory& memory) : find_([&memory] { return &memory; }) {}
+  // A view of a memory object that exists only later (inside a device's engines): found again on every access.
+  explicit FakeNavi4xGartView(std::function<navi4x::AmdNavi4xMemory*()> find) : find_(std::move(find)) {}
   // The host words for `bytes` at GPU address `gpu`, or null (and an error) when any page of it is unmapped or not contiguous.
   uint32_t* map(uint64_t gpu, uint64_t bytes, std::vector<std::string>& errors) {
+    navi4x::AmdNavi4xMemory* found = find_();
+    if (!found) {
+      errors.push_back("no memory controller yet");
+      return nullptr;
+    }
+    navi4x::AmdNavi4xMemory& memory_ = *found;
     const uint64_t start = memory_.plan().mc.gart_start;
     if (gpu < start || bytes == 0 || (gpu & 3) != 0) {
       errors.push_back("address outside the GART");
@@ -65,7 +73,7 @@ class FakeNavi4xGartView {
   }
 
  private:
-  navi4x::AmdNavi4xMemory& memory_;
+  std::function<navi4x::AmdNavi4xMemory*()> find_;
 };
 
 class FakeNavi4xCpEngine {
@@ -101,6 +109,11 @@ class FakeNavi4xCpEngine {
     run_to(last_doorbell);
   }
   uint64_t rptr() const { return rptr_; }
+  // The queue was set up again from its start (a new ring after MES was restarted).
+  void restart() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    rptr_ = last_doorbell = 0;
+  }
 
  private:
   void run_to(uint64_t target) {
@@ -219,6 +232,11 @@ class FakeNavi4xMesEngine {
 
   const hardware::amd_core::mes::MesLayout& layout = hardware::amd_core::mes_layout(hardware::amd_core::MesGeneration::kMes12);
 
+  // The pipe was started again with a new ring (MES stop and start, as on resume): the read pointer and the frame parity start over.
+  void restart() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    rptr_ = executed_ = 0;
+  }
   void rang(uint64_t wptr) {
     std::lock_guard<std::mutex> guard(mutex_);
     if (!running) return;

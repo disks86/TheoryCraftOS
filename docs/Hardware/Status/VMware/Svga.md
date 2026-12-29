@@ -1,12 +1,13 @@
 # VMware SVGA II / SVGA3: state of the driver unit
 
 The unit `src/Hardware/GraphicsProcessingUnit/VMware/Svga` (manifest `Driver.unit`, prefix `VmwSvga`, namespace `hardware::vmw_svga`) is written
-from [docs/Hardware/VMware/Svga.md](../../VMware/Svga.md) and its companion tables. It is **in progress** (implementation pass 6 of 6, the last):
+from [docs/Hardware/VMware/Svga.md](../../VMware/Svga.md) and its companion tables. It is **complete against the device model** (wave 2c, implementation pass 1):
 the definitions, the register paths, identification, device enable and shutdown, the FIFO, the command-stream walker, command buffers,
 interrupts and fences, GMRs, MOBs and OTables, surfaces, the three display back ends with the `FramebufferGpu` / `IMonitorSource` upper
 interface, the hardware cursor, the video overlay, the backdoor message channel, suspend and resume, and the registration are written and
 tested against the unit's device model, and so are 3D contexts, COTables, shaders and queries (L1-L4, started by `VmwSvgaDevice` when 7.3
-allows 3D). The `graphics::IGraphicsDevice` backend (L5) is not written. The unit is registered as `vmware-svga`
+allows 3D), the DX pipeline state (views, state objects, binding, constant buffers, draws and clears on DX contexts, L6), and the
+`graphics::IGraphicsDevice` backend on guest-backed and legacy contexts (L5, x86-64; DX contexts and AArch64 are open gaps). The unit is registered as `vmware-svga`
 (`register: hardware::vmw_svga::register_vmw_svga`, `arch: x86_64 aarch64`) for PCI 15AD:0405 and 15AD:0406 and offers `display()` and
 `probe()`; GpuPool reaches 15AD:0406 through `DriverHost::bind_pci`, 15AD:0405 only after request R1. **It has never run on a VMware host,
 under QEMU or on hardware.**
@@ -128,7 +129,23 @@ gap with its cause (see Open gaps).
   DX_DEFINE/BIND/SET/DESTROY_SHADER (`VmwSvgaShaders`, pass 6).
 - [x] L4 queries: pre-DX occlusion (host-backed and guest-backed, BEGIN/END/WAIT), DX queries of every type (DEFINE, BIND, SET_OFFSET,
   BEGIN, END, READBACK, DESTROY), the 12-byte SVGA3dQueryResult and the DX result sizes (`VmwSvgaQueries`, pass 6).
-- [ ] L5 `graphics::IGraphicsDevice` backend (`VmwSvgaGraphicsDevice`) on guest-backed / DX contexts, feature bits by shader model. Not written: see Open gaps.
+- [x] L5 `graphics::IGraphicsDevice` backend (`VmwSvgaGraphicsDevice`, `VmwSvgaRender`): a guest-backed context (guest-backed surfaces and
+  shaders) or a legacy context (host surfaces through a staging GMR, host-backed shaders); images as A8R8G8B8 / Z_D24S8 surfaces, buffers as
+  SVGA3D_BUFFER surfaces, SM 2/3 token shaders (`ShaderModuleDesc::d3d9_tokens`); a `CommandRecorder` replayed as SETRENDERTARGET,
+  SETVIEWPORT / SETZRANGE, SETSCISSORRECT, SETRENDERSTATE, SETTEXTURESTATE, SET_SHADER, SET_SHADER_CONST / SET_GB_SHADERCONSTS_INLINE, CLEAR
+  and DRAW_PRIMITIVES with vertex declarations; present by BLIT_SURFACE_TO_SCREEN (screen objects) or a read-back into the screen target;
+  DeviceInfo sets only lines, blend state, address modes, up to eight colour targets and colour-target gaps; suspend evicts every surface,
+  shader and the context into guest memory and resume defines them again (`VmwSvgaGraphicsTest`, `VmwSvgaRegistrationTest`; the instance
+  offers `graphics_device()`). DX contexts are an open gap (no TGSI-to-VGPU10 translator), and so is AArch64 (R3).
+- [x] L6 DX pipeline state (11.3, `VmwSvgaDxState`): DX_DEFINE / DESTROY of render-target, depth-stencil and shader-resource views, element
+  layouts, blend, depth-stencil and rasterizer states and samplers, each a COTable entry (the table grown for it, the id given back on any
+  failure); DX_SET_RENDERTARGETS, VIEWPORTS, SCISSORRECTS, VERTEX_BUFFERS, INDEX_BUFFER, TOPOLOGY, INPUT_LAYOUT, BLEND_STATE,
+  DEPTHSTENCIL_STATE, RASTERIZER_STATE, SHADER_RESOURCES, SAMPLERS and SINGLE_CONSTANT_BUFFER (the constant path of DX contexts), with
+  every id checked against its table; DX_DRAW, DRAW_INDEXED, DRAW_INSTANCED, DRAW_INDEXED_INSTANCED, DRAW_AUTO; DX_CLEAR_RENDERTARGET_VIEW and
+  DX_CLEAR_DEPTHSTENCIL_VIEW. The 11.3 limits: vertex- and constant-buffer slots from the devcaps clamped to 32 / 16, provoking vertex last
+  only with its devcap, independent blending with SM 4.1, logic ops with LOGIC_BLENDOPS, 16 or 32 vertex inputs, HS / DS / CS and patch
+  lists with SM 5, 64 KiB constant-buffer bindings. Offered as `VmwSvgaDevice::dx_state()` (`VmwSvgaDxStateTest` with the model's DX state
+  checks, COTable growth, submission and memory failures and four threads; `VmwSvgaDeviceTest`).
 
 ### M. Other engines (13)
 - [x] M1 video overlay escapes (SET_REGS, FLUSH), plane layout, stop sequence: 32 streams, 21 registers on screen objects and 19 on the
@@ -204,7 +221,8 @@ existing files are left to the integrator (request R1).
 | 10.5, 11.2 contexts and COTables | `VmwSvgaContexts.hpp/.cpp` | VmwSvga3dTest, VmwSvgaDeviceTest | complete against the device model |
 | 11.3 shaders | `VmwSvgaShaders.hpp/.cpp` | VmwSvga3dTest, VmwSvgaDeviceTest | complete against the device model (SM 2/3 and VGPU10 checks with truncation and bit-flip cases) |
 | 11.4 queries | `VmwSvgaQueries.hpp/.cpp` | VmwSvga3dTest, VmwSvgaDeviceTest | complete against the device model |
-| 11 `IGraphicsDevice` backend | - | - | not written (L5) |
+| 11.2, 11.5 `IGraphicsDevice` backend (pre-DX) | `VmwSvgaGraphicsDevice.hpp/.cpp`, `VmwSvgaRender.hpp/.cpp` | VmwSvgaGraphicsTest, VmwSvgaRegistrationTest | complete against the device model on guest-backed and legacy contexts (x86-64); DX contexts and AArch64 open (see gaps) |
+| 11.3 DX pipeline state | `VmwSvgaDxState.hpp/.cpp` | VmwSvgaDxStateTest, VmwSvgaDeviceTest | complete against the device model (views, state objects, binding, constant buffers, draws, clears) |
 | the device model | `tests/FakeVmwSvgaDevice.hpp` (registers, FIFO, CBs, GMRs, MOBs, OTables, surfaces, display units, screens, screen targets, cursor, contexts, COTables, shaders, queries), `tests/FakeVmwSvgaRig.hpp` (bring-up rigs), `tests/FakeVmwSvgaPci.hpp` (a PCI function with MSI and MSI-X, the BAR memory), `tests/FakeVmwSvgaBackdoor.hpp` (the host's message channel) | all of the above | - |
 
 ## Never run on hardware
@@ -218,13 +236,15 @@ instructions have never executed. The device model is a reading of the same docu
 
 | Gap | Cause |
 |---|---|
-| L5: the `IGraphicsDevice` backend | Not written: the six implementation passes ended with L1-L4. It is not blocked by anything missing in the environment; it needs the SVGA3D render-state, render-target, draw, clear and present commands on guest-backed contexts (and a model of them), and for DX contexts a compiler from the tree's shader forms (`ShaderModuleDesc` carries SM 2 tokens and TGSI) to VGPU10, which the tree does not have. The existing `Graphics/Graphics3D/Svga/SvgaDevice` (legacy contexts over the old FIFO driver) remains the only SVGA 3D device. Open work for a follow-up task. |
+| The `IGraphicsDevice` backend on DX contexts | The graphics device renders on guest-backed and legacy contexts with SM 2/3 token shaders. A DX context needs VGPU10 shader code, and the tree's shader forms (`ShaderModuleDesc` carries SM 2/3 tokens and TGSI) have no compiler to VGPU10 (an `IShaderBackend` outside this unit). The DX state, the DX shader and query managers and DX contexts themselves are written and tested (L1-L4, L6), so a translator is the only missing layer; the DX shader-model feature bits stay clear. |
+| DX_CLEAR_DEPTHSTENCIL_VIEW flag values | 11.3 and Svga.Commands.md give the 16-bit `flags` field but no values; the unit uses SVGA3dClearFlag DEPTH (2) and STENCIL (4), as for the pre-DX CLEAR. Needs a check on a VMware host. |
+| DX state limits the document leaves open | The unit refuses only what 11.3 and the enumerations rule out (ranges, slot counts, devcap-gated features). It does not check view formats against the DXFMT devcaps, the alignment of constant-buffer offsets, or that a bound object's surface still exists (the device reports such errors per command buffer, 10.3). |
+| AArch64 graphics device | The `graphics::IGraphicsDevice` header uses floating-point registers that the AArch64 kernel is built without (`-mgeneral-regs-only`), so `VmwSvgaGraphicsDevice` is compiled only for x86-64 and the instance offers no `graphics_device()` on AArch64 (request R3). |
 | Pre-DX query types | 11.4 and Linux use only occlusion queries before DX; the unit refuses the other types on legacy and guest-backed contexts (`BadType`). |
 | Per-stream DX query types (SOSTATS_STREAMn, SO_OVERFLOWPREDICATE_STREAMn, types 8-15) | Taken as SM 5 types (streams come with D3D11); the document does not say which shader model they need. |
 | DX_GROW_COTABLE contents | 11.2 does not say whether the device copies from its own copy or from the old MOB; the unit reads the table back (and waits) before copying it into the new MOB, so either reading gets current contents. |
 | Host-backed shader ids | No limit is given beyond `SVGA3D_MAX_SHADERIDS`; the unit keeps one id space per shader type for all legacy contexts, below 5000. |
-| Constants on DX contexts | DX contexts take constants from buffers (DX_SET_SINGLE_CONSTANT_BUFFER); `set_constants` refuses them (`NotLive`) and the buffer path is part of L5. |
-| Suspend with 3D objects | Refused (`Refused`) while any context, shader or query lives; nothing reads them back and defines them again yet (L5 would evict them first). |
+| Suspend with 3D objects outside the graphics device | The graphics device's surfaces, shaders and context are evicted and restored (L5). Contexts, shaders, queries and surfaces that a caller made directly through the managers have no owner that holds their contents, so suspend is refused (`Refused`) while any lives, as Linux refuses objects it cannot evict (15 step 1). |
 | Intel TDX guests | 13.2 gives the TDG.VP.VMCALL register use but not the RCX mask of registers exposed to the host that `tdcall` needs; `detect()` recognises a TDX guest (CPUID leaf 0x21 "IntelTDX") and offers no backdoor, so nothing is logged to the host there. |
 | HB transfers with vmcall / vmmcall | 13.2 lists flag bits for HB in EDX's low half under vmcall but also calls HB "I/O port only"; the unit always uses the port (0x5659) for HB, whatever the LB method. |
 | Memory encryption (SEV, TDX) and HB | Linux never uses HB with encrypted memory; this kernel does not run as an encrypted guest, so the unit does not check for it. |
@@ -309,7 +329,7 @@ instructions have never executed. The device model is a reading of the same docu
 - **Resume refuses a changed device.** Personality, capabilities, CAP2, VRAM and FIFO size, the display back end, MOB use and the
   shader model must read as before; otherwise resume fails with `Changed` and the device is left as found (stopped).
 - **Suspend is refused while objects that cannot be re-created are alive**: guest-backed surfaces other than the display's screen-target
-  surfaces, any host-backed surface, and any 3D context, shader or query. The unit has no contents to restore them from (L5 will evict them first).
+  surfaces, any host-backed surface, and any 3D context, shader or query. The graphics device (L5) evicts its own objects first and restores them at resume; for objects made directly through the managers the unit has no contents to restore them from.
 - **Command-buffer start failure.** On SVGA II the FIFO carries everything (Linux's fallback); on SVGA3, which has no FIFO, start fails
   with `CommandPath`. An OTable set-up failure fails start (as Linux does). A pool that cannot be allocated leaves inline buffers only.
 - **The cursor image is lost across suspend**: no upper interface keeps it (R2), so the desktop defines it again.
@@ -343,6 +363,12 @@ instructions have never executed. The device model is a reading of the same docu
 - Why: GpuPool offers the unit only adapters its own table leaves without a driver; 15AD:0406 reaches the unit as it is, 15AD:0405 never.
 - Without it: the unit drives SVGA3 only; SVGA II stays with the existing driver. The unit's own tests cover both personalities.
 
+### R3: the graphics interface on AArch64
+- File: `src/Graphics/Graphics3D/IGraphicsDevice.hpp` and the AArch64 kernel flags (owned by the integrator), as for the Adreno and VivGc units.
+- Change: make the interface usable without floating-point registers in the AArch64 kernel (or build the graphics backends with them).
+- Why: `VmwSvgaGraphicsDevice` is compiled out on AArch64 (`VMW_SVGA_GRAPHICS_DEVICE` unset), so an AArch64 VMware guest gets display and
+  DX state but no `graphics_device()`. The unit builds and passes without it.
+
 ### R2: a cursor in the display upper interface
 - File: `src/Hardware/GraphicsProcessingUnit/FramebufferGpu.hpp` or a new interface next to `IMonitorSource` (owned by the integrator).
 - Change: an optional hardware-cursor interface (define an ARGB image with a hotspot, move to global coordinates, show and hide) that the
@@ -350,13 +376,13 @@ instructions have never executed. The device model is a reading of the same docu
 - Why: `VmwSvgaCursor` implements every cursor path of 12.5 but nothing above the driver can reach it.
 - Without it: the desktop draws its software cursor; the unit's cursor is tested only through its own class.
 
-## Last check (pass 6)
+## Last check (wave 2c, pass 1, 2026-12-28)
 
-`scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/VMware/Svga --clean`:
+`scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/VMware/Svga`:
 
 ```
-compile x86_64: ok (30 sources, 0 warnings)
-compile aarch64: ok (30 sources, 0 warnings)
+compile x86_64: ok (33 sources, 0 warnings)
+compile aarch64: ok (33 sources, 0 warnings)
 test VmwSvgaDefinitionsTest: passed
 test VmwSvgaIdentifyTest: passed
 test VmwSvgaFifoTest: passed
@@ -370,6 +396,7 @@ test VmwSvgaGmrTest: passed
 test VmwSvgaMobLifeTest: passed
 test VmwSvgaSurfaceTest: passed
 test VmwSvga3dTest: passed
+test VmwSvgaDxStateTest: passed
 test VmwSvgaLegacyDisplayTest: passed
 test VmwSvgaScreensTest: passed
 test VmwSvgaDisplayTest: passed
@@ -379,6 +406,7 @@ test VmwSvgaDevicePumpTest: passed
 test VmwSvgaRegistrationTest: passed
 test VmwSvgaOverlayTest: passed
 test VmwSvgaBackdoorTest: passed
+test VmwSvgaGraphicsTest: passed
 driver-unit-check: VmwSvga passed
 ```
 
@@ -396,7 +424,7 @@ Tests (all under ASan and UBSan through the check script):
 | Test | Threads | Also clean under `-fsanitize=thread` (review, 2026-12-23) |
 |---|---|---|
 | VmwSvgaDefinitionsTest, VmwSvgaCommandStreamTest, VmwSvgaMobTest, VmwSvgaSurfaceLayoutTest, VmwSvgaDevicePumpTest | no | - |
-| VmwSvgaIdentifyTest, VmwSvgaFifoTest, VmwSvgaEnableTest, VmwSvgaIrqFenceTest, VmwSvgaCommandBufferTest, VmwSvgaGmrTest, VmwSvgaMobLifeTest, VmwSvgaSurfaceTest, VmwSvga3dTest, VmwSvgaLegacyDisplayTest, VmwSvgaScreensTest, VmwSvgaDisplayTest, VmwSvgaCursorTest, VmwSvgaDeviceTest, VmwSvgaRegistrationTest, VmwSvgaOverlayTest, VmwSvgaBackdoorTest | yes (the interrupt thread half, and test threads where named) | yes |
+| VmwSvgaIdentifyTest, VmwSvgaFifoTest, VmwSvgaEnableTest, VmwSvgaIrqFenceTest, VmwSvgaCommandBufferTest, VmwSvgaGmrTest, VmwSvgaMobLifeTest, VmwSvgaSurfaceTest, VmwSvga3dTest, VmwSvgaDxStateTest (new in wave 2c; TSan clean in the 2026-12-29 review), VmwSvgaGraphicsTest, VmwSvgaLegacyDisplayTest, VmwSvgaScreensTest, VmwSvgaDisplayTest, VmwSvgaCursorTest, VmwSvgaDeviceTest, VmwSvgaRegistrationTest, VmwSvgaOverlayTest, VmwSvgaBackdoorTest | yes (the interrupt thread half, and test threads where named) | yes |
 
 The check script has no TSan mode: build a test with the flags of `tests/run_host_tests.sh`, `-fsanitize=address,undefined` replaced by
 `-fsanitize=thread`, and the sources of `python3 -I scripts/driver_units.py test-command <Test> --unit src/Hardware/GraphicsProcessingUnit/VMware/Svga`.

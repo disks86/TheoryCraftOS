@@ -54,8 +54,10 @@ void engine_ids() {
   CHECK(is(nv_turing_fault_engine(tu, 0x2f), Src::Unknown));   // TU102 stops at HOST14
   CHECK(is(nv_turing_fault_engine(tu, 0x40), Src::Graphics));
   CHECK(is(nv_turing_fault_engine(tu, 0x82), Src::Bar1, 2));
-  CHECK(is(nv_turing_fault_engine(tu, 0x83), Src::Unknown));
+  CHECK(is(nv_turing_fault_engine(tu, 0xbf), Src::Bar1, 63));   // TU102 dev_fault.h: BAR1_FN0-63 at 0x80-0xbf
   CHECK(is(nv_turing_fault_engine(tu, 0xc0), Src::Bar2));
+  CHECK(is(nv_turing_fault_engine(tu, 0xff), Src::Bar2, 63));   // BAR2_FN0-63 at 0xc0-0xff
+  CHECK(is(nv_turing_fault_engine(tu, 0x41), Src::Unknown));    // between GRAPHICS and BAR1
   CHECK(is(nv_turing_fault_engine(tu, 0x1f), Src::Physical));
   CHECK(is(nv_turing_fault_engine(tu, 0x04), Src::Unknown));   // FLA arrives with GA100
   CHECK(is(nv_turing_fault_engine(tu, 0x00), Src::Unknown));

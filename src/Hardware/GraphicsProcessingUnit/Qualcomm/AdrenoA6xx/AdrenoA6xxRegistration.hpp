@@ -37,21 +37,25 @@
 //   7. the device core (AdrenoA6xxGpu::start: ring memory, power up, hw_init), then the interrupt line (polled when it cannot be attached).
 // A failure at any step undoes the earlier ones; status() names the step.
 //
-// What it offers: probe() (identification; no VRAM of its own, no temperature sensor in the GPU block, 15.7), and the MSM parameters of section 17
-// through get_param(). graphics_device() is not offered yet (status file, I4).
+// What it offers: probe() (identification; no VRAM of its own, no temperature sensor in the GPU block, 15.7), the MSM parameters of section 17
+// through get_param(), open_file(): one AdrenoA6xxFile per open render-node file (the MSM ioctls of section 17), and shader_backend(): the
+// Ir3 compiler of the chip (null for a chip the Ir3 unit does not know). graphics_device() is not offered yet (status file, I4b).
 #pragma once
 #include <stdint.h>
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxFile.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxFirmware.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxGpu.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxGraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxParams.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxPower.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxProbe.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxSpeedBin.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream/AdrenoCsSmmu.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/Ir3/AdrenoIr3Compiler.hpp"
 #include "Utility/FixedString.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -111,6 +115,12 @@ class AdrenoA6xxInstance final : public driver::IDriverInstance {
   [[nodiscard]] bool suspend() override;
   [[nodiscard]] bool resume() override;
   IGpuProbe* probe() override { return started_ ? &probe_ : nullptr; }
+  gpu::IShaderBackend* shader_backend() override { return started_ ? backend_.get() : nullptr; }
+#if defined(ADRENO_A6XX_GRAPHICS_DEVICE)
+  // The 3D device (AdrenoA6xxGraphicsDevice on ring 0), made at start() for a chip with Mesa device-table and Ir3 rows; none on AArch64, whose
+  // kernel cannot build the interface (status file, integration request).
+  graphics::IGraphicsDevice* graphics_device() override { return started_ ? graphics_.get() : nullptr; }
+#endif
 
   // MSM GET_PARAM (17). NoEnt / Inval as AdrenoA6xxParams says; Inval before start().
   [[nodiscard]] adreno_cs::uapi::Err get_param(const adreno_cs::uapi::ParamArgs& args, const adreno_cs::uapi::FileState& file, uint64_t* value);
@@ -128,10 +138,18 @@ class AdrenoA6xxInstance final : public driver::IDriverInstance {
   void close_process_space(UniquePointer<adreno_cs::AdrenoCsAddressSpace>& space);
   uint32_t process_spaces() const;
 
+  // A render-node file (17) over this device: `user` reads and writes the process's memory, `sync` resolves its sync files and syncobjs (may be
+  // null: the fence flags then answer Inval). Each file gets its own context id. Empty before start() or when memory ran out. Every file must be
+  // closed (destroyed) before stop().
+  [[nodiscard]] UniquePointer<AdrenoA6xxFile> open_file(IAdrenoA6xxUserMemory& user, IAdrenoA6xxSync* sync, bool perfmon_capable, bool privileged);
+  // SYSPROF 2 holds (suspend() refuses while any is held).
+  uint32_t awake_holds() const { return __atomic_load_n(&awake_holds_, __ATOMIC_ACQUIRE); }
+
   // For the tests and the integrator's tools.
   AdrenoA6xxGpu* gpu() { return gpu_.get(); }
   const GpuDescription& description() const { return description_; }
   const AdrenoA6xxWrapperPower* wrapper_power() const { return power_.get(); }
+  const AdrenoA6xxRgmuPower* rgmu_power() const { return rgmu_power_.get(); }
   const adreno_gmu::SpeedBin& speed_bin() const { return speed_bin_; }
   bool interrupt_attached() const { return irq_attached_; }
   // The device-tree blob the platform bus was built from, for what the bus does not describe (the `speed_bin` cell). By default the UEFI
@@ -147,6 +165,7 @@ class AdrenoA6xxInstance final : public driver::IDriverInstance {
   [[nodiscard]] bool map_windows();
   [[nodiscard]] bool attach_smmu();
   [[nodiscard]] bool read_speed_bin_fuse();
+  [[nodiscard]] bool make_power(const adreno_gmu::FrequencyTable& table, IAdrenoA6xxPower** out);
   [[nodiscard]] bool fail(const char* why, const char* detail = nullptr);
   void tear_down();
   // The process spaces flush the context TLB through this, so a space a file keeps across a stop() never reaches a bank that is gone.
@@ -154,6 +173,28 @@ class AdrenoA6xxInstance final : public driver::IDriverInstance {
    public:
     explicit ProcessTlb(AdrenoA6xxInstance& instance) : instance_(instance) {}
     [[nodiscard]] bool flush_tlb() override;
+
+   private:
+    AdrenoA6xxInstance& instance_;
+  };
+  // IAdrenoA6xxFileHost for the files: the device's GPU, parameters and process spaces. The timeouts' monotonic clock is the driver time source.
+  class FileHost final : public IAdrenoA6xxFileHost {
+   public:
+    explicit FileHost(AdrenoA6xxInstance& instance) : instance_(instance) {}
+    Properties properties() const override;
+    [[nodiscard]] adreno_cs::uapi::Err get_param(const adreno_cs::uapi::ParamArgs& args, const adreno_cs::uapi::FileState& file, uint64_t* value) override {
+      return instance_.get_param(args, file, value);
+    }
+    [[nodiscard]] adreno_cs::VmStatus open_process_space(adreno_cs::uapi::FileState& file, UniquePointer<adreno_cs::AdrenoCsAddressSpace>* out) override {
+      return instance_.open_process_space(file, out);
+    }
+    void close_process_space(UniquePointer<adreno_cs::AdrenoCsAddressSpace>& space) override { instance_.close_process_space(space); }
+    [[nodiscard]] GpuStatus submit(const AdrenoA6xxSubmission& job, uint64_t* fence) override;
+    [[nodiscard]] driver::FenceStatus wait(uint64_t fence, uint64_t timeout_us) override;
+    driver::FenceTimeline& timeline() override { return instance_.gpu_->timeline(); }
+    uint64_t monotonic_ns() override;
+    void hold_awake(bool hold) override;
+    AdrenoA6xxPerfcntrs* perfcntrs() override { return instance_.gpu_ ? &instance_.gpu_->perfcntrs() : nullptr; }
 
    private:
     AdrenoA6xxInstance& instance_;
@@ -180,11 +221,23 @@ class AdrenoA6xxInstance final : public driver::IDriverInstance {
   mutable kernel::Mutex vm_mutex_;
   List<const adreno_cs::AdrenoCsAddressSpace*> process_spaces_;
   ProcessTlb process_tlb_{*this};
+  FileHost file_host_{*this};
+  uint32_t next_context_id_ = 16;   // file contexts (the kernel's own submits use small ids)
+  uint32_t awake_holds_ = 0;
   bool coherent_walk_ = false;
   adreno_gmu::AdrenoGmuSqe sqe_;
   bool sqe_loaded_ = false;
   UniquePointer<AdrenoA6xxWrapperPower> power_;
+  // The A612 on an RGMU node (15.2 "RGMU"): its image (kept for every boot), the RGMU power and the OOB vote of hw_init.
+  ByteBuffer rgmu_firmware_;
+  UniquePointer<AdrenoA6xxRgmuPower> rgmu_power_;
+  adreno_gmu::AdrenoGmuOob oob_;
   UniquePointer<AdrenoA6xxGpu> gpu_;
+  UniquePointer<adreno_ir3::AdrenoIr3ShaderBackend> backend_;   // made at start(), freed at stop()
+#if defined(ADRENO_A6XX_GRAPHICS_DEVICE)
+  UniquePointer<AdrenoA6xxDeviceQueue> graphics_queue_;          // made at start(), freed at stop() before the GPU memory
+  UniquePointer<AdrenoA6xxGraphicsDevice> graphics_;
+#endif
   UbwcProgram ubwc_{};
   adreno_gmu::SpeedBin speed_bin_{};
   ConstByteView device_tree_{};
@@ -198,6 +251,10 @@ class AdrenoA6xxInstance final : public driver::IDriverInstance {
 };
 
 // The factory: an empty pointer for a node that is no A6xx of the catalog (or when a required service is missing).
+// The Ir3 compiler of a chip, as a running instance offers it through shader_backend(). Null when the Ir3 unit does not know the chip id
+// (A605, A608, A613 have no rows there either) or memory ran out.
+UniquePointer<adreno_ir3::AdrenoIr3ShaderBackend> make_shader_backend(allocators::IAllocator& allocator, uint32_t chip_id);
+
 UniquePointer<driver::IDriverInstance> create_adreno_a6xx(const driver::DriverBindContext& context);
 void register_adreno_a6xx(driver::DriverRegistry& registry);
 

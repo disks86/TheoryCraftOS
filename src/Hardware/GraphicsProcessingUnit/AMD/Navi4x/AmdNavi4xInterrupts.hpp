@@ -101,6 +101,8 @@ class IAmdNavi4xIrqSink {
   virtual void sdma_user_fence(const IrqDecoded& irq) = 0;
   virtual void vm_fault(const VmFaultReport& report) = 0;
   virtual void ras(const amd_core::IvEntry& iv) = 0;   // ECC (DF) and the ATHUB fatal-error event (BIF 0x61)
+  // After every pass over the IH rings (15.8: the ATHUB fatal-error status is checked here, not in its handler).
+  virtual void ring_pass_done() {}
 
  protected:
   constexpr IAmdNavi4xIrqSink() = default;

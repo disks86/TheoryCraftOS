@@ -77,6 +77,44 @@ SqeLoadReport load_sqe(driver::IFirmwareSource* source, allocators::IAllocator& 
   return report;
 }
 
+const char* rgmu_load_name(RgmuLoad status) {
+  switch (status) {
+    case RgmuLoad::Ok: return "ok";
+    case RgmuLoad::NotRgmu: return "no RGMU image for this chip";
+    case RgmuLoad::NoSource: return "no firmware source";
+    case RgmuLoad::NotFound: return "not found";
+    case RgmuLoad::BadImage: return "not a raw RGMU image";
+  }
+  return "unknown";
+}
+
+RgmuLoadReport load_rgmu_firmware(driver::IFirmwareSource* source, const ChipInfo& chip, ByteBuffer& out) {
+  RgmuLoadReport report;
+  out.clear();
+  report.name = chip.entry ? chip.entry->gmu_firmware : nullptr;
+  if (!chip.entry || !chip.gmu || chip.gmu->power != adreno_gmu::PowerControl::Rgmu || !report.name) [[unlikely]] {
+    report.status = RgmuLoad::NotRgmu;
+    return report;
+  }
+  if (!source) [[unlikely]] {
+    report.status = RgmuLoad::NoSource;
+    return report;
+  }
+  if (!adreno_gmu::read_firmware(*source, StringView(report.name), out, &report.lookup)) [[unlikely]] {
+    out.clear();
+    report.status = RgmuLoad::NotFound;
+    return report;
+  }
+  adreno_gmu::AdrenoGmuImage image;
+  if (image.parse_raw(out.view()) != adreno_gmu::GmuImageStatus::Ok) [[unlikely]] {
+    out.clear();
+    report.status = RgmuLoad::BadImage;
+    return report;
+  }
+  report.status = RgmuLoad::Ok;
+  return report;
+}
+
 adreno_gmu::SpeedBinStatus read_speed_bin(adreno_gmu::AdrenoGmuRegisterMap& map, const ChipInfo& chip, const ConstByteView* cell, adreno_gmu::SpeedBin* out) {
   return adreno_gmu::read_speed_bin(map, *chip.gmu, cell, chip.entry->speed_bins, out);
 }

@@ -98,7 +98,7 @@ struct HubConfig {
   uint64_t fb_start = 0, fb_end = 0;        // the video-memory window (end inclusive)
   uint64_t agp_start = 0xFFFFFFFFFFFFull;   // no AGP aperture: bottom above top
   uint64_t agp_end = 0;
-  uint64_t gart_pde = 0;                    // the GART table's MC address | VALID
+  uint64_t gart_pde = 0;                    // the GART table's physical address | VALID (Navi1x.md 9.3 step 1)
   uint64_t gart_start = 0, gart_end = 0;    // the GART window (end inclusive, 4 KiB aligned start)
   uint64_t scratch_page = 0;                // SYSTEM_APERTURE_DEFAULT_ADDR
   uint64_t dummy_page = 0;                  // PROTECTION_FAULT_DEFAULT_ADDR

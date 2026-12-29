@@ -64,7 +64,7 @@ class AdrenoA8xxGpuMemory final : public adreno_gmu::IAdrenoGmuGpuMemory {
   // A buffer of `bytes` (rounded up to a page) with adreno_cs::kMap* `flags`. `out` is cleared on failure.
   [[nodiscard]] GpuMemoryStatus allocate(uint64_t bytes, uint32_t flags, adreno_gmu::GpuBuffer* out);
   // Unmaps and frees a buffer from allocate(). BadArgument when it is not one of this object's.
-  GpuMemoryStatus free(const adreno_gmu::GpuBuffer& buffer);
+  [[nodiscard]] GpuMemoryStatus free(const adreno_gmu::GpuBuffer& buffer);
   void release_all();
   uint32_t live() const;
 

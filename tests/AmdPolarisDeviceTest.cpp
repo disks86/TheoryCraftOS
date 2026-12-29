@@ -21,6 +21,7 @@
 // them, bus mastering, MSI (or polling without a capability), the engines up, suspend / resume / stop, and the failures: a missing image
 // (named in the status), no ROM, no doorbell BAR, an engine step that fails (everything given back).
 #include <stdio.h>
+#include <atomic>
 #include <string.h>
 #include <map>
 #include <mutex>
@@ -227,6 +228,56 @@ void test_start_and_power() {
   instance->stop();
 }
 
+// Section 12 through the device: the display engine starts after the engines when the board's VBIOS describes a display, stops on
+// suspend and comes back on resume; a VBIOS without the display tables leaves the GPU running headless; Topaz has none.
+void test_display() {
+  {
+    Rig rig;   // the standard board: FirmwareInfo without a crystal
+    UniquePointer<driver::IDriverInstance> instance = rig.make();
+    CHECK(instance && instance->start());
+    if (!instance) return;
+    AmdPolarisDevice* device = device_of(instance);
+    CHECK(strcmp(instance->status(), "running") == 0);
+    CHECK(device->display_engine() != nullptr);
+    CHECK(device->display_status() == DisplayEngineStatus::NoFirmwareInfo);
+    CHECK(!device->display_engine()->started());
+    instance->stop();
+    CHECK(device->display_engine() == nullptr);
+  }
+  Rig rig;
+  rig.set_bios(polaris10_bios(true, true, true));
+  UniquePointer<driver::IDriverInstance> instance = rig.make();
+  CHECK(static_cast<bool>(instance));
+  if (!instance) return;
+  AmdPolarisDevice* device = device_of(instance);
+  std::atomic<int> heard{0};
+  device->set_display_listener([](void* context, const DisplayInterrupt&, bool) { ++*static_cast<std::atomic<int>*>(context); }, &heard);
+  CHECK(instance->start());
+  CHECK(device->display_status() == DisplayEngineStatus::Done);
+  AmdPolarisDisplayEngine* display = device->display_engine();
+  CHECK(display != nullptr && display->started());
+  if (!display) return;
+  const DisplayEngineReport report = display->report();
+  CHECK_EQ(report.connectors, 1);
+  CHECK_EQ(report.crystal_khz, 27000);
+  CHECK_EQ(report.default_dispclk_khz, 700000);
+  CHECK_EQ(report.hpd_pins, 1);
+  CHECK_EQ((rig.gpu.peek(0x189A) >> 28) & 1, 1);   // HPD1_DC_HPD_CONTROL.DC_HPD_EN (DCE 11.2)
+  bool connected = true;
+  CHECK(display->connected(0, &connected) == DisplayEngineStatus::Done && !connected);
+  // 15.7: off on suspend, the whole sequence again on resume.
+  CHECK(instance->suspend());
+  CHECK(!display->started());
+  CHECK_EQ((rig.gpu.peek(0x189A) >> 28) & 1, 0);
+  CHECK(instance->resume());
+  CHECK(device->display_status() == DisplayEngineStatus::Done);
+  CHECK(device->display_engine() == display && display->started());
+  CHECK_EQ((rig.gpu.peek(0x189A) >> 28) & 1, 1);
+  instance->stop();
+  CHECK(device->display_engine() == nullptr);
+  CHECK_EQ(rig.arena.live_device_allocations(), 0);
+}
+
 void test_regulator_board() {
   Rig rig;
   rig.pci.revision = 0xC7;
@@ -355,6 +406,7 @@ void test_failures() {
 int main() {
   test_start_and_power();
   test_regulator_board();
+  test_display();
   test_no_msi_and_no_lines();
   test_failures();
   if (g_failed) {

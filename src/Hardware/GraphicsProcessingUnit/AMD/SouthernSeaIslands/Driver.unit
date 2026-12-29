@@ -4,6 +4,9 @@ name: AmdSi
 register: hardware::amd_si::register_amd_si
 arch: all
 needs: src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu
+needs: src/Hardware/GraphicsProcessingUnit/AMD/AtomBios
+# AmdSiInfo implements the AmdgpuCore unit's INFO interfaces (AmdCoreInfo.hpp, AmdCoreUapi.hpp) through its headers only: no
+# AmdgpuCore code is called, so the kernel image does not need that unit's sources (its test links AmdCoreInfo.cpp to run the queries).
 
 source: AmdSiChip.cpp
 source: AmdSiRegisterAccess.cpp
@@ -17,14 +20,20 @@ source: AmdSiPageTables.cpp
 source: AmdSiMcMap.cpp
 source: AmdSiIh.cpp
 source: AmdSiPm4.cpp
+source: AmdSiCommandCheck.cpp
 source: AmdSiRlc.cpp
 source: AmdSiRlcBuffers.cpp
+source: AmdSiGating.cpp
 source: AmdSiCp.cpp
 source: AmdSiGfx.cpp
 source: AmdSiClearState.cpp
 source: AmdSiRing.cpp
 source: AmdSiFence.cpp
 source: AmdSiCompute.cpp
+source: AmdSiDispatch.cpp
+source: AmdSiDraw.cpp
+source: AmdSiQuery.cpp
+source: AmdSiDescriptors.cpp
 source: AmdSiDmaPackets.cpp
 source: AmdSiDma.cpp
 source: AmdSiReset.cpp
@@ -32,7 +41,10 @@ source: AmdSiSurface.cpp
 source: AmdSiDmaSubwindow.cpp
 source: AmdSiPcie.cpp
 source: AmdSiBaco.cpp
+source: AmdSiVideoClocks.cpp
 source: AmdSiEngines.cpp
+source: AmdSiInfo.cpp
+source: AmdSiVbios.cpp
 source: AmdSiDevice.cpp
 source: AmdSiRegistration.cpp
 
@@ -47,6 +59,7 @@ test: AmdSiVmTest tests/AmdSiVmTest.cpp tests/HostThreads.cpp src/Hardware/Graph
 test: AmdSiPageTablesTest tests/AmdSiPageTablesTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiVm.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiVram.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiPageTables.cpp -pthread
 test: AmdSiIhTest tests/AmdSiIhTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiVm.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiVram.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiPageTables.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiIh.cpp -pthread
 test: AmdSiPm4Test tests/AmdSiPm4Test.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiPm4.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.cpp -pthread
+test: AmdSiCommandCheckTest tests/AmdSiCommandCheckTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiPm4.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiCommandCheck.cpp -pthread
 test: AmdSiCpTest tests/AmdSiCpTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
 test: AmdSiGfxTest tests/AmdSiGfxTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
 test: AmdSiClearStateTest tests/AmdSiClearStateTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiPm4.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiClearState.cpp -pthread
@@ -61,5 +74,11 @@ test: AmdSiDmaSubwindowTest tests/AmdSiDmaSubwindowTest.cpp tests/HostThreads.cp
 test: AmdSiComputeTest tests/AmdSiComputeTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
 test: AmdSiFenceTest tests/AmdSiFenceTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiVm.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiVram.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiPageTables.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiPm4.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiClearState.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRing.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiIh.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiFence.cpp -pthread
 test: AmdSiRlcBuffersTest tests/AmdSiRlcBuffersTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: AmdSiGatingTest tests/AmdSiGatingTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: AmdSiDispatchTest tests/AmdSiDispatchTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
 test: AmdSiDeviceTest tests/AmdSiDeviceTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
 test: AmdSiDevicePumpTest tests/AmdSiDeviceTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -DAMDSI_DEVICE_PUMP
+test: AmdSiInfoTest tests/AmdSiInfoTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiSmc.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiFirmware.cpp src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwHeader.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiInfo.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreInfo.cpp src/Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreUapi.cpp -pthread
+test: AmdSiVbiosTest tests/AmdSiVbiosTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp -pthread
+test: AmdSiDrawTest tests/AmdSiDrawTest.cpp tests/HostThreads.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiChip.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiPm4.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiRegisterAccess.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiClearState.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDraw.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiQuery.cpp src/Hardware/GraphicsProcessingUnit/AMD/SouthernSeaIslands/AmdSiDescriptors.cpp -pthread
+test: AmdSiVideoClocksTest tests/AmdSiVideoClocksTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @needs @driver src/Hardware/Bus/Pci/PciMsi.cpp

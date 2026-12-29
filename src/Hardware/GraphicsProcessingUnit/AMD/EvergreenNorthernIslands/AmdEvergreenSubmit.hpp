@@ -121,6 +121,14 @@ class AmdEvergreenRingPackets final : public amd_radeon::IAmdRadeonCpPackets {
   uint32_t fence_words(amd_radeon::RingIndex index) const;
   // 13.1: the UVD ring's packets (RadeonKmsCore's AmdRadeonUvdPackets) once UVD is up; null: calls on the UVD ring are refused.
   void set_uvd_packets(amd_radeon::IAmdRadeonCpPackets* uvd) { uvd_ = uvd; }
+  // 13.2 (Aruba): the two VCE rings' packets (RadeonKmsCore's AmdRadeonVcePackets, one per ring for its fence slot) once VCE is up;
+  // null: calls on that ring are refused. `ring` 0 is Vce1, 1 is Vce2.
+  void set_vce_packets(uint32_t ring, amd_radeon::IAmdRadeonCpPackets* vce) {
+    if (ring < 2) vce_[ring] = vce;
+  }
+  // The VCE command sizes (RadeonKmsCore.md 13.2: IB = command, address low, address high, size; fence = command, address low,
+  // address high, sequence, trap, end).
+  static constexpr uint32_t kVceIbWords = 4, kVceFenceWords = 6;
 
  private:
   bool gfx(amd_radeon::RingIndex index) const;
@@ -131,7 +139,12 @@ class AmdEvergreenRingPackets final : public amd_radeon::IAmdRadeonCpPackets {
 
   AmdEvergreenChip chip_;
   RingPacketConfig config_;
+  amd_radeon::IAmdRadeonCpPackets* vce(amd_radeon::RingIndex index) const {
+    return index == amd_radeon::RingIndex::Vce1 ? vce_[0] : index == amd_radeon::RingIndex::Vce2 ? vce_[1] : nullptr;
+  }
+
   amd_radeon::IAmdRadeonCpPackets* uvd_ = nullptr;
+  amd_radeon::IAmdRadeonCpPackets* vce_[2] = {};
   uint32_t refused_ = 0;
 };
 

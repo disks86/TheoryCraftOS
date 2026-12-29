@@ -18,7 +18,7 @@
 
 // Host tests only: a whole Xe-HPG / Xe-LPG card for the device and registration tests (DriverArchitecture.md 7.2): the configuration
 // space (FakeIntelXeHpgPci.hpp), BAR 0 (FakeIntelXeHpgGt.hpp) with the interrupt tree (FakeIntelXeHpgIrq.hpp) and the reset registers
-// (FakeIntelXeHpgReset.hpp) of every engine, the GGTT half of BAR 0, the BAR 2 window the scratch page is cleared through, the DMA arena,
+// (FakeIntelXeHpgReset.hpp) and the execlist port (FakeIntelXeHpgExeclist.hpp) of every engine, the GGTT half of BAR 0, the BAR 2 window the scratch page is cleared through, the DMA arena,
 // the interrupt lines and the clock. services() lends the models through IRegisterSpaceSource, so that the unit finds its windows as in
 // the kernel (DriverArchitecture.md 3.14).
 //
@@ -34,6 +34,7 @@
 #include <memory>
 #include "DmaArena.hpp"
 #include "FakeDriverTime.hpp"
+#include "FakeIntelXeHpgExeclist.hpp"
 #include "FakeIntelXeHpgGt.hpp"
 #include "FakeIntelXeHpgIrq.hpp"
 #include "FakeIntelXeHpgPci.hpp"
@@ -52,23 +53,27 @@ class FakeXeHpgBoard {
   // `device_id` 0x56A0 (DG2-G10) or a Meteor Lake ID; `bar2_bytes` the size of BAR 2.
   FakeXeHpgBoard(uint16_t device_id, uint64_t bar2_bytes)
       : bar0(time), irq(bar0.regs), pci(device_id, kBar0, kBar0Bytes, kBar2, bar2_bytes), gtt("gtt", 8ull << 20), spaces_(*this),
-        primary_reset(bar0.regs, 0), media_reset(bar0.regs, kMedia) {
+        primary_reset(bar0.regs, 0), media_reset(bar0.regs, kMedia), execlists(bar0.regs, gtt) {
     const bool mtl = device_id >= 0x7D00;
     if (mtl) {
       bar0.configure_mtl();
       // The media GT's engines: VCS0, VCS2, VECS0 (configure_mtl); the primary GT's RCS0, BCS0, CCS0.
       for (auto [base, bit] : {std::pair<uint32_t, uint32_t>{0x2000, 1u << 1}, {0x22000, 1u << 2}, {0x1a000, 1u << 1}}) {
         primary_reset.add_engine(base, bit);
+        execlists.install(base, base);
       }
       for (auto [base, bit] : {std::pair<uint32_t, uint32_t>{kMedia + 0x1c0000, 1u << 5}, {kMedia + 0x1d0000, 1u << 7},
                                {kMedia + 0x1c8000, 1u << 13}}) {
         media_reset.add_engine(base, bit);
+        // The media GT's engine registers are not moved by 0x380000 (only its GT registers below 0x40000 are, 3.3).
+        execlists.install(base - kMedia, base - kMedia);
       }
     } else {
       bar0.configure_dg2_g10();
       for (auto [base, bit] : {std::pair<uint32_t, uint32_t>{0x2000, 1u << 1}, {0x22000, 1u << 2}, {0x1a000, 1u << 1},
                                {0x1c0000, 1u << 5}, {0x1d0000, 1u << 7}, {0x1c8000, 1u << 13}, {0x1d8000, 1u << 14}}) {
         primary_reset.add_engine(base, bit);
+        execlists.install(base, base);
       }
       bar0.regs.poke(0x145978, 55);   // PACKAGE_TEMPERATURE
     }
@@ -133,6 +138,7 @@ class FakeXeHpgBoard {
  public:
   FakeXeHpgReset primary_reset;
   FakeXeHpgReset media_reset;
+  FakeXeHpgExeclists execlists;
 };
 
 }  // namespace xehpgtest

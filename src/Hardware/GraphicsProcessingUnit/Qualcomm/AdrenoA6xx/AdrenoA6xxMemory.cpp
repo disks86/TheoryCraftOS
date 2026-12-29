@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxMemory.hpp"
+#include "Utility/ByteStream.hpp"
 
 namespace hardware::adreno_a6xx {
 
@@ -180,6 +181,15 @@ void AdrenoA6xxRingMemory::release() {
   memptrs_buffer_ = adreno_gmu::GpuBuffer{};
   ring_ = adreno_cs::Ring();
   memptrs_ = adreno_cs::Memptrs();
+}
+
+uint32_t AdrenoA6xxRingMemory::perfcntr_fence() const {
+  if (!memory_) [[unlikely]] return 0;
+  memptrs_.invalidate();
+  ByteReader in(memptrs_buffer_.host);
+  (void)in.skip(adreno_cs::kMemptrsPerfcounterFence);
+  const uint32_t value = in.le32();
+  return in.ok() ? value : 0;
 }
 
 void AdrenoA6xxRingMemory::zero_shadow() {

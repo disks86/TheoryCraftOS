@@ -27,7 +27,7 @@ bool retry(AmdNavi4xMmio& mmio, uint64_t timeout_us, Step&& step) {
   const uint64_t start = mmio.time().now_us();
   for (;;) {
     if (step()) return true;
-    if (mmio.time().now_us() - start >= timeout_us) return false;
+    if (mmio.time().now_us() - start >= timeout_us) [[unlikely]] return false;
     mmio.delay_us(kPollIntervalUs);
   }
 }

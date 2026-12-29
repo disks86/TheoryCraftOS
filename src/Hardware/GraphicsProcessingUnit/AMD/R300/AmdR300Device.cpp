@@ -69,6 +69,12 @@ void AmdR300Device::Events::hotplug(uint32_t pins) {
   if (pins != 0) __atomic_add_fetch(&owner_.hotplug_events_, 1u, __ATOMIC_ACQ_REL);
 }
 
+void AmdR300Device::Events::audio_format(uint32_t encoders) {
+  // Thread context. A late event after the block went off (NotActive) or a source the block cannot describe (BadSource, the old
+  // format stays programmed) leaves nothing to do.
+  if ((encoders & 1u) != 0) (void)owner_.audio_.format_changed();
+}
+
 AmdR300Device::AmdR300Device(const AmdR300Chip& chip, const DeviceEnvironment& environment)
     : environment_(environment),
       allocator_(*environment.allocator),
@@ -83,7 +89,10 @@ AmdR300Device::AmdR300Device(const AmdR300Chip& chip, const DeviceEnvironment& e
       irq_(access_),
       events_(*this),
       common_irq_(irq_, events_),
-      microcode_(*environment.allocator) {}
+      audio_(access_, irq_),
+      microcode_(*environment.allocator) {
+  audio_.connect(&common_irq_);
+}
 
 const char* AmdR300Device::status() const { return device_error_name(error_); }
 
@@ -281,8 +290,8 @@ DeviceError AmdR300Device::startup(bool resume) {
   // Steps 10 and 11.
   error = start_cp();
   if (error != DeviceError::None) [[unlikely]] return error;
-  // Step 12, the HDMI audio block of RS600/RS690/RS740, is initialised by mode setting (R300.md 13 points to DisplayCore): L6 in the
-  // status file. Until then its interrupt stays disabled and the block as the BIOS left it.
+  // Step 12: the HDMI audio block of RS600/RS690/RS740 (codec off, nothing routed until a mode set asks for audio).
+  if (chip.has_hdmi_block()) (void)audio_.init();   // fails only on chips without the block
   return DeviceError::None;
 }
 
@@ -303,7 +312,8 @@ DeviceError AmdR300Device::start_cp() {
 
 void AmdR300Device::shutdown() {
   // 7.7 step 1 and 2: DC_FINISH on the R420 group, the CP stopped, the write-back no longer used (nothing is written to the chip for
-  // it), interrupts off, the GART off. Bus mastering stays on.
+  // it), interrupts off, the GART off. Bus mastering stays on. RS600/RS690/RS740 shut the HDMI audio block down first.
+  audio_.shutdown();
   if (cp_.running()) {
     if (access_.chip().needs_cp_resync()) (void)cp_.emit_dc_finish();
     (void)cp_.stop();

@@ -45,6 +45,14 @@
 // firmware CCB. A housekeeping thread calls poll() every 10 ms (watchdog, autosuspend, restart requests). Where no thread can be started or the line
 // could not be attached, poll() and every wait of the firmware protocol run the fast routine and pump the deferred work themselves.
 //
+// services    (PowerVrRogue.FirmwareServices.md) partial-render buffers: created through the device, their firmware requests (FWCCB ZSBUFFER_BACKING /
+//             UNBACKING) recorded by the deferred work and answered by the housekeeping (back or unback, MMU flush, the *_UPDATE reply), CLEANUP type
+//             ZSBUFFER on destruction; SLCFLUSHINVAL of a context or a range, waited for, POLL_FAILURE an error; the register-configuration lists
+//             (REGCONFIG ADD / CLEAR / ENABLE / DISABLE under the DDK's rules, replayed after a hard reset has zeroed them); time correlation (an entry
+//             after every firmware boot and every kTimeCorrPeriodUs while powered); a core clock change in the DDK's order (force idle, closing entry,
+//             the SoC clock, runtime_cfg, new entry, CORECLKSPEEDCHANGE with the power-sync handshake, cancel idle); and the multicore registers read
+//             at start on GPU_MULTICORE_SUPPORT cores.
+//
 // Lock order: mutex_ (start, stop, power, resets, poll) -> the runtime's KCCB mutex or FWCCB mutex. The deferred routine takes only the FWCCB mutex, so
 // it may run from a wait inside mutex_. The fast routine takes no lock.
 #pragma once
@@ -54,6 +62,7 @@
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFreeListRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwImage.hpp"
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwRuntime.hpp"
+#include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueFwServices.hpp"
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRogueObjects.hpp"
 #include "Hardware/GraphicsProcessingUnit/Imagination/PowerVrRogue/PvrRoguePower.hpp"
 #include "Kernel/Thread.hpp"
@@ -65,7 +74,9 @@ inline constexpr uint64_t kAutosuspendUs = 50'000;      // section 15: runtime P
 inline constexpr uint64_t kWatchdogPeriodUs = 500'000;  // section 15
 inline constexpr uint32_t kWatchdogStallLimit = 2;
 inline constexpr uint64_t kHousekeepingUs = 10'000;
-inline constexpr uint64_t kMinRegisterBytes = 0x10000;  // every register this driver touches lies below 64 KiB (the smallest window, MT8173)
+inline constexpr uint64_t kMinRegisterBytes = 0x10000;
+// FirmwareServices section 5: the DDK adds a time-correlation entry "periodically" without a period in the document; once a second here.
+inline constexpr uint64_t kTimeCorrPeriodUs = 1'000'000;  // every register this driver touches lies below 64 KiB (the smallest window, MT8173)
 
 enum class DeviceError : uint8_t {
   None,
@@ -113,16 +124,23 @@ struct PvrRogueDeviceStatistics {
   uint32_t power_refusals = 0;          // POW answers other than the one asked for
   uint32_t restart_requests = 0;        // FWCCB REQUEST_GPU_RESTART
   uint32_t context_resets = 0;          // FWCCB CONTEXT_RESET_NOTIFICATION (logged, as Linux does)
-  uint32_t fwccb_other = 0;             // every other FWCCB command (ZS buffers, stats, clock changes, page-fault notifications)
+  uint32_t fwccb_other = 0;             // every other FWCCB command (stats, PDVFS clock changes, page-fault notifications, debug dumps)
   uint32_t free_list_failures = 0;      // FREELIST_GROW for an unknown ID, or a free-list reply the KCCB would not take
   uint32_t mmu_flush_failures = 0;
   uint32_t jobs_submitted = 0;
+  uint32_t zs_requests = 0;             // FWCCB ZSBUFFER_BACKING / UNBACKING answered
+  uint32_t zs_failures = 0;             // ... for an unknown ID, beyond the queue, a backing that failed, or a reply the KCCB would not take
+  uint32_t time_correlations = 0;       // entries written
+  uint32_t clock_changes = 0;
+  uint32_t reg_config_replays = 0;      // register-configuration lists sent again after a hard reset (a failed one counts in reg_config_failures)
+  uint32_t reg_config_failures = 0;
 };
 
 class PvrRogueDevice final : public IMmuFlusher, private IFwccbHandler, private IKccbSender {
  public:
   explicit PvrRogueDevice(allocators::IAllocator& allocator)
-      : allocator_(allocator), heap_(allocator), objects_(allocator), image_(allocator), free_lists_(allocator), gpu_objects_(allocator) {}
+      : allocator_(allocator), heap_(allocator), objects_(allocator), image_(allocator), free_lists_(allocator), zs_buffers_(allocator),
+        reg_config_(allocator), gpu_objects_(allocator), locked_flusher_(*this) {}
   ~PvrRogueDevice() { stop(); }
   PvrRogueDevice(const PvrRogueDevice&) = delete;
   PvrRogueDevice& operator=(const PvrRogueDevice&) = delete;
@@ -183,6 +201,30 @@ class PvrRogueDevice final : public IMmuFlusher, private IFwccbHandler, private 
   [[nodiscard]] GpuStatus destroy_context(const PvrRogueContext* context) { return gpu_objects_.destroy_context(context); }
   [[nodiscard]] GpuStatus destroy_free_list(const PvrRogueFreeList* list) { return gpu_objects_.destroy_free_list(list); }
   [[nodiscard]] GpuStatus destroy_hwrt(const PvrRogueHwrtSet* set) { return gpu_objects_.destroy_hwrt(set); }
+  // Partial-render buffers (FirmwareServices section 2): the buffer_id is chosen here; DESTROY as for the other objects (CLEANUP type ZSBUFFER, then the
+  // pages unbacked and freed).
+  [[nodiscard]] GpuStatus create_zs_buffer(const SharedPointer<PvrRogueVmContext>& vm, ZsBufferArgs args, SharedPointer<PvrRogueZsBuffer>* out);
+  [[nodiscard]] GpuStatus destroy_zs_buffer(const PvrRogueZsBuffer* buffer) { return gpu_objects_.destroy_zs_buffer(buffer); }
+  PvrRogueZsBufferRegistry& zs_buffers() { return zs_buffers_; }
+  // SLCFLUSHINVAL (FirmwareServices section 3): the SLC lines of a data-master context (its queue's common context), or of a range; `invalidate` also
+  // invalidates them. The core is powered for it; waited for 1 s. Faulted when the firmware reports a poll failure, TimedOut, Lost, Invalid.
+  [[nodiscard]] GpuStatus flush_slc_context(PvrRogueContext& context, QueueKind queue, bool invalidate);
+  [[nodiscard]] GpuStatus flush_slc_range(uint64_t address, uint64_t size, bool invalidate);
+  // REGCONFIG (FirmwareServices section 4). A broken rule: Busy (the lists are enabled), NoMemory (512 records), Invalid (out of order, a bad type);
+  // reg_config_error() says which. The host keeps the records, so a hard reset (which zeroes the firmware's lists) sends them again.
+  [[nodiscard]] GpuStatus reg_config_add(RegConfigType type, const RegConfigRecord& record);
+  [[nodiscard]] GpuStatus reg_config_clear();
+  [[nodiscard]] GpuStatus reg_config_enable(bool enable);
+  RegConfigError reg_config_error() const { return reg_config_error_; }
+  const PvrRogueRegConfigLists& reg_config() const { return reg_config_; }
+  // Changes the `core` clock (FirmwareServices section 5). NoPower: the SoC would not switch it (power_error() and the power object's step() say why);
+  // BadConfig: 0 or above 32 bits; PowerRefused / PowerTimeout: the firmware would not go idle or did not answer CORECLKSPEEDCHANGE (the clock is then
+  // already changed and written to runtime_cfg).
+  [[nodiscard]] DeviceError set_core_clock(uint64_t hertz);
+  // Multicore registers (FirmwareServices section 6), read at start.
+  const MulticoreInfo& multicore() const { return multicore_; }
+  MulticoreError multicore_error() const { return multicore_error_; }
+
   // SUBMIT_JOBS: see submit_jobs() (PvrRogueJob.hpp) for the statuses; Busy also while the system has the device suspended. The job IDs are this
   // device's (the descriptions' job_id is not used).
   [[nodiscard]] GpuStatus submit(ArrayView<const JobDesc> jobs, ArrayView<SubmittedJob> out, uint32_t* submitted);
@@ -223,6 +265,21 @@ class PvrRogueDevice final : public IMmuFlusher, private IFwccbHandler, private 
   void autosuspend_locked();
   void retire_jobs();
   void collect_locked();
+  // Services.
+  [[nodiscard]] FwStatus flush_mmu_locked(uint32_t flags);
+  void answer_zs_requests_locked();
+  void add_time_correlation_locked();
+  void replay_reg_config_locked();
+  [[nodiscard]] GpuStatus send_service_locked(const FwCommand& command);
+  // The MMU flusher of work done under mutex_ (the housekeeping's ZS buffer requests and cleanups).
+  class LockedFlusher final : public IMmuFlusher {
+   public:
+    explicit LockedFlusher(PvrRogueDevice& device) : device_(device) {}
+    FwStatus flush_mmu(uint32_t flags) override { return device_.flush_mmu_locked(flags); }
+
+   private:
+    PvrRogueDevice& device_;
+  };
 
   allocators::IAllocator& allocator_;
   PvrRogueDeviceConfig config_;
@@ -233,7 +290,10 @@ class PvrRogueDevice final : public IMmuFlusher, private IFwccbHandler, private 
   PvrRogueFwImage image_;
   UniquePointer<PvrRogueFwRuntime> runtime_;
   PvrRogueFreeListRegistry free_lists_;
+  PvrRogueZsBufferRegistry zs_buffers_;
+  PvrRogueRegConfigLists reg_config_;
   PvrRogueObjects gpu_objects_;
+  LockedFlusher locked_flusher_;
   driver::DeferredWork work_;
   kernel::Thread* housekeeping_ = nullptr;
 
@@ -243,6 +303,10 @@ class PvrRogueDevice final : public IMmuFlusher, private IFwccbHandler, private 
   FirmwareName firmware_name_;
   FirmwareProcessor processor_ = FirmwareProcessor::None;
   uint32_t core_clock_hz_ = 0;
+  MulticoreInfo multicore_;
+  MulticoreError multicore_error_ = MulticoreError::None;
+  RegConfigError reg_config_error_ = RegConfigError::None;
+  uint64_t next_time_corr_us_ = 0;
 
   // Shared with the fast routine, the deferred routine and the housekeeping thread (atomics).
   bool started_ = false;
@@ -265,7 +329,7 @@ class PvrRogueDevice final : public IMmuFlusher, private IFwccbHandler, private 
   uint32_t stall_count_ = 0;
   PvrRogueDeviceStatistics stats_;
   uint32_t next_job_id_ = 1;
-  uint32_t restart_requests_ = 0, context_resets_ = 0, fwccb_other_ = 0, free_list_failures_ = 0;  // (atomics: the deferred routine counts them)
+  uint32_t restart_requests_ = 0, context_resets_ = 0, fwccb_other_ = 0, free_list_failures_ = 0, zs_queue_failures_ = 0;  // (atomics: the deferred routine counts them)
 
   FirmwareError firmware_error_ = FirmwareError::None;
   FwMemoryError memory_error_ = FwMemoryError::None;

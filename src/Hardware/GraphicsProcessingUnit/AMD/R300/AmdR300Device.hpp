@@ -45,6 +45,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/R300/AmdR300Access.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R300/AmdR300Agp.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R300/AmdR300Asic.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/R300/AmdR300Audio.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R300/AmdR300Bios.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R300/AmdR300Buffers.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/R300/AmdR300Cp.hpp"
@@ -174,6 +175,9 @@ class AmdR300Device {
   uint32_t fence_scratch() const { return fence_scratch_; }
   AmdR300Access& access() { return access_; }
   AmdR300Irq& irq() { return irq_; }
+  AmdR300Audio& audio() { return audio_; }
+  AmdR300Bios& bios() { return bios_; }
+  allocators::IAllocator& allocator() { return allocator_; }
   AmdR300Cp& cp() { return cp_; }
   AmdR300Buffers& buffers() { return buffers_; }
   AmdR300Surfaces& surfaces() { return surfaces_; }
@@ -185,7 +189,7 @@ class AmdR300Device {
     explicit Events(AmdR300Device& owner) : owner_(owner) {}
     void hotplug(uint32_t pins) override;
     void dp_short_pulse(uint32_t) override {}   // no DisplayPort on these chips (R300.md 12)
-    void audio_format(uint32_t) override {}     // the audio block belongs to mode setting (status file, L6)
+    void audio_format(uint32_t encoders) override;   // the HDMI block of RS600/RS690/RS740 (AmdR300Audio)
     void thermal() override {}                  // no thermal interrupt on these chips (15.2)
 
    private:
@@ -224,6 +228,7 @@ class AmdR300Device {
   AmdR300Irq irq_;
   Events events_;
   amd_radeon::AmdRadeonIrq common_irq_;
+  AmdR300Audio audio_;
   driver::DeferredWork fence_work_;
   Optional<AmdR300Gart> gart_;
   Optional<amd_radeon::AmdRadeonGart> gart_shadow_;

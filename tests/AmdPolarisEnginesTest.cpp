@@ -368,6 +368,12 @@ void test_bring_up() {
   CHECK(started);
   CHECK(b.engines.running());
   CHECK(b.gart_on() && b.ih_on());
+  // 13.4: Polaris 10 has no ACP: nothing of it is touched, no power message is sent.
+  CHECK(b.engines.counters().acp_status == AcpStatus::NotPresent);
+  CHECK(b.gpu.writes_to(acp::kSoftReset).empty());
+  CHECK(b.gpu.writes_to(acp::kControl).empty());
+  for (const auto& message : b.gpu.messages()) CHECK(message.first != 0x138 && message.first != 0x137);
+  CHECK(!b.engines.acp().running());
   // The firmware load: the SMC ran already (no upload), LoadUcodes went out once.
   uint32_t load_ucodes = 0;
   for (const auto& message : b.gpu.messages()) load_ucodes += message.first == 0x254;
@@ -413,6 +419,61 @@ void test_bring_up() {
   CHECK_EQ(b.arena.live_device_allocations(), 0);
   b.engines.stop();   // twice is harmless
   CHECK(!b.engines.recover_graphics());
+}
+
+// 12: the display sources reach the listener with their decoded event; an unlisted source datum is counted and dropped; without a
+// listener the entries are only counted. The entries are written as the IH writes them: into the ring the IH registers name, the write
+// pointer into its shadow.
+void push_ih(Board& b, std::initializer_list<std::pair<uint32_t, uint32_t>> entries) {
+  uint8_t* ring = driver::dma_pointer(uint64_t{b.gpu.peek(reg::kIhRbBase)} << 8);
+  uint8_t* shadow = driver::dma_pointer(uint64_t{b.gpu.peek(reg::kIhRbWptrAddrLo)} | uint64_t{b.gpu.peek(reg::kIhRbWptrAddrHi)} << 32);
+  const uint32_t bytes = 4u << reg::kIhRbCntl_RbSize.take(b.gpu.peek(reg::kIhRbCntl));
+  uint32_t wptr = b.engines.ih().read_pointer();
+  for (const auto& e : entries) {
+    const uint32_t words[4] = {e.first, e.second, 0, 0};
+    memcpy(ring + (wptr & (bytes - 1)), words, sizeof(words));
+    wptr = (wptr + 16) & (bytes - 1);
+  }
+  __atomic_store_n(reinterpret_cast<uint32_t*>(shadow), wptr, __ATOMIC_RELEASE);
+}
+
+void test_display_interrupts() {
+  Board b;
+  std::vector<DisplayInterrupt> seen;
+  b.engines.set_display_listener([](void* context, const DisplayInterrupt& interrupt) {
+    static_cast<std::vector<DisplayInterrupt>*>(context)->push_back(interrupt);
+  }, &seen);
+  CHECK(b.engines.load_firmware(Variants{}) == FirmwareSetStatus::Done);
+  CHECK(b.engines.start(b.config));
+  // D2 page flip, D6 V-update, D3 vertical interrupt 1, hot-plug C, HPD RX F; then D6 with external-timing data 10 (not listed).
+  push_ih(b, {{10, 0}, {17, 0}, {21, 8}, {42, 2}, {42, 11}, {24, 10}});
+  CHECK(b.engines.interrupt_pending());
+  CHECK_EQ(b.engines.process_interrupts(), 6);
+  CHECK_EQ(seen.size(), 5);
+  if (seen.size() == 5) {
+    CHECK(seen[0].kind == DisplayInterruptKind::PageFlip && seen[0].index == 1);
+    CHECK(seen[1].kind == DisplayInterruptKind::VUpdate && seen[1].index == 5);
+    CHECK(seen[2].kind == DisplayInterruptKind::Vertical1 && seen[2].index == 2);
+    CHECK(seen[3].kind == DisplayInterruptKind::Hotplug && seen[3].index == 2);
+    CHECK(seen[4].kind == DisplayInterruptKind::HpdRx && seen[4].index == 5);
+  }
+  EngineCounters counters = b.engines.counters();
+  CHECK_EQ(counters.display_interrupts, 5);
+  CHECK_EQ(counters.display_unrecognised, 1);
+  // The sources survive a suspend and resume, and a stop releases them (a new start attaches them again).
+  b.engines.suspend();
+  CHECK(b.engines.resume());
+  push_ih(b, {{7, 0}});
+  CHECK_EQ(b.engines.process_interrupts(), 1);
+  CHECK_EQ(seen.size(), 6);
+  b.engines.stop();
+  b.engines.set_display_listener(nullptr, nullptr);
+  CHECK(b.engines.start(b.config));
+  push_ih(b, {{8, 0}, {19, 7}});
+  CHECK_EQ(b.engines.process_interrupts(), 2);
+  CHECK_EQ(seen.size(), 6);   // no listener: counted only
+  counters = b.engines.counters();
+  CHECK(counters.display_interrupts >= 2);
 }
 
 // Every step's failure: the stage names it, and the GART, the IH and the memory are given back.
@@ -549,6 +610,7 @@ int main() {
   test_engine_names();
   test_engine_refusals();
   test_bring_up();
+  test_display_interrupts();
   test_bring_up_failures();
   if (g_failed) {
     printf("AmdPolarisEnginesTest: %d failed\n", g_failed.load());

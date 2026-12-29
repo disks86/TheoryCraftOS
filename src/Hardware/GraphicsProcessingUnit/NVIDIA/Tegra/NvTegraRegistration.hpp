@@ -24,6 +24,7 @@
 
 namespace hardware::nv_tegra {
 
+class NvTegraDisplay;
 class NvTegraDrmDevice;
 class NvTegraEngine;
 
@@ -31,6 +32,8 @@ void register_nv_tegra(driver::DriverRegistry& registry);
 ArrayView<const StringView> host1x_compatibles();
 // The DRM device of a running host1x instance of this unit (null for any other instance, or while it is stopped): what the render node opens files on.
 NvTegraDrmDevice* nv_tegra_drm_device(driver::IDriverInstance& instance);
+// The platform display of a host1x instance of this unit (null for any other instance); running() says whether it was built.
+NvTegraDisplay* nv_tegra_display(driver::IDriverInstance& instance);
 // The engine of a running host1x instance that serves `host1x_class` (null: none).
 NvTegraEngine* nv_tegra_engine(driver::IDriverInstance& instance, uint32_t host1x_class);
 

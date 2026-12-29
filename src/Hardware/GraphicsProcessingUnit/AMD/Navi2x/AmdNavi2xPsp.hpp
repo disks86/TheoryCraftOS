@@ -108,6 +108,9 @@ class AmdNavi2xPsp final : public IPspMode1Reset {
   [[nodiscard]] PspFwStatus load(bool in_reset, bool resume, amd_fw::PspLoadReport* report);
   // The suspend of 7.2: TAs, ASD and TMR given back, the ring stopped. The firmware buffer stays for the resume.
   [[nodiscard]] PspFwStatus suspend();
+  // The teardown of init(): the firmware buffer and the file copies given back, the versions forgotten (ready() false). The PSP ring's
+  // own memory stays with AmdFwPsp until the next init() or the destructor. Call suspend() first if the PSP was loaded.
+  void release() { reset_state(); }
   // The PSP's mode-1 reset (FirmwarePspSmu 8.12, 15.9).
   [[nodiscard]] amd_fw::PspStatus mode1_reset() { return psp_status_ = psp_.mode1_reset(); }
   bool psp_mode1_reset() override { return mode1_reset() == amd_fw::PspStatus::Ok; }

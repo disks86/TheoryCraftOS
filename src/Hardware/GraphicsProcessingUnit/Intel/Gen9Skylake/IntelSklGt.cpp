@@ -22,6 +22,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklPci.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklSubmission.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemCommands.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemUapi.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemWellHold.hpp"
 
 namespace hardware::intel_skl {
@@ -117,12 +118,14 @@ MemStatus IntelSklGt::allocate(GpuBuffer& buffer, uint64_t bytes, CacheLevel cac
     return st;
   }
   buffer.bound = true;
+  buffer.epoch = __atomic_load_n(&epoch_, __ATOMIC_ACQUIRE);
   return MemStatus::Ok;
 }
 
 // The entries go back to scratch before the memory is freed, so a GPU access after this cannot reach memory that is reused.
+// A buffer of an earlier run (a client's, released after stop()) has no entries in today's GGTT: only its memory goes.
 void IntelSklGt::release(GpuBuffer& buffer) {
-  if (buffer.bound && ggtt_) {
+  if (buffer.bound && ggtt_ && buffer.epoch == __atomic_load_n(&epoch_, __ATOMIC_ACQUIRE)) {
     (void)ggtt_->unbind(buffer.ggtt, buffer.memory.size());   // best effort: the device may be gone
     (void)ggtt_->release(buffer.ggtt);
   }
@@ -201,6 +204,7 @@ MemStatus IntelSklGt::early_steps(SklGtStep* step) {
 }
 
 MemStatus IntelSklGt::start(driver::IInterruptLines* lines, IIntelSklMessageTarget* target) {
+  kernel::ScopedMutex lock(lifecycle_);
   if (state_ != State::Stopped) [[unlikely]] return MemStatus::Busy;
   failed_step_ = SklGtStep::None;
   mem_step_ = intel_mem::GtStep::None;
@@ -229,6 +233,9 @@ MemStatus IntelSklGt::start(driver::IInterruptLines* lines, IIntelSklMessageTarg
   // A guest's planes are the host's virtual display: there is no firmware framebuffer of its own to keep.
   options.framebuffer_start = resources_.vgpu ? 0 : resources_.framebuffer_start;
   options.framebuffer_bytes = resources_.vgpu ? 0 : resources_.framebuffer_bytes;
+  // 8: with the GuC, nothing it reads is placed below the WOPCM or at or above 0xFEE00000.
+  options.guc = uc_wanted();
+  options.guc_wopcm_bytes = options.guc ? skl_guc_ggtt_floor(identity_) : 0;
   // IntelMemGgtt keeps the first two pages for itself (error capture) and refuses a preserved range over them, but the firmware's
   // framebuffer usually starts at GGTT 0. Keep what lies above them; the first 8 KiB of the image (its top rows) then scan scratch
   // until the display driver takes the plane over (status file: integration request to IntelMemGgtt).
@@ -264,7 +271,7 @@ MemStatus IntelSklGt::start(driver::IInterruptLines* lines, IIntelSklMessageTarg
   rc6.reserved_size = layout_.reserved_bytes;
   rc6_ = UniquePointer<IntelSklRc6>::make(a, *uncore_, identity_, rc6);
   if (!reset_ || !interrupts_ || !rc6_) [[unlikely]] return fail(SklGtStep::Buffers, MemStatus::OutOfMemory);
-  rps_ = UniquePointer<IntelSklRps>::make(a, *uncore_, identity_.big_core() ? pcode_.get() : nullptr, &interrupts_->core(), identity_,
+  rps_ = UniquePointer<IntelSklRps>::make(a, *uncore_, identity_.big_core() ? pcode_.get() : nullptr, interrupts_.get(), identity_,
                                           timestamp_.clock);
   if (!rps_) [[unlikely]] return fail(SklGtStep::Buffers, MemStatus::OutOfMemory);
 
@@ -291,7 +298,106 @@ MemStatus IntelSklGt::start(driver::IInterruptLines* lines, IIntelSklMessageTarg
   if (st != MemStatus::Ok) [[unlikely]] return st;   // power_up() failed through fail()
   state_ = State::Running;
   failed_step_ = SklGtStep::None;
+  open_lanes();
+  start_uc();
   return MemStatus::Ok;
+}
+
+// ---------------------------------------------------------------- GuC and HuC (8)
+
+// After 7.1 (the golden render image exists). The GT runs whatever the GuC does.
+void IntelSklGt::start_uc() {
+  if (!uc_wanted()) return;
+  allocators::IAllocator& a = *resources_.allocator;
+  uc_ggtt_ = UniquePointer<IntelSklUcGgtt>::make(a, *ggtt_, a);
+  uc_forcewake_ = UniquePointer<IntelSklUcForcewake>::make(a, *forcewake_);
+  if (!uc_ggtt_ || !uc_forcewake_) [[unlikely]] {
+    uc_ggtt_.reset();
+    uc_forcewake_.reset();
+    return;   // (uc_state() Off: the GT runs without the GuC)
+  }
+  IntelSklUcResources r;
+  r.mmio = resources_.bar0;
+  r.time = resources_.time;
+  r.allocator = &a;
+  r.ggtt = uc_ggtt_.get();
+  r.forcewake = uc_forcewake_.get();
+  r.firmware = resources_.firmware;
+  uc_ = UniquePointer<IntelSklUc>::make(a, r, static_cast<IIntelSklUcHost&>(*this), identity_, topology_, options_.uc);
+  if (!uc_) [[unlikely]] return;
+  uc_running(uc_->start());
+}
+
+// The GuC came up (or did not): its interrupt in bank 2 and the worker while it runs.
+void IntelSklGt::uc_running(SklUcState state) {
+  if (state != SklUcState::Running) {
+    if (interrupts_ && interrupts_->installed()) (void)interrupts_->set_guc_events(0);
+    return;
+  }
+  if (interrupts_ && interrupts_->installed()) (void)interrupts_->set_guc_events(guc::kInterruptVector);   // (NotReady: polled instead)
+  if (!uc_work_.threaded()) (void)uc_work_.start("intel-skl guc", &IntelSklGt::uc_worker, this);   // (false: service() runs it)
+}
+
+void IntelSklGt::uc_worker(void* context) { static_cast<IntelSklGt*>(context)->run_uc_worker(); }
+
+void IntelSklGt::run_uc_worker() {
+  kernel::ScopedMutex lock(lifecycle_);
+  if (state_ != State::Running || !uc_) return;
+  if (__atomic_exchange_n(&uc_reset_pending_, 0u, __ATOMIC_ACQ_REL) != 0) {
+    __atomic_add_fetch(&uc_resets_, 1u, __ATOMIC_ACQ_REL);
+    (void)reset_gt_locked();   // a failure stops the GT (failed_step() says where)
+    if (state_ != State::Running || !uc_) return;
+  }
+  uc_->service();
+}
+
+void IntelSklGt::service() {
+  if (!uc_work_.threaded()) (void)uc_work_.pump();
+}
+
+void IntelSklGt::uc_reset_wanted() {
+  __atomic_store_n(&uc_reset_pending_, 1u, __ATOMIC_RELEASE);
+  uc_work_.signal();
+}
+
+void IntelSklGt::uc_work_wanted() { uc_work_.signal(); }
+
+void IntelSklGt::on_guc_events(uint16_t vector) {
+  if (uc_) uc_->interrupt(vector);
+}
+
+int32_t IntelSklGt::huc_status() const {
+  if (!uc_) return -intel_mem::err::kOpNotSupp;
+  return uc_->huc_user_status();
+}
+
+// 7.1 step 6.5 of GuCHuC.md: the render class's image is the golden render context (its status page zero, then the state the golden run
+// left); the other classes' are their kernel context images as built.
+bool IntelSklGt::uc_default_image(Engine engine, ByteView out) const {
+  if (out.size() != skl_golden_image_bytes(identity_, engine)) [[unlikely]] return false;
+  if (engine == Engine::Rcs0) {
+    if (!golden_ || !golden_->valid()) [[unlikely]] return false;
+    const ConstByteView state = golden_->bytes();
+    ByteView page, rest;
+    if (!out.try_subview(0, kPage, &page) || !out.try_subview(kPage, out.size() - kPage, &rest)) [[unlikely]] return false;
+    // The copy holds every page after the status page of the image as laid out (with any guard page): the GuC takes the image's length.
+    const size_t used = state.size() < rest.size() ? state.size() : rest.size();
+    ByteView head, tail;
+    ConstByteView from;
+    if (!rest.try_subview(0, used, &head) || !rest.try_subview(used, rest.size() - used, &tail) || !state.try_subview(0, used, &from))
+        [[unlikely]] {
+      return false;
+    }
+    page.fill(0);
+    tail.fill(0);
+    return head.copy_from(from);
+  }
+  const KernelContext* kc = contexts_[index_of(engine)].get();
+  if (!kc) [[unlikely]] return false;
+  const ConstByteView image = kc->image.memory.view();
+  ConstByteView used;
+  if (!image.try_subview(0, out.size(), &used)) [[unlikely]] return false;
+  return out.copy_from(used);
 }
 
 // Steps 11 and 12 (and after resume and reset). On failure everything is torn down.
@@ -336,7 +442,15 @@ void IntelSklGt::power_down() {
 }
 
 void IntelSklGt::teardown() {
+  close_lanes(true);
+  // The GuC is unloaded while the GGTT and its interrupt are still there; it goes after the thread half has stopped (power_down), since
+  // the thread half hands it the GuC's events.
+  if (uc_) uc_->stop();
   power_down();
+  uc_.reset();
+  uc_ggtt_.reset();
+  uc_forcewake_.reset();
+  __atomic_store_n(&uc_reset_pending_, 0u, __ATOMIC_RELEASE);
   if (gt_ && gt_->running()) (void)gt_->stop();
   for (UniquePointer<KernelContext>& kc : contexts_) {
     if (!kc) continue;
@@ -373,9 +487,12 @@ void IntelSklGt::teardown() {
   scratch_.memory.release();
   indirect_bytes_ = 0;
   state_ = State::Stopped;
+  __atomic_fetch_add(&epoch_, 1u, __ATOMIC_ACQ_REL);   // every GGTT range of this run is gone
 }
 
 void IntelSklGt::stop() {
+  uc_work_.stop();   // (before the lock: the worker takes it)
+  kernel::ScopedMutex lock(lifecycle_);
   if (!forcewake_) {
     state_ = State::Stopped;
     return;
@@ -385,7 +502,8 @@ void IntelSklGt::stop() {
 
 // ---------------------------------------------------------------- hooks
 
-// Section 8: execlist rendering needs no firmware; the GuC and HuC are not loaded on Gen9 (15.9; status file I7).
+// Section 8: execlist rendering needs no firmware. The GuC, when wanted, is loaded after the GT runs (start_uc), because its ADS takes the
+// golden render image of step 10.
 MemStatus IntelSklGt::load_firmware(bool resume) {
   (void)resume;
   return MemStatus::Ok;
@@ -617,6 +735,8 @@ void IntelSklGt::on_engine_error(Engine engine, uint32_t eir, bool hang) {
   if (!hang) return;
   IntelSklEngine* e = engines_[index_of(engine)].get();
   if (!e || !reset_) [[unlikely]] return;
+  // The guilty request and whatever followed it on this engine are lost: client waiters see the new generation.
+  __atomic_fetch_add(&lanes_[index_of(engine)].generation, 1u, __ATOMIC_ACQ_REL);
   MemStatus st = reset_->reset_engine(engine);
   if (st == MemStatus::Ok) st = reset_->restart_engine(*e);
   if (st != MemStatus::Ok) [[unlikely]] {
@@ -634,6 +754,7 @@ void IntelSklGt::on_pm_events(uint16_t events) {
 
 void IntelSklGt::poll() {
   if (interrupts_ && interrupts_->installed()) interrupts_->poll();
+  if (uc_) uc_->poll(interrupts_delivered());
 }
 
 // ---------------------------------------------------------------- suspend, resume, reset
@@ -653,8 +774,37 @@ void IntelSklGt::drain_engine(Engine engine) {
   }
 }
 
+void IntelSklGt::close_lanes(bool reset) {
+  for (Lane& lane : lanes_) {
+    kernel::ScopedMutex hold(lane.lock);   // a client submission in progress finishes its ELSP write first
+    __atomic_store_n(&accepting_, 0u, __ATOMIC_RELEASE);
+    if (reset) __atomic_fetch_add(&lane.generation, 1u, __ATOMIC_ACQ_REL);
+  }
+}
+
+void IntelSklGt::open_lanes() { __atomic_store_n(&accepting_, 1u, __ATOMIC_RELEASE); }
+
+void IntelSklGt::drain_csb(Engine engine) {
+  IntelSklEngine* e = engines_[index_of(engine)].get();
+  if (!e) [[unlikely]] return;
+  intel_mem::ExeclistEvent events[intel_mem::IntelMemExeclistEngine::kMaxEvents];
+  uint32_t count = 0;
+  if (e->execlists().process_csb(ArrayView<intel_mem::ExeclistEvent>(events), &count) != MemStatus::Ok) [[unlikely]] return;
+  uint64_t done = 0;
+  for (uint32_t i = 0; i < count; ++i) done += events[i].kind == intel_mem::ExeclistEventKind::SwitchedOut && events[i].completed;
+  if (done) __atomic_fetch_add(&completions_[index_of(engine)], done, __ATOMIC_ACQ_REL);
+}
+
 MemStatus IntelSklGt::suspend() {
+  uc_work_.stop();   // (before the lock: the worker takes it)
+  kernel::ScopedMutex lock(lifecycle_);
   if (state_ != State::Running) [[unlikely]] return MemStatus::NotReady;
+  close_lanes(false);   // no client request starts from here on; those in flight are drained below
+  // GuCHuC.md 15.3: the GuC soft-reset while CT still works; it does not interrupt from here on.
+  if (uc_) {
+    if (interrupts_) (void)interrupts_->set_guc_events(0);
+    uc_->suspend();
+  }
   // The thread half stops first: from here on this is the only user of the status buffers.
   if (interrupts_) interrupts_->uninstall();
   for (Engine e : kEngines) drain_engine(e);
@@ -677,6 +827,7 @@ MemStatus IntelSklGt::load_kernel_contexts() {
 }
 
 MemStatus IntelSklGt::resume() {
+  kernel::ScopedMutex lock(lifecycle_);
   if (state_ != State::Suspended) [[unlikely]] return MemStatus::NotReady;
   failed_step_ = SklGtStep::None;
   MemStatus st = gt_->resume();
@@ -689,6 +840,8 @@ MemStatus IntelSklGt::resume() {
   st = power_up();
   if (st != MemStatus::Ok) [[unlikely]] return st;
   state_ = State::Running;
+  open_lanes();
+  if (uc_) uc_running(uc_->resume());
   return MemStatus::Ok;
 }
 
@@ -708,8 +861,14 @@ MemStatus IntelSklGt::reprogram_after_reset(SklGtStep* step) {
 }
 
 MemStatus IntelSklGt::reset_gt() {
+  kernel::ScopedMutex lock(lifecycle_);
+  return reset_gt_locked();
+}
+
+MemStatus IntelSklGt::reset_gt_locked() {
   if (state_ != State::Running) [[unlikely]] return MemStatus::NotReady;
   failed_step_ = SklGtStep::None;
+  close_lanes(true);    // what is on the engines now is lost with the reset
   power_down();
   SklGtStep step = SklGtStep::None;
   MemStatus st = reprogram_after_reset(&step);
@@ -719,7 +878,34 @@ MemStatus IntelSklGt::reset_gt() {
   st = power_up();
   if (st != MemStatus::Ok) [[unlikely]] return st;
   __atomic_store_n(&lost_engines_, 0u, __ATOMIC_RELEASE);
+  open_lanes();
+  // The GuC was reset with the GT (GDRST bit 0 covers every domain): it is loaded again.
+  if (uc_) uc_running(uc_->after_gt_reset());
   return MemStatus::Ok;
+}
+
+// ---------------------------------------------------------------- the display unit (12, 14)
+
+MemStatus IntelSklGt::set_display(IIntelSklDisplayLink* link) {
+  if (!interrupts_) return link == nullptr ? MemStatus::Ok : MemStatus::NotReady;
+  interrupts_->set_display(link);
+  return MemStatus::Ok;
+}
+
+void IntelSklGt::defer_interrupts(uint32_t master) {
+  if (interrupts_) interrupts_->defer(master);
+}
+
+void IntelSklGt::request_display_service() {
+  if (interrupts_) interrupts_->request_display_service();
+}
+
+bool IntelSklGt::stolen_allocatable_range(uint64_t* start, uint64_t* bytes) const {
+  if (resources_.vgpu) {   // 15.8: a guest has no stolen memory of its own
+    *start = *bytes = 0;
+    return false;
+  }
+  return stolen_allocatable(layout_, start, bytes);
 }
 
 }  // namespace hardware::intel_skl

@@ -85,6 +85,8 @@ class AmdNavi3xIh final : private amd_core::IIhPlatform {
 
   bool supported() const { return layout_ != nullptr; }
   const IhRingPlan& plan() const { return plan_; }
+  // The plan init() will check the rings against, for this chip and OSSSYS version (the rings must be built from it).
+  IhRingPlan plan_for(bool psp_load, bool msi) const { return ih_ring_plan(chip_, osssys_, psp_load, msi); }
   amd_core::AmdCoreIh* controller() { return controller_valid_ ? &controller_ : nullptr; }
 
   // 14.3 on `ring0` (and `ring1` on a discrete part; it must be null on an APU). The rings must have been built with the plan's
@@ -104,6 +106,12 @@ class AmdNavi3xIh final : private amd_core::IIhPlatform {
   // 14.3 SRAM power gating: MEM_POWER_CTRL_EN cleared, the ring-buffer and retry-CAM deep-sleep enables set with light sleep and shut
   // down off, then MEM_POWER_CTRL_EN set again.
   [[nodiscard]] IhStatus enable_sram_power_gating();
+  // The way back (power gating off): MEM_POWER_CTRL_EN of the ring buffer and the retry CAM cleared, the first step of the enable
+  // sequence. 14.3 gives only the enable sequence; with the control enables off the memories stay powered whatever sleep bits are set
+  // (status file, Open gaps). The deep-sleep selection is left as it is, so enable_sram_power_gating() restores the same state.
+  [[nodiscard]] IhStatus disable_sram_power_gating();
+  // disable(), then the rings of the last init() forgotten (their owner is about to destroy them); resume() is refused until init().
+  void release();
 
  private:
   // amd_core::IIhPlatform

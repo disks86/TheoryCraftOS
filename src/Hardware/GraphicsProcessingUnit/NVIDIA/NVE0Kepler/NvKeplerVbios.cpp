@@ -181,7 +181,7 @@ NvKeplerMemoryType NvKeplerVbios::memory_type() const {
 
 vb::NvVbiosScriptEnvironment NvKeplerScripts::environment(const NvKeplerChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time,
                                                           const NvKeplerVbios& vbios, vb::NvVbiosVga& vga, vb::NvVbiosGpio& gpio,
-                                                          vb::INvVbiosScriptHost* host) {
+                                                          vb::INvVbiosScriptHost* host, const vb::NvVbiosDpTable* dp_table) {
   vb::NvVbiosScriptEnvironment env;
   env.rom = &vbios.rom();
   env.bar0 = &bar0;
@@ -198,14 +198,16 @@ vb::NvVbiosScriptEnvironment NvKeplerScripts::environment(const NvKeplerChip& ch
   env.pll_limits_pointer = vbios.pll_limits_pointer();
   env.memory = vbios.memory();
   env.host = vbios.ccb() != nullptr ? host : nullptr;
+  env.dp_table = dp_table;
   return env;
 }
 
-NvKeplerScripts::NvKeplerScripts(const NvKeplerChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time, const NvKeplerVbios& vbios)
+NvKeplerScripts::NvKeplerScripts(const NvKeplerChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time, const NvKeplerVbios& vbios,
+                                 const vb::NvVbiosDpTable* dp_table)
     : vga_(bar0, chip.chipset),
       gpio_(bar0, vb::NvVbiosGpioGeneration::Gk104),
       host_(vbios.rom(), vbios.ccb() != nullptr ? *vbios.ccb() : empty_ccb_, nullptr, bar0, time, vb::NvVbiosGpioGeneration::Gk104),
-      interpreter_(environment(chip, bar0, time, vbios, vga_, gpio_, &host_)) {}
+      interpreter_(environment(chip, bar0, time, vbios, vga_, gpio_, &host_, dp_table)) {}
 
 // --- 7.2 step 2 -------------------------------------------------------------------------------------------------------------------------
 

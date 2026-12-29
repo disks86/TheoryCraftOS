@@ -31,6 +31,14 @@
 // two flushes (nvk_bar_bind), the BAR TLB invalidate (9.5 type 0x5: all pages of the PDB, hub only); then the BAR1 block and space and its
 // binding 0x001704 and invalidate. BAR1 mappings (bar1_map) are made on demand with the same invalidate.
 //
+// Suspend and resume (15.8 step 3 and its resume half): suspend() copies the heap outside the bootstrap area (less the objects whose
+// contents may be lost, the PGRAPH global buffers of 11.2) through BAR2 into system memory, clears BAR2's binding (0x001714 bit 31), copies
+// the bootstrap area (the BAR2 instance block and page tables, set up before BAR2 existed) through PRAMIN, then clears BAR1's binding
+// (0x001704 bit 31). resume() points PRAMIN at the heap again, writes the bootstrap area back through it, binds BAR2, writes the rest back
+// through BAR2 (the lost objects zeroed), flushes and binds BAR1. Every allocation and mapping keeps its address, so the objects other
+// layers hold (channels, VMs, contexts) are valid again after resume. The whole heap is saved, not only its allocations: the range
+// allocator does not list them, and a heap is at most 32 MiB.
+//
 // The CPU reaches VRAM only through the windows the owner lends (INvKeplerVramWindows): in the kernel, the mapped BAR0 range at 0x700000
 // and the mapped BAR2 aperture; in a host test, views of a model's VRAM. Not synchronized: the device that owns the instance serializes
 // (the PRAMIN window base is global, section 6, and this object keeps it).
@@ -44,7 +52,9 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NVE0Kepler/NvKeplerStatus.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/Optional.hpp"
+#include "Utility/ByteBuffer.hpp"
 #include "Utility/RangeAllocator.hpp"
+#include "Utility/UniquePointer.hpp"
 
 namespace hardware::nv_kepler {
 
@@ -87,6 +97,7 @@ class NvKeplerInstmem final : public nv_memfifo::INvMemFifoTableMemory {
  public:
   static constexpr uint64_t kBootBytes = kNvKeplerPraminBytes;
   static constexpr uint32_t kRecords = 1024;
+  static constexpr uint32_t kMaxDiscarded = 8;   // objects suspend() may leave out
 
   NvKeplerInstmem(allocators::IAllocator& allocator, const NvKeplerChip& chip, driver::IRegisterSpace& bar0, driver::ITimeSource& time,
                   INvKeplerVramWindows& windows);
@@ -102,6 +113,18 @@ class NvKeplerInstmem final : public nv_memfifo::INvMemFifoTableMemory {
   // Unbinds BAR1 and BAR2 and frees every table. Objects still allocated become invalid.
   void stop();
   bool ready() const { return ready_; }
+
+  // 15.8 step 3. `discard`: objects whose contents may be lost (each inside the heap past the bootstrap area, none overlapping; at most
+  // kMaxDiscarded). BadState unless started and not suspended; BadArgument for a bad discard list; OutOfMemory when system memory for the
+  // copy runs out (nothing changed then); Unsupported when the PRAMIN window is gone; the statuses of the flush and the unbinds. On a
+  // failure the bindings are written again and the instance memory keeps running.
+  [[nodiscard]] NvKeplerStatus suspend(ArrayView<const NvKeplerObject> discard);
+  // The resume half. BadState unless suspended; Unsupported when a window is missing or too small; the statuses of the binds and the
+  // flush. On a failure the instance memory stays suspended (stop() still frees everything).
+  [[nodiscard]] NvKeplerStatus resume();
+  bool suspended() const { return suspended_; }
+  // System memory holding the saved heap while suspended (0 otherwise).
+  uint64_t saved_bytes() const { return (saved_boot_ ? saved_boot_->size() : 0) + (saved_heap_ ? saved_heap_->size() : 0); }
 
   // `bytes` of zeroed instance memory aligned to `align` (a power of two, 16 to 64 KiB). Empty when the heap is full (an ordinary
   // outcome) or the request is malformed. Before start() has finished, only the bootstrap area is used.
@@ -146,7 +169,13 @@ class NvKeplerInstmem final : public nv_memfifo::INvMemFifoTableMemory {
                                     bool halve);
   [[nodiscard]] Optional<ByteView> view_of(uint64_t address, uint64_t bytes) const;
   void undo();
+  // The pieces of [boot end, heap end) that suspend() saves: calls `piece(offset, bytes, kept)` in address order with heap offsets.
+  template <class F>
+  void walk_heap(F&& piece) const;
+  [[nodiscard]] NvKeplerStatus rebind_after_failed_suspend();
+  void drop_saved();
 
+  allocators::IAllocator& allocator_;
   NvKeplerChip chip_;
   nv_memfifo::NvMemFifoChip memfifo_;
   driver::IRegisterSpace& bar0_;
@@ -165,6 +194,15 @@ class NvKeplerInstmem final : public nv_memfifo::INvMemFifoTableMemory {
   bool bar2_bound_ = false;
   bool started_ = false;
   bool ready_ = false;   // BAR2 is up
+  bool suspended_ = false;
+  struct Discarded {
+    uint64_t offset = 0;   // from the heap's start
+    uint64_t bytes = 0;
+  };
+  Discarded discarded_[kMaxDiscarded];
+  uint32_t discarded_count_ = 0;
+  UniquePointer<ByteBuffer> saved_boot_;
+  UniquePointer<ByteBuffer> saved_heap_;
   nv_memfifo::NvMemFifoAddressSpace bar1_;
   nv_memfifo::NvMemFifoAddressSpace bar2_;
 };

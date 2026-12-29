@@ -208,6 +208,9 @@ void test_screen_objects() {
   ScreenRect clip{0, 0, 16, 16};
   CHECK(so.blit_surface(4, 64, 64, ScreenRect{0, 0, 64, 64}, 0, ScreenRect{0, 0, 64, 32}, ArrayView<const ScreenRect>(&clip, 1)) == ScreenStatus::Ok);
   CHECK(executed_with(rig.device, cmd::k3dBlitSurfaceToScreen).size() == 1);
+  // The model also executes the blit; sid 4 names no surface here (only the encoding is under test), so it reports exactly that.
+  CHECK(rig.device.object_errors.size() == 1 && rig.device.object_errors[0] == "BLIT_SURFACE_TO_SCREEN: no 32-bit surface");
+  rig.device.object_errors.clear();
   CHECK(so.blit_surface(4, 64, 64, ScreenRect{0, 0, 65, 64}, 0, ScreenRect{0, 0, 64, 32}, {}) == ScreenStatus::BadGeometry);
   ScreenRect bad_clip{5, 5, 5, 6};
   CHECK(so.blit_surface(4, 64, 64, ScreenRect{0, 0, 64, 64}, 0, ScreenRect{0, 0, 64, 32}, ArrayView<const ScreenRect>(&bad_clip, 1)) ==

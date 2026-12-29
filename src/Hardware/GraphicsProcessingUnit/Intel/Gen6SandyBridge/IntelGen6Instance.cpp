@@ -236,6 +236,8 @@ void IntelGen6Instance::start_display() {
   dc.gt = display_link_.get();
   dc.mapper = services.registers;
   dc.vtd = __atomic_load_n(&g_dma_ownership, __ATOMIC_ACQUIRE) != nullptr;   // an IOMMU translates the display's reads
+  display_max_width_ = dc.max_width;
+  display_max_height_ = dc.max_height;
   if (!display_link_ || !(display_ = UniquePointer<IntelGen6Display>::make(*services.allocator, dc))) [[unlikely]] {
     display_error_ = Gen6DisplayError::OutOfMemory;
     return;
@@ -244,6 +246,101 @@ void IntelGen6Instance::start_display() {
   if (display_error_ == Gen6DisplayError::None) {
     __atomic_store_n(&live_display_, display_.get(), __ATOMIC_RELEASE);
   }
+}
+
+// The video engine of Video section 1 on the started GT and request path; the codec device made once.
+void IntelGen6Instance::start_video() {
+  video_ready_ = false;
+  const driver::DriverServices& services = context_.services;
+  if (!gt_ || !requests_ || !gt_->engine_in_use(Engine::Video) || services.allocator == nullptr) return;
+  if (!video_engine_) video_engine_ = UniquePointer<IntelGen6VideoEngine>::make(*services.allocator, *services.allocator);
+  if (!video_engine_) [[unlikely]] return;
+  if (!video_codec_) {
+    video_codec_ = UniquePointer<IntelGen6VideoCodec>::make(*services.allocator, *services.allocator, *video_engine_, config_.function());
+  }
+  if (!video_codec_) [[unlikely]] return;
+  video_engine_->attach(*gt_, *requests_);
+  video_ready_ = true;
+}
+
+IVideoCodecDevice* IntelGen6Instance::video_codec() { return running_ && video_ready_ ? video_codec_.get() : nullptr; }
+
+// Section 11: the render engine on the started GT and request path (its own render context, 10.5), then a new 3D device over it.
+void IntelGen6Instance::start_graphics() {
+  graphics_status_ = MemStatus::NotReady;
+  render_attached_ = false;
+  present_ = GdPresentSurface{};
+  const driver::DriverServices& services = context_.services;
+  if (!gt_ || !requests_ || !gt_->engine_in_use(Engine::Render) || services.allocator == nullptr) [[unlikely]] return;
+  if (!render_engine_) {
+    render_engine_ = UniquePointer<IntelGen6RenderEngine>::make(*services.allocator, *services.allocator, render_timeout_us_);
+  }
+  if (!render_engine_) [[unlikely]] {
+    graphics_status_ = MemStatus::OutOfMemory;
+    return;
+  }
+  MemStatus st = render_engine_->attach(*gt_, *requests_);
+  if (st != MemStatus::Ok) [[unlikely]] {
+    graphics_status_ = st;
+    return;
+  }
+  render_attached_ = true;
+  graphics_ = UniquePointer<IntelGen6GraphicsDevice>::make(*services.allocator, *services.allocator, *render_engine_, graphics_limits_);
+  if (!graphics_) [[unlikely]] {
+    graphics_status_ = MemStatus::OutOfMemory;
+    return;
+  }
+  st = graphics_->initialize();
+  if (st != MemStatus::Ok) [[unlikely]] {
+    graphics_ = UniquePointer<IntelGen6GraphicsDevice>();
+    graphics_status_ = st;
+    return;
+  }
+  graphics_status_ = MemStatus::Ok;
+}
+
+// The device first (its buffers are unbound through the still attached engine), then the engine: no new batch reaches the request
+// path, the ones under way are waited for (a hung one is recovered within its timeout), and the render context is destroyed.
+void IntelGen6Instance::stop_graphics() {
+  graphics_ = UniquePointer<IntelGen6GraphicsDevice>();
+  if (render_attached_ && render_engine_ && context_.services.time) {
+    (void)render_engine_->detach(*context_.services.time, render_timeout_us_ * 2u);
+  }
+  render_attached_ = false;
+  graphics_status_ = MemStatus::NotReady;
+  present_ = GdPresentSurface{};
+}
+
+// The visible part of the display's scan-out buffer (linear XRGB8888, section 12) as the target of present(); none without one.
+void IntelGen6Instance::update_present_surface() {
+  GdPresentSurface surface;
+  IntelGen6Display* part = display_part();
+  const IGraphicsProcessingUnit* screen = part ? part->device() : nullptr;
+  if (screen && part->scanout_ggtt() != 0 && display_max_width_ != 0 && display_max_height_ != 0) {
+    const uint64_t pitch = scanout_pitch(display_max_width_);
+    const uint32_t width = screen->width() < display_max_width_ ? screen->width() : display_max_width_;
+    const uint32_t height = screen->height() < display_max_height_ ? screen->height() : display_max_height_;
+    // The buffer holds max_height rows of that pitch; the GGTT is below 4 GiB.
+    if (pitch <= 0xFFFFFFFFu && pitch * height <= part->scanout_bytes() && part->scanout_ggtt() <= 0xFFFFFFFFu) {
+      surface.address = static_cast<uint32_t>(part->scanout_ggtt());
+      surface.pitch = static_cast<uint32_t>(pitch);
+      surface.width = width;
+      surface.height = height;
+    }
+  }
+  if (surface.address == present_.address && surface.pitch == present_.pitch && surface.width == present_.width &&
+      surface.height == present_.height)
+    return;
+  present_ = surface;
+  if (surface.address == 0 || surface.width == 0 || surface.height == 0 || graphics_->set_present_surface(surface) != MemStatus::Ok) {
+    graphics_->clear_present_surface();
+  }
+}
+
+graphics::IGraphicsDevice* IntelGen6Instance::graphics_device() {
+  IntelGen6GraphicsDevice* device = graphics_part();
+  if (device) update_present_surface();
+  return device;
 }
 
 IGraphicsProcessingUnit* IntelGen6Instance::display() {
@@ -344,6 +441,8 @@ bool IntelGen6Instance::start() {
   // heartbeat_us 0: no heartbeat thread (the owner calls requests()->heartbeat()); a null thread: no hang detection between waits.
   heartbeat_ = config.heartbeat_us != 0 ? kernel::spawn(&heartbeat_main, this, "intel-gen6-heartbeat") : nullptr;
   start_display();
+  start_video();
+  start_graphics();
   running_ = true;
   const bool shown = !display_wanted_ || display_error_ == Gen6DisplayError::None;
   status_ = attached ? (shown ? "running" : "running (no display)") : (shown ? "running (polling)" : "running (polling, no display)");
@@ -352,6 +451,13 @@ bool IntelGen6Instance::start() {
 
 void IntelGen6Instance::stop() {
   running_ = false;
+  stop_graphics();
+  // The video sessions first: no new batch reaches the request path, the ones under way are waited for (a hung one is recovered by
+  // the engine path within its timeout).
+  if (video_ready_ && video_engine_ && context_.services.time) {
+    (void)video_engine_->detach(*context_.services.time, IntelGen6VideoEngine::kDefaultTimeoutUs * 2u);
+  }
+  video_ready_ = false;
   __atomic_store_n(&live_display_, static_cast<IntelGen6Display*>(nullptr), __ATOMIC_RELEASE);
   if (display_) display_->stop();   // detached from the interrupt before the line goes
   stop_heartbeat();

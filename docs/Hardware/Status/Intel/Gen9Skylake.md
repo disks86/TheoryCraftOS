@@ -5,7 +5,10 @@ is the wave 2 family unit for the render, media and compute half of Skylake, Bro
 (with Whiskey Lake and Amber Lake) and Comet Lake. It is written from [docs/Hardware/Intel/Gen9Skylake.md](../../Intel/Gen9Skylake.md)
 and its companions, on top of the wave 1 units MemoryAndSubmission (`hardware::intel_mem`: forcewake, GGTT, PPGTT, PAT, execlists,
 context images, interrupts, RC6, RPS, reset, the uAPI), DisplaySkylakeAndLater, ExecutionUnitIsa and GuCHuC. It registers `intel-skl` (`register_intel_skl`: the 97 IDs of 1.1, display
-class) and offers `probe()` and the i915 device facts; no display, rendering or video interface yet (K1, J11, K2). **It has never run on
+class) and offers `probe()`, the i915 device facts, the display (`display()`, `panel()`: K1), MPEG-2 and progressive VC-1 decoding on the
+video engines (`video_codec()`: the first part of K2) and the EU shader compiler (`shader_backend()`: half of J11); no rendering
+interface yet (`graphics_device()`, J11), and the other codecs, encoding and the video-enhancement
+engine are still open (K2). **It has never run on
 hardware**; everything is checked against register models written from the document.
 
 Pass 1 did the generated tables (A1), identification, steppings and features (A2 to A4), the gap list against the existing driver
@@ -35,7 +38,21 @@ Wave 2 pass 1 (the reviewer's defects) generated the 25 blitter commands of the 
 companions (`IntelSklOaTables.hpp`) with the configuration batches, context values, report layout, accumulator, the counter equations
 (an integer IEEE double for the float ones) and the stream of 15.7 (I5: `IntelSklOa`). Wave 2 pass 2 replaced the refusal of a GVT-g
 vGPU with guest mode (I6: `IntelSklVgpu`): the PVINFO page, the capability and range rules, the GGTT ballooning, the guest's own forcewake
-handshake, the range-restricted GTT window, the PPGTT notifications, the fence count and the scheduler capabilities.
+handshake, the range-restricted GTT window, the PPGTT notifications, the fence count and the scheduler capabilities. Wave 2 pass 3 added
+the GuC and HuC of section 8 and 15.9 through the GuCHuC unit (I7: `IntelSklUc`): the file table, the GuC's GGTT memory and forcewake
+adapters, the engine save/restore lists and golden images for its ADS, up to three upload attempts, the reload after suspend and after a
+full GT reset, the GuC's interrupt in bank 2 bits 31:16, and the HuC status in the i915 facts; the GuC is optional (off by default) and
+the manifest's architectures became those of GuCHuC (x86_64, aarch64). Wave 2 pass 4 added the display of section 12 through the
+DisplaySkylakeAndLater unit (K1: `IntelSklDisplay`): identification at display version 9 (10 on Gemini Lake), the PCH from the ISA
+bridge, the OpRegion and VBT, the DMC file, the scan-out in the GGTT and the aperture, FBC's stolen memory, and the shared master
+register through a display link in `IntelSklInterrupts` (display groups taken only while linked, the display's routine run from the GT's
+thread half and the GT bits it reads handed back, the link kept across suspend, resume and GT resets); the display unit is built for
+x86_64 only, so the manifest is `arch: x86_64`. Wave 2 pass 5 (implementation pass 3) added client submission on the running GT (G5: `IntelSklClient`), the layer that J11
+and K2 both run their batches through; J11 and K2 themselves are still open. Wave 2 pass 6 (implementation pass 4) started K2 with the
+video device and its first codec: `IntelSklVideoDevice` (`video_codec()`) and `IntelSklMpeg2Decoder` on client contexts of VCS0 and VCS1.
+Implementation pass 5 added VC-1 decode (`IntelSklVc1Decoder`) for progressive Simple, Main and Advanced profile sequences.
+Implementation pass 6 added the shader half of J11: `shader_backend()` is the ExecutionUnitIsa unit's EU compiler for the device
+(`IntelSklShaders`); `graphics_device()` is still open.
 
 ## Checklist
 
@@ -109,6 +126,22 @@ and covered by a host test (exact register sequences, every timeout, all-ones de
 - [x] G3 Preemption and time slicing (10.6): 1 ms slice, 640 ms preempt timeout, heartbeat.
 - [x] G4 Blitter command parser (10.7) through `IntelMemCommandParser` (`IntelSklCommandParser`: the blitter only, the shared Gen9
       blitter tables, MI_UPDATE_GTT refused as 10.7 says; IntelSklCommandParserTest). Nothing submits user batches yet (J11).
+- [x] G5 Client submission on the running GT (7.3, 7.4, 10.1, 10.2, 10.5, 10.6, 14 step 6, 15.6): `IntelSklClientBuffer` (zeroed pages
+      below 39 bits, bound in the GGTT and mapped at the same address in the kernel address space, so one address serves ring
+      commands and PPGTT batches) and `IntelSklClientContext` (an image of its own, 22 pages from the golden image on the render
+      engine with the context workaround list in its first request, 2 pages fresh elsewhere, a 16 KiB ring; software IDs from 64, the
+      kernel contexts having 1 to 5). `submit()` writes the 10.5 request (steps 3 to 7) around a PPGTT batch, waits until the engine
+      has nothing in flight or pending (10.6: never preempts), wraps the ring with MI_NOOPs, holds forcewake for the ELSP write (10.2
+      step 2); `wait()` compares the breadcrumb at byte 0x100 of the per-process status page and processes the status buffer itself
+      without interrupts (never while a life-cycle operation has the lanes closed). Per-engine lanes in `IntelSklGt` (a lock and a
+      reset generation on a line of their own) are closed by suspend, reset and stop; a request on an engine that is reset is lost
+      (`Invalid`, also after later completions) and the next submission rewinds the ring (HEAD = TAIL, forced restore). Buffers of
+      an earlier run (`epoch()`) free only their memory. IntelSklClientTest on the board model with the ring model of
+      `tests/FakeIntelSklRing.hpp`: the GGTT and PPGTT mapping, the video request with bit 7, the batch's own store landing, the
+      descriptor, 800 requests wrapping the ring, the render prologue only once and the PIPE_CONTROL breadcrumb, restore inhibit set
+      on a fresh image and clear on a golden one, a hung request timing out and blocking a second context, the GT reset losing it
+      and the rewind with the forced restore, suspend/resume, a missing engine, a stop under a stuck request, allocation failure at
+      every index, three threads on one engine with the message interrupt.
 
 ### H. Interrupts (14)
 
@@ -132,9 +165,19 @@ and covered by a host test (exact register sequences, every timeout, all-ones de
       capabilities, `IntelSklGt::policy()` for the layers above), and the notifications (code 4 with the PML4 in PDP0 when the kernel
       address space is made, code 5 when it goes; codes 2, 3, 6, 7 and the display-ready word in `IntelSklVgpuChannel`).
       (IntelSklVgpuTest, IntelSklInstanceTest `test_gvt_guest`, the guest's allocation failures, IntelSklAddressSpaceTest.)
-- [ ] I7 GuC and HuC on Gen9 (8, 15.9): WOPCM partition, shim and PM values, three upload attempts, through the GuCHuC unit.
-      (Not started. The GuCHuC unit's `UcGuc` has never been driven with a Gen9 platform by its own tests (IntelUcGucTest uses later
-      parts), so this item includes an `IUcGucOwner`, the `IUcGgtt`/`IUcForcewake` adapters and a Gen9 run against its GuC model.)
+- [x] I7 GuC and HuC on Gen9 (8, 15.9): WOPCM partition, shim and PM values, three upload attempts, through the GuCHuC unit.
+      (`IntelSklUc`: `UcPlatform` of the identity (graphics and media 9.0, the 1.2 stepping), the files of 8 (Coffee Lake the kbl files,
+      Comet Lake its own from revision 5), `IUcGucOwner`, `IntelSklUcGgtt` (DMA memory below 2^39 bound at or above the WOPCM and below
+      0xFEE00000) and `IntelSklUcForcewake`; the GuCHuC unit writes the shim (0x8607), GT_PM_CONFIG (0x13816C, LP 0x138140), MISCCPCTL
+      bit 4, ARAT 0x1FF and the WOPCM partition (24 KiB LP reserve, HuC agent bit, locked registers kept); this unit makes up to three
+      upload attempts (GuCHuC's own load does not retry) with the GuC reset again before each, on start, resume and after a GT reset.
+      The engine lists: 16.3's engine workarounds (masked flag, steering of slice 0 / subslice 0 on steered registers) and the 12
+      FORCE_TO_NONPRIV slots; golden images per class from the GT (render: the golden image of 7.1 step 10 after a zero status page).
+      `IntelSklInterrupts::set_guc_events` takes bank 2 from the shared code while the GuC runs (RPS events in bits 15:0, GUC2HOST in
+      31:16); `IntelSklGt` loads it after bring-up when `options.uc.load` is set, runs the GuC's reset requests and log reads in a
+      worker under a life-cycle mutex, and reports I915_PARAM_HUC_STATUS from the GuC unit (-EOPNOTSUPP when not wanted).
+      IntelSklUcTest against the GuCHuC unit's Gen9 GuC model; IntelSklInterruptsTest `test_guc_bank`; IntelSklInstanceTest
+      `test_guc_without_files`; IntelSklI915Test.)
 
 ### J. Rendering and compute state (11)
 
@@ -152,11 +195,68 @@ and covered by a host test (exact register sequences, every timeout, all-ones de
 - [x] J10 Blitter commands (Blitter companion; generated `IntelSklBlitter.hpp`, the walker finds them; `IntelSklBlit` emits fills,
       copies, fast copies and the immediate forms; IntelSklBlitTest).
 - [ ] J11 `graphics_device()` backend and the shader backend through ExecutionUnitIsa.
+      Done (implementation pass 6): the shader backend. `shader_backend()` of the instance, while the GT runs, is the EuIsa unit's
+      `IntelEuShaderBackend` (manifest `needs: .../Intel/EuIsa`) for the traits `eu_device_traits()` (`IntelSklShaders`) makes from the
+      identity: Gen9 for all six platforms; Broxton and Gemini Lake named, so the EU unit applies 11.6 (no 32x32 multiply in one
+      instruction, the 64-bit operand restrictions); the big-core parts the Gen9 defaults (the EU unit has no platform of their own); the
+      stepping of 1.2 in the EU unit's encoding (`eu_stepping`, ascending with this unit's order; None and Future are production parts).
+      This unit encodes no instruction. IntelSklShaderTest: every stepping, the traits of every device ID of 1.1, the instance on SKL, KBL
+      and APL boards (nothing before start or after stop; vertex, textured fragment and integer-multiply programs give exactly the EU
+      unit's kernels with the same traits, generation word Gen9, SIMD8; APL's multiply kernel longer than the big core's; the refusals:
+      no program, a parse error with its line, a compute stage, a program of the other stage), and through `DriverHost`.
+      Remaining: `graphics_device()` (an `IntelSklGraphicsDevice` on `graphics::IGraphicsDevice`: buffers and images in the PPGTT of a
+      client context, pipelines from J4 to J6 and J9 with the kernels above, command buffers as render batches on RCS0 through
+      `IntelSklClientContext`, the blitter of J10 for copies, compute through J7), with a render model in the tests to verify it.
 
 ### K. Display (12), video (13)
 
-- [ ] K1 Display through the DisplaySkylakeAndLater unit (`display()`), the GT side of 12.
+- [x] K1 Display through the DisplaySkylakeAndLater unit (`display()`), the GT side of 12. (`IntelSklDisplay`, the host of the display
+      unit's `IntelDisplaySklDisplayDevice`: OpRegion at ASLS with the headless check before the engine is touched, `identify()` with the
+      platform's version (9, or 10 on Gemini Lake) required, `detect_pch()` from the ISA bridges, the VBT from the OpRegion's raw VBT or
+      mailbox 4 validated, the DMC file of `dmc_file()`; a vGPU gets no display (15.8: the host's). The scan-out: DMA memory below
+      2^39, cleaned once, bound in the mappable GGTT at a 256 KiB alignment, the CPU drawing through the aperture (write-combined
+      where the mapper can); linear XRGB8888, so no CCS resolve is ever needed (12); its entries go back to scratch before the memory is
+      freed. FBC gets stolen memory after its first 4 KiB and below the reserved area (`IntelSklGt::stolen_allocatable_range`). The master
+      register is shared (12, 14): `IntelSklInterrupts::set_display()` links the display; its fast routine then also takes display group
+      bits (16-18, 20, 22, 23), the thread half services the GT banks (step 3), runs the display's routine with the master still off
+      (step 4; it enables the master itself, step 5, or this class does when no routine ran), then the display's thread half (also on a
+      `request_display_service()` alone); GT bits that routine reads come back through `defer()`. The link is kept across uninstall and
+      install, so suspend, resume and a GT reset (12: "does not disturb the display") leave it; `set_display(nullptr)` waits for a call in
+      progress. The instance starts the display after the GT, suspends it before and resumes it after; a display that does not come up
+      leaves the GT running ("no display" in `status()`, `display_step()` and the stopped `display_unit()` say why). FBC_LLC_READ_CTRL is
+      in the 16.5 list already (E4). IntelSklDisplayTest on `tests/FakeIntelSklDisplayBoard.hpp`; IntelSklInterruptsTest
+      `test_display_link`, also run under TSan.)
 - [ ] K2 Video and enhancement engines (13, Media companion): engine bring-up, flushes, `video_codec()`.
+      Done (implementation pass 4): the device and MPEG-2 decode. `IntelSklVideoDevice` (`IntelSklVideo`, offered by the instance's
+      `video_codec()` while the GT runs; shut down before the GT stops, refusing pictures while suspended): the engine bring-up is E7's,
+      the flushes G2's (bit 7 on video); here one client context per session on VCS0 or VCS1 (13: the second VDBox of GT3/GT4, the one
+      with fewer sessions takes a new one), a job framed as Media 2 says (MI_FLUSH_DW with the video bit first and last), the decode
+      status registers of Media 5 (MFX_ERROR_FLAG, MFX_FRAME_CRC, MFX_MB_COUNT, 0xA000 higher on VCS1) stored by MI_STORE_REGISTER_MEM
+      and read back, a picture that times out left alone until the GT's recovery ends it (later pictures refused without touching its
+      memory), a lost one greyed. `IntelSklMpeg2Decoder` (`IntelSklMpeg2`): the CPU decoder's offload interface, the 2.2 sequence through
+      the existing `VideoCodec/Intel/IntelMfxCommands` builders, Y-tiled NV12 surfaces per picture of the pool, field pictures, the MOCS
+      index of the page table (9.4), MFX_ERROR_FLAG counted. info() announced MPEG-2 decode only (pass 4). IntelSklVideoTest on the board model
+      with the video streamer of `tests/FakeIntelSklMedia.hpp` and a media model (command order, addresses, picture state, matrices, every
+      slice's bytes and place, the references, against a separate CPU decoder; nine streams, frame and field pictures, SKL, KBL, CFL and
+      APL), two VDBoxes on SKL GT3, the error flag, a hang and the GT reset, suspend and resume, stop under a live session, allocation
+      failure at each of the first 20 device allocations, and damaged streams (a bit flipped in every picture unit and the last one cut
+      in half, 12 runs on a frame and an interlaced stream, against the CPU decoder given the same bytes; added by the reviewer).
+      Done (implementation pass 5): VC-1 decode, progressive pictures. `IntelSklVc1Decoder` (`IntelSklVc1`): the CPU decoder's offload
+      interface; the 2.2 sequence (MFD_VC1_LONG_PIC_STATE from the headers, MFX_VC1_PRED_PIPE_STATE with the forward reference's
+      intensity compensation, MFX_VC1_DIRECTMODE_STATE: each P picture's direct motion vectors in its surface's buffer, read by a B picture
+      whose backward anchor was a P picture) through the existing builders; the post-deblocking output when the sequence has the loop
+      filter on; the bit planes packed a nibble per macroblock (`vc1_pack_bitplanes`); the frame and slice units one behind the other with
+      each object starting at its first macroblock, for Advanced profile in the stored bytes past the emulation prevention bytes
+      (`vc1_stored_bit_offset`, with the case where the start falls inside a prevention pattern); skipped pictures as a copy of the newer
+      anchor's surface, no batch. Interlaced sequences, range reduction and anything beyond 255 x 256 macroblocks stay on the CPU, whole
+      sequences at a time. info() announces MPEG-2 and VC-1 decode. IntelSklVc1Test: the helpers, 36 streams (26 progressive ones on the
+      engine across SKL, KBL, CFL and APL, with slices from `tests/data/IntelSkl/make_vc1_slices.py`, bit planes, intensity compensation,
+      direct motion vectors, the loop filter, skipped pictures, range mapping applied by the CPU decoder; 10 interlaced or range-reduced
+      ones left to the CPU) against a media model and a separate CPU decoder, VCS1, the error flag, a hang and the GT reset, suspend and
+      resume, stop under a live session, allocation failure at each of the first 24 allocations, bit-flipped and truncated streams.
+      Remaining: interlaced VC-1 (field and frame interlace pictures: the field forms of MFD_VC1_LONG_PIC_STATE, the reference field
+      polarity and distances, MFD_VC1_BSD_OBJECT per field); H.264, JPEG and VP8 decode on MFX; HEVC and VP9 decode on HCP (VCS0 only, 13); the encoders (VME/VDEnc with
+      HuC, Media 3 and 4); the VEBOX engine (Media 6) and SFC (Media 7).
 
 ### M. Upper interface and registration (17)
 
@@ -211,12 +311,20 @@ they are and includes nothing of them yet; what each lacks against the document:
 | 11.4 to 11.7 render and compute state | `IntelSklRenderState.hpp/.cpp`, `IntelSklPacketBuilder.hpp` (shared with the golden state) | IntelSklRenderStateTest (the context setup in order with every value, Gemini Lake and Vulkan variants, sample pattern dwords by hand, the three PIPELINE_SELECT sequences, preemption and hashing trackers, VF cache tracker, every `PIPE_CONTROL` rule, the PMA fix, interface descriptor and dispatch, every too-small writer) | complete |
 | Blitter companion (J10), 10.7 blit rules | `generate_tables.py`, `IntelSklBlitter.hpp` (25 commands), `IntelSklBlit.hpp/.cpp` (`XY_COLOR_BLT`, `XY_SRC_COPY_BLT` with `BCS_SWCTRL` around Y tiling, `XY_FAST_COPY_BLT` with its flush rules, chunking, overlap order, immediate forms, resolve), `find_command` searches the 2D table | IntelSklBlitTest (opcodes and fields of all 25, hand-encoded fills and copies, negative pitches, Y-tiling sequences, chunk order, every refusal, every too-small writer, walker with every truncated prefix and bit flip) | generated; complete (Open gaps) |
 | 15.7 OA unit, OaConfigs and OaCounters companions (I5) | `generate_tables.py`, `IntelSklOaTables.hpp` (182 metric sets, 747 counters, 5378 register writes), `IntelSklOa.hpp/.cpp` | IntelSklOaTest (table integrity, platform of 15 parts, conditions, the ComputeExtended writes typed from the companion, LRI chunks of 126, context values in a real render image, `MI_REPORT_PERF_COUNT`, report layout with every truncation and bit flip, 40/32-bit wraps, 200 000 double operations bit-exact against the host, RenderBasic equations by hand, every counter variant on every platform, the stream's register sequence, refusals, every host failure undone, the 50 ms stop timeout, reads with wrap, loss, overflow restart and bad tails) | complete against the register model (Open gaps) |
+| 7.3, 10.2, 10.5, 10.6, 15.6 client submission (G5) | `IntelSklClient.hpp/.cpp`; the lanes, `epoch()` and `drain_csb` of `IntelSklGt` | IntelSklClientTest (board model and `tests/FakeIntelSklRing.hpp`; three threads with the message interrupt) | complete against the board model |
 | 4 PCI function, MSI | `IntelSklPci.hpp/.cpp` (on `PciMsi`) | IntelSklInstanceTest (board model) | complete against the board model |
 | 7.1 bring-up, 7.5 suspend/resume and reset re-initialisation | `IntelSklGt.hpp/.cpp` (on `IntelMemGt` with `IIntelMemGtHooks`) | IntelSklInstanceTest | complete against the board model |
 | 17 i915 device facts | `IntelSklI915.hpp/.cpp` (on `IntelMemI915Info`), `eu_mask` in `IntelSklTopology` | IntelSklI915Test (GT2 with an EU off, GT3 with a media pair fused off, Broxton pooled EUs, Gemini Lake, refusals) | complete |
+| 8, 15.9 GuC and HuC | `IntelSklUc.hpp/.cpp` (on the GuCHuC unit's `UcGuc`); `IntelSklInterrupts::set_guc_events`; the GuC paths of `IntelSklGt`, `IntelSklInstance`, `IntelSklI915` | IntelSklUcTest (the whole load on SKL GT2 with every value of 8 checked against the document, the WOPCM partition computed from 8 steps 2 and 3, LP parts, the file table for every platform, one to three attempts and the cap, locked registers and a locked bad layout, engine lists and golden images, events, crash, reset and reload, suspend and resume, every failure, allocation failure at every index); IntelSklInterruptsTest `test_guc_bank`; IntelSklInstanceTest `test_guc_without_files`; IntelSklI915Test | complete against the GuCHuC unit's GuC model (Open gaps) |
+| 12 display (GT side), 14 shared master | `IntelSklDisplay.hpp/.cpp` (on the DisplaySkylakeAndLater unit); the display link of `IntelSklInterrupts`; `set_display`, `defer_interrupts`, `request_display_service`, `stolen_allocatable_range` of `IntelSklGt`; the display paths of `IntelSklInstance` | IntelSklDisplayTest (HDMI monitor lit at 1920x1080 with and without MSI, version 9 and the SPT PCH, OpRegion mailbox 4 VBT, the scan-out's alignment, aperture window, write-combining and GGTT entries, drawing seen in memory, a hot-plug and a GT event together, deferred GT bits, a service request alone, not ours without the link, suspend/resume with the plane restored, a GT reset that writes no display register, the DMC file, Broxton (9) and Gemini Lake (10) identified, no monitor, headless, aperture refused, no mapper, a scan-out larger than the aperture, write-combining refused, switched off, no OpRegion, a broken VBT, allocation failure at every index); IntelSklInterruptsTest `test_display_link` (routine with the master off, routine that did not run, defer, request alone, link across reinstall, set_display(nullptr) waiting; TSan clean) | complete against the board model |
 | 15.8 GVT-g guest mode | `IntelSklVgpu.hpp/.cpp`; guest paths in `IntelSklGt`, `IntelSklInstance`, `IntelSklAddressSpace` | IntelSklVgpuTest (every PVINFO field, major 0, all-ones, a short space, all 64 bit flips of the magic, both capability refusals, every range refusal and the edges, the spans by hand, the ballooning of a real `IntelMemGgtt` behind the window with every allocation inside until full, a span taken before the ballooning, fences, policy, facts, the well handshake with the device's wells refusing, the notifications in exact order, four threads notifying at once); IntelSklInstanceTest (a guest start and stop with and without huge pages, suspend/resume, three refusals, allocation failure at every index) | complete against the board model (Open gaps) |
 | device instance, probe, registration | `IntelSklInstance.hpp/.cpp`, `IntelSklRegistration.cpp` | IntelSklInstanceTest (registry match, factory refusals, cold start through `DriverHost`, MSI, suspend/resume, GT reset, nine failure cases, allocation failure at every index, Broxton) | complete against the board model |
-| board model | `tests/FakeIntelSklBoard.hpp` (configuration space with BARs and MSI, a command streamer per engine answering ELSP through the status buffer, clocks, frequency caps, pcode) | (used by IntelSklInstanceTest) | assumptions listed in its header |
+| 4.4 shader compiler (J11, half) | `IntelSklShaders.hpp/.cpp` (traits for the EuIsa back end); `IntelSklInstance::shader_backend()` | IntelSklShaderTest | complete; `graphics_device()` open |
+| board model | `tests/FakeIntelSklBoard.hpp` (configuration space with BARs and MSI, a command streamer per engine answering ELSP through the status buffer, an executor hook, clocks, frequency caps, pcode) | (used by IntelSklInstanceTest) | assumptions listed in its header |
+| ring model | `tests/FakeIntelSklRing.hpp` (executes a submitted context's ring from HEAD to TAIL: stores, flush and PIPE_CONTROL post-syncs, the batch's stores; saves HEAD) | (used by IntelSklClientTest) | assumptions listed in its header |
+| 13, Media 2, 2.2, 5 video device, MPEG-2 decode | `IntelSklVideo.hpp/.cpp` (device, shared state, sessions on client contexts, the status stores), `IntelSklMpeg2.hpp/.cpp` (on `VideoCodec/Intel/IntelMfxCommands`, `IntelTiling` and the CPU decoder's offload interface) | IntelSklVideoTest (with `tests/FakeIntelSklMedia.hpp`, the video command streamer: MI stores, MI_STORE_REGISTER_MEM from a register map, MFX commands to a media model) | MPEG-2 decode complete against the model; the rest of K2 open |
+| 13, Media 2.2 VC-1 decode | `IntelSklVc1.hpp/.cpp` (on the same builders and the VC-1 CPU decoder's offload interface); `tests/data/IntelSkl/make_vc1_slices.py` and its two streams | IntelSklVc1Test (a VC-1 media model on `tests/FakeIntelSklMedia.hpp`) | progressive VC-1 complete against the model; interlaced VC-1 open (K2) |
+| display board model | `tests/FakeIntelSklDisplayBoard.hpp` (the GT board and the display unit's display model behind one BAR 0, the shared master with the display levels, Skylake DPLL lock, the aperture mapper, the OpRegion, the SPT ISA bridge, DMC images) | (used by IntelSklDisplayTest) | assumptions listed in its header |
 | GT register model | `tests/FakeIntelSklGt.hpp` (wells, masked registers, fuses, steered registers per instance, the pcode firmware, 64-bit GGTT entries, the interrupt tree, the reset handshakes) | (used by the tests) | assumptions listed in its header |
 
 ## Never run on hardware
@@ -233,13 +341,18 @@ document. The unit registers `intel-skl`, but whether a kernel image includes it
 | Stepping of Kaby Lake revision 0x5 | 1.2 maps 0x5 to C0 although 0x4 is F0; the unit follows the table (0x5 = C0), so a revision 0x5 part gets the "before F0" workarounds. |
 | MCR selector write | 16.1 lists it among the GT workarounds; the unit writes it there (read-modify-write of bits 27:24) and `IntelMemMcr` sets the same value. |
 | Limits of Skylake GT1.5 | 3.3 has a GT1.5 row for Kaby Lake only; 1.1 resolves 0x1913/0x1915/0x1917 to GT1.5, so the unit gives those Skylake IDs the GT1.5 row (6 EUs per subslice, 42 compute threads, 4 L3 banks) rather than the GT1 row. |
-| loongarch64 compile warnings | The warnings of the loongarch64 stage are the cross toolchain's own note ("triple-implied ABI conflicts with provided target-abi 'lp64s'"), two per source, printed for every unit; the unit's code adds none (x86_64, aarch64 and riscv64: 0 warnings). |
+| loongarch64 compile warnings | (Until wave 2 pass 3, when loongarch64 was still compiled, R5.) The warnings of the loongarch64 stage are the cross toolchain's own note ("triple-implied ABI conflicts with provided target-abi 'lp64s'"), two per source, printed for every unit; the unit's code adds none (x86_64, aarch64 and riscv64: 0 warnings). |
 | ESR after the error clear (7.2 step 5) | The document says "check that ESR reads zero" without saying what follows. The unit fails the engine start (`Invalid`, step `ErrorStatus`, the value in `last_esr()`) rather than run an engine that reports an error it cannot clear. |
 | Force-posted bit of the one-register header at context dword 0x41 | Gen9Skylake.md 7.3 names the header without the bit; the shared `MemoryAndSubmission.ContextLayout.md` has it force-posted for the video, blitter and video-enhance engines and not for the render engine. The image is built by `IntelMemLogicalContext` from the companion, so the unit follows the companion; the test checks that form. |
 | RING_FAULT engine-ID width | 5.2 gives bits 16:12; the genxml `FAULT_REG` in the Registers companion gives 3 bits at 12 and still names bit 11 GTTSEL. The unit decodes bits 16:12 and takes the GGTT flag from FAULT_TLB_DATA1 bit 4, as 5.2 says. |
 | Ring frequency table step | 15.3 says "for each GPU frequency from maximum down to minimum" with `gpu` in 50 MHz units; the unit steps in 50 MHz units (one command per value of `gpu`), so a 16.667 MHz limit is rounded down to its 50 MHz value. |
 | Pcode 0x1A argument | 6.4 gives no request data for the read; the unit sends DATA0 = 0 and DATA1 = 0. |
 | Broxton with VT-d | 6.5 and 9.1: entry writes stop the other CPUs and end with a posting read. `IntelMemGgtt` serialises against its aperture lock and makes the posting read; whether the device instance sees VT-d active (`IntelMemDevice::vtd_active`) is decided when the instance exists (M3). Not covered by this unit's tests (the memory-and-submission unit's are). |
+| MFX command lengths against the Commands companion | The MPEG-2 job uses the existing `IntelMfxCommands` builders (the row's reuse). Two differ from the companion's genxml rows: `MFX_PIPE_BUF_ADDR_STATE` is sent in its 61-dword form (the companion lists 65 dwords for Gen9; the length field tells the engine which form it gets), and `MFX_MPEG2_PIC_STATE` as 13 dwords with the frame size minus one in dword 3 (the companion says "length 2 dwords" while listing fields up to dword 10, and names the size fields without the minus one). Media 2.2 gives only the order. Neither has run on hardware. |
+| MPEG-2 row store and picture timeout | Media 2.2 gives no BSD/MPC row-store size for MPEG-2; the unit uses the AVC size of Media 2.1 (width in macroblocks x 128 bytes), which is larger than what the reference drivers allocate. 13 gives no time limit for a picture; the unit waits 1 s (`SklVideoSession::kPictureTimeoutUs`). |
+| VC-1 commands against the Commands companion | The VC-1 job uses the existing builders. `MFD_VC1_LONG_PIC_STATE` goes out with the picture size and the bit plane pitch minus one (the companion names "Picture Width In MBs", "Picture Height In MBs" and "Bitplane Buffer Pitch" without saying whether they are minus one) and the picture type as I 0, P 1, B 2, BI 3 (the companion gives no values); `MFD_VC1_BSD_OBJECT` puts the start in its data offset and dword 4 bits 2:0 and leaves "Emulation Prevention Byte Present" (bit 4) and the "First MB Byte Offset" (bits 31:16) at 0, the engine removing prevention bytes from where it starts. Neither form has run on hardware. |
+| VC-1 scratch sizes | The Media companion gives row-store and direct-MV sizes for H.264 only (2.1). The unit takes the larger of those and the reference driver's VC-1 sizes: intra row store wmb x 64, deblocking row store wmb x 448, BSD/MPC row store wmb x 128, direct motion vectors max(wmb, 64) x hmb x 128 bytes per P picture's surface (`vc1_buffer_bytes`). No MPR row store is given. |
+| MFX_ERROR_FLAG bits | Media 5 names the register ("MFX decode error flags") without its bits; the unit counts a picture with any bit set as an error in the statistics and keeps the engine's (concealed) picture. |
 | Media engine fuse on GT1/GT2/LP | 1.3 gives the FUSE2 bits 19:18 meaning (which VDBox/VEBox pairs are on) for the two-pair parts only; on single-pair parts the unit ignores the field. A field value of 3 (neither pair) is reported as invalid. |
 
 | Length field of three bias-only commands | The Commands companion gives `3DSTATE_SO_DECL_LIST`, `3DSTATE_SAMPLER_PALETTE_LOAD0` and `HCP_PAK_OBJECT` as "bias 2" without a DWord Length row. The generator takes the widths from the genxml the companion was generated from (9, 8 and 12 bits; `LENGTH_OVERRIDE` in `generate_tables.py`). The companion should list them. |
@@ -258,7 +371,16 @@ document. The unit registers `intel-skl`, but whether a kernel image includes it
 | RPS thresholds | "95 % of the up interval" is taken as 95 % of the interval register value (rounded down), not of the microseconds. |
 | RPS down timeout | Step 3 enables the up and down threshold events only, as written; the governor still handles a down-timeout event (to RPe, then the minimum) should the device instance enable it. |
 | RPS frequency after idle | "Raise to at least the efficient frequency when work is submitted after idle" is `submitted_after_idle()`: the device instance calls it; nothing in the unit knows when work arrives yet (M3). |
-| Interrupt bank 2 high half (GuC events, master bit 5) | Not enabled: the unit does not run the GuC (I7). |
+| Interrupt bank 2 with the GuC | While the GuC runs, bank 2 is this unit's, not the shared `IntelMemInterrupts`' (whose PM-event code writes and clears the whole bank): its PM events are set to none and `IntelSklInterrupts` writes IER/IMR with both halves and reads and clears IIR(2) once in the thread half. Given back when the GuC stops. |
+| GuC load is optional | `IntelSklGtOptions::uc.load` is off by default: 15.9 says the GuC is needed on Gen9 only to authenticate the HuC, and nothing in the unit uses the HuC yet (K2). With it on and no `DriverServices::firmware` (no file system yet) the GT runs on execlists and reports Missing / -ENOPKG. Never for a GVT-g guest. |
+| GuC retry condition | 8 says "try up to 3 times"; the unit retries a failure of the upload or boot itself (a hardware error at the minimal or full boot) and not one that a new attempt cannot change (a missing or wrong file, an allocation failure, a WOPCM layout that breaks the Gen9 rule, the golden images). |
+| GuC golden images of the other classes | 7.1 runs only the render kernel context; the copy, video and video-enhancement images given to the ADS are their kernel context images as built (never run), the size of the image without the guard page. |
+| GuC save/restore lists | The engine lists are the engine workarounds of 16.3 and the 12 FORCE_TO_NONPRIV slots per engine (what a full GT reset must bring back); the context workarounds live in the images and are not listed. |
+| GuC load at the GT level never run against a GuC | The board model of IntelSklInstanceTest has no GuC; the GT path is checked there with no firmware source only. The load itself is checked in IntelSklUcTest against the GuCHuC unit's GuC model, not through `IntelSklGt`. |
+| Architectures | The manifest's `arch` line is `x86_64`: the DisplaySkylakeAndLater unit (a `needs:` since K1) is built for x86_64 only, and a unit's architectures must lie within those of every unit it needs. Gen9 GPUs exist only beside x86 CPUs, so nothing is lost on hardware; aarch64, riscv64 and loongarch64 are no longer compiled. |
+| Legacy VGA I/O of the display | The display unit's VGA plane disable (its 12.16.9) wants the legacy I/O ports; a unit has no I/O-port service, so `VgaAccess::io` is null and only CPU_VGACNTRL is written (the display unit's `NoLegacyIo` path). |
+| Scan-out cache attribute | 12 says scan-out buffers "must be uncached from the GPU's point of view (section 9.3)"; a Gen9 GGTT entry has no cache bits (9.3: "accesses through the GGTT always use entry 0"), so the unit binds with `CacheLevel::Uncached` (which `IntelMemGgtt` encodes as no bits) and keeps the CPU's writes out of its caches by drawing through the aperture only and cleaning the buffer once after allocation. |
+| Broxton and Gemini Lake pictures | The board model has a Skylake-class display (DPLLs, DDI buffers, SPT GMBUS); the Broxton/Gemini Lake port PLLs and DPIO PHYs are not modelled, so for those parts the test checks the identification (versions 9 and 10, no PCH) but not a lit picture. |
 | Master between the fast routine and the thread half | The fast routine leaves the master disabled until the thread half has cleared the banks (14: "nothing is lost because IIR is sticky"); with a slow thread that delays the next interrupt, not an event. |
 | EIR unreadable after an error event | Reported to the listener as a hang (EIR all-ones), so the engine is reset rather than left in an unknown state. |
 | Engine stop before a reset | 15.6 step 1 waits up to the 100 ms stop timeout; the shared `IntelMemReset` waits 10 ms. The unit stops the engines itself first with the document's timeouts, then calls `IntelMemReset`, which writes STOP_RING again and finds the engine idle (an engine that never idles costs 1 + 100 + 1 + 10 ms). R2 asks for the timeout to be configurable. |
@@ -288,7 +410,7 @@ document. The unit registers `intel-skl`, but whether a kernel image includes it
 | Kernel contexts on resume | 7.5 says to reload the kernel contexts; the unit submits every engine's kernel context with force restore, the render engine's first, and waits for each to switch out. At cold start only the render context is run (the others are loaded on first use). |
 | 39-bit DMA | The allocator interface has no address mask, so each device buffer's bus address is checked against 2^39 after allocation and refused (out of memory) beyond it. |
 | MSI address | `IntelSklMsi` builds the x86 form (0xFEE00000 with an 8-bit APIC id); on aarch64, riscv64 and loongarch64 the platform's message address is not known to this unit, so the GT polls there (start reports "running (polling: no message interrupt)"). |
-| HuC status in the i915 facts | Reported as -ENODEV: the unit does not load the HuC (I7). |
+| HuC status in the i915 facts | The GuC unit's value (1 authenticated, -ENOPKG missing, -EIO failed, ...) when the GuC is wanted; -EOPNOTSUPP (i915's "HuC disabled") when it is not. Refreshed on resume. |
 | HEVC and SFC capabilities | Taken from the Media companion: VCS0 has HEVC and SFC, VECS0 SFC; VCS1 neither. |
 | GVT-g guest mode never run under a host (I6) | Checked only against the board model with a PVINFO page typed from 15.8; no GVT-g host was available (it needs a Gen9 GPU on the host). The guest still applies and reads back the workaround lists, programs RPS and writes the ring frequency table through pcode, as 15.8 does not forbid them; whether a GVT-g host's emulation reads every workaround back is untested. |
 | GVT-g ranges | 15.8 says the ranges "must lie inside the aperture and the non-mappable part"; the unit also requires both to be non-empty and page aligned (the GGTT maps 4 KiB pages; the unit's objects go in the non-mappable range). A host that gives a vGPU no aperture is refused ("start failed: GVT-g GGTT ranges"). |
@@ -300,7 +422,8 @@ document. The unit registers `intel-skl`, but whether a kernel image includes it
 | GVT-g PVINFO version field | The major and minor versions are two 16-bit fields in one dword; the unit reads the dword (low half major, high half minor), the access width every GVT-g register handler takes. |
 | MI_UPDATE_GTT on the blitter (10.7) | 10.7 lists it as rejected; the shared CommandParser companion (and the reference it was taken from) lets it through, since the hardware drops it in a non-secure batch. The unit follows 10.7 and refuses it (EACCES) after the shared parse. R4 asks the companion to match. |
 | Video TIMESTAMP on the blitter whitelist (10.7) | 10.7 allows "the 64-bit TIMESTAMP of RCS, VCS0 and BCS"; the shared whitelist has it at the legacy BSD base (0x4358/0x435C), not at VCS0's 0x12358 (3.1). The unit keeps the shared (stricter) list: an SRM/LRM of 0x12358 from a blitter batch is refused. R4. |
-| I7, J11, K1, K2 | Not done yet: GuC/HuC loading, the graphics and shader backends, the display hookup and the video engines. Each is its own body of work on top of what is here; the instance offers none of the matching interfaces (`display()`, `graphics_device()`, `shader_backend()`, `video_codec()` return null) rather than a partial one. |
+| Client breadcrumb slot and address space (G5) | The document fixes only byte 0xD0 of the per-process status page (the workaround scratch); the unit puts the client breadcrumb at byte 0x100 of the same page, which no section gives a meaning to. Every client context shares the GT's kernel address space (the kernel's own clients: video sessions, the 3D device); per-process address spaces come with the i915/xe uAPI path. A lost request is reported conservatively: one that completes between the reset's announcement and the reset itself counts as lost, and lost ranges of successive resets merge. |
+| J11, K2 | Not done yet: the graphics backend (`graphics_device()` returns null; `shader_backend()` is offered since implementation pass 6), and of the video engines everything but MPEG-2 and progressive VC-1 decode (`video_codec()` announces those two alone, so no caller is offered a codec the device does not run). These are implementable parts still missing, not hardware-bound gaps. |
 | OA stream consumer | `IntelSklOaStream` needs an `IIntelSklOaHost` (RC6 off and on, context values into every image, a render batch). No layer offers the i915 perf ioctls yet (`IntelMemUapiI915.hpp` has only the structures), so the device instance does not create a stream; the unit's part is complete and tested on the GT model. |
 | OA `PERFCNT` counters | 68 counter variants of the OaCounters companion read `PERFCNT 0/1 READ`, a source the companion's token table does not define. They evaluate to `Unsupported` (the rest, 5980 variants, evaluate). |
 | OA small report formats | 15.7 gives the counter positions of format 5 only ("the 64- and 128-byte formats keep the first four dwords and the listed counter groups"); reports of formats 0, 2 and 7 are parsed for their header only, and the accumulator refuses them. |
@@ -348,6 +471,18 @@ document. The unit registers `intel-skl`, but whether a kernel image includes it
 - Why: the two documents differ on both points.
 - Without it: `IntelSklCommandParser` refuses MI_UPDATE_GTT itself and keeps the shared register list (IntelSklCommandParserTest).
 
+### R5: the GuCHuC unit on riscv64 and loongarch64 (withdrawn, wave 2 pass 4)
+
+No longer needed by this unit: since K1 it needs the DisplaySkylakeAndLater unit, which is built for x86_64 only, so the manifest is
+`arch: x86_64` whatever GuCHuC is built for. Kept below for the record.
+
+- File: src/Hardware/GraphicsProcessingUnit/Intel/GuCHuC/Driver.unit (`arch:` line), and whatever its sources need to compile there
+- Change: add riscv64 and loongarch64 to its architectures (its code is register and memory work with no x86 or ARM specifics in the
+  parts this unit uses).
+- Why: a unit's architectures must be within those of every unit it needs, so taking GuCHuC for I7 narrowed this unit from `all` to
+  `x86_64 aarch64`.
+- Without it: (was) this unit compiled for x86_64 and aarch64 only.
+
 ## How to check
 
 ```
@@ -358,18 +493,18 @@ scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen9Skyla
 Tests: `IntelSklPlatformTest`, `IntelSklTopologyTest`, `IntelSklWorkaroundsTest`, `IntelSklContextBatchesTest`, `IntelSklGtAccessTest`,
 `IntelSklMemoryTest`, `IntelSklEnginesTest`, `IntelSklPacketTest`, `IntelSklRequestTest`, `IntelSklSubmissionTest`, `IntelSklSchedulingTest`,
 `IntelSklAddressSpaceTest`, `IntelSklCommandParserTest`, `IntelSklInterruptsTest`, `IntelSklPowerTest`, `IntelSklResetTest`, `IntelSklL3UrbTest`, `IntelSklSurfaceTest`,
-`IntelSklRenderStateTest`, `IntelSklI915Test`, `IntelSklInstanceTest`, `IntelSklBlitTest`, `IntelSklOaTest`, `IntelSklVgpuTest`. `IntelSklPlatformTest`, `IntelSklPacketTest`, `IntelSklRequestTest`, `IntelSklCommandParserTest`, `IntelSklSurfaceTest` and `IntelSklBlitTest` link `tests/KernelStubs.cpp`, the others `tests/HostThreads.cpp`; `IntelSklGtAccessTest` runs four threads
+`IntelSklRenderStateTest`, `IntelSklI915Test`, `IntelSklInstanceTest`, `IntelSklBlitTest`, `IntelSklOaTest`, `IntelSklVgpuTest`, `IntelSklUcTest`, `IntelSklDisplayTest`,
+`IntelSklClientTest`, `IntelSklVideoTest`, `IntelSklVc1Test`, `IntelSklShaderTest`. `IntelSklPlatformTest`, `IntelSklPacketTest`, `IntelSklRequestTest`, `IntelSklCommandParserTest`, `IntelSklSurfaceTest` and `IntelSklBlitTest` link `tests/KernelStubs.cpp`, the others `tests/HostThreads.cpp`; `IntelSklGtAccessTest` runs four threads
 through the steering lock and was also built and run with `-fsanitize=thread` (clean, pass 2); `IntelSklInterruptsTest` runs the thread
 half in `DeferredWork`'s thread with interrupts raised from two threads, and was also built and run with `-fsanitize=thread` (clean,
-pass 4: `g++ -std=c++20 -O1 -g -fsanitize=thread -I src -I tests` with the sources of its `test:` line).
+pass 4: `g++ -std=c++20 -O1 -g -fsanitize=thread -I src -I tests` with the sources of its `test:` line; again in wave 2 pass 4 with
+`test_display_link`, and `IntelSklDisplayTest` the same way: both clean).
 
-Last check (wave 2 pass 2, 2026-12-23):
+Last check (reviewer after implementation pass 6, 2026-12-29, `--clean`; IntelSklVideoTest run again alone after its damaged-stream
+cases were added, passed):
 
 ```
-compile x86_64: ok (33 sources, 0 warnings)
-compile aarch64: ok (33 sources, 0 warnings)
-compile riscv64: ok (33 sources, 0 warnings)
-compile loongarch64: ok (33 sources, 66 warnings)   (the toolchain lp64s note, two per source, see Open gaps)
+compile x86_64: ok (40 sources, 0 warnings)
 test IntelSklPlatformTest: passed
 test IntelSklTopologyTest: passed
 test IntelSklWorkaroundsTest: passed
@@ -394,6 +529,12 @@ test IntelSklInstanceTest: passed
 test IntelSklBlitTest: passed
 test IntelSklOaTest: passed
 test IntelSklVgpuTest: passed
+test IntelSklUcTest: passed
+test IntelSklDisplayTest: passed
+test IntelSklClientTest: passed
+test IntelSklVideoTest: passed
+test IntelSklVc1Test: passed
+test IntelSklShaderTest: passed
 driver-unit-check: IntelSkl passed
 ```
 

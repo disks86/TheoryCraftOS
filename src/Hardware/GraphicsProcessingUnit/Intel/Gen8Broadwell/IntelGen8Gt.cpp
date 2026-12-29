@@ -334,7 +334,7 @@ MemStatus IntelGen8Gt::start_engines(bool resume) {
   }
   s = IntelGen8GtSetup::apply(uncore_, device_, topology_.has_edram);   // step 7 (7.2's PAT and LRA ran in IntelMemGt's step 6)
   if (s != MemStatus::Ok) [[unlikely]] return s;
-  s = interrupts_.setup(options_.standalone_interrupts);   // step 8
+  s = interrupts_.setup(standalone_interrupts());   // step 8
   if (s != MemStatus::Ok) [[unlikely]] return s;
   interrupts_on_ = true;
   if (!resume) {
@@ -420,7 +420,7 @@ MemStatus IntelGen8Gt::apply_workarounds(bool) {
 
 // The undo of step 9 (also before suspend): interrupts off, every engine's ring stopped (MI_MODE STOP_RING, 15.4 step 1's wait).
 void IntelGen8Gt::stop_engines() {
-  if (interrupts_on_) (void)interrupts_.teardown(options_.standalone_interrupts);
+  if (interrupts_on_) (void)interrupts_.teardown(standalone_interrupts());
   interrupts_on_ = false;
   for (uint32_t i = 0; i < kGen8EngineCount; ++i) {
     if (!engines_[i].present) continue;
@@ -700,6 +700,17 @@ MemStatus IntelGen8Gt::submit(IntelGen8Context& context, const Gen8Submission& s
 
 bool IntelGen8Gt::fast_interrupt() { return interrupts_.handle(); }
 
+MemStatus IntelGen8Gt::set_standalone_interrupts(bool standalone) {
+  kernel::ScopedMutex lock(service_mutex_);
+  if (standalone_interrupts() == standalone) return MemStatus::Ok;
+  if (interrupts_on_) {
+    const MemStatus s = interrupts_.hand_over_master(standalone);
+    if (s != MemStatus::Ok) [[unlikely]] return s;
+  }
+  __atomic_store_n(&options_.standalone_interrupts, standalone, __ATOMIC_RELEASE);
+  return MemStatus::Ok;
+}
+
 MemStatus IntelGen8Gt::service(bool poll) {
   kernel::ScopedMutex lock(service_mutex_);
   return service_locked(poll);
@@ -716,7 +727,7 @@ MemStatus IntelGen8Gt::reset_engines(Gen8EngineMask engines) {
 
 MemStatus IntelGen8Gt::service_locked(bool poll) {
   Gen8InterruptWork work;
-  MemStatus first = poll ? interrupts_.poll(options_.standalone_interrupts, &work) : interrupts_.take_work(&work);
+  MemStatus first = poll ? interrupts_.poll(standalone_interrupts(), &work) : interrupts_.take_work(&work);
   for (uint32_t i = 0; i < kGen8EngineCount; ++i) {
     Engine& e = engines_[i];
     if (!e.present) continue;

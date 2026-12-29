@@ -165,6 +165,7 @@ class NvFermiInstance final : public driver::IDriverInstance, public IGpuProbe {
     config.vbios.ids.vendor = context_.pci_device.vendor_id;
     config.vbios.ids.device = context_.pci_device.device_id;
     config.bars = bars;
+    config.firmware = services.firmware;   // NVIDIA's PGRAPH firmware (8.2); without it PGRAPH stays off
     // The driving tier needs the start of BAR1 (the USERD array) and the instance BAR; without them the device is a probe.
     if (bars.bar1.bytes >= kNvfBar1Window) {
       config.bar1 = driver::driver_register_space(services, bars.bar1.base, kNvfBar1Window, bar1_storage_);

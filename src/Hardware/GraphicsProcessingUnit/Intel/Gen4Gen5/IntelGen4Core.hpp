@@ -135,17 +135,51 @@ class IntelGen4Core final : private intel_mem::IIntelMemGtHooks, public IIntelGe
   // 10.4: a batch at `batch` (GGTT, 8-byte aligned, ending with MI_BATCH_BUFFER_END) on `engine`. NoSpace when the ring is full (wait and
   // retry), Unsupported for an engine the group lacks, NotReady when not running.
   [[nodiscard]] MemStatus submit_batch(Engine engine, uint32_t batch, intel_mem::BatchMode mode, uint32_t* sequence);
+  // The same with the caller's tag for the request (10.6: a recovery names the tag of the request it abandoned on each ring; 0 is
+  // "no tag").
+  [[nodiscard]] MemStatus submit_tagged(Engine engine, uint32_t batch, intel_mem::BatchMode mode, uint32_t tag, uint32_t* sequence);
   // 14.3, polling the interrupt routine. `*failed`: the request was abandoned by a recovery.
   [[nodiscard]] MemStatus wait(Engine engine, uint32_t sequence, uint64_t timeout_us, bool* failed);
   bool passed(Engine engine, uint32_t sequence) const;
+  // Whether `sequence` (passed) was abandoned by a recovery rather than run to its end.
+  bool abandoned(Engine engine, uint32_t sequence) const;
+  // Retires what the ring completed (10.3) and gives its free bytes; NotReady when not running, Unsupported for a missing engine.
+  [[nodiscard]] MemStatus ring_space(Engine engine, uint32_t* free_bytes, uint32_t* outstanding);
   // 10.6, at the caller's interval: a hung ring is recovered at once (`*recovered`).
   [[nodiscard]] MemStatus check_hang(bool* recovered);
-  // 10.6 and 15.1: the whole recovery sequence of the header comment.
+  // 10.6 and 15.1: the whole recovery sequence of the header comment (the render ring is taken as the hung one).
   [[nodiscard]] MemStatus recover();
+  // What the last recovery did, per ring (index 0 render, 1 video): whether that ring was the hung one, and the request it abandoned.
+  struct RecoveryRecord {
+    uint32_t count = 0;                  // recoveries so far (0: none)
+    bool hung[kEngines] = {};
+    RecoveryResult result[kEngines];
+    MemStatus status = MemStatus::Ok;    // the recovery's own result (anything but Ok leaves the core unusable for new work)
+  };
+  RecoveryRecord last_recovery() const;
 
   // GGTT objects (9.1): `pages` bound from a new range, snooped where asked and the chip has it (G4X, ILK), in the aperture if `mappable`.
   [[nodiscard]] MemStatus map(ArrayView<const uint64_t> pages, bool snooped, bool mappable, uint64_t* gpu_address);
   [[nodiscard]] MemStatus unmap(uint64_t gpu_address);
+
+  // The GGTT range the i915 interface places user objects in (17, the GGTT is the only address space on these chips): the largest free
+  // range once kKernelReserveBytes are left for the kernel's own later buffers (display surfaces, cursors), taken once while running.
+  // [*start, *end) and the aperture's end (`*mappable_end`: objects the CPU reaches through BAR 2 lie below it). NotReady, Busy when
+  // already taken, NoSpace when nothing of at least 1 MiB is left. Given back by release_user_range() or stop().
+  static constexpr uint64_t kKernelReserveBytes = 16u << 20;
+  static constexpr uint64_t kMinUserBytes = 1u << 20;
+  [[nodiscard]] MemStatus reserve_user_range(uint64_t* start, uint64_t* end, uint64_t* mappable_end);
+  void release_user_range();
+  // Entries of the user range from `address` for `pages` (bus addresses), snooped (9.1) on G4X/ILK when asked; BadArgument outside the
+  // range. unbind_user: back to scratch; on Ironlake mobile with VT-d (16, quirk 23) every ring is waited for first. A wait that times
+  // out is counted (user_unbind_timeouts) and the entries still go, since the pages behind them are about to be freed.
+  [[nodiscard]] MemStatus bind_user(uint64_t address, ArrayView<const uint64_t> pages, bool snooped);
+  MemStatus unbind_user(uint64_t address, uint64_t bytes);
+  uint64_t user_unbind_timeouts() const { return __atomic_load_n(&user_unbind_timeouts_, __ATOMIC_RELAXED); }
+  // The chipset write buffer written out (section 6), for CPU writes to objects before a submission.
+  void chipset_flush();
+  // The GGTT's size in bytes (0 when not running).
+  uint64_t ggtt_bytes() const;
   // Fence registers for CPU access to tiled objects through the aperture (5.2, 9.4).
   intel_mem::IntelMemFences& fences() { return fences_; }
 
@@ -180,6 +214,7 @@ class IntelGen4Core final : private intel_mem::IIntelMemGtHooks, public IIntelGe
   uint64_t page_table_errors() const { return __atomic_load_n(&page_table_errors_, __ATOMIC_RELAXED); }
   bool sanitized() const { return sanitized_; }
   Group group() const { return group_; }
+  const DeviceRow& row() const { return *config_.row; }
   const Features& features() const { return features_; }
   IntelGen4Mmio& mmio() { return mmio_; }
   IntelGen4Interrupts& interrupts() { return interrupts_; }
@@ -212,7 +247,8 @@ class IntelGen4Core final : private intel_mem::IIntelMemGtHooks, public IIntelGe
   MemStatus enable_interrupts();
   MemStatus start_power();
   MemStatus wait_idle_locked(uint64_t timeout_us);
-  MemStatus recover_locked();
+  MemStatus recover_locked(const bool (&hung)[kEngines]);
+  MemStatus recover_steps();
   MemStatus fail(CoreStep step, MemStatus status);
   void release_memory();
 
@@ -256,6 +292,9 @@ class IntelGen4Core final : private intel_mem::IIntelMemGtHooks, public IIntelGe
   ResetResult last_reset_;
   HangCapture last_capture_;
   uint32_t recoveries_ = 0;
+  RecoveryRecord recovery_;
+  uint64_t user_start_ = 0, user_end_ = 0;   // the i915 user range (0, 0: not taken)
+  uint64_t user_unbind_timeouts_ = 0;
   uint64_t error_interrupts_ = 0, page_table_errors_ = 0;
   CoreStep failed_step_ = CoreStep::None;
   MemStatus failed_status_ = MemStatus::Ok;

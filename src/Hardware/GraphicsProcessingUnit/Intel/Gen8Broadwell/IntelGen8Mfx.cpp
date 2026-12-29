@@ -291,8 +291,9 @@ MemStatus gen8_mfx_mpeg2_picture(IntelMemCommandWriter& w, const Gen8Mpeg2Decode
   buffers.post_deblocking.address = d.output_address;   // 13.1 step 4: both at the picture, one enabled
   uint64_t last_reference = 0;
   for (uint32_t r = 0; r < 16; ++r) {
-    if (r < 2 && d.references[r] != 0) last_reference = d.references[r];
-    buffers.references[r] = r < 2 && d.references[r] != 0 ? d.references[r] : last_reference;
+    const uint64_t given = r < 4 ? d.references[r] : 0;
+    last_reference = given != 0 ? given : last_reference;
+    buffers.references[r] = last_reference;
   }
   Gen8MfxIndirect indirect;
   indirect.bitstream = d.bitstream;

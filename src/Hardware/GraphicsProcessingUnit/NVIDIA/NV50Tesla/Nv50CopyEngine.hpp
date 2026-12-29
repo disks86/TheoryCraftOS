@@ -43,6 +43,9 @@ class Nv50PushBuffer {
   [[nodiscard]] bool non_increasing(uint32_t subchannel, uint32_t method, ArrayView<const uint32_t> data);
   // Long non-increasing (IB mode): header 0x00030000 | subc << 13 | method, then the count word, then the data (count 1..0xffffff).
   [[nodiscard]] bool long_non_increasing(uint32_t subchannel, uint32_t method, ArrayView<const uint32_t> data);
+  // The header and count word of a long non-increasing write whose `count` data words follow in another IB segment (11.4: the index
+  // buffer referenced by its own IB entry). The words written here end where that segment's data begins.
+  [[nodiscard]] bool long_non_increasing_header(uint32_t subchannel, uint32_t method, uint32_t count);
 
   uint32_t size() const { return used_; }   // words written
   ArrayView<const uint32_t> words() const { return ArrayView<const uint32_t>(words_.data(), used_); }

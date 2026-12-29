@@ -25,6 +25,7 @@
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Arm/MaliValhallCsf/MaliCsfDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
+#include "Graphics/Graphics3D/IGraphicsDevice.hpp"
 
 using namespace hardware;
 using namespace hardware::mali_csf;
@@ -115,7 +116,9 @@ void test_start_through_host() {
         CHECK(probe->start() && probe->vram_bytes() == 0 && probe->temperature_millicelsius() == -1);
         CHECK(std::string(probe->status()) == "identified");
       }
-      CHECK(instance->graphics_device() == nullptr);   // (I3, I4: not yet)
+      // The 3D device (I3d, I4f: host builds; the AArch64 image has none, integration request R6).
+      graphics::IGraphicsDevice* gd = instance->graphics_device();
+      CHECK(gd != nullptr && std::string(gd->info().name) == "Arm Mali-G610" && gd->info().accelerated);
       CHECK(rig.board.lines.attached(FakeMaliCsfBoard::kJobIrq) == 1);
       CHECK(rig.board.mcu.boots == 1);
       // Suspend and resume through the host.

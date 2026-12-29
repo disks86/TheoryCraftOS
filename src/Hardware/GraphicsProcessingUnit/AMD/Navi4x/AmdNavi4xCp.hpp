@@ -44,6 +44,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xMmio.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xMqd.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xUcode.hpp"
 #include "Kernel/Sync.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -67,9 +68,9 @@ inline constexpr reg::Reg kCpPqStatus{reg::Block::kGc, 0, 0x1E58};
 inline constexpr reg::Field kCpPqStatus_DoorbellEnable{1, 1};
 
 inline constexpr uint32_t kMeGfx = 0, kMeMec = 1, kMeMes = 3;
-inline constexpr uint32_t kMesPipeScheduler = 0, kMesPipeKiq = 1, kMesPipes = 2;
+inline constexpr uint32_t kMesPipeScheduler = 0, kMesPipeKiq = 1;   // kMesPipes (2) and kMesDataBound come from AmdNavi4xUcode.hpp
 inline constexpr uint32_t kMesKiqSchedulers = 0xE8;            // 7.4 KIQ step 1: 0x80 | 3 << 5 | 1 << 3 | 0
-inline constexpr uint32_t kMesIcacheBound = 0x1FFFFF, kMesDataBound = 0x7FFFF;
+inline constexpr uint32_t kMesIcacheBound = kMesCodeBound;
 inline constexpr uint64_t kMesEnableWaitUs = 50, kMesUnifiedEnableWaitUs = 500;
 inline constexpr uint32_t kMesUnmappedDoorbellProcLsb = 0xD;
 inline constexpr uint32_t kMesRingRequestDwords = 1024;       // 7.4: "a requested size of 1024" for the generic ring allocator

@@ -102,7 +102,22 @@ FirmwareImageError parse_rlc_firmware(ConstByteView file, RlcFirmware* out) {
   const uint32_t list_offset = in.le32();
   in.skip(4 * 4);   // the separate lists (not used by GFX9)
   if (f.v2_1()) f.direct_reg_list_length = in.le32();
+  uint32_t lists[3][4] = {};   // {version, feature version, size, offset} of CNTL, GPM, SRM
+  const bool has_lists = f.v2_1() && common.header_size_bytes >= kRlcHeaderV21ListsBytes;
+  if (has_lists) {
+    for (auto& list : lists) {
+      for (uint32_t& field : list) field = in.le32();
+    }
+  }
   if (!in.ok()) [[unlikely]] return FirmwareImageError::kTruncated;
+  ConstByteView* const list_views[3] = {&f.restore_list_cntl, &f.restore_list_gpm, &f.restore_list_srm};
+  for (uint32_t k = 0; k < 3 && has_lists; ++k) {
+    const uint32_t size = lists[k][2], offset = lists[k][3];
+    if (size == 0) continue;
+    if (offset > file.size() || size > file.size() - offset) [[unlikely]] return FirmwareImageError::kBadSection;
+    *list_views[k] = file.subview(offset, size);
+    f.restore_list_version[k] = lists[k][0];
+  }
   if (!dword_section(file, common.ucode_array_offset_bytes, common.ucode_size_bytes, &f.ucode) || f.ucode.empty() ||
       !dword_section(file, format_offset, format_bytes, &f.reg_list_format) || !dword_section(file, list_offset, list_bytes, &f.reg_list) ||
       (list_bytes & 7) != 0 || f.direct_reg_list_length > format_bytes / 4) [[unlikely]] {

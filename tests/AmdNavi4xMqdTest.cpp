@@ -228,7 +228,7 @@ void test_gfx() {
 }
 
 void test_sdma() {
-  SdmaQueueConfig c;
+  SdmaMqdConfig c;
   c.ring_address = 0x0000800030000000ull;
   c.ring_bytes = 4096;
   c.rptr_report_address = 0x0000800030001000ull;
@@ -252,13 +252,13 @@ void test_sdma() {
   CHECK(at_byte(out, 0x070) == 0x30003000u && at_byte(out, 0x074) == 0x8000);
   CHECK(out[126] == 0 && out[127] == 0 && out[3] == 0 && out[5] == 0);
 
-  const auto refused = [](SdmaQueueConfig s, MqdStatus want, uint32_t dwords = 128) {
+  const auto refused = [](SdmaMqdConfig s, MqdStatus want, uint32_t dwords = 128) {
     auto o = poisoned(dwords);
     CHECK(build_sdma_mqd(s, view(o)) == want);
     CHECK(untouched(o));
   };
   refused(c, MqdStatus::kShort, 127);
-  SdmaQueueConfig s = c; s.ring_bytes = 2; refused(s, MqdStatus::kBadSize);
+  SdmaMqdConfig s = c; s.ring_bytes = 2; refused(s, MqdStatus::kBadSize);
   s = c; s.ring_bytes = 5000; refused(s, MqdStatus::kBadSize);
   s = c; s.csa_address += 2; refused(s, MqdStatus::kBadAlignment);
   s = c; s.fence_address = 1ull << 49; refused(s, MqdStatus::kBadAddress);

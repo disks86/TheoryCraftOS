@@ -32,7 +32,9 @@
 // through the execlist port or the GuC.
 #pragma once
 #include <stdint.h>
+#include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemContext.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemExeclist.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgSubmission.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgWorkarounds.hpp"
 #include "Utility/Optional.hpp"
@@ -82,6 +84,10 @@ class XeHpgDefaultContextRecorder {
   // Step 5, once the hardware switched the recording context out (the caller submitted the idle context and saw the switch): the
   // template is copied. NotReady before recording_submission(); OutOfMemory.
   [[nodiscard]] XeHpgStatus capture();
+  // The same into a template the caller keeps (the device's per-class images outlive the recorder).
+  [[nodiscard]] XeHpgStatus capture(intel_mem::IntelMemGoldenContext& into);
+  // Forgets the recording context (its image is a view of memory the caller is about to give back). The stage stays.
+  void release_context() { context_.reset(); }
   Stage stage() const { return stage_; }
   const intel_mem::IntelMemGoldenContext& golden() const { return golden_; }
   const intel_mem::IntelMemLogicalContext* context() const { return context_.has_value() ? &context_.value() : nullptr; }
@@ -94,5 +100,21 @@ class XeHpgDefaultContextRecorder {
   uint32_t tail_ = 0;
   Stage stage_ = Stage::Idle;
 };
+
+// The idle context's descriptor (10.3: "a kernel context whose ring holds two MI_NOOPs, with software context ID 0"). BadArgument for an
+// invalid identity or an image address that is not page aligned below 4 GiB.
+[[nodiscard]] XeHpgStatus idle_context_descriptor(const XeHpgIdentity& identity, uint64_t image_ggtt, uint64_t* out);
+
+// How long the recording may take on the GPU before the bring-up gives up (each of the two submissions of step 4).
+inline constexpr uint64_t kRecordingTimeoutUs = 1000000;
+
+// Step 4 and 5 through the direct execlist port (10.3, one context at a time): the recording context submitted and waited for until it
+// switched out complete, then the idle context (`idle_descriptor`, its tail already in its image) submitted and waited for until the
+// engine is idle again, then the template captured into `golden`. `port` has its CSB reset (reset_csb) and no submission outstanding.
+// Timeout when a switch does not come within kRecordingTimeoutUs; Invalid when a context left the engine without completing (preempted
+// or faulted: nothing is captured); the port's error otherwise. The recorder must be Prepared.
+[[nodiscard]] XeHpgStatus run_default_context_recording(XeHpgDefaultContextRecorder& recorder, intel_mem::IntelMemExeclistEngine& port,
+                                                        uint32_t software_id, uint64_t idle_descriptor, driver::ITimeSource& time,
+                                                        intel_mem::IntelMemGoldenContext& golden);
 
 }  // namespace hardware::intel_xehpg

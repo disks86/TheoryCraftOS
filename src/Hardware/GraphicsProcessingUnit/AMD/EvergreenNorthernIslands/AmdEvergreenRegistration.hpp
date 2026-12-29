@@ -60,6 +60,9 @@ class AmdEvergreenPlatform final : public IAmdEvergreenPlatform, public amd_rade
   bool set_bus_master(bool on) override { return pci_.set_bus_master(on); }
   // ComputeMemoryEnginePLL through RadeonKmsCore's runner over the interpreter (x86-64 only, as the interpreter; null elsewhere).
   IAmdEvergreenEnginePll* engine_pll() override { return engine_pll_.get(); }
+  // The image found by has_atom_bios (empty without one) and the runner of its command tables (null where the interpreter is not linked).
+  ConstByteView bios_image() override { return has_atom_bios() ? ConstByteView(image_.view()) : ConstByteView(); }
+  amd_radeon::IAmdRadeonAtomRunner* atom_runner() override { return has_atom_bios() ? runner_.get() : nullptr; }
 
   // IAmdRadeonBiosSources. ATRM and VFCT are ACPI objects this unit's bind context does not reach (status file, open gaps).
   bool atrm(ByteBuffer& out) override { (void)out; return false; }

@@ -140,6 +140,7 @@ struct AmdR600RasterState {
   uint8_t stipple_repeat = 1;
   uint8_t clip_plane_enable = 0;  // bits 5:0
   bool clip_halfz = false, depth_clamp = false, rasterizer_discard = false;
+  bool sample_shading = false;     // the pixel shader runs per sample (RV770 8x: TILE_COVER_DISABLE, section 16)
 };
 struct AmdR600Viewport {
   AmdR600F32 x = 0, y = 0, width = 0, height = 0, min_depth = 0, max_depth = kF32One;
@@ -159,6 +160,20 @@ struct AmdR600PixelInputs {
   bool front_face = false;
   uint8_t front_face_gpr = 0;
 };
+
+// 11.6 geometry pipeline.
+struct AmdR600GeometryState {
+  bool enabled = false;            // a geometry shader is bound (VGT_GS_MODE scenario G); off: everything below is ignored
+  uint32_t max_vertices = 1;       // output vertices per input primitive, 1 to 1024 (CUT_MODE, R7xx VGT_GS_MAX_VERT_OUT)
+  uint32_t output_primitive = 2;   // VGT_GS_OUT_PRIM_TYPE: 0 points, 1 line strip, 2 triangle strip
+  uint32_t vertex_itemsize = 0;    // SQ_GS_VERT_ITEMSIZE, words of one GS output vertex
+  uint32_t esgs_itemsize = 0;      // SQ_ESGS_RING_ITEMSIZE, words of one ES output vertex
+  uint32_t gsvs_itemsize = 0;      // SQ_GSVS_RING_ITEMSIZE, words; rounded up per chip (gsvs_itemsize_rounded)
+  bool primitive_id = false;       // a stage reads the primitive id (VGT_PRIMITIVEID_EN, also without a geometry shader)
+};
+// Section 16: SQ_GSVS_RING_ITEMSIZE rounded up to 32 words on RV610 and to 16 on R600, RV630, RV670, RV620 and RV635; RS780 and the
+// R7xx chips take it as it is.
+uint32_t gsvs_itemsize_rounded(const AmdR600Chip& chip, uint32_t words);
 
 // 11.7.
 struct AmdR600TextureView {
@@ -244,7 +259,8 @@ class AmdR600CommandStream {
   void colour_target_off(uint32_t n);
   void depth_target(const AmdR600DepthTarget& target);
   void depth_target_off();
-  // Window scissor, CB_SHADER_CONTROL and (RV610 to RS880) SURFACE_BASE_UPDATE for the bases changed since the last call.
+  // Window scissor, CB_SHADER_CONTROL, CB_COLOR_CONTROL / CB_TARGET_MASK for the targets now bound, and (RV610 to RS880)
+  // SURFACE_BASE_UPDATE for the bases changed since the last call. Call it after binding the targets.
   void framebuffer(uint32_t width, uint32_t height, uint32_t colour_buffers);
   void multisample(uint32_t samples, uint8_t sample_mask);
 
@@ -262,6 +278,12 @@ class AmdR600CommandStream {
   void shader(AmdR600ProgramStage stage, AmdR600BufferRef program, const AmdR600ProgramInfo& info);
   void pixel_inputs(const AmdR600PixelInputs& inputs, uint32_t colour_exports, bool exports_depth);
   void vertex_outputs(ArrayView<const uint8_t> semantics, uint32_t vs_out_cntl);
+  // VGT_GS_MODE, VGT_GS_OUT_PRIM_TYPE, VGT_VTX_CNT_EN, VGT_GS_MAX_VERT_OUT (R7xx), the three item sizes, VGT_PRIMITIVEID_EN and, with a
+  // geometry shader, VGT_GS_PER_ES / VGT_ES_PER_GS / VGT_GS_PER_VS. Also decides the section 16 SMX wait after draws.
+  void geometry(const AmdR600GeometryState& state);
+  // The ES->GS and GS->VS rings (256-byte aligned bases, sizes multiples of 256 bytes), between a 3D-idle wait with VGT_FLUSH before
+  // and after (11.6).
+  void geometry_rings(AmdR600BufferRef esgs, uint64_t esgs_bytes, AmdR600BufferRef gsvs, uint64_t gsvs_bytes);
   void vertex_buffer(uint32_t slot, AmdR600BufferRef buffer, uint32_t bytes, uint32_t stride);
   void constant_buffer(AmdR600ProgramStage stage, uint32_t n, AmdR600BufferRef buffer, uint32_t bytes);
   void texture(AmdR600ProgramStage stage, uint32_t slot, const AmdR600TextureView& view);
@@ -309,6 +331,7 @@ class AmdR600CommandStream {
                      uint32_t post_count, const uint32_t* post);
 
   void emit_cb_misc();
+  void emit_sc_mode();
   void emit_db_misc();
   void emit_guard_band();
   void draw_tail();
@@ -325,6 +348,8 @@ class AmdR600CommandStream {
   uint32_t cb_color_control_ = 0, cb_target_mask_ = 0;
   uint32_t colour_mask_ = 0xFFFFFFFFu, shader_mask_ = 0xF;
   uint32_t stipple_ = 0;
+  uint32_t sc_mode_ = 0;           // PA_SC_MODE_CNTL of the rasterizer state, without TILE_COVER_DISABLE
+  bool sc_mode_valid_ = false, sample_shading_ = false;
   uint32_t samples_ = 1;
   uint8_t bound_targets_ = 0, integer_targets_ = 0, streamout_buffers_ = 0;
   bool htile_bound_ = false, alpha_test_ = false, occlusion_active_ = false, occlusion_precise_ = false;

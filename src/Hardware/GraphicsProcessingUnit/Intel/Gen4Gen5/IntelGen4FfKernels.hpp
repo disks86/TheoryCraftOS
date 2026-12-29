@@ -49,6 +49,7 @@ enum class KernelStatus : uint8_t {
   BadArgument,      // a description the stage cannot take (slot counts, an unknown mode)
   Assembly,         // the assembler refused (a bug: the code is generated here)
   OutOfMemory,
+  Unsupported,      // the group has no such kernel (the media modes a chip lacks)
 };
 const char* kernel_status_name(KernelStatus status);
 

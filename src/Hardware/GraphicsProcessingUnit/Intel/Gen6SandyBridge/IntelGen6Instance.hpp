@@ -25,10 +25,13 @@
 //           range and the swizzle setting are kept (7.2 step 2, 9.6: flicker-free hand-over), then brings the GT up (IntelGen6Gt: 7.1 to
 //           7.4, 9, 14.3, 15.1 to 15.3), attaches one MSI vector when the platform has message lines (else the wait loops poll the
 //           fast routine), starts the deferred work, the request tracker (golden context, kernel context: 10.5) and the heartbeat
-//           thread of 15.6, and last the display (section 12, IntelGen6Display: DisplayLegacy's display device on the shared interrupt).
+//           thread of 15.6, the display (section 12, IntelGen6Display: DisplayLegacy's display device on the shared interrupt), the video
+//           engine and its codec device, and last the 3D device (section 11: IntelGen6RenderEngine attached to the GT and the request
+//           path, with its own render context; a new IntelGen6GraphicsDevice over it, initialized).
 //           A display that cannot start (no PCH, no monitor) leaves the GT running without one: status() says so and display() is
 //           null. Any other failure undoes what was done (the device is left as it was found) and names the step in status().
-// stop()    the reverse.
+// stop()    the reverse: the 3D device is destroyed first (its buffers unbound while the GT runs), then the render and video engines
+//           are detached (calls under way waited for), then the display, the request path and the GT.
 // suspend() / resume()   15.7 through IntelGen6Requests (idle, kernel context, GT suspend; resume with the GT's 7.5 path).
 // probe()   identification and the stolen-memory size (the GT has no temperature sensor of its own: -1).
 //
@@ -40,10 +43,14 @@
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/Driver/InterruptLines.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6Display.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6GraphicsDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6Gt.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6I915.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6Pci.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6RenderEngine.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6Requests.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6VideoCodec.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6VideoEngine.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/Optional.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -81,10 +88,24 @@ class IntelGen6Instance final : public driver::IDriverInstance, private IIntelGe
   [[nodiscard]] bool resume() override;
   IGpuProbe* probe() override { return running_ ? &probe_ : nullptr; }
   IGraphicsProcessingUnit* display() override;
+  // The MFX video engine (IntelGen6VideoCodec.hpp): while running, null otherwise.
+  IVideoCodecDevice* video_codec() override;
+  // The 3D device (section 11, IntelGen6GraphicsDevice): while running, null otherwise, and null when the render engine could not be
+  // attached or the device could not initialize (graphics_status() says why). A new device at every start(): objects of a device
+  // handed out before stop() are gone with it. Each call points its present() at the display's scan-out buffer, the visible part of
+  // the current mode (when the display runs and has a buffer; otherwise present() refuses).
+  graphics::IGraphicsDevice* graphics_device() override;
 
   // For the layers on top (the i915 interface, the display) and for tests; null before start() and after stop().
   IntelGen6Gt* gt() { return gt_.get(); }
   IntelGen6Requests* requests() { return requests_.get(); }
+  IntelGen6VideoEngine* video_engine() { return video_engine_.get(); }
+  // The render and blitter path of the 3D device (lives as long as the instance; attached while running).
+  IntelGen6RenderEngine* render_engine() { return render_engine_.get(); }
+  // The 3D device itself (null as graphics_device()), without touching the present surface.
+  IntelGen6GraphicsDevice* graphics_part() { return running_ && graphics_ ? graphics_.get() : nullptr; }
+  // Why there is no 3D device: Ok when it runs, else the attach or initialize status of the last start().
+  intel_mem::MemStatus graphics_status() const { return graphics_status_; }
   const Identity& identity() const { return identity_; }
   bool interrupt_attached() const { return line_attached_; }
   bool heartbeat_running() const { return heartbeat_ != nullptr; }
@@ -105,6 +126,9 @@ class IntelGen6Instance final : public driver::IDriverInstance, private IIntelGe
   // Options for the next start() (tests: a smaller ring, no reset).
   GtOptions& gt_options() { return options_; }
   RequestsConfig& requests_config() { return requests_config_; }
+  GdLimits& graphics_limits() { return graphics_limits_; }
+  // The render engine's batch timeout for the next start() (the engine is made at the first start; tests: shorter).
+  void set_render_timeout_us(uint64_t timeout_us) { render_timeout_us_ = timeout_us; }
 
  private:
   class Probe final : public IGpuProbe {
@@ -125,6 +149,10 @@ class IntelGen6Instance final : public driver::IDriverInstance, private IIntelGe
   [[nodiscard]] bool map_bars();
   [[nodiscard]] bool attach_interrupt();
   void start_display();
+  void start_video();
+  void start_graphics();
+  void stop_graphics();
+  void update_present_surface();
   void detach_interrupt();
   void stop_heartbeat();
   void poll() override;
@@ -149,6 +177,21 @@ class IntelGen6Instance final : public driver::IDriverInstance, private IIntelGe
   UniquePointer<IntelGen6Requests> requests_;
   UniquePointer<IntelGen6DisplayGtLink> display_link_;
   UniquePointer<IntelGen6Display> display_;
+  // The video engine and its codec device live as long as the instance (sessions hold references to them); the engine is attached
+  // to each GT the instance starts and detached before that GT goes.
+  UniquePointer<IntelGen6VideoEngine> video_engine_;
+  UniquePointer<IntelGen6VideoCodec> video_codec_;
+  bool video_ready_ = false;
+  // The render engine lives as long as the instance (like the video engine); the 3D device is made at every start and destroyed at
+  // stop, before the engine is detached.
+  UniquePointer<IntelGen6RenderEngine> render_engine_;
+  UniquePointer<IntelGen6GraphicsDevice> graphics_;
+  GdLimits graphics_limits_;
+  uint64_t render_timeout_us_ = IntelGen6RenderEngine::kDefaultTimeoutUs;
+  intel_mem::MemStatus graphics_status_ = intel_mem::MemStatus::NotReady;
+  bool render_attached_ = false;
+  uint32_t display_max_width_ = 0, display_max_height_ = 0;   // the scan-out buffer's size (Gen6DisplayConfig)
+  GdPresentSurface present_;                                  // what the device was last pointed at
   IntelGen6Display* live_display_ = nullptr;   // what the deferred work reads (atomic)
   bool display_wanted_ = true;
   Gen6DisplayError display_error_ = Gen6DisplayError::None;

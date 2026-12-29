@@ -172,6 +172,31 @@ inline std::vector<uint8_t> navi4x_psp_toc_file(uint8_t seed) {
   return b.finish();
 }
 
+// The RLC autoload TOC file of 8.4 (gc_<gc>_toc.bin): a common header v1.0 and two dwords per entry (id << 25 | offset in 32-byte units;
+// size in dwords << 14 | the x16 bit 12 | 2 << 3), ended by a zero pair. The entries of the backdoor tests: RLC_G, the TOC, the RLC v2.1
+// lists, the LX6 images, SDMA, PFP with its two stacks, MEC with the pipe 3 stack, MES pipe 0 and its stack.
+inline std::vector<uint8_t> navi4x_autoload_toc_file() {
+  struct Entry {
+    uint32_t id, offset_units, size_units;
+    bool x16;
+  };
+  const Entry entries[] = {{1, 0x0000, 0x400, false}, {2, 0x0100, 0x40, false},  {3, 0x0200, 0x40, false},  {4, 0x0300, 0x40, false},
+                           {7, 0x0400, 0x40, false},  {9, 0x0500, 0x40, false},  {11, 0x0600, 0x10, false}, {18, 0x0800, 0x1, true},
+                           {23, 0x1000, 0x40, false}, {24, 0x1100, 0x40, false}, {20, 0x1200, 0x100, false}, {30, 0x1300, 0x40, false},
+                           {16, 0x1400, 0x100, false}, {21, 0x1500, 0x40, false}};
+  Navi4xFileBuilder b;
+  const uint32_t count = static_cast<uint32_t>(sizeof(entries) / sizeof(entries[0]));
+  const uint32_t payload = (count + 1) * 8;
+  for (const uint32_t word : {32 + payload, 32u, 1u, 0u, 0x77u, payload, 32u, 0u}) b.u32(word);   // header v1.0 of 32 bytes
+  for (const Entry& e : entries) {
+    b.u32((e.id << 25) | (e.offset_units & 0x1FFFFFF));
+    b.u32((e.size_units << 14) | (e.x16 ? 1u << 12 : 0u) | (2u << 3));
+  }
+  b.u32(0);
+  b.u32(0);
+  return b.finish();
+}
+
 class FakeNavi4xFirmwareSource final : public hardware::driver::IFirmwareSource {
  public:
   std::map<std::string, std::vector<uint8_t>> files;

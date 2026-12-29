@@ -10,7 +10,8 @@ whitelist and MOCS tables, the Gen11 values of every sequence, the user-space fa
 It is built for the x86-64 image only (`arch: x86_64`: the parts are integrated in x86 processors). **It has never run on hardware**:
 QEMU has no Intel GPU model and everything is checked on the host against register models written from the document.
 
-State: after implementation pass 6 of 6 (the last planned pass) and an independent review. The review fixed `IntelIclInstance::fail()`,
+State: after the six implementation passes of wave 2, an independent review, review pass 1 (display) and continuation pass 2
+(GuC/HuC, the shader backend; see the paragraph after the next one). The first review fixed `IntelIclInstance::fail()`,
 which destroyed the GT before detaching the interrupt line and so detached with a null context (the line stayed attached with a
 dangling context when a start failed after the MSI attach); IntelIclInstanceTest now covers that path. The checklist below is the plan in bring-up order; ticked items are implemented and tested.
 Done so far: identification, the generated register header, fuses and topology, default steering, the R_PWR_CLK_STATE values,
@@ -30,6 +31,56 @@ decoders, the frame prolog/epilog, the per-codec command order checker, every HC
 scalable-decode rules) and the OA unit (metric-set checks and batches, the context image slots, a whole stream on the register model)
 (pass 6). Not done when the passes ran out: timeslicing (rest of I8), firmware (L), display (M) and
 `graphics_device()`/`shader_backend()` (R3); these are remaining work, not gaps. K4 is an open gap (below).
+
+Wave 2 review pass 1 (after the review's defect list): the display is wired (items M and L2). `IntelIclDisplay` is the
+`IIntelDisplaySklHost` of the display unit: the scan-out (a 256 KiB aligned, mappable GGTT range bound to a DMA buffer, drawn through
+the aperture, write-combined where the mapper allows), FBC's stolen memory (a range allocator over the usable stolen pages), the GT
+side of the shared master interrupt (`IGtInterrupts` hands the GT bits back to `IntelIclGt`), the interrupt routine carried by the GT's
+message line (the GT's thread half calls the display's routine and service), service requests; it builds the device configuration
+(identify, the PCH from the ISA bridge, the OpRegion at ASLS, the VBT from it, DMC firmware) and the instance starts it after the GT,
+offers `display()`/`panel()`, suspends it before the GT and resumes it after.
+
+Continuation pass 2: the GuC and HuC (L1) through the GuCHuC unit (`IntelIclUc`, `IntelIclUcGgtt`, `IntelIclUcForcewake`): not loaded
+unless `IclGtOptions::uc.load` asks for it (the reference's Gen11 default); then loaded after GT step 13 with the Gen11 values (the
+platform, the GGTT floor, the engine list with the register lists the GuC restores, the golden contexts from the default images),
+interrupts routed from the GT's tree, suspend/resume, reload after a full GT reset, the GuC's reset requests turned into the GT's full
+reset, HUC_STATUS for the i915 facts; a GuC that is missing or does not boot leaves the GT on execlists with nothing kept. And the
+instance's `shader_backend()` (half of R3): the ExecutionUnitIsa unit's EU compiler for the device's platform and stepping. Still not
+done: timeslicing (rest of I8) and `graphics_device()` (rest of R3). K4 is an open gap.
+
+Implementation pass 1 after the second review: the unit compiled again (`IntelIclGt.cpp` used `intel_mem::err` without including
+`IntelMemUapi.hpp`); the review's display, GuC/HuC and DMC defects were already done by review pass 1 and continuation pass 2 (items M,
+L1, L2 above); timeslicing and priorities (rest of I8) are done. Remaining: `graphics_device()` (rest of R3). K4 is an open gap.
+
+Implementation pass 2 after the second review: the first layer of `graphics_device()` (R3): the Gen11 3D state encoders
+(`IntelIcl3d.hpp/.cpp`, IntelIcl3dTest) over the generated tables: the URB plan of 11.2 and its packets (push-constant allocation, VS
+entries, the disabled stages at the first valid chunk), 3DSTATE_VS, the disabled HS/TE/DS/GS/STREAMOUT, SBE and SBE_SWIZ (constant
+interpolation, inputs without a VS output read 0000), PS, PS_EXTRA and WM, CLIP, SF and RASTER, SF_CLIP/CC viewports with the guard
+band, scissors (clamped, empty as min > max), BLEND_STATE, COLOR_CALC_STATE and the PS_BLEND/pointer packets, the depth buffer
+(D32Float Y-tiled or the null surface) with HiZ/stencil/clear params and WM_DEPTH_STENCIL, RENDER_SURFACE_STATE and binding table
+entries, the constant packets with the binding table pointers through Wa_1604061319, SAMPLER_STATE and border colours, vertex
+buffers, vertex elements with VF_INSTANCING, VF_SGVS, the index buffer, VF_TOPOLOGY and 3DPRIMITIVE, and the "set once" packets; each
+checks its input and writes all or nothing. The surface format numbers are generated from the Gen9 format table
+(`generate_formats.py`, `IntelIclFormats.hpp`, 241 formats with sampling/filtering/render/blend/vertex capabilities). Remaining: the
+device itself (`IntelIclGraphicsDevice` over these encoders, a host interface for job memory in the PPGTT and runs on the render
+engine, the clear program, the instance's `graphics_device()`, and a device test against a model of the command stream). K4 is an
+open gap.
+
+Implementation pass 3 after the second review: `graphics_device()` (rest of R3). `IntelIclGraphicsDevice` (graphics::IGraphicsDevice)
+runs on the render engine's kernel context: `IntelIclGt::ppgtt()` gives the address space every kernel context shares; the device maps
+its job memory (surface state, dynamic state and the batch) and an instruction heap at fixed addresses and its resources from a page
+range allocator (`IclGdAddressRange`) above 8 GiB, each job a user batch on RCS0 (caches and TLB invalidated before it, flushed after
+it) that is waited for. Buffers; linear B8G8R8A8/R8G8B8A8 colour images with a full mip chain in the Gen9 11.2 layout (read and written
+by level); Y-tiled D32Float depth targets; TGSI vertex and fragment modules compiled by the EU backend into the heap (64-byte aligned,
+with its prefetch padding), a fragment program compiled again for a pipeline with another target count; pipelines with vertex
+elements, the VertexID/InstanceID element, the SBE map from the vertex outputs' VUE slots, raster, depth, per-target blending and scratch
+space; the CommandRecorder replay (passes of up to 8 colour targets and a depth target, the clear as a covering triangle with the clear
+program, pipelines, vertex and index buffers, push constants, textures with their samplers and border colours, viewports, scissors,
+topology, draws and indexed draws with instancing), each job opening with `emit_context_init` and every draw writing its full state;
+present through `display()`. What the device does not offer is refused, never ignored (see the open gaps). The instance creates it
+after the compiler and offers it while the GT runs; IntelIclGraphicsDeviceTest drives it on the adapter model and reads the batch back
+as a command stream (the initialisation, the clear and the draw, the addresses resolved through the PPGTT to the resources, the end), with
+the failure paths. K4 is an open gap; nothing else is left.
 
 ## Checklist
 
@@ -123,13 +174,15 @@ and covered by a host test (exact register values and order, every timeout, all-
 - [x] I5 CSB processing (10.5) from the status page, pointer reset written twice.
 - [x] I6 Request construction (10.6): batch start with arbitration, render and non-render breadcrumbs, flush and invalidate recipes.
 - [x] I7 Default (golden) render image capture with restore inhibited, then the context workarounds in the first request.
-- [ ] I8 Preemption and timeslicing (10.8), preempt timeout leading to engine reset. Done: `IntelIclEngine::preempt` (busy-wait flag
-  in the status page, cleared on the acknowledge), the timeout, the reset it leads to (`IntelIclScheduler::check_hang`). Missing: the
-  timeslice policy (a timer that preempts a running context for a waiting one of equal priority); the scheduler has no priorities yet.
-  10.8 names timeslicing (and 18 item 8 lists it) without giving an interval or a policy, so the slice length is the unit's choice;
-  the per-engine queue retires fences in submission order, so timeslicing needs a queue per context with the fence timeline per
-  context rather than per engine.
-- [x] I9 The scheduler of the unit: requests per engine with a fence timeline, completion through the interrupt and polling
+- [x] I8 Preemption and timeslicing (10.8), preempt timeout leading to engine reset. `IntelIclEngine::preempt` (busy-wait flag in the
+  status page, cleared on the acknowledge), the timeout and the reset it leads to (`IntelIclScheduler::check_hang`); and (implementation
+  pass 1 after the second review) the policy in `IntelIclScheduler`: contexts carry a priority (`IntelIclContext::set_priority`) and their
+  own fence timeline (`IntelIclContext::timeline()`, so requests of different contexts finish out of order); a waiting context of a
+  higher priority preempts the running one at once; contexts of the running one's priority share the engine by a slice
+  (`IclSchedulerConfig::timeslice_us`, intel_mem's `IntelMemTimeslicer`), round robin by the time each last reached element 0; a
+  preempted or displaced context returns with force restore. IntelIclSchedulerTest covers priority preemption, a three-context round
+  robin, a lone context that never gets a slice, and timeslicing off.
+- [x] I9 The scheduler of the unit: requests per engine, a fence timeline per context, completion through the interrupt and polling
   (`service()` is what the interrupt's deferred work calls; `IntelIclGt` wires it to `IntelIclInterrupts`, pass 4).
 
 ### J. Reset and hangs (15.5, 10.8)
@@ -153,21 +206,41 @@ and covered by a host test (exact register values and order, every timeout, all-
 
 ### L. Firmware (8)
 
-- [ ] L1 GuC/HuC: not loaded by default (the reference's choice); the Gen11 GuC registers (scratch 0x190240, doorbell 0x1901F0, HuC
-      status 0xC1DC) through `IntelUc` when HuC is wanted for HEVC/VP9 low-power encode.
-- [ ] L2 DMC firmware (`i915/icl_dmc_ver1_09.bin`) through the display unit; DC5/DC6 only with it.
+- [x] L1 GuC/HuC (`IntelIclUc`, continuation pass 2): not loaded by default (the reference's choice; `IclGtOptions::uc.load`); when
+      wanted, `i915/icl_guc_70.1.1.bin` / `ehl_guc_70.1.1.bin` and the HuC 9.0.0 files through the GuCHuC unit (`intel_uc::UcGuc`) with
+      the Gen11 registers (scratch 0x190240, doorbell 0x1901F0, interrupt enable 0x190038 / unmask 0x1900E8, HuC status 0xC1DC bit 0,
+      GDRST bit 3), the GuC's GGTT memory above its 8 MiB floor (`IntelIclUcGgtt`, the GGTT reserved with the WOPCM size when the GuC
+      is wanted), the engine list with each engine's register list (render rows of 16.2 with masked and steered flags, the 12 whitelist
+      slots), golden contexts from the GT's default images, the GuC's interrupt bits from the Gen11 tree (class 4), suspend/resume,
+      reload after a full GT reset, the GuC's reset requests carried out as the GT's full reset in the next `wait()`, HUC_STATUS for
+      the i915 facts (`IntelIclGt::huc_status`). Missing files or a GuC that does not boot: the GT runs on execlists and keeps nothing
+      of the attempt (IntelIclUcTest on the GuCHuC unit's GuC model; IntelIclGtTest test_uc on the board).
+- [x] L2 DMC firmware (`i915/icl_dmc_ver1_09.bin`) read through the driver services' `IFirmwareSource` (`IntelIclDisplay::load_dmc`,
+      not when DFSM fuses the DMC off) and handed to the display unit, which loads it and allows DC5/DC6 only with it; a missing file
+      leaves the display running without DC states (IntelIclDisplayTest test_dmc, test_start).
 
 ### M. Display (12)
 
-- [ ] M1 Display core initialisation and shutdown (12.2) through `IntelDisplaySkl` for display version 11.
-- [ ] M2 Combo PHYs (12.3), including the Elkhart/Jasper port D selection and PHY C.
-- [ ] M3 Power wells (12.5).
-- [ ] M4 CD clock (12.4) with the PCODE handshake.
-- [ ] M5 Combo PLLs and their routing (12.6), Elkhart Lake B0 workaround.
-- [ ] M6 DDI on ports A/B with voltage swing tables; the firmware framebuffer taken over.
-- [ ] M7 Hotplug (12.8).
-- [ ] M8 Type-C ports and MG PHY/PLL (12.7).
-- [ ] M9 The display upper interface (`display()` as a `FramebufferGpu`, `IMonitorSource`).
+The display engine of version 11 is the display unit's (`hardware::intel_display_skl`, `needs:` DisplaySkylakeAndLater): M1 to M8 are
+its sequences with the Gen11 values, implemented and tested there (tests/IntelDisplaySkl*Test.cpp); this unit supplies the host side
+and the configuration (`IntelIclDisplay`), and IntelIclDisplayTest runs the whole start on the Ice Lake display model joined to the GT
+board (one BAR 0, one master interrupt, the PCODE mailbox, the aperture, the OpRegion, the ISA bridge).
+
+- [x] M1 Display core initialisation and shutdown (12.2) through `IntelDisplaySklDisplayDevice` for display version 11 (identify with
+      the DFSM fuses, the PCH from the ISA bridge at class 06/01, the OpRegion and VBT); `stop()` unlinks from the GT, shuts the device
+      down and frees the scan-out.
+- [x] M2 Combo PHYs (12.3), including the Elkhart/Jasper port D selection and PHY C (display unit, from `DisplayInfo`).
+- [x] M3 Power wells (12.5) (display unit).
+- [x] M4 CD clock (12.4) with the PCODE handshake (display unit; the PCODE mailbox is shared with the GT: Readings of pass 2 (6)).
+- [x] M5 Combo PLLs and their routing (12.6), Elkhart Lake B0 workaround (display unit).
+- [x] M6 DDI on ports A/B with voltage swing tables; the firmware framebuffer taken over (display unit; the HDMI monitor on port B lit
+      on the unit's scan-out in IntelIclDisplayTest).
+- [x] M7 Hotplug (12.8): the display bit of GFX_MSTR_IRQ reaches the display's routine through the GT's thread half
+      (`IntelIclGt::set_display`, `IIclDisplayLink`), the GT bits read on the way are deferred back to the GT, `request_service()`
+      wakes the same thread half (IntelIclDisplayTest test_interrupts).
+- [x] M8 Type-C ports and MG PHY/PLL (12.7) (display unit).
+- [x] M9 The display upper interface: `display()` is the device's `FramebufferGpu` (with `IMonitorSource`), `panel()` its
+      `IPanelOutput` when an eDP/DSI panel is driven; a display that does not start leaves the GT running and says why in `status()`.
 
 ### N. User-space facing rules (11, 17)
 
@@ -236,7 +309,17 @@ and covered by a host test (exact register values and order, every timeout, all-
       an unlisted crystal, no GGTT, a plane beyond the GGTT, CXT_SIZE 0, a first request that never ends, a GDRST that never clears;
       each leaves nothing allocated, the interrupt line detached, MSI off and the command register as it was.
 - [x] R2 `probe()` (`IGpuProbe`: name, status, stolen memory as `vram_bytes`; the temperature unavailable, -1, see K4).
-- [ ] R3 `graphics_device()` and `shader_backend()` through ExecutionUnitIsa.
+- [x] R3 `graphics_device()` and `shader_backend()` through ExecutionUnitIsa. Done (continuation pass 2): `shader_backend()` is the
+      ExecutionUnitIsa unit's `IntelEuShaderBackend` for the device (Gen11; Ice Lake, or Elkhart Lake for Elkhart and Jasper Lake; the
+      stepping for its workarounds), offered while the GT runs (IntelIclInstanceTest compiles a fragment and a vertex program through
+      it). Done (implementation pass 2 after the second review): the 3D state encoders `IntelIcl3d` and the format table
+      `IntelIclFormats` (IntelIcl3dTest). Done (implementation pass 3 after the second review): `graphics_device()` itself, an
+      `IntelIclGraphicsDevice` (graphics::IGraphicsDevice) built on them: job memory (commands, dynamic state, surface state below 64 KiB) mapped in the GT's PPGTT (an accessor on
+      `IntelIclGt`), batches run as user batches on the render engine's kernel context and waited for, each job opening with
+      `emit_context_init`, buffers, linear colour images with mips and Y-tiled D32 depth, TGSI modules compiled by the EU backend
+      into an instruction heap, the CommandRecorder replay (passes, clears as a draw, pipelines, push constants, textures, viewports,
+      scissors, draws), present through `display()`, and a device test against a model of the command stream
+      (IntelIclGraphicsDeviceTest). What it refuses is listed under the open gaps ("3D device limits").
 - [x] R4 `suspend()` (outstanding work drained for up to 500 ms, interrupts off, RC6/RPS off, engines stopped, forcewake released) /
       `resume()` (GGTT from the shadow, PAT, workarounds, engines, kernel contexts reloaded, interrupts, RC6, RPS) / `stop()`.
 - [x] R5 Registration (`register_intel_icl`, `intel-icl`, `DriverKind::Gpu`, the PCI matches of A1; `register:` line of the manifest)
@@ -260,7 +343,9 @@ and covered by a host test (exact register values and order, every timeout, all-
 | the unit's scheduler: fences, ELSQ feeding, heartbeat (10.8) and recovery (15.5 step 6) | `IntelIclScheduler.hpp/.cpp` | IntelIclSchedulerTest (with threads) | complete against the engine model; no timeslicing |
 | 4 PCI function: BAR sizing, decoding, MSI | `IntelIclPci.hpp/.cpp` | IntelIclInstanceTest (test_pci_helpers) | complete against the PCI model |
 | 7.1 bring-up, 5 sanitising reset, firmware framebuffer, kernel requests, interrupts' thread half, suspend/resume, 15.5 re-initialisation | `IntelIclGt.hpp/.cpp` | IntelIclGtTest (with threads) | complete against the board model |
-| 3.14 instance, 4.1 probe, registration | `IntelIclInstance.hpp/.cpp`, `IntelIclRegistration.cpp` | IntelIclInstanceTest | complete against the board model |
+| 12 display host: scan-out, FBC stolen memory, shared interrupt, OpRegion/VBT, PCH, DMC | `IntelIclDisplay.hpp/.cpp` | IntelIclDisplayTest | complete against the joined GT and display models |
+| 11 3D state (URB, VS, SBE, PS, raster, viewports, blend, depth, surfaces, samplers, vertex fetch, draws); Gen9 formats | `IntelIcl3d.hpp/.cpp`, `generate_formats.py`, `IntelIclFormats.hpp` (generated) | IntelIcl3dTest | every encoder checked against the tables; no device on it yet |
+| 3.14 instance, 4.1 probe, registration, the shader backend | `IntelIclInstance.hpp/.cpp`, `IntelIclRegistration.cpp` | IntelIclInstanceTest | complete against the board model; no `graphics_device()` |
 | Commands, VideoCommands, Structures, Blitter companions | `generate_commands.py`, `IntelIclCommands.hpp` (generated), `IntelIclCommandField.hpp` | IntelIclCommandsTest | generated, checked against intel_mem |
 | RegisterAccess companion, 18 item 16 | `generate_register_access.py`, `IntelIclRegisterAccess.hpp` (generated) | IntelIclRegisterAccessTest | every write of the bring-up checked |
 | 11.8 blitter, Blitter companion | `IntelIclBlitter.hpp/.cpp` | IntelIclBlitterTest | complete for the commands the companion lays out |
@@ -268,8 +353,10 @@ and covered by a host test (exact register values and order, every timeout, all-
 | 17 GETPARAM/QUERY facts, SSEU | `IntelIclI915.hpp/.cpp` | IntelIclI915Test | complete; the ioctl file is intel_mem's |
 | 13 and Video companion: engines, SFC, relative MMIO, status registers, frame epilog, command order, scratch sizes, row store, scalable decode | `IntelIclVideo.hpp/.cpp` | IntelIclVideoTest | complete against the register model and hand-computed sizes |
 | 17 OA unit | `IntelIclOa.hpp/.cpp` | IntelIclOaTest | complete against the register model |
+| 8 GuC and HuC: platform, GGTT memory, forcewake, engine and register lists, golden contexts, events, reset, suspend/resume, HUC_STATUS | `IntelIclUc.hpp/.cpp` | IntelIclUcTest, IntelIclGtTest (test_uc) | complete against the GuCHuC unit's GuC model; the GT runs without it when it fails |
 | board model | `tests/FakeIntelIclBoard.hpp` (PCI function, GTT window, a command streamer that runs the rings, the interrupt tree) | Gt, Instance tests | - |
 | engine model | `tests/FakeIntelIclEngine.hpp` (MI_MODE, RESET_CTL, GDRST, SFC lock, ELSQ loads, CSB entries) | Engine, Reset, Scheduler tests | - |
+| adapter with display | `tests/FakeIntelIclDisplayBoard.hpp` (BAR 0 split between the GT and display models, the merged master interrupt, the aperture mapper, OpRegion at ASLS, the PCH ISA bridge, DMC images) | Display test | - |
 | test model | `tests/FakeIntelIclGt.hpp` (masked and multicast registers, fuses, steered reads, on `FakeIntelMemRig`) | all | - |
 
 ## Never run on hardware
@@ -298,6 +385,13 @@ kernel only once it is listed in `Units.list` (integrator).
 | XY_* commands without a layout | XY_PAT_BLT, XY_MONO_PAT_BLT, XY_MONO_SRC_COPY_BLT, XY_FULL_BLT, XY_FULL_MONO_SRC_BLT, XY_FULL_MONO_PATTERN_MONO_SRC_BLT, the immediate pattern forms, XY_PAT_CHROMA_BLT(_IMMEDIATE), XY_PIXEL_BLT and XY_SCANLINES_BLT: the Blitter companion gives their opcodes but not their dword layouts. Only the header builder (`xy_command`) covers them; needs the layouts in the companion. |
 | PRM rows with elided instances | RegisterAccess.md lists some replicated registers with "..." (for example the 180 FORCE_TO_NONPRIV-like instances at 0x24D0); only the listed offsets are in the generated table (flag `kPartial`). |
 | Full GT reset from the interrupt thread | An engine error whose engine reset fails is only flagged by the interrupt thread (it must not take the GT lock it would join on); the full reset runs in the next `wait()`. A GT with nobody waiting stays with that engine stopped until then. |
+| VGA plane | The display unit's VGA disable (12.16.9 there) needs legacy port I/O (0x3C4/0x3C5 sequencer, `VgaAccess::io`); the driver services offer no port-I/O register space, so `io` is null and the display unit skips the port part (only the host bridge's and the GPU's decode bits are handled). Integration request R11. |
+| Readings of review pass 1 (display) | (1) The scan-out is a DMA buffer bound into a mappable GGTT range (256 KiB aligned, uncached PTEs) and the CPU draws through the aperture window at BAR 2 + the GGTT address (`IRegisterMapper::map_registers`, write-combining asked with `combine_writes`, uncached if refused): the kernel mapper does not remap RAM, and the plane reads memory behind the CPU's caches. The zero fill is cleaned to memory first. Default size 64 MiB (`IclDisplayOptions::scanout_bytes`). (2) The display's interrupt routine runs in the GT's thread half, not in the fast routine: the GT owns the single MSI line; with the display attached the GT's interrupt code leaves DISPLAY_INT_CTL and GU_MISC to the display (`IntelIclInterrupts::set_display_owned`). (3) Lock order: the GT's service mutex, then the display device's; the link is cut in `stop()` before the device shuts down. (4) The OpRegion is checked for a headless SKU before any display register is read. (5) A VBT that does not validate is not handed on (the device then uses the defaults of 8.6.6). (6) The DMC is read once at start; S0ix (`IclDisplayOptions::s0ix`) is off unless set, as the platform does not say whether it is wanted. (7) The virtual-machine flag for the PCH detection comes from CPUID leaf 1 ECX bit 31 unless the option sets it. (8) Without a message interrupt the display's events are carried by the GT's poll (`IntelIclInstance::poll()`). |
+| Readings of continuation pass 2 (GuC/HuC) | (1) The GuC is loaded after GT step 13, not at step 9 as 7.1 lists it: its golden contexts are the default images of step 12. (2) Each engine class's golden context is the default image, with a register state of 2 pages (the size 10.2 gives the per-process and ring pages). (3) The GGTT floor is the GuCHuC unit's rule (8 MiB on Gen11: the locked WOPCM size); the GuC's objects get system memory (integrated) and stolen memory is refused. (4) SLPC is off (15.2: the host runs RPS) and the GSC does not exist on Gen11. (5) A reset the GuC asks for, or a load step that needs one, is carried out as the GT's full reset in the next `wait()` (which reloads the GuC after it), never from the CT receive path. (6) The GuC log is drained into a counter only (no log sink in the driver services). (7) HUC_STATUS: -EOPNOTSUPP when the GuC is not wanted (supported but disabled, as the reference reports a disabled HuC), -ENOPKG without the file, -EIO when the GuC that would authenticate it did not boot, 1 once authenticated. (8) Elkhart and Jasper Lake EUs are compiled as Elkhart Lake (the ISA unit has no Jasper Lake platform; both are the same Gen11 LP EU). |
+| Readings of the 3D encoders (R3, pass 2) | (1) The surface format numbers and capabilities are Gen9Skylake.Formats.md's (the Gen11 document has no table of its own). (2) Push constants: VS 0..16 KiB, PS 16..32 KiB; HS, DS and GS get a size of 0 (11.2 only says the first 4 chunks are push constants). (3) VS URB entries: what fits in the chunks after the push constants, capped at 2384, a multiple of 8 below 9 rows; refused below 64. (4) The guard band is the drawing area of -16384..16384 pixels in NDC; viewport extents are clamped to 0..16383. (5) The table's 3DSTATE_PS_BLEND has no HasWriteableRT or AlphaToCoverage fields, so they are not written. (6) Samplers use LOD pre-clamp OpenGL mode and the DX10/OGL border colour mode; LOD bias S4.8, LOD bounds U4.8 (0..14). (7) The VS and PS sampler count fields are 0 (Wa_1606682166: no sampler prefetch). |
+| Readings of the scheduling (I8) | (1) 10.8 gives no slice length; the default is 1 ms, the length Gen12XeLP.md gives (the i915 default); 0 turns timeslicing off. (2) The slice is checked when the scheduler is serviced (interrupt thread half, polling, the heartbeat); `slice_deadline_us()` tells a caller with a timer when the next check is due, but the driver services have no timer the GT arms for it, so with interrupts and nobody waiting a slice can last until the next interrupt. (3) A preempting submission holds only waiting contexts: the preempted context is not put into element 1 of the same load, because the hardware saves its register state (RING_TAIL included) when it switches out and would overwrite a tail written beforehand; it is resubmitted later with force restore. (4) With timeslicing on, element 1 only gets a context of a lower priority than element 0's (a context in element 1 cannot be timesliced in); with it off, any waiting context. (5) Priorities are the caller's (no user-space priority interface exists in the unit yet); a context's priority is changed only while it has nothing queued. |
+| Readings of the 3D device (R3, pass 3) | (1) 3DSTATE_VS "dispatch GRF start for URB data" is the kernel's first constant register: the hardware delivers the pushed constants first and the URB data after them, so the device requires the EU backend's input start to be its constant start plus its constant registers (and SIMD8), and refuses a kernel laid out otherwise. The PS start register is the constant start too. (2) Scratch space for the 3D stages: 11.1 sizes scratch only for GPGPU (64 thread IDs per subslice); the device gives the 3D stages the same, and at least 512 threads' worth, per-thread sizes rounded up to a power of two from 1 KiB. (3) A change of the depth test inside a pass is preceded by a PIPE_CONTROL with depth stall and depth cache flush (11.5 names the flush for the depth buffer change; the test state is treated alike). (4) Sample positions are Direct3D's standard patterns (11.4 says "the standard pattern" without values). (5) A clear is a draw: one triangle covering the targets at the clear depth with a fragment program writing a pushed colour to every target, colour writes masked when only depth is cleared, depth compare Always (the document gives no fast-clear path for these surfaces without auxiliary buffers). (6) Clip space is the interface's: +Y down, z 0..1. (7) The device's job memory and heap are at fixed PPGTT addresses (4 GiB and 5 GiB), so one device per GT; a second is refused (address space busy). |
+| 3D device limits | Refused rather than emulated: multisampling and alpha to coverage, stencil, geometry and tessellation stages, stream output, clip and cull distances, depth bias, logic ops, non-solid fill, wide or smooth lines, point sprites and program point size (PSIZE is not written), storage writes, dual-source blending, conservative rasterisation, texture arrays, cube and 3D textures, texture views of fewer levels or another base level (RENDER_SURFACE_STATE's minimum LOD is not in the generated table), unnormalised and min/max-reduction samplers, vertex-program textures, more than one viewport or scissor, queries. Depth images are Y-tiled and opaque: the document does not give the Y-tile byte layout, so they are not readable (`read_depth_subresource` fails) and cannot be sampled. Images are B8G8R8A8/R8G8B8A8 UNORM 2D and D32Float only. None of this has run on hardware. |
 | Everything | The document's sequences are those of the reference drivers; none has been run on Gen11 by this project (document 19, hardware test 9). |
 
 ## Integration requests
@@ -373,6 +467,12 @@ kernel only once it is listed in `Units.list` (integrator).
 - Why: the ioctl file is intel_mem's.
 - Without it: the OA unit is complete and tested on the register model (IntelIclOaTest) but user space cannot open a stream.
 
+### R11: A port-I/O register space for the VGA plane
+- File: src/Hardware/Driver/DriverServices.hpp (and the kernel's DriverServices setup)
+- Change: offer an `IRegisterSpace` over legacy x86 I/O ports (at least 0x3C2-0x3CF) to drivers, for example `DriverServices::io_ports`.
+- Why: the display unit's VGA disable (`VgaAccess::io`) writes the VGA sequencer through port I/O; a unit cannot reach the ports.
+- Without it: `IntelIclDisplay` passes a null `io`; the VGA plane is disabled through VGA_CONTROL and the decode bits only.
+
 ## How to check
 
 ```
@@ -383,14 +483,17 @@ scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Gen11IceL
 Tests (all under ASan and UBSan): IntelIclDeviceTest, IntelIclTopologyTest, IntelIclWorkaroundsTest, IntelIclMemoryTest,
 IntelIclInterruptsTest, IntelIclPowerTest, IntelIclEngineTest, IntelIclResetTest, IntelIclSchedulerTest (threads), IntelIclGtTest
 (threads: the interrupt thread half and waiters), IntelIclInstanceTest, IntelIclCommandsTest, IntelIclBlitterTest,
-IntelIclRenderStateTest, IntelIclI915Test, IntelIclRegisterAccessTest, IntelIclVideoTest, IntelIclOaTest. IntelIclSchedulerTest,
+IntelIclRenderStateTest, IntelIclI915Test, IntelIclRegisterAccessTest, IntelIclVideoTest, IntelIclDisplayTest (the display on the
+joined GT and display models; with the display unit's sources, as IntelIclInstanceTest), IntelIclOaTest, IntelIclUcTest (the GuC and
+HuC on the GuCHuC unit's GuC model, `tests/FakeIntelUcGuc.hpp`). Tests that do not reach the
+display list the GT sources and intel_mem's by name in `Driver.unit`, so they do not compile the display unit. IntelIclSchedulerTest,
 IntelIclGtTest, IntelIclInstanceTest and IntelIclEngineTest were also built with `-fsanitize=thread` (same sources as the manifest's
 `test:` lines, output in build/hosttmp/IntelIclTsan/) and ran clean in the review.
 
-Last run (review after pass 6), `--clean`:
+Last run (wave 2 review pass 1, after the display wiring):
 
 ```
-compile x86_64: ok (19 sources, 0 warnings)
+compile x86_64: ok (20 sources, 0 warnings)
 test IntelIclDeviceTest: passed
 test IntelIclTopologyTest: passed
 test IntelIclWorkaroundsTest: passed
@@ -408,12 +511,14 @@ test IntelIclRenderStateTest: passed
 test IntelIclI915Test: passed
 test IntelIclRegisterAccessTest: passed
 test IntelIclVideoTest: passed
+test IntelIclDisplayTest: passed
 test IntelIclOaTest: passed
 driver-unit-check: IntelIcl passed
 ```
 
 The generated headers are rewritten by the three scripts named in `Driver.unit` (run from the repository root).
 
-On real hardware look first at the instance status (`probe()->status()`): "running", "running (polling: no message interrupt)", or
+On real hardware look first at the instance status (`probe()->status()`): "running", "running (polling: no message interrupt)" (either followed by "; no GuC: firmware missing" or "; no GuC: failed" when the GuC was wanted and the GT runs without it, then by
+"; no display: <why>" when the display did not come up: `display_step_name`), or
 "start failed: <step>" naming the 7.1 step that failed (`gt_failure_text`), and at `IntelIclGt::workaround_report()` for workarounds
 that did not read back.

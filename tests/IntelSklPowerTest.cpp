@@ -336,7 +336,7 @@ void test_rps_enable_and_governor() {
   big_core_caps(gt);
   IntelMemPcode pcode(gt.bar0(), gt.time(), id.mem_device());
   IntelSklInterrupts irq(gt.uncore(), kGt2Engines);
-  IntelSklRps rps(gt.uncore(), &pcode, &irq.core(), id, k12MHz);
+  IntelSklRps rps(gt.uncore(), &pcode, &irq, id, k12MHz);
   CHECK(rps.read_limits() == MemStatus::Ok);
   // The power modes at 12 MHz: 0.75 units per microsecond.
   const IntelSklRps::Thresholds low = rps.thresholds(RpsBand::Low), mid = rps.thresholds(RpsBand::Mid), high = rps.thresholds(RpsBand::High);

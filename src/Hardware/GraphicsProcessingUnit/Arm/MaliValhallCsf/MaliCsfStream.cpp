@@ -26,7 +26,7 @@ namespace {
 constexpr const char* kOpNames[] = {
     "NOP", "MOVE48", "MOVE32", "WAIT", "RUN_COMPUTE", "RUN_IDVS", "RUN_IDVS2", "RUN_FRAGMENT", "RUN_FRAGMENT2", "RUN_FULLSCREEN", "FINISH_TILING",
     "FINISH_FRAGMENT", "HEAP_SET", "HEAP_OPERATION", "SET_SB_ENTRY", "SET_STATE_IMM32", "FLUSH_CACHE2", "SYNC_ADD64", "SYNC_SET64", "SYNC_WAIT64",
-    "STORE_STATE", "LOAD_MULTIPLE", "STORE_MULTIPLE", "CALL", "JUMP", "REQ_RESOURCE", "ERROR_BARRIER",
+    "STORE_STATE", "LOAD_MULTIPLE", "STORE_MULTIPLE", "CALL", "JUMP", "REQ_RESOURCE", "ERROR_BARRIER", "BRANCH", "SET_EXCEPTION_HANDLER",
 };
 static_assert(sizeof(kOpNames) / sizeof(kOpNames[0]) == static_cast<uint32_t>(CsOp::Count));
 
@@ -277,6 +277,38 @@ void CsBuilder::request_resources(uint32_t bits) {
     return;
   }
   emit(CsOp::ReqResource).set("Compute", bits & 1).set("Fragment", (bits >> 1) & 1).set("Tiler", (bits >> 2) & 1).set("IDVS", (bits >> 3) & 1);
+}
+
+uint32_t CsBuilder::branch_forward(CsCondition condition, uint32_t reg) {
+  if (!check_register(reg, false)) [[unlikely]] return kNoBranch;
+  const uint32_t index = count_;
+  emit(CsOp::Branch).set("Condition", static_cast<uint32_t>(condition)).set("Value", reg).set_signed("Offset", 0);
+  return ok() ? index : kNoBranch;
+}
+
+void CsBuilder::bind_branch(uint32_t index) {
+  const CsTemplate* t = encoding_.instruction(CsOp::Branch);
+  if (index == kNoBranch || t == nullptr || index >= count_) [[unlikely]] {
+    fail(CsError::BadField);
+    return;
+  }
+  const CsTemplate::Slot* slot = t->find("Offset");
+  const uint32_t distance = count_ - index - 1;
+  if (slot == nullptr || distance >= (1u << (slot->placement.bits - 1))) [[unlikely]] {
+    fail(CsError::BadField);
+    return;
+  }
+  uint64_t& word = words_[index];
+  word = (word & ~slot->placement.mask()) | slot->placement.place(distance);
+}
+
+void CsBuilder::set_exception_handler(uint32_t type, uint32_t address_reg, uint32_t length_reg) {
+  if (!check_register(address_reg, true) || !check_register(length_reg, false)) [[unlikely]] return;
+  if (length_reg == address_reg || length_reg == address_reg + 1) [[unlikely]] {
+    fail(CsError::BadRegister);
+    return;
+  }
+  emit(CsOp::SetExceptionHandler).set("Exception Type", type).set("Address", address_reg).set("Length", length_reg);
 }
 
 bool CsBuilder::finish() {

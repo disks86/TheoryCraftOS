@@ -96,6 +96,25 @@ struct GfxJob {
 // ACQUIRE_MEM with every cache written back and invalidated (10.5, 0xC3B1).
 void emit_acquire_mem_all(amd_core::AmdCorePm4Writer& writer);
 
+// --- 16.4 register shadowing of kernel gfx queues ---------------------------------------------------------------------------------------
+// Off for kernel queues on GFX11 (performance; user space replays its preamble after a context switch). The binding below is what a
+// kernel gfx queue runs when shadowing is turned on (kernel_gfx_shadowing = true in a configuration that asks for it): the MQD then also
+// carries the shadow address (10.3 `shadow_base_lo/hi`).
+inline constexpr bool kKernelGfxShadowingDefault = false;
+inline constexpr uint32_t kShadowBindingAlign = 256;   // the [31:8] address fields of SET_Q_PREEMPTION_MODE
+
+struct ShadowBinding {
+  uint64_t cond_exec_gpu = 0;   // the guard slot (4-byte aligned): a repeated identical binding is skipped when it reads 0
+  uint64_t shadow_gpu = 0;      // register shadow (kGfxShadowBytes), 256-byte aligned; 0: no shadow (IB VMID must be 0 then)
+  uint64_t gds_backup_gpu = 0;  // 256-byte aligned or 0
+  uint64_t csa_gpu = 0;         // context save area (kGfxCsaBytes), 256-byte aligned or 0
+  uint32_t ib_vmid = 0;         // 0 .. 15
+  bool init_shadow = false;     // the CP initialises the shadow memory (the first binding of a new buffer)
+};
+// 10.5 "binding the shadow buffers": COND_EXEC over SET_Q_PREEMPTION_MODE (8 body dwords). kBadJob for an unaligned or 48-bit-overflowing
+// address, a VMID above 15, or a non-zero VMID without a shadow address; kNoRoom when the writer is full (the writer is refused either way).
+[[nodiscard]] SubmitStatus emit_shadow_binding(amd_core::AmdCorePm4Writer& writer, const ShadowBinding& binding);
+
 // 10.6: SCRATCH_REG0 = 0xCAFEDEAD by the CPU, SET_UCONFIG_REG of 0xDEADBEEF on the ring, poll every microsecond up to the timeout.
 // A failure marks the ring not ready.
 [[nodiscard]] SubmitStatus ring_test(AmdNavi3xGc& gc, amd_core::AmdCoreRing& ring, driver::ITimeSource& time, uint64_t timeout_us = 100'000);

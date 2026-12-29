@@ -20,7 +20,10 @@
 // sequence (0x001700, the BAR2 binding with its two flushes, the BAR TLB invalidate 0x100cb8 / 0x100cbc = 0x80000005, the same for BAR1),
 // the BAR2 aperture resolved through the tables by an independent walker (FakeNvKeplerVram) for both big-page sizes, objects written
 // through PRAMIN and BAR2 landing in VRAM, BAR1 mappings with 4 KiB pages and the compressed-kind fallback, every configuration
-// rule, missing windows, flush and invalidate timeouts, a dead device, heap exhaustion, and stop() giving everything back.
+// rule, missing windows, flush and invalidate timeouts, a dead device, heap exhaustion, and stop() giving everything back. Suspend and
+// resume (15.8 step 3): the heap saved through BAR2 and the bootstrap area through PRAMIN, both bindings cleared, the VRAM wiped as a
+// power loss would, then everything restored in the order that makes BAR2 work again (bootstrap area, BAR2, the rest, BAR1); the
+// discarded objects zeroed; every refusal and failure leaving the instance memory running or suspended as documented.
 #include <vector>
 #include "DmaArena.hpp"
 #include "FakeDriverTime.hpp"
@@ -281,6 +284,139 @@ void exhaustion() {
   CHECK(r.arena.live_heap_allocations() == 0);
 }
 
+// Fills the heap's VRAM with junk, as a power loss leaves it.
+void wipe(Rig& r) {
+  for (uint64_t a = kHeap; a < kHeap + kHeapBytes; a += 4) r.vram.write32(a, 0xdeadbeef);
+}
+
+void suspend_and_resume() {
+  for (uint16_t chipset : {uint16_t{0xe4}, uint16_t{0x108}}) {
+    Rig r(chipset);
+    CHECK(r.instmem.start(config()) == NvKeplerStatus::Ok);
+    const uint64_t heap_before = r.arena.live_heap_allocations();
+    const Optional<NvKeplerObject> kept = r.instmem.allocate(0x3000, 0x1000);
+    const Optional<NvKeplerObject> lost = r.instmem.allocate(0x2000, 0x1000);
+    const Optional<NvKeplerObject> small = r.instmem.allocate(0x40, 16);
+    CHECK(kept.has_value() && lost.has_value() && small.has_value());
+    if (!kept.has_value() || !lost.has_value() || !small.has_value()) return;
+    for (uint32_t i = 0; i < 0x3000; i += 4) CHECK(mf::nvmf_store32(kept.value().view, i, 0x1000000u + i));
+    for (uint32_t i = 0; i < 0x2000; i += 4) CHECK(mf::nvmf_store32(lost.value().view, i, 0x77777777u));
+    CHECK(mf::nvmf_store32(small.value().view, 0x3c, 0xcafef00d));
+    const uint32_t binding2 = static_cast<uint32_t>(r.bar0.peek(0x001714)), binding1 = static_cast<uint32_t>(r.bar0.peek(0x001704));
+    const uint32_t boot_word = r.vram.read32(r.instmem.bar2_block().address + 0x200);
+    const uint64_t pd1 = pd_of(r, r.instmem.bar1_block());
+
+    r.bar0.clear_log();
+    const NvKeplerObject discard[] = {lost.value()};
+    CHECK(r.instmem.suspend(ArrayView<const NvKeplerObject>(discard, 1)) == NvKeplerStatus::Ok);
+    CHECK(r.instmem.suspended() && !r.instmem.ready());
+    CHECK(r.instmem.saved_bytes() == kHeapBytes - 0x2000);
+    // A flush, BAR2 off, PRAMIN pointed at the heap, BAR1 off.
+    CHECK(r.bar0.wrote_in_order({{0x070000, 1}, {0x001714, binding2 & 0x7fffffffu}, {0x001700, kHeap >> 16}, {0x001704, binding1 & 0x7fffffffu}}));
+    CHECK((r.bar0.peek(0x001714) & 0x80000000u) == 0 && (r.bar0.peek(0x001704) & 0x80000000u) == 0);
+    // Nothing is handed out while suspended, and suspend() is not repeated.
+    CHECK(!r.instmem.allocate(0x1000, 0x1000).has_value() && !r.instmem.bar1_map(kHeap + kMiB, 0x1000, 0).has_value());
+    CHECK(r.instmem.suspend(ArrayView<const NvKeplerObject>()) == NvKeplerStatus::BadState);
+
+    wipe(r);
+    r.bar0.clear_log();
+    const int violations = r.vram.violations;
+    CHECK(r.instmem.resume() == NvKeplerStatus::Ok);
+    CHECK(r.vram.violations == violations);   // BAR2 resolved through the restored tables at the first try
+    CHECK(!r.instmem.suspended() && r.instmem.ready() && r.instmem.saved_bytes() == 0);
+    CHECK(r.bar0.wrote_in_order({{0x001700, kHeap >> 16}, {0x001714, binding2}, {0x070000, 1}, {0x001704, binding1}}));
+    CHECK(r.bar0.writes().front().offset == 0x001700);
+    CHECK(r.vram.read32(r.instmem.bar2_block().address + 0x200) == boot_word && pd_of(r, r.instmem.bar1_block()) == pd1);
+    bool same = true;
+    for (uint32_t i = 0; i < 0x3000; i += 4) same = same && r.vram.read32(kept.value().address + i) == 0x1000000u + i;
+    CHECK(same);
+    CHECK(r.vram.read32(small.value().address + 0x3c) == 0xcafef00d);
+    bool zeroed = true;
+    for (uint32_t i = 0; i < 0x2000; i += 4) zeroed = zeroed && r.vram.read32(lost.value().address + i) == 0;
+    CHECK(zeroed);
+    // The BAR1 tables are back: a new mapping works and lands where it should.
+    const Optional<uint64_t> bar1 = r.instmem.bar1_map(kept.value().address, 0x1000, 0);
+    CHECK(bar1.has_value());
+    if (bar1.has_value()) {
+      const auto pte = r.vram.translate(pd1, bar1.value());
+      CHECK(pte.has_value() && pte->physical == kept.value().address);
+    }
+    CHECK(r.instmem.resume() == NvKeplerStatus::BadState);
+    CHECK(r.arena.live_heap_allocations() == heap_before);   // the saved copy is given back
+    r.instmem.stop();
+    CHECK(r.arena.live_heap_allocations() == 0 && r.bar0.violations().empty());
+  }
+}
+
+void suspend_failures() {
+  {   // Bad discard lists: in the bootstrap area, outside the heap, overlapping, too many; nothing changes.
+    Rig r(0xe4);
+    CHECK(r.instmem.suspend(ArrayView<const NvKeplerObject>()) == NvKeplerStatus::BadState);   // not started
+    CHECK(r.instmem.start(config()) == NvKeplerStatus::Ok);
+    const Optional<NvKeplerObject> a = r.instmem.allocate(0x2000, 0x1000);
+    CHECK(a.has_value());
+    if (!a.has_value()) return;
+    NvKeplerObject boot = r.instmem.bar2_block();
+    NvKeplerObject outside = a.value();
+    outside.address = kHeap + kHeapBytes;
+    NvKeplerObject tail = a.value();
+    tail.bytes = kHeapBytes;
+    NvKeplerObject overlap = a.value();
+    overlap.address += 0x1000;
+    const NvKeplerObject lists[][2] = {{boot, a.value()}, {outside, a.value()}, {tail, a.value()}, {a.value(), overlap}};
+    r.bar0.clear_log();
+    for (const auto& list : lists) CHECK(r.instmem.suspend(ArrayView<const NvKeplerObject>(list, 2)) == NvKeplerStatus::BadArgument);
+    NvKeplerObject many[NvKeplerInstmem::kMaxDiscarded + 1];
+    for (NvKeplerObject& m : many) m = a.value();
+    CHECK(r.instmem.suspend(ArrayView<const NvKeplerObject>(many, NvKeplerInstmem::kMaxDiscarded + 1)) == NvKeplerStatus::BadArgument);
+    CHECK(r.bar0.writes().empty() && r.instmem.ready());
+  }
+  {   // No system memory for the copy: nothing written, still running.
+    Rig r(0xe4);
+    CHECK(r.instmem.start(config()) == NvKeplerStatus::Ok);
+    const uint64_t before = r.arena.live_heap_allocations();
+    for (uint32_t n = 0; n < 4; ++n) {
+      r.bar0.clear_log();
+      r.arena.fail_after(n);
+      CHECK(r.instmem.suspend(ArrayView<const NvKeplerObject>()) == NvKeplerStatus::OutOfMemory);
+      r.arena.clear_failures();
+      CHECK(r.bar0.writes().empty() && r.instmem.ready() && !r.instmem.suspended() && r.arena.live_heap_allocations() == before);
+    }
+  }
+  {   // The flush before the copy never finishes: Timeout, still running.
+    Rig r(0xe4);
+    CHECK(r.instmem.start(config()) == NvKeplerStatus::Ok);
+    r.bar0.define(0x070000).read_only().reset_value(2);
+    CHECK(r.instmem.suspend(ArrayView<const NvKeplerObject>()) == NvKeplerStatus::Timeout);
+    CHECK(r.instmem.ready() && !r.instmem.suspended() && (r.bar0.peek(0x001714) & 0x80000000u) != 0);
+  }
+  {   // The PRAMIN window is gone at suspend: BAR2 is bound again and the instance memory keeps running.
+    Rig r(0xe4);
+    CHECK(r.instmem.start(config()) == NvKeplerStatus::Ok);
+    const uint32_t binding2 = static_cast<uint32_t>(r.bar0.peek(0x001714));
+    r.vram.refuse_pramin = true;
+    CHECK(r.instmem.suspend(ArrayView<const NvKeplerObject>()) == NvKeplerStatus::Unsupported);
+    CHECK(r.instmem.ready() && !r.instmem.suspended() && r.bar0.peek(0x001714) == binding2 && (r.bar0.peek(0x001704) & 0x80000000u) != 0);
+    r.vram.refuse_pramin = false;
+    CHECK(r.instmem.allocate(0x1000, 0x1000).has_value());
+  }
+  {   // Resume without PRAMIN or BAR2: Unsupported, still suspended; once the windows are back, the resume works; stop() frees all.
+    Rig r(0xe4);
+    CHECK(r.instmem.start(config()) == NvKeplerStatus::Ok);
+    CHECK(r.instmem.suspend(ArrayView<const NvKeplerObject>()) == NvKeplerStatus::Ok);
+    r.vram.refuse_pramin = true;
+    CHECK(r.instmem.resume() == NvKeplerStatus::Unsupported && r.instmem.suspended());
+    r.vram.refuse_pramin = false;
+    r.vram.refuse_bar2 = true;
+    CHECK(r.instmem.resume() == NvKeplerStatus::Unsupported && r.instmem.suspended());
+    r.vram.refuse_bar2 = false;
+    CHECK(r.instmem.resume() == NvKeplerStatus::Ok && r.instmem.ready());
+    CHECK(r.instmem.suspend(ArrayView<const NvKeplerObject>()) == NvKeplerStatus::Ok);
+    r.instmem.stop();
+    CHECK(r.arena.live_heap_allocations() == 0 && !r.instmem.suspended());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -289,5 +425,7 @@ int main() {
   configuration_rules();
   windows_and_timeouts();
   exhaustion();
+  suspend_and_resume();
+  suspend_failures();
   return nvktest::report("NvKeplerInstmemTest");
 }

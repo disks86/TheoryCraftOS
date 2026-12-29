@@ -18,7 +18,7 @@
 
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklRps.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklFrequency.hpp"
-#include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemInterrupts.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklInterrupts.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemUncore.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemWellHold.hpp"
 
@@ -36,7 +36,7 @@ MemStatus from_pcode(PcodeStatus status) {
 }
 }  // namespace
 
-IntelSklRps::IntelSklRps(intel_mem::IntelMemUncore& uncore, intel_mem::IntelMemPcode* pcode, intel_mem::IntelMemInterrupts* interrupts,
+IntelSklRps::IntelSklRps(intel_mem::IntelMemUncore& uncore, intel_mem::IntelMemPcode* pcode, IntelSklInterrupts* interrupts,
                          const IntelSklIdentity& identity, const intel_mem::GtClock& clock)
     : uncore_(uncore), pcode_(pcode), interrupts_(interrupts), identity_(identity), clock_(clock) {}
 

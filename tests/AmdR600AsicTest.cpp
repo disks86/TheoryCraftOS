@@ -24,12 +24,15 @@
 // everything stopped); memory size 0 and all-ones; allocation failure at every index with nothing leaked; and recovery by soft reset,
 // by the configuration reset, and the still-hung case. UVD (13.1) in the sequence: steps 8 and 12 in their places, the IB test's
 // messages, the suspend position of each generation, resume, the missing file, a VCPU that never runs (UVD off, acceleration on),
-// and allocation failure at every index with UVD.
+// and allocation failure at every index with UVD. Power management (15.7, 7.2): prepared after the microcode, started before the
+// start-up sequence on R7xx and after it on R6xx (load, resume and recovery), late-started with the installed interrupt counts, stopped
+// first in the suspend order, before a recovery and at teardown, released with the memory; no late start without acceleration.
 #include <stdint.h>
 #include <stdio.h>
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <thread>
 #include <vector>
@@ -520,6 +523,134 @@ void test_recover() {
   h.asic = nullptr;
 }
 
+// A power manager that records each call with the number of BAR 2 writes made before it.
+class FakePm final : public IAmdR600PowerManagement {
+ public:
+  explicit FakePm(RegisterModel& bar) : bar_(bar) {}
+  void prepare(const AmdR600Microcode& microcode) override {
+    record("prepare");
+    had_rlc = microcode.has_rlc();
+  }
+  void start() override { record("start"); }
+  void late_start(amd_radeon::AmdRadeonIrq& irq) override {
+    record("late");
+    late_irq = &irq;
+  }
+  void stop() override { record("stop"); }
+  void release() override { record("release"); }
+  struct Call {
+    std::string name;
+    long at;
+  };
+  long at(const char* name, size_t nth = 0) const {
+    for (const Call& c : calls) {
+      if (c.name == name && nth-- == 0) return c.at;
+    }
+    return -1;
+  }
+  size_t count(const char* name) const {
+    size_t n = 0;
+    for (const Call& c : calls) n += c.name == name;
+    return n;
+  }
+  std::string sequence() const {
+    std::string out;
+    for (const Call& c : calls) out += (out.empty() ? "" : " ") + c.name;
+    return out;
+  }
+  void clear() { calls.clear(); }
+  std::vector<Call> calls;
+  bool had_rlc = false;
+  amd_radeon::AmdRadeonIrq* late_irq = nullptr;
+
+ private:
+  void record(const char* name) { calls.push_back({name, static_cast<long>(bar_.writes().size())}); }
+  RegisterModel& bar_;
+};
+
+void test_power_management(const AmdR600Chip& chip) {
+  FakeAmdR600Board b(chip);
+  FakePm pm(b.bar);
+  AmdR600AsicConfig c = b.config();
+  c.pm = &pm;
+  const bool r7xx = chip.r7xx();
+  {
+    AmdR600Asic asic(b.mmio, b.arena, c);
+    b.asic = &asic;
+    CHECK(asic.init() == AmdR600AsicStatus::Ok && asic.accelerated());
+    CHECK(pm.sequence() == "prepare start late" && pm.had_rlc && pm.late_irq == &asic.irq_counts());
+    // R7xx: start between the memory configuration (golden registers first) and the MC programming; R6xx: after the IB tests.
+    const long mc = first_write(b.bar, generation_registers(r7xx ? AmdR600Generation::R7xx : AmdR600Generation::R6xx).mc_fb_location);
+    const long ring = first_write(b.bar, r6::kCpRbBase);
+    CHECK(pm.at("prepare") <= pm.at("start"));
+    if (r7xx) {
+      CHECK(pm.at("start") <= mc);
+      const AmdR600GoldenPlan plan = golden_plan(chip);
+      CHECK(first_write(b.bar, plan.tables[0][0].reg) < pm.at("start"));
+    } else {
+      CHECK(pm.at("start") > ring && pm.at("start") > mc);
+    }
+    CHECK(pm.at("late") > ring);   // the handler is installed by then
+    // Suspend: stop before everything else (before the CP halt).
+    b.bar.clear_log();
+    pm.clear();
+    CHECK(asic.suspend() == AmdR600AsicStatus::Ok);
+    CHECK(pm.sequence() == "stop" && pm.at("stop") == 0);
+    CHECK(first_write(b.bar, r6::kCpMeCntl) >= 0);
+    // Resume: R7xx restores the power state after the post and the golden registers and before the start-up sequence.
+    b.bar.clear_log();
+    pm.clear();
+    CHECK(asic.resume() == AmdR600AsicStatus::Ok && asic.accelerated());
+    CHECK(pm.sequence() == "start late");
+    const long mc2 = first_write(b.bar, generation_registers(r7xx ? AmdR600Generation::R7xx : AmdR600Generation::R6xx).mc_fb_location);
+    if (r7xx) {
+      const AmdR600GoldenPlan plan = golden_plan(chip);
+      CHECK(first_write(b.bar, plan.tables[0][0].reg) < pm.at("start") && pm.at("start") <= mc2);
+    } else {
+      CHECK(pm.at("start") > first_write(b.bar, r6::kCpRbBase));
+    }
+    // Recovery: stopped before the engines, started again on the resume path.
+    b.bar.clear_log();
+    pm.clear();
+    CHECK(asic.recover() == AmdR600AsicStatus::Ok);
+    CHECK(pm.sequence() == "stop start late" && pm.at("stop") <= first_write(b.bar, r6::kCpMeCntl));
+    // Teardown: stopped, then released with the memory.
+    pm.clear();
+    asic.fini();
+    CHECK(pm.sequence() == "stop release");
+    // Suspended teardown: no second stop.
+    CHECK(asic.init() == AmdR600AsicStatus::Ok);
+    CHECK(asic.suspend() == AmdR600AsicStatus::Ok);
+    pm.clear();
+    asic.fini();
+    CHECK(pm.sequence() == "release");
+    b.asic = nullptr;
+  }
+  {  // No microcode: prepared without the RLC image, started (the manager refuses), never late-started (no handler).
+    FakeAmdR600Board n(chip);
+    FakePm pm2(n.bar);
+    AmdR600AsicConfig c2 = n.config();
+    c2.firmware = nullptr;
+    c2.pm = &pm2;
+    AmdR600Asic asic(n.mmio, n.arena, c2);
+    CHECK(asic.init() == AmdR600AsicStatus::Ok && !asic.accelerated());
+    CHECK(pm2.sequence() == "prepare start" && !pm2.had_rlc);
+    asic.fini();
+  }
+  {  // An allocation failure after prepare() (the first device allocation) releases what prepare() was given, before the microcode.
+    FakeAmdR600Board z(chip);
+    FakePm pm3(z.bar);
+    AmdR600AsicConfig c3 = z.config();
+    c3.pm = &pm3;
+    AmdR600Asic asic(z.mmio, z.arena, c3);
+    z.arena.fail_after(0);
+    const AmdR600AsicStatus status = asic.init();
+    z.arena.fail_after(~0u);
+    CHECK(status == AmdR600AsicStatus::OutOfMemory);
+    CHECK(pm3.sequence() == "prepare release");
+  }
+}
+
 void test_names() {
   CHECK(asic_status_name(AmdR600AsicStatus::StillHung)[0] != 0 && asic_step_name(AmdR600AsicStep::DmaIbTest)[0] != 0);
   CHECK(asic_step_name(static_cast<AmdR600AsicStep>(200))[0] == 'u');
@@ -596,6 +727,8 @@ int main() {
   test_uvd(AmdR600Chip::for_tests(Family::RV730, 0x9490));
   test_uvd_failures();
   test_audio();
+  test_power_management(rv670());
+  test_power_management(rv770());
   if (g_failed) {
     printf("AmdR600AsicTest: %d failed\n", g_failed);
     return 1;

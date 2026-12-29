@@ -36,6 +36,7 @@
 #include "FakeIntelGen6Streamer.hpp"
 #include "FakeInterruptLines.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6Instance.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen6SandyBridge/IntelGen6VideoDecode.hpp"
 
 using namespace hardware::intel_gen6;
 using namespace hardware::intel_mem;
@@ -414,6 +415,421 @@ void test_start_failures() {
   }
 }
 
+// The video engine of the running instance (IntelGen6VideoEngine over the real request path and the streamer model): batches run on the
+// video ring unprivileged, a hung one is recovered and reported, sessions run whole streams, and a stop takes the device away (sessions
+// made before it refuse work, also after the next start).
+std::vector<uint8_t> read_data(const char* name) {
+  char path[192];
+  snprintf(path, sizeof path, "tests/data/%s", name);
+  std::vector<uint8_t> out;
+  FILE* f = fopen(path, "rb");
+  if (!f) return out;
+  fseek(f, 0, SEEK_END);
+  const long size = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  out.resize(static_cast<size_t>(size));
+  if (size > 0 && fread(out.data(), 1, out.size(), f) != out.size()) out.clear();
+  fclose(f);
+  return out;
+}
+
+hardware::DecoderConfig config_for_h264() {
+  hardware::DecoderConfig c;
+  c.codec = hardware::VideoCodec::H264;
+  c.output = hardware::PixelFormat::I420;
+  return c;
+}
+
+size_t decode_all(hardware::IVideoDecoder& d, ConstByteView stream, hardware::SubmitResult* last) {
+  size_t frames = 0;
+  hardware::VideoFrame f;
+  hardware::VideoPacket p;
+  p.data = stream;
+  *last = d.submit(p);
+  while (d.receive(&f)) ++frames;
+  d.flush();
+  while (d.receive(&f)) ++frames;
+  return frames;
+}
+
+void test_video() {
+  Board b;
+  UniquePointer<IntelGen6Instance> i = b.make();
+  CHECK(i->video_codec() == nullptr);
+  CHECK(i->start());
+  hardware::IVideoCodecDevice* codec = i->video_codec();
+  CHECK(codec != nullptr);
+  if (!codec) return;
+  CHECK(codec->info().accelerated && codec->initialize());
+  IntelGen6VideoEngine* engine = i->video_engine();
+  CHECK(engine && engine->usable() && engine->attached() && engine->y_swizzle() == i->gt()->setup_report().swizzle.y);
+  const uint32_t generation = engine->generation();
+
+  // A batch of its own: MI_FLUSH_DW, MI_BATCH_BUFFER_END.
+  Gen6VideoBuffer batch;
+  CHECK(engine->allocate(4096, &batch) == MemStatus::Ok && batch.valid() && batch.generation == generation);
+  ArrayView<uint32_t> w = batch.view().cast<uint32_t>();
+  const uint32_t words[6] = {0x13000002u, 0, 0, 0, 0x05000000u, 0};
+  for (uint32_t k = 0; k < 6; ++k) w[k] = words[k];
+  CHECK(engine->run(batch, 6) == MemStatus::Ok);
+  bool ran = false;
+  for (const auto& r : b.streamer.batches()) ran |= r.engine == 1 && r.address == static_cast<uint32_t>(batch.gpu) && !r.privileged;
+  CHECK(ran && engine->batches() == 1);
+  CHECK(engine->run(batch, 0) == MemStatus::BadArgument && engine->run(batch, 5) == MemStatus::BadArgument);
+  CHECK(engine->run(batch, 2048) == MemStatus::BadArgument);   // more than the buffer
+  // A hang: reported, the engine recovered, the next batch runs.
+  Gen6VideoBuffer hung;
+  CHECK(engine->allocate(4096, &hung) == MemStatus::Ok);
+  ArrayView<uint32_t> hw = hung.view().cast<uint32_t>();
+  for (uint32_t k = 0; k < 6; ++k) hw[k] = words[k];
+  b.streamer.hang_at(static_cast<uint32_t>(hung.gpu));
+  CHECK(engine->run(hung, 6) == MemStatus::Timeout);
+  CHECK(engine->hangs() == 1);
+  CHECK(engine->run(batch, 6) == MemStatus::Ok && engine->usable());
+  engine->release(&hung);
+  CHECK(!hung.valid());
+
+  // A whole H.264 stream through the codec device.
+  uint32_t video_batches = 0;
+  b.streamer.on_video_batch = [&](uint32_t) { ++video_batches; };
+  const std::vector<uint8_t> stream = read_data("h264_cavlc.h264");
+  CHECK(!stream.empty());
+  hardware::DecoderConfig config;
+  config.codec = hardware::VideoCodec::H264;
+  config.output = hardware::PixelFormat::I420;
+  UniquePointer<hardware::IVideoDecoder> session = codec->create_decoder(config);
+  CHECK(session);
+  hardware::SubmitResult result = hardware::SubmitResult::Invalid;
+  const size_t frames = session ? decode_all(*session, ConstByteView(stream.data(), stream.size()), &result) : 0;
+  CHECK(result == hardware::SubmitResult::Accepted && frames > 0);
+  CHECK(session && session->statistics().errors == 0);
+  CHECK(video_batches >= frames);
+  CHECK(b.streamer.violations().empty());
+  for (const auto& v : b.streamer.violations()) printf("  model: %s\n", v.c_str());
+
+  // An MPEG-2 stream too.
+  const std::vector<uint8_t> m2v = read_data("mpeg2_ipp.m2v");
+  config.codec = hardware::VideoCodec::Mpeg2;
+  UniquePointer<hardware::IVideoDecoder> mpeg2 = codec->create_decoder(config);
+  CHECK(mpeg2);
+  const uint32_t before = video_batches;
+  const size_t mframes = mpeg2 ? decode_all(*mpeg2, ConstByteView(m2v.data(), m2v.size()), &result) : 0;
+  CHECK(result == hardware::SubmitResult::Accepted && mframes > 0 && video_batches - before >= mframes);   // a batch for every picture handed out
+  CHECK(mpeg2 && mpeg2->statistics().errors == 0 && b.streamer.violations().empty());
+
+  // And a VC-1 Advanced profile stream, a packet per frame (a frame starts at a sequence, entry point or frame start code after the
+  // previous frame's units).
+  const std::vector<uint8_t> vc1 = read_data("vc1_adv_ipb.vc1");
+  CHECK(!vc1.empty());
+  config.codec = hardware::VideoCodec::Vc1;
+  UniquePointer<hardware::IVideoDecoder> vc1_session = codec->create_decoder(config);
+  CHECK(vc1_session);
+  if (vc1_session && !vc1.empty()) {
+    std::vector<size_t> starts;
+    bool in_frame = true;
+    for (size_t k = 0; k + 4 <= vc1.size(); ++k) {
+      if (vc1[k] || vc1[k + 1] || vc1[k + 2] != 1) continue;
+      const int code = vc1[k + 3];
+      if ((code == 0x0F || code == 0x0E || code == 0x0D) && in_frame) starts.push_back(k);
+      if (code == 0x0F || code == 0x0E || code == 0x0D || code == 0x0B) in_frame = code == 0x0D || code == 0x0B;
+    }
+    const uint32_t vc1_before = video_batches;
+    size_t vframes = 0;
+    hardware::VideoFrame f;
+    for (size_t k = 0; k < starts.size(); ++k) {
+      const size_t end = k + 1 < starts.size() ? starts[k + 1] : vc1.size();
+      hardware::VideoPacket packet;
+      packet.data = ConstByteView(vc1.data() + starts[k], end - starts[k]);
+      packet.pts_us = static_cast<int64_t>(k) * 1000;
+      hardware::SubmitResult r = vc1_session->submit(packet);
+      while (vc1_session->receive(&f)) ++vframes;
+      if (r == hardware::SubmitResult::Full) r = vc1_session->submit(packet);
+      CHECK(r == hardware::SubmitResult::Accepted);
+      while (vc1_session->receive(&f)) ++vframes;
+    }
+    vc1_session->flush();
+    while (vc1_session->receive(&f)) ++vframes;
+    CHECK(vframes == starts.size() && vframes > 0 && video_batches - vc1_before == vframes);   // every picture on the engine
+    CHECK(vc1_session->statistics().errors == 0 && b.streamer.violations().empty());
+  }
+
+  // Stop: no device; the sessions refuse, also after the next start (their addresses belonged to the old GT).
+  i->stop();
+  CHECK(i->video_codec() == nullptr && !engine->attached() && !engine->usable());
+  hardware::VideoPacket p;
+  p.data = ConstByteView(stream.data(), stream.size());
+  CHECK(session->submit(p) == hardware::SubmitResult::Invalid);
+  engine->release(&batch);   // after the stop: only the memory goes
+  CHECK(!batch.valid());
+  CHECK(i->start());
+  CHECK(i->video_codec() == codec && i->video_engine() == engine && engine->generation() != generation);
+  CHECK(session->submit(p) == hardware::SubmitResult::Invalid);
+  session = codec->create_decoder(config_for_h264());
+  CHECK(session);
+  const size_t again = session ? decode_all(*session, ConstByteView(stream.data(), stream.size()), &result) : 0;
+  CHECK(result == hardware::SubmitResult::Accepted && again == frames);
+  b.streamer.on_video_batch = nullptr;
+  session = UniquePointer<hardware::IVideoDecoder>();
+  mpeg2 = UniquePointer<hardware::IVideoDecoder>();
+  vc1_session = UniquePointer<hardware::IVideoDecoder>();
+  i->stop();
+  CHECK(b.streamer.violations().empty());
+}
+
+// The render engine of the running instance (IntelGen6RenderEngine over the real GT, request path and streamer model) and the 3D device
+// over it (sections 9.2, 10.3, 10.5, 11, 13.3, 15.5, 16):
+//  - attach: the device's own render context, a copy of the golden image; buffers bound at one address in both tables;
+//  - run: unprivileged batches on the render ring in that context and on the blitter ring; every refusal; a hang recovered;
+//  - the device: a clear and a draw built by IntelGen6GraphicsDevice and walked by the command-streamer model (11.9 PIPE_CONTROL rules,
+//    no command off its engine), present by XY_SRC_COPY_BLT whose pixels the model copies into a surface;
+//  - stop: the device gone, the engine detached and its context destroyed; a new generation and a new device at the next start.
+namespace g = ::graphics;
+
+uint32_t engine_switches_into(FakeIntelGen6Streamer& s, uint32_t image) {
+  uint32_t n = 0;
+  for (const auto& w : s.switches()) n += (w.image & 0xFFFFF000u) == (image & 0xFFFFF000u);
+  return n;
+}
+
+void test_render() {
+  Board b;
+  UniquePointer<IntelGen6Instance> i = b.make();
+  CHECK(i->graphics_device() == nullptr && i->render_engine() == nullptr && i->graphics_status() == MemStatus::NotReady);
+  CHECK(i->start());
+  IntelGen6RenderEngine* engine = i->render_engine();
+  CHECK(engine && engine->attached() && engine->usable() && engine->blitter_usable());
+  CHECK(i->graphics_status() == MemStatus::Ok);
+  g::IGraphicsDevice* device = i->graphics_device();
+  CHECK(device != nullptr && device == i->graphics_part());
+  if (!engine || !device) return;
+  CHECK(&engine->limits() == &i->gt()->identity().limits());
+  const uint32_t generation = engine->generation();
+  // A second attach while attached is refused.
+  CHECK(engine->attach(*i->gt(), *i->requests()) == MemStatus::Busy);
+
+  // A batch of its own: MI_NOOP, MI_BATCH_BUFFER_END.
+  Gen6GpuBuffer batch;
+  CHECK(engine->allocate(4096, &batch) == MemStatus::Ok && batch.valid() && batch.generation == generation);
+  CHECK(batch.gpu != 0 && batch.gpu % 4096 == 0 && batch.gpu < (1ull << 32));
+  // 9.2: bound in the GGTT (the model reads the GGTT; the PPGTT aliases it at the same address).
+  CHECK(b.gtt.dword(batch.gpu) == reinterpret_cast<uint32_t*>(batch.view().data()));
+  ArrayView<uint32_t> w = batch.view().cast<uint32_t>();
+  w[0] = 0;
+  w[1] = 0x05000000u;
+  const size_t before = b.streamer.batches().size();
+  const uint64_t switches_before = b.streamer.switches().size();
+  CHECK(engine->run(Engine::Render, batch, 2) == MemStatus::Ok);
+  bool on_render = false;
+  for (size_t k = before; k < b.streamer.batches().size(); ++k) {
+    const auto r = b.streamer.batches()[k];
+    on_render |= r.engine == 0 && r.address == static_cast<uint32_t>(batch.gpu) && !r.privileged;
+  }
+  CHECK(on_render && engine->batches() == 1);
+  // 10.5: the batch ran in a context of its own: a switch into an image that is neither the default nor the kernel context.
+  const auto sw = b.streamer.switches();
+  CHECK(sw.size() > switches_before);
+  const uint32_t device_image = sw.empty() ? 0 : sw.back().image;
+  CHECK(device_image != 0);
+  IntelGen6Requests* requests = i->requests();
+  const uint64_t kernel_image = requests->kernel_context() ? requests->kernel_context()->ggtt() : 0;
+  CHECK((device_image & 0xFFFFF000u) != (requests->default_context()->ggtt() & 0xFFFFF000u));
+  CHECK((device_image & 0xFFFFF000u) != (kernel_image & 0xFFFFF000u));
+  // The same context again: no new image.
+  CHECK(engine->run(Engine::Render, batch, 2) == MemStatus::Ok);
+  CHECK(b.streamer.switches().empty() || (b.streamer.switches().back().image & 0xFFFFF000u) == (device_image & 0xFFFFF000u));
+  // The blitter ring (no context there).
+  CHECK(engine->run(Engine::Blitter, batch, 2) == MemStatus::Ok);
+  bool on_blitter = false;
+  for (const auto& r : b.streamer.batches()) on_blitter |= r.engine == 2 && r.address == static_cast<uint32_t>(batch.gpu) && !r.privileged;
+  CHECK(on_blitter && engine->batches() == 3);
+  // Refusals: the video engine, empty, odd and oversized lengths, an empty buffer; nothing submitted.
+  Gen6GpuBuffer none;
+  CHECK(engine->run(Engine::Video, batch, 2) == MemStatus::BadArgument);
+  CHECK(engine->run(Engine::Render, batch, 0) == MemStatus::BadArgument && engine->run(Engine::Render, batch, 3) == MemStatus::BadArgument);
+  CHECK(engine->run(Engine::Render, batch, 1026) == MemStatus::BadArgument && engine->run(Engine::Render, none, 2) == MemStatus::BadArgument);
+  CHECK(engine->allocate(0, &none) == MemStatus::BadArgument && engine->allocate(1ull << 32, &none) == MemStatus::BadArgument);
+  CHECK(engine->batches() == 3);
+  // A size that is not a whole page is rounded up.
+  Gen6GpuBuffer odd;
+  CHECK(engine->allocate(5000, &odd) == MemStatus::Ok && odd.size() == 8192);
+  engine->release(&odd);
+  CHECK(!odd.valid() && odd.gpu == 0);
+
+  // A hang on the render ring: Timeout, the engine recovered (15.5), the next batch runs in the device's context again.
+  Gen6GpuBuffer hung;
+  CHECK(engine->allocate(4096, &hung) == MemStatus::Ok);
+  ArrayView<uint32_t> hw = hung.view().cast<uint32_t>();
+  hw[0] = 0;
+  hw[1] = 0x05000000u;
+  b.streamer.hang_at(static_cast<uint32_t>(hung.gpu));
+  const uint32_t resets = b.streamer.resets();
+  CHECK(engine->run(Engine::Render, hung, 2) == MemStatus::Timeout);
+  CHECK(engine->hangs() == 1 && b.streamer.resets() > resets);
+  CHECK(engine->usable() && engine->run(Engine::Render, batch, 2) == MemStatus::Ok);
+  CHECK(engine_switches_into(b.streamer, device_image) >= 2);
+  engine->release(&hung);
+
+  // The 3D device: a pass with a colour clear and a draw, walked by the streamer model.
+  IntelGen6GraphicsDevice* part = i->graphics_part();
+  g::ImageDesc desc;
+  desc.extent = {64, 32};
+  desc.format = g::Format::B8G8R8A8Unorm;
+  desc.usage = g::kImageColorAttachment | g::kImagePresent;
+  g::IImage* image = device->create_image(desc);
+  g::ShaderModuleDesc vd;
+  vd.stage = g::ShaderStage::Vertex;
+  vd.tgsi = "VERT\nDCL IN[0]\nDCL IN[1]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\nMOV OUT[0], IN[0]\nMOV OUT[1], IN[1]\nEND\n";
+  g::ShaderModuleDesc fd;
+  fd.stage = g::ShaderStage::Fragment;
+  fd.tgsi = "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR[0]\nMOV OUT[0], IN[0]\nEND\n";
+  g::IShaderModule* vs = device->create_shader_module(vd);
+  g::IShaderModule* fs = device->create_shader_module(fd);
+  g::GraphicsPipelineDesc pd;
+  pd.vertex_shader = vs;
+  pd.fragment_shader = fs;
+  pd.vertex_stride = 32;
+  pd.attributes[0] = {0, g::VertexFormat::Float4, 0};
+  pd.attributes[1] = {1, g::VertexFormat::Float4, 16};
+  pd.attribute_count = 2;
+  pd.varying_count = 1;
+  pd.cull_mode = g::CullMode::None;
+  g::IPipeline* pipeline = vs && fs ? device->create_graphics_pipeline(pd) : nullptr;
+  const float vertices[24] = {-1, -1, 0.5f, 1, 1, 0, 0, 1, 1, -1, 0.5f, 1, 0, 1, 0, 1, 0, 1, 0.5f, 1, 0, 0, 1, 1};
+  g::IBuffer* vb = device->create_buffer(sizeof(vertices), g::kBufferVertex);
+  CHECK(image && pipeline && vb);
+  if (!image || !pipeline || !vb) return;
+  ByteView mapped = vb->map();
+  CHECK(mapped.size() >= sizeof(vertices));
+  if (mapped.size() >= sizeof(vertices)) mapped.first(sizeof(vertices)).copy_from(ConstByteView(reinterpret_cast<const uint8_t*>(vertices), sizeof(vertices)));
+  vb->unmap();
+  g::ICommandBuffer* cb = device->create_command_buffer();
+  CHECK(cb != nullptr);
+  if (!cb) return;
+  cb->begin();
+  g::RenderPassBegin rp;
+  rp.color = image;
+  rp.clear_color = true;
+  rp.clear_color_value = {0.25f, 0.5f, 0.75f, 1.0f};
+  cb->begin_render_pass(rp);
+  cb->bind_pipeline(pipeline);
+  cb->bind_vertex_buffer(vb);
+  cb->draw(3);
+  cb->end_render_pass();
+  const size_t render_before = b.streamer.batches().size();
+  const size_t commands_before = b.streamer.state_commands().size();
+  CHECK(device->submit(cb));
+  CHECK(part->batches_submitted() >= 1);
+  bool device_batch = false;
+  const auto runs = b.streamer.batches();
+  for (size_t k = render_before; k < runs.size(); ++k)
+    device_batch |= runs[k].engine == 0 && runs[k].address == static_cast<uint32_t>(part->command_address()) && !runs[k].privileged;
+  CHECK(device_batch);
+  // The model walked the whole batch to MI_BATCH_BUFFER_END: the set-up, STATE_BASE_ADDRESS, two 3DPRIMITIVEs (the clear's RECTLIST
+  // and the draw), every PIPE_CONTROL by the 11.9 rules.
+  const auto commands = b.streamer.state_commands();
+  uint32_t primitives = 0, sba = 0;
+  for (size_t k = commands_before; k < commands.size(); ++k) {
+    primitives += (commands[k] >> 16 & 0xFF00u) == 0x7B00u;
+    sba += (commands[k] >> 16) == 0x6101u;
+  }
+  CHECK(primitives == 2 && sba >= 1);
+  CHECK(b.streamer.violations().empty());
+  for (const auto& v : b.streamer.violations()) printf("  model: %s\n", v.c_str());
+
+  // Present: none without a display (this board has no PCH); with a surface, XY_SRC_COPY_BLT on the blitter ring, the pixels copied.
+  CHECK(!device->present(image));
+  Gen6GpuBuffer screen;
+  CHECK(engine->allocate(128 * 64 * 4, &screen) == MemStatus::Ok);
+  GdPresentSurface surface;
+  surface.address = static_cast<uint32_t>(screen.gpu);
+  surface.pitch = 128 * 4;
+  surface.width = 128;
+  surface.height = 64;
+  CHECK(part->set_present_surface(surface) == MemStatus::Ok);
+  std::vector<uint32_t> pixels(64 * 32);
+  for (uint32_t k = 0; k < pixels.size(); ++k) pixels[k] = 0xFF000000u | (k * 2654435761u >> 8);
+  CHECK(image->write_pixels(ArrayView<const uint32_t>(pixels.data(), pixels.size())));
+  const uint32_t blits = b.streamer.blits();
+  CHECK(device->present(image));
+  CHECK(b.streamer.blits() == blits + 1 && b.streamer.violations().empty());
+  ArrayView<uint32_t> shown = screen.view().cast<uint32_t>();
+  bool same = true, outside_clear = true;
+  for (uint32_t y = 0; y < 64; ++y)
+    for (uint32_t x = 0; x < 128; ++x) {
+      if (x < 64 && y < 32) same &= shown[y * 128 + x] == pixels[y * 64 + x];
+      else outside_clear &= shown[y * 128 + x] == 0;
+    }
+  CHECK(same && outside_clear);
+  for (const auto& v : b.streamer.violations()) printf("  model: %s\n", v.c_str());
+  // graphics_device() without a display points the device at no surface: present refuses again.
+  CHECK(i->graphics_device() == device);
+  device->destroy_command_buffer(cb);
+  device->destroy_buffer(vb);
+  device->destroy_pipeline(pipeline);
+  device->destroy_shader_module(vs);
+  device->destroy_shader_module(fs);
+  device->destroy_image(image);
+
+  // Stop: the device gone, the engine detached, its context destroyed, nothing runs.
+  i->stop();
+  CHECK(i->graphics_device() == nullptr && i->graphics_part() == nullptr && !engine->attached() && !engine->usable());
+  CHECK(!engine->blitter_usable() && i->graphics_status() == MemStatus::NotReady);
+  CHECK(engine->run(Engine::Render, batch, 2) == MemStatus::NotReady);
+  Gen6GpuBuffer late;
+  CHECK(engine->allocate(4096, &late) == MemStatus::NotReady && !late.valid());
+  engine->release(&batch);   // after the stop: only the memory goes
+  engine->release(&screen);
+  CHECK(!batch.valid() && !screen.valid());
+  // The next start: the same engine, a new generation, a new device that works.
+  CHECK(i->start());
+  CHECK(i->render_engine() == engine && engine->attached() && engine->generation() != generation);
+  g::IGraphicsDevice* again = i->graphics_device();
+  CHECK(again != nullptr && i->graphics_status() == MemStatus::Ok);
+  CHECK(engine->allocate(4096, &batch) == MemStatus::Ok);
+  w = batch.view().cast<uint32_t>();
+  w[0] = 0;
+  w[1] = 0x05000000u;
+  CHECK(engine->run(Engine::Render, batch, 2) == MemStatus::Ok);
+  engine->release(&batch);
+  i->stop();
+  CHECK(b.streamer.violations().empty());
+}
+
+// Section 16: a pre-production part (revision below 8) has no blitter for the device: run() and present() refuse it; the 3D device runs.
+void test_render_preproduction() {
+  Board b(0x0116, 7);
+  UniquePointer<IntelGen6Instance> i = b.make();
+  CHECK(i->start());
+  IntelGen6RenderEngine* engine = i->render_engine();
+  CHECK(engine && engine->attached() && !engine->blitter_usable());
+  CHECK(i->graphics_device() != nullptr);
+  if (!engine) return;
+  Gen6GpuBuffer batch;
+  CHECK(engine->allocate(4096, &batch) == MemStatus::Ok);
+  ArrayView<uint32_t> w = batch.view().cast<uint32_t>();
+  w[0] = 0;
+  w[1] = 0x05000000u;
+  CHECK(engine->run(Engine::Blitter, batch, 2) == MemStatus::Unsupported);
+  CHECK(engine->run(Engine::Render, batch, 2) == MemStatus::Ok && engine->batches() == 1);
+  engine->release(&batch);
+  i->stop();
+}
+
+// A device that cannot initialize (command buffer limits out of range): no device, the reason kept, the GT and the video engine run.
+void test_render_refused() {
+  Board b;
+  UniquePointer<IntelGen6Instance> i = b.make();
+  i->graphics_limits().command_bytes = 4096;   // below the 8 KiB minimum
+  CHECK(i->start());
+  CHECK(i->graphics_device() == nullptr && i->graphics_status() == MemStatus::BadArgument);
+  CHECK(i->render_engine() && i->render_engine()->attached() && i->video_codec() != nullptr);
+  i->stop();
+  CHECK(i->render_engine() && !i->render_engine()->attached());
+  i->graphics_limits().command_bytes = kGdCommandBytes;
+  CHECK(i->start() && i->graphics_device() != nullptr);
+  i->stop();
+}
+
 // The heartbeat thread runs between waits and ends with stop().
 void test_heartbeat_thread() {
   Board b;
@@ -467,6 +883,10 @@ int main() {
   test_suspend_resume();
   test_start_failures();
   test_heartbeat_thread();
+  test_video();
+  test_render();
+  test_render_preproduction();
+  test_render_refused();
   test_pci_config();
   test_cpu_frequency();
   if (g_failed) {

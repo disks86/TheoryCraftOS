@@ -75,7 +75,7 @@ struct SorBoard {
   NvTegraSor::Config config;
   int clocks = 0;
 
-  // `kind`: 0 HDMI (DDC, no AUX), 1 DP (AUX), 2 eDP (AUX and panel).
+  // `kind`: 0 HDMI (DDC, no AUX), 1 DP (AUX), 2 eDP (AUX and panel), 3 LVDS (a panel, no AUX).
   SorBoard(Soc s, bool sor1, int kind, const char* pad) : soc(s), w(words_of(s)), display(s), model(&display.log, w.pll1, w.padctl0) {
     using RefKind = driver::PlatformReferenceKind;
     node = FakePlatformBus::make("sor@54540000", sor1 ? "nvidia,tegra210-sor1" : "nvidia,tegra124-sor");
@@ -105,8 +105,8 @@ struct SorBoard {
     config.interrupt_number = kSorLine;
     config.has_interrupt = true;
     if (kind == 0) config.ddc = &ddc;
-    if (kind >= 1) config.aux = &sink;
-    if (kind == 2) config.panel = &panel;
+    if (kind == 1 || kind == 2) config.aux = &sink;
+    if (kind == 2 || kind == 3) config.panel = &panel;
   }
   bool build() { return display.build() && sor.initialize(config) && sor.start() == 0; }
   bool head_on(const NvTegraMode& mode, uint32_t pipe = 0) {
@@ -710,6 +710,102 @@ void test_dp_failures() {
   }
 }
 
+// 12.14: LVDS on the Tegra124 SOR, as exact register values.
+void test_lvds_tegra124() {
+  namespace lseq = sor_reg::SOR_LANE_SEQ_CTL_;
+  namespace pwr = sor_reg::SOR_PWR_;
+  // SOR_LVDS for the panels of step 8.
+  NvTegraSorLvdsSink s24;
+  s24.mode = mode_720p();
+  NvTegraSorLvdsSink s18 = s24;
+  s18.bpc = 6;
+  NvTegraSorLvdsSink s18x = s18;
+  s18x.fourth_pair = true;
+  CHECK(sor_lvds_value(s24) == 0x4af0 && sor_lvds_value(s18) == 0x4af8 && sor_lvds_value(s18x) == 0x4af0);
+
+  SorBoard b(Soc::Tegra124, false, 3, "lvds");
+  const bool built = b.build();
+  CHECK(built && b.sor.connector() == NvTegraSorConnector::Lvds);
+  CHECK(b.head_on(mode_720p()));
+  b.model.clear_history();
+  CHECK(b.sor.enable_lvds(b.display.dc[0], s24) == 0);
+  CHECK(b.sor.enabled() && b.sor.lvds() && !b.sor.hdmi() && strcmp(b.sor.status(), "running (LVDS, 24-bit)") == 0);
+  CHECK(b.model.reg(0x1c) == 0x4af0);                 // SOR_LVDS: link A, UPPER, link B off, A0-A3 on
+  CHECK(b.model.reg(0x1b) == 0x02010000);             // CSTM: ROTCLK 2, LVDS
+  CHECK(b.model.reg(0x32) == 0x400 && b.model.writes_of(0x33).size() == 1 && b.model.writes_of(0x33)[0] == 0x80000400);   // PWM 1024/1024
+  CHECK(b.model.reg(0x04) == 0x000A0071);             // CRC complete, subowner both, owner 1, 24 bpp, protocol LVDS_CUSTOM
+  CHECK((b.model.reg(0x1a) & 0x2000) == 0);           // PLL3: 1.8 V
+  const std::vector<uint32_t> pll1 = b.model.writes_of(0x18);
+  CHECK(pll1.size() == 1 && pll1[0] == 0x8100);       // PLL1 = TERM_COMPOUT | TMDS_TERM
+  CHECK((b.model.reg(0x19) & 0x1C20000) == 0x20000);  // PLL2: SEQ_PLLCAPPD on; ENFORCE, PORT and BANDGAP power-down off at the end
+  CHECK((b.model.reg(0x17) & 5) == 0);                // PLL0: PWR on, VCO on
+  CHECK(b.model.reg(0x4e) == 0x40404040);             // LANE_DRIVE_CURRENT
+  CHECK(b.model.reg(0x22) == 0x48000);                // SEQ_INST(0) = LANE_SEQ_RUN | HALT
+  CHECK(b.model.reg(0x60) == 7);                      // DP_SPARE: SEQ_ENABLE, PANEL_INTERNAL, macro clock
+  CHECK(b.model.lane_sequences.size() == 1 &&
+        b.model.lane_sequences[0].value == (lseq::SOR_LANE_SEQ_CTL_TRIGGER | lseq::SOR_LANE_SEQ_CTL_SEQUENCE_DOWN | lseq::SOR_LANE_SEQ_CTL_POWER_STATE_UP |
+                                            lseq::SOR_LANE_SEQ_CTL_DELAY(15)));
+  CHECK(b.model.reg(0x13) == 0x1c);                   // CLK_CNTRL: SINGLE_PCLK, link speed 7
+  CHECK(b.model.reg(0x02) == 0x0e && (b.model.reg(0x15) & pwr::SOR_PWR_NORMAL_STATE_PU) != 0);
+  // Step 10's order: everything powered down before the bandgap comes up, the bandgap before the PLL, the PLL before the port.
+  const std::vector<uint32_t> pll2 = b.model.writes_of(0x19);
+  CHECK(pll2.size() >= 5 && (pll2[1] & 0x1C00000) == 0x1C00000 && (pll2[2] & 0x1C00000) == 0x1800000 && (pll2[3] & 0x1C00000) == 0x800000 &&
+        (pll2[4] & 0x1C00000) == 0);
+  CHECK((b.dc_active(0x402) & 0x02000000) == 0x02000000);   // SOR_ENABLE
+  CHECK(b.parents.calls.size() == 2 && b.parents.calls[0] == "sor<-safe" && b.parents.calls[1] == "sor<-pad");
+  CHECK(b.panel.calls.size() == 2 && b.panel.calls[0] == "prepare" && b.panel.calls[1] == "enable");
+  CHECK(b.display.resources.powered(b.node, "lvds"));
+  // Disable.
+  b.parents.calls.clear();
+  CHECK(b.sor.disable() == 0 && !b.sor.enabled());
+  CHECK(b.panel.calls.size() == 4 && b.panel.calls[2] == "disable" && b.panel.calls[3] == "unprepare");
+  CHECK(b.parents.calls.size() == 2 && b.parents.calls[0] == "sor<-safe" && b.parents.calls[1] == "sor<-safe");
+  CHECK((b.model.reg(0x19) & 0x1820000) == 0x1820000 && (b.model.reg(0x17) & 5) == 5);   // the power-down tail
+  CHECK((b.dc_active(0x402) & 0x02000000) == 0 && b.display.resources.enable_count(b.node, "sor") == 0 && !b.display.resources.powered(b.node, "lvds"));
+  // 18-bit, with and without the fourth pair.
+  CHECK(b.sor.enable_lvds(b.display.dc[0], s18) == 0 && b.model.reg(0x1c) == 0x4af8 && (b.model.reg(0x04) & 0x1e0000) == 0x40000);
+  CHECK(strcmp(b.sor.status(), "running (LVDS, 18-bit)") == 0 && b.sor.disable() == 0);
+  CHECK(b.sor.enable_lvds(b.display.dc[0], s18x) == 0 && b.model.reg(0x1c) == 0x4af0 && b.sor.disable() == 0);
+  // Suspend and resume.
+  CHECK(b.sor.enable_lvds(b.display.dc[0], s24) == 0);
+  b.sor.suspend();
+  CHECK(!b.sor.enabled() && b.display.resources.enable_count(b.node, "sor") == 0);
+  CHECK(b.sor.resume() == 0 && b.sor.enabled() && b.sor.lvds() && b.model.reg(0x1c) == 0x4af0);
+  CHECK(b.sor.disable() == 0);
+  // Refusals: another depth, an HDMI or DP enable on the LVDS connector, already enabled.
+  NvTegraSorLvdsSink bad = s24;
+  bad.bpc = 10;
+  CHECK(b.sor.enable_lvds(b.display.dc[0], bad) == E::kEinval);
+  CHECK(b.sor.enable_hdmi(b.display.dc[0], hdmi_sink(mode_720p())) == E::kEinval);
+  CHECK(b.sor.enable_dp(b.display.dc[0], dp_sink(mode_720p())) == E::kEinval);
+  CHECK(b.sor.enable_lvds(b.display.dc[0], s24) == 0 && b.sor.enable_lvds(b.display.dc[0], s24) == E::kEbusy && b.sor.disable() == 0);
+  // Failures, each undone.
+  b.panel.fail_prepare = true;
+  CHECK(b.sor.enable_lvds(b.display.dc[0], s24) == E::kEio && strstr(b.sor.status(), "panel prepare") != nullptr && !b.sor.enabled());
+  b.panel.fail_prepare = false;
+  b.model.lane_stuck = true;
+  CHECK(b.sor.enable_lvds(b.display.dc[0], s24) == E::kEtimedout && strstr(b.sor.status(), "lane") != nullptr);
+  CHECK(b.panel.calls.back() == "unprepare");
+  b.model.lane_stuck = false;
+  b.model.attach_stuck = true;
+  CHECK(b.sor.enable_lvds(b.display.dc[0], s24) == E::kEtimedout && strstr(b.sor.status(), "attach") != nullptr);
+  b.model.attach_stuck = false;
+  b.model.pwm_stuck = true;
+  CHECK(b.sor.enable_lvds(b.display.dc[0], s24) == E::kEtimedout && strstr(b.sor.status(), "PWM") != nullptr);
+  b.model.pwm_stuck = false;
+  b.panel.fail_enable = true;
+  CHECK(b.sor.enable_lvds(b.display.dc[0], s24) == E::kEio && strstr(b.sor.status(), "panel enable") != nullptr);
+  b.panel.fail_enable = false;
+  CHECK(b.display.resources.enable_count(b.node, "sor") == 0 && !b.display.resources.powered(b.node, "lvds") && !b.sor.enabled());
+  CHECK((b.dc_active(0x402) & 0x02000000) == 0);
+  CHECK(b.sor.enable_lvds(b.display.dc[0], s24) == 0 && b.sor.disable() == 0);
+  CHECK(b.model.violation_count() == 0);
+  // A SOR without LVDS (Tegra210 "sor") refuses.
+  SorBoard c(Soc::Tegra210, false, 3, "lvds");
+  CHECK(c.build() && c.head_on(mode_720p()));
+  CHECK(c.sor.enable_lvds(c.display.dc[0], s24) == E::kEinval);
+}
+
 }  // namespace
 
 int main() {
@@ -725,6 +821,7 @@ int main() {
   test_rate_fallback();
   test_training_failure();
   test_dp_failures();
+  test_lvds_tegra124();
   if (g_failed) {
     printf("NvTegraSorTest: %d check(s) failed\n", g_failed);
     return 1;

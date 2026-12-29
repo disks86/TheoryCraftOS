@@ -472,6 +472,9 @@ void AmdR600CommandStream::framebuffer(uint32_t width, uint32_t height, uint32_t
   context(st::kPaScWindowScissorTl, ArrayView<const uint32_t>(scissor, 2));
   const uint32_t buffers = colour_buffers ? colour_buffers : 1;
   context1(st::kCbShaderControl, (1u << buffers) - 1);
+  // CB_TARGET_MASK follows the bound targets: binding or unbinding them after blend() or pixel_inputs() must not leave the mask of
+  // the previous set behind.
+  emit_cb_misc();
   if (chip_.at_least(Family::RV610) && !chip_.r7xx() && base_updates_ != 0) {
     // Section 16: RV610 to RS880 pick up changed bases only with SURFACE_BASE_UPDATE.
     if (!reserve(2)) [[unlikely]] return;
@@ -504,6 +507,7 @@ void AmdR600CommandStream::multisample(uint32_t samples, uint8_t sample_mask) {
   context1(st::kPaScAaMask, sample_mask * 0x01010101u);
   samples_ = samples;
   emit_db_misc();
+  if (sc_mode_valid_ && chip_.is(Family::RV770)) emit_sc_mode();   // TILE_COVER_DISABLE follows the sample count
 }
 
 // --- 11.4 ---------------------------------------------------------------------------------------------------------------------
@@ -560,6 +564,12 @@ void AmdR600CommandStream::blend(const AmdR600BlendState& s) {
   }
   context1(st::kDbAlphaToMask, a2m);
   emit_cb_misc();
+}
+
+void AmdR600CommandStream::emit_sc_mode() {
+  // Section 16: RV770 with 8x MSAA and per-sample shading also needs TILE_COVER_DISABLE.
+  const bool tile_cover_off = chip_.is(Family::RV770) && samples_ == 8 && sample_shading_;
+  context1(st::kPaScModeCntl, sc_mode_ | st::kPaScModeCntl_TileCoverDisable.place(tile_cover_off));
 }
 
 void AmdR600CommandStream::emit_cb_misc() {
@@ -683,7 +693,10 @@ void AmdR600CommandStream::rasterizer(const AmdR600RasterState& s, uint32_t dept
   sc_mode |= chip_.r7xx() ? (st::kPaScModeCntl_ForceEovRezEnable.place(1) | st::kPaScModeCntl_R700ZmmLineOffset.place(1) |
                              st::kPaScModeCntl_R700VportScissorEnable.place(1))
                           : st::kPaScModeCntl_WalkAlign8PrimFitsSt.place(1);
-  context1(st::kPaScModeCntl, sc_mode);
+  sc_mode_ = sc_mode;
+  sample_shading_ = s.sample_shading;
+  sc_mode_valid_ = true;
+  emit_sc_mode();
   stipple_ = s.line_stipple ? (st::kPaScLineStipple_LinePattern.place(s.stipple_pattern) |
                                st::kPaScLineStipple_RepeatCount.place(s.stipple_repeat - 1u))
                             : 0;
@@ -805,6 +818,68 @@ void AmdR600CommandStream::shader(AmdR600ProgramStage stage, AmdR600BufferRef pr
   context_reloc(kStart[s], static_cast<uint32_t>(program.offset >> 8), program.handle);
   context1(kResources[s], info.resources);
   if (stage == AmdR600ProgramStage::Geometry) geometry_bound_ = true;
+}
+
+uint32_t gsvs_itemsize_rounded(const AmdR600Chip& chip, uint32_t words) {
+  const uint32_t align = chip.is(Family::RV610) ? 32u
+                         : (chip.is(Family::R600) || chip.is(Family::RV630) || chip.is(Family::RV670) || chip.is(Family::RV620) ||
+                            chip.is(Family::RV635))
+                             ? 16u
+                             : 1u;
+  return words > 0xFFFFFFFFu - (align - 1) ? 0xFFFFFFFFu & ~(align - 1) : (words + align - 1) & ~(align - 1);
+}
+
+void AmdR600CommandStream::geometry(const AmdR600GeometryState& g) {
+  if (!ok()) [[unlikely]] return;
+  const uint32_t gsvs = g.enabled ? gsvs_itemsize_rounded(chip_, g.gsvs_itemsize) : 0;
+  const uint32_t item_limit = st::kSqGsvsRingItemsize_Itemsize.mask();
+  if (g.enabled && (g.max_vertices == 0 || g.max_vertices > 1024 || g.output_primitive > 2 || g.vertex_itemsize > item_limit ||
+                    g.esgs_itemsize > item_limit || gsvs > item_limit)) [[unlikely]] {
+    (void)fail(AmdR600CmdStatus::BadArgument);
+    return;
+  }
+  if (g.enabled) {
+    const uint32_t cut = g.max_vertices <= 128   ? st::kVgtGsMode_GsCut_128
+                         : g.max_vertices <= 256 ? st::kVgtGsMode_GsCut_256
+                         : g.max_vertices <= 512 ? st::kVgtGsMode_GsCut_512
+                                                 : st::kVgtGsMode_GsCut_1024;
+    context1(st::kVgtGsMode, st::kVgtGsMode_Mode.place(st::kVgtGsMode_GsScenarioG) | st::kVgtGsMode_CutMode.place(cut));
+    context1(st::kVgtGsOutPrimType, st::kVgtGsOutPrimType_OutprimType.place(g.output_primitive));
+    context1(st::kVgtVtxCntEn, st::kVgtVtxCntEn_VtxCntEn.place(1));
+    if (chip_.r7xx()) context1(st::kVgtGsMaxVertOut, st::kVgtGsMaxVertOut_MaxVertOut.place(g.max_vertices));
+    config1(st::kVgtGsPerEs, 0x80);
+    config1(st::kVgtEsPerGs, 0x100);
+    config1(st::kVgtGsPerVs, 2);
+  } else {
+    context1(st::kVgtGsMode, st::kVgtGsMode_Mode.place(st::kVgtGsMode_GsOff));
+    context1(st::kVgtVtxCntEn, 0);
+  }
+  context1(st::kSqEsgsRingItemsize, g.enabled ? g.esgs_itemsize : 0);
+  context1(st::kSqGsvsRingItemsize, gsvs);
+  context1(st::kSqGsVertItemsize, g.enabled ? g.vertex_itemsize : 0);
+  context1(st::kVgtPrimitiveidEn, st::kVgtPrimitiveidEn_PrimitiveidEn.place(g.primitive_id));
+  geometry_bound_ = g.enabled;
+}
+
+void AmdR600CommandStream::geometry_rings(AmdR600BufferRef esgs, uint64_t esgs_bytes, AmdR600BufferRef gsvs, uint64_t gsvs_bytes) {
+  if (!ok()) [[unlikely]] return;
+  auto bad = [](AmdR600BufferRef b, uint64_t bytes) {
+    return (b.offset & 0xFF) != 0 || b.offset >= (uint64_t{1} << 40) || bytes == 0 || (bytes & 0xFF) != 0 || (bytes >> 8) > 0xFFFFFFFFu;
+  };
+  if (bad(esgs, esgs_bytes) || bad(gsvs, gsvs_bytes)) [[unlikely]] {
+    (void)fail(AmdR600CmdStatus::BadArgument);
+    return;
+  }
+  wait_until(r6::kWaitUntil_Wait_3dIdleBit.place(1));
+  event(pkt::kEventTypeVgtFlush, 0);
+  config1(st::kSqEsgsRingBase, static_cast<uint32_t>(esgs.offset >> 8));
+  (void)relocation(esgs.handle);
+  config1(st::kSqEsgsRingSize, static_cast<uint32_t>(esgs_bytes >> 8));
+  config1(st::kSqGsvsRingBase, static_cast<uint32_t>(gsvs.offset >> 8));
+  (void)relocation(gsvs.handle);
+  config1(st::kSqGsvsRingSize, static_cast<uint32_t>(gsvs_bytes >> 8));
+  wait_until(r6::kWaitUntil_Wait_3dIdleBit.place(1));
+  event(pkt::kEventTypeVgtFlush, 0);
 }
 
 void AmdR600CommandStream::pixel_inputs(const AmdR600PixelInputs& in, uint32_t colour_exports, bool exports_depth) {

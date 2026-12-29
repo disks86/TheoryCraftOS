@@ -29,6 +29,7 @@
 #pragma once
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen7IvyBridgeHaswell/IntelGen7Platform.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemGgttEntry.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemStatus.hpp"
 
 namespace hardware::intel_gen7 {
@@ -45,6 +46,10 @@ enum class Gen7Usage : uint8_t {
 // The cache control field of an entry (section 9): Ivy Bridge bits 2:1 (1, 2, 3), Haswell the 4-bit value (0x0, 0x2, 0x7, 0x8),
 // Bay Trail 1 for snooped, 0 otherwise. `ppgtt`: the entry is for the aliasing or a per-process PPGTT (Haswell: below 8).
 uint32_t cache_value(const Gen7Variant& variant, Gen7Usage usage, bool ppgtt);
+
+// The MemoryAndSubmission level of a scan-out mapping (sections 9 and 12): write-through in eDRAM and LLC on Haswell eDRAM parts,
+// uncached everywhere else (the display engine does not snoop the CPU caches).
+intel_mem::CacheLevel scanout_cache_level(const Gen7Variant& variant);
 
 // The Haswell cache control values of section 9.
 inline constexpr uint32_t kHswUncached = 0x0, kHswLlcAge3 = 0x2, kHswLlcAge0 = 0x3, kHswEdramWtAge0 = 0x6, kHswEdramWtAge3 = 0x7,

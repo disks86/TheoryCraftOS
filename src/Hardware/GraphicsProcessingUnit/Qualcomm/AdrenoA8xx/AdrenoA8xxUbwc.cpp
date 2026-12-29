@@ -39,7 +39,7 @@ uint32_t ubwc_version_tag(uint8_t major, uint8_t minor) {
 
 UbwcStatus ubwc_registers(const UbwcPlatform& p, UbwcRegisters* out) {
   *out = UbwcRegisters{};
-  if (p.highest_bank_bit < 13 || p.highest_bank_bit > 13 + 15) [[unlikely]] return UbwcStatus::BadBankBit;
+  if (p.highest_bank_bit < kMinHighestBankBit || p.highest_bank_bit > kMaxHighestBankBit) [[unlikely]] return UbwcStatus::BadBankBit;
   const uint32_t v = version(p.major, p.minor);
   const uint32_t hbb = p.highest_bank_bit - 13;
   const uint32_t hbb_hi = hbb >> 2, hbb_lo = hbb & 3;

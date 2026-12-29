@@ -32,17 +32,31 @@
 //                handed to the listener: per engine its events; an error event with the engine's EIR read and cleared (bit 0, the
 //                instruction error, means a hang of the running context: the listener resets the engine); the PM events (RPS).
 //   uninstall()  everything masked and the master off (IntelMemInterrupts::reset()), the line detached, MSI off, the thread stopped.
+//   set_guc_events()  bank 2 bits 31:16, the GuC's vector (14; GuCHuC.md 5.1: GUC2HOST is bit 31), while the GuC runs (I7). Bank 2 then
+//                belongs to this class: the shared code's PM events are set to none (so its handler leaves the bank alone), and this class
+//                writes the bank's IER and IMR with the RPS events in bits 15:0 and the GuC's in bits 31:16, reads and clears its IIR once
+//                in the thread half and hands the two halves to the listener. Without GuC events bank 2 is the shared code's as before.
 //
-// Display and PCH groups (handler step 4) are the display unit's: this class only looks at master bits 6:0.
+// Display and PCH groups (handler step 4) are the display unit's. Without a display link this class only looks at master bits 6:0. With
+// one (set_display(), status file K1; section 12: "the master interrupt register is shared"):
+//   - the fast routine also takes the interrupt when a display group bit (16-18, 20, 22, 23) is set, and keeps the master disabled;
+//   - the thread half services the GT banks (step 3), then runs the display unit's own routine for the master (step 4: it reads the
+//     master again, services its groups and enables the master at its end, step 5; the GT bits it finds come back through defer()), then,
+//     after the listener, the display's thread half (also when the display asked for it with request_display_service()).
+// The link survives uninstall() and install() (suspend, resume, a GT reset); only set_display(nullptr) cuts it.
 //
 // Threading: install/uninstall from the device instance's thread; on_interrupt from interrupt context on any core (no lock); the thread
-// half runs in DeferredWork's thread (or in poll() without one) and calls the listener with no lock of this class held.
+// half runs in DeferredWork's thread (or in poll() without one) and calls the listener with no lock of this class held. The display link
+// is called under link_mutex_, which set_display() takes: after set_display(nullptr) returns, no call into the old link is running.
+// Lock order: link_mutex_, then whatever the link takes (the display device's lock). set_display() may be called with the display
+// device's lock held only while no link is set (nothing then calls into the device under link_mutex_).
 #pragma once
 #include <stdint.h>
 #include "Hardware/Driver/InterruptLines.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklPlatform.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemInterrupts.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemStatus.hpp"
+#include "Kernel/Sync.hpp"
 
 namespace hardware::intel_mem {
 class IntelMemUncore;
@@ -55,6 +69,9 @@ inline constexpr uint32_t kMaster = 0x44200;
 inline constexpr uint32_t kMasterEnable = 1u << 31;
 inline constexpr uint32_t kMasterGtGroups = 0x7Fu;     // bits 6:0: render, blitter, VCS0, VCS1, PM, GuC, VECS
 inline constexpr uint32_t kMasterPm = 1u << 4;
+inline constexpr uint32_t kMasterGuc = 1u << 5;
+inline constexpr uint32_t kMasterDisplayGroups = 0x00D70000u;   // bits 16-18 pipes A-C, 20 port, 22 misc, 23 PCH (14)
+inline constexpr uint32_t kGucShift = 16;           // bank 2: the GuC's vector in bits 31:16
 constexpr uint32_t bank_isr(uint32_t n) { return 0x44300 + 0x10 * n; }
 constexpr uint32_t bank_imr(uint32_t n) { return 0x44304 + 0x10 * n; }
 constexpr uint32_t bank_iir(uint32_t n) { return 0x44308 + 0x10 * n; }
@@ -87,10 +104,26 @@ class IIntelSklInterruptListener {
   virtual void on_engine_error(Engine engine, uint32_t eir, bool hang) = 0;
   // RPS events of the PM bank (intel_mem::kPm* bits).
   virtual void on_pm_events(uint16_t events) = 0;
+  // The GuC's vector bits of bank 2 (only while set_guc_events() enabled some).
+  virtual void on_guc_events(uint16_t vector) { (void)vector; }
 
  protected:
   constexpr IIntelSklInterruptListener() = default;
   ~IIntelSklInterruptListener() = default;
+};
+
+// The display unit's side of the shared master register (12, 14 handler step 4), called from the thread half under the link mutex.
+class IIntelSklDisplayLink {
+ public:
+  // The display's routine for the master register. True: it ran and enabled the master again at its end; false: nothing ran (the
+  // caller enables the master).
+  [[nodiscard]] virtual bool display_interrupt() = 0;
+  // The display's thread half.
+  virtual void display_service() = 0;
+
+ protected:
+  constexpr IIntelSklDisplayLink() = default;
+  ~IIntelSklDisplayLink() = default;
 };
 
 // The engines of an EngineMask in the memory-and-submission unit's form.
@@ -131,7 +164,22 @@ class IntelSklInterrupts {
   [[nodiscard]] intel_mem::MemStatus add_waiter(Engine engine);
   [[nodiscard]] intel_mem::MemStatus remove_waiter(Engine engine);
   // RPS (15.3 step 5): the PM bank's events.
-  [[nodiscard]] intel_mem::MemStatus set_pm_events(uint16_t events) { return core_.set_pm_events(events); }
+  [[nodiscard]] intel_mem::MemStatus set_pm_events(uint16_t events);
+  // The GuC's vector bits to deliver from bank 2 bits 31:16 (0: none, bank 2 handed back to the shared code). Cleared by uninstall().
+  // NotReady when not installed.
+  [[nodiscard]] intel_mem::MemStatus set_guc_events(uint16_t vector);
+  uint16_t guc_events() const { return __atomic_load_n(&guc_events_, __ATOMIC_ACQUIRE); }
+
+  // The display unit's link (null: none). Waits for a thread half that is calling the old link. Kept across uninstall()/install().
+  void set_display(IIntelSklDisplayLink* link);
+  bool display_linked() const { return __atomic_load_n(&display_, __ATOMIC_ACQUIRE) != nullptr; }
+  // The GT bits of a master value the display's routine read (it owns the master while it runs): serviced by the next thread half.
+  void defer(uint32_t master);
+  // The display asked for its thread half.
+  void request_display_service();
+  uint64_t display_interrupts() const { return __atomic_load_n(&display_interrupts_, __ATOMIC_RELAXED); }
+  uint64_t display_services() const { return __atomic_load_n(&display_services_, __ATOMIC_RELAXED); }
+  uint64_t deferred() const { return __atomic_load_n(&deferred_, __ATOMIC_RELAXED); }
 
   intel_mem::IntelMemInterrupts& core() { return core_; }
 
@@ -140,6 +188,9 @@ class IntelSklInterrupts {
   static void thread_half(void* context);
   void run_thread_half();
   void stop_delivery();
+  void write_bank2_locked();
+  // Bank 2 read and cleared once (GuC mode). False: the device read all-ones.
+  [[nodiscard]] bool service_bank2(uint16_t* pm, uint16_t* guc);
 
   intel_mem::IntelMemUncore& uncore_;
   EngineMask engines_;
@@ -153,8 +204,17 @@ class IntelSklInterrupts {
   bool delivered_ = false;     // atomic
   bool dead_ = false;          // atomic
   uint32_t pending_master_ = 0;   // atomic: master values the fast routine saw, for the thread half
+  kernel::Mutex bank2_mutex_;     // set_pm_events / set_guc_events (the thread half reads guc_events_ without it)
+  uint16_t pm_events_ = 0;        // under bank2_mutex_: what RPS asked for
+  uint16_t guc_events_ = 0;       // atomic, written under bank2_mutex_
   uint64_t interrupts_ = 0;    // atomic
   uint64_t not_ours_ = 0;      // atomic
+  kernel::Mutex link_mutex_;                    // set_display and the thread half's calls into the link
+  IIntelSklDisplayLink* display_ = nullptr;     // atomic (read by the fast routine), written under link_mutex_
+  bool display_requested_ = false;              // atomic
+  uint64_t display_interrupts_ = 0;             // atomic
+  uint64_t display_services_ = 0;               // atomic
+  uint64_t deferred_ = 0;                       // atomic
 };
 
 }  // namespace hardware::intel_skl

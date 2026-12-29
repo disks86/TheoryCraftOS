@@ -410,6 +410,66 @@ void test_gt_hook() {
   CHECK(!r.irq.gt_interrupt(0) && r.irq.take_events().dead);
 }
 
+// Status file H1: the tree handed to DisplayLegacy and back. Handed over, handle() is not the handler and reset()/enable() leave the
+// master and the display sets alone; taken back, the display sets are cleared (step 1) and the master set (step 5), exactly.
+void test_tree_hand_over() {
+  for (const uint16_t device : {uint16_t{0x0162}, uint16_t{0x0155}}) {
+    Rig r(device, standalone(device == 0x0162));
+    const bool byt = r.v.byt();
+    CHECK(r.irq.own_tree());
+    CHECK(r.irq.give_tree_to_display() == MemStatus::Ok);
+    CHECK(!r.irq.own_tree());
+    r.m.poke(kGtiir, 1u << 22);
+    CHECK(!r.irq.handle());
+    CHECK((r.m.peek(kGtiir) & (1u << 22)) != 0);
+    CHECK(r.irq.gt_interrupt(0));   // DisplayLegacy's GT step
+    CHECK(r.m.peek(kGtiir) == 0);
+    // reset() and enable() with the display owning the tree: the GT and PM sets only.
+    r.m.poke(kDeier, 0x80000041u);
+    r.m.clear_log();
+    CHECK(r.irq.reset() == MemStatus::Ok);
+    CHECK(r.irq.enable() == MemStatus::Ok);
+    CHECK(r.m.writes_to(kDeier).empty() && r.m.writes_to(kDeimr).empty() && r.m.writes_to(kSdeier).empty());
+    CHECK(r.m.writes_to(kVlvIer).empty() && r.m.writes_to(kVlvImr).empty());
+    CHECK(r.m.peek(kDeier) == 0x80000041u);
+    // Back: the master off, the display sets reset, the master on.
+    r.m.clear_log();
+    CHECK(r.irq.take_tree_back() == MemStatus::Ok);
+    CHECK(r.irq.own_tree());
+    std::vector<W> want{{kDeier, 0}};
+    if (byt) {
+      append(want, set_reset(kVlvImr, kVlvIir, kVlvIer));
+    } else {
+      append(want, set_reset(kDeimr, kDeiir, kDeier));
+      append(want, set_reset(kSdeimr, kSdeiir, kSdeier));
+    }
+    want.push_back({kDeier, 0x80000000u});
+    CHECK(r.m.wrote_exactly(want));
+    r.m.poke(kGtiir, 1u << 22);
+    CHECK(r.irq.handle());   // the GT's own handler again
+    CHECK(r.m.peek(kGtiir) == 0);
+    (void)r.irq.take_events();
+  }
+  {  // A pass the routine left unfinished is finished before the hand-over: the master switched off at step 1 is switched on again.
+    Rig r(0x0162, standalone(true));
+    r.m.poke(kDeier, 0x80000000u);
+    r.m.poke(kGtiir, 1u);
+    r.bar.fail_try = 3;   // the routine stops at its fourth access (after DEIER was written without the master)
+    CHECK(r.irq.handle());
+    r.bar.fail_try = -1;
+    CHECK((r.m.peek(kDeier) & 0x80000000u) == 0);
+    CHECK(r.irq.give_tree_to_display() == MemStatus::Ok);
+    CHECK(r.m.peek(kDeier) == 0x80000000u && r.m.peek(kGtiir) == 0);
+    const Gen7InterruptEvents ev = r.irq.take_events();
+    CHECK(ev.engine[0] == mem::kEventUser && ev.deferred >= 1);
+  }
+  {  // A dead device: the tree changes hands, but Dead is reported.
+    Rig r(0x0412, standalone());
+    r.m.set_dead(true);
+    CHECK(r.irq.take_tree_back() == MemStatus::Dead);
+  }
+}
+
 // The routine stopped at each of its accesses: the thread half finishes the pass, and the device sees the same accesses in the same
 // order as an undisturbed pass (each access exactly once), with the same events.
 void test_stops() {
@@ -606,6 +666,7 @@ int main() {
   test_handler_ivb();
   test_handler_byt();
   test_gt_hook();
+  test_tree_hand_over();
   test_stops();
   test_rps();
   test_parity();

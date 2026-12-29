@@ -25,7 +25,9 @@
 //    `no_flr_complete`).
 //  - A write that sets RCV_MSG_ACK makes the host take its message back: RCV_MSG_VALID and RCV_MSG_ACK clear (unless `valid_stuck`),
 //    and the next queued event, if any, is posted.
-//  - post(event, valid) lets a test send an event of its own (an FLR notification).
+//  - post(event, valid) lets a test send an event of its own (an FLR notification); queue(event, valid) has the host send it after the
+//    guest's next acknowledgement (the "FLR complete" that follows an acknowledged notification, however long the guest takes).
+//  - Every other access goes to `downstream` (the GPU model itself, or a register BAR in front of it such as FakeAmdPolarisCpBar).
 // Assumptions not in the document: the host answers at once; the receive buffer keeps its last value after the acknowledgement.
 #pragma once
 #include <stdint.h>
@@ -37,7 +39,8 @@ namespace fakepolaris {
 
 class FakeAmdPolarisMailbox final : public hardware::driver::IRegisterSpace {
  public:
-  explicit FakeAmdPolarisMailbox(FakeAmdPolarisGpu& gpu) : gpu_(gpu) {}
+  explicit FakeAmdPolarisMailbox(FakeAmdPolarisGpu& gpu) : gpu_(gpu), downstream_(gpu) {}
+  FakeAmdPolarisMailbox(FakeAmdPolarisGpu& gpu, hardware::driver::IRegisterSpace& downstream) : gpu_(gpu), downstream_(downstream) {}
 
   bool ack_stuck = false;
   bool silent = false;
@@ -51,10 +54,15 @@ class FakeAmdPolarisMailbox final : public hardware::driver::IRegisterSpace {
     post_locked(event, valid);
   }
 
-  uint64_t read(uint64_t offset, uint8_t bytes) override { return gpu_.read(offset, bytes); }
+  void queue(uint32_t event, bool valid) {
+    std::lock_guard<std::mutex> g(m_);
+    pending_.push_back({event, valid});
+  }
+
+  uint64_t read(uint64_t offset, uint8_t bytes) override { return downstream_.read(offset, bytes); }
   void write(uint64_t offset, uint8_t bytes, uint64_t value) override {
     if (offset / 4 != reg::kMailboxControl || bytes != 4) {
-      gpu_.write(offset, bytes, value);
+      downstream_.write(offset, bytes, value);
       return;
     }
     std::lock_guard<std::mutex> g(m_);
@@ -103,6 +111,7 @@ class FakeAmdPolarisMailbox final : public hardware::driver::IRegisterSpace {
   }
 
   FakeAmdPolarisGpu& gpu_;
+  hardware::driver::IRegisterSpace& downstream_;
   std::mutex m_;
   std::vector<uint32_t> requests_;
   std::vector<Event> pending_;

@@ -24,16 +24,39 @@
 //      standard PCI BAR sizing with memory decode off) mapped write-combined;
 //   3. the chip answering (RCC_CONFIG_MEMSIZE not all-ones);
 //   4. the IP layout (7.1 step 1): the discovery table, or the fixed layout on a Cyan Skillfish without one;
-//   5. the reset check of 15.1 (C2PMSG_81): a chip whose PSP already runs is not started (the reset paths need the PSP and SMU this
-//      sequence does not drive yet: an open gap of the status file);
+//   5. the reset check of 15.1 (C2PMSG_81): a discrete chip whose PSP already runs (a previous driver or kernel left it initialised) is
+//      reset once NBIO and the memory controller are up (the PSP's buffers need the memory layer): mode 1 through the PSP (FirmwarePspSmu.md
+//      8.12; Navi 1x's SMU has no Mode1Reset message), else a PCI Express function-level reset, each framed by bus mastering off and the
+//      configuration saved and restored; then the whole sequence starts again, and a chip still initialised after it fails start();
 //   6. every firmware image the chip and its load path need (section 8), read and parsed before the device is touched further: a missing
 //      file fails start() with "no firmware: <name>" (ordinary before the system volume is mounted; the host retries);
 //   7. NBIO (7.2): hardware_init, then the doorbell aperture (late_init) at the doorbell BAR;
 //   8. the memory controller (9.1 to 9.3): the MC windows, the GART table, the scratch and dummy pages (AmdNavi1xMemory), both hubs and
-//      the HDP (AmdNavi1xGmc::enable); GART changes flush the VMID 0 TLB of both hubs from then on.
+//      the HDP (AmdNavi1xGmc::enable); GART changes flush the VMID 0 TLB of both hubs from then on;
+//   9. the write-back pages (32 KiB of GTT, amd_core::AmdCoreWriteback) and the interrupt handler (7.1 step 4 "IH", section 14,
+//      AmdNavi1xInterrupts): the ring, the source table, bus mastering, the message line or polling;
+//  10. on the PSP path (every chip but Cyan Skillfish without a discovery table), 7.1 step 4 "PSP (loads all firmware)": the PSP of the
+//      layout's MP0 version initialised over the unit's memory layer and every image loaded (AmdNavi1xPspLoad: the sOS stages, the TMR, the
+//      SMC first, LOAD_IP_FW in microcode-ID order, AUTOLOAD_RLC, the ASD, HDCP/DTM with a display). On the direct path there is no PSP
+//      step (7.1 step 4: the graphics core loads its images itself in 7.3);
+//  11. the graphics core (7.1 step 8, 7.3 to 7.8, AmdNavi1xGfx): golden registers, CAM, the 7.5 constants from the chip's GC information,
+//      the clear state and the RLC, the TCP harvest, the KIQ, the legacy graphics ring with the clear state, the kernel compute rings mapped
+//      through the KIQ, every ring tested and the ring's interrupts enabled. A chip whose GC layout is unknown (Cyan Skillfish: no gpu_info
+//      file exists and the discovery record amd_core parses lacks the scan-converter and packer counts) is left before this step, with
+//      the reason in status(). Once the KIQ runs, the TLB flushes of 9.5 go through it (AmdNavi1xGmc::set_kiq);
+//  12. SDMA (7.1 step 9, 10.8, AmdNavi1xSdmaQueues): the golden tables, one kernel ring per instance, the start with its ring tests, and
+//      the GC 10.1 GART flush routed through instance 0's ring (9.5);
+//  13. the late step of 7.1 (step 5): clock gating by the chip's 15.3 flags, in the order of the blocks' bring-up: NBIO (bus-interface
+//      medium-grain gating and light sleep, 15.5), MMHUB and ATHUB, HDP, IH, the graphics core (15.4, in RLC safe mode, with the idle
+//      interrupts) and SDMA. A safe-mode request the RLC never acknowledges or a refused SMN write fails start(). Every stop (suspend(),
+//      stop(), a failure after it) un-gates in the reverse order before the engines halt. The power-gating rows of 15.3 (GFXOFF, ATHUB
+//      power gating, VCN/JPEG) are SMU features or the video unit's and are not run.
 //
-// What follows in 7.1 (IH, PSP firmware load, SMU, GFX, SDMA, VCN) is not run yet: status() then reads "memory controller up; engines not
-// started", and the device offers the identification probe (IGpuProbe) only. Nothing reports a capability it does not have.
+// What follows in 7.1 (SMU, display, VCN) is not run yet: status() then reads "graphics and SDMA running; SMU, display and video
+// not started", and the device offers the identification probe (IGpuProbe) only, since no upper rendering or compute interface is
+// implemented. Nothing reports a capability it does not have. suspend() and stop() stop SDMA and the graphics core first (the flush routes
+// back to the direct path before), then take the PSP's TAs, TMR and ring down before the hubs stop and before any memory the PSP reads is
+// given back.
 //
 // A virtual function is not recognised (the RCC_IOV_FUNC_IDENTIFIER offset for NBIO 2.3 is not in the document): the device is driven as
 // bare metal; the open gap is in the status file.
@@ -44,10 +67,17 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xChip.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xDiscovery.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xFirmware.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xFwDevice.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xGc.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xGfx.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xGmc.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xInterrupts.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xNbio.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xPsp.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xPspFirmware.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xReset.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi1x/AmdNavi1xSdmaQueues.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/FixedString.hpp"
@@ -72,7 +102,19 @@ struct DeviceFacts {
   uint64_t vram_bytes = 0;
   uint64_t visible_vram_bytes = 0;   // the part of VRAM the CPU reaches through BAR 0
   uint64_t reserved_vram_bytes = 0;  // the pre-OS reservation at offset 0 (9.2 step 4)
+  bool reset_on_start = false;       // 15.1: the chip was found initialised and was reset before this start
+  ResetMethod reset_method = ResetMethod::kNone;
+  bool firmware_loaded_by_psp = false;
+  bool graphics_running = false;     // 7.3 to 7.8 finished: the KIQ, the graphics ring and the kernel compute rings passed their tests
+  GfxResult graphics;                // the graphics bring-up's result (its failing step when start() failed there)
+  bool sdma_running = false;         // 10.8 finished: both kernel SDMA rings passed their tests, the GART flush goes through SDMA 0
+  SdmaQueuesResult sdma;             // the SDMA bring-up's result
+  bool clock_gating = false;         // 7.1 step 5 finished: every clock-gating feature of the chip's 15.3 flags enabled
 };
+
+// The status texts of start() after the PSP or IH step (tests compare against them).
+inline constexpr const char* kStatusGraphicsRunning = "graphics and SDMA running; SMU, display and video not started";
+inline constexpr const char* kStatusNoGcLayout = "SDMA running; graphics not started: GC layout unknown";
 
 class AmdNavi1xDevice final : public driver::IDriverInstance, public IGpuProbe, private IAmdNavi1xGartTlb {
  public:
@@ -99,6 +141,11 @@ class AmdNavi1xDevice final : public driver::IDriverInstance, public IGpuProbe, 
   AmdNavi1xMemory* memory() { return memory_ ? memory_.get() : nullptr; }
   AmdNavi1xGmc* gmc() { return gmc_ ? gmc_.get() : nullptr; }
   const AmdNavi1xFirmware* firmware() const { return firmware_ ? firmware_.get() : nullptr; }
+  AmdNavi1xInterrupts* interrupts() { return interrupts_ ? interrupts_.get() : nullptr; }
+  amd_core::AmdCoreWriteback* writeback() { return writeback_ ? writeback_.get() : nullptr; }
+  IAmdNavi1xPspFirmware* psp_firmware() { return psp_firmware_ ? psp_firmware_.get() : nullptr; }
+  AmdNavi1xGfx* gfx() { return gfx_ ? gfx_.get() : nullptr; }
+  AmdNavi1xSdmaQueues* sdma() { return sdma_ ? sdma_.get() : nullptr; }
 
  private:
   bool flush_gart_tlb() override;
@@ -106,6 +153,22 @@ class AmdNavi1xDevice final : public driver::IDriverInstance, public IGpuProbe, 
   [[nodiscard]] bool map_windows();
   [[nodiscard]] bool read_firmware();
   [[nodiscard]] bool bring_up_memory();
+  [[nodiscard]] bool bring_up_interrupts();
+  [[nodiscard]] bool create_psp();
+  [[nodiscard]] bool reset_running_chip();
+  [[nodiscard]] bool load_firmware();
+  // 7.1 step 8. True with *started false when the chip's GC layout is unknown (the graphics core is then not touched).
+  [[nodiscard]] bool bring_up_graphics(bool* started);
+  // 7.1 step 9.
+  [[nodiscard]] bool bring_up_sdma();
+  // SDMA, then the KIQ flush route, then the graphics core (suspend, stop and every failure).
+  void stop_engines();
+  // 7.1 step 5 (late): clock gating by the 15.3 flags. False (with the status set) when the RLC or NBIO refused.
+  [[nodiscard]] bool enable_clock_gating();
+  // The reverse of enable_clock_gating(), when it was run (stop_engines() calls it first).
+  void disable_clock_gating();
+  // One pass of the sequence. False with *reset_done when the chip was found running and has been reset: start() runs it once more.
+  [[nodiscard]] bool start_once(bool reset_allowed, bool* reset_done);
   void teardown();
 
   driver::DriverBindContext context_;
@@ -128,6 +191,16 @@ class AmdNavi1xDevice final : public driver::IDriverInstance, public IGpuProbe, 
   UniquePointer<AmdNavi1xFirmware> firmware_;
   UniquePointer<AmdNavi1xMemory> memory_;
   UniquePointer<AmdNavi1xGmc> gmc_;
+  amd_fw::GpuBuffer writeback_buffer_;
+  UniquePointer<amd_core::AmdCoreWriteback> writeback_;
+  UniquePointer<AmdNavi1xInterrupts> interrupts_;
+  UniquePointer<AmdNavi1xFwDevice> fw_device_;
+  UniquePointer<AmdNavi1xPsp> psp_;
+  UniquePointer<IAmdNavi1xPspFirmware> psp_firmware_;
+  bool psp_active_ = false;
+  bool gating_applied_ = false;   // enable_clock_gating() has written something: disable_clock_gating() undoes it   // a load was started and the PSP not suspended since: its ring and TMR are in use
+  UniquePointer<AmdNavi1xGfx> gfx_;   // holds references to gc_, gmc_, memory_, writeback_ and the doorbells: destroyed before them
+  UniquePointer<AmdNavi1xSdmaQueues> sdma_;   // the same references; destroyed before gfx_
 };
 
 UniquePointer<driver::IDriverInstance> create_amd_navi1x(const driver::DriverBindContext& context);

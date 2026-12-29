@@ -55,6 +55,7 @@ namespace drivertest {
 class FakeIntelIclPci final : public hardware::IPciBus {
  public:
   static constexpr hardware::PciAddress kFunction{0, 2, 0};
+  static constexpr hardware::PciAddress kIsaBridge{0, 31, 0};   // the PCH's LPC/eSPI bridge (only with `isa_bridge`)
   static constexpr uint16_t kMsi = 0x90;
 
   FakeIntelIclPci(uint16_t device_id, uint8_t revision, uint64_t bar0, uint64_t aperture, uint16_t gmch, uint64_t bdsm)
@@ -76,8 +77,12 @@ class FakeIntelIclPci final : public hardware::IPciBus {
   const char* name() const override { return "fake-intel-icl-pci"; }
   bool initialize() override { return true; }
   void shutdown() override {}
-  uint32_t device_count() const override { return 1; }
+  uint32_t device_count() const override { return isa_bridge != 0 ? 2 : 1; }
   bool pci_device(uint32_t index, hardware::PciDeviceInfo* out) const override {
+    if (index == 1 && isa_bridge != 0) {
+      *out = hardware::PciDeviceInfo{kIsaBridge, 0x8086, isa_bridge, 0x06, 0x01, 0x00};
+      return true;
+    }
     if (index != 0) return false;
     *out = info();
     return true;
@@ -87,6 +92,12 @@ class FakeIntelIclPci final : public hardware::IPciBus {
     return hardware::PciDeviceInfo{kFunction, static_cast<uint16_t>(ids), static_cast<uint16_t>(ids >> 16), 0x03, 0x00, 0x00};
   }
   uint32_t read32(hardware::PciAddress address, uint16_t offset) const override {
+    if (isa_bridge != 0 && address.bus == kIsaBridge.bus && address.device == kIsaBridge.device && address.function == kIsaBridge.function) {
+      if (offset == 0x00) return 0x8086u | (uint32_t{isa_bridge} << 16);
+      if (offset == 0x08) return 0x06010000u;
+      if (offset == 0x2C) return isa_subsystem;
+      return 0;
+    }
     if (!same(address) || offset > 252 || (offset & 3)) return 0xFFFFFFFFu;
     std::lock_guard<std::mutex> g(m_);
     ++reads;
@@ -134,6 +145,8 @@ class FakeIntelIclPci final : public hardware::IPciBus {
   uint32_t command_mask = 0x0000FFFFu;   // command bits that stick (0: decoding never switches on)
   bool no_msi = false;
   bool dead = false;
+  uint16_t isa_bridge = 0;          // the PCH's ISA bridge device ID at 00:1f.0 (0: none on the bus)
+  uint32_t isa_subsystem = 0;
   mutable uint64_t reads = 0;
   mutable std::vector<std::pair<uint16_t, uint32_t>> writes;
 

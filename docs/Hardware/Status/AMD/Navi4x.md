@@ -2,8 +2,8 @@
 
 The unit `src/Hardware/GraphicsProcessingUnit/AMD/Navi4x` (manifest `Driver.unit`, name `AmdNavi4x`, namespace
 `hardware::amd_navi4x`, built for every architecture) is written from [docs/Hardware/AMD/Navi4x.md](../../AMD/Navi4x.md) and its
-companions. It needs the wave 1 units AmdgpuCore (discovery table, IP versions, firmware-name type) and FirmwarePspSmu (common and
-graphics v2 firmware headers). Navi3x (same wave) is used only through its document.
+companions. It needs the wave 1 units AmdgpuCore (discovery table, IP versions, firmware-name type), FirmwarePspSmu (common and
+graphics v2 firmware headers) and AtomBios (VBIOS fetch, image, interpreter, ASIC_Init). Navi3x (same wave) is used only through its document.
 
 Pass 1 built the bottom of the stack: the generated register table (every register of the KernelRegisters companion plus the PCIE_LC
 registers of 15.3) and the IMU register RAM table, identification, firmware names and feature gates, the firmware parsers, register
@@ -23,7 +23,31 @@ forms inside RLC safe mode, the MES RESET message for kernel rings, the descript
 ring mapped again and tested; and the compute-unit bitmap of DEV_INFO from the 7.6 topology (H7, part). A review pass added the SDMA 7.0 packet forms that amd_core's SDMA 6 writer cannot emit (10.6/13.3: the 8-dword copy with the compression dword, the fill with "compress", PTEPDE GEN, GCR) and `submit_words` to put them on a kernel ring. Pass 7 added the PSP load path (F1, `AmdNavi4xPsp`): the amd_fw device of the unit
 (segments, SMN, HDP flush, GTT buffers at any power-of-two alignment through the GART), the GC 12 images in the firmware buffer with their
 microcode IDs, the 14.0.5 TOC file, the file set of 8.1, and the whole FirmwarePspSmu v14 load (bootloader, ring, reservation queries,
-LOAD_TOC, every LOAD_IP_FW, AUTOLOAD_RLC), suspend, resume and stop. The instance identifies the device and stops there: **no firmware is loaded and no engine is started by `start()` yet** (checklists F, G, H).
+LOAD_TOC, every LOAD_IP_FW, AUTOLOAD_RLC), suspend, resume and stop. Pass 8 (wave 2c) joined the pieces into the bring-up (F15, `AmdNavi4xEngines`): one call per load path (PSP,
+RLC backdoor autoload, direct load) that brings up the common blocks, GART, IH, PSP, the graphics core (7.3 steps 1-11), MES, the kernel
+graphics ring and up to four compute rings (mapped through MES and tested), both SDMA engines and clock gating, in the 7.2 order, with
+its exact reverse and every failure undone; end-of-pipe interrupts complete the fences of the ring they name; 15.5 suspend and resume of
+every block (H4b) with the GART table kept across the loss of video memory and the 7.1 S3 check. `start()` now runs it with the files
+of the firmware source (contract 12: a missing file fails start() and names it) and, on x86-64, attaches an MSI to the IH; the video BIOS
+and the reset (B4), display and video (H6) and the 3D interface (H7b) are still open. Implementation pass 2 of wave 2 added
+LSDMA 7.0 (13.2: the PIO copy and fill cut into 26-bit pieces, memory power with the other 15.1 gating; `AmdNavi4xLsdma`) and the 15.8
+memory error reporting (`AmdNavi4xRas`: the RAS decision, the UMC 8.14 counters through SMN with their init and query, the DF ECC
+interrupt running the query, the ATHUB fatal-error event checked after every IH pass); SMN moved into `AmdNavi4xMmio` so that the PSP
+device and the UMC share one lock on the index/data pair. Implementation pass 3 added the SMU (F2, `AmdNavi4xSmu`): FirmwarePspSmu's
+swsmu start (7.3 steps 2-12) on MP1 14.0.2/14.0.3 with the 15.7 tables in video memory, the combined power-play table read and parsed
+(`AmdNavi4xSmuTables.hpp`, generated from Navi4x.SmuInterface.md), the DPM tables of seven clocks, THM 14.0.2 thermal range, cached
+metrics (the device's `temperature_millicelsius()`), the 15.10 suspend, resume, unload and the mode-1 reset message; it is step 5 of the
+bring-up, and power management on the direct and backdoor paths now runs when the PSP already started the PMFW. Implementation pass 4
+added the video BIOS and the mode-1 reset of 7.1 / 15.4 (B4, `AmdNavi4xVbios`, on the wave 1 AtomBios unit): the VBIOS is read before
+every bring-up, and a card whose security OS is alive is reset through the SMU debug mailbox and posted by ASIC_Init before the bring-up.
+Implementation pass 5 added the INFO answers of section 17 (H7b, `AmdNavi4xInfo`, the device's `amd_core::IAmdInfoDevice` from
+`AmdNavi4xDevice::info()`): blocks and rings, every firmware version, memory with the kernel's pinned buffers, DEV_INFO with the counter
+clock, DPM range and memory type of the video BIOS, the SENSOR readings of the 15.7 metrics table (`AmdNavi4xSmu::metric`,
+`pstate_clocks`, offsets generated from Navi4x.SmuInterface.md), READ_MMR_REG, VBIOS, RAS, the 13.1 codec table and the VRAM-lost
+counter; every start, stop, suspend, resume and query now takes one life-cycle lock. Implementation pass 6 added the 15.9 detection of an
+SR-IOV virtual function (H5c, part): `RCC_IOV_FUNC_IDENTIFIER` read through `amd_core::detect_virtualization` into the device facts and
+DEV_INFO's `sriov_vf` / `passthrough`; a VF is identified only (no VBIOS read, no 7.1 reset, no engines, no S3 check), since the VF
+bring-up itself is still open.
 **Nothing has run on hardware or in QEMU** (QEMU has no Navi 4x model). The tests compare the code with a register model
 written from the same document, so they show agreement with the document, not with silicon.
 
@@ -44,7 +68,8 @@ written from the same document, so they show agreement with the document, not wi
 | 9.3 hub enable/disable (GFXHUB 12.0, MMHUB 4.1.0), 9.4 engine 17 flush, 9.5 fault status and client names, 15.1 MMHUB/ATHUB gating, IH VMID-PASID table | `AmdNavi4xVmHub.hpp/.cpp` | AmdNavi4xMemoryTest (threads) | complete against the model |
 | 9.1 VRAM location and plan, 9.2 GART and page-table format, VRAM allocator, per-process address spaces | `AmdNavi4xMemory.hpp/.cpp` | AmdNavi4xMemoryTest (allocation failure at every index) | complete against the model |
 | 14.1-14.3 IH rings 0 and 1, NBIF steps, dispatch to an `IAmdNavi4xIrqSink`, interrupt line or polling, suspend/resume; 15.1 IH clock gating | `AmdNavi4xInterrupts.hpp/.cpp` | AmdNavi4xInterruptsTest | complete against the model |
-| 2, 7.1 inputs, 17 device facts: BAR sizing and mapping, discovery, identification, S3 resume check | `AmdNavi4xDevice.hpp/.cpp` | AmdNavi4xDeviceTest (every start error, allocation failure at every index) | identification complete; bring-up not called |
+| 2, 7.1 inputs, 17 device facts: BAR sizing and mapping, discovery, identification, S3 resume check; the bring-up from `start()`, MSI on x86-64, suspend/resume of the engines | `AmdNavi4xDevice.hpp/.cpp` | AmdNavi4xDeviceTest (every start error, allocation failure at every index, the whole bring-up against the card model, a missing file named, suspend/resume, a security OS alive across the sleep) | complete against the model |
+| 7.2 order, 7.3 steps 1-11 per load path, 7.4 in place, 7.5, 15.1 gating, 15.5 suspend/resume, 14.3 end-of-pipe routing to the rings' fences | `AmdNavi4xEngines.hpp/.cpp` | AmdNavi4xEnginesTest (the three load paths, unified and separate MES, every missing file named, a bad file, refused configurations, a failure in every block undone, allocation failure at every point, suspend/resume with the GART table lost, reset needed on resume, interrupts serviced while two threads submit) | complete against the model |
 | 18.1 registration: three device ids, the AMD display class with a discovery check | `AmdNavi4xRegistration.cpp` | AmdNavi4xDeviceTest (through `DriverHost`) | complete |
 | 7.3.3 clear-state buffer (6 extents, 62 registers) | `AmdNavi4xClearStateTables.hpp` (generated from Structures.md section 5), `AmdNavi4xClearState.hpp/.cpp` | AmdNavi4xClearStateTest | complete against the model |
 | 10.3 queue descriptors (v12 gfx, compute, SDMA) | `AmdNavi4xMqdTables.hpp` (generated from Structures.md section 1), `AmdNavi4xMqd.hpp/.cpp` | AmdNavi4xMqdTest (every refusal) | complete |
@@ -54,9 +79,15 @@ written from the same document, so they show agreement with the document, not wi
 | 15.4 queue and pipe resets (compute, graphics, SDMA queue; graphics and compute pipe), recovery of kernel rings (register form or MES RESET, restore from the saved descriptor, remap, ring test) | `AmdNavi4xReset.hpp/.cpp`, `AmdNavi4xResetStatus.hpp`, SDMA in `AmdNavi4xSdma.hpp/.cpp`, `AmdNavi4xCpRing::restore_after_reset`, `AmdNavi4xMes::reset_kernel_ring` | AmdNavi4xResetTest (every poll timing out, the mutex busy and stuck, every refusal, safe mode refused, MES too old and failing), AmdNavi4xSdmaTest | complete against the model |
 | 10.6 / 13.3 SDMA 7.0 packet forms: 8-dword linear copy with CPV and the compression-control dword (DCC moves), constant fill with "compress", PTEPDE GEN, GCR request (the full flush), runs cut at 2^30 bytes; `AmdNavi4xSdmaRing::submit_words` puts them on a ring | `AmdNavi4xSdmaPackets.hpp/.cpp`, `AmdNavi4xSdma.cpp` | AmdNavi4xSdmaTest (every field, every refusal, a fake engine executing them, padding, wrap-around, full ring) | complete against the model |
 | 7.2 step 4, 8.1, 8.2: PSP load on MP0 14.0.2/3/5 through FirmwarePspSmu's v14 `AmdFwPsp` / `AmdFwPspLoader`; amd_fw device of the unit; GC 12 microcode IDs in the firmware buffer (8.6.1); 14.0.5 TOC file; the PSP file set (kicker, unified MES, optional TA) | `AmdNavi4xPsp.hpp/.cpp` | AmdNavi4xPspTest (a PSP model reading the unit's GART: stages, ring, commands and the image bytes each LOAD_IP_FW points at; every missing image; refused ring; silent bootloader; command warnings; allocation failure at every point; 14.0.5 TOC truncation and bit flips) | complete against the model (called from the bring-up in F15) |
+| 13.2 LSDMA 7.0 PIO copy and constant fill (pieces of at most 0x3FFFFFC bytes, PIO_CONTROL 0, idle and FIFO-empty polls, every error bit), 15.1 LSDMA memory power | `AmdNavi4xLsdma.hpp/.cpp` (memory power called by `AmdNavi4xEngines` with the other gating) | AmdNavi4xRasTest (the register sequence, piece splitting, every refusal with nothing written, busy, a piece timing out, each error bit, four threads sharing the engine), AmdNavi4xEnginesTest | complete against the model |
+| 15.8 RAS on MP0 14.0.3 bare metal, UMC 8.14 counter init and query through SMN (2 channels per instance, the discovery table's instance count, the strides of 15.8), DF ECC interrupt, ATHUB fatal-error event (enable, check after every IH pass, clear, one reset request) | `AmdNavi4xRas.hpp/.cpp`, `AmdNavi4xEngines` (`ras_up`, `ring_pass_done`), `AmdNavi4xMmio::smn_read32/smn_write32` | AmdNavi4xRasTest (layout refusals, read-then-write-back order, totals, UMC queries and other SMN users on four threads), AmdNavi4xEnginesTest (counters set up in the bring-up, the ECC interrupt queries, the fatal event requests the reset, RAS off by configuration) | complete against the model (the mode-1 reset it requests is B4) |
+| 15.7, 15.10, FirmwarePspSmu 7.3 on MP1 14.0.2/14.0.3: PMFW check (MP1 FIRMWARE_FLAGS through SMN), driver/tool/metrics tables in video memory (CPU copies synced at the HDP flush and invalidate), the combined power-play table (TABLE_COMBO_PPTABLE) read and checked (size, structure size, caps, shutdown temperature, overdrive and fan-control masks), PPTable_t sent back, swsmu start with the SCPM and display choices, DPM tables of GFX/SOC/U/F/V/D/DCEF clocks (1-16 levels, fine-grained flag), THM 14.0.2 range (0 to the table's software shutdown), metrics through `AmdFwMetricsReader` cached 1 ms, PrepareMp1ForUnload at stop, no message at suspend (15.10), start again at resume, mode-1 reset through the debug mailbox (1 s wait); 7.2 step 5 in the bring-up | `AmdNavi4xSmu.hpp/.cpp` (`AmdNavi4xSmuDevice`, `parse_powerplay`, `AmdNavi4xSmu`), `AmdNavi4xSmuTables.hpp` (generated), `AmdNavi4xEngines` (`smu_up`, `smu()`), `AmdNavi4xDevice::temperature_millicelsius` | AmdNavi4xSmuTest (message order, tables, upload, DPM tables, thermal registers, metrics cache, every failing message, unsupported MP1, no PMFW, truncated and bit-flipped power-play tables, allocation failures, suspend/resume/mode-1, four threads reading sensors), AmdNavi4xEnginesTest (PSP path, backdoor with DPM, no PMFW, refused features, suspend/resume), AmdNavi4xDeviceTest (temperature) | complete against the model (see open gaps) |
+| 17 INFO answers: HW_IP_INFO/COUNT blocks and rings, FW_VERSION of every image (8.1 headers, MES version words, PMFW, PSP sOS/TOC/TA), counters and VRAM_LOST, VRAM_GTT/MEMORY with pinned kernel buffers, GDS zeros, READ_MMR_REG, DEV_INFO (topology, counter clock, DPM range or boot clocks, umc_info memory type and width, TRUNCATE_COORD_MODE), UQ_FW_AREAS, VBIOS, SENSOR (15.7 metrics: clocks with the deep-sleep rule, edge temperature, load, socket power, VDDGFX, stable/peak clocks), RAS_ENABLED_FEATURES, VIDEO_CAPS (13.1) | `AmdNavi4xInfo.hpp/.cpp`, `AmdNavi4xSmu::metric/pstate_clocks`, `AmdNavi4xSmuTables.hpp` (metrics and DriverReportedClocks offsets, generated), `AmdNavi4xVram::usage`, `AmdNavi4xGart::pages_in_use`, `PspVersions` | AmdNavi4xInfoTest (tables, the VBIOS facts with gfx_info and umc_info, an identification-only device, the whole bring-up through `amd_info_ioctl`: FW_VERSION, every sensor and the deep-sleep switch, DEV_INFO bytes, the MMR list, suspend refusing hardware queries, the VRAM-lost counter, four threads querying across suspend/resume, answers after stop) | complete against the model (see open gaps) |
 | 17 compute-unit bitmap, active count and backend mask from the 7.6 topology | `fill_cu_info`, `AmdNavi4xDevice::device_state(out, topology)` | AmdNavi4xDeviceTest | complete |
 | test model | `tests/FakeAmdNavi4xCp.hpp`: the GART read through the unit's own table; a command processor executing NOP, SET_UCONFIG_REG, WRITE_DATA, RELEASE_MEM, INDIRECT_BUFFER, MAP/UNMAP_QUEUES and checking the 256-dword granule; a MES pipe answering 64-dword frames, RESET included (or failing a chosen opcode with the 10.4 error word) | - | - |
 | test model | `tests/FakeAmdNavi4xPsp.hpp`: the MP0 14 PSP on the register model: bootloader (C2PMSG_35/36, sOS sign of life in 81 and 58), KM ring create/destroy (64, 69-71), command frames run on the C2PMSG_67 write (command buffer and fence through the unit's GART, LOAD_TOC sizes the TMR); `tests/FakeAmdNavi4xFirmware.hpp`: made-up RS64, MES, IMU, SDMA, RLC v2.x, SMC, `_sos` v2.0 and 14.0.5 TOC files and a firmware source by name | - | - |
+| test model | `tests/FakeAmdNavi4xEngines.hpp`: the whole card for the bring-up (the register answers of every poll, the PSP model, both MES pipes or the KIQ as a PM4 ring, a command processor behind every kernel ring doorbell, an SDMA engine executing NOP/WRITE/INDIRECT/FENCE/TRAP, all through the unit's GART found lazily) and the 8.1 files of a Navi 48 | - | - |
+| test model | `tests/FakeAmdNavi4xSmu.hpp`: the MP1 14.0.2 PMFW on the register model: the 14.0.2 message numbers on the resolved mailbox and debug mailbox, FIRMWARE_FLAGS through the SMN pair, table addresses, Smu2Dram of the combined table and metrics into video memory, Dram2Smu of PPTable_t, feature masks, DPM levels, failing and silent messages; a power-play image builder; `FakeNavi4xMachine::attach_smu` | - | model |
 | test model | `tests/FakeAmdNavi4xBoard.hpp`: a PCI function (BAR sizing semantics, command register, Resizable BAR capability) with the three BAR windows and a discovery table in VRAM, for the device tests | - | - |
 | test model | `tests/FakeAmdNavi4xGpu.hpp`: the 512 KiB register BAR (a `RegisterModel`) with made-up segment bases, three blocks beyond the window, and the RSMU index/data pair modelled with a logged far store; `tests/FakeAmdNavi4xVram.hpp`: the CPU-visible frame-buffer BAR as bounds-checked memory | - | - |
 
@@ -91,15 +122,25 @@ open, `[gap]` recorded below as an open gap.
       discovery check, priority over the generic probe). Named ids at priority 1; the class pattern at priority -1 and refused unless
       AmdgpuCore does not know the id and the discovery table says GC 12.0.x.
 - [x] B3 7.1 decision inputs: `MPASP_SMN_C2PMSG_81` alive check and the S3 double read 100 ms apart.
-- [ ] B4 Video BIOS read (AtomBios) and the MODE1 reset through the SMU when B3 says so (FirmwarePspSmu).
+- [x] B4 Video BIOS read (AtomBios) and the MODE1 reset through the SMU when B3 says so (FirmwarePspSmu). `AmdNavi4xVbios` (wave 1
+      AtomBios unit, now a `needs:`): the amdgpu discrete source order of AtomBios.md 7.1.1 over the VRAM copy (first 256 KiB of BAR 0
+      when RCC_CONFIG_MEMSIZE is valid), the PCI expansion ROM (probe, decoder on while read, register restored) and the SMUIO 14.0.2 ROM
+      port of 7.1.2 (NBIO segment 5 `REGS_ROM_OFFSET_CTRL` through the RSMU pair: `AmdNavi4xWordSpace`); every candidate through 7.2 and
+      the image parser; atomfirmware required; BIOS_SCRATCH base from firmware_info (7.5). `AmdNavi4xMode1` is amd_core::mode1_reset's
+      platform: BIOS_SCRATCH_3 engine-hung flag, PCI configuration saved and restored (`AmdCorePciFunction`), bus mastering off, SMU
+      debug message 2 and 1000 ms (FirmwarePspSmu 15.9), PSP bootloader wait (6.2 step 3), memory size polled. Then ASIC_Init v2.1
+      (memflag 0). `AmdNavi4xDevice::start()` reads the VBIOS whenever a firmware source exists (no image: `kNoVbios`), resets when 7.1
+      says so (`kReset` naming the step; a security OS still alive after the reset is refused), and `resume()` does the reset and a fresh
+      bring-up when the engines' S3 check returns `kResetNeeded`. Tests: AmdNavi4xVbiosTest (sources, truncation and bit flips, post,
+      every mode-1 failure), AmdNavi4xDeviceTest (reset at start and its failures, reset failure on resume).
 
 ### C. Common setup (4, 7.2 step 1, 15.3, 18.3)
 
 - [x] C1 `RCC_DEV0_EPF2_STRAP2.STRAP_NO_SOFT_RESET_DEV0_F2` cleared (beyond the window in the model: RSMU path tested).
 - [x] C2 HDP remap hole (0x80000 - 0x1000 with 4 KiB pages on a PF, none otherwise), remap registers, CPU-side HDP flush.
 - [x] C3 Doorbell aperture enable (`set_doorbell_aperture`): the AmdgpuCore NBIF 6.3.1 layout has no such register, so the unit uses
-      `RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN` 2:0x00C0 bit 0 from the NBIO 6.3.2 table of Navi4x.Gc121Registers.md (see open gaps). Not yet
-      called from `start()` (part of F15).
+      `RCC_DEV0_EPF0_RCC_DOORBELL_APER_EN` 2:0x00C0 bit 0 from the NBIO 6.3.2 table of Navi4x.Gc121Registers.md (see open gaps). Called
+      from the bring-up (F15).
 - [x] C4 Self-ring aperture (base low/high, EN 1, MODE 1, SIZE 0; disable writes 0).
 - [x] C5 15.3 PCIe ASPM, all 12 steps with skip-if-unchanged; configuration-space steps 5 and 9 left to the caller (`ltr_supported`).
 - [x] C6 Section 4 S2A doorbell routing: entries 0 and 3 whole-register, 1, 2, 4, 5 read-modify-written with range checks, disable.
@@ -137,7 +178,8 @@ open, `[gap]` recorded below as an open gap.
       and data, IMU_I/D, RLC_G and the v2.1 restore lists / v2.2 IRAM/DRAM present, SMC, extra images of other blocks); the 14.0.5 TOC
       file instead of `_sos`; `PspFileSet` (8.1 names, kicker, unified MES, optional TA); start (parse, plan, fill, flush, init, load),
       suspend, resume (TMR kept), stop. Wired into `start()` by F15.
-- [ ] F2 SMU start (FirmwarePspSmu), 15.7 table set-up.
+- [x] F2 SMU start (FirmwarePspSmu), 15.7 table set-up: `AmdNavi4xSmu` (see the parts table), 7.2 step 5 of every load path that wants
+      power management, `temperature_millicelsius()` from the metrics table.
 - [x] F3 7.3 step 2 autoload wait (CP_STAT 0, BOOTLOAD_COMPLETE 1, both polls time out).
 - [x] F4 7.3 step 3 golden registers (revision 0 rules, skipped under emulation and on a VF).
 - [x] F5 7.6 GB_ADDR_CONFIG decode, shader-array, render-backend and WGP harvesting into the CU bitmap.
@@ -158,7 +200,18 @@ open, `[gap]` recorded below as an open gap.
       RLC_TOC required), the buffer size rule, every piece in the 8.4 copy order truncated or zero-padded to its entry (the `amd_fw`
       copy refuses longer images, so the unit writes the entries itself), the TOC format dword (165 << 24 | 1), step 4 boot-loader
       location, step 5 with DPM (IMU load, set-up, start, GPA off) and without (GPM threads, RLC_ENABLE_F32).
-- [ ] F15 The GFX bring-up sequence as one call (7.3 steps 1-11 per load path) and its reverse (stop), with every failure undone.
+- [x] F15 The bring-up as one call per load path (`AmdNavi4xEngines::start`) and its reverse (`stop`), with every failure undone (the
+      step and the image or ring named in an `EngineReport`), wired into `AmdNavi4xDevice::start()`: 7.2 step 1 (ASPM, the strap, the
+      HDP remap, the doorbell aperture), GART and both hubs, the IH with bus mastering, the PSP load (PSP path), 7.3 step 1 (backdoor:
+      IMU register RAM, autoload buffer, boot loader, RLC start without DPM; direct: IMU load/set-up/start, GPA off), step 2 autoload wait
+      (not on the direct path), golden registers, topology, RS64 start addresses (not direct), GFXHUB powered and flushed, SH_MEM for
+      VMIDs 8-15, S2A routing, the RLC (direct: stop, prepare, GPM load, clear state, start; otherwise clear state and SRM), the CP (GUI
+      idle off, the direct loads, doorbell ranges, PFP/ME and MEC un-halt, constants), MES (direct load, the unified image when present,
+      else MES and MES1), the kernel graphics ring and up to four compute rings (ring i on MEC pipe i % 2, queue i / 2) built, mapped
+      through MES and given their ring and IB tests, the fault and end-of-pipe interrupts, both SDMA engines (direct load, un-halt, ring
+      and IB tests), 15.1 clock gating (graphics in safe mode, MMHUB, ATHUB, IH, HDP memory power), the self-ring aperture last. The IH
+      dispatch completes the fences of the ring an end-of-pipe interrupt names. Direct and backdoor loads with DPM start the SMU when
+      the PSP already started the PMFW (`kSmu` / `SmuStep::kNotRunning` otherwise: only the PSP loads the SMU firmware on MP1 14).
 - [x] F16 7.3.4 kernel queues without MES: `kiq_program_hqd` (step 1 RLC_CP_SCHEDULERS, steps 2.1-2.8 under the queue's selection with
       the dequeue poll of an active queue, the MEC doorbell range and CP_PQ_STATUS.DOORBELL_ENABLE; see open gaps), `gfx_ring0_program`
       (steps 1-9: CP_RB0_CNTL twice 1 ms apart, pointers, base, active, doorbell control and range, constants, PFP/ME un-halt). Step 3
@@ -185,7 +238,7 @@ open, `[gap]` recorded below as an open gap.
       interrupt; the KIQ's WRITE_DATA fence with 0x20000000 to CPC_INT_STATUS; a refused packet still publishes its fence so no wait
       stalls), waits on amd_core's fence sequence, 10.7 ring test (SET_UCONFIG_REG, the KIQ's WRITE_DATA) and IB test (256-dword IB,
       WRITE_DATA to memory, fence). Routing the end-of-pipe interrupt (E3's ring-id decode) to a ring's `fences()->process()` is part of
-      the bring-up wiring (F15); without it the waits poll.
+      the bring-up wiring (F15, done).
 
 ### H. SDMA, power, recovery, suspend (7.5, 13, 15, 18.11-18.16)
 
@@ -193,14 +246,15 @@ open, `[gap]` recorded below as an open gap.
       from engine 0), UTCL1 policy, watchdog, trap enable, stop, idle test, soft reset; `AmdNavi4xSdmaRing`: the kernel ring and a
       write-back page in one DMA buffer mapped through the GART, packets through `amd_core::AmdCoreSdmaWriter` (SDMA 6 layout, which
       SDMA 7.0 uses), 16-dword padding, the shadow then the 64-bit doorbell with the pointer in bytes, ring and IB tests (10.7),
-      preemption (10.6). Started by the bring-up in F15 (not yet wired into `start()`).
+      preemption (10.6). Started by the bring-up in F15.
 - [x] H1b 10.6/13.3 SDMA 7.0 packet forms (`AmdNavi4xSdmaPackets`): linear copy (8 dwords, CPV, compression control, DCC move value),
       constant fill (compress, dword size), PTEPDE GEN, GCR request with the kernel's full flush, runs cut at 2^30 bytes;
       `AmdNavi4xSdmaRing::submit_words`. amd_core's `copy`/`fill` (SDMA 6 form) must not be used on this ring.
 - [x] H2 15.1 graphics clock gating enable and disable inside RLC safe mode (overrides, CGCG/CGLS and 3D controls, WPTR poll, idle
       interrupts, SDMA CGCG interrupts); nothing written when safe mode is refused.
-- [ ] H2b 15.1 the other blocks: ATHUB and MMHUB MGCG/LS (done, `set_athub_clock_gating` / `set_mmhub_clock_gating`), IH clock gating
-      (done, `set_ih_clock_gating`); LSDMA memory power still open (with H5).
+- [x] H2b 15.1 the other blocks: ATHUB and MMHUB MGCG/LS (`set_athub_clock_gating` / `set_mmhub_clock_gating`), IH clock gating
+      (`set_ih_clock_gating`), LSDMA memory power (`AmdNavi4xLsdma::set_memory_power`, LSDMA 7.0 only, skipped when unchanged), all
+      switched with the graphics gating in the bring-up and off again on stop/suspend. The NBIF hooks do nothing on NBIF 6.3.1 (15.1).
 - [x] H3 6.5 HDP memory power sequence (override, clear, shut-down mode, control enables).
 - [x] H4a 15.4 queue and pipe resets: `reset_compute_queue` (DEQUEUE_REQUEST 2, SPI_COMPUTE_QUEUE_RESET, CP_HQD_ACTIVE poll under the
       selection), `reset_gfx_queue` (CP_GFX_INDEX_MUTEX REQUEST 1 / CLIENTID 4 until it reads back, VMID from CP_GFX_HQD_VMID for a user
@@ -211,20 +265,35 @@ open, `[gap]` recorded below as an open gap.
       MES RESET (reset_queue_only / reset_legacy_gfx) when the firmware passes the 0x8D gate, else the register form; then the fences
       forced complete, the ring cleared, the descriptor restored from its saved copy, the ring mapped again and its ring test; pipes unmap
       the other rings of the pipe first and restore and map all of them; an SDMA ring is reprogrammed from its saved pointers.
-- [ ] H4b 15.5 suspend/resume of every block and the 7.1 S3 check on resume as part of it (needs the bring-up of F15 to suspend).
-- [ ] H5 13.2 LSDMA clears, 15.8 UMC error reporting (MP0 14.0.3 only), 15.9 SR-IOV differences.
+- [x] H4b 15.5 suspend (`AmdNavi4xEngines::suspend`: SDMA, kernel rings removed from MES, MES, CP and RLC as on stop, PSP suspend, IH
+      off, the GART table copied to system memory, hubs off, the common blocks down) and resume (the 7.1 S3 check first: a security OS
+      that kept running ends in `kResetNeeded` and everything is given back; memory size checked, common blocks, the GART table written
+      back, hubs, IH, PSP resume, the graphics core again with the clear-state and loader buffers placed anew, the kernel rings restored
+      from their saved descriptors, mapped again and tested, SDMA, gating, self-ring). `AmdNavi4xDevice::suspend/resume` call it.
+- [x] H5a 13.2 LSDMA copy and fill (`AmdNavi4xLsdma`, reachable as `AmdNavi4xEngines::lsdma()`).
+- [x] H5b 15.8 UMC 8.14 error reporting and the ATHUB fatal-error event (`AmdNavi4xRas`): set up by the bring-up when MP0 is 14.0.3
+      (`EngineConfig::ras`), the ATHUB event only with `EngineConfig::ras_df` (see open gaps); counts in `EngineEvents`.
+- [x] H5c-1 15.9 detection: `virtualization_caps` (`RCC_IOV_FUNC_IDENTIFIER`, NBIO 2:0xC5) into `DeviceFacts::virtualization`; a VF is
+      identified only (status `identified (SR-IOV virtual function: engines not started)`), never reset at start (the host owns the PSP
+      and SMU), skips the S3 check on resume; DEV_INFO `sriov_vf` / `passthrough` from the word. Test: AmdNavi4xDeviceTest
+      (`test_virtual_function`: VF with firmware and a live security OS, IOV-enabled PF, all-ones register).
+- [ ] H5c-2 15.9 VF bring-up: mailbox exclusive access and init data (amd_core `AmdCoreVfMailbox`), the RLCG register path for the
+      host's feature word, the VF PSP ring (C2PMSG_101..103), and the per-block differences of SoC, memory, IH, SDMA, MES, GFX, SMU. Many
+      blocks already take a `virtual_function` input (golden registers, HDP remap, MMHUB semaphore, RAS, KIQ HQD step 2.1, firmware set,
+      queue-reset gate); nothing drives them with true yet.
 - [ ] H6 Display (DisplayCore, DCN 4.0.1), VCN 5.0.0 / JPEG 5.0.0 (VideoCodecs): hand-off to those units.
 - [x] H7a 17 device info: `device_state()` fills `amd_core::AmdInfoDeviceState` from identification (family 0x98, revisions, topology,
       VA bits); `fill_cu_info` / `device_state(out, topology)` add the compute-unit bitmap ([4][4], SE i and array j at
       [i % 4][j + (i / 4) * 2], two bits per WGP), the active count and the enabled render-backend mask from the 7.6 harvesting (F5).
-- [ ] H7b The `amd_core::IAmdInfoDevice` adapter (rings, firmware versions, memory, sensors): waits for the GFX bring-up (F15) and the
-      SMU (F2), whose state it reports.
+- [x] H7b The `amd_core::IAmdInfoDevice` adapter (`AmdNavi4xInfo`, `AmdNavi4xDevice::info()`): every IAmdInfoDevice method answered
+      from the running device under the device's life-cycle lock (see the parts table); tested through `amd_core::amd_info_ioctl`.
+- [ ] H7c The upper 3D/compute interface (`graphics_device()`, contract section 4.3, an `IGraphicsDevice` backend for GFX12).
 - [gap] H8 Section 11 (user-space 3D state) and 16 workarounds are the user-space driver's, not this kernel unit's.
 
 ## Never run on hardware
 
-Everything. No Navi 4x board is attached to this machine and QEMU has no Navi 4x model, so only the register, GART, CP, MES and SDMA
-models of the host tests have seen the code. The real segment bases, the MP0/MP1 version of Navi 44 and the DF version are taken from the
+Everything. No Navi 4x board is attached to this machine and QEMU has no Navi 4x model, so only the register, GART, CP, MES, SDMA
+and SMU models of the host tests have seen the code; the PMFW's answers (DPM levels, the power-play bytes) are invented. The real segment bases, the MP0/MP1 version of Navi 44 and the DF version are taken from the
 discovery table at run time and were never seen (section 19); the model's bases are invented. The unit is built for every architecture
 (`arch: all`); a kernel reaches it through the PCI match of `register_amd_navi4x` once integration request R1 lists the unit.
 
@@ -232,19 +301,34 @@ discovery table at run time and were never seen (section 19); the model's bases 
 
 | Gap | Cause |
 |---|---|
-| B4: video BIOS read and the MODE1 / BACO reset through the SMU (7.1, 15.4 first bullet, 18 step 2). `facts().reset_needed` is recorded, no reset is done | not implemented yet; needs the AtomBios and FirmwarePspSmu SMU message paths wired into the unit |
+| B4 VBIOS sources: ATRM, VFCT and the platform ROM are not tried (the read returns nothing for them), so a board whose only copy is in ACPI (laptops) has no VBIOS and fails `kNoVbios` | DriverServices gives a driver unit no ACPI namespace or tables (integration request R5) |
+| B4 reset method: only mode 1 is done (the 15.4 default for MP1 14.0.2 / 14.0.3); BACO and mode 2 are not used at init | 15.4 names mode 1 as the default for both MP1 versions; BACO is a runtime-PM method |
+| B4 VRAM-copy source: taken as "posted" whenever RCC_CONFIG_MEMSIZE is valid (AtomBios.md 7.4 rule 7), before the image (and its BIOS_SCRATCH_7) is known | the scratch test needs the image's scratch base; every candidate is still checked by 7.2 and the parser |
 | PSP buffers (F1): every PSP buffer (private, ring, fence, command, firmware buffer, TA shared buffers, a TMR if LOAD_TOC on a part without a boot-time TMR asked for one) is in GTT; a request for VRAM only is refused | the unit has no CPU view of video memory (the frame-buffer BAR is a register space); MP0 14 has a boot-time TMR, so SETUP_TMR is skipped and the driver allocates no TMR. Needs a hardware check |
-| PSP memory training (F1): `memory_training` is off; the GDDR6 long-training request comes from the video BIOS | waits for B4 (AtomBios) |
+| PSP memory training (F1): `memory_training` is off; the GDDR6 long-training request comes from the video BIOS | the VBIOS is now read (B4), but the firmware-info / VRAM-usage fields that ask for training are not wired into `PspConfig` yet |
 | PSP TAs (F1): only HDCP and DTM are asked for (with a display); RAS (MP0 14.0.3 only, 15.8), RAP and secure display are not started | RAS waits for H5; RAP and secure display have no user in the system |
 | PSP image IDs (F1): Navi4x.md does not list the microcode IDs of a PSP load; SDMA v3.0 is SDMA_RS64 (FirmwarePspSmu.Enums.md section 29 maps it to SDMA_UCODE_TH0), MEC stacks P0..P3 (8.3), RLC sub-images from the v2.1/v2.2 fields; with unified MES the `_uni_mes` image is given as both CP_MES and CP_MES1 (both pipes request the unified file in the reference `amdgpu_mes.c`: a fact, not code) | document gap |
 | 14.0.5 TOC file (F1): taken as a PSP firmware header v1.0 (common header, major 1) whose payload is the TOC | Navi4x.md 8.2 names the file, not its layout |
-| F2: SMU start and the 15.7 tables (PPTABLE, metrics, combo power-play table), therefore `temperature_millicelsius()` answers -1 | not implemented yet (FirmwarePspSmu SMU 14.0.2/14.0.3) |
-| F15: the GFX bring-up as one call per load path (7.3 steps 1-11), its reverse, and its wiring into `start()`: doorbell aperture, clear state, the F13/F14 loaders, SDMA rings, MES, kernel rings, end-of-pipe interrupt to each ring's `fences()->process()`. `start()` identifies the device and stops there | not implemented yet; every piece exists and is tested on its own |
-| H2b: LSDMA memory power (15.1) | not implemented yet (with H5) |
-| H4b: 15.5 suspend and resume of every block and the 7.1 S3 check as part of it; `suspend()` today only reports success because the identification-only instance enables nothing | not implemented yet (needs F15 to have something to suspend) |
-| H5: 13.2 LSDMA clears, 15.8 UMC error reporting (MP0 14.0.3), 15.9 SR-IOV virtual function differences; virtual functions are not detected (the unit assumes a physical function: HDP remap hole, MMHUB semaphore) | not implemented yet |
+| SMU (F2): the combined power-play table is read before swsmu start's version messages (it is needed for its PPTable_t); `check_driver_if_version` answers unknown for the 15.7 version 0x2E and is only logged; one driver table buffer for every table (15.7 asks for separate buffers per table, all share one address message); video-memory buffers are reached through CPU copies synced at the HDP flush and invalidate (the unit has no CPU pointer into BAR 0); the thermal range minimum is 0 (no minimum in the table); a clock with its DPM feature off has no table (no video BIOS boot values: B4); the DPM clock-to-feature map (V/D clock to MM_DPM) is the reference's; OverridePcieParameters is not sent (the slot's link caps are not passed to the unit); SCPM is a configuration choice (`EngineConfig::scpm`, default off: the unit cannot tell whether the PSP delivered the table); `table_revision` is read, not checked; BACO is not implemented | document gaps and missing inputs; BACO waits for B4 |
+| SMU on the direct and backdoor paths: the unit cannot load the SMU firmware itself (MP1 14 has no driver load), so DPM there needs a PMFW the PSP started earlier; the IMU now runs in the debug mode of discrete cards (16.3) on those paths | FirmwarePspSmu 7.3 step 1 |
+| MES aggregated doorbells (F15): placed at doorbell dwords 0x400 + 2 x level, the page after the kernel's doorbell page; the doorbell BAR must be at least 8 KiB | Navi4x.md 7.4 names the registers, not where the doorbells go |
+| Backdoor autoload path (F15): after the autoload, only 7.3.1 steps 4 and 5 (clear state, SRM) are done, as on the PSP path; the RLC is not stopped and loaded again | the document gives the full 7.3.1 sequence for the direct path only |
+| Interrupts (F15): an MSI is attached only on x86-64 (`PciMsi`, aimed at the boot core); elsewhere the IH is polled (`service_interrupts`), and so is it on the host | the shared layer does not describe the interrupt controller's message address on the other architectures (integration request R3) |
+| Suspend (H4b): video memory is taken as lost; the GART table is kept in system memory and written back, the clear-state and loader buffers are placed again, the kernel rings resume at the driver's position (amd_core's ring cannot rewind) | 15.5 does not say which VRAM contents survive |
+| Kernel reservation (F15): 32 MiB of CPU-visible video memory for the GART table, clear state and loader buffers (`EngineConfig::reserved_vram`) | choice where the document is silent |
+| H5c-2: the 15.9 VF bring-up is not implemented; a detected VF is identified only and its engines are left to the host | remaining work (checklist H5c-2), not a hardware limit |
+| H5c-1: `RCC_IOV_FUNC_IDENTIFIER` at NBIO 2:0xC5 is taken from the reference `nbif_6_3_1_offset.h` (`regRCC_DEV0_EPF0_RCC_IOV_FUNC_IDENTIFIER`, BASE_IDX 2); a passed-through function reads as bare metal because the shared layer does not say whether a hypervisor is present | document gap (AmdgpuCore.md 7.1 step 2 says the offset is per NBIO version), resolved from the reference header (a fact, not code); hypervisor presence is not a DriverServices input |
+| LSDMA (13.2): PIO_CONTROL 0 is taken to mean VMID 0 GPU addresses (neither GPA nor system); overlapping copies, fills of a length or address not a multiple of 4, and ranges past 2^48 are refused; a request is cut into pieces of 0x3FFFFFC bytes, each polled before the next; the engine must read idle and FIFO-empty before a request (else `kBusy`); a part reporting LSDMA 7.1 is treated as absent | 13.2 gives the register sequence only; the rest is choice |
+| RAS coverage (15.8): which blocks RAS covers comes from the PSP or the video BIOS ECC flags, which the unit does not read (B4); the UMC counters are set up whenever MP0 is 14.0.3 and the table lists UMC entries, and the ATHUB fatal-error event only when the caller sets `EngineConfig::ras_df`. The event's mode-1 reset request is recorded (`EngineEvents::reset_requested`); the reset itself is B4. The UMC counts are kept as totals; there is no RAS core to pass them to, no error-address decoding, no bad-page retirement (UMC 8.14 has none either) | the coverage flags wait for B4; the system has no RAS core |
+| UMC base (15.8): channel 0 of instance 0 is the first segment base of the discovery table's UMC instance 0 entry; the other instances are reached by the 0x40000 stride, not by their own entries' bases | 15.8 gives the strides from the channel-0 address |
 | H6: display (DCN 4.0.1, DisplayCore) and VCN 5.0.0 / JPEG 5.0.0 (VideoCodecs): no `display()` and no `video_codec()` | those are other units' documents; hand-off not implemented |
-| H7b: the `amd_core::IAmdInfoDevice` adapter (rings, firmware versions, memory, sensors) and the upper 3D/compute interface (`graphics_device()`, section 4.3) | waits for F15 and F2; no `IGraphicsDevice` for GFX12 exists in the unit |
+| H7c: the upper 3D/compute interface (`graphics_device()`, section 4.3) | not implemented yet; no `IGraphicsDevice` for GFX12 exists in the unit |
+| H7b INFO: user-queue slots are 0 and HW_IP_INFO reports no user queues | the unit offers no user-queue ioctls (section 17: 0x16-0x18) yet |
+| H7b INFO: VCN/JPEG present but not valid, VCN and DMCUB firmware versions 0, no CRTC index | the video and display units' (H6) |
+| H7b INFO: DEV_INFO cache geometry (TCP, SQC, GL1C sizes), MALL size, PCIe generation/width masks stay 0 | Navi4x.md gives neither the gc_info cache fields nor the MALL rule, AmdgpuCore's parser keeps neither, and the unit is not given the slot's link capabilities |
+| H7b INFO facts from the reference, not the document: the deep-sleep threshold 5 % and the pre/post clock choice, GFX_MCLK = CurrClock[UCLK], GPU_TEMP = edge, AVG_POWER = AverageSocketPower, VDDGFX = AvgVoltage[VDD_GFX], no INPUT_POWER/VDDNB (EOPNOTSUPP, EINVAL through the ioctl), stable/peak from DriverReportedClocks Base/GameClockAc and the DPM tops; DEV_INFO counter clock = gfx_info golden TSC reference; memory from umc_info 4.0; GDS zero and no CP graphics shadowing on GC 12; TA versions give both words the descriptor version; the 14.0.5 TOC's feature word is the dword after the common header | document gaps, resolved from the reference (facts, not code) |
+| H7b INFO RAS_ENABLED_FEATURES: UMC (and DF when the ATHUB event is on) as both the enabled blocks and the running features | no RAS TA runs (F1 gap), so there is no TA feature mask |
+| H7b INFO runtime PM: no runtime power management; hardware queries return EBUSY while suspended and ENODEV without running engines | choice; the system has no runtime PM for this device |
 | H8: section 11 (user-space 3D state), 16.1/16.2 workarounds | the user-space driver's, not a kernel unit's; no `IGraphicsDevice` backend yet (see H7b) |
 | Page tables in system memory: per-process page tables come from `driver::PageTableBuilder` in DMA memory (directory entries SYSTEM and SNOOPED), not in VRAM; page table updates are written by the CPU, not by SDMA PTEPDE packets (9.2) | needs the VRAM allocator to back `PageTableBuilder`; the SDMA packet forms exist (`AmdNavi4xSdmaPackets`) |
 | F8: `GRBM_CNTL.READ_TIMEOUT` and `DB_RING_CONTROL.COUNTER_CONTROL` (7.3 step 7) are not programmed | registers not in the KernelRegisters companion |
@@ -270,7 +354,7 @@ discovery table at run time and were never seen (section 19); the model's bases 
 | Class-wide match: an AMD display-class function with an unknown id is taken at priority -1 when AmdgpuCore does not know the id and the discovery table reports GC 12.0.x ("AMD Unknown") | choice |
 | Fault mode: retry faults off; with `stop_on_faults` contexts 1-15 return the default page and raise the interrupt | AmdgpuCore's rule for GC 12.0 |
 | IH init: `amd_core::AmdCoreIh` pulses the overflow-clear bits in step 10 and names only the ring 0 doorbell for the NBIF range; the unit always programs S2A entry 1 with size 8 | shared IH differs slightly from 14.2 |
-| loongarch64: 2 toolchain notices per source ("triple-implied ABI conflicts with provided target-abi 'lp64s'"), 40 for 20 sources; the other three architectures compile with 0 warnings | the kernel flags of `build-loongarch64` (integration request R2) |
+| loongarch64: 2 toolchain notices per source ("triple-implied ABI conflicts with provided target-abi 'lp64s'"), 52 for 26 sources; the other three architectures compile with 0 warnings | the kernel flags of `build-loongarch64` (integration request R2) |
 | MP0/MP1 of Navi 44, segment bases, DF version | hardware checks of section 19 |
 
 ## Integration requests
@@ -286,23 +370,48 @@ discovery table at run time and were never seen (section 19); the model's bases 
 - Change: make the target triple and `-mabi` agree (both lp64s, or both lp64d) so clang stops printing "triple-implied ABI conflicts
   with provided target-abi 'lp64s'" for every source.
 - Why: `scripts/driver-unit-check.sh` reports these notices as warnings for every unit on loongarch64.
-- Without it: the unit compiles on loongarch64 with 40 toolchain notices and no warning from its own code; the other architectures
+- Without it: the unit compiles on loongarch64 with 52 toolchain notices and no warning from its own code; the other architectures
   report 0.
+
+### R3: the MSI message address on AArch64, RISC-V and LoongArch
+- File: src/Hardware/Bus/Pci/PciMsi.cpp (or a shared interrupt-controller service in src/Hardware/Driver/)
+- Change: a way for a driver to obtain an MSI address and data for its device on the non-x86 interrupt controllers (GICv3 ITS, IMSIC,
+  the LoongArch PCH-MSI), and the `PciMsi` source linked into those kernel images.
+- Why: the unit attaches its IH interrupt only on x86-64 today (`PciMsi`, the 0xFEE00000 | id << 12 form).
+- Without it: on the other architectures the IH is polled (`AmdNavi4xEngines::service_interrupts`) and fences complete only when it is
+  polled.
+
+### R5: ACPI for the VBIOS sources
+- File: src/Hardware/Driver/DriverRegistry.hpp (`DriverServices`)
+- Change: give drivers the ACPI VFCT table bytes and a way to call the ATRM method of the device's ACPI node.
+- Why: AtomBios.md 7.1.1 tries ATRM and VFCT before the VRAM copy and the ROM; laptops often carry the discrete GPU's VBIOS only there.
+- Without it: the unit reads the VRAM copy, the expansion ROM and the SMUIO ROM port only.
+
+### R4: one definition of `amd_fw::kMode1WaitUs`
+- File: src/Hardware/GraphicsProcessingUnit/AMD/FirmwarePspSmu/AmdFwPsp.hpp and AmdFwSmuPower.hpp
+- Change: define `kMode1WaitUs` once (a shared header, or distinct names per header).
+- Why: both headers define it in `hardware::amd_fw`, so a source cannot include both; the unit includes AmdFwPsp.hpp and therefore
+  sends PrepareMp1ForUnload and the mode-1 debug message itself instead of using `AmdFwSmuPower`.
+- Without it: the unit keeps its own copy of those two steps (`AmdNavi4xSmu::stop`, `mode1_reset`).
 
 ## How to check
 
 ```bash
 scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/AMD/Navi4x --clean
-python3 src/Hardware/GraphicsProcessingUnit/AMD/Navi4x/generate_registers.py   # regenerates the four tables from the documents
+python3 src/Hardware/GraphicsProcessingUnit/AMD/Navi4x/generate_registers.py   # regenerates the five tables from the documents
 ```
 
 One test by name: `TMPDIR=$PWD/build/hosttmp/navi4x tests/run_host_tests.sh AmdNavi4xCpTest`.
 
-Tests: AmdNavi4xIdentifyTest, AmdNavi4xFirmwareTest (truncation and bit flips), AmdNavi4xMmioTest, AmdNavi4xGfxTest,
+Tests: AmdNavi4xRasTest (LSDMA, UMC, ATHUB event; threads), AmdNavi4xIdentifyTest, AmdNavi4xFirmwareTest (truncation and bit flips), AmdNavi4xMmioTest, AmdNavi4xGfxTest,
 AmdNavi4xNbifTest, AmdNavi4xImuTest, AmdNavi4xMemoryTest, AmdNavi4xDebugTest, AmdNavi4xInterruptsTest, AmdNavi4xDeviceTest,
 AmdNavi4xClearStateTest, AmdNavi4xMqdTest, AmdNavi4xUcodeTest (TOC truncation and bit flips), AmdNavi4xSdmaTest, AmdNavi4xCpTest,
-AmdNavi4xResetTest, AmdNavi4xPspTest (TOC truncation and bit flips). With several threads: Mmio, Memory, Debug, Interrupts, Sdma, Cp, Reset; these seven were also built with
-`-fsanitize=thread` (instead of address,undefined) on 2026-12-23 and ran with no ThreadSanitizer report.
+AmdNavi4xEnginesTest (the whole bring-up, suspend/resume, threads),
+AmdNavi4xResetTest, AmdNavi4xPspTest (TOC truncation and bit flips), AmdNavi4xSmuTest (power-play truncation and bit flips, threads),
+AmdNavi4xVbiosTest (VBIOS sources, truncation and bit flips, ASIC_Init, the mode-1 sequence and its failures), AmdNavi4xInfoTest (the
+section 17 answers through amd_info_ioctl, threads). With several threads: Mmio, Memory, Debug, Interrupts, Sdma, Cp, Reset; these seven were also built with
+`-fsanitize=thread` (instead of address,undefined) on 2026-12-23 and ran with no ThreadSanitizer report; the threaded Engines, Ras, Smu
+and Info tests were built and run the same way on 2026-12-29, also with no report.
 
-On hardware, look first at the probe's status text: `identified`, or `identified (security OS alive: reset needed before bring-up)`,
-or the step that failed (`start()` names it); then the MP0/MP1 and segment-base checks of section 19.
+On hardware, look first at the probe's status text: `identified`, or `identified (security OS alive: reset needed before bring-up)`
+(no firmware source), `no video BIOS: ...`, `reset failed: <step>`, or the step that failed (`start()` names it); then the MP0/MP1 and segment-base checks of section 19.

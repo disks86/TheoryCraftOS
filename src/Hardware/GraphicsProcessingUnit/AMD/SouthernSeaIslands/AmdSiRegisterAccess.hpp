@@ -20,7 +20,7 @@
 //   - direct 32-bit access inside the mapped register window, and MM_INDEX (0x0) / MM_DATA (0x4) beyond it (6.1);
 //   - the index/data spaces of 6.2 (SMC, PCIE, PCIE port, PIF PHY0/1, CG, UVD context, DIDT, MC I/O debug), each with its own lock, index
 //     first, with the read-backs the document gives;
-//   - the ROM read through ROM_INDEX / ROM_DATA (GFX6);
+//   - the ROM read through ROM_INDEX / ROM_DATA (GFX6 direct; GFX7 inside the SMC space, AtomBios.md 5.2 and 7.1.2);
 //   - the banked selections of 6.3 (GRBM_GFX_INDEX, SRBM_GFX_CNTL) as scoped objects that restore the broadcast / zero value;
 //   - the register wait of 6.6 (1 us polls, 100000 of them) through the ITimeSource.
 //
@@ -41,6 +41,8 @@ inline constexpr uint32_t kMmIndex = 0x0;
 inline constexpr uint32_t kMmData = 0x4;
 inline constexpr uint32_t kRomIndexGfx6 = 0xA8;
 inline constexpr uint32_t kRomDataGfx6 = 0xAC;
+inline constexpr uint32_t kSmcRomIndex = 0xC0600010;   // GFX7, SMC space (AtomBios.md 5.2)
+inline constexpr uint32_t kSmcRomData = 0xC0600014;
 inline constexpr uint32_t kGrbmGfxIndexGfx6 = 0x802C;
 inline constexpr uint32_t kGrbmGfxIndexGfx7 = 0x30800;
 inline constexpr uint32_t kSrbmGfxCntl = 0xE44;          // GFX7 only (5.2)
@@ -97,9 +99,26 @@ class AmdSiRegisterAccess {
   // The same for a byte stream: each word assembled most significant byte first. False (nothing written) when the size is not a multiple of 4.
   [[nodiscard]] bool smc_upload_big_endian(uint32_t address, ConstByteView bytes);
 
-  // 6.2 ROM: index 0 once, then one ROM_DATA read per dword. GFX6 only: the GFX7 ROM pair lives in the SMC space at addresses the document does
-  // not give (an open gap), so GFX7 answers false.
+  // 6.2 ROM: index 0 once, then one ROM_DATA read per dword. GFX6: ROM_INDEX 0xA8 / ROM_DATA 0xAC under the MM_INDEX lock. GFX7: the pair
+  // lives in the SMC space (AtomBios.md 5.2, 7.1.2: ixROM_INDEX 0xC0600010, ixROM_DATA 0xC0600014): 0 is written to ROM_INDEX, the SMC index
+  // is left on ROM_DATA and the SMC data register read once per dword, all under the SMC pair's lock. False (nothing read) for a length that
+  // is not whole dwords.
   [[nodiscard]] bool read_rom(ByteView out);
+
+  // The lock that guards the ROM pair (GFX6: the MM_INDEX lock; GFX7: the SMC pair's), held for its lifetime, for a caller that drives the
+  // ROM and SMC registers through the BAR itself (the AtomBios unit's ROM-port and disabled-ROM reads, AtomBios.md 7.1.2 / 7.1.3, which take
+  // no lock of their own). While it is held the caller must not use read_rom(), the SMC accessors or (GFX6) a register beyond the window.
+  class RomLock {
+   public:
+    explicit RomLock(AmdSiRegisterAccess& access);
+    ~RomLock();
+    RomLock(const RomLock&) = delete;
+    RomLock& operator=(const RomLock&) = delete;
+    driver::IRegisterSpace& bar() { return access_.bar_; }
+
+   private:
+    AmdSiRegisterAccess& access_;
+  };
 
   // 6.6: polls `offset` until (value & mask) == wanted: at once, then once per microsecond, kRegisterTimeoutPolls times. `last` gets the last value.
   [[nodiscard]] bool wait(uint32_t offset, uint32_t mask, uint32_t wanted, uint32_t* last = nullptr);

@@ -24,7 +24,9 @@
 //  - one PC-AT image (type 0x00, last) of 16 KiB with its byte sum made 0, the PCIR at +0x40;
 //  - a 12-byte BIT header with 6-byte tokens: 'i' (version, chip byte = the chipset), 'I' v1 (init table, 16 bytes), 'M' v1 (13 bytes,
 //    +0 the memory reset script);
-//  - no DCB (no CCB: the scripts have no I2C), no PLL limits table (the VideoBios fall-back limits apply);
+//  - no DCB unless `dcb_crt` (then a DCB 3.0 at 0x500 pointed to by ROM 0x36: a 10-byte header with the 0x4edcbdcb signature and no
+//    CCB, GPIO or connector table, and one analog output on OR A, either head, connector 0, no DDC, 400 MHz), no PLL limits table (the
+//    VideoBios fall-back limits apply);
 //  - no real NV30/NV40 VBIOS dump was available: nothing here is checked against a real board.
 #pragma once
 #include <stdint.h>
@@ -36,10 +38,12 @@ struct Nv30VbiosLayout {
   static constexpr uint32_t kBit = 0x100, kVersion = 0x180, kInit = 0x200, kMemory = 0x240, kScriptTable = 0x300;
   static constexpr uint32_t kScript0 = 0x400, kPrivate = 0x480, kReset = 0x4c0;
   static constexpr uint32_t kSize = 0x4000;
+  static constexpr uint32_t kDcb = 0x500;
 
   uint8_t chip = 0x35;             // the VBIOS chip byte
   bool init_token = true;
   bool memory_token = true;
+  bool dcb_crt = false;
   // Script 0's opcodes: ZM_REG (reg, value), PLL (reg, 10 kHz) when kind is 'p', COMPUTE_MEM when 'c', a raw byte when 'b'. DONE ends it.
   struct Op {
     char kind;
@@ -146,6 +150,16 @@ class Nv30VbiosImage {
     script(L::kPrivate, l.private_ops);
     script(L::kReset, l.reset_ops);
     u16(L::kMemory + 0, static_cast<uint16_t>(L::kReset));
+    if (l.dcb_crt) {
+      u16(0x36, static_cast<uint16_t>(L::kDcb));
+      u8(L::kDcb + 0, 0x30);         // version 3.0
+      u8(L::kDcb + 1, 10);           // header length
+      u8(L::kDcb + 2, 1);            // entries
+      u8(L::kDcb + 3, 8);            // entry length
+      u32(L::kDcb + 6, 0x4edcbdcb);
+      u32(L::kDcb + 10, 0x010003f0);   // analog, I2C index 0xf (none), heads 0 and 1, connector 0, OR A
+      u32(L::kDcb + 14, 0x00000028);   // 40 x 10 MHz
+    }
     fix_checksum();
   }
 };

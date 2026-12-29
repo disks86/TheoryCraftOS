@@ -48,6 +48,7 @@
 #include "Hardware/GraphicsProcessingUnit/VMware/Svga/VmwSvgaCursor.hpp"
 #include "Hardware/GraphicsProcessingUnit/VMware/Svga/VmwSvgaDisplay.hpp"
 #include "Hardware/GraphicsProcessingUnit/VMware/Svga/VmwSvgaDummyQuery.hpp"
+#include "Hardware/GraphicsProcessingUnit/VMware/Svga/VmwSvgaDxState.hpp"
 #include "Hardware/GraphicsProcessingUnit/VMware/Svga/VmwSvgaEnable.hpp"
 #include "Hardware/GraphicsProcessingUnit/VMware/Svga/VmwSvgaFences.hpp"
 #include "Hardware/GraphicsProcessingUnit/VMware/Svga/VmwSvgaFifo.hpp"
@@ -163,6 +164,8 @@ class VmwSvgaDevice final : public IVmwSvgaIrqListener, public IVmwSvgaCbDropHoo
   VmwSvgaContexts* contexts() { return three_d_ok_ ? &contexts_.value() : nullptr; }
   VmwSvgaShaders* shaders() { return three_d_ok_ ? &shaders_.value() : nullptr; }
   VmwSvgaQueries* queries() { return three_d_ok_ ? &queries_.value() : nullptr; }
+  // The DX pipeline state (11.3): while running with DX contexts, else null.
+  VmwSvgaDxState* dx_state() { return three_d_ok_ && dx_state_ok_ ? &dx_state_.value() : nullptr; }
   // The 3D engine as a graphics device (DriverArchitecture.md 4.3): made and started on the first call while running with 3D; null when the device
   // has no pre-DX context to render with. It survives suspend and resume (its objects are evicted and restored) and is lost at stop().
 #if defined(VMW_SVGA_GRAPHICS_DEVICE)
@@ -212,6 +215,8 @@ class VmwSvgaDevice final : public IVmwSvgaIrqListener, public IVmwSvgaCbDropHoo
   Optional<VmwSvgaContexts> contexts_;
   Optional<VmwSvgaShaders> shaders_;
   Optional<VmwSvgaQueries> queries_;
+  Optional<VmwSvgaDxState> dx_state_;
+  bool dx_state_ok_ = false;
   Optional<VmwSvgaLegacyDisplay> legacy_;
   Optional<VmwSvgaScreenObjects> screen_objects_;
   Optional<VmwSvgaScreenTargets> screen_targets_;

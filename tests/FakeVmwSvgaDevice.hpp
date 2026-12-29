@@ -265,6 +265,8 @@ class FakeVmwSvgaDevice final : public hardware::driver::IRegisterSpace {
     };
     std::vector<Draw> draws;
     std::vector<std::vector<uint32_t>> clears;      // {flags, color, depth, stencil, rects...}
+    // DX state (11.3), by command id: the bodies in order.
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> dx_state;
   };
   std::map<uint32_t, Context3d> legacy_contexts, gb_contexts, dx_contexts;
   struct Shader3d {
@@ -1499,6 +1501,156 @@ class FakeVmwSvgaDevice final : public hardware::driver::IRegisterSpace {
       default: return false;
     }
   }
+  // DX state (11.3): in the command buffer of a bound DX context. Defines take a COTable entry (bound, large enough, free); destroys free it; every
+  // id a SET names must be defined (or INVALID) in its table, every sid a defined surface; the bodies are recorded in the context's dx_state.
+  bool apply_dx_state_locked(uint32_t id, const std::vector<uint32_t>& w) {
+    struct Kind {
+      uint32_t define, destroy, cotable;
+      uint32_t body_bytes;   // the define's fixed body
+      const char* name;
+    };
+    static const Kind kKinds[8] = {
+        {cmd::k3dDxDefineRendertargetView, cmd::k3dDxDestroyRendertargetView, def::kCotableRtview, 28, "RENDERTARGET_VIEW"},
+        {cmd::k3dDxDefineDepthstencilView, cmd::k3dDxDestroyDepthstencilView, def::kCotableDsview, 32, "DEPTHSTENCIL_VIEW"},
+        {cmd::k3dDxDefineShaderresourceView, cmd::k3dDxDestroyShaderresourceView, def::kCotableSrview, 32, "SHADERRESOURCE_VIEW"},
+        {cmd::k3dDxDefineElementlayout, cmd::k3dDxDestroyElementlayout, def::kCotableElementlayout, 4, "ELEMENTLAYOUT"},
+        {cmd::k3dDxDefineBlendState, cmd::k3dDxDestroyBlendState, def::kCotableBlendstate, 104, "BLEND_STATE"},
+        {cmd::k3dDxDefineDepthstencilState, cmd::k3dDxDestroyDepthstencilState, def::kCotableDepthstencil, 20, "DEPTHSTENCIL_STATE"},
+        {cmd::k3dDxDefineRasterizerState, cmd::k3dDxDestroyRasterizerState, def::kCotableRasterizerstate, 32, "RASTERIZER_STATE"},
+        {cmd::k3dDxDefineSamplerState, cmd::k3dDxDestroySamplerState, def::kCotableSampler, 44, "SAMPLER_STATE"}};
+    auto arg = [&](size_t i) -> uint32_t { return i < w.size() ? w[i] : 0; };
+    const size_t b = 2;
+    const uint32_t kInvalid = 0xFFFFFFFFu;
+    const uint32_t bytes = w.size() >= 2 ? w[1] : 0;
+    auto record = [&](Context3d& c) { c.dx_state.emplace_back(id, std::vector<uint32_t>(w.begin() + 2, w.end())); };
+    auto defined_in = [&](Context3d& c, uint32_t cotable, uint32_t object) {
+      return object == kInvalid || c.cotables[cotable].entries.count(object) != 0;
+    };
+    for (const Kind& k : kKinds) {
+      if (id == k.define) {
+        const std::string what = std::string("DX_DEFINE_") + k.name;
+        Context3d* c = dx_current(what.c_str());
+        if (c == nullptr) return true;
+        if (bytes < k.body_bytes || (id == cmd::k3dDxDefineElementlayout && (bytes - 4) % 24 != 0) ||
+            (id != cmd::k3dDxDefineElementlayout && bytes != k.body_bytes))
+          return object_error(what + ": body size"), true;
+        if (k.cotable <= def::kCotableSrview && !surface_exists(arg(b + 1))) return object_error(what + ": no such surface"), true;
+        if (!cotable_define(*c, k.cotable, arg(b), what.c_str())) return true;
+        record(*c);
+        return true;
+      }
+      if (id == k.destroy) {
+        const std::string what = std::string("DX_DESTROY_") + k.name;
+        Context3d* c = dx_current(what.c_str());
+        if (c == nullptr) return true;
+        if (!c->cotables[k.cotable].entries.erase(arg(b))) return object_error(what + ": not defined"), true;
+        record(*c);
+        return true;
+      }
+    }
+    auto ids_defined = [&](Context3d& c, uint32_t cotable, size_t from, const char* what) {
+      for (size_t i = from; i < w.size(); ++i)
+        if (!defined_in(c, cotable, w[i])) return object_error(std::string(what) + ": an id is not defined"), false;
+      return true;
+    };
+    switch (id) {
+      case cmd::k3dDxSetRendertargets: {
+        Context3d* c = dx_current("DX_SET_RENDERTARGETS");
+        if (c == nullptr) return true;
+        if (w.size() - 3 > 8) return object_error("DX_SET_RENDERTARGETS: more than 8 views"), true;
+        if (!defined_in(*c, def::kCotableDsview, arg(b)) || !ids_defined(*c, def::kCotableRtview, b + 1, "DX_SET_RENDERTARGETS")) return true;
+        record(*c);
+        return true;
+      }
+      case cmd::k3dDxSetShaderResources:
+      case cmd::k3dDxSetSamplers: {
+        const bool srv = id == cmd::k3dDxSetShaderResources;
+        const char* what = srv ? "DX_SET_SHADER_RESOURCES" : "DX_SET_SAMPLERS";
+        Context3d* c = dx_current(what);
+        if (c == nullptr) return true;
+        const uint32_t start = arg(b), type = arg(b + 1), count = uint32_t(w.size() - 4);
+        if (type < def::kShadertypeVs || type > def::kShadertypeCs || uint64_t{start} + count > (srv ? 128u : 16u))
+          return object_error(std::string(what) + ": type or slots"), true;
+        if (!ids_defined(*c, srv ? def::kCotableSrview : def::kCotableSampler, b + 2, what)) return true;
+        record(*c);
+        return true;
+      }
+      case cmd::k3dDxSetInputLayout:
+      case cmd::k3dDxSetRasterizerState:
+      case cmd::k3dDxSetBlendState:
+      case cmd::k3dDxSetDepthstencilState: {
+        const uint32_t table = id == cmd::k3dDxSetInputLayout       ? def::kCotableElementlayout
+                               : id == cmd::k3dDxSetRasterizerState ? def::kCotableRasterizerstate
+                               : id == cmd::k3dDxSetBlendState      ? def::kCotableBlendstate
+                                                                    : def::kCotableDepthstencil;
+        const uint32_t want = id == cmd::k3dDxSetBlendState ? 24 : id == cmd::k3dDxSetDepthstencilState ? 8 : 4;
+        Context3d* c = dx_current("DX_SET_* state");
+        if (c == nullptr) return true;
+        if (bytes != want) return object_error("DX_SET_* state: body size"), true;
+        if (!defined_in(*c, table, arg(b))) return object_error("DX_SET_* state: id not defined"), true;
+        record(*c);
+        return true;
+      }
+      case cmd::k3dDxSetVertexBuffers: {
+        Context3d* c = dx_current("DX_SET_VERTEX_BUFFERS");
+        if (c == nullptr) return true;
+        if ((bytes - 4) % 12 != 0 || arg(b) + (bytes - 4) / 12 > def::kDxMaxVertexbuffers) return object_error("DX_SET_VERTEX_BUFFERS: slots"), true;
+        for (size_t i = b + 1; i + 2 < w.size(); i += 3)
+          if (w[i] != kInvalid && !surface_exists(w[i])) return object_error("DX_SET_VERTEX_BUFFERS: no such surface"), true;
+        record(*c);
+        return true;
+      }
+      case cmd::k3dDxSetIndexBuffer:
+      case cmd::k3dDxSetSingleConstantBuffer: {
+        const bool index = id == cmd::k3dDxSetIndexBuffer;
+        const char* what = index ? "DX_SET_INDEX_BUFFER" : "DX_SET_SINGLE_CONSTANT_BUFFER";
+        Context3d* c = dx_current(what);
+        if (c == nullptr) return true;
+        const uint32_t sid = index ? arg(b) : arg(b + 2);
+        if (bytes != (index ? 12u : 20u)) return object_error(std::string(what) + ": body size"), true;
+        if (sid != kInvalid && !surface_exists(sid)) return object_error(std::string(what) + ": no such surface"), true;
+        if (!index && (arg(b) >= def::kDxMaxConstbuffers || arg(b + 1) < def::kShadertypeVs || arg(b + 1) > def::kShadertypeCs ||
+                       arg(b + 4) > def::kDxMaxConstbufBindingSize))
+          return object_error("DX_SET_SINGLE_CONSTANT_BUFFER: slot, type or size"), true;
+        if (!index && sid != kInvalid) c->constants[arg(b + 1) << 16 | arg(b)] = {sid, arg(b + 3), arg(b + 4)};
+        record(*c);
+        return true;
+      }
+      case cmd::k3dDxSetTopology:
+      case cmd::k3dDxSetViewports:
+      case cmd::k3dDxSetScissorrects: {
+        Context3d* c = dx_current("DX_SET_TOPOLOGY / VIEWPORTS / SCISSORRECTS");
+        if (c == nullptr) return true;
+        if (id == cmd::k3dDxSetViewports && ((bytes - 4) % 24 != 0 || (bytes - 4) / 24 > 16)) return object_error("DX_SET_VIEWPORTS: count"), true;
+        if (id == cmd::k3dDxSetScissorrects && ((bytes - 4) % 16 != 0 || (bytes - 4) / 16 > 16)) return object_error("DX_SET_SCISSORRECTS: count"), true;
+        if (id == cmd::k3dDxSetTopology && (arg(b) == 0 || arg(b) >= def::kPrimitiveMax)) return object_error("DX_SET_TOPOLOGY: value"), true;
+        record(*c);
+        return true;
+      }
+      case cmd::k3dDxDraw: case cmd::k3dDxDrawIndexed: case cmd::k3dDxDrawInstanced: case cmd::k3dDxDrawIndexedInstanced:
+      case cmd::k3dDxDrawAuto: {
+        Context3d* c = dx_current("DX_DRAW*");
+        if (c == nullptr) return true;
+        const uint32_t want = id == cmd::k3dDxDraw ? 8 : id == cmd::k3dDxDrawIndexed ? 12 : id == cmd::k3dDxDrawInstanced ? 16
+                              : id == cmd::k3dDxDrawIndexedInstanced ? 20 : 4;
+        if (bytes != want) return object_error("DX_DRAW*: body size"), true;
+        record(*c);
+        return true;
+      }
+      case cmd::k3dDxClearRendertargetView:
+      case cmd::k3dDxClearDepthstencilView: {
+        const bool rt = id == cmd::k3dDxClearRendertargetView;
+        Context3d* c = dx_current("DX_CLEAR_*_VIEW");
+        if (c == nullptr) return true;
+        const uint32_t view = rt ? arg(b) : arg(b + 1);
+        if (bytes != (rt ? 20u : 12u)) return object_error("DX_CLEAR_*_VIEW: body size"), true;
+        if (!c->cotables[rt ? def::kCotableRtview : def::kCotableDsview].entries.count(view)) return object_error("DX_CLEAR_*_VIEW: view not defined"), true;
+        record(*c);
+        return true;
+      }
+      default: return false;
+    }
+  }
   bool apply_3d_locked(uint32_t id, const std::vector<uint32_t>& w) {
     auto arg = [&](size_t i) -> uint32_t { return i < w.size() ? w[i] : 0; };
     const size_t b = 2;
@@ -1943,6 +2095,7 @@ class FakeVmwSvgaDevice final : public hardware::driver::IRegisterSpace {
       default:
         if (apply_target_locked(id, w)) return;
         if (apply_render_locked(id, w)) return;
+        if (apply_dx_state_locked(id, w)) return;
         if (apply_3d_locked(id, w)) return;
         apply_surface_locked(id, w);
         return;

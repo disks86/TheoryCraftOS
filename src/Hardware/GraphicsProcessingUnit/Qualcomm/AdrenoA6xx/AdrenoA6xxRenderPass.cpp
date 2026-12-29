@@ -380,6 +380,9 @@ void emit_sysmem_pass(StreamWriter& out, const StreamDevice& device, const Sysme
     call(out, pass.clears);
     emit_event(out, Event::PcCcuFlushColorTs, pass.scratch);
     emit_event(out, Event::PcCcuFlushDepthTs, pass.scratch);
+    // A 2D clear leaves the CP in RM6_BLIT2DSCALE (11.9 step 1); the draws' SYSMEM draw-state groups are chosen by the render mode, so it
+    // goes back to direct rendering.
+    adreno_cs::set_render_mode(out, marker::kRm6DirectRender, false);
   }
   call(out, pass.draws);
   // End: CCU colour and depth flushed and invalidated, UCHE invalidated, caches flushed, idle, IB2 skipping off, LRZ flushed.

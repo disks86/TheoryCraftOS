@@ -308,6 +308,68 @@ void test_ring_tests() {
   CHECK(ring_test(tiny, other.ring, other.time) == SubmitStatus::kUnreachable && small.write_count() == 0);
 }
 
+// 16.4 / 10.5: the shadow binding of a kernel gfx queue, word by word; the refusals; no room.
+void test_shadow_binding() {
+  CHECK(!kKernelGfxShadowingDefault);   // 16.4: off for kernel queues on GFX11
+  std::vector<uint32_t> ring(64, 0xFFFFFFFFu);
+  amd_core::AmdCorePm4Writer w(ArrayView<uint32_t>(ring.data(), ring.size()), amd_core::CpGeneration::kGfx11);
+  ShadowBinding b;
+  b.cond_exec_gpu = 0x0000800000002000ull;
+  b.shadow_gpu = 0x0000800012345600ull;
+  b.gds_backup_gpu = 0x0000800000010000ull;
+  b.csa_gpu = 0x0000800000020100ull;
+  b.ib_vmid = 5;
+  b.init_shadow = true;
+  CHECK(emit_shadow_binding(w, b) == SubmitStatus::kOk && w.written() == 14);
+  CHECK(ring[0] == type3_header(0x22, 3));
+  CHECK(ring[1] == 0x00002000u && ring[2] == 0x00008000u && ring[3] == 0);
+  CHECK(ring[4] == 9);                                    // the nine words of SET_Q_PREEMPTION_MODE are skipped when the slot is 0
+  CHECK(ring[5] == type3_header(0xF0, 7));
+  CHECK(ring[6] == 0x12345600u && ring[7] == 0x00008000u);
+  CHECK(ring[8] == 0x00010000u && ring[9] == 0x00008000u);
+  CHECK(ring[10] == 0x00020100u && ring[11] == 0x00008000u);
+  CHECK(ring[12] == 5 && ring[13] == 1);
+  // No shadow, VMID 0, no initialisation: the "unbind" form.
+  {
+    std::vector<uint32_t> r(64, 0);
+    amd_core::AmdCorePm4Writer w2(ArrayView<uint32_t>(r.data(), r.size()), amd_core::CpGeneration::kGfx11);
+    ShadowBinding none;
+    none.cond_exec_gpu = 0x1000;
+    CHECK(emit_shadow_binding(w2, none) == SubmitStatus::kOk && w2.written() == 14 && r[12] == 0 && r[13] == 0 && r[6] == 0);
+  }
+  // Refusals.
+  auto refused = [](const ShadowBinding& bad, amd_core::CpGeneration generation = amd_core::CpGeneration::kGfx11) {
+    std::vector<uint32_t> r(64, 0);
+    amd_core::AmdCorePm4Writer wb(ArrayView<uint32_t>(r.data(), r.size()), generation);
+    return emit_shadow_binding(wb, bad) == SubmitStatus::kBadJob && !wb.ok() && wb.written() == 0;
+  };
+  ShadowBinding bad = b;
+  bad.shadow_gpu += 0x80;                                  // not 256-byte aligned
+  CHECK(refused(bad));
+  bad = b;
+  bad.csa_gpu |= 4;
+  CHECK(refused(bad));
+  bad = b;
+  bad.gds_backup_gpu = 1ull << 48;                         // beyond the 48-bit GPU address space
+  CHECK(refused(bad));
+  bad = b;
+  bad.cond_exec_gpu |= 2;
+  CHECK(refused(bad));
+  bad = b;
+  bad.ib_vmid = 16;
+  CHECK(refused(bad));
+  bad = b;
+  bad.shadow_gpu = 0;                                      // a VMID without a shadow address
+  CHECK(refused(bad));
+  CHECK(refused(b, amd_core::CpGeneration::kGfx10));
+  // No room: the guard fits, the packet does not; and nothing fits at all.
+  for (const uint32_t size : {7u, 3u}) {
+    std::vector<uint32_t> r(size, 0);
+    amd_core::AmdCorePm4Writer ws(ArrayView<uint32_t>(r.data(), r.size()), amd_core::CpGeneration::kGfx11);
+    CHECK(emit_shadow_binding(ws, b) == SubmitStatus::kNoRoom && !ws.ok());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -315,6 +377,7 @@ int main() {
   test_gfx_job();
   test_de_meta_and_compute();
   test_ring_tests();
+  test_shadow_binding();
   if (g_failed) {
     printf("AmdNavi3xSubmitTest: %d failed\n", g_failed);
     return 1;

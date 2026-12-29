@@ -58,8 +58,9 @@ class AmdNavi2xGmc {
 
   // 9.3 enable order. `failed` gets the step that failed (kNone on success).
   [[nodiscard]] HubStatus enable(const GmcConfig& config, GmcStep* failed);
-  // Both hubs off (shutdown, or after a failed bring-up step above the memory controller).
-  void disable(bool virtual_function);
+  // Both hubs off (shutdown, or after a failed bring-up step above the memory controller). `s0ix_entry` (15.7): the APU enters S0ix, the
+  // GFXHUB keeps its state and only the MMHUB is disabled.
+  void disable(bool virtual_function, bool s0ix_entry = false);
   // The client a fault on `hub` names (9.3 tables), or nullptr.
   const char* client_name(HubKind hub, bool write, uint32_t cid) const;
 

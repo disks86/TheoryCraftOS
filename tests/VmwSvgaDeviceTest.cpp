@@ -259,11 +259,17 @@ void test_svga3_3d_objects() {
   CHECK(d.shaders()->create_gb(def::kShadertypePs, ArrayView<const uint32_t>(ps, 5), &gps) == ShaderStatus::Ok);
   VmwSvgaQuery* q = nullptr;
   CHECK(d.queries()->create(dx, def::kQuerytypeOcclusion, 0, &q) == QueryStatus::Ok && d.queries()->begin(q) == QueryStatus::Ok);
+  // The DX pipeline state (11.3) through the device's DX sink: a sampler in the context's COTable, bound for the pixel stage, and a draw.
+  CHECK(d.dx_state() != nullptr);
+  uint32_t sampler = def::kInvalidId;
+  CHECK(d.dx_state()->define_sampler(dx, DxSamplerState{}, &sampler) == DxStateStatus::Ok && sampler == 0);
+  CHECK(d.dx_state()->set_samplers(dx, def::kShadertypePs, 0, ArrayView<const uint32_t>(&sampler, 1)) == DxStateStatus::Ok);
+  CHECK(d.dx_state()->set_topology(dx, def::kPrimitiveTrianglelist) == DxStateStatus::Ok && d.dx_state()->draw(dx, 3, 0) == DxStateStatus::Ok);
   CHECK(d.command_buffers()->drain());   // (completions are scanned by the interrupt thread: buffers may still be pending)
   CHECK(rig.device.dx_contexts.size() == 1 && rig.device.dx_shaders.size() == 1 && rig.device.dx_queries.size() == 1 && rig.device.gb_shaders.size() == 1);
   CHECK(!d.suspend() && d.failed_step() == DeviceStep::Refused && d.state() == VmwSvgaDevice::State::Running);
   d.stop();
-  CHECK(d.contexts() == nullptr && d.last_take_down_clean());
+  CHECK(d.contexts() == nullptr && d.dx_state() == nullptr && d.last_take_down_clean());
   CHECK(rig.device.dx_contexts.empty() && rig.device.gb_contexts.empty() && rig.device.dx_shaders.empty() && rig.device.gb_shaders.empty());
   CHECK(rig.device.dx_queries.empty() && rig.device.mobs.empty() && rig.left_as_found());
   for (const auto& e : rig.device.object_errors) printf("  model: %s\n", e.c_str());

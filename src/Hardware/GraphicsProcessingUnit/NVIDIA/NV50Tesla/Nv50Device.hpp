@@ -64,6 +64,7 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Instmem.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Media.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Pci.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Pcounter.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Pmc.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Vbios.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV50Tesla/Nv50Xtensa.hpp"
@@ -175,6 +176,10 @@ class Nv50Device {
   [[nodiscard]] Nv50FifoStatus close_channel(uint32_t id);
   [[nodiscard]] Nv50FifoStatus kick(uint32_t id, uint32_t ib_put);
   [[nodiscard]] Nv50FifoStatus create_object(uint32_t id, uint32_t handle, uint16_t cls);
+  // A DMA object (10.6) under `handle` in the channel's RAMHT.
+  [[nodiscard]] Nv50FifoStatus create_dma_object(uint32_t id, uint32_t handle, const nv_memfifo::NvMemFifoDmaObject& object);
+  // The GPU's IB_GET of the channel (USERD 0x88, 10.4): the next IB entry it will fetch.
+  [[nodiscard]] Nv50FifoStatus ib_get(uint32_t id, uint32_t* out);
   // A mapping in the channel's VM. A PGRAPH that never goes idle for the TLB flush (9.3) is taken as hung: it is reset and initialised
   // again (recover_graph) and the flush repeated.
   [[nodiscard]] Nv50FifoStatus map(uint32_t id, const nv_memfifo::NvMemFifoMapRequest& request);
@@ -204,6 +209,7 @@ class Nv50Device {
 
   // ---- What the device is ----
   const Nv50Chip& chip() const { return chip_; }
+  const nv_memfifo::NvMemFifoChip& memfifo() const { return memfifo_; }
   const Nv50Identity& identity() const { return identity_; }
   const Nv50FbState& fb() const { return fb_; }
   Nv50EngineSet active_engines() const { return active_; }
@@ -219,6 +225,24 @@ class Nv50Device {
   [[nodiscard]] Nv50ThermStatus fan_pulses(uint32_t* pulses);
   // The thermal state (alarms crossed, interrupt counts), a copy taken under the device lock.
   Nv50ThermState thermal_state();
+  // K1: PCOUNTER (NV50Tesla.Pcounter.md), under the device lock. NotConfigured while the device is not running (or suspended: the
+  // counters are stopped by suspend() and stop(), and every domain is back in single mode after resume()). Record mode writes into a
+  // buffer of one of the owner's channels through a DMA object of it (`dma_handle`, created with create_dma_object): closing or
+  // faulting that channel stops every domain recording into it first. See Nv50Pcounter for the calls.
+  Nv50PcounterStatus pcounter_status() const { return pcounter_status_; }
+  [[nodiscard]] Nv50PcounterStatus pcounter_start(uint32_t domain, const Nv50PcounterConfig& config);
+  [[nodiscard]] Nv50PcounterStatus pcounter_start_record(uint32_t domain, const Nv50PcounterConfig& config, uint32_t channel,
+                                                         uint32_t dma_handle, uint64_t va, uint64_t bytes);
+  [[nodiscard]] Nv50PcounterStatus pcounter_restart_record(uint32_t domain);
+  [[nodiscard]] Nv50PcounterStatus pcounter_record_progress(uint32_t domain, Nv50PcounterRecordProgress* out);
+  [[nodiscard]] Nv50PcounterStatus pcounter_stop(uint32_t domain);
+  [[nodiscard]] Nv50PcounterStatus pcounter_read(uint32_t domain, Nv50PcounterSample* out);
+  [[nodiscard]] Nv50PcounterStatus pcounter_swap(uint32_t domain);
+  [[nodiscard]] Nv50PcounterStatus pcounter_collect(uint32_t domain, Nv50PcounterSample* out, bool* got);
+  [[nodiscard]] Nv50PcounterStatus pcounter_hold(bool record_reset, bool periodic_reset);
+  [[nodiscard]] Nv50PcounterStatus pcounter_user_trigger(uint32_t domain, uint32_t bits);
+  [[nodiscard]] Nv50PcounterStatus pcounter_signal(uint32_t domain, uint8_t number, bool* level);
+  bool pcounter_recording();
   // I1: the current clocks (15.1/15.3) from the clock tree.
   [[nodiscard]] bool clocks(Nv50Clocks* out);
   uint32_t context_image_bytes() const { return ctxprog_.image_words * 4; }
@@ -258,6 +282,7 @@ class Nv50Device {
   void crypt_locked();
   void drop_engines_locked(Nv50EngineSet engines);
   [[nodiscard]] Nv50FifoStatus attach_media_context(uint32_t id, const Nv50ClassInfo& info, bool* attached);
+  void release_pcounter_locked(uint32_t id);
   void storm_check_locked(uint32_t still_pending);
   void mask_bit_locked(uint32_t bit);
   void rearm_locked();
@@ -279,6 +304,8 @@ class Nv50Device {
   Nv50VbiosStatus vbios_status_ = Nv50VbiosStatus::NoImage;
   Nv50DevinitReport devinit_;
   Nv50Therm therm_;
+  Nv50Pcounter pcounter_;
+  Nv50PcounterStatus pcounter_status_ = Nv50PcounterStatus::NotConfigured;
   Nv50ThermStatus therm_status_ = Nv50ThermStatus::NoSensor;
   bool therm_started_ = false;
   nv_memfifo::NvMemFifoChip memfifo_;

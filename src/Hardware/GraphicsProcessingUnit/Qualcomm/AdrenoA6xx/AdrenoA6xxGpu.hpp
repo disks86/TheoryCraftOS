@@ -32,6 +32,9 @@
 //                      pulse the software reset (not on A610), the GPU is forced off and powered up again, hw_init runs, the submits after the
 //                      hung one are written to the ring again
 //   suspend / resume   idle wait (10.5), power down (15.1, 15.2), read-pointer shadow zeroed; resume powers up and runs hw_init
+//   counters           PERFCNTR_CONFIG's state (perfcntrs(), AdrenoA6xxPerfStream.hpp): every power-up writes the stream's select programming to
+//                      the ring after hw_init, every power-down ends the sample sequence, and while a stream is open the page-table switch keeps
+//                      the counters; samples are read under the device lock while powered
 //
 // Locking. `mutex_` (a kernel::Mutex) serializes everything that touches the ring, the schedule's admission, the in-flight records and the
 // power state: submit, service, the hang check, recovery, suspend, resume and stop. It is never held while waiting on a fence. The fast routine
@@ -51,6 +54,7 @@
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxHwInit.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxInterrupts.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxMemory.hpp"
+#include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxPerfStream.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxSnapshot.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoA6xx/AdrenoA6xxUbwc.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoCommandStream/AdrenoCsCp.hpp"
@@ -78,6 +82,15 @@ class IAdrenoA6xxPower {
   // Recovery (15.6 step 3): takes the GPU down whatever state it is in, so that the CX domain collapses (waiting up to 1 s for it). power_up()
   // follows.
   virtual void force_off() = 0;
+  // Called with the device's lock held while the GPU is powered (the deferred half and every poll()): true when the power side saw a fault that
+  // needs the recovery of 15.6 (the A612 RGMU's firmware error, 15.2). The power side has already done its own part of the fault handling (the
+  // RGMU fault halt). Parts whose power side reports no faults keep the default.
+  [[nodiscard]] virtual bool poll_fault() { return false; }
+  // The A630-family GMU: the firmware start of the last power_up() left the BOOT_SLUMBER request set, which hw_init's step 38 clears
+  // (AdrenoGmu.md 7.4). Every other part keeps the default.
+  [[nodiscard]] virtual bool boot_slumber_held() const { return false; }
+  // hw_init ran to its end in this power cycle (step 38 released the OOB votes it took).
+  virtual void gpu_initialized() {}
 
  protected:
   IAdrenoA6xxPower() = default;
@@ -127,7 +140,7 @@ enum class GpuStatus : uint8_t {
 };
 const char* gpu_status_name(GpuStatus status);
 
-class AdrenoA6xxGpu final : public adreno_cs::uapi::IParamSource {
+class AdrenoA6xxGpu final : public adreno_cs::uapi::IParamSource, private IAdrenoA6xxPerfDevice {
  public:
   static constexpr uint32_t kRing = 0;
   static constexpr uint64_t kQueueWaitUs = 1'000'000;
@@ -154,6 +167,11 @@ class AdrenoA6xxGpu final : public adreno_cs::uapi::IParamSource {
   // --- interrupts ---
   // The fast routine for IInterruptLines::attach (context: this object).
   static bool interrupt_routine(void* context);
+  // For the power side's own interrupt lines (the RGMU's `kgsl_oob` / `kgsl_rgmu`, context: this object): schedules the deferred half, which
+  // asks IAdrenoA6xxPower::poll_fault(). Any context; touches only the deferred-work signal.
+  static void power_fault_routine(void* context);
+  // Power-side faults that started a recovery (poll_fault()).
+  uint32_t power_faults() const { return power_faults_; }
   // The instance attached the routine to the GPU's line; without it poll() polls the status.
   void set_interrupt_attached(bool attached) { irq_attached_ = attached; }
   bool interrupt_attached() const { return irq_attached_; }
@@ -187,6 +205,9 @@ class AdrenoA6xxGpu final : public adreno_cs::uapi::IParamSource {
   uint64_t global_faults() override { return faults_; }
   uint64_t suspends() override { return suspends_; }
 
+  // PERFCNTR_CONFIG (AdrenoCommandStream.md 17.6): the counter reservations and the sample stream of this GPU.
+  AdrenoA6xxPerfcntrs& perfcntrs() { return perfcntrs_; }
+
  private:
   // One in-flight submit, kept for re-submission after recovery (15.6 step 4). Indexed by seqno % 8.
   struct Inflight {
@@ -212,6 +233,12 @@ class AdrenoA6xxGpu final : public adreno_cs::uapi::IParamSource {
   void fail_inflight_locked();
   void release_slot_locked(uint32_t slot);
   bool gmu_part() const { return host_has_gmu(config_.chip, config_.power); }
+  // IAdrenoA6xxPerfDevice.
+  void perf_reprogram() override;
+  void perf_sample() override;
+  driver::ITimeSource& perf_time() override { return *config_.time; }
+  // Writes the stream's select programming (if one is open) to the ring as kernel packets, outside any submit.
+  void emit_perf_selects_locked();
 
   AdrenoA6xxGpuConfig config_;
   mutable kernel::Mutex mutex_;
@@ -232,6 +259,7 @@ class AdrenoA6xxGpu final : public adreno_cs::uapi::IParamSource {
   uint64_t next_hang_check_us_ = 0;
   uint32_t recoveries_ = 0;
   uint32_t error_interrupts_ = 0;
+  uint32_t power_faults_ = 0;
   uint64_t faults_ = 0, suspends_ = 0;
   bool irq_attached_ = false;
   bool work_threaded_ = false;
@@ -243,6 +271,8 @@ class AdrenoA6xxGpu final : public adreno_cs::uapi::IParamSource {
   alignas(kCacheLineBytes) bool running_ = false;
   bool powered_ = false;
   uint32_t pending_ = 0;
+  // Last, so that it goes first: its sampling thread calls perf_sample() until it is joined.
+  alignas(kCacheLineBytes) AdrenoA6xxPerfcntrs perfcntrs_;
 };
 
 }  // namespace hardware::adreno_a6xx

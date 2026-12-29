@@ -37,6 +37,8 @@ class FakeAmdNavi3xCp {
     doorbells.define(uint64_t{doorbell_slot} * 4).width(8).on_write([this](uint64_t value) { run_ring(value); });
   }
   void set_rptr_slot(uint32_t slot) { rptr_slot_ = slot; }
+  // The queue was programmed again from its MQD (a resume): the engine reads from ring word 0.
+  void restart() { rptr_ = 0; }
   bool stalled = false;
   uint32_t skipped = 0, bad = 0, ibs = 0, fences = 0;
   std::vector<std::vector<uint32_t>> packets;
@@ -73,7 +75,7 @@ class FakeAmdNavi3xCp {
       packets.push_back(words);
       rptr_ += used;
     }
-    if (rptr_slot_ + 1 < wb_.size()) {
+    if (wb_.size() >= 2 && rptr_slot_ < wb_.size() - 1) {
       wb_[rptr_slot_] = static_cast<uint32_t>(rptr_);
       wb_[rptr_slot_ + 1] = static_cast<uint32_t>(rptr_ >> 32);
     }

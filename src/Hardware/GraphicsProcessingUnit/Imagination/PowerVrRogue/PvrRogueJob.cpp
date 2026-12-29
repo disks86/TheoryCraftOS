@@ -74,6 +74,7 @@ struct Prepared {
   PvrRogueContext* context = nullptr;
   PvrRogueQueue* queue = nullptr;
   PvrRogueHwrtSet* hwrt = nullptr;
+  const PvrRogueZsBuffer* pr_buffers[kPrBufferKinds] = {};
   uint32_t command_type = 0;
   uint32_t command_bytes = 0;
   uint32_t job_id = 0;
@@ -122,12 +123,32 @@ class QueueLocks {
   uint64_t locked_ = 0;
 };
 
-void put_kick(FwCommand& command, uint32_t base, const PvrRogueQueue& queue, uint32_t write_offset, uint32_t wrap_mask, uint32_t cleanup) {
+constexpr uint32_t kMaxCleanupControls = Kick::cleanup_ctl_fw_addr.bytes / 4;   // the two PR buffers and the HWRT data
+static_assert(kMaxCleanupControls == kPrBufferKinds + 1);
+
+// The cleanup controls of one KICK: a fragment job's PR buffers, then its HWRT data (FirmwareServices section 2); a geometry job's HWRT data.
+struct CleanupControls {
+  uint32_t address[kMaxCleanupControls] = {};
+  uint32_t count = 0;
+};
+CleanupControls cleanup_controls(const Prepared& p, uint32_t hwrt_index, bool with_hwrt) {
+  CleanupControls out;
+  if (!with_hwrt || !p.hwrt) return out;
+  if (p.command_type != cccb::kGeom) {
+    for (const PvrRogueZsBuffer* buffer : p.pr_buffers) {
+      if (buffer) out.address[out.count++] = buffer->cleanup_fw_address();
+    }
+  }
+  out.address[out.count++] = p.hwrt->cleanup_state_fw_address(hwrt_index);
+  return out;
+}
+
+void put_kick(FwCommand& command, uint32_t base, const PvrRogueQueue& queue, uint32_t write_offset, uint32_t wrap_mask, const CleanupControls& cleanup) {
   command.set32(FwCommand::kPayload + base + Kick::context_fw_addr.offset, queue.common_context_fw_address());
   command.set32(FwCommand::kPayload + base + Kick::client_woff_update.offset, write_offset);
   command.set32(FwCommand::kPayload + base + Kick::client_wrap_mask_update.offset, wrap_mask);
-  command.set32(FwCommand::kPayload + base + Kick::num_cleanup_ctl.offset, cleanup != 0 ? 1u : 0u);
-  command.set32(FwCommand::kPayload + base + Kick::cleanup_ctl_fw_addr.offset, cleanup);
+  command.set32(FwCommand::kPayload + base + Kick::num_cleanup_ctl.offset, cleanup.count);
+  for (uint32_t i = 0; i < cleanup.count; ++i) command.set32(FwCommand::kPayload + base + Kick::cleanup_ctl_fw_addr.offset + i * 4, cleanup.address[i]);
 }
 
 GpuStatus from_fw(FwStatus status) { return status == FwStatus::Busy ? GpuStatus::Busy : GpuStatus::Lost; }
@@ -176,6 +197,13 @@ GpuStatus submit_jobs(allocators::IAllocator& allocator, PvrRogueFwRuntime& runt
     } else if (job.hwrt || job.hwrt_index != 0) [[unlikely]] {
       return GpuStatus::Invalid;
     }
+    // Partial-render buffers (FirmwareServices section 2): geometry and fragment jobs only, created in the job's address space.
+    for (uint32_t k = 0; k < kPrBufferKinds; ++k) {
+      const SharedPointer<PvrRogueZsBuffer>& buffer = job.pr_buffers[k];
+      if (!buffer) continue;
+      if (!p->type->hwrt || !buffer->ready() || buffer->vm().get() != job.context->vm_reference().get()) [[unlikely]] return GpuStatus::Invalid;
+      p->pr_buffers[k] = buffer.get();
+    }
     p->command_type = p->type->command;
     if (job.type == JobType::Fragment && (job.flags & job_flags::kFragPartialRender) != 0) p->command_type = cccb::kFragPr;
     p->command_bytes = stream_dest_bytes(p->type->stream);
@@ -185,6 +213,9 @@ GpuStatus submit_jobs(allocators::IAllocator& allocator, PvrRogueFwRuntime& runt
     put32(command, 0, 0);
     put32(command, p->type->flags_offset, fw_flags);
     if (p->hwrt) put32(command, Shared::hwrt_data_fw_addr.offset, p->hwrt->rt_data_fw_address(job.hwrt_index));
+    for (uint32_t k = 0; k < kPrBufferKinds; ++k) {
+      if (p->pr_buffers[k]) put32(command, Shared::pr_buffer_fw_addr.offset + k * 4, p->pr_buffers[k]->fw_address());
+    }
     p->job_id = job.job_id;
 
     // Pairing: a geometry job, then a fragment job on the same context and HWRT data.
@@ -291,13 +322,11 @@ GpuStatus submit_jobs(allocators::IAllocator& allocator, PvrRogueFwRuntime& runt
       return written;
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);   // the commands are in memory before the KICK publishes them
-    const uint32_t first_cleanup = first.hwrt ? first.hwrt->cleanup_state_fw_address(jobs[i].hwrt_index) : 0;
     FwCommand kick(second ? kccb::kCombinedGeomFragKick : kccb::kKick);
-    put_kick(kick, 0, *first.queue, first.queue->cccb().write_offset(), first.queue->cccb().wrap_mask(), first_cleanup);
+    put_kick(kick, 0, *first.queue, first.queue->cccb().write_offset(), first.queue->cccb().wrap_mask(), cleanup_controls(first, jobs[i].hwrt_index, true));
     if (second) {
-      const uint32_t second_cleanup = second->command_type == cccb::kFragPr ? 0 : second->hwrt->cleanup_state_fw_address(jobs[i + 1].hwrt_index);
       put_kick(kick, Combined::frag_cmd_kick_data.offset, *second->queue, second->queue->cccb().write_offset(), second->queue->cccb().wrap_mask(),
-               second_cleanup);
+               cleanup_controls(*second, jobs[i + 1].hwrt_index, second->command_type != cccb::kFragPr));
     }
     const FwStatus sent = runtime.send(kick, nullptr);
     if (sent != FwStatus::Ok) [[unlikely]] {

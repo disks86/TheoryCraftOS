@@ -162,11 +162,8 @@ VgpuStatus VgpuContexts::attach_resource(uint32_t ctx, uint32_t resource) { retu
 
 VgpuStatus VgpuContexts::detach_resource(uint32_t ctx, uint32_t resource) { return resource_command(kCmdCtxDetachResource, ctx, resource); }
 
-VgpuStatus VgpuContexts::transfer(uint32_t type, const VgpuTransfer3d& t, bool fenced) {
-  if (t.resource == 0 || t.box.w == 0 || t.box.h == 0 || t.box.d == 0) [[unlikely]] return VgpuStatus::BadRequest;
-  const VgpuStatus checked = check_submit(t.ctx, -1);
-  if (checked != VgpuStatus::Ok) [[unlikely]] return checked;
-  VgpuCommandBuffer<TransferHost3d::kBytes> command(type, t.ctx);
+// The TRANSFER_TO/FROM_HOST_3D command of `t` (section 10), once its rules are checked.
+static void write_transfer(VgpuCommandBuffer<TransferHost3d::kBytes>& command, const VgpuTransfer3d& t) {
   command.out().le32(t.box.x);
   command.out().le32(t.box.y);
   command.out().le32(t.box.z);
@@ -178,10 +175,35 @@ VgpuStatus VgpuContexts::transfer(uint32_t type, const VgpuTransfer3d& t, bool f
   command.out().le32(t.level);
   command.out().le32(t.stride);
   command.out().le32(t.layer_stride);
+}
+
+VgpuStatus VgpuContexts::check_transfer(const VgpuTransfer3d& t) {
+  if (t.resource == 0 || t.box.w == 0 || t.box.h == 0 || t.box.d == 0) [[unlikely]] return VgpuStatus::BadRequest;
+  return check_submit(t.ctx, -1);
+}
+
+VgpuStatus VgpuContexts::transfer(uint32_t type, const VgpuTransfer3d& t, bool fenced) {
+  const VgpuStatus checked = check_transfer(t);
+  if (checked != VgpuStatus::Ok) [[unlikely]] return checked;
+  VgpuCommandBuffer<TransferHost3d::kBytes> command(type, t.ctx);
+  write_transfer(command, t);
   VgpuRequest request;
   request.command = command.view();
   request.fence = fenced;
   return device_.control().execute(request).status;
+}
+
+uint64_t VgpuContexts::transfer_async(bool to_host, const VgpuTransfer3d& t, VgpuStatus* status) {
+  VgpuStatus local = VgpuStatus::Ok;
+  VgpuStatus& out = status ? *status : local;
+  out = check_transfer(t);
+  if (out != VgpuStatus::Ok) [[unlikely]] return 0;
+  VgpuCommandBuffer<TransferHost3d::kBytes> command(to_host ? kCmdTransferToHost3d : kCmdTransferFromHost3d, t.ctx);
+  write_transfer(command, t);
+  VgpuRequest request;
+  request.command = command.view();
+  request.fence = true;
+  return device_.control().submit_async(request, &out);
 }
 
 VgpuStatus VgpuContexts::transfer_to_host_3d(const VgpuTransfer3d& t, bool fenced) { return transfer(kCmdTransferToHost3d, t, fenced); }
@@ -196,7 +218,7 @@ VgpuStatus VgpuContexts::transfer_from_host_3d(const VgpuTransfer3d& t, ConstByt
 uint64_t VgpuContexts::submit(uint32_t ctx, ConstByteView stream, int32_t ring, VgpuStatus* status) {
   VgpuStatus local = VgpuStatus::Ok;
   VgpuStatus& out = status ? *status : local;
-  if (stream.empty() || stream.size() > kInlineStream) [[unlikely]] {
+  if (stream.size() > kInlineStream) [[unlikely]] {
     out = VgpuStatus::BadRequest;
     return 0;
   }

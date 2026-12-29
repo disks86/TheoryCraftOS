@@ -4,6 +4,10 @@
 #   AmdEvergreenTables.hpp     from EvergreenNorthernIslands.GoldenRegisters.md (golden sequences, MC I/O debug tables, RLC lists,
 #                              default context state streams, RLC clear-state sections) and EvergreenNorthernIslands.Dpm.md section 5
 #                              (the SMC interrupt-vector images)
+#   AmdEvergreenStateRegisters.hpp from EvergreenNorthernIslands.StateRegisters.md (Mesa's 3D state registers, fields and packet
+#                              constants: the rendering and compute state of section 11)
+#   AmdEvergreenSafeRegisters.hpp from EvergreenNorthernIslands.CommandChecker.md section 6 (the safe-register lists of the
+#                              relocation-path command checker, one per register set: Evergreen/BTC/Fusion and Cayman/Aruba)
 # Run from anywhere:
 #   python3 -I src/Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/generate_registers.py
 # The tables are typed by nobody: change the document, generate again, never edit the outputs.
@@ -87,6 +91,47 @@ def split_fields(text):
     return out
 
 
+def parse_fields(text, name):
+    # One row's "Fields and values" cell, in the notation of the companions' reading notes.
+    fields = []
+    for f in split_fields(text) if text else []:
+        fm = re.fullmatch(r'(\w+) \[(\d+):(\d+)\]', f)
+        if fm:
+            hi, lo = int(fm.group(2)), int(fm.group(3))
+            fields.append(('field', fm.group(1), lo, hi - lo + 1))
+            continue
+        fm = re.fullmatch(r'(\w+) \[(\d+)\]', f)
+        if fm:
+            fields.append(('field', fm.group(1), int(fm.group(2)), 1))
+            continue
+        fm = re.fullmatch(r'(\w+)\(\w+\) \[from (\d+)\]', f)
+        if fm:
+            fields.append(('shift', fm.group(1), int(fm.group(2)), 0))
+            continue
+        fm = re.fullmatch(r'(\w+) = (0x[0-9A-Fa-f]+|\d+)(?: \(at bit (\d+)\))?', f)
+        if fm:
+            fields.append(('const', fm.group(1), int(fm.group(2), 0), int(fm.group(3)) if fm.group(3) else -1))
+            continue
+        fm = re.fullmatch(r'(\w+) = `(.*)`', f)
+        if fm:
+            v = number(fm.group(2))
+            if v is not None:
+                fields.append(('const', fm.group(1), v, -1))
+            continue   # a getter macro: not representable
+        # A setter macro "NAME(x) = `(((unsigned)(x) & MASK) << SHIFT)`": a field of popcount(MASK) bits at SHIFT.
+        fm = re.fullmatch(r'(\w+)\(\w+\) = `\(\(\(unsigned\)\(\w+\) & (0x[0-9A-Fa-f]+|\d+)\) << (\d+)\)`', f)
+        if fm:
+            mask = int(fm.group(2), 0)
+            if mask and (mask & (mask + 1)) == 0:
+                fields.append(('field', re.sub(r'^[A-Z]+_S_[0-9A-F]{6}_', '', fm.group(1)), int(fm.group(3)), bin(mask).count('1')))
+            continue
+        fm = re.fullmatch(r'(\w+)\(\w+\) = `.*`', f)
+        if fm:
+            continue
+        raise SystemExit('unparsed field %r of %s' % (f, name))
+    return fields
+
+
 def registers():
     md = read('EvergreenNorthernIslands.Registers.md')
     section = None
@@ -107,35 +152,7 @@ def registers():
         value = number(cells[0])
         if value is None or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
             continue   # a function-like macro or an expression of other names: not representable as a constant
-        fields = []
-        for f in split_fields(cells[2]) if cells[2] else []:
-            fm = re.fullmatch(r'(\w+) \[(\d+):(\d+)\]', f)
-            if fm:
-                hi, lo = int(fm.group(2)), int(fm.group(3))
-                fields.append(('field', fm.group(1), lo, hi - lo + 1))
-                continue
-            fm = re.fullmatch(r'(\w+) \[(\d+)\]', f)
-            if fm:
-                fields.append(('field', fm.group(1), int(fm.group(2)), 1))
-                continue
-            fm = re.fullmatch(r'(\w+)\(\w+\) \[from (\d+)\]', f)
-            if fm:
-                fields.append(('shift', fm.group(1), int(fm.group(2)), 0))
-                continue
-            fm = re.fullmatch(r'(\w+) = (0x[0-9A-Fa-f]+|\d+)(?: \(at bit (\d+)\))?', f)
-            if fm:
-                fields.append(('const', fm.group(1), int(fm.group(2), 0), int(fm.group(3)) if fm.group(3) else -1))
-                continue
-            fm = re.fullmatch(r'(\w+) = `(.*)`', f)
-            if fm:
-                v = number(fm.group(2))
-                if v is not None:
-                    fields.append(('const', fm.group(1), v, -1))
-                continue   # a getter macro: not representable
-            fm = re.fullmatch(r'(\w+)\(\w+\) = `.*`', f)
-            if fm:
-                continue
-            raise SystemExit('unparsed field %r of %s' % (f, name))
+        fields = parse_fields(cells[2], name)
         entries[section].append((value, name, fields))
     assert rows > 1500, rows
     return entries
@@ -365,7 +382,117 @@ def emit_tables(golden, lists, streams, clear, io, vectors, devs):
         handle.write('\n'.join(out))
 
 
+# ---------------------------------------------------------------------------------------------------------------- safe registers
+def safe_registers():
+    md = read('EvergreenNorthernIslands.CommandChecker.md')
+    sec = md.split('## 6. Safe registers')[1]
+    evergreen, cayman = [], []
+    rows = 0
+    for line in sec.splitlines():
+        m = re.match(r'^\| (0x[0-9A-F]{5}) \| `([^`]+)` \| (yes|) \| (yes|) \|$', line)
+        if not m:
+            assert not line.startswith('| 0x'), line
+            continue
+        rows += 1
+        offset = int(m.group(1), 16)
+        assert offset % 4 == 0, line
+        if m.group(3):
+            evergreen.append((offset, m.group(2)))
+        if m.group(4):
+            cayman.append((offset, m.group(2)))
+    assert rows > 600, rows
+    for lst in (evergreen, cayman):
+        offs = [o for o, _ in lst]
+        assert offs == sorted(offs) and len(set(offs)) == len(offs)
+    return evergreen, cayman
+
+
+def emit_safe(evergreen, cayman):
+    out = [LICENSE, '',
+           '// The safe-register lists of docs/Hardware/AMD/EvergreenNorthernIslands.CommandChecker.md section 6: the registers user space',
+           '// may write with SET_CONFIG_REG / SET_CONTEXT_REG (or name as a register operand of COPY_DW and COND_WRITE) on the relocation',
+           '// path without further inspection. Generated by generate_registers.py beside this file; do not edit this file.',
+           '#pragma once', '#include <stdint.h>', '', 'namespace hardware::amd_evergreen::safe_registers {', '']
+    for name, lst, chips in (('Evergreen', evergreen, 'Cedar to Caicos, the Fusion chips'), ('Cayman', cayman, 'Cayman and Aruba')):
+        out.append('// %s (%d registers, ascending byte offsets).' % (chips, len(lst)))
+        out.append('inline constexpr uint32_t k%s[%d] = {' % (name, len(lst)))
+        for k in range(0, len(lst), 8):
+            out.append('    ' + ' '.join('0x%05X,' % o for o, _ in lst[k:k + 8]))
+        out.append('};')
+        out.append('')
+    out += ['}  // namespace hardware::amd_evergreen::safe_registers', '']
+    with open(os.path.join(HERE, 'AmdEvergreenSafeRegisters.hpp'), 'w', encoding='utf-8') as handle:
+        handle.write('\n'.join(out))
+    return len(evergreen), len(cayman)
+
+# ---------------------------------------------------------------------------------------------------------------- 3D state registers
+def state_registers():
+    md = read('EvergreenNorthernIslands.StateRegisters.md')
+    rows, entries = 0, []
+    for line in md.splitlines():
+        if not line.startswith('| '):
+            continue
+        cells = [c.strip() for c in re.split(r'(?<!\\)\|', line)[1:-1]]
+        if len(cells) != 3 or cells[0] == 'Offset' or cells[0].startswith('---'):
+            continue
+        rows += 1
+        name = cells[1].strip('`').strip()
+        value = number(cells[0])
+        if value is None or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+            continue
+        # Cayman's "CM_R_028BD4_PA_SC_CENTROID_PRIORITY_0" becomes CM_PA_SC_CENTROID_PRIORITY_0: the offset is the value.
+        name = re.sub(r'^CM_R_[0-9A-F]{6}_', 'CM_', name)
+        entries.append((value, name, parse_fields(cells[2], name)))
+    assert rows > 700, rows
+    return entries
+
+
+def emit_state(entries):
+    out = [LICENSE, '',
+           '// Every register, field and constant of docs/Hardware/AMD/EvergreenNorthernIslands.StateRegisters.md (Mesa\'s 3D state names),',
+           '// in namespace reg::st. Generated by generate_registers.py beside this file: change the document and generate again; do not edit',
+           '// this file. Same naming as AmdEvergreenRegisters.hpp; Cayman\'s "CM_R_<offset>_<NAME>" rows are written kCm<Name>.',
+           '#pragma once', '#include <stdint.h>', '#include "Hardware/Driver/RegisterSpace.hpp"', '',
+           'namespace hardware::amd_evergreen::reg::st {', '', 'using Field = driver::RegisterField;', '']
+    seen, total = {}, 0
+    for value, name, fields in entries:
+        pn = 'k' + pascal(name)
+        if pn in seen:
+            if seen[pn] == value:
+                continue
+            n = 2
+            while '%s_%d' % (pn, n) in seen:
+                n += 1
+            pn = '%s_%d' % (pn, n)
+        seen[pn] = value
+        out.append('inline constexpr uint32_t %s = 0x%X;   // %s' % (pn, value, name))
+        total += 1
+        fseen = set()
+        for kind, fname, a, b in fields:
+            fp = '%s_%s' % (pn, pascal(fname))
+            if kind == 'shift':
+                fp += 'Shift'
+            if fp in fseen or fp in seen:
+                continue
+            fseen.add(fp)
+            if kind == 'field':
+                out.append('inline constexpr Field %s{%d, %d};' % (fp, a, b))
+            elif kind == 'shift':
+                out.append('inline constexpr uint32_t %s = %d;' % (fp, a))
+            else:
+                comment = '' if b < 0 else '   // at bit %d' % b
+                out.append('inline constexpr uint32_t %s = 0x%X;%s' % (fp, a, comment))
+    out += ['', '}  // namespace hardware::amd_evergreen::reg::st', '']
+    with open(os.path.join(HERE, 'AmdEvergreenStateRegisters.hpp'), 'w', encoding='utf-8') as handle:
+        handle.write('\n'.join(out))
+    return total
+
+
 if __name__ == '__main__':
     count = emit_registers(registers())
     emit_tables(*tables())
-    print('AmdEvergreenRegisters.hpp: %d constants; AmdEvergreenTables.hpp written' % count)
+    eg_count, cm_count = emit_safe(*safe_registers())
+    state_count = emit_state(state_registers())
+    print('AmdEvergreenRegisters.hpp: %d constants; AmdEvergreenTables.hpp written; AmdEvergreenSafeRegisters.hpp: %d + %d registers'
+          % (count, eg_count, cm_count))
+    print('AmdEvergreenStateRegisters.hpp: %d constants' % state_count)

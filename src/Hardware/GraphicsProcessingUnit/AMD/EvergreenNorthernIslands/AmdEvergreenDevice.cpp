@@ -23,6 +23,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenRegisters.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenWindows.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonBios.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/RadeonKmsCore/AmdRadeonFirmware.hpp"
 #include "ObjectContainer/List.hpp"
 
 namespace hardware::amd_evergreen {
@@ -30,6 +31,7 @@ namespace hardware::amd_evergreen {
 namespace {
 
 namespace eg = reg::eg;
+namespace egd = reg::egd;
 using amd_radeon::RingIndex;
 
 // The GART entries of the driver's own buffers: system pages the CPU also touches, so snooped (9.3).
@@ -83,7 +85,8 @@ AmdEvergreenDevice::AmdEvergreenDevice(const AmdEvergreenChip& chip, const AmdEv
       firmware_(*setup.allocator),
       rlc_mapper_{this},
       uvd_new_file_(*setup.allocator),
-      uvd_legacy_file_(*setup.allocator) {
+      uvd_legacy_file_(*setup.allocator),
+      vce_file_(*setup.allocator) {
   windows_ = UniquePointer<amd_radeon::AmdRadeonRegisterAccess>::make(*setup_.allocator, *setup_.mmio, radeon_chip_, *setup_.time);
   if (windows_) hw_ = UniquePointer<AmdEvergreenHardware>::make(*setup_.allocator, AmdEvergreenHardware{*setup_.mmio, *windows_, *setup_.time, chip_});
   vm_geometry_ = amd_radeon::vm_geometry(setup_.vm_gib, -1);
@@ -117,6 +120,7 @@ bool AmdEvergreenDevice::start() {
   if (!one_time_setup()) [[unlikely]] return false;
   if (!startup()) [[unlikely]] return false;
   if (!ring_tests()) [[unlikely]] return false;
+  (void)pm_apply();   // the profile of 15.7 once the rings run (a failure leaves the clocks where they are)
   if (!info_) {
     info_ = UniquePointer<amd_radeon::AmdRadeonInfo>::make(*setup_.allocator, radeon_chip_, info_facts(), *this);
     if (!info_) [[unlikely]] return fail(StartStep::Memory);
@@ -173,7 +177,10 @@ bool AmdEvergreenDevice::one_time_setup() {
   // Step 7.
   if (!setup_.firmware || firmware_.load(*setup_.firmware, chip_) != FirmwareError::None) [[unlikely]] return fail(StartStep::Firmware);
   load_uvd_firmware();   // optional: without it the GPU runs without UVD
-  // Step 9 (step 8, power management, is not part of this bring-up: the clocks stay as the VBIOS set them).
+  load_vce_firmware();   // Aruba; optional as UVD
+  // Step 8.
+  setup_pm();
+  // Step 9.
   if (!allocate_buffers()) [[unlikely]] return false;
   return true;
 }
@@ -305,6 +312,7 @@ bool AmdEvergreenDevice::allocate_buffers() {
   if (!ih_) [[unlikely]] return fail(StartStep::Memory);
   for (uint32_t i = 0; i < ring_count(); ++i) irq_common_->get(amd_radeon::irq_ring(ring_index(i)));
   allocate_uvd();
+  allocate_vce();
   return true;
 }
 
@@ -380,6 +388,7 @@ bool AmdEvergreenDevice::startup() {
   // bring_up does both): nothing between the two reads them.
   if (!start_rings()) [[unlikely]] return false;
   start_uvd();
+  start_vce();
   // 7.2 step 13: audio (the pin starts disabled; hot-plug of a sink with audio enables it).
   if (audio_) (void)audio_->init();
   return true;
@@ -460,6 +469,7 @@ bool AmdEvergreenDevice::ring_tests() {
     }
   }
   test_uvd();
+  test_vce();
   return true;
 }
 
@@ -589,9 +599,97 @@ void AmdEvergreenDevice::release_uvd() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// 13.2 VCE (Aruba).
+
+void AmdEvergreenDevice::disable_vce(VceState why) {
+  vce_status_ = why;
+  halt_vce();
+}
+
+void AmdEvergreenDevice::load_vce_firmware() {
+  vce_firmware_ok_ = false;
+  vce_file_.clear();
+  vce_status_ = VceState::Unsupported;
+  if (!chip_.has_vce()) return;
+  const char* name = amd_radeon::vce_firmware_file(chip_.family());
+  if (name == nullptr || !setup_.firmware->read(StringView(name), vce_file_)) {
+    vce_file_.clear();
+    return;
+  }
+  vce_firmware_ok_ = true;
+}
+
+void AmdEvergreenDevice::allocate_vce() {
+  if (!vce_firmware_ok_) {
+    vce_status_ = VceState::Unsupported;
+    return;
+  }
+  allocators::IAllocator& allocator = *setup_.allocator;
+  vce_ = UniquePointer<AmdEvergreenVce>::make(allocator, allocator, *windows_, *setup_.time, vce_file_.view());
+  if (!vce_ || !vce_->valid()) [[unlikely]] return disable_vce(VceState::Failed);
+  const uint64_t bytes = vce_->buffer_bytes();
+  if (bytes == 0) [[unlikely]] return disable_vce(VceState::Unsupported);
+  // The firmware buffer: pinned VRAM, page aligned (RadeonKmsCore.md 13.2).
+  const Optional<uint64_t> address = vram_pool_.allocate(bytes, amd_radeon::kGpuPageBytes);
+  if (!address) [[unlikely]] return disable_vce(VceState::BadBuffer);
+  vce_buffer_ = *address;
+  ByteView cpu;
+  if (!vram_pool_.cpu_view(vce_buffer_, bytes, &cpu)) [[unlikely]] return disable_vce(VceState::BadBuffer);
+  const VceState buffer = vce_->set_buffer(cpu, vce_buffer_);
+  if (buffer != VceState::Ok) [[unlikely]] return disable_vce(buffer);
+  // Two 4 KiB rings in the GTT after the UVD ring (10.1), fences in the write-back page's VCE slots.
+  for (uint32_t n = 0; n < AmdEvergreenVce::kRings; ++n) {
+    driver::DmaBuffer& memory = vce_ring_memory_[n];
+    const uint64_t gtt = n == 0 ? kGttVce1Ring : kGttVce2Ring;
+    if (!memory.allocate(allocator, kVceRingBytes, 4096) || !reachable(memory) || !map_gtt(memory, gtt)) [[unlikely]] {
+      return disable_vce(VceState::Failed);
+    }
+    const VceState ring = vce_->create_ring(n, memory.view().cast<uint32_t>(), gtt_address(gtt), writeback_.view().cast<uint32_t>(),
+                                            gtt_address(kGttWriteback));
+    if (ring != VceState::Ok) [[unlikely]] return disable_vce(ring);
+  }
+  vce_status_ = VceState::Ok;
+}
+
+void AmdEvergreenDevice::start_vce() {
+  if (!vce_ || vce_status_ != VceState::Ok) return;
+  // The encode clock first (13.2: ECCLK through the ATOM engine-PLL divider computation; EVCLK is not programmed on Aruba).
+  IAmdEvergreenEnginePll* pll = setup_.platform->engine_pll();
+  if (pll == nullptr || !set_vce_clocks(*hw_, *pll, AmdEvergreenVce::kEncodeEvclk, AmdEvergreenVce::kEncodeEcclk)) [[unlikely]] {
+    return disable_vce(VceState::Failed);
+  }
+  for (driver::DmaBuffer& memory : vce_ring_memory_) memory.view().fill(0);
+  const VceState status = vce_->start(*packets_);
+  if (status != VceState::Ok) [[unlikely]] return disable_vce(status);
+}
+
+void AmdEvergreenDevice::test_vce() {
+  if (!vce_ || !vce_->started()) return;
+  const VceState status = vce_->test(*scheduler_, *ib_pool_);
+  if (status != VceState::Ok) [[unlikely]] return disable_vce(status);
+  vce_ready_ = true;
+}
+
+void AmdEvergreenDevice::halt_vce() {
+  vce_ready_ = false;
+  if (vce_) vce_->halt(scheduler_.get(), packets_.get());
+}
+
+void AmdEvergreenDevice::release_vce() {
+  halt_vce();
+  vce_.reset();
+  for (driver::DmaBuffer& memory : vce_ring_memory_) memory.release();
+  if (vce_buffer_ != 0) (void)vram_pool_.release(vce_buffer_);
+  vce_buffer_ = 0;
+  vce_firmware_ok_ = false;
+  vce_file_.clear();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
 // 15.8.
 
 void AmdEvergreenDevice::wait_idle() {
+  if (vce_) vce_->wait_fences(kSuspendWaitUs);
   for (uint32_t i = 0; i <= ring_count(); ++i) {
     Ring& ring = i < ring_count() ? rings_[i] : uvd_ring_;
     if (!ring.attached || !ring.fences) continue;
@@ -607,6 +705,7 @@ void AmdEvergreenDevice::halt_engines() {
   if (audio_) (void)audio_->init();
   // 15.8 step 2 (the common UVD suspend saves nothing: the kernel holds no decode sessions).
   halt_uvd();
+  halt_vce();
   for (uint32_t i = 0; i < 3; ++i) {
     if (rings_[i].attached) scheduler_->detach(ring_index(i));
     rings_[i].attached = false;
@@ -653,6 +752,7 @@ void AmdEvergreenDevice::release() {
   info_.reset();
   audio_.reset();
   release_uvd();
+  release_vce();
   ih_.reset();
   irq_common_.reset();
   irq_hw_.reset();
@@ -687,7 +787,8 @@ void AmdEvergreenDevice::release() {
 bool AmdEvergreenDevice::suspend() {
   if (!running_ || suspended_) [[unlikely]] return false;
   wait_idle();
-  // Power management is not part of this bring-up (15.8 step 1); audio (step 1), UVD (step 2) and steps 3-7.
+  // 15.8 step 1: the profile method keeps no state on the chip to save (resume programs it again); audio (step 1), UVD (step 2) and
+  // steps 3-7.
   halt_engines();
   suspended_ = true;
   return true;
@@ -707,12 +808,104 @@ bool AmdEvergreenDevice::resume() {
     if (report.soft_reset || report.pci_reset) ++resets_;
     if (!ok) [[unlikely]] return fail(StartStep::Reset);
   }
-  // ASIC_Init unconditionally, then the golden registers (power management resume: no DPM in this bring-up).
+  // ASIC_Init unconditionally, then the golden registers; the profile method's resume (the Barts .. Cayman defaults, then the profile)
+  // once the rings run again.
   if (!setup_.platform->asic_init()) [[unlikely]] return fail(StartStep::Post);
   (void)apply_golden_registers(hw.mmio, chip_);
   if (!startup()) [[unlikely]] return false;
   if (!ring_tests()) [[unlikely]] return false;
+  if (pm_ && pm_->ready()) {
+    if (enabled_crtcs() == 0) {
+      pm_last_ = pm_->resume();
+      pm_deferred_ = false;
+    } else {
+      pm_deferred_ = true;
+    }
+  }
   return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// 15.7 power management: the profile method. DPM (Cypress, Sumo, BTC, NI, Trinity) is selected per the rules but not implemented yet
+// (status file, K8 .. K12), so the profile method runs in its place, as the reference driver does when DPM fails.
+
+void AmdEvergreenDevice::setup_pm() {
+  pm_.reset();
+  pm_deferred_ = false;
+  pm_init_ = PmInitStatus::NoProfiles;
+  amd_radeon::IAmdRadeonAtomRunner* runner = setup_.platform->atom_runner();
+  const ConstByteView image_bytes = setup_.platform->bios_image();
+  if (!runner || image_bytes.size() == 0) return;   // no interpreter on this architecture (R1): the VBIOS clocks stay
+  amd_atom::AmdAtomImage image;
+  if (image.open(image_bytes) != amd_atom::AtomError::None) [[unlikely]] return;
+  // The table is large (32 states of 8 modes): it is read into the heap, not onto the kernel stack, and the controller keeps a copy.
+  UniquePointer<PowerStateTable> table = UniquePointer<PowerStateTable>::make(*setup_.allocator);
+  if (!table) [[unlikely]] return;
+  pm_ = UniquePointer<AmdEvergreenPm>::make(*setup_.allocator, *hw_, *runner, static_cast<IAmdEvergreenPmEnvironment&>(*this));
+  if (!pm_) [[unlikely]] return;
+  PowerDefaults defaults;
+  defaults.sclk_10khz = clocks_.default_sclk_10khz;
+  defaults.mclk_10khz = clocks_.default_mclk_10khz;
+  PmSelectionInput input;
+  input.rlc_firmware = firmware_.has(FirmwareImage::Rlc);
+  input.smc_firmware = firmware_.has(FirmwareImage::Smc);
+  input.subsystem_vendor = setup_.subsystem_vendor;
+  input.subsystem_device = setup_.subsystem_device;
+  input.option = setup_.dpm_option;
+  const PmSelection selection = select_pm_method(chip_, input);
+  power_source_ = read_power_states(image, chip_, defaults, table.get());
+  pm_init_ = pm_->init(selection, *table, firmware_.has(FirmwareImage::Mc));
+  if (!pm_->ready()) [[unlikely]] pm_.reset();
+}
+
+uint32_t AmdEvergreenDevice::enabled_crtcs() {
+  const uint32_t bit = egd::kEvergreenCrtcControl_EvergreenCrtcMasterEn.mask();
+  uint32_t mask = 0;
+  for (uint32_t crtc = 0; crtc < chip_.crtc_count(); ++crtc) {
+    mask |= (hw_->mmio.read32(egd::kEvergreenCrtcControl + crtc_offset(crtc)) & bit) != 0 ? 1u << crtc : 0;
+  }
+  return mask;
+}
+
+amd_radeon::PmChangeStatus AmdEvergreenDevice::pm_apply() {
+  if (!running_ && failed_ != StartStep::None) [[unlikely]] return amd_radeon::PmChangeStatus::Unchanged;
+  if (!pm_ || suspended_) return amd_radeon::PmChangeStatus::Unchanged;
+  // A CRTC the firmware lit (the boot console) runs a mode whose watermarks this driver cannot compute before it sets modes itself
+  // (H5): a clock change under it could starve the scan-out, so the change waits.
+  if (enabled_crtcs() != 0) {
+    pm_deferred_ = true;
+    return amd_radeon::PmChangeStatus::Unchanged;
+  }
+  pm_deferred_ = false;
+  pm_last_ = pm_->apply();
+  return pm_last_;
+}
+
+bool AmdEvergreenDevice::wait_rings_idle() {
+  // RadeonKmsCore.md 15.2 step 1: every ring's last fence signalled.
+  bool idle = true;
+  for (uint32_t i = 0; i <= ring_count(); ++i) {
+    Ring& ring = i < ring_count() ? rings_[i] : uvd_ring_;
+    if (!ring.attached || !ring.fences) continue;
+    const uint64_t last = ring.fences->last_emitted();
+    if (last != 0 && ring.fences->wait(last, kSuspendWaitUs) != amd_radeon::FenceWait::Done) [[unlikely]] idle = false;
+  }
+  return idle;
+}
+
+void AmdEvergreenDevice::bandwidth_update(const WatermarkClocks& clocks) {
+  // No CRTC is enabled here (pm_apply waits otherwise): every CRTC gets the disabled watermarks of 12.5.
+  WatermarkMode modes[BandwidthReport::kMaxCrtcs];
+  BandwidthReport report;
+  (void)amd_evergreen::bandwidth_update(*hw_, ArrayView<const WatermarkMode>(modes, chip_.crtc_count()), clocks, clocks, false, &report);
+}
+
+uint32_t AmdEvergreenDevice::current_sclk_10khz() {
+  return pm_ ? pm_->current().engine : clocks_.default_sclk_10khz;
+}
+
+uint32_t AmdEvergreenDevice::current_mclk_10khz() {
+  return pm_ ? pm_->current().memory : clocks_.default_mclk_10khz;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -724,6 +917,7 @@ void AmdEvergreenDevice::poll() {
     if (ring.fences) (void)ring.fences->process();
   }
   if (uvd_ring_.fences) (void)uvd_ring_.fences->process();
+  if (vce_) vce_->process_fences();
   if (irq_common_) (void)irq_common_->pump();
 }
 

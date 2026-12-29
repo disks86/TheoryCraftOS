@@ -16,7 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// One Navi 4x GPU (docs/Hardware/AMD/Navi4x.md section 18 steps 1 and 3; sections 1, 4, 7.1). start() does step 1 of the checklist:
+// One Navi 4x GPU (docs/Hardware/AMD/Navi4x.md section 18; sections 1, 2, 4, 7.1, 7.2, 15.5). start() does:
 //
 //   1. the PCI function must answer (configuration space not all ones); memory decoding is switched on if the firmware left it off;
 //   2. BAR 5 (registers), BAR 2 (doorbells) and BAR 0 (the video memory aperture) are sized and mapped (BAR 0 by its Resizable BAR
@@ -26,25 +26,37 @@
 //   5. the graphics core must be GC 12.0.0 or 12.0.1 (anything else is not this unit's);
 //   6. every block's segment bases come from the table (a missing required block is named in status());
 //   7. the facts of section 1 are read: silicon and external revision, product name, video memory size, the IP versions of the other
-//      blocks, the firmware names' inputs, and the reset decision inputs of 7.1.
+//      blocks, the firmware names' inputs, and the reset decision inputs of 7.1;
+//   8. the bring-up of 18 steps 3-13 (AmdNavi4xEngines: common set-up, GMC, IH, PSP, GFX with MES and the kernel rings, SDMA, clock
+//      gating), with the IH on an MSI (x86-64) or polled. A missing firmware file fails start() with its name (the pool offers the
+//      device again once the file system is mounted, DriverArchitecture.md section 12).
 //
-// What start() does not do yet: the reset of 7.1 (needs the SMU, FirmwarePspSmu), and steps 3-16 of section 18 (their register
-// sequences exist in the other files of the unit; the PSP and SMU steps they need between them do not). Until then the instance is
-// an identification probe (IGpuProbe) that leaves the device as the firmware set it up, apart from memory decoding, which stop() and
-// a failed start() switch off again when start() switched it on.
+// Without a firmware source at all (an image with no file system) the instance stays an identification probe and says so in status().
+// With one, section 18 step 2 comes before the bring-up: the video BIOS is read (AmdNavi4xVbios: the VRAM copy, the expansion ROM, the
+// SMUIO ROM port; a card without one fails start() with kNoVbios), and when 7.1 says the chip needs a reset first (the security OS is
+// alive) the mode-1 reset of 15.4 runs (AmdNavi4xMode1: SMU debug message 2, PCI configuration saved and restored, PSP bootloader, memory
+// size), followed by ASIC_Init v2.1 from the video BIOS; a failure there fails start() with kReset and names the step. resume() does the
+// same when the engines' S3 check finds the security OS still running: the reset, then a fresh bring-up (video memory is lost). A failed start() leaves the device as it found it: every engine stopped, every buffer given back, memory decoding and bus
+// mastering switched off again when start() switched them on.
 //
-// The temperature needs the SMU metrics table (section 15.7, FirmwarePspSmu): temperature_millicelsius() answers -1 ("unknown").
+// temperature_millicelsius() reads the edge temperature from the SMU metrics table (15.7) while the engines run with the SMU, else -1.
 #pragma once
 #include <stdint.h>
+#include "Hardware/Bus/Pci/PciMsi.hpp"
 #include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreDiscoveryLoad.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreInfo.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCorePci.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreRegisters.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/AmdgpuCore/AmdCoreSriov.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xEngines.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xGfx.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xIdentify.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xInfo.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xMmio.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Navi4x/AmdNavi4xVbios.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
+#include "Kernel/Sync.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/FixedString.hpp"
 #include "Utility/Optional.hpp"
@@ -88,6 +100,10 @@ enum class StartError : uint8_t {
   kNotNavi4x,         // a graphics core other than 12.0.0 / 12.0.1
   kMissingBlock,      // a required block has no bases (status names it)
   kVramNotReady,      // RCC_CONFIG_MEMSIZE reads 0 or all ones
+  kNoFirmware,        // no firmware source, or a file missing (status names it)
+  kBringup,           // a bring-up step failed (status names it; bringup_report() has the detail)
+  kNoVbios,           // section 18 step 2: no source gave a usable video BIOS (status names why)
+  kReset,             // 7.1 / 15.4: the mode-1 reset or the ASIC_Init after it failed (status names the step)
 };
 
 // What start() read (section 1 and 7.1).
@@ -106,12 +122,15 @@ struct DeviceFacts {
   uint64_t doorbell_bar_bytes = 0;
   uint64_t register_window = 0;      // bytes of BAR 5 mapped
   bool sos_alive = false;            // 7.1: MPASP_SMN_C2PMSG_81 non-zero
-  bool reset_needed = false;         // 7.1: a discrete card whose security OS is alive
+  bool reset_needed = false;         // 7.1: a discrete card whose security OS is alive (never on a virtual function: the host resets)
+  uint32_t virtualization = 0;       // 15.9: the amd_core::sriov_cap word from RCC_IOV_FUNC_IDENTIFIER
+  uint32_t resets = 0;               // mode-1 resets done by this instance (7.1 at start, 15.5 at resume)
+  uint32_t vram_lost = 0;            // section 17 VRAM_LOST_COUNTER: resumes of running engines (15.5 takes video memory as lost)
   amd_core::GcInfo gc_info;          // the discovery GC table
   FirmwareTarget firmware;           // inputs of the firmware names (8.1)
 };
 
-class AmdNavi4xDevice final : public driver::IDriverInstance, public IGpuProbe {
+class AmdNavi4xDevice final : public driver::IDriverInstance, public IGpuProbe, private IIhBusMaster {
  public:
   explicit AmdNavi4xDevice(const driver::DriverBindContext& context);
   AmdNavi4xDevice(const AmdNavi4xDevice&) = delete;
@@ -122,34 +141,56 @@ class AmdNavi4xDevice final : public driver::IDriverInstance, public IGpuProbe {
   const char* status() const override { return status_.c_str(); }
   [[nodiscard]] bool start() override;
   void stop() override;
-  [[nodiscard]] bool suspend() override;   // the probe enables no interrupt and keeps no device state
+  [[nodiscard]] bool suspend() override;   // 15.5 through the engines (an identification-only probe keeps no device state)
   [[nodiscard]] bool resume() override;
   IGpuProbe* probe() override { return started_ ? this : nullptr; }
 
   // --- IGpuProbe
   uint64_t vram_bytes() const override { return facts_.vram_bytes; }
-  int32_t temperature_millicelsius() override { return -1; }   // unknown without the SMU (header comment)
+  int32_t temperature_millicelsius() override;   // -1 without a running SMU (header comment)
 
   StartError error() const { return error_; }
   bool started() const { return started_; }
+  // 15.9: this function is an SR-IOV virtual function. Such a function is identified only: its engines belong to the host until the VF
+  // bring-up of 15.9 (mailbox exclusive access, RLCG register path, the VF PSP ring) asks for them, which the unit does not do yet.
+  bool virtual_function() const { return amd_core::sriov_is_vf(facts_.virtualization); }
   const DeviceFacts& facts() const { return facts_; }
   const amd_core::DiscoveryTable* discovery() const { return table_ ? table_.get() : nullptr; }
   AmdNavi4xMmio* mmio() { return mmio_ ? mmio_.get() : nullptr; }
   amd_core::AmdCoreMmio* core_mmio() { return core_ ? core_.get() : nullptr; }
   driver::IRegisterSpace* doorbells() { return doorbells_; }
   driver::IRegisterSpace* aperture() { return aperture_; }
+  // The engines (null for an identification-only probe or before start()); valid during start() from step 8 on, so a test model can
+  // follow them.
+  AmdNavi4xEngines* engines() { return engines_ ? engines_.get() : nullptr; }
+  const EngineReport& bringup_report() const { return report_; }
+  // Section 18 step 2: the video BIOS read before the bring-up (null for an identification-only probe).
+  const AmdNavi4xVbios* vbios() const { return vbios_ ? vbios_.get() : nullptr; }
+  // The configuration the next start() brings the engines up with (load path, ring sizes, clock gating).
+  void set_engine_config(const EngineConfig& config) { engine_config_ = config; }
+  bool interrupt_line() const { return line_attached_; }
   // Section 17: the DEV_INFO state that identification alone determines (the topology and clocks come with the GFX and SMU bring-up).
   void device_state(amd_core::AmdInfoDeviceState& out) const;
   // The same with the harvesting of 7.6 read by the graphics bring-up: the compute-unit bitmap and count and the enabled render
   // backends (fill_cu_info).
   void device_state(amd_core::AmdInfoDeviceState& out, const Topology& topology) const;
+  // Section 17: the render node's INFO answers (AmdNavi4xInfo). Lives as long as the device; safe to call from any thread at any time.
+  amd_core::IAmdInfoDevice& info() { return info_; }
 
  private:
+  friend class AmdNavi4xInfo;
+
   [[nodiscard]] bool fail(StartError error, const char* detail = nullptr);
   void release();
   [[nodiscard]] bool map_bars();
   [[nodiscard]] bool identify();
   [[nodiscard]] bool read_facts();
+  [[nodiscard]] bool read_vbios();
+  [[nodiscard]] bool reset_chip();
+  [[nodiscard]] bool bring_up();
+  void attach_interrupt();
+  void detach_interrupt();
+  [[nodiscard]] bool enable_bus_mastering() override;
 
   driver::DriverBindContext context_;
   FixedString<64> name_;
@@ -157,6 +198,9 @@ class AmdNavi4xDevice final : public driver::IDriverInstance, public IGpuProbe {
   StartError error_ = StartError::kNone;
   bool started_ = false;
   bool decode_switched_on_ = false;
+  bool master_switched_on_ = false;
+  bool line_attached_ = false;
+  uint32_t line_ = 0;
   driver::MmioRegisterSpace register_storage_, doorbell_storage_, aperture_storage_;
   driver::IRegisterSpace* registers_ = nullptr;
   driver::IRegisterSpace* doorbells_ = nullptr;
@@ -166,6 +210,16 @@ class AmdNavi4xDevice final : public driver::IDriverInstance, public IGpuProbe {
   UniquePointer<ByteBuffer> binary_;
   UniquePointer<AmdNavi4xMmio> mmio_;
   DeviceFacts facts_;
+  EngineConfig engine_config_;
+  EngineReport report_;
+  UniquePointer<AmdNavi4xEngines> engines_;
+  UniquePointer<AmdNavi4xVbios> vbios_;
+  // Held by start, stop, suspend, resume, the probe's sensor read and every INFO query (AmdNavi4xInfo).
+  mutable kernel::Mutex lifecycle_;
+  AmdNavi4xInfo info_{*this};
+#if defined(__x86_64__)
+  UniquePointer<PciMsi> msi_;   // PciMsi.cpp is in the x86-64 image only (the message form is x86's)
+#endif
 };
 
 // Section 17 / 7.6: DEV_INFO's compute-unit bitmap ([4][4]: shader engine i, array j at [i % 4][j + (i / 4) * 2], each WGP two bits), the

@@ -103,6 +103,14 @@ struct NvKeplerCtxswRecovery {
   uint32_t runlists = 0;               // the runlists blocked and allowed again
 };
 
+// What a suspend of the FIFO (15.8, nvgpu's channel side) did.
+struct NvKeplerFifoSuspend {
+  uint32_t channels = 0;         // live channels disabled, preempted, taken off their runlists and unbound (rebound at resume)
+  uint32_t preempts = 0;         // preempts issued (one per channel without a TSG, one per TSG)
+  uint32_t runlists = 0;         // bit r: runlist r was submitted without them
+  uint32_t faulted = 0;          // channels already recovered (15.7): unbound, not rebound at resume
+};
+
 struct NvKeplerFifoConfig {
   uint32_t runlist_entries = 0;   // capacity of each runlist buffer; 0: chip.channels x 2 (every channel in its own TSG)
 };
@@ -141,6 +149,19 @@ class NvKeplerFifoManager {
   uint32_t tsg_channels(uint32_t id) const;
 
   uint32_t channels_in_use() const { return channels_in_use_; }
+
+  // ---- Suspend and resume (15.8) ----
+  // nvgpu's steps 2 and 5, which a Kepler driver follows so that work in flight continues after resume: every live channel that recovery
+  // did not mark (15.7) is disabled, then preempted (its TSG once), so FECS saves its context into its context buffer; the affected
+  // runlists are submitted without them (one update each); then every bound channel is unbound (CHAN_INST = 0). Channels keep their ids,
+  // instance blocks, USERD slots and rings. BadState unless running and not suspended; DeviceLost; Timeout when a preempt or a runlist
+  // update does not finish: then every channel is enabled and listed again and the FIFO keeps running (the suspend is abandoned).
+  [[nodiscard]] NvKeplerStatus suspend(NvKeplerFifoSuspend* out = nullptr);
+  // After the instance memory is back: 7.8 steps 1-5 again (nvk_fifo_init with the same USERD address), every channel suspend() took off
+  // bound to its instance block and runlist and enabled again, and every runlist submitted with them (7.8 step 6). BadState unless
+  // suspended; the statuses of nvk_fifo_init, the binds and the commits (the FIFO then stays suspended).
+  [[nodiscard]] NvKeplerStatus resume();
+  bool suspended() const { return suspended_; }
 
   // ---- Recovery (15.7, NvKeplerRecovery.cpp) ----
   // The channel whose instance block is at `instance` (an MMU fault's instance, 14.3); empty when no live channel has it.
@@ -182,6 +203,7 @@ class NvKeplerFifoManager {
     bool used = false;
     bool listed = false;   // on its runlist
     bool faulted = false;  // recovered (15.7): never listed again
+    bool parked = false;   // listed when suspend() took it off (15.8)
     uint64_t instance = 0; // its bound instance block
   };
   struct TsgSlot {
@@ -197,6 +219,9 @@ class NvKeplerFifoManager {
   // TSG) and submits it.
   [[nodiscard]] NvKeplerStatus commit(uint32_t runlist, bool wait = true);
   void free_runlists();
+  // suspend()'s undo: every channel it disabled enabled again, every parked channel listed again, the runlists of `runlists` submitted.
+  void unpark(uint32_t runlists);
+  [[nodiscard]] NvKeplerStatus set_enabled(uint32_t id, bool enabled);
 
   NvKeplerInstmem& instmem_;
   NvKeplerFifoState state_;
@@ -214,6 +239,7 @@ class NvKeplerFifoManager {
   List<TsgCursor> cursors_;   // GK110+: scratch for commit(), one per TSG id, reserved at start()
   uint32_t channels_in_use_ = 0;
   bool ready_ = false;
+  bool suspended_ = false;
 };
 
 // The engines whose context pointer a channel can carry on Kepler (10.3): copy engines have none, SEC and VIC are absent.

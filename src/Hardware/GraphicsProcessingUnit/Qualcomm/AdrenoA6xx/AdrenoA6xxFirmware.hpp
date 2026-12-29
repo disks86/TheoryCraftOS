@@ -34,6 +34,7 @@
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu/AdrenoGmuFuses.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu/AdrenoGmuGpuInit.hpp"
 #include "Hardware/GraphicsProcessingUnit/Qualcomm/AdrenoGmu/AdrenoGmuRegisterMap.hpp"
+#include "Utility/ByteBuffer.hpp"
 
 namespace hardware::adreno_a6xx {
 
@@ -60,6 +61,26 @@ struct SqeLoadReport {
 // released first).
 [[nodiscard]] SqeLoadReport load_sqe(driver::IFirmwareSource* source, allocators::IAllocator& allocator, const ChipInfo& chip, AdrenoA6xxGpuMemory& memory,
                                      adreno_gmu::AdrenoGmuSqe& sqe);
+
+// The A612's RGMU image (8.1, 15.2 "RGMU"): the catalog's `a612_rgmu.bin`, looked up as "qcom/<name>" then "<name>", checked to be a raw ITCM
+// image (whole dwords, at most 32 KiB: adreno_gmu::AdrenoGmuImage::parse_raw) and kept in `out` for every power-up (KGSL writes it into the ITCM at
+// each boot; recovery boots again).
+enum class RgmuLoad : uint8_t {
+  Ok,
+  NotRgmu,     // the chip has no RGMU image (only the A612 has one)
+  NoSource,
+  NotFound,
+  BadImage,    // not a raw ITCM image
+};
+const char* rgmu_load_name(RgmuLoad status);
+struct RgmuLoadReport {
+  RgmuLoad status = RgmuLoad::NotFound;
+  const char* name = nullptr;
+  uint32_t lookup = 0;   // 0: "qcom/<name>", 1: "<name>"
+  bool ok() const { return status == RgmuLoad::Ok; }
+};
+// `source` may be null. On a failure `out` is left empty.
+[[nodiscard]] RgmuLoadReport load_rgmu_firmware(driver::IFirmwareSource* source, const ChipInfo& chip, ByteBuffer& out);
 
 // Section 7.1 step 2 with the catalog's fuse table. `cell`: the `speed_bin` nvmem cell's bytes (little-endian, at most 4), null when the device tree
 // names no such cell (every OPP is usable then). BadCell: a cell of 0 or more than 4 bytes, which aborts the probe.

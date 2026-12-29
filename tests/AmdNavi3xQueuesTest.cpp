@@ -59,7 +59,9 @@ void test_topology() {
     CHECK(t.compute[i].high_priority == (i == 0));
   }
   // RS64 firmware or TMZ: one gfx pipe, one ring, no high-priority gfx ring.
-  for (const QueueTopologyOptions o : {QueueTopologyOptions{true, false, 8}, QueueTopologyOptions{false, true, 8}}) {
+  // 16.5: kernel queues disabled (user queues only) also leaves one gfx ring.
+  for (const QueueTopologyOptions o : {QueueTopologyOptions{true, false, 8, false}, QueueTopologyOptions{false, true, 8, false},
+                                       QueueTopologyOptions{false, false, 8, true}}) {
     const KernelQueueTopology one = kernel_queue_topology(navi31(), o).value();
     CHECK(one.gfx_pipes == 1 && one.gfx_rings == 1 && !one.gfx[0].high_priority);
   }

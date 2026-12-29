@@ -39,6 +39,7 @@
 #include "FakeAmdEvergreenFirmware.hpp"
 #include "FakeAmdEvergreenGpu.hpp"
 #include "FakeAmdEvergreenUvd.hpp"
+#include "FakeAmdEvergreenVce.hpp"
 #include "FakeInterruptLines.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/EvergreenNorthernIslands/AmdEvergreenDevice.hpp"
 
@@ -77,6 +78,11 @@ class FakeAmdEvergreenPlatform final : public hardware::amd_evergreen::IAmdEverg
   bool has_engine_pll = true;
   FakeAmdEvergreenEnginePll pll;
   hardware::amd_evergreen::IAmdEvergreenEnginePll* engine_pll() override { return has_engine_pll ? &pll : nullptr; }
+  // 7.1 step 8: no BIOS image or runner unless a test sets them (the clocks then stay as posted).
+  std::vector<uint8_t> bios;
+  hardware::amd_radeon::IAmdRadeonAtomRunner* runner = nullptr;
+  ConstByteView bios_image() override { return ConstByteView(bios.data(), bios.size()); }
+  hardware::amd_radeon::IAmdRadeonAtomRunner* atom_runner() override { return runner; }
   bool set_bus_master(bool on) override {
     if (on && !bus_master_ok) return false;
     bus_master = on;
@@ -121,7 +127,8 @@ struct FakeAmdEvergreenBoard {
         cp(gpu.mmio, memory),
         dma0(gpu.mmio, memory, 0),
         dma1(gpu.mmio, memory, 1),
-        uvd(gpu.mmio, memory) {
+        uvd(gpu.mmio, memory),
+        vce(gpu.mmio, memory) {
     gpu.mmio.poke(0x5428, memsize_of(chip));
     if (chip.igp()) gpu.mmio.poke(0x2024, ((kIgpVramBase >> 24) & 0xFFFF) | ((((kIgpVramBase + vram_bytes(chip) - 1) >> 24) & 0xFFFF) << 16));
     vram_start = chip.igp() ? kIgpVramBase : 0;
@@ -132,6 +139,7 @@ struct FakeAmdEvergreenBoard {
     dma0.on_trap = [this] { pump(); };
     dma1.on_trap = [this] { pump(); };
     uvd.on_trap = [this] { pump(); };
+    vce.on_trap = [this] { pump(); };
     source_storage = files.source();
   }
 
@@ -202,6 +210,7 @@ struct FakeAmdEvergreenBoard {
   FakeAmdEvergreenDma dma0;
   FakeAmdEvergreenDma dma1;
   FakeAmdEvergreenUvd uvd;
+  FakeAmdEvergreenVce vce;
   uint32_t flush_response = 1;
   std::atomic<uint64_t> translations{0};
   std::atomic<hardware::amd_evergreen::AmdEvergreenDevice*> device{nullptr};

@@ -63,6 +63,7 @@ Nv30Status Nv30BufferManager::initialize(const Nv30BufferConfig& config) {
     return Nv30Status::BadArgument;
   if (!vram_.reset(config.vram_start, config.vram_end - config.vram_start)) [[unlikely]] return Nv30Status::BadArgument;
   config_ = config;
+  gart_bytes_ = config.gart_bytes;
   regions_used_ = 0;
   vram_used_ = gart_used_ = 0;
   clock_ = 0;
@@ -70,7 +71,10 @@ Nv30Status Nv30BufferManager::initialize(const Nv30BufferConfig& config) {
   return Nv30Status::Ok;
 }
 
+void Nv30BufferManager::set_backend(Nv30BufferBackend* backend) { config_.backend = backend; }
+
 void Nv30BufferManager::shutdown() {
+  deferred_.clear();   // the device is reset: nothing it queued runs any more
   buffers_.clear();   // DmaBuffer destructors free the pages; the device's reset forgets regions and GART entries
   ready_ = false;
   regions_used_ = 0;
@@ -95,7 +99,37 @@ bool Nv30BufferManager::vram_alloc(Nv30Buffer& b, uint64_t* offset) {
   return true;
 }
 
+void Nv30BufferManager::defer(Nv30Buffer& b, bool fenced, uint32_t sequence, uint64_t gart, uint64_t vram) {
+  Deferred d;
+  d.gart = gart;
+  d.vram = vram;
+  d.sequence = sequence;
+  d.fenced = fenced;
+  // Without room for the record the ranges are simply never given back (a leak of address space, never a reuse under the GPU).
+  (void)deferred_.push_back(d);
+  if (fenced) {
+    b.fence_ = sequence;
+    b.fenced_ = true;
+  } else {
+    b.stuck_ = true;
+  }
+}
+
+void Nv30BufferManager::retire() {
+  for (uint64_t i = 0; i < deferred_.count();) {
+    const Deferred d = deferred_[i];
+    if (!d.fenced || !config_.backend->fence_done(d.sequence)) {
+      ++i;
+      continue;
+    }
+    if (d.gart != kNone) (void)config_.backend->gart_unmap(d.gart);
+    if (d.vram != kNone) (void)vram_.release(d.vram);
+    (void)deferred_.remove_at(i);
+  }
+}
+
 Nv30Status Nv30BufferManager::wait_idle(Nv30Buffer& b) {
+  if (b.stuck_) [[unlikely]] return Nv30Status::Busy;
   if (b.fenced_ && !config_.backend->fence_done(b.fence_)) {
     const Nv30Status s = config_.backend->wait(b.fence_);
     if (s != Nv30Status::Ok) [[unlikely]] return s;
@@ -193,7 +227,8 @@ Nv30Status Nv30BufferManager::release_vram(Nv30Buffer& b) {
 
 // Copies the buffer between VRAM at `vram_offset` and its system pages, a window of at most kNv30StagingBytes mapped into the GART at a
 // time, each step fenced and waited for.
-Nv30Status Nv30BufferManager::move_through_window(Nv30Buffer& b, uint64_t vram_offset, bool to_vram) {
+Nv30Status Nv30BufferManager::move_through_window(Nv30Buffer& b, uint64_t vram_offset, bool to_vram, bool* in_flight) {
+  *in_flight = false;
   if (to_vram) b.pages_.clean();
   List<uint64_t> pages(allocator_);
   if (!pages.reserve(kNv30StagingBytes / kNv30PageBytes)) [[unlikely]] return Nv30Status::OutOfMemory;
@@ -209,9 +244,20 @@ Nv30Status Nv30BufferManager::move_through_window(Nv30Buffer& b, uint64_t vram_o
     }
     Nv30Status s = to_vram ? config_.backend->copy(false, window.value(), true, vram_offset + off, n)
                            : config_.backend->copy(true, vram_offset + off, false, window.value(), n);
+    const bool queued = s == Nv30Status::Ok;
     uint32_t sequence = 0;
-    if (s == Nv30Status::Ok) s = config_.backend->fence(&sequence);
-    if (s == Nv30Status::Ok) s = config_.backend->wait(sequence);
+    bool fenced = false;
+    if (queued) {
+      s = config_.backend->fence(&sequence);
+      fenced = s == Nv30Status::Ok;
+    }
+    if (fenced) s = config_.backend->wait(sequence);
+    if (s != Nv30Status::Ok && queued) [[unlikely]] {
+      // The copy may still run: its window stays mapped until its fence passes (or the device is reset).
+      defer(b, fenced, sequence, window.value(), kNone);
+      *in_flight = true;
+      return s;
+    }
     (void)config_.backend->gart_unmap(window.value());
     if (s != Nv30Status::Ok) [[unlikely]] return s;
   }
@@ -223,7 +269,8 @@ Nv30Status Nv30BufferManager::vram_to_system(Nv30Buffer& b) {
   Nv30Status s = ensure_pages(b);
   if (s != Nv30Status::Ok) [[unlikely]] return s;
   if ((s = wait_idle(b)) != Nv30Status::Ok) [[unlikely]] return s;
-  if ((s = move_through_window(b, b.vram_offset_, false)) != Nv30Status::Ok) [[unlikely]] return s;
+  bool in_flight = false;   // on failure the buffer keeps its VRAM: a copy still reading it does no harm
+  if ((s = move_through_window(b, b.vram_offset_, false, &in_flight)) != Nv30Status::Ok) [[unlikely]] return s;
   if ((s = release_vram(b)) != Nv30Status::Ok) [[unlikely]] return s;
   b.domain_ = kNv30DomainSystem;
   return Nv30Status::Ok;
@@ -256,21 +303,35 @@ Nv30Status Nv30BufferManager::to_vram(Nv30Buffer& b) {
   uint64_t offset = 0;
   Nv30Status s = make_room_vram(b, &offset);
   if (s != Nv30Status::Ok) return s;
+  bool in_flight = false;   // a failed copy may still write the new VRAM range: it is then kept until its fence passes
   if ((s = wait_idle(b)) == Nv30Status::Ok) {
     if (b.domain_ == kNv30DomainGart) {
       uint32_t sequence = 0;
       s = config_.backend->copy(false, b.gart_offset_, true, offset, b.bytes_);
-      if (s == Nv30Status::Ok) s = config_.backend->fence(&sequence);
-      if (s == Nv30Status::Ok) s = config_.backend->wait(sequence);
+      const bool queued = s == Nv30Status::Ok;
+      bool fenced = false;
+      if (queued) {
+        s = config_.backend->fence(&sequence);
+        fenced = s == Nv30Status::Ok;
+      }
+      if (fenced) s = config_.backend->wait(sequence);
+      if (s != Nv30Status::Ok && queued) [[unlikely]] {
+        defer(b, fenced, sequence, kNone, offset);
+        return s;
+      }
     } else if (b.fresh_ && config_.bar1 != nullptr && offset <= config_.bar1_bytes && b.bytes_ <= config_.bar1_bytes - offset) {
       for (uint64_t at = 0; at < b.bytes_; at += 4) config_.bar1->write32(offset + at, 0);   // a new buffer reads as zeros
     } else {
       s = ensure_pages(b);
-      if (s == Nv30Status::Ok) s = move_through_window(b, offset, true);
+      if (s == Nv30Status::Ok) s = move_through_window(b, offset, true, &in_flight);
     }
   }
   if (s != Nv30Status::Ok) [[unlikely]] {
-    (void)vram_.release(offset);
+    if (in_flight) {
+      defer(b, b.fenced_, b.fence_, kNone, offset);   // the same fence as the window move_through_window kept
+    } else {
+      (void)vram_.release(offset);
+    }
     return s;
   }
   unmap_gart(b);
@@ -292,8 +353,20 @@ Nv30Status Nv30BufferManager::to_gart(Nv30Buffer& b) {
   if (b.domain_ == kNv30DomainVram) {
     uint32_t sequence = 0;
     s = config_.backend->copy(true, b.vram_offset_, false, b.gart_offset_, b.bytes_);
-    if (s == Nv30Status::Ok) s = config_.backend->fence(&sequence);
-    if (s == Nv30Status::Ok) s = config_.backend->wait(sequence);
+    const bool queued = s == Nv30Status::Ok;
+    bool fenced = false;
+    if (queued) {
+      s = config_.backend->fence(&sequence);
+      fenced = s == Nv30Status::Ok;
+    }
+    if (fenced) s = config_.backend->wait(sequence);
+    if (s != Nv30Status::Ok && queued && !(fenced && config_.backend->fence_done(sequence))) [[unlikely]] {
+      // The copy may still write the GART pages: the range is handed to the deferred list instead of unmapped. The buffer stays in VRAM.
+      b.gart_mapped_ = false;
+      gart_used_ -= b.bytes_;
+      defer(b, fenced, sequence, b.gart_offset_, kNone);
+      return s;
+    }
     if (s == Nv30Status::Ok) s = release_vram(b);
     if (s != Nv30Status::Ok) [[unlikely]] {
       unmap_gart(b);
@@ -309,6 +382,8 @@ Nv30Status Nv30BufferManager::to_gart(Nv30Buffer& b) {
 Nv30Status Nv30BufferManager::create(const Nv30BufferDesc& desc, Nv30Buffer** out) {
   *out = nullptr;
   if (!ready_) [[unlikely]] return Nv30Status::Unsupported;
+  if (config_.backend == nullptr) [[unlikely]] return Nv30Status::NoDevice;
+  retire();
   constexpr uint8_t kGpuDomains = kNv30DomainVram | kNv30DomainGart;
   if (desc.bytes == 0 || desc.bytes > (uint64_t{1} << 32) || (desc.domains & kGpuDomains) == 0 || (desc.domains & ~kGpuDomains) != 0 ||
       (desc.preferred & desc.domains) == 0 || (desc.preferred != kNv30DomainVram && desc.preferred != kNv30DomainGart)) [[unlikely]]
@@ -342,6 +417,8 @@ Nv30Status Nv30BufferManager::create(const Nv30BufferDesc& desc, Nv30Buffer** ou
 }
 
 Nv30Status Nv30BufferManager::destroy(Nv30Buffer* buffer) {
+  if (config_.backend == nullptr) return destroy_detached(buffer);
+  retire();
   if (buffer == nullptr || !buffers_.contains(buffer)) [[unlikely]] return Nv30Status::BadArgument;
   Nv30Status s = wait_idle(*buffer);
   if (s != Nv30Status::Ok) [[unlikely]] return s;
@@ -351,7 +428,22 @@ Nv30Status Nv30BufferManager::destroy(Nv30Buffer* buffer) {
   return Nv30Status::Ok;
 }
 
+Nv30Status Nv30BufferManager::destroy_detached(Nv30Buffer* buffer) {
+  // Suspended (lose_gart ran): nothing queued runs any more and no buffer is mapped in a GART, so a buffer goes with its pages. A VRAM
+  // range it still holds (evict_all failed for it) is only bookkeeping now: its region went with the device.
+  if (buffer == nullptr || !buffers_.contains(buffer)) [[unlikely]] return Nv30Status::BadArgument;
+  if (buffer->gart_mapped_ || buffer->tile_region_ >= 0) [[unlikely]] return Nv30Status::NoDevice;   // the device is attached after all
+  if (buffer->domain_ == kNv30DomainVram) {
+    (void)vram_.release(buffer->vram_offset_);
+    vram_used_ -= buffer->bytes_;
+  }
+  (void)buffers_.erase(buffer);
+  return Nv30Status::Ok;
+}
+
 Nv30Status Nv30BufferManager::place(Nv30Buffer* buffer, uint8_t domains) {
+  if (config_.backend == nullptr) [[unlikely]] return Nv30Status::NoDevice;
+  retire();
   if (buffer == nullptr || !buffers_.contains(buffer)) [[unlikely]] return Nv30Status::BadArgument;
   domains &= buffer->desc_.domains;
   if (domains == 0) [[unlikely]] return Nv30Status::BadArgument;
@@ -379,6 +471,7 @@ void Nv30BufferManager::mark_used(Nv30Buffer* buffer, uint32_t sequence) {
 }
 
 Nv30Status Nv30BufferManager::write(Nv30Buffer* buffer, uint64_t offset, ConstByteView data) {
+  if (config_.backend == nullptr) [[unlikely]] return Nv30Status::NoDevice;
   if (buffer == nullptr || !buffers_.contains(buffer) || offset > buffer->bytes_ || data.size() > buffer->bytes_ - offset) [[unlikely]]
     return Nv30Status::BadArgument;
   Nv30Status s = wait_idle(*buffer);
@@ -397,6 +490,7 @@ Nv30Status Nv30BufferManager::write(Nv30Buffer* buffer, uint64_t offset, ConstBy
 }
 
 Nv30Status Nv30BufferManager::read(Nv30Buffer* buffer, uint64_t offset, ByteView out) {
+  if (config_.backend == nullptr) [[unlikely]] return Nv30Status::NoDevice;
   if (buffer == nullptr || !buffers_.contains(buffer) || offset > buffer->bytes_ || out.size() > buffer->bytes_ - offset) [[unlikely]]
     return Nv30Status::BadArgument;
   Nv30Status s = wait_idle(*buffer);
@@ -413,7 +507,43 @@ Nv30Status Nv30BufferManager::read(Nv30Buffer* buffer, uint64_t offset, ByteView
   return Nv30Status::Ok;
 }
 
+bool Nv30BufferManager::busy(Nv30Buffer* buffer) {
+  if (buffer == nullptr || !buffers_.contains(buffer)) [[unlikely]] return false;
+  if (buffer->stuck_) return true;
+  if (!buffer->fenced_) return false;
+  if (config_.backend == nullptr) return true;
+  if (!config_.backend->fence_done(buffer->fence_)) return true;
+  buffer->fenced_ = false;
+  return false;
+}
+
+Nv30Status Nv30BufferManager::wait(Nv30Buffer* buffer) {
+  if (buffer == nullptr || !buffers_.contains(buffer)) [[unlikely]] return Nv30Status::BadArgument;
+  if (config_.backend == nullptr) [[unlikely]] return Nv30Status::NoDevice;
+  return wait_idle(*buffer);
+}
+
+void Nv30BufferManager::sync_for_cpu(Nv30Buffer* buffer) {
+  if (buffer == nullptr || !buffers_.contains(buffer) || buffer->domain_ == kNv30DomainVram || !buffer->pages_.valid()) return;
+  buffer->pages_.invalidate();
+}
+
+void Nv30BufferManager::sync_for_device(Nv30Buffer* buffer) {
+  if (buffer == nullptr || !buffers_.contains(buffer) || buffer->domain_ == kNv30DomainVram || !buffer->pages_.valid()) return;
+  buffer->fresh_ = false;
+  buffer->pages_.clean();
+}
+
+ByteView Nv30BufferManager::cpu_view(Nv30Buffer* buffer) {
+  if (buffer == nullptr || !buffers_.contains(buffer) || buffer->domain_ == kNv30DomainVram) [[unlikely]] return {};
+  if (ensure_pages(*buffer) != Nv30Status::Ok) [[unlikely]] return {};
+  buffer->fresh_ = false;
+  return buffer->pages_.view();
+}
+
 Nv30Status Nv30BufferManager::evict_all() {
+  if (!ready_ || config_.backend == nullptr) [[unlikely]] return Nv30Status::NoDevice;
+  retire();
   for (Nv30Buffer& b : buffers_) {
     if (b.domain_ != kNv30DomainVram) {
       b.was_vram_ = false;
@@ -427,7 +557,13 @@ Nv30Status Nv30BufferManager::evict_all() {
 }
 
 void Nv30BufferManager::lose_gart() {
+  // The device was reset: nothing queued runs any more. The GART ranges went with the table; the VRAM ranges come back.
+  for (const Deferred& d : deferred_) {
+    if (d.vram != kNone) (void)vram_.release(d.vram);
+  }
+  deferred_.clear();
   for (Nv30Buffer& b : buffers_) {
+    b.stuck_ = false;
     if (b.gart_mapped_) {
       b.gart_mapped_ = false;
       gart_used_ -= b.bytes_;
@@ -441,6 +577,8 @@ void Nv30BufferManager::lose_gart() {
 }
 
 Nv30Status Nv30BufferManager::restore() {
+  if (!ready_ || config_.backend == nullptr) [[unlikely]] return Nv30Status::NoDevice;
+  retire();
   Nv30Status first = Nv30Status::Ok;
   for (Nv30Buffer& b : buffers_) {
     if (b.domain_ == kNv30DomainVram) {

@@ -41,6 +41,7 @@ MemStatus make_icl_i915_facts(const IclDevice& device, const IclTopology& t, con
   I915DeviceFacts f = intel_mem::make_i915_facts(device.mem, device.id->device_id);
   f.pci_revision = device.revision;
   f.cs_timestamp_hz = in.cs_timestamp_hz;
+  f.huc_status = in.huc_status;
   f.oa_timestamp_hz = intel_mem::oa_timestamp_frequency(device.mem, in.cs_timestamp_hz, in.rpm_config0);
 
   // Topology: one slice; each enabled subslice with the EUs enabled in every subslice (7.3).

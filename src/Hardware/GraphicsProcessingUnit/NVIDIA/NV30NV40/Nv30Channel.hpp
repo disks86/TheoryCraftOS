@@ -19,10 +19,16 @@
 // The kernel's own channel on an NV30/NV40 chip (docs/Hardware/Nvidia/NV30NV40.md section 10 "USERD and the push buffer", "Methods handled
 // by PFIFO", "Fences and synchronisation"; section 11 "Subchannels and the Mesa object set", "Memory-to-memory copy").
 //
-//   - A 64 KiB push buffer in VRAM whose first 32 words stay zero (NOPs); the ring wraps through a JUMP to its start and continues from
-//     word 32 once GET has left the first 32 words (MemoryAndFifo's NvMemFifoDmaRing).
-//   - The push buffer's DMA object is a VRAM DMA object over all of VRAM (class 0x3d, read-write), named by the VRAM handle too, so that a
-//     user push buffer anywhere in VRAM can be executed by a CALL from this ring (section 17).
+//   - A 64 KiB push buffer in VRAM or in the GART aperture ("memory (VRAM or system memory)", section 3) whose first 32 words stay zero
+//     (NOPs); the ring wraps through a JUMP to its start and continues from word 32 once GET has left the first 32 words (MemoryAndFifo's
+//     NvMemFifoDmaRing).
+//   - The push buffer's DMA object is the VRAM DMA object over all of VRAM (class 0x3d, read-write) or the GART DMA object over the whole
+//     aperture, named by the channel's VRAM or GART handle too, so that a user push buffer anywhere in that domain can be executed by a
+//     CALL from this ring (section 17: CALL offsets are offsets in the push buffer's DMA object).
+//   - The channel's PGRAPH context (section 10, "Binding an engine context"; section 11): created once the channel is started and before
+//     its first OBJECT method is fetched, destroyed (unloaded first) when it closes.
+//   - A user channel (section 17 CHANNEL_ALLOC) has the same ring, DMA objects under the handles the client chose, and no other objects:
+//     the client creates its own (GROBJ_ALLOC).
 //   - A GART DMA object over the whole aperture: on the NV04 page-list table the table object itself (section 9: a window at GART offset 0
 //     reuses it), on the NV41/NV44 tables a PCI-target object at aperture offset 0.
 //   - The Linux kernel channel's object set: the software object (NV10 software class) on subchannel 1, the image-blit object (class
@@ -37,10 +43,12 @@
 // Not synchronized: the device's channel lock serializes every call. wait() and the ring's reserve poll with the time source and may sleep.
 #pragma once
 #include <stdint.h>
+#include "Hardware/Driver/DmaMemory.hpp"
 #include "Hardware/Driver/RegisterSpace.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/MemoryAndFifo/NvMemFifoRing.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Fifo.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Gart.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Graph.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NV30NV40/Nv30Objects.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/Optional.hpp"
@@ -85,6 +93,18 @@ inline constexpr uint32_t kNv30SubchannelSoftware = 1;
 inline constexpr uint32_t kNv30SubchannelBlit = 2;
 inline constexpr uint32_t kNv30SubchannelM2mf = 4;
 
+// The system pages a ring lives in are reached through a snooped PCI target (section 9) on x86, where the CPU's caches are coherent with
+// such reads; on the other architectures the written words are cleaned out of the caches before PUT.
+#if defined(__x86_64__) || defined(__i386__)
+inline constexpr bool kNv30CleanPush = false;
+#else
+inline constexpr bool kNv30CleanPush = true;
+#endif
+
+// A ring's pages as 32-bit words (kNv30PushWords of them for a kNv30PushBytes buffer). The view is valid while `pages` holds them; the
+// channel that uses it must be closed before they are released.
+ArrayView<uint32_t> nv30_push_words(const driver::DmaBuffer& pages);
+
 // USERD of one channel as a register space: a window of BAR0 at the channel's USERD whose GET reads come from DMA_CGET on Curie.
 class Nv30Userd final : public driver::IRegisterSpace {
  public:
@@ -107,11 +127,17 @@ struct Nv30ChannelSetup {
   Nv30Objects* objects = nullptr;
   Nv30SoftwareObjects* software = nullptr;
   Nv30Gart* gart = nullptr;          // null or not ready: the channel has no GART DMA object
+  Nv30Graph* graph = nullptr;        // the channel's PGRAPH context is created here; null: no context (only for tests of the ring)
   uint32_t channel = 0;              // 0-30
   ArrayView<uint32_t> push;          // the CPU's view of the push buffer (kNv30PushWords words)
-  uint64_t push_vram = 0;            // its VRAM byte offset: 4-byte aligned, below 512 MiB (the old-style JUMP's 29-bit offset)
+  uint64_t push_offset = 0;          // its byte offset in its DMA object: 4-byte aligned, below 512 MiB (the old-style JUMP's 29-bit offset)
+  bool push_in_gart = false;         // the push buffer lies in the GART aperture (needs the GART) instead of VRAM
   uint64_t vram_bytes = 0;           // the VRAM DMA object covers [0, vram_bytes)
+  uint32_t vram_handle = kNv30HandleVram;   // RAMHT handles of the two DMA objects: distinct, neither 0 nor ~0
+  uint32_t gart_handle = kNv30HandleGart;
+  bool kernel_objects = true;        // the software, blit and M2MF objects on subchannels 1, 2 and 4; false: a user channel
   bool write_combined = false;       // the push view is write-combined: read one word back before PUT
+  bool clean_push = false;           // the push view is cached memory the GPU does not snoop: clean the written words before PUT
   bool big_endian = false;           // host byte order (object and RAMFC endianness bits)
 };
 
@@ -144,14 +170,28 @@ class Nv30KernelChannel {
   uint32_t channel() const { return setup_.channel; }
   bool has_gart() const { return gart_instance_ != 0; }
   uint32_t vram_object() const { return vram_instance_; }
+  uint32_t gart_object() const { return gart_instance_; }
+  uint32_t context() const { return context_; }        // the PGRAPH context image's instance address, 0 for none
+  bool push_in_gart() const { return setup_.push_in_gart; }
+  // The bytes the push buffer's DMA object covers (VRAM or the aperture): CALL targets lie below it.
+  uint64_t push_space_bytes() const;
+  // The ring and USERD, for the uAPI's GEM_PUSHBUF (NvMemFifoUapiPushbuf::submit_legacy); valid while open.
+  nv_memfifo::NvMemFifoDmaRing* ring() { return ring_.has_value() ? &ring_.value() : nullptr; }
+  driver::IRegisterSpace* userd() { return userd_.has_value() ? &userd_.value() : nullptr; }
+  uint32_t push_offset() const { return static_cast<uint32_t>(setup_.push_offset); }
 
   // Method headers (section 10): `data.size()` words to method, method + 4, ... (method) or all to `method` (method_repeat). BadArgument for
   // subchannel >= 8, a method above 0x1ffc or not 4-aligned, no data or more than 2047 words; Timeout when the ring does not drain.
   [[nodiscard]] Nv30Status method(uint32_t subchannel, uint32_t method, ArrayView<const uint32_t> data);
   [[nodiscard]] Nv30Status method_repeat(uint32_t subchannel, uint32_t method, ArrayView<const uint32_t> data);
-  // Executes `bytes` of a push buffer at VRAM offset `offset` as a subroutine: CALL offset | 2, then a NOP (section 17; the buffer must end
-  // with RETURN 0x00020000). BadArgument for a misaligned or empty range or one outside VRAM.
+  // Executes `bytes` of a push buffer at `offset` in the push buffer's DMA object (VRAM or the aperture) as a subroutine: CALL offset | 2,
+  // then a NOP (section 17; the buffer must end with RETURN 0x00020000). BadArgument for a misaligned or empty range or one outside it.
   [[nodiscard]] Nv30Status call(uint64_t offset, uint64_t bytes);
+  // Whether call() takes that range (so a submission can test every push before it writes any).
+  [[nodiscard]] bool call_reachable(uint64_t offset, uint64_t bytes) const;
+  // Waits until `words` contiguous words are free, so that the commands written next (up to that many words) cannot block halfway: a
+  // submission either finds room for all of its words or writes none. Timeout when the ring does not drain; BadArgument when not open.
+  [[nodiscard]] Nv30Status reserve_words(uint32_t words) { return reserve(words); }
   // Makes everything written so far visible and writes PUT.
   void kick();
 
@@ -180,6 +220,7 @@ class Nv30KernelChannel {
   bool gart_owned_ = false;       // created here (NV41/NV44); the NV04 table object belongs to the GART
   uint32_t m2mf_instance_ = 0;
   uint32_t blit_instance_ = 0;
+  uint32_t context_ = 0;
   uint32_t bound_ = 0;            // bit i: the i-th RAMHT entry of open() was made
   bool software_added_ = false;
   bool started_ = false;

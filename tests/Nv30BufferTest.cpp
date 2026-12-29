@@ -357,9 +357,23 @@ void failures() {
     CHECK(st != Nv30Status::Ok);
     CHECK(b->domain() == kNv30DomainVram && b->offset() == offset);
     s.backend.fail_map_after = s.backend.fail_copy_after = s.backend.fail_fence_after = s.backend.fail_wait_after = -1;
+    if (step == 2) {
+      // The copy is queued but no fence follows it: its window stays mapped and the buffer busy until the device is reset.
+      CHECK(s.manager.deferred() == 1 && s.backend.mappings.size() == 1);
+      uint8_t one[1];
+      CHECK(s.manager.read(b, 0, ByteView(one, 1)) == Nv30Status::Busy && s.manager.destroy(b) == Nv30Status::Busy);
+      s.manager.lose_gart();
+      s.backend.mappings.clear();   // the reset device forgot its GART
+      CHECK(s.manager.deferred() == 0);
+    } else if (step == 3) {
+      // The copy is fenced but the wait gave up: the window stays mapped until the fence passes; the buffer waits for it.
+      CHECK(s.manager.deferred() == 1 && s.backend.mappings.size() == 1);
+    }
     CHECK(holds(s.manager, b, data));
-    CHECK(s.manager.gart_used() == 0 && s.backend.mappings.empty() && s.manager.vram_used() == d.bytes);
+    CHECK(s.manager.gart_used() == 0 && s.manager.vram_used() == d.bytes);
     CHECK(s.manager.place(b, kNv30DomainGart) == Nv30Status::Ok && holds(s.manager, b, data));
+    // Retired: only the buffer's own mapping is left.
+    CHECK(s.manager.deferred() == 0 && s.backend.mappings.size() == 1);
   }
   // Moving back into VRAM failing: the buffer stays in the GART and no VRAM is kept.
   {
@@ -372,6 +386,20 @@ void failures() {
     s.backend.fail_copy_after = 0;
     CHECK(s.manager.place(b, kNv30DomainVram) == Nv30Status::Timeout);
     CHECK(b->domain() == kNv30DomainGart && s.manager.vram_used() == 0);
+    // The copy queued and fenced, the wait giving up: the VRAM range it may still write is held until the fence passes, so a new
+    // buffer does not get it.
+    s.backend.auto_complete = false;
+    CHECK(s.manager.place(b, kNv30DomainVram) == Nv30Status::Timeout);
+    CHECK(b->domain() == kNv30DomainGart && s.manager.vram_used() == 0 && s.manager.deferred() == 1);
+    const uint64_t held = s.backend.emitted;
+    Nv30BufferDesc v;
+    v.bytes = 8192;
+    Nv30Buffer* other = nullptr;
+    CHECK(s.manager.create(v, &other) == Nv30Status::Ok && other->offset() != kVramStart);
+    s.backend.completed = static_cast<uint32_t>(held);   // the GPU catches up
+    s.backend.auto_complete = true;
+    Nv30Buffer* third = nullptr;
+    CHECK(s.manager.create(v, &third) == Nv30Status::Ok && third->offset() == kVramStart && s.manager.deferred() == 0);
   }
   // Destroying a busy buffer whose fence never comes: refused, the buffer stays.
   {

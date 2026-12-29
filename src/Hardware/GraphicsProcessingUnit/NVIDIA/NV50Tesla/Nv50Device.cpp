@@ -96,6 +96,9 @@ bool Nv50Device::fail(Nv50StartStep step, const char* text) {
 
 void Nv50Device::undo() {
   if (touched_) bar0_.write32(kPmcIntrEn, 0);
+  // PCOUNTER first: no domain may still be recording into a channel that is about to be freed.
+  pcounter_.shutdown();
+  pcounter_status_ = Nv50PcounterStatus::NotConfigured;
   if (touched_) media_stop();
   falcons_.reset();
   xtensas_.reset();
@@ -255,6 +258,8 @@ bool Nv50Device::pmc_timer_therm(const Nv50DeviceConfig& config) {
   therm_started_ = true;
   if (therm_status_ == Nv50ThermStatus::DeviceLost) [[unlikely]] return fail(Nv50StartStep::Pmc, "PMC: device stopped answering");
   if (fan.tach) (void)therm_.start_tachometer();
+  // K1: PCOUNTER is always powered (no PMC.ENABLE bit, Pcounter companion 1): every domain back to single mode, the record target off.
+  pcounter_status_ = pcounter_.init(chip_, bar0_);
   return true;
 }
 
@@ -293,6 +298,9 @@ bool Nv50Device::suspend() {
   active_ &= nv50_engine_bit(E::Pgraph) | nv50_engine_bit(E::Pfifo);
   if (therm_started_) therm_.stop();
   therm_started_ = false;
+  // The performance counters do not survive the sleep; a record buffer must not be written while the heap is copied.
+  pcounter_.shutdown();
+  pcounter_status_ = Nv50PcounterStatus::NotConfigured;
   // Step 4: instance memory into system memory, the BARs off.
   const Nv50InstmemStatus saved = instmem_->suspend();
   if (saved != Nv50InstmemStatus::Ok) [[unlikely]] {
@@ -742,6 +750,7 @@ void Nv50Device::fb_fault_locked() {
   vm_trap_ = trap;
   const Optional<uint32_t> id = fifo_->channel_of_instance(trap.instance);
   if (id.has_value() && !fifo_->channel_faulted(id.value())) {
+    release_pcounter_locked(id.value());
     (void)fifo_->fault_channel(id.value());
     ++stats_.channel_faults;
   }
@@ -768,6 +777,7 @@ void Nv50Device::fifo_locked() {
     ++stats_.dma_pusher;
     const uint32_t id = report.pusher.channel;
     if (fifo_->channel_open(id) && !fifo_->channel_faulted(id)) {
+      release_pcounter_locked(id);
       (void)fifo_->fault_channel(id);
       ++stats_.channel_faults;
     }
@@ -855,7 +865,92 @@ Nv50FifoStatus Nv50Device::start_channel(uint32_t id, uint64_t ib_va, uint32_t i
 Nv50FifoStatus Nv50Device::close_channel(uint32_t id) {
   kernel::ScopedMutex guard(mutex_);
   if (!running_) [[unlikely]] return S::NotReady;
+  release_pcounter_locked(id);
   return fifo_->close_channel(id);
+}
+
+void Nv50Device::release_pcounter_locked(uint32_t id) {
+  const Nv50Object block = fifo_->instance_block(id);
+  if (block.valid()) (void)pcounter_.release_channel(block.address);
+}
+
+// ---- PCOUNTER (K1) ----
+
+Nv50PcounterStatus Nv50Device::pcounter_start(uint32_t domain, const Nv50PcounterConfig& config) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_) [[unlikely]] return Nv50PcounterStatus::NotConfigured;
+  return pcounter_.start(domain, config);
+}
+
+Nv50PcounterStatus Nv50Device::pcounter_start_record(uint32_t domain, const Nv50PcounterConfig& config, uint32_t channel,
+                                                     uint32_t dma_handle, uint64_t va, uint64_t bytes) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_) [[unlikely]] return Nv50PcounterStatus::NotConfigured;
+  // The channel must be open and healthy, and the handle one of its DMA objects (RECORD_DMA takes its offset >> 4).
+  const Nv50Object block = fifo_->instance_block(channel);
+  if (!block.valid() || fifo_->channel_faulted(channel)) [[unlikely]] return Nv50PcounterStatus::BadArgument;
+  const Optional<uint32_t> dma = fifo_->dma_object(channel, dma_handle);
+  if (!dma.has_value()) [[unlikely]] return Nv50PcounterStatus::BadArgument;
+  return pcounter_.start_record(domain, config, block.address, dma.value(), va, bytes);
+}
+
+Nv50PcounterStatus Nv50Device::pcounter_restart_record(uint32_t domain) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_) [[unlikely]] return Nv50PcounterStatus::NotConfigured;
+  return pcounter_.restart_record(domain);
+}
+
+Nv50PcounterStatus Nv50Device::pcounter_record_progress(uint32_t domain, Nv50PcounterRecordProgress* out) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_) [[unlikely]] return Nv50PcounterStatus::NotConfigured;
+  return pcounter_.record_progress(domain, out);
+}
+
+Nv50PcounterStatus Nv50Device::pcounter_stop(uint32_t domain) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_) [[unlikely]] return Nv50PcounterStatus::NotConfigured;
+  return pcounter_.stop(domain);
+}
+
+Nv50PcounterStatus Nv50Device::pcounter_read(uint32_t domain, Nv50PcounterSample* out) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_) [[unlikely]] return Nv50PcounterStatus::NotConfigured;
+  return pcounter_.read(domain, out);
+}
+
+Nv50PcounterStatus Nv50Device::pcounter_swap(uint32_t domain) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_) [[unlikely]] return Nv50PcounterStatus::NotConfigured;
+  return pcounter_.swap(domain);
+}
+
+Nv50PcounterStatus Nv50Device::pcounter_collect(uint32_t domain, Nv50PcounterSample* out, bool* got) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_) [[unlikely]] return Nv50PcounterStatus::NotConfigured;
+  return pcounter_.collect(domain, out, got);
+}
+
+Nv50PcounterStatus Nv50Device::pcounter_hold(bool record_reset, bool periodic_reset) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_) [[unlikely]] return Nv50PcounterStatus::NotConfigured;
+  return pcounter_.hold(record_reset, periodic_reset);
+}
+
+Nv50PcounterStatus Nv50Device::pcounter_user_trigger(uint32_t domain, uint32_t bits) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_) [[unlikely]] return Nv50PcounterStatus::NotConfigured;
+  return pcounter_.user_trigger(domain, bits);
+}
+
+Nv50PcounterStatus Nv50Device::pcounter_signal(uint32_t domain, uint8_t number, bool* level) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_) [[unlikely]] return Nv50PcounterStatus::NotConfigured;
+  return pcounter_.signal(domain, number, level);
+}
+
+bool Nv50Device::pcounter_recording() {
+  kernel::ScopedMutex guard(mutex_);
+  return running_ && pcounter_.recording();
 }
 
 Nv50FifoStatus Nv50Device::kick(uint32_t id, uint32_t ib_put) {
@@ -883,6 +978,23 @@ Nv50FifoStatus Nv50Device::create_object(uint32_t id, uint32_t handle, uint16_t 
   const S status = fifo_->create_object(id, handle, cls);
   if (status != S::Ok && attached) [[unlikely]] (void)fifo_->detach_context(id, engine);
   return status;
+}
+
+Nv50FifoStatus Nv50Device::create_dma_object(uint32_t id, uint32_t handle, const mf::NvMemFifoDmaObject& object) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_) [[unlikely]] return S::NotReady;
+  if (!fifo_->channel_open(id) || fifo_->channel_faulted(id)) [[unlikely]] return S::BadArgument;
+  return fifo_->create_dma_object(id, handle, object);
+}
+
+Nv50FifoStatus Nv50Device::ib_get(uint32_t id, uint32_t* out) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!running_ || out == nullptr) [[unlikely]] return S::NotReady;
+  if (!fifo_->channel_running(id)) [[unlikely]] return S::BadArgument;
+  const uint32_t get = bar0_.read32(Nv50Fifo::userd(id) + 0x88);
+  if (get == 0xffffffffu) [[unlikely]] return S::NoDevice;
+  *out = get;
+  return S::Ok;
 }
 
 Optional<uint32_t> Nv50Device::allocate_comptags(uint64_t bytes, uint8_t comp_mode) {

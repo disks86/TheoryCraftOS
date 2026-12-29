@@ -22,7 +22,10 @@
 // entries (channels, TSG headers with their fields, TSGs before plain channels) and the submit registers, TSGs on GK110 and GK208 and
 // their refusal on GK104, the engine context pointer of 10.3, a submission (push words, the GPFIFO entry of 10.6, the BAR flush and
 // GP_PUT in USERD through BAR1) with the push buffer reused after the host drained it, and the failure paths: runlist and preempt
-// timeouts (the channel keeps its memory until a later destroy succeeds), a dead device, out of instance memory, bad arguments.
+// timeouts (the channel keeps its memory until a later destroy succeeds), a dead device, out of instance memory, bad arguments. Suspend
+// and resume of the FIFO (15.8, nvgpu's channel side): every live channel disabled, preempted (a TSG once), its runlist submitted without
+// it, unbound; channel calls refused meanwhile; at resume the FIFO initialised again, the channels bound, enabled and listed in the same
+// order; a preempt that never finishes abandoning the suspend with everything as it was; a recovered channel not rebound.
 #include <vector>
 #include "DmaArena.hpp"
 #include "FakeDriverTime.hpp"
@@ -419,9 +422,116 @@ void failures() {
   }
 }
 
+void fifo_suspend() {
+  Rig r(0xf0);
+  CHECK(r.started && r.fifo.start() == NvKeplerStatus::Ok);
+  uint32_t tsg = 0;
+  CHECK(r.fifo.tsg_create(1, mf::NvMemFifoTimeslice{}, &tsg) == NvKeplerStatus::Ok);
+  NvKeplerChannelConfig config;
+  config.runlist = 1;
+  config.push_bytes = 0x1000;
+  config.gpfifo_entries = 8;
+  NvKeplerChannel a(r.fifo, r.vm), b(r.fifo, r.vm), t0(r.fifo, r.vm), t1(r.fifo, r.vm);
+  CHECK(a.create(config) == NvKeplerStatus::Ok && b.create(config) == NvKeplerStatus::Ok);
+  config.tsg = tsg;
+  CHECK(t0.create(config) == NvKeplerStatus::Ok && t1.create(config) == NvKeplerStatus::Ok);
+  const std::vector<uint32_t> listed = r.list(1);
+  CHECK(listed.size() == 5);
+  NvKeplerChannel* all[] = {&a, &b, &t0, &t1};
+  r.bar0.clear_log();
+
+  NvKeplerFifoSuspend report;
+  CHECK(r.fifo.suspend(&report) == NvKeplerStatus::Ok && r.fifo.suspended());
+  CHECK(report.channels == 4 && report.preempts == 3 && report.runlists == 0x2 && report.faulted == 0);
+  // Disabled (ENABLE_CLR, bit 11), preempted (each plain channel, the TSG once), the runlist without them, unbound.
+  for (NvKeplerChannel* c : all) {
+    const std::vector<uint64_t> control = r.bar0.writes_to(0x800004 + c->id() * 8);
+    CHECK(!control.empty() && (control.front() & 0x800) != 0);
+    CHECK(r.bar0.peek(0x800000 + c->id() * 8) == 0);
+  }
+  CHECK(r.bar0.writes_to(0x002634) == (std::vector<uint64_t>{a.id(), b.id(), 0x01000000u | tsg}));
+  CHECK(r.fifo.runlist_count(1) == 0 && r.bar0.writes_to(0x002274).back() == 0x00100000u);
+  CHECK(r.bar0.wrote_in_order({{0x800004 + a.id() * 8, r.bar0.writes_to(0x800004 + a.id() * 8).front()}, {0x002634, a.id()},
+                               {0x002274, 0x00100000u}, {0x800000 + a.id() * 8, 0}}));
+  // Nothing runs meanwhile.
+  const uint32_t words[] = {0x20010000, 0};
+  CHECK(a.submit(ArrayView<const uint32_t>(words, 2)) == NvKeplerStatus::BadState);
+  CHECK(a.destroy() == NvKeplerStatus::BadState && a.live());
+  CHECK(a.bind_context(NvKeplerContextEngine::Gr, 0x20000) == NvKeplerStatus::BadState);
+  NvKeplerChannel late(r.fifo, r.vm);
+  config.tsg = kNvKeplerNoTsg;
+  CHECK(late.create(config) == NvKeplerStatus::BadState);
+  CHECK(r.fifo.suspend() == NvKeplerStatus::BadState);
+
+  // Resume: 7.8 steps 1-5 again (USERD base 0x002254), every channel bound and enabled, the runlist as before.
+  r.bar0.clear_log();
+  CHECK(r.fifo.resume() == NvKeplerStatus::Ok && !r.fifo.suspended());
+  CHECK(!r.bar0.writes_to(0x002254).empty());
+  for (NvKeplerChannel* c : all) {
+    CHECK(r.bar0.peek(0x800000 + c->id() * 8) == (0x80000000u | static_cast<uint32_t>(c->instance().address >> 12)));
+    const std::vector<uint64_t> control = r.bar0.writes_to(0x800004 + c->id() * 8);
+    CHECK(!control.empty() && (control.back() & 0x400) != 0);
+  }
+  CHECK(r.list(1) == listed);
+  CHECK(r.fifo.resume() == NvKeplerStatus::BadState);
+  CHECK(a.submit(ArrayView<const uint32_t>(words, 2)) == NvKeplerStatus::Ok);
+  for (NvKeplerChannel* c : all) CHECK(c->destroy() == NvKeplerStatus::Ok);
+  CHECK(r.fifo.channels_in_use() == 0);
+}
+
+void fifo_suspend_failures() {
+  {   // A preempt that never finishes: Timeout, every channel enabled and listed again, still bound.
+    Rig r(0xe4);
+    CHECK(r.started && r.fifo.start() == NvKeplerStatus::Ok);
+    NvKeplerChannelConfig config;
+    config.runlist = 1;
+    config.push_bytes = 0x1000;
+    config.gpfifo_entries = 8;
+    NvKeplerChannel a(r.fifo, r.vm), b(r.fifo, r.vm);
+    CHECK(a.create(config) == NvKeplerStatus::Ok && b.create(config) == NvKeplerStatus::Ok);
+    const std::vector<uint32_t> listed = r.list(1);
+    r.bar0.define(0x002634).on_write([&](uint64_t v) { r.bar0.poke(0x002634, v | 0x00100000); });
+    CHECK(r.fifo.suspend() == NvKeplerStatus::Timeout && !r.fifo.suspended());
+    CHECK(r.list(1) == listed);
+    for (NvKeplerChannel* c : {&a, &b}) {
+      CHECK(r.bar0.peek(0x800000 + c->id() * 8) != 0);
+      CHECK((r.bar0.writes_to(0x800004 + c->id() * 8).back() & 0x400) != 0);
+    }
+    CHECK(r.fifo.resume() == NvKeplerStatus::BadState);
+  }
+  {   // A dead device: DeviceLost before anything is written.
+    Rig r(0xe4);
+    CHECK(r.started && r.fifo.start() == NvKeplerStatus::Ok);
+    r.bar0.clear_log();
+    r.bar0.set_dead(true);
+    CHECK(r.fifo.suspend() == NvKeplerStatus::DeviceLost && !r.fifo.suspended() && r.bar0.writes().empty());
+  }
+  {   // A recovered channel (15.7) is unbound at suspend and not bound again; the other one comes back.
+    Rig r(0xe4);
+    CHECK(r.started && r.fifo.start() == NvKeplerStatus::Ok);
+    NvKeplerChannelConfig config;
+    config.runlist = 1;
+    config.push_bytes = 0x1000;
+    config.gpfifo_entries = 8;
+    NvKeplerChannel a(r.fifo, r.vm), b(r.fifo, r.vm);
+    CHECK(a.create(config) == NvKeplerStatus::Ok && b.create(config) == NvKeplerStatus::Ok);
+    NvKeplerRecovery out;
+    CHECK(r.fifo.recover_channel(a.id(), true, &out) == NvKeplerStatus::Ok);
+    NvKeplerFifoSuspend report;
+    CHECK(r.fifo.suspend(&report) == NvKeplerStatus::Ok && report.channels == 1 && report.faulted == 1 && report.preempts == 1);
+    CHECK(r.bar0.peek(0x800000 + a.id() * 8) == 0 && r.bar0.peek(0x800000 + b.id() * 8) == 0);
+    CHECK(r.fifo.resume() == NvKeplerStatus::Ok);
+    CHECK(r.bar0.peek(0x800000 + a.id() * 8) == 0 && r.bar0.peek(0x800000 + b.id() * 8) != 0);
+    CHECK(r.list(1) == std::vector<uint32_t>{b.id()});
+    CHECK(b.destroy() == NvKeplerStatus::Ok && a.destroy() == NvKeplerStatus::Ok);
+  }
+}
+
 }  // namespace
 
 int main() {
+  fifo_suspend();
+  fifo_suspend_failures();
   submit_registers();
   fifo_start();
   channel_life();

@@ -55,6 +55,39 @@ surface-state fields, the multisample layouts, HiZ and MCS); `IntelXe2RenderStat
 workaround 18037648410, the URB limits, the prefetch padding and the VRT register blocks. The unit check passes (36 sources, 0
 warnings on both architectures, 28 tests).
 
+Rework after the review, pass 3: K1 is done. `IntelXe2GtFrequency` is the frequency control of one GT over the GuC's SLPC (through
+`IXe2Slpc`, implemented over IntelUc's `UcSlpc` by `IntelXe2UcSlpc`): after every GuC load (init, reset, resume) it reads the
+capabilities, sends the ring-frequency table on the primary GT, checks the start-up rules of 15.1 on SLPC's limits (maximum and minimum
+at most RP0, the 1200 MHz floor) and puts back the user's limits; `set_limits` with the range, floor and order rules; the GGTT-restore
+caps of workaround 22019338487 per GT; and the TD-flush cap of 9.7 as `IXe2FrequencyCap`, with the wait for the actual frequency. The
+limits in force are computed from the user's limits and the active caps, so caps nest and a change during a cap is applied when it
+ends. `IntelXe2Gt` starts it after each GuC load and stops it whenever the GuC stops; the device passes its pcode mailbox to the GTs.
+The defect list the reviewer left (build/hosttmp/wave2c-defects.json) still named C1, C2, D6, E5 and E12, which rework passes 1 and 2
+had already done; the unit check confirms them. The unit check passes (37 sources, 0 warnings on both architectures, 29 tests).
+
+Rework after the review, pass 4: G1 is done, with the context-start parts of G5 and the Mesa workaround table (part of L2).
+`IntelXe2ContextStart` writes the state of 11.2 per engine class and generation from the generated packet layouts (whole or nothing),
+`STATE_SYSTEM_MEM_FENCE_ADDRESS` and `MI_MEM_FENCE`; `generate_mesa_workarounds.py` turns the companion's Mesa table into
+`IntelXe2MesaWorkaroundTables.hpp`, read with Mesa's stepping of 1.6. The unit check passes (39 sources, 0 warnings on both
+architectures, 30 tests).
+
+Implementation pass 3 of the second series: J6, J7 and F8 are done. `IntelXe2Soc` has the SoC remapper (both fields of
+`SG_REMAP_INDEX1` by read-modify-write under one lock, per platform), Battlemage PMT telemetry (the two capability headers, the GUID
+decode, the index and window offset of every record and capability, the read under the PMT lock that is refused while runtime
+suspended, the power unit's counters), the Crescent Island device UID with its text form, and the MERT errors and the shared LMTT
+invalidation (finished by the interrupt, 250 ms). `IntelXe2Memirq` puts the memory-based interrupt pages of 14.6 on IntelUc's
+`UcMemirq`: page counts, every engine's source with and without MSI-X, the context-image pointers (written by `IntelXe2Context`), the
+enable mask, the GuC slots and their registration, and the handler. F8's family parts (descriptor priority, queue timestamp, queue
+drain, the read-only whitelist, the GuC key) were already written and tested with F3, F6 and L1; registering a group and syncing its
+queue list are IntelUc's `UcSubmission` actions, sent by F9's backend. The unit check passes (41 sources, 0 warnings on both
+architectures, 32 tests).
+
+Implementation pass 6 of the second series: J5 is done. `IntelXe2Ras` publishes the RAS counters of 14.5.5 through both backends
+(the driver's own counters on a tree-reporting part, the system controller's on Crescent Island) with the drm-ras attribute layouts,
+the threshold-crossed events and gpu_health, and carries out the Crescent Island path of 14.5.6 (recovery policy, upstream-port AER,
+the PCIe error handlers, page offlining). `WedgeRecovery` gained the cold-reset and no-recovery forms. The unit check passes (43
+sources, 0 warnings on both architectures, 34 tests).
+
 ## Checklist
 
 In bring-up order. Section numbers are those of Xe2Xe3.md. An item is ticked only when the document's behaviour is implemented in full,
@@ -176,20 +209,30 @@ and listed in `Driver.unit`.
 - [x] F6 Per-job ring contents (10.6) for render/compute, video, copy/GSC, migration jobs, the fake watchdog.
 - [x] F7 Copy-engine commands (10.7): `XY_FAST_COLOR_BLT`, `XY_FAST_COPY_BLT` (Y-type bits), `MEM_COPY` mode choice, `MEM_SET`,
       `XY_CTRL_SURF_COPY_BLT`.
-- [ ] F8 Multi-queue (10.8).
+- [x] F8 Multi-queue (10.8). (Descriptor bits 10:9 in `context_descriptor`, `RING_QUEUE_TIMESTAMP` in the job and the image, queue
+      drain mode in the job's `PIPE_CONTROL`s, the read-only whitelist entry, the GuC's multi-queue key of D2; tested in
+      IntelXe2ContextTest and IntelXe2WorkaroundsTest. Group registration and the queue-list sync of GuCHuC.md 10.8 are IntelUc's
+      `UcSubmission` calls, made by the F9 backend.)
 - [ ] F9 GuC submission backend over `IntelUc` (context registration, tail updates, sequence numbers, user interrupts, bans), and the
       `IIntelMemXeBackend` of `IntelMem` (objects, VMs, exec queues, jobs).
 
 ### G. Rendering and compute (11)
 
-- [ ] G1 Start-of-context state (11.2) per engine class, `STATE_SYSTEM_MEM_FENCE_ADDRESS`, `MI_MEM_FENCE`.
+- [x] G1 Start-of-context state (11.2) per engine class, `STATE_SYSTEM_MEM_FENCE_ADDRESS`, `MI_MEM_FENCE`. (`IntelXe2ContextStart`:
+      the nine render steps, the compute engine's state, the fence page alone on copy, video and other engines, with the Mesa
+      workarounds 14019857787 and 14024015672 read from the generated Mesa table (`generate_mesa_workarounds.py`,
+      `IntelXe2MesaWorkarounds`) and the Battlemage G31 `CACHE_MODE_0` rule. Emitting it into each context is F9's; see the gaps
+      "Standard sample pattern" and "Compute-engine PIPE_CONTROL".)
 - [x] G2 Surface layout (11.1): tiling rules, Tile4 and Tile64 swizzles, mip tails and the start-level rule, miplevel placement, QPitch,
       alignment fields, multisample layouts, HiZ and MCS sizing. (`IntelXe2Surface`, tables generated by `generate_surface_tables.py`;
       X tiling is refused with `NoAlignment`, see the gaps.)
 - [x] G3 `RESOURCE_BARRIER` encoding and Mesa's selection rules (workaround 18037648410). (`IntelXe2RenderState`)
 - [x] G4 VRT register blocks (11.6), URB limits (11.5), prefetch padding. (`IntelXe2RenderState`; the field positions are checked
       against the generated xe3 packets.)
-- [ ] G5 Xe3 and Xe3P state differences (11.3, 11.4).
+- [ ] G5 Xe3 and Xe3P state differences (11.3, 11.4). Rework pass 4: the context-start parts are done with G1 (`CHICKEN_RASTER_2`
+      cleared, `3DSTATE_BTD` 64-bit RT structures and the Xe3P mid-thread preemption bit, `STATE_COMPUTE_MODE` VRT enable, `CFE_STATE`
+      dynamic stack IDs, `STATE_BASE_ADDRESS` base-address disable). Still to come: `3DSTATE_COARSE_PIXEL`, the `_2` state pointers,
+      `COMPUTE_WALKER_2`, `3DSTATE_URB_MEMORY`, `MI_SEMAPHORE_WAIT_64` and the redefined shader and sampler state.
 - [ ] G6 `graphics_device()`: an `IGraphicsDevice` over the engines with the ExecutionUnitIsa backend.
 
 ### H. Display (12)
@@ -202,7 +245,11 @@ and listed in `Driver.unit`.
 - [ ] I1 Video decode and enhancement engines, HuC, parallel submission, media power wells (13).
 - [ ] I2 Video codec sequences of 13.1 (VVC long format, AQM, AV1 film grain and 4:4:4) and `video_codec()`.
 - [ ] I3 OA units, formats, stream open/read/close, per-context counters, configuration whitelist (13.2).
-- [ ] I4 EU stall sampling (13.3).
+- [x] I4 EU stall sampling (13.3). Pass 5 (implementation pass 5): `IntelXe2EuStall` with both record layouts (Xe2/Xe3, Xe3P),
+      rates as multipliers and cycle counts, the per-Xe-core 512 KiB areas with wrap-bit pointers, open/poll/read/close (steps 1 to 6:
+      render and GT wells held for the stream, stale overflow cleared by a masked write of 0, read pointers at the write pointers, the
+      configuration by multicast, reset detection from `EUSTALL_BASE` reading 0), the 35.11 handshake of 14027054324 and its timeouts.
+      The fake's replicated registers gained masked semantics for it. Wiring the stream to the xe user interface is M5.
 
 ### J. Interrupts (14)
 
@@ -212,16 +259,25 @@ and listed in `Driver.unit`.
       step 5 are handed to the sink: hardware errors J4, MERT J7, display H1.)
 - [x] J4 Hardware errors (14.5.1 to 14.5.4): `DEV_ERR_STAT`, the CSC errors, the GT and SoC trees, the scan at load.
       (`IntelXe2HwError`; the runtime-survivability work a CSC error asks for goes to `IXe2HwErrorSink`, carried out by K6.)
-- [ ] J5 RAS counters and the Crescent Island system-controller path (14.5.5, 14.5.6).
-- [ ] J6 Memory-based interrupt pages (14.6) with `IntelUcMemirq`.
-- [ ] J7 SoC remapper, Battlemage PMT telemetry, device UID, MERT errors and LMTT invalidation (14.7).
+- [x] J5 RAS counters and the Crescent Island system-controller path (14.5.5, 14.5.6). Implementation pass 6: `IntelXe2Ras` with the
+      two nodes and five error ids, the Driver backend over `IntelXe2HwError`'s counters (clear sets 0, no thresholds) and the
+      Controller backend over IntelUc's `UcSysctrl` (translated severity and component, statuses 1 to 5 and other values as errors, a
+      short reply as an I/O error, thresholds on the correctable node only), the drm-ras request parser and reply/event encoders, the
+      threshold-crossed events and the controller interrupt, gpu_health; `ras_recover` (step 1 with the survivability and cold-reset
+      wedges), the Crescent Island log level of step 2 (the opt-in and the ban are IntelUc's with `IntelXe2Gt`'s per-GT flag), the
+      upstream-port AER set-up (step 3), `IntelXe2PciRecovery` (step 4), page offlining (step 6). Wiring the netlink family and the
+      sysfs file is request R3 and M1.
+- [x] J6 Memory-based interrupt pages (14.6) with `IntelUcMemirq`. (`IntelXe2Memirq`; allocating it at bring-up with MSI-X, calling
+      `register_guc` after each GuC load and `handle` from the MSI-X vectors are M1's and C2's wiring, see the gaps.)
+- [x] J7 SoC remapper, Battlemage PMT telemetry, device UID, MERT errors and LMTT invalidation (14.7). (`IntelXe2Soc`; feeding the
+      PMT headers to a PMT class driver and showing the UID are M1's; the system controller's use of index 3 is J5's.)
 
 ### K. Power, reset (15)
 
-- [ ] K1 Frequency (15.1): capabilities, the ring-frequency table, SLPC limits, the 1200 MHz minimum, the 22019338487 caps. Pass 6:
-      `IntelXe2Frequency` reads the capabilities and the actual frequency of both GTs, sends the ring-frequency table, and gives the
-      floor, the start-up clamps and the GGTT-restore caps as values. Still to come: applying them through IntelUc's `UcSlpc`, which
-      needs the GuC transport of D6.
+- [x] K1 Frequency (15.1): capabilities, the ring-frequency table, SLPC limits, the 1200 MHz minimum, the 22019338487 caps. Pass 6:
+      `IntelXe2Frequency` (capabilities, actual frequency, ring table, the rules as values). Rework pass 3: `IntelXe2GtFrequency`
+      applies them on SLPC after every GuC load, with the user's limits, the GGTT-restore caps and the TD-flush cap of 9.7. (Running
+      the GGTT restore itself is K3's: it calls `begin_ggtt_restore`/`end_ggtt_restore`.)
 - [x] K2 RC6 and power gating (15.2). (`IntelXe2Power`: GuC RC6 through `IXe2GucRc`, the take-back, the manual enable, C-state and
       residency, `POWERGATE_ENABLE` per GT with 14020316580, its status. When each runs is C2's and K3's.)
 - [ ] K3 Suspend and resume (15.3), runtime suspend. Rework pass 1: the GT and device parts of system suspend and resume without a
@@ -247,7 +303,8 @@ and listed in `Driver.unit`.
 - [ ] L2 Device-level workarounds (16.1) and the sequence workarounds of 16.2 not covered by their sections. Pass 3: the predicates
       (`IntelXe2Quirks`: device workarounds 15015404425, 22019338487 display, 14022085890, 14026539277, the Crescent Island MERT ones;
       GT workarounds of both GTs by graphics or media version and stepping) and the sequences of C5, C7, E7, E11. Still to come: the
-      rest of the sequences with their sections (D2 to D4, F4, K1).
+      rest of the sequences with their sections (D2 to D4, F4, K1). Rework pass 4: the Mesa (user-space) table of the Workarounds
+      companion is generated and evaluated per platform and stepping (`IntelXe2MesaWorkarounds`), used by G1.
 
 ### M. Upper interfaces and registration
 
@@ -266,6 +323,7 @@ and listed in `Driver.unit`.
       selector/identity handshake with delayed and never-valid identities, master and tile words) and the separate page-table walker
       `tests/FakeIntelXe2PageWalker.hpp` (9.3, with its own assumptions block). Pass 5 added the GuC status, boot hash, idle-flow and
       `GDRST` model of each GT (8.3) and the FLR registers (15.5), and the separate flash model `tests/FakeIntelXe2Nvm.hpp` (15.8).
+      Implementation pass 5 made replicated registers optionally masked (for the EU stall pointers, 13.3) and counts their writes.
 
 ## Parts
 
@@ -301,7 +359,8 @@ and listed in `Driver.unit`.
 | 15.8 on-card flash | `IntelXe2Nvm.hpp/.cpp` | IntelXe2NvmTest (threads, bit flips of the descriptor) | complete against the flash model |
 | 15.6 survivability | `IntelXe2Survivability.hpp/.cpp` | IntelXe2SurvivabilityTest (threads) | complete against the pcode model |
 | 15.9 I2C and AMC | `IntelXe2I2c.hpp/.cpp` (over `Bus/I2c/DesignWareI2c`) | IntelXe2I2cTest (threads, truncation and bit flips of the reply, a DesignWare model) | complete against the register model; bus speed R2 |
-| 15.1 frequency (device side) | `IntelXe2Frequency.hpp/.cpp` | IntelXe2FrequencyTest | complete; SLPC through IntelUc with D6 |
+| 15.1 frequency (device side) | `IntelXe2Frequency.hpp/.cpp` | IntelXe2FrequencyTest | complete |
+| 15.1 SLPC limits and caps, 9.7 flush cap | `IntelXe2GtFrequency.hpp/.cpp` | IntelXe2GtFrequencyTest (threads, SLPC model), IntelXe2GtTest (real UcSlpc over the CT model: parameters 6 and 7, limits kept over a reset and a resume) | complete |
 | 9.4 TLB invalidation through the GuC | `IntelXe2Tlb.hpp/.cpp` | IntelXe2TlbTest (threads, CT model) | complete against the CT model |
 | The GuC library's memory and wells | `IntelXe2Uc.hpp/.cpp` | IntelXe2UcTest (threads, every allocation failure) | complete against the register model |
 | 7.1 step 11, 7.2, 15.3/15.4 per GT, the GuC owner | `IntelXe2Gt.hpp/.cpp` | IntelXe2GtTest (GuC, CT and device models joined) | complete; jobs through `IXe2GtClient` (F9) |
@@ -309,6 +368,12 @@ and listed in `Driver.unit`.
 | 9.8 kernel copies and clears; reserved tables of 9.3 | `IntelXe2Migrate.hpp/.cpp`, `IntelXe2PageTable::reserve_tables` | IntelXe2MigrateTest (walker model, a command-streamer model running the update batch, every allocation failure, every batch size too small) | complete; submission is F9 |
 | 11.1 surface layout | `generate_surface_tables.py`, `IntelXe2SurfaceTables.hpp`, `IntelXe2Surface.hpp/.cpp` | IntelXe2SurfaceTest (every swizzle a permutation, table cells, bit flips of the description) | complete; X tiling and deep 3D Tile64 see gaps |
 | 11.1 `RESOURCE_BARRIER`, 11.5 URB, 11.6 prefetch and VRT | `IntelXe2RenderState.hpp/.cpp` | IntelXe2RenderStateTest (fields against the generated packets) | complete |
+| 11.2 start-of-context state, 11.1 memory fences | `IntelXe2ContextStart.hpp/.cpp` | IntelXe2ContextStartTest (whole sequences per class and generation, every refusal, every short buffer) | complete; emitted into contexts by F9 |
+| Workarounds companion, Mesa table | `generate_mesa_workarounds.py`, `IntelXe2MesaWorkaroundTables.hpp` (60 identifiers), `IntelXe2MesaWorkarounds.hpp/.cpp` | IntelXe2ContextStartTest | complete |
+| 14.7 SoC remapper, PMT, device UID, MERT | `IntelXe2Soc.hpp/.cpp` | IntelXe2SocTest (threads: two fields at once, six invalidating threads against an interrupt thread; every GUID bit flip, every MERT code) | complete against the register model |
+| 14.6 memory-based interrupts | `IntelXe2Memirq.hpp/.cpp` over IntelUc's `UcMemirq` | IntelXe2MemirqTest (host-memory GGTT, the context image written by `IntelXe2Context`, four handling threads, allocation failure) | complete against the page model |
+| 13.3 EU stall sampling | `IntelXe2EuStall.hpp/.cpp` | IntelXe2EuStallTest (every bit flip and every truncated length of both layouts, the steering model per Xe-core with masked registers, wrap and full areas, overflow, reset, handshake timeouts, two readers against a producer thread) | complete against the register model; the user-space stream is M5 |
+| 14.5.5 RAS counters, 14.5.6 Crescent Island path | `IntelXe2Ras.hpp/.cpp` over `IntelXe2HwError` and IntelUc's `UcSysctrl` | IntelXe2RasTest (every truncated prefix and bit flip of a request, exact attribute bytes and every short buffer, both backends, every controller status, short replies, a silent controller, events, the recovery policy with survivability, AER, the PCIe handlers, page offlining; six threads on one controller, readers and a clearer against a counting thread) | complete against the mailbox model; the netlink family and sysfs file are R3 |
 | everything else | | | not started (checklist) |
 
 ## Never run on hardware
@@ -327,6 +392,7 @@ from the document. No kernel image reaches the unit yet: it has no registration 
 | X tiling layout | 11.1 allows X tiling for 2D (legacy display) but gives neither its tile nor its alignment; `tile_extent` and `image_alignment` refuse it (`NoAlignment`) rather than use undocumented values. |
 | 3D Tile64 deeper than one tile | 11.1 says the depth coordinate enters the swizzle; it does not say how depth beyond one tile's r extent is laid out. The unit treats each tile-deep group of depth slices as an array slice of `array pitch` rows (QPitch rounded up to the tile height, as step 3 asks for tiled 3D surfaces). |
 | Barrier stage rule order | 11.1 lists "drop geometry when colour is signalled" before "replace pixel by colour when GPGPU is signalled"; the unit applies them in that order, so geometry survives a signal of GPGPU, pixel and geometry. Mesa's order was not looked up. |
+| EU stall read format and areas | 13.3 gives the record layout but not how records of several Xe-cores reach user space; `IntelXe2EuStall::read` copies whole records in Xe-core order with no per-record Xe-core tag (the record has none either). The area size is Linux's fixed 512 KiB, the only one 13.3 names. A pointer distance above one area (impossible from the hardware) is treated as lost data and the area resynchronised to the write pointer. The instruction-pointer base (Instruction Base Address, units of 8 bytes) is Mesa's tool's reading only (13.3, 19.5). |
 | Nova Lake S: which device IDs report graphics 30.04 and which 30.05 | Not stated by any source (document 19.4); the unit reads `GMD_ID` and treats both alike, as the document says. |
 | Forcewake protocol | `IntelMemForcewake` (wave 1) waits for the acknowledge to read clear before it requests, and tries the gen 9 fallback bit on a timeout; Xe2Xe3.md 6.2 only requests and polls. The extra steps do not change a successful wake (the acknowledge is clear while the well is not requested) and only run when the wake would otherwise have failed; the unit uses the shared class rather than a second protocol. |
 | Atomic poll | 6.1 says the atomic variant "busy-waits instead of sleeping". The unit uses the same back-off through `ITimeSource::delay_us`, which spins below 50 us in the kernel; a longer step may sleep there. Callers in interrupt context poll with steps of at most 10 us (`poll_atomic` caps each step at 10 us). |
@@ -394,9 +460,42 @@ from the document. No kernel image reaches the unit yet: it has no registration 
 | AMC reply checks | 15.9 says the reply carries "the same 7-byte header"; like Linux the unit checks only that the header's length byte is not 0 and that the 4-byte message matches the request, then the error byte. A reason other than 1 to 5 is logged as unknown and does not wedge. The alert work runs from a thread (it waits 20 ms); INTx stays disabled until it ends. |
 | Ring-frequency table | 15.1 says to send the table at start-up. Linux sends it only on parts with an LLC, which no platform of this unit is (`has_llc` is not set for any of them), so on Linux pcode never receives it here. The unit follows the document; its result is reported, and an error is not fatal (Linux only warns). Data word f << 16 | f for each 50 MHz step (the ring ratio equals the GT ratio, a fact from the Linux tree). Not tried on hardware. |
 | Thermal and monitoring (K7) | 15.7 and 6.5 name the pcode commands (0x25 thermal info with sub-commands 0 to 2, 0x7C power setup, 0x7D fan speed) and the Registers companion their sub-command numbers, but neither gives the reply layouts (which bits of `PCODE_DATA0/1` hold which sensor, the power units, the CRI sentinel value). Not implemented; needs those layouts added to the document. |
+| Frequency drop wait | 9.7 says to wait for the actual frequency to drop to the cap but gives no bound; `IntelXe2GtFrequency::cap_max` waits 100 ms in 10 us steps, the bound GuCHuC.md gives for the same wait (`kSlpcL2FlushWaitUs`). On a time-out the cap is taken back and the flush runs uncapped (counted by `IntelXe2Flush`). |
+| User limits and the floor | 15.1 says to raise the minimum to at least 1200 MHz; it does not say what to do with a user request below it. `set_limits` refuses it (`OutOfRange`) rather than silently raising it. A change made during a cap is kept and reported `Deferred`. |
+| SLPC limits at start | UcSlpc reads SLPC's soft limits from the task state; a GuC that reports none (0) is taken to run at its capabilities, so the start-up rules put RPn and RP0 in force (the floor where it applies). |
+| Ring table in the GT test | The GT test's register router has no pcode model, so it runs the GT without a mailbox; the table itself is checked in IntelXe2FrequencyTest and through `IntelXe2GtFrequency` in IntelXe2GtFrequencyTest. |
+| Standard sample pattern | 11.2 step 1 asks for "the standard sample pattern" without listing it. The unit uses the positions of docs/Hardware/Intel/Gen9Skylake.md 11.4 (the Direct3D standard pattern) in 0.4 fixed point. |
+| Compute-engine PIPE_CONTROL | 11.2 gives step 6's `PIPE_CONTROL` as "stall + render target cache flush" and applies step 6 to the compute engine too. A compute engine has no render target cache, so its `PIPE_CONTROL` carries the CS stall alone; the render engine's carries both. |
+| Context start: values the document leaves open | `STATE_BASE_ADDRESS` bases and sizes, `3DSTATE_BTD`'s buffer, timeout and ray-query limit, `CFE_STATE`'s thread count and stack-ID control, and whether Xe3 enables VRT or dynamic stack IDs at context start are parameters of `ContextStartParams` (the caller, F9 and the user interface, chooses them). The null `3DSTATE_CPSIZE_CONTROL_BUFFER` sets only SURFTYPE_NULL. `3DSTATE_CPS_POINTERS` is emitted on Xe3 and Xe3P too (it is not redefined there); whether Mesa replaces it with `3DSTATE_COARSE_PIXEL` at context start is not stated. |
+| PMT window size | 14.7 gives the data window's base (0x360000) but not its size. A read may reach up to 0x373000, the next block the document names (the CSC HECI); the largest offset the table uses (0x18D8 plus a record) is far inside. |
+| PMT counter widths | 14.7 calls the residencies 64-bit counters and gives the energy word's two 32-bit halves; the firmware version at 0xA0 has no stated width and is read as 64 bits like the rest (`read_counter`), the caller may read fewer bytes with `read`. |
+| PMT and runtime suspend | The unit has no runtime power management yet (K3): the owner reports the state with `set_runtime_suspended`, under the PMT lock, so a read in flight finishes first. Not even the GUID register is read while suspended. |
+| Crescent Island telemetry | The remapper's telemetry field exists on Crescent Island, but no source describes a PMT region there (19.3), so `IntelXe2Pmt` is Battlemage-only. |
+| MERT wait | 14.7 gives the 250 ms bound but not how to wait; `invalidate_lmtt` polls the generation the interrupt finishes in 10 us steps doubling to 1 ms (thread context). A caller that finds one outstanding joins it, as 14.7 says, even though that one was started before its own LMTT change (Linux does the same). After a time-out the invalidation stays outstanding until the interrupt finishes it. |
+| MERT error on a dead device | An all-ones error register is counted as a dead read: no write and no wedge (a vanished device is the owner's to detect). |
+| MERT wedge | 14.7 says to wedge "rebind and bus reset" for code 1 and unnamed codes; `IXe2WedgeSink` is thread context, so the interrupt records it and `process_pending()` declares it, once. |
+| Memirq for the GSC engine | 14.6's source list has no GSC engine. The unit gives it its 14.1 bit (31, word 0) with and without MSI-X and, with MSI-X, page 6 (its instance), so its page is counted in the page total. Not tried on hardware. |
+| Memirq and the PF's GuC | 14.6 gives the GuC its two addresses whenever the pages are used; IntelUc's `uc_guc_uses_memirq` says only a VF's GuC reports through memory (a PF with MSI-X keeps the GuC on vector 0's registers). The unit follows Xe2Xe3.md: `register_guc` gives both GuCs their slots and `handle` reports their bytes; the owner (C2) decides whether to call `register_guc`. |
+| Memirq GGTT addresses | The context image and the report registers take 32-bit addresses; `context_setup` refuses pages above 4 GiB (the GGTT's usable range ends at 0xFEE00000, so this does not happen). |
+| RAS error ids and lookups | 14.5.5 does not say which errno an unknown node or error id gives. The unit answers an unknown node with ENOENT and an error id outside 1 to 5 with EINVAL; every command checks the administrator first (EPERM). Mailbox failures without a status field map to ETIMEDOUT (no answer), EIO (unmapped window, a controller result byte, a short reply) and EPROTO (a malformed reply); a reply longer than the command's is cut by IntelUc's mailbox layer and accepted. |
+| RAS netlink validation | Requests are parsed strictly, as generic netlink validates a new family: an attribute type the requests do not carry, a u32 of another size, or bytes after the last record reject the request (EINVAL). Strings in replies carry their terminating zero. Driver counters wider than 32 bits saturate at 0xFFFFFFFF in the u32 value attribute. |
+| RAS threshold events | 14.5.5 sends one event for "the first class of each component". A first class whose severity is informational or whose component is the reserved value 3 has no netlink node or error id: no event is sent for that component, and later classes of the same component are not used in its place (counted as dropped). |
+| PCIe error handling | 14.5.6 step 4's "MMIO enabled" step runs the recovery policy before it looks at the wedge mode, so in the mode "on any hang, no reset" a policy wedge or survivability change still happens, then the device is wedged with no recovery and disconnected. A failed PCI enable or re-probe in "slot reset" disconnects. |
+| Page offlining | 14.5.6 step 6 names the stolen GSM area; the unit treats every address of the tile above the usable memory (CCS area, DSM, GSM) as not reservable (secondary bus reset), rounds the address down to its 4 KiB page, and offlines nothing the allocator refuses. Only the decision is the driver's here: the VRAM allocator's reservation is `IXe2VramReserver`, implemented with the memory manager (F9). |
 | Physical function only | The unit drives the physical function; the "not on a VF" conditions of the workarounds are always true here. |
 
 ## Integration requests
+
+### R3: the DRM RAS generic-netlink family and the gpu_health file
+
+- Needed by: `IntelXe2Ras` (14.5.5, 14.5.6 step 5).
+- What: a generic-netlink family `drm-ras` with the multicast group `error-report` in the Linux personality's netlink layer
+  (`src/Process/LinuxNetlinkMessages.cpp`), with the administrator check, that hands each do-request's attribute stream to
+  `IntelXe2Ras::execute`, builds the dumps from `node()` / `dump_counters()` with `drm_ras_put_node` / `drm_ras_put_counter`, and
+  multicasts what `IXe2RasEventSink::error_event` receives (`drm_ras_put_event`); and a device attribute file `gpu_health` over
+  `health_read` / `health_write` on parts with a system controller. The PCI layer's AER and error-recovery callbacks to drive
+  `IntelXe2PciRecovery` and to reach the switch upstream port's configuration space for `ras_configure_upstream_aer`.
+- Until then: the counters, events and recovery policy are complete and tested, but nothing outside the driver can query them.
 
 ### R1: an MEI client for the Battlemage CSC late-binding interface
 
@@ -423,15 +522,18 @@ scripts/driver-unit-check.sh src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3 --
 python3 -I src/Hardware/GraphicsProcessingUnit/Intel/Xe2Xe3/generate_registers.py    # regenerate IntelXe2Registers.hpp
 ```
 
-Regenerate the tables with `generate_registers.py`, `generate_cache_tables.py`, `generate_commands.py` and `generate_workarounds.py` (all run with
+Regenerate the tables with `generate_registers.py`, `generate_cache_tables.py`, `generate_commands.py`, `generate_workarounds.py`,
+`generate_surface_tables.py` and `generate_mesa_workarounds.py` (all run with
 `python3 -I` from any folder).
 
 Tests: IntelXe2PlatformTest, IntelXe2MmioTest (threads), IntelXe2PcodeTest (threads), IntelXe2TopologyTest, IntelXe2MemoryTest,
 IntelXe2SteeringTest (threads), IntelXe2CacheTest, IntelXe2GgttTest (threads), IntelXe2CommandsTest, IntelXe2GtSetupTest (threads),
 IntelXe2PageTableTest (threads), IntelXe2InterruptsTest (threads), IntelXe2WorkaroundsTest (threads), IntelXe2ContextTest,
 IntelXe2FirmwareTest (threads), IntelXe2HwErrorTest (threads), IntelXe2PowerTest, IntelXe2NvmTest (threads),
-IntelXe2SurvivabilityTest (threads), IntelXe2I2cTest (threads), IntelXe2FrequencyTest, IntelXe2TlbTest (threads), IntelXe2UcTest
-(threads), IntelXe2GtTest (a worker thread), IntelXe2DeviceTest. The GT and device tests join `FakeIntelXe2Device` with GuCHuC's
+IntelXe2SurvivabilityTest (threads), IntelXe2I2cTest (threads), IntelXe2FrequencyTest, IntelXe2GtFrequencyTest (threads), IntelXe2TlbTest (threads), IntelXe2UcTest
+(threads), IntelXe2GtTest (a worker thread), IntelXe2DeviceTest, IntelXe2MigrateTest, IntelXe2RenderStateTest, IntelXe2SurfaceTest,
+IntelXe2ContextStartTest, IntelXe2SocTest (threads), IntelXe2MemirqTest (threads), IntelXe2EuStallTest, IntelXe2RasTest (threads; also
+passes under `-fsanitize=thread`, built by hand in `build/hosttmp/xe2-tsan`). The GT and device tests join `FakeIntelXe2Device` with GuCHuC's
 `FakeIntelUcGuc` and `FakeIntelUcCtGuc` through a routing register space in the test (`GMD_ID` read-only there). The device models are
 `tests/FakeIntelXe2Device.hpp`, `tests/FakeIntelXe2PageWalker.hpp` and `tests/FakeIntelXe2Nvm.hpp` (their assumptions are listed at
 their tops).

@@ -56,13 +56,61 @@ uint64_t IntelIclProbe::vram_bytes() const {
 
 // ---------------------------------------------------------------- instance
 
+intel_eu::DeviceTraits eu_device_traits(const IclDevice& device) {
+  const intel_eu::Platform platform =
+      device.platform() == IclPlatform::IceLake ? intel_eu::Platform::IceLake : intel_eu::Platform::ElkhartLake;
+  uint8_t stepping = intel_eu::kSteppingProduction;
+  switch (device.stepping) {
+    case Stepping::A0: stepping = intel_eu::kSteppingA0; break;
+    case Stepping::B0: stepping = intel_eu::kSteppingB0; break;
+    case Stepping::D0: stepping = 0x30; break;   // (letter - 'A') << 4 | digit
+    case Stepping::PreProduction:
+    case Stepping::Unknown: break;
+  }
+  const Optional<intel_eu::DeviceTraits> traits = intel_eu::platform_device_traits(platform, stepping);
+  return traits.value_or(intel_eu::default_device_traits(intel_eu::Generation::Gen11));
+}
+
 const char* IntelIclInstance::name() const {
   if (!device_.valid()) return "Intel Gen11 graphics";
   return device_.id->name[0] != '\0' ? device_.id->name : device_.facts().name;
 }
 
+void IntelIclInstance::set_status(const char* text) { (void)status_text_.assign(StringView(text)); }
+
+// "running", with the polling note and, when the display did not come up, why.
+void IntelIclInstance::running_status() {
+  set_status(line_attached_ ? "running" : "running (polling: no message interrupt)");
+  // 8: the GuC only when it was asked for; the GT runs on execlists without it.
+  if (options_.uc.load && gt_ && gt_->uc_state() != IclUcState::Running) {
+    (void)status_text_.append(StringView("; no GuC: "));
+    (void)status_text_.append(StringView(uc_state_name(gt_->uc_state())));
+  }
+  if (gt_ && !graphics_) (void)status_text_.append(StringView("; no 3D device"));
+  const IclDisplayStep step = display_step();
+  if (step == IclDisplayStep::Running || step == IclDisplayStep::Disabled) return;
+  (void)status_text_.append(StringView("; no display: "));
+  (void)status_text_.append(StringView(display_step_name(step)));
+}
+
+// 7.1 step 14: the display after the GT. Its failure is not the GT's: the adapter runs without a picture.
+void IntelIclInstance::start_display() {
+  IclDisplayResources r;
+  r.services = context_.services;
+  r.function = context_.pci_device.address;
+  r.mmio = mmio_;
+  r.config = &config_;
+  r.gt = gt_.get();
+  r.aperture_base = bar2_;
+  r.device_id = device_.id->device_id;
+  r.revision = device_.revision;
+  display_ = UniquePointer<IntelIclDisplay>::make(*context_.services.allocator, r, display_options_);
+  if (display_) (void)display_->start();
+}
+
 bool IntelIclInstance::fail(const char* status) {
-  status_ = status;
+  set_status(status);
+  display_ = UniquePointer<IntelIclDisplay>();
   // The line was attached with the GT as its context: detach it while gt_ still names that object (detach matches routine and
   // context), so that no core can enter the fast routine of a GT that is being destroyed.
   detach_interrupt();
@@ -124,11 +172,15 @@ bool IntelIclInstance::start() {
     return fail("BAR 0 not assigned");
   }
   if (bar0_bytes != kBar0Bytes) [[unlikely]] return fail("BAR 0 is not 16 MiB");
-  if (!pci_memory_bar_size(config_, kBarAperture, &bar2_bytes)) bar2_bytes = 0;
+  if (!pci_memory_bar_size(config_, kBarAperture, &bar2_bytes) || !pci_memory_bar_base(config_, kBarAperture, &bar2_)) {
+    bar2_bytes = 0;
+    bar2_ = 0;
+  }
   // 7.1 step 1.
   if (!pci_enable_device(config_, &saved_command_)) [[unlikely]] return fail("memory decoding would not switch on");
   command_changed_ = true;
   driver::IRegisterSpace* mmio = driver::driver_register_space(services, bar0_, kMmioBytes, mmio_storage_);
+  mmio_ = mmio;
   driver::IRegisterSpace* gtt = driver::driver_register_space(services, bar0_ + kGttWindowOffset, kGttWindowBytes, gtt_storage_);
   if (!mmio || !gtt) [[unlikely]] return fail("BAR 0 not mapped");
   claim_device_dma(context_.pci_device.address);   // before the device gets its first address (DriverArchitecture.md 3.10)
@@ -143,6 +195,7 @@ bool IntelIclInstance::start() {
   resources.bus.config = &config_;
   resources.time = services.time;
   resources.allocator = services.allocator;
+  resources.firmware = services.firmware;
   gt_ = UniquePointer<IntelIclGt>::make(*services.allocator, resources, options_);
   if (!gt_) [[unlikely]] return fail("out of memory");
   // 7.1 step 6: the handler installed and MSI on before the interrupts are enabled (step 13).
@@ -152,33 +205,56 @@ bool IntelIclInstance::start() {
     const IclGtStep step = gt_->failed_step();
     return fail(gt_failure_text(step == IclGtStep::None && st == MemStatus::OutOfMemory ? IclGtStep::Buffers : step));
   }
-  status_ = delivered ? "running" : "running (polling: no message interrupt)";
+  start_display();
+  // R3: the shader compiler needs no hardware; it is offered with the running GT.
+  shader_.emplace(*services.allocator, eu_device_traits(device_));
+  start_graphics();
+  running_status();
   return true;
+}
+
+// R3: the 3D device on the render engine, with the compiler above; it asks for display() at each present.
+void IntelIclInstance::start_graphics() {
+  graphics_ = UniquePointer<IntelIclGraphicsDevice>::make(*context_.services.allocator, *context_.services.allocator, *gt_, *shader_);
+  if (!graphics_ || !graphics_->initialize()) [[unlikely]] {
+    graphics_ = UniquePointer<IntelIclGraphicsDevice>();
+    return;
+  }
+  graphics_->set_display_source([](void* self) { return static_cast<IntelIclInstance*>(self)->display(); }, this);
 }
 
 void IntelIclInstance::stop() {
   if (!gt_) return;
+  display_ = UniquePointer<IntelIclDisplay>();   // (unlinks itself from the GT's interrupts first)
+  graphics_ = UniquePointer<IntelIclGraphicsDevice>();   // (its mappings leave the GT's address space)
+  shader_.reset();
   detach_interrupt();   // no core is in the fast routine after this
   gt_ = UniquePointer<IntelIclGt>();
   release_function();
-  status_ = "stopped";
+  set_status("stopped");
 }
 
 bool IntelIclInstance::suspend() {
   if (!gt_) return true;
+  // The display first (its outputs off, its interrupts reset), while the GT's thread half can still run its events.
+  const bool display_ok = !display_ || display_->suspend();
   const MemStatus st = gt_->suspend(kSuspendDrainUs);
-  if (st != MemStatus::Ok) [[unlikely]] status_ = "suspended (the GT did not answer)";
-  else status_ = "suspended";
+  if (st != MemStatus::Ok) [[unlikely]] set_status("suspended (the GT did not answer)");
+  else if (!display_ok) [[unlikely]] set_status("suspended (the display did not answer)");
+  else set_status("suspended");
   return true;   // the device is quiet either way: interrupts reset, engines stopped
 }
 
 bool IntelIclInstance::resume() {
   if (!gt_) return true;
   if (gt_->resume() != MemStatus::Ok) [[unlikely]] {
-    status_ = "lost on resume";
+    display_ = UniquePointer<IntelIclDisplay>();   // the GT is down: nothing for the display to run on
+    set_status("lost on resume");
     return false;
   }
-  status_ = line_attached_ ? "running" : "running (polling: no message interrupt)";
+  // The display after the GT (its interrupts ride on the GT's). A display that does not come back is stopped; the GT runs on.
+  if (display_ && !display_->resume()) [[unlikely]] display_->stop();
+  running_status();
   return true;
 }
 

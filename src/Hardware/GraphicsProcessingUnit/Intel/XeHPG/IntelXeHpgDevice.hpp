@@ -44,7 +44,9 @@
 //  19  power: power gating with its hysteresis (15.3) and host RC6 (15.1) on each GT; every forcewake well released.
 //  20  the display: presence is known from the identity (12); driving it is the display unit's (status item J1).
 //
-// Step 18 (the default context image recorded by running a batch on each engine class) is not run by start(): status item N1b.
+//  18  each GT: the default context image of every engine class (10.2), recorded on the class's first engine through the direct execlist
+//      port (10.3) and kept as the template of later contexts (default_context()). The GSC engine (class OTHER) runs only the GSC
+//      firmware's commands (13): it gets no template. The templates survive a reset and a suspend (they are copies in system memory).
 //
 // A failing step undoes everything before it (interrupts reset and the vector detached, RC6 and power gating off, the wells released,
 // the memory given back, bus mastering off) and names itself in failed_step(). After a full GT reset (reset_gt) and on resume the
@@ -61,6 +63,7 @@
 #include "Hardware/Driver/InterruptLines.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemGgtt.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/MemoryAndSubmission/IntelMemPcode.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgDefaultContext.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgEngines.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgGu.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgInterrupts.hpp"
@@ -70,6 +73,7 @@
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgPower.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgReset.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgTopology.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgUapi.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/XeHPG/IntelXeHpgWorkarounds.hpp"
 #include "Kernel/Sync.hpp"
 #include "Utility/Optional.hpp"
@@ -105,6 +109,7 @@ enum class DeviceStep : uint8_t {
   EngineSetup,         // 14
   Compute,             // 16
   Interrupts,          // 17
+  DefaultContext,      // 18
   Power,               // 19
   Running,
 };
@@ -117,6 +122,9 @@ struct XeHpgDeviceOptions {
   // The local APIC id the MSI message goes to (x86); empty: the boot core's. Tests set it, since the host has no APIC ids.
   Optional<uint64_t> msi_destination;
 };
+
+// Engine classes 0 to 5 (render, video, video enhancement, copy, other, compute): the slots of XeHpgGtState::golden.
+inline constexpr uint32_t kEngineClassSlots = 6;
 
 // One GT's parts and recorded lists. Large (the per-engine lists): kept behind a UniquePointer.
 struct XeHpgGtState {
@@ -137,6 +145,7 @@ struct XeHpgGtState {
   WaRegisterList context_lists[kMaxEngines];      // 7.2: the default context's (with BLIT_CCTL of 7.6 step 5)
   WaRegisterList ccs_list;                        // 7.7 / 10.6: on the first render / compute engine
   uint64_t status_page_ggtt[kMaxEngines] = {};    // 7.6 step 2
+  Optional<intel_mem::IntelMemGoldenContext> golden[kEngineClassSlots];   // 7.1 step 18: per engine class (empty: not recorded)
   bool wells_held = false;
   bool power_gating = false;
   bool rc6 = false;
@@ -203,6 +212,15 @@ class IntelXeHpgDevice {
   // 15.6 package temperature on DG2 / ATS-M; -1 where there is none or it cannot be read.
   int32_t temperature_millicelsius();
   XeHpgHwmon* hwmon() { return hwmon_.get(); }
+  // 7.1 step 18: the recorded default image of an engine class on a GT (what IntelMemLogicalContext::create_from_golden takes); null for
+  // a class the GT does not have, the GSC engine, or before start().
+  const intel_mem::IntelMemGoldenContext* default_context(GtKind gt, intel_mem::EngineClass engine_class) const;
+  // The software context IDs of the direct port (10.3), shared by every context this device submits.
+  XeHpgSoftwareIds& software_ids() { return software_ids_; }
+  // 17.1: what user space is told about the running device (make_xe_facts / make_i915_facts take it). `system_memory_bytes` and
+  // `system_free_bytes` are the RAM user buffers may use, which the device does not know. The pointers stay valid while the device runs
+  // (until stop, suspend or a GT reset). NotReady when not running.
+  [[nodiscard]] XeHpgStatus uapi_inputs(uint64_t system_memory_bytes, uint64_t system_free_bytes, XeHpgUapiInputs* out) const;
 
  private:
   enum class State : uint8_t { Stopped, Running, Suspended };
@@ -223,6 +241,8 @@ class IntelXeHpgDevice {
   [[nodiscard]] XeHpgStatus program_engines(XeHpgGtState& gt);
   [[nodiscard]] XeHpgStatus start_interrupts();
   [[nodiscard]] XeHpgStatus start_power(XeHpgGtState& gt);
+  [[nodiscard]] XeHpgStatus record_default_contexts();
+  [[nodiscard]] XeHpgStatus record_default_context(XeHpgGtState& gt, uint32_t index);
   void attach_interrupt();
   void detach_interrupt();
   void quiesce();
@@ -262,6 +282,7 @@ class IntelXeHpgDevice {
   UniquePointer<intel_mem::IntelMemGgtt> ggtt_;
   driver::DmaBuffer status_pages_;
   uint64_t status_pages_ggtt_ = 0;
+  XeHpgSoftwareIds software_ids_;
   UniquePointer<IntelXeHpgInterrupts> interrupts_;
   XeHpgHardwareErrors latched_errors_;
   UniquePointer<XeHpgHwmon> hwmon_;

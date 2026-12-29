@@ -22,6 +22,7 @@ source: IntelXeLpPower.cpp
 source: IntelXeLpReset.cpp
 source: IntelXeLpRender.cpp
 source: IntelXeLpSurface.cpp
+source: IntelXeLpScanout.cpp
 source: IntelXeLpVirtualization.cpp
 source: IntelXeLpRps.cpp
 source: IntelXeLpPipeline.cpp
@@ -30,7 +31,10 @@ source: IntelXeLpBlitter.cpp
 source: IntelXeLpI915.cpp
 source: IntelXeLpOa.cpp
 source: IntelXeLpGt.cpp
+source: IntelXeLpUc.cpp
+source: IntelXeLpGtHardware.cpp
 source: IntelXeLpSecurity.cpp
+source: IntelXeLpPxp.cpp
 source: IntelXeLpInstance.cpp
 source: IntelXeLpRegistration.cpp
 
@@ -56,5 +60,11 @@ test: IntelXeLpBlitterTest tests/IntelXeLpBlitterTest.cpp tests/HostThreads.cpp 
 test: IntelXeLpI915Test tests/IntelXeLpI915Test.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
 test: IntelXeLpOaTest tests/IntelXeLpOaTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
 test: IntelXeLpGtTest tests/IntelXeLpGtTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpGtHardwareTest tests/IntelXeLpGtHardwareTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
 test: IntelXeLpRegistrationTest tests/IntelXeLpRegistrationTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
 test: IntelXeLpSecurityTest tests/IntelXeLpSecurityTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+test: IntelXeLpPxpTest tests/IntelXeLpPxpTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+# The GuC joined to the whole-GPU model: the GuC/HuC unit's shim, CT and image fakes (tests/FakeIntelUc*.hpp, header only).
+test: IntelXeLpGucTest tests/IntelXeLpGucTest.cpp tests/HostThreads.cpp @unit @needs @driver -pthread
+# The display unit is x86_64 only: the unit uses its PlaneState type (header only); the test checks the result with its plane code.
+test: IntelXeLpScanoutTest tests/IntelXeLpScanoutTest.cpp tests/HostThreads.cpp @unit @needs @driver src/Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPlane.cpp src/Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklWorkarounds.cpp src/Hardware/GraphicsProcessingUnit/Intel/DisplaySkylakeAndLater/IntelDisplaySklPlatform.cpp -pthread

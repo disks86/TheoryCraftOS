@@ -163,6 +163,7 @@ struct NvFermiChannelConfig {
   uint32_t gpfifo_entries = 512;    // a power of two, 16 to kNvfMaxGpfifoEntries
   uint32_t push_bytes = 0x10000;    // the kernel's push buffer of the channel, a multiple of 4 KiB
   bool software_object = true;      // the channel gets the software object of 10.9
+  bool graph = false;               // NvFermiDevice gives the channel a PGRAPH context (11.2); NvFermiFifo ignores it
 };
 
 // One GPFIFO submission: user push-buffer segments (in the channel's address space) followed by the kernel's words (copied into the
@@ -253,6 +254,8 @@ class NvFermiFifo {
   NvFermiChannelState channel_state(uint32_t id) const;
   NvFermiVm* channel_vm(uint32_t id);
   uint64_t channel_instance(uint32_t id) const;
+  // The channel whose instance block is at `instance` (a fault record, a PGRAPH error): empty for none.
+  Optional<uint32_t> channel_of_instance(uint64_t instance) const;
   // A free range of the channel's address space (alignment a power of two of at least 4 KiB), for the caller's own mappings.
   [[nodiscard]] Optional<uint64_t> allocate_va(uint32_t id, uint64_t bytes, uint64_t alignment);
   [[nodiscard]] bool release_va(uint32_t id, uint64_t va);
@@ -340,7 +343,6 @@ class NvFermiFifo {
   void mmu_fault_unit(uint32_t unit, NvFermiFifoReport& report);
   void ctxsw_timeout(NvFermiFifoReport& report);
   void engine_interrupt(NvFermiFifoReport& report);
-  Optional<uint32_t> channel_of_instance(uint64_t instance) const;
   void queue(uint32_t id, uint32_t engines);
   uint32_t engines_holding(uint32_t id);
   nv_memfifo::NvMemFifoChannelRef ref(uint32_t id) const;

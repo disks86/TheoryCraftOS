@@ -94,6 +94,14 @@ inline constexpr uint32_t kLtrControlValue = 0x35EB;
 // Section 4: the video memory size in MiB from RCC_DEV0_EPF0_RCC_CONFIG_MEMSIZE (0xFFFFFFFF while the memory is not ready).
 uint32_t vram_mib(AmdNavi4xMmio& mmio);
 
+// 15.9 / AmdgpuCore.md 7.1 step 2: RCC_DEV0_EPF0_RCC_IOV_FUNC_IDENTIFIER (bit 0 this function is a VF, bit 31 IOV enabled). Neither
+// Navi4x.md nor AmdgpuCore.md gives its word offset ("per NBIO version"); NBIO segment 2 index 0xC5 is taken from the NBIF 6.3.1 register
+// header of the reference tree (a fact, recorded in the status file), next to RCC_CONFIG_MEMSIZE 2:0xC3 and the aperture enable 2:0xC0.
+inline constexpr reg::Reg kRccIovFuncIdentifier{reg::Block::kNbio, 2, 0x00C5};
+// The amd_core SR-IOV capability word (amd_core::sriov_cap) of this function. `hypervisor_present` marks a function passed through to a
+// guest (no IOV bit set). A register that reads all ones gives 0 (or pass-through), as amd_core::detect_virtualization does.
+uint32_t virtualization_caps(AmdNavi4xMmio& mmio, bool hypervisor_present);
+
 // 7.1: MPASP_SMN_C2PMSG_81 non-zero means the security OS is alive (the card needs a reset before bring-up on a discrete card).
 bool sos_alive(AmdNavi4xMmio& mmio);
 // 7.1 / 15.5: on resume from S3 the register is read twice 100 ms apart; a change means the security OS kept running (reset needed).

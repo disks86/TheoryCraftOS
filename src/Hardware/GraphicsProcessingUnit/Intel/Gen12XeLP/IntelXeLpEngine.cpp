@@ -174,6 +174,54 @@ MemStatus start_engine(intel_mem::IntelMemUncore& uncore, intel_mem::IntelMemMcr
   return MemStatus::Ok;
 }
 
+MemStatus start_engine_guc(intel_mem::IntelMemUncore& uncore, intel_mem::IntelMemMcr* mcr, const XeLpIdentity& identity, const XeLpEngine& engine,
+                           uint8_t uncached, uint64_t status_page_ggtt, intel_mem::IntelMemInterrupts* interrupts, XeLpEngineStartReport* report) {
+  XeLpEngineStartReport local;
+  XeLpEngineStartReport& r = report ? *report : local;
+  r = XeLpEngineStartReport{};
+  // HWS_PGA holds a 4 KiB-aligned GGTT address below 4 GiB.
+  if (engine.base == 0 || status_page_ggtt == 0 || (status_page_ggtt & 0xFFFu) != 0 || status_page_ggtt > 0xFFFFF000u) [[unlikely]]
+    return MemStatus::BadArgument;
+  XeLpWorkaroundList list;
+  if (!engine_workarounds(identity, engine.engine_class, engine.base, uncached, &list) || list.count() == 0 ||
+      list.view()[0].offset != engine.base + reg::eng::kCmdCctl) [[unlikely]]
+    return MemStatus::BadArgument;
+  XeLpWorkaroundList first, rest;
+  for (uint32_t i = 0; i < list.count(); ++i) {
+    if (!(i == 0 ? first : rest).add(list.view()[i])) [[unlikely]] return MemStatus::BadArgument;
+  }
+  intel_mem::IntelMemWellHold hold(uncore.forcewake());
+  if (MemStatus s = hold.status(); s != MemStatus::Ok) [[unlikely]] return s;
+  // Step 1.
+  if (MemStatus s = apply_workarounds(uncore, mcr, first, &r.failed_workaround); s != MemStatus::Ok) [[unlikely]] return s;
+  // Steps 2 and 5.
+  uint32_t posted = 0;
+  if (!uncore.write32(engine.base + reg::eng::kHwstam, kAllOnes) ||
+      !uncore.write32(engine.base + reg::eng::kHwsPga, static_cast<uint32_t>(status_page_ggtt)) ||
+      !uncore.read32(engine.base + reg::eng::kHwsPga, &posted)) [[unlikely]]
+    return MemStatus::NoWake;
+  if (posted == kAllOnes) [[unlikely]] return MemStatus::Dead;
+  // Step 7.
+  if (!uncore.write32(engine.base + reg::eng::kEmr, kAllOnes) || !uncore.write32(engine.base + reg::eng::kEir, kAllOnes) ||
+      !uncore.read32(engine.base + reg::eng::kEsr, &r.esr)) [[unlikely]]
+    return MemStatus::NoWake;
+  if (r.esr == kAllOnes) [[unlikely]] return MemStatus::Dead;
+  if (r.esr != 0) [[unlikely]] return MemStatus::Invalid;   // the engine needs a reset
+  if (!uncore.write32(engine.base + reg::eng::kEmr, 0xFFFFFFFEu)) [[unlikely]] return MemStatus::NoWake;
+  // Step 8.
+  MemStatus s = apply_workarounds(uncore, mcr, rest, &r.failed_workaround);
+  if (s == MemStatus::Ok) s = verify_workarounds(uncore, mcr, rest, &r.failed_workaround);
+  if (s == MemStatus::Ok) s = write_whitelist(uncore, engine.base, whitelist(engine.engine_class, engine.base));
+  if (s != MemStatus::Ok) [[unlikely]] return s;
+  // Step 9.
+  if (interrupts) {
+    const bool waiting = interrupts->waiters(engine.engine_class, engine.instance) != 0;
+    if (!uncore.write32(engine.base + reg::eng::kImr, intel_mem::IntelMemInterrupts::ring_imr_value(false, waiting))) [[unlikely]]
+      return MemStatus::NoWake;
+  }
+  return MemStatus::Ok;
+}
+
 // ---------------------------------------------------------------- stopping
 
 uint32_t idle_message_register(const XeLpEngine& engine) {

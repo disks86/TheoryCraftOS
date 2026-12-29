@@ -27,6 +27,8 @@
 #include <thread>
 #include <vector>
 #include "FakeIntelIclBoard.hpp"
+#include "FakeIntelUcImages.hpp"
+#include "Hardware/Driver/FirmwareSource.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen11IceLake/IntelIclGt.hpp"
 
 static int g_failed = 0;
@@ -395,9 +397,9 @@ static void test_interrupts() {
   uint64_t fence = 0;
   CHECK(gt.submit_kernel(IclEngine::Rcs0, IclRequest{}, &fence) == MemStatus::Ok);
   CHECK(gt.on_interrupt());   // the fast routine: ours
-  IntelIclScheduler* s = gt.scheduler(IclEngine::Rcs0);
-  for (uint32_t n = 0; n < 2000 && !s->timeline().finished(fence); ++n) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  CHECK(s->timeline().finished(fence) && s->timeline().wait(fence, 0) == driver::FenceStatus::Done);
+  driver::FenceTimeline& s = gt.kernel_context(IclEngine::Rcs0)->timeline();
+  for (uint32_t n = 0; n < 2000 && !s.finished(fence); ++n) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  CHECK(s.finished(fence) && s.wait(fence, 0) == driver::FenceStatus::Done);
   CHECK(gt.interrupts_serviced() > serviced);
   CHECK(!gt.on_interrupt());   // nothing pending: not ours
   // A blitter error while a request is outstanding.
@@ -405,14 +407,109 @@ static void test_interrupts() {
   CHECK(gt.submit_kernel(IclEngine::Bcs0, IclRequest{}, &fence) == MemStatus::Ok);
   b.raise(0, 15, 3, 0, 0x0008);
   CHECK(gt.on_interrupt());
-  IntelIclScheduler* blit = gt.scheduler(IclEngine::Bcs0);
-  for (uint32_t n = 0; n < 2000 && !blit->timeline().finished(fence); ++n) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  CHECK(blit->timeline().finished(fence) && blit->timeline().wait(fence, 0) == driver::FenceStatus::Failed);
+  driver::FenceTimeline& blit = gt.kernel_context(IclEngine::Bcs0)->timeline();
+  for (uint32_t n = 0; n < 2000 && !blit.finished(fence); ++n) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  CHECK(blit.finished(fence) && blit.wait(fence, 0) == driver::FenceStatus::Failed);
   b.hung.clear();
   b.engines.reset_pointer(0x22000);
   CHECK(run_one(gt, IclEngine::Bcs0) == driver::FenceStatus::Done);
   gt.stop();
   CHECK(!gt.on_interrupt());
+}
+
+// 8 (checklist L1): the GuC and HuC as the GT runs them. Not wanted by default; wanted without files or on a part whose GuC does not boot
+// (this board has no GuC: tests/IntelIclUcTest.cpp loads one on the GuC model), the GT runs on execlists and keeps nothing of the
+// attempt; the GuC's GGTT memory (IntelIclUcGgtt) on the GT's real GGTT: above the GuC's floor, below 0xFEE00000, bound to the buffer.
+static void test_uc() {
+  {
+    FakeIntelIclBoard b;
+    IntelIclGt gt(resources_of(b), quick());
+    CHECK(gt.start(false) == MemStatus::Ok && gt.uc() == nullptr && gt.uc_state() == IclUcState::Off && gt.huc_status() == -95);
+    gt.stop();
+  }
+  {
+    FakeIntelIclBoard b;
+    const uint64_t heap = b.arena.live_heap_allocations(), device = b.arena.live_device_allocations();
+    IclGtOptions o = quick();
+    o.uc.load = true;
+    {
+      IntelIclGt gt(resources_of(b), o);
+      CHECK(gt.start(false) == MemStatus::Ok && gt.running() && gt.uc_state() == IclUcState::Missing && gt.uc() != nullptr);
+      CHECK(gt.uc()->guc() == nullptr && run_one(gt, IclEngine::Rcs0) == driver::FenceStatus::Done && gt.huc_status() == -65);
+      // The GuC's GGTT memory over the GT's GGTT (configured with the GuC's floor because the GuC was wanted).
+      IntelIclUcGgtt memory(*gt.ggtt(), b.arena);
+      const uint64_t floor = icl_guc_ggtt_floor(b.device);
+      CHECK(floor >= 2 * FakeIntelIclBoard::kMiB);
+      intel_uc::UcGgttBlock blocks[3];
+      const uint64_t sizes[3] = {4096, 10000, 65536};
+      for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(memory.allocate(sizes[i], intel_uc::UcMemoryPlace::System, &blocks[i]));
+        const intel_uc::UcGgttBlock& k = blocks[i];
+        CHECK(k.ggtt >= floor && k.ggtt + k.cpu.size() <= kGucTopAddress && (k.ggtt & 0xFFF) == 0 && k.cpu.size() >= sizes[i]);
+        bool zero = true;
+        for (uint8_t byte : k.cpu) zero = zero && byte == 0;
+        CHECK(zero);
+        // The GGTT entries point at the block, page by page.
+        for (uint64_t off = 0; off < k.cpu.size(); off += 4096) CHECK(b.translate(k.ggtt + off) == k.cpu.data() + off);
+      }
+      CHECK(memory.live() == 3 && blocks[0].ggtt != blocks[1].ggtt);
+      // Device-local asks get system memory on an integrated part; stolen memory (the GSC's) and an empty block are refused.
+      intel_uc::UcGgttBlock extra;
+      CHECK(memory.allocate(4096, intel_uc::UcMemoryPlace::DeviceLocal, &extra) && memory.live() == 4);
+      memory.release(extra);
+      CHECK(!memory.allocate(4096, intel_uc::UcMemoryPlace::Stolen, &extra) && !memory.allocate(0, intel_uc::UcMemoryPlace::System, &extra));
+      // Released: the entries go back to the scratch page; a second release and a foreign block are ignored.
+      memory.release(blocks[1]);
+      CHECK(memory.live() == 2 && b.translate(blocks[1].ggtt) != blocks[1].cpu.data());
+      memory.release(blocks[1]);
+      intel_uc::UcGgttBlock foreign;
+      foreign.cookie = 99;
+      memory.release(foreign);
+      CHECK(memory.live() == 2);
+      // At most kBlocks at once.
+      uint32_t more = 0;
+      intel_uc::UcGgttBlock spare;
+      while (memory.allocate(4096, intel_uc::UcMemoryPlace::System, &spare)) ++more;
+      CHECK(more == IntelIclUcGgtt::kBlocks - 2 && memory.live() == IntelIclUcGgtt::kBlocks);
+      // Forcewake for the GuC: every well taken and given back.
+      IntelIclUcForcewake wake(gt.uncore()->forcewake());
+      CHECK(wake.get_all());
+      wake.put_all();
+      // (the remaining blocks go with `memory`)
+    }
+    CHECK(b.arena.live_heap_allocations() == heap && b.arena.live_device_allocations() == device);
+  }
+  {
+    // GuC and HuC files present, but the GuC never comes out of reset on this board: Failed, the GT runs and keeps nothing of it; a
+    // full GT reset and suspend/resume leave it Failed.
+    FakeIntelIclBoard b;
+    const uint64_t heap = b.arena.live_heap_allocations(), device = b.arena.live_device_allocations();
+    drivertest::CssSpec guc_spec;
+    guc_spec.release = (70u << 16) | (1u << 8) | 1;
+    drivertest::CssSpec huc_spec;
+    huc_spec.release = 9u << 16;
+    const std::vector<uint8_t> guc_file = drivertest::make_css(guc_spec), huc_file = drivertest::make_css(huc_spec);
+    const driver::MemoryFirmwareSource::Image images[] = {
+        {StringView("i915/icl_guc_70.1.1.bin"), ConstByteView(guc_file.data(), guc_file.size())},
+        {StringView("i915/icl_huc_9.0.0.bin"), ConstByteView(huc_file.data(), huc_file.size())}};
+    driver::MemoryFirmwareSource source{ArrayView<const driver::MemoryFirmwareSource::Image>(images, 2)};
+    IclGtResources r = resources_of(b);
+    r.firmware = &source;
+    IclGtOptions o = quick();
+    o.uc.load = true;
+    {
+      IntelIclGt gt(r, o);
+      CHECK(gt.start(false) == MemStatus::Ok && gt.running() && gt.uc_state() == IclUcState::Failed);
+      CHECK(gt.uc() && gt.uc()->guc() == nullptr && gt.uc()->failure().step != intel_uc::UcGucStep::None && gt.huc_status() < 0);
+      CHECK(run_one(gt, IclEngine::Rcs0) == driver::FenceStatus::Done && run_one(gt, IclEngine::Bcs0) == driver::FenceStatus::Done);
+      CHECK(gt.reset_and_reinitialize() == MemStatus::Ok && gt.uc_state() == IclUcState::Failed);
+      CHECK(gt.suspend() == MemStatus::Ok && gt.resume() == MemStatus::Ok && gt.uc_state() == IclUcState::Failed);
+      CHECK(run_one(gt, IclEngine::Rcs0) == driver::FenceStatus::Done);
+      gt.stop();
+      CHECK(gt.uc() == nullptr && gt.uc_state() == IclUcState::Off);
+    }
+    CHECK(b.arena.live_heap_allocations() == heap && b.arena.live_device_allocations() == device);
+  }
 }
 
 int main() {
@@ -427,6 +524,7 @@ int main() {
   test_gt_reset();
   test_threads();
   test_interrupts();
+  test_uc();
   if (g_failed) {
     printf("IntelIclGtTest: %d check(s) failed\n", g_failed);
     return 1;

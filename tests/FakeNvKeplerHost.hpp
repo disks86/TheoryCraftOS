@@ -22,7 +22,9 @@
 // VM through the block's page directory, fetches each GPFIFO entry and its push segment through that VM, decodes the method headers of
 // 10.7, keeps the class bound to each subchannel, runs the host semaphores (SEMAPHOREA-D release with the 16-byte or 4-byte report,
 // ACQUIRE / ACQ_GEQ / ACQ_AND checked and stalling when unmet), NON_STALL_INTERRUPT and SET_REFERENCE, and on a 0xa0b5 subchannel the
-// pitch-to-pitch copy of LAUNCH_DMA with its semaphore release. Then it writes GP_GET.
+// pitch-to-pitch copy of LAUNCH_DMA with its semaphore release; on a KEPLER_COMPUTE_A/B subchannel (11.7) SEND_SIGNALING_PCAS_B with
+// SCHEDULE reads the 256-byte QMD at SEND_PCAS_A << 8 through the VM and records it in `qmds` (the work itself is not run), and
+// WAIT_FOR_IDLE is counted in `serializes`. Then it writes GP_GET.
 //
 // Assumptions of this model: only pitch layouts are copied (a block-linear launch is counted in `unsupported` and copies nothing);
 // remapping is not modelled (counted the same way); the 16-byte report's time is `timestamp`. A method on an unbound subchannel or of
@@ -45,6 +47,8 @@ class FakeNvKeplerHost {
   int unsupported = 0;
   int non_stall = 0;
   int launches = 0;
+  int serializes = 0;
+  std::vector<std::vector<uint32_t>> qmds;                // every QMD a compute launch scheduled, as read at the launch
   bool stalled = false;
   std::vector<std::pair<uint32_t, uint32_t>> methods;   // (subchannel << 16 | method, data), every method seen
 
@@ -144,6 +148,10 @@ class FakeNvKeplerHost {
       return;
     }
     const auto cls = bound_.find(subc);
+    if (cls != bound_.end() && (cls->second == 0xa0c0 || cls->second == 0xa1c0)) {
+      compute(method, data);
+      return;
+    }
     if (cls == bound_.end() || cls->second != 0xa0b5) {
       ++errors;
       return;
@@ -181,6 +189,18 @@ class FakeNvKeplerHost {
       case 4: stalled = static_cast<int32_t>(read_va(va) - payload) < 0; return;
       case 8: stalled = (read_va(va) & payload) == 0; return;
       default: ++errors; return;
+    }
+  }
+
+  void compute(uint32_t method, uint32_t data) {
+    compute_state_[method] = data;
+    if (method == 0x0110) ++serializes;
+    if (method == 0x02bc && (data & 2) != 0) {
+      const auto it = compute_state_.find(0x02b4);
+      const uint64_t qmd = it == compute_state_.end() ? 0 : uint64_t{it->second} << 8;
+      std::vector<uint32_t> words(64, 0);
+      for (uint32_t i = 0; i < 64; ++i) words[i] = read_va(qmd + uint64_t{i} * 4);
+      qmds.push_back(words);
     }
   }
 
@@ -231,6 +251,7 @@ class FakeNvKeplerHost {
   uint64_t pd_ = 0;
   std::map<uint32_t, uint32_t> bound_;
   std::map<uint32_t, uint32_t> copy_state_;
+  std::map<uint32_t, uint32_t> compute_state_;
   uint32_t sem_[3] = {0, 0, 0};
 };
 

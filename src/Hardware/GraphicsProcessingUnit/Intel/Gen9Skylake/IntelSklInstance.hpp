@@ -25,22 +25,35 @@
 //              mapped through driver_register_space(); the function's DMA claimed; the firmware framebuffer's GGTT range found from the
 //              enabled primary planes (DisplaySkylakeAndLater.md: PLANE_CTL, PLANE_STRIDE, PLANE_SIZE, PLANE_SURF) and kept; then
 //              IntelSklGt (7.1) with one MSI vector (IntelSklMsi), or polling where there is none.
-//   suspend()  / resume()  7.5 through IntelSklGt.
-//   stop()     the GT stopped, MSI off, the command word restored, the DMA claim given back.
+//              Then the display (section 12, IntelSklDisplay on the DisplaySkylakeAndLater unit): a display that shows nothing or is not
+//              there (headless, a vGPU, switched off) leaves the GT running without one (display_step() says why).
+//   suspend()  / resume()  the display (DisplaySkylakeAndLater 15.3) before the GT on the way down, after it on the way up; 7.5 through
+//              IntelSklGt.
+//   stop()     the display stopped (its picture stays), the GT stopped, MSI off, the command word restored, the DMA claim given back.
+//   display() / panel()  the display device while it runs (FramebufferGpu, IMonitorSource; the panel output with an eDP or DSI panel).
 //   probe()    identification: the marketing name, the status, the stolen memory size; no temperature (15.1: the GT has no thermal sensor
 //              interface).
 //   i915()     the device facts of section 17 for the uAPI (IntelSklI915), once running; as a guest with the fence count of the
 //              PVINFO page and without preemption or semaphores (15.8 rules 4 and 5).
 //
-// display(), graphics_device(), shader_backend() and video_codec() are not offered (status file K1, J11, K2).
+//   video_codec()  the video decode engines while the GT runs (IntelSklVideoDevice: MPEG-2 decode on VCS0 and VCS1; the other codecs of
+//              13 are open, status file K2). Shut down before the GT stops; refused pictures while suspended.
+//
+//   shader_backend()  the ExecutionUnitIsa unit's EU compiler for this device while the GT runs (IntelSklShaders: Gen9, the platform for
+//              Broxton and Gemini Lake, the stepping of 1.2). Vertex and fragment programs (DriverArchitecture.md 4.4).
+//
+// graphics_device() is not offered (status file J11).
 //
 // A start() that fails leaves the function as it found it (status() names the step); the instance is then destroyed by the host.
 #pragma once
 #include <stdint.h>
 #include "Hardware/Driver/DriverRegistry.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/EuIsa/IntelEuShaderBackend.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklDisplay.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklGt.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklI915.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklPci.hpp"
+#include "Hardware/GraphicsProcessingUnit/Intel/Gen9Skylake/IntelSklVideo.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuProbe.hpp"
 #include "Utility/Optional.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -85,6 +98,11 @@ class IntelSklInstance final : public driver::IDriverInstance {
   [[nodiscard]] bool suspend() override;
   [[nodiscard]] bool resume() override;
   IGpuProbe* probe() override { return gt_ && gt_->running() ? &probe_ : nullptr; }
+  IGraphicsProcessingUnit* display() override { return display_ ? display_->display() : nullptr; }
+  IPanelOutput* panel() override { return display_ ? display_->panel() : nullptr; }
+  IVideoCodecDevice* video_codec() override { return video_ && video_->open() ? video_.get() : nullptr; }
+  IntelSklVideoDevice* video_unit() { return video_.get(); }
+  gpu::IShaderBackend* shader_backend() override { return gt_ && gt_->running() && shader_.has_value() ? &*shader_ : nullptr; }
 
   IntelSklGt* gt() { return gt_.get(); }
   // Why the last start() of the GT failed (kept after the GT is gone).
@@ -99,6 +117,12 @@ class IntelSklInstance final : public driver::IDriverInstance {
   const intel_mem::I915DeviceFacts* i915() const { return facts_ ? facts_.get() : nullptr; }
   // Options for the GT (tests shorten the timeouts); read by start().
   IntelSklGtOptions& options() { return options_; }
+  // Options for the display; read by start().
+  SklDisplayOptions& display_options() { return display_options_; }
+  // How far the display got in the last start() (Running: display() is offered), and the display itself while the GT runs (also when it
+  // did not come up: it is stopped then and holds nothing, but says why: device_error(), identify_status()).
+  SklDisplayStep display_step() const { return display_step_; }
+  IntelSklDisplay* display_unit() { return display_.get(); }
   // The core the MSI message goes to (its interrupt-message id). Unset: the boot core.
   void set_message_destination(uint64_t hardware_id) { destination_ = Optional<uint64_t>(hardware_id); }
   // The RAM figures the region query reports (the memory manager's); read by start().
@@ -116,6 +140,8 @@ class IntelSklInstance final : public driver::IDriverInstance {
   IntelSklProbe probe_;
   IntelSklIdentity identity_;
   IntelSklGtOptions options_;
+  SklDisplayOptions display_options_;
+  SklDisplayStep display_step_ = SklDisplayStep::None;
   const char* status_ = "not started";
   Optional<IntelSklConfigSpace> config_;
   Optional<IntelSklPciFunction> function_;
@@ -130,7 +156,10 @@ class IntelSklInstance final : public driver::IDriverInstance {
   intel_mem::GtStep failed_mem_step_ = intel_mem::GtStep::None;
   intel_mem::MemStatus failed_status_ = intel_mem::MemStatus::Ok;
   UniquePointer<IntelSklGt> gt_;
+  UniquePointer<IntelSklDisplay> display_;   // destroyed before gt_ (it is linked into the GT's interrupts)
+  UniquePointer<IntelSklVideoDevice> video_; // shut down before gt_ stops (its sessions' contexts and buffers live in the GT)
   UniquePointer<intel_mem::I915DeviceFacts> facts_;
+  Optional<intel_eu::IntelEuShaderBackend> shader_;   // made once the identity is known; offered while the GT runs
 };
 
 // The status text of a start that failed at `step` of the GT.

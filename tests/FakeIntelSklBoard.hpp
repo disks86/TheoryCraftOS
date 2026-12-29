@@ -34,8 +34,13 @@
 //  3. The timestamp clock: CTC_MODE (0xA26C) reads 2 << 1 (the crystal shifted by 1: 12 MHz on big core); LP parts read 3 << 1 (the 19.2 MHz crystal itself).
 //  4. RP_STATE_CAP (0x145998) reads RP0 22, RP1 14, RPn 6 (50 MHz units, big core); LP's (0x138170) RP0 0x40 (bits 23:16), RP1 0x30, RPn 0x10. The pcode mailbox
 //     answers every command with status 0 and DATA0 0x0E00 (an efficient frequency of 14 x 50 MHz).
+//  5. `isa_bridge` (0: none): a PCH ISA bridge at 0:1F.0 (class 06, subclass 01) with that device ID, listed after the GPU; its
+//     configuration space answers the IDs, the class and a zero subsystem, nothing else. Every other address reads the GPU's space.
+//  6. `set_executor()`: a test's model of the command streamer runs each element first (FakeIntelSklRing.hpp); without one nothing in the
+//     ring is executed.
 #pragma once
 #include <stdint.h>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -89,6 +94,8 @@ class FakeIntelSklPci final : public hardware::IPciBus {
   bool msi_enabled() const { return (get32(kMsiCapability) >> 16) & 1u; }
   hardware::PciDeviceInfo info() const { return hardware::PciDeviceInfo{{0, 2, 0}, 0x8086, device_id_, 0x03, 0x00, 0x00}; }
 
+  static constexpr hardware::PciAddress kIsaBridge{0, 0x1F, 0};
+  uint16_t isa_bridge = 0;
   bool dead = false;
   bool stuck_command = false;
   mutable uint32_t status = 0x0010;   // capabilities list (read-only in practice; written ones would clear it)
@@ -97,13 +104,23 @@ class FakeIntelSklPci final : public hardware::IPciBus {
   const char* name() const override { return "fake-skl-pci"; }
   bool initialize() override { return true; }
   void shutdown() override {}
-  uint32_t device_count() const override { return 1; }
+  uint32_t device_count() const override { return isa_bridge ? 2 : 1; }
   bool pci_device(uint32_t index, hardware::PciDeviceInfo* out) const override {
+    if (index == 1 && isa_bridge) {
+      *out = hardware::PciDeviceInfo{kIsaBridge, 0x8086, isa_bridge, 0x06, 0x01, 0x00};
+      return true;
+    }
     if (index != 0) return false;
     *out = info();
     return true;
   }
-  uint32_t read32(hardware::PciAddress, uint16_t offset) const override {
+  static bool is_isa_bridge(hardware::PciAddress a) { return a.bus == kIsaBridge.bus && a.device == kIsaBridge.device && a.function == 0; }
+  uint32_t read32(hardware::PciAddress address, uint16_t offset) const override {
+    if (isa_bridge && is_isa_bridge(address)) {
+      if (offset == 0x00) return (uint32_t{isa_bridge} << 16) | 0x8086u;
+      if (offset == 0x08) return 0x06010000u;
+      return 0;
+    }
     std::lock_guard<std::mutex> g(m_);
     if (dead) return 0xFFFFFFFFu;
     const auto found = space_.find(offset);
@@ -111,7 +128,8 @@ class FakeIntelSklPci final : public hardware::IPciBus {
     if (offset == 0x04) value = (value & 0xFFFFu) | (status << 16);
     return value;
   }
-  void write32(hardware::PciAddress, uint16_t offset, uint32_t value) const override {
+  void write32(hardware::PciAddress address, uint16_t offset, uint32_t value) const override {
+    if (isa_bridge && is_isa_bridge(address)) return;
     std::lock_guard<std::mutex> g(m_);
     if (dead) return;
     if (offset == 0x04) {
@@ -214,6 +232,28 @@ class FakeIntelSklBoard final : public hardware::driver::IRegisterSpaceSource {
     std::lock_guard<std::mutex> g(m_);
     hung_.push_back(base);
   }
+  void unhang(uint32_t base) {
+    std::lock_guard<std::mutex> g(m_);
+    std::vector<uint32_t> kept;
+    for (uint32_t h : hung_) {
+      if (h != base) kept.push_back(h);
+    }
+    hung_ = kept;
+  }
+  // Assumption 6: what runs a submitted element before its status entries are written (the engine base, the element's descriptor).
+  using Executor = std::function<void(uint32_t base, uint64_t descriptor)>;
+  void set_executor(Executor executor) {
+    std::lock_guard<std::mutex> g(m_);
+    executor_ = std::move(executor);
+  }
+  // The CPU address behind a GGTT address (through the entries in BAR 0), or null when it is not mapped to arena memory.
+  uint8_t* gtt_pointer(uint64_t ggtt, uint64_t bytes = 4) {
+    const uint64_t entry = gt_.bar0().peek(0x800000 + (ggtt / 4096) * 8);
+    if ((entry & 1u) == 0) return nullptr;
+    const uint64_t address = (entry & 0x7FFFFFF000ull) + (ggtt & 0xFFF);
+    if (!arena_.device_range_ok(address, bytes)) return nullptr;
+    return reinterpret_cast<uint8_t*>(address);
+  }
   std::vector<Submission> submissions() const {
     std::lock_guard<std::mutex> g(m_);
     return submissions_;
@@ -254,11 +294,17 @@ class FakeIntelSklBoard final : public hardware::driver::IRegisterSpaceSource {
         submissions_.push_back(Submission{base, (uint64_t{words[2]} << 32) | words[3]});
       }
       if (hung) return;
-      run(base, words[2]);
+      run(base, words[2], (uint64_t{words[2]} << 32) | words[3]);
     });
   }
   // Assumption 2: the element runs to completion at once.
-  void run(uint32_t base, uint32_t context_id) {
+  void run(uint32_t base, uint32_t context_id, uint64_t descriptor) {
+    Executor executor;
+    {
+      std::lock_guard<std::mutex> g(m_);
+      executor = executor_;
+    }
+    if (executor) executor(base, descriptor);
     RegisterModel& bar0 = gt_.bar0();
     const uint64_t hws = bar0.peek(base + 0x80) & 0xFFFFF000u;
     const uint64_t entry = bar0.peek(0x800000 + (hws / 4096) * 8);
@@ -291,6 +337,7 @@ class FakeIntelSklBoard final : public hardware::driver::IRegisterSpaceSource {
   mutable std::mutex m_;
   std::map<uint32_t, std::vector<uint32_t>> elsp_;
   std::vector<uint32_t> hung_;
+  Executor executor_;
   std::vector<Submission> submissions_;
 };
 

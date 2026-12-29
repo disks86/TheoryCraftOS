@@ -97,7 +97,8 @@ IntelGen7Interrupts::IntelGen7Interrupts(IIntelGen7IrqBar& bar, IIntelGen7Mmio& 
                                          const Gen7InterruptConfig& config)
     : bar_(bar), engines_(engines), variant_(variant), config_(config), parity_(l3_parity_gt_bits(variant)),
       vebox_(has_engine(variant, Engine::VideoEnhance)) {
-  config_.pch = config_.pch && config_.own_tree && variant.ivb();
+  config_.pch = config_.pch && variant.ivb();
+  own_tree_ = config_.own_tree;
 }
 
 // ---------------------------------------------------------------- the document's values
@@ -168,6 +169,28 @@ void IntelGen7Interrupts::publish_pmimr(bool blocking) {
 
 // ---------------------------------------------------------------- reset and enable
 
+// Step 1 for one set: IMR all-ones, IER 0, IIR all-ones twice with a read between (the read value is returned).
+static uint32_t clear_set(IIntelGen7IrqBar& bar, const RegisterSet& set) {
+  bar.write32(set.imr, kAllOnes);
+  bar.write32(set.ier, 0);
+  bar.write32(set.iir, kAllOnes);
+  const uint32_t iir = bar.read32(set.iir);   // (a second event can be queued behind the first)
+  bar.write32(set.iir, kAllOnes);
+  return iir;
+}
+
+// The master off, then the display sets (DE and the PCH set, or Bay Trail's VLV set). With mutex_ held.
+void IntelGen7Interrupts::clear_display_sets() {
+  bar_.write32(irq::kDeier, 0);   // (VLV_MASTER_IER on Bay Trail: the same offset)
+  if (variant_.byt()) {
+    (void)clear_set(bar_, kVlvSet);
+  } else {
+    // DEIER is both the master and the display enable: the set's IER write is the same register again.
+    (void)clear_set(bar_, kDeSet);
+    if (config_.pch) (void)clear_set(bar_, kSdeSet);
+  }
+}
+
 MemStatus IntelGen7Interrupts::reset() {
   acquire_owner();
   pass_ = PassState{};
@@ -182,26 +205,9 @@ MemStatus IntelGen7Interrupts::reset() {
 
   kernel::ScopedMutex lock(mutex_);
   gtimr_ = kAllOnes;
-  const auto clear_set = [this](const RegisterSet& set) {
-    bar_.write32(set.imr, kAllOnes);
-    bar_.write32(set.ier, 0);
-    bar_.write32(set.iir, kAllOnes);
-    const uint32_t iir = bar_.read32(set.iir);   // (a second event can be queued behind the first)
-    bar_.write32(set.iir, kAllOnes);
-    return iir;
-  };
-  if (config_.own_tree) {
-    bar_.write32(irq::kDeier, 0);   // (VLV_MASTER_IER on Bay Trail: the same offset)
-    if (variant_.byt()) {
-      (void)clear_set(kVlvSet);
-    } else {
-      // DEIER is both the master and the display enable: the set's IER write is the same register again.
-      (void)clear_set(kDeSet);
-      if (config_.pch) (void)clear_set(kSdeSet);
-    }
-  }
-  const uint32_t gt = clear_set(kGtSet);
-  (void)clear_set(kPmSet);
+  if (own_tree()) clear_display_sets();
+  const uint32_t gt = clear_set(bar_, kGtSet);
+  (void)clear_set(bar_, kPmSet);
   __atomic_store_n(&dead_, gt == kAllOnes, __ATOMIC_RELEASE);
   if (gt == kAllOnes) [[unlikely]] return MemStatus::Dead;
   return MemStatus::Ok;
@@ -253,7 +259,7 @@ MemStatus IntelGen7Interrupts::enable() {
     if (waiting) set_user_mask(engine, false);
   }
   // Step 5.
-  if (config_.own_tree) bar_.write32(irq::kDeier, irq::kMasterEnable);
+  if (own_tree()) bar_.write32(irq::kDeier, irq::kMasterEnable);
   return MemStatus::Ok;
 }
 
@@ -467,12 +473,12 @@ bool IntelGen7Interrupts::routine(PassKind kind) {
 }
 
 bool IntelGen7Interrupts::handle() {
-  if (!config_.own_tree) [[unlikely]] return false;
+  if (!own_tree()) [[unlikely]] return false;
   return routine(PassKind::Full);
 }
 
 bool IntelGen7Interrupts::gt_interrupt(uint32_t) {
-  if (config_.own_tree) [[unlikely]] return false;
+  if (own_tree()) [[unlikely]] return false;
   return routine(PassKind::Gt);
 }
 
@@ -487,7 +493,7 @@ void IntelGen7Interrupts::acquire_owner() {
 Gen7InterruptEvents IntelGen7Interrupts::take_events() {
   Gen7InterruptEvents ev;
   acquire_owner();
-  const PassKind kind = config_.own_tree ? PassKind::Full : PassKind::Gt;
+  const PassKind kind = own_tree() ? PassKind::Full : PassKind::Gt;
   if (pass_.kind != PassKind::None) {
     bool ours = false;
     (void)run_pass(pass_.kind, true, &ours);   // (blocking: always finishes)
@@ -517,6 +523,40 @@ Gen7InterruptEvents IntelGen7Interrupts::take_events() {
   ev.rps = static_cast<uint16_t>(pm & intel_mem::kPmRpsEvents);
   ev.dead = __atomic_load_n(&dead_, __ATOMIC_ACQUIRE);
   return ev;
+}
+
+// ---------------------------------------------------------------- the tree's owner (status file H1)
+
+void IntelGen7Interrupts::finish_pass_locked() {
+  if (pass_.kind == PassKind::None) return;
+  bool ours = false;
+  (void)run_pass(pass_.kind, true, &ours);   // (blocking: always finishes, so a master switched off is switched on again)
+  ++deferred_;
+}
+
+MemStatus IntelGen7Interrupts::give_tree_to_display() {
+  acquire_owner();
+  finish_pass_locked();
+  __atomic_store_n(&own_tree_, false, __ATOMIC_RELEASE);
+  release_owner();
+  // An interrupt the routine found owned asked for one more pass: the thread half now runs it as a GT pass (again_ stays set).
+  return __atomic_load_n(&dead_, __ATOMIC_ACQUIRE) ? MemStatus::Dead : MemStatus::Ok;
+}
+
+MemStatus IntelGen7Interrupts::take_tree_back() {
+  acquire_owner();
+  finish_pass_locked();
+  __atomic_store_n(&own_tree_, true, __ATOMIC_RELEASE);
+  release_owner();
+  kernel::ScopedMutex lock(mutex_);
+  // Whatever the display left in its sets is cleared (nothing enables them here), then step 5's master enable.
+  clear_display_sets();
+  if (bar_.read32(reg::kGtiir) == kAllOnes) [[unlikely]] {
+    __atomic_store_n(&dead_, true, __ATOMIC_RELEASE);
+    return MemStatus::Dead;
+  }
+  bar_.write32(irq::kDeier, irq::kMasterEnable);
+  return MemStatus::Ok;
 }
 
 }  // namespace hardware::intel_gen7
